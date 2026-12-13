@@ -531,4 +531,111 @@ describe('WsBridge local password sync and attended consent requester label', ()
     expect(ws.sent).toHaveLength(0);
     expect(LocalPasswordMutationError).toBeDefined();
   });
+
+  it('rejects createIfUnconfigured auto-init when a disabled or concurrent web record already exists', async () => {
+    const serverId = `srv-lp-${Date.now()}-cond`;
+    const hostId = 'host-00000000-0000-4000-8000-000000000106';
+    const { internals, ws, mockDb, state } = makeBridgeWithControlledDaemon({ serverId, hostId, generation: 15 });
+
+    // 1. User cleared/disabled password earlier (generation=1, disabled_at != null):
+    // QUERY reports generation=1 and createIfUnconfigured=true returns already_configured without overwriting DB.
+    await internals.handleRemoteDesktopLocalPasswordMessage({
+      type: REMOTE_DESKTOP_LOCAL_PASSWORD_MSG.SET,
+      requestId: 'req-init-user',
+      hostId,
+      daemonGeneration: 15,
+      password: 'UserInitialPass12',
+      policy: REMOTE_DESKTOP_PASSWORD_POLICY.ONCE,
+    }, ws, 15);
+    await internals.handleRemoteDesktopLocalPasswordMessage({
+      type: REMOTE_DESKTOP_LOCAL_PASSWORD_MSG.CLEAR,
+      requestId: 'req-clear-user',
+      hostId,
+      daemonGeneration: 15,
+    }, ws, 15);
+    expect(state.passwordRow?.generation).toBe(2);
+    expect(state.passwordRow?.disabled_at).toEqual(expect.any(Number));
+
+    ws.sent.length = 0;
+    await internals.handleRemoteDesktopLocalPasswordMessage({
+      type: REMOTE_DESKTOP_LOCAL_PASSWORD_MSG.QUERY,
+      daemonGeneration: 15,
+    }, ws, 15);
+    expect(JSON.parse(ws.sent[0]!)).toMatchObject({
+      ok: true,
+      enabled: false,
+      generation: 2,
+    });
+
+    ws.sent.length = 0;
+    await internals.handleRemoteDesktopLocalPasswordMessage({
+      type: REMOTE_DESKTOP_LOCAL_PASSWORD_MSG.SET,
+      requestId: 'req-auto-blocked-disabled',
+      hostId,
+      daemonGeneration: 15,
+      password: 'AutoDefaultPass12',
+      policy: REMOTE_DESKTOP_PASSWORD_POLICY.PERMANENT,
+      createIfUnconfigured: true,
+    }, ws, 15);
+    expect(JSON.parse(ws.sent[0]!)).toMatchObject({
+      type: REMOTE_DESKTOP_LOCAL_PASSWORD_MSG.STATE,
+      requestId: 'req-auto-blocked-disabled',
+      ok: false,
+      error: REMOTE_DESKTOP_LOCAL_PASSWORD_ERROR.ALREADY_CONFIGURED,
+      enabled: false,
+      generation: 2,
+    });
+    expect(state.passwordRow?.generation).toBe(2);
+    expect(state.passwordRow?.disabled_at).toEqual(expect.any(Number));
+
+    // 2. Race: Web sets a password between daemon QUERY (unconfigured) and createIfUnconfigured SET -> Web password survives.
+    state.passwordRow = null;
+    ws.sent.length = 0;
+    await internals.handleRemoteDesktopLocalPasswordMessage({
+      type: REMOTE_DESKTOP_LOCAL_PASSWORD_MSG.QUERY,
+      daemonGeneration: 15,
+    }, ws, 15);
+    expect(JSON.parse(ws.sent[0]!)).toMatchObject({ ok: true, enabled: false, generation: 0 });
+
+    // Web sets password before auto-SET arrives
+    const webVerifier = 'web-concurrent-verifier-hash';
+    state.passwordRow = {
+      verifier_version: 'v1',
+      verifier: webVerifier,
+      salt: 'web-salt',
+      pepper_version: 'p1',
+      generation: 1,
+      changed_at: Date.now(),
+      disabled_at: null,
+      expires_at: Date.now() + 3_600_000,
+      use_policy: 'reusable',
+      claimed_browser_key_hash: null,
+      claimed_actor_user_id: null,
+      claimed_at: null,
+      flash_recover_until: null,
+      password_source: 'web',
+    };
+
+    ws.sent.length = 0;
+    await internals.handleRemoteDesktopLocalPasswordMessage({
+      type: REMOTE_DESKTOP_LOCAL_PASSWORD_MSG.SET,
+      requestId: 'req-auto-race-web',
+      hostId,
+      daemonGeneration: 15,
+      password: 'AutoRacePass1234',
+      policy: REMOTE_DESKTOP_PASSWORD_POLICY.PERMANENT,
+      createIfUnconfigured: true,
+    }, ws, 15);
+    expect(JSON.parse(ws.sent[0]!)).toMatchObject({
+      type: REMOTE_DESKTOP_LOCAL_PASSWORD_MSG.STATE,
+      requestId: 'req-auto-race-web',
+      ok: false,
+      error: REMOTE_DESKTOP_LOCAL_PASSWORD_ERROR.ALREADY_CONFIGURED,
+      enabled: true,
+      policy: '1h',
+      generation: 1,
+    });
+    expect(state.passwordRow?.generation).toBe(1);
+    expect(state.passwordRow?.verifier).toBe(webVerifier);
+  });
 });

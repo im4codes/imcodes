@@ -1134,8 +1134,11 @@ pub fn sanitize_known_local_password_error(err: &str) -> &'static str {
         "unsupported" => "unsupported",
         "unsupported_in_edge_build" => "unsupported_in_edge_build",
         "remote_control_locked" => "remote_control_locked",
+        "already_configured" => "already_configured",
+        "stale_generation" => "stale_generation",
         "not_found" => "not_found",
         "too_weak" => "too_weak",
+        "unavailable" => "unavailable",
         "local_password_failed" => "local_password_failed",
         _ => "local_password_failed",
     }

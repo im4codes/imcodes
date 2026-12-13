@@ -1678,7 +1678,12 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<PanelServerState>) 
             };
             let mut snapshot = state.callbacks.status().await;
             snapshot.public_node_id = public_node_id;
+            let locked = snapshot_has_active_control(&snapshot);
             if let Some(ref mut lpw) = snapshot.local_password {
+                if locked {
+                    lpw.remote_control_locked = true;
+                    lpw.has_stored_password = false;
+                }
                 lpw.last_error = lpw
                     .last_error
                     .as_deref()
@@ -3734,6 +3739,15 @@ mod tests {
             mode: "control".into(),
             traffic: None,
         }];
+        let (code, _, state_ctrl) = send_raw_http(
+            addr,
+            &format!("GET /api/state HTTP/1.1\r\nHost: {host}\r\nCookie: {cookie}\r\n\r\n"),
+        )
+        .await;
+        assert_eq!(code, 200);
+        assert!(state_ctrl.contains("\"remoteControlLocked\":true"), "{state_ctrl}");
+        assert!(state_ctrl.contains("\"hasStoredPassword\":false"), "{state_ctrl}");
+        assert!(!state_ctrl.contains("StoredDefault99"), "{state_ctrl}");
         for req in [
             r#"{"action":"pause"}"#,
             r#"{"action":"local_password_set","password":"NewAlphaPass12","policy":"once"}"#,

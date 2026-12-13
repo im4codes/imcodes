@@ -17572,6 +17572,7 @@ export class WsBridge {
             ? {
               password: parsed.value.password,
               policy: parsed.value.policy,
+              ...(parsed.value.createIfUnconfigured ? { createIfUnconfigured: true } : {}),
               peppers,
               ...(this.localPasswordKdf ? { kdf: this.localPasswordKdf } : {}),
             }
@@ -17584,7 +17585,8 @@ export class WsBridge {
         this.trySendRemoteDesktopLocalPasswordState(ws, connectionGeneration, {
           type: REMOTE_DESKTOP_LOCAL_PASSWORD_MSG.STATE,
           requestId,
-          ok: true,
+          ok: !result.conflictExisting,
+          ...(result.conflictExisting ? { error: REMOTE_DESKTOP_LOCAL_PASSWORD_ERROR.ALREADY_CONFIGURED } : {}),
           hostId: result.hostId,
           daemonGeneration: connectionGeneration,
           enabled: result.enabled,

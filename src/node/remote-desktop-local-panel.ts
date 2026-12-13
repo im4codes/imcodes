@@ -660,15 +660,23 @@ export async function startRemoteDesktopLocalPanel(
       try {
         if (action === REMOTE_DESKTOP_LOCAL_ACTION.PAUSE) {
           let locked = false;
-          await mutate(async () => {
-            const st = currentRuntime.status();
-            const conns = st?.connections;
-            if (Array.isArray(conns) && conns.some((c) => c?.mode === REMOTE_DESKTOP_ACCESS_MODE.CONTROL)) {
+          try {
+            await mutate(async () => {
+              const st = currentRuntime.status();
+              const conns = st?.connections;
+              if (Array.isArray(conns) && conns.some((c) => c?.mode === REMOTE_DESKTOP_ACCESS_MODE.CONTROL)) {
+                locked = true;
+                return;
+              }
+              await currentRuntime.setPaused(true);
+            });
+          } catch (err) {
+            if (err instanceof Error && err.message === 'remote_control_locked') {
               locked = true;
-              return;
+            } else {
+              throw err;
             }
-            await currentRuntime.setPaused(true);
-          });
+          }
           if (locked) {
             return reply(response, 409, JSON.stringify({ ok: false, error: 'remote_control_locked' }), 'application/json; charset=utf-8');
           }

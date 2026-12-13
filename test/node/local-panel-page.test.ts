@@ -257,6 +257,7 @@ describe('the Phase 2B unbound setup wizard markup and strings', () => {
       pendingConsents: [],
     };
     let stateShouldFail = false;
+    let storedSecret: { password: string; generation: number } | null = null;
     const copiedTexts: string[] = [];
     const intervals: Array<() => void> = [];
 
@@ -268,9 +269,20 @@ describe('the Phase 2B unbound setup wizard markup and strings', () => {
       if (url === '/api/action' && init?.method === 'POST') {
         const body = JSON.parse(init.body ?? '{}');
         if (body.action === 'local_password_set') {
-          const lp = { enabled: true, policy: body.policy, generation: 1, claimed: false };
+          storedSecret = { password: body.password, generation: 1 };
+          const lp = { enabled: true, policy: body.policy, generation: 1, claimed: false, hasStoredPassword: true };
           currentState = { ...currentState, localPassword: lp };
           return { ok: true, status: 200, json: async () => ({ ok: true, localPassword: lp }) };
+        }
+        if (body.action === 'local_password_reveal') {
+          if (storedSecret && currentState.localPassword?.generation === storedSecret.generation) {
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({ ok: true, password: storedSecret!.password, generation: storedSecret!.generation }),
+            };
+          }
+          return { ok: false, status: 404, json: async () => ({ ok: false, error: 'not_found' }) };
         }
       }
       return { ok: false, status: 400, json: async () => ({ ok: false }) };
@@ -357,14 +369,18 @@ describe('the Phase 2B unbound setup wizard markup and strings', () => {
     await byId.get('localPwCopyBtn')!.onclick();
     expect(copiedTexts).toHaveLength(1);
 
-    // Re-bind gen 3, then simulate offline failure -> plaintext cleared and not restored on stale gen 3 reconnect.
-    currentState = { ...currentState, localPassword: { enabled: true, policy: 'once', generation: 3, claimed: false } };
+    // Re-bind gen 3, then simulate offline failure & missing host secret -> Copy disabled without stale cache fallback.
+    currentState = { ...currentState, localPassword: { enabled: true, policy: 'once', generation: 3, claimed: false, hasStoredPassword: true } };
     const origFetch = sandbox.fetch;
     sandbox.fetch = async (url: string, init?: { method?: string; body?: string }) => {
       if (url === '/api/action' && init?.method === 'POST') {
-        const lp = { enabled: true, policy: 'once', generation: 3, claimed: false };
-        currentState = { ...currentState, localPassword: lp };
-        return { ok: true, status: 200, json: async () => ({ ok: true, localPassword: lp }) };
+        const body = JSON.parse(init.body ?? '{}');
+        if (body.action === 'local_password_set') {
+          storedSecret = { password: body.password, generation: 3 };
+          const lp = { enabled: true, policy: 'once', generation: 3, claimed: false, hasStoredPassword: true };
+          currentState = { ...currentState, localPassword: lp };
+          return { ok: true, status: 200, json: async () => ({ ok: true, localPassword: lp }) };
+        }
       }
       return origFetch(url, init);
     };
@@ -377,8 +393,12 @@ describe('the Phase 2B unbound setup wizard markup and strings', () => {
     await intervals[1]();
     await new Promise((r) => setTimeout(r, 20));
     expect(byId.get('localPwCopyBtn')!.hidden).toBe(true);
+    await byId.get('localPwCopyBtn')!.onclick();
+    expect(copiedTexts).toHaveLength(1);
 
     stateShouldFail = false;
+    storedSecret = null;
+    currentState = { ...currentState, localPassword: { enabled: true, policy: 'once', generation: 3, claimed: false, hasStoredPassword: false } };
     await intervals[1]();
     await new Promise((r) => setTimeout(r, 20));
     expect(byId.get('localPwCopyBtn')!.hidden).toBe(true);
@@ -991,5 +1011,193 @@ describe('the Phase 2B unbound setup wizard markup and strings', () => {
     byId.get('allowSwitch')!.onclick();
     await byId.get('localPwCopyBtn')!.onclick();
     expect(postedActions.length).toBe(actionsWhileLocked);
+  });
+
+  it('never copies cached plaintext when control starts before poll and drops late reveal replies on lock', async () => {
+    const makeEl = (tag: string) => {
+      const attrs = new Map<string, string>();
+      return {
+        tagName: tag.toUpperCase(),
+        className: '',
+        hidden: false,
+        disabled: false,
+        value: '',
+        type: '',
+        textContent: '',
+        title: '',
+        style: {},
+        setAttribute: (k: string, v: string) => attrs.set(k, v),
+        getAttribute: (k: string) => attrs.get(k) ?? null,
+        removeAttribute: (k: string) => attrs.delete(k),
+        addEventListener: () => {},
+        appendChild: () => {},
+        focus: () => {},
+        select: () => {},
+      } as Record<string, any>;
+    };
+    const byId = new Map<string, Record<string, any>>();
+    for (const id of [
+      'nodeId', 'aboutId', 'langSelect', 'viewSetup', 'setupRelayInput', 'setupPrefillNote', 'setupAwaitBanner',
+      'setupStepText', 'setupError', 'setupManualForm', 'setupManualToggleBtn', 'setupBrowserBtn', 'setupBindSubmitBtn',
+      'statusPill', 'statusText', 'pausedBanner', 'offlineBanner', 'serverBanner', 'serverText', 'allowSwitch',
+      'swOn', 'swOff', 'allowHelp', 'navBadge', 'count', 'stopAll', 'deviceName', 'aboutVersion', 'aboutDevice',
+      'permsCard', 'topGrid', 'permRows', 'localPwCard', 'localPwPill', 'localPwStatusText', 'localPwPolicy',
+      'localPwInput', 'localPwLockedHint', 'localPwErr', 'localPwToggleBtn', 'localPwSetBtn', 'localPwGenBtn',
+      'localPwClearBtn', 'localPwCopyBtn', 'daemonCard', 'list', 'trafficTotal', 'trafficHomeTotal', 'trafficError',
+      'trafficHistory', 'consentModal', 'consentDialog', 'consentRequester', 'consentModeBadge', 'consentTimer',
+      'consentAllowBtn', 'consentDenyBtn', 'modal', 'dialog', 'daemonBindModal', 'daemonBindForm', 'daemonLogsModal',
+      'daemonLogsDialog', 'copy', 'resume', 'cancel', 'confirmAction', 'daemonStart', 'daemonStop', 'daemonRestart',
+      'daemonAutostartSwitch', 'daemonBindBtn', 'daemonBindCancel', 'daemonBindSubmit', 'daemonLogsBtn',
+      'daemonLogsRefresh', 'daemonLogsClose', 'daemonOpenWeb', 'share', 'manage', 'toast',
+    ]) {
+      const el = makeEl('div');
+      if (id === 'localPwPolicy') el.value = 'permanent';
+      if (id === 'consentModal' || id === 'modal' || id === 'daemonBindModal' || id === 'daemonLogsModal') el.hidden = true;
+      byId.set(id, el);
+    }
+
+    let currentState: Record<string, any> = {
+      publicNodeId: '1234567890',
+      paused: false,
+      connections: [],
+      localPassword: { enabled: true, policy: 'permanent', generation: 4, hasStoredPassword: true, remoteControlLocked: false },
+      pendingConsents: [],
+    };
+    let serverControlActive = false;
+    let holdNextReveal = false;
+    let resolvePendingReveal: ((val: any) => void) | null = null;
+    const copiedTexts: string[] = [];
+    const intervals: Array<() => Promise<void> | void> = [];
+
+    const sandbox: Record<string, any> = {
+      B: {
+        publicNodeId: '1234567890',
+        manageUrl: 'https://example.test/?m=1',
+        shareUrl: 'https://example.test/?s=1',
+        csrf: 'c',
+        csrfHeader: 'x-aidesk-csrf',
+        statePath: '/api/state',
+        daemonLogsPath: '/api/daemon/logs',
+        actionPath: '/api/action',
+        externalPath: '/open-external',
+        settingsPath: '/open-settings',
+        langKey: 'aidesk-local-lang',
+        actions: { PAUSE: 'pause', RESUME: 'resume', STOP_ALL: 'stop_all', DISCONNECT: 'disconnect' },
+        daemonActions: { START: 's', STOP: 'st', RESTART: 'r', BIND: 'b', ENABLE_AUTOSTART: 'e', DISABLE_AUTOSTART: 'd' },
+        daemonAutostart: { ENABLED: 'enabled', DISABLED: 'disabled', UNAVAILABLE: 'unavailable' },
+        daemonConn: { CONNECTED: 'connected', CONNECTING: 'connecting', DISCONNECTED: 'disconnected', UNKNOWN: 'unknown' },
+        daemonReason: { NO_ACTIVE_USER: 'no_active_user' },
+        daemonSource: { BUNDLE: 'bundle', CLI: 'cli', NONE: 'none' },
+        modes: { VIEW: 'view', CONTROL: 'control' },
+      },
+      document: {
+        documentElement: { lang: 'en' },
+        body: {},
+        activeElement: null,
+        getElementById: (id: string) => byId.get(id) ?? null,
+        querySelectorAll: () => [],
+        createElement: makeEl,
+        createElementNS: (_ns: string, tag: string) => makeEl(tag),
+        addEventListener: () => {},
+        execCommand: () => false,
+      },
+      window: { location: { reload: () => {} } },
+      navigator: {
+        language: 'en-US',
+        clipboard: { writeText: async (text: string) => { copiedTexts.push(text); } },
+      },
+      localStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+      fetch: async (url: string, init?: { method?: string; body?: string }) => {
+        if (url === '/api/state') {
+          return { ok: true, status: 200, json: async () => currentState };
+        }
+        if (url === '/api/action' && init?.method === 'POST') {
+          const body = JSON.parse(String(init.body || '{}'));
+          if (body.action === 'local_password_set') {
+            const lp = { enabled: true, policy: body.policy, generation: 5, hasStoredPassword: true, remoteControlLocked: false };
+            currentState = { ...currentState, localPassword: lp };
+            return { ok: true, status: 200, json: async () => ({ ok: true, localPassword: lp }) };
+          }
+          if (body.action === 'local_password_reveal') {
+            if (holdNextReveal) {
+              holdNextReveal = false;
+              return new Promise((resolve) => { resolvePendingReveal = resolve; });
+            }
+            if (serverControlActive) {
+              return { ok: false, status: 409, json: async () => ({ ok: false, error: 'remote_control_locked' }) };
+            }
+            return { ok: true, status: 200, json: async () => ({ ok: true, password: 'SecretGen5Alpha12', generation: 5 }) };
+          }
+        }
+        return { ok: false, status: 400, json: async () => ({ ok: false }) };
+      },
+      setInterval: (fn: () => void) => { intervals.push(fn); return intervals.length; },
+      setTimeout: () => 0,
+      clearTimeout: () => {},
+      URL,
+      Uint32Array,
+      Promise,
+      Error,
+      RegExp,
+      Object,
+    };
+
+    const fullScript = `${uiLocaleEmbedSource()}\n${localPanelStringsEmbedSource()}\n${LOCAL_PANEL_PAGE_SCRIPT}`;
+    runInNewContext(fullScript, sandbox, { timeout: 2_000 });
+    await new Promise((r) => setTimeout(r, 20));
+
+    // User sets password, then server enters active control BEFORE browser polls the updated state.
+    byId.get('localPwInput')!.value = 'SecretGen5Alpha12';
+    await byId.get('localPwSetBtn')!.onclick();
+    await new Promise((r) => setTimeout(r, 20));
+
+    serverControlActive = true;
+    currentState = {
+      ...currentState,
+      connections: [{ id: 'rd-ctrl-1', label: 'Operator', connectedAt: 2, mode: 'control' }],
+      localPassword: { enabled: true, policy: 'permanent', generation: 5, hasStoredPassword: false, remoteControlLocked: true },
+    };
+    // Click Copy while UI still thinks unlocked -> MUST call reveal, hit 409, NEVER copy cached plaintext!
+    await byId.get('localPwCopyBtn')!.onclick();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(copiedTexts).toEqual([]);
+    expect(byId.get('localPwErr')!.textContent).toBe(LOCAL_PANEL_STRINGS.en.localPwErrorRemoteLocked);
+
+    // Unlock and start a slow reveal, then let CONTROL arrive mid-flight while typed/shown text exists.
+    serverControlActive = false;
+    currentState = {
+      ...currentState,
+      connections: [],
+      localPassword: { enabled: true, policy: 'permanent', generation: 5, hasStoredPassword: true, remoteControlLocked: false },
+    };
+    await intervals[1]();
+    await new Promise((r) => setTimeout(r, 15));
+
+    holdNextReveal = true;
+    const revealFlow = byId.get('localPwToggleBtn')!.onclick();
+    await new Promise((r) => setTimeout(r, 10));
+    byId.get('localPwInput')!.value = 'TypedDraft123456';
+
+    // Poll observes active CONTROL before slow reveal completes -> clears draft & invalidates pwRequestSeq.
+    currentState = {
+      ...currentState,
+      connections: [{ id: 'rd-ctrl-2', label: 'Operator', connectedAt: 3, mode: 'control' }],
+      localPassword: { enabled: true, policy: 'permanent', generation: 5, hasStoredPassword: false, remoteControlLocked: true },
+    };
+    await intervals[1]();
+    await new Promise((r) => setTimeout(r, 15));
+    expect(byId.get('localPwInput')!.value).toBe('');
+    expect(byId.get('localPwInput')!.type).toBe('password');
+
+    // Late in-flight reveal resolves -> dropped cleanly without exposing secret or re-enabling Show.
+    resolvePendingReveal?.({
+      ok: true,
+      status: 200,
+      json: async () => ({ ok: true, password: 'SecretGen5Alpha12', generation: 5 }),
+    });
+    await revealFlow;
+    expect(byId.get('localPwInput')!.value).toBe('');
+    expect(byId.get('localPwInput')!.type).toBe('password');
+    expect(byId.get('localPwCopyBtn')!.hidden).toBe(true);
   });
 });

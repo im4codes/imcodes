@@ -272,7 +272,17 @@ describe('aiDesk local IPC server', () => {
   });
 
   it('makes a duplicate action idempotent and rejects the same request id with different content', async () => {
-    const { server, bootstrapPath, calls } = await fixture();
+    const { server, bootstrapPath, calls } = await fixture({
+      status: () => ({
+        paused: false,
+        connections: [{
+          id: 'connection_A1',
+          label: '#1',
+          connectedAt: 1_700_000_000_000,
+          mode: REMOTE_DESKTOP_ACCESS_MODE.VIEW,
+        }],
+      }),
+    });
     const { socket, frames, welcome } = await authenticate(server, bootstrapPath);
     const capability = welcome.capability as string;
     const action = {
@@ -299,6 +309,15 @@ describe('aiDesk local IPC server', () => {
     let release!: () => void;
     const gate = new Promise<void>((resolve) => { release = resolve; });
     const { server, bootstrapPath, calls } = await fixture({
+      status: () => ({
+        paused: false,
+        connections: [{
+          id: 'connection_A1',
+          label: '#1',
+          connectedAt: 1_700_000_000_000,
+          mode: REMOTE_DESKTOP_ACCESS_MODE.VIEW,
+        }],
+      }),
       setPaused: async () => {
         calls.pause += 1;
         await gate;
@@ -467,6 +486,20 @@ describe('aiDesk local IPC server', () => {
     });
     servers.push(server);
     const client = await authenticate(server, bootstrapPath);
+    // PAUSE while CONTROL connection (public_connection_1) is still active MUST fail with REQUEST_CONFLICT.
+    client.socket.write(encodeAideskLocalIpcFrame({
+      type: AIDESK_LOCAL_IPC_MESSAGE.ACTION,
+      protocolVersion: 1,
+      requestId: 'runtime_pause_blocked_123456',
+      capability: client.welcome.capability,
+      expectedRevision: 1,
+      action: REMOTE_DESKTOP_LOCAL_ACTION.PAUSE,
+    }));
+    await expect(nextMatching(client.frames, (value) => value.type === AIDESK_LOCAL_IPC_MESSAGE.ACK))
+      .resolves.toMatchObject({ ok: false, error: AIDESK_LOCAL_IPC_ERROR.REQUEST_CONFLICT });
+    expect(workerPaused).toBe(false);
+    expect(await loadRemoteDesktopAccessPaused(pausedPath)).toBe(false);
+
     client.socket.write(encodeAideskLocalIpcFrame({
       type: AIDESK_LOCAL_IPC_MESSAGE.ACTION,
       protocolVersion: 1,

@@ -600,6 +600,17 @@ pub fn build_pipe_security_sddl(user_sid: &str) -> Result<String, String> {
     ))
 }
 
+/// Builds a protected file DACL (`D:P`) granting Full access to SYSTEM (`SY`),
+/// Builtin Administrators (`BA`), and strictly the current process user SID
+/// (when not already `LOCAL_SYSTEM_SID`). Blocks inherited parent ACLs from creation.
+pub fn build_restricted_file_security_sddl(user_sid: &str) -> Result<String, String> {
+    if user_sid == LOCAL_SYSTEM_SID {
+        return Ok(SYSTEM_PIPE_SECURITY_SDDL.to_string());
+    }
+    let valid_sid = validate_user_sid_for_sddl(user_sid)?;
+    Ok(format!("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;{valid_sid})"))
+}
+
 /// Evaluates whether `candidate_sid` is authorized to connect to a pipe protected for
 /// `expected_user_sid` (used by isolated fixture tests and pre-handshake checks).
 #[allow(dead_code)]
@@ -841,6 +852,8 @@ mod win32 {
     const FILE_SHARE_READ: DWORD = 0x0000_0001;
     const FILE_SHARE_WRITE: DWORD = 0x0000_0002;
     const OPEN_EXISTING: DWORD = 3;
+    const CREATE_NEW: DWORD = 1;
+    const FILE_ATTRIBUTE_NORMAL: DWORD = 0x0000_0080;
     #[cfg(test)]
     const SYNCHRONIZE: DWORD = 0x0010_0000;
     #[cfg(test)]
@@ -2908,6 +2921,69 @@ mod win32 {
         }
     }
 
+    pub fn create_restricted_temp_file(path: &Path) -> Result<std::fs::File, String> {
+        let mut token_raw: HANDLE = ptr::null_mut();
+        let ok = unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token_raw) };
+        if ok == 0 || token_raw.is_null() {
+            return Err(format!(
+                "open_process_token_failed:{}",
+                io::Error::last_os_error()
+            ));
+        }
+        let token = unsafe {
+            OwnedHandle::from_raw(token_raw)
+                .ok_or_else(|| "open_process_token_invalid_handle".to_string())?
+        };
+        let user_sid = extract_token_user_sid(&token)?;
+        let sddl = super::build_restricted_file_security_sddl(&user_sid)?;
+        let sddl_wide = to_wide_null(&sddl);
+        let mut sd_ptr: LPVOID = ptr::null_mut();
+        let ok = unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                sddl_wide.as_ptr(),
+                SDDL_REVISION_1,
+                &mut sd_ptr,
+                ptr::null_mut(),
+            )
+        };
+        if ok == 0 || sd_ptr.is_null() {
+            return Err(format!(
+                "file_security_descriptor_failed:{}",
+                io::Error::last_os_error()
+            ));
+        }
+        let _sd_guard = LocalAllocGuard(sd_ptr);
+        let sa = SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as DWORD,
+            lpSecurityDescriptor: sd_ptr,
+            bInheritHandle: 0,
+        };
+        use std::os::windows::ffi::OsStrExt;
+        let wide_path: Vec<u16> = path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let handle = unsafe {
+            CreateFileW(
+                wide_path.as_ptr(),
+                GENERIC_WRITE,
+                0,
+                &sa,
+                CREATE_NEW,
+                FILE_ATTRIBUTE_NORMAL,
+                ptr::null_mut(),
+            )
+        };
+        if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+            return Err(format!(
+                "create_restricted_file_failed:{}",
+                io::Error::last_os_error()
+            ));
+        }
+        Ok(unsafe { std::fs::File::from_raw_handle(handle as std::os::windows::io::RawHandle) })
+    }
+
     pub fn grant_path_access_to_user_sid(path: &Path, user_sid: &str) -> Result<(), String> {
         let valid_sid = validate_user_sid_for_sddl(user_sid)?;
         let sys_root = std::env::var("SystemRoot")
@@ -2940,10 +3016,11 @@ mod win32 {
 #[cfg(windows)]
 #[allow(unused_imports)]
 pub(crate) use win32::{
-    active_desktop_user_sid, create_process_as_user_raw, grant_path_access_to_user_sid,
-    has_active_desktop_user_session, is_service_process, launch_windows_user_host,
-    prepare_system_session_launch, resolve_active_desktop_user_session_id,
-    run_cu_session_proxy_cli, spawn_in_active_user_session, spawn_piped_in_active_user_session,
+    active_desktop_user_sid, create_process_as_user_raw, create_restricted_temp_file,
+    grant_path_access_to_user_sid, has_active_desktop_user_session, is_service_process,
+    launch_windows_user_host, prepare_system_session_launch,
+    resolve_active_desktop_user_session_id, run_cu_session_proxy_cli,
+    spawn_in_active_user_session, spawn_piped_in_active_user_session,
     spawn_piped_in_current_session, ActiveUserPipedProcess, ActiveUserProcessGuard, OwnedHandle,
     WindowsHostLaunchOutcome,
 };
@@ -3107,6 +3184,16 @@ mod tests {
         assert!(sddl.starts_with(SYSTEM_PIPE_SECURITY_SDDL));
         assert!(is_authorized_pipe_principal(user_sid, user_sid));
         assert!(!is_authorized_pipe_principal(user_sid, other_sid));
+
+        let file_sddl_user = build_restricted_file_security_sddl(user_sid).expect("user file SDDL");
+        assert_eq!(
+            file_sddl_user,
+            format!("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;{user_sid})")
+        );
+        let file_sddl_sys = build_restricted_file_security_sddl(LOCAL_SYSTEM_SID).expect("SYSTEM file SDDL");
+        assert_eq!(file_sddl_sys, SYSTEM_PIPE_SECURITY_SDDL);
+        assert!(build_restricted_file_security_sddl("S-1-1-0").is_err());
+        assert!(build_restricted_file_security_sddl("S-1-5-11").is_err());
     }
 
     #[test]
@@ -3458,5 +3545,33 @@ mod tests {
             t0.elapsed()
         );
         drop(tight_res);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn create_restricted_temp_file_applies_protected_dacl_before_writing_bytes() {
+        let dir = std::env::temp_dir().join(format!("rd_win_acl_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let tmp_path = dir.join("local_password_state.json.tmp");
+        let mut file = create_restricted_temp_file(&tmp_path).expect("create restricted temp file");
+        std::io::Write::write_all(&mut file, b"{\"hosts\":{}}").unwrap();
+        drop(file);
+
+        // Creating the same path a second time must fail with AlreadyExists (CREATE_NEW).
+        assert!(create_restricted_temp_file(&tmp_path).is_err());
+
+        let out = std::process::Command::new("icacls")
+            .arg(&tmp_path)
+            .output()
+            .expect("run icacls");
+        assert!(out.status.success());
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(stdout.contains("NT AUTHORITY\\SYSTEM"), "{stdout}");
+        assert!(stdout.contains("BUILTIN\\Administrators"), "{stdout}");
+        assert!(!stdout.contains("Everyone"), "{stdout}");
+        assert!(!stdout.contains("Authenticated Users"), "{stdout}");
+        assert!(!stdout.contains("BUILTIN\\Users"), "{stdout}");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

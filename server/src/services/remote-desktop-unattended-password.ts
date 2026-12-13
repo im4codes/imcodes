@@ -1289,6 +1289,7 @@ export interface LocalPasswordStateResult {
   policy?: RemoteDesktopPasswordPolicy;
   expiresAt?: number | null;
   claimed?: boolean;
+  conflictExisting?: boolean;
 }
 
 function resolveLocalPasswordPolicyFromRow(row: {
@@ -1347,6 +1348,7 @@ export async function mutateLocalMachinePassword(
     action: 'set' | 'clear';
     password?: string;
     policy?: RemoteDesktopPasswordPolicy;
+    createIfUnconfigured?: boolean;
     peppers?: UnattendedPasswordPepperRing;
     kdf?: UnattendedPasswordKdf;
     now?: number;
@@ -1412,8 +1414,16 @@ export async function mutateLocalMachinePassword(
       }
     }
 
-    const current = await tx.queryOne<PasswordMutationCredentialRow>(
-      `SELECT generation, disabled_at
+    const current = await tx.queryOne<{
+      generation: number;
+      disabled_at: number | null;
+      expires_at: number | null;
+      use_policy: string;
+      claimed_browser_key_hash: string | null;
+      changed_at: number;
+    }>(
+      `SELECT generation, disabled_at, expires_at, use_policy,
+              claimed_browser_key_hash, changed_at
          FROM remote_desktop_unattended_passwords
         WHERE host_id = $1
         FOR UPDATE`,
@@ -1458,6 +1468,28 @@ export async function mutateLocalMachinePassword(
         hostId: host.id,
         enabled: false,
         generation: nextGeneration,
+      };
+    }
+
+    if (input.createIfUnconfigured && current) {
+      assertCurrent();
+      const active = current.disabled_at === null && (current.expires_at === null || current.expires_at > now);
+      if (!active) {
+        return {
+          hostId: host.id,
+          enabled: false,
+          generation: current.generation,
+          conflictExisting: true,
+        };
+      }
+      return {
+        hostId: host.id,
+        enabled: true,
+        generation: current.generation,
+        policy: resolveLocalPasswordPolicyFromRow(current),
+        expiresAt: current.expires_at,
+        claimed: current.claimed_browser_key_hash !== null,
+        conflictExisting: true,
       };
     }
 

@@ -26,6 +26,7 @@ import {
   type AideskLocalIpcRefresh,
   type AideskLocalIpcSnapshot,
 } from '../../shared/aidesk-local-ipc.js';
+import { REMOTE_DESKTOP_ACCESS_MODE } from '../../shared/remote-desktop.js';
 import {
   REMOTE_DESKTOP_LOCAL_ACTION,
   type RemoteDesktopLocalStatus,
@@ -355,7 +356,15 @@ export async function startAideskLocalIpcServer(
     let error: string | undefined;
     try {
       if (action.action === REMOTE_DESKTOP_LOCAL_ACTION.PAUSE) {
-        await options.setPaused(true);
+        const currentStatus = options.status();
+        if (
+          Array.isArray(currentStatus.connections)
+          && currentStatus.connections.some((c) => c.mode === REMOTE_DESKTOP_ACCESS_MODE.CONTROL)
+        ) {
+          error = AIDESK_LOCAL_IPC_ERROR.REQUEST_CONFLICT;
+        } else {
+          await options.setPaused(true);
+        }
       } else if (action.action === REMOTE_DESKTOP_LOCAL_ACTION.RESUME) {
         await options.setPaused(false);
       } else if (action.action === REMOTE_DESKTOP_LOCAL_ACTION.STOP_ALL) {
@@ -366,8 +375,10 @@ export async function startAideskLocalIpcServer(
       } else {
         error = AIDESK_LOCAL_IPC_ERROR.INVALID_ACTION;
       }
-    } catch {
-      error = AIDESK_LOCAL_IPC_ERROR.ACTION_FAILED;
+    } catch (err) {
+      error = err instanceof Error && err.message === 'remote_control_locked'
+        ? AIDESK_LOCAL_IPC_ERROR.REQUEST_CONFLICT
+        : AIDESK_LOCAL_IPC_ERROR.ACTION_FAILED;
     }
     const current = snapshot();
     return {

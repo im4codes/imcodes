@@ -1828,6 +1828,7 @@ export const REMOTE_DESKTOP_LOCAL_PASSWORD_ERROR = {
   STALE_GENERATION: 'stale_generation',
   INVALID_REQUEST: 'invalid_request',
   ENTERPRISE_FORBIDDEN: 'enterprise_external_share_forbidden',
+  ALREADY_CONFIGURED: 'already_configured',
   UNAVAILABLE: 'unavailable',
 } as const;
 export type RemoteDesktopLocalPasswordError = typeof REMOTE_DESKTOP_LOCAL_PASSWORD_ERROR[
@@ -1841,6 +1842,7 @@ export interface RemoteDesktopLocalPasswordSetMessage {
   daemonGeneration: number;
   password: string;
   policy: RemoteDesktopPasswordPolicy;
+  createIfUnconfigured?: boolean;
 }
 
 export interface RemoteDesktopLocalPasswordClearMessage {
@@ -1886,13 +1888,15 @@ export function validateRemoteDesktopLocalPasswordClientMessage(
     if (!hasExactRemoteDesktopKeys(
       value,
       ['type', 'requestId', 'hostId', 'daemonGeneration', 'password', 'policy'],
+      ['createIfUnconfigured'],
     )
       || !isLocalPasswordRequestId(value.requestId)
       || !isRemoteDesktopId(value.hostId)
       || !isSafeNonNegativeRemoteDesktopInteger(value.daemonGeneration)
       || typeof value.password !== 'string'
       || typeof value.policy !== 'string'
-      || !LOCAL_PASSWORD_POLICIES.has(value.policy)) {
+      || !LOCAL_PASSWORD_POLICIES.has(value.policy)
+      || (value.createIfUnconfigured !== undefined && typeof value.createIfUnconfigured !== 'boolean')) {
       return invalid();
     }
     const bytes = remoteDesktopUtf8Bytes(value.password);

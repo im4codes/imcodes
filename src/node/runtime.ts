@@ -101,6 +101,7 @@ import {
 } from '../daemon/port-forward-trust-cli.js';
 import { defaultCredentialPath } from './enrollment.js';
 import {
+  REMOTE_DESKTOP_ACCESS_MODE,
   REMOTE_DESKTOP_CAPABILITY,
   REMOTE_DESKTOP_MSG,
   REMOTE_DESKTOP_TERMINAL_REASON,
@@ -2767,6 +2768,12 @@ export function createControlledNodeRuntime(
     await remoteDesktopWorker.stopConnection?.(publicId) ?? false
   );
   runtimeClient.setRemoteDesktopAccessPaused = async (paused: boolean) => {
+    if (paused) {
+      const conns = remoteDesktopWorker.activeConnections?.() ?? [];
+      if (conns.some((c) => c.mode === REMOTE_DESKTOP_ACCESS_MODE.CONTROL)) {
+        throw new Error('remote_control_locked');
+      }
+    }
     if (remoteDesktopAccessPaused === paused) return;
     remoteDesktopAccessPaused = paused;
     if (paused) await remoteDesktopWorker.stopAllConnections?.();
