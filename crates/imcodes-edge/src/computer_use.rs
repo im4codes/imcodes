@@ -7023,11 +7023,15 @@ fn real_unix_lstat(path: &Path) -> Option<UnixPathMeta> {
 
 #[cfg(unix)]
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-fn is_path_executable_by_unix_user_real(path: &Path, uid: u32, gid: u32) -> bool {
-    let cwd = std::env::current_dir().ok();
+fn is_path_executable_by_unix_user_real_in(
+    path: &Path,
+    cwd: Option<&Path>,
+    uid: u32,
+    gid: u32,
+) -> bool {
     is_path_executable_by_unix_user_with_ops(
         path,
-        cwd.as_deref(),
+        cwd,
         uid,
         gid,
         real_unix_lstat,
@@ -7037,11 +7041,21 @@ fn is_path_executable_by_unix_user_real(path: &Path, uid: u32, gid: u32) -> bool
 
 #[cfg(unix)]
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-fn is_path_trusted_root_chain_real(path: &Path, required_owner_uid: u32) -> bool {
+fn is_path_executable_by_unix_user_real(path: &Path, uid: u32, gid: u32) -> bool {
     let cwd = std::env::current_dir().ok();
+    is_path_executable_by_unix_user_real_in(path, cwd.as_deref(), uid, gid)
+}
+
+#[cfg(unix)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn is_path_trusted_root_chain_real_in(
+    path: &Path,
+    cwd: Option<&Path>,
+    required_owner_uid: u32,
+) -> bool {
     is_path_trusted_root_chain_with(
         path,
-        cwd.as_deref(),
+        cwd,
         required_owner_uid,
         real_unix_lstat,
         |p| std::fs::read_link(p).ok(),
@@ -7104,6 +7118,100 @@ fn non_macos_open_computer_use_candidates(
     candidates
 }
 
+#[cfg(not(target_os = "macos"))]
+fn anchor_path_against_cwd(path: &Path, resolve_cwd: Option<&Path>) -> Option<PathBuf> {
+    if path.as_os_str().is_empty() {
+        return None;
+    }
+    if path.is_absolute() {
+        return Some(path.to_path_buf());
+    }
+    let base = resolve_cwd.filter(|b| b.is_absolute())?;
+    Some(join_lexical_dot_clean(base, path))
+}
+
+#[cfg(not(target_os = "macos"))]
+#[allow(clippy::too_many_arguments)]
+fn resolve_non_macos_open_computer_use_binary_with<FAccess, FVerify>(
+    state_dir: Option<&Path>,
+    exe_dir: Option<&Path>,
+    helper_dir: Option<&str>,
+    explicit: Option<&str>,
+    path_var: Option<&std::ffi::OsStr>,
+    resolve_cwd: Option<&Path>,
+    target_os: &str,
+    target_arch: &str,
+    require_release_signature: bool,
+    is_accessible: FAccess,
+    verify_signature: FVerify,
+) -> Result<PathBuf, &'static str>
+where
+    FAccess: Fn(&Path, bool) -> bool,
+    FVerify: Fn(&Path) -> Result<PathBuf, &'static str>,
+{
+    let explicit_trimmed = explicit.map(str::trim).filter(|s| !s.is_empty());
+    let explicit_anchored = if let Some(exp) = explicit_trimmed {
+        let Some(abs_exp) = anchor_path_against_cwd(Path::new(exp), resolve_cwd) else {
+            return Err("open_computer_use_helper_unavailable");
+        };
+        Some(abs_exp)
+    } else {
+        None
+    };
+
+    if !require_release_signature {
+        if let Some(ref abs_exp) = explicit_anchored {
+            return if abs_exp.is_absolute() && is_accessible(abs_exp, true) {
+                Ok(abs_exp.clone())
+            } else {
+                Err("open_computer_use_helper_unavailable")
+            };
+        }
+    }
+
+    let binary = if target_os == "windows" {
+        "open-computer-use.exe"
+    } else {
+        "open-computer-use"
+    };
+    let mut candidates = Vec::new();
+    if let Some(ref abs_exp) = explicit_anchored {
+        candidates.push(abs_exp.clone());
+    }
+    candidates.extend(
+        non_macos_open_computer_use_candidates(
+            state_dir,
+            exe_dir,
+            helper_dir,
+            None,
+            target_os,
+            target_arch,
+        )
+        .into_iter()
+        .filter_map(|cand| anchor_path_against_cwd(&cand, resolve_cwd)),
+    );
+
+    let path_binary = if require_release_signature {
+        None
+    } else {
+        find_in_path_matching_with(binary, path_var, resolve_cwd, |cand| {
+            cand.is_absolute() && is_accessible(cand, false)
+        })
+    };
+
+    select_open_computer_use_binary_with(
+        &candidates,
+        require_release_signature,
+        None,
+        path_binary,
+        |cand| {
+            let is_explicit = explicit_anchored.as_ref().is_some_and(|exp| exp == cand);
+            cand.is_absolute() && is_accessible(cand, is_explicit)
+        },
+        verify_signature,
+    )
+}
+
 fn resolve_open_computer_use_binary_for_unix_user(
     state_dir: Option<&Path>,
     #[cfg_attr(not(target_os = "linux"), allow(unused_variables))] target_user: Option<(u32, u32)>,
@@ -7143,19 +7251,8 @@ fn resolve_open_computer_use_binary_for_unix_user(
 
     #[cfg(not(target_os = "macos"))]
     {
-        let binary = if cfg!(windows) {
-            "open-computer-use.exe"
-        } else {
-            "open-computer-use"
-        };
-        let candidates = non_macos_open_computer_use_candidates(
-            state_dir,
-            exe_dir.as_deref(),
-            helper_dir.as_deref(),
-            explicit.as_deref(),
-            std::env::consts::OS,
-            std::env::consts::ARCH,
-        );
+        let resolve_cwd = std::env::current_dir().ok();
+        let path_var = std::env::var_os("PATH");
 
         #[cfg(windows)]
         let pin = crate::remote_desktop::artifact::compiled_windows_signer_pin();
@@ -7172,31 +7269,29 @@ fn resolve_open_computer_use_binary_for_unix_user(
             None
         };
 
-        #[cfg(target_os = "linux")]
-        let explicit_path = explicit.as_deref().map(PathBuf::from);
-        let is_accessible = |cand: &Path| -> bool {
-            #[cfg(target_os = "linux")]
-            if let Some((uid, gid)) = target_check {
-                if !is_path_executable_by_unix_user_real(cand, uid, gid) {
-                    return false;
-                }
-                let is_explicit = explicit_path.as_ref().is_some_and(|ep| ep == cand);
-                return is_explicit || is_path_trusted_root_chain_real(cand, 0);
-            }
-            is_executable_file(cand)
-        };
-        let path_binary = if pin.is_some() {
-            None
-        } else {
-            find_in_path_matching(binary, is_accessible)
-        };
-
-        select_open_computer_use_binary_with(
-            &candidates,
-            pin.is_some(),
+        resolve_non_macos_open_computer_use_binary_with(
+            state_dir,
+            exe_dir.as_deref(),
+            helper_dir.as_deref(),
             explicit.as_deref(),
-            path_binary,
-            is_accessible,
+            path_var.as_deref(),
+            resolve_cwd.as_deref(),
+            std::env::consts::OS,
+            std::env::consts::ARCH,
+            pin.is_some(),
+            |cand, is_explicit| {
+                #[cfg(target_os = "linux")]
+                if let Some((uid, gid)) = target_check {
+                    if !is_path_executable_by_unix_user_real_in(cand, resolve_cwd.as_deref(), uid, gid) {
+                        return false;
+                    }
+                    return is_explicit
+                        || is_path_trusted_root_chain_real_in(cand, resolve_cwd.as_deref(), 0);
+                }
+                #[cfg(not(target_os = "linux"))]
+                let _ = is_explicit;
+                cand.is_absolute() && is_executable_file(cand)
+            },
             |cand| {
                 #[cfg(windows)]
                 {
@@ -7931,6 +8026,9 @@ impl OcuMcpClient {
             let _ = cancel_rx;
             #[cfg(target_os = "linux")]
             let (mut cmd, spawned_linux_uid) = {
+                if !binary.is_absolute() {
+                    return Err("open_computer_use_helper_unavailable".to_string());
+                }
                 let ctx = match pre_resolved_linux_ctx {
                     Some(c) => c,
                     None => resolve_linux_ocu_spawn_context(bound_user, allow_headless_linux_test)
@@ -12478,6 +12576,224 @@ mod tests {
         .unwrap();
         assert_eq!(switched_bin, user_b_bin);
         assert_eq!(switched_ctx.user.unwrap().uid, 2000);
+
+        // Relative helper paths MUST anchor against the selection base (daemon cwd) into an absolute
+        // path preserving original components, and OcuMcpClient spawn with a distinct target home must
+        // execute the checked helper (never a same-named decoy inside target_home) and fail closed when unreachable.
+        let daemon_cwd = root.join("daemon_cwd");
+        let target_home = root.join("target_home");
+        std::fs::create_dir_all(daemon_cwd.join("rel_sub")).unwrap();
+        std::fs::create_dir_all(daemon_cwd.join("locked_rel")).unwrap();
+        std::fs::create_dir_all(target_home.join("rel_sub")).unwrap();
+        std::fs::create_dir_all(target_home.join("only_in_home")).unwrap();
+
+        let daemon_ocu_marker = daemon_cwd.join("ran_from_daemon.txt");
+        let home_ocu_marker = target_home.join("ran_from_home.txt");
+        let mcp_stub = |marker: &Path| {
+            format!(
+                "#!/bin/sh\necho hit > \"{}\"\nwhile IFS= read -r line; do\n  id=$(printf '%s\\n' \"$line\" | sed -n 's/.*\"id\":\\([0-9]*\\).*/\\1/p')\n  [ -n \"$id\" ] && printf '{{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{{\"protocolVersion\":\"2025-03-26\",\"capabilities\":{{}},\"serverInfo\":{{\"name\":\"stub\",\"version\":\"1.0\"}}}}}}\\n' \"$id\"\ndone\n",
+                marker.display()
+            )
+        };
+        let daemon_rel_real = daemon_cwd.join("rel_sub").join("open-computer-use");
+        let home_decoy = target_home.join("rel_sub").join("open-computer-use");
+        let home_only_bin = target_home.join("only_in_home").join("open-computer-use");
+        std::fs::write(&daemon_rel_real, mcp_stub(&daemon_ocu_marker)).unwrap();
+        std::fs::write(&home_decoy, mcp_stub(&home_ocu_marker)).unwrap();
+        std::fs::write(&home_only_bin, mcp_stub(&home_ocu_marker)).unwrap();
+        for p in [&daemon_cwd, &daemon_cwd.join("rel_sub"), &target_home, &target_home.join("rel_sub"), &target_home.join("only_in_home")] {
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        for b in [&daemon_rel_real, &home_decoy, &home_only_bin] {
+            std::fs::set_permissions(b, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        // Symlink inside daemon_cwd pointing to public_bin via 0700 dir must still be rejected after anchoring.
+        let locked_rel_link = daemon_cwd.join("locked_rel").join("link-ocu");
+        std::os::unix::fs::symlink(&public_bin, &locked_rel_link).unwrap();
+        std::fs::set_permissions(daemon_cwd.join("locked_rel"), std::fs::Permissions::from_mode(0o700)).unwrap();
+        // Accessible symlink chain inside daemon_cwd preserves original components when anchored.
+        let daemon_link_dir = daemon_cwd.join("via_link");
+        std::os::unix::fs::symlink(daemon_cwd.join("rel_sub"), &daemon_link_dir).unwrap();
+
+        // 1. Relative IMCODES_COMPUTER_USE_EXE resolves against daemon_cwd into an absolute path with
+        // original symlink components intact, and spawning with u.home = target_home runs daemon_cwd's binary.
+        let resolved_rel_explicit = resolve_non_macos_open_computer_use_binary_with(
+            None,
+            None,
+            None,
+            Some("./via_link/open-computer-use"),
+            None,
+            Some(&daemon_cwd),
+            "linux",
+            "x86_64",
+            false,
+            |cand, is_explicit| {
+                assert!(cand.is_absolute());
+                assert!(is_explicit);
+                is_path_executable_by_unix_user_real_in(cand, Some(&daemon_cwd), other_uid, other_gid)
+            },
+            |p| Ok(p.to_path_buf()),
+        )
+        .unwrap();
+        assert_eq!(resolved_rel_explicit, daemon_cwd.join("via_link").join("open-computer-use"));
+        assert!(resolved_rel_explicit.is_absolute());
+
+        #[cfg(target_os = "linux")]
+        {
+            let cur_gid = unsafe { libc::getegid() };
+            let mut env_map = HashMap::new();
+            env_map.insert("PATH".to_string(), "/usr/bin:/bin".to_string());
+            let spawn_ctx = LinuxDesktopContext {
+                user: Some(crate::remote_desktop::linux_desktop::LinuxDesktopUserProfile {
+                    name: "targetuser".to_string(),
+                    uid: cur_uid,
+                    gid: cur_gid,
+                    home: target_home.to_string_lossy().into_owned(),
+                }),
+                env: env_map,
+                has_graphical_display: true,
+            };
+            let (_tx, mut crx) = watch::channel(0u64);
+            let mut client = OcuMcpClient::start_with_linux_context(
+                resolved_rel_explicit.clone(),
+                "owner-rel-test".to_string(),
+                None,
+                Some(spawn_ctx.clone()),
+                Instant::now() + Duration::from_secs(3),
+                &mut crx,
+                false,
+            )
+            .await
+            .unwrap();
+            client.close().await;
+            assert!(daemon_ocu_marker.exists(), "must execute checked daemon_cwd binary");
+            assert!(!home_ocu_marker.exists(), "must NEVER execute decoy inside target_home");
+
+            // Passing an unanchored relative path directly to Linux OcuMcpClient::spawn must fail closed.
+            let unanchored_err = OcuMcpClient::start_with_linux_context(
+                PathBuf::from("rel_sub/open-computer-use"),
+                "owner-rel-reject".to_string(),
+                None,
+                Some(spawn_ctx),
+                Instant::now() + Duration::from_secs(3),
+                &mut crx,
+                false,
+            )
+            .await;
+            assert!(
+                matches!(unanchored_err, Err(ref e) if e == "open_computer_use_helper_unavailable"),
+                "unanchored relative binary must fail closed: {:?}",
+                unanchored_err.err()
+            );
+            assert!(!home_ocu_marker.exists());
+        }
+
+        // 2. Relative IMCODES_COMPUTER_USE_EXE that exists ONLY in target_home (missing in daemon_cwd),
+        // or traverses a 0700 locked directory in daemon_cwd, or has resolve_cwd=None MUST fail closed
+        // without falling back to public_bin candidates.
+        for bad_rel in [
+            "only_in_home/open-computer-use",
+            "locked_rel/link-ocu",
+            "rel_sub/../locked_rel/link-ocu",
+        ] {
+            let res = resolve_non_macos_open_computer_use_binary_with(
+                Some(&public_parent),
+                None,
+                None,
+                Some(bad_rel),
+                None,
+                Some(&daemon_cwd),
+                "linux",
+                "x86_64",
+                false,
+                |cand, is_explicit| {
+                    is_path_executable_by_unix_user_real_in(
+                        cand,
+                        Some(&daemon_cwd),
+                        other_uid,
+                        other_gid,
+                    ) && (is_explicit
+                        || is_path_trusted_root_chain_real_in(cand, Some(&daemon_cwd), 0))
+                },
+                |p| Ok(p.to_path_buf()),
+            );
+            assert_eq!(res, Err("open_computer_use_helper_unavailable"), "bad_rel={bad_rel}");
+        }
+        let no_cwd_explicit = resolve_non_macos_open_computer_use_binary_with(
+            Some(&public_parent),
+            None,
+            None,
+            Some("rel_sub/open-computer-use"),
+            None,
+            None,
+            "linux",
+            "x86_64",
+            false,
+            |cand, _| is_executable_file(cand),
+            |p| Ok(p.to_path_buf()),
+        );
+        assert_eq!(no_cwd_explicit, Err("open_computer_use_helper_unavailable"));
+
+        // 3. Relative state_dir / helper_dir / PATH anchor to absolute under daemon_cwd and enforce root trust chain.
+        let rel_path_nonroot = resolve_non_macos_open_computer_use_binary_with(
+            None,
+            None,
+            None,
+            None,
+            Some(std::ffi::OsStr::new("rel_sub")),
+            Some(&daemon_cwd),
+            "linux",
+            "x86_64",
+            false,
+            |cand, _| cand.is_absolute() && cand.starts_with(&root) && is_executable_file(cand),
+            |p| Ok(p.to_path_buf()),
+        )
+        .unwrap();
+        assert_eq!(rel_path_nonroot, daemon_rel_real);
+        assert!(rel_path_nonroot.is_absolute());
+
+        let rel_helper_nonroot = resolve_non_macos_open_computer_use_binary_with(
+            None,
+            None,
+            Some("rel_sub"),
+            None,
+            None,
+            Some(&daemon_cwd),
+            "linux",
+            "x86_64",
+            false,
+            |cand, _| cand.is_absolute() && cand.starts_with(&root) && is_executable_file(cand),
+            |p| Ok(p.to_path_buf()),
+        )
+        .unwrap();
+        assert_eq!(rel_helper_nonroot, daemon_rel_real);
+        assert!(rel_helper_nonroot.is_absolute());
+
+        // Under root trust check, relative candidates owned by non-root (daemon_cwd/rel_sub) MUST be rejected.
+        let rel_untrusted_rejected = resolve_non_macos_open_computer_use_binary_with(
+            Some(Path::new("rel_sub")),
+            None,
+            Some("rel_sub"),
+            None,
+            Some(std::ffi::OsStr::new("rel_sub")),
+            Some(&daemon_cwd),
+            "linux",
+            "x86_64",
+            false,
+            |cand, is_explicit| {
+                cand.starts_with(&root)
+                    && is_path_executable_by_unix_user_real_in(
+                        cand,
+                        Some(&daemon_cwd),
+                        other_uid,
+                        other_gid,
+                    )
+                    && (is_explicit
+                        || is_path_trusted_root_chain_real_in(cand, Some(&daemon_cwd), 0))
+            },
+            |p| Ok(p.to_path_buf()),
+        );
+        assert_eq!(rel_untrusted_rejected, Err("open_computer_use_helper_unavailable"));
 
         let _ = std::fs::remove_dir_all(&root);
     }
