@@ -8,6 +8,7 @@ import {
   SHORTCUT_SLOTS,
   applyMacVoiceInlineModifier,
   applyMainTabQuickModifiers,
+  applyServerQuickModifiers,
   applyShortcutSlotOverride,
   applySubSessionQuickModifiers,
   applyTaskPairSplitModifiers,
@@ -21,6 +22,7 @@ import {
   formatSubSessionQuickModifierKeycaps,
   getDefaultMainTabQuickModifiers,
   getDefaultSecondaryShortcuts,
+  getDefaultServerQuickModifiers,
   getDefaultShortcutForSlot,
   getDefaultShortcuts,
   getDefaultSubSessionQuickModifiers,
@@ -32,6 +34,7 @@ import {
   resolveKeyboardShortcutSlots,
   resolveMacVoiceInlineModifier,
   resolveMainTabQuickModifiers,
+  resolveServerQuickModifiers,
   resolveSubSessionQuickModifiers,
   resolveTaskPairSplitModifiers,
   sanitizeShortcutOverrides,
@@ -85,9 +88,9 @@ const ACTION_LABELS: Record<ShortcutActionId, { titleKey: string; descKey: strin
   },
 };
 
-type ModifierGroupId = 'subsession' | 'taskPairSplit' | 'mainTab';
+type ModifierGroupId = 'server' | 'subsession' | 'taskPairSplit' | 'mainTab';
 
-const MODIFIER_GROUP_IDS: readonly ModifierGroupId[] = ['subsession', 'taskPairSplit', 'mainTab'];
+const MODIFIER_GROUP_IDS: readonly ModifierGroupId[] = ['server', 'subsession', 'taskPairSplit', 'mainTab'];
 
 const MODIFIER_GROUP_HANDLERS: Record<ModifierGroupId, {
   titleKey: string;
@@ -98,6 +101,12 @@ const MODIFIER_GROUP_HANDLERS: Record<ModifierGroupId, {
     modifiers: readonly ShortcutModifierKey[],
   ) => KeyboardShortcutOverrides;
 }> = {
+  server: {
+    titleKey: 'settings.shortcuts.server_quick.title',
+    getDefault: getDefaultServerQuickModifiers,
+    resolve: resolveServerQuickModifiers,
+    apply: applyServerQuickModifiers,
+  },
   subsession: {
     titleKey: 'settings.shortcuts.subsession_quick.title',
     getDefault: getDefaultSubSessionQuickModifiers,
@@ -311,6 +320,21 @@ function KeyboardShortcutsSectionInner({
     [mainTabModifiers, isMac, defaultMainTabModifiers],
   );
 
+  const serverQuickModifiers = useMemo(
+    () => resolveServerQuickModifiers(cleanOverrides),
+    [cleanOverrides],
+  );
+  const defaultServerQuickModifiers = useMemo(() => getDefaultServerQuickModifiers(), []);
+  const isCustomServerQuickModifiers = !areShortcutModifiersEqual(
+    serverQuickModifiers,
+    defaultServerQuickModifiers,
+    defaultServerQuickModifiers,
+  );
+  const serverQuickModifierCaps = useMemo(
+    () => formatShortcutModifierKeycaps(serverQuickModifiers, isMac, defaultServerQuickModifiers),
+    [serverQuickModifiers, isMac, defaultServerQuickModifiers],
+  );
+
   const formatTargetLabel = (target: ShortcutSlotTarget) => {
     const actionLabel = t(ACTION_LABELS[target.action].titleKey as 'settings.shortcuts.actions.server_prev.title');
     const slotLabel = t(
@@ -321,11 +345,13 @@ function KeyboardShortcutsSectionInner({
 
   const { modifierGroupConflicts, actionDigitGroupConflicts } = useMemo(() => {
     const resolvedByGroup: Record<ModifierGroupId, ShortcutModifierKey[]> = {
+      server: serverQuickModifiers,
       subsession: subSessionModifiers,
       taskPairSplit: taskPairSplitModifiers,
       mainTab: mainTabModifiers,
     };
     const groupConflictLists: Record<ModifierGroupId, string[]> = {
+      server: [],
       subsession: [],
       taskPairSplit: [],
       mainTab: [],
@@ -371,7 +397,7 @@ function KeyboardShortcutsSectionInner({
       modifierGroupConflicts: outGroups,
       actionDigitGroupConflicts: actionLists,
     };
-  }, [subSessionModifiers, taskPairSplitModifiers, mainTabModifiers, resolvedSlots, t]);
+  }, [serverQuickModifiers, subSessionModifiers, taskPairSplitModifiers, mainTabModifiers, resolvedSlots, t]);
 
   const macVoiceModifier = useMemo(
     () => resolveMacVoiceInlineModifier(cleanOverrides),
@@ -384,7 +410,8 @@ function KeyboardShortcutsSectionInner({
   );
 
   const hasAnyOverride = useMemo(
-    () => isCustomSubSessionModifiers
+    () => isCustomServerQuickModifiers
+      || isCustomSubSessionModifiers
       || isCustomTaskPairSplitModifiers
       || isCustomMainTabModifiers
       || isCustomMacVoiceModifier
@@ -393,6 +420,7 @@ function KeyboardShortcutsSectionInner({
           || resolvedSlots[id].secondary !== secondaryDefaults[id],
       ),
     [
+      isCustomServerQuickModifiers,
       isCustomSubSessionModifiers,
       isCustomTaskPairSplitModifiers,
       isCustomMainTabModifiers,
@@ -1006,6 +1034,27 @@ function KeyboardShortcutsSectionInner({
           );
         })}
       </div>
+
+      {renderModifierDigitSection({
+        group: 'server',
+        sectionTestId: 'server-quick-shortcuts-section',
+        previewTestId: 'server-quick-preview',
+        modTestIdPrefix: 'server-quick-mod',
+        recordTestId: 'server-quick-mod-record',
+        cancelTestId: 'server-quick-mod-cancel',
+        resetTestId: 'server-quick-mod-reset',
+        conflictTestId: 'server-quick-conflict',
+        titleKey: 'settings.shortcuts.server_quick.title',
+        descKey: 'settings.shortcuts.server_quick.desc',
+        openLabelKey: 'settings.shortcuts.server_quick.open_label',
+        modifiersAriaKey: 'settings.shortcuts.server_quick.modifiers_aria',
+        resetAriaKey: 'settings.shortcuts.server_quick.reset_aria',
+        recordAriaKey: 'settings.shortcuts.server_quick.record_aria',
+        conflictText: modifierGroupConflicts.server,
+        modifiers: serverQuickModifiers,
+        caps: serverQuickModifierCaps,
+        isCustom: isCustomServerQuickModifiers,
+      })}
 
       {renderModifierDigitSection({
         group: 'subsession',

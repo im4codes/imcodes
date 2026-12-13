@@ -74,7 +74,7 @@ export function ServerIconBar({
   const namesKey = servers.map((server) => server.name).join('\u0000');
   const labels = useMemo(() => buildServerIconLabels(servers.map((server) => server.name)), [namesKey]);
 
-  const renderServer = (server: ServerInfo, label: (typeof labels)[number]) => {
+  const renderServer = (server: ServerInfo, label: (typeof labels)[number], sequenceNumber?: number) => {
     const isActive = server.id === activeServerId;
     const presence = getServerPresence(server);
     const presenceColor = presence === 'online' ? '#4ade80' : presence === 'offline' ? '#475569' : '#94a3b8';
@@ -118,6 +118,15 @@ export function ServerIconBar({
           onServerContextMenu?.(server, e.clientX, e.clientY);
         }}
       >
+        {sequenceNumber !== undefined && (
+          <span
+            class="server-icon-seq"
+            data-testid={`server-icon-seq-${server.id}`}
+            aria-hidden="true"
+          >
+            {sequenceNumber}
+          </span>
+        )}
         <span class={`server-icon-letter server-icon-label-${label.size}`} aria-hidden="true">
           {label.lines.map((line, lineIndex) => <span key={lineIndex} class="server-icon-line">{line}</span>)}
         </span>
@@ -176,13 +185,15 @@ export function ServerIconBar({
     );
   };
   const foldedServers: { server: ServerInfo; label: (typeof labels)[number] }[] = [];
+  let visibleSequence = 0;
   const visibleIcons = servers.flatMap((server, index) => {
     const label = labels[index]!;
     if (foldedServerIds?.has(server.id)) {
       foldedServers.push({ server, label });
       return [];
     }
-    return [renderServer(server, label)];
+    visibleSequence += 1;
+    return [renderServer(server, label, visibleSequence)];
   });
 
   return (

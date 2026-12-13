@@ -5,14 +5,17 @@ import { describe, expect, it } from 'vitest';
 import {
   DEFAULT_MAC_VOICE_INLINE_MODIFIER,
   DEFAULT_MAIN_TAB_QUICK_MODIFIERS,
+  DEFAULT_SERVER_QUICK_MODIFIERS,
   DEFAULT_SUBSESSION_QUICK_MODIFIERS,
   DEFAULT_TASK_PAIR_SPLIT_MODIFIERS,
   applyMacVoiceInlineModifier,
   applyMainTabQuickModifiers,
+  applyServerQuickModifiers,
   applyShortcutSlotOverride,
   applySubSessionQuickModifiers,
   applyTaskPairSplitModifiers,
   areMainTabQuickModifiersEqual,
+  areServerQuickModifiersEqual,
   areSubSessionQuickModifiersEqual,
   canHandleGlobalNavigationShortcut,
   canHandleOpenSettingsShortcut,
@@ -31,11 +34,13 @@ import {
   formatSubSessionQuickModifierKeycaps,
   getDefaultMainTabQuickModifiers,
   getDefaultSecondaryShortcuts,
+  getDefaultServerQuickModifiers,
   getDefaultShortcuts,
   getDefaultSubSessionQuickModifiers,
   getDefaultTaskPairSplitModifiers,
   isMacPlatform,
   matchMainTabQuickShortcut,
+  matchServerQuickShortcut,
   matchesDesktopTerminalPasteShortcut,
   matchesOpenSettingsShortcut,
   matchesReservedAppShortcutForTerminal,
@@ -55,6 +60,7 @@ import {
   resolveKeyboardShortcutSlots,
   resolveMacVoiceInlineModifier,
   resolveMainTabQuickModifiers,
+  resolveServerQuickModifiers,
   resolveSubSessionQuickModifiers,
   resolveTaskPairSplitModifiers,
   sanitizeMacVoiceInlineModifier,
@@ -1132,6 +1138,76 @@ describe('keyboard-shortcuts core helpers', () => {
     expect(parseModifierDigitChord('Alt+j')).toBeNull();
   });
 
+  it('defaults serverQuickModifiers to Meta (Cmd/Win), supports overrides/reset, and matches Meta+Digit1..9 and custom modifiers', () => {
+    expect(DEFAULT_SERVER_QUICK_MODIFIERS).toEqual(['meta']);
+    expect(getDefaultServerQuickModifiers()).toEqual(['meta']);
+    expect(resolveServerQuickModifiers(undefined)).toEqual(['meta']);
+    expect(resolveServerQuickModifiers({ mainTabQuickModifiers: ['ctrl', 'alt'] })).toEqual(['meta']);
+    expect(resolveServerQuickModifiers({ serverQuickModifiers: [] })).toEqual(['meta']);
+
+    expect(sanitizeShortcutOverrides({ serverQuickModifiers: ['ctrl', 'meta'] })).toEqual({
+      serverQuickModifiers: ['ctrl', 'meta'],
+    });
+    expect(applyServerQuickModifiers({}, ['ctrl', 'alt'])).toEqual({
+      serverQuickModifiers: ['ctrl', 'alt'],
+    });
+    expect(applyServerQuickModifiers({ serverQuickModifiers: ['ctrl', 'alt'] }, ['meta'])).toEqual({});
+    expect(areServerQuickModifiersEqual(['meta'], ['meta'])).toBe(true);
+    expect(areServerQuickModifiersEqual(['meta'], ['ctrl', 'alt'])).toBe(false);
+
+    // Default Cmd/Win+1..9
+    expect(matchServerQuickShortcut({
+      key: '1',
+      code: 'Digit1',
+      ctrlKey: false,
+      altKey: false,
+      shiftKey: false,
+      metaKey: true,
+    }, ['meta'])).toEqual({ kind: 'selectServer', index: 0 });
+    expect(matchServerQuickShortcut({
+      key: '9',
+      code: 'Numpad9',
+      ctrlKey: false,
+      altKey: false,
+      shiftKey: false,
+      metaKey: true,
+    }, ['meta'])).toEqual({ kind: 'selectServer', index: 8 });
+    // Custom modifiers + digit rejection rules
+    expect(matchServerQuickShortcut({
+      key: '2',
+      code: 'Digit2',
+      ctrlKey: true,
+      altKey: true,
+      shiftKey: false,
+      metaKey: false,
+    }, ['ctrl', 'alt'])).toEqual({ kind: 'selectServer', index: 1 });
+    expect(matchServerQuickShortcut({
+      key: '0',
+      code: 'Digit0',
+      ctrlKey: false,
+      altKey: false,
+      shiftKey: false,
+      metaKey: true,
+    }, ['meta'])).toBeNull();
+    expect(matchServerQuickShortcut({
+      key: '1',
+      code: 'Digit1',
+      ctrlKey: false,
+      altKey: true,
+      shiftKey: false,
+      metaKey: true,
+    }, ['meta'])).toBeNull();
+    expect(matchServerQuickShortcut({
+      key: '1',
+      code: 'Digit1',
+      ctrlKey: false,
+      altKey: false,
+      shiftKey: false,
+      metaKey: true,
+      isComposing: true,
+    }, ['meta'])).toBeNull();
+  });
+
   it('allows non-text input controls and non-modal aria-modal="false" dialogs while blocking text inputs and modals', () => {
     const panel = document.createElement('div');
     panel.className = 'floating-panel';
@@ -1594,9 +1670,11 @@ describe('keyboard-shortcuts core helpers', () => {
       subSessionQuickModifiers: ['alt'],
       taskPairSplitModifiers: ['ctrl', 'shift'],
       mainTabQuickModifiers: ['ctrl'],
+      serverQuickModifiers: ['meta'],
       isMobile: false,
       hasBlockingOverlay: false,
     });
+    expect(matchesReservedAppShortcutForTerminal({ key: '1', code: 'Digit1', altKey: false, ctrlKey: false, shiftKey: false, metaKey: true, target: xtermTa } as unknown as KeyboardEvent)).toBe(true);
     expect(matchesReservedAppShortcutForTerminal({ key: '0', code: 'Digit0', altKey: false, ctrlKey: true, shiftKey: false, metaKey: false, target: xtermTa } as unknown as KeyboardEvent)).toBe(false);
     // Shortcut recording suppresses reservation
     const recorder = document.createElement('button');

@@ -166,6 +166,7 @@ import {
   isMacPlatform,
   matchMainTabQuickShortcut,
   matchNavigationShortcutBinding,
+  matchServerQuickShortcut,
   matchSubSessionQuickShortcut,
   matchTaskPairSplitQuickShortcut,
   matchesOpenSettingsShortcut,
@@ -178,6 +179,7 @@ import {
   resolveKeyboardShortcutSlots,
   resolveMacVoiceInlineModifier,
   resolveMainTabQuickModifiers,
+  resolveServerQuickModifiers,
   resolveSubSessionQuickModifiers,
   resolveTaskPairSplitModifiers,
   setActiveAppShortcutConfig,
@@ -5343,6 +5345,10 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   );
   const resolvedMainTabQuickModifiers = useMemo(
     () => resolveMainTabQuickModifiers(shortcutOverrides),
+    [shortcutOverrides],
+  );
+  const resolvedServerQuickModifiers = useMemo(
+    () => resolveServerQuickModifiers(shortcutOverrides),
     [shortcutOverrides],
   );
   const resolvedMacVoiceModifier = useMemo(
@@ -15721,11 +15727,14 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   resolvedTaskPairSplitModifiersRef.current = resolvedTaskPairSplitModifiers;
   const resolvedMainTabQuickModifiersRef = useRef(resolvedMainTabQuickModifiers);
   resolvedMainTabQuickModifiersRef.current = resolvedMainTabQuickModifiers;
+  const resolvedServerQuickModifiersRef = useRef(resolvedServerQuickModifiers);
+  resolvedServerQuickModifiersRef.current = resolvedServerQuickModifiers;
   setActiveAppShortcutConfig({
     slots: resolvedShortcutSlots,
     subSessionQuickModifiers: resolvedSubSessionQuickModifiers,
     taskPairSplitModifiers: resolvedTaskPairSplitModifiers,
     mainTabQuickModifiers: resolvedMainTabQuickModifiers,
+    serverQuickModifiers: resolvedServerQuickModifiers,
     isMobile,
     hasBlockingOverlay: hasBlockingNavigationOverlay,
   });
@@ -16130,6 +16139,55 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
 
   useEffect(() => () => cancelServerSwitchFocusGuard(), [cancelServerSwitchFocusGuard]);
 
+  const activateServerFromNav = useCallback((
+    targetServer: UnifiedServerItem,
+    shortcutKeycaps: readonly string[],
+  ) => {
+    const currentServerId = sharedOpenIntentRef.current?.serverId ?? selectedServerIdRef.current;
+    const hasActiveShare = selectedShareTargetNavRef.current !== null;
+    const targetPlan = targetServer.isSharedIn
+      ? resolvePreferredSharedEntryPlan(
+          sharedEntriesRef.current,
+          targetServer.id,
+          lastSharedEntryIdByServerRef.current.get(targetServer.id) ?? null,
+          targetServer.sharedEntry ?? null,
+          deniedSharedEntryIdsRef.current,
+        )
+      : null;
+    const targetSharedEntry = targetPlan?.entry ?? (targetServer.isSharedIn ? (targetServer.sharedEntry ?? null) : null);
+    const wasInDashboard = manualDashboardRef.current;
+    const wasInTaskMode = showTaskModeRef.current;
+    if (wasInTaskMode) {
+      setShowTaskMode(false);
+    }
+    const shouldActivate = targetServer.id !== currentServerId
+      || (hasActiveShare && !targetServer.isSharedIn)
+      || wasInDashboard
+      || wasInTaskMode;
+    if (!shouldActivate) return;
+
+    setServerSwitchWatermark((prev) => ({
+      serverId: targetServer.id,
+      serverName: targetServer.name || targetServer.id,
+      sharedEntryId: targetSharedEntry?.id ?? null,
+      switchKind: 'server',
+      shortcutKeycaps: [...shortcutKeycaps],
+      nonce: (prev?.nonce ?? 0) + 1,
+    }));
+    if (targetSharedEntry) {
+      armServerSwitchFocusGuard();
+      pendingServerSwitchScrollRef.current = targetServer.id;
+      void handleOpenSharedEntryNavRef.current(targetSharedEntry, {
+        preferredSessionName: targetPlan?.preferredSessionName,
+        fallbackEntry: targetPlan?.fallbackEntry,
+      });
+    } else {
+      armServerSwitchFocusGuard();
+      pendingServerSwitchScrollRef.current = targetServer.id;
+      void handleSelectServerNavRef.current(targetServer.id, targetServer.name);
+    }
+  }, [armServerSwitchFocusGuard]);
+
   const navigateServerByStep = useCallback((
     stepDelta: number,
     shortcutKeycaps: readonly string[],
@@ -16154,39 +16212,10 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     );
     const nextServer = nextId ? serversList.find((srv) => srv.id === nextId) : null;
     if (nextServer && (nextServer.id !== currentServerId || (hasActiveShare && !nextServer.isSharedIn))) {
-      const targetPlan = nextServer.isSharedIn
-        ? resolvePreferredSharedEntryPlan(
-            sharedEntriesRef.current,
-            nextServer.id,
-            lastSharedEntryIdByServerRef.current.get(nextServer.id) ?? null,
-            nextServer.sharedEntry ?? null,
-            deniedSharedEntryIdsRef.current,
-          )
-        : null;
-      const targetSharedEntry = targetPlan?.entry ?? (nextServer.isSharedIn ? (nextServer.sharedEntry ?? null) : null);
-      setServerSwitchWatermark((prev) => ({
-        serverId: nextServer.id,
-        serverName: nextServer.name || nextServer.id,
-        sharedEntryId: targetSharedEntry?.id ?? null,
-        switchKind: 'server',
-        shortcutKeycaps: [...shortcutKeycaps],
-        nonce: (prev?.nonce ?? 0) + 1,
-      }));
-      if (targetSharedEntry) {
-        armServerSwitchFocusGuard();
-        pendingServerSwitchScrollRef.current = nextServer.id;
-        void handleOpenSharedEntryNavRef.current(targetSharedEntry, {
-          preferredSessionName: targetPlan?.preferredSessionName,
-          fallbackEntry: targetPlan?.fallbackEntry,
-        });
-      } else {
-        armServerSwitchFocusGuard();
-        pendingServerSwitchScrollRef.current = nextServer.id;
-        void handleSelectServerNavRef.current(nextServer.id, nextServer.name);
-      }
+      activateServerFromNav(nextServer, shortcutKeycaps);
     }
     return true;
-  }, [armServerSwitchFocusGuard]);
+  }, [activateServerFromNav]);
 
   const navigateTabByStep = useCallback((
     stepDelta: number,
@@ -16248,7 +16277,10 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       const mainTabMatch = matched || quickSubMatch || pairSplitMatch
         ? null
         : matchMainTabQuickShortcut(e, resolvedMainTabQuickModifiersRef.current);
-      if (!matched && !quickSubMatch && !pairSplitMatch && !mainTabMatch) {
+      const serverMatch = matched || quickSubMatch || pairSplitMatch || mainTabMatch
+        ? null
+        : matchServerQuickShortcut(e, resolvedServerQuickModifiersRef.current);
+      if (!matched && !quickSubMatch && !pairSplitMatch && !mainTabMatch && !serverMatch) {
         if (matchesSidebarToggleShortcut(e, isMacPlatform())) {
           if (!canHandleSidebarToggleShortcut(e.target, document.activeElement, {
             isMobile,
@@ -16316,7 +16348,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
 
       const subId = focusedSubIdRef.current;
       const subRecord = subId ? subSessionsRef.current.find((item) => item.id === subId) : undefined;
-      const allowSurfaceFallbackToChat = Boolean(mainTabMatch)
+      const allowSurfaceFallbackToChat = Boolean(mainTabMatch || serverMatch)
         && (!selectedServerIdRef.current || manualDashboardRef.current || showTaskModeRef.current);
       const targetViewMode = resolveFocusedKeyboardViewMode({
         target: e.target,
@@ -16493,6 +16525,22 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         return;
       }
 
+      if (serverMatch) {
+        if (unfoldedServersNavRef.current.length === 0) return;
+        e.preventDefault();
+        e.stopPropagation();
+        e.stopImmediatePropagation?.();
+        suppressHoverPreviewsUntilPointerMove();
+        const targetServer = unfoldedServersNavRef.current[serverMatch.index];
+        if (!targetServer) return;
+        const keycaps = [
+          ...formatShortcutModifierKeycaps(resolvedServerQuickModifiersRef.current, isMacPlatform()),
+          String(serverMatch.index + 1),
+        ];
+        activateServerFromNav(targetServer, keycaps);
+        return;
+      }
+
       if (!matched) return;
       const shortcutKeycaps = formatShortcutKeycaps(matched.chord, isMacPlatform());
       if (matched.action === 'serverPrev' || matched.action === 'serverNext') {
@@ -16530,7 +16578,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       window.removeEventListener('keyup', onKeyUp, true);
       window.removeEventListener('blur', onBlur);
     };
-  }, [handleToggleSidebar, isMobile, markPinchHintUsed, navigateServerByStep, navigateTabByStep]);
+  }, [activateServerFromNav, handleToggleSidebar, isMobile, markPinchHintUsed, navigateServerByStep, navigateTabByStep]);
 
   useEffect(() => {
     const onOpenSettings = () => {
@@ -16546,6 +16594,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         || matchSubSessionQuickShortcut(e, resolvedSubSessionQuickModifiersRef.current)
         || matchTaskPairSplitQuickShortcut(e, resolvedTaskPairSplitModifiersRef.current)
         || matchMainTabQuickShortcut(e, resolvedMainTabQuickModifiersRef.current)
+        || matchServerQuickShortcut(e, resolvedServerQuickModifiersRef.current)
       ) {
         return;
       }

@@ -3309,4 +3309,20 @@ describe('styles.css regression contracts', () => {
     expect(cssWithoutComments).toMatch(/\.shortcut-btn-keyboard\.is-active\s*\{[^}]*border-color:/);
     expect(cssWithoutComments).toMatch(/\.shortcut-btn-paste\s+svg\s*\{[^}]*pointer-events:\s*none/);
   });
+
+  it('positions .server-icon-seq straddling the top-center border with sidebar gap clearance', () => {
+    const barRule = cssWithoutComments.match(/\.server-icon-bar\s*\{([^}]*)\}/)?.[1] ?? '';
+    expect(barRule).toContain('gap: 7px');
+
+    const seqRule = cssWithoutComments.match(/\.server-icon-seq\s*\{([^}]*)\}/)?.[1] ?? '';
+    expect(seqRule).toContain('position: absolute');
+    expect(seqRule).toContain('top: -6px');
+    expect(seqRule).toContain('left: 50%');
+    expect(seqRule).toContain('transform: translateX(-50%)');
+    expect(seqRule).toContain('pointer-events: none');
+
+    expect(cssWithoutComments).toMatch(/\.server-icon-active\s+\.server-icon-seq\s*\{[^}]*border-color:/);
+    expect(cssWithoutComments).toMatch(/\.layout\s+\.server-icon-seq\s*\{/);
+    expect(cssWithoutComments).toMatch(/\.layout\s+\.server-icon-active\s+\.server-icon-seq\s*\{/);
+  });
 });

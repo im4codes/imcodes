@@ -14377,7 +14377,7 @@ html.imcodes-window-dragging iframe { pointer-events: none !important; }
 /* ── Sidebar redesign (tasks 1.2-1.4) ────────────────────────────────────── */
 
 /* Server icon bar — narrow fixed-width vertical strip (Discord/Slack style) */
-.server-icon-bar { display: flex; flex-direction: column; align-items: center; width: 48px; min-width: 48px; background: repeating-linear-gradient(180deg, transparent 0 22px, rgba(125,211,252,0.026) 22px 23px), linear-gradient(180deg, #0b1220 0%, #070b13 100%); border-right: 1px solid rgba(34,211,238,0.18); padding: 8px 0; gap: 4px; overflow-y: auto; scrollbar-width: none; flex-shrink: 0; box-shadow: inset -1px 0 0 rgba(255,255,255,0.035), 8px 0 24px rgba(0,0,0,0.22); }
+.server-icon-bar { display: flex; flex-direction: column; align-items: center; width: 48px; min-width: 48px; background: repeating-linear-gradient(180deg, transparent 0 22px, rgba(125,211,252,0.026) 22px 23px), linear-gradient(180deg, #0b1220 0%, #070b13 100%); border-right: 1px solid rgba(34,211,238,0.18); padding: 11px 0 8px; gap: 7px; overflow-y: auto; scrollbar-width: none; flex-shrink: 0; box-shadow: inset -1px 0 0 rgba(255,255,255,0.035), 8px 0 24px rgba(0,0,0,0.22); }
 .server-icon-upgrade { position: absolute; right: 1px; top: 1px; color: #fde68a; font-size: 12px; animation: daemon-upgrade-pulse 1.2s ease-in-out infinite; }
 @media (prefers-reduced-motion: reduce) { .server-icon-upgrade { animation: none; } }
 .server-icon-bar::-webkit-scrollbar { display: none; }
@@ -14390,6 +14390,8 @@ html.imcodes-window-dragging iframe { pointer-events: none !important; }
 .server-icon-active:hover { background: linear-gradient(180deg, rgba(34,211,238,0.32), rgba(29,78,216,0.34)); border-radius: 11px; }
 .server-icon-letter { display: flex; flex-direction: column; align-items: center; justify-content: center; max-width: 100%; line-height: 1; pointer-events: none; }
 .server-icon-pin { position: absolute; left: 2px; top: 2px; z-index: 2; font-size: 9px; line-height: 1; pointer-events: none; }
+.server-icon-seq { position: absolute; top: -6px; left: 50%; transform: translateX(-50%); z-index: 2; display: inline-flex; align-items: center; justify-content: center; min-width: 15px; max-width: 24px; height: 12px; padding: 0 4px; border-radius: 999px; font-size: 8.5px; font-weight: 700; line-height: 1; font-variant-numeric: tabular-nums; box-sizing: border-box; pointer-events: none; background: rgba(11,19,35,0.98); border: 1px solid rgba(125,211,252,0.42); color: #bae6fd; box-shadow: 0 1px 4px rgba(0,0,0,0.45); }
+.server-icon-active .server-icon-seq { background: rgba(8,51,68,0.98); border-color: rgba(34,211,238,0.88); color: #ecfeff; box-shadow: 0 0 8px rgba(34,211,238,0.42); }
 /* Servers carry a short one- or two-line label (see shared/server-icon-label.ts) instead of one letter; the room is a little taller than the utility icons. */
 .server-icon.server-icon-server { height: 40px; }
 .server-icon-line { display: block; max-width: 34px; overflow: hidden; text-overflow: clip; white-space: nowrap; font-variant-numeric: tabular-nums; }
@@ -35615,6 +35617,19 @@ html.pro-unlocked .settings-page-root::-webkit-scrollbar-thumb:hover {
 .layout .server-icon-push-badge:not(.server-icon-push-badge-inline) {
   background: rgba(14, 17, 23, 0.94);
   box-shadow: 0 0 0 1px rgba(14, 17, 23, 0.96);
+}
+
+.layout .server-icon-seq {
+  background: rgba(18, 22, 28, 0.96);
+  border-color: rgba(255, 255, 255, 0.24);
+  color: #cbd5e1;
+  box-shadow: none;
+}
+
+.layout .server-icon-active .server-icon-seq {
+  background: rgba(28, 33, 41, 0.98);
+  border-color: rgba(255, 255, 255, 0.56);
+  color: #ffffff;
 }
 
 .layout .sidebar-header,

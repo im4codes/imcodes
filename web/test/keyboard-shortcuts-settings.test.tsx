@@ -92,6 +92,12 @@ vi.mock('react-i18next', () => ({
         'settings.shortcuts.main_tab_quick.modifiers_aria': 'Main tab quick switch shortcut modifier keys',
         'settings.shortcuts.main_tab_quick.reset_aria': 'Reset main tab quick switch shortcut modifiers',
         'settings.shortcuts.main_tab_quick.record_aria': 'Record main tab quick switch shortcut modifier combination',
+        'settings.shortcuts.server_quick.title': 'Server Quick Switch Shortcuts',
+        'settings.shortcuts.server_quick.desc': 'Choose modifiers for 1–9 server quick switch.',
+        'settings.shortcuts.server_quick.open_label': 'Switch to server #',
+        'settings.shortcuts.server_quick.modifiers_aria': 'Server quick switch shortcut modifier keys',
+        'settings.shortcuts.server_quick.reset_aria': 'Reset server quick switch shortcut modifiers',
+        'settings.shortcuts.server_quick.record_aria': 'Record server quick switch shortcut modifier combination',
         'settings.shortcuts.mac_voice.title': 'Mac App Inline Voice Input',
         'settings.shortcuts.mac_voice.desc': 'Double-tap modifier key to dictate directly inside composer.',
         'settings.shortcuts.mac_voice.trigger_label': 'Double-tap shortcut',
@@ -746,11 +752,59 @@ describe('SettingsPage shortcuts tab & interactive key recorder', () => {
     expect(screen.getByTestId('shortcut-conflict-tabNext').textContent).toContain('Main Tab Quick Switch Shortcuts');
     expect(screen.getByTestId('maintab-quick-conflict').textContent).toContain('Next Tab');
 
-    fireEvent.click(screen.getByTestId('maintab-mod-record'));
-    fireEvent.keyDown(document, { key: '1', code: 'Digit1', ctrlKey: true, altKey: true });
-    expect(screen.queryByTestId('shortcut-conflict-tabNext')).toBeNull();
-    expect(screen.queryByTestId('maintab-quick-conflict')).toBeNull();
-  });
+      fireEvent.click(screen.getByTestId('maintab-mod-record'));
+      fireEvent.keyDown(document, { key: '1', code: 'Digit1', ctrlKey: true, altKey: true });
+      expect(screen.queryByTestId('shortcut-conflict-tabNext')).toBeNull();
+      expect(screen.queryByTestId('maintab-quick-conflict')).toBeNull();
+    });
+
+    it('renders Cmd/Win defaults, records/toggles modifiers, detects conflicts, and resets server quick switch shortcuts', () => {
+      // Non-Mac defaults to Win 1–9
+      const nonMacView = render(<KeyboardShortcutsSection isMacOverride={false} />);
+      expect(screen.getByTestId('server-quick-shortcuts-section')).toBeTruthy();
+      expect(screen.getByTestId('server-quick-mod-meta').getAttribute('aria-pressed')).toBe('true');
+      expect((screen.getByTestId('server-quick-mod-meta') as HTMLButtonElement).disabled).toBe(true);
+      expect(screen.getByTestId('server-quick-preview').textContent).toContain('Win');
+      expect(screen.getByTestId('server-quick-preview').textContent).toContain('1–9');
+      expect(screen.queryByTestId('server-quick-mod-reset')).toBeNull();
+      nonMacView.unmount();
+
+      // macOS defaults to ⌘ 1–9
+      render(<KeyboardShortcutsSection isMacOverride={true} />);
+      const serverSection = screen.getByTestId('server-quick-shortcuts-section');
+      expect(screen.getByTestId('server-quick-preview').textContent).toContain('⌘');
+      expect(screen.getByTestId('server-quick-preview').textContent).toContain('1–9');
+
+      // Record Ctrl+Alt via recorder
+      fireEvent.click(screen.getByTestId('server-quick-mod-record'));
+      expect(serverSection.getAttribute('data-shortcut-recording')).toBe('true');
+      fireEvent.keyDown(document, { key: '2', code: 'Digit2', ctrlKey: true, altKey: true });
+      expect(serverSection.getAttribute('data-shortcut-recording')).toBeNull();
+      expect(screen.getByTestId('server-quick-mod-ctrl').getAttribute('aria-pressed')).toBe('true');
+      expect(screen.getByTestId('server-quick-mod-alt').getAttribute('aria-pressed')).toBe('true');
+      expect(saveUserPrefMock).toHaveBeenCalledWith(
+        KEYBOARD_SHORTCUTS_PREF_KEY,
+        expect.stringContaining('"serverQuickModifiers":["ctrl","alt"]'),
+        expect.anything(),
+      );
+
+      // Colliding with mainTab (Ctrl) shows conflict warning on both sections
+      fireEvent.click(screen.getByTestId('server-quick-mod-alt'));
+      expect(screen.getByTestId('server-quick-conflict').textContent).toContain('Main Tab Quick Switch Shortcuts');
+      expect(screen.getByTestId('maintab-quick-conflict').textContent).toContain('Server Quick Switch Shortcuts');
+
+      // Reset restores ['meta'] and clears conflicts
+      fireEvent.click(screen.getByTestId('server-quick-mod-reset'));
+      expect(screen.getByTestId('server-quick-mod-meta').getAttribute('aria-pressed')).toBe('true');
+      expect(screen.queryByTestId('server-quick-conflict')).toBeNull();
+      expect(screen.queryByTestId('server-quick-mod-reset')).toBeNull();
+
+      // Cross-conflict with single-slot Meta+1
+      fireEvent.click(screen.getByTestId('shortcut-record-serverNext'));
+      fireEvent.keyDown(document, { key: '1', code: 'Digit1', metaKey: true });
+      expect(screen.getByTestId('shortcut-conflict-serverNext').textContent).toContain('Server Quick Switch Shortcuts');
+      expect(screen.getByTestId('server-quick-conflict').textContent).toContain('Next Server');
+    });
 
   it('arms PC App suppression before entering active recording, releases on exit/unmount, and handles late/cancelled deferred acks safely', async () => {
     let resolveDeferred!: (value: boolean) => void;

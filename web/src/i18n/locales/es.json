@@ -2791,6 +2791,14 @@
         "reset_aria": "Restablecer modificadores de vista dividida de tareas",
         "record_aria": "Grabar combinación de modificadores para vista dividida de tareas"
       },
+      "server_quick": {
+        "title": "Atajos rápidos de cambio de servidor",
+        "desc": "Elige las teclas modificadoras que se combinan con 1–9 para cambiar directamente al servidor numerado en la barra lateral de escritorio (por defecto Cmd en macOS y Win en Windows/Linux).",
+        "open_label": "Cambiar al servidor #",
+        "modifiers_aria": "Teclas modificadoras para cambio rápido de servidor",
+        "reset_aria": "Restablecer modificadores de cambio rápido de servidor",
+        "record_aria": "Grabar combinación de modificadores para cambio rápido de servidor"
+      },
       "main_tab_quick": {
         "title": "Atajos rápidos de pestaña principal",
         "desc": "Elige las teclas modificadoras que se combinan con 1–9 para cambiar a la pestaña principal numerada, o púlsalo de nuevo en la pestaña activa para contraer subsesiones flotantes (por defecto Ctrl).",

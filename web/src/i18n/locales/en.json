@@ -2791,6 +2791,14 @@
         "reset_aria": "Reset task pair split view shortcut modifiers",
         "record_aria": "Record task pair split view shortcut modifier combination"
       },
+      "server_quick": {
+        "title": "Server Quick Switch Shortcuts",
+        "desc": "Choose which modifier keys combine with number keys 1–9 to switch directly to the numbered server in the desktop sidebar (default Cmd on macOS, Win on Windows/Linux).",
+        "open_label": "Switch to server #",
+        "modifiers_aria": "Server quick switch shortcut modifier keys",
+        "reset_aria": "Reset server quick switch shortcut modifiers",
+        "record_aria": "Record server quick switch shortcut modifier combination"
+      },
       "main_tab_quick": {
         "title": "Main Tab Quick Switch Shortcuts",
         "desc": "Choose which modifier keys combine with number keys 1–9 to switch to the numbered main tab, or press again on the active tab to collapse floating sub-sessions (default Ctrl).",

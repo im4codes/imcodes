@@ -795,6 +795,9 @@ vi.mock('../src/pages/SettingsPage.js', () => ({
       <button onClick={() => onChangeShortcutOverrides?.({ mainTabQuickModifiers: ['ctrl', 'alt'] })}>
         settings-maintab-ctrl-alt
       </button>
+      <button onClick={() => onChangeShortcutOverrides?.({ serverQuickModifiers: ['ctrl', 'alt'] })}>
+        settings-server-ctrl-alt
+      </button>
       <button onClick={() => onChangeShortcutOverrides?.({ subSessionCloseAll: 'Alt+Shift+x' })}>
         settings-close-all-alt-shift-x
       </button>
@@ -27619,4 +27622,135 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
       nativeState.value = false;
     }
   }, 20000);
+
+  it('switches desktop servers via Cmd/Win+1..9 with ServerSwitchWatermark, exits Task Mode, handles shared servers, and respects custom modifiers and guards', async () => {
+    const originalPlatform = navigator.platform;
+    Object.defineProperty(navigator, 'platform', { configurable: true, value: 'MacIntel' });
+
+    const sharedBetaEntry = {
+      id: 'share-srv-3',
+      serverId: 'srv-shared',
+      serverName: 'Shared Gamma',
+      role: 'participant' as const,
+      status: 'active' as const,
+      targetLabel: 'Shared Gamma',
+      lastHeartbeatAt: Date.now(),
+      target: { kind: 'server' as const, serverId: 'srv-shared' },
+    };
+    discoverSharedEntriesMock.mockResolvedValue([sharedBetaEntry]);
+    openSharedEntryMock.mockResolvedValue({
+      server: { id: 'srv-shared', name: 'Shared Gamma', status: 'active', lastHeartbeatAt: Date.now() },
+      target: sharedBetaEntry.target,
+      coverage: {
+        effectiveRole: 'participant',
+        historyCutoffAt: 0,
+        nextCoverageRecheckAt: null,
+        coveringShareIds: ['share-srv-3'],
+        primaryShareId: 'share-srv-3',
+        authorizedAt: Date.now(),
+      },
+      sessions: [
+        { sessionName: 'deck_shared_gamma', title: 'Gamma', state: 'idle', agentType: 'codex-sdk', activeDispatchId: null, supervisionMode: null },
+      ],
+      subSessions: [],
+    });
+
+    try {
+      apiFetchMock.mockImplementation(async (path: string) => {
+        if (path === '/api/auth/user/me') return { id: 'user-1' };
+        if (path === '/api/server') {
+          return {
+            servers: [
+              serverList().servers[0],
+              { id: 'srv-2', name: 'Beta Server', status: 'online', lastHeartbeatAt: Date.now(), createdAt: Date.now() },
+            ],
+          };
+        }
+        if (path === '/api/server/srv-1/sessions') {
+          return {
+            sessions: [
+              { name: 'deck_alpha_brain', project_name: 'alpha', role: 'brain', agent_type: 'codex-sdk', runtime_type: 'transport', project_dir: '/work/alpha', state: 'idle' },
+            ],
+          };
+        }
+        if (path === '/api/server/srv-2/sessions') {
+          return {
+            sessions: [
+              { name: 'deck_beta_brain', project_name: 'beta', role: 'brain', agent_type: 'codex-sdk', runtime_type: 'transport', project_dir: '/work/beta', state: 'idle' },
+            ],
+          };
+        }
+        if (path.startsWith('/api/watch/sessions')) return { sessions: [] };
+        return {};
+      });
+
+      localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+      localStorage.setItem('rcc_server', 'srv-1');
+      localStorage.setItem('rcc_session', 'deck_alpha_brain');
+
+      const { App } = await importApp();
+      render(<App />);
+
+      const alphaComposer = await screen.findByTestId('pane-composer-deck_alpha_brain');
+      await waitFor(() => expect(document.activeElement).toBe(alphaComposer));
+      await screen.findByText('server-select-srv-shared');
+
+      // IME composing must NOT steal Meta+2
+      const imeEvt = new KeyboardEvent('keydown', { key: '2', code: 'Digit2', metaKey: true, isComposing: true, bubbles: true, cancelable: true });
+      alphaComposer.dispatchEvent(imeEvt);
+      expect(imeEvt.defaultPrevented).toBe(false);
+      expect(screen.getByTestId('session-pane-deck_alpha_brain').getAttribute('data-is-active')).toBe('true');
+
+      // Out-of-range Meta+9 is consumed safely without throwing or switching
+      const oobEvt = new KeyboardEvent('keydown', { key: '9', code: 'Digit9', metaKey: true, bubbles: true, cancelable: true });
+      alphaComposer.dispatchEvent(oobEvt);
+      expect(oobEvt.defaultPrevented).toBe(true);
+      expect(screen.getByTestId('session-pane-deck_alpha_brain').getAttribute('data-is-active')).toBe('true');
+
+      // Default Meta+2 switches to owned Beta Server (srv-2) with watermark [⌘, 2]
+      const meta2Evt = new KeyboardEvent('keydown', { key: '2', code: 'Digit2', metaKey: true, bubbles: true, cancelable: true });
+      alphaComposer.dispatchEvent(meta2Evt);
+      expect(meta2Evt.defaultPrevented).toBe(true);
+      await waitFor(() => {
+        expect(screen.getByTestId('session-pane-deck_beta_brain').getAttribute('data-is-active')).toBe('true');
+      });
+      const wm2 = await screen.findByTestId('server-switch-watermark');
+      expect(wm2.getAttribute('data-switch-kind')).toBe('server');
+      expect(screen.getByTestId('server-switch-watermark-server').textContent).toBe('Beta Server');
+      expect([...wm2.querySelectorAll('.server-switch-watermark-kbd')].map((k) => k.textContent)).toEqual(['⌘', '2']);
+
+      // Open Task Mode, then Meta+3 switches directly to shared server slot #3 (srv-shared) and closes Task Mode
+      fireEvent.click(await screen.findByTestId('desktop-task-mode-btn'));
+      expect(await screen.findByTestId('global-task-mode-overlay')).toBeTruthy();
+      const meta3Evt = new KeyboardEvent('keydown', { key: '3', code: 'Digit3', metaKey: true, bubbles: true, cancelable: true });
+      window.dispatchEvent(meta3Evt);
+      expect(meta3Evt.defaultPrevented).toBe(true);
+      await waitFor(() => {
+        expect(screen.queryByTestId('global-task-mode-overlay')).toBeNull();
+        expect(openSharedEntryMock).toHaveBeenCalledWith(sharedBetaEntry.target);
+        expect(screen.getByTestId('session-pane-deck_shared_gamma').getAttribute('data-is-active')).toBe('true');
+      });
+      const wm3 = await screen.findByTestId('server-switch-watermark');
+      expect(screen.getByTestId('server-switch-watermark-server').textContent).toBe('Shared Gamma');
+      expect([...wm3.querySelectorAll('.server-switch-watermark-kbd')].map((k) => k.textContent)).toEqual(['⌘', '3']);
+
+      // Customize serverQuickModifiers to ['ctrl', 'alt']: plain Meta+1 stops switching, Ctrl+Alt+1 switches back to srv-1
+      fireEvent.click(screen.getByText('server-settings'));
+      fireEvent.click(await screen.findByText('settings-server-ctrl-alt'));
+      fireEvent.click(screen.getByText('settings-back'));
+
+      const ignoredMeta1 = new KeyboardEvent('keydown', { key: '1', code: 'Digit1', metaKey: true, bubbles: true, cancelable: true });
+      window.dispatchEvent(ignoredMeta1);
+      expect(ignoredMeta1.defaultPrevented).toBe(false);
+
+      const customCtrlAlt1 = new KeyboardEvent('keydown', { key: '¡', code: 'Digit1', ctrlKey: true, altKey: true, bubbles: true, cancelable: true });
+      window.dispatchEvent(customCtrlAlt1);
+      expect(customCtrlAlt1.defaultPrevented).toBe(true);
+      await waitFor(() => {
+        expect(screen.getByTestId('session-pane-deck_alpha_brain').getAttribute('data-is-active')).toBe('true');
+      });
+    } finally {
+      Object.defineProperty(navigator, 'platform', { configurable: true, value: originalPlatform });
+    }
+  }, 20_000);
 });

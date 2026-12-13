@@ -202,4 +202,34 @@ describe('ServerIconBar labels', () => {
     expect(onDownloads).toHaveBeenCalledTimes(1);
     expect(onSettings).not.toHaveBeenCalled();
   });
+
+  it('renders 1-based top-center sequence badges on visible unfolded servers, handles 10+ servers, and skips folded items', () => {
+    const props = {
+      servers: NAMES.map((name, i) => server(`s${i}`, name)),
+      activeServerId: 's1',
+      pinnedServerIds: new Set(['s0']),
+      onSelectServer: () => {},
+      onToggleFolded: () => {},
+    };
+    const { container, rerender } = render(<ServerIconBar {...props} />);
+
+    // All 10 visible servers get sequential badges 1..10 including 2-digit '10'
+    NAMES.forEach((_name, i) => {
+      const seq = container.querySelector(`[data-testid="server-icon-seq-s${i}"]`);
+      expect(seq?.textContent).toBe(String(i + 1));
+      expect(seq?.classList.contains('server-icon-seq')).toBe(true);
+      expect(seq?.getAttribute('aria-hidden')).toBe('true');
+    });
+
+    // Pin on s0 stays intact alongside top-center seq badge
+    expect(container.querySelector('button[aria-label="vm-124"] .server-icon-pin')?.textContent).toBe('📌');
+
+    // Folding s1 and opening the fold drawer renumbers visible servers 1..9 and omits badge on folded drawer item
+    rerender(<ServerIconBar {...props} foldedServerIds={new Set(['s1'])} foldedOpen />);
+    expect(container.querySelector('[data-testid="server-icon-seq-s0"]')?.textContent).toBe('1');
+    expect(container.querySelector('[data-testid="server-icon-seq-s1"]')).toBeNull();
+    expect(container.querySelector('[data-testid="server-icon-seq-s2"]')?.textContent).toBe('2');
+    expect(container.querySelector('[data-testid="server-icon-seq-s9"]')?.textContent).toBe('9');
+    expect(container.querySelector('button[aria-label="vm-125"]')?.textContent).toContain('VM125');
+  });
 });

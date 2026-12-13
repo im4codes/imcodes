@@ -61,6 +61,7 @@ export const SHORTCUT_MODIFIER_KEYS: readonly ShortcutModifierKey[] = ['ctrl', '
 export const DEFAULT_SUBSESSION_QUICK_MODIFIERS: readonly ShortcutModifierKey[] = ['alt'];
 export const DEFAULT_TASK_PAIR_SPLIT_MODIFIERS: readonly ShortcutModifierKey[] = ['ctrl', 'shift'];
 export const DEFAULT_MAIN_TAB_QUICK_MODIFIERS: readonly ShortcutModifierKey[] = ['ctrl'];
+export const DEFAULT_SERVER_QUICK_MODIFIERS: readonly ShortcutModifierKey[] = ['meta'];
 export type MacVoiceInlineModifier = ShortcutModifierKey | null;
 export const DEFAULT_MAC_VOICE_INLINE_MODIFIER: ShortcutModifierKey = 'shift';
 
@@ -69,6 +70,7 @@ export type KeyboardShortcutOverrides = Partial<Record<ShortcutActionId, string 
   subSessionQuickModifiers?: ShortcutModifierKey[];
   taskPairSplitModifiers?: ShortcutModifierKey[];
   mainTabQuickModifiers?: ShortcutModifierKey[];
+  serverQuickModifiers?: ShortcutModifierKey[];
   macVoiceInlineModifier?: MacVoiceInlineModifier;
 };
 
@@ -458,6 +460,12 @@ export function sanitizeShortcutOverrides(raw: unknown): KeyboardShortcutOverrid
     const cleanMainTabModifiers = sanitizeSubSessionQuickModifiers(input.mainTabQuickModifiers);
     if (cleanMainTabModifiers) {
       out.mainTabQuickModifiers = cleanMainTabModifiers;
+    }
+  }
+  if ('serverQuickModifiers' in input) {
+    const cleanServerModifiers = sanitizeSubSessionQuickModifiers(input.serverQuickModifiers);
+    if (cleanServerModifiers) {
+      out.serverQuickModifiers = cleanServerModifiers;
     }
   }
   if ('macVoiceInlineModifier' in input) {
@@ -1028,6 +1036,7 @@ export interface ActiveAppShortcutConfig {
   subSessionQuickModifiers: ShortcutModifierKey[];
   taskPairSplitModifiers: ShortcutModifierKey[];
   mainTabQuickModifiers: ShortcutModifierKey[];
+  serverQuickModifiers: ShortcutModifierKey[];
   isMobile: boolean;
   hasBlockingOverlay: boolean;
 }
@@ -1055,6 +1064,7 @@ function getEffectiveAppShortcutConfig(): ActiveAppShortcutConfig {
     subSessionQuickModifiers: getDefaultSubSessionQuickModifiers(),
     taskPairSplitModifiers: getDefaultTaskPairSplitModifiers(),
     mainTabQuickModifiers: getDefaultMainTabQuickModifiers(),
+    serverQuickModifiers: getDefaultServerQuickModifiers(),
     isMobile: false,
     hasBlockingOverlay: false,
   };
@@ -1120,6 +1130,7 @@ export function matchesReservedAppShortcutForTerminal(
     matchSubSessionQuickShortcut(keyEventForMatch, cfg.subSessionQuickModifiers)
     || matchTaskPairSplitQuickShortcut(keyEventForMatch, cfg.taskPairSplitModifiers)
     || matchMainTabQuickShortcut(keyEventForMatch, cfg.mainTabQuickModifiers)
+    || matchServerQuickShortcut(keyEventForMatch, cfg.serverQuickModifiers)
   ) {
     return canHandleGlobalNavigationShortcut(target, activeElement, {
       hasBlockingOverlay: cfg.hasBlockingOverlay,
@@ -1341,7 +1352,7 @@ function areModifierCombinationsEqual(
 
 function applyModifierCombinationOverride(
   overrides: KeyboardShortcutOverrides | null | undefined,
-  key: 'subSessionQuickModifiers' | 'taskPairSplitModifiers' | 'mainTabQuickModifiers',
+  key: 'subSessionQuickModifiers' | 'taskPairSplitModifiers' | 'mainTabQuickModifiers' | 'serverQuickModifiers',
   modifiers: readonly ShortcutModifierKey[],
   defaultModifiers: readonly ShortcutModifierKey[],
 ): KeyboardShortcutOverrides {
@@ -1368,6 +1379,11 @@ export function getDefaultTaskPairSplitModifiers(): ShortcutModifierKey[] {
 /** Return the default modifier combination (`Ctrl`) for main session tab digit shortcuts. */
 export function getDefaultMainTabQuickModifiers(): ShortcutModifierKey[] {
   return [...DEFAULT_MAIN_TAB_QUICK_MODIFIERS];
+}
+
+/** Return the default modifier combination (`Meta` — Cmd on macOS, Win on Windows/Linux) for server digit shortcuts. */
+export function getDefaultServerQuickModifiers(): ShortcutModifierKey[] {
+  return [...DEFAULT_SERVER_QUICK_MODIFIERS];
 }
 
 /** Sanitize a candidate modifier list into canonical non-empty `ShortcutModifierKey[]` order, or `undefined`. */
@@ -1407,6 +1423,14 @@ export function areMainTabQuickModifiersEqual(
   return areModifierCombinationsEqual(a, b, DEFAULT_MAIN_TAB_QUICK_MODIFIERS);
 }
 
+/** Check whether two server quick-switch modifier combinations represent the exact same modifier set. */
+export function areServerQuickModifiersEqual(
+  a: readonly ShortcutModifierKey[],
+  b: readonly ShortcutModifierKey[],
+): boolean {
+  return areModifierCombinationsEqual(a, b, DEFAULT_SERVER_QUICK_MODIFIERS);
+}
+
 /** Resolve active sub-session quick-shortcut modifiers from stored overrides (defaults to `['alt']`). */
 export function resolveSubSessionQuickModifiers(
   overrides: KeyboardShortcutOverrides | null | undefined,
@@ -1426,6 +1450,13 @@ export function resolveMainTabQuickModifiers(
   overrides: KeyboardShortcutOverrides | null | undefined,
 ): ShortcutModifierKey[] {
   return sanitizeSubSessionQuickModifiers(overrides?.mainTabQuickModifiers) ?? getDefaultMainTabQuickModifiers();
+}
+
+/** Resolve active server quick-switch modifiers from stored overrides (defaults to `['meta']`). */
+export function resolveServerQuickModifiers(
+  overrides: KeyboardShortcutOverrides | null | undefined,
+): ShortcutModifierKey[] {
+  return sanitizeSubSessionQuickModifiers(overrides?.serverQuickModifiers) ?? getDefaultServerQuickModifiers();
 }
 
 /** Update `subSessionQuickModifiers` on an override object, omitting it when back to default `['alt']`. */
@@ -1464,6 +1495,19 @@ export function applyMainTabQuickModifiers(
     'mainTabQuickModifiers',
     modifiers,
     DEFAULT_MAIN_TAB_QUICK_MODIFIERS,
+  );
+}
+
+/** Update `serverQuickModifiers` on an override object, omitting it when back to default `['meta']`. */
+export function applyServerQuickModifiers(
+  overrides: KeyboardShortcutOverrides | null | undefined,
+  modifiers: readonly ShortcutModifierKey[],
+): KeyboardShortcutOverrides {
+  return applyModifierCombinationOverride(
+    overrides,
+    'serverQuickModifiers',
+    modifiers,
+    DEFAULT_SERVER_QUICK_MODIFIERS,
   );
 }
 
@@ -1509,6 +1553,7 @@ export function parseModifierDigitChord(
 export type SubSessionQuickShortcutMatch = { kind: 'open'; index: number };
 export type TaskPairSplitQuickShortcutMatch = { kind: 'toggleSplit'; index: number };
 export type MainTabQuickShortcutMatch = { kind: 'selectMainTab'; index: number };
+export type ServerQuickShortcutMatch = { kind: 'selectServer'; index: number };
 
 export function extractDigitFromKeyboardEvent(
   e: Pick<KeyboardEvent, 'key' | 'code'>,
@@ -1595,6 +1640,22 @@ export function matchMainTabQuickShortcut(
 ): MainTabQuickShortcutMatch | null {
   const index = matchModifierDigitIndex(e, modifiers, DEFAULT_MAIN_TAB_QUICK_MODIFIERS);
   return index === null ? null : { kind: 'selectMainTab', index };
+}
+
+/**
+ * Match `<Modifier> + 1..9` (switch directly to N-th visible server in desktop sidebar)
+ * against the user's configured modifier combination (`['meta']` by default: Cmd+1..9 on macOS,
+ * Win+1..9 on Windows/Linux).
+ */
+export function matchServerQuickShortcut(
+  e: Pick<KeyboardEvent, 'key' | 'code' | 'metaKey' | 'ctrlKey' | 'altKey' | 'shiftKey'> & {
+    isComposing?: boolean;
+    keyCode?: number;
+  },
+  modifiers: readonly ShortcutModifierKey[],
+): ServerQuickShortcutMatch | null {
+  const index = matchModifierDigitIndex(e, modifiers, DEFAULT_SERVER_QUICK_MODIFIERS);
+  return index === null ? null : { kind: 'selectServer', index };
 }
 
 /**
