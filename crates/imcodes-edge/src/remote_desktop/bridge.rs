@@ -5283,6 +5283,23 @@ impl RemoteDesktopBridge for EdgeRemoteDesktopBridge {
         Box::pin(async move { self.status_snapshot().await })
     }
 
+    fn try_run_when_idle_sync(
+        &self,
+        action: Box<dyn FnOnce() -> Result<(), String> + Send>,
+    ) -> futures_util::future::BoxFuture<'_, Result<(), crate::extension::TryRunIdleError>> {
+        Box::pin(async move {
+            let core = self.inner.core.lock().await;
+            let fence = self.inner.fence.lock().unwrap();
+            if !core.active_connections_snapshot().is_empty()
+                || !fence.prepare_counts.is_empty()
+                || !fence.active_sessions.is_empty()
+            {
+                return Err(crate::extension::TryRunIdleError::ActiveSession);
+            }
+            action().map_err(crate::extension::TryRunIdleError::ActionFailed)
+        })
+    }
+
     fn set_local_access_paused(
         &self,
         paused: bool,
@@ -12112,6 +12129,45 @@ mod tests {
             bridge.reveal_local_password_impl().await.unwrap(),
             (original_pw, Some(1))
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn try_run_when_idle_sync_defers_while_prepare_or_active_session_exists() {
+        let dir = std::env::temp_dir().join(format!("rd-idle-sync-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let cfg = test_cfg(&dir);
+        let cred = Arc::new(Mutex::new(test_cred()));
+        let bridge = EdgeRemoteDesktopBridge::new(cfg, cred);
+
+        // Idle bridge executes synchronous action immediately
+        let ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ran_c = Arc::clone(&ran);
+        bridge
+            .try_run_when_idle_sync(Box::new(move || {
+                ran_c.store(true, Ordering::Release);
+                Ok(())
+            }))
+            .await
+            .expect("idle bridge must allow action");
+        assert!(ran.load(Ordering::Acquire));
+
+        // Active prepare reservation in FenceState blocks action with ActiveSession
+        {
+            let mut fence = bridge.inner.fence.lock().unwrap();
+            fence.prepare_counts.insert("sess_prepare_1".to_string(), 1);
+        }
+        let ran_blocked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ran_blocked_c = Arc::clone(&ran_blocked);
+        let res = bridge
+            .try_run_when_idle_sync(Box::new(move || {
+                ran_blocked_c.store(true, Ordering::Release);
+                Ok(())
+            }))
+            .await;
+        assert_eq!(res, Err(crate::extension::TryRunIdleError::ActiveSession));
+        assert!(!ran_blocked.load(Ordering::Acquire));
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -8,7 +8,7 @@
 //! and consumes any queued `macos-permission-onboarding.pending` marker via `crate::macos_privacy`.
 
 use crate::config::EdgeConfig;
-use crate::extension::RemoteDesktopBridge;
+use crate::extension::{RemoteDesktopBridge, TryRunIdleError};
 use serde::{Deserialize, Serialize};
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -23,6 +23,7 @@ pub const AIDESK_REFRESH_SETTLED_INTERVAL_MS: u64 = 60 * 60 * 1000;
 pub const AIDESK_REFRESH_MAX_ATTEMPTS_PER_VERSION: u32 = 3;
 pub const AIDESK_REFRESH_MIN_ATTEMPT_SPACING_MS: u64 = 10 * 60 * 1000;
 pub const AIDESK_REFRESH_TERMINATE_WAIT_MS: u64 = 5_000;
+pub const AIDESK_REFRESH_SHUTDOWN_FINALIZE_WAIT_MS: u64 = 1_000;
 pub const AIDESK_REFRESH_TERMINATE_POLL_MS: u64 = 250;
 pub const AIDESK_APP_REFRESH_STATE_FILE: &str = "aidesk-app-refresh.json";
 const QUIET_LOG_TICKS: u32 = 12;
@@ -41,6 +42,7 @@ pub enum AideskAppRefreshReason {
     TerminateTimeout,
     LaunchFailed,
     UnsupportedPlatform,
+    Shutdown,
     Error,
 }
 
@@ -59,6 +61,7 @@ impl AideskAppRefreshReason {
             Self::TerminateTimeout => "terminate_timeout",
             Self::LaunchFailed => "launch_failed",
             Self::UnsupportedPlatform => "unsupported_platform",
+            Self::Shutdown => "shutdown",
             Self::Error => "error",
         }
     }
@@ -321,8 +324,14 @@ pub fn next_aidesk_app_refresh_delay_ms(
     }
 }
 
-pub fn default_aidesk_app_refresh_state_path(state_dir: &Path) -> PathBuf {
-    state_dir.join(AIDESK_APP_REFRESH_STATE_FILE)
+/// Resolves the refresh state file path alongside `cfg.credential_path.parent()` when
+/// present and non-empty, falling back to `cfg.state_dir` otherwise.
+pub fn resolve_aidesk_app_refresh_state_path(cfg: &EdgeConfig) -> PathBuf {
+    cfg.credential_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(&cfg.state_dir)
+        .join(AIDESK_APP_REFRESH_STATE_FILE)
 }
 
 pub fn read_aidesk_app_refresh_state(path: &Path) -> AideskAppRefreshState {
@@ -354,33 +363,34 @@ pub fn write_aidesk_app_refresh_state(
     std::fs::create_dir_all(parent).map_err(|e| format!("aidesk_refresh_mkdir:{e}"))?;
     let serialized = serde_json::to_string(state).map_err(|e| format!("aidesk_refresh_json:{e}"))?;
     let temp = parent.join(format!(
-        "{AIDESK_APP_REFRESH_STATE_FILE}.{}.tmp",
-        std::process::id()
+        "{AIDESK_APP_REFRESH_STATE_FILE}.{}.{}.tmp",
+        std::process::id(),
+        uuid::Uuid::new_v4()
     ));
-    if let Ok(meta) = std::fs::symlink_metadata(&temp) {
-        if meta.file_type().is_symlink() {
-            return Err("aidesk_refresh_temp_symlink_forbidden".to_string());
-        }
-    }
-    #[cfg(unix)]
-    {
+    let write_res = (|| -> Result<(), String> {
         use std::io::Write;
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts
             .open(&temp)
             .map_err(|e| format!("aidesk_refresh_tmp_open:{e}"))?;
-        let _ = f.set_permissions(std::fs::Permissions::from_mode(0o600));
         f.write_all(format!("{serialized}\n").as_bytes())
             .map_err(|e| format!("aidesk_refresh_tmp_write:{e}"))?;
-    }
-    #[cfg(not(unix))]
-    {
-        std::fs::write(&temp, format!("{serialized}\n"))
-            .map_err(|e| format!("aidesk_refresh_tmp_write:{e}"))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&temp, std::fs::Permissions::from_mode(0o600));
+        }
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&temp);
+        return Err(err);
     }
     std::fs::rename(&temp, path).map_err(|e| {
         let _ = std::fs::remove_file(&temp);
@@ -407,10 +417,14 @@ pub trait AideskAppRefreshHooks: Send + Sync {
     fn terminate_wait_ms(&self) -> u64 {
         AIDESK_REFRESH_TERMINATE_WAIT_MS
     }
+    fn shutdown_finalize_wait_ms(&self) -> u64 {
+        AIDESK_REFRESH_SHUTDOWN_FINALIZE_WAIT_MS
+    }
     fn terminate_poll_ms(&self) -> u64 {
         AIDESK_REFRESH_TERMINATE_POLL_MS
     }
-    fn ensure_installed(&self) -> RefreshBoxFuture<'_, Result<(), String>>;
+    /// Returns `Ok(true)` when a bundle archive was newly installed/updated on disk.
+    fn ensure_installed(&self) -> RefreshBoxFuture<'_, Result<bool, String>>;
     fn resolve_user(&self) -> RefreshBoxFuture<'_, Option<MacosConsoleUser>>;
     fn read_installed_version<'a>(&'a self, app_path: &'a Path) -> RefreshBoxFuture<'a, Option<String>>;
     fn list_processes(&self) -> RefreshBoxFuture<'_, Result<String, String>>;
@@ -423,6 +437,16 @@ pub trait AideskAppRefreshHooks: Send + Sync {
     fn read_state(&self) -> AideskAppRefreshState;
     fn write_state(&self, state: &AideskAppRefreshState) -> Result<(), String>;
     fn terminate(&self, pid: u32) -> Result<(), String>;
+    /// Atomically verifies zero active/pending remote-desktop sessions and sends `SIGTERM`
+    /// synchronously within the same critical section.
+    fn try_terminate_if_idle(&self, pid: u32) -> RefreshBoxFuture<'_, Result<(), TryRunIdleError>> {
+        Box::pin(async move {
+            if self.active_connections().await > 0 {
+                return Err(TryRunIdleError::ActiveSession);
+            }
+            self.terminate(pid).map_err(TryRunIdleError::ActionFailed)
+        })
+    }
     fn is_alive(&self, pid: u32) -> bool;
     fn sleep(&self, ms: u64) -> RefreshBoxFuture<'_, ()>;
     fn launch<'a>(
@@ -431,6 +455,49 @@ pub trait AideskAppRefreshHooks: Send + Sync {
         app_path: &'a Path,
     ) -> RefreshBoxFuture<'a, Result<(), String>>;
     fn consume_pending_onboarding<'a>(&'a self, app_path: &'a Path) -> RefreshBoxFuture<'a, bool>;
+}
+
+fn is_shutdown(shutdown_rx: Option<&watch::Receiver<bool>>) -> bool {
+    shutdown_rx.is_some_and(|rx| *rx.borrow())
+}
+
+async fn wait_for_shutdown_signal(rx: &mut watch::Receiver<bool>) {
+    loop {
+        if *rx.borrow_and_update() {
+            return;
+        }
+        if rx.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
+async fn await_or_shutdown<T>(
+    shutdown_rx: Option<&mut watch::Receiver<bool>>,
+    fut: impl Future<Output = T>,
+) -> Option<T> {
+    match shutdown_rx {
+        None => Some(fut.await),
+        Some(rx) => {
+            if *rx.borrow() {
+                return None;
+            }
+            tokio::select! {
+                biased;
+                _ = wait_for_shutdown_signal(rx) => None,
+                val = fut => Some(val),
+            }
+        }
+    }
+}
+
+fn shutdown_refresh_result() -> AideskAppRefreshResult {
+    AideskAppRefreshResult {
+        decision: AideskAppRefreshDecision::None {
+            reason: AideskAppRefreshReason::Shutdown,
+        },
+        outcome: AideskAppRefreshReason::Shutdown,
+    }
 }
 
 /// Runs one fail-safe macOS menu-bar app refresh check using the provided hooks.
@@ -447,9 +514,36 @@ pub async fn refresh_macos_aidesk_app_with(
         };
     }
 
-    let _ = hooks.ensure_installed().await;
+    if is_shutdown(shutdown_rx.as_deref()) {
+        return shutdown_refresh_result();
+    }
 
-    let Some(user) = hooks.resolve_user().await else {
+    // Never cancel bundle archive installation mid-directory-swap; once finished, immediately
+    // check shutdown before issuing any refresh/onboarding side effects.
+    let newly_installed = hooks.ensure_installed().await.unwrap_or(false);
+    if is_shutdown(shutdown_rx.as_deref()) {
+        return shutdown_refresh_result();
+    }
+    if newly_installed {
+        let install_app_path = hooks.app_path();
+        if await_or_shutdown(
+            shutdown_rx.as_deref_mut(),
+            hooks.consume_pending_onboarding(&install_app_path),
+        )
+        .await
+        .is_none()
+            || is_shutdown(shutdown_rx.as_deref())
+        {
+            return shutdown_refresh_result();
+        }
+    }
+
+    let Some(user_opt) =
+        await_or_shutdown(shutdown_rx.as_deref_mut(), hooks.resolve_user()).await
+    else {
+        return shutdown_refresh_result();
+    };
+    let Some(user) = user_opt else {
         return AideskAppRefreshResult {
             decision: AideskAppRefreshDecision::None {
                 reason: AideskAppRefreshReason::NoUserSession,
@@ -459,8 +553,20 @@ pub async fn refresh_macos_aidesk_app_with(
     };
 
     let app_path = hooks.app_path();
-    let installed_version = hooks.read_installed_version(&app_path).await;
-    let ps_output = match hooks.list_processes().await {
+    let Some(installed_version) = await_or_shutdown(
+        shutdown_rx.as_deref_mut(),
+        hooks.read_installed_version(&app_path),
+    )
+    .await
+    else {
+        return shutdown_refresh_result();
+    };
+    let Some(ps_res) =
+        await_or_shutdown(shutdown_rx.as_deref_mut(), hooks.list_processes()).await
+    else {
+        return shutdown_refresh_result();
+    };
+    let ps_output = match ps_res {
         Ok(out) => out,
         Err(err) => {
             eprintln!("imcodes-edge: aidesk app refresh ps failed: {err}");
@@ -482,14 +588,25 @@ pub async fn refresh_macos_aidesk_app_with(
 
     let mut processes = Vec::with_capacity(menu_bar.len());
     for entry in menu_bar {
-        let running_version = hooks.read_running_version(&user, entry.pid).await;
+        let Some(running_version) = await_or_shutdown(
+            shutdown_rx.as_deref_mut(),
+            hooks.read_running_version(&user, entry.pid),
+        )
+        .await
+        else {
+            return shutdown_refresh_result();
+        };
         processes.push(AideskProcessVersion {
             pid: entry.pid,
             running_version,
         });
     }
 
-    let active_connections = hooks.active_connections().await;
+    let Some(active_connections) =
+        await_or_shutdown(shutdown_rx.as_deref_mut(), hooks.active_connections()).await
+    else {
+        return shutdown_refresh_result();
+    };
     let state = hooks.read_state();
     let now_ms = hooks.now_ms();
     let decision = decide_aidesk_app_refresh(&AideskAppRefreshInput {
@@ -503,8 +620,19 @@ pub async fn refresh_macos_aidesk_app_with(
     match &decision {
         AideskAppRefreshDecision::None { reason }
         | AideskAppRefreshDecision::Defer { reason, .. } => {
-            if installed_version.is_some() && *reason != AideskAppRefreshReason::ActiveSession {
-                let _ = hooks.consume_pending_onboarding(&app_path).await;
+            if !newly_installed
+                && installed_version.is_some()
+                && *reason != AideskAppRefreshReason::ActiveSession
+                && !is_shutdown(shutdown_rx.as_deref())
+            {
+                let _ = await_or_shutdown(
+                    shutdown_rx.as_deref_mut(),
+                    hooks.consume_pending_onboarding(&app_path),
+                )
+                .await;
+                if is_shutdown(shutdown_rx.as_deref()) {
+                    return shutdown_refresh_result();
+                }
             }
             AideskAppRefreshResult {
                 decision: decision.clone(),
@@ -512,32 +640,165 @@ pub async fn refresh_macos_aidesk_app_with(
             }
         }
         AideskAppRefreshDecision::Restart { pid, to, .. } => {
-            // Recorded BEFORE attempting termination so a crash/restart never loops uncontrollably.
-            let next_state = record_aidesk_app_refresh_attempt(&state, to, hooks.now_ms());
-            let _ = hooks.write_state(&next_state);
-            if let Err(err) = hooks.terminate(*pid) {
-                eprintln!("imcodes-edge: aidesk app refresh SIGTERM pid={pid} failed: {err}");
+            // Re-verify right before commit that the exact PID is still a whitelisted menu-bar
+            // process for `user.uid` (e.g. did not exit or get reused by a worker/LaunchAgent).
+            let Some(fresh_ps_res) =
+                await_or_shutdown(shutdown_rx.as_deref_mut(), hooks.list_processes()).await
+            else {
+                return shutdown_refresh_result();
+            };
+            let fresh_ps = match fresh_ps_res {
+                Ok(out) => out,
+                Err(err) => {
+                    eprintln!("imcodes-edge: aidesk app refresh re-verify ps failed: {err}");
+                    return AideskAppRefreshResult {
+                        decision: AideskAppRefreshDecision::Defer {
+                            reason: AideskAppRefreshReason::Error,
+                            pids: vec![*pid],
+                        },
+                        outcome: AideskAppRefreshReason::Error,
+                    };
+                }
+            };
+            let still_menu_bar =
+                parse_aidesk_menu_bar_processes(&fresh_ps, &executable_str, user.uid)
+                    .into_iter()
+                    .any(|p| p.pid == *pid);
+            if !still_menu_bar {
+                return AideskAppRefreshResult {
+                    decision: AideskAppRefreshDecision::None {
+                        reason: AideskAppRefreshReason::NotRunning,
+                    },
+                    outcome: AideskAppRefreshReason::NotRunning,
+                };
             }
-            let deadline_ms = hooks.now_ms().saturating_add(hooks.terminate_wait_ms());
+            let Some(fresh_ver) = await_or_shutdown(
+                shutdown_rx.as_deref_mut(),
+                hooks.read_running_version(&user, *pid),
+            )
+            .await
+            else {
+                return shutdown_refresh_result();
+            };
+            let Some(fresh_ver) = fresh_ver else {
+                return AideskAppRefreshResult {
+                    decision: AideskAppRefreshDecision::None {
+                        reason: AideskAppRefreshReason::VersionUnknown,
+                    },
+                    outcome: AideskAppRefreshReason::VersionUnknown,
+                };
+            };
+            if fresh_ver == *to {
+                return AideskAppRefreshResult {
+                    decision: AideskAppRefreshDecision::None {
+                        reason: AideskAppRefreshReason::Current,
+                    },
+                    outcome: AideskAppRefreshReason::Current,
+                };
+            }
+
+            if is_shutdown(shutdown_rx.as_deref()) {
+                return shutdown_refresh_result();
+            }
+
+            // Persist BEFORE attempting SIGTERM; fail closed if persistence fails so a read-only
+            // or hijacked state path can never cause unbounded restart loops.
+            let next_state = record_aidesk_app_refresh_attempt(&state, to, hooks.now_ms());
+            if let Err(err) = hooks.write_state(&next_state) {
+                eprintln!("imcodes-edge: aidesk app refresh state write failed: {err}");
+                return AideskAppRefreshResult {
+                    decision: AideskAppRefreshDecision::Defer {
+                        reason: AideskAppRefreshReason::Error,
+                        pids: vec![*pid],
+                    },
+                    outcome: AideskAppRefreshReason::Error,
+                };
+            }
+
+            if is_shutdown(shutdown_rx.as_deref()) {
+                let _ = hooks.write_state(&state);
+                return shutdown_refresh_result();
+            }
+
+            let term_res = match shutdown_rx.as_deref_mut() {
+                None => hooks.try_terminate_if_idle(*pid).await,
+                Some(rx) => {
+                    if *rx.borrow() {
+                        let _ = hooks.write_state(&state);
+                        return shutdown_refresh_result();
+                    }
+                    match hooks.try_terminate_if_idle(*pid).await {
+                        Ok(()) => Ok(()),
+                        Err(e) => Err(e),
+                    }
+                }
+            };
+            match term_res {
+                Ok(()) => {}
+                Err(TryRunIdleError::ActiveSession) => {
+                    // Revert uncommitted attempt so an active connection never burns retry quota.
+                    let _ = hooks.write_state(&state);
+                    let defer = AideskAppRefreshDecision::Defer {
+                        reason: AideskAppRefreshReason::ActiveSession,
+                        pids: vec![*pid],
+                    };
+                    return AideskAppRefreshResult {
+                        decision: defer,
+                        outcome: AideskAppRefreshReason::ActiveSession,
+                    };
+                }
+                Err(TryRunIdleError::ActionFailed(err)) => {
+                    eprintln!("imcodes-edge: aidesk app refresh SIGTERM pid={pid} failed: {err}");
+                }
+            }
+
+            // SIGTERM has now been sent: finish within bounded wait (and shortened finalize grace if
+            // shutdown arrives during wait) so shutdown does not misreport TerminateTimeout.
+            let mut shutdown_during_wait = is_shutdown(shutdown_rx.as_deref());
+            let mut deadline_ms = hooks.now_ms().saturating_add(hooks.terminate_wait_ms());
+            if shutdown_during_wait {
+                deadline_ms = deadline_ms.min(
+                    hooks
+                        .now_ms()
+                        .saturating_add(hooks.shutdown_finalize_wait_ms()),
+                );
+            }
             let poll_ms = hooks.terminate_poll_ms().max(1);
             while hooks.is_alive(*pid) && hooks.now_ms() < deadline_ms {
-                if let Some(rx) = shutdown_rx.as_deref_mut() {
-                    if *rx.borrow() {
-                        break;
-                    }
-                    tokio::select! {
-                        changed = rx.changed() => {
-                            if changed.is_err() || *rx.borrow() {
-                                break;
-                            }
+                if !shutdown_during_wait {
+                    if let Some(rx) = shutdown_rx.as_deref_mut() {
+                        if *rx.borrow() {
+                            shutdown_during_wait = true;
+                            deadline_ms = deadline_ms.min(
+                                hooks
+                                    .now_ms()
+                                    .saturating_add(hooks.shutdown_finalize_wait_ms()),
+                            );
+                            continue;
                         }
-                        _ = hooks.sleep(poll_ms) => {}
+                        tokio::select! {
+                            biased;
+                            _ = wait_for_shutdown_signal(rx) => {
+                                shutdown_during_wait = true;
+                                deadline_ms = deadline_ms.min(
+                                    hooks
+                                        .now_ms()
+                                        .saturating_add(hooks.shutdown_finalize_wait_ms()),
+                                );
+                            }
+                            _ = hooks.sleep(poll_ms) => {}
+                        }
+                    } else {
+                        hooks.sleep(poll_ms).await;
                     }
                 } else {
                     hooks.sleep(poll_ms).await;
                 }
             }
             if hooks.is_alive(*pid) {
+                if shutdown_during_wait {
+                    return shutdown_refresh_result();
+                }
                 // Never escalate to SIGKILL: wait cleanly until the next cycle or cap.
                 return AideskAppRefreshResult {
                     decision: decision.clone(),
@@ -644,6 +905,19 @@ mod macos_real {
         }
     }
 
+    fn terminate_macos_pid(pid: u32) -> Result<(), String> {
+        let pid_t = libc::pid_t::try_from(pid)
+            .ok()
+            .filter(|&p| p > 0)
+            .ok_or_else(|| "invalid_pid".to_string())?;
+        let rc = unsafe { libc::kill(pid_t, libc::SIGTERM) };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error().to_string())
+        }
+    }
+
     impl AideskAppRefreshHooks for RealMacosAideskRefreshHooks {
         fn is_macos(&self) -> bool {
             true
@@ -657,7 +931,7 @@ mod macos_real {
             now_epoch_ms()
         }
 
-        fn ensure_installed(&self) -> RefreshBoxFuture<'_, Result<(), String>> {
+        fn ensure_installed(&self) -> RefreshBoxFuture<'_, Result<bool, String>> {
             Box::pin(async move {
                 use sha2::{Digest, Sha256};
                 use std::os::unix::fs::MetadataExt;
@@ -669,10 +943,10 @@ mod macos_real {
                     .join("darwin-universal")
                     .join("open-computer-use.app.zip");
                 let Ok(meta) = std::fs::symlink_metadata(&archive_path) else {
-                    return Ok(());
+                    return Ok(false);
                 };
                 if meta.file_type().is_symlink() || !meta.is_file() {
-                    return Ok(());
+                    return Ok(false);
                 }
                 let mtime_nanos = meta
                     .modified()
@@ -682,7 +956,7 @@ mod macos_real {
                     .unwrap_or(0);
                 let key = (meta.len(), mtime_nanos, meta.ino());
                 if *self.installed_archive_key.lock().await == Some(key) {
-                    return Ok(());
+                    return Ok(false);
                 }
                 let bytes = tokio::fs::read(&archive_path)
                     .await
@@ -698,7 +972,7 @@ mod macos_real {
                 )
                 .await?;
                 *self.installed_archive_key.lock().await = Some(key);
-                Ok(())
+                Ok(true)
             })
         }
 
@@ -809,26 +1083,25 @@ mod macos_real {
         }
 
         fn read_state(&self) -> AideskAppRefreshState {
-            let path = default_aidesk_app_refresh_state_path(&self.cfg.state_dir);
+            let path = resolve_aidesk_app_refresh_state_path(&self.cfg);
             read_aidesk_app_refresh_state(&path)
         }
 
         fn write_state(&self, state: &AideskAppRefreshState) -> Result<(), String> {
-            let path = default_aidesk_app_refresh_state_path(&self.cfg.state_dir);
+            let path = resolve_aidesk_app_refresh_state_path(&self.cfg);
             write_aidesk_app_refresh_state(&path, state)
         }
 
         fn terminate(&self, pid: u32) -> Result<(), String> {
-            let pid_t = libc::pid_t::try_from(pid)
-                .ok()
-                .filter(|&p| p > 0)
-                .ok_or_else(|| "invalid_pid".to_string())?;
-            let rc = unsafe { libc::kill(pid_t, libc::SIGTERM) };
-            if rc == 0 {
-                Ok(())
-            } else {
-                Err(std::io::Error::last_os_error().to_string())
-            }
+            terminate_macos_pid(pid)
+        }
+
+        fn try_terminate_if_idle(&self, pid: u32) -> RefreshBoxFuture<'_, Result<(), TryRunIdleError>> {
+            Box::pin(async move {
+                self.bridge
+                    .try_run_when_idle_sync(Box::new(move || terminate_macos_pid(pid)))
+                    .await
+            })
         }
 
         fn is_alive(&self, pid: u32) -> bool {
@@ -1288,10 +1561,37 @@ mod tests {
     }
 
     #[test]
-    fn state_persistence_roundtrip_camel_case_and_rejects_symlinks() {
-        let dir = std::env::temp_dir().join(format!("imcodes_refresh_state_{}", Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = default_aidesk_app_refresh_state_path(&dir);
+    fn state_persistence_roundtrip_camel_case_dual_paths_and_rejects_symlinks() {
+        let root = std::env::temp_dir().join(format!("imcodes_refresh_state_{}", Uuid::new_v4()));
+        let state_dir = root.join("state");
+        let cred_dir = root.join("creds");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        std::fs::create_dir_all(&cred_dir).unwrap();
+
+        let dual_cfg = EdgeConfig {
+            credential_path: cred_dir.join("credential.json"),
+            state_dir: state_dir.clone(),
+            binary_path: None,
+            log_level: "info".into(),
+            headless: true,
+        };
+        assert_eq!(
+            resolve_aidesk_app_refresh_state_path(&dual_cfg),
+            cred_dir.join(AIDESK_APP_REFRESH_STATE_FILE)
+        );
+        let fallback_cfg = EdgeConfig {
+            credential_path: PathBuf::from("credential.json"),
+            state_dir: state_dir.clone(),
+            binary_path: None,
+            log_level: "info".into(),
+            headless: true,
+        };
+        assert_eq!(
+            resolve_aidesk_app_refresh_state_path(&fallback_cfg),
+            state_dir.join(AIDESK_APP_REFRESH_STATE_FILE)
+        );
+
+        let path = resolve_aidesk_app_refresh_state_path(&dual_cfg);
         assert_eq!(read_aidesk_app_refresh_state(&path), AideskAppRefreshState::default());
 
         let st = AideskAppRefreshState {
@@ -1309,7 +1609,7 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o600);
-            let sym = dir.join("sym-state.json");
+            let sym = cred_dir.join("sym-state.json");
             std::os::unix::fs::symlink(&path, &sym).unwrap();
             assert_eq!(
                 read_aidesk_app_refresh_state(&sym),
@@ -1318,15 +1618,22 @@ mod tests {
             assert!(write_aidesk_app_refresh_state(&sym, &st).is_err());
         }
 
-        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     struct MockRefreshHooks {
         is_macos: bool,
+        ensure_installed_result: Result<bool, String>,
         installed_version: Option<String>,
-        ps_output: String,
+        ps_outputs: StdMutex<Vec<Result<String, String>>>,
+        fallback_ps: String,
         running_versions: StdMutex<Vec<(u32, Option<String>)>>,
         active_connections: AtomicUsize,
+        activate_on_write: AtomicBool,
+        fail_write_state: AtomicBool,
+        shutdown_on_ensure: StdMutex<Option<watch::Sender<bool>>>,
+        shutdown_on_version_probe: StdMutex<Option<watch::Sender<bool>>>,
+        shutdown_on_alive_poll: StdMutex<Option<(usize, watch::Sender<bool>)>>,
         state: StdMutex<AideskAppRefreshState>,
         now_ms: AtomicU64,
         alive_until_poll: AtomicUsize,
@@ -1341,10 +1648,17 @@ mod tests {
         fn new(installed_version: Option<&str>, running_ver: Option<&str>) -> Self {
             Self {
                 is_macos: true,
+                ensure_installed_result: Ok(false),
                 installed_version: installed_version.map(str::to_string),
-                ps_output: format!("  515   501 {TEST_EXE_PATH} --aidesk-background\n"),
+                ps_outputs: StdMutex::new(Vec::new()),
+                fallback_ps: format!("  515   501 {TEST_EXE_PATH} --aidesk-background\n"),
                 running_versions: StdMutex::new(vec![(515, running_ver.map(str::to_string))]),
                 active_connections: AtomicUsize::new(0),
+                activate_on_write: AtomicBool::new(false),
+                fail_write_state: AtomicBool::new(false),
+                shutdown_on_ensure: StdMutex::new(None),
+                shutdown_on_version_probe: StdMutex::new(None),
+                shutdown_on_alive_poll: StdMutex::new(None),
                 state: StdMutex::new(AideskAppRefreshState::default()),
                 now_ms: AtomicU64::new(10_000_000),
                 alive_until_poll: AtomicUsize::new(1),
@@ -1370,11 +1684,21 @@ mod tests {
         fn terminate_wait_ms(&self) -> u64 {
             1_000
         }
+        fn shutdown_finalize_wait_ms(&self) -> u64 {
+            500
+        }
         fn terminate_poll_ms(&self) -> u64 {
             250
         }
-        fn ensure_installed(&self) -> RefreshBoxFuture<'_, Result<(), String>> {
-            Box::pin(async { Ok(()) })
+        fn ensure_installed(&self) -> RefreshBoxFuture<'_, Result<bool, String>> {
+            Box::pin(async move {
+                let tx = { self.shutdown_on_ensure.lock().unwrap().take() };
+                if let Some(tx) = tx {
+                    let _ = tx.send(true);
+                    tokio::task::yield_now().await;
+                }
+                self.ensure_installed_result.clone()
+            })
         }
         fn resolve_user(&self) -> RefreshBoxFuture<'_, Option<MacosConsoleUser>> {
             Box::pin(async {
@@ -1390,10 +1714,24 @@ mod tests {
             &'a self,
             _app_path: &'a Path,
         ) -> RefreshBoxFuture<'a, Option<String>> {
-            Box::pin(async { self.installed_version.clone() })
+            Box::pin(async move {
+                let tx = { self.shutdown_on_version_probe.lock().unwrap().take() };
+                if let Some(tx) = tx {
+                    let _ = tx.send(true);
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                self.installed_version.clone()
+            })
         }
         fn list_processes(&self) -> RefreshBoxFuture<'_, Result<String, String>> {
-            Box::pin(async { Ok(self.ps_output.clone()) })
+            Box::pin(async move {
+                let mut q = self.ps_outputs.lock().unwrap();
+                if q.is_empty() {
+                    Ok(self.fallback_ps.clone())
+                } else {
+                    q.remove(0)
+                }
+            })
         }
         fn read_running_version<'a>(
             &'a self,
@@ -1416,7 +1754,13 @@ mod tests {
             self.state.lock().unwrap().clone()
         }
         fn write_state(&self, state: &AideskAppRefreshState) -> Result<(), String> {
+            if self.fail_write_state.load(Ordering::Acquire) {
+                return Err("read_only_fs".to_string());
+            }
             *self.state.lock().unwrap() = state.clone();
+            if self.activate_on_write.load(Ordering::Acquire) {
+                self.active_connections.store(1, Ordering::Release);
+            }
             Ok(())
         }
         fn terminate(&self, pid: u32) -> Result<(), String> {
@@ -1425,6 +1769,14 @@ mod tests {
         }
         fn is_alive(&self, _pid: u32) -> bool {
             let n = self.alive_polls.fetch_add(1, Ordering::AcqRel);
+            let mut hook = self.shutdown_on_alive_poll.lock().unwrap();
+            if let Some((trigger_n, _)) = hook.as_ref() {
+                if n == *trigger_n {
+                    if let Some((_, tx)) = hook.take() {
+                        let _ = tx.send(true);
+                    }
+                }
+            }
             n < self.alive_until_poll.load(Ordering::Acquire)
         }
         fn sleep(&self, ms: u64) -> RefreshBoxFuture<'_, ()> {
@@ -1508,6 +1860,118 @@ mod tests {
         let res = refresh_macos_aidesk_app_with(&current, None).await;
         assert_eq!(res.outcome, AideskAppRefreshReason::Current);
         assert_eq!(current.consumed_count.load(Ordering::Acquire), 1);
+    }
+
+    #[tokio::test]
+    async fn refresh_counterexamples_race_reverify_shutdown_persistence_and_install_onboarding() {
+        // P0 #1a: Connection arrives during write_state before critical-section SIGTERM -> defers ActiveSession & reverts quota
+        let raced_session = MockRefreshHooks::new(Some("200"), Some("100"));
+        raced_session.activate_on_write.store(true, Ordering::Release);
+        let res = refresh_macos_aidesk_app_with(&raced_session, None).await;
+        assert_eq!(res.outcome, AideskAppRefreshReason::ActiveSession);
+        assert!(raced_session.terminated_pids.lock().unwrap().is_empty());
+        assert_eq!(raced_session.launched_count.load(Ordering::Acquire), 0);
+        assert_eq!(raced_session.read_state().attempts, 0);
+        assert_eq!(raced_session.read_state().last_attempt_at_ms, None);
+
+        // P0 #1b: Target PID becomes a remote-desktop worker between initial scan and pre-signal re-verification -> NotRunning
+        let mutated_pid = MockRefreshHooks::new(Some("200"), Some("100"));
+        *mutated_pid.ps_outputs.lock().unwrap() = vec![
+            Ok(format!("  515   501 {TEST_EXE_PATH} --aidesk-background\n")),
+            Ok(format!(
+                "  515   501 {TEST_EXE_PATH} --aidesk-component-dir=/tmp/rd\n"
+            )),
+        ];
+        let res = refresh_macos_aidesk_app_with(&mutated_pid, None).await;
+        assert_eq!(res.outcome, AideskAppRefreshReason::NotRunning);
+        assert!(mutated_pid.terminated_pids.lock().unwrap().is_empty());
+        assert_eq!(mutated_pid.launched_count.load(Ordering::Acquire), 0);
+        assert_eq!(mutated_pid.read_state().attempts, 0);
+
+        // P0 #2a: Shutdown arriving during ensure_installed cancels before onboarding/state/SIGTERM/launch
+        let shutdown_ensure = MockRefreshHooks::new(Some("200"), Some("100"));
+        let (tx1, mut rx1) = watch::channel(false);
+        *shutdown_ensure.shutdown_on_ensure.lock().unwrap() = Some(tx1);
+        let res = refresh_macos_aidesk_app_with(&shutdown_ensure, Some(&mut rx1)).await;
+        assert_eq!(res.outcome, AideskAppRefreshReason::Shutdown);
+        assert!(shutdown_ensure.terminated_pids.lock().unwrap().is_empty());
+        assert_eq!(shutdown_ensure.launched_count.load(Ordering::Acquire), 0);
+        assert_eq!(shutdown_ensure.consumed_count.load(Ordering::Acquire), 0);
+        assert_eq!(shutdown_ensure.read_state().attempts, 0);
+
+        // P0 #2b: Shutdown arriving during probe cancels immediately without state/signal/launch
+        let shutdown_probe = MockRefreshHooks::new(Some("200"), Some("100"));
+        let (tx2, mut rx2) = watch::channel(false);
+        *shutdown_probe.shutdown_on_version_probe.lock().unwrap() = Some(tx2);
+        let res = refresh_macos_aidesk_app_with(&shutdown_probe, Some(&mut rx2)).await;
+        assert_eq!(res.outcome, AideskAppRefreshReason::Shutdown);
+        assert!(shutdown_probe.terminated_pids.lock().unwrap().is_empty());
+        assert_eq!(shutdown_probe.launched_count.load(Ordering::Acquire), 0);
+        assert_eq!(shutdown_probe.read_state().attempts, 0);
+
+        // P0 #2c: Shutdown arriving post-SIGTERM while stuck process stays alive -> bounded Shutdown (not TerminateTimeout)
+        let shutdown_wait_stuck = MockRefreshHooks::new(Some("200"), Some("100"));
+        shutdown_wait_stuck.alive_until_poll.store(100, Ordering::Release);
+        let (tx3, mut rx3) = watch::channel(false);
+        *shutdown_wait_stuck.shutdown_on_alive_poll.lock().unwrap() = Some((0, tx3));
+        let res = refresh_macos_aidesk_app_with(&shutdown_wait_stuck, Some(&mut rx3)).await;
+        assert_eq!(res.outcome, AideskAppRefreshReason::Shutdown);
+        assert_eq!(*shutdown_wait_stuck.terminated_pids.lock().unwrap(), vec![515]);
+        assert_eq!(shutdown_wait_stuck.launched_count.load(Ordering::Acquire), 0);
+
+        // P0 #2d: Shutdown arriving post-SIGTERM when process exits within bounded grace -> completes relaunch cleanly
+        let shutdown_wait_exits = MockRefreshHooks::new(Some("200"), Some("100"));
+        shutdown_wait_exits.alive_until_poll.store(1, Ordering::Release);
+        let (tx4, mut rx4) = watch::channel(false);
+        *shutdown_wait_exits.shutdown_on_alive_poll.lock().unwrap() = Some((0, tx4));
+        let res = refresh_macos_aidesk_app_with(&shutdown_wait_exits, Some(&mut rx4)).await;
+        assert_eq!(res.outcome, AideskAppRefreshReason::Restarted);
+        assert_eq!(shutdown_wait_exits.launched_count.load(Ordering::Acquire), 1);
+
+        // P0 #3: Persistence failure blocks SIGTERM & launch across repeated 5-min ticks, then recovers cleanly
+        let persist_fail = MockRefreshHooks::new(Some("200"), Some("100"));
+        persist_fail.fail_write_state.store(true, Ordering::Release);
+        for _ in 0..4 {
+            persist_fail
+                .now_ms
+                .fetch_add(AIDESK_REFRESH_PENDING_INTERVAL_MS, Ordering::AcqRel);
+            let res = refresh_macos_aidesk_app_with(&persist_fail, None).await;
+            assert_eq!(res.outcome, AideskAppRefreshReason::Error);
+            assert!(persist_fail.terminated_pids.lock().unwrap().is_empty());
+            assert_eq!(persist_fail.launched_count.load(Ordering::Acquire), 0);
+            assert_eq!(persist_fail.read_state().attempts, 0);
+        }
+        persist_fail.fail_write_state.store(false, Ordering::Release);
+        persist_fail.alive_until_poll.store(100, Ordering::Release);
+        for expected_attempt in 1..=AIDESK_REFRESH_MAX_ATTEMPTS_PER_VERSION {
+            persist_fail
+                .now_ms
+                .fetch_add(AIDESK_REFRESH_MIN_ATTEMPT_SPACING_MS, Ordering::AcqRel);
+            let res = refresh_macos_aidesk_app_with(&persist_fail, None).await;
+            assert_eq!(res.outcome, AideskAppRefreshReason::TerminateTimeout);
+            assert_eq!(persist_fail.read_state().attempts, expected_attempt);
+        }
+        persist_fail
+            .now_ms
+            .fetch_add(AIDESK_REFRESH_MIN_ATTEMPT_SPACING_MS, Ordering::AcqRel);
+        let capped_res = refresh_macos_aidesk_app_with(&persist_fail, None).await;
+        assert_eq!(capped_res.outcome, AideskAppRefreshReason::CapReached);
+        assert_eq!(persist_fail.terminated_pids.lock().unwrap().len(), 3);
+
+        // P0 #4: Newly installed archive consumes onboarding immediately even if ps fails later;
+        // unchanged install + ps fail does NOT spuriously consume onboarding.
+        let mut new_install_ps_fail = MockRefreshHooks::new(Some("200"), Some("200"));
+        new_install_ps_fail.ensure_installed_result = Ok(true);
+        *new_install_ps_fail.ps_outputs.lock().unwrap() = vec![Err("ps_failed".to_string())];
+        let res = refresh_macos_aidesk_app_with(&new_install_ps_fail, None).await;
+        assert_eq!(res.outcome, AideskAppRefreshReason::Error);
+        assert_eq!(new_install_ps_fail.consumed_count.load(Ordering::Acquire), 1);
+
+        let no_install_ps_fail = MockRefreshHooks::new(Some("200"), Some("200"));
+        *no_install_ps_fail.ps_outputs.lock().unwrap() = vec![Err("ps_failed".to_string())];
+        let res = refresh_macos_aidesk_app_with(&no_install_ps_fail, None).await;
+        assert_eq!(res.outcome, AideskAppRefreshReason::Error);
+        assert_eq!(no_install_ps_fail.consumed_count.load(Ordering::Acquire), 0);
     }
 
     #[test]

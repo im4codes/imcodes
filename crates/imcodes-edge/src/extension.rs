@@ -37,6 +37,12 @@ impl Default for LocalRemoteDesktopStatusSnapshot {
 /// Reserved extension bridge for optional Remote Desktop / interactive host capabilities.
 /// Headless builds wire `NoopRemoteDesktopBridge`, keeping proprietary RD implementations out
 /// of this binary while preserving protocol compatibility and upgrade fencing hooks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TryRunIdleError {
+    ActiveSession,
+    ActionFailed(String),
+}
+
 pub trait RemoteDesktopBridge: Send + Sync {
     /// Additional adapter capabilities to include in the WSS `auth` frame (must fit within server caps).
     fn capabilities(&self) -> Vec<String> {
@@ -111,6 +117,21 @@ pub trait RemoteDesktopBridge: Send + Sync {
 
     fn local_status_snapshot(&self) -> BoxFuture<'_, LocalRemoteDesktopStatusSnapshot> {
         Box::pin(async { LocalRemoteDesktopStatusSnapshot::default() })
+    }
+
+    /// Runs `action` synchronously only while zero remote-desktop connections or pending
+    /// admissions are active, returning `ActiveSession` otherwise.
+    fn try_run_when_idle_sync(
+        &self,
+        action: Box<dyn FnOnce() -> Result<(), String> + Send>,
+    ) -> BoxFuture<'_, Result<(), TryRunIdleError>> {
+        Box::pin(async move {
+            let snap = self.local_status_snapshot().await;
+            if !snap.connections.is_empty() {
+                return Err(TryRunIdleError::ActiveSession);
+            }
+            action().map_err(TryRunIdleError::ActionFailed)
+        })
     }
 
     fn set_local_access_paused(&self, _paused: bool) -> BoxFuture<'_, Result<(), String>> {
