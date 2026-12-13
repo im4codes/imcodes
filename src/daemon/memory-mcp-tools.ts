@@ -6690,7 +6690,6 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
     })(),
     ...(() => {
       const knownServerIdsByName = new Map<string, string>();
-      const unfilteredResolvedServerIdsByName = new Map<string, string>();
       const resolveCallerProjectHint = (): string | null => (
         caller.projectName?.trim() || extractProjectBasename(caller.projectRoot) || null
       );
@@ -6789,14 +6788,9 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
             }
             for (const [nameKey, ids] of seenIdsByName) {
               if (ids.size === 1) {
-                const onlyId = [...ids][0]!;
-                knownServerIdsByName.set(nameKey, onlyId);
-                if (!sameProjectOnly && includeOffline && !project && !server) {
-                  unfilteredResolvedServerIdsByName.set(nameKey, onlyId);
-                }
+                knownServerIdsByName.set(nameKey, [...ids][0]!);
               } else {
                 knownServerIdsByName.delete(nameKey);
-                unfilteredResolvedServerIdsByName.delete(nameKey);
               }
             }
             return {
@@ -6868,22 +6862,39 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
           const correlationId = stringArg(args, 'correlationId');
           const replyToMessageId = stringArg(args, 'replyToMessageId');
           const idempotencyKey = stringArg(args, 'idempotencyKey');
-          const cachedServerId = knownServerIdsByName.get(targetServer.toLowerCase());
+          const nameKey = targetServer.toLowerCase();
+          const cachedServerId = knownServerIdsByName.get(nameKey);
+          const buildSendPayload = (stickyId?: string) => ({
+            targetServer,
+            ...(stickyId ? { stickyServerId: stickyId } : {}),
+            message,
+            ...(targetSession ? { targetSession } : {}),
+            ...(project ? { project } : {}),
+            ...(caller.sessionName ? { fromSession: caller.sessionName } : {}),
+            ...(resolveCallerProjectHint() ? { fromProject: resolveCallerProjectHint() } : {}),
+            ...(resolveCallerProjectRootHint() ? { fromProjectRoot: resolveCallerProjectRootHint() } : {}),
+            ...(correlationId ? { correlationId } : {}),
+            ...(replyToMessageId ? { replyToMessageId } : {}),
+            ...(idempotencyKey ? { idempotencyKey } : {}),
+          });
           try {
             const sendFn = deps.collabDeps?.sendMessage ?? clientCollabSendMessage;
-            const res = await sendFn({
-              targetServer,
-              ...(cachedServerId ? { stickyServerId: cachedServerId } : {}),
-              message,
-              ...(targetSession ? { targetSession } : {}),
-              ...(project ? { project } : {}),
-              ...(caller.sessionName ? { fromSession: caller.sessionName } : {}),
-              ...(resolveCallerProjectHint() ? { fromProject: resolveCallerProjectHint() } : {}),
-              ...(resolveCallerProjectRootHint() ? { fromProjectRoot: resolveCallerProjectRootHint() } : {}),
-              ...(correlationId ? { correlationId } : {}),
-              ...(replyToMessageId ? { replyToMessageId } : {}),
-              ...(idempotencyKey ? { idempotencyKey } : {}),
-            }, deps.collabDeps?.clientDeps);
+            let res;
+            try {
+              res = await sendFn(buildSendPayload(cachedServerId), deps.collabDeps?.clientDeps);
+            } catch (err) {
+              if (!cachedServerId) throw err;
+              knownServerIdsByName.delete(nameKey);
+              const isStaleStickyError = err instanceof CollabClientError
+                && err.code === COLLAB_ERRORS.INVALID_REQUEST
+                && err.httpStatus === 400
+                && err.message.toLowerCase().includes('serverid');
+              if (!isStaleStickyError) throw err;
+              res = await sendFn(buildSendPayload(undefined), deps.collabDeps?.clientDeps);
+            }
+            if (res.toServerId?.trim()) {
+              knownServerIdsByName.set(nameKey, res.toServerId.trim());
+            }
             return {
               status: 'ok',
               deliveryStatus: res.status,
@@ -6919,9 +6930,6 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
           ) {
             return error(MCP_ERROR_REASONS.VALIDATION_FAILED, 'targetServer identifier exceeds maximum length');
           }
-          const cachedServerId = !explicitServerId && targetServer
-            ? unfilteredResolvedServerIdsByName.get(targetServer.toLowerCase())
-            : undefined;
           const targetSession = stringArg(args, 'targetSession');
           const project = stringArg(args, 'project');
           const rawKind = args.kind ?? SESSION_HISTORY_KINDS[0];
@@ -6942,7 +6950,6 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
             const res = await historyFn({
               ...(targetServer ? { targetServer } : {}),
               ...(explicitServerId ? { targetServerId: explicitServerId } : {}),
-              ...(!explicitServerId && cachedServerId ? { stickyServerId: cachedServerId } : {}),
               ...(targetSession ? { targetSession } : {}),
               ...(project ? { project } : {}),
               callerProject: resolveCallerProjectHint(),
@@ -6951,14 +6958,6 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
               limit: rawLimit,
               ...(caller.participantAuthority ? { sharedMachineAuthority: caller.participantAuthority } : {}),
             }, deps.collabDeps?.clientDeps);
-            if (!explicitServerId && res.targetServerName?.trim() && res.targetServerId?.trim()) {
-              const nameKey = res.targetServerName.trim().toLowerCase();
-              const existing = knownServerIdsByName.get(nameKey);
-              if (!existing || existing === res.targetServerId.trim()) {
-                knownServerIdsByName.set(nameKey, res.targetServerId.trim());
-                unfilteredResolvedServerIdsByName.set(nameKey, res.targetServerId.trim());
-              }
-            }
             return {
               status: 'ok',
               targetServerId: res.targetServerId,

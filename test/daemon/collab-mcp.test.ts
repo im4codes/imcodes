@@ -1417,15 +1417,16 @@ describe('cross-server collaboration MCP tools and inbound delivery', () => {
     expect(fetchMock.mock.calls[1]![0]).toContain('kind=text');
     expect(fetchMock.mock.calls[1]![0]).toContain(`limit=${COLLAB_LIMITS.DEFAULT_HISTORY_LIMIT}`);
 
-    // Second call uses cached targetServerId (single fetch):
+    // Second name-only call re-resolves current serverId via /targets cleanly (no permanent stale cache):
     const histRes2 = await client.callTool({
       name: 'collab_session_history',
       arguments: { targetServer: 'mac-mini', targetSession: 'deck_codedeck_brain', kind: 'summary', limit: 5 },
     });
     expect(histRes2.isError).toBeFalsy();
-    expect(fetchMock).toHaveBeenCalledTimes(3);
-    expect(fetchMock.mock.calls[2]![0]).toContain('serverId=srv-macmini');
-    expect(fetchMock.mock.calls[2]![0]).toContain('kind=summary');
+    expect(fetchMock).toHaveBeenCalledTimes(4);
+    expect(fetchMock.mock.calls[2]![0]).toContain('/api/collab/targets');
+    expect(fetchMock.mock.calls[3]![0]).toContain('serverId=srv-macmini');
+    expect(fetchMock.mock.calls[3]![0]).toContain('kind=summary');
 
     await client.close();
     await server.close();
@@ -2052,5 +2053,112 @@ describe('cross-server collaboration MCP tools and inbound delivery', () => {
       resetContextStoreForTests();
       await cleanupIsolatedSharedContextDb(dbDir);
     }
+  });
+
+  it('recovers cleanly when a server rebinds under the same name with a new serverId for name-only collab_session_history and collab_send', async () => {
+    let activeServerId = 'srv-old';
+    const historyServerIds: string[] = [];
+    const messageServerIds: string[] = [];
+
+    const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
+      const parsed = new URL(url);
+      if (parsed.pathname === '/api/collab/targets') {
+        return new Response(JSON.stringify({
+          servers: [{
+            serverId: activeServerId,
+            serverName: 'mac-mini',
+            status: 'online',
+            lastHeartbeatAt: Date.now(),
+            sessions: [],
+          }],
+        }), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      if (parsed.pathname === '/api/collab/session-history') {
+        const routedServerId = parsed.searchParams.get('serverId') ?? '';
+        historyServerIds.push(routedServerId);
+        if (routedServerId !== activeServerId) {
+          return new Response(JSON.stringify({
+            error: COLLAB_ERRORS.INVALID_REQUEST,
+            message: 'serverId query does not match resolved targetServer',
+          }), { status: 400, headers: { 'content-type': 'application/json' } });
+        }
+        return new Response(JSON.stringify({
+          targetServerId: activeServerId,
+          targetServerName: 'mac-mini',
+          sessionName: 'deck_codedeck_brain',
+          kind: 'text',
+          requested: 20,
+          count: 1,
+          messages: [{ role: 'assistant', text: `history@${activeServerId}`, ts: 1 }],
+        }), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      if (parsed.pathname === '/api/collab/messages') {
+        const routedServerId = parsed.searchParams.get('serverId') ?? '';
+        messageServerIds.push(routedServerId);
+        if (routedServerId && routedServerId !== activeServerId && routedServerId !== 'mac-mini') {
+          return new Response(JSON.stringify({
+            error: COLLAB_ERRORS.INVALID_REQUEST,
+            message: 'serverId query does not match resolved targetServer',
+          }), { status: 400, headers: { 'content-type': 'application/json' } });
+        }
+        return new Response(JSON.stringify({
+          status: 'dispatched',
+          messageId: `msg@${activeServerId}`,
+          correlationId: 'corr-rebind',
+          toServerId: activeServerId,
+          toSession: 'deck_codedeck_brain',
+        }), { status: 201, headers: { 'content-type': 'application/json' } });
+      }
+      return new Response(JSON.stringify({ error: 'unexpected' }), { status: 500 });
+    });
+
+    const { server, client } = await connectDynamicClient(
+      { sessionName: 'deck_laptop_brain', projectName: 'codedeck' },
+      {
+        collabDeps: {
+          clientDeps: {
+            loadCredential: async () => ({ serverUrl: 'https://app.example.invalid', serverId: 'srv-laptop', token: 'tok-src' }),
+            fetchImpl: fetchMock as unknown as typeof fetch,
+          },
+        },
+      },
+    );
+
+    await client.callTool({ name: 'mcp_tool_search', arguments: { query: 'group:collab' } });
+
+    // 1. Initial discovery + reads + send resolve to srv-old:
+    await client.callTool({ name: 'collab_list_targets', arguments: {} });
+    const firstHist = await client.callTool({ name: 'collab_session_history', arguments: { targetServer: 'mac-mini' } });
+    expect(firstHist.isError).toBeFalsy();
+    expect(JSON.parse((firstHist.content as Array<{ text: string }>)[0]!.text)).toMatchObject({
+      targetServerId: 'srv-old',
+      messages: [{ text: 'history@srv-old' }],
+    });
+    const firstSend = await client.callTool({ name: 'collab_send', arguments: { targetServer: 'mac-mini', message: 'before rebind' } });
+    expect(firstSend.isError).toBeFalsy();
+
+    // 2. Machine rebinds with same name 'mac-mini' and new serverId 'srv-new':
+    activeServerId = 'srv-new';
+
+    const secondHist = await client.callTool({ name: 'collab_session_history', arguments: { targetServer: 'mac-mini' } });
+    expect(secondHist.isError).toBeFalsy();
+    expect(JSON.parse((secondHist.content as Array<{ text: string }>)[0]!.text)).toMatchObject({
+      targetServerId: 'srv-new',
+      messages: [{ text: 'history@srv-new' }],
+    });
+
+    // collab_send evicts stale cached serverId on 400 routing mismatch and retries once cleanly:
+    const secondSend = await client.callTool({ name: 'collab_send', arguments: { targetServer: 'mac-mini', message: 'after rebind' } });
+    expect(secondSend.isError).toBeFalsy();
+    expect(JSON.parse((secondSend.content as Array<{ text: string }>)[0]!.text)).toMatchObject({
+      toServerId: 'srv-new',
+      messageId: 'msg@srv-new',
+    });
+
+    expect(historyServerIds).toEqual(['srv-old', 'srv-new']);
+    expect(messageServerIds).toEqual(['srv-old', 'srv-old', 'mac-mini']);
+
+    await client.close();
+    await server.close();
   });
 });
