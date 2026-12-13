@@ -943,7 +943,7 @@ export class MacosRemoteDesktopWorkerHost {
       // exist yet. This profile is a fail-fast gate; it is NEVER advertised.
       let localReadiness = principal?.kind === 'loginwindow_bootstrap'
         ? null
-        : await this.inspectLocalReadiness(artifact, principal, user);
+        : await this.inspectLocalReadiness(generation, artifact, principal, user);
       if (localReadiness) {
         const preflightProfile = resolveMacosRemoteDesktopRuntimeProfile({
           capturePrivacy: this.options.capturePrivacy,
@@ -1303,6 +1303,7 @@ export class MacosRemoteDesktopWorkerHost {
   }
 
   private async inspectLocalReadiness(
+    generation: number,
     artifact: VerifiedMacosRemoteDesktopArtifact,
     principal: MacosRemoteDesktopGraphicalSessionAuthority | null,
     user: MacosUserSession | null,
@@ -1310,7 +1311,7 @@ export class MacosRemoteDesktopWorkerHost {
     const subjectKey = this.readinessSubjectKey(principal, user);
     // Switching principals/users clears any prior session's cached TCC sample immediately.
     // Refreshing the same active subject keeps the most recent trusted sample until the check settles.
-    if (subjectKey !== this.lastLocalReadinessSubjectKey) {
+    if (this.isCurrent(generation) && subjectKey !== this.lastLocalReadinessSubjectKey) {
       this.lastLocalReadiness = null;
       this.lastLocalReadinessSubjectKey = subjectKey;
     }
@@ -1324,9 +1325,14 @@ export class MacosRemoteDesktopWorkerHost {
         throw new Error('macos_remote_desktop_loginwindow_readiness_unavailable');
       }
     } catch (error) {
-      this.lastLocalReadiness = null;
-      this.lastLocalReadinessSubjectKey = null;
+      if (this.isCurrent(generation)) {
+        this.lastLocalReadiness = null;
+        this.lastLocalReadinessSubjectKey = null;
+      }
       throw error;
+    }
+    if (!this.isCurrent(generation)) {
+      return readiness;
     }
     if (isMacosReadinessUnverified(readiness)) {
       this.lastLocalReadiness = null;
@@ -1356,7 +1362,7 @@ export class MacosRemoteDesktopWorkerHost {
     };
     probe.promise = (async (): Promise<MacosRemoteDesktopRuntimeProfile> => {
       try {
-        const localReadiness = await this.inspectLocalReadiness(artifact, principal, user);
+        const localReadiness = await this.inspectLocalReadiness(generation, artifact, principal, user);
         // The same two phases on every refresh. Recomputing from the preflight
         // items alone would drop display control on the first poll after it was
         // advertised, and a profile that narrows is treated as a readiness loss
@@ -1373,7 +1379,10 @@ export class MacosRemoteDesktopWorkerHost {
           virtualDisplay,
         });
       } catch (error) {
-        this.lastLocalReadiness = null;
+        if (this.isCurrent(generation)) {
+          this.lastLocalReadiness = null;
+          this.lastLocalReadinessSubjectKey = null;
+        }
         this.options.onBackgroundError?.(error);
         return EMPTY_PROFILE;
       } finally {
@@ -1694,6 +1703,10 @@ export class MacosRemoteDesktopWorkerHost {
     // Requests addressed to this worker can no longer be answered by it.
     this.failPendingPrivacyReplies();
     this.clearAdvertisedProfile(preserveAdvertisedProfile);
+    if (!preserveAdvertisedProfile) {
+      this.lastLocalReadiness = null;
+      this.lastLocalReadinessSubjectKey = null;
+    }
     if (this.connectionGeneration !== 0) {
       this.core.endConnection(this.connectionGeneration);
       this.connectionGeneration = 0;
@@ -1731,7 +1744,9 @@ export class MacosRemoteDesktopWorkerHost {
     this.clearReadinessPoll();
     this.inFlightReadinessProbe = null;
     this.authenticated = false;
-    if (!preserveAdvertisedProfile) this.setAdvertisedProfile(EMPTY_PROFILE);
+    if (!preserveAdvertisedProfile) {
+      this.setAdvertisedProfile(EMPTY_PROFILE);
+    }
     this.activeArtifact = null;
     this.activeUser = null;
     this.activePrincipal = null;

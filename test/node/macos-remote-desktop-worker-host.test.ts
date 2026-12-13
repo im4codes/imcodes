@@ -2061,4 +2061,98 @@ describe('macOS worker host management privacy', () => {
     expect(viewHost.host.localPermissionReadiness()).toBeNull();
     viewHost.host.close();
   });
+
+  it('prevents stale delayed probes from an invalidated generation (fast_user_switch) from overwriting or clearing the new user readiness', async () => {
+    const userB: MacosUserSession = {
+      name: 'other-user',
+      uid: 502,
+      gid: 20,
+      home: '/Users/other-user',
+      tempDir: '/private/var/folders/test/T2/',
+    };
+    let currentUser = USER;
+    let probeCalls = 0;
+    let settleStaleSuccess!: (r: { screenRecording: boolean; encoder: boolean; accessibility: boolean; clipboard: boolean; disclosure: boolean }) => void;
+    let settleStaleFailure!: (err: Error) => void;
+
+    // 1) Stale delayed success from user A cannot overwrite user B's verified readiness.
+    const hostA = harness({
+      readinessPollMs: 100,
+      resolveUserSession: async () => currentUser,
+      inspectReadiness: async (_artifact, user) => {
+        probeCalls += 1;
+        if (user.uid === USER.uid) {
+          if (probeCalls === 1) {
+            return { screenRecording: true, encoder: true, accessibility: false, clipboard: false, disclosure: true };
+          }
+          return await new Promise((resolve) => {
+            settleStaleSuccess = resolve;
+          });
+        }
+        return { screenRecording: true, encoder: true, accessibility: true, clipboard: true, disclosure: true };
+      },
+    });
+    await startAuthenticated(hostA);
+    expect(hostA.host.localPermissionReadiness()).toEqual({ screenRecording: true, accessibility: false });
+
+    // Trigger poll #2 (in-flight for User A), then switch to User B before poll #2 returns.
+    await vi.waitFor(() => expect(probeCalls).toBe(2), { timeout: 1_000 });
+    currentUser = userB;
+    hostA.lifecycle.emit({ type: 'fast_user_switch' });
+    // Switching user clears stale User A readiness synchronously before User B authenticates.
+    expect(hostA.host.localPermissionReadiness()).toBeNull();
+
+    // Wait for User B's generation to authenticate and publish its own readiness.
+    await vi.waitFor(() => expect(hostA.authenticate()).toBe(true), { timeout: 2_000 });
+    await vi.waitFor(() => expect(hostA.host.localPermissionReadiness()).toEqual({
+      screenRecording: true,
+      accessibility: true,
+    }), { timeout: 1_000 });
+
+    // Stale delayed response from User A settles with outdated denied/unverified flags -> MUST be ignored!
+    settleStaleSuccess({ screenRecording: false, encoder: false, accessibility: false, clipboard: false, disclosure: false });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(hostA.host.localPermissionReadiness()).toEqual({
+      screenRecording: true,
+      accessibility: true,
+    });
+    hostA.host.close();
+
+    // 2) Stale delayed failure/rejection from old user also cannot clear new user's readiness.
+    currentUser = USER;
+    let callsB = 0;
+    const hostB = harness({
+      readinessPollMs: 100,
+      resolveUserSession: async () => currentUser,
+      inspectReadiness: async (_artifact, user) => {
+        callsB += 1;
+        if (user.uid === USER.uid) {
+          if (callsB === 1) {
+            return { screenRecording: true, encoder: true, accessibility: true, clipboard: true, disclosure: true };
+          }
+          return await new Promise((_resolve, reject) => {
+            settleStaleFailure = reject;
+          });
+        }
+        return { screenRecording: true, encoder: true, accessibility: false, clipboard: false, disclosure: true };
+      },
+    });
+    await startAuthenticated(hostB);
+    await vi.waitFor(() => expect(callsB).toBe(2), { timeout: 1_000 });
+    currentUser = userB;
+    hostB.lifecycle.emit({ type: 'fast_user_switch' });
+    await vi.waitFor(() => expect(hostB.authenticate()).toBe(true), { timeout: 2_000 });
+    await vi.waitFor(() => expect(hostB.host.localPermissionReadiness()).toEqual({
+      screenRecording: true,
+      accessibility: false,
+    }), { timeout: 1_000 });
+
+    settleStaleFailure(new Error('old_user_probe_timed_out'));
+    await new Promise((r) => setTimeout(r, 20));
+    expect(hostB.host.localPermissionReadiness()).toEqual({
+      screenRecording: true,
+      accessibility: false,
+    });
+    hostB.host.close();
+  });
 });

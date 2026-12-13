@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -104,7 +105,6 @@ describe('macOS privacy panes', () => {
     mkdirSync(stateDir, { recursive: true });
     const markerPath = join(stateDir, MACOS_PERMISSION_ONBOARDING_PENDING_FILE);
     const env = { HOME: fakeHome };
-    const appExists = (p: string) => p === MACOS_AIDESK_APPLICATION_PATH;
     const resolveUser = async () => ({ name: 'tester', uid: 501, gid: 20, home: fakeHome, tempDir: fakeHome });
 
     // Queue once, then race two concurrent consumers against the same real marker file.
@@ -201,5 +201,55 @@ describe('macOS privacy panes', () => {
       resolveUser,
       runAppCommand,
     })).toBeNull();
+  });
+
+  it('recovers pending onboarding after a mid-launch process crash (exit 86) without leaving an orphaned claim', async () => {
+    const fakeHome = mkdtempSync(join(tmpdir(), 'imcodes-onboard-crash-'));
+    tempDirs.push(fakeHome);
+    const stateDir = join(fakeHome, '.imcodes');
+    mkdirSync(stateDir, { recursive: true });
+    const markerPath = join(stateDir, MACOS_PERMISSION_ONBOARDING_PENDING_FILE);
+    const claimPath = `${markerPath}.claiming`;
+    const env = { HOME: fakeHome };
+    const resolveUser = async () => ({ name: 'tester', uid: 501, gid: 20, home: fakeHome, tempDir: fakeHome });
+
+    expect(await openOrQueueMacosPermissionOnboarding({ platform: 'darwin', env, exists: () => false })).toBe('queued');
+    expect(existsSync(markerPath)).toBe(true);
+
+    const modUrl = new URL('../../src/node/macos-privacy-settings.ts', import.meta.url).href;
+    const tsxLoaderUrl = new URL('../../node_modules/tsx/dist/loader.mjs', import.meta.url).href;
+    const child = spawnSync(
+      process.execPath,
+      [
+        '--import', tsxLoaderUrl, '--input-type=module', '-e',
+        [
+          `import { consumeQueuedMacosPermissionOnboarding, MACOS_AIDESK_APPLICATION_PATH } from ${JSON.stringify(modUrl)};`,
+          `await consumeQueuedMacosPermissionOnboarding({`,
+          `  platform: 'darwin',`,
+          `  env: { HOME: ${JSON.stringify(fakeHome)} },`,
+          `  exists: (p) => p === MACOS_AIDESK_APPLICATION_PATH,`,
+          `  resolveUser: async () => ({ name: 'tester', uid: 501, gid: 20, home: ${JSON.stringify(fakeHome)}, tempDir: ${JSON.stringify(fakeHome)} }),`,
+          `  launchUserApp: async () => { process.exit(86); },`,
+          `});`,
+        ].join('\n'),
+      ],
+      { encoding: 'utf8' },
+    );
+    expect(child.status).toBe(86);
+    expect(existsSync(markerPath)).toBe(true);
+    expect(existsSync(claimPath)).toBe(true);
+
+    // Restarted process detects dead claim PID and consumes the pending onboarding once cleanly.
+    const postCrashLaunch = vi.fn(async () => {});
+    expect(await consumeQueuedMacosPermissionOnboarding({
+      platform: 'darwin',
+      env,
+      exists: (p) => p === MACOS_AIDESK_APPLICATION_PATH || existsSync(p),
+      resolveUser,
+      launchUserApp: postCrashLaunch,
+    })).toBe(true);
+    expect(postCrashLaunch).toHaveBeenCalledTimes(1);
+    expect(existsSync(markerPath)).toBe(false);
+    expect(existsSync(claimPath)).toBe(false);
   });
 });

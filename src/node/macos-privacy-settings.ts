@@ -1,7 +1,7 @@
 import { execFile, spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { existsSync } from 'node:fs';
-import { mkdir, rename, rm, writeFile } from 'node:fs/promises';
+import { constants as fsConstants, existsSync } from 'node:fs';
+import { mkdir, open, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { MACOS_PRIVACY_PANE_URL, isRemoteDesktopLocalPermissionTarget, type RemoteDesktopLocalPermissionTarget } from '../../shared/remote-desktop-local-management.js';
 import { imcodesStateDir, imcodesStateDirForHome } from '../util/imcodes-state-dir.js';
@@ -125,16 +125,28 @@ export interface ConsumeQueuedMacosPermissionOnboardingDeps {
   userStateDir?: string;
   exists?: (path: string) => boolean;
   resolveUser?: () => Promise<MacosUserSession>;
-  claimPendingMarker?: (markerPath: string, claimPath: string) => Promise<boolean>;
   removePendingMarker?: (path: string) => Promise<void>;
-  restorePendingMarker?: (claimPath: string, markerPath: string) => Promise<void>;
+  isPidAlive?: (pid: number) => boolean;
+  now?: () => number;
   launchUserApp?: (user: MacosUserSession, appPath: string) => void | Promise<void>;
 }
 
 const ONBOARDING_OPEN_TIMEOUT_MS = 10_000;
+const ONBOARDING_CLAIM_STALE_MS = 60_000;
+const ONBOARDING_CLAIM_EMPTY_GRACE_MS = 2_000;
 const PERMISSION_READINESS_TIMEOUT_MS = 8_000;
 const PERMISSION_READINESS_MAX_BUFFER_BYTES = 64 * 1024;
+const PROCESS_CLAIM_NONCE = randomBytes(8).toString('hex');
 const inProcessMarkerConsumeChain = new Map<string, Promise<unknown>>();
+
+function defaultIsPidAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === 'EPERM';
+  }
+}
 
 function runSerializedMarkerConsume<T>(key: string, fn: () => Promise<T>): Promise<T> {
   const previous = inProcessMarkerConsumeChain.get(key) ?? Promise.resolve();
@@ -146,6 +158,77 @@ function runSerializedMarkerConsume<T>(key: string, fn: () => Promise<T>): Promi
   });
   inProcessMarkerConsumeChain.set(key, cleanup);
   return next;
+}
+
+async function isClaimHolderAlive(
+  claimPath: string,
+  nowMs: number,
+  isPidAlive: (pid: number) => boolean,
+): Promise<boolean> {
+  try {
+    const raw = await readFile(claimPath, 'utf8');
+    if (!raw.trim()) {
+      const info = await stat(claimPath).catch(() => null);
+      return Boolean(info && nowMs - info.mtimeMs < ONBOARDING_CLAIM_EMPTY_GRACE_MS);
+    }
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return false;
+    const rec = parsed as { pid?: unknown; nonce?: unknown; createdAtMs?: unknown };
+    if (typeof rec.pid !== 'number' || !Number.isSafeInteger(rec.pid) || rec.pid <= 0) return false;
+    if (typeof rec.createdAtMs === 'number' && Number.isFinite(rec.createdAtMs)
+      && nowMs - rec.createdAtMs >= ONBOARDING_CLAIM_STALE_MS) {
+      return false;
+    }
+    if (rec.pid === process.pid && rec.nonce !== PROCESS_CLAIM_NONCE) {
+      return false;
+    }
+    return isPidAlive(rec.pid);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
+    const info = await stat(claimPath).catch(() => null);
+    return Boolean(info && nowMs - info.mtimeMs < ONBOARDING_CLAIM_EMPTY_GRACE_MS);
+  }
+}
+
+async function acquireExclusiveClaimLock(
+  markerPath: string,
+  claimPath: string,
+  markerPresent: () => boolean,
+  now: () => number,
+  isPidAlive: (pid: number) => boolean,
+): Promise<boolean> {
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    if (!markerPresent()) return false;
+    try {
+      const handle = await open(
+        claimPath,
+        fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL,
+        0o600,
+      );
+      try {
+        await handle.writeFile(JSON.stringify({
+          pid: process.pid,
+          nonce: PROCESS_CLAIM_NONCE,
+          createdAtMs: now(),
+        }));
+      } finally {
+        await handle.close();
+      }
+      if (!markerPresent()) {
+        await rm(claimPath, { force: true }).catch(() => {});
+        return false;
+      }
+      return true;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') return false;
+      if (await isClaimHolderAlive(claimPath, now(), isPidAlive)) {
+        return false;
+      }
+      // Prior holder crashed or left a stale claim; clear it once and retry exclusive open.
+      await rm(claimPath, { force: true }).catch(() => {});
+    }
+  }
+  return false;
 }
 
 function defaultLaunchUserAppChecked(user: MacosUserSession, appPath: string): Promise<void> {
@@ -166,9 +249,10 @@ function defaultLaunchUserAppChecked(user: MacosUserSession, appPath: string): P
 }
 
 /**
- * Atomically claim and consume a pending permission-onboarding intent once `aiDesk.to by IM.codes.app`
- * is present on disk and launch onboarding in the active Aqua session. Confirmed launch removes the claim;
- * launch failure restores the marker cleanly for the next retry. Concurrent callers claim at most once.
+ * Consume a pending permission-onboarding intent once `aiDesk.to by IM.codes.app` is present on disk and launch
+ * onboarding in the active Aqua session. Keeps the pending marker on disk under a recoverable exclusive
+ * `.claiming` lock until launch exit is confirmed, so both transient launch errors and mid-launch process exits
+ * remain recoverable without duplicate concurrent launches.
  */
 export async function consumeQueuedMacosPermissionOnboarding(
   deps: ConsumeQueuedMacosPermissionOnboardingDeps = {},
@@ -186,35 +270,26 @@ export async function consumeQueuedMacosPermissionOnboarding(
   }
   const userStateDir = deps.userStateDir ?? imcodesStateDirForHome(user.home, env);
   const markerPath = join(userStateDir, MACOS_PERMISSION_ONBOARDING_PENDING_FILE);
+  const claimPath = `${markerPath}.claiming`;
+  const markerPresent = () => existsSync(markerPath);
+  const now = deps.now ?? Date.now;
+  const isPidAlive = deps.isPidAlive ?? defaultIsPidAlive;
   return await runSerializedMarkerConsume(markerPath, async () => {
-    const claimPath = `${markerPath}.claiming.${process.pid}.${randomBytes(6).toString('hex')}`;
-    const claimMarker = deps.claimPendingMarker ?? (async (src: string, dst: string) => {
-      try {
-        await rename(src, dst);
-        return true;
-      } catch {
-        return false;
-      }
-    });
-    if (!(await claimMarker(markerPath, claimPath))) return false;
+    const acquired = await acquireExclusiveClaimLock(markerPath, claimPath, markerPresent, now, isPidAlive);
+    if (!acquired) return false;
     try {
       await (deps.launchUserApp ?? defaultLaunchUserAppChecked)(user, appPath);
     } catch {
-      const restoreMarker = deps.restorePendingMarker ?? (async (src: string, dst: string) => {
-        try {
-          await rename(src, dst);
-        } catch {
-          await rm(src, { force: true }).catch(() => {});
-        }
-      });
-      await restoreMarker(claimPath, markerPath).catch(() => {});
+      // Leave markerPath untouched so refresh/retry can recover cleanly.
+      await rm(claimPath, { force: true }).catch(() => {});
       return false;
     }
     try {
-      await (deps.removePendingMarker ?? ((p) => rm(p, { force: true })))(claimPath);
+      await (deps.removePendingMarker ?? ((p) => rm(p, { force: true })))(markerPath);
     } catch {
-      // Launch already succeeded; failing to unlink temporary claim file is non-fatal.
+      // Best-effort cleanup once launch has already been confirmed.
     }
+    await rm(claimPath, { force: true }).catch(() => {});
     return true;
   });
 }
