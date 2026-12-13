@@ -69,6 +69,7 @@ import { DESKTOP_SETUP_DEFAULT_RELAY_URL } from '../../shared/desktop-setup-auth
 import {
   openMacosPrivacyPane,
   probeMacosAideskAppPermissionReadiness,
+  triggerStandaloneControlledNodePostInstallOnboarding,
 } from './macos-privacy-settings.js';
 import { probeMacosAppFullDiskAccess } from './macos-fs-delegate-client.js';
 import { isMacosReadinessUnverified } from './macos-remote-desktop-readiness.js';
@@ -325,6 +326,7 @@ async function main(): Promise<void> {
     // success block while the web UI still shows the node offline.
     await waitForControlledNodeOnlineLease(controlledNodeHealthLeasePath(deps.journalPath));
   }
+  const headlessProfile = CONTROLLED_NODE_RUNTIME_ABI_PROFILE === CONTROLLED_NODE_ABI_GLIBC217;
   if (installerLaunch && bootstrap.disposition !== 'pending_setup') {
     // The install is only "done" once a credential exists; report it on every
     // platform, on both the freshly-enrolled and already-enrolled paths.
@@ -339,12 +341,17 @@ async function main(): Promise<void> {
         `Port-forward identity key (${bootstrap.credential.serverId}): ${bootstrap.portForwardIdentityPublicKey}${bootstrap.portForwardIdentityFingerprint ? ` (${bootstrap.portForwardIdentityFingerprint})` : ''}\n`,
       );
     }
+    await triggerStandaloneControlledNodePostInstallOnboarding({
+      installerLaunch,
+      disposition: bootstrap.disposition,
+      platform: process.platform,
+      headlessProfile,
+    });
   }
   if (bootstrap.disposition === 'handoff_complete' || stdinEnrollmentBlob !== null) {
     await holdConsoleForReader();
     return;
   }
-  const headlessProfile = CONTROLLED_NODE_RUNTIME_ABI_PROFILE === CONTROLLED_NODE_ABI_GLIBC217;
   if (!headlessProfile) void ensureAideskDesktopEntry().then((result) => {
     if (result === 'preserved') {
       logger.warn('existing user-created aiDesk desktop entry was preserved');

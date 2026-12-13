@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { MACOS_PRIVACY_PANE_URL, REMOTE_DESKTOP_LOCAL_PERMISSION } from '../../shared/remote-desktop-local-management.js';
@@ -11,7 +11,9 @@ import {
   openMacosPermissionOnboarding,
   openMacosPrivacyPane,
   openOrQueueMacosPermissionOnboarding,
+  openOrQueueMacosPermissionOnboardingForConsoleUser,
   probeMacosAideskAppPermissionReadiness,
+  triggerStandaloneControlledNodePostInstallOnboarding,
 } from '../../src/node/macos-privacy-settings.js';
 import { MACOS_REMOTE_DESKTOP_RESPONSIBLE_APP_PATH } from '../../src/node/macos-remote-desktop-responsible-spawn.js';
 
@@ -253,5 +255,192 @@ describe('macOS privacy panes', () => {
     expect(postCrashLaunch).toHaveBeenCalledTimes(1);
     expect(existsSync(markerPath)).toBe(false);
     expect(existsSync(claimPath)).toBe(false);
+  });
+
+  it('targets console-user state dir with user ownership under root/sudo, avoids concurrent double-launch, and skips invalid scopes', async () => {
+    const fakeUserHome = mkdtempSync(join(tmpdir(), 'imcodes-onboard-console-user-'));
+    tempDirs.push(fakeUserHome);
+    const fakeRootHome = mkdtempSync(join(tmpdir(), 'imcodes-onboard-root-home-'));
+    tempDirs.push(fakeRootHome);
+    const consoleStateDir = join(fakeUserHome, '.imcodes');
+    const markerPath = join(consoleStateDir, MACOS_PERMISSION_ONBOARDING_PENDING_FILE);
+    const user = { name: 'tester', uid: 501, gid: 20, home: fakeUserHome, tempDir: fakeUserHome };
+    const rootEnv = { HOME: fakeRootHome };
+    const chownCalls: Array<{ path: string; uid: number; gid: number }> = [];
+    const chownPath = vi.fn(async (path: string, uid: number, gid: number) => {
+      chownCalls.push({ path, uid, gid });
+    });
+
+    // Skip boundaries: non-macOS, headless profile, IMCODES_HOME, and missing console user session.
+    const launchUserApp = vi.fn(async () => {});
+    expect(await openOrQueueMacosPermissionOnboardingForConsoleUser({
+      platform: 'linux',
+      env: rootEnv,
+      resolveUser: async () => user,
+      launchUserApp,
+    })).toBe('skipped');
+    expect(await openOrQueueMacosPermissionOnboardingForConsoleUser({
+      platform: 'darwin',
+      headlessProfile: true,
+      env: rootEnv,
+      resolveUser: async () => user,
+      launchUserApp,
+    })).toBe('skipped');
+    expect(await openOrQueueMacosPermissionOnboardingForConsoleUser({
+      platform: 'darwin',
+      env: { ...rootEnv, IMCODES_HOME: join(fakeRootHome, 'scoped') },
+      resolveUser: async () => user,
+      launchUserApp,
+    })).toBe('skipped');
+    expect(await openOrQueueMacosPermissionOnboardingForConsoleUser({
+      platform: 'darwin',
+      env: rootEnv,
+      resolveUser: async () => { throw new Error('computer_use_no_active_gui_session'); },
+      launchUserApp,
+    })).toBe('skipped');
+    expect(launchUserApp).not.toHaveBeenCalled();
+    expect(existsSync(join(fakeRootHome, '.imcodes', MACOS_PERMISSION_ONBOARDING_PENDING_FILE))).toBe(false);
+
+    // Root/sudo with app not yet extracted: creates user-owned console stateDir + marker and returns 'queued'.
+    expect(await openOrQueueMacosPermissionOnboardingForConsoleUser({
+      platform: 'darwin',
+      env: rootEnv,
+      exists: () => false,
+      resolveUser: async () => user,
+      getuid: () => 0,
+      chownPath,
+      launchUserApp,
+    })).toBe('queued');
+    expect(existsSync(markerPath)).toBe(true);
+    expect(existsSync(join(fakeRootHome, '.imcodes', MACOS_PERMISSION_ONBOARDING_PENDING_FILE))).toBe(false);
+    expect(chownCalls).toEqual([
+      { path: consoleStateDir, uid: 501, gid: 20 },
+      { path: markerPath, uid: 501, gid: 20 },
+    ]);
+    expect(launchUserApp).not.toHaveBeenCalled();
+
+    // Once LaunchDaemon extracts the app and runs concurrently with installer onboarding, only one launch happens.
+    let concurrentLaunches = 0;
+    const appExists = (p: string) => p === MACOS_AIDESK_APPLICATION_PATH;
+    const [installerResult, daemonResult] = await Promise.all([
+      openOrQueueMacosPermissionOnboardingForConsoleUser({
+        platform: 'darwin',
+        env: rootEnv,
+        exists: appExists,
+        resolveUser: async () => user,
+        getuid: () => 0,
+        chownPath,
+        launchUserApp: async () => {
+          concurrentLaunches += 1;
+          await new Promise((r) => setTimeout(r, 20));
+        },
+      }),
+      consumeQueuedMacosPermissionOnboarding({
+        platform: 'darwin',
+        env: rootEnv,
+        exists: appExists,
+        resolveUser: async () => user,
+        launchUserApp: async () => {
+          concurrentLaunches += 1;
+        },
+      }),
+    ]);
+    expect(concurrentLaunches).toBe(1);
+    expect(installerResult === 'launched' || daemonResult).toBe(true);
+    expect(existsSync(markerPath)).toBe(false);
+
+    // Transient launch error keeps pending marker and returns 'queued' so LaunchDaemon refresh retries.
+    expect(await openOrQueueMacosPermissionOnboardingForConsoleUser({
+      platform: 'darwin',
+      env: rootEnv,
+      exists: appExists,
+      resolveUser: async () => user,
+      getuid: () => 0,
+      chownPath,
+      launchUserApp: async () => { throw new Error('gui_unavailable'); },
+    })).toBe('queued');
+    expect(existsSync(markerPath)).toBe(true);
+
+    // Subsequent clean run when app is present returns 'launched' and cleans up marker.
+    expect(await openOrQueueMacosPermissionOnboardingForConsoleUser({
+      platform: 'darwin',
+      env: rootEnv,
+      exists: appExists,
+      resolveUser: async () => user,
+      getuid: () => 0,
+      chownPath,
+      launchUserApp,
+    })).toBe('launched');
+    expect(launchUserApp).toHaveBeenCalledTimes(1);
+    expect(launchUserApp).toHaveBeenCalledWith(user, MACOS_AIDESK_APPLICATION_PATH);
+    expect(existsSync(markerPath)).toBe(false);
+  });
+
+  it('triggers standalone controlled-node post-install onboarding only for non-pending, non-headless macOS installs and never throws', async () => {
+    const openOrQueue = vi.fn(async () => 'queued' as const);
+    expect(await triggerStandaloneControlledNodePostInstallOnboarding({
+      installerLaunch: false,
+      disposition: 'handoff_complete',
+      platform: 'darwin',
+      env: {},
+      openOrQueue,
+    })).toBe('skipped');
+    expect(await triggerStandaloneControlledNodePostInstallOnboarding({
+      installerLaunch: true,
+      disposition: 'pending_setup',
+      platform: 'darwin',
+      env: {},
+      openOrQueue,
+    })).toBe('skipped');
+    expect(await triggerStandaloneControlledNodePostInstallOnboarding({
+      installerLaunch: true,
+      disposition: 'handoff_complete',
+      platform: 'linux',
+      env: {},
+      openOrQueue,
+    })).toBe('skipped');
+    expect(await triggerStandaloneControlledNodePostInstallOnboarding({
+      installerLaunch: true,
+      disposition: 'handoff_complete',
+      platform: 'darwin',
+      headlessProfile: true,
+      env: {},
+      openOrQueue,
+    })).toBe('skipped');
+    expect(await triggerStandaloneControlledNodePostInstallOnboarding({
+      installerLaunch: true,
+      disposition: 'handoff_complete',
+      platform: 'darwin',
+      env: { IMCODES_HOME: '/tmp/scoped' },
+      openOrQueue,
+    })).toBe('skipped');
+    expect(openOrQueue).not.toHaveBeenCalled();
+
+    expect(await triggerStandaloneControlledNodePostInstallOnboarding({
+      installerLaunch: true,
+      disposition: 'handoff_complete',
+      platform: 'darwin',
+      headlessProfile: false,
+      env: {},
+      openOrQueue,
+    })).toBe('queued');
+    expect(openOrQueue).toHaveBeenCalledTimes(1);
+
+    expect(await triggerStandaloneControlledNodePostInstallOnboarding({
+      installerLaunch: true,
+      disposition: 'handoff_complete',
+      platform: 'darwin',
+      headlessProfile: false,
+      env: {},
+      openOrQueue: async () => { throw new Error('unexpected_onboarding_error'); },
+    })).toBe('skipped');
+
+    const entrySource = readFileSync(join(process.cwd(), 'src/node/index.ts'), 'utf8');
+    const formatIdx = entrySource.indexOf('formatInstallSuccess(');
+    const onboardingIdx = entrySource.indexOf('triggerStandaloneControlledNodePostInstallOnboarding(');
+    const holdIdx = entrySource.indexOf('await holdConsoleForReader()', formatIdx);
+    expect(formatIdx).toBeGreaterThan(-1);
+    expect(onboardingIdx).toBeGreaterThan(formatIdx);
+    expect(holdIdx).toBeGreaterThan(onboardingIdx);
   });
 });

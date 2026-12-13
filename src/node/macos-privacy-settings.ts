@@ -1,7 +1,7 @@
 import { execFile, spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { constants as fsConstants, existsSync } from 'node:fs';
-import { mkdir, open, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { chown, mkdir, open, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { MACOS_PRIVACY_PANE_URL, isRemoteDesktopLocalPermissionTarget, type RemoteDesktopLocalPermissionTarget } from '../../shared/remote-desktop-local-management.js';
 import { imcodesStateDir, imcodesStateDirForHome } from '../util/imcodes-state-dir.js';
@@ -292,6 +292,134 @@ export async function consumeQueuedMacosPermissionOnboarding(
     await rm(claimPath, { force: true }).catch(() => {});
     return true;
   });
+}
+
+export interface OpenMacosPermissionOnboardingForConsoleUserDeps {
+  platform?: NodeJS.Platform;
+  env?: NodeJS.ProcessEnv;
+  headlessProfile?: boolean;
+  appPath?: string;
+  appPaths?: readonly string[];
+  userStateDir?: string;
+  exists?: (path: string) => boolean;
+  resolveUser?: () => Promise<MacosUserSession>;
+  getuid?: () => number | undefined;
+  chownPath?: (path: string, uid: number, gid: number) => Promise<void>;
+  writePendingMarker?: (path: string) => Promise<void>;
+  removePendingMarker?: (path: string) => Promise<void>;
+  isPidAlive?: (pid: number) => boolean;
+  now?: () => number;
+  launchUserApp?: (user: MacosUserSession, appPath: string) => void | Promise<void>;
+}
+
+/**
+ * Resolve the signed-in macOS console user (safe even under `sudo` / root CLI installers), write the pending
+ * onboarding marker into that user's state dir (`imcodesStateDirForHome(user.home, env)` with user ownership
+ * when created as uid 0), and immediately attempt serialized consumption via `launchctl asuser <uid>` if
+ * `aiDesk.to by IM.codes.app` already exists on disk. Never throws.
+ */
+export async function openOrQueueMacosPermissionOnboardingForConsoleUser(
+  deps: OpenMacosPermissionOnboardingForConsoleUserDeps = {},
+): Promise<'launched' | 'queued' | 'skipped'> {
+  const platform = deps.platform ?? process.platform;
+  const env = deps.env ?? process.env;
+  if (platform !== 'darwin' || deps.headlessProfile || env.IMCODES_HOME?.trim()) return 'skipped';
+  let user: MacosUserSession;
+  try {
+    user = await (deps.resolveUser ?? resolveMacosUserSession)();
+  } catch {
+    return 'skipped';
+  }
+  const userStateDir = deps.userStateDir ?? imcodesStateDirForHome(user.home, env);
+  const markerPath = join(userStateDir, MACOS_PERMISSION_ONBOARDING_PENDING_FILE);
+  const runningAsRoot = (deps.getuid ? deps.getuid() : process.getuid?.()) === 0;
+  const chownPath = deps.chownPath ?? chown;
+  try {
+    const writeMarker = deps.writePendingMarker ?? (async (p: string) => {
+      const stateDirExisted = existsSync(userStateDir);
+      await mkdir(userStateDir, { recursive: true });
+      if (runningAsRoot && user.uid !== 0) {
+        const dirInfo = stateDirExisted ? await stat(userStateDir).catch(() => null) : null;
+        if (!stateDirExisted || dirInfo?.uid === 0) {
+          await chownPath(userStateDir, user.uid, user.gid).catch(() => {});
+        }
+      }
+      try {
+        const handle = await open(p, fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL, 0o600);
+        try {
+          await handle.writeFile(`${Date.now()}\n`);
+        } finally {
+          await handle.close();
+        }
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+      }
+      if (runningAsRoot && user.uid !== 0) {
+        await chownPath(p, user.uid, user.gid).catch(() => {});
+      }
+    });
+    await writeMarker(markerPath);
+  } catch {
+    return 'skipped';
+  }
+  const appPath = resolveInstalledMacosAideskAppPath(deps);
+  if (!appPath) return 'queued';
+  const launched = await consumeQueuedMacosPermissionOnboarding({
+    platform,
+    env,
+    appPath,
+    userStateDir,
+    ...(deps.exists !== undefined ? { exists: deps.exists } : {}),
+    resolveUser: async () => user,
+    ...(deps.removePendingMarker !== undefined ? { removePendingMarker: deps.removePendingMarker } : {}),
+    ...(deps.isPidAlive !== undefined ? { isPidAlive: deps.isPidAlive } : {}),
+    ...(deps.now !== undefined ? { now: deps.now } : {}),
+    ...(deps.launchUserApp !== undefined ? { launchUserApp: deps.launchUserApp } : {}),
+  });
+  if (launched) return 'launched';
+  if (deps.writePendingMarker) return 'queued';
+  return existsSync(markerPath) ? 'queued' : 'launched';
+}
+
+export interface StandaloneControlledNodePostInstallOnboardingOptions {
+  installerLaunch: boolean;
+  disposition: 'handoff_complete' | 'pending_setup' | 'run_runtime';
+  platform?: NodeJS.Platform;
+  headlessProfile?: boolean;
+  env?: NodeJS.ProcessEnv;
+  openOrQueue?: () => Promise<'launched' | 'queued' | 'skipped'>;
+}
+
+/**
+ * Best-effort macOS permission onboarding trigger for standalone controlled-node CLI installs
+ * (`installerLaunch` once enrollment has produced a credential). Never throws and skips scoped,
+ * headless, or non-macOS installs.
+ */
+export async function triggerStandaloneControlledNodePostInstallOnboarding(
+  options: StandaloneControlledNodePostInstallOnboardingOptions,
+): Promise<'launched' | 'queued' | 'skipped'> {
+  if (!options.installerLaunch || options.disposition === 'pending_setup') {
+    return 'skipped';
+  }
+  const platform = options.platform ?? process.platform;
+  if (platform !== 'darwin' || options.headlessProfile) {
+    return 'skipped';
+  }
+  const env = options.env ?? process.env;
+  if (env.IMCODES_HOME?.trim()) {
+    return 'skipped';
+  }
+  try {
+    return await (options.openOrQueue
+      ? options.openOrQueue()
+      : openOrQueueMacosPermissionOnboardingForConsoleUser({
+        platform,
+        headlessProfile: options.headlessProfile,
+        env,
+      }));
+  } catch {
+    return 'skipped';
+  }
 }
 
 export interface ProbeMacosAideskAppPermissionReadinessDeps {

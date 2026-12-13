@@ -307,6 +307,7 @@ describe('macOS controlled-node remote-desktop runtime', () => {
     }, createSocket, {
       platform: 'darwin',
       arch: 'arm64',
+      macosRemoteDesktopComponentsInstalled: async () => true,
       macosRemoteDesktopWorker: macosRuntimeOptions([], {
         disclosure: false,
         accessibility: true,
