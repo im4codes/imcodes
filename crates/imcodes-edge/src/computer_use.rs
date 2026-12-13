@@ -1959,12 +1959,41 @@ fn kill_unix_process_group(pid: u32) {
 }
 
 #[cfg(unix)]
-fn chown_unix_path(path: &Path, uid: u32, gid: u32) {
-    if let Ok(c_path) = std::ffi::CString::new(path.as_os_str().to_string_lossy().as_bytes()) {
-        unsafe {
-            let _ = libc::chown(c_path.as_ptr(), uid as libc::uid_t, gid as libc::gid_t);
-        }
+fn fchown_dir_fd(fd: std::os::fd::RawFd, uid: u32, gid: u32) -> std::io::Result<()> {
+    let rc = unsafe { libc::fchown(fd, uid as libc::uid_t, gid as libc::gid_t) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
     }
+}
+
+#[cfg(unix)]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn fchown_dir_nofollow(path: &Path, uid: u32, gid: u32) -> std::io::Result<()> {
+    use std::ffi::CString;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
+    let c_path = CString::new(path.as_os_str().to_string_lossy().as_bytes())
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+    let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    let raw_fd = unsafe { libc::open(c_path.as_ptr(), flags) };
+    if raw_fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: `raw_fd` was returned by `open` above and is owned exclusively here.
+    let owned_fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(owned_fd.as_raw_fd(), &mut st) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFDIR {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotADirectory,
+            "not a directory",
+        ));
+    }
+    fchown_dir_fd(owned_fd.as_raw_fd(), uid, gid)
 }
 
 // ---------------------------------------------------------------------------
@@ -4922,47 +4951,127 @@ fn resolve_browser_profile_parent_dir(
     default_temp.to_path_buf()
 }
 
+#[cfg(unix)]
+fn remove_verified_empty_dir(dir: &Path, expected_dev: u64, expected_ino: u64) {
+    use std::os::unix::fs::MetadataExt;
+    if let Ok(meta) = std::fs::symlink_metadata(dir) {
+        if meta.is_dir() && meta.dev() == expected_dev && meta.ino() == expected_ino {
+            let _ = std::fs::remove_dir(dir);
+        }
+    }
+}
+
+#[cfg(unix)]
+fn create_exclusive_owned_dir_with<FChown>(
+    dir: &Path,
+    owner: Option<(u32, u32)>,
+    mut chown_fd: FChown,
+) -> Result<(), String>
+where
+    FChown: FnMut(std::os::fd::RawFd, u32, u32) -> std::io::Result<()>,
+{
+    use std::ffi::CString;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::fs::DirBuilderExt;
+
+    let creator_euid = unsafe { libc::geteuid() };
+    std::fs::DirBuilder::new()
+        .recursive(false)
+        .mode(0o700)
+        .create(dir)
+        .map_err(|e| format!("browser_profile_dir_failed:{e}"))?;
+
+    let c_path = CString::new(dir.as_os_str().to_string_lossy().as_bytes()).map_err(|e| {
+        let _ = std::fs::remove_dir(dir);
+        format!("browser_profile_dir_failed:{e}")
+    })?;
+    let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    let raw_fd = unsafe { libc::open(c_path.as_ptr(), flags) };
+    if raw_fd < 0 {
+        let err = std::io::Error::last_os_error();
+        let _ = std::fs::remove_dir(dir);
+        return Err(format!("browser_profile_dir_failed:{err}"));
+    }
+    // SAFETY: `raw_fd` was returned by `open` above and is owned exclusively here.
+    let owned_fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(owned_fd.as_raw_fd(), &mut st) } != 0 {
+        let err = std::io::Error::last_os_error();
+        let _ = std::fs::remove_dir(dir);
+        return Err(format!("browser_profile_dir_failed:{err}"));
+    }
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFDIR || st.st_uid != creator_euid {
+        if st.st_uid == creator_euid {
+            remove_verified_empty_dir(dir, st.st_dev as u64, st.st_ino as u64);
+        }
+        return Err("browser_profile_dir_replaced".to_string());
+    }
+    if unsafe { libc::fchmod(owned_fd.as_raw_fd(), 0o700) } != 0 {
+        let err = std::io::Error::last_os_error();
+        drop(owned_fd);
+        remove_verified_empty_dir(dir, st.st_dev as u64, st.st_ino as u64);
+        return Err(format!("browser_profile_dir_failed:{err}"));
+    }
+    if let Some((uid, gid)) = owner {
+        if let Err(err) = chown_fd(owned_fd.as_raw_fd(), uid, gid) {
+            drop(owned_fd);
+            remove_verified_empty_dir(dir, st.st_dev as u64, st.st_ino as u64);
+            return Err(format!("browser_profile_chown_failed:{err}"));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn create_browser_user_data_dir_with<FChown>(
+    default_temp: &Path,
+    aqua_temp: Option<&str>,
+    owner: Option<(u32, u32)>,
+    mut chown_fd: FChown,
+) -> Result<PathBuf, String>
+where
+    FChown: FnMut(std::os::fd::RawFd, u32, u32) -> std::io::Result<()>,
+{
+    let dir_name = format!("imcodes-browser-{}", Uuid::new_v4());
+    let parent = resolve_browser_profile_parent_dir(default_temp, aqua_temp, owner);
+    let candidate = parent.join(&dir_name);
+    match create_exclusive_owned_dir_with(&candidate, owner, &mut chown_fd) {
+        Ok(())
+            if parent == Path::new("/tmp")
+                || owner.is_none_or(|(uid, gid)| is_unix_dir_traversable_by(&parent, uid, gid)) =>
+        {
+            Ok(candidate)
+        }
+        Ok(()) => {
+            let _ = std::fs::remove_dir(&candidate);
+            let fallback = PathBuf::from("/tmp").join(&dir_name);
+            create_exclusive_owned_dir_with(&fallback, owner, &mut chown_fd)?;
+            Ok(fallback)
+        }
+        Err(e) if parent != Path::new("/tmp") => {
+            let fallback = PathBuf::from("/tmp").join(&dir_name);
+            create_exclusive_owned_dir_with(&fallback, owner, &mut chown_fd)
+                .map_err(|e2| format!("{e} (fallback: {e2})"))?;
+            Ok(fallback)
+        }
+        Err(e) => Err(e),
+    }
+}
+
 fn create_browser_user_data_dir(
     #[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(unused_variables))]
     aqua_temp: Option<&str>,
     #[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(unused_variables))]
     owner: Option<(u32, u32)>,
 ) -> Result<PathBuf, String> {
-    let dir_name = format!("imcodes-browser-{}", Uuid::new_v4());
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
         let default_temp = std::env::temp_dir();
-        let parent = resolve_browser_profile_parent_dir(&default_temp, aqua_temp, owner);
-        let candidate = parent.join(&dir_name);
-        let temp_dir = match std::fs::create_dir_all(&candidate) {
-            Ok(())
-                if parent == Path::new("/tmp")
-                    || owner.is_none_or(|(uid, gid)| is_unix_dir_traversable_by(&parent, uid, gid)) =>
-            {
-                candidate
-            }
-            Ok(()) => {
-                let _ = std::fs::remove_dir_all(&candidate);
-                let fallback = PathBuf::from("/tmp").join(&dir_name);
-                std::fs::create_dir_all(&fallback)
-                    .map_err(|e| format!("browser_profile_dir_failed:{e}"))?;
-                fallback
-            }
-            Err(e) if parent != Path::new("/tmp") => {
-                let fallback = PathBuf::from("/tmp").join(&dir_name);
-                std::fs::create_dir_all(&fallback)
-                    .map_err(|e2| format!("browser_profile_dir_failed:{e} (fallback: {e2})"))?;
-                fallback
-            }
-            Err(e) => return Err(format!("browser_profile_dir_failed:{e}")),
-        };
-        if let Some((uid, gid)) = owner {
-            chown_unix_path(&temp_dir, uid, gid);
-        }
-        Ok(temp_dir)
+        create_browser_user_data_dir_with(&default_temp, aqua_temp, owner, fchown_dir_fd)
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
+        let dir_name = format!("imcodes-browser-{}", Uuid::new_v4());
         let temp_dir = std::env::temp_dir().join(&dir_name);
         std::fs::create_dir_all(&temp_dir).map_err(|e| format!("browser_profile_dir_failed:{e}"))?;
         Ok(temp_dir)
@@ -4995,9 +5104,6 @@ async fn spawn_browser_process(
                     .map_err(ToString::to_string)?
             }
         };
-        if let Some(ref u) = ctx.user {
-            chown_unix_path(user_data_dir, u.uid, u.gid);
-        }
         let launch_args = build_browser_launch_args_for_display(
             user_data_dir,
             args,
@@ -5034,7 +5140,6 @@ async fn spawn_browser_process(
         match identity {
             MacosExecutionIdentity::RootAqua(aqua) => {
                 use crate::remote_desktop::ipc::{MACOS_ENV_PATH, MACOS_LAUNCHCTL_PATH, MACOS_SUDO_PATH};
-                chown_unix_path(user_data_dir, aqua.uid, aqua.gid);
                 let mut cmd = tokio::process::Command::new(MACOS_LAUNCHCTL_PATH);
                 cmd.args([
                     "asuser",
@@ -5431,7 +5536,8 @@ async fn install_macos_aidesk_app_from_archive(
         use std::os::unix::fs::PermissionsExt;
         let _ = std::fs::set_permissions(install_root, std::fs::Permissions::from_mode(0o755));
         if crate::config::is_effective_root() {
-            chown_unix_path(install_root, 0, 0);
+            fchown_dir_nofollow(install_root, 0, 0)
+                .map_err(|e| format!("computer_use_runtime_root_chown:{e}"))?;
         }
     }
 
@@ -9728,6 +9834,89 @@ mod tests {
             resolve_browser_profile_parent_dir(&private_dir, None, None),
             private_dir
         );
+
+        let _ = std::fs::remove_dir_all(&probe_root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn exclusive_browser_profile_dir_rejects_symlink_replacement_and_chown_failure() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        let probe_root = PathBuf::from("/tmp").join(format!("imcodes_profile_excl_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&probe_root).unwrap();
+
+        // 1. Pre-existing symlink at target path MUST fail exclusively and leave symlink target untouched
+        let victim_dir = probe_root.join("victim");
+        std::fs::create_dir_all(&victim_dir).unwrap();
+        std::fs::set_permissions(&victim_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let victim_meta_before = std::fs::metadata(&victim_dir).unwrap();
+        let symlink_path = probe_root.join("imcodes-browser-symlink");
+        std::os::unix::fs::symlink(&victim_dir, &symlink_path).unwrap();
+
+        let mut chown_called = false;
+        let err = create_exclusive_owned_dir_with(&symlink_path, Some((501, 20)), |_, _, _| {
+            chown_called = true;
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(err.starts_with("browser_profile_dir_failed:"), "{err}");
+        assert!(!chown_called, "chown must never be attempted when symlink exists at path");
+        let victim_meta_after = std::fs::metadata(&victim_dir).unwrap();
+        assert_eq!(victim_meta_after.uid(), victim_meta_before.uid());
+        assert_eq!(victim_meta_after.gid(), victim_meta_before.gid());
+        assert_eq!(victim_meta_after.mode(), victim_meta_before.mode());
+
+        // 2. fchown_dir_nofollow rejects symlinks directly, and fchown failure cleans up created dir
+        let cur_uid = unsafe { libc::geteuid() };
+        let other_uid = if cur_uid == 1000 { 1001 } else { 1000 };
+        let cur_gid = unsafe { libc::getegid() };
+        let other_gid = if cur_gid == 1000 { 1001 } else { 1000 };
+        assert!(
+            fchown_dir_nofollow(&symlink_path, cur_uid, cur_gid).is_err(),
+            "fchown_dir_nofollow must reject symlink paths"
+        );
+        let _ = std::fs::remove_file(&symlink_path);
+
+        let fail_dir = probe_root.join("imcodes-browser-chown-fail");
+        let err = create_exclusive_owned_dir_with(&fail_dir, Some((501, 20)), |_, _, _| {
+            Err(std::io::Error::from_raw_os_error(libc::EPERM))
+        })
+        .unwrap_err();
+        assert!(err.starts_with("browser_profile_chown_failed:"), "{err}");
+        assert!(!fail_dir.exists(), "created profile dir must be removed on fchown failure");
+
+        if cur_uid != 0 {
+            // Non-root real kernel fchown to another UID must fail with EPERM and clean up both aqua_temp candidate and /tmp fallback
+            let err = create_browser_user_data_dir_with(
+                &probe_root,
+                Some(probe_root.to_str().unwrap()),
+                Some((other_uid, other_gid)),
+                fchown_dir_fd,
+            )
+            .unwrap_err();
+            assert!(err.contains("browser_profile_chown_failed:"), "{err}");
+            let remaining: Vec<_> = std::fs::read_dir(&probe_root)
+                .unwrap()
+                .flatten()
+                .filter(|e| e.file_name().to_string_lossy().starts_with("imcodes-browser-"))
+                .collect();
+            assert!(remaining.is_empty(), "failed profile dir leaked: {remaining:?}");
+        }
+
+        // 3. Same-owner create_browser_user_data_dir_with succeeds exclusively with 0700 mode
+        let created = create_browser_user_data_dir_with(
+            &probe_root,
+            Some(probe_root.to_str().unwrap()),
+            Some((cur_uid, cur_gid)),
+            fchown_dir_fd,
+        )
+        .unwrap();
+        let meta = std::fs::symlink_metadata(&created).unwrap();
+        assert!(meta.is_dir());
+        assert!(!meta.file_type().is_symlink());
+        assert_eq!(meta.mode() & 0o777, 0o700);
+        let _ = std::fs::remove_dir_all(&created);
 
         let _ = std::fs::remove_dir_all(&probe_root);
     }
