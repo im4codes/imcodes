@@ -17,6 +17,7 @@ import {
   buildWelcomeDataUrl,
   openAddServerPrompt,
 } from '../src/server-prompt.js';
+import { buildBindFailurePromptDataUrl } from '../src/bind-failure-prompt.js';
 
 describe('PC App i18n normalization, completeness, persistence, and UI localization', () => {
   let tempDir: string;
@@ -125,6 +126,27 @@ describe('PC App i18n normalization, completeness, persistence, and UI localizat
       expect(promptHtml).toContain(`<html lang="${locale}">`);
       expect(promptHtml).toContain(tPcApp(locale, 'prompt.heading'));
       expect(promptHtml).toContain(tPcApp(locale, 'common.cancel'));
+
+      const failHtml = decodeURIComponent(
+        buildBindFailurePromptDataUrl({
+          locale,
+          severity: 'warning',
+          title: tPcApp(locale, 'bind.failure.uncertainTitle'),
+          message: tPcApp(locale, 'bind.failure.cliUncertainMessage'),
+          errorText: 'spawn EACCES',
+          manualCommand: 'imcodes bind https://app.im.codes/bind/<api-key> host',
+          controlledNodeNote: tPcApp(locale, 'bind.failure.controlledNodeSameServer', {
+            nodeId: 'node_123',
+            serverUrl: 'https://app.im.codes',
+          }),
+        }).replace('data:text/html;charset=utf-8,', ''),
+      );
+      expect(failHtml).toContain(`<html lang="${locale}">`);
+      expect(failHtml).toContain(tPcApp(locale, 'bind.failure.copyError'));
+      expect(failHtml).toContain(tPcApp(locale, 'bind.failure.copyCommand'));
+      expect(failHtml).toContain(tPcApp(locale, 'bind.failure.retry'));
+      expect(failHtml).toContain(tPcApp(locale, 'bind.failure.close'));
+      expect(failHtml).toContain('node_123');
     }
 
     let modalTitle = '';

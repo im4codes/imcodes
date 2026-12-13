@@ -50,6 +50,8 @@ import {
 } from './auth-ipc.js';
 import {
   createPcAppLocalNodeController,
+  defaultPublicIdentityCandidatePaths,
+  readLocalNodePublicIdentity,
   type PcAppLocalNodeController,
   type PcAppLocalNodeControllerDeps,
 } from './local-node-ipc.js';
@@ -341,6 +343,13 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
   let bypassLocalBundleOnce = false;
   const bind = new BindCoordinator({
     keptBindingStorePath: path.join(deps.userDataDir, 'kept-bindings.json'),
+    createPromptWindow: deps.createPromptWindow,
+    writeClipboardText: deps.writeClipboardText,
+    readControlledNodeIdentity: () => {
+      const candidatePaths = deps.localNodeDeps?.identityPaths
+        ?? defaultPublicIdentityCandidatePaths(deps.platform, deps.localNodeDeps?.env ?? deps.bindDeps?.env);
+      return readLocalNodePublicIdentity(candidatePaths);
+    },
     ...(deps.bindDeps ?? {}),
     platform: deps.platform,
     locale: activeLocale,
@@ -1454,6 +1463,7 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
         deps.ipcMain.removeHandler?.(PC_APP_SHORTCUTS_CHANNELS.setRemoteDesktopCapture);
       }
       resetMenuShortcutSuppression();
+      bind.dispose();
       trustedWindowWebContents.clear();
     })();
     return disposePromise;

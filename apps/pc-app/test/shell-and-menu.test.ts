@@ -4,11 +4,12 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { CookieLike, CookiesChangeEventLike } from '../src/bind.js';
+import { COOKIE_CSRF, COOKIE_SESSION, type CookieLike, type CookiesChangeEventLike } from '../src/bind.js';
 import { PC_APP_LOCALES, tPcApp } from '../src/i18n.js';
 import { buildAppMenuTemplate, matchPcAppMenuShortcut, type MenuItemOptionsLike } from '../src/menu.js';
 import { MAIN_WINDOW_WEB_PREFERENCES } from '../src/security.js';
 import { buildWelcomeDataUrl, openAddServerPrompt } from '../src/server-prompt.js';
+import { BIND_FAILURE_PROMPT_ORIGIN } from '../src/bind-failure-prompt.js';
 import { MIC_TEST_OVERLAY_ID } from '../src/mic-test.js';
 import { PC_APP_SHORTCUTS_CHANNELS, createPcAppShell, type ShellWindowLike } from '../src/shell.js';
 import type { PcAppRemoteVoiceEvent, PcAppSpeechModelManifest, PcAppSpeechVariant } from '../src/voice-ipc.js';
@@ -2328,6 +2329,94 @@ describe('PC App V1 shell lifecycle, server menu switcher, and sandboxed server 
     expect(capturedBeforeNullResult).toBe(false);
     expect(shell.getMainWindow()).toBeNull();
 
+    await shell.dispose();
+  });
+
+  it('wires createPromptWindow, writeClipboardText, and localNodeDeps.identityPaths into BindCoordinator failure UX', async () => {
+    const imcodesHome = path.join(tempDir, '.imcodes');
+    const identityPath = path.join(tempDir, 'public-identity.json');
+    mkdirSync(imcodesHome, { recursive: true });
+    writeFileSync(
+      identityPath,
+      JSON.stringify({ version: 1, nodeId: '1234567890', serverUrl: 'https://app.im.codes' }),
+    );
+
+    const clipboardWrites: string[] = [];
+    const promptLoads: string[] = [];
+    const cookies: CookiesChangeEventLike = {
+      on: () => {},
+      get: async (filter) =>
+        filter.name === COOKIE_SESSION
+          ? [{ name: COOKIE_SESSION, value: 'jwt-shell' }]
+          : [{ name: COOKIE_CSRF, value: 'csrf-shell' }],
+    };
+
+    const shell = createPcAppShell({
+      platform: 'win32',
+      appName: 'IM.codes',
+      userDataDir: tempDir,
+      writeClipboardText: (txt) => {
+        clipboardWrites.push(txt);
+      },
+      localNodeDeps: {
+        identityPaths: [identityPath],
+      },
+      createMainWindow: (opts) => createFakeShellWindow({ webPreferences: opts.webPreferences, cookies }),
+      createPromptWindow: () => {
+        const winEmitter = new EventEmitter();
+        const wcEmitter = Object.assign(new EventEmitter(), { setWindowOpenHandler: vi.fn() });
+        let destroyed = false;
+        return {
+          isDestroyed: () => destroyed,
+          close: () => {
+            destroyed = true;
+            winEmitter.emit('closed');
+          },
+          on: (ev, fn) => winEmitter.on(ev, fn),
+          loadURL: (url) => {
+            promptLoads.push(decodeURIComponent(url));
+            if (promptLoads.length === 1) {
+              queueMicrotask(() => {
+                wcEmitter.emit('will-navigate', { preventDefault: () => {} }, `${BIND_FAILURE_PROMPT_ORIGIN}/copy-command`);
+                queueMicrotask(() => {
+                  wcEmitter.emit('will-navigate', { preventDefault: () => {} }, `${BIND_FAILURE_PROMPT_ORIGIN}/close`);
+                });
+              });
+            }
+          },
+          webContents: wcEmitter,
+        };
+      },
+      setApplicationMenu: () => {},
+      openExternal: () => {},
+      showSaveDialogSync: () => undefined,
+      showMessageBox: async () => {
+        throw new Error('showMessageBox fallback should not be called');
+      },
+      bindDeps: {
+        imcodesHome,
+        hostname: () => 'shell-win',
+        probeSystemTmux: () => true,
+        fetch: (async () =>
+          new Response(JSON.stringify({ id: 'k_sh', apiKey: 'deck_sh_1' }), { status: 201 })) as typeof globalThis.fetch,
+        runCli: async () => ({
+          status: null,
+          signal: null,
+          timedOut: false,
+          stdout: '',
+          stderr: '',
+          error: Object.assign(new Error('spawn EACCES'), { code: 'EACCES' }),
+        }),
+      },
+    });
+
+    await shell.addAndSelectServer('https://app.im.codes');
+    const outcome = await shell.bind.triggerManualBind(cookies);
+    expect(outcome.status).toBe('failed');
+    expect(promptLoads[0]).toContain('1234567890');
+    expect(promptLoads[0]).toContain('https://app.im.codes');
+    expect(promptLoads[0]).toContain('spawn EACCES');
+    expect(clipboardWrites).toEqual(['imcodes bind https://app.im.codes/bind/<api-key> shell-win']);
     await shell.dispose();
   });
 });

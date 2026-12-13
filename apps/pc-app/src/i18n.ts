@@ -246,6 +246,18 @@ const EN_MESSAGES = {
   'bind.failure.cliFailedMessage': 'Failed to bind this machine via imcodes CLI.',
   'bind.failure.manualCommand': 'Manual command:\n  {{command}}',
   'bind.failure.manualFallback': 'Retry via Server -> Bind This Machine or run:\n  imcodes bind {{origin}}/bind/<api-key> {{host}}',
+  'bind.failure.errorDetailsLabel': 'Error details',
+  'bind.failure.manualCommandLabel': 'Manual command',
+  'bind.failure.copyError': 'Copy Error',
+  'bind.failure.copyCommand': 'Copy Command',
+  'bind.failure.copied': 'Copied!',
+  'bind.failure.retry': 'Retry Bind',
+  'bind.failure.close': 'Close',
+  'bind.failure.controlledNodeTitle': 'Local Controlled Node',
+  'bind.failure.controlledNodeSameServer':
+    'Note: Controlled Node ({{nodeId}} -> {{serverUrl}}) is for system-level remote access on this same server and runs separately from your personal CLI Daemon (~/.imcodes).',
+  'bind.failure.controlledNodeOtherServer':
+    'Note: Controlled Node ({{nodeId}} -> {{serverUrl}}) is for system-level remote access on another server and runs separately from your personal CLI Daemon (~/.imcodes).',
 
   'launchAgent.unreadable.title': 'Daemon LaunchAgent Unreadable',
   'launchAgent.unreadable.message': 'Existing macOS LaunchAgent configuration could not be read.',
@@ -426,6 +438,18 @@ export const PC_APP_MESSAGES: Record<PcAppLocale, PcAppMessageTable> = {
     'bind.failure.cliFailedMessage': '通过 imcodes CLI 绑定本机失败。',
     'bind.failure.manualCommand': '手动命令：\n  {{command}}',
     'bind.failure.manualFallback': '请通过“服务器 -> 绑定本机”重试，或运行：\n  imcodes bind {{origin}}/bind/<api-key> {{host}}',
+    'bind.failure.errorDetailsLabel': '错误详情',
+    'bind.failure.manualCommandLabel': '手动命令',
+    'bind.failure.copyError': '复制错误',
+    'bind.failure.copyCommand': '复制命令',
+    'bind.failure.copied': '已复制！',
+    'bind.failure.retry': '重试绑定',
+    'bind.failure.close': '关闭',
+    'bind.failure.controlledNodeTitle': '本机受控节点',
+    'bind.failure.controlledNodeSameServer':
+      '提示：此机器的系统级受控节点（{{nodeId}} -> {{serverUrl}}）用于同一台服务器的远程桌面与控制访问，与个人 CLI Daemon（~/.imcodes）独立运行。',
+    'bind.failure.controlledNodeOtherServer':
+      '提示：此机器的系统级受控节点（{{nodeId}} -> {{serverUrl}}）目前指向另一台服务器用于远程访问，与个人 CLI Daemon（~/.imcodes）独立运行。',
 
     'launchAgent.unreadable.title': '守护进程 LaunchAgent 无法读取',
     'launchAgent.unreadable.message': '无法读取现有的 macOS LaunchAgent 配置。',
@@ -596,6 +620,18 @@ export const PC_APP_MESSAGES: Record<PcAppLocale, PcAppMessageTable> = {
     'bind.failure.cliFailedMessage': '無法透過 imcodes CLI 綁定本機。',
     'bind.failure.manualCommand': '手動命令：\n  {{command}}',
     'bind.failure.manualFallback': '請透過「伺服器 -> 綁定本機」重試，或執行：\n  imcodes bind {{origin}}/bind/<api-key> {{host}}',
+    'bind.failure.errorDetailsLabel': '錯誤詳情',
+    'bind.failure.manualCommandLabel': '手動命令',
+    'bind.failure.copyError': '複製錯誤',
+    'bind.failure.copyCommand': '複製命令',
+    'bind.failure.copied': '已複製！',
+    'bind.failure.retry': '重試綁定',
+    'bind.failure.close': '關閉',
+    'bind.failure.controlledNodeTitle': '本機受控節點',
+    'bind.failure.controlledNodeSameServer':
+      '提示：此機器的系統級受控節點（{{nodeId}} -> {{serverUrl}}）用於同一伺服器的遠端存取，與個人 CLI Daemon（~/.imcodes）獨立運作。',
+    'bind.failure.controlledNodeOtherServer':
+      '提示：此機器的系統級受控節點（{{nodeId}} -> {{serverUrl}}）目前指向另一台伺服器用於遠端存取，與個人 CLI Daemon（~/.imcodes）獨立運作。',
 
     'launchAgent.unreadable.title': '無法讀取背景服務 LaunchAgent',
     'launchAgent.unreadable.message': '無法讀取現有的 macOS LaunchAgent 設定。',
@@ -766,6 +802,18 @@ export const PC_APP_MESSAGES: Record<PcAppLocale, PcAppMessageTable> = {
     'bind.failure.cliFailedMessage': 'No se pudo vincular este equipo mediante imcodes CLI.',
     'bind.failure.manualCommand': 'Comando manual:\n  {{command}}',
     'bind.failure.manualFallback': 'Reintenta desde Servidor -> Vincular este equipo o ejecuta:\n  imcodes bind {{origin}}/bind/<api-key> {{host}}',
+    'bind.failure.errorDetailsLabel': 'Detalles del error',
+    'bind.failure.manualCommandLabel': 'Comando manual',
+    'bind.failure.copyError': 'Copiar error',
+    'bind.failure.copyCommand': 'Copiar comando',
+    'bind.failure.copied': '¡Copiado!',
+    'bind.failure.retry': 'Reintentar vinculación',
+    'bind.failure.close': 'Cerrar',
+    'bind.failure.controlledNodeTitle': 'Nodo controlado local',
+    'bind.failure.controlledNodeSameServer':
+      'Nota: El Nodo Controlado de este equipo ({{nodeId}} -> {{serverUrl}}) es para acceso remoto a nivel de sistema en este mismo servidor y funciona por separado de tu Daemon CLI personal (~/.imcodes).',
+    'bind.failure.controlledNodeOtherServer':
+      'Nota: El Nodo Controlado de este equipo ({{nodeId}} -> {{serverUrl}}) es para acceso remoto a nivel de sistema en otro servidor y funciona por separado de tu Daemon CLI personal (~/.imcodes).',
 
     'launchAgent.unreadable.title': 'LaunchAgent del demonio ilegible',
     'launchAgent.unreadable.message': 'No se pudo leer la configuración existente de LaunchAgent en macOS.',
@@ -940,6 +988,18 @@ export const PC_APP_MESSAGES: Record<PcAppLocale, PcAppMessageTable> = {
     'bind.failure.cliFailedMessage': 'Не удалось привязать устройство через imcodes CLI.',
     'bind.failure.manualCommand': 'Команда вручную:\n  {{command}}',
     'bind.failure.manualFallback': 'Повторите через «Сервер -> Привязать это устройство» или выполните:\n  imcodes bind {{origin}}/bind/<api-key> {{host}}',
+    'bind.failure.errorDetailsLabel': 'Подробности ошибки',
+    'bind.failure.manualCommandLabel': 'Команда вручную',
+    'bind.failure.copyError': 'Копировать ошибку',
+    'bind.failure.copyCommand': 'Копировать команду',
+    'bind.failure.copied': 'Скопировано!',
+    'bind.failure.retry': 'Повторить привязку',
+    'bind.failure.close': 'Закрыть',
+    'bind.failure.controlledNodeTitle': 'Локальный управляемый узел',
+    'bind.failure.controlledNodeSameServer':
+      'Примечание: системный управляемый узел ({{nodeId}} -> {{serverUrl}}) предназначен для удалённого доступа к этому же серверу и работает отдельно от вашего личного CLI Daemon (~/.imcodes).',
+    'bind.failure.controlledNodeOtherServer':
+      'Примечание: системный управляемый узел ({{nodeId}} -> {{serverUrl}}) настроен для удалённого доступа к другому серверу и работает отдельно от вашего личного CLI Daemon (~/.imcodes).',
 
     'launchAgent.unreadable.title': 'LaunchAgent демона нечитаем',
     'launchAgent.unreadable.message': 'Не удалось прочитать существующую конфигурацию macOS LaunchAgent.',
@@ -1114,6 +1174,18 @@ export const PC_APP_MESSAGES: Record<PcAppLocale, PcAppMessageTable> = {
     'bind.failure.cliFailedMessage': 'imcodes CLI によるマシンのバインドに失敗しました。',
     'bind.failure.manualCommand': '手動コマンド:\n  {{command}}',
     'bind.failure.manualFallback': '「サーバー -> このマシンをバインド」から再試行するか、次を実行してください:\n  imcodes bind {{origin}}/bind/<api-key> {{host}}',
+    'bind.failure.errorDetailsLabel': 'エラー詳細',
+    'bind.failure.manualCommandLabel': '手動コマンド',
+    'bind.failure.copyError': 'エラーをコピー',
+    'bind.failure.copyCommand': 'コマンドをコピー',
+    'bind.failure.copied': 'コピーしました！',
+    'bind.failure.retry': 'バインドを再試行',
+    'bind.failure.close': '閉じる',
+    'bind.failure.controlledNodeTitle': 'ローカル制御ノード',
+    'bind.failure.controlledNodeSameServer':
+      '注記: このマシンのシステムレベル制御ノード（{{nodeId}} -> {{serverUrl}}）は同じサーバー上のリモートアクセス用であり、個人の CLI Daemon（~/.imcodes）とは独立して動作します。',
+    'bind.failure.controlledNodeOtherServer':
+      '注記: このマシンのシステムレベル制御ノード（{{nodeId}} -> {{serverUrl}}）は別サーバー上のリモートアクセス用であり、個人の CLI Daemon（~/.imcodes）とは独立して動作します。',
 
     'launchAgent.unreadable.title': 'Daemon LaunchAgent を読み取れません',
     'launchAgent.unreadable.message': '既存の macOS LaunchAgent 設定を読み取れませんでした。',
@@ -1288,6 +1360,18 @@ export const PC_APP_MESSAGES: Record<PcAppLocale, PcAppMessageTable> = {
     'bind.failure.cliFailedMessage': 'imcodes CLI를 통해 이 기기를 바인딩하지 못했습니다.',
     'bind.failure.manualCommand': '수동 명령어:\n  {{command}}',
     'bind.failure.manualFallback': '서버 -> 이 기기 바인딩으로 다시 시도하거나 다음을 실행하세요:\n  imcodes bind {{origin}}/bind/<api-key> {{host}}',
+    'bind.failure.errorDetailsLabel': '오류 세부 정보',
+    'bind.failure.manualCommandLabel': '수동 명령어',
+    'bind.failure.copyError': '오류 복사',
+    'bind.failure.copyCommand': '명령어 복사',
+    'bind.failure.copied': '복사됨!',
+    'bind.failure.retry': '바인딩 다시 시도',
+    'bind.failure.close': '닫기',
+    'bind.failure.controlledNodeTitle': '로컬 제어 노드',
+    'bind.failure.controlledNodeSameServer':
+      '참고: 이 기기의 시스템 수준 제어 노드({{nodeId}} -> {{serverUrl}})는 이 동일 서버의 원격 액세스용이며 개인 CLI Daemon(~/.imcodes)과 별도로 실행됩니다.',
+    'bind.failure.controlledNodeOtherServer':
+      '참고: 이 기기의 시스템 수준 제어 노드({{nodeId}} -> {{serverUrl}})는 다른 서버의 원격 액세스용이며 개인 CLI Daemon(~/.imcodes)과 별도로 실행됩니다.',
 
     'launchAgent.unreadable.title': 'Daemon LaunchAgent를 읽을 수 없음',
     'launchAgent.unreadable.message': '기존 macOS LaunchAgent 구성을 읽을 수 없습니다.',

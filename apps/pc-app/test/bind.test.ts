@@ -15,7 +15,9 @@ import {
   BindCoordinator,
   COOKIE_CSRF,
   COOKIE_SESSION,
+  DEFAULT_TRANSIENT_SPAWN_RETRY_DELAYS_MS,
   HEADER_CSRF,
+  defaultRunCli,
   ensureBundledTmuxEnv,
   inspectMacosLaunchAgentPlist,
   parseLaunchAgentPlistPaths,
@@ -28,8 +30,14 @@ import {
   type CookieLike,
   type CookiesChangeEventLike,
 } from '../src/bind.js';
+import {
+  BIND_FAILURE_PROMPT_ORIGIN,
+  buildBindFailurePromptDataUrl,
+  openBindFailurePrompt,
+} from '../src/bind-failure-prompt.js';
 import type { MenuItemOptionsLike } from '../src/menu.js';
 import { MAIN_WINDOW_WEB_PREFERENCES } from '../src/security.js';
+import type { PromptWindowFactory, PromptWindowLike } from '../src/server-prompt.js';
 import { createPcAppShell, type ShellWindowLike } from '../src/shell.js';
 
 function createFakeCookies(initial: Record<string, CookieLike[]> = {}): CookiesChangeEventLike & {
@@ -1730,6 +1738,418 @@ describe('PC App V1 Phase B: bind flow, replace prompt, bundled tmux, and Launch
       await p;
       await new Promise((r) => setTimeout(r, 20));
       expect(prod.getMintCount()).toBe(0);
+    }
+  });
+
+  it('sets windowsHide on win32 and retries only pre-launch EACCES/EBUSY/EPERM spawn failures with bounded backoff', async () => {
+    const createChild = () =>
+      Object.assign(new EventEmitter(), {
+        stdout: new EventEmitter(),
+        stderr: new EventEmitter(),
+        kill: vi.fn(),
+      });
+
+    // 1) Transient EACCES + EBUSY (sync throw + async error event) retries and succeeds on 3rd attempt with windowsHide=true
+    const seenSpawnOpts: Array<{ windowsHide?: boolean }> = [];
+    const sleepDelays: number[] = [];
+    let attempt = 0;
+    const retryRes = await defaultRunCli('C:\\app\\resources\\imcodes.exe', ['bind', 'https://app.im.codes/bind/k', 'winbox'], {
+      env: { PATH: 'C:\\Windows' },
+      timeoutMs: 5000,
+      platform: 'win32',
+      sleep: async (ms) => {
+        sleepDelays.push(ms);
+      },
+      spawnImpl: ((_cmd: string, _args: readonly string[], opts: { windowsHide?: boolean }) => {
+        seenSpawnOpts.push({ windowsHide: opts.windowsHide });
+        attempt += 1;
+        if (attempt === 1) {
+          const err = Object.assign(new Error('spawn C:\\app\\resources\\imcodes.exe EACCES'), { code: 'EACCES' });
+          throw err;
+        }
+        const child = createChild();
+        queueMicrotask(() => {
+          if (attempt === 2) {
+            child.emit('error', Object.assign(new Error('resource busy'), { code: 'EBUSY' }));
+          } else {
+            child.emit('close', 0, null);
+          }
+        });
+        return child as never;
+      }) as never,
+    });
+    expect(retryRes.status).toBe(0);
+    expect(attempt).toBe(3);
+    expect(seenSpawnOpts).toEqual([{ windowsHide: true }, { windowsHide: true }, { windowsHide: true }]);
+    expect(sleepDelays).toEqual([
+      DEFAULT_TRANSIENT_SPAWN_RETRY_DELAYS_MS[0],
+      DEFAULT_TRANSIENT_SPAWN_RETRY_DELAYS_MS[1],
+    ]);
+
+    // 2) Exhausted EPERM through BindCoordinator opens dark failure prompt ONCE, preserves minted key, and surfaces EPERM
+    const tempDir = mkdtempSync(path.join(os.tmpdir(), 'imcodes-eacces-exhaust-'));
+    try {
+    const imcodesHome = path.join(tempDir, '.imcodes');
+    const resourcesPath = path.join(tempDir, 'resources');
+    mkdirSync(imcodesHome, { recursive: true });
+    mkdirSync(resourcesPath, { recursive: true });
+    writeFileSync(path.join(resourcesPath, 'imcodes.exe'), 'exe');
+
+    const cookies = createFakeCookies({
+      'https://app.im.codes': [
+        { name: COOKIE_SESSION, value: 'jwt-win' },
+        { name: COOKIE_CSRF, value: 'csrf-win' },
+      ],
+    });
+    const fetchCalls: Array<{ method: string; url: string }> = [];
+    const promptLoads: string[] = [];
+    const spawnCalls: number[] = [];
+    const sleepCalls: number[] = [];
+
+    const coordExhaust = new BindCoordinator({
+      platform: 'win32',
+      imcodesHome,
+      resourcesPath,
+      hostname: () => 'win-defender',
+      getCurrentTrustedOrigin: () => 'https://app.im.codes',
+      onDidNavigateTrustedOrigin: () => () => {},
+      showMessageBox: async () => {
+        throw new Error('showMessageBox should not run when prompt window succeeds');
+      },
+      showNotification: () => {},
+      createPromptWindow: (() => {
+        const winEmitter = new EventEmitter();
+        const wcEmitter = Object.assign(new EventEmitter(), {
+          setWindowOpenHandler: vi.fn(),
+        });
+        const win: PromptWindowLike = {
+          isDestroyed: () => false,
+          close: () => winEmitter.emit('closed'),
+          on: (ev, fn) => winEmitter.on(ev, fn),
+          loadURL: (url) => {
+            promptLoads.push(url);
+            queueMicrotask(() => {
+              wcEmitter.emit('will-navigate', { preventDefault: () => {} }, `${BIND_FAILURE_PROMPT_ORIGIN}/close`);
+            });
+          },
+          webContents: wcEmitter,
+        };
+        return win;
+      }) as PromptWindowFactory,
+      probeSystemTmux: () => true,
+      sleep: async (ms) => {
+        sleepCalls.push(ms);
+      },
+      spawnImpl: (() => {
+        spawnCalls.push(1);
+        const child = createChild();
+        queueMicrotask(() => {
+          child.emit('error', Object.assign(new Error('operation not permitted'), { code: 'EPERM' }));
+        });
+        return child as never;
+      }) as never,
+      fetch: (async (url: string | URL | Request, init?: RequestInit) => {
+        fetchCalls.push({ method: init?.method ?? 'GET', url: String(url) });
+        return new Response(JSON.stringify({ id: 'k_win', apiKey: 'deck_win_1' }), { status: 201 });
+      }) as typeof globalThis.fetch,
+    });
+
+    const outExhaust = await coordExhaust.maybeBind('https://app.im.codes', cookies);
+    expect(outExhaust.status).toBe('failed');
+    expect(outExhaust.error?.kind).toBe('cli_failed_uncertain');
+    expect(outExhaust.error?.message).toContain('EPERM');
+    expect(fetchCalls).toHaveLength(1); // Minted ONCE, NOT revoked on EPERM!
+    expect(spawnCalls).toHaveLength(4); // 1 initial + 3 retries
+    expect(sleepCalls).toEqual([...DEFAULT_TRANSIENT_SPAWN_RETRY_DELAYS_MS]);
+    expect(promptLoads).toHaveLength(1);
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+
+    // 3) Non-zero child exit code (status === 1) and non-win32 windowsHide=undefined are NEVER retried
+    let nonZeroCalls = 0;
+    let darwinWindowsHide: boolean | undefined = true;
+    const nonZeroRes = await defaultRunCli('imcodes', ['bind'], {
+      env: {},
+      timeoutMs: 5000,
+      platform: 'darwin',
+      sleep: async () => {
+        throw new Error('must not sleep on non-zero exit');
+      },
+      spawnImpl: ((_cmd: string, _args: readonly string[], opts: { windowsHide?: boolean }) => {
+        nonZeroCalls += 1;
+        darwinWindowsHide = opts.windowsHide;
+        const child = createChild();
+        queueMicrotask(() => {
+          child.stderr.emit('data', 'invalid bind key');
+          child.emit('close', 1, null);
+        });
+        return child as never;
+      }) as never,
+    });
+    expect(nonZeroCalls).toBe(1);
+    expect(darwinWindowsHide).toBeUndefined();
+    expect(nonZeroRes.status).toBe(1);
+    expect(nonZeroRes.stderr).toBe('invalid bind key');
+
+    // 4) Pre-launch ENOENT is NOT retried
+    let enoentCalls = 0;
+    const enoentRes = await defaultRunCli('imcodes', ['bind'], {
+      env: {},
+      timeoutMs: 5000,
+      platform: 'win32',
+      sleep: async () => {
+        throw new Error('must not sleep on ENOENT');
+      },
+      spawnImpl: (() => {
+        enoentCalls += 1;
+        const child = createChild();
+        queueMicrotask(() => {
+          child.emit('error', Object.assign(new Error('spawn imcodes ENOENT'), { code: 'ENOENT' }));
+        });
+        return child as never;
+      }) as never,
+    });
+    expect(enoentCalls).toBe(1);
+    expect((enoentRes.error as NodeJS.ErrnoException)?.code).toBe('ENOENT');
+  });
+
+  it('renders XSS-safe dark copyable failure prompt with controlled-node note, handles copy/retry/logout cleanup, and falls back to showMessageBox', async () => {
+    const tempDir = mkdtempSync(path.join(os.tmpdir(), 'imcodes-failure-prompt-'));
+    try {
+    const imcodesHome = path.join(tempDir, '.imcodes');
+    mkdirSync(imcodesHome, { recursive: true });
+
+    // 1) XSS escaping + dark styling + CSP in buildBindFailurePromptDataUrl
+    const xssPayload = '<script>alert("xss")</script>&\'';
+    const dataUrl = buildBindFailurePromptDataUrl({
+      locale: 'en',
+      severity: 'warning',
+      title: `Title ${xssPayload}`,
+      message: `Msg ${xssPayload}`,
+      checkNote: `Check ${xssPayload}`,
+      errorText: `Err ${xssPayload}`,
+      manualCommand: `imcodes bind https://app.im.codes/bind/${xssPayload}`,
+      controlledNodeNote: `Node ${xssPayload}`,
+    });
+    const decodedHtml = decodeURIComponent(dataUrl.replace('data:text/html;charset=utf-8,', ''));
+    expect(decodedHtml).toContain("default-src 'none'; style-src 'unsafe-inline';");
+    expect(decodedHtml).toContain('background: #080b10');
+    expect(decodedHtml).toContain('user-select: text');
+    expect(decodedHtml).not.toContain('<script>');
+    expect(decodedHtml).toContain('&lt;script&gt;alert(&quot;xss&quot;)&lt;/script&gt;&amp;&#39;');
+    expect(decodedHtml).toContain(`href="${BIND_FAILURE_PROMPT_ORIGIN}/copy-error"`);
+    expect(decodedHtml).toContain(`href="${BIND_FAILURE_PROMPT_ORIGIN}/copy-command"`);
+    expect(decodedHtml).toContain(`href="${BIND_FAILURE_PROMPT_ORIGIN}/retry"`);
+    expect(decodedHtml).toContain(`href="${BIND_FAILURE_PROMPT_ORIGIN}/close"`);
+
+    // 2) openBindFailurePrompt: rejects untrusted origins, copies error/command, updates Copied! state, double-retry settles once
+    const clipboardWrites: string[] = [];
+    const loadedUrls: string[] = [];
+    let destroyed = false;
+    const winEmitter = new EventEmitter();
+    const wcEmitter = Object.assign(new EventEmitter(), {
+      setWindowOpenHandler: vi.fn(),
+    });
+    const promptPromise = openBindFailurePrompt(
+      () => ({
+        isDestroyed: () => destroyed,
+        close: () => {
+          destroyed = true;
+          winEmitter.emit('closed');
+        },
+        on: (ev, fn) => winEmitter.on(ev, fn),
+        loadURL: (url) => {
+          loadedUrls.push(url);
+        },
+        webContents: wcEmitter,
+      }),
+      {
+        locale: 'en',
+        severity: 'error',
+        title: 'Machine Bind Failed',
+        message: 'Failed to bind.',
+        errorText: 'spawn EACCES',
+        manualCommand: 'imcodes bind https://app.im.codes/bind/<api-key> host-1',
+        writeClipboardText: (txt) => {
+          clipboardWrites.push(txt);
+        },
+      },
+    );
+
+    expect(loadedUrls).toHaveLength(1);
+    expect(wcEmitter.setWindowOpenHandler).toHaveBeenCalledTimes(1);
+
+    // Untrusted navigations ignored
+    wcEmitter.emit('will-navigate', { preventDefault: () => {} }, 'https://evil.example/copy-command');
+    wcEmitter.emit('will-navigate', { preventDefault: () => {} }, 'javascript:alert(1)');
+    expect(clipboardWrites).toHaveLength(0);
+
+    // Copy Error & Copy Command actions
+    wcEmitter.emit('will-navigate', { preventDefault: () => {} }, `${BIND_FAILURE_PROMPT_ORIGIN}/copy-error`);
+    await vi.waitFor(() => {
+      expect(clipboardWrites).toEqual(['spawn EACCES']);
+      expect(loadedUrls).toHaveLength(2);
+    });
+    expect(decodeURIComponent(loadedUrls[1]!)).toContain('data-action="copy-error"');
+    expect(decodeURIComponent(loadedUrls[1]!)).toContain('Copied!');
+
+    wcEmitter.emit('will-navigate', { preventDefault: () => {} }, `${BIND_FAILURE_PROMPT_ORIGIN}/copy-command`);
+    await vi.waitFor(() => {
+      expect(clipboardWrites).toEqual(['spawn EACCES', 'imcodes bind https://app.im.codes/bind/<api-key> host-1']);
+      expect(loadedUrls).toHaveLength(3);
+    });
+
+    // Double retry navigation settles ONCE cleanly and cleans up listeners
+    wcEmitter.emit('will-navigate', { preventDefault: () => {} }, `${BIND_FAILURE_PROMPT_ORIGIN}/retry`);
+    wcEmitter.emit('will-navigate', { preventDefault: () => {} }, `${BIND_FAILURE_PROMPT_ORIGIN}/retry`);
+    await expect(promptPromise).resolves.toBe('retry');
+    expect(destroyed).toBe(true);
+    expect(wcEmitter.listenerCount('will-navigate')).toBe(0);
+
+    // 3) End-to-end Retry in BindCoordinator: single-flight re-entrancy guard + controlled node note + succeeds on retry
+    const cookies = createFakeCookies({
+      'https://app.im.codes': [
+        { name: COOKIE_SESSION, value: 'jwt-retry' },
+        { name: COOKIE_CSRF, value: 'csrf-retry' },
+      ],
+    });
+    let cliAttempt = 0;
+    let promptHtmlSeen = '';
+    const coordRetry = new BindCoordinator({
+      platform: 'win32',
+      locale: 'en',
+      imcodesHome,
+      hostname: () => 'retry-box',
+      getCurrentTrustedOrigin: () => 'https://app.im.codes',
+      onDidNavigateTrustedOrigin: () => () => {},
+      showMessageBox: async () => ({ response: 0 }),
+      showNotification: () => {},
+      readControlledNodeIdentity: () => ({
+        version: 1,
+        nodeId: 'node_local_123',
+        serverUrl: 'https://other.im.codes',
+      }),
+      writeClipboardText: (txt) => {
+        clipboardWrites.push(txt);
+      },
+      createPromptWindow: () => {
+        const wEmitter = new EventEmitter();
+        const wWc = Object.assign(new EventEmitter(), {
+          setWindowOpenHandler: vi.fn(),
+        });
+        let isClosed = false;
+        return {
+          isDestroyed: () => isClosed,
+          close: () => {
+            isClosed = true;
+            wEmitter.emit('closed');
+          },
+          on: (ev, fn) => wEmitter.on(ev, fn),
+          loadURL: (u) => {
+            promptHtmlSeen = decodeURIComponent(u);
+            queueMicrotask(() => {
+              // Concurrent cookie event while failure prompt is open must NOT start a second bind!
+              void coordRetry.maybeBind('https://app.im.codes', cookies);
+              wWc.emit('will-navigate', { preventDefault: () => {} }, `${BIND_FAILURE_PROMPT_ORIGIN}/retry`);
+            });
+          },
+          webContents: wWc,
+        };
+      },
+      probeSystemTmux: () => true,
+      fetch: (async () =>
+        new Response(JSON.stringify({ id: `k_${cliAttempt}`, apiKey: `deck_retry_${cliAttempt}` }), {
+          status: 201,
+        })) as typeof globalThis.fetch,
+      runCli: async () => {
+        cliAttempt += 1;
+        if (cliAttempt === 1) {
+          return { status: 1, signal: null, timedOut: false, stdout: '', stderr: 'transient CLI err' };
+        }
+        return { status: 0, signal: null, timedOut: false, stdout: 'Bound', stderr: '' };
+      },
+    });
+
+    const retryOutcome = await coordRetry.maybeBind('https://app.im.codes', cookies);
+    expect(retryOutcome).toEqual({ status: 'bound' });
+    expect(cliAttempt).toBe(2);
+    expect(promptHtmlSeen).toContain('node_local_123');
+    expect(promptHtmlSeen).toContain('https://other.im.codes');
+    expect(promptHtmlSeen).toContain('~/.imcodes');
+
+    // 4) Logout while prompt is open closes modal and cancels retry cleanly
+    let logoutModalClosed = false;
+    let logoutWc!: EventEmitter & { setWindowOpenHandler: ReturnType<typeof vi.fn> };
+    const coordLogout = new BindCoordinator({
+      platform: 'win32',
+      imcodesHome,
+      hostname: () => 'logout-box',
+      getCurrentTrustedOrigin: () => 'https://app.im.codes',
+      onDidNavigateTrustedOrigin: () => () => {},
+      showMessageBox: async () => ({ response: 0 }),
+      showNotification: () => {},
+      createPromptWindow: () => {
+        const wEmitter = new EventEmitter();
+        logoutWc = Object.assign(new EventEmitter(), { setWindowOpenHandler: vi.fn() });
+        return {
+          isDestroyed: () => logoutModalClosed,
+          close: () => {
+            logoutModalClosed = true;
+            wEmitter.emit('closed');
+          },
+          on: (ev, fn) => wEmitter.on(ev, fn),
+          loadURL: () => {},
+          webContents: logoutWc,
+        };
+      },
+      probeSystemTmux: () => true,
+      fetch: (async () =>
+        new Response(JSON.stringify({ id: 'k_lo', apiKey: 'deck_lo' }), { status: 201 })) as typeof globalThis.fetch,
+      runCli: async () => ({ status: 1, signal: null, timedOut: false, stdout: '', stderr: 'fail' }),
+    });
+    const logoutPromise = coordLogout.maybeBind('https://app.im.codes', cookies);
+    await vi.waitFor(() => {
+      expect(logoutWc).toBeDefined();
+    });
+    coordLogout.clearAskedState('https://app.im.codes');
+    const logoutOutcome = await logoutPromise;
+    expect(logoutOutcome.status).toBe('failed');
+    expect(logoutModalClosed).toBe(true);
+
+    // 5) Fallback to showMessageBox (with controlled-node note) when createPromptWindow is omitted
+    const shownBoxes: BindMessageBoxOptions[] = [];
+    const coordFallback = new BindCoordinator({
+      platform: 'win32',
+      locale: 'zh-CN',
+      imcodesHome,
+      hostname: () => 'fallback-box',
+      getCurrentTrustedOrigin: () => 'https://app.im.codes',
+      onDidNavigateTrustedOrigin: () => () => {},
+      showMessageBox: async (opts) => {
+        shownBoxes.push(opts);
+        return { response: 0 };
+      },
+      showNotification: () => {},
+      readControlledNodeIdentity: () => ({
+        version: 1,
+        nodeId: 'node_same_99',
+        serverUrl: 'https://app.im.codes',
+      }),
+      probeSystemTmux: () => true,
+      fetch: (async () =>
+        new Response(JSON.stringify({ id: 'k_fb', apiKey: 'deck_fb' }), { status: 201 })) as typeof globalThis.fetch,
+      runCli: async () => ({ status: 1, signal: null, timedOut: false, stdout: '', stderr: 'fallback err' }),
+    });
+    const fbOutcome = await coordFallback.maybeBind('https://app.im.codes', cookies);
+    expect(fbOutcome.status).toBe('failed');
+    expect(shownBoxes).toHaveLength(1);
+    expect(shownBoxes[0]?.detail).toContain('fallback err');
+    expect(shownBoxes[0]?.detail).toContain('node_same_99');
+    expect(shownBoxes[0]?.detail).toContain('https://app.im.codes');
+    expect(shownBoxes[0]?.detail).toContain('~/.imcodes');
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
     }
   });
 });
