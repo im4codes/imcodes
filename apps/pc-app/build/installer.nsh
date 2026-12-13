@@ -55,6 +55,23 @@ FunctionEnd
 !ifndef BUILD_UNINSTALLER
 !insertmacro _pcAppDefReadShortcutTarget ""
 
+Function pcAppCheckOwnedShortcut
+  Exch $0
+  Push $1
+  ${If} ${FileExists} "$0"
+    Push "$0"
+    Call pcAppReadShortcutTarget
+    Pop $1
+    ${If} $1 != "$INSTDIR\${APP_EXECUTABLE_FILENAME}"
+      StrCpy $0 ""
+    ${EndIf}
+  ${Else}
+    StrCpy $0 ""
+  ${EndIf}
+  Pop $1
+  Exch $0
+FunctionEnd
+
 Function pcAppTryMigrateShortcut
   Exch $1 ; DST_PATH
   Exch
@@ -65,31 +82,38 @@ Function pcAppTryMigrateShortcut
   StrCpy $4 "absent"
 
   ${If} $0 == $1
-    ${If} ${FileExists} "$1"
-      StrCpy $4 "ok"
+    Push "$1"
+    Call pcAppCheckOwnedShortcut
+    Pop $2
+    ${If} $2 != ""
+      StrCpy $4 "existing"
     ${EndIf}
     Goto _pcAppMigrateDone
   ${EndIf}
 
-  ${If} ${FileExists} "$0"
+  Push "$0"
+  Call pcAppCheckOwnedShortcut
+  Pop $3
+  ${If} $3 != ""
     ${If} ${FileExists} "$1"
+      Push "$1"
+      Call pcAppReadShortcutTarget
+      Pop $2
+      ${If} $2 != "$INSTDIR\${APP_EXECUTABLE_FILENAME}"
+        ; Do not clobber an unrelated shortcut at DST_PATH.
+        StrCpy $4 "failed"
+        Goto _pcAppMigrateDone
+      ${EndIf}
       ClearErrors
       Delete "$1"
     ${EndIf}
 
     ${If} ${FileExists} "$1"
-      ; Destination still exists (Delete failed); reuse only if it already points to this app.
-      Push "$1"
-      Call pcAppReadShortcutTarget
-      Pop $2
-      ${If} $2 == "$INSTDIR\${APP_EXECUTABLE_FILENAME}"
-        WinShell::SetLnkAUMI "$1" "${APP_ID}"
-        WinShell::UninstShortcut "$0"
-        Delete "$0"
-        StrCpy $4 "reused"
-      ${Else}
-        StrCpy $4 "failed"
-      ${EndIf}
+      ; Destination still exists (Delete failed); reuse only because target is already verified.
+      WinShell::SetLnkAUMI "$1" "${APP_ID}"
+      WinShell::UninstShortcut "$0"
+      Delete "$0"
+      StrCpy $4 "reused"
     ${Else}
       ClearErrors
       Rename "$0" "$1"
@@ -115,9 +139,9 @@ Function pcAppTryMigrateShortcut
     ${EndIf}
   ${ElseIf} ${FileExists} "$1"
     Push "$1"
-    Call pcAppReadShortcutTarget
+    Call pcAppCheckOwnedShortcut
     Pop $2
-    ${If} $2 == "$INSTDIR\${APP_EXECUTABLE_FILENAME}"
+    ${If} $2 != ""
       StrCpy $4 "existing"
     ${EndIf}
   ${EndIf}
@@ -179,28 +203,96 @@ FunctionEnd
     Push "$R1"
     Call pcAppTryMigrateShortcut
     Pop $R4
+
+    ; Recover from ShortcutName / MenuDirectory divergence on updates (keepShortcuts=true):
+    ; if neither $newStartMenuLink nor $R1 existed as owned links, check alternate owned links.
+    ${If} $R4 == "absent"
+      ${If} $0 == "0"
+        !ifdef MENU_FILENAME
+          StrCpy $3 "$SMPROGRAMS\${MENU_FILENAME}\IM.codes 爱码.lnk"
+        !else
+          StrCpy $3 "$SMPROGRAMS\IM.codes 爱码.lnk"
+        !endif
+        Push "$3"
+        Call pcAppCheckOwnedShortcut
+        Pop $3
+        ${If} $3 != ""
+          !ifdef MENU_FILENAME
+            CreateDirectory "$SMPROGRAMS\${MENU_FILENAME}"
+            ClearErrors
+          !endif
+          Push "$3"
+          Push "$R1"
+          Call pcAppTryMigrateShortcut
+          Pop $R4
+        ${EndIf}
+      ${EndIf}
+
+      ${If} $R4 == "absent"
+      ${AndIf} $oldMenuDirectory != ""
+        Push "$SMPROGRAMS\$oldMenuDirectory\IM.codes 爱码.lnk"
+        Call pcAppCheckOwnedShortcut
+        Pop $3
+        ${If} $3 == ""
+          Push "$SMPROGRAMS\$oldMenuDirectory\${SHORTCUT_NAME}.lnk"
+          Call pcAppCheckOwnedShortcut
+          Pop $3
+        ${EndIf}
+        ${If} $3 != ""
+          !ifdef MENU_FILENAME
+            CreateDirectory "$SMPROGRAMS\${MENU_FILENAME}"
+            ClearErrors
+          !endif
+          Push "$3"
+          Push "$R1"
+          Call pcAppTryMigrateShortcut
+          Pop $R4
+          !ifdef MENU_FILENAME
+            ${If} $oldMenuDirectory != "${MENU_FILENAME}"
+              RMDir "$SMPROGRAMS\$oldMenuDirectory"
+            ${EndIf}
+          !else
+            RMDir "$SMPROGRAMS\$oldMenuDirectory"
+          !endif
+        ${EndIf}
+      ${EndIf}
+    ${EndIf}
+
     ${If} $R4 == "migrated"
     ${OrIf} $R4 == "reused"
-      ${If} $launchLink == $newStartMenuLink
-        StrCpy $launchLink "$R1"
-      ${EndIf}
-    ${ElseIf} $R4 == "existing"
+    ${OrIf} $R4 == "existing"
       ${If} $launchLink == "$INSTDIR\${APP_EXECUTABLE_FILENAME}"
       ${OrIf} $launchLink == $newStartMenuLink
         StrCpy $launchLink "$R1"
       ${EndIf}
-    ${EndIf}
 
-    ${If} $0 == "0"
-    ${AndIf} $R4 != "failed"
-    ${AndIf} $R4 != "absent"
-      !ifdef MENU_FILENAME
-        StrCpy $3 "$SMPROGRAMS\${MENU_FILENAME}\IM.codes 爱码.lnk"
-      !else
-        StrCpy $3 "$SMPROGRAMS\IM.codes 爱码.lnk"
-      !endif
-      ${If} $3 != $R1
-        !insertmacro pcAppCleanupOwnedShortcut "pcAppReadShortcutTarget" "$3"
+      ${If} $0 == "0"
+        !ifdef MENU_FILENAME
+          StrCpy $3 "$SMPROGRAMS\${MENU_FILENAME}\IM.codes 爱码.lnk"
+        !else
+          StrCpy $3 "$SMPROGRAMS\IM.codes 爱码.lnk"
+        !endif
+        ${If} $3 != $R1
+          !insertmacro pcAppCleanupOwnedShortcut "pcAppReadShortcutTarget" "$3"
+        ${EndIf}
+      ${EndIf}
+
+      ${If} $oldMenuDirectory != ""
+        StrCpy $3 "$SMPROGRAMS\$oldMenuDirectory\IM.codes 爱码.lnk"
+        ${If} $3 != $R1
+          !insertmacro pcAppCleanupOwnedShortcut "pcAppReadShortcutTarget" "$3"
+        ${EndIf}
+        StrCpy $3 "$SMPROGRAMS\$oldMenuDirectory\${SHORTCUT_NAME}.lnk"
+        ${If} $3 != $R1
+          !insertmacro pcAppCleanupOwnedShortcut "pcAppReadShortcutTarget" "$3"
+        ${EndIf}
+        !ifdef MENU_FILENAME
+          ${If} $oldMenuDirectory != "${MENU_FILENAME}"
+            RMDir "$SMPROGRAMS\$oldMenuDirectory"
+          ${EndIf}
+        !else
+          RMDir "$SMPROGRAMS\$oldMenuDirectory"
+        !endif
       ${EndIf}
     ${EndIf}
   !endif
@@ -211,6 +303,21 @@ FunctionEnd
       Push "$R2"
       Call pcAppTryMigrateShortcut
       Pop $R5
+
+      ; Recover from prior --no-desktop-shortcut / ShortcutName divergence in non-Chinese mode:
+      ; if Desktop target IM.codes.lnk is absent, migrate existing owned IM.codes 爱码.lnk -> IM.codes.lnk.
+      ${If} $R5 == "absent"
+      ${AndIf} $0 == "0"
+        Push "$DESKTOP\IM.codes 爱码.lnk"
+        Call pcAppCheckOwnedShortcut
+        Pop $3
+        ${If} $3 != ""
+          Push "$3"
+          Push "$R2"
+          Call pcAppTryMigrateShortcut
+          Pop $R5
+        ${EndIf}
+      ${EndIf}
 
       ${If} $0 == "0"
       ${AndIf} $R5 != "failed"
@@ -224,21 +331,34 @@ FunctionEnd
   !endif
 
   ${If} $0 == "1"
-    ${If} $R4 == "failed"
-    ${OrIf} $R5 == "failed"
-      ${If} $R4 == "migrated"
-      ${OrIf} $R4 == "reused"
-      ${OrIf} $R4 == "existing"
+    ${If} $R4 == "migrated"
+    ${OrIf} $R4 == "reused"
+    ${OrIf} $R4 == "existing"
+      WriteRegStr SHELL_CONTEXT "${INSTALL_REGISTRY_KEY}" ShortcutName "$R0"
+    ${ElseIf} $R4 == "absent"
+      ${If} $R5 == "migrated"
+      ${OrIf} $R5 == "reused"
+      ${OrIf} $R5 == "existing"
         WriteRegStr SHELL_CONTEXT "${INSTALL_REGISTRY_KEY}" ShortcutName "$R0"
       ${Else}
         WriteRegStr SHELL_CONTEXT "${INSTALL_REGISTRY_KEY}" ShortcutName "${SHORTCUT_NAME}"
       ${EndIf}
     ${Else}
-      WriteRegStr SHELL_CONTEXT "${INSTALL_REGISTRY_KEY}" ShortcutName "$R0"
+      WriteRegStr SHELL_CONTEXT "${INSTALL_REGISTRY_KEY}" ShortcutName "${SHORTCUT_NAME}"
     ${EndIf}
     WriteRegStr SHELL_CONTEXT "${UNINSTALL_REGISTRY_KEY}" DisplayName "IM.codes 爱码 ${VERSION}"
   ${Else}
-    WriteRegStr SHELL_CONTEXT "${INSTALL_REGISTRY_KEY}" ShortcutName "${SHORTCUT_NAME}"
+    ${If} $R4 == "migrated"
+    ${OrIf} $R4 == "reused"
+    ${OrIf} $R4 == "existing"
+      WriteRegStr SHELL_CONTEXT "${INSTALL_REGISTRY_KEY}" ShortcutName "${SHORTCUT_NAME}"
+    ${ElseIf} $R4 == "failed"
+      WriteRegStr SHELL_CONTEXT "${INSTALL_REGISTRY_KEY}" ShortcutName "IM.codes 爱码"
+    ${ElseIf} $R5 == "failed"
+      WriteRegStr SHELL_CONTEXT "${INSTALL_REGISTRY_KEY}" ShortcutName "IM.codes 爱码"
+    ${Else}
+      WriteRegStr SHELL_CONTEXT "${INSTALL_REGISTRY_KEY}" ShortcutName "${SHORTCUT_NAME}"
+    ${EndIf}
     WriteRegStr SHELL_CONTEXT "${UNINSTALL_REGISTRY_KEY}" DisplayName "${UNINSTALL_DISPLAY_NAME}"
   ${EndIf}
 

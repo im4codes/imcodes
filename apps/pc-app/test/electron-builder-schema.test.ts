@@ -95,6 +95,7 @@ describe('PC App electron-builder schema validation', () => {
     expect(nsh).toContain('${IfNot} ${isNoDesktopShortcut}');
     expect(nsh).toContain('pcAppReadShortcutTarget');
     expect(nsh).toContain('un.pcAppReadShortcutTarget');
+    expect(nsh).toContain('pcAppCheckOwnedShortcut');
     expect(nsh).toContain('pcAppCleanupOwnedShortcut');
     expect(nsh).toContain('pcAppTryMigrateShortcut');
     expect(nsh).toContain('IShellLinkW');
@@ -139,7 +140,7 @@ describe('PC App electron-builder schema validation', () => {
       const stubIncludePath = join(workDir, 'installer-stub.nsh');
       writeFileSync(stubIncludePath, Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from(stubbedNsh, 'utf8')]));
 
-      const harness = (mode: 'install' | 'uninstall') => `
+      const harness = (mode: 'install' | 'install-menu' | 'uninstall') => `
 Unicode true
 Name "IM.codes Test"
 OutFile "${join(workDir, `test-${mode}.exe`)}"
@@ -156,6 +157,7 @@ RequestExecutionLevel user
 !define SHELL_CONTEXT HKCU
 !define isNoDesktopShortcut '"" == "1"'
 !define isKeepShortcuts '"" == "1"'
+${mode === 'install-menu' ? '!define MENU_FILENAME "IM.codes"' : ''}
 Var MENU_FILENAME
 Var oldMenuDirectory
 Var launchLink
@@ -171,7 +173,7 @@ Section "Main"
   StrCpy $appExe "$INSTDIR\\\\IM.codes.exe"
   StrCpy $newStartMenuLink "$SMPROGRAMS\\\\IM.codes.lnk"
   StrCpy $newDesktopLink "$DESKTOP\\\\IM.codes.lnk"
-  ${mode === 'install' ? '!insertmacro customInstall' : `WriteUninstaller "${join(workDir, 'uninst.exe')}"`}
+  ${mode === 'uninstall' ? `WriteUninstaller "${join(workDir, 'uninst.exe')}"` : '!insertmacro customInstall'}
 SectionEnd
 ${
   mode === 'uninstall'
@@ -184,7 +186,7 @@ SectionEnd`
 }
 `;
 
-      for (const mode of ['install', 'uninstall'] as const) {
+      for (const mode of ['install', 'install-menu', 'uninstall'] as const) {
         const nsiPath = join(workDir, `${mode}.nsi`);
         writeFileSync(nsiPath, harness(mode), 'utf8');
         const output = execFileSync('makensis', ['-V3', nsiPath], { encoding: 'utf8' });
@@ -195,21 +197,26 @@ SectionEnd`
     }
   });
 
-  it('models bidirectional locale shortcut migration, failure rollback, --no-desktop-shortcut, and uninstall cleanup', () => {
+  it('models bidirectional KeepShortcuts upgrades, deferred migration after --no-desktop-shortcut, Start Menu divergence, and failure rollback', () => {
     const nsh = readFileSync(PC_APP_WIN_INSTALLER_NSH, 'utf8');
 
     const desktopGuardIdx = nsh.indexOf('${IfNot} ${isNoDesktopShortcut}');
     const migrateCallIdx = nsh.indexOf('pcAppTryMigrateShortcut');
     const uninstCleanupIdx = nsh.indexOf('pcAppCleanupOwnedShortcut');
+    const fallbackStartIdx = nsh.indexOf('Call pcAppCheckOwnedShortcut');
     expect(desktopGuardIdx).toBeGreaterThan(-1);
     expect(migrateCallIdx).toBeGreaterThan(-1);
     expect(uninstCleanupIdx).toBeGreaterThan(-1);
+    expect(fallbackStartIdx).toBeGreaterThan(-1);
     expect(nsh.indexOf('${IfNot} ${isKeepShortcuts}')).toBeGreaterThan(nsh.indexOf('!macro customUnInstall'));
 
     type LnkEntry = { target: string; locked?: boolean; pinned?: boolean };
     type ShortcutState = {
       files: Map<string, LnkEntry>;
+      appInstalled: boolean;
+      keepShortcutsReg: boolean;
       shortcutNameReg: string;
+      menuDirectoryReg: string;
       launchLink: string;
     };
 
@@ -219,68 +226,180 @@ SectionEnd`
     const ZH_NAME = 'IM.codes 爱码';
     const deskPath = (name: string) => `DESKTOP\\${name}.lnk`;
     const smPath = (name: string, menu = '') => (menu ? `SM\\${menu}\\${name}.lnk` : `SM\\${name}.lnk`);
+    const isOwned = (state: ShortcutState, path: string): boolean => {
+      const entry = state.files.get(path);
+      return !!entry && entry.target.toLowerCase() === APP_EXE.toLowerCase();
+    };
 
+    // Mirrors upstream installSection.nsh + common.nsh + include/installer.nsh followed by customInstall.
     const runInstall = (
       state: ShortcutState,
       opts: {
         primaryLangId: number;
+        updated?: boolean;
         noDesktopShortcut?: boolean;
+        menuFilename?: string;
         failStartMenuCreate?: boolean;
         failDesktopCreate?: boolean;
       },
     ) => {
-      state.files.set(smPath(DEFAULT_NAME), { target: APP_EXE, pinned: true });
-      if (!opts.noDesktopShortcut) {
-        state.files.set(deskPath(DEFAULT_NAME), { target: APP_EXE, pinned: true });
-      }
-      state.launchLink = smPath(DEFAULT_NAME);
+      const menuFilename = opts.menuFilename ?? '';
+      // 1. Upstream setLinkVars + keepShortcuts check
+      const oldShortcutName = state.shortcutNameReg || DEFAULT_NAME;
+      const oldDesktopLink = deskPath(oldShortcutName);
+      const newDesktopLink = deskPath(DEFAULT_NAME);
+      const oldMenuDirectory = state.menuDirectoryReg;
+      const oldStartMenuLink = smPath(oldShortcutName, oldMenuDirectory);
+      const newStartMenuLink = smPath(DEFAULT_NAME, menuFilename);
+      const keepShortcuts = !!opts.updated && state.keepShortcutsReg && state.appInstalled;
+
+      // 2. Upstream installApplicationFiles + registryAddInstallInfo + addStartMenuLink + addDesktopLink
+      state.appInstalled = true;
       state.shortcutNameReg = DEFAULT_NAME;
+      state.keepShortcutsReg = true;
+      state.menuDirectoryReg = menuFilename;
 
-      const targetName = opts.primaryLangId === 0x04 ? ZH_NAME : DEFAULT_NAME;
-      const srcName = targetName === ZH_NAME ? DEFAULT_NAME : ZH_NAME;
+      if (!keepShortcuts) {
+        state.files.set(newStartMenuLink, { target: APP_EXE, pinned: true });
+      } else if (oldStartMenuLink !== newStartMenuLink && state.files.has(oldStartMenuLink)) {
+        const entry = state.files.get(oldStartMenuLink)!;
+        if (!state.files.get(newStartMenuLink)?.locked) {
+          state.files.set(newStartMenuLink, { target: entry.target, pinned: true });
+          state.files.delete(oldStartMenuLink);
+        }
+      }
 
-      const tryMigrate = (src: string, dst: string, failCreate?: boolean): 'migrated' | 'reused' | 'missing' | 'failed' => {
-        if (!state.files.has(src)) return 'missing';
-        const existingDst = state.files.get(dst);
-        if (existingDst) {
-          if (!existingDst.locked) {
-            state.files.delete(dst);
-          } else if (existingDst.target.toLowerCase() === APP_EXE.toLowerCase()) {
-            state.files.delete(src);
-            return 'reused';
-          } else {
-            return 'failed';
+      if (!opts.noDesktopShortcut) {
+        if (!keepShortcuts) {
+          state.files.set(newDesktopLink, { target: APP_EXE, pinned: true });
+        } else if (oldDesktopLink !== newDesktopLink && state.files.has(oldDesktopLink)) {
+          const entry = state.files.get(oldDesktopLink)!;
+          if (!state.files.get(newDesktopLink)?.locked) {
+            state.files.set(newDesktopLink, { target: entry.target, pinned: true });
+            state.files.delete(oldDesktopLink);
           }
         }
-        if (failCreate) {
-          return 'failed';
+      }
+
+      state.launchLink = state.files.has(newStartMenuLink) ? newStartMenuLink : APP_EXE;
+
+      // 3. Mirror customInstall in apps/pc-app/build/installer.nsh
+      const isZh = opts.primaryLangId === 0x04;
+      const targetName = isZh ? ZH_NAME : DEFAULT_NAME;
+      const smDst = smPath(targetName, menuFilename);
+      const deskDst = deskPath(targetName);
+
+      const tryMigrate = (src: string, dst: string, failCreate?: boolean): 'migrated' | 'reused' | 'existing' | 'absent' | 'failed' => {
+        if (src === dst) {
+          return isOwned(state, dst) ? 'existing' : 'absent';
         }
-        const srcEntry = state.files.get(src)!;
-        state.files.set(dst, { target: srcEntry.target, pinned: true });
-        state.files.delete(src);
-        return 'migrated';
+        if (isOwned(state, src)) {
+          const existingDst = state.files.get(dst);
+          if (existingDst) {
+            if (existingDst.target.toLowerCase() !== APP_EXE.toLowerCase()) {
+              return 'failed';
+            }
+            if (!existingDst.locked) {
+              state.files.delete(dst);
+            } else {
+              state.files.delete(src);
+              return 'reused';
+            }
+          }
+          if (failCreate) {
+            return 'failed';
+          }
+          const srcEntry = state.files.get(src)!;
+          state.files.set(dst, { target: srcEntry.target, pinned: true });
+          state.files.delete(src);
+          return 'migrated';
+        }
+        return isOwned(state, dst) ? 'existing' : 'absent';
       };
 
-      const smResult = tryMigrate(smPath(srcName), smPath(targetName), opts.failStartMenuCreate);
-      if (smResult === 'migrated' || smResult === 'reused') {
-        state.launchLink = smPath(targetName);
+      const cleanupOwned = (candidate: string) => {
+        if (isOwned(state, candidate)) {
+          state.files.delete(candidate);
+        }
+      };
+
+      // Start Menu migration + fallback recovery for ShortcutName / MenuDirectory divergence
+      let smResult = tryMigrate(newStartMenuLink, smDst, opts.failStartMenuCreate);
+      if (smResult === 'absent') {
+        if (!isZh) {
+          const altSm = smPath(ZH_NAME, menuFilename);
+          if (isOwned(state, altSm)) {
+            smResult = tryMigrate(altSm, smDst, opts.failStartMenuCreate);
+          }
+        }
+        if (smResult === 'absent' && oldMenuDirectory !== '') {
+          const oldAlt = isOwned(state, smPath(ZH_NAME, oldMenuDirectory))
+            ? smPath(ZH_NAME, oldMenuDirectory)
+            : isOwned(state, smPath(DEFAULT_NAME, oldMenuDirectory))
+              ? smPath(DEFAULT_NAME, oldMenuDirectory)
+              : '';
+          if (oldAlt) {
+            smResult = tryMigrate(oldAlt, smDst, opts.failStartMenuCreate);
+          }
+        }
       }
 
-      let deskResult: 'migrated' | 'reused' | 'missing' | 'failed' = 'missing';
+      if (smResult === 'migrated' || smResult === 'reused' || smResult === 'existing') {
+        if (state.launchLink === APP_EXE || state.launchLink === newStartMenuLink) {
+          state.launchLink = smDst;
+        }
+        if (!isZh) {
+          const altSm = smPath(ZH_NAME, menuFilename);
+          if (altSm !== smDst) cleanupOwned(altSm);
+        }
+        if (oldMenuDirectory !== '') {
+          const oldZh = smPath(ZH_NAME, oldMenuDirectory);
+          const oldEn = smPath(DEFAULT_NAME, oldMenuDirectory);
+          if (oldZh !== smDst) cleanupOwned(oldZh);
+          if (oldEn !== smDst) cleanupOwned(oldEn);
+        }
+      }
+
+      // Desktop migration + deferred migration recovery after --no-desktop-shortcut
+      let deskResult: 'migrated' | 'reused' | 'existing' | 'absent' | 'failed' = 'absent';
       if (!opts.noDesktopShortcut) {
-        deskResult = tryMigrate(deskPath(srcName), deskPath(targetName), opts.failDesktopCreate);
+        deskResult = tryMigrate(newDesktopLink, deskDst, opts.failDesktopCreate);
+        if (deskResult === 'absent' && !isZh) {
+          const altDesk = deskPath(ZH_NAME);
+          if (isOwned(state, altDesk)) {
+            deskResult = tryMigrate(altDesk, deskDst, opts.failDesktopCreate);
+          }
+        }
+        if (!isZh && deskResult !== 'failed' && deskResult !== 'absent') {
+          const altDesk = deskPath(ZH_NAME);
+          if (altDesk !== deskDst) cleanupOwned(altDesk);
+        }
       }
 
-      const commitTargetName =
-        smResult === 'migrated' || smResult === 'reused' || (smResult === 'missing' && (deskResult === 'migrated' || deskResult === 'reused'));
-      if (commitTargetName) {
-        state.shortcutNameReg = targetName;
+      if (isZh) {
+        if (smResult === 'migrated' || smResult === 'reused' || smResult === 'existing') {
+          state.shortcutNameReg = targetName;
+        } else if (smResult === 'absent' && (deskResult === 'migrated' || deskResult === 'reused' || deskResult === 'existing')) {
+          state.shortcutNameReg = targetName;
+        } else {
+          state.shortcutNameReg = DEFAULT_NAME;
+        }
+      } else {
+        if (smResult === 'migrated' || smResult === 'reused' || smResult === 'existing') {
+          state.shortcutNameReg = DEFAULT_NAME;
+        } else if (smResult === 'failed' || deskResult === 'failed') {
+          state.shortcutNameReg = ZH_NAME;
+        } else {
+          state.shortcutNameReg = DEFAULT_NAME;
+        }
       }
+
       return { smResult, deskResult };
     };
 
     const runUninstall = (state: ShortcutState, opts: { keepShortcuts?: boolean }) => {
       if (opts.keepShortcuts) return;
+      state.appInstalled = false;
       for (const candidate of [
         deskPath(DEFAULT_NAME),
         deskPath(ZH_NAME),
@@ -288,54 +407,124 @@ SectionEnd`
         smPath(ZH_NAME),
         smPath(DEFAULT_NAME, DEFAULT_NAME),
         smPath(ZH_NAME, DEFAULT_NAME),
+        ...(state.menuDirectoryReg ? [smPath(DEFAULT_NAME, state.menuDirectoryReg), smPath(ZH_NAME, state.menuDirectoryReg)] : []),
       ]) {
-        const entry = state.files.get(candidate);
-        if (entry && entry.target.toLowerCase() === APP_EXE.toLowerCase()) {
+        if (isOwned(state, candidate)) {
           state.files.delete(candidate);
         }
       }
     };
 
-    const state: ShortcutState = { files: new Map(), shortcutNameReg: DEFAULT_NAME, launchLink: '' };
+    // 1. P0 regression counterexample:
+    //    zh-CN install -> en-US --updated --no-desktop-shortcut -> normal en-US --updated (KeepShortcuts=true) -> final uninstall.
+    const state: ShortcutState = {
+      files: new Map(),
+      appInstalled: false,
+      keepShortcutsReg: false,
+      shortcutNameReg: DEFAULT_NAME,
+      menuDirectoryReg: '',
+      launchLink: '',
+    };
     runInstall(state, { primaryLangId: 0x04 });
     expect(state.files.has(deskPath(ZH_NAME))).toBe(true);
     expect(state.files.has(smPath(ZH_NAME))).toBe(true);
-    expect(state.files.has(deskPath(DEFAULT_NAME))).toBe(false);
     expect(state.shortcutNameReg).toBe(ZH_NAME);
 
-    runInstall(state, { primaryLangId: 0x09 });
-    expect(state.files.has(deskPath(DEFAULT_NAME))).toBe(true);
+    // Step 2: en-US update with --no-desktop-shortcut (KeepShortcuts=true) switches Start Menu + ShortcutName, leaves Desktop ZH link.
+    runUninstall(state, { keepShortcuts: true });
+    state.appInstalled = true; // KeepShortcuts keeps $appExe on disk during update
+    runInstall(state, { primaryLangId: 0x09, updated: true, noDesktopShortcut: true });
     expect(state.files.has(smPath(DEFAULT_NAME))).toBe(true);
-    expect(state.files.has(deskPath(ZH_NAME))).toBe(false);
     expect(state.files.has(smPath(ZH_NAME))).toBe(false);
+    expect(state.files.has(deskPath(ZH_NAME))).toBe(true);
+    expect(state.files.has(deskPath(DEFAULT_NAME))).toBe(false);
     expect(state.shortcutNameReg).toBe(DEFAULT_NAME);
 
-    runUninstall(state, { keepShortcuts: true });
-    state.files.delete(deskPath(DEFAULT_NAME));
-    runInstall(state, { primaryLangId: 0x04, noDesktopShortcut: true });
+    // Step 3: normal en-US --updated (KeepShortcuts=true, Desktop shortcuts allowed) MUST recover & migrate Desktop ZH -> EN!
+    const step3 = runInstall(state, { primaryLangId: 0x09, updated: true });
+    expect(step3.deskResult).toBe('migrated');
+    expect(state.files.has(deskPath(DEFAULT_NAME))).toBe(true);
     expect(state.files.has(deskPath(ZH_NAME))).toBe(false);
-    expect(state.files.has(deskPath(DEFAULT_NAME))).toBe(false);
-    expect(state.files.has(smPath(ZH_NAME))).toBe(true);
+    expect(state.files.has(smPath(DEFAULT_NAME))).toBe(true);
+    expect(state.launchLink).toBe(smPath(DEFAULT_NAME));
 
+    // 2. Same persistent-name divergence on Start Menu (ShortcutName already "IM.codes" while Start Menu still holds "IM.codes 爱码.lnk"):
+    const smDiverged: ShortcutState = {
+      files: new Map([[smPath(ZH_NAME), { target: APP_EXE, pinned: true }]]),
+      appInstalled: true,
+      keepShortcutsReg: true,
+      shortcutNameReg: DEFAULT_NAME,
+      menuDirectoryReg: '',
+      launchLink: '',
+    };
+    const smRec = runInstall(smDiverged, { primaryLangId: 0x09, updated: true, noDesktopShortcut: true });
+    expect(smRec.smResult).toBe('migrated');
+    expect(smDiverged.files.has(smPath(DEFAULT_NAME))).toBe(true);
+    expect(smDiverged.files.has(smPath(ZH_NAME))).toBe(false);
+    expect(smDiverged.launchLink).toBe(smPath(DEFAULT_NAME));
+
+    // 3. Respects user deletion of both Desktop links on KeepShortcuts=true update (never recreates).
+    state.files.delete(deskPath(DEFAULT_NAME));
+    const afterDelete = runInstall(state, { primaryLangId: 0x09, updated: true });
+    expect(afterDelete.deskResult).toBe('absent');
+    expect(state.files.has(deskPath(DEFAULT_NAME))).toBe(false);
+    expect(state.files.has(deskPath(ZH_NAME))).toBe(false);
+
+    // 4. Never hijacks or deletes unrelated app's Desktop link with matching localized name.
     state.files.set(deskPath(ZH_NAME), { target: OTHER_EXE });
+    const unrelatedRes = runInstall(state, { primaryLangId: 0x09, updated: true });
+    expect(unrelatedRes.deskResult).toBe('absent');
+    expect(state.files.get(deskPath(ZH_NAME))?.target).toBe(OTHER_EXE);
+    expect(state.files.has(deskPath(DEFAULT_NAME))).toBe(false);
     runUninstall(state, { keepShortcuts: false });
-    expect(state.files.has(smPath(ZH_NAME))).toBe(false);
+    expect(state.files.has(smPath(DEFAULT_NAME))).toBe(false);
     expect(state.files.get(deskPath(ZH_NAME))?.target).toBe(OTHER_EXE);
 
-    const failedState: ShortcutState = { files: new Map(), shortcutNameReg: DEFAULT_NAME, launchLink: '' };
-    failedState.files.set(smPath(ZH_NAME), { target: OTHER_EXE, locked: true });
-    const failRes = runInstall(failedState, { primaryLangId: 0x04, failDesktopCreate: true });
-    expect(failRes.smResult).toBe('failed');
-    expect(failRes.deskResult).toBe('failed');
-    expect(failedState.files.has(smPath(DEFAULT_NAME))).toBe(true);
-    expect(failedState.files.has(deskPath(DEFAULT_NAME))).toBe(true);
-    expect(failedState.files.get(smPath(ZH_NAME))?.target).toBe(OTHER_EXE);
-    expect(failedState.launchLink).toBe(smPath(DEFAULT_NAME));
-    expect(failedState.shortcutNameReg).toBe(DEFAULT_NAME);
+    // 5. Failed migration rollback (zh-CN and en-US) preserves SRC, $launchLink, and ShortcutName.
+    const failedZh: ShortcutState = {
+      files: new Map([[smPath(ZH_NAME), { target: OTHER_EXE, locked: true }]]),
+      appInstalled: false,
+      keepShortcutsReg: false,
+      shortcutNameReg: DEFAULT_NAME,
+      menuDirectoryReg: '',
+      launchLink: '',
+    };
+    const failZhRes = runInstall(failedZh, { primaryLangId: 0x04, failDesktopCreate: true });
+    expect(failZhRes.smResult).toBe('failed');
+    expect(failZhRes.deskResult).toBe('failed');
+    expect(failedZh.files.has(smPath(DEFAULT_NAME))).toBe(true);
+    expect(failedZh.files.has(deskPath(DEFAULT_NAME))).toBe(true);
+    expect(failedZh.launchLink).toBe(smPath(DEFAULT_NAME));
+    expect(failedZh.shortcutNameReg).toBe(DEFAULT_NAME);
 
-    const reuseState: ShortcutState = { files: new Map(), shortcutNameReg: DEFAULT_NAME, launchLink: '' };
-    reuseState.files.set(smPath(ZH_NAME), { target: APP_EXE, locked: true });
-    reuseState.files.set(deskPath(ZH_NAME), { target: APP_EXE, locked: true });
+    const failedEn: ShortcutState = {
+      files: new Map([
+        [smPath(ZH_NAME), { target: APP_EXE, pinned: true }],
+        [smPath(DEFAULT_NAME), { target: OTHER_EXE, locked: true }],
+      ]),
+      appInstalled: true,
+      keepShortcutsReg: true,
+      shortcutNameReg: DEFAULT_NAME,
+      menuDirectoryReg: '',
+      launchLink: '',
+    };
+    const failEnRes = runInstall(failedEn, { primaryLangId: 0x09, updated: true, noDesktopShortcut: true });
+    expect(failEnRes.smResult).toBe('failed');
+    expect(failedEn.files.has(smPath(ZH_NAME))).toBe(true);
+    expect(failedEn.shortcutNameReg).toBe(ZH_NAME);
+
+    // 6. Locked pre-existing owned target reuses DST cleanly and removes old link.
+    const reuseState: ShortcutState = {
+      files: new Map([
+        [smPath(ZH_NAME), { target: APP_EXE, locked: true }],
+        [deskPath(ZH_NAME), { target: APP_EXE, locked: true }],
+      ]),
+      appInstalled: false,
+      keepShortcutsReg: false,
+      shortcutNameReg: DEFAULT_NAME,
+      menuDirectoryReg: '',
+      launchLink: '',
+    };
     const reuseRes = runInstall(reuseState, { primaryLangId: 0x04 });
     expect(reuseRes.smResult).toBe('reused');
     expect(reuseRes.deskResult).toBe('reused');
