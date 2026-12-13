@@ -1,5 +1,5 @@
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
-import { mkdir } from 'node:fs/promises';
+import { constants as fsConstants, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { access, mkdir, stat } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { isClaudeCodeSdkAgentType } from '../../shared/agent-types.js';
@@ -18,7 +18,8 @@ import {
 import type { AgentAvailabilityMap } from '../../shared/agent-availability.js';
 import type { WorkerSessionSyncStatus } from '../../shared/worker-session-snapshot.js';
 import { detectInstalledAgentsWithMetadata } from '../agent/agent-availability.js';
-import { ensureProviderConnected } from '../agent/provider-registry.js';
+import { disconnectProvider, ensureProviderConnected } from '../agent/provider-registry.js';
+import { resolveOpenCodeCliAsyncForSdk } from '../agent/providers/opencode-cli.js';
 import { launchTransportSession } from '../agent/session-manager.js';
 import type { ProviderConfig, ProviderModelList, TransportProvider } from '../agent/transport-provider.js';
 import { isOpenCodeOptedOut } from '../node/install-opencode-cli.js';
@@ -146,6 +147,7 @@ export type WelcomeBootstrapResult =
 export interface WelcomeProbeCandidateDeps {
   installedAgents: Partial<AgentAvailabilityMap>;
   ensureProviderConnected: (id: string, config: ProviderConfig) => Promise<Pick<TransportProvider, 'listModels'>>;
+  disconnectProvider?: (id: string) => Promise<void>;
   timeoutMs?: number;
   onDiagnostic?: (reason: string) => void;
 }
@@ -163,12 +165,14 @@ export interface WelcomeBootstrapDeps {
   fallbackProbeTimeoutMs?: number;
   allowBackgroundInstall?: boolean;
   preDetectedAgents?: Partial<AgentAvailabilityMap>;
+  hasOpenCodeCliBinary?: () => Promise<boolean> | boolean;
   listSessions?: () => Pick<SessionRecord, 'name'>[];
   detectInstalledAgents?: () => Promise<Partial<AgentAvailabilityMap>>;
   installOpenCodeCli?: () => Promise<{ status: string; path?: string; reason?: string }>;
   onAgentsRefreshed?: (agents: Partial<AgentAvailabilityMap>, checkedAt: number) => Promise<void> | void;
   onBackgroundBootstrapResult?: (result: WelcomeBootstrapResult) => Promise<void> | void;
   ensureProviderConnected?: (id: string, config: ProviderConfig) => Promise<Pick<TransportProvider, 'listModels'>>;
+  disconnectProvider?: (id: string) => Promise<void>;
   launchSession?: (opts: {
     name: string;
     projectName: string;
@@ -242,8 +246,13 @@ export async function probeWelcomeSdkCandidate(
     );
   } catch (err) {
     logger.debug({ err, providerId }, 'welcome bootstrap: SDK probe failed');
+    await deps.disconnectProvider?.(providerId).catch(() => {});
     deps.onDiagnostic?.(err instanceof Error ? err.message : String(err));
     return null;
+  }
+
+  if (timedOut) {
+    await deps.disconnectProvider?.(providerId).catch(() => {});
   }
 
   if (
@@ -253,6 +262,9 @@ export async function probeWelcomeSdkCandidate(
     || !Array.isArray(modelList.models)
     || modelList.models.length === 0
   ) {
+    if (!timedOut && providerId === WELCOME_FALLBACK_PROVIDER_ID) {
+      await deps.disconnectProvider?.(providerId).catch(() => {});
+    }
     const reason = timedOut
       ? 'timeout'
       : !modelList
@@ -282,6 +294,18 @@ export async function probeWelcomeSdkCandidate(
   }
 
   return { providerId, model: preferred };
+}
+
+async function defaultIsExecutableFile(filePath: string): Promise<boolean> {
+  try {
+    const info = await stat(filePath);
+    if (!info.isFile()) return false;
+    if (process.platform === 'win32') return true;
+    await access(filePath, fsConstants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 function normalizeServerId(serverId?: string): string | undefined {
@@ -538,8 +562,22 @@ async function runBootstrap(
   }
 
   const connect = deps?.ensureProviderConnected ?? ((id: string, cfg: ProviderConfig) => ensureProviderConnected(id, cfg));
+  const disconnect = deps?.disconnectProvider
+    ?? (!deps?.ensureProviderConnected ? ((id: string) => disconnectProvider(id)) : undefined);
   const primaryTimeoutMs = deps?.probeTimeoutMs ?? DEFAULT_PROBE_TIMEOUT_MS;
   const fallbackTimeoutMs = deps?.fallbackProbeTimeoutMs ?? deps?.probeTimeoutMs ?? DEFAULT_FALLBACK_PROBE_TIMEOUT_MS;
+  const shouldCheckRealCli = deps?.hasOpenCodeCliBinary !== undefined
+    || (!deps?.detectInstalledAgents && !deps?.preDetectedAgents);
+  const hasOpenCodeCli = deps?.hasOpenCodeCliBinary !== undefined
+    ? Boolean(await deps.hasOpenCodeCliBinary())
+    : shouldCheckRealCli
+      ? Boolean(await resolveOpenCodeCliAsyncForSdk({ env, isExecutableFile: defaultIsExecutableFile }))
+      : installedAgents[WELCOME_FALLBACK_PROVIDER_ID]?.installed === true;
+  const shouldScheduleOpenCodeCliInstall = !hasOpenCodeCli
+    && deps?.allowBackgroundInstall !== false
+    && !isOpenCodeOptedOut({ env })
+    && (deps?.hasOpenCodeCliBinary !== undefined || deps?.installOpenCodeCli !== undefined || shouldCheckRealCli);
+
   const candidatesTried: Array<{ providerId: WelcomeCandidateSdkId; outcome: string }> = [];
   let fallbackError: string | null = null;
 
@@ -549,6 +587,7 @@ async function runBootstrap(
     selected = await probeWelcomeSdkCandidate(providerId, {
       installedAgents,
       ensureProviderConnected: connect,
+      ...(disconnect ? { disconnectProvider: disconnect } : {}),
       timeoutMs: primaryTimeoutMs,
       onDiagnostic: (reason) => { diag = reason; },
     });
@@ -556,16 +595,16 @@ async function runBootstrap(
     if (selected) break;
   }
 
-  if (!selected) {
-    const openCodeInstalled = installedAgents[WELCOME_FALLBACK_PROVIDER_ID]?.installed === true;
-    if (!openCodeInstalled && deps?.allowBackgroundInstall !== false && !isOpenCodeOptedOut({ env })) {
-      scheduleBackgroundOpenCodeInstall(stateDir, sentinelPath, env, deps);
-    }
+  if (shouldScheduleOpenCodeCliInstall) {
+    scheduleBackgroundOpenCodeInstall(stateDir, sentinelPath, env, deps);
+  }
 
+  if (!selected) {
     let fallbackDiag = 'ok';
     selected = await probeWelcomeSdkCandidate(WELCOME_FALLBACK_PROVIDER_ID, {
       installedAgents,
       ensureProviderConnected: connect,
+      ...(disconnect ? { disconnectProvider: disconnect } : {}),
       timeoutMs: fallbackTimeoutMs,
       onDiagnostic: (reason) => { fallbackDiag = reason; },
     });

@@ -3575,4 +3575,166 @@ describe('opencode-cli transport discovery, classification, and guards', () => {
 
     await v1.disconnect();
   });
+
+  it('bounds OpenCodeV1CliProvider.listModels() with a finite timeout and aborts stalled /provider calls cleanly', async () => {
+    const root = mkTemp();
+    const v1Bin = makeFakeExecutable(join(root, 'v1timeout'), 'opencode', '#!/bin/sh\necho "1.18.4"\n');
+    let observedSignalAborted = false;
+    openCodeV1RuntimeHooks.start = vi.fn(async () => ({
+      client: {
+        session: {
+          create: vi.fn(async () => ({ data: { id: 's1' } })),
+          get: vi.fn(async () => ({ data: { id: 's1' } })),
+          list: vi.fn(async () => ({ data: [] })),
+          message: vi.fn(async () => ({ data: null })),
+          messages: vi.fn(async () => ({ data: [] })),
+          prompt: vi.fn(async () => ({ data: {} })),
+          promptAsync: vi.fn(async () => ({ data: undefined })),
+          abort: vi.fn(async () => ({ data: true })),
+        },
+        provider: {
+          list: vi.fn((opts?: { signal?: AbortSignal }) => new Promise((_resolve, reject) => {
+            opts?.signal?.addEventListener('abort', () => {
+              observedSignalAborted = true;
+              reject(new Error('aborted'));
+            }, { once: true });
+          })),
+        },
+        event: { subscribe: vi.fn(async () => ({ stream: createAsyncQueue<Record<string, any>>().stream })) },
+        postSessionIdPermissionsPermissionId: vi.fn(async () => ({ data: true })),
+      } as any,
+      server: { url: 'http://127.0.0.1:42051', close: vi.fn(async () => {}) },
+    }));
+
+    const v1 = new OpenCodeV1CliProvider({ binaryPath: v1Bin, listModelsTimeoutMs: 35 });
+    await v1.connect({ cwd: root });
+    const startedAt = Date.now();
+    const listRes = await v1.listModels(true);
+    expect(Date.now() - startedAt).toBeLessThan(1_000);
+    expect(observedSignalAborted).toBe(true);
+    expect(listRes.isAuthenticated).toBe(false);
+    expect(listRes.models).toEqual([]);
+    expect(listRes.error).toMatch(/timed out|aborted/i);
+    await v1.disconnect();
+  });
+
+  it.skipIf(!SUPPORTS_EMBEDDED_OPENCODE_SDK)(
+    'falls back cleanly from stalled or failing v1-cli to embedded @opencode/sdk in auto mode while refusing silent fallback when CLI is forced',
+    async () => {
+      const root = mkTemp();
+      const stateHome = join(root, 'imcodes-state');
+      const xdgData = join(root, 'xdg-data');
+      mkdirSync(stateHome, { recursive: true });
+      mkdirSync(xdgData, { recursive: true });
+      const binDir = join(root, 'bin');
+      mkdirSync(binDir, { recursive: true });
+      const v1Bin = makeFakeExecutable(binDir, 'opencode', '#!/bin/sh\necho "1.18.4"\n');
+      const savedPath = process.env.PATH;
+      const savedTransport = process.env.IMCODES_OPENCODE_TRANSPORT;
+      const savedBin = process.env.OPENCODE_BIN;
+      process.env.IMCODES_HOME = stateHome;
+      process.env.XDG_DATA_HOME = xdgData;
+      process.env.PATH = `${binDir}:${savedPath ?? ''}`;
+      delete process.env.IMCODES_OPENCODE_TRANSPORT;
+      delete process.env.OPENCODE_BIN;
+
+      try {
+        // 1) In auto mode, stalled v1-cli listModels() tears down v1 server cleanly and falls back to embedded @opencode/sdk
+        const serverCloseSpy = vi.fn(async () => {});
+        const v1Queue = createAsyncQueue<Record<string, any>>();
+        openCodeV1RuntimeHooks.start = vi.fn(async (opts) => {
+          opts.signal.addEventListener('abort', v1Queue.close, { once: true });
+          return {
+            client: {
+              session: {
+                create: vi.fn(async () => ({ data: { id: 's-unused' } })),
+                get: vi.fn(async () => ({ data: { id: 's-unused' } })),
+                list: vi.fn(async () => ({ data: [] })),
+                message: vi.fn(async () => ({ data: null })),
+                messages: vi.fn(async () => ({ data: [] })),
+                prompt: vi.fn(async () => ({ data: {} })),
+                promptAsync: vi.fn(async () => ({ data: undefined })),
+                abort: vi.fn(async () => ({ data: true })),
+              },
+              provider: {
+                list: vi.fn(() => new Promise(() => {})),
+              },
+              event: { subscribe: vi.fn(async () => ({ stream: v1Queue.stream })) },
+              postSessionIdPermissionsPermissionId: vi.fn(async () => ({ data: true })),
+            } as any,
+            server: { url: 'http://127.0.0.1:42061', close: serverCloseSpy },
+          };
+        });
+
+        const autoProvider = new OpenCodeSdkProvider();
+        await autoProvider.connect({ cwd: root, listModelsTimeoutMs: 40 } as any);
+        const autoModels = await autoProvider.listModels(true);
+        expect(serverCloseSpy).toHaveBeenCalledTimes(1);
+        expect(autoModels.isAuthenticated).toBe(true);
+        expect(autoModels.models.length).toBeGreaterThan(0);
+        await autoProvider.disconnect();
+
+        // 2) In auto mode, v1-cli connect failure also falls back cleanly to embedded @opencode/sdk
+        openCodeV1RuntimeHooks.start = vi.fn(async () => {
+          throw new Error('simulated v1 serve spawn failure');
+        });
+        const connectFallbackProvider = new OpenCodeSdkProvider();
+        await connectFallbackProvider.connect({ cwd: root } as any);
+        const connectFallbackModels = await connectFallbackProvider.listModels(true);
+        expect(connectFallbackModels.isAuthenticated).toBe(true);
+        expect(connectFallbackModels.models.length).toBeGreaterThan(0);
+        await connectFallbackProvider.disconnect();
+
+        // 3) Negative boundary: explicit transport=v1-cli MUST NOT silently fall back to embedded on listModels timeout OR connect failure
+        const forcedCloseSpy = vi.fn(async () => {});
+        openCodeV1RuntimeHooks.start = vi.fn(async () => ({
+          client: {
+            session: {
+              create: vi.fn(async () => ({ data: { id: 's-forced' } })),
+              get: vi.fn(async () => ({ data: { id: 's-forced' } })),
+              list: vi.fn(async () => ({ data: [] })),
+              message: vi.fn(async () => ({ data: null })),
+              messages: vi.fn(async () => ({ data: [] })),
+              prompt: vi.fn(async () => ({ data: {} })),
+              promptAsync: vi.fn(async () => ({ data: undefined })),
+              abort: vi.fn(async () => ({ data: true })),
+            },
+            provider: {
+              list: vi.fn(() => new Promise(() => {})),
+            },
+            event: { subscribe: vi.fn(async () => ({ stream: createAsyncQueue<Record<string, any>>().stream })) },
+            postSessionIdPermissionsPermissionId: vi.fn(async () => ({ data: true })),
+          } as any,
+          server: { url: 'http://127.0.0.1:42062', close: forcedCloseSpy },
+        }));
+
+        const forcedProvider = new OpenCodeSdkProvider();
+        await forcedProvider.connect({ cwd: root, transport: 'v1-cli', listModelsTimeoutMs: 40 } as any);
+        const forcedList = await forcedProvider.listModels(true);
+        expect(forcedList.isAuthenticated).toBe(false);
+        expect(forcedList.models).toEqual([]);
+        expect(forcedCloseSpy).not.toHaveBeenCalled();
+        await forcedProvider.disconnect();
+        expect(forcedCloseSpy).toHaveBeenCalledTimes(1);
+
+        process.env.OPENCODE_BIN = v1Bin;
+        openCodeV1RuntimeHooks.start = vi.fn(async () => {
+          throw new Error('forced binary failed to start');
+        });
+        const forcedBinProvider = new OpenCodeSdkProvider();
+        await expect(forcedBinProvider.connect({ cwd: root } as any)).rejects.toMatchObject({
+          message: expect.stringContaining('forced binary failed to start'),
+        });
+        await forcedBinProvider.disconnect();
+      } finally {
+        if (savedPath !== undefined) process.env.PATH = savedPath;
+        else delete process.env.PATH;
+        if (savedTransport !== undefined) process.env.IMCODES_OPENCODE_TRANSPORT = savedTransport;
+        else delete process.env.IMCODES_OPENCODE_TRANSPORT;
+        if (savedBin !== undefined) process.env.OPENCODE_BIN = savedBin;
+        else delete process.env.OPENCODE_BIN;
+      }
+    },
+    45_000,
+  );
 });

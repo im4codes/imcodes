@@ -101,6 +101,7 @@ import { getTransportQueueStore } from '../../daemon/transport-queue-store.js';
 
 const LOOPBACK_HOST = '127.0.0.1';
 const MODEL_CACHE_TTL_MS = 30_000;
+export const OPENCODE_V1_LIST_MODELS_TIMEOUT_MS = 10_000;
 const CONTEXT_WINDOW_REFRESH_MIN_INTERVAL_MS = 3_000;
 const DEFAULT_APPROVAL_TIMEOUT_MS = 30_000;
 const PROMPT_ACCEPTANCE_RECHECK_DELAYS_MS = [0, 100, 250, 500, 1_000] as const;
@@ -1283,6 +1284,7 @@ export class OpenCodeV1CliProvider implements TransportProvider, InteractiveQues
   private modelReasoningMeta = new Map<string, OpenCodeModelReasoningMeta>();
   private lastContextWindowRefreshAt = 0;
   private contextWindowRefreshInFlight = false;
+  private listModelsTimeoutMs: number;
   private approvalTimeoutMs = DEFAULT_APPROVAL_TIMEOUT_MS;
   private deltaCallbacks: Array<(sessionId: string, delta: MessageDelta) => void> = [];
   private completeCallbacks: Array<(sessionId: string, message: AgentMessage) => void> = [];
@@ -1295,14 +1297,27 @@ export class OpenCodeV1CliProvider implements TransportProvider, InteractiveQues
   private toolExecutionGuard?: ToolExecutionGuard;
   private participantTurnResolver?: (sessionId: string) => boolean;
 
-  constructor(options?: { binaryPath?: string; launchPlan?: OpenCodeCliLaunchPlan; env?: NodeJS.ProcessEnv }) {
+  constructor(options?: {
+    binaryPath?: string;
+    launchPlan?: OpenCodeCliLaunchPlan;
+    env?: NodeJS.ProcessEnv;
+    listModelsTimeoutMs?: number;
+  }) {
     this.launchPlan = options?.launchPlan;
     this.binaryPath = safeString(options?.launchPlan?.resolvedPath ?? options?.binaryPath);
     this.spawnEnv = options?.env;
+    this.listModelsTimeoutMs = positiveNumber(options?.listModelsTimeoutMs) || OPENCODE_V1_LIST_MODELS_TIMEOUT_MS;
+  }
+
+  hasActiveSessions(): boolean {
+    return this.sessions.size > 0;
   }
 
   async connect(config: ProviderConfig, externalSignal?: AbortSignal): Promise<void> {
     if (this.client && this.server) return;
+    if (positiveNumber(config.listModelsTimeoutMs)) {
+      this.listModelsTimeoutMs = positiveNumber(config.listModelsTimeoutMs)!;
+    }
     if (externalSignal?.aborted) {
       throw providerError(PROVIDER_ERROR_CODES.CANCELLED, 'OpenCode v1 CLI connect cancelled', true);
     }
@@ -1804,7 +1819,30 @@ export class OpenCodeV1CliProvider implements TransportProvider, InteractiveQues
     }
     try {
       const client = this.assertConnected();
-      const result = await client.provider.list({ throwOnError: true });
+      const timeoutMs = positiveNumber(this.listModelsTimeoutMs) || OPENCODE_V1_LIST_MODELS_TIMEOUT_MS;
+      const timeoutController = new AbortController();
+      const lifecycleSignal = this.lifecycleAbort?.signal;
+      const onLifecycleAbort = () => timeoutController.abort();
+      if (lifecycleSignal?.aborted) timeoutController.abort();
+      else lifecycleSignal?.addEventListener('abort', onLifecycleAbort, { once: true });
+      let timer: ReturnType<typeof setTimeout> | null = null;
+      const result = await (async () => {
+        try {
+          return await Promise.race([
+            client.provider.list({ throwOnError: true, signal: timeoutController.signal }),
+            new Promise<never>((_, reject) => {
+              timer = setTimeout(() => {
+                timeoutController.abort();
+                reject(new Error(`OpenCode provider.list timed out after ${timeoutMs}ms`));
+              }, timeoutMs);
+              timer.unref?.();
+            }),
+          ]);
+        } finally {
+          if (timer) clearTimeout(timer);
+          lifecycleSignal?.removeEventListener('abort', onLifecycleAbort);
+        }
+      })();
       const connected = new Set(Array.isArray(result.data?.connected) ? result.data.connected : []);
       const providers = Array.isArray(result.data?.all) ? result.data.all : [];
       const nextContextWindows = new Map<string, number>();

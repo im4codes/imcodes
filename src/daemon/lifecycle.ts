@@ -2013,7 +2013,12 @@ export async function startup(): Promise<DaemonContext> {
     },
     startupBackgroundBaseDelayMs + STARTUP_TRANSPORT_RESTORE_DELAY_MS + 1_000,
   );
-  if (creds && startupWorkerSessionSyncOutcome && startupWorkerSessionSyncOutcome.retryable) {
+  if (
+    creds
+    && (!startupWorkerSessionSyncOutcome
+      || startupWorkerSessionSyncOutcome.retryable
+      || startupWorkerSessionSyncOutcome.status !== WORKER_SESSION_SYNC_STATUS.APPLIED)
+  ) {
     workerSessionSyncRetrier?.stop();
     workerSessionSyncRetrier = createWorkerSessionSyncRetrier({
       sync: () => syncSessionsFromWorker(workerUrl!, serverId, token),
@@ -2023,7 +2028,7 @@ export async function startup(): Promise<DaemonContext> {
       },
       logger,
     });
-    workerSessionSyncRetrier.start(startupWorkerSessionSyncOutcome.reason ?? 'startup_sync_failed');
+    workerSessionSyncRetrier.start(startupWorkerSessionSyncOutcome?.reason ?? 'startup_sync_failed');
   }
   if (process.platform === 'darwin') {
     scheduleDaemonStartupBackgroundTask(

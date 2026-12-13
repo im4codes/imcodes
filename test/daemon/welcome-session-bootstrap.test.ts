@@ -1141,4 +1141,124 @@ describe('welcome-session-bootstrap', () => {
     await bgDone2;
     expect(bgResults2).toEqual([{ status: 'no_available_sdk' }]);
   });
+
+  it('schedules background OpenCode CLI install on Node >= 24 when embedded opencode-sdk reports installed=true but no opencode CLI binary exists on disk (both fallback & primary paths), and disconnects timed-out probes', async () => {
+    const stateDir = makeStateDir();
+    let resolveBg!: () => void;
+    const bgDone = new Promise<void>((resolve) => { resolveBg = resolve; });
+    const installOpenCodeCli = vi.fn(async () => ({ status: 'installed', path: '/home/u/.opencode/bin/opencode' }));
+    const launchSession = vi.fn(async () => {});
+    const emitTimelineNotice = vi.fn();
+
+    // Case 1: Node >= 24 reports opencode-sdk installed=true (via embedded SDK), yet hasOpenCodeCliBinary() is false ->
+    // MUST still schedule background installOpenCodeCli while embedded opencode-sdk proceeds to create Welcome!
+    const embeddedRes = await maybeBootstrapWelcomeSession({
+      stateDir,
+      serverId: 'srv-node24-no-cli',
+      allowInTest: true,
+      env: {},
+      listSessions: () => [],
+      detectInstalledAgents: async () => ({
+        'codex-sdk': { installed: false },
+        'opencode-sdk': { installed: true },
+      }),
+      hasOpenCodeCliBinary: async () => false,
+      installOpenCodeCli,
+      onBackgroundBootstrapResult: () => { resolveBg(); },
+      ensureProviderConnected: async () => ({
+        listModels: async () => ({
+          isAuthenticated: true,
+          models: [{ id: 'opencode/big-pickle', name: 'Big Pickle' }],
+        }),
+      }),
+      launchSession,
+      emitTimelineNotice,
+    });
+    expect(embeddedRes).toMatchObject({
+      status: 'created',
+      agentType: 'opencode-sdk',
+      model: 'opencode/big-pickle',
+      fallbackUsed: true,
+    });
+    await bgDone;
+    expect(installOpenCodeCli).toHaveBeenCalledTimes(1);
+    expect(launchSession).toHaveBeenCalledTimes(1);
+
+    // Case 2: IMCODES_SKIP_OPENCODE=1 suppresses background install even when hasOpenCodeCliBinary=false
+    const skipDir = makeStateDir();
+    const skipInstall = vi.fn(async () => ({ status: 'installed' }));
+    const skipRes = await maybeBootstrapWelcomeSession({
+      stateDir: skipDir,
+      serverId: 'srv-skip-node24',
+      allowInTest: true,
+      env: { IMCODES_SKIP_OPENCODE: '1' },
+      listSessions: () => [],
+      detectInstalledAgents: async () => ({ 'opencode-sdk': { installed: true } }),
+      hasOpenCodeCliBinary: async () => false,
+      installOpenCodeCli: skipInstall,
+      ensureProviderConnected: async () => ({
+        listModels: async () => ({ isAuthenticated: false, models: [] }),
+      }),
+      launchSession: vi.fn(async () => {}),
+    });
+    expect(skipRes).toEqual({ status: 'no_available_sdk' });
+    expect(skipInstall).not.toHaveBeenCalled();
+
+    // Case 3: When primary SDK succeeds AND no opencode CLI exists on disk, background installOpenCodeCli still runs once
+    // on fresh bootstrap, while Welcome is created immediately with the primary SDK and sentinel blocks duplicates.
+    const primaryDir = makeStateDir();
+    let resolveBgPrimary!: () => void;
+    const bgPrimaryDone = new Promise<void>((resolve) => { resolveBgPrimary = resolve; });
+    const installPrimaryMock = vi.fn(async () => ({ status: 'installed', path: '/home/u/.opencode/bin/opencode' }));
+    const launchPrimary = vi.fn(async () => {});
+    const primaryRes = await maybeBootstrapWelcomeSession({
+      stateDir: primaryDir,
+      serverId: 'srv-primary-with-bg-oc',
+      allowInTest: true,
+      env: {},
+      listSessions: () => [],
+      detectInstalledAgents: async () => ({
+        'codex-sdk': { installed: true },
+        'opencode-sdk': { installed: true },
+      }),
+      hasOpenCodeCliBinary: async () => false,
+      installOpenCodeCli: installPrimaryMock,
+      onBackgroundBootstrapResult: () => { resolveBgPrimary(); },
+      ensureProviderConnected: async () => ({
+        listModels: async () => ({
+          isAuthenticated: true,
+          defaultModel: 'gpt-5.4',
+          models: [{ id: 'gpt-5.4', name: 'GPT-5.4' }],
+        }),
+      }),
+      launchSession: launchPrimary,
+    });
+    await bgPrimaryDone;
+    expect(installPrimaryMock).toHaveBeenCalledTimes(1);
+    expect(launchPrimary).toHaveBeenCalledTimes(1);
+    expect(primaryRes).toMatchObject({ status: 'created', agentType: 'codex-sdk', model: 'gpt-5.4' });
+
+    // Also verify real resolveOpenCodeCliAsyncForSdk resolves null in an isolated empty HOME/PATH without system fallback
+    const { resolveOpenCodeCliAsyncForSdk } = await import('../../src/agent/providers/opencode-cli.js');
+    const emptyHome = makeStateDir();
+    await expect(resolveOpenCodeCliAsyncForSdk({
+      env: { HOME: emptyHome, PATH: '' },
+      homeDir: emptyHome,
+      includeSystemFallback: false,
+      isExecutableFile: async () => false,
+    })).resolves.toBeNull();
+
+    // Case 4: probeWelcomeSdkCandidate disconnects timed-out provider cleanly so hung runtime isn't left cached
+    const disconnectSpy = vi.fn(async () => {});
+    const timedOutProbe = await probeWelcomeSdkCandidate('opencode-sdk', {
+      installedAgents: { 'opencode-sdk': { installed: true } },
+      timeoutMs: 20,
+      ensureProviderConnected: async () => ({
+        listModels: () => new Promise(() => {}),
+      }),
+      disconnectProvider: disconnectSpy,
+    });
+    expect(timedOutProbe).toBeNull();
+    expect(disconnectSpy).toHaveBeenCalledWith('opencode-sdk');
+  });
 });
