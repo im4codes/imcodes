@@ -3123,10 +3123,23 @@ describe('styles.css regression contracts', () => {
     expect(globalGlassSection).toMatch(/\.layout\s+\.mobile-server-menu-server:nth-of-type\(3n\)\s*\{[^}]*border-right-color:\s*rgba\(255,\s*255,\s*255,\s*0\.12\)/);
     expect(globalGlassSection).toMatch(/\.layout\s+\.mobile-server-menu-server\.pinned::after\s*\{[^}]*display:\s*none/);
 
+    const pinnedCardRule = globalGlassSection.match(/\.layout\s+\.mobile-server-menu-server\.pinned\s*\{([^}]*)\}/);
+    expect(pinnedCardRule).not.toBeNull();
+    expect(pinnedCardRule![1]).toMatch(/inset 3px 0 0 rgba\(251,\s*191,\s*36/);
+    expect(pinnedCardRule![1]).toMatch(/border-color:\s*rgba\(148,\s*163,\s*184/);
+    expect(pinnedCardRule![1]).not.toMatch(/74,\s*222,\s*128|34,\s*197,\s*94|56,\s*189,\s*248/);
+
     const activeCardRule = globalGlassSection.match(/\.layout\s+\.mobile-server-menu-server\.active\s*\{([^}]*)\}/);
     expect(activeCardRule).not.toBeNull();
     expect(activeCardRule![1]).not.toMatch(/#4a4e55|#343940/);
     expect(activeCardRule![1]).toMatch(/rgba\(/);
+    expect(activeCardRule![1]).toMatch(/border-color:\s*rgba\(56,\s*189,\s*248/);
+
+    const pinnedActiveCardRule = globalGlassSection.match(/\.layout\s+\.mobile-server-menu-server\.pinned\.active\s*\{([^}]*)\}/);
+    expect(pinnedActiveCardRule).not.toBeNull();
+    expect(pinnedActiveCardRule![1]).toMatch(/border-color:\s*rgba\(56,\s*189,\s*248/);
+    expect(pinnedActiveCardRule![1]).toMatch(/inset 3px 0 0 rgba\(251,\s*191,\s*36/);
+    expect(pinnedActiveCardRule![1]).not.toMatch(/134,\s*239,\s*172|16,\s*185,\s*129/);
 
     const badgeRule = globalGlassSection.match(/\.layout\s+\.mobile-server-menu-badges\s*\{([^}]*)\}/);
     expect(badgeRule).not.toBeNull();
@@ -3151,7 +3164,9 @@ describe('styles.css regression contracts', () => {
 
     // Pro Obsidian-Gold harmony
     expect(globalGlassSection).toMatch(/html\.pro-unlocked\s+\.layout\s+[\s\S]*?\.mobile-server-menu\b[\s\S]*?border-color:\s*var\(--pro-gold-border\)/);
-    expect(globalGlassSection).toMatch(/html\.pro-unlocked\s+\.layout\s+[\s\S]*?\.mobile-server-menu-server\.active:not\(\.pinned\)[\s\S]*?border-color:\s*var\(--pro-gold-border-strong\)/);
+    expect(globalGlassSection).toMatch(/html\.pro-unlocked\s+\.layout\s+[\s\S]*?\.mobile-server-menu-server\.active(?!:not\()[\s\S]*?border-color:\s*var\(--pro-gold-border-strong\)/);
+    expect(globalGlassSection).toMatch(/html\.pro-unlocked\s+\.layout\s+\.mobile-server-menu-server\.active\s*\{[^}]*background:/);
+    expect(globalGlassSection).toMatch(/html\.pro-unlocked\s+\.layout\s+\.mobile-server-menu-server\.pinned\.active\s*\{[^}]*inset 3px 0 0 rgba\(251,\s*191,\s*36[^}]*var\(--pro-gold-ring\)/);
   });
 
   it('gates login brand Pro crown and Obsidian-Gold logo overrides strictly behind html.pro-unlocked', () => {

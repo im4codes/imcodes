@@ -36077,12 +36077,12 @@ html .layout .mobile-server-actions .view-toggle.mobile-cloud-docs-marquee-btn[a
 }
 
 .layout .mobile-server-menu-server.pinned {
-  color: #d1fae5;
-  background: linear-gradient(145deg, rgba(22, 54, 46, 0.92), rgba(18, 28, 33, 0.95));
-  border-color: rgba(74, 222, 128, 0.44);
+  color: #f1f5f9;
+  background: linear-gradient(155deg, rgba(44, 48, 56, 0.92), rgba(24, 28, 36, 0.96));
+  border-color: rgba(148, 163, 184, 0.26);
   box-shadow:
-    inset 0 1px 0 rgba(167, 243, 208, 0.24),
-    inset 0 0 12px rgba(34, 197, 94, 0.12);
+    inset 3px 0 0 rgba(251, 191, 36, 0.82),
+    inset 0 1px 0 rgba(255, 255, 255, 0.12);
 }
 
 .layout .mobile-server-menu-server.pinned::after {
@@ -36091,20 +36091,23 @@ html .layout .mobile-server-actions .view-toggle.mobile-cloud-docs-marquee-btn[a
 
 .layout .mobile-server-menu-server.active {
   color: #ffffff;
-  background: linear-gradient(155deg, rgba(66, 76, 94, 0.96), rgba(38, 46, 59, 0.98));
-  border-color: rgba(255, 255, 255, 0.48);
+  background: linear-gradient(155deg, rgba(14, 116, 144, 0.42), rgba(15, 23, 42, 0.96));
+  border-color: rgba(56, 189, 248, 0.80);
   box-shadow:
-    inset 0 1px 0 rgba(255, 255, 255, 0.30),
-    0 4px 12px rgba(0, 0, 0, 0.24);
+    inset 0 1px 0 rgba(186, 230, 253, 0.34),
+    inset 0 0 12px rgba(56, 189, 248, 0.16),
+    0 4px 12px rgba(14, 165, 233, 0.22);
 }
 
 .layout .mobile-server-menu-server.pinned.active {
   color: #ffffff;
-  background: linear-gradient(155deg, rgba(28, 74, 58, 0.96), rgba(22, 40, 42, 0.98));
-  border-color: rgba(134, 239, 172, 0.68);
+  background: linear-gradient(155deg, rgba(14, 116, 144, 0.44), rgba(15, 23, 42, 0.96));
+  border-color: rgba(56, 189, 248, 0.84);
   box-shadow:
-    inset 0 1px 0 rgba(220, 252, 231, 0.34),
-    0 4px 12px rgba(16, 185, 129, 0.18);
+    inset 3px 0 0 rgba(251, 191, 36, 0.90),
+    inset 0 1px 0 rgba(186, 230, 253, 0.34),
+    inset 0 0 12px rgba(56, 189, 248, 0.16),
+    0 4px 12px rgba(14, 165, 233, 0.22);
 }
 
 .layout .mobile-server-menu-badges {
@@ -37757,11 +37760,22 @@ html.pro-unlocked .layout .server-icon-active,
 html.pro-unlocked .layout .server-icon-active:hover,
 html.pro-unlocked .layout .tab.active,
 html.pro-unlocked .layout .session-tree-node--active,
-html.pro-unlocked .layout .mobile-server-menu-server.active:not(.pinned),
+html.pro-unlocked .layout .mobile-server-menu-server.active,
 html.pro-unlocked .layout .mobile-server-menu-tab-servers.active,
 html.pro-unlocked .layout .mobile-server-menu-tab-remote.active {
   border-color: var(--pro-gold-border-strong);
   box-shadow: inset 0 1px 0 rgba(254, 243, 199, 0.14), 0 0 0 1px var(--pro-gold-ring);
+}
+
+html.pro-unlocked .layout .mobile-server-menu-server.active {
+  background: linear-gradient(155deg, rgba(68, 54, 28, 0.94), rgba(24, 22, 20, 0.98));
+}
+
+html.pro-unlocked .layout .mobile-server-menu-server.pinned.active {
+  box-shadow:
+    inset 3px 0 0 rgba(251, 191, 36, 0.92),
+    inset 0 1px 0 rgba(254, 243, 199, 0.16),
+    0 0 0 1px var(--pro-gold-ring);
 }
 
 html.pro-unlocked .layout .server-item.active {
