@@ -1757,7 +1757,7 @@
     "auto": "语音：自动识别"
   },
   "login": {
-    "subtitle": "远程控制你的 AI 编程 Agent",
+    "subtitle": "AI 全栈工作台 · 你的专属 AI 战队",
     "passkey_signin": "使用 Passkey 登录",
     "passkey_create": "使用 Passkey 创建账号",
     "passkey_register_hint": "输入你的名称，然后注册设备 Passkey（面容 ID、Touch ID、Windows Hello…）",
@@ -1990,7 +1990,7 @@
     "discussions": {
       "title": "讨论",
       "live_progress": "实时进度",
-      "slogan": "IM.codes - the IM for agents",
+      "slogan": "IM.codes — AI 全栈工作台 · 你的专属 AI 战队",
       "hide": "隐藏",
       "show": "显示",
       "untitled": "讨论",

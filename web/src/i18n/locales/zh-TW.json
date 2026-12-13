@@ -1757,7 +1757,7 @@
     "auto": "語音：自動辨識"
   },
   "login": {
-    "subtitle": "遠端控制你的 AI 程式設計 Agent",
+    "subtitle": "AI 全端工作台 · 你的專屬 AI 戰隊",
     "passkey_signin": "使用 Passkey 登入",
     "passkey_create": "使用 Passkey 建立帳號",
     "passkey_register_hint": "輸入你的名稱，然後註冊裝置 Passkey（Face ID、Touch ID、Windows Hello…）",
@@ -1990,7 +1990,7 @@
     "discussions": {
       "title": "討論",
       "live_progress": "即時進度",
-      "slogan": "IM.codes - the IM for agents",
+      "slogan": "IM.codes — AI 全端工作台 · 你的專屬 AI 戰隊",
       "hide": "隱藏",
       "show": "顯示",
       "untitled": "討論",

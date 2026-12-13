@@ -1757,7 +1757,7 @@
     "auto": "音声：自動検出"
   },
   "login": {
-    "subtitle": "AIコーディングエージェントをリモートコントロール",
+    "subtitle": "AI フルスタック・ワークベンチ · あなた専属の AI 部隊",
     "passkey_signin": "パスキーでサインイン",
     "passkey_create": "パスキーでアカウント作成",
     "passkey_register_hint": "名前を入力し、デバイスのパスキー（Face ID・Touch ID・Windows Hello…）を登録してください",
@@ -1990,7 +1990,7 @@
     "discussions": {
       "title": "ディスカッション",
       "live_progress": "進行状況",
-      "slogan": "IM.codes - the IM for agents",
+      "slogan": "IM.codes — AI フルスタック・ワークベンチ · あなた専属の AI 部隊",
       "hide": "隠す",
       "show": "表示",
       "untitled": "ディスカッション",

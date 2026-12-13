@@ -3179,6 +3179,15 @@ describe('styles.css regression contracts', () => {
     expect(defaultLogoRule).not.toContain('245, 196, 81');
   });
 
+  it('styles .login-subtitle as a dark rounded wrapping pill badge used by LoginPage and NativeAuthBridge', () => {
+    const subtitleRule = cssWithoutComments.match(/\.login-subtitle\s*\{([^}]*)\}/)?.[1] ?? '';
+    expect(subtitleRule).toContain('border-radius: 9999px');
+    expect(subtitleRule).toContain('max-width: 100%');
+    expect(subtitleRule).toContain('overflow-wrap: break-word');
+    const nativeAuthBridge = readFileSync(resolve(__dirname, '../src/pages/NativeAuthBridge.tsx'), 'utf8');
+    expect(nativeAuthBridge).toContain('class="login-subtitle"');
+  });
+
   it('gives Android mobile footer status full bottom safe-area clearance without iOS 18px subtraction or 15px inline cap', () => {
     // Base / iOS rules remain unchanged
     expect(cssWithoutComments).toMatch(/\.subcard-mobile-footer-status\s*\{[^}]*padding:\s*1px 8px max\(0px,\s*calc\(max\(var\(--sab,\s*0px\),\s*env\(safe-area-inset-bottom,\s*0px\)\)\s*-\s*18px\)\);/);

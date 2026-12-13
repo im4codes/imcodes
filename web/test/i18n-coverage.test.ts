@@ -1414,6 +1414,18 @@ describe('generic i18n coverage guard', () => {
     expect(titles.ru).toBe('IM.codes — Full-Stack AI-платформа · Твой AI-отряд');
   });
 
+  it('keeps login.subtitle and p2p.discussions.slogan aligned with app.document_title across all 7 locales with no legacy IM-for-agents copy', () => {
+    for (const locale of SUPPORTED_LOCALES) {
+      const raw = readFileSync(join(WEB_ROOT, 'src/i18n/locales', `${locale}.json`), 'utf8');
+      expect(raw.toLowerCase(), `${locale} legacy IM for agents`).not.toContain('im for agents');
+      const messages = JSON.parse(raw) as Record<string, any>;
+      const title = String(readPath(messages, 'app.document_title'));
+      const expectedSubtitle = title.replace(/^IM\.codes — /u, '');
+      expect(readPath(messages, 'login.subtitle'), `${locale}:login.subtitle`).toBe(expectedSubtitle);
+      expect(readPath(messages, 'p2p.discussions.slogan'), `${locale}:p2p.discussions.slogan`).toBe(title);
+    }
+  });
+
   it('keeps all r2_relay and upload menu keys present with full parity and no raw R2 branding in upload/download labels across all 7 locales', () => {
     const keys = [
       'upload.take_photo',

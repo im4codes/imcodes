@@ -278,6 +278,7 @@ const EN_MESSAGES = {
   'launchAgent.prompt.later': 'Later',
   'launchAgent.prompt.rebindNow': 'Rebind Now',
 
+  'welcome.brandSubtitle': 'AI Force Workbench · Your Dedicated AI Squad',
   'welcome.subtitle': 'Select or add an IM.codes server',
   'welcome.defaultBadge': 'Default',
   'welcome.detectedBadge': 'Detected locally',
@@ -466,6 +467,7 @@ export const PC_APP_MESSAGES: Record<PcAppLocale, PcAppMessageTable> = {
     'launchAgent.prompt.later': '稍后',
     'launchAgent.prompt.rebindNow': '立即重新绑定',
 
+    'welcome.brandSubtitle': 'AI 全栈工作台 · 你的专属 AI 战队',
     'welcome.subtitle': '选择或添加 IM.codes 服务器',
     'welcome.defaultBadge': '官方默认',
     'welcome.detectedBadge': '本机已绑定',
@@ -648,6 +650,7 @@ export const PC_APP_MESSAGES: Record<PcAppLocale, PcAppMessageTable> = {
     'launchAgent.prompt.later': '稍後',
     'launchAgent.prompt.rebindNow': '立即重新綁定',
 
+    'welcome.brandSubtitle': 'AI 全端工作台 · 你的專屬 AI 戰隊',
     'welcome.subtitle': '選擇或新增 IM.codes 伺服器',
     'welcome.defaultBadge': '官方預設',
     'welcome.detectedBadge': '本機已綁定',
@@ -834,6 +837,7 @@ export const PC_APP_MESSAGES: Record<PcAppLocale, PcAppMessageTable> = {
     'launchAgent.prompt.later': 'Más tarde',
     'launchAgent.prompt.rebindNow': 'Volver a vincular ahora',
 
+    'welcome.brandSubtitle': 'Estación Full-Stack de IA · Tu Escuadrón de IA',
     'welcome.subtitle': 'Selecciona o agrega un servidor IM.codes',
     'welcome.defaultBadge': 'Predeterminado',
     'welcome.detectedBadge': 'Detectado localmente',
@@ -1020,6 +1024,7 @@ export const PC_APP_MESSAGES: Record<PcAppLocale, PcAppMessageTable> = {
     'launchAgent.prompt.later': 'Позже',
     'launchAgent.prompt.rebindNow': 'Перепривязать сейчас',
 
+    'welcome.brandSubtitle': 'Full-Stack AI-платформа · Твой AI-отряд',
     'welcome.subtitle': 'Выберите или добавьте сервер IM.codes',
     'welcome.defaultBadge': 'По умолчанию',
     'welcome.detectedBadge': 'Обнаружен локально',
@@ -1206,6 +1211,7 @@ export const PC_APP_MESSAGES: Record<PcAppLocale, PcAppMessageTable> = {
     'launchAgent.prompt.later': '後で',
     'launchAgent.prompt.rebindNow': '今すぐ再バインド',
 
+    'welcome.brandSubtitle': 'AI フルスタック・ワークベンチ · あなた専属の AI 部隊',
     'welcome.subtitle': 'IM.codes サーバーを選択または追加',
     'welcome.defaultBadge': 'デフォルト',
     'welcome.detectedBadge': 'ローカルで検出',
@@ -1392,6 +1398,7 @@ export const PC_APP_MESSAGES: Record<PcAppLocale, PcAppMessageTable> = {
     'launchAgent.prompt.later': '나중에',
     'launchAgent.prompt.rebindNow': '지금 다시 바인딩',
 
+    'welcome.brandSubtitle': 'AI 풀스택 워크벤치 · 나만의 AI 전대',
     'welcome.subtitle': 'IM.codes 서버를 선택하거나 추가하세요',
     'welcome.defaultBadge': '기본값',
     'welcome.detectedBadge': '로컬에서 감지됨',

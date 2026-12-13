@@ -166,6 +166,7 @@ export function buildWelcomeDataUrl(optsOrSavedCount: number | WelcomeDataUrlOpt
   const locale = normalizePcAppLocale(opts.locale ?? Intl.DateTimeFormat().resolvedOptions().locale);
   const items = buildWelcomeServerItems(opts);
 
+  const brandSubtitle = tPcApp(locale, 'welcome.brandSubtitle');
   const subtitle = tPcApp(locale, 'welcome.subtitle');
   const defaultBadge = tPcApp(locale, 'welcome.defaultBadge');
   const detectedBadge = tPcApp(locale, 'welcome.detectedBadge');
@@ -244,7 +245,7 @@ export function buildWelcomeDataUrl(optsOrSavedCount: number | WelcomeDataUrlOpt
     }
     .server-setup-header { text-align: center; margin-bottom: 20px; }
     .server-setup-header h1 {
-      margin: 0 0 6px;
+      margin: 0 0 8px;
       font-size: 22px;
       font-weight: 700;
       letter-spacing: 0.04em;
@@ -252,6 +253,28 @@ export function buildWelcomeDataUrl(optsOrSavedCount: number | WelcomeDataUrlOpt
       -webkit-background-clip: text;
       background-clip: text;
       color: transparent;
+    }
+    .server-setup-brand-subtitle {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      max-width: 100%;
+      margin: 0 auto 10px;
+      padding: 6px 14px;
+      border-radius: 9999px;
+      background: rgba(26, 29, 36, 0.92);
+      border: 1px solid rgba(255, 255, 255, 0.08);
+      box-shadow:
+        inset 0 1px 0 rgba(255, 255, 255, 0.05),
+        0 2px 10px rgba(0, 0, 0, 0.35);
+      color: #a1a1aa;
+      font-size: 12.5px;
+      font-weight: 500;
+      line-height: 1.4;
+      letter-spacing: 0.01em;
+      text-align: center;
+      white-space: normal;
+      overflow-wrap: break-word;
     }
     .server-setup-subtitle { margin: 0; font-size: 13px; color: #94a3b8; }
     .server-setup-banner {
@@ -393,6 +416,7 @@ export function buildWelcomeDataUrl(optsOrSavedCount: number | WelcomeDataUrlOpt
   <main class="login-card server-setup-card">
     <div class="server-setup-header">
       <h1>IM.codes</h1>
+      <p class="server-setup-brand-subtitle">${escapeHtml(brandSubtitle)}</p>
       <p class="server-setup-subtitle">${escapeHtml(subtitle)}</p>
     </div>
     ${errorBanner}

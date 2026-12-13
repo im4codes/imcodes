@@ -1757,7 +1757,7 @@
     "auto": "Voz: Detección auto"
   },
   "login": {
-    "subtitle": "Controla remotamente tus agentes de codificación IA",
+    "subtitle": "Estación Full-Stack de IA · Tu Escuadrón de IA",
     "passkey_signin": "Iniciar sesión con Passkey",
     "passkey_create": "Crear cuenta con Passkey",
     "passkey_register_hint": "Ingresa tu nombre y registra la passkey de tu dispositivo (Face ID, Touch ID, Windows Hello…)",
@@ -1990,7 +1990,7 @@
     "discussions": {
       "title": "Discusiones",
       "live_progress": "Progreso en vivo",
-      "slogan": "IM.codes - the IM for agents",
+      "slogan": "IM.codes — Estación Full-Stack de IA · Tu Escuadrón de IA",
       "hide": "Ocultar",
       "show": "Mostrar",
       "untitled": "Discusión",

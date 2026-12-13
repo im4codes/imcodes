@@ -232,10 +232,12 @@ export function NativeAuthBridge({ callbackUrl }: Props) {
   return (
     <div class="login-page">
       <div class="login-card">
-        <h1>IM.codes</h1>
-        <p style={{ color: '#94a3b8', marginBottom: 24, textAlign: 'center' }}>
-          {t('login.subtitle')}
-        </p>
+        <div class="login-brand">
+          <h1>IM.codes</h1>
+          <p class="login-subtitle">
+            {t('login.subtitle')}
+          </p>
+        </div>
 
         {status && (
           <div style={{ color: '#60a5fa', marginBottom: 12, textAlign: 'center', fontSize: 12, fontFamily: 'monospace' }}>

@@ -1757,7 +1757,7 @@
     "auto": "음성: 자동 감지"
   },
   "login": {
-    "subtitle": "AI 코딩 에이전트를 원격 제어",
+    "subtitle": "AI 풀스택 워크벤치 · 나만의 AI 전대",
     "passkey_signin": "패스키로 로그인",
     "passkey_create": "패스키로 계정 만들기",
     "passkey_register_hint": "이름을 입력하고 기기 패스키(Face ID, Touch ID, Windows Hello…)를 등록하세요",
@@ -1990,7 +1990,7 @@
     "discussions": {
       "title": "토론",
       "live_progress": "실시간 진행",
-      "slogan": "IM.codes - the IM for agents",
+      "slogan": "IM.codes — AI 풀스택 워크벤치 · 나만의 AI 전대",
       "hide": "숨기기",
       "show": "표시",
       "untitled": "토론",

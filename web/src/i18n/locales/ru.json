@@ -1757,7 +1757,7 @@
     "auto": "Голос: Авто"
   },
   "login": {
-    "subtitle": "Удалённое управление AI-агентами программирования",
+    "subtitle": "Full-Stack AI-платформа · Твой AI-отряд",
     "passkey_signin": "Войти с Passkey",
     "passkey_create": "Создать аккаунт с Passkey",
     "passkey_register_hint": "Введите имя и зарегистрируйте ключ устройства (Face ID, Touch ID, Windows Hello…)",
@@ -1990,7 +1990,7 @@
     "discussions": {
       "title": "Обсуждения",
       "live_progress": "Живой прогресс",
-      "slogan": "IM.codes - the IM for agents",
+      "slogan": "IM.codes — Full-Stack AI-платформа · Твой AI-отряд",
       "hide": "Скрыть",
       "show": "Показать",
       "untitled": "Обсуждение",

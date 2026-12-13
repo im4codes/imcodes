@@ -117,6 +117,10 @@ describe('PC App i18n normalization, completeness, persistence, and UI localizat
         buildWelcomeDataUrl({ locale }).replace('data:text/html;charset=utf-8,', ''),
       );
       expect(welcomeHtml).toContain(`<html lang="${locale}">`);
+      expect(welcomeHtml).toContain('class="server-setup-brand-subtitle"');
+      expect(welcomeHtml).toContain(tPcApp(locale, 'welcome.brandSubtitle'));
+      expect(welcomeHtml).toContain('border-radius: 9999px');
+      expect(welcomeHtml).toContain('overflow-wrap: break-word');
       expect(welcomeHtml).toContain(tPcApp(locale, 'welcome.subtitle'));
       expect(welcomeHtml).toContain(tPcApp(locale, 'welcome.connect'));
 
