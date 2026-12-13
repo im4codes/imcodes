@@ -1946,7 +1946,8 @@ function buildViewItems(events: TimelineEvent[], showToolCalls: boolean, nonDeve
       }
     } else {
       flushPending();
-      if (showToolCalls || event.type === 'user.message') flushTools();
+      const isAskQuestionEvent = event.type === 'ask.question' || isAskQuestionToolCallEvent(event);
+      if (showToolCalls || event.type === 'user.message' || isAskQuestionEvent) flushTools();
       // Flushing above is the grouping contract and still runs; only the
       // unrenderable item itself is withheld.
       if (isNeverRenderedTimelineEventType(event.type)) continue;

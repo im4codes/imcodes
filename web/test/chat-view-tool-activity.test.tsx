@@ -243,6 +243,87 @@ describe('ChatView compact tool activity', () => {
     expect(container.querySelector('.chat-tool-activity-collapse-footer')).toBeNull();
   });
 
+  it('flushes compact tool activity chronologically before ask.question cards in Simple view', () => {
+    const readCall = makeEvent('pre-ask-read-call', 'tool.call', {
+      tool: 'Read',
+      toolCallId: 'call-read-1',
+      input: { file_path: 'src/app.ts' },
+    }, 1);
+    const readResult = makeEvent('pre-ask-read-result', 'tool.result', {
+      toolCallId: 'call-read-1',
+      output: 'ok',
+    }, 2);
+    const bashCall = makeEvent('pre-ask-bash-call', 'tool.call', {
+      tool: 'Bash',
+      toolCallId: 'call-bash-1',
+      input: { command: 'tail -n 12 app.log' },
+    }, 3);
+    const bashResult = makeEvent('pre-ask-bash-result', 'tool.result', {
+      toolCallId: 'call-bash-1',
+      output: 'done',
+    }, 4);
+    const askToolCall = makeEvent('ask-tool-call', 'tool.call', {
+      tool: 'ask_question',
+      toolUseId: 'tu-ask-1',
+      input: { questions: [{ header: 'Confirm', question: 'Proceed with fix?', options: [{ label: 'Yes' }, { label: 'No' }] }] },
+    }, 5);
+    const askCanonical = makeEvent('ask-canonical', 'ask.question', {
+      toolUseId: 'tu-ask-1',
+      questions: [{ header: 'Confirm', question: 'Proceed with fix?', options: [{ label: 'Yes' }, { label: 'No' }] }],
+    }, 6);
+    const userAnswer = makeEvent('ask-user-answer', 'user.message', {
+      text: 'Yes',
+    }, 7);
+
+    const { container } = render(
+      <ChatView
+        events={[readCall, readResult, bashCall, bashResult, askToolCall, askCanonical, userAnswer]}
+        loading={false}
+      />,
+    );
+
+    const activity = container.querySelector('.chat-tool-activity');
+    const askCard = container.querySelector('.ask-question-timeline-card');
+    const userBubble = container.querySelector('.chat-user');
+
+    expect(activity).not.toBeNull();
+    expect(askCard).not.toBeNull();
+    expect(userBubble).not.toBeNull();
+    expect(activity!.compareDocumentPosition(askCard!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(askCard!.compareDocumentPosition(userBubble!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  });
+
+  it('flushes compact tool activity before fallback ask_question tool.call without canonical ask.question in Simple view', () => {
+    const readCall = makeEvent('fallback-pre-read-call', 'tool.call', {
+      tool: 'Read',
+      toolCallId: 'call-read-fallback',
+      input: { file_path: 'src/index.ts' },
+    }, 1);
+    const readResult = makeEvent('fallback-pre-read-result', 'tool.result', {
+      toolCallId: 'call-read-fallback',
+      output: 'ok',
+    }, 2);
+    const askToolCallOnly = makeEvent('fallback-ask-tool-call', 'tool.call', {
+      tool: 'ask_question',
+      toolUseId: 'tu-ask-fallback',
+      input: { questions: [{ header: 'Target', question: 'Which environment?', options: [{ label: 'Staging' }, { label: 'Prod' }] }] },
+    }, 3);
+
+    const { container } = render(
+      <ChatView
+        events={[readCall, readResult, askToolCallOnly]}
+        loading={false}
+      />,
+    );
+
+    const activity = container.querySelector('.chat-tool-activity');
+    const askCard = container.querySelector('.ask-question-timeline-card');
+
+    expect(activity).not.toBeNull();
+    expect(askCard).not.toBeNull();
+    expect(activity!.compareDocumentPosition(askCard!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  });
+
   it('keeps failed tools visible in the compact rail', () => {
     const call = makeEvent('failed-call', 'tool.call', {
       tool: 'Write',
