@@ -114,8 +114,10 @@ import { DelegationReplyInstructionCardView, DelegationSenderCardView } from './
 import { AskQuestionClearButton, AskQuestionOption, AskQuestionPagerControls, buildAskQuestionAnswer, localizeAskQuestionItem, useAskQuestionFormState, useHorizontalPager, type AskQuestionItem } from './AskQuestionDialog.js';
 import {
   extractAskQuestionsFromToolCallPayload,
+  extractToolResultIdentity,
   getAskQuestionSignature,
   isAskQuestionToolCallPayload,
+  isFailedToolResultPayload,
   normalizeAskQuestionsPayload,
   resolveAskQuestionEventToolUseId,
 } from '@shared/ask-question-normalize.js';
@@ -4662,6 +4664,16 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
       : undefined),
     [windowEvents, submittedAskAnswers, closedQuestions, sessionId],
   );
+  const failedFallbackToolIds = useMemo(() => {
+    const set = new Set<string>();
+    for (const ev of windowEvents) {
+      if (ev.type === 'tool.result' && isFailedToolResultPayload(ev.payload)) {
+        const tid = extractToolResultIdentity(ev.payload);
+        if (tid) set.add(tid);
+      }
+    }
+    return set;
+  }, [windowEvents]);
   const assistantBlockTextById = useMemo(() => {
     const map = new Map<string, string>();
     for (const item of viewItems) {
@@ -7619,11 +7631,11 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
                   />
                 );
               }
-              return <ChatEvent key={item.key} event={item.event!} visible={visible} sessionName={sessionId ?? undefined} sessions={sessions} taskPairMergedEvents={item.taskPairMergedEvents} onPathClick={pathClickHandler} onCloudDocClick={cloudDocClickHandler} onRemoteDesktopClick={remoteDesktopClickHandler} onRemoteDesktopQuote={remoteDesktopQuoteHandler} onUrlClick={urlClickHandler} onFileChangeOpen={fileChangeOpenHandler} onDownload={downloadHandler} onHtmlPreview={htmlPreviewHandler} onImagePreview={imagePreviewHandler} onOpenLocalWebPreview={onOpenLocalWebPreview} serverId={serverId} onResendFailed={onResendFailed} isPendingAskQuestion={(isDockedPendingAsk && activeAskQuestionEventId === item.event!.eventId) || (!preview && isInteractiveNonBlockingAskEvent(item.event!) && !askAnswerMap.has(item.event!.eventId))} answeredText={askAnswerMap.get(item.event!.eventId)} onAskAnswer={handleTimelineAskAnswer} />;
+              return <ChatEvent key={item.key} event={item.event!} visible={visible} sessionName={sessionId ?? undefined} sessions={sessions} taskPairMergedEvents={item.taskPairMergedEvents} onPathClick={pathClickHandler} onCloudDocClick={cloudDocClickHandler} onRemoteDesktopClick={remoteDesktopClickHandler} onRemoteDesktopQuote={remoteDesktopQuoteHandler} onUrlClick={urlClickHandler} onFileChangeOpen={fileChangeOpenHandler} onDownload={downloadHandler} onHtmlPreview={htmlPreviewHandler} onImagePreview={imagePreviewHandler} onOpenLocalWebPreview={onOpenLocalWebPreview} serverId={serverId} onResendFailed={onResendFailed} isPendingAskQuestion={(isDockedPendingAsk && activeAskQuestionEventId === item.event!.eventId) || (!preview && isInteractiveNonBlockingAskEvent(item.event!) && !(item.event!.type === 'tool.call' && failedFallbackToolIds.has(resolveAskQuestionEventToolUseId(item.event!))) && !askAnswerMap.has(item.event!.eventId))} answeredText={askAnswerMap.get(item.event!.eventId)} onAskAnswer={handleTimelineAskAnswer} />;
             }
             return (
               <div key={item.key} class="chat-linked-event-group">
-                <ChatEvent event={item.event!} visible={visible} sessionName={sessionId ?? undefined} sessions={sessions} onPathClick={pathClickHandler} onCloudDocClick={cloudDocClickHandler} onRemoteDesktopClick={remoteDesktopClickHandler} onRemoteDesktopQuote={remoteDesktopQuoteHandler} onUrlClick={urlClickHandler} onFileChangeOpen={fileChangeOpenHandler} onDownload={downloadHandler} onHtmlPreview={htmlPreviewHandler} onImagePreview={imagePreviewHandler} onOpenLocalWebPreview={onOpenLocalWebPreview} serverId={serverId} onResendFailed={onResendFailed} isPendingAskQuestion={(isDockedPendingAsk && activeAskQuestionEventId === item.event!.eventId) || (!preview && isInteractiveNonBlockingAskEvent(item.event!) && !askAnswerMap.has(item.event!.eventId))} answeredText={askAnswerMap.get(item.event!.eventId)} onAskAnswer={handleTimelineAskAnswer} />
+                <ChatEvent event={item.event!} visible={visible} sessionName={sessionId ?? undefined} sessions={sessions} onPathClick={pathClickHandler} onCloudDocClick={cloudDocClickHandler} onRemoteDesktopClick={remoteDesktopClickHandler} onRemoteDesktopQuote={remoteDesktopQuoteHandler} onUrlClick={urlClickHandler} onFileChangeOpen={fileChangeOpenHandler} onDownload={downloadHandler} onHtmlPreview={htmlPreviewHandler} onImagePreview={imagePreviewHandler} onOpenLocalWebPreview={onOpenLocalWebPreview} serverId={serverId} onResendFailed={onResendFailed} isPendingAskQuestion={(isDockedPendingAsk && activeAskQuestionEventId === item.event!.eventId) || (!preview && isInteractiveNonBlockingAskEvent(item.event!) && !(item.event!.type === 'tool.call' && failedFallbackToolIds.has(resolveAskQuestionEventToolUseId(item.event!))) && !askAnswerMap.has(item.event!.eventId))} answeredText={askAnswerMap.get(item.event!.eventId)} onAskAnswer={handleTimelineAskAnswer} />
                 {linkedEvents.map((linkedEvent) => (
                   <ChatEvent
                     key={linkedEvent.eventId}
@@ -7643,7 +7655,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
                     onOpenLocalWebPreview={onOpenLocalWebPreview}
                     serverId={serverId}
                     onResendFailed={onResendFailed}
-                    isPendingAskQuestion={(isDockedPendingAsk && activeAskQuestionEventId === linkedEvent.eventId) || (!preview && isInteractiveNonBlockingAskEvent(linkedEvent) && !askAnswerMap.has(linkedEvent.eventId))}
+                    isPendingAskQuestion={(isDockedPendingAsk && activeAskQuestionEventId === linkedEvent.eventId) || (!preview && isInteractiveNonBlockingAskEvent(linkedEvent) && !(linkedEvent.type === 'tool.call' && failedFallbackToolIds.has(resolveAskQuestionEventToolUseId(linkedEvent))) && !askAnswerMap.has(linkedEvent.eventId))}
                     answeredText={askAnswerMap.get(linkedEvent.eventId)}
                     onAskAnswer={handleTimelineAskAnswer}
                   />

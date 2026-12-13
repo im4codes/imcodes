@@ -916,7 +916,57 @@ describe('resolveAskQuestionAnswerMap', () => {
         },
       },
     };
-    const fallbackTimeline = [fallbackDirect, fallbackWrapper, failedFallback, trailingTextAfter5s, idleState];
+    const rawCallBeforeFailedResult = {
+      eventId: 'evt-raw-fb-call',
+      type: 'tool.call',
+      ts: t0 + 1_350,
+      payload: {
+        tool: 'Run mcp_imcodes-memory_ask_user',
+        toolCallId: 'call_raw_fb_err',
+        input: {
+          questions: [{ question: 'Raw call followed by failed tool.result?' }],
+        },
+      },
+    };
+    const separateFailedResult = {
+      eventId: 'evt-raw-fb-err',
+      type: 'tool.result',
+      ts: t0 + 1_360,
+      payload: {
+        toolCallId: 'call_raw_fb_err',
+        error: 'validation_failed',
+      },
+    };
+    const authoritativeAskSameErrId = {
+      eventId: 'evt-auth-ask-err',
+      type: 'ask.question',
+      ts: t0 + 1_400,
+      payload: {
+        toolUseId: 'call_auth_with_err',
+        nonBlocking: true,
+        questions: [{ question: 'Explicit ask.question stays authoritative?' }],
+      },
+    };
+    const separateFailedResultOnAuth = {
+      eventId: 'evt-auth-err',
+      type: 'tool.result',
+      ts: t0 + 1_410,
+      payload: {
+        toolCallId: 'call_auth_with_err',
+        error: 'ignored_when_ask_question_exists',
+      },
+    };
+    const fallbackTimeline = [
+      fallbackDirect,
+      fallbackWrapper,
+      failedFallback,
+      rawCallBeforeFailedResult,
+      separateFailedResult,
+      authoritativeAskSameErrId,
+      separateFailedResultOnAuth,
+      trailingTextAfter5s,
+      idleState,
+    ];
     expect(isInteractiveNonBlockingAskEvent(fallbackDirect)).toBe(true);
     expect(isInteractiveNonBlockingAskEvent(fallbackWrapper)).toBe(true);
     expect(isInteractiveNonBlockingAskEvent(failedFallback)).toBe(false);
@@ -927,6 +977,7 @@ describe('resolveAskQuestionAnswerMap', () => {
     }))).toEqual([
       { toolUseId: 'call_fb_direct', nonBlocking: true, q: 'Fallback direct?' },
       { toolUseId: 'call_fb_wrap', nonBlocking: true, q: 'Fallback wrapper?' },
+      { toolUseId: 'call_auth_with_err', nonBlocking: true, q: 'Explicit ask.question stays authoritative?' },
     ]);
     expect(resolveAskQuestionAnswerMap(fallbackTimeline).size).toBe(0);
 
@@ -938,7 +989,10 @@ describe('resolveAskQuestionAnswerMap', () => {
       payload: { text: 'Yes', askToolUseId: 'call_fb_direct' },
     };
     const afterAnswer = [...fallbackTimeline, explicitAnswer];
-    expect(findPendingAsyncQuestions(afterAnswer, { nowMs: t0 + 8_000 }).map((q) => q.toolUseId)).toEqual(['call_fb_wrap']);
+    expect(findPendingAsyncQuestions(afterAnswer, { nowMs: t0 + 8_000 }).map((q) => q.toolUseId)).toEqual([
+      'call_fb_wrap',
+      'call_auth_with_err',
+    ]);
     expect(resolveAskQuestionAnswerMap(afterAnswer).get('evt-fallback-direct')).toBe('Yes');
     expect(resolveAskQuestionAnswerMap(afterAnswer).has('evt-fallback-wrap')).toBe(false);
   });

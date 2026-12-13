@@ -198,7 +198,9 @@ import {
 import { isCodexAsyncQuestionId } from '../../shared/codex-user-input.js';
 import {
   extractAskQuestionsFromToolCallPayload,
+  extractToolResultIdentity,
   isAsyncFallbackMcpAskToolCallEvent,
+  isFailedToolResultPayload,
   normalizeAskQuestionsPayload,
   resolveAskQuestionEventToolUseId,
 } from '../../shared/ask-question-normalize.js';
@@ -783,23 +785,26 @@ const TIMELINE_HISTORY_TRANSIENT_REASONS = new Set<string>([
 const askAnswerLedger = new AskAnswerLedger();
 if (typeof (timelineEmitter as { on?: (cb: (e: { eventId?: string; type?: string; sessionId?: string; payload?: Record<string, unknown> }) => void) => unknown }).on === 'function') {
   timelineEmitter.on((event) => {
-    if (event.type === 'ask.question' && typeof event.sessionId === 'string') {
+    if (typeof event.sessionId !== 'string' || typeof event.type !== 'string') return;
+    if (event.type === 'ask.question') {
       const tid = typeof event.payload?.toolUseId === 'string' ? event.payload.toolUseId : undefined;
       if (tid && event.payload?.nonBlocking === true) {
         askAnswerLedger.recordAsyncQuestion(
-          event.sessionId, tid, normalizeAskQuestionsPayload(event.payload.questions).map(q => q.question).join('\n'),
+          event.sessionId,
+          tid,
+          normalizeAskQuestionsPayload(event.payload.questions).map(q => q.question).join('\n'),
+          'ask_question',
         );
       } else if (tid) askAnswerLedger.recordQuestion(event.sessionId, tid);
-    } else if (
-      typeof event.sessionId === 'string'
-      && typeof event.type === 'string'
-      && isAsyncFallbackMcpAskToolCallEvent({ type: event.type, payload: event.payload })
-    ) {
+    } else if (isAsyncFallbackMcpAskToolCallEvent({ type: event.type, payload: event.payload })) {
       const tid = resolveAskQuestionEventToolUseId({ eventId: event.eventId, type: event.type, payload: event.payload });
       if (tid) {
         const prompt = extractAskQuestionsFromToolCallPayload(event.payload).map(q => q.question).join('\n');
-        askAnswerLedger.recordAsyncQuestion(event.sessionId, tid, prompt);
+        askAnswerLedger.recordAsyncQuestion(event.sessionId, tid, prompt, 'tool_call');
       }
+    } else if (event.type === 'tool.result' && isFailedToolResultPayload(event.payload)) {
+      const tid = extractToolResultIdentity(event.payload);
+      if (tid) askAnswerLedger.markFailedToolResult(event.sessionId, tid);
     }
   });
 }
@@ -10211,14 +10216,18 @@ async function handleAskAnswer(cmd: Record<string, unknown>, serverLink: ServerL
       const isTransportSession = record?.runtimeType === 'transport'
         || (typeof record?.agentType === 'string' && isTransportAgent(record.agentType));
       let asyncPrompt = askAnswerLedger.getAsyncQuestion(sessionName, toolUseId);
+      if (asyncPrompt === undefined && askAnswerLedger.isFailedFallbackToolResult(sessionName, toolUseId)) {
+        fail(ASK_ANSWER_ACK_ERRORS.QUESTION_MISMATCH);
+        return;
+      }
       if (asyncPrompt === undefined && isTransportSession) {
         const recovered = await recoverPersistedAsyncQuestion(sessionName, toolUseId);
-        if (recovered === 'answered') {
+        if (recovered.status === 'answered' || recovered.status === 'failed') {
           fail(ASK_ANSWER_ACK_ERRORS.QUESTION_MISMATCH);
           return;
         }
-        if (recovered !== null) {
-          asyncPrompt = recovered;
+        if (recovered.status === 'ok') {
+          asyncPrompt = recovered.prompt;
         }
       }
       if (asyncPrompt === undefined) {
@@ -10267,16 +10276,26 @@ async function handleAskAnswer(cmd: Record<string, unknown>, serverLink: ServerL
   }
 }
 
+type RecoverPersistedAsyncQuestionResult =
+  | { status: 'ok'; prompt: string }
+  | { status: 'answered' }
+  | { status: 'failed' }
+  | { status: 'missing' };
+
 async function recoverPersistedAsyncQuestion(
   sessionName: string,
   toolUseId: string,
-): Promise<string | null | 'answered'> {
+): Promise<RecoverPersistedAsyncQuestionResult> {
   const cached = askAnswerLedger.getAsyncQuestion(sessionName, toolUseId);
-  if (cached !== undefined) return cached;
+  if (cached !== undefined) return { status: 'ok', prompt: cached };
   // A nonBlocking question (or fallback MCP ask_user tool.call) remains answerable
   // after the daemon reconnects/restarts. Bind to the exact persisted session and card,
-  // including previous answer echoes.
-  const history = await timelineStore.readByTypesPreferred(sessionName, ['ask.question', 'tool.call', 'user.message'], { limit: 5_000 });
+  // including previous answer echoes and failed tool.result rows.
+  const history = await timelineStore.readByTypesPreferred(
+    sessionName,
+    ['ask.question', 'tool.call', 'tool.result', 'user.message'],
+    { limit: 5_000 },
+  );
   const askQuestionEvent = history.find(event => event.type === 'ask.question'
     && event.payload?.nonBlocking === true && event.payload?.toolUseId === toolUseId);
   const fallbackToolCallEvent = askQuestionEvent
@@ -10284,16 +10303,31 @@ async function recoverPersistedAsyncQuestion(
     : history.find(event =>
         isAsyncFallbackMcpAskToolCallEvent(event)
         && resolveAskQuestionEventToolUseId(event) === toolUseId);
-  if (!askQuestionEvent && !fallbackToolCallEvent) return null;
+  if (!askQuestionEvent && !fallbackToolCallEvent) return { status: 'missing' };
+  if (
+    !askQuestionEvent
+    && (askAnswerLedger.isFailedFallbackToolResult(sessionName, toolUseId)
+      || history.some(event =>
+        event.type === 'tool.result'
+        && extractToolResultIdentity(event.payload) === toolUseId
+        && isFailedToolResultPayload(event.payload)))
+  ) {
+    return { status: 'failed' };
+  }
   if (history.some(event => event.type === 'user.message' && event.payload?.askToolUseId === toolUseId)) {
-    return 'answered';
+    return { status: 'answered' };
   }
   const questions = askQuestionEvent
     ? normalizeAskQuestionsPayload(askQuestionEvent.payload?.questions)
     : extractAskQuestionsFromToolCallPayload(fallbackToolCallEvent!.payload);
   const prompt = questions.map(q => q.question).join('\n');
-  askAnswerLedger.recordAsyncQuestion(sessionName, toolUseId, prompt);
-  return prompt;
+  askAnswerLedger.recordAsyncQuestion(
+    sessionName,
+    toolUseId,
+    prompt,
+    askQuestionEvent ? 'ask_question' : 'tool_call',
+  );
+  return { status: 'ok', prompt };
 }
 
 async function deliverAskAnswer(
@@ -10332,8 +10366,8 @@ async function deliverAskAnswer(
     if (prompt === undefined) {
       if (!toolUseId) return 'question_mismatch';
       const recovered = await recoverPersistedAsyncQuestion(sessionName, toolUseId);
-      if (recovered === null || recovered === 'answered') return 'question_mismatch';
-      prompt = recovered;
+      if (recovered.status !== 'ok') return 'question_mismatch';
+      prompt = recovered.prompt;
     }
     const providerText = `Answer to your earlier question(s):\n${prompt}\n\n${answer}`;
     const runtime = getTransportRuntime(sessionName);

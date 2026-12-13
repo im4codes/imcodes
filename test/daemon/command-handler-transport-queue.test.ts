@@ -121,6 +121,7 @@ const {
   loadPresetsMock,
   lookupAttachmentMock,
   buildSessionListMock,
+  timelineEmitterListeners,
 } = vi.hoisted(() => ({
   getSessionMock: vi.fn(),
   upsertSessionMock: vi.fn(),
@@ -181,6 +182,7 @@ const {
   loadPresetsMock: vi.fn().mockResolvedValue([]),
   lookupAttachmentMock: vi.fn(() => undefined),
   buildSessionListMock: vi.fn(async () => []),
+  timelineEmitterListeners: [] as Array<(event: any) => void>,
 }));
 
 vi.mock('../../src/store/session-store.js', () => ({
@@ -230,7 +232,10 @@ vi.mock('../../src/daemon/terminal-streamer.js', () => ({
 vi.mock('../../src/daemon/timeline-emitter.js', () => ({
   timelineEmitter: {
     emit: emitMock,
-    on: vi.fn(() => () => {}),
+    on: vi.fn((cb: (event: any) => void) => {
+      timelineEmitterListeners.push(cb);
+      return () => {};
+    }),
     off: vi.fn(),
     epoch: 0,
     replay: vi.fn(() => ({ events: [], truncated: false })),
@@ -1395,8 +1400,71 @@ describe('handleWebCommand transport queue behavior', () => {
 
       const fallbackOpenId = 'call_fallback_only_open';
       const fallbackFailedId = 'call_fallback_failed';
+      const fallbackRawFailedId = 'call_fallback_raw_failed_result';
       const fallbackClosedId = 'call_fallback_closed';
       const nonAskToolId = 'call_search_memory_only';
+      const literalAnsweredPromptId = 'call_literal_answered_prompt';
+      const authoritativeAskId = 'call_authoritative_ask_with_failed_result';
+
+      // Live timelineEmitter path: raw tool.call followed by separate failed tool.result revokes fallback registration,
+      // even when a newer blocking latestQuestionId exists, while explicit nonBlocking ask.question remains authoritative.
+      for (const listener of timelineEmitterListeners) {
+        listener({
+          type: 'tool.call',
+          sessionId: 'deck_transport_brain',
+          payload: {
+            tool: 'Run mcp_imcodes-memory_ask_user',
+            toolCallId: fallbackRawFailedId,
+            input: { questions: [{ question: 'Raw failed fallback?' }] },
+          },
+        });
+        listener({
+          type: 'tool.result',
+          sessionId: 'deck_transport_brain',
+          payload: { toolCallId: fallbackRawFailedId, error: 'validation_failed' },
+        });
+        listener({
+          type: 'ask.question',
+          sessionId: 'deck_transport_brain',
+          payload: {
+            nonBlocking: true,
+            toolUseId: authoritativeAskId,
+            questions: [{ question: 'Authoritative ask despite tool.result error?' }],
+          },
+        });
+        listener({
+          type: 'tool.result',
+          sessionId: 'deck_transport_brain',
+          payload: { toolCallId: authoritativeAskId, error: 'ignored_for_explicit_ask_question' },
+        });
+      }
+      handleWebCommand({
+        type: ASK_ANSWER_COMMAND,
+        sessionName: 'deck_transport_brain',
+        toolUseId: fallbackRawFailedId,
+        commandId: 'live-raw-failed-ans',
+        answer: 'Approve',
+      }, serverLink as any);
+      await flushAsync();
+      expect(ackCalls('live-raw-failed-ans')).toEqual([expect.objectContaining({ status: 'error', error: ASK_ANSWER_ACK_ERRORS.QUESTION_MISMATCH })]);
+      expect(send).not.toHaveBeenCalled();
+
+      handleWebCommand({
+        type: ASK_ANSWER_COMMAND,
+        sessionName: 'deck_transport_brain',
+        toolUseId: authoritativeAskId,
+        commandId: 'live-auth-ask-ans',
+        answer: 'Proceed',
+      }, serverLink as any);
+      await flushAsync();
+      expect(ackCalls('live-auth-ask-ans')).toEqual([expect.objectContaining({ status: 'accepted', delivery: ASK_ANSWER_DELIVERY.SENT })]);
+      expect(send).toHaveBeenCalledTimes(1);
+
+      // Simulate restart (clear in-memory ledger) and verify persisted history recovery across raw tool.call + separate failed tool.result,
+      // explicit authoritative ask.question, and literal prompt text === 'answered'.
+      resetAskAnswerLedgerForTests();
+      recordSurfacedAskQuestionForTests('deck_transport_brain', 'blocking_newer_card');
+
       const history = [
         {
           type: 'tool.call',
@@ -1423,6 +1491,38 @@ describe('handleWebCommand transport queue behavior', () => {
           type: 'tool.call',
           payload: {
             tool: 'Run mcp_imcodes-memory_ask_user',
+            toolCallId: fallbackRawFailedId,
+            input: { questions: [{ question: 'Raw failed fallback?' }] },
+          },
+        },
+        {
+          type: 'tool.result',
+          payload: { toolCallId: fallbackRawFailedId, error: 'validation_failed' },
+        },
+        {
+          type: 'ask.question',
+          payload: {
+            nonBlocking: true,
+            toolUseId: authoritativeAskId,
+            questions: [{ question: 'Authoritative ask despite tool.result error?' }],
+          },
+        },
+        {
+          type: 'tool.result',
+          payload: { toolCallId: authoritativeAskId, error: 'ignored_for_explicit_ask_question' },
+        },
+        {
+          type: 'ask.question',
+          payload: {
+            nonBlocking: true,
+            toolUseId: literalAnsweredPromptId,
+            questions: [{ question: 'answered' }],
+          },
+        },
+        {
+          type: 'tool.call',
+          payload: {
+            tool: 'Run mcp_imcodes-memory_ask_user',
             toolCallId: fallbackClosedId,
             input: { questions: [{ question: 'Already answered fallback?' }] },
           },
@@ -1443,9 +1543,12 @@ describe('handleWebCommand transport queue behavior', () => {
       try {
         for (const [toolUseId, commandId] of [
           [fallbackFailedId, 'fb-failed-ans'],
+          [fallbackRawFailedId, 'fb-raw-failed-ans'],
           [fallbackClosedId, 'fb-closed-ans'],
           [nonAskToolId, 'fb-nonask-ans'],
           [fallbackOpenId, 'fb-open-ans'],
+          [authoritativeAskId, 'fb-auth-ask-ans'],
+          [literalAnsweredPromptId, 'fb-literal-answered-ans'],
         ]) {
           handleWebCommand({
             type: ASK_ANSWER_COMMAND,
@@ -1457,17 +1560,31 @@ describe('handleWebCommand transport queue behavior', () => {
           await flushAsync();
         }
         expect(ackCalls('fb-failed-ans')).toEqual([expect.objectContaining({ status: 'error', error: ASK_ANSWER_ACK_ERRORS.QUESTION_MISMATCH })]);
+        expect(ackCalls('fb-raw-failed-ans')).toEqual([expect.objectContaining({ status: 'error', error: ASK_ANSWER_ACK_ERRORS.QUESTION_MISMATCH })]);
         expect(ackCalls('fb-closed-ans')).toEqual([expect.objectContaining({ status: 'error', error: ASK_ANSWER_ACK_ERRORS.QUESTION_MISMATCH })]);
         expect(ackCalls('fb-nonask-ans')).toEqual([expect.objectContaining({ status: 'error', error: ASK_ANSWER_ACK_ERRORS.QUESTION_MISMATCH })]);
         expect(ackCalls('fb-open-ans')).toEqual([expect.objectContaining({ status: 'accepted', delivery: ASK_ANSWER_DELIVERY.SENT })]);
-        expect(send).toHaveBeenCalledTimes(1);
-        expect(send.mock.calls[0]).toEqual(['Approve', 'fb-open-ans', undefined, undefined,
+        expect(ackCalls('fb-auth-ask-ans')).toEqual([expect.objectContaining({ status: 'accepted', delivery: ASK_ANSWER_DELIVERY.SENT })]);
+        expect(ackCalls('fb-literal-answered-ans')).toEqual([expect.objectContaining({ status: 'accepted', delivery: ASK_ANSWER_DELIVERY.SENT })]);
+        expect(send).toHaveBeenCalledTimes(4);
+        expect(send.mock.calls[1]).toEqual(['Approve', 'fb-open-ans', undefined, undefined,
           expect.objectContaining({
             deliveryMode: MEMORY_MCP_SEND_DELIVERY_MODES.APPEND,
             timelineCommitted: true,
             providerText: expect.stringContaining('Approve fallback tool.call?'),
           })]);
-        expect(userMessageEmits().map(call => call[2].askToolUseId)).toEqual([fallbackOpenId]);
+        expect(send.mock.calls[3]).toEqual(['Approve', 'fb-literal-answered-ans', undefined, undefined,
+          expect.objectContaining({
+            deliveryMode: MEMORY_MCP_SEND_DELIVERY_MODES.APPEND,
+            timelineCommitted: true,
+            providerText: expect.stringContaining('answered'),
+          })]);
+        expect(userMessageEmits().map(call => call[2].askToolUseId)).toEqual([
+          authoritativeAskId,
+          fallbackOpenId,
+          authoritativeAskId,
+          literalAnsweredPromptId,
+        ]);
       } finally {
         vi.mocked(timelineStore.readByTypesPreferred).mockImplementation(async () => []);
       }

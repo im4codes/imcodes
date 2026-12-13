@@ -51,7 +51,8 @@ export function computeAskAnswerFingerprint(input: {
 export class AskAnswerLedger {
   private readonly outcomes = new Map<string, TrackedCommandEntry>();
   private readonly answered = new Map<string, string>();
-  private readonly asyncQuestions = new Map<string, { prompt: string; answered?: boolean }>();
+  private readonly asyncQuestions = new Map<string, { prompt: string; answered?: boolean; source?: 'ask_question' | 'tool_call' }>();
+  private readonly failedFallbackToolResults = new Set<string>();
   private readonly latestQuestionBySession = new Map<string, string>();
 
   private static questionKey(sessionName: string, toolUseId: string): string {
@@ -159,10 +160,44 @@ export class AskAnswerLedger {
     evictOldest(this.latestQuestionBySession);
   }
 
-  recordAsyncQuestion(sessionName: string, toolUseId: string, prompt: string): void {
+  recordAsyncQuestion(
+    sessionName: string,
+    toolUseId: string,
+    prompt: string,
+    source: 'ask_question' | 'tool_call' = 'ask_question',
+  ): void {
     const key = AskAnswerLedger.questionKey(sessionName, toolUseId);
-    if (!this.asyncQuestions.has(key)) this.asyncQuestions.set(key, { prompt });
-    evictOldest(this.asyncQuestions);
+    if (source === 'tool_call' && this.failedFallbackToolResults.has(key)) return;
+    const existing = this.asyncQuestions.get(key);
+    if (!existing) {
+      this.asyncQuestions.set(key, { prompt, source });
+      evictOldest(this.asyncQuestions);
+      return;
+    }
+    if (source === 'ask_question') {
+      existing.prompt = prompt;
+      existing.source = 'ask_question';
+    }
+  }
+
+  markFailedToolResult(sessionName: string, toolUseId: string): void {
+    const key = AskAnswerLedger.questionKey(sessionName, toolUseId);
+    this.failedFallbackToolResults.add(key);
+    while (this.failedFallbackToolResults.size > MAX_TRACKED) {
+      const oldest = this.failedFallbackToolResults.values().next().value;
+      if (oldest === undefined) break;
+      this.failedFallbackToolResults.delete(oldest);
+    }
+    const existing = this.asyncQuestions.get(key);
+    if (existing && existing.source === 'tool_call') {
+      this.asyncQuestions.delete(key);
+    }
+  }
+
+  isFailedFallbackToolResult(sessionName: string, toolUseId: string): boolean {
+    const key = AskAnswerLedger.questionKey(sessionName, toolUseId);
+    if (!this.failedFallbackToolResults.has(key)) return false;
+    return this.asyncQuestions.get(key)?.source !== 'ask_question';
   }
 
   getAsyncQuestion(sessionName: string, toolUseId: string): string | undefined {
@@ -178,6 +213,7 @@ export class AskAnswerLedger {
     this.answered.clear();
     this.latestQuestionBySession.clear();
     this.asyncQuestions.clear();
+    this.failedFallbackToolResults.clear();
   }
 }
 

@@ -2062,4 +2062,48 @@ describe('ask.question timeline card option clickability & indicators', () => {
     expect(container.querySelector('[data-event-id="aq-mcp-nonblocking"]')?.getAttribute('data-ask-state')).toBe('answered');
     expect(container.querySelector('[data-event-id="tc-mcp-fallback-nonblocking"]')?.getAttribute('data-ask-state')).toBe('pending');
   });
+
+  it('does not render a fallback tool.call MCP ask_user card as pending when paired with a non-adjacent failed tool.result', () => {
+    const t0 = 1_700_000_300_000;
+    const events: TimelineEvent[] = [
+      {
+        eventId: 'tc-nonadj-fail',
+        type: 'tool.call',
+        ts: t0,
+        seq: 1,
+        epoch: 1,
+        sessionId: 'sess-agy',
+        payload: {
+          tool: 'Run mcp_imcodes-memory_ask_user',
+          toolCallId: 'call_nonadj_fail',
+          input: { questions: [{ question: 'Failed non-adjacent?' }] },
+        },
+      },
+      {
+        eventId: 'at-between',
+        type: 'assistant.text',
+        ts: t0 + 3_000,
+        seq: 2,
+        epoch: 1,
+        sessionId: 'sess-agy',
+        payload: { text: 'Tool failed, retrying.', streaming: false },
+      },
+      {
+        eventId: 'tr-nonadj-fail',
+        type: 'tool.result',
+        ts: t0 + 3_010,
+        seq: 3,
+        epoch: 1,
+        sessionId: 'sess-agy',
+        payload: { toolCallId: 'call_nonadj_fail', error: 'validation_failed' },
+      },
+    ];
+
+    const { container } = render(
+      <ChatView events={events} loading={false} onAskAnswer={vi.fn(() => true)} />,
+    );
+    const failedCard = container.querySelector('[data-event-id="tc-nonadj-fail"]');
+    expect(failedCard?.getAttribute('data-ask-state')).not.toBe('pending');
+    expect(failedCard?.querySelector('button.ask-btn-submit')).toBeNull();
+  });
 });

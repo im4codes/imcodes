@@ -577,6 +577,28 @@ export function isAsyncFallbackMcpAskToolCallEvent(event: {
     && isMcpAskUserToolCallPayload(event.payload);
 }
 
+export function extractToolResultIdentity(payload: Record<string, unknown> | undefined): string {
+  if (!payload || typeof payload !== 'object') return '';
+  for (const key of ['toolCallId', 'toolUseId', 'callId', 'id'] as const) {
+    const raw = payload[key];
+    if (typeof raw === 'string') {
+      const trimmed = raw.trim();
+      if (trimmed.length > 0) return trimmed;
+    } else if (typeof raw === 'number' && Number.isFinite(raw)) {
+      return String(raw);
+    }
+  }
+  return '';
+}
+
+export function isFailedToolResultPayload(payload: Record<string, unknown> | undefined): boolean {
+  if (!payload || typeof payload !== 'object') return false;
+  return Boolean(payload.error)
+    || payload.isError === true
+    || payload.is_error === true
+    || payload.status === 'error';
+}
+
 export function normalizeAskQuestionsPayload(raw: unknown): AskQuestionItem[] {
   if (!Array.isArray(raw)) return [];
   const normalized: AskQuestionItem[] = [];

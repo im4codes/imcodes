@@ -1,11 +1,14 @@
 import { isUserVisible } from './util/isUserVisible.js';
 import {
   extractAskQuestionsFromToolCallPayload,
+  extractToolResultIdentity,
   isAskQuestionToolCallPayload,
   isAsyncFallbackMcpAskToolCallEvent,
+  isFailedToolResultPayload,
   normalizeAskQuestionsPayload,
   resolveAskQuestionEventToolUseId,
 } from '@shared/ask-question-normalize.js';
+export { extractToolResultIdentity };
 import { isCodexAsyncQuestionId } from '@shared/codex-user-input.js';
 import { CHAT_MESSAGE_ORIGINS, classifyUserMessageOrigin } from '@shared/chat-message-origin.js';
 import { PUSH_TIMELINE_EVENT_MAX_AGE_MS, TIMELINE_SUPPRESS_PUSH_FIELD } from '@shared/push-notifications.js';
@@ -199,13 +202,22 @@ export function findPendingAsyncQuestions(
   let humanUsersAfter = 0;
   let sawCompletedTurnAfter = false;
   let sawHumanWithCompletedTurnAfter = false;
+  const failedToolIds = new Set<string>();
 
   for (let index = events.length - 1; index >= 0; index--) {
     const event = events[index];
     if (event.hidden) continue;
 
+    if (event.type === 'tool.result' && isFailedToolResultPayload(event.payload)) {
+      const failedId = extractToolResultIdentity(event.payload);
+      if (failedId) failedToolIds.add(failedId);
+    }
+
     if (isInteractiveNonBlockingAskEvent(event)) {
       const toolUseId = resolveAskQuestionEventToolUseId(event);
+      if (event.type === 'tool.call' && toolUseId && failedToolIds.has(toolUseId)) {
+        continue;
+      }
       if (toolUseId && !seen.has(toolUseId)) {
         seen.add(toolUseId);
         const questions = event.type === 'tool.call'
@@ -375,20 +387,6 @@ function isAskTimelineEvent(event: MinimalEvent): boolean {
     return extractAskQuestionsFromToolCallPayload(event.payload).length > 0;
   }
   return false;
-}
-
-export function extractToolResultIdentity(payload: Record<string, unknown> | undefined): string {
-  if (!payload || typeof payload !== 'object') return '';
-  for (const key of ['toolCallId', 'toolUseId', 'callId', 'id'] as const) {
-    const raw = payload[key];
-    if (typeof raw === 'string') {
-      const trimmed = raw.trim();
-      if (trimmed.length > 0) return trimmed;
-    } else if (typeof raw === 'number' && Number.isFinite(raw)) {
-      return String(raw);
-    }
-  }
-  return '';
 }
 
 export function readUserMessageAskToolUseId(payload: Record<string, unknown> | undefined): string {
