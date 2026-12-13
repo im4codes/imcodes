@@ -8,7 +8,11 @@ import { promisify } from 'node:util';
 import { describe, expect, it } from 'vitest';
 import { parse } from 'yaml';
 import rootVitestConfig from '../vitest.config.js';
-import macosVitestConfig from '../vitest.macos.config.js';
+import macosVitestConfig, {
+  MACOS_CORE_NON_MACOS_EXCLUDE,
+  MACOS_CORE_PLATFORM_AGNOSTIC_EXCLUDE,
+  MACOS_REMOTE_DESKTOP_C_SPEC_FILES,
+} from '../vitest.macos.config.js';
 // @ts-expect-error ESM script module
 import { computeAndroidInputsHash } from '../scripts/android-inputs-hash.mjs';
 
@@ -89,11 +93,72 @@ describe('bounded parallel daemon CI, with unchanged release safety', () => {
     const coreFiles = collect(coreProj.test);
     const rdFiles = collect(rdProj.test);
 
-    expect(rdFiles.length).toBeGreaterThanOrEqual(36);
+    expect(rdFiles.length).toBeGreaterThanOrEqual(47);
+    for (const cSpecFile of MACOS_REMOTE_DESKTOP_C_SPEC_FILES) {
+      expect(rdFiles).toContain(cSpecFile);
+      expect(coreFiles).not.toContain(cSpecFile);
+    }
     const coreSet = new Set(coreFiles);
     const overlap = rdFiles.filter((f) => coreSet.has(f));
     expect(overlap).toEqual([]);
-    expect([...coreFiles, ...rdFiles].sort()).toEqual(daemonFiles);
+
+    const daemonSet = new Set(daemonFiles);
+    const rdSet = new Set(rdFiles);
+    const explicitExcludedNonGlob = [
+      ...MACOS_REMOTE_DESKTOP_C_SPEC_FILES,
+      ...MACOS_CORE_PLATFORM_AGNOSTIC_EXCLUDE.filter((p) => !p.includes('*')),
+    ];
+    for (const file of explicitExcludedNonGlob) {
+      expect(daemonSet.has(file)).toBe(true);
+    }
+    const nonMacExcludedFiles = globSync([...MACOS_CORE_NON_MACOS_EXCLUDE], { cwd: REPO_ROOT })
+      .map((f) => f.replaceAll('\\', '/'))
+      .filter((f) => daemonSet.has(f));
+    const agnosticExcludedFiles = globSync([...MACOS_CORE_PLATFORM_AGNOSTIC_EXCLUDE], { cwd: REPO_ROOT })
+      .map((f) => f.replaceAll('\\', '/'))
+      .filter((f) => daemonSet.has(f));
+
+    expect(nonMacExcludedFiles.length).toBeGreaterThanOrEqual(25);
+    expect(agnosticExcludedFiles.length).toBeGreaterThanOrEqual(170);
+    const nonMacSet = new Set(nonMacExcludedFiles);
+    expect(agnosticExcludedFiles.filter((f) => nonMacSet.has(f))).toEqual([]);
+
+    const excludedFiles = [...new Set([...nonMacExcludedFiles, ...agnosticExcludedFiles])].sort();
+    expect(excludedFiles.length).toBeGreaterThanOrEqual(200);
+    expect(excludedFiles.filter((f) => coreSet.has(f) || rdSet.has(f))).toEqual([]);
+    expect([...coreFiles, ...rdFiles, ...excludedFiles].sort()).toEqual(daemonFiles);
+
+    // Safety guard: never exclude real macOS / Darwin / POSIX / SQLite / symlink / git /
+    // chmod / iOS / codesign tests (even if similarly named or inside shared/context/capability).
+    for (const file of agnosticExcludedFiles) {
+      expect(file).not.toMatch(/(macos|darwin|posix|\bios\b|aidesk|tmux|sqlite|worktree|launchd|codesign|\bgit\b)/i);
+      const body = readFileSync(join(REPO_ROOT, file), 'utf8');
+      expect(body).not.toMatch(/(?:from\s+|import\s*\()['"][^'"]*(?:session-store|context-store)|node:sqlite|DatabaseSync|createIsolatedSharedContextDb|createSharedContextDb|chmodSync|\bchmod\b|symlink|realpath|\bspawnSync\b|\bexecSync\b/);
+    }
+    for (const mustKeep of [
+      'test/setup/office-setup.test.ts',
+      'test/daemon/openspec-auto-deliver-orchestrator.test.ts',
+      'test/agent/agy-acp-provider.test.ts',
+      'test/agent/agy-sdk-provider.test.ts',
+      'test/agent/opencode-cli-transport.test.ts',
+      'test/daemon/context-store-panel-performance.test.ts',
+      'test/daemon/hook-port.test.ts',
+      'test/daemon/memory-mcp-bootstrap.test.ts',
+      'test/spec/linux-remote-desktop-capability.test.ts',
+      'test/capability/capability-service.test.ts',
+      'test/capability/managed-skill-package.test.ts',
+      'test/capability/skill-transfer-archive.test.ts',
+      'test/daemon/task-pairs/git-init.test.ts',
+      'test/store/session-store-sqlite.test.ts',
+      'test/util/posix-atomic-upgrade.test.ts',
+      'test/node/macos-user-session.test.ts',
+      'test/shared/macos-daemon-launch.test.ts',
+      'test/shared/macos-full-disk-access.test.ts',
+      'test/native/ios-auth-session.test.ts',
+      'test/spec/aidesk-app-bundle.test.ts',
+    ]) {
+      expect(coreSet.has(mustKeep)).toBe(true);
+    }
   });
 
   it('configures coverage-shard across 1..4 shards with 30-minute timeout and aggregates all 4 shard artifacts in coverage', () => {
