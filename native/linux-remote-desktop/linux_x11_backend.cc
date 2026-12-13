@@ -2330,6 +2330,44 @@ void X11DisclosureAdapter::ResizeDisclosureLocked() {
   DrawLocked();
 }
 
+void X11DisclosureAdapter::UpdateDragPositionLocked(int cur_rx, int cur_ry) {
+  Display* display = Dpy(connection_);
+  if (display == nullptr || window_ == 0) return;
+  const int screen = DefaultScreen(display);
+  const X11Rect work = ResolveDisclosureWorkArea(display, screen);
+  const int raw_x = gesture_.origin_x + (cur_rx - gesture_.press_x);
+  const int raw_y = gesture_.origin_y + (cur_ry - gesture_.press_y);
+  const auto prev_edge = anchor_.edge;
+  common::LocalIndicatorRecordDragAnchor(
+      anchor_,
+      common::LocalIndicatorRect{work.x, work.y, work.width, work.height},
+      common::LocalIndicatorRect{raw_x, raw_y, actual_window_width_,
+                                 actual_window_height_});
+  if (anchor_.anchor_x != actual_window_x_ ||
+      anchor_.anchor_y != actual_window_y_) {
+    XMoveWindow(display, window_, anchor_.anchor_x, anchor_.anchor_y);
+    actual_window_x_ = anchor_.anchor_x;
+    actual_window_y_ = anchor_.anchor_y;
+  }
+  if (anchor_.edge != prev_edge) {
+    DrawLocked();
+  } else {
+    XFlush(display);
+  }
+}
+
+void X11DisclosureAdapter::CancelPointerGestureLocked(bool release_grab) {
+  const bool was_dragging = gesture_.Cancel();
+  Display* display = Dpy(connection_);
+  if (release_grab && display != nullptr) {
+    XUngrabPointer(display, CurrentTime);
+    XFlush(display);
+  }
+  if (was_dragging && tucked_.load()) {
+    ResizeDisclosureLocked();
+  }
+}
+
 void X11DisclosureAdapter::RedrawLoop() {
   Display* display = Dpy(connection_);
   while (running_.load(std::memory_order_relaxed)) {
@@ -2349,54 +2387,44 @@ void X11DisclosureAdapter::RedrawLoop() {
       XEvent event;
       bool saw_expose = false;
       constexpr long kEventMask = ExposureMask | ButtonPressMask |
-                                  ButtonReleaseMask | PointerMotionMask;
+                                  ButtonReleaseMask | PointerMotionMask |
+                                  FocusChangeMask | LeaveWindowMask |
+                                  StructureNotifyMask;
       while (XCheckWindowEvent(display, window_, kEventMask, &event)) {
         if (event.type == Expose) saw_expose = true;
+        if (event.type == FocusOut || event.type == UnmapNotify ||
+            (event.type == LeaveNotify &&
+             event.xcrossing.mode == NotifyGrab)) {
+          CancelPointerGestureLocked(true);
+          saw_expose = false;
+          continue;
+        }
         if (event.type == ButtonPress && event.xbutton.button == Button1) {
-          pointer_down_ = true;
-          pointer_dragging_ = false;
-          press_root_x_ = event.xbutton.x_root;
-          press_root_y_ = event.xbutton.y_root;
-          drag_start_win_x_ = actual_window_x_;
-          drag_start_win_y_ = actual_window_y_;
-        } else if (event.type == MotionNotify && pointer_down_) {
-          const int cur_rx = event.xmotion.x_root;
-          const int cur_ry = event.xmotion.y_root;
-          if (!pointer_dragging_ &&
-              common::LocalIndicatorDragExceeded(press_root_x_, press_root_y_,
-                                                 cur_rx, cur_ry)) {
-            pointer_dragging_ = true;
-          }
-          if (pointer_dragging_) {
-            const int screen = DefaultScreen(display);
-            const X11Rect work = ResolveDisclosureWorkArea(display, screen);
-            const int raw_x = drag_start_win_x_ + (cur_rx - press_root_x_);
-            const int raw_y = drag_start_win_y_ + (cur_ry - press_root_y_);
-            const auto prev_edge = anchor_.edge;
-            common::LocalIndicatorRecordDragAnchor(
-                anchor_,
-                common::LocalIndicatorRect{work.x, work.y, work.width,
-                                           work.height},
-                common::LocalIndicatorRect{raw_x, raw_y, actual_window_width_,
-                                           actual_window_height_});
-            if (anchor_.anchor_x != actual_window_x_ ||
-                anchor_.anchor_y != actual_window_y_) {
-              XMoveWindow(display, window_, anchor_.anchor_x, anchor_.anchor_y);
-              actual_window_x_ = anchor_.anchor_x;
-              actual_window_y_ = anchor_.anchor_y;
-            }
-            if (anchor_.edge != prev_edge) {
-              DrawLocked();
-            } else {
-              XFlush(display);
-            }
+          gesture_.BeginLeft(event.xbutton.x_root, event.xbutton.y_root,
+                             actual_window_x_, actual_window_y_);
+        } else if (event.type == ButtonPress &&
+                   event.xbutton.button == Button3) {
+          gesture_.BeginRight(event.xbutton.x_root, event.xbutton.y_root);
+        } else if (event.type == MotionNotify && gesture_.left_down) {
+          if (gesture_.MoveLeft(event.xmotion.x_root, event.xmotion.y_root)) {
+            UpdateDragPositionLocked(event.xmotion.x_root,
+                                     event.xmotion.y_root);
           }
         } else if (event.type == ButtonRelease &&
-                   event.xbutton.button == Button1 && pointer_down_) {
-          const bool was_dragging = pointer_dragging_;
-          pointer_down_ = false;
-          pointer_dragging_ = false;
-          if (was_dragging) {
+                   event.xbutton.button == Button1) {
+          const bool had_drag = gesture_.dragging;
+          const auto outcome = gesture_.EndLeft(event.xbutton.x_root,
+                                                event.xbutton.y_root);
+          if (outcome == common::LocalIndicatorGestureTracker::
+                             LeftReleaseOutcome::kIgnore) {
+            continue;
+          }
+          if (outcome == common::LocalIndicatorGestureTracker::
+                             LeftReleaseOutcome::kDrag) {
+            if (!had_drag) {
+              UpdateDragPositionLocked(event.xbutton.x_root,
+                                       event.xbutton.y_root);
+            }
             if (tucked_.load()) {
               ResizeDisclosureLocked();
             }
@@ -2441,7 +2469,9 @@ void X11DisclosureAdapter::RedrawLoop() {
           test_open_handler = open_management_handler_for_test_;
         } else if (event.type == ButtonRelease &&
                    event.xbutton.button == Button3) {
-          if (collapsed_.load() && !tucked_.load() && !pointer_dragging_) {
+          if (gesture_.EndRightAsClick(event.xbutton.x_root,
+                                       event.xbutton.y_root) &&
+              collapsed_.load() && !tucked_.load()) {
             tucked_ = true;
             collapse_deadline_ms_ = 0;
             ResizeDisclosureLocked();
@@ -2449,7 +2479,7 @@ void X11DisclosureAdapter::RedrawLoop() {
           }
         }
       }
-      sleep_fast = pointer_down_;
+      sleep_fast = gesture_.left_down;
       const std::int64_t now_ms = NowMicroseconds() / 1000;
       const std::int64_t deadline = collapse_deadline_ms_.load();
       bool activity_active = false;
@@ -2462,7 +2492,7 @@ void X11DisclosureAdapter::RedrawLoop() {
         collapsed_ = true;
         collapse_deadline_ms_ = 0;
         ResizeDisclosureLocked();
-      } else if (!pointer_dragging_) {
+      } else if (!gesture_.dragging) {
         const X11Rect desired = DesiredGeometryLocked();
         if (desired.x != actual_window_x_ || desired.y != actual_window_y_ ||
             desired.width != actual_window_width_ ||
@@ -2544,8 +2574,9 @@ bool X11DisclosureAdapter::Show(std::uint32_t viewers,
                                         // cooperation with "always on top".
   attributes.background_pixel = ResolveX11ColorPixel(
       display, screen, DisclosureRgb{kSurfaceR, kSurfaceG, kSurfaceB});
-  attributes.event_mask =
-      ExposureMask | ButtonPressMask | ButtonReleaseMask | PointerMotionMask;
+  attributes.event_mask = ExposureMask | ButtonPressMask | ButtonReleaseMask |
+                          PointerMotionMask | FocusChangeMask |
+                          LeaveWindowMask | StructureNotifyMask;
   window_ = XCreateWindow(
       display, DefaultRootWindow(display), geom.x, geom.y,
       static_cast<unsigned int>(geom.width),
@@ -2610,8 +2641,7 @@ void X11DisclosureAdapter::DestroyWindow() noexcept {
   }
   window_ = 0;
   gc_ = 0;
-  pointer_down_ = false;
-  pointer_dragging_ = false;
+  gesture_.Cancel();
   actual_window_x_ = 0;
   actual_window_y_ = 0;
   has_applied_shape_ = false;

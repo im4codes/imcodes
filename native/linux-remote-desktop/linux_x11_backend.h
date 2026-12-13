@@ -293,6 +293,8 @@ class X11DisclosureAdapter final : public common::DisclosureAdapter {
   void RedrawLoop();
   void DrawLocked();
   void ResizeDisclosureLocked();
+  void UpdateDragPositionLocked(int cur_rx, int cur_ry);
+  void CancelPointerGestureLocked(bool release_grab);
   void ApplyRoundedShapeLocked(int width, int height, bool collapsed,
                                bool tucked) noexcept;
   [[nodiscard]] int DesiredWidthLocked() const noexcept;
@@ -316,12 +318,7 @@ class X11DisclosureAdapter final : public common::DisclosureAdapter {
   std::atomic<std::int64_t> collapse_deadline_ms_{0};
   common::LocalIndicatorActivityState activity_state_{};
   common::LocalIndicatorAnchorState anchor_{};
-  bool pointer_down_ = false;
-  bool pointer_dragging_ = false;
-  int press_root_x_ = 0;
-  int press_root_y_ = 0;
-  int drag_start_win_x_ = 0;
-  int drag_start_win_y_ = 0;
+  common::LocalIndicatorGestureTracker gesture_{};
   int actual_window_x_ = 0;
   int actual_window_y_ = 0;
   int actual_window_width_ = common::kLocalIndicatorIdleWidth;

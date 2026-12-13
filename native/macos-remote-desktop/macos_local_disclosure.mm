@@ -68,7 +68,10 @@ static NSImage *IMCodesIndicatorLogo() {
 
 @class IMCodesLocalDisclosureController;
 
-@interface IMCodesIndicatorView : NSView
+@interface IMCodesIndicatorView : NSView {
+@private
+  imcodes::remote_desktop::common::LocalIndicatorGestureTracker _gesture;
+}
 @property(nonatomic) BOOL collapsed;
 @property(nonatomic) BOOL tucked;
 @property(nonatomic) imcodes::remote_desktop::common::LocalIndicatorEdge edge;
@@ -79,14 +82,11 @@ static NSImage *IMCodesIndicatorLogo() {
 @property(nonatomic) std::int64_t burstStartMs;
 @property(nonatomic) std::int64_t lastActivityMs;
 @property(nonatomic) int activityFrame;
-@property(nonatomic) BOOL mouseDownActive;
-@property(nonatomic) BOOL dragging;
-@property(nonatomic) NSPoint dragStartScreenPoint;
-@property(nonatomic) NSPoint dragStartWindowOrigin;
 @property(nonatomic, weak) IMCodesLocalDisclosureController *owner;
 - (NSRect)tuckRect;
 - (NSRect)collapseRect;
 - (NSRect)stopRect;
+- (void)cancelActiveGesture;
 @end
 
 @interface IMCodesLocalDisclosureController : NSObject <NSWindowDelegate> {
@@ -94,6 +94,7 @@ static NSImage *IMCodesIndicatorLogo() {
   IMCodesDisclosureEventSink _eventSink;
   std::uint64_t _generation;
   BOOL _suppressCloseEvent;
+  BOOL _observingScreenChanges;
   NSWindow *_window;
   NSTextField *_viewerLabel;
   NSTextField *_controllerLabel;
@@ -117,11 +118,25 @@ static NSImage *IMCodesIndicatorLogo() {
 - (void)applyTucked:(BOOL)tucked;
 - (NSRect)recordDragFrame:(NSRect)windowFrame screenPoint:(NSPoint)screenPoint;
 - (void)anchorToCorner;
+- (void)ensureScreenParametersObserver;
+- (void)removeScreenParametersObserver;
+- (void)screenParametersDidChange:(NSNotification *)notification;
 - (void)hideWithoutEvent;
 - (void)scheduleAutoCollapse;
 - (void)recordInputActivity;
 
 @end
+
+static NSPoint IMCodesEventScreenPoint(NSWindow *fallbackWindow,
+                                       NSEvent *event) {
+  if (event != nil && event.window != nil) {
+    return [event.window convertPointToScreen:event.locationInWindow];
+  }
+  if (fallbackWindow != nil && event != nil) {
+    return [fallbackWindow convertPointToScreen:event.locationInWindow];
+  }
+  return [NSEvent mouseLocation];
+}
 
 static NSScreen *IMCodesScreenForPoint(NSPoint point) {
   for (NSScreen *candidate in [NSScreen screens]) {
@@ -276,8 +291,10 @@ static NSRect IMCodesAppKitFromTopDown(
     height = static_cast<int>(std::lround(kIMCodesIndicatorExpandedHeight));
   }
   NSScreen *screen = nil;
-  if (_anchor.has_custom_position && _window.screen != nil) {
-    screen = _window.screen;
+  NSScreen *windowScreen = _window.screen;
+  if (_anchor.has_custom_position && windowScreen != nil &&
+      [[NSScreen screens] containsObject:windowScreen]) {
+    screen = windowScreen;
   } else {
     screen = IMCodesScreenForPoint([NSEvent mouseLocation]);
   }
@@ -288,6 +305,36 @@ static NSRect IMCodesAppKitFromTopDown(
       static_cast<int>(std::lround(kIMCodesIndicatorCornerMargin)), _anchor);
   _indicatorView.edge = _anchor.edge;
   [_window setFrame:IMCodesAppKitFromTopDown(target, visible) display:YES];
+}
+
+- (void)ensureScreenParametersObserver {
+  if (_observingScreenChanges) return;
+  [[NSNotificationCenter defaultCenter]
+      addObserver:self
+         selector:@selector(screenParametersDidChange:)
+             name:NSApplicationDidChangeScreenParametersNotification
+           object:nil];
+  _observingScreenChanges = YES;
+}
+
+- (void)removeScreenParametersObserver {
+  if (!_observingScreenChanges) return;
+  [[NSNotificationCenter defaultCenter]
+      removeObserver:self
+                name:NSApplicationDidChangeScreenParametersNotification
+              object:nil];
+  _observingScreenChanges = NO;
+}
+
+- (void)screenParametersDidChange:(NSNotification *)notification {
+  (void)notification;
+  if (_window == nil || _indicatorView == nil) return;
+  [self anchorToCorner];
+  [_indicatorView setNeedsDisplay:YES];
+}
+
+- (void)dealloc {
+  [self removeScreenParametersObserver];
 }
 
 - (void)scheduleAutoCollapse {
@@ -307,8 +354,14 @@ static NSRect IMCodesAppKitFromTopDown(
   });
 }
 
+- (void)windowDidResignKey:(NSNotification *)notification {
+  (void)notification;
+  [_indicatorView cancelActiveGesture];
+}
+
 - (void)windowWillClose:(NSNotification *)notification {
   (void)notification;
+  [_indicatorView cancelActiveGesture];
   if (_suppressCloseEvent) {
     return;
   }
@@ -369,6 +422,8 @@ static NSRect IMCodesAppKitFromTopDown(
 }
 
 - (void)hideWithoutEvent {
+  [self removeScreenParametersObserver];
+  [_indicatorView cancelActiveGesture];
   [_activityTimer invalidate];
   _activityTimer = nil;
   _suppressCloseEvent = YES;
@@ -689,48 +744,76 @@ static void IMCodesDrawTinyRobot(NSRect box, int frame, BOOL active,
   [self addCursorRect:[self stopRect] cursor:[NSCursor pointingHandCursor]];
 }
 
-- (void)mouseDown:(NSEvent *)event {
-  (void)event;
-  self.mouseDownActive = YES;
-  self.dragging = NO;
-  self.dragStartScreenPoint = [NSEvent mouseLocation];
-  self.dragStartWindowOrigin = self.window.frame.origin;
-}
-
-- (void)mouseDragged:(NSEvent *)event {
-  (void)event;
-  if (!self.mouseDownActive || self.window == nil) return;
+- (void)applyDragOriginForScreenPoint:(NSPoint)current {
   IMCodesLocalDisclosureController *owner = self.owner;
-  if (owner == nil) return;
-  const NSPoint current = [NSEvent mouseLocation];
-  if (!self.dragging) {
-    if (!imcodes::remote_desktop::common::LocalIndicatorDragExceeded(
-            static_cast<int>(std::lround(self.dragStartScreenPoint.x)),
-            static_cast<int>(std::lround(self.dragStartScreenPoint.y)),
-            static_cast<int>(std::lround(current.x)),
-            static_cast<int>(std::lround(current.y)))) {
-      return;
-    }
-    self.dragging = YES;
-  }
+  if (owner == nil || self.window == nil) return;
   const NSRect curFrame = self.window.frame;
   const NSRect rawFrame = NSMakeRect(
-      self.dragStartWindowOrigin.x + (current.x - self.dragStartScreenPoint.x),
-      self.dragStartWindowOrigin.y + (current.y - self.dragStartScreenPoint.y),
+      static_cast<CGFloat>(_gesture.origin_x) +
+          (current.x - static_cast<CGFloat>(_gesture.press_x)),
+      static_cast<CGFloat>(_gesture.origin_y) +
+          (current.y - static_cast<CGFloat>(_gesture.press_y)),
       NSWidth(curFrame), NSHeight(curFrame));
   const NSRect clamped = [owner recordDragFrame:rawFrame screenPoint:current];
   [self.window setFrameOrigin:clamped.origin];
 }
 
-- (void)mouseUp:(NSEvent *)event {
-  IMCodesLocalDisclosureController *owner = self.owner;
-  const BOOL wasDragging = self.dragging;
-  self.mouseDownActive = NO;
-  self.dragging = NO;
-  if (owner == nil) {
+- (void)cancelActiveGesture {
+  const bool wasDragging = _gesture.Cancel();
+  if (wasDragging && self.tucked && self.owner != nil) {
+    [self.owner anchorToCorner];
+  }
+}
+
+- (void)viewWillMoveToWindow:(NSWindow *)newWindow {
+  if (newWindow == nil) {
+    [self cancelActiveGesture];
+  }
+  [super viewWillMoveToWindow:newWindow];
+}
+
+- (void)cancelOperation:(id)sender {
+  (void)sender;
+  [self cancelActiveGesture];
+}
+
+- (void)mouseDown:(NSEvent *)event {
+  if (self.window == nil) return;
+  const NSPoint pt = IMCodesEventScreenPoint(self.window, event);
+  const NSPoint origin = self.window.frame.origin;
+  _gesture.BeginLeft(static_cast<int>(std::lround(pt.x)),
+                     static_cast<int>(std::lround(pt.y)),
+                     static_cast<int>(std::lround(origin.x)),
+                     static_cast<int>(std::lround(origin.y)));
+}
+
+- (void)mouseDragged:(NSEvent *)event {
+  if (!_gesture.left_down || self.window == nil) return;
+  const NSPoint current = IMCodesEventScreenPoint(self.window, event);
+  if (!_gesture.MoveLeft(static_cast<int>(std::lround(current.x)),
+                         static_cast<int>(std::lround(current.y)))) {
     return;
   }
-  if (wasDragging) {
+  [self applyDragOriginForScreenPoint:current];
+}
+
+- (void)mouseUp:(NSEvent *)event {
+  IMCodesLocalDisclosureController *owner = self.owner;
+  const NSPoint releasePt = IMCodesEventScreenPoint(self.window, event);
+  const bool hadDrag = _gesture.dragging;
+  const auto outcome =
+      _gesture.EndLeft(static_cast<int>(std::lround(releasePt.x)),
+                       static_cast<int>(std::lround(releasePt.y)));
+  if (outcome == imcodes::remote_desktop::common::LocalIndicatorGestureTracker::
+                     LeftReleaseOutcome::kIgnore ||
+      owner == nil) {
+    return;
+  }
+  if (outcome == imcodes::remote_desktop::common::LocalIndicatorGestureTracker::
+                     LeftReleaseOutcome::kDrag) {
+    if (!hadDrag) {
+      [self applyDragOriginForScreenPoint:releasePt];
+    }
     if (self.tucked) {
       [owner anchorToCorner];
     }
@@ -765,10 +848,21 @@ static void IMCodesDrawTinyRobot(NSRect box, int frame, BOOL active,
   }
 }
 
+- (void)rightMouseDown:(NSEvent *)event {
+  if (self.window == nil) return;
+  const NSPoint pt = IMCodesEventScreenPoint(self.window, event);
+  _gesture.BeginRight(static_cast<int>(std::lround(pt.x)),
+                      static_cast<int>(std::lround(pt.y)));
+}
+
 - (void)rightMouseUp:(NSEvent *)event {
-  (void)event;
   IMCodesLocalDisclosureController *owner = self.owner;
-  if (owner == nil || !self.collapsed || self.tucked || self.dragging) {
+  const NSPoint pt = IMCodesEventScreenPoint(self.window, event);
+  if (!_gesture.EndRightAsClick(static_cast<int>(std::lround(pt.x)),
+                                static_cast<int>(std::lround(pt.y)))) {
+    return;
+  }
+  if (owner == nil || !self.collapsed || self.tucked) {
     return;
   }
   [owner applyTucked:YES];
@@ -912,6 +1006,7 @@ public:
           [controller_ applyCollapsed:YES persist:NO];
         }
         // Re-anchor on every show: the screen layout may have changed since.
+        [controller_ ensureScreenParametersObserver];
         [controller_ anchorToCorner];
         [controller_.indicatorView setNeedsDisplay:YES];
         [controller_.window orderFrontRegardless];

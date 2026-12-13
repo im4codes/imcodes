@@ -95,6 +95,73 @@ inline constexpr bool LocalIndicatorDragExceeded(
   return dx * dx + dy * dy >= threshold * threshold;
 }
 
+struct LocalIndicatorGestureTracker {
+  enum class LeftReleaseOutcome { kIgnore, kClick, kDrag };
+
+  bool left_down = false;
+  bool right_down = false;
+  bool dragging = false;
+  int press_x = 0;
+  int press_y = 0;
+  int origin_x = 0;
+  int origin_y = 0;
+  int right_press_x = 0;
+  int right_press_y = 0;
+
+  constexpr void BeginLeft(int screen_x, int screen_y, int win_x,
+                           int win_y) noexcept {
+    left_down = true;
+    dragging = false;
+    press_x = screen_x;
+    press_y = screen_y;
+    origin_x = win_x;
+    origin_y = win_y;
+  }
+
+  constexpr bool MoveLeft(int screen_x, int screen_y) noexcept {
+    if (!left_down) return false;
+    if (!dragging &&
+        LocalIndicatorDragExceeded(press_x, press_y, screen_x, screen_y)) {
+      dragging = true;
+    }
+    return dragging;
+  }
+
+  constexpr LeftReleaseOutcome EndLeft(int screen_x, int screen_y) noexcept {
+    if (!left_down) return LeftReleaseOutcome::kIgnore;
+    const bool was_drag =
+        dragging ||
+        LocalIndicatorDragExceeded(press_x, press_y, screen_x, screen_y);
+    left_down = false;
+    dragging = false;
+    return was_drag ? LeftReleaseOutcome::kDrag : LeftReleaseOutcome::kClick;
+  }
+
+  constexpr void BeginRight(int screen_x, int screen_y) noexcept {
+    if (left_down || dragging) return;
+    right_down = true;
+    right_press_x = screen_x;
+    right_press_y = screen_y;
+  }
+
+  constexpr bool EndRightAsClick(int screen_x, int screen_y) noexcept {
+    if (!right_down) return false;
+    const bool ok = !left_down && !dragging &&
+                    !LocalIndicatorDragExceeded(right_press_x, right_press_y,
+                                                screen_x, screen_y);
+    right_down = false;
+    return ok;
+  }
+
+  constexpr bool Cancel() noexcept {
+    const bool was_dragging = dragging;
+    left_down = false;
+    right_down = false;
+    dragging = false;
+    return was_dragging;
+  }
+};
+
 inline constexpr LocalIndicatorSize LocalIndicatorTuckedSize(
     LocalIndicatorEdge edge) noexcept {
   switch (edge) {

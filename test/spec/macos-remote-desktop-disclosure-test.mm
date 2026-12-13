@@ -1,5 +1,9 @@
 #include "macos_local_disclosure.h"
 
+#ifdef __APPLE__
+#import <AppKit/AppKit.h>
+#endif
+
 #include <sysexits.h>
 
 #include <cstdlib>
@@ -383,6 +387,153 @@ int main() {
   callback_after_destruction(macos::MacosDisclosureEvent::kLocalStop, 100);
   Require(stopped_generations.size() == 6,
           "late AppKit callback cannot outlive the adapter");
+
+#ifdef __APPLE__
+  @autoreleasepool {
+    [NSApplication sharedApplication];
+    if ([[NSScreen screens] count] > 0) {
+      macos::MacosLocalDisclosureAdapter live([](std::uint64_t) {});
+      if (live.BeginSession(200) && live.Show(1, 0)) {
+        NSWindow *panel = nil;
+        for (NSWindow *win in [NSApp windows]) {
+          if ([win isKindOfClass:[NSPanel class]] && win.isVisible &&
+              [win.contentView respondsToSelector:@selector(tuckRect)]) {
+            panel = win;
+          }
+        }
+        Require(panel != nil, "live macOS disclosure panel is discoverable");
+        const NSRect initial = panel.frame;
+        Require(static_cast<int>(initial.size.width) == 76 &&
+                    static_cast<int>(initial.size.height) == 38,
+                "live macOS panel starts compact");
+
+        // 1. Coalesced mouseDown -> mouseUp >= 5px without mouseDragged must drag and NOT expand.
+        NSView *view = panel.contentView;
+        NSEvent *downEv = [NSEvent mouseEventWithType:NSEventTypeLeftMouseDown
+                                             location:NSMakePoint(20.0, 15.0)
+                                        modifierFlags:0
+                                            timestamp:1.0
+                                         windowNumber:panel.windowNumber
+                                              context:nil
+                                          eventNumber:1
+                                           clickCount:1
+                                             pressure:1.0];
+        NSEvent *upDragEv = [NSEvent mouseEventWithType:NSEventTypeLeftMouseUp
+                                               location:NSMakePoint(30.0, 15.0)
+                                          modifierFlags:0
+                                              timestamp:1.1
+                                           windowNumber:panel.windowNumber
+                                                context:nil
+                                            eventNumber:2
+                                             clickCount:1
+                                               pressure:0.0];
+        [view mouseDown:downEv];
+        [view mouseUp:upDragEv];
+        Require(static_cast<int>(panel.frame.size.width) == 76 &&
+                    static_cast<int>(panel.frame.size.height) == 38,
+                "coalesced drag >= 5px keeps compact state instead of expanding");
+
+        // 2. Click compact -> expands to 368x148, click tuckRect -> shrinks flush to edge (10x40 or 40x10).
+        NSEvent *clickDown = [NSEvent mouseEventWithType:NSEventTypeLeftMouseDown
+                                                location:NSMakePoint(20.0, 15.0)
+                                           modifierFlags:0
+                                               timestamp:2.0
+                                            windowNumber:panel.windowNumber
+                                                 context:nil
+                                             eventNumber:3
+                                              clickCount:1
+                                                pressure:1.0];
+        NSEvent *clickUp = [NSEvent mouseEventWithType:NSEventTypeLeftMouseUp
+                                              location:NSMakePoint(22.0, 16.0)
+                                         modifierFlags:0
+                                             timestamp:2.1
+                                          windowNumber:panel.windowNumber
+                                               context:nil
+                                           eventNumber:4
+                                            clickCount:1
+                                              pressure:0.0];
+        [view mouseDown:clickDown];
+        [view mouseUp:clickUp];
+        Require(static_cast<int>(panel.frame.size.width) == 368 &&
+                    static_cast<int>(panel.frame.size.height) == 148,
+                "sub-threshold click expands macOS panel");
+
+        const NSPoint tuckPt = NSMakePoint(NSWidth(view.bounds) - 60.0, 20.0);
+        const NSPoint appKitTuckPt = [view convertPoint:tuckPt toView:nil];
+        NSEvent *tuckDown = [NSEvent mouseEventWithType:NSEventTypeLeftMouseDown
+                                               location:appKitTuckPt
+                                          modifierFlags:0
+                                              timestamp:3.0
+                                           windowNumber:panel.windowNumber
+                                                context:nil
+                                            eventNumber:5
+                                             clickCount:1
+                                               pressure:1.0];
+        NSEvent *tuckUp = [NSEvent mouseEventWithType:NSEventTypeLeftMouseUp
+                                             location:appKitTuckPt
+                                        modifierFlags:0
+                                            timestamp:3.1
+                                         windowNumber:panel.windowNumber
+                                              context:nil
+                                          eventNumber:6
+                                           clickCount:1
+                                             pressure:0.0];
+        [view mouseDown:tuckDown];
+        [view mouseUp:tuckUp];
+        Require((static_cast<int>(panel.frame.size.width) == 10 &&
+                 static_cast<int>(panel.frame.size.height) == 40) ||
+                    (static_cast<int>(panel.frame.size.width) == 40 &&
+                     static_cast<int>(panel.frame.size.height) == 10),
+                "tuck button shrinks macOS panel to flush edge sliver");
+
+        // 3. Screen parameter notification re-anchors without untucking.
+        [[NSNotificationCenter defaultCenter]
+            postNotificationName:NSApplicationDidChangeScreenParametersNotification
+                          object:nil];
+        Require((static_cast<int>(panel.frame.size.width) == 10 &&
+                 static_cast<int>(panel.frame.size.height) == 40) ||
+                    (static_cast<int>(panel.frame.size.width) == 40 &&
+                     static_cast<int>(panel.frame.size.height) == 10),
+                "screen parameter change preserves tucked sliver");
+        NSScreen *screen = panel.screen ?: [NSScreen mainScreen];
+        if (screen != nil) {
+          Require(NSContainsRect(screen.visibleFrame, panel.frame),
+                  "re-anchored tucked panel stays inside visibleFrame");
+        }
+
+        // 4. Cancel gesture followed by release must not untuck or expand.
+        NSEvent *downBeforeCancel = [NSEvent mouseEventWithType:NSEventTypeLeftMouseDown
+                                                       location:NSMakePoint(5.0, 10.0)
+                                                  modifierFlags:0
+                                                      timestamp:4.0
+                                                   windowNumber:panel.windowNumber
+                                                        context:nil
+                                                    eventNumber:7
+                                                     clickCount:1
+                                                       pressure:1.0];
+        NSEvent *upAfterCancel = [NSEvent mouseEventWithType:NSEventTypeLeftMouseUp
+                                                    location:NSMakePoint(5.0, 10.0)
+                                               modifierFlags:0
+                                                   timestamp:4.1
+                                                windowNumber:panel.windowNumber
+                                                     context:nil
+                                                 eventNumber:8
+                                                  clickCount:1
+                                                    pressure:0.0];
+        [view mouseDown:downBeforeCancel];
+        [view performSelector:@selector(cancelActiveGesture)];
+        [view mouseUp:upAfterCancel];
+        Require((static_cast<int>(panel.frame.size.width) == 10 &&
+                 static_cast<int>(panel.frame.size.height) == 40) ||
+                    (static_cast<int>(panel.frame.size.width) == 40 &&
+                     static_cast<int>(panel.frame.size.height) == 10),
+                "cancelled gesture ignores subsequent mouseUp");
+
+        live.Hide();
+      }
+    }
+  }
+#endif
 
   std::cout << "macOS local disclosure adapter tests passed\n";
   return 0;

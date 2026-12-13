@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { spawn, spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { resolve } from 'node:path';
@@ -48,11 +48,18 @@ describe('aiDesk persistent local affordance', () => {
     expect(source).toContain('case WM_LBUTTONDOWN:');
     expect(source).toContain('case WM_MOUSEMOVE:');
     expect(source).toContain('case WM_CAPTURECHANGED:');
+    expect(source).toContain('case WM_RBUTTONDOWN:');
     expect(source).toContain('case WM_RBUTTONUP:');
+    expect(source).toContain('EventScreenPoint(window, lparam)');
+    expect(source).toContain('gesture_.BeginLeft(');
+    expect(source).toContain('gesture_.MoveLeft(');
+    expect(source).toContain('gesture_.EndLeft(');
+    expect(source).toContain('gesture_.BeginRight(');
+    expect(source).toContain('gesture_.EndRightAsClick(');
+    expect(source).toContain('gesture_.Cancel()');
     expect(source).toContain('SetTucked(true)');
     expect(source).toContain('SetTucked(false)');
     expect(source).toContain('TuckRect(const RECT& client, UINT dpi)');
-    expect(source).toContain('common::LocalIndicatorDragExceeded(');
     expect(source).toContain('common::LocalIndicatorAnchorGeometry(');
   });
 
@@ -111,6 +118,17 @@ describe('aiDesk persistent local affordance', () => {
     expect(loopBlock).toContain('IsPointInRect(');
     expect(loopBlock).toContain('PointerMotionMask');
     expect(loopBlock).toContain('ButtonReleaseMask');
+    expect(loopBlock).toContain('FocusChangeMask');
+    expect(loopBlock).toContain('LeaveWindowMask');
+    expect(loopBlock).toContain('StructureNotifyMask');
+    expect(loopBlock).toContain('FocusOut');
+    expect(loopBlock).toContain('UnmapNotify');
+    expect(loopBlock).toContain('NotifyGrab');
+    expect(source).toContain('CancelPointerGestureLocked');
+    expect(source).toContain('XUngrabPointer');
+    expect(loopBlock).toContain('gesture_.BeginLeft');
+    expect(loopBlock).toContain('gesture_.MoveLeft');
+    expect(loopBlock).toContain('gesture_.EndLeft');
     expect(loopBlock).toContain('MotionNotify');
     expect(loopBlock).toContain('ButtonRelease');
     expect(loopBlock).toContain('Button3');
@@ -379,6 +397,92 @@ describe('aiDesk persistent local affordance', () => {
             '    std::this_thread::sleep_for(std::chrono::milliseconds(200));',
             '    XGetWindowAttributes(dpy, win, &attrs);',
             '    assert(attrs.width == 40 && attrs.height == 10 && attrs.y == 0);',
+            '    // Coalesced >= 5px release without intermediate MotionNotify must drag, not click/untuck.',
+            '    const int tuck_press_x = attrs.x + 20, tuck_press_y = attrs.y + 5;',
+            '    XTestFakeMotionEvent(dpy, -1, tuck_press_x, tuck_press_y, CurrentTime);',
+            '    XTestFakeButtonEvent(dpy, 1, True, CurrentTime);',
+            '    XSync(dpy, False);',
+            '    std::this_thread::sleep_for(std::chrono::milliseconds(150));',
+            '    XButtonEvent coalesced_up{};',
+            '    coalesced_up.type = ButtonRelease;',
+            '    coalesced_up.window = win;',
+            '    coalesced_up.root = RootWindow(dpy, s);',
+            '    coalesced_up.button = Button1;',
+            '    coalesced_up.x = 32;',
+            '    coalesced_up.y = 5;',
+            '    coalesced_up.x_root = tuck_press_x + 12;',
+            '    coalesced_up.y_root = tuck_press_y;',
+            '    coalesced_up.same_screen = True;',
+            '    XSendEvent(dpy, win, False, ButtonReleaseMask, reinterpret_cast<XEvent*>(&coalesced_up));',
+            '    XSync(dpy, False);',
+            '    std::this_thread::sleep_for(std::chrono::milliseconds(200));',
+            '    XGetWindowAttributes(dpy, win, &attrs);',
+            '    assert(attrs.width == 40 && attrs.height == 10 && attrs.y == 0);',
+            '    assert(attrs.x >= tuck_press_x - 20);',
+            '    // Custom dragged anchor must clamp cleanly when work area / XRandR shrinks while tucked & stay restorable.',
+            '    const Atom wa2 = XInternAtom(dpy, "_NET_WORKAREA", False);',
+            '    const Atom cur_ws2 = XInternAtom(dpy, "_NET_CURRENT_DESKTOP", False);',
+            '    const unsigned long idx0_wa = 0UL;',
+            '    const unsigned long shrunk_wa[4] = {0UL, 48UL, 640UL, 480UL};',
+            '    XChangeProperty(dpy, RootWindow(dpy, s), cur_ws2, XA_CARDINAL, 32, PropModeReplace, reinterpret_cast<const unsigned char*>(&idx0_wa), 1);',
+            '    XChangeProperty(dpy, RootWindow(dpy, s), wa2, XA_CARDINAL, 32, PropModeReplace, reinterpret_cast<const unsigned char*>(shrunk_wa), 4);',
+            '    XSync(dpy, False);',
+            '    std::this_thread::sleep_for(std::chrono::milliseconds(250));',
+            '    XGetWindowAttributes(dpy, win, &attrs);',
+            '    assert(attrs.width == 40 && attrs.height == 10 && attrs.y == 48);',
+            '    assert(attrs.x >= 0 && attrs.x + attrs.width <= 640);',
+            '    // Restore from tucked after work-area shrink, then expand inside 640x480+48.',
+            '    XTestFakeMotionEvent(dpy, -1, attrs.x + 20, attrs.y + 5, CurrentTime);',
+            '    XTestFakeButtonEvent(dpy, 1, True, CurrentTime);',
+            '    XTestFakeButtonEvent(dpy, 1, False, CurrentTime);',
+            '    XSync(dpy, False);',
+            '    std::this_thread::sleep_for(std::chrono::milliseconds(200));',
+            '    XGetWindowAttributes(dpy, win, &attrs);',
+            '    assert(attrs.width == 76 && attrs.height == 38 && attrs.y >= 48 && attrs.x + attrs.width <= 640);',
+            '    // Expand in shrunk workarea.',
+            '    XTestFakeMotionEvent(dpy, -1, attrs.x + 20, attrs.y + 15, CurrentTime);',
+            '    XTestFakeButtonEvent(dpy, 1, True, CurrentTime);',
+            '    XTestFakeButtonEvent(dpy, 1, False, CurrentTime);',
+            '    XSync(dpy, False);',
+            '    std::this_thread::sleep_for(std::chrono::milliseconds(200));',
+            '    XGetWindowAttributes(dpy, win, &attrs);',
+            '    assert(attrs.width == 320 && attrs.height == 84 && attrs.y >= 48 && attrs.x + attrs.width <= 640 && attrs.y + attrs.height <= 48 + 480);',
+            '    // Collapse back to 76x38 and test FocusOut gesture cancellation mid-drag.',
+            '    XTestFakeMotionEvent(dpy, -1, attrs.x + btn.x + btn.width / 2, attrs.y + btn.y + btn.height / 2, CurrentTime);',
+            '    XTestFakeButtonEvent(dpy, 1, True, CurrentTime);',
+            '    XTestFakeButtonEvent(dpy, 1, False, CurrentTime);',
+            '    XSync(dpy, False);',
+            '    std::this_thread::sleep_for(std::chrono::milliseconds(200));',
+            '    XGetWindowAttributes(dpy, win, &attrs);',
+            '    assert(attrs.width == 76 && attrs.height == 38);',
+            '    const int pre_cancel_x = attrs.x, pre_cancel_y = attrs.y;',
+            '    XTestFakeMotionEvent(dpy, -1, pre_cancel_x + 20, pre_cancel_y + 15, CurrentTime);',
+            '    XTestFakeButtonEvent(dpy, 1, True, CurrentTime);',
+            '    XTestFakeMotionEvent(dpy, -1, pre_cancel_x + 35, pre_cancel_y + 25, CurrentTime);',
+            '    XSync(dpy, False);',
+            '    std::this_thread::sleep_for(std::chrono::milliseconds(150));',
+            '    // Simulate focus loss on X11 while pointer drag is active.',
+            '    XFocusChangeEvent focus_out{};',
+            '    focus_out.type = FocusOut;',
+            '    focus_out.window = win;',
+            '    focus_out.mode = NotifyNormal;',
+            '    focus_out.detail = NotifyPointer;',
+            '    XSendEvent(dpy, win, False, FocusChangeMask, reinterpret_cast<XEvent*>(&focus_out));',
+            '    XSync(dpy, False);',
+            '    std::this_thread::sleep_for(std::chrono::milliseconds(150));',
+            '    XGetWindowAttributes(dpy, win, &attrs);',
+            '    const int settled_x = attrs.x, settled_y = attrs.y;',
+            '    // Subsequent motion & release over indicator must NOT move or click-expand.',
+            '    XTestFakeMotionEvent(dpy, -1, settled_x + 20, settled_y + 15, CurrentTime);',
+            '    XTestFakeMotionEvent(dpy, -1, settled_x + 50, settled_y + 30, CurrentTime);',
+            '    XTestFakeMotionEvent(dpy, -1, settled_x + 20, settled_y + 15, CurrentTime);',
+            '    XTestFakeButtonEvent(dpy, 1, False, CurrentTime);',
+            '    XSync(dpy, False);',
+            '    std::this_thread::sleep_for(std::chrono::milliseconds(200));',
+            '    XGetWindowAttributes(dpy, win, &attrs);',
+            '    assert(attrs.width == 76 && attrs.height == 38);',
+            '    assert(attrs.x == settled_x && attrs.y == settled_y);',
+            '    assert(drag_open_calls.load() == 0);',
             '    drag_adapter.Hide();',
             '  }',
             '  return 0;',
@@ -524,9 +628,16 @@ describe('aiDesk persistent local affordance', () => {
     expect(mac).toContain('NSMakeRect(22.0, 8.0, 22.0, 22.0)');
     expect(mac).toContain('NSMakeRect(47.0, 7.0, 25.0, 24.0)');
     expect(mac).toContain('mouseDragged:');
+    expect(mac).toContain('rightMouseDown:');
     expect(mac).toContain('rightMouseUp:');
     expect(mac).toContain('applyTucked:');
     expect(mac).toContain('tuckRect');
+    expect(mac).toContain('IMCodesEventScreenPoint');
+    expect(mac).toContain('convertPointToScreen:');
+    expect(mac).toContain('NSApplicationDidChangeScreenParametersNotification');
+    expect(mac).toContain('screenParametersDidChange:');
+    expect(mac).toContain('removeScreenParametersObserver');
+    expect(mac).toContain('cancelActiveGesture');
     expect(mac).toContain('LocalIndicatorRecordDragAnchor');
     expect(mac).toContain('LocalIndicatorAnchorGeometry');
   });
@@ -608,6 +719,27 @@ describe('aiDesk persistent local affordance', () => {
           '  const LocalIndicatorRect tiny_work{0, 0, 240, 60};',
           '  const auto tiny_clamped = LocalIndicatorClampOrigin(tiny_work, 368, 148, -20, -10);',
           '  assert(tiny_clamped.x == 0 && tiny_clamped.y == 0 && tiny_clamped.width == 240 && tiny_clamped.height == 60);',
+          '',
+          '  // 10. Gesture tracker: coalesced >=5px release without MoveLeft is drag; sticky past threshold; Cancel drops release.',
+          '  LocalIndicatorGestureTracker g{};',
+          '  assert(g.EndLeft(100, 100) == LocalIndicatorGestureTracker::LeftReleaseOutcome::kIgnore);',
+          '  g.BeginLeft(100, 100, 900, 600);',
+          '  assert(g.EndLeft(104, 100) == LocalIndicatorGestureTracker::LeftReleaseOutcome::kClick);',
+          '  g.BeginLeft(100, 100, 900, 600);',
+          '  assert(g.EndLeft(105, 100) == LocalIndicatorGestureTracker::LeftReleaseOutcome::kDrag);',
+          '  g.BeginLeft(100, 100, 900, 600);',
+          '  assert(!g.MoveLeft(103, 102));',
+          '  assert(g.MoveLeft(106, 100));',
+          '  assert(g.EndLeft(100, 100) == LocalIndicatorGestureTracker::LeftReleaseOutcome::kDrag);',
+          '  g.BeginLeft(100, 100, 900, 600);',
+          '  assert(g.MoveLeft(120, 100));',
+          '  assert(g.Cancel());',
+          '  assert(g.EndLeft(100, 100) == LocalIndicatorGestureTracker::LeftReleaseOutcome::kIgnore);',
+          '  assert(!g.EndRightAsClick(100, 100));',
+          '  g.BeginRight(200, 200);',
+          '  assert(!g.EndRightAsClick(206, 200));',
+          '  g.BeginRight(200, 200);',
+          '  assert(g.EndRightAsClick(202, 201));',
           '  return 0;',
           '}',
         ].join('\n'),
@@ -736,4 +868,45 @@ describe('aiDesk persistent local affordance', () => {
       rmSync(dir, { recursive: true, force: true });
     }
   }, NATIVE_COMPILE_TEST_TIMEOUT_MS);
+
+  it.skipIf(spawnSync('which', ['x86_64-w64-mingw32-g++'], { encoding: 'utf8' }).status !== 0)(
+    'compiles Windows LocalIndicator under x86_64-w64-mingw32-g++ -std=c++20 -Wall -Wextra -Werror',
+    async () => {
+      const rootDir = resolve(__dirname, '..', '..');
+      const dir = mkdtempSync(resolve(tmpdir(), 'imcodes-win-indicator-'));
+      try {
+        const incRoot = resolve(dir, 'third_party', 'imcodes_remote_desktop');
+        mkdirSync(incRoot, { recursive: true });
+        symlinkSync(resolve(rootDir, 'native', 'remote-desktop-common'), resolve(incRoot, 'common'));
+        const winDir = resolve(rootDir, 'native', 'windows-remote-desktop');
+        for (const name of readdirSync(winDir)) {
+          if (name.endsWith('.h')) {
+            symlinkSync(resolve(winDir, name), resolve(incRoot, name));
+          }
+        }
+        const objPath = resolve(dir, 'local_indicator.o');
+        const compile = await runNative(
+          'x86_64-w64-mingw32-g++',
+          [
+            '-std=c++20',
+            '-Wall',
+            '-Wextra',
+            '-Werror',
+            '-DUNICODE',
+            '-D_UNICODE',
+            `-I${dir}`,
+            '-c',
+            resolve(winDir, 'local_indicator.cc'),
+            '-o',
+            objPath,
+          ],
+          { encoding: 'utf8' },
+        );
+        expect(compile.status, `${compile.stdout}\n${compile.stderr}`).toBe(0);
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    },
+    NATIVE_COMPILE_TEST_TIMEOUT_MS,
+  );
 });

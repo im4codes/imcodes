@@ -66,6 +66,7 @@ class LocalIndicator {
   void RefreshWindow();
   void PaintWindow(HWND window);
   void AnchorToCorner(HWND window);
+  void UpdateDragPosition(HWND window, int screen_x, int screen_y);
   void SetCollapsed(bool collapsed, bool persist);
   void SetTucked(bool tucked);
   void NotifyInputActivityOnUiThread(HWND window);
@@ -84,10 +85,7 @@ class LocalIndicator {
   bool start_ok_ = false;
   bool collapsed_ = true;
   bool tucked_ = false;
-  bool mouse_down_ = false;
-  bool dragging_ = false;
-  POINT drag_press_screen_{0, 0};
-  POINT drag_origin_{0, 0};
+  imcodes::remote_desktop::common::LocalIndicatorGestureTracker gesture_{};
   imcodes::remote_desktop::common::LocalIndicatorAnchorState anchor_{};
   int presented_collapsed_width_ = 54;
   int presented_viewers_ = 0;

@@ -331,6 +331,13 @@ bool Contains(const RECT& rect, int x, int y) {
   return PtInRect(&rect, point) != FALSE;
 }
 
+POINT EventScreenPoint(HWND window, LPARAM lparam) {
+  RECT win_rect{};
+  GetWindowRect(window, &win_rect);
+  return POINT{win_rect.left + GET_X_LPARAM(lparam),
+               win_rect.top + GET_Y_LPARAM(lparam)};
+}
+
 common::LocalIndicatorRect RectFromWorkArea(const RECT& rc) {
   return common::LocalIndicatorRect{rc.left, rc.top, rc.right - rc.left,
                                     rc.bottom - rc.top};
@@ -581,74 +588,46 @@ LRESULT LocalIndicator::HandleMessage(HWND window, UINT message,
     case WM_ERASEBKGND:
       return 1;
     case WM_LBUTTONDOWN: {
-      POINT screen_pt{};
-      if (!GetCursorPos(&screen_pt)) {
-        screen_pt.x = GET_X_LPARAM(lparam);
-        screen_pt.y = GET_Y_LPARAM(lparam);
-        ClientToScreen(window, &screen_pt);
-      }
+      const POINT screen_pt = EventScreenPoint(window, lparam);
       RECT win_rect{};
       GetWindowRect(window, &win_rect);
-      mouse_down_ = true;
-      dragging_ = false;
-      drag_press_screen_ = screen_pt;
-      drag_origin_ = POINT{win_rect.left, win_rect.top};
+      gesture_.BeginLeft(screen_pt.x, screen_pt.y, win_rect.left, win_rect.top);
       SetCapture(window);
       return 0;
     }
     case WM_MOUSEMOVE: {
-      if (!mouse_down_) break;
-      POINT screen_pt{};
-      if (!GetCursorPos(&screen_pt)) break;
-      if (!dragging_) {
-        if (!common::LocalIndicatorDragExceeded(
-                drag_press_screen_.x, drag_press_screen_.y, screen_pt.x,
-                screen_pt.y)) {
-          return 0;
-        }
-        dragging_ = true;
+      if (!gesture_.left_down) break;
+      const POINT screen_pt = EventScreenPoint(window, lparam);
+      if (!gesture_.MoveLeft(screen_pt.x, screen_pt.y)) {
+        return 0;
       }
-      RECT win_rect{};
-      GetWindowRect(window, &win_rect);
-      const int cur_w =
-          std::max(1, static_cast<int>(win_rect.right - win_rect.left));
-      const int cur_h =
-          std::max(1, static_cast<int>(win_rect.bottom - win_rect.top));
-      const int raw_x = drag_origin_.x + (screen_pt.x - drag_press_screen_.x);
-      const int raw_y = drag_origin_.y + (screen_pt.y - drag_press_screen_.y);
-      MONITORINFO info{};
-      info.cbSize = sizeof(info);
-      const HMONITOR monitor =
-          MonitorFromPoint(screen_pt, MONITOR_DEFAULTTONEAREST);
-      if (!GetMonitorInfoW(monitor, &info)) return 0;
-      const auto prev_edge = anchor_.edge;
-      common::LocalIndicatorRecordDragAnchor(
-          anchor_, RectFromWorkArea(info.rcWork),
-          common::LocalIndicatorRect{raw_x, raw_y, cur_w, cur_h});
-      SetWindowPos(window, HWND_TOPMOST, anchor_.anchor_x, anchor_.anchor_y,
-                   0, 0, SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER);
-      if (anchor_.edge != prev_edge) {
-        InvalidateRect(window, nullptr, FALSE);
-      }
+      UpdateDragPosition(window, screen_pt.x, screen_pt.y);
       return 0;
     }
     case WM_CAPTURECHANGED: {
-      const bool was_dragging = dragging_;
-      mouse_down_ = false;
-      dragging_ = false;
+      if (reinterpret_cast<HWND>(lparam) == window) return 0;
+      const bool was_dragging = gesture_.Cancel();
       if (was_dragging && tucked_) {
         AnchorToCorner(window);
       }
       return 0;
     }
     case WM_LBUTTONUP: {
-      const bool was_dragging = dragging_;
-      mouse_down_ = false;
-      dragging_ = false;
+      const POINT screen_pt = EventScreenPoint(window, lparam);
+      const bool had_drag = gesture_.dragging;
+      const auto outcome = gesture_.EndLeft(screen_pt.x, screen_pt.y);
       if (GetCapture() == window) {
         ReleaseCapture();
       }
-      if (was_dragging) {
+      if (outcome ==
+          common::LocalIndicatorGestureTracker::LeftReleaseOutcome::kIgnore) {
+        return 0;
+      }
+      if (outcome ==
+          common::LocalIndicatorGestureTracker::LeftReleaseOutcome::kDrag) {
+        if (!had_drag) {
+          UpdateDragPosition(window, screen_pt.x, screen_pt.y);
+        }
         if (tucked_) {
           AnchorToCorner(window);
         }
@@ -682,8 +661,15 @@ LRESULT LocalIndicator::HandleMessage(HWND window, UINT message,
       }
       return 0;
     }
+    case WM_RBUTTONDOWN: {
+      const POINT screen_pt = EventScreenPoint(window, lparam);
+      gesture_.BeginRight(screen_pt.x, screen_pt.y);
+      return 0;
+    }
     case WM_RBUTTONUP: {
-      if (collapsed_ && !tucked_ && !dragging_) {
+      const POINT screen_pt = EventScreenPoint(window, lparam);
+      if (gesture_.EndRightAsClick(screen_pt.x, screen_pt.y) &&
+          collapsed_ && !tucked_) {
         SetTucked(true);
       }
       return 0;
@@ -1000,6 +986,33 @@ void LocalIndicator::NotifyInputActivityOnUiThread(HWND window) {
     activity_timer_running_ = true;
     SetTimer(window, kActivityTimer, common::kLocalIndicatorActivityTickMs,
              nullptr);
+    InvalidateRect(window, nullptr, FALSE);
+  }
+}
+
+void LocalIndicator::UpdateDragPosition(HWND window, int screen_x,
+                                        int screen_y) {
+  if (!window) return;
+  RECT win_rect{};
+  GetWindowRect(window, &win_rect);
+  const int cur_w =
+      std::max(1, static_cast<int>(win_rect.right - win_rect.left));
+  const int cur_h =
+      std::max(1, static_cast<int>(win_rect.bottom - win_rect.top));
+  const int raw_x = gesture_.origin_x + (screen_x - gesture_.press_x);
+  const int raw_y = gesture_.origin_y + (screen_y - gesture_.press_y);
+  MONITORINFO info{};
+  info.cbSize = sizeof(info);
+  const HMONITOR monitor =
+      MonitorFromPoint(POINT{screen_x, screen_y}, MONITOR_DEFAULTTONEAREST);
+  if (!GetMonitorInfoW(monitor, &info)) return;
+  const auto prev_edge = anchor_.edge;
+  common::LocalIndicatorRecordDragAnchor(
+      anchor_, RectFromWorkArea(info.rcWork),
+      common::LocalIndicatorRect{raw_x, raw_y, cur_w, cur_h});
+  SetWindowPos(window, HWND_TOPMOST, anchor_.anchor_x, anchor_.anchor_y, 0, 0,
+               SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER);
+  if (anchor_.edge != prev_edge) {
     InvalidateRect(window, nullptr, FALSE);
   }
 }
