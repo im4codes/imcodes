@@ -519,6 +519,63 @@ describe('shared ask-question normalization', () => {
       questions: liveQuestions,
       ToolName: 'ask_user',
     })?.questions).toEqual([]);
+
+    // Outer strict ask_user identity MUST NOT be bypassed by a mismatched inner native alias
+    // (e.g. ToolName: 'ask_question') or by unexpected keys / invalid toolSummary on the outer wrapper.
+    for (const bypassAttempt of [
+      {
+        ServerName: 'imcodes-memory',
+        ToolName: 'ask_question',
+        Arguments: { questions: liveQuestions, unknownField: true },
+        toolSummary: 123,
+      },
+      {
+        ServerName: 'imcodes-memory',
+        ToolName: 'ask_question',
+        Arguments: { questions: liveQuestions },
+      },
+      {
+        ServerName: 'imcodes-memory',
+        ToolName: 'AskUserQuestion',
+        Arguments: { question: 'Bypass?', options: ['Yes', 'No'] },
+      },
+      {
+        ServerName: 'imcodes-memory',
+        ToolName: 'ask_user',
+        Arguments: { questions: liveQuestions },
+        unknownField: true,
+      },
+      {
+        ServerName: 'imcodes-memory',
+        ToolName: 'ask_user',
+        Arguments: { questions: liveQuestions },
+        toolSummary: 123,
+      },
+    ]) {
+      expect(resolveAskQuestionToolCall('MCP Tool ask_user', bypassAttempt)?.questions).toEqual([]);
+      expect(extractAskQuestionsFromToolCallPayload({ tool: 'MCP Tool ask_user', input: bypassAttempt })).toEqual([]);
+    }
+    expect(resolveAskQuestionToolCall('call_mcp_tool', {
+      ServerName: 'imcodes-memory',
+      ToolName: 'ask_user',
+      Arguments: { questions: liveQuestions },
+      unknownOuter: true,
+    })?.questions).toEqual([]);
+    expect(extractAskQuestionsFromToolCallPayload({
+      tool: 'call_mcp_tool',
+      input: {
+        ServerName: 'imcodes-memory',
+        ToolName: 'ask_user',
+        Arguments: { questions: liveQuestions },
+        unknownOuter: true,
+      },
+    })).toEqual([]);
+
+    // Existing call_mcp_tool wrapping native AskUserQuestion still preserves permissive extraction
+    expect(resolveAskQuestionToolCall('call_mcp_tool', {
+      ToolName: 'AskUserQuestion',
+      Arguments: { question: 'Pick?', options: ['A', 'B'] },
+    })?.questions).toEqual([{ question: 'Pick?', options: [{ label: 'A' }, { label: 'B' }] }]);
   });
 
   it('normalizes OpenCode multiple + Copilot choices and parses ordered answers', () => {

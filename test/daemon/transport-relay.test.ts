@@ -3077,6 +3077,31 @@ describe('transport-relay (timeline-emitter based)', () => {
         input: { ServerName: 'imcodes-memory', ToolName: 'search_memory', Arguments: { query: 'test' } },
         output: '{"results":[]}',
       });
+      // Outer "MCP Tool ask_user" wrapping mismatched inner native alias or unexpected outer key MUST fail closed to tool.call
+      fireTool('sess-agy-mcp', {
+        id: 'call_ask_bypass_mismatch',
+        name: 'MCP Tool ask_user',
+        status: 'complete',
+        input: {
+          ServerName: 'imcodes-memory',
+          ToolName: 'ask_question',
+          Arguments: { questions: liveQuestions, unknownField: true },
+          toolSummary: 123,
+        },
+        output: 'validation_failed',
+      });
+      fireTool('sess-agy-mcp', {
+        id: 'call_ask_bypass_outer_key',
+        name: 'MCP Tool ask_user',
+        status: 'complete',
+        input: {
+          ServerName: 'imcodes-memory',
+          ToolName: 'ask_user',
+          Arguments: { questions: liveQuestions },
+          unknownField: true,
+        },
+        output: 'validation_failed',
+      });
 
       const askCalls = emitMock.mock.calls.filter((c) => c[1] === 'ask.question');
       expect(askCalls).toHaveLength(1);
@@ -3088,8 +3113,12 @@ describe('transport-relay (timeline-emitter based)', () => {
           options: [{ label: 'Option A (Recommended)' }, { label: 'Option B' }],
         }],
       });
-      expect(emitMock.mock.calls.filter((c) => c[1] === 'tool.call').map((c) => c[2].toolCallId)).toEqual(['call_search_mem']);
-      expect(emitMock.mock.calls.filter((c) => c[1] === 'tool.result')).toHaveLength(1);
+      expect(emitMock.mock.calls.filter((c) => c[1] === 'tool.call').map((c) => c[2].toolCallId)).toEqual([
+        'call_search_mem',
+        'call_ask_bypass_mismatch',
+        'call_ask_bypass_outer_key',
+      ]);
+      expect(emitMock.mock.calls.filter((c) => c[1] === 'tool.result')).toHaveLength(3);
     });
 
     it('finalizes in-flight assistant.text BEFORE ask.question and deduplicates late delta.final / onComplete with trimEnd or different step messageId', () => {

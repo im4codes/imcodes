@@ -350,6 +350,13 @@ const CALL_MCP_WRAPPER_META_ONLY_KEYS = new Set([
   'name',
   'toolSummary',
 ]);
+const CALL_MCP_WRAPPER_ALLOWED_KEYS = new Set([
+  ...CALL_MCP_WRAPPER_META_ONLY_KEYS,
+  'Arguments',
+  'arguments',
+  'args',
+  'input',
+]);
 
 function parseJsonPlainObject(value: unknown): Record<string, unknown> | null {
   let candidate: unknown = value;
@@ -388,15 +395,35 @@ function isCallMcpWrapperRecord(record: Record<string, unknown>): boolean {
   return hasWrapperArgKey(record) || hasOnlyKeys(record, CALL_MCP_WRAPPER_META_ONLY_KEYS);
 }
 
-function resolveCallMcpWrapperRecord(record: Record<string, unknown>): ResolvedAskQuestionToolCall | null {
+function resolveCallMcpWrapperRecord(
+  record: Record<string, unknown>,
+  outerName?: unknown,
+): ResolvedAskQuestionToolCall | null {
   const wrappedName = record.ToolName ?? record.toolName ?? record.tool ?? record.name;
   const wrappedCanonical = canonicalAskQuestionToolName(wrappedName);
   if (!wrappedCanonical) return null;
+
+  const outerIsMcpAskUser = isMcpAskUserToolName(outerName);
+  const wrappedIsMcpAskUser = isMcpAskUserToolName(wrappedName);
   const wrappedArgs = record.Arguments ?? record.arguments ?? record.args ?? record.input;
-  const isMcpAskUser = isMcpAskUserToolName(wrappedName);
-  if (isMcpAskUser) {
-    const invalidOuterToolSummary = record.toolSummary !== undefined && typeof record.toolSummary !== 'string';
-    const parsed = !invalidOuterToolSummary && wrappedArgs !== undefined
+
+  if (outerIsMcpAskUser || wrappedIsMcpAskUser) {
+    // Preserve outer strict ask_user identity: reject mismatched non-ask_user inner aliases,
+    // unexpected outer wrapper keys, and non-string outer toolSummary before validating Arguments.
+    const invalidOuter =
+      (outerIsMcpAskUser && !wrappedIsMcpAskUser)
+      || !hasOnlyKeys(record, CALL_MCP_WRAPPER_ALLOWED_KEYS)
+      || (record.toolSummary !== undefined && typeof record.toolSummary !== 'string');
+    if (invalidOuter) {
+      return {
+        canonicalToolName: outerIsMcpAskUser ? (canonicalAskQuestionToolName(outerName) ?? wrappedCanonical) : wrappedCanonical,
+        questions: [],
+        isWrapper: true,
+        isMcpAskUser: true,
+        inputForEmptyCheck: record,
+      };
+    }
+    const parsed = wrappedArgs !== undefined
       ? parseMcpAskUserInput(stripAskUserHostWrapperFields(wrappedArgs))
       : { ok: false as const, error: '' };
     return {
@@ -404,11 +431,10 @@ function resolveCallMcpWrapperRecord(record: Record<string, unknown>): ResolvedA
       questions: parsed.ok ? parsed.questions : [],
       isWrapper: true,
       isMcpAskUser: true,
-      inputForEmptyCheck: invalidOuterToolSummary
-        ? record
-        : (wrappedArgs !== undefined ? stripAskUserHostWrapperFields(wrappedArgs) : wrappedArgs),
+      inputForEmptyCheck: wrappedArgs !== undefined ? stripAskUserHostWrapperFields(wrappedArgs) : wrappedArgs,
     };
   }
+
   return {
     canonicalToolName: wrappedCanonical,
     questions: extractAskQuestionsFromToolInput(wrappedArgs),
@@ -429,7 +455,7 @@ export function resolveAskQuestionToolCall(
       : extractInlineJsonSlice(name);
     const parsedWrapper = parseJsonPlainObject(candidateInput);
     if (parsedWrapper && isCallMcpWrapperRecord(parsedWrapper)) {
-      return resolveCallMcpWrapperRecord(parsedWrapper);
+      return resolveCallMcpWrapperRecord(parsedWrapper, name);
     }
     const isMcpAskUser = isMcpAskUserToolName(name);
     if (isMcpAskUser) {
@@ -463,7 +489,7 @@ export function resolveAskQuestionToolCall(
     : extractInlineJsonSlice(name);
   const record = parseJsonPlainObject(wrapperInput);
   if (!record) return null;
-  return resolveCallMcpWrapperRecord(record);
+  return resolveCallMcpWrapperRecord(record, name);
 }
 
 function isCallMcpToolName(name: unknown): boolean {
@@ -654,16 +680,12 @@ export function extractAskQuestionsFromToolInput(rawInput: unknown): AskQuestion
 }
 
 export function extractAskQuestionsFromToolName(name: unknown): AskQuestionItem[] {
-  if (isCallMcpToolName(name)) {
+  if (isCallMcpToolName(name) || isMcpAskUserToolName(name)) {
     return resolveAskQuestionToolCall(name, undefined)?.questions ?? [];
   }
   if (canonicalAskQuestionToolName(name) === null || typeof name !== 'string') return [];
   const slice = extractInlineJsonSlice(name);
   if (!slice) return [];
-  if (isMcpAskUserToolName(name)) {
-    const parsed = parseMcpAskUserInput(stripAskUserHostWrapperFields(slice));
-    return parsed.ok ? parsed.questions : [];
-  }
   return extractAskQuestionsFromToolInput(slice);
 }
 
