@@ -367,6 +367,69 @@ describe('installLocalControlledNodeOnBind', () => {
     }
   });
 
+  it('hides PowerShell windows during non-interactive Windows controlled-node installs (admin and RunAs)', async () => {
+    for (const isAdmin of [false, true]) {
+      const tempRoot = await makeTempDir();
+      const { fetchImpl } = makeMintAndScriptFetch({
+        scriptBody: PS_SCRIPT,
+        installCommand: `irm https://app.example.test/i/${INSTALL_CODE} | iex`,
+      });
+      const ran: Array<{ file: string; args: readonly string[]; extraEnv?: Record<string, string> }> = [];
+      const outcome = await installLocalControlledNodeOnBind(
+        {
+          workerUrl: 'https://app.example.test',
+          apiKey: 'win-api-key',
+          serverId: 'srv_win_hidden',
+          isRebind: false,
+        },
+        {
+          platform: 'win32',
+          arch: 'x64',
+          env: { SystemRoot: 'C:\\Windows' },
+          tempRoot,
+          identityPaths: [join(tempRoot, 'none.json')],
+          fetchImpl,
+          runCommand: async (file, args, opts) => {
+            ran.push({ file, args, extraEnv: opts.extraEnv });
+          },
+          isRoot: () => isAdmin,
+          isInteractiveTty: () => false,
+          isScoped: () => false,
+          log: () => {},
+          warn: () => {},
+        },
+      );
+
+      expect(outcome).toEqual({ status: 'installed', os: 'win', arch: 'x64' });
+      expect(ran).toHaveLength(1);
+      if (isAdmin) {
+        expect(ran[0]!.args).toEqual([
+          '-NoProfile',
+          '-NonInteractive',
+          '-WindowStyle',
+          'Hidden',
+          '-ExecutionPolicy',
+          'Bypass',
+          '-File',
+          expect.stringMatching(/install\.ps1$/),
+          '-ImcodesNonInteractive',
+        ]);
+      } else {
+        expect(ran[0]!.args.slice(0, 5)).toEqual([
+          '-NoProfile',
+          '-NonInteractive',
+          '-WindowStyle',
+          'Hidden',
+          '-EncodedCommand',
+        ]);
+        const decoded = Buffer.from(ran[0]!.args[5]!, 'base64').toString('utf16le');
+        expect(decoded).toContain('-NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass');
+        expect(decoded).toContain('-Verb RunAs -WindowStyle Hidden -PassThru -Wait');
+      }
+      expect(readdirSync(tempRoot)).toEqual([]);
+    }
+  });
+
   it('skips cleanly for scoped instances or --skip-controlled-node without touching system paths or network', async () => {
     const tempRoot = await makeTempDir();
     const identityPath = join(tempRoot, 'public-identity.json');

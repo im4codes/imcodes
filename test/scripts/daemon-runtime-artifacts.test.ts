@@ -42,6 +42,7 @@ import {
 import {
   buildCrossDarwinNpmCiInvocation,
   buildCrossDarwinPrebuildInvocation,
+  buildRuntimePackageJson,
   sh as buildDaemonRuntimeSh,
   verifyStagedDarwinNativeBinaries,
 } from '../../scripts/build-daemon-runtime.mjs';
@@ -1156,5 +1157,24 @@ describe('Windows .cmd/.bat command invocation resolution', () => {
     await expect(verifyDaemonRuntimeManifest(manifestPath, {
       expectedArch: 'arm64',
     })).rejects.toThrow(/arch mismatch/);
+  });
+
+  it('stamps normalized buildVersion into packaged daemon-runtime package.json when provided', () => {
+    const srcPkg = {
+      name: 'imcodes',
+      version: '0.1.2',
+      description: 'test',
+      license: 'MIT',
+      bin: { imcodes: './dist/src/index.js' },
+      type: 'module',
+      main: './dist/src/index.js',
+      engines: { node: '>=22' },
+      dependencies: {},
+    };
+    const stamped = JSON.parse(buildRuntimePackageJson(srcPkg, '2026.12.9502-dev.8095'));
+    expect(stamped.version).toBe('2026.12.9502-dev.8095');
+
+    const fallback = JSON.parse(buildRuntimePackageJson(srcPkg));
+    expect(fallback.version).toBe('0.1.2');
   });
 });

@@ -341,7 +341,12 @@ const defaultRunCommand: BindControlledNodeCommandRunner = (file, args, options)
     execFile(
       file,
       [...args],
-      { timeout: options.timeoutMs, maxBuffer: 8 * 1024 * 1024, env },
+      {
+        timeout: options.timeoutMs,
+        maxBuffer: 8 * 1024 * 1024,
+        ...(process.platform === 'win32' && !options.interactive ? { windowsHide: true } : {}),
+        env,
+      },
       (error, _stdout, stderr) => {
         if (error) reject(Object.assign(error, { stderr: String(stderr ?? '') }));
         else resolve();
@@ -381,9 +386,12 @@ export async function runBindControlledNodeScript(input: {
     const psExe = windowsPowerShellExe(env);
     if (isRoot) {
       try {
+        const rootArgs = isInteractiveTty
+          ? ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', scriptPath, '-ImcodesNonInteractive']
+          : ['-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-ExecutionPolicy', 'Bypass', '-File', scriptPath, '-ImcodesNonInteractive'];
         await runCommand(
           psExe,
-          ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', scriptPath, '-ImcodesNonInteractive'],
+          rootArgs,
           { timeoutMs: INSTALL_TIMEOUT_MS, interactive: isInteractiveTty },
         );
         return 'ok';
@@ -392,20 +400,26 @@ export async function runBindControlledNodeScript(input: {
       }
     }
     // Wait for elevated child completion via RunAs -PassThru -Wait instead of returning detached.
+    // When invoked non-interactively (e.g. from PC App), hide both the outer and UAC-elevated shells.
+    const hiddenArg = isInteractiveTty ? '' : ' -NonInteractive -WindowStyle Hidden';
+    const hiddenStartProc = isInteractiveTty ? '' : ' -WindowStyle Hidden';
     const launcherScript = [
       '$ErrorActionPreference = "Stop"',
       '$ps = $env:IMCODES_POWERSHELL_EXE',
       '$script = $env:IMCODES_NODE_INSTALL_SCRIPT',
       'if ([string]::IsNullOrWhiteSpace($ps) -or [string]::IsNullOrWhiteSpace($script)) { exit 2 }',
       'if (-not (Test-Path -LiteralPath $script)) { exit 2 }',
-      '$argLine = \'-NoProfile -ExecutionPolicy Bypass -File "\' + $script + \'" -ImcodesNonInteractive\'',
-      '$p = Start-Process -FilePath $ps -ArgumentList $argLine -Verb RunAs -PassThru -Wait',
+      `$argLine = '-NoProfile${hiddenArg} -ExecutionPolicy Bypass -File "' + $script + '" -ImcodesNonInteractive'`,
+      `$p = Start-Process -FilePath $ps -ArgumentList $argLine -Verb RunAs${hiddenStartProc} -PassThru -Wait`,
       'if (-not $p) { exit 1 }',
       'exit $p.ExitCode',
     ].join('; ');
     const encoded = Buffer.from(launcherScript, 'utf16le').toString('base64');
+    const outerArgs = isInteractiveTty
+      ? ['-NoProfile', '-NonInteractive', '-EncodedCommand', encoded]
+      : ['-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-EncodedCommand', encoded];
     try {
-      await runCommand(psExe, ['-NoProfile', '-NonInteractive', '-EncodedCommand', encoded], {
+      await runCommand(psExe, outerArgs, {
         timeoutMs: INSTALL_TIMEOUT_MS,
         extraEnv: {
           IMCODES_POWERSHELL_EXE: psExe,

@@ -196,6 +196,7 @@ const defaultRunCommand: PcAppLocalNodeCommandRunner = (file, args, timeoutMs, e
       {
         timeout: timeoutMs,
         maxBuffer: 8 * 1024 * 1024,
+        ...(process.platform === 'win32' ? { windowsHide: true } : {}),
         ...(extraEnv ? { env: { ...process.env, ...extraEnv } } : {}),
       },
       (error, _stdout, stderr) => {
@@ -233,14 +234,14 @@ async function runElevatedInstallScript(
       '$script = $env:IMCODES_NODE_INSTALL_SCRIPT',
       'if ([string]::IsNullOrWhiteSpace($ps) -or [string]::IsNullOrWhiteSpace($script)) { exit 2 }',
       'if (-not (Test-Path -LiteralPath $script)) { exit 2 }',
-      '$argLine = \'-NoProfile -ExecutionPolicy Bypass -File "\' + $script + \'" -ImcodesNonInteractive\'',
-      '$p = Start-Process -FilePath $ps -ArgumentList $argLine -Verb RunAs -PassThru -Wait',
+      '$argLine = \'-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File "\' + $script + \'" -ImcodesNonInteractive\'',
+      '$p = Start-Process -FilePath $ps -ArgumentList $argLine -Verb RunAs -WindowStyle Hidden -PassThru -Wait',
       'if (-not $p) { exit 1 }',
       'exit $p.ExitCode',
     ].join('; ');
     const encoded = Buffer.from(launcherScript, 'utf16le').toString('base64');
     try {
-      await run(psExe, ['-NoProfile', '-NonInteractive', '-EncodedCommand', encoded], INSTALL_TIMEOUT_MS, {
+      await run(psExe, ['-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-EncodedCommand', encoded], INSTALL_TIMEOUT_MS, {
         IMCODES_POWERSHELL_EXE: psExe,
         IMCODES_NODE_INSTALL_SCRIPT: scriptPath,
       });

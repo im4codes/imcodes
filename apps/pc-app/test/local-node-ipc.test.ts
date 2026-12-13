@@ -173,9 +173,12 @@ describe('PC App local controlled-node IPC', () => {
       return new Response('', { status: 404 });
     });
     const runCommand = vi.fn(async (_file: string, args: readonly string[], _timeout: number, extraEnv?: Record<string, string>) => {
+      expect(args.slice(0, 5)).toEqual(['-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-EncodedCommand']);
       const encoded = args[args.length - 1]!;
       const decoded = Buffer.from(encoded, 'base64').toString('utf16le');
       expect(decoded).toContain('$env:IMCODES_NODE_INSTALL_SCRIPT');
+      expect(decoded).toContain('-WindowStyle Hidden');
+      expect(decoded).toContain('-Verb RunAs -WindowStyle Hidden -PassThru -Wait');
       expect(decoded).toContain('-ImcodesNonInteractive');
       expect(decoded).not.toContain(dir);
       expect(extraEnv?.IMCODES_NODE_INSTALL_SCRIPT).toContain('.ps1');
@@ -404,9 +407,8 @@ describe('PC App local controlled-node IPC', () => {
     expect(res.ok).toBe(true);
     expect(seenCmds).toHaveLength(1);
     expect(seenCmds[0].file).toMatch(/powershell\.exe$/i);
-    expect(seenCmds[0].args[0]).toBe('-NoProfile');
-    expect(seenCmds[0].args[2]).toBe('-EncodedCommand');
-    const psScript = Buffer.from(seenCmds[0].args[3]!, 'base64').toString('utf16le');
+    expect(seenCmds[0].args.slice(0, 5)).toEqual(['-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-EncodedCommand']);
+    const psScript = Buffer.from(seenCmds[0].args[5]!, 'base64').toString('utf16le');
     expect(psScript).toContain('$env:IMCODES_NODE_INSTALL_SCRIPT');
     expect(psScript).toContain('$argLine =');
     expect(psScript).toContain('-ArgumentList $argLine');

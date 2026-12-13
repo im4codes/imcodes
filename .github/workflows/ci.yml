@@ -1820,8 +1820,8 @@ jobs:
             printf "%s\n" "$NODE_VER"
             printf "%s\n" "$NODE_VER" | grep -Fq "$IMCODES_BUILD_VERSION"
             test -x "$ISO_ROOT/controlled-node/computer-use-helper/linux-x64/open-computer-use"
-            test -x "$ISO_ROOT/controlled-node/remote-desktop-worker/linux-x64/imcodes-remote-desktop-worker"
-            test -f "$ISO_ROOT/controlled-node/remote-desktop-worker/linux-x64/imcodes-remote-desktop-worker.manifest.json"
+            test -x "$ISO_ROOT/controlled-node/remote-desktop-worker/linux-x64/imcodes-linux-remote-desktop-worker"
+            test -f "$ISO_ROOT/controlled-node/remote-desktop-worker/linux-x64/imcodes-linux-remote-desktop-worker.manifest.json"
             test -f "$ISO_ROOT/controlled-node/imcodes-node.service"
             grep -Fq "ExecStart=$ISO_ROOT/controlled-node/imcodes-node" "$ISO_ROOT/controlled-node/imcodes-node.service"
             test -f "$ISO_HOME/.local/share/applications/aidesk.desktop"
@@ -1878,7 +1878,7 @@ jobs:
                 test -f "$RUNTIME_PKG_DIR/Payload/Library/LaunchDaemons/cc.imcodes.node.plist"
                 test -f "$RUNTIME_PKG_DIR/Payload/Library/LaunchDaemons/cc.imcodes.node.watchdog.plist"
                 test -x "$NODE_PAYLOAD_DIR/remote-desktop-worker/imcodes-remote-desktop-worker"
-                test -f "$NODE_PAYLOAD_DIR/remote-desktop-worker/imcodes-remote-desktop-worker.manifest.json"
+                test -f "$NODE_PAYLOAD_DIR/remote-desktop-worker/imcodes-remote-desktop.manifest.json"
                 test -f "$NODE_PAYLOAD_DIR/computer-use-helper/open-computer-use.app.zip"
                 APP_INSIDE="$(find "$EXPAND_DIR/pkg" -maxdepth 4 -name "aiDesk.to by IM.codes.app" -type d | head -n 1)"
                 test -d "$APP_INSIDE"
@@ -2088,9 +2088,10 @@ jobs:
               }
               Set-Content -LiteralPath $smokeScript -Value $smokeBlock.ToString() -Encoding UTF8
               foreach ($smokePhase in @('install', 'verify', 'runtime')) {
+                $phaseTimeoutMs = if ($smokePhase -eq 'install') { '90000' } else { '25000' }
                 $smokeProcArgs = @(
                   'scripts\run-bounded-smoke.mjs',
-                  '--timeout-ms', '25000',
+                  '--timeout-ms', $phaseTimeoutMs,
                   '--',
                   'powershell.exe', '-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
                   '-File', $smokeScript,

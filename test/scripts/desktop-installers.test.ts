@@ -705,7 +705,8 @@ ${programArgs.map((arg) => `    <string>${arg}</string>`).join('\n')}
     expect(Number(linuxTimeoutMatch![1])).toBeLessThan(30_000);
     expect(linuxRun).toContain('"$ISO_ROOT/controlled-node/imcodes-node" --version');
     expect(linuxRun).toContain('$ISO_ROOT/controlled-node/computer-use-helper/linux-x64/open-computer-use');
-    expect(linuxRun).toContain('$ISO_ROOT/controlled-node/remote-desktop-worker/linux-x64/imcodes-remote-desktop-worker');
+    expect(linuxRun).toContain('$ISO_ROOT/controlled-node/remote-desktop-worker/linux-x64/imcodes-linux-remote-desktop-worker');
+    expect(linuxRun).toContain('$ISO_ROOT/controlled-node/remote-desktop-worker/linux-x64/imcodes-linux-remote-desktop-worker.manifest.json');
     expect(linuxRun).toContain('$ISO_ROOT/controlled-node/imcodes-node.service');
     expect(linuxRun).toContain('$ISO_HOME/.local/share/applications/aidesk.desktop');
     expect(linuxRun.indexOf('"$ISO_ROOT/controlled-node/imcodes-node" --version'))
@@ -720,6 +721,8 @@ ${programArgs.map((arg) => `    <string>${arg}</string>`).join('\n')}
     expect(macRun).toContain('cc.imcodes.node.plist');
     expect(macRun).toContain('cc.imcodes.node.watchdog.plist');
     expect(macRun).toContain('"$NODE_BIN_INSIDE" --version');
+    expect(macRun).toContain('$NODE_PAYLOAD_DIR/remote-desktop-worker/imcodes-remote-desktop-worker');
+    expect(macRun).toContain('$NODE_PAYLOAD_DIR/remote-desktop-worker/imcodes-remote-desktop.manifest.json');
     expect(macRun).toContain('Contents/Helpers/OpenComputerUse');
     expect(macRun).toContain('Contents/MacOS/aidesk-agent" --aidesk-ui-log');
     // Host-arch check must never skip Phase A when phase-a-runner.sh is missing from the final pkg.
@@ -743,9 +746,8 @@ ${programArgs.map((arg) => `    <string>${arg}</string>`).join('\n')}
 
     const winRun = steps.find((s) => (s.name ?? '').includes('Windows Inno Setup'))?.run ?? '';
     expect(winRun).toContain('scripts\\run-bounded-smoke.mjs');
-    const winTimeoutMatch = /'--timeout-ms',\s*'(\d+)'/u.exec(winRun);
-    expect(winTimeoutMatch).not.toBeNull();
-    expect(Number(winTimeoutMatch![1])).toBeLessThan(30_000);
+    expect(winRun).toContain("$phaseTimeoutMs = if ($smokePhase -eq 'install') { '90000' } else { '25000' }");
+    expect(winRun).toContain("'--timeout-ms', $phaseTimeoutMs");
     // Windows smoke runs the compiled Inno Setup .exe directly with a spaced path + quoted params (no raw Copy-Item bypass).
     expect(winRun).toContain("('imcodes win inst-' +");
     expect(winRun).toContain('Start-Process -FilePath $ExeInstaller -ArgumentList');

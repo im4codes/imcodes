@@ -196,10 +196,10 @@ async function resolveNodeBinary({ targetInfo, nodeVersion, nodeBinOverride, wor
   };
 }
 
-function buildRuntimePackageJson(sourcePackageJson) {
+export function buildRuntimePackageJson(sourcePackageJson, buildVersion) {
   const pkg = {
     name: sourcePackageJson.name,
-    version: sourcePackageJson.version,
+    version: buildVersion || sourcePackageJson.version,
     description: sourcePackageJson.description,
     license: sourcePackageJson.license,
     ...(sourcePackageJson.repository ? { repository: sourcePackageJson.repository } : {}),
@@ -635,7 +635,7 @@ async function main() {
 
     const packageDir = join(stageDir, 'package');
     mkdirSync(packageDir, { recursive: true });
-    writeFileSync(join(packageDir, 'package.json'), buildRuntimePackageJson(packageJson));
+    writeFileSync(join(packageDir, 'package.json'), buildRuntimePackageJson(packageJson, buildVersion));
     cpSync(join(repoRoot, 'dist'), join(packageDir, 'dist'), {
       recursive: true,
       dereference: false,
