@@ -1395,6 +1395,51 @@ describe('welcome-session-bootstrap', () => {
       expect(newRuntime.serverClose).not.toHaveBeenCalled();
       expect(hungConnect.serverClose).not.toHaveBeenCalled();
       await providerRegistry.disconnectAll();
+
+      // 5) Hung close gate on timed-out probe instance MUST release runSerialized within cleanupTimeoutMs
+      // so subsequent real ensureProviderConnected proceeds immediately, and late gate release cannot clobber replacement!
+      let releaseOldCloseGate!: () => void;
+      const oldCloseGate = new Promise<void>((resolve) => { releaseOldCloseGate = resolve; });
+      const hungCloseRuntime = {
+        client: {
+          provider: { list: vi.fn(() => new Promise(() => {})) },
+          model: { list: vi.fn(() => new Promise(() => {})), default: vi.fn(async () => ({ data: null })) },
+          event: { subscribe: vi.fn(async () => ({ stream: (async function* () {})() })) },
+        } as any,
+        server: {
+          url: 'http://127.0.0.1:42187',
+          close: vi.fn(async () => oldCloseGate),
+        },
+      };
+      openCodeSdkRuntimeHooks.start = vi.fn(async () => hungCloseRuntime);
+
+      const tHungClose = Date.now();
+      const timedOutWithHungClose = await probeWelcomeSdkCandidate('opencode-sdk', {
+        installedAgents: { 'opencode-sdk': { installed: true } },
+        timeoutMs: 20,
+        cleanupTimeoutMs: 25,
+        ensureProviderConnected: (id, cfg, opts) => providerRegistry.ensureProviderConnected(id, cfg, { ...opts, probe: true }),
+        disconnectOwnedProvider: (id, provider, cleanupMs) => providerRegistry.disconnectOwnedProbeProvider(id, provider, cleanupMs),
+      });
+      expect(timedOutWithHungClose).toBeNull();
+      expect(Date.now() - tHungClose).toBeLessThan(150);
+
+      // Even while oldCloseGate is STILL hanging, a real user ensureProviderConnected MUST connect replacement runtime immediately
+      const freshAfterHungClose = makeMockRuntime(42188);
+      const replacementStartSpy = vi.fn(async () => freshAfterHungClose.runtime);
+      openCodeSdkRuntimeHooks.start = replacementStartSpy;
+      const tReplacement = Date.now();
+      const replacementUserProvider = await providerRegistry.ensureProviderConnected('opencode-sdk', {});
+      expect(Date.now() - tReplacement).toBeLessThan(150);
+      expect(replacementStartSpy).toHaveBeenCalledTimes(1);
+      expect(providerRegistry.getProvider('opencode-sdk')).toBe(replacementUserProvider);
+
+      // Now release the old close gate and flush microtasks: replacement instance MUST remain live and untouched
+      releaseOldCloseGate();
+      await new Promise((r) => setTimeout(r, 20));
+      expect(providerRegistry.getProvider('opencode-sdk')).toBe(replacementUserProvider);
+      expect(freshAfterHungClose.serverClose).not.toHaveBeenCalled();
+      await providerRegistry.disconnectAll();
     } finally {
       await providerRegistry.disconnectAll().catch(() => {});
       openCodeSdkRuntimeHooks.start = savedSdkStart;

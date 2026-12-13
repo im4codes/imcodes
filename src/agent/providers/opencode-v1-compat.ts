@@ -1284,6 +1284,7 @@ export class OpenCodeV1CliProvider implements TransportProvider, InteractiveQues
   private modelReasoningMeta = new Map<string, OpenCodeModelReasoningMeta>();
   private lastContextWindowRefreshAt = 0;
   private contextWindowRefreshInFlight = false;
+  private pendingSessionAdmissions = 0;
   private listModelsTimeoutMs: number;
   private approvalTimeoutMs = DEFAULT_APPROVAL_TIMEOUT_MS;
   private deltaCallbacks: Array<(sessionId: string, delta: MessageDelta) => void> = [];
@@ -1309,8 +1310,17 @@ export class OpenCodeV1CliProvider implements TransportProvider, InteractiveQues
     this.listModelsTimeoutMs = positiveNumber(options?.listModelsTimeoutMs) || OPENCODE_V1_LIST_MODELS_TIMEOUT_MS;
   }
 
+  private async withSessionAdmission<T>(fn: () => Promise<T>): Promise<T> {
+    this.pendingSessionAdmissions += 1;
+    try {
+      return await fn();
+    } finally {
+      this.pendingSessionAdmissions = Math.max(0, this.pendingSessionAdmissions - 1);
+    }
+  }
+
   hasActiveSessions(): boolean {
-    return this.sessions.size > 0;
+    return this.sessions.size > 0 || this.pendingSessionAdmissions > 0;
   }
 
   async connect(config: ProviderConfig, externalSignal?: AbortSignal): Promise<void> {
@@ -1427,6 +1437,10 @@ export class OpenCodeV1CliProvider implements TransportProvider, InteractiveQues
   }
 
   async createSession(config: SessionConfig): Promise<string> {
+    return await this.withSessionAdmission(() => this.createSessionInner(config));
+  }
+
+  private async createSessionInner(config: SessionConfig): Promise<string> {
     this.assertConnected();
     if (!this.modelCache) await this.listModels(false);
     const routeId = config.bindExistingKey ?? config.sessionKey;
@@ -1789,13 +1803,15 @@ export class OpenCodeV1CliProvider implements TransportProvider, InteractiveQues
   }
 
   async restoreSession(sessionId: string): Promise<boolean> {
-    const client = this.assertConnected();
-    try {
-      const response = await client.session.get({ path: { id: sessionId }, throwOnError: true });
-      return safeString(response.data?.id) === sessionId;
-    } catch {
-      return false;
-    }
+    return await this.withSessionAdmission(async () => {
+      const client = this.assertConnected();
+      try {
+        const response = await client.session.get({ path: { id: sessionId }, throwOnError: true });
+        return safeString(response.data?.id) === sessionId;
+      } catch {
+        return false;
+      }
+    });
   }
 
   async listSessions(options: RemoteSessionListOptions = {}): Promise<RemoteSessionInfo[]> {

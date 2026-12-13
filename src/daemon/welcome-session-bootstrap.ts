@@ -149,10 +149,14 @@ export interface WelcomeProbeCandidateDeps {
   ensureProviderConnected: (
     id: string,
     config: ProviderConfig,
-    options?: { signal?: AbortSignal; probe?: boolean },
+    options?: { signal?: AbortSignal; probe?: boolean; cleanupTimeoutMs?: number },
   ) => Promise<Pick<TransportProvider, 'listModels'>>;
   disconnectProvider?: (id: string) => Promise<void>;
-  disconnectOwnedProvider?: (id: string, provider: Pick<TransportProvider, 'listModels'>) => Promise<void>;
+  disconnectOwnedProvider?: (
+    id: string,
+    provider: Pick<TransportProvider, 'listModels'>,
+    cleanupTimeoutMs?: number,
+  ) => Promise<void>;
   timeoutMs?: number;
   cleanupTimeoutMs?: number;
   onDiagnostic?: (reason: string) => void;
@@ -180,7 +184,7 @@ export interface WelcomeBootstrapDeps {
   ensureProviderConnected?: (
     id: string,
     config: ProviderConfig,
-    options?: { signal?: AbortSignal; probe?: boolean },
+    options?: { signal?: AbortSignal; probe?: boolean; cleanupTimeoutMs?: number },
   ) => Promise<Pick<TransportProvider, 'listModels'>>;
   disconnectProvider?: (id: string) => Promise<void>;
   launchSession?: (opts: {
@@ -251,13 +255,14 @@ export async function probeWelcomeSdkCandidate(
   let modelList: ProviderModelList | null = null;
 
   const cleanupProviderInstance = async (instance?: Pick<TransportProvider, 'listModels'>) => {
-    const promise = instance && deps.disconnectOwnedProvider
-      ? deps.disconnectOwnedProvider(providerId, instance)
-      : (!deps.disconnectOwnedProvider && deps.disconnectProvider)
-        ? deps.disconnectProvider(providerId)
-        : undefined;
-    if (!promise) return;
-    await withBoundedTimeout(promise.catch(() => {}), cleanupTimeoutMs);
+    if (instance && deps.disconnectOwnedProvider) {
+      const ownPromise = deps.disconnectOwnedProvider(providerId, instance, cleanupTimeoutMs);
+      await withBoundedTimeout(ownPromise.catch(() => {}), cleanupTimeoutMs + 50);
+      return;
+    }
+    if (!deps.disconnectOwnedProvider && deps.disconnectProvider) {
+      await withBoundedTimeout(deps.disconnectProvider(providerId).catch(() => {}), cleanupTimeoutMs);
+    }
   };
 
   try {
@@ -266,6 +271,7 @@ export async function probeWelcomeSdkCandidate(
         const connectPromise = deps.ensureProviderConnected(providerId, {}, {
           signal: probeAbort.signal,
           probe: true,
+          cleanupTimeoutMs,
         });
         void connectPromise.then(
           (lateProvider) => {
@@ -611,11 +617,12 @@ async function runBootstrap(
   }
 
   const connect = deps?.ensureProviderConnected
-    ?? ((id: string, cfg: ProviderConfig, opts?: { signal?: AbortSignal; probe?: boolean }) =>
+    ?? ((id: string, cfg: ProviderConfig, opts?: { signal?: AbortSignal; probe?: boolean; cleanupTimeoutMs?: number }) =>
       ensureProviderConnected(id, cfg, { ...opts, probe: true }));
   const disconnect = deps?.disconnectProvider;
   const disconnectOwned = !deps?.ensureProviderConnected && !deps?.disconnectProvider
-    ? ((id: string, provider: Pick<TransportProvider, 'listModels'>) => disconnectOwnedProbeProvider(id, provider))
+    ? ((id: string, provider: Pick<TransportProvider, 'listModels'>, cleanupTimeoutMs?: number) =>
+        disconnectOwnedProbeProvider(id, provider, cleanupTimeoutMs))
     : undefined;
   const primaryTimeoutMs = deps?.probeTimeoutMs ?? DEFAULT_PROBE_TIMEOUT_MS;
   const fallbackTimeoutMs = deps?.fallbackProbeTimeoutMs ?? deps?.probeTimeoutMs ?? DEFAULT_FALLBACK_PROBE_TIMEOUT_MS;

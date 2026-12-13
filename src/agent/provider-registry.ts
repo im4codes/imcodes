@@ -24,6 +24,8 @@ export interface EnsureProviderConnectedOptions {
   signal?: AbortSignal;
   /** True when connecting purely for a speculative probe (e.g. Welcome bootstrap). */
   probe?: boolean;
+  /** Bound in ms for abort-triggered disconnect cleanup inside the registry lock. */
+  cleanupTimeoutMs?: number;
 }
 
 interface PendingEnsureEntry {
@@ -109,6 +111,7 @@ export async function ensureProviderConnected(
       await connectProviderUnlocked(id, config, {
         signal: connectAbort.signal,
         markShared: () => created.sharedWaiters > 0,
+        cleanupTimeoutMs: options?.cleanupTimeoutMs,
       });
       const connected = providers.get(id);
       if (!connected) throw new Error(`Provider failed to connect: ${id}`);
@@ -243,7 +246,7 @@ async function raceConnectAbort<T>(
 async function connectProviderUnlocked(
   id: string,
   config: ProviderConfig,
-  opts?: { signal?: AbortSignal; markShared?: () => boolean },
+  opts?: { signal?: AbortSignal; markShared?: () => boolean; cleanupTimeoutMs?: number },
 ): Promise<void> {
   if (opts?.signal?.aborted) {
     throw new Error(`Provider ensure aborted: ${id}`);
@@ -257,8 +260,9 @@ async function connectProviderUnlocked(
   }
 
   const provider = await createProvider(id, config);
+  const cleanupBoundMs = opts?.cleanupTimeoutMs ?? PROBE_CONNECT_ABORT_DISCONNECT_BOUND_MS;
   if (opts?.signal?.aborted) {
-    await boundedPromise(Promise.resolve(provider.disconnect()).catch(() => {}), PROBE_CONNECT_ABORT_DISCONNECT_BOUND_MS);
+    await boundedPromise(Promise.resolve(provider.disconnect()).catch(() => {}), cleanupBoundMs);
     throw new Error(`Provider ensure aborted: ${id}`);
   }
   let connectSettled = false;
@@ -282,7 +286,7 @@ async function connectProviderUnlocked(
   } catch (err) {
     await boundedPromise(
       Promise.resolve(provider.disconnect()).catch(() => {}),
-      opts?.signal?.aborted ? PROBE_CONNECT_ABORT_DISCONNECT_BOUND_MS : undefined,
+      opts?.signal?.aborted ? cleanupBoundMs : undefined,
     );
     throw err;
   }
@@ -355,6 +359,7 @@ export function disconnectProvider(id: string): Promise<void> {
 export function disconnectOwnedProbeProvider(
   id: string,
   expectedProvider: Pick<TransportProvider, 'listModels'>,
+  cleanupTimeoutMs = PROBE_CONNECT_ABORT_DISCONNECT_BOUND_MS,
 ): Promise<void> {
   return runSerialized(id, async () => {
     const current = providers.get(id);
@@ -364,7 +369,19 @@ export function disconnectOwnedProbeProvider(
     if (sharedProviders.has(current)) {
       return;
     }
-    await disconnectProviderUnlocked(id);
+    markProviderRetiring(current);
+    // Detach immediately before bounded disconnect so late teardown neither holds
+    // runSerialized past cleanupTimeoutMs nor mutates/deletes a replacement instance.
+    if (providers.get(id) === current) {
+      providers.delete(id);
+    }
+    broadcastProviderStatus(id, false);
+    const disconnectPromise = Promise.resolve(current.disconnect())
+      .catch(() => {})
+      .finally(() => {
+        logger.info({ provider: id }, 'Provider disconnected');
+      });
+    await boundedPromise(disconnectPromise, cleanupTimeoutMs);
   });
 }
 

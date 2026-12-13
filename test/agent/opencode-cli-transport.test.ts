@@ -3925,4 +3925,192 @@ describe('opencode-cli transport discovery, classification, and guards', () => {
       resetOpenCodeCliCache();
     }
   });
+
+  it('coordinates fallback boundary with createSession() and restoreSession() in both interleaving orders', async () => {
+    const root = mkTemp();
+    const binDir = join(root, 'admission-bin');
+    mkdirSync(binDir, { recursive: true });
+    makeFakeExecutable(binDir, 'opencode', '#!/bin/sh\necho "1.18.4"\n');
+    const savedPath = process.env.PATH;
+    const savedTransport = process.env.IMCODES_OPENCODE_TRANSPORT;
+    const savedBin = process.env.OPENCODE_BIN;
+    const savedSdkStart = openCodeSdkRuntimeHooks.start;
+    process.env.PATH = `${binDir}:${savedPath ?? ''}`;
+    delete process.env.IMCODES_OPENCODE_TRANSPORT;
+    delete process.env.OPENCODE_BIN;
+    resetOpenCodeCliCache();
+
+    try {
+      // Order 1: fallback starts first; createSession & restoreSession arrive while v1Delegate is already null and embedded is still starting
+      openCodeSdkRuntimeHooks.start = savedSdkStart;
+      openCodeV1RuntimeHooks.start = vi.fn(async (opts) => {
+        const q = createAsyncQueue<Record<string, any>>();
+        opts.signal.addEventListener('abort', q.close, { once: true });
+        return {
+          client: {
+            session: {
+              create: vi.fn(async () => ({ data: { id: 's-v1' } })),
+              get: vi.fn(async () => ({ data: { id: 's-v1' } })),
+              list: vi.fn(async () => ({ data: [] })),
+              message: vi.fn(async () => ({ data: null })),
+              messages: vi.fn(async () => ({ data: [] })),
+              prompt: vi.fn(async () => ({ data: {} })),
+              promptAsync: vi.fn(async () => ({ data: undefined })),
+              abort: vi.fn(async () => ({ data: true })),
+            },
+            provider: { list: vi.fn(async () => ({ data: { connected: [], default: {}, all: [] } })) },
+            event: { subscribe: vi.fn(async () => ({ stream: q.stream })) },
+            postSessionIdPermissionsPermissionId: vi.fn(async () => ({ data: true })),
+          } as any,
+          server: { url: 'http://127.0.0.1:42081', close: vi.fn(async () => {}) },
+        };
+      });
+
+      const order1Provider = new OpenCodeSdkProvider();
+      await order1Provider.connect({ cwd: root } as any);
+
+      let notifyEmbeddedStartEntered!: () => void;
+      const embeddedStartEntered = new Promise<void>((resolve) => { notifyEmbeddedStartEntered = resolve; });
+      let releaseEmbeddedStart!: () => void;
+      const embeddedStartGate = new Promise<void>((resolve) => { releaseEmbeddedStart = resolve; });
+      const embeddedSessionsCreate = vi.fn(async () => ({ id: 'ses-emb-after-fb' }));
+      const embeddedSessionsGet = vi.fn(async ({ sessionID }: { sessionID: string }) => ({ id: sessionID }));
+      openCodeSdkRuntimeHooks.start = vi.fn(async (opts) => {
+        notifyEmbeddedStartEntered();
+        await embeddedStartGate;
+        const eq = createAsyncQueue<Record<string, any>>();
+        opts.signal.addEventListener('abort', eq.close, { once: true });
+        return {
+          client: {
+            sessions: {
+              create: embeddedSessionsCreate,
+              get: embeddedSessionsGet,
+              prompt: vi.fn(async () => ({})),
+            },
+            session: { list: vi.fn(async () => ({ data: [] })), interrupt: vi.fn(async () => ({})) },
+            provider: { list: vi.fn(async () => ({ data: [{ id: 'opencode', name: 'OpenCode', activation: 'enabled' }] })) },
+            model: {
+              list: vi.fn(async () => ({ data: [{ providerID: 'opencode', modelID: 'big-pickle', name: 'Big Pickle', enabled: true, type: 'chat' }] })),
+              default: vi.fn(async () => ({ data: { providerID: 'opencode', modelID: 'big-pickle' } })),
+            },
+            message: { list: vi.fn(async () => ({ data: [] })) },
+            events: { subscribe: vi.fn(async () => eq.stream) },
+          } as any,
+          server: { url: 'http://127.0.0.1:42082', close: vi.fn(async () => { eq.close(); }) },
+        };
+      });
+
+      const fbPromise = order1Provider.listModels(true);
+      await embeddedStartEntered;
+      // Now v1Delegate is already null while embedded server is still starting — neither createSession nor restoreSession may fail with "not connected"
+      const createDuringFb = order1Provider.createSession({ sessionKey: 'r-during-fb', cwd: root });
+      const restoreDuringFb = order1Provider.restoreSession('ses-emb-after-fb');
+      releaseEmbeddedStart();
+      const [fbRes, createdRoute, restoredOk] = await Promise.all([fbPromise, createDuringFb, restoreDuringFb]);
+      expect(fbRes.isAuthenticated).toBe(true);
+      expect(createdRoute).toBe('r-during-fb');
+      expect(embeddedSessionsCreate).toHaveBeenCalledTimes(1);
+      expect(restoredOk).toBe(true);
+      expect(embeddedSessionsGet).toHaveBeenCalledWith({ sessionID: 'ses-emb-after-fb' });
+      await order1Provider.disconnect();
+
+      // Order 2: createSession / restoreSession enters v1 first and is awaiting before sessions.set(); concurrent listModels(true) MUST NOT tear down v1
+      openCodeSdkRuntimeHooks.start = savedSdkStart;
+      resetOpenCodeCliCache();
+      let notifyV1CreateEntered!: () => void;
+      const v1CreateEntered = new Promise<void>((resolve) => { notifyV1CreateEntered = resolve; });
+      let releaseV1Create!: () => void;
+      const v1CreateGate = new Promise<void>((resolve) => { releaseV1Create = resolve; });
+      let notifyV1RestoreEntered!: () => void;
+      const v1RestoreEntered = new Promise<void>((resolve) => { notifyV1RestoreEntered = resolve; });
+      let releaseV1Restore!: () => void;
+      const v1RestoreGate = new Promise<void>((resolve) => { releaseV1Restore = resolve; });
+      const v1ServerClose = vi.fn(async () => {});
+
+      openCodeV1RuntimeHooks.start = vi.fn(async (opts) => {
+        const q = createAsyncQueue<Record<string, any>>();
+        opts.signal.addEventListener('abort', q.close, { once: true });
+        return {
+          client: {
+            session: {
+              create: vi.fn(async () => {
+                notifyV1CreateEntered();
+                await v1CreateGate;
+                return { data: { id: 'ses-v1-admitted' } };
+              }),
+              get: vi.fn(async () => {
+                notifyV1RestoreEntered();
+                await v1RestoreGate;
+                return { data: { id: 'ses-v1-restored' } };
+              }),
+              list: vi.fn(async () => ({ data: [] })),
+              message: vi.fn(async () => ({ data: null })),
+              messages: vi.fn(async () => ({ data: [] })),
+              prompt: vi.fn(async () => ({ data: {} })),
+              promptAsync: vi.fn(async () => ({ data: undefined })),
+              abort: vi.fn(async () => ({ data: true })),
+            },
+            provider: {
+              // Empty unauthenticated list would normally trigger fallback if no session/admission is in flight
+              list: vi.fn(async () => ({ data: { connected: [], default: {}, all: [] } })),
+            },
+            event: { subscribe: vi.fn(async () => ({ stream: q.stream })) },
+            postSessionIdPermissionsPermissionId: vi.fn(async () => ({ data: true })),
+          } as any,
+          server: { url: 'http://127.0.0.1:42083', close: v1ServerClose },
+        };
+      });
+
+      const order2Provider = new OpenCodeSdkProvider();
+      await order2Provider.connect({ cwd: root } as any);
+      const embeddedUnexpectedStart = vi.fn(async () => {
+        throw new Error('embedded fallback must NOT start while v1 admission is in flight');
+      });
+      openCodeSdkRuntimeHooks.start = embeddedUnexpectedStart;
+
+      // 2a: createSession pending before sessions.set -> listModels(true) must leave v1 intact
+      const createFirstPromise = order2Provider.createSession({ sessionKey: 'r-v1-first', cwd: root });
+      await v1CreateEntered;
+      const midCreateList = await order2Provider.listModels(true);
+      expect(midCreateList.isAuthenticated).toBe(false);
+      expect(v1ServerClose).not.toHaveBeenCalled();
+      expect(embeddedUnexpectedStart).not.toHaveBeenCalled();
+      releaseV1Create();
+      await expect(createFirstPromise).resolves.toBe('r-v1-first');
+
+      // 2b: on a fresh unconnected-sessions v1 provider, restoreSession pending -> listModels(true) must leave v1 intact
+      openCodeSdkRuntimeHooks.start = savedSdkStart;
+      const order2RestoreProvider = new OpenCodeSdkProvider();
+      await order2RestoreProvider.connect({ cwd: root } as any);
+      openCodeSdkRuntimeHooks.start = embeddedUnexpectedStart;
+      // Inject v1 sqlite snapshot check via openCodeStorageOwner? Actually restoreSession checks resolveV1VsEmbeddedOwner -> mock db empty unless openCodeStorageOwner or snapshot.
+      // Drive direct v1.restoreSession admission via createSession({ skipCreate: true, resumeId, openCodeStorageOwner: 'v1-cli' }):
+      const restoreFirstPromise = order2RestoreProvider.createSession({
+        sessionKey: 'r-v1-restore-first',
+        cwd: root,
+        skipCreate: true,
+        resumeId: 'ses-v1-restored',
+        openCodeStorageOwner: 'v1-cli',
+      });
+      await v1RestoreEntered;
+      const midRestoreList = await order2RestoreProvider.listModels(true);
+      expect(midRestoreList.isAuthenticated).toBe(false);
+      expect(v1ServerClose).not.toHaveBeenCalled();
+      expect(embeddedUnexpectedStart).not.toHaveBeenCalled();
+      releaseV1Restore();
+      await expect(restoreFirstPromise).resolves.toBe('r-v1-restore-first');
+
+      await order2Provider.disconnect();
+      await order2RestoreProvider.disconnect();
+    } finally {
+      openCodeSdkRuntimeHooks.start = savedSdkStart;
+      if (savedPath !== undefined) process.env.PATH = savedPath;
+      else delete process.env.PATH;
+      if (savedTransport !== undefined) process.env.IMCODES_OPENCODE_TRANSPORT = savedTransport;
+      else delete process.env.IMCODES_OPENCODE_TRANSPORT;
+      if (savedBin !== undefined) process.env.OPENCODE_BIN = savedBin;
+      else delete process.env.OPENCODE_BIN;
+      resetOpenCodeCliCache();
+    }
+  });
 });
