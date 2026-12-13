@@ -14,6 +14,7 @@ import {
   utimesSync,
   writeFileSync,
 } from 'node:fs';
+import { EventEmitter } from 'node:events';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -47,7 +48,7 @@ import { createArchiveFromDir } from '../../scripts/daemon-runtime-artifacts.mjs
 // @ts-expect-error ESM script module
 import { selectDeveloperIdSigningIdentity } from '../../scripts/macos-release-signing.mjs';
 // @ts-expect-error ESM script module
-import { killProcessTree } from '../../scripts/run-bounded-smoke.mjs';
+import { killProcessTree, runBoundedSmoke } from '../../scripts/run-bounded-smoke.mjs';
 
 const tempDirs: string[] = [];
 
@@ -725,6 +726,92 @@ setInterval(() => {}, 1000);
     expect(childKillSignals).toEqual(['SIGKILL']);
     expect(failStderr.join('')).toContain('PID 9898');
     expect(failStderr.join('')).toContain('ETIMEDOUT');
+  });
+
+  it('shares one monotonic cleanup deadline across taskkill and exit wait when root never emits exit', async () => {
+    const sab = new SharedArrayBuffer(4);
+    const view = new Int32Array(sab);
+
+    const makeFakeChild = (pid: number) => {
+      const ee = new EventEmitter() as EventEmitter & {
+        pid: number;
+        exitCode: number | null;
+        signalCode: string | null;
+        killCalled: number;
+        unrefCalled: number;
+        kill: (sig?: string) => boolean;
+        unref: () => void;
+      };
+      ee.pid = pid;
+      ee.exitCode = null;
+      ee.signalCode = null;
+      ee.killCalled = 0;
+      ee.unrefCalled = 0;
+      ee.kill = () => {
+        ee.killCalled += 1;
+        // Intentionally never emit 'exit'.
+        return true;
+      };
+      ee.unref = () => {
+        ee.unrefCalled += 1;
+      };
+      return ee;
+    };
+
+    // Case A: taskkill exhausts the full 150ms cleanup budget and root never emits exit -> zero extra 150ms wait.
+    const childA = makeFakeChild(5151);
+    const stderrA: string[] = [];
+    const startA = performance.now();
+    const codeA = await runBoundedSmoke({
+      timeoutMs: 80,
+      killTimeoutMs: 150,
+      command: 'powershell.exe',
+      args: ['-Command', 'Start-Sleep 60'],
+      platform: 'win32',
+      spawnImpl: () => childA,
+      spawnSyncImpl: () => {
+        Atomics.wait(view, 0, 0, 155);
+        return {
+          status: null,
+          error: Object.assign(new Error('spawnSync taskkill.exe ETIMEDOUT'), { code: 'ETIMEDOUT' }),
+          signal: null,
+          stdout: '',
+          stderr: '',
+        };
+      },
+      stderr: { write: (msg: string) => { stderrA.push(msg); return true; } },
+    });
+    const elapsedA = performance.now() - startA;
+    expect(codeA).toBe(124);
+    expect(childA.killCalled).toBe(1);
+    expect(childA.unrefCalled).toBe(1);
+    // Old double-budget code would take >= 80 + 155 + 150 = 385ms; shared budget resolves right after taskkill returns.
+    expect(elapsedA).toBeLessThan(310);
+    expect(stderrA.join('')).toContain('timed out after 80ms');
+    expect(stderrA.join('')).toContain('PID 5151');
+    expect(stderrA.join('')).toContain('forcing exit 124');
+
+    // Case B: taskkill returns quickly (~5ms) while root never emits exit -> waits only remaining budget (~145ms).
+    const childB = makeFakeChild(6161);
+    const stderrB: string[] = [];
+    const startB = performance.now();
+    const codeB = await runBoundedSmoke({
+      timeoutMs: 80,
+      killTimeoutMs: 150,
+      command: 'powershell.exe',
+      args: ['-Command', 'Start-Sleep 60'],
+      platform: 'win32',
+      spawnImpl: () => childB,
+      spawnSyncImpl: () => ({ status: 0, error: undefined, signal: null, stdout: '', stderr: '' }),
+      stderr: { write: (msg: string) => { stderrB.push(msg); return true; } },
+    });
+    const elapsedB = performance.now() - startB;
+    expect(codeB).toBe(124);
+    expect(childB.unrefCalled).toBe(1);
+    expect(elapsedB).toBeGreaterThanOrEqual(200);
+    expect(elapsedB).toBeLessThan(330);
+    expect(stderrB.join('')).toContain('killOk=true');
+    expect(stderrB.join('')).toContain('forcing exit 124');
   });
 
   it('consumes a retained staged --runtime-dir via CLI args without requiring or extracting a zip archive', async () => {

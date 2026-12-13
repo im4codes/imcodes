@@ -6,6 +6,7 @@
  * Usage: node scripts/run-bounded-smoke.mjs [--timeout-ms <ms>] -- <command> [args...]
  */
 import { spawn, spawnSync } from 'node:child_process';
+import { performance } from 'node:perf_hooks';
 
 const DEFAULT_TIMEOUT_MS = 25_000;
 const DEFAULT_KILL_TIMEOUT_MS = 3_000;
@@ -102,12 +103,18 @@ export async function runBoundedSmoke({
   timeoutMs = DEFAULT_TIMEOUT_MS,
   killTimeoutMs = DEFAULT_KILL_TIMEOUT_MS,
   command,
-  args,
+  args = [],
+  spawnImpl = spawn,
+  spawnSyncImpl = spawnSync,
+  killImpl = process.kill,
+  platform = process.platform,
+  nowImpl = () => performance.now(),
+  stderr = process.stderr,
 }) {
   return new Promise((resolve) => {
-    const child = spawn(command, args, {
+    const child = spawnImpl(command, args, {
       stdio: 'inherit',
-      detached: process.platform !== 'win32',
+      detached: platform !== 'win32',
     });
     let timedOut = false;
     let settled = false;
@@ -123,10 +130,20 @@ export async function runBoundedSmoke({
 
     const timer = setTimeout(() => {
       timedOut = true;
-      process.stderr.write(`Bounded smoke timed out after ${timeoutMs}ms: ${command}\n`);
-      const killOutcome = killProcessTree(child, { killTimeoutMs });
-      hardStopTimer = setTimeout(() => {
-        process.stderr.write(
+      const cleanupDeadline = nowImpl() + killTimeoutMs;
+      stderr.write(`Bounded smoke timed out after ${timeoutMs}ms: ${command}\n`);
+      const killOutcome = killProcessTree(child, {
+        platform,
+        spawnSyncImpl,
+        killImpl,
+        killTimeoutMs,
+        stderr,
+      });
+      if (settled) return;
+      const remainingKillMs = Math.max(0, Math.ceil(cleanupDeadline - nowImpl()));
+      const finalizeTimeout = () => {
+        if (settled) return;
+        stderr.write(
           `Bounded smoke process exit did not arrive within ${killTimeoutMs}ms kill budget (killOk=${String(killOutcome.ok)}); forcing exit 124\n`,
         );
         try {
@@ -135,13 +152,18 @@ export async function runBoundedSmoke({
           // Ignore unref error if already closed.
         }
         finish(124);
-      }, killTimeoutMs);
+      };
+      if (remainingKillMs <= 0) {
+        finalizeTimeout();
+        return;
+      }
+      hardStopTimer = setTimeout(finalizeTimeout, remainingKillMs);
       hardStopTimer.unref();
     }, timeoutMs);
     timer.unref();
 
     child.on('error', (err) => {
-      process.stderr.write(`Bounded smoke failed to launch ${command}: ${err.message}\n`);
+      stderr.write(`Bounded smoke failed to launch ${command}: ${err.message}\n`);
       finish(1);
     });
 
@@ -154,7 +176,7 @@ export async function runBoundedSmoke({
         finish(code);
         return;
       }
-      process.stderr.write(`Bounded smoke killed by signal ${signal ?? 'unknown'}: ${command}\n`);
+      stderr.write(`Bounded smoke killed by signal ${signal ?? 'unknown'}: ${command}\n`);
       finish(1);
     });
   });
