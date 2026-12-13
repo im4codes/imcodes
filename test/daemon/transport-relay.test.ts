@@ -2713,7 +2713,7 @@ describe('transport-relay (timeline-emitter based)', () => {
       });
     });
 
-    it('surfaces Antigravity ask_question with populated input at running without duplicating on complete', () => {
+    it('surfaces Antigravity ask_question with populated input at running without duplicating on complete (nonBlocking=true once; blocking promotes on same eventId)', () => {
       const { provider, fireTool } = makeMockProvider();
       wireProviderToRelay(provider);
 
@@ -2722,12 +2722,26 @@ describe('transport-relay (timeline-emitter based)', () => {
       fireTool('sess-agy', { id: 'agy-run', name: 'ask_question', status: 'complete', input });
 
       const askCalls = emitMock.mock.calls.filter((c) => c[1] === 'ask.question');
-      expect(askCalls).toHaveLength(1);
-      expect(askCalls[0][2].questions).toEqual([{
-        question: 'Continue?',
-        multiSelect: false,
-        options: [{ label: 'Yes' }, { label: 'No' }],
-      }]);
+      expect(askCalls).toHaveLength(2);
+      expect(askCalls[0][2]).toMatchObject({
+        toolUseId: 'agy-run',
+        waitMs: 120_000,
+        questions: [{
+          question: 'Continue?',
+          multiSelect: false,
+          options: [{ label: 'Yes' }, { label: 'No' }],
+        }],
+      });
+      expect(askCalls[1][2]).toMatchObject({ toolUseId: 'agy-run', nonBlocking: true });
+      expect(askCalls[1][3]?.eventId).toBe(askCalls[0][3]?.eventId);
+
+      // Explicit nonBlocking=true (agy-sdk step_update): emits once at running and deduplicates complete
+      emitMock.mockClear();
+      fireTool('sess-agy', { id: 'agy-step-nb', name: 'ask_question', status: 'running', nonBlocking: true, input });
+      fireTool('sess-agy', { id: 'agy-step-nb', name: 'ask_question', status: 'complete', nonBlocking: true, input });
+      const stepCalls = emitMock.mock.calls.filter((c) => c[1] === 'ask.question');
+      expect(stepCalls).toHaveLength(1);
+      expect(stepCalls[0][2]).toMatchObject({ toolUseId: 'agy-step-nb', nonBlocking: true });
     });
 
     it('falls back to generic tool.call + tool.result when ask_question has malformed object, invalid JSON string, or completed empty input', () => {
@@ -2751,7 +2765,7 @@ describe('transport-relay (timeline-emitter based)', () => {
       expect(toolResults).toHaveLength(3);
     });
 
-    it('surfaces Antigravity ACP "Run ask_question" at running as blocking waitMs, suppresses duplicates on complete, and ignores generic tool result', () => {
+    it('surfaces Antigravity ACP "Run ask_question" at running as blocking waitMs, promotes on complete without answer, and consumes following generic tool result', () => {
       const { provider, fireTool } = makeMockProvider();
       wireProviderToRelay(provider);
 
@@ -2763,7 +2777,7 @@ describe('transport-relay (timeline-emitter based)', () => {
       const askCalls = emitMock.mock.calls.filter((c) => c[1] === 'ask.question');
       const toolCalls = emitMock.mock.calls.filter((c) => c[1] === 'tool.call');
       const toolResults = emitMock.mock.calls.filter((c) => c[1] === 'tool.result');
-      expect(askCalls).toHaveLength(1);
+      expect(askCalls).toHaveLength(2);
       expect(askCalls[0][2]).toEqual({
         toolUseId: 'agy-acp-1',
         questions: [{
@@ -2773,12 +2787,17 @@ describe('transport-relay (timeline-emitter based)', () => {
         }],
         waitMs: 120_000,
       });
+      expect(askCalls[1][2]).toMatchObject({
+        toolUseId: 'agy-acp-1',
+        nonBlocking: true,
+      });
+      expect(askCalls[1][3]?.eventId).toBe(askCalls[0][3]?.eventId);
       expect(toolCalls).toHaveLength(0);
       expect(toolResults).toHaveLength(1);
       expect(toolResults[0][2]).toMatchObject({ toolCallId: 'agy-acp-1', output: 'Yes' });
     });
 
-    it('surfaces "Run ask_question {...}" inline JSON at running as blocking and promotes on premature completion without answer', () => {
+    it('surfaces "Run ask_question {...}" inline JSON at running as blocking, promotes immediately on same-ID complete without duplicate at turn end', () => {
       const { provider, fireTool, fireComplete } = makeMockProvider();
       wireProviderToRelay(provider);
 
@@ -2787,32 +2806,108 @@ describe('transport-relay (timeline-emitter based)', () => {
         name: 'Run ask_question {"questions":[{"question":"Which region?","options":["US","EU"]}]}',
         status: 'running',
       });
+      const askCallsAtRunning = emitMock.mock.calls.filter((c) => c[1] === 'ask.question');
+      expect(askCallsAtRunning).toHaveLength(1);
+      expect(askCallsAtRunning[0][2].waitMs).toBe(120_000);
+      expect(askCallsAtRunning[0][2].nonBlocking).toBeUndefined();
+      expect(askCallsAtRunning[0][2].questions).toEqual([{
+        question: 'Which region?',
+        options: [{ label: 'US' }, { label: 'EU' }],
+      }]);
+
+      // Mid-turn same-ID complete without answer promotes immediately on the same eventId
       fireTool('sess-agy-acp', {
         id: 'agy-acp-inline',
         name: 'Run ask_question {"questions":[{"question":"Which region?","options":["US","EU"]}]}',
         status: 'complete',
       });
-
-      const askCallsBefore = emitMock.mock.calls.filter((c) => c[1] === 'ask.question');
-      expect(askCallsBefore).toHaveLength(1);
-      expect(askCallsBefore[0][2].waitMs).toBe(120_000);
-      expect(askCallsBefore[0][2].nonBlocking).toBeUndefined();
-      expect(askCallsBefore[0][2].questions).toEqual([{
-        question: 'Which region?',
-        options: [{ label: 'US' }, { label: 'EU' }],
-      }]);
-      expect(emitMock.mock.calls.filter((c) => c[1] === 'tool.call')).toHaveLength(0);
-
-      // Premature turn completion promotes the unanswered blocking ACP prompt on the same eventId
-      fireComplete('sess-agy-acp', { id: 'msg-premature', content: '', timestamp: Date.now() });
-      const askCallsAfter = emitMock.mock.calls.filter((c) => c[1] === 'ask.question');
-      expect(askCallsAfter).toHaveLength(2);
-      expect(askCallsAfter[1][2]).toMatchObject({
+      const askCallsAfterToolComplete = emitMock.mock.calls.filter((c) => c[1] === 'ask.question');
+      expect(askCallsAfterToolComplete).toHaveLength(2);
+      expect(askCallsAfterToolComplete[1][2]).toMatchObject({
         toolUseId: 'agy-acp-inline',
         nonBlocking: true,
       });
-      expect(askCallsAfter[1][2]).not.toHaveProperty('waitMs');
-      expect(askCallsAfter[1][3]?.eventId).toBe(askCallsAfter[0][3]?.eventId);
+      expect(askCallsAfterToolComplete[1][2]).not.toHaveProperty('waitMs');
+      expect(askCallsAfterToolComplete[1][3]?.eventId).toBe(askCallsAtRunning[0][3]?.eventId);
+      expect(emitMock.mock.calls.filter((c) => c[1] === 'tool.call')).toHaveLength(0);
+
+      // Subsequent turn completion must NOT emit a duplicate promotion
+      fireComplete('sess-agy-acp', { id: 'msg-premature', content: '', timestamp: Date.now() });
+      expect(emitMock.mock.calls.filter((c) => c[1] === 'ask.question')).toHaveLength(2);
+    });
+
+    it('isolates stale complete frames by toolUseId, promotes unanswered running ACP on premature turn complete, and respects live InteractiveQuestionAnswerer pauses', () => {
+      const { provider, fireTool, fireComplete } = makeMockProvider();
+      wireProviderToRelay(provider);
+
+      // 1. Running ACP Q1 superseded by Q2; late Q1 complete must NOT promote/clear active Q2
+      fireTool('sess-stale-acp', {
+        id: 'acp-q1',
+        name: 'Run ask_question',
+        status: 'running',
+        input: { question: 'Q1?', options: ['A'] },
+      });
+      fireTool('sess-stale-acp', {
+        id: 'acp-q2',
+        name: 'Run ask_question',
+        status: 'running',
+        input: { question: 'Q2?', options: ['B'] },
+      });
+      fireTool('sess-stale-acp', {
+        id: 'acp-q1',
+        name: 'Run ask_question',
+        status: 'complete',
+        input: { question: 'Q1?', options: ['A'] },
+      });
+      const staleAfterQ1Complete = emitMock.mock.calls.filter((c) => c[0] === 'sess-stale-acp' && c[1] === 'ask.question');
+      expect(staleAfterQ1Complete).toHaveLength(2);
+      expect(staleAfterQ1Complete.every((c) => c[2].waitMs === 120_000)).toBe(true);
+
+      // Premature turn end still promotes active Q2 (not Q1) on Q2's eventId
+      fireComplete('sess-stale-acp', { id: 'msg-stale-end', content: '', timestamp: Date.now() });
+      const staleAfterTurnEnd = emitMock.mock.calls.filter((c) => c[0] === 'sess-stale-acp' && c[1] === 'ask.question');
+      expect(staleAfterTurnEnd).toHaveLength(3);
+      expect(staleAfterTurnEnd[2][2]).toMatchObject({ toolUseId: 'acp-q2', nonBlocking: true });
+      expect(staleAfterTurnEnd[2][3]?.eventId).toBe(staleAfterQ1Complete[1][3]?.eventId);
+
+      // 2. Generic 'tool' error without native answer promotes blocking ACP wait to nonBlocking=true
+      fireTool('sess-gen-err', {
+        id: 'acp-gen-err',
+        name: 'Run ask_question',
+        status: 'running',
+        input: { question: 'Generic error?', options: ['Retry'] },
+      });
+      fireTool('sess-gen-err', {
+        id: 'acp-gen-err',
+        name: 'tool',
+        status: 'error',
+        output: 'aborted',
+      });
+      const genErrAsks = emitMock.mock.calls.filter((c) => c[0] === 'sess-gen-err' && c[1] === 'ask.question');
+      expect(genErrAsks).toHaveLength(2);
+      expect(genErrAsks[1][2]).toMatchObject({ toolUseId: 'acp-gen-err', nonBlocking: true });
+      expect(genErrAsks[1][3]?.eventId).toBe(genErrAsks[0][3]?.eventId);
+
+      // 3. InteractiveQuestionAnswerer provider still paused keeps pause intact even if complete arrives
+      const { provider: interactiveProvider, fireTool: fireInteractive } = makeMockProvider();
+      (interactiveProvider as any).resolvePendingQuestion = vi.fn(() => 'resolved');
+      (interactiveProvider as any).hasPendingQuestion = vi.fn(() => true);
+      wireProviderToRelay(interactiveProvider);
+      fireInteractive('sess-still-paused', {
+        id: 'tu-paused',
+        name: 'Run ask_question',
+        status: 'running',
+        input: { question: 'Still paused?', options: ['Yes'] },
+      });
+      fireInteractive('sess-still-paused', {
+        id: 'tu-paused',
+        name: 'Run ask_question',
+        status: 'complete',
+        input: { question: 'Still paused?', options: ['Yes'] },
+      });
+      const pausedAsks = emitMock.mock.calls.filter((c) => c[0] === 'sess-still-paused' && c[1] === 'ask.question');
+      expect(pausedAsks).toHaveLength(1);
+      expect(pausedAsks[0][2].waitMs).toBe(120_000);
     });
 
     it('keeps completed, explicit nonBlocking, running MCP ask_user, and non-paused InteractiveQuestionAnswerer calls nonBlocking=true', () => {

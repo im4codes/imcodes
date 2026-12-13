@@ -10220,6 +10220,141 @@ describe('handleWebCommand transport queue behavior', () => {
         expect(ackCalls(coldCmdId)).toEqual([expect.objectContaining({ status: 'accepted', delivery: 'sent' })]);
       }
     });
+
+    it('ACP audit same id completion before late answer uses append without cancel while active running ask breaks deadlock', async () => {
+      resetAskAnswerLedgerForTests();
+      const send = vi.fn(() => 'queued');
+      const cancel = vi.fn(async () => {});
+      let onToolCb: ((sid: string, tool: any) => void) | undefined;
+      let onCompleteCb: ((sid: string, msg: any) => void) | undefined;
+      const acpProvider = {
+        id: 'agy-sdk',
+        onDelta: vi.fn(() => () => {}),
+        onComplete: vi.fn((cb: any) => { onCompleteCb = cb; return () => {}; }),
+        onError: vi.fn(() => () => {}),
+        onToolCall: vi.fn((cb: any) => { onToolCb = cb; }),
+        onStatus: vi.fn(() => () => {}),
+        onUsage: vi.fn(() => () => {}),
+        onApprovalRequest: vi.fn(() => {}),
+      };
+      getProviderMock.mockReturnValue(acpProvider);
+      getTransportRuntimeMock.mockReturnValue({
+        providerSessionId: 'deck_transport_brain',
+        send,
+        cancel,
+        pendingCount: 0,
+        pendingMessages: [],
+        pendingEntries: [],
+        pendingVersion: 1,
+        getStatus: () => 'streaming',
+        hasPendingAskQuestion: () => false,
+      });
+
+      const emittedHistory: Array<{ eventId: string; type: string; payload: Record<string, unknown> }> = [];
+      emitMock.mockImplementation((sessionId: string, type: string, payload: Record<string, unknown>, opts?: { eventId?: string }) => {
+        const eventId = opts?.eventId ?? `evt-acp-${emittedHistory.length + 1}`;
+        const evt = { eventId, sessionId, type, payload };
+        const idx = emittedHistory.findIndex((e) => e.eventId === eventId);
+        if (idx >= 0) emittedHistory[idx] = evt;
+        else emittedHistory.push(evt);
+        for (const listener of timelineEmitterListeners) listener(evt);
+        return evt;
+      });
+      vi.mocked(timelineStore.readByTypesPreferred).mockImplementation(async (name) => (
+        name === 'deck_transport_brain' ? emittedHistory as any : []
+      ));
+
+      wireProviderToRelay(acpProvider as any);
+
+      // 1. Control: first frame complete -> nonBlocking=true -> append with cancel 0
+      onToolCb?.('deck_transport_brain', {
+        id: 'acp-ctrl-complete',
+        name: 'Run ask_question',
+        status: 'complete',
+        input: { question: 'Control complete?', options: ['A'] },
+      });
+      handleWebCommand({
+        type: ASK_ANSWER_COMMAND,
+        sessionName: 'deck_transport_brain',
+        toolUseId: 'acp-ctrl-complete',
+        commandId: 'cmd-acp-ctrl',
+        answer: 'A',
+      }, serverLink as any);
+      await flushAsync();
+      expect(cancel).toHaveBeenCalledTimes(0);
+      expect(send).toHaveBeenLastCalledWith('A', 'cmd-acp-ctrl', undefined, undefined, expect.objectContaining({
+        deliveryMode: 'append',
+        timelineCommitted: true,
+      }));
+
+      // 2. Counterexample: running -> same-ID complete (no answer) while turn keeps running -> append with cancel 0, and later idle does not duplicate
+      send.mockClear();
+      cancel.mockClear();
+      onToolCb?.('deck_transport_brain', {
+        id: 'acp-mid-complete',
+        name: 'Run ask_question',
+        status: 'running',
+        input: { question: 'Closed mid-turn?', options: ['Yes', 'No'] },
+      });
+      expect(emittedHistory.find((e) => e.payload.toolUseId === 'acp-mid-complete')?.payload).toMatchObject({ waitMs: 120_000 });
+
+      onToolCb?.('deck_transport_brain', {
+        id: 'acp-mid-complete',
+        name: 'Run ask_question',
+        status: 'complete',
+        input: { question: 'Closed mid-turn?', options: ['Yes', 'No'] },
+      });
+      const promotedEvt = emittedHistory.find((e) => e.payload.toolUseId === 'acp-mid-complete');
+      expect(promotedEvt?.payload).toMatchObject({ toolUseId: 'acp-mid-complete', nonBlocking: true });
+      expect(promotedEvt?.payload).not.toHaveProperty('waitMs');
+
+      handleWebCommand({
+        type: ASK_ANSWER_COMMAND,
+        sessionName: 'deck_transport_brain',
+        toolUseId: 'acp-mid-complete',
+        commandId: 'cmd-acp-mid-late',
+        answer: 'Yes',
+      }, serverLink as any);
+      await flushAsync();
+      expect(cancel).toHaveBeenCalledTimes(0);
+      expect(send).toHaveBeenCalledWith('Yes', 'cmd-acp-mid-late', undefined, undefined, expect.objectContaining({
+        deliveryMode: 'append',
+        timelineCommitted: true,
+      }));
+
+      // Subsequent turn completion / idle must not emit a duplicate ask.question
+      const askEmitsBeforeIdle = emitMock.mock.calls.filter((c) => c[1] === 'ask.question' && c[2]?.toolUseId === 'acp-mid-complete').length;
+      onCompleteCb?.('deck_transport_brain', { id: 'm-acp-done', sessionId: 'deck_transport_brain', kind: 'text', role: 'assistant', content: 'done', timestamp: Date.now(), status: 'complete' });
+      for (const listener of timelineEmitterListeners) {
+        listener({ eventId: 'idle-after-complete', sessionId: 'deck_transport_brain', type: 'session.state', payload: { state: 'idle' } });
+      }
+      const askEmitsAfterIdle = emitMock.mock.calls.filter((c) => c[1] === 'ask.question' && c[2]?.toolUseId === 'acp-mid-complete').length;
+      expect(askEmitsAfterIdle).toBe(askEmitsBeforeIdle);
+
+      // 3. Running ask_question without completion STILL takes DEADLOCK BREAK (front + cancel)
+      send.mockClear();
+      cancel.mockClear();
+      onToolCb?.('deck_transport_brain', {
+        id: 'acp-still-running',
+        name: 'Run ask_question',
+        status: 'running',
+        input: { question: 'Still open?', options: ['Proceed'] },
+      });
+      handleWebCommand({
+        type: ASK_ANSWER_COMMAND,
+        sessionName: 'deck_transport_brain',
+        toolUseId: 'acp-still-running',
+        commandId: 'cmd-acp-running',
+        answer: 'Proceed',
+      }, serverLink as any);
+      await flushAsync();
+      expect(send).toHaveBeenCalledWith('Proceed', undefined, undefined, undefined, expect.objectContaining({
+        queuePlacement: 'front',
+        askAnswer: true,
+        askToolUseId: 'acp-still-running',
+      }));
+      expect(cancel).toHaveBeenCalledTimes(1);
+    });
   });
 
 });
