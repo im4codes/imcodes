@@ -39,7 +39,7 @@ import { DaemonRemoteDesktop } from './remote-desktop-daemon.js';
 import { closeDaemonRemoteDesktop, refreshDaemonRemoteDesktop, setDaemonRemoteDesktop } from './remote-desktop-registry.js';
 import { handleWebCommand, closeDaemonPortForwards, pushSessionModelProjection, setRouterContext, refreshCodexQuotaMetadata, refreshClaudeSdkSubQuotaMetadata, refreshAgyQuotaMetadataForSessions, refreshGrokQuotaMetadataForSessions, refreshMuseQuotaMetadataForSessions } from './command-handler.js';
 import { COLLAB_WS_MSG } from '../../shared/cross-server-collab.js';
-import { drainPendingCollabOnReconnect, handleCollabDeliverFrame } from './collab-inbound.js';
+import { cancelPendingCollabDrainRetry, drainPendingCollabOnReconnect, handleCollabDeliverFrame } from './collab-inbound.js';
 import { dispatchSessionMessageByName } from './session-dispatch.js';
 import { dispatchReadyAuditSweep } from './send-tool.js';
 import { initFileTransfer, startCleanupTimer } from './file-transfer-handler.js';
@@ -152,7 +152,7 @@ import { createCapabilitySyncRuntime } from '../capability/capability-sync-runti
 import { CapabilitySyncFrameHandler } from '../capability/capability-sync-handler.js';
 import { CapabilitySourceConvergenceStore } from '../capability/capability-source-convergence.js';
 import { cleanupAbandonedCapabilityQuarantine } from '../capability/skill-acquisition.js';
-import { clearResend } from './transport-resend-queue.js';
+import { clearResend, onTransportQueueSpaceAvailable } from './transport-resend-queue.js';
 import { releaseSessionResources } from './session-resource-service.js';
 import {
   createProductionSupervisionConsoleBinding,
@@ -861,6 +861,7 @@ export async function syncSessionsFromWorker(
 
 let workerSessionSyncRetrier: WorkerSessionSyncRetrier | null = null;
 let sessionPersistQueue: SessionPersistQueue | null = null;
+let unsubscribeCollabQueueSpace: (() => void) | null = null;
 
 function scheduleDaemonStartupBackgroundTask(label: string, task: () => Promise<void>, delayMs = 0): void {
   const timer = setTimeout(() => {
@@ -1180,6 +1181,7 @@ export async function startup(): Promise<DaemonContext> {
         },
       });
       closeDaemonPortForwards('server_link_disconnected');
+      cancelPendingCollabDrainRetry();
     });
     const capabilitySyncServiceForOwner = (ownerId: string): CapabilitySyncService => {
       let service = capabilitySyncServicesByOwner.get(ownerId);
@@ -1292,6 +1294,12 @@ export async function startup(): Promise<DaemonContext> {
     // `installable` on any Windows x64 daemon and the capability itself only
     // once the signed native worker has been downloaded and verified, so a
     // machine that cannot serve it never claims it can.
+    unsubscribeCollabQueueSpace?.();
+    unsubscribeCollabQueueSpace = onTransportQueueSpaceAvailable(() => {
+      if (serverLink) {
+        void drainPendingCollabOnReconnect(serverLink);
+      }
+    });
     const link = serverLink;
     setDaemonRemoteDesktop(new DaemonRemoteDesktop({
       send: (message) => link.send(message as never),
@@ -2422,6 +2430,9 @@ async function performShutdown(exitCode: number): Promise<void> {
       closeDaemonRemoteDesktop();
       sessionPersistQueue?.stop();
       sessionPersistQueue = null;
+      cancelPendingCollabDrainRetry();
+      unsubscribeCollabQueueSpace?.();
+      unsubscribeCollabQueueSpace = null;
       ctx?.serverLink?.disconnect();
       try {
         const { closeComputerUseRuntimeForProcessExit } = await import('../node/computer-use-runner.js');
@@ -2451,6 +2462,9 @@ async function performShutdown(exitCode: number): Promise<void> {
         closeDaemonRemoteDesktop();
         sessionPersistQueue?.stop();
         sessionPersistQueue = null;
+        cancelPendingCollabDrainRetry();
+        unsubscribeCollabQueueSpace?.();
+        unsubscribeCollabQueueSpace = null;
         ctx?.serverLink?.disconnect();
       }
     },

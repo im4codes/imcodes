@@ -141,6 +141,10 @@ function getDefaultSeenStore(): CollabSeenStore {
 
 const inFlightMessageIds = new Set<string>();
 
+const DEFAULT_PENDING_DRAIN_RETRY_DELAYS_MS = [1_000, 3_000, 10_000, 30_000] as const;
+const DEFAULT_PENDING_DRAIN_CONTINUATION_DELAY_MS = 50;
+const DEFAULT_MAX_PAGES_PER_DRAIN = 100;
+
 export interface CollabInboundDeps {
   getSession?: (name: string) => SessionRecord | undefined;
   dispatchMessage?: (
@@ -154,6 +158,9 @@ export interface CollabInboundDeps {
   fetchPendingPage?: (cursor: CollabPendingCursor | null) => Promise<CollabPendingPage>;
   seenStore?: CollabSeenStore;
   now?: () => number;
+  maxPagesPerDrain?: number;
+  continuationDelayMs?: number;
+  retryDelaysMs?: readonly number[];
 }
 
 export function isValidCollabDeliverPayload(raw: unknown): raw is CollabDeliverPayload {
@@ -195,7 +202,7 @@ async function emitAck(messageId: string, deps: CollabInboundDeps): Promise<void
 export async function deliverInboundCollabPayload(
   payload: CollabDeliverPayload,
   deps: CollabInboundDeps = {},
-): Promise<'delivered' | 'deduplicated' | 'expired' | 'target_not_found' | 'in_flight'> {
+): Promise<'delivered' | 'deduplicated' | 'expired' | 'target_not_found' | 'capacity_exhausted' | 'in_flight'> {
   const now = (deps.now ?? Date.now)();
   if (payload.expiresAt <= now) {
     await emitAck(payload.messageId, deps);
@@ -222,6 +229,7 @@ export async function deliverInboundCollabPayload(
   }
 
   inFlightMessageIds.add(payload.messageId);
+  let durableReceiptRecorded = false;
   try {
     const dispatchFn = deps.dispatchMessage ?? dispatchSessionMessage;
     const text = buildCollabInboundMessageText(payload);
@@ -230,16 +238,42 @@ export async function deliverInboundCollabPayload(
       dispatchId: createSendDispatchId(),
       messageId: localMessageId,
       durableQueue: true,
+      preserveExistingOnFull: true,
       messageOrigin: CHAT_MESSAGE_ORIGINS.AGENT,
+      isAlreadyCommitted: () => seenStore.has(payload.messageId, now),
+      onDurableReceipt: () => {
+        seenStore.markSeen(payload.messageId, payload.expiresAt, now);
+        durableReceiptRecorded = true;
+      },
     });
-    if (dispatchOutcome === 'aborted' || dispatchOutcome === 'rejected' || dispatchOutcome === false) {
+    if (dispatchOutcome === 'capacity_exhausted') {
+      logger.warn(
+        { messageId: payload.messageId, toSession: payload.toSession },
+        'Cross-server collab transport queue full; preserving existing queued entries and leaving server row pending',
+      );
+      return 'capacity_exhausted';
+    }
+    if (
+      (dispatchOutcome === 'aborted' || dispatchOutcome === 'rejected' || dispatchOutcome === false)
+      && !durableReceiptRecorded
+    ) {
       logger.warn({ messageId: payload.messageId, toSession: payload.toSession, dispatchOutcome }, 'Cross-server collab local dispatch did not commit; keeping pending for retry');
       return 'target_not_found';
     }
-    seenStore.markSeen(payload.messageId, payload.expiresAt, now);
+    if (!durableReceiptRecorded) {
+      seenStore.markSeen(payload.messageId, payload.expiresAt, now);
+    }
     await emitAck(payload.messageId, deps);
     return 'delivered';
   } catch (err) {
+    if (durableReceiptRecorded) {
+      logger.warn(
+        { err, messageId: payload.messageId, toSession: payload.toSession },
+        'Cross-server collab dispatch threw after durable local receipt; ACKing without replay',
+      );
+      await emitAck(payload.messageId, deps);
+      return 'delivered';
+    }
     logger.warn({ err, messageId: payload.messageId, toSession: payload.toSession }, 'Cross-server collab local dispatch failed');
     throw err;
   } finally {
@@ -265,23 +299,95 @@ export async function handleCollabDeliverFrame(
   const frame = msg as { type?: unknown; message?: unknown };
   if (frame.type !== COLLAB_WS_MSG.DELIVER) return false;
   if (!isValidCollabDeliverPayload(frame.message)) return true;
-  await deliverInboundCollabPayload(frame.message, {
+  const mergedDeps: CollabInboundDeps = {
     ...defaultDepsForLink(serverLink),
     ...deps,
-  }).catch(() => {});
+  };
+  await deliverInboundCollabPayload(frame.message, mergedDeps)
+    .then((outcome) => {
+      if (outcome === 'capacity_exhausted') {
+        const retryDelays = mergedDeps.retryDelaysMs ?? DEFAULT_PENDING_DRAIN_RETRY_DELAYS_MS;
+        schedulePendingCollabResume(
+          serverLink,
+          deps,
+          undefined,
+          retryDelays[0] ?? 1_000,
+          null,
+        );
+      }
+    })
+    .catch(() => {});
   return true;
 }
 
 let activeReconnectDrain: Promise<number> | null = null;
 let rerunReconnectDrainRequested = false;
+let pendingResumeCursor: CollabPendingCursor | null = null;
+let pendingResumeTimer: ReturnType<typeof setTimeout> | null = null;
+let pendingRetryAttempt = 0;
+let drainEpoch = 0;
+
+export function cancelPendingCollabDrainRetry(): void {
+  drainEpoch += 1;
+  if (pendingResumeTimer) {
+    clearTimeout(pendingResumeTimer);
+    pendingResumeTimer = null;
+  }
+  pendingResumeCursor = null;
+  pendingRetryAttempt = 0;
+}
+
+export function resetCollabInboundStateForTests(): void {
+  cancelPendingCollabDrainRetry();
+  rerunReconnectDrainRequested = false;
+  inFlightMessageIds.clear();
+  if (defaultSeenStore && typeof (defaultSeenStore as { close?: unknown }).close === 'function') {
+    (defaultSeenStore as SqliteCollabSeenStore).close();
+  }
+  defaultSeenStore = null;
+}
+
+function schedulePendingCollabResume(
+  serverLink: ServerLink | null,
+  deps: CollabInboundDeps | undefined,
+  clientDeps: CollabClientDeps | undefined,
+  delayMs: number,
+  cursor: CollabPendingCursor | null,
+): void {
+  if (pendingResumeTimer) {
+    clearTimeout(pendingResumeTimer);
+    pendingResumeTimer = null;
+  }
+  pendingResumeCursor = cursor;
+  const scheduledEpoch = drainEpoch;
+  const timer = setTimeout(() => {
+    pendingResumeTimer = null;
+    if (scheduledEpoch !== drainEpoch) return;
+    void runCollabDrainInternal(serverLink, deps, clientDeps, pendingResumeCursor);
+  }, Math.max(1, delayMs));
+  if (typeof timer.unref === 'function') timer.unref();
+  pendingResumeTimer = timer;
+}
+
+interface PaginatedDrainResult {
+  count: number;
+  nextCursor: CollabPendingCursor | null;
+  sawMoreBeyondBudget: boolean;
+  sawFetchError: boolean;
+  sawCapacityExhausted: boolean;
+}
 
 async function runPaginatedReconnectDrain(
   effectiveDeps: CollabInboundDeps,
-  clientDeps?: CollabClientDeps,
-): Promise<number> {
+  clientDeps: CollabClientDeps | undefined,
+  initialCursor: CollabPendingCursor | null,
+): Promise<PaginatedDrainResult> {
   let count = 0;
-  let cursor: CollabPendingCursor | null = null;
-  const maxPages = 100;
+  let cursor: CollabPendingCursor | null = initialCursor;
+  let sawMoreBeyondBudget = false;
+  let sawFetchError = false;
+  let sawCapacityExhausted = false;
+  const maxPages = Math.max(1, effectiveDeps.maxPagesPerDrain ?? DEFAULT_MAX_PAGES_PER_DRAIN);
   for (let pageIndex = 0; pageIndex < maxPages; pageIndex += 1) {
     let page: CollabPendingPage;
     try {
@@ -297,7 +403,8 @@ async function runPaginatedReconnectDrain(
         page = await fetchPage(cursor);
       }
     } catch (err) {
-      logger.debug({ err }, 'Pending collab drain skipped/failed');
+      logger.debug({ err, cursor }, 'Pending collab drain page fetch failed; preserving cursor for retry');
+      sawFetchError = true;
       break;
     }
     for (const item of page.messages) {
@@ -305,20 +412,34 @@ async function runPaginatedReconnectDrain(
       try {
         const outcome = await deliverInboundCollabPayload(item, effectiveDeps);
         if (outcome === 'delivered') count += 1;
+        else if (outcome === 'capacity_exhausted') sawCapacityExhausted = true;
       } catch {
         // Keep processing remaining pending messages independently.
       }
     }
-    if (!page.hasMore || !page.nextCursor) break;
+    if (!page.hasMore || !page.nextCursor) {
+      cursor = null;
+      break;
+    }
     cursor = page.nextCursor;
+    if (pageIndex === maxPages - 1) {
+      sawMoreBeyondBudget = true;
+    }
   }
-  return count;
+  return {
+    count,
+    nextCursor: cursor,
+    sawMoreBeyondBudget,
+    sawFetchError,
+    sawCapacityExhausted,
+  };
 }
 
-export async function drainPendingCollabOnReconnect(
+async function runCollabDrainInternal(
   serverLink: ServerLink | null,
-  deps?: CollabInboundDeps,
-  clientDeps?: CollabClientDeps,
+  deps: CollabInboundDeps | undefined,
+  clientDeps: CollabClientDeps | undefined,
+  initialCursor: CollabPendingCursor | null,
 ): Promise<number> {
   const effectiveDeps: CollabInboundDeps = {
     ...defaultDepsForLink(serverLink, clientDeps),
@@ -328,12 +449,52 @@ export async function drainPendingCollabOnReconnect(
     rerunReconnectDrainRequested = true;
     return activeReconnectDrain;
   }
+  if (pendingResumeTimer) {
+    clearTimeout(pendingResumeTimer);
+    pendingResumeTimer = null;
+  }
+  const runEpoch = drainEpoch;
   const runner = (async () => {
     let total = 0;
+    let nextCursor = initialCursor;
+    let latestResult: PaginatedDrainResult = {
+      count: 0,
+      nextCursor: null,
+      sawMoreBeyondBudget: false,
+      sawFetchError: false,
+      sawCapacityExhausted: false,
+    };
     do {
       rerunReconnectDrainRequested = false;
-      total += await runPaginatedReconnectDrain(effectiveDeps, clientDeps);
+      latestResult = await runPaginatedReconnectDrain(effectiveDeps, clientDeps, nextCursor);
+      total += latestResult.count;
+      // An explicit rerun request (such as queue space freeing) restarts from the
+      // beginning so capacity-blocked items earlier in the queue are retried.
+      nextCursor = null;
     } while (rerunReconnectDrainRequested);
+    if (runEpoch === drainEpoch) {
+      if (latestResult.sawFetchError) {
+        const retryDelays = effectiveDeps.retryDelaysMs ?? DEFAULT_PENDING_DRAIN_RETRY_DELAYS_MS;
+        if (pendingRetryAttempt < retryDelays.length) {
+          const delayMs = retryDelays[pendingRetryAttempt]!;
+          pendingRetryAttempt += 1;
+          schedulePendingCollabResume(serverLink, deps, clientDeps, delayMs, latestResult.nextCursor);
+        } else {
+          pendingResumeCursor = latestResult.nextCursor;
+        }
+      } else if (latestResult.sawMoreBeyondBudget && latestResult.nextCursor) {
+        pendingRetryAttempt = 0;
+        const continuationDelayMs = effectiveDeps.continuationDelayMs ?? DEFAULT_PENDING_DRAIN_CONTINUATION_DELAY_MS;
+        schedulePendingCollabResume(serverLink, deps, clientDeps, continuationDelayMs, latestResult.nextCursor);
+      } else if (latestResult.sawCapacityExhausted) {
+        const retryDelays = effectiveDeps.retryDelaysMs ?? DEFAULT_PENDING_DRAIN_RETRY_DELAYS_MS;
+        pendingRetryAttempt = 0;
+        schedulePendingCollabResume(serverLink, deps, clientDeps, retryDelays[0] ?? 1_000, null);
+      } else {
+        pendingResumeCursor = null;
+        pendingRetryAttempt = 0;
+      }
+    }
     return total;
   })();
   activeReconnectDrain = runner;
@@ -342,4 +503,13 @@ export async function drainPendingCollabOnReconnect(
   } finally {
     if (activeReconnectDrain === runner) activeReconnectDrain = null;
   }
+}
+
+export async function drainPendingCollabOnReconnect(
+  serverLink: ServerLink | null,
+  deps?: CollabInboundDeps,
+  clientDeps?: CollabClientDeps,
+): Promise<number> {
+  pendingRetryAttempt = 0;
+  return runCollabDrainInternal(serverLink, deps, clientDeps, null);
 }

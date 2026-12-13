@@ -13,7 +13,11 @@ import { runMigrations } from '../src/db/migrate.js';
 import { createServer as createDbServer, createUser, upsertDbSession } from '../src/db/queries.js';
 import type { Env } from '../src/env.js';
 import { randomHex, sha256Hex } from '../src/security/crypto.js';
-import { ensureCollabRuntimeHooksRegistered } from '../src/routes/collab.js';
+import {
+  cancelCollabDeliveryRetriesForTests,
+  ensureCollabRuntimeHooksRegistered,
+  setCollabDeliveryRetryDelaysForTests,
+} from '../src/routes/collab.js';
 import { WsBridge } from '../src/ws/bridge.js';
 import { DaemonPodRebalancer, daemonPodRebalancer } from '../src/ws/daemon-pod-rebalance.js';
 import { ServerLink } from '../../src/daemon/server-link.js';
@@ -479,6 +483,51 @@ describeRealPg('cross-server collab real PostgreSQL + cross-pod LISTEN/NOTIFY + 
 
     // Total unique deliveries: 1 (PG NOTIFY live) + 3 (offline reconnect) = 4, ZERO duplicates!
     expect(deliveredTexts).toHaveLength(4);
+
+    // 3. Transient online cross-pod notify failure recovers automatically via server delivery retry + real PG NOTIFY -> WS ACK -> status='delivered':
+    setCollabDeliveryRetryDelaysForTests([25, 60]);
+    let hideLocalBridge = true;
+    const tgtBridge2 = WsBridge.get(TGT_ID);
+    const origIsConn3 = tgtBridge2.isDaemonConnected.bind(tgtBridge2);
+    const connSpy3 = vi.spyOn(tgtBridge2, 'isDaemonConnected').mockImplementation(() => (hideLocalBridge ? false : origIsConn3()));
+    const realPublish = daemonPodRebalancer.publishCollabNotify.bind(daemonPodRebalancer);
+    const pubSpy3 = vi.spyOn(daemonPodRebalancer, 'publishCollabNotify')
+      .mockResolvedValueOnce(false)
+      .mockImplementation(realPublish);
+    const sendRetryRes = await fetch(`${baseUrl}/api/collab/messages`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${SRC_TOKEN}`,
+        [SERVER_ID_HEADER]: SRC_ID,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        targetServer: TGT_ID,
+        fromSession: 'deck_codedeck_brain',
+        fromProject: 'Laptop Checkout',
+        fromProjectRoot: '/Users/alice/src/codedeck',
+        message: 'PG retry after transient notify failure!',
+      }),
+    });
+    hideLocalBridge = false;
+    expect(sendRetryRes.status).toBe(201);
+    const sendRetryJson = await sendRetryRes.json() as { status: string; messageId: string };
+    expect(sendRetryJson.status).toBe('queued_offline');
+
+    await waitForCondition(async () => {
+      const row = await db.queryOne<{ status: string }>(
+        'SELECT status FROM cross_server_collab_messages WHERE id = $1',
+        [sendRetryJson.messageId],
+      );
+      return row?.status === 'delivered';
+    }, 10_000, 'real PG status=delivered after transient notify retry');
+    expect(deliveredTexts).toHaveLength(5);
+    expect(deliveredTexts[4]).toContain('PG retry after transient notify failure!');
+
+    cancelCollabDeliveryRetriesForTests();
+    setCollabDeliveryRetryDelaysForTests(null);
+    pubSpy3.mockRestore();
+    connSpy3.mockRestore();
     seenStore.close();
   }, 60_000);
 });

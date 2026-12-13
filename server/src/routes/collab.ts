@@ -20,6 +20,7 @@ import {
   doesSessionMatchProject,
   isEligibleCollabTargetSession,
   normalizeCollabProjectName,
+  resolveSessionProjectKeys,
   type CollabDeliverPayload,
   type CollabErrorCode,
   type CollabPendingCursor,
@@ -309,9 +310,6 @@ async function resolveReplyToSessionOnSource(
   fromSession: string,
   callerProjectKeys: readonly string[],
 ): Promise<string | null> {
-  if (isEligibleCollabTargetSession({ name: fromSession })) {
-    return fromSession;
-  }
   const rawSessions = await db.query<CollabSessionRow>(
     `SELECT server_id, name, project_name, project_dir, label, role, agent_type, state
        FROM sessions
@@ -319,6 +317,19 @@ async function resolveReplyToSessionOnSource(
       ORDER BY created_at ASC`,
     [fromServerId],
   );
+  const exactSession = rawSessions.find((s) => s.name === fromSession);
+  if (exactSession) {
+    if (isEligibleCollabTargetSession({
+      name: exactSession.name,
+      role: exactSession.role,
+      label: exactSession.label,
+    })) {
+      return exactSession.name;
+    }
+  } else if (!/^deck_.+_w\d+$/u.test(fromSession) && isEligibleCollabTargetSession({ name: fromSession })) {
+    return fromSession;
+  }
+
   const eligible = rawSessions.filter((s) =>
     isEligibleCollabTargetSession({ name: s.name, role: s.role, label: s.label }),
   );
@@ -337,12 +348,99 @@ async function resolveReplyToSessionOnSource(
     if (parent) return parent.name;
   }
 
-  const projectMatches = callerProjectKeys.length > 0
-    ? eligible.filter((s) => doesSessionMatchProject({ projectName: s.project_name, projectDir: s.project_dir }, callerProjectKeys))
+  const effectiveProjectKeys = callerProjectKeys.length > 0
+    ? callerProjectKeys
+    : exactSession
+      ? resolveSessionProjectKeys({ projectName: exactSession.project_name, projectDir: exactSession.project_dir })
+      : [];
+  const projectMatches = effectiveProjectKeys.length > 0
+    ? eligible.filter((s) => doesSessionMatchProject({ projectName: s.project_name, projectDir: s.project_dir }, effectiveProjectKeys))
     : eligible;
   const brains = projectMatches.filter((s) => s.role === 'brain' || s.name.endsWith('_brain'));
   if (brains.length === 1) return brains[0]!.name;
   return null;
+}
+
+const DEFAULT_SERVER_DELIVERY_RETRY_DELAYS_MS = [250, 1_000, 3_000, 8_000] as const;
+let serverDeliveryRetryDelaysOverride: readonly number[] | null = null;
+const pendingServerDeliveryTimers = new Map<string, ReturnType<typeof setTimeout>>();
+
+export function setCollabDeliveryRetryDelaysForTests(delays: readonly number[] | null): void {
+  serverDeliveryRetryDelaysOverride = delays;
+}
+
+export function cancelCollabDeliveryRetriesForTests(): void {
+  for (const timer of pendingServerDeliveryTimers.values()) {
+    clearTimeout(timer);
+  }
+  pendingServerDeliveryTimers.clear();
+}
+
+export function scheduleCollabDeliveryRetry(
+  db: Database,
+  messageId: string,
+  toServerId: string,
+  attempt = 0,
+): void {
+  if (pendingServerDeliveryTimers.has(messageId)) return;
+  const delays = serverDeliveryRetryDelaysOverride ?? DEFAULT_SERVER_DELIVERY_RETRY_DELAYS_MS;
+  if (attempt >= delays.length) return;
+  const delayMs = Math.max(1, delays[attempt]!);
+  const timer = setTimeout(() => {
+    pendingServerDeliveryTimers.delete(messageId);
+    void retryPersistedCollabDelivery(db, messageId, toServerId, attempt);
+  }, delayMs);
+  if (typeof timer.unref === 'function') timer.unref();
+  pendingServerDeliveryTimers.set(messageId, timer);
+}
+
+async function retryPersistedCollabDelivery(
+  db: Database,
+  messageId: string,
+  toServerId: string,
+  attempt: number,
+): Promise<void> {
+  const now = Date.now();
+  const row = await db.queryOne<CollabMessageRow>(
+    `SELECT *
+       FROM cross_server_collab_messages
+      WHERE id = $1
+        AND to_server_id = $2
+        AND status = $3
+        AND expires_at > $4
+      LIMIT 1`,
+    [messageId, toServerId, COLLAB_MESSAGE_STATUS.PENDING, now],
+  ).catch(() => null);
+  if (!row) return;
+  const eligibility = await verifyPersistedRowDeliveryEligibility(db, row, now).catch(() => ({ ok: false as const }));
+  if (!eligibility.ok || !('targetServer' in eligibility)) return;
+
+  const localBridge = WsBridge.get(toServerId);
+  if (localBridge.isDaemonConnected()) {
+    const sent = localBridge.trySendCollabDeliver({
+      type: COLLAB_WS_MSG.DELIVER,
+      message: rowToCollabDeliverPayload(row),
+    });
+    if (sent) return;
+    scheduleCollabDeliveryRetry(db, messageId, toServerId, attempt + 1);
+    return;
+  }
+
+  const online = await resolveServerOnline(eligibility.targetServer, now).catch(() => false);
+  if (!online) {
+    // Target went offline; reconnect drain will deliver when it returns.
+    return;
+  }
+  const notified = await daemonPodRebalancer.publishCollabNotify(db, {
+    messageId,
+    toServerId,
+  }).catch((err) => {
+    logger.warn({ err, messageId, toServerId, attempt }, 'collab notify retry publish failed');
+    return false;
+  });
+  if (!notified) {
+    scheduleCollabDeliveryRetry(db, messageId, toServerId, attempt + 1);
+  }
 }
 
 /** Deliver one persisted pending message directly if target daemon is connected on this pod. */
@@ -410,9 +508,13 @@ export async function drainPendingCollabMessagesForServer(
   db: Database,
   serverId: string,
   expectedGeneration?: number,
-  now = Date.now(),
+  now?: number,
   pageSize = COLLAB_LIMITS.DEFAULT_PENDING_LIMIT,
+  initialCursor: CollabPendingCursor | null = null,
+  maxPages = 100,
 ): Promise<number> {
+  const useWallClock = now === undefined;
+  const effectiveNow = now ?? Date.now();
   const bridge = WsBridge.get(serverId);
   if (!bridge.isDaemonConnected()) return 0;
   const serverRow = await db.queryOne<CollabServerRow>(
@@ -423,18 +525,19 @@ export async function drainPendingCollabMessagesForServer(
     [serverId],
   );
   if (!serverRow) return 0;
-  const targetCheck = await assertPrivateCollabServerEligible(db, serverId, serverRow.user_id, 'target', now);
+  const targetCheck = await assertPrivateCollabServerEligible(db, serverId, serverRow.user_id, 'target', effectiveNow);
   if (!targetCheck.ok) return 0;
 
   let sentCount = 0;
-  let cursor: CollabPendingCursor | null = null;
-  const maxPages = 100;
-  for (let page = 0; page < maxPages; page += 1) {
-    const rows = await queryPendingRowsPage(db, serverId, now, pageSize, cursor);
+  let cursor: CollabPendingCursor | null = initialCursor;
+  const cappedPages = Math.max(1, maxPages);
+  let hasMorePages = false;
+  for (let page = 0; page < cappedPages; page += 1) {
+    const rows = await queryPendingRowsPage(db, serverId, effectiveNow, pageSize, cursor);
     if (rows.length === 0) break;
     for (const row of rows) {
       if (row.user_id !== serverRow.user_id) continue;
-      const eligibility = await verifyPersistedRowDeliveryEligibility(db, row, now);
+      const eligibility = await verifyPersistedRowDeliveryEligibility(db, row, effectiveNow);
       if (!eligibility.ok) continue;
       const pushed = bridge.trySendCollabDeliver(
         { type: COLLAB_WS_MSG.DELIVER, message: rowToCollabDeliverPayload(row) },
@@ -446,6 +549,32 @@ export async function drainPendingCollabMessagesForServer(
     if (rows.length < pageSize) break;
     const last = rows[rows.length - 1]!;
     cursor = { createdAt: Number(last.created_at), id: last.id };
+    if (page === cappedPages - 1) {
+      hasMorePages = true;
+    }
+  }
+  if (hasMorePages && cursor && bridge.isDaemonConnected()) {
+    const resumeCursor = cursor;
+    const continuationKey = `drain:${serverId}:${resumeCursor.createdAt}:${resumeCursor.id}`;
+    if (!pendingServerDeliveryTimers.has(continuationKey)) {
+      const timer = setTimeout(() => {
+        pendingServerDeliveryTimers.delete(continuationKey);
+        if (!WsBridge.get(serverId).isDaemonConnected()) return;
+        void drainPendingCollabMessagesForServer(
+          db,
+          serverId,
+          expectedGeneration,
+          useWallClock ? undefined : effectiveNow,
+          pageSize,
+          resumeCursor,
+          cappedPages,
+        ).catch((err) => {
+          logger.warn({ err, serverId }, 'Pending collab continuation drain failed');
+        });
+      }, 10);
+      if (typeof timer.unref === 'function') timer.unref();
+      pendingServerDeliveryTimers.set(continuationKey, timer);
+    }
   }
   return sentCount;
 }
@@ -955,6 +1084,9 @@ collabRoutes.post('/messages', async (c) => {
       const localBridge = WsBridge.get(persistedRow.to_server_id);
       if (localBridge.isDaemonConnected()) {
         dispatched = localBridge.trySendCollabDeliver({ type: COLLAB_WS_MSG.DELIVER, message: payload });
+        if (!dispatched) {
+          scheduleCollabDeliveryRetry(c.env.DB, persistedRow.id, persistedRow.to_server_id);
+        }
       } else {
         const online = await resolveServerOnline(eligibility.targetServer, now);
         const notified = await daemonPodRebalancer.publishCollabNotify(c.env.DB, {
@@ -965,6 +1097,9 @@ collabRoutes.post('/messages', async (c) => {
           return false;
         });
         dispatched = online && notified;
+        if (online && !dispatched) {
+          scheduleCollabDeliveryRetry(c.env.DB, persistedRow.id, persistedRow.to_server_id);
+        }
       }
     }
   }

@@ -9,9 +9,11 @@ import { sha256Hex } from '../src/security/crypto.js';
 import { WsBridge } from '../src/ws/bridge.js';
 import { daemonPodRebalancer } from '../src/ws/daemon-pod-rebalance.js';
 import {
+  cancelCollabDeliveryRetriesForTests,
   deliverPendingCollabMessageOnPod,
   drainPendingCollabMessagesForServer,
   ensureCollabRuntimeHooksRegistered,
+  setCollabDeliveryRetryDelaysForTests,
 } from '../src/routes/collab.js';
 import { activeUserAnswer } from './helpers/user-status.js';
 import { SERVER_ID_HEADER } from '../../shared/http-header-names.js';
@@ -328,6 +330,8 @@ describe('cross-server collaboration routes and guards', () => {
   });
 
   afterEach(() => {
+    cancelCollabDeliveryRetriesForTests();
+    setCollabDeliveryRetryDelaysForTests(null);
     WsBridge.disposeAll();
     createdServerIds.splice(0);
     vi.restoreAllMocks();
@@ -1209,5 +1213,158 @@ describe('cross-server collaboration routes and guards', () => {
 
     ctx.serverShares.push({ server_id: 'srv-tgt', expires_at: null });
     expect(await deliverPendingCollabMessageOnPod(ctx.env.DB, eligibleRow.id, 'srv-tgt')).toBe(false);
+  });
+
+  it('checks real DB session role/label before replyToSession, retries transient online delivery failure, and continues drain past maxPages', async () => {
+    const ctx = makeCollabTestEnv();
+    const now = Date.now();
+    const tokSrc = registerServer(ctx, { id: 'srv-src', name: 'laptop', status: 'online', heartbeatAt: now });
+    const tokTgt = registerServer(ctx, { id: 'srv-tgt', name: 'mac-mini', status: 'online', heartbeatAt: now });
+
+    ctx.sessions.push(
+      {
+        server_id: 'srv-src',
+        name: 'deck_codedeck_w1',
+        project_name: 'codedeck',
+        project_dir: '/Users/alice/codedeck',
+        label: null,
+        role: 'w1',
+        agent_type: 'claude-code',
+        state: 'idle',
+        created_at: 1,
+      },
+      {
+        server_id: 'srv-src',
+        name: 'deck_codedeck_w2',
+        project_name: 'codedeck',
+        project_dir: '/Users/alice/codedeck',
+        label: 'Helper',
+        role: 'w2',
+        agent_type: 'claude-code',
+        state: 'idle',
+        created_at: 2,
+      },
+      {
+        server_id: 'srv-src',
+        name: 'deck_codedeck_brain',
+        project_name: 'codedeck',
+        project_dir: '/Users/alice/codedeck',
+        label: 'Codedeck Brain',
+        role: 'brain',
+        agent_type: 'claude-code',
+        state: 'idle',
+        created_at: 3,
+      },
+      {
+        server_id: 'srv-tgt',
+        name: 'deck_codedeck_brain',
+        project_name: 'codedeck',
+        project_dir: '/repo/codedeck',
+        label: 'Target Brain',
+        role: 'brain',
+        agent_type: 'claude-code',
+        state: 'idle',
+        created_at: 4,
+      },
+    );
+
+    const app = buildApp(ctx.env);
+    const tgtConn = await attachMockDaemonBridge(ctx, 'srv-tgt', tokTgt);
+
+    // 1) Unlabelled w1 source session checks real role/label and resolves replyToSession -> deck_codedeck_brain:
+    const w1Res = await app.request('/api/collab/messages', {
+      method: 'POST',
+      headers: daemonHeaders('srv-src', tokSrc),
+      body: JSON.stringify({
+        targetServer: 'srv-tgt',
+        fromSession: 'deck_codedeck_w1',
+        fromProject: 'codedeck',
+        fromProjectRoot: '/Users/alice/codedeck',
+        message: 'From unlabelled worker w1',
+      }),
+    });
+    expect(w1Res.status).toBe(201);
+    const w1Frame = tgtConn.sent.find(
+      (f) => f.type === COLLAB_WS_MSG.DELIVER && (f as { message: { fromSession: string } }).message.fromSession === 'deck_codedeck_w1',
+    ) as { message: { replyToSession?: string | null } } | undefined;
+    expect(w1Frame?.message.replyToSession).toBe('deck_codedeck_brain');
+
+    // Labelled w2 source session keeps its own name as replyToSession:
+    const w2Res = await app.request('/api/collab/messages', {
+      method: 'POST',
+      headers: daemonHeaders('srv-src', tokSrc),
+      body: JSON.stringify({
+        targetServer: 'srv-tgt',
+        fromSession: 'deck_codedeck_w2',
+        fromProject: 'codedeck',
+        fromProjectRoot: '/Users/alice/codedeck',
+        message: 'From labelled worker w2',
+      }),
+    });
+    expect(w2Res.status).toBe(201);
+    const w2Frame = tgtConn.sent.find(
+      (f) => f.type === COLLAB_WS_MSG.DELIVER && (f as { message: { fromSession: string } }).message.fromSession === 'deck_codedeck_w2',
+    ) as { message: { replyToSession?: string | null } } | undefined;
+    expect(w2Frame?.message.replyToSession).toBe('deck_codedeck_w2');
+
+    // 2) Transient online publishCollabNotify failure schedules server retry and recovers once publish/WS succeeds:
+    tgtConn.close();
+    setCollabDeliveryRetryDelaysForTests([20, 40]);
+    const publishSpy = vi.spyOn(daemonPodRebalancer, 'publishCollabNotify')
+      .mockResolvedValueOnce(false)
+      .mockResolvedValueOnce(true);
+
+    const retrySendRes = await app.request('/api/collab/messages', {
+      method: 'POST',
+      headers: daemonHeaders('srv-src', tokSrc),
+      body: JSON.stringify({
+        targetServer: 'srv-tgt',
+        targetSession: 'deck_codedeck_brain',
+        message: 'Recover after transient notify failure',
+      }),
+    });
+    expect(retrySendRes.status).toBe(201);
+    await vi.waitFor(() => {
+      expect(publishSpy).toHaveBeenCalledTimes(2);
+    }, { timeout: 2_000 });
+    publishSpy.mockRestore();
+
+    // 3) drainPendingCollabMessagesForServer continues asynchronously past capped page budget:
+    ctx.messages.clear();
+    const tgtConnCont = await attachMockDaemonBridge(ctx, 'srv-tgt', tokTgt);
+    tgtConnCont.sent.length = 0;
+    let monoTs = now;
+    for (let i = 0; i < 3; i += 1) {
+      monoTs += 10;
+      ctx.messages.set(`msg-cont-${i}`, {
+        id: `msg-cont-${i}`,
+        user_id: 'user-1',
+        correlation_id: `corr-cont-${i}`,
+        reply_to_message_id: null,
+        from_server_id: 'srv-src',
+        from_server_name: 'laptop',
+        from_session: 'deck_codedeck_brain',
+        from_project: 'codedeck',
+        reply_to_session: 'deck_codedeck_brain',
+        to_server_id: 'srv-tgt',
+        to_session: 'deck_codedeck_brain',
+        to_project: 'codedeck',
+        body: `cont-msg-${i}`,
+        status: 'pending',
+        idempotency_key: null,
+        request_hash: null,
+        created_at: monoTs,
+        delivered_at: null,
+        expires_at: monoTs + 60_000,
+      });
+    }
+    const firstBatchCount = await drainPendingCollabMessagesForServer(ctx.env.DB, 'srv-tgt', undefined, monoTs + 1, 1, null, 1);
+    expect(firstBatchCount).toBe(1);
+    await vi.waitFor(() => {
+      const bodies = tgtConnCont.sent
+        .filter((f) => f.type === COLLAB_WS_MSG.DELIVER)
+        .map((f) => (f as { message: { body: string } }).message.body);
+      expect(bodies).toEqual(['cont-msg-0', 'cont-msg-1', 'cont-msg-2']);
+    }, { timeout: 2_000 });
   });
 });

@@ -6839,7 +6839,7 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
             return error(MCP_ERROR_REASONS.VALIDATION_FAILED, `message exceeds ${COLLAB_LIMITS.MAX_BODY_BYTES} byte limit`);
           }
           const targetSession = stringArg(args, 'targetSession');
-          const project = stringArg(args, 'project') ?? resolveCallerProjectHint() ?? undefined;
+          const project = stringArg(args, 'project');
           const correlationId = stringArg(args, 'correlationId');
           const replyToMessageId = stringArg(args, 'replyToMessageId');
           const idempotencyKey = stringArg(args, 'idempotencyKey');

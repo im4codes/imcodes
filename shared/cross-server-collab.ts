@@ -238,41 +238,47 @@ function sanitizeBannerField(value: string | null | undefined, fallback: string,
   return cleaned.length > maxChars ? cleaned.slice(0, maxChars) : cleaned;
 }
 
-function sanitizeProtocolArg(value: string | null | undefined, maxChars: number = COLLAB_LIMITS.MAX_ID_CHARS): string | null {
+function preserveProtocolArg(value: string | null | undefined, maxChars: number = COLLAB_LIMITS.MAX_ID_CHARS): string | null {
   if (typeof value !== 'string') return null;
-  const cleaned = value.replace(/[\r\n\t\u0000-\u001f\u007f]+/gu, ' ').trim();
-  if (!cleaned) return null;
-  return cleaned.length > maxChars ? cleaned.slice(0, maxChars) : cleaned;
+  if (value.trim().length === 0) return null;
+  return value.length > maxChars ? value.slice(0, maxChars) : value;
 }
 
 /** Build the inbound text dispatched into a target daemon session, preserving provenance & reply hints. */
 export function buildCollabInboundMessageText(payload: CollabDeliverPayload): string {
   const safeFromServerName = sanitizeBannerField(payload.fromServerName, payload.fromServerId, COLLAB_LIMITS.MAX_SERVER_CHARS);
-  const safeFromServerId = sanitizeProtocolArg(payload.fromServerId, COLLAB_LIMITS.MAX_SERVER_CHARS) ?? 'unknown-server';
-  const safeFromSession = sanitizeProtocolArg(payload.fromSession, COLLAB_LIMITS.MAX_SESSION_CHARS) ?? 'unknown-session';
+  const safeFromServerId = sanitizeBannerField(payload.fromServerId, 'unknown-server', COLLAB_LIMITS.MAX_SERVER_CHARS);
+  const safeFromSession = sanitizeBannerField(payload.fromSession, 'unknown-session', COLLAB_LIMITS.MAX_SESSION_CHARS);
   const safeFromProject = sanitizeBannerField(payload.fromProject, 'unknown-project', COLLAB_LIMITS.MAX_PROJECT_CHARS);
-  const safeMessageId = sanitizeProtocolArg(payload.messageId, COLLAB_LIMITS.MAX_ID_CHARS) ?? 'unknown-msg';
-  const safeCorrelationId = sanitizeProtocolArg(payload.correlationId, COLLAB_LIMITS.MAX_ID_CHARS) ?? 'unknown-corr';
-  const explicitReplySession = sanitizeProtocolArg(payload.replyToSession, COLLAB_LIMITS.MAX_SESSION_CHARS);
+  const safeMessageId = sanitizeBannerField(payload.messageId, 'unknown-msg', COLLAB_LIMITS.MAX_ID_CHARS);
+  const safeCorrelationId = sanitizeBannerField(payload.correlationId, 'unknown-corr', COLLAB_LIMITS.MAX_ID_CHARS);
+
+  // Preserve exact validated protocol strings inside JSON-escaped reply parameters so legal
+  // internal characters (e.g. tabs in correlationId) survive copy/paste without altering threads.
+  const exactFromServerId = preserveProtocolArg(payload.fromServerId, COLLAB_LIMITS.MAX_SERVER_CHARS) ?? 'unknown-server';
+  const exactFromSession = preserveProtocolArg(payload.fromSession, COLLAB_LIMITS.MAX_SESSION_CHARS) ?? 'unknown-session';
+  const exactMessageId = preserveProtocolArg(payload.messageId, COLLAB_LIMITS.MAX_ID_CHARS) ?? 'unknown-msg';
+  const exactCorrelationId = preserveProtocolArg(payload.correlationId, COLLAB_LIMITS.MAX_ID_CHARS) ?? 'unknown-corr';
+  const explicitReplySession = preserveProtocolArg(payload.replyToSession, COLLAB_LIMITS.MAX_SESSION_CHARS);
   const routableReplySession = explicitReplySession && isEligibleCollabTargetSession({ name: explicitReplySession })
     ? explicitReplySession
-    : isEligibleCollabTargetSession({ name: safeFromSession })
-      ? safeFromSession
+    : (payload.replyToSession === undefined && isEligibleCollabTargetSession({ name: exactFromSession }))
+      ? exactFromSession
       : null;
 
   const header = `[From machine: ${safeFromServerName} (${safeFromServerId}) · session: ${safeFromSession} · project: ${safeFromProject} | messageId=${safeMessageId} correlationId=${safeCorrelationId}]`;
   const replyArgs: string[] = [
-    `targetServer=${JSON.stringify(safeFromServerId)}`,
+    `targetServer=${JSON.stringify(exactFromServerId)}`,
     ...(routableReplySession ? [`targetSession=${JSON.stringify(routableReplySession)}`] : []),
-    ...(!routableReplySession && payload.fromProject?.trim() ? [`project=${JSON.stringify(safeFromProject)}`] : []),
-    `correlationId=${JSON.stringify(safeCorrelationId)}`,
-    `replyToMessageId=${JSON.stringify(safeMessageId)}`,
+    ...(!routableReplySession && payload.fromProject?.trim() ? [`project=${JSON.stringify(payload.fromProject.trim())}`] : []),
+    `correlationId=${JSON.stringify(exactCorrelationId)}`,
+    `replyToMessageId=${JSON.stringify(exactMessageId)}`,
     'message=...',
   ];
   const replyNote = !routableReplySession
-    ? ` (originated in sub-session ${safeFromSession}; omit targetSession to auto-route to project Brain or use collab_list_targets if ambiguous)`
-    : explicitReplySession && explicitReplySession !== safeFromSession
-      ? ` (routed back to parent/Brain session for sub-session ${safeFromSession})`
+    ? ` (originated in non-routable session ${safeFromSession}; omit targetSession to auto-route to project Brain or use collab_list_targets if ambiguous)`
+    : explicitReplySession && explicitReplySession !== exactFromSession
+      ? ` (routed back to parent/Brain session for ${safeFromSession})`
       : '';
   const replyLine = `Reply via ${COLLAB_MCP_TOOLS.SEND}(${replyArgs.join(', ')})${replyNote}`;
   const cleanBody = neutralizeAgentDelegationEnvelopeMarkers(payload.body)

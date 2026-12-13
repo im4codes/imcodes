@@ -112,6 +112,11 @@ export interface ResendEntry {
   timelineCommitted?: boolean;
   /** @internal: this logical user event has already been written to runtime history. */
   historyCommitted?: boolean;
+  /**
+   * When true, refuse new non-duplicate entries with `capacity_exhausted` instead
+   * of evicting existing queued entries once `MAX_RESEND_ENTRIES` is reached.
+   */
+  preserveExistingOnFull?: boolean;
   /** Private dynamic system contract required to reconstruct a queued cron turn. */
   registeredSystemContract?: {
     contractId: string;
@@ -125,6 +130,29 @@ export interface ResendEntry {
 const queues = new Map<string, ResendEntry[]>();
 let resendScrubGeneration = 0;
 const inFlightDrainedBatches = new Set<ResendEntry[]>();
+const queueSpaceListeners = new Set<(sessionName: string) => void>();
+
+/**
+ * Subscribe to notifications fired when queued resend entries are removed or
+ * drained so backpressured producers (such as cross-server collaboration) can
+ * retry without dropping earlier messages.
+ */
+export function onTransportQueueSpaceAvailable(listener: (sessionName: string) => void): () => void {
+  queueSpaceListeners.add(listener);
+  return () => {
+    queueSpaceListeners.delete(listener);
+  };
+}
+
+function notifyTransportQueueSpaceAvailable(sessionName: string): void {
+  for (const listener of queueSpaceListeners) {
+    try {
+      listener(sessionName);
+    } catch (err) {
+      logger.warn({ err, sessionName }, 'transport queue space listener threw');
+    }
+  }
+}
 
 function scrubResendEntryTurnAuthorities(entry: ResendEntry): void {
   delete entry.sharedMachineAuthority;
@@ -286,7 +314,7 @@ function enqueueResendInternal(
         ? list.find((candidate) => candidate.clientMessageId === clientMessageId)
         : undefined;
       const localMatches = !local || (() => {
-        const canonical = ({ queuedAt: _q, authorityIssueSeq: _seq, ...rest }: ResendEntry) => rest;
+        const canonical = ({ queuedAt: _q, authorityIssueSeq: _seq, preserveExistingOnFull: _p, ...rest }: ResendEntry) => rest;
         return isDeepStrictEqual(canonical(local), canonical(normalizedEntry));
       })();
       const durableReference = existing.supervisionReference;
@@ -328,7 +356,11 @@ function enqueueResendInternal(
         queueSnapshot: existingSnapshot,
       };
     }
-    if (!retainInMemory && existingSnapshot.pendingMessageEntries.length >= MAX_RESEND_ENTRIES) {
+    if (
+      (normalizedEntry.preserveExistingOnFull || !retainInMemory)
+      && (existingSnapshot.pendingMessageEntries.length >= MAX_RESEND_ENTRIES
+        || (retainInMemory && list.length >= MAX_RESEND_ENTRIES))
+    ) {
       return {
         accepted: false,
         droppedOldest: false,
@@ -340,6 +372,14 @@ function enqueueResendInternal(
     // The transactional enqueue below remains authoritative. This read is only
     // an idempotency fast path and must not turn a store read fault into an
     // acknowledgement.
+  }
+  if (normalizedEntry.preserveExistingOnFull && retainInMemory && list.length >= MAX_RESEND_ENTRIES) {
+    return {
+      accepted: false,
+      droppedOldest: false,
+      pendingVersion: 0,
+      reason: 'capacity_exhausted',
+    };
   }
   const evicted = list.length >= MAX_RESEND_ENTRIES ? list[0] : undefined;
   let queueSnapshot: QueueSnapshot;
@@ -539,6 +579,7 @@ export function expireResendEntries(sessionName: string, nowMs: number = Date.no
     { sessionName, expiredCount: expiredEntries.length, freshCount: freshEntries.length },
     'transport resend expired stale entries before queue projection',
   );
+  notifyTransportQueueSpaceAvailable(sessionName);
   return snapshot;
 }
 
@@ -571,6 +612,7 @@ export function removeResendEntries(
         }
       }
     }
+    notifyTransportQueueSpaceAvailable(sessionName);
   }
   return removed;
 }
@@ -603,6 +645,7 @@ export function clearResend(
     logger.warn({ err, sessionName, reason }, 'transport queue sqlite clear failed for clearResend');
   }
   queues.delete(sessionName);
+  notifyTransportQueueSpaceAvailable(sessionName);
   return snapshot;
 }
 
@@ -860,6 +903,9 @@ export async function drainResend(
     } catch (err) {
       logger.warn({ err, sessionName, failedCount }, 'drainResend: onDispatchFailed callback threw');
     }
+  }
+  if (dispatched > 0 || expiredCount > 0 || failedCount > 0) {
+    notifyTransportQueueSpaceAvailable(sessionName);
   }
   return dispatched;
 }

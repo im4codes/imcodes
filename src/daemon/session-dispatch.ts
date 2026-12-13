@@ -117,10 +117,16 @@ export interface SessionDispatchMessageOptions {
   force?: boolean;
   /** Injected cancel hook for testability / explicit cancel delegation. */
   cancelSession?: (target: SessionRecord) => Promise<boolean> | boolean;
+  /** Refuse instead of evicting older durable entries when a session's queue is at capacity. */
+  preserveExistingOnFull?: boolean;
+  /** Synchronous callback fired only after local durable receipt (SQLite queue or PTY commit). */
+  onDurableReceipt?: () => void;
+  /** Process-session pre-typing dedup guard rechecked under the delivery lock. */
+  isAlreadyCommitted?: () => boolean;
 }
 
 export type SessionDispatchOptions = SessionDispatchMessageOptions;
-export type SessionDispatchMessageResult = 'sent' | 'queued' | 'aborted' | void;
+export type SessionDispatchMessageResult = 'sent' | 'queued' | 'aborted' | 'capacity_exhausted' | void;
 
 type BuildSessionDispatchMessageInput = {
   message?: string;
@@ -443,9 +449,14 @@ export async function dispatchSessionMessage(
         ...(deliveryMode === MEMORY_MCP_SEND_DELIVERY_MODES.APPEND
           ? { deliveryMode: MEMORY_MCP_SEND_DELIVERY_MODES.APPEND }
           : {}),
+        ...(options.preserveExistingOnFull ? { preserveExistingOnFull: true } : {}),
         queuedAt: Date.now(),
       });
-      if (!queued.accepted) throw new Error(`transport queue unavailable for session ${target.name}`);
+      if (!queued.accepted) {
+        if (queued.reason === 'capacity_exhausted') return 'capacity_exhausted';
+        throw new Error(`transport queue unavailable for session ${target.name}`);
+      }
+      options.onDurableReceipt?.();
       timelineEmitter.emit(target.name, 'session.state', {
         state: 'queued',
         ...buildTransportQueueSnapshotPayload(target.name, 'session_dispatch_durable'),
@@ -478,9 +489,14 @@ export async function dispatchSessionMessage(
         ...(deliveryMode === MEMORY_MCP_SEND_DELIVERY_MODES.APPEND
           ? { deliveryMode: MEMORY_MCP_SEND_DELIVERY_MODES.APPEND }
           : {}),
+        ...(options.preserveExistingOnFull ? { preserveExistingOnFull: true } : {}),
         queuedAt: Date.now(),
       });
-      if (!queued.accepted) throw new Error(`transport queue unavailable for session ${target.name}`);
+      if (!queued.accepted) {
+        if (queued.reason === 'capacity_exhausted') return 'capacity_exhausted';
+        throw new Error(`transport queue unavailable for session ${target.name}`);
+      }
+      options.onDurableReceipt?.();
       timelineEmitter.emit(target.name, 'session.state', {
         state: 'queued',
         ...buildTransportQueueSnapshotPayload(target.name, 'session_dispatch_missing_runtime'),
@@ -655,12 +671,32 @@ export async function dispatchSessionMessage(
   // sandbox path rewriting or preamble.
   const processCommandMode = options.command ? { verbatim: true as const } : {};
   const processOptions = {
-    ...(options.messageId.startsWith(TASK_PAIR_NUDGE_ID_PREFIX) ? { beforeTyping: () => queuedPairWakeAllowed(target.name, options.messageId) } : {}),
+    ...(options.messageId && (options.onDurableReceipt || options.isAlreadyCommitted)
+      ? { commandId: options.messageId, ackAlreadySent: true }
+      : {}),
+    ...((options.messageId.startsWith(TASK_PAIR_NUDGE_ID_PREFIX) || options.isAlreadyCommitted)
+      ? {
+          beforeTyping: () => {
+            if (options.messageId.startsWith(TASK_PAIR_NUDGE_ID_PREFIX) && !queuedPairWakeAllowed(target.name, options.messageId)) {
+              return false;
+            }
+            if (options.isAlreadyCommitted?.()) return false;
+            return true;
+          },
+        }
+      : {}),
     ...(options.suppressTimeline ? { suppressTimeline: true as const } : {}),
     ...processDeliveryMode,
     ...userMessageMetadata,
     ...processCommandMode,
-    ...(processAuthorityBinding ? { onTyped: () => processAuthorityBinding.typed() } : {}),
+    ...((processAuthorityBinding || options.onDurableReceipt)
+      ? {
+          onTyped: () => {
+            processAuthorityBinding?.typed();
+            options.onDurableReceipt?.();
+          },
+        }
+      : {}),
   };
   try {
     const result = Object.keys(processOptions).length > 0

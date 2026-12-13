@@ -10,11 +10,21 @@ import type { McpRuntimeCaller } from '../../src/daemon/memory-mcp-caller.js';
 import {
   MemoryCollabSeenStore,
   SqliteCollabSeenStore,
+  cancelPendingCollabDrainRetry,
   deliverInboundCollabPayload,
   drainPendingCollabOnReconnect,
   handleCollabDeliverFrame,
+  resetCollabInboundStateForTests,
   type CollabSeenStore,
 } from '../../src/daemon/collab-inbound.js';
+import {
+  clearAllResend,
+  drainResend,
+  getResendEntries,
+  onTransportQueueSpaceAvailable,
+  recipientFromSessionRecord,
+} from '../../src/daemon/transport-resend-queue.js';
+import { flushStore, getSession, removeSession, upsertSession } from '../../src/store/session-store.js';
 import { collabSendMessage } from '../../src/daemon/collab-client.js';
 import {
   COLLAB_LIMITS,
@@ -36,8 +46,21 @@ async function connectDynamicClient(caller: McpRuntimeCaller, toolDeps: MemoryMc
 
 describe('cross-server collaboration MCP tools and inbound delivery', () => {
   const tempDirs: string[] = [];
+  const createdSessions: string[] = [];
+  const originalImcodesHome = process.env.IMCODES_HOME;
 
   afterEach(() => {
+    resetCollabInboundStateForTests();
+    cancelPendingCollabDrainRetry();
+    clearAllResend();
+    for (const s of createdSessions.splice(0)) {
+      removeSession(s);
+    }
+    if (originalImcodesHome === undefined) {
+      delete process.env.IMCODES_HOME;
+    } else {
+      process.env.IMCODES_HOME = originalImcodesHome;
+    }
     for (const dir of tempDirs.splice(0)) {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -407,7 +430,6 @@ describe('cross-server collaboration MCP tools and inbound delivery', () => {
       messageId: msgId128,
       correlationId: id128,
       replyToMessageId: null,
-      replyToSession: null,
       fromServerId: srvId128,
       fromServerName: 'builder-mac',
       fromSession: sess128,
@@ -632,5 +654,266 @@ describe('cross-server collaboration MCP tools and inbound delivery', () => {
     expect(multiCount).toBe(3);
     expect(dispatchedIds).toHaveLength(3);
     expect(httpFallbacks).toEqual(['msg-p1', 'msg-p2', 'msg-p3']);
+  });
+
+  it('preserves existing queued messages when transport resend queue is full and recovers when space frees', async () => {
+    const tempHome = mkdtempSync(join(tmpdir(), 'imcodes-collab-cap-'));
+    tempDirs.push(tempHome);
+    process.env.IMCODES_HOME = tempHome;
+    clearAllResend();
+
+    const sessionName = `deck_cap_test_${Date.now()}`;
+    createdSessions.push(sessionName);
+    upsertSession({
+      name: sessionName,
+      projectName: 'codedeck',
+      role: 'brain',
+      agentType: 'qwen',
+      runtimeType: 'transport',
+      state: 'running',
+      projectDir: tempHome,
+      restarts: 0,
+      restartTimestamps: [],
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+    });
+    await flushStore();
+
+    const seenStore = new SqliteCollabSeenStore(join(tempHome, 'collab-seen.sqlite'));
+    const ackedIds: string[] = [];
+    const makePayload = (idx: number): CollabDeliverPayload => ({
+      messageId: `msg-cap-${idx}`,
+      correlationId: `corr-cap-${idx}`,
+      replyToMessageId: null,
+      fromServerId: 'srv-src',
+      fromServerName: 'src-box',
+      fromSession: 'deck_src_brain',
+      fromProject: 'codedeck',
+      toServerId: 'srv-tgt',
+      toSession: sessionName,
+      toProject: 'codedeck',
+      body: `payload #${idx}`,
+      createdAt: 1000 + idx,
+      expiresAt: Date.now() + 60_000,
+    });
+
+    for (let i = 1; i <= 10; i += 1) {
+      const outcome = await deliverInboundCollabPayload(makePayload(i), {
+        seenStore,
+        sendWsAck: (id) => {
+          ackedIds.push(id);
+          return true;
+        },
+      });
+      expect(outcome).toBe('delivered');
+    }
+
+    // 11th message MUST NOT evict message #1 or prematurely mark seen/ACK:
+    const eleventh = makePayload(11);
+    const eleventhOutcome = await deliverInboundCollabPayload(eleventh, {
+      seenStore,
+      sendWsAck: (id) => {
+        ackedIds.push(id);
+        return true;
+      },
+    });
+    expect(eleventhOutcome).toBe('capacity_exhausted');
+    expect(seenStore.has('msg-cap-11')).toBe(false);
+    expect(ackedIds).toHaveLength(10);
+    expect(ackedIds).not.toContain('msg-cap-11');
+
+    const queuedTexts = getResendEntries(sessionName).map((e) => e.text);
+    expect(queuedTexts).toHaveLength(10);
+    expect(queuedTexts[0]).toContain('payload #1');
+    expect(queuedTexts[9]).toContain('payload #10');
+
+    // Draining queue frees capacity, triggers onTransportQueueSpaceAvailable, and allows #11 to commit & ACK:
+    let spaceSignalCount = 0;
+    const unsub = onTransportQueueSpaceAvailable((s) => {
+      if (s === sessionName) spaceSignalCount += 1;
+    });
+    const deliveredAfterDrain: string[] = [];
+    const drained = await drainResend(
+      sessionName,
+      async (entry) => {
+        deliveredAfterDrain.push(entry.text);
+      },
+      undefined,
+      undefined,
+      undefined,
+      recipientFromSessionRecord(getSession(sessionName)),
+    );
+    unsub();
+    expect(drained).toBe(10);
+    expect(spaceSignalCount).toBeGreaterThanOrEqual(1);
+
+    const retryEleventh = await deliverInboundCollabPayload(eleventh, {
+      seenStore,
+      sendWsAck: (id) => {
+        ackedIds.push(id);
+        return true;
+      },
+    });
+    expect(retryEleventh).toBe('delivered');
+    expect(seenStore.has('msg-cap-11')).toBe(true);
+    expect(ackedIds).toHaveLength(11);
+    expect(ackedIds).toContain('msg-cap-11');
+    seenStore.close();
+  });
+
+  it('continues paginated drain past page budget and preserves cursor on transient fetch error', async () => {
+    const memStore = new MemoryCollabSeenStore();
+    const targetSession = {
+      name: 'deck_codedeck_brain',
+      projectName: 'codedeck',
+      role: 'brain' as const,
+      agentType: 'claude-code' as const,
+      state: 'idle' as const,
+      projectDir: '/tmp/codedeck',
+      restarts: 0,
+      restartTimestamps: [],
+      createdAt: 1,
+      updatedAt: 1,
+    };
+    const makeItem = (id: string, createdAt: number): CollabDeliverPayload => ({
+      messageId: id,
+      correlationId: `corr-${id}`,
+      replyToMessageId: null,
+      fromServerId: 'srv-src',
+      fromServerName: 'src',
+      fromSession: 'deck_src_brain',
+      fromProject: 'codedeck',
+      toServerId: 'srv-tgt',
+      toSession: 'deck_codedeck_brain',
+      toProject: 'codedeck',
+      body: `body ${id}`,
+      createdAt,
+      expiresAt: Date.now() + 60_000,
+    });
+
+    // 1) Page budget continuation (maxPagesPerDrain=1 across 3 pages):
+    const ackedBudget: string[] = [];
+    const seenCursorsBudget: Array<string | null> = [];
+    await drainPendingCollabOnReconnect(null, {
+      seenStore: memStore,
+      getSession: () => targetSession,
+      maxPagesPerDrain: 1,
+      continuationDelayMs: 10,
+      fetchPendingPage: async (cursor) => {
+        seenCursorsBudget.push(cursor?.id ?? null);
+        if (!cursor) {
+          return { messages: [makeItem('b1', 10)], hasMore: true, nextCursor: { createdAt: 10, id: 'b1' } };
+        }
+        if (cursor.id === 'b1') {
+          return { messages: [makeItem('b2', 20)], hasMore: true, nextCursor: { createdAt: 20, id: 'b2' } };
+        }
+        return { messages: [makeItem('b3', 30)], hasMore: false, nextCursor: null };
+      },
+      dispatchMessage: async () => 'sent',
+      sendWsAck: (id) => {
+        ackedBudget.push(id);
+        return true;
+      },
+    });
+    await vi.waitFor(() => {
+      expect(ackedBudget).toEqual(['b1', 'b2', 'b3']);
+    }, { timeout: 2_000 });
+    expect(seenCursorsBudget).toEqual([null, 'b1', 'b2']);
+
+    // 2) Transient fetch error on page 2 preserves cursor and retries page 2 without resetting to null:
+    const ackedErr: string[] = [];
+    const seenCursorsErr: Array<string | null> = [];
+    let failPage2Once = true;
+    await drainPendingCollabOnReconnect(null, {
+      seenStore: memStore,
+      getSession: () => targetSession,
+      retryDelaysMs: [15],
+      fetchPendingPage: async (cursor) => {
+        seenCursorsErr.push(cursor?.id ?? null);
+        if (!cursor) {
+          return { messages: [makeItem('e1', 100)], hasMore: true, nextCursor: { createdAt: 100, id: 'e1' } };
+        }
+        if (failPage2Once) {
+          failPage2Once = false;
+          throw new Error('transient ECONNRESET');
+        }
+        return { messages: [makeItem('e2', 200)], hasMore: false, nextCursor: null };
+      },
+      dispatchMessage: async () => 'sent',
+      sendWsAck: (id) => {
+        ackedErr.push(id);
+        return true;
+      },
+    });
+    await vi.waitFor(() => {
+      expect(ackedErr).toEqual(['e1', 'e2']);
+    }, { timeout: 2_000 });
+    expect(seenCursorsErr).toEqual([null, 'e1', 'e1']);
+  });
+
+  it('omits caller project override on collab_send when omitted and preserves tabs inside correlationId', async () => {
+    let sentBody: Record<string, unknown> | null = null;
+    const fetchMock = vi.fn(async (_url: string, init?: RequestInit) => {
+      sentBody = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+      return new Response(JSON.stringify({
+        ok: true,
+        status: 'dispatched',
+        messageId: 'msg-tab-1',
+        correlationId: 'corr\twith\ttab',
+        toServerId: 'srv-tgt',
+        toSession: 'deck_codedeck_brain',
+      }), { status: 201, headers: { 'Content-Type': 'application/json' } });
+    });
+
+    const caller: McpRuntimeCaller = {
+      sessionName: 'deck_codedeck_brain',
+      projectName: 'Laptop Checkout Display',
+      projectRoot: '/tmp/work/codedeck',
+    };
+    const { client } = await connectDynamicClient(caller, {
+      nodeRole: NODE_ROLE.FULL,
+      collabDeps: {
+        clientDeps: {
+          loadCredential: async () => ({
+            serverUrl: 'https://example.invalid',
+            serverId: 'srv-src',
+            token: 'tok-src',
+          }),
+          fetchImpl: fetchMock as unknown as typeof fetch,
+        },
+      },
+    });
+    await client.callTool({ name: 'mcp_tool_search', arguments: { query: 'group:collab' } });
+    const res = await client.callTool({
+      name: 'collab_send',
+      arguments: {
+        targetServer: 'srv-tgt',
+        message: 'Check checkout basename routing',
+      },
+    });
+    expect(res.isError).not.toBe(true);
+    expect(sentBody).not.toBeNull();
+    expect(sentBody!.project).toBeUndefined();
+    expect(sentBody!.fromProject).toBe('Laptop Checkout Display');
+    expect(sentBody!.fromProjectRoot).toBe('/tmp/work/codedeck');
+
+    const rendered = buildCollabInboundMessageText({
+      messageId: 'msg-tab-1',
+      correlationId: 'corr\t123\tid',
+      replyToMessageId: null,
+      fromServerId: 'srv-src',
+      fromServerName: 'src\nbanner',
+      fromSession: 'deck_codedeck_brain',
+      fromProject: 'codedeck',
+      toServerId: 'srv-tgt',
+      toSession: 'deck_codedeck_brain',
+      toProject: 'codedeck',
+      body: 'Body text',
+      createdAt: 1,
+      expiresAt: 2,
+    });
+    const corrMatch = /correlationId=("(?:\\.|[^"\\])*")/u.exec(rendered);
+    expect(corrMatch).not.toBeNull();
+    expect(JSON.parse(corrMatch![1]!)).toBe('corr\t123\tid');
   });
 });
