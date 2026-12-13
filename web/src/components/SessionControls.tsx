@@ -13455,18 +13455,22 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     insertPastedText(chatText ?? plainText);
   };
 
+  const showClipboardErrorWarning = (reason: 'empty' | 'unavailable' | 'file_too_large') => {
+    showSendWarningRef.current(
+      tRef.current(
+        reason === 'file_too_large'
+          ? 'upload.file_too_large'
+          : reason === 'empty'
+            ? 'session.paste_empty'
+            : 'session.paste_unavailable',
+        reason === 'file_too_large' ? { max: 50 } : undefined,
+      ),
+    );
+  };
+
   const applyClipboardPasteResult = (result: ClipboardContentResult | { ok: false; reason: 'file_too_large' }) => {
     if (!result.ok) {
-      showSendWarningRef.current(
-        tRef.current(
-          result.reason === 'file_too_large'
-            ? 'upload.file_too_large'
-            : result.reason === 'empty'
-              ? 'session.paste_empty'
-              : 'session.paste_unavailable',
-          result.reason === 'file_too_large' ? { max: 50 } : undefined,
-        ),
-      );
+      showClipboardErrorWarning(result.reason);
       return;
     }
     if (result.kind === 'files') {
@@ -13528,6 +13532,24 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   const handleShortcut = (data: string) => {
     if (!ws || !activeSession || inputDisabled) return;
     ws.sendInput(activeSession.name, data);
+    onAfterAction?.();
+  };
+
+  const handleTerminalPasteClick = async () => {
+    if (!ws || !activeSession || !connected || inputDisabled) return;
+    const capturedOwner = captureComposerPasteOwner();
+    const targetSessionName = activeSession.name;
+    const result = await readClipboardContent();
+    if (!isCurrentComposerPasteOwner(capturedOwner)) return;
+    if (!result.ok) {
+      showClipboardErrorWarning(result.reason);
+      return;
+    }
+    if (result.kind !== 'text' || !result.text) {
+      showClipboardErrorWarning('empty');
+      return;
+    }
+    ws.sendInput(targetSessionName, result.text);
     onAfterAction?.();
   };
 
@@ -15058,6 +15080,22 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
                   </button>
                 );
               })}
+              {isShellLike && (
+                <button
+                  type="button"
+                  class="shortcut-btn shortcut-btn-paste"
+                  data-testid="terminal-paste-btn"
+                  title={t('session.paste')}
+                  aria-label={t('session.paste')}
+                  disabled={disabled}
+                  onPointerDown={(e) => {
+                    if (e.button === undefined || e.button === 0) e.preventDefault();
+                  }}
+                  onClick={() => { void handleTerminalPasteClick(); }}
+                >
+                  {t('session.paste')}
+                </button>
+              )}
               {stopControl}
               {targetMachineControl}
             </>

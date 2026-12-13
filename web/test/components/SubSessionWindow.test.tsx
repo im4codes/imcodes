@@ -3358,4 +3358,69 @@ describe('SDK window startup budget', () => {
 
     expect(ccProps?.transport).toBeUndefined();
   });
+
+  it('flips TerminalView autoFocus from false to true when a visible shell SubSessionWindow becomes active while preserving shortcuts bar', () => {
+    terminalViewMountSpy.mockClear();
+    sessionControlsSpy.mockClear();
+    const fakeWs = {
+      connected: true,
+      sendInput: vi.fn(),
+      sendResize: vi.fn(),
+      sendSnapshotRequest: vi.fn(),
+      onTerminalRaw: vi.fn(() => vi.fn()),
+      onMessage: vi.fn(() => vi.fn()),
+      subSessionSetModel: vi.fn(),
+    } as any;
+
+    const { rerender } = render(
+      <SubSessionWindow
+        sub={{ id: 'sh-refocus', sessionName: 'deck_sub_sh_refocus', type: 'shell', state: 'idle', label: 'Shell', cwd: '/tmp', parentSession: null } as any}
+        ws={fakeWs}
+        connected={true}
+        active={false}
+        visible={true}
+        defaultViewMode="terminal"
+        onDiff={vi.fn()}
+        onHistory={vi.fn()}
+        onMinimize={vi.fn()}
+        onClose={vi.fn()}
+        onRestart={vi.fn()}
+        onRename={vi.fn()}
+        zIndex={5000}
+        onFocus={vi.fn()}
+        serverId="srv-1"
+      />,
+    );
+
+    const firstProps = terminalViewMountSpy.mock.calls.at(-1)?.[0] as any;
+    expect(firstProps?.active).toBe(true);
+    expect(firstProps?.autoFocus).toBe(false);
+
+    rerender(
+      <SubSessionWindow
+        sub={{ id: 'sh-refocus', sessionName: 'deck_sub_sh_refocus', type: 'shell', state: 'idle', label: 'Shell', cwd: '/tmp', parentSession: null } as any}
+        ws={fakeWs}
+        connected={true}
+        active={true}
+        visible={true}
+        defaultViewMode="terminal"
+        onDiff={vi.fn()}
+        onHistory={vi.fn()}
+        onMinimize={vi.fn()}
+        onClose={vi.fn()}
+        onRestart={vi.fn()}
+        onRename={vi.fn()}
+        zIndex={5001}
+        onFocus={vi.fn()}
+        serverId="srv-1"
+      />,
+    );
+
+    const focusedProps = terminalViewMountSpy.mock.calls.at(-1)?.[0] as any;
+    expect(focusedProps?.active).toBe(true);
+    expect(focusedProps?.autoFocus).toBe(true);
+    const controlsProps = sessionControlsSpy.mock.calls.at(-1)?.[0] as any;
+    expect(controlsProps?.hideShortcuts).toBe(false);
+    expect(controlsProps?.activeSession?.agentType).toBe('shell');
+  });
 });

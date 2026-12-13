@@ -886,6 +886,113 @@ describe('TerminalView desktop autoFocus guard', () => {
     }
   });
 
+  it('restores desktop xterm focus when autoFocus/active flips true or container receives mousedown, without stealing same-window composer or modal focus', () => {
+    // 1. Transition autoFocus: false -> true on an already-mounted shell TerminalView (e.g. unfocused SubSessionWindow activated)
+    (TerminalMock as unknown as ReturnType<typeof vi.fn>).mockClear();
+    const sendInput = vi.fn();
+    const ws = {
+      sendInput,
+      sendResize: vi.fn(),
+      sendSnapshotRequest: vi.fn(),
+      onTerminalRaw: vi.fn(() => vi.fn()),
+      onMessage: vi.fn(() => vi.fn()),
+    } as any;
+
+    const extComposer = document.createElement('div');
+    extComposer.className = 'controls-input';
+    extComposer.setAttribute('contenteditable', 'true');
+    extComposer.tabIndex = 0;
+    document.body.appendChild(extComposer);
+    extComposer.focus();
+    expect(document.activeElement).toBe(extComposer);
+
+    const { rerender, container, unmount } = render(
+      <div class="subsession-window">
+        <TerminalView sessionName="reactivate-sub" ws={ws} active={true} autoFocus={false} />
+        <div class="controls">
+          <div class="controls-input" contenteditable="true" tabIndex={0} data-testid="own-composer" />
+        </div>
+      </div>,
+    );
+    const termInstance = (TerminalMock as unknown as ReturnType<typeof vi.fn>).mock.results.at(-1)?.value;
+    vi.advanceTimersByTime(50);
+    expect(termInstance.focus).not.toHaveBeenCalled();
+
+    // Activating the SubSessionWindow moves focus away from the external composer into xterm
+    rerender(
+      <div class="subsession-window">
+        <TerminalView sessionName="reactivate-sub" ws={ws} active={true} autoFocus={true} />
+        <div class="controls">
+          <div class="controls-input" contenteditable="true" tabIndex={0} data-testid="own-composer" />
+        </div>
+      </div>,
+    );
+    vi.advanceTimersByTime(50);
+    expect(termInstance.focus).toHaveBeenCalledTimes(1);
+
+    // 2. Boundary: when user explicitly focuses own SubSessionWindow composer, active/autoFocus transition does NOT steal focus
+    termInstance.focus.mockClear();
+    const ownComposer = container.querySelector('[data-testid="own-composer"]') as HTMLElement;
+    ownComposer.focus();
+    expect(document.activeElement).toBe(ownComposer);
+    rerender(
+      <div class="subsession-window">
+        <TerminalView sessionName="reactivate-sub" ws={ws} active={false} autoFocus={false} />
+        <div class="controls">
+          <div class="controls-input" contenteditable="true" tabIndex={0} data-testid="own-composer" />
+        </div>
+      </div>,
+    );
+    rerender(
+      <div class="subsession-window">
+        <TerminalView sessionName="reactivate-sub" ws={ws} active={true} autoFocus={true} />
+        <div class="controls">
+          <div class="controls-input" contenteditable="true" tabIndex={0} data-testid="own-composer" />
+        </div>
+      </div>,
+    );
+    vi.advanceTimersByTime(50);
+    expect(termInstance.focus).not.toHaveBeenCalled();
+
+    // 3. Boundary: blocking modal dialog prevents stealing focus
+    const modal = document.createElement('div');
+    modal.setAttribute('role', 'dialog');
+    modal.setAttribute('aria-modal', 'true');
+    document.body.appendChild(modal);
+    extComposer.focus();
+    rerender(
+      <div class="subsession-window">
+        <TerminalView sessionName="reactivate-sub" ws={ws} active={false} autoFocus={false} />
+      </div>,
+    );
+    rerender(
+      <div class="subsession-window">
+        <TerminalView sessionName="reactivate-sub" ws={ws} active={true} autoFocus={true} />
+      </div>,
+    );
+    vi.advanceTimersByTime(50);
+    expect(termInstance.focus).not.toHaveBeenCalled();
+    modal.remove();
+
+    // 4. Desktop mousedown (including right-click button=2) focuses terminal container cleanly
+    const termContainer = container.querySelector('.terminal-container')!;
+    termContainer.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true, button: 2 }));
+    expect(termInstance.focus).toHaveBeenCalledTimes(1);
+
+    // Read-only blocks mousedown focus
+    termInstance.focus.mockClear();
+    rerender(
+      <div class="subsession-window">
+        <TerminalView sessionName="reactivate-sub" ws={ws} active={true} autoFocus={true} readOnly={true} />
+      </div>,
+    );
+    termContainer.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true, button: 2 }));
+    expect(termInstance.focus).not.toHaveBeenCalled();
+
+    unmount();
+    extComposer.remove();
+  });
+
   it('blocks terminal keystrokes and paste while displaying readOnlyHint when readOnly is true', () => {
     (TerminalMock as unknown as ReturnType<typeof vi.fn>).mockClear();
     const sendInput = vi.fn();

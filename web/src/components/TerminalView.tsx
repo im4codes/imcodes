@@ -13,7 +13,7 @@ import { useGlobalFontDelta } from '../global-font.js';
 import { useUiScale } from '../ui-scale.js';
 import { TERMINAL_CONTROL } from '@shared/terminal-protocol.js';
 import { applyDiffToRows, fullFrameWriteFromDiff, isRenderableLineIndex, resolveDiffRows } from '../terminal-frame.js';
-import { matchesReservedAppShortcutForTerminal } from '../keyboard-shortcuts.js';
+import { hasDomBlockingOverlay, matchesReservedAppShortcutForTerminal } from '../keyboard-shortcuts.js';
 
 export interface TerminalTransport {
   sendInput: (data: string) => void;
@@ -133,6 +133,35 @@ export function TerminalView({ sessionName, ws, connected, transport, active = t
   readOnlyRef.current = readOnly;
   const mobileInputRef = useRef(mobileInput);
   mobileInputRef.current = mobileInput;
+  const focusTerminalIfEligible = useCallback(() => {
+    const el = containerRef.current;
+    if (
+      isMobileRef.current
+      || previewRef.current
+      || !activeRef.current
+      || autoFocusRef.current === false
+      || readOnlyRef.current
+      || !el
+      || !el.isConnected
+      || el.clientWidth <= 0
+      || el.clientHeight <= 0
+    ) {
+      return;
+    }
+    const doc = el.ownerDocument;
+    if (hasDomBlockingOverlay(doc)) return;
+    const activeEl = doc.activeElement as HTMLElement | null;
+    if (activeEl && !el.contains(activeEl)) {
+      if (activeEl.closest?.('.floating-panel')) return;
+      const scope = el.closest?.('.subsession-window') ?? el.closest?.('.session-pane');
+      const activeInOwnComposer = Boolean(
+        scope?.contains(activeEl)
+        && activeEl.closest?.('input, textarea, select, [contenteditable="true"], [contenteditable=""], [contenteditable="plaintext-only"], .cm-editor, .fb-editor-cm, .controls-input'),
+      );
+      if (activeInOwnComposer) return;
+    }
+    termRef.current?.focus();
+  }, []);
   const pendingRawChunksRef = useRef<Uint8Array[]>([]);
   const pendingRawBytesRef = useRef(0);
   // xterm's parser is asynchronous. Serialise *all* writes (raw PTY bytes and
@@ -491,24 +520,8 @@ export function TerminalView({ sessionName, ws, connected, transport, active = t
           notifyReadyOnce();
         }
       }, 400);
-      // Auto-focus terminal on mount for desktop keyboard input only when explicitly active, non-preview, autoFocus enabled, and container is visible
-      if (!isMobileRef.current && !previewRef.current && activeRef.current && autoFocusRef.current !== false) {
-        requestFrame(() => {
-          const el = containerRef.current;
-          if (
-            !isMobileRef.current
-            && !previewRef.current
-            && activeRef.current
-            && autoFocusRef.current !== false
-            && el
-            && el.isConnected
-            && el.clientWidth > 0
-            && el.clientHeight > 0
-          ) {
-            term.focus();
-          }
-        });
-      }
+      // Auto-focus handled by the active/autoFocus effect below so both initial mount
+      // and window reactivation/re-focus restore keyboard input reliably.
     }
 
     // Forward all keyboard input to the tmux session — but skip when terminal
@@ -858,6 +871,16 @@ export function TerminalView({ sessionName, ws, connected, transport, active = t
     }
   }, [active, connected, sessionName, transport]);
 
+  // Restore desktop xterm focus whenever this view becomes active + autoFocus (initial mount,
+  // retained SubSessionWindow reactivation, or viewMode switch), without stealing focus from
+  // a modal dialog or an active composer inside the same window/pane.
+  useEffect(() => {
+    if (isMobile || preview || readOnly || !active || autoFocus === false) return;
+    requestFrame(() => {
+      focusTerminalIfEligible();
+    });
+  }, [active, autoFocus, focusTerminalIfEligible, isMobile, preview, readOnly, sessionName]);
+
   // Raw PTY bytes: feed directly into xterm.js.
   // Use useEffect so cleanup properly unsubscribes this specific handler instance,
   // allowing multiple TerminalViews for the same session (e.g. preview card + window).
@@ -1048,6 +1071,9 @@ export function TerminalView({ sessionName, ws, connected, transport, active = t
         ref={containerRef}
         class="terminal-container"
         style={{ width: '100%', height: '100%', overflow: 'hidden' }}
+        onMouseDown={isMobile ? undefined : () => {
+          if (!readOnly) termRef.current?.focus();
+        }}
         onClick={isMobile ? undefined : () => {
           fitRef.current?.fit();
           if (!readOnly) termRef.current?.focus();

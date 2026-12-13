@@ -16325,4 +16325,103 @@ afterEach(() => {
       }
     });
   });
+
+  describe('shell terminal shortcut paste button', () => {
+    it('renders terminal-paste-btn in .shortcuts on desktop and mobile for shell/script, sends clipboard text via ws.sendInput, warns on empty/unavailable, disables when read-only, and hides for non-shell', async () => {
+      const prevClipboard = navigator.clipboard;
+      const readTextMock = vi.fn<() => Promise<string>>();
+      Object.defineProperty(navigator, 'clipboard', {
+        configurable: true,
+        value: { readText: readTextMock },
+      });
+
+      try {
+        for (const width of [1280, 390]) {
+          Object.defineProperty(window, 'innerWidth', { configurable: true, value: width });
+          const ws = makeWs();
+          const { unmount } = render(
+            <SessionControls
+              ws={ws as any}
+              serverId={`srv-sh-${width}`}
+              activeSession={makeSession({ name: `deck_sub_sh_${width}`, agentType: 'shell' })}
+              quickData={makeQuickData() as any}
+            />,
+          );
+          const pasteBtn = screen.getByTestId('terminal-paste-btn') as HTMLButtonElement;
+          expect(pasteBtn.closest('.shortcuts')).toBeTruthy();
+          expect(pasteBtn.disabled).toBe(false);
+
+          // Primary pointerDown preserves terminal focus
+          const pd = new MouseEvent('pointerdown', { bubbles: true, cancelable: true, button: 0 });
+          fireEvent(pasteBtn, pd);
+          expect(pd.defaultPrevented).toBe(true);
+
+          readTextMock.mockResolvedValueOnce('echo from shortcut\n');
+          await act(async () => {
+            fireEvent.click(pasteBtn);
+          });
+          expect(ws.sendInput).toHaveBeenCalledWith(`deck_sub_sh_${width}`, 'echo from shortcut\n');
+
+          // Empty clipboard shows localized warning without sending input
+          readTextMock.mockResolvedValueOnce('');
+          await act(async () => {
+            fireEvent.click(pasteBtn);
+          });
+          expect(await screen.findByText('paste_empty')).toBeTruthy();
+
+          // Unavailable clipboard shows warning without sending input
+          readTextMock.mockRejectedValueOnce(new Error('denied'));
+          await act(async () => {
+            fireEvent.click(pasteBtn);
+          });
+          expect(await screen.findByText('paste_unavailable')).toBeTruthy();
+          expect(ws.sendInput).toHaveBeenCalledTimes(1);
+          unmount();
+        }
+
+        // Also renders for 'script' sessions and disables for read-only shared shell views
+        const wsRo = makeWs();
+        const { unmount: unmountRo } = render(
+          <SessionControls
+            ws={wsRo as any}
+            serverId="srv-sh-ro"
+            activeSession={makeSession({
+              name: 'deck_sub_script_ro',
+              agentType: 'script',
+              sharedState: {
+                outgoing: false,
+                status: 'active',
+                effectiveRole: 'viewer',
+                targetKind: 'session',
+              } as any,
+            })}
+            quickData={makeQuickData() as any}
+          />,
+        );
+        const roPasteBtn = screen.getByTestId('terminal-paste-btn') as HTMLButtonElement;
+        expect(roPasteBtn.disabled).toBe(true);
+        await act(async () => {
+          fireEvent.click(roPasteBtn);
+        });
+        expect(wsRo.sendInput).not.toHaveBeenCalled();
+        unmountRo();
+
+        // Non-shell sessions do NOT render terminal-paste-btn
+        const wsCc = makeWs();
+        const { unmount: unmountCc } = render(
+          <SessionControls
+            ws={wsCc as any}
+            serverId="srv-cc"
+            activeSession={makeSession({ name: 'deck_sub_cc', agentType: 'claude-code' })}
+            quickData={makeQuickData() as any}
+          />,
+        );
+        expect(screen.queryByTestId('terminal-paste-btn')).toBeNull();
+        unmountCc();
+      } finally {
+        Object.defineProperty(window, 'innerWidth', { configurable: true, value: DEFAULT_INNER_WIDTH });
+        Object.defineProperty(navigator, 'clipboard', { configurable: true, value: prevClipboard });
+      }
+    });
+  });
 });

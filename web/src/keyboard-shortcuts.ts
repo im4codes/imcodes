@@ -1596,3 +1596,19 @@ export function matchMainTabQuickShortcut(
   const index = matchModifierDigitIndex(e, modifiers, DEFAULT_MAIN_TAB_QUICK_MODIFIERS);
   return index === null ? null : { kind: 'selectMainTab', index };
 }
+
+/**
+ * Resolve the target session name for global desktop keydown/paste fallbacks when a
+ * sub-session window is focused, preferring its authoritative `sessionName` (e.g.
+ * `deck_proj_w1` for transport-backed or aliased records) before `deck_sub_${id}`.
+ */
+export function resolveFocusedFallbackSessionName(options: {
+  focusedSubId: string | null | undefined;
+  focusedSubSessionName?: string | null;
+  activeSession: string | null | undefined;
+}): string | null {
+  if (options.focusedSubId) {
+    return options.focusedSubSessionName || `deck_sub_${options.focusedSubId}`;
+  }
+  return options.activeSession ?? null;
+}

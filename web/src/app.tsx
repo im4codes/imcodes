@@ -173,6 +173,7 @@ import {
   pickPreferredMainSession,
   pickPreferredTabOrderSessionName,
   readLegacyTabOrder,
+  resolveFocusedFallbackSessionName,
   resolveFocusedKeyboardViewMode,
   resolveKeyboardShortcutSlots,
   resolveMacVoiceInlineModifier,
@@ -12597,7 +12598,12 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       // If a sub-session window is frontmost (desktop only), keystrokes —
       // including ESC/stop — must target THAT window, not the main session.
       const focusedSubId = focusedSubIdRef.current;
-      const session = focusedSubId ? `deck_sub_${focusedSubId}` : activeSession;
+      const focusedSubRecord = focusedSubId ? subSessionsRef.current.find((item) => item.id === focusedSubId) : undefined;
+      const session = resolveFocusedFallbackSessionName({
+        focusedSubId,
+        focusedSubSessionName: focusedSubRecord?.sessionName,
+        activeSession,
+      });
       if (!ws?.connected || !session) return;
       if (hasBlockingComposerOverlayRef.current || hasDomBlockingOverlay()) return;
       const el = document.activeElement as HTMLElement | null;
@@ -12605,7 +12611,6 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       if (isTextEntryElement(target) || isTextEntryElement(el)) return;
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'v') return;
 
-      const focusedSubRecord = focusedSubId ? subSessionsRef.current.find((item) => item.id === focusedSubId) : undefined;
       const currentViewMode = resolveFocusedKeyboardViewMode({
         target,
         activeElement: el,
@@ -12678,12 +12683,16 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       // Mirror the keydown handler: paste must target the frontmost
       // sub-session window when one is focused, not the main session.
       const focusedSubId = focusedSubIdRef.current;
-      const session = focusedSubId ? `deck_sub_${focusedSubId}` : activeSession;
+      const focusedSubRecord = focusedSubId ? subSessionsRef.current.find((item) => item.id === focusedSubId) : undefined;
+      const session = resolveFocusedFallbackSessionName({
+        focusedSubId,
+        focusedSubSessionName: focusedSubRecord?.sessionName,
+        activeSession,
+      });
       if (!ws?.connected || !session) return;
       const target = e.target as HTMLElement | null;
       const el = document.activeElement as HTMLElement | null;
       if (isTextEntryElement(target) || isTextEntryElement(el)) return;
-      const focusedSubRecord = focusedSubId ? subSessionsRef.current.find((item) => item.id === focusedSubId) : undefined;
       const currentViewMode = resolveFocusedKeyboardViewMode({
         target,
         activeElement: el,

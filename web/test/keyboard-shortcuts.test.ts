@@ -46,6 +46,7 @@ import {
   matchTaskPairSplitQuickShortcut,
   normalizeShortcutChordString,
   parseModifierDigitChord,
+  resolveFocusedFallbackSessionName,
   setActiveAppShortcutConfig,
   parseShortcutChord,
   resolveFocusedKeyboardViewMode,
@@ -1614,5 +1615,25 @@ describe('keyboard-shortcuts core helpers', () => {
       Object.defineProperty(navigator, 'platform', { configurable: true, value: origNavPlatform });
     }
     xterm.remove();
+  });
+
+  it('prefers focused sub-session authoritative sessionName over legacy deck_sub_id synthesis', () => {
+    expect(resolveFocusedFallbackSessionName({
+      focusedSubId: 'sub123',
+      focusedSubSessionName: 'deck_proj_custom_w1',
+      activeSession: 'deck_main',
+    })).toBe('deck_proj_custom_w1');
+
+    expect(resolveFocusedFallbackSessionName({
+      focusedSubId: 'sub123',
+      focusedSubSessionName: null,
+      activeSession: 'deck_main',
+    })).toBe('deck_sub_sub123');
+
+    expect(resolveFocusedFallbackSessionName({
+      focusedSubId: null,
+      focusedSubSessionName: 'deck_proj_custom_w1',
+      activeSession: 'deck_main',
+    })).toBe('deck_main');
   });
 });
