@@ -6690,6 +6690,7 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
     })(),
     ...(() => {
       const knownServerIdsByName = new Map<string, string>();
+      const unfilteredResolvedServerIdsByName = new Map<string, string>();
       const resolveCallerProjectHint = (): string | null => (
         caller.projectName?.trim() || extractProjectBasename(caller.projectRoot) || null
       );
@@ -6788,9 +6789,14 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
             }
             for (const [nameKey, ids] of seenIdsByName) {
               if (ids.size === 1) {
-                knownServerIdsByName.set(nameKey, [...ids][0]!);
+                const onlyId = [...ids][0]!;
+                knownServerIdsByName.set(nameKey, onlyId);
+                if (!sameProjectOnly && includeOffline && !project && !server) {
+                  unfilteredResolvedServerIdsByName.set(nameKey, onlyId);
+                }
               } else {
                 knownServerIdsByName.delete(nameKey);
+                unfilteredResolvedServerIdsByName.delete(nameKey);
               }
             }
             return {
@@ -6867,7 +6873,7 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
             const sendFn = deps.collabDeps?.sendMessage ?? clientCollabSendMessage;
             const res = await sendFn({
               targetServer,
-              ...(cachedServerId ? { targetServerId: cachedServerId } : {}),
+              ...(cachedServerId ? { stickyServerId: cachedServerId } : {}),
               message,
               ...(targetSession ? { targetSession } : {}),
               ...(project ? { project } : {}),
@@ -6913,7 +6919,9 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
           ) {
             return error(MCP_ERROR_REASONS.VALIDATION_FAILED, 'targetServer identifier exceeds maximum length');
           }
-          const cachedServerId = explicitServerId ?? (targetServer ? knownServerIdsByName.get(targetServer.toLowerCase()) : undefined);
+          const cachedServerId = !explicitServerId && targetServer
+            ? unfilteredResolvedServerIdsByName.get(targetServer.toLowerCase())
+            : undefined;
           const targetSession = stringArg(args, 'targetSession');
           const project = stringArg(args, 'project');
           const rawKind = args.kind ?? SESSION_HISTORY_KINDS[0];
@@ -6933,7 +6941,8 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
             const historyFn = deps.collabDeps?.getSessionHistory ?? clientCollabGetSessionHistory;
             const res = await historyFn({
               ...(targetServer ? { targetServer } : {}),
-              ...(cachedServerId ? { targetServerId: cachedServerId } : {}),
+              ...(explicitServerId ? { targetServerId: explicitServerId } : {}),
+              ...(!explicitServerId && cachedServerId ? { stickyServerId: cachedServerId } : {}),
               ...(targetSession ? { targetSession } : {}),
               ...(project ? { project } : {}),
               callerProject: resolveCallerProjectHint(),
@@ -6947,6 +6956,7 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
               const existing = knownServerIdsByName.get(nameKey);
               if (!existing || existing === res.targetServerId.trim()) {
                 knownServerIdsByName.set(nameKey, res.targetServerId.trim());
+                unfilteredResolvedServerIdsByName.set(nameKey, res.targetServerId.trim());
               }
             }
             return {

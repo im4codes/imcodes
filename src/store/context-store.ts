@@ -5501,6 +5501,25 @@ export function listLatestRecentSummarySessions(limit = 1000): LatestRecentSumma
   return result.sort((a, b) => b.updatedAt - a.updatedAt);
 }
 
+export function findLatestSessionSummaryNamespace(sessionName: string): ContextNamespace | undefined {
+  const trimmed = sessionName.trim();
+  if (!trimmed) return undefined;
+  const database = ensureDb();
+  for (const row of database.prepare(`
+    SELECT namespace_key, summary
+      FROM context_processed_local
+     WHERE class IN ('recent_summary', 'master_summary')
+       AND ${NOT_ARCHIVED_SQL}
+       AND ${SESSION_NAME_EXPR} = ?
+     ORDER BY updated_at DESC
+  `).iterate(trimmed) as Iterable<{ namespace_key?: unknown; summary?: unknown }>) {
+    if (typeof row.namespace_key !== 'string') continue;
+    if (isMemoryNoiseSummary(typeof row.summary === 'string' ? row.summary : undefined)) continue;
+    return parseNamespaceKey(row.namespace_key);
+  }
+  return undefined;
+}
+
 export function getLatestMasterSummaryUpdatedAt(sessionName: string, namespace: ContextNamespace): number | undefined {
   return latestNonNoiseUpdatedAt(
     serializeContextNamespace(namespace),

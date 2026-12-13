@@ -598,11 +598,10 @@ export interface CollabHistoryHandlerDeps {
 }
 
 async function defaultResolveLegacySummaryNamespace(sessionName: string): Promise<ContextNamespace | undefined> {
-  const rows = await getContextStoreClient().run<Array<{ sessionName: string; namespace: ContextNamespace }>>(
-    'listLatestRecentSummarySessions',
-    [1000],
+  return getContextStoreClient().run<ContextNamespace | undefined>(
+    'findLatestSessionSummaryNamespace',
+    [sessionName],
   );
-  return rows.find((item) => item.sessionName === sessionName)?.namespace;
 }
 
 function sendCollabHistoryError(

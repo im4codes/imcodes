@@ -34,6 +34,12 @@ import { readSessionToolEvents } from '../../src/daemon/session-history.js';
 import { timelineStore } from '../../src/daemon/timeline-store.js';
 import { serializeContextNamespace } from '../../src/context/context-keys.js';
 import { getContextStoreClient } from '../../src/store/context-store-worker-client.js';
+import {
+  archiveMemory,
+  resetContextStoreForTests,
+  writeProcessedProjection,
+} from '../../src/store/context-store.js';
+import { cleanupIsolatedSharedContextDb, createIsolatedSharedContextDb } from '../util/shared-context-db.js';
 import type { ContextNamespace } from '../../shared/context-types.js';
 import {
   COLLAB_ERRORS,
@@ -1712,8 +1718,9 @@ describe('cross-server collaboration MCP tools and inbound delivery', () => {
         if (kind !== 'recent_summary') return [];
         return storeByKey.get(serializeContextNamespace(ns)) ?? [];
       }
-      if (method === 'listLatestRecentSummarySessions') {
-        return [{ sessionName: 'deck_legacy_brain', namespace: persistedNs }];
+      if (method === 'findLatestSessionSummaryNamespace') {
+        const [sessionName] = args as [string];
+        return sessionName === 'deck_legacy_brain' ? persistedNs : undefined;
       }
       return [];
     });
@@ -1851,5 +1858,199 @@ describe('cross-server collaboration MCP tools and inbound delivery', () => {
 
     await client.close();
     await server.close();
+  });
+
+  it('never promotes filtered collab_list_targets cache into explicit targetServerId on name-only collab_session_history or collab_send', async () => {
+    const fetchCalls: Array<{ url: string; method: string; body: string | null }> = [];
+    const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
+      const method = init?.method ?? 'GET';
+      const body = typeof init?.body === 'string' ? init.body : null;
+      fetchCalls.push({ url, method, body });
+      const parsed = new URL(url);
+      if (parsed.pathname === '/api/collab/targets') {
+        // Filtered calls (sameProjectOnly=true OR includeOffline=false) see ONLY srv-dup-1;
+        // Unfiltered full-account lookup sees BOTH srv-dup-1 and srv-dup-2 named "mac-mini".
+        const sameProj = parsed.searchParams.get('sameProjectOnly');
+        const inclOff = parsed.searchParams.get('includeOffline');
+        const servers = (sameProj === 'false' && inclOff === 'true')
+          ? [
+              { serverId: 'srv-dup-1', serverName: 'mac-mini', status: 'online', lastHeartbeatAt: Date.now(), sessions: [] },
+              { serverId: 'srv-dup-2', serverName: 'mac-mini', status: 'offline', lastHeartbeatAt: Date.now() - 60_000, sessions: [] },
+            ]
+          : [
+              { serverId: 'srv-dup-1', serverName: 'mac-mini', status: 'online', lastHeartbeatAt: Date.now(), sessions: [] },
+            ];
+        return new Response(JSON.stringify({ servers }), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      if (parsed.pathname === '/api/collab/messages') {
+        const parsedBody = body ? JSON.parse(body) as Record<string, unknown> : {};
+        if (parsedBody.targetServerId) {
+          return new Response(JSON.stringify({
+            status: 'dispatched',
+            messageId: 'm-unexpected',
+            correlationId: 'c-unexpected',
+            toServerId: String(parsedBody.targetServerId),
+            toSession: 'deck_codedeck_brain',
+          }), { status: 201, headers: { 'content-type': 'application/json' } });
+        }
+        return new Response(JSON.stringify({
+          error: COLLAB_ERRORS.TARGET_AMBIGUOUS,
+          message: 'Multiple servers named "mac-mini"',
+        }), { status: 409, headers: { 'content-type': 'application/json' } });
+      }
+      if (parsed.pathname === '/api/collab/session-history') {
+        if (parsed.searchParams.get('targetServerId')) {
+          return new Response(JSON.stringify({
+            targetServerId: parsed.searchParams.get('targetServerId'),
+            targetServerName: 'mac-mini',
+            sessionName: 'deck_codedeck_brain',
+            kind: 'text',
+            requested: 20,
+            count: 0,
+            messages: [],
+          }), { status: 200, headers: { 'content-type': 'application/json' } });
+        }
+        return new Response(JSON.stringify({
+          error: COLLAB_ERRORS.TARGET_AMBIGUOUS,
+          message: 'Multiple servers named "mac-mini"',
+        }), { status: 409, headers: { 'content-type': 'application/json' } });
+      }
+      return new Response(JSON.stringify({ error: 'unexpected_url' }), { status: 500 });
+    });
+
+    const { server, client } = await connectDynamicClient(
+      { sessionName: 'deck_laptop_brain', projectName: 'codedeck' },
+      {
+        collabDeps: {
+          clientDeps: {
+            loadCredential: async () => ({ serverUrl: 'https://app.example.invalid', serverId: 'srv-laptop', token: 'tok-src' }),
+            fetchImpl: fetchMock as unknown as typeof fetch,
+          },
+        },
+      },
+    );
+
+    await client.callTool({ name: 'mcp_tool_search', arguments: { query: 'group:collab' } });
+
+    // Filtered default collab_list_targets (sameProjectOnly=true) returns only 1 "mac-mini" (srv-dup-1):
+    const filteredListRes = await client.callTool({ name: 'collab_list_targets', arguments: {} });
+    expect(filteredListRes.isError).toBeFalsy();
+
+    // Name-only collab_send MUST NOT send body.targetServerId from filtered cache -> server catches ambiguity (409):
+    const sendRes = await client.callTool({
+      name: 'collab_send',
+      arguments: { targetServer: 'mac-mini', message: 'Check ambiguity' },
+    });
+    expect(sendRes.isError).toBe(true);
+    expect(JSON.parse((sendRes.content as Array<{ text: string }>)[0]!.text)).toMatchObject({
+      status: 'error',
+      reason: 'machine_ambiguous',
+    });
+    const postCall = fetchCalls.find((c) => c.url.includes('/api/collab/messages'));
+    expect(postCall).toBeDefined();
+    expect(JSON.parse(postCall!.body!)).not.toHaveProperty('targetServerId');
+
+    // Name-only collab_session_history MUST NOT promote cache to targetServerId and MUST query unfiltered targets:
+    const histRes = await client.callTool({
+      name: 'collab_session_history',
+      arguments: { targetServer: 'mac-mini' },
+    });
+    expect(histRes.isError).toBe(true);
+    expect(JSON.parse((histRes.content as Array<{ text: string }>)[0]!.text)).toMatchObject({
+      status: 'error',
+      reason: 'machine_ambiguous',
+    });
+    expect(fetchCalls.some((c) => c.url.includes('/api/collab/targets') && c.url.includes('sameProjectOnly=false') && c.url.includes('includeOffline=true'))).toBe(true);
+    expect(fetchCalls.filter((c) => c.url.includes('/api/collab/session-history')).every((c) => !c.url.includes('targetServerId='))).toBe(true);
+
+    await client.close();
+    await server.close();
+  });
+
+  it('recovers persisted legacy session namespace when only an active master_summary remains in real SQLite without leaking other sessions', async () => {
+    const dbDir = await createIsolatedSharedContextDb('collab-legacy-master');
+    try {
+      const legacyNs: ContextNamespace = { scope: 'personal', projectId: 'github.com/org/legacy-repo' };
+      const otherNs: ContextNamespace = { scope: 'personal', projectId: 'github.com/org/other-repo' };
+
+      const recentProj = writeProcessedProjection({
+        namespace: legacyNs,
+        class: 'recent_summary',
+        sourceEventIds: ['evt-old-1'],
+        summary: 'Old recent summary destined to be archived',
+        content: { sessionName: 'deck_legacy_brain' },
+        createdAt: 100,
+        updatedAt: 100,
+      });
+      archiveMemory(recentProj.id);
+
+      writeProcessedProjection({
+        namespace: legacyNs,
+        class: 'master_summary',
+        sourceEventIds: ['evt-old-1'],
+        summary: 'Legacy master summary with sk-ant-api03-secretmaster123456',
+        content: { sessionName: 'deck_legacy_brain' },
+        createdAt: 200,
+        updatedAt: 200,
+      });
+
+      writeProcessedProjection({
+        namespace: otherNs,
+        class: 'recent_summary',
+        sourceEventIds: ['evt-other-1'],
+        summary: 'Foreign session summary MUST NOT LEAK',
+        content: { sessionName: 'deck_other_brain' },
+        createdAt: 300,
+        updatedAt: 300,
+      });
+
+      const sent: Array<Record<string, unknown>> = [];
+      const serverLink = { send: (msg: unknown) => { sent.push(msg as Record<string, unknown>); } };
+      const legacySessions = [
+        {
+          name: 'deck_legacy_brain',
+          projectName: 'legacy-repo',
+          projectDir: '/repo/legacy-repo',
+          role: 'brain',
+          agentType: 'claude-code',
+          state: 'idle',
+          reconciles: 0,
+          label: null,
+        },
+        {
+          name: 'deck_other_brain',
+          projectName: 'other-repo',
+          projectDir: '/repo/other-repo',
+          role: 'brain',
+          agentType: 'claude-code',
+          state: 'idle',
+          reconciles: 0,
+          label: null,
+        },
+      ] as never;
+
+      await handleCollabHistoryRequestFrame(
+        {
+          type: COLLAB_WS_MSG.HISTORY_REQUEST,
+          correlationId: 'c-real-legacy-master',
+          sessionName: 'deck_legacy_brain',
+          kind: 'summary',
+          limit: 10,
+          userId: 'acct-owner-1',
+        },
+        serverLink,
+        { listSessions: () => legacySessions },
+      );
+
+      const reply = sent.at(-1) as { ok: boolean; items: Array<{ summary: string }> };
+      expect(reply.ok).toBe(true);
+      expect(reply.items).toHaveLength(1);
+      expect(reply.items[0]!.summary).toContain('Legacy master summary');
+      expect(reply.items[0]!.summary).not.toContain('sk-ant-api03-secretmaster123456');
+      expect(reply.items[0]!.summary).not.toContain('MUST NOT LEAK');
+    } finally {
+      resetContextStoreForTests();
+      await cleanupIsolatedSharedContextDb(dbDir);
+    }
   });
 });

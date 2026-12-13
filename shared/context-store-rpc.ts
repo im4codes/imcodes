@@ -73,6 +73,7 @@ export const CONTEXT_STORE_L1_OPS = [
   'listReplicationStates',
   'getReplicationState',
   'listLatestRecentSummarySessions',
+  'findLatestSessionSummaryNamespace',
   'getLatestRecentSummaryUpdatedAtForTarget',
   'getLatestMasterSummaryUpdatedAt',
   'listAllProcessedProjectionsByNamespace',
