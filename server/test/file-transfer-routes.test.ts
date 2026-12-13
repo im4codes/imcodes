@@ -3229,7 +3229,14 @@ describe('F1 sharedActor server->daemon propagation and capability gating', () =
       expect(await dlRes.text()).toBe(`body:${validId}`);
     }
 
-    // 2) r2-relay/downloads accepts pth_, upl_, dir_ (and .ext) and forwards exact attachmentId
+    // Controlled node keeps keep-fallback semantics on R2 download route (returns 204 even for valid prefixed IDs)
+    const controlledR2Res = await app.request(`/api/server/controlled-1/r2-relay/downloads/${pthId}`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer test' },
+    });
+    expect(controlledR2Res.status).toBe(204);
+
+    // 2) r2-relay/downloads accepts pth_, upl_, dir_ (and .ext) on an R2-capable full node and forwards exact attachmentId
     queryOneMock.mockResolvedValue({
       user_id: 'user-1', node_role: 'full', exec_enabled: true, revoked_at: null,
       access_role: 'owner', access_source: 'owner', exec_granted: false,

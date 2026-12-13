@@ -12,20 +12,18 @@ export function isAttachmentId(value: string | undefined | null): value is strin
 
 export function attachmentDownloadId(id?: string, daemonPath?: string): string | null {
   const candidate = id?.trim();
-  if (candidate && !candidate.includes('/') && !candidate.includes('\\') && (!daemonPath || isAttachmentId(candidate))) {
-    // Keep legacy/test identifiers intact; the server remains the authority
-    // for rejecting malformed handles.  A filesystem path is never accepted.
+  if (candidate && isAttachmentId(candidate)) {
     return candidate;
   }
-  if (!daemonPath?.trim()) return null;
-  const segments = daemonPath.split('\\').join('/').split('/').filter(Boolean);
-  // Uploaded files live at .../<opaque-id>/<original-name>.  Require the
-  // recovered parent to use the daemon's opaque-id grammar.
-  for (let index = segments.length - 2; index >= 0; index -= 1) {
-    const parent = segments[index];
-    if (isAttachmentId(parent)) return parent;
-  }
-  return null;
+  const rawPath = daemonPath?.trim();
+  if (!rawPath || /[\\/]$/.test(rawPath)) return null;
+  const segments = rawPath.split('\\').join('/').split('/').filter(Boolean);
+  if (segments.length < 2) return null;
+  if (segments.some((segment) => segment === '.' || segment === '..')) return null;
+  // Uploaded files live at .../<opaque-id>/<original-name>. Only accept the
+  // direct upload parent directory, never scanning arbitrary ancestor segments.
+  const parent = segments[segments.length - 2];
+  return isAttachmentId(parent) ? parent : null;
 }
 
 export function attachmentDisplayName(id?: string, originalName?: string, daemonPath?: string): string {

@@ -97,7 +97,7 @@ describe('ChatView attachment download', () => {
       type: 'user.message',
       payload: {
         text: 'shared image',
-        attachments: [{ id: 'shared-image.png', originalName: 'shared.png', mime: 'image/png' }],
+        attachments: [{ id: 'aabbccdd11223344aabbccdd.png', originalName: 'shared.png', mime: 'image/png' }],
       },
     })];
     const { container } = render(
@@ -107,11 +107,11 @@ describe('ChatView attachment download', () => {
 
     fireEvent.click(buttons[0]);
     await waitFor(() => expect(previewAttachment).toHaveBeenCalledWith(
-      'srv-1', 'shared-image.png', 'deck_project_brain',
+      'srv-1', 'aabbccdd11223344aabbccdd.png', 'deck_project_brain',
     ));
     fireEvent.click(buttons[1]);
     await waitFor(() => expect(downloadAttachmentToCenter).toHaveBeenCalledWith(
-      'srv-1', 'shared-image.png', 'shared.png', 'deck_project_brain', null,
+      'srv-1', 'aabbccdd11223344aabbccdd.png', 'shared.png', 'deck_project_brain', null,
     ));
   });
 
@@ -282,7 +282,7 @@ describe('ChatView attachment download', () => {
       payload: {
         text: 'html upload',
         attachments: [
-          { id: 'html-no-path', originalName: 'upload.html', size: 1024 },
+          { id: 'upl_0123456789abcdef01234567', originalName: 'upload.html', size: 1024 },
         ],
       },
     })];
@@ -305,7 +305,7 @@ describe('ChatView attachment download', () => {
 
     fireEvent.click(buttons[1]);
     await waitFor(() => {
-      expect(downloadAttachmentToCenter).toHaveBeenCalledWith('srv-1', 'html-no-path', 'upload.html', undefined, null);
+      expect(downloadAttachmentToCenter).toHaveBeenCalledWith('srv-1', 'upl_0123456789abcdef01234567', 'upload.html', undefined, null);
     });
     expect(previewAttachment).not.toHaveBeenCalled();
     expect(onPreviewFile).not.toHaveBeenCalled();
@@ -335,7 +335,7 @@ describe('ChatView attachment download', () => {
       type: 'user.message',
       payload: {
         text: 'report',
-        attachments: [{ id: 'att-pdf-1', originalName: 'report.pdf', size: 1024 }],
+        attachments: [{ id: 'pth_0123456789abcdef01234567', originalName: 'report.pdf', size: 1024 }],
       },
     })];
     const { container } = render(
@@ -351,7 +351,7 @@ describe('ChatView attachment download', () => {
     await waitFor(() => {
       expect(downloadAttachmentToCenter).toHaveBeenCalledWith(
         'srv-1',
-        'att-pdf-1',
+        'pth_0123456789abcdef01234567',
         'report.pdf',
         'deck_main',
         expect.objectContaining({ handle: expect.objectContaining({ createWritable: expect.any(Function) }) }),
@@ -378,7 +378,7 @@ describe('ChatView attachment download', () => {
       type: 'user.message',
       payload: {
         text: 'report',
-        attachments: [{ id: 'att-cancel', originalName: 'report.pdf', size: 1024 }],
+        attachments: [{ id: 'dir_0123456789abcdef01234567', originalName: 'report.pdf', size: 1024 }],
       },
     })];
     const { container } = render(<ChatView events={events} loading={false} serverId="srv-1" />);
@@ -412,7 +412,7 @@ describe('ChatView attachment download', () => {
       type: 'user.message',
       payload: {
         text: 'report',
-        attachments: [{ id: 'att-reentry', originalName: 'report.pdf', size: 1024 }],
+        attachments: [{ id: 'upl_fedcba9876543210fedcba98', originalName: 'report.pdf', size: 1024 }],
       },
     })];
     const { container } = render(<ChatView events={events} loading={false} serverId="srv-1" />);
