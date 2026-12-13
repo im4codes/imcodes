@@ -1257,6 +1257,13 @@ describe('the Phase 2B unbound setup wizard markup and strings', () => {
     const clipboardWrites: string[] = [];
     const intervals: Array<() => Promise<void> | void> = [];
 
+    let nowMs = 1_700_000_000_000;
+    class DeterministicDate extends Date {
+      static override now() {
+        return nowMs;
+      }
+    }
+
     const sandbox: Record<string, any> = {
       B: {
         publicNodeId: '1234567890',
@@ -1316,6 +1323,7 @@ describe('the Phase 2B unbound setup wizard markup and strings', () => {
       setInterval: (fn: () => void) => { intervals.push(fn); return intervals.length; },
       setTimeout: () => 0,
       clearTimeout: () => {},
+      Date: DeterministicDate,
       URL,
       Uint32Array,
       Promise,
@@ -1407,7 +1415,7 @@ describe('the Phase 2B unbound setup wizard markup and strings', () => {
     expect(byId.get('localPwInput')!.type).toBe('password');
 
     // 5. Revealed timed password expiring locally clears via tick() without waiting for poll!
-    const expMs = Date.now() + 25;
+    const expMs = nowMs + 100;
     activeRevealResp = { ok: true, password: 'TimedSecretGen11', generation: 11 };
     currentState = {
       ...currentState,
@@ -1420,7 +1428,7 @@ describe('the Phase 2B unbound setup wizard markup and strings', () => {
     expect(byId.get('localPwInput')!.value).toBe('TimedSecretGen11');
     expect(byId.get('localPwInput')!.type).toBe('text');
 
-    await new Promise((r) => setTimeout(r, 35));
+    nowMs += 150;
     intervals[0]();
     expect(byId.get('localPwInput')!.value).toBe('');
     expect(byId.get('localPwInput')!.type).toBe('password');
@@ -1429,7 +1437,7 @@ describe('the Phase 2B unbound setup wizard markup and strings', () => {
     // 6. Copy requested just before expiry whose response resolves AFTER expiresAt <= Date.now()
     //    (even before the next tick() runs) must NOT write the expired password to clipboard.
     clipboardWrites.length = 0;
-    const expCopySoon = Date.now() + 25;
+    const expCopySoon = nowMs + 100;
     currentState = {
       ...currentState,
       localPassword: { enabled: true, policy: '1h', expiresAt: expCopySoon, generation: 12, hasStoredPassword: true, remoteControlLocked: false },
@@ -1440,7 +1448,8 @@ describe('the Phase 2B unbound setup wizard markup and strings', () => {
 
     holdNextReveal = true;
     const inflightCopy = byId.get('localPwCopyBtn')!.onclick();
-    await new Promise((r) => setTimeout(r, 35));
+    await new Promise((r) => setTimeout(r, 10));
+    nowMs += 150;
     // Intentionally resolve BEFORE calling intervals[0]() (tick).
     resolvePendingReveal?.({
       ok: true,
