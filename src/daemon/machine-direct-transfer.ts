@@ -6,8 +6,8 @@ import {
   randomBytes,
   timingSafeEqual,
 } from 'node:crypto';
-import { mkdir, open, lstat, readFile, realpath, rename, stat, unlink, writeFile, type FileHandle } from 'node:fs/promises';
-import type { Stats } from 'node:fs';
+import { constants as fsConstants, type Stats } from 'node:fs';
+import { copyFile, mkdir, open, lstat, readFile, realpath, rename, stat, unlink, writeFile, type FileHandle } from 'node:fs/promises';
 import { networkInterfaces } from 'node:os';
 import { createServer, connect, isIP, type Server, type Socket } from 'node:net';
 import { basename, dirname, join, resolve } from 'node:path';
@@ -916,17 +916,19 @@ export async function receiveMachineDirectUpload(
   let discardPartial = false;
   try {
     await initFileTransfer();
-    await ensureUploadDirectory();
+    const transferRoot = (await ensureUploadDirectory()) || dirname(resolveUploadPath('probe.bin'));
+    const serviceDir = dirname(resolveUploadPath('probe.bin', undefined, { servicePrivate: true }));
+    await mkdir(serviceDir, { recursive: true });
     const resumeBase = `${MACHINE_DIRECT_RESUME_FILE_PREFIX}${request.clientUploadId}`;
-    const stagingDir = dirname(resolveUploadPath('probe.bin'));
-    temp = join(stagingDir, `${resumeBase}.part`);
-    resumeMetaPath = join(stagingDir, `${resumeBase}.json`);
+    temp = join(serviceDir, `${resumeBase}.part`);
+    resumeMetaPath = join(serviceDir, `${resumeBase}.json`);
     type ResumeMeta = {
       version: 1;
       filename: string;
       originalName: string;
       mime?: string;
       size: number;
+      uploadRoot?: string;
     };
     let resumeMeta: ResumeMeta | null = null;
     try { resumeMeta = JSON.parse(await readFile(resumeMetaPath, 'utf8')) as ResumeMeta; } catch { /* first attempt */ }
@@ -937,6 +939,7 @@ export async function receiveMachineDirectUpload(
         originalName: request.originalName,
         ...(request.mime ? { mime: request.mime } : {}),
         size: request.size,
+        uploadRoot: transferRoot,
       };
       await writeFile(temp, new Uint8Array(0), { flag: 'wx', mode: 0o600 }).catch(async (error) => {
         const existing = await stat(temp).catch(() => null);
@@ -954,6 +957,9 @@ export async function receiveMachineDirectUpload(
       || resumeMeta.size !== request.size) {
       throw new MachineDirectProtocolError('upload_identity_mismatch');
     }
+    const pinnedRoot = typeof resumeMeta.uploadRoot === 'string' && resumeMeta.uploadRoot.trim()
+      ? resumeMeta.uploadRoot
+      : transferRoot;
     const partial = await stat(temp);
     if (!partial.isFile() || partial.size > request.size) {
       discardPartial = true;
@@ -962,7 +968,7 @@ export async function receiveMachineDirectUpload(
     socket = await connectAny(request.candidates);
     const channel = await authenticateMachineDirectTarget(socket, request, partial.size);
     const filename = resumeMeta.filename;
-    const resolved = resolveUploadPath(filename, resumeMeta.originalName);
+    const resolved = resolveUploadPath(filename, resumeMeta.originalName, pinnedRoot);
     await mkdir(dirname(resolved), { recursive: true });
     file = await open(temp, 'r+', 0o600);
     let counter = 0n;
@@ -999,7 +1005,26 @@ export async function receiveMachineDirectUpload(
       await file.sync();
       await file.close();
       file = undefined;
-      await rename(temp, resolved);
+      try {
+        await rename(temp, resolved);
+      } catch (renameErr) {
+        if ((renameErr as { code?: unknown } | null)?.code !== 'EXDEV') throw renameErr;
+        const siblingTemp = `${resolved}.promote-${randomBytes(8).toString('hex')}.part`;
+        try {
+          await copyFile(temp, siblingTemp, fsConstants.COPYFILE_EXCL);
+          const promoteHandle = await open(siblingTemp, 'r+');
+          try {
+            await promoteHandle.sync();
+          } finally {
+            await promoteHandle.close();
+          }
+          await rename(siblingTemp, resolved);
+          await unlink(temp).catch(() => {});
+        } catch (copyErr) {
+          await unlink(siblingTemp).catch(() => {});
+          throw copyErr;
+        }
+      }
       temp = '';
       await unlink(resumeMetaPath).catch(() => {});
       resumeMetaPath = '';

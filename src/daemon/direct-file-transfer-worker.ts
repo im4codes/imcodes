@@ -1,5 +1,6 @@
 import { createHash, randomBytes } from 'node:crypto';
-import { mkdir, open, readdir, readFile, stat, statfs, unlink, rename, writeFile } from 'node:fs/promises';
+import { constants as fsConstants } from 'node:fs';
+import { copyFile, lstat, mkdir, open, readdir, readFile, stat, statfs, unlink, rename, writeFile } from 'node:fs/promises';
 import type { FileHandle } from 'node:fs/promises';
 import path from 'node:path';
 import logger from '../util/logger.js';
@@ -541,6 +542,35 @@ async function releaseUploadResumeState(operationId: string, state: UploadResume
  * `.part` file's already-safe, server-random name) — recovery finds it by
  * operationId via loadUploadResumeSidecar's directory scan, not by name.
  */
+function servicePrivateUploadDir(): string {
+  return path.dirname(resolveUploadPath('probe.bin', undefined, { servicePrivate: true }));
+}
+
+async function moveFileSafely(srcPath: string, destPath: string): Promise<void> {
+  await mkdir(path.dirname(destPath), { recursive: true });
+  try {
+    await rename(srcPath, destPath);
+  } catch (err) {
+    const code = (err as { code?: unknown } | null)?.code;
+    if (code !== 'EXDEV') throw err;
+    const siblingTemp = `${destPath}.promote-${randomBytes(8).toString('hex')}.part`;
+    try {
+      await copyFile(srcPath, siblingTemp, fsConstants.COPYFILE_EXCL);
+      const handle = await open(siblingTemp, 'r+');
+      try {
+        await handle.sync();
+      } finally {
+        await handle.close();
+      }
+      await rename(siblingTemp, destPath);
+      await unlink(srcPath).catch(() => {});
+    } catch (copyErr) {
+      await unlink(siblingTemp).catch(() => {});
+      throw copyErr;
+    }
+  }
+}
+
 type UploadResumeSidecar = UploadResumeState & { operationId: string };
 
 function uploadResumeSidecarPath(partPath: string): string {
@@ -579,17 +609,21 @@ async function removeUploadResumeSidecar(partPath: string): Promise<void> {
 async function loadUploadResumeSidecar(operationId: string): Promise<UploadResumeState | undefined> {
   let directory: string;
   try {
-    directory = path.dirname(resolveUploadPath('probe.bin'));
+    directory = servicePrivateUploadDir();
   } catch { return undefined; }
   let entries: string[];
   try {
     entries = await readdir(directory);
   } catch { return undefined; }
+  const resolvedDir = path.resolve(directory);
   for (const entry of entries.slice(0, ORPHAN_SWEEP_MAX_ENTRIES)) {
     if (!entry.endsWith('.resume.json')) continue;
+    const sidecarPath = path.join(directory, entry);
+    const sidecarStat = await lstat(sidecarPath).catch(() => null);
+    if (!sidecarStat || sidecarStat.isSymbolicLink() || !sidecarStat.isFile()) continue;
     let parsed: Partial<UploadResumeSidecar> | null = null;
     try {
-      parsed = JSON.parse(await readFile(path.join(directory, entry), 'utf8')) as Partial<UploadResumeSidecar>;
+      parsed = JSON.parse(await readFile(sidecarPath, 'utf8')) as Partial<UploadResumeSidecar>;
     } catch { continue; }
     if (!parsed || parsed.operationId !== operationId) continue;
     if (typeof parsed.partPath !== 'string' || typeof parsed.finalPath !== 'string'
@@ -598,6 +632,8 @@ async function loadUploadResumeSidecar(operationId: string): Promise<UploadResum
       || typeof parsed.leaseId !== 'string' || typeof parsed.expiresAt !== 'number') {
       return undefined;
     }
+    if (path.dirname(path.resolve(parsed.partPath)) !== resolvedDir) return undefined;
+    if (path.basename(parsed.finalPath) !== parsed.finalFilename) return undefined;
     if (parsed.expiresAt <= Date.now()) return undefined;
     return {
       partPath: parsed.partPath,
@@ -662,7 +698,7 @@ async function pruneUploadResumeStates(resumingOperationId?: string): Promise<vo
 export async function scavengeOrphanUploadPartials(now = Date.now()): Promise<number> {
   let directory: string;
   try {
-    directory = path.dirname(resolveUploadPath('probe.bin'));
+    directory = servicePrivateUploadDir();
   } catch { return 0; }
   let entries: string[];
   try {
@@ -673,8 +709,8 @@ export async function scavengeOrphanUploadPartials(now = Date.now()): Promise<nu
     if (!ORPHAN_PARTIAL_RE.test(entry)) continue;
     const candidate = path.join(directory, entry);
     if (partialIsInUse(candidate)) continue;
-    const info = await stat(candidate).catch(() => null);
-    if (!info || !info.isFile()) continue;
+    const info = await lstat(candidate).catch(() => null);
+    if (!info || info.isSymbolicLink() || !info.isFile()) continue;
     if (now - info.mtimeMs <= DIRECT_FILE_TRANSFER_LIMITS.OPERATION_LEDGER_TTL_MS) continue;
     await unlink(candidate).catch(() => {});
     await removeUploadResumeSidecar(candidate);
@@ -712,12 +748,18 @@ interface UploadCommitIntent {
 }
 
 function commitIntentPathFor(finalPath: string): string {
-  return `${finalPath}${DIRECT_FILE_TRANSFER_COMMIT_INTENT_SUFFIX}`;
+  const serviceDir = servicePrivateUploadDir();
+  if (path.dirname(path.resolve(finalPath)) === path.resolve(serviceDir)) {
+    return `${finalPath}${DIRECT_FILE_TRANSFER_COMMIT_INTENT_SUFFIX}`;
+  }
+  return path.join(serviceDir, `${path.basename(finalPath)}${DIRECT_FILE_TRANSFER_COMMIT_INTENT_SUFFIX}`);
 }
 
 /** Durably record the intent to publish. Must complete before the rename. */
 async function writeUploadCommitIntent(intent: UploadCommitIntent): Promise<void> {
-  const handle = await open(commitIntentPathFor(intent.resolved), 'w');
+  const intentPath = commitIntentPathFor(intent.resolved);
+  await mkdir(path.dirname(intentPath), { recursive: true });
+  const handle = await open(intentPath, 'w', 0o600);
   try {
     await handle.writeFile(JSON.stringify(intent), 'utf8');
     // fsync: an intent that is only in the page cache is exactly the intent a
@@ -763,7 +805,7 @@ function parseUploadCommitIntent(raw: string): UploadCommitIntent | null {
 export async function recoverInterruptedUploadCommits(): Promise<number> {
   let directory: string;
   try {
-    directory = path.dirname(resolveUploadPath('probe.bin'));
+    directory = servicePrivateUploadDir();
   } catch { return 0; }
   let entries: string[];
   try {
@@ -773,23 +815,31 @@ export async function recoverInterruptedUploadCommits(): Promise<number> {
   for (const entry of entries.slice(0, ORPHAN_SWEEP_MAX_ENTRIES)) {
     if (!entry.endsWith(DIRECT_FILE_TRANSFER_COMMIT_INTENT_SUFFIX)) continue;
     const intentPath = path.join(directory, entry);
-    // The file to publish is the one this record sits beside, taken from the
-    // directory entry rather than from the record's contents. A record is disk
-    // input; trusting a path inside it would let a corrupted or tampered one
-    // aim the attachment registry at any file on the machine.
-    const resolved = path.join(directory, entry.slice(0, -DIRECT_FILE_TRANSFER_COMMIT_INTENT_SUFFIX.length));
+    const intentStat = await lstat(intentPath).catch(() => null);
+    if (!intentStat || intentStat.isSymbolicLink() || !intentStat.isFile()) continue;
+    // The file to publish is named by the record entry basename inside the
+    // service-private directory. User-accessible directories are never scanned
+    // for intents, and custom destinationDirectory intents MUST resolve inside
+    // the service-private directory.
+    const expectedFilename = entry.slice(0, -DIRECT_FILE_TRANSFER_COMMIT_INTENT_SUFFIX.length);
+    const localResolved = path.join(directory, expectedFilename);
     const raw = await readFile(intentPath, 'utf8').catch(() => null);
     const intent = raw === null ? null : parseUploadCommitIntent(raw);
-    if (!intent || intent.resolved !== resolved || intent.filename !== path.basename(resolved)) {
-      // Unreadable, malformed, or describing a file other than its own: it
-      // names nothing we may act on.
+    const validTarget = Boolean(
+      intent
+      && intent.filename === expectedFilename
+      && path.basename(intent.resolved) === expectedFilename
+      && (!intent.destinationDirectory || path.resolve(intent.resolved) === path.resolve(localResolved)),
+    );
+    if (!validTarget || !intent) {
+      // Unreadable, malformed, or forged: discard without trusting it.
       await unlink(intentPath).catch(() => {});
       continue;
     }
-    const published = await stat(resolved).catch(() => null);
-    if (!published?.isFile()) {
-      // Died before the rename. Nothing was published, so the operation is
-      // terminal; the partial remains owned by resume/scavenge.
+    const published = await lstat(intent.resolved).catch(() => null);
+    if (!published || published.isSymbolicLink() || !published.isFile()) {
+      // Died before the rename (or target is a symlink). Nothing trusted was
+      // published; drop intent and let partial stay owned by resume/scavenge.
       await unlink(intentPath).catch(() => {});
       continue;
     }
@@ -800,7 +850,7 @@ export async function recoverInterruptedUploadCommits(): Promise<number> {
           clientUploadId: intent.clientUploadId,
           filename: intent.filename,
           originalName: intent.originalName,
-          resolved,
+          resolved: intent.resolved,
           size: intent.size,
           ...(intent.mime ? { mime: intent.mime } : {}),
           ...(intent.destinationDirectory ? { destinationDirectory: intent.destinationDirectory } : {}),
@@ -1092,7 +1142,6 @@ export async function initializeDirectFileTransfer(): Promise<boolean> {
   // runs whether or not the native transport loaded: the orphans exist either
   // way, and this must never be the reason startup fails.
   try {
-    await ensureUploadDirectory();
     await scavengeOrphanUploadPartials();
   } catch { /* startup must not fail on cleanup */ }
   return rtc !== null;
@@ -1803,7 +1852,10 @@ async function startUpload(transfer: ActiveDirectTransfer, requestedResumeOffset
     await closeTransferResources(transfer, false);
     return;
   }
-  await ensureUploadDirectory();
+  const transferRoot = (await ensureUploadDirectory(
+    authority.destinationDirectory ? { destinationDirectory: authority.destinationDirectory } : undefined,
+  )) || path.dirname(resolveUploadPath('probe.bin'));
+  const serviceRoot = servicePrivateUploadDir();
   await pruneUploadResumeStates(authority.operationId);
   const resumeOffset = requestedResumeOffset;
   let priorResume = uploadResumeStates.get(authority.operationId);
@@ -1898,13 +1950,17 @@ async function startUpload(transfer: ActiveDirectTransfer, requestedResumeOffset
     : createDirectUploadFilename(authority.filename);
   const finalPath = priorResume && resumeIdentityMatches
     ? priorResume.finalPath
-    : resolveUploadPath(filename, authority.filename);
+    : resolveUploadPath(filename, authority.filename, transferRoot);
   await mkdir(path.dirname(finalPath), { recursive: true });
+  await mkdir(serviceRoot, { recursive: true });
   await ensureDiskCapacity(authority.size, finalPath);
-  // Suffix is server-random; nothing the client sent reaches the path.
+  // Suffix is server-random; partials always live inside service-private storage.
+  const partDir = path.dirname(path.resolve(finalPath)) === path.resolve(serviceRoot)
+    ? path.dirname(finalPath)
+    : serviceRoot;
   const partPath = priorResume && resumeIdentityMatches
     ? priorResume.partPath
-    : `${finalPath}.${randomBytes(16).toString('hex')}.part`;
+    : path.join(partDir, `${path.basename(finalPath)}.${randomBytes(16).toString('hex')}.part`);
   transfer.partPath = partPath;
   transfer.finalPath = finalPath;
   transfer.finalFilename = filename;
@@ -2132,7 +2188,7 @@ async function finishUpload(transfer: ActiveDirectTransfer, totalBytes: number, 
   // Written BEFORE the rename: from here on, a crash is recoverable in one
   // direction or the other, never into an unreferenced published file.
   await writeUploadCommitIntent(intent);
-  await rename(partPath, finalPath);
+  await moveFileSafely(partPath, finalPath);
   // Committed: the partial no longer exists, so neither should the resume state
   // (in-memory or its durable sidecar twin — the rename does not take that
   // co-located file with it).

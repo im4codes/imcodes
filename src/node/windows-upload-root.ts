@@ -7,36 +7,54 @@
  * desktop applications run under an ordinary or UAC-filtered user token and therefore cannot
  * read default uploads placed inside `%ProgramData%\imcodes-node\uploads` or the SYSTEM profile.
  *
- * This module resolves the active desktop / single user profile + SID on Windows, walks
- * `<profile>\AppData\Local\IM.codes\node\uploads` while rejecting reparse points/junctions at
- * every path segment, and enforces a protected DACL granting FullControl strictly to:
- *   - `S-1-5-18` (NT AUTHORITY\SYSTEM)
- *   - `S-1-5-32-544` (BUILTIN\Administrators)
- *   - `<userSid>` (resolved interactive/bound Windows user)
+ * Per Brain's Option 1 architecture:
+ *   - Default uploads (without `destinationDirectory`) stage inside the `SYSTEM`-controlled
+ *     per-SID partition `%ProgramData%\imcodes-node-uploads\<userSid>` (strictly sibling to
+ *     `%ProgramData%\imcodes-node`, never touching `credential.json`).
+ *   - `%ProgramData%\imcodes-node-uploads` has a protected DACL for `SYSTEM` + `Administrators`
+ *     FullControl only (no user write/rename/junction permissions on the parent).
+ *   - `%ProgramData%\imcodes-node-uploads\<userSid>` has a protected DACL (applied without
+ *     `icacls /reset`):
+ *       - `S-1-5-18` (NT AUTHORITY\SYSTEM): `(OI)(CI)F`
+ *       - `S-1-5-32-544` (BUILTIN\Administrators): `(OI)(CI)F`
+ *       - `<userSid>`: `(OI)(CI)RX` (read + execute ONLY — non-admin user cannot write, delete,
+ *         modify ACLs, or create junctions)
+ *   - Service-private metadata, resume `.part`/`.resume.json`, `.commit-intent.json` sidecars,
+ *     and explicit `destinationDirectory` staging remain strictly inside `defaultUploadDir()`.
  */
 import { execFileSync } from 'node:child_process';
 import { lstat, mkdir } from 'node:fs/promises';
-import { win32 } from 'node:path';
+import { tmpdir } from 'node:os';
+import { posix, win32 } from 'node:path';
 import {
   FS_RIGHTS,
   REQUIRED_FULL_CONTROL,
   REQUIRED_SIDS,
+  evaluateAclReport,
   readCredentialDirAcl,
   type AclCheckResult,
   type AclReport,
 } from './windows-security.js';
 import type { WindowsAclCommand } from './installer.js';
 
-export const WINDOWS_UPLOAD_SUBPATH = ['AppData', 'Local', 'IM.codes', 'node', 'uploads'] as const;
+export const WINDOWS_UPLOADS_PARTITION_NAME = 'imcodes-node-uploads' as const;
 export const WINDOWS_SYSTEM_SID = 'S-1-5-18' as const;
 export const WINDOWS_ADMINISTRATORS_SID = 'S-1-5-32-544' as const;
+export const WINDOWS_USER_READ_EXECUTE = (
+  FS_RIGHTS.ReadData
+  | FS_RIGHTS.ReadExtendedAttributes
+  | FS_RIGHTS.ExecuteFile
+  | FS_RIGHTS.ReadAttributes
+  | FS_RIGHTS.ReadPermissions
+  | FS_RIGHTS.Synchronize
+);
 
 const WINDOWS_USER_SID_RE = /^S-1-(?:5-21|12-1)(?:-\d+)+$/u;
 const WINDOWS_DRIVE_ABS_RE = /^[A-Za-z]:\\/u;
 
 export interface WindowsUploadPrincipal {
   sid: string;
-  profileDir: string;
+  profileDir?: string;
 }
 
 export interface WindowsUploadStat {
@@ -52,8 +70,11 @@ export interface WindowsUploadRootDeps {
   hasReparsePoint?: (targetPath: string) => boolean | Promise<boolean>;
   mkdirImpl?: (dirPath: string) => Promise<void>;
   statImpl?: (targetPath: string) => Promise<WindowsUploadStat | null>;
+  applyParentAcl?: (dirPath: string) => void | Promise<void>;
+  verifyParentAcl?: (dirPath: string) => AclCheckResult | Promise<AclCheckResult>;
   applyAcl?: (dirPath: string, userSid: string) => void | Promise<void>;
   verifyAcl?: (dirPath: string, userSid: string) => AclCheckResult | Promise<AclCheckResult>;
+  verifyFinalPath?: (dirPath: string) => boolean | Promise<boolean>;
 }
 
 let cachedCurrentProcessSid: string | null | undefined;
@@ -65,7 +86,7 @@ export function isValidWindowsUserSid(sid: unknown): sid is string {
 /**
  * Isolated test/daemon runs pass an explicit `IMCODES_HOME` outside the machine-wide
  * `%ProgramData%` service roots. Those runs must stay inside `IMCODES_HOME\uploads`
- * and never touch real user profiles on the host.
+ * and never touch real `%ProgramData%\imcodes-node-uploads` or user profiles on the host.
  */
 export function isIsolatedWindowsHomeOverride(env: NodeJS.ProcessEnv = process.env): boolean {
   const raw = env.IMCODES_HOME?.trim();
@@ -78,6 +99,22 @@ export function isIsolatedWindowsHomeOverride(env: NodeJS.ProcessEnv = process.e
     win32.join(programData, 'im.codes', 'node').toLowerCase(),
   ]);
   return !serviceRoots.has(normalized);
+}
+
+export function resolveWindowsUploadsPartitionRoot(env: NodeJS.ProcessEnv = process.env): string {
+  const rawProgramData = env.ProgramData?.trim() || 'C:\\ProgramData';
+  if (!WINDOWS_DRIVE_ABS_RE.test(rawProgramData) || rawProgramData.split(/[\\/]+/u).includes('..')) {
+    throw new Error(`windows_upload_invalid_program_data:${rawProgramData}`);
+  }
+  const normalizedProgramData = win32.normalize(rawProgramData).replace(/[\\/]+$/u, '');
+  return win32.join(normalizedProgramData, WINDOWS_UPLOADS_PARTITION_NAME);
+}
+
+export function resolveWindowsUserUploadPath(userSid: string, env: NodeJS.ProcessEnv = process.env): string {
+  if (!isValidWindowsUserSid(userSid)) {
+    throw new Error(`windows_upload_invalid_user_sid:${String(userSid)}`);
+  }
+  return win32.join(resolveWindowsUploadsPartitionRoot(env), userSid);
 }
 
 function runPowerShell(script: string): string {
@@ -151,34 +188,27 @@ public static class ImcodesWinUploadSession {
 if (-not ('ImcodesWinUploadSession' -as [type])) {
   Add-Type -TypeDefinition $src -ErrorAction Stop | Out-Null
 }
-function Resolve-ProfilePath([string]$sid) {
-  if ([string]::IsNullOrWhiteSpace($sid)) { return $null }
+function Test-ProfileExists([string]$sid) {
+  if ([string]::IsNullOrWhiteSpace($sid)) { return $false }
   $key = "Registry::HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\$sid"
-  if (-not (Test-Path -LiteralPath $key)) { return $null }
+  if (-not (Test-Path -LiteralPath $key)) { return $false }
   $raw = (Get-ItemProperty -LiteralPath $key -Name ProfileImagePath -ErrorAction SilentlyContinue).ProfileImagePath
-  if ([string]::IsNullOrWhiteSpace($raw)) { return $null }
+  if ([string]::IsNullOrWhiteSpace($raw)) { return $false }
   $expanded = [Environment]::ExpandEnvironmentVariables([string]$raw)
-  if (-not [IO.Directory]::Exists($expanded)) { return $null }
-  $attrs = [IO.File]::GetAttributes($expanded)
-  if (($attrs -band [IO.FileAttributes]::ReparsePoint) -ne 0) { return $null }
-  return $expanded
+  return [IO.Directory]::Exists($expanded)
 }
 $sidPattern = '^S-1-(?:5-21|12-1)(?:-\d+)+$'
 $sid = [ImcodesWinUploadSession]::FindInteractiveSid()
 if ($sid -match $sidPattern) {
-  $prof = Resolve-ProfilePath $sid
-  if ($prof) {
-    [pscustomobject]@{ sid = $sid; profileDir = $prof } | ConvertTo-Json -Compress
-    exit 0
-  }
+  [pscustomobject]@{ sid = $sid } | ConvertTo-Json -Compress
+  exit 0
 }
 $profilesRoot = 'Registry::HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList'
 $candidates = @()
 foreach ($child in Get-ChildItem -LiteralPath $profilesRoot -ErrorAction SilentlyContinue) {
   $candSid = [string]$child.PSChildName
   if ($candSid -notmatch $sidPattern) { continue }
-  $prof = Resolve-ProfilePath $candSid
-  if ($prof) { $candidates += [pscustomobject]@{ sid = $candSid; profileDir = $prof } }
+  if (Test-ProfileExists $candSid) { $candidates += [pscustomobject]@{ sid = $candSid } }
 }
 if ($candidates.Count -eq 1) {
   $candidates[0] | ConvertTo-Json -Compress
@@ -191,12 +221,10 @@ function queryTargetWindowsPrincipal(): WindowsUploadPrincipal | null {
   try {
     const out = runPowerShell(TARGET_PRINCIPAL_SCRIPT).trim();
     if (!out || out === 'null') return null;
-    const parsed = JSON.parse(out) as { sid?: unknown; profileDir?: unknown };
+    const parsed = JSON.parse(out) as { sid?: unknown };
     if (!parsed || typeof parsed !== 'object') return null;
-    if (!isValidWindowsUserSid(parsed.sid) || typeof parsed.profileDir !== 'string') return null;
-    const profileDir = parsed.profileDir.trim();
-    if (!WINDOWS_DRIVE_ABS_RE.test(profileDir) || profileDir.split(/[\\/]+/u).includes('..')) return null;
-    return { sid: parsed.sid, profileDir };
+    if (!isValidWindowsUserSid(parsed.sid)) return null;
+    return { sid: parsed.sid };
   } catch {
     return null;
   }
@@ -214,22 +242,160 @@ async function hasReparsePointDefault(targetPath: string, statImpl: NonNullable<
   throw new Error(`windows_upload_reparse_probe_invalid:${result}`);
 }
 
+const WIN_HANDLE_VERIFY_PRELUDE = String.raw`
+$ErrorActionPreference = 'Stop'
+$handleSrc = @'
+using System;
+using System.Runtime.InteropServices;
+using System.Text;
+public static class ImcodesWinUploadHandle {
+  [StructLayout(LayoutKind.Sequential)]
+  public struct BY_HANDLE_FILE_INFORMATION {
+    public uint FileAttributes;
+    public ulong CreationTime;
+    public ulong LastAccessTime;
+    public ulong LastWriteTime;
+    public uint VolumeSerialNumber;
+    public uint FileSizeHigh;
+    public uint FileSizeLow;
+    public uint NumberOfLinks;
+    public uint FileIndexHigh;
+    public uint FileIndexLow;
+  }
+  [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+  static extern IntPtr CreateFileW(string lpFileName, uint dwDesiredAccess, uint dwShareMode, IntPtr lpSecurityAttributes, uint dwCreationDisposition, uint dwFlagsAndAttributes, IntPtr hTemplateFile);
+  [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+  static extern uint GetFinalPathNameByHandleW(IntPtr hFile, StringBuilder lpszFilePath, uint cchFilePath, uint dwFlags);
+  [DllImport("kernel32.dll", SetLastError = true)]
+  static extern bool GetFileInformationByHandle(IntPtr hFile, out BY_HANDLE_FILE_INFORMATION lpFileInformation);
+  [DllImport("kernel32.dll", SetLastError = true)]
+  static extern bool CloseHandle(IntPtr hObject);
+  const uint FILE_READ_ATTRIBUTES = 0x80;
+  const uint FILE_SHARE_READ = 1;
+  const uint FILE_SHARE_WRITE = 2;
+  const uint FILE_SHARE_DELETE = 4;
+  const uint OPEN_EXISTING = 3;
+  const uint FILE_FLAG_BACKUP_SEMANTICS = 0x02000000;
+  const uint FILE_FLAG_OPEN_REPARSE_POINT = 0x00200000;
+  const uint FILE_ATTRIBUTE_DIRECTORY = 0x10;
+  const uint FILE_ATTRIBUTE_REPARSE_POINT = 0x400;
+  public static bool VerifyDirectory(string expectedPath) {
+    IntPtr h = CreateFileW(expectedPath, FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, IntPtr.Zero, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, IntPtr.Zero);
+    if (h == new IntPtr(-1)) return false;
+    try {
+      BY_HANDLE_FILE_INFORMATION info;
+      if (!GetFileInformationByHandle(h, out info)) return false;
+      if ((info.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0) return false;
+      if ((info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) return false;
+      var sb = new StringBuilder(32768);
+      uint n = GetFinalPathNameByHandleW(h, sb, (uint)sb.Capacity, 0);
+      if (n == 0 || n >= sb.Capacity) return false;
+      string finalPath = sb.ToString();
+      if (finalPath.StartsWith(@"\\?\")) finalPath = finalPath.Substring(4);
+      string normExpected = expectedPath.TrimEnd('\\');
+      string normFinal = finalPath.TrimEnd('\\');
+      return string.Equals(normExpected, normFinal, StringComparison.OrdinalIgnoreCase);
+    } finally {
+      CloseHandle(h);
+    }
+  }
+}
+'@
+if (-not ('ImcodesWinUploadHandle' -as [type])) {
+  Add-Type -TypeDefinition $handleSrc -ErrorAction Stop | Out-Null
+}
+`.trim();
+
+function verifyFinalPathDefault(dirPath: string): boolean {
+  if (process.platform !== 'win32') {
+    return true;
+  }
+  const escaped = dirPath.replaceAll("'", "''");
+  const script = `${WIN_HANDLE_VERIFY_PRELUDE}\nif ([ImcodesWinUploadHandle]::VerifyDirectory('${escaped}')) { 'ok' } else { 'mismatch' }`;
+  return runPowerShell(script).trim() === 'ok';
+}
+
 /**
- * `icacls` command sequence locking the user-scoped upload staging directory strictly to
- * SYSTEM, Administrators, and the resolved interactive Windows user SID with inheritance removed.
+ * Walk every path segment starting at the Windows volume root (`C:\`) and reject any
+ * symlink or NTFS reparse point / junction.
+ */
+export async function assertNoReparsePointsFromRoot(
+  targetPath: string,
+  deps: WindowsUploadRootDeps = {},
+  options: { requireAllExist?: boolean } = {},
+): Promise<void> {
+  const normalized = win32.normalize(targetPath).replace(/[\\/]+$/u, '');
+  if (!WINDOWS_DRIVE_ABS_RE.test(normalized) || normalized.split(/[\\/]+/u).includes('..')) {
+    throw new Error(`windows_upload_invalid_path:${targetPath}`);
+  }
+  const statImpl = deps.statImpl ?? (async (p: string) => lstat(p).catch(() => null));
+  const hasReparsePoint = deps.hasReparsePoint ?? ((p: string) => hasReparsePointDefault(p, statImpl));
+  const parsed = win32.parse(normalized);
+  const tail = normalized.slice(parsed.root.length).split(/[\\/]+/u).filter(Boolean);
+  const candidates = [parsed.root];
+  let cur = parsed.root;
+  for (const segment of tail) {
+    cur = win32.join(cur, segment);
+    candidates.push(cur);
+  }
+  for (const segmentPath of candidates) {
+    const st = await statImpl(segmentPath);
+    if (!st) {
+      if (options.requireAllExist) {
+        throw new Error(`windows_upload_path_missing:${segmentPath}`);
+      }
+      if (await hasReparsePoint(segmentPath)) {
+        throw new Error(`windows_upload_reparse_point_refused:${segmentPath}`);
+      }
+      return;
+    }
+    if (st.isSymbolicLink() || await hasReparsePoint(segmentPath)) {
+      throw new Error(`windows_upload_reparse_point_refused:${segmentPath}`);
+    }
+    if (!st.isDirectory()) {
+      throw new Error(`windows_upload_not_directory:${segmentPath}`);
+    }
+  }
+}
+
+/**
+ * `icacls` command specification for `%ProgramData%\imcodes-node-uploads` (parent partition).
+ * Never uses `/reset`; grants FullControl strictly to SYSTEM and Administrators with inheritance disabled.
+ */
+export function windowsUploadPartitionAclCommands(dir: string): WindowsAclCommand[] {
+  return [[
+    dir,
+    '/inheritance:r',
+    '/grant:r',
+    `*${WINDOWS_SYSTEM_SID}:(OI)(CI)F`,
+    '/grant:r',
+    `*${WINDOWS_ADMINISTRATORS_SID}:(OI)(CI)F`,
+    '/setowner',
+    `*${WINDOWS_SYSTEM_SID}`,
+  ]];
+}
+
+/**
+ * `icacls` command specification for `%ProgramData%\imcodes-node-uploads\<userSid>`.
+ * Never uses `/reset`; grants read + execute `(OI)(CI)RX` only to `<userSid>`, and FullControl
+ * strictly to SYSTEM and Administrators with inheritance disabled.
  */
 export function windowsUserUploadDirAclCommands(dir: string, userSid: string): WindowsAclCommand[] {
   if (!isValidWindowsUserSid(userSid)) {
     throw new Error(`windows_upload_invalid_user_sid:${String(userSid)}`);
   }
-  return [
-    [dir, '/reset'],
-    [dir, '/grant:r', `*${WINDOWS_SYSTEM_SID}:(OI)(CI)F`],
-    [dir, '/grant:r', `*${WINDOWS_ADMINISTRATORS_SID}:(OI)(CI)F`],
-    [dir, '/grant:r', `*${userSid}:(OI)(CI)F`],
-    [dir, '/inheritance:r'],
-    [dir, '/setowner', `*${WINDOWS_SYSTEM_SID}`],
-  ];
+  return [[
+    dir,
+    '/inheritance:r',
+    '/grant:r',
+    `*${WINDOWS_SYSTEM_SID}:(OI)(CI)F`,
+    '/grant:r',
+    `*${WINDOWS_ADMINISTRATORS_SID}:(OI)(CI)F`,
+    '/grant:r',
+    `*${userSid}:(OI)(CI)RX`,
+    '/setowner',
+    `*${WINDOWS_SYSTEM_SID}`,
+  ]];
 }
 
 export function evaluateUploadDirAclReport(report: AclReport, userSid: string): AclCheckResult {
@@ -243,8 +409,7 @@ export function evaluateUploadDirAclReport(report: AclReport, userSid: string): 
   if (report.owner !== null && !REQUIRED_SIDS.includes(report.owner)) {
     return { ok: false, reason: `unauthorized_owner:${report.owner}`, report };
   }
-  const requiredSids = [...REQUIRED_SIDS, userSid];
-  for (const wantSid of requiredSids) {
+  for (const wantSid of REQUIRED_SIDS) {
     const entries = report.principals.filter((p) => p.sid === wantSid);
     const allowed = entries.filter((p) => p.isAllow).reduce((mask, p) => mask | p.rights, 0) >>> 0;
     const denied = entries.filter((p) => !p.isAllow).reduce((mask, p) => mask | p.rights, 0) >>> 0;
@@ -255,7 +420,20 @@ export function evaluateUploadDirAclReport(report: AclReport, userSid: string): 
       return { ok: false, reason: `missing_full_control:${wantSid}`, report };
     }
   }
-  const allowedSet = new Set(requiredSids);
+  const userEntries = report.principals.filter((p) => p.sid === userSid);
+  const userAllowed = userEntries.filter((p) => p.isAllow).reduce((mask, p) => mask | p.rights, 0) >>> 0;
+  const userDenied = userEntries.filter((p) => !p.isAllow).reduce((mask, p) => mask | p.rights, 0) >>> 0;
+  if ((userDenied & WINDOWS_USER_READ_EXECUTE) !== 0) {
+    return { ok: false, reason: `required_right_denied:${userSid}`, report };
+  }
+  if ((userAllowed & WINDOWS_USER_READ_EXECUTE) !== WINDOWS_USER_READ_EXECUTE) {
+    return { ok: false, reason: `missing_read_execute:${userSid}`, report };
+  }
+  const extraUserBits = (userAllowed & ~WINDOWS_USER_READ_EXECUTE) >>> 0;
+  if (extraUserBits !== 0) {
+    return { ok: false, reason: `excessive_user_rights:${userSid}:0x${extraUserBits.toString(16)}`, report };
+  }
+  const allowedSet = new Set([...REQUIRED_SIDS, userSid]);
   for (const p of report.principals) {
     if (allowedSet.has(p.sid)) continue;
     if (p.isAllow && p.rights !== 0) {
@@ -265,80 +443,154 @@ export function evaluateUploadDirAclReport(report: AclReport, userSid: string): 
   return { ok: true, reason: 'ok', report };
 }
 
-function applyUploadDirAclDefault(dirPath: string, userSid: string): void {
-  const icaclsPath = win32.join(
-    process.env.SystemRoot?.trim() || 'C:\\Windows',
-    'System32',
-    'icacls.exe',
-  );
-  for (const [target, ...args] of windowsUserUploadDirAclCommands(dirPath, userSid)) {
-    execFileSync(icaclsPath, [target, ...args], {
-      windowsHide: true,
-      stdio: ['ignore', 'pipe', 'pipe'],
-      timeout: 15_000,
-    });
-  }
+/**
+ * Apply protected DACL atomically via .NET `DirectorySecurity` after pinning the
+ * opened Win32 handle with `FILE_FLAG_OPEN_REPARSE_POINT` and verifying `GetFinalPathNameByHandleW`.
+ * Never uses `icacls /reset` so parent inheritance is never exposed even transiently.
+ */
+function applyProtectedAclViaDotNet(dirPath: string, readExecuteUserSid?: string): void {
+  const escaped = dirPath.replaceAll("'", "''");
+  const userRuleLine = readExecuteUserSid
+    ? `$usr = New-Object System.Security.Principal.SecurityIdentifier('${readExecuteUserSid}')\n$sec.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($usr, [System.Security.AccessControl.FileSystemRights]::ReadAndExecute, $inherit, $prop, $allow)))`
+    : '';
+  const script = `
+${WIN_HANDLE_VERIFY_PRELUDE}
+$p = '${escaped}'
+if (-not ([ImcodesWinUploadHandle]::VerifyDirectory($p))) {
+  throw "windows_upload_handle_verify_failed:$p"
+}
+$sec = New-Object System.Security.AccessControl.DirectorySecurity
+$sec.SetAccessRuleProtection($true, $false)
+$sys = New-Object System.Security.Principal.SecurityIdentifier('${WINDOWS_SYSTEM_SID}')
+$adm = New-Object System.Security.Principal.SecurityIdentifier('${WINDOWS_ADMINISTRATORS_SID}')
+$sec.SetOwner($sys)
+$inherit = [System.Security.AccessControl.InheritanceFlags]'ContainerInherit, ObjectInherit'
+$prop = [System.Security.AccessControl.PropagationFlags]::None
+$allow = [System.Security.AccessControl.AccessControlType]::Allow
+$sec.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($sys, [System.Security.AccessControl.FileSystemRights]::FullControl, $inherit, $prop, $allow)))
+$sec.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($adm, [System.Security.AccessControl.FileSystemRights]::FullControl, $inherit, $prop, $allow)))
+${userRuleLine}
+[System.IO.Directory]::SetAccessControl($p, $sec)
+if (-not ([ImcodesWinUploadHandle]::VerifyDirectory($p))) {
+  throw "windows_upload_handle_verify_failed_post_acl:$p"
+}
+`.trim();
+  runPowerShell(script);
 }
 
 export async function ensureWindowsUserUploadDirSecured(
-  profileDir: string,
   userSid: string,
   deps: WindowsUploadRootDeps = {},
 ): Promise<string> {
   if (!isValidWindowsUserSid(userSid)) {
     throw new Error(`windows_upload_invalid_user_sid:${String(userSid)}`);
   }
-  const trimmedProfile = profileDir.trim();
-  if (!WINDOWS_DRIVE_ABS_RE.test(trimmedProfile) || trimmedProfile.split(/[\\/]+/u).includes('..')) {
-    throw new Error(`windows_upload_invalid_profile_dir:${trimmedProfile}`);
-  }
-  const normalizedProfile = win32.normalize(trimmedProfile).replace(/[\\/]+$/u, '');
+  const env = deps.env ?? process.env;
+  const partitionDir = resolveWindowsUploadsPartitionRoot(env);
+  const userUploadDir = resolveWindowsUserUploadPath(userSid, env);
   const statImpl = deps.statImpl ?? (async (p: string) => lstat(p).catch(() => null));
   const mkdirImpl = deps.mkdirImpl ?? (async (p: string) => { await mkdir(p); });
   const hasReparsePoint = deps.hasReparsePoint ?? ((p: string) => hasReparsePointDefault(p, statImpl));
-  const applyAcl = deps.applyAcl ?? ((p: string, sid: string) => applyUploadDirAclDefault(p, sid));
+  const applyParentAcl = deps.applyParentAcl ?? ((p: string) => applyProtectedAclViaDotNet(p));
+  const verifyParentAcl = deps.verifyParentAcl ?? ((p: string) => evaluateAclReport(readCredentialDirAcl(p)));
+  const applyAcl = deps.applyAcl ?? ((p: string, sid: string) => applyProtectedAclViaDotNet(p, sid));
   const verifyAcl = deps.verifyAcl ?? ((p: string, sid: string) => evaluateUploadDirAclReport(readCredentialDirAcl(p), sid));
+  const verifyFinalPath = deps.verifyFinalPath ?? ((p: string) => verifyFinalPathDefault(p));
 
-  const profileStat = await statImpl(normalizedProfile);
-  if (!profileStat) {
-    throw new Error(`windows_upload_profile_missing:${normalizedProfile}`);
-  }
-  if (profileStat.isSymbolicLink() || await hasReparsePoint(normalizedProfile)) {
-    throw new Error(`windows_upload_reparse_point_refused:${normalizedProfile}`);
-  }
-  if (!profileStat.isDirectory()) {
-    throw new Error(`windows_upload_not_directory:${normalizedProfile}`);
-  }
+  // Verify every ancestor from volume root (C:\ -> ProgramData -> ...) before touching disk.
+  await assertNoReparsePointsFromRoot(userUploadDir, { ...deps, statImpl, hasReparsePoint });
 
-  let current = normalizedProfile;
-  for (const segment of WINDOWS_UPLOAD_SUBPATH) {
-    current = win32.join(current, segment);
-    const existing = await statImpl(current);
-    if (existing) {
-      if (existing.isSymbolicLink() || await hasReparsePoint(current)) {
-        throw new Error(`windows_upload_reparse_point_refused:${current}`);
+  for (const dir of [partitionDir, userUploadDir]) {
+    const existing = await statImpl(dir);
+    if (!existing) {
+      await mkdirImpl(dir);
+      const created = await statImpl(dir);
+      if (!created || created.isSymbolicLink() || await hasReparsePoint(dir) || !created.isDirectory()) {
+        throw new Error(`windows_upload_reparse_point_refused:${dir}`);
       }
-      if (!existing.isDirectory()) {
-        throw new Error(`windows_upload_not_directory:${current}`);
-      }
-      continue;
-    }
-    await mkdirImpl(current);
-    const created = await statImpl(current);
-    if (!created || created.isSymbolicLink() || await hasReparsePoint(current) || !created.isDirectory()) {
-      throw new Error(`windows_upload_reparse_point_refused:${current}`);
     }
   }
 
-  await applyAcl(current, userSid);
-  if (await hasReparsePoint(current)) {
-    throw new Error(`windows_upload_reparse_point_refused:${current}`);
+  await applyParentAcl(partitionDir);
+  if (await hasReparsePoint(partitionDir) || !(await verifyFinalPath(partitionDir))) {
+    throw new Error(`windows_upload_reparse_point_refused:${partitionDir}`);
   }
-  const aclCheck = await verifyAcl(current, userSid);
+  const parentCheck = await verifyParentAcl(partitionDir);
+  if (!parentCheck.ok) {
+    throw new Error(`windows_upload_parent_acl_insecure:${parentCheck.reason}`);
+  }
+
+  await applyAcl(userUploadDir, userSid);
+  if (await hasReparsePoint(userUploadDir) || !(await verifyFinalPath(userUploadDir))) {
+    throw new Error(`windows_upload_reparse_point_refused:${userUploadDir}`);
+  }
+  const aclCheck = await verifyAcl(userUploadDir, userSid);
   if (!aclCheck.ok) {
     throw new Error(`windows_upload_acl_insecure:${aclCheck.reason}`);
   }
-  return current;
+  return userUploadDir;
+}
+
+/**
+ * Re-validate an existing Windows upload root (from persistence or worker registration)
+ * before trusting it for delete, recovery, download, or TTL cleanup.
+ */
+export async function verifyWindowsUploadRootPath(
+  rootPath: string,
+  deps: WindowsUploadRootDeps = {},
+): Promise<boolean> {
+  try {
+    const normalized = win32.normalize(rootPath).replace(/[\\/]+$/u, '');
+    const userSid = win32.basename(normalized);
+    if (!isValidWindowsUserSid(userSid)) return false;
+    const expected = resolveWindowsUserUploadPath(userSid, deps.env ?? process.env);
+    if (normalized.toLowerCase() !== expected.toLowerCase()) return false;
+
+    const statImpl = deps.statImpl ?? (async (p: string) => lstat(p).catch(() => null));
+    const hasReparsePoint = deps.hasReparsePoint ?? ((p: string) => hasReparsePointDefault(p, statImpl));
+    const verifyParentAcl = deps.verifyParentAcl ?? ((p: string) => evaluateAclReport(readCredentialDirAcl(p)));
+    const verifyAcl = deps.verifyAcl ?? ((p: string, sid: string) => evaluateUploadDirAclReport(readCredentialDirAcl(p), sid));
+    const verifyFinalPath = deps.verifyFinalPath ?? ((p: string) => verifyFinalPathDefault(p));
+
+    await assertNoReparsePointsFromRoot(expected, { ...deps, statImpl, hasReparsePoint }, { requireAllExist: true });
+    if (!(await verifyFinalPath(win32.dirname(expected)))) return false;
+    if (!(await verifyFinalPath(expected))) return false;
+    const parentCheck = await verifyParentAcl(win32.dirname(expected));
+    if (!parentCheck.ok) return false;
+    const aclCheck = await verifyAcl(expected, userSid);
+    return aclCheck.ok;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Verify a POSIX or Windows path inside a test or runtime directory has no symlink segments
+ * after its canonical base directory (e.g. canonicalized `tmpdir()`).
+ */
+export async function verifyDirChainNoSymlinks(targetPath: string, baseBoundary?: string): Promise<boolean> {
+  try {
+    if (process.platform === 'win32' && WINDOWS_DRIVE_ABS_RE.test(targetPath)) {
+      await assertNoReparsePointsFromRoot(targetPath, {}, { requireAllExist: true });
+      return true;
+    }
+    const resolvedTarget = posix.resolve(targetPath);
+    const resolvedBoundary = posix.resolve(baseBoundary ?? tmpdir());
+    const startAtBoundary = resolvedTarget.startsWith(`${resolvedBoundary}/`);
+    let cur = startAtBoundary ? resolvedBoundary : '/';
+    const tail = (startAtBoundary ? resolvedTarget.slice(resolvedBoundary.length + 1) : resolvedTarget.slice(1))
+      .split('/')
+      .filter(Boolean);
+    for (const seg of tail) {
+      cur = posix.join(cur, seg);
+      const segStat = await lstat(cur).catch(() => null);
+      if (!segStat || segStat.isSymbolicLink() || !segStat.isDirectory()) return false;
+    }
+    const finalStat = await lstat(resolvedTarget).catch(() => null);
+    return Boolean(finalStat && !finalStat.isSymbolicLink() && finalStat.isDirectory());
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -365,5 +617,5 @@ export async function ensureWindowsUserUploadRoot(deps: WindowsUploadRootDeps = 
     : queryTargetWindowsPrincipal();
   if (!principal) return null;
 
-  return ensureWindowsUserUploadDirSecured(principal.profileDir, principal.sid, deps);
+  return ensureWindowsUserUploadDirSecured(principal.sid, deps);
 }
