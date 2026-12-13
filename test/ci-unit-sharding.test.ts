@@ -102,51 +102,91 @@ describe('bounded parallel daemon CI, with unchanged release safety', () => {
     const overlap = rdFiles.filter((f) => coreSet.has(f));
     expect(overlap).toEqual([]);
 
+    // Non-macOS exclusions must always be explicit files (never wildcard windows-*/linux-* globs).
+    expect(MACOS_CORE_NON_MACOS_EXCLUDE.some((p) => p.includes('*'))).toBe(false);
+
     const daemonSet = new Set(daemonFiles);
     const rdSet = new Set(rdFiles);
     const explicitExcludedNonGlob = [
       ...MACOS_REMOTE_DESKTOP_C_SPEC_FILES,
+      ...MACOS_CORE_NON_MACOS_EXCLUDE,
       ...MACOS_CORE_PLATFORM_AGNOSTIC_EXCLUDE.filter((p) => !p.includes('*')),
     ];
     for (const file of explicitExcludedNonGlob) {
       expect(daemonSet.has(file)).toBe(true);
     }
-    const nonMacExcludedFiles = globSync([...MACOS_CORE_NON_MACOS_EXCLUDE], { cwd: REPO_ROOT })
-      .map((f) => f.replaceAll('\\', '/'))
-      .filter((f) => daemonSet.has(f));
+    const nonMacExcludedFiles = [...MACOS_CORE_NON_MACOS_EXCLUDE].sort();
     const agnosticExcludedFiles = globSync([...MACOS_CORE_PLATFORM_AGNOSTIC_EXCLUDE], { cwd: REPO_ROOT })
       .map((f) => f.replaceAll('\\', '/'))
       .filter((f) => daemonSet.has(f));
 
-    expect(nonMacExcludedFiles.length).toBeGreaterThanOrEqual(25);
-    expect(agnosticExcludedFiles.length).toBeGreaterThanOrEqual(170);
+    expect(nonMacExcludedFiles.length).toBeGreaterThanOrEqual(17);
+    expect(agnosticExcludedFiles.length).toBeGreaterThanOrEqual(150);
     const nonMacSet = new Set(nonMacExcludedFiles);
     expect(agnosticExcludedFiles.filter((f) => nonMacSet.has(f))).toEqual([]);
 
     const excludedFiles = [...new Set([...nonMacExcludedFiles, ...agnosticExcludedFiles])].sort();
-    expect(excludedFiles.length).toBeGreaterThanOrEqual(200);
+    expect(excludedFiles.length).toBeGreaterThanOrEqual(167);
     expect(excludedFiles.filter((f) => coreSet.has(f) || rdSet.has(f))).toEqual([]);
     expect([...coreFiles, ...rdFiles, ...excludedFiles].sort()).toEqual(daemonFiles);
 
     // Safety guard: never exclude real macOS / Darwin / POSIX / SQLite / symlink / git /
-    // chmod / iOS / codesign tests (even if similarly named or inside shared/context/capability).
-    for (const file of agnosticExcludedFiles) {
+    // chmod / iOS / codesign / StdioClientTransport / fs.watch / Unix-socket tests.
+    for (const file of excludedFiles) {
       expect(file).not.toMatch(/(macos|darwin|posix|\bios\b|aidesk|tmux|sqlite|worktree|launchd|codesign|\bgit\b)/i);
+    }
+    for (const file of agnosticExcludedFiles) {
       const body = readFileSync(join(REPO_ROOT, file), 'utf8');
-      expect(body).not.toMatch(/(?:from\s+|import\s*\()['"][^'"]*(?:session-store|context-store)|node:sqlite|DatabaseSync|createIsolatedSharedContextDb|createSharedContextDb|chmodSync|\bchmod\b|symlink|realpath|\bspawnSync\b|\bexecSync\b/);
+      expect(body).not.toMatch(/(?:from\s+|import\s*\()['"][^'"]*(?:session-store|context-store|transport-queue-store|task-pairs\/store|shared-context-acl-state|skill-resolver|managed-skill-path|memory-short-ref|jsonl-watcher|memory-mcp-server)|node:sqlite|DatabaseSync|StdioClientTransport|createIsolatedSharedContextDb|createSharedContextDb|fs\.watch\b|\bwatch\s*\(|lstatSync|chmodSync|\bchmod\b|symlink|realpath|net\.createServer|\bspawnSync\b|\bexecSync\b/);
+    }
+    for (const file of nonMacExcludedFiles) {
+      expect(file).toMatch(/(?:^|\/)(?:windows|linux)-|\/linux-remote-desktop\//i);
+      const body = readFileSync(join(REPO_ROOT, file), 'utf8');
+      expect(body).not.toMatch(/node:sqlite|DatabaseSync|StdioClientTransport|chmodSync|\bchmod\b|symlink|realpath|net\.createServer|\bcreateServer\b|\bbash\b/);
+      // If a non-macOS test mentions child process spawn/exec, it must either mock child_process,
+      // pass an injected fake spawn, or be explicitly gated on pwsh / Linux platform.
+      if (/\b(?:spawnSync|execFileSync|execSync)\b/.test(body)) {
+        expect(body).toMatch(/vi\.mock\(['"](?:node:)?child_process['"]|skipIf\s*\(\s*!pwsh|process\.platform\s*!==\s*['"]linux['"]/);
+      }
     }
     for (const mustKeep of [
       'test/setup/office-setup.test.ts',
       'test/daemon/openspec-auto-deliver-orchestrator.test.ts',
+      'test/daemon/jsonl-watcher.test.ts',
+      'test/daemon/jsonl-watcher.worker.test.ts',
+      'test/daemon/memory-mcp-server.test.ts',
+      'test/daemon/mcp-extensions-proxy.test.ts',
+      'test/daemon/legacy-supervision-off.test.ts',
+      'test/daemon/transport-history.test.ts',
+      'test/daemon/task-pairs/pair-create-runs-in-daemon.test.ts',
+      'test/agent/cursor-acp-provider.test.ts',
+      'test/agent/codex-sdk-capacity-retry.test.ts',
       'test/agent/agy-acp-provider.test.ts',
       'test/agent/agy-sdk-provider.test.ts',
       'test/agent/opencode-cli-transport.test.ts',
+      'test/context/memory-short-ref.test.ts',
+      'test/context/backend-fetch-timeout.test.ts',
       'test/daemon/context-store-panel-performance.test.ts',
       'test/daemon/hook-port.test.ts',
       'test/daemon/memory-mcp-bootstrap.test.ts',
       'test/spec/linux-remote-desktop-capability.test.ts',
+      'test/node/linux-desktop-environment.test.ts',
+      'test/node/linux-desktop-session.test.ts',
+      'test/node/linux-remote-desktop-worker-host.test.ts',
+      'test/node/linux-x11-display.test.ts',
+      'test/node/windows-artifact-trust.test.ts',
+      'test/util/windows-launch-artifacts.cmd-parse.test.ts',
+      'test/util/windows-launch-preflight.test.ts',
+      'test/util/windows-stale-watchdog-cleanup.test.ts',
+      'test/util/windows-upgrade-runner-staging.test.ts',
+      'test/util/windows-upgrade-runner-swap.test.ts',
+      'test/util/windows-upgrade-runner.e2e.test.ts',
+      'test/util/windows-upgrade-runner.test.ts',
+      'test/util/windows-upgrade-script.test.ts',
+      'test/util/windows-watchdog-self-heal.test.ts',
       'test/capability/capability-service.test.ts',
       'test/capability/managed-skill-package.test.ts',
+      'test/capability/managed-skill-provider-lifecycle.test.ts',
       'test/capability/skill-transfer-archive.test.ts',
       'test/daemon/task-pairs/git-init.test.ts',
       'test/store/session-store-sqlite.test.ts',

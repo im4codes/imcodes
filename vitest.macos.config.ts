@@ -32,81 +32,66 @@ export const MACOS_REMOTE_DESKTOP_SPEC_GLOBS = [
 ];
 
 /**
- * Explicit Windows/Linux OS suites covered by Linux `unit-tests` and Windows CI.
- * Keeps `test/spec/linux-remote-desktop-capability.test.ts` in `daemon-macos-core`
- * because it enforces cross-platform C++ header invariants.
+ * Explicit confirmed non-macOS suites covered by Linux `unit-tests` and Windows CI.
+ * Every entry is enumerated explicitly (no wildcard `windows-*.test.ts` / `linux-*.test.ts`
+ * globs) so cross-platform tests that exercise real POSIX `bash`, `chmod`, `symlink`,
+ * `realpathSync`, Unix sockets, or detached processes on macOS stay in `daemon-macos-core`.
  */
 export const MACOS_CORE_NON_MACOS_EXCLUDE = [
-  'test/**/windows-*.test.ts',
-  'test/node/linux-*.test.ts',
-  'test/node/linux-remote-desktop/**',
+  'test/node/linux-remote-desktop/readiness.test.ts',
+  'test/node/linux-upgrade-scheduler.test.ts',
   'test/spec/linux-remote-desktop-audio.test.ts',
+  'test/node/windows-diagnostics-script.test.ts',
+  'test/node/windows-upgrade-qualification-stubs.test.ts',
+  'test/node/windows-user-session-launch.test.ts',
+  'test/node/windows-watchdog-script.test.ts',
+  'test/shared/windows-artifact-publisher.test.ts',
+  'test/shared/windows-authenticode-enrollment.test.ts',
+  'test/shared/windows-release-publisher-trust.test.ts',
+  'test/spec/windows-remote-desktop-build-manifests.test.ts',
+  'test/util/windows-daemon-lock.test.ts',
+  'test/util/windows-daemon-orphan-pattern.test.ts',
+  'test/util/windows-daemon-watchdog.test.ts',
+  'test/util/windows-daemon.test.ts',
+  'test/util/windows-launch-artifacts.test.ts',
+  'test/util/windows-task-repair.test.ts',
 ] as const;
 
 /**
  * Verified zero-OS, zero-SQLite (`DatabaseSync`/`session-store`/`context-store`/
- * `createIsolatedSharedContextDb`), zero-`chmod`/executable, zero-symlink, zero-real-spawn,
- * pure platform-independent unit/protocol/mocked suites covered cleanly by Linux `unit-tests`
+ * `transport-queue-store`/`task-pairs/store`/`memory-short-ref`), zero-`fs.watch`,
+ * zero-`StdioClientTransport`, zero-`chmod`/`symlink`/`realpath`, zero-real-spawn,
+ * pure platform-independent unit/protocol suites covered cleanly by Linux `unit-tests`
  * (`vitest.config.ts` untouched). Explicit file lists prevent accidental exclusion of newly added
  * OS/SQLite/POSIX tests and avoid fragile `!negation` globs in Vitest `exclude`.
  */
 export const MACOS_CORE_PLATFORM_AGNOSTIC_EXCLUDE = [
-  // Slow verified pure-mocked / JSONL / protocol suites (excluding files touching real
-  // DatabaseSync/session-store/context-store/createIsolatedSharedContextDb/chmod/POSIX).
-  'test/daemon/jsonl-watcher.test.ts',
-  'test/daemon/memory-mcp-server.test.ts',
-  'test/agent/cursor-acp-provider.test.ts',
-  'test/agent/codex-sdk-capacity-retry.test.ts',
-  'test/daemon/jsonl-watcher.worker.test.ts',
-  'test/daemon/task-pairs/pair-create-runs-in-daemon.test.ts',
-  'test/daemon/mcp-extensions-proxy.test.ts',
-  'test/daemon/legacy-supervision-off.test.ts',
-  'test/daemon/transport-history.test.ts',
-
   // Pure platform-independent tracker tests.
   'test/tracker/**',
 
   // Pure platform-independent router tests (keeps tmux/collector contract tests).
   'test/router/command-parser.test.ts',
 
-  // Verified pure files in test/capability/ (keeps capability-service [chmod/exec],
-  // capability-sync-windows-durability [POSIX], managed-skill-package [symlink],
-  // managed-skill-resolver [git], skill-transfer-archive [symlink]).
+  // Pure zero-disk / zero-SQLite / zero-symlink tests in test/capability/.
   'test/capability/capability-authorization.test.ts',
   'test/capability/capability-blob-http-client.test.ts',
-  'test/capability/capability-operation-handler.test.ts',
-  'test/capability/capability-operation-journal.test.ts',
-  'test/capability/capability-service-adapter.test.ts',
-  'test/capability/capability-source-convergence.test.ts',
-  'test/capability/capability-sync-runtime.test.ts',
-  'test/capability/capability-sync-service.test.ts',
   'test/capability/claude-capability-audit-runner.test.ts',
-  'test/capability/local-mcp-store.test.ts',
-  'test/capability/managed-skill-index-codec.test.ts',
-  'test/capability/managed-skill-provider-lifecycle.test.ts',
-  'test/capability/managed-skill-store.test.ts',
-  'test/capability/server-capability-service.test.ts',
 
-  // Verified pure protocol/config files in test/context/ (keeps all SQLite/
-  // createIsolatedSharedContextDb/symlink/spawn/tokenizer/embedding-real suites).
+  // Verified pure protocol/config files in test/context/ (keeps all SQLite,
+  // fs.watch, temp-file persistence, symlink, spawn, tokenizer, and embedding-real suites).
   'test/context/anti-instruction.test.ts',
-  'test/context/backend-fetch-timeout.test.ts',
   'test/context/circuit-breaker.test.ts',
   'test/context/embedding-mode.test.ts',
   'test/context/embedding-server-fallback.test.ts',
   'test/context/embedding-status.test.ts',
   'test/context/embedding-sticky.test.ts',
   'test/context/memory-cite-count.test.ts',
-  'test/context/memory-config-validation.test.ts',
-  'test/context/memory-config.test.ts',
   'test/context/memory-feature-flags.test.ts',
   'test/context/memory-fingerprint-v1.test.ts',
   'test/context/memory-post11-shared-contracts.test.ts',
   'test/context/memory-render-policy.test.ts',
   'test/context/memory-retention.test.ts',
   'test/context/memory-scope-policy.test.ts',
-  'test/context/memory-short-ref.test.ts',
-  'test/context/memory-tool-caller-brand.test.ts',
   'test/context/pinned-region-redaction.test.ts',
   'test/context/preferences-trust-origin.test.ts',
   'test/context/proportional-budget.test.ts',
@@ -116,11 +101,9 @@ export const MACOS_CORE_PLATFORM_AGNOSTIC_EXCLUDE = [
   'test/context/skill-envelope.test.ts',
   'test/context/skill-precedence.test.ts',
   'test/context/skill-store.test.ts',
-  'test/context/summary-compressor-claude-model.test.ts',
   'test/context/summary-compressor-config.test.ts',
   'test/context/summary-compressor-main-thread.test.ts',
   'test/context/summary-compressor-openclaw-auto.test.ts',
-  'test/context/summary-compressor-serial.test.ts',
   'test/context/summary-compressor-server-proxy.test.ts',
   'test/context/user-private-scope.test.ts',
 
