@@ -2778,7 +2778,8 @@ describe('styles.css regression contracts', () => {
     expect(css).toMatch(/html\[data-native-platform="android"\]\s+\.mobile-shared-return-btn\s*\{[^}]*width:\s*28px[^}]*height:\s*28px/);
     expect(css).toMatch(/html\[data-native-platform="android"\]\s+\.mobile-shared-return-btn\s*\{[^}]*width:\s*24px[^}]*height:\s*24px/);
 
-    expect(css).toMatch(/@media \(prefers-reduced-motion: reduce\)\s*\{[^}]*\.server-icon-return-hint[^}]*\.server-return-hint[^}]*animation:\s*none/s);
+    expect(css).toMatch(/\.mobile-server-menu-server\.server-return-hint::before\s*\{[^}]*position:\s*absolute[^}]*border-radius:\s*inherit[^}]*pointer-events:\s*none[^}]*animation:\s*shared-return-server-pulse/s);
+    expect(css).toMatch(/@media \(prefers-reduced-motion: reduce\)\s*\{[^}]*\.server-icon-return-hint[^}]*\.server-return-hint:not\(\.mobile-server-menu-server\),\s*\.mobile-server-menu-server\.server-return-hint::before\s*\{[^}]*animation:\s*none/s);
     expect(css).toMatch(/@media \(prefers-reduced-motion: reduce\)\s*\{[^}]*\.mobile-server-btn\.mobile-server-btn-return-hint\s*\{[^}]*animation:\s*none/s);
   });
 

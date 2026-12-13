@@ -584,4 +584,85 @@ describe('mobile server menu shared-entry reachability', () => {
       await browser.close();
     }
   });
+
+  it('preserves pinned stripe and active/Pro ring when combined with server-return-hint (animated and reduced-motion) in chromium', async (context) => {
+    const browserType = await loadChromiumOrSkip(context);
+    if (!browserType) return;
+
+    const html = `
+      <div class="layout layout-mobile">
+        <div class="mobile-server-menu">
+          <div class="mobile-server-menu-body">
+            <button type="button" class="mobile-server-menu-item mobile-server-menu-server active" data-case="active">Active</button>
+            <button type="button" class="mobile-server-menu-item mobile-server-menu-server pinned" data-case="pinned">Pinned</button>
+            <button type="button" class="mobile-server-menu-item mobile-server-menu-server pinned active" data-case="pinned-active">PinnedActive</button>
+            <button type="button" class="mobile-server-menu-item mobile-server-menu-server pinned server-return-hint" data-case="pinned-hint">PinnedHint</button>
+            <button type="button" class="mobile-server-menu-item mobile-server-menu-server pinned active server-return-hint" data-case="pinned-active-hint">PinnedActiveHint</button>
+          </div>
+        </div>
+      </div>`;
+
+    const browser = await browserType.launch({ headless: true });
+    try {
+      const page = await browser.newPage({ viewport: { width: 390, height: 844 }, hasTouch: true });
+      for (const pro of [false, true]) {
+        for (const reducedMotion of ['no-preference', 'reduce'] as const) {
+          await page.emulateMedia({ reducedMotion });
+          await page.setContent(`<!doctype html><html${pro ? ' class="pro-unlocked"' : ''}><head><style>${css}</style></head><body>${html}</body></html>`);
+          const snapshot = await page.evaluate(() => {
+            const read = (sel: string) => {
+              const el = document.querySelector(sel)!;
+              const cs = getComputedStyle(el);
+              const before = getComputedStyle(el, '::before');
+              return {
+                borderColor: cs.borderColor,
+                backgroundImage: cs.backgroundImage,
+                boxShadow: cs.boxShadow,
+                beforePosition: before.position,
+                beforePointerEvents: before.pointerEvents,
+                beforeRadius: before.borderRadius,
+                beforeAnimationName: before.animationName,
+                beforeBoxShadow: before.boxShadow,
+              };
+            };
+            return {
+              active: read('[data-case="active"]'),
+              pinned: read('[data-case="pinned"]'),
+              pinnedActive: read('[data-case="pinned-active"]'),
+              pinnedHint: read('[data-case="pinned-hint"]'),
+              pinnedActiveHint: read('[data-case="pinned-active-hint"]'),
+            };
+          });
+
+          expect(snapshot.pinned.borderColor).not.toBe(snapshot.active.borderColor);
+          expect(snapshot.pinned.backgroundImage).not.toBe(snapshot.active.backgroundImage);
+          expect(snapshot.pinnedActive.borderColor).toBe(snapshot.active.borderColor);
+          expect(snapshot.pinnedActive.boxShadow).toContain('251, 191, 36');
+          expect(snapshot.pinned.boxShadow).toContain('251, 191, 36');
+
+          // Hint renders on ::before without clobbering the button's own pinned stripe or Pro/active ring.
+          for (const hinted of [snapshot.pinnedHint, snapshot.pinnedActiveHint]) {
+            expect(hinted.boxShadow).toContain('251, 191, 36');
+            expect(hinted.beforePosition).toBe('absolute');
+            expect(hinted.beforePointerEvents).toBe('none');
+            expect(hinted.beforeRadius).toBe('10px');
+            if (reducedMotion === 'reduce') {
+              expect(hinted.beforeAnimationName).toBe('none');
+              expect(hinted.beforeBoxShadow).toContain('56, 189, 248');
+            } else {
+              expect(hinted.beforeAnimationName).toBe('shared-return-server-pulse');
+            }
+          }
+
+          if (pro) {
+            expect(snapshot.pinnedActiveHint.boxShadow).toContain('245, 196, 81');
+          } else {
+            expect(snapshot.pinnedActiveHint.boxShadow).toContain('56, 189, 248');
+          }
+        }
+      }
+    } finally {
+      await browser.close();
+    }
+  });
 });
