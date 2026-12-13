@@ -563,6 +563,55 @@ describe('PC App V1 Phase D packaging, afterSign, and verification', () => {
     expect(existsSync(join(work, 'stage-win', 'imcodes-speech-win.exe'))).toBe(true);
     expect(existsSync(join(work, 'stage-win', 'onnxruntime.dll'))).toBe(true);
     expect(existsSync(join(work, 'stage-win', 'DirectML.dll'))).toBe(true);
+
+    // Non-win32 host skips Windows mt.exe manifest rewrite safely
+    const nonWinExec = vi.fn();
+    stagePcAppResources({
+      platform: 'win32',
+      nodeExePath: winExe,
+      stageDir: join(work, 'stage-win-nonwin-host'),
+      hostPlatform: 'darwin',
+      execFn: nonWinExec,
+      env: { ...process.env, SystemRoot: '' },
+    });
+    expect(nonWinExec).not.toHaveBeenCalled();
+
+    // Missing SystemRoot fails closed when Windows manifest rewrite actually runs
+    expect(() =>
+      stagePcAppResources({
+        platform: 'win32',
+        nodeExePath: winExe,
+        stageDir: join(work, 'stage-win-no-sysroot'),
+        hostPlatform: 'win32',
+        execFn: vi.fn(),
+        env: {},
+      }),
+    ).toThrow(/SystemRoot is required for Windows imcodes\.exe manifest rewrite/);
+
+    // Windows host rewrites staged imcodes.exe manifest to asInvoker via windows-sign-release-artifact.ps1
+    const winManifestCalls: Array<{ cmd: string; args: string[] }> = [];
+    const stagedWinWithManifest = stagePcAppResources({
+      platform: 'win32',
+      nodeExePath: winExe,
+      stageDir: join(work, 'stage-win-manifest'),
+      hostPlatform: 'win32',
+      env: { ...process.env, SystemRoot: 'C:\\Windows' },
+      execFn: (cmd: string, args: string[]) => {
+        winManifestCalls.push({ cmd, args });
+        return Buffer.alloc(0);
+      },
+    });
+    expect(winManifestCalls).toHaveLength(1);
+    expect(winManifestCalls[0]!.cmd).toBe(
+      join('C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe'),
+    );
+    expect(winManifestCalls[0]!.args).toContain(join(process.cwd(), 'scripts', 'windows-sign-release-artifact.ps1'));
+    expect(winManifestCalls[0]!.args).toContain('-Mode');
+    expect(winManifestCalls[0]!.args).toContain('Manifest');
+    expect(winManifestCalls[0]!.args).toContain('-RequestedExecutionLevel');
+    expect(winManifestCalls[0]!.args).toContain('asInvoker');
+    expect(winManifestCalls[0]!.args).toContain(stagedWinWithManifest.imcodesPath);
+    expect(winManifestCalls[0]!.args).not.toContain(winExe);
   });
 
   it('verifyPackagedMacosApp enforces Gate 1-4, nested codesign, optional stapler validate, and clean daemon run', () => {
@@ -645,6 +694,66 @@ describe('PC App V1 Phase D packaging, afterSign, and verification', () => {
     expect(
       execMock.mock.calls.filter(([, args]) => Array.isArray(args) && args.includes('Verify')),
     ).toHaveLength(3);
+
+    // On win32, verifyPackagedWindowsDir verifies asInvoker manifest on bundled imcodes.exe
+    const win32Calls: Array<{ cmd: string; args: string[] }> = [];
+    const win32Exec = vi.fn((cmd: string, args: string[]) => {
+      win32Calls.push({ cmd, args });
+      if (args[0] === '--version') return '0.1.0\n';
+      return '';
+    });
+    const win32Result = verifyPackagedWindowsDir(winDir, {
+      installerExePath: installerExe,
+      expectedSignerSha256: 'b'.repeat(64),
+      platform: 'win32',
+      execFn: win32Exec,
+      env: { ...process.env, SystemRoot: 'C:\\Windows' },
+    });
+    expect(win32Result.manifestVerified).toBe(true);
+    const manifestVerifyCall = win32Calls.find(
+      (c) => c.args.includes('-Mode') && c.args.includes('Manifest') && c.args.includes('-VerifyOnly'),
+    );
+    expect(manifestVerifyCall).toBeDefined();
+    expect(manifestVerifyCall!.args).toContain('-RequestedExecutionLevel');
+    expect(manifestVerifyCall!.args).toContain('asInvoker');
+    expect(manifestVerifyCall!.args).toContain(join(winDir, 'resources', 'imcodes.exe'));
+
+    // Fail closed when SystemRoot is missing on win32 manifest verification
+    expect(() =>
+      verifyPackagedWindowsDir(winDir, {
+        platform: 'win32',
+        execFn: (_cmd: string, args: string[]) => (args[0] === '--version' ? '0.1.0\n' : ''),
+        env: {},
+      }),
+    ).toThrow(/SystemRoot is required for Windows imcodes\.exe manifest verification/);
+
+    // Fail closed when manifest verification fails (e.g. bundled imcodes.exe still requires Administrator)
+    expect(() =>
+      verifyPackagedWindowsDir(winDir, {
+        platform: 'win32',
+        env: { ...process.env, SystemRoot: 'C:\\Windows' },
+        execFn: (_cmd: string, args: string[]) => {
+          if (args[0] === '--version') return '0.1.0\n';
+          if (args.includes('-VerifyOnly')) {
+            throw new Error('The PE application manifest does not declare level=asInvoker.');
+          }
+          return '';
+        },
+      }),
+    ).toThrow(/does not declare level=asInvoker/);
+
+    // Controlled-node builds retain requireAdministrator default while PS script supports -VerifyOnly
+    const psScript = readFileSync('scripts/windows-sign-release-artifact.ps1', 'utf8');
+    expect(psScript).toContain("[switch]$VerifyOnly");
+    expect(psScript).toContain("if ($VerifyOnly -and $Mode -ne 'Manifest')");
+    expect(psScript).toContain("[ValidateSet('asInvoker', 'requireAdministrator', 'highestAvailable')]");
+    expect(psScript).toContain("[string]$RequestedExecutionLevel = 'requireAdministrator'");
+    expect(psScript).toContain('function Assert-ManifestExecutionLevel');
+    const buildNodeExeScript = readFileSync('scripts/build-node-exe.mjs', 'utf8');
+    expect(buildNodeExeScript).toContain("runWindowsReleaseSigning('Manifest', outPath)");
+    expect(buildNodeExeScript).not.toContain("'-RequestedExecutionLevel', 'asInvoker'");
+    const buildWinInstallerScript = readFileSync('scripts/build-windows-installer.mjs', 'utf8');
+    expect(buildWinInstallerScript).not.toContain("'-RequestedExecutionLevel', 'asInvoker'");
 
     rmSync(join(winDir, 'resources', 'imcodes.exe'));
     expect(() => verifyPackagedWindowsDir(winDir)).toThrow(/Bundled imcodes\.exe missing/);
@@ -1814,6 +1923,7 @@ exit 0
       verifyPackagedWindowsDir(winUnpacked, {
         requireWinAsr: true,
         platform: 'win32',
+        env: { ...process.env, SystemRoot: 'C:\\Windows' },
         execFn: (_cmd: string, args: string[]) => {
           if (args[0] === '--version') return '0.1.10\n';
           if (args[0] === 'probe') return JSON.stringify({ ok: true, localAsrSupported: false });
@@ -1825,6 +1935,7 @@ exit 0
     const verified = verifyPackagedWindowsDir(winUnpacked, {
       requireWinAsr: true,
       platform: 'win32',
+      env: { ...process.env, SystemRoot: 'C:\\Windows' },
       execFn: (_cmd: string, args: string[]) => {
         if (args[0] === '--version') return '0.1.10\n';
         if (args[0] === 'probe') return JSON.stringify({ ok: true, localAsrSupported: true });
@@ -1833,6 +1944,7 @@ exit 0
     });
     expect(verified.winSpeechPresent).toBe(true);
     expect(verified.winAsrProbeVerified).toBe(true);
+    expect(verified.manifestVerified).toBe(true);
 
     // 5. runBuildPcApp propagates requireWinAsr to build + verify
     const verifyOnlyStrictCalls: Array<{ requireWinAsr: boolean }> = [];

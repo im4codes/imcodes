@@ -691,10 +691,36 @@ export function buildLinuxSpeechHelper({
   return { binPath: destBin, runtimeLibs };
 }
 
+function runWindowsSigningScript(
+  scriptArgs,
+  { execFn = execFileSync, env = process.env, purpose = 'Windows release artifact verification' } = {},
+) {
+  const systemRoot = env.SystemRoot?.trim();
+  if (!systemRoot) {
+    throw new Error(`SystemRoot is required for ${purpose}`);
+  }
+  const powershell = join(systemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+  const signScript = join(REPO_ROOT, 'scripts', 'windows-sign-release-artifact.ps1');
+  return execFn(
+    powershell,
+    [
+      '-NoLogo',
+      '-NoProfile',
+      '-NonInteractive',
+      '-ExecutionPolicy',
+      'Bypass',
+      '-File',
+      signScript,
+      ...scriptArgs,
+    ],
+    { env, stdio: 'inherit' },
+  );
+}
+
 /**
  * Stage `extraResources` for macOS or Windows prior to `electron-builder` packing/signing.
  * - macOS: `imcodes`, `imcodes-speech` (when provided), optional `imcodes-speech-mlx` (+ `mlx.metallib`), `bin/tmux`, `terminfo/`, `licenses/`
- * - Windows: `imcodes.exe`, optional `imcodes-speech-win.exe` (+ companion `.dll`s)
+ * - Windows: `imcodes.exe` (manifest reset to `asInvoker`), optional `imcodes-speech-win.exe` (+ companion `.dll`s)
  */
 export function stagePcAppResources({
   platform,
@@ -710,6 +736,9 @@ export function stagePcAppResources({
   requireWinAsr = false,
   requireLinuxAsr = false,
   stageDir,
+  hostPlatform = process.platform,
+  execFn = execFileSync,
+  env = process.env,
 }) {
   if (!nodeExePath || !existsSync(nodeExePath)) {
     throw new Error(`Standalone daemon binary missing at ${nodeExePath}`);
@@ -772,6 +801,24 @@ export function stagePcAppResources({
     cpSync(nodeExePath, destExe);
     if (statSync(destExe).size === 0) {
       throw new Error(`Staged imcodes.exe is empty at ${destExe}`);
+    }
+    if (hostPlatform === 'win32') {
+      // Controlled-node binaries embed `requireAdministrator` so double-clicked
+      // installers elevate, whereas PC App runs unelevated (`perMachine: false`)
+      // and must ship `resources\imcodes.exe` with `asInvoker` to avoid
+      // CreateProcess ERROR_ELEVATION_REQUIRED (EACCES). Rewriting via mt.exe
+      // also drops any stale Authenticode signature prior to electron-builder signing.
+      runWindowsSigningScript(
+        [
+          '-Mode',
+          'Manifest',
+          '-ArtifactPath',
+          destExe,
+          '-RequestedExecutionLevel',
+          'asInvoker',
+        ],
+        { execFn, env, purpose: 'Windows imcodes.exe manifest rewrite' },
+      );
     }
     let destWinSpeech = null;
     const stagedDlls = [];
@@ -1003,6 +1050,7 @@ export function verifyPackagedWindowsDir(
   }
 
   let daemonVersion = null;
+  let manifestVerified = false;
   if (platform === 'win32') {
     const isolatedHome = mkdtempSync(join(tmpdir(), 'imcodes-pc-app-win-smoke-'));
     try {
@@ -1047,30 +1095,35 @@ export function verifyPackagedWindowsDir(
     } finally {
       rmSync(isolatedHome, { recursive: true, force: true });
     }
+    runWindowsSigningScript(
+      [
+        '-Mode',
+        'Manifest',
+        '-VerifyOnly',
+        '-ArtifactPath',
+        bundledDaemon,
+        '-RequestedExecutionLevel',
+        'asInvoker',
+      ],
+      { execFn, env, purpose: 'Windows imcodes.exe manifest verification' },
+    );
+    manifestVerified = true;
   }
 
   if (expectedSignerSha256) {
-    const systemRoot = env.SystemRoot?.trim();
-    if (!systemRoot) throw new Error('SystemRoot is required for Windows signature verification');
-    const powershell = join(systemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
-    const signScript = join(REPO_ROOT, 'scripts', 'windows-sign-release-artifact.ps1');
     const toVerify = [appExe, bundledDaemon, ...(installerExePath ? [resolve(installerExePath)] : [])];
     for (const artifact of toVerify) {
-      execFn(powershell, [
-        '-NoLogo',
-        '-NoProfile',
-        '-NonInteractive',
-        '-ExecutionPolicy',
-        'Bypass',
-        '-File',
-        signScript,
-        '-Mode',
-        'Verify',
-        '-ArtifactPath',
-        artifact,
-        '-ExpectedSignerSha256',
-        expectedSignerSha256,
-      ], { env, stdio: 'inherit' });
+      runWindowsSigningScript(
+        [
+          '-Mode',
+          'Verify',
+          '-ArtifactPath',
+          artifact,
+          '-ExpectedSignerSha256',
+          expectedSignerSha256,
+        ],
+        { execFn, env, purpose: 'Windows signature verification' },
+      );
     }
   }
 
@@ -1081,6 +1134,7 @@ export function verifyPackagedWindowsDir(
     ...(winSpeechPresent ? { winSpeechExe } : {}),
     winSpeechPresent,
     winAsrProbeVerified,
+    manifestVerified,
     ...(installerExePath ? { installerExePath: resolve(installerExePath) } : {}),
     daemonVersion,
   };
@@ -1196,6 +1250,9 @@ export async function runBuildPcApp(opts, deps = {}) {
     winSpeechRuntimeDlls: winSpeech?.runtimeDlls,
     requireWinAsr: opts.platform === 'win32' ? Boolean(opts.requireWinAsr) : false,
     stageDir: opts.stageDir,
+    ...(deps.hostPlatform ? { hostPlatform: deps.hostPlatform } : {}),
+    ...(deps.execFn ? { execFn: deps.execFn } : {}),
+    ...(deps.env ? { env: deps.env } : {}),
   });
 
   const childEnv = buildPcAppNodeExeEnv(process.env);

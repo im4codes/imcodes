@@ -11,13 +11,20 @@ param(
 
   [string]$TimestampUrl = 'http://timestamp.digicert.com',
 
-  # Manifest mode only. The requested execution level to write into the PE
-  # application manifest.
+  # Manifest mode only. The requested execution level to write into or verify
+  # against the PE application manifest.
   [ValidateSet('asInvoker', 'requireAdministrator', 'highestAvailable')]
-  [string]$RequestedExecutionLevel = 'requireAdministrator'
+  [string]$RequestedExecutionLevel = 'requireAdministrator',
+
+  # Manifest mode only. Reads and checks the embedded requestedExecutionLevel
+  # without modifying the artifact or stripping any Authenticode signature.
+  [switch]$VerifyOnly
 )
 
 $ErrorActionPreference = 'Stop'
+if ($VerifyOnly -and $Mode -ne 'Manifest') {
+  throw '-VerifyOnly is only supported with -Mode Manifest.'
+}
 $SecurityModulePath = Join-Path $PSHOME 'Modules\Microsoft.PowerShell.Security\Microsoft.PowerShell.Security.psd1'
 if (-not (Test-Path -LiteralPath $SecurityModulePath -PathType Leaf)) {
   throw 'Windows PowerShell security module was not found.'
@@ -44,31 +51,67 @@ function Resolve-WindowsSdkTool {
   return @($Versioned + $(if (Test-Path -LiteralPath $Unversioned -PathType Leaf) { $Unversioned }))[0]
 }
 
+function Read-ManifestFile {
+  param(
+    [Parameter(Mandatory = $true)][string]$ToolPath,
+    [Parameter(Mandatory = $true)][string]$BinaryPath,
+    [Parameter(Mandatory = $true)][string]$OutPath,
+    [Parameter(Mandatory = $true)][string]$ErrorMessage
+  )
+  & $ToolPath -nologo -inputresource:"$BinaryPath;#1" -out:$OutPath
+  if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $OutPath -PathType Leaf)) {
+    throw $ErrorMessage
+  }
+  return Get-Content -LiteralPath $OutPath -Raw
+}
+
+function Assert-ManifestExecutionLevel {
+  param(
+    [Parameter(Mandatory = $true)][string]$ManifestXml,
+    [Parameter(Mandatory = $true)][string]$ExpectedLevel
+  )
+  $Sanitized = [regex]::Replace($ManifestXml, '<!--[\s\S]*?-->', '')
+  if ($Sanitized -notmatch '<requestedExecutionLevel\b') {
+    throw 'The PE application manifest declares no requestedExecutionLevel.'
+  }
+  $ExpectedPattern = '<requestedExecutionLevel\b[^>]*\slevel=["'']' + [regex]::Escape($ExpectedLevel) + '["'']'
+  if ($Sanitized -notmatch $ExpectedPattern) {
+    throw "The PE application manifest does not declare level=$ExpectedLevel."
+  }
+}
+
 if ($Mode -eq 'Manifest') {
-  # Raise the UAC requested execution level.
+  # Update or verify the UAC requested execution level.
   #
-  # Without this the artifact inherits official node.exe's `asInvoker`, so a
-  # double-clicked installer runs unelevated, fails its own Administrator
-  # precondition, and closes its console before anyone can read why.
+  # Controlled-node artifacts raise official node.exe's `asInvoker` to
+  # `requireAdministrator` so double-clicked installers elevate cleanly, whereas
+  # PC App bundles `resources\imcodes.exe` for spawning from an unelevated
+  # desktop parent and resets it back to `asInvoker`.
   #
   # ORDERING IS LOAD-BEARING: mt.exe rewrites the resource section and drops the
   # Authenticode certificate table while doing so (measured on Windows 10
   # 19045 + SDK 10.0.26100: an 81,471,184-byte signed artifact became
   # 81,463,296 bytes and NotSigned, exactly the 7,888-byte certificate table).
-  # This mode must therefore run AFTER postject and BEFORE Sign, or the release
-  # ships unsigned.
+  # Write mode must therefore run BEFORE Sign, whereas -VerifyOnly only reads
+  # `#1` via mt.exe without touching the artifact or its Authenticode signature.
   $ManifestTool = Resolve-WindowsSdkTool -ToolName 'mt.exe'
   if (-not $ManifestTool) { throw 'Windows SDK mt.exe was not found.' }
   $Work = Join-Path ([System.IO.Path]::GetTempPath()) ("imcodes-manifest-" + [guid]::NewGuid().ToString('N'))
   New-Item -ItemType Directory -Path $Work | Out-Null
   try {
     $ManifestFile = Join-Path $Work 'app.manifest'
-    & $ManifestTool -nologo -inputresource:"$ResolvedArtifact;#1" -out:$ManifestFile
-    if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $ManifestFile -PathType Leaf)) {
-      throw 'Reading the existing PE application manifest failed.'
+    $Xml = Read-ManifestFile `
+      -ToolPath $ManifestTool `
+      -BinaryPath $ResolvedArtifact `
+      -OutPath $ManifestFile `
+      -ErrorMessage 'Reading the existing PE application manifest failed.'
+
+    if ($VerifyOnly) {
+      Assert-ManifestExecutionLevel -ManifestXml $Xml -ExpectedLevel $RequestedExecutionLevel
+      exit 0
     }
-    $Xml = Get-Content -LiteralPath $ManifestFile -Raw
-    if ($Xml -notmatch 'requestedExecutionLevel') {
+
+    if ([regex]::Replace($Xml, '<!--[\s\S]*?-->', '') -notmatch '<requestedExecutionLevel\b') {
       throw 'The PE application manifest declares no requestedExecutionLevel to raise.'
     }
     # Replace only the level attribute; uiAccess and every other element of the
@@ -76,9 +119,10 @@ if ($Mode -eq 'Manifest') {
     # survive untouched.
     $Updated = [regex]::Replace(
       $Xml,
-      '(<requestedExecutionLevel[^>]*\slevel=")[^"]*(")',
+      '(<requestedExecutionLevel\b[^>]*\slevel=["''])[^"'']*(["''])',
       ('${1}' + $RequestedExecutionLevel + '${2}'))
-    if ($Updated -eq $Xml -and $Xml -notmatch ('level="' + [regex]::Escape($RequestedExecutionLevel) + '"')) {
+    $ExpectedPattern = '<requestedExecutionLevel\b[^>]*\slevel=["'']' + [regex]::Escape($RequestedExecutionLevel) + '["'']'
+    if ($Updated -eq $Xml -and ([regex]::Replace($Xml, '<!--[\s\S]*?-->', '') -notmatch $ExpectedPattern)) {
       throw 'Rewriting the requestedExecutionLevel produced no change.'
     }
     Set-Content -LiteralPath $ManifestFile -Value $Updated -Encoding UTF8
@@ -88,13 +132,12 @@ if ($Mode -eq 'Manifest') {
     # Read the level back out of the artifact itself. Trusting mt.exe's exit
     # code alone would let a silently-unchanged binary ship.
     $VerifyFile = Join-Path $Work 'verify.manifest'
-    & $ManifestTool -nologo -inputresource:"$ResolvedArtifact;#1" -out:$VerifyFile
-    if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $VerifyFile -PathType Leaf)) {
-      throw 'Reading back the updated PE application manifest failed.'
-    }
-    if ((Get-Content -LiteralPath $VerifyFile -Raw) -notmatch ('level="' + [regex]::Escape($RequestedExecutionLevel) + '"')) {
-      throw "The PE application manifest does not declare level=$RequestedExecutionLevel after the update."
-    }
+    $VerifyXml = Read-ManifestFile `
+      -ToolPath $ManifestTool `
+      -BinaryPath $ResolvedArtifact `
+      -OutPath $VerifyFile `
+      -ErrorMessage 'Reading back the updated PE application manifest failed.'
+    Assert-ManifestExecutionLevel -ManifestXml $VerifyXml -ExpectedLevel $RequestedExecutionLevel
   } finally {
     Remove-Item -LiteralPath $Work -Recurse -Force -ErrorAction SilentlyContinue
   }
