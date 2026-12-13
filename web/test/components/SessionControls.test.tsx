@@ -16157,4 +16157,172 @@ afterEach(() => {
       }
     });
   });
+
+  describe('macOS Ctrl+A and Ctrl+E line-edge navigation', () => {
+    const mockPlatform = (platform: string, userAgent: string) => {
+      Object.defineProperty(navigator, 'userAgentData', { configurable: true, value: undefined });
+      Object.defineProperty(navigator, 'platform', { configurable: true, value: platform });
+      Object.defineProperty(navigator, 'userAgent', { configurable: true, value: userAgent });
+    };
+
+    const setDomCaret = (node: Node, offset: number) => {
+      const sel = window.getSelection()!;
+      const range = document.createRange();
+      range.setStart(node, offset);
+      range.collapse(true);
+      sel.removeAllRanges();
+      sel.addRange(range);
+    };
+
+    it('moves caret to line start/end on Ctrl+A / Ctrl+E for single-line, multiline, <div> blocks, inline chips, and empty input on macOS', () => {
+      const prevPlatform = Object.getOwnPropertyDescriptor(navigator, 'platform');
+      const prevUa = Object.getOwnPropertyDescriptor(navigator, 'userAgent');
+      const prevUaData = Object.getOwnPropertyDescriptor(navigator, 'userAgentData');
+      try {
+        mockPlatform('MacIntel', 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)');
+        render(
+          <SessionControls
+            ws={makeWs() as any}
+            serverId="srv-mac"
+            activeSession={makeTransportSession({ name: 'sess-mac' })}
+            quickData={makeQuickData() as any}
+          />,
+        );
+        const input = screen.getByRole('textbox') as HTMLDivElement;
+
+        // 0. Empty composer does not throw on Ctrl+A / Ctrl+E.
+        input.textContent = '';
+        setDomCaret(input, 0);
+        fireEvent.keyDown(input, { key: 'a', code: 'KeyA', ctrlKey: true });
+        fireEvent.keyDown(input, { key: 'e', code: 'KeyE', ctrlKey: true });
+
+        // 1. Single-line plain text.
+        input.textContent = 'hello world';
+        const singleText = input.firstChild as Text;
+        setDomCaret(singleText, 7);
+        const evA = new KeyboardEvent('keydown', { key: 'a', code: 'KeyA', ctrlKey: true, bubbles: true, cancelable: true });
+        input.dispatchEvent(evA);
+        expect(evA.defaultPrevented).toBe(true);
+        const sel = window.getSelection()!;
+        expect(sel.isCollapsed).toBe(true);
+        expect(sel.focusNode).toBe(singleText);
+        expect(sel.focusOffset).toBe(0);
+
+        const evE = new KeyboardEvent('keydown', { key: 'e', code: 'KeyE', ctrlKey: true, bubbles: true, cancelable: true });
+        input.dispatchEvent(evE);
+        expect(evE.defaultPrevented).toBe(true);
+        expect(sel.isCollapsed).toBe(true);
+        expect(sel.focusNode).toBe(singleText);
+        expect(sel.focusOffset).toBe(11);
+
+        // 2. Plain text with \n lines: Ctrl+A stays at start of line 2 (offset 6), Ctrl+E moves to end of line 1 (offset 5).
+        input.textContent = 'line1\nline2';
+        const multiText = input.firstChild as Text;
+        setDomCaret(multiText, 9);
+        fireEvent.keyDown(input, { key: 'a', code: 'KeyA', ctrlKey: true });
+        expect(sel.focusNode).toBe(multiText);
+        expect(sel.focusOffset).toBe(6);
+
+        setDomCaret(multiText, 2);
+        fireEvent.keyDown(input, { key: 'e', code: 'KeyE', ctrlKey: true });
+        expect(sel.focusNode).toBe(multiText);
+        expect(sel.focusOffset).toBe(5);
+
+        // 3. ContentEditable <div> blocks: <div>line1</div><div>line2</div>
+        input.innerHTML = '';
+        const div1 = document.createElement('div');
+        div1.textContent = 'line1';
+        const div2 = document.createElement('div');
+        div2.textContent = 'line2';
+        input.appendChild(div1);
+        input.appendChild(div2);
+        const div2Text = div2.firstChild as Text;
+        setDomCaret(div2Text, 3);
+        fireEvent.keyDown(input, { key: 'a', code: 'KeyA', ctrlKey: true });
+        expect(sel.focusNode).toBe(div2Text);
+        expect(sel.focusOffset).toBe(0);
+
+        fireEvent.keyDown(input, { key: 'e', code: 'KeyE', ctrlKey: true });
+        expect(sel.focusNode).toBe(div2Text);
+        expect(sel.focusOffset).toBe(5);
+
+        // 4. Inline chip span + trailing text.
+        input.innerHTML = '';
+        const chip = document.createElement('span');
+        chip.textContent = '@alice ';
+        const tail = document.createTextNode('hello');
+        input.appendChild(chip);
+        input.appendChild(tail);
+        setDomCaret(tail, 3);
+        fireEvent.keyDown(input, { key: 'a', code: 'KeyA', ctrlKey: true });
+        expect(sel.focusNode).toBe(chip.firstChild);
+        expect(sel.focusOffset).toBe(0);
+      } finally {
+        if (prevPlatform) Object.defineProperty(navigator, 'platform', prevPlatform);
+        if (prevUa) Object.defineProperty(navigator, 'userAgent', prevUa);
+        if (prevUaData) Object.defineProperty(navigator, 'userAgentData', prevUaData);
+      }
+    });
+
+    it('extends selection on Shift+Ctrl+A / Shift+Ctrl+E and ignores non-macOS, defaultPrevented, and IME events', () => {
+      const prevPlatform = Object.getOwnPropertyDescriptor(navigator, 'platform');
+      const prevUa = Object.getOwnPropertyDescriptor(navigator, 'userAgent');
+      const prevUaData = Object.getOwnPropertyDescriptor(navigator, 'userAgentData');
+      try {
+        mockPlatform('MacIntel', 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)');
+        render(
+          <SessionControls
+            ws={makeWs() as any}
+            serverId="srv-mac-ext"
+            activeSession={makeTransportSession({ name: 'sess-mac-ext' })}
+            quickData={makeQuickData() as any}
+          />,
+        );
+        const input = screen.getByRole('textbox') as HTMLDivElement;
+        input.textContent = 'alpha\nbeta';
+        const textNode = input.firstChild as Text;
+        const sel = window.getSelection()!;
+
+        // Ctrl+Shift+A from middle of second line (offset 8 -> 'be|ta') extends selection backward to 'alpha\n|beta' (offset 6).
+        setDomCaret(textNode, 8);
+        fireEvent.keyDown(input, { key: 'a', code: 'KeyA', ctrlKey: true, shiftKey: true });
+        expect(sel.anchorNode).toBe(textNode);
+        expect(sel.anchorOffset).toBe(8);
+        expect(sel.focusNode).toBe(textNode);
+        expect(sel.focusOffset).toBe(6);
+
+        // Ctrl+Shift+E from offset 2 extends forward to end of line 1 (offset 5).
+        setDomCaret(textNode, 2);
+        fireEvent.keyDown(input, { key: 'e', code: 'KeyE', ctrlKey: true, shiftKey: true });
+        expect(sel.anchorNode).toBe(textNode);
+        expect(sel.anchorOffset).toBe(2);
+        expect(sel.focusNode).toBe(textNode);
+        expect(sel.focusOffset).toBe(5);
+
+        // Pre-prevented event (e.g. user still bound Ctrl+A shortcut in Shortcuts settings) must NOT be hijacked.
+        setDomCaret(textNode, 4);
+        const prePrevented = new KeyboardEvent('keydown', { key: 'a', code: 'KeyA', ctrlKey: true, bubbles: true, cancelable: true });
+        prePrevented.preventDefault();
+        input.dispatchEvent(prePrevented);
+        expect(sel.focusOffset).toBe(4);
+
+        // IME composing key event must NOT move caret.
+        setDomCaret(textNode, 4);
+        fireEvent.keyDown(input, { key: 'a', code: 'KeyA', ctrlKey: true, isComposing: true });
+        expect(sel.focusOffset).toBe(4);
+
+        // Non-macOS platform must NOT intercept Ctrl+A.
+        mockPlatform('Win32', 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)');
+        setDomCaret(textNode, 4);
+        const winEv = new KeyboardEvent('keydown', { key: 'a', code: 'KeyA', ctrlKey: true, bubbles: true, cancelable: true });
+        input.dispatchEvent(winEv);
+        expect(winEv.defaultPrevented).toBe(false);
+        expect(sel.focusOffset).toBe(4);
+      } finally {
+        if (prevPlatform) Object.defineProperty(navigator, 'platform', prevPlatform);
+        if (prevUa) Object.defineProperty(navigator, 'userAgent', prevUa);
+        if (prevUaData) Object.defineProperty(navigator, 'userAgentData', prevUaData);
+      }
+    });
+  });
 });

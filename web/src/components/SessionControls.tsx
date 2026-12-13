@@ -77,6 +77,7 @@ import {
   type ParsedNativePasteEvent,
 } from '../util/ios-paste-control.js';
 import { readChatClipboardText } from '../util/dom-to-text.js';
+import { isMacPlatform } from '../keyboard-shortcuts.js';
 import {
   buildNotepadInlineMessage,
   buildNotepadTranscriptFileName,
@@ -2244,11 +2245,38 @@ function getComposerSelectionOffsets(root: HTMLElement): { start: number; end: n
   }
 }
 
+function getComposerAnchorAndFocusOffsets(root: HTMLElement): { anchor: number; focus: number } | null {
+  if (typeof window === 'undefined' || typeof window.getSelection !== 'function') return null;
+  const sel = window.getSelection();
+  if (!sel || sel.rangeCount === 0) return null;
+  try {
+    if (sel.anchorNode && sel.focusNode && root.contains(sel.anchorNode) && root.contains(sel.focusNode)) {
+      return {
+        anchor: measureComposerOffsetAtPoint(root, sel.anchorNode, sel.anchorOffset),
+        focus: measureComposerOffsetAtPoint(root, sel.focusNode, sel.focusOffset),
+      };
+    }
+    const range = sel.getRangeAt(0);
+    if (!root.contains(range.startContainer) || !root.contains(range.endContainer)) {
+      return null;
+    }
+    const start = measureComposerOffsetAtPoint(root, range.startContainer, range.startOffset);
+    const end = range.collapsed
+      ? start
+      : measureComposerOffsetAtPoint(root, range.endContainer, range.endOffset);
+    return { anchor: start, focus: end };
+  } catch {
+    return null;
+  }
+}
+
 function resolveComposerBoundaryAtOffset(
   root: HTMLElement,
   offset: number,
 ): { kind: 'text'; node: Text; offset: number } | { kind: 'before'; node: Node } | null {
   let remaining = Math.max(0, offset);
+  let pendingBlockBreak = false;
+  let hasContentBeforeBlock = false;
   let resolved: { kind: 'text'; node: Text; offset: number } | { kind: 'before'; node: Node } | null = null;
 
   const walk = (node: Node): void => {
@@ -2256,6 +2284,12 @@ function resolveComposerBoundaryAtOffset(
     if (node.nodeType === Node.TEXT_NODE) {
       const textNode = node as Text;
       const len = textNode.textContent?.length ?? 0;
+      if (pendingBlockBreak && len > 0) {
+        if (remaining > 0) remaining -= 1;
+        pendingBlockBreak = false;
+        hasContentBeforeBlock = false;
+      }
+      if (len > 0) hasContentBeforeBlock = true;
       if (remaining <= len) {
         resolved = { kind: 'text', node: textNode, offset: remaining };
         return;
@@ -2266,17 +2300,41 @@ function resolveComposerBoundaryAtOffset(
     if (node.nodeType !== Node.ELEMENT_NODE) return;
     const element = node as HTMLElement;
     if (element.dataset?.inlineVoiceRobot === 'true') return;
-    if (element.tagName === 'BR') {
-      if (remaining <= 0) {
-        resolved = { kind: 'before', node: element };
-        return;
+    const tag = element.tagName;
+    const isBlock = isComposerBlockTag(tag);
+    if (tag === 'BR') {
+      if (pendingBlockBreak) {
+        if (remaining > 0) remaining -= 1;
+        pendingBlockBreak = false;
       }
-      remaining = Math.max(0, remaining - 1);
+      if (hasFollowingVisibleContentInBlock(element, root)) {
+        if (remaining <= 0) {
+          resolved = { kind: 'before', node: element };
+          return;
+        }
+        remaining = Math.max(0, remaining - 1);
+        hasContentBeforeBlock = false;
+      } else {
+        if (remaining <= 0) {
+          resolved = { kind: 'before', node: element };
+          return;
+        }
+        hasContentBeforeBlock = true;
+      }
       return;
+    }
+    if (isBlock && (pendingBlockBreak || hasContentBeforeBlock)) {
+      if (remaining > 0) remaining -= 1;
+      pendingBlockBreak = false;
+      hasContentBeforeBlock = false;
     }
     for (let i = 0; i < element.childNodes.length; i++) {
       walk(element.childNodes[i]);
       if (resolved) return;
+    }
+    if (isBlock) {
+      pendingBlockBreak = true;
+      hasContentBeforeBlock = false;
     }
   };
 
@@ -2285,6 +2343,72 @@ function resolveComposerBoundaryAtOffset(
     if (resolved) break;
   }
   return resolved;
+}
+
+function toComposerDomPoint(root: HTMLElement, offset: number): { node: Node; offset: number } {
+  const boundary = resolveComposerBoundaryAtOffset(root, offset);
+  if (boundary?.kind === 'text') {
+    return { node: boundary.node, offset: boundary.offset };
+  }
+  if (boundary?.kind === 'before' && boundary.node.parentNode) {
+    const idx = Array.prototype.indexOf.call(boundary.node.parentNode.childNodes, boundary.node);
+    return { node: boundary.node.parentNode, offset: Math.max(0, idx) };
+  }
+  return { node: root, offset: root.childNodes.length };
+}
+
+function moveComposerCaretToLineEdge(
+  root: HTMLElement,
+  edge: 'start' | 'end',
+  extend: boolean,
+): { start: number; end: number; textSnapshot: string } | null {
+  if (typeof window === 'undefined' || typeof window.getSelection !== 'function') return null;
+  const text = readComposerElementText(root, { preserveEditingLines: true });
+  const cur = getComposerAnchorAndFocusOffsets(root);
+  const rawAnchor = cur ? cur.anchor : text.length;
+  const rawFocus = cur ? cur.focus : text.length;
+  const anchorOffset = Math.max(0, Math.min(rawAnchor, text.length));
+  const focusOffset = Math.max(0, Math.min(rawFocus, text.length));
+  const targetOffset = edge === 'start'
+    ? (() => {
+        const prevNl = focusOffset > 0 ? text.lastIndexOf('\n', focusOffset - 1) : -1;
+        return prevNl >= 0 ? prevNl + 1 : 0;
+      })()
+    : (() => {
+        const nextNl = text.indexOf('\n', focusOffset);
+        return nextNl >= 0 ? nextNl : text.length;
+      })();
+  if (!extend) {
+    setComposerCaretOffset(root, targetOffset);
+    return { start: targetOffset, end: targetOffset, textSnapshot: text };
+  }
+  try {
+    const sel = window.getSelection();
+    if (!sel) return null;
+    const anchorPt = toComposerDomPoint(root, anchorOffset);
+    const focusPt = toComposerDomPoint(root, targetOffset);
+    if (typeof sel.setBaseAndExtent === 'function') {
+      sel.setBaseAndExtent(anchorPt.node, anchorPt.offset, focusPt.node, focusPt.offset);
+    } else if (typeof document !== 'undefined' && typeof document.createRange === 'function') {
+      const range = document.createRange();
+      range.setStart(anchorPt.node, anchorPt.offset);
+      range.collapse(true);
+      sel.removeAllRanges();
+      sel.addRange(range);
+      if (typeof sel.extend === 'function') {
+        sel.extend(focusPt.node, focusPt.offset);
+      } else {
+        setComposerSelectionOffsets(root, Math.min(anchorOffset, targetOffset), Math.max(anchorOffset, targetOffset));
+      }
+    }
+    return {
+      start: Math.min(anchorOffset, targetOffset),
+      end: Math.max(anchorOffset, targetOffset),
+      textSnapshot: text,
+    };
+  } catch {
+    return null;
+  }
 }
 
 function setComposerSelectionOffsets(root: HTMLElement, start: number, end: number): void {
@@ -12321,6 +12445,25 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       e.preventDefault();
       handleSend();
       return;
+    }
+
+    if (!e.defaultPrevented && isMacPlatform() && e.ctrlKey && !e.metaKey && !e.altKey) {
+      const keyLower = e.key.toLowerCase();
+      const isCtrlA = keyLower === 'a' || (e.key.length !== 1 && e.code === 'KeyA');
+      const isCtrlE = keyLower === 'e' || (e.key.length !== 1 && e.code === 'KeyE');
+      if (isCtrlA || isCtrlE) {
+        if (divRef.current) {
+          const updated = moveComposerCaretToLineEdge(
+            divRef.current,
+            isCtrlA ? 'start' : 'end',
+            e.shiftKey,
+          );
+          if (updated) lastComposerSelectionRef.current = updated;
+        }
+        e.preventDefault();
+        e.stopPropagation();
+        return;
+      }
     }
 
     // Use session-scoped history, falling back to global history if session has no entries.
