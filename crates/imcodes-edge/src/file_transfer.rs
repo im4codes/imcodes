@@ -2085,60 +2085,130 @@ fn file_browser_name_matches(name: &str, terms: &[String]) -> bool {
 fn fold_base_name(name: &str) -> String {
     let nfd = icu_normalizer::DecomposingNormalizerBorrowed::new_nfd().normalize(name);
     let stripped: String = nfd.chars().filter(|c| !is_combining_mark(*c)).collect();
-    stripped.to_lowercase()
+    // Strip combining marks again after lowercasing (e.g. 'İ' -> "i\u{0307}") so
+    // base-level collation parity matches Intl.Collator(..., { sensitivity: 'base' }).
+    stripped
+        .to_lowercase()
+        .chars()
+        .filter(|c| !is_combining_mark(*c))
+        .collect()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum NaturalTok<'a> {
+enum CollationUnit<'a> {
     Digits(&'a str),
-    Text(&'a str),
+    Char(char),
 }
 
-fn split_natural_tokens(s: &str) -> Vec<NaturalTok<'_>> {
-    let mut out = Vec::new();
-    let bytes = s.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i].is_ascii_digit() {
-            let start = i;
-            while i < bytes.len() && bytes[i].is_ascii_digit() {
-                i += 1;
-            }
-            out.push(NaturalTok::Digits(&s[start..i]));
+fn next_collation_unit<'a>(s: &'a str, idx: &mut usize) -> Option<CollationUnit<'a>> {
+    let rem = s.get(*idx..)?;
+    if rem.is_empty() {
+        return None;
+    }
+    if rem.as_bytes()[0].is_ascii_digit() {
+        let start = *idx;
+        let bytes = s.as_bytes();
+        while *idx < bytes.len() && bytes[*idx].is_ascii_digit() {
+            *idx += 1;
+        }
+        Some(CollationUnit::Digits(&s[start..*idx]))
+    } else {
+        let ch = rem.chars().next()?;
+        *idx += ch.len_utf8();
+        Some(CollationUnit::Char(ch))
+    }
+}
+
+/// Primary rank matching `Intl.Collator('en', { numeric: true, sensitivity: 'base' })`:
+/// 0 = whitespace/punctuation/symbols, 1 = numeric digit run, 2 = alphabetic/letters.
+fn char_primary_key(c: char) -> (u8, u32) {
+    if c.is_alphabetic() {
+        if c.is_ascii_lowercase() {
+            (2, c as u32)
         } else {
-            let start = i;
-            i += s[i..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
-            while i < bytes.len() && !bytes[i].is_ascii_digit() {
-                i += s[i..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
-            }
-            out.push(NaturalTok::Text(&s[start..i]));
+            (2, 0x100 + (c as u32))
+        }
+    } else {
+        let ascii_punct_rank = match c {
+            ' ' => Some(0),
+            '_' => Some(1),
+            '-' => Some(2),
+            ',' => Some(3),
+            ';' => Some(4),
+            ':' => Some(5),
+            '!' => Some(6),
+            '?' => Some(7),
+            '.' => Some(8),
+            '\'' => Some(9),
+            '"' => Some(10),
+            '(' => Some(11),
+            ')' => Some(12),
+            '[' => Some(13),
+            ']' => Some(14),
+            '{' => Some(15),
+            '}' => Some(16),
+            '@' => Some(17),
+            '*' => Some(18),
+            '&' => Some(19),
+            '#' => Some(20),
+            '%' => Some(21),
+            '`' => Some(22),
+            '^' => Some(23),
+            '+' => Some(24),
+            '<' => Some(25),
+            '=' => Some(26),
+            '>' => Some(27),
+            '|' => Some(28),
+            '~' => Some(29),
+            '$' => Some(30),
+            _ => None,
+        };
+        if let Some(rank) = ascii_punct_rank {
+            (0, rank)
+        } else {
+            (0, 0x100 + (c as u32))
         }
     }
-    out
 }
 
 fn compare_file_browser_names(a: &str, b: &str) -> std::cmp::Ordering {
     use std::cmp::Ordering;
     let fa = fold_base_name(a);
     let fb = fold_base_name(b);
-    let ta = split_natural_tokens(&fa);
-    let tb = split_natural_tokens(&fb);
-    for (xa, xb) in ta.iter().zip(tb.iter()) {
-        let ord = match (xa, xb) {
-            (NaturalTok::Digits(da), NaturalTok::Digits(db)) => {
-                let na = da.trim_start_matches('0');
-                let nb = db.trim_start_matches('0');
-                na.len().cmp(&nb.len()).then_with(|| na.cmp(nb))
+    let mut ia = 0;
+    let mut ib = 0;
+    loop {
+        match (
+            next_collation_unit(&fa, &mut ia),
+            next_collation_unit(&fb, &mut ib),
+        ) {
+            (None, None) => break,
+            (None, Some(_)) => return Ordering::Less,
+            (Some(_), None) => return Ordering::Greater,
+            (Some(ua), Some(ub)) => {
+                let ord = match (ua, ub) {
+                    (CollationUnit::Digits(da), CollationUnit::Digits(db)) => {
+                        let na = da.trim_start_matches('0');
+                        let nb = db.trim_start_matches('0');
+                        na.len().cmp(&nb.len()).then_with(|| na.cmp(nb))
+                    }
+                    (CollationUnit::Digits(_), CollationUnit::Char(cb)) => {
+                        1u8.cmp(&char_primary_key(cb).0)
+                    }
+                    (CollationUnit::Char(ca), CollationUnit::Digits(_)) => {
+                        char_primary_key(ca).0.cmp(&1u8)
+                    }
+                    (CollationUnit::Char(ca), CollationUnit::Char(cb)) => {
+                        char_primary_key(ca).cmp(&char_primary_key(cb))
+                    }
+                };
+                if ord != Ordering::Equal {
+                    return ord;
+                }
             }
-            (NaturalTok::Text(sa), NaturalTok::Text(sb)) => sa.cmp(sb),
-            (NaturalTok::Digits(da), NaturalTok::Text(sb)) => da.cmp(sb),
-            (NaturalTok::Text(sa), NaturalTok::Digits(db)) => sa.cmp(db),
-        };
-        if ord != Ordering::Equal {
-            return ord;
         }
     }
-    ta.len().cmp(&tb.len()).then_with(|| a.cmp(b))
+    a.encode_utf16().cmp(b.encode_utf16())
 }
 
 fn file_kind_sort_key(name: &str, is_dir: bool) -> String {
@@ -5509,5 +5579,82 @@ mod tests {
         let umlaut_entries = rx.recv().await.unwrap()["entries"].as_array().unwrap().clone();
         assert_eq!(umlaut_entries.len(), 1);
         assert_eq!(umlaut_entries[0]["name"], "U\u{0308}bung.md");
+
+        // Counterexample (Round 2 P0): 513 entries a0..a510 + report2.txt + report.txt.
+        // Punctuation ('.') sorts before digits ('2') so report.txt is retained at index 511
+        // and report2.txt is truncated out, both in name ascending sort and equal-metadata tie-breaks.
+        let mut trunc_513: Vec<RawFdDirEntry> = (0..=510)
+            .map(|i| RawFdDirEntry {
+                name: format!("a{i}.txt"),
+                is_dir: false,
+                size: Some(100),
+                mtime_ms: Some(1_700_000_000_000),
+                birthtime_ms: None,
+            })
+            .collect();
+        trunc_513.push(RawFdDirEntry {
+            name: "report2.txt".to_string(),
+            is_dir: false,
+            size: Some(100),
+            mtime_ms: Some(1_700_000_000_000),
+            birthtime_ms: None,
+        });
+        trunc_513.push(RawFdDirEntry {
+            name: "report.txt".to_string(),
+            is_dir: false,
+            size: Some(100),
+            mtime_ms: Some(1_700_000_000_000),
+            birthtime_ms: None,
+        });
+        trunc_513.reverse();
+
+        build_and_send_directory_list_done(
+            "req-513-name",
+            "/tmp/shared_sort_check",
+            &root,
+            trunc_513.clone(),
+            false,
+            q_name.as_object(),
+            &tx,
+            &auth_rx,
+        );
+        let msg_513_name = rx.recv().await.unwrap();
+        assert_eq!(msg_513_name["truncated"], true);
+        let arr_513_name = msg_513_name["entries"].as_array().unwrap();
+        assert_eq!(arr_513_name.len(), DIRECTORY_MAX_ENTRIES);
+        assert_eq!(arr_513_name[0]["name"], "a0.txt");
+        assert_eq!(arr_513_name[510]["name"], "a510.txt");
+        assert_eq!(arr_513_name[511]["name"], "report.txt");
+
+        let q_mtime_desc =
+            json!({ "sort": { "key": "modified", "direction": "desc", "dirsFirst": true } });
+        build_and_send_directory_list_done(
+            "req-513-tie",
+            "/tmp/shared_sort_check",
+            &root,
+            trunc_513,
+            false,
+            q_mtime_desc.as_object(),
+            &tx,
+            &auth_rx,
+        );
+        let msg_513_tie = rx.recv().await.unwrap();
+        assert_eq!(msg_513_tie["truncated"], true);
+        let arr_513_tie = msg_513_tie["entries"].as_array().unwrap();
+        assert_eq!(arr_513_tie.len(), DIRECTORY_MAX_ENTRIES);
+        assert_eq!(arr_513_tie[510]["name"], "a510.txt");
+        assert_eq!(arr_513_tie[511]["name"], "report.txt");
+
+        // Punctuation vs digit vs letter and numeric primary-equal tie-breaking match Intl.Collator('en')
+        assert_eq!(compare_file_browser_names("report.txt", "report2.txt"), std::cmp::Ordering::Less);
+        assert_eq!(compare_file_browser_names("report~1.txt", "report2.txt"), std::cmp::Ordering::Less);
+        assert_eq!(compare_file_browser_names("report_1.txt", "report-1.txt"), std::cmp::Ordering::Less);
+        assert_eq!(compare_file_browser_names("report 1.txt", "report_1.txt"), std::cmp::Ordering::Less);
+        assert_eq!(compare_file_browser_names("report02.txt", "report2.txt"), std::cmp::Ordering::Less);
+        assert_eq!(compare_file_browser_names("report2.txt", "reporta.txt"), std::cmp::Ordering::Less);
+        assert_eq!(compare_file_browser_names("a01b", "a1a"), std::cmp::Ordering::Greater);
+        assert_eq!(compare_file_browser_names("00", "0"), std::cmp::Ordering::Greater);
+        assert_eq!(compare_file_browser_names("Caf\u{00e9}", "cafe"), std::cmp::Ordering::Less);
+        assert_eq!(compare_file_browser_names("caf\u{00e9}", "cafe"), std::cmp::Ordering::Greater);
     }
 }
