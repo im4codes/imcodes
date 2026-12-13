@@ -1,6 +1,6 @@
 import { execFile, spawn, type ChildProcess, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { constants as fsConstants, realpathSync } from 'node:fs';
-import { access, lstat, mkdtemp, open, readdir, readlink, realpath, rm, stat } from 'node:fs/promises';
+import { access, lstat, mkdtemp, open, readdir, readFile, readlink, realpath, rm, stat } from 'node:fs/promises';
 import { createServer } from 'node:net';
 import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve, win32 as pathWin32 } from 'node:path';
@@ -1562,6 +1562,19 @@ export interface BrowserDiscoveryDeps {
   extraCacheRoots?: string[];
   pathExists?: (path: string) => Promise<boolean>;
   whichCommand?: (command: string) => Promise<string | null>;
+  isPrivateGroup?: (uid: number, gid: number) => Promise<boolean> | boolean;
+}
+
+export async function isSoleMemberPrivateGroupForTest(
+  uid: number,
+  gid: number,
+  passwdText?: string,
+  groupText?: string,
+): Promise<boolean> {
+  if (typeof passwdText === 'string' && typeof groupText === 'string') {
+    return isSoleMemberPrivateGroupFromText(uid, gid, passwdText, groupText);
+  }
+  return isSoleMemberPrivateGroupReal(uid, gid);
 }
 
 export async function firstExistingBrowserForTest(args: Record<string, unknown>, deps?: BrowserDiscoveryDeps): Promise<string> {
@@ -1710,12 +1723,163 @@ async function isUsableLinuxAutoBrowser(candidate: string): Promise<boolean> {
   return true;
 }
 
+type PrivateGroupChecker = (uid: number, gid: number) => Promise<boolean>;
+
+interface PasswdEntry {
+  name: string;
+  uid: number;
+  gid: number;
+}
+
+interface GroupEntry {
+  name: string;
+  gid: number;
+  members: string[];
+}
+
+function parsePasswdEntries(text: string): PasswdEntry[] | null {
+  const entries: PasswdEntry[] = [];
+  for (const rawLine of text.split(/\r?\n/u)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith('#')) continue;
+    const parts = line.split(':');
+    if (parts.length < 4 || !/^\d+$/u.test(parts[2]) || !/^\d+$/u.test(parts[3])) {
+      return null;
+    }
+    entries.push({
+      name: parts[0],
+      uid: Number.parseInt(parts[2], 10),
+      gid: Number.parseInt(parts[3], 10),
+    });
+  }
+  return entries;
+}
+
+function parseGroupEntryLine(line: string): GroupEntry | null {
+  const parts = line.split(':');
+  if (parts.length < 4 || !/^\d+$/u.test(parts[2])) return null;
+  const members = parts[3]
+    .split(',')
+    .map((m) => m.trim())
+    .filter((m) => m.length > 0);
+  return {
+    name: parts[0],
+    gid: Number.parseInt(parts[2], 10),
+    members,
+  };
+}
+
+function parseGroupEntries(text: string): GroupEntry[] | null {
+  const entries: GroupEntry[] = [];
+  for (const rawLine of text.split(/\r?\n/u)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith('#')) continue;
+    const parsed = parseGroupEntryLine(line);
+    if (!parsed) return null;
+    entries.push(parsed);
+  }
+  return entries;
+}
+
+function isSoleMemberPrivateGroupFromText(
+  uid: number,
+  gid: number,
+  passwdText: string,
+  groupText: string,
+): boolean {
+  if (!Number.isInteger(uid) || !Number.isInteger(gid) || uid <= 0 || gid <= 0) return false;
+  const passwdEntries = parsePasswdEntries(passwdText);
+  if (!passwdEntries) return false;
+  const owner = passwdEntries.find((entry) => entry.uid === uid);
+  if (!owner || !owner.name || owner.gid !== gid) return false;
+  if (passwdEntries.some((entry) => entry.uid !== uid && entry.gid === gid)) return false;
+
+  const groupEntries = parseGroupEntries(groupText);
+  if (!groupEntries) return false;
+  const group = groupEntries.find((entry) => entry.gid === gid);
+  if (!group) return false;
+  return !group.members.some((member) => member !== owner.name);
+}
+
+async function isSoleMemberPrivateGroupReal(uid: number, gid: number): Promise<boolean> {
+  if (!Number.isInteger(uid) || !Number.isInteger(gid) || uid <= 0 || gid <= 0) return false;
+  let passwdText: string;
+  let groupText: string;
+  try {
+    [passwdText, groupText] = await Promise.all([
+      readFile('/etc/passwd', 'utf8'),
+      readFile('/etc/group', 'utf8'),
+    ]);
+  } catch {
+    return false;
+  }
+  const passwdEntries = parsePasswdEntries(passwdText);
+  if (!passwdEntries) return false;
+  let owner = passwdEntries.find((entry) => entry.uid === uid);
+  if (!owner) {
+    const getentUser = await execFileBounded('getent', ['passwd', String(uid)], 1_000);
+    if (!getentUser.error && getentUser.stdout.trim()) {
+      const parsed = parsePasswdEntries(getentUser.stdout);
+      owner = parsed?.find((entry) => entry.uid === uid);
+    }
+  }
+  if (!owner || !owner.name || owner.gid !== gid) return false;
+  if (passwdEntries.some((entry) => entry.uid !== uid && entry.gid === gid)) return false;
+
+  const groupEntries = parseGroupEntries(groupText);
+  if (!groupEntries) return false;
+  let group = groupEntries.find((entry) => entry.gid === gid);
+  if (!group) {
+    const getentGroup = await execFileBounded('getent', ['group', String(gid)], 1_000);
+    if (!getentGroup.error && getentGroup.stdout.trim()) {
+      const parsed = parseGroupEntries(getentGroup.stdout);
+      group = parsed?.find((entry) => entry.gid === gid);
+    }
+  }
+  if (!group) return false;
+  return !group.members.some((member) => member !== owner.name);
+}
+
+function makePrivateGroupChecker(
+  override?: (uid: number, gid: number) => Promise<boolean> | boolean,
+): PrivateGroupChecker {
+  const cache = new Map<string, boolean>();
+  return async (uid: number, gid: number): Promise<boolean> => {
+    const key = `${uid}:${gid}`;
+    const cached = cache.get(key);
+    if (cached !== undefined) return cached;
+    const value = override
+      ? Boolean(await override(uid, gid))
+      : await isSoleMemberPrivateGroupReal(uid, gid);
+    cache.set(key, value);
+    return value;
+  };
+}
+
+async function isUnixTrustModeSafe(
+  uid: number,
+  gid: number,
+  mode: number,
+  allowRootStickyTemp: boolean,
+  isPrivateGroup: PrivateGroupChecker,
+): Promise<boolean> {
+  if ((mode & 0o022) === 0) return true;
+  if (allowRootStickyTemp && uid === 0 && (mode & 0o1000) !== 0) return true;
+  if ((mode & 0o002) !== 0 || uid <= 0) return false;
+  return await isPrivateGroup(uid, gid);
+}
+
 function isTrustedOwner(uid: number, trustedUid: number | undefined): boolean {
   if (typeof trustedUid !== 'number') return true;
   return trustedUid === 0 ? uid === 0 : (uid === trustedUid || uid === 0);
 }
 
-async function ancestorsAreSafe(startPath: string, trustedUid: number | undefined, strictFrom: boolean): Promise<boolean> {
+async function ancestorsAreSafe(
+  startPath: string,
+  trustedUid: number | undefined,
+  strictFrom: boolean,
+  isPrivateGroup: PrivateGroupChecker,
+): Promise<boolean> {
   let current = startPath;
   while (true) {
     let st;
@@ -1725,9 +1889,7 @@ async function ancestorsAreSafe(startPath: string, trustedUid: number | undefine
       return false;
     }
     if (!isTrustedOwner(st.uid, trustedUid)) return false;
-    const hasGroupOrWorldWrite = (st.mode & 0o022) !== 0;
-    const isRootStickyTemp = !strictFrom && st.uid === 0 && (st.mode & 0o1000) !== 0;
-    if (hasGroupOrWorldWrite && !isRootStickyTemp) return false;
+    if (!await isUnixTrustModeSafe(st.uid, st.gid, st.mode, !strictFrom, isPrivateGroup)) return false;
     const parent = dirname(current);
     if (parent === current) break;
     current = parent;
@@ -1740,6 +1902,7 @@ async function resolveTrustedPlaywrightExecutable(
   versionDirName: string,
   relExe: string,
   trustedUid: number | undefined,
+  isPrivateGroup: PrivateGroupChecker,
 ): Promise<string | null> {
   const configuredRoot = resolve(root);
   const versionDir = join(configuredRoot, versionDirName);
@@ -1786,7 +1949,7 @@ async function resolveTrustedPlaywrightExecutable(
   }
 
   // Ensure both the configured cache root path (before resolving root symlinks) and the resolved binary path stay inside trusted ownership/mode boundaries.
-  if (!await ancestorsAreSafe(dirname(configuredRoot), trustedUid, false)) return null;
+  if (!await ancestorsAreSafe(dirname(configuredRoot), trustedUid, false, isPrivateGroup)) return null;
 
   let cur = realExe;
   while (true) {
@@ -1797,10 +1960,10 @@ async function resolveTrustedPlaywrightExecutable(
       return null;
     }
     if (!isTrustedOwner(st.uid, trustedUid)) return null;
-    if ((st.mode & 0o022) !== 0) return null;
+    if (!await isUnixTrustModeSafe(st.uid, st.gid, st.mode, false, isPrivateGroup)) return null;
     if (cur === realRoot) {
       const parentAboveRoot = dirname(cur);
-      if (parentAboveRoot !== cur && !await ancestorsAreSafe(parentAboveRoot, trustedUid, false)) {
+      if (parentAboveRoot !== cur && !await ancestorsAreSafe(parentAboveRoot, trustedUid, false, isPrivateGroup)) {
         return null;
       }
       break;
@@ -1854,6 +2017,7 @@ const PLAYWRIGHT_CHROMIUM_RELATIVE_EXES = ['chrome-linux64/chrome', 'chrome-linu
 /** Find highest-revision trusted executable Chromium binary inside Linux Playwright caches. */
 async function findPlaywrightChromiumExecutable(deps: BrowserDiscoveryDeps): Promise<string | null> {
   const trustedUid = deps.uid !== undefined ? deps.uid : process.getuid?.();
+  const isPrivateGroup = makePrivateGroupChecker(deps.isPrivateGroup);
   const roots = await collectPlaywrightCacheRoots(deps);
   const candidates: Array<{ revision: number; rootOrder: number; relOrder: number; root: string; versionDirName: string; relExe: string }> = [];
 
@@ -1905,6 +2069,7 @@ async function findPlaywrightChromiumExecutable(deps: BrowserDiscoveryDeps): Pro
       candidate.versionDirName,
       candidate.relExe,
       trustedUid,
+      isPrivateGroup,
     );
     if (verifiedExe) {
       return verifiedExe;

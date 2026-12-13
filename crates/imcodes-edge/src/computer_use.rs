@@ -3194,17 +3194,170 @@ fn is_trusted_owner(uid: u32, trusted_uid: Option<u32>) -> bool {
 }
 
 #[cfg(all(unix, any(target_os = "linux", test)))]
-fn ancestors_are_safe_with<FLstat, FAccess>(
+fn lookup_unix_group_members_by_gid(gid: u32) -> Option<Vec<String>> {
+    let mut grp = std::mem::MaybeUninit::<libc::group>::uninit();
+    let mut buf = vec![0u8; 4096];
+    loop {
+        let mut result: *mut libc::group = std::ptr::null_mut();
+        let rc = unsafe {
+            libc::getgrgid_r(
+                gid as libc::gid_t,
+                grp.as_mut_ptr(),
+                buf.as_mut_ptr().cast::<libc::c_char>(),
+                buf.len(),
+                &mut result,
+            )
+        };
+        if rc == libc::ERANGE {
+            if buf.len() >= 1024 * 1024 {
+                return None;
+            }
+            buf.resize(buf.len() * 2, 0);
+            continue;
+        }
+        if rc != 0 || result.is_null() {
+            return None;
+        }
+        let gr = unsafe { &*result };
+        let mut members = Vec::new();
+        if !gr.gr_mem.is_null() {
+            let mut idx = 0;
+            loop {
+                let ptr = unsafe { *gr.gr_mem.add(idx) };
+                if ptr.is_null() {
+                    break;
+                }
+                members.push(
+                    unsafe { std::ffi::CStr::from_ptr(ptr) }
+                        .to_string_lossy()
+                        .into_owned(),
+                );
+                idx += 1;
+            }
+        }
+        return Some(members);
+    }
+}
+
+#[cfg(all(unix, any(target_os = "linux", test)))]
+fn has_other_passwd_user_with_gid(passwd_text: &str, owner_uid: u32, gid: u32) -> bool {
+    for raw_line in passwd_text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut parts = line.split(':');
+        let Some(_name) = parts.next() else {
+            return true;
+        };
+        let Some(_pass) = parts.next() else {
+            return true;
+        };
+        let Some(Ok(uid)) = parts.next().map(str::parse::<u32>) else {
+            return true;
+        };
+        let Some(Ok(pw_gid)) = parts.next().map(str::parse::<u32>) else {
+            return true;
+        };
+        if uid != owner_uid && pw_gid == gid {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(all(unix, any(target_os = "linux", test)))]
+fn is_sole_member_private_group_with<FUser, FGroup>(
+    uid: u32,
+    gid: u32,
+    passwd_text: &str,
+    lookup_user: &FUser,
+    lookup_group_members: &FGroup,
+) -> bool
+where
+    FUser: Fn(u32) -> Option<(String, u32)>,
+    FGroup: Fn(u32) -> Option<Vec<String>>,
+{
+    if uid == 0 || gid == 0 {
+        return false;
+    }
+    let Some((owner_name, owner_gid)) = lookup_user(uid) else {
+        return false;
+    };
+    if owner_name.is_empty() || owner_gid != gid {
+        return false;
+    }
+    let Some(members) = lookup_group_members(gid) else {
+        return false;
+    };
+    if members.iter().any(|m| m != &owner_name) {
+        return false;
+    }
+    !has_other_passwd_user_with_gid(passwd_text, uid, gid)
+}
+
+#[cfg(all(unix, any(target_os = "linux", test)))]
+fn make_cached_private_group_checker() -> impl Fn(u32, u32) -> bool {
+    let cache = std::cell::RefCell::new(HashMap::<(u32, u32), bool>::new());
+    move |uid: u32, gid: u32| -> bool {
+        if let Some(&cached) = cache.borrow().get(&(uid, gid)) {
+            return cached;
+        }
+        let val = if uid == 0 || gid == 0 {
+            false
+        } else if let Ok(passwd_text) = std::fs::read_to_string("/etc/passwd") {
+            is_sole_member_private_group_with(
+                uid,
+                gid,
+                &passwd_text,
+                &|u| {
+                    crate::user_context::lookup_unix_user_by_uid(u as libc::uid_t)
+                        .map(|info| (info.username, info.gid))
+                },
+                &lookup_unix_group_members_by_gid,
+            )
+        } else {
+            false
+        };
+        cache.borrow_mut().insert((uid, gid), val);
+        val
+    }
+}
+
+#[cfg(all(unix, any(target_os = "linux", test)))]
+fn is_unix_trust_mode_safe<FPrivate>(
+    uid: u32,
+    gid: u32,
+    mode: u32,
+    allow_root_sticky_temp: bool,
+    is_private_group: &FPrivate,
+) -> bool
+where
+    FPrivate: Fn(u32, u32) -> bool,
+{
+    if (mode & 0o022) == 0 {
+        return true;
+    }
+    if allow_root_sticky_temp && uid == 0 && (mode & 0o1000) != 0 {
+        return true;
+    }
+    (mode & 0o002) == 0 && uid > 0 && is_private_group(uid, gid)
+}
+
+#[cfg(all(unix, any(target_os = "linux", test)))]
+fn ancestors_are_safe_with<FLstat, FAccess, FPrivate>(
     start_path: &Path,
     trusted_uid: Option<u32>,
     exec_identity: &UnixExecIdentity,
     strict_from: bool,
     lstat_fn: &FLstat,
     access_x_ok: &FAccess,
+    is_private_group: &FPrivate,
 ) -> bool
 where
     FLstat: Fn(&Path) -> Option<UnixPathTrustMeta>,
     FAccess: Fn(&Path) -> bool,
+    FPrivate: Fn(u32, u32) -> bool,
 {
     let mut current = start_path;
     loop {
@@ -3214,9 +3367,7 @@ where
         if !is_trusted_owner(st.uid, trusted_uid) {
             return false;
         }
-        let has_group_or_world_write = (st.mode & 0o022) != 0;
-        let is_root_sticky_temp = !strict_from && st.uid == 0 && (st.mode & 0o1000) != 0;
-        if has_group_or_world_write && !is_root_sticky_temp {
+        if !is_unix_trust_mode_safe(st.uid, st.gid, st.mode, !strict_from, is_private_group) {
             return false;
         }
         if st.is_symlink
@@ -3239,7 +3390,7 @@ where
 #[cfg(all(unix, any(target_os = "linux", test)))]
 #[allow(dead_code)]
 #[allow(clippy::too_many_arguments)]
-fn resolve_trusted_playwright_executable_with<FLstat, FCanon, FAccess>(
+fn resolve_trusted_playwright_executable_with<FLstat, FCanon, FAccess, FPrivate>(
     root: &Path,
     version_dir_name: &str,
     rel_exe: &str,
@@ -3248,11 +3399,13 @@ fn resolve_trusted_playwright_executable_with<FLstat, FCanon, FAccess>(
     lstat_fn: &FLstat,
     canon_fn: &FCanon,
     access_x_ok: &FAccess,
+    is_private_group: &FPrivate,
 ) -> Option<PathBuf>
 where
     FLstat: Fn(&Path) -> Option<UnixPathTrustMeta>,
     FCanon: Fn(&Path) -> Option<PathBuf>,
     FAccess: Fn(&Path) -> bool,
+    FPrivate: Fn(u32, u32) -> bool,
 {
     let configured_root = if root.is_absolute() {
         root.to_path_buf()
@@ -3296,6 +3449,7 @@ where
             false,
             lstat_fn,
             access_x_ok,
+            is_private_group,
         ) {
             return None;
         }
@@ -3307,7 +3461,7 @@ where
         if !is_trusted_owner(st.uid, trusted_uid) {
             return None;
         }
-        if (st.mode & 0o022) != 0 {
+        if !is_unix_trust_mode_safe(st.uid, st.gid, st.mode, false, is_private_group) {
             return None;
         }
         if !can_identity_exec_or_traverse_with(cur, st, exec_identity, access_x_ok) {
@@ -3323,6 +3477,7 @@ where
                         false,
                         lstat_fn,
                         access_x_ok,
+                        is_private_group,
                     )
                 {
                     return None;
@@ -3348,6 +3503,7 @@ fn resolve_trusted_playwright_executable(
     trusted_uid: Option<u32>,
     exec_identity: &UnixExecIdentity,
 ) -> Option<PathBuf> {
+    let is_private_group = make_cached_private_group_checker();
     resolve_trusted_playwright_executable_with(
         root,
         version_dir_name,
@@ -3357,6 +3513,7 @@ fn resolve_trusted_playwright_executable(
         &fs_trust_lstat,
         &|p| std::fs::canonicalize(p).ok(),
         &fs_eaccess_x_ok,
+        &is_private_group,
     )
 }
 
@@ -3438,6 +3595,7 @@ fn find_playwright_chromium_executable_with_ops<
     FLstat,
     FCanon,
     FAccess,
+    FPrivate,
 >(
     xdg_cache_home: Option<&str>,
     target_home: Option<&str>,
@@ -3451,6 +3609,7 @@ fn find_playwright_chromium_executable_with_ops<
     lstat_fn: FLstat,
     canon_fn: FCanon,
     access_x_ok: FAccess,
+    is_private_group: FPrivate,
 ) -> Option<PathBuf>
 where
     FRootIsDir: Fn(&Path) -> bool,
@@ -3458,6 +3617,7 @@ where
     FLstat: Fn(&Path) -> Option<UnixPathTrustMeta>,
     FCanon: Fn(&Path) -> Option<PathBuf>,
     FAccess: Fn(&Path) -> bool,
+    FPrivate: Fn(u32, u32) -> bool,
 {
     #[derive(Clone)]
     struct PwCandidate {
@@ -3515,6 +3675,7 @@ where
             &lstat_fn,
             &canon_fn,
             &access_x_ok,
+            &is_private_group,
         ) {
             return Some(verified);
         }
@@ -3532,6 +3693,7 @@ fn find_playwright_chromium_executable_with(
     trusted_uid: Option<u32>,
     exec_identity: &UnixExecIdentity,
 ) -> Option<PathBuf> {
+    let is_private_group = make_cached_private_group_checker();
     find_playwright_chromium_executable_with_ops(
         xdg_cache_home,
         target_home,
@@ -3557,6 +3719,7 @@ fn find_playwright_chromium_executable_with(
         fs_trust_lstat,
         |p| std::fs::canonicalize(p).ok(),
         fs_eaccess_x_ok,
+        is_private_group,
     )
 }
 
@@ -9083,6 +9246,7 @@ mod tests {
                 }
             },
             &|_| false,
+            &|_, _| false,
         ));
 
         // 6. Root-daemon dropping privileges (`Dropped`) vs non-root retaining supplementary groups (`CurrentProcess`/`Explicit`):
@@ -9183,6 +9347,7 @@ mod tests {
             stat_sim(false, false),
             |p| Some(p.to_path_buf()),
             |_| false,
+            |_, _| false,
         );
         assert_eq!(
             picked_for_k,
@@ -9215,6 +9380,7 @@ mod tests {
             stat_sim(true, false),
             |p| Some(p.to_path_buf()),
             |_| false,
+            |_, _| false,
         );
         assert_eq!(
             picked_shared,
@@ -9269,8 +9435,116 @@ mod tests {
             stat_sim(false, true),
             |p| Some(p.to_path_buf()),
             |_| false,
+            |_, _| false,
         );
         assert_eq!(picked_group_pw, Some(group_chrome.to_path_buf()));
+
+        // 7. Ubuntu umask 0002 (0775) sole-member User Private Group acceptance vs shared-group / 0777 / root 0775 rejection.
+        let upg_stat_sim = |cache_uid: u32, cache_gid: u32, cache_mode: u32| {
+            move |p: &Path| -> Option<UnixPathTrustMeta> {
+                match p.to_string_lossy().as_ref() {
+                    "/" | "/home" => Some(dir_meta(0, 0, 0o755)),
+                    "/home/k" | "/home/k/.cache" => Some(dir_meta(1000, 1000, 0o700)),
+                    "/home/k/.cache/ms-playwright"
+                    | "/home/k/.cache/ms-playwright/chromium-1234"
+                    | "/home/k/.cache/ms-playwright/chromium-1234/chrome-linux64" => {
+                        Some(dir_meta(cache_uid, cache_gid, cache_mode))
+                    }
+                    "/home/k/.cache/ms-playwright/chromium-1234/chrome-linux64/chrome" => {
+                        Some(file_meta(cache_uid, cache_gid, 0o755))
+                    }
+                    _ => None,
+                }
+            }
+        };
+        let resolve_upg = |cache_uid: u32, cache_gid: u32, cache_mode: u32, trusted: Option<u32>, is_priv: bool| {
+            find_playwright_chromium_executable_with_ops(
+                None,
+                Some("/home/k"),
+                Some("/root"),
+                None,
+                None,
+                trusted,
+                &UnixExecIdentity::Dropped {
+                    uid: cache_uid,
+                    gid: cache_gid,
+                },
+                |r| r == user_pw,
+                |r| {
+                    if r == user_pw {
+                        vec!["chromium-1234".to_string()]
+                    } else {
+                        Vec::new()
+                    }
+                },
+                upg_stat_sim(cache_uid, cache_gid, cache_mode),
+                |p| Some(p.to_path_buf()),
+                |_| false,
+                move |u, g| is_priv && u == 1000 && g == 1000,
+            )
+        };
+        assert_eq!(
+            resolve_upg(1000, 1000, 0o775, Some(1000), true),
+            Some(PathBuf::from(
+                "/home/k/.cache/ms-playwright/chromium-1234/chrome-linux64/chrome"
+            )),
+            "0775 owned by sole-member private group must be accepted"
+        );
+        assert_eq!(
+            resolve_upg(1000, 1000, 0o775, Some(1000), false),
+            None,
+            "0775 on shared/unverified group must be rejected"
+        );
+        assert_eq!(
+            resolve_upg(1000, 1000, 0o777, Some(1000), true),
+            None,
+            "0777 world-writable dir must always be rejected"
+        );
+        assert_eq!(
+            resolve_upg(0, 0, 0o775, Some(0), true),
+            None,
+            "root 0775 must always be rejected"
+        );
+
+        let sample_passwd = "root:x:0:0:root:/root:/bin/bash\nk:x:1000:1000::/home/k:/bin/bash\n";
+        let passwd_with_second_user =
+            "root:x:0:0:root:/root:/bin/bash\nk:x:1000:1000::/home/k:/bin/bash\nother:x:1001:1000::/home/other:/bin/bash\n";
+        let lookup_k = |u: u32| (u == 1000).then(|| ("k".to_string(), 1000u32));
+        assert!(is_sole_member_private_group_with(
+            1000,
+            1000,
+            sample_passwd,
+            &lookup_k,
+            &|g| (g == 1000).then(Vec::new),
+        ));
+        assert!(is_sole_member_private_group_with(
+            1000,
+            1000,
+            sample_passwd,
+            &lookup_k,
+            &|g| (g == 1000).then(|| vec!["k".to_string()]),
+        ));
+        assert!(!is_sole_member_private_group_with(
+            1000,
+            1000,
+            sample_passwd,
+            &lookup_k,
+            &|g| (g == 1000).then(|| vec!["k".to_string(), "alice".to_string()]),
+        ));
+        assert!(!is_sole_member_private_group_with(
+            1000,
+            1000,
+            passwd_with_second_user,
+            &lookup_k,
+            &|g| (g == 1000).then(Vec::new),
+        ));
+        assert!(!is_sole_member_private_group_with(
+            0,
+            0,
+            sample_passwd,
+            &|u| (u == 0).then(|| ("root".to_string(), 0u32)),
+            &|g| (g == 0).then(Vec::new),
+        ));
 
         // System auto-browser helper also skips unreachable root-private binaries for `(1000, 1000)` while allowing `0:0`.
         let root_private_chrome = Path::new("/root/.cache/ms-playwright/chromium-9000/chrome-linux64/chrome");

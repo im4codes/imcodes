@@ -19,6 +19,7 @@ import {
   evaluateBrowserExpressionForTest,
   isFastWindowsCoordinatePointerActionForTest,
   isLinuxSnapBrowserWrapperForTest,
+  isSoleMemberPrivateGroupForTest,
   normalizeBrowserUserAgent,
   normalizeComputerUseErrorForTest,
   normalizeOpenComputerUseParsedResult,
@@ -845,6 +846,78 @@ describe('computer use runner open-computer-use CLI', () => {
         ...noSystem,
         env: { PLAYWRIGHT_BROWSERS_PATH: '0' },
       })).resolves.toBe(realpathSync(rev1243Legacy));
+    } finally {
+      rmSync(sandbox, { recursive: true, force: true });
+    }
+  });
+
+  it('accepts Ubuntu 0775 sole-member private-group Playwright caches while rejecting shared-group 0775, 0777, and root 0775', async () => {
+    const sandbox = mkdtempSync(join(tmpdir(), 'imcodes-pw-upg-'));
+    try {
+      const homeDir = join(sandbox, 'home-k');
+      const cacheRoot = join(homeDir, '.cache', 'ms-playwright');
+      const versionDir = join(cacheRoot, 'chromium-1234');
+      const archDir = join(versionDir, 'chrome-linux64');
+      const exePath = join(archDir, 'chrome');
+      mkdirSync(archDir, { recursive: true });
+      writeFileSync(exePath, '#!/bin/sh\nexit 0\n');
+
+      chmodSync(sandbox, 0o755);
+      chmodSync(homeDir, 0o700);
+      chmodSync(join(homeDir, '.cache'), 0o700);
+      chmodSync(cacheRoot, 0o775);
+      chmodSync(versionDir, 0o775);
+      chmodSync(archDir, 0o775);
+      chmodSync(exePath, 0o755);
+
+      const baseDeps = {
+        platform: 'linux' as const,
+        homeDir,
+        env: {},
+        pathExists: async () => false,
+        whichCommand: async () => null,
+      };
+
+      // Accepted when group is a sole-member private group
+      await expect(firstExistingBrowserForTest({}, {
+        ...baseDeps,
+        isPrivateGroup: () => true,
+      })).resolves.toBe(realpathSync(exePath));
+
+      // Rejected when group is shared / unverified
+      await expect(firstExistingBrowserForTest({}, {
+        ...baseDeps,
+        isPrivateGroup: () => false,
+      })).rejects.toThrow('browser_executable_not_found');
+
+      // Rejected when world-writable (0777) even if isPrivateGroup returns true
+      chmodSync(cacheRoot, 0o777);
+      try {
+        await expect(firstExistingBrowserForTest({}, {
+          ...baseDeps,
+          isPrivateGroup: () => true,
+        })).rejects.toThrow('browser_executable_not_found');
+      } finally {
+        chmodSync(cacheRoot, 0o775);
+      }
+
+      // Rejected when uid is 0 (root) even if isPrivateGroup returns true
+      if (process.getuid && process.getuid() !== 0) {
+        await expect(firstExistingBrowserForTest({}, {
+          ...baseDeps,
+          uid: 0,
+          isPrivateGroup: () => true,
+        })).rejects.toThrow('browser_executable_not_found');
+      }
+
+      // Unit coverage for passwd/group private-group parser rules
+      const passwdOk = 'root:x:0:0:root:/root:/bin/bash\nk:x:1000:1000::/home/k:/bin/bash\n';
+      const passwdSharedGid = `${passwdOk}alice:x:1001:1000::/home/alice:/bin/bash\n`;
+      await expect(isSoleMemberPrivateGroupForTest(1000, 1000, passwdOk, 'k:x:1000:\n')).resolves.toBe(true);
+      await expect(isSoleMemberPrivateGroupForTest(1000, 1000, passwdOk, 'k:x:1000:k\n')).resolves.toBe(true);
+      await expect(isSoleMemberPrivateGroupForTest(1000, 1000, passwdOk, 'k:x:1000:k,alice\n')).resolves.toBe(false);
+      await expect(isSoleMemberPrivateGroupForTest(1000, 1000, passwdSharedGid, 'k:x:1000:\n')).resolves.toBe(false);
+      await expect(isSoleMemberPrivateGroupForTest(0, 0, passwdOk, 'root:x:0:\n')).resolves.toBe(false);
     } finally {
       rmSync(sandbox, { recursive: true, force: true });
     }
