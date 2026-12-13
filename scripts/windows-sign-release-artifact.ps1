@@ -65,18 +65,90 @@ function Read-ManifestFile {
   return Get-Content -LiteralPath $OutPath -Raw
 }
 
+function Parse-ManifestXmlDocument {
+  param([Parameter(Mandatory = $true)][string]$ManifestXml)
+  $Doc = New-Object System.Xml.XmlDocument
+  $Doc.PreserveWhitespace = $true
+  $Doc.XmlResolver = $null
+  $Settings = New-Object System.Xml.XmlReaderSettings
+  $Settings.DtdProcessing = [System.Xml.DtdProcessing]::Prohibit
+  $Settings.XmlResolver = $null
+  $StringReader = New-Object System.IO.StringReader($ManifestXml)
+  try {
+    $XmlReader = [System.Xml.XmlReader]::Create($StringReader, $Settings)
+    try {
+      $Doc.Load($XmlReader)
+    } finally {
+      $XmlReader.Dispose()
+    }
+  } finally {
+    $StringReader.Dispose()
+  }
+  return $Doc
+}
+
+function Resolve-ManifestExecutionLevelNode {
+  param([Parameter(Mandatory = $true)][xml]$Document)
+  $Nodes = $Document.SelectNodes(
+    "/*[local-name()='assembly']/*[local-name()='trustInfo']/*[local-name()='security']/*[local-name()='requestedPrivileges']/*[local-name()='requestedExecutionLevel']"
+  )
+  if ($null -eq $Nodes -or $Nodes.Count -eq 0) {
+    throw 'The PE application manifest declares no requestedExecutionLevel.'
+  }
+  if ($Nodes.Count -ne 1) {
+    throw "The PE application manifest must declare exactly one requestedExecutionLevel, found $($Nodes.Count)."
+  }
+  $Node = $Nodes.Item(0)
+  $ValidAsmNamespaces = @(
+    '',
+    'urn:schemas-microsoft-com:asm.v1',
+    'urn:schemas-microsoft-com:asm.v2',
+    'urn:schemas-microsoft-com:asm.v3'
+  )
+  $Current = $Node
+  while ($null -ne $Current -and $Current.NodeType -eq [System.Xml.XmlNodeType]::Element) {
+    if ($ValidAsmNamespaces -notcontains $Current.NamespaceURI) {
+      throw "The PE application manifest element <$($Current.LocalName)> uses an unexpected namespace: $($Current.NamespaceURI)"
+    }
+    $Current = $Current.ParentNode
+  }
+  $LevelAttr = $Node.GetAttributeNode('level')
+  if ($null -eq $LevelAttr -or [string]::IsNullOrWhiteSpace($LevelAttr.Value)) {
+    throw 'The PE application manifest requestedExecutionLevel declares no level attribute.'
+  }
+  return [pscustomobject]@{
+    Node = $Node
+    LevelAttribute = $LevelAttr
+  }
+}
+
 function Assert-ManifestExecutionLevel {
   param(
     [Parameter(Mandatory = $true)][string]$ManifestXml,
     [Parameter(Mandatory = $true)][string]$ExpectedLevel
   )
-  $Sanitized = [regex]::Replace($ManifestXml, '<!--[\s\S]*?-->', '')
-  if ($Sanitized -notmatch '<requestedExecutionLevel\b') {
-    throw 'The PE application manifest declares no requestedExecutionLevel.'
+  $Doc = Parse-ManifestXmlDocument -ManifestXml $ManifestXml
+  $Resolved = Resolve-ManifestExecutionLevelNode -Document $Doc
+  if ($Resolved.LevelAttribute.Value -cne $ExpectedLevel) {
+    throw "The PE application manifest declares level=$($Resolved.LevelAttribute.Value), expected $ExpectedLevel."
   }
-  $ExpectedPattern = '<requestedExecutionLevel\b[^>]*\slevel=["'']' + [regex]::Escape($ExpectedLevel) + '["'']'
-  if ($Sanitized -notmatch $ExpectedPattern) {
-    throw "The PE application manifest does not declare level=$ExpectedLevel."
+}
+
+function Set-ManifestExecutionLevel {
+  param(
+    [Parameter(Mandatory = $true)][string]$ManifestXml,
+    [Parameter(Mandatory = $true)][string]$TargetLevel,
+    [Parameter(Mandatory = $true)][string]$OutPath
+  )
+  $Doc = Parse-ManifestXmlDocument -ManifestXml $ManifestXml
+  $Resolved = Resolve-ManifestExecutionLevelNode -Document $Doc
+  $Resolved.LevelAttribute.Value = $TargetLevel
+  $Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+  $Writer = New-Object System.IO.StreamWriter($OutPath, $false, $Utf8NoBom)
+  try {
+    $Doc.Save($Writer)
+  } finally {
+    $Writer.Dispose()
   }
 }
 
@@ -111,21 +183,10 @@ if ($Mode -eq 'Manifest') {
       exit 0
     }
 
-    if ([regex]::Replace($Xml, '<!--[\s\S]*?-->', '') -notmatch '<requestedExecutionLevel\b') {
-      throw 'The PE application manifest declares no requestedExecutionLevel to raise.'
-    }
-    # Replace only the level attribute; uiAccess and every other element of the
-    # inherited manifest (supportedOS compatibility ids in particular) must
+    # Replace only the level attribute on assembly/trustInfo/security/requestedPrivileges/requestedExecutionLevel;
+    # uiAccess and every other element of the inherited manifest (supportedOS compatibility ids in particular)
     # survive untouched.
-    $Updated = [regex]::Replace(
-      $Xml,
-      '(<requestedExecutionLevel\b[^>]*\slevel=["''])[^"'']*(["''])',
-      ('${1}' + $RequestedExecutionLevel + '${2}'))
-    $ExpectedPattern = '<requestedExecutionLevel\b[^>]*\slevel=["'']' + [regex]::Escape($RequestedExecutionLevel) + '["'']'
-    if ($Updated -eq $Xml -and ([regex]::Replace($Xml, '<!--[\s\S]*?-->', '') -notmatch $ExpectedPattern)) {
-      throw 'Rewriting the requestedExecutionLevel produced no change.'
-    }
-    Set-Content -LiteralPath $ManifestFile -Value $Updated -Encoding UTF8
+    Set-ManifestExecutionLevel -ManifestXml $Xml -TargetLevel $RequestedExecutionLevel -OutPath $ManifestFile
     & $ManifestTool -nologo -manifest $ManifestFile -outputresource:"$ResolvedArtifact;#1"
     if ($LASTEXITCODE -ne 0) { throw 'Writing the updated PE application manifest failed.' }
 

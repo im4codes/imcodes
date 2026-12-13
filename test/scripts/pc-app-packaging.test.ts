@@ -14,6 +14,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { parse as parseYaml } from 'yaml';
+import { findPowerShell, runPowerShell } from '../node/powershell-test-helper.js';
 // @ts-expect-error ESM hook module
 import {
   MACOS_RELEASE_SIGNING_SCRIPT,
@@ -413,6 +414,8 @@ describe('PC App V1 Phase D packaging, afterSign, and verification', () => {
     process.env.IMCODES_WINDOWS_SIGNING_CERT_THUMBPRINT = winThumbprint;
     process.env.IMCODES_WINDOWS_SIGNING_CERT_SHA256 = winSha256;
     let passedWinConfig: Record<string, unknown> | null = null;
+    const winBuildTimeline: string[] = [];
+    const winBuildExecCalls: Array<{ cmd: string; args: string[] }> = [];
     try {
       await runBuildPcApp(
         {
@@ -429,13 +432,23 @@ describe('PC App V1 Phase D packaging, afterSign, and verification', () => {
         },
         {
           platform: 'win32',
+          env: { ...process.env, SystemRoot: 'C:\\Windows' },
+          execFn: (cmd: string, args: string[]) => {
+            winBuildTimeline.push('manifest');
+            winBuildExecCalls.push({ cmd, args });
+            return Buffer.alloc(0);
+          },
           ensureBuiltNodeExeFn: () => winExe,
           buildWindowsSpeechHelperFn: () => ({ binPath: winSpeechExe, runtimeDlls: [] }),
           electronBuilderBuildFn: async ({ config }: { config: Record<string, unknown> }) => {
+            winBuildTimeline.push('electronBuilder');
             passedWinConfig = config;
             return [join(winOut, 'IM.codes-Setup-0.1.0-x64.exe')];
           },
-          verifyPackagedWindowsDirFn: () => ({ ok: true }),
+          verifyPackagedWindowsDirFn: () => {
+            winBuildTimeline.push('verify');
+            return { ok: true };
+          },
         },
       );
     } finally {
@@ -450,6 +463,13 @@ describe('PC App V1 Phase D packaging, afterSign, and verification', () => {
     }
     expect(passedWinConfig).not.toBeNull();
     expect('zip' in passedWinConfig!).toBe(false);
+    expect(winBuildTimeline).toEqual(['manifest', 'electronBuilder', 'verify']);
+    expect(winBuildExecCalls).toHaveLength(1);
+    expect(winBuildExecCalls[0]!.args).toContain('-Mode');
+    expect(winBuildExecCalls[0]!.args).toContain('Manifest');
+    expect(winBuildExecCalls[0]!.args).toContain('-RequestedExecutionLevel');
+    expect(winBuildExecCalls[0]!.args).toContain('asInvoker');
+    expect(winBuildExecCalls[0]!.args).toContain(join(winStage, 'imcodes.exe'));
     if (appBuilder) {
       await new appBuilder.Packager({ projectDir: pcAppDir, config: passedWinConfig! }, new appBuilder.CancellationToken()).validateConfig();
     }
@@ -558,6 +578,8 @@ describe('PC App V1 Phase D packaging, afterSign, and verification', () => {
       winSpeechBinPath: builtWinSpeech!.binPath,
       winSpeechRuntimeDlls: builtWinSpeech!.runtimeDlls,
       stageDir: join(work, 'stage-win'),
+      // Plain-text 'MZ-fake-exe' fixture must not invoke real mt.exe on native Windows hosts.
+      hostPlatform: 'darwin',
     });
     expect(existsSync(stagedWin.imcodesPath)).toBe(true);
     expect(existsSync(join(work, 'stage-win', 'imcodes-speech-win.exe'))).toBe(true);
@@ -742,13 +764,17 @@ describe('PC App V1 Phase D packaging, afterSign, and verification', () => {
       }),
     ).toThrow(/does not declare level=asInvoker/);
 
-    // Controlled-node builds retain requireAdministrator default while PS script supports -VerifyOnly
+    // Controlled-node builds retain requireAdministrator default while PS script enforces XML manifest parsing
     const psScript = readFileSync('scripts/windows-sign-release-artifact.ps1', 'utf8');
     expect(psScript).toContain("[switch]$VerifyOnly");
     expect(psScript).toContain("if ($VerifyOnly -and $Mode -ne 'Manifest')");
     expect(psScript).toContain("[ValidateSet('asInvoker', 'requireAdministrator', 'highestAvailable')]");
     expect(psScript).toContain("[string]$RequestedExecutionLevel = 'requireAdministrator'");
+    expect(psScript).toContain('function Parse-ManifestXmlDocument');
+    expect(psScript).toContain('function Resolve-ManifestExecutionLevelNode');
     expect(psScript).toContain('function Assert-ManifestExecutionLevel');
+    expect(psScript).toContain('function Set-ManifestExecutionLevel');
+    expect(psScript).toContain('[System.Xml.DtdProcessing]::Prohibit');
     const buildNodeExeScript = readFileSync('scripts/build-node-exe.mjs', 'utf8');
     expect(buildNodeExeScript).toContain("runWindowsReleaseSigning('Manifest', outPath)");
     expect(buildNodeExeScript).not.toContain("'-RequestedExecutionLevel', 'asInvoker'");
@@ -757,6 +783,112 @@ describe('PC App V1 Phase D packaging, afterSign, and verification', () => {
 
     rmSync(join(winDir, 'resources', 'imcodes.exe'));
     expect(() => verifyPackagedWindowsDir(winDir)).toThrow(/Bundled imcodes\.exe missing/);
+  });
+
+  const pwshBin = findPowerShell()
+    ?? (process.platform === 'win32'
+      ? (() => {
+          const candidate = join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+          return existsSync(candidate) ? candidate : null;
+        })()
+      : null);
+
+  it.skipIf(!pwshBin)('windows-sign-release-artifact.ps1 XML manifest helpers reject decoys/mismatches and accept/rewrite valid manifests', () => {
+    const psPath = resolve('scripts/windows-sign-release-artifact.ps1');
+    const psRaw = readFileSync(psPath, 'utf8');
+    const startIdx = psRaw.indexOf('function Parse-ManifestXmlDocument {');
+    const endIdx = psRaw.indexOf("if ($Mode -eq 'Manifest') {");
+    expect(startIdx).toBeGreaterThan(-1);
+    expect(endIdx).toBeGreaterThan(startIdx);
+    const fnDefs = psRaw.slice(startIdx, endIdx);
+
+    const work = makeTempDir();
+    const outManifest = join(work, 'updated.manifest');
+    const decoyAdminManifest = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <description><![CDATA[<requestedExecutionLevel level="asInvoker"/>]]></description>
+  <!-- <requestedExecutionLevel level="asInvoker"/> -->
+  <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
+    <security>
+      <requestedPrivileges>
+        <requestedExecutionLevel level="requireAdministrator" uiAccess="false"/>
+      </requestedPrivileges>
+    </security>
+  </trustInfo>
+  <compatibility xmlns="urn:schemas-microsoft-com:compatibility.v1">
+    <application><supportedOS Id="{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}"/></application>
+  </compatibility>
+</assembly>`;
+    const validWhitespaceManifest = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
+    <security>
+      <requestedPrivileges>
+        <requestedExecutionLevel level = "asInvoker" uiAccess="false" />
+      </requestedPrivileges>
+    </security>
+  </trustInfo>
+</assembly>`;
+    const wrongCaseManifest = validWhitespaceManifest.replace('"asInvoker"', '"asinvoker"');
+    const missingNodeManifest = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <description><![CDATA[<requestedExecutionLevel level="asInvoker"/>]]></description>
+</assembly>`;
+    const duplicateNodeManifest = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
+    <security>
+      <requestedPrivileges>
+        <requestedExecutionLevel level="asInvoker" uiAccess="false"/>
+        <requestedExecutionLevel level="requireAdministrator" uiAccess="false"/>
+      </requestedPrivileges>
+    </security>
+  </trustInfo>
+</assembly>`;
+
+    const b64 = (s: string) => Buffer.from(s, 'utf8').toString('base64');
+    const psScript = `
+$ErrorActionPreference = 'Stop'
+$parseErrors = $null
+$tokens = $null
+[void][System.Management.Automation.Language.Parser]::ParseFile('${psPath.replace(/'/g, "''")}', [ref]$tokens, [ref]$parseErrors)
+if ($parseErrors -and $parseErrors.Count -gt 0) {
+  throw ('PowerShell parse errors: ' + ($parseErrors | ForEach-Object { $_.Message } | Out-String))
+}
+${fnDefs}
+$decoyXml = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${b64(decoyAdminManifest)}'))
+$wsXml = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${b64(validWhitespaceManifest)}'))
+$caseXml = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${b64(wrongCaseManifest)}'))
+$missingXml = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${b64(missingNodeManifest)}'))
+$dupXml = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${b64(duplicateNodeManifest)}'))
+
+function Expect-Throws([scriptblock]$Action, [string]$Label) {
+  $threw = $false
+  try { & $Action } catch { $threw = $true }
+  if (-not $threw) { throw "Expected failure for: $Label" }
+}
+
+Expect-Throws { Assert-ManifestExecutionLevel -ManifestXml $decoyXml -ExpectedLevel 'asInvoker' } 'decoy asInvoker with actual requireAdministrator'
+Expect-Throws { Assert-ManifestExecutionLevel -ManifestXml $caseXml -ExpectedLevel 'asInvoker' } 'wrong casing asinvoker'
+Expect-Throws { Assert-ManifestExecutionLevel -ManifestXml $missingXml -ExpectedLevel 'asInvoker' } 'missing requestedExecutionLevel node'
+Expect-Throws { Assert-ManifestExecutionLevel -ManifestXml $dupXml -ExpectedLevel 'asInvoker' } 'duplicate requestedExecutionLevel node'
+
+Assert-ManifestExecutionLevel -ManifestXml $wsXml -ExpectedLevel 'asInvoker'
+Assert-ManifestExecutionLevel -ManifestXml $decoyXml -ExpectedLevel 'requireAdministrator'
+
+$outPath = '${outManifest.replace(/'/g, "''")}'
+Set-ManifestExecutionLevel -ManifestXml $decoyXml -TargetLevel 'asInvoker' -OutPath $outPath
+$rewritten = Get-Content -LiteralPath $outPath -Raw
+Assert-ManifestExecutionLevel -ManifestXml $rewritten -ExpectedLevel 'asInvoker'
+$rewrittenDoc = Parse-ManifestXmlDocument -ManifestXml $rewritten
+$node = (Resolve-ManifestExecutionLevelNode -Document $rewrittenDoc).Node
+if ($node.GetAttribute('uiAccess') -cne 'false') { throw 'uiAccess lost' }
+if ($rewritten -notmatch '8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a') { throw 'supportedOS lost' }
+Write-Output 'PS_MANIFEST_OK'
+`;
+    const run = runPowerShell(pwshBin!, psScript);
+    expect(run.status, `stderr: ${run.stderr}`).toBe(0);
+    expect(run.stdout).toContain('PS_MANIFEST_OK');
   });
 
   it('wires build-pc-app.yml shell-only triggers, R2 publish --delete, explicit job timeouts, and CLI parsing', () => {

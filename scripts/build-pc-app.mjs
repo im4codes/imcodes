@@ -1209,6 +1209,9 @@ export async function runBuildPcApp(opts, deps = {}) {
       installerExePath: opts.installerExe || undefined,
       expectedSignerSha256: process.env.IMCODES_WINDOWS_SIGNING_CERT_SHA256?.trim() ?? '',
       requireWinAsr: Boolean(opts.requireWinAsr),
+      platform: hostPlatform,
+      ...(deps.execFn ? { execFn: deps.execFn } : {}),
+      ...(deps.env ? { env: deps.env } : {}),
     });
   }
 
@@ -1250,7 +1253,7 @@ export async function runBuildPcApp(opts, deps = {}) {
     winSpeechRuntimeDlls: winSpeech?.runtimeDlls,
     requireWinAsr: opts.platform === 'win32' ? Boolean(opts.requireWinAsr) : false,
     stageDir: opts.stageDir,
-    ...(deps.hostPlatform ? { hostPlatform: deps.hostPlatform } : {}),
+    hostPlatform: deps.hostPlatform ?? hostPlatform,
     ...(deps.execFn ? { execFn: deps.execFn } : {}),
     ...(deps.env ? { env: deps.env } : {}),
   });
@@ -1320,7 +1323,9 @@ export async function runBuildPcApp(opts, deps = {}) {
     installerExePath,
     expectedSignerSha256: childEnv.IMCODES_WINDOWS_SIGNING_CERT_SHA256?.trim() ?? '',
     requireWinAsr: Boolean(opts.requireWinAsr),
-    env: childEnv,
+    platform: hostPlatform,
+    ...(deps.execFn ? { execFn: deps.execFn } : {}),
+    env: deps.env ?? childEnv,
   });
   return {
     platform: 'win32',
