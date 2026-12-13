@@ -910,29 +910,35 @@ describe('computer use runner open-computer-use CLI', () => {
         })).rejects.toThrow('browser_executable_not_found');
       }
 
-      // Unit coverage for nsswitch + passwd/group private-group rules (strict uid == gid & fail-closed on hybrid NSS)
+      // Unit coverage for nsswitch (including initgroups) + static/runtime systemd userdb + passwd/group private-group rules
       const nssFiles = 'passwd: files\ngroup: files\n';
       const nssUbuntu = 'passwd: files systemd\ngroup: files systemd\n';
+      const nssUbuntuInitgroups = 'passwd: files systemd\ngroup: files systemd\ninitgroups: files [SUCCESS=merge] systemd\n';
       const nssHybridSss = 'passwd: files sss\ngroup: files systemd\n';
       const nssHybridLdap = 'passwd: files\ngroup: files ldap\n';
+      const nssHybridInitgroups = 'passwd: files systemd\ngroup: files systemd\ninitgroups: files sss\n';
       const nssCompat = 'passwd: compat\ngroup: compat\n';
       const passwdOk = 'root:x:0:0:root:/root:/bin/bash\nk:x:1000:1000::/home/k:/bin/bash\n';
       const passwdMismatchGid = 'root:x:0:0:root:/root:/bin/bash\nk:x:1000:1001::/home/k:/bin/bash\n';
       const passwdSharedGid = `${passwdOk}alice:x:1001:1000::/home/alice:/bin/bash\n`;
 
-      await expect(isSoleMemberPrivateGroupForTest(1000, 1000, passwdOk, 'k:x:1000:\n', nssFiles, [])).resolves.toBe(true);
-      await expect(isSoleMemberPrivateGroupForTest(1000, 1000, passwdOk, 'k:x:1000:k\n', nssUbuntu, ['io.systemd.DynamicUser'])).resolves.toBe(true);
-      // Hybrid NSS / systemd-homed active MUST fail closed
-      await expect(isSoleMemberPrivateGroupForTest(1000, 1000, passwdOk, 'k:x:1000:\n', nssHybridSss, ['io.systemd.DynamicUser'])).resolves.toBe(false);
-      await expect(isSoleMemberPrivateGroupForTest(1000, 1000, passwdOk, 'k:x:1000:\n', nssHybridLdap, [])).resolves.toBe(false);
-      await expect(isSoleMemberPrivateGroupForTest(1000, 1000, passwdOk, 'k:x:1000:\n', nssCompat, [])).resolves.toBe(false);
-      await expect(isSoleMemberPrivateGroupForTest(1000, 1000, passwdOk, 'k:x:1000:\n', nssUbuntu, ['io.systemd.DynamicUser', 'io.systemd.Home'])).resolves.toBe(false);
+      await expect(isSoleMemberPrivateGroupForTest(1000, 1000, passwdOk, 'k:x:1000:\n', nssFiles, [], [])).resolves.toBe(true);
+      await expect(isSoleMemberPrivateGroupForTest(1000, 1000, passwdOk, 'k:x:1000:k\n', nssUbuntu, ['io.systemd.DynamicUser'], [])).resolves.toBe(true);
+      await expect(isSoleMemberPrivateGroupForTest(1000, 1000, passwdOk, 'k:x:1000:\n', nssUbuntuInitgroups, ['io.systemd.DynamicUser'], [])).resolves.toBe(true);
+      // Hybrid NSS / independent initgroups / systemd-homed active / static userdb records MUST fail closed
+      await expect(isSoleMemberPrivateGroupForTest(1000, 1000, passwdOk, 'k:x:1000:\n', nssHybridSss, ['io.systemd.DynamicUser'], [])).resolves.toBe(false);
+      await expect(isSoleMemberPrivateGroupForTest(1000, 1000, passwdOk, 'k:x:1000:\n', nssHybridLdap, [], [])).resolves.toBe(false);
+      await expect(isSoleMemberPrivateGroupForTest(1000, 1000, passwdOk, 'k:x:1000:\n', nssHybridInitgroups, ['io.systemd.DynamicUser'], [])).resolves.toBe(false);
+      await expect(isSoleMemberPrivateGroupForTest(1000, 1000, passwdOk, 'k:x:1000:\n', nssCompat, [], [])).resolves.toBe(false);
+      await expect(isSoleMemberPrivateGroupForTest(1000, 1000, passwdOk, 'k:x:1000:\n', nssUbuntu, ['io.systemd.DynamicUser', 'io.systemd.Home'], [])).resolves.toBe(false);
+      await expect(isSoleMemberPrivateGroupForTest(1000, 1000, passwdOk, 'k:x:1000:\n', nssUbuntu, ['io.systemd.DynamicUser'], ['1000-k.membership'])).resolves.toBe(false);
+      await expect(isSoleMemberPrivateGroupForTest(1000, 1000, passwdOk, 'k:x:1000:\n', nssUbuntu, ['io.systemd.DynamicUser'], null)).resolves.toBe(false);
       // uid != gid MUST fail closed
-      await expect(isSoleMemberPrivateGroupForTest(1000, 1001, passwdMismatchGid, 'k:x:1001:\n', nssFiles, [])).resolves.toBe(false);
+      await expect(isSoleMemberPrivateGroupForTest(1000, 1001, passwdMismatchGid, 'k:x:1001:\n', nssFiles, [], [])).resolves.toBe(false);
       // Shared group / extra passwd user / root MUST fail closed
-      await expect(isSoleMemberPrivateGroupForTest(1000, 1000, passwdOk, 'k:x:1000:k,alice\n', nssFiles, [])).resolves.toBe(false);
-      await expect(isSoleMemberPrivateGroupForTest(1000, 1000, passwdSharedGid, 'k:x:1000:\n', nssFiles, [])).resolves.toBe(false);
-      await expect(isSoleMemberPrivateGroupForTest(0, 0, passwdOk, 'root:x:0:\n', nssFiles, [])).resolves.toBe(false);
+      await expect(isSoleMemberPrivateGroupForTest(1000, 1000, passwdOk, 'k:x:1000:k,alice\n', nssFiles, [], [])).resolves.toBe(false);
+      await expect(isSoleMemberPrivateGroupForTest(1000, 1000, passwdSharedGid, 'k:x:1000:\n', nssFiles, [], [])).resolves.toBe(false);
+      await expect(isSoleMemberPrivateGroupForTest(0, 0, passwdOk, 'root:x:0:\n', nssFiles, [], [])).resolves.toBe(false);
 
       // Real Ubuntu UPG acceptance without injected isPrivateGroup mock
       if (process.getuid && process.getgid && process.getuid() > 0 && process.getuid() === process.getgid()) {

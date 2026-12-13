@@ -1572,9 +1572,18 @@ export async function isSoleMemberPrivateGroupForTest(
   groupText?: string,
   nsswitchText?: string,
   systemdUserdbEntries?: string[] | null,
+  systemdStaticUserdbEntries?: string[] | null,
 ): Promise<boolean> {
   if (typeof passwdText === 'string' && typeof groupText === 'string' && typeof nsswitchText === 'string') {
-    return isSoleMemberPrivateGroupFromText(uid, gid, nsswitchText, systemdUserdbEntries ?? null, passwdText, groupText);
+    return isSoleMemberPrivateGroupFromText(
+      uid,
+      gid,
+      nsswitchText,
+      systemdUserdbEntries ?? null,
+      systemdStaticUserdbEntries ?? null,
+      passwdText,
+      groupText,
+    );
   }
   return isSoleMemberPrivateGroupReal(uid, gid);
 }
@@ -1785,17 +1794,35 @@ function parseGroupEntries(text: string): GroupEntry[] | null {
   return entries;
 }
 
-function parseNsswitchSources(value: string): string[] {
-  return value.replace(/\[[^\]]*\]/gu, ' ').trim().split(/\s+/u).filter(Boolean);
+function parseNsswitchSources(value: string): string[] | null {
+  let cleaned = '';
+  let inBracket = false;
+  for (const ch of value) {
+    if (ch === '[') {
+      if (inBracket) return null;
+      inBracket = true;
+      cleaned += ' ';
+    } else if (ch === ']') {
+      if (!inBracket) return null;
+      inBracket = false;
+      cleaned += ' ';
+    } else if (!inBracket) {
+      cleaned += ch;
+    }
+  }
+  if (inBracket) return null;
+  return cleaned.trim().split(/\s+/u).filter(Boolean);
 }
 
 function nsswitchProvesLocalPasswdGroupAuthoritative(
   nsswitchText: string,
   uid: number,
   systemdUserdbEntries: string[] | null,
+  systemdStaticUserdbEntries: string[] | null,
 ): boolean {
   let passwdSources: string[] | null = null;
   let groupSources: string[] | null = null;
+  let initgroupsSources: string[] | null = null;
   for (const rawLine of nsswitchText.split(/\r?\n/u)) {
     const line = rawLine.replace(/#.*$/u, '').trim();
     if (!line) continue;
@@ -1806,16 +1833,23 @@ function nsswitchProvesLocalPasswdGroupAuthoritative(
     if (db === 'passwd') {
       if (passwdSources !== null) return false;
       passwdSources = parseNsswitchSources(rest);
+      if (passwdSources === null) return false;
     } else if (db === 'group') {
       if (groupSources !== null) return false;
       groupSources = parseNsswitchSources(rest);
+      if (groupSources === null) return false;
+    } else if (db === 'initgroups') {
+      if (initgroupsSources !== null) return false;
+      initgroupsSources = parseNsswitchSources(rest);
+      if (initgroupsSources === null) return false;
     }
   }
   if (!passwdSources || !groupSources) return false;
   if (passwdSources[0] !== 'files' || groupSources[0] !== 'files') return false;
+  if (initgroupsSources !== null && initgroupsSources[0] !== 'files') return false;
 
   let usesSystemd = false;
-  for (const src of [...passwdSources, ...groupSources]) {
+  for (const src of [...passwdSources, ...groupSources, ...(initgroupsSources ?? [])]) {
     if (src === 'files') continue;
     if (src === 'systemd') {
       usesSystemd = true;
@@ -1824,8 +1858,9 @@ function nsswitchProvesLocalPasswdGroupAuthoritative(
     return false;
   }
   if (usesSystemd) {
-    if (uid >= 61_184 || !systemdUserdbEntries) return false;
+    if (uid >= 61_184 || !systemdUserdbEntries || !systemdStaticUserdbEntries) return false;
     if (systemdUserdbEntries.some((name) => name !== 'io.systemd.DynamicUser')) return false;
+    if (systemdStaticUserdbEntries.length > 0) return false;
   }
   return true;
 }
@@ -1835,11 +1870,14 @@ function isSoleMemberPrivateGroupFromText(
   gid: number,
   nsswitchText: string,
   systemdUserdbEntries: string[] | null,
+  systemdStaticUserdbEntries: string[] | null,
   passwdText: string,
   groupText: string,
 ): boolean {
   if (!Number.isInteger(uid) || !Number.isInteger(gid) || uid <= 0 || uid !== gid) return false;
-  if (!nsswitchProvesLocalPasswdGroupAuthoritative(nsswitchText, uid, systemdUserdbEntries)) return false;
+  if (!nsswitchProvesLocalPasswdGroupAuthoritative(nsswitchText, uid, systemdUserdbEntries, systemdStaticUserdbEntries)) {
+    return false;
+  }
 
   const passwdEntries = parsePasswdEntries(passwdText);
   if (!passwdEntries) return false;
@@ -1857,13 +1895,26 @@ function isSoleMemberPrivateGroupFromText(
   return !group.members.some((member) => member !== owner.name);
 }
 
-async function readSystemdUserdbEntries(): Promise<string[] | null> {
-  try {
-    return await readdir('/run/systemd/userdb');
-  } catch (err) {
-    const code = (err as NodeJS.ErrnoException)?.code;
-    return code === 'ENOENT' ? [] : null;
+const SYSTEMD_STATIC_USERDB_DIRS = [
+  '/etc/userdb',
+  '/run/userdb',
+  '/run/host/userdb',
+  '/usr/lib/userdb',
+] as const;
+
+async function readUserdbDirEntries(dirs: readonly string[]): Promise<string[] | null> {
+  const entries: string[] = [];
+  for (const dir of dirs) {
+    try {
+      const names = await readdir(dir);
+      entries.push(...names);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code === 'ENOENT') continue;
+      return null;
+    }
   }
+  return entries;
 }
 
 async function isSoleMemberPrivateGroupReal(uid: number, gid: number): Promise<boolean> {
@@ -1872,12 +1923,14 @@ async function isSoleMemberPrivateGroupReal(uid: number, gid: number): Promise<b
   let passwdText: string;
   let groupText: string;
   let userdbEntries: string[] | null;
+  let staticUserdbEntries: string[] | null;
   try {
-    [nsswitchText, passwdText, groupText, userdbEntries] = await Promise.all([
+    [nsswitchText, passwdText, groupText, userdbEntries, staticUserdbEntries] = await Promise.all([
       readFile('/etc/nsswitch.conf', 'utf8'),
       readFile('/etc/passwd', 'utf8'),
       readFile('/etc/group', 'utf8'),
-      readSystemdUserdbEntries(),
+      readUserdbDirEntries(['/run/systemd/userdb']),
+      readUserdbDirEntries(SYSTEMD_STATIC_USERDB_DIRS),
     ]);
   } catch {
     return false;
@@ -1887,6 +1940,7 @@ async function isSoleMemberPrivateGroupReal(uid: number, gid: number): Promise<b
     gid,
     nsswitchText,
     userdbEntries,
+    staticUserdbEntries,
     passwdText,
     groupText,
   );

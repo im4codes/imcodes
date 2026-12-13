@@ -3240,21 +3240,30 @@ fn lookup_unix_group_members_by_gid(gid: u32) -> Option<Vec<String>> {
 }
 
 #[cfg(all(unix, any(target_os = "linux", test)))]
-fn parse_nsswitch_sources(line_value: &str) -> Vec<String> {
+fn parse_nsswitch_sources(line_value: &str) -> Option<Vec<String>> {
     let mut cleaned = String::with_capacity(line_value.len());
     let mut in_bracket = false;
     for ch in line_value.chars() {
         if ch == '[' {
+            if in_bracket {
+                return None;
+            }
             in_bracket = true;
             cleaned.push(' ');
         } else if ch == ']' {
+            if !in_bracket {
+                return None;
+            }
             in_bracket = false;
             cleaned.push(' ');
         } else if !in_bracket {
             cleaned.push(ch);
         }
     }
-    cleaned.split_whitespace().map(str::to_string).collect()
+    if in_bracket {
+        return None;
+    }
+    Some(cleaned.split_whitespace().map(str::to_string).collect())
 }
 
 #[cfg(all(unix, any(target_os = "linux", test)))]
@@ -3262,9 +3271,11 @@ fn nsswitch_proves_local_passwd_group_authoritative(
     nsswitch_text: &str,
     uid: u32,
     systemd_userdb_entries: Option<&[String]>,
+    systemd_static_userdb_entries: Option<&[String]>,
 ) -> bool {
     let mut passwd_sources: Option<Vec<String>> = None;
     let mut group_sources: Option<Vec<String>> = None;
+    let mut initgroups_sources: Option<Vec<String>> = None;
 
     for raw_line in nsswitch_text.lines() {
         let no_comment = raw_line.split('#').next().unwrap_or("").trim();
@@ -3275,16 +3286,35 @@ fn nsswitch_proves_local_passwd_group_authoritative(
             continue;
         };
         let db = db.trim();
-        if db == "passwd" {
-            if passwd_sources.is_some() {
-                return false;
+        match db {
+            "passwd" => {
+                if passwd_sources.is_some() {
+                    return false;
+                }
+                let Some(parsed) = parse_nsswitch_sources(rest) else {
+                    return false;
+                };
+                passwd_sources = Some(parsed);
             }
-            passwd_sources = Some(parse_nsswitch_sources(rest));
-        } else if db == "group" {
-            if group_sources.is_some() {
-                return false;
+            "group" => {
+                if group_sources.is_some() {
+                    return false;
+                }
+                let Some(parsed) = parse_nsswitch_sources(rest) else {
+                    return false;
+                };
+                group_sources = Some(parsed);
             }
-            group_sources = Some(parse_nsswitch_sources(rest));
+            "initgroups" => {
+                if initgroups_sources.is_some() {
+                    return false;
+                }
+                let Some(parsed) = parse_nsswitch_sources(rest) else {
+                    return false;
+                };
+                initgroups_sources = Some(parsed);
+            }
+            _ => {}
         }
     }
 
@@ -3296,9 +3326,18 @@ fn nsswitch_proves_local_passwd_group_authoritative(
     {
         return false;
     }
+    if let Some(ref ig) = initgroups_sources {
+        if ig.first().map(String::as_str) != Some("files") {
+            return false;
+        }
+    }
 
     let mut uses_systemd = false;
-    for src in pw.iter().chain(gr.iter()) {
+    for src in pw
+        .iter()
+        .chain(gr.iter())
+        .chain(initgroups_sources.iter().flatten())
+    {
         match src.as_str() {
             "files" => {}
             "systemd" => uses_systemd = true,
@@ -3307,8 +3346,8 @@ fn nsswitch_proves_local_passwd_group_authoritative(
     }
 
     if uses_systemd {
-        // Reject systemd dynamic-user range and any active external userdb service besides
-        // `io.systemd.DynamicUser` (for example `io.systemd.Home` / `systemd-homed`).
+        // Reject systemd dynamic-user range, any external userdb socket besides
+        // `io.systemd.DynamicUser`, and any static drop-in userdb records.
         if uid >= 61_184 {
             return false;
         }
@@ -3319,6 +3358,12 @@ fn nsswitch_proves_local_passwd_group_authoritative(
             .iter()
             .any(|name| name != "io.systemd.DynamicUser")
         {
+            return false;
+        }
+        let Some(static_entries) = systemd_static_userdb_entries else {
+            return false;
+        };
+        if !static_entries.is_empty() {
             return false;
         }
     }
@@ -3408,6 +3453,7 @@ fn is_sole_member_private_group_with<FUser, FGroup>(
     gid: u32,
     nsswitch_text: &str,
     systemd_userdb_entries: Option<&[String]>,
+    systemd_static_userdb_entries: Option<&[String]>,
     passwd_text: &str,
     group_text: &str,
     lookup_user: &FUser,
@@ -3420,7 +3466,12 @@ where
     if uid == 0 || uid != gid {
         return false;
     }
-    if !nsswitch_proves_local_passwd_group_authoritative(nsswitch_text, uid, systemd_userdb_entries) {
+    if !nsswitch_proves_local_passwd_group_authoritative(
+        nsswitch_text,
+        uid,
+        systemd_userdb_entries,
+        systemd_static_userdb_entries,
+    ) {
         return false;
     }
     let Some(owner_name) = parse_passwd_entry_for_upg(passwd_text, uid, gid) else {
@@ -3442,21 +3493,30 @@ where
 }
 
 #[cfg(all(unix, any(target_os = "linux", test)))]
-fn read_systemd_userdb_entries() -> Option<Vec<String>> {
-    let path = Path::new("/run/systemd/userdb");
-    match std::fs::read_dir(path) {
-        Ok(entries) => {
-            let mut names = Vec::new();
-            for entry in entries {
-                let entry = entry.ok()?;
-                names.push(entry.file_name().to_string_lossy().into_owned());
+fn read_userdb_dir_entries(dirs: &[&str]) -> Option<Vec<String>> {
+    let mut names = Vec::new();
+    for dir in dirs {
+        match std::fs::read_dir(Path::new(dir)) {
+            Ok(entries) => {
+                for entry in entries {
+                    let entry = entry.ok()?;
+                    names.push(entry.file_name().to_string_lossy().into_owned());
+                }
             }
-            Some(names)
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return None,
         }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Some(Vec::new()),
-        Err(_) => None,
     }
+    Some(names)
 }
+
+#[cfg(all(unix, any(target_os = "linux", test)))]
+const SYSTEMD_STATIC_USERDB_DIRS: &[&str] = &[
+    "/etc/userdb",
+    "/run/userdb",
+    "/run/host/userdb",
+    "/usr/lib/userdb",
+];
 
 #[cfg(all(unix, any(target_os = "linux", test)))]
 fn make_cached_private_group_checker() -> impl Fn(u32, u32) -> bool {
@@ -3472,12 +3532,14 @@ fn make_cached_private_group_checker() -> impl Fn(u32, u32) -> bool {
             std::fs::read_to_string("/etc/passwd"),
             std::fs::read_to_string("/etc/group"),
         ) {
-            let userdb_entries = read_systemd_userdb_entries();
+            let userdb_entries = read_userdb_dir_entries(&["/run/systemd/userdb"]);
+            let static_userdb_entries = read_userdb_dir_entries(SYSTEMD_STATIC_USERDB_DIRS);
             is_sole_member_private_group_with(
                 uid,
                 gid,
                 &nsswitch_text,
                 userdb_entries.as_deref(),
+                static_userdb_entries.as_deref(),
                 &passwd_text,
                 &group_text,
                 &|u| {
@@ -9678,8 +9740,12 @@ mod tests {
 
         let sample_nss_files = "passwd: files\ngroup: files\n";
         let sample_nss_ubuntu = "passwd: files systemd\ngroup: files systemd\n";
+        let sample_nss_ubuntu_initgroups =
+            "passwd: files systemd\ngroup: files systemd\ninitgroups: files [SUCCESS=merge] systemd\n";
         let sample_nss_hybrid_sss = "passwd: files sss\ngroup: files systemd\n";
         let sample_nss_hybrid_ldap = "passwd: files\ngroup: files ldap\n";
+        let sample_nss_hybrid_initgroups =
+            "passwd: files systemd\ngroup: files systemd\ninitgroups: files sss\n";
         let sample_nss_compat = "passwd: compat\ngroup: compat\n";
         let sample_passwd = "root:x:0:0:root:/root:/bin/bash\nk:x:1000:1000::/home/k:/bin/bash\n";
         let sample_passwd_mismatch_gid =
@@ -9690,6 +9756,8 @@ mod tests {
         let group_self = "root:x:0:\nk:x:1000:k\n";
         let group_shared = "root:x:0:\nk:x:1000:k,alice\n";
         let lookup_k = |u: u32| (u == 1000).then(|| ("k".to_string(), 1000u32));
+        let empty_static: Vec<String> = Vec::new();
+        let static_record = vec!["1000-k.membership".to_string()];
         let dynamic_only = vec!["io.systemd.DynamicUser".to_string()];
         let homed_active = vec![
             "io.systemd.DynamicUser".to_string(),
@@ -9701,6 +9769,7 @@ mod tests {
             1000,
             sample_nss_files,
             None,
+            None,
             sample_passwd,
             group_empty,
             &lookup_k,
@@ -9711,17 +9780,30 @@ mod tests {
             1000,
             sample_nss_ubuntu,
             Some(&dynamic_only),
+            Some(&empty_static),
             sample_passwd,
             group_self,
             &lookup_k,
             &|g| (g == 1000).then(|| vec!["k".to_string()]),
         ));
-        // Hybrid NSS sources (sss, ldap, compat, or systemd-homed active) MUST fail closed!
+        assert!(is_sole_member_private_group_with(
+            1000,
+            1000,
+            sample_nss_ubuntu_initgroups,
+            Some(&dynamic_only),
+            Some(&empty_static),
+            sample_passwd,
+            group_empty,
+            &lookup_k,
+            &|g| (g == 1000).then(Vec::new),
+        ));
+        // Hybrid NSS sources (sss, ldap, compat, initgroups sss, systemd-homed active, or static userdb records/unreadable) MUST fail closed!
         assert!(!is_sole_member_private_group_with(
             1000,
             1000,
             sample_nss_hybrid_sss,
             Some(&dynamic_only),
+            Some(&empty_static),
             sample_passwd,
             group_empty,
             &lookup_k,
@@ -9732,6 +9814,18 @@ mod tests {
             1000,
             sample_nss_hybrid_ldap,
             None,
+            None,
+            sample_passwd,
+            group_empty,
+            &lookup_k,
+            &|g| (g == 1000).then(Vec::new),
+        ));
+        assert!(!is_sole_member_private_group_with(
+            1000,
+            1000,
+            sample_nss_hybrid_initgroups,
+            Some(&dynamic_only),
+            Some(&empty_static),
             sample_passwd,
             group_empty,
             &lookup_k,
@@ -9741,6 +9835,7 @@ mod tests {
             1000,
             1000,
             sample_nss_compat,
+            None,
             None,
             sample_passwd,
             group_empty,
@@ -9752,6 +9847,29 @@ mod tests {
             1000,
             sample_nss_ubuntu,
             Some(&homed_active),
+            Some(&empty_static),
+            sample_passwd,
+            group_empty,
+            &lookup_k,
+            &|g| (g == 1000).then(Vec::new),
+        ));
+        assert!(!is_sole_member_private_group_with(
+            1000,
+            1000,
+            sample_nss_ubuntu,
+            Some(&dynamic_only),
+            Some(&static_record),
+            sample_passwd,
+            group_empty,
+            &lookup_k,
+            &|g| (g == 1000).then(Vec::new),
+        ));
+        assert!(!is_sole_member_private_group_with(
+            1000,
+            1000,
+            sample_nss_ubuntu,
+            Some(&dynamic_only),
+            None,
             sample_passwd,
             group_empty,
             &lookup_k,
@@ -9763,6 +9881,7 @@ mod tests {
             1001,
             sample_nss_files,
             None,
+            None,
             sample_passwd_mismatch_gid,
             "k:x:1001:\n",
             &|u| (u == 1000).then(|| ("k".to_string(), 1001u32)),
@@ -9772,6 +9891,7 @@ mod tests {
             1000,
             1000,
             sample_nss_files,
+            None,
             None,
             sample_passwd,
             group_shared,
@@ -9783,6 +9903,7 @@ mod tests {
             1000,
             sample_nss_files,
             None,
+            None,
             passwd_with_second_user,
             group_empty,
             &lookup_k,
@@ -9792,6 +9913,7 @@ mod tests {
             0,
             0,
             sample_nss_files,
+            None,
             None,
             sample_passwd,
             group_empty,
@@ -9811,9 +9933,14 @@ mod tests {
                     std::fs::read_to_string("/etc/passwd"),
                     std::fs::read_to_string("/etc/group"),
                 ) {
-                    let userdb = read_systemd_userdb_entries();
-                    if nsswitch_proves_local_passwd_group_authoritative(&nss, cur_uid, userdb.as_deref())
-                        && parse_passwd_entry_for_upg(&pw, cur_uid, cur_gid).is_some()
+                    let userdb = read_userdb_dir_entries(&["/run/systemd/userdb"]);
+                    let static_userdb = read_userdb_dir_entries(SYSTEMD_STATIC_USERDB_DIRS);
+                    if nsswitch_proves_local_passwd_group_authoritative(
+                        &nss,
+                        cur_uid,
+                        userdb.as_deref(),
+                        static_userdb.as_deref(),
+                    ) && parse_passwd_entry_for_upg(&pw, cur_uid, cur_gid).is_some()
                     {
                         let _ = gr;
                         assert!(checker(cur_uid, cur_gid));
