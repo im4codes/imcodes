@@ -1242,6 +1242,7 @@ describe('cc presets', () => {
         apiKey: 'sk-resp-secret',
         wireApi: 'responses',
         httpHeaders: { 'X-Resp-Header': 'resp-val' },
+        models: ['gpt-5.4'],
         reviewModel: 'gpt-5.4-mini',
         disableResponseStorage: true,
         requiresOpenaiAuth: true,
@@ -1484,6 +1485,96 @@ experimental_bearer_token = "sk-slash-1"
           accept: 'application/json',
         },
       });
+    });
+
+    it('forwards contextWindow, merged models, and validated codexToolMode in codexModelProvider', async () => {
+      const { savePresets, getPreset, getCodexPresetTransportConfig } = await import('../../src/daemon/cc-presets.js');
+      await savePresets([
+        {
+          name: 'sc117-qwen',
+          authType: 'openai',
+          wireApi: 'responses',
+          contextWindow: 458_000,
+          defaultModel: 'sc117-qwen4-27b',
+          availableModels: [{ id: 'sc117-qwen4-27b' }, { id: 'qwen3.8-27b' }],
+          codexToolMode: 'direct',
+          env: {
+            OPENAI_BASE_URL: 'https://sc117.example.com/v1',
+            OPENAI_API_KEY: 'sk-sc117',
+          },
+        },
+        {
+          name: 'invalid-tool-mode',
+          authType: 'openai',
+          wireApi: 'responses',
+          contextWindow: 300_000,
+          codexToolMode: 'bogus_mode' as any,
+          env: {
+            OPENAI_BASE_URL: 'https://invalid.example.com/v1',
+            OPENAI_API_KEY: 'sk-invalid',
+            OPENAI_MODEL: 'custom-model-1',
+          },
+        },
+      ]);
+
+      const valid = await getCodexPresetTransportConfig('sc117-qwen');
+      expect(valid.codexModelProvider).toMatchObject({
+        providerId: 'sc117-qwen',
+        contextWindow: 458_000,
+        models: ['sc117-qwen4-27b', 'qwen3.8-27b'],
+        codexToolMode: 'direct',
+      });
+
+      const invalidPreset = await getPreset('invalid-tool-mode');
+      expect(invalidPreset?.codexToolMode).toBeUndefined();
+      const invalidCfg = await getCodexPresetTransportConfig('invalid-tool-mode');
+      expect(invalidCfg.codexModelProvider?.codexToolMode).toBeUndefined();
+      expect(invalidCfg.codexModelProvider?.contextWindow).toBe(300_000);
+      expect(invalidCfg.codexModelProvider?.models).toEqual(['custom-model-1']);
+    });
+
+    it('writes distinct content-hashed model_catalog_json files for colliding providerIds', async () => {
+      const { readFileSync } = await import('node:fs');
+      const { ensureCodexPresetCatalogFileSync } = await import('../../src/daemon/codex-preset-catalog.js');
+      const { normalizeCodexProviderId } = await import('../../shared/cc-presets.js');
+
+      expect(normalizeCodexProviderId('a.b')).toBe(normalizeCodexProviderId('a_b'));
+
+      const pathA = ensureCodexPresetCatalogFileSync({
+        models: ['model-a'],
+        contextWindow: 458_000,
+        env: { IMCODES_HOME: join(state.home, '.imcodes') },
+      });
+      const pathB = ensureCodexPresetCatalogFileSync({
+        models: ['model-b'],
+        contextWindow: 200_000,
+        codexToolMode: 'direct',
+        env: { IMCODES_HOME: join(state.home, '.imcodes') },
+      });
+
+      expect(pathA).toBeTruthy();
+      expect(pathB).toBeTruthy();
+      expect(pathA).not.toBe(pathB);
+      expect(pathA).toContain(join(state.home, '.imcodes', 'codex-preset-catalogs'));
+
+      const docA = JSON.parse(readFileSync(pathA!, 'utf8'));
+      const docB = JSON.parse(readFileSync(pathB!, 'utf8'));
+      expect(docA.models[0]).toMatchObject({
+        slug: 'model-a',
+        context_window: 458_000,
+        effective_context_window_percent: 100,
+        auto_compact_token_limit: 412_200,
+        tool_mode: 'code_mode_only',
+        base_instructions: '',
+      });
+      expect(docB.models[0]).toMatchObject({
+        slug: 'model-b',
+        context_window: 200_000,
+        effective_context_window_percent: 100,
+        auto_compact_token_limit: 180_000,
+        tool_mode: 'direct',
+      });
+      expect(ensureCodexPresetCatalogFileSync({ models: [], contextWindow: 458_000 })).toBeUndefined();
     });
   });
 });

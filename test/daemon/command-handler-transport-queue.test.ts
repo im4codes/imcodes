@@ -323,6 +323,26 @@ vi.mock('../../src/daemon/cc-presets.js', async (importOriginal) => ({
   getPreset: getPresetMock,
   getPresetModelCatalog: getPresetModelCatalogMock,
   getHermesPresetTransportConfig: getHermesPresetTransportConfigMock,
+  getPresetTransportOverrides: async (presetName: string) => {
+    const p = await getPresetMock(presetName);
+    return p ? { ...(p.contextWindow ? { contextWindow: p.contextWindow } : {}) } : {};
+  },
+  getQwenPresetTransportConfig: async (presetName: string) => {
+    const p = await getPresetMock(presetName);
+    return p ? { env: {}, ...(p.contextWindow ? { contextWindow: p.contextWindow } : {}) } : { env: {} };
+  },
+  getDshPresetTransportConfig: async (presetName: string) => {
+    const p = await getPresetMock(presetName);
+    return p ? { env: {}, ...(p.contextWindow ? { contextWindow: p.contextWindow } : {}) } : { env: {} };
+  },
+  getPiPresetTransportConfig: async (presetName: string) => {
+    const p = await getPresetMock(presetName);
+    return p ? { env: {}, ...(p.contextWindow ? { contextWindow: p.contextWindow } : {}) } : { env: {} };
+  },
+  getKimiPresetTransportConfig: async (presetName: string) => {
+    const p = await getPresetMock(presetName);
+    return p ? { env: {}, ...(p.contextWindow ? { contextWindow: p.contextWindow } : {}) } : { env: {} };
+  },
   loadPresets: loadPresetsMock,
   loadPresetsWithVersion: async () => ({ presets: await loadPresetsMock(), version: 'test-presets-v1' }),
 }));
@@ -9914,6 +9934,58 @@ describe('handleWebCommand transport queue behavior', () => {
         expect.stringContaining('Authoritative runtime model: glm-5.'),
       );
       getProviderMock.mockReset();
+    });
+  });
+
+  describe('BYOK preset model-switch contextWindowSource and authority', () => {
+    it.each([
+      { agentType: 'qwen', model: 'qwen3.5-plus', models: ['qwen3.5-plus', 'qwen3-max'] },
+      { agentType: 'claude-code-sdk', model: 'claude-sonnet-4', models: ['claude-sonnet-4', 'claude-haiku-4-5'] },
+      { agentType: 'codex-sdk', model: 'gpt-5.4', models: ['gpt-5.4', 'gpt-5.3'] },
+      { agentType: 'deepseek-harness', model: 'glm-5', models: ['glm-5', 'MiniMax-M2.7'] },
+      { agentType: 'pi', model: 'claude-haiku-4-5', models: ['claude-haiku-4-5', 'qwen3.5-plus'] },
+      { agentType: 'kimi-sdk', model: 'kimi-k2.5', models: ['kimi-k2.5', 'kimi-k2'] },
+    ])('keeps presetContextWindow=458000 authoritative over built-in model inference and emits contextWindowSource=preset for $agentType', async ({ agentType, model, models }) => {
+      emitMock.mockClear();
+      upsertSessionMock.mockClear();
+      getPresetMock.mockResolvedValue({
+        name: 'custom-byok',
+        contextWindow: 458_000,
+        env: { ANTHROPIC_BASE_URL: 'https://byok.example/v1' },
+        availableModels: models.map((id) => ({ id })),
+      });
+      getSessionMock.mockReturnValue({
+        name: 'deck_transport_brain',
+        projectName: 'transport',
+        role: 'brain',
+        agentType,
+        runtimeType: 'transport',
+        state: 'idle',
+        ccPreset: 'custom-byok',
+        presetContextWindow: 458_000,
+        qwenAvailableModels: agentType === 'qwen' ? models : undefined,
+        codexAvailableModels: agentType === 'codex-sdk' ? models : undefined,
+      });
+      getTransportRuntimeMock.mockReturnValue({
+        setAgentId: vi.fn(),
+        setSystemPrompt: vi.fn(),
+        pendingCount: 0,
+        sending: false,
+        getStatus: () => 'idle',
+      });
+
+      const res = await switchSessionModelNow('deck_transport_brain', model, undefined, serverLink as any);
+      expect(res).toMatchObject({ ok: true, model });
+      expect(emitMock).toHaveBeenCalledWith(
+        'deck_transport_brain',
+        'usage.update',
+        {
+          model,
+          contextWindow: 458_000,
+          contextWindowSource: 'preset',
+        },
+        expect.anything(),
+      );
     });
   });
 

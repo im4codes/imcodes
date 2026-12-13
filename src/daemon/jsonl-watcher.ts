@@ -23,7 +23,9 @@ import { timelineEmitter } from './timeline-emitter.js';
 import { TIMELINE_SUPPRESS_PUSH_FIELD } from '../../shared/push-notifications.js';
 import logger from '../util/logger.js';
 import { resolveContextWindow } from '../util/model-context.js';
-import { getSessionContextWindow } from './cc-presets.js';
+import * as ccPresetsModule from './cc-presets.js';
+import * as sessionStoreModule from '../store/session-store.js';
+import { USAGE_CONTEXT_WINDOW_SOURCES } from '../../shared/usage-context-window.js';
 import { registerWatcherControl, unregisterWatcherControl, type WatcherControl } from './watcher-controls.js';
 import {
   createParseContext,
@@ -42,6 +44,34 @@ import { jsonlParsePool, isJsonlWorkerEnabled } from './jsonl-parse-pool.js';
  *  Exported for reuse and testing. */
 export function projectPathKey(absPath: string): string {
   return absPath.replace(/\/+$/, '').replace(/[/\\\\:]/g, '-');
+}
+
+function readOptionalExport<T>(mod: object, key: string): T | undefined {
+  return key in mod ? ((mod as Record<string, unknown>)[key] as T | undefined) : undefined;
+}
+
+function resolveWatcherPresetContextWindow(sessionName: string, ccSessionId?: string): number | undefined {
+  const getByCcSession = readOptionalExport<(id: string) => number | undefined>(ccPresetsModule, 'getSessionContextWindow');
+  const fromCcSession = ccSessionId ? getByCcSession?.(ccSessionId) : undefined;
+  if (typeof fromCcSession === 'number' && Number.isFinite(fromCcSession) && fromCcSession > 0) {
+    return fromCcSession;
+  }
+  const getSessionFn = readOptionalExport<(name: string) => { ccPreset?: string; presetContextWindow?: number } | null>(
+    sessionStoreModule,
+    'getSession',
+  );
+  const session = getSessionFn?.(sessionName);
+  if (!session?.ccPreset) return undefined;
+  const getCached = readOptionalExport<(name?: string | null) => number | undefined>(
+    ccPresetsModule,
+    'getCachedPresetContextWindow',
+  );
+  const fromPresetCache = getCached?.(session.ccPreset);
+  if (typeof fromPresetCache === 'number' && Number.isFinite(fromPresetCache) && fromPresetCache > 0) {
+    return fromPresetCache;
+  }
+  const persisted = session.presetContextWindow;
+  return typeof persisted === 'number' && Number.isFinite(persisted) && persisted > 0 ? persisted : undefined;
 }
 
 // Keep old name as alias for internal use
@@ -398,11 +428,21 @@ export async function emitRecentHistory(sessionName: string, filePath: string): 
         const usage = msg?.['usage'] as { input_tokens?: number; cache_creation_input_tokens?: number; cache_read_input_tokens?: number } | undefined;
         const model = msg?.['model'] as string | undefined;
         if (usage && typeof usage.input_tokens === 'number') {
-          const presetCtx = watchers.get(sessionName)?.ccSessionId ? getSessionContextWindow(watchers.get(sessionName)!.ccSessionId!) : undefined;
+          const presetCtx = resolveWatcherPresetContextWindow(sessionName, watchers.get(sessionName)?.ccSessionId);
+          const contextWindow = resolveContextWindow(
+            presetCtx,
+            model,
+            1_000_000,
+            { preferExplicit: presetCtx !== undefined },
+          );
+          const contextWindowSource = presetCtx !== undefined && contextWindow === presetCtx
+            ? USAGE_CONTEXT_WINDOW_SOURCES.PRESET
+            : undefined;
           lastUsagePayload = {
             inputTokens: usage.input_tokens + (usage.cache_creation_input_tokens ?? 0),
             cacheTokens: usage.cache_read_input_tokens ?? 0,
-            contextWindow: resolveContextWindow(presetCtx, model),
+            contextWindow,
+            ...(contextWindowSource ? { contextWindowSource } : {}),
             ...(model ? { model } : {}),
           };
         }
@@ -441,9 +481,7 @@ export async function emitRecentHistory(sessionName: string, filePath: string): 
     // isolated from the live watcher — no leakage into subsequent drains.
     const recentEntries = allEntries.slice(-HISTORY_LINES);
     const historyCtx = createParseContext();
-    const presetContextWindow = watchers.get(sessionName)?.ccSessionId
-      ? getSessionContextWindow(watchers.get(sessionName)!.ccSessionId!)
-      : undefined;
+    const presetContextWindow = resolveWatcherPresetContextWindow(sessionName, watchers.get(sessionName)?.ccSessionId);
     const { emits } = parseLinesInCtx(historyCtx, {
       sessionName,
       items: recentEntries.map((e) => ({ line: e.rawLine, lineByteOffset: e.lineBytePos })),
@@ -970,9 +1008,7 @@ async function drainNewLines(sessionName: string, state: WatcherState): Promise<
     }
     if (items.length === 0) return;
 
-    const presetContextWindow = state.ccSessionId
-      ? getSessionContextWindow(state.ccSessionId)
-      : undefined;
+    const presetContextWindow = resolveWatcherPresetContextWindow(sessionName, state.ccSessionId);
     const request = {
       sessionName,
       items,

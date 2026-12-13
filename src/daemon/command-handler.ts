@@ -652,6 +652,7 @@ import { REPO_MSG } from '../shared/repo-types.js';
 import { SUPERVISION_TASK_CONSOLE_MSG } from '../../shared/supervision-task-console.js';
 import type { TransportAttachment } from '../../shared/transport-attachments.js';
 import { resolveContextWindow } from '../util/model-context.js';
+import { USAGE_CONTEXT_WINDOW_SOURCES, type UsageContextWindowSource } from '../../shared/usage-context-window.js';
 import { QWEN_MODEL_IDS } from '../../shared/qwen-models.js';
 import { getQwenRuntimeConfig } from '../agent/qwen-runtime-config.js';
 import { getQwenDisplayMetadata } from '../agent/provider-display.js';
@@ -1641,12 +1642,17 @@ async function finalizeConversationReset(
   const contextWindow = resolveContextWindow(resetRecord.presetContextWindow, model, 1_000_000, {
     preferExplicit: resetRecord.presetContextWindow !== undefined,
   });
+  const resetContextWindowSource = resetRecord.presetContextWindow !== undefined
+    && contextWindow === resetRecord.presetContextWindow
+    ? USAGE_CONTEXT_WINDOW_SOURCES.PRESET
+    : undefined;
   timelineEmitter.emit(sessionName, 'usage.update', {
     inputTokens: 0,
     cacheTokens: 0,
     outputTokens: 0,
     ...(model ? { model } : {}),
     ...(contextWindow ? { contextWindow } : {}),
+    ...(resetContextWindowSource ? { contextWindowSource: resetContextWindowSource } : {}),
   }, { source: 'daemon', confidence: 'high' });
   timelineEmitter.emit(sessionName, 'assistant.text', {
     ...attachDaemonUserNotice(DAEMON_USER_NOTICE_CODE.CONVERSATION_STARTED, 'Started a fresh conversation'),
@@ -4184,6 +4190,27 @@ async function resolveValidatedModelList(record: SessionRecord): Promise<{ model
   }
 }
 
+function resolveModelSwitchContextWindow(
+  presetContextWindow: number | undefined,
+  model: string,
+): { contextWindow: number; contextWindowSource?: UsageContextWindowSource } {
+  const safePreset = typeof presetContextWindow === 'number'
+    && Number.isFinite(presetContextWindow)
+    && presetContextWindow > 0
+    ? presetContextWindow
+    : undefined;
+  const contextWindow = resolveContextWindow(
+    safePreset,
+    model,
+    1_000_000,
+    { preferExplicit: safePreset !== undefined },
+  );
+  const contextWindowSource = safePreset !== undefined && contextWindow === safePreset
+    ? USAGE_CONTEXT_WINDOW_SOURCES.PRESET
+    : undefined;
+  return { contextWindow, ...(contextWindowSource ? { contextWindowSource } : {}) };
+}
+
 /**
  * Switch a live transport session's model. The single implementation behind
  * both `/model X` from the browser and the `session_model_set` MCP tool.
@@ -4216,6 +4243,7 @@ async function applyTransportModelSwitch(
   };
   let nextRecord: SessionRecord;
   let contextWindow: number | undefined;
+  let contextWindowSource: UsageContextWindowSource | undefined;
   let deferred = false;
   let applied: typeof SESSION_MODEL_APPLIED[keyof typeof SESSION_MODEL_APPLIED] = SESSION_MODEL_APPLIED.LIVE;
 
@@ -4244,6 +4272,15 @@ async function applyTransportModelSwitch(
         authHint ? authHint.trim().replace(/^\(|\)$/g, '') : undefined,
       );
     }
+    let presetContextWindow = record.presetContextWindow;
+    if (record.ccPreset) {
+      const { getQwenPresetTransportConfig } = await import('./cc-presets.js');
+      const presetConfig = await getQwenPresetTransportConfig(record.ccPreset, requestedModel);
+      presetContextWindow = presetConfig.contextWindow ?? presetContextWindow;
+      if (presetConfig.systemPrompt) {
+        transportRuntime?.setSystemPrompt?.(presetConfig.systemPrompt);
+      }
+    }
     transportRuntime?.setAgentId(requestedModel);
     // Merge runtime models INTO the session's list (union) so preset models
     // survive future switches. Never overwrite with only runtime models.
@@ -4257,6 +4294,7 @@ async function applyTransportModelSwitch(
       ...(qwenAuthType ? { qwenAuthType } : {}),
       ...(runtimeConfig?.authLimit ? { qwenAuthLimit: runtimeConfig.authLimit } : {}),
       ...(mergedAvailableModels.length ? { qwenAvailableModels: mergedAvailableModels } : {}),
+      ...(presetContextWindow ? { presetContextWindow } : {}),
       ...getQwenDisplayMetadata({
         model: requestedModel,
         authType: qwenAuthType,
@@ -4265,7 +4303,7 @@ async function applyTransportModelSwitch(
       }),
       updatedAt: Date.now(),
     };
-    contextWindow = resolveContextWindow(undefined, requestedModel);
+    ({ contextWindow, contextWindowSource } = resolveModelSwitchContextWindow(presetContextWindow, requestedModel));
   } else if (isClaudeCodeSdkAgentType(agentType)) {
     let presetContextWindow = record.presetContextWindow;
     let selectedModel: string | undefined;
@@ -4276,7 +4314,7 @@ async function applyTransportModelSwitch(
       if (selectedModel) {
         const presetOverrides = await getPresetTransportOverrides(record.ccPreset, selectedModel);
         presetContextWindow = presetOverrides.contextWindow ?? presetContextWindow;
-        transportRuntime?.setSystemPrompt(presetOverrides.systemPrompt ?? '');
+        transportRuntime?.setSystemPrompt?.(presetOverrides.systemPrompt ?? '');
       }
     } else {
       const { resolveClaudeExecutionModelForSwitch } = await import('../../shared/supervision-execution-pool.js');
@@ -4298,10 +4336,11 @@ async function applyTransportModelSwitch(
       activeModel: selectedModel,
       modelDisplay: selectedModel,
       ...(sdkDisplay.planLabel ? { planLabel: sdkDisplay.planLabel } : {}),
+      ...(presetContextWindow ? { presetContextWindow } : {}),
       updatedAt: Date.now(),
     };
     requestedModel = selectedModel;
-    contextWindow = resolveContextWindow(presetContextWindow, selectedModel);
+    ({ contextWindow, contextWindowSource } = resolveModelSwitchContextWindow(presetContextWindow, selectedModel));
   } else if (agentType === 'codex-sdk') {
     let presetContextWindow = record.presetContextWindow;
     const sdkRuntime = await getCodexRuntimeConfig(true).catch(() => ({}) as import('../agent/codex-runtime-config.js').CodexRuntimeConfig);
@@ -4321,7 +4360,7 @@ async function applyTransportModelSwitch(
       const presetOverrides = await getPresetTransportOverrides(record.ccPreset, requestedModel);
       presetContextWindow = presetOverrides.contextWindow ?? presetContextWindow;
       if (presetOverrides.systemPrompt) {
-        transportRuntime?.setSystemPrompt(presetOverrides.systemPrompt);
+        transportRuntime?.setSystemPrompt?.(presetOverrides.systemPrompt);
       }
     }
     nextRecord = {
@@ -4334,7 +4373,7 @@ async function applyTransportModelSwitch(
       ...(presetContextWindow ? { presetContextWindow } : {}),
       updatedAt: Date.now(),
     };
-    contextWindow = resolveContextWindow(presetContextWindow, requestedModel);
+    ({ contextWindow, contextWindowSource } = resolveModelSwitchContextWindow(presetContextWindow, requestedModel));
   } else if (agentType === 'qoder-sdk') {
     return refuse(
       SESSION_MODEL_CONTROL_ERROR.PROOF_GATED,
@@ -4430,7 +4469,7 @@ async function applyTransportModelSwitch(
           })
         : fallbackPresetSystemPrompt;
       if (nextSystemPrompt) {
-        transportRuntime?.setSystemPrompt(nextSystemPrompt);
+        transportRuntime?.setSystemPrompt?.(nextSystemPrompt);
       }
       nextRecord = {
         ...latestRecord,
@@ -4444,7 +4483,7 @@ async function applyTransportModelSwitch(
       if (!nextTransportConfig && 'transportConfig' in nextRecord) {
         delete nextRecord.transportConfig;
       }
-      contextWindow = resolveContextWindow(presetContextWindow, requestedModel);
+      ({ contextWindow, contextWindowSource } = resolveModelSwitchContextWindow(presetContextWindow, requestedModel));
     } else {
       nextRecord = {
         ...latestRecord,
@@ -4469,6 +4508,24 @@ async function applyTransportModelSwitch(
         );
       }
     }
+    if (record.ccPreset) {
+      if (agentType === 'deepseek-harness') {
+        const { getDshPresetTransportConfig } = await import('./cc-presets.js');
+        const presetConfig = await getDshPresetTransportConfig(record.ccPreset, requestedModel);
+        presetContextWindow = presetConfig.contextWindow ?? presetContextWindow;
+        if (presetConfig.systemPrompt) transportRuntime?.setSystemPrompt?.(presetConfig.systemPrompt);
+      } else if (agentType === 'pi') {
+        const { getPiPresetTransportConfig } = await import('./cc-presets.js');
+        const presetConfig = await getPiPresetTransportConfig(record.ccPreset, requestedModel);
+        presetContextWindow = presetConfig.contextWindow ?? presetContextWindow;
+        if (presetConfig.systemPrompt) transportRuntime?.setSystemPrompt?.(presetConfig.systemPrompt);
+      } else if (agentType === 'kimi-sdk') {
+        const { getKimiPresetTransportConfig } = await import('./cc-presets.js');
+        const presetConfig = await getKimiPresetTransportConfig(record.ccPreset, requestedModel);
+        presetContextWindow = presetConfig.contextWindow ?? presetContextWindow;
+        if (presetConfig.systemPrompt) transportRuntime?.setSystemPrompt?.(presetConfig.systemPrompt);
+      }
+    }
     transportRuntime?.setAgentId(requestedModel);
     nextRecord = {
       ...record,
@@ -4478,10 +4535,10 @@ async function applyTransportModelSwitch(
       ...(presetContextWindow ? { presetContextWindow } : {}),
       updatedAt: Date.now(),
     };
-    contextWindow = resolveContextWindow(
-      agentType === 'kimi-sdk' ? presetContextWindow : undefined,
+    ({ contextWindow, contextWindowSource } = resolveModelSwitchContextWindow(
+      record.ccPreset ? presetContextWindow : undefined,
       requestedModel,
-    );
+    ));
   } else {
     return {
       ok: false,
@@ -4497,7 +4554,13 @@ async function applyTransportModelSwitch(
     await syncSessionMetadataAfterChange(sessionName, serverLink);
   }
   if (requiresConfirmedOwner && !currentOwner()) return modelOwnerChanged(sessionName);
-  if (!deferred) timelineEmitter.emit(sessionName, 'usage.update', { model: requestedModel, contextWindow }, { source: 'daemon', confidence: 'high' });
+  if (!deferred) {
+    timelineEmitter.emit(sessionName, 'usage.update', {
+      model: requestedModel,
+      contextWindow,
+      ...(contextWindowSource ? { contextWindowSource } : {}),
+    }, { source: 'daemon', confidence: 'high' });
+  }
   const pendingNoticeText = agentType === AGY_SDK_PROVIDER_ID
     ? `Antigravity cannot change model inside a running turn; saved ${requestedModel} and it will apply automatically when the current turn ends.`
     : `Saved ${requestedModel}; it will apply and confirm when the session starts.`;

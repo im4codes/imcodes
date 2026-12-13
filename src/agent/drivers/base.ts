@@ -15,6 +15,12 @@ export interface LaunchOptions {
   codexSessionId?: string;
   /** Codex model override — passed as `-m MODEL` flag on launch. */
   codexModel?: string;
+  /** Codex BYOK preset context window (for `-c model_context_window=...`). */
+  codexContextWindow?: number;
+  /** Codex BYOK auto-compact threshold (for `-c model_auto_compact_token_limit=...`). */
+  codexAutoCompactTokenLimit?: number;
+  /** Path to content-hashed Codex `model_catalog_json` (for `-c model_catalog_json=...`). */
+  codexCatalogPath?: string;
   /** Requested model override for Claude CLI `--model <MODEL>`. */
   requestedModel?: string;
   /** OpenCode session ID for `opencode -s <ID>`. */

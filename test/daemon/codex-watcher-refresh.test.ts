@@ -192,4 +192,58 @@ describe('codex watcher refresh()', () => {
     expect(readProcessSharedMachineActivityEpoch('codex-refresh')).toBe(freshEpoch);
     expect(readActiveTreeAuthorityForSession('codex-refresh')?.authority).toBe('trg_cw_null_guarded_333333333333');
   });
+
+  it('uses session presetContextWindow with preset source when Codex token_count omits model_context_window, and keeps provider precedence when reported', async () => {
+    const store = await import('../../src/store/session-store.js');
+    vi.mocked((store as any).upsertSession)({
+      name: 'codex-preset-fallback',
+      ccPreset: 'sc117-qwen',
+      presetContextWindow: 458_000,
+    });
+    vi.mocked(timelineEmitter.emit).mockClear();
+
+    parseLine('codex-preset-fallback', JSON.stringify({
+      type: 'event_msg',
+      payload: {
+        type: 'token_count',
+        info: {
+          last_token_usage: { input_tokens: 1200, cached_input_tokens: 200, output_tokens: 50 },
+        },
+      },
+    }), 'gpt-5.4');
+
+    expect(vi.mocked(timelineEmitter.emit)).toHaveBeenCalledWith(
+      'codex-preset-fallback',
+      'usage.update',
+      expect.objectContaining({
+        contextWindow: 458_000,
+        contextWindowSource: 'preset',
+        model: 'gpt-5.4',
+      }),
+      expect.any(Object),
+    );
+
+    vi.mocked(timelineEmitter.emit).mockClear();
+    parseLine('codex-preset-fallback', JSON.stringify({
+      type: 'event_msg',
+      payload: {
+        type: 'token_count',
+        info: {
+          model_context_window: 512_000,
+          last_token_usage: { input_tokens: 1500, cached_input_tokens: 200, output_tokens: 60 },
+        },
+      },
+    }), 'gpt-5.4');
+
+    expect(vi.mocked(timelineEmitter.emit)).toHaveBeenCalledWith(
+      'codex-preset-fallback',
+      'usage.update',
+      expect.objectContaining({
+        contextWindow: 512_000,
+        contextWindowSource: 'provider',
+        model: 'gpt-5.4',
+      }),
+      expect.any(Object),
+    );
+  });
 });

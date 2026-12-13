@@ -122,6 +122,11 @@ import { resolveLaunchContextBootstrap } from './launch-context-bootstrap.js';
 import { readBoundedTimeoutMs } from './transport-context-budget.js';
 import { withTimeoutOutcome } from '../util/timeout-outcome.js';
 import { resolveContextWindow } from '../util/model-context.js';
+import { USAGE_CONTEXT_WINDOW_SOURCES } from '../../shared/usage-context-window.js';
+import {
+  ensureCodexPresetCatalogFileSync,
+  resolveCodexAutoCompactTokenLimit,
+} from '../daemon/codex-preset-catalog.js';
 import { QWEN_AUTH_TYPES } from '../../shared/qwen-auth.js';
 import { TIMELINE_SUPPRESS_PUSH_FIELD } from '../../shared/push-notifications.js';
 import { IMCODES_SESSION_ENV, IMCODES_SESSION_LABEL_ENV } from '../../shared/imcodes-send.js';
@@ -1219,6 +1224,15 @@ export async function respawnSession(record: SessionRecord): Promise<boolean> {
     ...(effectiveRecord.agentType === 'codex' && launchPresetState.resolvedModel
       ? { codexModel: launchPresetState.resolvedModel }
       : {}),
+    ...(effectiveRecord.agentType === 'codex' && launchPresetState.codexContextWindow
+      ? {
+          codexContextWindow: launchPresetState.codexContextWindow,
+          ...(launchPresetState.codexAutoCompactTokenLimit ? { codexAutoCompactTokenLimit: launchPresetState.codexAutoCompactTokenLimit } : {}),
+        }
+      : {}),
+    ...(effectiveRecord.agentType === 'codex' && launchPresetState.codexCatalogPath
+      ? { codexCatalogPath: launchPresetState.codexCatalogPath }
+      : {}),
     ...(effectiveRecord.agentType === 'claude-code' && launchPresetState.resolvedModel
       ? { requestedModel: launchPresetState.resolvedModel }
       : {}),
@@ -1274,6 +1288,11 @@ export async function respawnSession(record: SessionRecord): Promise<boolean> {
       ...(isShellLike ? { terminalBackend: 'rust-pty' as const } : {}),
       updatedAt: now,
     };
+    if (launchPresetState.contextWindow !== undefined) {
+      updated.presetContextWindow = launchPresetState.contextWindow;
+    } else if ('presetContextWindow' in updated) {
+      delete updated.presetContextWindow;
+    }
     upsertSession(updated);
     void import('../daemon/command-handler.js')
       .then((ch) => (typeof ch.rebindActiveTerminalSubscription === 'function' ? ch.rebindActiveTerminalSubscription(record.name) : undefined))
@@ -1342,6 +1361,11 @@ export async function respawnSession(record: SessionRecord): Promise<boolean> {
       },
       updatedAt: now,
     };
+    if (launchPresetState.contextWindow !== undefined) {
+      updated.presetContextWindow = launchPresetState.contextWindow;
+    } else if ('presetContextWindow' in updated) {
+      delete updated.presetContextWindow;
+    }
     upsertSession(updated);
     const persistedRecord = getSession(record.name);
     if (persistedRecord) await registerTmuxSessionResource(persistedRecord);
@@ -1495,6 +1519,9 @@ export interface PreparedProcessPresetLaunch {
   resolvedModel?: string;
   contextWindow?: number;
   availableCodexModels?: string[];
+  codexContextWindow?: number;
+  codexAutoCompactTokenLimit?: number;
+  codexCatalogPath?: string;
   preparedWinTargets?: import('./win-launch.js').ResolvedWinTargetPlan;
 }
 
@@ -1521,6 +1548,9 @@ async function resolveProcessPresetLaunchState(opts: {
   resolvedModel?: string;
   contextWindow?: number;
   availableCodexModels?: string[];
+  codexContextWindow?: number;
+  codexAutoCompactTokenLimit?: number;
+  codexCatalogPath?: string;
 }> {
   const ccPresets = await import('../daemon/cc-presets.js');
   const shouldSyncContextWindow = opts.syncContextWindow !== false;
@@ -1529,7 +1559,7 @@ async function resolveProcessPresetLaunchState(opts: {
   }
   const explicitModel = opts.requestedModel?.trim() || undefined;
   if (opts.ccPreset && (opts.agentType === 'claude-code' || opts.agentType === 'codex')) {
-    const { isCodexCompatibleCcPreset } = await import('../../shared/cc-presets.js');
+    const { isCodexCompatibleCcPreset, mergeCcPresetModelIds } = await import('../../shared/cc-presets.js');
     const preset = await ccPresets.getPreset(opts.ccPreset);
     if (opts.agentType === 'codex' && preset && !isCodexCompatibleCcPreset(preset)) {
       throw new ccPresets.CodexUnsupportedPresetProtocolError(preset.name);
@@ -1545,6 +1575,25 @@ async function resolveProcessPresetLaunchState(opts: {
     const availableCodexModels = (opts.agentType === 'codex' && preset && typeof ccPresets.getPresetAvailableModelIds === 'function')
       ? ccPresets.getPresetAvailableModelIds(preset)
       : undefined;
+    const codexCatalogModels = opts.agentType === 'codex'
+      ? mergeCcPresetModelIds(resolvedModel, availableCodexModels)
+      : [];
+    const codexContextWindow = opts.agentType === 'codex' && preset?.contextWindow
+      ? preset.contextWindow
+      : undefined;
+    const codexAutoCompactTokenLimit = codexContextWindow !== undefined
+      ? resolveCodexAutoCompactTokenLimit(codexContextWindow)
+      : undefined;
+    const codexCatalogPath = opts.agentType === 'codex'
+      && codexCatalogModels.length > 0
+      && (codexContextWindow !== undefined || preset?.codexToolMode !== undefined || codexCatalogModels.length > 0)
+      ? ensureCodexPresetCatalogFileSync({
+          models: codexCatalogModels,
+          ...(codexContextWindow !== undefined ? { contextWindow: codexContextWindow } : {}),
+          ...(preset?.codexToolMode ? { codexToolMode: preset.codexToolMode } : {}),
+          env: { ...process.env, ...env },
+        })
+      : undefined;
     if (shouldSyncContextWindow) {
       ccPresets.syncSessionContextWindow?.(opts.ccSessionId, preset?.contextWindow);
     }
@@ -1553,6 +1602,9 @@ async function resolveProcessPresetLaunchState(opts: {
       resolvedModel,
       contextWindow: preset?.contextWindow,
       ...(availableCodexModels?.length ? { availableCodexModels } : {}),
+      ...(codexContextWindow !== undefined ? { codexContextWindow } : {}),
+      ...(codexAutoCompactTokenLimit !== undefined ? { codexAutoCompactTokenLimit } : {}),
+      ...(codexCatalogPath ? { codexCatalogPath } : {}),
     };
   }
   if (shouldSyncContextWindow) {
@@ -1602,6 +1654,11 @@ async function prepareProcessLaunchBeforeTeardown(params: {
         codexSessionId: params.codexSessionId,
         opencodeSessionId: params.opencodeSessionId,
         ...(params.agentType === 'codex' && launchPresetState.resolvedModel ? { codexModel: launchPresetState.resolvedModel } : {}),
+        ...(params.agentType === 'codex' && launchPresetState.codexContextWindow ? {
+          codexContextWindow: launchPresetState.codexContextWindow,
+          ...(launchPresetState.codexAutoCompactTokenLimit ? { codexAutoCompactTokenLimit: launchPresetState.codexAutoCompactTokenLimit } : {}),
+        } : {}),
+        ...(params.agentType === 'codex' && launchPresetState.codexCatalogPath ? { codexCatalogPath: launchPresetState.codexCatalogPath } : {}),
         ...(params.agentType === 'claude-code' && launchPresetState.resolvedModel ? { requestedModel: launchPresetState.resolvedModel } : {}),
         nativeAgentsFenced,
       };
@@ -1623,6 +1680,9 @@ async function prepareProcessLaunchBeforeTeardown(params: {
     resolvedModel: launchPresetState.resolvedModel,
     contextWindow: launchPresetState.contextWindow,
     ...(launchPresetState.availableCodexModels?.length ? { availableCodexModels: launchPresetState.availableCodexModels } : {}),
+    ...(launchPresetState.codexContextWindow !== undefined ? { codexContextWindow: launchPresetState.codexContextWindow } : {}),
+    ...(launchPresetState.codexAutoCompactTokenLimit !== undefined ? { codexAutoCompactTokenLimit: launchPresetState.codexAutoCompactTokenLimit } : {}),
+    ...(launchPresetState.codexCatalogPath ? { codexCatalogPath: launchPresetState.codexCatalogPath } : {}),
     ...(preparedWinTargets ? { preparedWinTargets } : {}),
   };
 }
@@ -3232,11 +3292,20 @@ async function finalizeConfirmedHermesModelSwitch(
     persistence?.onPersisted?.(persisted);
     emitSessionPersist(persisted, sessionName);
     _onSessionInfoModelSync?.(sessionName);
-    const contextWindow = resolveContextWindow(presetContextWindow, confirmedModel);
+    const contextWindow = resolveContextWindow(presetContextWindow, confirmedModel, 1_000_000, {
+      preferExplicit: presetContextWindow !== undefined,
+    });
+    const contextWindowSource = presetContextWindow !== undefined && contextWindow === presetContextWindow
+      ? USAGE_CONTEXT_WINDOW_SOURCES.PRESET
+      : undefined;
     timelineEmitter.emit(
       sessionName,
       'usage.update',
-      { model: confirmedModel, contextWindow },
+      {
+        model: confirmedModel,
+        contextWindow,
+        ...(contextWindowSource ? { contextWindowSource } : {}),
+      },
       { source: 'daemon', confidence: 'high' },
     );
     timelineEmitter.emit(sessionName, 'assistant.text', {
@@ -6474,6 +6543,9 @@ export async function launchSession(opts: LaunchOpts): Promise<void> {
     resolvedModel?: string;
     contextWindow?: number;
     availableCodexModels?: string[];
+    codexContextWindow?: number;
+    codexAutoCompactTokenLimit?: number;
+    codexCatalogPath?: string;
   };
   if (opts.preparedProcessLaunch) {
     const ccPresets = await import('../daemon/cc-presets.js');
@@ -6532,6 +6604,11 @@ export async function launchSession(opts: LaunchOpts): Promise<void> {
       ccSessionId,
       codexSessionId,
       ...(agentType === 'codex' && launchPresetState.resolvedModel ? { codexModel: launchPresetState.resolvedModel } : {}),
+      ...(agentType === 'codex' && launchPresetState.codexContextWindow ? {
+        codexContextWindow: launchPresetState.codexContextWindow,
+        ...(launchPresetState.codexAutoCompactTokenLimit ? { codexAutoCompactTokenLimit: launchPresetState.codexAutoCompactTokenLimit } : {}),
+      } : {}),
+      ...(agentType === 'codex' && launchPresetState.codexCatalogPath ? { codexCatalogPath: launchPresetState.codexCatalogPath } : {}),
       ...(agentType === 'claude-code' && launchPresetState.resolvedModel ? { requestedModel: launchPresetState.resolvedModel } : {}),
       opencodeSessionId,
       nativeAgentsFenced,
@@ -6650,6 +6727,7 @@ export async function launchSession(opts: LaunchOpts): Promise<void> {
       ...(codexSessionId ? { codexSessionId } : {}),
       ...(opencodeSessionId ? { opencodeSessionId } : {}),
       ...(opts.ccPreset ? { ccPreset: opts.ccPreset } : {}),
+      ...(launchPresetState.contextWindow ? { presetContextWindow: launchPresetState.contextWindow } : {}),
       ...(storedProcessModel ? {
         requestedModel: storedProcessModel,
         activeModel: storedProcessModel,
@@ -6714,6 +6792,7 @@ export async function launchSession(opts: LaunchOpts): Promise<void> {
         ...(opts.parentSession ? { parentSession: opts.parentSession } : {}),
         ...(opts.userCreated ? { userCreated: true } : {}),
         ...(opts.ccPreset ? { ccPreset: opts.ccPreset } : {}),
+      ...(launchPresetState.contextWindow ? { presetContextWindow: launchPresetState.contextWindow } : {}),
         ...(existing.crossVendorHandoff ? {
           crossVendorHandoff: stripPendingCrossVendorHandoff(existing.crossVendorHandoff, fresh || isShellLikeAgentType(agentType)),
         } : {}),

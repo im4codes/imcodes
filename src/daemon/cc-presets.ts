@@ -20,7 +20,9 @@ import {
   inferCcPresetAuthType,
   inferCcPresetProtocol,
   isCodexCompatibleCcPreset,
+  mergeCcPresetModelIds,
   normalizeCcPresetBaseUrlForProtocol,
+  normalizeCcPresetCodexToolMode,
   normalizeCcPresetContextWindow,
   normalizeCcPresetInitMessage,
   normalizeCcPresetModelCatalogUrl,
@@ -32,9 +34,11 @@ import {
   type CcPresetAuthType,
   type CcPresetModelInfo,
   type CcPresetWireApi,
+  type CodexModelProviderConfig,
   type KimiLlmConfig,
   type CcPresetTransportMode,
 } from '../../shared/cc-presets.js';
+export type { CodexModelProviderConfig };
 import type { DshLlmConfig } from '../../shared/deepseek-harness.js';
 import { buildHermesRuntimeFactsPrompt, type HermesPresetConfig } from '../../shared/hermes-agent.js';
 import type { PiLlmConfig } from '../../shared/pi-agent.js';
@@ -268,6 +272,7 @@ function normalizePreset(raw: unknown): CcPreset | null {
   const requiresOpenaiAuth = typeof record.requiresOpenaiAuth === 'boolean'
     ? record.requiresOpenaiAuth
     : undefined;
+  const codexToolMode = normalizeCcPresetCodexToolMode(record.codexToolMode);
   return {
     name,
     env: envRecord,
@@ -283,6 +288,7 @@ function normalizePreset(raw: unknown): CcPreset | null {
     ...(reviewModel ? { reviewModel } : {}),
     ...(typeof disableResponseStorage === 'boolean' ? { disableResponseStorage } : {}),
     ...(typeof requiresOpenaiAuth === 'boolean' ? { requiresOpenaiAuth } : {}),
+    ...(codexToolMode ? { codexToolMode } : {}),
     ...(availableModels?.length ? { availableModels } : {}),
     ...(defaultModel ? { defaultModel } : {}),
     ...(typeof record.lastDiscoveredAt === 'number' ? { lastDiscoveredAt: record.lastDiscoveredAt } : {}),
@@ -606,18 +612,6 @@ export async function getQwenPresetTransportConfig(presetName: string, requested
   };
 }
 
-export interface CodexModelProviderConfig {
-  providerId: string;
-  baseUrl: string;
-  apiKey?: string;
-  wireApi?: 'responses' | 'chat';
-  httpHeaders?: Record<string, string>;
-  modelCatalogUrl?: string;
-  reviewModel?: string;
-  disableResponseStorage?: boolean;
-  requiresOpenaiAuth?: boolean;
-}
-
 export async function getCodexPresetTransportConfig(presetName: string, requestedModel?: string): Promise<{
   env: Record<string, string>;
   model?: string;
@@ -685,6 +679,9 @@ export async function getCodexPresetTransportConfig(presetName: string, requeste
     ? preset.requiresOpenaiAuth
     : undefined;
 
+  const codexModels = mergeCcPresetModelIds(model, availableModels);
+  const codexToolMode = normalizeCcPresetCodexToolMode(preset.codexToolMode);
+
   const codexModelProvider: CodexModelProviderConfig | undefined = normalizedBaseUrl ? {
     providerId,
     baseUrl: normalizedBaseUrl,
@@ -695,6 +692,9 @@ export async function getCodexPresetTransportConfig(presetName: string, requeste
     ...(reviewModel ? { reviewModel } : {}),
     ...(typeof disableResponseStorage === 'boolean' ? { disableResponseStorage } : {}),
     ...(typeof requiresOpenaiAuth === 'boolean' ? { requiresOpenaiAuth } : {}),
+    ...(preset.contextWindow ? { contextWindow: preset.contextWindow } : {}),
+    ...(codexModels.length ? { models: codexModels } : {}),
+    ...(codexToolMode ? { codexToolMode } : {}),
   } : undefined;
 
   const runtimeFacts = (model || normalizedBaseUrl || rawBaseUrl) ? [

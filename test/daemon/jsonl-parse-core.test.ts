@@ -273,7 +273,7 @@ describe('jsonl-parse-core', () => {
     expect(usage!.payload.model).toBe('custom-model-xyz');
   });
 
-  it('prefers inferred context window over preset when model is known', () => {
+  it('keeps configured preset context window authoritative over model-family inference', () => {
     const ctx = createParseContext();
     const line = jsonlLine({
       type: 'assistant',
@@ -290,8 +290,8 @@ describe('jsonl-parse-core', () => {
       presetContextWindow: 400_000,
     });
     const usage = emits.find((e) => e.type === 'usage.update');
-    // claude-sonnet-4 infers to 1M which takes precedence over preset.
-    expect(usage!.payload.contextWindow).toBe(1_000_000);
+    expect(usage!.payload.contextWindow).toBe(400_000);
+    expect(usage!.payload.contextWindowSource).toBe('preset');
   });
 
   it('ignores invalid JSON and empty lines', () => {

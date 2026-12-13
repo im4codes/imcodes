@@ -1446,7 +1446,12 @@ export class PiProvider implements TransportProvider, InteractiveQuestionAnswere
     if (snapshot && snapshot.provider === provider && snapshot.modelId === rawId) {
       return snapshot.contextWindow;
     }
-    return state.catalogContextWindows?.get(modelWindowKey(provider, rawId));
+    const catalogWindow = state.catalogContextWindows?.get(modelWindowKey(provider, rawId));
+    if (catalogWindow !== undefined) return catalogWindow;
+    const presetWindow = state.llmConfig?.contextWindow;
+    return typeof presetWindow === 'number' && Number.isFinite(presetWindow) && presetWindow > 0
+      ? presetWindow
+      : undefined;
   }
 
   private applyStateResponse(state: PiSessionState, value: unknown): void {

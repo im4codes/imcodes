@@ -148,7 +148,7 @@ vi.mock('../../src/agent/provider-registry.js', async (importOriginal) => {
 
 import { DEFAULT_CODEX_SESSION_MODEL } from '../../src/shared/models/options.js';
 
-import { launchSession, relaunchSessionWithSettings } from '../../src/agent/session-manager.js';
+import { launchSession, relaunchSessionWithSettings, respawnSession } from '../../src/agent/session-manager.js';
 import { CodexUnsupportedPresetProtocolError, getSessionContextWindow, invalidateCache, savePresets } from '../../src/daemon/cc-presets.js';
 import { stopWatching as stopCodexWatching } from '../../src/daemon/codex-watcher.js';
 import { stopWatching as stopJsonlWatching } from '../../src/daemon/jsonl-watcher.js';
@@ -291,8 +291,12 @@ describe('process-mode claude-code & codex preset/model relaunch', () => {
 
     const [, cmd1, opts1] = tmuxMocks.newSession.mock.calls[0] as any[];
     expect(cmd1).toContain("-m 'm1'");
+    expect(cmd1).toContain('-c model_context_window=300000');
+    expect(cmd1).toContain('-c model_auto_compact_token_limit=270000');
+    expect(cmd1).toContain('model_catalog_json=');
     expect(opts1.env.OPENAI_MODEL).toBe('m1');
     expect(storeMocks.records.get(name).codexAvailableModels).toEqual(['m1', 'm2']);
+    expect(storeMocks.records.get(name).presetContextWindow).toBe(300_000);
 
     await relaunchSessionWithSettings(storeMocks.records.get(name), {
       agentType: 'codex',
@@ -302,8 +306,10 @@ describe('process-mode claude-code & codex preset/model relaunch', () => {
 
     const [, cmd2, opts2] = tmuxMocks.newSession.mock.calls[1] as any[];
     expect(cmd2).toContain("-m 'm2'");
+    expect(cmd2).toContain('-c model_context_window=300000');
     expect(opts2.env.OPENAI_MODEL).toBe('m2');
     expect(storeMocks.records.get(name).requestedModel).toBe('m2');
+    expect(storeMocks.records.get(name).presetContextWindow).toBe(300_000);
 
     await relaunchSessionWithSettings(storeMocks.records.get(name), {
       agentType: 'codex',
@@ -313,14 +319,65 @@ describe('process-mode claude-code & codex preset/model relaunch', () => {
 
     const [, cmd3, opts3] = tmuxMocks.newSession.mock.calls[2] as any[];
     expect(cmd3).not.toContain(' -m ');
+    expect(cmd3).not.toContain('model_context_window=');
+    expect(cmd3).not.toContain('model_catalog_json=');
     expect(opts3.env).not.toHaveProperty('OPENAI_MODEL');
     expect(opts3.env).not.toHaveProperty('OPENAI_BASE_URL');
     expect(storeMocks.records.get(name).ccPreset).toBeUndefined();
+    expect(storeMocks.records.get(name).presetContextWindow).toBeUndefined();
     const clearedCodexModels = storeMocks.records.get(name).codexAvailableModels;
     if (clearedCodexModels) {
       expect(clearedCodexModels).not.toContain('m1');
       expect(clearedCodexModels).not.toContain('m2');
     }
+  });
+
+  it('persists and refreshes presetContextWindow on process launch and respawn for claude-code and codex', async () => {
+    const ccName = 'deck_proc_respawn_cc_brain';
+    await launchSession({
+      name: ccName,
+      projectName: 'procrespawn',
+      role: 'brain',
+      agentType: 'claude-code',
+      projectDir: stateDir,
+      fresh: true,
+      ccPreset: 'PresetA',
+      ccSessionId: 'cc-respawn-1',
+    });
+    expect(storeMocks.records.get(ccName)?.presetContextWindow).toBe(300_000);
+
+    await savePresets([
+      {
+        name: 'PresetA',
+        env: {
+          ANTHROPIC_BASE_URL: 'https://preset-a.example/anthropic',
+          ANTHROPIC_API_KEY: 'sk-preset-a',
+          ANTHROPIC_MODEL: 'm1',
+        },
+        defaultModel: 'm1',
+        availableModels: [{ id: 'm1' }, { id: 'm2' }],
+        contextWindow: 458_000,
+      },
+    ]);
+    await respawnSession(storeMocks.records.get(ccName));
+    expect(storeMocks.records.get(ccName)?.presetContextWindow).toBe(458_000);
+    expect(getSessionContextWindow('cc-respawn-1')).toBe(458_000);
+
+    const cxName = 'deck_proc_respawn_codex_brain';
+    await launchSession({
+      name: cxName,
+      projectName: 'procrespawncx',
+      role: 'brain',
+      agentType: 'codex',
+      projectDir: stateDir,
+      fresh: true,
+      ccPreset: 'PresetA',
+      codexSessionId: 'cx-respawn-1',
+    });
+    expect(storeMocks.records.get(cxName)?.presetContextWindow).toBe(458_000);
+    await respawnSession(storeMocks.records.get(cxName));
+    expect(tmuxMocks.respawnPane.mock.calls.at(-1)?.[1]).toContain('model_context_window=458000');
+    expect(storeMocks.records.get(cxName)?.presetContextWindow).toBe(458_000);
   });
 
   it('rejects a Chat preset before stopping a running source session across codex-sdk and codex switches while allowing Responses/legacy switches', async () => {

@@ -1310,4 +1310,37 @@ describe('system-injected message filtering', () => {
     const userMsgs = emittedEvents.filter((e) => e.type === 'user.message' && String(e.payload.text).includes('task-notification'));
     expect(userMsgs.length).toBeGreaterThanOrEqual(1);
   });
+
+  it('passes preferExplicit and emits contextWindowSource preset in emitRecentHistory snapshot when ccSessionId has preset window', async () => {
+    const { syncSessionContextWindow } = await import('../../src/daemon/cc-presets.js');
+    const modelCtx = await import('../../src/util/model-context.js');
+    vi.mocked(modelCtx.resolveContextWindow).mockImplementation((explicit, _model, fallback = 1_000_000, opts) => {
+      if (opts?.preferExplicit && typeof explicit === 'number') return explicit;
+      return fallback;
+    });
+    syncSessionContextWindow('cc-hist-preset-1', 458_000);
+    const filePath = join(testDir, 'hist-preset.jsonl');
+    await writeFile(filePath, assistantText('hello preset history', 'claude-sonnet-4'));
+    await startWatchingFile('test_session_hist_preset', filePath, 'cc-hist-preset-1');
+    emittedEvents.length = 0;
+
+    try {
+      await emitRecentHistory('test_session_hist_preset', filePath);
+      const usageEvent = emittedEvents.find((e) => e.type === 'usage.update');
+      expect(usageEvent?.payload).toMatchObject({
+        contextWindow: 458_000,
+        contextWindowSource: 'preset',
+        model: 'claude-sonnet-4',
+      });
+      expect(modelCtx.resolveContextWindow).toHaveBeenCalledWith(
+        458_000,
+        'claude-sonnet-4',
+        1_000_000,
+        { preferExplicit: true },
+      );
+    } finally {
+      syncSessionContextWindow('cc-hist-preset-1', undefined);
+      stopWatching('test_session_hist_preset');
+    }
+  });
 });

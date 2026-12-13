@@ -4768,7 +4768,7 @@ describe('sdk transport session restore', () => {
       expect(timelineEmitterEmitMock).toHaveBeenCalledWith(
         nameMutate,
         'usage.update',
-        expect.objectContaining({ model: 'glm-5', contextWindow: 202752 }),
+        expect.objectContaining({ model: 'glm-5', contextWindow: 1_000_000, contextWindowSource: 'preset' }),
         expect.anything(),
       );
       expect(timelineEmitterEmitMock).toHaveBeenCalledWith(

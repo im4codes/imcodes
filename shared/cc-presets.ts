@@ -67,6 +67,26 @@ export type CcPresetTransportMode =
 export type CcPresetAuthType = 'anthropic' | 'openai';
 export type CcPresetWireApi = 'chat' | 'responses';
 export type CcPresetProtocol = 'anthropic' | 'openai_compatible' | 'openai_responses';
+export type CcPresetCodexToolMode = 'code_mode_only' | 'direct';
+
+export interface CodexModelProviderConfig {
+  providerId: string;
+  baseUrl: string;
+  apiKey?: string;
+  wireApi?: CcPresetWireApi;
+  httpHeaders?: Record<string, string>;
+  modelCatalogUrl?: string;
+  reviewModel?: string;
+  disableResponseStorage?: boolean;
+  requiresOpenaiAuth?: boolean;
+  contextWindow?: number;
+  models?: string[];
+  codexToolMode?: CcPresetCodexToolMode;
+}
+
+export function normalizeCcPresetCodexToolMode(raw: unknown): CcPresetCodexToolMode | undefined {
+  return raw === 'code_mode_only' || raw === 'direct' ? raw : undefined;
+}
 
 export interface CcPresetModelInfo {
   id: string;
@@ -86,6 +106,7 @@ export interface CcPreset {
   reviewModel?: string;
   disableResponseStorage?: boolean;
   requiresOpenaiAuth?: boolean;
+  codexToolMode?: CcPresetCodexToolMode;
   availableModels?: CcPresetModelInfo[];
   defaultModel?: string;
   lastDiscoveredAt?: number;

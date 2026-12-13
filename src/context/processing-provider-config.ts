@@ -53,8 +53,12 @@ export async function resolveProcessingProviderSessionConfig(
             preset,
             model: presetConfig.model ?? model ?? null,
             env: presetConfig.env,
+            codexModelProvider: presetConfig.codexModelProvider ?? null,
           }),
           ...(presetConfig.env ? { env: presetConfig.env } : {}),
+          ...(presetConfig.codexModelProvider
+            ? { settings: { codexModelProvider: presetConfig.codexModelProvider } }
+            : {}),
           ...(presetConfig.model ?? model ? { agentId: presetConfig.model ?? model } : {}),
         };
       }

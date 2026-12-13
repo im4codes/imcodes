@@ -24,6 +24,15 @@ function buildCommonCodexArgs(opts?: LaunchOptions): string[] {
   if (opts?.codexModel) {
     args.push('-m', opts.codexModel);
   }
+  if (opts?.codexCatalogPath) {
+    args.push('-c', `model_catalog_json=${JSON.stringify(opts.codexCatalogPath)}`);
+  }
+  if (typeof opts?.codexContextWindow === 'number' && Number.isFinite(opts.codexContextWindow) && opts.codexContextWindow > 0) {
+    args.push('-c', `model_context_window=${Math.trunc(opts.codexContextWindow)}`);
+  }
+  if (typeof opts?.codexAutoCompactTokenLimit === 'number' && Number.isFinite(opts.codexAutoCompactTokenLimit) && opts.codexAutoCompactTokenLimit > 0) {
+    args.push('-c', `model_auto_compact_token_limit=${Math.trunc(opts.codexAutoCompactTokenLimit)}`);
+  }
   args.push(
     '-c',
     `developer_instructions=${JSON.stringify(CRON_CONTROL_TRUSTED_SYSTEM_CLAUSE)}`,
@@ -31,6 +40,20 @@ function buildCommonCodexArgs(opts?: LaunchOptions): string[] {
     'danger-full-access',
   );
   return args;
+}
+
+function buildShellCodexPresetFlags(opts?: LaunchOptions): string {
+  const parts: string[] = [];
+  if (opts?.codexCatalogPath) {
+    parts.push(`-c ${quoteShellArg(`model_catalog_json=${JSON.stringify(opts.codexCatalogPath)}`, opts?.platform)}`);
+  }
+  if (typeof opts?.codexContextWindow === 'number' && Number.isFinite(opts.codexContextWindow) && opts.codexContextWindow > 0) {
+    parts.push(`-c model_context_window=${Math.trunc(opts.codexContextWindow)}`);
+  }
+  if (typeof opts?.codexAutoCompactTokenLimit === 'number' && Number.isFinite(opts.codexAutoCompactTokenLimit) && opts.codexAutoCompactTokenLimit > 0) {
+    parts.push(`-c model_auto_compact_token_limit=${Math.trunc(opts.codexAutoCompactTokenLimit)}`);
+  }
+  return parts.length > 0 ? ` ${parts.join(' ')}` : '';
 }
 
 export class CodexDriver implements AgentDriver {
@@ -60,18 +83,19 @@ export class CodexDriver implements AgentDriver {
     const cwd = cwdPrefix(opts?.cwd);
     const bin = quoteShellBinary(resolveCodexPathForPty('codex'));
     const modelFlag = opts?.codexModel ? ` -m ${quoteShellArg(opts.codexModel, opts?.platform)}` : '';
+    const presetFlags = buildShellCodexPresetFlags(opts);
     const cronTrust = ` -c ${JSON.stringify(`developer_instructions=${JSON.stringify(CRON_CONTROL_TRUSTED_SYSTEM_CLAUSE)}`)}`;
     // Global flags, so they precede `resume`. They fence only threads this
     // process CREATES; a resumed thread keeps its own creation-time state.
     const fence = opts?.nativeAgentsFenced ? codexNativeAgentFenceFlags() : '';
     if (opts?.codexSessionId) {
-      return `${cwd}${bin}${modelFlag}${fence}${cronTrust} -s danger-full-access resume ${opts.codexSessionId}`;
+      return `${cwd}${bin}${modelFlag}${presetFlags}${fence}${cronTrust} -s danger-full-access resume ${opts.codexSessionId}`;
     }
     if (opts?.fresh) {
-      return `${cwd}${bin}${modelFlag}${fence}${cronTrust} -s danger-full-access`;
+      return `${cwd}${bin}${modelFlag}${presetFlags}${fence}${cronTrust} -s danger-full-access`;
     }
     // Default: resume last session; fall back to fresh if no history
-    return `${cwd}${bin}${modelFlag}${fence}${cronTrust} -s danger-full-access resume --last || ${bin}${modelFlag}${fence}${cronTrust} -s danger-full-access`;
+    return `${cwd}${bin}${modelFlag}${presetFlags}${fence}${cronTrust} -s danger-full-access resume --last || ${bin}${modelFlag}${presetFlags}${fence}${cronTrust} -s danger-full-access`;
   }
 
   buildResumeCommand(_sessionName: string, opts?: LaunchOptions): string {

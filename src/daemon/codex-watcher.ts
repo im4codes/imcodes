@@ -14,7 +14,9 @@ import { recordSyncedSummaryFingerprints } from '../context/summary-sync-history
 import { legacyInjectionDisabled } from '../context/shared-context-flags.js';
 import logger from '../util/logger.js';
 import { buildMemoryContextTimelinePayload } from './memory-context-timeline.js';
-import { updateSessionState } from '../store/session-store.js';
+import * as sessionStoreModule from '../store/session-store.js';
+import * as ccPresetsModule from './cc-presets.js';
+const { updateSessionState } = sessionStoreModule;
 import { getCodexHome, codexSessionDir, recentCodexSessionDirs, findCodexRolloutPathByUuid, extractCodexRolloutUuid } from '../util/codex-rollout-path.js';
 import { resolveContextWindow } from '../util/model-context.js';
 import { registerWatcherControl, unregisterWatcherControl, type WatcherControl } from './watcher-controls.js';
@@ -237,6 +239,27 @@ function emitSessionState(
   updateSessionState(sessionName, 'running');
 }
 
+function readOptionalExport<T>(mod: object, key: string): T | undefined {
+  return key in mod ? ((mod as Record<string, unknown>)[key] as T | undefined) : undefined;
+}
+
+function resolveCodexWatcherPresetContextWindow(sessionName: string): number | undefined {
+  const getSessionFn = readOptionalExport<(name: string) => { ccPreset?: string; presetContextWindow?: number } | null>(
+    sessionStoreModule,
+    'getSession',
+  );
+  const session = getSessionFn?.(sessionName);
+  if (!session?.ccPreset) return undefined;
+  const getCached = readOptionalExport<(name?: string | null) => number | undefined>(
+    ccPresetsModule,
+    'getCachedPresetContextWindow',
+  );
+  const cached = getCached?.(session.ccPreset);
+  if (typeof cached === 'number' && Number.isFinite(cached) && cached > 0) return cached;
+  const persisted = session.presetContextWindow;
+  return typeof persisted === 'number' && Number.isFinite(persisted) && persisted > 0 ? persisted : undefined;
+}
+
 export function resetParseStateForTests(): void {
   for (const { timer } of finalAnswerBuffers.values()) clearTimeout(timer);
   finalAnswerBuffers.clear();
@@ -339,15 +362,21 @@ export function parseLine(sessionName: string, line: string, model?: string): vo
       const modelContextWindow = typeof pl.info?.model_context_window === 'number' && Number.isFinite(pl.info.model_context_window) && pl.info.model_context_window > 0
         ? pl.info.model_context_window
         : undefined;
+      const presetContextWindow = modelContextWindow === undefined
+        ? resolveCodexWatcherPresetContextWindow(sessionName)
+        : undefined;
+      const explicitWindow = modelContextWindow ?? presetContextWindow;
       const contextWindow = resolveContextWindow(
-        modelContextWindow,
+        explicitWindow,
         model,
         1_000_000,
-        { preferExplicit: modelContextWindow !== undefined },
+        { preferExplicit: explicitWindow !== undefined },
       );
       const contextWindowSource = modelContextWindow !== undefined && contextWindow === modelContextWindow
         ? USAGE_CONTEXT_WINDOW_SOURCES.PROVIDER
-        : undefined;
+        : (presetContextWindow !== undefined && contextWindow === presetContextWindow
+          ? USAGE_CONTEXT_WINDOW_SOURCES.PRESET
+          : undefined);
       timelineEmitter.emit(sessionName, 'usage.update', {
         inputTokens: Math.max(0, usage.input_tokens - cachedInput),
         cacheTokens: cachedInput,

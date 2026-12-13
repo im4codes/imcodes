@@ -18,6 +18,7 @@ import type { TimelineEventType, TimelineSource, TimelineConfidence } from '../s
 import { TIMELINE_EVENT_FILE_CHANGE, type FileChangeBatch } from '../../shared/file-change.js';
 import { normalizeClaudeFileChange } from './file-change-normalizer.js';
 import { resolveContextWindow } from '../shared/models/context.js';
+import { USAGE_CONTEXT_WINDOW_SOURCES } from '../../shared/usage-context-window.js';
 import { isClaudeSyntheticSeedAssistant } from '../shared/claude-synthetic-seed.js';
 import {
   resolveAskQuestionToolCall,
@@ -548,10 +549,20 @@ function parseOneLine(
     const usage = msg['usage'] as { input_tokens?: number; cache_creation_input_tokens?: number; cache_read_input_tokens?: number } | undefined;
     const model = msg['model'] as string | undefined;
     if (usage && typeof usage.input_tokens === 'number') {
+      const contextWindow = resolveContextWindow(
+        presetContextWindow,
+        model,
+        1_000_000,
+        { preferExplicit: presetContextWindow !== undefined },
+      );
+      const contextWindowSource = presetContextWindow !== undefined && contextWindow === presetContextWindow
+        ? USAGE_CONTEXT_WINDOW_SOURCES.PRESET
+        : undefined;
       pushEmit(out, sessionName, 'usage.update', {
         inputTokens: usage.input_tokens + (usage.cache_creation_input_tokens ?? 0),
         cacheTokens: usage.cache_read_input_tokens ?? 0,
-        contextWindow: resolveContextWindow(presetContextWindow, model),
+        contextWindow,
+        ...(contextWindowSource ? { contextWindowSource } : {}),
         ...(model ? { model } : {}),
       }, { source: 'daemon', confidence: 'high' });
     }

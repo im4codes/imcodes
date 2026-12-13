@@ -21,20 +21,61 @@ describe('summary-compressor provider session config', () => {
         OPENAI_API_KEY: 'secret',
       },
       model: 'codex-preset-model',
+      codexModelProvider: {
+        providerId: 'codex_team',
+        baseUrl: 'https://example.test/v1',
+        apiKey: 'secret',
+        wireApi: 'responses',
+        contextWindow: 458_000,
+        models: ['codex-preset-model'],
+        codexToolMode: 'code_mode_only',
+      },
     });
 
-    await expect(resolveProcessingProviderSessionConfig({
+    const first = await resolveProcessingProviderSessionConfig({
       backend: 'codex-sdk',
       model: 'gpt-6-luna',
       preset: 'Codex Team',
-    })).resolves.toMatchObject({
+    });
+    expect(first).toMatchObject({
       env: {
         OPENAI_BASE_URL: 'https://example.test/v1',
         OPENAI_API_KEY: 'secret',
       },
+      settings: {
+        codexModelProvider: {
+          providerId: 'codex_team',
+          contextWindow: 458_000,
+          models: ['codex-preset-model'],
+          codexToolMode: 'code_mode_only',
+        },
+      },
       agentId: 'codex-preset-model',
     });
     expect(getCodexPresetTransportConfigMock).toHaveBeenCalledWith('Codex Team', 'gpt-6-luna');
+
+    getCodexPresetTransportConfigMock.mockResolvedValueOnce({
+      env: {
+        OPENAI_BASE_URL: 'https://example.test/v1',
+        OPENAI_API_KEY: 'secret',
+      },
+      model: 'codex-preset-model',
+      codexModelProvider: {
+        providerId: 'codex_team',
+        baseUrl: 'https://example.test/v1',
+        apiKey: 'secret',
+        wireApi: 'responses',
+        contextWindow: 300_000,
+        models: ['codex-preset-model'],
+        codexToolMode: 'direct',
+      },
+    });
+    const second = await resolveProcessingProviderSessionConfig({
+      backend: 'codex-sdk',
+      model: 'gpt-6-luna',
+      preset: 'Codex Team',
+    });
+    expect(second.cacheKey).not.toBe(first.cacheKey);
   });
 
   it('falls back to the configured model when no agy-sdk or opencode-sdk preset is selected', async () => {

@@ -9426,4 +9426,93 @@ describe('CodexSdkProvider normalChannel startup serialization', () => {
       await provider.disconnect();
     }
   });
+
+  it('forwards content-hashed model_catalog_json, model_context_window, and model_auto_compact_token_limit on thread/start and thread/resume while keeping STATIC_FULL mcp_servers intact', async () => {
+    const { mkdtempSync, readFileSync, rmSync } = await import('node:fs');
+    const { join } = await import('node:path');
+    const { tmpdir } = await import('node:os');
+    const tempHome = mkdtempSync(join(tmpdir(), 'codex-sdk-cat-'));
+    vi.stubEnv(IMCODES_HOME_ENV, tempHome);
+    const provider = createCodexProvider();
+    try {
+      await provider.connect({ binaryPath: 'codex' });
+      await provider.createSession({
+        sessionKey: 'route-catalog-1',
+        cwd: '/tmp/project',
+        agentId: 'sc117-qwen4-27b',
+        settings: {
+          codexModelProvider: {
+            providerId: 'sc117',
+            baseUrl: 'https://sc117.example.com/v1',
+            apiKey: 'sk-sc117',
+            wireApi: 'responses',
+            contextWindow: 458_000,
+            models: ['sc117-qwen4-27b', 'qwen3.8-27b'],
+          },
+        },
+      });
+      await provider.send('route-catalog-1', 'turn 1');
+      const child = childProcessMock.children.at(-1)!;
+      const threadStartReq = child.requests.find((req) => req.method === 'thread/start');
+      const cfg1 = threadStartReq?.params?.config as Record<string, any>;
+      expect(cfg1.model_context_window).toBe(458_000);
+      expect(cfg1.model_auto_compact_token_limit).toBe(412_200);
+      expect(typeof cfg1.model_catalog_json).toBe('string');
+      expect(cfg1.model_catalog_json).toContain(join(tempHome, 'codex-preset-catalogs'));
+      expect(cfg1.mcp_servers).toBeDefined();
+
+      const doc1 = JSON.parse(readFileSync(cfg1.model_catalog_json, 'utf8'));
+      expect(doc1.models.map((m: { slug: string }) => m.slug)).toEqual(['sc117-qwen4-27b', 'qwen3.8-27b']);
+      expect(doc1.models[0]).toMatchObject({
+        context_window: 458_000,
+        effective_context_window_percent: 100,
+        auto_compact_token_limit: 412_200,
+        tool_mode: 'code_mode_only',
+        base_instructions: '',
+      });
+
+      child.emits({
+        method: 'turn/completed',
+        params: { threadId: 'thread-1', turn: { id: 'turn-1', status: 'completed', error: null } },
+      });
+
+      // Model switch to a model outside initial provider.models re-materializes a new catalog hash
+      provider.setSessionAgentId('route-catalog-1', 'sc117-extra-model');
+      await provider.send('route-catalog-1', 'turn 2');
+      const resumeReq = child.requests.find((req) => req.method === 'thread/resume');
+      const cfg2 = resumeReq?.params?.config as Record<string, any>;
+      expect(cfg2.model_context_window).toBe(458_000);
+      expect(cfg2.model_auto_compact_token_limit).toBe(412_200);
+      expect(cfg2.model_catalog_json).not.toBe(cfg1.model_catalog_json);
+      const doc2 = JSON.parse(readFileSync(cfg2.model_catalog_json, 'utf8'));
+      expect(doc2.models[0].slug).toBe('sc117-extra-model');
+
+      // IMCODES_CONTEXT_WINDOW env fallback when codexModelProvider omits contextWindow
+      await provider.createSession({
+        sessionKey: 'route-catalog-env-fallback',
+        cwd: '/tmp/project',
+        agentId: 'env-window-model',
+        env: { IMCODES_CONTEXT_WINDOW: '333000' },
+        settings: {
+          codexModelProvider: {
+            providerId: 'env_provider',
+            baseUrl: 'https://env.example.com/v1',
+            wireApi: 'responses',
+            codexToolMode: 'direct',
+          },
+        },
+      });
+      await provider.send('route-catalog-env-fallback', 'hello');
+      const startEnvReq = child.requests.filter((req) => req.method === 'thread/start')[1];
+      const cfg3 = startEnvReq?.params?.config as Record<string, any>;
+      expect(cfg3.model_context_window).toBe(333_000);
+      expect(cfg3.model_auto_compact_token_limit).toBe(299_700);
+      const doc3 = JSON.parse(readFileSync(cfg3.model_catalog_json, 'utf8'));
+      expect(doc3.models[0].tool_mode).toBe('direct');
+    } finally {
+      await provider.disconnect();
+      vi.unstubAllEnvs();
+      rmSync(tempHome, { recursive: true, force: true });
+    }
+  });
 });

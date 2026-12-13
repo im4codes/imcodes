@@ -104,10 +104,19 @@ import {
   type NativeAgentFence,
 } from '../../../shared/native-collaboration-policy.js';
 import {
+  mergeCcPresetModelIds,
   normalizeCcPresetBaseUrlForProtocol,
+  normalizeCcPresetCodexToolMode,
   normalizeCodexBaseUrl,
   normalizeCodexProviderId,
+  type CodexModelProviderConfig,
 } from '../../../shared/cc-presets.js';
+import {
+  ensureCodexPresetCatalogFileSync,
+  resolveCodexAutoCompactTokenLimit,
+  resolveCodexPresetContextWindow,
+} from '../../daemon/codex-preset-catalog.js';
+export type { CodexModelProviderConfig };
 import type { NativeAgentFenceResolver } from '../transport-provider.js';
 import { getDefaultMcpServers } from './getDefaultMcpServers.js';
 import { IMCODES_MEMORY_MCP_SERVER_NAME } from '../../../shared/memory-mcp-server-name.js';
@@ -1125,18 +1134,6 @@ export interface CodexDiscoveredModel {
   supportsReasoningEffort?: boolean;
   supportedEffortLevels?: TransportEffortLevel[];
   isDefault?: boolean;
-}
-
-export interface CodexModelProviderConfig {
-  providerId: string;
-  baseUrl: string;
-  apiKey?: string;
-  wireApi?: 'responses' | 'chat';
-  httpHeaders?: Record<string, string>;
-  modelCatalogUrl?: string;
-  reviewModel?: string;
-  disableResponseStorage?: boolean;
-  requiresOpenaiAuth?: boolean;
 }
 
 interface CodexSdkSessionState {
@@ -3101,25 +3098,40 @@ export class CodexSdkProvider implements TransportProvider {
     config: SessionConfig,
     existing?: CodexModelProviderConfig,
   ): CodexModelProviderConfig | undefined {
+    const env = (config.env as Record<string, string> | undefined) ?? {};
+    const envContextWindow = resolveCodexPresetContextWindow(undefined, env);
     if (config.settings && typeof config.settings === 'object' && 'codexModelProvider' in config.settings) {
       const p = (config.settings as Record<string, unknown>).codexModelProvider as CodexModelProviderConfig | undefined;
       if (p?.wireApi === 'chat') {
         throw new Error(`Preset provider "${p.providerId}" uses OpenAI Compatible (/chat/completions), which is not supported by Codex. Choose an OpenAI Responses (/responses) or Anthropic Compatible preset instead.`);
       }
-      if (p?.providerId && p?.baseUrl) return p;
+      if (p?.providerId && p?.baseUrl) {
+        const contextWindow = resolveCodexPresetContextWindow(p, env) ?? existing?.contextWindow;
+        const models = p.models?.length ? p.models : existing?.models;
+        const codexToolMode = normalizeCcPresetCodexToolMode(p.codexToolMode) ?? existing?.codexToolMode;
+        return {
+          ...p,
+          ...(contextWindow !== undefined ? { contextWindow } : {}),
+          ...(models?.length ? { models } : {}),
+          ...(codexToolMode ? { codexToolMode } : {}),
+        };
+      }
     }
-    const env = (config.env as Record<string, string> | undefined) ?? {};
     const rawBaseUrl = env['OPENAI_BASE_URL']?.trim() || env['CODEX_BASE_URL']?.trim() || env['ANTHROPIC_BASE_URL']?.trim();
     if (rawBaseUrl) {
       const cleanedBaseUrl = normalizeCcPresetBaseUrlForProtocol(rawBaseUrl, 'openai_responses') || rawBaseUrl;
       const apiKey = env['OPENAI_API_KEY']?.trim() || env['CODEX_API_KEY']?.trim() || env['ANTHROPIC_API_KEY']?.trim() || env['ANTHROPIC_AUTH_TOKEN']?.trim();
       const presetName = env['IMCODES_CC_PRESET']?.trim();
       const providerId = presetName ? normalizeCodexProviderId(presetName) : (existing?.providerId ?? 'custom');
+      const contextWindow = envContextWindow ?? existing?.contextWindow;
       return {
         providerId,
         baseUrl: normalizeCodexBaseUrl(cleanedBaseUrl),
         ...(apiKey ? { apiKey } : {}),
         wireApi: 'responses',
+        ...(contextWindow !== undefined ? { contextWindow } : {}),
+        ...(existing?.models?.length ? { models: existing.models } : {}),
+        ...(existing?.codexToolMode ? { codexToolMode: existing.codexToolMode } : {}),
       };
     }
     return existing;
@@ -5103,9 +5115,37 @@ export class CodexSdkProvider implements TransportProvider {
     if (provider.wireApi === 'chat') {
       throw new Error(`Preset provider "${provider.providerId}" uses OpenAI Compatible (/chat/completions), which is not supported by Codex. Choose an OpenAI Responses (/responses) or Anthropic Compatible preset instead.`);
     }
+    const sessionEnv: Record<string, string | undefined> = {
+      ...((this.config?.env as Record<string, string | undefined> | undefined) ?? {}),
+      ...(state.env ?? {}),
+    };
+    const effectiveContextWindow = resolveCodexPresetContextWindow(provider, sessionEnv);
+    const autoCompactLimit = effectiveContextWindow !== undefined
+      ? resolveCodexAutoCompactTokenLimit(effectiveContextWindow)
+      : undefined;
+    const catalogModels = mergeCcPresetModelIds(state.model, provider.models);
+    const hasExplicitCatalogPath = typeof baseConfig['model_catalog_json'] === 'string'
+      && baseConfig['model_catalog_json'].trim().length > 0;
+    const shouldGenerateCatalog = !hasExplicitCatalogPath && catalogModels.length > 0 && (
+      effectiveContextWindow !== undefined
+      || provider.codexToolMode !== undefined
+      || (provider.models?.length ?? 0) > 0
+      || typeof state.model === 'string'
+    );
+    const catalogPath = shouldGenerateCatalog
+      ? ensureCodexPresetCatalogFileSync({
+          models: catalogModels,
+          ...(effectiveContextWindow !== undefined ? { contextWindow: effectiveContextWindow } : {}),
+          ...(provider.codexToolMode ? { codexToolMode: provider.codexToolMode } : {}),
+          env: this.codexGeneratedImageEnv(state),
+        })
+      : undefined;
     const existingModelProviders = (baseConfig['model_providers'] as Record<string, unknown> | undefined) ?? {};
     const config = {
       ...baseConfig,
+      ...(catalogPath ? { model_catalog_json: catalogPath } : {}),
+      ...(effectiveContextWindow !== undefined ? { model_context_window: effectiveContextWindow } : {}),
+      ...(autoCompactLimit !== undefined ? { model_auto_compact_token_limit: autoCompactLimit } : {}),
       ...(provider.reviewModel ? { review_model: provider.reviewModel } : {}),
       ...(typeof provider.disableResponseStorage === 'boolean'
         ? { disable_response_storage: provider.disableResponseStorage }
