@@ -7,6 +7,7 @@ import { AGY_SDK_PROVIDER_ID, AGY_NATIVE_START_RECOVERY_HINT } from '../../../sh
 import { ACP_ERROR_PHASE, type AcpErrorPhase } from '../../../shared/provider-error-codes.js';
 import { AgyContextUsage } from '../agy-context-usage.js';
 import {
+  applyHeadlessLinuxAgyAuthEnv,
   createAgyIncognitoEnvSync,
   hasLocalAgyCredentials,
   reclaimOrphanedAgyIncognitoHomes,
@@ -2854,6 +2855,9 @@ export class KimiSdkProvider implements TransportProvider {
     if (process.platform !== 'win32') {
       const envHome = typeof env.HOME === 'string' && env.HOME.trim() ? env.HOME.trim() : undefined;
       env.PATH = normalizeAcpPosixPath(typeof env.PATH === 'string' ? env.PATH : undefined, envHome);
+    }
+    if (this.id === AGY_SDK_PROVIDER_ID) {
+      applyHeadlessLinuxAgyAuthEnv(env);
     }
     const child = spawn(resolved.executable, args, {
       // Own process group and session on POSIX. A reparented descendant keeps

@@ -35,10 +35,15 @@ export interface CreateAgyIncognitoEnvOptions {
   skipReclaim?: boolean;
 }
 
+const AGY_UNIFIED_AUTH_TOKEN_RELATIVE_PATH = path.join('.gemini', 'antigravity-cli', 'antigravity-oauth-token-unified');
+
 const AUTH_TOKEN_RELATIVE_PATHS = [
   path.join('.gemini', 'antigravity-cli', 'antigravity-oauth-token'),
+  AGY_UNIFIED_AUTH_TOKEN_RELATIVE_PATH,
   path.join('.gemini', 'oauth_creds.json'),
 ] as const;
+
+export const HEADLESS_LINUX_AGY_SSH_CONNECTION = '127.0.0.1 1 127.0.0.1 22';
 
 const AUTH_RELATIVE_PATHS = [
   ...AUTH_TOKEN_RELATIVE_PATHS,
@@ -72,10 +77,11 @@ export function resolveEffectiveAgyHome(env?: Record<string, string | undefined>
 /**
  * Detect whether non-empty local Antigravity / Gemini authentication
  * credentials exist for the session's effective env/home/cwd.
- * Requires an actual credential file (`antigravity-oauth-token` or
- * `oauth_creds.json`) or non-empty API/ADC env credentials, never treats
- * `google_accounts.json` metadata alone as a credential, and never falls back
- * to OS `homedir()` when `HOME` or `USERPROFILE` is explicitly present.
+ * Requires an actual credential file (`antigravity-oauth-token`,
+ * `antigravity-oauth-token-unified`, or `oauth_creds.json`) or non-empty
+ * API/ADC env credentials, never treats `google_accounts.json` metadata alone
+ * as a credential, and never falls back to OS `homedir()` when `HOME` or
+ * `USERPROFILE` is explicitly present.
  */
 export function hasLocalAgyCredentials(
   env?: Record<string, string | undefined>,
@@ -98,6 +104,33 @@ export function hasLocalAgyCredentials(
     return false;
   }
   return AUTH_TOKEN_RELATIVE_PATHS.some((relPath) => isNonEmptyFileSync(path.join(effectiveHome, relPath)));
+}
+
+/**
+ * On headless Linux (e.g., systemd daemon where `SSH_CONNECTION`/`SSH_CLIENT`/`SSH_TTY`
+ * are unset while `antigravity-oauth-token-unified` is stored from an SSH login), inject
+ * `SSH_CONNECTION` onto the spawned `agy` child environment so `agy` reads the unified
+ * file-based token instead of failing against SecretService keyring. Never mutates `process.env`.
+ */
+export function applyHeadlessLinuxAgyAuthEnv<T extends Record<string, string | undefined>>(
+  env: T,
+  options?: { platform?: NodeJS.Platform },
+): T {
+  if ((options?.platform ?? process.platform) !== 'linux') {
+    return env;
+  }
+  if (env.SSH_CONNECTION?.trim() || env.SSH_CLIENT?.trim() || env.SSH_TTY?.trim()) {
+    return env;
+  }
+  const effectiveHome = resolveEffectiveAgyHome(env);
+  if (!effectiveHome) {
+    return env;
+  }
+  if (!isNonEmptyFileSync(path.join(effectiveHome, AGY_UNIFIED_AUTH_TOKEN_RELATIVE_PATH))) {
+    return env;
+  }
+  (env as Record<string, string | undefined>).SSH_CONNECTION = HEADLESS_LINUX_AGY_SSH_CONNECTION;
+  return env;
 }
 
 const AGY_INCOGNITO_DIR_PREFIX = 'imcodes-agy-incog-';

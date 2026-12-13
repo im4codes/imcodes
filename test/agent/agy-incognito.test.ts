@@ -8,7 +8,9 @@ import { AGY_ACP_AGENT_NAME, AGY_CLI_FLAG, AGY_SDK_PROVIDER_ID } from '../../sha
 import { withSessionPrivacy } from '../../shared/session-incognito-context.js';
 import { supportsSessionIncognito } from '../../shared/session-incognito-types.js';
 import {
+  applyHeadlessLinuxAgyAuthEnv,
   createAgyIncognitoEnvSync,
+  HEADLESS_LINUX_AGY_SSH_CONNECTION,
   reclaimOrphanedAgyIncognitoHomes,
   reclaimOrphanedAgyIncognitoHomesSync,
 } from '../../src/agent/agy-incognito-isolation.js';
@@ -118,6 +120,115 @@ describe('AGY Incognito Isolation', () => {
     await isolated.cleanup();
     isolated.cleanupSync();
     expect(existsSync(path.join(agyDir, 'antigravity-oauth-token'))).toBe(true);
+  });
+
+  it('copies antigravity-oauth-token-unified into incognito HOME and applies SSH_CONNECTION only for headless Linux with non-empty unified token', async () => {
+    const fakeRealHome = makeTempDir('imcodes-unified-incog-home-');
+    const agyDir = path.join(fakeRealHome, '.gemini', 'antigravity-cli');
+    mkdirSync(agyDir, { recursive: true });
+    writeFileSync(path.join(agyDir, 'antigravity-oauth-token-unified'), '{"access_token":"unified-tok"}');
+
+    const isolated = createAgyIncognitoEnvSync(fakeRealHome);
+    tempDirs.push(isolated.homeDir);
+
+    const copiedUnified = path.join(isolated.homeDir, '.gemini', 'antigravity-cli', 'antigravity-oauth-token-unified');
+    expect(lstatSync(copiedUnified).isSymbolicLink()).toBe(false);
+    expect(readFileSync(copiedUnified, 'utf8')).toBe('{"access_token":"unified-tok"}');
+
+    const beforeSshConnection = process.env.SSH_CONNECTION;
+    const linuxEnv: Record<string, string | undefined> = { ...isolated.env };
+    expect(applyHeadlessLinuxAgyAuthEnv(linuxEnv, { platform: 'linux' })).toBe(linuxEnv);
+    expect(linuxEnv.SSH_CONNECTION).toBe(HEADLESS_LINUX_AGY_SSH_CONNECTION);
+    expect(process.env.SSH_CONNECTION).toBe(beforeSshConnection);
+
+    // Non-Linux platforms never inject SSH_CONNECTION.
+    expect(applyHeadlessLinuxAgyAuthEnv({ HOME: fakeRealHome }, { platform: 'darwin' }).SSH_CONNECTION).toBeUndefined();
+    expect(applyHeadlessLinuxAgyAuthEnv({ HOME: fakeRealHome }, { platform: 'win32' }).SSH_CONNECTION).toBeUndefined();
+
+    // Existing SSH_* vars are never overridden.
+    expect(applyHeadlessLinuxAgyAuthEnv({ HOME: fakeRealHome, SSH_CONNECTION: '10.0.0.2 1 10.0.0.1 22' }, { platform: 'linux' }).SSH_CONNECTION).toBe('10.0.0.2 1 10.0.0.1 22');
+    expect(applyHeadlessLinuxAgyAuthEnv({ HOME: fakeRealHome, SSH_CLIENT: '10.0.0.2 1 22' }, { platform: 'linux' }).SSH_CONNECTION).toBeUndefined();
+    expect(applyHeadlessLinuxAgyAuthEnv({ HOME: fakeRealHome, SSH_TTY: '/dev/pts/0' }, { platform: 'linux' }).SSH_CONNECTION).toBeUndefined();
+
+    // Missing, 0-byte, or explicitly isolated empty HOME must not inject SSH_CONNECTION.
+    const emptyUnifiedHome = makeTempDir('imcodes-unified-empty-');
+    mkdirSync(path.join(emptyUnifiedHome, '.gemini', 'antigravity-cli'), { recursive: true });
+    writeFileSync(path.join(emptyUnifiedHome, '.gemini', 'antigravity-cli', 'antigravity-oauth-token-unified'), '');
+    expect(applyHeadlessLinuxAgyAuthEnv({ HOME: emptyUnifiedHome }, { platform: 'linux' }).SSH_CONNECTION).toBeUndefined();
+    expect(applyHeadlessLinuxAgyAuthEnv({ HOME: '' }, { platform: 'linux' }).SSH_CONNECTION).toBeUndefined();
+
+    // Incognito ACP child process receives SSH_CONNECTION on headless Linux and copies unified token.
+    const work = makeTempDir('imcodes-unified-acp-work-');
+    const probeLog = path.join(work, 'spawns.jsonl');
+    const script = path.join(work, 'fake-acp.mjs');
+    const binary = path.join(work, 'agy');
+    writeFileSync(script, `
+import readline from 'node:readline';
+import fs from 'node:fs';
+if (process.argv.includes('--help')) { console.log('Usage: agy'); process.exit(0); }
+if (process.argv.includes('--version')) { console.log('1.5.30'); process.exit(0); }
+fs.appendFileSync(process.env.PROBE_LOG, JSON.stringify({
+  home: process.env.HOME,
+  sshConnection: process.env.SSH_CONNECTION ?? null,
+}) + '\\n');
+const send = (obj) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...obj }) + '\\n');
+const rl = readline.createInterface({ input: process.stdin });
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === 'initialize') {
+    send({ id: msg.id, result: {
+      protocolVersion: 1,
+      agentInfo: { name: ${JSON.stringify(AGY_ACP_AGENT_NAME)}, version: '1.5.30' },
+      agentCapabilities: { loadSession: true, sessionCapabilities: { resume: {}, list: {} } },
+    } });
+  } else if (msg.method === 'session/new') {
+    send({ id: msg.id, result: { sessionId: 'acp-unified-1', models: { currentModelId: 'model-a', availableModels: [{ modelId: 'model-a', name: 'Model A' }] } } });
+  } else if (msg.method === 'session/prompt') {
+    send({ id: msg.id, result: { stopReason: 'end_turn' } });
+  } else if (msg.method === 'session/close') {
+    send({ id: msg.id, result: {} });
+  }
+});
+`);
+    writeFileSync(binary, `#!/bin/sh\nexec '${process.execPath}' '${script}' "$@"\n`, { mode: 0o700 });
+
+    const originalPlatform = process.platform;
+    const savedSsh = {
+      SSH_CONNECTION: process.env.SSH_CONNECTION,
+      SSH_CLIENT: process.env.SSH_CLIENT,
+      SSH_TTY: process.env.SSH_TTY,
+    };
+    delete process.env.SSH_CONNECTION;
+    delete process.env.SSH_CLIENT;
+    delete process.env.SSH_TTY;
+    Object.defineProperty(process, 'platform', { value: 'linux', configurable: true });
+    try {
+      const provider = new AgyAcpProvider();
+      providers.push(provider);
+      await withSessionPrivacy('deck_unified_incog', true, () =>
+        provider.connect({ binaryPath: binary, env: { HOME: fakeRealHome, PROBE_LOG: probeLog } }),
+      );
+      const sid = await provider.createSession({
+        sessionKey: 'deck_unified_incog',
+        sessionName: 'deck_unified_incog',
+        cwd: work,
+        agentId: 'model-a',
+        incognito: true,
+      });
+      await provider.send(sid, 'hello');
+      const entries = readFileSync(probeLog, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+      expect(entries).toHaveLength(1);
+      expect(entries[0].home).not.toBe(fakeRealHome);
+      expect(entries[0].sshConnection).toBe(HEADLESS_LINUX_AGY_SSH_CONNECTION);
+      expect(process.env.SSH_CONNECTION).toBeUndefined();
+    } finally {
+      Object.defineProperty(process, 'platform', { value: originalPlatform, configurable: true });
+      for (const [k, v] of Object.entries(savedSsh)) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+    }
   });
 
   it('runs AgyAcpProvider incognito sessions in isolated per-session ACP processes with zero writes to real HOME and removes ephemeral dirs on endSession', async () => {

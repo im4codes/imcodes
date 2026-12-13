@@ -32,6 +32,7 @@ import {
 import { AGY_CLI_PATH_ENV } from '../../shared/agy-agent.js';
 import { formatProviderQuotaLabel } from '../../shared/provider-quota.js';
 import { imcodesStateDir, imcodesStatePath } from '../../src/util/imcodes-state-dir.js';
+import { HEADLESS_LINUX_AGY_SSH_CONNECTION } from '../../src/agent/agy-incognito-isolation.js';
 
 const SAMPLE_PATH = join(__dirname, '../fixtures/agy-usage/sample.tsv');
 const SAMPLE_TSV = readFileSync(SAMPLE_PATH, 'utf8');
@@ -650,6 +651,64 @@ process.stdout.write(${JSON.stringify(SAMPLE_JSON)});
       NO_BROWSER?: string;
     };
     expect(capturedEnv).toEqual({ BROWSER: 'false', NO_BROWSER: '1' });
+  });
+
+  it('passes SSH_CONNECTION to defaultExecAgyProbe on headless Linux only when antigravity-oauth-token-unified is non-empty', async () => {
+    delete process.env[AGY_CLI_PATH_ENV];
+    const probeHome = join(tempDir, 'probe-home');
+    const agyCliDir = join(probeHome, '.gemini', 'antigravity-cli');
+    mkdirSync(agyCliDir, { recursive: true });
+    const envCaptureFile = join(tempDir, 'linux-probe-env.json');
+    const envProbePath = join(tempDir, 'linux-env-probe-agy');
+    writeFileSync(
+      envProbePath,
+      `#!/usr/bin/env node
+const fs = require('node:fs');
+fs.writeFileSync(${JSON.stringify(envCaptureFile)}, JSON.stringify({
+  SSH_CONNECTION: process.env.SSH_CONNECTION ?? null,
+}));
+process.stdout.write(${JSON.stringify(SAMPLE_JSON)});
+`,
+      { mode: 0o755 },
+    );
+    chmodSync(envProbePath, 0o755);
+
+    const originalPlatform = process.platform;
+    const savedSsh = {
+      SSH_CONNECTION: process.env.SSH_CONNECTION,
+      SSH_CLIENT: process.env.SSH_CLIENT,
+      SSH_TTY: process.env.SSH_TTY,
+    };
+    vi.stubEnv('HOME', probeHome);
+    delete process.env.SSH_CONNECTION;
+    delete process.env.SSH_CLIENT;
+    delete process.env.SSH_TTY;
+    Object.defineProperty(process, 'platform', { value: 'linux', configurable: true });
+    try {
+      // Missing unified token -> no SSH_CONNECTION
+      await fetchAgyUsageQuota({ forceRefresh: true, binaryPath: envProbePath });
+      expect(JSON.parse(readFileSync(envCaptureFile, 'utf8'))).toEqual({ SSH_CONNECTION: null });
+
+      // Empty 0-byte unified token -> no SSH_CONNECTION
+      writeFileSync(join(agyCliDir, 'antigravity-oauth-token-unified'), '');
+      await fetchAgyUsageQuota({ forceRefresh: true, binaryPath: envProbePath });
+      expect(JSON.parse(readFileSync(envCaptureFile, 'utf8'))).toEqual({ SSH_CONNECTION: null });
+
+      // Non-empty unified token -> SSH_CONNECTION injected cleanly onto child probe env
+      writeFileSync(join(agyCliDir, 'antigravity-oauth-token-unified'), '{"access_token":"unified"}');
+      await fetchAgyUsageQuota({ forceRefresh: true, binaryPath: envProbePath });
+      expect(JSON.parse(readFileSync(envCaptureFile, 'utf8'))).toEqual({
+        SSH_CONNECTION: HEADLESS_LINUX_AGY_SSH_CONNECTION,
+      });
+      expect(process.env.SSH_CONNECTION).toBeUndefined();
+    } finally {
+      Object.defineProperty(process, 'platform', { value: originalPlatform, configurable: true });
+      for (const [k, v] of Object.entries(savedSsh)) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+      vi.unstubAllEnvs();
+    }
   });
 
   it('captures banked_resets on fetchAgyUsageQuota when present and omits it when absent', async () => {

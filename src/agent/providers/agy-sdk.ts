@@ -70,6 +70,7 @@ import { AgyHistoryReader, hashAgyPrompt } from '../agy-native-history.js';
 import { AgyContextUsage } from '../agy-context-usage.js';
 import { inIncognitoContext } from '../../../shared/session-incognito-context.js';
 import { sessionSystemContractKey, shouldInjectSessionSystemContract } from '../session-system-contract.js';
+import { applyHeadlessLinuxAgyAuthEnv } from '../agy-incognito-isolation.js';
 
 const MODEL_CACHE_TTL_MS = 10 * 60_000;
 const MODEL_PROBE_TIMEOUT_MS = 30_000;
@@ -675,7 +676,7 @@ export class AgySdkProvider implements TransportProvider {
     if (additionalDirs.length > 0) {
       env[pathKey] = [...additionalDirs, currentPath].filter(Boolean).join(delimiter);
     }
-    return env;
+    return applyHeadlessLinuxAgyAuthEnv(env);
   }
 
   private ensureChild(sessionId: string, state: AgySessionState): ChildProcess {

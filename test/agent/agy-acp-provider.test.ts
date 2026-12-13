@@ -28,6 +28,7 @@ import { homedir, tmpdir } from 'node:os';
 import path from 'node:path';
 import {
   hasLocalAgyCredentials,
+  HEADLESS_LINUX_AGY_SSH_CONNECTION,
   resolveEffectiveAgyHome,
 } from '../../src/agent/agy-incognito-isolation.js';
 import { AGY_ACP_SESSION_RPC_TIMEOUT_MS, AgyAcpProvider, createAgyProvider, supportsAgyAcp } from '../../src/agent/providers/agy-acp.js';
@@ -7539,6 +7540,7 @@ describe('AG ACP _meta.antigravity.systemPrompt.append delivery', () => {
 
       // Empty 0-byte token files still report false
       await writeFile(path.join(emptyHome, '.gemini', 'antigravity-cli', 'antigravity-oauth-token'), '');
+      await writeFile(path.join(emptyHome, '.gemini', 'antigravity-cli', 'antigravity-oauth-token-unified'), '');
       await writeFile(path.join(emptyHome, '.gemini', 'oauth_creds.json'), '');
       expect(hasLocalAgyCredentials({ HOME: emptyHome })).toBe(false);
 
@@ -7546,6 +7548,16 @@ describe('AG ACP _meta.antigravity.systemPrompt.append delivery', () => {
       await mkdir(path.join(tokenHome, '.gemini', 'antigravity-cli'), { recursive: true });
       await writeFile(path.join(tokenHome, '.gemini', 'antigravity-cli', 'antigravity-oauth-token'), '{"token":"ok"}');
       expect(hasLocalAgyCredentials({ HOME: tokenHome })).toBe(true);
+
+      // Non-empty antigravity-oauth-token-unified reports true
+      const unifiedHome = await mkdtemp(path.join(tmpdir(), 'imcodes-test-agy-creds-unified-'));
+      try {
+        await mkdir(path.join(unifiedHome, '.gemini', 'antigravity-cli'), { recursive: true });
+        await writeFile(path.join(unifiedHome, '.gemini', 'antigravity-cli', 'antigravity-oauth-token-unified'), '{"token":"unified"}');
+        expect(hasLocalAgyCredentials({ HOME: unifiedHome })).toBe(true);
+      } finally {
+        await rm(unifiedHome, { recursive: true, force: true });
+      }
 
       // Non-empty oauth_creds.json reports true
       await mkdir(path.join(oauthCredsHome, '.gemini'), { recursive: true });
@@ -7957,6 +7969,71 @@ describe('AG ACP _meta.antigravity.systemPrompt.append delivery', () => {
         }
       }
       await rm(baseTmp, { recursive: true, force: true });
+    }
+  });
+
+  it('injects SSH_CONNECTION onto standard AgyAcpProvider child env on headless Linux when antigravity-oauth-token-unified is non-empty', async () => {
+    const work = await mkdtemp(path.join(tmpdir(), 'imcodes-test-agy-acp-linux-auth-'));
+    const envLog = path.join(work, 'spawn-env.json');
+    const binary = path.join(work, 'agy');
+    const script = path.join(work, 'fake-acp.mjs');
+    await mkdir(path.join(work, '.gemini', 'antigravity-cli'), { recursive: true });
+    await writeFile(path.join(work, '.gemini', 'antigravity-cli', 'antigravity-oauth-token-unified'), '{"access_token":"unified"}');
+    await writeFile(script, `
+import readline from 'node:readline';
+import fs from 'node:fs';
+if (process.argv.includes('--help')) { console.log('Usage: agy'); process.exit(0); }
+if (process.argv.includes('--version')) { console.log('1.5.30'); process.exit(0); }
+fs.writeFileSync(${JSON.stringify(envLog)}, JSON.stringify({
+  SSH_CONNECTION: process.env.SSH_CONNECTION ?? null,
+}));
+const send = (obj) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...obj }) + '\\n');
+const rl = readline.createInterface({ input: process.stdin });
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === 'initialize') {
+    send({ id: msg.id, result: {
+      protocolVersion: 1,
+      agentInfo: { name: ${JSON.stringify(AGY_ACP_AGENT_NAME)}, version: '1.5.30' },
+      agentCapabilities: { loadSession: true, sessionCapabilities: { resume: {}, list: {} } },
+    } });
+  } else if (msg.method === 'session/new') {
+    send({ id: msg.id, result: { sessionId: 'acp-linux-1', models: { currentModelId: 'model-a', availableModels: [{ modelId: 'model-a', name: 'Model A' }] } } });
+  } else if (msg.method === 'session/prompt') {
+    send({ id: msg.id, result: { stopReason: 'end_turn' } });
+  } else if (msg.method === 'session/close') {
+    send({ id: msg.id, result: {} });
+  }
+});
+`);
+    await writeFile(binary, `#!/bin/sh\nexec '${process.execPath}' '${script}' "$@"\n`, { mode: 0o700 });
+
+    const originalPlatform = process.platform;
+    const savedSsh = {
+      SSH_CONNECTION: process.env.SSH_CONNECTION,
+      SSH_CLIENT: process.env.SSH_CLIENT,
+      SSH_TTY: process.env.SSH_TTY,
+    };
+    delete process.env.SSH_CONNECTION;
+    delete process.env.SSH_CLIENT;
+    delete process.env.SSH_TTY;
+    Object.defineProperty(process, 'platform', { value: 'linux', configurable: true });
+    const provider = new AgyAcpProvider();
+    resources.push({ provider, root: work });
+    try {
+      await provider.connect({ binaryPath: binary, env: { HOME: work } });
+      const sid = await route(provider, 'deck_test_agy_linux_unified');
+      await provider.send(sid, 'hello');
+      const captured = JSON.parse(await readFile(envLog, 'utf8')) as { SSH_CONNECTION: string | null };
+      expect(captured.SSH_CONNECTION).toBe(HEADLESS_LINUX_AGY_SSH_CONNECTION);
+      expect(process.env.SSH_CONNECTION).toBeUndefined();
+    } finally {
+      Object.defineProperty(process, 'platform', { value: originalPlatform, configurable: true });
+      for (const [k, v] of Object.entries(savedSsh)) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
     }
   });
 });

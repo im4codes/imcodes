@@ -67,6 +67,7 @@ function buildCloudCodeHeaders(bearer: string): Record<string, string> {
  */
 const CREDENTIAL_FALLBACK_FILES = [
   'antigravity-oauth-token',
+  'antigravity-oauth-token-unified',
   'antigravity_cli_creds.json',
   'oauth_creds.json',
 ] as const;

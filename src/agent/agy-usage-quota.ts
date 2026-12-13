@@ -31,6 +31,7 @@ import { isIncognitoSession } from '../../shared/session-incognito-types.js';
 import { execFileOffMain } from '../util/exec-helper.js';
 import { imcodesStateDir, imcodesStatePath } from '../util/imcodes-state-dir.js';
 import logger from '../util/logger.js';
+import { applyHeadlessLinuxAgyAuthEnv } from './agy-incognito-isolation.js';
 
 export { parseAgyUsageBankedResetsJson };
 
@@ -393,13 +394,14 @@ async function defaultExecAgyProbe(
   args: string[],
   options: { timeout: number; cwd: string },
 ): Promise<{ stdout: string; stderr: string }> {
+  const env = applyHeadlessLinuxAgyAuthEnv({
+    ...process.env,
+    BROWSER: 'false',
+    NO_BROWSER: '1',
+  });
   const result = await execFileOffMain(file, args, {
     cwd: options.cwd,
-    env: {
-      ...process.env,
-      BROWSER: 'false',
-      NO_BROWSER: '1',
-    },
+    env,
     timeout: options.timeout,
     maxBuffer: 1024 * 1024,
   });

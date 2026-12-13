@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { withMemoryMcpSessionEnv } from '../../src/agent/providers/getDefaultMcpServers.js';
 import { MEMORY_MCP_ENV_KEYS as E } from '../../shared/memory-mcp-env.js';
 import { IMCODES_SESSION_ENV } from '../../shared/imcodes-send.js';
+import { HEADLESS_LINUX_AGY_SSH_CONNECTION } from '../../src/agent/agy-incognito-isolation.js';
 import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync, mkdirSync, appendFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -1674,5 +1675,46 @@ describe('AgySdkProvider (fake agy process)', () => {
     expect(state.mcpEnv[E.TOOL_CATALOG_MODE]).toBe('static_full');
     const spawnedEnv = (provider as any).spawnEnv(state.env, state.mcpEnv) as Record<string, string>;
     expect(spawnedEnv[E.TOOL_CATALOG_MODE]).toBe('static_full');
+  });
+
+  it('injects SSH_CONNECTION in spawnEnv on headless Linux only when antigravity-oauth-token-unified is non-empty', () => {
+    const originalPlatform = process.platform;
+    const savedSsh = {
+      SSH_CONNECTION: process.env.SSH_CONNECTION,
+      SSH_CLIENT: process.env.SSH_CLIENT,
+      SSH_TTY: process.env.SSH_TTY,
+    };
+    delete process.env.SSH_CONNECTION;
+    delete process.env.SSH_CLIENT;
+    delete process.env.SSH_TTY;
+    Object.defineProperty(process, 'platform', { value: 'linux', configurable: true });
+    try {
+      // Missing unified token -> no SSH_CONNECTION
+      const missingEnv = (provider as any).spawnEnv({ HOME: dir }) as Record<string, string | undefined>;
+      expect(missingEnv.SSH_CONNECTION).toBeUndefined();
+
+      // Empty 0-byte unified token -> no SSH_CONNECTION
+      const agyDir = path.join(dir, '.gemini', 'antigravity-cli');
+      mkdirSync(agyDir, { recursive: true });
+      writeFileSync(path.join(agyDir, 'antigravity-oauth-token-unified'), '');
+      const emptyEnv = (provider as any).spawnEnv({ HOME: dir }) as Record<string, string | undefined>;
+      expect(emptyEnv.SSH_CONNECTION).toBeUndefined();
+
+      // Non-empty unified token -> injects SSH_CONNECTION without mutating process.env
+      writeFileSync(path.join(agyDir, 'antigravity-oauth-token-unified'), '{"access_token":"unified"}');
+      const populatedEnv = (provider as any).spawnEnv({ HOME: dir }) as Record<string, string | undefined>;
+      expect(populatedEnv.SSH_CONNECTION).toBe(HEADLESS_LINUX_AGY_SSH_CONNECTION);
+      expect(process.env.SSH_CONNECTION).toBeUndefined();
+
+      // Existing SSH_CLIENT is respected
+      const withSshClient = (provider as any).spawnEnv({ HOME: dir, SSH_CLIENT: '10.0.0.2 1 22' }) as Record<string, string | undefined>;
+      expect(withSshClient.SSH_CONNECTION).toBeUndefined();
+    } finally {
+      Object.defineProperty(process, 'platform', { value: originalPlatform, configurable: true });
+      for (const [k, v] of Object.entries(savedSsh)) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+    }
   });
 });

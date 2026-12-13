@@ -502,6 +502,17 @@ describe('agy banked resets daemon keyring opt-in, cross-platform reads, list & 
     });
     expect(winToken).toEqual({ accessToken: FAKE_ACCESS_CRED, expired: false });
 
+    const unifiedLinuxToken = await readAgyAccessToken({
+      platform: 'linux',
+      execFile: linuxExecMissing,
+      appDataDir: '/home/dev/.gemini/antigravity-cli',
+      readTextFile: vi.fn(async (p: string) => {
+        if (p === '/home/dev/.gemini/antigravity-cli/antigravity-oauth-token-unified') return FAKE_ACCESS_CRED;
+        throw new Error('ENOENT');
+      }),
+    });
+    expect(unifiedLinuxToken).toEqual({ accessToken: FAKE_ACCESS_CRED, expired: false });
+
     // Unverified generic files (credentials.json / creds.json) MUST NOT be read.
     const genericRead = vi.fn(async (p: string) => {
       if (p.endsWith('/credentials.json') || p.endsWith('/creds.json')) {
