@@ -24,6 +24,8 @@ import { IMCODES_AUTOMATIC_COMPACTION_ENABLED } from '../../shared/automatic-com
 import { CHAT_MESSAGE_ORIGINS } from '../../shared/chat-message-origin.js';
 import { SDK_SUBAGENT_WAKE_CLIENT_MESSAGE_PREFIX } from '../../shared/sdk-subagent-status.js';
 import type { SharedActorEnvelope } from '../../shared/tab-sharing.js';
+import { AGENT_DELEGATION_ACTIVE_NOTIFICATION_MODES, AGENT_DELEGATION_NOTIFICATION_RESULTS } from '../../shared/agent-delegation.js';
+import { MEMORY_MCP_SEND_DELIVERY_MODES } from '../../shared/memory-mcp-contracts.js';
 
 const timelineEmitterEmitMock = vi.hoisted(() => vi.fn());
 const searchLocalMemorySemanticMock = vi.hoisted(() => vi.fn());
@@ -1420,6 +1422,8 @@ describe('TransportSessionRuntime missed ask_question guard', () => {
 
   it('detects missed ask_question turns with high precision while ignoring code blocks and normal replies', () => {
     expect(detectMissedAskQuestionTurn('我现在调用 ask_question。')).toBe(true);
+    expect(detectMissedAskQuestionTurn('我会调用 ask_question。')).toBe(true);
+    expect(detectMissedAskQuestionTurn('我将会用 AskUserQuestion 让你选。')).toBe(true);
     expect(detectMissedAskQuestionTurn('我现在用 ask_question 发给你确认：')).toBe(true);
     expect(detectMissedAskQuestionTurn('下面我通过 AskUserQuestion 发起提问。')).toBe(true);
     expect(detectMissedAskQuestionTurn('I will call ask_question now.')).toBe(true);
@@ -1430,8 +1434,10 @@ describe('TransportSessionRuntime missed ask_question guard', () => {
     // Code spans / fenced code blocks mentioning ask_question must NOT trigger
     expect(detectMissedAskQuestionTurn('You can call `ask_question` or use `AskUserQuestion` in interactive sessions.')).toBe(false);
     expect(detectMissedAskQuestionTurn('Example:\n```ts\n// invoke ask_question here\nawait call("ask_question");\n```\nDone.')).toBe(false);
-    // Third-person / explanatory prose, task markers, progress summaries, and ordinary yes/no must NOT trigger
+    // Third-person / explanatory prose, negation, task markers, progress summaries, and ordinary yes/no must NOT trigger
     expect(detectMissedAskQuestionTurn('The assistant can use ask_question to collect a decision.')).toBe(false);
+    expect(detectMissedAskQuestionTurn('我不会调用 ask_question。')).toBe(false);
+    expect(detectMissedAskQuestionTurn('系统接下来会调用 ask_question。')).toBe(false);
     expect(detectMissedAskQuestionTurn('我昨天用 ask_question 测试过。')).toBe(false);
     expect(detectMissedAskQuestionTurn('我想先总结已经完成的工作：\n1. 修改了 A\n2. 补齐了测试')).toBe(false);
     expect(detectMissedAskQuestionTurn('<!-- IMCODES_TASK READY_FOR_AUDIT tsk_123 -->\n请选择：\n1. A\n2. B')).toBe(false);
@@ -1743,6 +1749,88 @@ describe('TransportSessionRuntime missed ask_question guard', () => {
       expect(mixedParticipant.provider.send).toHaveBeenCalledTimes(1);
     } finally {
       await mixedParticipant.runtime.kill();
+    }
+  });
+
+  it('does not nudge while native append admission is unsettled (both delivered and stale rejection paths)', async () => {
+    // 1. Scheduled SYSTEM append still awaiting notifyActiveDelegation when active turn completes:
+    //    must NOT fire auto-nudge before admission settles; stays clean once accepted.
+    const acceptedCase = setupAskGuardRuntime('deck_main_unsettled_append_ok');
+    let resolveAppendOk!: (value: typeof AGENT_DELEGATION_NOTIFICATION_RESULTS[keyof typeof AGENT_DELEGATION_NOTIFICATION_RESULTS]) => void;
+    acceptedCase.provider.capabilities.activeDelegationNotification = AGENT_DELEGATION_ACTIVE_NOTIFICATION_MODES.NATIVE;
+    acceptedCase.provider.notifyActiveDelegation = vi.fn(
+      () => new Promise((resolve) => {
+        resolveAppendOk = resolve;
+      }),
+    );
+    await acceptedCase.runtime.initialize({ sessionName: 'deck_main_unsettled_append_ok', sessionKey: 'deck_main_unsettled_append_ok' });
+    try {
+      acceptedCase.runtime.send('Owner starts turn', 'owner-1');
+      await waitForProviderSend(acceptedCase.provider);
+
+      // Start an external native append (cron SYSTEM) whose notifyActiveDelegation receipt is delayed.
+      const appendResult = await acceptedCase.runtime.appendExternalMessageToActiveTurn(
+        '<imcodes-cron-control {"scheduleId":"job-1"}></imcodes-cron-control>',
+        'cron:job-1:unsettled',
+        undefined,
+        undefined,
+        {
+          timelineCommitted: true,
+          messageOrigin: CHAT_MESSAGE_ORIGINS.SYSTEM,
+          deliveryMode: MEMORY_MCP_SEND_DELIVERY_MODES.APPEND,
+        },
+      );
+      expect(appendResult).toBe('queued');
+      await vi.waitFor(() => expect(acceptedCase.provider.notifyActiveDelegation).toHaveBeenCalledTimes(1), { timeout: 5_000 });
+
+      // Turn completes while append is still in-flight -> auto-nudge MUST yield (no extra provider.send).
+      acceptedCase.emitComplete('我现在调用 ask_question。');
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      expect(acceptedCase.provider.send).toHaveBeenCalledTimes(1);
+
+      resolveAppendOk(AGENT_DELEGATION_NOTIFICATION_RESULTS.DELIVERED);
+      await vi.waitFor(() => expect(acceptedCase.runtime.pendingCount).toBe(0), { timeout: 5_000 });
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(acceptedCase.provider.send).toHaveBeenCalledTimes(1);
+    } finally {
+      await acceptedCase.runtime.kill();
+    }
+
+    // 2. When the unsettled native append is rejected as STALE after turn completion,
+    //    auto-nudge stays suppressed and original queue-to-new-turn drain semantics proceed cleanly.
+    const rejectedCase = setupAskGuardRuntime('deck_main_unsettled_append_stale');
+    let resolveAppendStale!: (value: typeof AGENT_DELEGATION_NOTIFICATION_RESULTS[keyof typeof AGENT_DELEGATION_NOTIFICATION_RESULTS]) => void;
+    rejectedCase.provider.capabilities.activeDelegationNotification = AGENT_DELEGATION_ACTIVE_NOTIFICATION_MODES.NATIVE;
+    rejectedCase.provider.notifyActiveDelegation = vi.fn(
+      () => new Promise((resolve) => {
+        resolveAppendStale = resolve;
+      }),
+    );
+    await rejectedCase.runtime.initialize({ sessionName: 'deck_main_unsettled_append_stale', sessionKey: 'deck_main_unsettled_append_stale' });
+    try {
+      rejectedCase.runtime.send('Owner starts turn', 'owner-1');
+      await waitForProviderSend(rejectedCase.provider);
+
+      expect(rejectedCase.runtime.send('Follow-up user steer', 'steer-1')).toBe('queued');
+      const appendPromise = rejectedCase.runtime.appendPendingMessagesToActiveTurn(
+        ['steer-1'],
+        'steer-1',
+        undefined,
+        { allowDispatchAsNewTurn: true },
+      );
+      await vi.waitFor(() => expect(rejectedCase.provider.notifyActiveDelegation).toHaveBeenCalledTimes(1), { timeout: 5_000 });
+
+      rejectedCase.emitComplete('我现在调用 ask_question。');
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      expect(rejectedCase.provider.send).toHaveBeenCalledTimes(1);
+
+      resolveAppendStale(AGENT_DELEGATION_NOTIFICATION_RESULTS.STALE);
+      expect(await appendPromise).toEqual({ status: 'dispatched_as_new_turn' });
+      await vi.waitFor(() => expect(rejectedCase.provider.send).toHaveBeenCalledTimes(2), { timeout: 5_000 });
+      const secondPayload = (rejectedCase.provider.send as ReturnType<typeof vi.fn>).mock.calls[1]?.[1];
+      expect(secondPayload?.userMessage).toBe('Follow-up user steer');
+    } finally {
+      await rejectedCase.runtime.kill();
     }
   });
 });

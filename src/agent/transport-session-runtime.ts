@@ -462,11 +462,11 @@ export interface TransportSendMetadata {
 }
 
 const MISSED_ASK_TOOL_NAME_RE = /\b(?:ask_question|AskUserQuestion|request_user_input)\b/gu;
-const MISSED_ASK_ZH_COMMITMENT_RE = /(?:我(?:现在|这就|马上|来|先|将|准备|正要|要去|立刻)?|(?:现在|下面|接下来)(?:我)?(?:直接|马上|就)?)(?:为你|给你|向你)?(?:直接|先|再)?\s*(?:使用|用|通过|调用|发起|发出|发送|发给|发个|发)\s*(?:交互提问工具\s*)?$/u;
-const MISSED_ASK_ZH_ACTION_CONTEXT_RE = /(?:我(?:现在|这就|马上|来|先|将|准备|正要|要去|立刻)?|现在|下面|接下来)/u;
+const MISSED_ASK_ZH_COMMITMENT_RE = /(?:我(?:现在|这就|马上|来|先|将|将会|会|准备|正要|要去|立刻)?|(?:现在|下面|接下来)(?:我)?(?:直接|马上|就|会|将会|将)?)(?:为你|给你|向你)?(?:直接|先|再)?\s*(?:使用|用|通过|调用|发起|发出|发送|发给|发个|发)\s*(?:交互提问工具\s*)?$/u;
+const MISSED_ASK_ZH_ACTION_CONTEXT_RE = /(?:我(?:现在|这就|马上|来|先|将|将会|会|准备|正要|要去|立刻)?|现在|下面|接下来)/u;
 const MISSED_ASK_ZH_SUFFIX_RE = /^\s*(?:给你|为你|发给你|发送|发出|让你选|请你选|给你确认|发起提问|确认一下)/u;
 const MISSED_ASK_EN_COMMITMENT_RE = /(?:^|[\s(])(?:I(?:'ll|'m|\s+am|\s+will|\s+shall)?(?:\s+(?:now|just|directly|go\s+ahead\s+and|going\s+to))?|let\s+me|let's|now)\s+(?:[a-z]+\s+){0,4}?(?:call|calling|invoke|invoking|send|sending|use|using|via|through|trigger|triggering)\s+(?:the\s+)?$/iu;
-const MISSED_ASK_CLAUSE_EXCLUSION_RE = /(?:未|没有|没|漏|不要|无需|不必|不能|无法|如果|若|当|如何|怎么|为何|为什么|昨天|刚才|已经|之前|曾|测试过|调用过|发过|失败|报错|可以|可|应该|应当|需要|必须|能够|助手|模型|系统|without|never|didn't|did\s+not|failed\s+to|forget\s+to|forgot\s+to|how\s+to|why\s|should\s+not|don't|do\s+not|\b(?:can|could|may|might|would|should|assistant|model|system)\b)/iu;
+const MISSED_ASK_CLAUSE_EXCLUSION_RE = /(?:未|没有|没|漏|不会|不用|不再|不调用|不通过|不发送|不发起|不发出|不发|不是|不要|无需|不必|不能|无法|没法|可能|也许|或许|如果|若|当|如何|怎么|为何|为什么|昨天|刚才|已经|之前|曾|测试过|调用过|发过|失败|报错|可以|可|应该|应当|需要|必须|能够|助手|模型|系统|without|never|didn't|did\s+not|failed\s+to|forget\s+to|forgot\s+to|how\s+to|why\s|should\s+not|don't|do\s+not|\b(?:can|could|may|might|would|should|assistant|model|system)\b)/iu;
 const MISSED_ASK_OPTION_LINE_RE = /^(?:[-*•]\s*)?(?:\d{1,2}[.)、]|[A-D][.)、:：])\s+\S/u;
 const MISSED_ASK_RECOMMENDED_BULLET_RE = /^(?:[-*•]\s+).*(?:\(Recommended\)|（推荐）|\(推荐\))/iu;
 const MISSED_ASK_STRONG_CHOICE_PROMPT_RE = /(?:请选择|选哪|你选|选择哪|请(?:你|您)?(?:从.*)?(?:选择|挑选|决定)|(?:你|您)(?:想|要|打算|更倾向|倾向)(?:选|用|采用|如何|怎么)?.*?(?:哪(?:一?个|一种|种|项)|(?:怎样|怎么|如何)[？?])|哪(?:一?个|一种|种|项)方案[？?]|请(?:回复|告知|告诉我).{0,10}(?:选择|编号|序号|选项|方案)|回复\s*[12AB]\s*(?:或|\/)|please\s+(?:choose|select|pick)|which\s+(?:one|option|approach|way|do\s+you\s+(?:want|prefer)|would\s+you\s+like)|choose\s+(?:one|between|from|an?\s+option)|select\s+(?:one|an?\s+option)|pick\s+(?:one|an?\s+option)|reply\s+with\s+(?:your\s+choice|option\s*[12AB]?|1\s+or\s+2|a\s+or\s+b))/iu;
@@ -7451,7 +7451,20 @@ export class TransportSessionRuntime implements SessionRuntime {
     if (this._askQuestionNudgeUsedForTurn) return;
     if (this._status !== 'idle' || this._pendingMessages.length > 0) return;
     if (this._sending || this._activeTurn || !this._providerSessionId) return;
-    if (this.hasActiveTurnWork() || this._capacityRetryTimer !== null || this._recoverableRetryTimer !== null) return;
+    if (
+      this.hasActiveTurnWork()
+      || this._inFlightActiveAppends.size > 0
+      || this._activeAppendFlush !== null
+      || this._pendingAppendFlushTransition !== null
+      || this._pendingThreadRotation
+      || this._pendingBackgroundSubagentWake.size > 0
+      || this._backgroundSubagentWakeTimer !== null
+      || this._pendingAuthorityRetryTimer !== null
+      || this._capacityRetryTimer !== null
+      || this._recoverableRetryTimer !== null
+    ) {
+      return;
+    }
     if (!detectMissedAskQuestionTurn(completed.content)) return;
 
     this._askQuestionNudgeUsedForTurn = true;
