@@ -1341,6 +1341,15 @@ mod tests {
     const TEST_EXE_PATH: &str =
         "/Library/Application Support/aidesk/aiDesk.to by IM.codes.app/Contents/MacOS/aidesk-agent";
 
+    fn test_exe_path() -> String {
+        PathBuf::from(TEST_APP_PATH)
+            .join("Contents")
+            .join("MacOS")
+            .join(crate::remote_desktop::ipc::MACOS_AIDESK_EXECUTABLE)
+            .to_string_lossy()
+            .into_owned()
+    }
+
     #[test]
     fn parse_aidesk_menu_bar_processes_matches_only_user_menu_bar_instances() {
         let ps = format!(
@@ -1688,7 +1697,7 @@ mod tests {
                 ensure_installed_result: Ok(false),
                 installed_version: installed_version.map(str::to_string),
                 ps_outputs: StdMutex::new(Vec::new()),
-                fallback_ps: format!("  515   501 {TEST_EXE_PATH} --aidesk-background\n"),
+                fallback_ps: format!("  515   501 {} --aidesk-background\n", test_exe_path()),
                 running_versions: StdMutex::new(vec![(515, running_ver.map(str::to_string))]),
                 active_connections: AtomicUsize::new(0),
                 activate_on_write: AtomicBool::new(false),
@@ -1961,10 +1970,11 @@ mod tests {
 
         // P0 #1b: Target PID becomes a remote-desktop worker between initial scan and pre-signal re-verification -> NotRunning
         let mutated_pid = MockRefreshHooks::new(Some("200"), Some("100"));
+        let exe = test_exe_path();
         *mutated_pid.ps_outputs.lock().unwrap() = vec![
-            Ok(format!("  515   501 {TEST_EXE_PATH} --aidesk-background\n")),
+            Ok(format!("  515   501 {exe} --aidesk-background\n")),
             Ok(format!(
-                "  515   501 {TEST_EXE_PATH} --aidesk-component-dir=/tmp/rd\n"
+                "  515   501 {exe} --aidesk-component-dir=/tmp/rd\n"
             )),
         ];
         let res = refresh_macos_aidesk_app_with(&mutated_pid, None).await;
