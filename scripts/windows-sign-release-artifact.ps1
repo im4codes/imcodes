@@ -89,8 +89,13 @@ function Parse-ManifestXmlDocument {
 
 function Resolve-ManifestExecutionLevelNode {
   param([Parameter(Mandatory = $true)][xml]$Document)
+  $NsMgr = New-Object System.Xml.XmlNamespaceManager($Document.NameTable)
+  $NsMgr.AddNamespace('asm1', 'urn:schemas-microsoft-com:asm.v1')
+  $NsMgr.AddNamespace('asm2', 'urn:schemas-microsoft-com:asm.v2')
+  $NsMgr.AddNamespace('asm3', 'urn:schemas-microsoft-com:asm.v3')
   $Nodes = $Document.SelectNodes(
-    "/*[local-name()='assembly']/*[local-name()='trustInfo']/*[local-name()='security']/*[local-name()='requestedPrivileges']/*[local-name()='requestedExecutionLevel']"
+    '/asm1:assembly/asm3:trustInfo/asm3:security/asm3:requestedPrivileges/asm3:requestedExecutionLevel | /asm1:assembly/asm2:trustInfo/asm2:security/asm3:requestedPrivileges/asm3:requestedExecutionLevel',
+    $NsMgr
   )
   if ($null -eq $Nodes -or $Nodes.Count -eq 0) {
     throw 'The PE application manifest declares no requestedExecutionLevel.'
@@ -99,19 +104,6 @@ function Resolve-ManifestExecutionLevelNode {
     throw "The PE application manifest must declare exactly one requestedExecutionLevel, found $($Nodes.Count)."
   }
   $Node = $Nodes.Item(0)
-  $ValidAsmNamespaces = @(
-    '',
-    'urn:schemas-microsoft-com:asm.v1',
-    'urn:schemas-microsoft-com:asm.v2',
-    'urn:schemas-microsoft-com:asm.v3'
-  )
-  $Current = $Node
-  while ($null -ne $Current -and $Current.NodeType -eq [System.Xml.XmlNodeType]::Element) {
-    if ($ValidAsmNamespaces -notcontains $Current.NamespaceURI) {
-      throw "The PE application manifest element <$($Current.LocalName)> uses an unexpected namespace: $($Current.NamespaceURI)"
-    }
-    $Current = $Current.ParentNode
-  }
   $LevelAttr = $Node.GetAttributeNode('level')
   if ($null -eq $LevelAttr -or [string]::IsNullOrWhiteSpace($LevelAttr.Value)) {
     throw 'The PE application manifest requestedExecutionLevel declares no level attribute.'

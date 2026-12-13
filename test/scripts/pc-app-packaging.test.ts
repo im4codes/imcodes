@@ -775,6 +775,8 @@ describe('PC App V1 Phase D packaging, afterSign, and verification', () => {
     expect(psScript).toContain('function Assert-ManifestExecutionLevel');
     expect(psScript).toContain('function Set-ManifestExecutionLevel');
     expect(psScript).toContain('[System.Xml.DtdProcessing]::Prohibit');
+    expect(psScript).toContain('/asm1:assembly/asm3:trustInfo/asm3:security/asm3:requestedPrivileges/asm3:requestedExecutionLevel');
+    expect(psScript).toContain('/asm1:assembly/asm2:trustInfo/asm2:security/asm3:requestedPrivileges/asm3:requestedExecutionLevel');
     const buildNodeExeScript = readFileSync('scripts/build-node-exe.mjs', 'utf8');
     expect(buildNodeExeScript).toContain("runWindowsReleaseSigning('Manifest', outPath)");
     expect(buildNodeExeScript).not.toContain("'-RequestedExecutionLevel', 'asInvoker'");
@@ -845,6 +847,56 @@ describe('PC App V1 Phase D packaging, afterSign, and verification', () => {
     </security>
   </trustInfo>
 </assembly>`;
+    const emptyNsExecLevelManifest = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
+    <security>
+      <requestedPrivileges>
+        <requestedExecutionLevel xmlns="" level="asInvoker" uiAccess="false"/>
+      </requestedPrivileges>
+    </security>
+  </trustInfo>
+</assembly>`;
+    const emptyNsPrivManifest = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
+    <security>
+      <requestedPrivileges xmlns="">
+        <requestedExecutionLevel level="asInvoker" uiAccess="false"/>
+      </requestedPrivileges>
+    </security>
+  </trustInfo>
+</assembly>`;
+    const wrongTrustNsManifest = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <trustInfo xmlns="urn:schemas-microsoft-com:asm.v1">
+    <security>
+      <requestedPrivileges xmlns="urn:schemas-microsoft-com:asm.v3">
+        <requestedExecutionLevel level="asInvoker" uiAccess="false"/>
+      </requestedPrivileges>
+    </security>
+  </trustInfo>
+</assembly>`;
+    const emptyRootNsManifest = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<assembly manifestVersion="1.0">
+  <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
+    <security>
+      <requestedPrivileges>
+        <requestedExecutionLevel level="asInvoker" uiAccess="false"/>
+      </requestedPrivileges>
+    </security>
+  </trustInfo>
+</assembly>`;
+    const validAsmV2V3AdminManifest = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <trustInfo xmlns="urn:schemas-microsoft-com:asm.v2">
+    <security>
+      <requestedPrivileges xmlns="urn:schemas-microsoft-com:asm.v3">
+        <requestedExecutionLevel level="requireAdministrator" uiAccess="false"/>
+      </requestedPrivileges>
+    </security>
+  </trustInfo>
+</assembly>`;
 
     const b64 = (s: string) => Buffer.from(s, 'utf8').toString('base64');
     const psScript = `
@@ -861,6 +913,11 @@ $wsXml = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${b
 $caseXml = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${b64(wrongCaseManifest)}'))
 $missingXml = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${b64(missingNodeManifest)}'))
 $dupXml = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${b64(duplicateNodeManifest)}'))
+$emptyExecNsXml = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${b64(emptyNsExecLevelManifest)}'))
+$emptyPrivNsXml = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${b64(emptyNsPrivManifest)}'))
+$wrongTrustNsXml = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${b64(wrongTrustNsManifest)}'))
+$emptyRootNsXml = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${b64(emptyRootNsManifest)}'))
+$v2v3AdminXml = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${b64(validAsmV2V3AdminManifest)}'))
 
 function Expect-Throws([scriptblock]$Action, [string]$Label) {
   $threw = $false
@@ -872,9 +929,14 @@ Expect-Throws { Assert-ManifestExecutionLevel -ManifestXml $decoyXml -ExpectedLe
 Expect-Throws { Assert-ManifestExecutionLevel -ManifestXml $caseXml -ExpectedLevel 'asInvoker' } 'wrong casing asinvoker'
 Expect-Throws { Assert-ManifestExecutionLevel -ManifestXml $missingXml -ExpectedLevel 'asInvoker' } 'missing requestedExecutionLevel node'
 Expect-Throws { Assert-ManifestExecutionLevel -ManifestXml $dupXml -ExpectedLevel 'asInvoker' } 'duplicate requestedExecutionLevel node'
+Expect-Throws { Assert-ManifestExecutionLevel -ManifestXml $emptyExecNsXml -ExpectedLevel 'asInvoker' } 'empty xmlns on requestedExecutionLevel'
+Expect-Throws { Assert-ManifestExecutionLevel -ManifestXml $emptyPrivNsXml -ExpectedLevel 'asInvoker' } 'empty xmlns on requestedPrivileges'
+Expect-Throws { Assert-ManifestExecutionLevel -ManifestXml $wrongTrustNsXml -ExpectedLevel 'asInvoker' } 'asm.v1 xmlns on trustInfo'
+Expect-Throws { Assert-ManifestExecutionLevel -ManifestXml $emptyRootNsXml -ExpectedLevel 'asInvoker' } 'missing asm.v1 xmlns on assembly'
 
 Assert-ManifestExecutionLevel -ManifestXml $wsXml -ExpectedLevel 'asInvoker'
 Assert-ManifestExecutionLevel -ManifestXml $decoyXml -ExpectedLevel 'requireAdministrator'
+Assert-ManifestExecutionLevel -ManifestXml $v2v3AdminXml -ExpectedLevel 'requireAdministrator'
 
 $outPath = '${outManifest.replace(/'/g, "''")}'
 Set-ManifestExecutionLevel -ManifestXml $decoyXml -TargetLevel 'asInvoker' -OutPath $outPath
@@ -884,6 +946,10 @@ $rewrittenDoc = Parse-ManifestXmlDocument -ManifestXml $rewritten
 $node = (Resolve-ManifestExecutionLevelNode -Document $rewrittenDoc).Node
 if ($node.GetAttribute('uiAccess') -cne 'false') { throw 'uiAccess lost' }
 if ($rewritten -notmatch '8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a') { throw 'supportedOS lost' }
+
+Set-ManifestExecutionLevel -ManifestXml $v2v3AdminXml -TargetLevel 'asInvoker' -OutPath $outPath
+$rewrittenV2V3 = Get-Content -LiteralPath $outPath -Raw
+Assert-ManifestExecutionLevel -ManifestXml $rewrittenV2V3 -ExpectedLevel 'asInvoker'
 Write-Output 'PS_MANIFEST_OK'
 `;
     const run = runPowerShell(pwshBin!, psScript);
