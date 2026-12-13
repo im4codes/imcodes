@@ -189,6 +189,7 @@ const CHECKLIST_TOOL_NAMES = new Set([
 // it doesn't render as a stray "< error: <answer>" line in the timeline.
 const askQuestionToolIds = new Set<string>();
 const surfacedAskKinds = new Map<string, { isMcp: boolean }>();
+const emittedAskToolResultKeys = new Set<string>();
 const fallbackAskToolCallIds = new Set<string>();
 const MAX_TRACKED_FILE_TOOLS = 512;
 
@@ -224,7 +225,25 @@ export function markBlockingAskQuestionAnswered(sessionName: string, toolUseId?:
   pendingBlockingAsks.delete(sessionName);
 }
 
-function emitPromotedBlockingAskQuestion(sessionName: string, entry: PendingBlockingAskEntry): void {
+function promotePendingBlockingAsk(
+  sessionName: string,
+  options?: {
+    onlyToolUseId?: string;
+    nowMs?: number;
+  },
+): boolean {
+  const entry = pendingBlockingAsks.get(sessionName);
+  if (!entry) return false;
+  if (options?.onlyToolUseId && entry.toolUseId !== options.onlyToolUseId) return false;
+  const nowMs = options?.nowMs ?? Date.now();
+  if (nowMs - entry.askedAt >= entry.waitMs) {
+    pendingBlockingAsks.delete(sessionName);
+    return false;
+  }
+  const answerer = entry.provider as Partial<InteractiveQuestionAnswerer>;
+  if (answerer.hasPendingQuestion?.(entry.providerSid, entry.toolUseId) === true) {
+    return false;
+  }
   pendingBlockingAsks.delete(sessionName);
   timelineEmitter.emit(sessionName, 'ask.question', {
     toolUseId: entry.toolUseId,
@@ -235,23 +254,6 @@ function emitPromotedBlockingAskQuestion(sessionName: string, entry: PendingBloc
     confidence: 'high',
     eventId: entry.eventId,
   });
-}
-
-function promotePendingBlockingAskIfCompleted(
-  sessionName: string,
-  providerSid: string,
-  provider: TransportProvider,
-  toolUseId: string,
-): boolean {
-  const entry = pendingBlockingAsks.get(sessionName);
-  if (!entry || entry.toolUseId !== toolUseId) return false;
-  const answerer = provider as Partial<InteractiveQuestionAnswerer>;
-  const supportsBlockingQuestion = typeof answerer.resolvePendingQuestion === 'function'
-    || typeof answerer.resolvePendingQuestionAsync === 'function';
-  if (supportsBlockingQuestion && answerer.hasPendingQuestion?.(providerSid, toolUseId) === true) {
-    return false;
-  }
-  emitPromotedBlockingAskQuestion(sessionName, entry);
   return true;
 }
 
@@ -261,18 +263,7 @@ function promotePendingBlockingAskIfCompleted(
  * before `waitMs` elapsed and the provider is no longer paused on it.
  */
 export function promotePrematureBlockingAskQuestion(sessionName: string, nowMs: number = Date.now()): boolean {
-  const entry = pendingBlockingAsks.get(sessionName);
-  if (!entry) return false;
-  if (nowMs - entry.askedAt >= entry.waitMs) {
-    pendingBlockingAsks.delete(sessionName);
-    return false;
-  }
-  const answerer = entry.provider as Partial<InteractiveQuestionAnswerer>;
-  if (answerer.hasPendingQuestion?.(entry.providerSid, entry.toolUseId) === true) {
-    return false;
-  }
-  emitPromotedBlockingAskQuestion(sessionName, entry);
-  return true;
+  return promotePendingBlockingAsk(sessionName, { nowMs });
 }
 
 if (typeof (timelineEmitter as { on?: (cb: (e: { sessionId?: string; type?: string; hidden?: boolean; payload?: Record<string, unknown> }) => void) => unknown }).on === 'function') {
@@ -536,6 +527,12 @@ export function forgetTransportRelaySession(sessionName: string): void {
   }
   for (const key of surfacedAskKinds.keys()) {
     if (key.startsWith(prefix)) surfacedAskKinds.delete(key);
+  }
+  for (const key of emittedAskToolResultKeys) {
+    if (key.startsWith(prefix)) emittedAskToolResultKeys.delete(key);
+  }
+  for (const key of fallbackAskToolCallIds) {
+    if (key.startsWith(prefix)) fallbackAskToolCallIds.delete(key);
   }
   for (const key of pendingFileLikeTools.keys()) {
     if (key.startsWith(prefix)) pendingFileLikeTools.delete(key);
@@ -1120,7 +1117,7 @@ export function wireProviderToRelay(provider: TransportProvider): void {
     const settleExistingSurfacedAsk = (isGenericToolResult: boolean): void => {
       if (tool.status === 'running') {
         if (!isGenericToolResult && tool.nonBlocking === true) {
-          promotePendingBlockingAskIfCompleted(sessionName, providerSid, provider, tool.id);
+          promotePendingBlockingAsk(sessionName, { onlyToolUseId: tool.id });
         }
         return;
       }
@@ -1140,12 +1137,13 @@ export function wireProviderToRelay(provider: TransportProvider): void {
         : '';
       if (nativeAnswerText) {
         markBlockingAskQuestionResolved(sessionName, tool.id);
-        if (isGenericToolResult) {
+        if (!emittedAskToolResultKeys.has(askResultKey)) {
+          rememberBoundedSetId(emittedAskToolResultKeys, askResultKey);
           emitToolResult(sessionName, tool);
         }
         return;
       }
-      promotePendingBlockingAskIfCompleted(sessionName, providerSid, provider, tool.id);
+      promotePendingBlockingAsk(sessionName, { onlyToolUseId: tool.id });
     };
     if (!canonicalAskTool && askQuestionToolIds.has(askResultKey)) {
       settleExistingSurfacedAsk(true);
@@ -1650,6 +1648,8 @@ export const __testing__ = {
     completedFileLikeTools.clear();
     askQuestionToolIds.clear();
     surfacedAskKinds.clear();
+    emittedAskToolResultKeys.clear();
+    fallbackAskToolCallIds.clear();
     pendingBlockingAsks.clear();
     emittedSdkTurnLostRecoveryPhases.clear();
   },

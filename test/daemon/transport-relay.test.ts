@@ -2910,6 +2910,77 @@ describe('transport-relay (timeline-emitter based)', () => {
       expect(pausedAsks[0][2].waitMs).toBe(120_000);
     });
 
+    it('emits tool.result once on canonical ask_question complete with native answer and never promotes expired native waits on late error/empty complete + idle', () => {
+      // 1. Canonical ask_question running -> complete(output='Yes') -> trailing generic tool(output='Yes')
+      const { provider: p1, fireTool: fireTool1, fireComplete: fireComplete1 } = makeMockProvider();
+      wireProviderToRelay(p1);
+      fireTool1('sess-canon-ans', {
+        id: 'acp-canon-ans',
+        name: 'Run ask_question',
+        status: 'running',
+        input: { question: 'Canonical answered?', options: ['Yes', 'No'] },
+      });
+      fireTool1('sess-canon-ans', {
+        id: 'acp-canon-ans',
+        name: 'Run ask_question',
+        status: 'complete',
+        input: { question: 'Canonical answered?', options: ['Yes', 'No'] },
+        output: 'Yes',
+      });
+      // Trailing duplicate generic tool frame must not re-emit tool.result or leak tool.call
+      fireTool1('sess-canon-ans', {
+        id: 'acp-canon-ans',
+        name: 'tool',
+        status: 'complete',
+        output: 'Yes',
+      });
+      fireComplete1('sess-canon-ans', { id: 'msg-canon-end', content: 'done', timestamp: Date.now() });
+
+      const canonAsks = emitMock.mock.calls.filter((c) => c[0] === 'sess-canon-ans' && c[1] === 'ask.question');
+      const canonResults = emitMock.mock.calls.filter((c) => c[0] === 'sess-canon-ans' && c[1] === 'tool.result');
+      const canonCalls = emitMock.mock.calls.filter((c) => c[0] === 'sess-canon-ans' && c[1] === 'tool.call');
+      expect(canonAsks).toHaveLength(1);
+      expect(canonAsks[0][2].waitMs).toBe(120_000);
+      expect(canonResults).toHaveLength(1);
+      expect(canonResults[0][2]).toMatchObject({ toolCallId: 'acp-canon-ans', output: 'Yes' });
+      expect(canonCalls).toHaveLength(0);
+
+      // 2. Native blocking wait expired (> 120_000ms) followed by generic error + onComplete + idle -> zero nonBlocking reopening
+      vi.useFakeTimers();
+      try {
+        vi.setSystemTime(1_797_300_000_000);
+        let paused = true;
+        const { provider: p2, fireTool: fireTool2, fireComplete: fireComplete2 } = makeMockProvider({
+          blockingQuestions: true,
+          isQuestionPending: () => paused,
+        });
+        wireProviderToRelay(p2);
+
+        fireTool2('sess-native-exp', {
+          id: 'tu-exp-err',
+          name: 'AskUserQuestion',
+          status: 'complete',
+          input: { questions: [{ question: 'Expired wait?', options: [{ label: 'A' }] }] },
+        });
+        paused = false;
+        vi.advanceTimersByTime(120_001);
+        fireTool2('sess-native-exp', {
+          id: 'tu-exp-err',
+          name: 'tool',
+          status: 'error',
+          output: 'timeout fallback',
+        });
+        fireComplete2('sess-native-exp', { id: 'msg-exp-end', content: 'continued', timestamp: Date.now() });
+        timelineEmitter.emit('sess-native-exp', 'session.state', { state: 'idle' }, { source: 'daemon', confidence: 'high' });
+
+        const expAsks = emitMock.mock.calls.filter((c) => c[0] === 'sess-native-exp' && c[1] === 'ask.question');
+        expect(expAsks).toHaveLength(1);
+        expect(expAsks[0][2].waitMs).toBe(120_000);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
     it('keeps completed, explicit nonBlocking, running MCP ask_user, and non-paused InteractiveQuestionAnswerer calls nonBlocking=true', () => {
       const { provider, fireTool } = makeMockProvider();
       wireProviderToRelay(provider);

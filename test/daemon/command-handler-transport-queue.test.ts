@@ -10354,6 +10354,56 @@ describe('handleWebCommand transport queue behavior', () => {
         askToolUseId: 'acp-still-running',
       }));
       expect(cancel).toHaveBeenCalledTimes(1);
+
+      // 4. Both canonical ask_question complete(output='Yes') AND generic tool(output='Yes') settle the ledger
+      //    so late ask.answer('No') returns mismatch with send 0 and cancel 0.
+      for (const [label, emitTerminalAnswer] of [
+        ['canonical', (id: string) => {
+          onToolCb?.('deck_transport_brain', {
+            id,
+            name: 'Run ask_question',
+            status: 'complete',
+            input: { question: 'Canonical settle?', options: ['Yes', 'No'] },
+            output: 'Yes',
+          });
+        }],
+        ['generic_tool', (id: string) => {
+          onToolCb?.('deck_transport_brain', {
+            id,
+            name: 'tool',
+            status: 'complete',
+            output: 'Yes',
+          });
+        }],
+      ] as const) {
+        send.mockClear();
+        cancel.mockClear();
+        const ansId = `acp-answered-${label}`;
+        onToolCb?.('deck_transport_brain', {
+          id: ansId,
+          name: 'Run ask_question',
+          status: 'running',
+          input: { question: `Answered ${label}?`, options: ['Yes', 'No'] },
+        });
+        emitTerminalAnswer(ansId);
+
+        expect(emittedHistory.filter((e) => e.type === 'tool.result' && e.payload.toolCallId === ansId)).toHaveLength(1);
+        const lateCmd = `cmd-acp-late-after-${label}`;
+        handleWebCommand({
+          type: ASK_ANSWER_COMMAND,
+          sessionName: 'deck_transport_brain',
+          toolUseId: ansId,
+          commandId: lateCmd,
+          answer: 'No',
+        }, serverLink as any);
+        await flushAsync();
+        expect(send).not.toHaveBeenCalled();
+        expect(cancel).toHaveBeenCalledTimes(0);
+        expect(ackCalls(lateCmd)).toEqual([expect.objectContaining({
+          status: 'error',
+          error: ASK_ANSWER_ACK_ERRORS.QUESTION_MISMATCH,
+        })]);
+      }
     });
   });
 
