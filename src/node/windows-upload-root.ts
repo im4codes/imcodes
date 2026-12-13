@@ -27,12 +27,13 @@ import { randomBytes } from 'node:crypto';
 import { constants as fsConstants } from 'node:fs';
 import { copyFile, lstat, mkdir, open, rename, unlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { dirname, basename, join, posix, resolve, win32 } from 'node:path';
+import { isAbsolute, dirname, join, posix, relative, resolve, win32 } from 'node:path';
 import {
   FS_RIGHTS,
   REQUIRED_FULL_CONTROL,
   REQUIRED_SIDS,
   evaluateAclReport,
+  parseAclJson,
   readCredentialDirAcl,
   type AclCheckResult,
   type AclReport,
@@ -530,17 +531,22 @@ ${userRuleLine}
 `.trim();
 }
 
-function createProtectedDirAtomicallyViaDotNet(dirPath: string, readExecuteUserSid?: string): void {
+function createProtectedDirAtomicallyViaDotNet(dirPath: string, readExecuteUserSid?: string): boolean {
   const escaped = dirPath.replaceAll("'", "''");
   const script = `
 ${WIN_HANDLE_VERIFY_PRELUDE}
 $p = '${escaped}'
 ${buildDirectorySecurityBlock(readExecuteUserSid)}
 $sd = $sec.GetSecurityDescriptorBinaryForm()
-[void][ImcodesWinUploadHandle]::CreateDirectoryWithSecurity($p, $sd)
+$created = [ImcodesWinUploadHandle]::CreateDirectoryWithSecurity($p, $sd)
+if (-not $created) {
+  'already_exists'
+  exit 0
+}
 [ImcodesWinUploadHandle]::ApplySecurityToPinnedHandle($p, $sd, $true)
+'created'
 `.trim();
-  runPowerShell(script);
+  return runPowerShell(script).trim() === 'created';
 }
 
 function applyProtectedAclViaDotNet(dirPath: string, readExecuteUserSid?: string): void {
@@ -598,47 +604,23 @@ export async function ensureWindowsUserUploadDirSecured(
   ));
   const verifyFinalPath = deps.verifyFinalPath ?? ((p: string) => verifyFinalPathDefault(p));
 
-  // Step 1: Walk ancestors from volume root down to ProgramData before inspecting/creating partitionDir.
-  await assertNoReparsePointsFromRoot(win32.dirname(partitionDir), { ...deps, statImpl, hasReparsePoint }, { requireAllExist: true });
-
-  // Step 2: Secure/verify partitionDir strictly BEFORE creating or touching any <userSid> subdirectory.
-  const existingPartition = await statImpl(partitionDir);
-  if (existingPartition) {
-    if (existingPartition.isSymbolicLink() || await hasReparsePoint(partitionDir) || !existingPartition.isDirectory()) {
+  const verifyUntakenExistingPartition = async (): Promise<void> => {
+    const existing = await statImpl(partitionDir);
+    if (!existing || existing.isSymbolicLink() || await hasReparsePoint(partitionDir) || !existing.isDirectory()) {
       throw new Error(`windows_upload_reparse_point_refused:${partitionDir}`);
     }
     if (!(await verifyFinalPath(partitionDir))) {
       throw new Error(`windows_upload_reparse_point_refused:${partitionDir}`);
     }
-    // Pre-verify existing partitionDir BEFORE taking any ownership/ACL/child action so we refuse untrusted dirs.
     const existingParentCheck = await verifyParentAcl(partitionDir);
     if (!existingParentCheck.ok) {
       throw new Error(`windows_upload_untrusted_existing_parent:${existingParentCheck.reason}`);
     }
-  } else {
-    if (!deps.mkdirImpl && !deps.applyParentAcl && process.platform === 'win32') {
-      createProtectedDirAtomicallyViaDotNet(partitionDir);
-    } else {
-      await mkdirImpl(partitionDir);
-      const created = await statImpl(partitionDir);
-      if (!created || created.isSymbolicLink() || await hasReparsePoint(partitionDir) || !created.isDirectory()) {
-        throw new Error(`windows_upload_reparse_point_refused:${partitionDir}`);
-      }
-      await applyParentAcl(partitionDir);
-    }
-    if (await hasReparsePoint(partitionDir) || !(await verifyFinalPath(partitionDir))) {
-      throw new Error(`windows_upload_reparse_point_refused:${partitionDir}`);
-    }
-    const createdParentCheck = await verifyParentAcl(partitionDir);
-    if (!createdParentCheck.ok) {
-      throw new Error(`windows_upload_parent_acl_insecure:${createdParentCheck.reason}`);
-    }
-  }
+  };
 
-  // Step 3: Only after partitionDir is verified safe, create/verify <userSid> subdirectory.
-  const existingUserDir = await statImpl(userUploadDir);
-  if (existingUserDir) {
-    if (existingUserDir.isSymbolicLink() || await hasReparsePoint(userUploadDir) || !existingUserDir.isDirectory()) {
+  const verifyAndSecureExistingUserDir = async (): Promise<void> => {
+    const existing = await statImpl(userUploadDir);
+    if (!existing || existing.isSymbolicLink() || await hasReparsePoint(userUploadDir) || !existing.isDirectory()) {
       throw new Error(`windows_upload_reparse_point_refused:${userUploadDir}`);
     }
     if (!(await verifyFinalPath(userUploadDir))) {
@@ -649,16 +631,76 @@ export async function ensureWindowsUserUploadDirSecured(
       throw new Error(`windows_upload_untrusted_existing_user_dir:${existingOwner}`);
     }
     await applyAcl(userUploadDir, userSid);
+  };
+
+  // Step 1: Walk ancestors from volume root down to ProgramData before inspecting/creating partitionDir.
+  await assertNoReparsePointsFromRoot(win32.dirname(partitionDir), { ...deps, statImpl, hasReparsePoint }, { requireAllExist: true });
+
+  // Step 2: Secure/verify partitionDir strictly BEFORE creating or touching any <userSid> subdirectory.
+  // If creation loses a race (EEXIST / ERROR_ALREADY_EXISTS), NEVER overwrite security before verifying trust!
+  const existingPartition = await statImpl(partitionDir);
+  if (existingPartition) {
+    await verifyUntakenExistingPartition();
   } else {
-    if (!deps.mkdirImpl && !deps.applyAcl && process.platform === 'win32') {
-      createProtectedDirAtomicallyViaDotNet(userUploadDir, userSid);
-    } else {
-      await mkdirImpl(userUploadDir);
-      const created = await statImpl(userUploadDir);
-      if (!created || created.isSymbolicLink() || await hasReparsePoint(userUploadDir) || !created.isDirectory()) {
-        throw new Error(`windows_upload_reparse_point_refused:${userUploadDir}`);
+    let createdPartition = false;
+    if (!deps.mkdirImpl && !deps.applyParentAcl && process.platform === 'win32') {
+      createdPartition = createProtectedDirAtomicallyViaDotNet(partitionDir);
+      if (!createdPartition) {
+        await verifyUntakenExistingPartition();
       }
-      await applyAcl(userUploadDir, userSid);
+    } else {
+      try {
+        await mkdirImpl(partitionDir);
+        createdPartition = true;
+      } catch (err) {
+        if ((err as { code?: unknown } | null)?.code !== 'EEXIST') throw err;
+        await verifyUntakenExistingPartition();
+      }
+      if (createdPartition) {
+        const created = await statImpl(partitionDir);
+        if (!created || created.isSymbolicLink() || await hasReparsePoint(partitionDir) || !created.isDirectory()) {
+          throw new Error(`windows_upload_reparse_point_refused:${partitionDir}`);
+        }
+        await applyParentAcl(partitionDir);
+      }
+    }
+    if (createdPartition) {
+      if (await hasReparsePoint(partitionDir) || !(await verifyFinalPath(partitionDir))) {
+        throw new Error(`windows_upload_reparse_point_refused:${partitionDir}`);
+      }
+      const createdParentCheck = await verifyParentAcl(partitionDir);
+      if (!createdParentCheck.ok) {
+        throw new Error(`windows_upload_parent_acl_insecure:${createdParentCheck.reason}`);
+      }
+    }
+  }
+
+  // Step 3: Only after partitionDir is verified safe, create/verify <userSid> subdirectory.
+  const existingUserDir = await statImpl(userUploadDir);
+  if (existingUserDir) {
+    await verifyAndSecureExistingUserDir();
+  } else {
+    let createdUserDir = false;
+    if (!deps.mkdirImpl && !deps.applyAcl && process.platform === 'win32') {
+      createdUserDir = createProtectedDirAtomicallyViaDotNet(userUploadDir, userSid);
+      if (!createdUserDir) {
+        await verifyAndSecureExistingUserDir();
+      }
+    } else {
+      try {
+        await mkdirImpl(userUploadDir);
+        createdUserDir = true;
+      } catch (err) {
+        if ((err as { code?: unknown } | null)?.code !== 'EEXIST') throw err;
+        await verifyAndSecureExistingUserDir();
+      }
+      if (createdUserDir) {
+        const created = await statImpl(userUploadDir);
+        if (!created || created.isSymbolicLink() || await hasReparsePoint(userUploadDir) || !created.isDirectory()) {
+          throw new Error(`windows_upload_reparse_point_refused:${userUploadDir}`);
+        }
+        await applyAcl(userUploadDir, userSid);
+      }
     }
   }
 
@@ -740,6 +782,63 @@ export function extractUserSidFromUploadPath(targetPath: string): string | null 
   return isValidWindowsUserSid(candidate) ? candidate : null;
 }
 
+const EFFECTIVE_FILE_ACL_QUERY_SCRIPT = `
+$ErrorActionPreference = 'Stop'
+$p = $null # substituted with a single-quoted literal by buildEffectiveFileAclQueryScript
+$a = Get-Acl -LiteralPath $p -ErrorAction Stop
+function Get-Rights {
+  param([System.Security.AccessControl.AuthorizationRuleCollection]$rules)
+  $out = New-Object System.Collections.Generic.List[Object]
+  foreach ($r in $rules) {
+    $rights = 0
+    $t = $r.AccessControlType.ToString()
+    $isAllow = ($t -eq 'Allow')
+    $inherit = $r.IsInherited
+    $type = $r.GetType().Name
+    if ($type -eq 'FileSystemAccessRule') { $rights = [int]$r.FileSystemRights }
+    elseif ($type -eq 'GenericAccessRule') {
+      $flags = [int]$r.FileSystemRights
+      if (($flags -band 0x10000000) -ne 0) { $rights = $rights -bor 0x1f01ff }
+      if (($flags -band 0x80000000) -ne 0) { $rights = $rights -bor 0x120089 }
+      if (($flags -band 0x40000000) -ne 0) { $rights = $rights -bor 0x100116 }
+      if (($flags -band 0x20000000) -ne 0) { $rights = $rights -bor 0x1200a0 }
+    }
+    else { throw "unsupported ACL rule type: $type" }
+    $out.Add(@{
+      sid = [Security.Principal.SecurityIdentifier]::new($r.IdentityReference.Value).Value
+      isAllow = $isAllow
+      inherited = $inherit
+      rights = $rights
+    })
+  }
+  , $out
+}
+[pscustomobject]@{
+  path = $p
+  owner = $a.GetOwner([Security.Principal.SecurityIdentifier]).Value
+  protectedDacl = $a.AreAccessRulesProtected
+  principals = Get-Rights -rules $a.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier])
+} | ConvertTo-Json -Depth 6 -Compress
+`.trim();
+
+export function buildEffectiveFileAclQueryScript(filePath: string): string {
+  const escaped = filePath.replaceAll("'", "''");
+  return EFFECTIVE_FILE_ACL_QUERY_SCRIPT.replace(
+    '$p = $null # substituted with a single-quoted literal by buildEffectiveFileAclQueryScript',
+    `$p = '${escaped}'`,
+  );
+}
+
+/** Read effective (both explicit and inherited) DACL ACEs for uploaded files under `<userSid>`. */
+export function readEffectiveFileAcl(filePath: string): AclReport {
+  return parseAclJson(runPowerShell(buildEffectiveFileAclQueryScript(filePath)));
+}
+
+export function isPathInsideUploadServiceRoot(targetPath: string, serviceDir: string): boolean {
+  const rel = relative(resolve(serviceDir), resolve(targetPath));
+  return Boolean(rel && rel !== '.' && !rel.startsWith('..') && !isAbsolute(rel));
+}
+
 export async function verifyWindowsPublishedFileAcl(
   filePath: string,
   userSid?: string,
@@ -758,7 +857,7 @@ export async function verifyWindowsPublishedFileAcl(
   }
   if (process.platform !== 'win32') return true;
   if (!sid) return false;
-  const res = evaluatePublishedFileAclReport(readCredentialDirAcl(filePath), sid);
+  const res = evaluatePublishedFileAclReport(readEffectiveFileAcl(filePath), sid);
   return res.ok;
 }
 
@@ -767,9 +866,9 @@ export async function verifyWindowsPublishedFileAcl(
  *
  * Cross-root `rename` on same-volume NTFS preserves the source security descriptor
  * (SYSTEM + Administrators only), leaving the interactive user unable to read the file.
- * Instead, always create a fresh sibling file exclusively inside the destination directory,
- * enforce/verify `<userSid>:RX` on the new file, atomically rename within the destination
- * directory, verify again, and only then unlink the private staged copy.
+ * Instead, always create a fresh short-named sibling file exclusively inside the destination
+ * directory, enforce/verify `<userSid>:RX` on the new file, atomically rename within the
+ * destination directory, verify again, and only then unlink the private staged copy.
  */
 export async function publishWindowsCrossRootFile(
   srcPath: string,
@@ -778,7 +877,7 @@ export async function publishWindowsCrossRootFile(
 ): Promise<void> {
   const destDir = dirname(resolve(destPath));
   await mkdir(destDir, { recursive: true });
-  const siblingTemp = join(destDir, `.${basename(destPath)}.publish-${randomBytes(8).toString('hex')}.part`);
+  const siblingTemp = join(destDir, `.imcodes-${randomBytes(12).toString('hex')}.tmp`);
   let publishedDest = false;
   try {
     await copyFile(srcPath, siblingTemp, fsConstants.COPYFILE_EXCL);

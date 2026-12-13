@@ -3,7 +3,7 @@ import { mkdir, open, readdir, readFile, stat, statfs, unlink, rename, writeFile
 import type { FileHandle } from 'node:fs/promises';
 import path from 'node:path';
 import logger from '../util/logger.js';
-import { publishWindowsCrossRootFile } from '../node/windows-upload-root.js';
+import { isPathInsideUploadServiceRoot, publishWindowsCrossRootFile } from '../node/windows-upload-root.js';
 import {
   DIRECT_CONNECTIVITY_RUNTIME_ERROR,
   DIRECT_CONNECTIVITY_RUNTIME_STATE,
@@ -572,14 +572,13 @@ function isValidDirectUploadFinalPath(
 }
 
 async function moveFileSafely(srcPath: string, destPath: string): Promise<void> {
-  const destDir = path.dirname(path.resolve(destPath));
   const serviceDir = path.resolve(servicePrivateUploadDir());
-  if (destDir === serviceDir) {
-    await mkdir(destDir, { recursive: true });
+  if (isPathInsideUploadServiceRoot(destPath, serviceDir)) {
+    await mkdir(path.dirname(path.resolve(destPath)), { recursive: true });
     await rename(srcPath, destPath);
     return;
   }
-  // Cross-root or nested destination publish: never rename directly across permission
+  // Cross-root publish into a user-readable partition: never rename across permission
   // boundaries because same-volume NTFS moves retain the service-private ACL.
   await publishWindowsCrossRootFile(srcPath, destPath);
 }

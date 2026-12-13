@@ -5,18 +5,26 @@ import { createServer as createNetServer, type Socket } from 'node:net';
 import { networkInterfaces, tmpdir } from 'node:os';
 import { join, win32 } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { FS_RIGHTS, evaluateAclReport, type AclReport } from '../../src/node/windows-security.js';
+import {
+  FS_RIGHTS,
+  buildCredentialAclQueryScript,
+  evaluateAclReport,
+  parseAclJson,
+  type AclReport,
+} from '../../src/node/windows-security.js';
 import {
   WINDOWS_ADMINISTRATORS_SID,
   WINDOWS_SYSTEM_SID,
   WINDOWS_USER_READ_EXECUTE,
   __setWindowsPublishedFileVerifierForTests,
   assertNoReparsePointsFromRoot,
+  buildEffectiveFileAclQueryScript,
   ensureWindowsUserUploadDirSecured,
   ensureWindowsUserUploadRoot,
   evaluatePublishedFileAclReport,
   evaluateUploadDirAclReport,
   isIsolatedWindowsHomeOverride,
+  isPathInsideUploadServiceRoot,
   isValidWindowsUserSid,
   publishWindowsCrossRootFile,
   resolveWindowsUserUploadPath,
@@ -300,6 +308,59 @@ describe('Windows LocalSystem upload staging root (Option 1 partition)', () => {
       verifyFinalPath: async () => true,
     })).rejects.toThrow(`windows_upload_untrusted_existing_user_dir:${ALICE_SID}`);
     expect(untrustedApplyUser).not.toHaveBeenCalled();
+
+    // Creation race: statImpl initially sees partition missing -> mkdir throws EEXIST (untrusted existing dir) ->
+    // MUST route back into verifyUntakenExistingPartition and reject BEFORE applyParentAcl, child mkdir, or applyAcl!
+    let racedPartitionCreated = false;
+    const raceMkdirPaths: string[] = [];
+    const raceApplyParent = vi.fn();
+    const raceApplyUser = vi.fn();
+    await expect(ensureWindowsUserUploadDirSecured(ALICE_SID, {
+      statImpl: async (p) => {
+        if (p === 'C:\\' || p === 'C:\\ProgramData') return { isDirectory: () => true, isSymbolicLink: () => false };
+        if (p === 'C:\\ProgramData\\imcodes-node-uploads' && racedPartitionCreated) {
+          return { isDirectory: () => true, isSymbolicLink: () => false };
+        }
+        return null;
+      },
+      hasReparsePoint: async () => false,
+      mkdirImpl: async (p) => {
+        raceMkdirPaths.push(p);
+        racedPartitionCreated = true;
+        throw Object.assign(new Error('EEXIST'), { code: 'EEXIST' });
+      },
+      applyParentAcl: raceApplyParent,
+      verifyParentAcl: async (dir) => evaluateAclReport(makePartitionAclReport(dir, { owner: ALICE_SID })),
+      applyAcl: raceApplyUser,
+      verifyFinalPath: async () => true,
+    })).rejects.toThrow(/windows_upload_untrusted_existing_parent:/);
+    expect(raceMkdirPaths).toEqual(['C:\\ProgramData\\imcodes-node-uploads']);
+    expect(raceApplyParent).not.toHaveBeenCalled();
+    expect(raceApplyUser).not.toHaveBeenCalled();
+
+    // Child directory EEXIST race with untrusted owner MUST fail BEFORE applyAcl!
+    let racedUserCreated = false;
+    await expect(ensureWindowsUserUploadDirSecured(ALICE_SID, {
+      statImpl: async (p) => {
+        if (p === 'C:\\' || p === 'C:\\ProgramData' || p === 'C:\\ProgramData\\imcodes-node-uploads') {
+          return { isDirectory: () => true, isSymbolicLink: () => false };
+        }
+        if (p === expected && racedUserCreated) {
+          return { isDirectory: () => true, isSymbolicLink: () => false };
+        }
+        return null;
+      },
+      hasReparsePoint: async () => false,
+      verifyParentAcl: async (dir) => evaluateAclReport(makePartitionAclReport(dir)),
+      mkdirImpl: async () => {
+        racedUserCreated = true;
+        throw Object.assign(new Error('EEXIST'), { code: 'EEXIST' });
+      },
+      verifyUserOwner: async () => ALICE_SID,
+      applyAcl: raceApplyUser,
+      verifyFinalPath: async () => true,
+    })).rejects.toThrow(`windows_upload_untrusted_existing_user_dir:${ALICE_SID}`);
+    expect(raceApplyUser).not.toHaveBeenCalled();
 
     // Reparse-point at C:\ProgramData ancestor MUST fail closed BEFORE mkdir or ACL writes
     const aclOnJunction = vi.fn();
@@ -1169,5 +1230,195 @@ describe('Windows LocalSystem upload staging root (Option 1 partition)', () => {
     expect(boot3.handler.lookupAttachmentByClientUploadId('cid-forged-dest')).toBeUndefined();
     await expect(access(join(adminDest, 'forged.txt'))).rejects.toThrow();
     vi.doUnmock('node-datachannel');
+  });
+
+  it('reads inherited ACEs for regular/relay uploads without weakening credential checks, keeps same-root nested renames atomic, and supports 240-byte filenames', async () => {
+    // Credential ACL query MUST keep ($true, $false) while effective file ACL query uses ($true, $true)
+    expect(buildCredentialAclQueryScript('C:\\ProgramData\\imcodes-node')).toContain('GetAccessRules($true, $false,');
+    expect(buildEffectiveFileAclQueryScript('C:\\ProgramData\\imcodes-node-uploads\\sid\\f.txt')).toContain('GetAccessRules($true, $true,');
+
+    // Parse inherited-only ACEs as produced by NTFS inheritance on writeFile / createWriteStream uploads
+    const inheritedOnlyReport = parseAclJson(JSON.stringify({
+      path: 'C:\\ProgramData\\imcodes-node-uploads\\S-1-5-21-1000-2000-3000-1001\\upl\\note.txt',
+      owner: WINDOWS_SYSTEM_SID,
+      protectedDacl: false,
+      principals: [
+        { sid: WINDOWS_SYSTEM_SID, isAllow: true, inherited: true, rights: FS_RIGHTS.FullControl },
+        { sid: WINDOWS_ADMINISTRATORS_SID, isAllow: true, inherited: true, rights: FS_RIGHTS.FullControl },
+        { sid: ALICE_SID, isAllow: true, inherited: true, rights: WINDOWS_USER_READ_EXECUTE },
+      ],
+    }));
+    expect(evaluatePublishedFileAclReport(inheritedOnlyReport, ALICE_SID).ok).toBe(true);
+    expect(evaluatePublishedFileAclReport({
+      ...inheritedOnlyReport,
+      principals: [
+        ...inheritedOnlyReport.principals,
+        { sid: BOB_SID, isAllow: true, inherited: true, rights: FS_RIGHTS.ReadData },
+      ],
+    }, ALICE_SID).reason).toMatch(/^unauthorized_allow:/);
+
+    const root = await mkdtemp(join(tmpdir(), 'imcodes-win-r3-p0-'));
+    cleanupDirs.push(root);
+    const aliceUploads = join(root, 'ProgramData', 'imcodes-node-uploads', ALICE_SID);
+    const serviceUploads = join(process.env.IMCODES_HOME!, 'uploads');
+    await mkdir(aliceUploads, { recursive: true });
+    await mkdir(serviceUploads, { recursive: true });
+
+    // Exercise BOTH handleFileUpload and handleFileUploadFetch with inherited-only ACL verifier
+    const payload = Buffer.from('inherited-ace-ok', 'utf8');
+    const server = createServer((req, res) => {
+      if (req.url === '/inherited.txt') {
+        res.writeHead(200, { 'content-type': 'text/plain', 'content-length': String(payload.length) });
+        res.end(payload);
+        return;
+      }
+      res.writeHead(404).end();
+    });
+    httpServers.push(server);
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const port = (server.address() as { port: number }).port;
+
+    vi.resetModules();
+    const { __setWindowsPublishedFileVerifierForTests: setHook1 } = await import('../../src/node/windows-upload-root.js');
+    setHook1((_p, sid) => evaluatePublishedFileAclReport({ ...inheritedOnlyReport, path: _p }, sid));
+    const transfer = await import('../../src/daemon/file-transfer-handler.js');
+    transfer.__setWindowsUploadRootResolverForTests(async () => aliceUploads);
+
+    const inlineDone: Array<Record<string, unknown>> = [];
+    await transfer.handleFileUpload({
+      type: FILE_TRANSFER_MSG.UPLOAD,
+      uploadId: 'r3-inline-inherited',
+      filename: `${'1'.repeat(32)}.txt`,
+      originalName: 'inline-inherited.txt',
+      mime: 'text/plain',
+      size: payload.length,
+      content: payload.toString('base64'),
+    }, { send: (m) => inlineDone.push(m as Record<string, unknown>) });
+    expect(inlineDone).toContainEqual(expect.objectContaining({ type: FILE_TRANSFER_MSG.UPLOAD_DONE }));
+
+    const relayDone: Array<Record<string, unknown>> = [];
+    await transfer.handleFileUploadFetch({
+      type: FILE_TRANSFER_MSG.UPLOAD_FETCH,
+      uploadId: 'r3-relay-inherited',
+      filename: `${'2'.repeat(32)}.txt`,
+      originalName: 'relay-inherited.txt',
+      mime: 'text/plain',
+      size: payload.length,
+      downloadUrl: `http://127.0.0.1:${port}/inherited.txt`,
+    }, { send: (m) => relayDone.push(m as Record<string, unknown>) });
+    expect(relayDone).toContainEqual(expect.objectContaining({ type: FILE_TRANSFER_MSG.UPLOAD_DONE }));
+
+    // Extra inherited principal MUST cause both paths to fail closed with UPLOAD_ERROR
+    setHook1((_p, sid) => evaluatePublishedFileAclReport({
+      ...inheritedOnlyReport,
+      principals: [
+        ...inheritedOnlyReport.principals,
+        { sid: BOB_SID, isAllow: true, inherited: true, rights: FS_RIGHTS.ReadData },
+      ],
+    }, sid));
+    const inlineDenied: Array<Record<string, unknown>> = [];
+    await transfer.handleFileUpload({
+      type: FILE_TRANSFER_MSG.UPLOAD,
+      uploadId: 'r3-inline-denied',
+      filename: `${'3'.repeat(32)}.txt`,
+      originalName: 'denied.txt',
+      mime: 'text/plain',
+      size: payload.length,
+      content: payload.toString('base64'),
+    }, { send: (m) => inlineDenied.push(m as Record<string, unknown>) });
+    expect(inlineDenied).toContainEqual(expect.objectContaining({ type: FILE_TRANSFER_MSG.UPLOAD_ERROR }));
+
+    const relayDenied: Array<Record<string, unknown>> = [];
+    await transfer.handleFileUploadFetch({
+      type: FILE_TRANSFER_MSG.UPLOAD_FETCH,
+      uploadId: 'r3-relay-denied',
+      filename: `${'4'.repeat(32)}.txt`,
+      originalName: 'denied-relay.txt',
+      mime: 'text/plain',
+      size: payload.length,
+      downloadUrl: `http://127.0.0.1:${port}/inherited.txt`,
+    }, { send: (m) => relayDenied.push(m as Record<string, unknown>) });
+    expect(relayDenied).toContainEqual(expect.objectContaining({ type: FILE_TRANSFER_MSG.UPLOAD_ERROR }));
+    setHook1(null);
+
+    // P0 #3: isPathInsideUploadServiceRoot classifies nested service-root paths as same-root,
+    // and publishWindowsCrossRootFile uses a short 37-byte sibling temp for 240-byte filenames!
+    const longName = `${'x'.repeat(236)}.txt`;
+    expect(isPathInsideUploadServiceRoot(join(serviceUploads, 'a'.repeat(32), longName), serviceUploads)).toBe(true);
+    expect(isPathInsideUploadServiceRoot(join(aliceUploads, 'a'.repeat(32), longName), serviceUploads)).toBe(false);
+
+    const longSrc = join(serviceUploads, 'long-src.part');
+    const longCrossDest = join(aliceUploads, 'a'.repeat(32), longName);
+    await writeFile(longSrc, 'long-filename-cross-root');
+    const tempBasenames: string[] = [];
+    await publishWindowsCrossRootFile(longSrc, longCrossDest, {
+      applyFileAcl: (tempPath) => {
+        tempBasenames.push(win32.basename(tempPath.replaceAll('/', '\\')));
+      },
+      verifyFileAcl: (_p, sid) => evaluatePublishedFileAclReport(inheritedOnlyReport, sid),
+    });
+    expect(tempBasenames).toHaveLength(1);
+    expect(tempBasenames[0]!.length).toBeLessThan(48);
+    expect(await readFile(longCrossDest, 'utf8')).toBe('long-filename-cross-root');
+
+    // Same-root nested machine-direct upload (fallback null resolver) MUST stay on atomic rename without touching cross-root file verifier
+    vi.resetModules();
+    const { __setWindowsPublishedFileVerifierForTests: setSameRootGuard } = await import('../../src/node/windows-upload-root.js');
+    setSameRootGuard(() => ({ ok: false, reason: 'must_not_run_cross_root_on_same_root' }));
+    const sameHandler = await import('../../src/daemon/file-transfer-handler.js');
+    sameHandler.__setWindowsUploadRootResolverForTests(async () => null);
+    const { receiveMachineDirectUpload }: { receiveMachineDirectUpload: typeof ReceiveMachineDirectUploadFn } =
+      await import('../../src/daemon/machine-direct-transfer.js');
+
+    const tcpPayload = randomBytes(128);
+    const tcpReq: Omit<MachineDirectUploadRequest, 'candidates'> = {
+      type: MACHINE_DIRECT_FILE_TRANSFER_MSG.REQUEST,
+      requestId: randomBytes(16).toString('base64url'),
+      clientUploadId: randomBytes(16).toString('base64url'),
+      capability: randomBytes(32).toString('base64url'),
+      originalName: longName,
+      size: tcpPayload.length,
+      expiresAt: Date.now() + MACHINE_DIRECT_FILE_TRANSFER_LIMITS.AUTHORITY_TTL_MS,
+    };
+    const tcpServer = createNetServer((socket: Socket) => {
+      void (async () => {
+        let buf = Buffer.alloc(0);
+        const line = await new Promise<unknown>((resolve, reject) => {
+          socket.on('data', (chunk) => {
+            buf = Buffer.concat([buf, chunk]);
+            const nl = buf.indexOf(0x0a);
+            if (nl >= 0) resolve(JSON.parse(buf.subarray(0, nl).toString('utf8')));
+          });
+          socket.once('error', reject);
+        });
+        const targetHello = validateMachineDirectTargetHello(line)!;
+        const sourceNonce = randomBytes(MACHINE_DIRECT_FILE_TRANSFER_LIMITS.NONCE_BYTES).toString('base64url');
+        socket.write(`${JSON.stringify({
+          type: MACHINE_DIRECT_HANDSHAKE_MSG.SOURCE_HELLO,
+          requestId: tcpReq.requestId,
+          nonce: sourceNonce,
+          proof: createMachineDirectProof(tcpReq.capability, 'source', tcpReq.requestId, targetHello.nonce, sourceNonce, 0),
+        })}\n`);
+        const key = deriveMachineDirectTransferKey(tcpReq.capability, targetHello.nonce, sourceNonce, tcpReq.requestId);
+        socket.write(encryptMachineDirectFrame(key, tcpReq.requestId, 0n, Buffer.concat([Buffer.from([MACHINE_DIRECT_FRAME_TYPE.DATA]), tcpPayload])));
+        const finish = Buffer.alloc(MACHINE_DIRECT_FILE_TRANSFER_LIMITS.FINISH_FRAME_PLAINTEXT_BYTES);
+        finish[0] = MACHINE_DIRECT_FRAME_TYPE.FINISH;
+        finish.writeBigUInt64BE(BigInt(tcpPayload.length), 1);
+        socket.write(encryptMachineDirectFrame(key, tcpReq.requestId, 1n, finish));
+      })();
+    });
+    netServers.push(tcpServer);
+    await new Promise<void>((resolve) => tcpServer.listen({ host: '0.0.0.0', port: 0 }, resolve));
+    const tcpPort = (tcpServer.address() as { port: number }).port;
+
+    const sameRootRes = await receiveMachineDirectUpload({
+      ...tcpReq,
+      candidates: [{ host: privateIpv4Host(), port: tcpPort }],
+    });
+    expect(sameRootRes.type).toBe(MACHINE_DIRECT_FILE_TRANSFER_MSG.DONE);
+    const sameDone = sameRootRes as { attachment: { daemonPath: string } };
+    expect(isPathInsideUploadServiceRoot(sameDone.attachment.daemonPath, serviceUploads)).toBe(true);
+    expect(await readFile(sameDone.attachment.daemonPath)).toEqual(tcpPayload);
+    setSameRootGuard(null);
   });
 });

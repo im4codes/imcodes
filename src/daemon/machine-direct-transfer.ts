@@ -8,7 +8,7 @@ import {
 } from 'node:crypto';
 import type { Stats } from 'node:fs';
 import { mkdir, open, lstat, readFile, realpath, rename, stat, unlink, writeFile, type FileHandle } from 'node:fs/promises';
-import { publishWindowsCrossRootFile } from '../node/windows-upload-root.js';
+import { isPathInsideUploadServiceRoot, publishWindowsCrossRootFile } from '../node/windows-upload-root.js';
 import { networkInterfaces } from 'node:os';
 import { createServer, connect, isIP, type Server, type Socket } from 'node:net';
 import { basename, dirname, join, resolve } from 'node:path';
@@ -1006,7 +1006,8 @@ export async function receiveMachineDirectUpload(
       await file.sync();
       await file.close();
       file = undefined;
-      if (dirname(resolve(resolved)) === resolve(serviceDir)) {
+      if (isPathInsideUploadServiceRoot(resolved, serviceDir)) {
+        await mkdir(dirname(resolve(resolved)), { recursive: true });
         await rename(temp, resolved);
       } else {
         await publishWindowsCrossRootFile(temp, resolved);
