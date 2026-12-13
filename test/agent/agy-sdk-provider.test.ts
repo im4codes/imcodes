@@ -1707,7 +1707,7 @@ describe('AgySdkProvider (fake agy process)', () => {
       expect(process.env.SSH_CONNECTION).toBeUndefined();
 
       // Existing SSH_CLIENT is respected
-      const withSshClient = (provider as any).spawnEnv({ HOME: dir, SSH_CLIENT: '10.0.0.2 1 22' }) as Record<string, string | undefined>;
+      const withSshClient = (provider as any).spawnEnv({ HOME: dir, SSH_CLIENT: '192.0.2.2 1 22' }) as Record<string, string | undefined>;
       expect(withSshClient.SSH_CONNECTION).toBeUndefined();
     } finally {
       Object.defineProperty(process, 'platform', { value: originalPlatform, configurable: true });

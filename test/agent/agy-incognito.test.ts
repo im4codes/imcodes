@@ -146,16 +146,26 @@ describe('AGY Incognito Isolation', () => {
     expect(applyHeadlessLinuxAgyAuthEnv({ HOME: fakeRealHome }, { platform: 'win32' }).SSH_CONNECTION).toBeUndefined();
 
     // Existing SSH_* vars are never overridden.
-    expect(applyHeadlessLinuxAgyAuthEnv({ HOME: fakeRealHome, SSH_CONNECTION: '10.0.0.2 1 10.0.0.1 22' }, { platform: 'linux' }).SSH_CONNECTION).toBe('10.0.0.2 1 10.0.0.1 22');
-    expect(applyHeadlessLinuxAgyAuthEnv({ HOME: fakeRealHome, SSH_CLIENT: '10.0.0.2 1 22' }, { platform: 'linux' }).SSH_CONNECTION).toBeUndefined();
+    expect(applyHeadlessLinuxAgyAuthEnv({ HOME: fakeRealHome, SSH_CONNECTION: '192.0.2.2 1 192.0.2.1 22' }, { platform: 'linux' }).SSH_CONNECTION).toBe('192.0.2.2 1 192.0.2.1 22');
+    expect(applyHeadlessLinuxAgyAuthEnv({ HOME: fakeRealHome, SSH_CLIENT: '192.0.2.2 1 22' }, { platform: 'linux' }).SSH_CONNECTION).toBeUndefined();
     expect(applyHeadlessLinuxAgyAuthEnv({ HOME: fakeRealHome, SSH_TTY: '/dev/pts/0' }, { platform: 'linux' }).SSH_CONNECTION).toBeUndefined();
 
-    // Missing, 0-byte, or explicitly isolated empty HOME must not inject SSH_CONNECTION.
+    // Missing, 0-byte, or non-regular-file unified token must not inject SSH_CONNECTION or break incognito copy when legacy token exists.
     const emptyUnifiedHome = makeTempDir('imcodes-unified-empty-');
     mkdirSync(path.join(emptyUnifiedHome, '.gemini', 'antigravity-cli'), { recursive: true });
     writeFileSync(path.join(emptyUnifiedHome, '.gemini', 'antigravity-cli', 'antigravity-oauth-token-unified'), '');
     expect(applyHeadlessLinuxAgyAuthEnv({ HOME: emptyUnifiedHome }, { platform: 'linux' }).SSH_CONNECTION).toBeUndefined();
     expect(applyHeadlessLinuxAgyAuthEnv({ HOME: '' }, { platform: 'linux' }).SSH_CONNECTION).toBeUndefined();
+
+    const dirUnifiedHome = makeTempDir('imcodes-unified-dir-');
+    mkdirSync(path.join(dirUnifiedHome, '.gemini', 'antigravity-cli', 'antigravity-oauth-token-unified'), { recursive: true });
+    writeFileSync(path.join(dirUnifiedHome, '.gemini', 'antigravity-cli', 'antigravity-oauth-token'), 'legacy-valid-token');
+    expect(applyHeadlessLinuxAgyAuthEnv({ HOME: dirUnifiedHome }, { platform: 'linux' }).SSH_CONNECTION).toBeUndefined();
+    const isolatedWithDirUnified = createAgyIncognitoEnvSync(dirUnifiedHome);
+    tempDirs.push(isolatedWithDirUnified.homeDir);
+    expect(readFileSync(path.join(isolatedWithDirUnified.homeDir, '.gemini', 'antigravity-cli', 'antigravity-oauth-token'), 'utf8')).toBe('legacy-valid-token');
+    expect(existsSync(path.join(isolatedWithDirUnified.homeDir, '.gemini', 'antigravity-cli', 'antigravity-oauth-token-unified'))).toBe(false);
+    await isolatedWithDirUnified.cleanup();
 
     // Incognito ACP child process receives SSH_CONNECTION on headless Linux and copies unified token.
     const work = makeTempDir('imcodes-unified-acp-work-');
@@ -222,6 +232,25 @@ rl.on('line', (line) => {
       expect(entries[0].home).not.toBe(fakeRealHome);
       expect(entries[0].sshConnection).toBe(HEADLESS_LINUX_AGY_SSH_CONNECTION);
       expect(process.env.SSH_CONNECTION).toBeUndefined();
+
+      // Legacy valid token with unified path as a directory launches incognito ACP without error or SSH_CONNECTION injection.
+      const dirProvider = new AgyAcpProvider();
+      providers.push(dirProvider);
+      await withSessionPrivacy('deck_unified_dir_incog', true, () =>
+        dirProvider.connect({ binaryPath: binary, env: { HOME: dirUnifiedHome, PROBE_LOG: probeLog } }),
+      );
+      const dirSid = await dirProvider.createSession({
+        sessionKey: 'deck_unified_dir_incog',
+        sessionName: 'deck_unified_dir_incog',
+        cwd: work,
+        agentId: 'model-a',
+        incognito: true,
+      });
+      await dirProvider.send(dirSid, 'hello');
+      const entriesAfterDir = readFileSync(probeLog, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+      expect(entriesAfterDir).toHaveLength(2);
+      expect(entriesAfterDir[1].home).not.toBe(dirUnifiedHome);
+      expect(entriesAfterDir[1].sshConnection).toBeNull();
     } finally {
       Object.defineProperty(process, 'platform', { value: originalPlatform, configurable: true });
       for (const [k, v] of Object.entries(savedSsh)) {

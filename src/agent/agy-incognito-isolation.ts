@@ -873,7 +873,11 @@ export function createAgyIncognitoEnvSync(
     if (resolvedSource && resolvedSource !== resolvedHomeDir) {
       for (const rel of AUTH_RELATIVE_PATHS) {
         const src = path.join(resolvedSource, rel);
-        if (!existsSync(src)) continue;
+        if (rel === AGY_UNIFIED_AUTH_TOKEN_RELATIVE_PATH) {
+          if (!isNonEmptyFileSync(src)) continue;
+        } else if (!existsSync(src)) {
+          continue;
+        }
         const dst = path.join(homeDir, rel);
         mkdirSync(path.dirname(dst), { recursive: true, mode: 0o700 });
         copyFileSync(src, dst);
