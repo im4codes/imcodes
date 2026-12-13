@@ -4,6 +4,7 @@ use crate::enrollment::{
     poll_qr_auth_session, ControlledNodeCredential, QR_AUTH_MODE_CLAIM_ONLY,
 };
 use crate::extension::RemoteDesktopBridge;
+use crate::macos_privacy::MacosLocalPanelExtrasProvider;
 use crate::remote_desktop::{
     constant_time_eq, is_valid_consent_decision, is_valid_local_password_policy, is_valid_rd_id,
     sanitize_known_consent_error, sanitize_known_local_password_error,
@@ -106,6 +107,8 @@ pub struct LocalPanelState {
     pub version: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub permissions: Option<BTreeMap<String, String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub daemon_full_disk_access: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub server_connection: Option<ServerConnectionWarning>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -255,6 +258,7 @@ pub struct EdgeLocalPanelCallbacks {
     qr_claim: Arc<Mutex<EdgeQrClaimRuntime>>,
     cred_sync: Option<EdgeCredSync>,
     qr_poll_interval: Duration,
+    macos_extras: Arc<MacosLocalPanelExtrasProvider>,
 }
 
 impl EdgeLocalPanelCallbacks {
@@ -273,6 +277,7 @@ impl EdgeLocalPanelCallbacks {
             qr_claim: Arc::new(Mutex::new(EdgeQrClaimRuntime::default())),
             cred_sync: None,
             qr_poll_interval: Duration::from_secs(2),
+            macos_extras: Arc::new(MacosLocalPanelExtrasProvider::production()),
         }
     }
 
@@ -281,6 +286,15 @@ impl EdgeLocalPanelCallbacks {
         server_conn_rx: watch::Receiver<Option<ServerConnectionWarning>>,
     ) -> Self {
         self.server_conn_rx = Some(server_conn_rx);
+        self
+    }
+
+    #[cfg(test)]
+    pub fn with_macos_extras_provider(
+        mut self,
+        provider: Arc<MacosLocalPanelExtrasProvider>,
+    ) -> Self {
+        self.macos_extras = provider;
         self
     }
 
@@ -343,8 +357,10 @@ impl LocalPanelCallbacks for EdgeLocalPanelCallbacks {
             .map(|u| u.origin().ascii_serialization());
         let bridge = Arc::clone(&self.bridge);
         let qr_claim = Arc::clone(&self.qr_claim);
+        let macos_extras = Arc::clone(&self.macos_extras);
         Box::pin(async move {
             bridge.record_local_ui_poll();
+            let extras = macos_extras.snapshot_and_maybe_refresh();
             let snap = bridge.local_status_snapshot().await;
             let claim_state = Some(cred.normalized_claim_state().to_string());
             let qr_claim_state = {
@@ -399,7 +415,8 @@ impl LocalPanelCallbacks for EdgeLocalPanelCallbacks {
                 traffic: Some(snap.traffic),
                 device_name: detect_device_name(),
                 version: Some(DAEMON_VERSION.to_string()),
-                permissions: None,
+                permissions: extras.permissions,
+                daemon_full_disk_access: extras.daemon_full_disk_access,
                 server_connection,
                 daemon: Some(daemon),
                 pending_consents: snap.pending_consents,
@@ -2242,6 +2259,7 @@ mod tests {
                     device_name: Some("dev-box".to_string()),
                     version: Some("0.1.0".to_string()),
                     permissions: None,
+                    daemon_full_disk_access: None,
                     server_connection: None,
                     daemon: None,
                     pending_consents: Vec::new(),
@@ -3012,6 +3030,7 @@ mod tests {
                         device_name: None,
                         version: None,
                         permissions: None,
+                        daemon_full_disk_access: None,
                         server_connection: None,
                         daemon: None,
                         pending_consents: Vec::new(),
@@ -3134,6 +3153,7 @@ mod tests {
                         device_name: None,
                         version: None,
                         permissions: None,
+                        daemon_full_disk_access: None,
                         server_connection: None,
                         daemon: None,
                         pending_consents: vec![LocalPanelConsentRequest {
@@ -3644,6 +3664,7 @@ mod tests {
                         device_name: None,
                         version: None,
                         permissions: None,
+                        daemon_full_disk_access: None,
                         server_connection: None,
                         daemon: None,
                         pending_consents: Vec::new(),
@@ -3900,5 +3921,147 @@ mod tests {
 
         server.shutdown().await;
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn api_state_populates_macos_permissions_without_blocking_and_omits_off_macos() {
+        use crate::extension::{LocalRemoteDesktopStatusSnapshot, RemoteDesktopBridge};
+        use crate::macos_privacy::{
+            MacosExtrasProbeSnapshot, MacosPermissionReadiness, MacosPermissionState,
+        };
+        use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+
+        struct DummyBridge;
+        impl RemoteDesktopBridge for DummyBridge {
+            fn local_status_snapshot(&self) -> BoxFuture<'_, LocalRemoteDesktopStatusSnapshot> {
+                Box::pin(async { LocalRemoteDesktopStatusSnapshot::default() })
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("imcodes_panel_perms_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cred = ControlledNodeCredential {
+            version: 2,
+            server_id: "srv_1".into(),
+            server_url: "https://im.example.test".into(),
+            node_id: Some("1234567890".into()),
+            token: "tok".into(),
+            install_id: "inst".into(),
+            abi_profile: "edge".into(),
+            node_role: "controlled".into(),
+            ref_name: None,
+            display_name: None,
+            enrolled_at: Some(1),
+            bound_user: None,
+            claim_state: Some("unclaimed".into()),
+        };
+        let (_cred_tx, cred_rx) = watch::channel(cred);
+        let (_ws_tx, ws_rx) = watch::channel("connected".to_string());
+        let clock = Arc::new(AtomicU64::new(100));
+
+        // 1. Slow probe on macOS: initial /api/state returns immediately with unknown permissions.
+        let mac_provider = Arc::new(MacosLocalPanelExtrasProvider::with_probe(
+            true,
+            Arc::new(|| {
+                Box::pin(async {
+                    tokio::time::sleep(Duration::from_millis(80)).await;
+                    MacosExtrasProbeSnapshot {
+                        worker_permissions: Some(MacosPermissionReadiness {
+                            screen_recording: true,
+                            accessibility: false,
+                        }),
+                        app_full_disk_access: MacosPermissionState::Granted,
+                        daemon_full_disk_access: MacosPermissionState::Denied,
+                    }
+                })
+            }),
+            {
+                let clock = Arc::clone(&clock);
+                Arc::new(move || clock.load(AtomicOrdering::SeqCst))
+            },
+        ));
+        let callbacks = Arc::new(
+            EdgeLocalPanelCallbacks::new(
+                dir.clone(),
+                cred_rx.clone(),
+                Arc::new(DummyBridge),
+                ws_rx.clone(),
+            )
+            .with_macos_extras_provider(mac_provider),
+        );
+        let (_tx, rx) = watch::channel(false);
+        let server = start_local_panel(SocketAddr::from(([127, 0, 0, 1], 0)), callbacks, rx)
+            .await
+            .unwrap();
+        let addr = server.local_addr();
+        let host = format!("127.0.0.1:{}", addr.port());
+        let (_, hdrs, html) = send_raw_http(
+            addr,
+            &format!("GET / HTTP/1.1\r\nHost: {host}\r\n\r\n"),
+        )
+        .await;
+        let (cookie, _) = extract_cookie_and_csrf(&hdrs, &html);
+
+        let started = std::time::Instant::now();
+        let (code, _, initial_body) = send_raw_http(
+            addr,
+            &format!("GET /api/state HTTP/1.1\r\nHost: {host}\r\nCookie: {cookie}\r\n\r\n"),
+        )
+        .await;
+        assert!(started.elapsed() < Duration::from_millis(60));
+        assert_eq!(code, 200);
+        let initial_json: Value = serde_json::from_str(&initial_body).unwrap();
+        assert_eq!(initial_json["claimState"], "unclaimed");
+        assert_eq!(initial_json["permissions"]["screenRecording"], "unknown");
+        assert_eq!(initial_json["permissions"]["accessibility"], "unknown");
+        assert_eq!(initial_json["permissions"]["fullDiskAccess"], "unknown");
+        assert_eq!(initial_json["daemonFullDiskAccess"], "unknown");
+
+        tokio::time::sleep(Duration::from_millis(140)).await;
+        let (code, _, updated_body) = send_raw_http(
+            addr,
+            &format!("GET /api/state HTTP/1.1\r\nHost: {host}\r\nCookie: {cookie}\r\n\r\n"),
+        )
+        .await;
+        assert_eq!(code, 200);
+        let updated_json: Value = serde_json::from_str(&updated_body).unwrap();
+        assert_eq!(updated_json["permissions"]["screenRecording"], "granted");
+        assert_eq!(updated_json["permissions"]["accessibility"], "denied");
+        assert_eq!(updated_json["permissions"]["fullDiskAccess"], "granted");
+        assert_eq!(updated_json["daemonFullDiskAccess"], "denied");
+        server.shutdown().await;
+
+        // 2. Non-macOS omits permissions and daemonFullDiskAccess completely in JSON.
+        let non_mac_callbacks = Arc::new(
+            EdgeLocalPanelCallbacks::new(dir.clone(), cred_rx, Arc::new(DummyBridge), ws_rx)
+                .with_macos_extras_provider(Arc::new(
+                    MacosLocalPanelExtrasProvider::disabled_for_test(false),
+                )),
+        );
+        let (_tx2, rx2) = watch::channel(false);
+        let srv2 = start_local_panel(SocketAddr::from(([127, 0, 0, 1], 0)), non_mac_callbacks, rx2)
+            .await
+            .unwrap();
+        let addr2 = srv2.local_addr();
+        let host2 = format!("127.0.0.1:{}", addr2.port());
+        let (_, hdrs2, html2) = send_raw_http(
+            addr2,
+            &format!("GET / HTTP/1.1\r\nHost: {host2}\r\n\r\n"),
+        )
+        .await;
+        let (cookie2, _) = extract_cookie_and_csrf(&hdrs2, &html2);
+        let (code2, _, body2) = send_raw_http(
+            addr2,
+            &format!("GET /api/state HTTP/1.1\r\nHost: {host2}\r\nCookie: {cookie2}\r\n\r\n"),
+        )
+        .await;
+        assert_eq!(code2, 200);
+        let json2: Value = serde_json::from_str(&body2).unwrap();
+        assert!(json2.get("permissions").is_none(), "{body2}");
+        assert!(json2.get("daemonFullDiskAccess").is_none(), "{body2}");
+        srv2.shutdown().await;
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
     }
 }

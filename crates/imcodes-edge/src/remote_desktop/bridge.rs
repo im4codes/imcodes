@@ -4588,7 +4588,7 @@ async fn run_install_or_refresh_locked(
     let feature_enabled = inner.feature_enabled;
     let override_exe = inner.override_exe.clone();
 
-    run_install_or_refresh_locked_with(
+    let outcome = run_install_or_refresh_locked_with(
         inner,
         origin_epoch,
         origin_auth_rx,
@@ -4621,7 +4621,17 @@ async fn run_install_or_refresh_locked(
                 .executable_path
         },
     )
-    .await
+    .await;
+    #[cfg(target_os = "macos")]
+    if outcome.install_error_code.is_none()
+        && outcome.installed_version.is_some()
+        && inner.override_exe.is_none()
+    {
+        tokio::spawn(async {
+            let _ = crate::macos_privacy::consume_queued_macos_permission_onboarding().await;
+        });
+    }
+    outcome
 }
 
 async fn await_with_origin_revoke<T, Fut>(

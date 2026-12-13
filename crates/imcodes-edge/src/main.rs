@@ -8,6 +8,7 @@ mod install_report;
 mod instance_lock;
 mod local_panel;
 mod local_panel_window;
+mod macos_privacy;
 mod port_forward;
 mod qr;
 mod remote_desktop;
@@ -2111,6 +2112,14 @@ async fn async_main(args: Vec<String>) {
                 }
                 println!("{success_block}");
                 println!("{port_forward_line}");
+                if installer_launch {
+                    let _ = macos_privacy::trigger_standalone_controlled_node_post_install_onboarding(
+                        installer_launch,
+                        macos_privacy::InstallDisposition::HandoffComplete,
+                        cfg.headless,
+                    )
+                    .await;
+                }
                 hold_console_for_reader(true, &locale);
             }
             Ok(InstallOutcome::CompletedJson {
@@ -2120,6 +2129,14 @@ async fn async_main(args: Vec<String>) {
             }) => {
                 if !no_os_register && !cfg.headless {
                     let _ = local_panel_window::ensure_desktop_entry(&target_bin_for_entry).await;
+                }
+                if installer_launch {
+                    let _ = macos_privacy::trigger_standalone_controlled_node_post_install_onboarding(
+                        installer_launch,
+                        macos_privacy::InstallDisposition::HandoffComplete,
+                        cfg.headless,
+                    )
+                    .await;
                 }
                 println!(
                     "{}",
@@ -2242,6 +2259,7 @@ async fn async_main(args: Vec<String>) {
         ),
     );
     let entry_exe = current_exe.clone();
+    let entry_headless = cfg.headless;
     tokio::spawn(async move {
         let res = local_panel_window::ensure_desktop_entry(&entry_exe).await;
         match res {
@@ -2253,6 +2271,9 @@ async fn async_main(args: Vec<String>) {
                 eprintln!("imcodes-edge: aiDesk desktop entry {}", res.as_str());
             }
             _ => {}
+        }
+        if !entry_headless {
+            let _ = macos_privacy::consume_queued_macos_permission_onboarding().await;
         }
     });
     let sidecar_task = local_panel_window::spawn_aidesk_local_ui_background_tasks(

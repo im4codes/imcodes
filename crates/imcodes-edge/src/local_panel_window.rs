@@ -6626,6 +6626,7 @@ mod tests {
                         device_name: None,
                         version: None,
                         permissions: None,
+                        daemon_full_disk_access: None,
                         server_connection: None,
                         daemon: None,
                         pending_consents: Vec::new(),
