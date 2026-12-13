@@ -37,6 +37,7 @@ import {
 import { isFilePreviewPathAllowed } from './file-preview-path-policy.js';
 import {
   createDirectUploadFilename,
+  ensureUploadDirectory,
   finalizeDirectUploadedFile,
   initFileTransfer,
   lookupAttachmentByClientUploadId,
@@ -44,7 +45,6 @@ import {
   resolveUploadPath,
   tryClaimClientUpload,
 } from './file-transfer-handler.js';
-import { imcodesStateDir } from '../util/imcodes-state-dir.js';
 
 class MachineDirectProtocolError extends Error {}
 
@@ -916,9 +916,11 @@ export async function receiveMachineDirectUpload(
   let discardPartial = false;
   try {
     await initFileTransfer();
+    await ensureUploadDirectory();
     const resumeBase = `${MACHINE_DIRECT_RESUME_FILE_PREFIX}${request.clientUploadId}`;
-    temp = join(imcodesStateDir(), 'uploads', `${resumeBase}.part`);
-    resumeMetaPath = join(imcodesStateDir(), 'uploads', `${resumeBase}.json`);
+    const stagingDir = dirname(resolveUploadPath('probe.bin'));
+    temp = join(stagingDir, `${resumeBase}.part`);
+    resumeMetaPath = join(stagingDir, `${resumeBase}.json`);
     type ResumeMeta = {
       version: 1;
       filename: string;

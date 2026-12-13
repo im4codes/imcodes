@@ -1091,7 +1091,10 @@ export async function initializeDirectFileTransfer(): Promise<boolean> {
   // Reclaim what a previous process left behind. Bounded, one pass, and it
   // runs whether or not the native transport loaded: the orphans exist either
   // way, and this must never be the reason startup fails.
-  try { await scavengeOrphanUploadPartials(); } catch { /* startup must not fail on cleanup */ }
+  try {
+    await ensureUploadDirectory();
+    await scavengeOrphanUploadPartials();
+  } catch { /* startup must not fail on cleanup */ }
   return rtc !== null;
 }
 

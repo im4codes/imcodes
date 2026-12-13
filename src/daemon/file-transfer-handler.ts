@@ -1,6 +1,7 @@
 import { sniffAttachmentFileMime } from '../../shared/attachment-mime-file.js';
 import { FILE_RELAY_MODE, R2_RELAY_MSG, R2_RELAY_LIMITS, createR2Progress, type R2RelayDownloadRequest, type R2RelayProgressMessage } from '../../shared/r2-relay.js';
 import type { SharedActorEnvelope } from '../../shared/tab-sharing.js';
+import { ensureWindowsUserUploadRoot } from '../node/windows-upload-root.js';
 import { resolveImcodesHome } from '../util/windows-daemon-lock.js';
 /**
  * Daemon-side file transfer handler.
@@ -359,8 +360,45 @@ export function __resetStagedTempFileLeasesForTests(): void {
   activeStagedTempFileReclaims.clear();
 }
 
-/** Upload directory — ~/.imcodes/uploads (persists across reboots, unlike /tmp). */
-function uploadDir(): string { return path.join(resolveImcodesHome(), 'uploads'); }
+let activeUploadDirOverride: string | null = null;
+const knownUploadRoots = new Set<string>();
+let activeUploadDirResolver: (() => Promise<string | null>) | null = null;
+
+function defaultUploadDir(): string {
+  return path.join(resolveImcodesHome(), 'uploads');
+}
+
+/** Upload directory — active Windows user upload root when SYSTEM-scoped, else `<IMCODES_HOME>/uploads`. */
+function uploadDir(): string {
+  return activeUploadDirOverride ?? defaultUploadDir();
+}
+
+function allKnownUploadDirs(): string[] {
+  return [...new Set([
+    defaultUploadDir(),
+    ...(activeUploadDirOverride ? [activeUploadDirOverride] : []),
+    ...knownUploadRoots,
+  ])];
+}
+
+function findMatchingUploadRoot(candidate: string): string | null {
+  const resolvedCandidate = path.resolve(candidate);
+  for (const root of allKnownUploadDirs()) {
+    const resolvedRoot = path.resolve(root);
+    const relative = path.relative(resolvedRoot, resolvedCandidate);
+    if (relative && relative !== '.' && !relative.startsWith('..') && !path.isAbsolute(relative)) {
+      return resolvedRoot;
+    }
+  }
+  return null;
+}
+
+/** Test-only hook to exercise Windows upload root relocation without live SYSTEM/WTS privileges. */
+export function __setWindowsUploadRootResolverForTests(resolver: (() => Promise<string | null>) | null): void {
+  activeUploadDirResolver = resolver;
+  activeUploadDirOverride = null;
+  knownUploadRoots.clear();
+}
 
 // ── Attachment registry ─────────────────────────────────────────────────────
 
@@ -394,12 +432,17 @@ export function isSafeRelativePathInsideUploadRoot(root: string, candidate: stri
 
 /** Canonical upload storage can be on a symlinked volume outside .imcodes. */
 export async function isInsideCanonicalUploadRoot(realPath: string): Promise<boolean> {
-  try {
-    const relative = path.relative(await fsRealpath(uploadDir()), realPath);
-    return relative === '' || (!relative.startsWith('..') && !path.isAbsolute(relative));
-  } catch {
-    return false;
+  for (const root of allKnownUploadDirs()) {
+    try {
+      const relative = path.relative(await fsRealpath(root), realPath);
+      if (relative === '' || (!relative.startsWith('..') && !path.isAbsolute(relative))) {
+        return true;
+      }
+    } catch {
+      // Skip non-existent candidate root.
+    }
   }
+  return false;
 }
 
 interface AttachmentEntry {
@@ -562,8 +605,8 @@ export async function resolveDirectFileDownloadSource(attachmentId: string): Pro
   }
 
   const resolved = path.resolve(entry.daemonPath);
-  const uploadDirResolved = path.resolve(uploadDir());
-  const isUpload = resolved.startsWith(uploadDirResolved + path.sep);
+  const uploadDirResolved = findMatchingUploadRoot(resolved);
+  const isUpload = uploadDirResolved !== null;
   if (!isUpload && entry.source !== 'local') {
     throw new Error('not_found');
   }
@@ -586,13 +629,15 @@ export async function resolveDirectFileDownloadSource(attachmentId: string): Pro
     // Do not exempt a local handle merely because its current path is in uploads.
     // The original registration, canonical path and minted identity must still agree.
     const upload = attachmentRegistry.get(entry.registeredUploadId);
+    const matchingUploadRoot = upload ? findMatchingUploadRoot(upload.daemonPath) : null;
     if (!upload || upload.source !== 'upload' || Date.now() > upload.expiresAt
       || upload.sessionName !== entry.sessionName
-      || !isSafeRelativePathInsideUploadRoot(uploadDirResolved, upload.daemonPath)) {
+      || !matchingUploadRoot
+      || !isSafeRelativePathInsideUploadRoot(matchingUploadRoot, upload.daemonPath)) {
       throw new Error('download_failed');
     }
     const [realRoot, realUploadPath, uploadStat] = await Promise.all([
-      fsRealpath(uploadDirResolved),
+      fsRealpath(matchingUploadRoot),
       fsRealpath(upload.daemonPath),
       lstat(upload.daemonPath),
     ]);
@@ -1225,21 +1270,31 @@ let initialized = false;
  * split-brain the host-call boundary exists to prevent.
  */
 export async function ensureUploadDirectory(): Promise<void> {
+  const resolveOverride = activeUploadDirResolver ?? (() => ensureWindowsUserUploadRoot());
+  const windowsOverride = await resolveOverride();
+  if (windowsOverride) {
+    activeUploadDirOverride = windowsOverride;
+    knownUploadRoots.add(windowsOverride);
+  } else {
+    activeUploadDirOverride = null;
+  }
+  knownUploadRoots.add(defaultUploadDir());
   await mkdir(uploadDir(), { recursive: true }).catch(() => {});
 }
 
 export async function initFileTransfer(): Promise<void> {
   if (initialized) return;
-  initialized = true;
   await ensureUploadDirectory();
+  initialized = true;
   await cleanupExpiredUploads();
   await recoverRegistry();
 }
 
-/** Scan upload dir and rebuild attachment registry for surviving files. */
+/** Scan upload dirs and rebuild attachment registry for surviving files. */
 async function recoverRegistry(): Promise<void> {
+  for (const root of allKnownUploadDirs()) {
   try {
-    const files = await readdir(uploadDir());
+    const files = await readdir(root);
     const now = Date.now();
     for (const file of files) {
       if (file.endsWith('.meta.json')) continue; // skip sidecar files
@@ -1249,7 +1304,7 @@ async function recoverRegistry(): Promise<void> {
       if (file.endsWith(DIRECT_FILE_TRANSFER_COMMIT_INTENT_SUFFIX)) continue;
       if (attachmentRegistry.has(file)) continue;
       try {
-        const filePath = path.join(uploadDir(), file);
+        const filePath = path.join(root, file);
         const fileStat = await stat(filePath);
         if (fileStat.isDirectory() && UPLOAD_ID_RE.test(file)) {
           const children = (await readdir(filePath)).filter((name) => name !== '.meta.json');
@@ -1319,6 +1374,7 @@ async function recoverRegistry(): Promise<void> {
       logger.info({ count: attachmentRegistry.size }, 'Recovered upload attachment registry');
     }
   } catch { /* upload dir may not exist */ }
+  }
 }
 
 // ── Upload ──────────────────────────────────────────────────────────────────
@@ -1340,6 +1396,7 @@ export async function handleFileUpload(cmd: Record<string, unknown>, serverLink:
       throw new Error(FS_GENERIC_ERROR_CODES.SENSITIVE_PATH_FORBIDDEN);
     }
     await initFileTransfer();
+    await ensureUploadDirectory();
 
     // Opportunistic cleanup before writing
     await cleanupExpiredUploads();
@@ -1403,6 +1460,7 @@ export async function handleFileUploadFetch(cmd: Record<string, unknown>, server
       throw new Error(FS_GENERIC_ERROR_CODES.SENSITIVE_PATH_FORBIDDEN);
     }
     await initFileTransfer();
+    await ensureUploadDirectory();
     await cleanupExpiredUploads();
 
     if (msg.clientUploadId) {
@@ -1457,8 +1515,7 @@ export async function handleFileUploadFetch(cmd: Record<string, unknown>, server
 async function deleteUploadedAttachment(entry: AttachmentEntry): Promise<void> {
   if (entry.source !== 'upload') throw new Error(FILE_TRANSFER_DELETE_ERROR.FORBIDDEN);
   const resolved = path.resolve(entry.daemonPath);
-  const uploadRoot = path.resolve(uploadDir());
-  if (!resolved.startsWith(`${uploadRoot}${path.sep}`)) throw new Error(FILE_TRANSFER_DELETE_ERROR.FORBIDDEN);
+  if (!findMatchingUploadRoot(resolved)) throw new Error(FILE_TRANSFER_DELETE_ERROR.FORBIDDEN);
   try {
     await unlink(resolved);
   } catch (error) {
@@ -2034,12 +2091,13 @@ async function cleanupExpiredUploads(): Promise<void> {
     }
   }
 
-  // Clean actual files in upload dir
+  // Clean actual files across all known upload dirs
+  for (const root of allKnownUploadDirs()) {
   try {
-    const files = await readdir(uploadDir());
+    const files = await readdir(root);
     for (const file of files) {
       try {
-        const filePath = path.join(uploadDir(), file);
+        const filePath = path.join(root, file);
         const fileStat = await stat(filePath);
         const age = now - fileStat.mtimeMs;
         if (age > FILE_TRANSFER_LIMITS.TEMP_TTL_MS) {
@@ -2054,6 +2112,7 @@ async function cleanupExpiredUploads(): Promise<void> {
       } catch { /* ignore individual file errors */ }
     }
   } catch { /* upload dir may not exist yet */ }
+  }
 }
 
 /** Run periodic cleanup. Call from daemon startup. */
