@@ -186,6 +186,7 @@ import {
 } from '../daemon/participant-privacy-guard.js';
 import { getSession } from '../store/session-store.js';
 import { isAskQuestionToolName } from '../../shared/ask-question-normalize.js';
+import { MEMORY_MCP_PROVIDER_ID } from '../../shared/memory-ws.js';
 
 export { getTransportContextBudgetMs };
 import {
@@ -461,7 +462,15 @@ export interface TransportSendMetadata {
   targetMachineNodeId?: string;
 }
 
-const MISSED_ASK_TOOL_NAME_RE = /\b(?:ask_question|AskUserQuestion|request_user_input)\b/gu;
+const MISSED_ASK_TOOL_NAME_RE = /\b(?:ask_user|ask_question|AskUserQuestion|request_user_input)\b/gu;
+const ASK_USER_MCP_PROVIDER_IDS: ReadonlySet<string> = new Set([
+  MEMORY_MCP_PROVIDER_ID.KIMI_SDK,
+  MEMORY_MCP_PROVIDER_ID.QODER_SDK,
+  MEMORY_MCP_PROVIDER_ID.CURSOR_HEADLESS,
+  MEMORY_MCP_PROVIDER_ID.QWEN,
+  MEMORY_MCP_PROVIDER_ID.DEEPSEEK_HARNESS,
+  MEMORY_MCP_PROVIDER_ID.MUSE_CODE_SDK,
+]);
 const MISSED_ASK_ZH_COMMITMENT_RE = /(?:我(?:现在|这就|马上|来|先|将|将会|会|准备|正要|要去|立刻)?|(?:现在|下面|接下来)(?:我)?(?:直接|马上|就|会|将会|将)?)(?:为你|给你|向你)?(?:直接|先|再)?\s*(?:使用|用|通过|调用|发起|发出|发送|发给|发个|发)\s*(?:交互提问工具\s*)?$/u;
 const MISSED_ASK_ZH_ACTION_CONTEXT_RE = /(?:我(?:现在|这就|马上|来|先|将|将会|会|准备|正要|要去|立刻)?|现在|下面|接下来)/u;
 const MISSED_ASK_ZH_SUFFIX_RE = /^\s*(?:给你|为你|发给你|发送|发出|让你选|请你选|给你确认|发起提问|确认一下)/u;
@@ -7436,7 +7445,8 @@ export class TransportSessionRuntime implements SessionRuntime {
 
   private supportsInteractiveQuestionTool(): boolean {
     return typeof (this.provider as { answerPendingQuestion?: unknown }).answerPendingQuestion === 'function'
-      || this.provider.id === AGY_SDK_PROVIDER_ID;
+      || this.provider.id === AGY_SDK_PROVIDER_ID
+      || ASK_USER_MCP_PROVIDER_IDS.has(this.provider.id);
   }
 
   private maybeAutoNudgeMissedAskQuestion(
@@ -7474,7 +7484,7 @@ export class TransportSessionRuntime implements SessionRuntime {
     );
     try {
       this.send(
-        '[IM.codes Runtime] The previous reply asked the user to choose or promised to invoke ask_question without actually issuing the tool call. Invoke your interactive question tool (ask_question / AskUserQuestion / request_user_input) NOW with concrete options (recommended option first marked "(Recommended)"). Do not repeat the prose explanation.',
+        '[IM.codes Runtime] The previous reply asked the user to choose or promised to invoke ask_question without actually issuing the tool call. Invoke your interactive question tool (ask_user / ask_question / AskUserQuestion / request_user_input) NOW with concrete options (recommended option first marked "(Recommended)"). Do not repeat the prose explanation.',
         `ask-nudge:${randomUUID()}`,
         undefined,
         undefined,

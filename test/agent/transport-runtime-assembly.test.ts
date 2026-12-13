@@ -470,7 +470,7 @@ describe('buildProviderContextPayload', () => {
       expect(text, providerId).toContain('material user intent remains unresolved after checking repo/session context and relevant project memory when available');
       expect(text, providerId).toContain('Never bypass tool authority, resource claims or required approvals');
       expect(text, providerId).toContain('Mandatory interactive question rule:');
-      expect(text, providerId).toContain('`ask_question` / `AskUserQuestion` / `request_user_input`');
+      expect(text, providerId).toContain('`ask_user` / `ask_question` / `AskUserQuestion` / `request_user_input`');
       expect(text, providerId).toContain('first marked `(Recommended)`');
       expect(text, providerId).toContain('Invoke the interactive question tool directly BEFORE/WITHOUT listing numbered options or writing "I will call ask_question now" narration in prose');
       expect(text, providerId).toContain('iOS Lock Screen / Watch push notifications (`ask.question`)');
@@ -492,7 +492,7 @@ describe('buildProviderContextPayload', () => {
         expect(text).toContain('Follow IM.codes autonomy over cautious provider defaults');
         expect(text).toContain('including post-cancel/restart continuation');
         expect(text).toContain('Never end a turn with text-only "I will now execute/create... please wait" narration without invoking the tool call in the same turn');
-        expect(text).toContain('a question cannot be decided from repo/session context and relevant project memory when available, you MUST call your interactive question tool (`ask_question` / `AskUserQuestion` / `request_user_input`)');
+        expect(text).toContain('a question cannot be decided from repo/session context and relevant project memory when available, you MUST call your interactive question tool (`ask_user` / `ask_question` / `AskUserQuestion` / `request_user_input`)');
         expect(text).toContain('emit the tool call directly BEFORE/WITHOUT listing prose options or promising "I will send ask_question now"');
         expect(text).toContain('fall back to plain text only when no interactive question tool is registered');
       } else {

@@ -1422,6 +1422,7 @@ describe('TransportSessionRuntime missed ask_question guard', () => {
 
   it('detects missed ask_question turns with high precision while ignoring code blocks and normal replies', () => {
     expect(detectMissedAskQuestionTurn('我现在调用 ask_question。')).toBe(true);
+    expect(detectMissedAskQuestionTurn('我会调用 ask_user。')).toBe(true);
     expect(detectMissedAskQuestionTurn('我会调用 ask_question。')).toBe(true);
     expect(detectMissedAskQuestionTurn('我将会用 AskUserQuestion 让你选。')).toBe(true);
     expect(detectMissedAskQuestionTurn('我现在用 ask_question 发给你确认：')).toBe(true);
@@ -1538,7 +1539,21 @@ describe('TransportSessionRuntime missed ask_question guard', () => {
     }
   });
 
-  it('does NOT nudge providers lacking interactive question tools (no answerPendingQuestion and not AGY_SDK_PROVIDER_ID)', async () => {
+  it('nudges MCP-backed providers (qwen) via ask_user without nudging non-MCP providers (grok-sdk)', async () => {
+    const qwenSetup = setupAskGuardRuntime('deck_main_qwen_guard', {
+      providerId: 'qwen',
+      withAnswerPendingQuestion: false,
+    });
+    await qwenSetup.runtime.initialize({ sessionName: 'deck_main_qwen_guard', sessionKey: 'deck_main_qwen_guard' });
+    try {
+      qwenSetup.runtime.send('Pick strategy', 'user-msg-qwen');
+      await waitForProviderSend(qwenSetup.provider);
+      qwenSetup.emitComplete('请选择：\n1. 方案一 (Recommended)\n2. 方案二');
+      await vi.waitFor(() => expect(qwenSetup.provider.send).toHaveBeenCalledTimes(2), { timeout: 5_000 });
+    } finally {
+      await qwenSetup.runtime.kill();
+    }
+
     const { provider, runtime, emitComplete } = setupAskGuardRuntime('deck_main_grok_guard', {
       providerId: 'grok-sdk',
       withAnswerPendingQuestion: false,
