@@ -121,12 +121,13 @@ export function resolveWindowsUserUploadPath(userSid: string, env: NodeJS.Proces
   return win32.join(resolveWindowsUploadsPartitionRoot(env), userSid);
 }
 
-function runPowerShell(script: string): string {
+function runPowerShell(script: string, extraEnv?: Record<string, string>): string {
   return execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], {
     encoding: 'utf8',
     stdio: ['ignore', 'pipe', 'pipe'],
     windowsHide: true,
     timeout: 15_000,
+    ...(extraEnv ? { env: { ...process.env, ...extraEnv } } : {}),
   });
 }
 
@@ -234,13 +235,13 @@ function queryTargetWindowsPrincipal(): WindowsUploadPrincipal | null {
   }
 }
 
+const REPARSE_PROBE_SCRIPT = `$ErrorActionPreference = 'Stop'; $p = $env:IMCODES_WIN_TARGET_PATH; if (-not (Test-Path -LiteralPath $p)) { 'missing'; exit 0 }; $item = Get-Item -LiteralPath $p -Force; if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { 'reparse' } else { 'ok' }`;
+
 async function hasReparsePointDefault(targetPath: string, statImpl: NonNullable<WindowsUploadRootDeps['statImpl']>): Promise<boolean> {
   const st = await statImpl(targetPath);
   if (st?.isSymbolicLink()) return true;
   if (process.platform !== 'win32') return false;
-  const escaped = targetPath.replaceAll("'", "''");
-  const script = `$ErrorActionPreference = 'Stop'; if (-not (Test-Path -LiteralPath '${escaped}')) { 'missing'; exit 0 }; $item = Get-Item -LiteralPath '${escaped}' -Force; if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { 'reparse' } else { 'ok' }`;
-  const result = runPowerShell(script).trim();
+  const result = runPowerShell(REPARSE_PROBE_SCRIPT, { IMCODES_WIN_TARGET_PATH: targetPath }).trim();
   if (result === 'reparse') return true;
   if (result === 'ok' || result === 'missing') return false;
   throw new Error(`windows_upload_reparse_probe_invalid:${result}`);
@@ -375,9 +376,8 @@ function verifyFinalPathDefault(dirPath: string): boolean {
   if (process.platform !== 'win32') {
     return true;
   }
-  const escaped = dirPath.replaceAll("'", "''");
-  const script = `${WIN_HANDLE_VERIFY_PRELUDE}\nif ([ImcodesWinUploadHandle]::VerifyDirectory('${escaped}')) { 'ok' } else { 'mismatch' }`;
-  return runPowerShell(script).trim() === 'ok';
+  const script = `${WIN_HANDLE_VERIFY_PRELUDE}\nif ([ImcodesWinUploadHandle]::VerifyDirectory($env:IMCODES_WIN_TARGET_PATH)) { 'ok' } else { 'mismatch' }`;
+  return runPowerShell(script, { IMCODES_WIN_TARGET_PATH: dirPath }).trim() === 'ok';
 }
 
 /**
@@ -532,10 +532,9 @@ ${userRuleLine}
 }
 
 function createProtectedDirAtomicallyViaDotNet(dirPath: string, readExecuteUserSid?: string): boolean {
-  const escaped = dirPath.replaceAll("'", "''");
   const script = `
 ${WIN_HANDLE_VERIFY_PRELUDE}
-$p = '${escaped}'
+$p = $env:IMCODES_WIN_TARGET_PATH
 ${buildDirectorySecurityBlock(readExecuteUserSid)}
 $sd = $sec.GetSecurityDescriptorBinaryForm()
 $created = [ImcodesWinUploadHandle]::CreateDirectoryWithSecurity($p, $sd)
@@ -546,26 +545,24 @@ if (-not $created) {
 [ImcodesWinUploadHandle]::ApplySecurityToPinnedHandle($p, $sd, $true)
 'created'
 `.trim();
-  return runPowerShell(script).trim() === 'created';
+  return runPowerShell(script, { IMCODES_WIN_TARGET_PATH: dirPath }).trim() === 'created';
 }
 
 function applyProtectedAclViaDotNet(dirPath: string, readExecuteUserSid?: string): void {
-  const escaped = dirPath.replaceAll("'", "''");
   const script = `
 ${WIN_HANDLE_VERIFY_PRELUDE}
-$p = '${escaped}'
+$p = $env:IMCODES_WIN_TARGET_PATH
 ${buildDirectorySecurityBlock(readExecuteUserSid)}
 $sd = $sec.GetSecurityDescriptorBinaryForm()
 [ImcodesWinUploadHandle]::ApplySecurityToPinnedHandle($p, $sd, $true)
 `.trim();
-  runPowerShell(script);
+  runPowerShell(script, { IMCODES_WIN_TARGET_PATH: dirPath });
 }
 
 function applyProtectedFileAclViaDotNet(filePath: string, readExecuteUserSid: string): void {
-  const escaped = filePath.replaceAll("'", "''");
   const script = `
 ${WIN_HANDLE_VERIFY_PRELUDE}
-$p = '${escaped}'
+$p = $env:IMCODES_WIN_TARGET_PATH
 $sec = New-Object System.Security.AccessControl.FileSecurity
 $sec.SetAccessRuleProtection($true, $false)
 $sys = New-Object System.Security.Principal.SecurityIdentifier('${WINDOWS_SYSTEM_SID}')
@@ -579,7 +576,7 @@ $sec.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRul
 $sd = $sec.GetSecurityDescriptorBinaryForm()
 [ImcodesWinUploadHandle]::ApplySecurityToPinnedHandle($p, $sd, $false)
 `.trim();
-  runPowerShell(script);
+  runPowerShell(script, { IMCODES_WIN_TARGET_PATH: filePath });
 }
 
 export async function ensureWindowsUserUploadDirSecured(
@@ -782,9 +779,7 @@ export function extractUserSidFromUploadPath(targetPath: string): string | null 
   return isValidWindowsUserSid(candidate) ? candidate : null;
 }
 
-const EFFECTIVE_FILE_ACL_QUERY_SCRIPT = `
-$ErrorActionPreference = 'Stop'
-$p = $null # substituted with a single-quoted literal by buildEffectiveFileAclQueryScript
+const EFFECTIVE_FILE_ACL_QUERY_BODY = `
 $a = Get-Acl -LiteralPath $p -ErrorAction Stop
 function Get-Rights {
   param([System.Security.AccessControl.AuthorizationRuleCollection]$rules)
@@ -821,17 +816,21 @@ function Get-Rights {
 } | ConvertTo-Json -Depth 6 -Compress
 `.trim();
 
-export function buildEffectiveFileAclQueryScript(filePath: string): string {
-  const escaped = filePath.replaceAll("'", "''");
-  return EFFECTIVE_FILE_ACL_QUERY_SCRIPT.replace(
-    '$p = $null # substituted with a single-quoted literal by buildEffectiveFileAclQueryScript',
-    `$p = '${escaped}'`,
-  );
+/**
+ * Build the effective (explicit + inherited) file ACL query script without `String.replace`
+ * or raw path interpolation: passes via `$env:IMCODES_WIN_TARGET_PATH` when omitted, or
+ * decodes pure ASCII UTF-8 Base64 when a literal path is embedded for offline/test inspection.
+ */
+export function buildEffectiveFileAclQueryScript(filePath?: string): string {
+  const pathBinding = filePath === undefined
+    ? '$p = $env:IMCODES_WIN_TARGET_PATH'
+    : `$p = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('${Buffer.from(filePath, 'utf8').toString('base64')}'))`;
+  return `$ErrorActionPreference = 'Stop'\n${pathBinding}\n${EFFECTIVE_FILE_ACL_QUERY_BODY}`;
 }
 
 /** Read effective (both explicit and inherited) DACL ACEs for uploaded files under `<userSid>`. */
 export function readEffectiveFileAcl(filePath: string): AclReport {
-  return parseAclJson(runPowerShell(buildEffectiveFileAclQueryScript(filePath)));
+  return parseAclJson(runPowerShell(buildEffectiveFileAclQueryScript(), { IMCODES_WIN_TARGET_PATH: filePath }));
 }
 
 export function isPathInsideUploadServiceRoot(targetPath: string, serviceDir: string): boolean {

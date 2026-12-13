@@ -41,6 +41,7 @@ import {
   DIRECT_FILE_TRANSFER_TERMINAL_STATE,
 } from '../../shared/direct-file-transfer.js';
 import { FILE_TRANSFER_DELETE_ERROR, FILE_TRANSFER_MSG } from '../../shared/transport/file-transfer.js';
+import { sanitizeUploadFilename } from '../../shared/upload-filename.js';
 import {
   MACHINE_DIRECT_FILE_TRANSFER_LIMITS,
   MACHINE_DIRECT_FILE_TRANSFER_MSG,
@@ -1235,7 +1236,20 @@ describe('Windows LocalSystem upload staging root (Option 1 partition)', () => {
   it('reads inherited ACEs for regular/relay uploads without weakening credential checks, keeps same-root nested renames atomic, and supports 240-byte filenames', async () => {
     // Credential ACL query MUST keep ($true, $false) while effective file ACL query uses ($true, $true)
     expect(buildCredentialAclQueryScript('C:\\ProgramData\\imcodes-node')).toContain('GetAccessRules($true, $false,');
-    expect(buildEffectiveFileAclQueryScript('C:\\ProgramData\\imcodes-node-uploads\\sid\\f.txt')).toContain('GetAccessRules($true, $true,');
+    expect(buildEffectiveFileAclQueryScript()).toContain('$p = $env:IMCODES_WIN_TARGET_PATH');
+    expect(buildEffectiveFileAclQueryScript()).toContain('GetAccessRules($true, $true,');
+
+    // Special characters ($$, $&, single quotes, Unicode) MUST round-trip verbatim without String.replace collapse
+    for (const rawName of ['budget$$.txt', 'price$&item.txt', "o'reilly's.txt", "预算$$$&'清单.txt"]) {
+      const sanitized = sanitizeUploadFilename(rawName);
+      expect(sanitized).toBe(rawName);
+      const targetPath = `C:\\ProgramData\\imcodes-node-uploads\\${ALICE_SID}\\11111111111111111111111111111111\\${sanitized}`;
+      const script = buildEffectiveFileAclQueryScript(targetPath);
+      expect(script).toContain('GetAccessRules($true, $true,');
+      const match = /FromBase64String\('([^']+)'\)/.exec(script);
+      expect(match).toBeTruthy();
+      expect(Buffer.from(match![1]!, 'base64').toString('utf8')).toBe(targetPath);
+    }
 
     // Parse inherited-only ACEs as produced by NTFS inheritance on writeFile / createWriteStream uploads
     const inheritedOnlyReport = parseAclJson(JSON.stringify({
