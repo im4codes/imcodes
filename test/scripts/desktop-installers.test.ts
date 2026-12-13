@@ -772,9 +772,14 @@ ${programArgs.map((arg) => `    <string>${arg}</string>`).join('\n')}
     expect(winRun).toContain('scripts\\run-bounded-smoke.mjs');
     expect(winRun).toContain("$phaseTimeoutMs = if ($smokePhase -eq 'install') { '90000' } else { '25000' }");
     expect(winRun).toContain("'--timeout-ms', $phaseTimeoutMs");
-    // Windows smoke runs the compiled Inno Setup .exe directly with a spaced path + quoted params (no raw Copy-Item bypass).
-    expect(winRun).toContain("('imcodes win inst-' +");
-    expect(winRun).toContain('Start-Process -FilePath $ExeInstaller -ArgumentList');
+    // Windows smoke runs the compiled Inno Setup .exe directly with a spaced path + quoted params (no raw Copy-Item bypass),
+    // keeping $isoRoot short enough so longest node_modules paths stay below Windows MAX_PATH (260).
+    expect(winRun).toContain("('imc w-' + [guid]::NewGuid().ToString('N').Substring(0, 6))");
+    expect(winRun).toContain('$isoSetupLog =');
+    expect(winRun).toContain('"/LOG=""$IsoSetupLog"""');
+    expect(winRun).toContain("'installer-preinstall.log'");
+    expect(winRun).toContain("'installer-postinstall.log'");
+    expect(winRun).toContain('Start-Process -FilePath $ExeInstaller -ArgumentList $instArgs');
     expect(winRun).toContain('"/DIR=""$IsoApp"""');
     expect(winRun).toContain('"/ISOLATEDROOT=""$IsoRoot"""');
     expect(winRun).toContain('"/HOMEDIR=""$IsoHome"""');
@@ -796,7 +801,19 @@ ${programArgs.map((arg) => `    <string>${arg}</string>`).join('\n')}
     expect(winRun).toContain("Join-Path $env:LOCALAPPDATA 'IM.codes'");
     expect(winRun).toContain('$afterLocalSnapshot -ne $realLocalSnapshot');
     expect(winRun).toContain('Remove-Item -LiteralPath $smokeScript -Force');
+    expect(winRun).toContain('Remove-Item -LiteralPath $isoSetupLog -Force');
     expect(winRun).toContain('Remove-Item -LiteralPath $isoRoot -Recurse -Force');
+    const foreachIdx = winRun.indexOf("foreach ($smokePhase in @('install', 'verify', 'runtime'))");
+    const catchIdx = winRun.indexOf('} catch {', foreachIdx);
+    const finallyIdx = winRun.indexOf('} finally {', catchIdx);
+    expect(foreachIdx).toBeGreaterThan(-1);
+    expect(catchIdx).toBeGreaterThan(foreachIdx);
+    expect(finallyIdx).toBeGreaterThan(catchIdx);
+    const catchBlock = winRun.slice(catchIdx, finallyIdx);
+    expect(catchBlock).toContain('$isoSetupLog');
+    expect(catchBlock).toContain("Join-Path $isoRoot 'controlled-node'");
+    expect(catchBlock).toContain('installer-preinstall.log');
+    expect(catchBlock).toContain('installer-postinstall.log');
     expect(winRun.indexOf('& $isoNodeExe --version')).toBeLessThan(winRun.indexOf('-Mode Rollback'));
   });
 

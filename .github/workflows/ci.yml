@@ -2001,9 +2001,12 @@ jobs:
             if ($LASTEXITCODE -ne 0) { throw 'Windows installer build failed.' }
             $exeInstaller = "dist-node-exe\installers\imcodes-desktop-$($env:IMCODES_BUILD_VERSION)-win32-x64.exe"
             if (-not (Test-Path -LiteralPath $exeInstaller -PathType Leaf)) { throw "Missing compiled Windows installer: $exeInstaller" }
-            $isoRoot = Join-Path $env:RUNNER_TEMP ('imcodes win inst-' + [guid]::NewGuid().ToString('N'))
+            # Preserve a space inside $isoRoot to exercise quoted spaced paths while keeping
+            # D:\a\_temp\imc w-<6>\daemon-runtime\releases\<ver>\package\node_modules\... under 260 MAX_PATH.
+            $isoRoot = Join-Path $env:RUNNER_TEMP ('imc w-' + [guid]::NewGuid().ToString('N').Substring(0, 6))
             $isoHome = Join-Path $isoRoot 'home'
             $isoApp = Join-Path $isoRoot 'app'
+            $isoSetupLog = Join-Path $env:RUNNER_TEMP ('imcodes-win-setup-' + [guid]::NewGuid().ToString('N').Substring(0, 8) + '.log')
             $smokeScript = Join-Path $env:RUNNER_TEMP ('imcodes-win-smoke-' + [guid]::NewGuid().ToString('N') + '.ps1')
             New-Item -ItemType Directory -Force -Path $isoHome | Out-Null
             try {
@@ -2015,6 +2018,7 @@ jobs:
                   [Parameter(Mandatory = $true)][string]$IsoApp,
                   [Parameter(Mandatory = $true)][string]$BuildVersion,
                   [Parameter(Mandatory = $true)][ValidateSet('install', 'verify', 'runtime')][string]$Phase,
+                  [string]$IsoSetupLog = '',
                   [string]$ExpectedSignerSha256 = ''
                 )
                 $ErrorActionPreference = 'Stop'
@@ -2027,17 +2031,25 @@ jobs:
                 $isoPs1 = Join-Path $IsoApp 'imcodes-windows-installer.ps1'
 
                 if ($Phase -eq 'install') {
-                  $instProc = Start-Process -FilePath $ExeInstaller -ArgumentList @(
+                  $instArgs = @(
                     '/VERYSILENT',
                     '/SUPPRESSMSGBOXES',
                     '/NORESTART',
                     '/SP-',
-                    '/NOICONS',
+                    '/NOICONS'
+                  )
+                  if (-not [string]::IsNullOrWhiteSpace($IsoSetupLog)) {
+                    $instArgs += "/LOG=""$IsoSetupLog"""
+                  }
+                  $instArgs += @(
                     "/DIR=""$IsoApp""",
                     "/ISOLATEDROOT=""$IsoRoot""",
                     "/HOMEDIR=""$IsoHome"""
-                  ) -Wait -PassThru
-                  if ($instProc.ExitCode -ne 0) { throw "Windows isolated installer exited with code $($instProc.ExitCode)" }
+                  )
+                  $instProc = Start-Process -FilePath $ExeInstaller -ArgumentList $instArgs -Wait -PassThru
+                  if ($instProc.ExitCode -ne 0) {
+                    throw "Windows isolated installer exited with code $($instProc.ExitCode)"
+                  }
                   foreach ($bin in @($isoCli, $isoNodeExe, $isoOcuExe, $isoRdExe, $isoUiExe, $isoPs1)) {
                     if (-not (Test-Path -LiteralPath $bin -PathType Leaf)) { throw "Missing isolated Windows installed artifact: $bin" }
                   }
@@ -2100,7 +2112,8 @@ jobs:
                   '-IsoHome', $isoHome,
                   '-IsoApp', $isoApp,
                   '-BuildVersion', $env:IMCODES_BUILD_VERSION,
-                  '-Phase', $smokePhase
+                  '-Phase', $smokePhase,
+                  '-IsoSetupLog', $isoSetupLog
                 )
                 if (-not [string]::IsNullOrWhiteSpace($env:IMCODES_WINDOWS_SIGNING_CERT_SHA256)) {
                   $smokeProcArgs += @('-ExpectedSignerSha256', $env:IMCODES_WINDOWS_SIGNING_CERT_SHA256)
@@ -2108,8 +2121,18 @@ jobs:
                 node @smokeProcArgs
                 if ($LASTEXITCODE -ne 0) { throw "Windows isolated installer smoke ($smokePhase) failed with exit code $LASTEXITCODE" }
               }
+            } catch {
+              $isoNodeRoot = Join-Path $isoRoot 'controlled-node'
+              foreach ($diagLog in @($isoSetupLog, (Join-Path $isoNodeRoot 'installer-preinstall.log'), (Join-Path $isoNodeRoot 'installer-postinstall.log'))) {
+                if (-not [string]::IsNullOrWhiteSpace($diagLog) -and (Test-Path -LiteralPath $diagLog -PathType Leaf)) {
+                  [Console]::Error.WriteLine("=== Tail of $diagLog ===")
+                  Get-Content -LiteralPath $diagLog -Tail 80 -ErrorAction SilentlyContinue | ForEach-Object { [Console]::Error.WriteLine($_) }
+                }
+              }
+              throw
             } finally {
               Remove-Item -LiteralPath $smokeScript -Force -ErrorAction SilentlyContinue
+              Remove-Item -LiteralPath $isoSetupLog -Force -ErrorAction SilentlyContinue
               Remove-Item -LiteralPath $isoRoot -Recurse -Force -ErrorAction SilentlyContinue
             }
           } finally {
