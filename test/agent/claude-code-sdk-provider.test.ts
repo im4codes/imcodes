@@ -3666,110 +3666,113 @@ describe('ClaudeCodeSdkProvider', () => {
   });
 
   it('coordinates AskUserQuestion stream emission with canUseTool pause and marks unpaused calls nonBlocking=true', async () => {
-    // 1. Stream emits AskUserQuestion slightly before canUseTool registers the wait -> held until canUseTool pauses,
-    //    then emitted as blocking (nonBlocking unset) while hasPendingQuestion is true.
+    const questionInput = { questions: [{ question: 'Pause here?', options: [{ label: 'Yes' }, { label: 'No' }] }] };
+    // 1. Stream emits content_block_stop (status='complete') slightly before canUseTool registers the wait ->
+    //    complete AskUserQuestion is held until canUseTool pauses, then emitted blocking with hasPendingQuestion=true.
     sdkMock.setNextMessages([
       { type: 'system', subtype: 'init', session_id: 'session-coord', model: 'claude-sonnet-4-6' },
       {
-        type: 'assistant',
-        message: {
-          id: 'msg-coord',
-          stop_reason: 'tool_use',
-          content: [
-            {
-              type: 'tool_use',
-              id: 'toolu-pause-1',
-              name: 'AskUserQuestion',
-              input: { questions: [{ question: 'Pause here?', options: [{ label: 'Yes' }, { label: 'No' }] }] },
-            },
-          ],
-        },
+        type: 'stream_event',
+        event: { type: 'content_block_start', index: 0, content_block: { type: 'tool_use', id: 'toolu-pause-1', name: 'AskUserQuestion', input: {} } },
+      },
+      {
+        type: 'stream_event',
+        event: { type: 'content_block_delta', index: 0, delta: { type: 'input_json_delta', partial_json: JSON.stringify(questionInput) } },
+      },
+      {
+        type: 'stream_event',
+        event: { type: 'content_block_stop', index: 0 },
       },
     ]);
 
     const provider = new ClaudeCodeSdkProvider();
-    await provider.connect({ binaryPath: 'claude' });
-    await provider.createSession({
-      sessionKey: 'route-coord',
-      sessionName: 'deck_claude_coord',
-      cwd: '/tmp/project',
-      resumeId: 'session-coord',
-    });
-    const tools: Array<{ id: string; name: string; nonBlocking?: boolean; hasPendingAtEmit: boolean }> = [];
-    provider.onToolCall((sid, tool) => {
-      tools.push({
-        id: tool.id,
-        name: tool.name,
-        nonBlocking: tool.nonBlocking,
-        hasPendingAtEmit: provider.hasPendingQuestion(sid, tool.id),
+    sdkMock.setWaitForClose(true);
+    try {
+      await provider.connect({ binaryPath: 'claude' });
+      await provider.createSession({
+        sessionKey: 'route-coord',
+        sessionName: 'deck_claude_coord',
+        cwd: '/tmp/project',
+        resumeId: 'session-coord',
       });
-    });
+      const tools: Array<{ id: string; name: string; status: string; nonBlocking?: boolean; hasPendingAtEmit: boolean }> = [];
+      provider.onToolCall((sid, tool) => {
+        tools.push({
+          id: tool.id,
+          name: tool.name,
+          status: tool.status,
+          nonBlocking: tool.nonBlocking,
+          hasPendingAtEmit: provider.hasPendingQuestion(sid, tool.id),
+        });
+      });
 
-    await provider.send('route-coord', 'ask paused');
-    await flush();
-    expect(tools).toHaveLength(0);
+      await provider.send('route-coord', 'ask paused');
+      await flush();
+      expect(tools.filter((t) => t.status === 'complete')).toHaveLength(0);
 
-    const canUseTool = sdkMock.runs[0]!.options.canUseTool as (
-      name: string,
-      input: Record<string, unknown>,
-      opts: { signal?: AbortSignal; toolUseID?: string },
-    ) => Promise<Record<string, unknown>>;
-    const pending = canUseTool(
-      'AskUserQuestion',
-      { questions: [{ question: 'Pause here?', options: [{ label: 'Yes' }, { label: 'No' }] }] },
-      { toolUseID: 'toolu-pause-1' },
-    );
-    await flush();
+      const canUseTool = sdkMock.runs[0]!.options.canUseTool as (
+        name: string,
+        input: Record<string, unknown>,
+        opts: { signal?: AbortSignal; toolUseID?: string },
+      ) => Promise<Record<string, unknown>>;
+      const pending = canUseTool('AskUserQuestion', questionInput, { toolUseID: 'toolu-pause-1' });
+      await flush();
 
-    expect(tools).toEqual([
-      {
-        id: 'toolu-pause-1',
-        name: 'AskUserQuestion',
-        nonBlocking: undefined,
-        hasPendingAtEmit: true,
-      },
-    ]);
-    expect(provider.answerPendingQuestion('deck_claude_coord', 'Yes', 'toolu-pause-1')).toBe(true);
-    await expect(pending).resolves.toEqual({ behavior: 'deny', message: 'Yes', interrupt: false });
-
-    // 2. When AskUserQuestion completes without canUseTool ever running (e.g. bypassPermissions),
-    //    provider flushes it with nonBlocking=true at turn completion.
-    sdkMock.setNextMessages([
-      { type: 'system', subtype: 'init', session_id: 'session-unpaused', model: 'claude-sonnet-4-6' },
-      {
-        type: 'assistant',
-        message: {
-          id: 'msg-unpaused',
-          stop_reason: 'tool_use',
-          content: [
-            {
-              type: 'tool_use',
-              id: 'toolu-unpaused-1',
-              name: 'AskUserQuestion',
-              input: { questions: [{ question: 'Auto continued?', options: [{ label: 'A' }] }] },
-            },
-          ],
+      expect(tools.filter((t) => t.status === 'complete')).toEqual([
+        {
+          id: 'toolu-pause-1',
+          name: 'AskUserQuestion',
+          status: 'complete',
+          nonBlocking: undefined,
+          hasPendingAtEmit: true,
         },
-      },
-      { type: 'result', session_id: 'session-unpaused', subtype: 'success', is_error: false, result: 'Continued', usage: { input_tokens: 1, output_tokens: 1, cache_read_input_tokens: 0 } },
-    ]);
-    await provider.createSession({
-      sessionKey: 'route-unpaused',
-      sessionName: 'deck_claude_unpaused',
-      cwd: '/tmp/project',
-      resumeId: 'session-unpaused',
-    });
-    await provider.send('route-unpaused', 'ask unpaused');
-    await flush();
+      ]);
+      expect(provider.answerPendingQuestion('deck_claude_coord', 'Yes', 'toolu-pause-1')).toBe(true);
+      await expect(pending).resolves.toEqual({ behavior: 'deny', message: 'Yes', interrupt: false });
+      sdkMock.runs[0]!.resolveClose?.();
+      await flush();
 
-    const unpausedTool = tools.find((t) => t.id === 'toolu-unpaused-1');
-    expect(unpausedTool).toEqual({
-      id: 'toolu-unpaused-1',
-      name: 'AskUserQuestion',
-      nonBlocking: true,
-      hasPendingAtEmit: false,
-    });
-    await provider.disconnect();
+      // 2. When AskUserQuestion completes without canUseTool ever running (e.g. bypassPermissions),
+      //    provider flushes it with nonBlocking=true at turn completion.
+      const unpausedInput = { questions: [{ question: 'Auto continued?', options: [{ label: 'A' }] }] };
+      sdkMock.setWaitForClose(false);
+      sdkMock.setNextMessages([
+        { type: 'system', subtype: 'init', session_id: 'session-unpaused', model: 'claude-sonnet-4-6' },
+        {
+          type: 'stream_event',
+          event: { type: 'content_block_start', index: 0, content_block: { type: 'tool_use', id: 'toolu-unpaused-1', name: 'AskUserQuestion', input: {} } },
+        },
+        {
+          type: 'stream_event',
+          event: { type: 'content_block_delta', index: 0, delta: { type: 'input_json_delta', partial_json: JSON.stringify(unpausedInput) } },
+        },
+        {
+          type: 'stream_event',
+          event: { type: 'content_block_stop', index: 0 },
+        },
+        { type: 'result', session_id: 'session-unpaused', subtype: 'success', is_error: false, result: 'Continued', usage: { input_tokens: 1, output_tokens: 1, cache_read_input_tokens: 0 } },
+      ]);
+      await provider.createSession({
+        sessionKey: 'route-unpaused',
+        sessionName: 'deck_claude_unpaused',
+        cwd: '/tmp/project',
+        resumeId: 'session-unpaused',
+      });
+      await provider.send('route-unpaused', 'ask unpaused');
+      await flush();
+
+      const unpausedTool = tools.find((t) => t.id === 'toolu-unpaused-1' && t.status === 'complete');
+      expect(unpausedTool).toEqual({
+        id: 'toolu-unpaused-1',
+        name: 'AskUserQuestion',
+        status: 'complete',
+        nonBlocking: true,
+        hasPendingAtEmit: false,
+      });
+    } finally {
+      sdkMock.setWaitForClose(false);
+      await provider.disconnect();
+    }
   });
 });
 
