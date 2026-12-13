@@ -77,13 +77,11 @@ describe('remote desktop management Web privacy API', () => {
   });
 
   it('requests direct attended access via /api/remote-desktop/guest/attended-request with browser key proof', async () => {
-    const requests: Array<{ url: string; init?: RequestInit }> = [];
+  const requests: Array<{ url: string; init?: RequestInit }> = [];
     const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
       requests.push({ url, init });
       return new Response(JSON.stringify({
         status: 'ready',
-        serverId: 'server-attended-1',
-        hostId: 'host-attended-1',
         bootstrapTicket: 'A'.repeat(43),
         expiresAt: Date.now() + 30_000,
         mode: 'control',
@@ -95,17 +93,80 @@ describe('remote desktop management Web privacy API', () => {
     });
 
     const result = await requestRemoteDesktopAttendedDirectAccess({
-      publicNodeId: 5123456789,
+      publicNodeId: 4668926325,
       fetchImpl: fetchMock as unknown as typeof fetch,
     });
     expect(result.status).toBe('ready');
+    if (result.status === 'ready') {
+      expect(result.serverId).toBeUndefined();
+      expect(result.hostId).toBeUndefined();
+    }
     expect(requests).toHaveLength(1);
     expect(requests[0]?.url).toBe('/api/remote-desktop/guest/attended-request');
     const body = JSON.parse(String(requests[0]?.init?.body)) as Record<string, unknown>;
-    expect(body.publicNodeId).toBe(5123456789);
+    expect(body.publicNodeId).toBe(4668926325);
     expect(typeof body.browserPublicKeySpki).toBe('string');
     expect(typeof body.browserKeyThumbprint).toBe('string');
     expect(body.password).toBeUndefined();
+  });
+
+  it('connects RemoteDesktopClient over opaque /api/remote-desktop/ws without serverId query param for pre-consent attended sessions', async () => {
+    const { RemoteDesktopClient } = await import('../src/remote-desktop-client.js');
+    const openedUrls: string[] = [];
+    class FakeWs {
+      binaryType = 'arraybuffer';
+      readyState = 1;
+      private listeners = new Map<string, Array<(ev: unknown) => void>>();
+      addEventListener(type: string, cb: (ev: unknown) => void) {
+        const list = this.listeners.get(type) ?? [];
+        list.push(cb);
+        this.listeners.set(type, list);
+        if (type === 'open') queueMicrotask(() => cb({}));
+      }
+      removeEventListener(type: string, cb: (ev: unknown) => void) {
+        this.listeners.set(type, (this.listeners.get(type) ?? []).filter((f) => f !== cb));
+      }
+      send(payload: string) {
+        const parsed = JSON.parse(payload) as { ticket?: string; type?: string };
+        if (parsed.ticket) {
+          queueMicrotask(() => {
+            for (const cb of [...(this.listeners.get('message') ?? [])]) {
+              cb({ data: JSON.stringify({ type: 'remote_desktop.bootstrap_redeemed' }) });
+            }
+          });
+        }
+      }
+      close() {}
+    }
+    const client = new RemoteDesktopClient(undefined, { onSnapshot: () => {} }, {
+      guestBootstrapProof: {
+        ticket: 'B'.repeat(43),
+        browserKeyThumbprint: 'c'.repeat(43),
+        signature: 'd'.repeat(86),
+      },
+      createSocket: (url) => {
+        openedUrls.push(url);
+        return new FakeWs() as unknown as WebSocket;
+      },
+      createPeer: () => ({
+        addEventListener() {},
+        createOffer: async () => ({ type: 'offer', sdp: 'v=0' }),
+        setLocalDescription: async () => {},
+        createDataChannel: () => ({
+          readyState: 'open',
+          binaryType: 'arraybuffer',
+          addEventListener() {},
+          send() {},
+          close() {},
+        }),
+        close() {},
+      }) as unknown as RTCPeerConnection,
+    });
+    await client.start();
+    expect(openedUrls).toHaveLength(1);
+    expect(openedUrls[0]).toMatch(/\/api\/remote-desktop\/ws$/);
+    expect(openedUrls[0]).not.toContain('serverId=');
+    client.stop('user_stop');
   });
 
   it('maps 401/429/404 responses cleanly for requestRemoteDesktopAttendedDirectAccess', async () => {

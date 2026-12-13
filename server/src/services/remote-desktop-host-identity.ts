@@ -694,6 +694,47 @@ export async function rotatePublicNodeId(input: {
   });
 }
 
+export async function provisionCanonicalHostIdentityForServer(input: {
+  db: Database;
+  serverId: string;
+  now: number;
+  random?: PublicNodeIdRandom;
+}): Promise<{
+  hostId: string;
+  publicId: string | null;
+  createdHost: boolean;
+  createdPublicId: boolean;
+  conflict: boolean;
+}> {
+  const mapped = await ensureCanonicalHostForServer({
+    db: input.db,
+    serverId: input.serverId,
+    now: input.now,
+  });
+  if (mapped.conflict) {
+    return {
+      hostId: mapped.hostId,
+      publicId: null,
+      createdHost: mapped.created,
+      createdPublicId: false,
+      conflict: true,
+    };
+  }
+  const allocated = await allocateActivePublicNodeId({
+    db: input.db,
+    hostId: mapped.hostId,
+    now: input.now,
+    random: input.random,
+  });
+  return {
+    hostId: mapped.hostId,
+    publicId: allocated.publicId,
+    createdHost: mapped.created,
+    createdPublicId: allocated.created,
+    conflict: false,
+  };
+}
+
 /**
  * Bounded, resumable backfill.
  *
@@ -744,13 +785,15 @@ export async function backfillCanonicalHosts(input: {
   let conflicts = 0;
 
   for (const row of pending) {
-    const mapped = await ensureCanonicalHostForServer({ db, serverId: row.id, now });
-    if (mapped.created) hostsCreated += 1;
-    if (mapped.conflict) { conflicts += 1; continue; }
-    const allocated = await allocateActivePublicNodeId({
-      db, hostId: mapped.hostId, now, random: input.random,
+    const provisioned = await provisionCanonicalHostIdentityForServer({
+      db,
+      serverId: row.id,
+      now,
+      random: input.random,
     });
-    if (allocated.created) publicIdsAssigned += 1;
+    if (provisioned.createdHost) hostsCreated += 1;
+    if (provisioned.conflict) { conflicts += 1; continue; }
+    if (provisioned.createdPublicId) publicIdsAssigned += 1;
   }
 
   const remainingRow = await db.queryOne<{ count: number }>(

@@ -477,8 +477,6 @@ describe('RemoteDesktopGuestAccess', () => {
     window.history.replaceState({}, '', '/remote-desktop/access');
     const attendedReady: RemoteDesktopGuestReady = {
       status: 'ready',
-      hostId: 'host-direct-1',
-      serverId: 'server-direct-1',
       bootstrapTicket: 'D'.repeat(43),
       expiresAt: Date.now() + 60_000,
       mode: REMOTE_DESKTOP_ACCESS_MODE.CONTROL,
@@ -514,10 +512,11 @@ describe('RemoteDesktopGuestAccess', () => {
     expect(provePassword).not.toHaveBeenCalled();
     expect(await screen.findByText(/waiting_for_consent/)).toBeTruthy();
     expect(starter.start).toHaveBeenCalledWith(expect.objectContaining({
-      serverId: 'server-direct-1',
       source: REMOTE_DESKTOP_ACTOR_SOURCE.ATTENDED_LINK,
       mode: REMOTE_DESKTOP_ACCESS_MODE.CONTROL,
     }), expect.any(Function));
+    expect((starter.start as ReturnType<typeof vi.fn>).mock.calls[0]?.[0]).not.toHaveProperty('serverId');
+    expect((starter.start as ReturnType<typeof vi.fn>).mock.calls[0]?.[0]).not.toHaveProperty('hostId');
   });
 
   it('retains ephemeral per-publicNodeId browserKey across flash reload and clears it on explicit exit', async () => {
@@ -750,17 +749,22 @@ describe('RemoteDesktopGuestAccess', () => {
     expect(screen.queryByText('remote_desktop.guest.public_id_invalid_hint')).toBeNull();
     expect(screen.queryByText('remote_desktop.guest.password_too_short_hint')).toBeNull();
 
-    // 0-leading or <10 digit ID shows invalid ID hint and keeps submit disabled
-    fireEvent.input(screen.getByLabelText(/public_id/), { target: { value: '0123456789' } });
-    expect(screen.getByText('remote_desktop.guest.public_id_invalid_hint')).toBeTruthy();
-    expect((screen.getByRole('button', { name: 'remote_desktop.guest.connect_with_consent' }) as HTMLButtonElement).disabled).toBe(true);
-
-    fireEvent.input(screen.getByLabelText(/public_id/), { target: { value: '46689' } });
-    expect(screen.getByText('remote_desktop.guest.public_id_invalid_hint')).toBeTruthy();
-    expect((screen.getByRole('button', { name: 'remote_desktop.guest.connect_with_consent' }) as HTMLButtonElement).disabled).toBe(true);
+    // Non-digits, mixed characters, and >10 digits are NOT stripped or truncated;
+    // submit stays disabled, hint renders, and direct form submit fires zero calls.
+    const idInput = screen.getByLabelText(/public_id/) as HTMLInputElement;
+    const form = idInput.closest('form')!;
+    for (const badId of ['46689263251', '4668a926325', 'abc', '0123456789', '46689']) {
+      fireEvent.input(idInput, { target: { value: badId } });
+      expect(idInput.value).toBe(badId);
+      expect(screen.getByText('remote_desktop.guest.public_id_invalid_hint')).toBeTruthy();
+      expect((screen.getByRole('button', { name: 'remote_desktop.guest.connect_with_consent' }) as HTMLButtonElement).disabled).toBe(true);
+      fireEvent.submit(form);
+    }
+    expect(requestAttendedAccess).not.toHaveBeenCalled();
+    expect(provePassword).not.toHaveBeenCalled();
 
     // 1-4 leading 10-digit ID clears ID hint and enables submit
-    fireEvent.input(screen.getByLabelText(/public_id/), { target: { value: '4668926325' } });
+    fireEvent.input(idInput, { target: { value: '4668926325' } });
     expect(screen.queryByText('remote_desktop.guest.public_id_invalid_hint')).toBeNull();
     expect((screen.getByRole('button', { name: 'remote_desktop.guest.connect_with_consent' }) as HTMLButtonElement).disabled).toBe(false);
 
@@ -768,6 +772,8 @@ describe('RemoteDesktopGuestAccess', () => {
     fireEvent.input(screen.getByLabelText(/password/), { target: { value: 'short' } });
     expect(screen.getByText('remote_desktop.guest.password_too_short_hint')).toBeTruthy();
     expect((screen.getByRole('button', { name: 'remote_desktop.guest.connect' }) as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.submit(form);
+    expect(provePassword).not.toHaveBeenCalled();
 
     // Overlong UTF-8 password (> 256 bytes) shows long password hint and disables submit
     fireEvent.input(screen.getByLabelText(/password/), { target: { value: '密'.repeat(90) } });

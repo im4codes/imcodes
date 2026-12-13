@@ -460,8 +460,13 @@ describe('Anonymous self-enrollment & QR auth PG integration', () => {
       }),
     });
     expect(attendedRes.status).toBe(200);
-    const attendedBody = await attendedRes.json() as { bootstrapTicket: string; serverId: string; hostId: string };
-    expect(attendedBody.serverId).toBe(enrolled.serverId);
+    const attendedBody = await attendedRes.json() as {
+      bootstrapTicket: string;
+      serverId?: string;
+      hostId?: string;
+    };
+    expect(attendedBody.serverId).toBeUndefined();
+    expect(attendedBody.hostId).toBeUndefined();
     const redeemed = await redeemBootstrapForRoute({
       db,
       proof: {

@@ -5541,7 +5541,7 @@
       "connect": "Connect",
       "connect_with_consent": "승인 요청",
       "boundary": "Internal routing IDs are hidden until proof and consent succeed.",
-      "public_id_invalid_hint": "0으로 시작하지 않는 유효한 10자리 ID를 입력하세요.",
+      "public_id_invalid_hint": "0으로 시작하지 않는 유효한 10자리 숫자 ID를 입력하세요.",
       "password_too_short_hint": "비밀번호는 12바이트 이상이어야 합니다(비워 두면 승인 요청).",
       "password_too_long_hint": "비밀번호는 256바이트를 초과할 수 없습니다.",
       "invited_target": "Invited desktop",

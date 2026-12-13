@@ -5541,7 +5541,7 @@
       "connect": "连接",
       "connect_with_consent": "请求授权连接",
       "boundary": "验证并获得同意前，不会公开内部路由标识。",
-      "public_id_invalid_hint": "请输入有效的 10 位数字 ID（首位不能为 0）。",
+      "public_id_invalid_hint": "请输入有效的 10 位纯数字 ID（首位不能为 0）。",
       "password_too_short_hint": "密码至少需要 12 个字节（留空可请求授权连接）。",
       "password_too_long_hint": "密码长度不能超过 256 个字节。",
       "invited_target": "受邀桌面",

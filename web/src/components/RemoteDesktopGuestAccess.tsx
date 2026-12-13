@@ -98,6 +98,29 @@ function replacePublicNodeIdHistoryState(publicNodeId: string | null, standalone
   window.history.replaceState(next, '', '/remote-desktop/access');
 }
 
+function validateGuestFormInput(publicNodeId: string, password: string) {
+  const validPublicId = isCanonicalRemoteDesktopConnectNodeIdString(publicNodeId);
+  const passwordBytes = new TextEncoder().encode(password).length;
+  const isPasswordBlank = password.length === 0;
+  const invalidPublicIdHint = publicNodeId.length > 0 && !validPublicId;
+  const invalidShortPasswordHint = !isPasswordBlank
+    && passwordBytes < REMOTE_DESKTOP_ACCESS_LIMITS.PASSWORD_MIN_BYTES;
+  const invalidLongPasswordHint = !isPasswordBlank
+    && passwordBytes > REMOTE_DESKTOP_ACCESS_LIMITS.PASSWORD_MAX_BYTES;
+  const canSubmit = validPublicId
+    && (isPasswordBlank || (
+      passwordBytes >= REMOTE_DESKTOP_ACCESS_LIMITS.PASSWORD_MIN_BYTES
+      && passwordBytes <= REMOTE_DESKTOP_ACCESS_LIMITS.PASSWORD_MAX_BYTES
+    ));
+  return {
+    isPasswordBlank,
+    invalidPublicIdHint,
+    invalidShortPasswordHint,
+    invalidLongPasswordHint,
+    canSubmit,
+  };
+}
+
 export function RemoteDesktopGuestAccess({
   bootstrap = Promise.resolve({ status: 'unavailable' }),
   api = createRemoteDesktopAccessApi(),
@@ -151,10 +174,9 @@ export function RemoteDesktopGuestAccess({
     setTarget(targetLabel);
     const attended = ready.source === REMOTE_DESKTOP_ACTOR_SOURCE.ATTENDED_LINK;
     setState(attended ? 'waiting_for_consent' : 'approved');
-    // serverId is used only in this non-rendering signaling seam.
     const started = await sessionStarter.start({
-      serverId: ready.serverId,
-      hostId: ready.hostId,
+      ...(ready.serverId !== undefined ? { serverId: ready.serverId } : {}),
+      ...(ready.hostId !== undefined ? { hostId: ready.hostId } : {}),
       mode: ready.mode,
       source: ready.source,
       bootstrapProof: proof,
@@ -294,6 +316,8 @@ export function RemoteDesktopGuestAccess({
 
   const provePassword = async (event: Event) => {
     event.preventDefault();
+    const formValidation = validateGuestFormInput(publicNodeId, password);
+    if (!formValidation.canSubmit) return;
     const seq = ++attemptSeq.current;
     session.current?.stop(REMOTE_DESKTOP_STOP_ORIGIN.GUEST_RETRY);
     session.current = null;
@@ -445,23 +469,17 @@ export function RemoteDesktopGuestAccess({
         <p>{t('remote_desktop.guest.subtitle')}</p>
 
         {state === 'idle' && (() => {
-          const validPublicId = isCanonicalRemoteDesktopConnectNodeIdString(publicNodeId);
-          const passwordBytes = new TextEncoder().encode(password).length;
-          const isPasswordBlank = password.length === 0;
-          const invalidPublicIdHint = publicNodeId.length > 0 && !validPublicId;
-          const invalidShortPasswordHint = !isPasswordBlank
-            && passwordBytes < REMOTE_DESKTOP_ACCESS_LIMITS.PASSWORD_MIN_BYTES;
-          const invalidLongPasswordHint = !isPasswordBlank
-            && passwordBytes > REMOTE_DESKTOP_ACCESS_LIMITS.PASSWORD_MAX_BYTES;
-          const canSubmit = validPublicId
-            && (isPasswordBlank || (
-              passwordBytes >= REMOTE_DESKTOP_ACCESS_LIMITS.PASSWORD_MIN_BYTES
-              && passwordBytes <= REMOTE_DESKTOP_ACCESS_LIMITS.PASSWORD_MAX_BYTES
-            ));
+          const {
+            isPasswordBlank,
+            invalidPublicIdHint,
+            invalidShortPasswordHint,
+            invalidLongPasswordHint,
+            canSubmit,
+          } = validateGuestFormInput(publicNodeId, password);
           return (
             <form onSubmit={(event) => void provePassword(event)}>
               <label>{t('remote_desktop.guest.public_id')}
-                <input inputMode="numeric" pattern="[1-9][0-9]{9}" maxLength={10} autoComplete="off" required value={publicNodeId} onInput={(event) => setPublicNodeId(event.currentTarget.value.replace(/\D/g, '').slice(0, 10))} />
+                <input inputMode="numeric" pattern="[1-9][0-9]{9}" autoComplete="off" required value={publicNodeId} onInput={(event) => setPublicNodeId(event.currentTarget.value)} />
               </label>
               <label>{t('remote_desktop.guest.password')}
                 <input

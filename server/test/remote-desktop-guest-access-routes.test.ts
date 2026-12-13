@@ -3,7 +3,7 @@ import { Hono } from 'hono';
 import type { Env } from '../src/env.js';
 
 const mocks = vi.hoisted(() => ({
-  challenge: vi.fn(), resolve: vi.fn(), list: vi.fn(), create: vi.fn(), mutate: vi.fn(),
+  challenge: vi.fn(), resolve: vi.fn(), attendedDirect: vi.fn(), list: vi.fn(), create: vi.fn(), mutate: vi.fn(),
   browserSession: vi.fn(), nativeSession: vi.fn(), hostSummary: vi.fn(), rotate: vi.fn(), clock: vi.fn(),
   executionEndpoint: vi.fn(), beginPrivacy: vi.fn(), endPrivacy: vi.fn(),
   beginPrivacyTx: vi.fn(), dispatchPrivacy: vi.fn(), endSignedPrivacy: vi.fn(),
@@ -16,6 +16,14 @@ vi.mock('../src/services/remote-desktop-guest-bootstrap.js', async (importOrigin
     ...original,
     issueClaimChallenge: (...args: unknown[]) => mocks.challenge(...args),
     resolveLinkProof: (...args: unknown[]) => mocks.resolve(...args),
+  };
+});
+
+vi.mock('../src/services/remote-desktop-unattended-password.js', async (importOriginal) => {
+  const original = await importOriginal<typeof import('../src/services/remote-desktop-unattended-password.js')>();
+  return {
+    ...original,
+    requestAttendedDirectProof: (...args: unknown[]) => mocks.attendedDirect(...args),
   };
 });
 
@@ -831,5 +839,44 @@ describe('remote desktop guest access routes', () => {
     }, 'host/rotate');
     expect(response.status).toBe(403);
     expect(await response.json()).toEqual({ error: 'step_up_required' });
+  });
+
+  it('accepts 1-9 leading 10-digit IDs on /guest/attended-request without leaking serverId or hostId', async () => {
+    mocks.attendedDirect.mockResolvedValue({
+      ok: true,
+      serverId: 'srv-secret-route-id',
+      hostId: HOST_ID,
+      bootstrapTicket: 't'.repeat(43),
+      expiresAt: 1_700_000_030_000,
+      mode: 'control',
+      source: 'attended_link',
+    });
+    const res = await post({
+      publicNodeId: 4668926325,
+      browserPublicKeySpki: PROOF.browserPublicKeySpki,
+      browserKeyThumbprint: THUMBPRINT,
+    }, 'attended-request');
+    expect(res.status).toBe(200);
+    const body = await res.json() as Record<string, unknown>;
+    expect(body).toEqual({
+      status: 'ready',
+      bootstrapTicket: 't'.repeat(43),
+      expiresAt: 1_700_000_030_000,
+      mode: 'control',
+      source: 'attended_link',
+    });
+    expect(Object.keys(body)).not.toContain('serverId');
+    expect(Object.keys(body)).not.toContain('hostId');
+    expect(mocks.attendedDirect).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({ publicNodeId: '4668926325' }),
+    );
+
+    const zeroLeading = await post({
+      publicNodeId: 123456789,
+      browserPublicKeySpki: PROOF.browserPublicKeySpki,
+      browserKeyThumbprint: THUMBPRINT,
+    }, 'attended-request');
+    expect(zeroLeading.status).toBe(404);
   });
 });

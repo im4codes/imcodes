@@ -10,13 +10,14 @@
  */
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { createHash, generateKeyPairSync, randomUUID, sign } from 'node:crypto';
+import { EventEmitter } from 'node:events';
 import { Hono } from 'hono';
 import type WebSocket from 'ws';
 import { createDatabase, type Database } from '../src/db/client.js';
 import type { Env } from '../src/env.js';
 import { runMigrations } from '../src/db/migrate.js';
 import { createServer, createUser } from '../src/db/queries.js';
-import { signJwt } from '../src/security/crypto.js';
+import { sha256Hex, signJwt } from '../src/security/crypto.js';
 import { COOKIE_SESSION } from '../../shared/cookie-names.js';
 import { MACHINE_PRESENCE_STATUS, NODE_ROLE } from '../../shared/remote-exec.js';
 import {
@@ -27,6 +28,10 @@ import {
   REMOTE_DESKTOP_TERMINAL_REASON,
 } from '../../shared/remote-desktop.js';
 import {
+  CONTROLLED_NODE_ABI_EDGE,
+  CONTROLLED_NODE_ABI_PROFILE_FIELD,
+} from '../../shared/controlled-node-abi.js';
+import {
   REMOTE_DESKTOP_CAPTURE_CAPABILITY,
   REMOTE_DESKTOP_ENCODER_CAPABILITY,
   REMOTE_DESKTOP_PLATFORM_CAPABILITY,
@@ -34,10 +39,13 @@ import {
 } from '../../shared/remote-desktop-platform.js';
 import {
   REMOTE_DESKTOP_ACTOR_SOURCE,
+  REMOTE_DESKTOP_CONSENT_DECISION,
+  REMOTE_DESKTOP_CONSENT_MSG,
   REMOTE_DESKTOP_INPUT_CAPABILITY,
   REMOTE_DESKTOP_LOCAL_CONSENT_CAPABILITY,
   REMOTE_DESKTOP_LOCAL_DISCLOSURE_CAPABILITY,
   REMOTE_DESKTOP_LOCAL_PASSWORD_FLASH_RECOVER_WINDOW_MS,
+  REMOTE_DESKTOP_NODE_CONTEXT_MSG,
   REMOTE_DESKTOP_PASSWORD_POLICY,
   remoteDesktopBootstrapSignaturePreimage,
 } from '../../shared/remote-desktop-access.js';
@@ -45,6 +53,7 @@ import {
   ensureCanonicalHostForServer,
   allocateActivePublicNodeId,
 } from '../src/services/remote-desktop-host-identity.js';
+import { enrollRoutes } from '../src/routes/enroll.js';
 import { remoteDesktopGuestAccessRoutes } from '../src/routes/remote-desktop-guest-access.js';
 import {
   LocalPasswordMutationError,
@@ -67,7 +76,23 @@ import {
   resolveActiveGuestRouteForResume,
 } from '../src/services/remote-desktop-guest-bootstrap.js';
 import { RemoteDesktopRouter } from '../src/ws/remote-desktop-router.js';
+import { WsBridge } from '../src/ws/bridge.js';
 import { __setLoadedEnterpriseServerPluginForTests } from '../src/enterprise-host.js';
+
+class MockSocket extends EventEmitter {
+  readyState = 1;
+  sent: string[] = [];
+  closed: Array<{ code?: number; reason?: string }> = [];
+  send(payload: string, _opts?: unknown, cb?: () => void) {
+    this.sent.push(payload);
+    cb?.();
+  }
+  close(code?: number, reason?: string) {
+    this.readyState = 3;
+    this.closed.push({ code, reason });
+    this.emit('close');
+  }
+}
 
 let db: Database;
 const SERVER_SECRET = 'integration-test-server-secret-at-least-32-bytes';
@@ -169,6 +194,7 @@ function makeApp() {
     } as unknown as Env;
     await next();
   });
+  app.route('/api/enroll', enrollRoutes);
   app.route('/api', remoteDesktopGuestAccessRoutes);
   return app;
 }
@@ -275,21 +301,24 @@ describe('PG integration: passwordless attended direct & local password expiry /
       }),
     });
     expect(okRes.status).toBe(200);
-    const ready = await okRes.json() as {
+    const readyText = await okRes.text();
+    const ready = JSON.parse(readyText) as {
       status: string;
-      serverId: string;
-      hostId: string;
+      serverId?: string;
+      hostId?: string;
       bootstrapTicket: string;
       mode: string;
       source: string;
     };
     expect(ready).toMatchObject({
       status: 'ready',
-      serverId: consentHost.serverId,
-      hostId: consentHost.hostId,
       mode: REMOTE_DESKTOP_ACCESS_MODE.CONTROL,
       source: REMOTE_DESKTOP_ACTOR_SOURCE.ATTENDED_LINK,
     });
+    expect(ready.serverId).toBeUndefined();
+    expect(ready.hostId).toBeUndefined();
+    expect(readyText).not.toContain(consentHost.serverId);
+    expect(readyText).not.toContain(consentHost.hostId);
 
     const now = Date.now();
     const redeemed = await redeemBootstrapForRoute({
@@ -648,5 +677,168 @@ describe('PG integration: passwordless attended direct & local password expiry /
       action: 'clear',
       now: nowRef.current,
     })).rejects.toThrow(LocalPasswordMutationError);
+  });
+
+  it('auto-provisions canonical identity on controlled WS auth without visiting /api/machines and completes opaque pre-consent attended flow', async () => {
+    const ownerId = `u_${randomUUID()}`;
+    const guestId = `u_${randomUUID()}`;
+    await createUser(db, ownerId);
+    await createUser(db, guestId);
+    const apiKey = `deck_${randomUUID().replace(/-/g, '')}`;
+    const keyHash = sha256Hex(apiKey);
+    await db.execute(
+      `INSERT INTO api_keys (id, user_id, key_hash, label, created_at)
+       VALUES ($1, $2, $3, 'enroll-key', $4)`,
+      [`k_${randomUUID()}`, ownerId, keyHash, Date.now()],
+    );
+
+    const app = makeApp();
+    const nodeToken = `node-tok-${randomUUID()}`;
+    const nodeTokenHash = sha256Hex(nodeToken);
+    const enrollRes = await app.request('/api/enroll/v2/direct', {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        authorization: `Bearer ${apiKey}`,
+      },
+      body: JSON.stringify({
+        installId: `inst-${randomUUID()}`,
+        nodeTokenHash,
+        hostname: 'win-box',
+        os: 'win',
+        arch: 'x64',
+        abiProfile: 'edge',
+      }),
+    });
+    expect(enrollRes.status).toBe(201);
+    const enrolled = await enrollRes.json() as { serverId: string; nodeId: string };
+    expect(enrolled.nodeId).toMatch(/^[1-9][0-9]{9}$/);
+
+    // Force a 1-4 leading canonical node_id (no /api/machines backfill was ever called).
+    await db.execute('UPDATE servers SET node_id = $2 WHERE id = $1', [enrolled.serverId, '4668926325']);
+    expect(await db.queryOne('SELECT host_id FROM remote_desktop_host_endpoints WHERE server_id = $1', [enrolled.serverId])).toBeNull();
+
+    // Connect controlled node over WS with RD + local-consent capabilities.
+    const daemonWs = new MockSocket();
+    const bridge = WsBridge.get(enrolled.serverId);
+    bridge.handleDaemonConnection(daemonWs as unknown as WebSocket, db, {} as Env);
+    daemonWs.emit('message', JSON.stringify({
+      type: 'auth',
+      serverId: enrolled.serverId,
+      token: nodeToken,
+      [CONTROLLED_NODE_ABI_PROFILE_FIELD]: CONTROLLED_NODE_ABI_EDGE,
+      capabilities: [
+        REMOTE_DESKTOP_SESSION_CAPABILITY,
+        REMOTE_DESKTOP_PLATFORM_CAPABILITY.WINDOWS,
+        REMOTE_DESKTOP_CAPTURE_CAPABILITY.WINDOWS_DXGI,
+        REMOTE_DESKTOP_ENCODER_CAPABILITY.H264,
+        REMOTE_DESKTOP_INPUT_CAPABILITY,
+        REMOTE_DESKTOP_LOCAL_DISCLOSURE_CAPABILITY,
+        REMOTE_DESKTOP_LOCAL_CONSENT_CAPABILITY,
+      ],
+    }));
+
+    const deadline = Date.now() + 3000;
+    let nodeContextFrame: Record<string, unknown> | undefined;
+    while (Date.now() < deadline) {
+      nodeContextFrame = daemonWs.sent
+        .map((s) => JSON.parse(s) as Record<string, unknown>)
+        .find((m) => m.type === REMOTE_DESKTOP_NODE_CONTEXT_MSG.CURRENT);
+      if (nodeContextFrame) break;
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    expect(nodeContextFrame).toBeDefined();
+    const provisionedHostId = String(nodeContextFrame!.hostId);
+    expect(await db.queryOne('SELECT public_id FROM remote_desktop_public_ids WHERE host_id = $1 AND status = $2', [provisionedHostId, 'active'])).not.toBeNull();
+
+    // Mark authority ready so the live router accepts guest admission.
+    (bridge as unknown as { remoteDesktopAuthorityReadyGeneration: number }).remoteDesktopAuthorityReadyGeneration =
+      bridge.daemonConnectionGeneration();
+
+    // Guest requests attended access using 4668926325: HTTP response contains NO serverId/hostId.
+    const guestCookie = await createAccountSessionCookie(guestId);
+    const browser = makeBrowserKey();
+    const attendedRes = await app.request('/api/remote-desktop/guest/attended-request', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', cookie: guestCookie },
+      body: JSON.stringify({
+        publicNodeId: 4668926325,
+        browserPublicKeySpki: browser.spki,
+        browserKeyThumbprint: browser.thumbprint,
+      }),
+    });
+    expect(attendedRes.status).toBe(200);
+    const attendedText = await attendedRes.text();
+    const attendedBody = JSON.parse(attendedText) as {
+      status: string;
+      bootstrapTicket: string;
+      serverId?: string;
+      hostId?: string;
+    };
+    expect(attendedBody.status).toBe('ready');
+    expect(attendedBody.serverId).toBeUndefined();
+    expect(attendedBody.hostId).toBeUndefined();
+    expect(attendedText).not.toContain(enrolled.serverId);
+    expect(attendedText).not.toContain(provisionedHostId);
+
+    // Connect opaque guest WebSocket (no serverId), redeem ticket, start session, and approve consent.
+    const guestWs = new MockSocket();
+    WsBridge.handleOpaqueGuestRemoteDesktopConnection(guestWs as unknown as WebSocket, db, '127.0.0.1');
+    guestWs.emit('message', Buffer.from(JSON.stringify({
+      ticket: attendedBody.bootstrapTicket,
+      browserKeyThumbprint: browser.thumbprint,
+      signature: browser.signBootstrap(attendedBody.bootstrapTicket),
+    })));
+    const redeemDeadline = Date.now() + 2000;
+    while (Date.now() < redeemDeadline) {
+      if (guestWs.sent.some((s) => JSON.parse(s).type === REMOTE_DESKTOP_MSG.BOOTSTRAP_REDEEMED)) break;
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    expect(guestWs.sent.map((s) => JSON.parse(s).type)).toContain(REMOTE_DESKTOP_MSG.BOOTSTRAP_REDEEMED);
+
+    guestWs.emit('message', Buffer.from(JSON.stringify({
+      type: REMOTE_DESKTOP_MSG.START,
+      protocolVersion: REMOTE_DESKTOP_PROTOCOL_VERSION,
+      requestId: `req_opaque_${randomUUID()}`,
+    })));
+
+    let consentReq: Record<string, unknown> | undefined;
+    const consentDeadline = Date.now() + 2000;
+    while (Date.now() < consentDeadline) {
+      consentReq = daemonWs.sent
+        .map((s) => JSON.parse(s) as Record<string, unknown>)
+        .find((m) => m.type === REMOTE_DESKTOP_CONSENT_MSG.REQUEST);
+      if (consentReq) break;
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    expect(consentReq).toBeDefined();
+
+    daemonWs.emit('message', JSON.stringify({
+      type: REMOTE_DESKTOP_CONSENT_MSG.RESULT,
+      approvalId: consentReq!.approvalId,
+      daemonGeneration: bridge.daemonConnectionGeneration(),
+      decision: REMOTE_DESKTOP_CONSENT_DECISION.APPROVED,
+    }));
+
+    let prepareMsg: Record<string, unknown> | undefined;
+    let authorizedMsg: Record<string, unknown> | undefined;
+    const prepDeadline = Date.now() + 2000;
+    while (Date.now() < prepDeadline) {
+      prepareMsg = daemonWs.sent
+        .map((s) => JSON.parse(s) as Record<string, unknown>)
+        .find((m) => m.type === REMOTE_DESKTOP_MSG.PREPARE);
+      authorizedMsg = guestWs.sent
+        .map((s) => JSON.parse(s) as Record<string, unknown>)
+        .find((m) => m.type === REMOTE_DESKTOP_MSG.AUTHORIZED);
+      if (prepareMsg && authorizedMsg) break;
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    expect(prepareMsg).toBeDefined();
+    expect(authorizedMsg).toBeDefined();
+    expect(authorizedMsg!.sessionId).toBe(prepareMsg!.sessionId);
+
+    guestWs.close();
+    daemonWs.close();
+    await db.execute('DELETE FROM servers WHERE id = $1', [enrolled.serverId]);
   });
 });

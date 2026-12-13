@@ -5541,7 +5541,7 @@
       "connect": "Connect",
       "connect_with_consent": "Solicitar aprobación",
       "boundary": "Internal routing IDs are hidden until proof and consent succeed.",
-      "public_id_invalid_hint": "Introduce un ID válido de 10 dígitos (no puede empezar por 0).",
+      "public_id_invalid_hint": "Introduce un ID válido de 10 dígitos numéricos (no puede empezar por 0).",
       "password_too_short_hint": "La contraseña debe tener al menos 12 bytes (o déjala en blanco para solicitar aprobación).",
       "password_too_long_hint": "La contraseña no puede superar los 256 bytes.",
       "invited_target": "Invited desktop",

@@ -1570,15 +1570,20 @@ export function setupWebSocketUpgrade(server: import('node:http').Server, env: E
     }
 
     const match = url.pathname.match(/^\/api\/server\/([^/]+)\/ws$/);
-    const remoteDesktopServerId = url.pathname === REMOTE_DESKTOP_SIGNALING_PATH
+    const isRemoteDesktopWsPath = url.pathname === REMOTE_DESKTOP_SIGNALING_PATH;
+    const remoteDesktopServerId = isRemoteDesktopWsPath
       ? url.searchParams.get(REMOTE_DESKTOP_SERVER_ID_QUERY)
       : null;
-    if (!match && !remoteDesktopServerId) {
+    const hasBrowserTicket = url.searchParams.has('ticket');
+    const isOpaqueRemoteDesktopGuest = isRemoteDesktopWsPath
+      && !hasBrowserTicket
+      && [...url.searchParams.keys()].length === 0;
+    if (!match && !remoteDesktopServerId && !isOpaqueRemoteDesktopGuest) {
       const plugin = getLoadedEnterpriseServerPlugin();
       const hook = plugin?.handleWsUpgrade;
       // The reserved path stays owned by its built-in handler even when the
       // required routing query parameter is absent.
-      if (url.pathname === REMOTE_DESKTOP_SIGNALING_PATH || typeof hook !== 'function' || extensionUpgradesClosed) {
+      if (isRemoteDesktopWsPath || typeof hook !== 'function' || extensionUpgradesClosed) {
         socket.destroy();
         return;
       }
@@ -1586,8 +1591,7 @@ export function setupWebSocketUpgrade(server: import('node:http').Server, env: E
       return;
     }
 
-    const serverId = remoteDesktopServerId ?? match![1]!;
-    const hasBrowserTicket = url.searchParams.has('ticket');
+    const serverId = remoteDesktopServerId ?? match?.[1] ?? '';
 
     if (remoteDesktopServerId && hasBrowserTicket) {
       const keys = [...url.searchParams.keys()].sort();
@@ -1600,14 +1604,14 @@ export function setupWebSocketUpgrade(server: import('node:http').Server, env: E
       }
     }
 
-    // A ticket-less query-routed socket is the anonymous guest quarantine,
-    // never a daemon. Its URL contains only the post-proof routing key; raw
-    // bootstrap possession proof is accepted later as the bounded first frame.
-    if (remoteDesktopServerId && !hasBrowserTicket) {
+    // A ticket-less query-routed or opaque guest socket is the anonymous guest
+    // quarantine, never a daemon. Pre-consent attended requests omit serverId
+    // entirely until bootstrap proof is verified over WebSocket.
+    if ((remoteDesktopServerId && !hasBrowserTicket) || isOpaqueRemoteDesktopGuest) {
       const queryKeys = [...url.searchParams.keys()];
       const origin = req.headers.origin ?? '';
       const ip = proxyAddr(req as never, wsTrust);
-      if (queryKeys.length !== 1 || queryKeys[0] !== REMOTE_DESKTOP_SERVER_ID_QUERY
+      if ((!isOpaqueRemoteDesktopGuest && (queryKeys.length !== 1 || queryKeys[0] !== REMOTE_DESKTOP_SERVER_ID_QUERY))
         || origin.length === 0
         || !validateOrigin(origin, env)) {
         socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
@@ -1632,7 +1636,11 @@ export function setupWebSocketUpgrade(server: import('node:http').Server, env: E
           counted = false;
           unauthenticatedDaemonCount = Math.max(0, unauthenticatedDaemonCount - 1);
         };
-        WsBridge.get(serverId).handleGuestRemoteDesktopConnection(ws, env.DB, ip);
+        if (isOpaqueRemoteDesktopGuest) {
+          WsBridge.handleOpaqueGuestRemoteDesktopConnection(ws, env.DB, ip);
+        } else {
+          WsBridge.get(serverId).handleGuestRemoteDesktopConnection(ws, env.DB, ip);
+        }
         ws.once('close', decrement);
         ws.once('error', decrement);
       });

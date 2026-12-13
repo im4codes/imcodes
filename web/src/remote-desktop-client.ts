@@ -274,10 +274,13 @@ function defaultSocketUrl(serverId: string, ticket: string): string {
   return `${base}${REMOTE_DESKTOP_SIGNALING_PATH}?${query.toString()}`;
 }
 
-function defaultGuestSocketUrl(serverId: string): string {
+function defaultGuestSocketUrl(serverId?: string): string {
   const base = getApiBaseUrl().replace(/^http/, 'ws').replace(/\/$/, '');
-  const query = new URLSearchParams({ [REMOTE_DESKTOP_SERVER_ID_QUERY]: serverId });
-  return `${base}${REMOTE_DESKTOP_SIGNALING_PATH}?${query.toString()}`;
+  if (typeof serverId === 'string' && serverId.length > 0) {
+    const query = new URLSearchParams({ [REMOTE_DESKTOP_SERVER_ID_QUERY]: serverId });
+    return `${base}${REMOTE_DESKTOP_SIGNALING_PATH}?${query.toString()}`;
+  }
+  return `${base}${REMOTE_DESKTOP_SIGNALING_PATH}`;
 }
 
 async function defaultFetchTicket(serverId: string, signal: AbortSignal, explicitAccountUserId?: string | null): Promise<string> {
@@ -601,10 +604,11 @@ class RemoteDesktopSignalingSocket {
       const opened = () => {
         if (guestBootstrapProof) {
           try {
+            socket.addEventListener('message', redeemed);
             socket.send(JSON.stringify(guestBootstrapProof));
             this.deps.guestBootstrapProof = undefined;
-            socket.addEventListener('message', redeemed);
           } catch {
+            socket.removeEventListener('message', redeemed);
             socket.close(4000, 'remote_desktop_bootstrap_failed');
             fail(new Error('remote_desktop_bootstrap_failed'));
             return;
@@ -819,7 +823,7 @@ export class RemoteDesktopClient {
   };
 
   constructor(
-    private readonly serverId: string,
+    private readonly serverId: string | undefined,
     private readonly hooks: RemoteDesktopClientHooks,
     private readonly deps: RemoteDesktopClientDependencies = {},
   ) {
@@ -831,7 +835,7 @@ export class RemoteDesktopClient {
   }
 
   private recordBrowserDiagnostic(event: RemoteDesktopBrowserDiagnosticInput): void {
-    recordRemoteDesktopBrowserDiagnostic(this.serverId, event);
+    recordRemoteDesktopBrowserDiagnostic(this.serverId || 'guest-pending', event);
   }
 
   async start(reconnectAttempt = 0): Promise<void> {
@@ -844,7 +848,7 @@ export class RemoteDesktopClient {
     this.startedAt = this.deps.now?.() ?? Date.now();
     this.publish({ state: REMOTE_DESKTOP_STATE.AUTHORIZING, durationMs: 0 });
     await this.signaling.connect(
-      this.serverId,
+      this.serverId ?? '',
       (value) => {
         void this.handleServer(value).catch(() => {
           this.fail(REMOTE_DESKTOP_TERMINAL_REASON.PROTOCOL_ERROR);
@@ -2688,7 +2692,7 @@ export class RemoteDesktopClient {
     this.signalingReconnectAttempts += 1;
     try {
       await this.signaling.connect(
-        this.serverId,
+        this.serverId ?? '',
         (value) => {
           void this.handleServer(value).catch(() => {
             this.fail(REMOTE_DESKTOP_TERMINAL_REASON.PROTOCOL_ERROR);

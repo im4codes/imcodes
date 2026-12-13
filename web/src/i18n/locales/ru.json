@@ -5541,7 +5541,7 @@
       "connect": "Connect",
       "connect_with_consent": "Запросить доступ",
       "boundary": "Internal routing IDs are hidden until proof and consent succeed.",
-      "public_id_invalid_hint": "Введите корректный 10-значный ID (не может начинаться с 0).",
+      "public_id_invalid_hint": "Введите корректный 10-значный цифровой ID (только цифры, не может начинаться с 0).",
       "password_too_short_hint": "Пароль должен содержать не менее 12 байт (или оставьте пустым для запроса подтверждения).",
       "password_too_long_hint": "Длина пароля не может превышать 256 байт.",
       "invited_target": "Invited desktop",

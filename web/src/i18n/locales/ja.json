@@ -5541,7 +5541,7 @@
       "connect": "Connect",
       "connect_with_consent": "承認をリクエスト",
       "boundary": "Internal routing IDs are hidden until proof and consent succeed.",
-      "public_id_invalid_hint": "0 から始まらない 10 桁の有効な ID を入力してください。",
+      "public_id_invalid_hint": "0 から始まらない 10 桁の半角数字 ID を入力してください。",
       "password_too_short_hint": "パスワードは 12 バイト以上にしてください（空欄で承認リクエスト可能）。",
       "password_too_long_hint": "パスワードは 256 バイト以内にしてください。",
       "invited_target": "Invited desktop",
