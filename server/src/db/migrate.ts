@@ -74,6 +74,13 @@ const ACCEPTED_EQUIVALENT_MIGRATION_CHECKSUMS: Readonly<
       '5e6a27e4010d5e38d67a41d62815ad8f18de7d8d9a28ad9e037322f50fc63a53',
     ]),
   },
+  '148_cross_server_collab.sql': {
+    // Switched to `-- imcodes:no-transaction` + CONCURRENTLY (+ invalid-index cleanup) from e80d1631b; identical tables, columns & indexes.
+    targetChecksum: 'b5ba41a13b9acabe9eebcae6682c50bc012cec3ffda0a4f86f23828694c6ed50',
+    acceptedDbChecksums: new Set([
+      'd2e73a7da7d274ffd5e6981ac4572b6fe152c056f8c4c040490516488fd47ec3',
+    ]),
+  },
 };
 
 export function isAcceptedEquivalentChecksum(

@@ -990,4 +990,77 @@ describe('migration engine PG18 hardening integration', () => {
       await db.close();
     }
   });
+
+  it('accepts and heals equivalent checksum for 148_cross_server_collab.sql while keeping arbitrary drift fail-closed', async () => {
+    const { db } = await createIsolatedDatabase('equiv148');
+    const pubDir = makeTempDir('imcodes-mig-148-');
+    const sql148 = await readFile(join(PUBLIC_MIGRATIONS_DIR, '148_cross_server_collab.sql'), 'utf8');
+    const diskChecksum = computeMigrationChecksum(sql148);
+    const oldCommitChecksum = 'd2e73a7da7d274ffd5e6981ac4572b6fe152c056f8c4c040490516488fd47ec3';
+    expect(diskChecksum).toBe('b5ba41a13b9acabe9eebcae6682c50bc012cec3ffda0a4f86f23828694c6ed50');
+    writeFileSync(join(pubDir, '148_cross_server_collab.sql'), sql148);
+
+    try {
+      await db.exec(
+        `CREATE TABLE _migrations (
+           name TEXT PRIMARY KEY,
+           applied_at BIGINT NOT NULL,
+           checksum TEXT,
+           status TEXT NOT NULL DEFAULT 'applied',
+           execution_ms INTEGER,
+           applied_by TEXT,
+           error_message TEXT
+         )`,
+      );
+      await db.execute(
+        `INSERT INTO _migrations (name, applied_at, checksum, status)
+         VALUES ('148_cross_server_collab.sql', $1, $2, 'applied')`,
+        [Date.now(), oldCommitChecksum],
+      );
+
+      // 1. Read-only inspect & verify succeed without mutating _migrations.checksum
+      const report = await inspectMigrations(db, { publicDir: pubDir });
+      expect(report.drifted).toEqual([]);
+      expect(report.applied.map((e) => e.name)).toEqual(['148_cross_server_collab.sql']);
+      await expect(verifyMigrationsUpToDate(db, { publicDir: pubDir })).resolves.toEqual({ appliedCount: 1 });
+      const beforeRun = await db.queryOne<{ checksum: string }>('SELECT checksum FROM _migrations WHERE name = $1', ['148_cross_server_collab.sql']);
+      expect(beforeRun?.checksum).toBe(oldCommitChecksum);
+
+      // 2. runMigrationsDetailed heals _migrations.checksum to current disk checksum without re-running SQL
+      const detailed = await runMigrationsDetailed(db, { publicDir: pubDir, quiet: true });
+      expect(detailed.applied).toEqual([]);
+      expect(detailed.backfilledChecksums).toEqual(['148_cross_server_collab.sql']);
+      const afterRun = await db.queryOne<{ checksum: string }>('SELECT checksum FROM _migrations WHERE name = $1', ['148_cross_server_collab.sql']);
+      expect(afterRun?.checksum).toBe(diskChecksum);
+
+      // Subsequent verification still passes
+      await expect(verifyMigrationsUpToDate(db, { publicDir: pubDir })).resolves.toEqual({ appliedCount: 1 });
+
+      // 3. Unrecognized DB checksum on 148 still fails closed with MigrationChecksumMismatchError
+      await db.execute(
+        'UPDATE _migrations SET checksum = $2 WHERE name = $1',
+        ['148_cross_server_collab.sql', 'deadbeef'.repeat(8)],
+      );
+      await expect(verifyMigrationsUpToDate(db, { publicDir: pubDir })).rejects.toThrowError(MigrationChecksumMismatchError);
+      await expect(runMigrationsDetailed(db, { publicDir: pubDir, quiet: true })).rejects.toThrowError(MigrationChecksumMismatchError);
+
+      // 4. Non-applied status (failed/running) with old checksum still fails closed with MigrationDirtyStateError
+      await db.execute(
+        `UPDATE _migrations SET checksum = $2, status = 'failed' WHERE name = $1`,
+        ['148_cross_server_collab.sql', oldCommitChecksum],
+      );
+      await expect(runMigrationsDetailed(db, { publicDir: pubDir, quiet: true })).rejects.toThrowError(MigrationDirtyStateError);
+
+      // 5. Mutating disk 148 SQL away from targetChecksum while DB holds old checksum still fails closed
+      await db.execute(
+        `UPDATE _migrations SET checksum = $2, status = 'applied' WHERE name = $1`,
+        ['148_cross_server_collab.sql', oldCommitChecksum],
+      );
+      writeFileSync(join(pubDir, '148_cross_server_collab.sql'), `${sql148}\n-- tampered\n`);
+      await expect(verifyMigrationsUpToDate(db, { publicDir: pubDir })).rejects.toThrowError(MigrationChecksumMismatchError);
+      await expect(runMigrationsDetailed(db, { publicDir: pubDir, quiet: true })).rejects.toThrowError(MigrationChecksumMismatchError);
+    } finally {
+      await db.close();
+    }
+  });
 });

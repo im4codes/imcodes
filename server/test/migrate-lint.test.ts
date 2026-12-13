@@ -2,26 +2,31 @@
  * Static zero-downtime DDL linter tests and migration engine guard tests (unit + CI gate).
  */
 
-import { mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, relative } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { Database } from '../src/db/client.js';
+import { Database, createDatabase } from '../src/db/client.js';
 import {
   DEFAULT_MIGRATION_LOCK_TIMEOUT_MS,
   DEFAULT_MIGRATION_STATEMENT_TIMEOUT_MS,
   DuplicateMigrationPrefixError,
   MigrationDirectiveError,
+  MigrationDirtyStateError,
   MigrationTransactionControlError,
   PUBLIC_MIGRATIONS_DIR,
   computeMigrationChecksum,
   dedupeMigrationDirs,
   discoverMigrations,
   isMigrationFile,
+  markMigrationResolved,
   parseMigrationDirectives,
   parsePublicMigrationNumber,
   runMigrations,
+  runMigrationsDetailed,
   sortMigrations,
+  verifyMigrationsUpToDate,
 } from '../src/db/migrate.js';
 import { buildCliMigrationOptions, parseMigrateCliArgs, runMigrateCli } from '../src/db/migrate-cli.js';
 import { isControlledNodeTargetGroupRedeemReady, setControlledNodeTargetGroupRolloutState } from '../src/db/queries.js';
@@ -1065,4 +1070,167 @@ describe('migration zero-downtime lint & engine unit guards', () => {
     expect(await isControlledNodeTargetGroupRedeemReady(mockDb, { CONTROLLED_NODE_TARGET_GROUP_ENABLED: 'false' })).toBe(false);
     expect(await isControlledNodeTargetGroupRedeemReady(mockDb, { CONTROLLED_NODE_TARGET_GROUP_ENABLED: '0' })).toBe(false);
   });
+
+  const pgBinDir = [
+    '/usr/lib/postgresql/16/bin',
+    '/usr/lib/postgresql/17/bin',
+    '/usr/lib/postgresql/15/bin',
+    '/opt/homebrew/bin',
+    '/opt/homebrew/opt/postgresql@16/bin',
+    '/usr/local/bin',
+  ].find((d) => existsSync(join(d, 'initdb')) && existsSync(join(d, 'pg_ctl')) && existsSync(join(d, 'psql')));
+
+  it.skipIf(!pgBinDir || process.getuid?.() === 0)(
+    'recovers invalid CONCURRENTLY indexes on 148_cross_server_collab.sql psql rerun & dirty recovery while preserving valid indexes',
+    async () => {
+      const binDir = pgBinDir!;
+      const pgRoot = makeTempDir('imcodes-pg16-148-');
+      const pgDataDir = join(pgRoot, 'pgdata');
+      const pgSockDir = join(pgRoot, 'pgsock');
+      const pgLog = join(pgRoot, 'pg.log');
+      const pubDir = join(pgRoot, 'migrations');
+      mkdirSync(pgSockDir, { recursive: true });
+      mkdirSync(pubDir, { recursive: true });
+      const sql148Path = join(PUBLIC_MIGRATIONS_DIR, '148_cross_server_collab.sql');
+      writeFileSync(join(pubDir, '148_cross_server_collab.sql'), readFileSync(sql148Path, 'utf8'));
+
+      const pgEnv = { ...process.env, LC_ALL: 'C', LANG: 'C' };
+      execFileSync(join(binDir, 'initdb'), ['-D', pgDataDir, '-U', 'postgres', '--auth=trust', '--encoding=UTF8', '--locale=C'], {
+        stdio: 'pipe',
+        env: pgEnv,
+      });
+      execFileSync(
+        join(binDir, 'pg_ctl'),
+        ['-D', pgDataDir, '-l', pgLog, '-w', '-o', `-k ${pgSockDir} -h ''`, 'start'],
+        { stdio: 'pipe', env: pgEnv },
+      );
+
+      const psqlExec = (dbName: string, args: string[]) =>
+        execFileSync(join(binDir, 'psql'), ['-h', pgSockDir, '-U', 'postgres', '-d', dbName, '-XqAt', '-v', 'ON_ERROR_STOP=1', ...args], {
+          encoding: 'utf8',
+          stdio: 'pipe',
+          env: pgEnv,
+        });
+
+      const dbUrlFor = (dbName: string) => `postgres://postgres@localhost/${dbName}?host=${encodeURIComponent(pgSockDir)}`;
+
+      try {
+        // Case A: Direct psql -f 148_cross_server_collab.sql failure on duplicate idempotency_key -> deduplicate -> rerun
+        psqlExec('postgres', ['-c', 'CREATE DATABASE test_psql_148;']);
+        psqlExec('test_psql_148', [
+          '-c',
+          "CREATE TABLE users (id TEXT PRIMARY KEY); CREATE TABLE servers (id TEXT PRIMARY KEY); INSERT INTO users VALUES ('u1'); INSERT INTO servers VALUES ('s1'), ('s2');",
+        ]);
+        const stmts = splitSqlStatements(readFileSync(sql148Path, 'utf8'));
+        // Pre-create table + valid pending index + duplicate idempotency rows
+        psqlExec('test_psql_148', ['-c', stmts[0]!.raw]);
+        psqlExec('test_psql_148', ['-c', stmts[1]!.raw]);
+        psqlExec('test_psql_148', [
+          '-c',
+          'CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_collab_messages_to_pending ON cross_server_collab_messages (to_server_id, status, created_at, id);',
+        ]);
+        const validPendingOidBefore = psqlExec('test_psql_148', [
+          '-c',
+          "SELECT i.indexrelid::int FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid WHERE c.relname = 'idx_collab_messages_to_pending' AND i.indisvalid;",
+        ]).trim();
+        expect(Number(validPendingOidBefore)).toBeGreaterThan(0);
+
+        const seedDupSql = `INSERT INTO cross_server_collab_messages (
+            id, user_id, from_server_id, from_server_name, from_session, from_project,
+            to_server_id, to_session, to_project, correlation_id, idempotency_key,
+            body, status, created_at, expires_at
+          ) VALUES`;
+        psqlExec('test_psql_148', [
+          '-c',
+          `${seedDupSql} ('m1','u1','s1','src','a','p','s2','b','p','c1','dup-k','hi','pending',1,999999), ('m2','u1','s1','src','a','p','s2','b','p','c2','dup-k','hi','pending',1,999999);`,
+        ]);
+
+        let psqlExit = 0;
+        try {
+          psqlExec('test_psql_148', ['-f', sql148Path]);
+        } catch (err) {
+          psqlExit = (err as { status?: number }).status ?? 1;
+        }
+        expect(psqlExit).toBe(3);
+
+        expect(
+          psqlExec('test_psql_148', [
+            '-c',
+            "SELECT i.indisvalid FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid WHERE c.relname = 'idx_collab_messages_idempotency';",
+          ]).trim(),
+        ).toBe('f');
+
+        // Fix duplicate and re-run exact 148 SQL via psql
+        psqlExec('test_psql_148', ['-c', "DELETE FROM cross_server_collab_messages WHERE id = 'm2';"]);
+        psqlExec('test_psql_148', ['-f', sql148Path]);
+
+        expect(
+          psqlExec('test_psql_148', [
+            '-c',
+            "SELECT i.indisvalid FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid WHERE c.relname = 'idx_collab_messages_idempotency';",
+          ]).trim(),
+        ).toBe('t');
+        expect(
+          psqlExec('test_psql_148', [
+            '-c',
+            "SELECT i.indexrelid::int || ':' || i.indisvalid FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid WHERE c.relname = 'idx_collab_messages_to_pending';",
+          ]).trim(),
+        ).toBe(`${validPendingOidBefore}:true`);
+
+        // ON CONFLICT works against recovered unique partial index
+        psqlExec('test_psql_148', [
+          '-c',
+          `${seedDupSql} ('m3','u1','s1','src','a','p','s2','b','p','c3','dup-k','hi','pending',1,999999) ON CONFLICT (from_server_id, idempotency_key) WHERE idempotency_key IS NOT NULL DO NOTHING;`,
+        ]);
+        expect(psqlExec('test_psql_148', ['-c', 'SELECT count(*) FROM cross_server_collab_messages;']).trim()).toBe('1');
+
+        // Case B: runMigrationsDetailed failure -> MigrationDirtyStateError -> SQL rerun -> markMigrationResolved -> verifyMigrationsUpToDate
+        psqlExec('postgres', ['-c', 'CREATE DATABASE test_migrate_148;']);
+        psqlExec('test_migrate_148', [
+          '-c',
+          "CREATE TABLE users (id TEXT PRIMARY KEY); CREATE TABLE servers (id TEXT PRIMARY KEY); INSERT INTO users VALUES ('u1'); INSERT INTO servers VALUES ('s1'), ('s2');",
+        ]);
+        psqlExec('test_migrate_148', ['-c', stmts[0]!.raw]);
+        psqlExec('test_migrate_148', [
+          '-c',
+          `${seedDupSql} ('m1','u1','s1','src','a','p','s2','b','p','c1','dup-k','hi','pending',1,999999), ('m2','u1','s1','src','a','p','s2','b','p','c2','dup-k','hi','pending',1,999999);`,
+        ]);
+
+        const mdb = createDatabase(dbUrlFor('test_migrate_148'), { max: 4 });
+        try {
+          await expect(runMigrationsDetailed(mdb, { publicDir: pubDir, quiet: true })).rejects.toThrow();
+          await expect(runMigrationsDetailed(mdb, { publicDir: pubDir, quiet: true })).rejects.toThrowError(MigrationDirtyStateError);
+
+          await mdb.execute("DELETE FROM cross_server_collab_messages WHERE id = 'm2'");
+          psqlExec('test_migrate_148', ['-f', sql148Path]);
+          await markMigrationResolved(mdb, '148_cross_server_collab.sql', { publicDir: pubDir, appliedBy: 'ops@imcodes' });
+          await expect(verifyMigrationsUpToDate(mdb, { publicDir: pubDir })).resolves.toEqual({ appliedCount: 1 });
+
+          const idxStates = await mdb.query<{ relname: string; indisvalid: boolean }>(
+            `SELECT c.relname, i.indisvalid
+               FROM pg_index i
+               JOIN pg_class c ON c.oid = i.indexrelid
+               JOIN pg_namespace n ON n.oid = c.relnamespace
+              WHERE n.nspname = current_schema()
+                AND c.relname IN ('idx_collab_messages_idempotency', 'idx_collab_messages_to_pending')
+              ORDER BY c.relname`,
+          );
+          expect(idxStates).toEqual([
+            { relname: 'idx_collab_messages_idempotency', indisvalid: true },
+            { relname: 'idx_collab_messages_to_pending', indisvalid: true },
+          ]);
+        } finally {
+          await mdb.close();
+        }
+      } finally {
+        try {
+          execFileSync(join(binDir, 'pg_ctl'), ['-D', pgDataDir, '-m', 'immediate', 'stop'], {
+            stdio: 'pipe',
+            env: pgEnv,
+          });
+        } catch { /* ignore */ }
+      }
+    },
+    30_000,
+  );
 });

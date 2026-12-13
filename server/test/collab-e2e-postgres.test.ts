@@ -9,7 +9,7 @@ import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { WebSocketServer } from 'ws';
 import { buildApp } from '../src/index.js';
 import { createDatabase, type Database } from '../src/db/client.js';
-import { runMigrations } from '../src/db/migrate.js';
+import { MigrationDirtyStateError, markMigrationResolved, runMigrations, runMigrationsDetailed, verifyMigrationsUpToDate } from '../src/db/migrate.js';
 import { splitSqlStatements } from '../src/db/sql-lexer.js';
 import { createServer as createDbServer, createUser, upsertDbSession } from '../src/db/queries.js';
 import type { Env } from '../src/env.js';
@@ -573,5 +573,108 @@ describeRealPg('cross-server collab real PostgreSQL + cross-pod LISTEN/NOTIFY + 
     pubSpy3.mockRestore();
     connSpy3.mockRestore();
     seenStore.close();
+  }, 60_000);
+
+  it('recovers invalid CONCURRENTLY indexes on 148_cross_server_collab.sql retry while preserving valid indexes and enforcing dirty recovery', async () => {
+    const recoveryDbName = `collab_148_recovery_${tag}`;
+    const recoveryRoot = mkdtempSync(join(tmpdir(), 'collab-148-recovery-'));
+    const pre148Dir = join(recoveryRoot, 'migrations-pre-148');
+    execFileSync('cp', ['-R', resolve(__dirname, '../src/db/migrations'), pre148Dir]);
+    execFileSync('rm', ['-f', join(pre148Dir, '148_cross_server_collab.sql')]);
+
+    // Create an isolated database on the local/external PostgreSQL cluster so we test clean 148 DDL failure -> retry
+    await db.exec(`CREATE DATABASE "${recoveryDbName}"`);
+    const urlObj = new URL(pgUrl);
+    urlObj.pathname = `/${recoveryDbName}`;
+    const rdb = createDatabase(urlObj.toString(), { max: 4 });
+
+    try {
+      await runMigrations(rdb, { migrationsDir: pre148Dir, quiet: true });
+      const now = Date.now();
+      await createUser(rdb, 'rec-u1', `rec-u1-${tag}`, 'hash', 'Recovery User');
+      await createDbServer(rdb, 'rec-src', 'rec-u1', 'rec-src-name', sha256Hex('tok-src'), null);
+      await createDbServer(rdb, 'rec-tgt', 'rec-u1', 'rec-tgt-name', sha256Hex('tok-tgt'), null);
+
+      const sql148 = readFileSync(resolve(__dirname, '../src/db/migrations/148_cross_server_collab.sql'), 'utf8');
+      const stmts = splitSqlStatements(sql148);
+      // Create table + columns (first 2 statements) and pre-create a valid pending index, then insert duplicate idempotency rows
+      await rdb.exec(stmts[0]!.raw);
+      await rdb.exec(stmts[1]!.raw);
+      await rdb.exec(
+        'CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_collab_messages_to_pending ON cross_server_collab_messages (to_server_id, status, created_at, id)',
+      );
+      const validPendingBefore = await rdb.queryOne<{ oid: number; indisvalid: boolean }>(
+        `SELECT i.indexrelid::int AS oid, i.indisvalid
+           FROM pg_index i
+           JOIN pg_class c ON c.oid = i.indexrelid
+           JOIN pg_namespace n ON n.oid = c.relnamespace
+          WHERE n.nspname = current_schema()
+            AND c.relname = 'idx_collab_messages_to_pending'`,
+      );
+      expect(validPendingBefore?.indisvalid).toBe(true);
+
+      const insertRowSql = `INSERT INTO cross_server_collab_messages (
+         id, user_id, from_server_id, from_server_name, from_session, from_project,
+         to_server_id, to_session, to_project, correlation_id, idempotency_key,
+         body, status, created_at, expires_at
+       ) VALUES ($1,'rec-u1','rec-src','src','s1','p1','rec-tgt','s2','p2',$2,'dup-key','hi','pending',$3,$4)`;
+      await rdb.execute(insertRowSql, ['dup-1', 'c1', now, now + 60_000]);
+      await rdb.execute(insertRowSql, ['dup-2', 'c2', now, now + 60_000]);
+
+      // 1. Running 148 via runMigrationsDetailed fails on duplicate keys, records dirty failed state, and leaves invalid index
+      await expect(runMigrationsDetailed(rdb, { quiet: true })).rejects.toThrow();
+      await expect(runMigrationsDetailed(rdb, { quiet: true })).rejects.toThrowError(MigrationDirtyStateError);
+
+      const invalidIdem = await rdb.queryOne<{ indisvalid: boolean }>(
+        `SELECT i.indisvalid
+           FROM pg_index i
+           JOIN pg_class c ON c.oid = i.indexrelid
+           JOIN pg_namespace n ON n.oid = c.relnamespace
+          WHERE n.nspname = current_schema()
+            AND c.relname = 'idx_collab_messages_idempotency'`,
+      );
+      expect(invalidIdem?.indisvalid).toBe(false);
+
+      // 2. Remove duplicate row, retry 148 statements (cleanly drops ONLY invalid index, preserves valid pending index), then mark resolved
+      await rdb.execute('DELETE FROM cross_server_collab_messages WHERE id = $1', ['dup-2']);
+      for (const stmt of stmts) {
+        await rdb.exec(stmt.raw);
+      }
+
+      const validIdemAfter = await rdb.queryOne<{ indisvalid: boolean }>(
+        `SELECT i.indisvalid
+           FROM pg_index i
+           JOIN pg_class c ON c.oid = i.indexrelid
+           JOIN pg_namespace n ON n.oid = c.relnamespace
+          WHERE n.nspname = current_schema()
+            AND c.relname = 'idx_collab_messages_idempotency'`,
+      );
+      expect(validIdemAfter?.indisvalid).toBe(true);
+
+      const validPendingAfter = await rdb.queryOne<{ oid: number; indisvalid: boolean }>(
+        `SELECT i.indexrelid::int AS oid, i.indisvalid
+           FROM pg_index i
+           JOIN pg_class c ON c.oid = i.indexrelid
+           JOIN pg_namespace n ON n.oid = c.relnamespace
+          WHERE n.nspname = current_schema()
+            AND c.relname = 'idx_collab_messages_to_pending'`,
+      );
+      expect(validPendingAfter?.indisvalid).toBe(true);
+      expect(validPendingAfter?.oid).toBe(validPendingBefore?.oid);
+
+      await markMigrationResolved(rdb, '148_cross_server_collab.sql', { appliedBy: 'ops@imcodes' });
+      await expect(verifyMigrationsUpToDate(rdb)).resolves.toMatchObject({ appliedCount: expect.any(Number) });
+
+      // 3. ON CONFLICT arbiter works against the recovered unique partial index
+      const conflictRes = await rdb.execute(
+        `${insertRowSql} ON CONFLICT (from_server_id, idempotency_key) WHERE idempotency_key IS NOT NULL DO NOTHING`,
+        ['dup-3', 'c3', now, now + 60_000],
+      );
+      expect(conflictRes.changes).toBe(0);
+    } finally {
+      await rdb.close().catch(() => {});
+      await db.exec(`DROP DATABASE IF EXISTS "${recoveryDbName}"`).catch(() => {});
+      rmSync(recoveryRoot, { recursive: true, force: true });
+    }
   }, 60_000);
 });
