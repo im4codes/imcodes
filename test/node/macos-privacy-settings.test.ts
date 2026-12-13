@@ -105,6 +105,7 @@ describe('macOS privacy panes', () => {
     mkdirSync(stateDir, { recursive: true });
     const markerPath = join(stateDir, MACOS_PERMISSION_ONBOARDING_PENDING_FILE);
     const env = { HOME: fakeHome };
+    const appExists = (p: string) => p === MACOS_AIDESK_APPLICATION_PATH;
     const resolveUser = async () => ({ name: 'tester', uid: 501, gid: 20, home: fakeHome, tempDir: fakeHome });
 
     // Queue once, then race two concurrent consumers against the same real marker file.
@@ -211,6 +212,7 @@ describe('macOS privacy panes', () => {
     const markerPath = join(stateDir, MACOS_PERMISSION_ONBOARDING_PENDING_FILE);
     const claimPath = `${markerPath}.claiming`;
     const env = { HOME: fakeHome };
+    const appExists = (p: string) => p === MACOS_AIDESK_APPLICATION_PATH;
     const resolveUser = async () => ({ name: 'tester', uid: 501, gid: 20, home: fakeHome, tempDir: fakeHome });
 
     expect(await openOrQueueMacosPermissionOnboarding({ platform: 'darwin', env, exists: () => false })).toBe('queued');
@@ -244,7 +246,7 @@ describe('macOS privacy panes', () => {
     expect(await consumeQueuedMacosPermissionOnboarding({
       platform: 'darwin',
       env,
-      exists: (p) => p === MACOS_AIDESK_APPLICATION_PATH || existsSync(p),
+      exists: appExists,
       resolveUser,
       launchUserApp: postCrashLaunch,
     })).toBe(true);
