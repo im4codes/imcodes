@@ -18,7 +18,13 @@ import { onConfirmedProviderStop } from './provider-stop-confirmation.js';
 import { transportQueueSnapshotToPayload } from '../../shared/transport-queue-wire.js';
 import { TRANSPORT_STOP_QUEUE_OUTCOMES, TRANSPORT_STOP_QUEUE_TIMEOUT_MS } from '../../shared/transport-queue-types.js';
 import { TRANSPORT_APPEND_FALLBACK_REASONS, readQueueDeliveryPolicy, type TransportAppendFallbackReason } from '../../shared/session-send-delivery.js';
-import { isChatMessageOrigin, type ChatMessageOrigin } from '../../shared/chat-message-origin.js';
+import {
+  CHAT_MESSAGE_ORIGINS,
+  USER_MESSAGE_ORIGIN_FIELDS,
+  classifyUserMessageOrigin,
+  isChatMessageOrigin,
+  type ChatMessageOrigin,
+} from '../../shared/chat-message-origin.js';
 import {
   buildTargetMachinePreamble,
   extractTargetMachineNodeIdFromPreamble,
@@ -456,12 +462,14 @@ export interface TransportSendMetadata {
 }
 
 const MISSED_ASK_TOOL_NAME_RE = /\b(?:ask_question|AskUserQuestion|request_user_input)\b/gu;
-const MISSED_ASK_INTENT_PREFIX_RE = /(?:调用|发出|发送|发给|发个|发|使用|通过|用|call|calling|send|sending|invoke|invoking|use|using|via|through)\b/iu;
-const MISSED_ASK_INTENT_SUFFIX_RE = /(?:发给你|发送|发出|提问|让你选|确认|选择)/u;
-const MISSED_ASK_NEGATION_PREFIX_RE = /(?:未|没有|没|漏|不|无需|不必|不要|without|never|not|didn't|did not|failed to)\s*$/iu;
+const MISSED_ASK_ZH_COMMITMENT_RE = /(?:我(?:现在|这就|马上|来|先|将|准备|正要|要去|立刻)?|(?:现在|下面|接下来)(?:我)?(?:直接|马上|就)?)(?:为你|给你|向你)?(?:直接|先|再)?\s*(?:使用|用|通过|调用|发起|发出|发送|发给|发个|发)\s*(?:交互提问工具\s*)?$/u;
+const MISSED_ASK_ZH_ACTION_CONTEXT_RE = /(?:我(?:现在|这就|马上|来|先|将|准备|正要|要去|立刻)?|现在|下面|接下来)/u;
+const MISSED_ASK_ZH_SUFFIX_RE = /^\s*(?:给你|为你|发给你|发送|发出|让你选|请你选|给你确认|发起提问|确认一下)/u;
+const MISSED_ASK_EN_COMMITMENT_RE = /(?:^|[\s(])(?:I(?:'ll|'m|\s+am|\s+will|\s+shall)?(?:\s+(?:now|just|directly|go\s+ahead\s+and|going\s+to))?|let\s+me|let's|now)\s+(?:[a-z]+\s+){0,4}?(?:call|calling|invoke|invoking|send|sending|use|using|via|through|trigger|triggering)\s+(?:the\s+)?$/iu;
+const MISSED_ASK_CLAUSE_EXCLUSION_RE = /(?:未|没有|没|漏|不要|无需|不必|不能|无法|如果|若|当|如何|怎么|为何|为什么|昨天|刚才|已经|之前|曾|测试过|调用过|发过|失败|报错|可以|可|应该|应当|需要|必须|能够|助手|模型|系统|without|never|didn't|did\s+not|failed\s+to|forget\s+to|forgot\s+to|how\s+to|why\s|should\s+not|don't|do\s+not|\b(?:can|could|may|might|would|should|assistant|model|system)\b)/iu;
 const MISSED_ASK_OPTION_LINE_RE = /^(?:[-*•]\s*)?(?:\d{1,2}[.)、]|[A-D][.)、:：])\s+\S/u;
 const MISSED_ASK_RECOMMENDED_BULLET_RE = /^(?:[-*•]\s+).*(?:\(Recommended\)|（推荐）|\(推荐\))/iu;
-const MISSED_ASK_STRONG_CHOICE_PROMPT_RE = /(?:请选择|选哪|你选|选择哪|更倾向哪|倾向哪|采用哪|用哪一个|要哪一个|想先|回复.*(?:选择|编号|序号|选项)|which\s+(?:one|option|approach|way|do\s+you\s+(?:want|prefer))|select\s+(?:one|an?\s+option)|choose\s+(?:one|between|from|an?\s+option)|pick\s+(?:one|an?\s+option)|reply\s+with\s+(?:your\s+choice|option|1\s+or\s+2|a\s+or\s+b)|prefer\s+which)/iu;
+const MISSED_ASK_STRONG_CHOICE_PROMPT_RE = /(?:请选择|选哪|你选|选择哪|请(?:你|您)?(?:从.*)?(?:选择|挑选|决定)|(?:你|您)(?:想|要|打算|更倾向|倾向)(?:选|用|采用|如何|怎么)?.*?(?:哪(?:一?个|一种|种|项)|(?:怎样|怎么|如何)[？?])|哪(?:一?个|一种|种|项)方案[？?]|请(?:回复|告知|告诉我).{0,10}(?:选择|编号|序号|选项|方案)|回复\s*[12AB]\s*(?:或|\/)|please\s+(?:choose|select|pick)|which\s+(?:one|option|approach|way|do\s+you\s+(?:want|prefer)|would\s+you\s+like)|choose\s+(?:one|between|from|an?\s+option)|select\s+(?:one|an?\s+option)|pick\s+(?:one|an?\s+option)|reply\s+with\s+(?:your\s+choice|option\s*[12AB]?|1\s+or\s+2|a\s+or\s+b))/iu;
 const MISSED_ASK_CONFIRM_CHOICE_RE = /(?:请确认|confirm\s+which)/iu;
 const MISSED_ASK_RECOMMENDED_MARKER_RE = /(?:\(Recommended\)|（推荐）|\(推荐\)|[?？]\s*$)/iu;
 
@@ -482,19 +490,21 @@ export function detectMissedAskQuestionTurn(text: string): boolean {
   if (!withoutCode) return false;
 
   const narrationTail = withoutCode.slice(-500);
-  MISSED_ASK_TOOL_NAME_RE.lastIndex = 0;
-  let match: RegExpExecArray | null;
-  while ((match = MISSED_ASK_TOOL_NAME_RE.exec(narrationTail)) !== null) {
-    const idx = match.index;
-    const before = narrationTail.slice(Math.max(0, idx - 32), idx);
-    const prefixMatch = MISSED_ASK_INTENT_PREFIX_RE.exec(before);
-    const beforePrefix = prefixMatch ? before.slice(0, prefixMatch.index) : before;
-    const negatedBefore = MISSED_ASK_NEGATION_PREFIX_RE.test(beforePrefix);
-    if (prefixMatch && !negatedBefore) return true;
-
-    const after = narrationTail.slice(idx + match[0].length, idx + match[0].length + 24);
-    if (MISSED_ASK_INTENT_SUFFIX_RE.test(after) && !MISSED_ASK_NEGATION_PREFIX_RE.test(before)) {
-      return true;
+  for (const clause of narrationTail.split(/[。！？!?\n;；，,]+/u)) {
+    if (!clause.trim()) continue;
+    if (MISSED_ASK_CLAUSE_EXCLUSION_RE.test(clause)) continue;
+    MISSED_ASK_TOOL_NAME_RE.lastIndex = 0;
+    let match: RegExpExecArray | null;
+    while ((match = MISSED_ASK_TOOL_NAME_RE.exec(clause)) !== null) {
+      const before = clause.slice(0, match.index);
+      const after = clause.slice(match.index + match[0].length);
+      if (
+        MISSED_ASK_ZH_COMMITMENT_RE.test(before)
+        || (MISSED_ASK_ZH_ACTION_CONTEXT_RE.test(before) && MISSED_ASK_ZH_SUFFIX_RE.test(after))
+        || MISSED_ASK_EN_COMMITMENT_RE.test(before)
+      ) {
+        return true;
+      }
     }
   }
 
@@ -534,6 +544,33 @@ export function detectMissedAskQuestionTurn(text: string): boolean {
   }
 
   return false;
+}
+
+function isEligibleInteractiveAskGuardEntry(
+  entry: Pick<
+    PendingTransportMessage,
+    | 'clientMessageId'
+    | 'text'
+    | 'messageOrigin'
+    | 'peerAudit'
+    | 'delegationReply'
+    | 'supervisionReference'
+    | 'commandMode'
+    | 'askQuestionAutoNudge'
+    | 'sharedActor'
+  >,
+): boolean {
+  if (entry.askQuestionAutoNudge) return false;
+  if (entry.peerAudit || entry.delegationReply || entry.supervisionReference) return false;
+  if (entry.commandMode) return false;
+  if (isSessionCompactCommandText(entry.text) || isTransportSlashControl(entry.text)) return false;
+  if (entry.clientMessageId.startsWith(`${SDK_SUBAGENT_WAKE_CLIENT_MESSAGE_PREFIX}:`)) return false;
+  if (entry.sharedActor?.effectiveActorRole === 'participant') return false;
+  const origin = classifyUserMessageOrigin({
+    text: entry.text,
+    ...(entry.messageOrigin ? { [USER_MESSAGE_ORIGIN_FIELDS.ORIGIN]: entry.messageOrigin } : {}),
+  });
+  return origin === CHAT_MESSAGE_ORIGINS.USER;
 }
 
 export interface TransportQueueHandoffOwnership {
@@ -1115,6 +1152,7 @@ export class TransportSessionRuntime implements SessionRuntime {
   private _askQuestionOpenedSeq = 0;
   private _turnSawAskQuestionTool = false;
   private _askQuestionNudgeUsedForTurn = false;
+  private _activeTurnSawIneligibleAppend = false;
   private readonly _openTools = new Map<string, { generation: number; name: string; status: 'running' }>();
   private readonly _activeBackgroundSubagents = new Set<string>();
   private readonly _pendingBackgroundSubagentWake = new Map<string, SdkSubagentDetail>();
@@ -1269,6 +1307,7 @@ export class TransportSessionRuntime implements SessionRuntime {
           });
           this._sending = false;
           this._turnSawAskQuestionTool = false;
+          this._activeTurnSawIneligibleAppend = false;
           this._activeTurn?.reject(makeCancelledProviderError());
           this._activeTurn = null;
           this._activeDispatchEntries = [];
@@ -1313,6 +1352,11 @@ export class TransportSessionRuntime implements SessionRuntime {
         const completedEntry = completedEntries.length === 1
           ? completedEntries[0]
           : undefined;
+        const completedTurnEligible = completedEntries.length > 0
+          && completedEntries.every(isEligibleInteractiveAskGuardEntry)
+          && !this._activeTurnSawIneligibleAppend
+          && !this.requiresSharedMachineAuthority();
+        this._activeTurnSawIneligibleAppend = false;
         const sawAskQuestionTool = this._turnSawAskQuestionTool;
         this._turnSawAskQuestionTool = false;
         this._lastCompletedTurn = completedEntry && !completedEntry.peerAudit && !completedEntry.delegationReply
@@ -1346,7 +1390,7 @@ export class TransportSessionRuntime implements SessionRuntime {
           this.setStatus('idle');
           if (!compacted) {
             this.maybeAutoCompact(message);
-            this.maybeAutoNudgeMissedAskQuestion(completedEntries, message, sawAskQuestionTool);
+            this.maybeAutoNudgeMissedAskQuestion(completedTurnEligible, message, sawAskQuestionTool);
           }
         }
       }),
@@ -2664,6 +2708,7 @@ export class TransportSessionRuntime implements SessionRuntime {
             askToolUseId?: unknown;
             askAnswerCommandId?: unknown;
             askQuestionBlocked?: unknown;
+            askQuestionAutoNudge?: unknown;
             supervisionReference?: unknown;
             registeredSystemContract?: unknown;
           };
@@ -2724,6 +2769,7 @@ export class TransportSessionRuntime implements SessionRuntime {
                 ? { askAnswerCommandId: material.askAnswerCommandId.trim() }
                 : {}),
               ...(material.askQuestionBlocked === true ? { askQuestionBlocked: true as const } : {}),
+              ...(material.askQuestionAutoNudge === true ? { askQuestionAutoNudge: true as const } : {}),
               ...((material.supervisionReference && typeof material.supervisionReference === 'object'
                 ? material.supervisionReference
                 : projection.supervisionReference)
@@ -4140,14 +4186,7 @@ export class TransportSessionRuntime implements SessionRuntime {
       }
     }
 
-    const isRealUserInteractiveTurnSend = !metadata?.askQuestionAutoNudge
-      && !metadata?.peerAudit
-      && !metadata?.delegationReply
-      && !metadata?.supervisionReference
-      && !metadata?.commandMode
-      && !isSessionCompactCommandText(message)
-      && !(metadata?.timelineCommitted && metadata?.historyCommitted);
-    if (isRealUserInteractiveTurnSend) {
+    if (isEligibleInteractiveAskGuardEntry(entry)) {
       this._askQuestionNudgeUsedForTurn = false;
     }
 
@@ -4889,6 +4928,9 @@ export class TransportSessionRuntime implements SessionRuntime {
     }
 
     // The provider took these messages INTO the running turn: record who spoke, so the turn's origin includes them from now on.
+    if (!selected.every(isEligibleInteractiveAskGuardEntry)) {
+      this._activeTurnSawIneligibleAppend = true;
+    }
     {
       const appended = this._appendedTurnOrigins;
       const sameTurn = appended !== null && (
@@ -5984,6 +6026,7 @@ export class TransportSessionRuntime implements SessionRuntime {
         ...(entry.askToolUseId ? { askToolUseId: entry.askToolUseId } : {}),
         ...(entry.askAnswerCommandId ? { askAnswerCommandId: entry.askAnswerCommandId } : {}),
         ...(entry.askQuestionBlocked ? { askQuestionBlocked: true } : {}),
+        ...(entry.askQuestionAutoNudge ? { askQuestionAutoNudge: true } : {}),
         ...(entry.supervisionReference ? { supervisionReference: entry.supervisionReference } : {}),
         ...(entry.registeredSystemContract ? { registeredSystemContract: entry.registeredSystemContract } : {}),
       }),
@@ -6316,6 +6359,7 @@ export class TransportSessionRuntime implements SessionRuntime {
     this._activeDispatchStartedAt = dispatchNow;
     this._sending = true;
     this._turnSawAskQuestionTool = false;
+    this._activeTurnSawIneligibleAppend = false;
     this._lastProviderError = null;
     this._lastProviderErrorAt = 0;
     this._activeDispatchCancelled = false;
@@ -7396,10 +7440,11 @@ export class TransportSessionRuntime implements SessionRuntime {
   }
 
   private maybeAutoNudgeMissedAskQuestion(
-    completedEntries: readonly PendingTransportMessage[],
+    completedTurnEligible: boolean,
     completed: AgentMessage,
     sawAskQuestionTool: boolean,
   ): void {
+    if (!completedTurnEligible) return;
     if (this.sessionKey.startsWith('deck_sub_')) return;
     if (!this.supportsInteractiveQuestionTool()) return;
     if (sawAskQuestionTool || this.hasPendingAskQuestion()) return;
@@ -7407,17 +7452,6 @@ export class TransportSessionRuntime implements SessionRuntime {
     if (this._status !== 'idle' || this._pendingMessages.length > 0) return;
     if (this._sending || this._activeTurn || !this._providerSessionId) return;
     if (this.hasActiveTurnWork() || this._capacityRetryTimer !== null || this._recoverableRetryTimer !== null) return;
-    if (completedEntries.length === 0) return;
-    const hasExcludedControlEntry = completedEntries.some((entry) => Boolean(
-      entry.peerAudit
-      || entry.delegationReply
-      || entry.supervisionReference
-      || entry.commandMode
-      || entry.askQuestionAutoNudge
-      || isSessionCompactCommandText(entry.text)
-      || isTransportSlashControl(entry.text),
-    ));
-    if (hasExcludedControlEntry) return;
     if (!detectMissedAskQuestionTurn(completed.content)) return;
 
     this._askQuestionNudgeUsedForTurn = true;

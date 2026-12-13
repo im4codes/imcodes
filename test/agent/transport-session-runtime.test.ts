@@ -21,6 +21,9 @@ import { AGY_SDK_PROVIDER_ID } from '../../shared/agy-agent.js';
 import { MEMORY_MCP_ENV_KEYS as E } from '../../shared/memory-mcp-env.js';
 import { IMCODES_SESSION_ENV } from '../../shared/imcodes-send.js';
 import { IMCODES_AUTOMATIC_COMPACTION_ENABLED } from '../../shared/automatic-compaction.js';
+import { CHAT_MESSAGE_ORIGINS } from '../../shared/chat-message-origin.js';
+import { SDK_SUBAGENT_WAKE_CLIENT_MESSAGE_PREFIX } from '../../shared/sdk-subagent-status.js';
+import type { SharedActorEnvelope } from '../../shared/tab-sharing.js';
 
 const timelineEmitterEmitMock = vi.hoisted(() => vi.fn());
 const searchLocalMemorySemanticMock = vi.hoisted(() => vi.fn());
@@ -1416,7 +1419,10 @@ describe('TransportSessionRuntime missed ask_question guard', () => {
   });
 
   it('detects missed ask_question turns with high precision while ignoring code blocks and normal replies', () => {
-    expect(detectMissedAskQuestionTurn('我现在调用 ask_question 发给你确认选项。')).toBe(true);
+    expect(detectMissedAskQuestionTurn('我现在调用 ask_question。')).toBe(true);
+    expect(detectMissedAskQuestionTurn('我现在用 ask_question 发给你确认：')).toBe(true);
+    expect(detectMissedAskQuestionTurn('下面我通过 AskUserQuestion 发起提问。')).toBe(true);
+    expect(detectMissedAskQuestionTurn('I will call ask_question now.')).toBe(true);
     expect(detectMissedAskQuestionTurn('Let me invoke AskUserQuestion with the options now.')).toBe(true);
     expect(detectMissedAskQuestionTurn('请选择你希望采用的方案：\n1. 自动重连 (Recommended)\n2. 手动触发')).toBe(true);
     expect(detectMissedAskQuestionTurn('Choose an option:\nA. Fast path\nB. Safe path\nReply with your choice.')).toBe(true);
@@ -1424,7 +1430,10 @@ describe('TransportSessionRuntime missed ask_question guard', () => {
     // Code spans / fenced code blocks mentioning ask_question must NOT trigger
     expect(detectMissedAskQuestionTurn('You can call `ask_question` or use `AskUserQuestion` in interactive sessions.')).toBe(false);
     expect(detectMissedAskQuestionTurn('Example:\n```ts\n// invoke ask_question here\nawait call("ask_question");\n```\nDone.')).toBe(false);
-    // Task markers, status summaries, and ordinary yes/no or progress messages must NOT trigger
+    // Third-person / explanatory prose, task markers, progress summaries, and ordinary yes/no must NOT trigger
+    expect(detectMissedAskQuestionTurn('The assistant can use ask_question to collect a decision.')).toBe(false);
+    expect(detectMissedAskQuestionTurn('我昨天用 ask_question 测试过。')).toBe(false);
+    expect(detectMissedAskQuestionTurn('我想先总结已经完成的工作：\n1. 修改了 A\n2. 补齐了测试')).toBe(false);
     expect(detectMissedAskQuestionTurn('<!-- IMCODES_TASK READY_FOR_AUDIT tsk_123 -->\n请选择：\n1. A\n2. B')).toBe(false);
     expect(detectMissedAskQuestionTurn('请确认以下改动：\n1. 修改了 A\n2. 修改了 B\n全部测试已通过。')).toBe(false);
     expect(detectMissedAskQuestionTurn('1. Ran vitest\n2. Ran tsc\nAll checks passed.')).toBe(false);
@@ -1618,6 +1627,122 @@ describe('TransportSessionRuntime missed ask_question guard', () => {
       expect(peerTurn.provider.send).toHaveBeenCalledTimes(1);
     } finally {
       await peerTurn.runtime.kill();
+    }
+  });
+
+  it('excludes SYSTEM (cron), AGENT, runtime subagent wakes, and direct/appended shared participant turns without bypassing participant restrictions', async () => {
+    const participantActor: SharedActorEnvelope = {
+      actorUserId: 'guest-user-1',
+      actorDisplayName: 'Guest',
+      snapshot: {
+        target: { kind: 'main', serverId: 'srv-1', sessionName: 'deck_main_shared' },
+        effectiveRole: 'participant',
+        historyCutoffAt: 0,
+        nextCoverageRecheckAt: null,
+        coveringShareIds: ['share-1'],
+        primaryShareId: 'share-1',
+        authorizedAt: 100,
+      },
+      primaryShareId: 'share-1',
+      effectiveActorRole: 'participant',
+      actionId: 'act-1',
+      origin: 'shared-tab',
+      authorizedAt: 100,
+    };
+
+    // 1. SYSTEM (cron) and AGENT deliveries neither nudge nor reset the exhausted user turn budget.
+    const originGuard = setupAskGuardRuntime('deck_main_origin_guard');
+    await originGuard.runtime.initialize({ sessionName: 'deck_main_origin_guard', sessionKey: 'deck_main_origin_guard' });
+    try {
+      // Fresh cron SYSTEM turn must NOT nudge even if it omits ask_question.
+      originGuard.runtime.send('<imcodes-cron-control {"scheduleId":"job-1"}></imcodes-cron-control>', 'cron:job-1:1', undefined, undefined, {
+        timelineCommitted: true,
+        messageOrigin: CHAT_MESSAGE_ORIGINS.SYSTEM,
+      });
+      await waitForProviderSend(originGuard.provider);
+      originGuard.emitComplete('我现在调用 ask_question。');
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      expect(originGuard.provider.send).toHaveBeenCalledTimes(1);
+
+      // Fresh AGENT delivery must NOT nudge.
+      originGuard.runtime.send('Agent handoff update', 'agent-msg-1', undefined, undefined, {
+        messageOrigin: CHAT_MESSAGE_ORIGINS.AGENT,
+      });
+      await vi.waitFor(() => expect(originGuard.provider.send).toHaveBeenCalledTimes(2), { timeout: 5_000 });
+      originGuard.emitComplete('请选择：\n1. A (Recommended)\n2. B');
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      expect(originGuard.provider.send).toHaveBeenCalledTimes(2);
+
+      // Runtime internal subagent wake must NOT nudge.
+      originGuard.runtime.send(
+        'Background subagent completed',
+        `${SDK_SUBAGENT_WAKE_CLIENT_MESSAGE_PREFIX}:wake-1`,
+        undefined,
+        undefined,
+        { timelineCommitted: true, historyCommitted: true },
+      );
+      await vi.waitFor(() => expect(originGuard.provider.send).toHaveBeenCalledTimes(3), { timeout: 5_000 });
+      originGuard.emitComplete('请选择：\n1. A (Recommended)\n2. B');
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      expect(originGuard.provider.send).toHaveBeenCalledTimes(3);
+
+      // Exhaust interactive user turn budget (nudge #1 fires).
+      originGuard.runtime.send('User interactive prompt', 'user-1');
+      await vi.waitFor(() => expect(originGuard.provider.send).toHaveBeenCalledTimes(4), { timeout: 5_000 });
+      originGuard.emitComplete('我现在调用 ask_question。');
+      await vi.waitFor(() => expect(originGuard.provider.send).toHaveBeenCalledTimes(5), { timeout: 5_000 });
+      // Nudged turn settles without calling ask_question.
+      originGuard.emitComplete('请选择：\n1. A (Recommended)\n2. B');
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      expect(originGuard.provider.send).toHaveBeenCalledTimes(5);
+
+      // A cron SYSTEM send afterwards MUST NOT reset _askQuestionNudgeUsedForTurn (nor nudge).
+      originGuard.runtime.send('Scheduled follow-up', 'cron:job-1:2', undefined, undefined, {
+        timelineCommitted: true,
+        messageOrigin: CHAT_MESSAGE_ORIGINS.SYSTEM,
+      });
+      await vi.waitFor(() => expect(originGuard.provider.send).toHaveBeenCalledTimes(6), { timeout: 5_000 });
+      originGuard.emitComplete('我现在调用 ask_question。');
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      expect(originGuard.provider.send).toHaveBeenCalledTimes(6);
+    } finally {
+      await originGuard.runtime.kill();
+    }
+
+    // 2. Direct shared participant turn MUST NOT spawn an unrestricted follow-up turn.
+    const directParticipant = setupAskGuardRuntime('deck_main_direct_participant');
+    await directParticipant.runtime.initialize({ sessionName: 'deck_main_direct_participant', sessionKey: 'deck_main_direct_participant' });
+    try {
+      directParticipant.runtime.send('Participant asks options', 'part-1', undefined, undefined, {
+        sharedActor: participantActor,
+        sharedMachineAuthority: 'tok-part-1',
+      });
+      await waitForProviderSend(directParticipant.provider);
+      expect((directParticipant.provider.send as ReturnType<typeof vi.fn>).mock.calls[0]?.[1]?.participantRestricted).toBe(true);
+      directParticipant.emitComplete('请选择：\n1. A (Recommended)\n2. B');
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      expect(directParticipant.provider.send).toHaveBeenCalledTimes(1);
+    } finally {
+      await directParticipant.runtime.kill();
+    }
+
+    // 3. Owner turn downgraded to mixed via appended / in-place participant MUST NOT spawn an unrestricted follow-up turn.
+    const mixedParticipant = setupAskGuardRuntime('deck_main_mixed_participant');
+    await mixedParticipant.runtime.initialize({ sessionName: 'deck_main_mixed_participant', sessionKey: 'deck_main_mixed_participant' });
+    try {
+      mixedParticipant.runtime.send('Owner starts turn', 'owner-1');
+      await waitForProviderSend(mixedParticipant.provider);
+      // In-place participant contribution makes the active turn `mixed` (`requiresSharedMachineAuthority() === true`).
+      mixedParticipant.runtime.recordInPlaceAnswerOrigin({
+        sharedActor: participantActor,
+        sharedMachineAuthority: 'tok-part-inplace',
+      });
+      expect(mixedParticipant.runtime.requiresSharedMachineAuthority()).toBe(true);
+      mixedParticipant.emitComplete('我现在调用 ask_question。');
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      expect(mixedParticipant.provider.send).toHaveBeenCalledTimes(1);
+    } finally {
+      await mixedParticipant.runtime.kill();
     }
   });
 });
