@@ -532,14 +532,22 @@ fn make_lexical_absolute_path(path: &Path) -> Option<PathBuf> {
     normalized.is_absolute().then_some(normalized)
 }
 
-fn open_authorized_directory_detailed(
+fn is_canonical_path_allowed_with_homes(real_path: &Path, homes: &[Option<&Path>]) -> bool {
+    homes
+        .iter()
+        .flatten()
+        .all(|home| is_canonical_path_allowed_with_home(real_path, Some(home)))
+}
+
+fn open_authorized_directory_detailed_with_policy(
     raw_path: &Path,
     must_be_under: Option<&Path>,
     resolve_home: &dyn Fn() -> Option<PathBuf>,
+    extra_denied_home: Option<&Path>,
 ) -> Result<(fs::File, PathBuf, SourceIdentity), DirOpenError> {
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
-        let _ = (raw_path, must_be_under, resolve_home);
+        let _ = (raw_path, must_be_under, resolve_home, extra_denied_home);
         return Err(DirOpenError {
             wire_code: "unsupported_platform",
             permission_denied: false,
@@ -572,7 +580,12 @@ fn open_authorized_directory_detailed(
             std::io::ErrorKind::PermissionDenied => {
                 let effective_home = resolve_home();
                 let lex_allowed = make_lexical_absolute_path(&expanded)
-                    .map(|p| is_canonical_path_allowed_with_home(&p, effective_home.as_deref()))
+                    .map(|p| {
+                        is_canonical_path_allowed_with_homes(
+                            &p,
+                            &[effective_home.as_deref(), extra_denied_home],
+                        )
+                    })
                     .unwrap_or(false);
                 DirOpenError {
                     wire_code: "forbidden_path",
@@ -607,7 +620,11 @@ fn open_authorized_directory_detailed(
             wire_code: code,
             permission_denied: false,
         })?;
-        if !is_canonical_path_allowed_with_home(&real_path, resolve_home().as_deref()) {
+        let effective_home = resolve_home();
+        if !is_canonical_path_allowed_with_homes(
+            &real_path,
+            &[effective_home.as_deref(), extra_denied_home],
+        ) {
             return Err(DirOpenError {
                 wire_code: "forbidden_path",
                 permission_denied: false,
@@ -627,6 +644,14 @@ fn open_authorized_directory_detailed(
         }
         Ok((dir_file, real_path, extract_source_identity(&meta)))
     }
+}
+
+fn open_authorized_directory_detailed(
+    raw_path: &Path,
+    must_be_under: Option<&Path>,
+    resolve_home: &dyn Fn() -> Option<PathBuf>,
+) -> Result<(fs::File, PathBuf, SourceIdentity), DirOpenError> {
+    open_authorized_directory_detailed_with_policy(raw_path, must_be_under, resolve_home, None)
 }
 
 fn open_authorized_directory_with_home(
@@ -874,6 +899,7 @@ fn delete_authorized_file_in_upload_root(
     }
 }
 
+#[derive(Clone)]
 struct RawFdDirEntry {
     name: String,
     is_dir: bool,
@@ -2018,20 +2044,229 @@ async fn resolve_effective_directory_home() -> Option<PathBuf> {
     select_effective_directory_home(cfg!(target_os = "macos"), is_root, aqua_home, home_dir())
 }
 
-fn is_canonical_path_allowed_for_directory_list(
-    real_path: &Path,
-    effective_home: Option<&Path>,
-) -> bool {
-    if !is_canonical_path_allowed_with_home(real_path, effective_home) {
-        return false;
+const FILE_BROWSER_FILTER_MAX_QUERY_CHARS: usize = 256;
+
+fn is_combining_mark(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{0300}'..='\u{036F}'
+            | '\u{1AB0}'..='\u{1AFF}'
+            | '\u{1DC0}'..='\u{1DFF}'
+            | '\u{20D0}'..='\u{20FF}'
+            | '\u{FE20}'..='\u{FE2F}'
+    )
+}
+
+fn parse_file_browser_filter(query: &str) -> Vec<String> {
+    let end = query
+        .char_indices()
+        .nth(FILE_BROWSER_FILTER_MAX_QUERY_CHARS)
+        .map(|(i, _)| i)
+        .unwrap_or(query.len());
+    let truncated = &query[..end];
+    let nfc = icu_normalizer::ComposingNormalizerBorrowed::new_nfc().normalize(truncated);
+    nfc.to_lowercase()
+        .split_whitespace()
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+fn file_browser_name_matches(name: &str, terms: &[String]) -> bool {
+    if terms.is_empty() {
+        return true;
     }
-    #[cfg(target_os = "macos")]
-    if crate::config::is_effective_root() {
-        if !is_canonical_path_allowed_with_home(real_path, home_dir().as_deref()) {
-            return false;
+    let haystack = icu_normalizer::ComposingNormalizerBorrowed::new_nfc()
+        .normalize(name)
+        .to_lowercase();
+    terms.iter().all(|term| haystack.contains(term))
+}
+
+fn fold_base_name(name: &str) -> String {
+    let nfd = icu_normalizer::DecomposingNormalizerBorrowed::new_nfd().normalize(name);
+    let stripped: String = nfd.chars().filter(|c| !is_combining_mark(*c)).collect();
+    stripped.to_lowercase()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NaturalTok<'a> {
+    Digits(&'a str),
+    Text(&'a str),
+}
+
+fn split_natural_tokens(s: &str) -> Vec<NaturalTok<'_>> {
+    let mut out = Vec::new();
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_digit() {
+            let start = i;
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+            out.push(NaturalTok::Digits(&s[start..i]));
+        } else {
+            let start = i;
+            i += s[i..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
+            while i < bytes.len() && !bytes[i].is_ascii_digit() {
+                i += s[i..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
+            }
+            out.push(NaturalTok::Text(&s[start..i]));
         }
     }
-    true
+    out
+}
+
+fn compare_file_browser_names(a: &str, b: &str) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    let fa = fold_base_name(a);
+    let fb = fold_base_name(b);
+    let ta = split_natural_tokens(&fa);
+    let tb = split_natural_tokens(&fb);
+    for (xa, xb) in ta.iter().zip(tb.iter()) {
+        let ord = match (xa, xb) {
+            (NaturalTok::Digits(da), NaturalTok::Digits(db)) => {
+                let na = da.trim_start_matches('0');
+                let nb = db.trim_start_matches('0');
+                na.len().cmp(&nb.len()).then_with(|| na.cmp(nb))
+            }
+            (NaturalTok::Text(sa), NaturalTok::Text(sb)) => sa.cmp(sb),
+            (NaturalTok::Digits(da), NaturalTok::Text(sb)) => da.cmp(sb),
+            (NaturalTok::Text(sa), NaturalTok::Digits(db)) => sa.cmp(db),
+        };
+        if ord != Ordering::Equal {
+            return ord;
+        }
+    }
+    ta.len().cmp(&tb.len()).then_with(|| a.cmp(b))
+}
+
+fn file_kind_sort_key(name: &str, is_dir: bool) -> String {
+    if is_dir {
+        return "folder".to_string();
+    }
+    let lower = name.to_lowercase();
+    if let Some(last_dot) = lower.rfind('.') {
+        if last_dot > 0 {
+            if let Some(second_dot) = lower[..last_dot].rfind('.') {
+                if second_dot > 0 {
+                    let compound = &lower[second_dot + 1..];
+                    if let Some(k) = known_kind_by_extension(compound) {
+                        return k.to_string();
+                    }
+                }
+            }
+        }
+    }
+    let ext = match lower.rfind('.') {
+        Some(dot) if dot > 0 && dot + 1 < lower.len() => &lower[dot + 1..],
+        _ => return "file".to_string(),
+    };
+    match known_kind_by_extension(ext) {
+        Some(k) => k.to_string(),
+        None => format!("ext:{}", ext.to_uppercase()),
+    }
+}
+
+fn known_kind_by_extension(ext: &str) -> Option<&'static str> {
+    Some(match ext {
+        "tar.gz" | "tar.bz2" | "tar.xz" | "tar.zst" | "zip" | "rar" | "7z" | "tar" | "gz"
+        | "tgz" | "bz2" | "xz" | "zst" => "archive",
+        "pdf" => "pdf",
+        "doc" | "docx" | "odt" | "rtf" | "pages" => "word",
+        "xls" | "xlsx" | "ods" | "numbers" => "excel",
+        "ppt" | "pptx" | "odp" | "key" => "powerpoint",
+        "txt" | "text" => "text",
+        "log" => "log",
+        "md" | "markdown" => "markdown",
+        "csv" | "tsv" => "csv",
+        "json" | "jsonl" => "json",
+        "xml" => "xml",
+        "yaml" | "yml" => "yaml",
+        "toml" | "ini" | "conf" | "cfg" | "env" => "config",
+        "html" | "htm" => "html",
+        "png" => "png",
+        "jpg" | "jpeg" => "jpeg",
+        "gif" => "gif",
+        "svg" => "svg",
+        "webp" | "bmp" | "ico" | "heic" | "heif" | "tif" | "tiff" | "raw" | "psd" | "ai" => {
+            "image"
+        }
+        "mp3" | "wav" | "flac" | "m4a" | "aac" | "ogg" | "opus" | "wma" | "aiff" => "audio",
+        "mp4" | "mov" | "mkv" | "avi" | "webm" | "wmv" | "flv" | "m4v" => "video",
+        "dmg" | "iso" | "img" | "vhd" | "vhdx" => "disk_image",
+        "exe" | "msi" | "pkg" | "deb" | "rpm" | "apk" | "appimage" | "msix" => "installer",
+        "app" => "application",
+        "sh" | "bash" | "zsh" | "bat" | "cmd" | "ps1" => "script",
+        "js" | "mjs" | "cjs" | "ts" | "tsx" | "jsx" | "py" | "rb" | "go" | "rs" | "java"
+        | "kt" | "swift" | "c" | "h" | "cpp" | "hpp" | "cs" | "php" | "lua" | "sql" | "css"
+        | "scss" | "vue" => "source",
+        "ttf" | "otf" | "woff" | "woff2" => "font",
+        "sqlite" | "db" | "sqlite3" => "database",
+        "torrent" => "torrent",
+        "lnk" => "shortcut",
+        "crdownload" | "part" | "download" => "partial_download",
+        _ => return None,
+    })
+}
+
+fn compare_sortable_entries(
+    a: &DirEntrySortable,
+    b: &DirEntrySortable,
+    sort_key: &str,
+    sort_desc: bool,
+    dirs_first: bool,
+) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    if dirs_first && a.is_dir != b.is_dir {
+        return b.is_dir.cmp(&a.is_dir);
+    }
+    match sort_key {
+        "kind" => {
+            let ka = file_kind_sort_key(&a.name, a.is_dir);
+            let kb = file_kind_sort_key(&b.name, b.is_dir);
+            let by_kind = compare_file_browser_names(&ka, &kb);
+            if by_kind != Ordering::Equal {
+                if sort_desc {
+                    by_kind.reverse()
+                } else {
+                    by_kind
+                }
+            } else {
+                compare_file_browser_names(&a.name, &b.name)
+            }
+        }
+        "modified" | "created" | "size" => {
+            let (left, right) = match sort_key {
+                "modified" => (a.mtime_ms, b.mtime_ms),
+                "created" => (a.birthtime_ms, b.birthtime_ms),
+                _ => (
+                    if a.is_dir { None } else { a.size },
+                    if b.is_dir { None } else { b.size },
+                ),
+            };
+            match (left, right) {
+                (None, Some(_)) => Ordering::Greater,
+                (Some(_), None) => Ordering::Less,
+                (Some(l), Some(r)) if l != r => {
+                    if sort_desc {
+                        r.cmp(&l)
+                    } else {
+                        l.cmp(&r)
+                    }
+                }
+                _ => compare_file_browser_names(&a.name, &b.name),
+            }
+        }
+        _ => {
+            let ord = compare_file_browser_names(&a.name, &b.name);
+            if sort_desc {
+                ord.reverse()
+            } else {
+                ord
+            }
+        }
+    }
 }
 
 fn build_and_send_directory_list_done(
@@ -2044,15 +2279,10 @@ fn build_and_send_directory_list_done(
     tx: &mpsc::UnboundedSender<Value>,
     auth_rx: &watch::Receiver<bool>,
 ) {
-    let filter_terms: Vec<String> = query
+    let filter_terms = query
         .and_then(|q| q.get("nameFilter").or_else(|| q.get("filter")))
         .and_then(|v| v.as_str())
-        .map(|s| {
-            s.split_whitespace()
-                .map(|t| t.to_ascii_lowercase())
-                .filter(|t| !t.is_empty())
-                .collect()
-        })
+        .map(parse_file_browser_filter)
         .unwrap_or_default();
     let sort_obj = query.and_then(|q| q.get("sort")).and_then(|v| v.as_object());
     let sort_key = sort_obj
@@ -2070,11 +2300,8 @@ fn build_and_send_directory_list_done(
 
     let mut collected = Vec::new();
     for entry in entries {
-        if !filter_terms.is_empty() {
-            let lower = entry.name.to_ascii_lowercase();
-            if !filter_terms.iter().all(|term| lower.contains(term)) {
-                continue;
-            }
+        if !file_browser_name_matches(&entry.name, &filter_terms) {
+            continue;
         }
         let entry_path = real_path.join(&entry.name);
         collected.push(DirEntrySortable {
@@ -2088,31 +2315,7 @@ fn build_and_send_directory_list_done(
         });
     }
 
-    collected.sort_by(|a, b| {
-        if dirs_first && a.is_dir != b.is_dir {
-            return b.is_dir.cmp(&a.is_dir);
-        }
-        let ord = match sort_key {
-            "modified" => a.mtime_ms.cmp(&b.mtime_ms),
-            "created" => a.birthtime_ms.cmp(&b.birthtime_ms),
-            "size" => a.size.cmp(&b.size),
-            "kind" => Path::new(&a.name)
-                .extension()
-                .and_then(|e| e.to_str())
-                .unwrap_or("")
-                .to_ascii_lowercase()
-                .cmp(
-                    &Path::new(&b.name)
-                        .extension()
-                        .and_then(|e| e.to_str())
-                        .unwrap_or("")
-                        .to_ascii_lowercase(),
-                ),
-            _ => a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()),
-        };
-        let dir_ord = if sort_desc { ord.reverse() } else { ord };
-        dir_ord.then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
-    });
+    collected.sort_by(|a, b| compare_sortable_entries(a, b, sort_key, sort_desc, dirs_first));
 
     let total = collected.len();
     let truncated = total > DIRECTORY_MAX_ENTRIES;
@@ -2173,12 +2376,14 @@ async fn handle_directory_list(
     auth_rx: &watch::Receiver<bool>,
 ) {
     let resolved_home = resolve_effective_directory_home().await;
-    handle_directory_list_with_delegate(
+    let daemon_home = home_dir();
+    handle_directory_list_with_policy_and_delegate(
         state,
         msg,
         tx,
         auth_rx,
         &move || resolved_home.clone(),
+        daemon_home.as_deref(),
         cfg!(target_os = "macos"),
         &|path, with_metadata| {
             let owned = path.to_string();
@@ -2219,17 +2424,18 @@ async fn handle_directory_list_with_home(
 fn validate_delegated_real_path(
     raw_real_path: &str,
     effective_home: Option<&Path>,
+    extra_denied_home: Option<&Path>,
 ) -> Result<PathBuf, &'static str> {
     if raw_real_path.is_empty() || !raw_real_path.starts_with('/') || raw_real_path.contains('\0') {
         return Err("forbidden_path");
     }
     let candidate = Path::new(raw_real_path);
     let normalized = make_lexical_absolute_path(candidate).ok_or("forbidden_path")?;
-    if !is_canonical_path_allowed_for_directory_list(&normalized, effective_home) {
+    if !is_canonical_path_allowed_with_homes(&normalized, &[effective_home, extra_denied_home]) {
         return Err("forbidden_path");
     }
     if let Ok(canon) = fs::canonicalize(candidate) {
-        if !is_canonical_path_allowed_for_directory_list(&canon, effective_home) {
+        if !is_canonical_path_allowed_with_homes(&canon, &[effective_home, extra_denied_home]) {
             return Err("forbidden_path");
         }
     }
@@ -2250,6 +2456,7 @@ async fn try_delegate_directory_list(
     is_sentinel: bool,
     original_err: DirOpenError,
     resolve_home: &(dyn Fn() -> Option<PathBuf> + Sync),
+    extra_denied_home: Option<&Path>,
     query: Option<&serde_json::Map<String, Value>>,
     need_stat: bool,
     tx: &mpsc::UnboundedSender<Value>,
@@ -2279,7 +2486,10 @@ async fn try_delegate_directory_list(
         let Some(abs_path) = make_lexical_absolute_path(&expanded) else {
             continue;
         };
-        if !is_canonical_path_allowed_for_directory_list(&abs_path, effective_home.as_deref()) {
+        if !is_canonical_path_allowed_with_homes(
+            &abs_path,
+            &[effective_home.as_deref(), extra_denied_home],
+        ) {
             return Err("forbidden_path");
         }
         let Some(abs_str) = abs_path.to_str() else {
@@ -2293,8 +2503,11 @@ async fn try_delegate_directory_list(
                 truncated: helper_truncated,
                 has_metadata,
             } => {
-                let validated_real_path =
-                    validate_delegated_real_path(&real_path, effective_home.as_deref())?;
+                let validated_real_path = validate_delegated_real_path(
+                    &real_path,
+                    effective_home.as_deref(),
+                    extra_denied_home,
+                )?;
                 let raw_entries: Vec<RawFdDirEntry> = entries
                     .into_iter()
                     .filter(|e| {
@@ -2359,12 +2572,36 @@ async fn try_delegate_directory_list(
     }
 }
 
+#[cfg(test)]
 async fn handle_directory_list_with_delegate(
+    state: &FileTransferState,
+    msg: &Value,
+    tx: &mpsc::UnboundedSender<Value>,
+    auth_rx: &watch::Receiver<bool>,
+    resolve_home: &(dyn Fn() -> Option<PathBuf> + Sync),
+    allow_macos_delegate: bool,
+    delegate: &(dyn Fn(&str, bool) -> BoxDirDelegateFuture<'_> + Send + Sync),
+) {
+    handle_directory_list_with_policy_and_delegate(
+        state,
+        msg,
+        tx,
+        auth_rx,
+        resolve_home,
+        None,
+        allow_macos_delegate,
+        delegate,
+    )
+    .await;
+}
+
+async fn handle_directory_list_with_policy_and_delegate(
     _state: &FileTransferState,
     msg: &Value,
     tx: &mpsc::UnboundedSender<Value>,
     auth_rx: &watch::Receiver<bool>,
     resolve_home: &(dyn Fn() -> Option<PathBuf> + Sync),
+    extra_denied_home: Option<&Path>,
     allow_macos_delegate: bool,
     delegate: &(dyn Fn(&str, bool) -> BoxDirDelegateFuture<'_> + Send + Sync),
 ) {
@@ -2435,7 +2672,12 @@ async fn handle_directory_list_with_delegate(
     let need_stat = query.is_some() && matches!(sort_key, "modified" | "created" | "size");
 
     let read_result: Result<(PathBuf, Vec<RawFdDirEntry>, bool), DirOpenError> =
-        match open_authorized_directory_detailed(&candidate_path, None, resolve_home) {
+        match open_authorized_directory_detailed_with_policy(
+            &candidate_path,
+            None,
+            resolve_home,
+            extra_denied_home,
+        ) {
             Ok((dir_fd, real_path, _dir_identity)) => {
                 match read_authorized_dir_entries_from_fd_detailed(&dir_fd, need_stat) {
                     Ok((fd_entries, partial)) => {
@@ -2469,6 +2711,7 @@ async fn handle_directory_list_with_delegate(
                     is_sentinel,
                     err,
                     resolve_home,
+                    extra_denied_home,
                     query,
                     need_stat,
                     tx,
@@ -4451,6 +4694,7 @@ mod tests {
             },
             &resolve_home,
             None,
+            None,
             false,
             &tx,
             &auth_rx,
@@ -4475,6 +4719,7 @@ mod tests {
                 permission_denied: true,
             },
             &resolve_home,
+            None,
             None,
             false,
             &tx,
@@ -4549,6 +4794,7 @@ mod tests {
                 permission_denied: true,
             },
             &resolve_home,
+            None,
             q_map,
             true,
             &tx,
@@ -4594,6 +4840,7 @@ mod tests {
                 permission_denied: true,
             },
             &resolve_home,
+            None,
             q_map,
             true,
             &tx,
@@ -4634,6 +4881,7 @@ mod tests {
                 permission_denied: true,
             },
             &resolve_home,
+            None,
             name_q.as_object(),
             false,
             &tx,
@@ -4671,6 +4919,7 @@ mod tests {
             },
             &resolve_home,
             None,
+            None,
             false,
             &tx,
             &auth_rx,
@@ -4689,6 +4938,7 @@ mod tests {
                 permission_denied: true,
             },
             &resolve_home,
+            None,
             None,
             false,
             &tx,
@@ -4712,6 +4962,7 @@ mod tests {
                 permission_denied: true,
             },
             &resolve_home,
+            None,
             None,
             false,
             &tx,
@@ -4747,6 +4998,7 @@ mod tests {
                 permission_denied: true,
             },
             &resolve_home,
+            None,
             None,
             false,
             &tx,
@@ -4838,5 +5090,424 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn direct_and_delegated_directory_list_preserves_daemon_home_denylist_with_or_without_aqua_home() {
+        use crate::macos_fs_delegate::MacosFsDelegateListResult;
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("imcodes_ft_dualhome_{}", Uuid::new_v4()));
+        let aqua_home = dir.join("aqua_home");
+        let daemon_home = dir.join("daemon_home");
+        let allowed_dir = dir.join("allowed");
+        for p in [
+            aqua_home.join(".ssh"),
+            daemon_home.join(".ssh"),
+            daemon_home.join(".gnupg"),
+            daemon_home.join(".pki"),
+            allowed_dir.clone(),
+        ] {
+            fs::create_dir_all(&p).unwrap();
+        }
+        fs::write(allowed_dir.join("ok.txt"), b"ok").unwrap();
+        fs::write(daemon_home.join(".ssh").join("id_ed25519"), b"secret").unwrap();
+        let alias_dir = dir.join("alias_ssh");
+        std::os::unix::fs::symlink(daemon_home.join(".ssh"), &alias_dir).unwrap();
+        // Also verify symlink to parent of .ssh resolves realpath back into daemon_home/.ssh
+        let alias_parent = dir.join("alias_daemon_home");
+        std::os::unix::fs::symlink(&daemon_home, &alias_parent).unwrap();
+
+        let state = FileTransferState::new(
+            "srv-dual".into(),
+            "https://im.example.com".into(),
+            EdgeConfig {
+                credential_path: default_credential_path(&dir),
+                state_dir: dir.clone(),
+                binary_path: None,
+                log_level: "info".into(),
+                headless: true,
+            },
+        );
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (_auth_tx, auth_rx) = watch::channel(true);
+
+        for maybe_aqua in [Some(aqua_home.clone()), None] {
+            let resolve_aqua = {
+                let h = maybe_aqua.clone();
+                move || h.clone()
+            };
+            let delegate_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+            for denied in [
+                daemon_home.join(".ssh"),
+                daemon_home.join(".gnupg"),
+                daemon_home.join(".pki"),
+                alias_parent.join(".ssh"),
+            ] {
+                let calls = delegate_calls.clone();
+                handle_directory_list_with_policy_and_delegate(
+                    &state,
+                    &json!({
+                        "type": "file.directory_list",
+                        "requestId": "req-deny-daemon",
+                        "path": denied.to_string_lossy(),
+                    }),
+                    &tx,
+                    &auth_rx,
+                    &resolve_aqua,
+                    Some(&daemon_home),
+                    true,
+                    &move |_, _| {
+                        calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        Box::pin(async { MacosFsDelegateListResult::AppDenied })
+                    },
+                )
+                .await;
+                let err = rx.recv().await.unwrap();
+                assert_eq!(err["type"], "file.directory_list_error");
+                assert_eq!(err["error"], "forbidden_path");
+            }
+
+            // Direct symlink to daemon_home/.ssh is rejected by O_NOFOLLOW (not_directory / forbidden_path),
+            // and never reaches the delegate.
+            {
+                let calls = delegate_calls.clone();
+                handle_directory_list_with_policy_and_delegate(
+                    &state,
+                    &json!({
+                        "type": "file.directory_list",
+                        "requestId": "req-deny-daemon-sym",
+                        "path": alias_dir.to_string_lossy(),
+                    }),
+                    &tx,
+                    &auth_rx,
+                    &resolve_aqua,
+                    Some(&daemon_home),
+                    true,
+                    &move |_, _| {
+                        calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        Box::pin(async { MacosFsDelegateListResult::AppDenied })
+                    },
+                )
+                .await;
+                let err = rx.recv().await.unwrap();
+                assert_eq!(err["type"], "file.directory_list_error");
+                assert!(matches!(
+                    err["error"].as_str(),
+                    Some("not_directory" | "forbidden_path")
+                ));
+            }
+
+            // Delegated listing whose real_path resolves into daemon_home/.ssh must be rejected
+            // even when Aqua user's own home is different or absent.
+            let daemon_ssh_real = fs::canonicalize(daemon_home.join(".ssh"))
+                .unwrap()
+                .to_string_lossy()
+                .to_string();
+            let delegated_daemon_ssh_err = try_delegate_directory_list(
+                &allowed_dir.to_string_lossy(),
+                &allowed_dir,
+                false,
+                DirOpenError {
+                    wire_code: "forbidden_path",
+                    permission_denied: true,
+                },
+                &resolve_aqua,
+                Some(&daemon_home),
+                None,
+                false,
+                &tx,
+                &auth_rx,
+                "req-delegated-daemon-ssh",
+                &move |_, _| {
+                    let rp = daemon_ssh_real.clone();
+                    Box::pin(async move {
+                        MacosFsDelegateListResult::Ok {
+                            real_path: rp,
+                            entries: vec![],
+                            truncated: false,
+                            has_metadata: false,
+                        }
+                    })
+                },
+            )
+            .await;
+            assert_eq!(delegated_daemon_ssh_err, Err("forbidden_path"));
+
+            if maybe_aqua.is_some() {
+                let calls = delegate_calls.clone();
+                handle_directory_list_with_policy_and_delegate(
+                    &state,
+                    &json!({
+                        "type": "file.directory_list",
+                        "requestId": "req-deny-aqua",
+                        "path": aqua_home.join(".ssh").to_string_lossy(),
+                    }),
+                    &tx,
+                    &auth_rx,
+                    &resolve_aqua,
+                    Some(&daemon_home),
+                    true,
+                    &move |_, _| {
+                        calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        Box::pin(async { MacosFsDelegateListResult::AppDenied })
+                    },
+                )
+                .await;
+                let err = rx.recv().await.unwrap();
+                assert_eq!(err["error"], "forbidden_path");
+            } else {
+                // No Aqua user -> sentinel fails closed instead of falling back to daemon_home
+                let calls = delegate_calls.clone();
+                handle_directory_list_with_policy_and_delegate(
+                    &state,
+                    &json!({
+                        "type": "file.directory_list",
+                        "requestId": "req-no-aqua-sentinel",
+                        "path": ":desktop:",
+                    }),
+                    &tx,
+                    &auth_rx,
+                    &resolve_aqua,
+                    Some(&daemon_home),
+                    true,
+                    &move |_, _| {
+                        calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        Box::pin(async { MacosFsDelegateListResult::AppDenied })
+                    },
+                )
+                .await;
+                let err = rx.recv().await.unwrap();
+                assert_eq!(err["error"], "not_found");
+            }
+
+            // Even if daemon_home/.ssh is chmod 000, permission denial MUST NOT invoke delegate
+            if unsafe { libc::geteuid() } != 0 {
+                let locked_daemon_ssh = daemon_home.join(".ssh");
+                fs::set_permissions(&locked_daemon_ssh, fs::Permissions::from_mode(0o000)).unwrap();
+                let calls = delegate_calls.clone();
+                handle_directory_list_with_policy_and_delegate(
+                    &state,
+                    &json!({
+                        "type": "file.directory_list",
+                        "requestId": "req-daemon-ssh-000",
+                        "path": locked_daemon_ssh.to_string_lossy(),
+                    }),
+                    &tx,
+                    &auth_rx,
+                    &resolve_aqua,
+                    Some(&daemon_home),
+                    true,
+                    &move |_, _| {
+                        calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        Box::pin(async { MacosFsDelegateListResult::AppDenied })
+                    },
+                )
+                .await;
+                fs::set_permissions(&locked_daemon_ssh, fs::Permissions::from_mode(0o755)).unwrap();
+                let err = rx.recv().await.unwrap();
+                assert_eq!(err["error"], "forbidden_path");
+            }
+
+            assert_eq!(delegate_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+            // Normal allowed directory works regardless of Aqua presence
+            handle_directory_list_with_policy_and_delegate(
+                &state,
+                &json!({
+                    "type": "file.directory_list",
+                    "requestId": "req-allowed",
+                    "path": allowed_dir.to_string_lossy(),
+                }),
+                &tx,
+                &auth_rx,
+                &resolve_aqua,
+                Some(&daemon_home),
+                true,
+                &|_, _| Box::pin(async { MacosFsDelegateListResult::AppDenied }),
+            )
+            .await;
+            let ok = rx.recv().await.unwrap();
+            assert_eq!(ok["type"], "file.directory_list_done");
+            assert_eq!(ok["entries"][0]["name"], "ok.txt");
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn directory_query_sorts_unknown_metadata_last_orders_naturally_and_matches_unicode_nfc() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (_auth_tx, auth_rx) = watch::channel(true);
+        let root = PathBuf::from("/tmp/shared_sort_check");
+
+        // 1. 512 known-mtime files + 1 unknown-mtime file ("aaa-unknown.txt") -> unknown sorts LAST in both asc & desc
+        let mut entries_513 = vec![RawFdDirEntry {
+            name: "aaa-unknown.txt".to_string(),
+            is_dir: false,
+            size: Some(1),
+            mtime_ms: None,
+            birthtime_ms: None,
+        }];
+        for i in 1..=512u64 {
+            entries_513.push(RawFdDirEntry {
+                name: format!("known-{i:03}.txt"),
+                is_dir: false,
+                size: Some(i),
+                mtime_ms: Some(1_700_000_000_000 + i),
+                birthtime_ms: None,
+            });
+        }
+
+        for dir in ["asc", "desc"] {
+            let q = json!({ "sort": { "key": "modified", "direction": dir, "dirsFirst": true } });
+            build_and_send_directory_list_done(
+                "req-mod",
+                "/tmp/shared_sort_check",
+                &root,
+                entries_513.clone(),
+                false,
+                q.as_object(),
+                &tx,
+                &auth_rx,
+            );
+            let reply = rx.recv().await.unwrap();
+            assert_eq!(reply["truncated"], true);
+            assert_eq!(reply["total"], 513);
+            let list = reply["entries"].as_array().unwrap();
+            assert_eq!(list.len(), DIRECTORY_MAX_ENTRIES);
+            assert!(
+                list.iter().all(|e| e["name"] != "aaa-unknown.txt"),
+                "unknown mtime must sort last and never displace real entries on {dir}"
+            );
+        }
+
+        // 2. Natural name sort (file2 < file10), equal-size ascending tie-breaker on desc, and NFD vs NFC + Unicode case filter
+        let mixed = vec![
+            RawFdDirEntry {
+                name: "file10.txt".to_string(),
+                is_dir: false,
+                size: Some(10),
+                mtime_ms: Some(10),
+                birthtime_ms: None,
+            },
+            RawFdDirEntry {
+                name: "file2.txt".to_string(),
+                is_dir: false,
+                size: Some(20),
+                mtime_ms: Some(20),
+                birthtime_ms: None,
+            },
+            RawFdDirEntry {
+                name: "equal-b.txt".to_string(),
+                is_dir: false,
+                size: Some(99),
+                mtime_ms: Some(30),
+                birthtime_ms: None,
+            },
+            RawFdDirEntry {
+                name: "equal-a.txt".to_string(),
+                is_dir: false,
+                size: Some(99),
+                mtime_ms: Some(30),
+                birthtime_ms: None,
+            },
+            RawFdDirEntry {
+                name: "Caf\u{00e9}.txt".to_string(), // NFC
+                is_dir: false,
+                size: Some(5),
+                mtime_ms: Some(5),
+                birthtime_ms: None,
+            },
+            RawFdDirEntry {
+                name: "U\u{0308}bung.md".to_string(), // NFD Übung
+                is_dir: false,
+                size: Some(5),
+                mtime_ms: Some(5),
+                birthtime_ms: None,
+            },
+        ];
+
+        let q_name = json!({ "sort": { "key": "name", "direction": "asc", "dirsFirst": true } });
+        build_and_send_directory_list_done(
+            "req-nat",
+            "/tmp/shared_sort_check",
+            &root,
+            mixed.clone(),
+            false,
+            q_name.as_object(),
+            &tx,
+            &auth_rx,
+        );
+        let nat_names: Vec<String> = rx.recv().await.unwrap()["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["name"].as_str().unwrap().to_string())
+            .collect();
+        let pos2 = nat_names.iter().position(|n| n == "file2.txt").unwrap();
+        let pos10 = nat_names.iter().position(|n| n == "file10.txt").unwrap();
+        assert!(pos2 < pos10, "expected file2 < file10 in {nat_names:?}");
+
+        let q_size_desc =
+            json!({ "sort": { "key": "size", "direction": "desc", "dirsFirst": true } });
+        build_and_send_directory_list_done(
+            "req-sz",
+            "/tmp/shared_sort_check",
+            &root,
+            mixed.clone(),
+            false,
+            q_size_desc.as_object(),
+            &tx,
+            &auth_rx,
+        );
+        let sz_names: Vec<String> = rx.recv().await.unwrap()["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["name"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(sz_names[0], "equal-a.txt");
+        assert_eq!(sz_names[1], "equal-b.txt");
+
+        // NFD query "cafe\u{0301}" matches NFC "Café.txt"
+        let q_nfc = json!({
+            "nameFilter": "cafe\u{0301}",
+            "sort": { "key": "name", "direction": "asc", "dirsFirst": true }
+        });
+        build_and_send_directory_list_done(
+            "req-nfc",
+            "/tmp/shared_sort_check",
+            &root,
+            mixed.clone(),
+            false,
+            q_nfc.as_object(),
+            &tx,
+            &auth_rx,
+        );
+        let nfc_entries = rx.recv().await.unwrap()["entries"].as_array().unwrap().clone();
+        assert_eq!(nfc_entries.len(), 1);
+        assert_eq!(nfc_entries[0]["name"], "Caf\u{00e9}.txt");
+
+        // NFC lowercase query "\u{00fc}bung" matches NFD uppercase "U\u{0308}bung.md"
+        let q_umlaut = json!({
+            "nameFilter": "\u{00fc}bung",
+            "sort": { "key": "name", "direction": "asc", "dirsFirst": true }
+        });
+        build_and_send_directory_list_done(
+            "req-umlaut",
+            "/tmp/shared_sort_check",
+            &root,
+            mixed,
+            false,
+            q_umlaut.as_object(),
+            &tx,
+            &auth_rx,
+        );
+        let umlaut_entries = rx.recv().await.unwrap()["entries"].as_array().unwrap().clone();
+        assert_eq!(umlaut_entries.len(), 1);
+        assert_eq!(umlaut_entries[0]["name"], "U\u{0308}bung.md");
     }
 }

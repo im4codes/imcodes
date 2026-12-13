@@ -652,6 +652,7 @@ dependencies = [
  "hex",
  "hkdf",
  "hmac",
+ "icu_normalizer",
  "libc",
  "rand 0.8.8",
  "reqwest",

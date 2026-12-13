@@ -14,13 +14,13 @@ use rand::RngCore;
 use std::collections::HashSet;
 #[cfg(any(target_os = "macos", test))]
 use std::future::Future;
-#[cfg(any(target_os = "macos", test))]
+#[cfg(all(unix, any(target_os = "macos", test)))]
 use std::path::{Path, PathBuf};
 #[cfg(any(target_os = "macos", test))]
 use std::pin::Pin;
-#[cfg(any(target_os = "macos", test))]
+#[cfg(all(unix, any(target_os = "macos", test)))]
 use std::sync::atomic::{AtomicUsize, Ordering};
-#[cfg(any(target_os = "macos", test))]
+#[cfg(all(unix, any(target_os = "macos", test)))]
 use std::sync::{Mutex, OnceLock};
 
 #[cfg(any(target_os = "macos", test))]
@@ -506,6 +506,7 @@ pub struct MacosFsDelegateDeps<'a> {
     pub read_info_plist: &'a (dyn Fn(&Path) -> BoxDelegateFuture<Option<String>> + Send + Sync),
     pub run_app: &'a (dyn Fn(DelegateUserSession, PathBuf, PathBuf) -> BoxDelegateFuture<Result<String, String>> + Send + Sync),
     pub get_uid: &'a (dyn Fn() -> u32 + Send + Sync),
+    pub trusted_owner_uid: u32,
     pub random_hex: &'a (dyn Fn(usize) -> String + Send + Sync),
 }
 
@@ -549,9 +550,10 @@ pub fn ensure_request_directory(
     trusted_chain_start: &Path,
     runtime_root: &Path,
     uid: u32,
-    owner_uid: u32,
+    trusted_owner_uid: u32,
 ) -> Option<PathBuf> {
     use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+    use std::os::unix::io::AsRawFd;
     let mut chain = dirs_to_ensure(trusted_chain_start, runtime_root, uid);
     for dir in &chain {
         let created = match std::fs::DirBuilder::new().mode(0o755).create(dir) {
@@ -560,19 +562,19 @@ pub fn ensure_request_directory(
             Err(_) => return None,
         };
         if created {
-            if let Ok(fd) = std::fs::OpenOptions::new()
+            let fd = std::fs::OpenOptions::new()
                 .read(true)
                 .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
                 .open(dir)
-            {
-                use std::os::unix::io::AsRawFd;
-                let _ = unsafe { libc::fchmod(fd.as_raw_fd(), 0o755) };
+                .ok()?;
+            if unsafe { libc::fchmod(fd.as_raw_fd(), 0o755) } != 0 {
+                return None;
             }
         }
         let meta = std::fs::symlink_metadata(dir).ok()?;
         if !meta.file_type().is_dir()
             || meta.file_type().is_symlink()
-            || meta.uid() != owner_uid
+            || meta.uid() != trusted_owner_uid
             || (meta.mode() & 0o022) != 0
         {
             return None;
@@ -638,10 +640,133 @@ async fn default_resolve_user() -> Result<DelegateUserSession, String> {
     })
 }
 
-#[cfg(target_os = "macos")]
-async fn read_bounded_stdout_file(path: &Path) -> Result<String, String> {
-    use tokio::io::AsyncReadExt;
-    let file = tokio::fs::File::open(path)
+#[cfg(all(unix, any(target_os = "macos", test)))]
+struct SecureOutputFiles {
+    out_dir: PathBuf,
+    stdout_path: PathBuf,
+    stderr_path: PathBuf,
+    stdout_file: std::fs::File,
+}
+
+#[cfg(all(unix, any(target_os = "macos", test)))]
+struct TempDirCleanup(PathBuf);
+
+#[cfg(all(unix, any(target_os = "macos", test)))]
+impl Drop for TempDirCleanup {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[cfg(all(unix, any(target_os = "macos", test)))]
+fn verify_trusted_root_dir(dir: &Path, trusted_owner_uid: u32) -> Result<(), String> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = std::fs::symlink_metadata(dir).map_err(|_| REASON_SPAWN_FAILED.to_string())?;
+    if !meta.file_type().is_dir()
+        || meta.file_type().is_symlink()
+        || meta.uid() != trusted_owner_uid
+        || (meta.mode() & 0o022) != 0
+    {
+        return Err(REASON_REQUEST_DIR_UNTRUSTED.to_string());
+    }
+    Ok(())
+}
+
+#[cfg(all(unix, any(target_os = "macos", test)))]
+fn create_secure_output_files(
+    trusted_chain_start: &Path,
+    out_parent: &Path,
+    euid: u32,
+    trusted_owner_uid: u32,
+    target_uid: u32,
+    target_gid: u32,
+) -> Result<(SecureOutputFiles, TempDirCleanup), String> {
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+    use std::os::unix::io::AsRawFd;
+
+    if out_parent != trusted_chain_start && out_parent.starts_with(trusted_chain_start) {
+        verify_trusted_root_dir(trusted_chain_start, trusted_owner_uid)?;
+        if let Ok(rel) = out_parent.strip_prefix(trusted_chain_start) {
+            let mut cur = trusted_chain_start.to_path_buf();
+            for comp in rel.components() {
+                cur = cur.join(comp);
+                verify_trusted_root_dir(&cur, trusted_owner_uid)?;
+            }
+        }
+    } else {
+        verify_trusted_root_dir(out_parent, trusted_owner_uid)?;
+    }
+
+    let out_dir = out_parent.join(format!("out-{}", default_random_hex(8)));
+    std::fs::DirBuilder::new()
+        .mode(0o711)
+        .create(&out_dir)
+        .map_err(|_| REASON_SPAWN_FAILED.to_string())?;
+    let cleanup = TempDirCleanup(out_dir.clone());
+
+    let out_dir_fd = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(&out_dir)
+        .map_err(|_| REASON_SPAWN_FAILED.to_string())?;
+    if unsafe { libc::fchmod(out_dir_fd.as_raw_fd(), 0o711) } != 0 {
+        return Err(REASON_SPAWN_FAILED.to_string());
+    }
+    drop(out_dir_fd);
+
+    let open_regular = |path: &Path, read_back: bool| -> Result<std::fs::File, String> {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.read(read_back)
+            .write(true)
+            .create_new(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .mode(0o600);
+        let file = opts.open(path).map_err(|_| REASON_SPAWN_FAILED.to_string())?;
+        let meta = file.metadata().map_err(|_| REASON_SPAWN_FAILED.to_string())?;
+        if !meta.is_file() {
+            return Err(REASON_SPAWN_FAILED.to_string());
+        }
+        if unsafe { libc::fchmod(file.as_raw_fd(), 0o600) } != 0 {
+            return Err(REASON_SPAWN_FAILED.to_string());
+        }
+        if euid == 0 {
+            if unsafe {
+                libc::fchown(
+                    file.as_raw_fd(),
+                    target_uid as libc::uid_t,
+                    target_gid as libc::gid_t,
+                )
+            } != 0
+            {
+                return Err(REASON_SPAWN_FAILED.to_string());
+            }
+        }
+        Ok(file)
+    };
+
+    let stdout_path = out_dir.join("stdout");
+    let stderr_path = out_dir.join("stderr");
+    let stdout_file = open_regular(&stdout_path, true)?;
+    let _stderr_file = open_regular(&stderr_path, false)?;
+
+    Ok((
+        SecureOutputFiles {
+            out_dir,
+            stdout_path,
+            stderr_path,
+            stdout_file,
+        },
+        cleanup,
+    ))
+}
+
+#[cfg(all(unix, any(target_os = "macos", test)))]
+async fn read_bounded_stdout_from_fd(stdout_file: std::fs::File) -> Result<String, String> {
+    use std::io::SeekFrom;
+    use tokio::io::{AsyncReadExt, AsyncSeekExt};
+
+    let mut file = tokio::fs::File::from_std(stdout_file);
+    file.seek(SeekFrom::Start(0))
         .await
         .map_err(|_| REASON_BAD_ANSWER.to_string())?;
     let mut reader = file.take((MAX_STDOUT_BYTES + 1) as u64);
@@ -656,7 +781,32 @@ async fn read_bounded_stdout_file(path: &Path) -> Result<String, String> {
     String::from_utf8(buf).map_err(|_| REASON_BAD_ANSWER.to_string())
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(all(unix, any(target_os = "macos", test)))]
+async fn run_command_with_bounded_stdout_fd(
+    mut cmd: tokio::process::Command,
+    stdout_file: std::fs::File,
+    timeout_ms: u64,
+) -> Result<String, String> {
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true);
+
+    tokio::time::timeout(tokio::time::Duration::from_millis(timeout_ms), async move {
+        let output = cmd
+            .output()
+            .await
+            .map_err(|_| REASON_SPAWN_FAILED.to_string())?;
+        if !output.status.success() {
+            return Err(REASON_SPAWN_FAILED.to_string());
+        }
+        read_bounded_stdout_from_fd(stdout_file).await
+    })
+    .await
+    .map_err(|_| REASON_TIMEOUT.to_string())?
+}
+
+#[cfg(all(unix, any(target_os = "macos", test)))]
 fn build_delegate_open_command_spec(
     user: &DelegateUserSession,
     canonical_app: &Path,
@@ -713,7 +863,6 @@ async fn default_run_app(
     use crate::remote_desktop::ipc::{
         verify_macos_responsible_app_identity_with, RealMacosResponsibleAppVerifier,
     };
-    use std::os::unix::fs::{chown, PermissionsExt};
 
     let app_for_verify = app_path.clone();
     let canonical_app = tokio::task::spawn_blocking(move || {
@@ -723,61 +872,28 @@ async fn default_run_app(
     .map_err(|_| REASON_SPAWN_FAILED.to_string())?
     .map_err(|_| REASON_APP_UNAVAILABLE.to_string())?;
 
-    let out_dir = PathBuf::from(&user.temp_dir).join(format!(
-        ".imcodes-fs-delegate-{}",
-        default_random_hex(8)
-    ));
-    std::fs::create_dir_all(&out_dir).map_err(|_| REASON_SPAWN_FAILED.to_string())?;
-    let _ = std::fs::set_permissions(&out_dir, std::fs::Permissions::from_mode(0o700));
-    let stdout_path = out_dir.join("stdout");
-    let stderr_path = out_dir.join("stderr");
-    struct TempDirCleanup(PathBuf);
-    impl Drop for TempDirCleanup {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-    let _cleanup = TempDirCleanup(out_dir.clone());
-
-    std::fs::write(&stdout_path, b"").map_err(|_| REASON_SPAWN_FAILED.to_string())?;
-    std::fs::write(&stderr_path, b"").map_err(|_| REASON_SPAWN_FAILED.to_string())?;
-    let _ = std::fs::set_permissions(&stdout_path, std::fs::Permissions::from_mode(0o600));
-    let _ = std::fs::set_permissions(&stderr_path, std::fs::Permissions::from_mode(0o600));
-
     let euid = unsafe { libc::geteuid() };
-    if euid == 0 {
-        let _ = chown(&out_dir, Some(user.uid), Some(user.gid));
-        let _ = chown(&stdout_path, Some(user.uid), Some(user.gid));
-        let _ = chown(&stderr_path, Some(user.uid), Some(user.gid));
-    }
+    let (secure, _cleanup) = create_secure_output_files(
+        Path::new(MACOS_FS_DELEGATE_TRUSTED_CHAIN_START),
+        Path::new(MACOS_FS_DELEGATE_RUNTIME_ROOT),
+        euid,
+        0,
+        user.uid,
+        user.gid,
+    )?;
 
     let (program, args) = build_delegate_open_command_spec(
         &user,
         &canonical_app,
         &req_file,
-        &stdout_path,
-        &stderr_path,
+        &secure.stdout_path,
+        &secure.stderr_path,
         euid,
     );
     let mut cmd = tokio::process::Command::new(&program);
-    cmd.args(&args)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .kill_on_drop(true);
+    cmd.args(&args);
 
-    let output = tokio::time::timeout(
-        tokio::time::Duration::from_millis(RUN_TIMEOUT_MS),
-        cmd.output(),
-    )
-    .await
-    .map_err(|_| REASON_TIMEOUT.to_string())?
-    .map_err(|_| REASON_SPAWN_FAILED.to_string())?;
-
-    if !output.status.success() {
-        return Err(REASON_SPAWN_FAILED.to_string());
-    }
-    read_bounded_stdout_file(&stdout_path).await
+    run_command_with_bounded_stdout_fd(cmd, secure.stdout_file, RUN_TIMEOUT_MS).await
 }
 
 #[cfg(all(unix, any(target_os = "macos", test)))]
@@ -794,6 +910,10 @@ pub async fn list_directory_with_deps(
         || requested_path.contains('\0')
     {
         return MacosFsDelegateListResult::Refused(REASON_BAD_PATH.to_string());
+    }
+
+    if (deps.get_uid)() != deps.trusted_owner_uid {
+        return MacosFsDelegateListResult::Unavailable(REASON_REQUEST_DIR_UNTRUSTED.to_string());
     }
 
     let primary = deps
@@ -830,12 +950,11 @@ pub async fn list_directory_with_deps(
     };
 
     let now_ms = (deps.now_ms)();
-    let owner_uid = (deps.get_uid)();
     let Some(request_dir) = ensure_request_directory(
         deps.trusted_chain_start,
         deps.runtime_root,
         user.uid,
-        owner_uid,
+        deps.trusted_owner_uid,
     ) else {
         return MacosFsDelegateListResult::Unavailable(REASON_REQUEST_DIR_UNTRUSTED.to_string());
     };
@@ -856,7 +975,7 @@ pub async fn list_directory_with_deps(
 
     {
         use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
         use std::os::unix::io::AsRawFd;
         let Ok(mut f) = std::fs::OpenOptions::new()
             .write(true)
@@ -867,10 +986,21 @@ pub async fn list_directory_with_deps(
         else {
             return MacosFsDelegateListResult::Unavailable(REASON_REQUEST_DIR_UNTRUSTED.to_string());
         };
-        if f.write_all(request_body.as_bytes()).is_err() {
+        if unsafe { libc::fchmod(f.as_raw_fd(), 0o644) } != 0 {
+            return MacosFsDelegateListResult::Unavailable(REASON_REQUEST_DIR_UNTRUSTED.to_string());
+        }
+        let Ok(req_meta) = f.metadata() else {
+            return MacosFsDelegateListResult::Unavailable(REASON_REQUEST_DIR_UNTRUSTED.to_string());
+        };
+        if !req_meta.is_file()
+            || req_meta.uid() != deps.trusted_owner_uid
+            || (req_meta.mode() & 0o777) != 0o644
+        {
+            return MacosFsDelegateListResult::Unavailable(REASON_REQUEST_DIR_UNTRUSTED.to_string());
+        }
+        if f.write_all(request_body.as_bytes()).is_err() || f.flush().is_err() {
             return MacosFsDelegateListResult::Unavailable(REASON_SPAWN_FAILED.to_string());
         }
-        let _ = unsafe { libc::fchmod(f.as_raw_fd(), 0o644) };
     }
 
     let stdout = match (deps.run_app)(user, app_path, request_file.clone()).await {
@@ -955,6 +1085,7 @@ pub async fn list_directory(requested_path: &str, with_metadata: bool) -> MacosF
             read_info_plist: &read_plist,
             run_app: &run_app,
             get_uid: &get_uid,
+            trusted_owner_uid: 0,
             random_hex: &default_random_hex,
         };
         list_directory_with_deps(requested_path, with_metadata, &deps).await
@@ -1169,6 +1300,7 @@ mod tests {
             read_info_plist: &read_plist,
             run_app: &run_ok,
             get_uid: &get_uid,
+            trusted_owner_uid: uid,
             random_hex: &rand_hex,
         };
 
@@ -1247,6 +1379,7 @@ mod tests {
                 read_info_plist: &read_plist,
                 run_app: &run_err,
                 get_uid: &get_uid,
+                trusted_owner_uid: uid,
                 random_hex: &rand_hex,
             };
             assert_eq!(
@@ -1439,6 +1572,127 @@ mod tests {
         );
         assert_eq!(user_prog, "/usr/bin/open");
         assert!(user_args.iter().any(|a| a == "--aidesk-fs-request"));
+
+        // 12. Counterexample (P0 #3): non-root euid matching existing dir owner still refuses before sweeping/writing when trusted_owner_uid=0
+        let stale_keep = writable_dir.join("keep_stale.req");
+        std::fs::write(&stale_keep, "keep").unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&stale_keep)
+            .unwrap()
+            .set_modified(old_time)
+            .unwrap();
+        let non_root_uid = || 501u32;
+        let non_root_nonce = |_: usize| "nonrootreq".to_string();
+        let deps_non_root = MacosFsDelegateDeps {
+            get_uid: if uid == 0 { &non_root_uid } else { &get_uid },
+            trusted_owner_uid: 0,
+            random_hex: &non_root_nonce,
+            ..deps
+        };
+        if uid != 0 {
+            assert_eq!(
+                list_directory_with_deps("/Users/tester/Documents", false, &deps_non_root).await,
+                MacosFsDelegateListResult::Unavailable(REASON_REQUEST_DIR_UNTRUSTED.to_string())
+            );
+            assert!(stale_keep.exists(), "non-root must not sweep existing dir");
+            assert!(!writable_dir.join("nonrootreq.req").exists());
+        } else {
+            // Even when geteuid == 0, mismatched deps.get_uid() != trusted_owner_uid refuses
+            assert_eq!(
+                list_directory_with_deps("/Users/tester/Documents", false, &deps_non_root).await,
+                MacosFsDelegateListResult::Unavailable(REASON_REQUEST_DIR_UNTRUSTED.to_string())
+            );
+        }
+
+        // 13. Counterexample (P0 #2): secure output files (0711 out_dir + 0600 files + held FD + timeout cleanup)
+        {
+            use std::os::unix::fs::MetadataExt;
+            let out_parent = root.join("trusted_out_parent");
+            std::fs::create_dir_all(&out_parent).unwrap();
+            std::fs::set_permissions(&out_parent, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let (secure, cleanup) =
+                create_secure_output_files(&out_parent, &out_parent, uid, uid, 501, 20).unwrap();
+            let out_meta = std::fs::symlink_metadata(&secure.out_dir).unwrap();
+            assert_eq!(out_meta.mode() & 0o777, 0o711);
+            assert_eq!(
+                std::fs::symlink_metadata(&secure.stdout_path).unwrap().mode() & 0o777,
+                0o600
+            );
+            assert_eq!(
+                std::fs::symlink_metadata(&secure.stderr_path).unwrap().mode() & 0o777,
+                0o600
+            );
+            let mut cmd_ok = tokio::process::Command::new("/bin/sh");
+            cmd_ok
+                .arg("-c")
+                .arg("printf 'IMCODES-FS-V1\\nerror not_found\\n' > \"$1\"")
+                .arg("sh")
+                .arg(&secure.stdout_path);
+            let out_str =
+                run_command_with_bounded_stdout_fd(cmd_ok, secure.stdout_file, 2_000)
+                    .await
+                    .unwrap();
+            assert_eq!(out_str, "IMCODES-FS-V1\nerror not_found\n");
+            let out_dir_saved = secure.out_dir.clone();
+            drop(cleanup);
+            assert!(!out_dir_saved.exists());
+
+            // Oversized stdout via held FD returns bad_answer
+            let (secure_big, _cleanup_big) =
+                create_secure_output_files(&out_parent, &out_parent, uid, uid, 501, 20).unwrap();
+            {
+                use std::io::Write;
+                let mut f = std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(&secure_big.stdout_path)
+                    .unwrap();
+                f.write_all(&vec![b'a'; MAX_STDOUT_BYTES + 16]).unwrap();
+            }
+            let cmd_noop = tokio::process::Command::new("/usr/bin/true");
+            assert_eq!(
+                run_command_with_bounded_stdout_fd(cmd_noop, secure_big.stdout_file, 2_000).await,
+                Err(REASON_BAD_ANSWER.to_string())
+            );
+
+            // Timeout kills child, cleans up out_dir + .req, and releases concurrency slot
+            let out_parent_c = out_parent.clone();
+            let run_slow_real = move |_: DelegateUserSession,
+                                      _: PathBuf,
+                                      _: PathBuf|
+                  -> BoxDelegateFuture<Result<String, String>> {
+                let op = out_parent_c.clone();
+                Box::pin(async move {
+                    let (secure_t, _cleanup_t) =
+                        create_secure_output_files(&op, &op, uid, uid, 501, 20)?;
+                    let mut cmd_sleep = tokio::process::Command::new("/bin/sleep");
+                    cmd_sleep.arg("5");
+                    run_command_with_bounded_stdout_fd(cmd_sleep, secure_t.stdout_file, 80).await
+                })
+            };
+            let slow_nonce = |_: usize| "slowtimeout".to_string();
+            let deps_slow = MacosFsDelegateDeps {
+                random_hex: &slow_nonce,
+                run_app: &run_slow_real,
+                ..deps
+            };
+            assert_eq!(
+                list_directory_with_deps("/Users/tester/Documents", false, &deps_slow).await,
+                MacosFsDelegateListResult::Unavailable(REASON_TIMEOUT.to_string())
+            );
+            assert!(!rt_root.join("501").join("slowtimeout.req").exists());
+            let _g1 = tracker.try_acquire().unwrap();
+            let _g2 = tracker.try_acquire().unwrap();
+            drop((_g1, _g2));
+
+            // Symlinked out_parent rejected
+            let sym_out = root.join("sym_out_parent");
+            std::os::unix::fs::symlink(&out_parent, &sym_out).unwrap();
+            assert_eq!(
+                create_secure_output_files(&sym_out, &sym_out, uid, uid, 501, 20).err(),
+                Some(REASON_REQUEST_DIR_UNTRUSTED.to_string())
+            );
+        }
 
         let _ = std::fs::remove_dir_all(&root);
     }
