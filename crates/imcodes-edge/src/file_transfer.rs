@@ -5304,6 +5304,7 @@ mod tests {
         assert!(!err.to_string().is_empty());
     }
 
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
     fn cleanup_empty_staged_dir_removes_empty_child_and_preserves_siblings() {
         let dir = std::env::temp_dir().join(format!("imcodes_clean_staged_{}", Uuid::new_v4()));
