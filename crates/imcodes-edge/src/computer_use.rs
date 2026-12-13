@@ -6050,6 +6050,422 @@ impl Drop for OcuProcessHandle {
     }
 }
 
+#[cfg(any(target_os = "macos", test))]
+pub const INTERNAL_SPAWN_DISCLAIMED_FLAG: &str = "--internal-spawn-disclaimed";
+
+#[cfg(any(target_os = "macos", test))]
+#[allow(dead_code)]
+fn is_macos_disclaimed_ocu_target(binary: &Path) -> bool {
+    let Some(app_bundle) = binary.parent().and_then(|p| p.parent()).and_then(|p| p.parent()) else {
+        return false;
+    };
+    let app_name = app_bundle.file_name().and_then(|n| n.to_str());
+    let file_name = binary.file_name().and_then(|n| n.to_str());
+    (app_name == Some(MACOS_AIDESK_APP_NAME) && file_name == Some(MACOS_AIDESK_EXECUTABLE))
+        || (app_name == Some(MACOS_COMPUTER_USE_APP_NAME)
+            && file_name == Some(MACOS_COMPUTER_USE_EXECUTABLE))
+}
+
+#[cfg(any(target_os = "macos", test))]
+#[allow(dead_code)]
+pub fn validate_disclaimed_macos_spawn_args_with<FVerify>(
+    args: &[String],
+    verify_binary: FVerify,
+) -> Result<(PathBuf, Vec<String>), String>
+where
+    FVerify: Fn(&Path) -> Option<PathBuf>,
+{
+    let Some(raw_bin) = args.first() else {
+        return Err("missing_target_binary".to_string());
+    };
+    if raw_bin.trim().is_empty() || raw_bin.contains('\0') {
+        return Err("invalid_target_binary".to_string());
+    }
+    let bin_path = Path::new(raw_bin);
+    if !bin_path.is_absolute() {
+        return Err("relative_target_binary_rejected".to_string());
+    }
+    let verified = verify_binary(bin_path)
+        .ok_or_else(|| "unverified_target_binary".to_string())?;
+    if !verified.is_absolute() {
+        return Err("unverified_target_binary".to_string());
+    }
+    let mut forwarded = Vec::with_capacity(args.len().saturating_sub(1));
+    for arg in &args[1..] {
+        if arg.contains('\0') {
+            return Err("invalid_target_arg".to_string());
+        }
+        forwarded.push(arg.clone());
+    }
+    Ok((verified, forwarded))
+}
+
+#[cfg(unix)]
+#[allow(dead_code)]
+fn unix_mode_allows_exec(
+    mode: u32,
+    file_uid: u32,
+    file_gid: u32,
+    caller_uid: u32,
+    caller_gid: u32,
+) -> bool {
+    if caller_uid == 0 {
+        return mode & 0o111 != 0;
+    }
+    if file_uid == caller_uid {
+        mode & 0o100 != 0
+    } else if file_gid == caller_gid {
+        mode & 0o010 != 0
+    } else {
+        mode & 0o001 != 0
+    }
+}
+
+#[cfg(unix)]
+#[allow(dead_code)]
+fn is_path_executable_by_unix_user_with<FMeta>(
+    path: &Path,
+    uid: u32,
+    gid: u32,
+    mut meta_fn: FMeta,
+) -> bool
+where
+    FMeta: FnMut(&Path) -> Option<(bool, bool, u32, u32, u32)>,
+{
+    use std::path::Component;
+    if !path.is_absolute() {
+        return false;
+    }
+    let components: Vec<Component<'_>> = path.components().collect();
+    if components.len() < 2 {
+        return false;
+    }
+    let mut cur = PathBuf::new();
+    for (idx, comp) in components.iter().enumerate() {
+        cur.push(comp.as_os_str());
+        let Some((is_dir, is_file, mode, m_uid, m_gid)) = meta_fn(&cur) else {
+            return false;
+        };
+        let is_last = idx + 1 == components.len();
+        if is_last {
+            if !is_file || !unix_mode_allows_exec(mode, m_uid, m_gid, uid, gid) {
+                return false;
+            }
+        } else if !is_dir || !unix_mode_allows_exec(mode, m_uid, m_gid, uid, gid) {
+            return false;
+        }
+    }
+    true
+}
+
+#[cfg(any(target_os = "macos", test))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum MacosOcuSpawnTarget {
+    RootAqua {
+        uid: u32,
+        name: String,
+        home: String,
+        temp_dir: String,
+    },
+    NonRootCurrentUser,
+}
+
+#[cfg(any(target_os = "macos", test))]
+#[allow(dead_code)]
+fn build_macos_ocu_spawn_command_spec(
+    target: &MacosOcuSpawnTarget,
+    binary: &Path,
+    trampoline_exe: Option<&Path>,
+) -> (PathBuf, Vec<String>) {
+    let binary_str = binary.to_string_lossy().into_owned();
+    match target {
+        MacosOcuSpawnTarget::RootAqua {
+            uid,
+            name,
+            home,
+            temp_dir,
+        } => {
+            let mut args = vec![
+                "asuser".to_string(),
+                uid.to_string(),
+                "/usr/bin/sudo".to_string(),
+                "-n".to_string(),
+                "-u".to_string(),
+                name.clone(),
+                "/usr/bin/env".to_string(),
+                format!("HOME={home}"),
+                format!("TMPDIR={temp_dir}"),
+                "PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin".to_string(),
+            ];
+            if let Some(trampoline) = trampoline_exe {
+                args.push(trampoline.to_string_lossy().into_owned());
+                args.push(INTERNAL_SPAWN_DISCLAIMED_FLAG.to_string());
+            }
+            args.push(binary_str);
+            args.push("mcp".to_string());
+            (PathBuf::from("/bin/launchctl"), args)
+        }
+        MacosOcuSpawnTarget::NonRootCurrentUser => {
+            if let Some(trampoline) = trampoline_exe {
+                (
+                    trampoline.to_path_buf(),
+                    vec![
+                        INTERNAL_SPAWN_DISCLAIMED_FLAG.to_string(),
+                        binary_str,
+                        "mcp".to_string(),
+                    ],
+                )
+            } else {
+                (binary.to_path_buf(), vec!["mcp".to_string()])
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn resolve_accessible_disclaimed_trampoline(
+    binary: &Path,
+    target: &MacosOcuSpawnTarget,
+) -> Option<PathBuf> {
+    use std::os::unix::fs::MetadataExt;
+    if cfg!(test) || !is_macos_disclaimed_ocu_target(binary) {
+        return None;
+    }
+    let exe = std::env::current_exe().ok()?;
+    let canon_exe = std::fs::canonicalize(&exe).ok()?;
+    match target {
+        MacosOcuSpawnTarget::RootAqua { uid, .. } => {
+            let gid = unsafe {
+                let pwd = libc::getpwuid(*uid as libc::uid_t);
+                if pwd.is_null() {
+                    return None;
+                }
+                (*pwd).pw_gid as u32
+            };
+            is_path_executable_by_unix_user_with(&canon_exe, *uid, gid, |p| {
+                std::fs::metadata(p)
+                    .ok()
+                    .map(|m| (m.is_dir(), m.is_file(), m.mode(), m.uid(), m.gid()))
+            })
+            .then_some(canon_exe)
+        }
+        MacosOcuSpawnTarget::NonRootCurrentUser => {
+            is_executable_file(&canon_exe).then_some(canon_exe)
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+static DISCLAIMED_CHILD_PID: std::sync::atomic::AtomicI32 =
+    std::sync::atomic::AtomicI32::new(0);
+
+#[cfg(target_os = "macos")]
+extern "C" fn forward_disclaimed_signal(sig: libc::c_int) {
+    let pid = DISCLAIMED_CHILD_PID.load(std::sync::atomic::Ordering::Acquire);
+    if pid > 0 {
+        unsafe {
+            libc::kill(pid as libc::pid_t, sig);
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn spawn_disclaimed_child_and_wait(verified_binary: &Path, forwarded_args: &[String]) -> i32 {
+    use std::ffi::CString;
+    use std::sync::atomic::Ordering;
+
+    extern "C" {
+        fn _NSGetEnviron() -> *mut *mut *mut libc::c_char;
+    }
+
+    struct SpawnAttrGuard {
+        attr: libc::posix_spawnattr_t,
+        initialized: bool,
+    }
+    impl Drop for SpawnAttrGuard {
+        fn drop(&mut self) {
+            if self.initialized {
+                unsafe {
+                    libc::posix_spawnattr_destroy(&mut self.attr);
+                }
+            }
+        }
+    }
+
+    struct SigActionGuard {
+        saved: Vec<(libc::c_int, libc::sigaction)>,
+    }
+    impl Drop for SigActionGuard {
+        fn drop(&mut self) {
+            DISCLAIMED_CHILD_PID.store(0, Ordering::Release);
+            unsafe {
+                for (sig, prev) in &self.saved {
+                    libc::sigaction(*sig, prev, std::ptr::null_mut());
+                }
+            }
+        }
+    }
+
+    let Ok(c_bin) = CString::new(verified_binary.as_os_str().to_string_lossy().as_bytes()) else {
+        eprintln!("imcodes-edge: invalid binary path for disclaimed spawn");
+        return 2;
+    };
+    let mut c_args = Vec::with_capacity(1 + forwarded_args.len());
+    c_args.push(c_bin.clone());
+    for arg in forwarded_args {
+        let Ok(c_arg) = CString::new(arg.as_bytes()) else {
+            eprintln!("imcodes-edge: invalid arg for disclaimed spawn");
+            return 2;
+        };
+        c_args.push(c_arg);
+    }
+    let mut argv_ptrs: Vec<*mut libc::c_char> =
+        c_args.iter().map(|s| s.as_ptr() as *mut libc::c_char).collect();
+    argv_ptrs.push(std::ptr::null_mut());
+
+    unsafe {
+        let mut attr_guard = SpawnAttrGuard {
+            attr: std::mem::zeroed(),
+            initialized: false,
+        };
+        let init_rc = libc::posix_spawnattr_init(&mut attr_guard.attr);
+        if init_rc != 0 {
+            eprintln!("imcodes-edge: posix_spawnattr_init failed: errno={init_rc}");
+            return 1;
+        }
+        attr_guard.initialized = true;
+
+        let sym = libc::dlsym(
+            libc::RTLD_DEFAULT,
+            b"responsibility_spawnattrs_setdisclaim\0"
+                .as_ptr()
+                .cast::<libc::c_char>(),
+        );
+        if !sym.is_null() {
+            type SetDisclaimFn =
+                unsafe extern "C" fn(*mut libc::posix_spawnattr_t, libc::c_int) -> libc::c_int;
+            let setdisclaim: SetDisclaimFn = std::mem::transmute(sym);
+            let disclaim_rc = setdisclaim(&mut attr_guard.attr, 1);
+            if disclaim_rc != 0 {
+                eprintln!(
+                    "imcodes-edge: responsibility_spawnattrs_setdisclaim failed: errno={disclaim_rc}"
+                );
+            }
+        }
+
+        let mut block_set: libc::sigset_t = std::mem::zeroed();
+        let mut old_set: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut block_set);
+        for sig in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
+            libc::sigaddset(&mut block_set, sig);
+        }
+        let mask_rc = libc::pthread_sigmask(libc::SIG_BLOCK, &block_set, &mut old_set);
+        if mask_rc != 0 {
+            eprintln!("imcodes-edge: pthread_sigmask(SIG_BLOCK) failed: errno={mask_rc}");
+            return 1;
+        }
+
+        // Restore the pre-block signal mask in the child so parent masking during
+        // posix_spawn never leaves SIGTERM/SIGINT/SIGHUP blocked inside the MCP child.
+        let mut spawn_flags: libc::c_short = 0;
+        let getflags_rc = libc::posix_spawnattr_getflags(&attr_guard.attr, &mut spawn_flags);
+        if getflags_rc != 0 {
+            let _ = libc::pthread_sigmask(libc::SIG_SETMASK, &old_set, std::ptr::null_mut());
+            eprintln!("imcodes-edge: posix_spawnattr_getflags failed: errno={getflags_rc}");
+            return 1;
+        }
+        let setflags_rc = libc::posix_spawnattr_setflags(
+            &mut attr_guard.attr,
+            spawn_flags | (libc::POSIX_SPAWN_SETSIGMASK as libc::c_short),
+        );
+        if setflags_rc != 0 {
+            let _ = libc::pthread_sigmask(libc::SIG_SETMASK, &old_set, std::ptr::null_mut());
+            eprintln!(
+                "imcodes-edge: posix_spawnattr_setflags(POSIX_SPAWN_SETSIGMASK) failed: errno={setflags_rc}"
+            );
+            return 1;
+        }
+        let setsigmask_rc = libc::posix_spawnattr_setsigmask(&mut attr_guard.attr, &old_set);
+        if setsigmask_rc != 0 {
+            let _ = libc::pthread_sigmask(libc::SIG_SETMASK, &old_set, std::ptr::null_mut());
+            eprintln!("imcodes-edge: posix_spawnattr_setsigmask failed: errno={setsigmask_rc}");
+            return 1;
+        }
+
+        let envp: *const *mut libc::c_char = (*_NSGetEnviron()) as *const *mut libc::c_char;
+        let mut child_pid: libc::pid_t = 0;
+        let spawn_rc = libc::posix_spawn(
+            &mut child_pid,
+            c_bin.as_ptr(),
+            std::ptr::null(),
+            &attr_guard.attr,
+            argv_ptrs.as_ptr(),
+            envp,
+        );
+        if spawn_rc != 0 || child_pid <= 0 {
+            let _ = libc::pthread_sigmask(libc::SIG_SETMASK, &old_set, std::ptr::null_mut());
+            eprintln!("imcodes-edge: posix_spawn failed: errno={spawn_rc}");
+            return 127;
+        }
+
+        DISCLAIMED_CHILD_PID.store(child_pid as i32, Ordering::Release);
+        let mut sa: libc::sigaction = std::mem::zeroed();
+        sa.sa_sigaction = forward_disclaimed_signal as usize;
+        libc::sigemptyset(&mut sa.sa_mask);
+        sa.sa_flags = libc::SA_RESTART;
+        let mut sig_guard = SigActionGuard {
+            saved: Vec::with_capacity(3),
+        };
+        for sig in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
+            let mut prev: libc::sigaction = std::mem::zeroed();
+            if libc::sigaction(sig, &sa, &mut prev) == 0 {
+                sig_guard.saved.push((sig, prev));
+            }
+        }
+        let unmask_rc = libc::pthread_sigmask(libc::SIG_SETMASK, &old_set, std::ptr::null_mut());
+        if unmask_rc != 0 {
+            eprintln!("imcodes-edge: pthread_sigmask(SIG_SETMASK) failed: errno={unmask_rc}");
+        }
+
+        let exit_code = loop {
+            let mut status: libc::c_int = 0;
+            let waited = libc::waitpid(child_pid, &mut status, 0);
+            if waited == -1 {
+                let err = std::io::Error::last_os_error();
+                if err.raw_os_error() == Some(libc::EINTR) {
+                    continue;
+                }
+                break 1;
+            }
+            if libc::WIFEXITED(status) {
+                break libc::WEXITSTATUS(status);
+            }
+            if libc::WIFSIGNALED(status) {
+                break 128 + libc::WTERMSIG(status);
+            }
+            break 1;
+        };
+        drop(sig_guard);
+        exit_code
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub fn run_disclaimed_macos_spawn_cli(args: &[String]) -> i32 {
+    let darwin_release = current_darwin_release();
+    match validate_disclaimed_macos_spawn_args_with(args, |bin| {
+        verify_macos_candidate(bin, darwin_release.as_deref())
+    }) {
+        Ok((verified_bin, forwarded_args)) => {
+            spawn_disclaimed_child_and_wait(&verified_bin, &forwarded_args)
+        }
+        Err(err) => {
+            eprintln!("imcodes-edge: disclaimed spawn rejected: {err}");
+            2
+        }
+    }
+}
+
 struct OcuMcpClient {
     binary: PathBuf,
     owner_key: String,
@@ -6279,34 +6695,24 @@ impl OcuMcpClient {
 
             #[cfg(target_os = "macos")]
             let mut cmd = {
-                use crate::remote_desktop::ipc::{MACOS_ENV_PATH, MACOS_LAUNCHCTL_PATH, MACOS_SUDO_PATH};
-                match resolve_macos_execution_identity().await.map_err(ToString::to_string)? {
-                    MacosExecutionIdentity::RootAqua(aqua) => {
-                        let mut c = tokio::process::Command::new(MACOS_LAUNCHCTL_PATH);
-                        c.args([
-                            "asuser",
-                            &aqua.uid.to_string(),
-                            MACOS_SUDO_PATH,
-                            "-n",
-                            "-u",
-                            &aqua.name,
-                            MACOS_ENV_PATH,
-                            &format!("HOME={}", aqua.home),
-                            &format!("TMPDIR={}", aqua.temp_dir),
-                            "PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
-                            &binary.to_string_lossy(),
-                            "mcp",
-                        ]);
-                        apply_unix_pgid_and_drop(&mut c, None);
-                        c
-                    }
+                let target = match resolve_macos_execution_identity().await.map_err(ToString::to_string)? {
+                    MacosExecutionIdentity::RootAqua(aqua) => MacosOcuSpawnTarget::RootAqua {
+                        uid: aqua.uid,
+                        name: aqua.name,
+                        home: aqua.home,
+                        temp_dir: aqua.temp_dir,
+                    },
                     MacosExecutionIdentity::NonRootCurrentUser => {
-                        let mut c = tokio::process::Command::new(&binary);
-                        c.arg("mcp");
-                        apply_unix_pgid_and_drop(&mut c, None);
-                        c
+                        MacosOcuSpawnTarget::NonRootCurrentUser
                     }
-                }
+                };
+                let trampoline = resolve_accessible_disclaimed_trampoline(&binary, &target);
+                let (prog, prog_args) =
+                    build_macos_ocu_spawn_command_spec(&target, &binary, trampoline.as_deref());
+                let mut c = tokio::process::Command::new(prog);
+                c.args(prog_args);
+                apply_unix_pgid_and_drop(&mut c, None);
+                c
             };
 
             #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -9977,5 +10383,222 @@ mod tests {
                 start.elapsed()
             );
         }
+    }
+
+    #[test]
+    fn macos_disclaimed_spawn_trampoline_validation_and_command_specs() {
+        let aidesk_bin = PathBuf::from(
+            "/Library/Application Support/aidesk/aiDesk.to by IM.codes.app/Contents/MacOS/aidesk-agent",
+        );
+        let ocu_bin = PathBuf::from(
+            "/Library/Application Support/imcodes-node-computer-use/Open Computer Use.app/Contents/MacOS/OpenComputerUse",
+        );
+        let trampoline = PathBuf::from("/usr/local/bin/imcodes-node-macos");
+
+        assert!(is_macos_disclaimed_ocu_target(&aidesk_bin));
+        assert!(is_macos_disclaimed_ocu_target(&ocu_bin));
+        assert!(!is_macos_disclaimed_ocu_target(Path::new("/tmp/open-computer-use")));
+
+        // 1. Validation rejects empty, relative, null-byte, and unverified executables.
+        assert_eq!(
+            validate_disclaimed_macos_spawn_args_with(&[], |_| unreachable!()).unwrap_err(),
+            "missing_target_binary"
+        );
+        assert_eq!(
+            validate_disclaimed_macos_spawn_args_with(
+                &["aidesk-agent".to_string(), "mcp".to_string()],
+                |_| unreachable!()
+            )
+            .unwrap_err(),
+            "relative_target_binary_rejected"
+        );
+        assert_eq!(
+            validate_disclaimed_macos_spawn_args_with(
+                &["/tmp/evil".to_string(), "mcp".to_string()],
+                |_| None
+            )
+            .unwrap_err(),
+            "unverified_target_binary"
+        );
+        assert_eq!(
+            validate_disclaimed_macos_spawn_args_with(
+                &[
+                    aidesk_bin.to_string_lossy().into_owned(),
+                    "bad\0arg".to_string()
+                ],
+                |p| Some(p.to_path_buf())
+            )
+            .unwrap_err(),
+            "invalid_target_arg"
+        );
+
+        let (verified, forwarded) = validate_disclaimed_macos_spawn_args_with(
+            &[
+                aidesk_bin.to_string_lossy().into_owned(),
+                "mcp".to_string(),
+            ],
+            |p| Some(p.to_path_buf()),
+        )
+        .unwrap();
+        assert_eq!(verified, aidesk_bin);
+        assert_eq!(forwarded, vec!["mcp".to_string()]);
+
+        // 2. RootAqua wraps via launchctl asuser + sudo + env + trampoline --internal-spawn-disclaimed.
+        let root_target = MacosOcuSpawnTarget::RootAqua {
+            uid: 501,
+            name: "k".to_string(),
+            home: "/Users/k".to_string(),
+            temp_dir: "/var/folders/tmp".to_string(),
+        };
+        let (prog, args) = build_macos_ocu_spawn_command_spec(
+            &root_target,
+            &aidesk_bin,
+            Some(&trampoline),
+        );
+        assert_eq!(prog, PathBuf::from("/bin/launchctl"));
+        assert_eq!(
+            args,
+            vec![
+                "asuser",
+                "501",
+                "/usr/bin/sudo",
+                "-n",
+                "-u",
+                "k",
+                "/usr/bin/env",
+                "HOME=/Users/k",
+                "TMPDIR=/var/folders/tmp",
+                "PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
+                "/usr/local/bin/imcodes-node-macos",
+                "--internal-spawn-disclaimed",
+                "/Library/Application Support/aidesk/aiDesk.to by IM.codes.app/Contents/MacOS/aidesk-agent",
+                "mcp",
+            ]
+        );
+
+        // Fallback when current_exe() is unreachable by aqua.uid runs binary directly cleanly.
+        let (fb_prog, fb_args) =
+            build_macos_ocu_spawn_command_spec(&root_target, &aidesk_bin, None);
+        assert_eq!(fb_prog, PathBuf::from("/bin/launchctl"));
+        assert!(!fb_args.contains(&INTERNAL_SPAWN_DISCLAIMED_FLAG.to_string()));
+        assert_eq!(
+            &fb_args[fb_args.len() - 2..],
+            &[
+                "/Library/Application Support/aidesk/aiDesk.to by IM.codes.app/Contents/MacOS/aidesk-agent",
+                "mcp",
+            ]
+        );
+
+        // 3. NonRootCurrentUser uses trampoline --internal-spawn-disclaimed when available.
+        let (nr_prog, nr_args) = build_macos_ocu_spawn_command_spec(
+            &MacosOcuSpawnTarget::NonRootCurrentUser,
+            &aidesk_bin,
+            Some(&trampoline),
+        );
+        assert_eq!(nr_prog, trampoline);
+        assert_eq!(
+            nr_args,
+            vec![
+                "--internal-spawn-disclaimed",
+                "/Library/Application Support/aidesk/aiDesk.to by IM.codes.app/Contents/MacOS/aidesk-agent",
+                "mcp",
+            ]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_trampoline_accessibility_check_rejects_root_only_parent_dirs() {
+        let exe = Path::new("/var/root/bin/imcodes-edge");
+        let root_only_ok = is_path_executable_by_unix_user_with(exe, 501, 20, |p| match p.to_str() {
+            Some("/" | "/var") => Some((true, false, 0o755, 0, 0)),
+            Some("/var/root") => Some((true, false, 0o700, 0, 0)),
+            Some("/var/root/bin") => Some((true, false, 0o755, 0, 0)),
+            Some("/var/root/bin/imcodes-edge") => Some((false, true, 0o755, 0, 0)),
+            _ => None,
+        });
+        assert!(!root_only_ok, "0700 root parent dir must fail accessibility for uid 501");
+
+        let public_ok = is_path_executable_by_unix_user_with(
+            Path::new("/usr/local/bin/imcodes-edge"),
+            501,
+            20,
+            |p| match p.to_str() {
+                Some("/" | "/usr" | "/usr/local" | "/usr/local/bin") => {
+                    Some((true, false, 0o755, 0, 0))
+                }
+                Some("/usr/local/bin/imcodes-edge") => Some((false, true, 0o755, 0, 0)),
+                _ => None,
+            },
+        );
+        assert!(public_ok);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_disclaimed_spawn_forwards_signals_and_preserves_exit_status() {
+        let test_dir = std::env::temp_dir().join(format!("imcodes_disclaim_sig_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&test_dir).unwrap();
+
+        // 1. Normal non-zero exit code propagation via waitpid.
+        let exit_code = spawn_disclaimed_child_and_wait(
+            Path::new("/bin/sh"),
+            &["-c".to_string(), "exit 42".to_string()],
+        );
+        assert_eq!(exit_code, 42);
+
+        // 2. Forwarded SIGTERM, SIGINT, SIGHUP must not be masked in the spawned child
+        //    and must terminate the child with 128 + signal.
+        for sig in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
+            let ready_path = test_dir.join(format!("ready_{sig}"));
+            let _ = std::fs::remove_file(&ready_path);
+            let ready_path_arg = ready_path.to_string_lossy().into_owned();
+            let ready_path_poll = ready_path.clone();
+
+            let sender = std::thread::spawn(move || {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                loop {
+                    let ready = std::fs::read_to_string(&ready_path_poll)
+                        .map(|s| s == "ready")
+                        .unwrap_or(false);
+                    let handler_installed = unsafe {
+                        let mut cur: libc::sigaction = std::mem::zeroed();
+                        libc::sigaction(sig, std::ptr::null(), &mut cur) == 0
+                            && cur.sa_sigaction == forward_disclaimed_signal as usize
+                    };
+                    if ready && handler_installed {
+                        unsafe {
+                            libc::kill(libc::getpid(), sig);
+                        }
+                        return true;
+                    }
+                    if std::time::Instant::now() >= deadline {
+                        return false;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+            });
+
+            let status = spawn_disclaimed_child_and_wait(
+                Path::new("/bin/sh"),
+                &[
+                    "-c".to_string(),
+                    "printf ready > \"$1\"; exec /bin/sleep 30".to_string(),
+                    "sh".to_string(),
+                    ready_path_arg,
+                ],
+            );
+            assert!(
+                sender.join().unwrap(),
+                "timed out waiting for child ready + signal handler for signal {sig}"
+            );
+            assert_eq!(
+                status,
+                128 + sig,
+                "expected 128 + {sig} when forwarding unmasked signal {sig}, got {status}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&test_dir);
     }
 }

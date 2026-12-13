@@ -1622,9 +1622,21 @@ where
     Ok(Some((instance_lock, cred, enrolled_anonymously)))
 }
 
-#[tokio::main]
-async fn main() {
+fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    #[cfg(target_os = "macos")]
+    if args.first().map(|s| s.as_str()) == Some(computer_use::INTERNAL_SPAWN_DISCLAIMED_FLAG) {
+        let code = computer_use::run_disclaimed_macos_spawn_cli(&args[1..]);
+        std::process::exit(code);
+    }
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("failed to build tokio runtime");
+    rt.block_on(async_main(args));
+}
+
+async fn async_main(args: Vec<String>) {
     if args.iter().any(|a| a == "--version" || a == "-V") {
         println!("{DAEMON_VERSION}");
         return;
