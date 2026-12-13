@@ -7,6 +7,7 @@ import { ASK_ANSWER_ACK_ERRORS } from '@shared/ask-answer.js';
 
 export interface PendingAskAnswer {
   commandId: string;
+  serverId?: string;
   sessionName: string;
   toolUseId: string;
   answer: string;
@@ -70,6 +71,7 @@ export class AskAnswerTracker {
   constructor(
     private readonly waitMs: number,
     private readonly onFailure: (failure: AskAnswerFailure) => void,
+    private readonly onConfirmed?: (answer: PendingAskAnswer) => void,
   ) {}
 
   track(answer: PendingAskAnswer): void {
@@ -82,8 +84,13 @@ export class AskAnswerTracker {
   handle(msg: unknown): boolean {
     const signal = readAskAnswerSignal(msg);
     if (!signal || !this.pending.has(signal.commandId)) return false;
-    if (signal.kind === 'confirmed') this.drop(signal.commandId);
-    else this.fail(signal.commandId, signal.reason);
+    if (signal.kind === 'confirmed') {
+      const confirmed = this.pending.get(signal.commandId)?.answer;
+      this.drop(signal.commandId);
+      if (confirmed) this.onConfirmed?.(confirmed);
+    } else {
+      this.fail(signal.commandId, signal.reason);
+    }
     return true;
   }
 

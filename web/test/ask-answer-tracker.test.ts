@@ -83,4 +83,40 @@ describe('AskAnswerTracker', () => {
     vi.advanceTimersByTime(5000);
     expect(onFailure).toHaveBeenCalledTimes(1);
   });
+
+  it('invokes onConfirmed only on accepted ack or echo, never on error ack, command.failed, or timeout', () => {
+    const onFailure = vi.fn();
+    const onConfirmed = vi.fn();
+    const tracker = new AskAnswerTracker(1000, onFailure, onConfirmed);
+
+    // 1. Accepted ack triggers onConfirmed with original answer identity
+    tracker.track({ ...pending, serverId: 'srv-1', commandId: 'ans-ack-ok', toolUseId: 'tu-ack-ok' });
+    tracker.handle({ type: MSG_COMMAND_ACK, commandId: 'ans-ack-ok', status: 'accepted' });
+    expect(onConfirmed).toHaveBeenCalledTimes(1);
+    expect(onConfirmed).toHaveBeenLastCalledWith(expect.objectContaining({
+      serverId: 'srv-1',
+      sessionName: 'deck_brain',
+      toolUseId: 'tu-ack-ok',
+      commandId: 'ans-ack-ok',
+    }));
+
+    // 2. Timeline echo triggers onConfirmed
+    tracker.track({ ...pending, serverId: 'srv-1', commandId: 'ans-echo-ok', toolUseId: 'tu-echo-ok' });
+    tracker.handle({ type: 'timeline.event', event: { type: 'user.message', payload: { askAnswerCommandId: 'ans-echo-ok' } } });
+    expect(onConfirmed).toHaveBeenCalledTimes(2);
+    expect(onConfirmed).toHaveBeenLastCalledWith(expect.objectContaining({ toolUseId: 'tu-echo-ok' }));
+
+    // 3. Rejected ack, command.failed, and timeout must NEVER trigger onConfirmed
+    tracker.track({ ...pending, serverId: 'srv-1', commandId: 'ans-err', toolUseId: 'tu-err' });
+    tracker.handle({ type: MSG_COMMAND_ACK, commandId: 'ans-err', status: 'error', reason: 'not_found' });
+
+    tracker.track({ ...pending, serverId: 'srv-1', commandId: 'ans-fail', toolUseId: 'tu-fail' });
+    tracker.handle({ type: MSG_COMMAND_FAILED, commandId: 'ans-fail', session: 'deck_alpha_brain', reason: 'ack_timeout', retryable: true });
+
+    tracker.track({ ...pending, serverId: 'srv-1', commandId: 'ans-timeout', toolUseId: 'tu-timeout' });
+    vi.advanceTimersByTime(1000);
+
+    expect(onConfirmed).toHaveBeenCalledTimes(2);
+    expect(onFailure).toHaveBeenCalledTimes(3);
+  });
 });

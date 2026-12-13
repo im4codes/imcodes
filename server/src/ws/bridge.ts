@@ -528,6 +528,8 @@ import {
   ASK_QUESTION_PUSH_RECOMMENDED_ANSWER_MAX_BYTES,
   ASK_QUESTION_PUSH_RECOMMENDED_LABEL_MAX_CHARS,
   ASK_QUESTION_PUSH_TOOL_USE_ID_MAX_CHARS,
+  PUSH_DATA_ASK_TS_FIELD,
+  PUSH_DATA_NON_BLOCKING_FIELD,
   PUSH_TIMELINE_EVENT_MAX_AGE_MS,
   TIMELINE_SUPPRESS_PUSH_FIELD,
   PUSH_NOTIFICATION_TYPE_TASK_COMPLETE,
@@ -544,6 +546,7 @@ import {
   buildDefaultAskQuestionAnswer,
   normalizeAskQuestionsPayload,
 } from '../../../shared/ask-question-normalize.js';
+import { isCodexAsyncQuestionId } from '../../../shared/codex-user-input.js';
 import {
   TASK_PAIR_TIMELINE_EVENT,
   SUBSESSION_NAME_PREFIX,
@@ -21650,6 +21653,15 @@ export class WsBridge {
         if (hasValidToolUseId) {
           extraPushData.interactive = '1';
           extraPushData.toolUseId = rawToolUseId;
+        }
+        const askTs = typeof msg.eventTs === 'number' && Number.isFinite(msg.eventTs)
+          ? msg.eventTs
+          : (typeof msg.ts === 'number' && Number.isFinite(msg.ts) ? msg.ts : undefined);
+        if (askTs !== undefined) {
+          extraPushData[PUSH_DATA_ASK_TS_FIELD] = String(askTs);
+        }
+        if (msg.nonBlocking === true || isCodexAsyncQuestionId(rawToolUseId)) {
+          extraPushData[PUSH_DATA_NON_BLOCKING_FIELD] = '1';
         }
         if (defaultRec) {
           const recLabel = defaultRec.summaryLabel.slice(0, ASK_QUESTION_PUSH_RECOMMENDED_LABEL_MAX_CHARS);

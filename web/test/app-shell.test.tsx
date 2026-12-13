@@ -8251,7 +8251,9 @@ describe('App shell', () => {
         expect(pushMod.clearDeliveredAskQuestionNotifications).toHaveBeenCalledWith({
           serverId: 'srv-1',
           session: 'deck_alpha_brain',
-          toolUseId: 'toolu_block_plain',
+          toolUseIds: new Set(['toolu_block_plain']),
+          replyTs: t0 + 100,
+          excludeToolUseIds: new Set(['codex-async-question:keep']),
         });
         await waitFor(() => {
           expect(updateLiveActivitySpy).toHaveBeenCalledWith(expect.objectContaining({
@@ -8375,7 +8377,7 @@ describe('App shell', () => {
       });
       expect(pushMod.clearDeliveredAskQuestionNotifications).not.toHaveBeenCalled();
 
-      // Plain human reply in chat clears delivered notifications for the session
+      // Plain human reply in chat clears delivered notifications for known older blocking ask(s) & replyTs
       await act(async () => {
         ws.emit({
           type: 'timeline.event',
@@ -8392,11 +8394,31 @@ describe('App shell', () => {
         expect(pushMod.clearDeliveredAskQuestionNotifications).toHaveBeenCalledWith({
           serverId: 'srv-1',
           session: 'deck_alpha_brain',
+          toolUseIds: new Set(['toolu_chat_visible']),
+          replyTs: t0 + 100,
         });
       });
 
       vi.mocked(pushMod.clearDeliveredAskQuestionNotifications).mockClear();
-      // tool.result for the seen ask.question also clears exact toolUseId notification
+      // tool.result for a pending chat-visible question (e.g. nonBlocking async question untouched by user.message)
+      // clears exact toolUseId notification immediately
+      await act(async () => {
+        ws.emit({
+          type: 'timeline.event',
+          event: {
+            id: 'evt-chat-ask-tr',
+            ts: t0 + 150,
+            sessionId: 'deck_alpha_brain',
+            type: 'ask.question',
+            payload: {
+              toolUseId: 'codex-async-question:chat-tr',
+              nonBlocking: true,
+              waitMs: 60_000,
+              questions: [{ question: 'Chat async tool result?', options: [{ label: 'Ok' }] }],
+            },
+          },
+        });
+      });
       await act(async () => {
         ws.emit({
           type: 'timeline.event',
@@ -8405,7 +8427,7 @@ describe('App shell', () => {
             ts: t0 + 200,
             sessionId: 'deck_alpha_brain',
             type: 'tool.result',
-            payload: { toolCallId: 'toolu_chat_visible', output: 'Yes' },
+            payload: { toolCallId: 'codex-async-question:chat-tr', output: 'Ok' },
           },
         });
       });
@@ -8413,9 +8435,343 @@ describe('App shell', () => {
         expect(pushMod.clearDeliveredAskQuestionNotifications).toHaveBeenCalledWith({
           serverId: 'srv-1',
           session: 'deck_alpha_brain',
-          toolUseId: 'toolu_chat_visible',
+          toolUseId: 'codex-async-question:chat-tr',
         });
       });
+    }, 20_000);
+
+    it('preserves newer blocking and async ask.question prompts & notifications when an older plain human user.message arrives', async () => {
+      localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+      localStorage.setItem('rcc_server', 'srv-1');
+      localStorage.setItem('rcc_session', 'deck_alpha_brain');
+      localStorage.setItem('rcc_viewModes', JSON.stringify({ deck_alpha_brain: 'terminal' }));
+      const { App } = await importApp();
+      const pushMod = await import('../src/push-notifications.js');
+      vi.mocked(pushMod.clearDeliveredAskQuestionNotifications).mockClear();
+      const view = render(<App />);
+      try {
+        expect(await screen.findByText('session-tabs')).toBeTruthy();
+        const ws = await getActiveWsClient();
+        const t0 = Date.now();
+
+        // Part A: older blocking ask (t0) + newer non-blocking async ask (t0 + 200) on the same session
+        await act(async () => {
+          ws.emit({
+            type: 'timeline.event',
+            event: {
+              id: 'evt-older-ask',
+              ts: t0,
+              sessionId: 'deck_alpha_brain',
+              type: 'ask.question',
+              payload: { toolUseId: 'toolu_older', waitMs: 60_000, questions: [{ question: 'Older ask?', options: [{ label: 'Yes' }] }] },
+            },
+          });
+          ws.emit({
+            type: 'timeline.event',
+            event: {
+              id: 'evt-newer-async',
+              ts: t0 + 200,
+              sessionId: 'deck_alpha_brain',
+              type: 'ask.question',
+              payload: { toolUseId: 'codex-async-question:newer', nonBlocking: true, waitMs: 60_000, questions: [{ question: 'Newer async?', options: [{ label: 'Yes' }] }] },
+            },
+          });
+        });
+        expect(screen.getByText('Older ask?')).toBeTruthy();
+        expect(screen.getByText('Newer async?')).toBeTruthy();
+
+        // Plain human reply at t0 + 100 closes toolu_older, passes replyTs for older-than-reply pruning,
+        // and excludes the newer async prompt
+        await act(async () => {
+          ws.emit({
+            type: 'timeline.event',
+            event: {
+              id: 'evt-mid-reply',
+              ts: t0 + 100,
+              sessionId: 'deck_alpha_brain',
+              type: 'user.message',
+              payload: { text: 'Answer older' },
+            },
+          });
+        });
+        await waitFor(() => expect(screen.queryByText('Older ask?')).toBeNull());
+        expect(screen.getByText('Newer async?')).toBeTruthy();
+        expect(pushMod.clearDeliveredAskQuestionNotifications).toHaveBeenCalledWith({
+          serverId: 'srv-1',
+          session: 'deck_alpha_brain',
+          toolUseIds: new Set(['toolu_older']),
+          replyTs: t0 + 100,
+          excludeToolUseIds: new Set(['codex-async-question:newer']),
+        });
+
+        // Part B: newer blocking ask (t0 + 200) followed by an older user.message (t0 + 100)
+        // must preserve Newer blocking? and NOT prune notifications
+        vi.mocked(pushMod.clearDeliveredAskQuestionNotifications).mockClear();
+        await act(async () => {
+          ws.emit({
+            type: 'timeline.event',
+            event: {
+              id: 'evt-newer-block',
+              ts: t0 + 200,
+              sessionId: 'deck_alpha_brain',
+              type: 'ask.question',
+              payload: { toolUseId: 'toolu_newer', waitMs: 60_000, questions: [{ question: 'Newer blocking?', options: [{ label: 'Yes' }] }] },
+            },
+          });
+        });
+        expect(screen.getByText('Newer blocking?')).toBeTruthy();
+
+        await act(async () => {
+          ws.emit({
+            type: 'timeline.event',
+            event: {
+              id: 'evt-reordered-reply',
+              ts: t0 + 100,
+              sessionId: 'deck_alpha_brain',
+              type: 'user.message',
+              payload: { text: 'Earlier message reordered' },
+            },
+          });
+        });
+        expect(screen.getByText('Newer blocking?')).toBeTruthy();
+        expect(pushMod.clearDeliveredAskQuestionNotifications).not.toHaveBeenCalled();
+      } finally {
+        view.unmount();
+      }
+    }, 20_000);
+
+    it('dismisses history-recovered ask.questions even when reply ts < client recovery time (both terminal and chat views) and persists answered state', async () => {
+      localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+      localStorage.setItem('rcc_server', 'srv-1');
+      localStorage.setItem('rcc_session', 'deck_alpha_brain');
+      localStorage.setItem('rcc_viewModes', JSON.stringify({ deck_alpha_brain: 'terminal' }));
+      const prevNative = nativeState.value;
+      nativeState.value = true;
+      getServerUrlMock.mockResolvedValue('http://localhost');
+      getAuthKeyMock.mockResolvedValue('secret-api-key');
+      const updateLiveActivitySpy = vi.fn(async () => ({ ok: true }));
+      const origCapacitor = (globalThis as Record<string, unknown>).Capacitor as Record<string, unknown> | undefined;
+      (globalThis as Record<string, unknown>).Capacitor = {
+        ...(origCapacitor ?? {}),
+        isNativePlatform: () => true,
+        getPlatform: () => 'ios',
+        Plugins: {
+          ...((origCapacitor?.Plugins as Record<string, unknown> | undefined) ?? {}),
+          ImcodesPro: {
+            updateLiveActivity: updateLiveActivitySpy,
+          },
+        },
+      };
+
+      let view: ReturnType<typeof render> | null = null;
+      try {
+        const { App } = await importApp();
+        const pushMod = await import('../src/push-notifications.js');
+        vi.mocked(pushMod.clearDeliveredAskQuestionNotifications).mockClear();
+        view = render(<App />);
+        expect(await screen.findByText('session-tabs')).toBeTruthy();
+        const ws = await getActiveWsClient();
+
+        const clientNow = Date.now();
+        const askTs = clientNow - 5_000;
+        const replyTs = clientNow - 2_000; // askTs < replyTs < clientRecoveryTime
+
+        mockReconcileHistoryEvents = [
+          {
+            eventId: 'evt-hist-skew',
+            ts: askTs,
+            type: 'ask.question',
+            sessionId: 'deck_alpha_brain',
+            payload: { toolUseId: 'toolu_hist_skew', waitMs: 60_000, questions: [{ question: 'History clock skew?', options: [{ label: 'Yes' }] }] },
+          },
+        ];
+
+        await act(async () => {
+          fireEvent.click(screen.getByText('pane-reconcile-events-deck_alpha_brain'));
+        });
+        expect(await screen.findByText('History clock skew?')).toBeTruthy();
+        updateLiveActivitySpy.mockClear();
+
+        // Boundary: pre-ask or equal-ts user.message (<= askTs) must NOT dismiss
+        await act(async () => {
+          ws.emit({
+            type: 'timeline.event',
+            event: {
+              id: 'evt-hist-eq',
+              ts: askTs,
+              sessionId: 'deck_alpha_brain',
+              type: 'user.message',
+              payload: { text: 'Not newer than ask' },
+            },
+          });
+        });
+        expect(screen.getByText('History clock skew?')).toBeTruthy();
+        expect(pushMod.clearDeliveredAskQuestionNotifications).not.toHaveBeenCalled();
+
+        // Plain human reply whose daemon ts is between askTs and clientNow must close immediately & persist 'answered'
+        await act(async () => {
+          ws.emit({
+            type: 'timeline.event',
+            event: {
+              id: 'evt-hist-reply',
+              ts: replyTs,
+              sessionId: 'deck_alpha_brain',
+              type: 'user.message',
+              payload: { text: 'Answered in chat' },
+            },
+          });
+        });
+        await waitFor(() => expect(screen.queryByText('History clock skew?')).toBeNull());
+        expect(pushMod.clearDeliveredAskQuestionNotifications).toHaveBeenCalledWith({
+          serverId: 'srv-1',
+          session: 'deck_alpha_brain',
+          toolUseIds: new Set(['toolu_hist_skew']),
+          replyTs,
+        });
+        await waitFor(() => {
+          expect(updateLiveActivitySpy).toHaveBeenCalledWith(expect.objectContaining({ waitingCount: 0 }));
+        });
+
+        // Subsequent stale history reconcile without the user.message must NOT resurrect it
+        await act(async () => {
+          fireEvent.click(screen.getByText('pane-reconcile-events-deck_alpha_brain'));
+        });
+        expect(screen.queryByText('History clock skew?')).toBeNull();
+
+        // Chat-visible history recovery (where modal was never popped): replyTs < clientRecoveryTime
+        // still prunes notifications AND records 'answered' so switching to terminal view keeps it closed
+        vi.mocked(pushMod.clearDeliveredAskQuestionNotifications).mockClear();
+        view.unmount();
+        localStorage.setItem('rcc_viewModes', JSON.stringify({ deck_alpha_brain: 'chat' }));
+        view = render(<App />);
+        expect(await screen.findByText('session-tabs')).toBeTruthy();
+        const wsChat = await getActiveWsClient();
+
+        const chatAskTs = Date.now() - 5_000;
+        const chatReplyTs = Date.now() - 2_000;
+        mockReconcileHistoryEvents = [
+          {
+            eventId: 'evt-chat-hist-skew',
+            ts: chatAskTs,
+            type: 'ask.question',
+            sessionId: 'deck_alpha_brain',
+            payload: { toolUseId: 'toolu_chat_hist_skew', waitMs: 60_000, questions: [{ question: 'Chat hist skew?', options: [{ label: 'Yes' }] }] },
+          },
+        ];
+        await act(async () => {
+          fireEvent.click(screen.getByText('pane-reconcile-events-deck_alpha_brain'));
+        });
+        expect(screen.queryByText('ask-question-dialog')).toBeNull();
+
+        await act(async () => {
+          wsChat.emit({
+            type: 'timeline.event',
+            event: {
+              id: 'evt-chat-hist-reply',
+              ts: chatReplyTs,
+              sessionId: 'deck_alpha_brain',
+              type: 'user.message',
+              payload: { text: 'Chat reply' },
+            },
+          });
+        });
+        await waitFor(() => {
+          expect(pushMod.clearDeliveredAskQuestionNotifications).toHaveBeenCalledWith({
+            serverId: 'srv-1',
+            session: 'deck_alpha_brain',
+            toolUseIds: new Set(['toolu_chat_hist_skew']),
+            replyTs: chatReplyTs,
+          });
+        });
+
+        // Switch to terminal view & reconcile same stale history -> stays closed because 'answered' was persisted
+        view.unmount();
+        localStorage.setItem('rcc_viewModes', JSON.stringify({ deck_alpha_brain: 'terminal' }));
+        view = render(<App />);
+        expect(await screen.findByText('session-tabs')).toBeTruthy();
+        await act(async () => {
+          fireEvent.click(screen.getByText('pane-reconcile-events-deck_alpha_brain'));
+        });
+        expect(screen.queryByText('Chat hist skew?')).toBeNull();
+      } finally {
+        mockReconcileHistoryEvents = [];
+        view?.unmount();
+        nativeState.value = prevNative;
+        if (origCapacitor === undefined) {
+          delete (globalThis as Record<string, unknown>).Capacitor;
+        } else {
+          (globalThis as Record<string, unknown>).Capacitor = origCapacitor;
+        }
+      }
+    }, 20_000);
+
+    it('defers delivered notification removal on card submit until daemon confirmation (never on error ACK or command.failed)', async () => {
+      const { App } = await importApp();
+      const pushMod = await import('../src/push-notifications.js');
+      vi.mocked(pushMod.clearDeliveredAskQuestionNotifications).mockClear();
+
+      localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+      localStorage.setItem('rcc_server', 'srv-1');
+      localStorage.setItem('rcc_session', 'deck_alpha_brain');
+      localStorage.setItem('rcc_viewModes', JSON.stringify({ deck_alpha_brain: 'terminal' }));
+
+      const view = render(<App />);
+      try {
+        expect(await screen.findByText('session-tabs')).toBeTruthy();
+        const ws = await getActiveWsClient();
+
+        // 1. Error ACK after optimistic submit must NOT clear delivered notification
+        await act(async () => {
+          ws.emit(askEvent('toolu_card_ack_err'));
+        });
+        expect(await screen.findByText('ask-question-dialog')).toBeTruthy();
+        ws.askAnswer.mockReturnValue({ ok: true, commandId: 'ans-card-err' });
+        fireEvent.click(screen.getByText('ask-submit'));
+        await waitFor(() => expect(screen.queryByText('ask-question-dialog')).toBeNull());
+        expect(pushMod.clearDeliveredAskQuestionNotifications).not.toHaveBeenCalled();
+
+        await act(async () => {
+          ws.emit({ type: 'command.ack', commandId: 'ans-card-err', status: 'error', error: 'ask_answer_not_found', session: 'deck_alpha_brain' });
+        });
+        expect(await screen.findByTestId('ask-answer-failed')).toBeTruthy();
+        expect(pushMod.clearDeliveredAskQuestionNotifications).not.toHaveBeenCalled();
+
+        // 2. command.failed after optimistic submit must NOT clear delivered notification
+        await act(async () => {
+          ws.emit(askEvent('toolu_card_cmd_fail'));
+        });
+        expect(await screen.findByText('ask-question-dialog')).toBeTruthy();
+        ws.askAnswer.mockReturnValue({ ok: true, commandId: 'ans-card-fail' });
+        fireEvent.click(screen.getByText('ask-submit'));
+        await waitFor(() => expect(screen.queryByText('ask-question-dialog')).toBeNull());
+        await act(async () => {
+          ws.emit({ type: 'command.failed', commandId: 'ans-card-fail', session: 'deck_alpha_brain', reason: 'ack_timeout', retryable: true });
+        });
+        expect(pushMod.clearDeliveredAskQuestionNotifications).not.toHaveBeenCalled();
+
+        // 3. Accepted ACK DOES clear delivered notification for that exact question
+        await act(async () => {
+          ws.emit(askEvent('toolu_card_ack_ok'));
+        });
+        expect(await screen.findByText('ask-question-dialog')).toBeTruthy();
+        ws.askAnswer.mockReturnValue({ ok: true, commandId: 'ans-card-ok' });
+        fireEvent.click(screen.getByText('ask-submit'));
+        await waitFor(() => expect(screen.queryByText('ask-question-dialog')).toBeNull());
+        expect(pushMod.clearDeliveredAskQuestionNotifications).not.toHaveBeenCalled();
+
+        await act(async () => {
+          ws.emit({ type: 'command.ack', commandId: 'ans-card-ok', status: 'accepted', session: 'deck_alpha_brain', delivery: 'in_place' });
+        });
+        await waitFor(() => {
+          expect(pushMod.clearDeliveredAskQuestionNotifications).toHaveBeenCalledWith({
+            serverId: 'srv-1',
+            session: 'deck_alpha_brain',
+            toolUseId: 'toolu_card_ack_ok',
+          });
+        });
+      } finally {
+        view.unmount();
+      }
     }, 20_000);
 
     it('suppresses AskQuestionDialog on desktop for transport main sessions without rcc_viewModes and routes inline answers', async () => {

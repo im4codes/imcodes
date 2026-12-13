@@ -1898,43 +1898,72 @@ describe('clearDeliveredAskQuestionNotifications', () => {
     };
   });
 
-  it('removes only matching ask.question notifications for serverId, session, and optional toolUseId', async () => {
-    const matchTarget = { id: 'n-match', data: { type: 'ask.question', serverId: 'srv-1', session: 'deck_a', toolUseId: 'tu-1' } };
-    const otherTool = { id: 'n-other-tool', data: { type: 'ask.question', serverId: 'srv-1', session: 'deck_a', toolUseId: 'tu-2' } };
-    const otherSession = { id: 'n-other-sess', data: { type: 'ask.question', serverId: 'srv-1', session: 'deck_b', toolUseId: 'tu-1' } };
-    const otherServer = { id: 'n-other-srv', data: { type: 'ask.question', serverId: 'srv-2', session: 'deck_a', toolUseId: 'tu-1' } };
-    const taskComplete = { id: 'n-complete', data: { type: 'session.idle', serverId: 'srv-1', session: 'deck_a', toolUseId: 'tu-1' } };
-    const asyncCodex = { id: 'n-async', data: { type: 'ask.question', serverId: 'srv-1', session: 'deck_a', toolUseId: 'codex-async-question:1' } };
+  it('removes only matching ask.question notifications by toolUseId, known older toolUseIds, or strict askTs < replyTs', async () => {
+    const oldAsk = { id: 'n-old', data: { type: 'ask.question', serverId: 'srv-1', session: 'deck_a', toolUseId: 'tu-old', askTs: '1000' } };
+    const newAsk = { id: 'n-new', data: { type: 'ask.question', serverId: 'srv-1', session: 'deck_a', toolUseId: 'tu-new', askTs: '2000' } };
+    const equalTsAsk = { id: 'n-eq', data: { type: 'ask.question', serverId: 'srv-1', session: 'deck_a', toolUseId: 'tu-eq', askTs: '1500' } };
+    const legacyNoTs = { id: 'n-legacy', data: { type: 'ask.question', serverId: 'srv-1', session: 'deck_a', toolUseId: 'tu-legacy' } };
+    const nonBlockingTagged = { id: 'n-nonblock', data: { type: 'ask.question', serverId: 'srv-1', session: 'deck_a', toolUseId: 'tu-nb', askTs: '1000', nonBlocking: '1' } };
+    const otherSession = { id: 'n-other-sess', data: { type: 'ask.question', serverId: 'srv-1', session: 'deck_b', toolUseId: 'tu-old', askTs: '1000' } };
+    const otherServer = { id: 'n-other-srv', data: { type: 'ask.question', serverId: 'srv-2', session: 'deck_a', toolUseId: 'tu-old', askTs: '1000' } };
+    const taskComplete = { id: 'n-complete', data: { type: 'session.idle', serverId: 'srv-1', session: 'deck_a', toolUseId: 'tu-old', askTs: '1000' } };
+    const asyncCodex = { id: 'n-async', data: { type: 'ask.question', serverId: 'srv-1', session: 'deck_a', toolUseId: 'codex-async-question:1', askTs: '1000' } };
 
     pushGetDeliveredNotificationsMock.mockResolvedValue({
-      notifications: [matchTarget, otherTool, otherSession, otherServer, taskComplete, asyncCodex],
+      notifications: [oldAsk, newAsk, equalTsAsk, legacyNoTs, nonBlockingTagged, otherSession, otherServer, taskComplete, asyncCodex],
     });
 
     const { clearDeliveredAskQuestionNotifications } = await import('../src/push-notifications.js');
     const removedCount = await clearDeliveredAskQuestionNotifications({
       serverId: 'srv-1',
       session: 'deck_a',
-      toolUseId: 'tu-1',
+      toolUseId: 'tu-old',
     });
 
     expect(removedCount).toBe(1);
     expect(pushRemoveDeliveredNotificationsMock).toHaveBeenCalledTimes(1);
     expect(pushRemoveDeliveredNotificationsMock).toHaveBeenCalledWith({
-      notifications: [matchTarget],
+      notifications: [oldAsk],
     });
 
-    // Without toolUseId (plain chat reply): removes blocking ask.question notifications on (srv-1, deck_a),
-    // while preserving async non-blocking notifications, other sessions/servers, and non-ask notifications.
+    // Unattributed plain chat reply at replyTs=1500 when both oldAsk (1000) and newAsk (2000) exist in UNUserNotificationCenter:
+    // removes ONLY oldAsk (strict askTs < replyTs), preserving newAsk, equalTsAsk (askTs >= replyTs),
+    // legacyNoTs (unverified timing/identity), nonBlockingTagged, asyncCodex, other sessions/servers, and non-ask notifications.
     pushRemoveDeliveredNotificationsMock.mockClear();
     const removedUnattributed = await clearDeliveredAskQuestionNotifications({
       serverId: 'srv-1',
       session: 'deck_a',
-      excludeToolUseIds: new Set(['tu-2']),
+      replyTs: 1500,
     });
     expect(removedUnattributed).toBe(1);
     expect(pushRemoveDeliveredNotificationsMock).toHaveBeenCalledWith({
-      notifications: [matchTarget],
+      notifications: [oldAsk],
     });
+
+    // When known older blocking toolUseIds are provided, removes matching known IDs even without askTs,
+    // while still excluding newer prompts (excludeToolUseIds) and async/nonBlocking notifications.
+    pushRemoveDeliveredNotificationsMock.mockClear();
+    const removedKnownLegacy = await clearDeliveredAskQuestionNotifications({
+      serverId: 'srv-1',
+      session: 'deck_a',
+      toolUseIds: new Set(['tu-legacy']),
+      replyTs: 1200,
+      excludeToolUseIds: new Set(['tu-new', 'tu-old']),
+    });
+    expect(removedKnownLegacy).toBe(1);
+    expect(pushRemoveDeliveredNotificationsMock).toHaveBeenCalledWith({
+      notifications: [legacyNoTs],
+    });
+
+    // Fail-closed: calling without toolUseId, toolUseIds, or replyTs must not blindly wipe notifications.
+    pushGetDeliveredNotificationsMock.mockClear();
+    pushRemoveDeliveredNotificationsMock.mockClear();
+    await expect(clearDeliveredAskQuestionNotifications({
+      serverId: 'srv-1',
+      session: 'deck_a',
+    })).resolves.toBe(0);
+    expect(pushGetDeliveredNotificationsMock).not.toHaveBeenCalled();
+    expect(pushRemoveDeliveredNotificationsMock).not.toHaveBeenCalled();
   });
 
   it('skips web and Android without-FCM builds and fails soft when plugin throws or is absent', async () => {

@@ -155,11 +155,12 @@ describe('interactive ask.question push payload & APNs formatting', () => {
     await vi.waitFor(() => expect(bridge.isAuthenticated).toBe(true));
 
     // 1. Recommended ask.question
+    const ask1Ts = Date.now();
     daemonWs.emit('message', JSON.stringify({
       type: TIMELINE_MESSAGES.EVENT,
       event: {
         eventId: 'evt-ask-1',
-        ts: Date.now(),
+        ts: ask1Ts,
         type: 'ask.question',
         sessionId: 'deck_proj_brain',
         payload: {
@@ -187,16 +188,18 @@ describe('interactive ask.question push payload & APNs formatting', () => {
       userId: 'user-1',
       interactive: '1',
       toolUseId: 'toolu_rec_1',
+      askTs: String(ask1Ts),
       recommendedAnswer: '[Env] Staging (Recommended)',
       recommendedLabel: 'Staging (Recommended)',
     });
 
     // 2. Partial multi-question (no recommended on Q2) -> omits recommendedAnswer
+    const ask2Ts = Date.now();
     daemonWs.emit('message', JSON.stringify({
       type: TIMELINE_MESSAGES.EVENT,
       event: {
         eventId: 'evt-ask-2',
-        ts: Date.now(),
+        ts: ask2Ts,
         type: 'ask.question',
         sessionId: 'deck_proj_brain',
         payload: {
@@ -228,6 +231,7 @@ describe('interactive ask.question push payload & APNs formatting', () => {
       userId: 'user-1',
       interactive: '1',
       toolUseId: 'toolu_partial_2',
+      askTs: String(ask2Ts),
     });
 
     // 3. Oversized recommended answer > 512 bytes -> omits recommendedAnswer
@@ -255,6 +259,33 @@ describe('interactive ask.question push payload & APNs formatting', () => {
     const hugePush = dispatchPushMock.mock.calls[2]![0] as Record<string, unknown>;
     expect((hugePush.data as Record<string, unknown>).recommendedAnswer).toBeUndefined();
     expect((hugePush.data as Record<string, unknown>).toolUseId).toBe('toolu_huge_3');
+
+    // 4. Async nonBlocking ask.question carries askTs and nonBlocking: '1' for safe client-side pruning
+    const ask4Ts = Date.now();
+    daemonWs.emit('message', JSON.stringify({
+      type: TIMELINE_MESSAGES.EVENT,
+      event: {
+        eventId: 'evt-ask-4',
+        ts: ask4Ts,
+        type: 'ask.question',
+        sessionId: 'deck_proj_brain',
+        payload: {
+          toolUseId: 'codex-async-question:async-4',
+          nonBlocking: true,
+          questions: [{ question: 'Async prompt?', options: [{ label: 'Ok' }] }],
+        },
+      },
+    }));
+    await vi.waitFor(() => expect(dispatchPushMock).toHaveBeenCalledTimes(4));
+    const asyncPush = dispatchPushMock.mock.calls[3]![0] as Record<string, unknown>;
+    expect(asyncPush.data).toMatchObject({
+      serverId,
+      session: 'deck_proj_brain',
+      type: 'ask.question',
+      toolUseId: 'codex-async-question:async-4',
+      askTs: String(ask4Ts),
+      nonBlocking: '1',
+    });
   });
 
   it('preserves ask.question interactive fields in GlobalTaskHub push_stream SSE payloads', async () => {

@@ -248,17 +248,52 @@ export interface HistoryAskQuestionSnapshot {
   latestHumanTerminalTs: number | null;
   /** Highest finite `event.ts` across visible non-streaming `assistant.text` events. */
   latestAssistantTerminalTs: number | null;
+  /** Original daemon `event.ts` keyed by ask identity token (`tool:<id>` / `event:<id>`). */
+  askEventTsByIdentity?: ReadonlyMap<string, number>;
 }
 
-function addSeenAskIdentity(seen: Set<string>, event: MinimalEvent): void {
+export function resolveSnapshotAskEventTs(
+  snapshot: Pick<HistoryAskQuestionSnapshot, 'askEventTsByIdentity'>,
+  toolUseId: string,
+  eventId?: string,
+): number | undefined {
+  const map = snapshot.askEventTsByIdentity;
+  if (!map) return undefined;
+  const trimmedTool = toolUseId.trim();
+  if (trimmedTool) {
+    const byTool = map.get(`tool:${trimmedTool}`);
+    if (typeof byTool === 'number' && Number.isFinite(byTool)) return byTool;
+  }
+  const trimmedEvent = typeof eventId === 'string' ? eventId.trim() : '';
+  if (trimmedEvent) {
+    const byEvent = map.get(`event:${trimmedEvent}`);
+    if (typeof byEvent === 'number' && Number.isFinite(byEvent)) return byEvent;
+  }
+  return undefined;
+}
+
+function addSeenAskIdentity(
+  seen: Set<string>,
+  event: MinimalEvent,
+  askEventTsByIdentity?: Map<string, number>,
+): void {
   if (event.hidden) return;
   if (event.type !== 'ask.question' && !(event.type === 'tool.call' && isAskQuestionToolName(event.payload?.tool))) {
     return;
   }
+  const ts = typeof event.ts === 'number' && Number.isFinite(event.ts) ? event.ts : undefined;
   const toolUseId = resolveAskQuestionEventToolUseId(event);
-  if (toolUseId) seen.add(`tool:${toolUseId}`);
+  if (toolUseId) {
+    const token = `tool:${toolUseId}`;
+    seen.add(token);
+    if (ts !== undefined) askEventTsByIdentity?.set(token, ts);
+  }
   const eventId = typeof event.eventId === 'string' ? event.eventId.trim() : '';
-  if (eventId) seen.add(`event:${eventId}`);
+  if (eventId) {
+    const token = `event:${eventId}`;
+    seen.add(token);
+    if (ts !== undefined) askEventTsByIdentity?.set(token, ts);
+  }
 }
 
 export function collectHistoryAskQuestionSnapshot(
@@ -266,12 +301,13 @@ export function collectHistoryAskQuestionSnapshot(
   options?: FindPendingAsyncQuestionsOptions,
 ): HistoryAskQuestionSnapshot {
   const seenIdentities = new Set<string>();
+  const askEventTsByIdentity = new Map<string, number>();
   const completedToolIds = new Set<string>();
   let latestHumanTerminalTs: number | null = null;
   let latestAssistantTerminalTs: number | null = null;
   for (const event of events) {
     if (event.hidden) continue;
-    addSeenAskIdentity(seenIdentities, event);
+    addSeenAskIdentity(seenIdentities, event, askEventTsByIdentity);
     const ts = typeof event.ts === 'number' && Number.isFinite(event.ts) ? event.ts : null;
     if (
       event.type === 'session.state'
@@ -313,6 +349,7 @@ export function collectHistoryAskQuestionSnapshot(
     completedToolIds,
     latestHumanTerminalTs,
     latestAssistantTerminalTs,
+    askEventTsByIdentity,
   };
 }
 

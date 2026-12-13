@@ -16,6 +16,8 @@ import {
   LIVE_ACTIVITY_TOKEN_KIND_PUSH_TO_START,
   LIVE_ACTIVITY_TOKEN_KIND_UPDATE,
   LIVE_ACTIVITY_UNREGISTER_PATH,
+  PUSH_DATA_ASK_TS_FIELD,
+  PUSH_DATA_NON_BLOCKING_FIELD,
   PUSH_DATA_TYPE_ASK_QUESTION,
   PUSH_PLATFORM_IOS,
   PUSH_PLATFORM_ANDROID_FCM,
@@ -1637,12 +1639,26 @@ export interface ClearDeliveredAskQuestionNotificationsOptions {
   serverId?: string | null;
   session?: string | null;
   toolUseId?: string | null;
+  toolUseIds?: ReadonlySet<string>;
+  replyTs?: number;
   excludeToolUseIds?: ReadonlySet<string>;
   excludeAsync?: boolean;
 }
 
 export interface DeliveredNotificationLike {
   data?: unknown;
+}
+
+function parseNotificationAskTs(data: Record<string, unknown>): number | undefined {
+  const raw = data[PUSH_DATA_ASK_TS_FIELD] ?? data.eventTs;
+  if (typeof raw === 'number' && Number.isFinite(raw)) return raw;
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (!trimmed) return undefined;
+    const parsed = Number(trimmed);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  return undefined;
 }
 
 /** True when a delivered native push notification matches the answered ask.question scope. */
@@ -1671,11 +1687,22 @@ export function matchesDeliveredAskQuestionNotification(
   }
   if (options.excludeAsync !== false) {
     if (isCodexAsyncQuestionId(notifToolUseId)) return false;
-    if (data.nonBlocking === true || data.nonBlocking === '1' || data.nonBlocking === 'true') {
+    const nonBlockingFlag = data[PUSH_DATA_NON_BLOCKING_FIELD];
+    if (nonBlockingFlag === true || nonBlockingFlag === '1' || nonBlockingFlag === 'true') {
       return false;
     }
   }
-  return true;
+  if (notifToolUseId && options.toolUseIds?.has(notifToolUseId)) {
+    return true;
+  }
+  const replyTs = typeof options.replyTs === 'number' && Number.isFinite(options.replyTs)
+    ? options.replyTs
+    : undefined;
+  const askTs = parseNotificationAskTs(data);
+  if (replyTs !== undefined && askTs !== undefined) {
+    return askTs < replyTs;
+  }
+  return false;
 }
 
 /**
@@ -1691,6 +1718,10 @@ export async function clearDeliveredAskQuestionNotifications(
   const serverId = typeof options.serverId === 'string' ? options.serverId.trim() : '';
   const session = typeof options.session === 'string' ? options.session.trim() : '';
   if (!serverId || !session) return 0;
+  const hasSingleId = typeof options.toolUseId === 'string' && options.toolUseId.trim().length > 0;
+  const hasKnownIds = Boolean(options.toolUseIds && options.toolUseIds.size > 0);
+  const hasReplyTs = typeof options.replyTs === 'number' && Number.isFinite(options.replyTs);
+  if (!hasSingleId && !hasKnownIds && !hasReplyTs) return 0;
   try {
     // @ts-ignore
     const { PushNotifications } = await import('@capacitor/push-notifications');
