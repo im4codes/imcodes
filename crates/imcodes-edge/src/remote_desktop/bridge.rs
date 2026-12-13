@@ -193,9 +193,67 @@ struct PersistedLocalPasswordState {
     hosts: BTreeMap<String, PersistedHostLocalPasswordState>,
 }
 
+#[derive(Clone, PartialEq, Eq)]
+struct AcceptedPasswordStateVersion {
+    origin_epoch: u64,
+    host_id: String,
+    daemon_generation: u64,
+    password_generation: u64,
+    enabled: bool,
+    claimed: Option<bool>,
+}
+
+fn is_stale_local_password_state(
+    prev: Option<&AcceptedPasswordStateVersion>,
+    origin_epoch: u64,
+    host_id: &str,
+    daemon_generation: u64,
+    parsed: &ValidatedLocalPasswordState,
+) -> bool {
+    let Some(cur) = prev else {
+        return false;
+    };
+    if cur.origin_epoch != origin_epoch
+        || cur.host_id != host_id
+        || cur.daemon_generation != daemon_generation
+    {
+        return false;
+    }
+    let Some(ng) = parsed.generation else {
+        return false;
+    };
+    ng < cur.password_generation
+        || (ng == cur.password_generation && !cur.enabled && parsed.enabled)
+        || (ng == cur.password_generation
+            && cur.claimed == Some(true)
+            && parsed.claimed != Some(true))
+}
+
+fn record_accepted_password_state(
+    lp: &mut LocalPasswordCoordinatorState,
+    origin_epoch: u64,
+    host_id: &str,
+    parsed: &ValidatedLocalPasswordState,
+) {
+    if host_id.is_empty() || parsed.daemon_generation == 0 {
+        return;
+    }
+    if let Some(pg) = parsed.generation {
+        lp.last_accepted_state = Some(AcceptedPasswordStateVersion {
+            origin_epoch,
+            host_id: host_id.to_string(),
+            daemon_generation: parsed.daemon_generation,
+            password_generation: pg,
+            enabled: parsed.enabled,
+            claimed: parsed.claimed,
+        });
+    }
+}
+
 #[derive(Default)]
 struct LocalPasswordCoordinatorState {
     state: Option<LocalPanelPasswordState>,
+    last_accepted_state: Option<AcceptedPasswordStateVersion>,
     synced_host_id: Option<String>,
     synced_generation: Option<u64>,
     last_sync_at_ms: u64,
@@ -683,6 +741,7 @@ impl EdgeRemoteDesktopBridge {
             });
             if !ctx_matches {
                 cs.local_password.state = None;
+                cs.local_password.last_accepted_state = None;
                 cs.local_password.synced_host_id = None;
                 cs.local_password.synced_generation = None;
                 cs.local_password.last_sync_at_ms = 0;
@@ -1639,19 +1698,13 @@ impl EdgeRemoteDesktopBridge {
         let ctx_host_id = cs.node_context.authoritative_host_id.clone();
 
         if parsed.ok {
-            let same_ctx_synced = cs.local_password.synced_host_id.as_deref() == Some(ctx_host_id.as_str())
-                && cs.local_password.synced_generation == Some(parsed.daemon_generation);
-            is_stale_state = same_ctx_synced
-                && cs.local_password.state.as_ref().is_some_and(|cur| {
-                    match (cur.generation, parsed.generation) {
-                        (Some(cg), Some(ng)) => {
-                            ng < cg
-                                || (ng == cg && !cur.enabled && parsed.enabled)
-                                || (ng == cg && cur.claimed == Some(true) && parsed.claimed != Some(true))
-                        }
-                        _ => false,
-                    }
-                });
+            is_stale_state = is_stale_local_password_state(
+                cs.local_password.last_accepted_state.as_ref(),
+                origin_epoch,
+                &ctx_host_id,
+                parsed.daemon_generation,
+                &parsed,
+            );
             if !is_stale_state {
                 cs.local_password.active_query = None;
                 cs.local_password.query_attempts = 0;
@@ -1923,6 +1976,12 @@ impl EdgeRemoteDesktopBridge {
                     has_stored_password,
                     remote_control_locked: false,
                 });
+                record_accepted_password_state(
+                    &mut cs.local_password,
+                    origin_epoch,
+                    &ctx_host_id,
+                    &parsed,
+                );
                 if !defer_sync_mark {
                     if !ctx_host_id.is_empty() {
                         cs.local_password.synced_host_id = Some(ctx_host_id.clone());
@@ -2007,6 +2066,12 @@ impl EdgeRemoteDesktopBridge {
                         cs.local_password.active_query = None;
                         cs.local_password.query_attempts = 0;
                         cs.local_password.last_sync_at_ms = now_epoch_ms().max(1);
+                        record_accepted_password_state(
+                            &mut cs.local_password,
+                            origin_epoch,
+                            &ctx_host_id,
+                            &parsed,
+                        );
                     }
                 } else if cs.local_password.auto_provision_attempts < MAX_AUTO_LOCAL_PASSWORD_ATTEMPTS
                     && !ctx_host_id.is_empty()
@@ -2284,6 +2349,7 @@ fn reset_control_plane_connection(
         cs.node_context.daemon_generation = None;
         cs.consent.pending.clear();
         cs.local_password.state = None;
+        cs.local_password.last_accepted_state = None;
         cs.local_password.synced_host_id = None;
         cs.local_password.synced_generation = None;
         cs.local_password.last_sync_at_ms = 0;
@@ -11965,6 +12031,29 @@ mod tests {
         // While promotion failed, has_stored_password stays false, reveal fails, AND pending candidate survives!
         assert!(!bridge.status_snapshot().await.local_password.unwrap().has_stored_password);
         assert_eq!(bridge.reveal_local_password_impl().await.unwrap_err(), "not_found");
+        assert!(fs::read_to_string(dir.join(LOCAL_PASSWORD_STATE_FILE))
+            .unwrap()
+            .contains(&original_pw));
+
+        // Delayed pre-auto-SET passive/poll STATE (generation=0, enabled=false) arriving during
+        // deferred write recovery MUST NOT downgrade live generation=1 or wipe pending_auto_secret!
+        assert!(bridge.dispatch_command(
+            REMOTE_DESKTOP_LOCAL_PASSWORD_MSG_STATE,
+            &json!({
+                "type": REMOTE_DESKTOP_LOCAL_PASSWORD_MSG_STATE,
+                "ok": true,
+                "hostId": "host_prom_recover",
+                "daemonGeneration": 9,
+                "enabled": false,
+                "generation": 0,
+            }),
+            &tx,
+            &a_rx,
+        ));
+        let snap_after_late_zero = bridge.status_snapshot().await.local_password.unwrap();
+        assert_eq!(snap_after_late_zero.generation, Some(1));
+        assert!(snap_after_late_zero.enabled);
+        assert!(!snap_after_late_zero.has_stored_password);
         assert!(fs::read_to_string(dir.join(LOCAL_PASSWORD_STATE_FILE))
             .unwrap()
             .contains(&original_pw));
