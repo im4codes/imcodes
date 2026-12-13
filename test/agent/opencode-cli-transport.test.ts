@@ -3738,7 +3738,7 @@ describe('opencode-cli transport discovery, classification, and guards', () => {
     45_000,
   );
 
-  it('handles concurrent listModels() fallback without null-delegate deref and prevents disconnect()/fallback resurrection or embedded listModels deadlock', async () => {
+  it.skipIf(!SUPPORTS_EMBEDDED_OPENCODE_SDK)('handles concurrent listModels() fallback without null-delegate deref and prevents disconnect()/fallback resurrection or embedded listModels deadlock', async () => {
     const root = mkTemp();
     const binDir = join(root, 'concurrent-bin');
     mkdirSync(binDir, { recursive: true });
@@ -3926,7 +3926,7 @@ describe('opencode-cli transport discovery, classification, and guards', () => {
     }
   });
 
-  it('coordinates fallback boundary with createSession() and restoreSession() in both interleaving orders', async () => {
+  it.skipIf(!SUPPORTS_EMBEDDED_OPENCODE_SDK)('coordinates fallback boundary with createSession() and restoreSession() in both interleaving orders', async () => {
     const root = mkTemp();
     const binDir = join(root, 'admission-bin');
     mkdirSync(binDir, { recursive: true });

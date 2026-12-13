@@ -729,9 +729,6 @@ setInterval(() => {}, 1000);
   });
 
   it('shares one monotonic cleanup deadline across taskkill and exit wait when root never emits exit', async () => {
-    const sab = new SharedArrayBuffer(4);
-    const view = new Int32Array(sab);
-
     const makeFakeChild = (pid: number) => {
       const ee = new EventEmitter() as EventEmitter & {
         pid: number;
@@ -758,60 +755,83 @@ setInterval(() => {}, 1000);
       return ee;
     };
 
-    // Case A: taskkill exhausts the full 150ms cleanup budget and root never emits exit -> zero extra 150ms wait.
-    const childA = makeFakeChild(5151);
-    const stderrA: string[] = [];
-    const startA = performance.now();
-    const codeA = await runBoundedSmoke({
-      timeoutMs: 80,
-      killTimeoutMs: 150,
-      command: 'powershell.exe',
-      args: ['-Command', 'Start-Sleep 60'],
-      platform: 'win32',
-      spawnImpl: () => childA,
-      spawnSyncImpl: () => {
-        Atomics.wait(view, 0, 0, 155);
-        return {
-          status: null,
-          error: Object.assign(new Error('spawnSync taskkill.exe ETIMEDOUT'), { code: 'ETIMEDOUT' }),
-          signal: null,
-          stdout: '',
-          stderr: '',
-        };
-      },
-      stderr: { write: (msg: string) => { stderrA.push(msg); return true; } },
-    });
-    const elapsedA = performance.now() - startA;
-    expect(codeA).toBe(124);
-    expect(childA.killCalled).toBe(1);
-    expect(childA.unrefCalled).toBe(1);
-    // Old double-budget code would take >= 80 + 155 + 150 = 385ms; shared budget resolves right after taskkill returns.
-    expect(elapsedA).toBeLessThan(310);
-    expect(stderrA.join('')).toContain('timed out after 80ms');
-    expect(stderrA.join('')).toContain('PID 5151');
-    expect(stderrA.join('')).toContain('forcing exit 124');
+    vi.useFakeTimers();
+    try {
+      // Case A: taskkill exhausts the full 150ms cleanup budget and root never emits exit -> zero extra 150ms wait.
+      const childA = makeFakeChild(5151);
+      const stderrA: string[] = [];
+      let virtualNowA = 1_000;
+      let settledA: number | undefined;
+      const promiseA = runBoundedSmoke({
+        timeoutMs: 80,
+        killTimeoutMs: 150,
+        command: 'powershell.exe',
+        args: ['-Command', 'Start-Sleep 60'],
+        platform: 'win32',
+        nowImpl: () => virtualNowA,
+        spawnImpl: () => childA,
+        spawnSyncImpl: () => {
+          virtualNowA += 155;
+          return {
+            status: null,
+            error: Object.assign(new Error('spawnSync taskkill.exe ETIMEDOUT'), { code: 'ETIMEDOUT' }),
+            signal: null,
+            stdout: '',
+            stderr: '',
+          };
+        },
+        stderr: { write: (msg: string) => { stderrA.push(msg); return true; } },
+      }).then((code) => {
+        settledA = code;
+        return code;
+      });
+      await vi.advanceTimersByTimeAsync(80);
+      expect(settledA).toBe(124);
+      expect(vi.getTimerCount()).toBe(0);
+      const codeA = await promiseA;
+      expect(codeA).toBe(124);
+      expect(childA.killCalled).toBe(1);
+      expect(childA.unrefCalled).toBe(1);
+      expect(stderrA.join('')).toContain('timed out after 80ms');
+      expect(stderrA.join('')).toContain('PID 5151');
+      expect(stderrA.join('')).toContain('forcing exit 124');
 
-    // Case B: taskkill returns quickly (~5ms) while root never emits exit -> waits only remaining budget (~145ms).
-    const childB = makeFakeChild(6161);
-    const stderrB: string[] = [];
-    const startB = performance.now();
-    const codeB = await runBoundedSmoke({
-      timeoutMs: 80,
-      killTimeoutMs: 150,
-      command: 'powershell.exe',
-      args: ['-Command', 'Start-Sleep 60'],
-      platform: 'win32',
-      spawnImpl: () => childB,
-      spawnSyncImpl: () => ({ status: 0, error: undefined, signal: null, stdout: '', stderr: '' }),
-      stderr: { write: (msg: string) => { stderrB.push(msg); return true; } },
-    });
-    const elapsedB = performance.now() - startB;
-    expect(codeB).toBe(124);
-    expect(childB.unrefCalled).toBe(1);
-    expect(elapsedB).toBeGreaterThanOrEqual(200);
-    expect(elapsedB).toBeLessThan(330);
-    expect(stderrB.join('')).toContain('killOk=true');
-    expect(stderrB.join('')).toContain('forcing exit 124');
+      // Case B: taskkill consumes 5ms while root never emits exit -> waits only remaining 145ms budget (not a fresh 150ms).
+      const childB = makeFakeChild(6161);
+      const stderrB: string[] = [];
+      let virtualNowB = 2_000;
+      let settledB: number | undefined;
+      const promiseB = runBoundedSmoke({
+        timeoutMs: 80,
+        killTimeoutMs: 150,
+        command: 'powershell.exe',
+        args: ['-Command', 'Start-Sleep 60'],
+        platform: 'win32',
+        nowImpl: () => virtualNowB,
+        spawnImpl: () => childB,
+        spawnSyncImpl: () => {
+          virtualNowB += 5;
+          return { status: 0, error: undefined, signal: null, stdout: '', stderr: '' };
+        },
+        stderr: { write: (msg: string) => { stderrB.push(msg); return true; } },
+      }).then((code) => {
+        settledB = code;
+        return code;
+      });
+      await vi.advanceTimersByTimeAsync(80);
+      expect(settledB).toBeUndefined();
+      await vi.advanceTimersByTimeAsync(144);
+      expect(settledB).toBeUndefined();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(settledB).toBe(124);
+      const codeB = await promiseB;
+      expect(codeB).toBe(124);
+      expect(childB.unrefCalled).toBe(1);
+      expect(stderrB.join('')).toContain('killOk=true');
+      expect(stderrB.join('')).toContain('forcing exit 124');
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('consumes a retained staged --runtime-dir via CLI args without requiring or extracting a zip archive', async () => {
