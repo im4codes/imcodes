@@ -58,12 +58,39 @@ enum InstallOutcome {
     CompletedInteractive {
         success_block: String,
         port_forward_line: String,
+        has_confirmed_credential: bool,
     },
     CompletedJson {
         binary_path: String,
         service_path: String,
         remote_desktop_installed: bool,
+        has_confirmed_credential: bool,
     },
+}
+
+fn resolve_edge_install_headless(
+    explicit_headless: bool,
+    is_install_cmd: bool,
+    installer_launch: bool,
+    health_watchdog: bool,
+    open_local_panel: bool,
+) -> bool {
+    explicit_headless
+        || (!is_install_cmd && !installer_launch && !health_watchdog && !open_local_panel)
+}
+
+fn resolve_post_install_onboarding_disposition(
+    installer_launch: bool,
+    has_confirmed_credential: bool,
+) -> Option<macos_privacy::InstallDisposition> {
+    if !installer_launch {
+        return None;
+    }
+    Some(if has_confirmed_credential {
+        macos_privacy::InstallDisposition::HandoffComplete
+    } else {
+        macos_privacy::InstallDisposition::PendingSetup
+    })
 }
 
 fn parse_truthy_env_flag(raw: Option<&str>) -> bool {
@@ -854,6 +881,7 @@ where
     } else {
         load_cred().ok()
     };
+    let has_confirmed_credential = rd_cred.is_some();
     let (remote_desktop_installed, remote_desktop_warning) = match install_rd(rd_cred).await {
         Ok(installed) => (installed, None),
         Err(warn_msg) => (false, Some(warn_msg)),
@@ -894,12 +922,14 @@ where
         Ok(InstallOutcome::CompletedInteractive {
             success_block,
             port_forward_line,
+            has_confirmed_credential: true,
         })
     } else {
         Ok(InstallOutcome::CompletedJson {
             binary_path: target_bin.to_string_lossy().into_owned(),
             service_path: service_path.to_string_lossy().into_owned(),
             remote_desktop_installed,
+            has_confirmed_credential,
         })
     }
 }
@@ -1879,7 +1909,7 @@ async fn async_main(args: Vec<String>) {
             }
         }
     }
-    let cfg = EdgeConfig {
+    let mut cfg = EdgeConfig {
         credential_path: resolved_cred,
         state_dir: resolved_state,
         binary_path: bin_dest.clone(),
@@ -1904,6 +1934,13 @@ async fn async_main(args: Vec<String>) {
         &cfg.state_dir,
         embedded_payload.is_some(),
         platform,
+    );
+    cfg.headless = resolve_edge_install_headless(
+        explicit_headless,
+        is_install_cmd,
+        installer_launch,
+        health_watchdog,
+        open_local_panel,
     );
     let is_install = is_install_cmd || installer_launch;
     let interactive_console = is_interactive_console(
@@ -2106,17 +2143,21 @@ async fn async_main(args: Vec<String>) {
             Ok(InstallOutcome::CompletedInteractive {
                 success_block,
                 port_forward_line,
+                has_confirmed_credential,
             }) => {
                 if !no_os_register && !cfg.headless {
                     let _ = local_panel_window::ensure_desktop_entry(&target_bin_for_entry).await;
                 }
                 println!("{success_block}");
                 println!("{port_forward_line}");
-                if installer_launch {
+                if let Some(disposition) = resolve_post_install_onboarding_disposition(
+                    installer_launch,
+                    has_confirmed_credential,
+                ) {
                     let _ = macos_privacy::trigger_standalone_controlled_node_post_install_onboarding(
                         installer_launch,
-                        macos_privacy::InstallDisposition::HandoffComplete,
-                        cfg.headless,
+                        disposition,
+                        explicit_headless,
                     )
                     .await;
                 }
@@ -2126,15 +2167,19 @@ async fn async_main(args: Vec<String>) {
                 binary_path,
                 service_path,
                 remote_desktop_installed,
+                has_confirmed_credential,
             }) => {
                 if !no_os_register && !cfg.headless {
                     let _ = local_panel_window::ensure_desktop_entry(&target_bin_for_entry).await;
                 }
-                if installer_launch {
+                if let Some(disposition) = resolve_post_install_onboarding_disposition(
+                    installer_launch,
+                    has_confirmed_credential,
+                ) {
                     let _ = macos_privacy::trigger_standalone_controlled_node_post_install_onboarding(
                         installer_launch,
-                        macos_privacy::InstallDisposition::HandoffComplete,
-                        cfg.headless,
+                        disposition,
+                        explicit_headless,
                     )
                     .await;
                 }
@@ -2259,7 +2304,6 @@ async fn async_main(args: Vec<String>) {
         ),
     );
     let entry_exe = current_exe.clone();
-    let entry_headless = cfg.headless;
     tokio::spawn(async move {
         let res = local_panel_window::ensure_desktop_entry(&entry_exe).await;
         match res {
@@ -2272,9 +2316,10 @@ async fn async_main(args: Vec<String>) {
             }
             _ => {}
         }
-        if !entry_headless {
-            let _ = macos_privacy::consume_queued_macos_permission_onboarding().await;
-        }
+        // macOS LaunchDaemon always runs with `--headless`, so startup MUST still consume any
+        // pre-queued `macos-permission-onboarding.pending` marker once `aiDesk.to` is installed
+        // (respecting `IMCODES_HOME` and `IMCODES_SKIP_POST_INSTALL_ONBOARDING=1` internally).
+        let _ = macos_privacy::consume_queued_macos_permission_onboarding().await;
     });
     let sidecar_task = local_panel_window::spawn_aidesk_local_ui_background_tasks(
         cred_watch_rx.clone(),
@@ -2875,6 +2920,7 @@ mod tests {
                 binary_path: target_bin.to_string_lossy().into_owned(),
                 service_path: dir.join("svc").to_string_lossy().into_owned(),
                 remote_desktop_installed: true,
+                has_confirmed_credential: true,
             }
         );
 
@@ -2913,6 +2959,7 @@ mod tests {
             binary_path,
             service_path,
             remote_desktop_installed,
+            ..
         } = out_fail_json
         else {
             panic!("expected CompletedJson");
@@ -3103,6 +3150,7 @@ mod tests {
                 binary_path: target_bin.to_string_lossy().into_owned(),
                 service_path: dir.join("svc").to_string_lossy().into_owned(),
                 remote_desktop_installed: false,
+                has_confirmed_credential: true,
             }
         );
         unpack_done.notified().await;
@@ -4328,6 +4376,137 @@ mod tests {
             std::fs::read_to_string(&cfg.credential_path).unwrap(),
             "{not-valid-json"
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn post_install_onboarding_matches_real_entrypoint_flags_and_credential_state() {
+        let dir = std::env::temp_dir().join(format!("imcodes_install_onboard_{}", Uuid::new_v4()));
+        let state_dir = dir.join("node");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let cfg = EdgeConfig {
+            credential_path: default_credential_path(&state_dir),
+            state_dir: state_dir.clone(),
+            binary_path: None,
+            log_level: "info".into(),
+            headless: false,
+        };
+        let target_bin = state_dir.join("imcodes-edge");
+        let payload = sample_payload();
+
+        // 1. Bare embedded-payload installer (`args = []`, `is_install_cmd = false`, `installer_launch = true`)
+        //    must NOT be forced into `headless = true` unless `--headless` was explicitly passed!
+        let embedded_exe = dir.join("downloaded-imcodes-edge");
+        assert!(is_installer_launch(
+            &[],
+            &embedded_exe,
+            &state_dir,
+            true,
+            InstallPlatform::Darwin,
+        ));
+        assert!(!resolve_edge_install_headless(false, false, true, false, false));
+        assert!(resolve_edge_install_headless(true, false, true, false, false));
+
+        // 2. `install --json` with NO payload and NO existing credential -> has_confirmed_credential: false -> PendingSetup -> Skipped.
+        let out_missing_cred = execute_install_with(
+            &cfg,
+            InstallPlatform::Darwin,
+            "en-US",
+            false,
+            &target_bin,
+            &[],
+            None,
+            None,
+            &mut |_| true,
+            &|| false,
+            |_| async { Ok(sample_cred()) },
+            &|_| Ok(()),
+            &|_| Ok(()),
+            &|| Ok(()),
+            &|| {},
+            |_| async { Ok(false) },
+            &|| {},
+            &|| Ok(state_dir.join("plist")),
+            |_| async { Ok(()) },
+            &|| Err("no_credential".into()),
+            &|_| ("PUB".into(), None),
+        )
+        .await
+        .unwrap();
+        let InstallOutcome::CompletedJson {
+            has_confirmed_credential: no_cred_confirmed,
+            ..
+        } = out_missing_cred
+        else {
+            panic!("expected CompletedJson");
+        };
+        assert!(!no_cred_confirmed);
+        assert_eq!(
+            resolve_post_install_onboarding_disposition(true, no_cred_confirmed),
+            Some(macos_privacy::InstallDisposition::PendingSetup)
+        );
+        let skipped = macos_privacy::trigger_standalone_controlled_node_post_install_onboarding_with(
+            true,
+            resolve_post_install_onboarding_disposition(true, no_cred_confirmed).unwrap(),
+            true,
+            false,
+            None,
+            None,
+            std::time::Duration::from_secs(1),
+            || async { panic!("must skip without confirmed credential") },
+        )
+        .await;
+        assert_eq!(skipped, macos_privacy::OnboardingOutcome::Skipped);
+
+        // 3. Valid enrollment in JSON mode -> has_confirmed_credential: true -> HandoffComplete -> triggers.
+        let out_with_cred = execute_install_with(
+            &cfg,
+            InstallPlatform::Darwin,
+            "en-US",
+            false,
+            &target_bin,
+            &[],
+            Some(&payload),
+            None,
+            &mut |_| true,
+            &|| false,
+            |_| async { Ok(sample_cred()) },
+            &|_| Ok(()),
+            &|_| Ok(()),
+            &|| Ok(()),
+            &|| {},
+            |_| async { Ok(false) },
+            &|| {},
+            &|| Ok(state_dir.join("plist")),
+            |_| async { Ok(()) },
+            &|| Ok(sample_cred()),
+            &|_| ("PUB".into(), None),
+        )
+        .await
+        .unwrap();
+        let InstallOutcome::CompletedJson {
+            has_confirmed_credential: yes_cred_confirmed,
+            ..
+        } = out_with_cred
+        else {
+            panic!("expected CompletedJson");
+        };
+        assert!(yes_cred_confirmed);
+        let disp = resolve_post_install_onboarding_disposition(true, yes_cred_confirmed).unwrap();
+        assert_eq!(disp, macos_privacy::InstallDisposition::HandoffComplete);
+        let triggered = macos_privacy::trigger_standalone_controlled_node_post_install_onboarding_with(
+            true,
+            disp,
+            true,
+            false,
+            None,
+            None,
+            std::time::Duration::from_secs(1),
+            || async { macos_privacy::OnboardingOutcome::Launched },
+        )
+        .await;
+        assert_eq!(triggered, macos_privacy::OnboardingOutcome::Launched);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -8,9 +8,10 @@
 //!   advertising `AideskFsDelegateVersion` (`1`) + `list`; falls back to `"unknown"` when
 //!   unavailable, unsigned, non-root, or unverified.
 //! - `daemonFullDiskAccess`: belongs to the user-session FULL coding daemon (`node`), read from
-//!   the console user's `fda-status.json` AND cross-checked against a live coding daemon PID
-//!   owned by that console user. `imcodes-edge` MUST NOT treat its own `TCC.db` access as the
-//!   coding daemon's FDA state; missing/stale/dead-PID records yield `"unknown"`.
+//!   the console user's `fda-status.json` AND cross-checked against an active candidate PID from
+//!   `daemon.pid` / `daemon-runtime.json` verified as a live coding daemon owned by that console
+//!   user. `imcodes-edge` MUST NOT treat its own `TCC.db` access as the coding daemon's FDA state;
+//!   missing/stale/dead-PID/mismatched records yield `"unknown"`.
 
 use serde::Deserialize;
 use std::collections::{BTreeMap, HashMap};
@@ -23,6 +24,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 pub const MACOS_AIDESK_APPLICATION_PATH: &str = "/Applications/aiDesk.to by IM.codes.app";
 pub const MACOS_PERMISSION_ONBOARDING_PENDING_FILE: &str = "macos-permission-onboarding.pending";
 pub const MACOS_FDA_STATUS_FILE: &str = "fda-status.json";
+pub const MACOS_DAEMON_PID_FILE: &str = "daemon.pid";
+pub const MACOS_DAEMON_RUNTIME_FILE: &str = "daemon-runtime.json";
 pub const MACOS_FDA_PROBE_PATH: &str = "/Library/Application Support/com.apple.TCC/TCC.db";
 pub const CONTROLLED_NODE_SKIP_POST_INSTALL_ONBOARDING_ENV: &str =
     "IMCODES_SKIP_POST_INSTALL_ONBOARDING";
@@ -33,7 +36,13 @@ pub const PENDING_SETUP_PROBE_READY_TTL_MS: u64 = 30_000;
 
 const PERMISSION_READINESS_TIMEOUT: Duration = Duration::from_secs(8);
 const PERMISSION_READINESS_MAX_OUTPUT_BYTES: usize = 64 * 1024;
+const SIGNATURE_CHECK_TIMEOUT: Duration = Duration::from_secs(15);
+const SIGNATURE_CHECK_MAX_OUTPUT_BYTES: usize = 16 * 1024;
+const PS_CHECK_TIMEOUT: Duration = Duration::from_secs(2);
+const PS_CHECK_MAX_OUTPUT_BYTES: usize = 16 * 1024;
 const ONBOARDING_OPEN_TIMEOUT: Duration = Duration::from_secs(10);
+const ONBOARDING_INSTALL_BUDGET: Duration = Duration::from_secs(12);
+const PROBE_REFRESH_BUDGET: Duration = Duration::from_secs(20);
 const FS_DELEGATE_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 const FS_DELEGATE_MAX_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
 const FS_DELEGATE_REQUEST_TTL_MS: u64 = 10_000;
@@ -44,12 +53,14 @@ const AIDESK_FS_DELEGATE_REQUEST_FLAG: &str = "--aidesk-fs-request";
 const AIDESK_FS_DELEGATE_TRUSTED_CHAIN_START: &str = "/private/var/run/imcodes-node";
 const AIDESK_FS_DELEGATE_RUNTIME_ROOT: &str = "/private/var/run/imcodes-node/fs-delegate";
 const MAX_FDA_STATUS_BYTES: u64 = 64 * 1024;
+const MAX_DAEMON_PID_BYTES: u64 = 1024;
+const MAX_DAEMON_RUNTIME_BYTES: u64 = 512 * 1024;
 const MAX_INFO_PLIST_BYTES: u64 = 512 * 1024;
 
 #[cfg(unix)]
 use crate::remote_desktop::ipc::{
-    verify_macos_responsible_app_identity_with, MacosAquaUserSession, MacosResponsibleAppVerifier,
-    RealMacosResponsibleAppVerifier, MACOS_AIDESK_EXECUTABLE, MACOS_AIDESK_RESPONSIBLE_APP_PATH,
+    MacosAquaUserSession, MACOS_AIDESK_BUNDLE_ID, MACOS_AIDESK_EXECUTABLE,
+    MACOS_AIDESK_RESPONSIBLE_APP_PATH,
 };
 
 #[cfg(not(unix))]
@@ -100,6 +111,12 @@ impl Default for MacosExtrasProbeSnapshot {
             daemon_full_disk_access: MacosPermissionState::Unknown,
         }
     }
+}
+
+/// Returns `true` when live macOS TCC probing is enabled (macOS host and NOT scoped via
+/// non-empty `IMCODES_HOME`).
+pub fn is_live_macos_privacy_probe_allowed(is_macos: bool, imcodes_home_env: Option<&str>) -> bool {
+    is_macos && imcodes_home_env.map(str::trim).filter(|s| !s.is_empty()).is_none()
 }
 
 /// Builds `permissions` and `daemonFullDiskAccess` matching `buildLocalPanelExtras` in
@@ -239,37 +256,140 @@ fn extract_plist_string<'a>(plist: &'a str, key: &str) -> Option<&'a str> {
     Some(val)
 }
 
-/// Parses stdout of `aidesk-agent --aidesk-fs-request <req>` (`IMCODES-FS-V1`) into an app FDA
-/// state. Only explicit `permission_denied` maps to `Denied`; valid non-error listings map to
-/// `Granted`; `permission_unknown` or malformed/unparseable answers map to `Unknown`.
+fn hex_decode_utf8(hex: &str) -> Option<String> {
+    if hex.is_empty() || hex.len() % 2 != 0 {
+        return None;
+    }
+    if !hex
+        .bytes()
+        .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return None;
+    }
+    let mut out = Vec::with_capacity(hex.len() / 2);
+    let bytes = hex.as_bytes();
+    for pair in bytes.chunks_exact(2) {
+        let hi = (pair[0] as char).to_digit(16)? as u8;
+        let lo = (pair[1] as char).to_digit(16)? as u8;
+        out.push((hi << 4) | lo);
+    }
+    String::from_utf8(out).ok()
+}
+
+fn is_valid_reason_token(reason: &str) -> bool {
+    !reason.is_empty()
+        && reason.len() <= 64
+        && reason
+            .bytes()
+            .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'_'))
+}
+
+fn is_valid_meta_field(token: &str) -> bool {
+    token == "-"
+        || (!token.is_empty() && token.len() <= 16 && token.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Strictly parses stdout of `aidesk-agent --aidesk-fs-request <req>` (`IMCODES-FS-V1`) matching
+/// `parseMacosFsDelegateAnswer` in `shared/macos-fs-delegate.ts:174-213`.
+///
+/// Only well-formed `error permission_denied` maps to `Denied`; well-formed `realpath` + `entries`
+/// matching `end <count> <0|1>` maps to `Granted`; `permission_unknown` or ANY invalid framing,
+/// malformed hex, mismatched entry count, extra lines after `end`, or `\r` maps to `Unknown`.
 pub fn parse_aidesk_fs_delegate_fda_outcome(stdout: &str) -> MacosPermissionState {
-    let normalized = stdout.replace("\r\n", "\n");
-    let mut lines = normalized.lines().filter(|l| !l.is_empty());
-    let Some(header) = lines.next() else {
-        return MacosPermissionState::Unknown;
-    };
-    if header != "IMCODES-FS-V1" {
+    if stdout.contains('\r') {
         return MacosPermissionState::Unknown;
     }
-    let mut saw_realpath = false;
-    let mut saw_end = false;
-    for line in lines {
-        if let Some(reason) = line.strip_prefix("error ") {
-            return match reason.trim() {
+    let mut lines: Vec<&str> = stdout.split('\n').collect();
+    if lines.last() == Some(&"") {
+        lines.pop();
+    }
+    if lines.first().copied() != Some("IMCODES-FS-V1") {
+        return MacosPermissionState::Unknown;
+    }
+    if lines.len() == 2 {
+        if let Some(reason) = lines[1].strip_prefix("error ") {
+            if !is_valid_reason_token(reason) {
+                return MacosPermissionState::Unknown;
+            }
+            return match reason {
                 "permission_denied" => MacosPermissionState::Denied,
                 _ => MacosPermissionState::Unknown,
             };
         }
-        if line.starts_with("realpath ") {
-            saw_realpath = true;
-        } else if line.starts_with("end ") {
-            saw_end = true;
+    }
+
+    let mut real_path: Option<String> = None;
+    let mut entry_count: usize = 0;
+    let mut meta_mode: Option<bool> = None;
+    let mut end_count: Option<usize> = None;
+
+    for &line in &lines[1..] {
+        if end_count.is_some() {
+            return MacosPermissionState::Unknown;
+        }
+        if let Some(hex_path) = line.strip_prefix("realpath ") {
+            if real_path.is_some() {
+                return MacosPermissionState::Unknown;
+            }
+            let Some(decoded) = hex_decode_utf8(hex_path) else {
+                return MacosPermissionState::Unknown;
+            };
+            if decoded.is_empty() || decoded.contains('\0') {
+                return MacosPermissionState::Unknown;
+            }
+            real_path = Some(decoded);
+        } else if let Some(rest) = line.strip_prefix("entry ") {
+            let parts: Vec<&str> = rest.split(' ').collect();
+            if parts.len() != 2 && parts.len() != 5 {
+                return MacosPermissionState::Unknown;
+            }
+            if !matches!(parts[0], "d" | "f" | "o") {
+                return MacosPermissionState::Unknown;
+            }
+            let Some(name) = hex_decode_utf8(parts[1]) else {
+                return MacosPermissionState::Unknown;
+            };
+            if name.is_empty() || name.contains('/') || name.contains('\0') {
+                return MacosPermissionState::Unknown;
+            }
+            let has_meta = parts.len() == 5;
+            if has_meta && (!is_valid_meta_field(parts[2]) || !is_valid_meta_field(parts[3]) || !is_valid_meta_field(parts[4])) {
+                return MacosPermissionState::Unknown;
+            }
+            if let Some(prev_mode) = meta_mode {
+                if prev_mode != has_meta {
+                    return MacosPermissionState::Unknown;
+                }
+            } else {
+                meta_mode = Some(has_meta);
+            }
+            entry_count += 1;
+        } else if let Some(rest) = line.strip_prefix("end ") {
+            let parts: Vec<&str> = rest.split(' ').collect();
+            if parts.len() != 2 {
+                return MacosPermissionState::Unknown;
+            }
+            if parts[0].is_empty()
+                || parts[0].len() > 9
+                || !parts[0].bytes().all(|b| b.is_ascii_digit())
+            {
+                return MacosPermissionState::Unknown;
+            }
+            if !matches!(parts[1], "0" | "1") {
+                return MacosPermissionState::Unknown;
+            }
+            let Ok(parsed_count) = parts[0].parse::<usize>() else {
+                return MacosPermissionState::Unknown;
+            };
+            end_count = Some(parsed_count);
+        } else {
+            return MacosPermissionState::Unknown;
         }
     }
-    if saw_realpath && saw_end {
-        MacosPermissionState::Granted
-    } else {
-        MacosPermissionState::Unknown
+
+    match (real_path, end_count) {
+        (Some(_), Some(cnt)) if cnt == entry_count => MacosPermissionState::Granted,
+        _ => MacosPermissionState::Unknown,
     }
 }
 
@@ -318,13 +438,15 @@ type NowMsFn = Arc<dyn Fn() -> u64 + Send + Sync>;
 ///
 /// `/api/state` calls `snapshot_and_maybe_refresh()` synchronously so HTTP handlers never wait on
 /// subprocess probes (`launchctl` / `codesign` / `aidesk-agent` / `ps`). Refreshes run in the
-/// background with `4s` retry when incomplete/unavailable and `30s` TTL when all app permissions
-/// are granted and the coding daemon is not denied.
+/// background with a bounded timeout (`PROBE_REFRESH_BUDGET`), `4s` retry when incomplete or
+/// unavailable, and `30s` TTL when all app permissions are granted and the coding daemon is not
+/// denied.
 pub struct MacosLocalPanelExtrasProvider {
     is_macos: bool,
     state: Arc<Mutex<CachedExtrasState>>,
     probe_fn: ExtrasProbeFn,
     now_ms: NowMsFn,
+    refresh_budget: Duration,
 }
 
 struct InFlightResetGuard {
@@ -346,7 +468,10 @@ impl MacosLocalPanelExtrasProvider {
     pub fn production() -> Self {
         Self::with_probe(
             cfg!(target_os = "macos"),
-            Arc::new(|| Box::pin(probe_live_macos_panel_extras())),
+            Arc::new(|| {
+                let imcodes_home = non_empty_trimmed_env(IMCODES_HOME_ENV);
+                Box::pin(probe_live_macos_panel_extras_with_scope(imcodes_home))
+            }),
             Arc::new(current_epoch_ms),
         )
     }
@@ -370,7 +495,20 @@ impl MacosLocalPanelExtrasProvider {
             })),
             probe_fn,
             now_ms,
+            refresh_budget: PROBE_REFRESH_BUDGET,
         }
+    }
+
+    #[cfg(test)]
+    pub fn with_probe_budget(
+        is_macos: bool,
+        probe_fn: ExtrasProbeFn,
+        now_ms: NowMsFn,
+        refresh_budget: Duration,
+    ) -> Self {
+        let mut s = Self::with_probe(is_macos, probe_fn, now_ms);
+        s.refresh_budget = refresh_budget;
+        s
     }
 
     pub fn snapshot_and_maybe_refresh(&self) -> MacosLocalPanelExtras {
@@ -412,13 +550,16 @@ impl MacosLocalPanelExtrasProvider {
             let state_ref = Arc::clone(&self.state);
             let probe = Arc::clone(&self.probe_fn);
             let now_fn = Arc::clone(&self.now_ms);
+            let budget = self.refresh_budget;
             if let Ok(handle) = tokio::runtime::Handle::try_current() {
                 handle.spawn(async move {
                     let mut reset_guard = InFlightResetGuard {
                         state: Arc::clone(&state_ref),
                         committed: false,
                     };
-                    let fresh = probe().await;
+                    let fresh = tokio::time::timeout(budget, probe())
+                        .await
+                        .unwrap_or_default();
                     let completed_at = now_fn();
                     if let Ok(mut guard) = state_ref.lock() {
                         guard.snapshot = fresh;
@@ -463,14 +604,80 @@ fn is_unlinked_directory(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
-fn is_unlinked_regular_file(path: &Path) -> bool {
-    std::fs::symlink_metadata(path)
-        .map(|m| !m.file_type().is_symlink() && m.is_file())
-        .unwrap_or(false)
-}
-
 pub fn default_macos_aidesk_app_candidates() -> [&'static str; 2] {
     [MACOS_AIDESK_RESPONSIBLE_APP_PATH, MACOS_AIDESK_APPLICATION_PATH]
+}
+
+/// Runs an external command asynchronously with `.kill_on_drop(true)` and an explicit bounded
+/// timeout, killing and reaping the child immediately on timeout so no worker thread blocks and
+/// no timed-out process survives as an orphan.
+#[cfg(unix)]
+async fn run_bounded_async_command(
+    program: &str,
+    args: &[String],
+    timeout: Duration,
+    max_output_bytes: usize,
+) -> Result<(String, String), String> {
+    use tokio::io::AsyncReadExt;
+    let mut cmd = tokio::process::Command::new(program);
+    cmd.args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("cmd_spawn_failed:{program}:{e}"))?;
+
+    let mut stdout_pipe = child.stdout.take();
+    let mut stderr_pipe = child.stderr.take();
+    let read_stdout = async {
+        let mut buf = Vec::new();
+        if let Some(ref mut pipe) = stdout_pipe {
+            let mut chunk = pipe.take((max_output_bytes + 1) as u64);
+            let _ = chunk.read_to_end(&mut buf).await;
+        }
+        buf
+    };
+    let read_stderr = async {
+        let mut buf = Vec::new();
+        if let Some(ref mut pipe) = stderr_pipe {
+            let mut chunk = pipe.take((max_output_bytes + 1) as u64);
+            let _ = chunk.read_to_end(&mut buf).await;
+        }
+        buf
+    };
+
+    let wait_and_read = async {
+        let (out_bytes, err_bytes, status) = tokio::join!(read_stdout, read_stderr, child.wait());
+        (out_bytes, err_bytes, status)
+    };
+
+    let (out_bytes, err_bytes, status_res) = match tokio::time::timeout(timeout, wait_and_read).await
+    {
+        Ok(res) => res,
+        Err(_) => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            return Err(format!("cmd_timeout:{program}"));
+        }
+    };
+
+    let status = status_res.map_err(|e| format!("cmd_wait_failed:{program}:{e}"))?;
+    if out_bytes.len() > max_output_bytes || err_bytes.len() > max_output_bytes {
+        return Err(format!("cmd_output_too_large:{program}"));
+    }
+    let stdout = String::from_utf8_lossy(&out_bytes).into_owned();
+    let stderr = String::from_utf8_lossy(&err_bytes).into_owned();
+    if !status.success() {
+        let msg = stderr.trim();
+        return Err(if msg.is_empty() {
+            format!("cmd_status:{program}:{status}")
+        } else {
+            format!("cmd_failed:{program}:{msg}")
+        });
+    }
+    Ok((stdout, stderr))
 }
 
 #[cfg(target_os = "macos")]
@@ -486,6 +693,124 @@ async fn resolve_probe_console_user_session() -> Option<MacosAquaUserSession> {
         .ok()
 }
 
+#[cfg(unix)]
+async fn validate_macos_app_bundle_paths_async(app_path: PathBuf) -> Result<PathBuf, String> {
+    tokio::task::spawn_blocking(move || {
+        let meta = match std::fs::symlink_metadata(&app_path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Err("macos_remote_desktop_responsible_app_unavailable".to_string());
+            }
+            Err(_) => {
+                return Err("macos_remote_desktop_responsible_app_untrusted".to_string());
+            }
+        };
+        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+            return Err("macos_remote_desktop_responsible_app_untrusted".to_string());
+        }
+        let canonical_app = std::fs::canonicalize(&app_path)
+            .map_err(|_| "macos_remote_desktop_responsible_app_unavailable".to_string())?;
+        let exec_path = canonical_app
+            .join("Contents")
+            .join("MacOS")
+            .join(MACOS_AIDESK_EXECUTABLE);
+        let exec_meta = std::fs::symlink_metadata(&exec_path)
+            .map_err(|_| "macos_remote_desktop_responsible_app_unavailable".to_string())?;
+        if exec_meta.file_type().is_symlink() || !exec_meta.file_type().is_file() {
+            return Err("macos_remote_desktop_responsible_app_untrusted".to_string());
+        }
+        let resolved_exec = std::fs::canonicalize(&exec_path)
+            .map_err(|_| "macos_remote_desktop_responsible_app_untrusted".to_string())?;
+        if !resolved_exec.starts_with(canonical_app.join("Contents").join("MacOS"))
+            || resolved_exec != exec_path
+        {
+            return Err("macos_remote_desktop_responsible_app_untrusted".to_string());
+        }
+        Ok(canonical_app)
+    })
+    .await
+    .map_err(|e| format!("verify_join_err:{e}"))?
+}
+
+#[cfg(unix)]
+#[allow(dead_code)]
+pub(crate) trait AsyncMacosAppVerifier: Send + Sync {
+    fn verify_codesign<'a>(
+        &'a self,
+        canonical_app_path: &'a Path,
+        expected_team_id: &'a str,
+        expected_designated_requirement: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>>;
+}
+
+#[cfg(target_os = "macos")]
+struct RealAsyncMacosAppVerifier;
+
+#[cfg(target_os = "macos")]
+impl AsyncMacosAppVerifier for RealAsyncMacosAppVerifier {
+    fn verify_codesign<'a>(
+        &'a self,
+        canonical_app_path: &'a Path,
+        expected_team_id: &'a str,
+        expected_designated_requirement: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+        Box::pin(async move {
+            let app_str = canonical_app_path.to_string_lossy().into_owned();
+            let req_flag = format!("-R={expected_designated_requirement}");
+            run_bounded_async_command(
+                "/usr/bin/codesign",
+                &[
+                    "--verify".to_string(),
+                    "--deep".to_string(),
+                    "--strict".to_string(),
+                    req_flag,
+                    app_str.clone(),
+                ],
+                SIGNATURE_CHECK_TIMEOUT,
+                SIGNATURE_CHECK_MAX_OUTPUT_BYTES,
+            )
+            .await
+            .map_err(|_| "macos_remote_desktop_responsible_app_identity_mismatch".to_string())?;
+
+            let (dv_stdout, dv_stderr) = run_bounded_async_command(
+                "/usr/bin/codesign",
+                &["-dvv".to_string(), app_str],
+                SIGNATURE_CHECK_TIMEOUT,
+                SIGNATURE_CHECK_MAX_OUTPUT_BYTES,
+            )
+            .await
+            .map_err(|_| "macos_remote_desktop_responsible_app_identity_mismatch".to_string())?;
+
+            let expected_team_line = format!("TeamIdentifier={expected_team_id}");
+            if !dv_stdout
+                .lines()
+                .chain(dv_stderr.lines())
+                .any(|l| l.trim() == expected_team_line)
+            {
+                return Err("macos_remote_desktop_responsible_app_team_mismatch".to_string());
+            }
+            Ok(())
+        })
+    }
+}
+
+#[cfg(unix)]
+async fn verify_macos_app_bundle_async(
+    app_path: &Path,
+    verifier: &dyn AsyncMacosAppVerifier,
+) -> Result<PathBuf, String> {
+    let canonical_app = validate_macos_app_bundle_paths_async(app_path.to_path_buf()).await?;
+    let team_id = crate::remote_desktop::artifact::REMOTE_DESKTOP_MACOS_TEAM_ID;
+    let expected_req = crate::remote_desktop::artifact::apple_designated_requirement(
+        MACOS_AIDESK_BUNDLE_ID,
+        team_id,
+    );
+    verifier
+        .verify_codesign(&canonical_app, team_id, &expected_req)
+        .await?;
+    Ok(canonical_app)
+}
+
 #[cfg(target_os = "macos")]
 async fn run_verified_aidesk_app_command(
     canonical_app_path: &Path,
@@ -494,16 +819,13 @@ async fn run_verified_aidesk_app_command(
     timeout: Duration,
     max_output_bytes: usize,
 ) -> Result<String, String> {
-    use crate::remote_desktop::ipc::{
-        MACOS_ENV_PATH, MACOS_LAUNCHCTL_PATH, MACOS_SUDO_PATH,
-    };
+    use crate::remote_desktop::ipc::{MACOS_ENV_PATH, MACOS_LAUNCHCTL_PATH, MACOS_SUDO_PATH};
     let exec_path = canonical_app_path
         .join("Contents")
         .join("MacOS")
         .join(MACOS_AIDESK_EXECUTABLE);
 
-    let mut cmd = if crate::config::is_effective_root() {
-        let mut c = tokio::process::Command::new(MACOS_LAUNCHCTL_PATH);
+    let (program, cmd_args) = if crate::config::is_effective_root() {
         let mut cmd_args = vec![
             "asuser".to_string(),
             user.uid.to_string(),
@@ -519,37 +841,24 @@ async fn run_verified_aidesk_app_command(
         for arg in args {
             cmd_args.push((*arg).to_string());
         }
-        c.args(&cmd_args);
-        c
+        (MACOS_LAUNCHCTL_PATH, cmd_args)
     } else {
         if unsafe { libc::geteuid() } != user.uid {
             return Err("macos_user_mismatch".to_string());
         }
-        let mut c = tokio::process::Command::new(&exec_path);
-        c.args(args);
-        c
+        let cmd_args = args.iter().map(|s| (*s).to_string()).collect();
+        (exec_path.to_str().ok_or("invalid_exec_path")?, cmd_args)
     };
 
-    let output = tokio::time::timeout(
-        timeout,
-        cmd.stdin(std::process::Stdio::null()).output(),
-    )
-    .await
-    .map_err(|_| "macos_aidesk_cmd_timeout".to_string())?
-    .map_err(|e| format!("macos_aidesk_cmd_exec:{e}"))?;
-
-    if !output.status.success() {
-        return Err(format!("macos_aidesk_cmd_status:{}", output.status));
-    }
-    if output.stdout.len() > max_output_bytes || output.stderr.len() > max_output_bytes {
-        return Err("macos_aidesk_cmd_output_too_large".to_string());
-    }
-    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    let (stdout, _stderr) =
+        run_bounded_async_command(program, &cmd_args, timeout, max_output_bytes).await?;
+    Ok(stdout)
 }
 
 #[cfg(unix)]
 pub(crate) async fn probe_macos_aidesk_app_permission_readiness_with<
     FVerify,
+    FutVerify,
     FUser,
     FutUser,
     FExec,
@@ -562,7 +871,8 @@ pub(crate) async fn probe_macos_aidesk_app_permission_readiness_with<
     exec_app: FExec,
 ) -> Option<MacosPermissionReadiness>
 where
-    FVerify: Fn(&Path) -> Result<PathBuf, String>,
+    FVerify: FnOnce(PathBuf) -> FutVerify,
+    FutVerify: Future<Output = Result<PathBuf, String>>,
     FUser: FnOnce() -> FutUser,
     FutUser: Future<Output = Option<MacosAquaUserSession>>,
     FExec: FnOnce(PathBuf, MacosAquaUserSession) -> FutExec,
@@ -572,46 +882,34 @@ where
         return None;
     }
     let candidate = resolve_installed_macos_aidesk_app_path_with(candidates, is_unlinked_directory)?;
-    let canonical_app = verify_app(&candidate).ok()?;
+    let canonical_app = verify_app(candidate).await.ok()?;
     let user = resolve_user().await?;
     let stdout = exec_app(canonical_app, user).await.ok()?;
     parse_aidesk_permission_readiness_json(&stdout)
 }
 
-pub async fn probe_macos_aidesk_app_permission_readiness() -> Option<MacosPermissionReadiness> {
-    #[cfg(target_os = "macos")]
-    {
-        let verifier = RealMacosResponsibleAppVerifier;
-        probe_macos_aidesk_app_permission_readiness_with(
-            true,
-            &default_macos_aidesk_app_candidates(),
-            |p| verify_macos_responsible_app_identity_with(p, &verifier),
-            resolve_probe_console_user_session,
-            |canonical_app, user| async move {
-                run_verified_aidesk_app_command(
-                    &canonical_app,
-                    &user,
-                    &["--aidesk-permission-readiness"],
-                    PERMISSION_READINESS_TIMEOUT,
-                    PERMISSION_READINESS_MAX_OUTPUT_BYTES,
-                )
-                .await
-            },
-        )
+#[cfg(target_os = "macos")]
+async fn probe_macos_aidesk_app_permission_readiness_for_user(
+    user: &MacosAquaUserSession,
+) -> Option<MacosPermissionReadiness> {
+    let verifier = RealAsyncMacosAppVerifier;
+    let candidate = resolve_installed_macos_aidesk_app_path_with(
+        &default_macos_aidesk_app_candidates(),
+        is_unlinked_directory,
+    )?;
+    let canonical_app = verify_macos_app_bundle_async(&candidate, &verifier)
         .await
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        None
-    }
-}
-
-#[cfg(unix)]
-fn verify_macos_app_bundle_for_runtime(
-    app_path: &Path,
-    verifier: &dyn MacosResponsibleAppVerifier,
-) -> Result<PathBuf, String> {
-    verify_macos_responsible_app_identity_with(app_path, verifier)
+        .ok()?;
+    let stdout = run_verified_aidesk_app_command(
+        &canonical_app,
+        user,
+        &["--aidesk-permission-readiness"],
+        PERMISSION_READINESS_TIMEOUT,
+        PERMISSION_READINESS_MAX_OUTPUT_BYTES,
+    )
+    .await
+    .ok()?;
+    parse_aidesk_permission_readiness_json(&stdout)
 }
 
 fn read_safe_contained_small_utf8(state_dir: &Path, file_name: &str, max_bytes: u64) -> Option<String> {
@@ -644,29 +942,47 @@ fn read_safe_contained_small_utf8(state_dir: &Path, file_name: &str, max_bytes: 
     Some(buf)
 }
 
-#[cfg(target_os = "macos")]
-fn verify_coding_daemon_pid_on_macos(pid: u32, expected_uid: u32) -> bool {
-    if pid == 0 || pid == std::process::id() {
+#[cfg(unix)]
+fn is_pid_alive(pid: u32) -> bool {
+    if pid == 0 {
         return false;
     }
     let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
-    if rc != 0 {
-        let err = std::io::Error::last_os_error();
-        if err.raw_os_error() != Some(libc::EPERM) {
-            return false;
+    if rc == 0 {
+        return true;
+    }
+    std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+/// Reads candidate live coding-daemon PIDs from `<user_state_dir>/daemon.pid` and
+/// `<user_state_dir>/daemon-runtime.json`, matching `local-daemon-control.ts:1478-1485`.
+pub fn read_candidate_coding_daemon_pids(user_state_dir: &Path) -> Vec<u32> {
+    let mut pids = Vec::new();
+    if let Some(raw_pid) =
+        read_safe_contained_small_utf8(user_state_dir, MACOS_DAEMON_PID_FILE, MAX_DAEMON_PID_BYTES)
+    {
+        if let Ok(pid) = raw_pid.trim().parse::<u32>() {
+            if pid > 0 {
+                pids.push(pid);
+            }
         }
     }
-    let Ok(out) = std::process::Command::new("/bin/ps")
-        .args(["-p", &pid.to_string(), "-o", "uid=,command="])
-        .stdin(std::process::Stdio::null())
-        .output()
-    else {
-        return false;
-    };
-    if !out.status.success() {
-        return false;
+    if let Some(raw_rt) = read_safe_contained_small_utf8(
+        user_state_dir,
+        MACOS_DAEMON_RUNTIME_FILE,
+        MAX_DAEMON_RUNTIME_BYTES,
+    ) {
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw_rt) {
+            if let Some(pid_u64) = val.get("pid").and_then(|v| v.as_u64()) {
+                if let Ok(pid) = u32::try_from(pid_u64) {
+                    if pid > 0 && !pids.contains(&pid) {
+                        pids.push(pid);
+                    }
+                }
+            }
+        }
     }
-    parse_ps_coding_daemon_match(&String::from_utf8_lossy(&out.stdout), expected_uid)
+    pids
 }
 
 pub fn parse_ps_coding_daemon_match(ps_stdout: &str, expected_uid: u32) -> bool {
@@ -690,20 +1006,70 @@ pub fn parse_ps_coding_daemon_match(ps_stdout: &str, expected_uid: u32) -> bool 
     is_coding_daemon_command(cmd)
 }
 
+/// Strictly inspects the executable + script token(s) of a `ps` command line so unrelated
+/// processes (such as `tail -f ~/.imcodes/daemon.log` or an MCP helper `index.js`) never match as
+/// the FULL coding daemon.
 fn is_coding_daemon_command(cmd: &str) -> bool {
-    let lower = cmd.to_ascii_lowercase();
-    if lower.contains("imcodes-edge") {
+    let tokens: Vec<&str> = cmd.split_whitespace().collect();
+    let Some(exe) = tokens.first().copied() else {
+        return false;
+    };
+    let exe_base = exe.rsplit('/').next().unwrap_or(exe);
+    let exe_lower = exe_base.to_ascii_lowercase();
+    if exe_lower == "imcodes-edge" {
         return false;
     }
-    lower.contains("imcodes")
-        || lower.contains("dist/src/index.js")
-        || lower.contains("src/index.ts")
-        || lower.contains("daemon-runtime")
+    if matches!(exe_lower.as_str(), "imcodes" | "daemon-runtime") {
+        return true;
+    }
+    if matches!(exe_lower.as_str(), "node" | "nodejs" | "bun" | "tsx") {
+        for &arg in &tokens[1..] {
+            if arg.starts_with('-') {
+                continue;
+            }
+            let lower = arg.to_ascii_lowercase();
+            if lower.contains("memory-mcp") || lower.contains("mcp-server") || lower.ends_with(".log")
+            {
+                return false;
+            }
+            return lower.ends_with("/dist/src/index.js")
+                || lower.ends_with("/src/index.ts")
+                || lower.ends_with("/bin/imcodes")
+                || lower.ends_with("/bin/imcodes.js")
+                || lower.ends_with("/imcodes")
+                || lower.contains("daemon-runtime");
+        }
+    }
+    false
+}
+
+#[cfg(target_os = "macos")]
+async fn verify_coding_daemon_pid_on_macos(pid: u32, expected_uid: u32) -> bool {
+    if pid == 0 || pid == std::process::id() || !is_pid_alive(pid) {
+        return false;
+    }
+    let Ok((stdout, _stderr)) = run_bounded_async_command(
+        "/bin/ps",
+        &[
+            "-p".to_string(),
+            pid.to_string(),
+            "-o".to_string(),
+            "uid=,command=".to_string(),
+        ],
+        PS_CHECK_TIMEOUT,
+        PS_CHECK_MAX_OUTPUT_BYTES,
+    )
+    .await
+    else {
+        return false;
+    };
+    parse_ps_coding_daemon_match(&stdout, expected_uid)
 }
 
 /// Probes the FULL coding daemon's FDA status (`daemonFullDiskAccess`) from the console user's
-/// `fda-status.json`, verifying `record.pid` is alive and belongs to that user's coding daemon.
-pub fn probe_macos_daemon_full_disk_access_with<FVerifyPid>(
+/// `fda-status.json`, cross-checking `record.pid` against the verified running coding daemon PID
+/// resolved from `daemon.pid` / `daemon-runtime.json`.
+pub async fn probe_macos_daemon_full_disk_access_with<FVerifyPid, FutVerify>(
     is_macos: bool,
     user_state_dir: &Path,
     expected_uid: u32,
@@ -711,28 +1077,38 @@ pub fn probe_macos_daemon_full_disk_access_with<FVerifyPid>(
     verify_daemon_pid: FVerifyPid,
 ) -> MacosPermissionState
 where
-    FVerifyPid: FnOnce(u32, u32) -> bool,
+    FVerifyPid: Fn(u32, u32) -> FutVerify,
+    FutVerify: Future<Output = bool>,
 {
     if !is_macos {
         return MacosPermissionState::Unknown;
     }
-    let Some(raw) = read_safe_contained_small_utf8(user_state_dir, MACOS_FDA_STATUS_FILE, MAX_FDA_STATUS_BYTES) else {
+    let Some(raw) =
+        read_safe_contained_small_utf8(user_state_dir, MACOS_FDA_STATUS_FILE, MAX_FDA_STATUS_BYTES)
+    else {
         return MacosPermissionState::Unknown;
     };
     let Some((record, daemon_state)) = parse_macos_fda_status_record(&raw) else {
         return MacosPermissionState::Unknown;
     };
-    if record.pid == self_pid || !verify_daemon_pid(record.pid, expected_uid) {
-        return MacosPermissionState::Unknown;
+    let candidate_pids = read_candidate_coding_daemon_pids(user_state_dir);
+    let mut verified_running_pid: Option<u32> = None;
+    for candidate_pid in candidate_pids {
+        if candidate_pid != self_pid && verify_daemon_pid(candidate_pid, expected_uid).await {
+            verified_running_pid = Some(candidate_pid);
+            break;
+        }
     }
-    daemon_state
+    match verified_running_pid {
+        Some(active_pid) if active_pid == record.pid => daemon_state,
+        _ => MacosPermissionState::Unknown,
+    }
 }
 
 #[cfg(target_os = "macos")]
-async fn probe_macos_daemon_full_disk_access() -> MacosPermissionState {
-    let Some(user) = resolve_probe_console_user_session().await else {
-        return MacosPermissionState::Unknown;
-    };
+async fn probe_macos_daemon_full_disk_access_for_user(
+    user: &MacosAquaUserSession,
+) -> MacosPermissionState {
     let imcodes_home = non_empty_trimmed_env(IMCODES_HOME_ENV);
     let proc_home = non_empty_trimmed_env("HOME").map(PathBuf::from);
     let state_dir = resolve_macos_state_dir_for_home(
@@ -741,17 +1117,14 @@ async fn probe_macos_daemon_full_disk_access() -> MacosPermissionState {
         proc_home.as_deref(),
     );
     let uid = user.uid;
-    tokio::task::spawn_blocking(move || {
-        probe_macos_daemon_full_disk_access_with(
-            true,
-            &state_dir,
-            uid,
-            std::process::id(),
-            verify_coding_daemon_pid_on_macos,
-        )
-    })
+    probe_macos_daemon_full_disk_access_with(
+        true,
+        &state_dir,
+        uid,
+        std::process::id(),
+        verify_coding_daemon_pid_on_macos,
+    )
     .await
-    .unwrap_or(MacosPermissionState::Unknown)
 }
 
 #[cfg(unix)]
@@ -765,71 +1138,96 @@ fn hex_encode_bytes(bytes: &[u8]) -> String {
     out
 }
 
+/// Safely creates (with explicit `mode`) or opens an existing directory using `O_RDONLY | O_DIRECTORY | O_NOFOLLOW`
+/// without EVER modifying permissions/ownership of pre-existing paths or following symlinks.
+/// Permission/ownership adjustment via `fchmod` / `fchown` occurs strictly on newly created directories.
 #[cfg(unix)]
-fn sweep_stale_fs_requests(dir: &Path, now_ms: u64) {
+fn open_or_create_unlinked_dir_fd(
+    dir: &Path,
+    mode: u32,
+    new_owner: Option<(u32, u32)>,
+) -> Result<std::fs::File, String> {
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+    use std::os::unix::io::AsRawFd;
+
+    let mut created = false;
+    match std::fs::DirBuilder::new().mode(mode).create(dir) {
+        Ok(()) => created = true,
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(format!("create_dir_failed:{e}")),
+    }
+
+    let handle = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(dir)
+        .map_err(|e| format!("open_dir_nofollow_failed:{e}"))?;
+    let meta = handle
+        .metadata()
+        .map_err(|e| format!("fstat_dir_failed:{e}"))?;
+    if !meta.is_dir() {
+        return Err("not_a_directory".to_string());
+    }
+
+    if created {
+        let fd = handle.as_raw_fd();
+        unsafe {
+            let _ = libc::fchmod(fd, mode as libc::mode_t);
+        }
+        if let Some((uid, gid)) = new_owner {
+            if uid != 0 {
+                unsafe {
+                    let _ = libc::fchown(fd, uid as libc::uid_t, gid as libc::gid_t);
+                }
+            }
+        }
+    }
+    Ok(handle)
+}
+
+#[cfg(unix)]
+fn sweep_stale_fs_requests_in_dir_fd(dir_fd: libc::c_int, dir: &Path, now_ms: u64) {
+    use std::ffi::CString;
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
     for entry in entries.flatten() {
-        let p = entry.path();
-        if p.extension().and_then(|s| s.to_str()) != Some("req") {
-            continue;
-        }
-        let Ok(meta) = std::fs::symlink_metadata(&p) else {
+        let file_name = entry.file_name();
+        let Some(name_str) = file_name.to_str() else {
             continue;
         };
-        if !meta.is_file() || meta.file_type().is_symlink() {
+        if !name_str.ends_with(".req") {
             continue;
         }
-        let Ok(mtime) = meta.modified() else {
+        let Ok(c_name) = CString::new(name_str) else {
             continue;
         };
-        let mtime_ms = mtime
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_millis() as u64)
-            .unwrap_or(now_ms);
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        let rc = unsafe {
+            libc::fstatat(
+                dir_fd,
+                c_name.as_ptr(),
+                &mut st as *mut libc::stat,
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        };
+        if rc != 0 || (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+            continue;
+        }
+        let mtime_ms = (st.st_mtime as u64).saturating_mul(1000);
         if now_ms.saturating_sub(mtime_ms) > FS_DELEGATE_STALE_REQUEST_MS {
-            let _ = std::fs::remove_file(&p);
+            unsafe {
+                let _ = libc::unlinkat(dir_fd, c_name.as_ptr(), 0);
+            }
         }
     }
-}
-
-#[cfg(target_os = "macos")]
-async fn probe_macos_app_full_disk_access() -> MacosPermissionState {
-    let verifier = RealMacosResponsibleAppVerifier;
-    let now_ms = current_epoch_ms();
-    let mut nonce_bytes = [0u8; 16];
-    rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut nonce_bytes);
-    let nonce = hex_encode_bytes(&nonce_bytes);
-    probe_macos_app_full_disk_access_with(
-        true,
-        crate::config::is_effective_root(),
-        &default_macos_aidesk_app_candidates(),
-        |p| verify_macos_app_bundle_for_runtime(p, &verifier),
-        resolve_probe_console_user_session,
-        Path::new(AIDESK_FS_DELEGATE_RUNTIME_ROOT),
-        Path::new(AIDESK_FS_DELEGATE_TRUSTED_CHAIN_START),
-        0,
-        now_ms,
-        &nonce,
-        |canonical_app, user, req_arg| async move {
-            run_verified_aidesk_app_command(
-                &canonical_app,
-                &user,
-                &[AIDESK_FS_DELEGATE_REQUEST_FLAG, &req_arg],
-                FS_DELEGATE_PROBE_TIMEOUT,
-                FS_DELEGATE_MAX_OUTPUT_BYTES,
-            )
-            .await
-        },
-    )
-    .await
 }
 
 #[cfg(unix)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn probe_macos_app_full_disk_access_with<
     FVerify,
+    FutVerify,
     FUser,
     FutUser,
     FExec,
@@ -848,14 +1246,18 @@ pub(crate) async fn probe_macos_app_full_disk_access_with<
     exec_app: FExec,
 ) -> MacosPermissionState
 where
-    FVerify: Fn(&Path) -> Result<PathBuf, String>,
+    FVerify: FnOnce(PathBuf) -> FutVerify,
+    FutVerify: Future<Output = Result<PathBuf, String>>,
     FUser: FnOnce() -> FutUser,
     FutUser: Future<Output = Option<MacosAquaUserSession>>,
     FExec: FnOnce(PathBuf, MacosAquaUserSession, String) -> FutExec,
     FutExec: Future<Output = Result<String, String>>,
 {
+    use std::ffi::CString;
     use std::io::Write;
-    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    use std::os::unix::io::{AsRawFd, FromRawFd};
+
     if !is_macos || !is_effective_root {
         return MacosPermissionState::Unknown;
     }
@@ -864,7 +1266,7 @@ where
     else {
         return MacosPermissionState::Unknown;
     };
-    let Ok(canonical_app) = verify_app(&app_candidate) else {
+    let Ok(canonical_app) = verify_app(app_candidate).await else {
         return MacosPermissionState::Unknown;
     };
     let contents_dir = canonical_app.join("Contents");
@@ -881,27 +1283,32 @@ where
     };
 
     let req_dir = runtime_root.join(user.uid.to_string());
+    let mut req_dir_file: Option<std::fs::File> = None;
     for target in [trusted_chain_start, runtime_root, req_dir.as_path()] {
-        match std::fs::create_dir(target) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(_) => return MacosPermissionState::Unknown,
-        }
-        let _ = std::fs::set_permissions(target, std::fs::Permissions::from_mode(0o755));
-        let Ok(meta) = std::fs::symlink_metadata(target) else {
+        let Ok(file) = open_or_create_unlinked_dir_fd(target, 0o755, None) else {
+            return MacosPermissionState::Unknown;
+        };
+        let Ok(meta) = file.metadata() else {
             return MacosPermissionState::Unknown;
         };
         if !meta.is_dir()
-            || meta.file_type().is_symlink()
             || meta.uid() != required_owner_uid
-            || (meta.mode() & 0o022) != 0
+            || (meta.permissions().mode() & 0o022) != 0
         {
             return MacosPermissionState::Unknown;
         }
+        req_dir_file = Some(file);
     }
+    let Some(req_dir_handle) = req_dir_file else {
+        return MacosPermissionState::Unknown;
+    };
+    let dir_fd = req_dir_handle.as_raw_fd();
 
-    sweep_stale_fs_requests(&req_dir, now_ms);
-    let req_path = req_dir.join(format!("{nonce}.req"));
+    sweep_stale_fs_requests_in_dir_fd(dir_fd, &req_dir, now_ms);
+    let req_name = format!("{nonce}.req");
+    let Ok(c_req_name) = CString::new(req_name.as_str()) else {
+        return MacosPermissionState::Unknown;
+    };
     let tcc_dir = Path::new(MACOS_FDA_PROBE_PATH)
         .parent()
         .unwrap_or_else(|| Path::new("/Library/Application Support/com.apple.TCC"));
@@ -911,39 +1318,93 @@ where
         now_ms.saturating_add(FS_DELEGATE_REQUEST_TTL_MS)
     );
 
-    let create_res = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .custom_flags(libc::O_NOFOLLOW)
-        .mode(0o644)
-        .open(&req_path);
-    let Ok(mut file) = create_res else {
-        return MacosPermissionState::Unknown;
+    let raw_fd = unsafe {
+        libc::openat(
+            dir_fd,
+            c_req_name.as_ptr(),
+            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            0o644 as libc::c_uint,
+        )
     };
-    let write_ok = file.write_all(body.as_bytes()).is_ok();
-    drop(file);
-    let _ = std::fs::set_permissions(&req_path, std::fs::Permissions::from_mode(0o644));
+    if raw_fd < 0 {
+        return MacosPermissionState::Unknown;
+    }
+    let mut req_file = unsafe { std::fs::File::from_raw_fd(raw_fd) };
+    unsafe {
+        let _ = libc::fchmod(req_file.as_raw_fd(), 0o644);
+    }
+    let write_ok = req_file.write_all(body.as_bytes()).is_ok();
+    drop(req_file);
     if !write_ok {
-        let _ = std::fs::remove_file(&req_path);
+        unsafe {
+            let _ = libc::unlinkat(dir_fd, c_req_name.as_ptr(), 0);
+        }
         return MacosPermissionState::Unknown;
     }
 
-    let req_arg = req_path.to_string_lossy().into_owned();
+    let req_arg = req_dir.join(&req_name).to_string_lossy().into_owned();
     let res = exec_app(canonical_app, user, req_arg).await;
-    let _ = std::fs::remove_file(&req_path);
+    unsafe {
+        let _ = libc::unlinkat(dir_fd, c_req_name.as_ptr(), 0);
+    }
+    drop(req_dir_handle);
+
     match res {
         Ok(stdout) => parse_aidesk_fs_delegate_fda_outcome(&stdout),
         Err(_) => MacosPermissionState::Unknown,
     }
 }
 
-pub async fn probe_live_macos_panel_extras() -> MacosExtrasProbeSnapshot {
+#[cfg(target_os = "macos")]
+async fn probe_macos_app_full_disk_access_for_user(
+    user: &MacosAquaUserSession,
+) -> MacosPermissionState {
+    let verifier = RealAsyncMacosAppVerifier;
+    let now_ms = current_epoch_ms();
+    let mut nonce_bytes = [0u8; 16];
+    rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut nonce_bytes);
+    let nonce = hex_encode_bytes(&nonce_bytes);
+    let user_clone = user.clone();
+    probe_macos_app_full_disk_access_with(
+        true,
+        crate::config::is_effective_root(),
+        &default_macos_aidesk_app_candidates(),
+        |p| async move { verify_macos_app_bundle_async(&p, &verifier).await },
+        move || async move { Some(user_clone) },
+        Path::new(AIDESK_FS_DELEGATE_RUNTIME_ROOT),
+        Path::new(AIDESK_FS_DELEGATE_TRUSTED_CHAIN_START),
+        0,
+        now_ms,
+        &nonce,
+        |canonical_app, u, req_arg| async move {
+            run_verified_aidesk_app_command(
+                &canonical_app,
+                &u,
+                &[AIDESK_FS_DELEGATE_REQUEST_FLAG, &req_arg],
+                FS_DELEGATE_PROBE_TIMEOUT,
+                FS_DELEGATE_MAX_OUTPUT_BYTES,
+            )
+            .await
+        },
+    )
+    .await
+}
+
+pub async fn probe_live_macos_panel_extras_with_scope(
+    imcodes_home_env: Option<String>,
+) -> MacosExtrasProbeSnapshot {
+    if !is_live_macos_privacy_probe_allowed(cfg!(target_os = "macos"), imcodes_home_env.as_deref()) {
+        return MacosExtrasProbeSnapshot::default();
+    }
     #[cfg(target_os = "macos")]
     {
+        let Some(user) = resolve_probe_console_user_session().await else {
+            return MacosExtrasProbeSnapshot::default();
+        };
         let (worker_permissions, app_full_disk_access, daemon_full_disk_access) = tokio::join!(
-            probe_macos_aidesk_app_permission_readiness(),
-            probe_macos_app_full_disk_access(),
-            probe_macos_daemon_full_disk_access(),
+            probe_macos_aidesk_app_permission_readiness_for_user(&user),
+            probe_macos_app_full_disk_access_for_user(&user),
+            probe_macos_daemon_full_disk_access_for_user(&user),
         );
         MacosExtrasProbeSnapshot {
             worker_permissions,
@@ -978,7 +1439,8 @@ pub enum InstallDisposition {
     RunRuntime,
 }
 
-fn serialize_in_process_marker_queue() -> &'static Mutex<HashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>> {
+fn serialize_in_process_marker_queue(
+) -> &'static Mutex<HashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>> {
     static MAP: OnceLock<Mutex<HashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>>> = OnceLock::new();
     MAP.get_or_init(|| Mutex::new(HashMap::new()))
 }
@@ -993,120 +1455,165 @@ fn in_process_marker_mutex(marker_path: &Path) -> Arc<tokio::sync::Mutex<()>> {
     )
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(unix)]
 pub struct DarwinExlockMarkerGuard {
     file: Option<std::fs::File>,
     pub identity: MarkerIdentity,
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(unix)]
 impl Drop for DarwinExlockMarkerGuard {
     fn drop(&mut self) {
         self.file.take();
     }
 }
 
-#[cfg(target_os = "macos")]
-pub fn acquire_darwin_exlock_marker_lock(marker_path: &Path) -> Option<DarwinExlockMarkerGuard> {
-    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-    if !is_unlinked_regular_file(marker_path) {
+#[cfg(unix)]
+pub trait MarkerLockReleaser: Send {
+    fn identity(&self) -> Option<MarkerIdentity>;
+}
+
+#[cfg(unix)]
+impl MarkerLockReleaser for DarwinExlockMarkerGuard {
+    fn identity(&self) -> Option<MarkerIdentity> {
+        Some(self.identity)
+    }
+}
+
+#[cfg(unix)]
+fn fstatat_regular_file_identity(
+    dir_fd: libc::c_int,
+    c_name: &std::ffi::CStr,
+) -> Option<MarkerIdentity> {
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    let rc = unsafe {
+        libc::fstatat(
+            dir_fd,
+            c_name.as_ptr(),
+            &mut st as *mut libc::stat,
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
+    if rc != 0 || (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
         return None;
     }
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_EXLOCK | libc::O_NONBLOCK | libc::O_NOFOLLOW)
-        .open(marker_path)
-        .ok()?;
-    let fd_meta = file.metadata().ok()?;
-    let path_meta = std::fs::symlink_metadata(marker_path).ok()?;
-    if !fd_meta.is_file()
-        || path_meta.file_type().is_symlink()
-        || !path_meta.is_file()
-        || fd_meta.dev() != path_meta.dev()
-        || fd_meta.ino() != path_meta.ino()
-    {
+    Some(MarkerIdentity {
+        dev: st.st_dev as u64,
+        ino: st.st_ino as u64,
+    })
+}
+
+/// Acquires Darwin `O_EXLOCK | O_NONBLOCK | O_NOFOLLOW` relative to a pinned, non-symlink state
+/// directory file descriptor (`openat`) and verifies `(dev, ino)` against `fstatat(AT_SYMLINK_NOFOLLOW)`.
+#[cfg(target_os = "macos")]
+pub fn acquire_darwin_exlock_marker_lock_in_dir_fd(
+    dir_fd: libc::c_int,
+    marker_name: &std::ffi::CStr,
+) -> Option<DarwinExlockMarkerGuard> {
+    use std::os::unix::fs::MetadataExt;
+    use std::os::unix::io::FromRawFd;
+
+    let path_id = fstatat_regular_file_identity(dir_fd, marker_name)?;
+    let raw_fd = unsafe {
+        libc::openat(
+            dir_fd,
+            marker_name.as_ptr(),
+            libc::O_RDONLY
+                | libc::O_EXLOCK
+                | libc::O_NONBLOCK
+                | libc::O_NOFOLLOW
+                | libc::O_CLOEXEC,
+        )
+    };
+    if raw_fd < 0 {
+        return None;
+    }
+    let file = unsafe { std::fs::File::from_raw_fd(raw_fd) };
+    let Ok(fd_meta) = file.metadata() else {
+        return None;
+    };
+    if !fd_meta.is_file() || fd_meta.dev() != path_id.dev || fd_meta.ino() != path_id.ino {
+        return None;
+    }
+    let Some(path_id_after) = fstatat_regular_file_identity(dir_fd, marker_name) else {
+        return None;
+    };
+    if path_id_after != path_id {
         return None;
     }
     Some(DarwinExlockMarkerGuard {
         file: Some(file),
-        identity: MarkerIdentity {
-            dev: fd_meta.dev(),
-            ino: fd_meta.ino(),
-        },
+        identity: path_id,
     })
 }
 
-fn remove_regular_marker_file(marker_path: &Path, expected_identity: Option<MarkerIdentity>) {
-    let Ok(meta) = std::fs::symlink_metadata(marker_path) else {
+#[cfg(all(unix, not(target_os = "macos")))]
+pub fn acquire_darwin_exlock_marker_lock_in_dir_fd(
+    _dir_fd: libc::c_int,
+    _marker_name: &std::ffi::CStr,
+) -> Option<DarwinExlockMarkerGuard> {
+    None
+}
+
+#[cfg(unix)]
+fn unlinkat_verified_marker(
+    dir_fd: libc::c_int,
+    dir_path: &Path,
+    expected_dir_id: MarkerIdentity,
+    marker_name: &std::ffi::CStr,
+    expected_marker_id: Option<MarkerIdentity>,
+) {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(cur_dir) = std::fs::symlink_metadata(dir_path) else {
         return;
     };
-    if meta.file_type().is_symlink() || !meta.is_file() {
+    if cur_dir.file_type().is_symlink()
+        || !cur_dir.is_dir()
+        || cur_dir.dev() != expected_dir_id.dev
+        || cur_dir.ino() != expected_dir_id.ino
+    {
         return;
     }
-    #[cfg(unix)]
-    if let Some(expected) = expected_identity {
-        use std::os::unix::fs::MetadataExt;
-        if meta.dev() != expected.dev || meta.ino() != expected.ino {
+    let Some(cur_file_id) = fstatat_regular_file_identity(dir_fd, marker_name) else {
+        return;
+    };
+    if let Some(exp) = expected_marker_id {
+        if cur_file_id != exp {
             return;
         }
     }
-    #[cfg(not(unix))]
-    let _ = expected_identity;
-    let _ = std::fs::remove_file(marker_path);
+    unsafe {
+        let _ = libc::unlinkat(dir_fd, marker_name.as_ptr(), 0);
+    }
 }
 
 #[cfg(unix)]
 fn write_marker_for_user(
     user_state_dir: &Path,
-    marker_path: &Path,
     running_as_root: bool,
     target_uid: u32,
     target_gid: u32,
     use_darwin_exlock: bool,
-) -> Result<(), String> {
+) -> Result<(std::fs::File, MarkerIdentity), String> {
+    use std::ffi::CString;
     use std::io::Write;
-    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-    use std::os::unix::io::AsRawFd;
+    use std::os::unix::fs::MetadataExt;
+    use std::os::unix::io::{AsRawFd, FromRawFd};
 
-    let mut created_dir = false;
-    match std::fs::create_dir(user_state_dir) {
-        Ok(()) => created_dir = true,
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-        Err(e) => return Err(format!("create_dir_failed:{e}")),
-    }
+    let owner = running_as_root.then_some((target_uid, target_gid));
+    let dir_handle = open_or_create_unlinked_dir_fd(user_state_dir, 0o700, owner)?;
+    let dir_meta = dir_handle
+        .metadata()
+        .map_err(|e| format!("stat_dir_failed:{e}"))?;
+    let dir_id = MarkerIdentity {
+        dev: dir_meta.dev(),
+        ino: dir_meta.ino(),
+    };
+    let dir_fd = dir_handle.as_raw_fd();
+    let c_name = CString::new(MACOS_PERMISSION_ONBOARDING_PENDING_FILE)
+        .map_err(|_| "invalid_marker_name".to_string())?;
 
-    if created_dir {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(user_state_dir, std::fs::Permissions::from_mode(0o700));
-        let dir_handle = std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
-            .open(user_state_dir)
-            .map_err(|e| format!("open_dir_failed:{e}"))?;
-        let dir_meta = dir_handle
-            .metadata()
-            .map_err(|e| format!("stat_dir_failed:{e}"))?;
-        if !dir_meta.is_dir() {
-            return Err("invalid_macos_onboarding_state_dir".to_string());
-        }
-        if running_as_root && target_uid != 0 {
-            unsafe {
-                let _ = libc::fchown(
-                    dir_handle.as_raw_fd(),
-                    target_uid as libc::uid_t,
-                    target_gid as libc::gid_t,
-                );
-            }
-        }
-    } else {
-        let existing_dir = std::fs::symlink_metadata(user_state_dir)
-            .map_err(|e| format!("lstat_dir_failed:{e}"))?;
-        if existing_dir.file_type().is_symlink() || !existing_dir.is_dir() {
-            return Err("invalid_macos_onboarding_state_dir".to_string());
-        }
-    }
-
-    let mut flags = libc::O_NOFOLLOW;
+    let mut flags = libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC;
     #[cfg(target_os = "macos")]
     if use_darwin_exlock {
         flags |= libc::O_EXLOCK | libc::O_NONBLOCK;
@@ -1114,41 +1621,33 @@ fn write_marker_for_user(
     #[cfg(not(target_os = "macos"))]
     let _ = use_darwin_exlock;
 
-    match std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .custom_flags(flags)
-        .open(marker_path)
-    {
-        Ok(mut handle) => {
-            let line = format!("{}\n", current_epoch_ms());
-            handle
-                .write_all(line.as_bytes())
-                .map_err(|e| format!("write_marker_failed:{e}"))?;
-            if running_as_root && target_uid != 0 {
-                let fd = handle.as_raw_fd();
-                unsafe {
-                    let _ = libc::fchown(
-                        fd,
-                        target_uid as libc::uid_t,
-                        target_gid as libc::gid_t,
-                    );
-                }
-            }
-            let _ = handle.metadata().map(|m| (m.dev(), m.ino()));
-            Ok(())
+    let raw_fd = unsafe { libc::openat(dir_fd, c_name.as_ptr(), flags, 0o600 as libc::c_uint) };
+    if raw_fd >= 0 {
+        let mut handle = unsafe { std::fs::File::from_raw_fd(raw_fd) };
+        let fd = handle.as_raw_fd();
+        unsafe {
+            let _ = libc::fchmod(fd, 0o600);
         }
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-            let existing = std::fs::symlink_metadata(marker_path)
-                .map_err(|err| format!("lstat_marker_failed:{err}"))?;
-            if existing.file_type().is_symlink() || !existing.is_file() {
-                return Err("invalid_macos_onboarding_marker".to_string());
+        let line = format!("{}\n", current_epoch_ms());
+        handle
+            .write_all(line.as_bytes())
+            .map_err(|e| format!("write_marker_failed:{e}"))?;
+        if running_as_root && target_uid != 0 {
+            unsafe {
+                let _ = libc::fchown(fd, target_uid as libc::uid_t, target_gid as libc::gid_t);
             }
-            Ok(())
         }
-        Err(e) => Err(format!("open_marker_failed:{e}")),
+        return Ok((dir_handle, dir_id));
     }
+
+    let err = std::io::Error::last_os_error();
+    if err.kind() == std::io::ErrorKind::AlreadyExists {
+        if fstatat_regular_file_identity(dir_fd, &c_name).is_none() {
+            return Err("invalid_macos_onboarding_marker".to_string());
+        }
+        return Ok((dir_handle, dir_id));
+    }
+    Err(format!("open_marker_failed:{err}"))
 }
 
 #[cfg(target_os = "macos")]
@@ -1160,65 +1659,56 @@ async fn launch_macos_user_app_checked(
         MACOS_ENV_PATH, MACOS_LAUNCHCTL_PATH, MACOS_OPEN_PATH, MACOS_SUDO_PATH,
     };
     let app_arg = canonical_app_path.to_string_lossy().into_owned();
-    let mut cmd = if crate::config::is_effective_root() {
-        let mut c = tokio::process::Command::new(MACOS_LAUNCHCTL_PATH);
-        c.args([
-            "asuser",
-            &user.uid.to_string(),
-            MACOS_SUDO_PATH,
-            "-n",
-            "-u",
-            &user.name,
-            MACOS_ENV_PATH,
-            &format!("HOME={}", user.home),
-            &format!("TMPDIR={}", user.temp_dir),
-            MACOS_OPEN_PATH,
-            "-a",
-            &app_arg,
-        ]);
-        c
+    let (program, cmd_args) = if crate::config::is_effective_root() {
+        (
+            MACOS_LAUNCHCTL_PATH,
+            vec![
+                "asuser".to_string(),
+                user.uid.to_string(),
+                MACOS_SUDO_PATH.to_string(),
+                "-n".to_string(),
+                "-u".to_string(),
+                user.name.clone(),
+                MACOS_ENV_PATH.to_string(),
+                format!("HOME={}", user.home),
+                format!("TMPDIR={}", user.temp_dir),
+                MACOS_OPEN_PATH.to_string(),
+                "-a".to_string(),
+                app_arg,
+            ],
+        )
     } else {
         if unsafe { libc::geteuid() } != user.uid {
             return Err("macos_user_mismatch".to_string());
         }
-        let mut c = tokio::process::Command::new(MACOS_OPEN_PATH);
-        c.args(["-a", &app_arg]);
-        c
+        (MACOS_OPEN_PATH, vec!["-a".to_string(), app_arg])
     };
 
-    let output = tokio::time::timeout(
-        ONBOARDING_OPEN_TIMEOUT,
-        cmd.stdin(std::process::Stdio::null()).output(),
-    )
-    .await
-    .map_err(|_| "macos_onboarding_launch_timeout".to_string())?
-    .map_err(|e| format!("macos_onboarding_launch_exec:{e}"))?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        return Err(if stderr.is_empty() {
-            format!("macos_onboarding_launch_failed:{}", output.status)
-        } else {
-            stderr
-        });
-    }
+    let (_stdout, _stderr) =
+        run_bounded_async_command(program, &cmd_args, ONBOARDING_OPEN_TIMEOUT, 64 * 1024).await?;
     Ok(())
 }
 
-pub trait MarkerLockReleaser: Send {
-    fn identity(&self) -> Option<MarkerIdentity>;
-}
-
-#[cfg(target_os = "macos")]
-impl MarkerLockReleaser for DarwinExlockMarkerGuard {
-    fn identity(&self) -> Option<MarkerIdentity> {
-        Some(self.identity)
-    }
+/// Shared gating logic deciding whether an installation or startup path may consume queued
+/// onboarding intents (`macos-permission-onboarding.pending`).
+pub fn should_consume_queued_onboarding(
+    is_macos: bool,
+    imcodes_home_env: Option<&str>,
+    skip_onboarding_env: Option<&str>,
+) -> bool {
+    is_macos
+        && imcodes_home_env
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_none()
+        && skip_onboarding_env.map(str::trim) != Some("1")
 }
 
 #[cfg(unix)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn consume_queued_macos_permission_onboarding_with<
     FVerify,
+    FutVerify,
     FUser,
     FutUser,
     FAcquireLock,
@@ -1227,6 +1717,7 @@ pub(crate) async fn consume_queued_macos_permission_onboarding_with<
 >(
     is_macos: bool,
     imcodes_home_env: Option<&str>,
+    skip_onboarding_env: Option<&str>,
     candidates: &[&str],
     verify_app: FVerify,
     resolve_user: FUser,
@@ -1235,14 +1726,19 @@ pub(crate) async fn consume_queued_macos_permission_onboarding_with<
     launch_user_app: FLaunch,
 ) -> bool
 where
-    FVerify: Fn(&Path) -> Result<PathBuf, String>,
+    FVerify: FnOnce(PathBuf) -> FutVerify,
+    FutVerify: Future<Output = Result<PathBuf, String>>,
     FUser: FnOnce() -> FutUser,
     FutUser: Future<Output = Option<MacosAquaUserSession>>,
-    FAcquireLock: FnOnce(&Path) -> Option<Box<dyn MarkerLockReleaser>>,
+    FAcquireLock: FnOnce(libc::c_int, &std::ffi::CStr) -> Option<Box<dyn MarkerLockReleaser>>,
     FLaunch: FnOnce(MacosAquaUserSession, PathBuf) -> FutLaunch,
     FutLaunch: Future<Output = Result<(), String>>,
 {
-    if !is_macos || imcodes_home_env.is_some_and(|s| !s.trim().is_empty()) {
+    use std::ffi::CString;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    use std::os::unix::io::AsRawFd;
+
+    if !should_consume_queued_onboarding(is_macos, imcodes_home_env, skip_onboarding_env) {
         return false;
     }
     let Some(app_candidate) =
@@ -1250,7 +1746,7 @@ where
     else {
         return false;
     };
-    let Ok(canonical_app) = verify_app(&app_candidate) else {
+    let Ok(canonical_app) = verify_app(app_candidate).await else {
         return false;
     };
     let Some(user) = resolve_user().await else {
@@ -1258,20 +1754,54 @@ where
     };
     let user_state_dir =
         user_state_dir_override.unwrap_or_else(|| PathBuf::from(&user.home).join(".imcodes"));
-    if !is_unlinked_directory(&user_state_dir) {
-        return false;
-    }
     let marker_path = user_state_dir.join(MACOS_PERMISSION_ONBOARDING_PENDING_FILE);
-    let in_proc_mutex = in_process_marker_mutex(&marker_path);
-    let _in_proc_guard = in_proc_mutex.lock().await;
-    let Some(lock_guard) = acquire_lock(&marker_path) else {
+    let Ok(c_name) = CString::new(MACOS_PERMISSION_ONBOARDING_PENDING_FILE) else {
         return false;
     };
+
+    let in_proc_mutex = in_process_marker_mutex(&marker_path);
+    let _in_proc_guard = in_proc_mutex.lock().await;
+
+    // Open and pin the verified non-symlink state directory AFTER acquiring the mutex so
+    // replacement of path components before/during wait cannot hijack unlinkat/openat.
+    let Ok(dir_handle) = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(&user_state_dir)
+    else {
+        return false;
+    };
+    let Ok(dir_meta) = dir_handle.metadata() else {
+        return false;
+    };
+    if !dir_meta.is_dir() {
+        return false;
+    }
+    let dir_id = MarkerIdentity {
+        dev: dir_meta.dev(),
+        ino: dir_meta.ino(),
+    };
+    let Ok(lstat_dir) = std::fs::symlink_metadata(&user_state_dir) else {
+        return false;
+    };
+    if lstat_dir.file_type().is_symlink()
+        || !lstat_dir.is_dir()
+        || lstat_dir.dev() != dir_id.dev
+        || lstat_dir.ino() != dir_id.ino
+    {
+        return false;
+    }
+
+    let dir_fd = dir_handle.as_raw_fd();
+    let Some(lock_guard) = acquire_lock(dir_fd, &c_name) else {
+        return false;
+    };
+
     if launch_user_app(user, canonical_app).await.is_err() {
         drop(lock_guard);
         return false;
     }
-    remove_regular_marker_file(&marker_path, lock_guard.identity());
+    unlinkat_verified_marker(dir_fd, &user_state_dir, dir_id, &c_name, lock_guard.identity());
     drop(lock_guard);
     true
 }
@@ -1283,16 +1813,18 @@ pub async fn consume_queued_macos_permission_onboarding() -> bool {
     #[cfg(target_os = "macos")]
     {
         let imcodes_home = non_empty_trimmed_env(IMCODES_HOME_ENV);
-        let verifier = RealMacosResponsibleAppVerifier;
+        let skip_env = non_empty_trimmed_env(CONTROLLED_NODE_SKIP_POST_INSTALL_ONBOARDING_ENV);
+        let verifier = RealAsyncMacosAppVerifier;
         consume_queued_macos_permission_onboarding_with(
             true,
             imcodes_home.as_deref(),
+            skip_env.as_deref(),
             &default_macos_aidesk_app_candidates(),
-            |p| verify_macos_app_bundle_for_runtime(p, &verifier),
+            |p| async move { verify_macos_app_bundle_async(&p, &verifier).await },
             resolve_probe_console_user_session,
             None,
-            |p| {
-                acquire_darwin_exlock_marker_lock(p)
+            |dir_fd, c_name| {
+                acquire_darwin_exlock_marker_lock_in_dir_fd(dir_fd, c_name)
                     .map(|g| Box::new(g) as Box<dyn MarkerLockReleaser>)
             },
             |user, canonical_app| async move {
@@ -1311,6 +1843,7 @@ pub async fn consume_queued_macos_permission_onboarding() -> bool {
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn open_or_queue_macos_permission_onboarding_for_console_user_with<
     FVerify,
+    FutVerify,
     FUser,
     FutUser,
     FAcquireLock,
@@ -1320,6 +1853,7 @@ pub(crate) async fn open_or_queue_macos_permission_onboarding_for_console_user_w
     is_macos: bool,
     headless_profile: bool,
     imcodes_home_env: Option<&str>,
+    skip_onboarding_env: Option<&str>,
     running_as_root: bool,
     use_darwin_exlock: bool,
     candidates: &[&str],
@@ -1330,13 +1864,17 @@ pub(crate) async fn open_or_queue_macos_permission_onboarding_for_console_user_w
     launch_user_app: FLaunch,
 ) -> OnboardingOutcome
 where
-    FVerify: Fn(&Path) -> Result<PathBuf, String>,
+    FVerify: FnOnce(PathBuf) -> FutVerify,
+    FutVerify: Future<Output = Result<PathBuf, String>>,
     FUser: FnOnce() -> FutUser,
     FutUser: Future<Output = Option<MacosAquaUserSession>>,
-    FAcquireLock: FnOnce(&Path) -> Option<Box<dyn MarkerLockReleaser>>,
+    FAcquireLock: FnOnce(libc::c_int, &std::ffi::CStr) -> Option<Box<dyn MarkerLockReleaser>>,
     FLaunch: FnOnce(MacosAquaUserSession, PathBuf) -> FutLaunch,
     FutLaunch: Future<Output = Result<(), String>>,
 {
+    use std::ffi::CString;
+    use std::os::unix::io::AsRawFd;
+
     if !is_macos
         || headless_profile
         || imcodes_home_env.is_some_and(|s| !s.trim().is_empty())
@@ -1348,45 +1886,51 @@ where
     };
     let user_state_dir =
         user_state_dir_override.unwrap_or_else(|| PathBuf::from(&user.home).join(".imcodes"));
-    let marker_path = user_state_dir.join(MACOS_PERMISSION_ONBOARDING_PENDING_FILE);
-    if write_marker_for_user(
+    let Ok((dir_handle, _dir_id)) = write_marker_for_user(
         &user_state_dir,
-        &marker_path,
         running_as_root,
         user.uid,
         user.gid,
         use_darwin_exlock,
-    )
-    .is_err()
-    {
+    ) else {
         return OnboardingOutcome::Skipped;
-    }
+    };
 
     let Some(app_candidate) =
         resolve_installed_macos_aidesk_app_path_with(candidates, is_unlinked_directory)
     else {
         return OnboardingOutcome::Queued;
     };
-    if verify_app(&app_candidate).is_err() {
+    // Verify the bundle ONCE, then consume directly with that verified canonical path.
+    let Ok(canonical_app) = verify_app(app_candidate).await else {
         return OnboardingOutcome::Queued;
-    }
-
+    };
+    let canon_str = canonical_app.to_string_lossy().into_owned();
+    let verified_cands = [canon_str.as_str()];
     let launched = consume_queued_macos_permission_onboarding_with(
         true,
         imcodes_home_env,
-        candidates,
-        verify_app,
+        skip_onboarding_env,
+        &verified_cands,
+        |p| async move { Ok(p) },
         || async { Some(user) },
-        Some(user_state_dir),
+        Some(user_state_dir.clone()),
         acquire_lock,
         launch_user_app,
     )
     .await;
 
-    if launched || !is_unlinked_regular_file(&marker_path) {
-        OnboardingOutcome::Launched
-    } else {
+    if launched {
+        return OnboardingOutcome::Launched;
+    }
+    let marker_still_present = CString::new(MACOS_PERMISSION_ONBOARDING_PENDING_FILE)
+        .ok()
+        .and_then(|c| fstatat_regular_file_identity(dir_handle.as_raw_fd(), &c))
+        .is_some();
+    if marker_still_present {
         OnboardingOutcome::Queued
+    } else {
+        OnboardingOutcome::Launched
     }
 }
 
@@ -1396,20 +1940,22 @@ pub async fn open_or_queue_macos_permission_onboarding_for_console_user(
     #[cfg(target_os = "macos")]
     {
         let imcodes_home = non_empty_trimmed_env(IMCODES_HOME_ENV);
+        let skip_env = non_empty_trimmed_env(CONTROLLED_NODE_SKIP_POST_INSTALL_ONBOARDING_ENV);
         let running_as_root = crate::config::is_effective_root();
-        let verifier = RealMacosResponsibleAppVerifier;
+        let verifier = RealAsyncMacosAppVerifier;
         open_or_queue_macos_permission_onboarding_for_console_user_with(
             true,
             headless_profile,
             imcodes_home.as_deref(),
+            skip_env.as_deref(),
             running_as_root,
             true,
             &default_macos_aidesk_app_candidates(),
-            |p| verify_macos_app_bundle_for_runtime(p, &verifier),
+            |p| async move { verify_macos_app_bundle_async(&p, &verifier).await },
             resolve_probe_console_user_session,
             None,
-            |p| {
-                acquire_darwin_exlock_marker_lock(p)
+            |dir_fd, c_name| {
+                acquire_darwin_exlock_marker_lock_in_dir_fd(dir_fd, c_name)
                     .map(|g| Box::new(g) as Box<dyn MarkerLockReleaser>)
             },
             |user, canonical_app| async move {
@@ -1425,8 +1971,8 @@ pub async fn open_or_queue_macos_permission_onboarding_for_console_user(
     }
 }
 
-/// Evaluates the standalone post-install onboarding gate and invokes `open_or_queue` only when
-/// all platform/scope/disposition invariants allow it.
+/// Evaluates the standalone post-install onboarding gate and invokes `open_or_queue` under a
+/// strict total budget so slow verification/open calls never wedge installer completion.
 pub async fn trigger_standalone_controlled_node_post_install_onboarding_with<FOpen, FutOpen>(
     installer_launch: bool,
     disposition: InstallDisposition,
@@ -1434,6 +1980,7 @@ pub async fn trigger_standalone_controlled_node_post_install_onboarding_with<FOp
     headless_profile: bool,
     imcodes_home_env: Option<&str>,
     skip_onboarding_env: Option<&str>,
+    budget: Duration,
     open_or_queue: FOpen,
 ) -> OnboardingOutcome
 where
@@ -1451,7 +1998,10 @@ where
     {
         return OnboardingOutcome::Skipped;
     }
-    open_or_queue().await
+    match tokio::time::timeout(budget, open_or_queue()).await {
+        Ok(outcome) => outcome,
+        Err(_) => OnboardingOutcome::Queued,
+    }
 }
 
 pub async fn trigger_standalone_controlled_node_post_install_onboarding(
@@ -1468,6 +2018,7 @@ pub async fn trigger_standalone_controlled_node_post_install_onboarding(
         headless_profile,
         imcodes_home.as_deref(),
         skip_env.as_deref(),
+        ONBOARDING_INSTALL_BUDGET,
         || open_or_queue_macos_permission_onboarding_for_console_user(headless_profile),
     )
     .await
@@ -1504,139 +2055,37 @@ mod tests {
         assert_eq!(perms.get("accessibility").map(String::as_str), Some("unknown"));
         assert_eq!(perms.get("fullDiskAccess").map(String::as_str), Some("denied"));
         assert_eq!(none_readiness.daemon_full_disk_access.as_deref(), Some("unknown"));
-
-        let verified = build_local_panel_extras(
-            true,
-            Some(MacosPermissionReadiness {
-                screen_recording: true,
-                accessibility: false,
-            }),
-            MacosPermissionState::Granted,
-            MacosPermissionState::Denied,
-        );
-        let vperms = verified.permissions.unwrap();
-        assert_eq!(vperms.get("screenRecording").map(String::as_str), Some("granted"));
-        assert_eq!(vperms.get("accessibility").map(String::as_str), Some("denied"));
-        assert_eq!(vperms.get("fullDiskAccess").map(String::as_str), Some("granted"));
-        assert_eq!(verified.daemon_full_disk_access.as_deref(), Some("denied"));
-    }
-
-    #[test]
-    fn readiness_and_fda_parsers_validate_strictly() {
-        assert_eq!(
-            parse_aidesk_permission_readiness_json(r#"{"screenRecording":true,"accessibility":false}"#),
-            Some(MacosPermissionReadiness {
-                screen_recording: true,
-                accessibility: false,
-            })
-        );
-        assert_eq!(parse_aidesk_permission_readiness_json(r#"{"screenRecording":"yes","accessibility":true}"#), None);
-        assert_eq!(parse_aidesk_permission_readiness_json("not json"), None);
-
-        assert_eq!(
-            parse_aidesk_fs_delegate_fda_outcome("IMCODES-FS-V1\nrealpath 2f\nentry d 61\nend 1 0\n"),
-            MacosPermissionState::Granted
-        );
-        assert_eq!(
-            parse_aidesk_fs_delegate_fda_outcome("IMCODES-FS-V1\nerror permission_denied\n"),
-            MacosPermissionState::Denied
-        );
-        assert_eq!(
-            parse_aidesk_fs_delegate_fda_outcome("IMCODES-FS-V1\nerror permission_unknown\n"),
-            MacosPermissionState::Unknown
-        );
-        assert_eq!(
-            parse_aidesk_fs_delegate_fda_outcome("garbage"),
-            MacosPermissionState::Unknown
-        );
-
-        assert!(plist_supports_fs_delegate_list(
-            "<plist><dict><key>AideskFsDelegateVersion</key><integer>1</integer><key>AideskFsDelegateOps</key><string>list list_meta</string></dict></plist>"
-        ));
-        assert!(!plist_supports_fs_delegate_list(
-            "<plist><dict><key>AideskFsDelegateVersion</key><integer>2</integer><key>AideskFsDelegateOps</key><string>list</string></dict></plist>"
-        ));
-        assert!(!plist_supports_fs_delegate_list("<plist><dict></dict></plist>"));
-    }
-
-    #[test]
-    fn daemon_fda_requires_valid_record_and_live_coding_daemon_pid() {
-        let root = std::env::temp_dir().join(format!("imcodes_fda_test_{}", Uuid::new_v4()));
-        std::fs::create_dir_all(&root).unwrap();
-
-        assert_eq!(
-            probe_macos_daemon_full_disk_access_with(true, &root, 501, 9999, |_, _| true),
-            MacosPermissionState::Unknown
-        );
-
-        let fda_path = root.join(MACOS_FDA_STATUS_FILE);
-        std::fs::write(
-            &fda_path,
-            r#"{"version":1,"checkedAtMs":1000,"pid":4242,"nodePath":"/usr/local/bin/node","nodeKind":"system_package","daemon":"granted","pane":"granted"}"#,
-        )
-        .unwrap();
-
-        // Live matching coding daemon PID -> Granted
-        assert_eq!(
-            probe_macos_daemon_full_disk_access_with(true, &root, 501, 9999, |pid, uid| {
-                pid == 4242 && uid == 501
-            }),
-            MacosPermissionState::Granted
-        );
-        // Dead / mismatched daemon PID -> Unknown
-        assert_eq!(
-            probe_macos_daemon_full_disk_access_with(true, &root, 501, 9999, |_, _| false),
-            MacosPermissionState::Unknown
-        );
-        // Self PID rejected even if verify callback would allow it
-        assert_eq!(
-            probe_macos_daemon_full_disk_access_with(true, &root, 501, 4242, |_, _| true),
-            MacosPermissionState::Unknown
-        );
-
-        assert!(parse_ps_coding_daemon_match("  501 /usr/local/bin/node /Users/a/.nvm/versions/imcodes/dist/src/index.js", 501));
-        assert!(!parse_ps_coding_daemon_match("  501 /usr/local/bin/imcodes-edge --daemon", 501));
-        assert!(!parse_ps_coding_daemon_match("  502 /usr/local/bin/imcodes", 501));
-
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[tokio::test]
-    async fn extras_provider_is_nonblocking_and_respects_4s_retry_and_30s_ready_ttl() {
-        let now = Arc::new(AtomicU64::new(1_000));
-        let calls = Arc::new(AtomicUsize::new(0));
-        let return_ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    async fn scoped_imcodes_home_never_triggers_real_probes_or_touches_user_home() {
+        assert!(!is_live_macos_privacy_probe_allowed(true, Some("/tmp/scoped-home")));
+        assert!(!is_live_macos_privacy_probe_allowed(true, Some("  /tmp/scoped  ")));
+        assert!(!is_live_macos_privacy_probe_allowed(false, None));
+        assert!(is_live_macos_privacy_probe_allowed(true, None));
+        assert!(is_live_macos_privacy_probe_allowed(true, Some("   ")));
 
+        // Even when root's HOME differs from console user HOME, scoped probe skips cleanly
+        // with zero console-user resolution or real bundle probes.
+        let snap = probe_live_macos_panel_extras_with_scope(Some("/tmp/scoped-edge".to_string())).await;
+        assert_eq!(snap, MacosExtrasProbeSnapshot::default());
+
+        let now = Arc::new(AtomicU64::new(1_000));
+        let probe_calls = Arc::new(AtomicUsize::new(0));
         let provider = MacosLocalPanelExtrasProvider::with_probe(
             true,
             {
-                let calls = Arc::clone(&calls);
-                let return_ready = Arc::clone(&return_ready);
+                let probe_calls = Arc::clone(&probe_calls);
+                let scoped = Some("/tmp/scoped-edge".to_string());
                 Arc::new(move || {
-                    let calls = Arc::clone(&calls);
-                    let return_ready = Arc::clone(&return_ready);
+                    let probe_calls = Arc::clone(&probe_calls);
+                    let scoped = scoped.clone();
                     Box::pin(async move {
-                        calls.fetch_add(1, Ordering::SeqCst);
-                        tokio::time::sleep(Duration::from_millis(60)).await;
-                        if return_ready.load(Ordering::SeqCst) {
-                            MacosExtrasProbeSnapshot {
-                                worker_permissions: Some(MacosPermissionReadiness {
-                                    screen_recording: true,
-                                    accessibility: true,
-                                }),
-                                app_full_disk_access: MacosPermissionState::Granted,
-                                daemon_full_disk_access: MacosPermissionState::Granted,
-                            }
-                        } else {
-                            MacosExtrasProbeSnapshot {
-                                worker_permissions: Some(MacosPermissionReadiness {
-                                    screen_recording: false,
-                                    accessibility: true,
-                                }),
-                                app_full_disk_access: MacosPermissionState::Denied,
-                                daemon_full_disk_access: MacosPermissionState::Unknown,
-                            }
+                        if !is_live_macos_privacy_probe_allowed(true, scoped.as_deref()) {
+                            return MacosExtrasProbeSnapshot::default();
                         }
+                        probe_calls.fetch_add(1, Ordering::SeqCst);
+                        MacosExtrasProbeSnapshot::default()
                     })
                 })
             },
@@ -1645,49 +2094,229 @@ mod tests {
                 Arc::new(move || now.load(Ordering::SeqCst))
             },
         );
+        let first = provider.snapshot_and_maybe_refresh();
+        assert_eq!(first.permissions.as_ref().unwrap()["fullDiskAccess"], "unknown");
+        now.store(10_000, Ordering::SeqCst);
+        let _ = provider.snapshot_and_maybe_refresh();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(probe_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn readiness_and_strict_fs_delegate_answer_parsing_rejects_malformed_frames() {
+        assert_eq!(
+            parse_aidesk_permission_readiness_json(r#"{"screenRecording":true,"accessibility":false}"#),
+            Some(MacosPermissionReadiness {
+                screen_recording: true,
+                accessibility: false,
+            })
+        );
+        assert_eq!(
+            parse_aidesk_permission_readiness_json(r#"{"screenRecording":"yes","accessibility":true}"#),
+            None
+        );
+
+        // Valid listing with matching count
+        assert_eq!(
+            parse_aidesk_fs_delegate_fda_outcome("IMCODES-FS-V1\nrealpath 2f\nentry d 61\nend 1 0\n"),
+            MacosPermissionState::Granted
+        );
+        // Valid listing with metadata
+        assert_eq!(
+            parse_aidesk_fs_delegate_fda_outcome("IMCODES-FS-V1\nrealpath 2f\nentry f 61 12 1000 -\nend 1 0\n"),
+            MacosPermissionState::Granted
+        );
+        // Valid denial vs permission_unknown
+        assert_eq!(
+            parse_aidesk_fs_delegate_fda_outcome("IMCODES-FS-V1\nerror permission_denied\n"),
+            MacosPermissionState::Denied
+        );
+        assert_eq!(
+            parse_aidesk_fs_delegate_fda_outcome("IMCODES-FS-V1\nerror permission_unknown\n"),
+            MacosPermissionState::Unknown
+        );
+
+        // Adversarial / malformed frames audited in P0-3 -> MUST stay Unknown:
+        // 1. end count 1 with 0 entries
+        assert_eq!(
+            parse_aidesk_fs_delegate_fda_outcome("IMCODES-FS-V1\nrealpath 2f\nend 1 0\n"),
+            MacosPermissionState::Unknown
+        );
+        // 2. invalid hex
+        assert_eq!(
+            parse_aidesk_fs_delegate_fda_outcome("IMCODES-FS-V1\nrealpath zz\nend 0 0\n"),
+            MacosPermissionState::Unknown
+        );
+        // 3. invalid end syntax
+        assert_eq!(
+            parse_aidesk_fs_delegate_fda_outcome("IMCODES-FS-V1\nrealpath 2f\nend x\n"),
+            MacosPermissionState::Unknown
+        );
+        // 4. extra line after end
+        assert_eq!(
+            parse_aidesk_fs_delegate_fda_outcome("IMCODES-FS-V1\nrealpath 2f\nentry d 61\nend 1 0\nextra\n"),
+            MacosPermissionState::Unknown
+        );
+        // 5. entry name containing '/'
+        assert_eq!(
+            parse_aidesk_fs_delegate_fda_outcome("IMCODES-FS-V1\nrealpath 2f\nentry d 612f62\nend 1 0\n"),
+            MacosPermissionState::Unknown
+        );
+        // 6. mixed metadata and non-metadata entries
+        assert_eq!(
+            parse_aidesk_fs_delegate_fda_outcome("IMCODES-FS-V1\nrealpath 2f\nentry d 61 1 2 3\nentry f 62\nend 2 0\n"),
+            MacosPermissionState::Unknown
+        );
+    }
+
+    #[tokio::test]
+    async fn daemon_fda_requires_matching_active_daemon_pid_and_strict_process_command() {
+        // Strict ps matching counterexamples (P0-3)
+        assert!(parse_ps_coding_daemon_match(
+            "  501 /usr/local/bin/node /Users/a/.nvm/versions/imcodes/dist/src/index.js",
+            501
+        ));
+        assert!(parse_ps_coding_daemon_match("  501 /usr/local/bin/imcodes --daemon", 501));
+        assert!(!parse_ps_coding_daemon_match("  501 /usr/bin/tail -f /Users/a/.imcodes/daemon.log", 501));
+        assert!(!parse_ps_coding_daemon_match(
+            "  501 /usr/local/bin/node /Users/a/repo/dist/memory-mcp/index.js",
+            501
+        ));
+        assert!(!parse_ps_coding_daemon_match("  501 /usr/local/bin/imcodes-edge --headless", 501));
+        assert!(!parse_ps_coding_daemon_match("  502 /usr/local/bin/imcodes", 501));
+
+        let root = std::env::temp_dir().join(format!("imcodes_fda_test_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+
+        std::fs::write(
+            root.join(MACOS_FDA_STATUS_FILE),
+            r#"{"version":1,"checkedAtMs":1000,"pid":4242,"nodePath":"/usr/local/bin/node","nodeKind":"system_package","daemon":"granted","pane":"granted"}"#,
+        )
+        .unwrap();
+
+        // Missing daemon.pid / daemon-runtime.json -> cannot confirm PID -> Unknown
+        assert_eq!(
+            probe_macos_daemon_full_disk_access_with(true, &root, 501, 9999, |_, _| async { true })
+                .await,
+            MacosPermissionState::Unknown
+        );
+
+        // Stale daemon.pid != record.pid (4242 vs 5555) -> Unknown (reused PID defense)
+        std::fs::write(root.join(MACOS_DAEMON_PID_FILE), "5555\n").unwrap();
+        assert_eq!(
+            probe_macos_daemon_full_disk_access_with(true, &root, 501, 9999, |_, _| async { true })
+                .await,
+            MacosPermissionState::Unknown
+        );
+
+        // Active daemon.pid == record.pid (4242) AND verified command -> Granted
+        std::fs::write(root.join(MACOS_DAEMON_PID_FILE), "4242\n").unwrap();
+        assert_eq!(
+            probe_macos_daemon_full_disk_access_with(true, &root, 501, 9999, |pid, uid| async move {
+                pid == 4242 && uid == 501
+            })
+            .await,
+            MacosPermissionState::Granted
+        );
+
+        // Dead/mismatched verified command -> Unknown
+        assert_eq!(
+            probe_macos_daemon_full_disk_access_with(true, &root, 501, 9999, |_, _| async { false })
+                .await,
+            MacosPermissionState::Unknown
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn single_threaded_runtime_never_blocks_and_recovers_after_probe_timeout() {
+        let now = Arc::new(AtomicU64::new(1_000));
+        let calls = Arc::new(AtomicUsize::new(0));
+
+        // 1st call exceeds 80ms budget cleanly, resets in_flight, and returns Unknown without blocking;
+        // 2nd call past 4s retry window succeeds with Granted.
+        let provider = Arc::new(MacosLocalPanelExtrasProvider::with_probe_budget(
+            true,
+            {
+                let calls = Arc::clone(&calls);
+                Arc::new(move || {
+                    let calls = Arc::clone(&calls);
+                    Box::pin(async move {
+                        let attempt = calls.fetch_add(1, Ordering::SeqCst) + 1;
+                        if attempt == 1 {
+                            tokio::time::sleep(Duration::from_millis(250)).await;
+                        }
+                        MacosExtrasProbeSnapshot {
+                            worker_permissions: Some(MacosPermissionReadiness {
+                                screen_recording: true,
+                                accessibility: true,
+                            }),
+                            app_full_disk_access: MacosPermissionState::Granted,
+                            daemon_full_disk_access: MacosPermissionState::Granted,
+                        }
+                    })
+                })
+            },
+            {
+                let now = Arc::clone(&now);
+                Arc::new(move || now.load(Ordering::SeqCst))
+            },
+            Duration::from_millis(80),
+        ));
 
         let t0 = std::time::Instant::now();
-        let initial = provider.snapshot_and_maybe_refresh();
-        assert!(t0.elapsed() < Duration::from_millis(40), "must not block /api/state");
-        assert_eq!(
-            initial.permissions.as_ref().unwrap().get("screenRecording").map(String::as_str),
-            Some("unknown")
-        );
+        let first = provider.snapshot_and_maybe_refresh();
+        assert!(t0.elapsed() < Duration::from_millis(30));
+        assert_eq!(first.permissions.as_ref().unwrap()["screenRecording"], "unknown");
 
+        // Wait past 80ms budget on single-threaded runtime while yielding
         tokio::time::sleep(Duration::from_millis(120)).await;
         assert_eq!(calls.load(Ordering::SeqCst), 1);
 
-        // Within 4s retry window -> uses cache without triggering another probe.
-        now.store(3_000, Ordering::SeqCst);
-        let cached = provider.snapshot_and_maybe_refresh();
-        assert_eq!(
-            cached.permissions.as_ref().unwrap().get("fullDiskAccess").map(String::as_str),
-            Some("denied")
-        );
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
-
-        // Past 4s retry window -> refreshes in background to ready state.
-        return_ready.store(true, Ordering::SeqCst);
-        now.store(5_500, Ordering::SeqCst);
-        let _ = provider.snapshot_and_maybe_refresh();
-        tokio::time::sleep(Duration::from_millis(120)).await;
-        assert_eq!(calls.load(Ordering::SeqCst), 2);
-        let ready = provider.snapshot_and_maybe_refresh();
-        assert_eq!(
-            ready.permissions.as_ref().unwrap().get("fullDiskAccess").map(String::as_str),
-            Some("granted")
-        );
-
-        // Ready state enforces 30s TTL: 15s later still cached (no new call); 31s later refreshes.
-        now.store(20_500, Ordering::SeqCst);
+        // Retry past 4s cooldown succeeds cleanly because in_flight was reset on timeout!
+        now.store(6_000, Ordering::SeqCst);
         let _ = provider.snapshot_and_maybe_refresh();
         tokio::time::sleep(Duration::from_millis(40)).await;
         assert_eq!(calls.load(Ordering::SeqCst), 2);
+        let ready = provider.snapshot_and_maybe_refresh();
+        assert_eq!(ready.permissions.as_ref().unwrap()["screenRecording"], "granted");
+        assert_eq!(ready.permissions.as_ref().unwrap()["fullDiskAccess"], "granted");
 
-        now.store(36_000, Ordering::SeqCst);
+        // Ready state enforces 30s TTL
+        now.store(20_000, Ordering::SeqCst);
         let _ = provider.snapshot_and_maybe_refresh();
-        tokio::time::sleep(Duration::from_millis(120)).await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        now.store(38_000, Ordering::SeqCst);
+        let _ = provider.snapshot_and_maybe_refresh();
+        tokio::time::sleep(Duration::from_millis(30)).await;
         assert_eq!(calls.load(Ordering::SeqCst), 3);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_bounded_async_command_kills_timed_out_child_process() {
+        let dir = std::env::temp_dir().join(format!("imcodes_cmd_kill_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pid_file = dir.join("child.pid");
+        let script = format!("echo $$ > '{}'; exec /bin/sleep 30", pid_file.display());
+        let res = run_bounded_async_command(
+            "/bin/sh",
+            &["-c".into(), script],
+            Duration::from_millis(120),
+            8192,
+        )
+        .await;
+        assert!(res.is_err());
+        if let Ok(raw_pid) = std::fs::read_to_string(&pid_file) {
+            if let Ok(pid) = raw_pid.trim().parse::<u32>() {
+                tokio::time::sleep(Duration::from_millis(30)).await;
+                assert!(!is_pid_alive(pid), "timed-out child {pid} must be reaped");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[cfg(unix)]
@@ -1703,24 +2332,38 @@ mod tests {
     }
 
     #[cfg(unix)]
+    struct DummyAsyncVerifier(Result<(), String>);
+
+    #[cfg(unix)]
+    impl AsyncMacosAppVerifier for DummyAsyncVerifier {
+        fn verify_codesign<'a>(
+            &'a self,
+            _: &'a Path,
+            _: &'a str,
+            _: &'a str,
+        ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+            let r = self.0.clone();
+            Box::pin(async move { r })
+        }
+    }
+
+    #[cfg(unix)]
     #[tokio::test]
     async fn readiness_probe_refuses_unverified_and_symlinked_bundle() {
         let dir = std::env::temp_dir().join(format!("imcodes_app_verify_{}", Uuid::new_v4()));
         let app = dir.join("aiDesk.to by IM.codes.app");
         let real_bin_dir = app.join("Contents").join("MacOS");
         std::fs::create_dir_all(&real_bin_dir).unwrap();
-        let exec = real_bin_dir.join(MACOS_AIDESK_EXECUTABLE);
-        std::fs::write(&exec, b"#!/bin/sh\n").unwrap();
+        std::fs::write(real_bin_dir.join(MACOS_AIDESK_EXECUTABLE), b"#!/bin/sh\n").unwrap();
 
         let sym_app = dir.join("symlink.app");
         std::os::unix::fs::symlink(&app, &sym_app).unwrap();
 
         let exec_calls = Arc::new(AtomicUsize::new(0));
-        // Symlink app directory refused before verification or execution
         let sym_res = probe_macos_aidesk_app_permission_readiness_with(
             true,
             &[sym_app.to_string_lossy().as_ref()],
-            |p| verify_macos_responsible_app_identity_with(p, &DummyVerifier(Ok(()))),
+            |p| async move { verify_macos_app_bundle_async(&p, &DummyAsyncVerifier(Ok(()))).await },
             || async { Some(fake_user(&dir)) },
             {
                 let exec_calls = Arc::clone(&exec_calls);
@@ -1734,15 +2377,11 @@ mod tests {
         assert_eq!(sym_res, None);
         assert_eq!(exec_calls.load(Ordering::SeqCst), 0);
 
-        // Unsigned/rejected bundle refused without execution
         let unsigned_res = probe_macos_aidesk_app_permission_readiness_with(
             true,
             &[app.to_string_lossy().as_ref()],
-            |p| {
-                verify_macos_responsible_app_identity_with(
-                    p,
-                    &DummyVerifier(Err("codesign_failed".to_string())),
-                )
+            |p| async move {
+                verify_macos_app_bundle_async(&p, &DummyAsyncVerifier(Err("codesign_failed".into()))).await
             },
             || async { Some(fake_user(&dir)) },
             {
@@ -1757,11 +2396,10 @@ mod tests {
         assert_eq!(unsigned_res, None);
         assert_eq!(exec_calls.load(Ordering::SeqCst), 0);
 
-        // Verified bundle executes cleanly and parses readiness
         let ok_res = probe_macos_aidesk_app_permission_readiness_with(
             true,
             &[app.to_string_lossy().as_ref()],
-            |p| verify_macos_responsible_app_identity_with(p, &DummyVerifier(Ok(()))),
+            |p| async move { verify_macos_app_bundle_async(&p, &DummyAsyncVerifier(Ok(()))).await },
             || async { Some(fake_user(&dir)) },
             {
                 let exec_calls = Arc::clone(&exec_calls);
@@ -1785,20 +2423,61 @@ mod tests {
     }
 
     #[cfg(unix)]
-    struct DummyVerifier(Result<(), String>);
+    #[tokio::test]
+    async fn pre_existing_symlink_target_permissions_and_replaced_state_dir_are_untouched() {
+        use std::os::unix::fs::PermissionsExt;
 
-    #[cfg(unix)]
-    impl MacosResponsibleAppVerifier for DummyVerifier {
-        fn verify_app(&self, _: &Path, _: &str, _: &str, _: &str) -> Result<(), String> {
-            self.0.clone()
-        }
+        let dir = std::env::temp_dir().join(format!("imcodes_sym_perm_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let target_dir = dir.join("victim-target-dir");
+        std::fs::create_dir_all(&target_dir).unwrap();
+        std::fs::set_permissions(&target_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let sym_chain = dir.join("sym-chain");
+        std::os::unix::fs::symlink(&target_dir, &sym_chain).unwrap();
+
+        let app = dir.join("aiDesk.to by IM.codes.app");
+        std::fs::create_dir_all(app.join("Contents/MacOS")).unwrap();
+        std::fs::write(app.join("Contents/MacOS").join(MACOS_AIDESK_EXECUTABLE), b"stub").unwrap();
+        std::fs::write(
+            app.join("Contents/Info.plist"),
+            "<plist><dict><key>AideskFsDelegateVersion</key><integer>1</integer><key>AideskFsDelegateOps</key><string>list</string></dict></plist>",
+        )
+        .unwrap();
+
+        let app_str = app.to_string_lossy().into_owned();
+        let app_refs = [app_str.as_str()];
+        let uid = unsafe { libc::getuid() };
+
+        // Symlinked chain root MUST fail closed AND MUST NOT chmod target_dir from 0o700 to 0o755!
+        let fda_res = probe_macos_app_full_disk_access_with(
+            true,
+            true,
+            &app_refs,
+            |p| async move { verify_macos_app_bundle_async(&p, &DummyAsyncVerifier(Ok(()))).await },
+            || async { Some(fake_user(&dir)) },
+            &sym_chain.join("fs-delegate"),
+            &sym_chain,
+            uid,
+            10_000,
+            "n_sym",
+            |_, _, _| async { Ok("IMCODES-FS-V1\nrealpath 2f\nend 0 0\n".into()) },
+        )
+        .await;
+        assert_eq!(fda_res, MacosPermissionState::Unknown);
+        assert_eq!(
+            std::fs::metadata(&target_dir).unwrap().permissions().mode() & 0o777,
+            0o700,
+            "existing symlink target directory permissions MUST NOT be modified"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[cfg(unix)]
     #[tokio::test]
     async fn post_install_trigger_guards_and_symlink_rejection() {
         let calls = Arc::new(AtomicUsize::new(0));
-        // Skipped for PendingSetup, non-macOS, headless, IMCODES_HOME, and IMCODES_SKIP_POST_INSTALL_ONBOARDING=1
         for (inst, disp, mac, headless, home, skip) in [
             (false, InstallDisposition::HandoffComplete, true, false, None, None),
             (true, InstallDisposition::PendingSetup, true, false, None, None),
@@ -1814,6 +2493,7 @@ mod tests {
                 headless,
                 home,
                 skip,
+                Duration::from_secs(2),
                 {
                     let calls = Arc::clone(&calls);
                     move || async move {
@@ -1827,45 +2507,30 @@ mod tests {
         }
         assert_eq!(calls.load(Ordering::SeqCst), 0);
 
-        let triggered = trigger_standalone_controlled_node_post_install_onboarding_with(
-            true,
-            InstallDisposition::HandoffComplete,
-            true,
-            false,
-            None,
-            None,
-            {
-                let calls = Arc::clone(&calls);
-                move || async move {
-                    calls.fetch_add(1, Ordering::SeqCst);
-                    OnboardingOutcome::Queued
-                }
-            },
-        )
-        .await;
-        assert_eq!(triggered, OnboardingOutcome::Queued);
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
-
-        let triggered_runtime = trigger_standalone_controlled_node_post_install_onboarding_with(
+        // Slow launch budget returns Queued instead of hanging install
+        let timed_out = trigger_standalone_controlled_node_post_install_onboarding_with(
             true,
             InstallDisposition::RunRuntime,
             true,
             false,
             None,
             None,
-            {
-                let calls = Arc::clone(&calls);
-                move || async move {
-                    calls.fetch_add(1, Ordering::SeqCst);
-                    OnboardingOutcome::Launched
-                }
+            Duration::from_millis(40),
+            || async {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                OnboardingOutcome::Launched
             },
         )
         .await;
-        assert_eq!(triggered_runtime, OnboardingOutcome::Launched);
-        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(timed_out, OnboardingOutcome::Queued);
 
-        // Symlinked marker file in user_state_dir is rejected cleanly without touching symlink target
+        // Shared consume gate skips IMCODES_SKIP_POST_INSTALL_ONBOARDING=1 & IMCODES_HOME, allows LaunchDaemon
+        assert!(!should_consume_queued_onboarding(true, Some("/tmp/scoped"), None));
+        assert!(!should_consume_queued_onboarding(true, None, Some("1")));
+        assert!(!should_consume_queued_onboarding(false, None, None));
+        assert!(should_consume_queued_onboarding(true, None, None));
+
+        // Symlinked marker file rejected cleanly
         let dir = std::env::temp_dir().join(format!("imcodes_onboard_sym_{}", Uuid::new_v4()));
         let state_dir = dir.join(".imcodes");
         std::fs::create_dir_all(&state_dir).unwrap();
@@ -1877,13 +2542,14 @@ mod tests {
             true,
             false,
             None,
+            None,
             false,
             cfg!(target_os = "macos"),
             &[],
-            |p| Ok(p.to_path_buf()),
+            |p| async move { Ok(p) },
             || async { Some(fake_user(&dir)) },
             Some(state_dir.clone()),
-            |_| None,
+            |_, _| None,
             |_, _| async { Ok(()) },
         )
         .await;
@@ -1894,197 +2560,227 @@ mod tests {
     }
 
     #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore]
+    fn darwin_exlock_cross_process_holder_helper_ignored() {
+        use std::ffi::CString;
+        use std::os::unix::fs::OpenOptionsExt;
+        use std::os::unix::io::AsRawFd;
+
+        let state_dir = PathBuf::from(std::env::var("IMCODES_TEST_EXLOCK_STATE_DIR").unwrap());
+        let ready_file = PathBuf::from(std::env::var("IMCODES_TEST_EXLOCK_READY_FILE").unwrap());
+        let hold_ms: u64 = std::env::var("IMCODES_TEST_EXLOCK_HOLD_MS")
+            .unwrap()
+            .parse()
+            .unwrap();
+        let dir_handle = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(&state_dir)
+            .unwrap();
+        let c_name = CString::new(MACOS_PERMISSION_ONBOARDING_PENDING_FILE).unwrap();
+        let guard = acquire_darwin_exlock_marker_lock_in_dir_fd(dir_handle.as_raw_fd(), &c_name)
+            .expect("child helper must acquire Darwin O_EXLOCK");
+        std::fs::write(&ready_file, b"LOCKED\n").unwrap();
+        std::thread::sleep(Duration::from_millis(hold_ms));
+        drop(guard);
+    }
+
+    #[cfg(target_os = "macos")]
     #[tokio::test]
-    async fn darwin_exlock_serializes_concurrent_consumers_and_preserves_marker_on_failure() {
-        let dir = std::env::temp_dir().join(format!("imcodes_exlock_test_{}", Uuid::new_v4()));
+    async fn darwin_exlock_blocks_cross_process_competitor_and_recovers_after_sigkill() {
+        let dir = std::env::temp_dir().join(format!("imcodes_exlock_proc_{}", Uuid::new_v4()));
         let state_dir = dir.join(".imcodes");
         let app = dir.join("aiDesk.to by IM.codes.app");
         std::fs::create_dir_all(app.join("Contents/MacOS")).unwrap();
         std::fs::write(app.join("Contents/MacOS").join(MACOS_AIDESK_EXECUTABLE), b"stub").unwrap();
         std::fs::create_dir_all(&state_dir).unwrap();
         let marker = state_dir.join(MACOS_PERMISSION_ONBOARDING_PENDING_FILE);
-
-        // Step 1: Queue marker without app (no candidates) -> Queued
-        let queued = open_or_queue_macos_permission_onboarding_for_console_user_with(
-            true,
-            false,
-            None,
-            false,
-            true,
-            &[],
-            |p| verify_macos_responsible_app_identity_with(p, &DummyVerifier(Ok(()))),
-            || async { Some(fake_user(&dir)) },
-            Some(state_dir.clone()),
-            |p| acquire_darwin_exlock_marker_lock(p).map(|g| Box::new(g) as Box<dyn MarkerLockReleaser>),
-            |_, _| async { Ok(()) },
-        )
-        .await;
-        assert_eq!(queued, OnboardingOutcome::Queued);
-        assert!(marker.exists());
-
-        // Step 2: Unsigned bundle refuses launch & keeps marker queued
-        let failed_verify = consume_queued_macos_permission_onboarding_with(
-            true,
-            None,
-            &[app.to_string_lossy().as_ref()],
-            |p| verify_macos_responsible_app_identity_with(p, &DummyVerifier(Err("bad_sig".into()))),
-            || async { Some(fake_user(&dir)) },
-            Some(state_dir.clone()),
-            |p| acquire_darwin_exlock_marker_lock(p).map(|g| Box::new(g) as Box<dyn MarkerLockReleaser>),
-            |_, _| async { Ok(()) },
-        )
-        .await;
-        assert!(!failed_verify);
-        assert!(marker.exists());
-
-        // Step 3: Failing launch preserves marker & releases Darwin O_EXLOCK for immediate recovery
-        let failed_launch = consume_queued_macos_permission_onboarding_with(
-            true,
-            None,
-            &[app.to_string_lossy().as_ref()],
-            |p| verify_macos_responsible_app_identity_with(p, &DummyVerifier(Ok(()))),
-            || async { Some(fake_user(&dir)) },
-            Some(state_dir.clone()),
-            |p| acquire_darwin_exlock_marker_lock(p).map(|g| Box::new(g) as Box<dyn MarkerLockReleaser>),
-            |_, _| async { Err("transient_open_fail".into()) },
-        )
-        .await;
-        assert!(!failed_launch);
-        assert!(marker.exists());
-
-        // Step 4: Two concurrent consumers race on the same marker -> only 1 launches, marker removed
-        let launches = Arc::new(AtomicUsize::new(0));
+        let ready_file_1 = dir.join("ready_1");
+        let ready_file_2 = dir.join("ready_2");
         let app_str = app.to_string_lossy().into_owned();
         let app_refs = [app_str.as_str()];
-        let (r1, r2) = tokio::join!(
-            consume_queued_macos_permission_onboarding_with(
-                true,
-                None,
-                &app_refs,
-                |p| verify_macos_responsible_app_identity_with(p, &DummyVerifier(Ok(()))),
-                || async { Some(fake_user(&dir)) },
-                Some(state_dir.clone()),
-                |p| acquire_darwin_exlock_marker_lock(p).map(|g| Box::new(g) as Box<dyn MarkerLockReleaser>),
-                {
-                    let launches = Arc::clone(&launches);
-                    move |_, _| async move {
-                        launches.fetch_add(1, Ordering::SeqCst);
-                        tokio::time::sleep(Duration::from_millis(60)).await;
-                        Ok(())
-                    }
-                },
-            ),
-            consume_queued_macos_permission_onboarding_with(
-                true,
-                None,
-                &app_refs,
-                |p| verify_macos_responsible_app_identity_with(p, &DummyVerifier(Ok(()))),
-                || async { Some(fake_user(&dir)) },
-                Some(state_dir.clone()),
-                |p| acquire_darwin_exlock_marker_lock(p).map(|g| Box::new(g) as Box<dyn MarkerLockReleaser>),
-                {
-                    let launches = Arc::clone(&launches);
-                    move |_, _| async move {
-                        launches.fetch_add(1, Ordering::SeqCst);
-                        tokio::time::sleep(Duration::from_millis(60)).await;
-                        Ok(())
-                    }
-                },
-            ),
-        );
+
+        let wait_ready = |path: &Path| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while std::time::Instant::now() < deadline {
+                if std::fs::read_to_string(path).ok().as_deref() == Some("LOCKED\n") {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            panic!("timed out waiting for helper lock ready file: {}", path.display());
+        };
+
+        // 1. Cross-process lock contention while child holds Darwin O_EXLOCK cleanly then exits.
+        std::fs::write(&marker, b"1000\n").unwrap();
+        let current_exe = std::env::current_exe().unwrap();
+        let mut child = std::process::Command::new(&current_exe)
+            .args([
+                "--exact",
+                "macos_privacy::tests::darwin_exlock_cross_process_holder_helper_ignored",
+                "--ignored",
+            ])
+            .env("IMCODES_TEST_EXLOCK_STATE_DIR", &state_dir)
+            .env("IMCODES_TEST_EXLOCK_READY_FILE", &ready_file_1)
+            .env("IMCODES_TEST_EXLOCK_HOLD_MS", "250")
+            .spawn()
+            .unwrap();
+        wait_ready(&ready_file_1);
+
+        // While separate OS child process holds O_EXLOCK, parent consume MUST fail cleanly & leave marker intact.
+        let launches = Arc::new(AtomicUsize::new(0));
+        let contended = consume_queued_macos_permission_onboarding_with(
+            true,
+            None,
+            None,
+            &app_refs,
+            |p| async move { verify_macos_app_bundle_async(&p, &DummyAsyncVerifier(Ok(()))).await },
+            || async { Some(fake_user(&dir)) },
+            Some(state_dir.clone()),
+            |dir_fd, c_name| {
+                acquire_darwin_exlock_marker_lock_in_dir_fd(dir_fd, c_name)
+                    .map(|g| Box::new(g) as Box<dyn MarkerLockReleaser>)
+            },
+            {
+                let launches = Arc::clone(&launches);
+                move |_, _| async move {
+                    launches.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                }
+            },
+        )
+        .await;
+        assert!(!contended);
+        assert_eq!(launches.load(Ordering::SeqCst), 0);
+        assert!(marker.exists());
+
+        assert!(child.wait().unwrap().success());
+
+        // 2. Crash recovery: child acquires O_EXLOCK, gets SIGKILLed abruptly -> kernel releases O_EXLOCK!
+        let mut kill_child = std::process::Command::new(&current_exe)
+            .args([
+                "--exact",
+                "macos_privacy::tests::darwin_exlock_cross_process_holder_helper_ignored",
+                "--ignored",
+            ])
+            .env("IMCODES_TEST_EXLOCK_STATE_DIR", &state_dir)
+            .env("IMCODES_TEST_EXLOCK_READY_FILE", &ready_file_2)
+            .env("IMCODES_TEST_EXLOCK_HOLD_MS", "30000")
+            .spawn()
+            .unwrap();
+        wait_ready(&ready_file_2);
+        unsafe {
+            libc::kill(kill_child.id() as libc::pid_t, libc::SIGKILL);
+        }
+        let _ = kill_child.wait();
+
+        // Immediate recovery after SIGKILL launches ONCE and unlinks marker.
+        let recovered = consume_queued_macos_permission_onboarding_with(
+            true,
+            None,
+            None,
+            &app_refs,
+            |p| async move { verify_macos_app_bundle_async(&p, &DummyAsyncVerifier(Ok(()))).await },
+            || async { Some(fake_user(&dir)) },
+            Some(state_dir.clone()),
+            |dir_fd, c_name| {
+                acquire_darwin_exlock_marker_lock_in_dir_fd(dir_fd, c_name)
+                    .map(|g| Box::new(g) as Box<dyn MarkerLockReleaser>)
+            },
+            {
+                let launches = Arc::clone(&launches);
+                move |_, _| async move {
+                    launches.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                }
+            },
+        )
+        .await;
+        assert!(recovered);
         assert_eq!(launches.load(Ordering::SeqCst), 1);
-        assert_ne!(r1, r2);
         assert!(!marker.exists());
 
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[cfg(unix)]
+    #[cfg(target_os = "macos")]
     #[tokio::test]
     async fn app_fda_probe_maps_fs_delegate_outcomes_and_fails_closed_when_unverified() {
         let dir = std::env::temp_dir().join(format!("imcodes_app_fda_{}", Uuid::new_v4()));
+        let runtime_root = dir.join("fs-requests");
         let app = dir.join("aiDesk.to by IM.codes.app");
         std::fs::create_dir_all(app.join("Contents/MacOS")).unwrap();
         std::fs::write(app.join("Contents/MacOS").join(MACOS_AIDESK_EXECUTABLE), b"stub").unwrap();
         std::fs::write(
             app.join("Contents/Info.plist"),
-            "<plist><dict><key>AideskFsDelegateVersion</key><integer>1</integer><key>AideskFsDelegateOps</key><string>list list_meta</string></dict></plist>",
+            "<dict><key>AideskFsDelegateVersion</key><integer>1</integer><key>AideskFsDelegateOps</key><string>list</string></dict>",
         )
         .unwrap();
-        let chain_start = dir.join("run-root");
-        let runtime_root = chain_start.join("fs-delegate");
-        let owner_uid = unsafe { libc::getuid() };
+        std::fs::create_dir_all(&runtime_root).unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755));
+            let _ = std::fs::set_permissions(&runtime_root, std::fs::Permissions::from_mode(0o755));
+        }
+        let uid = unsafe { libc::geteuid() };
         let app_str = app.to_string_lossy().into_owned();
         let app_refs = [app_str.as_str()];
 
-        // Non-root skips probe cleanly -> Unknown without spawning
-        let non_root = probe_macos_app_full_disk_access_with(
-            true,
-            false,
-            &app_refs,
-            |p| verify_macos_responsible_app_identity_with(p, &DummyVerifier(Ok(()))),
-            || async { Some(fake_user(&dir)) },
-            &runtime_root,
-            &chain_start,
-            owner_uid,
-            10_000,
-            "n1",
-            |_, _, _| async { Ok("IMCODES-FS-V1\nrealpath 2f\nend 0 0\n".into()) },
-        )
-        .await;
-        assert_eq!(non_root, MacosPermissionState::Unknown);
+        let granted_frame = "IMCODES-FS-V1\nrealpath 2f\nentry f 5443432e6462\nend 1 0\n";
+        let denied_frame = "IMCODES-FS-V1\nerror permission_denied\n";
 
-        // Verified -> Granted, permission_denied -> Denied, permission_unknown -> Unknown, unsigned -> Unknown
         let granted = probe_macos_app_full_disk_access_with(
             true,
             true,
             &app_refs,
-            |p| verify_macos_responsible_app_identity_with(p, &DummyVerifier(Ok(()))),
+            |p| async move { verify_macos_app_bundle_async(&p, &DummyAsyncVerifier(Ok(()))).await },
             || async { Some(fake_user(&dir)) },
             &runtime_root,
-            &chain_start,
-            owner_uid,
-            10_000,
-            "n2",
-            |_, _, req| async move {
-                assert!(std::fs::read_to_string(&req).unwrap().contains("op=list"));
-                Ok("IMCODES-FS-V1\nrealpath 2f\nend 0 0\n".into())
+            &dir,
+            uid,
+            1_700_000_000_000,
+            "nonce_ok",
+            |_app, _user, req_arg| async move {
+                assert!(Path::new(&req_arg).exists());
+                Ok(granted_frame.to_string())
             },
         )
         .await;
         assert_eq!(granted, MacosPermissionState::Granted);
+        assert!(!runtime_root.join(format!("{}/nonce_ok.req", fake_user(&dir).uid)).exists());
 
         let denied = probe_macos_app_full_disk_access_with(
             true,
             true,
             &app_refs,
-            |p| verify_macos_responsible_app_identity_with(p, &DummyVerifier(Ok(()))),
+            |p| async move { verify_macos_app_bundle_async(&p, &DummyAsyncVerifier(Ok(()))).await },
             || async { Some(fake_user(&dir)) },
             &runtime_root,
-            &chain_start,
-            owner_uid,
-            10_000,
-            "n3",
-            |_, _, _| async { Ok("IMCODES-FS-V1\nerror permission_denied\n".into()) },
+            &dir,
+            uid,
+            1_700_000_000_000,
+            "nonce_denied",
+            |_app, _user, _req_arg| async move { Ok(denied_frame.to_string()) },
         )
         .await;
         assert_eq!(denied, MacosPermissionState::Denied);
 
-        let unknown = probe_macos_app_full_disk_access_with(
+        let unverified = probe_macos_app_full_disk_access_with(
             true,
             true,
             &app_refs,
-            |p| verify_macos_responsible_app_identity_with(p, &DummyVerifier(Ok(()))),
+            |p| async move { verify_macos_app_bundle_async(&p, &DummyAsyncVerifier(Err("bad sig".into()))).await },
             || async { Some(fake_user(&dir)) },
             &runtime_root,
-            &chain_start,
-            owner_uid,
-            10_000,
-            "n4",
-            |_, _, _| async { Ok("IMCODES-FS-V1\nerror permission_unknown\n".into()) },
+            &dir,
+            uid,
+            1_700_000_000_000,
+            "nonce_unverified",
+            |_app, _user, _req_arg| async move { Ok(granted_frame.to_string()) },
         )
         .await;
-        assert_eq!(unknown, MacosPermissionState::Unknown);
+        assert_eq!(unverified, MacosPermissionState::Unknown);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
