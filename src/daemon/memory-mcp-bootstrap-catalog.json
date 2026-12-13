@@ -1651,14 +1651,15 @@
                     },
                     "required": [
                       "label"
-                    ]
+                    ],
+                    "additionalProperties": false
                   }
                 }
               },
               "required": [
                 "question"
               ],
-              "additionalProperties": {}
+              "additionalProperties": false
             },
             "description": "Questions to ask."
           }
@@ -1667,7 +1668,7 @@
           "questions"
         ],
         "$schema": "http://json-schema.org/draft-07/schema#",
-        "additionalProperties": {}
+        "additionalProperties": false
       },
       "execution": {
         "taskSupport": "forbidden"
@@ -5965,14 +5966,15 @@
                     },
                     "required": [
                       "label"
-                    ]
+                    ],
+                    "additionalProperties": false
                   }
                 }
               },
               "required": [
                 "question"
               ],
-              "additionalProperties": {}
+              "additionalProperties": false
             },
             "description": "Questions to ask."
           }
@@ -5981,7 +5983,7 @@
           "questions"
         ],
         "$schema": "http://json-schema.org/draft-07/schema#",
-        "additionalProperties": {}
+        "additionalProperties": false
       },
       "execution": {
         "taskSupport": "forbidden"

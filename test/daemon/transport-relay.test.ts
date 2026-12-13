@@ -2816,9 +2816,30 @@ describe('transport-relay (timeline-emitter based)', () => {
         status: 'complete',
         input: { ServerName: 'imcodes-memory', ToolName: 'ask_user', Arguments: { questions: [] } },
       });
+      // Rejected shapes ({ question: 'Choose' }, string options, unknown keys) must also render as normal tool + error, never ask.question.
+      fireTool('sess-mcp', {
+        id: 'mcp-ask-bad-top',
+        name: 'mcp__imcodes-memory__ask_user',
+        status: 'running',
+        input: { question: 'Choose' },
+      });
+      fireTool('sess-mcp', {
+        id: 'mcp-ask-bad-top',
+        name: 'mcp__imcodes-memory__ask_user',
+        status: 'complete',
+        input: { question: 'Choose' },
+        output: 'Invalid arguments: questions required',
+      });
+      fireTool('sess-mcp', {
+        id: 'mcp-wrap-bad-opt',
+        name: 'call_mcp_tool',
+        status: 'complete',
+        input: { ServerName: 'imcodes-memory', ToolName: 'ask_user', Arguments: { questions: [{ question: 'Pick?', options: ['A'] }] } },
+        output: 'Invalid arguments: expected object',
+      });
       expect(emitMock.mock.calls.filter((c) => c[1] === 'ask.question')).toHaveLength(4);
-      expect(emitMock.mock.calls.filter((c) => c[1] === 'tool.call')).toHaveLength(1);
-      expect(emitMock.mock.calls.filter((c) => c[1] === 'tool.result')).toHaveLength(1);
+      expect(emitMock.mock.calls.filter((c) => c[1] === 'tool.call')).toHaveLength(3);
+      expect(emitMock.mock.calls.filter((c) => c[1] === 'tool.result')).toHaveLength(3);
     });
 
     it('finalizes in-flight assistant.text BEFORE ask.question and deduplicates late delta.final / onComplete with trimEnd or different step messageId', () => {

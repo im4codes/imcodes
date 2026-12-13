@@ -67,7 +67,7 @@ export const MCP_INJECTED_EXECUTION_BLOCK = Object.freeze({ taskSupport: 'forbid
 // `p2p_list`, `p2p_cancel` + group:p2p) adds ~4.0 KiB raw (80,444 raw bytes
 // measured across all groups including capabilityService);
 // adding the compact eager `ask_user` interactive question tool adds ~0.7 KiB
-// (measured 67,524 raw / 57,584 authored bytes across the 99-tool static_full
+// (measured 67,559 raw / 57,619 authored bytes across the 99-tool static_full
 // bootstrap catalog); keep tight reviewable headroom above the measured surface.
 export const MCP_TOOL_SURFACE_AUTHORED_BUDGET_BYTES = 72_500;
 // Raw = authored + the MCP SDK framing (within 82,500 bytes across all groups).
@@ -80,7 +80,7 @@ export const MCP_TOOL_SURFACE_RAW_BUDGET_BYTES = 82_500;
  * remain explicit-on-demand. The bound is intentionally tight so a new eager
  * schema cannot quietly erase the lazy-loading reduction. With `ask_user`
  * promoted to eager active, the live `dynamic` bootstrap surface measures
- * 25,288 bytes across 37 tools (well within 34,000 bytes / ~48 KB host caps).
+ * 25,323 bytes across 37 tools (well within 34,000 bytes / ~48 KB host caps).
  */
 export const MCP_TOOL_SURFACE_BOOTSTRAP_BUDGET_BYTES = 34_000;
 

@@ -2383,6 +2383,32 @@ describe('ask_user eager MCP tool', () => {
           status: 'error',
           reason: 'validation_failed',
         });
+
+        const { resolveAskQuestionToolCall } = await import('../../shared/ask-question-normalize.js');
+        for (const badArgs of [
+          { question: 'Choose' },
+          { questions: [{ question: 'Pick?', options: ['A', 'B'] }] },
+          { questions: [{ question: 'Pick?', is_multi_select: true }] },
+          { questions: [{ question: 'Pick?', unknownField: true }] },
+        ]) {
+          let rejected = false;
+          try {
+            const badRes = await client.callTool({
+              name: MEMORY_MCP_TOOL_NAMES.ASK_USER,
+              arguments: badArgs as Record<string, unknown>,
+            });
+            rejected = Boolean(badRes.isError);
+          } catch {
+            rejected = true;
+          }
+          expect(rejected, `expected MCP rejection for ${JSON.stringify(badArgs)}`).toBe(true);
+          expect(resolveAskQuestionToolCall('mcp__imcodes-memory__ask_user', badArgs)?.questions).toEqual([]);
+          expect(resolveAskQuestionToolCall('call_mcp_tool', {
+            ServerName: 'imcodes-memory',
+            ToolName: 'ask_user',
+            Arguments: badArgs,
+          })?.questions).toEqual([]);
+        }
       } finally {
         await client.close();
       }
@@ -2393,14 +2419,15 @@ describe('ask_user eager MCP tool', () => {
       status: 'error',
       reason: 'validation_failed',
     });
+    await expect(handlers[MEMORY_MCP_TOOL_NAMES.ASK_USER]({ question: 'Choose' })).resolves.toMatchObject({
+      status: 'error',
+      reason: 'validation_failed',
+    });
     await expect(handlers[MEMORY_MCP_TOOL_NAMES.ASK_USER]({
-      question: 'Direct single question?',
-      is_multi_select: true,
-      choices: ['A', 'B'],
+      questions: [{ question: 'Pick?', options: ['A', 'B'] }],
     })).resolves.toMatchObject({
-      status: 'ok',
-      surfaced: true,
-      questionCount: 1,
+      status: 'error',
+      reason: 'validation_failed',
     });
   });
 });

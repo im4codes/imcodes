@@ -414,26 +414,84 @@ describe('jsonl-parse-core', () => {
       expect(emits[0].payload.toolUseId).toBe(call.id);
     }
 
-    // Empty ask_user fails closed to generic tool.call + tool.result (no empty card).
-    const badUse = jsonlLine({
-      type: 'assistant',
-      timestamp: '2026-04-24T00:00:02.000Z',
-      message: { content: [{ type: 'tool_use', id: 'tu_mcp_bad', name: 'mcp__imcodes-memory__ask_user', input: { questions: [] } }] },
-    });
-    const badRes = jsonlLine({
-      type: 'user',
-      timestamp: '2026-04-24T00:00:03.000Z',
-      message: { content: [{ type: 'tool_result', tool_use_id: 'tu_mcp_bad', is_error: true, content: 'validation_failed' }] },
-    });
-    const { emits: badEmits } = parseLines(ctx, {
-      sessionName: 's_mcp',
-      items: [
-        { line: badUse, lineByteOffset: 10 },
-        { line: badRes, lineByteOffset: 11 },
-      ],
-    });
-    expect(typesOf(badEmits)).toEqual(['tool.call', 'tool.result']);
+    // Rejected ask_user inputs ({ questions: [] }, { question: 'Choose' }, string options) fail closed
+    // to generic tool.call + tool.result (no empty or invalid card, error stays visible).
+    for (const [idx, badInput] of [
+      { questions: [] },
+      { question: 'Choose' },
+      { questions: [{ question: 'Pick?', options: ['A'] }] },
+    ].entries()) {
+      const id = `tu_mcp_bad_${idx}`;
+      const badUse = jsonlLine({
+        type: 'assistant',
+        timestamp: '2026-04-24T00:00:02.000Z',
+        message: { content: [{ type: 'tool_use', id, name: 'mcp__imcodes-memory__ask_user', input: badInput }] },
+      });
+      const badRes = jsonlLine({
+        type: 'user',
+        timestamp: '2026-04-24T00:00:03.000Z',
+        message: { content: [{ type: 'tool_result', tool_use_id: id, is_error: true, content: 'validation_failed' }] },
+      });
+      const { emits: badEmits } = parseLines(ctx, {
+        sessionName: 's_mcp',
+        items: [
+          { line: badUse, lineByteOffset: 10 + idx * 2 },
+          { line: badRes, lineByteOffset: 11 + idx * 2 },
+        ],
+      });
+      expect(typesOf(badEmits)).toEqual(['tool.call', 'tool.result']);
+    }
     forgetSession(ctx, 's_mcp');
     expect(ctx.surfacedAskToolIds?.has('s_mcp') ?? false).toBe(false);
+  });
+
+  it('deduplicates repeated JSONL ask_user/AskUserQuestion tool_use and suppresses repeated tool_result while keeping distinct IDs independent and bounded', () => {
+    const ctx = createParseContext();
+    const askInput = { questions: [{ question: 'Confirm?', options: [{ label: 'Yes' }] }] };
+    const dupUse = jsonlLine({
+      type: 'assistant',
+      timestamp: '2026-04-24T00:01:00.000Z',
+      message: { content: [{ type: 'tool_use', id: 'tu_dup', name: 'mcp__imcodes-memory__ask_user', input: askInput }] },
+    });
+    const dupRes = jsonlLine({
+      type: 'user',
+      timestamp: '2026-04-24T00:01:01.000Z',
+      message: { content: [{ type: 'tool_result', tool_use_id: 'tu_dup', content: '{"status":"ok"}' }] },
+    });
+    const distinctUse = jsonlLine({
+      type: 'assistant',
+      timestamp: '2026-04-24T00:01:02.000Z',
+      message: { content: [{ type: 'tool_use', id: 'tu_other', name: 'mcp__imcodes-memory__ask_user', input: askInput }] },
+    });
+
+    const first = parseLines(ctx, {
+      sessionName: 's_dedup',
+      items: [
+        { line: dupUse, lineByteOffset: 0 },
+        { line: dupRes, lineByteOffset: 1 },
+        // Duplicate tool_use + duplicate tool_result for the same tu_dup ID:
+        { line: dupUse, lineByteOffset: 2 },
+        { line: dupRes, lineByteOffset: 3 },
+        // Distinct tool_use ID in the same session still emits independently:
+        { line: distinctUse, lineByteOffset: 4 },
+      ],
+    });
+    expect(typesOf(first.emits)).toEqual(['ask.question', 'ask.question']);
+    expect(first.emits.map((e) => e.payload.toolUseId)).toEqual(['tu_dup', 'tu_other']);
+
+    // Verify per-session tracking is bounded (evicts oldest beyond 512 IDs).
+    for (let i = 0; i < 600; i += 1) {
+      const line = jsonlLine({
+        type: 'assistant',
+        timestamp: '2026-04-24T00:02:00.000Z',
+        message: { content: [{ type: 'tool_use', id: `tu_bound_${i}`, name: 'mcp__imcodes-memory__ask_user', input: askInput }] },
+      });
+      parseLines(ctx, { sessionName: 's_bound', items: [{ line, lineByteOffset: i }] });
+    }
+    expect(ctx.surfacedAskToolIds?.get('s_bound')?.size).toBe(512);
+    forgetSession(ctx, 's_dedup');
+    forgetSession(ctx, 's_bound');
+    expect(ctx.surfacedAskToolIds?.has('s_dedup') ?? false).toBe(false);
+    expect(ctx.surfacedAskToolIds?.has('s_bound') ?? false).toBe(false);
   });
 });

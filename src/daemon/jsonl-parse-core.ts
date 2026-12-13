@@ -181,25 +181,40 @@ function takeClaudeToolCall(ctx: ParseContext, sessionName: string, toolUseId?: 
 export function forgetSession(ctx: ParseContext, sessionName: string): void {
   ctx.pendingToolCalls.delete(sessionName);
   ctx.surfacedAskToolIds?.delete(sessionName);
+  fallbackSurfacedAskToolIds.get(ctx)?.delete(sessionName);
+}
+
+const MAX_SURFACED_ASK_IDS_PER_SESSION = 512;
+const fallbackSurfacedAskToolIds = new WeakMap<ParseContext, Map<string, Set<string>>>();
+
+function surfacedAskMapForContext(ctx: ParseContext): Map<string, Set<string>> {
+  if (ctx.surfacedAskToolIds) return ctx.surfacedAskToolIds;
+  let map = fallbackSurfacedAskToolIds.get(ctx);
+  if (!map) {
+    map = new Map();
+    fallbackSurfacedAskToolIds.set(ctx, map);
+  }
+  return map;
+}
+
+function hasSurfacedAskToolId(ctx: ParseContext, sessionName: string, toolUseId?: string): boolean {
+  if (!toolUseId) return false;
+  return surfacedAskMapForContext(ctx).get(sessionName)?.has(toolUseId) ?? false;
 }
 
 function markSurfacedAskToolId(ctx: ParseContext, sessionName: string, toolUseId?: string): void {
-  if (!toolUseId || !ctx.surfacedAskToolIds) return;
-  let ids = ctx.surfacedAskToolIds.get(sessionName);
+  if (!toolUseId) return;
+  const map = surfacedAskMapForContext(ctx);
+  let ids = map.get(sessionName);
   if (!ids) {
     ids = new Set();
-    ctx.surfacedAskToolIds.set(sessionName, ids);
+    map.set(sessionName, ids);
+  }
+  if (!ids.has(toolUseId) && ids.size >= MAX_SURFACED_ASK_IDS_PER_SESSION) {
+    const oldest = ids.values().next().value;
+    if (oldest !== undefined) ids.delete(oldest);
   }
   ids.add(toolUseId);
-}
-
-function consumeSurfacedAskToolId(ctx: ParseContext, sessionName: string, toolUseId?: string): boolean {
-  if (!toolUseId || !ctx.surfacedAskToolIds) return false;
-  const ids = ctx.surfacedAskToolIds.get(sessionName);
-  if (!ids) return false;
-  const deleted = ids.delete(toolUseId);
-  if (ids.size === 0) ctx.surfacedAskToolIds.delete(sessionName);
-  return deleted;
 }
 
 // ── Emit-collection helpers ──────────────────────────────────────────────────
@@ -275,6 +290,9 @@ function emitClaudeToolCallBlock(
   if (resolvedAsk) {
     const { canonicalToolName, questions } = resolvedAsk;
     if (questions.length > 0 || canonicalToolName === 'AskUserQuestion') {
+      if (hasSurfacedAskToolId(ctx, sessionName, block.id)) {
+        return;
+      }
       markSurfacedAskToolId(ctx, sessionName, block.id);
       pushEmit(out, sessionName, 'ask.question', {
         toolUseId: block.id,
@@ -330,7 +348,7 @@ function emitClaudeToolResultBlock(
   ts?: number,
 ): void {
   const toolUseId = block.tool_use_id;
-  if (consumeSurfacedAskToolId(ctx, sessionName, toolUseId)) {
+  if (hasSurfacedAskToolId(ctx, sessionName, toolUseId)) {
     return;
   }
   const pending = takeClaudeToolCall(ctx, sessionName, toolUseId);

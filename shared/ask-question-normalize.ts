@@ -159,6 +159,112 @@ function stripAskQuestionToolNamespace(raw: string, targets: readonly string[]):
   return normalized;
 }
 
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
+const ASK_USER_ROOT_KEYS = new Set(['questions']);
+const ASK_USER_ITEM_KEYS = new Set(['question', 'header', 'multiSelect', 'options']);
+const ASK_USER_OPTION_KEYS = new Set(['label', 'description', 'recommended']);
+
+function hasOnlyKeys(obj: Record<string, unknown>, allowed: ReadonlySet<string>): boolean {
+  for (const key of Object.keys(obj)) {
+    if (!allowed.has(key)) return false;
+  }
+  return true;
+}
+
+export type ParseMcpAskUserResult =
+  | { ok: true; questions: AskQuestionItem[] }
+  | { ok: false; error: string };
+
+/**
+ * Single authoritative schema validator & normalizer for the `ask_user` MCP tool.
+ * Enforces the exact `ask_user` JSON Schema shape across the MCP handler, Zod
+ * boundary, `transport-relay`, and `jsonl-parse-core` so rejected `ask_user`
+ * calls never silently render interactive cards or hide validation errors.
+ */
+export function parseMcpAskUserInput(rawInput: unknown): ParseMcpAskUserResult {
+  let candidate: unknown = rawInput;
+  if (typeof candidate === 'string') {
+    const trimmed = candidate.trim();
+    if (!trimmed.startsWith('{')) {
+      return { ok: false, error: 'ask_user input must be a JSON object with a questions array' };
+    }
+    try {
+      candidate = JSON.parse(trimmed);
+    } catch {
+      return { ok: false, error: 'ask_user input is not valid JSON' };
+    }
+  }
+  if (!isPlainObject(candidate) || !hasOnlyKeys(candidate, ASK_USER_ROOT_KEYS)) {
+    return { ok: false, error: 'ask_user requires a plain object containing only questions' };
+  }
+  if (!Array.isArray(candidate.questions) || candidate.questions.length === 0) {
+    return { ok: false, error: 'ask_user requires at least one non-empty question' };
+  }
+
+  const normalized: AskQuestionItem[] = [];
+  for (const item of candidate.questions) {
+    if (!isPlainObject(item) || !hasOnlyKeys(item, ASK_USER_ITEM_KEYS)) {
+      return { ok: false, error: 'ask_user question entries must match the schema' };
+    }
+    if (typeof item.question !== 'string' || !item.question.trim()) {
+      return { ok: false, error: 'ask_user requires at least one non-empty question' };
+    }
+    if (item.header !== undefined && typeof item.header !== 'string') {
+      return { ok: false, error: 'ask_user question header must be a string' };
+    }
+    if (item.multiSelect !== undefined && typeof item.multiSelect !== 'boolean') {
+      return { ok: false, error: 'ask_user question multiSelect must be a boolean' };
+    }
+
+    let options: AskOption[] | undefined;
+    if (item.options !== undefined) {
+      if (!Array.isArray(item.options)) {
+        return { ok: false, error: 'ask_user question options must be an array' };
+      }
+      const parsedOptions: AskOption[] = [];
+      for (const opt of item.options) {
+        if (!isPlainObject(opt) || !hasOnlyKeys(opt, ASK_USER_OPTION_KEYS)) {
+          return { ok: false, error: 'ask_user option entries must be objects with label' };
+        }
+        if (typeof opt.label !== 'string' || !opt.label.trim()) {
+          return { ok: false, error: 'ask_user option label must be a non-empty string' };
+        }
+        if (opt.description !== undefined && typeof opt.description !== 'string') {
+          return { ok: false, error: 'ask_user option description must be a string' };
+        }
+        if (opt.recommended !== undefined && typeof opt.recommended !== 'boolean') {
+          return { ok: false, error: 'ask_user option recommended must be a boolean' };
+        }
+        const description = opt.description?.trim();
+        parsedOptions.push({
+          label: opt.label.trim(),
+          ...(description ? { description } : {}),
+          ...(opt.recommended !== undefined ? { recommended: opt.recommended } : {}),
+        });
+      }
+      if (parsedOptions.length > 0) options = parsedOptions;
+    }
+
+    const header = item.header?.trim();
+    normalized.push({
+      question: item.question,
+      ...(header ? { header } : {}),
+      ...(item.multiSelect !== undefined ? { multiSelect: item.multiSelect } : {}),
+      ...(options ? { options } : {}),
+    });
+  }
+
+  return { ok: true, questions: normalized };
+}
+
+export function isMcpAskUserToolName(name: unknown): boolean {
+  if (typeof name !== 'string') return false;
+  return stripAskQuestionToolNamespace(name, ['ask_user']) === 'ask_user';
+}
+
 export function canonicalAskQuestionToolName(name: unknown): AskQuestionToolName | null {
   if (typeof name !== 'string') return null;
   const normalized = stripAskQuestionToolNamespace(name, ALL_ASK_QUESTION_TARGETS);
@@ -172,12 +278,25 @@ export interface ResolvedAskQuestionToolCall {
   canonicalToolName: AskQuestionToolName;
   questions: AskQuestionItem[];
   isWrapper: boolean;
+  isMcpAskUser: boolean;
   inputForEmptyCheck: unknown;
+}
+
+function extractInlineJsonSlice(name: unknown): string | undefined {
+  if (typeof name !== 'string') return undefined;
+  const objIdx = name.indexOf('{');
+  const arrIdx = name.indexOf('[');
+  const startIdx = objIdx >= 0 && arrIdx >= 0
+    ? Math.min(objIdx, arrIdx)
+    : Math.max(objIdx, arrIdx);
+  return startIdx >= 0 ? name.slice(startIdx) : undefined;
 }
 
 /**
  * Resolve either a direct ask-question/ask_user tool call (with optional ACP/MCP
  * namespace prefix) or a lazy `call_mcp_tool` bridge call wrapping one.
+ * Strict `ask_user` calls (direct or wrapped) validate exclusively via
+ * `parseMcpAskUserInput`; legacy native tools retain `extractAskQuestionsFromToolInput`.
  */
 export function resolveAskQuestionToolCall(
   name: unknown,
@@ -185,6 +304,18 @@ export function resolveAskQuestionToolCall(
 ): ResolvedAskQuestionToolCall | null {
   const directCanonical = canonicalAskQuestionToolName(name);
   if (directCanonical) {
+    const isMcpAskUser = isMcpAskUserToolName(name);
+    if (isMcpAskUser) {
+      const candidateInput = rawInput !== undefined ? rawInput : extractInlineJsonSlice(name);
+      const parsed = candidateInput !== undefined ? parseMcpAskUserInput(candidateInput) : { ok: false as const, error: '' };
+      return {
+        canonicalToolName: directCanonical,
+        questions: parsed.ok ? parsed.questions : [],
+        isWrapper: false,
+        isMcpAskUser: true,
+        inputForEmptyCheck: rawInput,
+      };
+    }
     const questionsFromInput = extractAskQuestionsFromToolInput(rawInput);
     const questions = questionsFromInput.length > 0
       ? questionsFromInput
@@ -193,6 +324,7 @@ export function resolveAskQuestionToolCall(
       canonicalToolName: directCanonical,
       questions,
       isWrapper: false,
+      isMcpAskUser: false,
       inputForEmptyCheck: rawInput,
     };
   }
@@ -215,10 +347,22 @@ export function resolveAskQuestionToolCall(
   const wrappedCanonical = canonicalAskQuestionToolName(wrappedName);
   if (!wrappedCanonical) return null;
   const wrappedArgs = record.Arguments ?? record.arguments ?? record.args ?? record.input;
+  const isMcpAskUser = isMcpAskUserToolName(wrappedName);
+  if (isMcpAskUser) {
+    const parsed = wrappedArgs !== undefined ? parseMcpAskUserInput(wrappedArgs) : { ok: false as const, error: '' };
+    return {
+      canonicalToolName: wrappedCanonical,
+      questions: parsed.ok ? parsed.questions : [],
+      isWrapper: true,
+      isMcpAskUser: true,
+      inputForEmptyCheck: wrappedArgs,
+    };
+  }
   return {
     canonicalToolName: wrappedCanonical,
     questions: extractAskQuestionsFromToolInput(wrappedArgs),
     isWrapper: true,
+    isMcpAskUser: false,
     inputForEmptyCheck: wrappedArgs,
   };
 }
@@ -355,13 +499,13 @@ export function extractAskQuestionsFromToolInput(rawInput: unknown): AskQuestion
 
 export function extractAskQuestionsFromToolName(name: unknown): AskQuestionItem[] {
   if (canonicalAskQuestionToolName(name) === null || typeof name !== 'string') return [];
-  const objIdx = name.indexOf('{');
-  const arrIdx = name.indexOf('[');
-  const startIdx = objIdx >= 0 && arrIdx >= 0
-    ? Math.min(objIdx, arrIdx)
-    : Math.max(objIdx, arrIdx);
-  if (startIdx < 0) return [];
-  return extractAskQuestionsFromToolInput(name.slice(startIdx));
+  const slice = extractInlineJsonSlice(name);
+  if (!slice) return [];
+  if (isMcpAskUserToolName(name)) {
+    const parsed = parseMcpAskUserInput(slice);
+    return parsed.ok ? parsed.questions : [];
+  }
+  return extractAskQuestionsFromToolInput(slice);
 }
 
 export function extractAskQuestionsFromToolCallPayload(
@@ -371,6 +515,7 @@ export function extractAskQuestionsFromToolCallPayload(
   if (!payload || typeof payload !== 'object') {
     return fallbackText ? extractAskQuestionsFromToolInput(fallbackText) : [];
   }
+  const strictAskUser = typeof payload.tool === 'string' && isMcpAskUserToolName(payload.tool);
   const hasCallPayloadInput = Object.prototype.hasOwnProperty.call(payload, '_callPayloadInput');
   const candidates: unknown[] = [
     ...(hasCallPayloadInput ? [payload._callPayloadInput] : []),
@@ -385,6 +530,11 @@ export function extractAskQuestionsFromToolCallPayload(
   ];
   for (const candidate of candidates) {
     if (candidate === undefined || candidate === null) continue;
+    if (strictAskUser) {
+      const parsed = parseMcpAskUserInput(candidate);
+      if (parsed.ok) return parsed.questions;
+      continue;
+    }
     const questions = extractAskQuestionsFromToolInput(candidate);
     if (questions.length > 0) return questions;
   }

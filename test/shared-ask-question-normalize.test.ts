@@ -10,6 +10,7 @@ import {
   isRecommendedAskOption,
   normalizeAskQuestionsPayload,
   parseAskQuestionAnswers,
+  parseMcpAskUserInput,
   resolveAskQuestionToolCall,
 } from '../shared/ask-question-normalize.js';
 
@@ -133,6 +134,7 @@ describe('shared ask-question normalization', () => {
       inputForEmptyCheck: {
         questions: [{ question: 'Pick target?', options: [{ label: 'A (Recommended)' }, { label: 'B' }] }],
       },
+      isMcpAskUser: true,
       questions: [{
         question: 'Pick target?',
         options: [{ label: 'A (Recommended)' }, { label: 'B' }],
@@ -149,6 +151,31 @@ describe('shared ask-question normalization', () => {
       ToolName: 'search_memory',
       Arguments: { query: 'test' },
     })).toBeNull();
+
+    // Strict ask_user validation parity: shapes rejected by ask_user MCP schema
+    // must NOT extract interactive questions or render ask cards in relay/web.
+    for (const rejectedAskUserInput of [
+      { question: 'Choose' },
+      { questions: [] },
+      { questions: [{ question: '   ' }] },
+      { questions: [{ question: 'Pick?', options: ['A', 'B'] }] },
+      { questions: [{ question: 'Pick?', is_multi_select: true }] },
+      { questions: [{ question: 'Pick?', options: [{ label: 123 }] }] },
+      { questions: [{ question: 'Pick?', unknownField: true }] },
+    ]) {
+      expect(parseMcpAskUserInput(rejectedAskUserInput).ok).toBe(false);
+      expect(resolveAskQuestionToolCall('mcp__imcodes-memory__ask_user', rejectedAskUserInput)?.questions).toEqual([]);
+      expect(resolveAskQuestionToolCall('call_mcp_tool', {
+        ServerName: 'imcodes-memory',
+        ToolName: 'ask_user',
+        Arguments: rejectedAskUserInput,
+      })?.questions).toEqual([]);
+      expect(extractAskQuestionsFromToolCallPayload({
+        tool: 'mcp__imcodes-memory__ask_user',
+        input: rejectedAskUserInput,
+      })).toEqual([]);
+    }
+    expect(extractAskQuestionsFromToolName('Run mcp_imcodes-memory_ask_user {"question":"Choose"}')).toEqual([]);
   });
 
   it('normalizes OpenCode multiple + Copilot choices and parses ordered answers', () => {
