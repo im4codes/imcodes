@@ -3265,4 +3265,18 @@ describe('styles.css regression contracts', () => {
     expect(mobileBlock).toContain('var(--sat, 0px)');
     expect(mobileBlock).toContain('env(safe-area-inset-top, 0px)');
   });
+
+  it('places .tab-add-btn immediately after the last tab without margin-left auto push', () => {
+    const tabAddGlassMatch = cssWithoutComments.match(
+      /\.layout\s+\.tab-add-btn,\s*\.layout\.layout-mobile\s+\.tab-add-btn\s*\{([^}]*)\}/,
+    );
+    expect(tabAddGlassMatch).not.toBeNull();
+    const rule = tabAddGlassMatch![1]!;
+    expect(rule).toContain('width: 28px');
+    expect(rule).toContain('height: 28px');
+    expect(rule).toContain('flex: 0 0 28px');
+    expect(rule).toContain('margin: 0 2px');
+    expect(rule).not.toMatch(/margin:\s*0\s+0\s+0\s+auto/);
+    expect(rule).not.toMatch(/margin-left:\s*auto/);
+  });
 });

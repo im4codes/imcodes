@@ -36694,7 +36694,7 @@ html .layout .mobile-server-actions .view-toggle.mobile-cloud-docs-marquee-btn[a
 .layout.layout-mobile .tab-add-btn {
   width: 28px;
   height: 28px;
-  margin: 0 0 0 auto;
+  margin: 0 2px;
   border: 0;
   border-radius: 10px;
   background: transparent;

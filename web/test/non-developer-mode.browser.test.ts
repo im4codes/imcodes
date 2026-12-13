@@ -787,6 +787,10 @@ describe('Non-Developer Mode layout & sub-session geometry in real Chromium', ()
               const nonDevBtn = document.querySelector('[data-testid="nondev-mode-toggle"]') as HTMLElement;
               const composer = document.querySelector('.controls-composer') as HTMLElement;
               const tabBar = document.querySelector('.tab-bar') as HTMLElement;
+              const tabWraps = Array.from(tabBar.querySelectorAll('.tab-wrap')) as HTMLElement[];
+              const lastTabRect = tabWraps[tabWraps.length - 1]!.getBoundingClientRect();
+              const tabAddBtn = tabBar.querySelector('.tab-add-btn') as HTMLElement;
+              const tabAddRect = tabAddBtn.getBoundingClientRect();
               const subBar = document.querySelector('.subsession-bar') as HTMLElement;
 
               const headerButtons = Array.from(header.querySelectorAll('button')).map((el) => {
@@ -839,6 +843,10 @@ describe('Non-Developer Mode layout & sub-session geometry in real Chromium', ()
                 overlaps,
                 composerRadius: getComputedStyle(composer).borderRadius,
                 tabBarRadius: getComputedStyle(tabBar).borderRadius,
+                tabAddGapAfterLastTab: tabAddRect.left - lastTabRect.right,
+                tabAddWidth: tabAddRect.width,
+                tabAddHeight: tabAddRect.height,
+                tabAddMarginLeft: getComputedStyle(tabAddBtn).marginLeft,
                 subBarRadius: getComputedStyle(subBar).borderRadius,
                 mainBg: getComputedStyle(document.querySelector('.main') as HTMLElement).backgroundColor,
               };
@@ -869,6 +877,11 @@ describe('Non-Developer Mode layout & sub-session geometry in real Chromium', ()
             expect(metrics.nonDevRect.right).toBeLessThanOrEqual(metrics.vw + 1);
             expect(metrics.composerRadius).toBe('26px');
             expect(metrics.tabBarRadius).toBe('14px');
+            expect(metrics.tabAddGapAfterLastTab).toBeGreaterThanOrEqual(0);
+            expect(metrics.tabAddGapAfterLastTab).toBeLessThanOrEqual(12);
+            expect(metrics.tabAddMarginLeft).toBe('2px');
+            expect(metrics.tabAddWidth).toBeCloseTo(28, 0);
+            expect(metrics.tabAddHeight).toBeCloseTo(28, 0);
             expect(metrics.subBarRadius).toBe('14px');
             expect(metrics.mainBg).toBe('rgb(8, 11, 16)');
 
