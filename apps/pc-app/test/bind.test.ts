@@ -2445,4 +2445,646 @@ describe('PC App V1 Phase B: bind flow, replace prompt, bundled tmux, and Launch
       rmSync(tempDir, { recursive: true, force: true });
     }
   });
+
+  it('closes Round 2 P0 classes: reuses key on Replace EACCES, binds retry key/prompt to account across switch-account vs same-account cookie renewal, and aborts CLI launch across async pre-launch stages', async () => {
+    const makeJwt = (sub: string, iat: number): string => {
+      const b64 = (obj: unknown) =>
+        Buffer.from(JSON.stringify(obj), 'utf8').toString('base64url');
+      return `${b64({ alg: 'HS256', typ: 'JWT' })}.${b64({ sub, type: 'account_session', iat })}.sig-${sub}-${iat}`;
+    };
+
+    const tempDir = mkdtempSync(path.join(os.tmpdir(), 'imcodes-r3-counterexamples-'));
+    try {
+      const resourcesPath = path.join(tempDir, 'resources');
+      mkdirSync(resourcesPath, { recursive: true });
+      writeFileSync(path.join(resourcesPath, 'imcodes.exe'), 'exe');
+
+      // 1) Replace existing server.json + pre-launch EACCES -> Retry MUST reuse the single minted key
+      {
+        const home1 = path.join(tempDir, 'home-replace');
+        mkdirSync(home1, { recursive: true });
+        writeFileSync(
+          path.join(home1, 'server.json'),
+          JSON.stringify({
+            serverId: 'srv_old',
+            token: 'tok_old',
+            workerUrl: 'https://old.im.codes',
+            serverName: 'old-box',
+            boundAt: Date.now() - 10_000,
+          }),
+        );
+        const cookies = createFakeCookies({
+          'https://app.im.codes': [
+            { name: COOKIE_SESSION, value: makeJwt('user-replace', 1) },
+            { name: COOKIE_CSRF, value: 'csrf-replace' },
+          ],
+        });
+        const fetchCalls: Array<{ method: string; url: string }> = [];
+        const spawnArgs: string[][] = [];
+        let spawnAttempt = 0;
+        let replacePrompts = 0;
+        const coord = new BindCoordinator({
+          platform: 'win32',
+          imcodesHome: home1,
+          resourcesPath,
+          hostname: () => 'win-replace',
+          getCurrentTrustedOrigin: () => 'https://app.im.codes',
+          onDidNavigateTrustedOrigin: () => () => {},
+          showMessageBox: async () => {
+            replacePrompts += 1;
+            return { response: 1 };
+          },
+          showNotification: () => {},
+          createPromptWindow: () => {
+            const wEmitter = new EventEmitter();
+            const wWc = Object.assign(new EventEmitter(), { setWindowOpenHandler: vi.fn() });
+            return {
+              isDestroyed: () => false,
+              close: () => wEmitter.emit('closed'),
+              on: (ev, fn) => wEmitter.on(ev, fn),
+              loadURL: () => {
+                queueMicrotask(() => {
+                  wWc.emit('will-navigate', { preventDefault: () => {} }, `${BIND_FAILURE_PROMPT_ORIGIN}/retry`);
+                });
+              },
+              webContents: wWc,
+            };
+          },
+          probeSystemTmux: () => true,
+          sleep: async () => {},
+          spawnImpl: ((_cmd: string, args: readonly string[]) => {
+            spawnAttempt += 1;
+            spawnArgs.push([...args]);
+            const child = Object.assign(new EventEmitter(), {
+              stdout: new EventEmitter(),
+              stderr: new EventEmitter(),
+              kill: vi.fn(),
+            });
+            queueMicrotask(() => {
+              if (spawnAttempt <= 4) {
+                child.emit('error', Object.assign(new Error('spawn EACCES'), { code: 'EACCES' }));
+              } else {
+                child.emit('close', 0, null);
+              }
+            });
+            return child as never;
+          }) as never,
+          fetch: (async (url: string | URL | Request, init?: RequestInit) => {
+            fetchCalls.push({ method: init?.method ?? 'GET', url: String(url) });
+            return new Response(JSON.stringify({ id: 'key_replace_1', apiKey: 'deck_replace_1' }), { status: 201 });
+          }) as typeof globalThis.fetch,
+        });
+
+        const res = await coord.maybeBind('https://app.im.codes', cookies);
+        expect(res).toEqual({ status: 'bound' });
+        expect(replacePrompts).toBe(1);
+        expect(fetchCalls).toEqual([{ method: 'POST', url: 'https://app.im.codes/api/auth/user/me/keys' }]);
+        expect(spawnArgs).toHaveLength(5);
+        expect(spawnArgs[4]?.[1]).toBe('https://app.im.codes/bind/deck_replace_1');
+      }
+
+      // 2a) Normal same-account sliding Set-Cookie renewal while failure prompt is open keeps prompt & reuses key
+      {
+        const home2a = path.join(tempDir, 'home-renewal');
+        mkdirSync(home2a, { recursive: true });
+        const jwt1 = makeJwt('user-same', 100);
+        const jwt2 = makeJwt('user-same', 200);
+        const cookies = createFakeCookies({
+          'https://app.im.codes': [
+            { name: COOKIE_SESSION, value: jwt1 },
+            { name: COOKIE_CSRF, value: 'csrf-same-1' },
+          ],
+        });
+        const fetchCalls: Array<{ method: string; url: string; cookie: string }> = [];
+        const spawnArgs: string[][] = [];
+        let spawnAttempt = 0;
+        let promptWc: (EventEmitter & { setWindowOpenHandler: ReturnType<typeof vi.fn> }) | null = null;
+        let promptClosedPrematurely = false;
+        let promptOpened!: () => void;
+        const promptOpenedPromise = new Promise<void>((r) => {
+          promptOpened = r;
+        });
+
+        const coord = new BindCoordinator({
+          platform: 'win32',
+          imcodesHome: home2a,
+          resourcesPath,
+          hostname: () => 'win-renewal',
+          getCurrentTrustedOrigin: () => 'https://app.im.codes',
+          onDidNavigateTrustedOrigin: () => () => {},
+          showMessageBox: async () => {
+            throw new Error('showMessageBox must not run');
+          },
+          showNotification: () => {},
+          createPromptWindow: () => {
+            const wEmitter = new EventEmitter();
+            const wWc = Object.assign(new EventEmitter(), { setWindowOpenHandler: vi.fn() });
+            promptWc = wWc;
+            let closed = false;
+            return {
+              isDestroyed: () => closed,
+              close: () => {
+                closed = true;
+                wEmitter.emit('closed');
+              },
+              on: (ev, fn) => wEmitter.on(ev, (evArg) => {
+                if (ev === 'closed' && !retryingClicked) promptClosedPrematurely = true;
+                fn(evArg);
+              }),
+              loadURL: () => {
+                promptOpened();
+              },
+              webContents: wWc,
+            };
+          },
+          probeSystemTmux: () => true,
+          sleep: async () => {},
+          spawnImpl: ((_cmd: string, args: readonly string[]) => {
+            spawnAttempt += 1;
+            spawnArgs.push([...args]);
+            const child = Object.assign(new EventEmitter(), {
+              stdout: new EventEmitter(),
+              stderr: new EventEmitter(),
+              kill: vi.fn(),
+            });
+            queueMicrotask(() => {
+              if (spawnAttempt <= 4) {
+                child.emit('error', Object.assign(new Error('spawn EACCES'), { code: 'EACCES' }));
+              } else {
+                child.emit('close', 0, null);
+              }
+            });
+            return child as never;
+          }) as never,
+          fetch: (async (url: string | URL | Request, init?: RequestInit) => {
+            const headers = (init?.headers ?? {}) as Record<string, string>;
+            fetchCalls.push({
+              method: init?.method ?? 'GET',
+              url: String(url),
+              cookie: headers.cookie ?? '',
+            });
+            return new Response(JSON.stringify({ id: 'key_same_1', apiKey: 'deck_same_1' }), { status: 201 });
+          }) as typeof globalThis.fetch,
+        });
+        coord.attachCookies(cookies);
+
+        let retryingClicked = false;
+        const pending = coord.maybeBind('https://app.im.codes', cookies);
+        await promptOpenedPromise;
+
+        // Sliding renewal for same user-same while prompt is open
+        cookies.emitChanged({ name: COOKIE_SESSION, domain: 'app.im.codes', path: '/' }, true, 'overwrite');
+        cookies.setCookies('https://app.im.codes', [
+          { name: COOKIE_SESSION, value: jwt2 },
+          { name: COOKIE_CSRF, value: 'csrf-same-2' },
+        ]);
+        cookies.emitChanged({ name: COOKIE_SESSION, domain: 'app.im.codes', path: '/' }, false, 'explicit');
+        await new Promise((r) => setTimeout(r, 20));
+        expect(promptClosedPrematurely).toBe(false);
+
+        retryingClicked = true;
+        promptWc!.emit('will-navigate', { preventDefault: () => {} }, `${BIND_FAILURE_PROMPT_ORIGIN}/retry`);
+
+        expect(await pending).toEqual({ status: 'bound' });
+        expect(fetchCalls).toHaveLength(1);
+        expect(spawnArgs).toHaveLength(5);
+        expect(spawnArgs[4]?.[1]).toBe('https://app.im.codes/bind/deck_same_1');
+      }
+
+      // 2b) Same-origin /switch-account during open failure prompt closes old prompt and restarts fresh flow for new account
+      {
+        const home2b = path.join(tempDir, 'home-switch-event');
+        mkdirSync(home2b, { recursive: true });
+        writeFileSync(
+          path.join(home2b, 'server.json'),
+          JSON.stringify({
+            serverId: 'srv_other',
+            token: 'tok_other',
+            workerUrl: 'https://other.im.codes',
+            serverName: 'other-box',
+            boundAt: Date.now() - 10_000,
+          }),
+        );
+        const jwtA = makeJwt('user-a', 100);
+        const jwtB = makeJwt('user-b', 200);
+        const cookies = createFakeCookies({
+          'https://app.im.codes': [
+            { name: COOKIE_SESSION, value: jwtA },
+            { name: COOKIE_CSRF, value: 'csrf-a' },
+          ],
+        });
+        const mintedByCookie: string[] = [];
+        const spawnArgs: string[][] = [];
+        let spawnAttempt = 0;
+        let replaceDialogCount = 0;
+        let prompt1Closed = false;
+        let prompt1Opened!: () => void;
+        const prompt1OpenedPromise = new Promise<void>((r) => {
+          prompt1Opened = r;
+        });
+
+        const coord = new BindCoordinator({
+          platform: 'win32',
+          imcodesHome: home2b,
+          resourcesPath,
+          hostname: () => 'win-switch',
+          getCurrentTrustedOrigin: () => 'https://app.im.codes',
+          onDidNavigateTrustedOrigin: () => () => {},
+          showMessageBox: async () => {
+            replaceDialogCount += 1;
+            return { response: 1 };
+          },
+          showNotification: () => {},
+          createPromptWindow: () => {
+            const wEmitter = new EventEmitter();
+            const wWc = Object.assign(new EventEmitter(), { setWindowOpenHandler: vi.fn() });
+            return {
+              isDestroyed: () => prompt1Closed,
+              close: () => {
+                prompt1Closed = true;
+                wEmitter.emit('closed');
+              },
+              on: (ev, fn) => wEmitter.on(ev, fn),
+              loadURL: () => {
+                prompt1Opened();
+              },
+              webContents: wWc,
+            };
+          },
+          probeSystemTmux: () => true,
+          sleep: async () => {},
+          spawnImpl: ((_cmd: string, args: readonly string[]) => {
+            spawnAttempt += 1;
+            spawnArgs.push([...args]);
+            const child = Object.assign(new EventEmitter(), {
+              stdout: new EventEmitter(),
+              stderr: new EventEmitter(),
+              kill: vi.fn(),
+            });
+            queueMicrotask(() => {
+              if (spawnAttempt <= 4) {
+                child.emit('error', Object.assign(new Error('spawn EACCES'), { code: 'EACCES' }));
+              } else {
+                child.emit('close', 0, null);
+              }
+            });
+            return child as never;
+          }) as never,
+          fetch: (async (_url: string | URL | Request, init?: RequestInit) => {
+            const headers = (init?.headers ?? {}) as Record<string, string>;
+            const cookie = headers.cookie ?? '';
+            mintedByCookie.push(cookie);
+            const idx = mintedByCookie.length;
+            return new Response(
+              JSON.stringify({ id: `key_${idx}`, apiKey: `deck_acct_${idx}` }),
+              { status: 201 },
+            );
+          }) as typeof globalThis.fetch,
+        });
+        coord.attachCookies(cookies);
+
+        cookies.emitChanged({ name: COOKIE_SESSION, domain: 'app.im.codes', path: '/' }, false);
+        await prompt1OpenedPromise;
+
+        // /switch-account overwrites COOKIE_SESSION & COOKIE_CSRF with user-b
+        cookies.emitChanged({ name: COOKIE_SESSION, domain: 'app.im.codes', path: '/' }, true, 'overwrite');
+        cookies.setCookies('https://app.im.codes', [
+          { name: COOKIE_SESSION, value: jwtB },
+          { name: COOKIE_CSRF, value: 'csrf-b' },
+        ]);
+        cookies.emitChanged({ name: COOKIE_SESSION, domain: 'app.im.codes', path: '/' }, false, 'explicit');
+
+        await vi.waitFor(() => {
+          expect(prompt1Closed).toBe(true);
+          expect(spawnArgs).toHaveLength(5);
+        });
+        await vi.waitFor(() => {
+          expect(coord.isInFlight('https://app.im.codes')).toBe(false);
+        });
+        expect(replaceDialogCount).toBe(2); // user-b re-asked cleanly (Account A's Replace did not leak)
+        expect(mintedByCookie).toEqual([
+          `rcc_session=${jwtA}; rcc_csrf=csrf-a`,
+          `rcc_session=${jwtB}; rcc_csrf=csrf-b`,
+        ]);
+        expect(spawnArgs[0]?.[1]).toBe('https://app.im.codes/bind/deck_acct_1');
+        expect(spawnArgs[4]?.[1]).toBe('https://app.im.codes/bind/deck_acct_2');
+      }
+
+      // 2c) Silent account switch OR unconfirmed opaque cookie change before Retry must NOT reuse previous key or confirmedReplace
+      for (const variant of ['jwt_switch', 'opaque_unconfirmed'] as const) {
+        const home2c = path.join(tempDir, `home-silent-${variant}`);
+        mkdirSync(home2c, { recursive: true });
+        writeFileSync(
+          path.join(home2c, 'server.json'),
+          JSON.stringify({
+            serverId: 'srv_old',
+            token: 'tok_old',
+            workerUrl: 'https://old.im.codes',
+            serverName: 'old-box',
+            boundAt: Date.now() - 10_000,
+          }),
+        );
+        const sess1 = variant === 'jwt_switch' ? makeJwt('acct-1', 1) : 'opaque-token-1';
+        const sess2 = variant === 'jwt_switch' ? makeJwt('acct-2', 2) : 'opaque-token-2';
+        const cookies = createFakeCookies({
+          'https://app.im.codes': [
+            { name: COOKIE_SESSION, value: sess1 },
+            { name: COOKIE_CSRF, value: 'csrf-1' },
+          ],
+        });
+        const mintedFor: string[] = [];
+        const spawnArgs: string[][] = [];
+        let spawnAttempt = 0;
+        let replaceDialogCount = 0;
+        let promptWc: (EventEmitter & { setWindowOpenHandler: ReturnType<typeof vi.fn> }) | null = null;
+        let promptOpened!: () => void;
+        const promptOpenedPromise = new Promise<void>((r) => {
+          promptOpened = r;
+        });
+
+        const coord = new BindCoordinator({
+          platform: 'win32',
+          imcodesHome: home2c,
+          resourcesPath,
+          hostname: () => 'win-silent',
+          getCurrentTrustedOrigin: () => 'https://app.im.codes',
+          onDidNavigateTrustedOrigin: () => () => {},
+          showMessageBox: async () => {
+            replaceDialogCount += 1;
+            return { response: 1 };
+          },
+          showNotification: () => {},
+          createPromptWindow: () => {
+            const wEmitter = new EventEmitter();
+            const wWc = Object.assign(new EventEmitter(), { setWindowOpenHandler: vi.fn() });
+            promptWc = wWc;
+            return {
+              isDestroyed: () => false,
+              close: () => wEmitter.emit('closed'),
+              on: (ev, fn) => wEmitter.on(ev, fn),
+              loadURL: () => {
+                promptOpened();
+              },
+              webContents: wWc,
+            };
+          },
+          probeSystemTmux: () => true,
+          sleep: async () => {},
+          spawnImpl: ((_cmd: string, args: readonly string[]) => {
+            spawnAttempt += 1;
+            spawnArgs.push([...args]);
+            const child = Object.assign(new EventEmitter(), {
+              stdout: new EventEmitter(),
+              stderr: new EventEmitter(),
+              kill: vi.fn(),
+            });
+            queueMicrotask(() => {
+              if (spawnAttempt <= 4) {
+                child.emit('error', Object.assign(new Error('spawn EACCES'), { code: 'EACCES' }));
+              } else {
+                child.emit('close', 0, null);
+              }
+            });
+            return child as never;
+          }) as never,
+          fetch: (async (_url: string | URL | Request, init?: RequestInit) => {
+            const headers = (init?.headers ?? {}) as Record<string, string>;
+            mintedFor.push(headers.cookie ?? '');
+            const idx = mintedFor.length;
+            return new Response(
+              JSON.stringify({ id: `ks_${idx}`, apiKey: `deck_s_${idx}` }),
+              { status: 201 },
+            );
+          }) as typeof globalThis.fetch,
+        });
+
+        const pending = coord.maybeBind('https://app.im.codes', cookies);
+        await promptOpenedPromise;
+
+        cookies.setCookies('https://app.im.codes', [
+          { name: COOKIE_SESSION, value: sess2 },
+          { name: COOKIE_CSRF, value: 'csrf-2' },
+        ]);
+        promptWc!.emit('will-navigate', { preventDefault: () => {} }, `${BIND_FAILURE_PROMPT_ORIGIN}/retry`);
+
+        expect(await pending).toEqual({ status: 'bound' });
+        expect(replaceDialogCount).toBe(2);
+        expect(mintedFor).toEqual([
+          `rcc_session=${sess1}; rcc_csrf=csrf-1`,
+          `rcc_session=${sess2}; rcc_csrf=csrf-2`,
+        ]);
+        expect(spawnArgs[4]?.[1]).toBe('https://app.im.codes/bind/deck_s_2');
+      }
+
+      // 3a) Logout / origin_switch / dispose during async ensureBundledTmuxEnv prevents minting AND CLI launch
+      for (const reason of ['logout', 'origin_switch', 'dispose'] as const) {
+        const home3a = path.join(tempDir, `home-tmux-${reason}`);
+        mkdirSync(home3a, { recursive: true });
+        const cookies = createFakeCookies({
+          'https://app.im.codes': [
+            { name: COOKIE_SESSION, value: 'jwt-tmux-race' },
+            { name: COOKIE_CSRF, value: 'csrf-tmux-race' },
+          ],
+        });
+        let trustedOrigin: string | null = 'https://app.im.codes';
+        let resolveTmux!: (ok: boolean) => void;
+        let tmuxStarted!: () => void;
+        const tmuxStartedPromise = new Promise<void>((r) => {
+          tmuxStarted = r;
+        });
+        const fetchSpy = vi.fn();
+        const spawnSpy = vi.fn();
+        const boxSpy = vi.fn(async () => ({ response: 0 }));
+        const promptSpy = vi.fn();
+
+        const coord = new BindCoordinator({
+          platform: 'win32',
+          imcodesHome: home3a,
+          resourcesPath,
+          hostname: () => 'tmux-race-box',
+          getCurrentTrustedOrigin: () => trustedOrigin,
+          onDidNavigateTrustedOrigin: () => () => {},
+          showMessageBox: boxSpy,
+          showNotification: () => {},
+          createPromptWindow: (() => {
+            promptSpy();
+            throw new Error('promptSpy must not run');
+          }) as PromptWindowFactory,
+          probeSystemTmux: async () => {
+            tmuxStarted();
+            return await new Promise<boolean>((r) => {
+              resolveTmux = r;
+            });
+          },
+          fetch: fetchSpy as unknown as typeof globalThis.fetch,
+          spawnImpl: spawnSpy as never,
+        });
+
+        const pending = coord.maybeBind('https://app.im.codes', cookies);
+        await tmuxStartedPromise;
+
+        if (reason === 'logout') {
+          coord.clearAskedState('https://app.im.codes');
+        } else if (reason === 'origin_switch') {
+          trustedOrigin = 'https://other.im.codes';
+        } else {
+          coord.dispose();
+        }
+        resolveTmux(true);
+
+        const out = await pending;
+        expect(out.status).toBe('failed');
+        expect(fetchSpy).not.toHaveBeenCalled();
+        expect(spawnSpy).not.toHaveBeenCalled();
+        expect(promptSpy).not.toHaveBeenCalled();
+        expect(boxSpy).not.toHaveBeenCalled();
+        expect(coord.isInFlight('https://app.im.codes')).toBe(false);
+      }
+
+      // 3b) Logout / origin_switch / dispose while mintBindKey is in-flight prevents CLI launch and modals
+      for (const reason of ['logout', 'origin_switch', 'dispose'] as const) {
+        const home3b = path.join(tempDir, `home-mint-${reason}`);
+        mkdirSync(home3b, { recursive: true });
+        const cookies = createFakeCookies({
+          'https://app.im.codes': [
+            { name: COOKIE_SESSION, value: 'jwt-mint-race' },
+            { name: COOKIE_CSRF, value: 'csrf-mint-race' },
+          ],
+        });
+        let trustedOrigin: string | null = 'https://app.im.codes';
+        let resolveMint!: (res: Response) => void;
+        let mintStarted!: () => void;
+        const mintStartedPromise = new Promise<void>((r) => {
+          mintStarted = r;
+        });
+        const fetchCalls: Array<{ method: string; url: string }> = [];
+        const spawnSpy = vi.fn();
+        const boxSpy = vi.fn(async () => ({ response: 0 }));
+        const promptSpy = vi.fn();
+
+        const coord = new BindCoordinator({
+          platform: 'win32',
+          imcodesHome: home3b,
+          resourcesPath,
+          hostname: () => 'mint-race-box',
+          getCurrentTrustedOrigin: () => trustedOrigin,
+          onDidNavigateTrustedOrigin: () => () => {},
+          showMessageBox: boxSpy,
+          showNotification: () => {},
+          createPromptWindow: (() => {
+            promptSpy();
+            throw new Error('promptSpy must not run');
+          }) as PromptWindowFactory,
+          probeSystemTmux: () => true,
+          spawnImpl: spawnSpy as never,
+          fetch: (async (url: string | URL | Request, init?: RequestInit) => {
+            const method = init?.method ?? 'GET';
+            fetchCalls.push({ method, url: String(url) });
+            if (method === 'POST') {
+              mintStarted();
+              return await new Promise<Response>((r) => {
+                resolveMint = r;
+              });
+            }
+            return new Response('{}', { status: 200 });
+          }) as typeof globalThis.fetch,
+        });
+
+        const pending = coord.maybeBind('https://app.im.codes', cookies);
+        await mintStartedPromise;
+
+        if (reason === 'logout') {
+          coord.clearAskedState('https://app.im.codes');
+        } else if (reason === 'origin_switch') {
+          trustedOrigin = 'https://other.im.codes';
+        } else {
+          coord.dispose();
+        }
+        resolveMint(new Response(JSON.stringify({ id: 'k_mint_abort', apiKey: 'deck_mint_abort' }), { status: 201 }));
+
+        const out = await pending;
+        expect(out.status).toBe('failed');
+        expect(spawnSpy).not.toHaveBeenCalled();
+        expect(promptSpy).not.toHaveBeenCalled();
+        expect(boxSpy).not.toHaveBeenCalled();
+        expect(coord.isInFlight('https://app.im.codes')).toBe(false);
+        if (reason === 'dispose') {
+          expect(fetchCalls).toEqual([{ method: 'POST', url: 'https://app.im.codes/api/auth/user/me/keys' }]);
+        } else {
+          expect(fetchCalls).toEqual([
+            { method: 'POST', url: 'https://app.im.codes/api/auth/user/me/keys' },
+            { method: 'DELETE', url: 'https://app.im.codes/api/auth/user/me/keys/k_mint_abort' },
+          ]);
+        }
+      }
+
+      // 3c) Origin switch during EACCES retry backoff sleep stops subsequent spawn retries
+      {
+        const home3c = path.join(tempDir, 'home-sleep-abort');
+        mkdirSync(home3c, { recursive: true });
+        const cookies = createFakeCookies({
+          'https://app.im.codes': [
+            { name: COOKIE_SESSION, value: 'jwt-sleep-abort' },
+            { name: COOKIE_CSRF, value: 'csrf-sleep-abort' },
+          ],
+        });
+        let trustedOrigin: string | null = 'https://app.im.codes';
+        let sleepStarted!: () => void;
+        let resolveSleep!: () => void;
+        const sleepStartedPromise = new Promise<void>((r) => {
+          sleepStarted = r;
+        });
+        let spawnCount = 0;
+
+        const coord = new BindCoordinator({
+          platform: 'win32',
+          imcodesHome: home3c,
+          resourcesPath,
+          hostname: () => 'sleep-abort-box',
+          getCurrentTrustedOrigin: () => trustedOrigin,
+          onDidNavigateTrustedOrigin: () => () => {},
+          showMessageBox: async () => {
+            throw new Error('showMessageBox must not run');
+          },
+          showNotification: () => {},
+          createPromptWindow: (() => {
+            throw new Error('createPromptWindow must not run');
+          }) as PromptWindowFactory,
+          probeSystemTmux: () => true,
+          sleep: async () => {
+            sleepStarted();
+            await new Promise<void>((r) => {
+              resolveSleep = r;
+            });
+          },
+          spawnImpl: (() => {
+            spawnCount += 1;
+            const child = Object.assign(new EventEmitter(), {
+              stdout: new EventEmitter(),
+              stderr: new EventEmitter(),
+              kill: vi.fn(),
+            });
+            queueMicrotask(() => {
+              child.emit('error', Object.assign(new Error('spawn EACCES'), { code: 'EACCES' }));
+            });
+            return child as never;
+          }) as never,
+          fetch: (async () =>
+            new Response(JSON.stringify({ id: 'k_sleep', apiKey: 'deck_sleep' }), { status: 201 })) as typeof globalThis.fetch,
+        });
+
+        const pending = coord.maybeBind('https://app.im.codes', cookies);
+        await sleepStartedPromise;
+        trustedOrigin = 'https://other.im.codes';
+        resolveSleep();
+
+        const out = await pending;
+        expect(out.status).toBe('failed');
+        expect(spawnCount).toBe(1);
+        expect(coord.isInFlight('https://app.im.codes')).toBe(false);
+      }
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
 });
