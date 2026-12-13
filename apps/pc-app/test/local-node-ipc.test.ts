@@ -11,6 +11,7 @@ import {
   resolvePcAppLocalNodeArtifactTarget,
   type PcAppLocalNodeControllerDeps,
 } from '../src/local-node-ipc.js';
+import { triggerStandaloneControlledNodePostInstallOnboarding } from '../../../src/node/macos-privacy-settings.js';
 import { createPcAppShell } from '../src/shell.js';
 import type { PcAppIpcFrameLike, PcAppIpcInvokeEventLike, PcAppIpcMainLike } from '../src/voice-ipc.js';
 
@@ -595,5 +596,74 @@ describe('PC App local controlled-node IPC', () => {
     const linuxHook = vi.fn();
     await makeMacSetup({ platform: 'linux', env: {}, hook: linuxHook }).installThisComputer();
     expect(linuxHook).not.toHaveBeenCalled();
+  });
+
+  it('marks macOS elevated child commands so PC App launches onboarding at most once and zero times when scoped even after sudo/osascript env reset', async () => {
+    for (const mode of ['root', 'nopass_sudo', 'osascript'] as const) {
+      for (const scoped of [false, true] as const) {
+        const dir = makeTempDir(`pc-app-elevated-${mode}-${scoped ? 'scoped' : 'normal'}-`);
+        const idPath = join(dir, 'public-identity.json');
+        const script = '#!/bin/sh\necho installed\n';
+        const sha = createHash('sha256').update(script).digest('hex');
+        const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+          const url = String(input);
+          if (url.endsWith('/api/auth/user/me')) return new Response(JSON.stringify({ id: 'usr_1' }), { status: 200 });
+          if (url.endsWith('/api/enroll/v2/ticket')) {
+            return new Response(JSON.stringify({ installCode: '01ABCD2345EF', installScriptSha256: sha }), { status: 200 });
+          }
+          if (url.endsWith('/i/01ABCD2345EF')) return new Response(script, { status: 200 });
+          return new Response('', { status: 404 });
+        });
+
+        let onboardingCount = 0;
+        const ctrl = createPcAppLocalNodeController(makeDeps({
+          platform: 'darwin',
+          arch: 'arm64',
+          env: scoped ? { IMCODES_HOME: join(dir, 'scoped') } : {},
+          isRoot: () => mode === 'root',
+          identityPaths: [idPath],
+          tempRoot: dir,
+          fetchImpl: fetchMock as unknown as typeof fetch,
+          runCommand: vi.fn(async (file, args, _timeoutMs, extraEnv) => {
+            if (file === '/usr/bin/sudo' && args[0] === '-n' && args[1] === 'true') {
+              if (mode === 'nopass_sudo') return;
+              throw new Error('passwordless sudo unavailable');
+            }
+            let childEnv: NodeJS.ProcessEnv;
+            if (file === '/bin/sh') {
+              expect(extraEnv?.IMCODES_SKIP_POST_INSTALL_ONBOARDING).toBe('1');
+              childEnv = { ...(extraEnv ?? {}) };
+            } else if (file === '/usr/bin/sudo') {
+              const shCmd = args[args.indexOf('-c') + 1] ?? '';
+              expect(shCmd).toContain('IMCODES_SKIP_POST_INSTALL_ONBOARDING=1');
+              // sudo env_reset drops caller IMCODES_HOME; only explicit assignment survives.
+              childEnv = { IMCODES_SKIP_POST_INSTALL_ONBOARDING: '1' };
+            } else if (file === '/usr/bin/osascript') {
+              expect(args.join('\n')).toContain('IMCODES_SKIP_POST_INSTALL_ONBOARDING=1 /bin/sh');
+              // osascript admin shell drops caller IMCODES_HOME; only explicit assignment survives.
+              childEnv = { IMCODES_SKIP_POST_INSTALL_ONBOARDING: '1' };
+            } else {
+              throw new Error(`unexpected elevated command: ${file}`);
+            }
+            await triggerStandaloneControlledNodePostInstallOnboarding({
+              installerLaunch: true,
+              disposition: 'handoff_complete',
+              platform: 'darwin',
+              env: childEnv,
+              openOrQueue: async () => {
+                onboardingCount += 1;
+                return 'launched';
+              },
+            });
+            writeFileSync(idPath, JSON.stringify({ version: 1, nodeId: '9876543210', serverUrl: 'https://im.example' }));
+          }),
+          openMacosPermissionOnboarding: async () => { onboardingCount += 1; },
+        }));
+
+        const res = await ctrl.installThisComputer();
+        expect(res).toEqual({ ok: true, nodeId: '9876543210', localBoundServerId: 'srv-local-host' });
+        expect(onboardingCount).toBe(scoped ? 0 : 1);
+      }
+    }
   });
 });

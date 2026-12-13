@@ -10,6 +10,7 @@ import {
   runBindControlledNodeScript,
   type BindControlledNodeCommandRunner,
 } from '../../src/bind/bind-controlled-node.js';
+import { triggerStandaloneControlledNodePostInstallOnboarding } from '../../src/node/macos-privacy-settings.js';
 import { bindFlow } from '../../src/bind/bind-flow.js';
 import { renderControlledNodeInstallScript } from '../../server/src/services/controlled-node-install-command.js';
 
@@ -1167,5 +1168,111 @@ describe('installLocalControlledNodeOnBind', () => {
       },
     );
     expect(scopedSpy).not.toHaveBeenCalled();
+  });
+
+  it('marks macOS elevated child commands so bind launches onboarding at most once (and zero times when scoped)', async () => {
+    const tempRoot = await makeTempDir();
+    const makeFetch = () => makeMintAndScriptFetch({
+      scriptBody: SH_SCRIPT,
+      installCommand: `curl -fsSL https://app.example.test/i/${INSTALL_CODE} | sh`,
+    }).fetchImpl;
+
+    const extractDarwinChildEnv = (
+      file: string,
+      args: readonly string[],
+      extraEnv?: Record<string, string>,
+    ): NodeJS.ProcessEnv => {
+      if (file === '/bin/sh') {
+        return { ...(extraEnv ?? {}) };
+      }
+      if (file === '/usr/bin/sudo') {
+        const shCmd = args[args.indexOf('-c') + 1] ?? '';
+        expect(shCmd).toContain('IMCODES_SKIP_POST_INSTALL_ONBOARDING=1');
+        // sudo env_reset strips caller IMCODES_HOME, leaving only explicit inline assignment.
+        return { IMCODES_SKIP_POST_INSTALL_ONBOARDING: '1' };
+      }
+      if (file === '/usr/bin/osascript') {
+        const scriptExpr = args.join('\n');
+        expect(scriptExpr).toContain('IMCODES_SKIP_POST_INSTALL_ONBOARDING=1 /bin/sh');
+        // osascript admin shell strips caller IMCODES_HOME, leaving only explicit inline assignment.
+        return { IMCODES_SKIP_POST_INSTALL_ONBOARDING: '1' };
+      }
+      throw new Error(`unexpected runner ${file}`);
+    };
+
+    for (const mode of ['root', 'tty_sudo', 'nopass_sudo', 'osascript'] as const) {
+      let onboardingTotal = 0;
+      const runCommand: BindControlledNodeCommandRunner = async (file, args, opts) => {
+        if (file === '/usr/bin/sudo' && args[0] === '-n' && args[1] === 'true') {
+          if (mode === 'nopass_sudo') return;
+          throw new Error('passwordless sudo disabled');
+        }
+        if (mode === 'osascript' && file === '/usr/bin/sudo') {
+          throw Object.assign(new Error('spawn sudo ENOENT'), { code: 'ENOENT' });
+        }
+        const childEnv = extractDarwinChildEnv(file, args, opts?.extraEnv);
+        await triggerStandaloneControlledNodePostInstallOnboarding({
+          installerLaunch: true,
+          disposition: 'handoff_complete',
+          platform: 'darwin',
+          env: childEnv,
+          openOrQueue: async () => {
+            onboardingTotal += 1;
+            return 'launched';
+          },
+        });
+      };
+
+      const res = await installLocalControlledNodeOnBind(
+        { workerUrl: 'https://app.example.test', apiKey: 'api-secret', serverId: `srv_${mode}`, isRebind: false },
+        {
+          platform: 'darwin',
+          arch: 'arm64',
+          env: {},
+          tempRoot,
+          identityPaths: [join(tempRoot, 'none.json')],
+          fetchImpl: makeFetch(),
+          runCommand,
+          isRoot: () => mode === 'root',
+          isInteractiveTty: () => mode === 'tty_sudo' || mode === 'osascript',
+          isScoped: () => false,
+          log: () => {},
+          warn: () => {},
+          openMacosPermissionOnboarding: async () => { onboardingTotal += 1; },
+        },
+      );
+      expect(res).toEqual({ status: 'installed', os: 'mac', arch: 'universal' });
+      expect(onboardingTotal).toBe(1);
+    }
+
+    // Even if runBindControlledNodeScript is invoked under scoped IMCODES_HOME and sudo/osascript strips env,
+    // inner CLI onboarding remains skipped (0 launches).
+    let scopedInnerLaunches = 0;
+    const scopedOutcome = await runBindControlledNodeScript({
+      platform: 'darwin',
+      scriptPath: '/tmp/install.sh',
+      withRemoteDesktop: false,
+      isRoot: false,
+      isInteractiveTty: false,
+      env: { IMCODES_HOME: tempRoot },
+      runCommand: async (file, args, opts) => {
+        if (file === '/usr/bin/sudo' && args[0] === '-n' && args[1] === 'true') {
+          throw new Error('no nopasswd');
+        }
+        const childEnv = extractDarwinChildEnv(file, args, opts?.extraEnv);
+        await triggerStandaloneControlledNodePostInstallOnboarding({
+          installerLaunch: true,
+          disposition: 'handoff_complete',
+          platform: 'darwin',
+          env: childEnv,
+          openOrQueue: async () => {
+            scopedInnerLaunches += 1;
+            return 'launched';
+          },
+        });
+      },
+    });
+    expect(scopedOutcome).toBe('ok');
+    expect(scopedInnerLaunches).toBe(0);
   });
 });

@@ -21,6 +21,8 @@ const EXPECTED_USER_ID_HEADER = 'X-IMCodes-Expected-User-Id';
 const CONTROLLED_NODE_ABI_EDGE = 'edge';
 /** Matches MACOS_PERMISSION_ONBOARDING_PENDING_FILE in src/node/macos-privacy-settings.ts without breaking pc-app's rootDir. */
 const MACOS_PERMISSION_ONBOARDING_PENDING_FILE = 'macos-permission-onboarding.pending';
+/** Matches CONTROLLED_NODE_SKIP_POST_INSTALL_ONBOARDING_ENV in shared/controlled-node-install.ts without breaking pc-app's rootDir. */
+const IMCODES_SKIP_POST_INSTALL_ONBOARDING_ENV = 'IMCODES_SKIP_POST_INSTALL_ONBOARDING';
 const MACOS_AIDESK_APP_CANDIDATES = [
   '/Library/Application Support/aidesk/aiDesk.to by IM.codes.app',
   '/Applications/aiDesk.to by IM.codes.app',
@@ -264,20 +266,29 @@ async function runElevatedInstallScript(
 
   if (isRoot) {
     if (!canProceed()) return 'untrusted_origin';
-    return run('/bin/sh', [scriptPath], INSTALL_TIMEOUT_MS).then(() => 'ok' as const, () => 'failed' as const);
+    const rootExtraEnv = platform === 'darwin'
+      ? {
+        [IMCODES_SKIP_POST_INSTALL_ONBOARDING_ENV]: '1',
+        ...(env.IMCODES_HOME?.trim() ? { IMCODES_HOME: env.IMCODES_HOME.trim() } : {}),
+      }
+      : undefined;
+    return run('/bin/sh', [scriptPath], INSTALL_TIMEOUT_MS, rootExtraEnv).then(() => 'ok' as const, () => 'failed' as const);
   }
   const passwordless = await run(SUDO, ['-n', 'true'], SUDO_PROBE_TIMEOUT_MS).then(() => true, () => false);
   if (!canProceed()) {
     return 'untrusted_origin';
   }
   if (passwordless) {
-    return run(SUDO, ['-n', '/bin/sh', scriptPath], INSTALL_TIMEOUT_MS).then(() => 'ok' as const, () => 'failed' as const);
+    const sudoArgs = platform === 'darwin'
+      ? ['-n', '/bin/sh', '-c', `${IMCODES_SKIP_POST_INSTALL_ONBOARDING_ENV}=1 exec /bin/sh "$1"`, '_', scriptPath]
+      : ['-n', '/bin/sh', scriptPath];
+    return run(SUDO, sudoArgs, INSTALL_TIMEOUT_MS).then(() => 'ok' as const, () => 'failed' as const);
   }
   if (platform === 'darwin') {
     if (!canProceed()) return 'untrusted_origin';
     return run(OSASCRIPT, [
       '-e', 'on run argv',
-      '-e', 'do shell script "/bin/sh " & quoted form of (item 1 of argv) with administrator privileges',
+      '-e', `do shell script "${IMCODES_SKIP_POST_INSTALL_ONBOARDING_ENV}=1 /bin/sh " & quoted form of (item 1 of argv) with administrator privileges`,
       '-e', 'end run',
       scriptPath,
     ], INSTALL_TIMEOUT_MS).then(

@@ -1,8 +1,10 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { spawn, spawnSync } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { type FileHandle } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { CONTROLLED_NODE_SKIP_POST_INSTALL_ONBOARDING_ENV } from '../../shared/controlled-node-install.js';
 import { MACOS_PRIVACY_PANE_URL, REMOTE_DESKTOP_LOCAL_PERMISSION } from '../../shared/remote-desktop-local-management.js';
 import {
   consumeQueuedMacosPermissionOnboarding,
@@ -267,7 +269,8 @@ describe('macOS privacy panes', () => {
     const user = { name: 'tester', uid: 501, gid: 20, home: fakeUserHome, tempDir: fakeUserHome };
     const rootEnv = { HOME: fakeRootHome };
     const chownCalls: Array<{ path: string; uid: number; gid: number }> = [];
-    const chownPath = vi.fn(async (path: string, uid: number, gid: number) => {
+    const chownHandle = vi.fn(async (path: string, handle: FileHandle, uid: number, gid: number) => {
+      expect(handle.fd).toBeGreaterThanOrEqual(0);
       chownCalls.push({ path, uid, gid });
     });
 
@@ -301,14 +304,71 @@ describe('macOS privacy panes', () => {
     expect(launchUserApp).not.toHaveBeenCalled();
     expect(existsSync(join(fakeRootHome, '.imcodes', MACOS_PERMISSION_ONBOARDING_PENDING_FILE))).toBe(false);
 
-    // Root/sudo with app not yet extracted: creates user-owned console stateDir + marker and returns 'queued'.
+    // Symlink safety P0-1 counterexamples: existing symlink state dir, symlink marker, and existing regular marker
+    // MUST NEVER have ownership changed or targets touched.
+    const symlinkDirHome = mkdtempSync(join(tmpdir(), 'imcodes-onboard-symdir-'));
+    tempDirs.push(symlinkDirHome);
+    const outsideDir = mkdtempSync(join(tmpdir(), 'imcodes-onboard-outside-dir-'));
+    tempDirs.push(outsideDir);
+    symlinkSync(outsideDir, join(symlinkDirHome, '.imcodes'), 'dir');
+    const symlinkChown = vi.fn(async () => {});
+    expect(await openOrQueueMacosPermissionOnboardingForConsoleUser({
+      platform: 'darwin',
+      env: rootEnv,
+      exists: () => false,
+      resolveUser: async () => ({ ...user, home: symlinkDirHome }),
+      getuid: () => 0,
+      chownHandle: symlinkChown,
+      launchUserApp,
+    })).toBe('skipped');
+    expect(symlinkChown).not.toHaveBeenCalled();
+    expect(existsSync(join(outsideDir, MACOS_PERMISSION_ONBOARDING_PENDING_FILE))).toBe(false);
+
+    const symlinkMarkerHome = mkdtempSync(join(tmpdir(), 'imcodes-onboard-symfile-'));
+    tempDirs.push(symlinkMarkerHome);
+    const symlinkMarkerDir = join(symlinkMarkerHome, '.imcodes');
+    mkdirSync(symlinkMarkerDir, { recursive: true });
+    const outsideFile = join(outsideDir, 'outside.txt');
+    writeFileSync(outsideFile, 'untouched\n');
+    symlinkSync(outsideFile, join(symlinkMarkerDir, MACOS_PERMISSION_ONBOARDING_PENDING_FILE), 'file');
+    expect(await openOrQueueMacosPermissionOnboardingForConsoleUser({
+      platform: 'darwin',
+      env: rootEnv,
+      exists: () => false,
+      resolveUser: async () => ({ ...user, home: symlinkMarkerHome }),
+      getuid: () => 0,
+      chownHandle: symlinkChown,
+      launchUserApp,
+    })).toBe('skipped');
+    expect(symlinkChown).not.toHaveBeenCalled();
+    expect(readFileSync(outsideFile, 'utf8')).toBe('untouched\n');
+
+    const existingNormalHome = mkdtempSync(join(tmpdir(), 'imcodes-onboard-existing-'));
+    tempDirs.push(existingNormalHome);
+    const existingNormalDir = join(existingNormalHome, '.imcodes');
+    mkdirSync(existingNormalDir, { recursive: true });
+    const existingMarkerFile = join(existingNormalDir, MACOS_PERMISSION_ONBOARDING_PENDING_FILE);
+    writeFileSync(existingMarkerFile, 'existing-marker\n');
+    expect(await openOrQueueMacosPermissionOnboardingForConsoleUser({
+      platform: 'darwin',
+      env: rootEnv,
+      exists: () => false,
+      resolveUser: async () => ({ ...user, home: existingNormalHome }),
+      getuid: () => 0,
+      chownHandle: symlinkChown,
+      launchUserApp,
+    })).toBe('queued');
+    expect(symlinkChown).not.toHaveBeenCalled();
+    expect(readFileSync(existingMarkerFile, 'utf8')).toBe('existing-marker\n');
+
+    // Root/sudo with app not yet extracted: creates user-owned console stateDir + marker via FileHandle.chown and returns 'queued'.
     expect(await openOrQueueMacosPermissionOnboardingForConsoleUser({
       platform: 'darwin',
       env: rootEnv,
       exists: () => false,
       resolveUser: async () => user,
       getuid: () => 0,
-      chownPath,
+      chownHandle,
       launchUserApp,
     })).toBe('queued');
     expect(existsSync(markerPath)).toBe(true);
@@ -329,7 +389,7 @@ describe('macOS privacy panes', () => {
         exists: appExists,
         resolveUser: async () => user,
         getuid: () => 0,
-        chownPath,
+        chownHandle,
         launchUserApp: async () => {
           concurrentLaunches += 1;
           await new Promise((r) => setTimeout(r, 20));
@@ -356,7 +416,7 @@ describe('macOS privacy panes', () => {
       exists: appExists,
       resolveUser: async () => user,
       getuid: () => 0,
-      chownPath,
+      chownHandle,
       launchUserApp: async () => { throw new Error('gui_unavailable'); },
     })).toBe('queued');
     expect(existsSync(markerPath)).toBe(true);
@@ -368,12 +428,91 @@ describe('macOS privacy panes', () => {
       exists: appExists,
       resolveUser: async () => user,
       getuid: () => 0,
-      chownPath,
+      chownHandle,
       launchUserApp,
     })).toBe('launched');
     expect(launchUserApp).toHaveBeenCalledTimes(1);
     expect(launchUserApp).toHaveBeenCalledWith(user, MACOS_AIDESK_APPLICATION_PATH);
     expect(existsSync(markerPath)).toBe(false);
+  });
+
+  it('prevents two-process duplicate launch when stale lock is read concurrently before another process reclaims and holds the new lock', async () => {
+    const fakeHome = mkdtempSync(join(tmpdir(), 'imcodes-onboard-2proc-race-'));
+    tempDirs.push(fakeHome);
+    const stateDir = join(fakeHome, '.imcodes');
+    mkdirSync(stateDir, { recursive: true });
+    const markerPath = join(stateDir, MACOS_PERMISSION_ONBOARDING_PENDING_FILE);
+    const claimPath = `${markerPath}.claiming`;
+    const reclaimPath = `${claimPath}.reclaim`;
+    const pausedFlag = join(fakeHome, 'child-paused-after-read.flag');
+    const resumeFlag = join(fakeHome, 'resume-child.flag');
+    writeFileSync(markerPath, `${Date.now()}\n`);
+    writeFileSync(claimPath, JSON.stringify({
+      pid: 999999,
+      nonce: 'dead-nonce',
+      claimId: 'dead-claim',
+      createdAtMs: Date.now() - 120_000,
+    }));
+
+    const modUrl = new URL('../../src/node/macos-privacy-settings.ts', import.meta.url).href;
+    const tsxLoaderUrl = new URL('../../node_modules/tsx/dist/loader.mjs', import.meta.url).href;
+    const child = spawn(
+      process.execPath,
+      [
+        '--import', tsxLoaderUrl, '--input-type=module', '-e',
+        [
+          `import { existsSync, writeFileSync } from 'node:fs';`,
+          `import { consumeQueuedMacosPermissionOnboarding, MACOS_AIDESK_APPLICATION_PATH } from ${JSON.stringify(modUrl)};`,
+          `let childLaunched = 0;`,
+          `const consumed = await consumeQueuedMacosPermissionOnboarding({`,
+          `  platform: 'darwin',`,
+          `  env: { HOME: ${JSON.stringify(fakeHome)} },`,
+          `  exists: (p) => p === MACOS_AIDESK_APPLICATION_PATH,`,
+          `  resolveUser: async () => ({ name: 'tester', uid: 501, gid: 20, home: ${JSON.stringify(fakeHome)}, tempDir: ${JSON.stringify(fakeHome)} }),`,
+          `  onBeforeReclaim: async () => {`,
+          `    writeFileSync(${JSON.stringify(pausedFlag)}, '1');`,
+          `    while (!existsSync(${JSON.stringify(resumeFlag)})) { await new Promise((r) => setTimeout(r, 10)); }`,
+          `  },`,
+          `  launchUserApp: async () => { childLaunched += 1; },`,
+          `});`,
+          `process.stdout.write(JSON.stringify({ consumed, childLaunched }));`,
+        ].join('\n'),
+      ],
+      { encoding: 'utf8' },
+    );
+    let childStdout = '';
+    child.stdout?.on('data', (chunk) => { childStdout += String(chunk); });
+    const childDone = new Promise<number | null>((resolve) => {
+      child.once('exit', (code) => resolve(code));
+    });
+
+    try {
+      await vi.waitFor(() => expect(existsSync(pausedFlag)).toBe(true), { timeout: 5_000 });
+      let parentLaunches = 0;
+      let childExitDuringLaunch: number | null | undefined;
+      const parentConsumed = await consumeQueuedMacosPermissionOnboarding({
+        platform: 'darwin',
+        env: { HOME: fakeHome },
+        exists: (p) => p === MACOS_AIDESK_APPLICATION_PATH,
+        resolveUser: async () => ({ name: 'tester', uid: 501, gid: 20, home: fakeHome, tempDir: fakeHome }),
+        launchUserApp: async () => {
+          parentLaunches += 1;
+          writeFileSync(resumeFlag, '1');
+          // Wait until the resumed child tries to reclaim while this parent is STILL holding the live lock.
+          childExitDuringLaunch = await childDone;
+        },
+      });
+      expect(parentConsumed).toBe(true);
+      expect(parentLaunches).toBe(1);
+      expect(childExitDuringLaunch).toBe(0);
+      expect(JSON.parse(childStdout.trim())).toEqual({ consumed: false, childLaunched: 0 });
+      expect(existsSync(markerPath)).toBe(false);
+      expect(existsSync(claimPath)).toBe(false);
+      expect(existsSync(reclaimPath)).toBe(false);
+    } finally {
+      if (!existsSync(resumeFlag)) writeFileSync(resumeFlag, '1');
+      if (child.exitCode === null) child.kill('SIGKILL');
+    }
   });
 
   it('triggers standalone controlled-node post-install onboarding only for non-pending, non-headless macOS installs and never throws', async () => {
@@ -412,6 +551,13 @@ describe('macOS privacy panes', () => {
       disposition: 'handoff_complete',
       platform: 'darwin',
       env: { IMCODES_HOME: '/tmp/scoped' },
+      openOrQueue,
+    })).toBe('skipped');
+    expect(await triggerStandaloneControlledNodePostInstallOnboarding({
+      installerLaunch: true,
+      disposition: 'handoff_complete',
+      platform: 'darwin',
+      env: { [CONTROLLED_NODE_SKIP_POST_INSTALL_ONBOARDING_ENV]: '1' },
       openOrQueue,
     })).toBe('skipped');
     expect(openOrQueue).not.toHaveBeenCalled();

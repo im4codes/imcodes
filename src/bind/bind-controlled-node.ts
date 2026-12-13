@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { join, win32 as pathWin32 } from 'node:path';
 import { openOrQueueMacosPermissionOnboarding } from '../node/macos-privacy-settings.js';
 import { CONTROLLED_NODE_ABI_EDGE } from '../../shared/controlled-node-abi.js';
+import { CONTROLLED_NODE_SKIP_POST_INSTALL_ONBOARDING_ENV } from '../../shared/controlled-node-install.js';
 import {
   CONTROLLED_NODE_ARCH_ARM64,
   CONTROLLED_NODE_ARCH_X64,
@@ -435,12 +436,20 @@ export async function runBindControlledNodeScript(input: {
   }
 
   const forwardLinuxRd = platform === 'linux' && withRemoteDesktop;
-  const directEnv = forwardLinuxRd ? { IMCODES_INSTALL_REMOTE_DESKTOP: '1' } : undefined;
+  const skipInnerOnboardingOnMac = platform === 'darwin';
+  const directEnv = {
+    ...(forwardLinuxRd ? { IMCODES_INSTALL_REMOTE_DESKTOP: '1' } : {}),
+    ...(skipInnerOnboardingOnMac ? { [CONTROLLED_NODE_SKIP_POST_INSTALL_ONBOARDING_ENV]: '1' } : {}),
+  };
+  const inlineEnv = [
+    ...(forwardLinuxRd ? ['IMCODES_INSTALL_REMOTE_DESKTOP=1'] : []),
+    ...(skipInnerOnboardingOnMac ? [`${CONTROLLED_NODE_SKIP_POST_INSTALL_ONBOARDING_ENV}=1`] : []),
+  ];
   // Run env assignment inside /bin/sh -c after sudo's env_reset so sudoers without SETENV still forwards it.
   const buildPosixSudoArgs = (nonInteractive: boolean): string[] => {
     const prefix = nonInteractive ? ['-n'] : [];
-    if (forwardLinuxRd) {
-      return [...prefix, '/bin/sh', '-c', 'IMCODES_INSTALL_REMOTE_DESKTOP=1 exec /bin/sh "$1"', '_', scriptPath];
+    if (inlineEnv.length > 0) {
+      return [...prefix, '/bin/sh', '-c', `${inlineEnv.join(' ')} exec /bin/sh "$1"`, '_', scriptPath];
     }
     return [...prefix, '/bin/sh', scriptPath];
   };
@@ -450,7 +459,7 @@ export async function runBindControlledNodeScript(input: {
       await runCommand('/bin/sh', [scriptPath], {
         timeoutMs: INSTALL_TIMEOUT_MS,
         interactive: isInteractiveTty,
-        extraEnv: directEnv,
+        ...(Object.keys(directEnv).length > 0 ? { extraEnv: directEnv } : {}),
       });
       return 'ok';
     } catch (error) {
@@ -490,7 +499,7 @@ export async function runBindControlledNodeScript(input: {
         OSASCRIPT,
         [
           '-e', 'on run argv',
-          '-e', 'do shell script "/bin/sh " & quoted form of (item 1 of argv) with administrator privileges',
+          '-e', `do shell script "${CONTROLLED_NODE_SKIP_POST_INSTALL_ONBOARDING_ENV}=1 /bin/sh " & quoted form of (item 1 of argv) with administrator privileges`,
           '-e', 'end run',
           scriptPath,
         ],
