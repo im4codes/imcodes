@@ -61,6 +61,56 @@ function runCliSubprocess(
   });
 }
 
+async function killAndWaitChildExit(
+  child: ReturnType<typeof spawn> | undefined,
+  timeoutMs = 2_000,
+): Promise<void> {
+  if (!child || child.exitCode !== null || child.signalCode !== null) return;
+  await new Promise<void>((resolveExit) => {
+    const timer = setTimeout(resolveExit, timeoutMs);
+    const finish = () => {
+      clearTimeout(timer);
+      child.off('exit', finish);
+      child.off('close', finish);
+      resolveExit();
+    };
+    child.once('exit', finish);
+    child.once('close', finish);
+    try {
+      child.kill('SIGKILL');
+    } catch {
+      finish();
+    }
+  });
+}
+
+async function runCrashMigrationScript(
+  script: string,
+  envVars: { home: string; stateDir: string },
+): Promise<void> {
+  const exit = await new Promise<{ code: number; stderr: string }>((done) => {
+    const child = execFile(
+      process.execPath,
+      ['--import', 'tsx', '--input-type=module', '-e', script],
+      {
+        env: {
+          ...process.env,
+          HOME: envVars.home,
+          IMCODES_HOME: envVars.stateDir,
+          IMCODES_WORKTREES_ROOT: '',
+        },
+        timeout: 30_000,
+      },
+      (error, _stdout, stderr) => {
+        const code = error && typeof error.code === 'number' ? error.code : (error ? 1 : 0);
+        done({ code, stderr: String(stderr ?? '') });
+      },
+    );
+    child.stdin?.end();
+  });
+  expect(exit.code, exit.stderr).toBe(89);
+}
+
 function createSampleGitRepoWithWorktree(baseDir: string, worktreesRoot: string, opts?: {
   projectName?: string;
   sessionName?: string;
@@ -117,10 +167,8 @@ beforeEach(() => {
   vi.resetModules();
 });
 
-afterEach(() => {
-  for (const child of spawnChildren.splice(0)) {
-    try { child.kill('SIGKILL'); } catch { /* ignore */ }
-  }
+afterEach(async () => {
+  await Promise.all(spawnChildren.splice(0).map((child) => killAndWaitChildExit(child)));
   while (cleanupDirs.length > 0) {
     const dir = cleanupDirs.pop()!;
     rmSync(dir, { recursive: true, force: true });
@@ -1193,6 +1241,100 @@ describe('migrateDaemonWorktrees & CLI `imcodes worktrees migrate`', () => {
       });
       expect(zombieAfterEaccesRes).toEqual({ ok: true, matches: [] });
 
+      // 2c) Mid-teardown do_exit() race: initial stat is still 'R'/'S' while cwd/fd returns ENOENT/ESRCH or EACCES,
+      //     and transitions to 'Z'/ENOENT (or recovers readable target on execve) on the bounded re-check.
+      const esrchErr = () => Object.assign(new Error('ESRCH: no such process'), { code: 'ESRCH' });
+      const liveStatLine = (pid: string, state = 'S') =>
+        `${pid} (worker) ${state} 1 1 1 0 -1 0 0 0 0 0 0 0 0 20 0 1 0 100 0 0\n`;
+      const zombieStatLine = (pid: string) =>
+        `${pid} (worker) Z 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 100 0 0\n`;
+
+      const statReadsByPid = new Map<string, number>();
+      const teardownRaceRes = await probeProcessesInsidePaths([sample.repoPath], {
+        procRoot: '/fake-teardown-race-proc',
+        currentUid: 1000,
+        procTransitionDelayMs: 0,
+        procFs: {
+          readdir: (async (target: string) => {
+            if (target === '/fake-teardown-race-proc') return ['8401', '8402', '8403', '8404'];
+            if (target === '/fake-teardown-race-proc/8401/fd') return [];
+            if (target === '/fake-teardown-race-proc/8402/fd') throw esrchErr();
+            if (target === '/fake-teardown-race-proc/8404/fd') return [];
+            return [];
+          }) as ProcFs['readdir'],
+          readlink: (async (target: string) => {
+            if (target === '/fake-teardown-race-proc/8401/cwd') throw enoentErr();
+            if (target === '/fake-teardown-race-proc/8402/cwd') return '/tmp/safe-cwd';
+            if (target === '/fake-teardown-race-proc/8403/cwd') throw eaccesErr();
+            if (target === '/fake-teardown-race-proc/8404/cwd') {
+              const prev = statReadsByPid.get('8404-cwd') ?? 0;
+              statReadsByPid.set('8404-cwd', prev + 1);
+              if (prev === 0) throw enoentErr();
+              return join(sample.repoPath, 'sub');
+            }
+            throw enoentErr();
+          }) as ProcFs['readlink'],
+          readFile: (async (target: string) => {
+            const match = /^\/fake-teardown-race-proc\/(\d+)\/(stat|comm|cmdline|cgroup|status)$/.exec(target);
+            const pid = match?.[1] ?? '';
+            const file = match?.[2] ?? '';
+            if (file === 'comm') return 'node\n';
+            if (file === 'cmdline') return '/usr/bin/node\0worker.js\0';
+            if (file === 'cgroup') return '0::/user.slice/user-1000.slice/session-1.scope\n';
+            if (file === 'status') return 'Name:\tnode\nGid:\t1000\t1000\t1000\t1000\nCapPrm:\t0000000000000000\n';
+            const count = (statReadsByPid.get(pid) ?? 0) + 1;
+            statReadsByPid.set(pid, count);
+            if (pid === '8401') return count === 1 ? liveStatLine(pid, 'R') : zombieStatLine(pid);
+            if (pid === '8402') {
+              if (count === 1) return liveStatLine(pid, 'S');
+              throw enoentErr();
+            }
+            if (pid === '8403') return count <= 2 ? liveStatLine(pid, 'S') : zombieStatLine(pid);
+            if (pid === '8404') return liveStatLine(pid, 'S');
+            throw enoentErr();
+          }) as ProcFs['readFile'],
+          lstat: (async (target: string) => {
+            if (/^\/fake-teardown-race-proc\/\d+$/.test(target)) {
+              return { uid: 1000, mode: 0o040555, isDirectory: () => true, isSymbolicLink: () => false };
+            }
+            if (target === '/fake-teardown-race-proc/8403/cwd') {
+              return { uid: 0, mode: 0o120777, isDirectory: () => false, isSymbolicLink: () => true };
+            }
+            throw enoentErr();
+          }) as unknown as ProcFs['lstat'],
+        },
+      });
+      expect(teardownRaceRes).toEqual({
+        ok: true,
+        matches: [
+          { pid: 8404, cwd: join(sample.repoPath, 'sub'), target: resolve(sample.repoPath) },
+        ],
+      });
+
+      // Boundary: if a process remains alive ('S') with ENOENT on cwd across the re-check, probe MUST fail closed.
+      const persistentEnoentRes = await probeProcessesInsidePaths([sample.repoPath], {
+        procRoot: '/fake-persistent-enoent-proc',
+        currentUid: 1000,
+        procTransitionDelayMs: 0,
+        procFs: {
+          readdir: (async () => ['8499']) as ProcFs['readdir'],
+          readlink: (async () => {
+            throw enoentErr();
+          }) as ProcFs['readlink'],
+          readFile: (async () => liveStatLine('8499', 'S')) as ProcFs['readFile'],
+          lstat: (async () => ({
+            uid: 1000,
+            mode: 0o040555,
+            isDirectory: () => true,
+            isSymbolicLink: () => false,
+          })) as unknown as ProcFs['lstat'],
+        },
+      });
+      expect(persistentEnoentRes).toEqual({
+        ok: false,
+        reason: 'proc_cwd_unavailable:8499:ENOENT',
+      });
+
       // 3) Real Linux child process sitting in an isolated target toggles PR_SET_DUMPABLE=0:
       //    must match before dropping dumpable and MUST fail closed (not return ok:true) after.
       if (process.platform === 'linux' && typeof process.getuid === 'function' && process.getuid() !== 0) {
@@ -1254,7 +1396,7 @@ describe('migrateDaemonWorktrees & CLI `imcodes worktrees migrate`', () => {
               reason: `proc_cwd_uninspectable:${child.pid}:EACCES`,
             });
           } finally {
-            child.kill('SIGKILL');
+            await killAndWaitChildExit(child);
           }
         }
       }
@@ -1273,7 +1415,7 @@ describe('migrateDaemonWorktrees & CLI `imcodes worktrees migrate`', () => {
     // 1. Subprocess exits 89 right before atomic metadata publish: dstMetadataPath never becomes 0-byte, retry completes cleanly.
     const crashMetaScript = `
       import { migrateDaemonWorktrees } from ${JSON.stringify(resolve('src/daemon/worktrees-migration.ts'))};
-      await migrateDaemonWorktrees(
+      const res = await migrateDaemonWorktrees(
         { targetRoot: ${JSON.stringify(targetRoot)} },
         {
           beforeMetadataPublish: async () => {
@@ -1281,17 +1423,9 @@ describe('migrateDaemonWorktrees & CLI `imcodes worktrees migrate`', () => {
           },
         },
       );
+      console.error('unexpected migrate return:', JSON.stringify(res));
     `;
-    const crashExit = await new Promise<{ code: number }>((done) => {
-      const child = execFile(
-        process.execPath,
-        ['--import', 'tsx', '--input-type=module', '-e', crashMetaScript],
-        { env: { ...process.env, HOME: home, IMCODES_HOME: stateDir, IMCODES_WORKTREES_ROOT: '' }, timeout: 30_000 },
-        (error) => done({ code: error && typeof error.code === 'number' ? error.code : (error ? 1 : 0) }),
-      );
-      child.stdin?.end();
-    });
-    expect(crashExit.code).toBe(89);
+    await runCrashMigrationScript(crashMetaScript, { home, stateDir });
 
     const movedAsgDir = join(targetRoot, sample.projectName, sample.sessionName, sample.assignmentId);
     const movedRepo = join(movedAsgDir, 'repo');
@@ -1535,7 +1669,7 @@ describe('migrateDaemonWorktrees & CLI `imcodes worktrees migrate`', () => {
     const runCrashAtStage = async (stage: 'after_mkdir_placeholder' | 'after_staging_rename', tRoot: string) => {
       const script = `
         import { migrateDaemonWorktrees } from ${JSON.stringify(resolve('src/daemon/worktrees-migration.ts'))};
-        await migrateDaemonWorktrees(
+        const res = await migrateDaemonWorktrees(
           { targetRoot: ${JSON.stringify(tRoot)} },
           {
             forceCrossDeviceFallback: true,
@@ -1544,17 +1678,9 @@ describe('migrateDaemonWorktrees & CLI `imcodes worktrees migrate`', () => {
             },
           },
         );
+        console.error('unexpected migrate return:', JSON.stringify(res));
       `;
-      const exit = await new Promise<{ code: number }>((done) => {
-        const child = execFile(
-          process.execPath,
-          ['--import', 'tsx', '--input-type=module', '-e', script],
-          { env: { ...process.env, HOME: home, IMCODES_HOME: stateDir, IMCODES_WORKTREES_ROOT: '' }, timeout: 30_000 },
-          (error) => done({ code: error && typeof error.code === 'number' ? error.code : (error ? 1 : 0) }),
-        );
-        child.stdin?.end();
-      });
-      expect(exit.code).toBe(89);
+      await runCrashMigrationScript(script, { home, stateDir });
       for (const lockFile of [join(stateDir, 'worktrees-migration.lock'), join(sourceRoot, '.supervision-worktree-gc.lock')]) {
         const parsedLock = JSON.parse(readFileSync(lockFile, 'utf8')) as Record<string, unknown>;
         writeFileSync(lockFile, JSON.stringify({ ...parsedLock, startedAt: 0 }), 'utf8');
@@ -1741,7 +1867,7 @@ describe('migrateDaemonWorktrees & CLI `imcodes worktrees migrate`', () => {
 
     const crashScript = `
       import { migrateDaemonWorktrees } from ${JSON.stringify(resolve('src/daemon/worktrees-migration.ts'))};
-      await migrateDaemonWorktrees(
+      const res = await migrateDaemonWorktrees(
         { targetRoot: ${JSON.stringify(targetRoot)} },
         {
           forceCrossDeviceFallback: true,
@@ -1750,17 +1876,9 @@ describe('migrateDaemonWorktrees & CLI `imcodes worktrees migrate`', () => {
           },
         },
       );
+      console.error('unexpected migrate return:', JSON.stringify(res));
     `;
-    const crashExit = await new Promise<{ code: number }>((done) => {
-      const child = execFile(
-        process.execPath,
-        ['--import', 'tsx', '--input-type=module', '-e', crashScript],
-        { env: { ...process.env, HOME: home, IMCODES_HOME: stateDir, IMCODES_WORKTREES_ROOT: '' }, timeout: 30_000 },
-        (error) => done({ code: error && typeof error.code === 'number' ? error.code : (error ? 1 : 0) }),
-      );
-      child.stdin?.end();
-    });
-    expect(crashExit.code).toBe(89);
+    await runCrashMigrationScript(crashScript, { home, stateDir });
 
     for (const lockFile of [join(stateDir, 'worktrees-migration.lock'), join(sourceRoot, '.supervision-worktree-gc.lock')]) {
       const parsedLock = JSON.parse(readFileSync(lockFile, 'utf8')) as Record<string, unknown>;
@@ -1803,7 +1921,7 @@ describe('migrateDaemonWorktrees & CLI `imcodes worktrees migrate`', () => {
 
     const crashScript = `
       import { migrateDaemonWorktrees } from ${JSON.stringify(resolve('src/daemon/worktrees-migration.ts'))};
-      await migrateDaemonWorktrees(
+      const res = await migrateDaemonWorktrees(
         { targetRoot: ${JSON.stringify(targetRoot)} },
         {
           forceCrossDeviceFallback: true,
@@ -1812,17 +1930,9 @@ describe('migrateDaemonWorktrees & CLI `imcodes worktrees migrate`', () => {
           },
         },
       );
+      console.error('unexpected migrate return:', JSON.stringify(res));
     `;
-    const crashExit = await new Promise<{ code: number }>((done) => {
-      const child = execFile(
-        process.execPath,
-        ['--import', 'tsx', '--input-type=module', '-e', crashScript],
-        { env: { ...process.env, HOME: home, IMCODES_HOME: stateDir, IMCODES_WORKTREES_ROOT: '' }, timeout: 30_000 },
-        (error) => done({ code: error && typeof error.code === 'number' ? error.code : (error ? 1 : 0) }),
-      );
-      child.stdin?.end();
-    });
-    expect(crashExit.code).toBe(89);
+    await runCrashMigrationScript(crashScript, { home, stateDir });
 
     for (const lockFile of [join(stateDir, 'worktrees-migration.lock'), join(sourceRoot, '.supervision-worktree-gc.lock')]) {
       const parsedLock = JSON.parse(readFileSync(lockFile, 'utf8')) as Record<string, unknown>;
@@ -1883,7 +1993,7 @@ describe('migrateDaemonWorktrees & CLI `imcodes worktrees migrate`', () => {
 
     const crashScript = `
       import { migrateDaemonWorktrees } from ${JSON.stringify(resolve('src/daemon/worktrees-migration.ts'))};
-      await migrateDaemonWorktrees(
+      const res = await migrateDaemonWorktrees(
         { targetRoot: ${JSON.stringify(targetRoot)} },
         {
           forceCrossDeviceFallback: true,
@@ -1892,17 +2002,9 @@ describe('migrateDaemonWorktrees & CLI `imcodes worktrees migrate`', () => {
           },
         },
       );
+      console.error('unexpected migrate return:', JSON.stringify(res));
     `;
-    const crashExit = await new Promise<{ code: number }>((done) => {
-      const child = execFile(
-        process.execPath,
-        ['--import', 'tsx', '--input-type=module', '-e', crashScript],
-        { env: { ...process.env, HOME: home, IMCODES_HOME: stateDir, IMCODES_WORKTREES_ROOT: '' }, timeout: 30_000 },
-        (error) => done({ code: error && typeof error.code === 'number' ? error.code : (error ? 1 : 0) }),
-      );
-      child.stdin?.end();
-    });
-    expect(crashExit.code).toBe(89);
+    await runCrashMigrationScript(crashScript, { home, stateDir });
 
     for (const lockFile of [join(stateDir, 'worktrees-migration.lock'), join(sourceRoot, '.supervision-worktree-gc.lock')]) {
       const parsedLock = JSON.parse(readFileSync(lockFile, 'utf8')) as Record<string, unknown>;

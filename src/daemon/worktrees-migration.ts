@@ -26,6 +26,7 @@ const require = createRequire(import.meta.url);
 const { DatabaseSync } = require('node:sqlite') as typeof import('node:sqlite');
 
 const PROCESS_PROBE_TIMEOUT_MS = 20_000;
+const PROC_TEARDOWN_SETTLE_DELAY_MS = 15;
 const GIT_TIMEOUT_MS = 30_000;
 const MAX_DISCOVERY_DEPTH = 5;
 const MIGRATION_JOURNAL_FILENAME = 'worktrees-migration-journal.json';
@@ -108,6 +109,7 @@ export interface ProcessProbeDeps {
   lsofMaxBuffer?: number;
   procRoot?: string;
   currentUid?: number;
+  procTransitionDelayMs?: number;
   procFs?: {
     lstat?: typeof lstat;
     readdir?: typeof readdir;
@@ -483,7 +485,8 @@ async function handleProcEntryAccessError(
   currentUid: number | undefined,
   isRelevantOwner: boolean,
   fsOps: { lstat: typeof lstat; readFile: typeof readFile },
-): Promise<'skip_entry' | 'skip_pid' | { reason: string }> {
+  canRetry: boolean,
+): Promise<'skip_entry' | 'skip_pid' | 'retry' | { reason: string }> {
   const code = (err as NodeJS.ErrnoException)?.code;
   const suffix = entryName === 'cwd'
     ? 'proc_cwd'
@@ -495,6 +498,7 @@ async function handleProcEntryAccessError(
   if (code === 'ENOENT' || code === 'ESRCH') {
     if (await isProcPidGoneOrZombie(procRoot, pidStr, fsOps)) return 'skip_pid';
     if (entryName.startsWith('fd/')) return 'skip_entry';
+    if (canRetry && isRelevantOwner) return 'retry';
     return isRelevantOwner ? { reason: `${suffix}_unavailable:${pid}:${code}` } : 'skip_entry';
   }
   if (!isRelevantOwner) {
@@ -510,8 +514,72 @@ async function handleProcEntryAccessError(
     }
     // Re-check liveness before emitting EACCES/EPERM failure in case the PID exited/became zombie mid-probe.
     if (await isProcPidGoneOrZombie(procRoot, pidStr, fsOps)) return 'skip_pid';
+    if (canRetry) return 'retry';
   }
   return { reason: `${suffix}_uninspectable:${pid}:${code ?? 'unknown'}` };
+}
+
+/**
+ * Reads a `/proc/<pid>` entry (`cwd`, `fd`, or `fd/<n>`) and retries once after a brief settle
+ * delay when an `ENOENT`/`ESRCH` or non-exempt `EACCES`/`EPERM` occurs before Linux `do_exit()`
+ * transitions `/proc/<pid>/stat` to `Z` or `execve` completes.
+ */
+async function readProcEntryWithTeardownRetry<T>(
+  readFn: () => Promise<T>,
+  procRoot: string,
+  pidStr: string,
+  entryName: 'cwd' | 'fd' | `fd/${string}`,
+  pidStat: { uid: number; mode: number },
+  currentUid: number | undefined,
+  isRelevantOwner: boolean,
+  fsOps: { lstat: typeof lstat; readFile: typeof readFile },
+  transitionDelayMs: number,
+): Promise<{ ok: true; value: T } | { ok: false; action: 'skip_entry' | 'skip_pid' | { reason: string } }> {
+  try {
+    return { ok: true, value: await readFn() };
+  } catch (firstErr) {
+    const firstAction = await handleProcEntryAccessError(
+      firstErr,
+      procRoot,
+      pidStr,
+      entryName,
+      pidStat,
+      currentUid,
+      isRelevantOwner,
+      fsOps,
+      true,
+    );
+    if (firstAction !== 'retry') {
+      return { ok: false, action: firstAction };
+    }
+    if (transitionDelayMs > 0) {
+      await new Promise((r) => setTimeout(r, transitionDelayMs));
+    }
+    if (await isProcPidGoneOrZombie(procRoot, pidStr, fsOps)) {
+      return { ok: false, action: 'skip_pid' };
+    }
+    try {
+      return { ok: true, value: await readFn() };
+    } catch (retryErr) {
+      const retryAction = await handleProcEntryAccessError(
+        retryErr,
+        procRoot,
+        pidStr,
+        entryName,
+        pidStat,
+        currentUid,
+        isRelevantOwner,
+        fsOps,
+        false,
+      );
+      return {
+        ok: false,
+        action: retryAction === 'retry'
+          ? { reason: `proc_probe_retry_exhausted:${pidStr}` }
+          : retryAction,
+      };
+    }
+  }
 }
 
 async function probeLinuxProcPaths(
@@ -520,6 +588,7 @@ async function probeLinuxProcPaths(
 ): Promise<ProcessProbeResult> {
   const procRoot = deps.procRoot ?? '/proc';
   const currentUid = deps.currentUid ?? (typeof process.getuid === 'function' ? process.getuid() : undefined);
+  const transitionDelayMs = deps.procTransitionDelayMs ?? PROC_TEARDOWN_SETTLE_DELAY_MS;
   const fsOps = {
     lstat: deps.procFs?.lstat ?? lstat,
     readdir: deps.procFs?.readdir ?? readdir,
@@ -563,32 +632,59 @@ async function probeLinuxProcPaths(
 
     const isRelevantOwner = currentUid === undefined || currentUid === 0 || pidStat.uid === currentUid;
 
-    try {
-      const cwd = await fsOps.readlink(join(procRoot, pidStr, 'cwd'));
-      recordMatch(pid, cwd);
-    } catch (err) {
-      const action = await handleProcEntryAccessError(err, procRoot, pidStr, 'cwd', pidStat, currentUid, isRelevantOwner, fsOps);
-      if (typeof action === 'object') return { ok: false, reason: action.reason };
-      if (action === 'skip_pid') continue;
-    }
-
-    let fdEntries: string[];
-    try {
-      fdEntries = await fsOps.readdir(join(procRoot, pidStr, 'fd'));
-    } catch (err) {
-      const action = await handleProcEntryAccessError(err, procRoot, pidStr, 'fd', pidStat, currentUid, isRelevantOwner, fsOps);
-      if (typeof action === 'object') return { ok: false, reason: action.reason };
+    const cwdRes = await readProcEntryWithTeardownRetry(
+      () => fsOps.readlink(join(procRoot, pidStr, 'cwd')),
+      procRoot,
+      pidStr,
+      'cwd',
+      pidStat,
+      currentUid,
+      isRelevantOwner,
+      fsOps,
+      transitionDelayMs,
+    );
+    if (cwdRes.ok) {
+      recordMatch(pid, cwdRes.value);
+    } else if (typeof cwdRes.action === 'object') {
+      return { ok: false, reason: cwdRes.action.reason };
+    } else if (cwdRes.action === 'skip_pid') {
       continue;
     }
 
-    for (const fd of fdEntries) {
-      try {
-        const fdTarget = await fsOps.readlink(join(procRoot, pidStr, 'fd', fd));
-        if (fdTarget.startsWith('/')) recordMatch(pid, fdTarget);
-      } catch (err) {
-        const action = await handleProcEntryAccessError(err, procRoot, pidStr, `fd/${fd}`, pidStat, currentUid, isRelevantOwner, fsOps);
-        if (typeof action === 'object') return { ok: false, reason: action.reason };
-        if (action === 'skip_pid') break;
+    const fdRes = await readProcEntryWithTeardownRetry(
+      () => fsOps.readdir(join(procRoot, pidStr, 'fd')),
+      procRoot,
+      pidStr,
+      'fd',
+      pidStat,
+      currentUid,
+      isRelevantOwner,
+      fsOps,
+      transitionDelayMs,
+    );
+    if (!fdRes.ok) {
+      if (typeof fdRes.action === 'object') return { ok: false, reason: fdRes.action.reason };
+      continue;
+    }
+
+    for (const fd of fdRes.value) {
+      const fdTargetRes = await readProcEntryWithTeardownRetry(
+        () => fsOps.readlink(join(procRoot, pidStr, 'fd', fd)),
+        procRoot,
+        pidStr,
+        `fd/${fd}`,
+        pidStat,
+        currentUid,
+        isRelevantOwner,
+        fsOps,
+        transitionDelayMs,
+      );
+      if (fdTargetRes.ok) {
+        if (fdTargetRes.value.startsWith('/')) recordMatch(pid, fdTargetRes.value);
+      } else if (typeof fdTargetRes.action === 'object') {
+        return { ok: false, reason: fdTargetRes.action.reason };
+      } else if (fdTargetRes.action === 'skip_pid') {
+        break;
       }
     }
   }
