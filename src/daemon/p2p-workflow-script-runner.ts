@@ -37,6 +37,7 @@
  */
 
 import { spawn, type ChildProcess } from 'node:child_process';
+import { attachPipeStdinErrorHandler } from '../util/child-stdin.js';
 import { realpath, stat } from 'node:fs/promises';
 import { makeP2pWorkflowDiagnostic, type P2pWorkflowDiagnostic } from '../../shared/p2p-workflow-diagnostics.js';
 import {
@@ -371,6 +372,11 @@ export async function runP2pScriptNode(args: RunP2pScriptNodeArgs): Promise<RunP
   }
 
   // ── 5. Wire stdin (capped, utf-8-safe)
+  let stdinError: Error | undefined;
+  attachPipeStdinErrorHandler(child.stdin, (err) => {
+    if (!stdinError) stdinError = err;
+    killProcessGroup(child, 'SIGKILL');
+  });
   if (typeof script.stdin === 'string' && child.stdin) {
     const stdinPayload = byteSlice(script.stdin, caps.stdinBytes);
     try {
@@ -433,13 +439,21 @@ export async function runP2pScriptNode(args: RunP2pScriptNodeArgs): Promise<RunP
     }
   }
 
-  // ── 9. Surface spawn errors (e.g. ENOENT, EACCES) as diagnostics.
+  // ── 9. Surface spawn errors (e.g. ENOENT, EACCES) and unexpected stdin stream errors as diagnostics.
   if (exit.spawnError) {
     diagnostics.push(makeP2pWorkflowDiagnostic('script_executable_denied', 'execute', {
       runId,
       nodeId,
       fieldPath: 'script.argv[0]',
       summary: `Spawn error: ${exit.spawnError.message}.`,
+    }));
+  }
+  if (stdinError) {
+    diagnostics.push(makeP2pWorkflowDiagnostic('script_executable_denied', 'execute', {
+      runId,
+      nodeId,
+      fieldPath: 'script.stdin',
+      summary: `Stdin error: ${stdinError.message}.`,
     }));
   }
 

@@ -1478,6 +1478,50 @@ describe('remote desktop worker artifact and IPC host', () => {
     await expect(host.autoUnlockConfigured()).resolves.toBe(false);
   });
 
+  it('ignores benign EPIPE on applyAutoUnlockSecret stdin while failing closed on non-pipe stdin errors', async () => {
+    const modeSequence: Array<{ kind: 'epipe-ok' | 'epipe-fail' | 'eio' }> = [
+      { kind: 'epipe-ok' },
+      { kind: 'epipe-fail' },
+      { kind: 'eio' },
+    ];
+    const spawnUnlockSecret = (() => {
+      const scenario = modeSequence.shift()!;
+      const child = new EventEmitter() as EventEmitter & {
+        stdin: EventEmitter & { end: () => void };
+        kill: ReturnType<typeof vi.fn>;
+      };
+      child.kill = vi.fn();
+      const stdin = new EventEmitter() as EventEmitter & { end: () => void };
+      stdin.end = () => {
+        queueMicrotask(() => {
+          if (scenario.kind === 'epipe-ok') {
+            stdin.emit('error', Object.assign(new Error('write EPIPE'), { code: 'EPIPE' }));
+            child.emit('exit', 0);
+          } else if (scenario.kind === 'epipe-fail') {
+            stdin.emit('error', Object.assign(new Error('write EPIPE'), { code: 'EPIPE' }));
+            child.emit('exit', 22);
+          } else {
+            stdin.emit('error', Object.assign(new Error('stdin EIO'), { code: 'EIO' }));
+          }
+        });
+      };
+      child.stdin = stdin;
+      return child;
+    }) as never;
+
+    const host = new RemoteDesktopWorkerHost(() => {}, {
+      ...trustedHostOptions,
+      platform: 'win32',
+      artifact,
+      spawnUnlockSecret,
+    });
+    cleanup.push(() => host.close());
+
+    await expect(host.applyAutoUnlockSecret('hunter2')).resolves.toBe(true);
+    await expect(host.applyAutoUnlockSecret('hunter2')).resolves.toBe(false);
+    await expect(host.applyAutoUnlockSecret('hunter2')).resolves.toBe(false);
+  });
+
   it('surfaces a native worker crash frame and ignores forged ones', async () => {
     const temp = await mkdtemp(join(tmpdir(), 'imcodes-rd-host-fault-'));
     cleanup.push(() => rm(temp, { recursive: true, force: true }));

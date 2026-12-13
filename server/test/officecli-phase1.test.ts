@@ -511,4 +511,52 @@ describe('Phase 1 OfficeCLI security, schema, concurrency & real binary suite', 
     // Write valid output back in temp to confirm no stray resident lock behavior
     await writeFile(join(dir, 'verified.docx'), docxBatch.outBytes);
   }, 30_000);
+
+  it('handles >128KB batch stdin when officecli exits early without reading stdin (exit 0 resolves, exit 1 rejects)', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'oc-epipe-'));
+    tempDirs.push(dir);
+    const fakeBin = join(dir, 'fake-officecli.sh');
+    const modeFile = join(dir, 'mode.txt');
+    await writeFile(fakeBin, [
+      '#!/usr/bin/env sh',
+      'cmd="$1"',
+      `MODE=$(cat "${modeFile}")`,
+      'if [ "$cmd" = "batch" ]; then',
+      '  if [ "$MODE" = "fail" ]; then',
+      '    echo "early batch failure" >&2',
+      '    exit 1',
+      '  fi',
+      '  echo \'{"success":true,"data":{"summary":{"succeeded":1}}}\'',
+      '  exit 0',
+      'fi',
+      'if [ "$cmd" = "validate" ]; then',
+      '  echo \'{"success":true,"data":{"count":0}}\'',
+      '  exit 0',
+      'fi',
+      'exit 1',
+    ].join('\n'));
+    await chmod(fakeBin, 0o755);
+
+    const blankDocx = await buildBlankDocumentBytes('.docx');
+    const largeText = 'x'.repeat(256 * 1024);
+
+    await writeFile(modeFile, 'ok', 'utf8');
+    const okRes = await runOfficeCliOps({
+      format: 'docx',
+      ops: [{ command: 'add', parent: '/body', type: 'paragraph', props: { text: largeText } }],
+      readInputBytes: async () => blankDocx,
+      execOptions: { binaryPath: fakeBin, usePrlimit: false },
+    });
+    expect(okRes.opsApplied).toBe(1);
+
+    await writeFile(modeFile, 'fail', 'utf8');
+    await expect(
+      runOfficeCliOps({
+        format: 'docx',
+        ops: [{ command: 'add', parent: '/body', type: 'paragraph', props: { text: largeText } }],
+        readInputBytes: async () => blankDocx,
+        execOptions: { binaryPath: fakeBin, usePrlimit: false },
+      }),
+    ).rejects.toThrow(/early batch failure/);
+  });
 });

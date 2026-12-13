@@ -1,5 +1,6 @@
 import { createHash, randomBytes } from 'node:crypto';
 import { spawn } from 'node:child_process';
+import { attachPipeStdinErrorHandler } from '../util/child-stdin.js';
 import { existsSync, lstatSync, readFileSync, readdirSync, rmSync } from 'node:fs';
 import net from 'node:net';
 import { dirname, join, resolve } from 'node:path';
@@ -599,8 +600,18 @@ export class RemoteDesktopWorkerHost {
       { windowsHide: true, stdio: ['pipe', 'ignore', 'ignore'] },
     );
     const exitCode = await new Promise<number | null>((resolveExit) => {
-      child.once('error', () => resolveExit(null));
-      child.once('exit', (code) => resolveExit(code));
+      let settled = false;
+      const finish = (code: number | null) => {
+        if (settled) return;
+        settled = true;
+        resolveExit(code);
+      };
+      child.once('error', () => finish(null));
+      child.once('exit', (code) => finish(code));
+      attachPipeStdinErrorHandler(child.stdin, () => {
+        try { child.kill?.(); } catch { /* ignore */ }
+        finish(null);
+      });
       if (secret !== null) child.stdin?.end(Buffer.from(secret, 'utf8'));
       else child.stdin?.end();
     });

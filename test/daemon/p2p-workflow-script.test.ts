@@ -426,4 +426,47 @@ describe.skipIf(SKIP)('runP2pScriptNode', () => {
       ]),
     );
   });
+
+  it('handles >128KB stdin against an early-exiting child without uncaught EPIPE on exit 0 or exit 1', async () => {
+    const policy = makePolicy({ allowedExecutables: ['/bin/sh'] });
+    const largeStdin = 'x'.repeat(256 * 1024);
+
+    const okResult = await runP2pScriptNode({
+      script: makeContract({
+        argv: ['/bin/sh', '-c', 'exit 0'],
+        stdin: largeStdin,
+        caps: {
+          stdinBytes: 256 * 1024,
+          stdoutBytes: 64 * 1024,
+          stderrBytes: 64 * 1024,
+          machineOutputBytes: 64 * 1024,
+        },
+      }),
+      policy,
+      repoRoot,
+      runId: 'run-epipe-ok',
+      nodeId: 'node-epipe-ok',
+    });
+    expect(okResult.ok).toBe(true);
+    expect(okResult.exitCode).toBe(0);
+
+    const failResult = await runP2pScriptNode({
+      script: makeContract({
+        argv: ['/bin/sh', '-c', 'echo "early failure" >&2; exit 1'],
+        stdin: largeStdin,
+        caps: {
+          stdinBytes: 256 * 1024,
+          stdoutBytes: 64 * 1024,
+          stderrBytes: 64 * 1024,
+          machineOutputBytes: 64 * 1024,
+        },
+      }),
+      policy,
+      repoRoot,
+      runId: 'run-epipe-fail',
+      nodeId: 'node-epipe-fail',
+    });
+    expect(failResult.ok).toBe(false);
+    expect(failResult.exitCode).toBe(1);
+  });
 });

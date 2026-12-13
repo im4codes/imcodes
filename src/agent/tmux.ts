@@ -7,6 +7,7 @@ import * as os from 'os';
 import * as path from 'path';
 import type { Readable } from 'stream';
 import { SESSION_RESOURCE_OWNER_ENV } from '../../shared/session-resource-lifecycle.js';
+import { attachPipeStdinErrorHandler } from '../util/child-stdin.js';
 
 import {
   weztermNewSession,
@@ -483,12 +484,27 @@ export async function tmuxPasteBuffer(
   const bufName = `cd_paste_${process.pid}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
   await new Promise<void>((resolve, reject) => {
     const proc = spawn('tmux', ['load-buffer', '-b', bufName, '-'], { stdio: ['pipe', 'ignore', 'pipe'] });
+    let settled = false;
     let stderr = '';
+    const finishResolve = () => {
+      if (settled) return;
+      settled = true;
+      resolve();
+    };
+    const finishReject = (err: Error) => {
+      if (settled) return;
+      settled = true;
+      reject(err);
+    };
     proc.stderr?.on('data', (d) => { stderr += String(d); });
-    proc.on('error', reject);
+    proc.on('error', finishReject);
     proc.on('close', (code) => {
-      if (code === 0) resolve();
-      else reject(new Error(`tmux load-buffer failed (code ${code}): ${stderr}`));
+      if (code === 0) finishResolve();
+      else finishReject(new Error(`tmux load-buffer failed (code ${code}): ${stderr}`));
+    });
+    attachPipeStdinErrorHandler(proc.stdin, (err) => {
+      try { proc.kill?.(); } catch { /* ignore */ }
+      finishReject(err);
     });
     proc.stdin.write(text, 'utf-8');
     proc.stdin.end();

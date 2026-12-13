@@ -5,6 +5,7 @@ import { createServer } from 'node:net';
 import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve, win32 as pathWin32 } from 'node:path';
 import WebSocket from 'ws';
+import { attachPipeStdinErrorHandler } from '../util/child-stdin.js';
 import {
   COMPUTER_USE_DEFAULT_TIMEOUT_MS,
   COMPUTER_USE_DRAG_DURATION_MAX_MS,
@@ -1028,13 +1029,26 @@ $g.Dispose(); $bmp.Dispose(); $src.Dispose(); $srcStream.Dispose()
       windowsHide: true,
       stdio: ['pipe', 'pipe', 'pipe'],
     });
+    let settled = false;
     const stdoutChunks: Buffer[] = [];
     const stderrChunks: Buffer[] = [];
     let stdoutBytes = 0;
     const maxStdout = COMPUTER_USE_MAX_IMAGE_BASE64_BYTES + 4096;
+    const finishResolve = (value: { data: string; mimeType: string; truncated: boolean }) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(value);
+    };
+    const finishReject = (err: Error) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      reject(err);
+    };
     const timer = setTimeout(() => {
       child.kill();
-      reject(new Error('image_compress_timeout'));
+      finishReject(new Error('image_compress_timeout'));
     }, 10_000);
     timer.unref?.();
     child.stdout.on('data', (chunk: Buffer) => {
@@ -1043,23 +1057,25 @@ $g.Dispose(); $bmp.Dispose(); $src.Dispose(); $srcStream.Dispose()
     });
     child.stderr.on('data', (chunk: Buffer) => stderrChunks.push(Buffer.from(chunk)));
     child.on('error', (error) => {
-      clearTimeout(timer);
-      reject(error);
+      finishReject(error instanceof Error ? error : new Error(String(error)));
     });
     child.on('close', (code) => {
-      clearTimeout(timer);
       if (code !== 0) {
-        reject(new Error(Buffer.concat(stderrChunks).toString('utf8') || `image_compress_exit_${code}`));
+        finishReject(new Error(Buffer.concat(stderrChunks).toString('utf8') || `image_compress_exit_${code}`));
         return;
       }
       try {
         const parsed = JSON.parse(Buffer.concat(stdoutChunks).toString('utf8')) as { data?: unknown; mimeType?: unknown };
         if (typeof parsed.data !== 'string' || typeof parsed.mimeType !== 'string') throw new Error('invalid_image_compress_output');
         const cut = truncateUtf8(parsed.data, COMPUTER_USE_MAX_IMAGE_BASE64_BYTES);
-        resolve({ data: cut.value, mimeType: parsed.mimeType, truncated: cut.truncated || stdoutBytes > maxStdout });
+        finishResolve({ data: cut.value, mimeType: parsed.mimeType, truncated: cut.truncated || stdoutBytes > maxStdout });
       } catch (error) {
-        reject(error instanceof Error ? error : new Error(String(error)));
+        finishReject(error instanceof Error ? error : new Error(String(error)));
       }
+    });
+    attachPipeStdinErrorHandler(child.stdin, (err) => {
+      try { child.kill?.(); } catch { /* ignore */ }
+      finishReject(err);
     });
     child.stdin.end(payload);
   });

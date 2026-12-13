@@ -19,6 +19,7 @@ import { Readable } from 'stream';
 import { TMUX_KEY_TO_ESCAPE } from './key-map.js';
 import { execFileOffMain as execFile, execWithPreWriteHook } from '../util/exec-helper.js';
 import { imcodesStateDir } from '../util/imcodes-state-dir.js';
+import { attachPipeStdinErrorHandler } from '../util/child-stdin.js';
 
 
 // ── Name → pane_id mapping ─────────────────────────────────────────────────────
@@ -207,17 +208,7 @@ export async function weztermSendText(name: string, text: string, onBeforeFirstB
 export async function weztermSendEnter(name: string): Promise<void> {
   const paneId = requirePaneId(name);
   // Use stdin pipe to send \r — avoids Windows argv mangling of control characters
-  const { spawn: spawnProc } = await import('child_process');
-  await new Promise<void>((resolve, reject) => {
-    const child = spawnProc('wezterm', ['cli', 'send-text', '--pane-id', paneId, '--no-paste'], {
-      stdio: ['pipe', 'ignore', 'ignore'],
-      windowsHide: true,
-    });
-    child.stdin!.write('\r');
-    child.stdin!.end();
-    child.on('close', (code) => code === 0 ? resolve() : reject(new Error(`exit ${code}`)));
-    child.on('error', reject);
-  });
+  await weztermPipeStdin(paneId, '\r', 'exit');
 }
 
 /** Prepare no state; synchronously write a private control-plane message and
@@ -252,18 +243,37 @@ export async function weztermSendKey(name: string, key: string): Promise<void> {
 }
 
 /** Send raw bytes to a WezTerm pane via stdin pipe (avoids argv control char issues). */
-async function weztermSendViaStdin(paneId: string, data: string): Promise<void> {
+async function weztermPipeStdin(paneId: string, data: string, exitErrorPrefix: string): Promise<void> {
   const { spawn: spawnProc } = await import('child_process');
   await new Promise<void>((resolve, reject) => {
     const child = spawnProc('wezterm', ['cli', 'send-text', '--pane-id', paneId, '--no-paste'], {
       stdio: ['pipe', 'ignore', 'ignore'],
       windowsHide: true,
     });
+    let settled = false;
+    const finishResolve = () => {
+      if (settled) return;
+      settled = true;
+      resolve();
+    };
+    const finishReject = (err: Error) => {
+      if (settled) return;
+      settled = true;
+      reject(err);
+    };
+    child.on('close', (code) => (code === 0 ? finishResolve() : finishReject(new Error(`${exitErrorPrefix} ${code}`))));
+    child.on('error', finishReject);
+    attachPipeStdinErrorHandler(child.stdin, (err) => {
+      try { child.kill?.(); } catch { /* ignore */ }
+      finishReject(err);
+    });
     child.stdin!.write(data);
     child.stdin!.end();
-    child.on('close', (code) => code === 0 ? resolve() : reject(new Error(`wezterm send-text exit ${code}`)));
-    child.on('error', reject);
   });
+}
+
+async function weztermSendViaStdin(paneId: string, data: string): Promise<void> {
+  await weztermPipeStdin(paneId, data, 'wezterm send-text exit');
 }
 
 /**

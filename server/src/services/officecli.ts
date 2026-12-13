@@ -266,6 +266,11 @@ async function execSandboxedProcess(
     });
 
     if (child.stdin) {
+      child.stdin.on('error', (err) => {
+        const code = (err as { code?: unknown } | null | undefined)?.code;
+        if (code === 'EPIPE' || code === 'ERR_STREAM_DESTROYED') return;
+        fail(new OfficeCliError(CLOUD_DOC_ERROR_CODES.OFFICECLI_FAILED, err.message || 'Failed to write OfficeCLI stdin', 502));
+      });
       if (stdinText !== undefined) {
         child.stdin.write(stdinText, 'utf8');
       }
