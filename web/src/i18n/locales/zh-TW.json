@@ -5529,7 +5529,7 @@
     "access_never_expires": "撤銷前永久有效",
     "access_password_invalidation": "變更或停用密碼會立即使密碼工作階段失效。",
     "access_password_begin": "開始受保護的密碼操作",
-    "access_password_strength": "至少 12 位元組，並為此桌面使用獨立密碼。",
+    "access_password_strength": "至少 12 位數（僅限字母與數字），並為此桌面使用獨立密碼。",
     "guest": {
       "back_to_imcodes": "返回 IM.codes",
       "title": "加入遠端桌面",

@@ -5529,7 +5529,7 @@
     "access_never_expires": "Действует до отзыва",
     "access_password_invalidation": "Смена или отключение пароля немедленно завершает парольные сеансы.",
     "access_password_begin": "Начать защищённое изменение",
-    "access_password_strength": "Используйте уникальный пароль длиной не менее 12 байт.",
+    "access_password_strength": "Используйте уникальный пароль длиной не менее 12 символов (только буквы и цифры).",
     "guest": {
       "back_to_imcodes": "Вернуться в IM.codes",
       "title": "Join remote desktop",

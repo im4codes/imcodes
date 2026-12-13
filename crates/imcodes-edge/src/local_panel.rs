@@ -188,6 +188,10 @@ pub trait LocalPanelCallbacks: Send + Sync {
         Box::pin(async { Err("unsupported_in_edge_build".to_string()) })
     }
 
+    fn reveal_local_password(&self) -> BoxFuture<'_, Result<(String, Option<u64>), String>> {
+        Box::pin(async { Err("unsupported_in_edge_build".to_string()) })
+    }
+
     fn start_qr_claim(&self) -> BoxFuture<'_, Result<LocalPanelQrClaimState, String>> {
         Box::pin(async { Err("unsupported_in_edge_build".to_string()) })
     }
@@ -431,6 +435,11 @@ impl LocalPanelCallbacks for EdgeLocalPanelCallbacks {
     fn clear_local_password(&self) -> BoxFuture<'_, Result<LocalPanelPasswordState, String>> {
         let bridge = Arc::clone(&self.bridge);
         Box::pin(async move { bridge.clear_local_password().await })
+    }
+
+    fn reveal_local_password(&self) -> BoxFuture<'_, Result<(String, Option<u64>), String>> {
+        let bridge = Arc::clone(&self.bridge);
+        Box::pin(async move { bridge.reveal_local_password().await })
     }
 
     fn daemon_logs(&self) -> BoxFuture<'_, Result<LocalDaemonLogs, OpenError>> {
@@ -1774,10 +1783,29 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<PanelServerState>) 
         return;
     }
     match action {
-        "pause" => match state.callbacks.set_paused(true).await {
-            Ok(()) => reply_json(&mut stream, 200, &json!({ "ok": true })).await,
-            Err(_) => reply_text(&mut stream, 500, "action_failed").await,
-        },
+        "pause" => {
+            if snapshot_has_active_control(&state.callbacks.status().await) {
+                reply_json(
+                    &mut stream,
+                    409,
+                    &json!({ "ok": false, "error": "remote_control_locked" }),
+                )
+                .await;
+                return;
+            }
+            match state.callbacks.set_paused(true).await {
+                Ok(()) => reply_json(&mut stream, 200, &json!({ "ok": true })).await,
+                Err(err) if err == "remote_control_locked" => {
+                    reply_json(
+                        &mut stream,
+                        409,
+                        &json!({ "ok": false, "error": "remote_control_locked" }),
+                    )
+                    .await
+                }
+                Err(_) => reply_text(&mut stream, 500, "action_failed").await,
+            }
+        }
         "resume" => match state.callbacks.set_paused(false).await {
             Ok(()) => reply_json(&mut stream, 200, &json!({ "ok": true })).await,
             Err(_) => reply_text(&mut stream, 500, "action_failed").await,
@@ -1864,6 +1892,15 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<PanelServerState>) 
             }
         }
         "local_password_set" => {
+            if snapshot_has_active_control(&state.callbacks.status().await) {
+                reply_json(
+                    &mut stream,
+                    409,
+                    &json!({ "ok": false, "error": "remote_control_locked" }),
+                )
+                .await;
+                return;
+            }
             let Some(password) = obj.get("password").and_then(|v| v.as_str()) else {
                 reply_json(
                     &mut stream,
@@ -1910,21 +1947,57 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<PanelServerState>) 
                 }
             }
         }
-        "local_password_clear" => match state.callbacks.clear_local_password().await {
-            Ok(lpw) => {
+        "local_password_clear" => {
+            if snapshot_has_active_control(&state.callbacks.status().await) {
                 reply_json(
                     &mut stream,
-                    200,
-                    &json!({ "ok": true, "localPassword": lpw }),
+                    409,
+                    &json!({ "ok": false, "error": "remote_control_locked" }),
                 )
                 .await;
+                return;
             }
-            Err(err) => {
-                let safe = sanitize_known_local_password_error(&err);
-                let status = local_password_error_http_status(safe);
-                reply_json(&mut stream, status, &json!({ "ok": false, "error": safe })).await;
+            match state.callbacks.clear_local_password().await {
+                Ok(lpw) => {
+                    reply_json(
+                        &mut stream,
+                        200,
+                        &json!({ "ok": true, "localPassword": lpw }),
+                    )
+                    .await;
+                }
+                Err(err) => {
+                    let safe = sanitize_known_local_password_error(&err);
+                    let status = local_password_error_http_status(safe);
+                    reply_json(&mut stream, status, &json!({ "ok": false, "error": safe })).await;
+                }
             }
-        },
+        }
+        "local_password_reveal" => {
+            if snapshot_has_active_control(&state.callbacks.status().await) {
+                reply_json(
+                    &mut stream,
+                    409,
+                    &json!({ "ok": false, "error": "remote_control_locked" }),
+                )
+                .await;
+                return;
+            }
+            match state.callbacks.reveal_local_password().await {
+                Ok((password, generation)) => {
+                    let mut resp = json!({ "ok": true, "password": password });
+                    if let Some(gen) = generation {
+                        resp["generation"] = json!(gen);
+                    }
+                    reply_json(&mut stream, 200, &resp).await;
+                }
+                Err(err) => {
+                    let safe = sanitize_known_local_password_error(&err);
+                    let status = local_password_error_http_status(safe);
+                    reply_json(&mut stream, status, &json!({ "ok": false, "error": safe })).await;
+                }
+            }
+        }
         "qr_claim_start" | "qr_claim_refresh" => match state.callbacks.start_qr_claim().await {
             Ok(qr) => {
                 reply_json(&mut stream, 200, &json!({ "ok": true, "qrClaim": qr })).await;
@@ -1977,10 +2050,20 @@ fn sanitize_known_qr_claim_error(err: &str) -> &'static str {
     }
 }
 
+fn snapshot_has_active_control(snap: &LocalPanelState) -> bool {
+    snap.connections.iter().any(|c| c.mode == "control")
+        || snap
+            .local_password
+            .as_ref()
+            .is_some_and(|lp| lp.remote_control_locked)
+}
+
 fn local_password_error_http_status(err: &str) -> u16 {
     match err {
         "password_too_short" | "password_too_long" | "password_invalid_chars"
-        | "invalid_policy" => 400,
+        | "invalid_policy" | "too_weak" => 400,
+        "not_found" => 404,
+        "remote_control_locked" => 409,
         "offline" | "not_ready" | "disconnected" => 503,
         "timeout" => 504,
         "unsupported_in_edge_build" => 501,
@@ -2107,7 +2190,7 @@ mod tests {
                         id: "conn_pub_1".to_string(),
                         label: "#1".to_string(),
                         connected_at: 1_700_000_000_000,
-                        mode: "control".to_string(),
+                        mode: "view".to_string(),
                         traffic: Some(LocalTrafficBytes {
                             bytes_sent: 100,
                             bytes_received: 200,
@@ -3042,6 +3125,8 @@ mod tests {
                             claimed: Some(false),
                             last_error: Some("raw unkeyed secret PlaintextSecret99 rejected".into()),
                             busy: false,
+                            has_stored_password: false,
+                            remote_control_locked: false,
                         }),
                         claim_state: None,
                         qr_claim: None,
@@ -3071,7 +3156,7 @@ mod tests {
                 policy: String,
             ) -> BoxFuture<'_, Result<LocalPanelPasswordState, String>> {
                 Box::pin(async move {
-                    if password.contains("leak_err") {
+                    if password.contains("LeakErr") {
                         return Err(format!("bad password={password}"));
                     }
                     Ok(LocalPanelPasswordState {
@@ -3082,6 +3167,8 @@ mod tests {
                         claimed: Some(false),
                         last_error: None,
                         busy: false,
+                        has_stored_password: true,
+                        remote_control_locked: false,
                     })
                 })
             }
@@ -3132,7 +3219,7 @@ mod tests {
         assert!(state_body.contains("\"lastError\":\"local_password_failed\""));
 
         // Missing CSRF on local_password_set -> 403
-        let set_ok = r#"{"action":"local_password_set","password":"valid_secret_123","policy":"1h"}"#;
+        let set_ok = r#"{"action":"local_password_set","password":"ValidSecret1234","policy":"1h"}"#;
         let (code, _, _) = send_raw_http(
             addr,
             &format!(
@@ -3166,11 +3253,24 @@ mod tests {
         )
         .await;
         assert_eq!(code, 200);
-        assert!(!body.contains("valid_secret_123"));
+        assert!(!body.contains("ValidSecret1234"));
         assert!(body.contains("\"policy\":\"1h\""));
 
+        // Non-alphanumeric password rejected with 400 password_invalid_chars
+        let bad_chars_pw = r#"{"action":"local_password_set","password":"Invalid_Secret_123","policy":"once"}"#;
+        let (code, _, body) = send_raw_http(
+            addr,
+            &format!(
+                "POST /api/action HTTP/1.1\r\nHost: {host}\r\nCookie: {cookie}\r\nOrigin: http://{host}\r\n{LOCAL_PANEL_CSRF_HEADER}: {csrf}\r\nContent-Length: {}\r\n\r\n{bad_chars_pw}",
+                bad_chars_pw.len()
+            ),
+        )
+        .await;
+        assert_eq!(code, 400);
+        assert!(body.contains("password_invalid_chars"));
+
         // Error maps unkeyed/secret server strings strictly to fixed allowlist error code
-        let leak_pw = r#"{"action":"local_password_set","password":"leak_err_secret_99","policy":"once"}"#;
+        let leak_pw = r#"{"action":"local_password_set","password":"LeakErrSecret99","policy":"once"}"#;
         let (code, _, body) = send_raw_http(
             addr,
             &format!(
@@ -3180,7 +3280,7 @@ mod tests {
         )
         .await;
         assert_eq!(code, 500);
-        assert!(!body.contains("leak_err_secret_99"));
+        assert!(!body.contains("LeakErrSecret99"));
         assert!(body.contains("\"error\":\"local_password_failed\""));
 
         // Valid clear -> 200
@@ -3488,5 +3588,184 @@ mod tests {
 
         server.shutdown().await;
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn local_panel_reveal_and_remote_control_lock_http_contracts() {
+        struct LockPwCallbacks {
+            conns: StdMutex<Vec<LocalPanelConnection>>,
+            paused: AtomicBool,
+            stop_all_called: AtomicBool,
+        }
+        impl LocalPanelCallbacks for LockPwCallbacks {
+            fn public_node_id(&self) -> Option<String> {
+                Some("1234567890".into())
+            }
+            fn server_url(&self) -> String {
+                "https://im.example.test/".into()
+            }
+            fn status(&self) -> BoxFuture<'_, LocalPanelState> {
+                let conns = self.conns.lock().unwrap().clone();
+                let paused = self.paused.load(std::sync::atomic::Ordering::Acquire);
+                let ctrl = conns.iter().any(|c| c.mode == "control");
+                Box::pin(async move {
+                    LocalPanelState {
+                        public_node_id: "1234567890".into(),
+                        paused,
+                        connections: conns,
+                        traffic: None,
+                        device_name: None,
+                        version: None,
+                        permissions: None,
+                        server_connection: None,
+                        daemon: None,
+                        pending_consents: Vec::new(),
+                        local_password: Some(LocalPanelPasswordState {
+                            enabled: true,
+                            policy: Some("permanent".into()),
+                            expires_at: None,
+                            generation: Some(4),
+                            claimed: Some(false),
+                            last_error: None,
+                            busy: false,
+                            has_stored_password: true,
+                            remote_control_locked: ctrl,
+                        }),
+                        claim_state: None,
+                        qr_claim: None,
+                    }
+                })
+            }
+            fn set_paused(&self, paused: bool) -> BoxFuture<'_, Result<(), String>> {
+                self.paused.store(paused, std::sync::atomic::Ordering::Release);
+                Box::pin(async { Ok(()) })
+            }
+            fn stop_all(&self) -> BoxFuture<'_, Result<(), String>> {
+                self.stop_all_called
+                    .store(true, std::sync::atomic::Ordering::Release);
+                self.conns.lock().unwrap().clear();
+                Box::pin(async { Ok(()) })
+            }
+            fn disconnect(&self, id: &str) -> BoxFuture<'_, Result<bool, String>> {
+                let mut conns = self.conns.lock().unwrap();
+                let before = conns.len();
+                conns.retain(|c| c.id != id);
+                let removed = conns.len() != before;
+                Box::pin(async move { Ok(removed) })
+            }
+            fn set_local_password(
+                &self,
+                _password: String,
+                policy: String,
+            ) -> BoxFuture<'_, Result<LocalPanelPasswordState, String>> {
+                Box::pin(async move {
+                    Ok(LocalPanelPasswordState {
+                        enabled: true,
+                        policy: Some(policy),
+                        generation: Some(5),
+                        has_stored_password: true,
+                        ..Default::default()
+                    })
+                })
+            }
+            fn clear_local_password(&self) -> BoxFuture<'_, Result<LocalPanelPasswordState, String>> {
+                Box::pin(async { Ok(LocalPanelPasswordState::default()) })
+            }
+            fn reveal_local_password(&self) -> BoxFuture<'_, Result<(String, Option<u64>), String>> {
+                Box::pin(async { Ok(("StoredDefault99".to_string(), Some(4))) })
+            }
+        }
+
+        let callbacks = Arc::new(LockPwCallbacks {
+            conns: StdMutex::new(vec![LocalPanelConnection {
+                id: "conn_view".into(),
+                label: "#1".into(),
+                connected_at: 1,
+                mode: "view".into(),
+                traffic: None,
+            }]),
+            paused: AtomicBool::new(false),
+            stop_all_called: AtomicBool::new(false),
+        });
+        let (_tx, rx) = watch::channel(false);
+        let server = start_local_panel(
+            SocketAddr::from(([127, 0, 0, 1], 0)),
+            callbacks.clone(),
+            rx,
+        )
+        .await
+        .unwrap();
+        let addr = server.local_addr();
+        let host = format!("127.0.0.1:{}", addr.port());
+        let (_, hdrs, html) =
+            send_raw_http(addr, &format!("GET / HTTP/1.1\r\nHost: {host}\r\n\r\n")).await;
+        let (cookie, csrf) = extract_cookie_and_csrf(&hdrs, &html);
+
+        // View-only connection allows reveal & pause, and /api/state never contains plaintext password
+        let (code, _, state_view) = send_raw_http(
+            addr,
+            &format!("GET /api/state HTTP/1.1\r\nHost: {host}\r\nCookie: {cookie}\r\n\r\n"),
+        )
+        .await;
+        assert_eq!(code, 200);
+        assert!(state_view.contains("\"hasStoredPassword\":true"));
+        assert!(state_view.contains("\"remoteControlLocked\":false"));
+        assert!(!state_view.contains("StoredDefault99"));
+        assert!(!state_view.contains("\"password\""));
+
+        let reveal_req = r#"{"action":"local_password_reveal"}"#;
+        let (code, _, body) = send_raw_http(
+            addr,
+            &format!(
+                "POST /api/action HTTP/1.1\r\nHost: {host}\r\nCookie: {cookie}\r\nOrigin: http://{host}\r\n{LOCAL_PANEL_CSRF_HEADER}: {csrf}\r\nContent-Length: {}\r\n\r\n{reveal_req}",
+                reveal_req.len()
+            ),
+        )
+        .await;
+        assert_eq!(code, 200);
+        assert!(body.contains("StoredDefault99"));
+        assert!(body.contains("\"generation\":4"));
+
+        // Switch to active control connection -> pause + all password actions return 409 remote_control_locked
+        *callbacks.conns.lock().unwrap() = vec![LocalPanelConnection {
+            id: "conn_ctrl".into(),
+            label: "#2".into(),
+            connected_at: 2,
+            mode: "control".into(),
+            traffic: None,
+        }];
+        for req in [
+            r#"{"action":"pause"}"#,
+            r#"{"action":"local_password_set","password":"NewAlphaPass12","policy":"once"}"#,
+            r#"{"action":"local_password_clear"}"#,
+            r#"{"action":"local_password_reveal"}"#,
+        ] {
+            let (code, _, body) = send_raw_http(
+                addr,
+                &format!(
+                    "POST /api/action HTTP/1.1\r\nHost: {host}\r\nCookie: {cookie}\r\nOrigin: http://{host}\r\n{LOCAL_PANEL_CSRF_HEADER}: {csrf}\r\nContent-Length: {}\r\n\r\n{req}",
+                    req.len()
+                ),
+            )
+            .await;
+            assert_eq!(code, 409, "req={req} body={body}");
+            assert!(body.contains("\"remote_control_locked\""), "req={req} body={body}");
+        }
+        assert!(!callbacks.paused.load(std::sync::atomic::Ordering::Acquire));
+
+        // stop_all / resume still work during active control connection
+        let stop_req = r#"{"action":"stop_all"}"#;
+        let (code, _, _) = send_raw_http(
+            addr,
+            &format!(
+                "POST /api/action HTTP/1.1\r\nHost: {host}\r\nCookie: {cookie}\r\nOrigin: http://{host}\r\n{LOCAL_PANEL_CSRF_HEADER}: {csrf}\r\nContent-Length: {}\r\n\r\n{stop_req}",
+                stop_req.len()
+            ),
+        )
+        .await;
+        assert_eq!(code, 200);
+        assert!(callbacks.stop_all_called.load(std::sync::atomic::Ordering::Acquire));
+
+        server.shutdown().await;
     }
 }

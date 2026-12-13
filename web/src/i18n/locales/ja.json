@@ -5529,7 +5529,7 @@
     "access_never_expires": "取り消すまで有効",
     "access_password_invalidation": "パスワードの変更・無効化で既存セッションは直ちに無効になります。",
     "access_password_begin": "保護された変更を開始",
-    "access_password_strength": "12 バイト以上の専用パスワードを使用してください。",
+    "access_password_strength": "12 桁以上（英数字のみ）の専用パスワードを使用してください。",
     "guest": {
       "back_to_imcodes": "IM.codes に戻る",
       "title": "Join remote desktop",

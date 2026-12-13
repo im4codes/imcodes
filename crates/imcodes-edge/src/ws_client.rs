@@ -2313,7 +2313,7 @@ mod tests {
             .await,
             InboundDecision::Continue
         );
-        for frame in [&current_frame, &unavail_frame] {
+        for (idx, frame) in [&current_frame, &unavail_frame].into_iter().enumerate() {
             assert_eq!(
                 handle_inbound_text_frame_with_probe_mode(
                     frame,
@@ -2334,6 +2334,15 @@ mod tests {
                 .await,
                 InboundDecision::Continue
             );
+            if idx == 0 {
+                let query_msg = out_rx
+                    .try_recv()
+                    .expect("current node_context triggers local_password.query");
+                assert_eq!(
+                    query_msg["type"],
+                    crate::remote_desktop::REMOTE_DESKTOP_LOCAL_PASSWORD_MSG_QUERY
+                );
+            }
             assert!(out_rx.try_recv().is_err());
         }
 

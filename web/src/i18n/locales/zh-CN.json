@@ -5529,7 +5529,7 @@
     "access_never_expires": "撤销前永久有效",
     "access_password_invalidation": "修改或停用密码会立即使基于密码的会话失效。",
     "access_password_begin": "开始受保护的密码操作",
-    "access_password_strength": "至少 12 字节，并为此桌面使用独立密码。",
+    "access_password_strength": "至少 12 位（仅限字母和数字），并为此桌面使用独立密码。",
     "guest": {
       "back_to_imcodes": "返回 IM.codes",
       "title": "加入远程桌面",

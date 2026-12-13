@@ -74,7 +74,8 @@ h1,h2,h3{margin:0}
 .switch[aria-checked=true]::after{left:calc(100% - 27px)}
 .switch[aria-checked=true] .sw-on{opacity:1}
 .switch[aria-checked=true] .sw-off{opacity:0}
-.switch[disabled]{opacity:.6;cursor:progress}
+.switch[disabled]{opacity:.6;cursor:not-allowed}
+.switch[aria-busy=true]{cursor:progress}
 .actions{display:flex;gap:8px;flex-wrap:wrap}
 .btn{display:inline-flex;align-items:center;justify-content:center;gap:6px;border-radius:8px;border:1px solid var(--line);background:var(--surface);color:var(--text);padding:6px 12px;font-weight:600;cursor:pointer;min-height:32px}
 .btn svg{width:15px;height:15px;flex:none}
@@ -128,6 +129,7 @@ input[type=url]:hover,input[type=password]:hover,input[type=text]:hover{border-c
 .local-pw-grid{display:grid;grid-template-columns:minmax(150px,220px) minmax(0,1fr);gap:10px;align-items:end}
 .local-pw-input-row{display:flex;gap:8px;align-items:center;min-width:0}
 .local-pw-input-row input{flex:1;min-width:0}
+.local-pw-hint{margin:0;color:var(--muted);font-size:12px}
 .local-pw-err{margin:0;color:var(--danger);font-size:12px;font-weight:600}
 .consent-kv{margin:10px 0 8px}
 .consent-timer{font-size:12px;color:var(--warn);font-weight:600;font-variant-numeric:tabular-nums;margin:0 0 14px}

@@ -146,6 +146,10 @@ pub trait RemoteDesktopBridge: Send + Sync {
     fn clear_local_password(&self) -> BoxFuture<'_, Result<LocalPanelPasswordState, String>> {
         Box::pin(async { Err("unsupported_in_edge_build".to_string()) })
     }
+
+    fn reveal_local_password(&self) -> BoxFuture<'_, Result<(String, Option<u64>), String>> {
+        Box::pin(async { Err("unsupported_in_edge_build".to_string()) })
+    }
 }
 
 /// Default headless implementation of `RemoteDesktopBridge`.

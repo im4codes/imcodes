@@ -105,6 +105,7 @@ function pageBody(): string {
 <div class="field"><label for="localPwPolicy" data-t="localPwPolicyLabel"></label><select id="localPwPolicy"><option value="once" data-t="localPwPolicyOnce"></option><option value="1h" data-t="localPwPolicy1h"></option><option value="1d" data-t="localPwPolicy1d"></option><option value="permanent" data-t="localPwPolicyPermanent"></option></select></div>
 <div class="field"><label for="localPwInput" data-t="localPwInputLabel"></label><div class="local-pw-input-row"><input id="localPwInput" type="password" minlength="12" maxlength="256" autocomplete="new-password" spellcheck="false" data-t-placeholder="localPwPlaceholder"><button class="btn small" id="localPwToggleBtn" type="button" data-t="localPwShow"></button><button class="btn small" id="localPwGenBtn" type="button" data-t="localPwGenerate"></button></div></div>
 </div>
+<p class="local-pw-hint" id="localPwLockedHint" hidden></p>
 <p class="local-pw-err" id="localPwErr" hidden></p>
 <div class="actions"><button class="btn primary" id="localPwSetBtn" type="button" data-t="localPwSet"></button><button class="btn" id="localPwCopyBtn" type="button" hidden data-t="localPwCopyPair"></button><button class="btn danger" id="localPwClearBtn" type="button" hidden data-t="localPwClear"></button></div>
 </section>

@@ -1071,6 +1071,10 @@ pub struct LocalPanelPasswordState {
     pub last_error: Option<String>,
     #[serde(default)]
     pub busy: bool,
+    #[serde(default)]
+    pub has_stored_password: bool,
+    #[serde(default)]
+    pub remote_control_locked: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1129,6 +1133,9 @@ pub fn sanitize_known_local_password_error(err: &str) -> &'static str {
         "rate_limited" => "rate_limited",
         "unsupported" => "unsupported",
         "unsupported_in_edge_build" => "unsupported_in_edge_build",
+        "remote_control_locked" => "remote_control_locked",
+        "not_found" => "not_found",
+        "too_weak" => "too_weak",
         "local_password_failed" => "local_password_failed",
         _ => "local_password_failed",
     }
@@ -1148,14 +1155,14 @@ pub fn sanitize_known_consent_error(err: &str) -> &'static str {
 }
 
 pub fn validate_local_password_secret(password: &str) -> Result<(), &'static str> {
-    let len = password.len();
+    let len = password.chars().count();
     if len < REMOTE_DESKTOP_LOCAL_PASSWORD_MIN_BYTES {
         return Err("password_too_short");
     }
     if len > REMOTE_DESKTOP_LOCAL_PASSWORD_MAX_BYTES {
         return Err("password_too_long");
     }
-    if password.chars().any(char::is_control) {
+    if !password.bytes().all(|b| b.is_ascii_alphanumeric()) {
         return Err("password_invalid_chars");
     }
     Ok(())
@@ -1749,12 +1756,20 @@ mod tests {
         }))
         .is_ok());
 
-        assert_eq!(validate_local_password_secret("11bytes_abc"), Err("password_too_short"));
-        assert!(validate_local_password_secret("12bytes_abcd").is_ok());
+        assert_eq!(validate_local_password_secret("11bytesabcd"), Err("password_too_short"));
+        assert!(validate_local_password_secret("12bytesabcde").is_ok());
         assert!(validate_local_password_secret(&"a".repeat(256)).is_ok());
         assert_eq!(
             validate_local_password_secret(&"a".repeat(257)),
             Err("password_too_long")
+        );
+        assert_eq!(
+            validate_local_password_secret("12bytes_abcd"),
+            Err("password_invalid_chars")
+        );
+        assert_eq!(
+            validate_local_password_secret("StrongPass!12"),
+            Err("password_invalid_chars")
         );
         assert_eq!(
             validate_local_password_secret("valid_pass_\n_ctrl"),

@@ -193,9 +193,14 @@ describe('the Phase 2B unbound setup wizard markup and strings', () => {
     for (const locale of UI_LOCALES) {
       for (const key of [
         'localPwTitle', 'localPwPolicyOnce', 'localPwPolicy1h', 'localPwPolicy1d', 'localPwPolicyPermanent',
-        'localPwGenerate', 'localPwCopyPair', 'consentTitle', 'consentAllow', 'consentDeny',
+        'localPwGenerate', 'localPwCopyPair', 'localPwRemoteLockedHint', 'allowRemoteLockedHint', 'localPwErrorRemoteLocked',
+        'consentTitle', 'consentAllow', 'consentDeny',
       ] as const) {
         expect(LOCAL_PANEL_STRINGS[locale][key].length, `${locale}.${key}`).toBeGreaterThan(1);
+      }
+      for (const lenKey of ['localPwInputLabel', 'localPwTooShort', 'localPwTooLong'] as const) {
+        expect(LOCAL_PANEL_STRINGS[locale][lenKey], `${locale}.${lenKey} uses chars/digits, not bytes`)
+          .not.toMatch(/\bbytes?\b|字节|位元組|байт|バイト|바이트/iu);
       }
     }
   });
@@ -333,13 +338,13 @@ describe('the Phase 2B unbound setup wizard markup and strings', () => {
     await new Promise((r) => setTimeout(r, 20));
 
     // Set password -> binds plaintext to generation 1 and enables Copy button.
-    byId.get('localPwInput')!.value = 'strong-password-123';
+    byId.get('localPwInput')!.value = 'StrongPassword123';
     await byId.get('localPwSetBtn')!.onclick();
     await new Promise((r) => setTimeout(r, 20));
     expect(byId.get('localPwCopyBtn')!.hidden).toBe(false);
     await byId.get('localPwCopyBtn')!.onclick();
     await new Promise((r) => setTimeout(r, 10));
-    expect(copiedTexts).toEqual(['ID: 123 456 7890 Password: strong-password-123']);
+    expect(copiedTexts).toEqual(['ID: 123 456 7890 Password: StrongPassword123']);
 
     // Second panel rotates password (generation 1 -> 2, still enabled=true).
     currentState = {
@@ -363,7 +368,7 @@ describe('the Phase 2B unbound setup wizard markup and strings', () => {
       }
       return origFetch(url, init);
     };
-    byId.get('localPwInput')!.value = 'another-strong-pass-456';
+    byId.get('localPwInput')!.value = 'AnotherStrongPass456';
     await byId.get('localPwSetBtn')!.onclick();
     await new Promise((r) => setTimeout(r, 20));
     expect(byId.get('localPwCopyBtn')!.hidden).toBe(false);
@@ -510,7 +515,7 @@ describe('the Phase 2B unbound setup wizard markup and strings', () => {
     await new Promise((r) => setTimeout(r, 20));
 
     // Start POST on Panel A for generation 1 (held pending).
-    byId.get('localPwInput')!.value = 'old-secret-gen-1';
+    byId.get('localPwInput')!.value = 'OldSecretGen12';
     const postFlow = byId.get('localPwSetBtn')!.onclick();
     await new Promise((r) => setTimeout(r, 10));
 
@@ -781,5 +786,210 @@ describe('the Phase 2B unbound setup wizard markup and strings', () => {
     expect(byId.get('claimBanner')!.hidden).toBe(true);
     expect(byId.get('claimCard')!.hidden).toBe(true);
     expect(byId.get('toast')!.textContent).toBe(LOCAL_PANEL_STRINGS.en.claimQrSuccess);
+  });
+
+  it('generates alphanumeric-only passwords, rejects symbols, reveals stored password, and locks controls during control connections', async () => {
+    const makeEl = (tag: string) => {
+      const attrs = new Map<string, string>();
+      const node: Record<string, any> = {
+        tagName: tag.toUpperCase(),
+        className: '',
+        hidden: false,
+        disabled: false,
+        value: '',
+        type: '',
+        textContent: '',
+        title: '',
+        style: {},
+        setAttribute: (k: string, v: string) => attrs.set(k, v),
+        getAttribute: (k: string) => attrs.get(k) ?? null,
+        removeAttribute: (k: string) => attrs.delete(k),
+        addEventListener: () => {},
+        appendChild: () => {},
+        focus: () => {},
+        select: () => {},
+      };
+      return node;
+    };
+    const byId = new Map<string, Record<string, any>>();
+    for (const id of [
+      'nodeId', 'aboutId', 'langSelect', 'viewSetup', 'setupRelayInput', 'setupPrefillNote', 'setupAwaitBanner',
+      'setupStepText', 'setupError', 'setupManualForm', 'setupManualToggleBtn', 'setupBrowserBtn', 'setupBindSubmitBtn',
+      'statusPill', 'statusText', 'pausedBanner', 'offlineBanner', 'serverBanner', 'serverText', 'allowSwitch',
+      'swOn', 'swOff', 'allowHelp', 'navBadge', 'count', 'stopAll', 'deviceName', 'aboutVersion', 'aboutDevice',
+      'permsCard', 'topGrid', 'permRows', 'localPwCard', 'localPwPill', 'localPwStatusText', 'localPwPolicy',
+      'localPwInput', 'localPwLockedHint', 'localPwErr', 'localPwToggleBtn', 'localPwSetBtn', 'localPwGenBtn',
+      'localPwClearBtn', 'localPwCopyBtn', 'daemonCard', 'list', 'trafficTotal', 'trafficHomeTotal', 'trafficError',
+      'trafficHistory', 'consentModal', 'consentDialog', 'consentRequester', 'consentModeBadge', 'consentTimer',
+      'consentAllowBtn', 'consentDenyBtn', 'modal', 'dialog', 'daemonBindModal', 'daemonBindForm', 'daemonLogsModal',
+      'daemonLogsDialog', 'copy', 'resume', 'cancel', 'confirmAction', 'daemonStart', 'daemonStop', 'daemonRestart',
+      'daemonAutostartSwitch', 'daemonBindBtn', 'daemonBindCancel', 'daemonBindSubmit', 'daemonLogsBtn',
+      'daemonLogsRefresh', 'daemonLogsClose', 'daemonOpenWeb', 'share', 'manage', 'toast',
+    ]) {
+      const el = makeEl('div');
+      if (id === 'localPwPolicy') el.value = 'permanent';
+      if (id === 'consentModal' || id === 'modal' || id === 'daemonBindModal' || id === 'daemonLogsModal') el.hidden = true;
+      byId.set(id, el);
+    }
+
+    let currentState: Record<string, any> = {
+      publicNodeId: '1234567890',
+      paused: false,
+      connections: [],
+      localPassword: { enabled: true, policy: 'permanent', generation: 7, hasStoredPassword: true, remoteControlLocked: false },
+      pendingConsents: [],
+    };
+    const postedActions: Array<Record<string, any>> = [];
+    const copiedTexts: string[] = [];
+    const intervals: Array<() => Promise<void> | void> = [];
+
+    const sandbox: Record<string, any> = {
+      B: {
+        publicNodeId: '1234567890',
+        manageUrl: 'https://example.test/?m=1',
+        shareUrl: 'https://example.test/?s=1',
+        csrf: 'c',
+        csrfHeader: 'x-aidesk-csrf',
+        statePath: '/api/state',
+        daemonLogsPath: '/api/daemon/logs',
+        actionPath: '/api/action',
+        externalPath: '/open-external',
+        settingsPath: '/open-settings',
+        langKey: 'aidesk-local-lang',
+        actions: { PAUSE: 'pause', RESUME: 'resume', STOP_ALL: 'stop_all', DISCONNECT: 'disconnect' },
+        daemonActions: { START: 's', STOP: 'st', RESTART: 'r', BIND: 'b', ENABLE_AUTOSTART: 'e', DISABLE_AUTOSTART: 'd' },
+        daemonAutostart: { ENABLED: 'enabled', DISABLED: 'disabled', UNAVAILABLE: 'unavailable' },
+        daemonConn: { CONNECTED: 'connected', CONNECTING: 'connecting', DISCONNECTED: 'disconnected', UNKNOWN: 'unknown' },
+        daemonReason: { NO_ACTIVE_USER: 'no_active_user' },
+        daemonSource: { BUNDLE: 'bundle', CLI: 'cli', NONE: 'none' },
+        modes: { VIEW: 'view', CONTROL: 'control' },
+      },
+      document: {
+        documentElement: { lang: 'en' },
+        body: {},
+        activeElement: null,
+        getElementById: (id: string) => byId.get(id) ?? null,
+        querySelectorAll: () => [],
+        createElement: makeEl,
+        createElementNS: (_ns: string, tag: string) => makeEl(tag),
+        addEventListener: () => {},
+        execCommand: () => false,
+      },
+      window: {
+        location: { reload: () => {} },
+        crypto: {
+          getRandomValues: (arr: Uint32Array) => {
+            for (let i = 0; i < arr.length; i += 1) arr[i] = Math.floor(Math.random() * 0x1_0000_0000);
+            return arr;
+          },
+        },
+      },
+      navigator: {
+        language: 'en-US',
+        clipboard: { writeText: async (text: string) => { copiedTexts.push(text); } },
+      },
+      localStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+      fetch: async (url: string, init?: { method?: string; body?: string }) => {
+        if (url === '/api/state') {
+          return { ok: true, status: 200, json: async () => currentState };
+        }
+        if (url === '/api/action' && init?.method === 'POST') {
+          const body = JSON.parse(String(init.body || '{}'));
+          postedActions.push(body);
+          if (body.action === 'local_password_reveal') {
+            return { ok: true, status: 200, json: async () => ({ ok: true, password: 'DefaultAutoPw99', generation: 7 }) };
+          }
+          return { ok: true, status: 200, json: async () => ({ ok: true }) };
+        }
+        return { ok: true, status: 200, json: async () => ({}) };
+      },
+      setInterval: (fn: () => void) => { intervals.push(fn); return intervals.length; },
+      setTimeout: (fn: () => void) => { return 0; },
+      clearTimeout: () => {},
+      URL,
+      Uint32Array,
+      Promise,
+      Error,
+      RegExp,
+      Object,
+    };
+
+    const fullScript = `${uiLocaleEmbedSource()}\n${localPanelStringsEmbedSource()}\n${LOCAL_PANEL_PAGE_SCRIPT}`;
+    runInNewContext(fullScript, sandbox, { timeout: 2_000 });
+    await new Promise((r) => setTimeout(r, 20));
+
+    // Stored default password makes Copy visible immediately without putting plaintext into /api/state
+    expect(byId.get('localPwCopyBtn')!.hidden).toBe(false);
+    expect(byId.get('localPwCopyBtn')!.disabled).toBe(false);
+    expect(byId.get('localPwInput')!.value).toBe('');
+
+    // Clicking Show fetches local_password_reveal and reveals plaintext
+    await byId.get('localPwToggleBtn')!.onclick();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(postedActions.some((a) => a.action === 'local_password_reveal')).toBe(true);
+    expect(byId.get('localPwInput')!.value).toBe('DefaultAutoPw99');
+    expect(byId.get('localPwInput')!.type).toBe('text');
+
+    // Clicking Hide clears server-revealed plaintext from the input
+    byId.get('localPwToggleBtn')!.onclick();
+    expect(byId.get('localPwInput')!.value).toBe('');
+    expect(byId.get('localPwInput')!.type).toBe('password');
+
+    // Generate random produces 14 alphanumeric chars with upper + lower + digit + >=8 distinct
+    for (let i = 0; i < 10; i += 1) {
+      byId.get('localPwGenBtn')!.onclick();
+      const generated = byId.get('localPwInput')!.value;
+      expect(generated).toMatch(/^[A-Za-z0-9]{14}$/);
+      expect(generated).toMatch(/[A-Z]/);
+      expect(generated).toMatch(/[a-z]/);
+      expect(generated).toMatch(/[0-9]/);
+      expect(new Set([...generated]).size).toBeGreaterThanOrEqual(8);
+    }
+
+    // Non-alphanumeric characters are rejected client-side without POST
+    const postCountBefore = postedActions.length;
+    for (const invalidPw of ['Has_Underscore12', 'Has!SpecialChar1', 'Has Space Inside1']) {
+      byId.get('localPwInput')!.value = invalidPw;
+      byId.get('localPwSetBtn')!.onclick();
+      expect(byId.get('localPwErr')!.hidden).toBe(false);
+      expect(byId.get('localPwErr')!.textContent).toBe(LOCAL_PANEL_STRINGS.en.localPwInvalidChars);
+    }
+    expect(postedActions.length).toBe(postCountBefore);
+
+    // View-only connection MUST NOT lock password controls or allowSwitch
+    currentState = {
+      ...currentState,
+      connections: [{ id: 'rd-view', label: 'Viewer', connectedAt: 1, mode: 'view' }],
+      localPassword: { enabled: true, policy: 'permanent', generation: 7, hasStoredPassword: true, remoteControlLocked: false },
+    };
+    await intervals[1]();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(byId.get('allowSwitch')!.disabled).toBe(false);
+    expect(byId.get('localPwSetBtn')!.disabled).toBe(false);
+    expect(byId.get('localPwLockedHint')!.hidden).toBe(true);
+
+    // Active control connection MUST lock allowSwitch + all password controls and hide/clear reveal
+    currentState = {
+      ...currentState,
+      connections: [{ id: 'rd-ctrl', label: 'Controller', connectedAt: 1, mode: 'control' }],
+      localPassword: { enabled: true, policy: 'permanent', generation: 7, hasStoredPassword: true, remoteControlLocked: true },
+    };
+    await intervals[1]();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(byId.get('allowSwitch')!.disabled).toBe(true);
+    expect(byId.get('allowHelp')!.textContent).toBe(LOCAL_PANEL_STRINGS.en.allowRemoteLockedHint);
+    expect(byId.get('localPwLockedHint')!.hidden).toBe(false);
+    expect(byId.get('localPwPolicy')!.disabled).toBe(true);
+    expect(byId.get('localPwInput')!.disabled).toBe(true);
+    expect(byId.get('localPwToggleBtn')!.disabled).toBe(true);
+    expect(byId.get('localPwGenBtn')!.disabled).toBe(true);
+    expect(byId.get('localPwSetBtn')!.disabled).toBe(true);
+    expect(byId.get('localPwClearBtn')!.disabled).toBe(true);
+    expect(byId.get('localPwCopyBtn')!.disabled).toBe(true);
+    // Clicking locked allowSwitch or Copy sends nothing
+    const actionsWhileLocked = postedActions.length;
+    byId.get('allowSwitch')!.onclick();
+    await byId.get('localPwCopyBtn')!.onclick();
+    expect(postedActions.length).toBe(actionsWhileLocked);
   });
 });

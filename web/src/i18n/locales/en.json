@@ -5529,7 +5529,7 @@
     "access_never_expires": "Valid until revoked",
     "access_password_invalidation": "Changing or disabling this password immediately invalidates password-based sessions.",
     "access_password_begin": "Start protected password change",
-    "access_password_strength": "Use at least 12 bytes and a password unique to this desktop.",
+    "access_password_strength": "Use at least 12 characters (letters and digits only) unique to this desktop.",
     "guest": {
       "back_to_imcodes": "Back to IM.codes",
       "title": "Join remote desktop",

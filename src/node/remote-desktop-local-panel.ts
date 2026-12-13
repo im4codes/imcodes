@@ -12,6 +12,9 @@ import {
 } from '../../shared/desktop-setup-auth.js';
 import { LOCAL_PANEL_EXTERNAL_PATH, LOCAL_PANEL_OPEN_ANSWER_BUDGET_MS } from '../../shared/local-panel-window.js';
 import {
+  REMOTE_DESKTOP_ACCESS_MODE,
+} from '../../shared/remote-desktop.js';
+import {
   REMOTE_DESKTOP_LOCAL_ACTION,
   REMOTE_DESKTOP_LOCAL_DAEMON_ACTION,
   REMOTE_DESKTOP_LOCAL_DAEMON_REASON,
@@ -656,7 +659,19 @@ export async function startRemoteDesktopLocalPanel(
       let found = true;
       try {
         if (action === REMOTE_DESKTOP_LOCAL_ACTION.PAUSE) {
-          await mutate(() => currentRuntime.setPaused(true));
+          let locked = false;
+          await mutate(async () => {
+            const st = currentRuntime.status();
+            const conns = st?.connections;
+            if (Array.isArray(conns) && conns.some((c) => c?.mode === REMOTE_DESKTOP_ACCESS_MODE.CONTROL)) {
+              locked = true;
+              return;
+            }
+            await currentRuntime.setPaused(true);
+          });
+          if (locked) {
+            return reply(response, 409, JSON.stringify({ ok: false, error: 'remote_control_locked' }), 'application/json; charset=utf-8');
+          }
         } else if (action === REMOTE_DESKTOP_LOCAL_ACTION.RESUME) {
           await mutate(() => currentRuntime.setPaused(false));
         } else if (action === REMOTE_DESKTOP_LOCAL_ACTION.STOP_ALL) {
@@ -877,6 +892,13 @@ export async function startRemoteDesktopLocalPanel(
               'application/json; charset=utf-8',
             );
           }
+        } else if (action === 'local_password_set' || action === 'local_password_clear' || action === 'local_password_reveal') {
+          const st = currentRuntime.status();
+          const conns = st?.connections;
+          if (Array.isArray(conns) && conns.some((c) => c?.mode === REMOTE_DESKTOP_ACCESS_MODE.CONTROL)) {
+            return reply(response, 409, JSON.stringify({ ok: false, error: 'remote_control_locked' }), 'application/json; charset=utf-8');
+          }
+          return reply(response, 400, 'invalid_action');
         } else return reply(response, 400, 'invalid_action');
       } catch {
         return reply(response, 500, 'action_failed');

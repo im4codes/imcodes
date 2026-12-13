@@ -71,7 +71,7 @@ describe('remote desktop local panel', () => {
   it('uses a loopback session + CSRF gate and controls real connection handles independently', async () => {
     let paused = false;
     const setPaused = vi.fn(async (next: boolean) => { paused = next; });
-    const stopAll = vi.fn(async () => {});
+    const stopAll = vi.fn(async () => { connections.length = 0; });
     const disconnect = vi.fn(async (id: string) => id === 'opaque-one');
     const connections = [
       { id: 'opaque-one', label: '#1', connectedAt: 1_700_000_000_000, mode: REMOTE_DESKTOP_ACCESS_MODE.VIEW },
@@ -126,10 +126,13 @@ describe('remote desktop local panel', () => {
     });
     expect((await post({ action: 'disconnect', id: 'opaque-one' })).status).toBe(200);
     expect(disconnect).toHaveBeenCalledWith('opaque-one');
-    expect((await post({ action: 'pause' })).status).toBe(200);
-    expect(setPaused).toHaveBeenCalledWith(true);
+    // While opaque-two (control) is active, pause is locked (409 remote_control_locked)
+    expect((await post({ action: 'pause' })).status).toBe(409);
+    expect(setPaused).not.toHaveBeenCalled();
     expect((await post({ action: 'stop_all' })).status).toBe(200);
     expect(stopAll).toHaveBeenCalledTimes(1);
+    expect((await post({ action: 'pause' })).status).toBe(200);
+    expect(setPaused).toHaveBeenCalledWith(true);
     expect((await post({ action: 'resume' })).status).toBe(200);
     expect(setPaused).toHaveBeenCalledWith(false);
   });
@@ -1032,7 +1035,7 @@ describe('local panel Coding Daemon endpoints and UI', () => {
     });
 
     let paused = false;
-    let conns = [{ id: 'c1', label: 'Viewer', mode: REMOTE_DESKTOP_ACCESS_MODE.CONTROL, connectedAt: 1_700_000_000_000 - 1_000 }];
+    let conns = [{ id: 'c1', label: 'Viewer', mode: REMOTE_DESKTOP_ACCESS_MODE.VIEW, connectedAt: 1_700_000_000_000 - 1_000 }];
     const actions: string[] = [];
     let releaseBind: (() => void) | undefined;
     let releaseRemote: (() => void) | undefined;
@@ -2188,6 +2191,63 @@ describe('Desktop Phase 2B pending_setup mode & switchToRuntime', () => {
       body: JSON.stringify({ action: REMOTE_DESKTOP_LOCAL_QR_CLAIM_ACTION.QR_CLAIM_CANCEL }),
     });
     expect(claimCancel.status).toBe(200);
+  });
+
+  it('rejects pause and local password mutations with 409 remote_control_locked while a control session is active, while allowing view-only pause', async () => {
+    let paused = false;
+    let connections: Array<{ id: string; label: string; connectedAt: number; mode: 'view' | 'control' }> = [
+      { id: 'c-ctrl', label: 'Controller', connectedAt: 1, mode: REMOTE_DESKTOP_ACCESS_MODE.CONTROL },
+    ];
+    const panel = await startRemoteDesktopLocalPanel({
+      publicNodeId: '1234567890',
+      serverUrl: 'https://example.test/',
+      status: () => ({ paused, connections }),
+      setPaused: async (next) => { paused = next; },
+      stopAll: async () => { connections = []; },
+      disconnect: async (id) => {
+        const prev = connections.length;
+        connections = connections.filter((c) => c.id !== id);
+        return connections.length !== prev;
+      },
+      bindAddress: '127.0.0.1',
+      port: 0,
+    });
+    try {
+      const origin = new URL(panel.url).origin;
+      const page = await fetch(panel.url);
+      const cookie = page.headers.get('set-cookie')!.split(';')[0]!;
+      const html = await page.text();
+      const csrf = /"csrf":"([^"]+)"/.exec(html)![1]!;
+      const headers = { cookie, origin, 'content-type': 'application/json', [REMOTE_DESKTOP_LOCAL_MANAGEMENT.CSRF_HEADER]: csrf };
+
+      for (const body of [
+        { action: REMOTE_DESKTOP_LOCAL_ACTION.PAUSE },
+        { action: 'local_password_set', password: 'ValidSecret1234', policy: 'once' },
+        { action: 'local_password_clear' },
+        { action: 'local_password_reveal' },
+      ]) {
+        const res = await fetch(new URL(REMOTE_DESKTOP_LOCAL_MANAGEMENT.ACTION_PATH, origin), {
+          method: 'POST',
+          headers,
+          body: JSON.stringify(body),
+        });
+        expect(res.status).toBe(409);
+        expect(await res.json()).toEqual({ ok: false, error: 'remote_control_locked' });
+      }
+      expect(paused).toBe(false);
+
+      // Switch to view-only -> pause succeeds (200)
+      connections = [{ id: 'c-view', label: 'Viewer', connectedAt: 1, mode: REMOTE_DESKTOP_ACCESS_MODE.VIEW }];
+      const pauseRes = await fetch(new URL(REMOTE_DESKTOP_LOCAL_MANAGEMENT.ACTION_PATH, origin), {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ action: REMOTE_DESKTOP_LOCAL_ACTION.PAUSE }),
+      });
+      expect(pauseRes.status).toBe(200);
+      expect(paused).toBe(true);
+    } finally {
+      await panel.close();
+    }
   });
 });
 
