@@ -8,6 +8,7 @@ mod install_report;
 mod instance_lock;
 mod local_panel;
 mod local_panel_window;
+mod macos_aidesk_refresh;
 mod macos_fs_delegate;
 mod macos_privacy;
 mod port_forward;
@@ -2327,6 +2328,11 @@ async fn async_main(args: Vec<String>) {
         current_exe.clone(),
         shutdown_rx.clone(),
     );
+    let macos_refresh_task = macos_aidesk_refresh::spawn_macos_aidesk_app_refresh_task(
+        cfg.clone(),
+        Arc::clone(&dyn_bridge),
+        shutdown_rx.clone(),
+    );
     let panel_open_state_dir = if open_local_panel_fallback {
         Some(cfg.state_dir.clone())
     } else {
@@ -2418,7 +2424,12 @@ async fn async_main(args: Vec<String>) {
                         let _ = task.await;
                     }
                 };
-                let (_rd_res, (), ()) = tokio::join!(rd, panel, sidecar);
+                let macos_refresh = async {
+                    if let Some(task) = macos_refresh_task {
+                        let _ = task.await;
+                    }
+                };
+                let (_rd_res, (), (), ()) = tokio::join!(rd, panel, sidecar, macos_refresh);
             })
             .await;
             if let Some(ref lock) = instance_lock {
@@ -2437,6 +2448,9 @@ async fn async_main(args: Vec<String>) {
             .await;
             let _ = tokio::time::timeout(tokio::time::Duration::from_secs(2), panel_task).await;
             if let Some(task) = sidecar_task {
+                let _ = tokio::time::timeout(tokio::time::Duration::from_secs(2), task).await;
+            }
+            if let Some(task) = macos_refresh_task {
                 let _ = tokio::time::timeout(tokio::time::Duration::from_secs(2), task).await;
             }
             if let Some(ref lock) = instance_lock {

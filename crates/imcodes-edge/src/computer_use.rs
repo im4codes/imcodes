@@ -6005,7 +6005,7 @@ fn validate_extracted_app_tree(path: &Path) -> Result<(), String> {
 }
 
 #[cfg(target_os = "macos")]
-async fn install_macos_aidesk_app_from_archive(
+pub(crate) async fn install_macos_aidesk_app_from_archive(
     archive_path: &Path,
     archive_sha256: &str,
     install_root: &Path,
