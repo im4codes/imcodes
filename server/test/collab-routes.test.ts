@@ -417,10 +417,11 @@ describe('cross-server collaboration routes and guards', () => {
   it('defines idempotent 148_cross_server_collab.sql schema and indexes', () => {
     const sqlPath = resolve(__dirname, '../src/db/migrations/148_cross_server_collab.sql');
     const sql = readFileSync(sqlPath, 'utf8');
+    expect(sql).toContain('-- imcodes:no-transaction');
     expect(sql).toContain('CREATE TABLE IF NOT EXISTS cross_server_collab_messages');
-    expect(sql).toContain('CREATE UNIQUE INDEX IF NOT EXISTS idx_collab_messages_idempotency');
+    expect(sql).toContain('CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS idx_collab_messages_idempotency');
     expect(sql).toContain('WHERE idempotency_key IS NOT NULL');
-    expect(sql).toContain('idx_collab_messages_to_pending');
+    expect(sql).toContain('CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_collab_messages_to_pending');
   });
 
   it('lists same-project targets and tasks across different checkout paths while excluding sub-sessions, offline filter, controlled, revoked, and other users', async () => {

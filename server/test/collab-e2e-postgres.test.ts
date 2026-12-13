@@ -10,6 +10,7 @@ import { WebSocketServer } from 'ws';
 import { buildApp } from '../src/index.js';
 import { createDatabase, type Database } from '../src/db/client.js';
 import { runMigrations } from '../src/db/migrate.js';
+import { splitSqlStatements } from '../src/db/sql-lexer.js';
 import { createServer as createDbServer, createUser, upsertDbSession } from '../src/db/queries.js';
 import type { Env } from '../src/env.js';
 import { randomHex, sha256Hex } from '../src/security/crypto.js';
@@ -209,7 +210,9 @@ describeRealPg('cross-server collab real PostgreSQL + cross-pod LISTEN/NOTIFY + 
     await db.exec('DROP INDEX IF EXISTS idx_collab_messages_to_pending; ALTER TABLE cross_server_collab_messages DROP COLUMN IF EXISTS reply_to_session;');
 
     const sql148 = readFileSync(resolve(__dirname, '../src/db/migrations/148_cross_server_collab.sql'), 'utf8');
-    await db.exec(sql148);
+    for (const stmt of splitSqlStatements(sql148)) {
+      await db.exec(stmt.raw);
+    }
 
     const restoredRow = await db.queryOne<{ id: string; reply_to_session: string | null }>(
       'SELECT id, reply_to_session FROM cross_server_collab_messages WHERE id = $1',
