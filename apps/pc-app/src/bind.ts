@@ -638,6 +638,7 @@ export class BindCoordinator {
   private readonly clearEpochs = new Map<string, number>();
   private readonly activeFailurePromptCancels = new Map<string, Set<() => void>>();
   private readonly attachedSessions = new WeakSet<object>();
+  private disposed = false;
   private readonly fetchImpl: typeof globalThis.fetch;
   private readonly checkExists: (filePath: string) => boolean;
   private readonly readFile: (filePath: string, encoding: 'utf8') => string;
@@ -779,12 +780,24 @@ export class BindCoordinator {
   }
 
   dispose(): void {
+    this.disposed = true;
+    this.pendingAuthRecheck.clear();
     for (const cancels of this.activeFailurePromptCancels.values()) {
       for (const cancel of cancels) {
         cancel();
       }
     }
     this.activeFailurePromptCancels.clear();
+  }
+
+  private isSessionStillActive(origin: string, epochAtStart: number): boolean {
+    if (this.disposed) return false;
+    if ((this.clearEpochs.get(origin) ?? 0) !== epochAtStart) return false;
+    const currentTrusted = this.deps.getCurrentTrustedOrigin();
+    if (!currentTrusted) return false;
+    const normalizedCurrent = tryNormalizeServerOrigin(currentTrusted) ?? currentTrusted;
+    const normalizedOrigin = tryNormalizeServerOrigin(origin) ?? origin;
+    return normalizedCurrent === normalizedOrigin;
   }
 
   hasAskedThisLogin(origin: string): boolean {
@@ -803,6 +816,7 @@ export class BindCoordinator {
     this.attachedSessions.add(cookies);
 
     cookies.on('changed', (_event, cookie, cause, removed) => {
+      if (this.disposed) return;
       const origin = this.deps.getCurrentTrustedOrigin();
       if (!origin) return;
       const isSession = sameOriginNamedCookie(cookie, origin, COOKIE_SESSION);
@@ -832,6 +846,9 @@ export class BindCoordinator {
     origin: string,
     cookiesOverride?: CookiesChangeEventLike,
   ): Promise<BindAttemptOutcome> {
+    if (this.disposed) {
+      return { status: 'failed' };
+    }
     return this.runBindFlow(origin, {
       cookies: cookiesOverride ?? this.cookiesRef,
       manual: false,
@@ -841,6 +858,9 @@ export class BindCoordinator {
   async triggerManualBind(
     cookiesOverride?: CookiesChangeEventLike,
   ): Promise<BindAttemptOutcome> {
+    if (this.disposed) {
+      return { status: 'untrusted' };
+    }
     const origin = this.deps.getCurrentTrustedOrigin();
     if (!origin) {
       await this.deps.showMessageBox({
@@ -863,6 +883,9 @@ export class BindCoordinator {
     opts: { cookies: CookiesChangeEventLike | null; manual: boolean },
   ): Promise<BindAttemptOutcome> {
     // §4.2 Single-flight invariant: check and mark BEFORE any await (especially cookies.get).
+    if (this.disposed) {
+      return { status: 'failed' };
+    }
     if (this.inFlight.has(origin)) {
       return { status: 'in_flight' };
     }
@@ -871,96 +894,130 @@ export class BindCoordinator {
     try {
       let retrying = false;
       let confirmedReplace = false;
+      let reusableKey: { origin: string; epoch: number; id: string; apiKey: string } | null = null;
       while (true) {
         const epochAtAttempt = this.clearEpochs.get(origin) ?? 0;
-        if (!opts.cookies) {
-          if (opts.manual || retrying) {
-            await this.deps.showMessageBox({
-              type: 'warning',
-              title: tPcApp(this.locale, 'bind.manual.noCookies.title'),
-              message: tPcApp(this.locale, 'bind.manual.noCookies.message'),
-              buttons: [tPcApp(this.locale, 'common.ok')],
-              defaultId: 0,
-            });
-          }
-          outcome = { status: 'no_cookie' };
+        if (!this.isSessionStillActive(origin, epochAtAttempt)) {
+          outcome = { status: 'failed' };
           return outcome;
         }
-
-        const found = await opts.cookies.get({ url: origin, name: COOKIE_SESSION });
-        const authoritative = found.find((c) => c.name === COOKIE_SESSION && Boolean(c.value));
-        if (!authoritative || !authoritative.value) {
-          if (opts.manual || retrying) {
-            await this.deps.showMessageBox({
-              type: 'info',
-              title: tPcApp(this.locale, 'bind.manual.signIn.title'),
-              message: tPcApp(this.locale, 'bind.manual.signIn.message', { origin }),
-              buttons: [tPcApp(this.locale, 'common.ok')],
-              defaultId: 0,
-            });
-          }
-          outcome = { status: 'no_cookie' };
-          return outcome;
-        }
-
-        const foundCsrf = await opts.cookies.get({ url: origin, name: COOKIE_CSRF });
-        const authoritativeCsrf = foundCsrf.find((c) => c.name === COOKIE_CSRF && Boolean(c.value));
-        if (!authoritativeCsrf || !authoritativeCsrf.value) {
-          // Login sets rcc_session and rcc_csrf together, so Electron can emit rcc_session's
-          // change event slightly before rcc_csrf lands (or an older session may lack it).
-          // Avoid firing CSRF-rejected requests or poisoning askedThisLogin before rcc_csrf arrives.
-          if (opts.manual || retrying) {
-            await this.deps.showMessageBox({
-              type: 'info',
-              title: tPcApp(this.locale, 'bind.manual.signIn.title'),
-              message: tPcApp(this.locale, 'bind.manual.signIn.message', { origin }),
-              buttons: [tPcApp(this.locale, 'common.ok')],
-              defaultId: 0,
-            });
-          }
-          outcome = { status: 'no_csrf_cookie' };
-          return outcome;
-        }
-
-        const existing = readServerJsonOrNull(this.imcodesHome, {
-          existsSync: this.checkExists,
-          readFileSync: this.readFile,
-        });
-
-        const targetOrigin = tryNormalizeServerOrigin(origin) ?? origin;
-        if (existing && !confirmedReplace) {
-          const existingOrigin = tryNormalizeServerOrigin(existing.workerUrl);
-          if (!opts.manual && !retrying && existingOrigin !== null && existingOrigin === targetOrigin) {
-            outcome = { status: 'kept_existing' };
-            return outcome;
-          }
-          const existingKey = existingOrigin ?? existing.workerUrl;
-          if (
-            !opts.manual &&
-            !retrying &&
-            (this.askedThisLogin.has(origin) || this.hasPersistedKeptBinding(existingKey, targetOrigin))
-          ) {
-            outcome = { status: 'already_asked' };
-            return outcome;
-          }
-          const clearEpochAtPrompt = this.clearEpochs.get(origin) ?? 0;
-          const replace = await this.askReplaceBinding(existing, origin);
-          // Only record asked state if a logout (`removed: true`, non-overwrite) did not clear this login meanwhile.
-          if ((this.clearEpochs.get(origin) ?? 0) === clearEpochAtPrompt) {
-            this.askedThisLogin.add(origin);
-            if (!replace) {
-              this.recordPersistedKeptBinding(existingKey, targetOrigin);
-            }
-          }
-          if (!replace) {
-            outcome = { status: 'kept_existing' };
-            return outcome;
-          }
-          confirmedReplace = true;
-        }
-
         try {
-          await this.performBind(origin, authoritative.value, authoritativeCsrf.value);
+          if (!opts.cookies) {
+            if ((opts.manual || retrying) && this.isSessionStillActive(origin, epochAtAttempt)) {
+              await this.deps.showMessageBox({
+                type: 'warning',
+                title: tPcApp(this.locale, 'bind.manual.noCookies.title'),
+                message: tPcApp(this.locale, 'bind.manual.noCookies.message'),
+                buttons: [tPcApp(this.locale, 'common.ok')],
+                defaultId: 0,
+              });
+            }
+            outcome = { status: 'no_cookie' };
+            return outcome;
+          }
+
+          const found = await opts.cookies.get({ url: origin, name: COOKIE_SESSION });
+          const authoritative = found.find((c) => c.name === COOKIE_SESSION && Boolean(c.value));
+          if (!authoritative || !authoritative.value) {
+            if ((opts.manual || retrying) && this.isSessionStillActive(origin, epochAtAttempt)) {
+              await this.deps.showMessageBox({
+                type: 'info',
+                title: tPcApp(this.locale, 'bind.manual.signIn.title'),
+                message: tPcApp(this.locale, 'bind.manual.signIn.message', { origin }),
+                buttons: [tPcApp(this.locale, 'common.ok')],
+                defaultId: 0,
+              });
+            }
+            outcome = { status: 'no_cookie' };
+            return outcome;
+          }
+
+          const foundCsrf = await opts.cookies.get({ url: origin, name: COOKIE_CSRF });
+          const authoritativeCsrf = foundCsrf.find((c) => c.name === COOKIE_CSRF && Boolean(c.value));
+          if (!authoritativeCsrf || !authoritativeCsrf.value) {
+            // Login sets rcc_session and rcc_csrf together, so Electron can emit rcc_session's
+            // change event slightly before rcc_csrf lands (or an older session may lack it).
+            // Avoid firing CSRF-rejected requests or poisoning askedThisLogin before rcc_csrf arrives.
+            if ((opts.manual || retrying) && this.isSessionStillActive(origin, epochAtAttempt)) {
+              await this.deps.showMessageBox({
+                type: 'info',
+                title: tPcApp(this.locale, 'bind.manual.signIn.title'),
+                message: tPcApp(this.locale, 'bind.manual.signIn.message', { origin }),
+                buttons: [tPcApp(this.locale, 'common.ok')],
+                defaultId: 0,
+              });
+            }
+            outcome = { status: 'no_csrf_cookie' };
+            return outcome;
+          }
+
+          if (!this.isSessionStillActive(origin, epochAtAttempt)) {
+            outcome = { status: 'failed' };
+            return outcome;
+          }
+
+          const existing = readServerJsonOrNull(this.imcodesHome, {
+            existsSync: this.checkExists,
+            readFileSync: this.readFile,
+          });
+
+          const targetOrigin = tryNormalizeServerOrigin(origin) ?? origin;
+          if (existing && !confirmedReplace) {
+            const existingOrigin = tryNormalizeServerOrigin(existing.workerUrl);
+            if (!opts.manual && !retrying && existingOrigin !== null && existingOrigin === targetOrigin) {
+              outcome = { status: 'kept_existing' };
+              return outcome;
+            }
+            const existingKey = existingOrigin ?? existing.workerUrl;
+            if (
+              !opts.manual &&
+              !retrying &&
+              (this.askedThisLogin.has(origin) || this.hasPersistedKeptBinding(existingKey, targetOrigin))
+            ) {
+              outcome = { status: 'already_asked' };
+              return outcome;
+            }
+            const clearEpochAtPrompt = this.clearEpochs.get(origin) ?? 0;
+            const replace = await this.askReplaceBinding(existing, origin);
+            // Only record asked state if a logout (`removed: true`, non-overwrite) did not clear this login meanwhile.
+            if ((this.clearEpochs.get(origin) ?? 0) === clearEpochAtPrompt) {
+              this.askedThisLogin.add(origin);
+              if (!replace) {
+                this.recordPersistedKeptBinding(existingKey, targetOrigin);
+              }
+            }
+            if (!replace) {
+              outcome = { status: 'kept_existing' };
+              return outcome;
+            }
+            confirmedReplace = true;
+          }
+
+          if (!this.isSessionStillActive(origin, epochAtAttempt)) {
+            outcome = { status: 'failed' };
+            return outcome;
+          }
+
+          const reusableForAttempt =
+            reusableKey && reusableKey.origin === targetOrigin && reusableKey.epoch === epochAtAttempt
+              ? { id: reusableKey.id, apiKey: reusableKey.apiKey }
+              : null;
+          reusableKey = null;
+
+          const bindResult = await this.performBindInternal(
+            origin,
+            authoritative.value,
+            authoritativeCsrf.value,
+            reusableForAttempt,
+          );
+          if (bindResult.reusableKey) {
+            reusableKey = {
+              origin: targetOrigin,
+              epoch: epochAtAttempt,
+              ...bindResult.reusableKey,
+            };
+            throw bindResult.error;
+          }
           this.clearPersistedKeptBinding(targetOrigin);
           outcome = { status: 'bound' };
           return outcome;
@@ -969,13 +1026,12 @@ export class BindCoordinator {
             err instanceof BindError
               ? err
               : new BindError('cli_failed_uncertain', err instanceof Error ? err.message : String(err));
-          const action = await this.presentBindFailure(origin, bindErr);
-          const loggedOutDuringPrompt = (this.clearEpochs.get(origin) ?? 0) !== epochAtAttempt;
-          const currentTrusted = this.deps.getCurrentTrustedOrigin();
-          const originStillTrusted =
-            currentTrusted !== null &&
-            (tryNormalizeServerOrigin(currentTrusted) ?? currentTrusted) === targetOrigin;
-          if (action === 'retry' && !loggedOutDuringPrompt && originStillTrusted) {
+          if (!this.isSessionStillActive(origin, epochAtAttempt)) {
+            outcome = { status: 'failed', error: bindErr };
+            return outcome;
+          }
+          const action = await this.presentBindFailure(origin, bindErr, epochAtAttempt);
+          if (action === 'retry' && this.isSessionStillActive(origin, epochAtAttempt)) {
             retrying = true;
             continue;
           }
@@ -988,6 +1044,7 @@ export class BindCoordinator {
       const pendingCookies = this.pendingAuthRecheck.get(origin);
       this.pendingAuthRecheck.delete(origin);
       if (
+        !this.disposed &&
         pendingCookies &&
         (outcome.status === 'no_cookie' || outcome.status === 'no_csrf_cookie')
       ) {
@@ -1028,6 +1085,16 @@ export class BindCoordinator {
    * bound replace confirmation, and manual menu trigger) converge here.
    */
   async performBind(origin: string, sessionValue: string, csrfValue: string): Promise<void> {
+    const res = await this.performBindInternal(origin, sessionValue, csrfValue, null);
+    if (res.error) throw res.error;
+  }
+
+  private async performBindInternal(
+    origin: string,
+    sessionValue: string,
+    csrfValue: string,
+    reusableKey: { id: string; apiKey: string } | null,
+  ): Promise<{ error?: BindError; reusableKey?: { id: string; apiKey: string } }> {
     if (!sessionValue || !csrfValue) {
       throw new BindError('mint_key_unknown', 'Missing authentication cookies');
     }
@@ -1040,7 +1107,8 @@ export class BindCoordinator {
       probeSystemTmux: this.deps.probeSystemTmux,
     });
 
-    const { id: keyId, apiKey } = await this.mintBindKey(origin, sessionValue, csrfValue, host);
+    const { id: keyId, apiKey } =
+      reusableKey ?? (await this.mintBindKey(origin, sessionValue, csrfValue, host));
     const manualCommand = `imcodes bind ${origin}/bind/<api-key> ${host}`;
     const imcodesPath = resolveImcodesBinPath({
       platform: this.deps.platform,
@@ -1074,7 +1142,7 @@ export class BindCoordinator {
         title: tPcApp(this.locale, 'bind.success.title'),
         body: tPcApp(this.locale, 'bind.success.body', { serverName }),
       });
-      return;
+      return {};
     }
 
     const errCode = (result.error as NodeJS.ErrnoException | undefined)?.code;
@@ -1102,6 +1170,13 @@ export class BindCoordinator {
       );
     }
 
+    const preLaunchNotStarted =
+      result.error != null &&
+      result.status === null &&
+      result.signal === null &&
+      !result.timedOut &&
+      !serverJsonPresent;
+
     const uncertainReason = result.timedOut
       ? 'imcodes bind timed out before completion'
       : result.signal
@@ -1110,11 +1185,16 @@ export class BindCoordinator {
           ? `imcodes bind failed to execute cleanly (${errorDetail || 'no exit status'})`
           : `imcodes bind exited with status ${String(result.status)} after server.json appeared`;
 
-    throw new BindError(
+    const bindError = new BindError(
       'cli_failed_uncertain',
       stderrText ? `${uncertainReason}: ${stderrText}` : uncertainReason,
       { keyId, manualCommand, stderr: stderrText },
     );
+
+    if (preLaunchNotStarted) {
+      return { error: bindError, reusableKey: { id: keyId, apiKey } };
+    }
+    throw bindError;
   }
 
   private async mintBindKey(
@@ -1211,7 +1291,14 @@ export class BindCoordinator {
     }
   }
 
-  private async presentBindFailure(origin: string, err: BindError): Promise<BindFailurePromptOutcome> {
+  private async presentBindFailure(
+    origin: string,
+    err: BindError,
+    epochAtAttempt: number,
+  ): Promise<BindFailurePromptOutcome> {
+    if (!this.isSessionStillActive(origin, epochAtAttempt)) {
+      return 'close';
+    }
     const manualCommand =
       err.manualCommand ?? `imcodes bind ${origin}/bind/<api-key> ${this.getHostname()}`;
     const manualHint = err.manualCommand
@@ -1279,6 +1366,10 @@ export class BindCoordinator {
       } catch {
         // Prompt window unavailable or failed to open; fall back to showMessageBox.
       }
+    }
+
+    if (!this.isSessionStillActive(origin, epochAtAttempt)) {
+      return 'close';
     }
 
     await this.deps.showMessageBox({

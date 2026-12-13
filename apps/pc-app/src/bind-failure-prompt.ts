@@ -256,6 +256,7 @@ export function openBindFailurePrompt(
 ): Promise<BindFailurePromptOutcome> {
   return new Promise((resolve, reject) => {
     let settled = false;
+    let nativeClosed = false;
     let unregisterCancel: (() => void) | undefined;
 
     const modal = createPromptWindow({
@@ -272,41 +273,75 @@ export function openBindFailurePrompt(
       },
     });
 
+    // Capture webContents up front so native 'closed' never reads destroyed modal properties.
+    const webContents = modal.webContents;
+
     type RemovableEmitter = {
       removeListener?: (event: string, listener: (...args: unknown[]) => void) => unknown;
     };
 
-    const cleanup = () => {
+    const cleanupListeners = () => {
       unregisterCancel?.();
       unregisterCancel = undefined;
-      (modal.webContents as unknown as RemovableEmitter).removeListener?.('will-navigate', onWillNavigate as (...args: unknown[]) => void);
-      (modal as unknown as RemovableEmitter).removeListener?.('closed', onClosed);
+      if (nativeClosed) return;
+      try {
+        if (!modal.isDestroyed()) {
+          (webContents as unknown as RemovableEmitter).removeListener?.(
+            'will-navigate',
+            onWillNavigate as (...args: unknown[]) => void,
+          );
+          (modal as unknown as RemovableEmitter).removeListener?.('closed', onClosed);
+        }
+      } catch {
+        // Ignore already-destroyed Electron objects.
+      }
+    };
+
+    const closeSafely = () => {
+      if (nativeClosed) return;
+      try {
+        if (!modal.isDestroyed()) {
+          modal.close();
+        }
+      } catch {
+        // Ignore close errors on already-destroyed window.
+      }
     };
 
     const finish = (outcome: BindFailurePromptOutcome) => {
       if (settled) return;
       settled = true;
-      cleanup();
+      cleanupListeners();
       resolve(outcome);
     };
 
     const fail = (err: unknown) => {
       if (settled) return;
       settled = true;
-      cleanup();
-      if (!modal.isDestroyed()) {
-        try {
-          modal.close();
-        } catch {
-          // Ignore close errors after load failure.
-        }
-      }
+      cleanupListeners();
+      closeSafely();
       reject(err instanceof Error ? err : new Error(String(err)));
+    };
+
+    const handleCopyAction = async (target: 'error' | 'command', text: string) => {
+      if (!opts.writeClipboardText) return;
+      try {
+        await opts.writeClipboardText(text);
+      } catch {
+        return;
+      }
+      if (settled || nativeClosed) return;
+      try {
+        if (modal.isDestroyed()) return;
+        await modal.loadURL(buildBindFailurePromptDataUrl({ ...opts, copiedTarget: target }));
+      } catch {
+        // Keep manual text selection and retry available if feedback reload fails.
+      }
     };
 
     const onWillNavigate = (event: { preventDefault(): void }, rawTarget: string) => {
       event.preventDefault();
-      if (settled) return;
+      if (settled || nativeClosed) return;
       let parsed: URL;
       try {
         parsed = new URL(rawTarget);
@@ -319,51 +354,40 @@ export function openBindFailurePrompt(
       if (parsed.pathname === '/copy-error') {
         const text = opts.errorText?.trim();
         if (!text) return;
-        void Promise.resolve(opts.writeClipboardText?.(text)).catch(() => {}).then(() => {
-          if (settled || modal.isDestroyed()) return;
-          void Promise.resolve(
-            modal.loadURL(buildBindFailurePromptDataUrl({ ...opts, copiedTarget: 'error' })),
-          ).catch(() => {});
-        });
+        void handleCopyAction('error', text);
         return;
       }
       if (parsed.pathname === '/copy-command') {
-        void Promise.resolve(opts.writeClipboardText?.(opts.manualCommand)).catch(() => {}).then(() => {
-          if (settled || modal.isDestroyed()) return;
-          void Promise.resolve(
-            modal.loadURL(buildBindFailurePromptDataUrl({ ...opts, copiedTarget: 'command' })),
-          ).catch(() => {});
-        });
+        void handleCopyAction('command', opts.manualCommand);
         return;
       }
       if (parsed.pathname === '/retry') {
         finish('retry');
-        if (!modal.isDestroyed()) modal.close();
+        closeSafely();
         return;
       }
       if (parsed.pathname === '/close') {
         finish('close');
-        if (!modal.isDestroyed()) modal.close();
+        closeSafely();
       }
     };
 
     const onClosed = () => {
-      finish('close');
+      nativeClosed = true;
+      if (settled) return;
+      settled = true;
+      unregisterCancel?.();
+      unregisterCancel = undefined;
+      resolve('close');
     };
 
-    modal.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
-    modal.webContents.on('will-navigate', onWillNavigate);
+    webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+    webContents.on('will-navigate', onWillNavigate);
     modal.on('closed', onClosed);
 
     unregisterCancel = opts.onRegisterCancel?.(() => {
       finish('close');
-      if (!modal.isDestroyed()) {
-        try {
-          modal.close();
-        } catch {
-          // Ignore close errors during logout cleanup.
-        }
-      }
+      closeSafely();
     });
 
     try {

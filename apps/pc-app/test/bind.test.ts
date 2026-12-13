@@ -2152,4 +2152,297 @@ describe('PC App V1 Phase B: bind flow, replace prompt, bundled tmux, and Launch
       rmSync(tempDir, { recursive: true, force: true });
     }
   });
+
+  it('closes cleanly on native BrowserWindow closed without touching destroyed webContents, guards Copied! on clipboard errors, reuses un-launched key on Retry, and prevents post-logout/dispose modals or unhandled cookie errors', async () => {
+    const tempDir = mkdtempSync(path.join(os.tmpdir(), 'imcodes-r2-counterexamples-'));
+    try {
+      const imcodesHome = path.join(tempDir, '.imcodes');
+      const resourcesPath = path.join(tempDir, 'resources');
+      mkdirSync(imcodesHome, { recursive: true });
+      mkdirSync(resourcesPath, { recursive: true });
+      writeFileSync(path.join(resourcesPath, 'imcodes.exe'), 'exe');
+
+      // 1) Native BrowserWindow 'closed' destroys webContents BEFORE listener runs: must NOT throw "Object has been destroyed"
+      {
+        const winEmitter = new EventEmitter();
+        const wcEmitter = Object.assign(new EventEmitter(), {
+          setWindowOpenHandler: vi.fn(),
+        });
+        let destroyed = false;
+        const promptWin: PromptWindowLike = {
+          isDestroyed: () => {
+            if (destroyed) throw new Error('Object has been destroyed');
+            return false;
+          },
+          close: () => {
+            if (destroyed) throw new Error('Object has been destroyed');
+            destroyed = true;
+            winEmitter.emit('closed');
+          },
+          on: (ev, fn) => winEmitter.on(ev, fn),
+          loadURL: () => {},
+          get webContents() {
+            if (destroyed) throw new Error('Object has been destroyed');
+            return wcEmitter;
+          },
+        };
+        let registeredCancel: (() => void) | undefined;
+        const p = openBindFailurePrompt(() => promptWin, {
+          locale: 'en',
+          severity: 'warning',
+          title: 'Uncertain',
+          message: 'Native close test',
+          errorText: 'spawn EACCES',
+          manualCommand: 'imcodes bind https://app.im.codes/bind/<api-key> box',
+          onRegisterCancel: (cancel) => {
+            registeredCancel = cancel;
+            return () => {
+              registeredCancel = undefined;
+            };
+          },
+        });
+        destroyed = true;
+        expect(() => winEmitter.emit('closed')).not.toThrow();
+        await expect(p).resolves.toBe('close');
+        expect(registeredCancel).toBeUndefined();
+      }
+
+      // 2) Clipboard rejection & sync throw must NOT show Copied!; successful write DOES show Copied!
+      {
+        const winEmitter = new EventEmitter();
+        const wcEmitter = Object.assign(new EventEmitter(), {
+          setWindowOpenHandler: vi.fn(),
+        });
+        const loaded: string[] = [];
+        let writeMode: 'reject' | 'throw' | 'ok' = 'reject';
+        const p = openBindFailurePrompt(
+          () => ({
+            isDestroyed: () => false,
+            close: () => winEmitter.emit('closed'),
+            on: (ev, fn) => winEmitter.on(ev, fn),
+            loadURL: (url) => {
+              loaded.push(decodeURIComponent(url));
+            },
+            webContents: wcEmitter,
+          }),
+          {
+            locale: 'en',
+            severity: 'error',
+            title: 'Failed',
+            message: 'Copy test',
+            errorText: 'err text',
+            manualCommand: 'imcodes bind https://app.im.codes/bind/<api-key> box',
+            writeClipboardText: () => {
+              if (writeMode === 'reject') return Promise.reject(new Error('clipboard locked'));
+              if (writeMode === 'throw') throw new Error('clipboard sync error');
+            },
+          },
+        );
+        wcEmitter.emit('will-navigate', { preventDefault: () => {} }, `${BIND_FAILURE_PROMPT_ORIGIN}/copy-error`);
+        await new Promise((r) => setTimeout(r, 15));
+        expect(loaded).toHaveLength(1);
+
+        writeMode = 'throw';
+        wcEmitter.emit('will-navigate', { preventDefault: () => {} }, `${BIND_FAILURE_PROMPT_ORIGIN}/copy-command`);
+        await new Promise((r) => setTimeout(r, 15));
+        expect(loaded).toHaveLength(1);
+
+        writeMode = 'ok';
+        wcEmitter.emit('will-navigate', { preventDefault: () => {} }, `${BIND_FAILURE_PROMPT_ORIGIN}/copy-command`);
+        await vi.waitFor(() => {
+          expect(loaded).toHaveLength(2);
+        });
+        expect(loaded[1]).toContain('Copied!');
+        wcEmitter.emit('will-navigate', { preventDefault: () => {} }, `${BIND_FAILURE_PROMPT_ORIGIN}/close`);
+        await expect(p).resolves.toBe('close');
+      }
+
+      // 3) Exhausted EACCES/EPERM pre-launch -> Retry reuses the single minted API key (1 mint, 0 revokes)
+      {
+        const cookies = createFakeCookies({
+          'https://app.im.codes': [
+            { name: COOKIE_SESSION, value: 'jwt-reuse' },
+            { name: COOKIE_CSRF, value: 'csrf-reuse' },
+          ],
+        });
+        const fetchCalls: Array<{ method: string; url: string }> = [];
+        const spawnArgs: string[][] = [];
+        let spawnAttempt = 0;
+        const coordReuse = new BindCoordinator({
+          platform: 'win32',
+          imcodesHome,
+          resourcesPath,
+          hostname: () => 'win-reuse',
+          getCurrentTrustedOrigin: () => 'https://app.im.codes',
+          onDidNavigateTrustedOrigin: () => () => {},
+          showMessageBox: async () => {
+            throw new Error('showMessageBox should not run');
+          },
+          showNotification: () => {},
+          createPromptWindow: () => {
+            const wEmitter = new EventEmitter();
+            const wWc = Object.assign(new EventEmitter(), { setWindowOpenHandler: vi.fn() });
+            let closed = false;
+            return {
+              isDestroyed: () => closed,
+              close: () => {
+                closed = true;
+                wEmitter.emit('closed');
+              },
+              on: (ev, fn) => wEmitter.on(ev, fn),
+              loadURL: () => {
+                queueMicrotask(() => {
+                  wWc.emit('will-navigate', { preventDefault: () => {} }, `${BIND_FAILURE_PROMPT_ORIGIN}/retry`);
+                });
+              },
+              webContents: wWc,
+            };
+          },
+          probeSystemTmux: () => true,
+          sleep: async () => {},
+          spawnImpl: ((_cmd: string, args: readonly string[]) => {
+            spawnAttempt += 1;
+            spawnArgs.push([...args]);
+            const child = Object.assign(new EventEmitter(), {
+              stdout: new EventEmitter(),
+              stderr: new EventEmitter(),
+              kill: vi.fn(),
+            });
+            queueMicrotask(() => {
+              if (spawnAttempt <= 4) {
+                child.emit('error', Object.assign(new Error('spawn EACCES'), { code: 'EACCES' }));
+              } else {
+                child.emit('close', 0, null);
+              }
+            });
+            return child as never;
+          }) as never,
+          fetch: (async (url: string | URL | Request, init?: RequestInit) => {
+            const method = init?.method ?? 'GET';
+            fetchCalls.push({ method, url: String(url) });
+            return new Response(JSON.stringify({ id: 'key_single_1', apiKey: 'deck_single_1' }), { status: 201 });
+          }) as typeof globalThis.fetch,
+        });
+
+        const reuseOutcome = await coordReuse.maybeBind('https://app.im.codes', cookies);
+        expect(reuseOutcome).toEqual({ status: 'bound' });
+        expect(fetchCalls).toEqual([{ method: 'POST', url: 'https://app.im.codes/api/auth/user/me/keys' }]);
+        expect(spawnArgs).toHaveLength(5);
+        expect(spawnArgs[0]?.[1]).toBe('https://app.im.codes/bind/deck_single_1');
+        expect(spawnArgs[4]?.[1]).toBe('https://app.im.codes/bind/deck_single_1');
+        expect(coordReuse.isInFlight('https://app.im.codes')).toBe(false);
+      }
+
+      // 4) Logout, origin switch, or dispose() while CLI is in-flight must prevent opening prompt OR fallback dialog
+      for (const reason of ['logout', 'origin_switch', 'dispose'] as const) {
+        const cookies = createFakeCookies({
+          'https://app.im.codes': [
+            { name: COOKIE_SESSION, value: 'jwt-race' },
+            { name: COOKIE_CSRF, value: 'csrf-race' },
+          ],
+        });
+        let resolveCli!: (res: CliRunResult) => void;
+        let cliStarted!: () => void;
+        const cliStartedPromise = new Promise<void>((r) => {
+          cliStarted = r;
+        });
+        let trustedOrigin: string | null = 'https://app.im.codes';
+        const promptSpy = vi.fn();
+        const boxSpy = vi.fn(async () => ({ response: 0 }));
+
+        const coordRace = new BindCoordinator({
+          platform: 'win32',
+          imcodesHome,
+          hostname: () => 'race-box',
+          getCurrentTrustedOrigin: () => trustedOrigin,
+          onDidNavigateTrustedOrigin: () => () => {},
+          showMessageBox: boxSpy,
+          showNotification: () => {},
+          createPromptWindow: (() => {
+            promptSpy();
+            throw new Error('promptSpy must not run');
+          }) as PromptWindowFactory,
+          probeSystemTmux: () => true,
+          fetch: (async () =>
+            new Response(JSON.stringify({ id: 'k_race', apiKey: 'deck_race' }), { status: 201 })) as typeof globalThis.fetch,
+          runCli: async () => {
+            cliStarted();
+            return await new Promise<CliRunResult>((resolve) => {
+              resolveCli = resolve;
+            });
+          },
+        });
+
+        const p = coordRace.maybeBind('https://app.im.codes', cookies);
+        await cliStartedPromise;
+
+        if (reason === 'logout') {
+          coordRace.clearAskedState('https://app.im.codes');
+        } else if (reason === 'origin_switch') {
+          trustedOrigin = 'https://other.im.codes';
+        } else {
+          coordRace.dispose();
+        }
+
+        resolveCli({
+          status: null,
+          signal: null,
+          timedOut: false,
+          stdout: '',
+          stderr: '',
+          error: Object.assign(new Error('spawn EACCES'), { code: 'EACCES' }),
+        });
+
+        const raceOutcome = await p;
+        expect(raceOutcome.status).toBe('failed');
+        expect(promptSpy).not.toHaveBeenCalled();
+        expect(boxSpy).not.toHaveBeenCalled();
+        expect(coordRace.isInFlight('https://app.im.codes')).toBe(false);
+      }
+
+      // 5) cookies.get rejection does NOT escape as unhandled rejection and cleans up single-flight state
+      {
+        const promptSpy = vi.fn();
+        const throwingCookies: CookiesChangeEventLike = {
+          on: () => {},
+          get: async () => {
+            throw new Error('cookie jar locked');
+          },
+        };
+        const coordCookieErr = new BindCoordinator({
+          platform: 'win32',
+          imcodesHome,
+          hostname: () => 'cookie-err-box',
+          getCurrentTrustedOrigin: () => 'https://app.im.codes',
+          onDidNavigateTrustedOrigin: () => () => {},
+          showMessageBox: async () => ({ response: 0 }),
+          showNotification: () => {},
+          createPromptWindow: (() => {
+            const wEmitter = new EventEmitter();
+            const wWc = Object.assign(new EventEmitter(), { setWindowOpenHandler: vi.fn() });
+            return {
+              isDestroyed: () => false,
+              close: () => wEmitter.emit('closed'),
+              on: (ev, fn) => wEmitter.on(ev, fn),
+              loadURL: (u) => {
+                promptSpy(decodeURIComponent(u));
+                queueMicrotask(() => {
+                  wWc.emit('will-navigate', { preventDefault: () => {} }, `${BIND_FAILURE_PROMPT_ORIGIN}/close`);
+                });
+              },
+              webContents: wWc,
+            };
+          }) as PromptWindowFactory,
+        });
+
+        const cookieOutcome = await coordCookieErr.maybeBind('https://app.im.codes', throwingCookies);
+        expect(cookieOutcome.status).toBe('failed');
+        expect(cookieOutcome.error?.message).toContain('cookie jar locked');
+        expect(promptSpy).toHaveBeenCalledTimes(1);
+        expect(coordCookieErr.isInFlight('https://app.im.codes')).toBe(false);
+      }
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
 });
