@@ -4677,7 +4677,15 @@ pub(crate) async fn accept_uds_worker_with_verifier(
     }
 
     #[cfg(unix)]
-    async fn probe_x11_display(socket_path: &Path) -> bool {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum X11DisplayProbeStatus {
+        Dead,
+        AliveAuthRequired,
+        AnonymousOk,
+    }
+
+    #[cfg(unix)]
+    pub async fn probe_x11_display_status(socket_path: &Path) -> X11DisplayProbeStatus {
         use tokio::io::AsyncReadExt;
         const X11_SETUP_REQUEST: [u8; 12] = [0x6c, 0, 11, 0, 0, 0, 0, 0, 0, 0, 0, 0];
         let fut = async {
@@ -4685,32 +4693,41 @@ pub(crate) async fn accept_uds_worker_with_verifier(
             stream.write_all(&X11_SETUP_REQUEST).await.ok()?;
             let mut buf = [0u8; 8];
             let n = stream.read(&mut buf).await.ok()?;
-            Some(n > 0 && buf[0] == 1)
+            if n == 0 {
+                return Some(X11DisplayProbeStatus::Dead);
+            }
+            match buf[0] {
+                1 => Some(X11DisplayProbeStatus::AnonymousOk),
+                0 | 2 => Some(X11DisplayProbeStatus::AliveAuthRequired),
+                _ => Some(X11DisplayProbeStatus::Dead),
+            }
         };
-        matches!(
-            tokio::time::timeout(Duration::from_millis(1500), fut).await,
-            Ok(Some(true))
-        )
+        tokio::time::timeout(Duration::from_millis(1500), fut)
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or(X11DisplayProbeStatus::Dead)
     }
 
     #[cfg(unix)]
-    pub async fn accessible_x11_display_numbers(socket_dir: &Path) -> Vec<u32> {
+    pub async fn probe_x11_display_statuses(
+        socket_dir: &Path,
+    ) -> std::collections::HashMap<u32, X11DisplayProbeStatus> {
         let numbers = list_x11_display_numbers(socket_dir);
         let mut futs = Vec::with_capacity(numbers.len());
         for n in numbers {
             let sock = socket_dir.join(format!("X{n}"));
-            futs.push(async move {
-                if probe_x11_display(&sock).await {
-                    Some(n)
-                } else {
-                    None
-                }
-            });
+            futs.push(async move { (n, probe_x11_display_status(&sock).await) });
         }
-        futures_util::future::join_all(futs)
+        futures_util::future::join_all(futs).await.into_iter().collect()
+    }
+
+    #[cfg(unix)]
+    pub async fn accessible_x11_display_numbers(socket_dir: &Path) -> Vec<u32> {
+        probe_x11_display_statuses(socket_dir)
             .await
             .into_iter()
-            .flatten()
+            .filter_map(|(n, status)| (status == X11DisplayProbeStatus::AnonymousOk).then_some(n))
             .collect()
     }
 

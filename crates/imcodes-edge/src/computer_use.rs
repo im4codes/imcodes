@@ -968,12 +968,48 @@ struct LinuxDesktopContext {
 }
 
 #[cfg(any(target_os = "linux", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)]
+enum LinuxX11ProbeStatus {
+    Dead,
+    AliveAuthRequired,
+    AnonymousOk,
+}
+
+#[cfg(any(target_os = "linux", test))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[allow(dead_code)]
 struct LinuxX11SocketInfo {
     display_num: u32,
     uid: u32,
-    accessible: bool,
+    status: LinuxX11ProbeStatus,
+}
+
+#[cfg(any(target_os = "linux", test))]
+#[allow(dead_code)]
+impl LinuxX11SocketInfo {
+    fn is_alive(&self) -> bool {
+        matches!(
+            self.status,
+            LinuxX11ProbeStatus::AliveAuthRequired | LinuxX11ProbeStatus::AnonymousOk
+        )
+    }
+
+    fn is_anonymous_ok(&self) -> bool {
+        self.status == LinuxX11ProbeStatus::AnonymousOk
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+#[allow(dead_code)]
+fn is_usable_x11_socket(s: &LinuxX11SocketInfo, managed_display: Option<u32>) -> bool {
+    if !s.is_alive() {
+        return false;
+    }
+    if s.uid > 0 && s.uid < 65534 {
+        return true;
+    }
+    s.uid == 0 && managed_display == Some(s.display_num)
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -1007,6 +1043,35 @@ fn parse_x11_display_number(raw: &str) -> Option<u32> {
         return None;
     }
     num_part.parse::<u32>().ok()
+}
+
+#[cfg(any(target_os = "linux", test))]
+#[allow(dead_code)]
+fn parse_local_x11_display_number(raw: &str) -> Option<u32> {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix(':') {
+        let num_part = rest.split('.').next()?;
+        return (!num_part.is_empty())
+            .then(|| num_part.parse::<u32>().ok())
+            .flatten();
+    }
+    if let Some(rest) = trimmed.strip_prefix("unix:") {
+        if let Some(sock_rest) = rest.strip_prefix("/tmp/.X11-unix/X") {
+            return (!sock_rest.is_empty())
+                .then(|| sock_rest.parse::<u32>().ok())
+                .flatten();
+        }
+        let num_part = rest.split('.').next()?;
+        return (!num_part.is_empty())
+            .then(|| num_part.parse::<u32>().ok())
+            .flatten();
+    }
+    if let Some(sock_rest) = trimmed.strip_prefix("/tmp/.X11-unix/X") {
+        return (!sock_rest.is_empty())
+            .then(|| sock_rest.parse::<u32>().ok())
+            .flatten();
+    }
+    None
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -1049,31 +1114,57 @@ where
 
     if !is_root {
         let user = lookup_uid(current_uid);
-        let display = env_display_clean.map(ToString::to_string).or_else(|| {
+        let display = if let Some(raw_disp) = env_display_clean {
+            if parse_x11_display_number(raw_disp).is_none() {
+                return Err("linux_no_active_desktop_user");
+            }
+            if let Some(num) = parse_local_x11_display_number(raw_disp) {
+                let Some(sock) = x11_sockets.iter().find(|s| {
+                    s.display_num == num
+                        && is_usable_x11_socket(s, managed_display)
+                        && (s.uid == current_uid
+                            || (s.uid == 0 && managed_display == Some(num))
+                            || s.is_anonymous_ok())
+                }) else {
+                    return Err("linux_no_active_desktop_user");
+                };
+                Some(format!(":{}", sock.display_num))
+            } else {
+                Some(raw_disp.to_string())
+            }
+        } else {
             managed_display
                 .and_then(|m| {
                     x11_sockets
                         .iter()
-                        .find(|s| s.display_num == m && s.accessible)
+                        .find(|s| s.display_num == m && is_usable_x11_socket(s, managed_display))
                 })
                 .or_else(|| {
                     x11_sockets
                         .iter()
-                        .find(|s| s.uid == current_uid && s.accessible)
+                        .find(|s| s.uid == current_uid && is_usable_x11_socket(s, managed_display))
                 })
-                .or_else(|| x11_sockets.iter().find(|s| s.accessible))
+                .or_else(|| {
+                    x11_sockets
+                        .iter()
+                        .find(|s| is_usable_x11_socket(s, managed_display) && s.is_anonymous_ok())
+                })
                 .map(|s| format!(":{}", s.display_num))
-        });
+        };
         let managed_display_selected = managed_display.is_some_and(|m| {
             display
                 .as_deref()
-                .and_then(parse_x11_display_number)
+                .and_then(parse_local_x11_display_number)
                 == Some(m)
         });
         let sess = run_user_sessions.iter().find(|s| s.uid == current_uid);
-        let wayland_display = env_wayland_clean
-            .map(ToString::to_string)
-            .or_else(|| sess.and_then(|s| s.wayland_sockets.first().cloned()));
+        let wayland_display = if managed_display_selected {
+            None
+        } else {
+            env_wayland_clean
+                .map(ToString::to_string)
+                .or_else(|| sess.and_then(|s| s.wayland_sockets.first().cloned()))
+        };
         let xdg_runtime_dir = sess.map(|s| format!("/run/user/{}", s.uid));
         let has_graphical = display.is_some() || wayland_display.is_some();
         if require_graphical_user && !has_graphical {
@@ -1090,16 +1181,22 @@ where
     }
 
     // Helper: pick an X11 socket + matching Wayland/XDG info belonging strictly to the SAME UID.
+    // When a managed X11 display is selected (whose XDG_RUNTIME_DIR may switch away from `/run/user/<uid>`),
+    // omit relative Wayland names from `/run/user/<uid>` so clients do not look up the wrong runtime dir.
     let session_for_uid_and_x11 = |prof: crate::remote_desktop::linux_desktop::LinuxDesktopUserProfile,
                                    disp: Option<String>,
                                    managed_display_selected: bool|
      -> LinuxDesktopSessionPlan {
         let sess = run_user_sessions.iter().find(|s| s.uid == prof.uid);
-        let wayland = env_wayland_clean
-            .and_then(|w| {
-                sess.and_then(|s| s.wayland_sockets.iter().find(|ws| ws.as_str() == w).cloned())
-            })
-            .or_else(|| sess.and_then(|s| s.wayland_sockets.first().cloned()));
+        let wayland = if managed_display_selected {
+            None
+        } else {
+            env_wayland_clean
+                .and_then(|w| {
+                    sess.and_then(|s| s.wayland_sockets.iter().find(|ws| ws.as_str() == w).cloned())
+                })
+                .or_else(|| sess.and_then(|s| s.wayland_sockets.first().cloned()))
+        };
         let xdg = sess.map(|s| format!("/run/user/{}", s.uid));
         LinuxDesktopSessionPlan {
             user: Some(prof),
@@ -1157,18 +1254,21 @@ where
             None
         };
 
-    // 1. Explicit DISPLAY in environment: MUST resolve X socket matching THAT exact display AND
-    // bind to THAT display's non-root owner (never fall back to another user's X socket or UID).
-    // A root-owned socket is only permitted when it explicitly matches an accessible managed display.
+    // 1. Explicit DISPLAY in environment: MUST resolve an ALIVE X socket matching THAT exact local display AND
+    // bind to THAT display's non-root owner (never fall back to another user's X socket or UID, and never pick dead sockets).
+    // A root-owned socket is only permitted when it explicitly matches an alive managed display.
     if let Some(raw_disp) = env_display_clean {
-        let Some(num) = parse_x11_display_number(raw_disp) else {
+        let Some(num) = parse_local_x11_display_number(raw_disp) else {
             return Err("linux_no_active_desktop_user");
         };
         let is_managed = managed_display == Some(num);
-        if let Some(sock) = x11_sockets
+        let Some(sock) = x11_sockets
             .iter()
-            .find(|s| s.display_num == num && s.uid > 0 && s.uid < 65534)
-        {
+            .find(|s| s.display_num == num && is_usable_x11_socket(s, managed_display))
+        else {
+            return Err("linux_no_active_desktop_user");
+        };
+        if sock.uid > 0 && sock.uid < 65534 {
             let Some(prof) = lookup_uid(sock.uid).filter(|p| p.uid > 0 && p.uid < 65534) else {
                 return Err("linux_no_active_desktop_user");
             };
@@ -1178,16 +1278,11 @@ where
                 is_managed,
             ));
         }
-        if is_managed {
-            if let Some(_sock) = x11_sockets
-                .iter()
-                .find(|s| s.display_num == num && s.uid == 0 && s.accessible)
-            {
-                let Some(prof) = resolve_managed_root_display_user() else {
-                    return Err("linux_no_active_desktop_user");
-                };
-                return Ok(session_for_uid_and_x11(prof, Some(format!(":{num}")), true));
-            }
+        if is_managed && sock.uid == 0 {
+            let Some(prof) = resolve_managed_root_display_user() else {
+                return Err("linux_no_active_desktop_user");
+            };
+            return Ok(session_for_uid_and_x11(prof, Some(format!(":{num}")), true));
         }
         return Err("linux_no_active_desktop_user");
     }
@@ -1221,9 +1316,6 @@ where
             .and_then(parse_run_user_runtime_dir_uid)
             .filter(|&uid| uid > 0 && uid < 65534);
         if let Some(raw_xdg) = env_xdg_runtime_dir.map(str::trim).filter(|s| !s.is_empty()) {
-            // If XDG_RUNTIME_DIR explicitly points to an invalid or non-user directory, ignore
-            // root's `/run/user/0` only? Wait: if root daemon set XDG_RUNTIME_DIR=/run/user/0,
-            // it identifies root, not another user; any non-matching non-root uid must fail closed.
             if let Some(u) = parse_run_user_runtime_dir_uid(raw_xdg) {
                 if u > 0 && env_xdg_uid.is_none() {
                     return Err("linux_no_active_desktop_user");
@@ -1268,8 +1360,7 @@ where
         };
         let own_disp = x11_sockets
             .iter()
-            .find(|s| s.uid == prof.uid && s.accessible)
-            .or_else(|| x11_sockets.iter().find(|s| s.uid == prof.uid))
+            .find(|s| s.uid == prof.uid && is_usable_x11_socket(s, managed_display))
             .map(|s| format!(":{}", s.display_num));
         return Ok(LinuxDesktopSessionPlan {
             user: Some(prof),
@@ -1282,11 +1373,11 @@ where
     }
 
     // 3. No DISPLAY/WAYLAND preset: resolve coherent active X11 socket + user together.
-    // 3a. Accessible managed desktop display (:99 etc.) first — including root-owned Xvfb sockets.
+    // 3a. Alive managed desktop display (:99 etc.) first — including root-owned Xvfb sockets.
     if let Some(m_num) = managed_display {
         if let Some(sock) = x11_sockets
             .iter()
-            .find(|s| s.display_num == m_num && s.accessible)
+            .find(|s| s.display_num == m_num && is_usable_x11_socket(s, managed_display))
         {
             let prof = if sock.uid > 0 && sock.uid < 65534 {
                 lookup_uid(sock.uid).filter(|p| p.uid > 0 && p.uid < 65534)
@@ -1306,10 +1397,10 @@ where
         }
     }
 
-    // 3b. Accessible non-root X11 sockets only (never pick dead inaccessible sockets).
+    // 3b. Alive non-root X11 sockets (includes auth-required user Xorg sockets and anonymous sockets; never dead sockets).
     let pool: Vec<&LinuxX11SocketInfo> = x11_sockets
         .iter()
-        .filter(|s| s.accessible && s.uid > 0 && s.uid < 65534)
+        .filter(|s| s.uid > 0 && s.uid < 65534 && is_usable_x11_socket(s, managed_display))
         .collect();
     if !pool.is_empty() {
         // Explicit bound_user owning an active X socket.
@@ -1475,6 +1566,153 @@ where
     Err("linux_no_active_desktop_user")
 }
 
+#[cfg(all(unix, any(target_os = "linux", test)))]
+#[allow(dead_code)]
+fn is_owned_unix_socket(path: &Path, expected_uid: u32) -> bool {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    std::fs::symlink_metadata(path).is_ok_and(|meta| {
+        !meta.file_type().is_symlink()
+            && meta.file_type().is_socket()
+            && meta.uid() == expected_uid
+    })
+}
+
+#[cfg(all(unix, any(target_os = "linux", test)))]
+#[allow(dead_code)]
+fn assemble_linux_desktop_env_with(
+    base_env: &HashMap<String, String>,
+    plan: &LinuxDesktopSessionPlan,
+    is_root: bool,
+    require_graphical_user: bool,
+    managed_runtime_dir: Option<&Path>,
+    run_user_root: &Path,
+) -> Result<LinuxDesktopContext, &'static str> {
+    use std::os::unix::fs::MetadataExt;
+
+    let mut env = base_env.clone();
+    if plan.clear_inherited_display_env {
+        env.remove("DISPLAY");
+        env.remove("WAYLAND_DISPLAY");
+        env.remove("XAUTHORITY");
+        env.remove("XDG_RUNTIME_DIR");
+        env.remove("DBUS_SESSION_BUS_ADDRESS");
+    } else if plan.managed_display_selected {
+        env.remove("WAYLAND_DISPLAY");
+    }
+
+    if let Some(ref u) = plan.user {
+        if is_root {
+            env.insert("USER".to_string(), u.name.clone());
+            env.insert("LOGNAME".to_string(), u.name.clone());
+            env.insert("HOME".to_string(), u.home.clone());
+        }
+        let user_runtime_dir = run_user_root.join(u.uid.to_string());
+        let managed_xdg = if plan.managed_display_selected {
+            managed_runtime_dir.and_then(|candidate| {
+                let link_meta = std::fs::symlink_metadata(candidate).ok()?;
+                if !link_meta.file_type().is_symlink()
+                    && link_meta.is_dir()
+                    && link_meta.uid() == u.uid
+                {
+                    Some(candidate.to_string_lossy().into_owned())
+                } else {
+                    None
+                }
+            })
+        } else {
+            None
+        };
+        let effective_xdg = managed_xdg.or_else(|| {
+            plan.xdg_runtime_dir.as_ref().map(|p| {
+                if run_user_root == Path::new("/run/user") {
+                    p.clone()
+                } else {
+                    user_runtime_dir.to_string_lossy().into_owned()
+                }
+            })
+        });
+        if let Some(ref xdg) = effective_xdg {
+            if Path::new(xdg).is_dir() {
+                env.insert("XDG_RUNTIME_DIR".to_string(), xdg.clone());
+            }
+        }
+        // Prefer real systemd user bus socket (`/run/user/<uid>/bus`) first, then a real socket
+        // inside `effective_xdg` (`bus`). Never let a plain non-socket file shadow a live user bus.
+        let user_bus = user_runtime_dir.join("bus");
+        let xdg_bus = effective_xdg
+            .as_deref()
+            .map(|xdg| Path::new(xdg).join("bus"))
+            .filter(|p| is_owned_unix_socket(p, u.uid));
+        if let Some(bus) = is_owned_unix_socket(&user_bus, u.uid)
+            .then_some(user_bus)
+            .or(xdg_bus)
+        {
+            env.insert(
+                "DBUS_SESSION_BUS_ADDRESS".to_string(),
+                format!("unix:path={}", bus.display()),
+            );
+        }
+        if plan.display.is_some()
+            && (plan.clear_inherited_display_env
+                || env.get("XAUTHORITY").is_none_or(|s| s.trim().is_empty()))
+        {
+            let home_xauth = Path::new(&u.home).join(".Xauthority");
+            let xdg_xauth = env
+                .get("XDG_RUNTIME_DIR")
+                .map(|xdg| Path::new(xdg).join("Xauthority"))
+                .filter(|p| p.is_file());
+            let run_user_xauth = user_runtime_dir.join("Xauthority");
+            if home_xauth.is_file() {
+                env.insert(
+                    "XAUTHORITY".to_string(),
+                    home_xauth.to_string_lossy().into_owned(),
+                );
+            } else if let Some(rt_xauth) = xdg_xauth {
+                env.insert(
+                    "XAUTHORITY".to_string(),
+                    rt_xauth.to_string_lossy().into_owned(),
+                );
+            } else if run_user_xauth.is_file() {
+                env.insert(
+                    "XAUTHORITY".to_string(),
+                    run_user_xauth.to_string_lossy().into_owned(),
+                );
+            }
+        }
+    }
+
+    if let Some(ref disp) = plan.display {
+        env.insert("DISPLAY".to_string(), disp.clone());
+    }
+    if !plan.managed_display_selected {
+        if let Some(ref wl) = plan.wayland_display {
+            env.insert("WAYLAND_DISPLAY".to_string(), wl.clone());
+        }
+    }
+
+    if env.get("PATH").is_none_or(|s| s.trim().is_empty()) {
+        env.insert(
+            "PATH".to_string(),
+            "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".to_string(),
+        );
+    }
+
+    let has_graphical_display = env.get("DISPLAY").is_some_and(|s| !s.trim().is_empty())
+        || env
+            .get("WAYLAND_DISPLAY")
+            .is_some_and(|s| !s.trim().is_empty());
+
+    if require_graphical_user && !has_graphical_display {
+        return Err("linux_no_active_desktop_user");
+    }
+
+    Ok(LinuxDesktopContext {
+        user: plan.user.clone(),
+        env,
+        has_graphical_display,
+    })
+}
+
 #[cfg(target_os = "linux")]
 async fn resolve_linux_desktop_context(
     require_graphical_user: bool,
@@ -1483,10 +1721,11 @@ async fn resolve_linux_desktop_context(
 ) -> Result<LinuxDesktopContext, &'static str> {
     use crate::local_panel_window::detect_wayland_sockets_in_dir;
     use crate::remote_desktop::ipc::{
-        accessible_x11_display_numbers, list_x11_display_numbers,
+        list_x11_display_numbers, probe_x11_display_statuses,
         read_managed_linux_desktop_display_number, read_managed_linux_desktop_unit,
-        LINUX_DESKTOP_DISPLAY_MARKER_PATH, LINUX_DESKTOP_SESSION_SCRIPT_PATH,
-        LINUX_DESKTOP_SESSION_SERVICE_PATH, LINUX_RUNTIME_ROOT_DIR, X11_SOCKET_DIR,
+        X11DisplayProbeStatus, LINUX_DESKTOP_DISPLAY_MARKER_PATH,
+        LINUX_DESKTOP_SESSION_SCRIPT_PATH, LINUX_DESKTOP_SESSION_SERVICE_PATH,
+        LINUX_RUNTIME_ROOT_DIR, X11_SOCKET_DIR,
     };
     use crate::remote_desktop::linux_desktop::LinuxDesktopUserProfile;
     use std::os::unix::fs::MetadataExt;
@@ -1495,19 +1734,28 @@ async fn resolve_linux_desktop_context(
     let current_uid = unsafe { libc::geteuid() };
     let x11_dir = Path::new(X11_SOCKET_DIR);
     let existing_x11 = list_x11_display_numbers(x11_dir);
-    let accessible = if existing_x11.is_empty() {
-        Vec::new()
+    let statuses = if existing_x11.is_empty() {
+        HashMap::new()
     } else {
-        accessible_x11_display_numbers(x11_dir).await
+        probe_x11_display_statuses(x11_dir).await
     };
     let x11_sockets: Vec<LinuxX11SocketInfo> = existing_x11
         .iter()
         .filter_map(|&display_num| {
             let meta = std::fs::metadata(x11_dir.join(format!("X{display_num}"))).ok()?;
+            let status = match statuses
+                .get(&display_num)
+                .copied()
+                .unwrap_or(X11DisplayProbeStatus::Dead)
+            {
+                X11DisplayProbeStatus::Dead => LinuxX11ProbeStatus::Dead,
+                X11DisplayProbeStatus::AliveAuthRequired => LinuxX11ProbeStatus::AliveAuthRequired,
+                X11DisplayProbeStatus::AnonymousOk => LinuxX11ProbeStatus::AnonymousOk,
+            };
             Some(LinuxX11SocketInfo {
                 display_num,
                 uid: meta.uid(),
-                accessible: accessible.contains(&display_num),
+                status,
             })
         })
         .collect();
@@ -1522,7 +1770,7 @@ async fn resolve_linux_desktop_context(
                 continue;
             }
             let rt = entry.path();
-            let has_bus = rt.join("bus").exists();
+            let has_bus = is_owned_unix_socket(&rt.join("bus"), uid);
             let wayland_sockets = detect_wayland_sockets_in_dir(&rt);
             if has_bus || !wayland_sockets.is_empty() {
                 run_user_sessions.push(LinuxRunUserSessionInfo {
@@ -1568,7 +1816,7 @@ async fn resolve_linux_desktop_context(
         })
     };
 
-    let mut env: HashMap<String, String> = std::env::vars().collect();
+    let env: HashMap<String, String> = std::env::vars().collect();
     let env_display = env.get("DISPLAY").cloned();
     let env_wayland = env.get("WAYLAND_DISPLAY").cloned();
     let env_xdg_runtime_dir = env.get("XDG_RUNTIME_DIR").cloned();
@@ -1598,103 +1846,18 @@ async fn resolve_linux_desktop_context(
         crate::user_context::detect_unambiguous_host_binding_user,
     )?;
 
-    if plan.clear_inherited_display_env {
-        env.remove("DISPLAY");
-        env.remove("WAYLAND_DISPLAY");
-        env.remove("XAUTHORITY");
-        env.remove("XDG_RUNTIME_DIR");
-        env.remove("DBUS_SESSION_BUS_ADDRESS");
-    }
+    let managed_runtime_dir = managed_unit
+        .as_ref()
+        .map(|unit| Path::new(LINUX_RUNTIME_ROOT_DIR).join(&unit.runtime_dir_name));
 
-    if let Some(ref u) = plan.user {
-        if is_root {
-            env.insert("USER".to_string(), u.name.clone());
-            env.insert("LOGNAME".to_string(), u.name.clone());
-            env.insert("HOME".to_string(), u.home.clone());
-        }
-        let managed_xdg = if plan.managed_display_selected {
-            managed_unit.as_ref().and_then(|unit| {
-                let candidate = Path::new(LINUX_RUNTIME_ROOT_DIR).join(&unit.runtime_dir_name);
-                let link_meta = std::fs::symlink_metadata(&candidate).ok()?;
-                if !link_meta.file_type().is_symlink()
-                    && link_meta.is_dir()
-                    && link_meta.uid() == u.uid
-                {
-                    Some(candidate.to_string_lossy().into_owned())
-                } else {
-                    None
-                }
-            })
-        } else {
-            None
-        };
-        let effective_xdg = managed_xdg.or_else(|| plan.xdg_runtime_dir.clone());
-        if let Some(ref xdg) = effective_xdg {
-            if Path::new(xdg).is_dir() {
-                env.insert("XDG_RUNTIME_DIR".to_string(), xdg.clone());
-            }
-        }
-        let xdg_bus = effective_xdg
-            .as_deref()
-            .map(|xdg| Path::new(xdg).join("bus"))
-            .filter(|p| p.exists());
-        let user_bus = PathBuf::from(format!("/run/user/{}/bus", u.uid));
-        if let Some(bus) = xdg_bus.or_else(|| user_bus.exists().then_some(user_bus)) {
-            env.insert(
-                "DBUS_SESSION_BUS_ADDRESS".to_string(),
-                format!("unix:path={}", bus.display()),
-            );
-        }
-        if plan.display.is_some()
-            && (plan.clear_inherited_display_env || env.get("XAUTHORITY").is_none_or(|s| s.trim().is_empty()))
-        {
-            let home_xauth = Path::new(&u.home).join(".Xauthority");
-            let xdg_xauth = env
-                .get("XDG_RUNTIME_DIR")
-                .map(|xdg| Path::new(xdg).join("Xauthority"))
-                .filter(|p| p.is_file());
-            let run_user_xauth = PathBuf::from(format!("/run/user/{}/Xauthority", u.uid));
-            if home_xauth.is_file() {
-                env.insert("XAUTHORITY".to_string(), home_xauth.to_string_lossy().into_owned());
-            } else if let Some(rt_xauth) = xdg_xauth {
-                env.insert("XAUTHORITY".to_string(), rt_xauth.to_string_lossy().into_owned());
-            } else if run_user_xauth.is_file() {
-                env.insert(
-                    "XAUTHORITY".to_string(),
-                    run_user_xauth.to_string_lossy().into_owned(),
-                );
-            }
-        }
-    }
-
-    if let Some(ref disp) = plan.display {
-        env.insert("DISPLAY".to_string(), disp.clone());
-    }
-    if let Some(ref wl) = plan.wayland_display {
-        env.insert("WAYLAND_DISPLAY".to_string(), wl.clone());
-    }
-
-    if env.get("PATH").is_none_or(|s| s.trim().is_empty()) {
-        env.insert(
-            "PATH".to_string(),
-            "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".to_string(),
-        );
-    }
-
-    let has_graphical_display = env.get("DISPLAY").is_some_and(|s| !s.trim().is_empty())
-        || env
-            .get("WAYLAND_DISPLAY")
-            .is_some_and(|s| !s.trim().is_empty());
-
-    if require_graphical_user && !has_graphical_display {
-        return Err("linux_no_active_desktop_user");
-    }
-
-    Ok(LinuxDesktopContext {
-        user: plan.user,
-        env,
-        has_graphical_display,
-    })
+    assemble_linux_desktop_env_with(
+        &env,
+        &plan,
+        is_root,
+        require_graphical_user,
+        managed_runtime_dir.as_deref(),
+        Path::new("/run/user"),
+    )
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -2583,15 +2746,22 @@ fn is_executable_file(path: &Path) -> bool {
     }
 }
 
-fn find_in_path(bin: &str) -> Option<PathBuf> {
+fn find_in_path_matching<F>(bin: &str, pred: F) -> Option<PathBuf>
+where
+    F: Fn(&Path) -> bool,
+{
     let path_var = std::env::var_os("PATH")?;
     for dir in std::env::split_paths(&path_var) {
         let candidate = dir.join(bin);
-        if is_executable_file(&candidate) {
+        if is_executable_file(&candidate) && pred(&candidate) {
             return Some(candidate);
         }
     }
     None
+}
+
+fn find_in_path(bin: &str) -> Option<PathBuf> {
+    find_in_path_matching(bin, |_| true)
 }
 
 #[cfg(all(unix, any(target_os = "linux", test)))]
@@ -2705,33 +2875,75 @@ fn is_linux_snap_browser_wrapper(candidate: &Path) -> bool {
 }
 
 #[cfg(all(unix, any(target_os = "linux", test)))]
-fn is_usable_linux_auto_browser(candidate: &Path) -> bool {
-    is_executable_file(candidate) && !is_linux_snap_browser_wrapper(candidate)
+#[derive(Debug, Clone, Copy)]
+#[allow(dead_code)]
+struct UnixPathTrustMeta {
+    uid: u32,
+    gid: u32,
+    mode: u32,
+    is_symlink: bool,
+    is_dir: bool,
+    is_file: bool,
 }
 
 #[cfg(all(unix, any(target_os = "linux", test)))]
-fn is_trusted_owner(uid: u32, trusted_uid: Option<u32>) -> bool {
-    match trusted_uid {
-        None => true,
-        Some(0) => uid == 0,
-        Some(t) => uid == t || uid == 0,
+#[allow(dead_code)]
+fn fs_trust_lstat(path: &Path) -> Option<UnixPathTrustMeta> {
+    use std::os::unix::fs::MetadataExt;
+    let st = std::fs::symlink_metadata(path).ok()?;
+    Some(UnixPathTrustMeta {
+        uid: st.uid(),
+        gid: st.gid(),
+        mode: st.mode(),
+        is_symlink: st.file_type().is_symlink(),
+        is_dir: st.is_dir(),
+        is_file: st.is_file(),
+    })
+}
+
+#[cfg(all(unix, any(target_os = "linux", test)))]
+#[allow(dead_code)]
+fn can_uid_gid_exec_or_traverse(
+    meta: UnixPathTrustMeta,
+    exec_identity: Option<(u32, u32)>,
+) -> bool {
+    let Some((euid, egid)) = exec_identity else {
+        return meta.is_dir || (meta.mode & 0o111) != 0;
+    };
+    if euid == 0 {
+        return if meta.is_dir {
+            true
+        } else {
+            (meta.mode & 0o111) != 0
+        };
+    }
+    if meta.uid == euid {
+        (meta.mode & 0o100) != 0
+    } else if meta.gid == egid {
+        (meta.mode & 0o010) != 0
+    } else {
+        (meta.mode & 0o001) != 0
     }
 }
 
 #[cfg(all(unix, any(target_os = "linux", test)))]
-fn ancestors_are_safe(start_path: &Path, trusted_uid: Option<u32>, strict_from: bool) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    let mut current = start_path;
+#[allow(dead_code)]
+fn ancestors_traversable_by_with<FLstat>(
+    start_dir: Option<&Path>,
+    exec_identity: Option<(u32, u32)>,
+    lstat_fn: &FLstat,
+) -> bool
+where
+    FLstat: Fn(&Path) -> Option<UnixPathTrustMeta>,
+{
+    let Some(mut current) = start_dir else {
+        return true;
+    };
     loop {
-        let Ok(st) = std::fs::symlink_metadata(current) else {
+        let Some(st) = lstat_fn(current) else {
             return false;
         };
-        if !is_trusted_owner(st.uid(), trusted_uid) {
-            return false;
-        }
-        let has_group_or_world_write = (st.mode() & 0o022) != 0;
-        let is_root_sticky_temp = !strict_from && st.uid() == 0 && (st.mode() & 0o1000) != 0;
-        if has_group_or_world_write && !is_root_sticky_temp {
+        if !st.is_symlink && (!st.is_dir || !can_uid_gid_exec_or_traverse(st, exec_identity)) {
             return false;
         }
         let Some(parent) = current.parent() else {
@@ -2746,13 +2958,109 @@ fn ancestors_are_safe(start_path: &Path, trusted_uid: Option<u32>, strict_from: 
 }
 
 #[cfg(all(unix, any(target_os = "linux", test)))]
-fn resolve_trusted_playwright_executable(
+#[allow(dead_code)]
+fn is_usable_linux_auto_browser_with<FLstat, FCanon>(
+    candidate: &Path,
+    exec_identity: Option<(u32, u32)>,
+    lstat_fn: FLstat,
+    canon_fn: FCanon,
+) -> bool
+where
+    FLstat: Fn(&Path) -> Option<UnixPathTrustMeta>,
+    FCanon: Fn(&Path) -> Option<PathBuf>,
+{
+    if is_linux_snap_browser_wrapper(candidate) {
+        return false;
+    }
+    if !ancestors_traversable_by_with(candidate.parent(), exec_identity, &lstat_fn) {
+        return false;
+    }
+    let Some(real_exe) = canon_fn(candidate) else {
+        return false;
+    };
+    if !ancestors_traversable_by_with(real_exe.parent(), exec_identity, &lstat_fn) {
+        return false;
+    }
+    let Some(real_st) = lstat_fn(&real_exe) else {
+        return false;
+    };
+    real_st.is_file && can_uid_gid_exec_or_traverse(real_st, exec_identity)
+}
+
+#[cfg(all(unix, any(target_os = "linux", test)))]
+#[allow(dead_code)]
+fn is_usable_linux_auto_browser(candidate: &Path, exec_identity: Option<(u32, u32)>) -> bool {
+    is_executable_file(candidate)
+        && is_usable_linux_auto_browser_with(
+            candidate,
+            exec_identity,
+            fs_trust_lstat,
+            |p| std::fs::canonicalize(p).ok(),
+        )
+}
+
+#[cfg(all(unix, any(target_os = "linux", test)))]
+fn is_trusted_owner(uid: u32, trusted_uid: Option<u32>) -> bool {
+    match trusted_uid {
+        None => true,
+        Some(0) => uid == 0,
+        Some(t) => uid == t || uid == 0,
+    }
+}
+
+#[cfg(all(unix, any(target_os = "linux", test)))]
+fn ancestors_are_safe_with<FLstat>(
+    start_path: &Path,
+    trusted_uid: Option<u32>,
+    exec_identity: Option<(u32, u32)>,
+    strict_from: bool,
+    lstat_fn: &FLstat,
+) -> bool
+where
+    FLstat: Fn(&Path) -> Option<UnixPathTrustMeta>,
+{
+    let mut current = start_path;
+    loop {
+        let Some(st) = lstat_fn(current) else {
+            return false;
+        };
+        if !is_trusted_owner(st.uid, trusted_uid) {
+            return false;
+        }
+        let has_group_or_world_write = (st.mode & 0o022) != 0;
+        let is_root_sticky_temp = !strict_from && st.uid == 0 && (st.mode & 0o1000) != 0;
+        if has_group_or_world_write && !is_root_sticky_temp {
+            return false;
+        }
+        if !st.is_symlink && (!st.is_dir || !can_uid_gid_exec_or_traverse(st, exec_identity)) {
+            return false;
+        }
+        let Some(parent) = current.parent() else {
+            break;
+        };
+        if parent == current {
+            break;
+        }
+        current = parent;
+    }
+    true
+}
+
+#[cfg(all(unix, any(target_os = "linux", test)))]
+#[allow(dead_code)]
+fn resolve_trusted_playwright_executable_with<FLstat, FCanon>(
     root: &Path,
     version_dir_name: &str,
     rel_exe: &str,
     trusted_uid: Option<u32>,
-) -> Option<PathBuf> {
-    use std::os::unix::fs::MetadataExt;
+    exec_identity: Option<(u32, u32)>,
+    lstat_fn: &FLstat,
+    canon_fn: &FCanon,
+) -> Option<PathBuf>
+where
+    FLstat: Fn(&Path) -> Option<UnixPathTrustMeta>,
+    FCanon: Fn(&Path) -> Option<PathBuf>,
+{
     let configured_root = if root.is_absolute() {
         root.to_path_buf()
     } else {
@@ -2763,48 +3071,57 @@ fn resolve_trusted_playwright_executable(
     let sub_dir = version_dir.join(rel_path.parent()?);
     let exe_path = version_dir.join(rel_path);
 
-    let root_lstat = std::fs::symlink_metadata(&configured_root).ok()?;
-    if !is_trusted_owner(root_lstat.uid(), trusted_uid) {
+    let root_lstat = lstat_fn(&configured_root)?;
+    if !is_trusted_owner(root_lstat.uid, trusted_uid) {
         return None;
     }
 
     for dir in [&version_dir, &sub_dir] {
-        let st = std::fs::symlink_metadata(dir).ok()?;
-        if st.file_type().is_symlink() || !st.is_dir() {
+        let st = lstat_fn(dir)?;
+        if st.is_symlink || !st.is_dir {
             return None;
         }
     }
-    let exe_lstat = std::fs::symlink_metadata(&exe_path).ok()?;
-    if exe_lstat.file_type().is_symlink() || !exe_lstat.is_file() {
+    let exe_lstat = lstat_fn(&exe_path)?;
+    if exe_lstat.is_symlink || !exe_lstat.is_file {
         return None;
     }
 
-    let real_root = std::fs::canonicalize(&configured_root).ok()?;
-    let real_exe = std::fs::canonicalize(&exe_path).ok()?;
+    let real_root = canon_fn(&configured_root)?;
+    let real_exe = canon_fn(&exe_path)?;
     let rel_from_root = real_exe.strip_prefix(&real_root).ok()?;
     if rel_from_root.as_os_str().is_empty() {
         return None;
     }
 
     if let Some(parent) = configured_root.parent() {
-        if !ancestors_are_safe(parent, trusted_uid, false) {
+        if !ancestors_are_safe_with(parent, trusted_uid, exec_identity, false, lstat_fn) {
             return None;
         }
     }
 
     let mut cur: &Path = &real_exe;
     loop {
-        let st = std::fs::symlink_metadata(cur).ok()?;
-        if !is_trusted_owner(st.uid(), trusted_uid) {
+        let st = lstat_fn(cur)?;
+        if !is_trusted_owner(st.uid, trusted_uid) {
             return None;
         }
-        if (st.mode() & 0o022) != 0 {
+        if (st.mode & 0o022) != 0 {
+            return None;
+        }
+        if !can_uid_gid_exec_or_traverse(st, exec_identity) {
             return None;
         }
         if cur == real_root {
             if let Some(parent_above_root) = cur.parent() {
                 if parent_above_root != cur
-                    && !ancestors_are_safe(parent_above_root, trusted_uid, false)
+                    && !ancestors_are_safe_with(
+                        parent_above_root,
+                        trusted_uid,
+                        exec_identity,
+                        false,
+                        lstat_fn,
+                    )
                 {
                     return None;
                 }
@@ -2814,7 +3131,28 @@ fn resolve_trusted_playwright_executable(
         cur = cur.parent()?;
     }
 
-    is_executable_file(&real_exe).then_some(real_exe)
+    let real_exe_st = lstat_fn(&real_exe)?;
+    (real_exe_st.is_file && (real_exe_st.mode & 0o111) != 0).then_some(real_exe)
+}
+
+#[cfg(all(unix, any(target_os = "linux", test)))]
+#[allow(dead_code)]
+fn resolve_trusted_playwright_executable(
+    root: &Path,
+    version_dir_name: &str,
+    rel_exe: &str,
+    trusted_uid: Option<u32>,
+    exec_identity: Option<(u32, u32)>,
+) -> Option<PathBuf> {
+    resolve_trusted_playwright_executable_with(
+        root,
+        version_dir_name,
+        rel_exe,
+        trusted_uid,
+        exec_identity,
+        &fs_trust_lstat,
+        &|p| std::fs::canonicalize(p).ok(),
+    )
 }
 
 #[cfg(all(unix, any(target_os = "linux", test)))]
@@ -2888,14 +3226,26 @@ fn collect_playwright_cache_roots_with(
 const PLAYWRIGHT_CHROMIUM_RELATIVE_EXES: &[&str] = &["chrome-linux64/chrome", "chrome-linux/chrome"];
 
 #[cfg(all(unix, any(target_os = "linux", test)))]
-fn find_playwright_chromium_executable_with(
+#[allow(clippy::too_many_arguments)]
+fn find_playwright_chromium_executable_with_ops<FRootIsDir, FListDirs, FLstat, FCanon>(
     xdg_cache_home: Option<&str>,
     target_home: Option<&str>,
     current_home: Option<&str>,
     playwright_browsers_path: Option<&str>,
     cwd: Option<&Path>,
     trusted_uid: Option<u32>,
-) -> Option<PathBuf> {
+    exec_identity: Option<(u32, u32)>,
+    root_is_dir: FRootIsDir,
+    list_subdirs: FListDirs,
+    lstat_fn: FLstat,
+    canon_fn: FCanon,
+) -> Option<PathBuf>
+where
+    FRootIsDir: Fn(&Path) -> bool,
+    FListDirs: Fn(&Path) -> Vec<String>,
+    FLstat: Fn(&Path) -> Option<UnixPathTrustMeta>,
+    FCanon: Fn(&Path) -> Option<PathBuf>,
+{
     #[derive(Clone)]
     struct PwCandidate {
         revision: u64,
@@ -2915,23 +3265,10 @@ fn find_playwright_chromium_executable_with(
     );
     let mut candidates: Vec<PwCandidate> = Vec::new();
     for (root_order, root) in roots.iter().enumerate() {
-        let Ok(root_meta) = std::fs::metadata(root) else {
-            continue;
-        };
-        if !root_meta.is_dir() {
+        if !root_is_dir(root) {
             continue;
         }
-        let Ok(entries) = std::fs::read_dir(root) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let Ok(ft) = entry.file_type() else {
-                continue;
-            };
-            if !ft.is_dir() {
-                continue;
-            }
-            let dir_name = entry.file_name().to_string_lossy().into_owned();
+        for dir_name in list_subdirs(root) {
             let Some(revision) = parse_playwright_chromium_revision(&dir_name) else {
                 continue;
             };
@@ -2956,16 +3293,56 @@ fn find_playwright_chromium_executable_with(
     });
 
     for c in candidates {
-        if let Some(verified) = resolve_trusted_playwright_executable(
+        if let Some(verified) = resolve_trusted_playwright_executable_with(
             &c.root,
             &c.version_dir_name,
             c.rel_exe,
             trusted_uid,
+            exec_identity,
+            &lstat_fn,
+            &canon_fn,
         ) {
             return Some(verified);
         }
     }
     None
+}
+
+#[cfg(all(unix, any(target_os = "linux", test)))]
+fn find_playwright_chromium_executable_with(
+    xdg_cache_home: Option<&str>,
+    target_home: Option<&str>,
+    current_home: Option<&str>,
+    playwright_browsers_path: Option<&str>,
+    cwd: Option<&Path>,
+    trusted_uid: Option<u32>,
+    exec_identity: Option<(u32, u32)>,
+) -> Option<PathBuf> {
+    find_playwright_chromium_executable_with_ops(
+        xdg_cache_home,
+        target_home,
+        current_home,
+        playwright_browsers_path,
+        cwd,
+        trusted_uid,
+        exec_identity,
+        |root| std::fs::metadata(root).is_ok_and(|m| m.is_dir()),
+        |root| {
+            let Ok(entries) = std::fs::read_dir(root) else {
+                return Vec::new();
+            };
+            entries
+                .flatten()
+                .filter_map(|entry| {
+                    let ft = entry.file_type().ok()?;
+                    ft.is_dir()
+                        .then(|| entry.file_name().to_string_lossy().into_owned())
+                })
+                .collect()
+        },
+        fs_trust_lstat,
+        |p| std::fs::canonicalize(p).ok(),
+    )
 }
 
 #[cfg(target_os = "linux")]
@@ -2976,9 +3353,11 @@ fn find_playwright_chromium_executable(
     let current_home = std::env::var("HOME").ok();
     let pw_path = std::env::var("PLAYWRIGHT_BROWSERS_PATH").ok();
     let cwd = std::env::current_dir().ok();
-    let trusted_uid = target_user
-        .map(|u| u.uid)
-        .or_else(|| Some(unsafe { libc::geteuid() }));
+    let current_identity = unsafe { (libc::geteuid(), libc::getegid()) };
+    let exec_identity = target_user
+        .map(|u| (u.uid, u.gid))
+        .unwrap_or(current_identity);
+    let trusted_uid = Some(exec_identity.0);
     find_playwright_chromium_executable_with(
         xdg_cache.as_deref(),
         target_user.map(|u| u.home.as_str()),
@@ -2986,6 +3365,7 @@ fn find_playwright_chromium_executable(
         pw_path.as_deref(),
         cwd.as_deref(),
         trusted_uid,
+        Some(exec_identity),
     )
 }
 
@@ -3002,6 +3382,12 @@ fn first_existing_browser(
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
         });
+    #[cfg(target_os = "linux")]
+    let linux_exec_identity = Some(
+        target_user
+            .map(|u| (u.uid, u.gid))
+            .unwrap_or_else(|| unsafe { (libc::geteuid(), libc::getegid()) }),
+    );
     for candidate in browser_executable_candidates(args) {
         let has_sep = candidate.contains('/') || candidate.contains('\\');
         let resolved = if has_sep {
@@ -3012,13 +3398,26 @@ fn first_existing_browser(
                 None
             }
         } else {
-            find_in_path(&candidate)
+            #[cfg(target_os = "linux")]
+            {
+                if explicit.is_none() {
+                    find_in_path_matching(&candidate, |p| {
+                        is_usable_linux_auto_browser(p, linux_exec_identity)
+                    })
+                } else {
+                    find_in_path(&candidate)
+                }
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                find_in_path(&candidate)
+            }
         };
         let Some(p) = resolved else {
             continue;
         };
         #[cfg(target_os = "linux")]
-        if explicit.is_none() && !is_usable_linux_auto_browser(&p) {
+        if explicit.is_none() && !is_usable_linux_auto_browser(&p, linux_exec_identity) {
             continue;
         }
         return Ok(p);
@@ -6634,7 +7033,7 @@ mod tests {
         assert!(headless_u.uid > 0);
         assert!(headless.display.is_none());
 
-        // 4. Non-root current user resolves itself cleanly.
+        // 4. Non-root current user resolves itself cleanly against an active (even auth-required) local X11 socket.
         let cur = resolve_linux_desktop_session_with(
             false,
             1000,
@@ -6645,7 +7044,11 @@ mod tests {
             None,
             None,
             None,
-            &[],
+            &[LinuxX11SocketInfo {
+                display_num: 0,
+                uid: 1000,
+                status: LinuxX11ProbeStatus::AliveAuthRequired,
+            }],
             &[],
             None,
             |uid| if uid == 1000 { Some(alice_prof.clone()) } else { None },
@@ -6655,6 +7058,49 @@ mod tests {
         .unwrap();
         assert_eq!(cur.user.unwrap().name, "alice");
         assert_eq!(cur.display.as_deref(), Some(":0"));
+
+        // 5. Explicit stale local DISPLAY pointing to a Dead socket fails closed for BOTH root and non-root.
+        let dead_x100 = vec![LinuxX11SocketInfo {
+            display_num: 100,
+            uid: 1000,
+            status: LinuxX11ProbeStatus::Dead,
+        }];
+        let stale_non_root = resolve_linux_desktop_session_with(
+            false,
+            1000,
+            false,
+            false,
+            Some(":100"),
+            None,
+            None,
+            None,
+            None,
+            &dead_x100,
+            &[],
+            None,
+            |uid| if uid == 1000 { Some(alice_prof.clone()) } else { None },
+            |_| None,
+            || None,
+        );
+        assert_eq!(stale_non_root, Err("linux_no_active_desktop_user"));
+        let stale_root = resolve_linux_desktop_session_with(
+            true,
+            0,
+            false,
+            false,
+            Some(":100"),
+            None,
+            None,
+            None,
+            None,
+            &dead_x100,
+            &[],
+            None,
+            |uid| if uid == 1000 { Some(alice_prof.clone()) } else { None },
+            |_| None,
+            || None,
+        );
+        assert_eq!(stale_root, Err("linux_no_active_desktop_user"));
     }
 
     #[test]
@@ -6692,8 +7138,8 @@ mod tests {
 
         // Case A: Two non-root X11 socket owners (alice :0, bob :1) with DISPLAY=:1 -> MUST pick bob + :1, NEVER alice.
         let two_users = vec![
-            LinuxX11SocketInfo { display_num: 0, uid: 1000, accessible: true },
-            LinuxX11SocketInfo { display_num: 1, uid: 1001, accessible: true },
+            LinuxX11SocketInfo { display_num: 0, uid: 1000, status: LinuxX11ProbeStatus::AnonymousOk },
+            LinuxX11SocketInfo { display_num: 1, uid: 1001, status: LinuxX11ProbeStatus::AnonymousOk },
         ];
         let run_users = vec![
             LinuxRunUserSessionInfo { uid: 1000, has_bus: true, wayland_sockets: vec![] },
@@ -6725,8 +7171,8 @@ mod tests {
 
         // Case B: DISPLAY=:0 held by display manager (uid 0) while bob (1001) owns X1 -> MUST fail closed, never pair bob with :0!
         let dm_and_bob = vec![
-            LinuxX11SocketInfo { display_num: 0, uid: 0, accessible: true },
-            LinuxX11SocketInfo { display_num: 1, uid: 1001, accessible: true },
+            LinuxX11SocketInfo { display_num: 0, uid: 0, status: LinuxX11ProbeStatus::AnonymousOk },
+            LinuxX11SocketInfo { display_num: 1, uid: 1001, status: LinuxX11ProbeStatus::AnonymousOk },
         ];
         let mismatch = resolve_linux_desktop_session_with(
             true,
@@ -6749,8 +7195,8 @@ mod tests {
 
         // Case C: Unset DISPLAY with greeter (<1000) on :0 and human bob (1001) on :1 -> picks bob + :1 coherently.
         let greeter_and_bob = vec![
-            LinuxX11SocketInfo { display_num: 0, uid: 120, accessible: true },
-            LinuxX11SocketInfo { display_num: 1, uid: 1001, accessible: true },
+            LinuxX11SocketInfo { display_num: 0, uid: 120, status: LinuxX11ProbeStatus::AnonymousOk },
+            LinuxX11SocketInfo { display_num: 1, uid: 1001, status: LinuxX11ProbeStatus::AnonymousOk },
         ];
         let greeter_skip = resolve_linux_desktop_session_with(
             true,
@@ -7045,13 +7491,25 @@ mod tests {
             assert_eq!(conflict_abs, Err("linux_no_active_desktop_user"));
         }
 
-        // Case H: Root-owned accessible managed X11 `:99` + stale dead user X11 `:100..:102`
-        // resolves `:99` and `managed_user` (`alice`), never dead `:100`.
+        // Case H: Root-owned alive managed X11 `:99` + stale dead user X11 `:100..:102`
+        // resolves `:99` and `managed_user` (`alice`), never dead `:100`, and clears mismatched Wayland names.
         let managed_root_x99_with_dead_user_socks = vec![
-            LinuxX11SocketInfo { display_num: 99, uid: 0, accessible: true },
-            LinuxX11SocketInfo { display_num: 100, uid: 1000, accessible: false },
-            LinuxX11SocketInfo { display_num: 101, uid: 1000, accessible: false },
-            LinuxX11SocketInfo { display_num: 102, uid: 1000, accessible: false },
+            LinuxX11SocketInfo { display_num: 99, uid: 0, status: LinuxX11ProbeStatus::AnonymousOk },
+            LinuxX11SocketInfo { display_num: 100, uid: 1000, status: LinuxX11ProbeStatus::Dead },
+            LinuxX11SocketInfo { display_num: 101, uid: 1000, status: LinuxX11ProbeStatus::Dead },
+            LinuxX11SocketInfo { display_num: 102, uid: 1000, status: LinuxX11ProbeStatus::Dead },
+        ];
+        let run_users_alice_with_wl = vec![
+            LinuxRunUserSessionInfo {
+                uid: 1000,
+                has_bus: true,
+                wayland_sockets: vec!["wayland-0".to_string()],
+            },
+            LinuxRunUserSessionInfo {
+                uid: 1001,
+                has_bus: true,
+                wayland_sockets: vec!["wayland-0".to_string()],
+            },
         ];
         let managed_plan = resolve_linux_desktop_session_with(
             true,
@@ -7064,7 +7522,7 @@ mod tests {
             Some(99),
             Some("alice"),
             &managed_root_x99_with_dead_user_socks,
-            &run_users,
+            &run_users_alice_with_wl,
             None,
             lookup_uid,
             lookup_name,
@@ -7074,8 +7532,12 @@ mod tests {
         assert_eq!(managed_plan.display.as_deref(), Some(":99"));
         assert_eq!(managed_plan.user.as_ref().map(|u| u.name.as_str()), Some("alice"));
         assert!(managed_plan.managed_display_selected);
+        assert!(
+            managed_plan.wayland_display.is_none(),
+            "managed X11 plan must not emit mismatched /run/user Wayland basename"
+        );
 
-        // Explicit DISPLAY=:99 matching accessible managed root display `:99` also succeeds,
+        // Explicit DISPLAY=:99 matching alive managed root display `:99` also succeeds,
         // while Case B above (DISPLAY=:0, uid=0, managed_display=None) continues to fail closed.
         let explicit_managed_plan = resolve_linux_desktop_session_with(
             true,
@@ -7110,7 +7572,7 @@ mod tests {
             None,
             Some(99),
             None,
-            &[LinuxX11SocketInfo { display_num: 99, uid: 0, accessible: true }],
+            &[LinuxX11SocketInfo { display_num: 99, uid: 0, status: LinuxX11ProbeStatus::AnonymousOk }],
             &[],
             None,
             |_| None,
@@ -7119,11 +7581,11 @@ mod tests {
         );
         assert_eq!(no_non_root_user, Err("linux_no_active_desktop_user"));
 
-        // Case I: Unset DISPLAY with ONLY dead (accessible=false) user X11 sockets NEVER assigns `:100`;
+        // Case I: Unset DISPLAY with ONLY dead user X11 sockets NEVER assigns `:100`;
         // falls through to Wayland if available, headless if allowed, or fails closed when graphical is required.
         let dead_only_x11 = vec![
-            LinuxX11SocketInfo { display_num: 100, uid: 1000, accessible: false },
-            LinuxX11SocketInfo { display_num: 101, uid: 1000, accessible: false },
+            LinuxX11SocketInfo { display_num: 100, uid: 1000, status: LinuxX11ProbeStatus::Dead },
+            LinuxX11SocketInfo { display_num: 101, uid: 1000, status: LinuxX11ProbeStatus::Dead },
         ];
         let wayland_fallthrough = resolve_linux_desktop_session_with(
             true,
@@ -7150,6 +7612,85 @@ mod tests {
         assert!(wayland_fallthrough.display.is_none(), "dead X11 must never be picked");
         assert_eq!(wayland_fallthrough.wayland_display.as_deref(), Some("wayland-0"));
         assert_eq!(wayland_fallthrough.user.as_ref().map(|u| u.name.as_str()), Some("bob"));
+
+        // Explicit WAYLAND_DISPLAY must NOT attach a Dead X11 socket owned by the same UID,
+        // and MUST attach an AliveAuthRequired user X11 socket cleanly.
+        let dead_bob_x11 = vec![LinuxX11SocketInfo {
+            display_num: 100,
+            uid: 1001,
+            status: LinuxX11ProbeStatus::Dead,
+        }];
+        let wl_with_dead_x11 = resolve_linux_desktop_session_with(
+            true,
+            0,
+            true,
+            false,
+            None,
+            Some("wayland-0"),
+            Some("/run/user/1001"),
+            None,
+            None,
+            &dead_bob_x11,
+            &run_users,
+            None,
+            lookup_uid,
+            lookup_name,
+            || None,
+        )
+        .unwrap();
+        assert!(
+            wl_with_dead_x11.display.is_none(),
+            "explicit WAYLAND_DISPLAY must never attach dead X11 socket"
+        );
+        assert_eq!(wl_with_dead_x11.wayland_display.as_deref(), Some("wayland-0"));
+
+        // Active Xorg requiring Xauthority (`AliveAuthRequired`) IS preserved in auto, explicit DISPLAY, and WAYLAND_DISPLAY attach.
+        let auth_required_alice_x11 = vec![LinuxX11SocketInfo {
+            display_num: 0,
+            uid: 1000,
+            status: LinuxX11ProbeStatus::AliveAuthRequired,
+        }];
+        let auto_auth_x11 = resolve_linux_desktop_session_with(
+            true,
+            0,
+            true,
+            false,
+            None,
+            None,
+            None,
+            None,
+            None,
+            &auth_required_alice_x11,
+            &run_users_alice_with_wl,
+            None,
+            lookup_uid,
+            lookup_name,
+            || None,
+        )
+        .unwrap();
+        assert_eq!(auto_auth_x11.display.as_deref(), Some(":0"));
+        assert_eq!(auto_auth_x11.user.as_ref().map(|u| u.name.as_str()), Some("alice"));
+
+        let wl_attach_auth_x11 = resolve_linux_desktop_session_with(
+            true,
+            0,
+            true,
+            false,
+            None,
+            Some("wayland-0"),
+            Some("/run/user/1000"),
+            None,
+            None,
+            &auth_required_alice_x11,
+            &run_users_alice_with_wl,
+            None,
+            lookup_uid,
+            lookup_name,
+            || None,
+        )
+        .unwrap();
+        assert_eq!(wl_attach_auth_x11.display.as_deref(), Some(":0"));
+        assert_eq!(wl_attach_auth_x11.wayland_display.as_deref(), Some("wayland-0"));
 
         let dead_gui_err = resolve_linux_desktop_session_with(
             true,
@@ -7192,6 +7733,168 @@ mod tests {
     }
 
     #[cfg(unix)]
+    #[tokio::test]
+    async fn linux_x11_probe_distinguishes_dead_auth_required_and_anonymous_and_env_assembly_keeps_user_bus() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::net::UnixListener;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let sock_dir_guard = crate::remote_desktop::ipc::ShortUdsTestDir::new_in_short_tmp(20);
+        let sock_dir = sock_dir_guard.path();
+
+        // 1. Dead socket X100 (unbound or closed listener).
+        let dead_sock = sock_dir.join("X100");
+        {
+            let _l = UnixListener::bind(&dead_sock).unwrap();
+        }
+        // X100 file remains on disk, nobody listening -> Dead.
+        assert_eq!(
+            crate::remote_desktop::ipc::probe_x11_display_status(&dead_sock).await,
+            crate::remote_desktop::ipc::X11DisplayProbeStatus::Dead
+        );
+
+        // 2. Auth-required live X11 socket X0 (replies status byte 0).
+        let auth_sock = sock_dir.join("X0");
+        let auth_listener = tokio::net::UnixListener::bind(&auth_sock).unwrap();
+        let auth_task = tokio::spawn(async move {
+            while let Ok((mut s, _)) = auth_listener.accept().await {
+                let mut req = [0u8; 12];
+                let _ = s.read(&mut req).await;
+                let _ = s.write_all(&[0, 0, 11, 0, 0, 0, 0, 0]).await;
+            }
+        });
+
+        // 3. Anonymous-ok live X11 socket X99 (replies status byte 1).
+        let anon_sock = sock_dir.join("X99");
+        let anon_listener = tokio::net::UnixListener::bind(&anon_sock).unwrap();
+        let anon_task = tokio::spawn(async move {
+            while let Ok((mut s, _)) = anon_listener.accept().await {
+                let mut req = [0u8; 12];
+                let _ = s.read(&mut req).await;
+                let _ = s.write_all(&[1, 0, 11, 0, 0, 0, 0, 0]).await;
+            }
+        });
+
+        let statuses = crate::remote_desktop::ipc::probe_x11_display_statuses(sock_dir).await;
+        assert_eq!(
+            statuses.get(&100),
+            Some(&crate::remote_desktop::ipc::X11DisplayProbeStatus::Dead)
+        );
+        assert_eq!(
+            statuses.get(&0),
+            Some(&crate::remote_desktop::ipc::X11DisplayProbeStatus::AliveAuthRequired)
+        );
+        assert_eq!(
+            statuses.get(&99),
+            Some(&crate::remote_desktop::ipc::X11DisplayProbeStatus::AnonymousOk)
+        );
+        // Remote desktop IPC accessible list still only includes AnonymousOk displays!
+        let anon_list = crate::remote_desktop::ipc::accessible_x11_display_numbers(sock_dir).await;
+        assert_eq!(anon_list, vec![99]);
+        auth_task.abort();
+        anon_task.abort();
+
+        // 4. Dual-runtime-dir env assembly test:
+        // Managed XDG_RUNTIME_DIR (`/run/imcodes-desktop`) contains a fake non-socket `bus` file;
+        // `/run/user/<uid>` contains `wayland-0` and a real Unix domain socket `bus`.
+        let tmp = crate::remote_desktop::ipc::ShortUdsTestDir::new_in_short_tmp(24);
+        let my_uid = unsafe { libc::geteuid() };
+        let my_gid = unsafe { libc::getegid() };
+        let home_dir = tmp.path().join("home");
+        let managed_rt = tmp.path().join("managed");
+        let run_user_root = tmp.path().join("run_user");
+        let user_rt = run_user_root.join(my_uid.to_string());
+        std::fs::create_dir_all(&home_dir).unwrap();
+        std::fs::create_dir_all(&managed_rt).unwrap();
+        std::fs::create_dir_all(&user_rt).unwrap();
+        std::fs::set_permissions(&managed_rt, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(&user_rt, std::fs::Permissions::from_mode(0o700)).unwrap();
+        // Fake plain file `bus` in managed dir + real Unix socket `bus` in user runtime dir.
+        std::fs::write(managed_rt.join("bus"), b"not-a-dbus-socket").unwrap();
+        let user_bus_sock = user_rt.join("bus");
+        let _user_bus_listener = UnixListener::bind(&user_bus_sock).unwrap();
+        std::fs::write(home_dir.join(".Xauthority"), b"cookie").unwrap();
+
+        let prof = crate::remote_desktop::linux_desktop::LinuxDesktopUserProfile {
+            name: "alice".to_string(),
+            uid: my_uid,
+            gid: my_gid,
+            home: home_dir.to_string_lossy().into_owned(),
+        };
+        let plan = LinuxDesktopSessionPlan {
+            user: Some(prof),
+            display: Some(":99".to_string()),
+            // Even if a plan somehow carried a Wayland name, managed X11 env assembly must drop it.
+            wayland_display: Some("wayland-0".to_string()),
+            xdg_runtime_dir: Some(user_rt.to_string_lossy().into_owned()),
+            clear_inherited_display_env: true,
+            managed_display_selected: true,
+        };
+        let mut inherited = HashMap::new();
+        inherited.insert("WAYLAND_DISPLAY".to_string(), "wayland-0".to_string());
+        let ctx = assemble_linux_desktop_env_with(
+            &inherited,
+            &plan,
+            true,
+            true,
+            Some(&managed_rt),
+            &run_user_root,
+        )
+        .unwrap();
+        assert_eq!(ctx.env.get("DISPLAY").map(String::as_str), Some(":99"));
+        assert!(
+            !ctx.env.contains_key("WAYLAND_DISPLAY"),
+            "managed X11 env must not retain mismatched WAYLAND_DISPLAY: {:?}",
+            ctx.env.get("WAYLAND_DISPLAY")
+        );
+        assert_eq!(
+            ctx.env.get("XDG_RUNTIME_DIR").map(String::as_str),
+            Some(managed_rt.to_string_lossy().as_ref())
+        );
+        assert_eq!(
+            ctx.env.get("DBUS_SESSION_BUS_ADDRESS").map(String::as_str),
+            Some(format!("unix:path={}", user_bus_sock.display()).as_str()),
+            "must prefer real /run/user/<uid>/bus socket over fake managed bus file"
+        );
+        assert_eq!(
+            ctx.env.get("XAUTHORITY").map(String::as_str),
+            Some(home_dir.join(".Xauthority").to_string_lossy().as_ref())
+        );
+
+        // When user bus is absent and managed runtime dir still only has a plain non-socket `bus`, DBUS stays unset.
+        drop(_user_bus_listener);
+        let _ = std::fs::remove_file(&user_bus_sock);
+        let ctx_no_socket = assemble_linux_desktop_env_with(
+            &HashMap::new(),
+            &plan,
+            true,
+            true,
+            Some(&managed_rt),
+            &run_user_root,
+        )
+        .unwrap();
+        assert!(!ctx_no_socket.env.contains_key("DBUS_SESSION_BUS_ADDRESS"));
+
+        // When user bus is absent and managed runtime dir has a real Unix socket `bus`, fall back to it.
+        let _ = std::fs::remove_file(managed_rt.join("bus"));
+        let managed_bus_sock = managed_rt.join("bus");
+        let _managed_bus_listener = UnixListener::bind(&managed_bus_sock).unwrap();
+        let ctx_managed_bus = assemble_linux_desktop_env_with(
+            &HashMap::new(),
+            &plan,
+            true,
+            true,
+            Some(&managed_rt),
+            &run_user_root,
+        )
+        .unwrap();
+        assert_eq!(
+            ctx_managed_bus.env.get("DBUS_SESSION_BUS_ADDRESS").map(String::as_str),
+            Some(format!("unix:path={}", managed_bus_sock.display()).as_str())
+        );
+    }
+
+    #[cfg(unix)]
     #[test]
     fn linux_snap_wrapper_rejection_and_playwright_chromium_trust_boundaries() {
         use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
@@ -7206,16 +7909,17 @@ mod tests {
             );
         }
 
-        let dir = std::env::temp_dir().join(format!("imcodes_pw_snap_{}", Uuid::new_v4()));
+        let raw_dir = std::env::temp_dir().join(format!("imcodes_pw_snap_{}", Uuid::new_v4()));
         struct DirDrop(PathBuf);
         impl Drop for DirDrop {
             fn drop(&mut self) {
                 let _ = std::fs::remove_dir_all(&self.0);
             }
         }
-        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(&raw_dir).unwrap();
+        std::fs::set_permissions(&raw_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let dir = std::fs::canonicalize(&raw_dir).unwrap();
         let _dir_guard = DirDrop(dir.clone());
-        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
 
         // 2. Snap symlink + shebang wrapper detection.
         let snap_link = dir.join("chromium-link");
@@ -7230,13 +7934,13 @@ mod tests {
         .unwrap();
         std::fs::set_permissions(&snap_script, std::fs::Permissions::from_mode(0o755)).unwrap();
         assert!(is_linux_snap_browser_wrapper(&snap_script));
-        assert!(!is_usable_linux_auto_browser(&snap_script));
+        assert!(!is_usable_linux_auto_browser(&snap_script, None));
 
         let real_bin = dir.join("real-chromium");
         std::fs::write(&real_bin, b"\x7fELFdummy-binary").unwrap();
         std::fs::set_permissions(&real_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
         assert!(!is_linux_snap_browser_wrapper(&real_bin));
-        assert!(is_usable_linux_auto_browser(&real_bin));
+        assert!(is_usable_linux_auto_browser(&real_bin, None));
 
         // Explicit executablePath preserves direct override even if it resembles a wrapper.
         let mut explicit_args = Map::new();
@@ -7292,7 +7996,9 @@ mod tests {
         )
         .unwrap();
 
-        let my_uid = std::fs::metadata(&new_exe).unwrap().uid();
+        let my_meta = std::fs::metadata(&new_exe).unwrap();
+        let my_uid = my_meta.uid();
+        let my_gid = my_meta.gid();
         let found = find_playwright_chromium_executable_with(
             None,
             Some(&target_home.to_string_lossy()),
@@ -7300,6 +8006,7 @@ mod tests {
             None,
             None,
             Some(my_uid),
+            Some((my_uid, my_gid)),
         )
         .expect("trusted chromium-1234 under target user home should resolve");
         assert_eq!(found, std::fs::canonicalize(&new_exe).unwrap());
@@ -7312,6 +8019,7 @@ mod tests {
             None,
             None,
             Some(my_uid.saturating_add(1)),
+            Some((my_uid.saturating_add(1), my_gid.saturating_add(1))),
         )
         .is_none());
 
@@ -7329,9 +8037,177 @@ mod tests {
             None,
             None,
             Some(my_uid),
+            Some((my_uid, my_gid)),
         )
         .unwrap();
         assert_eq!(found_after_symlink, std::fs::canonicalize(&new_exe).unwrap());
+
+        // 5. Symlinked TMPDIR alias (macOS `/var/folders` or Linux symlink TMPDIR):
+        // canonicalizing the temp fixture root keeps production symlink/ancestor rules strict while resolving cleanly.
+        let symlink_alias_parent = dir.join("tmp_alias");
+        symlink(&target_home, &symlink_alias_parent).unwrap();
+        let uncanon_home = symlink_alias_parent.clone();
+        assert!(
+            find_playwright_chromium_executable_with(
+                None,
+                Some(&uncanon_home.to_string_lossy()),
+                Some("/nonexistent_root_home"),
+                None,
+                None,
+                Some(my_uid),
+                Some((my_uid, my_gid)),
+            )
+            .is_none(),
+            "production ancestor trust must keep rejecting symlinked cache ancestors"
+        );
+        let canon_home = std::fs::canonicalize(&uncanon_home).unwrap();
+        let canon_found = find_playwright_chromium_executable_with(
+            None,
+            Some(&canon_home.to_string_lossy()),
+            Some("/nonexistent_root_home"),
+            None,
+            None,
+            Some(my_uid),
+            Some((my_uid, my_gid)),
+        )
+        .unwrap();
+        assert_eq!(canon_found, std::fs::canonicalize(&new_exe).unwrap());
+
+        // 6. Root-daemon dropping privileges to target desktop user `(1000, 1000)`:
+        // Newer root-private `chromium-9000` under `/root/.cache/ms-playwright` (mode 0700) MUST be skipped
+        // in favor of older reachable `chromium-1234` under `/home/k/.cache/ms-playwright` (mode 0755),
+        // while a world-traversable `0755` root-owned shared cache (`chromium-8000`) remains usable.
+        let dir_meta = |uid: u32, gid: u32, mode: u32| UnixPathTrustMeta {
+            uid,
+            gid,
+            mode,
+            is_symlink: false,
+            is_dir: true,
+            is_file: false,
+        };
+        let file_meta = |uid: u32, gid: u32, mode: u32| UnixPathTrustMeta {
+            uid,
+            gid,
+            mode,
+            is_symlink: false,
+            is_dir: false,
+            is_file: true,
+        };
+        let root_pw = Path::new("/root/.cache/ms-playwright");
+        let user_pw = Path::new("/home/k/.cache/ms-playwright");
+        let shared_pw = Path::new("/opt/pw");
+        let stat_sim = |allow_shared: bool| {
+            move |p: &Path| -> Option<UnixPathTrustMeta> {
+                match p.to_string_lossy().as_ref() {
+                    "/" | "/home" | "/opt" => Some(dir_meta(0, 0, 0o755)),
+                    "/root" => Some(dir_meta(0, 0, 0o700)),
+                    "/root/.cache"
+                    | "/root/.cache/ms-playwright"
+                    | "/root/.cache/ms-playwright/chromium-9000"
+                    | "/root/.cache/ms-playwright/chromium-9000/chrome-linux64" => {
+                        Some(dir_meta(0, 0, 0o755))
+                    }
+                    "/root/.cache/ms-playwright/chromium-9000/chrome-linux64/chrome" => {
+                        Some(file_meta(0, 0, 0o755))
+                    }
+                    "/home/k"
+                    | "/home/k/.cache"
+                    | "/home/k/.cache/ms-playwright"
+                    | "/home/k/.cache/ms-playwright/chromium-1234"
+                    | "/home/k/.cache/ms-playwright/chromium-1234/chrome-linux64" => {
+                        Some(dir_meta(1000, 1000, 0o755))
+                    }
+                    "/home/k/.cache/ms-playwright/chromium-1234/chrome-linux64/chrome" => {
+                        Some(file_meta(1000, 1000, 0o755))
+                    }
+                    "/opt/pw"
+                    | "/opt/pw/chromium-8000"
+                    | "/opt/pw/chromium-8000/chrome-linux64"
+                        if allow_shared =>
+                    {
+                        Some(dir_meta(0, 0, 0o755))
+                    }
+                    "/opt/pw/chromium-8000/chrome-linux64/chrome" if allow_shared => {
+                        Some(file_meta(0, 0, 0o755))
+                    }
+                    _ => None,
+                }
+            }
+        };
+        let picked_for_k = find_playwright_chromium_executable_with_ops(
+            None,
+            Some("/home/k"),
+            Some("/root"),
+            None,
+            None,
+            Some(1000),
+            Some((1000, 1000)),
+            |r| r == root_pw || r == user_pw,
+            |r| {
+                if r == root_pw {
+                    vec!["chromium-9000".to_string()]
+                } else if r == user_pw {
+                    vec!["chromium-1234".to_string()]
+                } else {
+                    Vec::new()
+                }
+            },
+            stat_sim(false),
+            |p| Some(p.to_path_buf()),
+        );
+        assert_eq!(
+            picked_for_k,
+            Some(PathBuf::from(
+                "/home/k/.cache/ms-playwright/chromium-1234/chrome-linux64/chrome"
+            )),
+            "must skip unreachable root-private 0700 cache even at higher revision"
+        );
+
+        let picked_shared = find_playwright_chromium_executable_with_ops(
+            None,
+            Some("/home/k"),
+            Some("/root"),
+            Some("/opt/pw"),
+            None,
+            Some(1000),
+            Some((1000, 1000)),
+            |r| r == root_pw || r == user_pw || r == shared_pw,
+            |r| {
+                if r == root_pw {
+                    vec!["chromium-9000".to_string()]
+                } else if r == shared_pw {
+                    vec!["chromium-8000".to_string()]
+                } else if r == user_pw {
+                    vec!["chromium-1234".to_string()]
+                } else {
+                    Vec::new()
+                }
+            },
+            stat_sim(true),
+            |p| Some(p.to_path_buf()),
+        );
+        assert_eq!(
+            picked_shared,
+            Some(PathBuf::from(
+                "/opt/pw/chromium-8000/chrome-linux64/chrome"
+            )),
+            "shared 0755 root cache reachable by target user must remain eligible"
+        );
+
+        // System auto-browser helper also skips unreachable root-private binaries for `(1000, 1000)` while allowing `(0, 0)`.
+        let root_private_chrome = Path::new("/root/.cache/ms-playwright/chromium-9000/chrome-linux64/chrome");
+        assert!(!is_usable_linux_auto_browser_with(
+            root_private_chrome,
+            Some((1000, 1000)),
+            stat_sim(false),
+            |p| Some(p.to_path_buf()),
+        ));
+        assert!(is_usable_linux_auto_browser_with(
+            root_private_chrome,
+            Some((0, 0)),
+            stat_sim(false),
+            |p| Some(p.to_path_buf()),
+        ));
     }
 
     #[cfg(unix)]
