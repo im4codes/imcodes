@@ -9467,9 +9467,20 @@ describe('CodexSdkProvider normalChannel startup serialization', () => {
         context_window: 458_000,
         effective_context_window_percent: 100,
         auto_compact_token_limit: 412_200,
-        tool_mode: 'code_mode_only',
+        tool_mode: 'direct',
+        supports_search_tool: true,
+        shell_type: 'unified_exec',
+        apply_patch_tool_type: 'freeform',
+        web_search_tool_type: 'text_and_image',
+        supports_image_detail_original: true,
+        include_skills_usage_instructions: false,
+        include_plugin_usage_instructions: false,
+        include_apps_usage_instructions: false,
+        support_verbosity: true,
+        default_verbosity: 'low',
         base_instructions: '',
       });
+      expect(doc1.models[0]).not.toHaveProperty('use_responses_lite');
 
       child.emits({
         method: 'turn/completed',
@@ -9498,7 +9509,7 @@ describe('CodexSdkProvider normalChannel startup serialization', () => {
             providerId: 'env_provider',
             baseUrl: 'https://env.example.com/v1',
             wireApi: 'responses',
-            codexToolMode: 'direct',
+            codexToolMode: 'code_mode_only',
           },
         },
       });
@@ -9508,7 +9519,10 @@ describe('CodexSdkProvider normalChannel startup serialization', () => {
       expect(cfg3.model_context_window).toBe(333_000);
       expect(cfg3.model_auto_compact_token_limit).toBe(299_700);
       const doc3 = JSON.parse(readFileSync(cfg3.model_catalog_json, 'utf8'));
-      expect(doc3.models[0].tool_mode).toBe('direct');
+      expect(doc3.models[0]).toMatchObject({
+        tool_mode: 'code_mode_only',
+        supports_search_tool: false,
+      });
     } finally {
       await provider.disconnect();
       vi.unstubAllEnvs();
@@ -9555,11 +9569,12 @@ describe('CodexSdkProvider normalChannel startup serialization', () => {
         slug: 'sc117-custom-no-window',
         context_window: 258_400,
         auto_compact_token_limit: 232_560,
-        tool_mode: 'code_mode_only',
+        tool_mode: 'direct',
+        supports_search_tool: true,
       });
 
       // 1b) Custom Codex-prefixed models (e.g. codex-team-model) without contextWindow/codexToolMode
-      // must STILL generate a catalog with 258400 + code_mode_only (never treated as built-in by prefix)
+      // must STILL generate a catalog with 258400 + direct + supports_search_tool: true (never treated as built-in by prefix)
       await provider.createSession({
         sessionKey: 'route-custom-codex-prefix',
         cwd: '/tmp/project',
@@ -9585,7 +9600,8 @@ describe('CodexSdkProvider normalChannel startup serialization', () => {
         slug: 'codex-team-model',
         context_window: 258_400,
         auto_compact_token_limit: 232_560,
-        tool_mode: 'code_mode_only',
+        tool_mode: 'direct',
+        supports_search_tool: true,
       });
 
       // 2) Built-in gpt-6-luna without contextWindow or codexToolMode preserves Codex native catalog
@@ -9634,6 +9650,7 @@ describe('CodexSdkProvider normalChannel startup serialization', () => {
         context_window: 258_400,
         auto_compact_token_limit: 232_560,
         tool_mode: 'direct',
+        supports_search_tool: true,
       });
     } finally {
       await provider.disconnect();

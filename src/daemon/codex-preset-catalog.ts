@@ -8,7 +8,7 @@ import { getCodexHome } from '../util/codex-rollout-path.js';
 import { resolveImcodesHome } from '../util/windows-daemon-lock.js';
 
 export const CODEX_DEFAULT_CATALOG_AUTO_COMPACT_RATIO = 0.9;
-export const CODEX_DEFAULT_TOOL_MODE: CcPresetCodexToolMode = 'code_mode_only';
+export const CODEX_DEFAULT_TOOL_MODE: CcPresetCodexToolMode = 'direct';
 export const CODEX_DEFAULT_CONTEXT_WINDOW = 258_400;
 
 const STATIC_BUILT_IN_CODEX_MODEL_IDS = new Set(
@@ -109,7 +109,7 @@ export function shouldGenerateCodexPresetCatalog(params: {
   // model/list, or cached models_cache.json slugs) retain Codex's native
   // catalog when neither contextWindow nor codexToolMode is overridden. Custom
   // slugs—even Codex-prefixed ones like `codex-team-model`—must still get a
-  // generated catalog with explicit window & code_mode_only defaults.
+  // generated catalog with explicit window & direct defaults.
   const knownBuiltIns = buildKnownBuiltInCodexModelSet(params.builtInModels, params.env);
   return params.models.some((modelId) => {
     const normalized = modelId.trim().toLowerCase();
@@ -135,13 +135,21 @@ export interface CodexCatalogModelEntry {
   description: string;
   default_reasoning_level: 'medium';
   supported_reasoning_levels: CodexCatalogReasoningLevel[];
-  shell_type: 'shell_command';
+  shell_type: 'unified_exec';
   visibility: 'list';
   supported_in_api: boolean;
   priority: number;
   input_modalities: ['text', 'image'];
   base_instructions: string;
+  apply_patch_tool_type: 'freeform';
+  web_search_tool_type: 'text_and_image';
+  supports_image_detail_original: boolean;
+  include_skills_usage_instructions: boolean;
+  include_plugin_usage_instructions: boolean;
+  include_apps_usage_instructions: boolean;
   support_verbosity: boolean;
+  default_verbosity: 'low';
+  supports_search_tool: boolean;
   supports_reasoning_summaries: boolean;
   supports_parallel_tool_calls: boolean;
   experimental_supported_tools: string[];
@@ -179,13 +187,21 @@ export function buildCodexPresetCatalogDocument(params: {
       description: `Custom model ${slug}`,
       default_reasoning_level: 'medium',
       supported_reasoning_levels: DEFAULT_SUPPORTED_REASONING_LEVELS,
-      shell_type: 'shell_command',
+      shell_type: 'unified_exec',
       visibility: 'list',
       supported_in_api: true,
       priority: index,
       input_modalities: ['text', 'image'],
       base_instructions: '',
-      support_verbosity: false,
+      apply_patch_tool_type: 'freeform',
+      web_search_tool_type: 'text_and_image',
+      supports_image_detail_original: true,
+      include_skills_usage_instructions: false,
+      include_plugin_usage_instructions: false,
+      include_apps_usage_instructions: false,
+      support_verbosity: true,
+      default_verbosity: 'low',
+      supports_search_tool: toolMode === 'direct',
       supports_reasoning_summaries: true,
       supports_parallel_tool_calls: true,
       experimental_supported_tools: [],

@@ -1549,7 +1549,7 @@ experimental_bearer_token = "sk-slash-1"
       });
       const pathB = ensureCodexPresetCatalogFileSync({
         models: ['model-b'],
-        codexToolMode: 'direct',
+        codexToolMode: 'code_mode_only',
       });
 
       expect(pathA).toBeTruthy();
@@ -1564,15 +1564,27 @@ experimental_bearer_token = "sk-slash-1"
         context_window: 458_000,
         effective_context_window_percent: 100,
         auto_compact_token_limit: 412_200,
-        tool_mode: 'code_mode_only',
+        tool_mode: 'direct',
+        supports_search_tool: true,
+        shell_type: 'unified_exec',
+        apply_patch_tool_type: 'freeform',
+        web_search_tool_type: 'text_and_image',
+        supports_image_detail_original: true,
+        include_skills_usage_instructions: false,
+        include_plugin_usage_instructions: false,
+        include_apps_usage_instructions: false,
+        support_verbosity: true,
+        default_verbosity: 'low',
         base_instructions: '',
       });
+      expect(docA.models[0]).not.toHaveProperty('use_responses_lite');
       expect(docB.models[0]).toMatchObject({
         slug: 'model-b',
         context_window: 258_400,
         effective_context_window_percent: 100,
         auto_compact_token_limit: 232_560,
-        tool_mode: 'direct',
+        tool_mode: 'code_mode_only',
+        supports_search_tool: false,
       });
       expect(ensureCodexPresetCatalogFileSync({ models: [], contextWindow: 458_000 })).toBeUndefined();
       expect(shouldGenerateCodexPresetCatalog({ models: ['gpt-6-luna'] })).toBe(false);
