@@ -8,6 +8,7 @@ import {
   readFileSync,
   readlinkSync,
   realpathSync,
+  renameSync,
   rmSync,
   symlinkSync,
   writeFileSync,
@@ -1271,5 +1272,239 @@ describe('migrateDaemonWorktrees & CLI `imcodes worktrees migrate`', () => {
     releaseMig();
     const res = await migPromise;
     expect(res.ok).toBe(true);
+  });
+
+  it('recovers cross-device staged publish across mkdir-placeholder and post-rename interrupts, and fails closed when moved target is offline', async () => {
+    const home = makeTempDir('imcodes-wt-xdevrec-');
+    const stateDir = join(home, 'state');
+    const sourceRoot = join(stateDir, 'worktrees');
+    const targetRoot = join(home, 'target-xdevrec');
+    mkdirSync(sourceRoot, { recursive: true });
+
+    vi.stubEnv('HOME', home);
+    vi.stubEnv('IMCODES_HOME', stateDir);
+    vi.stubEnv('IMCODES_WORKTREES_ROOT', '');
+    delete process.env['IMCODES_WORKTREES_ROOT'];
+
+    const createPairedDb = (sample: ReturnType<typeof createSampleGitRepoWithWorktree>) => {
+      const db = new DatabaseSync(join(stateDir, 'task-pairs.sqlite'));
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS task_pairs (
+          project TEXT NOT NULL,
+          task_id TEXT NOT NULL,
+          state_json TEXT NOT NULL,
+          updated_at INTEGER NOT NULL,
+          PRIMARY KEY (project, task_id)
+        );
+      `);
+      db.prepare('INSERT OR REPLACE INTO task_pairs (project, task_id, state_json, updated_at) VALUES (?, ?, ?, ?)').run(
+        sample.projectName,
+        sample.taskId,
+        JSON.stringify({
+          taskId: sample.taskId,
+          workspace: { kind: 'worktree', path: sample.repoPath, workingDir: sample.repoPath },
+          material: { worktree: sample.repoPath },
+        }),
+        Date.now(),
+      );
+      db.close();
+    };
+
+    const runCrashAtStage = async (stage: 'after_mkdir_placeholder' | 'after_staging_rename', tRoot: string) => {
+      const script = `
+        import { migrateDaemonWorktrees } from ${JSON.stringify(resolve('src/daemon/worktrees-migration.ts'))};
+        await migrateDaemonWorktrees(
+          { targetRoot: ${JSON.stringify(tRoot)} },
+          {
+            forceCrossDeviceFallback: true,
+            onStageTransition: async (s) => {
+              if (s === ${JSON.stringify(stage)}) process.exit(89);
+            },
+          },
+        );
+      `;
+      const exit = await new Promise<{ code: number }>((done) => {
+        const child = execFile(
+          process.execPath,
+          ['--import', 'tsx', '--input-type=module', '-e', script],
+          { env: { ...process.env, HOME: home, IMCODES_HOME: stateDir, IMCODES_WORKTREES_ROOT: '' }, timeout: 30_000 },
+          (error) => done({ code: error && typeof error.code === 'number' ? error.code : (error ? 1 : 0) }),
+        );
+        child.stdin?.end();
+      });
+      expect(exit.code).toBe(89);
+      for (const lockFile of [join(stateDir, 'worktrees-migration.lock'), join(sourceRoot, '.supervision-worktree-gc.lock')]) {
+        const parsedLock = JSON.parse(readFileSync(lockFile, 'utf8')) as Record<string, unknown>;
+        writeFileSync(lockFile, JSON.stringify({ ...parsedLock, startedAt: 0 }), 'utf8');
+      }
+    };
+
+    // Boundary A: crash right after rename(stagingDst, dstRepo) before rename(srcRepo, stagingBackup)
+    const sampleA = createSampleGitRepoWithWorktree(home, sourceRoot, { projectName: 'projA', taskId: 'tsk_xdev_pub' });
+    writeFileSync(join(sampleA.repoPath, 'untracked.txt'), 'keep me\n', 'utf8');
+    createPairedDb(sampleA);
+    await runCrashAtStage('after_staging_rename', targetRoot);
+
+    const movedA = join(targetRoot, sampleA.projectName, sampleA.sessionName, sampleA.assignmentId, 'repo');
+    expect(existsSync(sampleA.repoPath)).toBe(true);
+    expect(existsSync(movedA)).toBe(true);
+    expect(readFileSync(join(movedA, 'untracked.txt'), 'utf8')).toBe('keep me\n');
+
+    const { migrateDaemonWorktrees } = await import('../../src/daemon/worktrees-migration.js');
+    const retryA = await migrateDaemonWorktrees({ targetRoot, updateConfig: false });
+    expect(retryA.ok).toBe(true);
+    expect(retryA.migrated[0]!.method).toBe('recovered');
+    expect(retryA.dbUpdatedPairs).toBe(1);
+    expect(existsSync(sampleA.repoPath)).toBe(false);
+    expect(existsSync(sampleA.metadataPath)).toBe(false);
+    expect(runGit(sampleA.mainRepo, ['worktree', 'list', '--porcelain'])).toContain(realpathSync(movedA));
+    expect(readFileSync(join(movedA, 'untracked.txt'), 'utf8')).toBe('keep me\n');
+
+    // Boundary B: crash right after mkdir(dstRepo) empty placeholder before rename(stagingDst, dstRepo)
+    const targetB = join(home, 'target-xdevrec-b');
+    const sampleB = createSampleGitRepoWithWorktree(home, sourceRoot, { projectName: 'projB', taskId: 'tsk_xdev_mk' });
+    createPairedDb(sampleB);
+    await runCrashAtStage('after_mkdir_placeholder', targetB);
+
+    const movedB = join(targetB, sampleB.projectName, sampleB.sessionName, sampleB.assignmentId, 'repo');
+    const retryB = await migrateDaemonWorktrees({ targetRoot: targetB, updateConfig: false });
+    expect(retryB.ok).toBe(true);
+    expect(retryB.migrated[0]!.method).toBe('recovered');
+    expect(retryB.dbUpdatedPairs).toBe(1);
+    expect(existsSync(sampleB.repoPath)).toBe(false);
+    expect(existsSync(movedB)).toBe(true);
+    expect(runGit(sampleB.mainRepo, ['worktree', 'list', '--porcelain'])).toContain(realpathSync(movedB));
+  });
+
+  it('fails closed when a moved target volume goes offline before DB update and cleanup, then completes once online', async () => {
+    const home = makeTempDir('imcodes-wt-offline-');
+    const stateDir = join(home, 'state');
+    const sourceRoot = join(stateDir, 'worktrees');
+    const targetC = join(home, 'target-xdevrec-c');
+    mkdirSync(sourceRoot, { recursive: true });
+
+    vi.stubEnv('HOME', home);
+    vi.stubEnv('IMCODES_HOME', stateDir);
+    vi.stubEnv('IMCODES_WORKTREES_ROOT', '');
+    delete process.env['IMCODES_WORKTREES_ROOT'];
+
+    const sampleC = createSampleGitRepoWithWorktree(home, sourceRoot, { projectName: 'projC', taskId: 'tsk_xdev_off' });
+    const dbC = new DatabaseSync(join(stateDir, 'task-pairs.sqlite'));
+    dbC.exec(`
+      CREATE TABLE IF NOT EXISTS task_pairs (
+        project TEXT NOT NULL,
+        task_id TEXT NOT NULL,
+        state_json TEXT NOT NULL,
+        updated_at INTEGER NOT NULL,
+        PRIMARY KEY (project, task_id)
+      );
+    `);
+    dbC.prepare('INSERT INTO task_pairs (project, task_id, state_json, updated_at) VALUES (?, ?, ?, ?)').run(
+      sampleC.projectName,
+      sampleC.taskId,
+      JSON.stringify({
+        taskId: sampleC.taskId,
+        workspace: { kind: 'worktree', path: sampleC.repoPath, workingDir: sampleC.repoPath },
+        material: { worktree: sampleC.repoPath },
+      }),
+      Date.now(),
+    );
+    dbC.close();
+
+    const { migrateDaemonWorktrees } = await import('../../src/daemon/worktrees-migration.js');
+    const movedC = join(targetC, sampleC.projectName, sampleC.sessionName, sampleC.assignmentId, 'repo');
+    const dstMetaC = join(targetC, sampleC.projectName, sampleC.sessionName, sampleC.assignmentId, 'metadata.json');
+    const backupC = `${sampleC.repoPath}.migrating-offline`;
+    mkdirSync(join(targetC, sampleC.projectName, sampleC.sessionName, sampleC.assignmentId), { recursive: true });
+    runGit(sampleC.mainRepo, ['worktree', 'move', '--', sampleC.repoPath, movedC]);
+    writeFileSync(dstMetaC, JSON.stringify({ taskId: sampleC.taskId, assignmentId: sampleC.assignmentId, sessionName: sampleC.sessionName, repoPath: movedC }), 'utf8');
+    // Unmount/remove targetC to simulate offline volume at mountpoint.
+    const offlineHoldingDir = join(home, 'offline-holding-c');
+    renameSync(movedC, offlineHoldingDir);
+    rmSync(targetC, { recursive: true, force: true });
+    mkdirSync(targetC, { recursive: true });
+    mkdirSync(backupC, { recursive: true });
+    writeFileSync(join(backupC, 'marker.txt'), 'backup-preserved\n', 'utf8');
+    writeFileSync(
+      join(stateDir, 'worktrees-migration-journal.json'),
+      JSON.stringify({
+        version: 1,
+        sourceRoot,
+        targetRoot: targetC,
+        records: [{
+          status: 'moved',
+          srcRepo: sampleC.repoPath,
+          dstRepo: movedC,
+          commonDir: join(sampleC.mainRepo, '.git'),
+          isLinkedWorktree: true,
+          hadGit: true,
+          stagingBackup: backupC,
+          srcMetadataPath: sampleC.metadataPath,
+          dstMetadataPath: dstMetaC,
+          metadataUpdated: true,
+          method: 'copy_repair',
+        }],
+        updatedAt: Date.now(),
+      }),
+      'utf8',
+    );
+    const offlineRetry = await migrateDaemonWorktrees({ targetRoot: targetC, updateConfig: false });
+    expect(offlineRetry.ok).toBe(false);
+    expect(offlineRetry.failed).toHaveLength(1);
+    expect(offlineRetry.dbUpdatedPairs).toBe(0);
+    expect(existsSync(backupC)).toBe(true);
+    expect(existsSync(sampleC.metadataPath)).toBe(true);
+    expect(existsSync(dstMetaC)).toBe(false);
+    expect(existsSync(join(stateDir, 'worktrees-migration-journal.json'))).toBe(true);
+
+    // Bring volume back online -> retry now verifies movedC + Git registration, repairs DB, cleans backup & srcMetadata.
+    mkdirSync(join(targetC, sampleC.projectName, sampleC.sessionName, sampleC.assignmentId), { recursive: true });
+    renameSync(offlineHoldingDir, movedC);
+    const onlineRetry = await migrateDaemonWorktrees({ targetRoot: targetC });
+    expect(onlineRetry.ok).toBe(true);
+    expect(onlineRetry.dbUpdatedPairs).toBe(1);
+    expect(onlineRetry.configUpdated).toBe(true);
+    expect(existsSync(backupC)).toBe(false);
+    expect(existsSync(sampleC.metadataPath)).toBe(false);
+  });
+
+  it('refuses metadata publish without hard-link atomicity on ENOTSUP and preserves racing destination metadata file', async () => {
+    const home = makeTempDir('imcodes-wt-enotsup-');
+    const stateDir = join(home, 'state');
+    const sourceRoot = join(stateDir, 'worktrees');
+    const targetRoot = join(home, 'target-enotsup');
+    mkdirSync(sourceRoot, { recursive: true });
+
+    vi.stubEnv('HOME', home);
+    vi.stubEnv('IMCODES_HOME', stateDir);
+    vi.stubEnv('IMCODES_WORKTREES_ROOT', '');
+    delete process.env['IMCODES_WORKTREES_ROOT'];
+
+    const sample = createSampleGitRepoWithWorktree(home, sourceRoot, { taskId: 'tsk_enotsup' });
+    const dstMeta = join(targetRoot, sample.projectName, sample.sessionName, sample.assignmentId, 'metadata.json');
+    const { migrateDaemonWorktrees } = await import('../../src/daemon/worktrees-migration.js');
+
+    const failRes = await migrateDaemonWorktrees(
+      { targetRoot, updateConfig: false },
+      {
+        forceCrossDeviceFallback: true,
+        beforeMetadataPublish: async (metaPath) => {
+          writeFileSync(metaPath, 'racing-existing-metadata', 'utf8');
+        },
+        linkMetadata: async () => {
+          const err = new Error('Operation not supported') as NodeJS.ErrnoException;
+          err.code = 'ENOTSUP';
+          throw err;
+        },
+      },
+    );
+    expect(failRes.ok).toBe(false);
+    expect(failRes.failed).toHaveLength(1);
+    expect(failRes.failed[0]!.error).toMatch(/ENOTSUP/);
+    // Racing destination metadata must remain completely untouched, and source repo + metadata must roll back intact.
+    expect(readFileSync(dstMeta, 'utf8')).toBe('racing-existing-metadata');
+    expect(existsSync(sample.repoPath)).toBe(true);
+    expect(existsSync(sample.metadataPath)).toBe(true);
+    expect(runGit(sample.mainRepo, ['worktree', 'list', '--porcelain'])).toContain(realpathSync(sample.repoPath));
   });
 });

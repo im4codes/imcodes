@@ -120,6 +120,8 @@ export interface WorktreesMigrationDeps {
   verifyMovedWorktree?: (dstRepo: string, commonDir?: string) => Promise<void>;
   beforeRepoMove?: (repo: DiscoveredWorktreeRepo) => Promise<void> | void;
   beforeMetadataPublish?: (dstMetadataPath: string) => Promise<void> | void;
+  linkMetadata?: (existingPath: string, newPath: string) => Promise<void>;
+  onStageTransition?: (stage: 'after_mkdir_placeholder' | 'after_staging_rename', repo: DiscoveredWorktreeRepo) => Promise<void> | void;
   acquireGcLock?: (path: string, runId: string, now: number, pid: number, isAlive: (pid: number) => boolean) => Promise<boolean>;
   releaseGcLock?: (path: string, runId: string) => Promise<void>;
 }
@@ -135,6 +137,8 @@ interface MigrationJournalRecord {
   hadGit: boolean;
   stagingBackup?: string;
   stagingDst?: string;
+  stagingDstStat?: { dev: number; ino: number };
+  publishStage?: 'planned' | 'staged' | 'published';
   srcMetadataPath?: string;
   dstMetadataPath?: string;
   metadataUpdated: boolean;
@@ -521,7 +525,7 @@ async function discoverWorktreeRepos(
         entry.name === '.git'
         || entry.name === '.DS_Store'
         || entry.name.startsWith('.supervision-worktree-gc')
-        || /\.(?:migrating|staging)-[0-9a-f-]+$/i.test(entry.name)
+        || /\.(?:migrating|staging)-[^\s/]+$/i.test(entry.name)
       ) continue;
       const fullPath = join(dir, entry.name);
       const st = await lstat(fullPath).catch(() => undefined);
@@ -698,11 +702,12 @@ async function verifyDestinationMetadataMatchesSource(
 /**
  * Write complete metadata JSON to a unique temp file in the destination parent
  * and publish it atomically without overwriting any pre-existing destination file.
+ * Fails closed when the destination volume does not support atomic no-replace hard links.
  */
 async function writeMetadataAtomicExclusive(
   parsedMetaJson: string,
   dstMetadataPath: string,
-  deps: Pick<WorktreesMigrationDeps, 'beforeMetadataPublish'> = {},
+  deps: Pick<WorktreesMigrationDeps, 'beforeMetadataPublish' | 'linkMetadata'> = {},
 ): Promise<void> {
   if (await lstat(dstMetadataPath).catch(() => undefined)) {
     throw new Error(`Destination metadata already exists: ${dstMetadataPath}`);
@@ -710,21 +715,20 @@ async function writeMetadataAtomicExclusive(
   await mkdir(dirname(dstMetadataPath), { recursive: true });
   const tmpPath = `${dstMetadataPath}.migrating-${process.pid}-${randomUUID()}.tmp`;
   await writeFile(tmpPath, parsedMetaJson, { encoding: 'utf8', mode: 0o600, flag: 'wx' });
+  const linkFn = deps.linkMetadata ?? link;
   try {
     await deps.beforeMetadataPublish?.(dstMetadataPath);
     try {
-      await link(tmpPath, dstMetadataPath);
+      await linkFn(tmpPath, dstMetadataPath);
     } catch (err) {
       const code = (err as NodeJS.ErrnoException)?.code;
       if (code === 'EEXIST') {
         throw new Error(`Destination metadata already exists: ${dstMetadataPath}`);
       }
       if (code === 'EPERM' || code === 'ENOTSUP') {
-        if (await lstat(dstMetadataPath).catch(() => undefined)) {
-          throw new Error(`Destination metadata already exists: ${dstMetadataPath}`);
-        }
-        await rename(tmpPath, dstMetadataPath);
-        return;
+        throw new Error(
+          `Cannot atomically publish metadata without overwrite support (${code}): ${dstMetadataPath}`,
+        );
       }
       throw err;
     }
@@ -737,7 +741,7 @@ async function prepareAndWriteMetadataExclusive(
   srcMetadataPath: string,
   dstMetadataPath: string,
   dstRepo: string,
-  deps: Pick<WorktreesMigrationDeps, 'beforeMetadataPublish'> = {},
+  deps: Pick<WorktreesMigrationDeps, 'beforeMetadataPublish' | 'linkMetadata'> = {},
 ): Promise<void> {
   const srcObj = parseMetadataObject(await readFile(srcMetadataPath, 'utf8'), srcMetadataPath);
   const updatedJson = JSON.stringify({ ...srcObj, repoPath: dstRepo });
@@ -750,7 +754,7 @@ async function reconcileDestinationMetadataOnRecovery(
   dstRepo: string,
   targetRoot: string,
   verifiedPhysicalTarget: string,
-  deps: Pick<WorktreesMigrationDeps, 'beforeMetadataPublish'>,
+  deps: Pick<WorktreesMigrationDeps, 'beforeMetadataPublish' | 'linkMetadata'>,
 ): Promise<boolean> {
   if (!srcMetadataPath || !dstMetadataPath) return false;
   await assertTargetPathWithinRoot(targetRoot, verifiedPhysicalTarget, dstMetadataPath, false);
@@ -962,11 +966,49 @@ async function prepareRepoMigrationPlan(
   };
 }
 
+async function verifyDestinationWorktreeReady(opts: {
+  dstRepo: string;
+  targetRoot: string;
+  verifiedPhysicalTarget: string;
+  hadGit: boolean;
+  isLinkedWorktree: boolean;
+  commonDir?: string;
+}): Promise<void> {
+  await assertTargetPathWithinRoot(opts.targetRoot, opts.verifiedPhysicalTarget, opts.dstRepo, true);
+  const dstStat = await lstat(opts.dstRepo).catch(() => undefined);
+  if (!dstStat || !dstStat.isDirectory() || dstStat.isSymbolicLink()) {
+    throw new Error(`Destination worktree is missing or unreachable: ${opts.dstRepo}`);
+  }
+  if (opts.hadGit && !(await isGitRepoReadable(opts.dstRepo))) {
+    throw new Error(`Destination repository is not readable by git: ${opts.dstRepo}`);
+  }
+  if (opts.isLinkedWorktree && opts.commonDir) {
+    if (!existsSync(opts.commonDir)) {
+      throw new Error(`Git common directory is unreachable for ${opts.dstRepo}: ${opts.commonDir}`);
+    }
+    if (!(await worktreeListContains(opts.commonDir, opts.dstRepo))) {
+      throw new Error(`Git worktree registration missing for ${opts.dstRepo}`);
+    }
+  }
+}
+
+async function matchesRecordedStagingInode(
+  candidatePath: string,
+  expectedStat?: { dev: number; ino: number },
+): Promise<boolean> {
+  if (!expectedStat || !Number.isFinite(expectedStat.ino) || expectedStat.ino <= 0) {
+    return false;
+  }
+  const st = await lstat(candidatePath).catch(() => undefined);
+  return Boolean(st && st.isDirectory() && !st.isSymbolicLink() && st.dev === expectedStat.dev && st.ino === expectedStat.ino);
+}
+
 async function executeRepoMigration(
   plan: RepoMigrationPlan,
   targetRoot: string,
   physicalTargetRoot: string,
   deps: WorktreesMigrationDeps,
+  onProgressUpdate?: (patch: Partial<MigrationJournalRecord>) => void,
 ): Promise<MigrationJournalRecord> {
   const { srcRepo, dstRepo, srcMetadataPath, dstMetadataPath } = plan.repo;
   const {
@@ -985,6 +1027,7 @@ async function executeRepoMigration(
 
   let method: MigrationJournalRecord['method'] | undefined;
   let stagingBackup: string | undefined;
+  let stagingDstStat: { dev: number; ino: number } | undefined;
   let createdStagingDst = false;
   let ownedDstRepo = false;
   let createdDstMetadata = false;
@@ -996,6 +1039,9 @@ async function executeRepoMigration(
     }
     createdStagingDst = true;
     await cp(srcRepo, plannedStagingDst, { recursive: true, verbatimSymlinks: true, preserveTimestamps: true });
+    const stagedStat = await stat(plannedStagingDst);
+    stagingDstStat = { dev: stagedStat.dev, ino: stagedStat.ino };
+    onProgressUpdate?.({ publishStage: 'staged', stagingDstStat });
     // Exclusive mkdir fails atomically with EEXIST if any file, symlink, or directory occupies dstRepo.
     try {
       await mkdir(dstRepo);
@@ -1006,8 +1052,11 @@ async function executeRepoMigration(
       throw err;
     }
     ownedDstRepo = true;
+    await deps.onStageTransition?.('after_mkdir_placeholder', plan.repo);
     await rename(plannedStagingDst, dstRepo);
     createdStagingDst = false;
+    await deps.onStageTransition?.('after_staging_rename', plan.repo);
+    onProgressUpdate?.({ publishStage: 'published', stagingDstStat });
     await rename(srcRepo, plannedStagingBackup);
     stagingBackup = plannedStagingBackup;
   };
@@ -1096,6 +1145,8 @@ async function executeRepoMigration(
       isLinkedWorktree,
       hadGit,
       ...(stagingBackup ? { stagingBackup } : {}),
+      ...(stagingDstStat ? { stagingDstStat } : {}),
+      publishStage: 'published',
       ...(srcMetadataPath ? { srcMetadataPath, dstMetadataPath } : {}),
       metadataUpdated,
       method: method!,
@@ -1136,6 +1187,15 @@ async function recoverPendingJournalEntry(
 > {
   if (rec.status === 'moved') {
     try {
+      await verifyDestinationWorktreeReady({
+        dstRepo: rec.dstRepo,
+        targetRoot,
+        verifiedPhysicalTarget,
+        hadGit: rec.hadGit,
+        isLinkedWorktree: rec.isLinkedWorktree,
+        commonDir: rec.commonDir,
+      });
+      await deps.verifyMovedWorktree?.(rec.dstRepo, rec.commonDir);
       const metadataUpdated = await reconcileDestinationMetadataOnRecovery(
         rec.srcMetadataPath,
         rec.dstMetadataPath,
@@ -1167,23 +1227,67 @@ async function recoverPendingJournalEntry(
   const stagingDstExists = Boolean(rec.stagingDst && await lstat(rec.stagingDst).catch(() => undefined));
   const commonDirExists = Boolean(rec.commonDir && existsSync(rec.commonDir));
 
+  // Shared tail once dstRepo holds our verified staged copy while srcRepo still exists at source.
+  const finishPublishedCrossDeviceCopy = async (): Promise<{ outcome: 'moved'; record: MigrationJournalRecord }> => {
+    await assertTargetPathWithinRoot(targetRoot, verifiedPhysicalTarget, rec.dstRepo, true);
+    if (!rec.stagingBackup) {
+      throw new Error(`Missing stagingBackup path in migration journal for ${rec.srcRepo}`);
+    }
+    await rename(rec.srcRepo, rec.stagingBackup);
+    if (rec.isLinkedWorktree && rec.commonDir && commonDirExists) {
+      const repairRes = await runGitCommand([`--git-dir=${rec.commonDir}`, 'worktree', 'repair', '--', rec.dstRepo]);
+      if (!repairRes.ok) {
+        throw new Error(repairRes.stderr.trim() || `git worktree repair failed during recovery for ${rec.dstRepo}`);
+      }
+    }
+    await verifyDestinationWorktreeReady({
+      dstRepo: rec.dstRepo,
+      targetRoot,
+      verifiedPhysicalTarget,
+      hadGit: rec.hadGit,
+      isLinkedWorktree: rec.isLinkedWorktree,
+      commonDir: rec.commonDir,
+    });
+    await deps.verifyMovedWorktree?.(rec.dstRepo, rec.commonDir);
+    const metadataUpdated = await reconcileDestinationMetadataOnRecovery(
+      rec.srcMetadataPath,
+      rec.dstMetadataPath,
+      rec.dstRepo,
+      targetRoot,
+      verifiedPhysicalTarget,
+      deps,
+    );
+    return {
+      outcome: 'moved',
+      record: {
+        ...rec,
+        status: 'moved',
+        method: 'recovered',
+        publishStage: 'published',
+        stagingDst: undefined,
+        metadataUpdated,
+      },
+    };
+  };
+
   // Case 1: repo is present at dstRepo while srcRepo is gone (interrupted after move/rename/cp+rename).
   if (!srcExists && dstExists) {
     try {
       await assertTargetPathWithinRoot(targetRoot, verifiedPhysicalTarget, rec.dstRepo, true);
-      if (rec.isLinkedWorktree && rec.commonDir && commonDirExists) {
-        if (!(await worktreeListContains(rec.commonDir, rec.dstRepo))) {
-          const repairRes = await runGitCommand([`--git-dir=${rec.commonDir}`, 'worktree', 'repair', '--', rec.dstRepo]);
-          if (!repairRes.ok) {
-            throw new Error(repairRes.stderr.trim() || `git worktree repair failed during recovery for ${rec.dstRepo}`);
-          }
+      if (rec.isLinkedWorktree && rec.commonDir && commonDirExists && !(await worktreeListContains(rec.commonDir, rec.dstRepo))) {
+        const repairRes = await runGitCommand([`--git-dir=${rec.commonDir}`, 'worktree', 'repair', '--', rec.dstRepo]);
+        if (!repairRes.ok) {
+          throw new Error(repairRes.stderr.trim() || `git worktree repair failed during recovery for ${rec.dstRepo}`);
         }
-        if (!(await isGitRepoReadable(rec.dstRepo)) || !(await worktreeListContains(rec.commonDir, rec.dstRepo))) {
-          throw new Error(`Recovered worktree verification failed at ${rec.dstRepo}`);
-        }
-      } else if (rec.hadGit && !(await isGitRepoReadable(rec.dstRepo))) {
-        throw new Error(`Recovered repository is not readable by git at ${rec.dstRepo}`);
       }
+      await verifyDestinationWorktreeReady({
+        dstRepo: rec.dstRepo,
+        targetRoot,
+        verifiedPhysicalTarget,
+        hadGit: rec.hadGit,
+        isLinkedWorktree: rec.isLinkedWorktree,
+        commonDir: rec.commonDir,
+      });
       await deps.verifyMovedWorktree?.(rec.dstRepo, rec.commonDir);
 
       const metadataUpdated = await reconcileDestinationMetadataOnRecovery(
@@ -1219,14 +1323,51 @@ async function recoverPendingJournalEntry(
     }
   }
 
-  // Case 2: both srcRepo and dstRepo exist (either moved worktree with obstacle at srcRepo,
-  // or external pre-existing dstRepo conflict). Never delete an unverified dstRepo.
+  // Case 2: both srcRepo and dstRepo exist.
+  // Distinguish owned staged boundaries (empty placeholder dir + stagingDst, or already-published staging inode)
+  // from external pre-existing destination conflicts.
   if (srcExists && dstExists && !backupExists) {
+    // 2a. Interrupted right after exclusive mkdir(dstRepo) empty placeholder before rename(stagingDst, dstRepo).
+    if (stagingDstExists && rec.stagingDst && rec.publishStage === 'staged') {
+      const dstEntries = await readdir(rec.dstRepo).catch(() => undefined);
+      const stagingMatches = await matchesRecordedStagingInode(rec.stagingDst, rec.stagingDstStat);
+      if (Array.isArray(dstEntries) && dstEntries.length === 0 && stagingMatches) {
+        try {
+          await rename(rec.stagingDst, rec.dstRepo);
+          return await finishPublishedCrossDeviceCopy();
+        } catch (err) {
+          return { outcome: 'failed', record: rec, error: err instanceof Error ? err.message : String(err) };
+        }
+      }
+    }
+
+    // 2b. Interrupted right after rename(stagingDst, dstRepo) before rename(srcRepo, stagingBackup).
+    if (!stagingDstExists && (rec.publishStage === 'staged' || rec.publishStage === 'published')) {
+      const dstInodeMatches = await matchesRecordedStagingInode(rec.dstRepo, rec.stagingDstStat);
+      const publishedPlainFallback = rec.publishStage === 'published' && (!rec.stagingDstStat || rec.stagingDstStat.ino === 0);
+      if (dstInodeMatches || publishedPlainFallback) {
+        try {
+          return await finishPublishedCrossDeviceCopy();
+        } catch (err) {
+          return { outcome: 'failed', record: rec, error: err instanceof Error ? err.message : String(err) };
+        }
+      }
+    }
+
+    // 2c. Already moved and repaired in Git, with an obstacle left at srcRepo.
     const dstRegistered = rec.isLinkedWorktree && rec.commonDir && commonDirExists
       ? (await isGitRepoReadable(rec.dstRepo)) && (await worktreeListContains(rec.commonDir, rec.dstRepo))
       : false;
     if (dstRegistered) {
       try {
+        await verifyDestinationWorktreeReady({
+          dstRepo: rec.dstRepo,
+          targetRoot,
+          verifiedPhysicalTarget,
+          hadGit: rec.hadGit,
+          isLinkedWorktree: rec.isLinkedWorktree,
+          commonDir: rec.commonDir,
+        });
         await deps.verifyMovedWorktree?.(rec.dstRepo, rec.commonDir);
         const metadataUpdated = await reconcileDestinationMetadataOnRecovery(
           rec.srcMetadataPath,
@@ -1827,6 +1968,7 @@ export async function migrateDaemonWorktrees(
     const verifiedPhysicalTarget = await realpath(targetRoot);
 
     const journalRecords: MigrationJournalRecord[] = [];
+    const failedRecoveredRecords = new Set<MigrationJournalRecord>();
     const migrated: MigratedWorktreeRecord[] = [];
     const failed: FailedWorktreeRecord[] = [];
     const reposToMigrate: DiscoveredWorktreeRepo[] = [...newRepos];
@@ -1845,6 +1987,7 @@ export async function migrateDaemonWorktrees(
         reposToMigrate.push(recovered.repo);
       } else {
         journalRecords.push(recovered.record);
+        failedRecoveredRecords.add(recovered.record);
         failed.push({
           srcRepo: recovered.record.srcRepo,
           dstRepo: recovered.record.dstRepo,
@@ -1878,6 +2021,7 @@ export async function migrateDaemonWorktrees(
         hadGit: plan.hadGit,
         stagingBackup: plan.plannedStagingBackup,
         stagingDst: plan.plannedStagingDst,
+        publishStage: 'planned',
         ...(repo.srcMetadataPath ? { srcMetadataPath: repo.srcMetadataPath, dstMetadataPath: repo.dstMetadataPath } : {}),
         metadataUpdated: false,
         method: plan.isLinkedWorktree ? 'git_worktree_move' : 'rename',
@@ -1887,7 +2031,10 @@ export async function migrateDaemonWorktrees(
 
       try {
         await deps.beforeRepoMove?.(repo);
-        const movedRecord = await executeRepoMigration(plan, targetRoot, verifiedPhysicalTarget, deps);
+        const movedRecord = await executeRepoMigration(plan, targetRoot, verifiedPhysicalTarget, deps, (patch) => {
+          Object.assign(inProgressRecord, patch);
+          persistRemainingJournal(journalPath, sourceRoot, targetRoot, journalRecords);
+        });
         const idx = journalRecords.indexOf(inProgressRecord);
         if (idx >= 0) journalRecords[idx] = movedRecord;
         persistRemainingJournal(journalPath, sourceRoot, targetRoot, journalRecords);
@@ -1913,25 +2060,44 @@ export async function migrateDaemonWorktrees(
       }
     }
 
-    const completedRecords = journalRecords.filter((rec) => rec.status === 'moved');
-    const unresolvedRecords = journalRecords.filter((rec) => rec.status !== 'moved');
+    const completedRecords = journalRecords.filter((rec) => rec.status === 'moved' && !failedRecoveredRecords.has(rec));
+    const unresolvedRecords = journalRecords.filter((rec) => rec.status !== 'moved' || failedRecoveredRecords.has(rec));
 
     if (journalRecords.length > 0) {
       persistRemainingJournal(journalPath, sourceRoot, targetRoot, journalRecords);
     }
 
     const rewriteRules: PathRewriteRule[] = [];
+    const verifiedCompleted: MigrationJournalRecord[] = [];
     for (const rec of completedRecords) {
-      rewriteRules.push({ src: resolve(rec.srcRepo), dst: resolve(rec.dstRepo) });
-      if (rec.preMoveSrcReal && rec.preMoveSrcReal !== resolve(rec.srcRepo)) {
-        rewriteRules.push({ src: rec.preMoveSrcReal, dst: resolve(rec.dstRepo) });
+      try {
+        await verifyDestinationWorktreeReady({
+          dstRepo: rec.dstRepo,
+          targetRoot,
+          verifiedPhysicalTarget,
+          hadGit: rec.hadGit,
+          isLinkedWorktree: rec.isLinkedWorktree,
+          commonDir: rec.commonDir,
+        });
+        verifiedCompleted.push(rec);
+        rewriteRules.push({ src: resolve(rec.srcRepo), dst: resolve(rec.dstRepo) });
+        if (rec.preMoveSrcReal && rec.preMoveSrcReal !== resolve(rec.srcRepo)) {
+          rewriteRules.push({ src: rec.preMoveSrcReal, dst: resolve(rec.dstRepo) });
+        }
+      } catch (err) {
+        unresolvedRecords.push(rec);
+        failed.push({
+          srcRepo: rec.srcRepo,
+          dstRepo: rec.dstRepo,
+          error: err instanceof Error ? err.message : String(err),
+        });
       }
     }
 
     // Update SQLite before deleting staged backups or source metadata so failures remain recoverable.
     const dbUpdatedPairs = updateTaskPairsDbPaths(rewriteRules, env);
 
-    for (const rec of completedRecords) {
+    for (const rec of verifiedCompleted) {
       if (rec.stagingBackup) {
         await rm(rec.stagingBackup, { recursive: true, force: true });
       }
