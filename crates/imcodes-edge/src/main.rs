@@ -8,6 +8,7 @@ mod install_report;
 mod instance_lock;
 mod local_panel;
 mod local_panel_window;
+mod macos_fs_delegate;
 mod macos_privacy;
 mod port_forward;
 mod qr;

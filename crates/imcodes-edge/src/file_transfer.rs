@@ -503,54 +503,139 @@ pub fn open_authorized_regular_file(
     }
 }
 
-fn open_authorized_directory_with_home(
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DirOpenError {
+    wire_code: &'static str,
+    permission_denied: bool,
+}
+
+fn make_lexical_absolute_path(path: &Path) -> Option<PathBuf> {
+    let joined = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir().ok()?.join(path)
+    };
+    let mut normalized = PathBuf::new();
+    for comp in joined.components() {
+        match comp {
+            Component::Prefix(p) => normalized.push(p.as_os_str()),
+            Component::RootDir => normalized.push(comp.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if normalized.file_name().is_some() {
+                    normalized.pop();
+                }
+            }
+            Component::Normal(seg) => normalized.push(seg),
+        }
+    }
+    normalized.is_absolute().then_some(normalized)
+}
+
+fn open_authorized_directory_detailed(
     raw_path: &Path,
     must_be_under: Option<&Path>,
     resolve_home: &dyn Fn() -> Option<PathBuf>,
-) -> Result<(fs::File, PathBuf, SourceIdentity), &'static str> {
+) -> Result<(fs::File, PathBuf, SourceIdentity), DirOpenError> {
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         let _ = (raw_path, must_be_under, resolve_home);
-        return Err("unsupported_platform");
+        return Err(DirOpenError {
+            wire_code: "unsupported_platform",
+            permission_denied: false,
+        });
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        let path_str = raw_path.to_str().ok_or("invalid_path")?;
-        let expanded = expand_tilde_path_with_home(path_str, resolve_home)?;
+        let path_str = raw_path.to_str().ok_or(DirOpenError {
+            wire_code: "invalid_path",
+            permission_denied: false,
+        })?;
+        let expanded = expand_tilde_path_with_home(path_str, resolve_home).map_err(|code| {
+            DirOpenError {
+                wire_code: code,
+                permission_denied: false,
+            }
+        })?;
 
         let mut opts = fs::OpenOptions::new();
         opts.read(true)
             .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW);
 
         let dir_file = opts.open(&expanded).map_err(|e| match e.kind() {
-            std::io::ErrorKind::NotFound => "not_found",
-            std::io::ErrorKind::PermissionDenied => "forbidden_path",
+            std::io::ErrorKind::NotFound => DirOpenError {
+                wire_code: "not_found",
+                permission_denied: false,
+            },
+            std::io::ErrorKind::PermissionDenied => {
+                let effective_home = resolve_home();
+                let lex_allowed = make_lexical_absolute_path(&expanded)
+                    .map(|p| is_canonical_path_allowed_with_home(&p, effective_home.as_deref()))
+                    .unwrap_or(false);
+                DirOpenError {
+                    wire_code: "forbidden_path",
+                    permission_denied: lex_allowed,
+                }
+            }
             _ => {
                 if e.raw_os_error() == Some(libc::ENOTDIR) {
-                    return "not_directory";
+                    return DirOpenError {
+                        wire_code: "not_directory",
+                        permission_denied: false,
+                    };
                 }
-                "forbidden_path"
+                DirOpenError {
+                    wire_code: "forbidden_path",
+                    permission_denied: false,
+                }
             }
         })?;
 
-        let meta = dir_file.metadata().map_err(|_| "forbidden_path")?;
+        let meta = dir_file.metadata().map_err(|_| DirOpenError {
+            wire_code: "forbidden_path",
+            permission_denied: false,
+        })?;
         if !meta.is_dir() {
-            return Err("not_directory");
+            return Err(DirOpenError {
+                wire_code: "not_directory",
+                permission_denied: false,
+            });
         }
-        let real_path = resolve_open_fd_real_path(&dir_file)?;
+        let real_path = resolve_open_fd_real_path(&dir_file).map_err(|code| DirOpenError {
+            wire_code: code,
+            permission_denied: false,
+        })?;
         if !is_canonical_path_allowed_with_home(&real_path, resolve_home().as_deref()) {
-            return Err("forbidden_path");
+            return Err(DirOpenError {
+                wire_code: "forbidden_path",
+                permission_denied: false,
+            });
         }
         if let Some(root) = must_be_under {
-            let canon_root = fs::canonicalize(root).map_err(|_| "forbidden_path")?;
+            let canon_root = fs::canonicalize(root).map_err(|_| DirOpenError {
+                wire_code: "forbidden_path",
+                permission_denied: false,
+            })?;
             if !is_same_or_inside(&canon_root, &real_path) {
-                return Err("forbidden");
+                return Err(DirOpenError {
+                    wire_code: "forbidden",
+                    permission_denied: false,
+                });
             }
         }
         Ok((dir_file, real_path, extract_source_identity(&meta)))
     }
+}
+
+fn open_authorized_directory_with_home(
+    raw_path: &Path,
+    must_be_under: Option<&Path>,
+    resolve_home: &dyn Fn() -> Option<PathBuf>,
+) -> Result<(fs::File, PathBuf, SourceIdentity), &'static str> {
+    open_authorized_directory_detailed(raw_path, must_be_under, resolve_home)
+        .map_err(|e| e.wire_code)
 }
 
 /// Opens a directory with O_NOFOLLOW | O_DIRECTORY and verifies its open OS handle realpath.
@@ -797,14 +882,27 @@ struct RawFdDirEntry {
     birthtime_ms: Option<u64>,
 }
 
-fn read_authorized_dir_entries_from_fd(
+#[cfg(target_os = "macos")]
+unsafe fn clear_errno() {
+    *libc::__error() = 0;
+}
+
+#[cfg(target_os = "linux")]
+unsafe fn clear_errno() {
+    *libc::__errno_location() = 0;
+}
+
+fn read_authorized_dir_entries_from_fd_detailed(
     dir_handle: &fs::File,
     need_stat: bool,
-) -> Result<(Vec<RawFdDirEntry>, bool), &'static str> {
+) -> Result<(Vec<RawFdDirEntry>, bool), DirOpenError> {
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         let _ = (dir_handle, need_stat);
-        return Err("unsupported_platform");
+        return Err(DirOpenError {
+            wire_code: "unsupported_platform",
+            permission_denied: false,
+        });
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -813,12 +911,25 @@ fn read_authorized_dir_entries_from_fd(
         let raw_fd = dir_handle.as_raw_fd();
         let dup_fd = unsafe { libc::dup(raw_fd) };
         if dup_fd < 0 {
-            return Err("directory_list_failed");
+            return Err(DirOpenError {
+                wire_code: "directory_list_failed",
+                permission_denied: false,
+            });
         }
         let dir_ptr = unsafe { libc::fdopendir(dup_fd) };
         if dir_ptr.is_null() {
+            let err = std::io::Error::last_os_error();
             unsafe { libc::close(dup_fd) };
-            return Err("directory_list_failed");
+            if matches!(err.raw_os_error(), Some(libc::EACCES) | Some(libc::EPERM)) {
+                return Err(DirOpenError {
+                    wire_code: "forbidden_path",
+                    permission_denied: true,
+                });
+            }
+            return Err(DirOpenError {
+                wire_code: "directory_list_failed",
+                permission_denied: false,
+            });
         }
 
         struct DirGuard(*mut libc::DIR);
@@ -834,8 +945,23 @@ fn read_authorized_dir_entries_from_fd(
         let mut stat_count = 0usize;
 
         loop {
+            unsafe { clear_errno() };
             let dent = unsafe { libc::readdir(dir_ptr) };
             if dent.is_null() {
+                if let Some(raw_err) = std::io::Error::last_os_error().raw_os_error() {
+                    if raw_err != 0 {
+                        if raw_err == libc::EACCES || raw_err == libc::EPERM {
+                            return Err(DirOpenError {
+                                wire_code: "forbidden_path",
+                                permission_denied: true,
+                            });
+                        }
+                        return Err(DirOpenError {
+                            wire_code: "directory_list_failed",
+                            permission_denied: false,
+                        });
+                    }
+                }
                 break;
             }
             let c_name = unsafe { std::ffi::CStr::from_ptr((*dent).d_name.as_ptr()) };
@@ -1842,6 +1968,7 @@ fn resolve_sentinel_path_with(
     }))
 }
 
+#[cfg(test)]
 fn resolve_sentinel_path(path_str: &str) -> Result<Option<PathBuf>, &'static str> {
     resolve_sentinel_path_with(path_str, home_dir)
 }
@@ -1857,21 +1984,389 @@ struct DirEntrySortable {
     birthtime_ms: Option<u64>,
 }
 
+fn select_effective_directory_home(
+    is_macos: bool,
+    is_effective_root: bool,
+    aqua_home: Option<PathBuf>,
+    own_home: Option<PathBuf>,
+) -> Option<PathBuf> {
+    if is_macos && is_effective_root {
+        return aqua_home;
+    }
+    own_home
+}
+
+async fn resolve_effective_directory_home() -> Option<PathBuf> {
+    let is_root = crate::config::is_effective_root();
+    #[cfg(target_os = "macos")]
+    let aqua_home = if is_root {
+        use std::os::unix::fs::MetadataExt;
+        let console_uid = std::fs::metadata("/dev/console").ok().map(|m| m.uid());
+        let runner = crate::remote_desktop::ipc::RealMacosSystemCommandRunner;
+        crate::remote_desktop::ipc::resolve_macos_aqua_user_session_with(
+            console_uid,
+            &runner,
+        )
+        .await
+        .ok()
+        .map(|u| PathBuf::from(u.home))
+    } else {
+        None
+    };
+    #[cfg(not(target_os = "macos"))]
+    let aqua_home: Option<PathBuf> = None;
+    select_effective_directory_home(cfg!(target_os = "macos"), is_root, aqua_home, home_dir())
+}
+
+fn is_canonical_path_allowed_for_directory_list(
+    real_path: &Path,
+    effective_home: Option<&Path>,
+) -> bool {
+    if !is_canonical_path_allowed_with_home(real_path, effective_home) {
+        return false;
+    }
+    #[cfg(target_os = "macos")]
+    if crate::config::is_effective_root() {
+        if !is_canonical_path_allowed_with_home(real_path, home_dir().as_deref()) {
+            return false;
+        }
+    }
+    true
+}
+
+fn build_and_send_directory_list_done(
+    request_id: &str,
+    requested_path: &str,
+    real_path: &Path,
+    entries: Vec<RawFdDirEntry>,
+    partial: bool,
+    query: Option<&serde_json::Map<String, Value>>,
+    tx: &mpsc::UnboundedSender<Value>,
+    auth_rx: &watch::Receiver<bool>,
+) {
+    let filter_terms: Vec<String> = query
+        .and_then(|q| q.get("nameFilter").or_else(|| q.get("filter")))
+        .and_then(|v| v.as_str())
+        .map(|s| {
+            s.split_whitespace()
+                .map(|t| t.to_ascii_lowercase())
+                .filter(|t| !t.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    let sort_obj = query.and_then(|q| q.get("sort")).and_then(|v| v.as_object());
+    let sort_key = sort_obj
+        .and_then(|s| s.get("key"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("name");
+    let sort_desc = sort_obj
+        .and_then(|s| s.get("direction"))
+        .and_then(|v| v.as_str())
+        == Some("desc");
+    let dirs_first = sort_obj
+        .and_then(|s| s.get("dirsFirst"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+
+    let mut collected = Vec::new();
+    for entry in entries {
+        if !filter_terms.is_empty() {
+            let lower = entry.name.to_ascii_lowercase();
+            if !filter_terms.iter().all(|term| lower.contains(term)) {
+                continue;
+            }
+        }
+        let entry_path = real_path.join(&entry.name);
+        collected.push(DirEntrySortable {
+            hidden: entry.name.starts_with('.'),
+            name: entry.name,
+            path: entry_path.to_string_lossy().to_string(),
+            is_dir: entry.is_dir,
+            size: entry.size,
+            mtime_ms: entry.mtime_ms,
+            birthtime_ms: entry.birthtime_ms,
+        });
+    }
+
+    collected.sort_by(|a, b| {
+        if dirs_first && a.is_dir != b.is_dir {
+            return b.is_dir.cmp(&a.is_dir);
+        }
+        let ord = match sort_key {
+            "modified" => a.mtime_ms.cmp(&b.mtime_ms),
+            "created" => a.birthtime_ms.cmp(&b.birthtime_ms),
+            "size" => a.size.cmp(&b.size),
+            "kind" => Path::new(&a.name)
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase()
+                .cmp(
+                    &Path::new(&b.name)
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .unwrap_or("")
+                        .to_ascii_lowercase(),
+                ),
+            _ => a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()),
+        };
+        let dir_ord = if sort_desc { ord.reverse() } else { ord };
+        dir_ord.then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
+    });
+
+    let total = collected.len();
+    let truncated = total > DIRECTORY_MAX_ENTRIES;
+    if truncated {
+        collected.truncate(DIRECTORY_MAX_ENTRIES);
+    }
+
+    let has_query = query.is_some();
+    let entries_json: Vec<Value> = collected
+        .into_iter()
+        .map(|e| {
+            let mut obj = json!({
+                "name": e.name,
+                "path": e.path,
+                "isDir": e.is_dir,
+                "hidden": e.hidden,
+            });
+            if has_query {
+                if let Some(s) = e.size {
+                    obj["size"] = json!(s);
+                }
+                if let Some(m) = e.mtime_ms {
+                    obj["mtimeMs"] = json!(m);
+                }
+                if let Some(b) = e.birthtime_ms {
+                    obj["birthtimeMs"] = json!(b);
+                }
+            }
+            obj
+        })
+        .collect();
+
+    let mut done = json!({
+        "type": "file.directory_list_done",
+        "requestId": request_id,
+        "path": requested_path,
+        "resolvedPath": real_path.to_string_lossy(),
+        "entries": entries_json,
+    });
+    if truncated {
+        done["truncated"] = json!(true);
+        done["total"] = json!(total);
+    }
+    if partial {
+        done["partial"] = json!(true);
+    }
+    send_if_auth(auth_rx, tx, done);
+}
+
+type BoxDirDelegateFuture<'a> = std::pin::Pin<
+    Box<dyn std::future::Future<Output = crate::macos_fs_delegate::MacosFsDelegateListResult> + Send + 'a>,
+>;
+
 async fn handle_directory_list(
     state: &FileTransferState,
     msg: &Value,
     tx: &mpsc::UnboundedSender<Value>,
     auth_rx: &watch::Receiver<bool>,
 ) {
-    handle_directory_list_with_home(state, msg, tx, auth_rx, &home_dir).await;
+    let resolved_home = resolve_effective_directory_home().await;
+    handle_directory_list_with_delegate(
+        state,
+        msg,
+        tx,
+        auth_rx,
+        &move || resolved_home.clone(),
+        cfg!(target_os = "macos"),
+        &|path, with_metadata| {
+            let owned = path.to_string();
+            Box::pin(async move {
+                crate::macos_fs_delegate::list_directory(&owned, with_metadata).await
+            })
+        },
+    )
+    .await;
 }
 
+#[cfg(test)]
 async fn handle_directory_list_with_home(
+    state: &FileTransferState,
+    msg: &Value,
+    tx: &mpsc::UnboundedSender<Value>,
+    auth_rx: &watch::Receiver<bool>,
+    resolve_home: &(dyn Fn() -> Option<PathBuf> + Sync),
+) {
+    handle_directory_list_with_delegate(
+        state,
+        msg,
+        tx,
+        auth_rx,
+        resolve_home,
+        false,
+        &|_, _| {
+            Box::pin(async {
+                crate::macos_fs_delegate::MacosFsDelegateListResult::Unavailable(
+                    crate::macos_fs_delegate::REASON_APP_UNAVAILABLE.to_string(),
+                )
+            })
+        },
+    )
+    .await;
+}
+
+fn validate_delegated_real_path(
+    raw_real_path: &str,
+    effective_home: Option<&Path>,
+) -> Result<PathBuf, &'static str> {
+    if raw_real_path.is_empty() || !raw_real_path.starts_with('/') || raw_real_path.contains('\0') {
+        return Err("forbidden_path");
+    }
+    let candidate = Path::new(raw_real_path);
+    let normalized = make_lexical_absolute_path(candidate).ok_or("forbidden_path")?;
+    if !is_canonical_path_allowed_for_directory_list(&normalized, effective_home) {
+        return Err("forbidden_path");
+    }
+    if let Ok(canon) = fs::canonicalize(candidate) {
+        if !is_canonical_path_allowed_for_directory_list(&canon, effective_home) {
+            return Err("forbidden_path");
+        }
+    }
+    if let Ok(meta) = fs::symlink_metadata(candidate) {
+        if meta.file_type().is_symlink() {
+            return Err("forbidden_path");
+        }
+        if !meta.is_dir() {
+            return Err("not_directory");
+        }
+    }
+    Ok(candidate.to_path_buf())
+}
+
+async fn try_delegate_directory_list(
+    requested_path: &str,
+    candidate_path: &Path,
+    is_sentinel: bool,
+    original_err: DirOpenError,
+    resolve_home: &(dyn Fn() -> Option<PathBuf> + Sync),
+    query: Option<&serde_json::Map<String, Value>>,
+    need_stat: bool,
+    tx: &mpsc::UnboundedSender<Value>,
+    auth_rx: &watch::Receiver<bool>,
+    request_id: &str,
+    delegate: &(dyn Fn(&str, bool) -> BoxDirDelegateFuture<'_> + Send + Sync),
+) -> Result<(), &'static str> {
+    use crate::macos_fs_delegate::{MacosFsDelegateEntryKind, MacosFsDelegateListResult};
+
+    let effective_home = resolve_home();
+    let mut candidates = Vec::new();
+    candidates.push(candidate_path.to_path_buf());
+    if is_sentinel && requested_path != ":home:" {
+        if let Some(ref home) = effective_home {
+            if home != candidate_path {
+                candidates.push(home.clone());
+            }
+        }
+    }
+
+    let with_metadata = query.is_some();
+    for cand in candidates {
+        let expanded = expand_tilde_path_with_home(
+            cand.to_str().ok_or("invalid_path")?,
+            resolve_home,
+        )?;
+        let Some(abs_path) = make_lexical_absolute_path(&expanded) else {
+            continue;
+        };
+        if !is_canonical_path_allowed_for_directory_list(&abs_path, effective_home.as_deref()) {
+            return Err("forbidden_path");
+        }
+        let Some(abs_str) = abs_path.to_str() else {
+            return Err("invalid_path");
+        };
+
+        match delegate(abs_str, with_metadata).await {
+            MacosFsDelegateListResult::Ok {
+                real_path,
+                entries,
+                truncated: helper_truncated,
+                has_metadata,
+            } => {
+                let validated_real_path =
+                    validate_delegated_real_path(&real_path, effective_home.as_deref())?;
+                let raw_entries: Vec<RawFdDirEntry> = entries
+                    .into_iter()
+                    .filter(|e| {
+                        matches!(
+                            e.kind,
+                            MacosFsDelegateEntryKind::Dir | MacosFsDelegateEntryKind::File
+                        )
+                    })
+                    .map(|e| {
+                        let is_dir = e.kind == MacosFsDelegateEntryKind::Dir;
+                        let meta = e.meta;
+                        RawFdDirEntry {
+                            name: e.name,
+                            is_dir,
+                            size: if is_dir {
+                                None
+                            } else {
+                                meta.as_ref().and_then(|m| m.size)
+                            },
+                            mtime_ms: meta.as_ref().and_then(|m| m.mtime_ms),
+                            birthtime_ms: meta.as_ref().and_then(|m| m.birthtime_ms),
+                        }
+                    })
+                    .collect();
+                let partial = helper_truncated || (need_stat && !has_metadata);
+                build_and_send_directory_list_done(
+                    request_id,
+                    requested_path,
+                    &validated_real_path,
+                    raw_entries,
+                    partial,
+                    query,
+                    tx,
+                    auth_rx,
+                );
+                return Ok(());
+            }
+            MacosFsDelegateListResult::AppDenied => {
+                return Err("macos_full_disk_access_required_app");
+            }
+            MacosFsDelegateListResult::Refused(reason) => {
+                if !is_sentinel {
+                    return Err(match reason.as_str() {
+                        "not_directory" => "not_directory",
+                        "not_found" => "not_found",
+                        "bad_path" => "invalid_path",
+                        _ => original_err.wire_code,
+                    });
+                }
+                continue;
+            }
+            MacosFsDelegateListResult::Unavailable(_) => {
+                break;
+            }
+        }
+    }
+
+    if is_sentinel && original_err.wire_code == "forbidden_path" {
+        Err("macos_full_disk_access_required")
+    } else {
+        Err(original_err.wire_code)
+    }
+}
+
+async fn handle_directory_list_with_delegate(
     _state: &FileTransferState,
     msg: &Value,
     tx: &mpsc::UnboundedSender<Value>,
     auth_rx: &watch::Receiver<bool>,
     resolve_home: &(dyn Fn() -> Option<PathBuf> + Sync),
+    allow_macos_delegate: bool,
+    delegate: &(dyn Fn(&str, bool) -> BoxDirDelegateFuture<'_> + Send + Sync),
 ) {
     if !is_auth_active(auth_rx) {
         return;
@@ -1930,14 +2425,67 @@ async fn handle_directory_list_with_home(
         }
     };
 
-    let (dir_fd, real_path, _dir_identity) =
-        match open_authorized_directory_with_home(&candidate_path, None, resolve_home) {
-        Ok(v) => v,
-        Err(e) => {
-            let code = if cfg!(target_os = "macos") && is_sentinel && e == "forbidden_path" {
+    let query = msg.get("query").and_then(|v| v.as_object());
+    let sort_key = query
+        .and_then(|q| q.get("sort"))
+        .and_then(|v| v.as_object())
+        .and_then(|s| s.get("key"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("name");
+    let need_stat = query.is_some() && matches!(sort_key, "modified" | "created" | "size");
+
+    let read_result: Result<(PathBuf, Vec<RawFdDirEntry>, bool), DirOpenError> =
+        match open_authorized_directory_detailed(&candidate_path, None, resolve_home) {
+            Ok((dir_fd, real_path, _dir_identity)) => {
+                match read_authorized_dir_entries_from_fd_detailed(&dir_fd, need_stat) {
+                    Ok((fd_entries, partial)) => {
+                        drop(dir_fd);
+                        Ok((real_path, fd_entries, partial))
+                    }
+                    Err(err) => Err(err),
+                }
+            }
+            Err(err) => Err(err),
+        };
+
+    match read_result {
+        Ok((real_path, fd_entries, partial)) => {
+            build_and_send_directory_list_done(
+                request_id,
+                requested_path,
+                &real_path,
+                fd_entries,
+                partial,
+                query,
+                tx,
+                auth_rx,
+            );
+        }
+        Err(err) => {
+            let final_err = if allow_macos_delegate && err.permission_denied {
+                match try_delegate_directory_list(
+                    requested_path,
+                    &candidate_path,
+                    is_sentinel,
+                    err,
+                    resolve_home,
+                    query,
+                    need_stat,
+                    tx,
+                    auth_rx,
+                    request_id,
+                    delegate,
+                )
+                .await
+                {
+                    Ok(()) => return,
+                    Err(code) => code,
+                }
+            } else if cfg!(target_os = "macos") && is_sentinel && err.wire_code == "forbidden_path"
+            {
                 "macos_full_disk_access_required"
             } else {
-                e
+                err.wire_code
             };
             send_if_auth(
                 auth_rx,
@@ -1945,143 +2493,11 @@ async fn handle_directory_list_with_home(
                 json!({
                     "type": "file.directory_list_error",
                     "requestId": request_id,
-                    "error": code
+                    "error": final_err
                 }),
             );
-            return;
         }
-    };
-
-    let query = msg.get("query").and_then(|v| v.as_object());
-    let filter_text = query
-        .and_then(|q| q.get("filter"))
-        .and_then(|v| v.as_str())
-        .map(|s| s.trim().to_ascii_lowercase())
-        .filter(|s| !s.is_empty());
-    let sort_obj = query.and_then(|q| q.get("sort")).and_then(|v| v.as_object());
-    let sort_key = sort_obj
-        .and_then(|s| s.get("key"))
-        .and_then(|v| v.as_str())
-        .unwrap_or("name");
-    let sort_desc = sort_obj
-        .and_then(|s| s.get("direction"))
-        .and_then(|v| v.as_str())
-        == Some("desc");
-    let dirs_first = sort_obj
-        .and_then(|s| s.get("dirsFirst"))
-        .and_then(|v| v.as_bool())
-        .unwrap_or(true);
-    let need_stat = query.is_some() && matches!(sort_key, "modified" | "created" | "size");
-
-    let (fd_entries, partial) = match read_authorized_dir_entries_from_fd(&dir_fd, need_stat) {
-        Ok(v) => v,
-        Err(code) => {
-            send_if_auth(
-                auth_rx,
-                tx,
-                json!({
-                    "type": "file.directory_list_error",
-                    "requestId": request_id,
-                    "error": code
-                }),
-            );
-            return;
-        }
-    };
-    drop(dir_fd);
-
-    let mut collected = Vec::new();
-    for entry in fd_entries {
-        if let Some(ref f) = filter_text {
-            if !entry.name.to_ascii_lowercase().contains(f) {
-                continue;
-            }
-        }
-        let entry_path = real_path.join(&entry.name);
-        collected.push(DirEntrySortable {
-            hidden: entry.name.starts_with('.'),
-            name: entry.name,
-            path: entry_path.to_string_lossy().to_string(),
-            is_dir: entry.is_dir,
-            size: entry.size,
-            mtime_ms: entry.mtime_ms,
-            birthtime_ms: entry.birthtime_ms,
-        });
     }
-
-    collected.sort_by(|a, b| {
-        if dirs_first && a.is_dir != b.is_dir {
-            return b.is_dir.cmp(&a.is_dir);
-        }
-        let ord = match sort_key {
-            "modified" => a.mtime_ms.cmp(&b.mtime_ms),
-            "created" => a.birthtime_ms.cmp(&b.birthtime_ms),
-            "size" => a.size.cmp(&b.size),
-            "kind" => Path::new(&a.name)
-                .extension()
-                .and_then(|e| e.to_str())
-                .unwrap_or("")
-                .to_ascii_lowercase()
-                .cmp(
-                    &Path::new(&b.name)
-                        .extension()
-                        .and_then(|e| e.to_str())
-                        .unwrap_or("")
-                        .to_ascii_lowercase(),
-                ),
-            _ => a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()),
-        };
-        let dir_ord = if sort_desc { ord.reverse() } else { ord };
-        dir_ord.then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
-    });
-
-    let total = collected.len();
-    let truncated = total > DIRECTORY_MAX_ENTRIES;
-    if truncated {
-        collected.truncate(DIRECTORY_MAX_ENTRIES);
-    }
-
-    // Populate metadata for returned entries if queried cleanly by name/kind too
-    let has_query = query.is_some();
-    let entries_json: Vec<Value> = collected
-        .into_iter()
-        .map(|e| {
-            let mut obj = json!({
-                "name": e.name,
-                "path": e.path,
-                "isDir": e.is_dir,
-                "hidden": e.hidden,
-            });
-            if has_query {
-                if let Some(s) = e.size {
-                    obj["size"] = json!(s);
-                }
-                if let Some(m) = e.mtime_ms {
-                    obj["mtimeMs"] = json!(m);
-                }
-                if let Some(b) = e.birthtime_ms {
-                    obj["birthtimeMs"] = json!(b);
-                }
-            }
-            obj
-        })
-        .collect();
-
-    let mut done = json!({
-        "type": "file.directory_list_done",
-        "requestId": request_id,
-        "path": requested_path,
-        "resolvedPath": real_path.to_string_lossy(),
-        "entries": entries_json,
-    });
-    if truncated {
-        done["truncated"] = json!(true);
-        done["total"] = json!(total);
-    }
-    if partial {
-        done["partial"] = json!(true);
-    }
-    send_if_auth(auth_rx, tx, done);
 }
 
 async fn handle_macos_open_fda(
@@ -3984,6 +4400,443 @@ mod tests {
         assert!(!direct_dir.exists());
 
         srv_task.abort();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn directory_list_delegates_on_permission_denial_and_enforces_real_path_policy() {
+        use crate::macos_fs_delegate::{
+            MacosFsDelegateEntry, MacosFsDelegateEntryKind, MacosFsDelegateEntryMeta,
+            MacosFsDelegateListResult,
+        };
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("imcodes_ft_delegate_{}", Uuid::new_v4()));
+        let fake_home = dir.join("home");
+        let desktop = fake_home.join("Desktop");
+        let locked_dir = fake_home.join("Documents");
+        let ssh_dir = fake_home.join(".ssh");
+        fs::create_dir_all(&desktop).unwrap();
+        fs::create_dir_all(&locked_dir).unwrap();
+        fs::create_dir_all(&ssh_dir).unwrap();
+        let state = FileTransferState::new(
+            "srv-del".into(),
+            "https://im.example.com".into(),
+            EdgeConfig {
+                credential_path: default_credential_path(&dir),
+                state_dir: dir.clone(),
+                binary_path: None,
+                log_level: "info".into(),
+                headless: true,
+            },
+        );
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (_auth_tx, auth_rx) = watch::channel(true);
+        let resolve_home = {
+            let h = fake_home.clone();
+            move || Some(h.clone())
+        };
+
+        // 1. Lexically forbidden ~/.ssh must never invoke delegate
+        let called = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let called_c = called.clone();
+        let ssh_err = try_delegate_directory_list(
+            &ssh_dir.to_string_lossy(),
+            &ssh_dir,
+            false,
+            DirOpenError {
+                wire_code: "forbidden_path",
+                permission_denied: true,
+            },
+            &resolve_home,
+            None,
+            false,
+            &tx,
+            &auth_rx,
+            "req-ssh",
+            &move |_, _| {
+                called_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Box::pin(async { MacosFsDelegateListResult::AppDenied })
+            },
+        )
+        .await;
+        assert_eq!(ssh_err, Err("forbidden_path"));
+        assert_eq!(called.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        // 2. Delegated real_path pointing into ~/.ssh must be rejected by path policy
+        let evil_real = ssh_dir.to_string_lossy().to_string();
+        let evil_res = try_delegate_directory_list(
+            &locked_dir.to_string_lossy(),
+            &locked_dir,
+            false,
+            DirOpenError {
+                wire_code: "forbidden_path",
+                permission_denied: true,
+            },
+            &resolve_home,
+            None,
+            false,
+            &tx,
+            &auth_rx,
+            "req-evil",
+            &move |_, _| {
+                let rp = evil_real.clone();
+                Box::pin(async move {
+                    MacosFsDelegateListResult::Ok {
+                        real_path: rp,
+                        entries: vec![MacosFsDelegateEntry {
+                            name: "id_rsa".to_string(),
+                            kind: MacosFsDelegateEntryKind::File,
+                            meta: None,
+                        }],
+                        truncated: false,
+                        has_metadata: false,
+                    }
+                })
+            },
+        )
+        .await;
+        assert_eq!(evil_res, Err("forbidden_path"));
+        assert!(rx.try_recv().is_err());
+
+        // 3. Delegated list_meta supports filter, size sort, 512 truncation, and filters `Other` entries
+        let real_locked = fs::canonicalize(&locked_dir)
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
+        let mut meta_entries = Vec::new();
+        for i in 0..530u64 {
+            meta_entries.push(MacosFsDelegateEntry {
+                name: format!("item-{i:04}.txt"),
+                kind: MacosFsDelegateEntryKind::File,
+                meta: Some(MacosFsDelegateEntryMeta {
+                    size: Some(i),
+                    mtime_ms: Some(1_700_000_000_000 + i),
+                    birthtime_ms: None,
+                }),
+            });
+        }
+        meta_entries.push(MacosFsDelegateEntry {
+            name: "sub-dir".to_string(),
+            kind: MacosFsDelegateEntryKind::Dir,
+            meta: Some(MacosFsDelegateEntryMeta {
+                size: Some(0),
+                mtime_ms: Some(1_800_000_000_000),
+                birthtime_ms: None,
+            }),
+        });
+        meta_entries.push(MacosFsDelegateEntry {
+            name: "ignored-socket".to_string(),
+            kind: MacosFsDelegateEntryKind::Other,
+            meta: Some(MacosFsDelegateEntryMeta {
+                size: None,
+                mtime_ms: None,
+                birthtime_ms: None,
+            }),
+        });
+        let q_val = json!({
+            "nameFilter": "item-",
+            "sort": { "key": "size", "direction": "desc", "dirsFirst": true }
+        });
+        let q_map = q_val.as_object();
+        let meta_res = try_delegate_directory_list(
+            &locked_dir.to_string_lossy(),
+            &locked_dir,
+            false,
+            DirOpenError {
+                wire_code: "forbidden_path",
+                permission_denied: true,
+            },
+            &resolve_home,
+            q_map,
+            true,
+            &tx,
+            &auth_rx,
+            "req-meta",
+            &move |_, with_meta| {
+                assert!(with_meta);
+                let rp = real_locked.clone();
+                let ents = meta_entries.clone();
+                Box::pin(async move {
+                    MacosFsDelegateListResult::Ok {
+                        real_path: rp,
+                        entries: ents,
+                        truncated: false,
+                        has_metadata: true,
+                    }
+                })
+            },
+        )
+        .await;
+        assert_eq!(meta_res, Ok(()));
+        let done = rx.recv().await.unwrap();
+        assert_eq!(done["type"], "file.directory_list_done");
+        assert_eq!(done["truncated"], true);
+        assert_eq!(done["total"], 530);
+        assert!(done.get("partial").is_none());
+        let list = done["entries"].as_array().unwrap();
+        assert_eq!(list.len(), DIRECTORY_MAX_ENTRIES);
+        assert_eq!(list[0]["name"], "item-0529.txt");
+        assert_eq!(list[0]["size"], 529);
+
+        // 4. Older list-only app marks partial=true when sorted by size, but NOT when sorted by name
+        let real_desktop = fs::canonicalize(&desktop)
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
+        let old_res_size = try_delegate_directory_list(
+            ":desktop:",
+            &desktop,
+            true,
+            DirOpenError {
+                wire_code: "forbidden_path",
+                permission_denied: true,
+            },
+            &resolve_home,
+            q_map,
+            true,
+            &tx,
+            &auth_rx,
+            "req-old-size",
+            &move |_, _| {
+                let rp = real_desktop.clone();
+                Box::pin(async move {
+                    MacosFsDelegateListResult::Ok {
+                        real_path: rp,
+                        entries: vec![MacosFsDelegateEntry {
+                            name: "item-a.txt".to_string(),
+                            kind: MacosFsDelegateEntryKind::File,
+                            meta: None,
+                        }],
+                        truncated: false,
+                        has_metadata: false,
+                    }
+                })
+            },
+        )
+        .await;
+        assert_eq!(old_res_size, Ok(()));
+        let old_size_done = rx.recv().await.unwrap();
+        assert_eq!(old_size_done["partial"], true);
+
+        let name_q = json!({ "sort": { "key": "name", "direction": "asc", "dirsFirst": true } });
+        let real_desktop2 = fs::canonicalize(&desktop)
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
+        let old_res_name = try_delegate_directory_list(
+            ":desktop:",
+            &desktop,
+            true,
+            DirOpenError {
+                wire_code: "forbidden_path",
+                permission_denied: true,
+            },
+            &resolve_home,
+            name_q.as_object(),
+            false,
+            &tx,
+            &auth_rx,
+            "req-old-name",
+            &move |_, _| {
+                let rp = real_desktop2.clone();
+                Box::pin(async move {
+                    MacosFsDelegateListResult::Ok {
+                        real_path: rp,
+                        entries: vec![MacosFsDelegateEntry {
+                            name: "b.txt".to_string(),
+                            kind: MacosFsDelegateEntryKind::File,
+                            meta: None,
+                        }],
+                        truncated: false,
+                        has_metadata: false,
+                    }
+                })
+            },
+        )
+        .await;
+        assert_eq!(old_res_name, Ok(()));
+        let old_name_done = rx.recv().await.unwrap();
+        assert!(old_name_done.get("partial").is_none());
+
+        // 5. AppDenied -> macos_full_disk_access_required_app; Unavailable -> macos_full_disk_access_required (sentinel) / forbidden_path (explicit)
+        let denied_res = try_delegate_directory_list(
+            ":desktop:",
+            &desktop,
+            true,
+            DirOpenError {
+                wire_code: "forbidden_path",
+                permission_denied: true,
+            },
+            &resolve_home,
+            None,
+            false,
+            &tx,
+            &auth_rx,
+            "req-denied",
+            &|_, _| Box::pin(async { MacosFsDelegateListResult::AppDenied }),
+        )
+        .await;
+        assert_eq!(denied_res, Err("macos_full_disk_access_required_app"));
+
+        let unavail_sentinel = try_delegate_directory_list(
+            ":desktop:",
+            &desktop,
+            true,
+            DirOpenError {
+                wire_code: "forbidden_path",
+                permission_denied: true,
+            },
+            &resolve_home,
+            None,
+            false,
+            &tx,
+            &auth_rx,
+            "req-unavail-s",
+            &|_, _| {
+                Box::pin(async {
+                    MacosFsDelegateListResult::Unavailable("app_unavailable".to_string())
+                })
+            },
+        )
+        .await;
+        assert_eq!(unavail_sentinel, Err("macos_full_disk_access_required"));
+
+        let unavail_explicit = try_delegate_directory_list(
+            &locked_dir.to_string_lossy(),
+            &locked_dir,
+            false,
+            DirOpenError {
+                wire_code: "forbidden_path",
+                permission_denied: true,
+            },
+            &resolve_home,
+            None,
+            false,
+            &tx,
+            &auth_rx,
+            "req-unavail-e",
+            &|_, _| {
+                Box::pin(async {
+                    MacosFsDelegateListResult::Unavailable("app_unavailable".to_string())
+                })
+            },
+        )
+        .await;
+        assert_eq!(unavail_explicit, Err("forbidden_path"));
+
+        // 6. Sentinel candidate fallback [home/Desktop, home] when first returns not_found
+        let seen_cands = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen_cands_c = seen_cands.clone();
+        let home_real = fs::canonicalize(&fake_home)
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
+        let desk_canon = fs::canonicalize(&desktop)
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
+        let desk_str = desktop.to_string_lossy().to_string();
+        let fb_res = try_delegate_directory_list(
+            ":desktop:",
+            &desktop,
+            true,
+            DirOpenError {
+                wire_code: "forbidden_path",
+                permission_denied: true,
+            },
+            &resolve_home,
+            None,
+            false,
+            &tx,
+            &auth_rx,
+            "req-fb",
+            &move |cand, _| {
+                seen_cands_c.lock().unwrap().push(cand.to_string());
+                let hr = home_real.clone();
+                let dc = desk_canon.clone();
+                let ds = desk_str.clone();
+                let c = cand.to_string();
+                Box::pin(async move {
+                    if c == dc || c == ds {
+                        MacosFsDelegateListResult::Refused("not_found".to_string())
+                    } else {
+                        MacosFsDelegateListResult::Ok {
+                            real_path: hr,
+                            entries: vec![],
+                            truncated: false,
+                            has_metadata: false,
+                        }
+                    }
+                })
+            },
+        )
+        .await;
+        assert_eq!(fb_res, Ok(()));
+        let _ = rx.recv().await.unwrap();
+        assert_eq!(seen_cands.lock().unwrap().len(), 2);
+
+        // 7. Real OS permission refusal via chmod 000 triggers handle_directory_list_with_delegate (when non-root)
+        if unsafe { libc::geteuid() } != 0 {
+            let locked_canon = fs::canonicalize(&locked_dir)
+                .unwrap()
+                .to_string_lossy()
+                .to_string();
+            fs::set_permissions(&locked_dir, fs::Permissions::from_mode(0o000)).unwrap();
+            handle_directory_list_with_delegate(
+                &state,
+                &json!({
+                    "type": "file.directory_list",
+                    "requestId": "req-os-000",
+                    "path": locked_dir.to_string_lossy(),
+                }),
+                &tx,
+                &auth_rx,
+                &resolve_home,
+                true,
+                &move |_, _| {
+                    let rp = locked_canon.clone();
+                    Box::pin(async move {
+                        MacosFsDelegateListResult::Ok {
+                            real_path: rp,
+                            entries: vec![MacosFsDelegateEntry {
+                                name: "secret-user-doc.txt".to_string(),
+                                kind: MacosFsDelegateEntryKind::File,
+                                meta: None,
+                            }],
+                            truncated: false,
+                            has_metadata: false,
+                        }
+                    })
+                },
+            )
+            .await;
+            fs::set_permissions(&locked_dir, fs::Permissions::from_mode(0o755)).unwrap();
+            let os_reply = rx.recv().await.unwrap();
+            assert_eq!(os_reply["type"], "file.directory_list_done");
+            assert_eq!(os_reply["entries"][0]["name"], "secret-user-doc.txt");
+        }
+
+        // 8. LaunchDaemon root home resolution uses Aqua user home on macOS and fails closed when unavailable
+        assert_eq!(
+            select_effective_directory_home(
+                true,
+                true,
+                Some(PathBuf::from("/Users/alice")),
+                Some(PathBuf::from("/var/root")),
+            ),
+            Some(PathBuf::from("/Users/alice"))
+        );
+        assert_eq!(
+            select_effective_directory_home(true, true, None, Some(PathBuf::from("/var/root"))),
+            None
+        );
+        assert_eq!(
+            select_effective_directory_home(true, false, None, Some(PathBuf::from("/Users/alice"))),
+            Some(PathBuf::from("/Users/alice"))
+        );
+
         let _ = fs::remove_dir_all(&dir);
     }
 }
