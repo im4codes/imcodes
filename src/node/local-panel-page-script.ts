@@ -36,6 +36,8 @@ export const LOCAL_PANEL_PAGE_SCRIPT = String.raw`
   var localPwBusy = false;
   var localPwVisible = false;
   var localPwRevealedFromServer = false;
+  var localPwRevealedGen = null;
+  var localPwRevealReq = null;
   var localPwErrorKey = '';
   var localPwServerError = '';
   var pwRequestSeq = 0;
@@ -594,10 +596,12 @@ export const LOCAL_PANEL_PAGE_SCRIPT = String.raw`
   }
 
   function clearLocalPasswordCopy() {
-    if (localPwRevealedFromServer && $('localPwInput')) {
-      $('localPwInput').value = '';
+    if (localPwRevealedFromServer) {
+      if ($('localPwInput')) $('localPwInput').value = '';
+      localPwVisible = false;
     }
     localPwRevealedFromServer = false;
+    localPwRevealedGen = null;
   }
   function canCopyLocalPassword() {
     if (!state || state.setup || offline) return false;
@@ -610,6 +614,7 @@ export const LOCAL_PANEL_PAGE_SCRIPT = String.raw`
     if (!card) return;
     if (!state || state.setup) {
       clearLocalPasswordCopy();
+      localPwRevealReq = null;
       localPwVisible = false;
       card.hidden = true;
       return;
@@ -618,13 +623,32 @@ export const LOCAL_PANEL_PAGE_SCRIPT = String.raw`
     var lp = state.localPassword || null;
     var enabled = Boolean(lp && lp.enabled);
     var remoteLocked = isRemoteControlLocked();
+    var liveGen = lp && typeof lp.generation === 'number' ? lp.generation : null;
+    var revealStillValid = Boolean(
+      enabled &&
+      lp &&
+      lp.hasStoredPassword &&
+      !offline &&
+      !remoteLocked &&
+      (localPwRevealedGen === null || liveGen === localPwRevealedGen)
+    );
     if (remoteLocked) {
       pwRequestSeq += 1;
+      localPwRevealReq = null;
       clearLocalPasswordCopy();
       if ($('localPwInput')) $('localPwInput').value = '';
       localPwVisible = false;
-    } else if (offline) {
-      clearLocalPasswordCopy();
+    } else if (!revealStillValid) {
+      if (localPwRevealedFromServer) {
+        clearLocalPasswordCopy();
+      }
+      if (
+        localPwRevealReq &&
+        (!enabled || !lp || !lp.hasStoredPassword || offline || (localPwRevealReq.gen !== null && liveGen !== localPwRevealReq.gen))
+      ) {
+        pwRequestSeq += 1;
+        localPwRevealReq = null;
+      }
     }
     var busy = localPwBusy || Boolean(lp && lp.busy);
     var pill = $('localPwPill');
@@ -1094,6 +1118,7 @@ export const LOCAL_PANEL_PAGE_SCRIPT = String.raw`
     if ($('localPwInput')) {
       $('localPwInput').oninput = function () {
         localPwRevealedFromServer = false;
+        localPwRevealedGen = null;
       };
     }
     if ($('localPwToggleBtn')) {
@@ -1104,6 +1129,7 @@ export const LOCAL_PANEL_PAGE_SCRIPT = String.raw`
           if (localPwRevealedFromServer && $('localPwInput')) {
             $('localPwInput').value = '';
             localPwRevealedFromServer = false;
+            localPwRevealedGen = null;
           }
           renderLocalPassword();
           return;
@@ -1111,6 +1137,8 @@ export const LOCAL_PANEL_PAGE_SCRIPT = String.raw`
         var lp = state && state.localPassword ? state.localPassword : null;
         if (!$('localPwInput').value && lp && lp.enabled && lp.hasStoredPassword && !offline) {
           var myReq = ++pwRequestSeq;
+          var reqGen = typeof lp.generation === 'number' ? lp.generation : null;
+          localPwRevealReq = { seq: myReq, gen: reqGen };
           localPwBusy = true;
           localPwErrorKey = '';
           localPwServerError = '';
@@ -1120,33 +1148,41 @@ export const LOCAL_PANEL_PAGE_SCRIPT = String.raw`
             if (response && response.status === 401 && recoverExpiredSession()) { reloading = true; return null; }
             if (response.ok) {
               return response.json().catch(function () { return null; }).then(function (data) {
+                var curLp = state && state.localPassword ? state.localPassword : null;
                 if (
                   myReq === pwRequestSeq &&
                   !offline &&
                   !isRemoteControlLocked() &&
+                  curLp &&
+                  curLp.enabled &&
+                  curLp.hasStoredPassword &&
                   data &&
                   typeof data.password === 'string' &&
                   data.password
                 ) {
-                  var curGen = state && state.localPassword && typeof state.localPassword.generation === 'number'
-                    ? state.localPassword.generation
-                    : null;
+                  var curGen = typeof curLp.generation === 'number' ? curLp.generation : null;
                   var respGen = typeof data.generation === 'number' ? data.generation : curGen;
-                  if (curGen === null || respGen === null || curGen === respGen) {
+                  if (
+                    (curGen === null || respGen === null || curGen === respGen) &&
+                    (reqGen === null || curGen === null || reqGen === curGen)
+                  ) {
                     $('localPwInput').value = data.password;
                     localPwRevealedFromServer = true;
+                    localPwRevealedGen = respGen !== null ? respGen : curGen;
                     localPwVisible = true;
                   }
                 }
               });
             }
             return response.json().catch(function () { return null; }).then(function (data) {
+              if (myReq !== pwRequestSeq) return;
               var code = data && data.error ? data.error : '';
               localPwServerError = mapLocalPwError(code);
             });
           }).catch(function () {
-            localPwServerError = T('actionFailed');
+            if (myReq === pwRequestSeq) localPwServerError = T('actionFailed');
           }).then(function () {
+            if (localPwRevealReq && localPwRevealReq.seq === myReq) localPwRevealReq = null;
             localPwBusy = false;
             if (reloading) return;
             return load();
@@ -1163,6 +1199,7 @@ export const LOCAL_PANEL_PAGE_SCRIPT = String.raw`
         if (!pw) { toast(T('actionFailed')); return; }
         $('localPwInput').value = pw;
         localPwRevealedFromServer = false;
+        localPwRevealedGen = null;
         localPwErrorKey = '';
         localPwServerError = '';
         localPwVisible = true;
@@ -1179,6 +1216,8 @@ export const LOCAL_PANEL_PAGE_SCRIPT = String.raw`
         var lp = state && state.localPassword ? state.localPassword : null;
         if (localPwBusy || !lp || !lp.hasStoredPassword) return;
         var myReq = ++pwRequestSeq;
+        var reqGen = typeof lp.generation === 'number' ? lp.generation : null;
+        localPwRevealReq = { seq: myReq, gen: reqGen };
         localPwBusy = true;
         localPwErrorKey = '';
         localPwServerError = '';
@@ -1188,19 +1227,24 @@ export const LOCAL_PANEL_PAGE_SCRIPT = String.raw`
           if (response && response.status === 401 && recoverExpiredSession()) { reloading = true; return null; }
           if (response.ok) {
             return response.json().catch(function () { return null; }).then(function (data) {
+              var curLp = state && state.localPassword ? state.localPassword : null;
               if (
                 myReq === pwRequestSeq &&
                 !offline &&
                 !isRemoteControlLocked() &&
+                curLp &&
+                curLp.enabled &&
+                curLp.hasStoredPassword &&
                 data &&
                 typeof data.password === 'string' &&
                 data.password
               ) {
-                var curGen = state && state.localPassword && typeof state.localPassword.generation === 'number'
-                  ? state.localPassword.generation
-                  : null;
+                var curGen = typeof curLp.generation === 'number' ? curLp.generation : null;
                 var respGen = typeof data.generation === 'number' ? data.generation : curGen;
-                if (curGen === null || respGen === null || curGen === respGen) {
+                if (
+                  (curGen === null || respGen === null || curGen === respGen) &&
+                  (reqGen === null || curGen === null || reqGen === curGen)
+                ) {
                   var copyMsg = T('localPwCopyTemplate', { id: fmtId(B.publicNodeId), password: data.password });
                   copyTextToClipboard(copyMsg, $('localPwCopyBtn'), 'copied');
                 }
@@ -1208,12 +1252,14 @@ export const LOCAL_PANEL_PAGE_SCRIPT = String.raw`
             });
           }
           return response.json().catch(function () { return null; }).then(function (data) {
+            if (myReq !== pwRequestSeq) return;
             var code = data && data.error ? data.error : '';
             localPwServerError = mapLocalPwError(code);
           });
         }).catch(function () {
-          localPwServerError = T('actionFailed');
+          if (myReq === pwRequestSeq) localPwServerError = T('actionFailed');
         }).then(function () {
+          if (localPwRevealReq && localPwRevealReq.seq === myReq) localPwRevealReq = null;
           localPwBusy = false;
           if (reloading) return;
           return load();

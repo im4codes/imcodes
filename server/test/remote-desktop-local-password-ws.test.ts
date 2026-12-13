@@ -637,5 +637,102 @@ describe('WsBridge local password sync and attended consent requester label', ()
     });
     expect(state.passwordRow?.generation).toBe(1);
     expect(state.passwordRow?.verifier).toBe(webVerifier);
+
+    // 3. Paired verifier confirmation: Edge's own committed permanent auto-init succeeds idempotently
+    //    on createIfUnconfigured retry without bumping generation, whereas Web's permanent password fails!
+    ws.sent.length = 0;
+    await internals.handleRemoteDesktopLocalPasswordMessage({
+      type: REMOTE_DESKTOP_LOCAL_PASSWORD_MSG.SET,
+      requestId: 'req-web-perm-conflict',
+      hostId,
+      daemonGeneration: 15,
+      password: 'EdgeLostReplyPass12',
+      policy: REMOTE_DESKTOP_PASSWORD_POLICY.PERMANENT,
+      createIfUnconfigured: true,
+    }, ws, 15);
+    expect(JSON.parse(ws.sent[0]!)).toMatchObject({
+      type: REMOTE_DESKTOP_LOCAL_PASSWORD_MSG.STATE,
+      requestId: 'req-web-perm-conflict',
+      ok: false,
+      error: REMOTE_DESKTOP_LOCAL_PASSWORD_ERROR.ALREADY_CONFIGURED,
+      enabled: true,
+      generation: 1,
+    });
+
+    // Now simulate Edge itself having committed `generation: 1, permanent, password_source: 'local_machine'`
+    // whose reply was lost -> reconnect re-sends SET { createIfUnconfigured: true } with same password -> ok: true!
+    state.passwordRow = null;
+    ws.sent.length = 0;
+    await internals.handleRemoteDesktopLocalPasswordMessage({
+      type: REMOTE_DESKTOP_LOCAL_PASSWORD_MSG.SET,
+      requestId: 'req-edge-initial',
+      hostId,
+      daemonGeneration: 15,
+      password: 'EdgeOwnAutoPass12',
+      policy: REMOTE_DESKTOP_PASSWORD_POLICY.PERMANENT,
+      createIfUnconfigured: true,
+    }, ws, 15);
+    expect(JSON.parse(ws.sent[0]!)).toMatchObject({ ok: true, enabled: true, generation: 1 });
+    const edgeVerifier = state.passwordRow?.verifier;
+
+    ws.sent.length = 0;
+    await internals.handleRemoteDesktopLocalPasswordMessage({
+      type: REMOTE_DESKTOP_LOCAL_PASSWORD_MSG.SET,
+      requestId: 'req-edge-retry-confirm',
+      hostId,
+      daemonGeneration: 15,
+      password: 'EdgeOwnAutoPass12',
+      policy: REMOTE_DESKTOP_PASSWORD_POLICY.PERMANENT,
+      createIfUnconfigured: true,
+    }, ws, 15);
+    expect(JSON.parse(ws.sent[0]!)).toMatchObject({
+      type: REMOTE_DESKTOP_LOCAL_PASSWORD_MSG.STATE,
+      requestId: 'req-edge-retry-confirm',
+      ok: true,
+      enabled: true,
+      policy: REMOTE_DESKTOP_PASSWORD_POLICY.PERMANENT,
+      generation: 1,
+    });
+    expect(state.passwordRow?.generation).toBe(1);
+    expect(state.passwordRow?.verifier).toBe(edgeVerifier);
+
+    // Wrong candidate against Edge-owned permanent row still returns ALREADY_CONFIGURED.
+    ws.sent.length = 0;
+    await internals.handleRemoteDesktopLocalPasswordMessage({
+      type: REMOTE_DESKTOP_LOCAL_PASSWORD_MSG.SET,
+      requestId: 'req-edge-wrong-candidate',
+      hostId,
+      daemonGeneration: 15,
+      password: 'DifferentCandidate9',
+      policy: REMOTE_DESKTOP_PASSWORD_POLICY.PERMANENT,
+      createIfUnconfigured: true,
+    }, ws, 15);
+    expect(JSON.parse(ws.sent[0]!)).toMatchObject({
+      ok: false,
+      error: REMOTE_DESKTOP_LOCAL_PASSWORD_ERROR.ALREADY_CONFIGURED,
+      generation: 1,
+    });
+
+    // 4. Transient DB error during QUERY emits STATE ok=false unavailable instead of swallowing silently.
+    const origQueryOne = mockDb.queryOne.bind(mockDb);
+    mockDb.queryOne = async <T>(sql: string, params?: unknown[]): Promise<T | null> => {
+      if (sql.toLowerCase().includes('from remote_desktop_unattended_passwords')) {
+        throw new Error('transient_pg_error');
+      }
+      return origQueryOne<T>(sql, params);
+    };
+    ws.sent.length = 0;
+    await internals.handleRemoteDesktopLocalPasswordMessage({
+      type: REMOTE_DESKTOP_LOCAL_PASSWORD_MSG.QUERY,
+      daemonGeneration: 15,
+    }, ws, 15);
+    expect(JSON.parse(ws.sent[0]!)).toMatchObject({
+      type: REMOTE_DESKTOP_LOCAL_PASSWORD_MSG.STATE,
+      ok: false,
+      error: REMOTE_DESKTOP_LOCAL_PASSWORD_ERROR.UNAVAILABLE,
+      hostId,
+      daemonGeneration: 15,
+      enabled: false,
+    });
   });
 });

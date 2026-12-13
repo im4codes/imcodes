@@ -410,6 +410,26 @@ function isValidVerifierMaterial(value: UnattendedPasswordVerifierMaterial): boo
     && value.pepperVersion.length <= 64;
 }
 
+async function verifyUnattendedPasswordMaterial(
+  password: string,
+  material: UnattendedPasswordVerifierMaterial,
+  peppers: UnattendedPasswordPepperRing,
+  kdf?: UnattendedPasswordKdf,
+): Promise<boolean> {
+  const requestedPepper = isValidVerifierMaterial(material)
+    ? peppers.resolve(material.pepperVersion)
+    : null;
+  if (!isValidPepper(requestedPepper)) return false;
+  try {
+    return await (kdf ?? approvedUnattendedPasswordKdf).verify(
+      pepperedPassword(password, requestedPepper),
+      `${material.salt}:${material.verifier}`,
+    );
+  } catch {
+    return false;
+  }
+}
+
 export async function deriveUnattendedPasswordVerifier(input: {
   password: string;
   peppers: UnattendedPasswordPepperRing;
@@ -916,24 +936,27 @@ export class RemoteDesktopUnattendedPasswordService {
     const requestedPepper = isValidVerifierMaterial(material)
       ? this.dependencies.peppers.resolve(material.pepperVersion)
       : null;
-    const effectiveMaterial = isValidPepper(requestedPepper)
-      ? material
-      : this.dependencies.dummyVerifier;
-    const pepper = isValidPepper(requestedPepper)
-      ? requestedPepper
-      : this.dependencies.peppers.resolve(this.dependencies.dummyVerifier.pepperVersion);
+    if (isValidPepper(requestedPepper)) {
+      return verifyUnattendedPasswordMaterial(
+        password,
+        material,
+        this.dependencies.peppers,
+        this.dependencies.kdf,
+      );
+    }
+    const pepper = this.dependencies.peppers.resolve(this.dependencies.dummyVerifier.pepperVersion);
     // Constructor validation proves the dummy pepper exists. This protects
     // against a mutable ring without silently skipping the memory-hard work.
     if (!isValidPepper(pepper)) throw new Error('dummy_pepper_unavailable');
     try {
-      const verified = await (this.dependencies.kdf ?? approvedUnattendedPasswordKdf).verify(
+      await (this.dependencies.kdf ?? approvedUnattendedPasswordKdf).verify(
         pepperedPassword(password, pepper),
-        `${effectiveMaterial.salt}:${effectiveMaterial.verifier}`,
+        `${this.dependencies.dummyVerifier.salt}:${this.dependencies.dummyVerifier.verifier}`,
       );
-      return isValidPepper(requestedPepper) && verified;
     } catch {
-      return false;
+      // Constant work only; mismatched/missing pepper must fail closed.
     }
+    return false;
   }
 }
 
@@ -1415,6 +1438,11 @@ export async function mutateLocalMachinePassword(
     }
 
     const current = await tx.queryOne<{
+      verifier_version: string;
+      verifier: string;
+      salt: string;
+      pepper_version: string;
+      password_source: string;
       generation: number;
       disabled_at: number | null;
       expires_at: number | null;
@@ -1422,7 +1450,8 @@ export async function mutateLocalMachinePassword(
       claimed_browser_key_hash: string | null;
       changed_at: number;
     }>(
-      `SELECT generation, disabled_at, expires_at, use_policy,
+      `SELECT verifier_version, verifier, salt, pepper_version, password_source,
+              generation, disabled_at, expires_at, use_policy,
               claimed_browser_key_hash, changed_at
          FROM remote_desktop_unattended_passwords
         WHERE host_id = $1
@@ -1482,14 +1511,31 @@ export async function mutateLocalMachinePassword(
           conflictExisting: true,
         };
       }
+      const existingPolicy = resolveLocalPasswordPolicyFromRow(current);
+      const matchesOwnPendingAutoInit = current.generation === 1
+        && current.password_source === 'local_machine'
+        && existingPolicy === REMOTE_DESKTOP_PASSWORD_POLICY.PERMANENT
+        && Boolean(input.peppers)
+        && await verifyUnattendedPasswordMaterial(
+          input.password ?? '',
+          {
+            verifierVersion: current.verifier_version,
+            verifier: current.verifier,
+            salt: current.salt,
+            pepperVersion: current.pepper_version,
+          },
+          input.peppers!,
+          input.kdf,
+        );
+      assertCurrent();
       return {
         hostId: host.id,
         enabled: true,
         generation: current.generation,
-        policy: resolveLocalPasswordPolicyFromRow(current),
+        policy: existingPolicy,
         expiresAt: current.expires_at,
         claimed: current.claimed_browser_key_hash !== null,
-        conflictExisting: true,
+        conflictExisting: !matchesOwnPendingAutoInit,
       };
     }
 

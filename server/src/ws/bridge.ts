@@ -17445,7 +17445,16 @@ export class WsBridge {
         ...(state.claimed !== undefined ? { claimed: state.claimed } : {}),
       });
     } catch {
-      // Do not fail bridge liveness on transient query failure.
+      if (!this.isControlledLocalPasswordConnectionCurrent(ws, connectionGeneration)) return;
+      this.trySendRemoteDesktopLocalPasswordState(ws, connectionGeneration, {
+        type: REMOTE_DESKTOP_LOCAL_PASSWORD_MSG.STATE,
+        ...(requestId ? { requestId } : {}),
+        ok: false,
+        error: REMOTE_DESKTOP_LOCAL_PASSWORD_ERROR.UNAVAILABLE,
+        hostId,
+        daemonGeneration: connectionGeneration,
+        enabled: false,
+      });
     }
   }
 
