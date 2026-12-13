@@ -118,7 +118,9 @@ import {
   getAskQuestionSignature,
   isAskQuestionToolCallPayload,
   isFailedToolResultPayload,
+  isMcpSurfacedAskResultPayload,
   normalizeAskQuestionsPayload,
+  readAnsweredNativeAskToolResultText,
   resolveAskQuestionEventToolUseId,
 } from '@shared/ask-question-normalize.js';
 import { isInteractiveNonBlockingAskEvent, resolveAskQuestionAnswerMap } from '../find-pending-question.js';
@@ -1617,14 +1619,41 @@ function buildViewItems(events: TimelineEvent[], showToolCalls: boolean, nonDeve
   // handed out at most once, so a reused/duplicate id cannot let two calls
   // consume the same result.
   const resultsByToolCallId = new Map<string, number[]>();
+  const toolCallIds = new Set<string>();
+  const nativeAskQuestionIds = new Set<string>();
+  const mcpAskQuestionIds = new Set<string>();
   for (let i = 0; i < visible.length; i++) {
     const candidate = visible[i];
+    if (candidate.type === 'tool.call') {
+      const id = typeof candidate.payload.toolCallId === 'string' ? candidate.payload.toolCallId : '';
+      if (id) toolCallIds.add(id);
+      continue;
+    }
+    if (candidate.type === 'ask.question') {
+      const id = resolveAskQuestionEventToolUseId(candidate);
+      if (id) {
+        if (candidate.payload?.mcpAskUser === true) mcpAskQuestionIds.add(id);
+        else nativeAskQuestionIds.add(id);
+      }
+      continue;
+    }
     if (candidate.type !== 'tool.result') continue;
     const id = typeof candidate.payload.toolCallId === 'string' ? candidate.payload.toolCallId : '';
     if (!id) continue;
     const bucket = resultsByToolCallId.get(id);
     if (bucket) bucket.push(i);
     else resultsByToolCallId.set(id, [i]);
+  }
+  for (let i = 0; i < visible.length; i++) {
+    const candidate = visible[i];
+    if (candidate.type !== 'tool.result') continue;
+    const id = extractToolResultIdentity(candidate.payload);
+    if (!id || toolCallIds.has(id)) continue;
+    if (nativeAskQuestionIds.has(id) && readAnsweredNativeAskToolResultText(candidate.payload).length > 0) {
+      consumedIds.add(candidate.eventId);
+    } else if ((mcpAskQuestionIds.has(id) || nativeAskQuestionIds.has(id)) && isMcpSurfacedAskResultPayload(candidate.payload)) {
+      consumedIds.add(candidate.eventId);
+    }
   }
 
   for (let i = 0; i < visible.length; i++) {

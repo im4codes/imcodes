@@ -774,3 +774,47 @@ export function resolveAskQuestionEventToolUseId(event: {
   }
   return '';
 }
+
+/**
+ * True when a `tool.result` payload represents an MCP `ask_user` surfacing
+ * confirmation (`{ status: 'ok', surfaced: true, ... }` or `'surfaced'`),
+ * NOT a human answer closing the interactive prompt.
+ */
+export function isMcpSurfacedAskResultPayload(payload: Record<string, unknown> | undefined): boolean {
+  if (!payload || typeof payload !== 'object') return false;
+  if (payload.surfaced === true) return true;
+  const raw = payload.output ?? payload.result ?? payload.text;
+  if (isPlainObject(raw) && raw.surfaced === true) return true;
+  if (typeof raw !== 'string') return false;
+  const trimmed = raw.trim();
+  if (!trimmed) return false;
+  if (/^surfaced$/i.test(trimmed)) return true;
+  if (trimmed.startsWith('{')) {
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (isPlainObject(parsed) && parsed.surfaced === true) return true;
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
+/**
+ * Extract a non-empty answer string from a native interactive question's
+ * `tool.result` payload, excluding failed results and MCP `surfaced` acks.
+ */
+export function readAnsweredNativeAskToolResultText(payload: Record<string, unknown> | undefined): string {
+  if (!payload || typeof payload !== 'object') return '';
+  if (
+    payload._toolFailed === true
+    || payload._isError === true
+    || payload.isError === true
+    || (typeof payload.error === 'string' ? payload.error.trim().length > 0 : Boolean(payload.error))
+  ) {
+    return '';
+  }
+  if (isMcpSurfacedAskResultPayload(payload)) return '';
+  const raw = payload.output ?? payload.result ?? payload.text;
+  return typeof raw === 'string' ? raw.trim() : '';
+}

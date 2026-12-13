@@ -605,7 +605,15 @@ describe('PiProvider', () => {
     expect(statuses.some((s) => s.label === 'Validating...')).toBe(true);
     expect(child.written.some((c) => c.type === PI_RPC_FRAME.EXTENSION_UI_RESPONSE)).toBe(false);
 
-    // 1. select
+    // 1. select — register pending wait BEFORE emitting AskUserQuestion so hasPendingQuestion is true at emission
+    let sawPendingAtEmit = false;
+    let sawWrongIdAtEmit = true;
+    provider.onToolCall((sid, tool) => {
+      if (tool.id === 'ui-select-1') {
+        sawPendingAtEmit = provider.hasPendingQuestion(sid, tool.id);
+        sawWrongIdAtEmit = provider.hasPendingQuestion(sid, 'wrong-tool-id');
+      }
+    });
     child.emitFrame({
       type: PI_RPC_FRAME.EXTENSION_UI_REQUEST,
       id: 'ui-select-1',
@@ -614,12 +622,15 @@ describe('PiProvider', () => {
       options: ['staging', 'prod'],
     });
     await flush();
+    expect(sawPendingAtEmit).toBe(true);
+    expect(sawWrongIdAtEmit).toBe(false);
     expect(tools.at(-1)).toMatchObject({
       id: 'ui-select-1',
       name: INTERACTIVE_QUESTION_TOOL_NAME,
       input: { questions: [{ question: 'Pick target', options: [{ label: 'staging' }, { label: 'prod' }] }] },
     });
     expect(provider.answerPendingQuestion('deck_test_brain', 'prod')).toBe(true);
+    expect(provider.hasPendingQuestion(sessionId, 'ui-select-1')).toBe(false);
     await flush();
     expect(child.written).toContainEqual({
       type: PI_RPC_FRAME.EXTENSION_UI_RESPONSE,

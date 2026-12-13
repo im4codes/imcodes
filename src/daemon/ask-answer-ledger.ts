@@ -53,6 +53,8 @@ export class AskAnswerLedger {
   private readonly answered = new Map<string, string>();
   private readonly asyncQuestions = new Map<string, { prompt: string; answered?: boolean; source?: 'ask_question' | 'tool_call' }>();
   private readonly failedFallbackToolResults = new Set<string>();
+  private readonly answeredByToolResult = new Set<string>();
+  private readonly mcpAskQuestions = new Set<string>();
   private readonly latestQuestionBySession = new Map<string, string>();
 
   private static questionKey(sessionName: string, toolUseId: string): string {
@@ -87,7 +89,7 @@ export class AskAnswerLedger {
    */
   claimQuestion(sessionName: string, toolUseId: string, commandId: string): boolean {
     const key = AskAnswerLedger.questionKey(sessionName, toolUseId);
-    if (this.asyncQuestions.get(key)?.answered) return false;
+    if (this.asyncQuestions.get(key)?.answered || this.answeredByToolResult.has(key)) return false;
     const holder = this.answered.get(key);
     if (holder !== undefined && holder !== commandId) return false;
     this.answered.set(key, commandId);
@@ -200,6 +202,33 @@ export class AskAnswerLedger {
     return this.asyncQuestions.get(key)?.source !== 'ask_question';
   }
 
+  markMcpAskQuestion(sessionName: string, toolUseId: string): void {
+    const key = AskAnswerLedger.questionKey(sessionName, toolUseId);
+    this.mcpAskQuestions.add(key);
+    evictOldestSet(this.mcpAskQuestions);
+  }
+
+  isMcpAskQuestion(sessionName: string, toolUseId: string): boolean {
+    return this.mcpAskQuestions.has(AskAnswerLedger.questionKey(sessionName, toolUseId));
+  }
+
+  markToolResultAnswered(sessionName: string, toolUseId: string): void {
+    const key = AskAnswerLedger.questionKey(sessionName, toolUseId);
+    if (this.mcpAskQuestions.has(key)) return;
+    this.answeredByToolResult.add(key);
+    evictOldestSet(this.answeredByToolResult);
+    const existing = this.asyncQuestions.get(key);
+    if (existing) {
+      existing.answered = true;
+    }
+  }
+
+  isToolResultAnswered(sessionName: string, toolUseId: string): boolean {
+    const key = AskAnswerLedger.questionKey(sessionName, toolUseId);
+    if (this.mcpAskQuestions.has(key)) return false;
+    return this.answeredByToolResult.has(key);
+  }
+
   getAsyncQuestion(sessionName: string, toolUseId: string): string | undefined {
     return this.asyncQuestions.get(AskAnswerLedger.questionKey(sessionName, toolUseId))?.prompt;
   }
@@ -214,6 +243,16 @@ export class AskAnswerLedger {
     this.latestQuestionBySession.clear();
     this.asyncQuestions.clear();
     this.failedFallbackToolResults.clear();
+    this.answeredByToolResult.clear();
+    this.mcpAskQuestions.clear();
+  }
+}
+
+function evictOldestSet(set: Set<string>): void {
+  while (set.size > MAX_TRACKED) {
+    const oldest = set.values().next().value;
+    if (oldest === undefined) return;
+    set.delete(oldest);
   }
 }
 

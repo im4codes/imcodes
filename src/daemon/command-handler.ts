@@ -203,6 +203,7 @@ import {
   isAsyncFallbackMcpAskToolCallEvent,
   isFailedToolResultPayload,
   normalizeAskQuestionsPayload,
+  readAnsweredNativeAskToolResultText,
   resolveAskQuestionEventToolUseId,
 } from '../../shared/ask-question-normalize.js';
 import {
@@ -790,6 +791,9 @@ if (typeof (timelineEmitter as { on?: (cb: (e: { eventId?: string; type?: string
     if (typeof event.sessionId !== 'string' || typeof event.type !== 'string') return;
     if (event.type === 'ask.question') {
       const tid = typeof event.payload?.toolUseId === 'string' ? event.payload.toolUseId : undefined;
+      if (tid && event.payload?.mcpAskUser === true) {
+        askAnswerLedger.markMcpAskQuestion(event.sessionId, tid);
+      }
       if (tid && event.payload?.nonBlocking === true) {
         askAnswerLedger.recordAsyncQuestion(
           event.sessionId,
@@ -801,12 +805,17 @@ if (typeof (timelineEmitter as { on?: (cb: (e: { eventId?: string; type?: string
     } else if (isAsyncFallbackMcpAskToolCallEvent({ type: event.type, payload: event.payload })) {
       const tid = resolveAskQuestionEventToolUseId({ eventId: event.eventId, type: event.type, payload: event.payload });
       if (tid) {
+        askAnswerLedger.markMcpAskQuestion(event.sessionId, tid);
         const prompt = extractAskQuestionsFromToolCallPayload(event.payload).map(q => q.question).join('\n');
         askAnswerLedger.recordAsyncQuestion(event.sessionId, tid, prompt, 'tool_call');
       }
-    } else if (event.type === 'tool.result' && isFailedToolResultPayload(event.payload)) {
+    } else if (event.type === 'tool.result') {
       const tid = extractToolResultIdentity(event.payload);
-      if (tid) askAnswerLedger.markFailedToolResult(event.sessionId, tid);
+      if (tid && isFailedToolResultPayload(event.payload)) {
+        askAnswerLedger.markFailedToolResult(event.sessionId, tid);
+      } else if (tid && readAnsweredNativeAskToolResultText(event.payload).length > 0) {
+        askAnswerLedger.markToolResultAnswered(event.sessionId, tid);
+      }
     }
   });
 }
@@ -10351,6 +10360,7 @@ async function recoverPersistedAsyncQuestion(
   toolUseId: string,
 ): Promise<RecoverPersistedAsyncQuestionResult> {
   const cached = askAnswerLedger.getAsyncQuestion(sessionName, toolUseId);
+  if (askAnswerLedger.isToolResultAnswered(sessionName, toolUseId)) return { status: 'answered' };
   if (cached !== undefined) return { status: 'ok', prompt: cached };
   // A nonBlocking question (or fallback MCP ask_user tool.call) remains answerable
   // after the daemon reconnects/restarts. Bind to the exact persisted session and card,
@@ -10360,7 +10370,7 @@ async function recoverPersistedAsyncQuestion(
     ['ask.question', 'tool.call', 'tool.result', 'user.message'],
     { limit: 5_000 },
   );
-  const askQuestionEvent = history.find(event => event.type === 'ask.question'
+  const askQuestionEvent = [...history].reverse().find(event => event.type === 'ask.question'
     && event.payload?.nonBlocking === true && event.payload?.toolUseId === toolUseId);
   const fallbackToolCallEvent = askQuestionEvent
     ? undefined
@@ -10378,7 +10388,14 @@ async function recoverPersistedAsyncQuestion(
   ) {
     return { status: 'failed' };
   }
-  if (history.some(event => event.type === 'user.message' && event.payload?.askToolUseId === toolUseId)) {
+  const isMcpAsk = !askQuestionEvent || askQuestionEvent.payload?.mcpAskUser === true;
+  if (
+    history.some(event => event.type === 'user.message' && event.payload?.askToolUseId === toolUseId)
+    || (!isMcpAsk && history.some(event =>
+      event.type === 'tool.result'
+      && extractToolResultIdentity(event.payload) === toolUseId
+      && readAnsweredNativeAskToolResultText(event.payload).length > 0))
+  ) {
     return { status: 'answered' };
   }
   const questions = askQuestionEvent
@@ -10420,6 +10437,9 @@ async function deliverAskAnswer(
   const isTransportSession = record?.runtimeType === 'transport'
     || (typeof record?.agentType === 'string' && isTransportAgent(record.agentType));
   const isCodexAsync = isCodexAsyncQuestionId(toolUseId);
+  if (toolUseId && askAnswerLedger.isToolResultAnswered(sessionName, toolUseId)) {
+    return 'question_mismatch';
+  }
   const cachedAsyncPrompt = toolUseId ? askAnswerLedger.getAsyncQuestion(sessionName, toolUseId) : undefined;
   if (isCodexAsync || cachedAsyncPrompt !== undefined) {
     if (isCodexAsync && (!isTransportSession || record?.agentType !== 'codex-sdk')) return 'question_mismatch';
@@ -10619,7 +10639,7 @@ async function deliverAskAnswer(
     }
 
     if (answeredInPlace) {
-      transportRelay.markBlockingAskQuestionResolved?.(sessionName, toolUseId);
+      transportRelay.markBlockingAskQuestionAnswered?.(sessionName, toolUseId);
       bindingRef.current?.commit();
       if (!bindingRef.current && !recordedViaFallback && runtime && typeof runtime.recordInPlaceAnswerOrigin === 'function' && originEntry) {
         runtime.recordInPlaceAnswerOrigin(originEntry);
@@ -10654,11 +10674,11 @@ async function deliverAskAnswer(
         ...(commandId ? { askAnswerCommandId: commandId } : {}),
       });
       if (result === 'sent') {
-        transportRelay.markBlockingAskQuestionResolved?.(sessionName, toolUseId);
+        transportRelay.markBlockingAskQuestionAnswered?.(sessionName, toolUseId);
         emitTransportUserMessageEvent(sessionName, answer, echoExtra);
         return ASK_ANSWER_DELIVERY.SENT;
       }
-      transportRelay.markBlockingAskQuestionResolved?.(sessionName, toolUseId);
+      transportRelay.markBlockingAskQuestionAnswered?.(sessionName, toolUseId);
       // DEADLOCK BREAK. `queuePlacement: 'front'` only wins against other
       // QUEUED messages — it still waits for the active turn to settle. But
       // the active turn is usually the very turn that is paused ON this
@@ -10697,6 +10717,7 @@ async function deliverAskAnswer(
     }
     // Timed out / already self-continued and no live runtime snapshot is
     // available: fall back to the ordinary transport-aware send path.
+    transportRelay.markBlockingAskQuestionAnswered?.(sessionName, toolUseId);
     await handleSend({
       sessionName,
       text: answer,

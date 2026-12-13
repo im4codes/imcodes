@@ -54,6 +54,8 @@ import { resolveSessionContextWindow } from './session-context-window.js';
 import { TIMELINE_EVENT_FILE_CHANGE } from '../../shared/file-change.js';
 import { ASK_QUESTION_WAIT_MS } from '../../shared/ask-question-timing.js';
 import {
+  isMcpSurfacedAskResultPayload,
+  readAnsweredNativeAskToolResultText,
   resolveAskQuestionToolCall,
   type AskQuestionItem,
 } from '../../shared/ask-question-normalize.js';
@@ -186,6 +188,7 @@ const CHECKLIST_TOOL_NAMES = new Set([
 // marked is_error when the answer came back via canUseTool deny) is suppressed so
 // it doesn't render as a stray "< error: <answer>" line in the timeline.
 const askQuestionToolIds = new Set<string>();
+const surfacedAskKinds = new Map<string, { isMcp: boolean }>();
 const fallbackAskToolCallIds = new Set<string>();
 const MAX_TRACKED_FILE_TOOLS = 512;
 
@@ -204,7 +207,20 @@ const pendingBlockingAsks = new Map<string, PendingBlockingAskEntry>();
 export function markBlockingAskQuestionResolved(sessionName: string, toolUseId?: string): void {
   const existing = pendingBlockingAsks.get(sessionName);
   if (!existing) return;
-  if (toolUseId && existing.toolUseId !== toolUseId) return;
+  const trimmedToolUseId = typeof toolUseId === 'string' ? toolUseId.trim() : '';
+  if (!trimmedToolUseId || existing.toolUseId !== trimmedToolUseId) return;
+  pendingBlockingAsks.delete(sessionName);
+}
+
+/**
+ * Clear a pending blocking ask after confirmed daemon `ask.answer` delivery,
+ * including legacy clients that submit an answer without `toolUseId`.
+ */
+export function markBlockingAskQuestionAnswered(sessionName: string, toolUseId?: string): void {
+  const existing = pendingBlockingAsks.get(sessionName);
+  if (!existing) return;
+  const trimmedToolUseId = typeof toolUseId === 'string' ? toolUseId.trim() : '';
+  if (trimmedToolUseId && existing.toolUseId !== trimmedToolUseId) return;
   pendingBlockingAsks.delete(sessionName);
 }
 
@@ -241,8 +257,10 @@ if (typeof (timelineEmitter as { on?: (cb: (e: { sessionId?: string; type?: stri
   timelineEmitter.on((event) => {
     if (typeof event.sessionId !== 'string' || typeof event.type !== 'string' || event.hidden === true) return;
     if (event.type === 'user.message') {
-      const askToolUseId = typeof event.payload?.askToolUseId === 'string' ? event.payload.askToolUseId : undefined;
-      markBlockingAskQuestionResolved(event.sessionId, askToolUseId);
+      const askToolUseId = typeof event.payload?.askToolUseId === 'string' ? event.payload.askToolUseId.trim() : '';
+      if (askToolUseId) {
+        markBlockingAskQuestionResolved(event.sessionId, askToolUseId);
+      }
     } else if (event.type === 'session.state' && event.payload?.state === 'idle') {
       promotePrematureBlockingAskQuestion(event.sessionId);
     }
@@ -491,6 +509,12 @@ export function forgetTransportRelaySession(sessionName: string): void {
   clearPendingStatusUpdate(sessionName);
   pendingBlockingAsks.delete(sessionName);
   const prefix = `${sessionName}:`;
+  for (const key of askQuestionToolIds) {
+    if (key.startsWith(prefix)) askQuestionToolIds.delete(key);
+  }
+  for (const key of surfacedAskKinds.keys()) {
+    if (key.startsWith(prefix)) surfacedAskKinds.delete(key);
+  }
   for (const key of pendingFileLikeTools.keys()) {
     if (key.startsWith(prefix)) pendingFileLikeTools.delete(key);
   }
@@ -1072,7 +1096,24 @@ export function wireProviderToRelay(provider: TransportProvider): void {
     const canonicalAskTool = resolvedAsk?.canonicalToolName ?? null;
     const askResultKey = `${sessionName}:${tool.id}`;
     if (!canonicalAskTool && askQuestionToolIds.has(askResultKey)) {
-      if (tool.status !== 'running') askQuestionToolIds.delete(askResultKey);
+      if (tool.status !== 'running') {
+        askQuestionToolIds.delete(askResultKey);
+        const askMeta = surfacedAskKinds.get(askResultKey);
+        surfacedAskKinds.delete(askResultKey);
+        const resultPayload = {
+          ...(tool.status === 'error' ? { error: tool.output ?? 'error' } : {}),
+          ...(tool.output !== undefined ? { output: tool.output } : {}),
+        };
+        const nativeAnswerText = !askMeta?.isMcp
+          && tool.status !== 'error'
+          && !isMcpSurfacedAskResultPayload(resultPayload)
+          ? readAnsweredNativeAskToolResultText(resultPayload)
+          : '';
+        if (nativeAnswerText) {
+          markBlockingAskQuestionResolved(sessionName, tool.id);
+          emitToolResult(sessionName, tool);
+        }
+      }
       return;
     }
 
@@ -1095,12 +1136,21 @@ export function wireProviderToRelay(provider: TransportProvider): void {
         flushPreAskInFlightMessage(sessionName);
         turnSurfacedAskQuestions.add(sessionName);
         rememberBoundedSetId(askQuestionToolIds, askResultKey);
+        const isMcpAskUser = resolvedAsk.isMcpAskUser === true;
+        surfacedAskKinds.set(askResultKey, { isMcp: isMcpAskUser });
+        if (surfacedAskKinds.size > MAX_TRACKED_FILE_TOOLS) {
+          const oldest = surfacedAskKinds.keys().next().value;
+          if (oldest !== undefined) surfacedAskKinds.delete(oldest);
+        }
         const answerer = provider as Partial<InteractiveQuestionAnswerer>;
         const supportsBlockingQuestion = typeof answerer.resolvePendingQuestion === 'function'
           || typeof answerer.resolvePendingQuestionAsync === 'function';
+        const hasLivePendingWait = supportsBlockingQuestion
+          && typeof answerer.hasPendingQuestion === 'function'
+          && answerer.hasPendingQuestion(providerSid, tool.id) === true;
         const isNonBlockingAsk = tool.nonBlocking === true
-          || resolvedAsk.isMcpAskUser === true
-          || !supportsBlockingQuestion;
+          || isMcpAskUser
+          || !hasLivePendingWait;
         const eventId = `transport-ask:${sessionName}:${tool.id}`;
         if (!isNonBlockingAsk) {
           pendingBlockingAsks.set(sessionName, {
@@ -1116,6 +1166,7 @@ export function wireProviderToRelay(provider: TransportProvider): void {
         timelineEmitter.emit(sessionName, 'ask.question', {
           toolUseId: tool.id,
           questions,
+          ...(isMcpAskUser ? { mcpAskUser: true } : {}),
           ...(isNonBlockingAsk ? { nonBlocking: true } : { waitMs: ASK_QUESTION_WAIT_MS }),
         }, {
           source: 'daemon',
@@ -1463,7 +1514,10 @@ export function emitTransportUserMessage(
   runWithRelaySessionPrivacy(sessionId, () => {
     preAskFinalizedTexts.delete(sessionId);
     turnSurfacedAskQuestions.delete(sessionId);
-    markBlockingAskQuestionResolved(sessionId, typeof extra.askToolUseId === 'string' ? extra.askToolUseId : undefined);
+    const explicitAskToolUseId = typeof extra.askToolUseId === 'string' ? extra.askToolUseId.trim() : '';
+    if (explicitAskToolUseId) {
+      markBlockingAskQuestionResolved(sessionId, explicitAskToolUseId);
+    }
     const payload = { text, allowDuplicate: true, ...extra };
     const emitted = timelineEmitter.emit(
       sessionId,
@@ -1553,6 +1607,7 @@ export const __testing__ = {
     pendingFileLikeTools.clear();
     completedFileLikeTools.clear();
     askQuestionToolIds.clear();
+    surfacedAskKinds.clear();
     pendingBlockingAsks.clear();
     emittedSdkTurnLostRecoveryPhases.clear();
   },

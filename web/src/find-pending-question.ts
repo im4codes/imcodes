@@ -5,7 +5,9 @@ import {
   isAskQuestionToolCallPayload,
   isAsyncFallbackMcpAskToolCallEvent,
   isFailedToolResultPayload,
+  isMcpSurfacedAskResultPayload,
   normalizeAskQuestionsPayload,
+  readAnsweredNativeAskToolResultText,
   resolveAskQuestionEventToolUseId,
 } from '@shared/ask-question-normalize.js';
 export { extractToolResultIdentity };
@@ -255,7 +257,9 @@ export function findPendingAsyncQuestions(
   }
   if (pending.length === 0) return pending;
   const answers = readExplicitAskAnswers(events);
-  return pending.reverse().filter(question => !answers.has(question.toolUseId));
+  const nativeResultAnswers = readNativeAsyncToolResultAnswers(events);
+  return pending.reverse().filter(question =>
+    !answers.has(question.toolUseId) && !nativeResultAnswers.has(question.toolUseId));
 }
 
 export interface HistoryAskQuestionSnapshot {
@@ -363,7 +367,10 @@ export function collectHistoryAskQuestionSnapshot(
       }
     }
   }
-  const answeredToolIds = new Set<string>(readExplicitAskAnswers(events).keys());
+  const answeredToolIds = new Set<string>([
+    ...readExplicitAskAnswers(events).keys(),
+    ...readNativeAsyncToolResultAnswers(events).keys(),
+  ]);
   return {
     trailing: findTrailingAskQuestion(events, { excludePushSuppressed: true }),
     asyncQuestions: findPendingAsyncQuestions(events, options),
@@ -408,9 +415,48 @@ function readExplicitAskAnswers(events: readonly MinimalEvent[]): Map<string, st
 }
 
 function readToolResultAnswerText(payload: Record<string, unknown> | undefined): string {
-  if (!payload || payload._toolFailed === true || payload._isError === true || payload.isError === true) return '';
-  const raw = payload.output ?? payload.result ?? payload.text;
-  return typeof raw === 'string' ? raw.trim() : '';
+  return readAnsweredNativeAskToolResultText(payload);
+}
+
+/**
+ * Collect answers proved by a subsequent matching non-MCP `tool.result` for
+ * interactive non-blocking `ask.question` cards (e.g. promoted blocking asks
+ * or native async prompts resolved outside `user.message`). MCP `ask_user`
+ * calls and `surfaced` confirmations are excluded so those cards stay pending.
+ */
+function readNativeAsyncToolResultAnswers(events: readonly MinimalEvent[]): Map<string, string> {
+  const askKinds = new Map<string, 'native_async' | 'native_blocking' | 'mcp'>();
+  const answers = new Map<string, string>();
+  for (const event of events) {
+    if (event.hidden) continue;
+    if (event.type === 'tool.call' && isAsyncFallbackMcpAskToolCallEvent(event)) {
+      const id = resolveAskQuestionEventToolUseId(event);
+      if (id) askKinds.set(id, 'mcp');
+      continue;
+    }
+    if (event.type === 'ask.question') {
+      const id = resolveAskQuestionEventToolUseId(event);
+      if (!id) continue;
+      if (event.payload?.mcpAskUser === true) {
+        askKinds.set(id, 'mcp');
+      } else if (isNonBlockingAskQuestion(event)) {
+        askKinds.set(id, 'native_async');
+      } else {
+        askKinds.set(id, 'native_blocking');
+      }
+      continue;
+    }
+    if (event.type === 'tool.result') {
+      const id = extractToolResultIdentity(event.payload);
+      if (!id) continue;
+      if (askKinds.get(id) !== 'native_async') continue;
+      const text = readAnsweredNativeAskToolResultText(event.payload);
+      if (text && !answers.has(id)) {
+        answers.set(id, text);
+      }
+    }
+  }
+  return answers;
 }
 
 /**
@@ -434,6 +480,7 @@ export function resolveAskQuestionAnswerMap(
 ): Map<string, string> {
   const answers = new Map<string, string>();
   let explicitAsyncAnswers: Map<string, string> | undefined;
+  let nativeAsyncResultAnswers: Map<string, string> | undefined;
   for (let i = 0; i < events.length; i++) {
     const event = events[i];
     if (!event.eventId || !isAskTimelineEvent(event)) continue;
@@ -449,7 +496,18 @@ export function resolveAskQuestionAnswerMap(
     if (isInteractiveNonBlockingAskEvent(event)) {
       explicitAsyncAnswers ??= readExplicitAskAnswers(events);
       const answer = explicitAsyncAnswers.get(toolUseId);
-      if (answer) answers.set(event.eventId, answer);
+      if (answer) {
+        answers.set(event.eventId, answer);
+        continue;
+      }
+      if (event.type === 'ask.question' && event.payload?.mcpAskUser !== true && toolUseId) {
+        nativeAsyncResultAnswers ??= readNativeAsyncToolResultAnswers(events);
+        const resultAnswer = nativeAsyncResultAnswers.get(toolUseId);
+        if (resultAnswer) {
+          answers.set(event.eventId, resultAnswer);
+          continue;
+        }
+      }
       continue;
     }
 
@@ -483,10 +541,16 @@ export function resolveAskQuestionAnswerMap(
         if (toolUseId && nextToolUseId === toolUseId) continue;
         break;
       }
+      if (next.type === 'session.state') {
+        const nextState = typeof next.payload?.state === 'string' ? next.payload.state : '';
+        if (nextState === 'idle' || TERMINAL_SESSION_STATES.has(nextState)) {
+          break;
+        }
+      }
       if (next.type === 'tool.result' && toolUseId) {
         const resId = extractToolResultIdentity(next.payload);
         if (resId && resId === toolUseId) {
-          if (event.type === 'tool.call') {
+          if (event.type === 'tool.call' && !isAsyncFallbackMcpAskToolCallEvent(event) && !isMcpSurfacedAskResultPayload(next.payload)) {
             resolvedFallback = readToolResultAnswerText(next.payload);
           }
           break;
@@ -516,7 +580,7 @@ export function resolveAskQuestionAnswerMap(
       continue;
     }
 
-    if (event.type === 'tool.call') {
+    if (event.type === 'tool.call' && !isAsyncFallbackMcpAskToolCallEvent(event)) {
       const preMergedOut = readToolResultAnswerText(event.payload);
       if (preMergedOut) {
         answers.set(event.eventId, preMergedOut);

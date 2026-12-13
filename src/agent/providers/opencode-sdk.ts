@@ -4873,10 +4873,27 @@ export class OpenCodeSdkProvider implements TransportProvider, InteractiveQuesti
     return this.resolvePendingQuestion(sessionName, answer, expectedToolUseId) === 'resolved';
   }
 
-  hasPendingQuestion(sessionId: string): boolean {
-    if (this.embeddedFallbackDelegate?.hasPendingQuestion?.(sessionId)) return true;
-    if (this.v1Delegate?.hasPendingQuestion?.(sessionId)) return true;
-    return this.pendingQuestions.has(sessionId);
+  private resolvePendingQuestionEntry(sessionId: string): PendingOpenCodeForm | undefined {
+    const direct = this.pendingQuestions.get(sessionId);
+    if (direct) return direct;
+    for (const [routeId, state] of this.sessions) {
+      if ((state.runtimeConfig.sessionName ?? routeId) === sessionId) {
+        return this.pendingQuestions.get(routeId);
+      }
+    }
+    return undefined;
+  }
+
+  hasPendingQuestion(sessionId: string, expectedToolUseId?: string): boolean {
+    if (this.embeddedFallbackDelegate?.hasPendingQuestion?.(sessionId, expectedToolUseId)) return true;
+    if (this.v1Delegate?.hasPendingQuestion?.(sessionId, expectedToolUseId)) return true;
+    const pending = this.resolvePendingQuestionEntry(sessionId);
+    if (!pending) return false;
+    const trimmedExpected = typeof expectedToolUseId === 'string' && expectedToolUseId.trim()
+      ? expectedToolUseId.trim()
+      : undefined;
+    if (!trimmedExpected) return true;
+    return pending.callId === trimmedExpected || pending.requestId === trimmedExpected;
   }
 
   async cancel(sessionId: string, options?: ProviderCancelOptions): Promise<void> {

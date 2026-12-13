@@ -3664,6 +3664,113 @@ describe('ClaudeCodeSdkProvider', () => {
     expect(errors).toEqual([]);
     expect(completions).toEqual(['Done safely']);
   });
+
+  it('coordinates AskUserQuestion stream emission with canUseTool pause and marks unpaused calls nonBlocking=true', async () => {
+    // 1. Stream emits AskUserQuestion slightly before canUseTool registers the wait -> held until canUseTool pauses,
+    //    then emitted as blocking (nonBlocking unset) while hasPendingQuestion is true.
+    sdkMock.setNextMessages([
+      { type: 'system', subtype: 'init', session_id: 'session-coord', model: 'claude-sonnet-4-6' },
+      {
+        type: 'assistant',
+        message: {
+          id: 'msg-coord',
+          stop_reason: 'tool_use',
+          content: [
+            {
+              type: 'tool_use',
+              id: 'toolu-pause-1',
+              name: 'AskUserQuestion',
+              input: { questions: [{ question: 'Pause here?', options: [{ label: 'Yes' }, { label: 'No' }] }] },
+            },
+          ],
+        },
+      },
+    ]);
+
+    const provider = new ClaudeCodeSdkProvider();
+    await provider.connect({ binaryPath: 'claude' });
+    await provider.createSession({
+      sessionKey: 'route-coord',
+      sessionName: 'deck_claude_coord',
+      cwd: '/tmp/project',
+      resumeId: 'session-coord',
+    });
+    const tools: Array<{ id: string; name: string; nonBlocking?: boolean; hasPendingAtEmit: boolean }> = [];
+    provider.onToolCall((sid, tool) => {
+      tools.push({
+        id: tool.id,
+        name: tool.name,
+        nonBlocking: tool.nonBlocking,
+        hasPendingAtEmit: provider.hasPendingQuestion(sid, tool.id),
+      });
+    });
+
+    await provider.send('route-coord', 'ask paused');
+    await flush();
+    expect(tools).toHaveLength(0);
+
+    const canUseTool = sdkMock.runs[0]!.options.canUseTool as (
+      name: string,
+      input: Record<string, unknown>,
+      opts: { signal?: AbortSignal; toolUseID?: string },
+    ) => Promise<Record<string, unknown>>;
+    const pending = canUseTool(
+      'AskUserQuestion',
+      { questions: [{ question: 'Pause here?', options: [{ label: 'Yes' }, { label: 'No' }] }] },
+      { toolUseID: 'toolu-pause-1' },
+    );
+    await flush();
+
+    expect(tools).toEqual([
+      {
+        id: 'toolu-pause-1',
+        name: 'AskUserQuestion',
+        nonBlocking: undefined,
+        hasPendingAtEmit: true,
+      },
+    ]);
+    expect(provider.answerPendingQuestion('deck_claude_coord', 'Yes', 'toolu-pause-1')).toBe(true);
+    await expect(pending).resolves.toEqual({ behavior: 'deny', message: 'Yes', interrupt: false });
+
+    // 2. When AskUserQuestion completes without canUseTool ever running (e.g. bypassPermissions),
+    //    provider flushes it with nonBlocking=true at turn completion.
+    sdkMock.setNextMessages([
+      { type: 'system', subtype: 'init', session_id: 'session-unpaused', model: 'claude-sonnet-4-6' },
+      {
+        type: 'assistant',
+        message: {
+          id: 'msg-unpaused',
+          stop_reason: 'tool_use',
+          content: [
+            {
+              type: 'tool_use',
+              id: 'toolu-unpaused-1',
+              name: 'AskUserQuestion',
+              input: { questions: [{ question: 'Auto continued?', options: [{ label: 'A' }] }] },
+            },
+          ],
+        },
+      },
+      { type: 'result', session_id: 'session-unpaused', subtype: 'success', is_error: false, result: 'Continued', usage: { input_tokens: 1, output_tokens: 1, cache_read_input_tokens: 0 } },
+    ]);
+    await provider.createSession({
+      sessionKey: 'route-unpaused',
+      sessionName: 'deck_claude_unpaused',
+      cwd: '/tmp/project',
+      resumeId: 'session-unpaused',
+    });
+    await provider.send('route-unpaused', 'ask unpaused');
+    await flush();
+
+    const unpausedTool = tools.find((t) => t.id === 'toolu-unpaused-1');
+    expect(unpausedTool).toEqual({
+      id: 'toolu-unpaused-1',
+      name: 'AskUserQuestion',
+      nonBlocking: true,
+      hasPendingAtEmit: false,
+    });
+    await provider.disconnect();
+  });
 });
 
 type ToolEventSnapshot = { name: string; status: string; input: unknown; output?: unknown; detail?: unknown };

@@ -233,6 +233,8 @@ interface ClaudeSdkSessionState {
   runtimeSubagentModelsByKey: Map<string, string>;
   runtimeSubagentStartedAtByKey: Map<string, number>;
   emittedToolStates: Map<string, string>;
+  /** AskUserQuestion calls observed in stream frames before `canUseTool` registers its pause. */
+  pendingAskStreamTools: Map<string, ToolCallEvent>;
   subagentTasks: Map<string, ClaudeTaskState>;
   /** Tool-use ids observed inside a subagent stream. Their lifecycle belongs
    *  to that subagent, not to this session's foreground timeline. */
@@ -691,6 +693,7 @@ export class ClaudeCodeSdkProvider implements TransportProvider, InteractiveQues
       runtimeSubagentModelsByKey: existing?.runtimeSubagentModelsByKey ?? new Map(),
       runtimeSubagentStartedAtByKey: existing?.runtimeSubagentStartedAtByKey ?? new Map(),
       emittedToolStates: new Map(),
+      pendingAskStreamTools: new Map(),
       subagentTasks: existing?.subagentTasks ?? new Map(),
       nestedClaudeToolUseIds: existing?.nestedClaudeToolUseIds ?? new Set(),
       emittedSubagentStates: new Map(),
@@ -1111,6 +1114,7 @@ export class ClaudeCodeSdkProvider implements TransportProvider, InteractiveQues
     state.toolCalls.clear();
     state.runtimeAgentToolCalls.clear();
     state.emittedToolStates.clear();
+    state.pendingAskStreamTools.clear();
     state.emittedSubagentStates.clear();
     state.lastStatusSignature = null;
 
@@ -1251,12 +1255,30 @@ export class ClaudeCodeSdkProvider implements TransportProvider, InteractiveQues
       // `sessionId`) so handleAskAnswer — which answers by sessionName — resolves
       // the right pending question. Pause until answered (answerPendingQuestion)
       // or the wait window elapses (fallback allow → the model self-continues).
-      return this.questions.wait(state.sessionName ?? sessionId, {
+      const questionScope = state.sessionName ?? sessionId;
+      const toolUseId = typeof opts.toolUseID === 'string' && opts.toolUseID.trim()
+        ? opts.toolUseID.trim()
+        : undefined;
+      const waiting = this.questions.wait(questionScope, {
         timeoutMs: ASK_QUESTION_WAIT_MS,
         fallback: { behavior: 'allow', updatedInput: input },
         signal: opts.signal,
-        ...(typeof opts.toolUseID === 'string' && opts.toolUseID ? { toolUseId: opts.toolUseID } : {}),
+        ...(toolUseId ? { toolUseId } : {}),
       });
+      // Coordinate stream tool emission with canUseTool: if the tool_use frame
+      // arrived slightly before canUseTool, flush it now that questions.wait()
+      // has registered so transport-relay sees hasPendingQuestion === true.
+      const stashedKey = toolUseId && state.pendingAskStreamTools.has(toolUseId)
+        ? toolUseId
+        : (!toolUseId && state.pendingAskStreamTools.size === 1
+          ? state.pendingAskStreamTools.keys().next().value
+          : undefined);
+      if (stashedKey) {
+        const stashed = state.pendingAskStreamTools.get(stashedKey)!;
+        state.pendingAskStreamTools.delete(stashedKey);
+        this.emitToolCall(sessionId, state, stashed);
+      }
+      return waiting;
     };
 
     // Streaming-input mode: the first user message is pushed into a queue that
@@ -1443,6 +1465,7 @@ export class ClaudeCodeSdkProvider implements TransportProvider, InteractiveQues
         );
         return;
       }
+      this.flushAndReleasePendingAskQuestions(sessionId, state);
       if (pendingComplete) {
         for (const cb of this.completeCallbacks) cb(sessionId, pendingComplete);
       } else if (pendingError) {
@@ -1956,6 +1979,7 @@ export class ClaudeCodeSdkProvider implements TransportProvider, InteractiveQues
           },
           block.is_error ? 'error' : 'complete',
         );
+        this.flushUnpausedAskStreamTools(sessionId, state, block.tool_use_id);
         this.emitToolCall(sessionId, state, {
           id: block.tool_use_id,
           name: 'tool',
@@ -2176,11 +2200,13 @@ export class ClaudeCodeSdkProvider implements TransportProvider, InteractiveQues
         // here: deliver the foreground result to IM.codes, but keep listening
         // so task_notification can terminalize the background row.
         state.retainedSubagentMode = true;
+        this.flushAndReleasePendingAskQuestions(sessionId, state);
         for (const cb of this.completeCallbacks) cb(sessionId, pendingComplete);
         return;
       }
       if (state.incognito) {
         // Keep the live in-memory query open across turns for incognito sessions.
+        this.flushAndReleasePendingAskQuestions(sessionId, state);
         for (const cb of this.completeCallbacks) cb(sessionId, pendingComplete);
         return;
       }
@@ -2189,6 +2215,7 @@ export class ClaudeCodeSdkProvider implements TransportProvider, InteractiveQues
       this.trackTeardown(this.terminateChild(state));
       state.currentQuery = null;
       state.currentChild = null;
+      this.flushAndReleasePendingAskQuestions(sessionId, state);
       for (const cb of this.completeCallbacks) cb(sessionId, pendingComplete);
     }, RESULT_COMPLETION_FALLBACK_MS);
     state.resultCompletionTimer.unref?.();
@@ -2236,6 +2263,7 @@ export class ClaudeCodeSdkProvider implements TransportProvider, InteractiveQues
     if (!hasActiveSubagents) {
       this.closeSettledQueryIfNoSubagents(sessionId, state, 'foreground-terminal-without-subagents');
     }
+    this.flushAndReleasePendingAskQuestions(sessionId, state);
     for (const cb of this.completeCallbacks) cb(sessionId, completed);
   }
 
@@ -3216,13 +3244,47 @@ export class ClaudeCodeSdkProvider implements TransportProvider, InteractiveQues
     for (const cb of this.toolCallCallbacks) cb(sessionId, tool);
   }
 
+  private flushUnpausedAskStreamTools(sessionId: string, state: ClaudeSdkSessionState, onlyToolUseId?: string): void {
+    if (onlyToolUseId) {
+      const stashed = state.pendingAskStreamTools.get(onlyToolUseId);
+      if (!stashed) return;
+      state.pendingAskStreamTools.delete(onlyToolUseId);
+      this.emitToolCall(sessionId, state, { ...stashed, nonBlocking: true });
+      return;
+    }
+    if (state.pendingAskStreamTools.size === 0) return;
+    const entries = [...state.pendingAskStreamTools.entries()];
+    state.pendingAskStreamTools.clear();
+    for (const [, stashed] of entries) {
+      this.emitToolCall(sessionId, state, { ...stashed, nonBlocking: true });
+    }
+  }
+
+  private flushAndReleasePendingAskQuestions(sessionId: string, state: ClaudeSdkSessionState): void {
+    this.flushUnpausedAskStreamTools(sessionId, state);
+    this.questions.release(state.sessionName ?? sessionId);
+  }
+
   private emitToolCall(sessionId: string, state: ClaudeSdkSessionState, tool: ToolCallEvent): void {
     const normalizedTool = this.normalizeChecklistToolCall(tool);
+    if (
+      normalizedTool.name === 'AskUserQuestion'
+      && normalizedTool.status === 'complete'
+      && normalizedTool.nonBlocking !== true
+    ) {
+      const questionScope = state.sessionName ?? sessionId;
+      if (!this.questions.has(questionScope, normalizedTool.id)) {
+        state.pendingAskStreamTools.set(normalizedTool.id, normalizedTool);
+        return;
+      }
+      state.pendingAskStreamTools.delete(normalizedTool.id);
+    }
     const signature = JSON.stringify({
       status: normalizedTool.status,
       name: normalizedTool.name,
       input: normalizedTool.input ?? null,
       output: normalizedTool.output ?? null,
+      nonBlocking: normalizedTool.nonBlocking === true,
     });
     if (state.emittedToolStates.get(normalizedTool.id) === signature) return;
     state.emittedToolStates.set(normalizedTool.id, signature);

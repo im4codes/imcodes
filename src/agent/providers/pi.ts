@@ -1155,6 +1155,14 @@ export class PiProvider implements TransportProvider, InteractiveQuestionAnswere
     const meta: PiPendingQuestionMeta = { id: requestId, method };
     this.pendingQuestionMeta.set(sessionId, meta);
 
+    const rawTimeout = numeric(event.timeout);
+    const timeoutMs = rawTimeout !== undefined && rawTimeout > 0 ? rawTimeout : DEFAULT_EXTENSION_UI_TIMEOUT_MS;
+    const waiting = this.questions.wait(sessionId, {
+      timeoutMs,
+      fallback: { cancelled: true },
+      toolUseId: requestId,
+    });
+
     this.emitTool(sessionId, {
       id: requestId,
       name: INTERACTIVE_QUESTION_TOOL_NAME,
@@ -1162,13 +1170,7 @@ export class PiProvider implements TransportProvider, InteractiveQuestionAnswere
       input: { questions: [questionItem] },
     });
 
-    const rawTimeout = numeric(event.timeout);
-    const timeoutMs = rawTimeout !== undefined && rawTimeout > 0 ? rawTimeout : DEFAULT_EXTENSION_UI_TIMEOUT_MS;
-    void this.questions.wait(sessionId, {
-      timeoutMs,
-      fallback: { cancelled: true },
-      toolUseId: requestId,
-    }).then((outcome) => {
+    void waiting.then((outcome) => {
       if (this.pendingQuestionMeta.get(sessionId) !== meta) return;
       this.pendingQuestionMeta.delete(sessionId);
       if (outcome.cancelled) {

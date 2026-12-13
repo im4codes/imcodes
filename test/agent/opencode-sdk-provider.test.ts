@@ -2088,6 +2088,10 @@ describe('OpenCodeSdkProvider', () => {
     });
 
     await vi.waitFor(() => expect(tools).toHaveLength(1));
+    expect(provider.hasPendingQuestion('route-oc-ask', 'call-q1')).toBe(true);
+    expect(provider.hasPendingQuestion('route-oc-ask', 'form-1')).toBe(true);
+    expect(provider.hasPendingQuestion('route-oc-ask', 'wrong-id')).toBe(false);
+    expect(provider.hasPendingQuestion('deck_oc_brain', 'call-q1')).toBe(true);
     expect(tools[0]).toEqual({
       sessionId: 'route-oc-ask',
       tool: {
@@ -6934,5 +6938,18 @@ function atomicWritePidScriptSnippet(targetFileExpr: string): string {
     await vi.waitFor(() => expect(completes).toHaveLength(3));
     sendSpy.mockRestore();
     await provider.disconnect();
+  });
+
+  it('forwards expectedToolUseId cleanly through OpenCodeSdkProvider.hasPendingQuestion delegates', () => {
+    const provider = new OpenCodeSdkProvider();
+    const embeddedHas = vi.fn(() => false);
+    const v1Has = vi.fn((_sid: string, id?: string) => id === 'v1-call-1');
+    (provider as any).embeddedFallbackDelegate = { hasPendingQuestion: embeddedHas };
+    (provider as any).v1Delegate = { hasPendingQuestion: v1Has };
+
+    expect(provider.hasPendingQuestion('route-1', 'v1-call-1')).toBe(true);
+    expect(provider.hasPendingQuestion('route-1', 'v1-other')).toBe(false);
+    expect(embeddedHas).toHaveBeenCalledWith('route-1', 'v1-call-1');
+    expect(v1Has).toHaveBeenCalledWith('route-1', 'v1-call-1');
   });
 });

@@ -2529,8 +2529,25 @@ export class OpenCodeV1CliProvider implements TransportProvider, InteractiveQues
     return this.resolvePendingQuestion(sessionName, answer, expectedToolUseId) === 'resolved';
   }
 
-  hasPendingQuestion(sessionId: string): boolean {
-    return this.pendingQuestions.has(sessionId);
+  private resolvePendingQuestionEntry(sessionId: string): PendingOpenCodeQuestion | undefined {
+    const direct = this.pendingQuestions.get(sessionId);
+    if (direct) return direct;
+    for (const [routeId, state] of this.sessions) {
+      if ((state.runtimeConfig.sessionName ?? routeId) === sessionId) {
+        return this.pendingQuestions.get(routeId);
+      }
+    }
+    return undefined;
+  }
+
+  hasPendingQuestion(sessionId: string, expectedToolUseId?: string): boolean {
+    const pending = this.resolvePendingQuestionEntry(sessionId);
+    if (!pending) return false;
+    const trimmedExpected = typeof expectedToolUseId === 'string' && expectedToolUseId.trim()
+      ? expectedToolUseId.trim()
+      : undefined;
+    if (!trimmedExpected) return true;
+    return pending.callId === trimmedExpected || pending.requestId === trimmedExpected;
   }
 
   async cancel(sessionId: string, options?: ProviderCancelOptions): Promise<void> {

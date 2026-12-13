@@ -203,6 +203,8 @@ vi.mock('../../src/agent/session-manager.js', () => ({
   persistSessionRecord: vi.fn(),
   relaunchSessionWithSettings: relaunchSessionWithSettingsMock,
   stopTransportRuntimeSession: stopTransportRuntimeSessionMock,
+  resolveSessionName: (providerSid: string) => providerSid,
+  isEphemeralProviderSid: () => false,
 }));
 
 vi.mock('../../src/agent/tmux.js', () => ({
@@ -456,6 +458,10 @@ import { timelineStore } from '../../src/daemon/timeline-store.js';
 import {
   clearAllTransportQueueRevisions,
 } from '../../src/daemon/transport-queue-revision.js';
+import {
+  wireProviderToRelay,
+  __testing__ as transportRelayTesting,
+} from '../../src/daemon/transport-relay.js';
 import {
   getTransportQueueStore,
   resetTransportQueueStoreForTests,
@@ -9995,15 +10001,31 @@ describe('handleWebCommand transport queue behavior', () => {
       .filter((msg) => msg.type === 'command.ack' && msg.commandId === commandId);
 
     beforeEach(() => {
+      transportRelayTesting.resetRelayState();
       resetAskAnswerLedgerForTests();
       resetSessionCommandDedupForTests();
     });
 
-    it('accepts ask.answer cleanly without QUESTION_MISMATCH after a blocking ask.question is promoted to nonBlocking=true', async () => {
+    it('promotes blocking ask.question end-to-end across unrelated message, idle, restart recovery, and closes on native tool.result while keeping MCP surfaced open', async () => {
       const send = vi.fn(() => 'sent');
-      getProviderMock.mockReturnValue({ id: 'claude-code-sdk', resolvePendingQuestion: vi.fn(() => false) });
+      let livePending = true;
+      let onToolCb: ((sid: string, tool: any) => void) | undefined;
+      let onCompleteCb: ((sid: string, msg: any) => void) | undefined;
+      const mockProvider = {
+        id: 'claude-code-sdk',
+        onDelta: vi.fn(() => () => {}),
+        onComplete: vi.fn((cb: any) => { onCompleteCb = cb; return () => {}; }),
+        onError: vi.fn(() => () => {}),
+        onToolCall: vi.fn((cb: any) => { onToolCb = cb; }),
+        onStatus: vi.fn(() => () => {}),
+        onUsage: vi.fn(() => () => {}),
+        onApprovalRequest: vi.fn(() => {}),
+        resolvePendingQuestion: vi.fn(() => 'no_pending'),
+        hasPendingQuestion: vi.fn(() => livePending),
+      };
+      getProviderMock.mockReturnValue(mockProvider);
       getTransportRuntimeMock.mockReturnValue({
-        providerSessionId: 'route-promo',
+        providerSessionId: 'deck_transport_brain',
         send,
         cancel: vi.fn(async () => {}),
         pendingCount: 0,
@@ -10013,50 +10035,126 @@ describe('handleWebCommand transport queue behavior', () => {
         getStatus: () => 'idle',
       });
 
-      const toolUseId = 'call_promoted_after_idle';
+      // Capture timeline events emitted by transport-relay and forward into command-handler's listeners
+      const emittedHistory: Array<{ eventId: string; type: string; payload: Record<string, unknown> }> = [];
+      emitMock.mockImplementation((sessionId: string, type: string, payload: Record<string, unknown>, opts?: { eventId?: string }) => {
+        const eventId = opts?.eventId ?? `evt-${emittedHistory.length + 1}`;
+        const evt = { eventId, sessionId, type, payload };
+        const existingIdx = emittedHistory.findIndex((e) => e.eventId === eventId);
+        if (existingIdx >= 0) emittedHistory[existingIdx] = evt;
+        else emittedHistory.push(evt);
+        for (const listener of timelineEmitterListeners) listener(evt);
+        return evt;
+      });
+      vi.mocked(timelineStore.readByTypesPreferred).mockImplementation(async (name) => (
+        name === 'deck_transport_brain' ? emittedHistory as any : []
+      ));
+
+      wireProviderToRelay(mockProvider as any);
+
+      // 1. Live blocking question emitted while hasPendingQuestion=true -> waitMs=120_000
+      const toolUseId = 'call_e2e_promo';
+      onToolCb?.('deck_transport_brain', {
+        id: toolUseId,
+        name: 'AskUserQuestion',
+        status: 'complete',
+        input: { questions: [{ question: 'Promote e2e?', options: [{ label: 'Yes' }, { label: 'No' }] }] },
+      });
+      expect(emittedHistory.at(-1)?.payload).toMatchObject({ toolUseId, waitMs: 120_000 });
+
+      // 2. Unrelated user message without askToolUseId must NOT cancel promotion
       for (const listener of timelineEmitterListeners) {
-        listener({
-          type: 'ask.question',
-          sessionId: 'deck_transport_brain',
-          payload: {
-            toolUseId,
-            waitMs: 120_000,
-            questions: [{ question: 'Promote after idle?', options: [{ label: 'Yes' }] }],
-          },
-        });
-        // Premature idle -> relay promotes same toolUseId to nonBlocking=true
-        listener({
-          type: 'ask.question',
-          sessionId: 'deck_transport_brain',
-          payload: {
-            toolUseId,
-            nonBlocking: true,
-            questions: [{ question: 'Promote after idle?', options: [{ label: 'Yes' }] }],
-          },
-        });
+        listener({ eventId: 'u-unrelated', sessionId: 'deck_transport_brain', type: 'user.message', payload: { text: 'Check status' } });
       }
 
+      // 3. Premature completion / idle after wait drops promotes SAME eventId to nonBlocking=true
+      livePending = false;
+      onCompleteCb?.('deck_transport_brain', { id: 'm1', sessionId: 'deck_transport_brain', kind: 'text', role: 'assistant', content: '', timestamp: Date.now(), status: 'complete' });
+      const promotedEvt = emittedHistory.find((e) => e.payload.toolUseId === toolUseId);
+      expect(promotedEvt?.payload).toMatchObject({ toolUseId, nonBlocking: true });
+      expect(promotedEvt?.payload).not.toHaveProperty('waitMs');
+
+      // 4. Simulate daemon restart (wipe ledger) -> recovery from persisted history accepts ask.answer cleanly!
+      resetAskAnswerLedgerForTests();
       handleWebCommand({
         type: ASK_ANSWER_COMMAND,
         sessionName: 'deck_transport_brain',
         toolUseId,
-        commandId: 'cmd-promoted-ans',
+        commandId: 'cmd-e2e-recovered',
         answer: 'Yes',
       }, serverLink as any);
       await flushAsync();
-
       expect(send).toHaveBeenCalledWith(
         'Yes',
-        'cmd-promoted-ans',
+        'cmd-e2e-recovered',
         undefined,
         undefined,
         expect.objectContaining({
           deliveryMode: 'append',
           timelineCommitted: true,
-          providerText: expect.stringContaining('Promote after idle?'),
+          providerText: expect.stringContaining('Promote e2e?'),
         }),
       );
-      expect(ackCalls('cmd-promoted-ans')).toEqual([expect.objectContaining({ status: 'accepted', delivery: 'sent' })]);
+      expect(ackCalls('cmd-e2e-recovered')).toEqual([expect.objectContaining({ status: 'accepted', delivery: 'sent' })]);
+
+      // 5. Native answered tool.result closes a promoted native question (even after ledger reset / restart)
+      const nativeDoneId = 'call_e2e_native_done';
+      livePending = true;
+      onToolCb?.('deck_transport_brain', {
+        id: nativeDoneId,
+        name: 'AskUserQuestion',
+        status: 'complete',
+        input: { questions: [{ question: 'Native answered?', options: [{ label: 'Yes' }] }] },
+      });
+      livePending = false;
+      onCompleteCb?.('deck_transport_brain', { id: 'm2', sessionId: 'deck_transport_brain', kind: 'text', role: 'assistant', content: '', timestamp: Date.now(), status: 'complete' });
+      onToolCb?.('deck_transport_brain', { id: nativeDoneId, name: 'tool', status: 'complete', output: 'Yes' });
+
+      handleWebCommand({
+        type: ASK_ANSWER_COMMAND,
+        sessionName: 'deck_transport_brain',
+        toolUseId: nativeDoneId,
+        commandId: 'cmd-native-dup-live',
+        answer: 'No',
+      }, serverLink as any);
+      await flushAsync();
+      expect(ackCalls('cmd-native-dup-live')).toEqual([expect.objectContaining({ status: 'error', error: ASK_ANSWER_ACK_ERRORS.ALREADY_ANSWERED })]);
+
+      resetAskAnswerLedgerForTests();
+      handleWebCommand({
+        type: ASK_ANSWER_COMMAND,
+        sessionName: 'deck_transport_brain',
+        toolUseId: nativeDoneId,
+        commandId: 'cmd-native-dup-restart',
+        answer: 'No',
+      }, serverLink as any);
+      await flushAsync();
+      expect(ackCalls('cmd-native-dup-restart')).toEqual([expect.objectContaining({ status: 'error', error: ASK_ANSWER_ACK_ERRORS.QUESTION_MISMATCH })]);
+
+      // 6. Counterexample: MCP ask_user with surfaced ack remains answerable
+      const mcpSurfacedId = 'call_e2e_mcp_surfaced';
+      onToolCb?.('deck_transport_brain', {
+        id: mcpSurfacedId,
+        name: 'mcp_imcodes-memory_ask_user',
+        status: 'complete',
+        input: { questions: [{ question: 'MCP surfaced?', options: [{ label: 'Proceed' }] }] },
+      });
+      onToolCb?.('deck_transport_brain', {
+        id: mcpSurfacedId,
+        name: 'tool',
+        status: 'complete',
+        output: JSON.stringify({ status: 'ok', surfaced: true, questionCount: 1 }),
+      });
+      resetAskAnswerLedgerForTests();
+      handleWebCommand({
+        type: ASK_ANSWER_COMMAND,
+        sessionName: 'deck_transport_brain',
+        toolUseId: mcpSurfacedId,
+        commandId: 'cmd-mcp-surfaced-ans',
+        answer: 'Proceed',
+      }, serverLink as any);
+      await flushAsync();
+      expect(ackCalls('cmd-mcp-surfaced-ans')).toEqual([expect.objectContaining({ status: 'accepted', delivery: 'sent' })]);
     });
   });
 

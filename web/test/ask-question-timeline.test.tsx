@@ -2109,7 +2109,7 @@ describe('ask.question timeline card option clickability & indicators', () => {
 
   it('keeps nonBlocking ask.question interactive and answerable across 4ms assistant flush, idle, and unrelated user messages', () => {
     const t0 = 1_797_196_246_030;
-    const events: TimelineEvent[] = [
+    const blockingEvents: TimelineEvent[] = [
       {
         eventId: 'ask-051046',
         type: 'ask.question',
@@ -2119,7 +2119,7 @@ describe('ask.question timeline card option clickability & indicators', () => {
         sessionId: 'deck_cd_brain',
         payload: {
           toolUseId: 'call_14990409351015248358',
-          nonBlocking: true,
+          waitMs: 120_000,
           questions: [
             {
               header: 'Formula',
@@ -2130,18 +2130,109 @@ describe('ask.question timeline card option clickability & indicators', () => {
         },
       },
       makeTextEvent('a-flush-4ms', 'assistant.text', 'Turn ending notice', false, t0 + 4),
+      {
+        eventId: 'idle-8ms',
+        type: 'session.state',
+        ts: t0 + 8,
+        seq: 3,
+        epoch: 1,
+        sessionId: 'deck_cd_brain',
+        payload: { state: 'idle' },
+      },
       makeTextEvent('u-unrelated-31s', 'user.message', 'Check status', false, t0 + 31_000),
     ];
 
     const onAskAnswer = vi.fn(() => true);
-    const { container } = render(
-      <ChatView events={events} loading={false} onAskAnswer={onAskAnswer} />,
+    // 1. Even before promotion arrives, unrelated post-idle user message must NOT render as answeredText="Check status"
+    const { container, rerender } = render(
+      <ChatView events={blockingEvents} loading={false} onAskAnswer={onAskAnswer} />,
     );
+    const blockingCard = container.querySelector('[data-event-id="ask-051046"].ask-question-timeline-card');
+    expect(blockingCard?.textContent).not.toContain('Check status');
+
+    // 2. Once relay promotes the same eventId to nonBlocking=true, card is interactive/pending across idle + unrelated message
+    const promotedEvents: TimelineEvent[] = [
+      {
+        ...blockingEvents[0]!,
+        payload: {
+          ...blockingEvents[0]!.payload,
+          nonBlocking: true,
+        },
+      },
+      ...blockingEvents.slice(1),
+    ];
+    delete (promotedEvents[0]!.payload as Record<string, unknown>).waitMs;
+    rerender(<ChatView events={promotedEvents} loading={false} onAskAnswer={onAskAnswer} />);
     const card = container.querySelector('[data-event-id="ask-051046"].ask-question-timeline-card');
     expect(card).not.toBeNull();
     expect(card?.getAttribute('data-ask-state')).toBe('pending');
     expect(card?.textContent).not.toContain('Question asked');
+    expect(card?.textContent).not.toContain('Check status');
     expect(card?.querySelectorAll('input[type="radio"]').length).toBe(2);
     expect(card?.querySelector('button.ask-btn-submit')).not.toBeNull();
+  });
+
+  it('collapses promoted native ask.question on matching tool.result without rendering stray tool.result row, while keeping MCP surfaced card interactive', () => {
+    const t0 = 1_797_196_400_000;
+    const events: TimelineEvent[] = [
+      {
+        eventId: 'ask-native-close',
+        type: 'ask.question',
+        ts: t0,
+        seq: 1,
+        epoch: 1,
+        sessionId: 'deck_proj_brain',
+        payload: {
+          toolUseId: 'tu-native-close',
+          nonBlocking: true,
+          questions: [{ header: 'Deploy', question: 'Ship now?', options: [{ label: 'Yes' }, { label: 'No' }] }],
+        },
+      },
+      {
+        eventId: 'tr-native-close',
+        type: 'tool.result',
+        ts: t0 + 1_500,
+        seq: 2,
+        epoch: 1,
+        sessionId: 'deck_proj_brain',
+        payload: { toolCallId: 'tu-native-close', output: 'Yes' },
+      },
+      {
+        eventId: 'ask-mcp-stay',
+        type: 'ask.question',
+        ts: t0 + 2_000,
+        seq: 3,
+        epoch: 1,
+        sessionId: 'deck_proj_brain',
+        payload: {
+          toolUseId: 'tu-mcp-stay',
+          nonBlocking: true,
+          mcpAskUser: true,
+          questions: [{ header: 'Check', question: 'Keep MCP open?', options: [{ label: 'Continue' }] }],
+        },
+      },
+      {
+        eventId: 'tr-mcp-stay',
+        type: 'tool.result',
+        ts: t0 + 2_100,
+        seq: 4,
+        epoch: 1,
+        sessionId: 'deck_proj_brain',
+        payload: { toolCallId: 'tu-mcp-stay', output: JSON.stringify({ status: 'ok', surfaced: true, questionCount: 1 }) },
+      },
+    ];
+
+    const { container } = render(
+      <ChatView events={events} loading={false} onAskAnswer={vi.fn(() => true)} />,
+    );
+    const nativeCard = container.querySelector('[data-event-id="ask-native-close"].ask-question-timeline-card');
+    expect(nativeCard?.getAttribute('data-ask-state')).toBe('answered');
+    expect(nativeCard?.querySelector('.ask-question-compact-answer')?.textContent).toBe('Yes');
+    // Consumed native answer tool.result must not render as a stray standalone .chat-tool-result-row
+    expect(container.querySelectorAll('.chat-tool-result-row')).toHaveLength(0);
+
+    const mcpCard = container.querySelector('[data-event-id="ask-mcp-stay"].ask-question-timeline-card');
+    expect(mcpCard?.getAttribute('data-ask-state')).toBe('pending');
+    expect(mcpCard?.querySelector('button.ask-btn-submit')).not.toBeNull();
   });
 });

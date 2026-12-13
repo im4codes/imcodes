@@ -1059,4 +1059,123 @@ describe('resolveAskQuestionAnswerMap', () => {
     ]);
     expect(resolveAskQuestionAnswerMap(asyncEvents).has('ask-async-051046')).toBe(false);
   });
+
+  it('never attributes unrelated post-idle user message to blocking ask, and closes promoted native ask on answered tool.result while keeping MCP surfaced ask open', () => {
+    const t0 = 1_797_196_300_000;
+    const blockingThenIdleEvents = [
+      {
+        eventId: 'ask-block-idle',
+        type: 'ask.question',
+        ts: t0,
+        payload: {
+          toolUseId: 'tu-block-idle',
+          waitMs: 120_000,
+          questions: [{ question: 'Pick deploy mode?', options: [{ label: 'Blue' }, { label: 'Green' }] }],
+        },
+      },
+      {
+        eventId: 'flush-4ms',
+        type: 'assistant.text',
+        ts: t0 + 4,
+        payload: { text: 'Pre-ask flush', streaming: false },
+      },
+      {
+        eventId: 'idle-8ms',
+        type: 'session.state',
+        ts: t0 + 8,
+        payload: { state: 'idle' },
+      },
+      {
+        eventId: 'u-unrelated-31s',
+        type: 'user.message',
+        ts: t0 + 31_000,
+        payload: { text: 'Check status' },
+      },
+    ];
+    expect(resolveAskQuestionAnswerMap(blockingThenIdleEvents).has('ask-block-idle')).toBe(false);
+
+    // Same eventId promoted to nonBlocking: true + matching native tool.result -> answered and closed
+    const nativeAnsweredEvents = [
+      {
+        eventId: 'ask-native-promo',
+        type: 'ask.question',
+        ts: t0,
+        payload: {
+          toolUseId: 'tu-native-res',
+          nonBlocking: true,
+          questions: [{ question: 'Confirm choice?', options: [{ label: 'Yes' }, { label: 'No' }] }],
+        },
+      },
+      {
+        eventId: 'tr-native-res',
+        type: 'tool.result',
+        ts: t0 + 2_000,
+        payload: { toolCallId: 'tu-native-res', output: 'Yes' },
+      },
+    ];
+    expect(findPendingAsyncQuestions(nativeAnsweredEvents, { nowMs: t0 + 5_000 })).toEqual([]);
+    expect(resolveAskQuestionAnswerMap(nativeAnsweredEvents).get('ask-native-promo')).toBe('Yes');
+    expect(collectHistoryAskQuestionSnapshot(nativeAnsweredEvents, { nowMs: t0 + 5_000 }).answeredToolIds.has('tu-native-res')).toBe(true);
+
+    // MCP surfaced ack (both structured JSON and plain "surfaced") keeps card pending/answerable; failed MCP fallback stays closed
+    const mcpSurfacedEvents = [
+      {
+        eventId: 'ask-mcp-json',
+        type: 'ask.question',
+        ts: t0,
+        payload: {
+          toolUseId: 'tu-mcp-json',
+          nonBlocking: true,
+          mcpAskUser: true,
+          questions: [{ question: 'Keep waiting on JSON surfaced?', options: [{ label: 'OK' }] }],
+        },
+      },
+      {
+        eventId: 'tr-mcp-json',
+        type: 'tool.result',
+        ts: t0 + 100,
+        payload: { toolCallId: 'tu-mcp-json', output: JSON.stringify({ status: 'ok', surfaced: true, questionCount: 1 }) },
+      },
+      {
+        eventId: 'ask-mcp-plain',
+        type: 'ask.question',
+        ts: t0 + 200,
+        payload: {
+          toolUseId: 'tu-mcp-plain',
+          nonBlocking: true,
+          questions: [{ question: 'Keep waiting on plain surfaced?', options: [{ label: 'OK' }] }],
+        },
+      },
+      {
+        eventId: 'tr-mcp-plain',
+        type: 'tool.result',
+        ts: t0 + 300,
+        payload: { toolCallId: 'tu-mcp-plain', output: 'surfaced' },
+      },
+      {
+        eventId: 'tc-mcp-failed',
+        type: 'tool.call',
+        ts: t0 + 400,
+        payload: {
+          tool: 'Run mcp_imcodes-memory_ask_user',
+          toolCallId: 'tu-mcp-failed',
+          input: { questions: [{ question: 'Failed fallback?' }] },
+        },
+      },
+      {
+        eventId: 'tr-mcp-failed',
+        type: 'tool.result',
+        ts: t0 + 500,
+        payload: { toolCallId: 'tu-mcp-failed', error: 'validation_failed' },
+      },
+    ];
+    expect(findPendingAsyncQuestions(mcpSurfacedEvents, { nowMs: t0 + 5_000 }).map((q) => q.toolUseId)).toEqual([
+      'tu-mcp-json',
+      'tu-mcp-plain',
+    ]);
+    const mcpMap = resolveAskQuestionAnswerMap(mcpSurfacedEvents);
+    expect(mcpMap.has('ask-mcp-json')).toBe(false);
+    expect(mcpMap.has('ask-mcp-plain')).toBe(false);
+    expect(collectHistoryAskQuestionSnapshot(mcpSurfacedEvents, { nowMs: t0 + 5_000 }).answeredToolIds.size).toBe(0);
+  });
 });
