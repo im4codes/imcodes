@@ -9515,4 +9515,101 @@ describe('CodexSdkProvider normalChannel startup serialization', () => {
       rmSync(tempHome, { recursive: true, force: true });
     }
   });
+
+  it('ignores session/preset IMCODES_HOME overrides for catalog dir, preserves native catalog for un-windowed built-in models, and fills 258400 for custom or toolMode-overridden presets without contextWindow', async () => {
+    const { existsSync, mkdtempSync, readFileSync, rmSync } = await import('node:fs');
+    const { join } = await import('node:path');
+    const { tmpdir } = await import('node:os');
+    const daemonHome = mkdtempSync(join(tmpdir(), 'codex-sdk-daemon-home-'));
+    const rogueHome = mkdtempSync(join(tmpdir(), 'codex-sdk-rogue-home-'));
+    vi.stubEnv(IMCODES_HOME_ENV, daemonHome);
+    const provider = createCodexProvider();
+    try {
+      await provider.connect({ binaryPath: 'codex' });
+
+      // 1) Rogue child IMCODES_HOME must NOT redirect catalog files away from daemonHome
+      await provider.createSession({
+        sessionKey: 'route-rogue-home',
+        cwd: '/tmp/project',
+        agentId: 'sc117-custom-no-window',
+        env: { [IMCODES_HOME_ENV]: rogueHome },
+        settings: {
+          codexModelProvider: {
+            providerId: 'sc117_custom',
+            baseUrl: 'https://sc117.example.com/v1',
+            wireApi: 'responses',
+          },
+        },
+      });
+      await provider.send('route-rogue-home', 'hello');
+      const child = childProcessMock.children.at(-1)!;
+      const reqCustomNoWin = child.requests.filter((r) => r.method === 'thread/start').at(-1);
+      const cfgCustomNoWin = reqCustomNoWin?.params?.config as Record<string, any>;
+      expect(cfgCustomNoWin.model_catalog_json).toContain(join(daemonHome, 'codex-preset-catalogs'));
+      expect(existsSync(join(rogueHome, 'codex-preset-catalogs'))).toBe(false);
+      // Custom slug without explicit contextWindow fills 258400 default + 232560 auto-compact
+      expect(cfgCustomNoWin.model_context_window).toBe(258_400);
+      expect(cfgCustomNoWin.model_auto_compact_token_limit).toBe(232_560);
+      const docCustomNoWin = JSON.parse(readFileSync(cfgCustomNoWin.model_catalog_json, 'utf8'));
+      expect(docCustomNoWin.models[0]).toMatchObject({
+        slug: 'sc117-custom-no-window',
+        context_window: 258_400,
+        auto_compact_token_limit: 232_560,
+        tool_mode: 'code_mode_only',
+      });
+
+      // 2) Built-in gpt-6-luna without contextWindow or codexToolMode preserves Codex native catalog
+      await provider.createSession({
+        sessionKey: 'route-builtin-native',
+        cwd: '/tmp/project',
+        agentId: 'gpt-6-luna',
+        settings: {
+          codexModelProvider: {
+            providerId: 'builtin_relay',
+            baseUrl: 'https://relay.example.com/v1',
+            wireApi: 'responses',
+            models: ['gpt-6-luna'],
+          },
+        },
+      });
+      await provider.send('route-builtin-native', 'hello');
+      const reqBuiltinNative = child.requests.filter((r) => r.method === 'thread/start').at(-1);
+      const cfgBuiltinNative = reqBuiltinNative?.params?.config as Record<string, any>;
+      expect(cfgBuiltinNative.model_catalog_json).toBeUndefined();
+      expect(cfgBuiltinNative.model_context_window).toBeUndefined();
+
+      // 3) Built-in gpt-6-luna WITH codexToolMode='direct' and no contextWindow fills 258400 + direct
+      await provider.createSession({
+        sessionKey: 'route-builtin-direct',
+        cwd: '/tmp/project',
+        agentId: 'gpt-6-luna',
+        settings: {
+          codexModelProvider: {
+            providerId: 'builtin_direct',
+            baseUrl: 'https://relay.example.com/v1',
+            wireApi: 'responses',
+            models: ['gpt-6-luna'],
+            codexToolMode: 'direct',
+          },
+        },
+      });
+      await provider.send('route-builtin-direct', 'hello');
+      const reqBuiltinDirect = child.requests.filter((r) => r.method === 'thread/start').at(-1);
+      const cfgBuiltinDirect = reqBuiltinDirect?.params?.config as Record<string, any>;
+      expect(cfgBuiltinDirect.model_context_window).toBe(258_400);
+      expect(cfgBuiltinDirect.model_auto_compact_token_limit).toBe(232_560);
+      const docBuiltinDirect = JSON.parse(readFileSync(cfgBuiltinDirect.model_catalog_json, 'utf8'));
+      expect(docBuiltinDirect.models[0]).toMatchObject({
+        slug: 'gpt-6-luna',
+        context_window: 258_400,
+        auto_compact_token_limit: 232_560,
+        tool_mode: 'direct',
+      });
+    } finally {
+      await provider.disconnect();
+      vi.unstubAllEnvs();
+      rmSync(daemonHome, { recursive: true, force: true });
+      rmSync(rogueHome, { recursive: true, force: true });
+    }
+  });
 });

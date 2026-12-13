@@ -1439,6 +1439,10 @@ export class PiProvider implements TransportProvider, InteractiveQuestionAnswere
   }
 
   private resolveSessionModelContextWindow(state: PiSessionState): number | undefined {
+    const presetWindow = state.llmConfig?.contextWindow;
+    if (typeof presetWindow === 'number' && Number.isFinite(presetWindow) && presetWindow > 0) {
+      return presetWindow;
+    }
     const rawId = state.model?.trim();
     if (!rawId) return undefined;
     const provider = state.provider?.trim() ?? '';
@@ -1446,12 +1450,7 @@ export class PiProvider implements TransportProvider, InteractiveQuestionAnswere
     if (snapshot && snapshot.provider === provider && snapshot.modelId === rawId) {
       return snapshot.contextWindow;
     }
-    const catalogWindow = state.catalogContextWindows?.get(modelWindowKey(provider, rawId));
-    if (catalogWindow !== undefined) return catalogWindow;
-    const presetWindow = state.llmConfig?.contextWindow;
-    return typeof presetWindow === 'number' && Number.isFinite(presetWindow) && presetWindow > 0
-      ? presetWindow
-      : undefined;
+    return state.catalogContextWindows?.get(modelWindowKey(provider, rawId));
   }
 
   private applyStateResponse(state: PiSessionState, value: unknown): void {

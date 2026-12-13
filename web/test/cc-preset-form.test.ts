@@ -178,4 +178,40 @@ http_headers = { "X-Client" = "imcodes" }
     expect(validateDraftHttpHeaders([{ key: '', value: 'orphan' }])).toBe('ccPreset.errorHeaderMissingName');
     expect(validateDraftHttpHeaders([{ key: 'X-Ok', value: 'val' }])).toBeNull();
   });
+
+  it('preserves codexToolMode=direct across preset draft edit and JSON import roundtrip when editing only contextWindow', async () => {
+    const {
+      buildCcPresetFromDraft,
+      createCcPresetDraftFromImport,
+      createCcPresetDraftFromPreset,
+    } = await import('../src/components/cc-preset-form.js');
+    const { parseProviderConfigImport } = await import('../../shared/provider-config-import.js');
+
+    const stored = {
+      name: 'sc117-direct',
+      authType: 'openai' as const,
+      wireApi: 'responses' as const,
+      codexToolMode: 'direct' as const,
+      contextWindow: 458_000,
+      defaultModel: 'sc117-qwen4-27b',
+      env: {
+        OPENAI_BASE_URL: 'https://sc117.example.com/v1',
+        OPENAI_API_KEY: 'sk-sc117',
+        OPENAI_MODEL: 'sc117-qwen4-27b',
+      },
+    };
+    const draft = createCcPresetDraftFromPreset(stored);
+    expect(draft.codexToolMode).toBe('direct');
+    const rebuilt = buildCcPresetFromDraft({ ...draft, contextWindow: '300000' });
+    expect(rebuilt.contextWindow).toBe(300_000);
+    expect(rebuilt.codexToolMode).toBe('direct');
+
+    const imported = parseProviderConfigImport(JSON.stringify({
+      ...stored,
+      codexToolMode: 'direct',
+    }));
+    const importedDraft = createCcPresetDraftFromImport(imported);
+    expect(importedDraft.codexToolMode).toBe('direct');
+    expect(buildCcPresetFromDraft(importedDraft).codexToolMode).toBe('direct');
+  });
 });

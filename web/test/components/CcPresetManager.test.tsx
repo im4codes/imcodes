@@ -657,4 +657,60 @@ http_headers = { "x-api-key" = "hdr-auth-secret" }
       expect(alertText).not.toContain('broken');
     });
   });
+
+  it('preserves codexToolMode=direct when editing contextWindow only and saving or discovering models', async () => {
+    const ws = makeWs();
+    render(<CcPresetManagerDialog ws={ws} onClose={vi.fn()} onToast={vi.fn()} />);
+
+    const listCall = ws.send.mock.calls.find((call: any[]) => call[0]?.type === CC_PRESET_MSG.LIST)![0];
+    const initialPreset: CcPreset = {
+      name: 'DirectCodex',
+      authType: 'openai',
+      wireApi: 'responses',
+      codexToolMode: 'direct',
+      contextWindow: 458_000,
+      defaultModel: 'sc117-qwen4-27b',
+      env: {
+        OPENAI_BASE_URL: 'https://direct.example.com/v1',
+        OPENAI_API_KEY: 'sk-direct',
+        OPENAI_MODEL: 'sc117-qwen4-27b',
+      },
+    };
+    ws.emit({ type: CC_PRESET_MSG.LIST_RESPONSE, requestId: listCall.requestId, presets: [initialPreset] });
+
+    await waitFor(() => {
+      expect(document.querySelector('[data-cc-preset-row="DirectCodex"]')).not.toBeNull();
+    });
+    const row = document.querySelector('[data-cc-preset-row="DirectCodex"]')!;
+    fireEvent.click(row.querySelector('button')!);
+
+    const ctxInput = screen.getByDisplayValue('458000') as HTMLInputElement;
+    fireEvent.input(ctxInput, { target: { value: '300000' } });
+
+    fireEvent.click(screen.getByRole('button', { name: 'ccPreset.savePresetButton' }));
+    const saveCall1 = ws.send.mock.calls.find((call: any[]) => call[0]?.type === CC_PRESET_MSG.SAVE)![0];
+    expect(saveCall1.presets[0]).toMatchObject({
+      name: 'DirectCodex',
+      contextWindow: 300_000,
+      codexToolMode: 'direct',
+    });
+    ws.emit({
+      type: CC_PRESET_MSG.SAVE_RESPONSE,
+      requestId: saveCall1.requestId,
+      ok: true,
+      presets: saveCall1.presets,
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: 'ccPreset.discoverModels' }));
+    await waitFor(() => {
+      const saveCalls = ws.send.mock.calls.filter((call: any[]) => call[0]?.type === CC_PRESET_MSG.SAVE);
+      expect(saveCalls).toHaveLength(2);
+    });
+    const saveCall2 = ws.send.mock.calls.filter((call: any[]) => call[0]?.type === CC_PRESET_MSG.SAVE)[1]![0];
+    expect(saveCall2.presets[0]).toMatchObject({
+      name: 'DirectCodex',
+      contextWindow: 300_000,
+      codexToolMode: 'direct',
+    });
+  });
 });

@@ -3,10 +3,12 @@ import { existsSync, mkdirSync, renameSync, unlinkSync, writeFileSync } from 'no
 import { join, resolve, sep } from 'node:path';
 import type { CcPresetCodexToolMode, CodexModelProviderConfig } from '../../shared/cc-presets.js';
 import { mergeCcPresetModelIds } from '../../shared/cc-presets.js';
+import { looksLikeCodexModelId } from '../shared/models/options.js';
 import { resolveImcodesHome } from '../util/windows-daemon-lock.js';
 
 export const CODEX_DEFAULT_CATALOG_AUTO_COMPACT_RATIO = 0.9;
 export const CODEX_DEFAULT_TOOL_MODE: CcPresetCodexToolMode = 'code_mode_only';
+export const CODEX_DEFAULT_CONTEXT_WINDOW = 258_400;
 
 export function resolveCodexPresetContextWindow(
   provider?: Pick<CodexModelProviderConfig, 'contextWindow'>,
@@ -28,6 +30,26 @@ export function resolveCodexPresetContextWindow(
 
 export function resolveCodexAutoCompactTokenLimit(contextWindow: number): number {
   return Math.max(1, Math.floor(contextWindow * CODEX_DEFAULT_CATALOG_AUTO_COMPACT_RATIO));
+}
+
+export function shouldGenerateCodexPresetCatalog(params: {
+  models: readonly string[];
+  contextWindow?: number;
+  codexToolMode?: CcPresetCodexToolMode;
+}): boolean {
+  if (params.models.length === 0) return false;
+  if (
+    typeof params.contextWindow === 'number'
+    && Number.isFinite(params.contextWindow)
+    && params.contextWindow > 0
+  ) {
+    return true;
+  }
+  if (params.codexToolMode !== undefined) return true;
+  // Built-in Codex models without explicit contextWindow/codexToolMode retain
+  // Codex's native built-in model catalog metadata; unknown custom slugs get
+  // a generated catalog entry with explicit window & auto-compact defaults.
+  return params.models.some((modelId) => !looksLikeCodexModelId(modelId));
 }
 
 interface CodexCatalogReasoningLevel {
@@ -61,8 +83,8 @@ export interface CodexCatalogModelEntry {
   truncation_policy: { mode: 'tokens'; limit: number };
   effective_context_window_percent: number;
   tool_mode: CcPresetCodexToolMode;
-  context_window?: number;
-  auto_compact_token_limit?: number;
+  context_window: number;
+  auto_compact_token_limit: number;
 }
 
 export interface CodexCatalogDocument {
@@ -82,10 +104,8 @@ export function buildCodexPresetCatalogDocument(params: {
     && Number.isFinite(params.contextWindow)
     && params.contextWindow > 0
     ? Math.trunc(params.contextWindow)
-    : undefined;
-  const autoCompactLimit = contextWindow !== undefined
-    ? resolveCodexAutoCompactTokenLimit(contextWindow)
-    : undefined;
+    : CODEX_DEFAULT_CONTEXT_WINDOW;
+  const autoCompactLimit = resolveCodexAutoCompactTokenLimit(contextWindow);
 
   return {
     models: uniqueModels.map((slug, index) => ({
@@ -107,32 +127,30 @@ export function buildCodexPresetCatalogDocument(params: {
       truncation_policy: { mode: 'tokens', limit: 10_000 },
       effective_context_window_percent: 100,
       tool_mode: toolMode,
-      ...(contextWindow !== undefined ? { context_window: contextWindow } : {}),
-      ...(autoCompactLimit !== undefined ? { auto_compact_token_limit: autoCompactLimit } : {}),
+      context_window: contextWindow,
+      auto_compact_token_limit: autoCompactLimit,
     })),
   };
 }
 
 /**
  * Materialize a deterministic, content-hashed Codex `model_catalog_json` file
- * under `resolveImcodesHome()/codex-preset-catalogs/<sha256>.json`.
+ * under the daemon's own `resolveImcodesHome()/codex-preset-catalogs/<sha256>.json`.
  *
- * Keying by content hash eliminates collisions between distinct presets whose
- * `normalizeCodexProviderId` collides (e.g. `a.b` vs `a_b`) and avoids races
- * across concurrent sessions updating different presets or context windows.
+ * Never accepts child/preset env overrides for the state root so a preset env
+ * cannot redirect daemon catalog writes outside the daemon's authoritative home.
  */
 export function ensureCodexPresetCatalogFileSync(params: {
   models: readonly string[];
   contextWindow?: number;
   codexToolMode?: CcPresetCodexToolMode;
-  env?: Record<string, string | undefined>;
 }): string | undefined {
   const doc = buildCodexPresetCatalogDocument(params);
   if (!doc) return undefined;
 
   const payload = JSON.stringify(doc, null, 2);
   const hash = createHash('sha256').update(payload).digest('hex').slice(0, 24);
-  const catalogDir = resolve(resolveImcodesHome({ env: params.env }), 'codex-preset-catalogs');
+  const catalogDir = resolve(resolveImcodesHome(), 'codex-preset-catalogs');
   const catalogPath = resolve(catalogDir, `${hash}.json`);
   const normalizedPrefix = catalogDir.endsWith(sep) ? catalogDir : `${catalogDir}${sep}`;
   if (!catalogPath.startsWith(normalizedPrefix)) {

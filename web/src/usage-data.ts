@@ -66,6 +66,7 @@ export function mergeUsageUpdate(
     && typeof payload.model === 'string'
     && previous.model !== payload.model;
   const contextSourceIsCurrent = modelChanged
+    || isAuthoritativeUsageContextWindowSource(incomingContextSource)
     || usageContextWindowSourceRank(incomingContextSource) >= usageContextWindowSourceRank(next.contextWindowSource);
   if (
     typeof payload.contextWindow === 'number'

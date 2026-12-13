@@ -3,13 +3,14 @@ import {
   DEFAULT_CC_PRESET_CONTEXT_WINDOW as DEFAULT_CC_PRESET_CONTEXT_WINDOW_VALUE,
   getCcPresetEffectiveModel,
   normalizeCcPresetBaseUrlForProtocol,
+  normalizeCcPresetCodexToolMode,
   normalizeCcPresetContextWindow,
   normalizeCcPresetInitMessage,
   normalizeCcPresetModelCatalogUrl,
   sanitizeCcPresetHttpHeaders,
   validateHttpHeaderEntry,
 } from '@shared/cc-presets.js';
-import type { CcPreset, CcPresetAuthType, CcPresetModelInfo, CcPresetProtocol, CcPresetWireApi } from '@shared/cc-presets.js';
+import type { CcPreset, CcPresetAuthType, CcPresetCodexToolMode, CcPresetModelInfo, CcPresetProtocol, CcPresetWireApi } from '@shared/cc-presets.js';
 import type { ProviderConfigImportResult } from '@shared/provider-config-import.js';
 
 export function isCodexUnsupportedPresetError(err: unknown): boolean {
@@ -41,6 +42,7 @@ export interface CcPresetDraft {
   reviewModel?: string;
   disableResponseStorage?: boolean;
   requiresOpenaiAuth?: boolean;
+  codexToolMode?: CcPresetCodexToolMode;
   token: string;
   model: string;
   contextWindow: string;
@@ -115,6 +117,8 @@ export function createCcPresetDraftFromPreset(preset: CcPresetEntry): CcPresetDr
     ? (preset.env.OPENAI_API_KEY ?? preset.env.ANTHROPIC_API_KEY ?? preset.env.ANTHROPIC_AUTH_TOKEN ?? '')
     : (preset.env.ANTHROPIC_API_KEY ?? preset.env.ANTHROPIC_AUTH_TOKEN ?? preset.env.OPENAI_API_KEY ?? '');
 
+  const codexToolMode = normalizeCcPresetCodexToolMode(preset.codexToolMode);
+
   return {
     name: preset.name,
     authType,
@@ -128,6 +132,7 @@ export function createCcPresetDraftFromPreset(preset: CcPresetEntry): CcPresetDr
     ...(typeof preset.requiresOpenaiAuth === 'boolean'
       ? { requiresOpenaiAuth: preset.requiresOpenaiAuth }
       : {}),
+    ...(codexToolMode ? { codexToolMode } : {}),
     token,
     model: effectiveModel,
     contextWindow: effectiveContextWindow ? String(effectiveContextWindow) : DEFAULT_CC_PRESET_CONTEXT_WINDOW,
@@ -158,6 +163,9 @@ export function createCcPresetDraftFromImport(imported: ProviderConfigImportResu
       : {}),
     ...(typeof imported.requiresOpenaiAuth === 'boolean'
       ? { requiresOpenaiAuth: imported.requiresOpenaiAuth }
+      : {}),
+    ...(normalizeCcPresetCodexToolMode(imported.codexToolMode)
+      ? { codexToolMode: normalizeCcPresetCodexToolMode(imported.codexToolMode) }
       : {}),
     token: imported.apiKey,
     model: imported.model || defaultModel,
@@ -218,6 +226,7 @@ export function buildCcPresetFromDraft(draft: CcPresetDraft): CcPresetEntry {
   const httpHeaders = sanitizeCcPresetHttpHeaders(rawHeaders);
   const modelCatalogUrl = normalizeCcPresetModelCatalogUrl(draft.modelCatalogUrl);
   const reviewModel = draft.reviewModel?.trim() || undefined;
+  const codexToolMode = normalizeCcPresetCodexToolMode(draft.codexToolMode);
 
   const preset: CcPresetEntry = {
     name: draft.name.trim(),
@@ -234,6 +243,7 @@ export function buildCcPresetFromDraft(draft: CcPresetDraft): CcPresetEntry {
     ...(typeof draft.requiresOpenaiAuth === 'boolean'
       ? { requiresOpenaiAuth: draft.requiresOpenaiAuth }
       : {}),
+    ...(codexToolMode ? { codexToolMode } : {}),
   };
   const contextWindow = parseInt(draft.contextWindow, 10);
   if (contextWindow) preset.contextWindow = contextWindow;

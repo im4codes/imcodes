@@ -28,20 +28,27 @@ export function resolveSessionContextWindow(
   // current preset cache over the launch-time copy stored on that session so a
   // changed 1M window takes effect on the very next usage frame.
   const cachedPresetCtx = session?.ccPreset ? getCachedPresetContextWindow(session.ccPreset) : undefined;
-  const presetCtx = cachedPresetCtx ?? session?.presetContextWindow;
+  const rawPresetCtx = session?.ccPreset ? (cachedPresetCtx ?? session.presetContextWindow) : undefined;
+  const presetCtx = typeof rawPresetCtx === 'number' && Number.isFinite(rawPresetCtx) && rawPresetCtx > 0
+    ? rawPresetCtx
+    : undefined;
   const explicit = typeof providerContextWindow === 'number' && Number.isFinite(providerContextWindow) && providerContextWindow > 0
     ? providerContextWindow
     : undefined;
+  // When an active ccPreset configures a context window, it is authoritative
+  // over gateway/CLI fallback windows (such as Codex 258,400 or Pi 200,000) so
+  // live usage frames and auto-compaction stay aligned with the preset config.
+  const governingExplicit = presetCtx ?? explicit;
   const contextWindow = resolveContextWindow(
-    explicit ?? presetCtx,
+    governingExplicit,
     effectiveModel,
     1_000_000,
-    { preferExplicit: explicit !== undefined || presetCtx !== undefined },
+    { preferExplicit: governingExplicit !== undefined },
   );
-  const source = explicit !== undefined && contextWindow === explicit
-    ? USAGE_CONTEXT_WINDOW_SOURCES.PROVIDER
-    : presetCtx !== undefined && contextWindow === presetCtx
-      ? USAGE_CONTEXT_WINDOW_SOURCES.PRESET
-      : undefined;
+  const source = presetCtx !== undefined && contextWindow === presetCtx
+    ? USAGE_CONTEXT_WINDOW_SOURCES.PRESET
+    : (explicit !== undefined && contextWindow === explicit
+      ? USAGE_CONTEXT_WINDOW_SOURCES.PROVIDER
+      : undefined);
   return { contextWindow, ...(effectiveModel ? { effectiveModel } : {}), ...(source ? { source } : {}) };
 }

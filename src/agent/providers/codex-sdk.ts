@@ -112,9 +112,11 @@ import {
   type CodexModelProviderConfig,
 } from '../../../shared/cc-presets.js';
 import {
+  CODEX_DEFAULT_CONTEXT_WINDOW,
   ensureCodexPresetCatalogFileSync,
   resolveCodexAutoCompactTokenLimit,
   resolveCodexPresetContextWindow,
+  shouldGenerateCodexPresetCatalog,
 } from '../../daemon/codex-preset-catalog.js';
 export type { CodexModelProviderConfig };
 import type { NativeAgentFenceResolver } from '../transport-provider.js';
@@ -5119,25 +5121,25 @@ export class CodexSdkProvider implements TransportProvider {
       ...((this.config?.env as Record<string, string | undefined> | undefined) ?? {}),
       ...(state.env ?? {}),
     };
-    const effectiveContextWindow = resolveCodexPresetContextWindow(provider, sessionEnv);
-    const autoCompactLimit = effectiveContextWindow !== undefined
-      ? resolveCodexAutoCompactTokenLimit(effectiveContextWindow)
-      : undefined;
+    const configuredContextWindow = resolveCodexPresetContextWindow(provider, sessionEnv);
     const catalogModels = mergeCcPresetModelIds(state.model, provider.models);
     const hasExplicitCatalogPath = typeof baseConfig['model_catalog_json'] === 'string'
       && baseConfig['model_catalog_json'].trim().length > 0;
-    const shouldGenerateCatalog = !hasExplicitCatalogPath && catalogModels.length > 0 && (
-      effectiveContextWindow !== undefined
-      || provider.codexToolMode !== undefined
-      || (provider.models?.length ?? 0) > 0
-      || typeof state.model === 'string'
-    );
+    const shouldGenerateCatalog = !hasExplicitCatalogPath && shouldGenerateCodexPresetCatalog({
+      models: catalogModels,
+      contextWindow: configuredContextWindow,
+      codexToolMode: provider.codexToolMode,
+    });
+    const effectiveContextWindow = configuredContextWindow
+      ?? (shouldGenerateCatalog ? CODEX_DEFAULT_CONTEXT_WINDOW : undefined);
+    const autoCompactLimit = effectiveContextWindow !== undefined
+      ? resolveCodexAutoCompactTokenLimit(effectiveContextWindow)
+      : undefined;
     const catalogPath = shouldGenerateCatalog
       ? ensureCodexPresetCatalogFileSync({
           models: catalogModels,
           ...(effectiveContextWindow !== undefined ? { contextWindow: effectiveContextWindow } : {}),
           ...(provider.codexToolMode ? { codexToolMode: provider.codexToolMode } : {}),
-          env: this.codexGeneratedImageEnv(state),
         })
       : undefined;
     const existingModelProviders = (baseConfig['model_providers'] as Record<string, unknown> | undefined) ?? {};

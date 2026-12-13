@@ -362,20 +362,18 @@ export function parseLine(sessionName: string, line: string, model?: string): vo
       const modelContextWindow = typeof pl.info?.model_context_window === 'number' && Number.isFinite(pl.info.model_context_window) && pl.info.model_context_window > 0
         ? pl.info.model_context_window
         : undefined;
-      const presetContextWindow = modelContextWindow === undefined
-        ? resolveCodexWatcherPresetContextWindow(sessionName)
-        : undefined;
-      const explicitWindow = modelContextWindow ?? presetContextWindow;
+      const presetContextWindow = resolveCodexWatcherPresetContextWindow(sessionName);
+      const explicitWindow = presetContextWindow ?? modelContextWindow;
       const contextWindow = resolveContextWindow(
         explicitWindow,
         model,
         1_000_000,
         { preferExplicit: explicitWindow !== undefined },
       );
-      const contextWindowSource = modelContextWindow !== undefined && contextWindow === modelContextWindow
-        ? USAGE_CONTEXT_WINDOW_SOURCES.PROVIDER
-        : (presetContextWindow !== undefined && contextWindow === presetContextWindow
-          ? USAGE_CONTEXT_WINDOW_SOURCES.PRESET
+      const contextWindowSource = presetContextWindow !== undefined && contextWindow === presetContextWindow
+        ? USAGE_CONTEXT_WINDOW_SOURCES.PRESET
+        : (modelContextWindow !== undefined && contextWindow === modelContextWindow
+          ? USAGE_CONTEXT_WINDOW_SOURCES.PROVIDER
           : undefined);
       timelineEmitter.emit(sessionName, 'usage.update', {
         inputTokens: Math.max(0, usage.input_tokens - cachedInput),

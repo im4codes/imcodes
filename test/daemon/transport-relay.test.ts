@@ -715,6 +715,48 @@ describe('transport-relay (timeline-emitter based)', () => {
       });
     });
 
+    it('keeps active ccPreset contextWindow authoritative over gateway fallback providerContextWindow (258400 and 200000) while preserving provider precedence without preset', async () => {
+      const { resolveSessionContextWindow } = await import('../../src/daemon/session-context-window.js');
+      getSessionMock.mockReturnValue({
+        name: 'sess-byok',
+        ccPreset: 'sc117-qwen',
+        presetContextWindow: 458_000,
+        activeModel: 'qwen3.8-27b',
+      });
+      getCachedPresetContextWindowMock.mockReturnValue(458_000);
+
+      expect(resolveSessionContextWindow('sess-byok', 258_400, 'qwen3.8-27b')).toMatchObject({
+        contextWindow: 458_000,
+        source: 'preset',
+      });
+      expect(resolveSessionContextWindow('sess-byok', 200_000, 'qwen3.8-27b')).toMatchObject({
+        contextWindow: 458_000,
+        source: 'preset',
+      });
+
+      const { provider, fireUsage } = makeMockProvider();
+      wireProviderToRelay(provider);
+      fireUsage('sess-byok', {
+        model: 'qwen3.8-27b',
+        usage: { input_tokens: 10_000, model_context_window: 258_400 },
+      });
+      const presetFrame = emitMock.mock.calls.find((c) => c[0] === 'sess-byok' && c[1] === 'usage.update');
+      expect(presetFrame?.[2]).toMatchObject({
+        contextWindow: 458_000,
+        contextWindowSource: 'preset',
+      });
+
+      getSessionMock.mockReturnValue({
+        name: 'sess-native',
+        activeModel: 'gpt-5.4',
+      });
+      getCachedPresetContextWindowMock.mockReturnValue(undefined);
+      expect(resolveSessionContextWindow('sess-native', 258_400, 'gpt-5.4')).toMatchObject({
+        contextWindow: 258_400,
+        source: 'provider',
+      });
+    });
+
     it('reconciles a metadata-only preset completion with trailing result usage on one event id', () => {
       getSessionMock.mockReturnValue({
         name: 'sess-1',

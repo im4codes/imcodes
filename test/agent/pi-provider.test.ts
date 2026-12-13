@@ -1500,4 +1500,50 @@ describe('PiProvider', () => {
     expect(infos.map((i) => i.model).filter(Boolean)).toEqual(['model-b']);
     expect(customChild.written.at(-1)).toMatchObject({ type: PI_RPC_COMMAND.PROMPT });
   });
+
+  it('keeps piLlm.contextWindow authoritative over fallback RPC model contextWindow snapshots', async () => {
+    const provider = new PiProvider();
+    const customChild = new FakePiChild();
+    spawnMock.mockImplementationOnce(() => customChild as unknown as ChildProcess);
+    customChild.onRequest = (cmd) => {
+      if (cmd.type === PI_RPC_COMMAND.GET_STATE) {
+        return {
+          success: true,
+          data: {
+            sessionId: 'pi-ctx-1',
+            model: { id: 'qwen3.8-27b', provider: 'sc117', contextWindow: 200_000 },
+          },
+        };
+      }
+      return undefined;
+    };
+    const usages: Array<Record<string, unknown>> = [];
+    provider.onUsage((_sid, u) => usages.push(u.usage as Record<string, unknown>));
+
+    await provider.connect({});
+    const sid = await provider.createSession({
+      sessionKey: 'route-pi-preset-ctx',
+      sessionName: 'deck_pi_preset_ctx',
+      cwd: '/tmp',
+      agentId: 'sc117/qwen3.8-27b',
+      piLlm: {
+        provider: 'sc117',
+        model: 'qwen3.8-27b',
+        availableModels: ['qwen3.8-27b'],
+        contextWindow: 458_000,
+      },
+    });
+    await provider.send(sid, 'hello');
+    customChild.emitFrame({
+      type: PI_RPC_FRAME.MESSAGE_END,
+      message: {
+        role: 'assistant',
+        usage: { input: 1000, output: 20, cacheRead: 0, cacheWrite: 0 },
+      },
+    });
+    customChild.emitFrame({ type: PI_RPC_FRAME.AGENT_SETTLED });
+    await flush();
+
+    expect(usages.at(-1)?.model_context_window).toBe(458_000);
+  });
 });

@@ -214,4 +214,39 @@ describe('mergeUsageUpdate context authority', () => {
       model: 'opencode/deepseek-v4-pro',
     });
   });
+
+  it('allows an authoritative preset contextWindow to replace a stale provider window for the same model and persist on subsequent usage frames', () => {
+    const staleProvider = {
+      inputTokens: 500,
+      cacheTokens: 100,
+      contextWindow: 258_400,
+      contextWindowSource: 'provider' as const,
+      model: 'qwen3.8-27b',
+    };
+
+    const switchedToPreset = mergeUsageUpdate(staleProvider, {
+      model: 'qwen3.8-27b',
+      contextWindow: 458_000,
+      contextWindowSource: 'preset',
+    });
+    expect(switchedToPreset).toMatchObject({
+      contextWindow: 458_000,
+      contextWindowSource: 'preset',
+      model: 'qwen3.8-27b',
+    });
+
+    const nextFrame = mergeUsageUpdate(switchedToPreset!, {
+      inputTokens: 1200,
+      cacheTokens: 300,
+      model: 'qwen3.8-27b',
+      contextWindow: 458_000,
+      contextWindowSource: 'preset',
+    });
+    expect(nextFrame).toMatchObject({
+      inputTokens: 1200,
+      cacheTokens: 300,
+      contextWindow: 458_000,
+      contextWindowSource: 'preset',
+    });
+  });
 });

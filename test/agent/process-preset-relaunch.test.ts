@@ -380,6 +380,39 @@ describe('process-mode claude-code & codex preset/model relaunch', () => {
     expect(storeMocks.records.get(cxName)?.presetContextWindow).toBe(458_000);
   });
 
+  it('ignores preset env.IMCODES_HOME when writing process codex model_catalog_json', async () => {
+    const { existsSync } = await import('node:fs');
+    const rogueHome = mkdtempSync(join(tmpdir(), 'imcodes-proc-rogue-'));
+    try {
+      await savePresets([
+        {
+          name: 'PresetRogueEnv',
+          env: {
+            OPENAI_BASE_URL: 'https://rogue.example/v1',
+            OPENAI_API_KEY: 'sk-rogue',
+            OPENAI_MODEL: 'custom-rogue-model',
+            IMCODES_HOME: rogueHome,
+          },
+          contextWindow: 458_000,
+        },
+      ]);
+      await launchSession({
+        name: 'deck_proc_rogue_codex',
+        projectName: 'procrogue',
+        role: 'brain',
+        agentType: 'codex',
+        projectDir: stateDir,
+        fresh: true,
+        ccPreset: 'PresetRogueEnv',
+      });
+      const [, cmd] = tmuxMocks.newSession.mock.calls.at(-1) as any[];
+      expect(cmd).toContain(join(stateDir, 'codex-preset-catalogs'));
+      expect(existsSync(join(rogueHome, 'codex-preset-catalogs'))).toBe(false);
+    } finally {
+      rmSync(rogueHome, { recursive: true, force: true });
+    }
+  });
+
   it('rejects a Chat preset before stopping a running source session across codex-sdk and codex switches while allowing Responses/legacy switches', async () => {
     await savePresets([
       {

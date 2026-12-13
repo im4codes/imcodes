@@ -124,8 +124,10 @@ import { withTimeoutOutcome } from '../util/timeout-outcome.js';
 import { resolveContextWindow } from '../util/model-context.js';
 import { USAGE_CONTEXT_WINDOW_SOURCES } from '../../shared/usage-context-window.js';
 import {
+  CODEX_DEFAULT_CONTEXT_WINDOW,
   ensureCodexPresetCatalogFileSync,
   resolveCodexAutoCompactTokenLimit,
+  shouldGenerateCodexPresetCatalog,
 } from '../daemon/codex-preset-catalog.js';
 import { QWEN_AUTH_TYPES } from '../../shared/qwen-auth.js';
 import { TIMELINE_SUPPRESS_PUSH_FIELD } from '../../shared/push-notifications.js';
@@ -1578,20 +1580,23 @@ async function resolveProcessPresetLaunchState(opts: {
     const codexCatalogModels = opts.agentType === 'codex'
       ? mergeCcPresetModelIds(resolvedModel, availableCodexModels)
       : [];
-    const codexContextWindow = opts.agentType === 'codex' && preset?.contextWindow
-      ? preset.contextWindow
+    const generateCatalog = opts.agentType === 'codex'
+      && shouldGenerateCodexPresetCatalog({
+        models: codexCatalogModels,
+        contextWindow: preset?.contextWindow,
+        codexToolMode: preset?.codexToolMode,
+      });
+    const codexContextWindow = opts.agentType === 'codex'
+      ? (preset?.contextWindow ?? (generateCatalog ? CODEX_DEFAULT_CONTEXT_WINDOW : undefined))
       : undefined;
     const codexAutoCompactTokenLimit = codexContextWindow !== undefined
       ? resolveCodexAutoCompactTokenLimit(codexContextWindow)
       : undefined;
-    const codexCatalogPath = opts.agentType === 'codex'
-      && codexCatalogModels.length > 0
-      && (codexContextWindow !== undefined || preset?.codexToolMode !== undefined || codexCatalogModels.length > 0)
+    const codexCatalogPath = generateCatalog
       ? ensureCodexPresetCatalogFileSync({
           models: codexCatalogModels,
           ...(codexContextWindow !== undefined ? { contextWindow: codexContextWindow } : {}),
           ...(preset?.codexToolMode ? { codexToolMode: preset.codexToolMode } : {}),
-          env: { ...process.env, ...env },
         })
       : undefined;
     if (shouldSyncContextWindow) {

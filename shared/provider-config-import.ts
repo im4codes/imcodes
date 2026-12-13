@@ -3,12 +3,14 @@ import {
   inferCcPresetAuthType,
   inferCcPresetProtocol,
   normalizeCcPresetBaseUrlForProtocol,
+  normalizeCcPresetCodexToolMode,
   normalizeCcPresetContextWindow,
   normalizeCcPresetInitMessage,
   normalizeCcPresetModelCatalogUrl,
   validateHttpHeaderEntry,
   type CcPreset,
   type CcPresetAuthType,
+  type CcPresetCodexToolMode,
   type CcPresetModelInfo,
   type CcPresetProtocol,
   type CcPresetWireApi,
@@ -76,6 +78,7 @@ export interface ProviderConfigImportResult {
   reviewModel?: string;
   disableResponseStorage?: boolean;
   requiresOpenaiAuth?: boolean;
+  codexToolMode?: CcPresetCodexToolMode;
   httpHeaders?: Record<string, string>;
   contextWindow?: number;
   initMessage?: string;
@@ -208,6 +211,7 @@ function parseJsonPresetImport(trimmed: string): ProviderConfigImportResult {
   const requiresOpenaiAuth = typeof obj.requiresOpenaiAuth === 'boolean'
     ? obj.requiresOpenaiAuth
     : undefined;
+  const codexToolMode = normalizeCcPresetCodexToolMode(obj.codexToolMode);
 
   const provisionalProtocol = inferCcPresetProtocol({
     env,
@@ -240,6 +244,7 @@ function parseJsonPresetImport(trimmed: string): ProviderConfigImportResult {
     ...(reviewModel ? { reviewModel } : {}),
     ...(disableResponseStorage !== undefined ? { disableResponseStorage } : {}),
     ...(requiresOpenaiAuth !== undefined ? { requiresOpenaiAuth } : {}),
+    ...(codexToolMode ? { codexToolMode } : {}),
     ...(Array.isArray(obj.availableModels)
       ? {
           availableModels: obj.availableModels
@@ -277,6 +282,7 @@ function parseJsonPresetImport(trimmed: string): ProviderConfigImportResult {
     ...(reviewModel ? { reviewModel } : {}),
     ...(disableResponseStorage !== undefined ? { disableResponseStorage } : {}),
     ...(requiresOpenaiAuth !== undefined ? { requiresOpenaiAuth } : {}),
+    ...(codexToolMode ? { codexToolMode } : {}),
     ...(httpHeaders ? { httpHeaders } : {}),
     ...(contextWindow ? { contextWindow } : {}),
     ...(preset.initMessage ? { initMessage: preset.initMessage } : {}),

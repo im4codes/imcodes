@@ -1533,9 +1533,12 @@ experimental_bearer_token = "sk-slash-1"
       expect(invalidCfg.codexModelProvider?.models).toEqual(['custom-model-1']);
     });
 
-    it('writes distinct content-hashed model_catalog_json files for colliding providerIds', async () => {
-      const { readFileSync } = await import('node:fs');
-      const { ensureCodexPresetCatalogFileSync } = await import('../../src/daemon/codex-preset-catalog.js');
+    it('writes distinct content-hashed model_catalog_json files into daemon home regardless of child/preset IMCODES_HOME and fills 258400 default when omitted', async () => {
+      const { existsSync, readFileSync, rmSync } = await import('node:fs');
+      const {
+        ensureCodexPresetCatalogFileSync,
+        shouldGenerateCodexPresetCatalog,
+      } = await import('../../src/daemon/codex-preset-catalog.js');
       const { normalizeCodexProviderId } = await import('../../shared/cc-presets.js');
 
       expect(normalizeCodexProviderId('a.b')).toBe(normalizeCodexProviderId('a_b'));
@@ -1543,13 +1546,10 @@ experimental_bearer_token = "sk-slash-1"
       const pathA = ensureCodexPresetCatalogFileSync({
         models: ['model-a'],
         contextWindow: 458_000,
-        env: { IMCODES_HOME: join(state.home, '.imcodes') },
       });
       const pathB = ensureCodexPresetCatalogFileSync({
         models: ['model-b'],
-        contextWindow: 200_000,
         codexToolMode: 'direct',
-        env: { IMCODES_HOME: join(state.home, '.imcodes') },
       });
 
       expect(pathA).toBeTruthy();
@@ -1569,12 +1569,29 @@ experimental_bearer_token = "sk-slash-1"
       });
       expect(docB.models[0]).toMatchObject({
         slug: 'model-b',
-        context_window: 200_000,
+        context_window: 258_400,
         effective_context_window_percent: 100,
-        auto_compact_token_limit: 180_000,
+        auto_compact_token_limit: 232_560,
         tool_mode: 'direct',
       });
       expect(ensureCodexPresetCatalogFileSync({ models: [], contextWindow: 458_000 })).toBeUndefined();
+      expect(shouldGenerateCodexPresetCatalog({ models: ['gpt-6-luna'] })).toBe(false);
+      expect(shouldGenerateCodexPresetCatalog({ models: ['gpt-6-luna'], codexToolMode: 'direct' })).toBe(true);
+      expect(shouldGenerateCodexPresetCatalog({ models: ['sc117-qwen4-27b'] })).toBe(true);
+
+      const rogueDir = await mkdtemp(join(tmpdir(), 'imcodes-rogue-home-'));
+      try {
+        const daemonHome = join(state.home, '.imcodes');
+        vi.stubEnv('IMCODES_HOME', daemonHome);
+        const pathInsideDaemon = ensureCodexPresetCatalogFileSync({
+          models: ['rogue-test-model'],
+          contextWindow: 458_000,
+        });
+        expect(pathInsideDaemon).toContain(join(daemonHome, 'codex-preset-catalogs'));
+        expect(existsSync(join(rogueDir, 'codex-preset-catalogs'))).toBe(false);
+      } finally {
+        rmSync(rogueDir, { recursive: true, force: true });
+      }
     });
   });
 });

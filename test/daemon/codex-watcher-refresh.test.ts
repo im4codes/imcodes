@@ -193,7 +193,7 @@ describe('codex watcher refresh()', () => {
     expect(readActiveTreeAuthorityForSession('codex-refresh')?.authority).toBe('trg_cw_null_guarded_333333333333');
   });
 
-  it('uses session presetContextWindow with preset source when Codex token_count omits model_context_window, and keeps provider precedence when reported', async () => {
+  it('keeps active ccPreset presetContextWindow authoritative over Codex fallback model_context_window (258400), while honoring provider when no preset is active', async () => {
     const store = await import('../../src/store/session-store.js');
     vi.mocked((store as any).upsertSession)({
       name: 'codex-preset-fallback',
@@ -229,7 +229,7 @@ describe('codex watcher refresh()', () => {
       payload: {
         type: 'token_count',
         info: {
-          model_context_window: 512_000,
+          model_context_window: 258_400,
           last_token_usage: { input_tokens: 1500, cached_input_tokens: 200, output_tokens: 60 },
         },
       },
@@ -239,7 +239,33 @@ describe('codex watcher refresh()', () => {
       'codex-preset-fallback',
       'usage.update',
       expect.objectContaining({
-        contextWindow: 512_000,
+        contextWindow: 458_000,
+        contextWindowSource: 'preset',
+        model: 'gpt-5.4',
+      }),
+      expect.any(Object),
+    );
+
+    vi.mocked((store as any).upsertSession)({
+      name: 'codex-native-no-preset',
+    });
+    vi.mocked(timelineEmitter.emit).mockClear();
+    parseLine('codex-native-no-preset', JSON.stringify({
+      type: 'event_msg',
+      payload: {
+        type: 'token_count',
+        info: {
+          model_context_window: 258_400,
+          last_token_usage: { input_tokens: 1500, cached_input_tokens: 200, output_tokens: 60 },
+        },
+      },
+    }), 'gpt-5.4');
+
+    expect(vi.mocked(timelineEmitter.emit)).toHaveBeenCalledWith(
+      'codex-native-no-preset',
+      'usage.update',
+      expect.objectContaining({
+        contextWindow: 258_400,
         contextWindowSource: 'provider',
         model: 'gpt-5.4',
       }),
