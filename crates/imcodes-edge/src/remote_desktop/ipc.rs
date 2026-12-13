@@ -4712,7 +4712,7 @@ pub(crate) async fn accept_uds_worker_with_verifier(
     #[cfg(unix)]
     pub async fn probe_x11_display_statuses(
         socket_dir: &Path,
-    ) -> std::collections::HashMap<u32, X11DisplayProbeStatus> {
+    ) -> std::collections::BTreeMap<u32, X11DisplayProbeStatus> {
         let numbers = list_x11_display_numbers(socket_dir);
         let mut futs = Vec::with_capacity(numbers.len());
         for n in numbers {

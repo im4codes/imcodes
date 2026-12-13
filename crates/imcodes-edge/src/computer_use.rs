@@ -1114,35 +1114,57 @@ where
 
     if !is_root {
         let user = lookup_uid(current_uid);
+        let managed_user_matches_current = managed_user
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != "root")
+            .is_some_and(|m_name| {
+                user.as_ref()
+                    .is_some_and(|u| u.name == m_name)
+                    || lookup_name(m_name).is_some_and(|p| p.uid == current_uid)
+            });
+        let is_accessible_by_current_non_root = |s: &LinuxX11SocketInfo| -> bool {
+            is_usable_x11_socket(s, managed_display)
+                && (s.uid == current_uid
+                    || s.is_anonymous_ok()
+                    || (s.uid == 0
+                        && managed_display == Some(s.display_num)
+                        && managed_user_matches_current))
+        };
         let display = if let Some(raw_disp) = env_display_clean {
             if parse_x11_display_number(raw_disp).is_none() {
                 return Err("linux_no_active_desktop_user");
             }
             if let Some(num) = parse_local_x11_display_number(raw_disp) {
-                let Some(sock) = x11_sockets.iter().find(|s| {
-                    s.display_num == num
-                        && is_usable_x11_socket(s, managed_display)
-                        && (s.uid == current_uid
-                            || (s.uid == 0 && managed_display == Some(num))
-                            || s.is_anonymous_ok())
-                }) else {
+                let Some(_sock) = x11_sockets
+                    .iter()
+                    .find(|s| s.display_num == num && is_accessible_by_current_non_root(s))
+                else {
                     return Err("linux_no_active_desktop_user");
                 };
-                Some(format!(":{}", sock.display_num))
+                Some(raw_disp.to_string())
             } else {
                 Some(raw_disp.to_string())
             }
         } else {
             managed_display
                 .and_then(|m| {
-                    x11_sockets
-                        .iter()
-                        .find(|s| s.display_num == m && is_usable_x11_socket(s, managed_display))
+                    x11_sockets.iter().find(|s| {
+                        s.display_num == m
+                            && s.uid == current_uid
+                            && is_usable_x11_socket(s, managed_display)
+                    })
                 })
                 .or_else(|| {
                     x11_sockets
                         .iter()
                         .find(|s| s.uid == current_uid && is_usable_x11_socket(s, managed_display))
+                })
+                .or_else(|| {
+                    managed_display.and_then(|m| {
+                        x11_sockets
+                            .iter()
+                            .find(|s| s.display_num == m && is_accessible_by_current_non_root(s))
+                    })
                 })
                 .or_else(|| {
                     x11_sockets
@@ -1735,7 +1757,7 @@ async fn resolve_linux_desktop_context(
     let x11_dir = Path::new(X11_SOCKET_DIR);
     let existing_x11 = list_x11_display_numbers(x11_dir);
     let statuses = if existing_x11.is_empty() {
-        HashMap::new()
+        std::collections::BTreeMap::new()
     } else {
         probe_x11_display_statuses(x11_dir).await
     };
@@ -2746,18 +2768,54 @@ fn is_executable_file(path: &Path) -> bool {
     }
 }
 
-fn find_in_path_matching<F>(bin: &str, pred: F) -> Option<PathBuf>
+fn join_lexical_dot_clean(base: &Path, rel: &Path) -> PathBuf {
+    let mut out = base.to_path_buf();
+    for comp in rel.components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn find_in_path_matching_with<F>(
+    bin: &str,
+    path_var: Option<&std::ffi::OsStr>,
+    cwd: Option<&Path>,
+    pred: F,
+) -> Option<PathBuf>
 where
     F: Fn(&Path) -> bool,
 {
-    let path_var = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&path_var) {
-        let candidate = dir.join(bin);
+    let path_var = path_var?;
+    for dir in std::env::split_paths(path_var) {
+        let raw_candidate = if dir.as_os_str().is_empty() {
+            PathBuf::from(bin)
+        } else {
+            dir.join(bin)
+        };
+        let candidate = if raw_candidate.is_absolute() {
+            raw_candidate
+        } else if let Some(base) = cwd {
+            join_lexical_dot_clean(base, &raw_candidate)
+        } else {
+            raw_candidate
+        };
         if is_executable_file(&candidate) && pred(&candidate) {
             return Some(candidate);
         }
     }
     None
+}
+
+fn find_in_path_matching<F>(bin: &str, pred: F) -> Option<PathBuf>
+where
+    F: Fn(&Path) -> bool,
+{
+    let path_var = std::env::var_os("PATH")?;
+    let cwd = std::env::current_dir().ok();
+    find_in_path_matching_with(bin, Some(path_var.as_os_str()), cwd.as_deref(), pred)
 }
 
 fn find_in_path(bin: &str) -> Option<PathBuf> {
@@ -2875,6 +2933,42 @@ fn is_linux_snap_browser_wrapper(candidate: &Path) -> bool {
 }
 
 #[cfg(all(unix, any(target_os = "linux", test)))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(dead_code)]
+enum UnixExecIdentity {
+    /// Child process retains the current process's effective UID/GID, supplementary groups, and ACLs.
+    CurrentProcess,
+    /// Root daemon drops privileges via `setgroups([gid])`, `setgid(gid)`, and `setuid(uid)`.
+    Dropped { uid: u32, gid: u32 },
+    /// Test helper identity with explicit supplementary groups.
+    #[cfg(test)]
+    Explicit {
+        uid: u32,
+        gid: u32,
+        groups: Vec<u32>,
+    },
+}
+
+#[cfg(all(unix, any(target_os = "linux", test)))]
+#[allow(dead_code)]
+fn current_unix_exec_identity(
+    target_user: Option<&crate::remote_desktop::linux_desktop::LinuxDesktopUserProfile>,
+) -> UnixExecIdentity {
+    let is_effective_root = unsafe { libc::geteuid() } == 0;
+    if is_effective_root {
+        match target_user {
+            Some(u) if u.uid != 0 => UnixExecIdentity::Dropped {
+                uid: u.uid,
+                gid: u.gid,
+            },
+            _ => UnixExecIdentity::CurrentProcess,
+        }
+    } else {
+        UnixExecIdentity::CurrentProcess
+    }
+}
+
+#[cfg(all(unix, any(target_os = "linux", test)))]
 #[derive(Debug, Clone, Copy)]
 #[allow(dead_code)]
 struct UnixPathTrustMeta {
@@ -2903,13 +2997,21 @@ fn fs_trust_lstat(path: &Path) -> Option<UnixPathTrustMeta> {
 
 #[cfg(all(unix, any(target_os = "linux", test)))]
 #[allow(dead_code)]
-fn can_uid_gid_exec_or_traverse(
-    meta: UnixPathTrustMeta,
-    exec_identity: Option<(u32, u32)>,
-) -> bool {
-    let Some((euid, egid)) = exec_identity else {
-        return meta.is_dir || (meta.mode & 0o111) != 0;
+fn fs_eaccess_x_ok(path: &Path) -> bool {
+    let Ok(c_path) = std::ffi::CString::new(path.as_os_str().to_string_lossy().as_bytes()) else {
+        return false;
     };
+    unsafe { libc::faccessat(libc::AT_FDCWD, c_path.as_ptr(), libc::X_OK, libc::AT_EACCESS) == 0 }
+}
+
+#[cfg(all(unix, any(target_os = "linux", test)))]
+#[allow(dead_code)]
+fn can_uid_gid_mode_exec_or_traverse(
+    meta: UnixPathTrustMeta,
+    euid: u32,
+    egid: u32,
+    groups: &[u32],
+) -> bool {
     if euid == 0 {
         return if meta.is_dir {
             true
@@ -2919,7 +3021,7 @@ fn can_uid_gid_exec_or_traverse(
     }
     if meta.uid == euid {
         (meta.mode & 0o100) != 0
-    } else if meta.gid == egid {
+    } else if meta.gid == egid || groups.contains(&meta.gid) {
         (meta.mode & 0o010) != 0
     } else {
         (meta.mode & 0o001) != 0
@@ -2928,22 +3030,55 @@ fn can_uid_gid_exec_or_traverse(
 
 #[cfg(all(unix, any(target_os = "linux", test)))]
 #[allow(dead_code)]
-fn ancestors_traversable_by_with<FLstat>(
+fn can_identity_exec_or_traverse_with<FAccess>(
+    path: &Path,
+    meta: UnixPathTrustMeta,
+    exec_identity: &UnixExecIdentity,
+    access_x_ok: &FAccess,
+) -> bool
+where
+    FAccess: Fn(&Path) -> bool,
+{
+    match exec_identity {
+        UnixExecIdentity::CurrentProcess => {
+            (meta.is_dir || (meta.mode & 0o111) != 0) && access_x_ok(path)
+        }
+        UnixExecIdentity::Dropped { uid, gid } => {
+            can_uid_gid_mode_exec_or_traverse(meta, *uid, *gid, &[])
+        }
+        #[cfg(test)]
+        UnixExecIdentity::Explicit { uid, gid, groups } => {
+            can_uid_gid_mode_exec_or_traverse(meta, *uid, *gid, groups)
+        }
+    }
+}
+
+#[cfg(all(unix, any(target_os = "linux", test)))]
+#[allow(dead_code)]
+fn ancestors_traversable_by_with<FLstat, FAccess>(
     start_dir: Option<&Path>,
-    exec_identity: Option<(u32, u32)>,
+    exec_identity: &UnixExecIdentity,
     lstat_fn: &FLstat,
+    access_x_ok: &FAccess,
 ) -> bool
 where
     FLstat: Fn(&Path) -> Option<UnixPathTrustMeta>,
+    FAccess: Fn(&Path) -> bool,
 {
     let Some(mut current) = start_dir else {
         return true;
     };
     loop {
+        if current.as_os_str().is_empty() {
+            return false;
+        }
         let Some(st) = lstat_fn(current) else {
             return false;
         };
-        if !st.is_symlink && (!st.is_dir || !can_uid_gid_exec_or_traverse(st, exec_identity)) {
+        if !st.is_symlink
+            && (!st.is_dir
+                || !can_identity_exec_or_traverse_with(current, st, exec_identity, access_x_ok))
+        {
             return false;
         }
         let Some(parent) = current.parent() else {
@@ -2959,43 +3094,63 @@ where
 
 #[cfg(all(unix, any(target_os = "linux", test)))]
 #[allow(dead_code)]
-fn is_usable_linux_auto_browser_with<FLstat, FCanon>(
+fn is_usable_linux_auto_browser_with<FLstat, FCanon, FAccess>(
     candidate: &Path,
-    exec_identity: Option<(u32, u32)>,
+    exec_identity: &UnixExecIdentity,
+    cwd: Option<&Path>,
     lstat_fn: FLstat,
     canon_fn: FCanon,
+    access_x_ok: FAccess,
 ) -> bool
 where
     FLstat: Fn(&Path) -> Option<UnixPathTrustMeta>,
     FCanon: Fn(&Path) -> Option<PathBuf>,
+    FAccess: Fn(&Path) -> bool,
 {
-    if is_linux_snap_browser_wrapper(candidate) {
-        return false;
-    }
-    if !ancestors_traversable_by_with(candidate.parent(), exec_identity, &lstat_fn) {
-        return false;
-    }
-    let Some(real_exe) = canon_fn(candidate) else {
+    let abs_candidate_buf;
+    let abs_candidate = if candidate.is_absolute() {
+        candidate
+    } else if let Some(base) = cwd {
+        abs_candidate_buf = join_lexical_dot_clean(base, candidate);
+        abs_candidate_buf.as_path()
+    } else {
         return false;
     };
-    if !ancestors_traversable_by_with(real_exe.parent(), exec_identity, &lstat_fn) {
+    if is_linux_snap_browser_wrapper(abs_candidate) {
+        return false;
+    }
+    if !ancestors_traversable_by_with(
+        abs_candidate.parent(),
+        exec_identity,
+        &lstat_fn,
+        &access_x_ok,
+    ) {
+        return false;
+    }
+    let Some(real_exe) = canon_fn(abs_candidate) else {
+        return false;
+    };
+    if !ancestors_traversable_by_with(real_exe.parent(), exec_identity, &lstat_fn, &access_x_ok) {
         return false;
     }
     let Some(real_st) = lstat_fn(&real_exe) else {
         return false;
     };
-    real_st.is_file && can_uid_gid_exec_or_traverse(real_st, exec_identity)
+    real_st.is_file && can_identity_exec_or_traverse_with(&real_exe, real_st, exec_identity, &access_x_ok)
 }
 
 #[cfg(all(unix, any(target_os = "linux", test)))]
 #[allow(dead_code)]
-fn is_usable_linux_auto_browser(candidate: &Path, exec_identity: Option<(u32, u32)>) -> bool {
+fn is_usable_linux_auto_browser(candidate: &Path, exec_identity: &UnixExecIdentity) -> bool {
+    let cwd = std::env::current_dir().ok();
     is_executable_file(candidate)
         && is_usable_linux_auto_browser_with(
             candidate,
             exec_identity,
+            cwd.as_deref(),
             fs_trust_lstat,
             |p| std::fs::canonicalize(p).ok(),
+            fs_eaccess_x_ok,
         )
 }
 
@@ -3009,15 +3164,17 @@ fn is_trusted_owner(uid: u32, trusted_uid: Option<u32>) -> bool {
 }
 
 #[cfg(all(unix, any(target_os = "linux", test)))]
-fn ancestors_are_safe_with<FLstat>(
+fn ancestors_are_safe_with<FLstat, FAccess>(
     start_path: &Path,
     trusted_uid: Option<u32>,
-    exec_identity: Option<(u32, u32)>,
+    exec_identity: &UnixExecIdentity,
     strict_from: bool,
     lstat_fn: &FLstat,
+    access_x_ok: &FAccess,
 ) -> bool
 where
     FLstat: Fn(&Path) -> Option<UnixPathTrustMeta>,
+    FAccess: Fn(&Path) -> bool,
 {
     let mut current = start_path;
     loop {
@@ -3032,7 +3189,10 @@ where
         if has_group_or_world_write && !is_root_sticky_temp {
             return false;
         }
-        if !st.is_symlink && (!st.is_dir || !can_uid_gid_exec_or_traverse(st, exec_identity)) {
+        if !st.is_symlink
+            && (!st.is_dir
+                || !can_identity_exec_or_traverse_with(current, st, exec_identity, access_x_ok))
+        {
             return false;
         }
         let Some(parent) = current.parent() else {
@@ -3048,23 +3208,27 @@ where
 
 #[cfg(all(unix, any(target_os = "linux", test)))]
 #[allow(dead_code)]
-fn resolve_trusted_playwright_executable_with<FLstat, FCanon>(
+#[allow(clippy::too_many_arguments)]
+fn resolve_trusted_playwright_executable_with<FLstat, FCanon, FAccess>(
     root: &Path,
     version_dir_name: &str,
     rel_exe: &str,
     trusted_uid: Option<u32>,
-    exec_identity: Option<(u32, u32)>,
+    exec_identity: &UnixExecIdentity,
     lstat_fn: &FLstat,
     canon_fn: &FCanon,
+    access_x_ok: &FAccess,
 ) -> Option<PathBuf>
 where
     FLstat: Fn(&Path) -> Option<UnixPathTrustMeta>,
     FCanon: Fn(&Path) -> Option<PathBuf>,
+    FAccess: Fn(&Path) -> bool,
 {
     let configured_root = if root.is_absolute() {
         root.to_path_buf()
     } else {
-        std::env::current_dir().ok()?.join(root)
+        let base = std::env::current_dir().ok()?;
+        join_lexical_dot_clean(&base, root)
     };
     let version_dir = configured_root.join(version_dir_name);
     let rel_path = Path::new(rel_exe);
@@ -3095,7 +3259,14 @@ where
     }
 
     if let Some(parent) = configured_root.parent() {
-        if !ancestors_are_safe_with(parent, trusted_uid, exec_identity, false, lstat_fn) {
+        if !ancestors_are_safe_with(
+            parent,
+            trusted_uid,
+            exec_identity,
+            false,
+            lstat_fn,
+            access_x_ok,
+        ) {
             return None;
         }
     }
@@ -3109,7 +3280,7 @@ where
         if (st.mode & 0o022) != 0 {
             return None;
         }
-        if !can_uid_gid_exec_or_traverse(st, exec_identity) {
+        if !can_identity_exec_or_traverse_with(cur, st, exec_identity, access_x_ok) {
             return None;
         }
         if cur == real_root {
@@ -3121,6 +3292,7 @@ where
                         exec_identity,
                         false,
                         lstat_fn,
+                        access_x_ok,
                     )
                 {
                     return None;
@@ -3132,7 +3304,9 @@ where
     }
 
     let real_exe_st = lstat_fn(&real_exe)?;
-    (real_exe_st.is_file && (real_exe_st.mode & 0o111) != 0).then_some(real_exe)
+    (real_exe_st.is_file
+        && can_identity_exec_or_traverse_with(&real_exe, real_exe_st, exec_identity, access_x_ok))
+    .then_some(real_exe)
 }
 
 #[cfg(all(unix, any(target_os = "linux", test)))]
@@ -3142,7 +3316,7 @@ fn resolve_trusted_playwright_executable(
     version_dir_name: &str,
     rel_exe: &str,
     trusted_uid: Option<u32>,
-    exec_identity: Option<(u32, u32)>,
+    exec_identity: &UnixExecIdentity,
 ) -> Option<PathBuf> {
     resolve_trusted_playwright_executable_with(
         root,
@@ -3152,6 +3326,7 @@ fn resolve_trusted_playwright_executable(
         exec_identity,
         &fs_trust_lstat,
         &|p| std::fs::canonicalize(p).ok(),
+        &fs_eaccess_x_ok,
     )
 }
 
@@ -3190,7 +3365,7 @@ fn collect_playwright_cache_roots_with(
             let Some(base) = cwd else {
                 return;
             };
-            base.join(p)
+            join_lexical_dot_clean(base, p)
         } else {
             return;
         };
@@ -3227,24 +3402,32 @@ const PLAYWRIGHT_CHROMIUM_RELATIVE_EXES: &[&str] = &["chrome-linux64/chrome", "c
 
 #[cfg(all(unix, any(target_os = "linux", test)))]
 #[allow(clippy::too_many_arguments)]
-fn find_playwright_chromium_executable_with_ops<FRootIsDir, FListDirs, FLstat, FCanon>(
+fn find_playwright_chromium_executable_with_ops<
+    FRootIsDir,
+    FListDirs,
+    FLstat,
+    FCanon,
+    FAccess,
+>(
     xdg_cache_home: Option<&str>,
     target_home: Option<&str>,
     current_home: Option<&str>,
     playwright_browsers_path: Option<&str>,
     cwd: Option<&Path>,
     trusted_uid: Option<u32>,
-    exec_identity: Option<(u32, u32)>,
+    exec_identity: &UnixExecIdentity,
     root_is_dir: FRootIsDir,
     list_subdirs: FListDirs,
     lstat_fn: FLstat,
     canon_fn: FCanon,
+    access_x_ok: FAccess,
 ) -> Option<PathBuf>
 where
     FRootIsDir: Fn(&Path) -> bool,
     FListDirs: Fn(&Path) -> Vec<String>,
     FLstat: Fn(&Path) -> Option<UnixPathTrustMeta>,
     FCanon: Fn(&Path) -> Option<PathBuf>,
+    FAccess: Fn(&Path) -> bool,
 {
     #[derive(Clone)]
     struct PwCandidate {
@@ -3301,6 +3484,7 @@ where
             exec_identity,
             &lstat_fn,
             &canon_fn,
+            &access_x_ok,
         ) {
             return Some(verified);
         }
@@ -3316,7 +3500,7 @@ fn find_playwright_chromium_executable_with(
     playwright_browsers_path: Option<&str>,
     cwd: Option<&Path>,
     trusted_uid: Option<u32>,
-    exec_identity: Option<(u32, u32)>,
+    exec_identity: &UnixExecIdentity,
 ) -> Option<PathBuf> {
     find_playwright_chromium_executable_with_ops(
         xdg_cache_home,
@@ -3342,6 +3526,7 @@ fn find_playwright_chromium_executable_with(
         },
         fs_trust_lstat,
         |p| std::fs::canonicalize(p).ok(),
+        fs_eaccess_x_ok,
     )
 }
 
@@ -3353,11 +3538,11 @@ fn find_playwright_chromium_executable(
     let current_home = std::env::var("HOME").ok();
     let pw_path = std::env::var("PLAYWRIGHT_BROWSERS_PATH").ok();
     let cwd = std::env::current_dir().ok();
-    let current_identity = unsafe { (libc::geteuid(), libc::getegid()) };
-    let exec_identity = target_user
-        .map(|u| (u.uid, u.gid))
-        .unwrap_or(current_identity);
-    let trusted_uid = Some(exec_identity.0);
+    let exec_identity = current_unix_exec_identity(target_user);
+    let trusted_uid = match exec_identity {
+        UnixExecIdentity::Dropped { uid, .. } => Some(uid),
+        _ => Some(unsafe { libc::geteuid() }),
+    };
     find_playwright_chromium_executable_with(
         xdg_cache.as_deref(),
         target_user.map(|u| u.home.as_str()),
@@ -3365,7 +3550,7 @@ fn find_playwright_chromium_executable(
         pw_path.as_deref(),
         cwd.as_deref(),
         trusted_uid,
-        Some(exec_identity),
+        &exec_identity,
     )
 }
 
@@ -3383,17 +3568,21 @@ fn first_existing_browser(
                 .filter(|s| !s.is_empty())
         });
     #[cfg(target_os = "linux")]
-    let linux_exec_identity = Some(
-        target_user
-            .map(|u| (u.uid, u.gid))
-            .unwrap_or_else(|| unsafe { (libc::geteuid(), libc::getegid()) }),
-    );
+    let linux_exec_identity = current_unix_exec_identity(target_user);
     for candidate in browser_executable_candidates(args) {
         let has_sep = candidate.contains('/') || candidate.contains('\\');
         let resolved = if has_sep {
             let p = PathBuf::from(&candidate);
-            if is_executable_file(&p) {
-                Some(p)
+            let normalized = if !p.is_absolute() && explicit.is_none() {
+                std::env::current_dir()
+                    .ok()
+                    .map(|cwd| join_lexical_dot_clean(&cwd, &p))
+                    .unwrap_or(p)
+            } else {
+                p
+            };
+            if is_executable_file(&normalized) {
+                Some(normalized)
             } else {
                 None
             }
@@ -3402,7 +3591,7 @@ fn first_existing_browser(
             {
                 if explicit.is_none() {
                     find_in_path_matching(&candidate, |p| {
-                        is_usable_linux_auto_browser(p, linux_exec_identity)
+                        is_usable_linux_auto_browser(p, &linux_exec_identity)
                     })
                 } else {
                     find_in_path(&candidate)
@@ -3417,7 +3606,7 @@ fn first_existing_browser(
             continue;
         };
         #[cfg(target_os = "linux")]
-        if explicit.is_none() && !is_usable_linux_auto_browser(&p, linux_exec_identity) {
+        if explicit.is_none() && !is_usable_linux_auto_browser(&p, &linux_exec_identity) {
             continue;
         }
         return Ok(p);
@@ -7033,13 +7222,14 @@ mod tests {
         assert!(headless_u.uid > 0);
         assert!(headless.display.is_none());
 
-        // 4. Non-root current user resolves itself cleanly against an active (even auth-required) local X11 socket.
+        // 4. Non-root current user resolves itself cleanly against an active (even auth-required) local X11 socket,
+        // and preserves explicit screen suffixes like `:0.1`.
         let cur = resolve_linux_desktop_session_with(
             false,
             1000,
             true,
             false,
-            Some(":0"),
+            Some(":0.1"),
             None,
             None,
             None,
@@ -7057,9 +7247,89 @@ mod tests {
         )
         .unwrap();
         assert_eq!(cur.user.unwrap().name, "alice");
-        assert_eq!(cur.display.as_deref(), Some(":0"));
+        assert_eq!(cur.display.as_deref(), Some(":0.1"));
 
-        // 5. Explicit stale local DISPLAY pointing to a Dead socket fails closed for BOTH root and non-root.
+        // 5. Dual-user non-root daemon: Bob (uid 1001) keeps his own live `:0` instead of being overridden
+        // by Alice's managed `:99`; and when Bob has no own X11 socket he still must NOT hijack Alice's auth-required `:99`.
+        let bob_prof = crate::remote_desktop::linux_desktop::LinuxDesktopUserProfile {
+            name: "bob".to_string(),
+            uid: 1001,
+            gid: 1001,
+            home: "/home/bob".to_string(),
+        };
+        let dual_user_managed = vec![
+            LinuxX11SocketInfo {
+                display_num: 0,
+                uid: 1001,
+                status: LinuxX11ProbeStatus::AliveAuthRequired,
+            },
+            LinuxX11SocketInfo {
+                display_num: 99,
+                uid: 1000,
+                status: LinuxX11ProbeStatus::AliveAuthRequired,
+            },
+        ];
+        let bob_keeps_own = resolve_linux_desktop_session_with(
+            false,
+            1001,
+            true,
+            false,
+            None,
+            None,
+            None,
+            Some(99),
+            Some("alice"),
+            &dual_user_managed,
+            &[],
+            None,
+            |uid| match uid {
+                1000 => Some(alice_prof.clone()),
+                1001 => Some(bob_prof.clone()),
+                _ => None,
+            },
+            |n| match n {
+                "alice" => Some(alice_prof.clone()),
+                "bob" => Some(bob_prof.clone()),
+                _ => None,
+            },
+            || None,
+        )
+        .unwrap();
+        assert_eq!(bob_keeps_own.display.as_deref(), Some(":0"));
+        assert!(!bob_keeps_own.managed_display_selected);
+
+        let bob_no_hijack = resolve_linux_desktop_session_with(
+            false,
+            1001,
+            true,
+            false,
+            None,
+            None,
+            None,
+            Some(99),
+            Some("alice"),
+            &[LinuxX11SocketInfo {
+                display_num: 99,
+                uid: 1000,
+                status: LinuxX11ProbeStatus::AliveAuthRequired,
+            }],
+            &[],
+            None,
+            |uid| match uid {
+                1000 => Some(alice_prof.clone()),
+                1001 => Some(bob_prof.clone()),
+                _ => None,
+            },
+            |n| match n {
+                "alice" => Some(alice_prof.clone()),
+                "bob" => Some(bob_prof.clone()),
+                _ => None,
+            },
+            || None,
+        );
+        assert_eq!(bob_no_hijack, Err("linux_no_active_desktop_user"));
+
+        // 6. Explicit stale local DISPLAY pointing to a Dead socket fails closed for BOTH root and non-root.
         let dead_x100 = vec![LinuxX11SocketInfo {
             display_num: 100,
             uid: 1000,
@@ -7764,7 +8034,17 @@ mod tests {
             }
         });
 
-        // 3. Anonymous-ok live X11 socket X99 (replies status byte 1).
+        // 3. Two anonymous-ok live X11 sockets X99 and X1 (out of numeric order in creation; must return ascending [1, 99]).
+        let anon_sock_1 = sock_dir.join("X1");
+        let anon_listener_1 = tokio::net::UnixListener::bind(&anon_sock_1).unwrap();
+        let anon_task_1 = tokio::spawn(async move {
+            while let Ok((mut s, _)) = anon_listener_1.accept().await {
+                let mut req = [0u8; 12];
+                let _ = s.read(&mut req).await;
+                let _ = s.write_all(&[1, 0, 11, 0, 0, 0, 0, 0]).await;
+            }
+        });
+
         let anon_sock = sock_dir.join("X99");
         let anon_listener = tokio::net::UnixListener::bind(&anon_sock).unwrap();
         let anon_task = tokio::spawn(async move {
@@ -7785,13 +8065,18 @@ mod tests {
             Some(&crate::remote_desktop::ipc::X11DisplayProbeStatus::AliveAuthRequired)
         );
         assert_eq!(
+            statuses.get(&1),
+            Some(&crate::remote_desktop::ipc::X11DisplayProbeStatus::AnonymousOk)
+        );
+        assert_eq!(
             statuses.get(&99),
             Some(&crate::remote_desktop::ipc::X11DisplayProbeStatus::AnonymousOk)
         );
-        // Remote desktop IPC accessible list still only includes AnonymousOk displays!
+        // Remote desktop IPC accessible list still only includes AnonymousOk displays, sorted ascending!
         let anon_list = crate::remote_desktop::ipc::accessible_x11_display_numbers(sock_dir).await;
-        assert_eq!(anon_list, vec![99]);
+        assert_eq!(anon_list, vec![1, 99]);
         auth_task.abort();
+        anon_task_1.abort();
         anon_task.abort();
 
         // 4. Dual-runtime-dir env assembly test:
@@ -7934,13 +8219,52 @@ mod tests {
         .unwrap();
         std::fs::set_permissions(&snap_script, std::fs::Permissions::from_mode(0o755)).unwrap();
         assert!(is_linux_snap_browser_wrapper(&snap_script));
-        assert!(!is_usable_linux_auto_browser(&snap_script, None));
+        assert!(!is_usable_linux_auto_browser(
+            &snap_script,
+            &UnixExecIdentity::CurrentProcess
+        ));
 
         let real_bin = dir.join("real-chromium");
         std::fs::write(&real_bin, b"\x7fELFdummy-binary").unwrap();
         std::fs::set_permissions(&real_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
         assert!(!is_linux_snap_browser_wrapper(&real_bin));
-        assert!(is_usable_linux_auto_browser(&real_bin, None));
+        assert!(is_usable_linux_auto_browser(
+            &real_bin,
+            &UnixExecIdentity::CurrentProcess
+        ));
+
+        // Relative PATH (`bin`, `.`) and relative candidate paths resolve cleanly against cwd.
+        let rel_bin_dir = dir.join("bin");
+        std::fs::create_dir_all(&rel_bin_dir).unwrap();
+        std::fs::set_permissions(&rel_bin_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let rel_chromium = rel_bin_dir.join("chromium");
+        std::fs::write(&rel_chromium, b"\x7fELFrel-chromium").unwrap();
+        std::fs::set_permissions(&rel_chromium, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(
+            is_usable_linux_auto_browser_with(
+                Path::new("bin/chromium"),
+                &UnixExecIdentity::CurrentProcess,
+                Some(&dir),
+                fs_trust_lstat,
+                |p| std::fs::canonicalize(p).ok(),
+                fs_eaccess_x_ok,
+            ),
+            "relative candidate path with cwd must validate physical ancestors cleanly"
+        );
+        let found_rel_path = find_in_path_matching_with(
+            "chromium",
+            Some(std::ffi::OsStr::new("bin")),
+            Some(&dir),
+            |p| is_usable_linux_auto_browser(p, &UnixExecIdentity::CurrentProcess),
+        );
+        assert_eq!(found_rel_path, Some(rel_chromium.clone()));
+        let found_dot_path = find_in_path_matching_with(
+            "chromium",
+            Some(std::ffi::OsStr::new(".")),
+            Some(&rel_bin_dir),
+            |p| is_usable_linux_auto_browser(p, &UnixExecIdentity::CurrentProcess),
+        );
+        assert_eq!(found_dot_path, Some(rel_chromium));
 
         // Explicit executablePath preserves direct override even if it resembles a wrapper.
         let mut explicit_args = Map::new();
@@ -7998,7 +8322,6 @@ mod tests {
 
         let my_meta = std::fs::metadata(&new_exe).unwrap();
         let my_uid = my_meta.uid();
-        let my_gid = my_meta.gid();
         let found = find_playwright_chromium_executable_with(
             None,
             Some(&target_home.to_string_lossy()),
@@ -8006,20 +8329,24 @@ mod tests {
             None,
             None,
             Some(my_uid),
-            Some((my_uid, my_gid)),
+            &UnixExecIdentity::CurrentProcess,
         )
         .expect("trusted chromium-1234 under target user home should resolve");
         assert_eq!(found, std::fs::canonicalize(&new_exe).unwrap());
 
         // Mismatched trusted UID (not 0 and not owner) MUST reject cleanly.
+        let other_uid = my_uid.saturating_add(1);
         assert!(find_playwright_chromium_executable_with(
             None,
             Some(&target_home.to_string_lossy()),
             Some("/nonexistent_root_home"),
             None,
             None,
-            Some(my_uid.saturating_add(1)),
-            Some((my_uid.saturating_add(1), my_gid.saturating_add(1))),
+            Some(other_uid),
+            &UnixExecIdentity::Dropped {
+                uid: other_uid,
+                gid: other_uid,
+            },
         )
         .is_none());
 
@@ -8037,7 +8364,7 @@ mod tests {
             None,
             None,
             Some(my_uid),
-            Some((my_uid, my_gid)),
+            &UnixExecIdentity::CurrentProcess,
         )
         .unwrap();
         assert_eq!(found_after_symlink, std::fs::canonicalize(&new_exe).unwrap());
@@ -8055,7 +8382,7 @@ mod tests {
                 None,
                 None,
                 Some(my_uid),
-                Some((my_uid, my_gid)),
+                &UnixExecIdentity::CurrentProcess,
             )
             .is_none(),
             "production ancestor trust must keep rejecting symlinked cache ancestors"
@@ -8068,15 +8395,16 @@ mod tests {
             None,
             None,
             Some(my_uid),
-            Some((my_uid, my_gid)),
+            &UnixExecIdentity::CurrentProcess,
         )
         .unwrap();
         assert_eq!(canon_found, std::fs::canonicalize(&new_exe).unwrap());
 
-        // 6. Root-daemon dropping privileges to target desktop user `(1000, 1000)`:
+        // 6. Root-daemon dropping privileges (`Dropped`) vs non-root retaining supplementary groups (`CurrentProcess`/`Explicit`):
         // Newer root-private `chromium-9000` under `/root/.cache/ms-playwright` (mode 0700) MUST be skipped
         // in favor of older reachable `chromium-1234` under `/home/k/.cache/ms-playwright` (mode 0755),
-        // while a world-traversable `0755` root-owned shared cache (`chromium-8000`) remains usable.
+        // while a world-traversable `0755` root-owned shared cache (`chromium-8000`) and a `root:desktop 0750`
+        // binary/cache accessible via non-root supplementary group `2000` remain usable!
         let dir_meta = |uid: u32, gid: u32, mode: u32| UnixPathTrustMeta {
             uid,
             gid,
@@ -8096,7 +8424,8 @@ mod tests {
         let root_pw = Path::new("/root/.cache/ms-playwright");
         let user_pw = Path::new("/home/k/.cache/ms-playwright");
         let shared_pw = Path::new("/opt/pw");
-        let stat_sim = |allow_shared: bool| {
+        let group_pw = Path::new("/opt/desktop-pw");
+        let stat_sim = |allow_shared: bool, allow_group: bool| {
             move |p: &Path| -> Option<UnixPathTrustMeta> {
                 match p.to_string_lossy().as_ref() {
                     "/" | "/home" | "/opt" => Some(dir_meta(0, 0, 0o755)),
@@ -8130,9 +8459,23 @@ mod tests {
                     "/opt/pw/chromium-8000/chrome-linux64/chrome" if allow_shared => {
                         Some(file_meta(0, 0, 0o755))
                     }
+                    "/opt/desktop-pw"
+                    | "/opt/desktop-pw/chromium-7000"
+                    | "/opt/desktop-pw/chromium-7000/chrome-linux64"
+                        if allow_group =>
+                    {
+                        Some(dir_meta(0, 2000, 0o750))
+                    }
+                    "/opt/desktop-pw/chromium-7000/chrome-linux64/chrome" if allow_group => {
+                        Some(file_meta(0, 2000, 0o750))
+                    }
                     _ => None,
                 }
             }
+        };
+        let dropped_k = UnixExecIdentity::Dropped {
+            uid: 1000,
+            gid: 1000,
         };
         let picked_for_k = find_playwright_chromium_executable_with_ops(
             None,
@@ -8141,7 +8484,7 @@ mod tests {
             None,
             None,
             Some(1000),
-            Some((1000, 1000)),
+            &dropped_k,
             |r| r == root_pw || r == user_pw,
             |r| {
                 if r == root_pw {
@@ -8152,8 +8495,9 @@ mod tests {
                     Vec::new()
                 }
             },
-            stat_sim(false),
+            stat_sim(false, false),
             |p| Some(p.to_path_buf()),
+            |_| false,
         );
         assert_eq!(
             picked_for_k,
@@ -8170,7 +8514,7 @@ mod tests {
             Some("/opt/pw"),
             None,
             Some(1000),
-            Some((1000, 1000)),
+            &dropped_k,
             |r| r == root_pw || r == user_pw || r == shared_pw,
             |r| {
                 if r == root_pw {
@@ -8183,8 +8527,9 @@ mod tests {
                     Vec::new()
                 }
             },
-            stat_sim(true),
+            stat_sim(true, false),
             |p| Some(p.to_path_buf()),
+            |_| false,
         );
         assert_eq!(
             picked_shared,
@@ -8194,19 +8539,71 @@ mod tests {
             "shared 0755 root cache reachable by target user must remain eligible"
         );
 
-        // System auto-browser helper also skips unreachable root-private binaries for `(1000, 1000)` while allowing `(0, 0)`.
+        // Non-root process holding supplementary group `2000` CAN access `root:desktop 0750` browser & cache,
+        // whereas root-dropped process `setgroups([1000])` cannot.
+        let non_root_with_desktop_group = UnixExecIdentity::Explicit {
+            uid: 1000,
+            gid: 1000,
+            groups: vec![2000],
+        };
+        let group_chrome = Path::new("/opt/desktop-pw/chromium-7000/chrome-linux64/chrome");
+        assert!(is_usable_linux_auto_browser_with(
+            group_chrome,
+            &non_root_with_desktop_group,
+            None,
+            stat_sim(false, true),
+            |p| Some(p.to_path_buf()),
+            |_| false,
+        ));
+        assert!(!is_usable_linux_auto_browser_with(
+            group_chrome,
+            &dropped_k,
+            None,
+            stat_sim(false, true),
+            |p| Some(p.to_path_buf()),
+            |_| false,
+        ));
+        let picked_group_pw = find_playwright_chromium_executable_with_ops(
+            None,
+            Some("/home/k"),
+            Some("/root"),
+            Some("/opt/desktop-pw"),
+            None,
+            Some(1000),
+            &non_root_with_desktop_group,
+            |r| r == user_pw || r == group_pw,
+            |r| {
+                if r == group_pw {
+                    vec!["chromium-7000".to_string()]
+                } else if r == user_pw {
+                    vec!["chromium-1234".to_string()]
+                } else {
+                    Vec::new()
+                }
+            },
+            stat_sim(false, true),
+            |p| Some(p.to_path_buf()),
+            |_| false,
+        );
+        assert_eq!(picked_group_pw, Some(group_chrome.to_path_buf()));
+
+        // System auto-browser helper also skips unreachable root-private binaries for `(1000, 1000)` while allowing `0:0`.
         let root_private_chrome = Path::new("/root/.cache/ms-playwright/chromium-9000/chrome-linux64/chrome");
         assert!(!is_usable_linux_auto_browser_with(
             root_private_chrome,
-            Some((1000, 1000)),
-            stat_sim(false),
+            &dropped_k,
+            None,
+            stat_sim(false, false),
             |p| Some(p.to_path_buf()),
+            |_| false,
         ));
         assert!(is_usable_linux_auto_browser_with(
             root_private_chrome,
-            Some((0, 0)),
-            stat_sim(false),
+            &UnixExecIdentity::Dropped { uid: 0, gid: 0 },
+            None,
+            stat_sim(false, false),
             |p| Some(p.to_path_buf()),
+            |_| false,
         ));
     }
 
