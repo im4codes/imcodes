@@ -32,6 +32,7 @@ import {
   remoteDesktopComputerCapitalChord,
   remoteDesktopComputerKeyLabel,
   remoteDesktopMobileEditingKey,
+  encodeRemoteDesktopKeyToTerminalInput,
 } from '../src/remote-desktop-keyboard.js';
 
 describe('remote desktop keyboard mapping', () => {
@@ -630,5 +631,70 @@ describe('computer keyboard primary rows', () => {
         'WIN',
       ]);
     }
+  });
+});
+
+describe('encodeRemoteDesktopKeyToTerminalInput', () => {
+  it('returns null for standalone modifiers, CaseToggle, and non-VT host keys', () => {
+    for (const spec of REMOTE_DESKTOP_GLOBAL_MODIFIER_KEYS) {
+      expect(encodeRemoteDesktopKeyToTerminalInput(spec)).toBeNull();
+    }
+    expect(encodeRemoteDesktopKeyToTerminalInput(REMOTE_DESKTOP_COMPUTER_CASE_KEY)).toBeNull();
+    for (const code of ['PrintScreen', 'ScrollLock', 'Pause']) {
+      expect(encodeRemoteDesktopKeyToTerminalInput({ code, key: code, modifier: false })).toBeNull();
+    }
+  });
+
+  it('encodes Ctrl combos, Alt prefixes, and Enter/Tab/Escape/editing/navigation keys', () => {
+    const ctrl = [{ code: 'ControlLeft' }];
+    const alt = [{ code: 'AltLeft' }];
+    const shift = [{ code: 'ShiftLeft' }];
+
+    expect(encodeRemoteDesktopKeyToTerminalInput({ code: 'KeyC', key: 'c', modifier: false }, ctrl)).toBe('\x03');
+    expect(encodeRemoteDesktopKeyToTerminalInput({ code: 'KeyD', key: 'd', modifier: false }, ctrl)).toBe('\x04');
+    expect(encodeRemoteDesktopKeyToTerminalInput({ code: 'KeyZ', key: 'z', modifier: false }, ctrl)).toBe('\x1a');
+    expect(encodeRemoteDesktopKeyToTerminalInput({ code: 'BracketLeft', key: '[', modifier: false }, ctrl)).toBe('\x1b');
+    expect(encodeRemoteDesktopKeyToTerminalInput({ code: 'Backslash', key: '\\', modifier: false }, ctrl)).toBe('\x1c');
+    expect(encodeRemoteDesktopKeyToTerminalInput({ code: 'BracketRight', key: ']', modifier: false }, ctrl)).toBe('\x1d');
+    expect(encodeRemoteDesktopKeyToTerminalInput({ code: 'Space', key: ' ', modifier: false }, ctrl)).toBe('\x00');
+
+    expect(encodeRemoteDesktopKeyToTerminalInput({ code: 'KeyX', key: 'x', modifier: false }, alt)).toBe('\x1bx');
+    expect(encodeRemoteDesktopKeyToTerminalInput({ code: 'KeyC', key: 'c', modifier: false }, [...ctrl, ...alt])).toBe('\x1b\x03');
+    expect(encodeRemoteDesktopKeyToTerminalInput({ code: 'Backspace', key: 'Backspace', modifier: false }, alt)).toBe('\x1b\x7f');
+
+    expect(encodeRemoteDesktopKeyToTerminalInput({ code: 'Enter', key: 'Enter', modifier: false })).toBe('\r');
+    expect(encodeRemoteDesktopKeyToTerminalInput({ code: 'Tab', key: 'Tab', modifier: false })).toBe('\t');
+    expect(encodeRemoteDesktopKeyToTerminalInput({ code: 'Tab', key: 'Tab', modifier: false }, shift)).toBe('\x1b[Z');
+    expect(encodeRemoteDesktopKeyToTerminalInput({ code: 'Escape', key: 'Escape', modifier: false })).toBe('\x1b');
+    expect(encodeRemoteDesktopKeyToTerminalInput({ code: 'Backspace', key: 'Backspace', modifier: false })).toBe('\x7f');
+    expect(encodeRemoteDesktopKeyToTerminalInput({ code: 'Delete', key: 'Delete', modifier: false })).toBe('\x1b[3~');
+    expect(encodeRemoteDesktopKeyToTerminalInput({ code: 'Insert', key: 'Insert', modifier: false })).toBe('\x1b[2~');
+    expect(encodeRemoteDesktopKeyToTerminalInput({ code: 'Home', key: 'Home', modifier: false })).toBe('\x1b[H');
+    expect(encodeRemoteDesktopKeyToTerminalInput({ code: 'End', key: 'End', modifier: false })).toBe('\x1b[F');
+    expect(encodeRemoteDesktopKeyToTerminalInput({ code: 'PageUp', key: 'PageUp', modifier: false })).toBe('\x1b[5~');
+    expect(encodeRemoteDesktopKeyToTerminalInput({ code: 'PageDown', key: 'PageDown', modifier: false })).toBe('\x1b[6~');
+  });
+
+  it('encodes arrows, function keys, capitals, and shifted/upper symbols', () => {
+    expect(encodeRemoteDesktopKeyToTerminalInput({ code: 'ArrowUp', key: 'ArrowUp', modifier: false })).toBe('\x1b[A');
+    expect(encodeRemoteDesktopKeyToTerminalInput({ code: 'ArrowDown', key: 'ArrowDown', modifier: false })).toBe('\x1b[B');
+    expect(encodeRemoteDesktopKeyToTerminalInput({ code: 'ArrowRight', key: 'ArrowRight', modifier: false })).toBe('\x1b[C');
+    expect(encodeRemoteDesktopKeyToTerminalInput({ code: 'ArrowLeft', key: 'ArrowLeft', modifier: false })).toBe('\x1b[D');
+    expect(encodeRemoteDesktopKeyToTerminalInput({ code: 'ArrowUp', key: 'ArrowUp', modifier: false }, [{ code: 'ControlLeft' }])).toBe('\x1b[1;5A');
+    expect(encodeRemoteDesktopKeyToTerminalInput({ code: 'ArrowLeft', key: 'ArrowLeft', modifier: false }, [{ code: 'AltLeft' }, { code: 'ShiftLeft' }])).toBe('\x1b[1;4D');
+
+    expect(encodeRemoteDesktopKeyToTerminalInput({ code: 'F1', key: 'F1', modifier: false })).toBe('\x1bOP');
+    expect(encodeRemoteDesktopKeyToTerminalInput({ code: 'F4', key: 'F4', modifier: false })).toBe('\x1bOS');
+    expect(encodeRemoteDesktopKeyToTerminalInput({ code: 'F5', key: 'F5', modifier: false })).toBe('\x1b[15~');
+    expect(encodeRemoteDesktopKeyToTerminalInput({ code: 'F12', key: 'F12', modifier: false })).toBe('\x1b[24~');
+    expect(encodeRemoteDesktopKeyToTerminalInput({ code: 'F5', key: 'F5', modifier: false }, [{ code: 'ShiftLeft' }])).toBe('\x1b[15;2~');
+
+    expect(encodeRemoteDesktopKeyToTerminalInput({ code: 'KeyA', key: 'a', modifier: false }, [], false)).toBe('a');
+    expect(encodeRemoteDesktopKeyToTerminalInput({ code: 'KeyA', key: 'a', modifier: false }, [], true)).toBe('A');
+    expect(encodeRemoteDesktopKeyToTerminalInput({ code: 'KeyA', key: 'a', modifier: false }, [{ code: 'ShiftLeft' }], false)).toBe('A');
+    expect(encodeRemoteDesktopKeyToTerminalInput({ code: 'Digit1', key: '1', modifier: false, upper: '!' }, [{ code: 'ShiftLeft' }])).toBe('!');
+    expect(encodeRemoteDesktopKeyToTerminalInput({ code: 'Backquote', key: '`', modifier: false }, [{ code: 'ShiftLeft' }])).toBe('~');
+    expect(encodeRemoteDesktopKeyToTerminalInput(remoteDesktopComputerUpperKey({ code: 'Digit2', key: '2', modifier: false, upper: '@' })!)).toBe('@');
+    expect(encodeRemoteDesktopKeyToTerminalInput({ code: 'Space', key: ' ', modifier: false })).toBe(' ');
   });
 });

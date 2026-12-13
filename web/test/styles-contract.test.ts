@@ -3279,4 +3279,22 @@ describe('styles.css regression contracts', () => {
     expect(rule).not.toMatch(/margin:\s*0\s+0\s+0\s+auto/);
     expect(rule).not.toMatch(/margin-left:\s*auto/);
   });
+
+  it('keeps shell MobileComputerKeyboard sizing and subsession shrink guards intact', () => {
+    const subContentRule = cssWithoutComments.match(/\.subsession-content\s*\{([^}]*)\}/)?.[1] ?? '';
+    expect(subContentRule).toContain('flex: 1');
+    expect(subContentRule).toContain('min-height: 0');
+    expect(subContentRule).toContain('overflow: hidden');
+
+    const kbRule = cssWithoutComments.match(/\.remote-desktop-mobile-keyboard\s*\{([^}]*)\}/)?.[1] ?? '';
+    expect(kbRule).toContain('box-sizing: border-box');
+    expect(kbRule).toContain('flex-shrink: 0');
+    expect(kbRule).toContain('overflow-y: auto');
+
+    const controlsKbRule = cssWithoutComments.match(/\.controls-wrapper\s+\.remote-desktop-mobile-keyboard\s*\{([^}]*)\}/)?.[1] ?? '';
+    expect(controlsKbRule).toContain('grid-row: auto');
+
+    expect(cssWithoutComments).toMatch(/\.shortcut-btn-keyboard\.is-active\s*\{[^}]*border-color:/);
+    expect(cssWithoutComments).toMatch(/\.shortcut-btn-paste\s+svg\s*\{[^}]*pointer-events:\s*none/);
+  });
 });

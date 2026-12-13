@@ -576,6 +576,99 @@ describe('SessionControls iOS native UIPasteControl overlay', () => {
     view.unmount();
   });
 
+  it('arbitrates single native UIPasteControl between Shell terminal-paste-btn and composer-paste-btn without contention', async () => {
+    const ws = makeWs();
+    const view = render(
+      <SessionControls
+        ws={ws as any}
+        serverId="srv-shell-ios"
+        activeSession={{ ...makeSession('deck_sh_ios'), agentType: 'shell' }}
+        quickData={makeQuickData() as any}
+      />,
+    );
+
+    const terminalBtn = screen.getByTestId('terminal-paste-btn') as HTMLButtonElement;
+    const composerBtn = screen.getByTestId('composer-paste-btn') as HTMLButtonElement;
+    const composerInput = screen.getByRole('textbox') as HTMLDivElement;
+    terminalBtn.getBoundingClientRect = () => new DOMRect(60, 720, 28, 28);
+    composerBtn.getBoundingClientRect = () => new DOMRect(290, 770, 28, 28);
+    Object.defineProperty(document, 'elementFromPoint', {
+      configurable: true,
+      value: (x: number) => (x < 150 ? terminalBtn : composerBtn),
+    });
+
+    // Initially unfocused composer: terminal-paste-btn owns UIPasteControl cleanly (only 1 sync call, no ping-pong)
+    await waitFor(() => expect(terminalBtn.getAttribute('data-native-paste-overlay')).toBe('active'));
+    expect(composerBtn.getAttribute('data-native-paste-overlay')).toBeNull();
+    expect(pluginMocks.syncOverlay).toHaveBeenCalledTimes(1);
+    const termSync = pluginMocks.syncOverlay.mock.calls.at(-1)?.[0] as Record<string, unknown>;
+    expect(String(termSync.ownerId)).toMatch(/^terminal-paste-/);
+
+    // nativePaste delivers text directly to ws.sendInput
+    await act(async () => {
+      pluginMocks.listener?.({
+        ownerId: String(termSync.ownerId),
+        scopeEpoch: termSync.scopeEpoch,
+        pasteSeq: termSync.pasteSeq,
+        kind: 'text',
+        text: 'uname -a\n',
+      });
+    });
+    expect(ws.sendInput).toHaveBeenCalledWith('deck_sh_ios', 'uname -a\n');
+    expect(composerInput.textContent).toBe('');
+
+    // Non-text files delivered to terminal-paste-btn are rejected cleanly without upload/PTY write
+    await waitFor(() => expect(pluginMocks.syncOverlay).toHaveBeenCalledTimes(2));
+    const termSync2 = pluginMocks.syncOverlay.mock.calls.at(-1)?.[0] as Record<string, unknown>;
+    const pngBase64 = Buffer.from('png').toString('base64');
+    ws.sendInput.mockClear();
+    await act(async () => {
+      pluginMocks.listener?.({
+        ownerId: String(termSync2.ownerId),
+        scopeEpoch: termSync2.scopeEpoch,
+        pasteSeq: termSync2.pasteSeq,
+        kind: 'files',
+        files: [{ name: 'shot.png', mimeType: 'image/png', base64: pngBase64 }],
+      });
+    });
+    expect(ws.sendInput).not.toHaveBeenCalled();
+    expect(uploadMocks.uploadFileWithDirectFallback).not.toHaveBeenCalled();
+    expect(screen.getByText('session.paste_text_only')).toBeTruthy();
+
+    // Focusing composer transfers native UIPasteControl ownership to composer-paste-btn
+    await act(async () => {
+      fireEvent(composerInput, new FocusEvent('focusin', { bubbles: true }));
+      await new Promise((r) => setTimeout(r, 20));
+    });
+    await waitFor(() => expect(composerBtn.getAttribute('data-native-paste-overlay')).toBe('active'));
+    expect(terminalBtn.getAttribute('data-native-paste-overlay')).toBeNull();
+
+    // Blurring composer returns native UIPasteControl ownership to terminal-paste-btn
+    await act(async () => {
+      fireEvent(composerInput, new FocusEvent('focusout', { bubbles: true }));
+      await new Promise((r) => setTimeout(r, 20));
+    });
+    await waitFor(() => expect(terminalBtn.getAttribute('data-native-paste-overlay')).toBe('active'));
+    expect(composerBtn.getAttribute('data-native-paste-overlay')).toBeNull();
+
+    // Switching to read-only viewer disables terminal-paste-btn and hides overlay
+    view.rerender(
+      <SessionControls
+        ws={ws as any}
+        serverId="srv-shell-ios"
+        activeSession={{
+          ...makeSession('deck_sh_ios'),
+          agentType: 'shell',
+          sharedState: { status: 'active', effectiveRole: 'viewer', targetKind: 'session', outgoing: false } as any,
+        }}
+        quickData={makeQuickData() as any}
+      />,
+    );
+    await waitFor(() => expect(terminalBtn.getAttribute('data-native-paste-overlay')).toBeNull());
+    expect(terminalBtn.disabled).toBe(true);
+    view.unmount();
+  });
+
   it('re-syncs native overlay coordinates to bottom trailing bar when entering and exiting mobile multiline at 95% CSS zoom', async () => {
     document.documentElement.style.zoom = '0.95';
     document.documentElement.style.setProperty('--imcodes-ui-zoom', '0.95');

@@ -63,18 +63,15 @@ import { moveCaretToEnd, registerComposerFocusHandler, type FocusComposerOptions
 import { triggerHaptic } from '../util/haptics.js';
 import { formatByteSize } from '../util/byte-size.js';
 import { INLINE_PASTE_TEXT_CHAR_LIMIT } from '../composer-inline-limit.js';
-import { readClipboardContent, type ClipboardContentResult } from '../util/clipboard.js';
+import { encodeRemoteDesktopKeyToTerminalInput } from '../remote-desktop-keyboard.js';
+import { MobileComputerKeyboard } from './MobileComputerKeyboard.js';
 import {
-  canSyncIosPasteOverlay,
-  hideIosPasteOverlay,
-  isElementTopmostForPasteOverlay,
+  useIosNativePasteOverlay,
+  type IosPasteOutcome,
+} from '../hooks/useIosNativePasteOverlay.js';
+import {
   isIosNativePasteControlSupported,
   isNativeIosRuntime,
-  registerIosPasteConsumer,
-  resolveOpaqueButtonColors,
-  syncIosPasteOverlay,
-  type NativePasteSyncIntent,
-  type ParsedNativePasteEvent,
 } from '../util/ios-paste-control.js';
 import { readChatClipboardText } from '../util/dom-to-text.js';
 import { isMacPlatform } from '../keyboard-shortcuts.js';
@@ -3076,7 +3073,6 @@ const composerUploadRetryFiles = new Map<string, File>();
 const composerUploadClientIds = new Map<string, string>();
 const recoveredPendingUploadIds = new Set<string>();
 let composerUploadIdCounter = 0;
-let composerPasteInstanceSeq = 0;
 let composerUploadConnectEpoch = 0;
 let composerUploadOnlineEpoch = 0;
 
@@ -3903,7 +3899,12 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   const composerFocusListenersRef = useRef<Set<(focused: boolean) => void>>(new Set());
   const embeddedVoiceButtonRef = useRef<HTMLButtonElement | null>(null);
   const embeddedPasteButtonRef = useRef<HTMLButtonElement | null>(null);
+  const terminalPasteButtonRef = useRef<HTMLButtonElement | null>(null);
   const desktopVoiceButtonRef = useRef<HTMLButtonElement | null>(null);
+  const wsRef = useRef(ws);
+  wsRef.current = ws;
+  const onAfterActionRef = useRef(onAfterAction);
+  onAfterActionRef.current = onAfterAction;
   const pendingDesktopVoiceFocusRef = useRef(false);
   const subscribeComposerFocus = useCallback((listener: (focused: boolean) => void) => {
     composerFocusListenersRef.current.add(listener);
@@ -5082,43 +5083,12 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   const composerPasteOwnerKey = `${String(getFileRelayUser() ?? '')}\0${serverId ?? ''}\0${activeSession?.name ?? ''}\0${composerDraftScope ?? ''}\0${activeSessionIncognito ? '1' : '0'}`;
   const composerPasteOwnerKeyRef = useRef<string>(composerPasteOwnerKey);
   const composerPasteEpochRef = useRef<number>(0);
-  const mobilePasteSeqRef = useRef<number>(0);
-  const nativePasteSeqRef = useRef<number>(0);
-  const syncedPasteSnapshotRef = useRef<{
-    owner: {
-      epoch: number;
-      ownerKey: string;
-      userId: string | null;
-      serverId: string | null;
-      sessionName: string | null;
-      draftScope: string | null;
-      incognito: boolean;
-    };
-    scopeEpoch: number;
-    pasteSeq: number;
-  } | null>(null);
   if (composerPasteOwnerKeyRef.current !== composerPasteOwnerKey) {
     composerPasteOwnerKeyRef.current = composerPasteOwnerKey;
     composerPasteEpochRef.current += 1;
-    mobilePasteSeqRef.current += 1;
-    nativePasteSeqRef.current += 1;
-    syncedPasteSnapshotRef.current = null;
-  }
-  const pasteOverlayOwnerIdRef = useRef<string>('');
-  if (!pasteOverlayOwnerIdRef.current) {
-    pasteOverlayOwnerIdRef.current = `composer-paste-${++composerPasteInstanceSeq}`;
   }
   const [nativePasteOverlaySupported, setNativePasteOverlaySupported] = useState(false);
-  const [nativePasteListenerReady, setNativePasteListenerReady] = useState(false);
-  const [nativePasteOverlayActive, setNativePasteOverlayActive] = useState(false);
-  const nativePasteOverlayActiveRef = useRef(false);
-  const lastClaimedPasteOwnerKeyRef = useRef<string | null>(null);
-  const schedulePasteOverlaySyncRef = useRef<(() => void) | null>(null);
-  const setNativePasteOverlayActiveSafe = useCallback((active: boolean) => {
-    if (nativePasteOverlayActiveRef.current === active) return;
-    nativePasteOverlayActiveRef.current = active;
-    setNativePasteOverlayActive(active);
-  }, []);
+  const [shellKeyboardOpen, setShellKeyboardOpen] = useState(false);
   useEffect(() => {
     histIdxRef.current = -1;
     draftRef.current = '';
@@ -5763,6 +5733,11 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   }, [effectiveModelSwitchDisabled, modelOpen]);
   const isClaudeCode = activeSession?.agentType === 'claude-code' || activeSession?.agentType === 'claude-code-sdk';
   const isShellLike = activeSession?.agentType === 'shell' || activeSession?.agentType === 'script';
+  useEffect(() => {
+    if (!isShellLike || hideShortcuts || compact) {
+      setShellKeyboardOpen(false);
+    }
+  }, [compact, hideShortcuts, isShellLike]);
   const isTransport = effectiveRuntimeType === 'transport';
   const currentTransportConfig = localTransportConfig ?? activeSession?.transportConfig ?? null;
   const hasInvalidSupervisionConfig = hasInvalidSessionSupervisionSnapshot(currentTransportConfig);
@@ -13468,7 +13443,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     );
   };
 
-  const applyClipboardPasteResult = (result: ClipboardContentResult | { ok: false; reason: 'file_too_large' }) => {
+  const applyClipboardPasteResult = (result: IosPasteOutcome) => {
     if (!result.ok) {
       showClipboardErrorWarning(result.reason);
       return;
@@ -13483,73 +13458,31 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     insertPastedTextRef.current(result.text, { requireFocusedForExecCommand: true });
   };
 
-  const handleMobilePasteClick = async () => {
-    if (inputDisabledRef.current || !mountedRef.current) return;
-    const capturedOwner = captureComposerPasteOwner();
-    const pasteSeq = ++mobilePasteSeqRef.current;
-    nativePasteSeqRef.current += 1;
-    syncedPasteSnapshotRef.current = null;
-    invalidateInlineVoiceIfPendingEdit();
-    closeQuickSuggestions();
-    const result = await readClipboardContent();
-    if (mobilePasteSeqRef.current !== pasteSeq) return;
-    if (!isCurrentComposerPasteOwner(capturedOwner)) return;
-    applyClipboardPasteResult(result);
-    schedulePasteOverlaySyncRef.current?.();
-  };
-
-  const handleNativePasteEventRef = useRef<(event: ParsedNativePasteEvent) => void>(() => {});
-  handleNativePasteEventRef.current = (event: ParsedNativePasteEvent) => {
-    if (event.ownerId !== pasteOverlayOwnerIdRef.current) return;
-    if (inputDisabledRef.current || !mountedRef.current) return;
-    const snap = syncedPasteSnapshotRef.current;
-    if (!snap) return;
-    if (event.scopeEpoch !== snap.scopeEpoch || event.pasteSeq !== snap.pasteSeq) return;
-    if (snap.scopeEpoch !== composerPasteEpochRef.current) return;
-    if (nativePasteSeqRef.current !== snap.pasteSeq) return;
-    if (!isCurrentComposerPasteOwner(snap.owner)) return;
-
-    mobilePasteSeqRef.current += 1;
-    nativePasteSeqRef.current += 1;
-    syncedPasteSnapshotRef.current = null;
-    invalidateInlineVoiceIfPendingEdit();
-    closeQuickSuggestions();
-    if (event.kind === 'files') {
-      applyClipboardPasteResult({ ok: true, kind: 'files', files: event.files });
-    } else if (event.kind === 'text') {
-      applyClipboardPasteResult({ ok: true, kind: 'text', text: event.text });
-    } else {
-      const reason = event.error === 'file_too_large'
-        ? 'file_too_large'
-        : event.error === 'read_failed'
-          ? 'unavailable'
-          : 'empty';
-      applyClipboardPasteResult({ ok: false, reason });
-    }
-    schedulePasteOverlaySyncRef.current?.();
-  };
-
-  const handleShortcut = (data: string) => {
-    if (!ws || !activeSession || inputDisabled) return;
-    ws.sendInput(activeSession.name, data);
-    onAfterAction?.();
-  };
-
-  const handleTerminalPasteClick = async () => {
-    if (!ws || !activeSession || !connected || inputDisabled) return;
-    const capturedOwner = captureComposerPasteOwner();
-    const targetSessionName = activeSession.name;
-    const result = await readClipboardContent();
-    if (!isCurrentComposerPasteOwner(capturedOwner)) return;
+  const applyTerminalClipboardPasteResult = (result: IosPasteOutcome) => {
     if (!result.ok) {
       showClipboardErrorWarning(result.reason);
       return;
     }
-    if (result.kind !== 'text' || !result.text) {
-      showClipboardErrorWarning('empty');
+    if (result.kind === 'files') {
+      showSendWarningRef.current(tRef.current('session.paste_text_only'));
       return;
     }
-    ws.sendInput(targetSessionName, result.text);
+    if (!result.text) return;
+    const latestWs = wsRef.current;
+    const latestSessionName = composerPasteSessionNameRef.current;
+    if (!latestWs || !latestSessionName || inputDisabledRef.current) return;
+    latestWs.sendInput(latestSessionName, result.text);
+    onAfterActionRef.current?.();
+  };
+
+  const applyClipboardPasteResultRef = useRef(applyClipboardPasteResult);
+  applyClipboardPasteResultRef.current = applyClipboardPasteResult;
+  const applyTerminalClipboardPasteResultRef = useRef(applyTerminalClipboardPasteResult);
+  applyTerminalClipboardPasteResultRef.current = applyTerminalClipboardPasteResult;
+
+  const handleShortcut = (data: string) => {
+    if (!ws || !activeSession || inputDisabled) return;
+    ws.sendInput(activeSession.name, data);
     onAfterAction?.();
   };
 
@@ -13810,8 +13743,10 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   const sendBlockedByUpload = uploadRows.some(blocksComposerUploadSend) || activePendingUploadChoice !== null;
   const sendDisabled = inputDisabled || sendBlockedByUpload || (!hasText && attachments.length === 0 && !pendingDelegateTarget) || !connected;
 
+  const showTerminalPasteButton = !hideShortcuts && !compact && isShellLike;
+
   useEffect(() => {
-    if (!isNativeIosRuntime() || !showEmbeddedPasteButton) {
+    if (!isNativeIosRuntime() || (!showEmbeddedPasteButton && !showTerminalPasteButton)) {
       setNativePasteOverlaySupported(false);
       return;
     }
@@ -13822,221 +13757,65 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     return () => {
       cancelled = true;
     };
-  }, [showEmbeddedPasteButton]);
+  }, [showEmbeddedPasteButton, showTerminalPasteButton]);
 
-  useEffect(() => {
-    if (!nativePasteOverlaySupported || !showEmbeddedPasteButton) {
-      setNativePasteListenerReady(false);
-      setNativePasteOverlayActiveSafe(false);
-      return;
-    }
-    const ownerId = pasteOverlayOwnerIdRef.current;
-    const { readyPromise, unregister } = registerIosPasteConsumer(ownerId, {
-      onPaste: (event) => handleNativePasteEventRef.current(event),
-      onOwnerChange: (confirmedOwnerId, meta) => {
-        setNativePasteOverlayActiveSafe(confirmedOwnerId === ownerId);
-        if (confirmedOwnerId === null && meta?.releasedOwnerId && meta.releasedOwnerId !== ownerId) {
-          schedulePasteOverlaySyncRef.current?.();
-        }
-      },
-    });
-    let cancelled = false;
-    void readyPromise.then((ready) => {
-      if (!cancelled) setNativePasteListenerReady(ready);
-    });
-    return () => {
-      cancelled = true;
-      setNativePasteListenerReady(false);
-      setNativePasteOverlayActiveSafe(false);
-      unregister();
-    };
-  }, [nativePasteOverlaySupported, setNativePasteOverlayActiveSafe, showEmbeddedPasteButton]);
-
-  const pasteOverlayBlocked = !nativePasteOverlaySupported
-    || !nativePasteListenerReady
-    || !showEmbeddedPasteButton
-    || inputDisabled
-    || overlayOpen
+  const pasteOverlayBaseBlocked = overlayOpen
     || activePendingUploadChoice !== null
     || fileDragActive;
 
-  useEffect(() => {
-    const ownerId = pasteOverlayOwnerIdRef.current;
-    if (pasteOverlayBlocked) {
-      schedulePasteOverlaySyncRef.current = null;
-      nativePasteSeqRef.current += 1;
-      syncedPasteSnapshotRef.current = null;
-      setNativePasteOverlayActiveSafe(false);
-      void hideIosPasteOverlay(ownerId);
-      return;
-    }
+  // Arbitrate the single native iOS UIPasteControl overlay between the Shell
+  // terminal Paste button and the composer Paste button so they never fight
+  // over `confirmedOwnerId`: when the composer is explicitly focused while
+  // visible on mobile, composer owns it; otherwise Shell's terminal Paste owns it.
+  const composerPasteOverlayBlocked = inputDisabled
+    || pasteOverlayBaseBlocked
+    || (showTerminalPasteButton && !composerFocused);
+  const terminalPasteOverlayBlocked = disabled
+    || inputDisabled
+    || pasteOverlayBaseBlocked
+    || (showEmbeddedPasteButton && composerFocused);
 
-    let rafId: number | null = null;
-    let pendingIntent: NativePasteSyncIntent | null = null;
-    const hideNow = () => {
-      if (rafId !== null) {
-        cancelAnimationFrame(rafId);
-        rafId = null;
-      }
-      pendingIntent = null;
-      nativePasteSeqRef.current += 1;
-      syncedPasteSnapshotRef.current = null;
-      setNativePasteOverlayActiveSafe(false);
-      void hideIosPasteOverlay(ownerId);
-    };
+  const {
+    overlayActive: nativePasteOverlayActive,
+    handleWebPasteClick: handleMobilePasteClick,
+  } = useIosNativePasteOverlay({
+    ownerIdPrefix: 'composer-paste',
+    enabled: showEmbeddedPasteButton,
+    supported: nativePasteOverlaySupported,
+    blocked: composerPasteOverlayBlocked,
+    disabled: inputDisabled,
+    buttonRef: embeddedPasteButtonRef,
+    focusTargetRef: divRef,
+    ownerKey: composerPasteOwnerKey,
+    captureOwnerSnapshot: captureComposerPasteOwner,
+    isCurrentOwnerSnapshot: isCurrentComposerPasteOwner,
+    onBeforePaste: () => {
+      invalidateInlineVoiceIfPendingEdit();
+      closeQuickSuggestions();
+    },
+    onPasteResult: (result) => applyClipboardPasteResultRef.current(result),
+    layoutDepsKey: `${embeddedAttachmentColumnCount}:${hasSendContent}:${mobileComposerExpanded}:${mobileComposerMultiline}:${showEmbeddedVoiceButton}:${shellKeyboardOpen}`,
+  });
 
-    const runSync = () => {
-      const intent: NativePasteSyncIntent = pendingIntent ?? 'refresh';
-      rafId = null;
-      pendingIntent = null;
-      const btn = embeddedPasteButtonRef.current;
-      if (!btn || !mountedRef.current || inputDisabledRef.current) {
-        hideNow();
-        return;
-      }
-      const check = isElementTopmostForPasteOverlay(btn);
-      if (!check.visible || !check.rect) {
-        hideNow();
-        return;
-      }
-      if (!canSyncIosPasteOverlay(ownerId, intent)) {
-        return;
-      }
-      const colors = resolveOpaqueButtonColors(btn);
-      const scopeEpoch = composerPasteEpochRef.current;
-      const pasteSeq = nativePasteSeqRef.current;
-      syncedPasteSnapshotRef.current = {
-        owner: captureComposerPasteOwner(),
-        scopeEpoch,
-        pasteSeq,
-      };
-      void syncIosPasteOverlay({
-        ownerId,
-        scopeEpoch,
-        pasteSeq,
-        visible: true,
-        x: check.rect.left,
-        y: check.rect.top,
-        width: check.rect.width,
-        height: check.rect.height,
-        cornerRadius: colors.cornerRadius,
-        backgroundColor: colors.backgroundColor,
-        foregroundColor: colors.foregroundColor,
-        disabled: inputDisabledRef.current,
-        intent,
-      });
-    };
-
-    const scheduleSync = (intent: NativePasteSyncIntent = 'refresh') => {
-      if (intent === 'claim' || pendingIntent === null) {
-        pendingIntent = intent;
-      }
-      if (rafId !== null) return;
-      rafId = requestAnimationFrame(runSync);
-    };
-    const scheduleRefreshSync = () => scheduleSync('refresh');
-    const scheduleClaimSync = () => scheduleSync('claim');
-    schedulePasteOverlaySyncRef.current = scheduleRefreshSync;
-
-    const onVisibilityChange = () => {
-      if (document.visibilityState === 'hidden') hideNow();
-      else scheduleRefreshSync();
-    };
-
-    if (lastClaimedPasteOwnerKeyRef.current !== composerPasteOwnerKey) {
-      lastClaimedPasteOwnerKeyRef.current = composerPasteOwnerKey;
-      scheduleClaimSync();
-    } else {
-      scheduleRefreshSync();
-    }
-
-    const resizeObs = typeof ResizeObserver === 'function'
-      ? new ResizeObserver(() => scheduleRefreshSync())
-      : null;
-    if (resizeObs) {
-      if (embeddedPasteButtonRef.current) resizeObs.observe(embeddedPasteButtonRef.current);
-      if (divRef.current) resizeObs.observe(divRef.current);
-    }
-
-    const mutationObs = typeof MutationObserver === 'function' && document.body
-      ? new MutationObserver((records) => {
-          const inputEl = divRef.current;
-          for (const rec of records) {
-            const target = rec.target;
-            if (inputEl && inputEl.contains(target)) continue;
-            if (target instanceof Element && target.closest('[data-testid="composer-paste-btn"]')) continue;
-            scheduleRefreshSync();
-            return;
-          }
-        })
-      : null;
-    mutationObs?.observe(document.body, {
-      childList: true,
-      subtree: true,
-      attributes: true,
-      attributeFilter: ['class', 'style', 'hidden', 'aria-hidden', 'aria-modal'],
-    });
-
-    const inputEl = divRef.current;
-    inputEl?.addEventListener('focusin', scheduleClaimSync);
-    window.addEventListener('resize', scheduleRefreshSync);
-    window.addEventListener('scroll', scheduleRefreshSync, true);
-    window.addEventListener('focus', scheduleRefreshSync);
-    window.addEventListener('blur', hideNow);
-    window.addEventListener('imcodes:mac-bottom-inset', scheduleRefreshSync);
-    window.addEventListener('imcodes:native-host', scheduleRefreshSync);
-    window.addEventListener(UI_SCALE_EVENT, scheduleRefreshSync);
-    document.addEventListener('visibilitychange', onVisibilityChange);
-    document.addEventListener('transitionend', scheduleRefreshSync, true);
-    document.addEventListener('animationend', scheduleRefreshSync, true);
-    window.visualViewport?.addEventListener('resize', scheduleRefreshSync);
-    window.visualViewport?.addEventListener('scroll', scheduleRefreshSync);
-
-    return () => {
-      if (rafId !== null) {
-        cancelAnimationFrame(rafId);
-        rafId = null;
-      }
-      pendingIntent = null;
-      schedulePasteOverlaySyncRef.current = null;
-      resizeObs?.disconnect();
-      mutationObs?.disconnect();
-      inputEl?.removeEventListener('focusin', scheduleClaimSync);
-      window.removeEventListener('resize', scheduleRefreshSync);
-      window.removeEventListener('scroll', scheduleRefreshSync, true);
-      window.removeEventListener('focus', scheduleRefreshSync);
-      window.removeEventListener('blur', hideNow);
-      window.removeEventListener('imcodes:mac-bottom-inset', scheduleRefreshSync);
-      window.removeEventListener('imcodes:native-host', scheduleRefreshSync);
-      window.removeEventListener(UI_SCALE_EVENT, scheduleRefreshSync);
-      document.removeEventListener('visibilitychange', onVisibilityChange);
-      document.removeEventListener('transitionend', scheduleRefreshSync, true);
-      document.removeEventListener('animationend', scheduleRefreshSync, true);
-      window.visualViewport?.removeEventListener('resize', scheduleRefreshSync);
-      window.visualViewport?.removeEventListener('scroll', scheduleRefreshSync);
-      nativePasteSeqRef.current += 1;
-      syncedPasteSnapshotRef.current = null;
-      setNativePasteOverlayActiveSafe(false);
-      void hideIosPasteOverlay(ownerId);
-    };
-  }, [
-    composerPasteOwnerKey,
-    pasteOverlayBlocked,
-    setNativePasteOverlayActiveSafe,
-  ]);
-
-  useEffect(() => {
-    if (!pasteOverlayBlocked) {
-      schedulePasteOverlaySyncRef.current?.();
-    }
-  }, [
-    embeddedAttachmentColumnCount,
-    hasSendContent,
-    mobileComposerExpanded,
-    mobileComposerMultiline,
-    pasteOverlayBlocked,
-    showEmbeddedVoiceButton,
-  ]);
+  const {
+    overlayActive: terminalNativePasteOverlayActive,
+    handleWebPasteClick: handleTerminalPasteClick,
+  } = useIosNativePasteOverlay({
+    ownerIdPrefix: 'terminal-paste',
+    enabled: showTerminalPasteButton,
+    supported: nativePasteOverlaySupported,
+    blocked: terminalPasteOverlayBlocked,
+    disabled: disabled || inputDisabled,
+    buttonRef: terminalPasteButtonRef,
+    ownerKey: composerPasteOwnerKey,
+    captureOwnerSnapshot: captureComposerPasteOwner,
+    isCurrentOwnerSnapshot: isCurrentComposerPasteOwner,
+    onBeforePaste: () => {
+      closeQuickSuggestions();
+    },
+    onPasteResult: (result) => applyTerminalClipboardPasteResultRef.current(result),
+    layoutDepsKey: `${activeSession?.state ?? ''}:${stopRequested}:${shellKeyboardOpen}`,
+  });
   const clearPendingUploadChoice = useCallback(() => {
     pendingUploadChoiceRef.current = null;
     setPendingUploadChoice(null);
@@ -15035,12 +14814,61 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
         return (<div class="shortcuts-row">
         {(!compact || isTransport) && <div class={`shortcuts${isTransport ? ' shortcuts-transport' : ''}`}>
           {/* Quick input trigger — shown here (before Esc) when shell terminal hides input row */}
-          {isShellLike && (
-            <button
-              class="shortcut-btn shell-quick-trigger"
-              title={t('quick_input.title')}
-              onClick={() => setQuickOpen((o) => !o)}
-            >⚡</button>
+          {showTerminalPasteButton && (
+            <>
+              <button
+                class="shortcut-btn shell-quick-trigger"
+                title={t('quick_input.title')}
+                onClick={() => setQuickOpen((o) => !o)}
+              >⚡</button>
+              <button
+                type="button"
+                class={`shortcut-btn shortcut-btn-icon shortcut-btn-keyboard${shellKeyboardOpen ? ' is-active' : ''}`}
+                data-testid="shell-virtual-keyboard-btn"
+                aria-label={t('remote_desktop.mobile_keyboard')}
+                aria-expanded={shellKeyboardOpen}
+                aria-pressed={shellKeyboardOpen}
+                title={t('remote_desktop.mobile_keyboard')}
+                disabled={disabled || inputDisabled}
+                onPointerDown={(e) => {
+                  if (e.button !== undefined && e.button !== 0) return;
+                  e.preventDefault();
+                }}
+                onClick={() => {
+                  if (disabled || inputDisabled) return;
+                  setShellKeyboardOpen((open) => !open);
+                }}
+              ><span aria-hidden="true">⌨</span></button>
+              <button
+                ref={terminalPasteButtonRef}
+                type="button"
+                class="shortcut-btn shortcut-btn-icon shortcut-btn-paste"
+                data-testid="terminal-paste-btn"
+                data-native-paste-overlay={terminalNativePasteOverlayActive ? 'active' : undefined}
+                aria-label={t('session.paste')}
+                title={t('session.paste')}
+                disabled={disabled || inputDisabled}
+                onPointerDown={(e) => {
+                  if (e.button !== undefined && e.button !== 0) return;
+                  e.preventDefault();
+                }}
+                onClick={handleTerminalPasteClick}
+              >
+                <svg
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="1.9"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                  aria-hidden="true"
+                  style={terminalNativePasteOverlayActive ? { opacity: 0 } : undefined}
+                >
+                  <rect x="8" y="2" width="8" height="4" rx="1" ry="1" />
+                  <path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2" />
+                </svg>
+              </button>
+            </>
           )}
           {/* Transport sessions: Stop + Target Machine; full terminal sessions: shortcuts + Stop + Target Machine */}
           {isTransport ? (
@@ -15080,22 +14908,6 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
                   </button>
                 );
               })}
-              {isShellLike && (
-                <button
-                  type="button"
-                  class="shortcut-btn shortcut-btn-paste"
-                  data-testid="terminal-paste-btn"
-                  title={t('session.paste')}
-                  aria-label={t('session.paste')}
-                  disabled={disabled}
-                  onPointerDown={(e) => {
-                    if (e.button === undefined || e.button === 0) e.preventDefault();
-                  }}
-                  onClick={() => { void handleTerminalPasteClick(); }}
-                >
-                  {t('session.paste')}
-                </button>
-              )}
               {stopControl}
               {targetMachineControl}
             </>
@@ -17986,6 +17798,25 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
             {t('common.cancel')}
           </button>
         </div>
+      )}
+      {showTerminalPasteButton && shellKeyboardOpen && (
+        <MobileComputerKeyboard
+          key={activeSession?.name ?? 'shell'}
+          className="shell-mobile-keyboard"
+          inputEnabled={!disabled && !inputDisabled}
+          targetPlatform={null}
+          onClose={() => setShellKeyboardOpen(false)}
+          voiceAvailable={false}
+          onImeText={(text) => {
+            if (!ws || !activeSession || disabled || inputDisabled) return;
+            ws.sendInput(activeSession.name, text);
+          }}
+          onKeyPress={(spec, heldModifiers, capitals) => {
+            if (!ws || !activeSession || disabled || inputDisabled) return;
+            const seq = encodeRemoteDesktopKeyToTerminalInput(spec, heldModifiers, capitals);
+            if (seq) ws.sendInput(activeSession.name, seq);
+          }}
+        />
       )}
     </div>
     {pendingComboSendConfirm && (

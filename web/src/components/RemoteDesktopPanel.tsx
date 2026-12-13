@@ -77,14 +77,7 @@ import {
   type RemoteDesktopManagedConnection,
 } from '../remote-desktop-connection-manager.js';
 import {
-  REMOTE_DESKTOP_COMPUTER_CASE_KEY,
-  REMOTE_DESKTOP_COMPUTER_KEYBOARD_DEFAULT_PAGE,
-  REMOTE_DESKTOP_COMPUTER_KEYBOARD_PAGES,
-  REMOTE_DESKTOP_COMBO_QUICK_KEYS,
-  REMOTE_DESKTOP_GLOBAL_MODIFIER_KEYS,
   remoteDesktopComputerKeyChord,
-  remoteDesktopComputerUpperKey,
-  remoteDesktopGlobalModifierLabel,
   detectRemoteDesktopClipboardShortcut,
   focusRemoteDesktopMobileInput,
   isAppleControllerPlatform,
@@ -93,18 +86,13 @@ import {
   mapRemoteDesktopKeyboardEvent,
   readControllerPlatform,
   remoteDesktopCommandBridge,
-  remoteDesktopComputerKeyLabel,
   REMOTE_DESKTOP_CLIPBOARD_SHORTCUT,
-  isRemoteDesktopMobileLineBreak,
   remoteDesktopKeyboardAccessoryInset,
-  remoteDesktopMobileDeletionKey,
-  remoteDesktopMobileEditingKey,
   remoteDesktopMobileShortcutKeys,
   sendRemoteDesktopChord,
   shouldForwardRemoteDesktopCopyKeystroke,
   splitRemoteDesktopMobileTextEnter,
   translateRemoteDesktopShortcut,
-  type RemoteDesktopChordKey,
   type RemoteDesktopComputerKeySpec,
 } from '../remote-desktop-keyboard.js';
 import { resolveRemoteDesktopSessionProfile } from '@shared/remote-desktop-platform.js';
@@ -124,19 +112,18 @@ import { FloatingPanel } from './FloatingPanel.js';
 import { DesktopWindowMaximizeButton } from './DesktopWindowMaximizeButton.js';
 import { RemoteDesktopMenuBarRestoreButton } from './RemoteDesktopMenuBarControls.js';
 import { FileBrowser } from './FileBrowser.js';
-import { DPAD_ARROW_SEQUENCES, MobileDpad } from './MobileDpad.js';
+import {
+  MobileComputerKeyboard,
+  modifierFlagsForKeys,
+  releaseHeldMobileModifiers,
+  type HeldMobileModifier,
+  type MobileKeyboardTab,
+} from './MobileComputerKeyboard.js';
 import {
   EMPTY_QUICK_DATA,
   QuickInputPanel,
   type UseQuickDataResult,
 } from './QuickInputPanel.js';
-
-const REMOTE_DESKTOP_DPAD_SPECS: Readonly<Record<string, RemoteDesktopComputerKeySpec>> = {
-  [DPAD_ARROW_SEQUENCES.up]: { code: 'ArrowUp', key: 'ArrowUp', modifier: false },
-  [DPAD_ARROW_SEQUENCES.down]: { code: 'ArrowDown', key: 'ArrowDown', modifier: false },
-  [DPAD_ARROW_SEQUENCES.left]: { code: 'ArrowLeft', key: 'ArrowLeft', modifier: false },
-  [DPAD_ARROW_SEQUENCES.right]: { code: 'ArrowRight', key: 'ArrowRight', modifier: false },
-};
 import { remoteDesktopDisplayName } from '../remote-desktop-display-name.js';
 import {
   INITIAL_REMOTE_DESKTOP_VIEWPORT,
@@ -179,12 +166,8 @@ const QUALITY_MODES: readonly RemoteDesktopQualityMode[] = [
 ];
 const QUALITY_PRIORITIES = Object.values(REMOTE_DESKTOP_QUALITY_PRIORITY);
 
-/** A phone-keyboard editing key and its own input event arrive together. */
-const MOBILE_EDITING_KEY_DEDUPE_MS = 150;
-
 type ViewScale = 'fit' | 'actual';
 type MobileInputMode = 'touch' | 'mouse';
-type MobileKeyboardTab = 'ime' | 'keys';
 type ClipboardStatus = 'idle' | 'copying' | 'copied' | 'pasting' | 'pasted' | 'synced' | 'empty' | 'failed';
 const CLIPBOARD_SYNC_STORAGE_KEY = 'imcodes.web.remote-desktop.clipboard_sync.v1';
 const CLIPBOARD_PASTE_ECHO_WINDOW_MS = 3_000;
@@ -416,11 +399,6 @@ export function recommendRemoteDesktopDpiPercent(width: number, height: number):
   return 100;
 }
 
-type MobileModifierMode = 'oneshot' | 'locked';
-interface HeldMobileModifier extends RemoteDesktopChordKey {
-  mode: MobileModifierMode;
-}
-
 /** How long a refused-command notice stays up before it fades on its own. */
 const CONTROL_NOTICE_MS = 6_000;
 /** How long the clipboard toast stays up before it fades on its own. */
@@ -447,18 +425,6 @@ const TOUCH_TWO_FINGER_CLASSIFY_PX = 8;
 // Matches the virtual-mouse wheel handle's own gain (below), so two-finger
 // scroll on the video and dragging that handle feel the same.
 const TOUCH_TWO_FINGER_SCROLL_GAIN = 8;
-// Same jitter-filter idea as the two-finger video gesture above, for
-// swiping between computer-keyboard pages: how far a drag has to move
-// before it commits to being a swipe, and what fraction of the page's own
-// width it then has to cross to flip pages instead of springing back.
-const COMPUTER_KEYBOARD_SWIPE_JITTER_PX = 8;
-const COMPUTER_KEYBOARD_SWIPE_COMMIT_RATIO = 0.2;
-// An upward drag on a key that carries a shift-layer glyph this far sends the
-// glyph; a tap under it stays the plain key. Clicks that follow the swipe are
-// ignored for this long (the browser still fires one when the finger lifts on
-// the same cap).
-const COMPUTER_KEY_SWIPE_UP_PX = 14;
-const COMPUTER_KEY_SWIPE_CLICK_GUARD_MS = 400;
 const REMOTE_DESKTOP_CONNECTION_STEPS = [
   'authorize',
   'worker',
@@ -677,42 +643,9 @@ export function RemoteDesktopPanel({
   const effectiveMenuBarHidden = menuBarHidden ?? localMenuBarHidden;
   const [mobileKeyboardTab, setMobileKeyboardTab] = useState<MobileKeyboardTab>('keys');
   const [remoteVoiceOpen, setRemoteVoiceOpen] = useState(false);
-  // Tri-state sticky modifiers shared by the global modifier bar and Page 0:
-  // 1st tap = oneshot (auto-released after the next non-modifier action),
-  // 2nd tap = locked (stays down across actions), 3rd tap = off.
   const [heldModifiers, setHeldModifiers] = useState<readonly HeldMobileModifier[]>([]);
   const heldModifiersRef = useRef<readonly HeldMobileModifier[]>(heldModifiers);
   heldModifiersRef.current = heldModifiers;
-  // Which computer-keyboard page (modifiers/F-keys/navigation, or the full
-  // alphanumeric layout) is showing. A latched combo modifier survives a
-  // swipe between pages on purpose -- holding Control on page one, then
-  // swiping to page two to tap a letter, is a real way to build a chord.
-  const [computerKeyboardPage, setComputerKeyboardPage] = useState(
-    REMOTE_DESKTOP_COMPUTER_KEYBOARD_DEFAULT_PAGE,
-  );
-  const [computerKeyboardCapitals, setComputerKeyboardCapitals] = useState(false);
-  // Live horizontal drag offset (px) while a page swipe is in progress;
-  // reset to 0 once the drag commits or cancels, at which point
-  // `computerKeyboardPage` alone drives the resting position.
-  const [computerKeyboardSwipeOffset, setComputerKeyboardSwipeOffset] = useState(0);
-  const computerKeyboardSwipeRef = useRef<{
-    pointerId: number;
-    startX: number;
-    startY: number;
-    dragging: boolean;
-    deltaX: number;
-  } | null>(null);
-  const computerKeyboardPagesViewportRef = useRef<HTMLDivElement | null>(null);
-  // Per-key upward-swipe tracking (number / punctuation keys), and the time
-  // of the last swipe so its trailing click is not also sent as a tap.
-  const computerKeyPressRef = useRef<{
-    pointerId: number;
-    startX: number;
-    startY: number;
-    /** The upward swipe already passed its threshold. */
-    armed: boolean;
-  } | null>(null);
-  const computerKeySwipedAtRef = useRef(0);
   // How far the OS on-screen keyboard currently eats into the layout
   // viewport from the bottom. The docked keyboard panel normally just sits
   // in its own grid row, but a phone's own keyboard resizes only the visual
@@ -819,9 +752,6 @@ export function RemoteDesktopPanel({
   useKeyboardLock(insideFullscreen && snapshot.inputEnabled);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const mobileTextInputRef = useRef<HTMLTextAreaElement | null>(null);
-  const mobileTextComposingRef = useRef(false);
-  const mobileEditingKeySentRef = useRef<{ code: string; at: number } | null>(null);
-  const mobileTextLastCompositionCommitRef = useRef<string | null>(null);
   // The node can filter and order a directory itself (so a folder with
   // thousands of files sorts by what is really newest, not by the first 512
   // names). Without it the listing is plain and the browser works with it.
@@ -3593,7 +3523,6 @@ export function RemoteDesktopPanel({
     }
     setMobileToolbarExpanded(false);
     setMobileKeyboardTab('keys');
-    setComputerKeyboardPage(REMOTE_DESKTOP_COMPUTER_KEYBOARD_DEFAULT_PAGE);
     setMobileTextOpen(true);
   };
 
@@ -3655,96 +3584,47 @@ export function RemoteDesktopPanel({
     setHeldModifiers(next);
   };
 
-  const comboModifierFlags = (keys: readonly RemoteDesktopChordKey[]) => ({
-    control: keys.some((k) => k.code === 'ControlLeft' || k.code === 'ControlRight'),
-    alt: keys.some((k) => k.code === 'AltLeft' || k.code === 'AltRight'),
-  });
-
-  const releaseModifiersList = (
-    toRelease: readonly HeldMobileModifier[],
-    initialRemaining: readonly HeldMobileModifier[],
-  ) => {
-    const client = clientRef.current;
-    if (!client) return;
-    let remaining = initialRemaining;
-    for (const held of [...toRelease].reverse()) {
-      remaining = remaining.filter((k) => k.code !== held.code);
-      client.key(held.code, held.key, false, false, comboModifierFlags(remaining));
-    }
-  };
-
-  /** Release every held modifier (both oneshot and locked), innermost first. */
   const releaseAllHeldModifiers = () => {
     const current = heldModifiersRef.current;
     if (current.length === 0) return;
-    releaseModifiersList(current, current);
+    releaseHeldMobileModifiers(current, current, (code, keyName, down, modifiers) => {
+      clientRef.current?.key(code, keyName, down, false, modifiers);
+    });
     commitHeldModifiers([]);
   };
 
-  /** Release only oneshot modifiers, innermost first, keeping locked ones held. */
   const releaseOneShotModifiers = () => {
     const current = heldModifiersRef.current;
     const oneshots = current.filter((k) => k.mode === 'oneshot');
     if (oneshots.length === 0) return;
-    releaseModifiersList(oneshots, current);
+    releaseHeldMobileModifiers(oneshots, current, (code, keyName, down, modifiers) => {
+      clientRef.current?.key(code, keyName, down, false, modifiers);
+    });
     commitHeldModifiers(current.filter((k) => k.mode === 'locked'));
-  };
-
-  useEffect(() => () => {
-    releaseAllHeldModifiers();
-  }, []);
-
-  const switchMobileKeyboardTab = (tab: MobileKeyboardTab) => {
-    if (mobileKeyboardTab === 'keys' && tab !== 'keys') releaseAllHeldModifiers();
-    setMobileKeyboardTab(tab);
-    if (tab === 'ime') requestAnimationFrame(() => focusRemoteDesktopMobileInput(mobileTextInputRef.current));
   };
 
   const closeMobileKeyboard = () => {
     releaseAllHeldModifiers();
+    setMobileKeyboardTab('keys');
     setMobileToolbarExpanded(false);
     setMobileTextOpen(false);
   };
 
-  /**
-   * A tap on the "computer keyboard" grid or global modifier bar.
-   * Modifier keys cycle directly through off -> oneshot -> locked -> off.
-   * Tapping a non-modifier (or D-pad arrow) fires with all held modifiers,
-   * auto-releases oneshot modifiers, and preserves locked modifiers.
-   */
-  const pressComputerKey = (spec: RemoteDesktopComputerKeySpec) => {
-    if (spec.code === REMOTE_DESKTOP_COMPUTER_CASE_KEY.code) {
-      setComputerKeyboardCapitals((capitals) => !capitals);
-      return;
-    }
+  /** Send one non-modifier key tap (or D-pad arrow / shifted glyph) using currently held modifiers. */
+  const sendComputerKeyboardKey = (
+    spec: RemoteDesktopComputerKeySpec,
+    currentHeld: readonly HeldMobileModifier[],
+    capitals: boolean,
+  ) => {
     const client = clientRef.current;
     if (!client || !snapshot.inputEnabled) return;
-    // A capital letter or a special character is Shift plus the key, exactly
-    // as a real keyboard sends it.
-    const chord = remoteDesktopComputerKeyChord(spec, computerKeyboardCapitals);
-    if (spec.modifier) {
-      const current = heldModifiersRef.current;
-      const existing = current.find((k) => k.code === spec.code);
-      if (!existing) {
-        const next: HeldMobileModifier[] = [...current, { code: spec.code, key: spec.key, mode: 'oneshot' }];
-        client.key(spec.code, spec.key, true, false, comboModifierFlags(next));
-        commitHeldModifiers(next);
-      } else if (existing.mode === 'oneshot') {
-        commitHeldModifiers(current.map((k) => (k.code === spec.code ? { ...k, mode: 'locked' } : k)));
-      } else {
-        const remaining = current.filter((k) => k.code !== spec.code);
-        client.key(spec.code, spec.key, false, false, comboModifierFlags(remaining));
-        commitHeldModifiers(remaining);
-      }
-      return;
-    }
-    const current = heldModifiersRef.current;
-    if (current.length > 0) {
-      const flags = comboModifierFlags(current);
+    const chord = remoteDesktopComputerKeyChord(spec, capitals);
+    if (currentHeld.length > 0) {
+      const flags = modifierFlagsForKeys(currentHeld);
       if (chord.length === 2) {
         const [shift, target] = chord;
         const shifted = { ...flags, shift: true };
-        const shiftHeld = current.some((k) => k.code === 'ShiftLeft' || k.code === 'ShiftRight');
+        const shiftHeld = currentHeld.some((k) => k.code === 'ShiftLeft' || k.code === 'ShiftRight');
         if (shiftHeld) {
           client.key(target!.code, target!.key, true, false, shifted);
           client.key(target!.code, target!.key, false, false, shifted);
@@ -3758,7 +3638,6 @@ export function RemoteDesktopPanel({
         client.key(spec.code, spec.key, true, false, flags);
         client.key(spec.code, spec.key, false, false, flags);
       }
-      releaseOneShotModifiers();
       return;
     }
     sendRemoteDesktopChord(
@@ -3766,128 +3645,6 @@ export function RemoteDesktopPanel({
       (code, keyName, down, repeat, modifiers) => client.key(code, keyName, down, repeat, modifiers),
       () => client.releaseAll(),
     );
-  };
-
-  const onComputerKeyPointerDown = (event: PointerEvent) => {
-    event.preventDefault();
-    computerKeyPressRef.current = {
-      pointerId: event.pointerId,
-      startX: event.clientX,
-      startY: event.clientY,
-      armed: false,
-    };
-  };
-
-  /**
-   * Live feedback for the upward swipe: the cap follows the finger a little
-   * while the swipe is under way, and lights up with its shift-layer glyph
-   * and an arrow once it is far enough to send that glyph -- otherwise
-   * nothing on screen says whether the gesture took.
-   */
-  const showComputerKeySwipe = (key: HTMLElement, state: 'none' | 'tracking' | 'armed') => {
-    key.classList.toggle('is-swiping', state === 'tracking');
-    key.classList.toggle('is-swipe-armed', state === 'armed');
-  };
-
-  const onComputerKeyPointerMove = (event: PointerEvent, spec: RemoteDesktopComputerKeySpec) => {
-    const press = computerKeyPressRef.current;
-    const key = event.currentTarget as HTMLElement;
-    if (!press || press.pointerId !== event.pointerId || !remoteDesktopComputerUpperKey(spec)) return;
-    const up = press.startY - event.clientY;
-    const dx = Math.abs(event.clientX - press.startX);
-    press.armed = up >= COMPUTER_KEY_SWIPE_UP_PX && up > dx;
-    showComputerKeySwipe(key, press.armed ? 'armed' : up > 2 && up > dx ? 'tracking' : 'none');
-  };
-
-  const onComputerKeyPointerUp = (event: PointerEvent, spec: RemoteDesktopComputerKeySpec) => {
-    const press = computerKeyPressRef.current;
-    computerKeyPressRef.current = null;
-    showComputerKeySwipe(event.currentTarget as HTMLElement, 'none');
-    const upper = remoteDesktopComputerUpperKey(spec);
-    if (!press || press.pointerId !== event.pointerId || !upper) return;
-    const dx = event.clientX - press.startX;
-    const up = press.startY - event.clientY;
-    // `armed` carries a swipe the moves already proved, for the engines that
-    // report the lift back at the cap it started on.
-    if (!press.armed && (up < COMPUTER_KEY_SWIPE_UP_PX || up <= Math.abs(dx))) return;
-    computerKeySwipedAtRef.current = Date.now();
-    pressComputerKey(upper);
-  };
-
-  /**
-   * A swipe the browser took away mid-gesture (it decided the drag was a
-   * scroll) still sends what it had already committed to: the cancel is the
-   * only end-of-gesture event in that case, and without this the glyph was
-   * simply lost and the plain key went out instead.
-   */
-  const onComputerKeyPointerCancel = (event: PointerEvent, spec: RemoteDesktopComputerKeySpec) => {
-    const press = computerKeyPressRef.current;
-    computerKeyPressRef.current = null;
-    showComputerKeySwipe(event.currentTarget as HTMLElement, 'none');
-    const upper = remoteDesktopComputerUpperKey(spec);
-    if (!press || press.pointerId !== event.pointerId || !press.armed || !upper) return;
-    computerKeySwipedAtRef.current = Date.now();
-    pressComputerKey(upper);
-  };
-
-  const onComputerKeyClick = (spec: RemoteDesktopComputerKeySpec) => {
-    if (Date.now() - computerKeySwipedAtRef.current < COMPUTER_KEY_SWIPE_CLICK_GUARD_MS) {
-      computerKeySwipedAtRef.current = 0;
-      return;
-    }
-    pressComputerKey(spec);
-  };
-
-  // Horizontal swipe between computer-keyboard pages. Deliberately its own
-  // gesture handling rather than reusing the video stage's touch code above:
-  // this operates on the key-grid buttons, not the remote pointer, and a
-  // committed page change only needs to beat a fraction of the viewport
-  // width, not track a pinch/scroll ambiguity.
-  const onComputerKeyboardPagesPointerDown = (event: PointerEvent) => {
-    if (computerKeyboardSwipeRef.current) return;
-    computerKeyboardSwipeRef.current = {
-      pointerId: event.pointerId,
-      startX: event.clientX,
-      startY: event.clientY,
-      dragging: false,
-      deltaX: 0,
-    };
-  };
-
-  const onComputerKeyboardPagesPointerMove = (event: PointerEvent) => {
-    const drag = computerKeyboardSwipeRef.current;
-    if (!drag || drag.pointerId !== event.pointerId) return;
-    const dx = event.clientX - drag.startX;
-    const dy = event.clientY - drag.startY;
-    if (!drag.dragging) {
-      if (Math.abs(dx) < COMPUTER_KEYBOARD_SWIPE_JITTER_PX && Math.abs(dy) < COMPUTER_KEYBOARD_SWIPE_JITTER_PX) return;
-      if (Math.abs(dy) >= Math.abs(dx)) {
-        // Vertical intent (scrolling the docked panel itself) -- not a page swipe.
-        computerKeyboardSwipeRef.current = null;
-        return;
-      }
-      drag.dragging = true;
-      (event.currentTarget as HTMLElement).setPointerCapture?.(event.pointerId);
-    }
-    event.preventDefault();
-    drag.deltaX = dx;
-    setComputerKeyboardSwipeOffset(dx);
-  };
-
-  const onComputerKeyboardPagesPointerUp = (event: PointerEvent) => {
-    const drag = computerKeyboardSwipeRef.current;
-    if (!drag || drag.pointerId !== event.pointerId) return;
-    computerKeyboardSwipeRef.current = null;
-    if (drag.dragging) {
-      const pageWidth = computerKeyboardPagesViewportRef.current?.clientWidth || 1;
-      const commitDistance = pageWidth * COMPUTER_KEYBOARD_SWIPE_COMMIT_RATIO;
-      if (drag.deltaX <= -commitDistance && computerKeyboardPage < REMOTE_DESKTOP_COMPUTER_KEYBOARD_PAGES.length - 1) {
-        setComputerKeyboardPage((page) => page + 1);
-      } else if (drag.deltaX >= commitDistance && computerKeyboardPage > 0) {
-        setComputerKeyboardPage((page) => page - 1);
-      }
-    }
-    setComputerKeyboardSwipeOffset(0);
   };
 
   const submitMobileText = (value: string) => {
@@ -5000,278 +4757,34 @@ export function RemoteDesktopPanel({
             While the OS keyboard is up the whole panel ends at its top edge
             (see the panel's own height above), so this row still sits
             directly on the keyboard and the stage is re-fitted above it. */}
-        {mobileTextOpen && (<>
-          <div
-            class="remote-desktop-mobile-keyboard"
-            role="group"
-            aria-label={t('remote_desktop.mobile_keyboard')}
-          >
-            <div class="remote-desktop-mobile-keyboard-head">
-              <div class="remote-desktop-mobile-keyboard-tabs" role="tablist" aria-label={t('remote_desktop.mobile_keyboard')}>
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={mobileKeyboardTab === 'ime'}
-                  class={mobileKeyboardTab === 'ime' ? 'is-active' : ''}
-                  onClick={() => switchMobileKeyboardTab('ime')}
-                >{t('remote_desktop.mobile_keyboard_tab_ime')}</button>
-                {voiceAvailable && snapshot.inputEnabled && (
-                  <button
-                    type="button"
-                    class="remote-desktop-voice-trigger"
-                    aria-label={t('voice.voice_input')}
-                    title={t('voice.voice_input')}
-                    onClick={(event) => {
-                      event.preventDefault();
-                      event.stopPropagation();
-                      releaseCapturedInput();
-                      VoiceInput.primeVoiceGesture?.({ deferAudioPause: false, projectKey: null });
-                      setRemoteVoiceOpen(true);
-                    }}
-                    onKeyDown={(event) => event.stopPropagation()}
-                    onKeyUp={(event) => event.stopPropagation()}
-                  >
-                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                      <rect x="9" y="2" width="6" height="12" rx="3" />
-                      <path d="M5 10a7 7 0 0 0 14 0" />
-                      <line x1="12" y1="17" x2="12" y2="21" />
-                      <line x1="8" y1="21" x2="16" y2="21" />
-                    </svg>
-                  </button>
-                )}
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={mobileKeyboardTab === 'keys'}
-                  class={mobileKeyboardTab === 'keys' ? 'is-active' : ''}
-                  onClick={() => switchMobileKeyboardTab('keys')}
-                >{t('remote_desktop.mobile_keyboard_tab_keys')}</button>
-              </div>
-              <button
-                type="button"
-                aria-label={t('remote_desktop.close_mobile_keyboard')}
-                onClick={closeMobileKeyboard}
-              >×</button>
-            </div>
-
-            {mobileKeyboardTab === 'ime' && (
-              <>
-                {/* Not a compose box the operator reads back -- what they type
-                    lands directly on the remote screen, which is the only
-                    place it needs to be visible. This element exists purely
-                    to hold focus and capture keystrokes/IME composition so
-                    the OS keyboard has something to type into; it is never
-                    shown. */}
-                <textarea
-                  ref={mobileTextInputRef}
-                  class="remote-desktop-mobile-hidden-input"
-                  rows={1}
-                  inputMode="text"
-                  enterkeyhint="enter"
-                  autocapitalize="none"
-                  autocomplete="off"
-                  spellcheck={false}
-                  aria-label={t('remote_desktop.mobile_text_input')}
-                  onCompositionStart={(event) => {
-                    event.stopPropagation();
-                    mobileTextComposingRef.current = true;
-                    mobileTextLastCompositionCommitRef.current = null;
-                  }}
-                  onCompositionEnd={(event) => {
-                    event.stopPropagation();
-                    mobileTextComposingRef.current = false;
-                    const value = (event.currentTarget as HTMLTextAreaElement).value;
-                    if (value && mobileTextLastCompositionCommitRef.current !== value) {
-                      mobileTextLastCompositionCommitRef.current = value;
-                      submitMobileTextAndEnter(value);
-                    }
-                  }}
-                  onBeforeInput={(event) => {
-                    event.stopPropagation();
-                    const input = event.currentTarget as HTMLTextAreaElement;
-                    if (mobileTextComposingRef.current || event.isComposing || input.value) return;
-                    const editingKey = isRemoteDesktopMobileLineBreak(event.inputType)
-                      ? { code: 'Enter', key: 'Enter' }
-                      : remoteDesktopMobileDeletionKey(event.inputType);
-                    if (!editingKey) return;
-                    event.preventDefault();
-                    // Already sent from its keydown, which not every engine
-                    // cancels the input for.
-                    const sent = mobileEditingKeySentRef.current;
-                    mobileEditingKeySentRef.current = null;
-                    if (sent && sent.code === editingKey.code
-                      && Date.now() - sent.at < MOBILE_EDITING_KEY_DEDUPE_MS) return;
-                    sendMobileShortcut([editingKey]);
-                  }}
-                  onInput={(event) => {
-                    event.stopPropagation();
-                    if (mobileTextComposingRef.current || event.isComposing) return;
-                    const input = event.currentTarget as HTMLTextAreaElement;
-                    const lastCompositionCommit = mobileTextLastCompositionCommitRef.current;
-                    if (lastCompositionCommit !== null
-                      && (input.value === '' || input.value === lastCompositionCommit)) {
-                      input.value = '';
-                      return;
-                    }
-                    mobileTextLastCompositionCommitRef.current = null;
-                    submitMobileTextAndEnter(input.value);
-                  }}
-                  onKeyDown={(event) => {
-                    event.stopPropagation();
-                    if (mobileTextComposingRef.current || event.isComposing) return;
-                    // Text still pending goes out through the input path first,
-                    // a trailing Return included.
-                    if ((event.currentTarget as HTMLTextAreaElement).value) return;
-                    const editingKey = remoteDesktopMobileEditingKey(event.key, event.keyCode);
-                    if (!editingKey) return;
-                    event.preventDefault();
-                    mobileEditingKeySentRef.current = { code: editingKey.code, at: Date.now() };
-                    sendMobileShortcut([editingKey]);
-                  }}
-                  onKeyUp={(event) => event.stopPropagation()}
-                />
-              </>
-            )}
-
-            {mobileKeyboardTab === 'keys' && (
-              <div class="remote-desktop-computer-keyboard">
-                <div class="remote-desktop-combo-bar">
-                  <div class="remote-desktop-combo-quick-keys" role="group" aria-label={t('remote_desktop.combo_quick_keys', 'Quick keys')}>
-                    {REMOTE_DESKTOP_COMBO_QUICK_KEYS.map((spec) => (
-                      <button
-                        key={spec.code}
-                        type="button"
-                        aria-label={t('remote_desktop.computer_key', { key: spec.label })}
-                        disabled={!snapshot.inputEnabled}
-                        onPointerDown={(event) => event.preventDefault()}
-                        onClick={() => pressComputerKey(spec)}
-                      >
-                        {spec.label}
-                      </button>
-                    ))}
-                  </div>
-                  <MobileDpad
-                    className="remote-desktop-combo-dpad"
-                    disabled={!snapshot.inputEnabled}
-                    title={t('chat.dpad.title')}
-                    ariaLabel={t('chat.dpad.title')}
-                    onDirection={(sequence) => {
-                      const spec = REMOTE_DESKTOP_DPAD_SPECS[sequence];
-                      if (spec) pressComputerKey(spec);
-                    }}
-                  />
-                  <div class="remote-desktop-combo-modifiers" role="group" aria-label={t('remote_desktop.combo_mode')}>
-                    {REMOTE_DESKTOP_GLOBAL_MODIFIER_KEYS.map((spec) => {
-                      const label = remoteDesktopGlobalModifierLabel(spec, targetPlatform);
-                      const heldMod = heldModifiers.find((k) => k.code === spec.code);
-                      const modState = heldMod?.mode;
-                      return (
-                        <button
-                          key={spec.code}
-                          type="button"
-                          class={modState === 'locked' ? 'is-held is-locked' : modState === 'oneshot' ? 'is-held' : ''}
-                          data-modifier-state={modState}
-                          aria-label={t('remote_desktop.computer_key', { key: label })}
-                          aria-pressed={Boolean(heldMod)}
-                          disabled={!snapshot.inputEnabled}
-                          onPointerDown={(event) => event.preventDefault()}
-                          onClick={() => pressComputerKey(spec)}
-                        >
-                          {label}
-                        </button>
-                      );
-                    })}
-                  </div>
-                </div>
-                <div
-                  class="remote-desktop-computer-keyboard-pages"
-                  ref={computerKeyboardPagesViewportRef}
-                  onPointerDown={onComputerKeyboardPagesPointerDown}
-                  onPointerMove={onComputerKeyboardPagesPointerMove}
-                  onPointerUp={onComputerKeyboardPagesPointerUp}
-                  onPointerCancel={onComputerKeyboardPagesPointerUp}
-                >
-                  <div
-                    class="remote-desktop-computer-keyboard-track"
-                    style={{
-                      width: `${REMOTE_DESKTOP_COMPUTER_KEYBOARD_PAGES.length * 100}%`,
-                      transform: `translateX(calc(${-computerKeyboardPage * (100 / REMOTE_DESKTOP_COMPUTER_KEYBOARD_PAGES.length)}% + ${computerKeyboardSwipeOffset}px))`,
-                      transition: computerKeyboardSwipeOffset === 0 ? 'transform 0.2s ease' : 'none',
-                    }}
-                  >
-                    {REMOTE_DESKTOP_COMPUTER_KEYBOARD_PAGES.map((page, pageIndex) => (
-                      <div
-                        class="remote-desktop-computer-keyboard-page"
-                        style={{ width: `${100 / REMOTE_DESKTOP_COMPUTER_KEYBOARD_PAGES.length}%` }}
-                        key={pageIndex}
-                      >
-                        {page.map((row, rowIndex) => (
-                          <div
-                            class="remote-desktop-computer-keyboard-row"
-                            // Space takes a phone keyboard's wider cap; every
-                            // other key in the row shares the rest evenly.
-                            style={{
-                              gridTemplateColumns: row
-                                .map((spec) => (spec.code === 'Space' ? 'minmax(0, 3fr)' : 'minmax(0, 1fr)'))
-                                .join(' '),
-                            }}
-                            key={rowIndex}
-                          >
-                            {row.map((spec) => {
-                              const label = remoteDesktopComputerKeyLabel(spec, targetPlatform, computerKeyboardCapitals);
-                              const caseKey = spec.code === REMOTE_DESKTOP_COMPUTER_CASE_KEY.code;
-                              const heldMod = spec.modifier
-                                ? heldModifiers.find((k) => k.code === spec.code)
-                                : undefined;
-                              const modState = heldMod?.mode;
-                              const held = caseKey ? computerKeyboardCapitals : Boolean(heldMod);
-                              return (
-                                <button
-                                  key={`${spec.code}${spec.shifted ? '+shift' : ''}`}
-                                  type="button"
-                                  class={`${held ? 'is-held' : ''}${modState === 'locked' ? ' is-locked' : ''}${spec.upper ? ' has-upper' : ''}`.trim()}
-                                  data-modifier-state={modState}
-                                  aria-label={caseKey
-                                    ? t('remote_desktop.computer_key_case')
-                                    : t('remote_desktop.computer_key', { key: label })}
-                                  aria-pressed={spec.modifier || caseKey ? held : undefined}
-                                  disabled={!snapshot.inputEnabled}
-                                  onPointerDown={onComputerKeyPointerDown}
-                                  onPointerMove={(event) => onComputerKeyPointerMove(event, spec)}
-                                  onPointerUp={(event) => onComputerKeyPointerUp(event, spec)}
-                                  onPointerCancel={(event) => onComputerKeyPointerCancel(event, spec)}
-                                  onClick={() => onComputerKeyClick(spec)}
-                                >
-                                  {spec.upper && <span class="remote-desktop-computer-key-upper" aria-hidden="true">{spec.upper}</span>}
-                                  {label}
-                                </button>
-                              );
-                            })}
-                          </div>
-                        ))}
-                      </div>
-                    ))}
-                  </div>
-                </div>
-                {REMOTE_DESKTOP_COMPUTER_KEYBOARD_PAGES.length > 1 && (
-                  <div class="remote-desktop-computer-keyboard-dots" role="tablist" aria-label={t('remote_desktop.computer_keyboard_pages')}>
-                    {REMOTE_DESKTOP_COMPUTER_KEYBOARD_PAGES.map((_, pageIndex) => (
-                      <button
-                        key={pageIndex}
-                        type="button"
-                        role="tab"
-                        aria-selected={computerKeyboardPage === pageIndex}
-                        class={computerKeyboardPage === pageIndex ? 'is-active' : ''}
-                        aria-label={t('remote_desktop.computer_keyboard_page', { page: pageIndex + 1 })}
-                        onClick={() => setComputerKeyboardPage(pageIndex)}
-                      />
-                    ))}
-                  </div>
-                )}
-              </div>
-            )}
-          </div>
-        </>)}
+        {mobileTextOpen && (
+          <MobileComputerKeyboard
+            inputEnabled={snapshot.inputEnabled}
+            targetPlatform={targetPlatform}
+            onClose={closeMobileKeyboard}
+            tab={mobileKeyboardTab}
+            onTabChange={setMobileKeyboardTab}
+            imeInputRef={mobileTextInputRef}
+            voiceAvailable={voiceAvailable}
+            onVoiceTrigger={() => {
+              releaseCapturedInput();
+              VoiceInput.primeVoiceGesture?.({ deferAudioPause: false, projectKey: null });
+              setRemoteVoiceOpen(true);
+            }}
+            onImeText={(text) => {
+              clientRef.current?.text(text);
+            }}
+            onImeEditingKey={(editingKey) => {
+              sendMobileShortcut([editingKey]);
+            }}
+            onKeyPress={sendComputerKeyboardKey}
+            onModifierKey={(code, keyName, down, modifiers) => {
+              clientRef.current?.key(code, keyName, down, false, modifiers);
+            }}
+            heldModifiers={heldModifiers}
+            onHeldModifiersChange={commitHeldModifiers}
+          />
+        )}
 
         {filePanelOpen && fileDrawerMinimized && (() => {
           // Minimized to the corner of the window it belongs to, still showing

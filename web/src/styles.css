@@ -1072,6 +1072,10 @@ html.pro-unlocked .controls-auto-dictate-toast.is-enabled .queue-append-success-
 .shortcut-btn:disabled { opacity: 0.4; cursor: default; }
 .shortcut-btn-wide { padding-left: 14px; padding-right: 14px; }
 .shortcut-btn-icon { width: 28px; min-width: 28px; padding: 4px 0; display: inline-flex; align-items: center; justify-content: center; }
+.shortcut-btn-paste { -webkit-touch-callout: none; }
+.shortcut-btn-paste svg { width: 14px; height: 14px; display: block; pointer-events: none; }
+.shortcut-btn-keyboard { font-size: 13px; line-height: 1; }
+.shortcut-btn-keyboard.is-active { border-color: rgba(56, 189, 248, 0.72); background: rgba(14, 116, 144, 0.28); color: #e0f2fe; }
 .shortcut-btn-stop {
   position: relative;
   width: 44px;
@@ -12181,7 +12185,7 @@ html.imcodes-window-dragging iframe { pointer-events: none !important; }
 .subsession-close-btn:hover { color: #ef4444; }
 .subsession-close-confirm-label { font-size: 11px; color: #f87171; padding: 0 2px; }
 .subsession-session-surface { flex: 1; min-height: 0; display: flex; flex-direction: column; overflow: hidden; position: relative; }
-.subsession-content { flex: 1; display: flex; flex-direction: column; overflow: hidden; }
+.subsession-content { flex: 1; min-height: 0; display: flex; flex-direction: column; overflow: hidden; }
 
 /* Usage footer — between chat/terminal and input controls */
 .session-usage-footer { flex-shrink: 0; padding: 5px 10px 4px; background: linear-gradient(180deg, rgba(17,27,45,0.88), rgba(8,13,22,0.96)); border-top: 1px solid rgba(34,211,238,0.16); box-shadow: inset 0 1px 0 rgba(255,255,255,0.035); }
@@ -20033,6 +20037,8 @@ button.quick-agent-delegation-preset.active {
   position: relative;
   grid-row: 4;
   width: 100%;
+  box-sizing: border-box;
+  flex-shrink: 0;
   max-height: calc(var(--imcodes-ui-vh, 100vh) * 0.45);
   overflow-y: auto;
   padding: 8px;
@@ -20420,6 +20426,10 @@ button.quick-agent-delegation-preset.active {
 
 .remote-desktop-computer-keyboard-row button:disabled {
   opacity: 0.45;
+}
+
+.controls-wrapper .remote-desktop-mobile-keyboard {
+  grid-row: auto;
 }
 
 .remote-desktop-stage.is-controlling {

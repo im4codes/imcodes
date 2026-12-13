@@ -16425,4 +16425,204 @@ afterEach(() => {
       }
     });
   });
+
+  describe('Shell / Script MobileComputerKeyboard and one-tap terminal paste', () => {
+    it('renders shell-virtual-keyboard-btn and terminal-paste-btn only for shell/script sessions and gates read-only/disconnected state', () => {
+      const ws = makeWs();
+      const nonShell = render(
+        <SessionControls
+          ws={ws as any}
+          serverId="srv-sh"
+          activeSession={makeSession({ name: 'deck_sh_brain', agentType: 'claude-code' })}
+          quickData={makeQuickData() as any}
+        />,
+      );
+      expect(screen.queryByTestId('shell-virtual-keyboard-btn')).toBeNull();
+      expect(screen.queryByTestId('terminal-paste-btn')).toBeNull();
+      nonShell.unmount();
+
+      for (const agentType of ['shell', 'script'] as const) {
+        const view = render(
+          <SessionControls
+            ws={ws as any}
+            serverId="srv-sh"
+            activeSession={makeSession({ name: `deck_sh_${agentType}`, agentType })}
+            quickData={makeQuickData() as any}
+          />,
+        );
+        const kbBtn = screen.getByTestId('shell-virtual-keyboard-btn') as HTMLButtonElement;
+        const pasteBtn = screen.getByTestId('terminal-paste-btn') as HTMLButtonElement;
+        expect(kbBtn.disabled).toBe(false);
+        expect(pasteBtn.disabled).toBe(false);
+
+        // Read-only viewer share disables both buttons
+        view.rerender(
+          <SessionControls
+            ws={ws as any}
+            serverId="srv-sh"
+            activeSession={makeSession({
+              name: `deck_sh_${agentType}`,
+              agentType,
+              sharedState: { status: 'active', effectiveRole: 'viewer', targetKind: 'session', outgoing: false } as any,
+            })}
+            quickData={makeQuickData() as any}
+          />,
+        );
+        expect((screen.getByTestId('shell-virtual-keyboard-btn') as HTMLButtonElement).disabled).toBe(true);
+        expect((screen.getByTestId('terminal-paste-btn') as HTMLButtonElement).disabled).toBe(true);
+        view.unmount();
+      }
+    });
+
+    it('opens MobileComputerKeyboard for shell sessions and routes Keys chords, swipe-up symbols, F-keys, and IME text to ws.sendInput', () => {
+      const ws = makeWs();
+      const view = render(
+        <SessionControls
+          ws={ws as any}
+          serverId="srv-sh"
+          activeSession={makeSession({ name: 'deck_sh_term', agentType: 'shell' })}
+          quickData={makeQuickData() as any}
+        />,
+      );
+
+      const kbToggle = screen.getByTestId('shell-virtual-keyboard-btn') as HTMLButtonElement;
+      expect(kbToggle.getAttribute('aria-expanded')).toBe('false');
+      expect(view.container.querySelector('.shell-mobile-keyboard')).toBeNull();
+
+      act(() => { kbToggle.click(); });
+      expect(kbToggle.getAttribute('aria-expanded')).toBe('true');
+      const kbRoot = view.container.querySelector('.shell-mobile-keyboard.remote-desktop-mobile-keyboard') as HTMLElement;
+      expect(kbRoot).not.toBeNull();
+
+      const keyButton = (label: string) => Array.from(
+        kbRoot.querySelectorAll<HTMLButtonElement>('button'),
+      ).find((button) => button.textContent === label || button.lastChild?.textContent === label)!;
+
+      // Latch CTRL oneshot and tap 'c' -> Ctrl+C (\x03), then tap 'd' -> plain 'd'
+      act(() => { keyButton('CTRL').click(); });
+      expect(keyButton('CTRL').getAttribute('data-modifier-state')).toBe('oneshot');
+      act(() => { keyButton('c').click(); });
+      expect(ws.sendInput).toHaveBeenCalledWith('deck_sh_term', '\x03');
+      expect(keyButton('CTRL').getAttribute('aria-pressed')).toBe('false');
+
+      ws.sendInput.mockClear();
+      act(() => { keyButton('d').click(); });
+      expect(ws.sendInput).toHaveBeenCalledWith('deck_sh_term', 'd');
+
+      // Page 0 F1 and ESC
+      ws.sendInput.mockClear();
+      act(() => { keyButton('F1').click(); });
+      act(() => { keyButton('ESC').click(); });
+      expect(ws.sendInput).toHaveBeenNthCalledWith(1, 'deck_sh_term', '\x1bOP');
+      expect(ws.sendInput).toHaveBeenNthCalledWith(2, 'deck_sh_term', '\x1b');
+
+      // Swipe up on '2' sends '@'
+      const pageTwo = kbRoot.querySelectorAll('.remote-desktop-computer-keyboard-page')[1] as HTMLElement;
+      const twoBtn = [...pageTwo.querySelectorAll<HTMLButtonElement>('button')]
+        .find((b) => b.lastChild?.textContent === '2')!;
+      ws.sendInput.mockClear();
+      act(() => {
+        fireEvent.pointerDown(twoBtn, { pointerId: 31, clientX: 100, clientY: 300 });
+        fireEvent.pointerMove(twoBtn, { pointerId: 31, clientX: 100, clientY: 270 });
+        fireEvent.pointerUp(twoBtn, { pointerId: 31, clientX: 100, clientY: 270 });
+        twoBtn.click();
+      });
+      expect(ws.sendInput).toHaveBeenCalledWith('deck_sh_term', '@');
+
+      // Switch to IME tab and send text + Enter + Backspace
+      const imeTab = within(kbRoot).getByRole('tab', { name: 'mobile_keyboard_tab_ime' });
+      act(() => { imeTab.click(); });
+      const hiddenInput = kbRoot.querySelector('.remote-desktop-mobile-hidden-input') as HTMLTextAreaElement;
+      expect(hiddenInput).not.toBeNull();
+
+      ws.sendInput.mockClear();
+      act(() => {
+        hiddenInput.value = 'ls -la\n';
+        fireEvent.input(hiddenInput);
+      });
+      expect(ws.sendInput).toHaveBeenNthCalledWith(1, 'deck_sh_term', 'ls -la');
+      expect(ws.sendInput).toHaveBeenNthCalledWith(2, 'deck_sh_term', '\r');
+
+      ws.sendInput.mockClear();
+      act(() => {
+        fireEvent.keyDown(hiddenInput, { key: 'Backspace', keyCode: 8 });
+      });
+      expect(ws.sendInput).toHaveBeenCalledWith('deck_sh_term', '\x7f');
+
+      // Close button dismisses keyboard
+      const closeBtn = within(kbRoot).getByRole('button', { name: 'close_mobile_keyboard' });
+      act(() => { closeBtn.click(); });
+      expect(view.container.querySelector('.shell-mobile-keyboard')).toBeNull();
+      expect(kbToggle.getAttribute('aria-expanded')).toBe('false');
+      view.unmount();
+    });
+
+    it('routes web clipboard fallback via terminal-paste-btn to ws.sendInput and rejects empty/file clipboard cleanly', async () => {
+      const ws = makeWs();
+      const onAfterAction = vi.fn();
+      let clipMode: 'text' | 'empty' | 'file' = 'text';
+      const prevClipboard = Object.getOwnPropertyDescriptor(navigator, 'clipboard');
+      Object.defineProperty(navigator, 'clipboard', {
+        configurable: true,
+        value: {
+          read: vi.fn(async () => {
+            if (clipMode === 'empty') return [];
+            if (clipMode === 'file') {
+              return [{
+                types: ['image/png'],
+                getType: async () => new Blob(['png'], { type: 'image/png' }),
+              }];
+            }
+            return [{
+              types: ['text/plain'],
+              getType: async () => ({
+                type: 'text/plain',
+                size: 12,
+                text: async () => 'echo pasted\n',
+              }),
+            }];
+          }),
+          readText: vi.fn(async () => (clipMode === 'text' ? 'echo pasted\n' : '')),
+        },
+      });
+      try {
+        const view = render(
+          <SessionControls
+            ws={ws as any}
+            serverId="srv-sh-paste"
+            activeSession={makeSession({ name: 'deck_sh_paste', agentType: 'shell' })}
+            quickData={makeQuickData() as any}
+            onAfterAction={onAfterAction}
+          />,
+        );
+        const pasteBtn = screen.getByTestId('terminal-paste-btn') as HTMLButtonElement;
+
+        await act(async () => {
+          pasteBtn.click();
+        });
+        await waitFor(() => expect(ws.sendInput).toHaveBeenCalledWith('deck_sh_paste', 'echo pasted\n'));
+        expect(onAfterAction).toHaveBeenCalledTimes(1);
+
+        // Non-text file clipboard shows warning and does not write to PTY
+        clipMode = 'file';
+        ws.sendInput.mockClear();
+        await act(async () => {
+          pasteBtn.click();
+        });
+        await waitFor(() => expect(screen.getByText('paste_text_only')).toBeTruthy());
+        expect(ws.sendInput).not.toHaveBeenCalled();
+
+        // Empty clipboard shows empty warning
+        clipMode = 'empty';
+        await act(async () => {
+          pasteBtn.click();
+        });
+        await waitFor(() => expect(screen.getByText('paste_empty')).toBeTruthy());
+        view.unmount();
+      } finally {
+        if (prevClipboard) Object.defineProperty(navigator, 'clipboard', prevClipboard);
+        else delete (navigator as unknown as { clipboard?: unknown }).clipboard;
+      }
+    });
+  });
 });

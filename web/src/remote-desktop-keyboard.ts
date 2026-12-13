@@ -879,3 +879,153 @@ export function sendRemoteDesktopChord(
   if (!ok) releaseAll();
   return ok;
 }
+
+const TERMINAL_FUNCTION_KEY_SUFFIXES: Readonly<Record<string, string>> = {
+  F1: 'P',
+  F2: 'Q',
+  F3: 'R',
+  F4: 'S',
+};
+
+const TERMINAL_TILDE_FUNCTION_KEY_CODES: Readonly<Record<string, number>> = {
+  F5: 15,
+  F6: 17,
+  F7: 18,
+  F8: 19,
+  F9: 20,
+  F10: 21,
+  F11: 23,
+  F12: 24,
+};
+
+const TERMINAL_ARROW_SUFFIXES: Readonly<Record<string, string>> = {
+  ArrowUp: 'A',
+  ArrowDown: 'B',
+  ArrowRight: 'C',
+  ArrowLeft: 'D',
+};
+
+const TERMINAL_CURSOR_END_SUFFIXES: Readonly<Record<string, string>> = {
+  Home: 'H',
+  End: 'F',
+};
+
+const TERMINAL_TILDE_NAV_CODES: Readonly<Record<string, number>> = {
+  Insert: 2,
+  Delete: 3,
+  PageUp: 5,
+  PageDown: 6,
+};
+
+const TERMINAL_CTRL_SPECIAL_MAP: Readonly<Record<string, string>> = {
+  Space: '\x00',
+  Digit2: '\x00',
+  BracketLeft: '\x1b',
+  Backslash: '\x1c',
+  BracketRight: '\x1d',
+  Digit6: '\x1e',
+  Minus: '\x1f',
+  Slash: '\x7f',
+};
+
+/**
+ * Encodes a key press from `<MobileComputerKeyboard>` (with held modifiers and
+ * optional capitals state) into the raw VT/ANSI terminal input byte sequence
+ * expected by `ws.sendInput`. Returns `null` for non-emitting UI/host keys
+ * (standalone modifiers, `CaseToggle`, PrintScreen/ScrollLock/Pause).
+ */
+export function encodeRemoteDesktopKeyToTerminalInput(
+  spec: RemoteDesktopComputerKeySpec,
+  heldModifiers: readonly Pick<RemoteDesktopChordKey, 'code'>[] = [],
+  capitals = false,
+): string | null {
+  if (spec.modifier || spec.code === REMOTE_DESKTOP_COMPUTER_CASE_KEY.code) return null;
+
+  const ctrl = heldModifiers.some((k) => k.code === 'ControlLeft' || k.code === 'ControlRight');
+  const alt = heldModifiers.some((k) => k.code === 'AltLeft' || k.code === 'AltRight');
+  const shift = Boolean(spec.shifted)
+    || heldModifiers.some((k) => k.code === 'ShiftLeft' || k.code === 'ShiftRight');
+  const csiMod = 1 + (shift ? 1 : 0) + (alt ? 2 : 0) + (ctrl ? 4 : 0);
+
+  if (spec.code === 'Escape') return alt ? '\x1b\x1b' : '\x1b';
+  if (spec.code === 'Enter') return alt ? '\x1b\r' : '\r';
+  if (spec.code === 'Tab') {
+    if (shift && !ctrl && !alt) return '\x1b[Z';
+    return alt ? '\x1b\t' : '\t';
+  }
+  if (spec.code === 'Backspace') {
+    if (alt) return '\x1b\x7f';
+    return ctrl ? '\x08' : '\x7f';
+  }
+
+  const arrowSuffix = TERMINAL_ARROW_SUFFIXES[spec.code];
+  if (arrowSuffix) {
+    return csiMod > 1 ? `\x1b[1;${csiMod}${arrowSuffix}` : `\x1b[${arrowSuffix}`;
+  }
+
+  const homeEndSuffix = TERMINAL_CURSOR_END_SUFFIXES[spec.code];
+  if (homeEndSuffix) {
+    return csiMod > 1 ? `\x1b[1;${csiMod}${homeEndSuffix}` : `\x1b[${homeEndSuffix}`;
+  }
+
+  const navTildeCode = TERMINAL_TILDE_NAV_CODES[spec.code];
+  if (navTildeCode !== undefined) {
+    return csiMod > 1 ? `\x1b[${navTildeCode};${csiMod}~` : `\x1b[${navTildeCode}~`;
+  }
+
+  const fnSs3Suffix = TERMINAL_FUNCTION_KEY_SUFFIXES[spec.code];
+  if (fnSs3Suffix) {
+    return csiMod > 1 ? `\x1b[1;${csiMod}${fnSs3Suffix}` : `\x1bO${fnSs3Suffix}`;
+  }
+
+  const fnTildeCode = TERMINAL_TILDE_FUNCTION_KEY_CODES[spec.code];
+  if (fnTildeCode !== undefined) {
+    return csiMod > 1 ? `\x1b[${fnTildeCode};${csiMod}~` : `\x1b[${fnTildeCode}~`;
+  }
+
+  if (spec.code === 'PrintScreen' || spec.code === 'ScrollLock' || spec.code === 'Pause') {
+    return null;
+  }
+
+  if (ctrl) {
+    let ctrlChar: string | null = null;
+    if (isRemoteDesktopComputerLetterKey(spec) || /^[a-zA-Z]$/.test(spec.key)) {
+      const upperCode = spec.key.toUpperCase().charCodeAt(0);
+      ctrlChar = String.fromCharCode(upperCode - 64);
+    } else if (spec.code in TERMINAL_CTRL_SPECIAL_MAP) {
+      ctrlChar = TERMINAL_CTRL_SPECIAL_MAP[spec.code]!;
+    } else if (spec.key === '@' || spec.key === ' ') {
+      ctrlChar = '\x00';
+    } else if (spec.key === '[') {
+      ctrlChar = '\x1b';
+    } else if (spec.key === '\\') {
+      ctrlChar = '\x1c';
+    } else if (spec.key === ']') {
+      ctrlChar = '\x1d';
+    } else if (spec.key === '^') {
+      ctrlChar = '\x1e';
+    } else if (spec.key === '_') {
+      ctrlChar = '\x1f';
+    }
+    if (ctrlChar === null) return null;
+    return alt ? `\x1b${ctrlChar}` : ctrlChar;
+  }
+
+  let ch: string | null = null;
+  if (spec.code === 'Space') {
+    ch = ' ';
+  } else if (spec.shifted) {
+    ch = spec.key;
+  } else if (isRemoteDesktopComputerLetterKey(spec)) {
+    ch = capitals || shift ? spec.key.toUpperCase() : spec.key.toLowerCase();
+  } else if (shift && spec.code === 'Backquote') {
+    ch = '~';
+  } else if (shift && spec.upper) {
+    ch = spec.upper;
+  } else if (spec.key.length === 1) {
+    ch = spec.key;
+  }
+
+  if (ch === null) return null;
+  return alt ? `\x1b${ch}` : ch;
+}
