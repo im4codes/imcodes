@@ -89,6 +89,7 @@ import {
   _setLiveActivityRotationIntervalMsForTests,
   cancelLiveActivityRotationForUser,
   cancelPendingLiveActivityTimers,
+  clearPendingLiveActivityWait,
   dispatchLiveActivityForUser,
   dispatchLiveActivityForPushEvent,
   recordPendingLiveActivityWait,
@@ -6564,7 +6565,11 @@ describe('Live Activity remote push & registration', () => {
 
     const bridge = WsBridge.get(serverId);
     registerLiveActivityBridgeProvider({
-      getUserServerSnapshots: (uid) => (uid === 'user-overlap-close' ? [bridge.getLiveActivitySessionsSnapshot()] : []),
+      getUserServerSnapshots: (uid) => (
+        uid === 'user-overlap-close' && bridge.isAuthenticated
+          ? [bridge.getLiveActivitySessionsSnapshot()]
+          : []
+      ),
       hasActiveMobileSocketForUser: () => false,
     });
     resolveGlobalTaskAccessDetailsForUserMock.mockResolvedValue({
@@ -6733,6 +6738,64 @@ describe('Live Activity remote push & registration', () => {
         .filter(Boolean);
       expect(alertsSent).not.toContain('Stale old prompt?');
       expect(alertsSent).toContain('Fresh new prompt?');
+
+      // Case 3: Sub-session closes AND daemon disconnects while ask.question is paused on listGlobalTaskSnapshotForUser.
+      // Production bridgeProvider skips unauthenticated bridges (localBridgeServerIds.has(qServerId) === false);
+      // bridge-origin push MUST still fail closed without resurrecting unresolvedWaitByServerSession or emitting stale prompt.
+      daemonWs.emit('message', JSON.stringify({ type: 'subsession.closed', id: 'reopen_same_id' }));
+      daemonWs.emit('message', JSON.stringify({
+        type: 'subsession.sync',
+        id: 'disconnect_close_id',
+        sessionType: 'codex-sdk',
+        parentSession: 'deck_ovl_brain',
+        label: 'Disconnect Sub',
+        state: 'running',
+      }));
+      await new Promise((r) => setTimeout(r, 20));
+
+      let discSnapStartedResolve!: () => void;
+      const discSnapStarted = new Promise<void>((r) => { discSnapStartedResolve = r; });
+      let resolveDiscSnap!: (snap: typeof idleSnapshot) => void;
+      const discSnapPromise = new Promise<typeof idleSnapshot>((r) => { resolveDiscSnap = r; });
+      listGlobalTaskSnapshotForUserMock.mockImplementationOnce(async () => {
+        discSnapStartedResolve();
+        return discSnapPromise;
+      });
+
+      const relayedBeforeDisc = relayedPayloads.length;
+      daemonWs.emit('message', JSON.stringify({
+        type: TIMELINE_MESSAGES.EVENT,
+        event: {
+          eventId: 'evt-disc-close',
+          sessionId: 'deck_sub_disconnect_close_id',
+          ts: Date.now(),
+          seq: 4,
+          epoch: 1,
+          type: 'ask.question',
+          payload: { toolUseId: 'tool-disc-close', questions: [{ question: 'Disconnect after close prompt?' }] },
+        },
+      }));
+      await discSnapStarted;
+
+      // Close sub-session, then disconnect daemon socket while snapshot await is still pending.
+      daemonWs.emit('message', JSON.stringify({ type: 'subsession.closed', id: 'disconnect_close_id' }));
+      daemonWs.close();
+      expect((bridge as any).isAuthenticated).toBe(false);
+
+      resolveDiscSnap(idleSnapshot);
+      await new Promise((r) => setTimeout(r, 60));
+
+      expect(clearPendingLiveActivityWait(serverId, 'deck_sub_disconnect_close_id')).toBe(false);
+      const alertsAfterDisc = relayedPayloads
+        .slice(relayedBeforeDisc)
+        .map((p) => (p.aps as Record<string, any>)?.alert?.body)
+        .filter(Boolean);
+      expect(alertsAfterDisc).not.toContain('Disconnect after close prompt?');
+      const promptsAfterDisc = relayedPayloads
+        .slice(relayedBeforeDisc)
+        .map((p) => (p.aps as Record<string, any>)?.['content-state']?.urgentPrompt)
+        .filter(Boolean);
+      expect(promptsAfterDisc).not.toContain('Disconnect after close prompt?');
     } finally {
       vi.unstubAllGlobals();
     }

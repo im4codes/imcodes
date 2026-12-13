@@ -732,20 +732,20 @@ async function buildContentStateForUser(
     && pushEventSession
   ) {
     const qServerId = pushEvent.serverId?.trim() || '';
-    if (qServerId && localBridgeServerIds.has(qServerId)) {
-      const bridgeSnap = bridgeSnapshots.find((s) => s.serverId === qServerId);
-      const matchingPending = bridgeSnap?.pendingQuestions?.find(
-        (q) => q.sessionName === pushEventSession && (!q.serverId || q.serverId === qServerId),
-      );
-      if (
-        !matchingPending
-        || (
-          pushEvent.liveActivityWaitToken
-          && matchingPending.waitToken !== pushEvent.liveActivityWaitToken
-        )
-      ) {
-        pushEventStaleBridgeWait = true;
-      }
+    const bridgeSnap = qServerId && localBridgeServerIds.has(qServerId)
+      ? bridgeSnapshots.find((s) => s.serverId === qServerId)
+      : undefined;
+    const matchingPending = bridgeSnap?.pendingQuestions?.find(
+      (q) => q.sessionName === pushEventSession && (!q.serverId || q.serverId === qServerId),
+    );
+    if (
+      !matchingPending
+      || (
+        pushEvent.liveActivityWaitToken
+        && matchingPending.waitToken !== pushEvent.liveActivityWaitToken
+      )
+    ) {
+      pushEventStaleBridgeWait = true;
     }
   }
   const pushEventAllowedInContentState =
