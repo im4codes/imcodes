@@ -490,6 +490,43 @@ ${programArgs.map((arg) => `    <string>${arg}</string>`).join('\n')}
     expect(readFileSync('.dockerignore', 'utf8')).toContain('server/controlled-node-artifacts/installers');
   });
 
+  it('verifies isolated controlled-node and app/helper execution in ci.yml for Linux, macOS, and Windows installers', () => {
+    const parsed = parseYaml(readFileSync('.github/workflows/ci.yml', 'utf8')) as {
+      jobs: { 'controlled-node-executables': { steps: Array<{ name?: string; run?: string }> } };
+    };
+    const steps = parsed.jobs['controlled-node-executables'].steps;
+
+    const linuxRun = steps.find((s) => (s.name ?? '').includes('Linux unified installers'))?.run ?? '';
+    expect(linuxRun).toContain('"$ISO_ROOT/controlled-node/imcodes-node" --version');
+    expect(linuxRun).toContain('$ISO_ROOT/controlled-node/computer-use-helper/linux-x64/open-computer-use');
+    expect(linuxRun).toContain('$ISO_ROOT/controlled-node/remote-desktop-worker/linux-x64/imcodes-remote-desktop-worker');
+    expect(linuxRun).toContain('$ISO_ROOT/controlled-node/imcodes-node.service');
+    expect(linuxRun).toContain('$ISO_HOME/.local/share/applications/aidesk.desktop');
+    expect(linuxRun.indexOf('"$ISO_ROOT/controlled-node/imcodes-node" --version'))
+      .toBeLessThan(linuxRun.indexOf('--rollback "$ISO_ROOT/rollback-snapshot"'));
+
+    const macRun = steps.find((s) => (s.name ?? '').includes('macOS .pkg installer'))?.run ?? '';
+    expect(macRun).toContain('Library/Application Support/imcodes-node');
+    expect(macRun).toContain('cc.imcodes.node.plist');
+    expect(macRun).toContain('cc.imcodes.node.watchdog.plist');
+    expect(macRun).toContain('"$NODE_BIN_INSIDE" --version');
+    expect(macRun).toContain('Contents/Helpers/OpenComputerUse');
+    expect(macRun).toContain('Contents/MacOS/aidesk-agent" --aidesk-ui-log');
+    expect(macRun).toContain('phase-a-runner.sh" --phase preinstall --isolated-root');
+    expect(macRun).toContain('phase-a-runner.sh" --phase postinstall --isolated-root');
+    expect(macRun).toContain('phase-a-runner.sh" --rollback');
+
+    const winRun = steps.find((s) => (s.name ?? '').includes('Windows Inno Setup'))?.run ?? '';
+    expect(winRun).toContain("Join-Path $isoNodeRoot 'imcodes-node.exe'");
+    expect(winRun).toContain("Join-Path $isoNodeRoot 'computer-use-helper\\open-computer-use.exe'");
+    expect(winRun).toContain("Join-Path $isoNodeRoot 'remote-desktop-worker\\win32-x64\\imcodes-remote-desktop-worker.exe'");
+    expect(winRun).toContain("Join-Path $isoNodeRoot 'aidesk-local-ui\\win32-x64\\aidesk-local-ui.exe'");
+    expect(winRun).toContain('& $isoNodeExe --version');
+    expect(winRun).toContain('Start-Process -FilePath $isoUiExe');
+    expect(winRun.indexOf('& $isoNodeExe --version'))
+      .toBeLessThan(winRun.indexOf('-Mode Rollback'));
+  });
+
   it('consumes a retained staged --runtime-dir via CLI args without requiring or extracting a zip archive', async () => {
     const root = makeTempDir();
     const stageRoot = createFakeRuntimeDir(root, 'win32', '0.9.6');
