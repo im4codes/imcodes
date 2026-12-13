@@ -1749,4 +1749,203 @@ describe('cross-server collaboration routes and guards', () => {
     expect(timeoutRes.status).toBe(504);
     expect(await timeoutRes.json()).toMatchObject({ error: COLLAB_ERRORS.TIMEOUT });
   });
+
+  it('re-checks private eligibility on both source and target after async RPC wait before releasing history', async () => {
+    const ctx = makeCollabTestEnv();
+    const now = Date.now();
+    const tokSrc = registerServer(ctx, { id: 'srv-src', name: 'laptop', status: 'online', heartbeatAt: now });
+    const tokTgt = registerServer(ctx, { id: 'srv-tgt', name: 'mac-mini', status: 'online', heartbeatAt: now });
+    ctx.sessions.push({
+      server_id: 'srv-tgt',
+      name: 'deck_codedeck_brain',
+      project_name: 'codedeck',
+      project_dir: '/repo/codedeck',
+      label: 'Brain',
+      role: 'brain',
+      agent_type: 'claude-code',
+      state: 'idle',
+      created_at: 1,
+    });
+    const app = buildApp(ctx.env);
+    const tgtConn = await attachMockDaemonBridge(ctx, 'srv-tgt', tokTgt);
+
+    // Case A: target server becomes shared while history RPC is in flight -> 403, history withheld:
+    const tgtSharePromise = app.request('/api/collab/session-history?targetServerId=srv-tgt&serverId=srv-tgt', {
+      headers: daemonHeaders('srv-src', tokSrc),
+    });
+    let frameA: Record<string, unknown> | undefined;
+    await vi.waitFor(() => {
+      frameA = tgtConn.sent.find((f) => f.type === COLLAB_WS_MSG.HISTORY_REQUEST);
+      expect(frameA).toBeDefined();
+    }, { timeout: 2_000 });
+    ctx.serverShares.push({ server_id: 'srv-tgt', expires_at: null });
+    tgtConn.emitRaw({
+      type: COLLAB_WS_MSG.HISTORY_RESPONSE,
+      correlationId: frameA!.correlationId,
+      ok: true,
+      kind: 'text',
+      sessionName: 'deck_codedeck_brain',
+      messages: [{ role: 'assistant', text: 'MUST_NOT_LEAK_TARGET_SHARED', ts: 10 }],
+    });
+    const tgtShareRes = await tgtSharePromise;
+    expect(tgtShareRes.status).toBe(403);
+    const tgtShareText = await tgtShareRes.text();
+    expect(tgtShareText).toContain(COLLAB_ERRORS.TARGET_SHARED_BLOCKED);
+    expect(tgtShareText).not.toContain('MUST_NOT_LEAK_TARGET_SHARED');
+    ctx.serverShares.length = 0;
+
+    // Case B: source server becomes shared while history RPC is in flight -> 403, history withheld:
+    tgtConn.sent.length = 0;
+    const srcSharePromise = app.request('/api/collab/session-history?targetServerId=srv-tgt&serverId=srv-tgt', {
+      headers: daemonHeaders('srv-src', tokSrc),
+    });
+    let frameB: Record<string, unknown> | undefined;
+    await vi.waitFor(() => {
+      frameB = tgtConn.sent.find((f) => f.type === COLLAB_WS_MSG.HISTORY_REQUEST);
+      expect(frameB).toBeDefined();
+    }, { timeout: 2_000 });
+    ctx.sessionShares.push({ server_id: 'srv-src', expires_at: null });
+    tgtConn.emitRaw({
+      type: COLLAB_WS_MSG.HISTORY_RESPONSE,
+      correlationId: frameB!.correlationId,
+      ok: true,
+      kind: 'text',
+      sessionName: 'deck_codedeck_brain',
+      messages: [{ role: 'assistant', text: 'MUST_NOT_LEAK_SOURCE_SHARED', ts: 11 }],
+    });
+    const srcShareRes = await srcSharePromise;
+    expect(srcShareRes.status).toBe(403);
+    const srcShareText = await srcShareRes.text();
+    expect(srcShareText).toContain(COLLAB_ERRORS.SOURCE_SHARED_BLOCKED);
+    expect(srcShareText).not.toContain('MUST_NOT_LEAK_SOURCE_SHARED');
+    ctx.sessionShares.length = 0;
+
+    // Case C: target server transitions to controlled while RPC is in flight -> 403, history withheld:
+    tgtConn.sent.length = 0;
+    const ctrlPromise = app.request('/api/collab/session-history?targetServerId=srv-tgt&serverId=srv-tgt', {
+      headers: daemonHeaders('srv-src', tokSrc),
+    });
+    let frameC: Record<string, unknown> | undefined;
+    await vi.waitFor(() => {
+      frameC = tgtConn.sent.find((f) => f.type === COLLAB_WS_MSG.HISTORY_REQUEST);
+      expect(frameC).toBeDefined();
+    }, { timeout: 2_000 });
+    ctx.servers.get('srv-tgt')!.node_role = NODE_ROLE.CONTROLLED;
+    tgtConn.emitRaw({
+      type: COLLAB_WS_MSG.HISTORY_RESPONSE,
+      correlationId: frameC!.correlationId,
+      ok: true,
+      kind: 'text',
+      sessionName: 'deck_codedeck_brain',
+      messages: [{ role: 'assistant', text: 'MUST_NOT_LEAK_CONTROLLED', ts: 12 }],
+    });
+    const ctrlRes = await ctrlPromise;
+    expect(ctrlRes.status).toBe(403);
+    const ctrlText = await ctrlRes.text();
+    expect(ctrlText).toContain(COLLAB_ERRORS.CONTROLLED_BLOCKED);
+    expect(ctrlText).not.toContain('MUST_NOT_LEAK_CONTROLLED');
+  });
+
+  it('supports targetServerId as an independent target across duplicate server names on /session-history and /messages', async () => {
+    const ctx = makeCollabTestEnv();
+    const now = Date.now();
+    const tokSrc = registerServer(ctx, { id: 'srv-src', name: 'laptop', status: 'online', heartbeatAt: now });
+    const tokDup1 = registerServer(ctx, { id: 'srv-dup-1', name: 'mac-mini', status: 'online', heartbeatAt: now });
+    const tokDup2 = registerServer(ctx, { id: 'srv-dup-2', name: 'mac-mini', status: 'online', heartbeatAt: now });
+    ctx.sessions.push(
+      {
+        server_id: 'srv-dup-1',
+        name: 'deck_codedeck_brain',
+        project_name: 'codedeck',
+        project_dir: '/repo/codedeck',
+        label: 'Mini 1',
+        role: 'brain',
+        agent_type: 'claude-code',
+        state: 'idle',
+        created_at: 1,
+      },
+      {
+        server_id: 'srv-dup-2',
+        name: 'deck_codedeck_brain',
+        project_name: 'codedeck',
+        project_dir: '/repo/codedeck',
+        label: 'Mini 2',
+        role: 'brain',
+        agent_type: 'claude-code',
+        state: 'idle',
+        created_at: 2,
+      },
+    );
+    const app = buildApp(ctx.env);
+    await attachMockDaemonBridge(ctx, 'srv-dup-1', tokDup1);
+    const conn2 = await attachMockDaemonBridge(ctx, 'srv-dup-2', tokDup2);
+
+    // 1. Name-only query still rejects ambiguity with 409:
+    const nameOnlyRes = await app.request('/api/collab/session-history?targetServer=mac-mini', {
+      headers: daemonHeaders('srv-src', tokSrc),
+    });
+    expect(nameOnlyRes.status).toBe(409);
+    expect(await nameOnlyRes.json()).toMatchObject({ error: COLLAB_ERRORS.TARGET_AMBIGUOUS });
+
+    // 2. ID-only query succeeds against srv-dup-2 without targetServer:
+    const idOnlyPromise = app.request('/api/collab/session-history?targetServerId=srv-dup-2&serverId=srv-dup-2', {
+      headers: daemonHeaders('srv-src', tokSrc),
+    });
+    let fId: Record<string, unknown> | undefined;
+    await vi.waitFor(() => {
+      fId = conn2.sent.find((f) => f.type === COLLAB_WS_MSG.HISTORY_REQUEST);
+      expect(fId).toBeDefined();
+    }, { timeout: 2_000 });
+    conn2.emitRaw({
+      type: COLLAB_WS_MSG.HISTORY_RESPONSE,
+      correlationId: fId!.correlationId,
+      ok: true,
+      kind: 'text',
+      sessionName: 'deck_codedeck_brain',
+      messages: [{ role: 'assistant', text: 'from dup-2 id-only', ts: 21 }],
+    });
+    const idOnlyRes = await idOnlyPromise;
+    expect(idOnlyRes.status).toBe(200);
+    expect(await idOnlyRes.json()).toMatchObject({
+      targetServerId: 'srv-dup-2',
+      messages: [{ role: 'assistant', text: 'from dup-2 id-only', ts: 21 }],
+    });
+
+    // 3. Duplicate name + matching explicit targetServerId disambiguates to srv-dup-2 (not 409):
+    conn2.sent.length = 0;
+    const bothPromise = app.request('/api/collab/session-history?targetServer=mac-mini&targetServerId=srv-dup-2&serverId=srv-dup-2', {
+      headers: daemonHeaders('srv-src', tokSrc),
+    });
+    let fBoth: Record<string, unknown> | undefined;
+    await vi.waitFor(() => {
+      fBoth = conn2.sent.find((f) => f.type === COLLAB_WS_MSG.HISTORY_REQUEST);
+      expect(fBoth).toBeDefined();
+    }, { timeout: 2_000 });
+    conn2.emitRaw({
+      type: COLLAB_WS_MSG.HISTORY_RESPONSE,
+      correlationId: fBoth!.correlationId,
+      ok: true,
+      kind: 'text',
+      sessionName: 'deck_codedeck_brain',
+      messages: [{ role: 'assistant', text: 'from dup-2 both', ts: 22 }],
+    });
+    const bothRes = await bothPromise;
+    expect(bothRes.status).toBe(200);
+    expect(await bothRes.json()).toMatchObject({ targetServerId: 'srv-dup-2' });
+
+    // 4. Mismatched targetServer + targetServerId rejects with 400:
+    const badNameRes = await app.request('/api/collab/session-history?targetServer=wrong-name&targetServerId=srv-dup-2&serverId=srv-dup-2', {
+      headers: daemonHeaders('srv-src', tokSrc),
+    });
+    expect(badNameRes.status).toBe(400);
+
+    // 5. Same disambiguation works for POST /api/collab/messages:
+    const msgRes = await app.request('/api/collab/messages?serverId=srv-dup-2', {
+      method: 'POST',
+      headers: daemonHeaders('srv-src', tokSrc),
+      body: JSON.stringify({ targetServer: 'mac-mini', targetServerId: 'srv-dup-2', message: 'hello dup 2' }),
+    });
+    expect(msgRes.status).toBe(201);
+    expect(await msgRes.json()).toMatchObject({ toServerId: 'srv-dup-2' });
+  });
 });

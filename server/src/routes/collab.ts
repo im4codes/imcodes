@@ -277,6 +277,100 @@ async function resolvePrivateTargetServerByRef(
   return assertPrivateCollabServerEligible(db, candidate.id, userId, 'target', now);
 }
 
+interface ResolvedTargetSpec {
+  explicitTargetId: string | null;
+  targetNameOrRef: string | null;
+  stickyQueryServerId: string | null;
+}
+
+async function resolveCollabTargetServerInput(
+  db: Database,
+  userId: string,
+  sourceServerId: string,
+  spec: ResolvedTargetSpec,
+  now = Date.now(),
+): Promise<
+  | { ok: true; server: CollabServerRow }
+  | { ok: false; status: 400 | 403 | 404 | 409; error: CollabErrorCode; message: string }
+> {
+  if (spec.explicitTargetId) {
+    const rows = await db.query<CollabServerRow>(
+      `SELECT id, node_id, user_id, name, node_role, revoked_at, status, last_heartbeat_at
+         FROM servers
+        WHERE user_id = $1
+          AND revoked_at IS NULL`,
+      [userId],
+    );
+    const candidate = rows.find((s) => s.user_id === userId && s.revoked_at == null && s.id === spec.explicitTargetId);
+    if (!candidate) {
+      return {
+        ok: false,
+        status: 404,
+        error: COLLAB_ERRORS.TARGET_NOT_FOUND,
+        message: `Target server "${spec.explicitTargetId}" not found`,
+      };
+    }
+    if (candidate.id === sourceServerId) {
+      return {
+        ok: false,
+        status: 400,
+        error: COLLAB_ERRORS.INVALID_REQUEST,
+        message: 'targetServer must be a different server; use send_message for local sessions',
+      };
+    }
+    const eligible = await assertPrivateCollabServerEligible(db, candidate.id, userId, 'target', now);
+    if (!eligible.ok) return eligible;
+    const server = eligible.server;
+    if (
+      spec.targetNameOrRef
+      && spec.targetNameOrRef !== server.id
+      && spec.targetNameOrRef.trim().toLowerCase() !== server.name.trim().toLowerCase()
+    ) {
+      return {
+        ok: false,
+        status: 400,
+        error: COLLAB_ERRORS.INVALID_REQUEST,
+        message: 'targetServer does not match targetServerId',
+      };
+    }
+    if (spec.stickyQueryServerId && spec.stickyQueryServerId !== server.id) {
+      return {
+        ok: false,
+        status: 400,
+        error: COLLAB_ERRORS.INVALID_REQUEST,
+        message: 'serverId query does not match targetServerId',
+      };
+    }
+    return { ok: true, server };
+  }
+
+  const targetRef = spec.targetNameOrRef ?? spec.stickyQueryServerId;
+  if (!targetRef) {
+    return {
+      ok: false,
+      status: 400,
+      error: COLLAB_ERRORS.INVALID_REQUEST,
+      message: 'targetServer or targetServerId is required',
+    };
+  }
+  const targetResult = await resolvePrivateTargetServerByRef(db, userId, sourceServerId, targetRef, now);
+  if (!targetResult.ok) return targetResult;
+  const server = targetResult.server;
+  if (
+    spec.stickyQueryServerId
+    && spec.stickyQueryServerId !== server.id
+    && spec.stickyQueryServerId.trim().toLowerCase() !== server.name.trim().toLowerCase()
+  ) {
+    return {
+      ok: false,
+      status: 400,
+      error: COLLAB_ERRORS.INVALID_REQUEST,
+      message: 'serverId query does not match resolved targetServer',
+    };
+  }
+  return { ok: true, server };
+}
+
 type TargetSessionResolutionResult =
   | { ok: true; session: CollabSessionRow }
   | {
@@ -953,12 +1047,13 @@ collabRoutes.get('/session-history', async (c) => {
   }
 
   const queryServerId = parseQueryString(c.req.query('serverId'), COLLAB_LIMITS.MAX_SERVER_CHARS);
-  const targetRef = parseQueryString(
-    c.req.query('targetServer') ?? c.req.query('server') ?? c.req.query('targetServerId') ?? undefined,
+  const explicitTargetId = parseQueryString(c.req.query('targetServerId'), COLLAB_LIMITS.MAX_SERVER_CHARS);
+  const targetNameOrRef = parseQueryString(
+    c.req.query('targetServer') ?? c.req.query('server') ?? undefined,
     COLLAB_LIMITS.MAX_SERVER_CHARS,
-  ) ?? queryServerId;
-  if (!targetRef) {
-    return c.json({ error: COLLAB_ERRORS.INVALID_REQUEST, message: 'targetServer is required' }, 400);
+  );
+  if (!explicitTargetId && !targetNameOrRef && !queryServerId) {
+    return c.json({ error: COLLAB_ERRORS.INVALID_REQUEST, message: 'targetServer or targetServerId is required' }, 400);
   }
 
   const kindRaw = c.req.query('kind');
@@ -990,21 +1085,17 @@ collabRoutes.get('/session-history', async (c) => {
     : callerProjectKeys;
   const requestedProject = explicitProject ?? callerProject ?? (callerProjectKeys[0] ?? null);
 
-  const targetResult = await resolvePrivateTargetServerByRef(c.env.DB, userId, serverId, targetRef, now);
+  const targetResult = await resolveCollabTargetServerInput(
+    c.env.DB,
+    userId,
+    serverId,
+    { explicitTargetId, targetNameOrRef, stickyQueryServerId: queryServerId },
+    now,
+  );
   if (!targetResult.ok) {
     return c.json({ error: targetResult.error, message: targetResult.message }, targetResult.status);
   }
   const targetServer = targetResult.server;
-  if (
-    queryServerId
-    && queryServerId !== targetServer.id
-    && queryServerId.trim().toLowerCase() !== targetServer.name.trim().toLowerCase()
-  ) {
-    return c.json(
-      { error: COLLAB_ERRORS.INVALID_REQUEST, message: 'serverId query does not match resolved targetServer' },
-      400,
-    );
-  }
 
   const sessionResult = await resolveCollabTargetSession(
     c.env.DB,
@@ -1081,6 +1172,31 @@ collabRoutes.get('/session-history', async (c) => {
     );
   }
 
+  // Re-verify private eligibility and session eligibility after async WS RPC wait
+  // so mid-flight shares, revocations, role changes, or hidden/unlabelled sessions fail closed.
+  const recheckNow = Date.now();
+  const sourceRecheck = await assertPrivateCollabServerEligible(c.env.DB, serverId, userId, 'source', recheckNow);
+  if (!sourceRecheck.ok) {
+    return c.json({ error: sourceRecheck.error, message: sourceRecheck.message }, sourceRecheck.status);
+  }
+  const targetRecheck = await assertPrivateCollabServerEligible(c.env.DB, targetServer.id, userId, 'target', recheckNow);
+  if (!targetRecheck.ok) {
+    return c.json({ error: targetRecheck.error, message: targetRecheck.message }, targetRecheck.status);
+  }
+  const sessionRecheck = await resolveCollabTargetSession(
+    c.env.DB,
+    targetRecheck.server,
+    resolvedSession.name,
+    requestedProjectKeys,
+    requestedProject,
+  );
+  if (!sessionRecheck.ok) {
+    return c.json(
+      { error: sessionRecheck.error, message: sessionRecheck.message },
+      sessionRecheck.status,
+    );
+  }
+
   const items = response.items ?? [];
   const events = response.events ?? [];
   const messages = response.messages ?? [];
@@ -1123,12 +1239,15 @@ collabRoutes.post('/messages', async (c) => {
   }
 
   const queryServerId = parseQueryString(c.req.query('serverId'), COLLAB_LIMITS.MAX_SERVER_CHARS);
+  const explicitMsgTargetId = parseQueryString(
+    typeof body.targetServerId === 'string' ? body.targetServerId : undefined,
+    COLLAB_LIMITS.MAX_SERVER_CHARS,
+  );
   const bodyTarget = parseQueryString(
     typeof body.targetServer === 'string' ? body.targetServer : typeof body.toServerId === 'string' ? body.toServerId : undefined,
     COLLAB_LIMITS.MAX_SERVER_CHARS,
   );
-  const targetRef = bodyTarget ?? queryServerId;
-  if (!targetRef) {
+  if (!explicitMsgTargetId && !bodyTarget && !queryServerId) {
     return c.json({ error: COLLAB_ERRORS.INVALID_REQUEST, message: 'targetServer is required' }, 400);
   }
 
@@ -1181,21 +1300,17 @@ collabRoutes.post('/messages', async (c) => {
     COLLAB_LIMITS.MAX_ID_CHARS,
   );
 
-  const targetResult = await resolvePrivateTargetServerByRef(c.env.DB, userId, serverId, targetRef, now);
+  const targetResult = await resolveCollabTargetServerInput(
+    c.env.DB,
+    userId,
+    serverId,
+    { explicitTargetId: explicitMsgTargetId, targetNameOrRef: bodyTarget, stickyQueryServerId: queryServerId },
+    now,
+  );
   if (!targetResult.ok) {
     return c.json({ error: targetResult.error, message: targetResult.message }, targetResult.status);
   }
   const targetServer = targetResult.server;
-  if (
-    queryServerId
-    && queryServerId !== targetServer.id
-    && queryServerId.trim().toLowerCase() !== targetServer.name.trim().toLowerCase()
-  ) {
-    return c.json(
-      { error: COLLAB_ERRORS.INVALID_REQUEST, message: 'serverId query does not match resolved targetServer' },
-      400,
-    );
-  }
 
   const sessionResult = await resolveCollabTargetSession(
     c.env.DB,

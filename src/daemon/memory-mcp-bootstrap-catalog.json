@@ -6214,7 +6214,7 @@
     },
     {
       "name": "collab_session_history",
-      "description": "Read recent history from an eligible session on a private non-shared FULL server.",
+      "description": "Read recent history from an eligible session on a private non-shared FULL server (targetServer or targetServerId required).",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -6252,9 +6252,6 @@
             "maximum": 200
           }
         },
-        "required": [
-          "targetServer"
-        ],
         "$schema": "http://json-schema.org/draft-07/schema#",
         "additionalProperties": false
       },

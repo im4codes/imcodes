@@ -1919,15 +1919,15 @@ export const MEMORY_MCP_TOOL_CONTRACTS: Readonly<Record<MemoryMcpToolName, Memor
   },
   [MEMORY_MCP_TOOL_NAMES.COLLAB_SESSION_HISTORY]: {
     name: MEMORY_MCP_TOOL_NAMES.COLLAB_SESSION_HISTORY,
-    description: 'Read recent history from an eligible session on a private non-shared FULL server.',
+    description: 'Read recent history from an eligible session on a private non-shared FULL server (targetServer or targetServerId required).',
     inputSchema: objectSchema({
       targetServer: stringSchema('Target private serverId or exact name.', { minLength: 1, maxLength: COLLAB_LIMITS.MAX_SERVER_CHARS }),
-      targetServerId: stringSchema('Optional exact target serverId for sticky routing.', { minLength: 1, maxLength: COLLAB_LIMITS.MAX_SERVER_CHARS }),
+      targetServerId: stringSchema('Exact target serverId (independent target and sticky route).', { minLength: 1, maxLength: COLLAB_LIMITS.MAX_SERVER_CHARS }),
       targetSession: stringSchema('Target session name; omitted resolves unique Brain.', { minLength: 1, maxLength: COLLAB_LIMITS.MAX_SESSION_CHARS }),
       project: stringSchema('Project hint for Brain resolution (defaults to caller project).', { minLength: 1, maxLength: COLLAB_LIMITS.MAX_PROJECT_CHARS }),
       kind: stringSchema('text (default), summary, or tool.', { enum: [...SESSION_HISTORY_KINDS] }),
       limit: { type: 'integer', minimum: 1, maximum: COLLAB_LIMITS.MAX_HISTORY_LIMIT, description: `Max items (1..${COLLAB_LIMITS.MAX_HISTORY_LIMIT}, default ${COLLAB_LIMITS.DEFAULT_HISTORY_LIMIT}).` },
-    }, ['targetServer']),
+    }),
     outputSchema: objectSchema({
       status: stringSchema('ok.', { enum: ['ok'] }),
       targetServerId: stringSchema('Resolved target server id.'),

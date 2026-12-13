@@ -106,7 +106,7 @@ export interface CollabSendResponse {
 }
 
 export interface CollabGetSessionHistoryParams {
-  targetServer: string;
+  targetServer?: string;
   targetServerId?: string;
   targetSession?: string;
   project?: string;
@@ -293,6 +293,7 @@ export async function collabSendMessage(
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({
       targetServer,
+      ...(params.targetServerId?.trim() ? { targetServerId: params.targetServerId.trim() } : {}),
       message: params.message,
       ...(params.targetSession?.trim() ? { targetSession: params.targetSession.trim() } : {}),
       ...(params.project?.trim() ? { project: params.project.trim() } : {}),
@@ -382,9 +383,10 @@ export async function collabGetSessionHistory(
     }
   }
 
-  const targetServer = params.targetServer.trim();
-  if (!targetServer) {
-    throw new CollabClientError(COLLAB_ERRORS.INVALID_REQUEST, 'targetServer is required');
+  const targetServer = params.targetServer?.trim() ?? '';
+  const explicitTargetId = params.targetServerId?.trim() ?? '';
+  if (!targetServer && !explicitTargetId) {
+    throw new CollabClientError(COLLAB_ERRORS.INVALID_REQUEST, 'targetServer or targetServerId is required');
   }
   const kind = params.kind ?? 'text';
   if (!isValidCollabHistoryKind(kind)) {
@@ -399,8 +401,8 @@ export async function collabGetSessionHistory(
   }
 
   const creds = await requireCredential(deps);
-  let stickyServer = params.targetServerId?.trim() || '';
-  if (!stickyServer) {
+  let resolvedTargetId = explicitTargetId;
+  if (!resolvedTargetId) {
     try {
       const targetLookup = await collabListTargets(
         {
@@ -415,7 +417,7 @@ export async function collabGetSessionHistory(
         ? exactIdMatch
         : targetLookup.servers.filter((s) => s.serverName.trim().toLowerCase() === targetServer.toLowerCase());
       if (matched.length === 1) {
-        stickyServer = matched[0]!.serverId;
+        resolvedTargetId = matched[0]!.serverId;
       } else if (matched.length > 1) {
         throw new CollabClientError(
           COLLAB_ERRORS.TARGET_AMBIGUOUS,
@@ -436,11 +438,12 @@ export async function collabGetSessionHistory(
   }
 
   const query = new URLSearchParams({
-    serverId: stickyServer || targetServer,
-    targetServer,
+    serverId: resolvedTargetId || targetServer,
     kind,
     limit: String(limit),
   });
+  if (targetServer) query.set('targetServer', targetServer);
+  if (explicitTargetId) query.set('targetServerId', explicitTargetId);
   if (params.targetSession?.trim()) query.set('targetSession', params.targetSession.trim());
   if (params.project?.trim()) query.set('project', params.project.trim());
   if (params.callerProject?.trim()) query.set('callerProject', params.callerProject.trim());
@@ -471,8 +474,8 @@ export async function collabGetSessionHistory(
         ? events.length
         : messages.length;
   return {
-    targetServerId: typeof raw.targetServerId === 'string' && raw.targetServerId ? raw.targetServerId : (stickyServer || targetServer),
-    targetServerName: typeof raw.targetServerName === 'string' && raw.targetServerName ? raw.targetServerName : targetServer,
+    targetServerId: typeof raw.targetServerId === 'string' && raw.targetServerId ? raw.targetServerId : (resolvedTargetId || targetServer),
+    targetServerName: typeof raw.targetServerName === 'string' && raw.targetServerName ? raw.targetServerName : (targetServer || resolvedTargetId),
     sessionName: typeof raw.sessionName === 'string' ? raw.sessionName : (params.targetSession?.trim() || ''),
     kind: resolvedKind,
     requested: typeof raw.requested === 'number' ? raw.requested : limit,

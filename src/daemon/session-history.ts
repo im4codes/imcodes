@@ -2,6 +2,7 @@ import type { ContextNamespace, ProcessedContextProjection } from '../../shared/
 import { getContextStoreClient } from '../store/context-store-worker-client.js';
 import { SESSION_HISTORY_TOOL_EVENT_TYPES, SESSION_TEXT_HISTORY_DEFAULT_LIMIT, SESSION_TEXT_HISTORY_MAX_CHARS, SESSION_TEXT_HISTORY_MAX_LIMIT, type SessionTextMessage } from '../../shared/session-history.js';
 import { redactSensitiveText } from '../../shared/redact-secrets.js';
+import { isSensitiveKey, isSensitiveValue, REDACTED, scrubSensitiveQueryParams } from '../../shared/logging/redact.js';
 import { timelineStore } from './timeline-store.js';
 import type { SessionRecord } from '../store/session-store.js';
 import type { TimelineTextTailOptions } from './timeline-projection-types.js';
@@ -53,6 +54,47 @@ export function resolveHistorySession(sessions: readonly SessionRecord[], id: st
     session.geminiSessionId, session.opencodeSessionId].includes(id));
 }
 
+const EXTRA_TOOL_SENSITIVE_KEY_RE = /^(?:token|secret|apiKey|privateKey|secretKey|refreshToken|authToken|idToken|sessionToken|clientSecret|webhookSecret|x-api-key|x-auth-token)$/i;
+
+function isSensitiveToolFieldKey(key: string): boolean {
+  return isSensitiveKey(key) || EXTRA_TOOL_SENSITIVE_KEY_RE.test(key);
+}
+
+function sanitizeToolString(value: string, seen: WeakSet<object>): string {
+  if (isSensitiveValue(value)) return REDACTED;
+  const trimmed = value.trim();
+  if ((trimmed.startsWith('{') && trimmed.endsWith('}')) || (trimmed.startsWith('[') && trimmed.endsWith(']'))) {
+    try {
+      const parsed: unknown = JSON.parse(value);
+      if (parsed && typeof parsed === 'object') {
+        return JSON.stringify(sanitizeToolPayloadValue(parsed, seen));
+      }
+    } catch {
+      // Not valid JSON; treat as plain string below.
+    }
+  }
+  return scrubSensitiveQueryParams(redactSensitiveText(value));
+}
+
+function sanitizeToolPayloadValue(value: unknown, seen = new WeakSet<object>()): unknown {
+  if (typeof value === 'string') return sanitizeToolString(value, seen);
+  if (!value || typeof value !== 'object') return value;
+  if (seen.has(value)) return '[Circular]';
+  seen.add(value);
+  if (Array.isArray(value)) {
+    return value.map((item) => sanitizeToolPayloadValue(item, seen));
+  }
+  const out: Record<string, unknown> = {};
+  for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
+    if (isSensitiveToolFieldKey(key)) {
+      out[key] = REDACTED;
+    } else {
+      out[key] = sanitizeToolPayloadValue(entry, seen);
+    }
+  }
+  return out;
+}
+
 /** Bounded raw tool call/result payloads; IDs survive even when the payload is truncated. */
 export async function readSessionToolEvents(
   sessionName: string,
@@ -65,7 +107,9 @@ export async function readSessionToolEvents(
       && event.hidden !== true && event.payload.hidden !== true);
   const budget = Math.floor(SESSION_TEXT_HISTORY_MAX_CHARS / Math.max(1, events.length));
   return events.map((event) => {
-    const rawPayload = JSON.stringify(event.payload);
+    const rawPayload = redact
+      ? JSON.stringify(sanitizeToolPayloadValue(event.payload))
+      : JSON.stringify(event.payload);
     const payload = redact ? redactSensitiveText(rawPayload) : rawPayload;
     return { eventId: event.eventId, type: event.type, ts: event.ts,
       toolCallId: typeof event.payload.toolCallId === 'string' ? event.payload.toolCallId : null,

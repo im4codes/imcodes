@@ -6777,9 +6777,20 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
               includeOffline,
               ...(server ? { server } : {}),
             }, deps.collabDeps?.clientDeps);
+            const seenIdsByName = new Map<string, Set<string>>();
             for (const entry of res.servers) {
-              if (entry.serverName?.trim() && entry.serverId?.trim()) {
-                knownServerIdsByName.set(entry.serverName.trim().toLowerCase(), entry.serverId.trim());
+              const nameKey = entry.serverName?.trim().toLowerCase();
+              const idVal = entry.serverId?.trim();
+              if (!nameKey || !idVal) continue;
+              const set = seenIdsByName.get(nameKey) ?? new Set<string>();
+              set.add(idVal);
+              seenIdsByName.set(nameKey, set);
+            }
+            for (const [nameKey, ids] of seenIdsByName) {
+              if (ids.size === 1) {
+                knownServerIdsByName.set(nameKey, [...ids][0]!);
+              } else {
+                knownServerIdsByName.delete(nameKey);
               }
             }
             return {
@@ -6892,11 +6903,17 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
             'limit',
           ]);
           const targetServer = stringArg(args, 'targetServer');
-          if (!targetServer || targetServer.length > COLLAB_LIMITS.MAX_SERVER_CHARS) {
-            return error(MCP_ERROR_REASONS.VALIDATION_FAILED, 'targetServer is required');
-          }
           const explicitServerId = stringArg(args, 'targetServerId');
-          const cachedServerId = explicitServerId ?? knownServerIdsByName.get(targetServer.toLowerCase());
+          if (!targetServer && !explicitServerId) {
+            return error(MCP_ERROR_REASONS.VALIDATION_FAILED, 'targetServer or targetServerId is required');
+          }
+          if (
+            (targetServer && targetServer.length > COLLAB_LIMITS.MAX_SERVER_CHARS)
+            || (explicitServerId && explicitServerId.length > COLLAB_LIMITS.MAX_SERVER_CHARS)
+          ) {
+            return error(MCP_ERROR_REASONS.VALIDATION_FAILED, 'targetServer identifier exceeds maximum length');
+          }
+          const cachedServerId = explicitServerId ?? (targetServer ? knownServerIdsByName.get(targetServer.toLowerCase()) : undefined);
           const targetSession = stringArg(args, 'targetSession');
           const project = stringArg(args, 'project');
           const rawKind = args.kind ?? SESSION_HISTORY_KINDS[0];
@@ -6915,7 +6932,7 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
           try {
             const historyFn = deps.collabDeps?.getSessionHistory ?? clientCollabGetSessionHistory;
             const res = await historyFn({
-              targetServer,
+              ...(targetServer ? { targetServer } : {}),
               ...(cachedServerId ? { targetServerId: cachedServerId } : {}),
               ...(targetSession ? { targetSession } : {}),
               ...(project ? { project } : {}),
@@ -6925,8 +6942,12 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
               limit: rawLimit,
               ...(caller.participantAuthority ? { sharedMachineAuthority: caller.participantAuthority } : {}),
             }, deps.collabDeps?.clientDeps);
-            if (res.targetServerName?.trim() && res.targetServerId?.trim()) {
-              knownServerIdsByName.set(res.targetServerName.trim().toLowerCase(), res.targetServerId.trim());
+            if (!explicitServerId && res.targetServerName?.trim() && res.targetServerId?.trim()) {
+              const nameKey = res.targetServerName.trim().toLowerCase();
+              const existing = knownServerIdsByName.get(nameKey);
+              if (!existing || existing === res.targetServerId.trim()) {
+                knownServerIdsByName.set(nameKey, res.targetServerId.trim());
+              }
             }
             return {
               status: 'ok',
@@ -7574,12 +7595,19 @@ const schemas = {
     idempotencyKey: z.string().min(1).max(COLLAB_LIMITS.MAX_ID_CHARS).optional(),
   }),
   [MEMORY_MCP_TOOL_NAMES.COLLAB_SESSION_HISTORY]: z.strictObject({
-    targetServer: z.string().min(1).max(COLLAB_LIMITS.MAX_SERVER_CHARS),
+    targetServer: z.string().min(1).max(COLLAB_LIMITS.MAX_SERVER_CHARS).optional(),
     targetServerId: z.string().min(1).max(COLLAB_LIMITS.MAX_SERVER_CHARS).optional(),
     targetSession: z.string().min(1).max(COLLAB_LIMITS.MAX_SESSION_CHARS).optional(),
     project: z.string().min(1).max(COLLAB_LIMITS.MAX_PROJECT_CHARS).optional(),
     kind: z.enum(SESSION_HISTORY_KINDS).optional(),
     limit: z.number().int().min(1).max(COLLAB_LIMITS.MAX_HISTORY_LIMIT).optional(),
+  }).superRefine((value, ctx) => {
+    if (!value.targetServer?.trim() && !value.targetServerId?.trim()) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: 'targetServer or targetServerId is required',
+      });
+    }
   }),
 } as const;
 

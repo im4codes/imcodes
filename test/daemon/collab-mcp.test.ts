@@ -32,6 +32,9 @@ import { flushStore, getSession, removeSession, upsertSession } from '../../src/
 import { collabGetSessionHistory, collabSendMessage } from '../../src/daemon/collab-client.js';
 import { readSessionToolEvents } from '../../src/daemon/session-history.js';
 import { timelineStore } from '../../src/daemon/timeline-store.js';
+import { serializeContextNamespace } from '../../src/context/context-keys.js';
+import { getContextStoreClient } from '../../src/store/context-store-worker-client.js';
+import type { ContextNamespace } from '../../shared/context-types.js';
 import {
   COLLAB_ERRORS,
   COLLAB_LIMITS,
@@ -1633,5 +1636,220 @@ describe('cross-server collaboration MCP tools and inbound delivery', () => {
     expect(bigReply.messages.length).toBeLessThan(bigMsgs.length);
     expect(bigReply.messages.at(-1)!.text).toContain('msg-11 ');
     expect(Buffer.byteLength(JSON.stringify(bigReply), 'utf8')).toBeLessThanOrEqual(COLLAB_LIMITS.MAX_HISTORY_WIRE_BYTES);
+  });
+
+  it('redacts structured credentials in tool payloads while preserving local reads, and preserves persisted personal namespaces without userId on summary reads', async () => {
+    const sent: Array<Record<string, unknown>> = [];
+    const serverLink = { send: (msg: unknown) => { sent.push(msg as Record<string, unknown>); } };
+
+    // P0-2 counterexample: opaque structured credentials (access_token, apiKey, client_secret, nested JSON, query params)
+    const readToolSpy = vi.spyOn(timelineStore, 'readByTypesPreferred').mockResolvedValue([
+      {
+        eventId: 'ev-struct-call',
+        sessionId: 'deck_codedeck_brain',
+        ts: 800,
+        seq: 1,
+        epoch: 1,
+        source: 'daemon',
+        confidence: 'high',
+        type: 'tool.call',
+        payload: {
+          toolCallId: 'tc-struct-1',
+          command: 'curl -s',
+          count: 3,
+          input: {
+            access_token: 'opaque-access-tok-val',
+            nested: [{ apiKey: 'opaque-api-key-val', client_secret: 'opaque-secret-val', label: 'keep-me' }],
+          },
+        },
+      },
+      {
+        eventId: 'ev-struct-res',
+        sessionId: 'deck_codedeck_brain',
+        ts: 801,
+        seq: 2,
+        epoch: 1,
+        source: 'daemon',
+        confidence: 'high',
+        type: 'tool.result',
+        payload: {
+          toolCallId: 'tc-struct-1',
+          output: JSON.stringify({ refreshToken: 'opaque-refresh-tok', status: 'ok' }),
+          callbackUrl: 'https://example.invalid/cb?access_token=opaque-url-tok&page=1',
+        },
+      },
+    ] as never);
+
+    // Local session_history default (redact=false) must keep original raw values:
+    const rawLocal = await readSessionToolEvents('deck_codedeck_brain', 10, false);
+    expect(rawLocal[0]!.payload).toContain('opaque-access-tok-val');
+
+    // Collab redacted read (redact=true) scrubs structured keys + nested JSON + query param while keeping normal fields:
+    const redactedCollab = await readSessionToolEvents('deck_codedeck_brain', 10, true);
+    readToolSpy.mockRestore();
+    expect(redactedCollab).toHaveLength(2);
+    for (const secret of ['opaque-access-tok-val', 'opaque-api-key-val', 'opaque-secret-val', 'opaque-refresh-tok', 'opaque-url-tok']) {
+      expect(redactedCollab.map((e) => e.payload).join('\n')).not.toContain(secret);
+    }
+    expect(redactedCollab[0]!.toolCallId).toBe('tc-struct-1');
+    expect(redactedCollab[0]!.payload).toContain('keep-me');
+    expect(redactedCollab[0]!.payload).toContain('"count":3');
+    expect(JSON.parse(JSON.parse(redactedCollab[1]!.payload).output)).toEqual({
+      refreshToken: '[REDACTED]',
+      status: 'ok',
+    });
+    expect(redactedCollab[1]!.payload).toContain('page=1');
+
+    // P0-3 counterexample: personal namespace without userId serializes identically to persisted summary key
+    const persistedNs: ContextNamespace = { scope: 'personal', projectId: 'github.com/org/repo' };
+    const persistedKey = serializeContextNamespace(persistedNs);
+    const storeByKey = new Map<string, Array<{ id: string; summary: string; content: { sessionName: string }; updatedAt: number }>>([
+      [persistedKey, [{ id: 'proj-personal-1', summary: 'Stored decision in personal namespace', content: { sessionName: 'deck_codedeck_brain' }, updatedAt: 900 }]],
+    ]);
+    const runSpy = vi.spyOn(getContextStoreClient(), 'run').mockImplementation(async (method, args) => {
+      if (method === 'listProcessedProjections') {
+        const [ns, kind] = args as [ContextNamespace, string];
+        if (kind !== 'recent_summary') return [];
+        return storeByKey.get(serializeContextNamespace(ns)) ?? [];
+      }
+      if (method === 'listLatestRecentSummarySessions') {
+        return [{ sessionName: 'deck_legacy_brain', namespace: persistedNs }];
+      }
+      return [];
+    });
+
+    const sessions = [
+      {
+        name: 'deck_codedeck_brain',
+        projectName: 'repo',
+        projectDir: '/repo/codedeck',
+        role: 'brain',
+        agentType: 'claude-code',
+        state: 'idle',
+        reconciles: 0,
+        label: null,
+        contextNamespace: persistedNs,
+      },
+      {
+        name: 'deck_legacy_brain',
+        projectName: 'repo',
+        projectDir: '/repo/legacy',
+        role: 'brain',
+        agentType: 'claude-code',
+        state: 'idle',
+        reconciles: 0,
+        label: null,
+      },
+    ] as never;
+
+    await handleCollabHistoryRequestFrame(
+      { type: COLLAB_WS_MSG.HISTORY_REQUEST, correlationId: 'c-ns-personal', sessionName: 'deck_codedeck_brain', kind: 'summary', limit: 10, userId: 'acct-owner-1' },
+      serverLink,
+      { listSessions: () => sessions },
+    );
+    const nsReply = sent.at(-1) as { ok: boolean; items: Array<{ id: string; summary: string }> };
+    expect(nsReply.ok).toBe(true);
+    expect(nsReply.items).toHaveLength(1);
+    expect(nsReply.items[0]!.id).toBe('proj-personal-1');
+
+    // Legacy session without stored contextNamespace falls back via listLatestRecentSummarySessions:
+    await handleCollabHistoryRequestFrame(
+      { type: COLLAB_WS_MSG.HISTORY_REQUEST, correlationId: 'c-ns-legacy', sessionName: 'deck_legacy_brain', kind: 'summary', limit: 10 },
+      serverLink,
+      {
+        listSessions: () => sessions,
+        readSummaries: async (_s, ns, l, r) => {
+          expect(serializeContextNamespace(ns)).toBe(persistedKey);
+          return [{ id: 'legacy-1', summary: 'Legacy summary', updatedAt: 901, truncated: false, sourceLookup: { kind: 'projection', projectionId: 'legacy-1' } }];
+        },
+      },
+    );
+    const legacyReply = sent.at(-1) as { ok: boolean; items: Array<{ id: string }> };
+    expect(legacyReply.ok).toBe(true);
+    expect(legacyReply.items[0]!.id).toBe('legacy-1');
+    runSpy.mockRestore();
+  });
+
+  it('supports targetServerId-only, duplicate-name + targetServerId, and name-only ambiguity handling through MCP collab_session_history', async () => {
+    const fetchMock = vi.fn(async (url: string) => {
+      if (url.includes('/api/collab/targets')) {
+        return new Response(JSON.stringify({
+          servers: [
+            { serverId: 'srv-dup-1', serverName: 'mac-mini', status: 'online', lastHeartbeatAt: Date.now(), sessions: [] },
+            { serverId: 'srv-dup-2', serverName: 'mac-mini', status: 'online', lastHeartbeatAt: Date.now(), sessions: [] },
+          ],
+        }), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      if (url.includes('/api/collab/session-history')) {
+        const parsed = new URL(url);
+        return new Response(JSON.stringify({
+          targetServerId: parsed.searchParams.get('targetServerId') ?? parsed.searchParams.get('serverId'),
+          targetServerName: 'mac-mini',
+          sessionName: 'deck_codedeck_brain',
+          kind: 'text',
+          requested: 20,
+          count: 1,
+          messages: [{ role: 'assistant', text: `history:${parsed.searchParams.get('targetServerId')}`, ts: 1 }],
+        }), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      return new Response(JSON.stringify({ error: 'unexpected_url' }), { status: 500 });
+    });
+
+    const { server, client } = await connectDynamicClient(
+      { sessionName: 'deck_laptop_brain', projectName: 'codedeck' },
+      {
+        collabDeps: {
+          clientDeps: {
+            loadCredential: async () => ({ serverUrl: 'https://app.example.invalid', serverId: 'srv-laptop', token: 'tok-src' }),
+            fetchImpl: fetchMock as unknown as typeof fetch,
+          },
+        },
+      },
+    );
+
+    await client.callTool({ name: 'mcp_tool_search', arguments: { query: 'group:collab' } });
+
+    // 1. targetServerId ONLY (omitting targetServer) skips /targets and hits ?serverId=srv-dup-2&targetServerId=srv-dup-2:
+    const idOnlyRes = await client.callTool({
+      name: 'collab_session_history',
+      arguments: { targetServerId: 'srv-dup-2' },
+    });
+    expect(idOnlyRes.isError).toBeFalsy();
+    expect(JSON.parse((idOnlyRes.content as Array<{ text: string }>)[0]!.text)).toMatchObject({
+      status: 'ok',
+      targetServerId: 'srv-dup-2',
+      messages: [{ text: 'history:srv-dup-2' }],
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(fetchMock.mock.calls[0]![0]).toContain('/api/collab/session-history');
+    expect(fetchMock.mock.calls[0]![0]).toContain('serverId=srv-dup-2');
+    expect(fetchMock.mock.calls[0]![0]).toContain('targetServerId=srv-dup-2');
+    expect(fetchMock.mock.calls[0]![0]).not.toContain('targetServer=');
+
+    // 2. Duplicate name + explicit targetServerId skips /targets and passes both so server picks exact srv-dup-2:
+    const dupAndIdRes = await client.callTool({
+      name: 'collab_session_history',
+      arguments: { targetServer: 'mac-mini', targetServerId: 'srv-dup-2' },
+    });
+    expect(dupAndIdRes.isError).toBeFalsy();
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(fetchMock.mock.calls[1]![0]).toContain('serverId=srv-dup-2');
+    expect(fetchMock.mock.calls[1]![0]).toContain('targetServerId=srv-dup-2');
+    expect(fetchMock.mock.calls[1]![0]).toContain('targetServer=mac-mini');
+
+    // 3. Name-only after collab_list_targets returned duplicate 'mac-mini' clears ambiguous cache and reports target_ambiguous:
+    await client.callTool({ name: 'collab_list_targets', arguments: { sameProjectOnly: false } });
+    const nameOnlyRes = await client.callTool({
+      name: 'collab_session_history',
+      arguments: { targetServer: 'mac-mini' },
+    });
+    expect(nameOnlyRes.isError).toBe(true);
+    expect(JSON.parse((nameOnlyRes.content as Array<{ text: string }>)[0]!.text)).toMatchObject({
+      status: 'error',
+      reason: 'machine_ambiguous',
+    });
+
+    await client.close();
+    await server.close();
   });
 });

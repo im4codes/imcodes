@@ -15,10 +15,12 @@ import {
   type CollabPendingCursor,
 } from '../../shared/cross-server-collab.js';
 import type { ContextNamespace } from '../../shared/context-types.js';
+import { scrubSensitiveQueryParams } from '../../shared/logging/redact.js';
 import { redactSensitiveText } from '../../shared/redact-secrets.js';
 import { createSendDispatchId, deterministicSendMessageId } from '../../shared/send-message-id.js';
+import { getContextStoreClient } from '../store/context-store-worker-client.js';
 import { getSession as defaultGetSession, listSessions as defaultListSessions, type SessionRecord } from '../store/session-store.js';
-import { LEGACY_DAEMON_LOCAL_USER_ID, normalizeDaemonLocalMemoryNamespace } from '../../shared/memory-namespace.js';
+import { LEGACY_DAEMON_LOCAL_USER_ID } from '../../shared/memory-namespace.js';
 import {
   readSessionSummaries as defaultReadSessionSummaries,
   readSessionTextMessages as defaultReadSessionTextMessages,
@@ -592,6 +594,15 @@ export interface CollabHistoryHandlerDeps {
   readTextMessages?: typeof defaultReadSessionTextMessages;
   readSummaries?: typeof defaultReadSessionSummaries;
   readToolEvents?: typeof defaultReadSessionToolEvents;
+  resolveLegacySummaryNamespace?: (sessionName: string) => Promise<ContextNamespace | undefined>;
+}
+
+async function defaultResolveLegacySummaryNamespace(sessionName: string): Promise<ContextNamespace | undefined> {
+  const rows = await getContextStoreClient().run<Array<{ sessionName: string; namespace: ContextNamespace }>>(
+    'listLatestRecentSummarySessions',
+    [1000],
+  );
+  return rows.find((item) => item.sessionName === sessionName)?.namespace;
 }
 
 function sendCollabHistoryError(
@@ -673,11 +684,11 @@ export async function handleCollabHistoryRequestFrame(
 
   try {
     if (kind === 'summary') {
-      const normalizedStored = session.contextNamespace
-        ? normalizeDaemonLocalMemoryNamespace(session.contextNamespace)
-        : null;
-      const ns: ContextNamespace = normalizedStored && normalizedStored.scope && normalizedStored.userId
-        ? normalizedStored
+      const persistedNamespace = session.contextNamespace && typeof session.contextNamespace.scope === 'string'
+        ? session.contextNamespace
+        : await (deps.resolveLegacySummaryNamespace ?? defaultResolveLegacySummaryNamespace)(session.name);
+      const ns: ContextNamespace = persistedNamespace && typeof persistedNamespace.scope === 'string'
+        ? persistedNamespace
         : {
             scope: 'user_private',
             userId: typeof raw.userId === 'string' && raw.userId.trim() ? raw.userId.trim() : LEGACY_DAEMON_LOCAL_USER_ID,
@@ -686,7 +697,7 @@ export async function handleCollabHistoryRequestFrame(
       const rawItems = await (deps.readSummaries ?? defaultReadSessionSummaries)(session.name, ns, limit, true);
       const redactedItems = rawItems.map((item) => ({
         ...item,
-        summary: redactSensitiveText(item.summary),
+        summary: scrubSensitiveQueryParams(redactSensitiveText(item.summary)),
       }));
       const bounded = boundCollabHistoryEntries('summary', redactedItems);
       serverLink.send({
@@ -707,7 +718,7 @@ export async function handleCollabHistoryRequestFrame(
       const rawEvents = await (deps.readToolEvents ?? defaultReadSessionToolEvents)(session.name, limit, true);
       const redactedEvents = rawEvents.map((ev) => ({
         ...ev,
-        payload: redactSensitiveText(ev.payload),
+        payload: scrubSensitiveQueryParams(redactSensitiveText(ev.payload)),
       }));
       const bounded = boundCollabHistoryEntries('tool', redactedEvents);
       serverLink.send({
@@ -727,7 +738,7 @@ export async function handleCollabHistoryRequestFrame(
     const rawMessages = await (deps.readTextMessages ?? defaultReadSessionTextMessages)(session.name, limit, undefined, true);
     const redactedMessages = rawMessages.map((msg) => ({
       ...msg,
-      text: redactSensitiveText(msg.text),
+      text: scrubSensitiveQueryParams(redactSensitiveText(msg.text)),
     }));
     const bounded = boundCollabHistoryEntries('text', redactedMessages);
     serverLink.send({
