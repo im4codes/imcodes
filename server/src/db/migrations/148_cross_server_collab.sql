@@ -1,3 +1,4 @@
+-- imcodes:no-transaction
 -- Same-account cross-machine collaboration messages for private, non-shared FULL daemons.
 CREATE TABLE IF NOT EXISTS cross_server_collab_messages (
   id                  TEXT PRIMARY KEY,
@@ -23,9 +24,9 @@ CREATE TABLE IF NOT EXISTS cross_server_collab_messages (
 ALTER TABLE cross_server_collab_messages
   ADD COLUMN IF NOT EXISTS reply_to_session TEXT;
 
-CREATE UNIQUE INDEX IF NOT EXISTS idx_collab_messages_idempotency
+CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS idx_collab_messages_idempotency
   ON cross_server_collab_messages (from_server_id, idempotency_key)
   WHERE idempotency_key IS NOT NULL;
 
-CREATE INDEX IF NOT EXISTS idx_collab_messages_to_pending
+CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_collab_messages_to_pending
   ON cross_server_collab_messages (to_server_id, status, created_at, id);
