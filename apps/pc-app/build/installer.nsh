@@ -1,7 +1,137 @@
 ﻿; UTF-8 with BOM required for Unicode NSIS string literals.
-; Custom install hook to localize Desktop and Start Menu shortcuts for Chinese locales
-; ("IM.codes 爱码") while keeping "IM.codes" for non-Chinese locales.
+; Custom install and uninstall hooks to localize Desktop and Start Menu shortcuts
+; for Chinese locales ("IM.codes 爱码") while keeping "IM.codes" for non-Chinese locales.
+
+!macro _pcAppDefReadShortcutTarget UN_PREFIX
+Function ${UN_PREFIX}pcAppReadShortcutTarget
+  Exch $0 ; input: LNK_PATH
+  Push $1 ; IShellLinkW*
+  Push $2 ; IPersistFile*
+  Push $3 ; HRESULT
+  Push $4 ; resolved target path
+  StrCpy $4 ""
+  ${If} ${FileExists} "$0"
+    StrCpy $1 0
+    StrCpy $2 0
+    System::Call 'ole32::CoCreateInstance(g "{00021401-0000-0000-C000-000000000046}", p 0, i 1, g "{000214F9-0000-0000-C000-000000000046}", *p .r1) i .r3'
+    ${If} $3 == 0
+    ${AndIf} $1 != 0
+      System::Call '$1->0(g "{0000010B-0000-0000-C000-000000000046}", *p .r2) i .r3'
+      ${If} $3 == 0
+      ${AndIf} $2 != 0
+        System::Call '$2->5(w "$0", i 0) i .r3'
+        ${If} $3 == 0
+          System::Call '$1->3(w .r4, i ${NSIS_MAX_STRLEN}, p 0, i 0) i .r3'
+          ${If} $3 != 0
+            StrCpy $4 ""
+          ${EndIf}
+        ${EndIf}
+        System::Call '$2->2()'
+      ${EndIf}
+      System::Call '$1->2()'
+    ${EndIf}
+  ${EndIf}
+  StrCpy $0 "$4"
+  Pop $4
+  Pop $3
+  Pop $2
+  Pop $1
+  Exch $0
+FunctionEnd
+!macroend
+
+!macro pcAppCleanupOwnedShortcut FN_NAME LINK_PATH
+  ${If} ${FileExists} "${LINK_PATH}"
+    Push "${LINK_PATH}"
+    Call ${FN_NAME}
+    Pop $R9
+    ${If} $R9 == "$INSTDIR\${APP_EXECUTABLE_FILENAME}"
+      WinShell::UninstShortcut "${LINK_PATH}"
+      Delete "${LINK_PATH}"
+    ${EndIf}
+  ${EndIf}
+!macroend
+
 !ifndef BUILD_UNINSTALLER
+!insertmacro _pcAppDefReadShortcutTarget ""
+
+Function pcAppTryMigrateShortcut
+  Exch $1 ; DST_PATH
+  Exch
+  Exch $0 ; SRC_PATH
+  Push $2
+  Push $3
+  Push $4
+  StrCpy $4 "absent"
+
+  ${If} $0 == $1
+    ${If} ${FileExists} "$1"
+      StrCpy $4 "ok"
+    ${EndIf}
+    Goto _pcAppMigrateDone
+  ${EndIf}
+
+  ${If} ${FileExists} "$0"
+    ${If} ${FileExists} "$1"
+      ClearErrors
+      Delete "$1"
+    ${EndIf}
+
+    ${If} ${FileExists} "$1"
+      ; Destination still exists (Delete failed); reuse only if it already points to this app.
+      Push "$1"
+      Call pcAppReadShortcutTarget
+      Pop $2
+      ${If} $2 == "$INSTDIR\${APP_EXECUTABLE_FILENAME}"
+        WinShell::SetLnkAUMI "$1" "${APP_ID}"
+        WinShell::UninstShortcut "$0"
+        Delete "$0"
+        StrCpy $4 "reused"
+      ${Else}
+        StrCpy $4 "failed"
+      ${EndIf}
+    ${Else}
+      ClearErrors
+      Rename "$0" "$1"
+      ${IfNot} ${Errors}
+      ${AndIf} ${FileExists} "$1"
+        WinShell::UninstShortcut "$0"
+        WinShell::SetLnkAUMI "$1" "${APP_ID}"
+        StrCpy $4 "migrated"
+      ${Else}
+        ClearErrors
+        CreateShortCut "$1" "$appExe" "" "$appExe" 0 "" "" "${APP_DESCRIPTION}"
+        ${IfNot} ${Errors}
+        ${AndIf} ${FileExists} "$1"
+          WinShell::UninstShortcut "$0"
+          Delete "$0"
+          WinShell::SetLnkAUMI "$1" "${APP_ID}"
+          StrCpy $4 "migrated"
+        ${Else}
+          ; Both Rename and CreateShortCut failed: keep original SRC_PATH intact.
+          StrCpy $4 "failed"
+        ${EndIf}
+      ${EndIf}
+    ${EndIf}
+  ${ElseIf} ${FileExists} "$1"
+    Push "$1"
+    Call pcAppReadShortcutTarget
+    Pop $2
+    ${If} $2 == "$INSTDIR\${APP_EXECUTABLE_FILENAME}"
+      StrCpy $4 "existing"
+    ${EndIf}
+  ${EndIf}
+
+_pcAppMigrateDone:
+  StrCpy $0 "$4"
+  Pop $4
+  Pop $3
+  Pop $2
+  Exch $0
+  Exch
+  Pop $1
+FunctionEnd
+
 !macro customInstall
   Push $0
   Push $1
@@ -10,6 +140,9 @@
   Push $R0
   Push $R1
   Push $R2
+  Push $R4
+  Push $R5
+  Push $R9
 
   ; Detect Chinese Windows UI language (primary language ID LANG_CHINESE = 0x04)
   ; or Chinese NSIS installer language ($LANGUAGE & 0x3FF == 4).
@@ -38,75 +171,71 @@
   !endif
   StrCpy $R2 "$DESKTOP\$R0.lnk"
 
+  StrCpy $R4 "absent"
+  StrCpy $R5 "absent"
+
   !ifndef DO_NOT_CREATE_START_MENU_SHORTCUT
-    ${If} $newStartMenuLink != $R1
-      ${If} ${FileExists} "$newStartMenuLink"
-        ${If} ${FileExists} "$R1"
-          WinShell::UninstShortcut "$R1"
-          Delete "$R1"
-        ${EndIf}
-        ClearErrors
-        Rename "$newStartMenuLink" "$R1"
-        ${If} ${Errors}
-          ClearErrors
-          CreateShortCut "$R1" "$appExe" "" "$appExe" 0 "" "" "${APP_DESCRIPTION}"
-          WinShell::UninstShortcut "$newStartMenuLink"
-          Delete "$newStartMenuLink"
-        ${Else}
-          WinShell::UninstShortcut "$newStartMenuLink"
-        ${EndIf}
-        WinShell::SetLnkAUMI "$R1" "${APP_ID}"
-        ${If} $launchLink == $newStartMenuLink
-          StrCpy $launchLink "$R1"
-        ${EndIf}
+    Push "$newStartMenuLink"
+    Push "$R1"
+    Call pcAppTryMigrateShortcut
+    Pop $R4
+    ${If} $R4 == "migrated"
+    ${OrIf} $R4 == "reused"
+      ${If} $launchLink == $newStartMenuLink
+        StrCpy $launchLink "$R1"
       ${EndIf}
-    ${Else}
+    ${ElseIf} $R4 == "existing"
+      ${If} $launchLink == "$INSTDIR\${APP_EXECUTABLE_FILENAME}"
+      ${OrIf} $launchLink == $newStartMenuLink
+        StrCpy $launchLink "$R1"
+      ${EndIf}
+    ${EndIf}
+
+    ${If} $0 == "0"
+    ${AndIf} $R4 != "failed"
+    ${AndIf} $R4 != "absent"
       !ifdef MENU_FILENAME
         StrCpy $3 "$SMPROGRAMS\${MENU_FILENAME}\IM.codes 爱码.lnk"
       !else
         StrCpy $3 "$SMPROGRAMS\IM.codes 爱码.lnk"
       !endif
       ${If} $3 != $R1
-      ${AndIf} ${FileExists} "$3"
-        WinShell::UninstShortcut "$3"
-        Delete "$3"
+        !insertmacro pcAppCleanupOwnedShortcut "pcAppReadShortcutTarget" "$3"
       ${EndIf}
     ${EndIf}
   !endif
 
   !ifndef DO_NOT_CREATE_DESKTOP_SHORTCUT
     ${IfNot} ${isNoDesktopShortcut}
-      ${If} $newDesktopLink != $R2
-        ${If} ${FileExists} "$newDesktopLink"
-          ${If} ${FileExists} "$R2"
-            WinShell::UninstShortcut "$R2"
-            Delete "$R2"
-          ${EndIf}
-          ClearErrors
-          Rename "$newDesktopLink" "$R2"
-          ${If} ${Errors}
-            ClearErrors
-            CreateShortCut "$R2" "$appExe" "" "$appExe" 0 "" "" "${APP_DESCRIPTION}"
-            WinShell::UninstShortcut "$newDesktopLink"
-            Delete "$newDesktopLink"
-          ${Else}
-            WinShell::UninstShortcut "$newDesktopLink"
-          ${EndIf}
-          WinShell::SetLnkAUMI "$R2" "${APP_ID}"
-        ${EndIf}
-      ${Else}
+      Push "$newDesktopLink"
+      Push "$R2"
+      Call pcAppTryMigrateShortcut
+      Pop $R5
+
+      ${If} $0 == "0"
+      ${AndIf} $R5 != "failed"
+      ${AndIf} $R5 != "absent"
         StrCpy $3 "$DESKTOP\IM.codes 爱码.lnk"
         ${If} $3 != $R2
-        ${AndIf} ${FileExists} "$3"
-          WinShell::UninstShortcut "$3"
-          Delete "$3"
+          !insertmacro pcAppCleanupOwnedShortcut "pcAppReadShortcutTarget" "$3"
         ${EndIf}
       ${EndIf}
     ${EndIf}
   !endif
 
   ${If} $0 == "1"
-    WriteRegStr SHELL_CONTEXT "${INSTALL_REGISTRY_KEY}" ShortcutName "$R0"
+    ${If} $R4 == "failed"
+    ${OrIf} $R5 == "failed"
+      ${If} $R4 == "migrated"
+      ${OrIf} $R4 == "reused"
+      ${OrIf} $R4 == "existing"
+        WriteRegStr SHELL_CONTEXT "${INSTALL_REGISTRY_KEY}" ShortcutName "$R0"
+      ${Else}
+        WriteRegStr SHELL_CONTEXT "${INSTALL_REGISTRY_KEY}" ShortcutName "${SHORTCUT_NAME}"
+      ${EndIf}
+    ${Else}
+      WriteRegStr SHELL_CONTEXT "${INSTALL_REGISTRY_KEY}" ShortcutName "$R0"
+    ${EndIf}
     WriteRegStr SHELL_CONTEXT "${UNINSTALL_REGISTRY_KEY}" DisplayName "IM.codes 爱码 ${VERSION}"
   ${Else}
     WriteRegStr SHELL_CONTEXT "${INSTALL_REGISTRY_KEY}" ShortcutName "${SHORTCUT_NAME}"
@@ -115,6 +244,9 @@
 
   System::Call 'Shell32::SHChangeNotify(i 0x8000000, i 0, i 0, i 0)'
 
+  Pop $R9
+  Pop $R5
+  Pop $R4
   Pop $R2
   Pop $R1
   Pop $R0
@@ -122,5 +254,33 @@
   Pop $2
   Pop $1
   Pop $0
+!macroend
+!endif
+
+!ifdef BUILD_UNINSTALLER
+!insertmacro _pcAppDefReadShortcutTarget "un."
+
+!macro customUnInstall
+  ${IfNot} ${isKeepShortcuts}
+    Push $R9
+    !ifndef DO_NOT_CREATE_DESKTOP_SHORTCUT
+      !insertmacro pcAppCleanupOwnedShortcut "un.pcAppReadShortcutTarget" "$DESKTOP\${SHORTCUT_NAME}.lnk"
+      !insertmacro pcAppCleanupOwnedShortcut "un.pcAppReadShortcutTarget" "$DESKTOP\IM.codes 爱码.lnk"
+    !endif
+    !ifndef DO_NOT_CREATE_START_MENU_SHORTCUT
+      !ifdef MENU_FILENAME
+        !insertmacro pcAppCleanupOwnedShortcut "un.pcAppReadShortcutTarget" "$SMPROGRAMS\${MENU_FILENAME}\${SHORTCUT_NAME}.lnk"
+        !insertmacro pcAppCleanupOwnedShortcut "un.pcAppReadShortcutTarget" "$SMPROGRAMS\${MENU_FILENAME}\IM.codes 爱码.lnk"
+      !else
+        !insertmacro pcAppCleanupOwnedShortcut "un.pcAppReadShortcutTarget" "$SMPROGRAMS\${SHORTCUT_NAME}.lnk"
+        !insertmacro pcAppCleanupOwnedShortcut "un.pcAppReadShortcutTarget" "$SMPROGRAMS\IM.codes 爱码.lnk"
+      !endif
+      ${If} $oldMenuDirectory != ""
+        !insertmacro pcAppCleanupOwnedShortcut "un.pcAppReadShortcutTarget" "$SMPROGRAMS\$oldMenuDirectory\${SHORTCUT_NAME}.lnk"
+        !insertmacro pcAppCleanupOwnedShortcut "un.pcAppReadShortcutTarget" "$SMPROGRAMS\$oldMenuDirectory\IM.codes 爱码.lnk"
+      ${EndIf}
+    !endif
+    Pop $R9
+  ${EndIf}
 !macroend
 !endif
