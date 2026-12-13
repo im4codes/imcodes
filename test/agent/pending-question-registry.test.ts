@@ -73,4 +73,27 @@ describe('PendingQuestionRegistry', () => {
     expect(reg.has('s1')).toBe(false);
     expect(reg.has('s2')).toBe(false);
   });
+
+  it('requires toolUseId match when expectedToolUseId is provided and binds anonymous waits cleanly', async () => {
+    const reg = new PendingQuestionRegistry<R>();
+    const p = reg.wait('s1', { timeoutMs: 60_000, fallback: FALLBACK });
+    expect(reg.has('s1')).toBe(true);
+    expect(reg.has('s1', 'tu-bound')).toBe(false);
+    expect(reg.getPendingToolUseId('s1')).toBeUndefined();
+
+    expect(reg.bindToolUseId('s1', 'tu-bound')).toBe(true);
+    expect(reg.getPendingToolUseId('s1')).toBe('tu-bound');
+    expect(reg.has('s1', 'tu-bound')).toBe(true);
+    expect(reg.has('s1', 'tu-other')).toBe(false);
+
+    expect(reg.resolveIfMatches('s1', { kind: 'answer', value: 'wrong' }, 'tu-other')).toBe('mismatch');
+    expect(reg.resolveIfMatches('s1', { kind: 'answer', value: 'ok' }, 'tu-bound')).toBe('resolved');
+    await expect(p).resolves.toEqual({ kind: 'answer', value: 'ok' });
+
+    const p2 = reg.wait('s1', { timeoutMs: 60_000, fallback: FALLBACK, toolUseId: 'tu-explicit' });
+    expect(reg.bindToolUseId('s1', 'tu-override')).toBe(false);
+    expect(reg.has('s1', 'tu-explicit')).toBe(true);
+    expect(reg.resolveIfMatches('s1', { kind: 'answer', value: 'legacy' })).toBe('resolved');
+    await expect(p2).resolves.toEqual({ kind: 'answer', value: 'legacy' });
+  });
 });

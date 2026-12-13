@@ -593,7 +593,12 @@ export function extractToolResultIdentity(payload: Record<string, unknown> | und
 
 export function isFailedToolResultPayload(payload: Record<string, unknown> | undefined): boolean {
   if (!payload || typeof payload !== 'object') return false;
-  return Boolean(payload.error)
+  const hasErrorField = typeof payload.error === 'string'
+    ? payload.error.trim().length > 0
+    : Boolean(payload.error);
+  return hasErrorField
+    || payload._toolFailed === true
+    || payload._isError === true
     || payload.isError === true
     || payload.is_error === true
     || payload.status === 'error';
@@ -806,14 +811,7 @@ export function isMcpSurfacedAskResultPayload(payload: Record<string, unknown> |
  */
 export function readAnsweredNativeAskToolResultText(payload: Record<string, unknown> | undefined): string {
   if (!payload || typeof payload !== 'object') return '';
-  if (
-    payload._toolFailed === true
-    || payload._isError === true
-    || payload.isError === true
-    || (typeof payload.error === 'string' ? payload.error.trim().length > 0 : Boolean(payload.error))
-  ) {
-    return '';
-  }
+  if (isFailedToolResultPayload(payload)) return '';
   if (isMcpSurfacedAskResultPayload(payload)) return '';
   const raw = payload.output ?? payload.result ?? payload.text;
   return typeof raw === 'string' ? raw.trim() : '';

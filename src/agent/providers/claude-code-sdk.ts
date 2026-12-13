@@ -1256,9 +1256,13 @@ export class ClaudeCodeSdkProvider implements TransportProvider, InteractiveQues
       // the right pending question. Pause until answered (answerPendingQuestion)
       // or the wait window elapses (fallback allow → the model self-continues).
       const questionScope = state.sessionName ?? sessionId;
-      const toolUseId = typeof opts.toolUseID === 'string' && opts.toolUseID.trim()
+      const explicitToolUseId = typeof opts.toolUseID === 'string' && opts.toolUseID.trim()
         ? opts.toolUseID.trim()
         : undefined;
+      const stashedKey = explicitToolUseId && state.pendingAskStreamTools.has(explicitToolUseId)
+        ? explicitToolUseId
+        : (!explicitToolUseId ? this.findMatchingPendingAskStreamToolKey(state, input) : undefined);
+      const toolUseId = explicitToolUseId ?? stashedKey ?? this.findMatchingActiveAskToolCallId(state, input);
       const waiting = this.questions.wait(questionScope, {
         timeoutMs: ASK_QUESTION_WAIT_MS,
         fallback: { behavior: 'allow', updatedInput: input },
@@ -1268,11 +1272,6 @@ export class ClaudeCodeSdkProvider implements TransportProvider, InteractiveQues
       // Coordinate stream tool emission with canUseTool: if the tool_use frame
       // arrived slightly before canUseTool, flush it now that questions.wait()
       // has registered so transport-relay sees hasPendingQuestion === true.
-      const stashedKey = toolUseId && state.pendingAskStreamTools.has(toolUseId)
-        ? toolUseId
-        : (!toolUseId && state.pendingAskStreamTools.size === 1
-          ? state.pendingAskStreamTools.keys().next().value
-          : undefined);
       if (stashedKey) {
         const stashed = state.pendingAskStreamTools.get(stashedKey)!;
         state.pendingAskStreamTools.delete(stashedKey);
@@ -3265,6 +3264,36 @@ export class ClaudeCodeSdkProvider implements TransportProvider, InteractiveQues
     this.questions.release(state.sessionName ?? sessionId);
   }
 
+  private findMatchingPendingAskStreamToolKey(
+    state: ClaudeSdkSessionState,
+    input: Record<string, unknown>,
+  ): string | undefined {
+    if (state.pendingAskStreamTools.size === 0) return undefined;
+    const serialized = JSON.stringify(input ?? {});
+    for (const [key, stashed] of state.pendingAskStreamTools.entries()) {
+      if (JSON.stringify(stashed.input ?? {}) === serialized) return key;
+    }
+    return state.pendingAskStreamTools.size === 1
+      ? state.pendingAskStreamTools.keys().next().value
+      : undefined;
+  }
+
+  private findMatchingActiveAskToolCallId(
+    state: ClaudeSdkSessionState,
+    input: Record<string, unknown>,
+  ): string | undefined {
+    const activeAsk = [...state.toolCalls.values()].filter((tool) => {
+      const normalized = this.normalizeChecklistToolCall(tool);
+      return normalized.name === 'AskUserQuestion' && typeof normalized.id === 'string' && normalized.id.trim().length > 0;
+    });
+    if (activeAsk.length === 0) return undefined;
+    const serialized = JSON.stringify(input ?? {});
+    for (const tool of activeAsk) {
+      if (JSON.stringify(tool.input ?? {}) === serialized) return tool.id.trim();
+    }
+    return activeAsk.length === 1 ? activeAsk[0]!.id.trim() : undefined;
+  }
+
   private emitToolCall(sessionId: string, state: ClaudeSdkSessionState, tool: ToolCallEvent): void {
     const normalizedTool = this.normalizeChecklistToolCall(tool);
     if (
@@ -3274,8 +3303,15 @@ export class ClaudeCodeSdkProvider implements TransportProvider, InteractiveQues
     ) {
       const questionScope = state.sessionName ?? sessionId;
       if (!this.questions.has(questionScope, normalizedTool.id)) {
-        state.pendingAskStreamTools.set(normalizedTool.id, normalizedTool);
-        return;
+        // When canUseTool ran before the stream event with opts.toolUseID omitted,
+        // bind the real stream toolCall id onto the anonymous pending wait entry.
+        const canBindAnonymousWait = normalizedTool.id.trim().length > 0
+          && this.questions.has(questionScope)
+          && !this.questions.getPendingToolUseId(questionScope);
+        if (!canBindAnonymousWait || !this.questions.bindToolUseId(questionScope, normalizedTool.id)) {
+          state.pendingAskStreamTools.set(normalizedTool.id, normalizedTool);
+          return;
+        }
       }
       state.pendingAskStreamTools.delete(normalizedTool.id);
     }

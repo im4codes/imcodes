@@ -29,6 +29,7 @@ export interface LivePendingQuestionLike {
   toolUseId: string;
   eventId?: string;
   nonBlocking?: boolean;
+  sawPostAskIdle?: boolean;
 }
 
 /**
@@ -36,7 +37,8 @@ export interface LivePendingQuestionLike {
  * settles a blocking pending question on the same session.
  * Mirrors `reconcilePendingQuestionsFromHistory`'s `latestHumanTerminalTs` check:
  * prefers the daemon `event.ts` (`askEventTs`) when known and falls back to client
- * `askedAt`, ignoring non-blocking async prompts and pre-ask / equal-ts events.
+ * `askedAt`, ignoring non-blocking async prompts, post-idle turns awaiting
+ * async promotion, and pre-ask / equal-ts events.
  */
 export function shouldDismissBlockingQuestionOnUserMessage(
   pq: LivePendingQuestionLike,
@@ -44,7 +46,7 @@ export function shouldDismissBlockingQuestionOnUserMessage(
   askEventTs: number | undefined,
   askedAt: number | undefined,
 ): boolean {
-  if (pq.nonBlocking) return false;
+  if (pq.nonBlocking || pq.sawPostAskIdle) return false;
   if (!event.sessionId || pq.sessionName !== event.sessionId) return false;
   if (typeof event.ts !== 'number' || !Number.isFinite(event.ts)) return false;
   const referenceTs = typeof askEventTs === 'number' && Number.isFinite(askEventTs)

@@ -20,7 +20,11 @@ import { isIncognitoSession } from '@shared/session-incognito-types.js';
 import {
   extractAskQuestionsFromToolCallPayload,
   isAskQuestionToolCallPayload,
+  isAsyncFallbackMcpAskToolCallEvent,
+  isFailedToolResultPayload,
+  isMcpSurfacedAskResultPayload,
   normalizeAskQuestionsPayload,
+  readAnsweredNativeAskToolResultText,
   resolveAskQuestionEventToolUseId,
 } from '@shared/ask-question-normalize.js';
 import { useState, useEffect, useLayoutEffect, useCallback, useRef, useMemo } from 'preact/hooks';
@@ -309,6 +313,7 @@ import {
   isStaleLiveAskQuestionEvent,
   readUserMessageAskToolUseId,
   resolveSnapshotAskEventTs,
+  resolveSnapshotAskKind,
   type HistoryAskQuestionSnapshot,
   type TrailingAskQuestion,
 } from './find-pending-question.js';
@@ -6479,6 +6484,9 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     toolUseId: string;
     eventId?: string;
     nonBlocking: boolean;
+    askKind?: 'native' | 'mcp' | 'mcp_fallback';
+    sawPostAskIdle?: boolean;
+    waitMs?: number;
     eventTs?: number;
     askedAt: number;
   }>());
@@ -9640,6 +9648,11 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     nonBlocking: boolean,
     eventTs: number | undefined,
     askedAt: number,
+    options?: {
+      askKind?: 'native' | 'mcp' | 'mcp_fallback';
+      sawPostAskIdle?: boolean;
+      waitMs?: number;
+    },
   ) => {
     if (!sessionName || !hasPendingQuestionIdentity(toolUseId, eventId)) return;
     const cardKey = getPendingQuestionKey(sessionName, toolUseId, eventId);
@@ -9649,6 +9662,9 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       ? eventTs
       : prev?.eventTs;
     const resolvedAskedAt = prev?.askedAt ?? askedAt;
+    const resolvedAskKind = options?.askKind ?? prev?.askKind ?? 'native';
+    const resolvedSawPostAskIdle = nonBlocking ? false : (options?.sawPostAskIdle ?? prev?.sawPostAskIdle ?? false);
+    const resolvedWaitMs = options?.waitMs ?? prev?.waitMs;
     if (!nonBlocking) {
       for (const [existingKey, existingMeta] of map) {
         if (existingKey !== cardKey && existingMeta.sessionName === sessionName && !existingMeta.nonBlocking) {
@@ -9662,6 +9678,9 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       toolUseId,
       ...(eventId ? { eventId } : {}),
       nonBlocking,
+      askKind: resolvedAskKind,
+      ...(resolvedSawPostAskIdle ? { sawPostAskIdle: true } : {}),
+      ...(typeof resolvedWaitMs === 'number' ? { waitMs: resolvedWaitMs } : {}),
       ...(resolvedEventTs !== undefined ? { eventTs: resolvedEventTs } : {}),
       askedAt: resolvedAskedAt,
     });
@@ -9939,12 +9958,19 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       snapshot.asyncQuestions.map((q) => q.toolUseId.trim()).filter(Boolean),
     );
     const nowReconcile = Date.now();
+    const latestIdleTs = snapshot.latestIdleTs ?? null;
     for (const [cardKey, q] of desiredByKey) {
       if (dismissedMap?.has(cardKey)) continue;
       const eventId = typeof q.eventId === 'string' && q.eventId.trim().length > 0 ? q.eventId.trim() : undefined;
       if (isLiveSuppressedAskKey(selectedServerIdRef.current, sessionName, q.toolUseId, eventId)) continue;
       const histTs = resolveSnapshotAskEventTs(snapshot, q.toolUseId, eventId);
-      upsertAskQuestionMeta(sessionName, q.toolUseId, eventId, Boolean(q.nonBlocking), histTs, nowReconcile);
+      const askKind = resolveSnapshotAskKind(snapshot, q.toolUseId, eventId) ?? 'native';
+      const sawPostAskIdle = !q.nonBlocking && histTs !== undefined && latestIdleTs !== null && latestIdleTs >= histTs;
+      upsertAskQuestionMeta(sessionName, q.toolUseId, eventId, Boolean(q.nonBlocking), histTs, nowReconcile, {
+        askKind,
+        ...(sawPostAskIdle ? { sawPostAskIdle: true } : {}),
+        ...(typeof q.waitMs === 'number' ? { waitMs: q.waitMs } : {}),
+      });
     }
     for (const identity of snapshot.seenIdentities) {
       if (!identity.startsWith('tool:')) continue;
@@ -9956,7 +9982,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         const histTs = snapshot.askEventTsByIdentity?.get(identity);
         const isAsync = asyncToolIds.has(tid);
         if (isAsync || desiredByKey.has(key)) {
-          upsertAskQuestionMeta(sessionName, tid, undefined, isAsync, histTs, nowReconcile);
+          const askKind = resolveSnapshotAskKind(snapshot, tid) ?? 'native';
+          upsertAskQuestionMeta(sessionName, tid, undefined, isAsync, histTs, nowReconcile, { askKind });
         }
       }
     }
@@ -10006,9 +10033,31 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           changed = true;
           continue;
         }
-        next.push(pq);
+        const desiredMatch = desiredByKey.get(pqKey);
+        const desiredAskKind = desiredMatch
+          ? (resolveSnapshotAskKind(snapshot, desiredMatch.toolUseId, desiredMatch.eventId) ?? pq.askKind ?? 'native')
+          : (resolveSnapshotAskKind(snapshot, pq.toolUseId, pq.eventId) ?? pq.askKind);
+        const desiredNonBlocking = desiredMatch ? Boolean(desiredMatch.nonBlocking) : Boolean(pq.nonBlocking);
+        const desiredSawPostAskIdle = !desiredNonBlocking && Boolean(
+          pq.sawPostAskIdle || askQuestionMetaByKeyRef.current.get(pqKey)?.sawPostAskIdle,
+        );
+        if (
+          desiredNonBlocking !== Boolean(pq.nonBlocking)
+          || (desiredAskKind && desiredAskKind !== pq.askKind)
+          || desiredSawPostAskIdle !== Boolean(pq.sawPostAskIdle)
+        ) {
+          next.push({
+            ...pq,
+            ...(desiredNonBlocking ? { nonBlocking: true } : { nonBlocking: undefined }),
+            ...(desiredAskKind ? { askKind: desiredAskKind } : {}),
+            ...(desiredSawPostAskIdle ? { sawPostAskIdle: true } : { sawPostAskIdle: undefined }),
+          });
+          changed = true;
+        } else {
+          next.push(pq);
+        }
         keptKeys.add(pqKey);
-        if (!pq.nonBlocking) keptBlockingForSession = true;
+        if (!desiredNonBlocking) keptBlockingForSession = true;
       }
 
       if (!sessionVisible) {
@@ -10019,6 +10068,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           if (keptKeys.has(cardKey)) continue;
           if (!q.nonBlocking && keptBlockingForSession) continue;
           const histTs = resolveSnapshotAskEventTs(snapshot, q.toolUseId, eventId);
+          const askKind = resolveSnapshotAskKind(snapshot, q.toolUseId, eventId) ?? 'native';
+          const sawPostAskIdle = !q.nonBlocking && histTs !== undefined && latestIdleTs !== null && latestIdleTs >= histTs;
           pendingQuestionAtMapRef.current.set(cardKey, nowReconcile);
           if (histTs !== undefined) {
             pendingQuestionEventTsMapRef.current.set(cardKey, histTs);
@@ -10033,6 +10084,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
             questions: normalizeAskQuestionsPayload(q.questions),
             ...(typeof q.waitMs === 'number' ? { waitMs: q.waitMs } : {}),
             ...(q.nonBlocking ? { nonBlocking: true } : {}),
+            askKind,
+            ...(sawPostAskIdle ? { sawPostAskIdle: true } : {}),
           });
           keptKeys.add(cardKey);
           if (!q.nonBlocking) keptBlockingForSession = true;
@@ -10684,8 +10737,10 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                   if (tid) preservedToolUseIds.add(tid);
                 }
               }
+              // Never record unattributed human user.message as 'answered' — only pre-idle
+              // blocking dismissals record 'dismissed' so stale cache cannot resurrect the modal.
               if (keysToClose.size > 0) {
-                recordQuestionClosures(sessionName, [...keysToClose], 'answered', true);
+                recordQuestionClosures(sessionName, [...keysToClose], 'dismissed', true);
               }
               if (dismissedToolUseIds.size > 0 || userEventTs !== undefined) {
                 void clearDeliveredAskQuestionNotifications({
@@ -10706,16 +10761,36 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         const sessionName = typeof event.sessionId === 'string' ? event.sessionId : '';
         const resultToolUseId = extractToolResultIdentity(event.payload);
         if (sessionName && resultToolUseId) {
+          const surfacedAck = isMcpSurfacedAskResultPayload(event.payload);
+          const failedResult = isFailedToolResultPayload(event.payload);
+          const nativeAnswerText = readAnsweredNativeAskToolResultText(event.payload);
+          const resolveDisposition = (askKind?: 'native' | 'mcp' | 'mcp_fallback'): 'answered' | 'dismissed' | null => {
+            if (surfacedAck) return null;
+            if (askKind === 'mcp') return null;
+            if (askKind === 'mcp_fallback') return failedResult ? 'dismissed' : null;
+            return nativeAnswerText.length > 0 ? 'answered' : null;
+          };
           setPendingQuestions((prev) => {
-            const keysToClose = new Set<string>();
+            const answeredKeysToClose = new Set<string>();
+            const dismissedKeysToClose = new Set<string>();
             const next: PendingQuestion[] = [];
             let matched = false;
             for (const pq of prev) {
               if (pq.sessionName === sessionName && pq.toolUseId.trim() === resultToolUseId) {
-                matched = true;
                 const pqKey = getPendingQuestionKey(pq.sessionName, pq.toolUseId, pq.eventId);
+                const meta = askQuestionMetaByKeyRef.current.get(pqKey);
+                const disposition = resolveDisposition(pq.askKind ?? meta?.askKind);
+                if (!disposition) {
+                  next.push(pq);
+                  continue;
+                }
+                matched = true;
                 if (hasPendingQuestionIdentity(pq.toolUseId, pq.eventId)) {
-                  keysToClose.add(pqKey);
+                  if (disposition === 'dismissed') {
+                    dismissedKeysToClose.add(pqKey);
+                  } else {
+                    answeredKeysToClose.add(pqKey);
+                  }
                 }
                 historyPendingKeysRef.current.delete(pqKey);
                 pendingQuestionAtMapRef.current.delete(pqKey);
@@ -10728,9 +10803,15 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
             let matchedMeta = false;
             for (const [metaKey, meta] of askQuestionMetaByKeyRef.current) {
               if (meta.sessionName === sessionName && meta.toolUseId.trim() === resultToolUseId) {
+                const disposition = resolveDisposition(meta.askKind);
+                if (!disposition) continue;
                 matchedMeta = true;
                 if (hasPendingQuestionIdentity(meta.toolUseId, meta.eventId)) {
-                  keysToClose.add(metaKey);
+                  if (disposition === 'dismissed') {
+                    dismissedKeysToClose.add(metaKey);
+                  } else {
+                    answeredKeysToClose.add(metaKey);
+                  }
                 }
                 askQuestionMetaByKeyRef.current.delete(metaKey);
                 historyPendingKeysRef.current.delete(metaKey);
@@ -10739,10 +10820,14 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
               }
             }
             const pendingClearKey = JSON.stringify([targetServerId, sessionName, resultToolUseId]);
-            const matchedPendingClear = pendingNotificationClearsRef.current.delete(pendingClearKey);
+            const shouldClearPending = !surfacedAck && (nativeAnswerText.length > 0 || failedResult);
+            const matchedPendingClear = shouldClearPending && pendingNotificationClearsRef.current.delete(pendingClearKey);
             if (matched || matchedMeta || matchedPendingClear) {
-              if (keysToClose.size > 0) {
-                recordQuestionClosures(sessionName, [...keysToClose], 'answered', true);
+              if (answeredKeysToClose.size > 0) {
+                recordQuestionClosures(sessionName, [...answeredKeysToClose], 'answered', true);
+              }
+              if (dismissedKeysToClose.size > 0) {
+                recordQuestionClosures(sessionName, [...dismissedKeysToClose], 'dismissed', true);
               }
               void clearDeliveredAskQuestionNotifications({
                 serverId: targetServerId,
@@ -11181,6 +11266,10 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           const normalizedQuestions = liveAskQuestions ?? [];
           const toolUseId = resolveAskQuestionEventToolUseId(event);
           const nonBlockingAsk = isInteractiveNonBlockingAskEvent(event);
+          const askKind: 'native' | 'mcp' | 'mcp_fallback' = isAskToolCall
+            ? (isAsyncFallbackMcpAskToolCallEvent(event) ? 'mcp_fallback' : 'native')
+            : (event.payload?.mcpAskUser === true ? 'mcp' : 'native');
+          const waitMs = typeof event.payload.waitMs === 'number' ? event.payload.waitMs : undefined;
           const eventId = typeof event.eventId === 'string' && event.eventId.trim().length > 0
             ? event.eventId.trim()
             : undefined;
@@ -11189,7 +11278,10 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           const suppressAskPopup = isStaleLiveAskQuestionEvent(event);
           const liveEventTs = typeof event.ts === 'number' && Number.isFinite(event.ts) ? event.ts : undefined;
           if (!suppressAskPopup && !isDismissed) {
-            upsertAskQuestionMeta(event.sessionId, toolUseId, eventId, nonBlockingAsk, liveEventTs, Date.now());
+            upsertAskQuestionMeta(event.sessionId, toolUseId, eventId, nonBlockingAsk, liveEventTs, Date.now(), {
+              askKind,
+              ...(typeof waitMs === 'number' ? { waitMs } : {}),
+            });
           }
           if (suppressAskPopup && hasPendingQuestionIdentity(toolUseId, eventId)) {
             markSuppressedLiveAskKey(targetServerId, cardKey);
@@ -11218,8 +11310,10 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                     toolUseId,
                     ...(eventId ? { eventId } : {}),
                     questions: normalizedQuestions,
-                    ...(typeof event.payload.waitMs === 'number' ? { waitMs: event.payload.waitMs } : {}),
+                    ...(typeof waitMs === 'number' ? { waitMs } : {}),
                     ...(nonBlockingAsk ? { nonBlocking: true } : {}),
+                    askKind,
+                    ...(!nonBlockingAsk && existing.sawPostAskIdle ? { sawPostAskIdle: true } : {}),
                   });
                   updatedExisting = true;
                 } else if (!existing.nonBlocking && !nonBlockingAsk && existing.sessionName === event.sessionId) {
@@ -11240,8 +11334,9 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                   toolUseId,
                   ...(eventId ? { eventId } : {}),
                   questions: normalizedQuestions,
-                  ...(typeof event.payload.waitMs === 'number' ? { waitMs: event.payload.waitMs } : {}),
+                  ...(typeof waitMs === 'number' ? { waitMs } : {}),
                   ...(nonBlockingAsk ? { nonBlocking: true } : {}),
+                  askKind,
                 });
               }
               return next;
@@ -11294,8 +11389,23 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         // instant the question's tool call pauses the turn.
         if (isIdleSessionStateTimelineEvent(event)) {
           const now = Date.now();
+          for (const [metaKey, meta] of askQuestionMetaByKeyRef.current) {
+            if (meta.sessionName !== event.sessionId || meta.nonBlocking) continue;
+            const dismissMeta = shouldDismissPendingQuestion(
+              { sessionName: meta.sessionName, askedAt: meta.askedAt, waitMs: meta.waitMs },
+              { sessionId: event.sessionId, sessionIdle: true },
+              now,
+            );
+            if (dismissMeta) {
+              askQuestionMetaByKeyRef.current.delete(metaKey);
+            } else if (!meta.sawPostAskIdle) {
+              askQuestionMetaByKeyRef.current.set(metaKey, { ...meta, sawPostAskIdle: true });
+            }
+          }
           setPendingQuestions((prev) => {
-            const next = prev.filter((pq) => {
+            let changed = false;
+            const next: PendingQuestion[] = [];
+            for (const pq of prev) {
               const cardKey = getPendingQuestionKey(pq.sessionName, pq.toolUseId, pq.eventId);
               const dismiss = !pq.nonBlocking && shouldDismissPendingQuestion(
                 {
@@ -11310,10 +11420,17 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                 pendingQuestionAtMapRef.current.delete(cardKey);
                 pendingQuestionEventTsMapRef.current.delete(cardKey);
                 askQuestionMetaByKeyRef.current.delete(cardKey);
+                changed = true;
+                continue;
               }
-              return !dismiss;
-            });
-            return next.length === prev.length ? prev : next;
+              if (!pq.nonBlocking && pq.sessionName === event.sessionId && !pq.sawPostAskIdle) {
+                next.push({ ...pq, sawPostAskIdle: true });
+                changed = true;
+              } else {
+                next.push(pq);
+              }
+            }
+            return changed ? next : prev;
           });
         }
         if (event.type === 'user.message' && !event.sessionId.startsWith('deck_sub_')) {

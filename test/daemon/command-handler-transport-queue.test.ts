@@ -10155,6 +10155,70 @@ describe('handleWebCommand transport queue behavior', () => {
       }, serverLink as any);
       await flushAsync();
       expect(ackCalls('cmd-mcp-surfaced-ans')).toEqual([expect.objectContaining({ status: 'accepted', delivery: 'sent' })]);
+
+      // 7. Failed native tool.result shapes (provider status='error', timeline is_error: true, status: 'error') never close or falsely mark promoted native ask as answered
+      for (const [suffix, emitFailure] of [
+        ['provider_status_error', (id: string) => onToolCb?.('deck_transport_brain', { id, name: 'tool', status: 'error', output: 'aborted' })],
+        ['timeline_is_error', (id: string) => {
+          const evt = { eventId: `tr-err-${id}`, sessionId: 'deck_transport_brain', type: 'tool.result', payload: { toolCallId: id, is_error: true, output: 'aborted' } };
+          emittedHistory.push(evt);
+          for (const listener of timelineEmitterListeners) listener(evt);
+        }],
+        ['timeline_status_error', (id: string) => {
+          const evt = { eventId: `tr-err-${id}`, sessionId: 'deck_transport_brain', type: 'tool.result', payload: { toolCallId: id, status: 'error', output: 'aborted' } };
+          emittedHistory.push(evt);
+          for (const listener of timelineEmitterListeners) listener(evt);
+        }],
+      ] as const) {
+        const failedNativeId = `call_e2e_native_err_${suffix}`;
+        livePending = true;
+        onToolCb?.('deck_transport_brain', {
+          id: failedNativeId,
+          name: 'AskUserQuestion',
+          status: 'complete',
+          input: { questions: [{ question: `Native failed ${suffix}?`, options: [{ label: 'Retry' }] }] },
+        });
+        livePending = false;
+        onCompleteCb?.('deck_transport_brain', { id: `m-err-${suffix}`, sessionId: 'deck_transport_brain', kind: 'text', role: 'assistant', content: '', timestamp: Date.now(), status: 'complete' });
+        emitFailure(failedNativeId);
+
+        // First verify live ledger (before restart) accepts ask.answer
+        const liveCmdId = `cmd-native-err-live-${suffix}`;
+        handleWebCommand({
+          type: ASK_ANSWER_COMMAND,
+          sessionName: 'deck_transport_brain',
+          toolUseId: failedNativeId,
+          commandId: liveCmdId,
+          answer: 'Retry',
+        }, serverLink as any);
+        await flushAsync();
+        expect(ackCalls(liveCmdId)).toEqual([expect.objectContaining({ status: 'accepted', delivery: 'sent' })]);
+
+        // Also verify cold restart recovery on another promoted native question after failure
+        const coldId = `call_e2e_native_cold_${suffix}`;
+        livePending = true;
+        onToolCb?.('deck_transport_brain', {
+          id: coldId,
+          name: 'AskUserQuestion',
+          status: 'complete',
+          input: { questions: [{ question: `Native cold ${suffix}?`, options: [{ label: 'Retry' }] }] },
+        });
+        livePending = false;
+        onCompleteCb?.('deck_transport_brain', { id: `m-cold-${suffix}`, sessionId: 'deck_transport_brain', kind: 'text', role: 'assistant', content: '', timestamp: Date.now(), status: 'complete' });
+        emitFailure(coldId);
+
+        resetAskAnswerLedgerForTests();
+        const coldCmdId = `cmd-native-err-cold-${suffix}`;
+        handleWebCommand({
+          type: ASK_ANSWER_COMMAND,
+          sessionName: 'deck_transport_brain',
+          toolUseId: coldId,
+          commandId: coldCmdId,
+          answer: 'Retry',
+        }, serverLink as any);
+        await flushAsync();
+        expect(ackCalls(coldCmdId)).toEqual([expect.objectContaining({ status: 'accepted', delivery: 'sent' })]);
+      }
     });
   });
 

@@ -241,13 +241,26 @@ export class PendingQuestionRegistry<R> {
     const trimmedExpected = typeof expectedToolUseId === 'string' && expectedToolUseId.trim()
       ? expectedToolUseId.trim()
       : undefined;
-    if (!trimmedExpected || !entry.toolUseId) return true;
+    if (!trimmedExpected) return true;
     return entry.toolUseId === trimmedExpected;
   }
 
   /** ToolUseId associated with the active pending question, if any. */
   getPendingToolUseId(sessionId: string): string | undefined {
     return this.pending.get(sessionId)?.toolUseId;
+  }
+
+  /**
+   * Bind a concrete `toolUseId` onto an already-pending anonymous wait entry
+   * (when a provider hook such as `canUseTool` omitted `toolUseID` and the
+   * correlated stream `tool_use` frame arrives/claims it).
+   */
+  bindToolUseId(sessionId: string, toolUseId: string): boolean {
+    const entry = this.pending.get(sessionId);
+    const trimmed = toolUseId.trim();
+    if (!entry || entry.toolUseId || !trimmed) return false;
+    entry.toolUseId = trimmed;
+    return true;
   }
 
   /**

@@ -1093,6 +1093,55 @@ describe('resolveAskQuestionAnswerMap', () => {
       },
     ];
     expect(resolveAskQuestionAnswerMap(blockingThenIdleEvents).has('ask-block-idle')).toBe(false);
+    // Single post-idle unattributed user.message within waitMs preserves trailing blocking question
+    expect(findTrailingAskQuestion(blockingThenIdleEvents)?.toolUseId).toBe('tu-block-idle');
+    const blockingThenIdleSnap = collectHistoryAskQuestionSnapshot(blockingThenIdleEvents, { nowMs: t0 + 35_000 });
+    expect(blockingThenIdleSnap.trailing?.toolUseId).toBe('tu-block-idle');
+    expect(blockingThenIdleSnap.latestIdleTs).toBe(t0 + 8);
+    // Without post-idle turn completion, trailing unattributed user.message still clears findTrailingAskQuestion
+    expect(findTrailingAskQuestion([blockingThenIdleEvents[0]!, blockingThenIdleEvents[3]!])).toBeNull();
+    // Outside waitMs (> 120s) clears trailing blocking question
+    expect(findTrailingAskQuestion([
+      blockingThenIdleEvents[0]!,
+      blockingThenIdleEvents[2]!,
+      { ...blockingThenIdleEvents[3]!, ts: t0 + 125_000 },
+    ])).toBeNull();
+
+    // Promoted native ask followed by aborted/error tool.result variants remains pending and unanswered
+    const promotedNativeFailed = [
+      {
+        eventId: 'ask-nat-err-1',
+        type: 'ask.question',
+        ts: t0,
+        payload: { toolUseId: 'tu-nat-err-iserror', nonBlocking: true, questions: [{ question: 'Aborted 1?' }] },
+      },
+      {
+        eventId: 'tr-nat-err-1',
+        type: 'tool.result',
+        ts: t0 + 10,
+        payload: { toolCallId: 'tu-nat-err-iserror', is_error: true, output: 'aborted' },
+      },
+      {
+        eventId: 'ask-nat-err-2',
+        type: 'ask.question',
+        ts: t0 + 20,
+        payload: { toolUseId: 'tu-nat-err-status', nonBlocking: true, questions: [{ question: 'Aborted 2?' }] },
+      },
+      {
+        eventId: 'tr-nat-err-2',
+        type: 'tool.result',
+        ts: t0 + 30,
+        payload: { toolCallId: 'tu-nat-err-status', status: 'error', output: 'aborted' },
+      },
+    ];
+    expect(findPendingAsyncQuestions(promotedNativeFailed, { nowMs: t0 + 1_000 }).map((q) => q.toolUseId)).toEqual([
+      'tu-nat-err-iserror',
+      'tu-nat-err-status',
+    ]);
+    const errSnap = collectHistoryAskQuestionSnapshot(promotedNativeFailed, { nowMs: t0 + 1_000 });
+    expect(errSnap.answeredToolIds.size).toBe(0);
+    expect(errSnap.completedToolIds.size).toBe(0);
+    expect(resolveAskQuestionAnswerMap(promotedNativeFailed).size).toBe(0);
 
     // Same eventId promoted to nonBlocking: true + matching native tool.result -> answered and closed
     const nativeAnsweredEvents = [

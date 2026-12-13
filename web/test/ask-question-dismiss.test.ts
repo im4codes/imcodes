@@ -197,6 +197,12 @@ describe('getPendingQuestionKey & hasPendingQuestionIdentity', () => {
         undefined,
         undefined,
       )).toBe(false);
+      expect(shouldDismissBlockingQuestionOnUserMessage(
+        { ...blocking, sawPostAskIdle: true },
+        { sessionId: 'deck_alpha_brain', ts: 9_999 },
+        1_000,
+        1_000,
+      )).toBe(false);
     });
   });
 });

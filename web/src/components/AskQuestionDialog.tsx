@@ -18,6 +18,10 @@ export interface PendingQuestion {
   /** ms the model pauses for an answer before self-continuing (drives the countdown). */
   waitMs?: number;
   nonBlocking?: boolean;
+  /** Origin kind of this prompt: native tool_use pause vs MCP ask_user vs fallback tool.call. */
+  askKind?: 'native' | 'mcp' | 'mcp_fallback';
+  /** True once a post-ask idle occurred while still within the blocking wait window. */
+  sawPostAskIdle?: boolean;
 }
 
 export interface AskQuestionDeckItem {

@@ -3774,6 +3774,114 @@ describe('ClaudeCodeSdkProvider', () => {
       await provider.disconnect();
     }
   });
+
+  it('binds stream AskUserQuestion toolUseId when canUseTool omits opts.toolUseID in both stream-first and canUseTool-first orders', async () => {
+    const provider = new ClaudeCodeSdkProvider();
+    await provider.connect({});
+    const tools: Array<{ id: string; name: string; status: string; nonBlocking?: boolean; hasPendingAtEmit: boolean }> = [];
+    provider.onToolCall((sid, tool) => {
+      tools.push({
+        id: tool.id,
+        name: tool.name,
+        status: tool.status,
+        nonBlocking: tool.nonBlocking,
+        hasPendingAtEmit: provider.hasPendingQuestion(sid, tool.id),
+      });
+    });
+
+    try {
+      const qStreamFirst = { questions: [{ question: 'Stream first?', options: [{ label: 'Yes' }] }] };
+      sdkMock.setWaitForClose(true);
+      sdkMock.setNextMessages([
+        { type: 'system', subtype: 'init', session_id: 'sess-omit-1', model: 'claude-sonnet-4-6' },
+        { type: 'stream_event', event: { type: 'content_block_start', index: 0, content_block: { type: 'tool_use', id: 'tu-stream-first', name: 'AskUserQuestion', input: {} } } },
+        { type: 'stream_event', event: { type: 'content_block_delta', index: 0, delta: { type: 'input_json_delta', partial_json: JSON.stringify(qStreamFirst) } } },
+        { type: 'stream_event', event: { type: 'content_block_stop', index: 0 } },
+      ]);
+      await provider.createSession({
+        sessionKey: 'route-omit-1',
+        sessionName: 'deck_claude_omit_1',
+        cwd: '/tmp/project',
+        resumeId: 'sess-omit-1',
+      });
+      await provider.send('route-omit-1', 'stream first');
+      await flush();
+      expect(tools.filter((t) => t.id === 'tu-stream-first' && t.status === 'complete')).toHaveLength(0);
+
+      const canUseTool1 = sdkMock.runs[0]!.options.canUseTool as (
+        name: string,
+        input: Record<string, unknown>,
+        opts: { signal?: AbortSignal; toolUseID?: string },
+      ) => Promise<Record<string, unknown>>;
+      const pending1 = canUseTool1('AskUserQuestion', qStreamFirst, {});
+      await flush();
+
+      expect(tools.filter((t) => t.id === 'tu-stream-first' && t.status === 'complete')).toEqual([
+        { id: 'tu-stream-first', name: 'AskUserQuestion', status: 'complete', nonBlocking: undefined, hasPendingAtEmit: true },
+      ]);
+      expect(provider.hasPendingQuestion('route-omit-1', 'tu-stream-first')).toBe(true);
+      expect(provider.hasPendingQuestion('route-omit-1', 'wrong-id')).toBe(false);
+      expect(provider.resolvePendingQuestion('deck_claude_omit_1', 'No', 'wrong-id')).toBe('mismatch');
+      expect(provider.resolvePendingQuestion('deck_claude_omit_1', 'Yes', 'tu-stream-first')).toBe('resolved');
+      await expect(pending1).resolves.toEqual({ behavior: 'deny', message: 'Yes', interrupt: false });
+      sdkMock.runs[0]!.resolveClose?.();
+      await flush();
+
+      // Order 2: canUseTool fires with opts.toolUseID omitted BEFORE any stream tool_use block arrives
+      const qCanUseFirst = { questions: [{ question: 'CanUseTool first?', options: [{ label: 'Proceed' }] }] };
+      sdkMock.setNextMessages([
+        { type: 'system', subtype: 'init', session_id: 'sess-omit-2', model: 'claude-sonnet-4-6' },
+      ]);
+      await provider.createSession({
+        sessionKey: 'route-omit-2',
+        sessionName: 'deck_claude_omit_2',
+        cwd: '/tmp/project',
+        resumeId: 'sess-omit-2',
+      });
+      await provider.send('route-omit-2', 'canusetool first');
+      await flush();
+
+      const canUseTool2 = sdkMock.runs[1]!.options.canUseTool as (
+        name: string,
+        input: Record<string, unknown>,
+        opts: { signal?: AbortSignal; toolUseID?: string },
+      ) => Promise<Record<string, unknown>>;
+      const pending2 = canUseTool2('AskUserQuestion', qCanUseFirst, {});
+      await flush();
+
+      const handleMsg = (provider as unknown as {
+        sessions: Map<string, { turnGeneration: number }>;
+        handleMessage: (sid: string, st: unknown, msg: unknown, turnGeneration: number) => void;
+      });
+      const st2 = handleMsg.sessions.get('route-omit-2')!;
+      handleMsg.handleMessage('route-omit-2', st2, {
+        type: 'stream_event',
+        event: { type: 'content_block_start', index: 0, content_block: { type: 'tool_use', id: 'tu-canuse-first', name: 'AskUserQuestion', input: {} } },
+      }, st2.turnGeneration);
+      handleMsg.handleMessage('route-omit-2', st2, {
+        type: 'stream_event',
+        event: { type: 'content_block_delta', index: 0, delta: { type: 'input_json_delta', partial_json: JSON.stringify(qCanUseFirst) } },
+      }, st2.turnGeneration);
+      handleMsg.handleMessage('route-omit-2', st2, {
+        type: 'stream_event',
+        event: { type: 'content_block_stop', index: 0 },
+      }, st2.turnGeneration);
+      await flush();
+
+      expect(tools.filter((t) => t.id === 'tu-canuse-first' && t.status === 'complete')).toEqual([
+        { id: 'tu-canuse-first', name: 'AskUserQuestion', status: 'complete', nonBlocking: undefined, hasPendingAtEmit: true },
+      ]);
+      expect(provider.hasPendingQuestion('route-omit-2', 'tu-canuse-first')).toBe(true);
+      expect(provider.resolvePendingQuestion('deck_claude_omit_2', 'wrong', 'mismatch')).toBe('mismatch');
+      expect(provider.resolvePendingQuestion('deck_claude_omit_2', 'Proceed', 'tu-canuse-first')).toBe('resolved');
+      await expect(pending2).resolves.toEqual({ behavior: 'deny', message: 'Proceed', interrupt: false });
+      sdkMock.runs[1]!.resolveClose?.();
+      await flush();
+    } finally {
+      sdkMock.setWaitForClose(false);
+      await provider.disconnect();
+    }
+  });
 });
 
 type ToolEventSnapshot = { name: string; status: string; input: unknown; output?: unknown; detail?: unknown };

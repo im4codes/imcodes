@@ -103,6 +103,8 @@ export function findTrailingAskQuestionWithBoundary(
   const completedToolIds = new Set<string>();
   let sawUnidentifiedToolResult = false;
   const trailingAssistantTextTs: number[] = [];
+  let trailingUnattributedUserTs: number | null = null;
+  let sawIdleBeforeTrailingUser = false;
   for (let i = events.length - 1; i >= floor; i--) {
     const event = events[i];
     if (event.hidden || isNonBlockingAskQuestion(event)) continue;
@@ -113,7 +115,14 @@ export function findTrailingAskQuestionWithBoundary(
     ) {
       return { question: null, stopIndex: i };
     }
+    if (event.type === 'session.state' && event.payload?.state === 'idle') {
+      if (trailingUnattributedUserTs !== null) {
+        sawIdleBeforeTrailingUser = true;
+      }
+      continue;
+    }
     if (event.type === 'tool.result') {
+      if (isMcpSurfacedAskResultPayload(event.payload)) continue;
       const id = extractToolResultIdentity(event.payload);
       if (id) {
         completedToolIds.add(id);
@@ -128,6 +137,9 @@ export function findTrailingAskQuestionWithBoundary(
       if (event.payload?._merged === true || event.payload?._toolFailed === true) return { question: null, stopIndex: i };
       if (excludePushSuppressed && isAskQuestionPushSuppressed(event)) return { question: null, stopIndex: i };
       if (!isWithinPreAskFlushWindow(event.ts, trailingAssistantTextTs)) return { question: null, stopIndex: i };
+      if (!isWithinPostIdleUserWaitWindow(event, trailingUnattributedUserTs, sawIdleBeforeTrailingUser)) {
+        return { question: null, stopIndex: i };
+      }
       const toolUseId = resolveAskQuestionEventToolUseId(event);
       if ((toolUseId && completedToolIds.has(toolUseId)) || sawUnidentifiedToolResult) return { question: null, stopIndex: i };
       return {
@@ -142,6 +154,18 @@ export function findTrailingAskQuestionWithBoundary(
     }
     if (!isUserVisible(event)) continue;
     if (event.type === 'user.message' && !isHumanUserMessage(event)) continue;
+    if (event.type === 'user.message') {
+      if (
+        readUserMessageAskToolUseId(event.payload)
+        || trailingUnattributedUserTs !== null
+        || typeof event.ts !== 'number'
+        || !Number.isFinite(event.ts)
+      ) {
+        return { question: null, stopIndex: i };
+      }
+      trailingUnattributedUserTs = event.ts;
+      continue;
+    }
     if (event.type === 'assistant.text') {
       if (typeof event.ts !== 'number' || !Number.isFinite(event.ts)) return { question: null, stopIndex: i };
       trailingAssistantTextTs.push(event.ts);
@@ -150,6 +174,9 @@ export function findTrailingAskQuestionWithBoundary(
     if (event.type !== 'ask.question') return { question: null, stopIndex: i }; // a later visible message → not waiting
     if (excludePushSuppressed && isAskQuestionPushSuppressed(event)) return { question: null, stopIndex: i };
     if (!isWithinPreAskFlushWindow(event.ts, trailingAssistantTextTs)) return { question: null, stopIndex: i };
+    if (!isWithinPostIdleUserWaitWindow(event, trailingUnattributedUserTs, sawIdleBeforeTrailingUser)) {
+      return { question: null, stopIndex: i };
+    }
     const questions = normalizeAskQuestionsPayload(event.payload?.questions);
     if (questions.length === 0) return { question: null, stopIndex: i };
     const toolUseId = resolveAskQuestionEventToolUseId(event);
@@ -165,6 +192,20 @@ export function findTrailingAskQuestionWithBoundary(
     };
   }
   return { question: null, stopIndex: -1 };
+}
+
+function isWithinPostIdleUserWaitWindow(
+  askEvent: MinimalEvent,
+  trailingUnattributedUserTs: number | null,
+  sawIdleBeforeTrailingUser: boolean,
+): boolean {
+  if (trailingUnattributedUserTs === null) return true;
+  if (!sawIdleBeforeTrailingUser) return false;
+  const waitMs = askEvent.payload?.waitMs;
+  if (typeof waitMs !== 'number' || !Number.isFinite(waitMs) || waitMs <= 0) return false;
+  if (typeof askEvent.ts !== 'number' || !Number.isFinite(askEvent.ts)) return false;
+  const delta = trailingUnattributedUserTs - askEvent.ts;
+  return delta >= 0 && delta <= waitMs;
 }
 
 export function findTrailingAskQuestion(
@@ -275,8 +316,32 @@ export interface HistoryAskQuestionSnapshot {
   latestHumanTerminalTs: number | null;
   /** Highest finite `event.ts` across visible non-streaming `assistant.text` events. */
   latestAssistantTerminalTs: number | null;
+  /** Highest finite `event.ts` across `session.state: 'idle'` events. */
+  latestIdleTs?: number | null;
   /** Original daemon `event.ts` keyed by ask identity token (`tool:<id>` / `event:<id>`). */
   askEventTsByIdentity?: ReadonlyMap<string, number>;
+  /** Prompt origin kind keyed by ask identity token (`tool:<id>` / `event:<id>`). */
+  askKindsByIdentity?: ReadonlyMap<string, 'native' | 'mcp' | 'mcp_fallback'>;
+}
+
+export function resolveSnapshotAskKind(
+  snapshot: Pick<HistoryAskQuestionSnapshot, 'askKindsByIdentity'>,
+  toolUseId: string,
+  eventId?: string,
+): 'native' | 'mcp' | 'mcp_fallback' | undefined {
+  const map = snapshot.askKindsByIdentity;
+  if (!map) return undefined;
+  const trimmedTool = toolUseId.trim();
+  if (trimmedTool) {
+    const byTool = map.get(`tool:${trimmedTool}`);
+    if (byTool) return byTool;
+  }
+  const trimmedEvent = typeof eventId === 'string' ? eventId.trim() : '';
+  if (trimmedEvent) {
+    const byEvent = map.get(`event:${trimmedEvent}`);
+    if (byEvent) return byEvent;
+  }
+  return undefined;
 }
 
 export function resolveSnapshotAskEventTs(
@@ -299,27 +364,37 @@ export function resolveSnapshotAskEventTs(
   return undefined;
 }
 
+function resolveAskEventKind(event: MinimalEvent): 'native' | 'mcp' | 'mcp_fallback' {
+  if (event.type === 'tool.call' && isAsyncFallbackMcpAskToolCallEvent(event)) return 'mcp_fallback';
+  if (event.type === 'ask.question' && event.payload?.mcpAskUser === true) return 'mcp';
+  return 'native';
+}
+
 function addSeenAskIdentity(
   seen: Set<string>,
   event: MinimalEvent,
   askEventTsByIdentity?: Map<string, number>,
+  askKindsByIdentity?: Map<string, 'native' | 'mcp' | 'mcp_fallback'>,
 ): void {
   if (event.hidden) return;
   if (event.type !== 'ask.question' && !(event.type === 'tool.call' && isAskQuestionToolCallPayload(event.payload))) {
     return;
   }
   const ts = typeof event.ts === 'number' && Number.isFinite(event.ts) ? event.ts : undefined;
+  const kind = resolveAskEventKind(event);
   const toolUseId = resolveAskQuestionEventToolUseId(event);
   if (toolUseId) {
     const token = `tool:${toolUseId}`;
     seen.add(token);
     if (ts !== undefined) askEventTsByIdentity?.set(token, ts);
+    askKindsByIdentity?.set(token, kind);
   }
   const eventId = typeof event.eventId === 'string' ? event.eventId.trim() : '';
   if (eventId) {
     const token = `event:${eventId}`;
     seen.add(token);
     if (ts !== undefined) askEventTsByIdentity?.set(token, ts);
+    askKindsByIdentity?.set(token, kind);
   }
 }
 
@@ -329,12 +404,14 @@ export function collectHistoryAskQuestionSnapshot(
 ): HistoryAskQuestionSnapshot {
   const seenIdentities = new Set<string>();
   const askEventTsByIdentity = new Map<string, number>();
+  const askKindsByIdentity = new Map<string, 'native' | 'mcp' | 'mcp_fallback'>();
   const completedToolIds = new Set<string>();
   let latestHumanTerminalTs: number | null = null;
   let latestAssistantTerminalTs: number | null = null;
+  let latestIdleTs: number | null = null;
   for (const event of events) {
     if (event.hidden) continue;
-    addSeenAskIdentity(seenIdentities, event, askEventTsByIdentity);
+    addSeenAskIdentity(seenIdentities, event, askEventTsByIdentity, askKindsByIdentity);
     const ts = typeof event.ts === 'number' && Number.isFinite(event.ts) ? event.ts : null;
     if (
       event.type === 'session.state'
@@ -346,9 +423,19 @@ export function collectHistoryAskQuestionSnapshot(
       }
       continue;
     }
+    if (event.type === 'session.state' && event.payload?.state === 'idle') {
+      if (ts !== null && (latestIdleTs === null || ts > latestIdleTs)) {
+        latestIdleTs = ts;
+      }
+      continue;
+    }
     if (event.type === 'tool.result') {
+      if (isMcpSurfacedAskResultPayload(event.payload)) continue;
       const id = extractToolResultIdentity(event.payload);
       if (id) {
+        const askKind = askKindsByIdentity.get(`tool:${id}`);
+        if (askKind === 'mcp') continue;
+        if (askKind !== 'mcp_fallback' && isFailedToolResultPayload(event.payload)) continue;
         completedToolIds.add(id);
       } else if (ts !== null && (latestHumanTerminalTs === null || ts > latestHumanTerminalTs)) {
         latestHumanTerminalTs = ts;
@@ -379,7 +466,9 @@ export function collectHistoryAskQuestionSnapshot(
     completedToolIds,
     latestHumanTerminalTs,
     latestAssistantTerminalTs,
+    latestIdleTs,
     askEventTsByIdentity,
+    askKindsByIdentity,
   };
 }
 
