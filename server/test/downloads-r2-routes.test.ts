@@ -1426,17 +1426,97 @@ describe('two-channel R2 distribution, /api/downloads/latest, and Linux/macOS RD
       mode: 'redirect',
       url: 'https://github.com/im4codes/imcodes/releases/latest',
     });
+
+    // Quoted leading/trailing spaces must NOT be trimmed into a valid filename
+    invalidateR2ReleaseManifestCache();
+    setR2ManifestFetchForTests(async () => new Response("path: ' IM.codes-Setup-0.1.47-x64.exe '\n", { status: 200 }));
+    const quotedSpaceRes = await masterApp.request('/api/downloads/latest/pc-app-win?resolve=json');
+    expect(quotedSpaceRes.status).toBe(200);
+    expect(await quotedSpaceRes.json()).toEqual({
+      ok: true,
+      mode: 'redirect',
+      url: 'https://github.com/im4codes/imcodes/releases/latest',
+    });
+
+    // Unindented YAML block sequence in files: resolves .dmg properly and validates unsafe items
+    invalidateR2ReleaseManifestCache();
+    setR2ManifestFetchForTests(async () => new Response(
+      [
+        'files:',
+        '- url: IM.codes-0.2.3-universal.dmg',
+        '- url: IM.codes-0.2.3-universal.zip',
+        'path: IM.codes-0.2.3-universal.zip',
+      ].join('\n'),
+      { status: 200 },
+    ));
+    const unindentedMacRes = await masterApp.request('/api/downloads/latest/pc-app-mac?resolve=json');
+    expect(unindentedMacRes.status).toBe(200);
+    expect(await unindentedMacRes.json()).toEqual({
+      ok: true,
+      mode: 'redirect',
+      url: 'https://dl.im.codes/pc-app/IM.codes-0.2.3-universal.dmg',
+    });
+
+    invalidateR2ReleaseManifestCache();
+    setR2ManifestFetchForTests(async () => new Response(
+      [
+        'files:',
+        '- url: ../evil.dmg',
+        'path: IM.codes-0.2.3-universal.zip',
+      ].join('\n'),
+      { status: 200 },
+    ));
+    const unindentedUnsafeRes = await masterApp.request('/api/downloads/latest/pc-app-mac?resolve=json');
+    expect(unindentedUnsafeRes.status).toBe(200);
+    expect(await unindentedUnsafeRes.json()).toEqual({
+      ok: true,
+      mode: 'redirect',
+      url: 'https://github.com/im4codes/imcodes/releases/latest',
+    });
+
+    // Inline YAML flow list in files: resolves .dmg properly and fails closed on unsafe/unrecognized shapes
+    invalidateR2ReleaseManifestCache();
+    setR2ManifestFetchForTests(async () => new Response(
+      'files: [{ url: IM.codes-0.2.4-universal.dmg }, { url: IM.codes-0.2.4-universal.zip }]\npath: IM.codes-0.2.4-universal.zip\n',
+      { status: 200 },
+    ));
+    const inlineMacRes = await masterApp.request('/api/downloads/latest/pc-app-mac?resolve=json');
+    expect(inlineMacRes.status).toBe(200);
+    expect(await inlineMacRes.json()).toEqual({
+      ok: true,
+      mode: 'redirect',
+      url: 'https://dl.im.codes/pc-app/IM.codes-0.2.4-universal.dmg',
+    });
+
+    invalidateR2ReleaseManifestCache();
+    setR2ManifestFetchForTests(async () => new Response(
+      'files: [{ url: " IM.codes-0.2.4-universal.dmg" }]\npath: IM.codes-0.2.4-universal.zip\n',
+      { status: 200 },
+    ));
+    const inlineUnsafeRes = await masterApp.request('/api/downloads/latest/pc-app-mac?resolve=json');
+    expect(inlineUnsafeRes.status).toBe(200);
+    expect(await inlineUnsafeRes.json()).toEqual({
+      ok: true,
+      mode: 'redirect',
+      url: 'https://github.com/im4codes/imcodes/releases/latest',
+    });
   });
 
-  it('rejects unsafe or mismatched filenames in pc-app YAML manifests', () => {
+  it('rejects unsafe, padded-space, unrecognized-shape, or mismatched filenames in pc-app YAML manifests', () => {
     expect(parsePcAppYamlManifestFilename('path: ../evil.exe', 'win')).toBeNull();
     expect(parsePcAppYamlManifestFilename('path: sub/IM.codes-Setup-1.0.0.exe', 'win')).toBeNull();
     expect(parsePcAppYamlManifestFilename('path: sub\\IM.codes-Setup-1.0.0.exe', 'win')).toBeNull();
     expect(parsePcAppYamlManifestFilename('path: https://evil.com/app.exe', 'win')).toBeNull();
     expect(parsePcAppYamlManifestFilename('path: IM.codes-Setup.exe?x=1', 'win')).toBeNull();
     expect(parsePcAppYamlManifestFilename('path: "IM.codes Setup.exe"', 'win')).toBeNull();
+    expect(parsePcAppYamlManifestFilename("path: ' IM.codes-Setup-0.1.47-x64.exe '", 'win')).toBeNull();
+    expect(parsePcAppYamlManifestFilename('path: "IM.codes-Setup-0.1.47-x64.exe "', 'win')).toBeNull();
     expect(parsePcAppYamlManifestFilename('path: IM.codes-Setup.exe.blockmap', 'win')).toBeNull();
     expect(parsePcAppYamlManifestFilename('files:\n  - url: ../evil.dmg\npath: IM.codes-1.0.0.zip', 'mac')).toBeNull();
+    expect(parsePcAppYamlManifestFilename('files:\n- url: " IM.codes-1.0.0.dmg"\npath: IM.codes-1.0.0.zip', 'mac')).toBeNull();
+    expect(parsePcAppYamlManifestFilename('files: ["IM.codes-1.0.0.dmg"]\npath: IM.codes-1.0.0.zip', 'mac')).toBeNull();
+    expect(parsePcAppYamlManifestFilename('files: "IM.codes-1.0.0.dmg"\npath: IM.codes-1.0.0.zip', 'mac')).toBeNull();
+    expect(parsePcAppYamlManifestFilename('path: IM.codes-Setup.exe\npath: ../evil.exe', 'win')).toBeNull();
     expect(parsePcAppYamlManifestFilename('path: IM.codes-1.0.0.exe', 'mac')).toBeNull();
     expect(parsePcAppYamlManifestFilename('path: IM.codes-1.0.0.dmg', 'win')).toBeNull();
     expect(parsePcAppYamlManifestFilename('', 'mac')).toBeNull();

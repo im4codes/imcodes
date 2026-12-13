@@ -1,5 +1,6 @@
 import { lstat, open } from 'node:fs/promises';
 import { join } from 'node:path';
+import { parse as parseYaml } from 'yaml';
 import type { EnvConfig } from '../env.js';
 import logger from '../util/logger.js';
 import { presignR2Artifact, r2CredentialsFromEnv } from './r2-relay.js';
@@ -709,28 +710,13 @@ export function resolveGitHubReleasesUrl(
   return channel === 'dev' ? `${baseUrl}/${repo}/releases` : `${baseUrl}/${repo}/releases/latest`;
 }
 
-function stripYamlScalar(raw: string): string | null {
-  const trimmed = raw.trim();
-  if (!trimmed) return null;
-  const quote = trimmed[0];
-  if (quote === '\'' || quote === '"') {
-    const closeIdx = trimmed.indexOf(quote, 1);
-    if (closeIdx === -1) return null;
-    const trailing = trimmed.slice(closeIdx + 1).trim();
-    if (trailing && !trailing.startsWith('#')) return null;
-    return trimmed.slice(1, closeIdx).trim() || null;
-  }
-  const commentIdx = trimmed.search(/\s+#/u);
-  const unquoted = (commentIdx === -1 ? trimmed : trimmed.slice(0, commentIdx)).trim();
-  return unquoted || null;
-}
-
-function parseSafeFlatFilename(rawScalar: string): string | null {
-  const value = stripYamlScalar(rawScalar);
-  if (!value || value.includes('..') || !SAFE_FLAT_FILENAME_RE.test(value)) {
+function validateSafeFlatFilename(rawValue: unknown): string | null {
+  if (typeof rawValue !== 'string') return null;
+  // Intentionally do NOT trim: quoted whitespace (e.g. ' IM.codes-Setup.exe ') must fail closed.
+  if (!rawValue || rawValue.includes('..') || !SAFE_FLAT_FILENAME_RE.test(rawValue)) {
     return null;
   }
-  return value;
+  return rawValue;
 }
 
 export function parsePcAppYamlManifestFilename(
@@ -738,38 +724,33 @@ export function parsePcAppYamlManifestFilename(
   platform: PcAppDownloadPlatform,
 ): string | null {
   if (!rawYaml.trim()) return null;
+  let parsed: unknown;
+  try {
+    parsed = parseYaml(rawYaml);
+  } catch {
+    return null;
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return null;
+  }
+  const doc = parsed as Record<string, unknown>;
+
   let pathCandidate: string | null = null;
+  if (doc.path !== undefined) {
+    pathCandidate = validateSafeFlatFilename(doc.path);
+    if (!pathCandidate) return null;
+  }
+
   const fileUrlCandidates: string[] = [];
-  let inFilesSection = false;
-
-  for (const line of rawYaml.split(/\r?\n/u)) {
-    const trimmed = line.trim();
-    if (!trimmed || trimmed.startsWith('#')) continue;
-
-    if (!/^\s/u.test(line)) {
-      const pathMatch = /^path\s*:\s*(.*)$/u.exec(line);
-      if (pathMatch) {
-        const parsed = parseSafeFlatFilename(pathMatch[1] ?? '');
-        if (!parsed) return null;
-        pathCandidate = parsed;
-        inFilesSection = false;
-        continue;
+  if (doc.files !== undefined) {
+    if (!Array.isArray(doc.files)) return null;
+    for (const item of doc.files) {
+      if (!item || typeof item !== 'object' || Array.isArray(item)) {
+        return null;
       }
-      if (/^files\s*:\s*(?:\[\s*\])?\s*(?:#.*)?$/u.test(line)) {
-        inFilesSection = !line.includes('[]');
-        continue;
-      }
-      inFilesSection = false;
-      continue;
-    }
-
-    if (inFilesSection) {
-      const urlMatch = /^\s+(?:-\s*)?url\s*:\s*(.+)$/u.exec(line);
-      if (urlMatch) {
-        const parsed = parseSafeFlatFilename(urlMatch[1] ?? '');
-        if (!parsed) return null;
-        fileUrlCandidates.push(parsed);
-      }
+      const url = validateSafeFlatFilename((item as Record<string, unknown>).url);
+      if (!url) return null;
+      fileUrlCandidates.push(url);
     }
   }
 
