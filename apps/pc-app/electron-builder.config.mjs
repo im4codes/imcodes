@@ -15,6 +15,8 @@ export const PC_APP_AFTER_SIGN_HOOK = resolve(PC_APP_DIR, 'scripts', 'after-sign
 export const PC_APP_WIN_SIGN_HOOK = resolve(PC_APP_DIR, 'scripts', 'win-sign.mjs');
 export const PC_APP_MAC_ENTITLEMENTS = resolve(PC_APP_DIR, 'build', 'entitlements.mac.plist');
 export const PC_APP_MAC_ENTITLEMENTS_INHERIT = resolve(PC_APP_DIR, 'build', 'entitlements.mac.inherit.plist');
+export const PC_APP_MAC_LPROJ_DIR = resolve(PC_APP_DIR, 'build', 'lproj');
+export const PC_APP_WIN_INSTALLER_NSH = resolve(PC_APP_DIR, 'build', 'installer.nsh');
 export const PC_APP_MAC_ICON = resolve(PC_APP_DIR, 'build', 'icon.icns');
 export const PC_APP_WIN_ICON = resolve(PC_APP_DIR, 'build', 'icon.ico');
 export const PC_APP_PNG_ICON = resolve(PC_APP_DIR, 'build', 'icon.png');
@@ -154,6 +156,8 @@ export function createPcAppElectronBuilderConfig({
       entitlements: PC_APP_MAC_ENTITLEMENTS,
       entitlementsInherit: PC_APP_MAC_ENTITLEMENTS_INHERIT,
       extendInfo: {
+        LSHasLocalizedDisplayName: true,
+        CFBundleLocalizations: ['en', 'zh-Hans', 'zh-Hant'],
         NSMicrophoneUsageDescription: 'IM.codes needs microphone access for voice dictation and audio input.',
         NSSpeechRecognitionUsageDescription: 'IM.codes needs speech recognition access to transcribe your voice in chat.',
       },
@@ -167,6 +171,10 @@ export function createPcAppElectronBuilderConfig({
       extraResources: [
         {
           from: macStageDir,
+          to: '.',
+        },
+        {
+          from: PC_APP_MAC_LPROJ_DIR,
           to: '.',
         },
       ],
@@ -193,6 +201,7 @@ export function createPcAppElectronBuilderConfig({
       oneClick: false,
       perMachine: false,
       allowToChangeInstallationDirectory: true,
+      include: PC_APP_WIN_INSTALLER_NSH,
       artifactName: 'IM.codes-Setup-${version}-${arch}.${ext}',
     },
   };

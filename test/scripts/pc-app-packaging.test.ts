@@ -32,11 +32,15 @@ import {
   createPcAppElectronBuilderConfig,
   DEFAULT_PC_APP_UPDATE_URL,
   PC_APP_AFTER_SIGN_HOOK,
+  PC_APP_BUNDLE_ID,
   PC_APP_MAC_ICON,
+  PC_APP_MAC_LPROJ_DIR,
   PC_APP_MAC_MLX_BINARY,
   PC_APP_MAC_NESTED_BINARIES,
   PC_APP_PNG_ICON,
+  PC_APP_PRODUCT_NAME,
   PC_APP_WIN_ICON,
+  PC_APP_WIN_INSTALLER_NSH,
   PC_APP_WIN_SIGN_HOOK,
   resolveMacosSigningOptions,
   resolvePcAppUpdateUrl,
@@ -260,6 +264,13 @@ describe('PC App V1 Phase D packaging, afterSign, and verification', () => {
     expect(PC_APP_MAC_NESTED_BINARIES).toEqual(releaseCfg.mac.binaries);
     expect(releaseCfg.mac.extendInfo.NSMicrophoneUsageDescription).toBeTruthy();
     expect(releaseCfg.mac.extendInfo.NSSpeechRecognitionUsageDescription).toBeTruthy();
+    expect(releaseCfg.mac.extendInfo.LSHasLocalizedDisplayName).toBe(true);
+    expect(releaseCfg.mac.extendInfo.CFBundleLocalizations).toEqual(['en', 'zh-Hans', 'zh-Hant']);
+    expect(releaseCfg.mac.extraResources).toContainEqual({ from: PC_APP_MAC_LPROJ_DIR, to: '.' });
+    expect(releaseCfg.productName).toBe(PC_APP_PRODUCT_NAME);
+    expect(releaseCfg.appId).toBe(PC_APP_BUNDLE_ID);
+    expect(releaseCfg.win.executableName).toBe('IM.codes');
+    expect(releaseCfg.nsis.include).toBe(PC_APP_WIN_INSTALLER_NSH);
     const entitlementsMac = readFileSync('apps/pc-app/build/entitlements.mac.plist', 'utf8');
     const entitlementsInherit = readFileSync('apps/pc-app/build/entitlements.mac.inherit.plist', 'utf8');
     expect(entitlementsMac).toContain('com.apple.security.device.audio-input');
