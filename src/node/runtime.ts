@@ -139,7 +139,6 @@ import {
 } from '../../shared/remote-desktop-local-management.js';
 import { buildLocalPanelExtras } from './local-panel-extras.js';
 import { probeMacosAppFullDiskAccess } from './macos-fs-delegate-client.js';
-import { probeFullDiskAccess } from '../util/macos-full-disk-access.js';
 import { CLOCK_SYNC_FIELD, ServerClockEstimator } from '../../shared/clock-sync.js';
 import {
   REMOTE_DESKTOP_CAPTURE_CAPABILITY,
@@ -494,6 +493,8 @@ export interface ControlledNodeRuntimeOptions {
     fullDiskAccess: RemoteDesktopLocalPermissionState;
     daemonFullDiskAccess?: RemoteDesktopLocalPermissionState;
   }>;
+  /** Reads the active Coding Daemon process's own verified macOS FDA status (`fda-status.json`), never this node's FDA. */
+  readDaemonFullDiskAccess?: () => Promise<RemoteDesktopLocalPermissionState>;
 }
 
 export interface ControlledNodeRuntimeClient extends AuthenticatedWebSocketClient {
@@ -2748,7 +2749,9 @@ export function createControlledNodeRuntime(
           ? await options.probeMacosPermissions()
           : {
             fullDiskAccess: await probeMacosAppFullDiskAccess(),
-            daemonFullDiskAccess: probeFullDiskAccess(),
+            daemonFullDiskAccess: options.readDaemonFullDiskAccess
+              ? await options.readDaemonFullDiskAccess()
+              : REMOTE_DESKTOP_LOCAL_PERMISSION_STATE.UNKNOWN,
           };
         if (runtimeDisposed) return;
         cachedMacosFda = {

@@ -60,9 +60,16 @@ import {
 } from '../../shared/anonymous-qr-auth.js';
 import { encodeQrSvgGeometry } from '../../shared/qr-code.js';
 import { createControlledNodeIdAdopter } from './controlled-node-id-adoption.js';
-import { REMOTE_DESKTOP_LOCAL_MANAGEMENT, type RemoteDesktopLocalPermissionTarget } from '../../shared/remote-desktop-local-management.js';
+import {
+  REMOTE_DESKTOP_LOCAL_MANAGEMENT,
+  REMOTE_DESKTOP_LOCAL_PERMISSION_STATE,
+  type RemoteDesktopLocalPermissionTarget,
+} from '../../shared/remote-desktop-local-management.js';
 import { DESKTOP_SETUP_DEFAULT_RELAY_URL } from '../../shared/desktop-setup-auth.js';
 import { openMacosPrivacyPane } from './macos-privacy-settings.js';
+import { probeMacosAppFullDiskAccess } from './macos-fs-delegate-client.js';
+import { isMacosReadinessUnverified } from './macos-remote-desktop-readiness.js';
+import { createPendingSetupLocalExtrasProvider } from './local-panel-extras.js';
 import {
   applyRemoteDesktopAccessPaused,
   loadRemoteDesktopAccessPaused,
@@ -347,12 +354,28 @@ async function main(): Promise<void> {
     logger.warn({ err: error }, 'aiDesk desktop entry unavailable');
   });
   const stopAideskLocalUiWarm = headlessProfile ? () => undefined : warmAideskLocalUiVerification();
+  const macosRemoteDesktopWorker = process.platform === 'darwin'
+    && (process.arch === 'arm64' || process.arch === 'x64')
+    && !headlessProfile
+    ? createMacosRemoteDesktopProductionDependencies({
+      // Every failure inside the macOS adapter is reported through this, and it
+      // was not wired: the adapter could fail to start, fail to find its
+      // components, or fail to raise a permission prompt, and not one line
+      // reached the log. That silence is why a button that did nothing looked
+      // like a button nobody had pressed.
+      onBackgroundError: (error) => {
+        logger.warn({ err: error }, 'macOS remote-desktop adapter error');
+      },
+    })
+    : undefined;
   const daemonController = createLocalDaemonController();
+  let pendingSetupExtras: ReturnType<typeof createPendingSetupLocalExtrasProvider> | null = null;
   let localPanel: Awaited<ReturnType<typeof startRemoteDesktopLocalPanel>> | null = null;
   let localIpc: Awaited<ReturnType<typeof startAideskLocalIpcServer>> | null = null;
   let cleanupRuntime: (() => void) | null = null;
   const stop = () => {
     stopAideskLocalUiWarm();
+    pendingSetupExtras?.dispose();
     cleanupRuntime?.();
     void localIpc?.close().catch(() => {});
     void localPanel?.close().catch(() => {});
@@ -367,6 +390,22 @@ async function main(): Promise<void> {
     const initialDaemonInfo = daemonController.readSetupBindingInfo
       ? await daemonController.readSetupBindingInfo().catch(() => ({ bound: false, workerUrl: null, serverId: null }))
       : { bound: false, workerUrl: null, serverId: null };
+    pendingSetupExtras = createPendingSetupLocalExtrasProvider({
+      platform: headlessProfile ? 'linux' : process.platform,
+      readAppFullDiskAccess: () => probeMacosAppFullDiskAccess(),
+      readDaemonFullDiskAccess: () => daemonController.readFdaState?.() ?? Promise.resolve(REMOTE_DESKTOP_LOCAL_PERMISSION_STATE.UNKNOWN),
+      ...(macosRemoteDesktopWorker ? {
+        readWorkerPermissions: async () => {
+          const artifact = await macosRemoteDesktopWorker.resolveVerifiedArtifact?.();
+          if (!artifact || !macosRemoteDesktopWorker.resolveUserSession) return null;
+          const user = await macosRemoteDesktopWorker.resolveUserSession();
+          const readiness = await macosRemoteDesktopWorker.inspectReadiness(artifact, user);
+          return isMacosReadinessUnverified(readiness)
+            ? null
+            : { screenRecording: readiness.screenRecording, accessibility: readiness.accessibility };
+        },
+      } : {}),
+    });
     let resolveSetup!: (cred: ControlledNodeCredential) => void;
     const setupDone = new Promise<ControlledNodeCredential>((resolve) => {
       resolveSetup = resolve;
@@ -378,6 +417,7 @@ async function main(): Promise<void> {
       publicNodeId: '',
       serverUrl: '',
       status: () => ({ paused: false, connections: [] }),
+      extras: () => pendingSetupExtras!.extras(),
       ...(process.platform === 'darwin' ? { openSettings: (target: RemoteDesktopLocalPermissionTarget) => openMacosPrivacyPane(target) } : {}),
       setPaused: async () => {},
       stopAll: async () => {},
@@ -427,6 +467,7 @@ async function main(): Promise<void> {
     logger.info({ host: REMOTE_DESKTOP_LOCAL_MANAGEMENT.HOST, port: REMOTE_DESKTOP_LOCAL_MANAGEMENT.PORT },
       'controlled node entering pending_setup; waiting for local panel binding');
     credential = await setupDone;
+    pendingSetupExtras.dispose();
   } else {
     credential = bootstrap.credential;
   }
@@ -535,19 +576,6 @@ async function main(): Promise<void> {
     },
   });
   const signedShellArtifact = resolveRemoteDesktopAccountShellArtifact();
-  const macosRemoteDesktopWorker = process.platform === 'darwin'
-    && (process.arch === 'arm64' || process.arch === 'x64')
-    ? createMacosRemoteDesktopProductionDependencies({
-      // Every failure inside the macOS adapter is reported through this, and it
-      // was not wired: the adapter could fail to start, fail to find its
-      // components, or fail to raise a permission prompt, and not one line
-      // reached the log. That silence is why a button that did nothing looked
-      // like a button nobody had pressed.
-      onBackgroundError: (error) => {
-        logger.warn({ err: error }, 'macOS remote-desktop adapter error');
-      },
-    })
-    : undefined;
   const remoteDesktopAccessPaused = await loadRemoteDesktopAccessPaused();
   const adoptAssignedNodeId = credential.nodeId
     ? undefined
@@ -593,6 +621,9 @@ async function main(): Promise<void> {
     ...(adoptAssignedNodeId ? { onAssignedIdentity: adoptAssignedNodeId } : {}),
     readPreviousUpgradeFailure: () => readPreviousUpgradeFailure(deps.journalPath),
     remoteDesktopAccessPaused,
+    ...(process.platform === 'darwin' ? {
+      readDaemonFullDiskAccess: () => daemonController.readFdaState?.() ?? Promise.resolve(REMOTE_DESKTOP_LOCAL_PERMISSION_STATE.UNKNOWN),
+    } : {}),
   });
   function buildRuntimePanelOptions(nodeId: string): RemoteDesktopLocalPanelRuntimeOptions {
     return {

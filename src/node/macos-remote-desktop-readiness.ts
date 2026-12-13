@@ -30,6 +30,21 @@ export const MACOS_REMOTE_DESKTOP_READINESS_MODE = Object.freeze({
   CONTROL: 'control',
 } as const);
 
+const UNVERIFIED_MACOS_READINESS = new WeakSet<object>();
+
+/**
+ * Tag fallback/error readiness snapshots (probe failed, untrusted store, session mismatch) so UI status reporters treat them as
+ * `unknown` instead of fabricating TCC `denied`.
+ */
+export function markMacosReadinessUnverified<T extends object>(readiness: T): T {
+  UNVERIFIED_MACOS_READINESS.add(readiness);
+  return readiness;
+}
+
+export function isMacosReadinessUnverified(readiness: object | null | undefined): boolean {
+  return Boolean(readiness && UNVERIFIED_MACOS_READINESS.has(readiness));
+}
+
 export type MacosRemoteDesktopReadinessMode = typeof MACOS_REMOTE_DESKTOP_READINESS_MODE[
   keyof typeof MACOS_REMOTE_DESKTOP_READINESS_MODE
 ];

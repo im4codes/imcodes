@@ -104,8 +104,8 @@ describe('aiDesk macOS app: nothing blocks the main thread', () => {
     expect(run).toBeGreaterThan(register);
     const onboarding = read('native/macos-remote-desktop/macos_permission_onboarding.mm');
     const background = onboarding.slice(onboarding.indexOf('void StartPermissionRegistrationInBackground()'));
-    expect(background.slice(0, 400)).toContain('dispatch_queue_create');
-    expect(background.slice(0, 900)).toContain('dispatch_async(queue');
+    expect(background.slice(0, 700)).toContain('dispatch_queue_create');
+    expect(background.slice(0, 1200)).toContain('dispatch_async(queue');
     // Preflights both before emitting start/prompts so already-granted launches emit zero prompts.
     const preflightIdx = background.indexOf('CGPreflightScreenCaptureAccess()');
     const startEvtIdx = background.indexOf('EmitEvent("permission_registration_start")');
@@ -135,12 +135,26 @@ describe('aiDesk macOS app: nothing blocks the main thread', () => {
     expect(support).toContain('--aidesk-open-panel');
   });
 
-  it('the user-facing role takes the UI lock before it registers as an application, and hands a second request to the first instance', () => {
+  it('the user-facing role takes the UI lock before it registers as an application, hands a second request to the first instance, and runs sequential onboarding on reopen/forwarded onboarding without overlapping runs', () => {
     const main = read('native/macos-remote-desktop/aidesk_agent_main.mm');
-    expect(main.indexOf('macos::ClaimUiRole()')).toBeGreaterThan(-1);
-    expect(main.indexOf('macos::ClaimUiRole()')).toBeLessThan(main.indexOf('macos::PrepareMacosPermissionResponsibleApplication();'));
-    expect(main).toContain('macos::ObserveUiRequests(');
+    const claimIdx = main.indexOf('macos::ClaimUiRole(g_onboarding_on_launch)');
+    expect(claimIdx).toBeGreaterThan(-1);
+    expect(claimIdx).toBeLessThan(main.indexOf('macos::PrepareMacosPermissionResponsibleApplication();'));
+    expect(main).toContain('macos::ObserveUiRequestsWithOnboarding(');
+    expect(main).toContain('applicationShouldHandleReopen:');
+    const reopenBranch = main.slice(main.indexOf('applicationShouldHandleReopen:'));
+    expect(reopenBranch.slice(0, 500)).toContain('OpenLocalManagementPanel()');
+    expect(reopenBranch.slice(0, 500)).toContain('macos::StartPermissionRegistrationInBackground()');
     expect(main).toContain('macos::UiDiagnosticsStart(');
+
+    const support = read('native/macos-remote-desktop/aidesk_ui_support.mm');
+    expect(support).toContain('--aidesk-onboarding');
+    expect(support).toContain('@"onboarding"');
+
+    const onboarding = read('native/macos-remote-desktop/macos_permission_onboarding.mm');
+    const startBg = onboarding.slice(onboarding.indexOf('void StartPermissionRegistrationInBackground()'));
+    expect(startBg.slice(0, 800)).toContain('s_registration_in_flight');
+    expect(startBg.slice(0, 800)).toContain('permission_registration_coalesced');
   });
 
   it('the panel window is shown before the web view exists, the placeholder says what is going on, and a missing node is retried with a growing pause', () => {

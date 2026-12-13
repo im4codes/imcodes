@@ -202,9 +202,18 @@ export const LOCAL_PANEL_PAGE_SCRIPT = String.raw`
     var card = $('permsCard');
     var permissions = state && state.permissions ? state.permissions : null;
     var daemonFda = state && state.daemonFullDiskAccess ? state.daemonFullDiskAccess : '';
+    var setupActive = state ? isSetupActive() : !B.publicNodeId;
+    var topGrid = $('topGrid');
+    var setupGrid = $('setupGrid');
+    if (permissions && setupActive && setupGrid) {
+      if (card.parentNode !== setupGrid) setupGrid.appendChild(card);
+    } else if (topGrid && card.parentNode !== topGrid) {
+      topGrid.appendChild(card);
+    }
     var signature = JSON.stringify([permissions, daemonFda, permGuideDismissed, locale]);
     card.hidden = !permissions;
-    $('topGrid').className = permissions ? 'top has-perms' : 'top';
+    if (setupGrid) setupGrid.className = permissions && setupActive ? 'setup-grid has-perms' : 'setup-grid';
+    if (topGrid) topGrid.className = permissions && !setupActive ? 'top has-perms' : 'top';
     if (!permissions || signature === permSignature) return;
     permSignature = signature;
     var rows = $('permRows');
@@ -216,15 +225,15 @@ export const LOCAL_PANEL_PAGE_SCRIPT = String.raw`
     ];
     var activeIndex = -1;
     var presentCount = 0;
-    var grantedCount = 0;
     for (var idx = 0; idx < defs.length; idx += 1) {
       var pVal = permissions[defs[idx][0]];
       if (!pVal) continue;
       presentCount += 1;
-      if (pVal === 'granted') grantedCount += 1;
-      else if (activeIndex === -1) activeIndex = idx;
+      if (pVal !== 'granted' && activeIndex === -1) activeIndex = idx;
     }
-    var allGranted = presentCount > 0 && grantedCount === presentCount;
+    var allGranted = permissions.screenRecording === 'granted'
+      && permissions.accessibility === 'granted'
+      && permissions.fullDiskAccess === 'granted';
     var badge = $('permGuideBadge');
     var toggleBtn = $('permGuideToggleBtn');
     var banner = $('permGuideBanner');
@@ -254,6 +263,7 @@ export const LOCAL_PANEL_PAGE_SCRIPT = String.raw`
       }
     } else {
       badge.hidden = true;
+      badge.textContent = '';
       toggleBtn.hidden = true;
       banner.hidden = true;
     }

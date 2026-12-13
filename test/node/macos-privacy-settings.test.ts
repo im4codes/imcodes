@@ -1,6 +1,24 @@
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { existsSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { MACOS_PRIVACY_PANE_URL, REMOTE_DESKTOP_LOCAL_PERMISSION } from '../../shared/remote-desktop-local-management.js';
-import { openMacosPermissionOnboarding, openMacosPrivacyPane } from '../../src/node/macos-privacy-settings.js';
+import {
+  consumeQueuedMacosPermissionOnboarding,
+  MACOS_AIDESK_APPLICATION_PATH,
+  MACOS_PERMISSION_ONBOARDING_PENDING_FILE,
+  openMacosPermissionOnboarding,
+  openMacosPrivacyPane,
+  openOrQueueMacosPermissionOnboarding,
+} from '../../src/node/macos-privacy-settings.js';
+import { MACOS_REMOTE_DESKTOP_RESPONSIBLE_APP_PATH } from '../../src/node/macos-remote-desktop-responsible-spawn.js';
+
+const tempDirs: string[] = [];
+afterEach(() => {
+  for (const dir of tempDirs.splice(0).reverse()) {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
 
 describe('macOS privacy panes', () => {
   it('maps every permission key to exactly one System Settings deep link', () => {
@@ -24,11 +42,11 @@ describe('macOS privacy panes', () => {
     expect(openMacosPermissionOnboarding({
       platform: 'darwin',
       env: {},
-      appPath: '/Applications/aiDesk.to by IM.codes.app',
+      appPath: MACOS_AIDESK_APPLICATION_PATH,
       exists: () => true,
       launchApp,
     })).toBe(true);
-    expect(launchApp).toHaveBeenCalledWith('/Applications/aiDesk.to by IM.codes.app');
+    expect(launchApp).toHaveBeenCalledWith(MACOS_AIDESK_APPLICATION_PATH);
 
     expect(openMacosPermissionOnboarding({
       platform: 'darwin',
@@ -36,5 +54,45 @@ describe('macOS privacy panes', () => {
       exists: () => true,
       launchApp: () => { throw new Error('launch failed'); },
     })).toBe(false);
+  });
+
+  it('queues onboarding when no aiDesk.to bundle is present yet and consumes it once Application Support or Applications bundle appears', async () => {
+    const fakeHome = mkdtempSync(join(tmpdir(), 'imcodes-onboard-queue-'));
+    tempDirs.push(fakeHome);
+    const markerDir = join(fakeHome, '.imcodes');
+    mkdirSync(markerDir, { recursive: true });
+    const markerPath = join(markerDir, MACOS_PERMISSION_ONBOARDING_PENDING_FILE);
+    const env = { HOME: fakeHome };
+    const launchApp = vi.fn();
+    let appSupportInstalled = false;
+    const exists = (p: string) => (
+      p === MACOS_REMOTE_DESKTOP_RESPONSIBLE_APP_PATH
+        ? appSupportInstalled
+        : p === MACOS_AIDESK_APPLICATION_PATH
+          ? false
+          : existsSync(p)
+    );
+    const resolveUser = async () => ({ name: 'tester', uid: 501, gid: 20, home: fakeHome, tempDir: fakeHome });
+    const launchUserApp = (_user: unknown, appPath: string) => launchApp(appPath);
+
+    // Missing bundle -> writes pending marker, does not launch.
+    expect(await openOrQueueMacosPermissionOnboarding({ platform: 'darwin', env, exists, launchApp })).toBe('queued');
+    expect(existsSync(markerPath)).toBe(true);
+    expect(launchApp).not.toHaveBeenCalled();
+
+    // Still no bundle when consume runs -> keeps marker.
+    expect(await consumeQueuedMacosPermissionOnboarding({ platform: 'darwin', env, exists, resolveUser, launchUserApp })).toBe(false);
+    expect(existsSync(markerPath)).toBe(true);
+
+    // Delayed bundle installed into /Library/Application Support/aidesk -> consumes marker and launches onboarding.
+    appSupportInstalled = true;
+    expect(await consumeQueuedMacosPermissionOnboarding({ platform: 'darwin', env, exists, resolveUser, launchUserApp })).toBe(true);
+    expect(existsSync(markerPath)).toBe(false);
+    expect(launchApp).toHaveBeenCalledWith(MACOS_REMOTE_DESKTOP_RESPONSIBLE_APP_PATH);
+
+    // Scoped IMCODES_HOME must never queue or consume onboarding.
+    const scopedEnv = { HOME: fakeHome, IMCODES_HOME: join(fakeHome, 'scoped') };
+    expect(await openOrQueueMacosPermissionOnboarding({ platform: 'darwin', env: scopedEnv, exists: () => false, launchApp })).toBe('skipped');
+    expect(existsSync(join(scopedEnv.IMCODES_HOME, MACOS_PERMISSION_ONBOARDING_PENDING_FILE))).toBe(false);
   });
 });

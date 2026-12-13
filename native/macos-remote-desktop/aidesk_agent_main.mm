@@ -39,6 +39,10 @@ namespace macos = imcodes::remote_desktop::macos;
 namespace {
 // Set by `--aidesk-open-panel`: the node started this application to show the panel, and nothing is running yet to be asked.
 bool g_open_panel_on_launch = false;
+// Set when launched/reopened for sequential permission onboarding (Dock/Finder/`open -a` or `--aidesk-onboarding`).
+bool g_onboarding_on_launch = false;
+// Set when running as background UI instance (`--aidesk-background`).
+bool g_background_ui_launch = false;
 
 // The panel is this application's own window (a web view): the Dock, Cmd-Tab and the menu bar show aiDesk.to's icon and name, and a
 // second request activates the window that exists. Nothing goes through the node, so an older node works as well as a new one.
@@ -219,9 +223,13 @@ NSImage *IMCodesMenuBarRobotImage(NSColor *color) {
       initWithStateURL:[NSURL URLWithString:@(
           imcodes::remote_desktop::common::kLocalManagementStateUrl)]];
   [self refreshStatus:nil];
-  // Another request for the panel (a second launch of the app, or the node) is handed to this instance: it opens the window.
-  macos::ObserveUiRequests(^{ OpenLocalManagementPanel(); });
+  // Another request for the panel (a second launch of the app, or installer/node onboarding) is handed to this instance.
+  macos::ObserveUiRequestsWithOnboarding(^(bool request_onboarding) {
+    OpenLocalManagementPanel();
+    if (request_onboarding) macos::StartPermissionRegistrationInBackground();
+  });
   if (g_open_panel_on_launch) OpenLocalManagementPanel();
+  if (g_background_ui_launch && g_onboarding_on_launch) macos::StartPermissionRegistrationInBackground();
   self.statusTimer = [NSTimer scheduledTimerWithTimeInterval:2.0
       target:self selector:@selector(refreshStatus:) userInfo:nil repeats:YES];
 }
@@ -282,6 +290,7 @@ NSImage *IMCodesMenuBarRobotImage(NSColor *color) {
   (void)application;
   (void)hasVisibleWindows;
   OpenLocalManagementPanel();
+  macos::StartPermissionRegistrationInBackground();
   return YES;
 }
 @end
@@ -321,11 +330,31 @@ int main(int argc, char* argv[]) {
       return EXIT_SUCCESS;
     }
   }
-  const bool background_launch = (argc == 2 || argc == 3) &&
-      std::strcmp(argv[1], "--aidesk-background") == 0 &&
-      (argc == 2 || std::strcmp(argv[2], "--aidesk-open-panel") == 0);
-  g_open_panel_on_launch = background_launch && argc == 3;
-  const bool ui_role = background_launch || macos::IsLocalOnboardingAppLaunch(argc, argv);
+  bool background_launch = false;
+  bool open_panel_on_launch = false;
+  bool onboarding_on_launch = false;
+  if (argc >= 2 && std::strcmp(argv[1], "--aidesk-background") == 0) {
+    bool valid = true;
+    for (int i = 2; i < argc; ++i) {
+      if (std::strcmp(argv[i], "--aidesk-open-panel") == 0 && !open_panel_on_launch) {
+        open_panel_on_launch = true;
+      } else if (std::strcmp(argv[i], "--aidesk-onboarding") == 0 && !onboarding_on_launch) {
+        onboarding_on_launch = true;
+      } else {
+        valid = false;
+        break;
+      }
+    }
+    background_launch = valid;
+  }
+  const bool cli_onboarding = !background_launch && argc == 2 &&
+      std::strcmp(argv[1], "--aidesk-onboarding") == 0 &&
+      macos::IsMacosPermissionResponsibleApplication();
+  const bool dock_onboarding = !background_launch && macos::IsLocalOnboardingAppLaunch(argc, argv);
+  g_background_ui_launch = background_launch;
+  g_open_panel_on_launch = (background_launch && open_panel_on_launch) || cli_onboarding;
+  g_onboarding_on_launch = (background_launch && onboarding_on_launch) || cli_onboarding || dock_onboarding;
+  const bool ui_role = background_launch || cli_onboarding || dock_onboarding;
 
   // Two roles share this bundle (one identity for the permission grants): the user-facing app (menu bar + panel window) and the
   // launcher that holds the remote-desktop helpers. LaunchServices treats them as one application, so a request for the app may reach
@@ -334,7 +363,7 @@ int main(int argc, char* argv[]) {
   macos::SetAppHooks(&macos::UiLogEvent, &macos::InstallLauncherReopenHandler);
   if (ui_role) {
     macos::UiPhase(macos::kUiPhaseClaimRole);
-    if (macos::ClaimUiRole() == macos::UiRoleClaim::kHandedOver) {
+    if (macos::ClaimUiRole(g_onboarding_on_launch) == macos::UiRoleClaim::kHandedOver) {
       macos::UiLogFlush();
       return EXIT_SUCCESS;
     }

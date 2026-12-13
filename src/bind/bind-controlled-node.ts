@@ -4,7 +4,7 @@ import { constants as fsConstants, lstatSync, readFileSync } from 'node:fs';
 import { chmod, mkdtemp, open, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, win32 as pathWin32 } from 'node:path';
-import { openMacosPermissionOnboarding } from '../node/macos-privacy-settings.js';
+import { openOrQueueMacosPermissionOnboarding } from '../node/macos-privacy-settings.js';
 import { CONTROLLED_NODE_ABI_EDGE } from '../../shared/controlled-node-abi.js';
 import {
   CONTROLLED_NODE_ARCH_ARM64,
@@ -562,7 +562,7 @@ export async function installLocalControlledNodeOnBind(
       if (deps.openMacosPermissionOnboarding) {
         await deps.openMacosPermissionOnboarding();
       } else if (!deps.runCommand) {
-        openMacosPermissionOnboarding({ platform, env });
+        await openOrQueueMacosPermissionOnboarding({ platform, env });
       }
     } catch {
       // Best-effort post-bind permission onboarding; never fail bind.

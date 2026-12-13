@@ -1,7 +1,7 @@
 import { execFile, spawn } from 'node:child_process';
 import { createHash, timingSafeEqual } from 'node:crypto';
 import { constants as fsConstants, existsSync, lstatSync, readFileSync } from 'node:fs';
-import { chmod, mkdtemp, open, rm } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, open, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { COOKIE_CSRF, COOKIE_SESSION, HEADER_CSRF } from './bind.js';
@@ -19,6 +19,12 @@ const SHA256_HEX_RE = /^[a-f0-9]{64}$/i;
 const EXPECTED_USER_ID_HEADER = 'X-IMCodes-Expected-User-Id';
 /** Matches shared/controlled-node-abi.ts CONTROLLED_NODE_ABI_EDGE without breaking pc-app's rootDir. */
 const CONTROLLED_NODE_ABI_EDGE = 'edge';
+/** Matches MACOS_PERMISSION_ONBOARDING_PENDING_FILE in src/node/macos-privacy-settings.ts without breaking pc-app's rootDir. */
+const MACOS_PERMISSION_ONBOARDING_PENDING_FILE = 'macos-permission-onboarding.pending';
+const MACOS_AIDESK_APP_CANDIDATES = [
+  '/Library/Application Support/aidesk/aiDesk.to by IM.codes.app',
+  '/Applications/aiDesk.to by IM.codes.app',
+] as const;
 const PUBLIC_IDENTITY_FILE = 'public-identity.json';
 const MAX_PUBLIC_IDENTITY_BYTES = 4096;
 const MAX_SCRIPT_BYTES = 256 * 1024;
@@ -559,11 +565,18 @@ export function createPcAppLocalNodeController(
             return;
           }
           if (deps.runCommand || process.platform !== 'darwin') return;
-          const appPath = '/Applications/aiDesk.to by IM.codes.app';
-          if (!existsSync(appPath)) return;
-          const child = spawn('/usr/bin/open', ['-a', appPath], { detached: true, stdio: 'ignore' });
-          child.on('error', () => {});
-          child.unref();
+          const stateDir = path.join(env.HOME?.trim() || os.homedir(), '.imcodes');
+          const pendingMarker = path.join(stateDir, MACOS_PERMISSION_ONBOARDING_PENDING_FILE);
+          const appPath = MACOS_AIDESK_APP_CANDIDATES.find((candidate) => existsSync(candidate));
+          if (appPath) {
+            await rm(pendingMarker, { force: true }).catch(() => {});
+            const child = spawn('/usr/bin/open', ['-a', appPath], { detached: true, stdio: 'ignore' });
+            child.on('error', () => {});
+            child.unref();
+            return;
+          }
+          await mkdir(stateDir, { recursive: true });
+          await writeFile(pendingMarker, `${Date.now()}\n`, { mode: 0o600 });
         } catch {
           // Best-effort post-install permission onboarding; never fail install.
         }

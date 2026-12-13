@@ -288,9 +288,15 @@ describe('macOS fs delegate client', () => {
     });
   });
 
-  it('probeMacosAppFullDiskAccess maps ok -> granted, permission_denied -> denied, unavailable -> unknown', async () => {
+  it('probeMacosAppFullDiskAccess maps ok -> granted, permission_denied -> denied, permission_unknown/unavailable -> unknown (while listDirectoryViaMacosApp preserves app_denied)', async () => {
     expect(await probeMacosAppFullDiskAccess({ platform: 'linux' })).toBe('unknown');
     expect(await probeMacosAppFullDiskAccess(deps({ readInfoPlist: async () => null }))).toBe('unknown');
+    expect(await probeMacosAppFullDiskAccess(deps({
+      runApp: async () => ({ stdout: answerText('error permission_unknown') }),
+    }))).toBe('unknown');
+    expect(await listDirectoryViaMacosApp('/Users/tester/Documents', deps({
+      runApp: async () => ({ stdout: answerText('error permission_unknown') }),
+    }))).toEqual({ kind: 'app_denied' });
     expect(await probeMacosAppFullDiskAccess(deps({
       runApp: async () => ({ stdout: answerText('error permission_denied') }),
     }))).toBe('denied');

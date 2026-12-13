@@ -179,6 +179,19 @@ describe('refreshMacosAideskApp', () => {
     expect((await refreshMacosAideskApp(fakeMac({ platform: 'linux' }).deps)).outcome).toBe('unsupported_platform');
     expect((await refreshMacosAideskApp(fakeMac({ platform: 'win32' }).deps)).decision).toEqual({ action: 'none', reason: 'unsupported_platform' });
   });
+
+  it('consumes delayed queued permission onboarding once installed (on current/not_running or post-restart), but defers during active sessions', async () => {
+    let consumed = 0;
+    const consumePendingOnboarding = async () => { consumed += 1; return true; };
+    await refreshMacosAideskApp(fakeMac({ connections: 1, consumePendingOnboarding }).deps);
+    expect(consumed).toBe(0);
+
+    await refreshMacosAideskApp(fakeMac({ readInstalledVersion: async () => '2026.9.1', consumePendingOnboarding }).deps);
+    expect(consumed).toBe(1);
+
+    await refreshMacosAideskApp(fakeMac({ consumePendingOnboarding }).deps);
+    expect(consumed).toBe(2);
+  });
 });
 
 describe('startMacosAideskAppRefresh', () => {

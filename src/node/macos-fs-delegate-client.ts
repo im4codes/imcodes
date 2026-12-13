@@ -138,29 +138,36 @@ function unavailable(reason: MacosFsDelegateReason, path: string): MacosFsDelega
   return { kind: 'unavailable', reason };
 }
 
-/**
- * List `requestedPath` through the aiDesk.to app. `requestedPath` must already have passed the node's path policy (lexically); the
- * real path the app reports is returned for the caller to judge again.
- */
-export async function listDirectoryViaMacosApp(
+async function runFsDelegateListRaw(
   requestedPath: string,
   deps: MacosFsDelegateClientDeps = {},
   options: { withMetadata?: boolean } = {},
-): Promise<MacosFsDelegateListResult> {
-  if ((deps.platform ?? process.platform) !== 'darwin') return { kind: 'unavailable', reason: MACOS_FS_DELEGATE_REASON.APP_UNAVAILABLE };
-  if (Buffer.byteLength(requestedPath) > MACOS_FS_DELEGATE_LIMITS.MAX_PATH_BYTES || !requestedPath.startsWith('/')) {
-    return { kind: 'refused', reason: MACOS_FS_DELEGATE_REASON.BAD_PATH };
+): Promise<{ result: MacosFsDelegateListResult; rawErrorReason?: string }> {
+  if ((deps.platform ?? process.platform) !== 'darwin') {
+    return { result: { kind: 'unavailable', reason: MACOS_FS_DELEGATE_REASON.APP_UNAVAILABLE } };
   }
-  const appPath = deps.appPath ?? MACOS_REMOTE_DESKTOP_RESPONSIBLE_APP_PATH;
-  const plist = await (deps.readInfoPlist ?? defaultReadInfoPlist)(appPath);
-  if (plist === null) return unavailable(MACOS_FS_DELEGATE_REASON.APP_UNAVAILABLE, requestedPath);
+  if (Buffer.byteLength(requestedPath) > MACOS_FS_DELEGATE_LIMITS.MAX_PATH_BYTES || !requestedPath.startsWith('/')) {
+    return { result: { kind: 'refused', reason: MACOS_FS_DELEGATE_REASON.BAD_PATH } };
+  }
+  const readPlist = deps.readInfoPlist ?? defaultReadInfoPlist;
+  let appPath = deps.appPath ?? MACOS_REMOTE_DESKTOP_RESPONSIBLE_APP_PATH;
+  let plist = await readPlist(appPath);
+  if (plist === null && !deps.appPath && !deps.readInfoPlist) {
+    const applicationsPath = '/Applications/aiDesk.to by IM.codes.app';
+    const altPlist = await readPlist(applicationsPath);
+    if (altPlist !== null) {
+      appPath = applicationsPath;
+      plist = altPlist;
+    }
+  }
+  if (plist === null) return { result: unavailable(MACOS_FS_DELEGATE_REASON.APP_UNAVAILABLE, requestedPath) };
   const capability = readMacosFsDelegateCapabilityFromInfoPlist(plist);
   if (!capability.includes(MACOS_FS_DELEGATE_OP.LIST)) {
-    return unavailable(MACOS_FS_DELEGATE_REASON.APP_TOO_OLD, requestedPath);
+    return { result: unavailable(MACOS_FS_DELEGATE_REASON.APP_TOO_OLD, requestedPath) };
   }
   // Metadata only when asked for AND the app implements it; an older app lists without it and the caller says so truthfully.
   const op = options.withMetadata && capability.includes(MACOS_FS_DELEGATE_OP.LIST_META) ? MACOS_FS_DELEGATE_OP.LIST_META : MACOS_FS_DELEGATE_OP.LIST;
-  if (activeRuns >= MACOS_FS_DELEGATE_LIMITS.MAX_CONCURRENT_RUNS) return unavailable(MACOS_FS_DELEGATE_REASON.BUSY, requestedPath);
+  if (activeRuns >= MACOS_FS_DELEGATE_LIMITS.MAX_CONCURRENT_RUNS) return { result: unavailable(MACOS_FS_DELEGATE_REASON.BUSY, requestedPath) };
   activeRuns += 1;
   let requestFile: string | null = null;
   try {
@@ -168,12 +175,12 @@ export async function listDirectoryViaMacosApp(
     try {
       user = await (deps.resolveUser ?? resolveMacosUserSession)();
     } catch {
-      return unavailable(MACOS_FS_DELEGATE_REASON.NO_USER_SESSION, requestedPath);
+      return { result: unavailable(MACOS_FS_DELEGATE_REASON.NO_USER_SESSION, requestedPath) };
     }
     const now = (deps.now ?? Date.now)();
     const ownerUid = (deps.getuid ?? (() => process.getuid?.() ?? -1))();
     const directory = await ensureRequestDirectory(deps.runtimeRoot ?? MACOS_FS_DELEGATE_RUNTIME_ROOT, user.uid, ownerUid);
-    if (!directory) return unavailable(MACOS_FS_DELEGATE_REASON.REQUEST_DIR_UNTRUSTED, requestedPath);
+    if (!directory) return { result: unavailable(MACOS_FS_DELEGATE_REASON.REQUEST_DIR_UNTRUSTED, requestedPath) };
     await sweepStaleRequests(directory, now);
     const nonce = (deps.randomHex ?? ((bytes) => randomBytes(bytes).toString('hex')))(16);
     requestFile = join(directory, `${nonce}.req`);
@@ -198,32 +205,37 @@ export async function listDirectoryViaMacosApp(
       stdout = (await run({ user, appPath, args: [MACOS_FS_DELEGATE_REQUEST_FLAG, requestFile] })).stdout;
     } catch (error) {
       const message = error instanceof Error ? error.message : '';
-      return unavailable(/timed? ?out|ETIMEDOUT|killed/iu.test(message) ? MACOS_FS_DELEGATE_REASON.TIMEOUT : MACOS_FS_DELEGATE_REASON.SPAWN_FAILED, requestedPath);
+      return { result: unavailable(/timed? ?out|ETIMEDOUT|killed/iu.test(message) ? MACOS_FS_DELEGATE_REASON.TIMEOUT : MACOS_FS_DELEGATE_REASON.SPAWN_FAILED, requestedPath) };
     }
     const answer = parseMacosFsDelegateAnswer(stdout);
-    if (!answer) return unavailable(MACOS_FS_DELEGATE_REASON.BAD_ANSWER, requestedPath);
+    if (!answer) return { result: unavailable(MACOS_FS_DELEGATE_REASON.BAD_ANSWER, requestedPath) };
     if (!answer.ok) {
       logger.info({ reason: answer.reason, path: requestedPath }, 'macos fs delegate refused');
       // macOS refused the app itself (the app lacks Full Disk Access), or the helper could not verify that it holds it and refused to risk a
-      // consent prompt nobody can answer: either way the visible state is "enable the app under Full Disk Access".
-      if (answer.reason === MACOS_FS_DELEGATE_REASON.PERMISSION_DENIED || answer.reason === MACOS_FS_DELEGATE_REASON.PERMISSION_UNKNOWN) return { kind: 'app_denied' };
+      // consent prompt nobody can answer: either way the visible state for directory listing is "enable the app under Full Disk Access".
+      if (answer.reason === MACOS_FS_DELEGATE_REASON.PERMISSION_DENIED || answer.reason === MACOS_FS_DELEGATE_REASON.PERMISSION_UNKNOWN) {
+        return { result: { kind: 'app_denied' }, rawErrorReason: answer.reason };
+      }
       // A definite answer about the path: report it as the node's own read would have.
       if (answer.reason === MACOS_FS_DELEGATE_REASON.NOT_FOUND || answer.reason === MACOS_FS_DELEGATE_REASON.NOT_DIRECTORY) {
-        return { kind: 'refused', reason: answer.reason };
+        return { result: { kind: 'refused', reason: answer.reason }, rawErrorReason: answer.reason };
       }
       // Everything else says the helper declined to act (request rejected, symlink, changed under it, I/O): not an answer about the
       // path, so the caller keeps its own behaviour.
       const known = (Object.values(MACOS_FS_DELEGATE_REASON) as string[]).includes(answer.reason);
-      return { kind: 'unavailable', reason: known ? answer.reason as MacosFsDelegateReason : MACOS_FS_DELEGATE_REASON.BAD_ANSWER };
+      return {
+        result: { kind: 'unavailable', reason: known ? answer.reason as MacosFsDelegateReason : MACOS_FS_DELEGATE_REASON.BAD_ANSWER },
+        rawErrorReason: answer.reason,
+      };
     }
     // An app that was asked for metadata must send it for every entry (an empty listing has none to send); anything else is a broken app.
     if (op === MACOS_FS_DELEGATE_OP.LIST_META && answer.entries.some((entry) => entry.meta === undefined)) {
-      return unavailable(MACOS_FS_DELEGATE_REASON.BAD_ANSWER, requestedPath);
+      return { result: unavailable(MACOS_FS_DELEGATE_REASON.BAD_ANSWER, requestedPath) };
     }
     if (op === MACOS_FS_DELEGATE_OP.LIST && answer.entries.some((entry) => entry.meta !== undefined)) {
-      return unavailable(MACOS_FS_DELEGATE_REASON.BAD_ANSWER, requestedPath);
+      return { result: unavailable(MACOS_FS_DELEGATE_REASON.BAD_ANSWER, requestedPath) };
     }
-    return { kind: 'ok', realPath: answer.realPath, entries: answer.entries, truncated: answer.truncated, hasMetadata: op === MACOS_FS_DELEGATE_OP.LIST_META };
+    return { result: { kind: 'ok', realPath: answer.realPath, entries: answer.entries, truncated: answer.truncated, hasMetadata: op === MACOS_FS_DELEGATE_OP.LIST_META } };
   } finally {
     activeRuns -= 1;
     if (requestFile) {
@@ -234,8 +246,20 @@ export async function listDirectoryViaMacosApp(
 }
 
 /**
+ * List `requestedPath` through the aiDesk.to app. `requestedPath` must already have passed the node's path policy (lexically); the
+ * real path the app reports is returned for the caller to judge again.
+ */
+export async function listDirectoryViaMacosApp(
+  requestedPath: string,
+  deps: MacosFsDelegateClientDeps = {},
+  options: { withMetadata?: boolean } = {},
+): Promise<MacosFsDelegateListResult> {
+  return (await runFsDelegateListRaw(requestedPath, deps, options)).result;
+}
+
+/**
  * Probe whether `aiDesk.to by IM.codes.app` holds macOS Full Disk Access using the signed helper's TCC preflight.
- * Returns `granted`, `denied`, or `unknown` (app missing, no console user, or helper unavailable); never throws.
+ * Distinguishes explicit denial (`permission_denied` -> `denied`) from `permission_unknown` / unavailability (`unknown`); never throws.
  */
 export async function probeMacosAppFullDiskAccess(
   deps: MacosFsDelegateClientDeps = {},
@@ -243,8 +267,10 @@ export async function probeMacosAppFullDiskAccess(
   if ((deps.platform ?? process.platform) !== 'darwin') {
     return REMOTE_DESKTOP_LOCAL_PERMISSION_STATE.UNKNOWN;
   }
-  const result = await listDirectoryViaMacosApp(dirname(MACOS_FDA_PROBE_PATH), deps);
+  const { result, rawErrorReason } = await runFsDelegateListRaw(dirname(MACOS_FDA_PROBE_PATH), deps);
   if (result.kind === 'ok') return REMOTE_DESKTOP_LOCAL_PERMISSION_STATE.GRANTED;
-  if (result.kind === 'app_denied') return REMOTE_DESKTOP_LOCAL_PERMISSION_STATE.DENIED;
+  if (result.kind === 'app_denied' && rawErrorReason === MACOS_FS_DELEGATE_REASON.PERMISSION_DENIED) {
+    return REMOTE_DESKTOP_LOCAL_PERMISSION_STATE.DENIED;
+  }
   return REMOTE_DESKTOP_LOCAL_PERMISSION_STATE.UNKNOWN;
 }

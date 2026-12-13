@@ -798,6 +798,37 @@ describe('macOS controlled-node remote-desktop runtime', () => {
     runtime.stop();
   });
 
+  it('reads daemonFullDiskAccess from readDaemonFullDiskAccess rather than controlled-node probeFullDiskAccess', async () => {
+    let daemonFda: 'granted' | 'denied' | 'unknown' = 'denied';
+    const sockets: MockSocket[] = [];
+    const options = macosRuntimeOptions(
+      [REMOTE_DESKTOP_CAPTURE_CAPABILITY.SCREEN, REMOTE_DESKTOP_ENCODER_CAPABILITY.VIDEOTOOLBOX, REMOTE_DESKTOP_PLATFORM_CAPABILITY.MACOS],
+      { screenRecording: true, encoder: true, accessibility: true, clipboard: false, disclosure: true },
+    );
+    const runtime = createControlledNodeRuntime({
+      serverUrl: 'https://im.example',
+      serverId: 'controlled-extras-fda-split',
+      token: 'secret',
+      nodeRole: NODE_ROLE.CONTROLLED,
+    }, () => {
+      const socket = new MockSocket();
+      sockets.push(socket);
+      queueMicrotask(() => socket.open());
+      return socket;
+    }, {
+      platform: 'darwin',
+      arch: 'arm64',
+      macosRemoteDesktopComponentsInstalled: async () => true,
+      macosRemoteDesktopWorker: options,
+      readDaemonFullDiskAccess: async () => daemonFda,
+    });
+    runtime.start();
+    await vi.waitFor(() => expect(sockets).toHaveLength(1));
+    await vi.waitFor(() => expect(runtime.remoteDesktopLocalExtras().daemonFullDiskAccess).toBe('denied'));
+    expect(['unknown', 'granted', 'denied']).toContain(runtime.remoteDesktopLocalExtras().permissions?.fullDiskAccess);
+    runtime.stop();
+  });
+
   it('reports real macOS accessibility denied (VIEW profile / readiness) and cached FDA probe states via remoteDesktopLocalExtras', async () => {
     let now = 10_000;
     let probeCalls = 0;

@@ -183,7 +183,13 @@ void StartUserFacingInstance() {
     std::string path(size, '\0');
     if (size == 0 || _NSGetExecutablePath(path.data(), &size) != 0) return;
     path.resize(std::strlen(path.c_str()));
-    char* argv[] = {path.data(), const_cast<char*>("--aidesk-background"), const_cast<char*>("--aidesk-open-panel"), nullptr};
+    char* argv[] = {
+      path.data(),
+      const_cast<char*>("--aidesk-background"),
+      const_cast<char*>("--aidesk-open-panel"),
+      const_cast<char*>("--aidesk-onboarding"),
+      nullptr,
+    };
     pid_t child = -1;
     if (::posix_spawn(&child, path.c_str(), nullptr, nullptr, argv, environ) == 0) {
       LogLine("launcher_started_ui");
@@ -223,7 +229,7 @@ void InstallLauncherReopenHandler() noexcept {
   });
 }
 
-UiRoleClaim ClaimUiRole() noexcept {
+UiRoleClaim ClaimUiRole(bool request_onboarding) noexcept {
   @autoreleasepool {
     const std::string directory = LockDirectory();
     MakeDirectories(directory);
@@ -235,13 +241,14 @@ UiRoleClaim ClaimUiRole() noexcept {
       return UiRoleClaim::kOwner;
     }
     ::close(fd);
-    // Another instance has the UI: ask it to open the panel and wait a moment for it to say it did. An older instance that does not
-    // know the request never answers, and this one then carries on as an instance of its own.
+    // Another instance has the UI: ask it to open the panel (and optionally run sequential onboarding) and wait a moment for it to
+    // acknowledge. An older instance that does not know the request never answers, and this one carries on as an instance of its own.
     __block BOOL acknowledged = NO;
     NSDistributedNotificationCenter* center = [NSDistributedNotificationCenter defaultCenter];
     NSString* scope = ScopeObject();
     id observer = [center addObserverForName:AckName() object:scope queue:nil usingBlock:^(NSNotification*) { acknowledged = YES; }];
-    [center postNotificationName:RequestName() object:scope userInfo:nil deliverImmediately:YES];
+    NSDictionary* info = request_onboarding ? @{@"onboarding": @YES} : nil;
+    [center postNotificationName:RequestName() object:scope userInfo:info deliverImmediately:YES];
     const NSDate* deadline = [NSDate dateWithTimeIntervalSinceNow:kUiHandOverWaitSeconds];
     while (!acknowledged && [deadline timeIntervalSinceNow] > 0) {
       // blocking-ok: bounded (kUiHandOverWaitSeconds), and before this process has any window or Dock presence
@@ -253,14 +260,22 @@ UiRoleClaim ClaimUiRole() noexcept {
   }
 }
 
-void ObserveUiRequests(void (^handler)(void)) noexcept {
+void ObserveUiRequestsWithOnboarding(void (^handler)(bool request_onboarding)) noexcept {
   NSDistributedNotificationCenter* center = [NSDistributedNotificationCenter defaultCenter];
   NSString* scope = ScopeObject();
-  [center addObserverForName:RequestName() object:scope queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification*) {
+  [center addObserverForName:RequestName() object:scope queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification* note) {
     LogLine("ui_request_received");
-    handler();
+    const id flag = note.userInfo[@"onboarding"];
+    const bool onboarding = [flag respondsToSelector:@selector(boolValue)] && [flag boolValue];
+    handler(onboarding);
     [[NSDistributedNotificationCenter defaultCenter] postNotificationName:AckName() object:scope userInfo:nil deliverImmediately:YES];
   }];
+}
+
+void ObserveUiRequests(void (^handler)(void)) noexcept {
+  ObserveUiRequestsWithOnboarding(^(bool) {
+    handler();
+  });
 }
 
 }  // namespace imcodes::remote_desktop::macos

@@ -57,6 +57,7 @@ import {
 } from './macos-remote-desktop-launch-agent.js';
 import {
   MACOS_REMOTE_DESKTOP_READINESS_MODE,
+  isMacosReadinessUnverified,
   resolveMacosRemoteDesktopRuntimeProfile,
   type MacosRemoteDesktopReadinessInput,
   type MacosRemoteDesktopRuntimeProfile,
@@ -1291,6 +1292,7 @@ export class MacosRemoteDesktopWorkerHost {
     principal: MacosRemoteDesktopGraphicalSessionAuthority | null,
     user: MacosUserSession | null,
   ): Promise<LocalReadiness> {
+    this.lastLocalReadiness = null;
     let readiness: LocalReadiness;
     if (principal && this.options.inspectGraphicalReadiness) {
       readiness = await this.options.inspectGraphicalReadiness(artifact, principal);
@@ -1299,7 +1301,9 @@ export class MacosRemoteDesktopWorkerHost {
     } else {
       throw new Error('macos_remote_desktop_loginwindow_readiness_unavailable');
     }
-    this.lastLocalReadiness = readiness;
+    if (!isMacosReadinessUnverified(readiness)) {
+      this.lastLocalReadiness = readiness;
+    }
     return readiness;
   }
 
@@ -1338,6 +1342,7 @@ export class MacosRemoteDesktopWorkerHost {
           virtualDisplay,
         });
       } catch (error) {
+        this.lastLocalReadiness = null;
         this.options.onBackgroundError?.(error);
         return EMPTY_PROFILE;
       } finally {

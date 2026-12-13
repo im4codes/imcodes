@@ -452,6 +452,93 @@ describe('remote desktop local panel', () => {
       await vi.waitFor(() => expect(badge.textContent).toBe('All permissions ready'), { timeout: 3_000 });
       expect(banner.hidden).toBe(true);
       expect(toggle.hidden).toBe(true);
+
+      // Partial legacy payload (< 3 granted keys) must NEVER show "All permissions ready".
+      extras = { permissions: { screenRecording: 'granted' } };
+      await vi.waitFor(() => expect(dom.window.document.querySelectorAll('.perm')).toHaveLength(1), { timeout: 3_000 });
+      expect(badge.hidden).toBe(true);
+      expect(badge.textContent).not.toBe('All permissions ready');
+      expect(banner.hidden).toBe(true);
+      expect(toggle.hidden).toBe(true);
+    } finally {
+      dom.window.close();
+    }
+  });
+
+  it('mounts the 3-step sequential permission card inside setupGrid during pending_setup and moves it back to topGrid after setup completes', async () => {
+    let publicNodeId = '';
+    const panel = await startRemoteDesktopLocalPanel({
+      publicNodeId: '',
+      serverUrl: '',
+      status: () => ({ paused: false, connections: [] }),
+      extras: () => ({
+        deviceName: 'Setup-Mac',
+        permissions: { screenRecording: 'denied', accessibility: 'denied', fullDiskAccess: 'denied' },
+        daemonFullDiskAccess: 'denied',
+      }),
+      openSettings: vi.fn(async () => true),
+      setPaused: async () => {},
+      stopAll: async () => {},
+      disconnect: async () => false,
+      setup: {
+        prefilledRelayUrl: 'https://relay.example.com',
+        existingDaemonBound: false,
+        existingDaemonRelayUrl: null,
+        openBrowser: vi.fn(),
+        bindRelayAndEnroll: vi.fn(),
+        enrollAnonymous: vi.fn(),
+        onSetupComplete: async () => {},
+      },
+      port: 0,
+    });
+    panels.push(panel);
+    const html = await (await fetch(panel.url)).text();
+    const fetchClient = vi.fn(async (url: string) => {
+      if (url === REMOTE_DESKTOP_LOCAL_MANAGEMENT.STATE_PATH) {
+        return {
+          ok: true,
+          json: async () => ({
+            publicNodeId,
+            paused: false,
+            connections: [],
+            deviceName: 'Setup-Mac',
+            permissions: { screenRecording: 'denied', accessibility: 'denied', fullDiskAccess: 'denied' },
+            daemonFullDiskAccess: 'denied',
+            ...(publicNodeId ? {} : { setup: { setupRequired: true, prefilledRelayUrl: 'https://relay.example.com', existingDaemonBound: false, existingDaemonRelayUrl: null, browserAuthPending: false } }),
+          }),
+        };
+      }
+      return { ok: true, json: async () => ({ ok: true }) };
+    });
+    const dom = new JSDOM(html, {
+      url: panel.url,
+      runScripts: 'dangerously',
+      beforeParse(window) {
+        Object.defineProperty(window, 'fetch', { configurable: true, value: fetchClient });
+        Object.defineProperty(window.navigator, 'languages', { configurable: true, value: ['en-US'] });
+        Object.defineProperty(window.navigator, 'language', { configurable: true, value: 'en-US' });
+      },
+    });
+    try {
+      await vi.waitFor(() => {
+        const card = byId(dom, 'permsCard');
+        expect(card.hidden).toBe(false);
+        expect(card.parentElement?.id).toBe('setupGrid');
+      }, { timeout: 3_000 });
+      expect(byId(dom, 'viewSetup').hidden).toBe(false);
+      expect(byId(dom, 'permGuideBanner').textContent).toContain('Step 1 of 3');
+      expect(byId(dom, 'permRows').textContent).toContain('Background daemon runtime (node) also needs Full Disk Access');
+      const openBtn = dom.window.document.querySelector('.perm button[data-target="screenRecording"]') as HTMLButtonElement | null;
+      expect(openBtn).not.toBeNull();
+      openBtn!.click();
+      await vi.waitFor(() => expect(posts(fetchClient)).toEqual([{ url: REMOTE_DESKTOP_LOCAL_MANAGEMENT.OPEN_SETTINGS_PATH, body: { target: 'screenRecording' } }]));
+
+      // Transition out of setup -> #permsCard moves cleanly back into #topGrid.
+      publicNodeId = '1234567890';
+      await vi.waitFor(() => {
+        expect(byId(dom, 'permsCard').parentElement?.id).toBe('topGrid');
+        expect(byId(dom, 'viewSetup').hidden).toBe(true);
+      }, { timeout: 3_000 });
     } finally {
       dom.window.close();
     }

@@ -9,6 +9,7 @@
 #include <chrono>
 #include <climits>
 #include <cstdlib>
+#include <atomic>
 #include <cerrno>
 #include <string>
 #include <string_view>
@@ -402,8 +403,16 @@ void SetAppHooks(DiagnosticsEventSink event_sink, LauncherRunLoopSetup launcher_
 void StartPermissionRegistrationInBackground() noexcept {
   // Everything that can wait -- the prompts (an IPC to the permission service) and the polling for the person's answer -- runs on
   // its own queue; the application keeps its event loop. Nothing here touches the main thread or NSApp.
+  static std::atomic<bool> s_registration_in_flight{false};
+  if (s_registration_in_flight.exchange(true)) {
+    EmitEvent("permission_registration_coalesced");
+    return;
+  }
   static dispatch_queue_t queue = dispatch_queue_create("to.aidesk.permission-registration", DISPATCH_QUEUE_SERIAL);
   dispatch_async(queue, ^{
+    struct RegistrationReset {
+      ~RegistrationReset() noexcept { s_registration_in_flight.store(false); }
+    } reset_guard;
     const bool already_screen = CGPreflightScreenCaptureAccess();  // blocking-ok: own queue
     const bool already_ax = AXIsProcessTrusted();  // blocking-ok: own queue
     if (already_screen && already_ax) {

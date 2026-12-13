@@ -59,10 +59,12 @@ enum class UiRoleClaim {
   kHandedOver,  // another instance took the request: exit
   kUnlocked,    // the lock could not be used, or the other instance did not answer: carry on as an instance
 };
-// Takes the user-facing role, or hands an "open the panel" request to the instance that has it.
-UiRoleClaim ClaimUiRole() noexcept;
+// Takes the user-facing role, or hands an "open the panel" (and optional permission onboarding) request to the instance that has it.
+UiRoleClaim ClaimUiRole(bool request_onboarding = false) noexcept;
 // In the owning instance: `handler` runs on the main thread for every hand-over request (it should open the panel).
 void ObserveUiRequests(void (^handler)(void)) noexcept;
+// In the owning instance: `handler` runs on the main thread with whether permission onboarding was requested by the caller.
+void ObserveUiRequestsWithOnboarding(void (^handler)(bool request_onboarding)) noexcept;
 
 }  // namespace imcodes::remote_desktop::macos
 

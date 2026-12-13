@@ -4566,6 +4566,31 @@ chmod 755 "$home_arg/.codex/bin/codex" "$home_arg/.local/bin/claude"
       { env: { ...process.env, IMCODES_SKIP_AGENT_CLIS: '1' }, encoding: 'utf8' },
     );
     expect(readFileSync(macNodePath, 'utf8')).toContain('EDGE_NODE_1_0_0');
+
+    // Verify P0-5: postinstall uses active Aqua console GUI uid (skipping root/loginwindow/_mbsetupuser/empty) and ignores SUDO_USER for open -a.
+    const macScript = readFileSync(macRunner, 'utf8');
+    expect(macScript).toContain('aidesk_uid="$(resolve_macos_console_gui_uid)"');
+    expect(macScript).toContain('run_launchctl asuser "$aidesk_uid" /usr/bin/open -a "$aidesk_app"');
+    const resolveFn = macScript.slice(
+      macScript.indexOf('resolve_macos_console_gui_uid() {'),
+      macScript.indexOf('resolve_target_owner_spec() {'),
+    );
+    const activeUser = process.env.USER && process.env.USER !== 'root' ? process.env.USER : '';
+    for (const badConsoleUser of ['', 'root', 'loginwindow', '_mbsetupuser', 'nonexistent_imcodes_user_xyz']) {
+      if (!badConsoleUser) continue;
+      expect(() => execFileSync('/bin/sh', ['-c', `PLATFORM=darwin\n${resolveFn}\nresolve_macos_console_gui_uid`], {
+        env: { ...process.env, SUDO_USER: activeUser || 'k', IMCODES_CONSOLE_USER: badConsoleUser },
+        encoding: 'utf8',
+      })).toThrow();
+    }
+    if (activeUser) {
+      const expectedUid = execFileSync('/usr/bin/id', ['-u', activeUser], { encoding: 'utf8' }).trim();
+      const gotUid = execFileSync('/bin/sh', ['-c', `PLATFORM=darwin\n${resolveFn}\nresolve_macos_console_gui_uid`], {
+        env: { ...process.env, SUDO_USER: 'different_sudo_user', IMCODES_CONSOLE_USER: activeUser },
+        encoding: 'utf8',
+      }).trim();
+      expect(gotUid).toBe(expectedUid);
+    }
   });
 
   it('stages Windows controlled-node-staging, restores IsIsolatedInstall direct [Files], rejects non-object credentials, and tracks --edge-node-exe / --node-abi cleanly', async () => {

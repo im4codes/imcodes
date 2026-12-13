@@ -71,6 +71,8 @@ import {
   type MacosRemoteDesktopResponsibleCommandResult,
 } from './macos-remote-desktop-responsible-spawn.js';
 import { appleDesignatedRequirement } from '../../shared/macos-code-requirement.js';
+import { consumeQueuedMacosPermissionOnboarding } from './macos-privacy-settings.js';
+import { markMacosReadinessUnverified } from './macos-remote-desktop-readiness.js';
 
 const COMMAND_TIMEOUT_MS = 5_000;
 /** Repeated 申请权限 clicks inside this window reuse the prompt already up. */
@@ -236,13 +238,13 @@ export interface MacosRemoteDesktopProductionGlobalBootstrapOptions {
   onBackgroundError?: (error: unknown) => void;
 }
 
-const UNAVAILABLE_READINESS: NativeReadiness = Object.freeze({
+const UNAVAILABLE_READINESS: NativeReadiness = markMacosReadinessUnverified(Object.freeze({
   screenRecording: false,
   encoder: false,
   accessibility: false,
   clipboard: false,
   disclosure: false,
-});
+}));
 
 /**
  * Explicitly select the readiness authority for one graphical principal.
@@ -843,7 +845,10 @@ function createMacosAideskAppInstaller(
     const key = `${info.size}:${info.mtimeMs}:${info.ino}`;
     if (installedKey === key) return;
     pending ??= installMacosAideskAppFromArchive(archive, installRoot)
-      .then(() => { installedKey = key; })
+      .then(() => {
+        installedKey = key;
+        void consumeQueuedMacosPermissionOnboarding().catch(() => undefined);
+      })
       .catch((error: unknown) => { onError?.(error); })
       .finally(() => { pending = null; });
     await pending;

@@ -33,6 +33,7 @@ import {
   type RemoteDesktopMacosWorkerManifest,
 } from '../../shared/remote-desktop-worker.js';
 import type { VerifiedMacosRemoteDesktopArtifact } from '../../src/node/macos-remote-desktop-artifact.js';
+import { markMacosReadinessUnverified } from '../../src/node/macos-remote-desktop-readiness.js';
 import type {
   MacosRemoteDesktopIpcLaunch,
   MacosRemoteDesktopExpectedCodeIdentity,
@@ -1922,5 +1923,93 @@ describe('macOS worker host management privacy', () => {
     expect(await preparePromise).toBe(true);
     expect(calls).toBe(2);
     value.host.close();
+  });
+
+  it('keeps localPermissionReadiness null (unknown) when inspectReadiness returns unverified fallback or throws, while reflecting genuine denied', async () => {
+    const failedStartup = harness({
+      inspectReadiness: async () => markMacosReadinessUnverified({
+        screenRecording: false,
+        encoder: false,
+        accessibility: false,
+        clipboard: false,
+        disclosure: false,
+      }),
+    });
+    await failedStartup.host.start();
+    expect(failedStartup.host.localPermissionReadiness()).toBeNull();
+    failedStartup.host.close();
+
+    // Genuine VIEW-only readiness (screenRecording granted, accessibility denied) starts and exposes real booleans.
+    const deniedHost = harness({
+      inspectReadiness: async () => ({
+        screenRecording: true,
+        encoder: true,
+        accessibility: false,
+        clipboard: false,
+        disclosure: true,
+      }),
+    });
+    await startAuthenticated(deniedHost);
+    expect(deniedHost.host.localPermissionReadiness()).toEqual({
+      screenRecording: true,
+      accessibility: false,
+    });
+    deniedHost.host.close();
+
+    // Runtime transition into unverified fallback clears cached booleans back to null.
+    let failMode: 'ready' | 'unverified' = 'ready';
+    const value = harness({
+      inspectReadiness: async () => {
+        if (failMode === 'unverified') {
+          return markMacosReadinessUnverified({
+            screenRecording: false,
+            encoder: false,
+            accessibility: false,
+            clipboard: false,
+            disclosure: false,
+          });
+        }
+        return {
+          screenRecording: true,
+          encoder: true,
+          accessibility: true,
+          clipboard: true,
+          disclosure: true,
+        };
+      },
+    });
+    await startAuthenticated(value);
+    expect(value.host.localPermissionReadiness()).toEqual({
+      screenRecording: true,
+      accessibility: true,
+    });
+    failMode = 'unverified';
+    await value.host.handle(prepare());
+    expect(value.host.localPermissionReadiness()).toBeNull();
+    value.host.close();
+
+    // Runtime exception inside inspectReadiness also clears cached booleans back to null.
+    let shouldThrow = false;
+    const throwingHost = harness({
+      inspectReadiness: async () => {
+        if (shouldThrow) throw new Error('worker crashed');
+        return {
+          screenRecording: true,
+          encoder: true,
+          accessibility: true,
+          clipboard: true,
+          disclosure: true,
+        };
+      },
+    });
+    await startAuthenticated(throwingHost);
+    expect(throwingHost.host.localPermissionReadiness()).toEqual({
+      screenRecording: true,
+      accessibility: true,
+    });
+    shouldThrow = true;
+    await throwingHost.host.handle(prepare());
+    expect(throwingHost.host.localPermissionReadiness()).toBeNull();
+    throwingHost.host.close();
   });
 });

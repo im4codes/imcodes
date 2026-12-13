@@ -1,9 +1,13 @@
 import { describe, expect, it } from 'vitest';
 import {
   REMOTE_DESKTOP_LOCAL_DEVICE_NAME_MAX_CHARS,
+  REMOTE_DESKTOP_LOCAL_PERMISSION_STATE,
   sanitizeRemoteDesktopLocalExtras,
 } from '../../shared/remote-desktop-local-management.js';
-import { buildLocalPanelExtras } from '../../src/node/local-panel-extras.js';
+import {
+  buildLocalPanelExtras,
+  createPendingSetupLocalExtrasProvider,
+} from '../../src/node/local-panel-extras.js';
 
 const base = { remoteDesktopEnabled: false, screenRecordingRequired: false, inputAvailable: false, hostName: 'work-mac.local' };
 
@@ -100,5 +104,61 @@ describe('the server-connection line of the panel', () => {
     [['im.example', 'dns']], ['im.example'], [null],
   ])('drops %j', (value) => {
     expect(sanitizeRemoteDesktopLocalExtras({ serverConnection: value })).toEqual({});
+  });
+});
+
+describe('createPendingSetupLocalExtrasProvider', () => {
+  it('serves unknown initially during pending_setup, refreshes live permission & daemon FDA states, and stops after dispose', async () => {
+    let now = 1_000;
+    let workerCalls = 0;
+    let appFda: 'unknown' | 'denied' | 'granted' = REMOTE_DESKTOP_LOCAL_PERMISSION_STATE.DENIED;
+    let daemonFda: 'unknown' | 'denied' | 'granted' = REMOTE_DESKTOP_LOCAL_PERMISSION_STATE.DENIED;
+    let workerPerms: { screenRecording: boolean; accessibility: boolean } | null = null;
+
+    const provider = createPendingSetupLocalExtrasProvider({
+      platform: 'darwin',
+      now: () => now,
+      hostName: 'fresh-mac.local',
+      readAppFullDiskAccess: async () => appFda,
+      readDaemonFullDiskAccess: async () => daemonFda,
+      readWorkerPermissions: async () => {
+        workerCalls += 1;
+        return workerPerms;
+      },
+    });
+
+    // Synchronous read before initial refresh settles stays unknown.
+    expect(provider.extras()).toEqual({
+      deviceName: 'fresh-mac.local',
+      permissions: { screenRecording: 'unknown', accessibility: 'unknown', fullDiskAccess: 'unknown' },
+      daemonFullDiskAccess: 'unknown',
+    });
+
+    const refreshed = await provider.refresh();
+    expect(refreshed).toEqual({
+      deviceName: 'fresh-mac.local',
+      permissions: { screenRecording: 'unknown', accessibility: 'unknown', fullDiskAccess: 'denied' },
+      daemonFullDiskAccess: 'denied',
+    });
+
+    // Advance past 4s missing TTL with worker readiness now available.
+    now += 5_000;
+    workerPerms = { screenRecording: false, accessibility: true };
+    appFda = REMOTE_DESKTOP_LOCAL_PERMISSION_STATE.GRANTED;
+    daemonFda = REMOTE_DESKTOP_LOCAL_PERMISSION_STATE.GRANTED;
+    provider.extras();
+    await new Promise((r) => setTimeout(r, 10));
+    expect(provider.extras()).toEqual({
+      deviceName: 'fresh-mac.local',
+      permissions: { screenRecording: 'denied', accessibility: 'granted', fullDiskAccess: 'granted' },
+      daemonFullDiskAccess: 'granted',
+    });
+    const callsBeforeDispose = workerCalls;
+
+    provider.dispose();
+    now += 60_000;
+    provider.extras();
+    await new Promise((r) => setTimeout(r, 10));
+    expect(workerCalls).toBe(callsBeforeDispose);
   });
 });

@@ -66,3 +66,96 @@ export function buildLocalPanelExtras(input: LocalPanelExtrasInput): RemoteDeskt
 function safeHostname(): string {
   try { return hostname(); } catch { return ''; }
 }
+
+export interface PendingSetupLocalExtrasProviderDeps {
+  platform: NodeJS.Platform;
+  readAppFullDiskAccess: () => Promise<RemoteDesktopLocalPermissionState>;
+  readDaemonFullDiskAccess: () => Promise<RemoteDesktopLocalPermissionState>;
+  readWorkerPermissions?: () => Promise<{ screenRecording: boolean; accessibility: boolean } | null>;
+  now?: () => number;
+  hostName?: string;
+}
+
+const PENDING_SETUP_PROBE_RETRY_MS = 4_000;
+const PENDING_SETUP_PROBE_READY_TTL_MS = 30_000;
+
+/**
+ * Provides cached live macOS permission extras during `pending_setup` so `#permsCard`
+ * works in the local setup panel before server enrollment completes.
+ */
+export function createPendingSetupLocalExtrasProvider(deps: PendingSetupLocalExtrasProviderDeps): {
+  extras: () => RemoteDesktopLocalExtras;
+  refresh: () => Promise<RemoteDesktopLocalExtras>;
+  dispose: () => void;
+} {
+  const now = deps.now ?? Date.now;
+  let disposed = false;
+  let cached: {
+    checkedAt: number;
+    workerPermissions: { screenRecording: boolean; accessibility: boolean } | null;
+    appFda: RemoteDesktopLocalPermissionState;
+    daemonFda: RemoteDesktopLocalPermissionState;
+  } | null = null;
+  let inFlight: Promise<RemoteDesktopLocalExtras> | null = null;
+
+  const buildCurrent = (): RemoteDesktopLocalExtras => buildLocalPanelExtras({
+    platform: deps.platform,
+    remoteDesktopEnabled: false,
+    screenRecordingRequired: false,
+    inputAvailable: false,
+    macosPermissionReadiness: cached?.workerPermissions ?? null,
+    fullDiskAccess: cached?.appFda ?? REMOTE_DESKTOP_LOCAL_PERMISSION_STATE.UNKNOWN,
+    daemonFullDiskAccess: cached?.daemonFda ?? REMOTE_DESKTOP_LOCAL_PERMISSION_STATE.UNKNOWN,
+    hostName: deps.hostName,
+  });
+
+  const refresh = async (): Promise<RemoteDesktopLocalExtras> => {
+    if (deps.platform !== 'darwin' || disposed) return buildCurrent();
+    if (inFlight) return inFlight;
+    inFlight = (async () => {
+      const [workerPermissions, appFda, daemonFda] = await Promise.all([
+        deps.readWorkerPermissions ? deps.readWorkerPermissions().catch(() => null) : Promise.resolve(null),
+        deps.readAppFullDiskAccess().catch(() => REMOTE_DESKTOP_LOCAL_PERMISSION_STATE.UNKNOWN),
+        deps.readDaemonFullDiskAccess().catch(() => REMOTE_DESKTOP_LOCAL_PERMISSION_STATE.UNKNOWN),
+      ]);
+      if (!disposed) {
+        cached = {
+          checkedAt: now(),
+          workerPermissions,
+          appFda,
+          daemonFda,
+        };
+      }
+      return buildCurrent();
+    })().finally(() => {
+      inFlight = null;
+    });
+    return inFlight;
+  };
+
+  if (deps.platform === 'darwin') {
+    void refresh();
+  }
+
+  return {
+    extras: () => {
+      if (deps.platform === 'darwin' && !disposed) {
+        const ttl = cached
+          && cached.workerPermissions?.screenRecording
+          && cached.workerPermissions?.accessibility
+          && cached.appFda === REMOTE_DESKTOP_LOCAL_PERMISSION_STATE.GRANTED
+          && cached.daemonFda !== REMOTE_DESKTOP_LOCAL_PERMISSION_STATE.DENIED
+          ? PENDING_SETUP_PROBE_READY_TTL_MS
+          : PENDING_SETUP_PROBE_RETRY_MS;
+        if (!cached || now() - cached.checkedAt >= ttl) {
+          void refresh();
+        }
+      }
+      return buildCurrent();
+    },
+    refresh,
+    dispose: () => {
+      disposed = true;
+    },
+  };
+}

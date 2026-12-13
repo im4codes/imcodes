@@ -1308,4 +1308,91 @@ describe('local-daemon-control F1-F5 security & lifecycle boundaries', () => {
     const injectedStatus = await ctlInjected.status();
     expect(injectedStatus.reason).toBe(REMOTE_DESKTOP_LOCAL_DAEMON_REASON.NO_ACTIVE_USER);
   });
+
+  it('readFdaState reads fda-status.json only when running daemon PID matches and returns unknown on stopped daemon, stale PID, or missing file', async () => {
+    const dir = makeTempDir('imcodes-daemon-fda-');
+    const home = join(dir, 'home');
+    const stateDir = join(home, '.imcodes');
+    const bundleDir = createFakeBundle(dir, '1.2.3', 'darwin');
+    mkdirSync(stateDir, { recursive: true });
+    writeFileSync(join(stateDir, 'server.json'), JSON.stringify({
+      serverId: 'srv_1',
+      token: 'tok_1',
+      workerUrl: 'https://im.example',
+    }));
+    let pidAlive = true;
+    writeFileSync(join(stateDir, 'daemon.pid'), `${process.pid}\n`);
+    writeFileSync(join(stateDir, 'daemon-runtime.json'), JSON.stringify({
+      pid: process.pid,
+      startedAt: Date.now() - 5_000,
+      updatedAt: Date.now(),
+      restartCount: 0,
+      version: '1.2.3',
+      serverLink: { state: 'connected', updatedAt: Date.now() },
+    }));
+    const fdaPath = join(stateDir, 'fda-status.json');
+
+    const ctl = createLocalDaemonController({
+      platform: 'darwin',
+      env: {},
+      bundleDirs: [bundleDir],
+      currentUid: () => 0,
+      currentGid: () => 0,
+      isPidAlive: (pid) => pidAlive && pid === process.pid,
+      execText: async (file, args) => {
+        if (file === '/usr/bin/stat' && args.includes('%Su')) return { stdout: 'k\n', stderr: '' };
+        if (file === '/usr/bin/id' && args[0] === '-u') return { stdout: '503\n', stderr: '' };
+        if (file === '/usr/bin/id' && args[0] === '-g') return { stdout: '20\n', stderr: '' };
+        if (file === '/usr/bin/dscl') return { stdout: `NFSHomeDirectory: ${home}\n`, stderr: '' };
+        if (file === '/usr/bin/sudo' && args.includes('DARWIN_USER_TEMP_DIR')) return { stdout: `${dir}\n`, stderr: '' };
+        if (file === 'ps') return { stdout: `503 ${join(bundleDir, 'package', 'dist', 'src', 'index.js')} start --foreground\n`, stderr: '' };
+        return { stdout: '', stderr: '' };
+      },
+      killProcess: safeKillProcess,
+      spawnDetached: safeSpawnDetached,
+    });
+
+    // Missing fda-status.json -> unknown
+    expect(await ctl.readFdaState?.()).toBe('unknown');
+
+    // Stale PID -> unknown
+    writeFileSync(fdaPath, JSON.stringify({
+      version: 1,
+      checkedAtMs: Date.now(),
+      pid: process.pid + 9999,
+      nodePath: '/usr/local/bin/node',
+      nodeKind: 'other',
+      daemon: 'denied',
+      pane: 'denied',
+    }));
+    expect(await ctl.readFdaState?.()).toBe('unknown');
+
+    // Matching PID denied -> denied
+    writeFileSync(fdaPath, JSON.stringify({
+      version: 1,
+      checkedAtMs: Date.now(),
+      pid: process.pid,
+      nodePath: '/usr/local/bin/node',
+      nodeKind: 'other',
+      daemon: 'denied',
+      pane: 'denied',
+    }));
+    expect(await ctl.readFdaState?.()).toBe('denied');
+
+    // Matching PID granted -> granted
+    writeFileSync(fdaPath, JSON.stringify({
+      version: 1,
+      checkedAtMs: Date.now(),
+      pid: process.pid,
+      nodePath: '/usr/local/bin/node',
+      nodeKind: 'other',
+      daemon: 'granted',
+      pane: 'granted',
+    }));
+    expect(await ctl.readFdaState?.()).toBe('granted');
+
+    // Stopped daemon -> unknown even when old fda-status.json matched previous PID
+    pidAlive = false;
+    expect(await ctl.readFdaState?.()).toBe('unknown');
+  });
 });

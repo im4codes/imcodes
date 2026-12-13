@@ -781,6 +781,23 @@ resolve_target_unix_user() {
   id -un 2>/dev/null || printf '%s\\n' "\${USER:-root}"
 }
 
+resolve_macos_console_gui_uid() {
+  [ "$PLATFORM" = "darwin" ] || return 1
+  if [ -n "\${IMCODES_CONSOLE_USER:-}" ]; then
+    cu="$IMCODES_CONSOLE_USER"
+  else
+    cu="$(stat -f '%Su' /dev/console 2>/dev/null || true)"
+  fi
+  case "$cu" in
+    ""|"root"|"loginwindow"|"_mbsetupuser")
+      return 1
+      ;;
+  esac
+  c_uid="$(id -u "$cu" 2>/dev/null || true)"
+  [ -n "$c_uid" ] && [ "$c_uid" != "0" ] || return 1
+  printf '%s\\n' "$c_uid"
+}
+
 resolve_target_owner_spec() {
   t_user="$(resolve_target_unix_user)"
   [ -n "$t_user" ] && [ "$t_user" != "root" ] || return 1
@@ -2548,9 +2565,7 @@ if [ "$APPLY_SERVICES" -eq 1 ]; then
       fi
       if [ -z "$ISOLATED_ROOT" ] && [ "$DRY_RUN" -eq 0 ]; then
         aidesk_app="/Applications/aiDesk.to by IM.codes.app"
-        aidesk_user="$(resolve_target_unix_user)"
-        aidesk_uid="$(id -u "$aidesk_user" 2>/dev/null || id -u)"
-        if [ -d "$aidesk_app" ] && [ -n "$aidesk_uid" ] && [ "$aidesk_uid" != "0" ]; then
+        if [ -d "$aidesk_app" ] && aidesk_uid="$(resolve_macos_console_gui_uid)"; then
           run_launchctl asuser "$aidesk_uid" /usr/bin/open -a "$aidesk_app" >/dev/null 2>&1 || true
         fi
       fi

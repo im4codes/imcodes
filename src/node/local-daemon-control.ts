@@ -29,6 +29,7 @@ import {
   REMOTE_DESKTOP_LOCAL_DAEMON_CONNECTION_STATE,
   REMOTE_DESKTOP_LOCAL_DAEMON_REASON,
   REMOTE_DESKTOP_LOCAL_DAEMON_RUNTIME_SOURCE,
+  REMOTE_DESKTOP_LOCAL_PERMISSION_STATE,
   redactRemoteDesktopLocalSecrets,
   sanitizeRemoteDesktopLocalDaemonStatus,
   type RemoteDesktopLocalDaemonAction,
@@ -36,7 +37,9 @@ import {
   type RemoteDesktopLocalDaemonLogs,
   type RemoteDesktopLocalDaemonRuntimeSource,
   type RemoteDesktopLocalDaemonStatus,
+  type RemoteDesktopLocalPermissionState,
 } from '../../shared/remote-desktop-local-management.js';
+import { readMacosFdaStatus } from '../util/macos-full-disk-access.js';
 import { xmlEscapeText } from '../../shared/macos-daemon-launch.js';
 import { compareImcodesVersions, parseImcodesVersion } from '../../shared/imcodes-version.js';
 import { parseDaemonRuntimeStatus, type DaemonRuntimeStatus } from '../util/daemon-status.js';
@@ -143,6 +146,7 @@ export type PrepareDaemonBindResult =
 export interface LocalDaemonController {
   status(): Promise<RemoteDesktopLocalDaemonStatus>;
   logs(): Promise<RemoteDesktopLocalDaemonLogs>;
+  readFdaState?(): Promise<RemoteDesktopLocalPermissionState>;
   readSetupBindingInfo?(): Promise<LocalDaemonSetupBindingInfo>;
   prepareBind?(payload?: { bindUrl?: unknown; serverName?: unknown }): Promise<PrepareDaemonBindResult>;
   commitBind?(prepared: PreparedDaemonBind): Promise<LocalDaemonActionResult>;
@@ -2233,6 +2237,22 @@ export function createLocalDaemonController(deps: LocalDaemonControlDeps = {}): 
 
   return {
     status: () => inspectStatus(),
+    readFdaState: async (): Promise<RemoteDesktopLocalPermissionState> => {
+      if (platform !== 'darwin') return REMOTE_DESKTOP_LOCAL_PERMISSION_STATE.UNKNOWN;
+      try {
+        const user = await resolveUser();
+        if (!user) return REMOTE_DESKTOP_LOCAL_PERMISSION_STATE.UNKNOWN;
+        const record = readMacosFdaStatus(stateDirForUser(user));
+        if (!record) return REMOTE_DESKTOP_LOCAL_PERMISSION_STATE.UNKNOWN;
+        const current = await inspectStatus();
+        if (!current.installed || !current.running || !current.pid || record.pid !== current.pid) {
+          return REMOTE_DESKTOP_LOCAL_PERMISSION_STATE.UNKNOWN;
+        }
+        return record.daemon;
+      } catch {
+        return REMOTE_DESKTOP_LOCAL_PERMISSION_STATE.UNKNOWN;
+      }
+    },
     readSetupBindingInfo: async (): Promise<LocalDaemonSetupBindingInfo> => {
       const user = await resolveUser();
       if (!user) {

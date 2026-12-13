@@ -56,6 +56,7 @@ function pageBody(): string {
 <button class="nav" type="button" data-page="about">${ICON.info}<span data-t="navAbout"></span></button>
 </nav><main>
 <section class="page" data-page="setup" id="viewSetup" hidden aria-labelledby="setupHeading">
+<div class="setup-grid" id="setupGrid">
 <div class="card setup-card">
 <div><h1 class="about-brand" id="setupHeading" data-t="setupTitle" style="margin-bottom:4px"></h1><p class="setup-sub" data-t="setupSubtitle"></p></div>
 <div class="banner" id="setupAwaitBanner" role="status" hidden><div class="grow"><b data-t="setupAwaitingBrowser"></b></div><button class="btn" id="setupCancelBrowser" type="button" data-t="setupCancelBrowser"></button></div>
@@ -75,6 +76,7 @@ function pageBody(): string {
 <div class="actions"><button class="btn primary" id="setupBindSubmitBtn" type="submit" data-t="setupBindSubmit"></button></div>
 </form>
 <div class="setup-anon" id="setupAnonRow"><span class="setup-note" data-t="setupOrUseAnonymous"></span><button class="btn" id="setupAnonBtn" type="button" data-t="setupTryAnonymous"></button></div>
+</div>
 </div>
 </section>
 <section class="page" data-page="home" aria-live="off">

@@ -23,6 +23,7 @@ import {
 import logger from '../util/logger.js';
 import { defaultCredentialPath } from './enrollment.js';
 import { MACOS_AIDESK_EXECUTABLE } from './macos-computer-use.js';
+import { consumeQueuedMacosPermissionOnboarding } from './macos-privacy-settings.js';
 import { ensureMacosAideskAppInstalled } from './macos-remote-desktop-production.js';
 import { MACOS_REMOTE_DESKTOP_RESPONSIBLE_APP_PATH } from './macos-remote-desktop-responsible-spawn.js';
 import { launchMacosUserSessionCommand, resolveMacosUserSession, type MacosUserSession } from './user-session-launcher.js';
@@ -51,6 +52,8 @@ export interface AideskAppRefreshDeps {
   launch?: (user: MacosUserSession, appPath: string) => void;
   readState?: () => Promise<AideskAppRefreshState>;
   writeState?: (state: AideskAppRefreshState) => Promise<void>;
+  /** Consume any queued post-install onboarding marker once the app bundle is available. */
+  consumePendingOnboarding?: (options?: { appPath?: string }) => Promise<boolean>;
 }
 
 const execText = (file: string, args: readonly string[], timeoutMs = 10_000): Promise<string> => new Promise((resolve, reject) => {
@@ -118,6 +121,7 @@ export async function refreshMacosAideskApp(deps: AideskAppRefreshDeps): Promise
   const terminate = deps.terminate ?? ((pid: number) => { process.kill(pid, 'SIGTERM'); });
   const readState = deps.readState ?? defaultReadState;
   const writeState = deps.writeState ?? defaultWriteState;
+  const consumePendingOnboarding = deps.consumePendingOnboarding ?? ((options?: { appPath?: string }) => consumeQueuedMacosPermissionOnboarding(options));
   const launch = deps.launch ?? ((user: MacosUserSession, path: string) => {
     launchMacosUserSessionCommand(user, { executable: '/usr/bin/open', args: ['-g', '-n', path, '--args', '--aidesk-background'] });
   });
@@ -136,7 +140,12 @@ export async function refreshMacosAideskApp(deps: AideskAppRefreshDeps): Promise
     const processes = await Promise.all(menuBar.map(async (entry) => ({ pid: entry.pid, runningVersion: await readRunning(user, entry.pid) })));
     const state = await readState();
     const decision = decideAideskAppRefresh({ installedVersion, processes, activeConnections: deps.activeConnections(), state, nowMs: now() });
-    if (decision.action !== 'restart') return { decision, outcome: decision.reason };
+    if (decision.action !== 'restart') {
+      if (installedVersion && decision.reason !== AIDESK_APP_REFRESH_REASON.ACTIVE_SESSION) {
+        await consumePendingOnboarding({ appPath }).catch(() => false);
+      }
+      return { decision, outcome: decision.reason };
+    }
 
     // Recorded BEFORE the attempt: a crash or a hang in what follows can never turn into an endless loop of restarts.
     await writeState(recordAideskAppRefreshAttempt(state, decision.to, now())).catch(() => undefined);
@@ -152,6 +161,7 @@ export async function refreshMacosAideskApp(deps: AideskAppRefreshDeps): Promise
     } catch {
       return { decision, outcome: AIDESK_APP_REFRESH_REASON.LAUNCH_FAILED };
     }
+    await consumePendingOnboarding({ appPath }).catch(() => false);
     return { decision, outcome: AIDESK_APP_REFRESH_REASON.RESTARTED };
   } catch (error) {
     logger.warn({ err: error }, 'aidesk app refresh failed');
