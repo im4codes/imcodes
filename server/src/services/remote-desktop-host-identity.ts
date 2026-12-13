@@ -187,6 +187,10 @@ export function isEligibleEndpoint(row: Pick<ServerIdentityRow, 'controlled_capa
  * that daemon's host. Where both endpoints already carry different hosts the
  * caller receives a conflict rather than a silent merge.
  */
+async function acquireCanonicalHostInitLockTx(tx: Database, key: string): Promise<void> {
+  await tx.query('SELECT pg_advisory_xact_lock(hashtext($1))', [`rd_host_init:${key}`]);
+}
+
 export async function ensureCanonicalHostForServer(input: {
   db: Database;
   serverId: string;
@@ -195,15 +199,34 @@ export async function ensureCanonicalHostForServer(input: {
   const { db, serverId, now } = input;
 
   return db.transaction(async (tx) => {
+    const peek = await tx.queryOne<{ host_server_id: string | null }>(
+      'SELECT host_server_id FROM servers WHERE id = $1',
+      [serverId],
+    );
+    if (!peek) throw new HostIdentityError(HOST_IDENTITY_ERROR.HOST_NOT_FOUND);
+
+    const initialLockKeys = peek.host_server_id
+      ? [peek.host_server_id, serverId].sort()
+      : [serverId];
+    for (const key of new Set(initialLockKeys)) {
+      await acquireCanonicalHostInitLockTx(tx, key);
+    }
+
     const server = await tx.queryOne<ServerIdentityRow>(
       `SELECT id, user_id, node_role, host_server_id, controlled_capabilities
-         FROM servers WHERE id = $1`,
+         FROM servers WHERE id = $1 FOR UPDATE`,
       [serverId],
     );
     if (!server) throw new HostIdentityError(HOST_IDENTITY_ERROR.HOST_NOT_FOUND);
 
+    // If host_server_id was populated concurrently before we acquired initial locks,
+    // lock the root server's initialization lane too before inspecting/creating endpoints.
+    if (server.host_server_id && !initialLockKeys.includes(server.host_server_id)) {
+      await acquireCanonicalHostInitLockTx(tx, server.host_server_id);
+    }
+
     const existing = await tx.queryOne<EndpointRow>(
-      'SELECT server_id, host_id, endpoint_role FROM remote_desktop_host_endpoints WHERE server_id = $1',
+      'SELECT server_id, host_id, endpoint_role FROM remote_desktop_host_endpoints WHERE server_id = $1 FOR UPDATE',
       [serverId],
     );
 
@@ -211,7 +234,7 @@ export async function ensureCanonicalHostForServer(input: {
     const peerId = server.host_server_id;
     const peer = peerId
       ? await tx.queryOne<EndpointRow>(
-        'SELECT server_id, host_id, endpoint_role FROM remote_desktop_host_endpoints WHERE server_id = $1',
+        'SELECT server_id, host_id, endpoint_role FROM remote_desktop_host_endpoints WHERE server_id = $1 FOR UPDATE',
         [peerId],
       )
       : null;
@@ -233,9 +256,27 @@ export async function ensureCanonicalHostForServer(input: {
       : HOST_ENDPOINT_ROLE.FULL;
 
     if (peer) {
-      await attachEndpointTx(tx, {
+      const inserted = await attachEndpointTx(tx, {
         serverId, hostId: peer.host_id, ownerUserId: server.user_id, role, now,
       });
+      if (!inserted) {
+        const winner = await tx.queryOne<EndpointRow>(
+          'SELECT server_id, host_id, endpoint_role FROM remote_desktop_host_endpoints WHERE server_id = $1',
+          [serverId],
+        );
+        if (winner) {
+          if (winner.host_id !== peer.host_id) {
+            await recordMergeConflictTx(tx, {
+              ownerUserId: server.user_id,
+              hostA: winner.host_id,
+              hostB: peer.host_id,
+              now,
+            });
+            return { hostId: winner.host_id, created: false, conflict: true };
+          }
+          return { hostId: winner.host_id, created: false, conflict: false };
+        }
+      }
       return { hostId: peer.host_id, created: false, conflict: false };
     }
 
@@ -251,7 +292,19 @@ export async function ensureCanonicalHostForServer(input: {
        ON CONFLICT (host_id) DO NOTHING`,
       [hostId, now],
     );
-    await attachEndpointTx(tx, { serverId, hostId, ownerUserId: server.user_id, role, now });
+    const attached = await attachEndpointTx(tx, { serverId, hostId, ownerUserId: server.user_id, role, now });
+    if (!attached) {
+      // Lost a concurrent race to attach `serverId`; remove the unused orphan host
+      // and adopt the committed endpoint's host cleanly.
+      await tx.execute('DELETE FROM remote_desktop_hosts WHERE id = $1', [hostId]);
+      const winner = await tx.queryOne<EndpointRow>(
+        'SELECT server_id, host_id, endpoint_role FROM remote_desktop_host_endpoints WHERE server_id = $1',
+        [serverId],
+      );
+      if (winner) {
+        return { hostId: winner.host_id, created: false, conflict: false };
+      }
+    }
 
     // A daemon that already enrolled a controlled endpoint adopts it, so the
     // desktop keeps one principal no matter which side is seen first.
@@ -259,18 +312,35 @@ export async function ensureCanonicalHostForServer(input: {
       const hosted = await tx.query<{ id: string; user_id: string }>(
         `SELECT id, user_id FROM servers
           WHERE host_server_id = $1
-            AND id NOT IN (SELECT server_id FROM remote_desktop_host_endpoints)`,
+            AND id NOT IN (SELECT server_id FROM remote_desktop_host_endpoints)
+          ORDER BY id
+          FOR UPDATE`,
         [serverId],
       );
       for (const row of hosted) {
         if (row.user_id !== server.user_id) continue;
-        await attachEndpointTx(tx, {
+        const childAttached = await attachEndpointTx(tx, {
           serverId: row.id,
           hostId,
           ownerUserId: row.user_id,
           role: HOST_ENDPOINT_ROLE.CONTROLLED,
           now,
         });
+        if (!childAttached) {
+          const childWinner = await tx.queryOne<EndpointRow>(
+            'SELECT server_id, host_id, endpoint_role FROM remote_desktop_host_endpoints WHERE server_id = $1',
+            [row.id],
+          );
+          if (childWinner && childWinner.host_id !== hostId) {
+            await recordMergeConflictTx(tx, {
+              ownerUserId: server.user_id,
+              hostA: hostId,
+              hostB: childWinner.host_id,
+              now,
+            });
+            return { hostId, created: true, conflict: true };
+          }
+        }
       }
     }
 
@@ -280,14 +350,16 @@ export async function ensureCanonicalHostForServer(input: {
 
 async function attachEndpointTx(tx: Database, input: {
   serverId: string; hostId: string; ownerUserId: string; role: HostEndpointRole; now: number;
-}): Promise<void> {
-  await tx.execute(
+}): Promise<boolean> {
+  const inserted = await tx.queryOne<{ server_id: string }>(
     `INSERT INTO remote_desktop_host_endpoints
        (server_id, host_id, owner_user_id, endpoint_role, linked_at)
      VALUES ($1, $2, $3, $4, $5)
-     ON CONFLICT (server_id) DO NOTHING`,
+     ON CONFLICT (server_id) DO NOTHING
+     RETURNING server_id`,
     [input.serverId, input.hostId, input.ownerUserId, input.role, input.now],
   );
+  return inserted !== null;
 }
 
 /**

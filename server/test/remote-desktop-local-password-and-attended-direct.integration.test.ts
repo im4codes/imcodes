@@ -301,24 +301,21 @@ describe('PG integration: passwordless attended direct & local password expiry /
       }),
     });
     expect(okRes.status).toBe(200);
-    const readyText = await okRes.text();
-    const ready = JSON.parse(readyText) as {
+    const ready = await okRes.json() as {
       status: string;
-      serverId?: string;
-      hostId?: string;
+      serverId: string;
+      hostId: string;
       bootstrapTicket: string;
       mode: string;
       source: string;
     };
     expect(ready).toMatchObject({
       status: 'ready',
+      serverId: consentHost.serverId,
+      hostId: consentHost.hostId,
       mode: REMOTE_DESKTOP_ACCESS_MODE.CONTROL,
       source: REMOTE_DESKTOP_ACTOR_SOURCE.ATTENDED_LINK,
     });
-    expect(ready.serverId).toBeUndefined();
-    expect(ready.hostId).toBeUndefined();
-    expect(readyText).not.toContain(consentHost.serverId);
-    expect(readyText).not.toContain(consentHost.hostId);
 
     const now = Date.now();
     const redeemed = await redeemBootstrapForRoute({
@@ -679,7 +676,7 @@ describe('PG integration: passwordless attended direct & local password expiry /
     })).rejects.toThrow(LocalPasswordMutationError);
   });
 
-  it('auto-provisions canonical identity on controlled WS auth without visiting /api/machines and completes opaque pre-consent attended flow', async () => {
+  it('auto-provisions canonical identity on controlled WS auth without visiting /api/machines and completes attended direct flow', async () => {
     const ownerId = `u_${randomUUID()}`;
     const guestId = `u_${randomUUID()}`;
     await createUser(db, ownerId);
@@ -714,8 +711,9 @@ describe('PG integration: passwordless attended direct & local password expiry /
     const enrolled = await enrollRes.json() as { serverId: string; nodeId: string };
     expect(enrolled.nodeId).toMatch(/^[1-9][0-9]{9}$/);
 
-    // Force a 1-4 leading canonical node_id (no /api/machines backfill was ever called).
-    await db.execute('UPDATE servers SET node_id = $2 WHERE id = $1', [enrolled.serverId, '4668926325']);
+    // Force a 1-4 leading canonical node_id not used by earlier test suites (no /api/machines backfill was ever called).
+    const canonicalNodeId = '4182736455';
+    await db.execute('UPDATE servers SET node_id = $2 WHERE id = $1', [enrolled.serverId, canonicalNodeId]);
     expect(await db.queryOne('SELECT host_id FROM remote_desktop_host_endpoints WHERE server_id = $1', [enrolled.serverId])).toBeNull();
 
     // Connect controlled node over WS with RD + local-consent capabilities.
@@ -755,35 +753,30 @@ describe('PG integration: passwordless attended direct & local password expiry /
     (bridge as unknown as { remoteDesktopAuthorityReadyGeneration: number }).remoteDesktopAuthorityReadyGeneration =
       bridge.daemonConnectionGeneration();
 
-    // Guest requests attended access using 4668926325: HTTP response contains NO serverId/hostId.
+    // Guest requests attended access using canonicalNodeId; server returns Pod-sticky serverId for WS routing.
     const guestCookie = await createAccountSessionCookie(guestId);
     const browser = makeBrowserKey();
     const attendedRes = await app.request('/api/remote-desktop/guest/attended-request', {
       method: 'POST',
       headers: { 'content-type': 'application/json', cookie: guestCookie },
       body: JSON.stringify({
-        publicNodeId: 4668926325,
+        publicNodeId: Number(canonicalNodeId),
         browserPublicKeySpki: browser.spki,
         browserKeyThumbprint: browser.thumbprint,
       }),
     });
     expect(attendedRes.status).toBe(200);
-    const attendedText = await attendedRes.text();
-    const attendedBody = JSON.parse(attendedText) as {
+    const attendedBody = await attendedRes.json() as {
       status: string;
       bootstrapTicket: string;
-      serverId?: string;
-      hostId?: string;
+      serverId: string;
     };
     expect(attendedBody.status).toBe('ready');
-    expect(attendedBody.serverId).toBeUndefined();
-    expect(attendedBody.hostId).toBeUndefined();
-    expect(attendedText).not.toContain(enrolled.serverId);
-    expect(attendedText).not.toContain(provisionedHostId);
+    expect(attendedBody.serverId).toBe(enrolled.serverId);
 
-    // Connect opaque guest WebSocket (no serverId), redeem ticket, start session, and approve consent.
+    // Connect guest WebSocket via Pod-sticky serverId bridge, redeem ticket, start session, and approve consent.
     const guestWs = new MockSocket();
-    WsBridge.handleOpaqueGuestRemoteDesktopConnection(guestWs as unknown as WebSocket, db, '127.0.0.1');
+    bridge.handleGuestRemoteDesktopConnection(guestWs as unknown as WebSocket, db, '127.0.0.1');
     guestWs.emit('message', Buffer.from(JSON.stringify({
       ticket: attendedBody.bootstrapTicket,
       browserKeyThumbprint: browser.thumbprint,
@@ -799,7 +792,7 @@ describe('PG integration: passwordless attended direct & local password expiry /
     guestWs.emit('message', Buffer.from(JSON.stringify({
       type: REMOTE_DESKTOP_MSG.START,
       protocolVersion: REMOTE_DESKTOP_PROTOCOL_VERSION,
-      requestId: `req_opaque_${randomUUID()}`,
+      requestId: `req_sticky_${randomUUID()}`,
     })));
 
     let consentReq: Record<string, unknown> | undefined;
@@ -840,5 +833,78 @@ describe('PG integration: passwordless attended direct & local password expiry /
     guestWs.close();
     daemonWs.close();
     await db.execute('DELETE FROM servers WHERE id = $1', [enrolled.serverId]);
+  });
+
+  it('keeps node context unavailable until active public ID allocation succeeds on a later heartbeat', async () => {
+    const ownerId = `u_${randomUUID()}`;
+    await createUser(db, ownerId);
+    const serverId = `srv_retry_${randomUUID()}`;
+    const nodeToken = `tok_${randomUUID()}`;
+    await createServer(db, serverId, ownerId, 'retry-node', sha256Hex(nodeToken), undefined, NODE_ROLE.CONTROLLED);
+    await db.execute("UPDATE servers SET os = 'win', arch = 'x64' WHERE id = $1", [serverId]);
+    // Host + endpoint exist cleanly, but active public ID is missing.
+    const { hostId } = await ensureCanonicalHostForServer({ db, serverId, now: Date.now() });
+
+    let failPublicIdInsert = true;
+    const flakyDb: Database = new Proxy(db, {
+      get(target, prop) {
+        if (prop === 'queryOne') {
+          return async (sql: string, params?: unknown[]) => {
+            if (failPublicIdInsert && sql.includes('INSERT INTO remote_desktop_public_ids')) {
+              throw new Error('simulated_transient_public_id_failure');
+            }
+            return target.queryOne(sql, params);
+          };
+        }
+        const value = Reflect.get(target, prop);
+        return typeof value === 'function' ? value.bind(target) : value;
+      },
+    }) as Database;
+
+    const bridge = WsBridge.get(serverId);
+    const daemonWs = new MockSocket();
+    bridge.handleDaemonConnection(daemonWs as unknown as WebSocket, flakyDb, {} as Env);
+    daemonWs.emit('message', JSON.stringify({
+      type: 'auth',
+      serverId,
+      token: nodeToken,
+      capabilities: [
+        REMOTE_DESKTOP_SESSION_CAPABILITY,
+        REMOTE_DESKTOP_PLATFORM_CAPABILITY.WINDOWS,
+        REMOTE_DESKTOP_CAPTURE_CAPABILITY.WINDOWS_DXGI,
+        REMOTE_DESKTOP_ENCODER_CAPABILITY.H264,
+        REMOTE_DESKTOP_INPUT_CAPABILITY,
+        REMOTE_DESKTOP_LOCAL_DISCLOSURE_CAPABILITY,
+        REMOTE_DESKTOP_LOCAL_CONSENT_CAPABILITY,
+      ],
+    }));
+
+    const unavailDeadline = Date.now() + 3000;
+    while (Date.now() < unavailDeadline) {
+      if (daemonWs.sent.some((s) => JSON.parse(s).type === REMOTE_DESKTOP_NODE_CONTEXT_MSG.UNAVAILABLE)) break;
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    expect(daemonWs.sent.map((s) => JSON.parse(s).type)).toContain(REMOTE_DESKTOP_NODE_CONTEXT_MSG.UNAVAILABLE);
+    expect(daemonWs.sent.map((s) => JSON.parse(s).type)).not.toContain(REMOTE_DESKTOP_NODE_CONTEXT_MSG.CURRENT);
+    expect(await db.queryOne("SELECT public_id FROM remote_desktop_public_ids WHERE host_id = $1 AND status = 'active'", [hostId])).toBeNull();
+
+    // Clear the transient DB failure; the very next heartbeat retries allocation and publishes CURRENT.
+    failPublicIdInsert = false;
+    daemonWs.emit('message', JSON.stringify({ type: 'heartbeat' }));
+
+    const curDeadline = Date.now() + 3000;
+    while (Date.now() < curDeadline) {
+      if (daemonWs.sent.some((s) => JSON.parse(s).type === REMOTE_DESKTOP_NODE_CONTEXT_MSG.CURRENT)) break;
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    const currentFrame = daemonWs.sent
+      .map((s) => JSON.parse(s) as Record<string, unknown>)
+      .find((m) => m.type === REMOTE_DESKTOP_NODE_CONTEXT_MSG.CURRENT);
+    expect(currentFrame).toBeDefined();
+    expect(currentFrame!.hostId).toBe(hostId);
+    expect(await db.queryOne("SELECT public_id FROM remote_desktop_public_ids WHERE host_id = $1 AND status = 'active'", [hostId])).not.toBeNull();
+
+    daemonWs.close();
+    await db.execute('DELETE FROM servers WHERE id = $1', [serverId]);
   });
 });

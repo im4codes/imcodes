@@ -477,6 +477,8 @@ describe('RemoteDesktopGuestAccess', () => {
     window.history.replaceState({}, '', '/remote-desktop/access');
     const attendedReady: RemoteDesktopGuestReady = {
       status: 'ready',
+      hostId: 'host-direct-1',
+      serverId: 'server-direct-1',
       bootstrapTicket: 'D'.repeat(43),
       expiresAt: Date.now() + 60_000,
       mode: REMOTE_DESKTOP_ACCESS_MODE.CONTROL,
@@ -512,11 +514,10 @@ describe('RemoteDesktopGuestAccess', () => {
     expect(provePassword).not.toHaveBeenCalled();
     expect(await screen.findByText(/waiting_for_consent/)).toBeTruthy();
     expect(starter.start).toHaveBeenCalledWith(expect.objectContaining({
+      serverId: 'server-direct-1',
       source: REMOTE_DESKTOP_ACTOR_SOURCE.ATTENDED_LINK,
       mode: REMOTE_DESKTOP_ACCESS_MODE.CONTROL,
     }), expect.any(Function));
-    expect((starter.start as ReturnType<typeof vi.fn>).mock.calls[0]?.[0]).not.toHaveProperty('serverId');
-    expect((starter.start as ReturnType<typeof vi.fn>).mock.calls[0]?.[0]).not.toHaveProperty('hostId');
   });
 
   it('retains ephemeral per-publicNodeId browserKey across flash reload and clears it on explicit exit', async () => {

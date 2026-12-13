@@ -175,8 +175,8 @@ export function RemoteDesktopGuestAccess({
     const attended = ready.source === REMOTE_DESKTOP_ACTOR_SOURCE.ATTENDED_LINK;
     setState(attended ? 'waiting_for_consent' : 'approved');
     const started = await sessionStarter.start({
-      ...(ready.serverId !== undefined ? { serverId: ready.serverId } : {}),
-      ...(ready.hostId !== undefined ? { hostId: ready.hostId } : {}),
+      serverId: ready.serverId,
+      hostId: ready.hostId,
       mode: ready.mode,
       source: ready.source,
       bootstrapProof: proof,

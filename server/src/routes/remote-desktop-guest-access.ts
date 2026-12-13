@@ -414,6 +414,8 @@ remoteDesktopGuestAccessRoutes.post('/remote-desktop/guest/attended-request', as
   }
   return c.json({
     status: 'ready',
+    serverId: result.serverId,
+    hostId: result.hostId,
     bootstrapTicket: result.bootstrapTicket,
     expiresAt: result.expiresAt,
     mode: result.mode,

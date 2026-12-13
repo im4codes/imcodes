@@ -308,7 +308,6 @@ import {
   provisionCanonicalHostIdentityForServer,
 } from '../services/remote-desktop-host-identity.js';
 import {
-  hashBootstrapTicket,
   redeemBootstrapForRoute,
   resolveActiveGuestRouteForResume,
   resolveRedeemedGuestActor,
@@ -3042,6 +3041,7 @@ export class WsBridge {
   invalidateRemoteDesktopNodeContext(): void {
     this.remoteDesktopNodeContextCache = null;
     this.remoteDesktopNodeContextLastUnavailableGeneration = null;
+    this.remoteDesktopPublicIdCheckedGeneration = null;
   }
 
   static invalidateRemoteDesktopNodeContext(serverId?: string): void {
@@ -3073,10 +3073,12 @@ export class WsBridge {
       await this.remoteDesktopNodeContextInFlight.promise;
       return;
     }
+    const rdEligible = resolveRemoteDesktopSessionProfile([...this.controlledNodeCapabilities]) !== null;
     const cached = this.remoteDesktopNodeContextCache;
     if (cached
       && cached.generation === connectionGeneration
-      && (Date.now() - cached.checkedAt) < REMOTE_DESKTOP_NODE_CONTEXT_RECHECK_MS) {
+      && (Date.now() - cached.checkedAt) < REMOTE_DESKTOP_NODE_CONTEXT_RECHECK_MS
+      && (!rdEligible || this.remoteDesktopPublicIdCheckedGeneration === connectionGeneration)) {
       return;
     }
     const sendUnavailable = () => {
@@ -3098,27 +3100,45 @@ export class WsBridge {
         if (this.daemonWs !== ws
           || this.daemonGeneration !== connectionGeneration
           || !this.authenticated) return;
-        const rdEligible = resolveRemoteDesktopSessionProfile([...this.controlledNodeCapabilities]) !== null;
-        if (!hadCachedCurrent && rdEligible) {
+        if (rdEligible && (!hadCachedCurrent || this.remoteDesktopPublicIdCheckedGeneration !== connectionGeneration)) {
           if (!row) {
             const provisioned = await provisionCanonicalHostIdentityForServer({
               db,
               serverId: this.serverId,
               now: Date.now(),
             });
+            if (this.daemonWs !== ws
+              || this.daemonGeneration !== connectionGeneration
+              || !this.authenticated) return;
+            if (provisioned.conflict || !provisioned.publicId) {
+              this.remoteDesktopNodeContextCache = null;
+              if (hadCachedCurrent || this.remoteDesktopNodeContextLastUnavailableGeneration !== connectionGeneration) {
+                this.remoteDesktopNodeContextLastUnavailableGeneration = connectionGeneration;
+                sendUnavailable();
+              }
+              return;
+            }
             this.remoteDesktopPublicIdCheckedGeneration = connectionGeneration;
             row = { host_id: provisioned.hostId };
           } else if (row.host_id && this.remoteDesktopPublicIdCheckedGeneration !== connectionGeneration) {
-            this.remoteDesktopPublicIdCheckedGeneration = connectionGeneration;
-            await allocateActivePublicNodeId({
+            const allocated = await allocateActivePublicNodeId({
               db,
               hostId: row.host_id,
               now: Date.now(),
             });
+            if (this.daemonWs !== ws
+              || this.daemonGeneration !== connectionGeneration
+              || !this.authenticated) return;
+            if (!allocated.publicId) {
+              this.remoteDesktopNodeContextCache = null;
+              if (hadCachedCurrent || this.remoteDesktopNodeContextLastUnavailableGeneration !== connectionGeneration) {
+                this.remoteDesktopNodeContextLastUnavailableGeneration = connectionGeneration;
+                sendUnavailable();
+              }
+              return;
+            }
+            this.remoteDesktopPublicIdCheckedGeneration = connectionGeneration;
           }
-          if (this.daemonWs !== ws
-            || this.daemonGeneration !== connectionGeneration
-            || !this.authenticated) return;
         }
         const context = row ? validateRemoteDesktopNodeAuthorityContext({
           type: REMOTE_DESKTOP_NODE_CONTEXT_MSG.CURRENT,
@@ -9371,22 +9391,8 @@ export class WsBridge {
    * scoped RESUME after a transient socket loss; only after either authority
    * check can standard remote-desktop signaling enter the Router.
    */
-  static handleOpaqueGuestRemoteDesktopConnection(ws: WebSocket, db: Database, clientIp = '0.0.0.0'): void {
-    WsBridge.attachGuestRemoteDesktopSocket(ws, db, null, clientIp);
-  }
-
   handleGuestRemoteDesktopConnection(ws: WebSocket, db: Database, clientIp = '0.0.0.0'): void {
     this.db = db;
-    WsBridge.attachGuestRemoteDesktopSocket(ws, db, this, clientIp);
-  }
-
-  private static attachGuestRemoteDesktopSocket(
-    ws: WebSocket,
-    db: Database,
-    fixedBridge: WsBridge | null,
-    clientIp = '0.0.0.0',
-  ): void {
-    let activeBridge: WsBridge | null = fixedBridge;
     let state: 'quarantined' | 'verifying' | 'admitted' | 'closed' = 'quarantined';
     let receivedFirstFrame = false;
     let inbound = Promise.resolve();
@@ -9396,7 +9402,7 @@ export class WsBridge {
       state = 'closed';
       if (quarantineTimer) clearTimeout(quarantineTimer);
       quarantineTimer = null;
-      activeBridge?.remoteDesktopRouter.dropSocket(ws);
+      this.remoteDesktopRouter.dropSocket(ws);
       try { ws.close(1008, 'unavailable'); } catch { /* socket already gone */ }
     };
     quarantineTimer = setTimeout(
@@ -9417,24 +9423,7 @@ export class WsBridge {
         const resume = validateRemoteDesktopBrowserMessage(value);
         if (resume.ok && resume.value.type === REMOTE_DESKTOP_MSG.RESUME) {
           state = 'verifying';
-          let targetBridge = fixedBridge;
-          if (!targetBridge) {
-            const routeRow = await db.queryOne<{ execution_server_id: string | null }>(
-              `SELECT execution_server_id
-                 FROM remote_desktop_host_routes
-                WHERE route_id = $1 AND state IN ('admitting', 'active') AND expires_at > $2
-                LIMIT 1`,
-              [resume.value.sessionId, Date.now()],
-            );
-            if (!routeRow?.execution_server_id) {
-              closeUniformly();
-              return;
-            }
-            targetBridge = WsBridge.get(routeRow.execution_server_id);
-          }
-          targetBridge.db = db;
-          activeBridge = targetBridge;
-          const resumed = await targetBridge.remoteDesktopRouter.resumeGuestBrowser(ws, resume.value);
+          const resumed = await this.remoteDesktopRouter.resumeGuestBrowser(ws, resume.value);
           if (!resumed || (state as string) === 'closed') {
             closeUniformly();
             return;
@@ -9447,26 +9436,9 @@ export class WsBridge {
         const proof = validateRemoteDesktopBootstrapProof(value);
         if (!proof.ok) { closeUniformly(); return; }
         state = 'verifying';
-        let targetBridge = fixedBridge;
-        if (!targetBridge) {
-          const bootRow = await db.queryOne<{ target_server_id: string | null }>(
-            `SELECT target_server_id
-               FROM remote_desktop_guest_bootstraps
-              WHERE ticket_hash = $1 AND redeemed_at IS NULL AND expires_at > $2
-              LIMIT 1`,
-            [hashBootstrapTicket(proof.value.ticket), Date.now()],
-          );
-          if (!bootRow?.target_server_id) {
-            closeUniformly();
-            return;
-          }
-          targetBridge = WsBridge.get(bootRow.target_server_id);
-        }
-        targetBridge.db = db;
-        activeBridge = targetBridge;
-        const admitted = await targetBridge.remoteDesktopRouter.redeemGuestBootstrap(ws, proof.value, clientIp);
+        const admitted = await this.remoteDesktopRouter.redeemGuestBootstrap(ws, proof.value, clientIp);
         if (!admitted || (state as string) === 'closed') {
-          targetBridge.remoteDesktopRouter.dropSocket(ws);
+          this.remoteDesktopRouter.dropSocket(ws);
           closeUniformly();
           return;
         }
@@ -9478,13 +9450,13 @@ export class WsBridge {
         }
         return;
       }
-      if (state !== 'admitted' || !activeBridge || Buffer.byteLength(raw, 'utf8') > SERVER_WS_MAX_PAYLOAD_BYTES) {
+      if (state !== 'admitted' || Buffer.byteLength(raw, 'utf8') > SERVER_WS_MAX_PAYLOAD_BYTES) {
         closeUniformly();
         return;
       }
       let message: unknown;
       try { message = JSON.parse(raw); } catch { closeUniformly(); return; }
-      const handled = await activeBridge.remoteDesktopRouter.handleGuestBrowser(ws, message);
+      const handled = await this.remoteDesktopRouter.handleGuestBrowser(ws, message);
       if (!handled) closeUniformly();
     };
     ws.on('message', (data) => {
@@ -9504,7 +9476,7 @@ export class WsBridge {
       state = 'closed';
       if (quarantineTimer) clearTimeout(quarantineTimer);
       quarantineTimer = null;
-      activeBridge?.remoteDesktopRouter.dropSocket(ws);
+      this.remoteDesktopRouter.dropSocket(ws);
     });
     ws.once('error', closeUniformly);
   }
@@ -13480,6 +13452,7 @@ export class WsBridge {
       const rdCaps = sortedCapabilities.filter(
         (cap) => cap === REMOTE_DESKTOP_CAPABILITY
           || cap === REMOTE_DESKTOP_LOCAL_CONSENT_CAPABILITY
+          || cap.startsWith('remote.desktop.')
           || cap.startsWith('remote_desktop.'),
       );
       if (rdCaps.length > 0) {

@@ -192,8 +192,8 @@ export type RemoteDesktopGuestStatus =
 
 export interface RemoteDesktopGuestReady {
   status: 'ready';
-  hostId?: string;
-  serverId?: string;
+  hostId: string;
+  serverId: string;
   bootstrapTicket: string;
   expiresAt: number;
   mode: RemoteDesktopAccessMode;
@@ -210,8 +210,8 @@ export type RemoteDesktopGuestSessionState = 'waiting_for_consent' | 'approved' 
 
 export interface RemoteDesktopGuestSessionStarter {
   start(input: {
-    serverId?: string;
-    hostId?: string;
+    serverId: string;
+    hostId: string;
     mode: RemoteDesktopAccessMode;
     source: RemoteDesktopActorSource;
     bootstrapProof: { ticket: string; browserKeyThumbprint: string; signature: string };
@@ -449,20 +449,16 @@ function decodeGuestReady(value: unknown, browserKey: RemoteDesktopBrowserKeyPai
   // Link proof normalizes success as status=ready, while the current password
   // proof route returns the underlying ProofSuccess discriminant (ok=true).
   if (value.status !== 'ready' && value.ok !== true) return { status: 'unavailable' };
-  const opaqueAttended = value.source === REMOTE_DESKTOP_ACTOR_SOURCE.ATTENDED_LINK
-    && value.serverId === undefined
-    && value.hostId === undefined;
-  if (!opaqueAttended && (typeof value.hostId !== 'string' || typeof value.serverId !== 'string')) {
-    return { status: 'unavailable' };
-  }
-  if (typeof value.bootstrapTicket !== 'string'
+  if (typeof value.hostId !== 'string'
+    || typeof value.serverId !== 'string'
+    || typeof value.bootstrapTicket !== 'string'
     || typeof value.expiresAt !== 'number'
     || (value.mode !== REMOTE_DESKTOP_ACCESS_MODE.VIEW && value.mode !== REMOTE_DESKTOP_ACCESS_MODE.CONTROL)
     || typeof value.source !== 'string') return { status: 'unavailable' };
   return {
     status: 'ready',
-    ...(typeof value.hostId === 'string' ? { hostId: value.hostId } : {}),
-    ...(typeof value.serverId === 'string' ? { serverId: value.serverId } : {}),
+    hostId: value.hostId,
+    serverId: value.serverId,
     bootstrapTicket: value.bootstrapTicket,
     expiresAt: value.expiresAt,
     mode: value.mode,

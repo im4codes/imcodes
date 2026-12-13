@@ -35,6 +35,7 @@ import {
   createPostgresRemoteDesktopEndpointEligibility,
   ensureCanonicalHostForServer,
   isGuestAdmissionReady,
+  provisionCanonicalHostIdentityForServer,
   resolveExecutionEndpoint,
   resolveHostIdForServer,
   resolveMergeConflict,
@@ -711,5 +712,47 @@ describe('merge state gate', () => {
       [hostId, HOST_MERGE_STATE.CONFLICT_PENDING],
     );
     expect(await isGuestAdmissionReady({ db, hostId })).toBe(false);
+  });
+
+  it('converges on a single host, endpoint, and active public ID under concurrent initialization', async () => {
+    const userId = await seedUser();
+    const serverId = await seedEndpoint({
+      userId,
+      role: 'controlled',
+      capabilities: [
+        REMOTE_DESKTOP_SESSION_CAPABILITY,
+        REMOTE_DESKTOP_PLATFORM_CAPABILITY.WINDOWS,
+        REMOTE_DESKTOP_CAPTURE_CAPABILITY.WINDOWS_DXGI,
+        REMOTE_DESKTOP_ENCODER_CAPABILITY.H264,
+        REMOTE_DESKTOP_INPUT_CAPABILITY,
+        REMOTE_DESKTOP_LOCAL_DISCLOSURE_CAPABILITY,
+      ],
+    });
+
+    const [a, b, c] = await Promise.all([
+      ensureCanonicalHostForServer({ db, serverId, now: NOW }),
+      provisionCanonicalHostIdentityForServer({ db, serverId, now: NOW + 1 }),
+      backfillCanonicalHosts({ db, limit: 10, now: NOW + 2, ownerUserId: userId }),
+    ]);
+
+    expect(a.conflict).toBe(false);
+    expect(b.conflict).toBe(false);
+    expect(b.hostId).toBe(a.hostId);
+    expect(b.publicId).toMatch(/^[5-9][0-9]{9}$/);
+    expect(c.conflicts).toBe(0);
+
+    const hosts = await db.query<{ id: string }>(
+      'SELECT id FROM remote_desktop_hosts WHERE owner_user_id = $1',
+      [userId],
+    );
+    expect(hosts).toHaveLength(1);
+    expect(hosts[0]!.id).toBe(a.hostId);
+
+    const publicIds = await db.query<{ public_id: string }>(
+      "SELECT public_id FROM remote_desktop_public_ids WHERE host_id = $1 AND status = 'active'",
+      [a.hostId],
+    );
+    expect(publicIds).toHaveLength(1);
+    expect(publicIds[0]!.public_id).toBe(b.publicId);
   });
 });
