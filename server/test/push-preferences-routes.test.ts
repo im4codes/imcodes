@@ -1597,6 +1597,102 @@ describe('push preferences and registration routes', () => {
         fetchSpy.mockRestore();
       }
     });
+
+    it('deduplicates concurrent legacy deck_sub_* and Brain copies when parent_session DB lookup is in flight', async () => {
+      const { WsBridge } = await import('../src/ws/bridge.js');
+      const { globalTaskHub } = await import('../src/services/global-task-hub.js');
+      const bridge = WsBridge.get('test-server-id-pair-race');
+
+      let resolveParentLookup!: (row: { id: string; server_id: string; parent_session: string } | null) => void;
+      const parentLookupPromise = new Promise<{ id: string; server_id: string; parent_session: string } | null>((resolve) => {
+        resolveParentLookup = resolve;
+      });
+      let parentLookupStartedResolve!: () => void;
+      const parentLookupStarted = new Promise<void>((resolve) => {
+        parentLookupStartedResolve = resolve;
+      });
+
+      mockDb.queryOne.mockImplementation(async (sql: string) => {
+        if (sql.includes('FROM servers')) {
+          return { id: 'test-server-id-pair-race', name: 'test-machine', user_id: 'user-123' };
+        }
+        if (sql.includes('FROM sub_sessions')) {
+          parentLookupStartedResolve();
+          return await parentLookupPromise;
+        }
+        return null;
+      });
+      mockDb.query.mockResolvedValue([
+        {
+          token: 'dev-token',
+          platform: PUSH_PLATFORM_ANDROID_JPUSH,
+          notification_types: [...DEFAULT_PUSH_NOTIFICATION_TYPES, PUSH_NOTIFICATION_TYPE_TASK_PAIR_AUDIT],
+          push_enabled_server_ids: ['test-server-id-pair-race'],
+        },
+      ]);
+
+      const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+        new Response(JSON.stringify({ sendno: '1', msg_id: '999' }), { status: 200 }),
+      );
+      const notifySpy = vi.spyOn(globalTaskHub, 'notifyPushNotification').mockResolvedValue(undefined);
+
+      const mockEnv = {
+        DB: mockDb,
+        JPUSH_APP_KEY: 'mock-key',
+        JPUSH_MASTER_SECRET: 'mock-secret',
+      } as any;
+
+      try {
+        const legacyPayload = {
+          taskId: 'tsk_race_legacy',
+          verb: 'READY_FOR_AUDIT',
+          fromStatus: 'working',
+          toStatus: 'in_audit',
+          title: 'Concurrent Legacy Lookup',
+          round: 1,
+        };
+
+        // Start legacy deck_sub_* copy first; pause on DB parent_session lookup.
+        const execPromise = (bridge as any).dispatchTaskPairPush(
+          mockDb,
+          mockEnv,
+          'deck_sub_exec_slow',
+          legacyPayload,
+        );
+        await parentLookupStarted;
+
+        // While parent_session lookup is STILL pending, Brain copy arrives concurrently.
+        const brainPromise = (bridge as any).dispatchTaskPairPush(
+          mockDb,
+          mockEnv,
+          'deck_proj_brain',
+          legacyPayload,
+        );
+        await brainPromise;
+
+        // Now complete the delayed parent_session lookup and let execPromise finish.
+        resolveParentLookup({
+          id: 'exec_slow',
+          server_id: 'test-server-id-pair-race',
+          parent_session: 'deck_proj_brain',
+        });
+        await execPromise;
+
+        expect(fetchSpy).toHaveBeenCalledTimes(1);
+        expect(notifySpy).toHaveBeenCalledTimes(1);
+        const sentExtras = JSON.parse(String(fetchSpy.mock.calls[0]![1]?.body ?? '{}')).notification.android.extras;
+        expect(sentExtras).toMatchObject({
+          serverId: 'test-server-id-pair-race',
+          session: 'deck_proj_brain',
+          taskId: 'tsk_race_legacy',
+          type: PUSH_NOTIFICATION_TYPE_TASK_PAIR_AUDIT,
+        });
+      } finally {
+        mockDb.queryOne.mockReset();
+        notifySpy.mockRestore();
+        fetchSpy.mockRestore();
+      }
+    });
   });
 
   describe('PC-only / desktop notification sync and dispatchPush fallback', () => {

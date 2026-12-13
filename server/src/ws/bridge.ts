@@ -12562,11 +12562,12 @@ export class WsBridge {
               if (oldest === undefined) break;
               this.pendingLiveActivityQuestions.delete(oldest);
             }
-            recordPendingLiveActivityWait(this.serverId, sessionId, {
-              ...(header ? { header } : {}),
-              ...(questionBody ? { question: questionBody } : {}),
-              ...(suppressedAuto ? { suppressedAuto: true } : {}),
-            });
+            if (!suppressedAuto) {
+              recordPendingLiveActivityWait(this.serverId, sessionId, {
+                ...(header ? { header } : {}),
+                ...(questionBody ? { question: questionBody } : {}),
+              });
+            }
           }
         }
         if (rawEvent.type === 'session.state') {
@@ -12888,6 +12889,15 @@ export class WsBridge {
     }
     if (type === 'subsession.close' && this.db) {
       if (typeof msg.id === 'string' && this.incognitoSessions.has(`deck_sub_${msg.id}`)) return;
+      if (typeof msg.id === 'string' && msg.id) {
+        const sessionName = `deck_sub_${msg.id}`;
+        const hadActive = this.activeSubSessions.delete(sessionName);
+        const hadPending = this.clearPendingLiveActivityQuestionState(sessionName);
+        this.clearLiveActivitySessionTracking(sessionName, true);
+        if (hadActive || hadPending) {
+          this.maybeScheduleLiveActivityUpdate();
+        }
+      }
       void updateSubSession(this.db, msg.id as string, this.serverId, { closed_at: Date.now() })
         .catch((e) => logger.error({ err: e, id: msg.id }, 'Failed to close sub-session in DB'));
       return;
@@ -12965,12 +12975,24 @@ export class WsBridge {
         return;
       }
       if (id && this.db) {
+        const sessionName = `deck_sub_${id}`;
+        const clearClosedSubLiveActivity = (hadActiveBeforeDelete: boolean) => {
+          const hadPending = this.clearPendingLiveActivityQuestionState(sessionName);
+          this.clearLiveActivitySessionTracking(sessionName, true);
+          if (typeof msg.sessionName === 'string' && msg.sessionName && msg.sessionName !== sessionName) {
+            this.clearPendingLiveActivityQuestionState(msg.sessionName);
+            this.clearLiveActivitySessionTracking(msg.sessionName, true);
+          }
+          if (hadPending || hadActiveBeforeDelete) {
+            this.maybeScheduleLiveActivityUpdate();
+          }
+        };
         void this.db.execute('UPDATE sub_sessions SET closed_at = $1 WHERE id = $2 AND server_id = $3',
           [Date.now(), id, this.serverId])
           .then(() => {
-            const sessionName = `deck_sub_${id}`;
             this.recentTextBySession.delete(sessionName);
-            this.activeSubSessions.delete(sessionName);
+            const hadActiveSub = this.activeSubSessions.delete(sessionName);
+            clearClosedSubLiveActivity(hadActiveSub);
             this.invalidateSessionOwnershipCache(sessionName);
             this.invalidateSessionAgentTypeCache(sessionName);
             this.broadcastToBrowsers(JSON.stringify({ type: 'subsession.removed', id, sessionName: msg.sessionName }));
@@ -12986,6 +13008,14 @@ export class WsBridge {
           .catch((err) => {
             logger.error({ err, id, sessionName: msg.sessionName }, 'Failed to persist sub-session close from daemon');
           });
+      } else if (id) {
+        const sessionName = `deck_sub_${id}`;
+        const hadActiveSub = this.activeSubSessions.delete(sessionName);
+        const hadPending = this.clearPendingLiveActivityQuestionState(sessionName);
+        this.clearLiveActivitySessionTracking(sessionName, true);
+        if (hadPending || hadActiveSub) {
+          this.maybeScheduleLiveActivityUpdate();
+        }
       }
       return;
     }
@@ -13400,6 +13430,8 @@ export class WsBridge {
     this.recentTextBySession.delete(canonicalName);
     this.activeDispatchIds.delete(canonicalName);
     this.sessionRuntimeTypes.delete(canonicalName);
+    this.clearPendingLiveActivityQuestionState(canonicalName);
+    this.clearLiveActivitySessionTracking(canonicalName, true);
     this.invalidateSessionAgentTypeCache(canonicalName);
     for (const [ws, subs] of this.timelineSubscriptions) {
       subs.delete(canonicalName);
@@ -21749,40 +21781,42 @@ export class WsBridge {
       transitionIdentity = `audit_${stage}:${round}`;
     }
 
-    // Stable transition identity deduplication across executor / auditor / Brain copies
+    // Stable transition identity deduplication across executor / auditor / Brain copies.
+    // Claim inFlightPushKeys synchronously BEFORE any async parent_session lookup so
+    // concurrent participant copies arriving during the lookup cannot double-dispatch.
     const pushKey = `task_pair:${taskId}:${notifType}:${transitionIdentity}`;
     const now = Date.now();
     if (this.wasPushDelivered(pushKey, now)) return;
 
-    const rawServerName = typeof server.name === 'string' ? server.name.replace(/\s+/g, ' ').trim() : '';
-    const boundedServerName = rawServerName ? sliceUtf16Safe(rawServerName, 64).trim() : '';
+    this.inFlightPushKeys.add(pushKey);
+    try {
+      const rawServerName = typeof server.name === 'string' ? server.name.replace(/\s+/g, ' ').trim() : '';
+      const boundedServerName = rawServerName ? sliceUtf16Safe(rawServerName, 64).trim() : '';
 
-    // Never route task-pair notifications into an executor/auditor `deck_sub_*` sub-session
-    // window: prefer Brain session, fall back to parent_session, or omit `data.session`.
-    const payloadBrain = typeof payload.brain === 'string' ? payload.brain.trim() : '';
-    const payloadBrainAlt = typeof payload.brainSession === 'string' ? payload.brainSession.trim() : '';
-    let targetSession: string | undefined =
-      [payloadBrain, payloadBrainAlt].find((candidate) => candidate && !isSubSessionName(candidate));
-    if (!targetSession && sessionName) {
-      if (!isSubSessionName(sessionName)) {
-        targetSession = sessionName;
-      } else {
-        const activeParent = this.activeSubSessions.get(sessionName)?.parentSession?.trim();
-        if (activeParent && !isSubSessionName(activeParent)) {
-          targetSession = activeParent;
+      // Never route task-pair notifications into an executor/auditor `deck_sub_*` sub-session
+      // window: prefer Brain session, fall back to parent_session, or omit `data.session`.
+      const payloadBrain = typeof payload.brain === 'string' ? payload.brain.trim() : '';
+      const payloadBrainAlt = typeof payload.brainSession === 'string' ? payload.brainSession.trim() : '';
+      let targetSession: string | undefined =
+        [payloadBrain, payloadBrainAlt].find((candidate) => candidate && !isSubSessionName(candidate));
+      if (!targetSession && sessionName) {
+        if (!isSubSessionName(sessionName)) {
+          targetSession = sessionName;
         } else {
-          const subId = sessionName.slice(SUBSESSION_NAME_PREFIX.length);
-          const subRow = subId ? await getSubSessionById(db, subId, this.serverId).catch(() => null) : null;
-          const dbParent = typeof subRow?.parent_session === 'string' ? subRow.parent_session.trim() : '';
-          if (dbParent && !isSubSessionName(dbParent)) {
-            targetSession = dbParent;
+          const activeParent = this.activeSubSessions.get(sessionName)?.parentSession?.trim();
+          if (activeParent && !isSubSessionName(activeParent)) {
+            targetSession = activeParent;
+          } else {
+            const subId = sessionName.slice(SUBSESSION_NAME_PREFIX.length);
+            const subRow = subId ? await getSubSessionById(db, subId, this.serverId).catch(() => null) : null;
+            const dbParent = typeof subRow?.parent_session === 'string' ? subRow.parent_session.trim() : '';
+            if (dbParent && !isSubSessionName(dbParent)) {
+              targetSession = dbParent;
+            }
           }
         }
       }
-    }
 
-    this.inFlightPushKeys.add(pushKey);
-    try {
       await dispatchPush({
         userId: server.user_id,
         serverId: this.serverId,

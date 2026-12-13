@@ -6261,4 +6261,232 @@ describe('Live Activity remote push & registration', () => {
       fetchSpy.mockRestore();
     }
   });
+
+  it('connects real WsBridge for auto-created and manual sub-session ask.question + subsession.closed across opt-out and subsequent opt-in', async () => {
+    resetLiveActivityPushForTesting();
+    setLiveActivityDebounceMsForTesting(15);
+    const serverId = 'srv-bridge-sub-lifecycle';
+    const serverToken = 'tok-bridge-sub-life';
+    const relayedPayloads: Array<Record<string, unknown>> = [];
+    const fetchMock = vi.fn(async (_url: string, init?: RequestInit) => {
+      const body = init?.body ? JSON.parse(String(init.body)) as Record<string, unknown> : {};
+      if (body.kind === PUSH_RELAY_KIND_LIVE_ACTIVITY && body.liveActivityPayload) {
+        relayedPayloads.push(body.liveActivityPayload as Record<string, unknown>);
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    let currentPrefTypes: string[] = [...DEFAULT_PUSH_NOTIFICATION_TYPES];
+    const bridgeDb = {
+      query: vi.fn(async (sql: string) => {
+        if (sql.includes('FROM users usr')) {
+          return [{
+            user_status: 'active',
+            push_enabled_server_ids: [serverId],
+            push_notification_types: currentPrefTypes,
+            has_live_activity_tokens: true,
+            token: null,
+            platform: null,
+            notification_types: null,
+          }];
+        }
+        if (sql.includes('FROM live_activity_tokens')) {
+          return [{
+            user_status: 'active',
+            push_enabled_server_ids: [serverId],
+            push_notification_types: currentPrefTypes,
+            push_token_notification_type_lists: [],
+            token: VALID_TOKEN_64,
+            token_kind: 'update',
+            bundle_id: 'com.im.codes',
+            locale: 'en',
+          }];
+        }
+        return [];
+      }),
+      queryOne: vi.fn(async (sql: string) => {
+        if (sql.includes('FROM servers')) {
+          return {
+            id: serverId,
+            user_id: 'user-bridge-sub-life',
+            name: 'Mac',
+            token_hash: sha256Hex(serverToken),
+            owner_status: 'active',
+            node_role: 'full',
+            revoked_at: null,
+          };
+        }
+        return null;
+      }),
+      execute: vi.fn(async () => ({ changes: 1 })),
+      exec: vi.fn(async () => {}),
+      transaction: vi.fn(async <T>(fn: (tx: unknown) => Promise<T>) => fn({})),
+    };
+
+    const bridge = WsBridge.get(serverId);
+    registerLiveActivityBridgeProvider({
+      getUserServerSnapshots: (uid) => (uid === 'user-bridge-sub-life' ? [bridge.getLiveActivitySessionsSnapshot()] : []),
+      hasActiveMobileSocketForUser: () => false,
+    });
+    resolveGlobalTaskAccessDetailsForUserMock.mockResolvedValue({
+      accesses: [{ server: { id: serverId, name: 'Mac', status: 'online' } }],
+      earliestExpiresAt: null,
+    });
+    listGlobalTaskSnapshotForUserMock.mockResolvedValue({
+      tasks: [],
+      brains: [{ serverId, serverName: 'Mac', serverOnline: true, sessionName: 'deck_sublife_brain', projectName: 'App', label: 'Brain', state: 'idle', agentType: 'codex-sdk' }],
+      servers: [{ id: serverId, name: 'Mac', online: true }],
+      stats: { h24: { completedCount: 0, avgDurationMs: null }, h48: { completedCount: 0, avgDurationMs: null }, w1: { completedCount: 0, avgDurationMs: null }, m1: { completedCount: 0, avgDurationMs: null } },
+      ts: Date.now(),
+    });
+
+    const daemonWs = new (class extends EventEmitter {
+      sent: string[] = [];
+      readyState = 1;
+      send(data: string | Buffer, _opts?: unknown, cb?: () => void) {
+        this.sent.push(typeof data === 'string' ? data : data.toString());
+        cb?.();
+      }
+      close() { this.readyState = 3; this.emit('close'); }
+    })();
+
+    try {
+      const env = { DB: bridgeDb, PUSH_RELAY_URL: 'https://relay.example.test' } as any;
+      bridge.handleDaemonConnection(daemonWs as never, bridgeDb as never, env);
+      daemonWs.emit('message', JSON.stringify({ type: 'auth', serverId, token: serverToken }));
+      await new Promise((r) => setTimeout(r, 25));
+      daemonWs.emit('message', JSON.stringify({
+        type: 'session_list',
+        sessions: [{ name: 'deck_sublife_brain', project: 'App', state: 'idle', agentType: 'codex-sdk' }],
+      }));
+      await new Promise((r) => setTimeout(r, 25));
+
+      // Part A: Auto-created pair sub-session ask.question keeps bridge pendingQuestions (with suppressedAuto)
+      // while live, does NOT write unresolvedWaitByServerSession, and never leaks on subsequent LA opt-in.
+      daemonWs.emit('message', JSON.stringify({
+        type: 'subsession.sync',
+        id: 'pair_auto_real',
+        sessionType: 'codex-sdk',
+        parentSession: 'deck_sublife_brain',
+        label: 'Auto Pair',
+        state: 'running',
+        pairCreatedMetadata: { autoCreated: true, source: 'pair_create', createdBy: 'deck_sublife_brain', reason: 'explicit_create', createdAt: 1 },
+      }));
+      await new Promise((r) => setTimeout(r, 20));
+
+      daemonWs.emit('message', JSON.stringify({
+        type: TIMELINE_MESSAGES.EVENT,
+        event: {
+          eventId: 'evt-auto-ask-real',
+          sessionId: 'deck_sub_pair_auto_real',
+          ts: Date.now(),
+          seq: 1,
+          epoch: 1,
+          type: 'ask.question',
+          payload: { toolUseId: 'tool-auto-1', questions: [{ question: 'Internal auto question?' }] },
+        },
+      }));
+      await new Promise((r) => setTimeout(r, 40));
+
+      expect(bridge.getLiveActivitySessionsSnapshot().pendingQuestions?.find((q) => q.sessionName === 'deck_sub_pair_auto_real')).toMatchObject({
+        sessionName: 'deck_sub_pair_auto_real',
+        suppressedAuto: true,
+      });
+
+      // Even after closing auto sub-session (clearing bridge pendingQuestions), no orphaned wait exists in unresolvedWaitByServerSession.
+      daemonWs.emit('message', JSON.stringify({ type: 'subsession.closed', id: 'pair_auto_real' }));
+      daemonWs.emit('message', JSON.stringify({
+        type: 'session_list',
+        sessions: [{ name: 'deck_sublife_brain', project: 'App', state: 'running', agentType: 'codex-sdk' }],
+      }));
+      await vi.waitFor(() => {
+        expect(bridge.getLiveActivitySessionsSnapshot().pendingQuestions?.find((q) => q.sessionName === 'deck_sub_pair_auto_real')).toBeUndefined();
+      });
+      currentPrefTypes = [...DEFAULT_PUSH_NOTIFICATION_TYPES, PUSH_NOTIFICATION_TYPE_LIVE_ACTIVITY_SUBSESSION];
+      await dispatchLiveActivityForUser(bridgeDb as unknown as Database, env, {
+        userId: 'user-bridge-sub-life',
+      });
+      await vi.waitFor(() => {
+        expect(relayedPayloads.length).toBeGreaterThanOrEqual(1);
+        const st = (relayedPayloads.at(-1)!.aps as Record<string, any>)['content-state'];
+        expect(st).toMatchObject({ runningCount: 1, waitingCount: 0 });
+        expect(st.urgentPrompt).toBeUndefined();
+      });
+
+      // Part B: Manual sub-session ask.question hides under opt-out, works when opted in while open,
+      // and subsession.closed clears BOTH bridge pendingQuestions and unresolvedWaitByServerSession + refreshes LA.
+      currentPrefTypes = [...DEFAULT_PUSH_NOTIFICATION_TYPES];
+      daemonWs.emit('message', JSON.stringify({
+        type: 'session_list',
+        sessions: [{ name: 'deck_sublife_brain', project: 'App', state: 'idle', agentType: 'codex-sdk' }],
+      }));
+      daemonWs.emit('message', JSON.stringify({
+        type: 'subsession.sync',
+        id: 'manual_sub_real',
+        sessionType: 'codex-sdk',
+        parentSession: 'deck_sublife_brain',
+        label: 'Manual Sub',
+        state: 'running',
+      }));
+      await new Promise((r) => setTimeout(r, 20));
+      daemonWs.emit('message', JSON.stringify({
+        type: TIMELINE_MESSAGES.EVENT,
+        event: {
+          eventId: 'evt-manual-ask-real',
+          sessionId: 'deck_sub_manual_sub_real',
+          ts: Date.now(),
+          seq: 2,
+          epoch: 1,
+          type: 'ask.question',
+          payload: { toolUseId: 'tool-manual-1', questions: [{ question: 'Manual sub confirmation?' }] },
+        },
+      }));
+      await new Promise((r) => setTimeout(r, 40));
+
+      // Opt-out hides manual sub-session in Live Activity.
+      await dispatchLiveActivityForUser(bridgeDb as unknown as Database, env, {
+        userId: 'user-bridge-sub-life',
+      });
+      const optOutAps = relayedPayloads.at(-1)!.aps as Record<string, any>;
+      expect(optOutAps['content-state'].waitingCount).toBe(0);
+      expect(optOutAps.alert).toBeUndefined();
+
+      // Opt-in while manual sub-session is open exposes its waiting prompt normally.
+      currentPrefTypes = [...DEFAULT_PUSH_NOTIFICATION_TYPES, PUSH_NOTIFICATION_TYPE_LIVE_ACTIVITY_SUBSESSION];
+      await dispatchLiveActivityForUser(bridgeDb as unknown as Database, env, {
+        userId: 'user-bridge-sub-life',
+      });
+      const optInAps = relayedPayloads.at(-1)!.aps as Record<string, any>;
+      expect(optInAps['content-state'].waitingCount).toBe(1);
+
+      // Closing manual sub-session clears bridge pendingQuestions + unresolvedWaitByServerSession and refreshes LA to 0.
+      const relayedBeforeClose = relayedPayloads.length;
+      daemonWs.emit('message', JSON.stringify({ type: 'subsession.closed', id: 'manual_sub_real' }));
+      await vi.waitFor(() => {
+        expect(bridge.getLiveActivitySessionsSnapshot().pendingQuestions?.find((q) => q.sessionName === 'deck_sub_manual_sub_real')).toBeUndefined();
+        expect(relayedPayloads.length).toBeGreaterThan(relayedBeforeClose);
+      });
+      const afterCloseState = (relayedPayloads.at(-1)!.aps as Record<string, any>)['content-state'];
+      expect(afterCloseState.waitingCount).toBe(0);
+      expect(afterCloseState.urgentPrompt).toBeUndefined();
+
+      // Subsequent dispatchLiveActivityForUser with running Brain (new digest) confirms unresolvedWaitByServerSession stayed empty.
+      daemonWs.emit('message', JSON.stringify({
+        type: 'session_list',
+        sessions: [{ name: 'deck_sublife_brain', project: 'App', state: 'running', agentType: 'codex-sdk' }],
+      }));
+      await new Promise((r) => setTimeout(r, 20));
+      await dispatchLiveActivityForUser(bridgeDb as unknown as Database, env, {
+        userId: 'user-bridge-sub-life',
+      });
+      await vi.waitFor(() => {
+        const latestState = (relayedPayloads.at(-1)!.aps as Record<string, any>)['content-state'];
+        expect(latestState).toMatchObject({ runningCount: 1, waitingCount: 0 });
+        expect(latestState.urgentPrompt).toBeUndefined();
+      });
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
 });

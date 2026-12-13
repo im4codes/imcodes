@@ -662,16 +662,19 @@ async function buildContentStateForUser(
     const parent = subParentByKey.get(key) ?? null;
     if (!isSessionAllowedByAccess(access, entry.sessionName, parent)) continue;
     if (!includeSubSessionsInLiveActivity && isKnownOrPrefixedSub(entry.serverId, entry.sessionName)) continue;
+    const suppressedAuto = Boolean(
+      entry.suppressedAuto
+      || isAutoCreatedSubSessionName(entry.sessionName)
+      || suppressedAutoSubKeys.has(key),
+    );
+    if (suppressedAuto) {
+      unresolvedWaitByServerSession.delete(key);
+      continue;
+    }
     if (!rawPendingQuestionMap.has(key)) {
-      const suppressedAuto = Boolean(
-        entry.suppressedAuto
-        || isAutoCreatedSubSessionName(entry.sessionName)
-        || suppressedAutoSubKeys.has(key),
-      );
       rawPendingQuestionMap.set(key, {
         serverId: entry.serverId,
         sessionName: entry.sessionName,
-        ...(suppressedAuto ? { suppressedAuto: true } : {}),
         ...(entry.header || entry.question
           ? {
               questions: [
