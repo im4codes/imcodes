@@ -193,6 +193,8 @@ function privateMaterialMatchesReplay(
     const replay = JSON.parse(replayJson) as Record<string, unknown>;
     delete durable.authorityIssueSeq;
     delete replay.authorityIssueSeq;
+    delete durable.nonEvictable;
+    delete replay.nonEvictable;
     if (durableReference && durable.supervisionReference === undefined) {
       durable.supervisionReference = durableReference;
     }
@@ -301,6 +303,7 @@ function enqueueResendInternal(
     ...(normalizedEntry.registeredSystemContract
       ? { registeredSystemContract: normalizedEntry.registeredSystemContract }
       : {}),
+    ...(normalizedEntry.nonEvictable ? { nonEvictable: true } : {}),
   });
   // Stable message ids are replay authority. An exact retry is accepted once;
   // the same id carrying different bytes or recipient context is rejected

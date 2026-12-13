@@ -286,6 +286,8 @@ export interface PendingTransportMessage {
     signature: string;
     body: string;
   };
+  /** @internal: prevents capacity eviction across requeues, active-append retries, and restart recovery; excluded from public snapshots. */
+  nonEvictable?: true;
 }
 
 export type ExternalAppendResult = 'sent' | 'queued' | 'appended' | 'stale' | 'retry' | 'unsupported';
@@ -375,6 +377,7 @@ function publicPendingEntry(entry: PendingTransportMessage): PendingTransportMes
   delete publicEntry.supervisionReference;
   delete publicEntry.queueHandoff;
   delete publicEntry.registeredSystemContract;
+  delete publicEntry.nonEvictable;
   return publicEntry;
 }
 
@@ -460,6 +463,8 @@ export interface TransportSendMetadata {
   };
   /** @internal: canonical 10-digit controlled nodeId for batch-boundary splitting. */
   targetMachineNodeId?: string;
+  /** @internal: prevents capacity eviction across requeues, active-append retries, and restart recovery. */
+  nonEvictable?: true;
 }
 
 const MISSED_ASK_TOOL_NAME_RE = /\b(?:ask_user|ask_question|AskUserQuestion|request_user_input)\b/gu;
@@ -2720,6 +2725,7 @@ export class TransportSessionRuntime implements SessionRuntime {
             askQuestionAutoNudge?: unknown;
             supervisionReference?: unknown;
             registeredSystemContract?: unknown;
+            nonEvictable?: unknown;
           };
           if (typeof material.text === 'string') {
             const rehydratedIssueSeq = typeof material.authorityIssueSeq === 'number'
@@ -2787,6 +2793,7 @@ export class TransportSessionRuntime implements SessionRuntime {
               ...(material.registeredSystemContract && typeof material.registeredSystemContract === 'object'
                 ? { registeredSystemContract: material.registeredSystemContract as PendingTransportMessage['registeredSystemContract'] }
                 : {}),
+              ...(material.nonEvictable === true ? { nonEvictable: true as const } : {}),
             };
           }
         }
@@ -4179,6 +4186,7 @@ export class TransportSessionRuntime implements SessionRuntime {
       ...(metadata?.registeredSystemContract
         ? { registeredSystemContract: { ...metadata.registeredSystemContract } }
         : {}),
+      ...(metadata?.nonEvictable ? { nonEvictable: true as const } : {}),
     };
 
     // Revalidate daemon-owned control messages at the last synchronous edge
@@ -6038,7 +6046,9 @@ export class TransportSessionRuntime implements SessionRuntime {
         ...(entry.askQuestionAutoNudge ? { askQuestionAutoNudge: true } : {}),
         ...(entry.supervisionReference ? { supervisionReference: entry.supervisionReference } : {}),
         ...(entry.registeredSystemContract ? { registeredSystemContract: entry.registeredSystemContract } : {}),
+        ...(entry.nonEvictable ? { nonEvictable: true } : {}),
       }),
+      ...(entry.nonEvictable ? { nonEvictable: true } : {}),
       ...(typeof entry.authorityIssueSeq === 'number' ? { authorityIssueSeq: entry.authorityIssueSeq } : {}),
       ...(entry.supervisionReference
         ? { supervisionReference: entry.supervisionReference }

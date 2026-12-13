@@ -48,6 +48,7 @@ function buildResendMetadata(
       ? { registeredSystemContract: entry.registeredSystemContract }
       : {}),
     ...(entry.targetMachineNodeId ? { targetMachineNodeId: entry.targetMachineNodeId } : {}),
+    ...(entry.nonEvictable || entry.preserveExistingOnFull ? { nonEvictable: true as const } : {}),
     ...(ownership ? { queueHandoff: ownership } : {}),
   };
 }
@@ -71,6 +72,7 @@ function buildAppendPrivateMetadata(
     ...(entry.commandMode ? { commandMode: true as const } : {}),
     ...(entry.askToolUseId ? { askToolUseId: entry.askToolUseId } : {}),
     ...(entry.askAnswerCommandId ? { askAnswerCommandId: entry.askAnswerCommandId } : {}),
+    ...(entry.nonEvictable || entry.preserveExistingOnFull ? { nonEvictable: true as const } : {}),
   };
   return Object.keys(metadata).length > 0 ? metadata : undefined;
 }

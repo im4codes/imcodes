@@ -576,7 +576,7 @@ export class RustPtyHost {
     });
   }
 
-  sendInput(sessionName: string, data: string | Buffer): void {
+  sendInput(sessionName: string, data: string | Buffer, onBeforeFirstByte?: () => void): void {
     const state = this.sessions.get(sessionName);
     if (!state || !state.alive || state.closing) {
       throw new Error(`RustPtyHost session not alive: ${sessionName}`);
@@ -590,7 +590,7 @@ export class RustPtyHost {
         type: 'machine.terminal.input',
         terminalId: state.ptyId,
         data: chunk.toString('base64'),
-      });
+      }, { onBeforeFirstByte: offset === 0 ? onBeforeFirstByte : undefined });
     }
   }
 
@@ -892,7 +892,10 @@ export class RustPtyHost {
     await this.startingPromise;
   }
 
-  private writeFrame(payload: Record<string, unknown>, options?: { bypassInputCap?: boolean }): void {
+  private writeFrame(
+    payload: Record<string, unknown>,
+    options?: { bypassInputCap?: boolean; onBeforeFirstByte?: () => void },
+  ): void {
     const child = this.child;
     if (!child || child.exitCode !== null || child.stdin.destroyed || child.stdin.writableEnded) {
       throw new Error('RustPtyHost child process is not running');
@@ -907,6 +910,8 @@ export class RustPtyHost {
     if (this.pendingStdinBytes + bytes > limit) {
       throw new Error('RustPtyHost stdin backpressure queue overflow');
     }
+
+    options?.onBeforeFirstByte?.();
 
     if (this.stdinDraining || this.pendingStdinChunks.length > 0) {
       this.pendingStdinChunks.push({ line, bytes });

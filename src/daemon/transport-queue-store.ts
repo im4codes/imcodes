@@ -1114,8 +1114,18 @@ export class TransportQueueStore {
         `).run(now, sessionName, `cron:${cronSchedule}:%`);
       }
       let effectiveEvictClientMessageId: string | undefined;
+      let preservedNonEvictable = Boolean(input.nonEvictable);
       if (evictClientMessageId && evictClientMessageId === clientMessageId) {
         effectiveEvictClientMessageId = evictClientMessageId;
+        const existingSameId = this.db.prepare(`
+          SELECT non_evictable AS nonEvictable
+          FROM queue_entries
+          WHERE session_name = ? AND client_message_id = ?
+          LIMIT 1
+        `).get(sessionName, effectiveEvictClientMessageId) as { nonEvictable?: number } | undefined;
+        if (Number(existingSameId?.nonEvictable ?? 0) === 1) {
+          preservedNonEvictable = true;
+        }
         this.db.prepare('DELETE FROM queue_entries WHERE session_name = ? AND client_message_id = ?').run(sessionName, effectiveEvictClientMessageId);
         this.db.prepare('DELETE FROM queue_private_material WHERE session_name = ? AND client_message_id = ?').run(sessionName, effectiveEvictClientMessageId);
       } else {
@@ -1185,7 +1195,7 @@ export class TransportQueueStore {
         input.replacesClientMessageId?.trim() || null,
         input.privateMaterialJson === undefined ? null : clientMessageId,
         input.supervisionReference ? JSON.stringify(input.supervisionReference) : null,
-        input.nonEvictable ? 1 : 0,
+        preservedNonEvictable ? 1 : 0,
         recipient?.sessionInstanceId ?? null,
         recipient?.runtimeEpoch ?? null,
       );

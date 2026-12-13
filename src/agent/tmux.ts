@@ -251,10 +251,14 @@ function isCoalescableTmuxRead(args: readonly string[]): boolean {
 
 /** Run a tmux command with array args (no shell — safe from injection). */
 async function tmuxRun(...args: string[]): Promise<string> {
+  return tmuxRunWithHook(args);
+}
+
+async function tmuxRunWithHook(args: string[], onBeforeExecute?: () => void): Promise<string> {
   if (!isCoalescableTmuxRead(args)) {
     tmuxMutationGeneration += 1;
     try {
-      return await tmuxRunSpawn(args);
+      return await tmuxRunSpawn(args, true, onBeforeExecute);
     } finally {
       tmuxMutationGeneration += 1;
     }
@@ -262,7 +266,7 @@ async function tmuxRun(...args: string[]): Promise<string> {
   const key = args.join('\0');
   const shared = tmuxReadsInFlight.get(key);
   if (shared && shared.generation === tmuxMutationGeneration) return shared.promise;
-  const entry = { generation: tmuxMutationGeneration, promise: tmuxRunSpawn(args) };
+  const entry = { generation: tmuxMutationGeneration, promise: tmuxRunSpawn(args, true, onBeforeExecute) };
   tmuxReadsInFlight.set(key, entry);
   try {
     return await entry.promise;
@@ -271,11 +275,12 @@ async function tmuxRun(...args: string[]): Promise<string> {
   }
 }
 
-async function tmuxRunSpawn(args: string[], trim = true): Promise<string> {
+async function tmuxRunSpawn(args: string[], trim = true, onBeforeExecute?: () => void): Promise<string> {
   let lastError: unknown;
   const attempts = 3;
   for (let attempt = 0; attempt < attempts; attempt++) {
     await ensureTmuxServer();
+    onBeforeExecute?.();
     try {
       const { stdout } = await (isCoalescableTmuxRead(args) ? execFileRead : execFile)('tmux', args);
       return trim ? stdout.trim() : stdout;
@@ -298,11 +303,11 @@ async function tmuxRunSpawn(args: string[], trim = true): Promise<string> {
 // ── Raw send primitives (backend-dispatched) ────────────────────────────────────
 
 /** Send text literally to a session (no Enter). Backend-dispatched. */
-async function rawSendText(session: string, text: string): Promise<void> {
+async function rawSendText(session: string, text: string, onBeforeFirstByte?: () => void): Promise<void> {
   if (BACKEND === 'wezterm') {
-    await weztermSendText(session, text);
+    await weztermSendText(session, text, onBeforeFirstByte);
   } else {
-    await tmuxRun('send-keys', '-t', session, '-l', '--', text);
+    await tmuxRunWithHook(['send-keys', '-t', session, '-l', '--', text], onBeforeFirstByte);
   }
 }
 
@@ -452,8 +457,13 @@ export interface SendKeysOptions {
  * Paste text into a tmux session via load-buffer + paste-buffer.
  * Safe for arbitrary length text (bypasses tmux command-line length limits).
  */
-export async function tmuxPasteBuffer(session: string, text: string): Promise<void> {
+export async function tmuxPasteBuffer(
+  session: string,
+  text: string,
+  onBeforeFirstByte?: () => void,
+): Promise<void> {
   requireTmux('tmuxPasteBuffer');
+  await ensureTmuxServer();
   const bufName = `cd_paste_${process.pid}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
   await new Promise<void>((resolve, reject) => {
     const proc = spawn('tmux', ['load-buffer', '-b', bufName, '-'], { stdio: ['pipe', 'ignore', 'pipe'] });
@@ -467,7 +477,7 @@ export async function tmuxPasteBuffer(session: string, text: string): Promise<vo
     proc.stdin.write(text, 'utf-8');
     proc.stdin.end();
   });
-  await tmuxRun('paste-buffer', '-b', bufName, '-p', '-d', '-t', session);
+  await tmuxRunWithHook(['paste-buffer', '-b', bufName, '-p', '-d', '-t', session], onBeforeFirstByte);
 }
 
 /**
@@ -524,19 +534,17 @@ export async function sendKeys(session: string, keys: string, opts?: SendKeysOpt
       reason: 'sendKeys',
     });
     const instruction = `Read and execute all instructions in @${filePath}`;
-    opts?.onBeforeFirstByte?.();
-    await rawSendText(session, instruction);
+    await rawSendText(session, instruction, opts?.onBeforeFirstByte);
     setTimeout(async () => {
       try { await fsp.unlink(filePath); } catch { /* already deleted */ }
       try { await removeTrackedTempFile(filePath); } catch { /* ignore */ }
     }, 30 * 60_000);
   } else {
     // Short text or verbatim send: deliver keys directly
-    opts?.onBeforeFirstByte?.();
     if (BACKEND === 'tmux' && (keys.length > 2000 || keys.includes('\n'))) {
-      await tmuxPasteBuffer(session, keys);
+      await tmuxPasteBuffer(session, keys, opts?.onBeforeFirstByte);
     } else {
-      await rawSendText(session, keys);
+      await rawSendText(session, keys, opts?.onBeforeFirstByte);
     }
   }
 

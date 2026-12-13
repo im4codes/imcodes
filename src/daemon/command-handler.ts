@@ -4976,8 +4976,7 @@ async function sendShellAwareCommand(
   const isShellLike = agentType === 'shell' || agentType === 'script';
   if (isShellLike && getLiveSessionTerminalBackend(sessionName, getSession(sessionName)) === 'rust-pty') {
     const payload = (text.endsWith('\n') || text.endsWith('\r')) ? text : `${text}\r`;
-    onBeforeFirstByte?.();
-    rustPtyHost.sendInput(sessionName, payload);
+    rustPtyHost.sendInput(sessionName, payload, onBeforeFirstByte);
     return;
   }
   const isVerbatim = Boolean(verbatim || isShellLike);

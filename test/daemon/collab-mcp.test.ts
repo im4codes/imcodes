@@ -928,7 +928,7 @@ describe('cross-server collaboration MCP tools and inbound delivery', () => {
 
     const sessionName = `deck_mixed_test_${Date.now()}`;
     createdSessions.push(sessionName);
-    const session = upsertSession({
+    upsertSession({
       name: sessionName,
       projectName: 'codedeck',
       role: 'brain',
@@ -942,7 +942,7 @@ describe('cross-server collaboration MCP tools and inbound delivery', () => {
       updatedAt: Date.now(),
     });
     await flushStore();
-    const recipient = recipientFromSessionRecord(session);
+    const recipient = recipientFromSessionRecord(getSession(sessionName));
     const seenStore = new SqliteCollabSeenStore(join(tempHome, 'collab-mixed.sqlite'));
     const acked: string[] = [];
 
@@ -1009,7 +1009,7 @@ describe('cross-server collaboration MCP tools and inbound delivery', () => {
     // 3. Even if all 10 slots are filled with non-evictable collab items, an ordinary enqueue fails closed without evicting #1:
     const sessionAllCollab = `deck_mixed_full_${Date.now()}`;
     createdSessions.push(sessionAllCollab);
-    const fullSession = upsertSession({
+    upsertSession({
       name: sessionAllCollab,
       projectName: 'codedeck',
       role: 'brain',
@@ -1023,7 +1023,7 @@ describe('cross-server collaboration MCP tools and inbound delivery', () => {
       updatedAt: Date.now(),
     });
     await flushStore();
-    const fullRecipient = recipientFromSessionRecord(fullSession);
+    const fullRecipient = recipientFromSessionRecord(getSession(sessionAllCollab));
     for (let i = 1; i <= 10; i += 1) {
       const out = await deliverInboundCollabPayload({
         messageId: `msg-all-collab-${i}`,
@@ -1148,5 +1148,185 @@ describe('cross-server collaboration MCP tools and inbound delivery', () => {
     }, { timeout: 2_000 });
     expect(dispatchCountB).toBe(1); // NEVER dispatched twice!
     expect(ackAttemptsB).toBe(2);
+  });
+
+  it('preserves non_evictable protection across provider capacity retry, active-append re-enqueue, and restart recovery before mixed overflow', async () => {
+    const tempHome = mkdtempSync(join(tmpdir(), 'imcodes-collab-requeue-'));
+    tempDirs.push(tempHome);
+    process.env.IMCODES_HOME = tempHome;
+    clearAllResend();
+
+    const { TransportSessionRuntime } = await import('../../src/agent/transport-session-runtime.js');
+    const { deliverTransportResendEntry } = await import('../../src/agent/transport-resend-delivery.js');
+    const { preserveTransportRuntimeQueuesToResend } = await import('../../src/daemon/transport-resend-preservation.js');
+    const sessionName = `deck_requeue_test_${Date.now()}`;
+    createdSessions.push(sessionName);
+    upsertSession({
+      name: sessionName,
+      projectName: 'codedeck',
+      role: 'brain',
+      agentType: 'qwen',
+      runtimeType: 'transport',
+      state: 'idle',
+      projectDir: tempHome,
+      restarts: 0,
+      restartTimestamps: [],
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+    });
+    await flushStore();
+    const session = getSession(sessionName)!;
+    const recipient = recipientFromSessionRecord(session);
+    const seenStore = new SqliteCollabSeenStore(join(tempHome, 'collab-requeue.sqlite'));
+
+    let errorCb: ((sid: string, err: { code: string; message: string; recoverable?: boolean }) => void) | undefined;
+    const provider = {
+      id: 'qwen-cap-test',
+      connectionMode: 'persistent' as const,
+      sessionOwnership: 'provider' as const,
+      capabilities: {
+        streaming: true,
+        toolCalling: true,
+        approval: false,
+        sessionRestore: false,
+        multiTurn: true,
+        attachments: false,
+        contextSupport: 'full-normalized-context-injection' as const,
+      },
+      connect: vi.fn(),
+      disconnect: vi.fn(),
+      send: vi.fn(() => new Promise<void>(() => {})),
+      cancel: vi.fn().mockResolvedValue(undefined),
+      createSession: vi.fn().mockResolvedValue('prov-cap-1'),
+      endSession: vi.fn().mockResolvedValue(undefined),
+      onDelta: () => () => undefined,
+      onComplete: () => () => undefined,
+      onError: (cb: typeof errorCb) => { errorCb = cb; return () => undefined; },
+      onApprovalRequest: () => undefined,
+      onToolCall: () => () => undefined,
+    };
+    const runtime = new TransportSessionRuntime(provider as never, sessionName, recipient);
+    await runtime.initialize({
+      sessionKey: sessionName,
+      ...(recipient ? {
+        sessionInstanceId: recipient.sessionInstanceId,
+        runtimeEpoch: recipient.runtimeEpoch,
+      } : {}),
+    } as never);
+
+    // 1. Enqueue ACKed protected collab message into SQLite resend queue:
+    const collabOutcome = await deliverInboundCollabPayload({
+      messageId: 'msg-requeue-collab',
+      correlationId: 'corr-requeue',
+      replyToMessageId: null,
+      fromServerId: 'srv-src',
+      fromServerName: 'src',
+      fromSession: 'deck_src_brain',
+      fromProject: 'codedeck',
+      toServerId: 'srv-tgt',
+      toSession: sessionName,
+      toProject: 'codedeck',
+      body: 'Protected collab surviving provider capacity retry',
+      createdAt: 100,
+      expiresAt: Date.now() + 60_000,
+    }, {
+      seenStore,
+      sendWsAck: () => true,
+    });
+    expect(collabOutcome).toBe('delivered');
+    const collabLocalId = getResendEntries(sessionName)[0]!.clientMessageId!;
+
+    const readNonEvictableFlag = (clientMessageId: string): number => {
+      const store = getTransportQueueStore() as unknown as {
+        db: { prepare: (s: string) => { get: (...a: unknown[]) => { non_evictable?: number } | undefined } };
+      };
+      const row = store.db
+        .prepare('SELECT non_evictable FROM queue_entries WHERE session_name = ? AND client_message_id = ?')
+        .get(sessionName, clientMessageId);
+      return Number(row?.non_evictable ?? 0);
+    };
+    expect(readNonEvictableFlag(collabLocalId)).toBe(1);
+
+    // 2. Drain into live TransportSessionRuntime via real drainResend + deliverTransportResendEntry:
+    const drainedCount = await drainResend(
+      sessionName,
+      (entry, ownership) => deliverTransportResendEntry(runtime, entry, ownership),
+      undefined,
+      undefined,
+      undefined,
+      recipient,
+    );
+    expect(drainedCount).toBe(1);
+    await vi.waitFor(() => {
+      expect(provider.send).toHaveBeenCalledTimes(1);
+    }, { timeout: 2_000 });
+
+    // 3. Simulate provider rejecting admission with a retryable capacity error -> runtime calls enqueueEntryDurably(entry, 'front', true):
+    errorCb!('prov-cap-1', {
+      code: 'PROVIDER_ERROR',
+      message: 'Selected model is at capacity. Please try a different model.',
+      recoverable: true,
+      details: { providerAdmission: 'rejected' },
+    } as never);
+    const afterRequeue = getTransportQueueStore().readSnapshot(sessionName).pendingMessageEntries;
+    expect(afterRequeue.some((e) => e.clientMessageId === collabLocalId)).toBe(true);
+    expect(readNonEvictableFlag(collabLocalId)).toBe(1);
+
+    // Public queue projections must not leak internal nonEvictable metadata:
+    const publicCollab = runtime.pendingEntries.find((e) => e.clientMessageId === collabLocalId) as Record<string, unknown> | undefined;
+    expect(publicCollab).toBeDefined();
+    expect('nonEvictable' in publicCollab!).toBe(false);
+
+    // 4. Verify restart rehydration + queue preservation preserve nonEvictable = true:
+    expect(getResendEntries(sessionName)).toHaveLength(0);
+    const runtimeRehydrated = new TransportSessionRuntime(provider as never, sessionName, recipient);
+    await runtimeRehydrated.initialize({
+      sessionKey: sessionName,
+      ...(recipient ? {
+        sessionInstanceId: recipient.sessionInstanceId,
+        runtimeEpoch: recipient.runtimeEpoch,
+      } : {}),
+    } as never);
+    expect(runtimeRehydrated.rehydratePendingFromStore('startup')).toBe(1);
+    expect(runtimeRehydrated.pendingEntriesForResend.find((e) => e.clientMessageId === collabLocalId)?.nonEvictable).toBe(true);
+    const preserved = preserveTransportRuntimeQueuesToResend(sessionName, runtimeRehydrated);
+    expect(preserved.preservedCount).toBe(1);
+    expect(preserved.rejectedCount).toBe(0);
+    expect(getResendEntries(sessionName).find((e) => e.clientMessageId === collabLocalId)?.nonEvictable).toBe(true);
+
+    // 5. Verify direct same-ID SQLite re-enqueue without passing nonEvictable keeps non_evictable = 1:
+    const sameIdReenqueue = getTransportQueueStore().enqueueWithCapacityEviction({
+      sessionName,
+      ...(recipient ? { recipient } : {}),
+      clientMessageId: collabLocalId,
+      commandId: collabLocalId,
+      text: afterRequeue.find((e) => e.clientMessageId === collabLocalId)!.text,
+      placement: 'front',
+    }, collabLocalId);
+    expect(sameIdReenqueue.capacityExhausted).toBeUndefined();
+    expect(readNonEvictableFlag(collabLocalId)).toBe(1);
+
+    // 6. Overflow mixed queue with 11 ordinary local messages AFTER capacity retry, rehydration, preservation, and same-ID re-enqueue:
+    for (let i = 0; i < 11; i += 1) {
+      const res = enqueueResend(sessionName, {
+        ...(recipient ? { recipient } : {}),
+        text: `ordinary-after-requeue-${i}`,
+        commandId: `ord-cmd-${i}`,
+        clientMessageId: `ord-id-${i}`,
+        queuedAt: Date.now() + i,
+      });
+      expect(res.accepted).toBe(true);
+    }
+
+    // Protected collab MUST STILL BE PRESENT in SQLite pending entries while ordinary-0 was evicted!
+    const finalSqlEntries = getTransportQueueStore().readSnapshot(sessionName).pendingMessageEntries;
+    expect(finalSqlEntries.some((e) => e.clientMessageId === collabLocalId)).toBe(true);
+    expect(readNonEvictableFlag(collabLocalId)).toBe(1);
+    expect(finalSqlEntries.some((e) => e.clientMessageId === 'ord-id-0')).toBe(false);
+    expect(finalSqlEntries.some((e) => e.clientMessageId === 'ord-id-10')).toBe(true);
+
+    await runtimeRehydrated.kill().catch(() => {});
+    await runtime.kill().catch(() => {});
+    seenStore.close();
   });
 });

@@ -141,6 +141,7 @@ function preserveEntries(
       ...(entry.registeredSystemContract
         ? { registeredSystemContract: entry.registeredSystemContract }
         : {}),
+      ...(entry.nonEvictable ? { nonEvictable: true } : {}),
       queuedAt: Date.now(),
     });
     if (!queued.accepted) {

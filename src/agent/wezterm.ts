@@ -190,8 +190,9 @@ export async function weztermListSessions(): Promise<string[]> {
 }
 
 /** Send text literally to a WezTerm pane (no Enter). */
-export async function weztermSendText(name: string, text: string): Promise<void> {
+export async function weztermSendText(name: string, text: string, onBeforeFirstByte?: () => void): Promise<void> {
   const paneId = requirePaneId(name);
+  onBeforeFirstByte?.();
   await weztermRun('send-text', '--pane-id', paneId, '--no-paste', '--', text);
 }
 
