@@ -1006,40 +1006,142 @@ pub fn parse_ps_coding_daemon_match(ps_stdout: &str, expected_uid: u32) -> bool 
     is_coding_daemon_command(cmd)
 }
 
-/// Strictly inspects the executable + script token(s) of a `ps` command line so unrelated
-/// processes (such as `tail -f ~/.imcodes/daemon.log` or an MCP helper `index.js`) never match as
-/// the FULL coding daemon.
+fn basename_lower(path: &str) -> String {
+    path.rsplit('/').next().unwrap_or(path).to_ascii_lowercase()
+}
+
+fn is_node_runtime_basename(base: &str) -> bool {
+    if matches!(base, "nodejs" | "bun" | "tsx") {
+        return true;
+    }
+    match base.strip_prefix("node") {
+        Some("") => true,
+        Some(rest) => {
+            rest.starts_with(|c: char| c.is_ascii_digit() || c == '.')
+                || ((rest.starts_with('-') || rest.starts_with('_'))
+                    && rest[1..].starts_with(|c: char| c.is_ascii_digit() || c == 'v'))
+        }
+        None => false,
+    }
+}
+
+fn has_arg_separator(prefix: &str) -> bool {
+    let bytes = prefix.as_bytes();
+    for i in 1..bytes.len().saturating_sub(1) {
+        if bytes[i].is_ascii_whitespace() && matches!(bytes[i + 1], b'-' | b'/') {
+            return true;
+        }
+    }
+    false
+}
+
+/// Extracts arg 0 (supports executable paths containing spaces by scanning token boundaries
+/// before any ` -` flag or ` /` separate path argument).
+fn extract_cmd_exe(cmd: &str) -> Option<&str> {
+    let trimmed = cmd.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let bytes = trimmed.as_bytes();
+    for i in 1..=bytes.len() {
+        let at_boundary = i == bytes.len() || bytes[i].is_ascii_whitespace();
+        if !at_boundary {
+            continue;
+        }
+        let cand = &trimmed[..i];
+        if has_arg_separator(cand) {
+            break;
+        }
+        let base = basename_lower(cand);
+        if is_node_runtime_basename(&base)
+            || matches!(base.as_str(), "imcodes" | "daemon-runtime" | "imcodes-edge")
+        {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+fn is_daemon_role_args(rest: &str) -> bool {
+    let mut positional: Vec<String> = Vec::new();
+    for raw in rest.split_whitespace() {
+        let lower = raw.to_ascii_lowercase();
+        if lower.starts_with('-') {
+            if matches!(lower.as_str(), "-h" | "--help" | "-v" | "--version") {
+                return false;
+            }
+            continue;
+        }
+        positional.push(lower);
+    }
+    match positional.as_slice() {
+        [] => true,
+        [cmd] => matches!(cmd.as_str(), "start" | "daemon"),
+        _ => false,
+    }
+}
+
+/// Strictly inspects the executable + script entrypoint + subcommand arguments of a `ps` command
+/// line against `shared/macos-daemon-launch.ts` (`bin/imcodes-launch.mjs start --foreground` and
+/// supported direct entrypoints), excluding `memory mcp` / non-daemon CLI invocations and
+/// `imcodes-edge` even if a PID was recycled.
 fn is_coding_daemon_command(cmd: &str) -> bool {
-    let tokens: Vec<&str> = cmd.split_whitespace().collect();
-    let Some(exe) = tokens.first().copied() else {
+    let trimmed = cmd.trim();
+    let Some(exe) = extract_cmd_exe(trimmed) else {
         return false;
     };
-    let exe_base = exe.rsplit('/').next().unwrap_or(exe);
-    let exe_lower = exe_base.to_ascii_lowercase();
+    let exe_lower = basename_lower(exe);
     if exe_lower == "imcodes-edge" {
         return false;
     }
+
+    // 1. Direct binary invocation (`imcodes` or `daemon-runtime`, optional spaces in install path).
     if matches!(exe_lower.as_str(), "imcodes" | "daemon-runtime") {
-        return true;
+        let rest = &trimmed[exe.len()..];
+        return is_daemon_role_args(rest);
     }
-    if matches!(exe_lower.as_str(), "node" | "nodejs" | "bun" | "tsx") {
-        for &arg in &tokens[1..] {
-            if arg.starts_with('-') {
-                continue;
+
+    // 2. Node/runtime invocation running `bin/imcodes-launch.mjs` bootstrap or direct daemon entry.
+    if !is_node_runtime_basename(&exe_lower) {
+        return false;
+    }
+
+    let after_exe = &trimmed[exe.len()..];
+    let after_exe_lower = after_exe.to_ascii_lowercase();
+    const ENTRY_SUFFIXES: [&str; 8] = [
+        "bin/imcodes-launch.mjs",
+        "dist/src/index.js",
+        "src/index.ts",
+        "bin/imcodes.js",
+        "bin/imcodes",
+        "daemon-runtime.mjs",
+        "daemon-runtime.js",
+        "daemon-runtime",
+    ];
+
+    for suffix in ENTRY_SUFFIXES {
+        let mut search_from = 0usize;
+        while let Some(rel) = after_exe_lower[search_from..].find(suffix) {
+            let idx = search_from + rel;
+            let end = idx + suffix.len();
+            let left_ok = idx == 0
+                || matches!(after_exe_lower.as_bytes()[idx - 1], b'/' | b' ' | b'\t');
+            let right_ok =
+                end == after_exe_lower.len() || after_exe_lower.as_bytes()[end].is_ascii_whitespace();
+            if left_ok && right_ok {
+                let script_context = &after_exe_lower[..end];
+                if !script_context.contains("memory-mcp")
+                    && !script_context.contains("mcp-server")
+                    && !script_context.contains(".log")
+                {
+                    let rest = &after_exe[end..];
+                    return is_daemon_role_args(rest);
+                }
             }
-            let lower = arg.to_ascii_lowercase();
-            if lower.contains("memory-mcp") || lower.contains("mcp-server") || lower.ends_with(".log")
-            {
-                return false;
-            }
-            return lower.ends_with("/dist/src/index.js")
-                || lower.ends_with("/src/index.ts")
-                || lower.ends_with("/bin/imcodes")
-                || lower.ends_with("/bin/imcodes.js")
-                || lower.ends_with("/imcodes")
-                || lower.contains("daemon-runtime");
+            search_from = end;
         }
     }
+
     false
 }
 
@@ -2171,19 +2273,55 @@ mod tests {
 
     #[tokio::test]
     async fn daemon_fda_requires_matching_active_daemon_pid_and_strict_process_command() {
-        // Strict ps matching counterexamples (P0-3)
-        assert!(parse_ps_coding_daemon_match(
-            "  501 /usr/local/bin/node /Users/a/.nvm/versions/imcodes/dist/src/index.js",
-            501
-        ));
-        assert!(parse_ps_coding_daemon_match("  501 /usr/local/bin/imcodes --daemon", 501));
-        assert!(!parse_ps_coding_daemon_match("  501 /usr/bin/tail -f /Users/a/.imcodes/daemon.log", 501));
-        assert!(!parse_ps_coding_daemon_match(
-            "  501 /usr/local/bin/node /Users/a/repo/dist/memory-mcp/index.js",
-            501
-        ));
-        assert!(!parse_ps_coding_daemon_match("  501 /usr/local/bin/imcodes-edge --headless", 501));
-        assert!(!parse_ps_coding_daemon_match("  502 /usr/local/bin/imcodes", 501));
+        // Strict ps matching counterexamples (P0-3 / Round 2 P0):
+        // - Default macOS LaunchAgent bootstrap (`bin/imcodes-launch.mjs start --foreground`)
+        // - Direct daemon entry (`dist/src/index.js start --foreground`, bare `dist/src/index.js`, `imcodes --daemon`)
+        // - Spaces in runtime/package install paths
+        // - Excluded `memory mcp` invocations (`dist/src/index.js memory mcp`, `imcodes memory mcp`),
+        //   `memory-mcp/index.js`, `imcodes-edge`, `tail`, `cat`, `/usr/bin/env`, wrong UID.
+        let ps_bootstrap =
+            "  501 /usr/local/bin/node /Users/a/.nvm/versions/imcodes/bin/imcodes-launch.mjs start --foreground";
+        let ps_bootstrap_spaces =
+            "  501 /Users/a/Application Support/nodejs/bin/node --max-old-space-size=4096 /Users/a/Application Support/imcodes/bin/imcodes-launch.mjs start --foreground";
+        let ps_direct_start =
+            "  501 /usr/local/bin/node /Users/a/.nvm/versions/imcodes/dist/src/index.js start --foreground";
+        let ps_direct_bare =
+            "  501 /usr/local/bin/node /Users/a/.nvm/versions/imcodes/dist/src/index.js";
+        let ps_imcodes_daemon = "  501 /usr/local/bin/imcodes --daemon";
+        let ps_imcodes_start_spaces =
+            "  501 /Users/a/Application Support/bin/imcodes start --foreground";
+        let ps_index_memory_mcp =
+            "  501 /usr/local/bin/node /Users/a/.nvm/versions/imcodes/dist/src/index.js memory mcp";
+        let ps_index_memory_mcp_spaces =
+            "  501 /Users/a/Application Support/node /Users/a/Application Support/imcodes/dist/src/index.js memory mcp";
+        let ps_imcodes_memory_mcp = "  501 /usr/local/bin/imcodes memory mcp";
+        let ps_legacy_memory_mcp =
+            "  501 /usr/local/bin/node /Users/a/repo/dist/memory-mcp/index.js";
+        let ps_edge = "  501 /usr/local/bin/imcodes-edge --headless";
+        let ps_tail = "  501 /usr/bin/tail -f /Users/a/.imcodes/daemon.log";
+        let ps_cat =
+            "  501 /usr/bin/cat /Users/a/.nvm/versions/imcodes/bin/imcodes-launch.mjs start --foreground";
+        let ps_env =
+            "  501 /usr/bin/env node /Users/a/.nvm/versions/imcodes/bin/imcodes-launch.mjs start --foreground";
+        let ps_wrong_uid =
+            "  502 /usr/local/bin/node /Users/a/.nvm/versions/imcodes/bin/imcodes-launch.mjs start --foreground";
+
+        assert!(parse_ps_coding_daemon_match(ps_bootstrap, 501));
+        assert!(parse_ps_coding_daemon_match(ps_bootstrap_spaces, 501));
+        assert!(parse_ps_coding_daemon_match(ps_direct_start, 501));
+        assert!(parse_ps_coding_daemon_match(ps_direct_bare, 501));
+        assert!(parse_ps_coding_daemon_match(ps_imcodes_daemon, 501));
+        assert!(parse_ps_coding_daemon_match(ps_imcodes_start_spaces, 501));
+
+        assert!(!parse_ps_coding_daemon_match(ps_index_memory_mcp, 501));
+        assert!(!parse_ps_coding_daemon_match(ps_index_memory_mcp_spaces, 501));
+        assert!(!parse_ps_coding_daemon_match(ps_imcodes_memory_mcp, 501));
+        assert!(!parse_ps_coding_daemon_match(ps_legacy_memory_mcp, 501));
+        assert!(!parse_ps_coding_daemon_match(ps_edge, 501));
+        assert!(!parse_ps_coding_daemon_match(ps_tail, 501));
+        assert!(!parse_ps_coding_daemon_match(ps_cat, 501));
+        assert!(!parse_ps_coding_daemon_match(ps_env, 501));
+        assert!(!parse_ps_coding_daemon_match(ps_wrong_uid, 501));
 
         let root = std::env::temp_dir().join(format!("imcodes_fda_test_{}", Uuid::new_v4()));
         std::fs::create_dir_all(&root).unwrap();
@@ -2209,14 +2347,39 @@ mod tests {
             MacosPermissionState::Unknown
         );
 
-        // Active daemon.pid == record.pid (4242) AND verified command -> Granted
+        // Active daemon.pid == record.pid (4242) with default LaunchAgent bootstrap ps -> Granted
         std::fs::write(root.join(MACOS_DAEMON_PID_FILE), "4242\n").unwrap();
         assert_eq!(
             probe_macos_daemon_full_disk_access_with(true, &root, 501, 9999, |pid, uid| async move {
-                pid == 4242 && uid == 501
+                pid == 4242 && parse_ps_coding_daemon_match(ps_bootstrap, uid)
             })
             .await,
             MacosPermissionState::Granted
+        );
+
+        // Active daemon.pid == record.pid (4242) with direct entry ps -> Granted
+        assert_eq!(
+            probe_macos_daemon_full_disk_access_with(true, &root, 501, 9999, |pid, uid| async move {
+                pid == 4242 && parse_ps_coding_daemon_match(ps_direct_start, uid)
+            })
+            .await,
+            MacosPermissionState::Granted
+        );
+
+        // PID 4242 reused by `dist/src/index.js memory mcp` or `imcodes memory mcp` -> Unknown!
+        assert_eq!(
+            probe_macos_daemon_full_disk_access_with(true, &root, 501, 9999, |pid, uid| async move {
+                pid == 4242 && parse_ps_coding_daemon_match(ps_index_memory_mcp, uid)
+            })
+            .await,
+            MacosPermissionState::Unknown
+        );
+        assert_eq!(
+            probe_macos_daemon_full_disk_access_with(true, &root, 501, 9999, |pid, uid| async move {
+                pid == 4242 && parse_ps_coding_daemon_match(ps_imcodes_memory_mcp, uid)
+            })
+            .await,
+            MacosPermissionState::Unknown
         );
 
         // Dead/mismatched verified command -> Unknown
