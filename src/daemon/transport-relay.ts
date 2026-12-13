@@ -230,18 +230,22 @@ function promotePendingBlockingAsk(
   options?: {
     onlyToolUseId?: string;
     nowMs?: number;
+    allowAfterWaitMsWithoutAnswerer?: boolean;
   },
 ): boolean {
   const entry = pendingBlockingAsks.get(sessionName);
   if (!entry) return false;
   if (options?.onlyToolUseId && entry.toolUseId !== options.onlyToolUseId) return false;
-  const nowMs = options?.nowMs ?? Date.now();
-  if (nowMs - entry.askedAt >= entry.waitMs) {
-    pendingBlockingAsks.delete(sessionName);
+  const answerer = entry.provider as Partial<InteractiveQuestionAnswerer>;
+  const supportsBlockingQuestion = typeof answerer.resolvePendingQuestion === 'function'
+    || typeof answerer.resolvePendingQuestionAsync === 'function';
+  if (supportsBlockingQuestion && answerer.hasPendingQuestion?.(entry.providerSid, entry.toolUseId) === true) {
     return false;
   }
-  const answerer = entry.provider as Partial<InteractiveQuestionAnswerer>;
-  if (answerer.hasPendingQuestion?.(entry.providerSid, entry.toolUseId) === true) {
+  const allowAfterWaitMs = options?.allowAfterWaitMsWithoutAnswerer === true && !supportsBlockingQuestion;
+  const nowMs = options?.nowMs ?? Date.now();
+  if (!allowAfterWaitMs && nowMs - entry.askedAt >= entry.waitMs) {
+    pendingBlockingAsks.delete(sessionName);
     return false;
   }
   pendingBlockingAsks.delete(sessionName);
@@ -1117,7 +1121,10 @@ export function wireProviderToRelay(provider: TransportProvider): void {
     const settleExistingSurfacedAsk = (isGenericToolResult: boolean): void => {
       if (tool.status === 'running') {
         if (!isGenericToolResult && tool.nonBlocking === true) {
-          promotePendingBlockingAsk(sessionName, { onlyToolUseId: tool.id });
+          promotePendingBlockingAsk(sessionName, {
+            onlyToolUseId: tool.id,
+            allowAfterWaitMsWithoutAnswerer: true,
+          });
         }
         return;
       }
@@ -1143,7 +1150,10 @@ export function wireProviderToRelay(provider: TransportProvider): void {
         }
         return;
       }
-      promotePendingBlockingAsk(sessionName, { onlyToolUseId: tool.id });
+      promotePendingBlockingAsk(sessionName, {
+        onlyToolUseId: tool.id,
+        allowAfterWaitMsWithoutAnswerer: true,
+      });
     };
     if (!canonicalAskTool && askQuestionToolIds.has(askResultKey)) {
       settleExistingSurfacedAsk(true);

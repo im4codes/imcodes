@@ -2945,14 +2945,14 @@ describe('transport-relay (timeline-emitter based)', () => {
       expect(canonResults[0][2]).toMatchObject({ toolCallId: 'acp-canon-ans', output: 'Yes' });
       expect(canonCalls).toHaveLength(0);
 
-      // 2. Native blocking wait expired (> 120_000ms) followed by generic error + onComplete + idle -> zero nonBlocking reopening
+      // 2. Native blocking wait expired (> 120_000ms) followed by generic error / empty complete + onComplete + idle -> zero nonBlocking reopening
       vi.useFakeTimers();
       try {
         vi.setSystemTime(1_797_300_000_000);
         let paused = true;
         const { provider: p2, fireTool: fireTool2, fireComplete: fireComplete2 } = makeMockProvider({
           blockingQuestions: true,
-          isQuestionPending: () => paused,
+          hasPendingQuestion: () => paused,
         });
         wireProviderToRelay(p2);
 
@@ -2962,7 +2962,9 @@ describe('transport-relay (timeline-emitter based)', () => {
           status: 'complete',
           input: { questions: [{ question: 'Expired wait?', options: [{ label: 'A' }] }] },
         });
+        expect((p2 as any).hasPendingQuestion()).toBe(true);
         paused = false;
+        expect((p2 as any).hasPendingQuestion()).toBe(false);
         vi.advanceTimersByTime(120_001);
         fireTool2('sess-native-exp', {
           id: 'tu-exp-err',
@@ -2976,6 +2978,48 @@ describe('transport-relay (timeline-emitter based)', () => {
         const expAsks = emitMock.mock.calls.filter((c) => c[0] === 'sess-native-exp' && c[1] === 'ask.question');
         expect(expAsks).toHaveLength(1);
         expect(expAsks[0][2].waitMs).toBe(120_000);
+
+        // Same native expiry when canonical empty complete arrives after 120_000ms -> still zero nonBlocking reopening
+        paused = true;
+        fireTool2('sess-native-exp-empty', {
+          id: 'tu-exp-empty',
+          name: 'Run ask_question',
+          status: 'running',
+          input: { question: 'Expired empty complete?', options: ['A'] },
+        });
+        paused = false;
+        vi.advanceTimersByTime(120_001);
+        fireTool2('sess-native-exp-empty', {
+          id: 'tu-exp-empty',
+          name: 'Run ask_question',
+          status: 'complete',
+          input: { question: 'Expired empty complete?', options: ['A'] },
+        });
+        fireComplete2('sess-native-exp-empty', { id: 'msg-exp-empty-end', content: 'continued', timestamp: Date.now() });
+        timelineEmitter.emit('sess-native-exp-empty', 'session.state', { state: 'idle' }, { source: 'daemon', confidence: 'high' });
+        const expEmptyAsks = emitMock.mock.calls.filter((c) => c[0] === 'sess-native-exp-empty' && c[1] === 'ask.question');
+        expect(expEmptyAsks).toHaveLength(1);
+        expect(expEmptyAsks[0][2].waitMs).toBe(120_000);
+
+        // Also test non-InteractiveQuestionAnswerer explicit close after >= 120_000ms STILL promotes to nonBlocking=true
+        const { provider: p3, fireTool: fireTool3 } = makeMockProvider();
+        wireProviderToRelay(p3);
+        fireTool3('sess-acp-past-wait', {
+          id: 'acp-past-wait',
+          name: 'Run ask_question',
+          status: 'running',
+          input: { question: 'ACP closed after 120s?', options: ['Ok'] },
+        });
+        vi.advanceTimersByTime(120_001);
+        fireTool3('sess-acp-past-wait', {
+          id: 'acp-past-wait',
+          name: 'Run ask_question',
+          status: 'complete',
+          input: { question: 'ACP closed after 120s?', options: ['Ok'] },
+        });
+        const acpPastAsks = emitMock.mock.calls.filter((c) => c[0] === 'sess-acp-past-wait' && c[1] === 'ask.question');
+        expect(acpPastAsks).toHaveLength(2);
+        expect(acpPastAsks[1][2]).toMatchObject({ toolUseId: 'acp-past-wait', nonBlocking: true });
       } finally {
         vi.useRealTimers();
       }

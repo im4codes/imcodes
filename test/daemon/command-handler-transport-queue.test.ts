@@ -10404,6 +10404,51 @@ describe('handleWebCommand transport queue behavior', () => {
           error: ASK_ANSWER_ACK_ERRORS.QUESTION_MISMATCH,
         })]);
       }
+
+      // 5. Elapsed ACP wait across 119_999ms, 120_000ms, and 120_001ms: explicit complete (no answer)
+      //    still promotes to nonBlocking=true so late ask.answer uses append with cancel 0
+      let fakeNow = 1_797_400_000_000;
+      const nowSpy = vi.spyOn(Date, 'now').mockImplementation(() => fakeNow);
+      try {
+        for (const elapsedMs of [119_999, 120_000, 120_001]) {
+          send.mockClear();
+          cancel.mockClear();
+          const elapsedId = `acp-elapsed-${elapsedMs}`;
+          onToolCb?.('deck_transport_brain', {
+            id: elapsedId,
+            name: 'Run ask_question',
+            status: 'running',
+            input: { question: `Elapsed ${elapsedMs}?`, options: ['Yes'] },
+          });
+          fakeNow += elapsedMs;
+          onToolCb?.('deck_transport_brain', {
+            id: elapsedId,
+            name: 'Run ask_question',
+            status: 'complete',
+            input: { question: `Elapsed ${elapsedMs}?`, options: ['Yes'] },
+          });
+          const promotedElapsed = emittedHistory.find((e) => e.payload.toolUseId === elapsedId);
+          expect(promotedElapsed?.payload).toMatchObject({ toolUseId: elapsedId, nonBlocking: true });
+          expect(promotedElapsed?.payload).not.toHaveProperty('waitMs');
+
+          const cmdId = `cmd-acp-elapsed-${elapsedMs}`;
+          handleWebCommand({
+            type: ASK_ANSWER_COMMAND,
+            sessionName: 'deck_transport_brain',
+            toolUseId: elapsedId,
+            commandId: cmdId,
+            answer: 'Yes',
+          }, serverLink as any);
+          await flushAsync();
+          expect(cancel).toHaveBeenCalledTimes(0);
+          expect(send).toHaveBeenLastCalledWith('Yes', cmdId, undefined, undefined, expect.objectContaining({
+            deliveryMode: 'append',
+            timelineCommitted: true,
+          }));
+        }
+      } finally {
+        nowSpy.mockRestore();
+      }
     });
   });
 
