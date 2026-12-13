@@ -6762,6 +6762,111 @@ describe('AG ACP _meta.antigravity.systemPrompt.append delivery', () => {
     });
     expect(provider.getActiveWorkSnapshot(id)?.activeToolCount).toBe(0);
     expect(provider.getActiveWorkSnapshot(id)?.busyReasons).not.toContain('open_tool_call');
+
+    // 4) Same input with DIFFERENT tool name must NOT settle running native tool (both post- and pre-PLANNER orders).
+    (provider as any).handleAgyTranscriptRow(id, state, nativeId, {
+      step_index: 6,
+      type: 'PLANNER_RESPONSE',
+      status: 'RUNNING',
+      tool_calls: [{ name: 'read_file', args: { Path: '/shared/file.txt' } }],
+    });
+    update({
+      sessionUpdate: 'tool_call',
+      toolCallId: 'diff-name-same-input-after',
+      title: 'write_file',
+      status: 'completed',
+      rawInput: { Path: '/shared/file.txt' },
+    });
+    expect(provider.getActiveWorkSnapshot(id)?.activeToolCount).toBe(1);
+    expect(provider.getActiveWorkSnapshot(id)?.busyReasons).toContain('open_tool_call');
+
+    (provider as any).handleAgyTranscriptRow(id, state, nativeId, {
+      step_index: 7,
+      type: 'PLANNER_RESPONSE',
+      status: 'DONE',
+      content: 'clear batch',
+    });
+    update({
+      sessionUpdate: 'tool_call',
+      toolCallId: 'diff-name-same-input-before',
+      title: 'write_file',
+      status: 'failed',
+      rawInput: { Path: '/shared/file.txt' },
+    });
+    (provider as any).handleAgyTranscriptRow(id, state, nativeId, {
+      step_index: 8,
+      type: 'PLANNER_RESPONSE',
+      status: 'RUNNING',
+      tool_calls: [{ name: 'read_file', args: { Path: '/shared/file.txt' } }],
+    });
+    expect(provider.getActiveWorkSnapshot(id)?.activeToolCount).toBe(1);
+    expect(provider.getActiveWorkSnapshot(id)?.busyReasons).toContain('open_tool_call');
+
+    // 5) Same tool name with CONFLICTING non-empty input must NOT settle running native tool (post- and pre-PLANNER).
+    update({
+      sessionUpdate: 'tool_call',
+      toolCallId: 'same-name-diff-input-after',
+      title: 'read_file',
+      status: 'completed',
+      rawInput: { Path: '/different/other.txt' },
+    });
+    expect(provider.getActiveWorkSnapshot(id)?.activeToolCount).toBe(1);
+
+    (provider as any).handleAgyTranscriptRow(id, state, nativeId, {
+      step_index: 9,
+      type: 'PLANNER_RESPONSE',
+      status: 'DONE',
+      content: 'clear batch',
+    });
+    update({
+      sessionUpdate: 'tool_call',
+      toolCallId: 'same-name-diff-input-before',
+      title: 'read_file',
+      status: 'failed',
+      rawInput: { Path: '/different/other.txt' },
+    });
+    (provider as any).handleAgyTranscriptRow(id, state, nativeId, {
+      step_index: 10,
+      type: 'PLANNER_RESPONSE',
+      status: 'RUNNING',
+      tool_calls: [{ name: 'read_file', args: { Path: '/shared/file.txt' } }],
+    });
+    expect(provider.getActiveWorkSnapshot(id)?.activeToolCount).toBe(1);
+
+    // 6) Ambiguous same-name candidates with distinct non-empty inputs stay active if ACP omits rawInput.
+    (provider as any).handleAgyTranscriptRow(id, state, nativeId, {
+      step_index: 11,
+      type: 'PLANNER_RESPONSE',
+      status: 'RUNNING',
+      tool_calls: [{ name: 'read_file', args: { Path: '/second/file.txt' } }],
+    });
+    update({
+      sessionUpdate: 'tool_call',
+      toolCallId: 'ambiguous-no-input',
+      title: 'read_file',
+      status: 'completed',
+    });
+    expect(provider.getActiveWorkSnapshot(id)?.activeToolCount).toBe(1);
+    expect(provider.getActiveWorkSnapshot(id)?.busyReasons).toContain('open_tool_call');
+
+    // Exact input terminals settle each remaining invocation unambiguously.
+    update({
+      sessionUpdate: 'tool_call',
+      toolCallId: 'exact-read-1',
+      title: 'read_file',
+      status: 'completed',
+      rawInput: { Path: '/shared/file.txt' },
+    });
+    expect(provider.getActiveWorkSnapshot(id)?.activeToolCount).toBe(1);
+    update({
+      sessionUpdate: 'tool_call',
+      toolCallId: 'exact-read-2',
+      title: 'read_file',
+      status: 'completed',
+      rawInput: { Path: '/second/file.txt' },
+    });
+    expect(provider.getActiveWorkSnapshot(id)?.activeToolCount).toBe(0);
+    expect(provider.getActiveWorkSnapshot(id)?.busyReasons).not.toContain('open_tool_call');
   });
 
   it('unwedges ordinary non-watchdog cancel when ACP child ignores session/cancel and recovers on next send (P0-1)', async () => {

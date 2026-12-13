@@ -6521,42 +6521,66 @@ function doesAcpTitleMatchNativeEntry(title: string, entry: AgyNativeOrderEntry)
   return getAgyNativeToolCandidateNames(entry).some((candidate) => candidate === titleNorm || candidate === titleStripped);
 }
 
-function hasMatchingAgyToolInput(entryInput: unknown, acpRawInput: unknown): boolean {
-  if (acpRawInput === undefined) return false;
-  const acpJson = stableJson(acpRawInput);
-  if (!acpJson || acpJson === '{}' || acpJson === 'null') return false;
-  if (stableJson(entryInput) === acpJson) return true;
-  if (entryInput && typeof entryInput === 'object' && !Array.isArray(entryInput)) {
-    const innerArgs = (entryInput as Record<string, unknown>).Arguments;
-    if (innerArgs !== undefined && stableJson(innerArgs) === acpJson) return true;
-  }
-  return false;
+function isNonEmptyAgyInput(value: unknown): boolean {
+  if (value === undefined) return false;
+  const json = stableJson(value);
+  return Boolean(json && json !== '{}' && json !== 'null');
 }
 
-function scoreAgySettlementMatch(entry: AgyNativeOrderEntry, settlement: AgyUnmatchedAcpSettlement): 0 | 1 | 2 | 3 {
+function getAgyEntryMatchableInputs(entry: AgyNativeOrderEntry): unknown[] {
+  const inputs: unknown[] = [];
+  if (isNonEmptyAgyInput(entry.input)) inputs.push(entry.input);
+  if (
+    normalizeAgyToolName(entry.name) === 'callmcptool'
+    && entry.input
+    && typeof entry.input === 'object'
+    && !Array.isArray(entry.input)
+  ) {
+    const innerArgs = (entry.input as Record<string, unknown>).Arguments;
+    if (isNonEmptyAgyInput(innerArgs)) inputs.push(innerArgs);
+  }
+  return inputs;
+}
+
+function hasMatchingAgyToolInput(entry: AgyNativeOrderEntry, acpRawInput: unknown): boolean {
+  if (!isNonEmptyAgyInput(acpRawInput)) return false;
+  const acpJson = stableJson(acpRawInput);
+  return getAgyEntryMatchableInputs(entry).some((candidate) => stableJson(candidate) === acpJson);
+}
+
+function scoreAgySettlementMatch(entry: AgyNativeOrderEntry, settlement: AgyUnmatchedAcpSettlement): 0 | 1 | 2 {
   if (isAgyInteractiveTool(entry.name) || isAgySubagentTool(entry.name) !== settlement.isSubagent) return 0;
-  const titleMatches = doesAcpTitleMatchNativeEntry(settlement.title, entry);
-  const inputMatches = hasMatchingAgyToolInput(entry.input, settlement.rawInput);
-  if (titleMatches && inputMatches) return 3;
-  if (inputMatches) return 2;
-  if (titleMatches) return 1;
-  return 0;
+  // Confirmed tool identity is mandatory; matching input alone must never settle a different tool.
+  if (!doesAcpTitleMatchNativeEntry(settlement.title, entry)) return 0;
+  const entryHasInput = getAgyEntryMatchableInputs(entry).length > 0;
+  const settlementHasInput = isNonEmptyAgyInput(settlement.rawInput);
+  // Conflicting non-empty arguments must never settle a different invocation of the same tool.
+  if (entryHasInput && settlementHasInput) {
+    return hasMatchingAgyToolInput(entry, settlement.rawInput) ? 2 : 0;
+  }
+  return 1;
+}
+
+function selectUnambiguousAgyEntryForSettlement(
+  entries: AgyNativeOrderEntry[],
+  settlement: AgyUnmatchedAcpSettlement,
+  minScore: 1 | 2,
+): AgyNativeOrderEntry | undefined {
+  const score2 = entries.find((entry) => !entry.acpSettled && scoreAgySettlementMatch(entry, settlement) === 2);
+  if (score2 || minScore === 2) return score2;
+  const score1Matches = entries.filter((entry) => !entry.acpSettled && scoreAgySettlementMatch(entry, settlement) === 1);
+  if (score1Matches.length === 1) return score1Matches[0];
+  // Refuse ambiguous name-only match when multiple candidates carry non-empty inputs without corroborating rawInput.
+  if (score1Matches.length > 1 && score1Matches.every((entry) => getAgyEntryMatchableInputs(entry).length === 0)) {
+    return score1Matches[0];
+  }
+  return undefined;
 }
 
 function recordAcpToolSettlement(state: KimiSdkSessionState, settlement: AgyUnmatchedAcpSettlement): void {
-  let bestEntry: AgyNativeOrderEntry | undefined;
-  let bestScore = 0;
-  for (const entry of state.agyNativeToolOrder ?? []) {
-    if (entry.acpSettled) continue;
-    const score = scoreAgySettlementMatch(entry, settlement);
-    if (score > bestScore) {
-      bestEntry = entry;
-      bestScore = score;
-      if (score === 3) break;
-    }
-  }
-  if (bestEntry && bestScore > 0) {
-    bestEntry.acpSettled = true;
+  const matched = selectUnambiguousAgyEntryForSettlement(state.agyNativeToolOrder ?? [], settlement, 1);
+  if (matched) {
+    matched.acpSettled = true;
     return;
   }
   const unmatched = state.agyUnmatchedAcpSettlements ??= [];
@@ -6571,14 +6595,13 @@ function consumeUnmatchedAcpSettlementsForNativeBatch(
 ): void {
   const unmatched = state.agyUnmatchedAcpSettlements;
   if (!unmatched?.length || !entries.length) return;
-  for (const minScore of [3, 2, 1] as const) {
-    if (!unmatched.length) break;
-    for (const entry of entries) {
-      if (entry.acpSettled || isAgyInteractiveTool(entry.name)) continue;
-      const idx = unmatched.findIndex((s) => scoreAgySettlementMatch(entry, s) >= minScore);
-      if (idx >= 0) {
-        unmatched.splice(idx, 1);
-        entry.acpSettled = true;
+  for (const minScore of [2, 1] as const) {
+    for (let i = 0; i < unmatched.length; i += 1) {
+      const matched = selectUnambiguousAgyEntryForSettlement(entries, unmatched[i], minScore);
+      if (matched) {
+        matched.acpSettled = true;
+        unmatched.splice(i, 1);
+        i -= 1;
       }
     }
   }
