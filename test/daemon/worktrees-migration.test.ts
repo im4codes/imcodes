@@ -1632,5 +1632,80 @@ describe('migrateDaemonWorktrees & CLI `imcodes worktrees migrate`', () => {
     expect(extStatAfter.mode & 0o777).toBe(0o700);
     expect(existsSync(sample.repoPath)).toBe(true);
     expect(existsSync(join(stateDir, 'worktrees-migration-journal.json'))).toBe(true);
+    expect(retryRes.failed[0]!.error).toContain(dstRepo);
+    expect(retryRes.failed[0]!.error).toContain(sample.repoPath);
+
+    // After manual inspection & removal of the empty directory, retry completes migration cleanly.
+    rmSync(dstRepo, { recursive: true, force: true });
+    const recoveredAfterManualCleanup = await migrateDaemonWorktrees({ targetRoot });
+    expect(recoveredAfterManualCleanup.ok).toBe(true);
+    expect(recoveredAfterManualCleanup.configUpdated).toBe(true);
+    expect(existsSync(sample.repoPath)).toBe(false);
+    expect(existsSync(dstRepo)).toBe(true);
+    expect(existsSync(join(stateDir, 'worktrees-migration-journal.json'))).toBe(false);
+  });
+
+  it('preserves both source and published destination on retry when only file or directory permissions changed after publish interrupt', async () => {
+    if (process.platform === 'win32') return;
+    const home = makeTempDir('imcodes-wt-chmod-');
+    const stateDir = join(home, 'state');
+    const sourceRoot = join(stateDir, 'worktrees');
+    const targetRoot = join(home, 'target-chmod');
+    mkdirSync(sourceRoot, { recursive: true });
+
+    const sample = createSampleGitRepoWithWorktree(home, sourceRoot, { taskId: 'tsk_chmod' });
+    mkdirSync(join(sample.repoPath, 'sub'), { recursive: true });
+    writeFileSync(join(sample.repoPath, 'sub', 'secret.txt'), 'same bytes\n', 'utf8');
+    chmodSync(join(sample.repoPath, 'sub', 'secret.txt'), 0o644);
+    chmodSync(join(sample.repoPath, 'sub'), 0o755);
+
+    const crashScript = `
+      import { migrateDaemonWorktrees } from ${JSON.stringify(resolve('src/daemon/worktrees-migration.ts'))};
+      await migrateDaemonWorktrees(
+        { targetRoot: ${JSON.stringify(targetRoot)} },
+        {
+          forceCrossDeviceFallback: true,
+          onStageTransition: async (stage) => {
+            if (stage === 'after_staging_rename') process.exit(89);
+          },
+        },
+      );
+    `;
+    const crashExit = await new Promise<{ code: number }>((done) => {
+      const child = execFile(
+        process.execPath,
+        ['--import', 'tsx', '--input-type=module', '-e', crashScript],
+        { env: { ...process.env, HOME: home, IMCODES_HOME: stateDir, IMCODES_WORKTREES_ROOT: '' }, timeout: 30_000 },
+        (error) => done({ code: error && typeof error.code === 'number' ? error.code : (error ? 1 : 0) }),
+      );
+      child.stdin?.end();
+    });
+    expect(crashExit.code).toBe(89);
+
+    for (const lockFile of [join(stateDir, 'worktrees-migration.lock'), join(sourceRoot, '.supervision-worktree-gc.lock')]) {
+      const parsedLock = JSON.parse(readFileSync(lockFile, 'utf8')) as Record<string, unknown>;
+      writeFileSync(lockFile, JSON.stringify({ ...parsedLock, startedAt: 0 }), 'utf8');
+    }
+
+    // Tighten permissions on existing file AND directory WITHOUT altering any file bytes.
+    chmodSync(join(sample.repoPath, 'sub', 'secret.txt'), 0o600);
+    chmodSync(join(sample.repoPath, 'sub'), 0o700);
+    chmodSync(sample.repoPath, 0o700);
+
+    vi.stubEnv('HOME', home);
+    vi.stubEnv('IMCODES_HOME', stateDir);
+    vi.stubEnv('IMCODES_WORKTREES_ROOT', '');
+    delete process.env['IMCODES_WORKTREES_ROOT'];
+
+    const { migrateDaemonWorktrees } = await import('../../src/daemon/worktrees-migration.js');
+    const retryRes = await migrateDaemonWorktrees({ targetRoot });
+    expect(retryRes.ok).toBe(false);
+    expect(retryRes.failed).toHaveLength(1);
+    expect(retryRes.failed[0]!.error).toMatch(/Content divergence/i);
+    expect(retryRes.configUpdated).toBe(false);
+    expect(lstatSync(join(sample.repoPath, 'sub', 'secret.txt')).mode & 0o777).toBe(0o600);
+    expect(lstatSync(join(sample.repoPath, 'sub')).mode & 0o777).toBe(0o700);
+    expect(lstatSync(sample.repoPath).mode & 0o777).toBe(0o700);
+    expect(existsSync(join(stateDir, 'worktrees-migration-journal.json'))).toBe(true);
   });
 });

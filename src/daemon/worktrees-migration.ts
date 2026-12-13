@@ -1017,7 +1017,17 @@ async function filesMatchByteForByte(fileA: string, fileB: string): Promise<bool
   }
 }
 
-async function treesMatchByteForByte(dirA: string, dirB: string): Promise<boolean> {
+async function treesMatchByteForByte(dirA: string, dirB: string, checkRoot = true): Promise<boolean> {
+  if (checkRoot) {
+    const [rootA, rootB] = await Promise.all([lstat(dirA), lstat(dirB)]);
+    if (!rootA.isDirectory() || rootA.isSymbolicLink() || !rootB.isDirectory() || rootB.isSymbolicLink()) {
+      return false;
+    }
+    if ((rootA.mode & 0o777) !== (rootB.mode & 0o777)) {
+      return false;
+    }
+  }
+
   const entriesA = (await readdir(dirA)).sort();
   const entriesB = (await readdir(dirB)).sort();
   if (entriesA.length !== entriesB.length) return false;
@@ -1040,12 +1050,13 @@ async function treesMatchByteForByte(dirA: string, dirB: string): Promise<boolea
       continue;
     }
     if (stA.isDirectory()) {
-      if (!(await treesMatchByteForByte(pathA, pathB))) return false;
+      if ((stA.mode & 0o777) !== (stB.mode & 0o777)) return false;
+      if (!(await treesMatchByteForByte(pathA, pathB, false))) return false;
       continue;
     }
     if (stA.isFile()) {
       if (stA.size !== stB.size) return false;
-      if ((stA.mode & 0o111) !== (stB.mode & 0o111)) return false;
+      if ((stA.mode & 0o777) !== (stB.mode & 0o777)) return false;
       if (!(await filesMatchByteForByte(pathA, pathB))) return false;
     }
   }
@@ -1482,13 +1493,23 @@ async function recoverPendingJournalEntry(
       }
     }
 
-    if (stagingDstExists && rec.stagingDst) {
+    const srcIntact = await verifyWorktreeRestoredAtSource({
+      srcRepo: rec.srcRepo,
+      hadGit: rec.hadGit,
+      isLinkedWorktree: rec.isLinkedWorktree,
+      commonDir: rec.commonDir,
+      commonDirExists,
+      gitDir: rec.gitDir,
+    });
+    let nextStagingDst = rec.stagingDst;
+    if (srcIntact && stagingDstExists && rec.stagingDst) {
       await rm(rec.stagingDst, { recursive: true, force: true }).catch(() => undefined);
+      nextStagingDst = undefined;
     }
     return {
       outcome: 'failed',
-      record: rec,
-      error: `Destination conflict: ${rec.dstRepo} already exists alongside ${rec.srcRepo}; preserving both.`,
+      record: { ...rec, ...(nextStagingDst ? { stagingDst: nextStagingDst } : { stagingDst: undefined }) },
+      error: `Destination conflict: ${rec.dstRepo} exists without verified migration ownership alongside ${srcIntact ? 'intact ' : ''}source ${rec.srcRepo}; preserving both directories and journal. Inspect ${rec.dstRepo} (if empty/stale from an interrupted placeholder, remove it or choose another target) and re-run imcodes worktrees migrate.`,
     };
   }
 
