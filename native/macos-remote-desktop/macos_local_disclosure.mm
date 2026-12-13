@@ -42,6 +42,8 @@ static std::int64_t IMCodesMonotonicNowMs() noexcept {
 }
 static NSString *const kIMCodesIndicatorCollapsedKey =
     @"RemoteDesktopIndicatorCollapsed";
+static NSString *const kIMCodesIndicatorPlacementKey =
+    @"RemoteDesktopIndicatorPlacement";
 // The canonical brand mark (web/public/imcodes-brand-logo.png), shipped in
 // aiDesk.app's Resources by scripts/build-aidesk-app.mjs.
 static NSString *const kIMCodesIndicatorLogoResource = @"imcodes-brand-logo.png";
@@ -95,6 +97,8 @@ static NSImage *IMCodesIndicatorLogo() {
   std::uint64_t _generation;
   BOOL _suppressCloseEvent;
   BOOL _observingScreenChanges;
+  BOOL _hasPositionedWindow;
+  NSUserDefaults *_defaults;
   NSWindow *_window;
   NSTextField *_viewerLabel;
   NSTextField *_controllerLabel;
@@ -116,6 +120,8 @@ static NSImage *IMCodesIndicatorLogo() {
 - (void)openManagement;
 - (void)applyCollapsed:(BOOL)collapsed persist:(BOOL)persist;
 - (void)applyTucked:(BOOL)tucked;
+- (void)restorePlacementState;
+- (void)persistPlacementState;
 - (NSRect)recordDragFrame:(NSRect)windowFrame screenPoint:(NSPoint)screenPoint;
 - (void)anchorToCorner;
 - (void)ensureScreenParametersObserver;
@@ -211,14 +217,84 @@ static NSRect IMCodesAppKitFromTopDown(
 }
 
 
+- (NSUserDefaults *)placementDefaults {
+  if (_defaults != nil) return _defaults;
+  const char *suite = std::getenv("IMCODES_DISCLOSURE_DEFAULTS_SUITE");
+  if (suite != nullptr && suite[0] != '\0') {
+    NSString *suiteName = [NSString stringWithUTF8String:suite];
+    if (suiteName.length > 0) {
+      _defaults = [[NSUserDefaults alloc] initWithSuiteName:suiteName];
+    }
+  }
+  if (_defaults == nil) {
+    _defaults = [NSUserDefaults standardUserDefaults];
+  }
+  return _defaults;
+}
+
+- (NSString *)placementDefaultsKey {
+  const char *prefix = std::getenv("IMCODES_DISCLOSURE_STATE_KEY_PREFIX");
+  if (prefix != nullptr && prefix[0] != '\0') {
+    NSString *prefixStr = [NSString stringWithUTF8String:prefix];
+    if (prefixStr.length > 0) {
+      return [prefixStr stringByAppendingString:kIMCodesIndicatorPlacementKey];
+    }
+  }
+  return kIMCodesIndicatorPlacementKey;
+}
+
+- (void)restorePlacementState {
+  NSUserDefaults *defaults = [self placementDefaults];
+  NSString *raw = [defaults stringForKey:[self placementDefaultsKey]];
+  imcodes::remote_desktop::common::LocalIndicatorPersistedState persisted{};
+  if (raw != nil) {
+    const char *utf8 = [raw UTF8String];
+    if (utf8 != nullptr) {
+      imcodes::remote_desktop::common::LocalIndicatorParseState(utf8,
+                                                                &persisted);
+    }
+  }
+  // Always launch compact: never restore legacy persisted expanded state.
+  _indicatorView.collapsed = YES;
+  _indicatorView.tucked = persisted.tucked ? YES : NO;
+  if (persisted.has_custom_position) {
+    _anchor.has_custom_position = true;
+    _anchor.edge = persisted.edge;
+    _anchor.anchor_x = persisted.anchor_x;
+    _anchor.anchor_y = persisted.anchor_y;
+    _anchor.anchor_width = std::max(1, persisted.anchor_width);
+    _anchor.anchor_height = std::max(1, persisted.anchor_height);
+  } else {
+    _anchor = imcodes::remote_desktop::common::LocalIndicatorAnchorState{};
+    _anchor.edge = persisted.edge;
+  }
+  _indicatorView.edge = _anchor.edge;
+}
+
+- (void)persistPlacementState {
+  const auto state =
+      imcodes::remote_desktop::common::LocalIndicatorPersistedStateFromAnchor(
+          _anchor, _indicatorView.tucked == YES);
+  const std::string serialized =
+      imcodes::remote_desktop::common::LocalIndicatorSerializeState(state);
+  NSString *encoded = [NSString stringWithUTF8String:serialized.c_str()];
+  if (encoded == nil) return;
+  [[self placementDefaults] setObject:encoded
+                               forKey:[self placementDefaultsKey]];
+}
+
 - (void)applyCollapsed:(BOOL)collapsed persist:(BOOL)persist {
   if (persist) {
-    [[NSUserDefaults standardUserDefaults] setBool:collapsed
-                                            forKey:kIMCodesIndicatorCollapsedKey];
+    [[self placementDefaults] setBool:collapsed
+                               forKey:kIMCodesIndicatorCollapsedKey];
   }
+  const BOOL wasTucked = _indicatorView.tucked;
   _indicatorView.collapsed = collapsed;
   if (!collapsed) {
     _indicatorView.tucked = NO;
+  }
+  if (wasTucked && !_indicatorView.tucked) {
+    [self persistPlacementState];
   }
   [self anchorToCorner];
   [_indicatorView setNeedsDisplay:YES];
@@ -232,6 +308,7 @@ static NSRect IMCodesAppKitFromTopDown(
     _indicatorView.confirmingStop = NO;
     ++_autoCollapseGeneration;
   }
+  [self persistPlacementState];
   [self anchorToCorner];
   [_indicatorView setNeedsDisplay:YES];
   [_window invalidateCursorRectsForView:_indicatorView];
@@ -292,19 +369,43 @@ static NSRect IMCodesAppKitFromTopDown(
   }
   NSScreen *screen = nil;
   NSScreen *windowScreen = _window.screen;
-  if (_anchor.has_custom_position && windowScreen != nil &&
-      [[NSScreen screens] containsObject:windowScreen]) {
+  if (_anchor.has_custom_position && _hasPositionedWindow &&
+      windowScreen != nil && [[NSScreen screens] containsObject:windowScreen]) {
     screen = windowScreen;
+  } else if (_anchor.has_custom_position) {
+    for (NSScreen *candidate in [NSScreen screens]) {
+      const NSRect candVisible = candidate.visibleFrame;
+      if (_anchor.anchor_x >= static_cast<int>(std::floor(NSMinX(candVisible))) &&
+          _anchor.anchor_x < static_cast<int>(std::ceil(NSMaxX(candVisible)))) {
+        screen = candidate;
+        break;
+      }
+    }
+    if (screen == nil) {
+      screen = IMCodesScreenForPoint([NSEvent mouseLocation]);
+    }
   } else {
     screen = IMCodesScreenForPoint([NSEvent mouseLocation]);
   }
   const NSRect visible =
       screen != nil ? screen.visibleFrame : NSMakeRect(0, 0, 1280, 800);
+  const auto work = IMCodesTopDownWorkRect(visible);
+  if (_anchor.has_custom_position) {
+    const auto clampedAnchor =
+        imcodes::remote_desktop::common::LocalIndicatorClampOrigin(
+            work, _anchor.anchor_width, _anchor.anchor_height, _anchor.anchor_x,
+            _anchor.anchor_y);
+    _anchor.anchor_x = clampedAnchor.x;
+    _anchor.anchor_y = clampedAnchor.y;
+    _anchor.anchor_width = clampedAnchor.width;
+    _anchor.anchor_height = clampedAnchor.height;
+  }
   const auto target = imcodes::remote_desktop::common::LocalIndicatorAnchorGeometry(
-      IMCodesTopDownWorkRect(visible), width, height, mode,
+      work, width, height, mode,
       static_cast<int>(std::lround(kIMCodesIndicatorCornerMargin)), _anchor);
   _indicatorView.edge = _anchor.edge;
   [_window setFrame:IMCodesAppKitFromTopDown(target, visible) display:YES];
+  _hasPositionedWindow = YES;
 }
 
 - (void)ensureScreenParametersObserver {
@@ -760,8 +861,11 @@ static void IMCodesDrawTinyRobot(NSRect box, int frame, BOOL active,
 
 - (void)cancelActiveGesture {
   const bool wasDragging = _gesture.Cancel();
-  if (wasDragging && self.tucked && self.owner != nil) {
-    [self.owner anchorToCorner];
+  if (wasDragging && self.owner != nil) {
+    if (self.tucked) {
+      [self.owner anchorToCorner];
+    }
+    [self.owner persistPlacementState];
   }
 }
 
@@ -814,6 +918,7 @@ static void IMCodesDrawTinyRobot(NSRect box, int frame, BOOL active,
     if (self.tucked) {
       [owner anchorToCorner];
     }
+    [owner persistPlacementState];
     return;
   }
   if (self.tucked) {
@@ -987,6 +1092,7 @@ public:
           indicator.collapsed = YES;
           indicator.tucked = NO;
           indicator.edge = imcodes::remote_desktop::common::LocalIndicatorEdge::kRight;
+          [controller_ restorePlacementState];
         }
 
         const std::uint32_t previousViewers = controller_.indicatorView.viewers;

@@ -287,6 +287,7 @@ class X11DisclosureAdapter final : public common::DisclosureAdapter {
   void SetAccessPaused(bool paused) noexcept;
   void NotifyActivity() noexcept;
   void SetOpenManagementHandlerForTest(std::function<void()> handler);
+  void SetStatePathForTest(std::string path);
 
  private:
   void DestroyWindow() noexcept;
@@ -297,6 +298,9 @@ class X11DisclosureAdapter final : public common::DisclosureAdapter {
   void CancelPointerGestureLocked(bool release_grab);
   void ApplyRoundedShapeLocked(int width, int height, bool collapsed,
                                bool tucked) noexcept;
+  void LoadPersistedPlacementLocked(int work_x, int work_y, int work_w,
+                                    int work_h) noexcept;
+  void PersistPlacementLocked() const noexcept;
   [[nodiscard]] int DesiredWidthLocked() const noexcept;
   [[nodiscard]] int DesiredHeightLocked() const noexcept;
   [[nodiscard]] X11Rect DesiredGeometryLocked() const noexcept;
@@ -328,7 +332,9 @@ class X11DisclosureAdapter final : public common::DisclosureAdapter {
   common::LocalIndicatorEdge actual_drawn_edge_ =
       common::LocalIndicatorEdge::kRight;
   bool has_applied_shape_ = false;
+  bool has_loaded_persisted_state_ = false;
   int last_drawn_frame_ = -1;
+  std::string state_path_for_test_;
   std::function<void()> open_management_handler_for_test_;
 };
 

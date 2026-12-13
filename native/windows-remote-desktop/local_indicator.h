@@ -56,6 +56,13 @@ class LocalIndicator {
   std::optional<std::u16string> ReadClipboardText(
       DWORD previous_sequence);
   void Stop();
+  void SetPlacementPathForTest(std::wstring path);
+  static imcodes::remote_desktop::common::LocalIndicatorPersistedState
+  LoadPlacementState(const std::wstring& override_path = {});
+  static void SavePlacementState(
+      const imcodes::remote_desktop::common::LocalIndicatorPersistedState&
+          state,
+      const std::wstring& override_path = {});
 
  private:
   static LRESULT CALLBACK WindowProc(HWND window, UINT message,
@@ -69,6 +76,7 @@ class LocalIndicator {
   void UpdateDragPosition(HWND window, int screen_x, int screen_y);
   void SetCollapsed(bool collapsed, bool persist);
   void SetTucked(bool tucked);
+  void PersistPlacement();
   void NotifyInputActivityOnUiThread(HWND window);
   int DesiredCollapsedWidth() const;
   void RequestStopAll();
@@ -81,6 +89,8 @@ class LocalIndicator {
   std::atomic<HWND> window_{nullptr};
   mutable std::mutex bound_desktop_mutex_;
   std::wstring bound_desktop_;
+  mutable std::mutex placement_mutex_;
+  std::wstring placement_path_override_;
   bool start_complete_ = false;
   bool start_ok_ = false;
   bool collapsed_ = true;

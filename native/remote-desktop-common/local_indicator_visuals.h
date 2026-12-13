@@ -2,8 +2,11 @@
 #define IMCODES_REMOTE_DESKTOP_COMMON_LOCAL_INDICATOR_VISUALS_H_
 
 #include <algorithm>
+#include <charconv>
 #include <cstdint>
 #include <string>
+#include <string_view>
+#include <system_error>
 
 namespace imcodes::remote_desktop::common {
 
@@ -369,6 +372,266 @@ inline constexpr int LocalIndicatorCollapsedWidth(
   return (viewers > 0 || controllers > 0 || activity_active)
              ? kLocalIndicatorActiveWidth
              : kLocalIndicatorIdleWidth;
+}
+
+struct LocalIndicatorPersistedState {
+  int version = 1;
+  bool has_custom_position = false;
+  LocalIndicatorEdge edge = LocalIndicatorEdge::kRight;
+  int anchor_x = 0;
+  int anchor_y = 0;
+  int anchor_width = kLocalIndicatorIdleWidth;
+  int anchor_height = kLocalIndicatorCollapsedHeight;
+  bool tucked = false;
+};
+
+inline constexpr std::string_view LocalIndicatorEdgeToString(
+    LocalIndicatorEdge edge) noexcept {
+  switch (edge) {
+    case LocalIndicatorEdge::kRight:
+      return "right";
+    case LocalIndicatorEdge::kLeft:
+      return "left";
+    case LocalIndicatorEdge::kTop:
+      return "top";
+    case LocalIndicatorEdge::kBottom:
+      return "bottom";
+  }
+  return "right";
+}
+
+inline constexpr bool LocalIndicatorEdgeFromString(
+    std::string_view token, LocalIndicatorEdge* out) noexcept {
+  if (out == nullptr) return false;
+  if (token == "right") {
+    *out = LocalIndicatorEdge::kRight;
+    return true;
+  }
+  if (token == "left") {
+    *out = LocalIndicatorEdge::kLeft;
+    return true;
+  }
+  if (token == "top") {
+    *out = LocalIndicatorEdge::kTop;
+    return true;
+  }
+  if (token == "bottom") {
+    *out = LocalIndicatorEdge::kBottom;
+    return true;
+  }
+  return false;
+}
+
+inline constexpr LocalIndicatorPersistedState
+LocalIndicatorPersistedStateFromAnchor(const LocalIndicatorAnchorState& anchor,
+                                       bool tucked) noexcept {
+  LocalIndicatorPersistedState state{};
+  state.version = 1;
+  state.has_custom_position = anchor.has_custom_position;
+  state.edge = anchor.edge;
+  state.anchor_x = anchor.has_custom_position ? anchor.anchor_x : 0;
+  state.anchor_y = anchor.has_custom_position ? anchor.anchor_y : 0;
+  state.anchor_width = anchor.has_custom_position
+                           ? std::max(1, anchor.anchor_width)
+                           : kLocalIndicatorIdleWidth;
+  state.anchor_height = anchor.has_custom_position
+                            ? std::max(1, anchor.anchor_height)
+                            : kLocalIndicatorCollapsedHeight;
+  state.tucked = tucked;
+  return state;
+}
+
+inline bool LocalIndicatorParseStrictInt(std::string_view token,
+                                         int* out) noexcept {
+  if (token.empty() || out == nullptr) return false;
+  int value = 0;
+  const char* begin = token.data();
+  const char* end = begin + token.size();
+  const auto [ptr, ec] = std::from_chars(begin, end, value);
+  if (ec != std::errc{} || ptr != end) return false;
+  *out = value;
+  return true;
+}
+
+inline constexpr bool LocalIndicatorParseStrictBool(std::string_view token,
+                                                    bool* out) noexcept {
+  if (out == nullptr) return false;
+  if (token == "1" || token == "true") {
+    *out = true;
+    return true;
+  }
+  if (token == "0" || token == "false") {
+    *out = false;
+    return true;
+  }
+  return false;
+}
+
+inline std::string LocalIndicatorSerializeState(
+    const LocalIndicatorPersistedState& state) {
+  std::string out;
+  out.reserve(160);
+  out += "version=1\n";
+  out += "has_custom_position=";
+  out += (state.has_custom_position ? "1\n" : "0\n");
+  out += "edge=";
+  const std::string_view edge_sv = LocalIndicatorEdgeToString(state.edge);
+  out.append(edge_sv.data(), edge_sv.size());
+  out += '\n';
+  out += "anchor_x=";
+  out += std::to_string(state.has_custom_position ? state.anchor_x : 0);
+  out += '\n';
+  out += "anchor_y=";
+  out += std::to_string(state.has_custom_position ? state.anchor_y : 0);
+  out += '\n';
+  out += "anchor_width=";
+  out += std::to_string(std::max(1, state.anchor_width));
+  out += '\n';
+  out += "anchor_height=";
+  out += std::to_string(std::max(1, state.anchor_height));
+  out += '\n';
+  out += "tucked=";
+  out += (state.tucked ? "1\n" : "0\n");
+  return out;
+}
+
+inline bool LocalIndicatorParseState(std::string_view input,
+                                     LocalIndicatorPersistedState* out) noexcept {
+  if (out == nullptr || input.empty() || input.size() > 4096) {
+    if (out != nullptr) *out = LocalIndicatorPersistedState{};
+    return false;
+  }
+  LocalIndicatorPersistedState parsed{};
+  bool seen_version = false;
+  bool seen_custom = false;
+  bool seen_edge = false;
+  bool seen_x = false;
+  bool seen_y = false;
+  bool seen_w = false;
+  bool seen_h = false;
+  bool seen_tucked = false;
+
+  std::size_t pos = 0;
+  while (pos < input.size()) {
+    const std::size_t nl = input.find('\n', pos);
+    std::string_view line = (nl == std::string_view::npos)
+                                ? input.substr(pos)
+                                : input.substr(pos, nl - pos);
+    pos = (nl == std::string_view::npos) ? input.size() : nl + 1;
+    if (!line.empty() && line.back() == '\r') {
+      line.remove_suffix(1);
+    }
+    if (line.empty()) continue;
+
+    const std::size_t eq = line.find('=');
+    if (eq == std::string_view::npos || eq == 0) {
+      *out = LocalIndicatorPersistedState{};
+      return false;
+    }
+    const std::string_view key = line.substr(0, eq);
+    const std::string_view val = line.substr(eq + 1);
+    if (val.empty()) {
+      *out = LocalIndicatorPersistedState{};
+      return false;
+    }
+
+    if (key == "version") {
+      if (seen_version || !LocalIndicatorParseStrictInt(val, &parsed.version) ||
+          parsed.version != 1) {
+        *out = LocalIndicatorPersistedState{};
+        return false;
+      }
+      seen_version = true;
+    } else if (key == "has_custom_position") {
+      if (seen_custom ||
+          !LocalIndicatorParseStrictBool(val, &parsed.has_custom_position)) {
+        *out = LocalIndicatorPersistedState{};
+        return false;
+      }
+      seen_custom = true;
+    } else if (key == "edge") {
+      if (seen_edge || !LocalIndicatorEdgeFromString(val, &parsed.edge)) {
+        *out = LocalIndicatorPersistedState{};
+        return false;
+      }
+      seen_edge = true;
+    } else if (key == "anchor_x") {
+      if (seen_x || !LocalIndicatorParseStrictInt(val, &parsed.anchor_x)) {
+        *out = LocalIndicatorPersistedState{};
+        return false;
+      }
+      seen_x = true;
+    } else if (key == "anchor_y") {
+      if (seen_y || !LocalIndicatorParseStrictInt(val, &parsed.anchor_y)) {
+        *out = LocalIndicatorPersistedState{};
+        return false;
+      }
+      seen_y = true;
+    } else if (key == "anchor_width") {
+      if (seen_w || !LocalIndicatorParseStrictInt(val, &parsed.anchor_width) ||
+          parsed.anchor_width <= 0) {
+        *out = LocalIndicatorPersistedState{};
+        return false;
+      }
+      seen_w = true;
+    } else if (key == "anchor_height") {
+      if (seen_h ||
+          !LocalIndicatorParseStrictInt(val, &parsed.anchor_height) ||
+          parsed.anchor_height <= 0) {
+        *out = LocalIndicatorPersistedState{};
+        return false;
+      }
+      seen_h = true;
+    } else if (key == "tucked") {
+      if (seen_tucked ||
+          !LocalIndicatorParseStrictBool(val, &parsed.tucked)) {
+        *out = LocalIndicatorPersistedState{};
+        return false;
+      }
+      seen_tucked = true;
+    } else {
+      *out = LocalIndicatorPersistedState{};
+      return false;
+    }
+  }
+
+  if (!seen_version || !seen_custom || !seen_edge || !seen_x || !seen_y ||
+      !seen_tucked) {
+    *out = LocalIndicatorPersistedState{};
+    return false;
+  }
+  if (!parsed.has_custom_position) {
+    parsed.anchor_x = 0;
+    parsed.anchor_y = 0;
+  }
+  *out = parsed;
+  return true;
+}
+
+inline constexpr void LocalIndicatorApplyPersistedState(
+    const LocalIndicatorPersistedState& persisted, LocalIndicatorRect work,
+    LocalIndicatorAnchorState* anchor_out, bool* tucked_out) noexcept {
+  if (tucked_out != nullptr) {
+    *tucked_out = persisted.tucked;
+  }
+  if (anchor_out == nullptr) {
+    return;
+  }
+  if (!persisted.has_custom_position) {
+    *anchor_out = LocalIndicatorAnchorState{};
+    anchor_out->edge = persisted.edge;
+    return;
+  }
+  const int safe_w = std::max(1, persisted.anchor_width);
+  const int safe_h = std::max(1, persisted.anchor_height);
+  const LocalIndicatorRect clamped = LocalIndicatorClampOrigin(
+      work, safe_w, safe_h, persisted.anchor_x, persisted.anchor_y);
+  anchor_out->has_custom_position = true;
+  anchor_out->edge = persisted.edge;
+  anchor_out->anchor_x = clamped.x;
+  anchor_out->anchor_y = clamped.y;
+  anchor_out->anchor_width = clamped.width;
+  anchor_out->anchor_height = clamped.height;
 }
 
 }  // namespace imcodes::remote_desktop::common

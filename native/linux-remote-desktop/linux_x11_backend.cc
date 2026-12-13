@@ -15,8 +15,11 @@
 #include <cstring>
 #include <cctype>
 #include <ctime>
+#include <cerrno>
+#include <fcntl.h>
 #include <utility>
 #include <vector>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <sys/wait.h>
 
@@ -2122,6 +2125,141 @@ void X11DisclosureAdapter::SetOpenManagementHandlerForTest(
   open_management_handler_for_test_ = std::move(handler);
 }
 
+void X11DisclosureAdapter::SetStatePathForTest(std::string path) {
+  std::lock_guard<std::mutex> lock(state_mutex_);
+  state_path_for_test_ = std::move(path);
+}
+
+namespace {
+
+std::string ResolveLinuxDisclosureStatePath(const std::string& override_path) {
+  if (!override_path.empty()) return override_path;
+  if (const char* env_path = std::getenv("IMCODES_DISCLOSURE_STATE_PATH");
+      env_path != nullptr && env_path[0] != '\0') {
+    return std::string(env_path);
+  }
+  if (const char* xdg = std::getenv("XDG_STATE_HOME");
+      xdg != nullptr && xdg[0] == '/') {
+    return std::string(xdg) + "/imcodes/disclosure-indicator.state";
+  }
+  if (const char* home = std::getenv("HOME");
+      home != nullptr && home[0] == '/') {
+    return std::string(home) +
+           "/.local/state/imcodes/disclosure-indicator.state";
+  }
+  return "/var/lib/imcodes-node/disclosure-indicator.state";
+}
+
+void EnsureParentDirsPosix(const std::string& file_path) noexcept {
+  const std::size_t slash = file_path.rfind('/');
+  if (slash == std::string::npos || slash == 0) return;
+  const std::string dir = file_path.substr(0, slash);
+  for (std::size_t i = 1; i < dir.size(); ++i) {
+    if (dir[i] != '/') continue;
+    (void)mkdir(dir.substr(0, i).c_str(), 0700);
+  }
+  (void)mkdir(dir.c_str(), 0700);
+}
+
+bool AtomicWriteLinuxStateFile(const std::string& path,
+                               const std::string& data) noexcept {
+  if (path.empty()) return false;
+  EnsureParentDirsPosix(path);
+  static std::atomic<std::uint64_t> temp_seq{0};
+  const std::string tmp_path =
+      path + ".tmp." + std::to_string(static_cast<long>(getpid())) + "." +
+      std::to_string(temp_seq.fetch_add(1, std::memory_order_relaxed));
+  const int fd = open(tmp_path.c_str(),
+                      O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+  if (fd < 0) return false;
+
+  std::size_t offset = 0;
+  bool ok = true;
+  while (offset < data.size()) {
+    const ssize_t written =
+        write(fd, data.data() + offset, data.size() - offset);
+    if (written < 0) {
+      if (errno == EINTR) continue;
+      ok = false;
+      break;
+    }
+    if (written == 0) {
+      ok = false;
+      break;
+    }
+    offset += static_cast<std::size_t>(written);
+  }
+  if (ok && fsync(fd) != 0 && errno != EINVAL && errno != ENOTSUP) {
+    ok = false;
+  }
+  if (close(fd) != 0) {
+    ok = false;
+  }
+  if (!ok) {
+    (void)unlink(tmp_path.c_str());
+    return false;
+  }
+  if (rename(tmp_path.c_str(), path.c_str()) != 0) {
+    (void)unlink(tmp_path.c_str());
+    return false;
+  }
+  return true;
+}
+
+bool ReadLinuxStateFile(
+    const std::string& path,
+    common::LocalIndicatorPersistedState* out) noexcept {
+  if (path.empty() || out == nullptr) return false;
+  const int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
+  if (fd < 0) return false;
+  std::string buffer;
+  char chunk[512];
+  while (buffer.size() <= 4096) {
+    const ssize_t n = read(fd, chunk, sizeof(chunk));
+    if (n < 0) {
+      if (errno == EINTR) continue;
+      (void)close(fd);
+      return false;
+    }
+    if (n == 0) break;
+    buffer.append(chunk, static_cast<std::size_t>(n));
+  }
+  (void)close(fd);
+  if (buffer.size() > 4096) return false;
+  return common::LocalIndicatorParseState(buffer, out);
+}
+
+}  // namespace
+
+void X11DisclosureAdapter::LoadPersistedPlacementLocked(
+    int work_x, int work_y, int work_w, int work_h) noexcept {
+  common::LocalIndicatorPersistedState persisted{};
+  const std::string path =
+      ResolveLinuxDisclosureStatePath(state_path_for_test_);
+  if (!ReadLinuxStateFile(path, &persisted)) {
+    anchor_ = common::LocalIndicatorAnchorState{};
+    tucked_ = false;
+    collapsed_ = true;
+    return;
+  }
+  bool restored_tucked = false;
+  common::LocalIndicatorApplyPersistedState(
+      persisted, common::LocalIndicatorRect{work_x, work_y, work_w, work_h},
+      &anchor_, &restored_tucked);
+  tucked_ = restored_tucked;
+  // Always launch compact or tucked on startup; never restore expanded state.
+  collapsed_ = true;
+}
+
+void X11DisclosureAdapter::PersistPlacementLocked() const noexcept {
+  const std::string path =
+      ResolveLinuxDisclosureStatePath(state_path_for_test_);
+  const common::LocalIndicatorPersistedState state =
+      common::LocalIndicatorPersistedStateFromAnchor(anchor_, tucked_.load());
+  const std::string encoded = common::LocalIndicatorSerializeState(state);
+  (void)AtomicWriteLinuxStateFile(path, encoded);
+}
+
 void X11DisclosureAdapter::ApplyRoundedShapeLocked(int width, int height,
                                                    bool collapsed,
                                                    bool tucked) noexcept {
@@ -2363,8 +2501,11 @@ void X11DisclosureAdapter::CancelPointerGestureLocked(bool release_grab) {
     XUngrabPointer(display, CurrentTime);
     XFlush(display);
   }
-  if (was_dragging && tucked_.load()) {
-    ResizeDisclosureLocked();
+  if (was_dragging) {
+    if (tucked_.load()) {
+      ResizeDisclosureLocked();
+    }
+    PersistPlacementLocked();
   }
 }
 
@@ -2425,6 +2566,7 @@ void X11DisclosureAdapter::RedrawLoop() {
             if (tucked_.load()) {
               ResizeDisclosureLocked();
             }
+            PersistPlacementLocked();
             saw_expose = false;
             continue;
           }
@@ -2433,6 +2575,7 @@ void X11DisclosureAdapter::RedrawLoop() {
             collapsed_ = true;
             collapse_deadline_ms_ = 0;
             ResizeDisclosureLocked();
+            PersistPlacementLocked();
             saw_expose = false;
             continue;
           }
@@ -2459,6 +2602,7 @@ void X11DisclosureAdapter::RedrawLoop() {
             collapsed_ = true;
             collapse_deadline_ms_ = 0;
             ResizeDisclosureLocked();
+            PersistPlacementLocked();
             saw_expose = false;
             continue;
           }
@@ -2472,6 +2616,7 @@ void X11DisclosureAdapter::RedrawLoop() {
             tucked_ = true;
             collapse_deadline_ms_ = 0;
             ResizeDisclosureLocked();
+            PersistPlacementLocked();
             saw_expose = false;
           }
         }
@@ -2556,6 +2701,11 @@ bool X11DisclosureAdapter::Show(std::uint32_t viewers,
   }
 
   const int screen = DefaultScreen(display);
+  if (!has_loaded_persisted_state_) {
+    has_loaded_persisted_state_ = true;
+    const X11Rect work = ResolveDisclosureWorkArea(display, screen);
+    LoadPersistedPlacementLocked(work.x, work.y, work.width, work.height);
+  }
   const bool collapsed = collapsed_.load();
   const bool tucked = tucked_.load();
   const X11Rect geom = DesiredGeometryLocked();

@@ -5,6 +5,7 @@
 #endif
 
 #include <sysexits.h>
+#include <unistd.h>
 
 #include <cstdlib>
 #include <iostream>
@@ -391,6 +392,13 @@ int main() {
 #ifdef __APPLE__
   @autoreleasepool {
     [NSApplication sharedApplication];
+    NSString *testSuite = [NSString
+        stringWithFormat:@"imcodes.test.disclosure.%ld",
+                         static_cast<long>(getpid())];
+    NSUserDefaults *isolatedDefaults =
+        [[NSUserDefaults alloc] initWithSuiteName:testSuite];
+    [isolatedDefaults removePersistentDomainForName:testSuite];
+    setenv("IMCODES_DISCLOSURE_DEFAULTS_SUITE", [testSuite UTF8String], 1);
     if ([[NSScreen screens] count] > 0) {
       macos::MacosLocalDisclosureAdapter live([](std::uint64_t) {});
       if (live.BeginSession(200) && live.Show(1, 0)) {
@@ -572,8 +580,120 @@ int main() {
                 "cancelled gesture ignores subsequent mouseUp");
 
         live.Hide();
+
+        // 5. Restarting controller restores persisted dragged position & tucked sliver inside visibleFrame.
+        macos::MacosLocalDisclosureAdapter restarted([](std::uint64_t) {});
+        Require(restarted.BeginSession(201) && restarted.Show(1, 0),
+                "restarted macOS disclosure opens with persisted state");
+        NSWindow *restoredPanel = nil;
+        for (NSWindow *win in [NSApp windows]) {
+          if ([win isKindOfClass:[NSPanel class]] && win.isVisible &&
+              [win.contentView respondsToSelector:@selector(tuckRect)]) {
+            restoredPanel = win;
+          }
+        }
+        Require(restoredPanel != nil, "restored panel is visible");
+        Require((static_cast<int>(restoredPanel.frame.size.width) == 10 &&
+                 static_cast<int>(restoredPanel.frame.size.height) == 40) ||
+                    (static_cast<int>(restoredPanel.frame.size.width) == 40 &&
+                     static_cast<int>(restoredPanel.frame.size.height) == 10),
+                "restarted macOS panel stays tucked across restart");
+        NSScreen *restoredScreen =
+            restoredPanel.screen ?: [NSScreen mainScreen];
+        if (restoredScreen != nil) {
+          Require(NSContainsRect(restoredScreen.visibleFrame,
+                                 restoredPanel.frame),
+                  "restored tucked panel stays clamped inside visibleFrame");
+        }
+        // Click tucked sliver -> untucks to compact 76x38 and persists untucked state.
+        NSView *restoredView = restoredPanel.contentView;
+        NSEvent *untuckDown = [NSEvent mouseEventWithType:NSEventTypeLeftMouseDown
+                                                 location:NSMakePoint(4.0, 4.0)
+                                            modifierFlags:0
+                                                timestamp:5.0
+                                             windowNumber:restoredPanel.windowNumber
+                                                  context:nil
+                                              eventNumber:12
+                                               clickCount:1
+                                                 pressure:1.0];
+        NSEvent *untuckUp = [NSEvent mouseEventWithType:NSEventTypeLeftMouseUp
+                                               location:NSMakePoint(4.0, 4.0)
+                                          modifierFlags:0
+                                              timestamp:5.1
+                                           windowNumber:restoredPanel.windowNumber
+                                                context:nil
+                                            eventNumber:13
+                                             clickCount:1
+                                               pressure:0.0];
+        [restoredView mouseDown:untuckDown];
+        [restoredView mouseUp:untuckUp];
+        Require(static_cast<int>(restoredPanel.frame.size.width) == 76 &&
+                    static_cast<int>(restoredPanel.frame.size.height) == 38,
+                "clicking restored tucked sliver untucks to compact 76x38");
+        restarted.Hide();
+
+        // 6. Restart after untuck restores compact 76x38 (not tucked, not expanded).
+        macos::MacosLocalDisclosureAdapter untuckedRestart([](std::uint64_t) {});
+        Require(untuckedRestart.BeginSession(202) && untuckedRestart.Show(1, 0),
+                "second restart opens compact panel");
+        NSWindow *untuckedPanel = nil;
+        for (NSWindow *win in [NSApp windows]) {
+          if ([win isKindOfClass:[NSPanel class]] && win.isVisible &&
+              [win.contentView respondsToSelector:@selector(tuckRect)]) {
+            untuckedPanel = win;
+          }
+        }
+        Require(untuckedPanel != nil &&
+                    static_cast<int>(untuckedPanel.frame.size.width) == 76 &&
+                    static_cast<int>(untuckedPanel.frame.size.height) == 38,
+                "untucked state persists across restart");
+        untuckedRestart.Hide();
+
+        // 7. Off-screen persisted coordinates clamp inside active visibleFrame on startup.
+        [isolatedDefaults
+            setObject:@"version=1\nhas_custom_position=1\nedge=right\nanchor_x=99999\nanchor_y=99999\nanchor_width=54\nanchor_height=38\ntucked=1\n"
+               forKey:@"RemoteDesktopIndicatorPlacement"];
+        macos::MacosLocalDisclosureAdapter clampedRestart([](std::uint64_t) {});
+        Require(clampedRestart.BeginSession(203) && clampedRestart.Show(0, 0),
+                "clamped restart opens cleanly");
+        NSWindow *clampedPanel = nil;
+        for (NSWindow *win in [NSApp windows]) {
+          if ([win isKindOfClass:[NSPanel class]] && win.isVisible &&
+              [win.contentView respondsToSelector:@selector(tuckRect)]) {
+            clampedPanel = win;
+          }
+        }
+        Require(clampedPanel != nil, "clamped panel visible");
+        NSScreen *clampedScreen = clampedPanel.screen ?: [NSScreen mainScreen];
+        if (clampedScreen != nil) {
+          Require(NSContainsRect(clampedScreen.visibleFrame,
+                                 clampedPanel.frame),
+                  "offscreen persisted anchor clamps cleanly inside visibleFrame");
+        }
+        clampedRestart.Hide();
+
+        // 8. Corrupt persisted value fails closed to default compact pill.
+        [isolatedDefaults setObject:@"corrupt=invalid\n"
+                             forKey:@"RemoteDesktopIndicatorPlacement"];
+        macos::MacosLocalDisclosureAdapter corruptRestart([](std::uint64_t) {});
+        Require(corruptRestart.BeginSession(204) && corruptRestart.Show(0, 0),
+                "corrupt placement falls back to fresh compact default");
+        NSWindow *corruptPanel = nil;
+        for (NSWindow *win in [NSApp windows]) {
+          if ([win isKindOfClass:[NSPanel class]] && win.isVisible &&
+              [win.contentView respondsToSelector:@selector(tuckRect)]) {
+            corruptPanel = win;
+          }
+        }
+        Require(corruptPanel != nil &&
+                    static_cast<int>(corruptPanel.frame.size.width) == 54 &&
+                    static_cast<int>(corruptPanel.frame.size.height) == 38,
+                "corrupt persisted value resets to default 54x38 compact");
+        corruptRestart.Hide();
       }
     }
+    [isolatedDefaults removePersistentDomainForName:testSuite];
+    unsetenv("IMCODES_DISCLOSURE_DEFAULTS_SUITE");
   }
 #endif
 

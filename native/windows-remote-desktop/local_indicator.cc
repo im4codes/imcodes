@@ -30,6 +30,7 @@ constexpr wchar_t kWindowClass[] = L"IMCodesRemoteDesktopIndicator";
 constexpr wchar_t kWindowTitle[] = L"IM.codes Remote Desktop";
 constexpr wchar_t kRegistryPath[] = L"Software\\IM.codes\\RemoteDesktop";
 constexpr wchar_t kCollapsedValue[] = L"IndicatorCollapsed";
+constexpr wchar_t kPlacementValue[] = L"IndicatorPlacement";
 constexpr UINT kUpdateMessage = WM_APP + 1;
 constexpr UINT kStopMessage = WM_APP + 2;
 constexpr UINT kDispatchInputMessage = WM_APP + 3;
@@ -265,6 +266,101 @@ void WriteCollapsedPreference(bool collapsed) {
   RegSetValueExW(key, kCollapsedValue, 0, REG_DWORD,
                  reinterpret_cast<const BYTE*>(&value), sizeof(value));
   RegCloseKey(key);
+}
+
+std::wstring ResolvePlacementOverridePath(const std::wstring& override_path) {
+  if (!override_path.empty()) return override_path;
+  const DWORD needed =
+      GetEnvironmentVariableW(L"IMCODES_DISCLOSURE_STATE_PATH", nullptr, 0);
+  if (needed == 0 || needed > 4096) return {};
+  std::wstring value(needed, L'\0');
+  const DWORD written = GetEnvironmentVariableW(
+      L"IMCODES_DISCLOSURE_STATE_PATH", value.data(), needed);
+  if (written == 0 || written >= needed) return {};
+  value.resize(written);
+  return value;
+}
+
+void EnsureParentDirectoryWin32(const std::wstring& file_path) {
+  const std::size_t sep = file_path.find_last_of(L"\\/");
+  if (sep == std::wstring::npos || sep == 0) return;
+  const std::wstring dir = file_path.substr(0, sep);
+  for (std::size_t i = 0; i < dir.size(); ++i) {
+    if (dir[i] != L'\\' && dir[i] != L'/') continue;
+    if (i == 0 || (i == 2 && dir[1] == L':')) continue;
+    CreateDirectoryW(dir.substr(0, i).c_str(), nullptr);
+  }
+  CreateDirectoryW(dir.c_str(), nullptr);
+}
+
+std::string WideToUtf8(const std::wstring& wide) {
+  if (wide.empty()) return {};
+  const int needed = WideCharToMultiByte(CP_UTF8, 0, wide.data(),
+                                         static_cast<int>(wide.size()), nullptr,
+                                         0, nullptr, nullptr);
+  if (needed <= 0) return {};
+  std::string utf8(static_cast<std::size_t>(needed), '\0');
+  WideCharToMultiByte(CP_UTF8, 0, wide.data(), static_cast<int>(wide.size()),
+                      utf8.data(), needed, nullptr, nullptr);
+  return utf8;
+}
+
+std::wstring Utf8ToWide(const std::string& utf8) {
+  if (utf8.empty()) return {};
+  const int needed = MultiByteToWideChar(CP_UTF8, 0, utf8.data(),
+                                         static_cast<int>(utf8.size()), nullptr,
+                                         0);
+  if (needed <= 0) return {};
+  std::wstring wide(static_cast<std::size_t>(needed), L'\0');
+  MultiByteToWideChar(CP_UTF8, 0, utf8.data(), static_cast<int>(utf8.size()),
+                      wide.data(), needed);
+  return wide;
+}
+
+common::LocalIndicatorPersistedState ReadPlacementFile(
+    const std::wstring& path) {
+  const HANDLE handle =
+      CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                  OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (handle == INVALID_HANDLE_VALUE) return {};
+  std::string buffer(4096, '\0');
+  DWORD bytes_read = 0;
+  const BOOL ok = ReadFile(handle, buffer.data(),
+                           static_cast<DWORD>(buffer.size()), &bytes_read,
+                           nullptr);
+  CloseHandle(handle);
+  if (ok == FALSE || bytes_read == 0) return {};
+  buffer.resize(bytes_read);
+  common::LocalIndicatorPersistedState parsed{};
+  if (!common::LocalIndicatorParseState(buffer, &parsed)) return {};
+  return parsed;
+}
+
+void WritePlacementFile(const std::wstring& path, const std::string& data) {
+  EnsureParentDirectoryWin32(path);
+  const std::wstring tmp_path = path + L".tmp";
+  const HANDLE handle = CreateFileW(
+      tmp_path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+      FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (handle == INVALID_HANDLE_VALUE) return;
+  DWORD written = 0;
+  const BOOL ok =
+      WriteFile(handle, data.data(), static_cast<DWORD>(data.size()), &written,
+                nullptr);
+  const bool complete =
+      (ok != FALSE) && (written == static_cast<DWORD>(data.size()));
+  if (complete) {
+    FlushFileBuffers(handle);
+  }
+  CloseHandle(handle);
+  if (!complete) {
+    DeleteFileW(tmp_path.c_str());
+    return;
+  }
+  if (MoveFileExW(tmp_path.c_str(), path.c_str(),
+                  MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) == FALSE) {
+    DeleteFileW(tmp_path.c_str());
+  }
 }
 
 RECT TuckRect(const RECT& client, UINT dpi) {
@@ -607,8 +703,11 @@ LRESULT LocalIndicator::HandleMessage(HWND window, UINT message,
     case WM_CAPTURECHANGED: {
       if (reinterpret_cast<HWND>(lparam) == window) return 0;
       const bool was_dragging = gesture_.Cancel();
-      if (was_dragging && tucked_) {
-        AnchorToCorner(window);
+      if (was_dragging) {
+        if (tucked_) {
+          AnchorToCorner(window);
+        }
+        PersistPlacement();
       }
       return 0;
     }
@@ -628,6 +727,7 @@ LRESULT LocalIndicator::HandleMessage(HWND window, UINT message,
         if (tucked_) {
           AnchorToCorner(window);
         }
+        PersistPlacement();
         return 0;
       }
       if (tucked_) {
@@ -911,6 +1011,25 @@ void LocalIndicator::ThreadMain() {
   RegisterClassW(&window_class);
 
   collapsed_ = ReadCollapsedPreference();
+  std::wstring override_path;
+  {
+    std::lock_guard lock(placement_mutex_);
+    override_path = placement_path_override_;
+  }
+  const common::LocalIndicatorPersistedState persisted =
+      LoadPlacementState(override_path);
+  tucked_ = persisted.tucked;
+  if (persisted.has_custom_position) {
+    anchor_.has_custom_position = true;
+    anchor_.edge = persisted.edge;
+    anchor_.anchor_x = persisted.anchor_x;
+    anchor_.anchor_y = persisted.anchor_y;
+    anchor_.anchor_width = std::max(1, persisted.anchor_width);
+    anchor_.anchor_height = std::max(1, persisted.anchor_height);
+  } else {
+    anchor_ = common::LocalIndicatorAnchorState{};
+    anchor_.edge = persisted.edge;
+  }
   // Creation size is logical only; the window does not exist yet so its DPI is
   // unknown. AnchorToCorner() re-sizes with the real monitor DPI right after.
   const int width = collapsed_ ? kCollapsedWidth : kExpandedWidth;
@@ -1014,11 +1133,88 @@ void LocalIndicator::UpdateDragPosition(HWND window, int screen_x,
   }
 }
 
+void LocalIndicator::SetPlacementPathForTest(std::wstring path) {
+  std::lock_guard lock(placement_mutex_);
+  placement_path_override_ = std::move(path);
+}
+
+common::LocalIndicatorPersistedState LocalIndicator::LoadPlacementState(
+    const std::wstring& override_path) {
+  const std::wstring resolved_path = ResolvePlacementOverridePath(override_path);
+  if (!resolved_path.empty()) {
+    return ReadPlacementFile(resolved_path);
+  }
+  DWORD type = 0;
+  DWORD bytes = 0;
+  if (RegGetValueW(HKEY_CURRENT_USER, kRegistryPath, kPlacementValue,
+                   RRF_RT_REG_SZ, &type, nullptr, &bytes) != ERROR_SUCCESS ||
+      bytes == 0 || bytes > 8192) {
+    return {};
+  }
+  std::wstring wide(bytes / sizeof(wchar_t), L'\0');
+  if (RegGetValueW(HKEY_CURRENT_USER, kRegistryPath, kPlacementValue,
+                   RRF_RT_REG_SZ, &type, wide.data(), &bytes) != ERROR_SUCCESS) {
+    return {};
+  }
+  while (!wide.empty() && wide.back() == L'\0') {
+    wide.pop_back();
+  }
+  common::LocalIndicatorPersistedState parsed{};
+  if (!common::LocalIndicatorParseState(WideToUtf8(wide), &parsed)) {
+    return {};
+  }
+  return parsed;
+}
+
+void LocalIndicator::SavePlacementState(
+    const common::LocalIndicatorPersistedState& state,
+    const std::wstring& override_path) {
+  const std::string serialized = common::LocalIndicatorSerializeState(state);
+  const std::wstring resolved_path = ResolvePlacementOverridePath(override_path);
+  if (!resolved_path.empty()) {
+    WritePlacementFile(resolved_path, serialized);
+    return;
+  }
+  const std::wstring wide = Utf8ToWide(serialized);
+  if (wide.empty()) return;
+  HKEY key = nullptr;
+  if (RegCreateKeyExW(HKEY_CURRENT_USER, kRegistryPath, 0, nullptr, 0,
+                      KEY_SET_VALUE, nullptr, &key, nullptr) != ERROR_SUCCESS) {
+    return;
+  }
+  RegSetValueExW(key, kPlacementValue, 0, REG_SZ,
+                 reinterpret_cast<const BYTE*>(wide.c_str()),
+                 static_cast<DWORD>((wide.size() + 1) * sizeof(wchar_t)));
+  RegCloseKey(key);
+}
+
+void LocalIndicator::PersistPlacement() {
+  std::wstring override_path;
+  {
+    std::lock_guard lock(placement_mutex_);
+    override_path = placement_path_override_;
+  }
+  SavePlacementState(
+      common::LocalIndicatorPersistedStateFromAnchor(anchor_, tucked_),
+      override_path);
+}
+
 void LocalIndicator::AnchorToCorner(HWND window) {
   if (!window) return;
   MONITORINFO info{};
   info.cbSize = sizeof(info);
   if (!GetMonitorInfoW(MonitorForAnchor(anchor_), &info)) return;
+  const common::LocalIndicatorRect work = RectFromWorkArea(info.rcWork);
+  if (anchor_.has_custom_position) {
+    const common::LocalIndicatorRect clamped_anchor =
+        common::LocalIndicatorClampOrigin(work, anchor_.anchor_width,
+                                          anchor_.anchor_height,
+                                          anchor_.anchor_x, anchor_.anchor_y);
+    anchor_.anchor_x = clamped_anchor.x;
+    anchor_.anchor_y = clamped_anchor.y;
+    anchor_.anchor_width = clamped_anchor.width;
+    anchor_.anchor_height = clamped_anchor.height;
+  }
   const UINT dpi = WindowDpi(window);
   const auto mode = common::LocalIndicatorResolveDisplayMode(collapsed_, tucked_);
   int width = 0;
@@ -1038,7 +1234,7 @@ void LocalIndicator::AnchorToCorner(HWND window) {
   }
   const int margin = Scaled(dpi, kCornerMargin);
   const common::LocalIndicatorRect target = common::LocalIndicatorAnchorGeometry(
-      RectFromWorkArea(info.rcWork), width, height, mode, margin, anchor_);
+      work, width, height, mode, margin, anchor_);
   SetWindowPos(window, HWND_TOPMOST, target.x, target.y, target.width,
                target.height, SWP_NOACTIVATE | SWP_SHOWWINDOW);
   const int radius = Scaled(dpi, tucked_ ? 5 : (collapsed_ ? 12 : 18));
@@ -1050,9 +1246,11 @@ void LocalIndicator::AnchorToCorner(HWND window) {
 
 void LocalIndicator::SetCollapsed(bool collapsed, bool persist) {
   if (collapsed_ == collapsed && (!collapsed || !tucked_)) return;
+  const bool was_tucked = tucked_;
   collapsed_ = collapsed;
   if (!collapsed) tucked_ = false;
   if (persist) WriteCollapsedPreference(collapsed);
+  if (was_tucked && !tucked_) PersistPlacement();
   const HWND window = window_.load();
   if (!window) return;
   AnchorToCorner(window);
@@ -1066,6 +1264,7 @@ void LocalIndicator::SetTucked(bool tucked) {
     collapsed_ = true;
     confirming_stop_ = false;
   }
+  PersistPlacement();
   const HWND window = window_.load();
   if (!window) return;
   if (tucked) {
