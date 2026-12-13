@@ -452,6 +452,8 @@ describe('computer use runner open-computer-use CLI', () => {
       const candidates = openComputerUseCandidateBinariesForTest(undefined, symlinkScript, 'linux', 'x64');
       const expectedHelper = resolve(tempDir, 'lib', 'dist', 'computer-use-helper', 'linux-x64', 'open-computer-use');
       expect(candidates).toContain(expectedHelper);
+      expect(candidates).toContain('/opt/imcodes/computer-use-helper/open-computer-use');
+      expect(candidates).toContain('/opt/imcodes/computer-use-helper/linux-x64/open-computer-use');
     } finally {
       rmSync(tempDir, { recursive: true, force: true });
     }

@@ -182,6 +182,8 @@ function openComputerUseCandidateBinaries(options: OpenComputerUseResolutionOpti
     join(dirname(process.execPath), 'computer-use-helper', binary),
     join(dirname(process.execPath), 'computer-use-helper', key, binary),
     ...(platform === 'linux' ? [
+      `/opt/imcodes/computer-use-helper/${binary}`,
+      `/opt/imcodes/computer-use-helper/${key}/${binary}`,
       `/usr/lib/node_modules/imcodes/dist/computer-use-helper/${key}/${binary}`,
       `/usr/local/lib/node_modules/imcodes/dist/computer-use-helper/${key}/${binary}`,
       `/var/lib/imcodes-node/computer-use-helper/${binary}`,

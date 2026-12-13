@@ -697,7 +697,12 @@ impl ComputerUseManager {
         }
 
         let state_dir = self.state_dir.as_deref();
-        let binary = match resolve_open_computer_use_binary(state_dir) {
+        let bound_user = self.configured_bound_user().await;
+        #[cfg(target_os = "linux")]
+        let target_unix_user = resolve_linux_ocu_target_unix_user(bound_user.as_deref()).await;
+        #[cfg(not(target_os = "linux"))]
+        let target_unix_user: Option<(u32, u32)> = None;
+        let binary = match resolve_open_computer_use_binary_for_unix_user(state_dir, target_unix_user) {
             Ok(b) => b,
             Err(code) => {
                 let explicit_set = std::env::var("IMCODES_COMPUTER_USE_EXE")
@@ -719,7 +724,7 @@ impl ComputerUseManager {
                             }
                             Err((_, msg)) => return ComputerUseResultPayload::failure(msg, true),
                         };
-                        if let Ok(b) = resolve_open_computer_use_binary(Some(sd)) {
+                        if let Ok(b) = resolve_open_computer_use_binary_for_unix_user(Some(sd), target_unix_user) {
                             b
                         } else {
                             let cred = match Self::acquire_mutex_with_deadline(
@@ -753,7 +758,7 @@ impl ComputerUseManager {
                                     true,
                                 );
                             }
-                            match resolve_open_computer_use_binary(Some(sd)) {
+                            match resolve_open_computer_use_binary_for_unix_user(Some(sd), target_unix_user) {
                                 Ok(b) => b,
                                 Err(c) => return ComputerUseResultPayload::failure(c, false),
                             }
@@ -794,7 +799,6 @@ impl ComputerUseManager {
             }
         }
         if guard.is_none() {
-            let bound_user = self.configured_bound_user().await;
             #[cfg(test)]
             let start_res = if self.test_allow_headless_linux_ocu {
                 OcuMcpClient::start_for_test_allow_headless_linux(
@@ -5822,6 +5826,8 @@ fn verify_macos_candidate(candidate: &Path, darwin_release: Option<&str>) -> Opt
 pub const OCU_SOURCE_DIGEST_FILENAME: &str = ".open-computer-use-source.sha256";
 #[cfg_attr(not(windows), allow(dead_code))]
 pub const WINDOWS_DEFAULT_OCU_DIR: &str = r"C:\ProgramData\imcodes-node\computer-use-helper";
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+pub const LINUX_SYSTEM_OCU_DIR: &str = "/opt/imcodes/computer-use-helper";
 
 #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
 pub fn validate_macos_archive_entries(entries: &[&str]) -> Result<&'static str, &'static str> {
@@ -6135,6 +6141,7 @@ pub async fn ensure_computer_use_helper_installed(
         let (dest_dir, binary_name) = {
             #[cfg(windows)]
             {
+                let _ = ensure_linux_ocu_dest_dir_with;
                 (PathBuf::from(WINDOWS_DEFAULT_OCU_DIR), "open-computer-use.exe")
             }
             #[cfg(not(windows))]
@@ -6144,24 +6151,26 @@ pub async fn ensure_computer_use_helper_installed(
                 } else {
                     format!("{os}-{arch}")
                 };
-                (state_dir.join("computer-use-helper").join(key), "open-computer-use")
+                let is_root = cfg!(target_os = "linux") && crate::config::is_effective_root();
+                let dir = ensure_linux_ocu_dest_dir_with(
+                    Path::new(LINUX_SYSTEM_OCU_DIR),
+                    state_dir,
+                    &key,
+                    is_root,
+                    is_root,
+                )?;
+                (dir, "open-computer-use")
             }
         };
+        #[cfg(windows)]
         std::fs::create_dir_all(&dest_dir).map_err(|e| format!("ocu_dest_dir:{e}"))?;
-        #[cfg(target_os = "linux")]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(state_dir, std::fs::Permissions::from_mode(0o755));
-            let _ = std::fs::set_permissions(
-                state_dir.join("computer-use-helper"),
-                std::fs::Permissions::from_mode(0o755),
-            );
-            let _ = std::fs::set_permissions(&dest_dir, std::fs::Permissions::from_mode(0o755));
-        }
         let target_bin = dest_dir.join(binary_name);
         let digest_path = dest_dir.join(OCU_SOURCE_DIGEST_FILENAME);
-        if read_sha256_marker(&digest_path)
-            .is_some_and(|s| s.eq_ignore_ascii_case(&downloaded.sha256))
+        let target_is_symlink = std::fs::symlink_metadata(&target_bin)
+            .is_ok_and(|m| m.file_type().is_symlink());
+        if !target_is_symlink
+            && read_sha256_marker(&digest_path)
+                .is_some_and(|s| s.eq_ignore_ascii_case(&downloaded.sha256))
             && is_executable_file(&target_bin)
         {
             #[cfg(windows)]
@@ -6173,7 +6182,14 @@ pub async fn ensure_computer_use_helper_installed(
                 return Ok(target_bin);
             }
             #[cfg(not(windows))]
-            return Ok(target_bin);
+            {
+                #[cfg(target_os = "linux")]
+                if crate::config::is_effective_root() {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = std::fs::set_permissions(&target_bin, std::fs::Permissions::from_mode(0o755));
+                }
+                return Ok(target_bin);
+            }
         }
 
         let tmp = dest_dir.join(format!(".{binary_name}.{}.tmp", Uuid::new_v4()));
@@ -6276,7 +6292,189 @@ fn verify_open_computer_use_binary_for_launch(binary: &Path) -> Result<(), &'sta
     }
 }
 
+#[cfg(all(unix, not(target_os = "macos")))]
+fn ensure_dir_nofollow_mode_0755(path: &Path, chown_root: bool) -> std::io::Result<()> {
+    use std::ffi::CString;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+
+    let c_path = CString::new(path.as_os_str().as_bytes())
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+    let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    let raw_fd = unsafe { libc::open(c_path.as_ptr(), flags) };
+    if raw_fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let owned_fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(owned_fd.as_raw_fd(), &mut st) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFDIR {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotADirectory,
+            "not a directory",
+        ));
+    }
+    if chown_root {
+        fchown_dir_fd(owned_fd.as_raw_fd(), 0, 0)?;
+    }
+    if unsafe { libc::fchmod(owned_fd.as_raw_fd(), 0o755) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "macos"))]
+#[cfg_attr(windows, allow(dead_code))]
+fn ensure_linux_ocu_dest_dir_with(
+    system_root: &Path,
+    state_dir: &Path,
+    arch_key: &str,
+    effective_root: bool,
+    chown_root: bool,
+) -> Result<PathBuf, String> {
+    #[cfg(unix)]
+    {
+        if effective_root {
+            let imcodes_root = system_root
+                .parent()
+                .ok_or_else(|| "ocu_dest_dir:invalid_system_root".to_string())?;
+            if let Some(parent_root) = imcodes_root.parent() {
+                std::fs::create_dir_all(parent_root)
+                    .map_err(|e| format!("ocu_dest_dir:{e}"))?;
+            }
+            let arch_dir = system_root.join(arch_key);
+            for dir in [imcodes_root, system_root, arch_dir.as_path()] {
+                match std::fs::create_dir(dir) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                    Err(e) => return Err(format!("ocu_dest_dir:{e}")),
+                }
+                ensure_dir_nofollow_mode_0755(dir, chown_root)
+                    .map_err(|e| format!("ocu_dest_dir:{e}"))?;
+            }
+            return Ok(arch_dir);
+        }
+
+        // Non-root daemon: keep state_dir untouched (may hold credential.json at 0700)
+        // and create state_dir/computer-use-helper/<arch> under current user ownership.
+        let helper_root = state_dir.join("computer-use-helper");
+        let arch_dir = helper_root.join(arch_key);
+        std::fs::create_dir_all(&arch_dir).map_err(|e| format!("ocu_dest_dir:{e}"))?;
+        let _ = ensure_dir_nofollow_mode_0755(&helper_root, false);
+        let _ = ensure_dir_nofollow_mode_0755(&arch_dir, false);
+        Ok(arch_dir)
+    }
+    #[cfg(windows)]
+    {
+        let _ = (system_root, state_dir, arch_key, effective_root, chown_root);
+        Ok(PathBuf::from(WINDOWS_DEFAULT_OCU_DIR))
+    }
+}
+
+#[cfg(target_os = "linux")]
+async fn resolve_linux_ocu_target_unix_user(bound_user: Option<&str>) -> Option<(u32, u32)> {
+    if !crate::config::is_effective_root() {
+        return None;
+    }
+    if let Ok(ctx) = resolve_linux_desktop_context(true, false, bound_user).await {
+        if let Some(u) = ctx.user {
+            return Some((u.uid, u.gid));
+        }
+    }
+    if let Ok(ctx) = resolve_linux_desktop_context(false, false, bound_user).await {
+        if let Some(u) = ctx.user {
+            return Some((u.uid, u.gid));
+        }
+    }
+    bound_user
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "root")
+        .and_then(|name| crate::user_context::lookup_unix_user(name).ok())
+        .filter(|u| u.uid > 0)
+        .map(|u| (u.uid, u.gid))
+}
+
+#[cfg(unix)]
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+fn is_path_executable_by_unix_user_real(path: &Path, uid: u32, gid: u32) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(canon) = std::fs::canonicalize(path) else {
+        return false;
+    };
+    is_path_executable_by_unix_user_with(&canon, uid, gid, |p| {
+        std::fs::metadata(p)
+            .ok()
+            .map(|m| (m.is_dir(), m.is_file(), m.mode(), m.uid(), m.gid()))
+    })
+}
+
+#[allow(dead_code)]
 fn resolve_open_computer_use_binary(state_dir: Option<&Path>) -> Result<PathBuf, &'static str> {
+    resolve_open_computer_use_binary_for_unix_user(state_dir, None)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn non_macos_open_computer_use_candidates(
+    state_dir: Option<&Path>,
+    exe_dir: Option<&Path>,
+    helper_dir: Option<&str>,
+    explicit: Option<&str>,
+    target_os: &str,
+    target_arch: &str,
+) -> Vec<PathBuf> {
+    let binary = if target_os == "windows" {
+        "open-computer-use.exe"
+    } else {
+        "open-computer-use"
+    };
+    let arch_key = match (target_os, target_arch) {
+        ("linux", "x86_64") => "linux-x64",
+        ("linux", "aarch64") => "linux-arm64",
+        ("windows", "x86_64") => "win32-x64",
+        ("windows", "aarch64") => "win32-arm64",
+        _ => "unknown",
+    };
+    let mut candidates = Vec::new();
+    if let Some(exp) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
+        candidates.push(PathBuf::from(exp));
+    }
+    if let Some(hdir) = helper_dir.map(str::trim).filter(|s| !s.is_empty()) {
+        candidates.push(Path::new(hdir).join(binary));
+        candidates.push(Path::new(hdir).join(arch_key).join(binary));
+    }
+    if let Some(sd) = state_dir {
+        candidates.push(sd.join("computer-use-helper").join(binary));
+        candidates.push(sd.join("computer-use-helper").join(arch_key).join(binary));
+    }
+    if let Some(dir) = exe_dir {
+        candidates.push(dir.join("computer-use-helper").join(binary));
+        candidates.push(dir.join("computer-use-helper").join(arch_key).join(binary));
+    }
+    if target_os == "linux" {
+        candidates.push(PathBuf::from(format!("{LINUX_SYSTEM_OCU_DIR}/{binary}")));
+        candidates.push(PathBuf::from(format!("{LINUX_SYSTEM_OCU_DIR}/{arch_key}/{binary}")));
+        candidates.push(PathBuf::from(format!("/etc/imcodes/node/computer-use-helper/{binary}")));
+        candidates.push(PathBuf::from(format!("/etc/imcodes/node/computer-use-helper/{arch_key}/{binary}")));
+        candidates.push(PathBuf::from(format!("/var/lib/imcodes-node/computer-use-helper/{binary}")));
+        candidates.push(PathBuf::from(format!("/var/lib/imcodes-node/computer-use-helper/{arch_key}/{binary}")));
+        candidates.push(PathBuf::from(format!(
+            "/usr/lib/node_modules/imcodes/dist/computer-use-helper/{arch_key}/{binary}"
+        )));
+        candidates.push(PathBuf::from(format!(
+            "/usr/local/lib/node_modules/imcodes/dist/computer-use-helper/{arch_key}/{binary}"
+        )));
+    } else if target_os == "windows" {
+        candidates.push(PathBuf::from(format!(r"{WINDOWS_DEFAULT_OCU_DIR}\open-computer-use.exe")));
+    }
+    candidates
+}
+
+fn resolve_open_computer_use_binary_for_unix_user(
+    state_dir: Option<&Path>,
+    #[cfg_attr(not(target_os = "linux"), allow(unused_variables))] target_user: Option<(u32, u32)>,
+) -> Result<PathBuf, &'static str> {
     let explicit = std::env::var("IMCODES_COMPUTER_USE_EXE")
         .ok()
         .map(|s| s.trim().to_string())
@@ -6317,58 +6515,46 @@ fn resolve_open_computer_use_binary(state_dir: Option<&Path>) -> Result<PathBuf,
         } else {
             "open-computer-use"
         };
-        let arch_key = match (std::env::consts::OS, std::env::consts::ARCH) {
-            ("linux", "x86_64") => "linux-x64",
-            ("linux", "aarch64") => "linux-arm64",
-            ("windows", "x86_64") => "win32-x64",
-            ("windows", "aarch64") => "win32-arm64",
-            _ => "unknown",
-        };
-        let mut candidates = Vec::new();
-        if let Some(ref exp) = explicit {
-            candidates.push(PathBuf::from(exp));
-        }
-        if let Some(ref hdir) = helper_dir {
-            candidates.push(Path::new(hdir).join(binary));
-            candidates.push(Path::new(hdir).join(arch_key).join(binary));
-        }
-        if let Some(sd) = state_dir {
-            candidates.push(sd.join("computer-use-helper").join(binary));
-            candidates.push(sd.join("computer-use-helper").join(arch_key).join(binary));
-        }
-        if let Some(ref dir) = exe_dir {
-            candidates.push(dir.join("computer-use-helper").join(binary));
-            candidates.push(dir.join("computer-use-helper").join(arch_key).join(binary));
-        }
-        #[cfg(target_os = "linux")]
-        {
-            candidates.push(PathBuf::from(format!("/etc/imcodes/node/computer-use-helper/{binary}")));
-            candidates.push(PathBuf::from(format!("/etc/imcodes/node/computer-use-helper/{arch_key}/{binary}")));
-            candidates.push(PathBuf::from(format!("/var/lib/imcodes-node/computer-use-helper/{binary}")));
-            candidates.push(PathBuf::from(format!("/var/lib/imcodes-node/computer-use-helper/{arch_key}/{binary}")));
-            candidates.push(PathBuf::from(format!(
-                "/usr/lib/node_modules/imcodes/dist/computer-use-helper/{arch_key}/{binary}"
-            )));
-            candidates.push(PathBuf::from(format!(
-                "/usr/local/lib/node_modules/imcodes/dist/computer-use-helper/{arch_key}/{binary}"
-            )));
-        }
-        #[cfg(windows)]
-        {
-            candidates.push(PathBuf::from(format!(r"{WINDOWS_DEFAULT_OCU_DIR}\open-computer-use.exe")));
-        }
+        let candidates = non_macos_open_computer_use_candidates(
+            state_dir,
+            exe_dir.as_deref(),
+            helper_dir.as_deref(),
+            explicit.as_deref(),
+            std::env::consts::OS,
+            std::env::consts::ARCH,
+        );
 
         #[cfg(windows)]
         let pin = crate::remote_desktop::artifact::compiled_windows_signer_pin();
         #[cfg(not(windows))]
         let pin: Option<&'static str> = None;
 
+        #[cfg(target_os = "linux")]
+        let target_check = if crate::config::is_effective_root() {
+            target_user
+        } else {
+            None
+        };
+
+        let is_accessible = |cand: &Path| -> bool {
+            #[cfg(target_os = "linux")]
+            if let Some((uid, gid)) = target_check {
+                return is_path_executable_by_unix_user_real(cand, uid, gid);
+            }
+            is_executable_file(cand)
+        };
+        let path_binary = if pin.is_some() {
+            None
+        } else {
+            find_in_path_matching(binary, is_accessible)
+        };
+
         select_open_computer_use_binary_with(
             &candidates,
             pin.is_some(),
             explicit.as_deref(),
-            if pin.is_some() { None } else { find_in_path(binary) },
-            is_executable_file,
+            path_binary,
+            is_accessible,
             |cand| {
                 #[cfg(windows)]
                 {
@@ -11210,6 +11396,143 @@ mod tests {
             },
         );
         assert!(public_ok);
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn linux_ocu_binary_skips_0700_locked_dir_and_selects_system_helper_dir_by_root_state() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = std::env::temp_dir().join(format!("imcodes_linux_ocu_perm_{}", Uuid::new_v4()));
+        let locked_parent = root.join("var_lib_imcodes_node");
+        let locked_helper = locked_parent.join("computer-use-helper");
+        let locked_bin = locked_helper.join("open-computer-use");
+        let public_parent = root.join("opt_imcodes");
+        let public_helper = public_parent.join("computer-use-helper").join("linux-x64");
+        let public_bin = public_helper.join("open-computer-use");
+        let state_dir = root.join("etc_imcodes_node");
+        let symlink_escape = public_helper.join("open-computer-use-escape");
+
+        std::fs::create_dir_all(&locked_helper).unwrap();
+        std::fs::create_dir_all(&public_helper).unwrap();
+        std::fs::create_dir_all(&state_dir).unwrap();
+        std::fs::write(&locked_bin, b"#!/bin/sh\necho locked\n").unwrap();
+        std::fs::write(&public_bin, b"#!/bin/sh\necho public\n").unwrap();
+        std::os::unix::fs::symlink(&locked_bin, &symlink_escape).unwrap();
+
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(&public_parent, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(
+            public_parent.join("computer-use-helper"),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+        std::fs::set_permissions(&public_helper, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(&public_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(&locked_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(&locked_helper, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(&locked_parent, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(&state_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        // Simulate a target desktop user different from the owner of `locked_parent` (0700).
+        let cur_uid = unsafe { libc::geteuid() };
+        let other_uid = if cur_uid == 1000 { 2000 } else { 1000 };
+        let other_gid = other_uid;
+
+        let selected = select_open_computer_use_binary_with(
+            &[locked_bin.clone(), symlink_escape.clone(), public_bin.clone()],
+            false,
+            None,
+            None,
+            |p| is_path_executable_by_unix_user_real(p, other_uid, other_gid),
+            |p| Ok(p.to_path_buf()),
+        );
+        assert_eq!(
+            selected,
+            Ok(public_bin.clone()),
+            "must skip 0700-parented and symlink-escaped candidates and fall through to 0755 helper"
+        );
+
+        // Explicit IMCODES_COMPUTER_USE_EXE pointing to an inaccessible 0700-parented binary must fail closed.
+        let explicit_locked = select_open_computer_use_binary_with(
+            std::slice::from_ref(&public_bin),
+            false,
+            locked_bin.to_str(),
+            Some(public_bin.clone()),
+            |p| is_path_executable_by_unix_user_real(p, other_uid, other_gid),
+            |p| Ok(p.to_path_buf()),
+        );
+        assert_eq!(explicit_locked, Err("open_computer_use_helper_unavailable"));
+
+        // Linux candidate list includes /opt/imcodes/computer-use-helper paths.
+        let linux_cands = non_macos_open_computer_use_candidates(
+            Some(&state_dir),
+            None,
+            None,
+            None,
+            "linux",
+            "x86_64",
+        );
+        assert!(linux_cands.contains(&PathBuf::from("/opt/imcodes/computer-use-helper/open-computer-use")));
+        assert!(linux_cands.contains(&PathBuf::from(
+            "/opt/imcodes/computer-use-helper/linux-x64/open-computer-use"
+        )));
+
+        // Effective root installs into system OCU dir with 0755 while preserving 0700 on state_dir.
+        let sys_root = root.join("sys_opt_imcodes").join("computer-use-helper");
+        let root_dest = ensure_linux_ocu_dest_dir_with(
+            &sys_root,
+            &state_dir,
+            "linux-x64",
+            true,
+            false,
+        )
+        .unwrap();
+        assert_eq!(root_dest, sys_root.join("linux-x64"));
+        assert_eq!(
+            std::fs::metadata(&state_dir).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        for d in [sys_root.parent().unwrap(), &sys_root, &root_dest] {
+            assert_eq!(std::fs::metadata(d).unwrap().permissions().mode() & 0o777, 0o755);
+        }
+
+        // Rejects symlink components when provisioning root system helper dirs.
+        let bad_root = root.join("sys_symlink_parent").join("computer-use-helper");
+        std::fs::create_dir_all(bad_root.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&public_helper, &bad_root).unwrap();
+        let sym_err = ensure_linux_ocu_dest_dir_with(&bad_root, &state_dir, "linux-x64", true, false);
+        assert!(sym_err.is_err(), "symlink helper root must fail closed: {sym_err:?}");
+
+        // Non-root selects state_dir/computer-use-helper/<arch> and keeps state_dir at 0700.
+        let nonroot_dest = ensure_linux_ocu_dest_dir_with(
+            &sys_root,
+            &state_dir,
+            "linux-x64",
+            false,
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            nonroot_dest,
+            state_dir.join("computer-use-helper").join("linux-x64")
+        );
+        assert_eq!(
+            std::fs::metadata(&state_dir).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+
+        // PATH lookup for dropped-privilege target user skips 0700-locked dir and selects 0755 dir.
+        let joined_path = std::env::join_paths([&locked_helper, &public_helper]).unwrap();
+        let path_found = find_in_path_matching_with(
+            "open-computer-use",
+            Some(joined_path.as_os_str()),
+            None,
+            |p| is_path_executable_by_unix_user_real(p, other_uid, other_gid),
+        );
+        assert_eq!(path_found, Some(public_bin));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[cfg(target_os = "macos")]
