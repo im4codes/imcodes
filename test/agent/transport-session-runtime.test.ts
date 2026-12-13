@@ -3,7 +3,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { AgentMessage, MessageDelta } from '../../shared/agent-message.js';
 import type { ProviderError, ProviderStatusUpdate, ProviderUsageUpdate, ToolCallEvent, TransportProvider } from '../../src/agent/transport-provider.js';
 import { PROVIDER_CANCEL_ORIGINS, PROVIDER_ERROR_CODES } from '../../src/agent/transport-provider.js';
-import { TRANSPORT_AUTO_COMPACT_CONTEXT_RATIO, TransportSessionRuntime } from '../../src/agent/transport-session-runtime.js';
+import {
+  TRANSPORT_AUTO_COMPACT_CONTEXT_RATIO,
+  TransportSessionRuntime,
+  detectMissedAskQuestionTurn,
+} from '../../src/agent/transport-session-runtime.js';
 import type { MemorySearchResult } from '../../src/context/memory-search.js';
 import { resetAllSummarySyncHistories } from '../../src/context/summary-sync-history.js';
 import { resetTransportQueueStoreForTests } from '../../src/daemon/transport-queue-store.js';
@@ -1387,6 +1391,233 @@ describe('Pair pause during asynchronous pre-provider assembly', () => {
       expect(secondPayload?.memoryRecall).toBeUndefined();
     } finally {
       await runtime.kill();
+    }
+  });
+});
+
+describe('TransportSessionRuntime missed ask_question guard', () => {
+  beforeEach(() => {
+    resetTransportQueueStoreForTests();
+    resetContextStoreClientForTests();
+    resetAllSummarySyncHistories();
+    timelineEmitterEmitMock.mockReset();
+    searchLocalMemorySemanticMock.mockReset();
+    collectRecentSummarySyncCandidatesMock.mockReset();
+    collectRecentSummarySyncCandidatesMock.mockResolvedValue([]);
+  });
+
+  afterEach(() => {
+    resetTransportQueueStoreForTests();
+    resetContextStoreClientForTests();
+    resetAllSummarySyncHistories();
+    timelineEmitterEmitMock.mockReset();
+    searchLocalMemorySemanticMock.mockReset();
+    collectRecentSummarySyncCandidatesMock.mockReset();
+  });
+
+  it('detects missed ask_question turns with high precision while ignoring code blocks and normal replies', () => {
+    expect(detectMissedAskQuestionTurn('我现在调用 ask_question 发给你确认选项。')).toBe(true);
+    expect(detectMissedAskQuestionTurn('Let me invoke AskUserQuestion with the options now.')).toBe(true);
+    expect(detectMissedAskQuestionTurn('请选择你希望采用的方案：\n1. 自动重连 (Recommended)\n2. 手动触发')).toBe(true);
+    expect(detectMissedAskQuestionTurn('Choose an option:\nA. Fast path\nB. Safe path\nReply with your choice.')).toBe(true);
+
+    // Code spans / fenced code blocks mentioning ask_question must NOT trigger
+    expect(detectMissedAskQuestionTurn('You can call `ask_question` or use `AskUserQuestion` in interactive sessions.')).toBe(false);
+    expect(detectMissedAskQuestionTurn('Example:\n```ts\n// invoke ask_question here\nawait call("ask_question");\n```\nDone.')).toBe(false);
+    // Task markers, status summaries, and ordinary yes/no or progress messages must NOT trigger
+    expect(detectMissedAskQuestionTurn('<!-- IMCODES_TASK READY_FOR_AUDIT tsk_123 -->\n请选择：\n1. A\n2. B')).toBe(false);
+    expect(detectMissedAskQuestionTurn('请确认以下改动：\n1. 修改了 A\n2. 修改了 B\n全部测试已通过。')).toBe(false);
+    expect(detectMissedAskQuestionTurn('1. Ran vitest\n2. Ran tsc\nAll checks passed.')).toBe(false);
+    expect(detectMissedAskQuestionTurn('Done — should I go ahead and push?')).toBe(false);
+  });
+
+  function setupAskGuardRuntime(
+    sessionName: string,
+    opts?: { providerId?: string; withAnswerPendingQuestion?: boolean },
+  ) {
+    let onCompleteCb: ((sid: string, msg: AgentMessage) => void) | undefined;
+    let onToolCallCb: ((sid: string, tool: ToolCallEvent) => void) | undefined;
+    const provider = makeProvider();
+    if (opts?.providerId) provider.id = opts.providerId;
+    if (opts?.withAnswerPendingQuestion ?? true) {
+      (provider as TransportProvider & { answerPendingQuestion?: unknown }).answerPendingQuestion = vi.fn(async () => true);
+    }
+    provider.onComplete = (cb) => {
+      onCompleteCb = cb;
+      return () => undefined;
+    };
+    provider.onToolCall = (cb) => {
+      onToolCallCb = cb;
+      return () => undefined;
+    };
+    const runtime = new TransportSessionRuntime(provider, sessionName);
+    return {
+      provider,
+      runtime,
+      emitComplete: (content: string) => onCompleteCb?.('provider-session-1', {
+        id: `msg-${Math.random().toString(36).slice(2)}`,
+        sessionId: 'provider-session-1',
+        kind: 'text',
+        role: 'assistant',
+        content,
+        timestamp: Date.now(),
+        status: 'complete',
+      }),
+      emitToolCall: (tool: Partial<ToolCallEvent> & Pick<ToolCallEvent, 'id' | 'name' | 'status'>) => onToolCallCb?.('provider-session-1', {
+        ...tool,
+      }),
+    };
+  }
+
+  it('nudges once on unfulfilled ask_question narration, skips timeline/history user bubble, caps retries at 1, and resets on next real user send', async () => {
+    const { provider, runtime, emitComplete } = setupAskGuardRuntime('deck_main_ask_guard_narration');
+    await runtime.initialize({ sessionName: 'deck_main_ask_guard_narration', sessionKey: 'deck_main_ask_guard_narration' });
+    try {
+      runtime.send('Which plan should we use?', 'user-msg-1');
+      await waitForProviderSend(provider);
+      expect(provider.send).toHaveBeenCalledTimes(1);
+      const historyBeforeNudge = runtime.getHistory().filter((m) => m.role === 'user').length;
+      timelineEmitterEmitMock.mockClear();
+
+      // Turn 1 ends promising ask_question without invoking the tool -> triggers 1 runtime nudge.
+      emitComplete('我现在用 ask_question 发给你确认：');
+      await vi.waitFor(() => expect(provider.send).toHaveBeenCalledTimes(2), { timeout: 5_000 });
+      const nudgePayload = (provider.send as ReturnType<typeof vi.fn>).mock.calls[1]?.[1];
+      expect(nudgePayload?.userMessage).toContain('[IM.codes Runtime]');
+      expect(nudgePayload?.userMessage).toContain('ask_question');
+
+      // timelineCommitted + historyCommitted suppress fake user chat bubble and user history entry.
+      const emittedUserMsgs = timelineEmitterEmitMock.mock.calls.filter((call) => call[1] === 'user.message');
+      expect(emittedUserMsgs).toHaveLength(0);
+      expect(runtime.getHistory().filter((m) => m.role === 'user')).toHaveLength(historyBeforeNudge);
+
+      // Even if the nudged turn STILL forgets ask_question, retry budget is capped at 1 (no loop).
+      emitComplete('请选择：\n1. 方案 A (Recommended)\n2. 方案 B');
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      expect(provider.send).toHaveBeenCalledTimes(2);
+      expect(runtime.getStatus()).toBe('idle');
+
+      // Next real user send resets the single-shot budget so future turns remain protected.
+      runtime.send('Go ahead and confirm', 'user-msg-2');
+      await vi.waitFor(() => expect(provider.send).toHaveBeenCalledTimes(3), { timeout: 5_000 });
+      emitComplete('请选择要执行的步骤：\n1. 重启服务 (Recommended)\n2. 仅检查日志');
+      await vi.waitFor(() => expect(provider.send).toHaveBeenCalledTimes(4), { timeout: 5_000 });
+    } finally {
+      await runtime.kill();
+    }
+  });
+
+  it('nudges on 2+ options with choice prompt on AGY_SDK_PROVIDER_ID even without answerPendingQuestion', async () => {
+    const { provider, runtime, emitComplete } = setupAskGuardRuntime('deck_main_agy_guard', {
+      providerId: AGY_SDK_PROVIDER_ID,
+      withAnswerPendingQuestion: false,
+    });
+    await runtime.initialize({ sessionName: 'deck_main_agy_guard', sessionKey: 'deck_main_agy_guard' });
+    try {
+      runtime.send('Pick strategy', 'user-msg-1');
+      await waitForProviderSend(provider);
+      emitComplete('请选择：\n1. 方案一 (Recommended)\n2. 方案二');
+      await vi.waitFor(() => expect(provider.send).toHaveBeenCalledTimes(2), { timeout: 5_000 });
+    } finally {
+      await runtime.kill();
+    }
+  });
+
+  it('does NOT nudge providers lacking interactive question tools (no answerPendingQuestion and not AGY_SDK_PROVIDER_ID)', async () => {
+    const { provider, runtime, emitComplete } = setupAskGuardRuntime('deck_main_grok_guard', {
+      providerId: 'grok-sdk',
+      withAnswerPendingQuestion: false,
+    });
+    await runtime.initialize({ sessionName: 'deck_main_grok_guard', sessionKey: 'deck_main_grok_guard' });
+    try {
+      runtime.send('Pick strategy', 'user-msg-1');
+      await waitForProviderSend(provider);
+      emitComplete('请选择：\n1. 方案一 (Recommended)\n2. 方案二');
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      expect(provider.send).toHaveBeenCalledTimes(1);
+      expect(runtime.getStatus()).toBe('idle');
+    } finally {
+      await runtime.kill();
+    }
+  });
+
+  it('does NOT nudge on backtick/code explanations, when ask_question was observed, on sub-sessions, or when pending queue is non-empty', async () => {
+    // 1. Technical explanation with backticked `ask_question`
+    const codeExplain = setupAskGuardRuntime('deck_main_code_explain');
+    await codeExplain.runtime.initialize({ sessionName: 'deck_main_code_explain', sessionKey: 'deck_main_code_explain' });
+    try {
+      codeExplain.runtime.send('Explain ask_question', 'u1');
+      await waitForProviderSend(codeExplain.provider);
+      codeExplain.emitComplete('In this codebase you can invoke `ask_question` via MCP.');
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      expect(codeExplain.provider.send).toHaveBeenCalledTimes(1);
+    } finally {
+      await codeExplain.runtime.kill();
+    }
+
+    // 2. Turn where isAskQuestionToolName was observed (running -> complete, and direct complete without running)
+    const sawTool = setupAskGuardRuntime('deck_main_saw_ask');
+    await sawTool.runtime.initialize({ sessionName: 'deck_main_saw_ask', sessionKey: 'deck_main_saw_ask' });
+    try {
+      sawTool.runtime.send('Ask me options', 'u1');
+      await waitForProviderSend(sawTool.provider);
+      sawTool.emitToolCall({ id: 'tool-ask-1', name: 'ask_question', status: 'running' });
+      sawTool.emitToolCall({ id: 'tool-ask-1', name: 'ask_question', status: 'complete' });
+      sawTool.emitComplete('请选择：\n1. A (Recommended)\n2. B');
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      expect(sawTool.provider.send).toHaveBeenCalledTimes(1);
+
+      sawTool.runtime.send('Ask again directly complete', 'u2');
+      await vi.waitFor(() => expect(sawTool.provider.send).toHaveBeenCalledTimes(2), { timeout: 5_000 });
+      sawTool.emitToolCall({ id: 'tool-ask-2', name: 'AskUserQuestion', status: 'complete' });
+      sawTool.emitComplete('请选择：\n1. A (Recommended)\n2. B');
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      expect(sawTool.provider.send).toHaveBeenCalledTimes(2);
+    } finally {
+      await sawTool.runtime.kill();
+    }
+
+    // 3. Sub-session (`deck_sub_*`) must never auto-nudge
+    const subSession = setupAskGuardRuntime('deck_sub_worker_1');
+    await subSession.runtime.initialize({ sessionName: 'deck_sub_worker_1', sessionKey: 'deck_sub_worker_1' });
+    try {
+      subSession.runtime.send('Run step', 'u1');
+      await waitForProviderSend(subSession.provider);
+      subSession.emitComplete('请选择：\n1. A (Recommended)\n2. B');
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      expect(subSession.provider.send).toHaveBeenCalledTimes(1);
+    } finally {
+      await subSession.runtime.kill();
+    }
+
+    // 4. Non-empty pending queue drains normally without injecting an extra nudge
+    const queuedTurn = setupAskGuardRuntime('deck_main_queued');
+    await queuedTurn.runtime.initialize({ sessionName: 'deck_main_queued', sessionKey: 'deck_main_queued' });
+    try {
+      queuedTurn.runtime.send('First prompt', 'u1');
+      await waitForProviderSend(queuedTurn.provider);
+      queuedTurn.runtime.send('Second queued prompt', 'u2');
+      queuedTurn.emitComplete('请选择：\n1. A (Recommended)\n2. B');
+      await vi.waitFor(() => expect(queuedTurn.provider.send).toHaveBeenCalledTimes(2), { timeout: 5_000 });
+      const secondPayload = (queuedTurn.provider.send as ReturnType<typeof vi.fn>).mock.calls[1]?.[1];
+      expect(secondPayload?.userMessage).toBe('Second queued prompt');
+    } finally {
+      await queuedTurn.runtime.kill();
+    }
+
+    // 5. peerAudit / delegationReply / supervisionReference turns never nudge
+    const peerTurn = setupAskGuardRuntime('deck_main_peer_audit');
+    await peerTurn.runtime.initialize({ sessionName: 'deck_main_peer_audit', sessionKey: 'deck_main_peer_audit' });
+    try {
+      peerTurn.runtime.send('Audit brief', 'u-audit', undefined, undefined, {
+        peerAudit: { contractVersion: 'v1', attemptHash: 'abc' },
+      });
+      await waitForProviderSend(peerTurn.provider);
+      peerTurn.emitComplete('请选择：\n1. A (Recommended)\n2. B');
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      expect(peerTurn.provider.send).toHaveBeenCalledTimes(1);
+    } finally {
+      await peerTurn.runtime.kill();
     }
   });
 });

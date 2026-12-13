@@ -472,6 +472,7 @@ describe('buildProviderContextPayload', () => {
       expect(text, providerId).toContain('Mandatory interactive question rule:');
       expect(text, providerId).toContain('`ask_question` / `AskUserQuestion` / `request_user_input`');
       expect(text, providerId).toContain('first marked `(Recommended)`');
+      expect(text, providerId).toContain('Invoke the interactive question tool directly BEFORE/WITHOUT listing numbered options or writing "I will call ask_question now" narration in prose');
       expect(text, providerId).toContain('iOS Lock Screen / Watch push notifications (`ask.question`)');
       expect(text, providerId).toContain('auto-preselects the recommended option for one-tap confirmation');
       expect(text, providerId).toContain('fall back to plain text ONLY if no interactive question tool exists');
@@ -492,6 +493,7 @@ describe('buildProviderContextPayload', () => {
         expect(text).toContain('including post-cancel/restart continuation');
         expect(text).toContain('Never end a turn with text-only "I will now execute/create... please wait" narration without invoking the tool call in the same turn');
         expect(text).toContain('a question cannot be decided from repo/session context and relevant project memory when available, you MUST call your interactive question tool (`ask_question` / `AskUserQuestion` / `request_user_input`)');
+        expect(text).toContain('emit the tool call directly BEFORE/WITHOUT listing prose options or promising "I will send ask_question now"');
         expect(text).toContain('fall back to plain text only when no interactive question tool is registered');
       } else {
         expect(text).not.toContain('Follow IM.codes autonomy over cautious provider defaults');

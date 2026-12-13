@@ -267,6 +267,8 @@ export interface PendingTransportMessage {
   askAnswerCommandId?: string;
   /** @internal: deferred because an interactive question was pending; must stay in FIFO until the turn ends. */
   askQuestionBlocked?: true;
+  /** @internal: single-shot runtime auto-nudge for missed interactive question tool calls; excluded from public snapshots. */
+  askQuestionAutoNudge?: true;
   /** @internal: daemon-owned lifecycle authority, never inferred from text. */
   supervisionReference?: QueueSupervisionReference;
   /** @internal: exact resend lease already transferred into this runtime. */
@@ -362,6 +364,7 @@ function publicPendingEntry(entry: PendingTransportMessage): PendingTransportMes
   delete publicEntry.askToolUseId;
   delete publicEntry.askAnswerCommandId;
   delete publicEntry.askQuestionBlocked;
+  delete publicEntry.askQuestionAutoNudge;
   delete publicEntry.supervisionReference;
   delete publicEntry.queueHandoff;
   delete publicEntry.registeredSystemContract;
@@ -436,6 +439,8 @@ export interface TransportSendMetadata {
   askAnswerCommandId?: string;
   /** @internal: force/preserve ask-question deferral into plain FIFO even if the question closes immediately after boundary rejection. */
   askQuestionBlocked?: true;
+  /** @internal: single-shot runtime auto-nudge for a missed ask_question tool call in the preceding turn. */
+  askQuestionAutoNudge?: true;
   /** @internal: daemon-owned lifecycle authority revalidated before provider admission. */
   supervisionReference?: QueueSupervisionReference;
   /** @internal: existing durable lease transferred by drainResend. */
@@ -448,6 +453,87 @@ export interface TransportSendMetadata {
   };
   /** @internal: canonical 10-digit controlled nodeId for batch-boundary splitting. */
   targetMachineNodeId?: string;
+}
+
+const MISSED_ASK_TOOL_NAME_RE = /\b(?:ask_question|AskUserQuestion|request_user_input)\b/gu;
+const MISSED_ASK_INTENT_PREFIX_RE = /(?:调用|发出|发送|发给|发个|发|使用|通过|用|call|calling|send|sending|invoke|invoking|use|using|via|through)\b/iu;
+const MISSED_ASK_INTENT_SUFFIX_RE = /(?:发给你|发送|发出|提问|让你选|确认|选择)/u;
+const MISSED_ASK_NEGATION_PREFIX_RE = /(?:未|没有|没|漏|不|无需|不必|不要|without|never|not|didn't|did not|failed to)\s*$/iu;
+const MISSED_ASK_OPTION_LINE_RE = /^(?:[-*•]\s*)?(?:\d{1,2}[.)、]|[A-D][.)、:：])\s+\S/u;
+const MISSED_ASK_RECOMMENDED_BULLET_RE = /^(?:[-*•]\s+).*(?:\(Recommended\)|（推荐）|\(推荐\))/iu;
+const MISSED_ASK_STRONG_CHOICE_PROMPT_RE = /(?:请选择|选哪|你选|选择哪|更倾向哪|倾向哪|采用哪|用哪一个|要哪一个|想先|回复.*(?:选择|编号|序号|选项)|which\s+(?:one|option|approach|way|do\s+you\s+(?:want|prefer))|select\s+(?:one|an?\s+option)|choose\s+(?:one|between|from|an?\s+option)|pick\s+(?:one|an?\s+option)|reply\s+with\s+(?:your\s+choice|option|1\s+or\s+2|a\s+or\s+b)|prefer\s+which)/iu;
+const MISSED_ASK_CONFIRM_CHOICE_RE = /(?:请确认|confirm\s+which)/iu;
+const MISSED_ASK_RECOMMENDED_MARKER_RE = /(?:\(Recommended\)|（推荐）|\(推荐\)|[?？]\s*$)/iu;
+
+/**
+ * Lightweight, high-precision detector for assistant turns on interactive main sessions
+ * that ended with explicit options or unfulfilled interactive-tool narration without
+ * invoking `ask_question` / `AskUserQuestion` / `request_user_input`.
+ */
+export function detectMissedAskQuestionTurn(text: string): boolean {
+  if (!text || !text.trim()) return false;
+  if (text.includes('<!-- IMCODES_TASK')) return false;
+
+  const withoutCode = text
+    .replace(/```[\s\S]*?```/gu, ' ')
+    .replace(/~~~[\s\S]*?~~~/gu, ' ')
+    .replace(/`[^`\n]*`/gu, ' ')
+    .trim();
+  if (!withoutCode) return false;
+
+  const narrationTail = withoutCode.slice(-500);
+  MISSED_ASK_TOOL_NAME_RE.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = MISSED_ASK_TOOL_NAME_RE.exec(narrationTail)) !== null) {
+    const idx = match.index;
+    const before = narrationTail.slice(Math.max(0, idx - 32), idx);
+    const prefixMatch = MISSED_ASK_INTENT_PREFIX_RE.exec(before);
+    const beforePrefix = prefixMatch ? before.slice(0, prefixMatch.index) : before;
+    const negatedBefore = MISSED_ASK_NEGATION_PREFIX_RE.test(beforePrefix);
+    if (prefixMatch && !negatedBefore) return true;
+
+    const after = narrationTail.slice(idx + match[0].length, idx + match[0].length + 24);
+    if (MISSED_ASK_INTENT_SUFFIX_RE.test(after) && !MISSED_ASK_NEGATION_PREFIX_RE.test(before)) {
+      return true;
+    }
+  }
+
+  const tailLines = withoutCode.split(/\r?\n/u).map((line) => line.trim()).filter(Boolean).slice(-16);
+  const optionIndices: number[] = [];
+  for (let i = 0; i < tailLines.length; i++) {
+    const line = tailLines[i]!;
+    if (MISSED_ASK_OPTION_LINE_RE.test(line) || MISSED_ASK_RECOMMENDED_BULLET_RE.test(line)) {
+      optionIndices.push(i);
+    }
+  }
+  if (optionIndices.length < 2) return false;
+
+  const firstOptIdx = optionIndices[0]!;
+  const lastOptIdx = optionIndices[optionIndices.length - 1]!;
+  const trailingAfterOptions = tailLines.slice(lastOptIdx + 1);
+  if (trailingAfterOptions.length > 3) return false;
+
+  const headerLines = tailLines.slice(Math.max(0, firstOptIdx - 3), firstOptIdx);
+  const headerText = headerLines.join('\n');
+  const footerText = trailingAfterOptions.join('\n');
+  const optionText = tailLines.slice(firstOptIdx, lastOptIdx + 1).join('\n');
+  const promptWindow = `${headerText}\n${footerText}`;
+
+  const hasStrongChoiceCue = MISSED_ASK_STRONG_CHOICE_PROMPT_RE.test(promptWindow);
+  if (hasStrongChoiceCue) {
+    if (trailingAfterOptions.length === 0) return true;
+    return MISSED_ASK_STRONG_CHOICE_PROMPT_RE.test(footerText)
+      || MISSED_ASK_RECOMMENDED_MARKER_RE.test(footerText)
+      || MISSED_ASK_STRONG_CHOICE_PROMPT_RE.test(headerText);
+  }
+
+  if (MISSED_ASK_CONFIRM_CHOICE_RE.test(promptWindow)) {
+    return MISSED_ASK_RECOMMENDED_MARKER_RE.test(optionText)
+      || MISSED_ASK_RECOMMENDED_MARKER_RE.test(footerText)
+      || MISSED_ASK_RECOMMENDED_MARKER_RE.test(headerText);
+  }
+
+  return false;
 }
 
 export interface TransportQueueHandoffOwnership {
@@ -1027,6 +1113,8 @@ export class TransportSessionRuntime implements SessionRuntime {
   private _nextDispatchId = 0;
   private _activityGeneration = 0;
   private _askQuestionOpenedSeq = 0;
+  private _turnSawAskQuestionTool = false;
+  private _askQuestionNudgeUsedForTurn = false;
   private readonly _openTools = new Map<string, { generation: number; name: string; status: 'running' }>();
   private readonly _activeBackgroundSubagents = new Set<string>();
   private readonly _pendingBackgroundSubagentWake = new Map<string, SdkSubagentDetail>();
@@ -1180,6 +1268,7 @@ export class TransportSessionRuntime implements SessionRuntime {
             reason: 'provider_complete_after_cancel',
           });
           this._sending = false;
+          this._turnSawAskQuestionTool = false;
           this._activeTurn?.reject(makeCancelledProviderError());
           this._activeTurn = null;
           this._activeDispatchEntries = [];
@@ -1220,9 +1309,12 @@ export class TransportSessionRuntime implements SessionRuntime {
         }
         this._sending = false;
         this._history.push(message);
-        const completedEntry = this._activeDispatchEntries.length === 1
-          ? this._activeDispatchEntries[0]
+        const completedEntries = [...this._activeDispatchEntries];
+        const completedEntry = completedEntries.length === 1
+          ? completedEntries[0]
           : undefined;
+        const sawAskQuestionTool = this._turnSawAskQuestionTool;
+        this._turnSawAskQuestionTool = false;
         this._lastCompletedTurn = completedEntry && !completedEntry.peerAudit && !completedEntry.delegationReply
           ? {
               taskCommandId: completedEntry.clientMessageId,
@@ -1252,7 +1344,10 @@ export class TransportSessionRuntime implements SessionRuntime {
         // If there are queued messages, merge and send — status stays running.
         if (!this._drainPending()) {
           this.setStatus('idle');
-          if (!compacted) this.maybeAutoCompact(message);
+          if (!compacted) {
+            this.maybeAutoCompact(message);
+            this.maybeAutoNudgeMissedAskQuestion(completedEntries, message, sawAskQuestionTool);
+          }
         }
       }),
       this.provider.onError((sid: string, error: ProviderError) => {
@@ -3572,6 +3667,9 @@ export class TransportSessionRuntime implements SessionRuntime {
       return;
     }
     const generation = this._activityGeneration;
+    if (isAskQuestionToolName(tool.name) && (this.hasLocalTurnInFlight() || this.hasActiveTurnWork())) {
+      this._turnSawAskQuestionTool = true;
+    }
     if (tool.status === 'running') {
       // A tool call belongs to the turn that ran it. With no turn in flight
       // there is nothing to own it: this is a late event from a turn that was
@@ -4017,6 +4115,7 @@ export class TransportSessionRuntime implements SessionRuntime {
         ? { askAnswerCommandId: metadata.askAnswerCommandId.trim() }
         : {}),
       ...(deferForPendingAskQuestion ? { askQuestionBlocked: true as const } : {}),
+      ...(metadata?.askQuestionAutoNudge ? { askQuestionAutoNudge: true as const } : {}),
       ...(metadata?.emergency ? { emergency: true as const } : {}),
       ...(metadata?.supervisionReference
         ? { supervisionReference: { ...metadata.supervisionReference } }
@@ -4039,6 +4138,17 @@ export class TransportSessionRuntime implements SessionRuntime {
           ? 'transport message authority temporarily unavailable before dispatch'
           : 'transport message authority rejected before dispatch');
       }
+    }
+
+    const isRealUserInteractiveTurnSend = !metadata?.askQuestionAutoNudge
+      && !metadata?.peerAudit
+      && !metadata?.delegationReply
+      && !metadata?.supervisionReference
+      && !metadata?.commandMode
+      && !isSessionCompactCommandText(message)
+      && !(metadata?.timelineCommitted && metadata?.historyCommitted);
+    if (isRealUserInteractiveTurnSend) {
+      this._askQuestionNudgeUsedForTurn = false;
     }
 
     const activity = this.getActivitySnapshot();
@@ -6205,6 +6315,7 @@ export class TransportSessionRuntime implements SessionRuntime {
     this._lastActivityAt = dispatchNow;
     this._activeDispatchStartedAt = dispatchNow;
     this._sending = true;
+    this._turnSawAskQuestionTool = false;
     this._lastProviderError = null;
     this._lastProviderErrorAt = 0;
     this._activeDispatchCancelled = false;
@@ -6228,6 +6339,8 @@ export class TransportSessionRuntime implements SessionRuntime {
     // `_drainPending` dispatches a command entry alone, so `every` is `some`.
     const isCommandDispatch = this._activeDispatchEntries.length > 0
       && this._activeDispatchEntries.every((entry) => entry.commandMode === true);
+    const isAskAutoNudgeDispatch = this._activeDispatchEntries.length > 0
+      && this._activeDispatchEntries.every((entry) => entry.askQuestionAutoNudge === true);
     this.bindSdkTurnLostReplacementDispatch(dispatchId, this._activeDispatchEntries);
     this.notifyTurnAdmitted();
 
@@ -6309,7 +6422,7 @@ export class TransportSessionRuntime implements SessionRuntime {
         return;
       }
       const isTrueSlashControl = isTransportSlashControl(message);
-      const suppressTurnContext = isTrueSlashControl || isCommandDispatch;
+      const suppressTurnContext = isTrueSlashControl || isCommandDispatch || isAskAutoNudgeDispatch;
       const authority = resolveTransportDispatchAuthority(this.provider, {
         namespace: this._contextNamespace,
         remoteProcessedFreshness: this._contextRemoteProcessedFreshness,
@@ -6439,7 +6552,7 @@ export class TransportSessionRuntime implements SessionRuntime {
           participantRestricted: restricted,
         };
       };
-      const memoryRecallResult = this.incognito || isPrivateControlDispatch
+      const memoryRecallResult = this.incognito || isPrivateControlDispatch || isAskAutoNudgeDispatch
         ? { artifact: null }
         : suppressTurnContext
         ? {
@@ -7274,6 +7387,58 @@ export class TransportSessionRuntime implements SessionRuntime {
       this.send(SESSION_COMPACT_COMMAND, `auto-compact:${randomUUID()}`, undefined, undefined, { timelineCommitted: true });
     } catch (err) {
       logger.warn({ err, sessionKey: this.sessionKey }, 'transport runtime auto-compaction could not start');
+    }
+  }
+
+  private supportsInteractiveQuestionTool(): boolean {
+    return typeof (this.provider as { answerPendingQuestion?: unknown }).answerPendingQuestion === 'function'
+      || this.provider.id === AGY_SDK_PROVIDER_ID;
+  }
+
+  private maybeAutoNudgeMissedAskQuestion(
+    completedEntries: readonly PendingTransportMessage[],
+    completed: AgentMessage,
+    sawAskQuestionTool: boolean,
+  ): void {
+    if (this.sessionKey.startsWith('deck_sub_')) return;
+    if (!this.supportsInteractiveQuestionTool()) return;
+    if (sawAskQuestionTool || this.hasPendingAskQuestion()) return;
+    if (this._askQuestionNudgeUsedForTurn) return;
+    if (this._status !== 'idle' || this._pendingMessages.length > 0) return;
+    if (this._sending || this._activeTurn || !this._providerSessionId) return;
+    if (this.hasActiveTurnWork() || this._capacityRetryTimer !== null || this._recoverableRetryTimer !== null) return;
+    if (completedEntries.length === 0) return;
+    const hasExcludedControlEntry = completedEntries.some((entry) => Boolean(
+      entry.peerAudit
+      || entry.delegationReply
+      || entry.supervisionReference
+      || entry.commandMode
+      || entry.askQuestionAutoNudge
+      || isSessionCompactCommandText(entry.text)
+      || isTransportSlashControl(entry.text),
+    ));
+    if (hasExcludedControlEntry) return;
+    if (!detectMissedAskQuestionTurn(completed.content)) return;
+
+    this._askQuestionNudgeUsedForTurn = true;
+    logger.info(
+      { sessionKey: this.sessionKey, provider: this.provider.id },
+      'transport runtime auto-nudging missed ask_question tool call',
+    );
+    try {
+      this.send(
+        '[IM.codes Runtime] The previous reply asked the user to choose or promised to invoke ask_question without actually issuing the tool call. Invoke your interactive question tool (ask_question / AskUserQuestion / request_user_input) NOW with concrete options (recommended option first marked "(Recommended)"). Do not repeat the prose explanation.',
+        `ask-nudge:${randomUUID()}`,
+        undefined,
+        undefined,
+        {
+          timelineCommitted: true,
+          historyCommitted: true,
+          askQuestionAutoNudge: true,
+        },
+      );
+    } catch (err) {
+      logger.warn({ err, sessionKey: this.sessionKey }, 'transport runtime failed to send missed ask_question auto-nudge');
     }
   }
 
