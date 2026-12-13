@@ -808,7 +808,7 @@ describe('migrateDaemonWorktrees & CLI `imcodes worktrees migrate`', () => {
     // Run real child process that crashes (exit 89) after git worktree move succeeds inside verifyMovedWorktree.
     const crashScript = `
       import { migrateDaemonWorktrees } from ${JSON.stringify(resolve('src/daemon/worktrees-migration.ts'))};
-      await migrateDaemonWorktrees(
+      const res = await migrateDaemonWorktrees(
         { targetRoot: ${JSON.stringify(targetRoot)} },
         {
           verifyMovedWorktree: async () => {
@@ -816,6 +816,7 @@ describe('migrateDaemonWorktrees & CLI `imcodes worktrees migrate`', () => {
           },
         },
       );
+      console.error('unexpected migrate return:', JSON.stringify(res));
     `;
     // Run dedicated node --import tsx subprocess directly so process.exit(89) runs migrateDaemonWorktrees cleanly.
     const childExit = await new Promise<{ code: number; stderr: string }>((done) => {
@@ -833,7 +834,7 @@ describe('migrateDaemonWorktrees & CLI `imcodes worktrees migrate`', () => {
       );
       child.stdin?.end();
     });
-    expect(childExit.code).toBe(89);
+    expect(childExit.code, childExit.stderr).toBe(89);
 
     const movedRepo = join(targetRoot, sample.projectName, sample.sessionName, sample.assignmentId, 'repo');
     const journalPath = join(stateDir, 'worktrees-migration-journal.json');
@@ -1153,6 +1154,44 @@ describe('migrateDaemonWorktrees & CLI `imcodes worktrees migrate`', () => {
         },
       });
       expect(ordinaryNonDumpableRes).toEqual({ ok: false, reason: 'proc_cwd_uninspectable:769517:EACCES' });
+
+      // 2b) Exit-race regression: initial cwd EACCES -> valid lstat -> stat becomes Z (zombie) or PID vanishes (ENOENT)
+      //     during identity inspection MUST ignore the exited/reclaimed PID instead of reporting proc_cwd_uninspectable.
+      const enoentErr = () => Object.assign(new Error('ENOENT: no such file'), { code: 'ENOENT' });
+      const zombieAfterEaccesRes = await probeProcessesInsidePaths([sample.repoPath], {
+        procRoot: '/fake-zombie-race-proc',
+        currentUid: 1000,
+        procFs: {
+          readdir: (async (target: string) => {
+            if (target === '/fake-zombie-race-proc') return ['730811', '730812'];
+            return [];
+          }) as ProcFs['readdir'],
+          readlink: (async () => {
+            throw eaccesErr();
+          }) as ProcFs['readlink'],
+          readFile: (async (target: string) => {
+            if (target.startsWith('/fake-zombie-race-proc/730811/')) {
+              if (target.endsWith('/stat')) return '730811 (git) Z 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 100 0 0\n';
+              throw enoentErr();
+            }
+            if (target.startsWith('/fake-zombie-race-proc/730812/')) {
+              if (target.endsWith('/comm')) return '';
+              throw enoentErr();
+            }
+            throw enoentErr();
+          }) as ProcFs['readFile'],
+          lstat: (async (target: string) => {
+            if (/^\/fake-zombie-race-proc\/\d+$/.test(target)) {
+              return { uid: 1000, mode: 0o040555, isDirectory: () => true, isSymbolicLink: () => false };
+            }
+            if (target.endsWith('/cwd')) {
+              return { uid: 0, mode: 0o120777, isDirectory: () => false, isSymbolicLink: () => true };
+            }
+            throw enoentErr();
+          }) as unknown as ProcFs['lstat'],
+        },
+      });
+      expect(zombieAfterEaccesRes).toEqual({ ok: true, matches: [] });
 
       // 3) Real Linux child process sitting in an isolated target toggles PR_SET_DUMPABLE=0:
       //    must match before dropping dumpable and MUST fail closed (not return ok:true) after.

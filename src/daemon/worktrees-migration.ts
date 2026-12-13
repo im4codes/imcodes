@@ -249,6 +249,11 @@ function runLsofFpn(
   });
 }
 
+function isProcStatGoneOrZombieText(statText: string): boolean {
+  const parsed = linuxProcStatLiveness(statText);
+  return parsed.status === 'reclaimable' || isReapedProcessState(statText.split(')').pop()?.trim().charAt(0) ?? '');
+}
+
 async function isProcPidGoneOrZombie(
   procRoot: string,
   pidStr: string,
@@ -262,8 +267,7 @@ async function isProcPidGoneOrZombie(
   }
   try {
     const statText = await fsOps.readFile(join(procRoot, pidStr, 'stat'), 'utf8');
-    const parsed = linuxProcStatLiveness(statText);
-    return parsed.status === 'reclaimable' || isReapedProcessState(statText.split(')').pop()?.trim().charAt(0) ?? '');
+    return isProcStatGoneOrZombieText(statText);
   } catch (err) {
     const code = (err as NodeJS.ErrnoException)?.code;
     return code === 'ENOENT' || code === 'ESRCH';
@@ -370,20 +374,20 @@ async function isKernelProcPtraceDenial(
  * `ssh-agent`, systemd user agents such as `gpg-agent`/`gnome-keyring-daemon`). Ordinary
  * worker processes that drop dumpable stay fail-closed.
  */
-async function isExemptNonDumpableOsServiceProcess(
+async function classifyNonDumpableOrGoneProcess(
   procRoot: string,
   pidStr: string,
   fsOps: { lstat: typeof lstat; readFile: typeof readFile },
-): Promise<boolean> {
-  const readOptional = async (fileName: string): Promise<string> => {
+): Promise<'exempt' | 'gone' | 'not_exempt'> {
+  const readOptional = async (fileName: string): Promise<{ text: string; code?: string }> => {
     try {
-      return await fsOps.readFile(join(procRoot, pidStr, fileName), 'utf8');
-    } catch {
-      return '';
+      return { text: await fsOps.readFile(join(procRoot, pidStr, fileName), 'utf8') };
+    } catch (err) {
+      return { text: '', code: (err as NodeJS.ErrnoException)?.code };
     }
   };
 
-  const [commRaw, cmdlineRaw, cgroupRaw, statusRaw, statRaw] = await Promise.all([
+  const [commRes, cmdlineRes, cgroupRes, statusRes, statRes] = await Promise.all([
     readOptional('comm'),
     readOptional('cmdline'),
     readOptional('cgroup'),
@@ -391,10 +395,20 @@ async function isExemptNonDumpableOsServiceProcess(
     readOptional('stat'),
   ]);
 
-  const comm = commRaw.trim();
-  const argv = cmdlineRaw.split('\0').map((part) => part.trim()).filter(Boolean);
+  if (
+    statRes.code === 'ENOENT'
+    || statRes.code === 'ESRCH'
+    || (statRes.text && isProcStatGoneOrZombieText(statRes.text))
+  ) {
+    return 'gone';
+  }
+
+  const comm = commRes.text.trim();
+  const argv = cmdlineRes.text.split('\0').map((part) => part.trim()).filter(Boolean);
   const argv0 = argv[0] ?? '';
-  const cgroup = cgroupRaw.trim();
+  const cgroup = cgroupRes.text.trim();
+  const statusRaw = statusRes.text;
+  const statRaw = statRes.text;
 
   // 1. systemd --user & (sd-pam) inside user@<uid>.service/init.scope
   const inUserManagerInitScope = /\/user@\d+\.service\/init\.scope$/m.test(cgroup);
@@ -404,10 +418,10 @@ async function isExemptNonDumpableOsServiceProcess(
     && argv.includes('--user')
     && (inUserManagerInitScope || parseProcStatusHasNonZeroCaps(statusRaw))
   ) {
-    return true;
+    return 'exempt';
   }
   if (comm === '(sd-pam)' && argv0 === '(sd-pam)' && inUserManagerInitScope) {
-    return true;
+    return 'exempt';
   }
 
   // 2. Root-parented OpenSSH user/session workers (sshd, sshd-session, sshd-auth)
@@ -419,9 +433,9 @@ async function isExemptNonDumpableOsServiceProcess(
     if (ppid) {
       try {
         const ppidStat = await fsOps.lstat(join(procRoot, String(ppid)));
-        if (ppidStat.uid === 0) return true;
+        if (ppidStat.uid === 0) return 'exempt';
       } catch {
-        // Parent gone or unreadable: fail closed.
+        // Parent gone or unreadable: fail closed if child is still live.
       }
     }
   }
@@ -429,10 +443,10 @@ async function isExemptNonDumpableOsServiceProcess(
   // 3. System / desktop agents (setgid or dedicated systemd service unit)
   if (comm === 'ssh-agent' && /(?:^|\/)ssh-agent$/.test(argv0)) {
     if (parseProcStatusHasSetgid(statusRaw) || /\/(?:ssh-agent|gcr-ssh-agent)\.service$/m.test(cgroup)) {
-      return true;
+      return 'exempt';
     }
     if (/(?:^|\/)imcodes-desktop-session\.service$/m.test(cgroup) && parseProcStatPpid(statRaw) === 1) {
-      return true;
+      return 'exempt';
     }
   }
   if (
@@ -440,24 +454,24 @@ async function isExemptNonDumpableOsServiceProcess(
     && new RegExp(`(?:^|/)${comm}$`).test(argv0)
     && /\/user@\d+\.service\/(?:app\.slice\/)?(?:gpg-agent|keyboxd|dirmngr)\.service$/m.test(cgroup)
   ) {
-    return true;
+    return 'exempt';
   }
   if (
     (comm === 'gnome-keyring-d' || comm === 'gnome-keyring-daemon')
     && /(?:^|\/)gnome-keyring-daemon$/.test(argv0)
     && (parseProcStatusHasNonZeroCaps(statusRaw) || /\/gnome-keyring[^/]*\.service$/m.test(cgroup))
   ) {
-    return true;
+    return 'exempt';
   }
   if (
     comm === 'gcr-ssh-agent'
     && /(?:^|\/)gcr-ssh-agent$/.test(argv0)
     && /\/gcr-ssh-agent\.service$/m.test(cgroup)
   ) {
-    return true;
+    return 'exempt';
   }
 
-  return false;
+  return 'not_exempt';
 }
 
 async function handleProcEntryAccessError(
@@ -489,9 +503,13 @@ async function handleProcEntryAccessError(
   if (code === 'EACCES' || code === 'EPERM') {
     const kind = await isKernelProcPtraceDenial(procRoot, pidStr, entryName, pidStat, currentUid, fsOps);
     if (kind === 'gone') return 'skip_pid';
-    if (kind === 'ptrace_denied' && await isExemptNonDumpableOsServiceProcess(procRoot, pidStr, fsOps)) {
-      return 'skip_entry';
+    if (kind === 'ptrace_denied') {
+      const verdict = await classifyNonDumpableOrGoneProcess(procRoot, pidStr, fsOps);
+      if (verdict === 'gone') return 'skip_pid';
+      if (verdict === 'exempt') return 'skip_entry';
     }
+    // Re-check liveness before emitting EACCES/EPERM failure in case the PID exited/became zombie mid-probe.
+    if (await isProcPidGoneOrZombie(procRoot, pidStr, fsOps)) return 'skip_pid';
   }
   return { reason: `${suffix}_uninspectable:${pid}:${code ?? 'unknown'}` };
 }
