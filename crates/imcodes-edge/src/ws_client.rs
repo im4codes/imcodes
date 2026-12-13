@@ -7,6 +7,7 @@ use crate::enrollment::{
 use crate::exec::MachineExecWorker;
 use crate::extension::RemoteDesktopBridge;
 use crate::file_transfer::{handle_file_message, FileTransferState};
+use crate::local_panel::ServerConnectionWarning;
 use crate::port_forward::manager::{ManagerOptions, PortForwardManager};
 use crate::service::{write_health_lease, write_liveness_lease};
 use crate::terminal::{
@@ -26,12 +27,172 @@ use url::Url;
 pub const HEARTBEAT_INTERVAL_MS: u64 = 5_000;
 pub const SILENCE_TIMEOUT_MS: u64 = 30_000;
 pub const WS_SEND_TIMEOUT_MS: u64 = SILENCE_TIMEOUT_MS;
+pub const WS_CONNECT_TIMEOUT_MS: u64 = 20_000;
 pub const INITIAL_BACKOFF_MS: u64 = 500;
 pub const MAX_BACKOFF_MS: u64 = 30_000;
 pub const HTTP_429_MIN_BACKOFF_MS: u64 = 12_000;
 pub const HTTP_429_MAX_BACKOFF_MS: u64 = 60_000;
 const SUPERSEDED_EXE_CHECK_INTERVAL: Duration = Duration::from_secs(30);
 pub const MAX_AUTH_CAPABILITIES: usize = 32;
+
+pub const SERVER_CONN_REASON_TCP_TIMEOUT: &str = "tcp_timeout";
+pub const SERVER_CONN_REASON_REFUSED: &str = "refused";
+pub const SERVER_CONN_REASON_DNS: &str = "dns";
+pub const SERVER_CONN_REASON_TLS: &str = "tls";
+pub const SERVER_CONN_REASON_RESET: &str = "reset";
+pub const SERVER_CONN_REASON_REJECTED: &str = "rejected";
+pub const SERVER_CONN_REASON_OTHER: &str = "other";
+
+/// Extract sanitized `host[:port]` target from a configured server URL, never
+/// exposing credentials, paths, query strings, or tokens.
+pub fn sanitize_server_connection_target(raw_url: &str) -> String {
+    let trimmed = raw_url.trim();
+    if trimmed.is_empty() {
+        return "unknown".to_string();
+    }
+    let Ok(parsed) = Url::parse(trimmed) else {
+        return "unknown".to_string();
+    };
+    if !matches!(parsed.scheme(), "http" | "https" | "ws" | "wss") {
+        return "unknown".to_string();
+    }
+    let Some(host) = parsed.host_str() else {
+        return "unknown".to_string();
+    };
+    if host.is_empty()
+        || host.len() > 253
+        || !host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':' | b'[' | b']'))
+    {
+        return "unknown".to_string();
+    }
+    match parsed.port() {
+        Some(port) => format!("{host}:{port}"),
+        None => host.to_string(),
+    }
+}
+
+fn io_error_is_tls(io_err: &std::io::Error) -> bool {
+    let mut cur: Option<&dyn std::error::Error> =
+        io_err.get_ref().map(|e| e as &dyn std::error::Error);
+    while let Some(err) = cur {
+        if err.is::<rustls::Error>() || err.is::<tokio_tungstenite::tungstenite::error::TlsError>() {
+            return true;
+        }
+        cur = err.source();
+    }
+    if matches!(
+        io_err.kind(),
+        std::io::ErrorKind::TimedOut
+            | std::io::ErrorKind::ConnectionRefused
+            | std::io::ErrorKind::ConnectionReset
+            | std::io::ErrorKind::ConnectionAborted
+            | std::io::ErrorKind::BrokenPipe
+            | std::io::ErrorKind::UnexpectedEof
+    ) {
+        return false;
+    }
+    let msg = io_err.to_string().to_ascii_lowercase();
+    msg.contains("invalid peer certificate")
+        || msg.contains("unknown issuer")
+        || msg.contains("self-signed")
+        || msg.contains("self signed")
+        || msg.contains("certificate")
+        || msg.contains("rustls")
+        || msg.contains("tls error")
+        || msg.contains("native-tls")
+}
+
+fn io_error_is_dns(io_err: &std::io::Error) -> bool {
+    let msg = io_err.to_string().to_ascii_lowercase();
+    msg.contains("failed to lookup address information")
+        || msg.contains("nodename nor servname")
+        || msg.contains("name or service not known")
+        || msg.contains("temporary failure in name resolution")
+        || msg.contains("no address associated with hostname")
+        || msg.contains("no such host is known")
+        || msg.contains("non-recoverable failure in name resolution")
+        || msg.contains("dns lookup")
+}
+
+pub fn classify_io_connect_error(io_err: &std::io::Error) -> &'static str {
+    if io_error_is_tls(io_err) {
+        return SERVER_CONN_REASON_TLS;
+    }
+    match io_err.kind() {
+        std::io::ErrorKind::TimedOut => SERVER_CONN_REASON_TCP_TIMEOUT,
+        std::io::ErrorKind::ConnectionRefused => SERVER_CONN_REASON_REFUSED,
+        std::io::ErrorKind::ConnectionReset
+        | std::io::ErrorKind::ConnectionAborted
+        | std::io::ErrorKind::BrokenPipe
+        | std::io::ErrorKind::UnexpectedEof => SERVER_CONN_REASON_RESET,
+        _ if io_error_is_dns(io_err) => SERVER_CONN_REASON_DNS,
+        _ => SERVER_CONN_REASON_OTHER,
+    }
+}
+
+pub fn classify_ws_connect_error(err: &tokio_tungstenite::tungstenite::Error) -> &'static str {
+    use tokio_tungstenite::tungstenite::{error::ProtocolError, Error};
+    match err {
+        Error::Tls(_) => SERVER_CONN_REASON_TLS,
+        Error::Http(resp) => {
+            let code = resp.status().as_u16();
+            if code == 401 || code == 403 {
+                SERVER_CONN_REASON_REJECTED
+            } else {
+                SERVER_CONN_REASON_OTHER
+            }
+        }
+        Error::Io(io_err) => classify_io_connect_error(io_err),
+        Error::Protocol(
+            ProtocolError::ResetWithoutClosingHandshake | ProtocolError::HandshakeIncomplete,
+        )
+        | Error::ConnectionClosed
+        | Error::AlreadyClosed => SERVER_CONN_REASON_RESET,
+        _ => SERVER_CONN_REASON_OTHER,
+    }
+}
+
+pub fn classify_ws_connect_timeout() -> &'static str {
+    SERVER_CONN_REASON_TCP_TIMEOUT
+}
+
+fn publish_server_connection_warning(
+    tx: Option<&watch::Sender<Option<ServerConnectionWarning>>>,
+    target: &str,
+    reason: &str,
+) {
+    if let Some(tx) = tx {
+        let next = Some(ServerConnectionWarning {
+            target: target.to_string(),
+            reason: reason.to_string(),
+        });
+        tx.send_if_modified(|cur| {
+            if *cur == next {
+                false
+            } else {
+                *cur = next;
+                true
+            }
+        });
+    }
+}
+
+fn clear_server_connection_warning(
+    tx: Option<&watch::Sender<Option<ServerConnectionWarning>>>,
+) {
+    if let Some(tx) = tx {
+        tx.send_if_modified(|cur| {
+            if cur.is_none() {
+                false
+            } else {
+                *cur = None;
+                true
+            }
+        });
+    }
+}
 
 pub fn parse_retry_after_ms(raw: Option<&str>) -> Option<u64> {
     let trimmed = raw?.trim();
@@ -650,12 +811,14 @@ pub async fn run_ws_loop_with_state(
         shutdown_tx,
         cred_watch_tx,
         ws_state_tx,
+        None,
         HEARTBEAT_INTERVAL_MS,
         None,
     )
     .await
 }
 
+#[allow(dead_code, clippy::too_many_arguments)]
 pub async fn run_ws_loop_with_state_and_lock(
     cfg: EdgeConfig,
     cred_shared: Arc<Mutex<ControlledNodeCredential>>,
@@ -674,6 +837,34 @@ pub async fn run_ws_loop_with_state_and_lock(
         shutdown_tx,
         cred_watch_tx,
         ws_state_tx,
+        None,
+        HEARTBEAT_INTERVAL_MS,
+        instance_lock,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn run_ws_loop_with_state_lock_and_warning(
+    cfg: EdgeConfig,
+    cred_shared: Arc<Mutex<ControlledNodeCredential>>,
+    bridge: Arc<dyn RemoteDesktopBridge>,
+    shutdown_rx: watch::Receiver<bool>,
+    shutdown_tx: watch::Sender<bool>,
+    cred_watch_tx: Option<watch::Sender<ControlledNodeCredential>>,
+    ws_state_tx: Option<watch::Sender<String>>,
+    server_conn_tx: Option<watch::Sender<Option<ServerConnectionWarning>>>,
+    instance_lock: Option<crate::instance_lock::InstanceLockHandle>,
+) -> ConnectionExitReason {
+    run_ws_loop_with_heartbeat(
+        cfg,
+        cred_shared,
+        bridge,
+        shutdown_rx,
+        shutdown_tx,
+        cred_watch_tx,
+        ws_state_tx,
+        server_conn_tx,
         HEARTBEAT_INTERVAL_MS,
         instance_lock,
     )
@@ -744,6 +935,7 @@ enum ConnectedLoopOutcome {
     Disconnected {
         permanent_close: Option<ConnectionExitReason>,
         authority_revoked: bool,
+        failure_reason: Option<&'static str>,
     },
 }
 
@@ -764,6 +956,7 @@ async fn run_connected_ws_loop<S, R, SE, RE>(
     shutdown_tx: &watch::Sender<bool>,
     cred_watch_tx: Option<&watch::Sender<ControlledNodeCredential>>,
     ws_state_tx: Option<&watch::Sender<String>>,
+    server_conn_tx: Option<&watch::Sender<Option<ServerConnectionWarning>>>,
     auth_tx: &watch::Sender<bool>,
     auth_rx: &watch::Receiver<bool>,
     out_tx: &mpsc::UnboundedSender<Value>,
@@ -780,6 +973,7 @@ where
     S: Sink<Message, Error = SE> + Unpin + Send + 'static,
     R: Stream<Item = Result<Message, RE>> + Unpin + Send,
     SE: Send + 'static,
+    RE: 'static,
 {
     let mut hb_interval = tokio::time::interval_at(
         Instant::now() + Duration::from_millis(heartbeat_interval_ms),
@@ -791,6 +985,7 @@ where
     let mut session_auth = SessionAuthState::default();
     let mut permanent_close: Option<ConnectionExitReason> = None;
     let mut authority_revoked = false;
+    let mut failure_reason: Option<&'static str> = None;
     let mut cap_watch = bridge.capability_watch();
     let mut fence_watch = bridge.upgrade_fence_watch();
 
@@ -906,7 +1101,12 @@ where
                 }
             }
             writer_res = &mut writer_done_rx => {
-                let _ = writer_res;
+                if !session_auth.authenticated {
+                    failure_reason = Some(match writer_res {
+                        Ok(WriterStopReason::WriteTimeout) => SERVER_CONN_REASON_TCP_TIMEOUT,
+                        _ => SERVER_CONN_REASON_RESET,
+                    });
+                }
                 let _ = auth_tx.send(false);
                 break;
             }
@@ -961,6 +1161,9 @@ where
                 }
                 if last_inbound.elapsed() > Duration::from_millis(SILENCE_TIMEOUT_MS) {
                     eprintln!("imcodes-edge: ws silence timeout, reconnecting");
+                    if !session_auth.authenticated {
+                        failure_reason = Some(SERVER_CONN_REASON_OTHER);
+                    }
                     let _ = auth_tx.send(false);
                     break;
                 }
@@ -1005,9 +1208,11 @@ where
                             if let Some(tx) = ws_state_tx {
                                 let _ = tx.send("connected".to_string());
                             }
+                            clear_server_connection_warning(server_conn_tx);
                         }
                         if decision == InboundDecision::Reconnect {
                             authority_revoked = true;
+                            failure_reason = Some(SERVER_CONN_REASON_REJECTED);
                             let _ = auth_tx.send(false);
                             break;
                         }
@@ -1018,8 +1223,10 @@ where
                     }
                     Some(Ok(Message::Close(frame))) => {
                         let _ = auth_tx.send(false);
+                        let mut close_code: Option<u16> = None;
                         if let Some(cf) = frame {
                             let code = u16::from(cf.code);
+                            close_code = Some(code);
                             if code == 4002 {
                                 permanent_close = Some(ConnectionExitReason::PermanentClose {
                                     code,
@@ -1032,9 +1239,28 @@ where
                                 });
                             }
                         }
+                        if matches!(close_code, Some(4001 | 4002 | 4003)) {
+                            failure_reason = Some(SERVER_CONN_REASON_REJECTED);
+                        } else if !session_auth.authenticated {
+                            failure_reason = Some(SERVER_CONN_REASON_RESET);
+                        }
                         break;
                     }
-                    Some(Err(_)) | None => {
+                    Some(Err(err)) => {
+                        if !session_auth.authenticated {
+                            let classified = (&err as &dyn std::any::Any)
+                                .downcast_ref::<tokio_tungstenite::tungstenite::Error>()
+                                .map(classify_ws_connect_error)
+                                .unwrap_or(SERVER_CONN_REASON_RESET);
+                            failure_reason = Some(classified);
+                        }
+                        let _ = auth_tx.send(false);
+                        break;
+                    }
+                    None => {
+                        if !session_auth.authenticated {
+                            failure_reason = Some(SERVER_CONN_REASON_RESET);
+                        }
                         let _ = auth_tx.send(false);
                         break;
                     }
@@ -1059,10 +1285,12 @@ where
         ConnectedLoopOutcome::Disconnected {
             permanent_close,
             authority_revoked,
+            failure_reason,
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_ws_loop_with_heartbeat(
     cfg: EdgeConfig,
     cred_shared: Arc<Mutex<ControlledNodeCredential>>,
@@ -1071,6 +1299,7 @@ async fn run_ws_loop_with_heartbeat(
     shutdown_tx: watch::Sender<bool>,
     cred_watch_tx: Option<watch::Sender<ControlledNodeCredential>>,
     ws_state_tx: Option<watch::Sender<String>>,
+    server_conn_tx: Option<watch::Sender<Option<ServerConnectionWarning>>>,
     heartbeat_interval_ms: u64,
     instance_lock: Option<crate::instance_lock::InstanceLockHandle>,
 ) -> ConnectionExitReason {
@@ -1111,10 +1340,18 @@ async fn run_ws_loop_with_heartbeat(
         }
 
         let cred_snapshot = cred_shared.lock().await.clone();
+        let conn_target = sanitize_server_connection_target(&cred_snapshot.server_url);
         let ws_url = match build_ws_url(&cred_snapshot.server_url, &cred_snapshot.server_id) {
             Ok(u) => u,
             Err(err) => {
                 eprintln!("imcodes-edge: invalid ws url: {err}");
+                if !*shutdown_rx.borrow() {
+                    publish_server_connection_warning(
+                        server_conn_tx.as_ref(),
+                        &conn_target,
+                        SERVER_CONN_REASON_OTHER,
+                    );
+                }
                 if sleep_or_shutdown(&mut shutdown_rx, Duration::from_millis(backoff_ms)).await {
                     return finish_shutdown(&bridge, &exec_worker, &computer_use, &terminal_manager, &upgrader)
                         .await;
@@ -1127,14 +1364,17 @@ async fn run_ws_loop_with_heartbeat(
         let _ = write_liveness_lease(&cfg);
 
         let connect_res = tokio::select! {
-            res = tokio_tungstenite::connect_async(&ws_url) => res,
+            res = tokio::time::timeout(
+                Duration::from_millis(WS_CONNECT_TIMEOUT_MS),
+                tokio_tungstenite::connect_async(&ws_url),
+            ) => res,
             _ = wait_for_shutdown(&mut shutdown_rx) => {
                 return finish_shutdown(&bridge, &exec_worker, &computer_use, &terminal_manager, &upgrader).await;
             }
         };
 
         match connect_res {
-            Ok((ws_stream, _)) => {
+            Ok(Ok((ws_stream, _))) => {
                 let (mut ws_sink, ws_read) = ws_stream.split();
                 let (out_tx, out_rx) = mpsc::unbounded_channel::<Value>();
                 let (pty_out_tx, pty_out_rx) = mpsc::unbounded_channel::<MeteredTerminalFrame>();
@@ -1177,8 +1417,15 @@ async fn run_ws_loop_with_heartbeat(
                         return finish_shutdown(&bridge, &exec_worker, &computer_use, &terminal_manager, &upgrader)
                             .await;
                     }
-                    Some(Err(_)) => {
+                    Some(Err(err)) => {
                         let _ = auth_tx.send(false);
+                        if !*shutdown_rx.borrow() {
+                            publish_server_connection_warning(
+                                server_conn_tx.as_ref(),
+                                &conn_target,
+                                classify_ws_connect_error(&err),
+                            );
+                        }
                         bridge.on_disconnected();
                         exec_worker.cancel_all().await;
                         terminal_manager.detach_transport("ws_disconnected").await;
@@ -1216,8 +1463,15 @@ async fn run_ws_loop_with_heartbeat(
                         return finish_shutdown(&bridge, &exec_worker, &computer_use, &terminal_manager, &upgrader)
                             .await;
                     }
-                    Some(Err(_)) => {
+                    Some(Err(err)) => {
                         let _ = auth_tx.send(false);
+                        if !*shutdown_rx.borrow() {
+                            publish_server_connection_warning(
+                                server_conn_tx.as_ref(),
+                                &conn_target,
+                                classify_ws_connect_error(&err),
+                            );
+                        }
                         bridge.on_disconnected();
                         exec_worker.cancel_all().await;
                         terminal_manager.detach_transport("ws_disconnected").await;
@@ -1233,7 +1487,7 @@ async fn run_ws_loop_with_heartbeat(
                     Some(Ok(())) => {}
                 }
 
-                let (permanent_close, authority_revoked) = match run_connected_ws_loop(
+                let (permanent_close, authority_revoked, failure_reason) = match run_connected_ws_loop(
                     ws_sink,
                     ws_read,
                     &cfg,
@@ -1249,6 +1503,7 @@ async fn run_ws_loop_with_heartbeat(
                     &shutdown_tx,
                     cred_watch_tx.as_ref(),
                     ws_state_tx.as_ref(),
+                    server_conn_tx.as_ref(),
                     &auth_tx,
                     &auth_rx,
                     &out_tx,
@@ -1271,12 +1526,22 @@ async fn run_ws_loop_with_heartbeat(
                     ConnectedLoopOutcome::Disconnected {
                         permanent_close,
                         authority_revoked,
-                    } => (permanent_close, authority_revoked),
+                        failure_reason,
+                    } => (permanent_close, authority_revoked, failure_reason),
                 };
 
                 let _ = auth_tx.send(false);
                 if let Some(ref tx) = ws_state_tx {
                     let _ = tx.send("disconnected".to_string());
+                }
+                if !*shutdown_rx.borrow() {
+                    if let Some(reason) = failure_reason {
+                        publish_server_connection_warning(
+                            server_conn_tx.as_ref(),
+                            &conn_target,
+                            reason,
+                        );
+                    }
                 }
                 if permanent_close.is_some() {
                     bridge.on_auth_revoked();
@@ -1302,13 +1567,53 @@ async fn run_ws_loop_with_heartbeat(
                     return exit;
                 }
             }
-            Err(err) => {
+            Err(_) => {
+                if should_exit_superseded_exe(&upgrader) {
+                    eprintln!(
+                        "imcodes-edge: current executable is superseded (.upgrade-old / deleted) on ws connect timeout; exiting WS loop"
+                    );
+                    return finish_shutdown(&bridge, &exec_worker, &computer_use, &terminal_manager, &upgrader)
+                        .await;
+                }
+                if !*shutdown_rx.borrow() {
+                    publish_server_connection_warning(
+                        server_conn_tx.as_ref(),
+                        &conn_target,
+                        classify_ws_connect_timeout(),
+                    );
+                }
+                let nanos = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .subsec_nanos();
+                let jitter_pct = 75 + (nanos % 51) as u64;
+                let (sleep_ms, next_backoff) =
+                    compute_ws_connect_failure_backoff(backoff_ms, false, None, jitter_pct);
+                eprintln!(
+                    "imcodes-edge: ws connect timed out after {}ms",
+                    WS_CONNECT_TIMEOUT_MS
+                );
+                if sleep_or_shutdown(&mut shutdown_rx, Duration::from_millis(sleep_ms)).await {
+                    return finish_shutdown(&bridge, &exec_worker, &computer_use, &terminal_manager, &upgrader)
+                        .await;
+                }
+                backoff_ms = next_backoff;
+                continue;
+            }
+            Ok(Err(err)) => {
                 if should_exit_superseded_exe(&upgrader) {
                     eprintln!(
                         "imcodes-edge: current executable is superseded (.upgrade-old / deleted) on ws connect failure; exiting WS loop"
                     );
                     return finish_shutdown(&bridge, &exec_worker, &computer_use, &terminal_manager, &upgrader)
                         .await;
+                }
+                if !*shutdown_rx.borrow() {
+                    publish_server_connection_warning(
+                        server_conn_tx.as_ref(),
+                        &conn_target,
+                        classify_ws_connect_error(&err),
+                    );
                 }
                 let (is_429, retry_after_ms) = extract_ws_rate_limit(&err);
                 let nanos = std::time::SystemTime::now()
@@ -2864,6 +3169,7 @@ mod tests {
             shutdown_tx.clone(),
             None,
             None,
+            None,
             80,
             None,
         ));
@@ -3031,6 +3337,7 @@ mod tests {
             bridge,
             shutdown_rx,
             shutdown_tx.clone(),
+            None,
             None,
             None,
             80,
@@ -3241,6 +3548,7 @@ mod tests {
             bridge,
             shutdown_rx,
             shutdown_tx.clone(),
+            None,
             None,
             None,
             80,
@@ -3916,6 +4224,7 @@ Connection: close\r\n\r\n"
                 &upgrader,
                 &mut shutdown_rx,
                 &shutdown_tx_for_task,
+                None,
                 None,
                 None,
                 &auth_tx,
@@ -5444,6 +5753,327 @@ Connection: close\r\n\r\n"
         .await;
         assert_eq!(revoke_dec, InboundDecision::Reconnect);
         assert!(!*auth_rx.borrow());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sanitize_server_connection_target_strips_secrets_paths_and_queries() {
+        assert_eq!(
+            sanitize_server_connection_target("https://im.example.com"),
+            "im.example.com"
+        );
+        assert_eq!(
+            sanitize_server_connection_target("https://im.example.com:8443/api/server/s1/ws?token=sec123#frag"),
+            "im.example.com:8443"
+        );
+        assert_eq!(
+            sanitize_server_connection_target("http://user:supersecret@127.0.0.1:3000/secret?k=v"),
+            "127.0.0.1:3000"
+        );
+        assert_eq!(
+            sanitize_server_connection_target("wss://edge.example.com:443/ws?apiKey=abc"),
+            "edge.example.com"
+        );
+        assert_eq!(
+            sanitize_server_connection_target("not-a-valid-url"),
+            "unknown"
+        );
+        assert_eq!(
+            sanitize_server_connection_target("ftp://im.example.com/file"),
+            "unknown"
+        );
+        assert_eq!(sanitize_server_connection_target("   "), "unknown");
+    }
+
+    #[tokio::test]
+    async fn classify_ws_connect_errors_maps_all_failure_reasons() {
+        use tokio_tungstenite::tungstenite::{
+            error::{ProtocolError, TlsError},
+            http::Response,
+            Error,
+        };
+
+        let elapsed = tokio::time::timeout(
+            Duration::from_millis(2),
+            std::future::pending::<()>(),
+        )
+        .await;
+        assert!(elapsed.is_err());
+        assert_eq!(classify_ws_connect_timeout(), SERVER_CONN_REASON_TCP_TIMEOUT);
+
+        assert_eq!(
+            classify_ws_connect_error(&Error::Io(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "timed out",
+            ))),
+            SERVER_CONN_REASON_TCP_TIMEOUT
+        );
+        assert_eq!(
+            classify_ws_connect_error(&Error::Io(std::io::Error::new(
+                std::io::ErrorKind::ConnectionRefused,
+                "connection refused",
+            ))),
+            SERVER_CONN_REASON_REFUSED
+        );
+        assert_eq!(
+            classify_ws_connect_error(&Error::Io(std::io::Error::other(
+                "failed to lookup address information: nodename nor servname provided, or not known",
+            ))),
+            SERVER_CONN_REASON_DNS
+        );
+        assert_eq!(
+            classify_ws_connect_error(&Error::Io(std::io::Error::other(
+                "failed to lookup address information: Temporary failure in name resolution",
+            ))),
+            SERVER_CONN_REASON_DNS
+        );
+        assert_eq!(
+            classify_ws_connect_error(&Error::Tls(TlsError::InvalidDnsName)),
+            SERVER_CONN_REASON_TLS
+        );
+        assert_eq!(
+            classify_ws_connect_error(&Error::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                rustls::Error::InvalidCertificate(rustls::CertificateError::UnknownIssuer),
+            ))),
+            SERVER_CONN_REASON_TLS
+        );
+        for kind in [
+            std::io::ErrorKind::ConnectionReset,
+            std::io::ErrorKind::BrokenPipe,
+            std::io::ErrorKind::UnexpectedEof,
+        ] {
+            assert_eq!(
+                classify_ws_connect_error(&Error::Io(std::io::Error::new(kind, "reset"))),
+                SERVER_CONN_REASON_RESET
+            );
+        }
+        assert_eq!(
+            classify_ws_connect_error(&Error::Protocol(ProtocolError::ResetWithoutClosingHandshake)),
+            SERVER_CONN_REASON_RESET
+        );
+        assert_eq!(
+            classify_ws_connect_error(&Error::Protocol(ProtocolError::HandshakeIncomplete)),
+            SERVER_CONN_REASON_RESET
+        );
+        for status in [401u16, 403u16] {
+            let resp = Response::builder().status(status).body(None).unwrap();
+            assert_eq!(
+                classify_ws_connect_error(&Error::Http(resp)),
+                SERVER_CONN_REASON_REJECTED
+            );
+        }
+        let resp_502 = Response::builder().status(502).body(None).unwrap();
+        assert_eq!(
+            classify_ws_connect_error(&Error::Http(resp_502)),
+            SERVER_CONN_REASON_OTHER
+        );
+        assert_eq!(
+            classify_ws_connect_error(&Error::Io(std::io::Error::other("unexpected misc error"))),
+            SERVER_CONN_REASON_OTHER
+        );
+    }
+
+    #[tokio::test]
+    async fn run_ws_loop_publishes_refused_and_ignores_shutdown_warning() {
+        let dir = std::env::temp_dir().join(format!(
+            "imcodes-ws-refused-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let closed_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = closed_listener.local_addr().unwrap().port();
+        drop(closed_listener);
+
+        let cfg = EdgeConfig {
+            credential_path: crate::config::default_credential_path(&dir),
+            state_dir: dir.clone(),
+            binary_path: None,
+            log_level: "info".into(),
+            headless: true,
+        };
+        let cred = ControlledNodeCredential {
+            version: 2,
+            server_id: "srv_refused_1".into(),
+            server_url: format!("http://127.0.0.1:{port}/ignored?token=topsecret"),
+            node_id: Some("1234567890".into()),
+            token: "tok".into(),
+            install_id: "inst".into(),
+            abi_profile: "edge".into(),
+            node_role: "controlled".into(),
+            ref_name: None,
+            display_name: None,
+            enrolled_at: None,
+            bound_user: None,
+            claim_state: None,
+        };
+        let cred_shared = Arc::new(Mutex::new(cred));
+        let bridge: Arc<dyn RemoteDesktopBridge> = Arc::new(NoopRemoteDesktopBridge);
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (server_conn_tx, mut server_conn_rx) = watch::channel(None);
+
+        let loop_handle = tokio::spawn(run_ws_loop_with_state_lock_and_warning(
+            cfg,
+            cred_shared,
+            bridge,
+            shutdown_rx,
+            shutdown_tx.clone(),
+            None,
+            None,
+            Some(server_conn_tx),
+            None,
+        ));
+
+        tokio::time::timeout(Duration::from_secs(3), server_conn_rx.changed())
+            .await
+            .expect("refused warning notification")
+            .unwrap();
+        let warn = server_conn_rx.borrow().clone().expect("warning present");
+        assert_eq!(warn.target, format!("127.0.0.1:{port}"));
+        assert_eq!(warn.reason, SERVER_CONN_REASON_REFUSED);
+
+        let _ = shutdown_tx.send(true);
+        let exit = tokio::time::timeout(Duration::from_secs(3), loop_handle)
+            .await
+            .expect("shutdown join timeout")
+            .unwrap();
+        assert_eq!(exit, ConnectionExitReason::Shutdown);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn run_ws_loop_transitions_rejected_reset_to_none_on_auth_ack_and_clean_shutdown() {
+        use tokio::io::AsyncWriteExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "imcodes-ws-conn-status-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let cfg = EdgeConfig {
+            credential_path: crate::config::default_credential_path(&dir),
+            state_dir: dir.clone(),
+            binary_path: None,
+            log_level: "info".into(),
+            headless: true,
+        };
+        let cred = ControlledNodeCredential {
+            version: 2,
+            server_id: "srv_conn_status_1".into(),
+            server_url: format!("http://{addr}/path?tok=1"),
+            node_id: Some("5287571492".into()),
+            token: "tok".into(),
+            install_id: "inst".into(),
+            abi_profile: "edge".into(),
+            node_role: "controlled".into(),
+            ref_name: None,
+            display_name: None,
+            enrolled_at: None,
+            bound_user: None,
+            claim_state: None,
+        };
+        let cred_shared = Arc::new(Mutex::new(cred));
+        let bridge: Arc<dyn RemoteDesktopBridge> = Arc::new(NoopRemoteDesktopBridge);
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (ws_state_tx, mut ws_state_rx) = watch::channel("connecting".to_string());
+        let (server_conn_tx, mut server_conn_rx) = watch::channel(None);
+
+        let loop_handle = tokio::spawn(run_ws_loop_with_state_lock_and_warning(
+            cfg,
+            cred_shared,
+            bridge,
+            shutdown_rx,
+            shutdown_tx.clone(),
+            None,
+            Some(ws_state_tx),
+            Some(server_conn_tx),
+            None,
+        ));
+
+        // 1. First connection: HTTP 401 -> rejected
+        let (mut tcp1, _) = tokio::time::timeout(Duration::from_secs(3), listener.accept())
+            .await
+            .expect("accept 1")
+            .unwrap();
+        tcp1.write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n")
+            .await
+            .unwrap();
+        drop(tcp1);
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while server_conn_rx.borrow().as_ref().map(|w| w.reason.as_str()) != Some(SERVER_CONN_REASON_REJECTED) {
+                server_conn_rx.changed().await.unwrap();
+            }
+        })
+        .await
+        .expect("observed rejected warning");
+        assert_eq!(
+            server_conn_rx.borrow().as_ref().unwrap().target,
+            addr.to_string()
+        );
+
+        // 2. Second connection: drop TCP before handshake -> reset
+        let (tcp2, _) = tokio::time::timeout(Duration::from_secs(3), listener.accept())
+            .await
+            .expect("accept 2")
+            .unwrap();
+        drop(tcp2);
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while server_conn_rx.borrow().as_ref().map(|w| w.reason.as_str()) != Some(SERVER_CONN_REASON_RESET) {
+                server_conn_rx.changed().await.unwrap();
+            }
+        })
+        .await
+        .expect("observed reset warning");
+
+        // 3. Third connection: valid WS + heartbeat_ack clears warning to None
+        let (tcp3, _) = tokio::time::timeout(Duration::from_secs(4), listener.accept())
+            .await
+            .expect("accept 3")
+            .unwrap();
+        let mut ws = tokio_tungstenite::accept_async(tcp3).await.unwrap();
+        let _auth = ws.next().await.unwrap().unwrap();
+        let _hb = ws.next().await.unwrap().unwrap();
+        ws.send(Message::Text(
+            json!({
+                "type": "heartbeat_ack",
+                "abiProfile": ABI_PROFILE_EDGE,
+                "serverId": "srv_conn_status_1",
+                "nodeId": "5287571492",
+                "daemonVersion": DAEMON_VERSION,
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while server_conn_rx.borrow().is_some() || *ws_state_rx.borrow() != "connected" {
+                tokio::select! {
+                    _ = server_conn_rx.changed() => {}
+                    _ = ws_state_rx.changed() => {}
+                }
+            }
+        })
+        .await
+        .expect("warning cleared after authenticated ack");
+        assert_eq!(server_conn_rx.borrow().clone(), None);
+
+        // 4. Normal shutdown clears/keeps None without flashing a failure warning
+        let _ = shutdown_tx.send(true);
+        let exit = tokio::time::timeout(Duration::from_secs(3), loop_handle)
+            .await
+            .expect("shutdown join timeout")
+            .unwrap();
+        assert_eq!(exit, ConnectionExitReason::Shutdown);
+        assert_eq!(server_conn_rx.borrow().clone(), None);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

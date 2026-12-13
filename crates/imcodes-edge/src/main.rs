@@ -44,7 +44,7 @@ use crate::port_forward::crypto::{
     PORT_FORWARD_TRUSTED_PEERS_BASENAME,
 };
 use crate::service::install_service_definition;
-use crate::ws_client::{run_ws_loop_with_state_and_lock, ConnectionExitReason};
+use crate::ws_client::{run_ws_loop_with_state_lock_and_warning, ConnectionExitReason};
 use std::future::Future;
 use std::io::{IsTerminal, Read};
 use std::path::{Path, PathBuf};
@@ -2221,6 +2221,7 @@ async fn async_main(args: Vec<String>) {
     let cred_shared = Arc::new(tokio::sync::Mutex::new(cred.clone()));
     let (cred_watch_tx, mut cred_watch_rx) = watch::channel(cred.clone());
     let (ws_state_tx, ws_state_rx) = watch::channel("connecting".to_string());
+    let (server_conn_tx, server_conn_rx) = watch::channel(None);
     let bridge = Arc::new(EdgeRemoteDesktopBridge::new(
         cfg.clone(),
         Arc::clone(&cred_shared),
@@ -2233,6 +2234,7 @@ async fn async_main(args: Vec<String>) {
             dyn_bridge.clone(),
             ws_state_rx,
         )
+        .with_server_connection_rx(server_conn_rx)
         .with_cred_sync(
             cfg.clone(),
             Arc::clone(&cred_shared),
@@ -2324,7 +2326,7 @@ async fn async_main(args: Vec<String>) {
     });
     let shutdown_tx_cleanup = shutdown_tx.clone();
     let bridge_cleanup = Arc::clone(&dyn_bridge);
-    match run_ws_loop_with_state_and_lock(
+    match run_ws_loop_with_state_lock_and_warning(
         cfg,
         cred_shared,
         dyn_bridge,
@@ -2332,6 +2334,7 @@ async fn async_main(args: Vec<String>) {
         shutdown_tx,
         Some(cred_watch_tx),
         Some(ws_state_tx),
+        Some(server_conn_tx),
         instance_lock.clone(),
     )
     .await

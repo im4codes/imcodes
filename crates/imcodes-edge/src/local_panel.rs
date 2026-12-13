@@ -251,6 +251,7 @@ pub struct EdgeLocalPanelCallbacks {
     cred_rx: watch::Receiver<ControlledNodeCredential>,
     bridge: Arc<dyn RemoteDesktopBridge>,
     ws_state_rx: watch::Receiver<String>,
+    server_conn_rx: Option<watch::Receiver<Option<ServerConnectionWarning>>>,
     qr_claim: Arc<Mutex<EdgeQrClaimRuntime>>,
     cred_sync: Option<EdgeCredSync>,
     qr_poll_interval: Duration,
@@ -268,10 +269,19 @@ impl EdgeLocalPanelCallbacks {
             cred_rx,
             bridge,
             ws_state_rx,
+            server_conn_rx: None,
             qr_claim: Arc::new(Mutex::new(EdgeQrClaimRuntime::default())),
             cred_sync: None,
             qr_poll_interval: Duration::from_secs(2),
         }
+    }
+
+    pub fn with_server_connection_rx(
+        mut self,
+        server_conn_rx: watch::Receiver<Option<ServerConnectionWarning>>,
+    ) -> Self {
+        self.server_conn_rx = Some(server_conn_rx);
+        self
     }
 
     pub fn with_cred_sync(
@@ -318,6 +328,10 @@ impl LocalPanelCallbacks for EdgeLocalPanelCallbacks {
             .unwrap_or("")
             .to_string();
         let ws_conn_state = self.ws_state_rx.borrow().clone();
+        let server_connection = self
+            .server_conn_rx
+            .as_ref()
+            .and_then(|rx| rx.borrow().clone());
         let parsed_url = url::Url::parse(&cred.server_url).ok();
         let server_host = parsed_url
             .as_ref()
@@ -386,7 +400,7 @@ impl LocalPanelCallbacks for EdgeLocalPanelCallbacks {
                 device_name: detect_device_name(),
                 version: Some(DAEMON_VERSION.to_string()),
                 permissions: None,
-                server_connection: None,
+                server_connection,
                 daemon: Some(daemon),
                 pending_consents: snap.pending_consents,
                 local_password: snap.local_password,
@@ -3789,5 +3803,102 @@ mod tests {
         assert!(callbacks.stop_all_called.load(std::sync::atomic::Ordering::Acquire));
 
         server.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn local_panel_api_state_emits_and_clears_server_connection_warning() {
+        let dir = std::env::temp_dir().join(format!(
+            "imcodes-lp-conn-warn-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = crate::config::EdgeConfig {
+            credential_path: crate::config::default_credential_path(&dir),
+            state_dir: dir.clone(),
+            binary_path: None,
+            log_level: "info".into(),
+            headless: true,
+        };
+        let cred = crate::enrollment::ControlledNodeCredential {
+            version: 2,
+            server_id: "srv_lp_conn_1".into(),
+            server_url: "https://im.example.com:8443/path?tok=sec".into(),
+            node_id: Some("5287571493".into()),
+            token: "tok".into(),
+            install_id: "inst".into(),
+            abi_profile: "edge".into(),
+            node_role: "controlled".into(),
+            ref_name: None,
+            display_name: None,
+            enrolled_at: None,
+            bound_user: None,
+            claim_state: None,
+        };
+        let bridge: Arc<dyn RemoteDesktopBridge> = Arc::new(
+            crate::remote_desktop::bridge::EdgeRemoteDesktopBridge::new(
+                cfg,
+                Arc::new(Mutex::new(cred.clone())),
+            ),
+        );
+        let (_cred_tx, cred_rx) = watch::channel(cred);
+        let (_ws_tx, ws_rx) = watch::channel("connecting".to_string());
+        let (server_conn_tx, server_conn_rx) = watch::channel(None);
+        let callbacks = Arc::new(
+            EdgeLocalPanelCallbacks::new(dir.clone(), cred_rx, bridge, ws_rx)
+                .with_server_connection_rx(server_conn_rx),
+        );
+        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+        let server = start_local_panel(SocketAddr::from(([127, 0, 0, 1], 0)), callbacks, shutdown_rx)
+            .await
+            .unwrap();
+        let addr = server.local_addr();
+        let host = format!("127.0.0.1:{}", addr.port());
+
+        let (code, hdrs, html) = send_raw_http(
+            addr,
+            &format!("GET / HTTP/1.1\r\nHost: {host}\r\n\r\n"),
+        )
+        .await;
+        assert_eq!(code, 200);
+        let (cookie, _) = extract_cookie_and_csrf(&hdrs, &html);
+
+        // Connected/unset -> /api/state omits serverConnection
+        let (code, _, state_none) = send_raw_http(
+            addr,
+            &format!("GET /api/state HTTP/1.1\r\nHost: {host}\r\nCookie: {cookie}\r\n\r\n"),
+        )
+        .await;
+        assert_eq!(code, 200);
+        let parsed_none: serde_json::Value = serde_json::from_str(&state_none).unwrap();
+        assert!(parsed_none.get("serverConnection").is_none(), "{state_none}");
+
+        // Warning published -> /api/state emits serverConnection: { target, reason }
+        let _ = server_conn_tx.send(Some(ServerConnectionWarning {
+            target: "im.example.com:8443".into(),
+            reason: "tls".into(),
+        }));
+        let (code, _, state_warn) = send_raw_http(
+            addr,
+            &format!("GET /api/state HTTP/1.1\r\nHost: {host}\r\nCookie: {cookie}\r\n\r\n"),
+        )
+        .await;
+        assert_eq!(code, 200);
+        let parsed_warn: serde_json::Value = serde_json::from_str(&state_warn).unwrap();
+        assert_eq!(parsed_warn["serverConnection"]["target"], "im.example.com:8443");
+        assert_eq!(parsed_warn["serverConnection"]["reason"], "tls");
+
+        // Cleared -> /api/state omits serverConnection again
+        let _ = server_conn_tx.send(None);
+        let (code, _, state_cleared) = send_raw_http(
+            addr,
+            &format!("GET /api/state HTTP/1.1\r\nHost: {host}\r\nCookie: {cookie}\r\n\r\n"),
+        )
+        .await;
+        assert_eq!(code, 200);
+        let parsed_cleared: serde_json::Value = serde_json::from_str(&state_cleared).unwrap();
+        assert!(parsed_cleared.get("serverConnection").is_none(), "{state_cleared}");
+
+        server.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
