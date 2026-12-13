@@ -1,5 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import { buildClaudeAgentEnv, getAgentEnvVars } from '../../src/agent/env-isolation.js';
+import { HOOK_SESSION_CREDENTIAL_ENV } from '../../shared/hook-session-credential.js';
+import { IMCODES_HOME_ENV } from '../../shared/imcodes-home-env.js';
+import { SESSION_RESOURCE_OWNER_ENV } from '../../shared/session-resource-lifecycle.js';
 
 describe('Claude SDK environment isolation', () => {
   it('passes explicit Claude auth/model vars without leaking other provider credentials', () => {
@@ -55,5 +58,40 @@ describe('Claude SDK environment isolation', () => {
     });
     expect(env).not.toHaveProperty('OPENAI_API_KEY');
     expect(env).not.toHaveProperty('RANDOM_SECRET');
+  });
+
+  it('preserves IMCODES_HOOK_CREDENTIAL, IMCODES_HOME, IMCODES_SESSION_INSTANCE_ID, and IMCODES_RUNTIME_EPOCH without widening blocked secrets or leaking process.env credentials', () => {
+    const previousHookCred = process.env[HOOK_SESSION_CREDENTIAL_ENV];
+    process.env[HOOK_SESSION_CREDENTIAL_ENV] = 'ambient-must-not-leak';
+    try {
+      const env = buildClaudeAgentEnv({
+        [HOOK_SESSION_CREDENTIAL_ENV]: '  cred-claude-123  ',
+        [IMCODES_HOME_ENV]: '/tmp/scoped-imcodes-home',
+        [SESSION_RESOURCE_OWNER_ENV.SESSION_INSTANCE_ID]: 'inst-claude-1',
+        [SESSION_RESOURCE_OWNER_ENV.RUNTIME_EPOCH]: 'epoch-claude-1',
+        OPENAI_API_KEY: 'must-not-cross-provider',
+        RANDOM_SECRET: 'must-not-leak',
+        IMCODES_SERVER_TOKEN: 'server-secret-must-not-leak',
+      });
+
+      expect(env).toMatchObject({
+        [HOOK_SESSION_CREDENTIAL_ENV]: 'cred-claude-123',
+        [IMCODES_HOME_ENV]: '/tmp/scoped-imcodes-home',
+        [SESSION_RESOURCE_OWNER_ENV.SESSION_INSTANCE_ID]: 'inst-claude-1',
+        [SESSION_RESOURCE_OWNER_ENV.RUNTIME_EPOCH]: 'epoch-claude-1',
+      });
+      expect(env).not.toHaveProperty('OPENAI_API_KEY');
+      expect(env).not.toHaveProperty('RANDOM_SECRET');
+      expect(env).not.toHaveProperty('IMCODES_SERVER_TOKEN');
+
+      const emptyEnv = buildClaudeAgentEnv({
+        [HOOK_SESSION_CREDENTIAL_ENV]: '   ',
+      });
+      expect(emptyEnv).not.toHaveProperty(HOOK_SESSION_CREDENTIAL_ENV);
+      expect(buildClaudeAgentEnv({})).not.toHaveProperty(HOOK_SESSION_CREDENTIAL_ENV);
+    } finally {
+      if (previousHookCred === undefined) delete process.env[HOOK_SESSION_CREDENTIAL_ENV];
+      else process.env[HOOK_SESSION_CREDENTIAL_ENV] = previousHookCred;
+    }
   });
 });

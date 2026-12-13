@@ -8,6 +8,9 @@ import {
   parseClaudeCliStreamJsonLine,
 } from '../../../src/agent/providers/claude-code-cli-sdk.js';
 import { normalizeProviderPayload } from '../../../src/agent/transport-provider.js';
+import { HOOK_SESSION_CREDENTIAL_ENV } from '../../../shared/hook-session-credential.js';
+import { IMCODES_HOME_ENV } from '../../../shared/imcodes-home-env.js';
+import { SESSION_RESOURCE_OWNER_ENV } from '../../../shared/session-resource-lifecycle.js';
 
 describe('Claude CLI stream-json SDK provider', () => {
   it('parses JSONL frames, nested deltas and ignores diagnostics/empty lines', () => {
@@ -254,14 +257,29 @@ printf '%s\\n' '{"type":"result","result":"env-ok"}'
         provider.onComplete(() => resolve());
         provider.onError((_id, error) => reject(new Error(error.message)));
       });
-      const id = await provider.createSession({ sessionKey: 'env-isolation-session', cwd: dir });
+      const id = await provider.createSession({
+        sessionKey: 'env-isolation-session',
+        cwd: dir,
+        env: {
+          [HOOK_SESSION_CREDENTIAL_ENV]: '  cred-cli-sdk-1  ',
+          [IMCODES_HOME_ENV]: '/tmp/cli-scoped-home',
+          [SESSION_RESOURCE_OWNER_ENV.SESSION_INSTANCE_ID]: 'inst-cli-1',
+          [SESSION_RESOURCE_OWNER_ENV.RUNTIME_EPOCH]: 'epoch-cli-1',
+          IMCODES_SERVER_TOKEN: 'server-secret',
+        },
+      });
       await provider.send(id, 'check env');
       await expect(done).resolves.toBeUndefined();
       const childEnv = await readFile(join(dir, 'env.txt'), 'utf8');
       expect(childEnv).toContain('ANTHROPIC_BASE_URL=https://claude.example.test');
+      expect(childEnv).toContain(`${HOOK_SESSION_CREDENTIAL_ENV}=cred-cli-sdk-1`);
+      expect(childEnv).toContain(`${IMCODES_HOME_ENV}=/tmp/cli-scoped-home`);
+      expect(childEnv).toContain(`${SESSION_RESOURCE_OWNER_ENV.SESSION_INSTANCE_ID}=inst-cli-1`);
+      expect(childEnv).toContain(`${SESSION_RESOURCE_OWNER_ENV.RUNTIME_EPOCH}=epoch-cli-1`);
       expect(childEnv).not.toContain('OPENAI_API_KEY=');
       expect(childEnv).not.toContain('GEMINI_API_KEY=');
       expect(childEnv).not.toContain('UNRELATED_SENTINEL_SECRET=');
+      expect(childEnv).not.toContain('IMCODES_SERVER_TOKEN=');
       await provider.disconnect();
     } finally {
       if (previousOpenAi === undefined) delete process.env.OPENAI_API_KEY; else process.env.OPENAI_API_KEY = previousOpenAi;

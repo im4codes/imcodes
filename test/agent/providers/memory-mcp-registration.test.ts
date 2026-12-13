@@ -7,6 +7,7 @@ import {
   TRANSPORT_SESSION_AGENT_TYPES,
 } from '../../../shared/agent-types.js';
 import { AGY_SDK_PROVIDER_ID } from '../../../shared/agy-agent.js';
+import { HOOK_SESSION_CREDENTIAL_ENV } from '../../../shared/hook-session-credential.js';
 import { IMCODES_SESSION_ENV } from '../../../shared/imcodes-send.js';
 import {
   buildMemoryMcpServerEnv,
@@ -243,6 +244,49 @@ describe('managed provider MCP registration helpers', () => {
       value: MCP_TOOL_CATALOG_MODES.STATIC_FULL,
     });
     expect(server.env.some((entry) => entry.name === 'IMCODES_SERVER_TOKEN')).toBe(false);
+  });
+
+  it('propagates IMCODES_HOOK_CREDENTIAL across getDefaultMcpServers, getDefaultAcpMcpServers, and withMemoryMcpSessionEnv without reading process.env or emitting blank values', () => {
+    const previousAmbient = process.env[HOOK_SESSION_CREDENTIAL_ENV];
+    process.env[HOOK_SESSION_CREDENTIAL_ENV] = 'ambient-cred-must-not-leak';
+    try {
+      const explicitConfig = {
+        ...sessionConfig,
+        env: {
+          ...sessionConfig.env,
+          [HOOK_SESSION_CREDENTIAL_ENV]: '  cred-session-123  ',
+        },
+      };
+      const stdioServer = getDefaultMcpServers(explicitConfig)[IMCODES_MEMORY_MCP_SERVER_NAME];
+      expect(stdioServer.env[HOOK_SESSION_CREDENTIAL_ENV]).toBe('cred-session-123');
+      expect(stdioServer.env.IMCODES_SERVER_TOKEN).toBeUndefined();
+      expect(Object.keys(stdioServer.env).every(isMemoryMcpAllowedEnvKey)).toBe(true);
+
+      const [acpServer] = getDefaultAcpMcpServers(explicitConfig);
+      expect(acpServer.env).toContainEqual({ name: HOOK_SESSION_CREDENTIAL_ENV, value: 'cred-session-123' });
+
+      const wrapped = withMemoryMcpSessionEnv(explicitConfig);
+      expect(wrapped.env?.[HOOK_SESSION_CREDENTIAL_ENV]).toBe('cred-session-123');
+      expect(getDefaultMcpServers(wrapped)[IMCODES_MEMORY_MCP_SERVER_NAME].env[HOOK_SESSION_CREDENTIAL_ENV]).toBe('cred-session-123');
+
+      // Session without explicit credential must never inherit ambient process.env.
+      const cleanStdio = getDefaultMcpServers(sessionConfig)[IMCODES_MEMORY_MCP_SERVER_NAME];
+      expect(cleanStdio.env[HOOK_SESSION_CREDENTIAL_ENV]).toBeUndefined();
+      const [cleanAcp] = getDefaultAcpMcpServers(sessionConfig);
+      expect(cleanAcp.env.some((entry) => entry.name === HOOK_SESSION_CREDENTIAL_ENV)).toBe(false);
+      expect(withMemoryMcpSessionEnv(sessionConfig).env?.[HOOK_SESSION_CREDENTIAL_ENV]).toBeUndefined();
+
+      // Blank/whitespace credential must not be emitted.
+      const blankConfig = {
+        ...sessionConfig,
+        env: { ...sessionConfig.env, [HOOK_SESSION_CREDENTIAL_ENV]: '   ' },
+      };
+      expect(getDefaultMcpServers(blankConfig)[IMCODES_MEMORY_MCP_SERVER_NAME].env).not.toHaveProperty(HOOK_SESSION_CREDENTIAL_ENV);
+      expect(withMemoryMcpSessionEnv(blankConfig).env).not.toHaveProperty(HOOK_SESSION_CREDENTIAL_ENV);
+    } finally {
+      if (previousAmbient === undefined) delete process.env[HOOK_SESSION_CREDENTIAL_ENV];
+      else process.env[HOOK_SESSION_CREDENTIAL_ENV] = previousAmbient;
+    }
   });
 
   it('uses explicit sub-session identity and parent project instead of inferring project from deck_sub names or labels', () => {

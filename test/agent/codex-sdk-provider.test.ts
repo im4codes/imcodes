@@ -364,6 +364,7 @@ import {
 } from '../../src/agent/providers/codex-sdk.js';
 import { IMCODES_SESSION_ENV, IMCODES_SESSION_LABEL_ENV } from '../../shared/imcodes-send.js';
 import { HOOK_SESSION_CREDENTIAL_ENV, HOOK_SESSION_CREDENTIAL_HEADER } from '../../shared/hook-session-credential.js';
+import { IMCODES_HOME_ENV } from '../../shared/imcodes-home-env.js';
 import {
   PROVIDER_ERROR_CODES,
   type AgentMessage,
@@ -5530,6 +5531,30 @@ describe('CodexSdkProvider', () => {
     });
   });
 
+  it('carries IMCODES_HOOK_CREDENTIAL and IMCODES_HOME in per-thread shell_environment_policy.set on thread/start RPC', async () => {
+    const provider = createCodexProvider();
+    await provider.connect({ binaryPath: 'codex' });
+    await provider.createSession({
+      sessionKey: 'route-shell-cred',
+      sessionName: 'deck_cd_cred',
+      label: 'cd',
+      cwd: '/tmp/project',
+      env: {
+        [HOOK_SESSION_CREDENTIAL_ENV]: 'cred-rpc-1',
+        [IMCODES_HOME_ENV]: '/tmp/rpc-home',
+      },
+    });
+    await provider.send('route-shell-cred', 'hello');
+    const child = childProcessMock.children[0];
+    const threadStartReq = child.requests.find((req) => req.method === 'thread/start');
+    expect((threadStartReq?.params?.config as Record<string, any> | undefined)?.shell_environment_policy?.set).toEqual({
+      [IMCODES_SESSION_ENV]: 'deck_cd_cred',
+      [IMCODES_SESSION_LABEL_ENV]: 'cd',
+      [HOOK_SESSION_CREDENTIAL_ENV]: 'cred-rpc-1',
+      [IMCODES_HOME_ENV]: '/tmp/rpc-home',
+    });
+  });
+
   it('lists codex models across paginated model/list responses', async () => {
     const provider = createCodexProvider();
     await provider.connect({ binaryPath: 'codex' });
@@ -8853,6 +8878,46 @@ describe('buildCodexMcpThreadConfig — per-thread shell identity', () => {
     const cfg = buildCodexMcpThreadConfig({ sessionKey: 'k', sessionName: 'deck_cd_w1' } as never) as Record<string, any>;
     expect(cfg.mcp_servers[IMCODES_MEMORY_MCP_SERVER_NAME].env[IMCODES_MCP_HOST_LIFETIME_ENV])
       .toBe(SESSION_RESOURCE_LIFETIME.PROVIDER_HOST);
+  });
+
+  it('forwards IMCODES_HOOK_CREDENTIAL and IMCODES_HOME into shell_environment_policy.set and stdio MCP fallback when non-empty in config.env', async () => {
+    const cfg = buildCodexMcpThreadConfig({
+      sessionKey: 'k',
+      sessionName: 'deck_cd_w1',
+      label: 'w1',
+      env: {
+        [IMCODES_SESSION_ENV]: 'deck_cd_w1',
+        [IMCODES_SESSION_LABEL_ENV]: 'w1',
+        [HOOK_SESSION_CREDENTIAL_ENV]: '  cred-codex-123  ',
+        [IMCODES_HOME_ENV]: '  /tmp/codex-scoped-home  ',
+      },
+    } as never, { httpPort: null }) as Record<string, any>;
+
+    expect(cfg?.shell_environment_policy?.set).toEqual({
+      [IMCODES_SESSION_ENV]: 'deck_cd_w1',
+      [IMCODES_SESSION_LABEL_ENV]: 'w1',
+      [HOOK_SESSION_CREDENTIAL_ENV]: 'cred-codex-123',
+      [IMCODES_HOME_ENV]: '/tmp/codex-scoped-home',
+    });
+    expect(cfg?.mcp_servers?.[IMCODES_MEMORY_MCP_SERVER_NAME]?.env?.[HOOK_SESSION_CREDENTIAL_ENV]).toBe('cred-codex-123');
+
+    // Blank/whitespace values must not be emitted into shell_environment_policy.set or stdio MCP env.
+    const blankCfg = buildCodexMcpThreadConfig({
+      sessionKey: 'k',
+      sessionName: 'deck_cd_w1',
+      label: 'w1',
+      env: {
+        [IMCODES_SESSION_ENV]: 'deck_cd_w1',
+        [IMCODES_SESSION_LABEL_ENV]: 'w1',
+        [HOOK_SESSION_CREDENTIAL_ENV]: '   ',
+        [IMCODES_HOME_ENV]: '   ',
+      },
+    } as never, { httpPort: null }) as Record<string, any>;
+    expect(blankCfg?.shell_environment_policy?.set).toEqual({
+      [IMCODES_SESSION_ENV]: 'deck_cd_w1',
+      [IMCODES_SESSION_LABEL_ENV]: 'w1',
+    });
+    expect(blankCfg?.mcp_servers?.[IMCODES_MEMORY_MCP_SERVER_NAME]?.env).not.toHaveProperty(HOOK_SESSION_CREDENTIAL_ENV);
   });
 });
 

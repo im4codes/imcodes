@@ -23,8 +23,12 @@ vi.mock('../../src/util/logger.js', () => ({
 }));
 
 import { clearQueues, startHookServer } from '../../src/daemon/hook-server.js';
+import logger from '../../src/util/logger.js';
 import { buildWorkerSessionPersistBody } from '../../src/daemon/session-bootstrap.js';
 import { hookCredentialEnv, mintHookCredential } from '../../src/daemon/hook-session-credential.js';
+import { buildClaudeAgentEnv } from '../../src/agent/env-isolation.js';
+import { getDefaultMcpServers } from '../../src/agent/providers/getDefaultMcpServers.js';
+import { IMCODES_MEMORY_MCP_SERVER_NAME } from '../../shared/memory-mcp-server-name.js';
 
 function record(name: string, extra: Record<string, unknown> = {}) {
   return {
@@ -129,5 +133,71 @@ describe('hook session credential', () => {
 
   it('never puts the credential in the record the daemon sends to the server', () => {
     expect(JSON.stringify(buildWorkerSessionPersistBody(owner as never))).not.toContain('cred-owner');
+  });
+
+  it('logs a structured warning without credential secrets when rejecting with hook_session_credential_invalid', async () => {
+    const warnSpy = vi.mocked(logger.warn);
+    warnSpy.mockClear();
+
+    const headerReject = await listModels(owner.name, { [HOOK_SESSION_CREDENTIAL_HEADER]: 'cred-attacker' });
+    expect(headerReject).toEqual({ status: 403, body: { ok: false, error: HOOK_SESSION_CREDENTIAL_ERROR } });
+
+    const sendReject = await post(port, '/send', { from: owner.name, to: legacy.name, message: 'hi' }, {});
+    expect(sendReject).toEqual({ status: 403, body: { ok: false, error: HOOK_SESSION_CREDENTIAL_ERROR } });
+
+    const stopReject = await post(port, '/stop', { from: owner.name, to: legacy.name }, { [HOOK_SESSION_CREDENTIAL_HEADER]: 'cred-attacker' });
+    expect(stopReject).toEqual({ status: 403, body: { ok: false, error: HOOK_SESSION_CREDENTIAL_ERROR } });
+
+    expect(warnSpy).toHaveBeenCalledTimes(3);
+    const serialized = JSON.stringify(warnSpy.mock.calls);
+    expect(serialized).not.toContain('cred-owner');
+    expect(serialized).not.toContain('cred-attacker');
+    expect(warnSpy.mock.calls[0]?.[0]).toMatchObject({
+      path: MEMORY_MCP_SESSION_MODEL_LIST_HOOK_PATH,
+      claimedSession: owner.name,
+      hasCredentialHeader: true,
+      error: HOOK_SESSION_CREDENTIAL_ERROR,
+    });
+    expect(warnSpy.mock.calls[1]?.[0]).toMatchObject({
+      path: '/send',
+      claimedSession: owner.name,
+      hasCredentialHeader: false,
+      error: HOOK_SESSION_CREDENTIAL_ERROR,
+    });
+    expect(warnSpy.mock.calls[2]?.[0]).toMatchObject({
+      path: '/stop',
+      claimedSession: owner.name,
+      hasCredentialHeader: true,
+      error: HOOK_SESSION_CREDENTIAL_ERROR,
+    });
+  });
+
+  it('authenticates end-to-end against hook-server using credentials propagated via buildClaudeAgentEnv and getDefaultMcpServers', async () => {
+    const claudeChildEnv = buildClaudeAgentEnv({
+      ...hookCredentialEnv('cred-owner'),
+    });
+    const mcpEnv = getDefaultMcpServers({
+      sessionKey: 'route-e2e',
+      sessionName: owner.name,
+      cwd: '/tmp/alpha',
+      env: claudeChildEnv,
+    })[IMCODES_MEMORY_MCP_SERVER_NAME].env;
+
+    const okResponse = await post(
+      port,
+      '/list',
+      { from: owner.name },
+      { 'x-imcodes-session': owner.name, ...hookCredentialHeaders(mcpEnv) },
+    );
+    expect(okResponse.status).toBe(200);
+    expect(okResponse.body).toMatchObject({ ok: true });
+
+    const missingResponse = await post(
+      port,
+      '/list',
+      { from: owner.name },
+      { 'x-imcodes-session': owner.name, ...hookCredentialHeaders({}) },
+    );
+    expect(missingResponse).toEqual({ status: 403, body: { ok: false, error: HOOK_SESSION_CREDENTIAL_ERROR } });
   });
 });

@@ -7,8 +7,11 @@
  */
 
 import { claudeAuthUdsEnv } from './claude-auth-uds.js';
+import { HOOK_SESSION_CREDENTIAL_ENV } from '../../shared/hook-session-credential.js';
+import { IMCODES_HOME_ENV } from '../../shared/imcodes-home-env.js';
 import { IMCODES_DAEMON_SESSION_NAME_ENV } from '../../shared/memory-mcp-env.js';
 import { IMCODES_SESSION_ENV, IMCODES_SESSION_LABEL_ENV } from '../../shared/imcodes-send.js';
+import { SESSION_RESOURCE_OWNER_ENV } from '../../shared/session-resource-lifecycle.js';
 
 /** Explicit Claude provider inputs allowed in a session-scoped SDK launch. */
 const CLAUDE_PROVIDER_ENV_KEYS = [
@@ -27,6 +30,9 @@ const SAFE_CLAUDE_RUNTIME_ENV_KEYS = [
   IMCODES_DAEMON_SESSION_NAME_ENV,
   IMCODES_SESSION_ENV,
   IMCODES_SESSION_LABEL_ENV,
+  IMCODES_HOME_ENV,
+  SESSION_RESOURCE_OWNER_ENV.SESSION_INSTANCE_ID,
+  SESSION_RESOURCE_OWNER_ENV.RUNTIME_EPOCH,
 ] as const;
 
 /** Safe env vars that agents always need */
@@ -154,6 +160,11 @@ export function buildClaudeAgentEnv(extra: Record<string, string> = {}): Record<
   }
   const safe = buildAgentEnv(runtimeEnv);
   Object.assign(safe, claudeEnv);
+  // Explicit per-launch session credential is minted onto session extra env and
+  // matches BLOCKED_PATTERNS (/credential/i), so forward only trimmed non-empty
+  // values from `extra` without weakening untrusted-key blocking.
+  const hookCredential = extra[HOOK_SESSION_CREDENTIAL_ENV]?.trim();
+  if (hookCredential) safe[HOOK_SESSION_CREDENTIAL_ENV] = hookCredential;
   Object.assign(safe, claudeAuthUdsEnv({ ...process.env, ...extra }));
   return safe;
 }

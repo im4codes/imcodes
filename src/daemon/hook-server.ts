@@ -15,7 +15,7 @@
  */
 import { isLocalHookRequest } from './hook-request-guard.js';
 import { hookClaimAllowed, hookCredentialMatches } from './hook-session-credential.js';
-import { HOOK_SESSION_CREDENTIAL_ERROR } from '../../shared/hook-session-credential.js';
+import { HOOK_SESSION_CREDENTIAL_ERROR, HOOK_SESSION_CREDENTIAL_HEADER } from '../../shared/hook-session-credential.js';
 import { FS_READ_ERROR_CODES } from '../../shared/fs-read-error-codes.js';
 import {
   EXECUTION_POOL_DAEMON_RPC_PATH,
@@ -392,6 +392,24 @@ type VerifiedHookSender =
   | { kind: 'verified'; session: SessionRecord }
   | { kind: 'credential_rejected' }
   | { kind: 'untrusted'; ambiguous: boolean };
+
+function warnHookCredentialRejected(
+  path: string,
+  claimedSession: string | undefined,
+  headers: http.IncomingHttpHeaders,
+): void {
+  const rawCredential = headers[HOOK_SESSION_CREDENTIAL_HEADER];
+  const presented = Array.isArray(rawCredential) ? rawCredential[0] : rawCredential;
+  logger.warn(
+    {
+      path,
+      claimedSession,
+      hasCredentialHeader: typeof presented === 'string' && presented.length > 0,
+      error: HOOK_SESSION_CREDENTIAL_ERROR,
+    },
+    'Hook: rejected request — missing or invalid hook session credential',
+  );
+}
 
 function resolveVerifiedHookSender(
   from: string,
@@ -974,6 +992,7 @@ async function handleSend(
   const allSessions = listSessions();
   const senderAuth = resolveVerifiedHookSender(from, headers, allSessions);
   if (senderAuth.kind === 'credential_rejected') {
+    warnHookCredentialRejected(commandMode ? SEND_COMMAND_HOOK_PATH : '/send', from, headers);
     return { status: 403, body: { ok: false, error: HOOK_SESSION_CREDENTIAL_ERROR } };
   }
   const senderRecord = senderAuth.kind === 'verified' ? senderAuth.session : null;
@@ -1139,6 +1158,7 @@ async function handleStop(
   const allSessions = listSessions();
   const senderAuth = resolveVerifiedHookSender(from, headers, allSessions);
   if (senderAuth.kind === 'credential_rejected') {
+    warnHookCredentialRejected('/stop', from, headers);
     return { status: 403, body: { ok: false, error: HOOK_SESSION_CREDENTIAL_ERROR } };
   }
   const senderRecord = senderAuth.kind === 'verified' ? senderAuth.session : null;
@@ -1626,6 +1646,7 @@ export async function startHookServer(
       const resolved = claimed ? resolveSenderRecord(claimed, listSessions()) : null;
       const canonicalClaim = resolved && resolved !== 'ambiguous' ? resolved.name : claimed;
       if (hookClaimAllowed(canonicalClaim, req.headers)) return false;
+      warnHookCredentialRejected(url ?? 'unknown', canonicalClaim ?? claimed, req.headers);
       res.writeHead(403, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ ok: false, error: HOOK_SESSION_CREDENTIAL_ERROR }));
       return true;

@@ -1,6 +1,7 @@
 import type { SessionConfig } from '../transport-provider.js';
 import { IMCODES_MCP_PARENT_PID_ENV } from '../../daemon/mcp-stdio-lifecycle.js';
 import { IMCODES_SESSION_ENV } from '../../../shared/imcodes-send.js';
+import { HOOK_SESSION_CREDENTIAL_ENV } from '../../../shared/hook-session-credential.js';
 import {
   buildMemoryMcpServerEnv,
   IMCODES_DAEMON_NAMESPACE_ENV,
@@ -157,6 +158,7 @@ function buildIdentityEnv(config: SessionConfig): Record<string, string> {
     [IMCODES_DAEMON_PROVIDER_ID_ENV]: stringValue(config.providerId) ?? stringValue(config.env?.[IMCODES_DAEMON_PROVIDER_ID_ENV]),
     [SESSION_RESOURCE_OWNER_ENV.SESSION_INSTANCE_ID]: stringValue(config.sessionInstanceId) ?? stringValue(config.env?.[SESSION_RESOURCE_OWNER_ENV.SESSION_INSTANCE_ID]),
     [SESSION_RESOURCE_OWNER_ENV.RUNTIME_EPOCH]: stringValue(config.runtimeEpoch) ?? stringValue(config.env?.[SESSION_RESOURCE_OWNER_ENV.RUNTIME_EPOCH]),
+    [HOOK_SESSION_CREDENTIAL_ENV]: stringValue(config.env?.[HOOK_SESSION_CREDENTIAL_ENV]),
   });
 }
 
@@ -166,7 +168,15 @@ export function withMemoryMcpSessionEnv(config: SessionConfig): SessionConfig {
   const env = getDefaultMcpServers(config)[IMCODES_MEMORY_MCP_SERVER_NAME].env;
   const identity = Object.fromEntries(Object.entries(env).filter(([key]) =>
     (MEMORY_MCP_IDENTITY_ENV_KEYS as readonly string[]).includes(key) || key === IMCODES_MCP_TOOL_CATALOG_MODE_ENV));
-  return { ...config, env: { ...config.env, ...identity, [IMCODES_SESSION_ENV]: env[IMCODES_DAEMON_SESSION_NAME_ENV] } };
+  const nextEnv: Record<string, string> = {
+    ...config.env,
+    ...identity,
+    [IMCODES_SESSION_ENV]: env[IMCODES_DAEMON_SESSION_NAME_ENV],
+  };
+  if (!identity[HOOK_SESSION_CREDENTIAL_ENV]) {
+    delete nextEnv[HOOK_SESSION_CREDENTIAL_ENV];
+  }
+  return { ...config, env: nextEnv };
 }
 
 export function getDefaultMcpServers(

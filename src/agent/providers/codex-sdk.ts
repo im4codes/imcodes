@@ -116,6 +116,7 @@ import { MEMORY_MCP_TOOL_NAMES } from '../../../shared/memory-mcp-contracts.js';
 import { IMCODES_DELEGATION_UNAVAILABLE_MESSAGE } from '../../../shared/delegation-availability.js';
 import { getActiveHookServerPort, MEMORY_MCP_HTTP_HEADERS, MEMORY_MCP_HTTP_PATH } from '../../daemon/hook-server-state.js';
 import { HOOK_SESSION_CREDENTIAL_ENV } from '../../../shared/hook-session-credential.js';
+import { IMCODES_HOME_ENV } from '../../../shared/imcodes-home-env.js';
 import { IMCODES_DAEMON_SERVER_ID_ENV, IMCODES_DAEMON_SESSION_NAME_ENV } from '../../../shared/memory-mcp-env.js';
 import { SESSION_RESOURCE_OWNER_ENV } from '../../../shared/session-resource-lifecycle.js';
 import { MCP_TOOL_CATALOG_MODES } from '../../../shared/mcp-tool-discovery.js';
@@ -1311,9 +1312,13 @@ function buildCodexShellEnvironmentSet(config: SessionConfig): Record<string, st
   const env = config.env ?? {};
   const sessionName = env[IMCODES_SESSION_ENV] ?? config.sessionName;
   if (!sessionName) return undefined;
+  const hookCredential = env[HOOK_SESSION_CREDENTIAL_ENV]?.trim();
+  const imcodesHome = env[IMCODES_HOME_ENV]?.trim();
   return {
     [IMCODES_SESSION_ENV]: sessionName,
     [IMCODES_SESSION_LABEL_ENV]: env[IMCODES_SESSION_LABEL_ENV] ?? config.label ?? sessionName,
+    ...(hookCredential ? { [HOOK_SESSION_CREDENTIAL_ENV]: hookCredential } : {}),
+    ...(imcodesHome ? { [IMCODES_HOME_ENV]: imcodesHome } : {}),
   };
 }
 

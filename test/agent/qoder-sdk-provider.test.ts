@@ -186,6 +186,10 @@ import {
   IMCODES_MEMORY_MCP_LAUNCH_COMMAND,
 } from '../../src/agent/providers/getDefaultMcpServers.js';
 import { IMCODES_MEMORY_MCP_SERVER_NAME } from '../../shared/memory-mcp-server-name.js';
+import { HOOK_SESSION_CREDENTIAL_ENV } from '../../shared/hook-session-credential.js';
+import { IMCODES_HOME_ENV } from '../../shared/imcodes-home-env.js';
+import { IMCODES_SESSION_ENV, IMCODES_SESSION_LABEL_ENV } from '../../shared/imcodes-send.js';
+import { SESSION_RESOURCE_OWNER_ENV } from '../../shared/session-resource-lifecycle.js';
 import {
   AGENT_DELEGATION_ACTIVE_NOTIFICATION_MODES,
   AGENT_DELEGATION_NOTIFICATION_RESULTS,
@@ -637,6 +641,8 @@ describe('Qoder SDK readiness and streaming fixtures', () => {
     });
     expect(memoryServer.env.IMCODES_SERVER_TOKEN).toBeUndefined();
     expect(memoryServer.env.OPENAI_API_KEY).toBeUndefined();
+    expect(call.options.env?.[HOOK_SESSION_CREDENTIAL_ENV]).toBeUndefined();
+    expect(memoryServer.env?.[HOOK_SESSION_CREDENTIAL_ENV]).toBeUndefined();
     expect(p.getMemoryMcpStatus()).toMatchObject({
       providerId: 'qoder-sdk',
       status: MEMORY_MCP_STATUS.READY,
@@ -648,6 +654,82 @@ describe('Qoder SDK readiness and streaming fixtures', () => {
       usage: { input_tokens: 1, output_tokens: 2 },
     });
     expect(events.sessionInfos.every((event) => typeof event.info.resumeId !== 'string')).toBe(true);
+  });
+
+  it('forwards IMCODES_HOOK_CREDENTIAL, IMCODES_HOME, and resource owner env from session state to Qoder process env and MCP env while omitting blank credentials', async () => {
+    const p = await makeProvider();
+    process.env.QODER_PERSONAL_ACCESS_TOKEN = 'pat_process_secret';
+    const route = await p.createSession({
+      sessionKey: 'route-qoder-hook-cred',
+      sessionName: 'deck_qoder_brain',
+      projectName: 'alpha',
+      serverId: 'srv-bound',
+      cwd: '/tmp/project',
+      env: {
+        [IMCODES_SESSION_ENV]: 'deck_qoder_brain',
+        [IMCODES_SESSION_LABEL_ENV]: 'QoderBrain',
+        [HOOK_SESSION_CREDENTIAL_ENV]: '  cred-qoder-123  ',
+        [IMCODES_HOME_ENV]: '/tmp/qoder-scoped-home',
+        [SESSION_RESOURCE_OWNER_ENV.SESSION_INSTANCE_ID]: 'inst-qoder-1',
+        [SESSION_RESOURCE_OWNER_ENV.RUNTIME_EPOCH]: 'epoch-qoder-1',
+        IMCODES_SERVER_TOKEN: 'daemon-secret',
+        OPENAI_API_KEY: 'daemon-api-secret',
+      },
+    });
+    const events = collect(p);
+    sdkMock.state.scripts.push([
+      {
+        type: 'system',
+        subtype: 'init',
+        session_id: 'qoder-session-cred',
+        model: 'performance',
+        mcp_servers: [{ name: IMCODES_MEMORY_MCP_SERVER_NAME, status: 'connected' }],
+      },
+      { type: 'result', subtype: 'success', result: 'ok', uuid: 'result-cred', usage: { input_tokens: 1, output_tokens: 1 } },
+    ]);
+
+    await p.send(route, 'hello');
+    await vi.waitFor(() => expect(events.completions).toHaveLength(1));
+
+    const call = sdkMock.state.calls[0];
+    expect(call.options.env).toMatchObject({
+      [IMCODES_SESSION_ENV]: 'deck_qoder_brain',
+      [IMCODES_SESSION_LABEL_ENV]: 'QoderBrain',
+      [HOOK_SESSION_CREDENTIAL_ENV]: 'cred-qoder-123',
+      [IMCODES_HOME_ENV]: '/tmp/qoder-scoped-home',
+      [SESSION_RESOURCE_OWNER_ENV.SESSION_INSTANCE_ID]: 'inst-qoder-1',
+      [SESSION_RESOURCE_OWNER_ENV.RUNTIME_EPOCH]: 'epoch-qoder-1',
+    });
+    expect(call.options.env?.IMCODES_SERVER_TOKEN).toBeUndefined();
+    expect(call.options.env?.OPENAI_API_KEY).toBeUndefined();
+
+    const memoryServer = call.options.mcpServers?.[IMCODES_MEMORY_MCP_SERVER_NAME] as any;
+    expect(memoryServer.env).toMatchObject({
+      [HOOK_SESSION_CREDENTIAL_ENV]: 'cred-qoder-123',
+      [SESSION_RESOURCE_OWNER_ENV.SESSION_INSTANCE_ID]: 'inst-qoder-1',
+      [SESSION_RESOURCE_OWNER_ENV.RUNTIME_EPOCH]: 'epoch-qoder-1',
+    });
+    expect(memoryServer.env.IMCODES_SERVER_TOKEN).toBeUndefined();
+
+    const blankRoute = await p.createSession({
+      sessionKey: 'route-qoder-blank-cred',
+      sessionName: 'deck_qoder_blank',
+      projectName: 'alpha',
+      serverId: 'srv-bound',
+      cwd: '/tmp/project',
+      env: {
+        [IMCODES_SESSION_ENV]: 'deck_qoder_blank',
+        [HOOK_SESSION_CREDENTIAL_ENV]: '   ',
+      },
+    });
+    sdkMock.state.scripts.push([
+      { type: 'result', subtype: 'success', result: 'ok2', uuid: 'result-blank', usage: { input_tokens: 1, output_tokens: 1 } },
+    ]);
+    await p.send(blankRoute, 'hello blank');
+    await vi.waitFor(() => expect(events.completions).toHaveLength(2));
+    const blankCall = sdkMock.state.calls[1];
+    expect(blankCall.options.env).not.toHaveProperty(HOOK_SESSION_CREDENTIAL_ENV);
+    expect((blankCall.options.mcpServers?.[IMCODES_MEMORY_MCP_SERVER_NAME] as any)?.env).not.toHaveProperty(HOOK_SESSION_CREDENTIAL_ENV);
   });
 
   it('degrades managed MCP when runtime identity is incomplete', async () => {
@@ -694,6 +776,82 @@ describe('Qoder SDK readiness and streaming fixtures', () => {
     expect(sdkMock.state.calls[1].options.continue).toBe(true);
     expect(sdkMock.state.calls[1].options.resume).toBeUndefined();
     expect(events.sessionInfos.every((event) => typeof event.info.resumeId !== 'string')).toBe(true);
+  });
+
+  it('forwards IMCODES_HOOK_CREDENTIAL, IMCODES_HOME, and resource owner env from session state to Qoder process env and MCP env while omitting blank credentials', async () => {
+    const p = await makeProvider();
+    process.env.QODER_PERSONAL_ACCESS_TOKEN = 'pat_process_secret';
+    const route = await p.createSession({
+      sessionKey: 'route-qoder-hook-cred',
+      sessionName: 'deck_qoder_brain',
+      projectName: 'alpha',
+      serverId: 'srv-bound',
+      cwd: '/tmp/project',
+      env: {
+        [IMCODES_SESSION_ENV]: 'deck_qoder_brain',
+        [IMCODES_SESSION_LABEL_ENV]: 'QoderBrain',
+        [HOOK_SESSION_CREDENTIAL_ENV]: '  cred-qoder-123  ',
+        [IMCODES_HOME_ENV]: '/tmp/qoder-scoped-home',
+        [SESSION_RESOURCE_OWNER_ENV.SESSION_INSTANCE_ID]: 'inst-qoder-1',
+        [SESSION_RESOURCE_OWNER_ENV.RUNTIME_EPOCH]: 'epoch-qoder-1',
+        IMCODES_SERVER_TOKEN: 'daemon-secret',
+        OPENAI_API_KEY: 'daemon-api-secret',
+      },
+    });
+    const events = collect(p);
+    sdkMock.state.scripts.push([
+      {
+        type: 'system',
+        subtype: 'init',
+        session_id: 'qoder-session-cred',
+        model: 'performance',
+        mcp_servers: [{ name: IMCODES_MEMORY_MCP_SERVER_NAME, status: 'connected' }],
+      },
+      { type: 'result', subtype: 'success', result: 'ok', uuid: 'result-cred', usage: { input_tokens: 1, output_tokens: 1 } },
+    ]);
+
+    await p.send(route, 'hello');
+    await vi.waitFor(() => expect(events.completions).toHaveLength(1));
+
+    const call = sdkMock.state.calls[0];
+    expect(call.options.env).toMatchObject({
+      [IMCODES_SESSION_ENV]: 'deck_qoder_brain',
+      [IMCODES_SESSION_LABEL_ENV]: 'QoderBrain',
+      [HOOK_SESSION_CREDENTIAL_ENV]: 'cred-qoder-123',
+      [IMCODES_HOME_ENV]: '/tmp/qoder-scoped-home',
+      [SESSION_RESOURCE_OWNER_ENV.SESSION_INSTANCE_ID]: 'inst-qoder-1',
+      [SESSION_RESOURCE_OWNER_ENV.RUNTIME_EPOCH]: 'epoch-qoder-1',
+    });
+    expect(call.options.env?.IMCODES_SERVER_TOKEN).toBeUndefined();
+    expect(call.options.env?.OPENAI_API_KEY).toBeUndefined();
+
+    const memoryServer = call.options.mcpServers?.[IMCODES_MEMORY_MCP_SERVER_NAME] as any;
+    expect(memoryServer.env).toMatchObject({
+      [HOOK_SESSION_CREDENTIAL_ENV]: 'cred-qoder-123',
+      [SESSION_RESOURCE_OWNER_ENV.SESSION_INSTANCE_ID]: 'inst-qoder-1',
+      [SESSION_RESOURCE_OWNER_ENV.RUNTIME_EPOCH]: 'epoch-qoder-1',
+    });
+    expect(memoryServer.env.IMCODES_SERVER_TOKEN).toBeUndefined();
+
+    const blankRoute = await p.createSession({
+      sessionKey: 'route-qoder-blank-cred',
+      sessionName: 'deck_qoder_blank',
+      projectName: 'alpha',
+      serverId: 'srv-bound',
+      cwd: '/tmp/project',
+      env: {
+        [IMCODES_SESSION_ENV]: 'deck_qoder_blank',
+        [HOOK_SESSION_CREDENTIAL_ENV]: '   ',
+      },
+    });
+    sdkMock.state.scripts.push([
+      { type: 'result', subtype: 'success', result: 'ok2', uuid: 'result-blank', usage: { input_tokens: 1, output_tokens: 1 } },
+    ]);
+    await p.send(blankRoute, 'hello blank');
+    await vi.waitFor(() => expect(events.completions).toHaveLength(2));
+    const blankCall = sdkMock.state.calls[1];
+    expect(blankCall.options.env).not.toHaveProperty(HOOK_SESSION_CREDENTIAL_ENV);
+    expect((blankCall.options.mcpServers?.[IMCODES_MEMORY_MCP_SERVER_NAME] as any)?.env).not.toHaveProperty(HOOK_SESSION_CREDENTIAL_ENV);
   });
 
   it('assembles provider system prompt from split context once without legacy duplication', async () => {

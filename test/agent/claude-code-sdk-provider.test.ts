@@ -130,6 +130,8 @@ import {
   makeClaudeSubagentCanonicalKey,
 } from '../../shared/sdk-subagent-status.js';
 import { IMCODES_MEMORY_MCP_SERVER_NAME } from '../../shared/memory-mcp-server-name.js';
+import { HOOK_SESSION_CREDENTIAL_ENV } from '../../shared/hook-session-credential.js';
+import { IMCODES_HOME_ENV } from '../../shared/imcodes-home-env.js';
 import { SESSION_RESOURCE_OWNER_ENV } from '../../shared/session-resource-lifecycle.js';
 import { buildProviderContextPayload } from '../../src/agent/transport-runtime-assembly.js';
 import { renderSessionIdentityProfiles } from '../../shared/session-identity.js';
@@ -391,6 +393,44 @@ describe('ClaudeCodeSdkProvider', () => {
       [SESSION_RESOURCE_OWNER_ENV.SESSION_INSTANCE_ID]: 'instance-stable',
       [SESSION_RESOURCE_OWNER_ENV.RUNTIME_EPOCH]: 'epoch-after',
     });
+  });
+
+  it('forwards IMCODES_HOOK_CREDENTIAL, IMCODES_HOME, and resource owner env to both Claude child env and imcodes-memory MCP env while filtering unrelated secrets', async () => {
+    const provider = new ClaudeCodeSdkProvider();
+    await provider.connect({ binaryPath: 'claude' });
+    await provider.createSession({
+      sessionKey: 'route-hook-cred',
+      sessionName: 'deck_alpha_brain',
+      sessionInstanceId: 'instance-cc-1',
+      runtimeEpoch: 'epoch-cc-1',
+      cwd: '/tmp/a',
+      env: {
+        [HOOK_SESSION_CREDENTIAL_ENV]: '  cred-claude-sdk-1  ',
+        [IMCODES_HOME_ENV]: '/tmp/scoped-imcodes-home',
+        [SESSION_RESOURCE_OWNER_ENV.SESSION_INSTANCE_ID]: 'instance-cc-1',
+        [SESSION_RESOURCE_OWNER_ENV.RUNTIME_EPOCH]: 'epoch-cc-1',
+        IMCODES_SERVER_TOKEN: 'secret-must-not-leak',
+        OPENAI_API_KEY: 'openai-must-not-leak',
+      },
+    });
+    await provider.send('route-hook-cred', 'check hook cred');
+    await flush();
+
+    const run = sdkMock.runs.at(-1)!;
+    const childEnv = run.options.env as Record<string, string>;
+    expect(childEnv[HOOK_SESSION_CREDENTIAL_ENV]).toBe('cred-claude-sdk-1');
+    expect(childEnv[IMCODES_HOME_ENV]).toBe('/tmp/scoped-imcodes-home');
+    expect(childEnv[SESSION_RESOURCE_OWNER_ENV.SESSION_INSTANCE_ID]).toBe('instance-cc-1');
+    expect(childEnv[SESSION_RESOURCE_OWNER_ENV.RUNTIME_EPOCH]).toBe('epoch-cc-1');
+    expect(childEnv.IMCODES_SERVER_TOKEN).toBeUndefined();
+    expect(childEnv.OPENAI_API_KEY).toBeUndefined();
+
+    const mcpEnv = (run.options.mcpServers as Record<string, { env: Record<string, string> }>)[IMCODES_MEMORY_MCP_SERVER_NAME]!.env;
+    expect(mcpEnv[HOOK_SESSION_CREDENTIAL_ENV]).toBe('cred-claude-sdk-1');
+    expect(mcpEnv[SESSION_RESOURCE_OWNER_ENV.SESSION_INSTANCE_ID]).toBe('instance-cc-1');
+    expect(mcpEnv[SESSION_RESOURCE_OWNER_ENV.RUNTIME_EPOCH]).toBe('epoch-cc-1');
+    expect(mcpEnv.IMCODES_SERVER_TOKEN).toBeUndefined();
+    expect(mcpEnv.OPENAI_API_KEY).toBeUndefined();
   });
 
   it('keeps an incognito query in memory across turns with persistence and MCP memory disabled', async () => {

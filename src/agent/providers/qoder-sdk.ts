@@ -60,7 +60,10 @@ import {
   type NativeAgentFence,
 } from '../../../shared/native-collaboration-policy.js';
 import type { NativeAgentFenceResolver } from '../transport-provider.js';
+import { HOOK_SESSION_CREDENTIAL_ENV } from '../../../shared/hook-session-credential.js';
+import { IMCODES_HOME_ENV } from '../../../shared/imcodes-home-env.js';
 import { IMCODES_SESSION_ENV, IMCODES_SESSION_LABEL_ENV } from '../../../shared/imcodes-send.js';
+import { SESSION_RESOURCE_OWNER_ENV } from '../../../shared/session-resource-lifecycle.js';
 import logger from '../../util/logger.js';
 import {
   AGENT_DELEGATION_ACTIVE_NOTIFICATION_MODES,
@@ -1046,8 +1049,8 @@ export class QoderSdkProvider implements TransportProvider {
       if (typeof value === 'string' && value.length > 0) env[key] = value;
     };
     const copyIdentityFromSession = (key: string): void => {
-      const value = state.env?.[key];
-      if (typeof value === 'string' && value.length > 0) env[key] = value;
+      const value = state.env?.[key]?.trim();
+      if (value) env[key] = value;
     };
     for (const key of [
       'PATH',
@@ -1064,6 +1067,10 @@ export class QoderSdkProvider implements TransportProvider {
     }
     copyIdentityFromSession(IMCODES_SESSION_ENV);
     copyIdentityFromSession(IMCODES_SESSION_LABEL_ENV);
+    copyIdentityFromSession(HOOK_SESSION_CREDENTIAL_ENV);
+    copyIdentityFromSession(IMCODES_HOME_ENV);
+    copyIdentityFromSession(SESSION_RESOURCE_OWNER_ENV.SESSION_INSTANCE_ID);
+    copyIdentityFromSession(SESSION_RESOURCE_OWNER_ENV.RUNTIME_EPOCH);
     if (state.config.authMode === 'pat-env') {
       copyFromProcess(state.config.accessTokenEnvVar);
     }
