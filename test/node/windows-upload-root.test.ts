@@ -10,18 +10,28 @@ import {
   WINDOWS_ADMINISTRATORS_SID,
   WINDOWS_SYSTEM_SID,
   WINDOWS_USER_READ_EXECUTE,
+  __setWindowsPublishedFileVerifierForTests,
   assertNoReparsePointsFromRoot,
   ensureWindowsUserUploadDirSecured,
   ensureWindowsUserUploadRoot,
+  evaluatePublishedFileAclReport,
   evaluateUploadDirAclReport,
   isIsolatedWindowsHomeOverride,
   isValidWindowsUserSid,
+  publishWindowsCrossRootFile,
   resolveWindowsUserUploadPath,
   verifyWindowsUploadRootPath,
   windowsUploadPartitionAclCommands,
   windowsUserUploadDirAclCommands,
 } from '../../src/node/windows-upload-root.js';
-import { DIRECT_FILE_TRANSFER_COMMIT_INTENT_SUFFIX } from '../../shared/direct-file-transfer.js';
+import {
+  DIRECT_FILE_TRANSFER_COMMIT_INTENT_SUFFIX,
+  DIRECT_FILE_TRANSFER_DATA_MSG,
+  DIRECT_FILE_TRANSFER_DIRECTION,
+  DIRECT_FILE_TRANSFER_MSG,
+  DIRECT_FILE_TRANSFER_PROTOCOL_VERSION,
+  DIRECT_FILE_TRANSFER_TERMINAL_STATE,
+} from '../../shared/direct-file-transfer.js';
 import { FILE_TRANSFER_DELETE_ERROR, FILE_TRANSFER_MSG } from '../../shared/transport/file-transfer.js';
 import {
   MACHINE_DIRECT_FILE_TRANSFER_LIMITS,
@@ -55,10 +65,13 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
+  __setWindowsPublishedFileVerifierForTests(null);
   vi.resetModules();
   const handler = await import('../../src/daemon/file-transfer-handler.js');
   handler.__setWindowsUploadRootResolverForTests(null);
   handler.__setWindowsUploadRootVerifierForTests(null);
+  const { __setWindowsPublishedFileVerifierForTests: resetHook } = await import('../../src/node/windows-upload-root.js');
+  resetHook(null);
   vi.restoreAllMocks();
   if (origImcodesHome === undefined) delete process.env.IMCODES_HOME;
   else process.env.IMCODES_HOME = origImcodesHome;
@@ -252,6 +265,41 @@ describe('Windows LocalSystem upload staging root (Option 1 partition)', () => {
     expect(createdDirs).toEqual(['C:\\ProgramData\\imcodes-node-uploads', expected]);
     expect(parentAclApplied).toEqual(['C:\\ProgramData\\imcodes-node-uploads']);
     expect(userAclApplied).toEqual([{ dir: expected, sid: ALICE_SID }]);
+
+    // Existing untrusted partition (attacker owner or leaky DACL) MUST be refused BEFORE touching child or writing ACLs!
+    const untrustedMkdir = vi.fn(async () => {});
+    const untrustedApplyParent = vi.fn();
+    const untrustedApplyUser = vi.fn();
+    await expect(ensureWindowsUserUploadDirSecured(ALICE_SID, {
+      statImpl: async (p) => {
+        if (p === 'C:\\' || p === 'C:\\ProgramData' || p === 'C:\\ProgramData\\imcodes-node-uploads') {
+          return { isDirectory: () => true, isSymbolicLink: () => false };
+        }
+        return null;
+      },
+      hasReparsePoint: async () => false,
+      mkdirImpl: untrustedMkdir,
+      applyParentAcl: untrustedApplyParent,
+      verifyParentAcl: async (dir) => evaluateAclReport(makePartitionAclReport(dir, {
+        owner: ALICE_SID,
+      })),
+      applyAcl: untrustedApplyUser,
+      verifyFinalPath: async () => true,
+    })).rejects.toThrow(/windows_upload_untrusted_existing_parent:/);
+    expect(untrustedMkdir).not.toHaveBeenCalled();
+    expect(untrustedApplyParent).not.toHaveBeenCalled();
+    expect(untrustedApplyUser).not.toHaveBeenCalled();
+
+    // Existing untrusted <userSid> dir owned by non-SYSTEM user MUST be refused BEFORE applyAcl!
+    await expect(ensureWindowsUserUploadDirSecured(ALICE_SID, {
+      statImpl: async () => ({ isDirectory: () => true, isSymbolicLink: () => false }),
+      hasReparsePoint: async () => false,
+      verifyParentAcl: async (dir) => evaluateAclReport(makePartitionAclReport(dir)),
+      verifyUserOwner: async () => ALICE_SID,
+      applyAcl: untrustedApplyUser,
+      verifyFinalPath: async () => true,
+    })).rejects.toThrow(`windows_upload_untrusted_existing_user_dir:${ALICE_SID}`);
+    expect(untrustedApplyUser).not.toHaveBeenCalled();
 
     // Reparse-point at C:\ProgramData ancestor MUST fail closed BEFORE mkdir or ACL writes
     const aclOnJunction = vi.fn();
@@ -688,8 +736,129 @@ describe('Windows LocalSystem upload staging root (Option 1 partition)', () => {
     expect(leaked).toEqual([]);
   });
 
-  it('recovers valid Windows user-root commit-intents from service storage, rejects forged destinationDirectory intents, and TTL-cleans persisted historical roots on restart', async () => {
-    const root = await mkdtemp(join(tmpdir(), 'imcodes-win-intent-ttl-'));
+  it('enforces inherited/protected user RX ACL across cross-root publish (machine-direct & direct worker), rejecting private-only ACLs', async () => {
+    const validFileAcl: AclReport = {
+      path: resolveWindowsUserUploadPath(ALICE_SID) + '\\upl\\file.txt',
+      owner: WINDOWS_SYSTEM_SID,
+      protectedDacl: false,
+      principals: [
+        { sid: WINDOWS_SYSTEM_SID, isAllow: true, inherited: true, rights: FS_RIGHTS.FullControl },
+        { sid: WINDOWS_ADMINISTRATORS_SID, isAllow: true, inherited: true, rights: FS_RIGHTS.FullControl },
+        { sid: ALICE_SID, isAllow: true, inherited: true, rights: WINDOWS_USER_READ_EXECUTE },
+      ],
+      raw: '{}',
+    };
+    expect(evaluatePublishedFileAclReport(validFileAcl, ALICE_SID).ok).toBe(true);
+    // Reject file missing user RX (simulating same-volume MoveFile preserving source SYSTEM-only ACL)
+    expect(evaluatePublishedFileAclReport({
+      ...validFileAcl,
+      principals: validFileAcl.principals.filter((p) => p.sid !== ALICE_SID),
+    }, ALICE_SID).reason).toBe(`missing_read_execute:${ALICE_SID}`);
+    // Reject excessive write access or user owner
+    expect(evaluatePublishedFileAclReport({
+      ...validFileAcl,
+      principals: [
+        { sid: WINDOWS_SYSTEM_SID, isAllow: true, inherited: true, rights: FS_RIGHTS.FullControl },
+        { sid: WINDOWS_ADMINISTRATORS_SID, isAllow: true, inherited: true, rights: FS_RIGHTS.FullControl },
+        { sid: ALICE_SID, isAllow: true, inherited: true, rights: FS_RIGHTS.FullControl },
+      ],
+    }, ALICE_SID).reason).toMatch(/^excessive_user_rights:/);
+
+    const root = await mkdtemp(join(tmpdir(), 'imcodes-win-cross-publish-'));
+    cleanupDirs.push(root);
+    const aliceUploads = join(root, 'ProgramData', 'imcodes-node-uploads', ALICE_SID);
+    const serviceDir = join(process.env.IMCODES_HOME!, 'uploads');
+    await mkdir(aliceUploads, { recursive: true });
+    await mkdir(serviceDir, { recursive: true });
+
+    const stagedSrc = join(serviceDir, 'private.part');
+    const publishedDest = join(aliceUploads, '1'.repeat(32), 'hello.txt');
+    await writeFile(stagedSrc, 'hello-world-rx');
+
+    // If destination file lacks user RX, publishWindowsCrossRootFile fails closed WITHOUT deleting stagedSrc!
+    await expect(publishWindowsCrossRootFile(stagedSrc, publishedDest, {
+      verifyFileAcl: (_p, sid) => evaluatePublishedFileAclReport({
+        ...validFileAcl,
+        principals: validFileAcl.principals.filter((p) => p.sid !== sid),
+      }, sid),
+    })).rejects.toThrow(/windows_upload_file_acl_insecure/);
+    expect((await readFile(stagedSrc, 'utf8'))).toBe('hello-world-rx');
+    await expect(access(publishedDest)).rejects.toThrow();
+
+    // When exclusive sibling file inherits user RX, publish succeeds and removes stagedSrc
+    const appliedTo: string[] = [];
+    await publishWindowsCrossRootFile(stagedSrc, publishedDest, {
+      applyFileAcl: (p) => { appliedTo.push(p); },
+      verifyFileAcl: (_p, sid) => evaluatePublishedFileAclReport(validFileAcl, sid),
+    });
+    expect(appliedTo).toHaveLength(1);
+    expect(appliedTo[0]!.startsWith(join(aliceUploads, '1'.repeat(32)))).toBe(true);
+    expect(await readFile(publishedDest, 'utf8')).toBe('hello-world-rx');
+    await expect(access(stagedSrc)).rejects.toThrow();
+
+    // Also verify machine-direct-transfer rejects when published file verifier rejects missing RX!
+    vi.resetModules();
+    const { __setWindowsPublishedFileVerifierForTests: setHook } = await import('../../src/node/windows-upload-root.js');
+    setHook((_p, sid) => evaluatePublishedFileAclReport({
+      ...validFileAcl,
+      principals: validFileAcl.principals.filter((p) => p.sid !== sid),
+    }, sid));
+    const handler = await import('../../src/daemon/file-transfer-handler.js');
+    handler.__setWindowsUploadRootResolverForTests(async () => aliceUploads);
+    const { receiveMachineDirectUpload }: { receiveMachineDirectUpload: typeof ReceiveMachineDirectUploadFn } =
+      await import('../../src/daemon/machine-direct-transfer.js');
+
+    const payload = randomBytes(256);
+    const request: Omit<MachineDirectUploadRequest, 'candidates'> = {
+      type: MACHINE_DIRECT_FILE_TRANSFER_MSG.REQUEST,
+      requestId: randomBytes(16).toString('base64url'),
+      clientUploadId: randomBytes(16).toString('base64url'),
+      capability: randomBytes(32).toString('base64url'),
+      originalName: 'denied-rx.bin',
+      size: payload.length,
+      expiresAt: Date.now() + MACHINE_DIRECT_FILE_TRANSFER_LIMITS.AUTHORITY_TTL_MS,
+    };
+    const server = createNetServer((socket: Socket) => {
+      void (async () => {
+        let buf = Buffer.alloc(0);
+        const line = await new Promise<unknown>((resolve, reject) => {
+          socket.on('data', (chunk) => {
+            buf = Buffer.concat([buf, chunk]);
+            const nl = buf.indexOf(0x0a);
+            if (nl >= 0) resolve(JSON.parse(buf.subarray(0, nl).toString('utf8')));
+          });
+          socket.once('error', reject);
+        });
+        const targetHello = validateMachineDirectTargetHello(line)!;
+        const sourceNonce = randomBytes(MACHINE_DIRECT_FILE_TRANSFER_LIMITS.NONCE_BYTES).toString('base64url');
+        socket.write(`${JSON.stringify({
+          type: MACHINE_DIRECT_HANDSHAKE_MSG.SOURCE_HELLO,
+          requestId: request.requestId,
+          nonce: sourceNonce,
+          proof: createMachineDirectProof(request.capability, 'source', request.requestId, targetHello.nonce, sourceNonce, 0),
+        })}\n`);
+        const key = deriveMachineDirectTransferKey(request.capability, targetHello.nonce, sourceNonce, request.requestId);
+        socket.write(encryptMachineDirectFrame(key, request.requestId, 0n, Buffer.concat([Buffer.from([MACHINE_DIRECT_FRAME_TYPE.DATA]), payload])));
+        const finish = Buffer.alloc(MACHINE_DIRECT_FILE_TRANSFER_LIMITS.FINISH_FRAME_PLAINTEXT_BYTES);
+        finish[0] = MACHINE_DIRECT_FRAME_TYPE.FINISH;
+        finish.writeBigUInt64BE(BigInt(payload.length), 1);
+        socket.write(encryptMachineDirectFrame(key, request.requestId, 1n, finish));
+      })();
+    });
+    netServers.push(server);
+    await new Promise<void>((resolve) => server.listen({ host: '0.0.0.0', port: 0 }, resolve));
+    const port = (server.address() as { port: number }).port;
+
+    const deniedRes = await receiveMachineDirectUpload({
+      ...request,
+      candidates: [{ host: privateIpv4Host(), port }],
+    });
+    expect(deniedRes.type).toBe(MACHINE_DIRECT_FILE_TRANSFER_MSG.ERROR);
+    setHook(null);
+  });
+
+  it('handles production createDirectUploadFilename nested layout, duplicate original names, restart resume, commit-intent recovery, and historical TTL cleanup', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'imcodes-win-prod-worker-'));
     cleanupDirs.push(root);
     const uploadsPartition = join(root, 'ProgramData', 'imcodes-node-uploads');
     const aliceUploads = join(uploadsPartition, ALICE_SID);
@@ -702,40 +871,272 @@ describe('Windows LocalSystem upload staging root (Option 1 partition)', () => {
     const serviceUploads = join(process.env.IMCODES_HOME!, 'uploads');
     await mkdir(serviceUploads, { recursive: true });
 
-    // Create an expired file in Alice's upload root and persist Alice's root via an upload,
-    // plus stage a valid published file + commit-intent in serviceUploads (and a forged dest-dir intent).
-    const handler = await import('../../src/daemon/file-transfer-handler.js');
-    handler.__setWindowsUploadRootResolverForTests(async () => aliceUploads);
-    await handler.ensureUploadDirectory();
+    // Prepare FakeDataChannel & FakePeerConnection for real direct-file-transfer-worker restart + resume
+    class FakeChannel {
+      private msgCb: ((m: string | Buffer | ArrayBuffer) => void) | null = null;
+      private closeCb: (() => void) | null = null;
+      sent: Array<string | Uint8Array> = [];
+      constructor(private readonly label: string) {}
+      getLabel = () => this.label;
+      isOpen = () => true;
+      close = () => { this.closeCb?.(); };
+      bufferedAmount = () => 0;
+      setBufferedAmountLowThreshold = () => {};
+      onMessage = (cb: (m: string | Buffer | ArrayBuffer) => void) => { this.msgCb = cb; };
+      onClosed = (cb: () => void) => { this.closeCb = cb; };
+      onError = () => {};
+      onBufferedAmountLow = () => {};
+      sendMessage = (m: string) => { this.sent.push(m); return true; };
+      sendMessageBinary = (m: Uint8Array) => { this.sent.push(m); return true; };
+      emit(m: string | Buffer | ArrayBuffer) { this.msgCb?.(m); }
+    }
+    let latestPeer: FakePeer | null = null;
+    class FakePeer {
+      private dcCb: ((ch: FakeChannel) => void) | null = null;
+      private descCb: ((sdp: string, type: string) => void) | null = null;
+      private stateCb: ((s: string) => void) | null = null;
+      constructor() { latestPeer = this; }
+      close = () => {};
+      setRemoteDescription = (_sdp: string, type: string) => {
+        if (type === 'offer') this.descCb?.('ans', 'answer');
+      };
+      addRemoteCandidate = () => {};
+      rtt = () => 1;
+      maxMessageSize = () => 262_144;
+      getSelectedCandidatePair = () => ({ local: { address: '127.0.0.1', port: 1, type: 'host', transportType: 'udp' }, remote: { address: '127.0.0.1', port: 2, type: 'host', transportType: 'udp' } });
+      onDataChannel = (cb: (ch: FakeChannel) => void) => { this.dcCb = cb; };
+      onLocalDescription = (cb: (sdp: string, type: string) => void) => { this.descCb = cb; };
+      onLocalCandidate = () => {};
+      onStateChange = (cb: (s: string) => void) => { this.stateCb = cb; };
+      emitChannel(ch: FakeChannel) { this.dcCb?.(ch); }
+    }
 
-    const expiredAliceFile = join(aliceUploads, `${'f'.repeat(32)}_stale.txt`);
-    await writeFile(expiredAliceFile, 'stale-alice-bytes');
+    const loadDirectWorker = async (activeRoot: () => Promise<string | null>) => {
+      vi.resetModules();
+      vi.doMock('node-datachannel', () => ({ PeerConnection: FakePeer, initLogger: vi.fn(), cleanup: vi.fn() }));
+      const handler = await import('../../src/daemon/file-transfer-handler.js');
+      handler.__setWindowsUploadRootResolverForTests(activeRoot);
+      const { __setWindowsPublishedFileVerifierForTests: setVerifier } = await import('../../src/node/windows-upload-root.js');
+      setVerifier((_p, sid) => ({
+        ok: sid === ALICE_SID,
+        reason: sid === ALICE_SID ? 'ok' : `missing_read_execute:${sid}`,
+      }));
+      const worker = await import('../../src/daemon/direct-file-transfer-worker.js');
+      worker.__setDirectFileTransferWorkerHostForTests(async (method, args) => {
+        if (method === 'tryClaimClientUpload') return 'claim-token';
+        if (method === 'releaseClientUploadClaim') return null;
+        if (method === 'touchClientUploadClaim') return null;
+        if (method === 'lookupAttachmentByClientUploadId') {
+          return handler.lookupAttachmentByClientUploadId(String(args[0] ?? '')) ?? null;
+        }
+        if (method === 'finalizeDirectUploadedFile') {
+          return await handler.finalizeDirectUploadedFile(args[0] as never);
+        }
+        throw new Error(`unexpected_host_method:${method}`);
+      });
+      expect(await worker.initializeDirectFileTransfer()).toBe(true);
+      await handler.initFileTransfer();
+      return { handler, worker };
+    };
+
+    const payload1 = Buffer.from('hello-part-1-and-part-2-payload', 'utf8');
+    const splitAt = 13;
+    const sha1 = createHash('sha256').update(payload1).digest('hex');
+
+    const serverId = 'daemon-win-0001';
+    const browserTabId = 'browser-tab-0001';
+    const leaseId = 'lease-win-0001';
+
+    // Attempt 1: partially upload `hello.txt` via real worker (uses production 32-hex ID nested finalPath), then drop!
+    const boot1 = await loadDirectWorker(async () => aliceUploads);
+    const controlSent1: Array<Record<string, unknown>> = [];
+    const sender1 = { send: (m: unknown) => controlSent1.push(m as Record<string, unknown>) };
+    await boot1.worker.handleDirectFileTransferCommand({
+      type: DIRECT_FILE_TRANSFER_MSG.LEASE_PREPARE,
+      protocolVersion: DIRECT_FILE_TRANSFER_PROTOCOL_VERSION,
+      requestId: 'req-lease-0001', serverId, browserTabId, leaseId,
+      leaseGeneration: 1, daemonGeneration: 1, expiresAt: Date.now() + 60_000, iceServers: [],
+    }, sender1);
+    await boot1.worker.handleDirectFileTransferCommand({
+      type: DIRECT_FILE_TRANSFER_MSG.LEASE_OFFER,
+      protocolVersion: DIRECT_FILE_TRANSFER_PROTOCOL_VERSION,
+      requestId: 'req-lease-0001', serverId, browserTabId, leaseId,
+      leaseGeneration: 1, daemonGeneration: 1, sdp: 'browser-offer-1',
+    }, sender1);
+    const prepOk = await boot1.worker.handleDirectFileTransferCommand({
+      type: DIRECT_FILE_TRANSFER_MSG.PREPARE,
+      protocolVersion: DIRECT_FILE_TRANSFER_PROTOCOL_VERSION,
+      requestId: 'req-upload-0001', serverId, browserTabId, leaseId,
+      leaseGeneration: 1, daemonGeneration: 1, attemptId: 'attempt-win-0001', attempt: 1,
+      direction: DIRECT_FILE_TRANSFER_DIRECTION.UPLOAD, operationId: 'op-dup-hello-0001',
+      clientUploadId: 'op-dup-hello-0001', filename: 'hello.txt', size: payload1.length, sha256: sha1,
+      authority: 'A'.repeat(43), authorityExpiresAt: Date.now() + 60_000,
+      channelLabel: 'imcodes-file-upload-0001', iceServers: [],
+    }, sender1);
+    expect(prepOk).toBe(true);
+    const ch1 = new FakeChannel('imcodes-file-upload-0001');
+    latestPeer!.emitChannel(ch1);
+    ch1.emit(JSON.stringify({
+      type: DIRECT_FILE_TRANSFER_DATA_MSG.START,
+      protocolVersion: DIRECT_FILE_TRANSFER_PROTOCOL_VERSION,
+      serverId, browserTabId, leaseId, leaseGeneration: 1, daemonGeneration: 1,
+      requestId: 'req-upload-0001', attemptId: 'attempt-win-0001', attempt: 1, direction: DIRECT_FILE_TRANSFER_DIRECTION.UPLOAD,
+      operationId: 'op-dup-hello-0001', authority: 'A'.repeat(43),
+    }));
+    await vi.waitFor(() => expect(ch1.sent).toContainEqual(expect.stringContaining(DIRECT_FILE_TRANSFER_DATA_MSG.ACCEPTED)));
+    ch1.emit(payload1.subarray(0, splitAt));
+    await vi.waitFor(() => expect(ch1.sent.some((m) => typeof m === 'string' && m.includes(`"committedBytes":${splitAt}`))).toBe(true));
+    ch1.close();
+
+    // `.part` and `.resume.json` MUST reside strictly inside serviceUploads, NEVER inside aliceUploads!
+    expect((await readdir(serviceUploads)).filter((f) => f.endsWith('.part'))).toHaveLength(1);
+    expect((await readdir(serviceUploads)).filter((f) => f.endsWith('.resume.json'))).toHaveLength(1);
+
+    // Simulated process restart while active user is still Alice (or switched — resume keeps pinned Alice path!):
+    // Resume MUST rehydrate nested `<aliceUploads>/<32hex>/hello.txt` from serviceUploads/*.resume.json!
+    const boot2 = await loadDirectWorker(async () => aliceUploads);
+    const controlSent2: Array<Record<string, unknown>> = [];
+    const sender2 = { send: (m: unknown) => controlSent2.push(m as Record<string, unknown>) };
+    await boot2.worker.handleDirectFileTransferCommand({
+      type: DIRECT_FILE_TRANSFER_MSG.LEASE_PREPARE,
+      protocolVersion: DIRECT_FILE_TRANSFER_PROTOCOL_VERSION,
+      requestId: 'req-lease-0002', serverId, browserTabId, leaseId,
+      leaseGeneration: 1, daemonGeneration: 1, expiresAt: Date.now() + 60_000, iceServers: [],
+    }, sender2);
+    await boot2.worker.handleDirectFileTransferCommand({
+      type: DIRECT_FILE_TRANSFER_MSG.LEASE_OFFER,
+      protocolVersion: DIRECT_FILE_TRANSFER_PROTOCOL_VERSION,
+      requestId: 'req-lease-0002', serverId, browserTabId, leaseId,
+      leaseGeneration: 1, daemonGeneration: 1, sdp: 'browser-offer-2',
+    }, sender2);
+    await boot2.worker.handleDirectFileTransferCommand({
+      type: DIRECT_FILE_TRANSFER_MSG.PREPARE,
+      protocolVersion: DIRECT_FILE_TRANSFER_PROTOCOL_VERSION,
+      requestId: 'req-up-1-resume', serverId, browserTabId, leaseId,
+      leaseGeneration: 1, daemonGeneration: 1, attemptId: 'attempt-win-0002', attempt: 2,
+      direction: DIRECT_FILE_TRANSFER_DIRECTION.UPLOAD, operationId: 'op-dup-hello-0001',
+      clientUploadId: 'op-dup-hello-0001', filename: 'hello.txt', size: payload1.length, sha256: sha1,
+      authority: 'B'.repeat(43), authorityExpiresAt: Date.now() + 60_000,
+      channelLabel: 'imcodes-file-upload-0002', iceServers: [],
+    }, sender2);
+    const ch1r = new FakeChannel('imcodes-file-upload-0002');
+    latestPeer!.emitChannel(ch1r);
+    ch1r.emit(JSON.stringify({
+      type: DIRECT_FILE_TRANSFER_DATA_MSG.START,
+      protocolVersion: DIRECT_FILE_TRANSFER_PROTOCOL_VERSION,
+      serverId, browserTabId, leaseId, leaseGeneration: 1, daemonGeneration: 1,
+      requestId: 'req-up-1-resume', attemptId: 'attempt-win-0002', attempt: 2, direction: DIRECT_FILE_TRANSFER_DIRECTION.UPLOAD,
+      operationId: 'op-dup-hello-0001', authority: 'B'.repeat(43), resumeOffset: splitAt,
+    }));
+    await vi.waitFor(() => expect(ch1r.sent).toContainEqual(expect.stringContaining(DIRECT_FILE_TRANSFER_DATA_MSG.ACCEPTED)));
+    ch1r.emit(payload1.subarray(splitAt));
+    await vi.waitFor(() => expect(ch1r.sent.some((m) => typeof m === 'string' && m.includes(`"committedBytes":${payload1.length}`))).toBe(true));
+    ch1r.emit(JSON.stringify({
+      type: DIRECT_FILE_TRANSFER_DATA_MSG.FINISH,
+      protocolVersion: DIRECT_FILE_TRANSFER_PROTOCOL_VERSION,
+      serverId, browserTabId, leaseId, leaseGeneration: 1, daemonGeneration: 1,
+      requestId: 'req-up-1-resume', attemptId: 'attempt-win-0002', attempt: 2, direction: DIRECT_FILE_TRANSFER_DIRECTION.UPLOAD,
+      operationId: 'op-dup-hello-0001', totalBytes: payload1.length, sha256: sha1,
+    }));
+    await vi.waitFor(() => expect(controlSent2).toContainEqual(expect.objectContaining({
+      type: DIRECT_FILE_TRANSFER_MSG.TERMINAL,
+      state: DIRECT_FILE_TRANSFER_TERMINAL_STATE.COMMITTED,
+    })));
+    const committed1 = boot2.handler.lookupAttachmentByClientUploadId('op-dup-hello-0001')!;
+    expect(committed1.daemonPath.startsWith(aliceUploads)).toBe(true);
+    expect(committed1.originalName).toBe('hello.txt');
+    expect(await readFile(committed1.daemonPath, 'utf8')).toBe(payload1.toString('utf8'));
+
+    // Negative cross-root ACL check on direct-file-transfer-worker finishUpload:
+    // if user RX is missing, publish rejects fail-closed (no COMMITTED terminal state, no attachment registered)
+    const { __setWindowsPublishedFileVerifierForTests: setBoot2Verifier } = await import('../../src/node/windows-upload-root.js');
+    setBoot2Verifier((_p, sid) => ({ ok: false, reason: `missing_read_execute:${sid}` }));
+    const controlSentNeg: Array<Record<string, unknown>> = [];
+    const senderNeg = { send: (m: unknown) => controlSentNeg.push(m as Record<string, unknown>) };
+    await boot2.worker.handleDirectFileTransferCommand({
+      type: DIRECT_FILE_TRANSFER_MSG.PREPARE,
+      protocolVersion: DIRECT_FILE_TRANSFER_PROTOCOL_VERSION,
+      requestId: 'req-upload-neg-0001', serverId, browserTabId, leaseId,
+      leaseGeneration: 1, daemonGeneration: 1, attemptId: 'attempt-neg-0001', attempt: 1,
+      direction: DIRECT_FILE_TRANSFER_DIRECTION.UPLOAD, operationId: 'op-neg-rx-0001',
+      clientUploadId: 'op-neg-rx-0001', filename: 'hello.txt', size: payload1.length, sha256: sha1,
+      authority: 'C'.repeat(43), authorityExpiresAt: Date.now() + 60_000,
+      channelLabel: 'imcodes-file-upload-0003', iceServers: [],
+    }, senderNeg);
+    const chNeg = new FakeChannel('imcodes-file-upload-0003');
+    latestPeer!.emitChannel(chNeg);
+    chNeg.emit(JSON.stringify({
+      type: DIRECT_FILE_TRANSFER_DATA_MSG.START,
+      protocolVersion: DIRECT_FILE_TRANSFER_PROTOCOL_VERSION,
+      serverId, browserTabId, leaseId, leaseGeneration: 1, daemonGeneration: 1,
+      requestId: 'req-upload-neg-0001', attemptId: 'attempt-neg-0001', attempt: 1, direction: DIRECT_FILE_TRANSFER_DIRECTION.UPLOAD,
+      operationId: 'op-neg-rx-0001', authority: 'C'.repeat(43),
+    }));
+    await vi.waitFor(() => expect(chNeg.sent).toContainEqual(expect.stringContaining(DIRECT_FILE_TRANSFER_DATA_MSG.ACCEPTED)));
+    chNeg.emit(payload1);
+    await vi.waitFor(() => expect(chNeg.sent.some((m) => typeof m === 'string' && m.includes(`"committedBytes":${payload1.length}`))).toBe(true));
+    chNeg.emit(JSON.stringify({
+      type: DIRECT_FILE_TRANSFER_DATA_MSG.FINISH,
+      protocolVersion: DIRECT_FILE_TRANSFER_PROTOCOL_VERSION,
+      serverId, browserTabId, leaseId, leaseGeneration: 1, daemonGeneration: 1,
+      requestId: 'req-upload-neg-0001', attemptId: 'attempt-neg-0001', attempt: 1, direction: DIRECT_FILE_TRANSFER_DIRECTION.UPLOAD,
+      operationId: 'op-neg-rx-0001', totalBytes: payload1.length, sha256: sha1,
+    }));
+    await vi.waitFor(() => expect(controlSentNeg).toContainEqual(expect.objectContaining({
+      type: DIRECT_FILE_TRANSFER_MSG.TERMINAL,
+      state: DIRECT_FILE_TRANSFER_TERMINAL_STATE.FAILED,
+    })));
+    expect(boot2.handler.lookupAttachmentByClientUploadId('op-neg-rx-0001')).toBeUndefined();
+    setBoot2Verifier((_p, sid) => ({ ok: sid === ALICE_SID, reason: sid === ALICE_SID ? 'ok' : `missing_read_execute:${sid}` }));
+
+    // Also test duplicate `hello.txt` commit-intents keyed by distinct 32-hex IDs + interrupted nested commit recovery + forged destinationDirectory rejection!
+    const expiredAliceFile = join(aliceUploads, boot2.handler.createDirectUploadFilename('stale.txt'));
+    await mkdir(expiredAliceFile, { recursive: true });
+    await writeFile(join(expiredAliceFile, 'stale.txt'), 'stale-alice-bytes');
     const expiredDate = new Date(Date.now() - 25 * 60 * 60 * 1000);
     await utimes(expiredAliceFile, expiredDate, expiredDate);
 
-    const validName = `${'e'.repeat(32)}_recover.txt`;
-    const validTarget = join(aliceUploads, validName);
-    await writeFile(validTarget, 'recover-me');
+    const dupIdA = boot2.handler.createDirectUploadFilename('hello.txt');
+    const dupIdB = boot2.handler.createDirectUploadFilename('hello.txt');
+    expect(dupIdA).not.toBe(dupIdB);
+    const dupTargetA = join(aliceUploads, dupIdA, 'hello.txt');
+    const dupTargetB = join(aliceUploads, dupIdB, 'hello.txt');
+    await mkdir(join(aliceUploads, dupIdA), { recursive: true });
+    await mkdir(join(aliceUploads, dupIdB), { recursive: true });
+    await writeFile(dupTargetA, 'dup-hello-A');
+    await writeFile(dupTargetB, 'dup-hello-B');
     await writeFile(
-      join(serviceUploads, `${validName}${DIRECT_FILE_TRANSFER_COMMIT_INTENT_SUFFIX}`),
+      join(serviceUploads, `${dupIdA}${DIRECT_FILE_TRANSFER_COMMIT_INTENT_SUFFIX}`),
       JSON.stringify({
-        clientUploadId: 'cid-recover-alice',
-        filename: validName,
-        originalName: 'recover.txt',
+        clientUploadId: 'cid-dup-hello-a',
+        filename: dupIdA,
+        originalName: 'hello.txt',
         mime: 'text/plain',
-        resolved: validTarget,
-        size: 10,
+        resolved: dupTargetA,
+        size: 11,
+      }),
+    );
+    await writeFile(
+      join(serviceUploads, `${dupIdB}${DIRECT_FILE_TRANSFER_COMMIT_INTENT_SUFFIX}`),
+      JSON.stringify({
+        clientUploadId: 'cid-dup-hello-b',
+        filename: dupIdB,
+        originalName: 'hello.txt',
+        mime: 'text/plain',
+        resolved: dupTargetB,
+        size: 11,
       }),
     );
 
-    const forgedName = `${'d'.repeat(32)}_forged.txt`;
-    const forgedTarget = join(aliceUploads, forgedName);
+    const forgedId = boot2.handler.createDirectUploadFilename('forged.txt');
+    const forgedTarget = join(aliceUploads, forgedId, 'forged.txt');
+    await mkdir(join(aliceUploads, forgedId), { recursive: true });
     await writeFile(forgedTarget, 'forged-dest');
     await writeFile(
-      join(serviceUploads, `${forgedName}${DIRECT_FILE_TRANSFER_COMMIT_INTENT_SUFFIX}`),
+      join(serviceUploads, `${forgedId}${DIRECT_FILE_TRANSFER_COMMIT_INTENT_SUFFIX}`),
       JSON.stringify({
         clientUploadId: 'cid-forged-dest',
-        filename: forgedName,
+        filename: forgedId,
         originalName: 'forged.txt',
         resolved: forgedTarget,
         size: 11,
@@ -743,32 +1144,30 @@ describe('Windows LocalSystem upload staging root (Option 1 partition)', () => {
       }),
     );
 
-    // Simulate restart when active user has switched to Bob (resolver returns Bob, never Alice):
-    vi.resetModules();
-    const restartedHandler = await import('../../src/daemon/file-transfer-handler.js');
-    restartedHandler.__setWindowsUploadRootResolverForTests(async () => bobUploads);
-    await restartedHandler.initFileTransfer();
-
-    // Expired file in persisted historical Alice root MUST be cleaned up on restart!
+    // Restart with Bob active (never Alice): TTL cleanup removes expired Alice subdir, AND commit recovery replays BOTH duplicate `hello.txt` uploads without collision while dropping forged intent!
+    const boot3 = await loadDirectWorker(async () => bobUploads);
     await expect(access(expiredAliceFile)).rejects.toThrow();
 
-    // Worker commit-intent recovery in serviceUploads replays valid Alice intent via host and drops forged destinationDirectory intent!
-    const directWorker = await import('../../src/daemon/direct-file-transfer-worker.js');
-    directWorker.__setDirectFileTransferWorkerHostForTests(async (method, args) => {
+    boot3.worker.__setDirectFileTransferWorkerHostForTests(async (method, args) => {
       if (method === 'lookupAttachmentByClientUploadId') {
-        return restartedHandler.lookupAttachmentByClientUploadId(String(args[0] ?? ''));
+        return boot3.handler.lookupAttachmentByClientUploadId(String(args[0] ?? ''));
       }
       if (method === 'finalizeDirectUploadedFile') {
-        return await restartedHandler.finalizeDirectUploadedFile(args[0] as never);
+        return await boot3.handler.finalizeDirectUploadedFile(args[0] as never);
       }
       throw new Error(`unexpected_host_method:${method}`);
     });
-    expect(await directWorker.recoverInterruptedUploadCommits()).toBe(1);
-    expect(restartedHandler.lookupAttachmentByClientUploadId('cid-recover-alice')).toMatchObject({
-      daemonPath: validTarget,
-      originalName: 'recover.txt',
+    expect(await boot3.worker.recoverInterruptedUploadCommits()).toBe(2);
+    expect(boot3.handler.lookupAttachmentByClientUploadId('cid-dup-hello-a')).toMatchObject({
+      daemonPath: dupTargetA,
+      originalName: 'hello.txt',
     });
-    expect(restartedHandler.lookupAttachmentByClientUploadId('cid-forged-dest')).toBeUndefined();
+    expect(boot3.handler.lookupAttachmentByClientUploadId('cid-dup-hello-b')).toMatchObject({
+      daemonPath: dupTargetB,
+      originalName: 'hello.txt',
+    });
+    expect(boot3.handler.lookupAttachmentByClientUploadId('cid-forged-dest')).toBeUndefined();
     await expect(access(join(adminDest, 'forged.txt'))).rejects.toThrow();
+    vi.doUnmock('node-datachannel');
   });
 });

@@ -1,9 +1,9 @@
 import { createHash, randomBytes } from 'node:crypto';
-import { constants as fsConstants } from 'node:fs';
-import { copyFile, lstat, mkdir, open, readdir, readFile, stat, statfs, unlink, rename, writeFile } from 'node:fs/promises';
+import { mkdir, open, readdir, readFile, stat, statfs, unlink, rename, writeFile, lstat } from 'node:fs/promises';
 import type { FileHandle } from 'node:fs/promises';
 import path from 'node:path';
 import logger from '../util/logger.js';
+import { publishWindowsCrossRootFile } from '../node/windows-upload-root.js';
 import {
   DIRECT_CONNECTIVITY_RUNTIME_ERROR,
   DIRECT_CONNECTIVITY_RUNTIME_STATE,
@@ -546,29 +546,42 @@ function servicePrivateUploadDir(): string {
   return path.dirname(resolveUploadPath('probe.bin', undefined, { servicePrivate: true }));
 }
 
-async function moveFileSafely(srcPath: string, destPath: string): Promise<void> {
-  await mkdir(path.dirname(destPath), { recursive: true });
-  try {
-    await rename(srcPath, destPath);
-  } catch (err) {
-    const code = (err as { code?: unknown } | null)?.code;
-    if (code !== 'EXDEV') throw err;
-    const siblingTemp = `${destPath}.promote-${randomBytes(8).toString('hex')}.part`;
-    try {
-      await copyFile(srcPath, siblingTemp, fsConstants.COPYFILE_EXCL);
-      const handle = await open(siblingTemp, 'r+');
-      try {
-        await handle.sync();
-      } finally {
-        await handle.close();
-      }
-      await rename(siblingTemp, destPath);
-      await unlink(srcPath).catch(() => {});
-    } catch (copyErr) {
-      await unlink(siblingTemp).catch(() => {});
-      throw copyErr;
-    }
+function isValidDirectUploadFinalPath(
+  finalPath: string,
+  storageFilename: string,
+  serviceDir: string,
+  options: { requireInsideServiceDir?: boolean } = {},
+): boolean {
+  if (!storageFilename || storageFilename !== path.basename(storageFilename)) return false;
+  const resolvedServiceDir = path.resolve(serviceDir);
+  const resolvedFinal = path.resolve(finalPath);
+  const fileBase = path.basename(resolvedFinal);
+  if (!fileBase || fileBase === '.' || fileBase === '..') return false;
+  const parentDir = path.dirname(resolvedFinal);
+  if (fileBase === storageFilename) {
+    return parentDir === resolvedServiceDir;
   }
+  const parentBase = path.basename(parentDir);
+  if (!/^[a-f0-9]{32}$/i.test(storageFilename) || parentBase !== storageFilename) {
+    return false;
+  }
+  if (options.requireInsideServiceDir) {
+    return path.dirname(parentDir) === resolvedServiceDir;
+  }
+  return true;
+}
+
+async function moveFileSafely(srcPath: string, destPath: string): Promise<void> {
+  const destDir = path.dirname(path.resolve(destPath));
+  const serviceDir = path.resolve(servicePrivateUploadDir());
+  if (destDir === serviceDir) {
+    await mkdir(destDir, { recursive: true });
+    await rename(srcPath, destPath);
+    return;
+  }
+  // Cross-root or nested destination publish: never rename directly across permission
+  // boundaries because same-volume NTFS moves retain the service-private ACL.
+  await publishWindowsCrossRootFile(srcPath, destPath);
 }
 
 type UploadResumeSidecar = UploadResumeState & { operationId: string };
@@ -633,7 +646,7 @@ async function loadUploadResumeSidecar(operationId: string): Promise<UploadResum
       return undefined;
     }
     if (path.dirname(path.resolve(parsed.partPath)) !== resolvedDir) return undefined;
-    if (path.basename(parsed.finalPath) !== parsed.finalFilename) return undefined;
+    if (!isValidDirectUploadFinalPath(parsed.finalPath, parsed.finalFilename, resolvedDir)) return undefined;
     if (parsed.expiresAt <= Date.now()) return undefined;
     return {
       partPath: parsed.partPath,
@@ -747,17 +760,18 @@ interface UploadCommitIntent {
   sessionName?: string;
 }
 
-function commitIntentPathFor(finalPath: string): string {
-  const serviceDir = servicePrivateUploadDir();
-  if (path.dirname(path.resolve(finalPath)) === path.resolve(serviceDir)) {
+function commitIntentPathFor(finalPath: string, filename?: string): string {
+  const serviceDir = path.resolve(servicePrivateUploadDir());
+  if (path.dirname(path.resolve(finalPath)) === serviceDir) {
     return `${finalPath}${DIRECT_FILE_TRANSFER_COMMIT_INTENT_SUFFIX}`;
   }
-  return path.join(serviceDir, `${path.basename(finalPath)}${DIRECT_FILE_TRANSFER_COMMIT_INTENT_SUFFIX}`);
+  const key = filename && filename === path.basename(filename) ? filename : path.basename(finalPath);
+  return path.join(serviceDir, `${key}${DIRECT_FILE_TRANSFER_COMMIT_INTENT_SUFFIX}`);
 }
 
 /** Durably record the intent to publish. Must complete before the rename. */
 async function writeUploadCommitIntent(intent: UploadCommitIntent): Promise<void> {
-  const intentPath = commitIntentPathFor(intent.resolved);
+  const intentPath = commitIntentPathFor(intent.resolved, intent.filename);
   await mkdir(path.dirname(intentPath), { recursive: true });
   const handle = await open(intentPath, 'w', 0o600);
   try {
@@ -821,15 +835,15 @@ export async function recoverInterruptedUploadCommits(): Promise<number> {
     // service-private directory. User-accessible directories are never scanned
     // for intents, and custom destinationDirectory intents MUST resolve inside
     // the service-private directory.
-    const expectedFilename = entry.slice(0, -DIRECT_FILE_TRANSFER_COMMIT_INTENT_SUFFIX.length);
-    const localResolved = path.join(directory, expectedFilename);
+    const expectedKey = entry.slice(0, -DIRECT_FILE_TRANSFER_COMMIT_INTENT_SUFFIX.length);
     const raw = await readFile(intentPath, 'utf8').catch(() => null);
     const intent = raw === null ? null : parseUploadCommitIntent(raw);
     const validTarget = Boolean(
       intent
-      && intent.filename === expectedFilename
-      && path.basename(intent.resolved) === expectedFilename
-      && (!intent.destinationDirectory || path.resolve(intent.resolved) === path.resolve(localResolved)),
+      && intent.filename === expectedKey
+      && isValidDirectUploadFinalPath(intent.resolved, expectedKey, directory, {
+        requireInsideServiceDir: Boolean(intent.destinationDirectory),
+      }),
     );
     if (!validTarget || !intent) {
       // Unreadable, malformed, or forged: discard without trusting it.
@@ -1960,7 +1974,7 @@ async function startUpload(transfer: ActiveDirectTransfer, requestedResumeOffset
     : serviceRoot;
   const partPath = priorResume && resumeIdentityMatches
     ? priorResume.partPath
-    : path.join(partDir, `${path.basename(finalPath)}.${randomBytes(16).toString('hex')}.part`);
+    : path.join(partDir, `${filename}.${randomBytes(16).toString('hex')}.part`);
   transfer.partPath = partPath;
   transfer.finalPath = finalPath;
   transfer.finalFilename = filename;
@@ -2139,7 +2153,7 @@ function enqueueUploadChunk(transfer: ActiveDirectTransfer, bytes: Uint8Array): 
   const copy = Buffer.from(bytes);
   transfer.writeChain = transfer.writeChain.then(async () => {
     if (!transfer.uploadFileHandle || transfer.settled) return;
-    await transfer.uploadFileHandle.write(copy);
+    await transfer.uploadFileHandle.write(copy, 0, copy.byteLength, transfer.received);
     transfer.hash.update(copy);
     transfer.received += copy.byteLength;
     transfer.pendingBytes -= copy.byteLength;
@@ -2197,7 +2211,7 @@ async function finishUpload(transfer: ActiveDirectTransfer, totalBytes: number, 
   const attachment = await finalizeDirectUploadedFile({ ...intent });
   // The registry now references the file; the write-ahead record has done its
   // job. A leftover here is harmless — replay is idempotent via lookup.
-  await unlink(commitIntentPathFor(intent.resolved)).catch(() => {});
+  await unlink(commitIntentPathFor(intent.resolved, intent.filename)).catch(() => {});
   transfer.settled = true;
   directFileMetric('direct_success', {
     direction: authority.direction,

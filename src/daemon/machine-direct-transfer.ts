@@ -6,8 +6,9 @@ import {
   randomBytes,
   timingSafeEqual,
 } from 'node:crypto';
-import { constants as fsConstants, type Stats } from 'node:fs';
-import { copyFile, mkdir, open, lstat, readFile, realpath, rename, stat, unlink, writeFile, type FileHandle } from 'node:fs/promises';
+import type { Stats } from 'node:fs';
+import { mkdir, open, lstat, readFile, realpath, rename, stat, unlink, writeFile, type FileHandle } from 'node:fs/promises';
+import { publishWindowsCrossRootFile } from '../node/windows-upload-root.js';
 import { networkInterfaces } from 'node:os';
 import { createServer, connect, isIP, type Server, type Socket } from 'node:net';
 import { basename, dirname, join, resolve } from 'node:path';
@@ -1005,25 +1006,10 @@ export async function receiveMachineDirectUpload(
       await file.sync();
       await file.close();
       file = undefined;
-      try {
+      if (dirname(resolve(resolved)) === resolve(serviceDir)) {
         await rename(temp, resolved);
-      } catch (renameErr) {
-        if ((renameErr as { code?: unknown } | null)?.code !== 'EXDEV') throw renameErr;
-        const siblingTemp = `${resolved}.promote-${randomBytes(8).toString('hex')}.part`;
-        try {
-          await copyFile(temp, siblingTemp, fsConstants.COPYFILE_EXCL);
-          const promoteHandle = await open(siblingTemp, 'r+');
-          try {
-            await promoteHandle.sync();
-          } finally {
-            await promoteHandle.close();
-          }
-          await rename(siblingTemp, resolved);
-          await unlink(temp).catch(() => {});
-        } catch (copyErr) {
-          await unlink(siblingTemp).catch(() => {});
-          throw copyErr;
-        }
+      } else {
+        await publishWindowsCrossRootFile(temp, resolved);
       }
       temp = '';
       await unlink(resumeMetaPath).catch(() => {});

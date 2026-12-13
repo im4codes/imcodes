@@ -23,9 +23,11 @@
  *     and explicit `destinationDirectory` staging remain strictly inside `defaultUploadDir()`.
  */
 import { execFileSync } from 'node:child_process';
-import { lstat, mkdir } from 'node:fs/promises';
+import { randomBytes } from 'node:crypto';
+import { constants as fsConstants } from 'node:fs';
+import { copyFile, lstat, mkdir, open, rename, unlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { posix, win32 } from 'node:path';
+import { dirname, basename, join, posix, resolve, win32 } from 'node:path';
 import {
   FS_RIGHTS,
   REQUIRED_FULL_CONTROL,
@@ -74,6 +76,7 @@ export interface WindowsUploadRootDeps {
   verifyParentAcl?: (dirPath: string) => AclCheckResult | Promise<AclCheckResult>;
   applyAcl?: (dirPath: string, userSid: string) => void | Promise<void>;
   verifyAcl?: (dirPath: string, userSid: string) => AclCheckResult | Promise<AclCheckResult>;
+  verifyUserOwner?: (dirPath: string) => string | null | Promise<string | null>;
   verifyFinalPath?: (dirPath: string) => boolean | Promise<boolean>;
 }
 
@@ -262,15 +265,28 @@ public static class ImcodesWinUploadHandle {
     public uint FileIndexHigh;
     public uint FileIndexLow;
   }
+  [StructLayout(LayoutKind.Sequential)]
+  public struct SECURITY_ATTRIBUTES {
+    public int nLength;
+    public IntPtr lpSecurityDescriptor;
+    public bool bInheritHandle;
+  }
   [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
   static extern IntPtr CreateFileW(string lpFileName, uint dwDesiredAccess, uint dwShareMode, IntPtr lpSecurityAttributes, uint dwCreationDisposition, uint dwFlagsAndAttributes, IntPtr hTemplateFile);
+  [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+  static extern bool CreateDirectoryW(string lpPathName, ref SECURITY_ATTRIBUTES lpSecurityAttributes);
   [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
   static extern uint GetFinalPathNameByHandleW(IntPtr hFile, StringBuilder lpszFilePath, uint cchFilePath, uint dwFlags);
   [DllImport("kernel32.dll", SetLastError = true)]
   static extern bool GetFileInformationByHandle(IntPtr hFile, out BY_HANDLE_FILE_INFORMATION lpFileInformation);
   [DllImport("kernel32.dll", SetLastError = true)]
   static extern bool CloseHandle(IntPtr hObject);
+  [DllImport("advapi32.dll", SetLastError = true)]
+  static extern bool SetKernelObjectSecurity(IntPtr Handle, int SecurityInformation, byte[] SecurityDescriptor);
   const uint FILE_READ_ATTRIBUTES = 0x80;
+  const uint READ_CONTROL = 0x20000;
+  const uint WRITE_DAC = 0x40000;
+  const uint WRITE_OWNER = 0x80000;
   const uint FILE_SHARE_READ = 1;
   const uint FILE_SHARE_WRITE = 2;
   const uint FILE_SHARE_DELETE = 4;
@@ -279,22 +295,70 @@ public static class ImcodesWinUploadHandle {
   const uint FILE_FLAG_OPEN_REPARSE_POINT = 0x00200000;
   const uint FILE_ATTRIBUTE_DIRECTORY = 0x10;
   const uint FILE_ATTRIBUTE_REPARSE_POINT = 0x400;
+  const int ERROR_ALREADY_EXISTS = 183;
+  const int OWNER_SECURITY_INFORMATION = 0x1;
+  const int DACL_SECURITY_INFORMATION = 0x4;
+  const int PROTECTED_DACL_SECURITY_INFORMATION = unchecked((int)0x80000000);
+  static bool HandleMatchesPath(IntPtr h, string expectedPath, bool expectDirectory) {
+    BY_HANDLE_FILE_INFORMATION info;
+    if (!GetFileInformationByHandle(h, out info)) return false;
+    bool isDir = (info.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+    if (isDir != expectDirectory) return false;
+    if ((info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) return false;
+    var sb = new StringBuilder(32768);
+    uint n = GetFinalPathNameByHandleW(h, sb, (uint)sb.Capacity, 0);
+    if (n == 0 || n >= sb.Capacity) return false;
+    string finalPath = sb.ToString();
+    if (finalPath.StartsWith(@"\\?\")) finalPath = finalPath.Substring(4);
+    string normExpected = expectedPath.TrimEnd('\\');
+    string normFinal = finalPath.TrimEnd('\\');
+    return string.Equals(normExpected, normFinal, StringComparison.OrdinalIgnoreCase);
+  }
   public static bool VerifyDirectory(string expectedPath) {
     IntPtr h = CreateFileW(expectedPath, FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, IntPtr.Zero, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, IntPtr.Zero);
     if (h == new IntPtr(-1)) return false;
     try {
-      BY_HANDLE_FILE_INFORMATION info;
-      if (!GetFileInformationByHandle(h, out info)) return false;
-      if ((info.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0) return false;
-      if ((info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) return false;
-      var sb = new StringBuilder(32768);
-      uint n = GetFinalPathNameByHandleW(h, sb, (uint)sb.Capacity, 0);
-      if (n == 0 || n >= sb.Capacity) return false;
-      string finalPath = sb.ToString();
-      if (finalPath.StartsWith(@"\\?\")) finalPath = finalPath.Substring(4);
-      string normExpected = expectedPath.TrimEnd('\\');
-      string normFinal = finalPath.TrimEnd('\\');
-      return string.Equals(normExpected, normFinal, StringComparison.OrdinalIgnoreCase);
+      return HandleMatchesPath(h, expectedPath, true);
+    } finally {
+      CloseHandle(h);
+    }
+  }
+  public static bool CreateDirectoryWithSecurity(string dirPath, byte[] securityDescriptor) {
+    GCHandle pinned = GCHandle.Alloc(securityDescriptor, GCHandleType.Pinned);
+    try {
+      SECURITY_ATTRIBUTES sa = new SECURITY_ATTRIBUTES();
+      sa.nLength = Marshal.SizeOf(typeof(SECURITY_ATTRIBUTES));
+      sa.lpSecurityDescriptor = pinned.AddrOfPinnedObject();
+      sa.bInheritHandle = false;
+      if (!CreateDirectoryW(dirPath, ref sa)) {
+        if (Marshal.GetLastWin32Error() != ERROR_ALREADY_EXISTS) {
+          throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+        }
+        return false;
+      }
+      return true;
+    } finally {
+      pinned.Free();
+    }
+  }
+  public static void ApplySecurityToPinnedHandle(string expectedPath, byte[] securityDescriptor, bool expectDirectory) {
+    uint desired = FILE_READ_ATTRIBUTES | READ_CONTROL | WRITE_DAC | WRITE_OWNER;
+    uint flags = FILE_FLAG_OPEN_REPARSE_POINT | (expectDirectory ? FILE_FLAG_BACKUP_SEMANTICS : 0u);
+    IntPtr h = CreateFileW(expectedPath, desired, FILE_SHARE_READ | FILE_SHARE_WRITE, IntPtr.Zero, OPEN_EXISTING, flags, IntPtr.Zero);
+    if (h == new IntPtr(-1)) {
+      throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+    }
+    try {
+      if (!HandleMatchesPath(h, expectedPath, expectDirectory)) {
+        throw new InvalidOperationException("windows_upload_handle_verify_failed:" + expectedPath);
+      }
+      int secInfo = OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION;
+      if (!SetKernelObjectSecurity(h, secInfo, securityDescriptor)) {
+        throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+      }
+      if (!HandleMatchesPath(h, expectedPath, expectDirectory)) {
+        throw new InvalidOperationException("windows_upload_handle_verify_failed_post_acl:" + expectedPath);
+      }
     } finally {
       CloseHandle(h);
     }
@@ -444,21 +508,14 @@ export function evaluateUploadDirAclReport(report: AclReport, userSid: string): 
 }
 
 /**
- * Apply protected DACL atomically via .NET `DirectorySecurity` after pinning the
- * opened Win32 handle with `FILE_FLAG_OPEN_REPARSE_POINT` and verifying `GetFinalPathNameByHandleW`.
- * Never uses `icacls /reset` so parent inheritance is never exposed even transiently.
+ * Build a protected DACL and apply it atomically either at directory creation time or
+ * directly onto an open, path-verified kernel handle (without closing the handle or using `/reset`).
  */
-function applyProtectedAclViaDotNet(dirPath: string, readExecuteUserSid?: string): void {
-  const escaped = dirPath.replaceAll("'", "''");
+function buildDirectorySecurityBlock(readExecuteUserSid?: string): string {
   const userRuleLine = readExecuteUserSid
     ? `$usr = New-Object System.Security.Principal.SecurityIdentifier('${readExecuteUserSid}')\n$sec.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($usr, [System.Security.AccessControl.FileSystemRights]::ReadAndExecute, $inherit, $prop, $allow)))`
     : '';
-  const script = `
-${WIN_HANDLE_VERIFY_PRELUDE}
-$p = '${escaped}'
-if (-not ([ImcodesWinUploadHandle]::VerifyDirectory($p))) {
-  throw "windows_upload_handle_verify_failed:$p"
-}
+  return `
 $sec = New-Object System.Security.AccessControl.DirectorySecurity
 $sec.SetAccessRuleProtection($true, $false)
 $sys = New-Object System.Security.Principal.SecurityIdentifier('${WINDOWS_SYSTEM_SID}')
@@ -470,10 +527,51 @@ $allow = [System.Security.AccessControl.AccessControlType]::Allow
 $sec.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($sys, [System.Security.AccessControl.FileSystemRights]::FullControl, $inherit, $prop, $allow)))
 $sec.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($adm, [System.Security.AccessControl.FileSystemRights]::FullControl, $inherit, $prop, $allow)))
 ${userRuleLine}
-[System.IO.Directory]::SetAccessControl($p, $sec)
-if (-not ([ImcodesWinUploadHandle]::VerifyDirectory($p))) {
-  throw "windows_upload_handle_verify_failed_post_acl:$p"
+`.trim();
 }
+
+function createProtectedDirAtomicallyViaDotNet(dirPath: string, readExecuteUserSid?: string): void {
+  const escaped = dirPath.replaceAll("'", "''");
+  const script = `
+${WIN_HANDLE_VERIFY_PRELUDE}
+$p = '${escaped}'
+${buildDirectorySecurityBlock(readExecuteUserSid)}
+$sd = $sec.GetSecurityDescriptorBinaryForm()
+[void][ImcodesWinUploadHandle]::CreateDirectoryWithSecurity($p, $sd)
+[ImcodesWinUploadHandle]::ApplySecurityToPinnedHandle($p, $sd, $true)
+`.trim();
+  runPowerShell(script);
+}
+
+function applyProtectedAclViaDotNet(dirPath: string, readExecuteUserSid?: string): void {
+  const escaped = dirPath.replaceAll("'", "''");
+  const script = `
+${WIN_HANDLE_VERIFY_PRELUDE}
+$p = '${escaped}'
+${buildDirectorySecurityBlock(readExecuteUserSid)}
+$sd = $sec.GetSecurityDescriptorBinaryForm()
+[ImcodesWinUploadHandle]::ApplySecurityToPinnedHandle($p, $sd, $true)
+`.trim();
+  runPowerShell(script);
+}
+
+function applyProtectedFileAclViaDotNet(filePath: string, readExecuteUserSid: string): void {
+  const escaped = filePath.replaceAll("'", "''");
+  const script = `
+${WIN_HANDLE_VERIFY_PRELUDE}
+$p = '${escaped}'
+$sec = New-Object System.Security.AccessControl.FileSecurity
+$sec.SetAccessRuleProtection($true, $false)
+$sys = New-Object System.Security.Principal.SecurityIdentifier('${WINDOWS_SYSTEM_SID}')
+$adm = New-Object System.Security.Principal.SecurityIdentifier('${WINDOWS_ADMINISTRATORS_SID}')
+$usr = New-Object System.Security.Principal.SecurityIdentifier('${readExecuteUserSid}')
+$sec.SetOwner($sys)
+$allow = [System.Security.AccessControl.AccessControlType]::Allow
+$sec.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($sys, [System.Security.AccessControl.FileSystemRights]::FullControl, $allow)))
+$sec.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($adm, [System.Security.AccessControl.FileSystemRights]::FullControl, $allow)))
+$sec.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($usr, [System.Security.AccessControl.FileSystemRights]::ReadAndExecute, $allow)))
+$sd = $sec.GetSecurityDescriptorBinaryForm()
+[ImcodesWinUploadHandle]::ApplySecurityToPinnedHandle($p, $sd, $false)
 `.trim();
   runPowerShell(script);
 }
@@ -495,32 +593,75 @@ export async function ensureWindowsUserUploadDirSecured(
   const verifyParentAcl = deps.verifyParentAcl ?? ((p: string) => evaluateAclReport(readCredentialDirAcl(p)));
   const applyAcl = deps.applyAcl ?? ((p: string, sid: string) => applyProtectedAclViaDotNet(p, sid));
   const verifyAcl = deps.verifyAcl ?? ((p: string, sid: string) => evaluateUploadDirAclReport(readCredentialDirAcl(p), sid));
+  const verifyUserOwner = deps.verifyUserOwner ?? ((p: string) => (
+    process.platform === 'win32' ? readCredentialDirAcl(p).owner : WINDOWS_SYSTEM_SID
+  ));
   const verifyFinalPath = deps.verifyFinalPath ?? ((p: string) => verifyFinalPathDefault(p));
 
-  // Verify every ancestor from volume root (C:\ -> ProgramData -> ...) before touching disk.
-  await assertNoReparsePointsFromRoot(userUploadDir, { ...deps, statImpl, hasReparsePoint });
+  // Step 1: Walk ancestors from volume root down to ProgramData before inspecting/creating partitionDir.
+  await assertNoReparsePointsFromRoot(win32.dirname(partitionDir), { ...deps, statImpl, hasReparsePoint }, { requireAllExist: true });
 
-  for (const dir of [partitionDir, userUploadDir]) {
-    const existing = await statImpl(dir);
-    if (!existing) {
-      await mkdirImpl(dir);
-      const created = await statImpl(dir);
-      if (!created || created.isSymbolicLink() || await hasReparsePoint(dir) || !created.isDirectory()) {
-        throw new Error(`windows_upload_reparse_point_refused:${dir}`);
+  // Step 2: Secure/verify partitionDir strictly BEFORE creating or touching any <userSid> subdirectory.
+  const existingPartition = await statImpl(partitionDir);
+  if (existingPartition) {
+    if (existingPartition.isSymbolicLink() || await hasReparsePoint(partitionDir) || !existingPartition.isDirectory()) {
+      throw new Error(`windows_upload_reparse_point_refused:${partitionDir}`);
+    }
+    if (!(await verifyFinalPath(partitionDir))) {
+      throw new Error(`windows_upload_reparse_point_refused:${partitionDir}`);
+    }
+    // Pre-verify existing partitionDir BEFORE taking any ownership/ACL/child action so we refuse untrusted dirs.
+    const existingParentCheck = await verifyParentAcl(partitionDir);
+    if (!existingParentCheck.ok) {
+      throw new Error(`windows_upload_untrusted_existing_parent:${existingParentCheck.reason}`);
+    }
+  } else {
+    if (!deps.mkdirImpl && !deps.applyParentAcl && process.platform === 'win32') {
+      createProtectedDirAtomicallyViaDotNet(partitionDir);
+    } else {
+      await mkdirImpl(partitionDir);
+      const created = await statImpl(partitionDir);
+      if (!created || created.isSymbolicLink() || await hasReparsePoint(partitionDir) || !created.isDirectory()) {
+        throw new Error(`windows_upload_reparse_point_refused:${partitionDir}`);
       }
+      await applyParentAcl(partitionDir);
+    }
+    if (await hasReparsePoint(partitionDir) || !(await verifyFinalPath(partitionDir))) {
+      throw new Error(`windows_upload_reparse_point_refused:${partitionDir}`);
+    }
+    const createdParentCheck = await verifyParentAcl(partitionDir);
+    if (!createdParentCheck.ok) {
+      throw new Error(`windows_upload_parent_acl_insecure:${createdParentCheck.reason}`);
     }
   }
 
-  await applyParentAcl(partitionDir);
-  if (await hasReparsePoint(partitionDir) || !(await verifyFinalPath(partitionDir))) {
-    throw new Error(`windows_upload_reparse_point_refused:${partitionDir}`);
-  }
-  const parentCheck = await verifyParentAcl(partitionDir);
-  if (!parentCheck.ok) {
-    throw new Error(`windows_upload_parent_acl_insecure:${parentCheck.reason}`);
+  // Step 3: Only after partitionDir is verified safe, create/verify <userSid> subdirectory.
+  const existingUserDir = await statImpl(userUploadDir);
+  if (existingUserDir) {
+    if (existingUserDir.isSymbolicLink() || await hasReparsePoint(userUploadDir) || !existingUserDir.isDirectory()) {
+      throw new Error(`windows_upload_reparse_point_refused:${userUploadDir}`);
+    }
+    if (!(await verifyFinalPath(userUploadDir))) {
+      throw new Error(`windows_upload_reparse_point_refused:${userUploadDir}`);
+    }
+    const existingOwner = await verifyUserOwner(userUploadDir);
+    if (existingOwner !== null && !REQUIRED_SIDS.includes(existingOwner)) {
+      throw new Error(`windows_upload_untrusted_existing_user_dir:${existingOwner}`);
+    }
+    await applyAcl(userUploadDir, userSid);
+  } else {
+    if (!deps.mkdirImpl && !deps.applyAcl && process.platform === 'win32') {
+      createProtectedDirAtomicallyViaDotNet(userUploadDir, userSid);
+    } else {
+      await mkdirImpl(userUploadDir);
+      const created = await statImpl(userUploadDir);
+      if (!created || created.isSymbolicLink() || await hasReparsePoint(userUploadDir) || !created.isDirectory()) {
+        throw new Error(`windows_upload_reparse_point_refused:${userUploadDir}`);
+      }
+      await applyAcl(userUploadDir, userSid);
+    }
   }
 
-  await applyAcl(userUploadDir, userSid);
   if (await hasReparsePoint(userUploadDir) || !(await verifyFinalPath(userUploadDir))) {
     throw new Error(`windows_upload_reparse_point_refused:${userUploadDir}`);
   }
@@ -529,6 +670,156 @@ export async function ensureWindowsUserUploadDirSecured(
     throw new Error(`windows_upload_acl_insecure:${aclCheck.reason}`);
   }
   return userUploadDir;
+}
+
+/**
+ * Evaluate a published file's ACL inside `%ProgramData%\imcodes-node-uploads\<userSid>`.
+ * Inherited ACEs from `<userSid>` are allowed when valid, while any write/delete/ACL/owner
+ * right for `<userSid>` or any unauthorized SID fails closed.
+ */
+export function evaluatePublishedFileAclReport(report: AclReport, userSid: string): AclCheckResult {
+  if (!isValidWindowsUserSid(userSid)) {
+    return { ok: false, reason: `invalid_user_sid:${String(userSid)}`, report };
+  }
+  if (report.owner !== null && !REQUIRED_SIDS.includes(report.owner)) {
+    return { ok: false, reason: `unauthorized_owner:${report.owner}`, report };
+  }
+  for (const wantSid of REQUIRED_SIDS) {
+    const entries = report.principals.filter((p) => p.sid === wantSid);
+    const allowed = entries.filter((p) => p.isAllow).reduce((mask, p) => mask | p.rights, 0) >>> 0;
+    const denied = entries.filter((p) => !p.isAllow).reduce((mask, p) => mask | p.rights, 0) >>> 0;
+    if ((denied & REQUIRED_FULL_CONTROL) !== 0) {
+      return { ok: false, reason: `required_right_denied:${wantSid}`, report };
+    }
+    if ((allowed & REQUIRED_FULL_CONTROL) !== REQUIRED_FULL_CONTROL) {
+      return { ok: false, reason: `missing_full_control:${wantSid}`, report };
+    }
+  }
+  const userEntries = report.principals.filter((p) => p.sid === userSid);
+  const userAllowed = userEntries.filter((p) => p.isAllow).reduce((mask, p) => mask | p.rights, 0) >>> 0;
+  const userDenied = userEntries.filter((p) => !p.isAllow).reduce((mask, p) => mask | p.rights, 0) >>> 0;
+  if ((userDenied & WINDOWS_USER_READ_EXECUTE) !== 0) {
+    return { ok: false, reason: `required_right_denied:${userSid}`, report };
+  }
+  if ((userAllowed & WINDOWS_USER_READ_EXECUTE) !== WINDOWS_USER_READ_EXECUTE) {
+    return { ok: false, reason: `missing_read_execute:${userSid}`, report };
+  }
+  const extraUserBits = (userAllowed & ~WINDOWS_USER_READ_EXECUTE) >>> 0;
+  if (extraUserBits !== 0) {
+    return { ok: false, reason: `excessive_user_rights:${userSid}:0x${extraUserBits.toString(16)}`, report };
+  }
+  const allowedSet = new Set([...REQUIRED_SIDS, userSid]);
+  for (const p of report.principals) {
+    if (allowedSet.has(p.sid)) continue;
+    if (p.isAllow && p.rights !== 0) {
+      return { ok: false, reason: `unauthorized_allow:${p.sid}:0x${p.rights.toString(16)}`, report };
+    }
+  }
+  return { ok: true, reason: 'ok', report };
+}
+
+export type PublishedFileAclHook = (filePath: string, userSid: string) => AclCheckResult | Promise<AclCheckResult>;
+
+export interface WindowsPublishFileDeps {
+  applyFileAcl?: (filePath: string, userSid: string) => void | Promise<void>;
+  verifyFileAcl?: PublishedFileAclHook;
+}
+
+let activePublishedFileVerifierForTests: PublishedFileAclHook | null = null;
+
+export function __setWindowsPublishedFileVerifierForTests(verifier: PublishedFileAclHook | null): void {
+  activePublishedFileVerifierForTests = verifier;
+}
+
+export function extractUserSidFromUploadPath(targetPath: string): string | null {
+  const normalized = targetPath.replaceAll('/', '\\');
+  const parts = normalized.split('\\').filter(Boolean);
+  const idx = parts.findIndex((seg) => seg.toLowerCase() === WINDOWS_UPLOADS_PARTITION_NAME);
+  if (idx < 0 || idx + 1 >= parts.length) return null;
+  const candidate = parts[idx + 1];
+  return isValidWindowsUserSid(candidate) ? candidate : null;
+}
+
+export async function verifyWindowsPublishedFileAcl(
+  filePath: string,
+  userSid?: string,
+  deps: WindowsPublishFileDeps = {},
+): Promise<boolean> {
+  const sid = userSid ?? extractUserSidFromUploadPath(filePath);
+  if (activePublishedFileVerifierForTests) {
+    if (!sid) return false;
+    const res = await activePublishedFileVerifierForTests(filePath, sid);
+    return res.ok;
+  }
+  if (deps.verifyFileAcl) {
+    if (!sid) return false;
+    const res = await deps.verifyFileAcl(filePath, sid);
+    return res.ok;
+  }
+  if (process.platform !== 'win32') return true;
+  if (!sid) return false;
+  const res = evaluatePublishedFileAclReport(readCredentialDirAcl(filePath), sid);
+  return res.ok;
+}
+
+/**
+ * Publish a staged upload file from a service-private root into a destination permission root.
+ *
+ * Cross-root `rename` on same-volume NTFS preserves the source security descriptor
+ * (SYSTEM + Administrators only), leaving the interactive user unable to read the file.
+ * Instead, always create a fresh sibling file exclusively inside the destination directory,
+ * enforce/verify `<userSid>:RX` on the new file, atomically rename within the destination
+ * directory, verify again, and only then unlink the private staged copy.
+ */
+export async function publishWindowsCrossRootFile(
+  srcPath: string,
+  destPath: string,
+  deps: WindowsPublishFileDeps = {},
+): Promise<void> {
+  const destDir = dirname(resolve(destPath));
+  await mkdir(destDir, { recursive: true });
+  const siblingTemp = join(destDir, `.${basename(destPath)}.publish-${randomBytes(8).toString('hex')}.part`);
+  let publishedDest = false;
+  try {
+    await copyFile(srcPath, siblingTemp, fsConstants.COPYFILE_EXCL);
+    const handle = await open(siblingTemp, 'r+');
+    try {
+      await handle.sync();
+    } finally {
+      await handle.close();
+    }
+    const sid = extractUserSidFromUploadPath(destPath);
+    if (sid) {
+      if (deps.applyFileAcl) {
+        await deps.applyFileAcl(siblingTemp, sid);
+      } else if (process.platform === 'win32') {
+        applyProtectedFileAclViaDotNet(siblingTemp, sid);
+      }
+      const okTemp = await verifyWindowsPublishedFileAcl(siblingTemp, sid, deps);
+      if (!okTemp) {
+        throw new Error(`windows_upload_file_acl_insecure:${siblingTemp}`);
+      }
+    }
+    await rename(siblingTemp, destPath);
+    publishedDest = true;
+    const finalStat = await lstat(destPath);
+    if (finalStat.isSymbolicLink() || !finalStat.isFile()) {
+      throw new Error(`windows_upload_reparse_point_refused:${destPath}`);
+    }
+    if (sid) {
+      const okFinal = await verifyWindowsPublishedFileAcl(destPath, sid, deps);
+      if (!okFinal) {
+        throw new Error(`windows_upload_file_acl_insecure:${destPath}`);
+      }
+    }
+    await unlink(srcPath).catch(() => {});
+  } catch (err) {
+    await unlink(siblingTemp).catch(() => {});
+    if (publishedDest) {
+      await unlink(destPath).catch(() => {});
+    }
+    throw err;
+  }
 }
 
 /**

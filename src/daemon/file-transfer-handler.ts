@@ -5,6 +5,7 @@ import {
   WINDOWS_UPLOADS_PARTITION_NAME,
   ensureWindowsUserUploadRoot,
   verifyDirChainNoSymlinks,
+  verifyWindowsPublishedFileAcl,
   verifyWindowsUploadRootPath,
 } from '../node/windows-upload-root.js';
 import { resolveImcodesHome } from '../util/windows-daemon-lock.js';
@@ -1109,6 +1110,12 @@ async function finalizeUploadedFile(params: {
     return;
   }
 
+  if (path.resolve(inferUploadRootFromResolved(resolved)) !== path.resolve(defaultUploadDir())) {
+    if (!(await verifyWindowsPublishedFileAcl(resolved))) {
+      throw new Error('windows_upload_file_acl_insecure');
+    }
+  }
+
   const entry = await commitUploadedAttachmentEntry({
     id: filename,
     daemonPath: resolved,
@@ -1247,12 +1254,16 @@ export async function finalizeDirectUploadedFile(params: {
     if (resolvedStat.isSymbolicLink() || !resolvedStat.isFile()) {
       throw new Error('untrusted_upload_staging_path');
     }
+    if (!(await verifyWindowsPublishedFileAcl(params.resolved))) {
+      throw new Error('windows_upload_file_acl_insecure');
+    }
   } else {
     const resolvedStat = await lstat(params.resolved).catch(() => null);
     if (resolvedStat?.isSymbolicLink()) {
       throw new Error('untrusted_upload_staging_path');
     }
   }
+
   const entry = await commitUploadedAttachmentEntry({
     id: params.filename,
     daemonPath: params.resolved,
