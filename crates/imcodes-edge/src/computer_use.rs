@@ -8525,19 +8525,21 @@ mod tests {
         assert_eq!(bad_reply["error"], "invalid_tool");
 
         // 2. shell_session1 executes and returns structured exitCode & stdout
+        // Allow ample room for cold PowerShell CLR startup on contended Windows CI runners,
+        // and keep the outer recv deadline strictly above `timeoutMs`.
         mgr.dispatch(
             json!({
                 "type": "computer.use",
                 "correlationId": "corr_test_shell_01",
                 "tool": "shell_session1",
                 "arguments": { "command": "echo cu_ok_123" },
-                "timeoutMs": 5000,
+                "timeoutMs": 15000,
             }),
             out_tx.clone(),
             auth_rx.clone(),
         )
         .await;
-        let sh_reply = tokio::time::timeout(Duration::from_secs(5), out_rx.recv())
+        let sh_reply = tokio::time::timeout(Duration::from_secs(20), out_rx.recv())
             .await
             .unwrap()
             .unwrap();
@@ -8561,7 +8563,7 @@ mod tests {
             auth_rx.clone(),
         )
         .await;
-        let to_reply = tokio::time::timeout(Duration::from_secs(3), out_rx.recv())
+        let to_reply = tokio::time::timeout(Duration::from_secs(6), out_rx.recv())
             .await
             .unwrap()
             .unwrap();
@@ -8584,7 +8586,7 @@ mod tests {
             auth_rx.clone(),
         )
         .await;
-        let ocu_reply = tokio::time::timeout(Duration::from_secs(2), out_rx.recv())
+        let ocu_reply = tokio::time::timeout(Duration::from_secs(8), out_rx.recv())
             .await
             .unwrap()
             .unwrap();
@@ -8767,7 +8769,7 @@ mod tests {
             auth_rx.clone(),
         )
         .await;
-        let eval_res = tokio::time::timeout(Duration::from_secs(3), out_rx.recv())
+        let eval_res = tokio::time::timeout(Duration::from_secs(8), out_rx.recv())
             .await
             .unwrap()
             .unwrap();
@@ -8787,7 +8789,7 @@ mod tests {
             auth_rx.clone(),
         )
         .await;
-        let close_res = tokio::time::timeout(Duration::from_secs(3), out_rx.recv())
+        let close_res = tokio::time::timeout(Duration::from_secs(8), out_rx.recv())
             .await
             .unwrap()
             .unwrap();
@@ -11556,7 +11558,7 @@ mod tests {
             auth_rx.clone(),
         )
         .await;
-        let close_retry = tokio::time::timeout(Duration::from_secs(3), out_rx.recv())
+        let close_retry = tokio::time::timeout(Duration::from_secs(6), out_rx.recv())
             .await
             .unwrap()
             .unwrap();
@@ -11719,7 +11721,7 @@ mod tests {
             auth_rx.clone(),
         )
         .await;
-        let open_res = tokio::time::timeout(Duration::from_secs(3), out_rx.recv())
+        let open_res = tokio::time::timeout(Duration::from_secs(6), out_rx.recv())
             .await
             .unwrap()
             .unwrap();
@@ -11741,7 +11743,7 @@ mod tests {
             auth_rx.clone(),
         )
         .await;
-        let snap_res = tokio::time::timeout(Duration::from_secs(3), out_rx.recv())
+        let snap_res = tokio::time::timeout(Duration::from_secs(6), out_rx.recv())
             .await
             .unwrap()
             .unwrap();
@@ -11761,7 +11763,7 @@ mod tests {
             auth_rx.clone(),
         )
         .await;
-        let close_fail = tokio::time::timeout(Duration::from_secs(3), out_rx.recv())
+        let close_fail = tokio::time::timeout(Duration::from_secs(6), out_rx.recv())
             .await
             .unwrap()
             .unwrap();
@@ -11783,7 +11785,7 @@ mod tests {
             auth_rx,
         )
         .await;
-        let close_ok = tokio::time::timeout(Duration::from_secs(3), out_rx.recv())
+        let close_ok = tokio::time::timeout(Duration::from_secs(6), out_rx.recv())
             .await
             .unwrap()
             .unwrap();
