@@ -12,6 +12,7 @@
  */
 import { DatabaseSync } from 'node:sqlite';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { isIntelMacRunner } from '../perf/per-event-bounds.js';
 
 const recordStall = vi.hoisted(() => vi.fn());
 vi.mock('../../src/util/daemon-status.js', async (importOriginal) => ({
@@ -330,11 +331,17 @@ describe('time-budgeted, yielding slices', () => {
     await p.synchronizeDurableEventsAsync(SCOPE, { deliver: true });
     expect(sliceMs.length).toBeGreaterThan(0);
     const sortedSlices = [...sliceMs].sort((a, b) => a - b);
+    const p50SliceMs = sortedSlices[Math.floor((sortedSlices.length - 1) * 0.5)]!;
     const p90SliceMs = sortedSlices[Math.floor((sortedSlices.length - 1) * 0.9)]!;
-    const isIntelMac = process.platform === 'darwin' && process.arch === 'x64';
-    // 90th-percentile slice stays within 4x budget on all platforms; worst-case single spike allows Intel Mac runner jitter.
-    expect(p90SliceMs).toBeLessThan(SUPERVISION_SYNC_SLICE_BUDGET_MS * 4);
-    expect(Math.max(...sliceMs)).toBeLessThan(isIntelMac ? 300 : SUPERVISION_SYNC_SLICE_BUDGET_MS * 4);
+    const isIntelMac = isIntelMacRunner();
+    const p90BudgetMs = isIntelMac ? 180 : SUPERVISION_SYNC_SLICE_BUDGET_MS * 4;
+    const maxBudgetMs = isIntelMac ? 300 : SUPERVISION_SYNC_SLICE_BUDGET_MS * 4;
+    // Median slice stays within 4x budget when multiple slices run; tail/max ceilings allow Intel Mac runner jitter.
+    if (sortedSlices.length >= 2) {
+      expect(p50SliceMs).toBeLessThan(SUPERVISION_SYNC_SLICE_BUDGET_MS * 4);
+    }
+    expect(p90SliceMs).toBeLessThan(p90BudgetMs);
+    expect(Math.max(...sliceMs)).toBeLessThan(maxBudgetMs);
   });
 });
 

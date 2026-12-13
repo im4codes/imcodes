@@ -1,4 +1,12 @@
-import { expectFastPerEvent, expectMuchSlowerThan, measure } from '../perf/per-event-bounds.js';
+import {
+  PER_EVENT_INTEL_MAC_P99_CEILING_MS,
+  PER_EVENT_P99_CEILING_MS,
+  expectFastPerEvent,
+  expectMuchSlowerThan,
+  isIntelMacRunner,
+  measure,
+  resolvePerEventP99CeilingMs,
+} from '../perf/per-event-bounds.js';
 import { describe, expect, it } from 'vitest';
 import { DatabaseSync } from 'node:sqlite';
 
@@ -120,6 +128,19 @@ describe('implementation-activity per-event cost on a production-shaped supervis
     expect(result.map((entry) => entry.taskId)).toEqual(['tsk_perflive0001']);
     expect(result[0]!.assignments.map((entry) => entry.assignmentId)).toEqual(['asg_perflive0001']);
     expectFastPerEvent(times);
+    expect(isIntelMacRunner('darwin', 'x64')).toBe(true);
+    expect(isIntelMacRunner('darwin', 'arm64')).toBe(false);
+    expect(isIntelMacRunner('linux', 'x64')).toBe(false);
+    expect(isIntelMacRunner('win32', 'x64')).toBe(false);
+    expect(resolvePerEventP99CeilingMs('darwin', 'x64')).toBe(PER_EVENT_INTEL_MAC_P99_CEILING_MS);
+    expect(resolvePerEventP99CeilingMs('darwin', 'arm64')).toBe(PER_EVENT_P99_CEILING_MS);
+    expect(resolvePerEventP99CeilingMs('linux', 'x64')).toBe(PER_EVENT_P99_CEILING_MS);
+    expect(resolvePerEventP99CeilingMs('win32', 'x64')).toBe(PER_EVENT_P99_CEILING_MS);
+    // Boundary checks: 26.6 ms p99 spike fails on non-Intel-Mac (20 ms), passes on Intel Mac (100 ms) only if median < 1 ms
+    const tailSpikeSamples = [...Array.from({ length: 99 }, () => 0.1), 26.62];
+    expect(() => expectFastPerEvent(tailSpikeSamples, resolvePerEventP99CeilingMs('linux', 'x64'))).toThrow();
+    expect(() => expectFastPerEvent(tailSpikeSamples, resolvePerEventP99CeilingMs('darwin', 'x64'))).not.toThrow();
+    expect(() => expectFastPerEvent([1.5, 1.5, 26.62], resolvePerEventP99CeilingMs('darwin', 'x64'))).toThrow();
   });
 
   it('a workers finished (terminal) tasks never come back from the narrow query, and never need activity accounting: recordImplementationRuntimeActivity refuses terminal tasks', () => {

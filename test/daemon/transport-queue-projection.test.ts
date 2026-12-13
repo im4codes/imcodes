@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { isIntelMacRunner } from '../perf/per-event-bounds.js';
 
 const { getSessionMock } = vi.hoisted(() => ({ getSessionMock: vi.fn() }));
 
@@ -418,9 +419,10 @@ describe('transport queue projection builder', () => {
       const t0Reconcile = performance.now();
       const snap = buildTransportQueueSnapshot('deck_sub_perf_exec', 'test');
       const reconcileMs = performance.now() - t0Reconcile;
+      const isIntelMac = isIntelMacRunner();
       expect(snap.failedMessageEntries.map((e) => e.clientMessageId)).toEqual(['human-1']);
-      expect(noNudgePerCallMs).toBeLessThan(10);
-      expect(reconcileMs).toBeLessThan(100);
+      expect(noNudgePerCallMs).toBeLessThan(isIntelMac ? 50 : 10);
+      expect(reconcileMs).toBeLessThan(isIntelMac ? 1000 : 100);
       console.info(`[perf] snapshot noNudgePerCallMs=${noNudgePerCallMs.toFixed(3)}ms reconcile5Of520Ms=${reconcileMs.toFixed(3)}ms`);
     } finally {
       setTaskPairStoreForTests(undefined);

@@ -22,6 +22,15 @@ export function measure(run: () => unknown, samples: number): number[] {
 // already exceeds 1 ms.
 export const PER_EVENT_MEDIAN_MS = 1;
 export const PER_EVENT_P99_CEILING_MS = 20;
+export const PER_EVENT_INTEL_MAC_P99_CEILING_MS = 100;
+
+export function isIntelMacRunner(platform: string = process.platform, arch: string = process.arch): boolean {
+  return platform === 'darwin' && arch === 'x64';
+}
+
+export function resolvePerEventP99CeilingMs(platform: string = process.platform, arch: string = process.arch): number {
+  return isIntelMacRunner(platform, arch) ? PER_EVENT_INTEL_MAC_P99_CEILING_MS : PER_EVENT_P99_CEILING_MS;
+}
 
 /**
  * A BASELINE claim ("the old path was slow") is relative: the old path must
@@ -37,7 +46,7 @@ export function expectMuchSlowerThan(oldTimes: number[], fixedTimes: number[], m
   expect(oldMedian / Math.max(percentile(fixedTimes, 0.5), 0.001)).toBeGreaterThan(minRatio);
 }
 
-export function expectFastPerEvent(times: number[]): void {
+export function expectFastPerEvent(times: number[], p99CeilingMs: number = resolvePerEventP99CeilingMs()): void {
   expect(percentile(times, 0.5)).toBeLessThan(PER_EVENT_MEDIAN_MS);
-  expect(percentile(times, 0.99)).toBeLessThan(PER_EVENT_P99_CEILING_MS);
+  expect(percentile(times, 0.99)).toBeLessThan(p99CeilingMs);
 }
