@@ -174,6 +174,30 @@ function hasOnlyKeys(obj: Record<string, unknown>, allowed: ReadonlySet<string>)
   return true;
 }
 
+/**
+ * Strip known host/UI wrapper metadata (`toolSummary: string` injected by Antigravity /
+ * ACP hosts onto MCP tool payloads) before validating against the strict `ask_user` schema.
+ * Non-string `toolSummary` values and all other unexpected keys remain untouched so
+ * schema validation continues to reject malformed inputs.
+ */
+function stripAskUserHostWrapperFields(rawInput: unknown): unknown {
+  let candidate: unknown = rawInput;
+  if (typeof candidate === 'string') {
+    const trimmed = candidate.trim();
+    if (!trimmed.startsWith('{')) return rawInput;
+    try {
+      candidate = JSON.parse(trimmed);
+    } catch {
+      return rawInput;
+    }
+  }
+  if (!isPlainObject(candidate) || typeof candidate.toolSummary !== 'string') {
+    return rawInput;
+  }
+  const { toolSummary: _ignoredToolSummary, ...rest } = candidate;
+  return rest;
+}
+
 export type ParseMcpAskUserResult =
   | { ok: true; questions: AskQuestionItem[] }
   | { ok: false; error: string };
@@ -307,13 +331,15 @@ export function resolveAskQuestionToolCall(
     const isMcpAskUser = isMcpAskUserToolName(name);
     if (isMcpAskUser) {
       const candidateInput = rawInput !== undefined ? rawInput : extractInlineJsonSlice(name);
-      const parsed = candidateInput !== undefined ? parseMcpAskUserInput(candidateInput) : { ok: false as const, error: '' };
+      const parsed = candidateInput !== undefined
+        ? parseMcpAskUserInput(stripAskUserHostWrapperFields(candidateInput))
+        : { ok: false as const, error: '' };
       return {
         canonicalToolName: directCanonical,
         questions: parsed.ok ? parsed.questions : [],
         isWrapper: false,
         isMcpAskUser: true,
-        inputForEmptyCheck: rawInput,
+        inputForEmptyCheck: rawInput !== undefined ? stripAskUserHostWrapperFields(rawInput) : rawInput,
       };
     }
     const questionsFromInput = extractAskQuestionsFromToolInput(rawInput);
@@ -325,7 +351,7 @@ export function resolveAskQuestionToolCall(
       questions,
       isWrapper: false,
       isMcpAskUser: false,
-      inputForEmptyCheck: rawInput,
+      inputForEmptyCheck: rawInput !== undefined ? stripAskUserHostWrapperFields(rawInput) : rawInput,
     };
   }
   if (typeof name !== 'string') return null;
@@ -349,13 +375,15 @@ export function resolveAskQuestionToolCall(
   const wrappedArgs = record.Arguments ?? record.arguments ?? record.args ?? record.input;
   const isMcpAskUser = isMcpAskUserToolName(wrappedName);
   if (isMcpAskUser) {
-    const parsed = wrappedArgs !== undefined ? parseMcpAskUserInput(wrappedArgs) : { ok: false as const, error: '' };
+    const parsed = wrappedArgs !== undefined
+      ? parseMcpAskUserInput(stripAskUserHostWrapperFields(wrappedArgs))
+      : { ok: false as const, error: '' };
     return {
       canonicalToolName: wrappedCanonical,
       questions: parsed.ok ? parsed.questions : [],
       isWrapper: true,
       isMcpAskUser: true,
-      inputForEmptyCheck: wrappedArgs,
+      inputForEmptyCheck: wrappedArgs !== undefined ? stripAskUserHostWrapperFields(wrappedArgs) : wrappedArgs,
     };
   }
   return {
@@ -363,7 +391,7 @@ export function resolveAskQuestionToolCall(
     questions: extractAskQuestionsFromToolInput(wrappedArgs),
     isWrapper: true,
     isMcpAskUser: false,
-    inputForEmptyCheck: wrappedArgs,
+    inputForEmptyCheck: wrappedArgs !== undefined ? stripAskUserHostWrapperFields(wrappedArgs) : wrappedArgs,
   };
 }
 
@@ -502,7 +530,7 @@ export function extractAskQuestionsFromToolName(name: unknown): AskQuestionItem[
   const slice = extractInlineJsonSlice(name);
   if (!slice) return [];
   if (isMcpAskUserToolName(name)) {
-    const parsed = parseMcpAskUserInput(slice);
+    const parsed = parseMcpAskUserInput(stripAskUserHostWrapperFields(slice));
     return parsed.ok ? parsed.questions : [];
   }
   return extractAskQuestionsFromToolInput(slice);
@@ -531,7 +559,7 @@ export function extractAskQuestionsFromToolCallPayload(
   for (const candidate of candidates) {
     if (candidate === undefined || candidate === null) continue;
     if (strictAskUser) {
-      const parsed = parseMcpAskUserInput(candidate);
+      const parsed = parseMcpAskUserInput(stripAskUserHostWrapperFields(candidate));
       if (parsed.ok) return parsed.questions;
       continue;
     }

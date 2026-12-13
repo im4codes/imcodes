@@ -441,6 +441,61 @@ describe('jsonl-parse-core', () => {
       });
       expect(typesOf(badEmits)).toEqual(['tool.call', 'tool.result']);
     }
+
+    // Host-injected string toolSummary surfaces ask.question; non-string toolSummary / unknown root key fail closed.
+    const summaryOkUse = jsonlLine({
+      type: 'assistant',
+      timestamp: '2026-04-24T00:00:04.000Z',
+      message: {
+        content: [{
+          type: 'tool_use',
+          id: 'tu_mcp_summary_ok',
+          name: 'Run mcp_imcodes-memory_ask_user',
+          input: { questions: [{ question: 'Proceed?' }], toolSummary: 'Confirm proceeding' },
+        }],
+      },
+    });
+    const summaryOkRes = jsonlLine({
+      type: 'user',
+      timestamp: '2026-04-24T00:00:05.000Z',
+      message: { content: [{ type: 'tool_result', tool_use_id: 'tu_mcp_summary_ok', content: '{}' }] },
+    });
+    const { emits: summaryOkEmits } = parseLines(ctx, {
+      sessionName: 's_mcp',
+      items: [
+        { line: summaryOkUse, lineByteOffset: 20 },
+        { line: summaryOkRes, lineByteOffset: 21 },
+      ],
+    });
+    expect(typesOf(summaryOkEmits)).toEqual(['ask.question']);
+    expect(summaryOkEmits[0].payload.questions).toEqual([{ question: 'Proceed?' }]);
+
+    const summaryBadUse = jsonlLine({
+      type: 'assistant',
+      timestamp: '2026-04-24T00:00:06.000Z',
+      message: {
+        content: [{
+          type: 'tool_use',
+          id: 'tu_mcp_summary_bad',
+          name: 'Run mcp_imcodes-memory_ask_user',
+          input: { questions: [{ question: 'Proceed?' }], toolSummary: 123 },
+        }],
+      },
+    });
+    const summaryBadRes = jsonlLine({
+      type: 'user',
+      timestamp: '2026-04-24T00:00:07.000Z',
+      message: { content: [{ type: 'tool_result', tool_use_id: 'tu_mcp_summary_bad', is_error: true, content: 'validation_failed' }] },
+    });
+    const { emits: summaryBadEmits } = parseLines(ctx, {
+      sessionName: 's_mcp',
+      items: [
+        { line: summaryBadUse, lineByteOffset: 22 },
+        { line: summaryBadRes, lineByteOffset: 23 },
+      ],
+    });
+    expect(typesOf(summaryBadEmits)).toEqual(['tool.call', 'tool.result']);
+
     forgetSession(ctx, 's_mcp');
     expect(ctx.surfacedAskToolIds?.has('s_mcp') ?? false).toBe(false);
   });

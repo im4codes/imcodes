@@ -178,6 +178,102 @@ describe('shared ask-question normalization', () => {
     expect(extractAskQuestionsFromToolName('Run mcp_imcodes-memory_ask_user {"question":"Choose"}')).toEqual([]);
   });
 
+  it('accepts host-injected string toolSummary wrapper metadata on ask_user calls while rejecting non-string toolSummary and unknown fields', () => {
+    const liveQuestions = [
+      {
+        question: 'Confirm pricing formula?',
+        header: 'Pricing',
+        options: [{ label: 'Formula A (Recommended)' }, { label: 'Formula B' }],
+      },
+      {
+        question: 'Confirm target environment?',
+        header: 'Environment',
+        options: [{ label: 'Staging' }, { label: 'Prod' }],
+      },
+    ];
+    const withToolSummary = {
+      questions: liveQuestions,
+      toolSummary: 'Confirm pricing formula and target environment for 50 QIDD points-zone goods',
+    };
+
+    // Direct ACP Run mcp_imcodes-memory_ask_user
+    const direct = resolveAskQuestionToolCall('Run mcp_imcodes-memory_ask_user', withToolSummary);
+    expect(direct).toEqual({
+      canonicalToolName: 'ask_question',
+      isWrapper: false,
+      isMcpAskUser: true,
+      inputForEmptyCheck: { questions: liveQuestions },
+      questions: [
+        {
+          question: 'Confirm pricing formula?',
+          header: 'Pricing',
+          options: [{ label: 'Formula A (Recommended)' }, { label: 'Formula B' }],
+        },
+        {
+          question: 'Confirm target environment?',
+          header: 'Environment',
+          options: [{ label: 'Staging' }, { label: 'Prod' }],
+        },
+      ],
+    });
+
+    // Inline JSON tool title with toolSummary
+    const inlineWithSummary = `Run mcp_imcodes-memory_ask_user ${JSON.stringify(withToolSummary)}`;
+    expect(extractAskQuestionsFromToolName(inlineWithSummary)).toHaveLength(2);
+    expect(resolveAskQuestionToolCall(inlineWithSummary, undefined)?.questions).toHaveLength(2);
+
+    // call_mcp_tool wrapper with toolSummary on outer wrapper and/or inside Arguments
+    expect(resolveAskQuestionToolCall('call_mcp_tool', {
+      ServerName: 'imcodes-memory',
+      ToolName: 'ask_user',
+      Arguments: { questions: liveQuestions },
+      toolSummary: 'Confirm pricing formula',
+    })?.questions).toHaveLength(2);
+    expect(resolveAskQuestionToolCall('call_mcp_tool', {
+      ServerName: 'imcodes-memory',
+      ToolName: 'ask_user',
+      Arguments: withToolSummary,
+      toolSummary: 'Outer summary',
+    })?.questions).toHaveLength(2);
+
+    // Web/App fallback payload extraction (object, _callPayloadInput, and JSON string)
+    expect(extractAskQuestionsFromToolCallPayload({
+      tool: 'Run mcp_imcodes-memory_ask_user',
+      input: withToolSummary,
+    })).toHaveLength(2);
+    expect(extractAskQuestionsFromToolCallPayload({
+      tool: 'mcp_imcodes-memory_ask_user',
+      _callPayloadInput: JSON.stringify(withToolSummary),
+    })).toHaveLength(2);
+
+    // toolSummary alone without questions yields empty inputForEmptyCheck and no questions
+    const waitingOnly = resolveAskQuestionToolCall('Run mcp_imcodes-memory_ask_user', {
+      toolSummary: 'Waiting for parameters...',
+    });
+    expect(waitingOnly?.questions).toEqual([]);
+    expect(waitingOnly?.inputForEmptyCheck).toEqual({});
+
+    // Direct parseMcpAskUserInput remains strict, and extractor paths reject non-string toolSummary or extra unknown keys
+    expect(parseMcpAskUserInput(withToolSummary).ok).toBe(false);
+    for (const invalidInput of [
+      { questions: liveQuestions, toolSummary: 123 },
+      { questions: liveQuestions, toolSummary: 'Valid summary', unknownRootKey: 'x' },
+      { questions: liveQuestions, extraUnknown: 'foo' },
+      { questions: [{ question: 'Pick?', unknownField: true }], toolSummary: 'Valid summary' },
+    ]) {
+      expect(resolveAskQuestionToolCall('Run mcp_imcodes-memory_ask_user', invalidInput)?.questions).toEqual([]);
+      expect(resolveAskQuestionToolCall('call_mcp_tool', {
+        ServerName: 'imcodes-memory',
+        ToolName: 'ask_user',
+        Arguments: invalidInput,
+      })?.questions).toEqual([]);
+      expect(extractAskQuestionsFromToolCallPayload({
+        tool: 'Run mcp_imcodes-memory_ask_user',
+        input: invalidInput,
+      })).toEqual([]);
+    }
+  });
+
   it('normalizes OpenCode multiple + Copilot choices and parses ordered answers', () => {
     expect(normalizeAskQuestionsPayload([
       {

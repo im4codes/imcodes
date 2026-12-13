@@ -592,4 +592,38 @@ describe('resolveAskQuestionAnswerMap', () => {
     expect(extractToolResultIdentity({ toolCallId: '  ' })).toBe('');
     expect(extractToolResultIdentity(undefined)).toBe('');
   });
+
+  it('detects pending Run mcp_imcodes-memory_ask_user tool.call containing host-injected string toolSummary while ignoring invalid non-string toolSummary', () => {
+    const pendingWithSummary = {
+      eventId: 'evt-agy-summary',
+      type: 'tool.call',
+      ts: 1_700_000_020_000,
+      payload: {
+        tool: 'Run mcp_imcodes-memory_ask_user',
+        toolCallId: 'call_4838477385495512747',
+        input: {
+          questions: [
+            { question: 'Confirm pricing formula?', header: 'Pricing', options: [{ label: 'A (Recommended)' }, { label: 'B' }] },
+          ],
+          toolSummary: 'Confirm pricing formula and target environment',
+        },
+      },
+    };
+    const found = findTrailingAskQuestion([pendingWithSummary]);
+    expect(found).not.toBeNull();
+    expect(found?.toolUseId).toBe('call_4838477385495512747');
+    expect(found?.questions).toHaveLength(1);
+
+    const malformedSummary = {
+      ...pendingWithSummary,
+      payload: {
+        ...pendingWithSummary.payload,
+        input: {
+          questions: [{ question: 'Confirm pricing formula?' }],
+          toolSummary: 123,
+        },
+      },
+    };
+    expect(findTrailingAskQuestion([malformedSummary])).toBeNull();
+  });
 });

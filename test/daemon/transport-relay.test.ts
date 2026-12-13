@@ -2842,6 +2842,122 @@ describe('transport-relay (timeline-emitter based)', () => {
       expect(emitMock.mock.calls.filter((c) => c[1] === 'tool.result')).toHaveLength(3);
     });
 
+    it('surfaces Run mcp_imcodes-memory_ask_user and call_mcp_tool ask_user with host toolSummary, keeps running toolSummary-only silent, and rejects invalid shapes', () => {
+      const { provider, fireTool } = makeMockProvider();
+      wireProviderToRelay(provider);
+
+      const liveInput = {
+        questions: [
+          {
+            question: 'Confirm pricing formula?',
+            header: 'Pricing',
+            options: [{ label: 'Formula A (Recommended)' }, { label: 'Formula B' }],
+          },
+          {
+            question: 'Confirm target environment?',
+            header: 'Environment',
+            options: [{ label: 'Staging' }, { label: 'Prod' }],
+          },
+        ],
+        toolSummary: 'Confirm pricing formula and target environment for 50 QIDD points-zone goods',
+      };
+
+      // 1. Live agy-sdk payload on running + complete emits ask.question once without generic tool.call
+      fireTool('sess-agy-mcp', {
+        id: 'call_4838477385495512747',
+        name: 'Run mcp_imcodes-memory_ask_user',
+        status: 'running',
+        input: liveInput,
+      });
+      fireTool('sess-agy-mcp', {
+        id: 'call_4838477385495512747',
+        name: 'Run mcp_imcodes-memory_ask_user',
+        status: 'complete',
+        input: liveInput,
+        output: JSON.stringify({ status: 'ok', surfaced: true, questionCount: 2 }),
+      });
+
+      // 2. Streaming toolSummary-only while running stays silent (no premature fallbackAskToolCallIds),
+      //    then surfaces ask.question once complete populates questions.
+      fireTool('sess-agy-mcp', {
+        id: 'call-stream-summary-then-questions',
+        name: 'Run mcp_imcodes-memory_ask_user',
+        status: 'running',
+        input: { toolSummary: 'Waiting...' },
+      });
+      expect(emitMock.mock.calls.filter((c) => c[1] === 'tool.call')).toHaveLength(0);
+      fireTool('sess-agy-mcp', {
+        id: 'call-stream-summary-then-questions',
+        name: 'Run mcp_imcodes-memory_ask_user',
+        status: 'complete',
+        input: liveInput,
+        output: JSON.stringify({ status: 'ok', surfaced: true, questionCount: 2 }),
+      });
+
+      // 3. call_mcp_tool wrapping ask_user with toolSummary inside Arguments
+      fireTool('sess-agy-mcp', {
+        id: 'call-wrap-summary',
+        name: 'call_mcp_tool',
+        status: 'complete',
+        input: {
+          ServerName: 'imcodes-memory',
+          ToolName: 'ask_user',
+          Arguments: liveInput,
+          toolSummary: 'Outer host summary',
+        },
+        output: JSON.stringify({ status: 'ok', surfaced: true, questionCount: 2 }),
+      });
+
+      const askCalls = emitMock.mock.calls.filter((c) => c[1] === 'ask.question');
+      expect(askCalls).toHaveLength(3);
+      expect(askCalls.map((c) => c[2].toolUseId)).toEqual([
+        'call_4838477385495512747',
+        'call-stream-summary-then-questions',
+        'call-wrap-summary',
+      ]);
+      expect(askCalls[0][2].waitMs).toBe(120_000);
+      expect(askCalls[0][2].questions).toHaveLength(2);
+      expect(emitMock.mock.calls.filter((c) => c[1] === 'tool.call')).toHaveLength(0);
+      expect(emitMock.mock.calls.filter((c) => c[1] === 'tool.result')).toHaveLength(0);
+
+      // 4. Completed toolSummary-only without questions and non-string/unknown-key inputs fall back to generic tool.call
+      fireTool('sess-agy-mcp', {
+        id: 'call-complete-summary-only',
+        name: 'Run mcp_imcodes-memory_ask_user',
+        status: 'running',
+        input: { toolSummary: 'Waiting...' },
+      });
+      fireTool('sess-agy-mcp', {
+        id: 'call-complete-summary-only',
+        name: 'Run mcp_imcodes-memory_ask_user',
+        status: 'complete',
+        input: { toolSummary: 'Waiting...' },
+        output: 'validation_failed',
+      });
+      fireTool('sess-agy-mcp', {
+        id: 'call-bad-summary-type',
+        name: 'Run mcp_imcodes-memory_ask_user',
+        status: 'complete',
+        input: { questions: liveInput.questions, toolSummary: 123 },
+        output: 'validation_failed',
+      });
+      fireTool('sess-agy-mcp', {
+        id: 'call-bad-extra-key',
+        name: 'Run mcp_imcodes-memory_ask_user',
+        status: 'complete',
+        input: { questions: liveInput.questions, toolSummary: 'ok', extraUnknown: 'foo' },
+        output: 'validation_failed',
+      });
+
+      expect(emitMock.mock.calls.filter((c) => c[1] === 'ask.question')).toHaveLength(3);
+      expect(emitMock.mock.calls.filter((c) => c[1] === 'tool.call').map((c) => c[2].toolCallId)).toEqual([
+        'call-complete-summary-only',
+        'call-bad-summary-type',
+        'call-bad-extra-key',
+      ]);
+      expect(emitMock.mock.calls.filter((c) => c[1] === 'tool.result')).toHaveLength(3);
+    });
+
     it('finalizes in-flight assistant.text BEFORE ask.question and deduplicates late delta.final / onComplete with trimEnd or different step messageId', () => {
       const { provider, fireDelta, fireTool, fireComplete } = makeMockProvider();
       wireProviderToRelay(provider);

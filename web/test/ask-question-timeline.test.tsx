@@ -1616,4 +1616,45 @@ describe('ask.question timeline card option clickability & indicators', () => {
     const stoppedCard = container.querySelector('[data-event-id="ask-sup-block"]')!;
     expect(stoppedCard.classList.contains('ask-question-timeline-card-interactive')).toBe(false);
   });
+
+  it('renders AskQuestionTimelineCard (not ToolCallRow) for fallback tool.call from Run mcp_imcodes-memory_ask_user carrying host toolSummary', () => {
+    const fallbackAskWithSummary: TimelineEvent = {
+      eventId: 'tc-agy-summary-1',
+      sessionId: 'deck_aip_brain',
+      ts: 1_700_000_020_000,
+      seq: 20,
+      epoch: 1,
+      source: 'daemon',
+      confidence: 'high',
+      type: 'tool.call',
+      payload: {
+        tool: 'Run mcp_imcodes-memory_ask_user',
+        toolCallId: 'call_4838477385495512747',
+        input: {
+          questions: [
+            {
+              question: 'Confirm pricing formula?',
+              header: 'Pricing',
+              options: [{ label: 'Formula A (Recommended)' }, { label: 'Formula B' }],
+            },
+            {
+              question: 'Confirm target environment?',
+              header: 'Environment',
+              options: [{ label: 'Staging' }, { label: 'Prod' }],
+            },
+          ],
+          toolSummary: 'Confirm pricing formula and target environment for 50 QIDD points-zone goods',
+        },
+      },
+    };
+    const onAskAnswer = vi.fn(() => true);
+    const { container } = render(<ChatView events={[fallbackAskWithSummary]} loading={false} onAskAnswer={onAskAnswer} />);
+    const card = container.querySelector('[data-event-id="tc-agy-summary-1"].ask-question-timeline-card-interactive');
+    expect(card).not.toBeNull();
+    expect(container.querySelector('.tool-call-row')).toBeNull();
+    expect(card?.textContent).toContain('Confirm pricing formula?');
+    fireEvent.click(card!.querySelector('button.ask-btn-submit') as HTMLButtonElement);
+    expect(onAskAnswer).toHaveBeenCalledTimes(1);
+    expect(onAskAnswer.mock.calls[0]?.[0]).toBe('call_4838477385495512747');
+  });
 });
