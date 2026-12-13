@@ -4325,10 +4325,29 @@ impl BrowserController {
         let target_linux_user: Option<&crate::remote_desktop::linux_desktop::LinuxDesktopUserProfile> = None;
 
         let browser_exe = first_existing_browser(args, target_linux_user).map_err(ToString::to_string)?;
-        let temp_dir = std::env::temp_dir().join(format!("imcodes-browser-{}", Uuid::new_v4()));
-        std::fs::create_dir_all(&temp_dir).map_err(|e| format!("browser_profile_dir_failed:{e}"))?;
+        #[cfg(target_os = "macos")]
+        let macos_identity = resolve_macos_execution_identity()
+            .await
+            .map_err(ToString::to_string)?;
+        #[cfg(target_os = "macos")]
+        let temp_dir = {
+            let (aqua_temp, owner) = match &macos_identity {
+                MacosExecutionIdentity::RootAqua(aqua) => {
+                    (Some(aqua.temp_dir.as_str()), Some((aqua.uid, aqua.gid)))
+                }
+                MacosExecutionIdentity::NonRootCurrentUser => (None, None),
+            };
+            create_browser_user_data_dir(aqua_temp, owner)?
+        };
+        #[cfg(target_os = "linux")]
+        let temp_dir = create_browser_user_data_dir(
+            None,
+            target_linux_user.map(|u| (u.uid, u.gid)),
+        )?;
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        let temp_dir = create_browser_user_data_dir(None, None)?;
         // Record profile ownership immediately after creation so cancellation/timeout during
-        // subsequent async identity resolution or port/spawn setup never leaks `temp_dir`.
+        // subsequent async port/spawn steps never leaks `temp_dir`.
         self.user_data_dir = Some(temp_dir.clone());
         #[cfg(test)]
         if let Some(delay) = self.test_pre_spawn_delay {
@@ -4353,7 +4372,17 @@ impl BrowserController {
             Some(pre_resolved_ctx),
         )
         .await;
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(target_os = "macos")]
+        let spawned = spawn_browser_process(
+            &browser_exe,
+            &temp_dir,
+            args,
+            bound_user,
+            port,
+            Some(macos_identity),
+        )
+        .await;
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         let spawned = spawn_browser_process(&browser_exe, &temp_dir, args, bound_user, port).await;
 
         let spawned = match spawned {
@@ -4543,7 +4572,11 @@ async fn wait_for_cdp(
                 });
             }
         }
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        let sleep_dur = remaining_until(deadline).min(Duration::from_millis(100));
+        if sleep_dur.is_zero() {
+            break;
+        }
+        tokio::time::sleep(sleep_dur).await;
     }
     Err("browser_debug_port_unavailable".to_string())
 }
@@ -4837,6 +4870,105 @@ fn browser_selector_script(args: &Map<String, Value>, action: &str) -> String {
     )
 }
 
+#[cfg(unix)]
+#[allow(dead_code)]
+fn is_unix_dir_traversable_by(dir: &Path, target_uid: u32, target_gid: u32) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    if target_uid == 0 {
+        return true;
+    }
+    let resolved = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    for ancestor in resolved.ancestors() {
+        let Ok(meta) = std::fs::metadata(ancestor) else {
+            return false;
+        };
+        if !meta.is_dir() {
+            return false;
+        }
+        let mode = meta.mode();
+        let ok = if meta.uid() == target_uid {
+            (mode & 0o100) != 0
+        } else if meta.gid() == target_gid {
+            (mode & 0o010) != 0
+        } else {
+            (mode & 0o001) != 0
+        };
+        if !ok {
+            return false;
+        }
+    }
+    true
+}
+
+#[cfg(unix)]
+#[allow(dead_code)]
+fn resolve_browser_profile_parent_dir(
+    default_temp: &Path,
+    aqua_temp_dir: Option<&str>,
+    drop_user: Option<(u32, u32)>,
+) -> PathBuf {
+    if let Some(aqua_temp) = aqua_temp_dir {
+        let trimmed = aqua_temp.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+        return PathBuf::from("/tmp");
+    }
+    if let Some((uid, gid)) = drop_user {
+        if uid > 0 && !is_unix_dir_traversable_by(default_temp, uid, gid) {
+            return PathBuf::from("/tmp");
+        }
+    }
+    default_temp.to_path_buf()
+}
+
+fn create_browser_user_data_dir(
+    #[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(unused_variables))]
+    aqua_temp: Option<&str>,
+    #[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(unused_variables))]
+    owner: Option<(u32, u32)>,
+) -> Result<PathBuf, String> {
+    let dir_name = format!("imcodes-browser-{}", Uuid::new_v4());
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        let default_temp = std::env::temp_dir();
+        let parent = resolve_browser_profile_parent_dir(&default_temp, aqua_temp, owner);
+        let candidate = parent.join(&dir_name);
+        let temp_dir = match std::fs::create_dir_all(&candidate) {
+            Ok(())
+                if parent == Path::new("/tmp")
+                    || owner.is_none_or(|(uid, gid)| is_unix_dir_traversable_by(&parent, uid, gid)) =>
+            {
+                candidate
+            }
+            Ok(()) => {
+                let _ = std::fs::remove_dir_all(&candidate);
+                let fallback = PathBuf::from("/tmp").join(&dir_name);
+                std::fs::create_dir_all(&fallback)
+                    .map_err(|e| format!("browser_profile_dir_failed:{e}"))?;
+                fallback
+            }
+            Err(e) if parent != Path::new("/tmp") => {
+                let fallback = PathBuf::from("/tmp").join(&dir_name);
+                std::fs::create_dir_all(&fallback)
+                    .map_err(|e2| format!("browser_profile_dir_failed:{e} (fallback: {e2})"))?;
+                fallback
+            }
+            Err(e) => return Err(format!("browser_profile_dir_failed:{e}")),
+        };
+        if let Some((uid, gid)) = owner {
+            chown_unix_path(&temp_dir, uid, gid);
+        }
+        Ok(temp_dir)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let temp_dir = std::env::temp_dir().join(&dir_name);
+        std::fs::create_dir_all(&temp_dir).map_err(|e| format!("browser_profile_dir_failed:{e}"))?;
+        Ok(temp_dir)
+    }
+}
+
 async fn spawn_browser_process(
     browser_exe: &Path,
     user_data_dir: &Path,
@@ -4845,6 +4977,9 @@ async fn spawn_browser_process(
     port: u16,
     #[cfg(target_os = "linux")] pre_resolved_linux_ctx: Option<
         Result<LinuxDesktopContext, &'static str>,
+    >,
+    #[cfg(target_os = "macos")] pre_resolved_macos_identity: Option<
+        MacosExecutionIdentity<crate::remote_desktop::ipc::MacosAquaUserSession>,
     >,
 ) -> Result<SpawnedBrowserHandle, String> {
     #[cfg(target_os = "linux")]
@@ -4889,8 +5024,14 @@ async fn spawn_browser_process(
 
     #[cfg(target_os = "macos")]
     {
+        let identity = match pre_resolved_macos_identity {
+            Some(id) => id,
+            None => resolve_macos_execution_identity()
+                .await
+                .map_err(ToString::to_string)?,
+        };
         let launch_args = build_browser_launch_args_for_display(user_data_dir, args, false, true, port);
-        match resolve_macos_execution_identity().await.map_err(ToString::to_string)? {
+        match identity {
             MacosExecutionIdentity::RootAqua(aqua) => {
                 use crate::remote_desktop::ipc::{MACOS_ENV_PATH, MACOS_LAUNCHCTL_PATH, MACOS_SUDO_PATH};
                 chown_unix_path(user_data_dir, aqua.uid, aqua.gid);
@@ -4970,7 +5111,7 @@ async fn spawn_browser_process(
 
     #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     {
-        let _ = (browser_exe, user_data_dir, args, bound_user, port);
+        let _ = (browser_exe, user_data_dir, args, port);
         Err("unsupported_platform".to_string())
     }
 }
@@ -9533,5 +9674,87 @@ mod tests {
             .collect();
         assert!(after_dirs.is_empty(), "early-cancelled browser profile dirs leaked: {after_dirs:?}");
         let _ = std::fs::remove_dir_all(&stub_dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_browser_profile_parent_dir_handles_macos_aqua_linux_drop_and_fallback() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let probe_root = PathBuf::from("/tmp").join(format!("imcodes_profile_parent_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&probe_root).unwrap();
+        let private_dir = probe_root.join("private_0700");
+        let shared_dir = probe_root.join("shared_0755");
+        std::fs::create_dir_all(&private_dir).unwrap();
+        std::fs::create_dir_all(&shared_dir).unwrap();
+        std::fs::set_permissions(&private_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(&shared_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let cur_uid = unsafe { libc::geteuid() };
+        let cur_gid = unsafe { libc::getegid() };
+        let other_uid = if cur_uid == 1000 { 1001 } else { 1000 };
+        let other_gid = if cur_gid == 1000 { 1001 } else { 1000 };
+
+        // macOS RootAqua with valid user temp_dir uses aqua.temp_dir even if default_temp is 0700
+        assert_eq!(
+            resolve_browser_profile_parent_dir(
+                &private_dir,
+                Some("/var/folders/vg/aqua_user/T/"),
+                Some((501, 20)),
+            ),
+            PathBuf::from("/var/folders/vg/aqua_user/T/")
+        );
+
+        // macOS RootAqua with empty/whitespace aqua.temp_dir falls back to /tmp
+        assert_eq!(
+            resolve_browser_profile_parent_dir(&private_dir, Some("   "), Some((501, 20))),
+            PathBuf::from("/tmp")
+        );
+
+        // Linux privilege drop to another user cannot traverse 0700 parent -> falls back to /tmp
+        assert_eq!(
+            resolve_browser_profile_parent_dir(&private_dir, None, Some((other_uid, other_gid))),
+            PathBuf::from("/tmp")
+        );
+
+        // Linux privilege drop with traversable 0755 parent -> preserves default_temp
+        assert_eq!(
+            resolve_browser_profile_parent_dir(&shared_dir, None, Some((other_uid, other_gid))),
+            shared_dir
+        );
+
+        // Non-root local run (no drop) preserves default_temp even if 0700
+        assert_eq!(
+            resolve_browser_profile_parent_dir(&private_dir, None, None),
+            private_dir
+        );
+
+        let _ = std::fs::remove_dir_all(&probe_root);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn wait_for_cdp_fails_immediately_on_early_child_exit_zero_and_nonzero() {
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        for exit_code in [0i32, 1i32] {
+            let port = reserve_free_port().unwrap();
+            let base = format!("http://127.0.0.1:{port}");
+            let child = tokio::process::Command::new("/bin/sh")
+                .args(["-c", &format!("exit {exit_code}")])
+                .spawn()
+                .unwrap();
+            let pid = child.id().unwrap_or(0);
+            let mut handle = SpawnedBrowserHandle::TokioChild { child, pid };
+            let start = Instant::now();
+            let err = wait_for_cdp(&http, &base, Some(&mut handle), start + Duration::from_secs(10))
+                .await
+                .unwrap_err();
+            assert_eq!(err, format!("browser_process_exited:{exit_code}"));
+            assert!(
+                start.elapsed() < Duration::from_secs(2),
+                "wait_for_cdp did not fail fast on exit {exit_code}: {:?}",
+                start.elapsed()
+            );
+        }
     }
 }
