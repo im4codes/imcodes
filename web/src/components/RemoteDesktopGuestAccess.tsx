@@ -1,7 +1,11 @@
 import type { JSX } from 'preact';
 import { useEffect, useRef, useState } from 'preact/hooks';
 import { useTranslation } from 'react-i18next';
-import { REMOTE_DESKTOP_ACTOR_SOURCE } from '@shared/remote-desktop-access.js';
+import {
+  REMOTE_DESKTOP_ACCESS_LIMITS,
+  REMOTE_DESKTOP_ACTOR_SOURCE,
+  isCanonicalRemoteDesktopConnectNodeIdString,
+} from '@shared/remote-desktop-access.js';
 import {
   REMOTE_DESKTOP_STOP_ORIGIN,
   type RemoteDesktopStopOrigin,
@@ -68,7 +72,7 @@ type GuestSaveContext = {
 };
 
 function normalizePublicNodeId(value: string | undefined): string {
-  return value && /^[5-9]\d{9}$/.test(value) ? value : '';
+  return isCanonicalRemoteDesktopConnectNodeIdString(value) ? value : '';
 }
 
 function readResumablePublicNodeId(standalone: boolean, initialPublicNodeId?: string): string {
@@ -76,11 +80,11 @@ function readResumablePublicNodeId(standalone: boolean, initialPublicNodeId?: st
   if (initial) return initial;
   if (!standalone) return '';
   const queryValue = new URLSearchParams(window.location.search).get('publicId');
-  if (queryValue && /^[5-9]\d{9}$/.test(queryValue)) return queryValue;
+  if (isCanonicalRemoteDesktopConnectNodeIdString(queryValue)) return queryValue;
   const state = window.history.state;
   if (!state || typeof state !== 'object') return '';
   const candidate = (state as Record<string, unknown>)[REMOTE_DESKTOP_PUBLIC_ID_HISTORY_STATE_KEY];
-  return typeof candidate === 'string' && /^[5-9]\d{9}$/.test(candidate) ? candidate : '';
+  return isCanonicalRemoteDesktopConnectNodeIdString(candidate) ? candidate : '';
 }
 
 function replacePublicNodeIdHistoryState(publicNodeId: string | null, standalone: boolean): void {
@@ -441,14 +445,23 @@ export function RemoteDesktopGuestAccess({
         <p>{t('remote_desktop.guest.subtitle')}</p>
 
         {state === 'idle' && (() => {
-          const validPublicId = /^[5-9]\d{9}$/.test(publicNodeId);
+          const validPublicId = isCanonicalRemoteDesktopConnectNodeIdString(publicNodeId);
           const passwordBytes = new TextEncoder().encode(password).length;
           const isPasswordBlank = password.length === 0;
-          const canSubmit = validPublicId && (isPasswordBlank || (passwordBytes >= 12 && passwordBytes <= 256));
+          const invalidPublicIdHint = publicNodeId.length > 0 && !validPublicId;
+          const invalidShortPasswordHint = !isPasswordBlank
+            && passwordBytes < REMOTE_DESKTOP_ACCESS_LIMITS.PASSWORD_MIN_BYTES;
+          const invalidLongPasswordHint = !isPasswordBlank
+            && passwordBytes > REMOTE_DESKTOP_ACCESS_LIMITS.PASSWORD_MAX_BYTES;
+          const canSubmit = validPublicId
+            && (isPasswordBlank || (
+              passwordBytes >= REMOTE_DESKTOP_ACCESS_LIMITS.PASSWORD_MIN_BYTES
+              && passwordBytes <= REMOTE_DESKTOP_ACCESS_LIMITS.PASSWORD_MAX_BYTES
+            ));
           return (
             <form onSubmit={(event) => void provePassword(event)}>
               <label>{t('remote_desktop.guest.public_id')}
-                <input inputMode="numeric" pattern="[5-9][0-9]{9}" maxLength={10} autoComplete="off" required value={publicNodeId} onInput={(event) => setPublicNodeId(event.currentTarget.value.replace(/\D/g, '').slice(0, 10))} />
+                <input inputMode="numeric" pattern="[1-9][0-9]{9}" maxLength={10} autoComplete="off" required value={publicNodeId} onInput={(event) => setPublicNodeId(event.currentTarget.value.replace(/\D/g, '').slice(0, 10))} />
               </label>
               <label>{t('remote_desktop.guest.password')}
                 <input
@@ -463,6 +476,15 @@ export function RemoteDesktopGuestAccess({
               <button type="submit" disabled={!canSubmit}>
                 {isPasswordBlank ? t('remote_desktop.guest.connect_with_consent') : t('remote_desktop.guest.connect')}
               </button>
+              {invalidPublicIdHint && (
+                <p class="remote-desktop-guest-hint" role="status">{t('remote_desktop.guest.public_id_invalid_hint')}</p>
+              )}
+              {invalidShortPasswordHint && (
+                <p class="remote-desktop-guest-hint" role="status">{t('remote_desktop.guest.password_too_short_hint')}</p>
+              )}
+              {invalidLongPasswordHint && (
+                <p class="remote-desktop-guest-hint" role="status">{t('remote_desktop.guest.password_too_long_hint')}</p>
+              )}
             </form>
           );
         })()}
@@ -501,7 +523,6 @@ export function RemoteDesktopGuestAccess({
           aria-label={t('remote_desktop.guest.remote_screen')}
         />}
         {error && <p class="remote-desktop-access-alert" role="alert">{t('remote_desktop.guest.generic_error')}</p>}
-        <p class="remote-desktop-guest-boundary">{t('remote_desktop.guest.boundary')}</p>
       </section>
     </main>,
   );

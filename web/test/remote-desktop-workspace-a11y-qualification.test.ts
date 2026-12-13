@@ -217,7 +217,11 @@ describe('remote desktop 16.3 workspace accessibility and locale qualification',
       'wall_grid', 'wall_open_host', 'wall_manage', 'wall_health_live', 'wall_health_stale', 'wall_health_pressure_paused',
       'wall_retry_all', 'wall_open_new_window', 'wall_use_one_column', 'wall_use_two_columns',
     ] as const;
-    const guestKeys = ['title', 'subtitle', 'public_id', 'password', 'connect', 'boundary', 'state_waiting_for_consent', 'generic_error', 'remote_screen'] as const;
+    const guestKeys = [
+      'title', 'subtitle', 'public_id', 'password', 'connect', 'boundary',
+      'public_id_invalid_hint', 'password_too_short_hint', 'password_too_long_hint',
+      'state_waiting_for_consent', 'generic_error', 'remote_screen',
+    ] as const;
     for (const [name, locale] of Object.entries({ en, es, ja, ko, ru, zhCN, zhTW })) {
       for (const key of keys) expect(locale.remote_desktop[key], `${name}:${key}`).toEqual(expect.any(String));
       for (const key of guestKeys) expect(locale.remote_desktop.guest[key], `${name}:guest.${key}`).toEqual(expect.any(String));
@@ -233,6 +237,7 @@ describe('remote desktop 16.3 workspace accessibility and locale qualification',
     const accessCss = read('src/components/remote-desktop-access.css');
     expect(sourceQualificationIssues(`${workspace}\n${wall}\n${wallTile}`)).toEqual([]);
     expect(guestSecretDisclosureIssues(guest)).toEqual([]);
+    expect(guest).not.toContain('remote-desktop-guest-boundary');
     expect(workspaceCss).toContain('@media (max-width: 700px)');
     expect(workspaceCss).toContain('.remote-desktop-workspace-mobile-selector');
     expect(workspaceCss).not.toMatch(/\.remote-desktop-workspace\s*>\s*\.remote-desktop-panel\[hidden\][^}]*display:\s*none/i);

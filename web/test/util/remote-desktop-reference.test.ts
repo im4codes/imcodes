@@ -304,17 +304,17 @@ describe('remote desktop quote & open helpers', () => {
     expect(openRemoteDesktop).not.toHaveBeenCalled();
     expect(openRemoteDesktopById).toHaveBeenLastCalledWith('7888888888');
 
-    // Non-guest canonical 10-digit ID (< 5000000000) not found by nodeId MUST NOT match refName; reaches openControlledNodes.
-    openControlledNodes.mockClear();
+    // Any canonical 10-digit ID (1-4 or 5-9 leading) not found by nodeId MUST NOT match refName; falls back to guest dialog.
+    openRemoteDesktopById.mockClear();
     expect(await openRemoteDesktopReference('1234567890', {
       workspace: createRemoteDesktopWorkspaceState(),
       machines: [makeMachine({ serverId: 'cn_low', nodeId: '6000000056', refName: '1234567890', displayName: 'Spoof Low Alias' })],
       openRemoteDesktop,
       openRemoteDesktopById,
       openControlledNodes,
-    })).toBe('nodes');
+    })).toBe('guest');
     expect(openRemoteDesktop).not.toHaveBeenCalled();
-    expect(openControlledNodes).toHaveBeenCalledTimes(1);
+    expect(openRemoteDesktopById).toHaveBeenLastCalledWith('1234567890');
 
     // Explicit FULL-daemon server match MUST win over a machine's legacy refName alias.
     openRemoteDesktop.mockClear();

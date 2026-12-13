@@ -2,6 +2,7 @@ import {
   REMOTE_DESKTOP_BOOTSTRAP_PROOF,
   REMOTE_DESKTOP_BROWSER_CLAIM,
   REMOTE_DESKTOP_LINK_TOKEN,
+  isCanonicalRemoteDesktopConnectNodeIdString,
   remoteDesktopBootstrapSignaturePreimage,
   remoteDesktopBrowserClaimSignaturePreimage,
   remoteDesktopLinkTokenHashPreimage,
@@ -390,7 +391,7 @@ function sessionBrowserStorageKey(
   publicNodeId: string,
   scope?: RemoteDesktopSessionBrowserKeyScope,
 ): string | null {
-  if (!/^[5-9]\d{9}$/.test(publicNodeId)) return null;
+  if (!isCanonicalRemoteDesktopConnectNodeIdString(publicNodeId)) return null;
   const userId = typeof scope?.userId === 'string' && scope.userId.trim() ? scope.userId.trim() : null;
   if (!userId) return null;
   const nonce = getOrCreateTabSessionNonce();
@@ -475,7 +476,7 @@ export async function clearRemoteDesktopSessionBrowserKey(
   publicNodeId?: string,
   scope?: RemoteDesktopSessionBrowserKeyScope,
 ): Promise<void> {
-  const normalizedId = publicNodeId && /^[5-9]\d{9}$/.test(publicNodeId) ? publicNodeId : null;
+  const normalizedId = isCanonicalRemoteDesktopConnectNodeIdString(publicNodeId) ? publicNodeId : null;
   if (publicNodeId && !normalizedId) return;
 
   const nonce = (() => {

@@ -186,6 +186,34 @@ export function isAcceptableRemoteDesktopPublicNodeId(value: unknown): value is 
   return isRemoteDesktopPublicNodeId(value) && !isProhibitedRemoteDesktopPublicIdPattern(value);
 }
 
+/**
+ * Canonical 10-digit connect ID range accepted when joining a remote desktop
+ * (`^[1-9][0-9]{9}$`). Covers both `remote_desktop_public_ids.public_id` (5–9)
+ * and controlled-node `servers.node_id` (1–9).
+ */
+export const REMOTE_DESKTOP_CONNECT_NODE_ID = {
+  MIN: 1_000_000_000,
+  MAX: 9_999_999_999,
+  DIGITS: 10,
+  PATTERN: /^[1-9][0-9]{9}$/,
+} as const;
+
+export function isCanonicalRemoteDesktopConnectNodeIdNumber(value: unknown): value is number {
+  return typeof value === 'number'
+    && Number.isSafeInteger(value)
+    && value >= REMOTE_DESKTOP_CONNECT_NODE_ID.MIN
+    && value <= REMOTE_DESKTOP_CONNECT_NODE_ID.MAX;
+}
+
+export function isCanonicalRemoteDesktopConnectNodeIdString(value: unknown): value is string {
+  return typeof value === 'string' && REMOTE_DESKTOP_CONNECT_NODE_ID.PATTERN.test(value);
+}
+
+export function isCanonicalRemoteDesktopConnectNodeId(value: unknown): value is number | string {
+  return isCanonicalRemoteDesktopConnectNodeIdNumber(value)
+    || isCanonicalRemoteDesktopConnectNodeIdString(value);
+}
+
 /* ------------------------------------------------------------------------ */
 /* 2.3 Link policy: kinds, ceilings, exact durations, monotonic mutation     */
 /* ------------------------------------------------------------------------ */
@@ -1973,7 +2001,7 @@ export function validateRemoteDesktopAttendedDirectRequest(
       value,
       ['publicNodeId', 'browserPublicKeySpki', 'browserKeyThumbprint'],
     )
-    || !isRemoteDesktopPublicNodeId(value.publicNodeId)
+    || !isCanonicalRemoteDesktopConnectNodeIdNumber(value.publicNodeId)
     || !isCanonicalRemoteDesktopBrowserPublicKeySpki(value.browserPublicKeySpki)
     || !isCanonicalRemoteDesktopBrowserKeyThumbprint(value.browserKeyThumbprint)
     || containsRemoteDesktopSecretField(value)) {

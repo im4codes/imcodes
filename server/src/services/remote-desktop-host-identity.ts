@@ -27,6 +27,7 @@ import {
   REMOTE_DESKTOP_ACTOR_SOURCE,
   REMOTE_DESKTOP_PUBLIC_ID,
   isAcceptableRemoteDesktopPublicNodeId,
+  isCanonicalRemoteDesktopConnectNodeIdString,
   isProhibitedRemoteDesktopPublicIdPattern,
 } from '../../../shared/remote-desktop-access.js';
 import type { RemoteDesktopActorSource } from '../../../shared/remote-desktop-access.js';
@@ -396,6 +397,62 @@ export async function resolveHostIdForServer(db: Database, serverId: string): Pr
     [serverId],
   );
   return row?.host_id ?? null;
+}
+
+/**
+ * Resolve a guest-entered canonical 10-digit connect ID (`^[1-9][0-9]{9}$`) to
+ * its canonical `host_id` inside an active transaction.
+ *
+ * Checks `remote_desktop_public_ids` first so retired public IDs stay permanently
+ * rejected (`null`) and never fall back to `servers.node_id`, then resolves
+ * active controlled endpoints (`servers.node_id`).
+ */
+export async function resolveConnectHostIdTx(
+  tx: Database,
+  connectId: string,
+  options?: { hostId?: string },
+): Promise<string | null> {
+  if (!isCanonicalRemoteDesktopConnectNodeIdString(connectId)) return null;
+  if (options?.hostId) {
+    const activePublicId = await tx.queryOne<{ public_id: string }>(
+      `SELECT public_id
+         FROM remote_desktop_public_ids
+        WHERE public_id = $1 AND host_id = $2 AND status = 'active'
+        FOR UPDATE`,
+      [connectId, options.hostId],
+    );
+    if (activePublicId?.public_id === connectId) return options.hostId;
+  } else {
+    const publicIdRow = await tx.queryOne<{ public_id: string; host_id: string; status?: string }>(
+      `SELECT public_id, host_id, status
+         FROM remote_desktop_public_ids
+        WHERE public_id = $1
+        FOR UPDATE`,
+      [connectId],
+    );
+    if (publicIdRow) {
+      if (publicIdRow.status !== undefined && publicIdRow.status !== 'active') return null;
+      return publicIdRow.host_id ?? null;
+    }
+  }
+
+  const controlledRow = await tx.queryOne<{ host_id: string }>(
+    `SELECT e.host_id
+       FROM remote_desktop_host_endpoints e
+       JOIN servers s ON s.id = e.server_id
+      WHERE s.node_id = $1
+        AND s.node_role = 'controlled'
+        AND s.revoked_at IS NULL
+        AND e.endpoint_role = 'controlled'
+        ${options?.hostId ? 'AND e.host_id = $2' : ''}
+        AND NOT EXISTS (
+          SELECT 1 FROM remote_desktop_public_ids r WHERE r.public_id = $1
+        )
+      LIMIT 1
+      FOR UPDATE OF e`,
+    options?.hostId ? [connectId, options.hostId] : [connectId],
+  );
+  return controlledRow?.host_id ?? null;
 }
 
 /**

@@ -76,6 +76,8 @@ class PasswordBootstrapDb {
 class PasswordBootstrapIssueDb {
   currentGeneration = 5;
   activePublicNodeId = '5837462190';
+  controlledNodeId: string | null = null;
+  retiredPublicNodeIds = new Set<string>();
   privacyPhase = 'idle';
   admissionOpen = true;
   insertedParams: unknown[] | null = null;
@@ -84,6 +86,14 @@ class PasswordBootstrapIssueDb {
     const normalized = sql.toLowerCase().replace(/\s+/g, ' ').trim();
     if (normalized.includes('from remote_desktop_unattended_passwords')) {
       return { generation: this.currentGeneration, disabled_at: null } as T;
+    }
+    if (normalized.includes('from remote_desktop_host_endpoints')) {
+      return this.controlledNodeId
+        && params[0] === this.controlledNodeId
+        && params[1] === 'host-password-1'
+        && !this.retiredPublicNodeIds.has(String(params[0]))
+        ? { host_id: 'host-password-1' } as T
+        : null;
     }
     if (normalized.includes('from remote_desktop_public_ids')) {
       if (normalized.includes('public_id = $1')) {
@@ -197,6 +207,31 @@ describe('unattended password bootstrap generation binding', () => {
       now: NOW,
     })).resolves.toBeNull();
     expect(shielded.insertedParams).toBeNull();
+
+    const controlled = new PasswordBootstrapIssueDb();
+    controlled.controlledNodeId = '4668926325';
+    await expect(issueNodePasswordBootstrap(controlled.asDatabase(), {
+      hostId: 'host-password-1',
+      publicNodeId: '4668926325',
+      credentialGeneration: 5,
+      browserPublicKeySpki: SPKI,
+      browserKeyThumbprint: THUMBPRINT,
+      now: NOW,
+    })).resolves.toMatchObject({
+      ok: true,
+      serverId: 'server-password-1',
+      source: 'node_password',
+      mode: 'control',
+    });
+
+    await expect(issueNodePasswordBootstrap(controlled.asDatabase(), {
+      hostId: 'host-password-1',
+      publicNodeId: '0123456789',
+      credentialGeneration: 5,
+      browserPublicKeySpki: SPKI,
+      browserKeyThumbprint: THUMBPRINT,
+      now: NOW,
+    })).resolves.toBeNull();
   });
 
   it('redeems only with the current password generation and the bound non-exportable-key proof', async () => {

@@ -43,7 +43,7 @@
 .remote-desktop-guest-card :focus-visible { outline:2px solid rgba(255,255,255,0.45); outline-offset:3px; }
 .remote-desktop-guest-state { display:grid; gap:10px; padding:14px; text-align:center; border:1px solid rgba(255,255,255,0.14); border-radius:10px; background:rgba(20,24,31,0.88); }
 .remote-desktop-guest-video { width:100%; min-height:220px; max-height:calc(var(--imcodes-ui-dvh,100vh) * 0.7); object-fit:contain; border:1px solid rgba(255,255,255,0.14); border-radius:10px; background:#05070a; }
-.remote-desktop-guest-boundary { font-size:12px; }
+.remote-desktop-guest-card .remote-desktop-guest-hint { color:#fcd34d; font-size:12px; text-align:left; }
 .remote-desktop-guest-auth { min-height:var(--imcodes-ui-dvh,100vh); box-sizing:border-box; position:relative; padding-top:calc(52px + var(--sat,0px)); background:#080b10; }
 .remote-desktop-guest-auth-back { position:fixed; z-index:2; top:max(16px,var(--sat,0px)); left:16px; min-height:40px; padding:6px 12px; border:1px solid rgba(255,255,255,0.16); border-radius:9px; background:rgba(20,24,31,0.92); color:#e2e8f0; display:flex; align-items:center; gap:6px; cursor:pointer; }
 .remote-desktop-guest-auth-actions { display:flex; flex-wrap:wrap; justify-content:center; gap:10px; }

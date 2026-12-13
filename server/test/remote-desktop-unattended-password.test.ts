@@ -237,6 +237,14 @@ describe('remote desktop unattended password verifier', () => {
     expect(queries[0]?.sql).toContain('LEFT JOIN remote_desktop_hosts');
     expect(queries[0]?.sql).toContain('LEFT JOIN remote_desktop_unattended_passwords');
     expect(queries[0]?.params).toEqual(['5000000001']);
+
+    await expect(repository.resolve('4668926325')).resolves.toEqual({
+      state: UNATTENDED_PASSWORD_TARGET_STATE.UNKNOWN,
+      hostId: null,
+      credential: null,
+    });
+    expect(queries[1]?.sql).toContain('s.node_id = $1');
+    expect(queries[1]?.params).toEqual(['4668926325']);
   });
 
   it('enforces bounded strength without persisting plaintext', async () => {

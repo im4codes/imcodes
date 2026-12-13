@@ -713,4 +713,75 @@ describe('RemoteDesktopGuestAccess', () => {
     expect(thumbprints[1]).not.toBe(thumbprints[0]);
     expect(Object.keys(sessionStorage).some((k) => k.startsWith('imcodes-rd-session-key:'))).toBe(false);
   });
+
+  it('accepts 1-4 leading canonical 10-digit IDs (e.g. 4668926325), hides boundary footer, and renders inline validation hints', async () => {
+    const provePassword = vi.fn(async (input: Parameters<RemoteDesktopAccessApi['provePassword']>[0]) => ({
+      status: 'ready' as const,
+      hostId: 'host-466',
+      serverId: 'srv-466',
+      bootstrapTicket: 'F'.repeat(43),
+      expiresAt: Date.now() + 60_000,
+      mode: REMOTE_DESKTOP_ACCESS_MODE.CONTROL,
+      source: REMOTE_DESKTOP_ACTOR_SOURCE.NODE_PASSWORD,
+      browserKey: input.browserKey,
+    }));
+    const requestAttendedAccess = vi.fn(async (input: Parameters<RemoteDesktopAccessApi['requestAttendedAccess']>[0]) => ({
+      status: 'ready' as const,
+      hostId: 'host-466',
+      serverId: 'srv-466',
+      bootstrapTicket: 'G'.repeat(43),
+      expiresAt: Date.now() + 60_000,
+      mode: REMOTE_DESKTOP_ACCESS_MODE.CONTROL,
+      source: REMOTE_DESKTOP_ACTOR_SOURCE.ATTENDED_LINK,
+      browserKey: input.browserKey,
+    }));
+    const starter: RemoteDesktopGuestSessionStarter = { start: vi.fn(async () => ({ stop: vi.fn() })) };
+
+    const view = render(
+      <RemoteDesktopGuestAccess
+        api={{ provePassword, requestAttendedAccess } as unknown as RemoteDesktopAccessApi}
+        sessionStarter={starter}
+        accountUserId="user-466"
+      />,
+    );
+
+    expect(view.container.querySelector('.remote-desktop-guest-boundary')).toBeNull();
+    expect(screen.queryByText('remote_desktop.guest.boundary')).toBeNull();
+    expect(screen.queryByText('remote_desktop.guest.public_id_invalid_hint')).toBeNull();
+    expect(screen.queryByText('remote_desktop.guest.password_too_short_hint')).toBeNull();
+
+    // 0-leading or <10 digit ID shows invalid ID hint and keeps submit disabled
+    fireEvent.input(screen.getByLabelText(/public_id/), { target: { value: '0123456789' } });
+    expect(screen.getByText('remote_desktop.guest.public_id_invalid_hint')).toBeTruthy();
+    expect((screen.getByRole('button', { name: 'remote_desktop.guest.connect_with_consent' }) as HTMLButtonElement).disabled).toBe(true);
+
+    fireEvent.input(screen.getByLabelText(/public_id/), { target: { value: '46689' } });
+    expect(screen.getByText('remote_desktop.guest.public_id_invalid_hint')).toBeTruthy();
+    expect((screen.getByRole('button', { name: 'remote_desktop.guest.connect_with_consent' }) as HTMLButtonElement).disabled).toBe(true);
+
+    // 1-4 leading 10-digit ID clears ID hint and enables submit
+    fireEvent.input(screen.getByLabelText(/public_id/), { target: { value: '4668926325' } });
+    expect(screen.queryByText('remote_desktop.guest.public_id_invalid_hint')).toBeNull();
+    expect((screen.getByRole('button', { name: 'remote_desktop.guest.connect_with_consent' }) as HTMLButtonElement).disabled).toBe(false);
+
+    // Non-empty short password (< 12 bytes) shows short password hint and disables submit
+    fireEvent.input(screen.getByLabelText(/password/), { target: { value: 'short' } });
+    expect(screen.getByText('remote_desktop.guest.password_too_short_hint')).toBeTruthy();
+    expect((screen.getByRole('button', { name: 'remote_desktop.guest.connect' }) as HTMLButtonElement).disabled).toBe(true);
+
+    // Overlong UTF-8 password (> 256 bytes) shows long password hint and disables submit
+    fireEvent.input(screen.getByLabelText(/password/), { target: { value: '密'.repeat(90) } });
+    expect(screen.getByText('remote_desktop.guest.password_too_long_hint')).toBeTruthy();
+    expect((screen.getByRole('button', { name: 'remote_desktop.guest.connect' }) as HTMLButtonElement).disabled).toBe(true);
+
+    // Valid >= 12-byte password submits with numeric 4668926325
+    fireEvent.input(screen.getByLabelText(/password/), { target: { value: 'valid-secret-12' } });
+    expect(screen.queryByText('remote_desktop.guest.password_too_short_hint')).toBeNull();
+    expect(screen.queryByText('remote_desktop.guest.password_too_long_hint')).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'remote_desktop.guest.connect' }));
+    await waitFor(() => expect(provePassword).toHaveBeenCalledWith(expect.objectContaining({
+      publicNodeId: 4668926325,
+      password: 'valid-secret-12',
+    })));
+  });
 });

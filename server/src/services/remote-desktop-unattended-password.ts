@@ -32,7 +32,7 @@ import {
   REMOTE_DESKTOP_OUTBOX_SCOPE,
   REMOTE_DESKTOP_PASSWORD_POLICY,
   REMOTE_DESKTOP_PUBLIC_LOOKUP_UNAVAILABLE,
-  isRemoteDesktopPublicNodeId,
+  isCanonicalRemoteDesktopConnectNodeIdString,
   resolveRemoteDesktopPasswordExpiresAt,
   validateRemoteDesktopPasswordMutation,
   type RemoteDesktopLocalPasswordError,
@@ -285,8 +285,30 @@ export class PostgresUnattendedPasswordTargetRepository implements UnattendedPas
 
   async resolve(publicNodeId: string): Promise<ResolvedUnattendedPasswordTarget> {
     const row = await this.db.queryOne<PasswordTargetRow>(
-      `SELECT p.status AS public_id_status,
-              p.host_id,
+      `WITH matched_host AS (
+         SELECT p.status AS public_id_status,
+                p.host_id,
+                1 AS precedence
+           FROM remote_desktop_public_ids p
+          WHERE p.public_id = $1
+         UNION ALL
+         SELECT 'active' AS public_id_status,
+                e.host_id,
+                2 AS precedence
+           FROM remote_desktop_host_endpoints e
+           JOIN servers s ON s.id = e.server_id
+          WHERE s.node_id = $1
+            AND s.node_role = 'controlled'
+            AND s.revoked_at IS NULL
+            AND e.endpoint_role = 'controlled'
+            AND NOT EXISTS (
+              SELECT 1 FROM remote_desktop_public_ids r WHERE r.public_id = $1
+            )
+          ORDER BY precedence ASC
+          LIMIT 1
+       )
+       SELECT m.public_id_status,
+              m.host_id,
               h.merge_state,
               c.verifier_version,
               c.verifier,
@@ -296,10 +318,9 @@ export class PostgresUnattendedPasswordTargetRepository implements UnattendedPas
               c.changed_at,
               c.disabled_at,
               c.expires_at
-         FROM remote_desktop_public_ids p
-         LEFT JOIN remote_desktop_hosts h ON h.id = p.host_id
-         LEFT JOIN remote_desktop_unattended_passwords c ON c.host_id = p.host_id
-        WHERE p.public_id = $1
+         FROM matched_host m
+         LEFT JOIN remote_desktop_hosts h ON h.id = m.host_id
+         LEFT JOIN remote_desktop_unattended_passwords c ON c.host_id = m.host_id
         LIMIT 1`,
       [publicNodeId],
     );
@@ -1627,7 +1648,7 @@ export async function requestAttendedDirectProof(
   if (!validateRemoteDesktopBrowserPublicKeyBinding({
     browserPublicKeySpki: input.browserPublicKeySpki,
     browserKeyThumbprint: input.browserKeyThumbprint,
-  }) || !isRemoteDesktopPublicNodeId(Number(input.publicNodeId))
+  }) || !isCanonicalRemoteDesktopConnectNodeIdString(input.publicNodeId)
     || typeof input.actorUserId !== 'string'
     || input.actorUserId.trim().length === 0) {
     return { ok: false, refusal: 'unavailable' };

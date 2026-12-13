@@ -7,7 +7,7 @@ import {
   REMOTE_DESKTOP_PUBLIC_LOOKUP_UNAVAILABLE,
   isCanonicalRemoteDesktopBrowserKeyThumbprint,
   isCanonicalRemoteDesktopBrowserPublicKeySpki,
-  isRemoteDesktopPublicNodeId,
+  isCanonicalRemoteDesktopConnectNodeIdNumber,
   validateRemoteDesktopPasswordMutation,
   type RemoteDesktopPasswordMutation,
 } from '../../../shared/remote-desktop-access.js';
@@ -165,7 +165,7 @@ function parsePublicProofRequest(value: unknown): {
   const body = asExactRecord(value, [
     'publicNodeId', 'password', 'browserPublicKeySpki', 'browserKeyThumbprint',
   ]);
-  if (!body || !isRemoteDesktopPublicNodeId(body.publicNodeId)
+  if (!body || !isCanonicalRemoteDesktopConnectNodeIdNumber(body.publicNodeId)
     || typeof body.password !== 'string'
     || Buffer.byteLength(body.password, 'utf8') < REMOTE_DESKTOP_ACCESS_LIMITS.PASSWORD_MIN_BYTES
     || Buffer.byteLength(body.password, 'utf8') > REMOTE_DESKTOP_ACCESS_LIMITS.PASSWORD_MAX_BYTES

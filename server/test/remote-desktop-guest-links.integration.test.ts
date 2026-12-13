@@ -33,6 +33,7 @@ import {
   REMOTE_DESKTOP_LINK_USE_POLICY,
   REMOTE_DESKTOP_LINK_MUTATION,
   REMOTE_DESKTOP_LINK_TOKEN,
+  REMOTE_DESKTOP_LOCAL_CONSENT_CAPABILITY,
   remoteDesktopBootstrapSignaturePreimage,
   remoteDesktopBrowserClaimSignaturePreimage,
 } from '../../shared/remote-desktop-access.js';
@@ -61,6 +62,7 @@ import {
 import {
   hashLinkToken,
   hashBootstrapTicket,
+  issueAttendedDirectBootstrap,
   issueClaimChallenge,
   issueNodePasswordBootstrap,
   redeemBootstrap,
@@ -74,6 +76,9 @@ import {
   saveRemoteDesktopDevice,
 } from '../src/services/remote-desktop-saved-devices.js';
 import {
+  PostgresUnattendedPasswordTargetRepository,
+  UNATTENDED_PASSWORD_HOST_AVAILABILITY,
+  UNATTENDED_PASSWORD_TARGET_STATE,
   applyUnattendedPasswordMutationTx,
   createServerUnattendedPasswordPepperRing,
   deriveUnattendedPasswordVerifier,
@@ -1808,5 +1813,126 @@ describe('account-bound bootstrap invalidation on account deletion (PostgreSQL)'
     } finally {
       __setLoadedEnterpriseServerPluginForTests(null);
     }
+  });
+
+  it('resolves 1-4 leading controlled node IDs (e.g. 4668926325) across password proof, attended direct, and saved devices while failing closed on conflict/retired/revoked', async () => {
+    const fx = await seedFixture({ endpointRole: 'controlled' });
+    await db.execute(
+      'UPDATE servers SET node_id = $2, controlled_capabilities = $3::jsonb, status = $4, last_heartbeat_at = $5 WHERE id = $1',
+      [fx.serverId, '4668926325', JSON.stringify([REMOTE_DESKTOP_CAPABILITY, REMOTE_DESKTOP_LOCAL_CONSENT_CAPABILITY]), 'online', NOW],
+    );
+    const activePublicId = (await db.queryOne<{ public_id: string }>(
+      "SELECT public_id FROM remote_desktop_public_ids WHERE host_id = $1 AND status = 'active'",
+      [fx.hostId],
+    ))!.public_id;
+
+    const material = await deriveUnattendedPasswordVerifier({
+      password: 'correct-horse-battery-42!',
+      peppers: createServerUnattendedPasswordPepperRing('saved-device-test-secret-012345678901234567890123'),
+    });
+    await db.transaction((tx) => applyUnattendedPasswordMutationTx(tx, {
+      accountSession: fx.session,
+      privacyEpoch: fx.privacy,
+      mutation: { hostId: fx.hostId, action: 'set', requestId: newRequestId() },
+      material,
+      now: NOW,
+    }));
+    await endPrivacy(fx);
+
+    const repo = new PostgresUnattendedPasswordTargetRepository(
+      db,
+      async () => UNATTENDED_PASSWORD_HOST_AVAILABILITY.ONLINE,
+      () => NOW + 10,
+    );
+    const resolvedCtrl = await repo.resolve('4668926325');
+    expect(resolvedCtrl.state).toBe(UNATTENDED_PASSWORD_TARGET_STATE.ENABLED);
+    expect(resolvedCtrl.hostId).toBe(fx.hostId);
+
+    const resolvedPub = await repo.resolve(activePublicId);
+    expect(resolvedPub.state).toBe(UNATTENDED_PASSWORD_TARGET_STATE.ENABLED);
+    expect(resolvedPub.hostId).toBe(fx.hostId);
+
+    const key = newBrowserProofKey();
+    const pwBootstrap = await issueNodePasswordBootstrap(db, {
+      hostId: fx.hostId,
+      publicNodeId: '4668926325',
+      credentialGeneration: 1,
+      browserPublicKeySpki: key.browserPublicKeySpki,
+      browserKeyThumbprint: key.browserKeyThumbprint,
+      now: NOW + 11,
+      endpointEligible: async () => true,
+    });
+    expect(pwBootstrap?.ok).toBe(true);
+    if (!pwBootstrap?.ok) throw new Error('controlled nodeId password bootstrap failed');
+
+    const saved = await saveRemoteDesktopDevice(db, {
+      userId: fx.ownerUserId,
+      publicNodeId: '4668926325',
+      bootstrapTicket: pwBootstrap.bootstrapTicket,
+      browserKeyThumbprint: key.browserKeyThumbprint,
+      now: NOW + 12,
+    });
+    expect(saved?.publicNodeId).toBe('4668926325');
+    const savedList = await listSavedRemoteDesktopDevices(db, fx.ownerUserId, NOW + 13);
+    expect(savedList.some((d) => d.publicNodeId === '4668926325')).toBe(true);
+
+    const attended = await issueAttendedDirectBootstrap(db, {
+      publicNodeId: '4668926325',
+      browserPublicKeySpki: key.browserPublicKeySpki,
+      browserKeyThumbprint: key.browserKeyThumbprint,
+      actorUserId: fx.ownerUserId,
+      now: NOW + 14,
+      endpointEligible: async () => true,
+      localConsentEligible: async () => true,
+    });
+    expect(attended?.ok).toBe(true);
+
+    // Zero-leading and unknown stay rejected
+    expect((await repo.resolve('0123456789')).state).toBe(UNATTENDED_PASSWORD_TARGET_STATE.UNKNOWN);
+    expect(await issueAttendedDirectBootstrap(db, {
+      publicNodeId: '0123456789',
+      browserPublicKeySpki: key.browserPublicKeySpki,
+      browserKeyThumbprint: key.browserKeyThumbprint,
+      actorUserId: fx.ownerUserId,
+      now: NOW + 14,
+    })).toBeNull();
+
+    // Rotate active 5-9 ID -> retired 5-9 ID rejects
+    await rotateOwnerPublicNodeId(db, {
+      accountSession: fx.session,
+      hostId: fx.hostId,
+      requestId: newRequestId(),
+      now: NOW + 15,
+    });
+    expect((await repo.resolve(activePublicId)).state).toBe(UNATTENDED_PASSWORD_TARGET_STATE.RETIRED);
+    expect(await issueAttendedDirectBootstrap(db, {
+      publicNodeId: activePublicId,
+      browserPublicKeySpki: key.browserPublicKeySpki,
+      browserKeyThumbprint: key.browserKeyThumbprint,
+      actorUserId: fx.ownerUserId,
+      now: NOW + 16,
+      endpointEligible: async () => true,
+      localConsentEligible: async () => true,
+    })).toBeNull();
+
+    // Conflict-pending fails closed
+    await db.execute("UPDATE remote_desktop_hosts SET merge_state = 'conflict_pending' WHERE id = $1", [fx.hostId]);
+    expect((await repo.resolve('4668926325')).state).toBe(UNATTENDED_PASSWORD_TARGET_STATE.DISABLED);
+    expect(await listSavedRemoteDesktopDevices(db, fx.ownerUserId, NOW + 17)).toHaveLength(0);
+    expect(await issueAttendedDirectBootstrap(db, {
+      publicNodeId: '4668926325',
+      browserPublicKeySpki: key.browserPublicKeySpki,
+      browserKeyThumbprint: key.browserKeyThumbprint,
+      actorUserId: fx.ownerUserId,
+      now: NOW + 17,
+      endpointEligible: async () => true,
+      localConsentEligible: async () => true,
+    })).toBeNull();
+
+    // Restoring resolved + revoking controlled server stops 4668926325 resolution
+    await db.execute("UPDATE remote_desktop_hosts SET merge_state = 'resolved' WHERE id = $1", [fx.hostId]);
+    await db.execute('UPDATE servers SET revoked_at = $2 WHERE id = $1', [fx.serverId, NOW + 18]);
+    expect((await repo.resolve('4668926325')).state).toBe(UNATTENDED_PASSWORD_TARGET_STATE.UNKNOWN);
+    expect(await listSavedRemoteDesktopDevices(db, fx.ownerUserId, NOW + 19)).toHaveLength(0);
   });
 });

@@ -44,6 +44,9 @@ import {
   containsRemoteDesktopPreProofDisclosure,
   containsRemoteDesktopSecretField,
   isAcceptableRemoteDesktopPublicNodeId,
+  isCanonicalRemoteDesktopConnectNodeId,
+  isCanonicalRemoteDesktopConnectNodeIdNumber,
+  isCanonicalRemoteDesktopConnectNodeIdString,
   isCanonicalRemoteDesktopLinkToken,
   isCompleteRemoteDesktopPrivacyAck,
   isMonotonicRemoteDesktopLinkMutation,
@@ -1034,6 +1037,15 @@ describe('local single-machine password & direct attended contracts', () => {
   });
 
   it('validates direct attended request payloads and linkless attended actor renewal', () => {
+    expect(isCanonicalRemoteDesktopConnectNodeId('4668926325')).toBe(true);
+    expect(isCanonicalRemoteDesktopConnectNodeId(4668926325)).toBe(true);
+    expect(isCanonicalRemoteDesktopConnectNodeIdNumber(1_000_000_000)).toBe(true);
+    expect(isCanonicalRemoteDesktopConnectNodeIdString('9999999999')).toBe(true);
+    expect(isCanonicalRemoteDesktopConnectNodeId('0123456789')).toBe(false);
+    expect(isCanonicalRemoteDesktopConnectNodeId(123456789)).toBe(false);
+    expect(isCanonicalRemoteDesktopConnectNodeId('466892632a')).toBe(false);
+    expect(isCanonicalRemoteDesktopConnectNodeId(10_000_000_000)).toBe(false);
+
     const spki = Buffer.alloc(91, 5).toString('base64url');
     const thumbprint = Buffer.alloc(32, 6).toString('base64url');
     expect(validateRemoteDesktopAttendedDirectRequest({
@@ -1041,6 +1053,24 @@ describe('local single-machine password & direct attended contracts', () => {
       browserPublicKeySpki: spki,
       browserKeyThumbprint: thumbprint,
     }).ok).toBe(true);
+
+    expect(validateRemoteDesktopAttendedDirectRequest({
+      publicNodeId: 4668926325,
+      browserPublicKeySpki: spki,
+      browserKeyThumbprint: thumbprint,
+    }).ok).toBe(true);
+
+    expect(validateRemoteDesktopAttendedDirectRequest({
+      publicNodeId: '4668926325',
+      browserPublicKeySpki: spki,
+      browserKeyThumbprint: thumbprint,
+    }).ok).toBe(false);
+
+    expect(validateRemoteDesktopAttendedDirectRequest({
+      publicNodeId: 123456789,
+      browserPublicKeySpki: spki,
+      browserKeyThumbprint: thumbprint,
+    }).ok).toBe(false);
 
     expect(validateRemoteDesktopAttendedDirectRequest({
       publicNodeId: 5837462190,

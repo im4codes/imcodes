@@ -1,6 +1,7 @@
 import { sanitizeRemoteDesktopCitationId } from '../../shared/remote-desktop-reference.js';
 import { REMOTE_DESKTOP_CAPABILITY } from '../../shared/remote-desktop.js';
 import { isControlledNodeId } from '../../shared/controlled-node-identity.js';
+import { isCanonicalRemoteDesktopConnectNodeIdString } from '../../shared/remote-desktop-access.js';
 import { nfc } from '../../shared/machine-reference.js';
 import { daemonRemoteDesktopMachine, type MachineListItem } from './api/machines.js';
 import { canOpenMachineTerminal } from './controlled-node-terminal.js';
@@ -35,7 +36,6 @@ export interface OpenRemoteDesktopReferenceDeps {
   notifyUnavailable?: (info: RemoteDesktopUnavailableInfo) => void;
 }
 
-const PUBLIC_GUEST_NODE_ID_RE = /^[5-9]\d{9}$/;
 
 type ExplicitMachineMatch = { machine: MachineListItem; openable: boolean };
 type LegacyAliasMatch =
@@ -229,7 +229,7 @@ export async function openRemoteDesktopReference(
   }
 
   // 5. Fallback to 10-digit public guest node ID dialog.
-  if (PUBLIC_GUEST_NODE_ID_RE.test(id)) {
+  if (isCanonicalRemoteDesktopConnectNodeIdString(id)) {
     deps.openRemoteDesktopById(id);
     return 'guest';
   }

@@ -14,7 +14,7 @@ import {
   isCanonicalRemoteDesktopLinkToken,
   isCanonicalRemoteDesktopCreationRequestId,
   isCanonicalRemoteDesktopBrowserKeyThumbprint,
-  isRemoteDesktopPublicNodeId,
+  isCanonicalRemoteDesktopConnectNodeIdString,
   validateRemoteDesktopAttendedDirectRequest,
   validateRemoteDesktopClaimProof,
   validateRemoteDesktopLinkCreateRequest,
@@ -234,8 +234,8 @@ function parseSavedDeviceProof(value: unknown): {
 } | null {
   const body = asExactRecord(value, ['publicNodeId', 'bootstrapTicket', 'browserKeyThumbprint']);
   if (!body
-    || !isRemoteDesktopPublicNodeId(Number(body.publicNodeId))
-    || typeof body.publicNodeId !== 'string'
+    || !isCanonicalRemoteDesktopConnectNodeIdString(body.publicNodeId)
+    || typeof body.bootstrapTicket !== 'string'
     || typeof body.bootstrapTicket !== 'string'
     || body.bootstrapTicket.length < 20 || body.bootstrapTicket.length > 512
     || !isCanonicalRemoteDesktopBrowserKeyThumbprint(body.browserKeyThumbprint)) return null;

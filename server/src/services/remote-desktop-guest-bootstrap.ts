@@ -36,6 +36,7 @@ import {
   REMOTE_DESKTOP_LOCAL_PASSWORD_FLASH_RECOVER_WINDOW_MS,
   REMOTE_DESKTOP_BROWSER_CLAIM,
   REMOTE_DESKTOP_PUBLIC_LOOKUP_UNAVAILABLE,
+  isCanonicalRemoteDesktopConnectNodeIdString,
   isCanonicalRemoteDesktopLinkToken,
   isRemoteDesktopPublicNodeId,
 } from '../../../shared/remote-desktop-access.js';
@@ -54,6 +55,7 @@ import type {
 import { hashBrowserKey } from './remote-desktop-guest-links.js';
 import {
   isGuestAdmissionReady,
+  resolveConnectHostIdTx,
   resolveExecutionEndpoint,
   type FullEndpointEligibility,
 } from './remote-desktop-host-identity.js';
@@ -521,21 +523,15 @@ export async function issueAttendedDirectBootstrap(db: Database, input: {
   localConsentEligible?: (serverId: string) => Promise<boolean> | boolean;
 }): Promise<ProofSuccess | null> {
   if (!isRemoteDesktopBrowserKeyBindingValid(input)
-    || !isRemoteDesktopPublicNodeId(Number(input.publicNodeId))
+    || !isCanonicalRemoteDesktopConnectNodeIdString(input.publicNodeId)
     || typeof input.actorUserId !== 'string'
     || input.actorUserId.trim().length === 0) return null;
   return db.transaction(async (tx) => {
-    const activePublicId = await tx.queryOne<{ public_id: string; host_id: string }>(
-      `SELECT public_id, host_id
-         FROM remote_desktop_public_ids
-        WHERE public_id = $1 AND status = 'active'
-        FOR UPDATE`,
-      [input.publicNodeId],
-    );
-    if (!activePublicId || activePublicId.public_id !== input.publicNodeId) return null;
+    const resolvedHostId = await resolveConnectHostIdTx(tx, input.publicNodeId);
+    if (!resolvedHostId) return null;
     const endpoint = await resolveQualifiedEndpointTx(
       tx,
-      activePublicId.host_id,
+      resolvedHostId,
       input.fullEndpointEligible,
       input.endpointEligible,
     );
@@ -544,7 +540,7 @@ export async function issueAttendedDirectBootstrap(db: Database, input: {
       kind: 'remote_desktop_guest',
       stage: 'redeem',
       actorUserId: input.actorUserId,
-      hostId: activePublicId.host_id,
+      hostId: resolvedHostId,
       serverId: endpoint,
       shareMode: REMOTE_DESKTOP_LINK_KIND.ATTENDED,
     })) {
@@ -569,7 +565,7 @@ export async function issueAttendedDirectBootstrap(db: Database, input: {
       return null;
     }
     const issued = await issueBootstrapTx(tx, {
-      hostId: activePublicId.host_id,
+      hostId: resolvedHostId,
       linkId: null,
       targetServerId: endpoint,
       actorSource: REMOTE_DESKTOP_ACTOR_SOURCE.ATTENDED_LINK,
@@ -586,7 +582,7 @@ export async function issueAttendedDirectBootstrap(db: Database, input: {
     return {
       ok: true,
       serverId: endpoint,
-      hostId: activePublicId.host_id,
+      hostId: resolvedHostId,
       bootstrapTicket: issued.raw,
       expiresAt: issued.expiresAt,
       mode: REMOTE_DESKTOP_ACCESS_MODE.CONTROL,
@@ -609,16 +605,10 @@ export async function issueNodePasswordBootstrap(db: Database, input: {
   onRefusal?: (reason: 'invalid_credentials' | 'target_unavailable') => void;
 }): Promise<ProofSuccess | null> {
   if (!isRemoteDesktopBrowserKeyBindingValid(input)
-    || !isRemoteDesktopPublicNodeId(Number(input.publicNodeId))) return null;
+    || !isCanonicalRemoteDesktopConnectNodeIdString(input.publicNodeId)) return null;
   return db.transaction(async (tx) => {
-    const activePublicId = await tx.queryOne<{ public_id: string }>(
-      `SELECT public_id
-         FROM remote_desktop_public_ids
-        WHERE public_id = $1 AND host_id = $2 AND status = 'active'
-        FOR UPDATE`,
-      [input.publicNodeId, input.hostId],
-    );
-    if (!activePublicId || activePublicId.public_id !== input.publicNodeId) {
+    const resolvedHostId = await resolveConnectHostIdTx(tx, input.publicNodeId, { hostId: input.hostId });
+    if (!resolvedHostId) {
       input.onRefusal?.('invalid_credentials');
       return null;
     }
