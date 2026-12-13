@@ -6082,16 +6082,38 @@ Connection: close\r\n\r\n"
         ));
 
         // 1. First connection: HTTP 401 -> rejected
-        let (mut tcp1, _) = tokio::time::timeout(Duration::from_secs(3), listener.accept())
+        use tokio::io::AsyncReadExt;
+        let (mut tcp1, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept())
             .await
             .expect("accept 1")
             .unwrap();
-        tcp1.write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n")
+        // Drain client's HTTP Upgrade request headers before responding and shutting down,
+        // so Windows Winsock does not reset the connection (WSAECONNABORTED / 10053)
+        // on unread receive-buffer data before the client reads the 401 response.
+        let mut req_buf = Vec::new();
+        let mut chunk = [0u8; 1024];
+        let _ = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match tcp1.read(&mut chunk).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        req_buf.extend_from_slice(&chunk[..n]);
+                        if req_buf.windows(4).any(|w| w == b"\r\n\r\n") || req_buf.len() >= 8192 {
+                            break;
+                        }
+                    }
+                }
+            }
+        })
+        .await;
+        tcp1.write_all(b"HTTP/1.1 401 Unauthorized\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
             .await
             .unwrap();
+        tcp1.flush().await.unwrap();
+        let _ = tcp1.shutdown().await;
         drop(tcp1);
 
-        tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::time::timeout(Duration::from_secs(5), async {
             while server_conn_rx.borrow().as_ref().map(|w| w.reason.as_str()) != Some(SERVER_CONN_REASON_REJECTED) {
                 server_conn_rx.changed().await.unwrap();
             }
