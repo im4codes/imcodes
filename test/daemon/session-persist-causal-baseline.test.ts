@@ -37,12 +37,16 @@ vi.mock('../../src/daemon/instance-lock.js', async (importOriginal) => {
   };
 });
 
-vi.mock('../../src/util/exec-helper.js', () => ({
-  startExecHelper: vi.fn(),
-  shutdownExecHelper: vi.fn(),
-  execFileOffMain: vi.fn(),
-  execFileOffMainIdempotent: vi.fn(),
-}));
+vi.mock('../../src/util/exec-helper.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../src/util/exec-helper.js')>();
+  return {
+    ...actual,
+    startExecHelper: vi.fn(),
+    shutdownExecHelper: vi.fn(),
+    execFileOffMain: vi.fn(),
+    execFileOffMainIdempotent: vi.fn(),
+  };
+});
 
 vi.mock('../../src/daemon/hook-server.js', () => ({
   startHookServer: vi.fn(async () => ({ close: vi.fn() })),

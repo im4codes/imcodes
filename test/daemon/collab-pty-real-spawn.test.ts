@@ -49,15 +49,19 @@ describe.skipIf(process.platform === 'win32')(
       const tempRoot = mkdtempSync(join(tmpdir(), 'imcodes-collab-real-spawn-'));
       tempDirs.push(tempRoot);
       const binDir = join(tempRoot, 'bin');
+      const emptyFallbackDir = join(tempRoot, 'empty');
       const homeDir = join(tempRoot, 'home');
       const writeLog = join(tempRoot, 'tmux-writes.log');
       const tmuxBin = join(binDir, 'tmux');
       mkdirSync(binDir, { recursive: true });
+      mkdirSync(emptyFallbackDir, { recursive: true });
       mkdirSync(homeDir, { recursive: true });
 
       process.env.IMCODES_HOME = homeDir;
-      // Keep only isolated temp bin + /bin so host tmux never shadows missing binary test.
-      process.env.PATH = `${binDir}:/bin`;
+      // Exclude /bin and /usr/bin: on usrmerge Linux (/bin -> /usr/bin), /bin/tmux exists and
+      // shadows the missing-binary ENOENT case once binDir/tmux unlinks itself; test scripts use
+      // explicit #!/bin/sh and /bin/rm absolute paths so they need nothing from system PATH.
+      process.env.PATH = `${binDir}:${emptyFallbackDir}`;
 
       const sessionName = `deck_real_spawn_${Date.now()}`;
       const shellSession = `deck_real_paste_${Date.now()}`;

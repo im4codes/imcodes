@@ -1595,7 +1595,7 @@ describe('handleWebCommand memory context timeline', () => {
     expect(sendKeysDelayedEnterMock).toHaveBeenCalledWith(
       'deck_process_brain',
       expect.stringContaining('[Related past work]'),
-      undefined,
+      { onBeforeFirstByte: expect.any(Function) },
     );
     expect(emitMock).toHaveBeenCalledWith(
       'deck_process_brain',
@@ -1637,7 +1637,7 @@ describe('handleWebCommand memory context timeline', () => {
       expect(sendKeysDelayedEnterMock).toHaveBeenCalledWith(
         'deck_process_brain',
         'Fix reconnect issues in websocket client',
-        undefined,
+        { onBeforeFirstByte: expect.any(Function) },
       );
       expect(emitMock).not.toHaveBeenCalledWith('deck_process_brain', 'memory.context', expect.anything(), expect.anything());
       expect(recordMemoryHitsMock).not.toHaveBeenCalled();
@@ -1727,7 +1727,7 @@ describe('handleWebCommand memory context timeline', () => {
     expect(sendKeysDelayedEnterMock).toHaveBeenCalledWith(
       'deck_process_brain',
       expect.stringContaining(summary),
-      undefined,
+      { onBeforeFirstByte: expect.any(Function) },
     );
     expect(emitMock).toHaveBeenCalledWith(
       'deck_process_brain',
@@ -1848,7 +1848,7 @@ describe('handleWebCommand memory context timeline', () => {
     expect(sendKeysDelayedEnterMock).toHaveBeenCalledWith(
       'deck_process_brain',
       expect.stringContaining('[Related past work]'),
-      undefined,
+      { onBeforeFirstByte: expect.any(Function) },
     );
     expect(recordMemoryHitsMock).toHaveBeenCalledWith(['mem-threshold']);
   });
@@ -1943,7 +1943,7 @@ describe('handleWebCommand memory context timeline', () => {
     expect(sendKeysDelayedEnterMock).toHaveBeenCalledWith(
       'deck_process_brain',
       'Investigate websocket reconnect behavior',
-      undefined,
+      { onBeforeFirstByte: expect.any(Function) },
     );
     expect(emitMock).toHaveBeenCalledWith(
       'deck_process_brain',
@@ -2002,7 +2002,7 @@ describe('handleWebCommand memory context timeline', () => {
     expect(sendKeysDelayedEnterMock).toHaveBeenCalledWith(
       'deck_process_brain',
       'Investigate websocket reconnect behavior in production owner mode',
-      undefined,
+      { onBeforeFirstByte: expect.any(Function) },
     );
     expect(emitMock).toHaveBeenCalledWith(
       'deck_process_brain',
@@ -2140,7 +2140,11 @@ describe('handleWebCommand memory context timeline', () => {
         commandId: `cmd-shell-verbatim-${agentType}`,
       }, serverLink as any);
       await flushAsync();
-      expect(sendKeysDelayedEnterMock).toHaveBeenCalledWith('deck_process_brain', text, { verbatim: true });
+      expect(sendKeysDelayedEnterMock).toHaveBeenCalledWith(
+        'deck_process_brain',
+        text,
+        { verbatim: true, onBeforeFirstByte: expect.any(Function) },
+      );
       expect(searchLocalMemorySemanticMock).not.toHaveBeenCalled();
       expect(collectRecentSummarySyncCandidatesMock).not.toHaveBeenCalled();
       expect(userMessageEmit(`cmd-shell-verbatim-${agentType}`)?.[2]).toMatchObject({ text });

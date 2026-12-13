@@ -33,9 +33,13 @@ vi.mock('os', () => ({
   homedir: () => '/tmp/home',
 }));
 
-vi.mock('../../src/util/exec-helper.js', () => ({
-  execFileOffMain: execMock,
-}));
+vi.mock('../../src/util/exec-helper.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../src/util/exec-helper.js')>();
+  return {
+    ...actual,
+    execFileOffMain: execMock,
+  };
+});
 
 vi.mock('../../src/daemon/memory-inject.js', () => ({
   readProjectMemory: readProjectMemoryMock,

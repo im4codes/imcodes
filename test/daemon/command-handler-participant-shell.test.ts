@@ -309,7 +309,11 @@ describe('command-handler participant shell/script execution', () => {
     expect(onAborted2).not.toHaveBeenCalled();
     expect(onTyped2).toHaveBeenCalledTimes(1);
     expect(sendKeysDelayedEnterMock).toHaveBeenCalledTimes(1);
-    expect(sendKeysDelayedEnterMock).toHaveBeenCalledWith('deck_qdrain_brain', 'second-succeeds', { verbatim: true });
+    expect(sendKeysDelayedEnterMock).toHaveBeenCalledWith(
+      'deck_qdrain_brain',
+      'second-succeeds',
+      { verbatim: true, onBeforeFirstByte: expect.any(Function) },
+    );
     expect(getProcessAutomationQueueDepth('deck_qdrain_brain')).toBe(0);
   });
 

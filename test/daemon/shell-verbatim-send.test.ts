@@ -8,10 +8,14 @@ const mocks = vi.hoisted(() => ({
   register: vi.fn(),
   buffers: [] as string[],
 }));
-vi.mock('../../src/util/exec-helper.js', () => ({
-  execFileOffMain: mocks.exec,
-  execFileOffMainIdempotent: mocks.exec,
-}));
+vi.mock('../../src/util/exec-helper.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../src/util/exec-helper.js')>();
+  return {
+    ...actual,
+    execFileOffMain: mocks.exec,
+    execFileOffMainIdempotent: mocks.exec,
+  };
+});
 vi.mock('child_process', async (original) => ({
   ...await original<typeof import('child_process')>(),
   spawn: mocks.spawn,
