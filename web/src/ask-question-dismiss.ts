@@ -1,4 +1,5 @@
 import { createContext } from 'preact';
+import { ASK_QUESTION_WAIT_MS } from '@shared/ask-question-timing.js';
 import { safeLocalStorageRemoveItem, safeLocalStorageSetItem } from './local-storage-quota.js';
 
 export const ASK_QUESTION_DISMISS_STORAGE_KEY = 'imcodes_ask_question_closed_v1';
@@ -19,6 +20,8 @@ export interface PendingQuestionDismissRef {
   sessionName: string;
   /** epoch ms when the question card was shown */
   askedAt: number;
+  /** blocking wait duration ms before idle auto-dismiss may retire an unanswered card */
+  waitMs?: number;
 }
 
 export interface LivePendingQuestionLike {
@@ -89,9 +92,13 @@ export function shouldDismissPendingQuestion(
   if (!pending) return false;
   if (event.sessionId !== pending.sessionName) return false;
   // Keep the card up while the model is still working — the user can interrupt
-  // with a different choice. Only dismiss once the turn is genuinely done.
+  // with a different choice. Only dismiss once the turn is genuinely done AND
+  // the question's blocking wait window has elapsed.
   if (!event.sessionIdle) return false;
-  return now - pending.askedAt > graceMs;
+  const effectiveWaitMs = typeof pending.waitMs === 'number' && Number.isFinite(pending.waitMs) && pending.waitMs >= 0
+    ? pending.waitMs
+    : ASK_QUESTION_WAIT_MS;
+  return now - pending.askedAt >= effectiveWaitMs + graceMs;
 }
 
 type PersistedAskEntry = [scope: string, cardKey: string, code: 'd' | 'a'];

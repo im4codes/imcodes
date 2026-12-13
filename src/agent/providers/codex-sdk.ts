@@ -5323,8 +5323,8 @@ export class CodexSdkProvider implements TransportProvider {
     return this.resolvePendingQuestion(sessionName, answer, expectedToolUseId) === 'resolved';
   }
 
-  hasPendingQuestion(sessionId: string): boolean {
-    return this.questions.has(sessionId);
+  hasPendingQuestion(sessionId: string, expectedToolUseId?: string): boolean {
+    return this.questions.has(sessionId, expectedToolUseId);
   }
 
   private handleUserInputRequest(

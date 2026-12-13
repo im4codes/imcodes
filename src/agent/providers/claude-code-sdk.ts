@@ -560,9 +560,9 @@ export class ClaudeCodeSdkProvider implements TransportProvider, InteractiveQues
     return this.resolvePendingQuestion(sessionName, answer, expectedToolUseId) === 'resolved';
   }
 
-  hasPendingQuestion(sessionId: string): boolean {
+  hasPendingQuestion(sessionId: string, expectedToolUseId?: string): boolean {
     const state = this.sessions.get(sessionId);
-    return this.questions.has(state?.sessionName ?? sessionId);
+    return this.questions.has(state?.sessionName ?? sessionId, expectedToolUseId);
   }
 
   async connect(config: ProviderConfig): Promise<void> {

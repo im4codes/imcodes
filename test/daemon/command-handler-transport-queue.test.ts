@@ -9989,4 +9989,75 @@ describe('handleWebCommand transport queue behavior', () => {
     });
   });
 
+  describe('prematurely terminated ask.question promotion to async answerability', () => {
+    const ackCalls = (commandId: string) => serverLink.send.mock.calls
+      .map((call) => call[0] as Record<string, unknown>)
+      .filter((msg) => msg.type === 'command.ack' && msg.commandId === commandId);
+
+    beforeEach(() => {
+      resetAskAnswerLedgerForTests();
+      resetSessionCommandDedupForTests();
+    });
+
+    it('accepts ask.answer cleanly without QUESTION_MISMATCH after a blocking ask.question is promoted to nonBlocking=true', async () => {
+      const send = vi.fn(() => 'sent');
+      getProviderMock.mockReturnValue({ id: 'claude-code-sdk', resolvePendingQuestion: vi.fn(() => false) });
+      getTransportRuntimeMock.mockReturnValue({
+        providerSessionId: 'route-promo',
+        send,
+        cancel: vi.fn(async () => {}),
+        pendingCount: 0,
+        pendingMessages: [],
+        pendingEntries: [],
+        pendingVersion: 1,
+        getStatus: () => 'idle',
+      });
+
+      const toolUseId = 'call_promoted_after_idle';
+      for (const listener of timelineEmitterListeners) {
+        listener({
+          type: 'ask.question',
+          sessionId: 'deck_transport_brain',
+          payload: {
+            toolUseId,
+            waitMs: 120_000,
+            questions: [{ question: 'Promote after idle?', options: [{ label: 'Yes' }] }],
+          },
+        });
+        // Premature idle -> relay promotes same toolUseId to nonBlocking=true
+        listener({
+          type: 'ask.question',
+          sessionId: 'deck_transport_brain',
+          payload: {
+            toolUseId,
+            nonBlocking: true,
+            questions: [{ question: 'Promote after idle?', options: [{ label: 'Yes' }] }],
+          },
+        });
+      }
+
+      handleWebCommand({
+        type: ASK_ANSWER_COMMAND,
+        sessionName: 'deck_transport_brain',
+        toolUseId,
+        commandId: 'cmd-promoted-ans',
+        answer: 'Yes',
+      }, serverLink as any);
+      await flushAsync();
+
+      expect(send).toHaveBeenCalledWith(
+        'Yes',
+        'cmd-promoted-ans',
+        undefined,
+        undefined,
+        expect.objectContaining({
+          deliveryMode: 'append',
+          timelineCommitted: true,
+          providerText: expect.stringContaining('Promote after idle?'),
+        }),
+      );
+      expect(ackCalls('cmd-promoted-ans')).toEqual([expect.objectContaining({ status: 'accepted', delivery: 'sent' })]);
+    });
+  });
+
 });

@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { ASK_QUESTION_WAIT_MS } from '@shared/ask-question-timing.js';
 import {
   ASK_QUESTION_DISMISS_STORAGE_KEY,
   MAX_PERSISTED_ASK_DISMISSALS,
@@ -14,34 +15,40 @@ import {
 } from '../src/ask-question-dismiss.js';
 
 const pending = { sessionName: 'deck_alpha_brain', askedAt: 1_000_000 };
+const zeroWaitPending = { sessionName: 'deck_alpha_brain', askedAt: 1_000_000, waitMs: 0 };
 const at = (ms: number) => pending.askedAt + ms;
 
 describe('shouldDismissPendingQuestion (idle-driven)', () => {
-  it('dismisses when the session goes idle after the grace window', () => {
-    expect(shouldDismissPendingQuestion(pending, { sessionId: 'deck_alpha_brain', sessionIdle: true }, at(5000))).toBe(true);
+  it('does NOT dismiss before waitMs + grace window even when the session goes idle immediately', () => {
+    expect(shouldDismissPendingQuestion(pending, { sessionId: 'deck_alpha_brain', sessionIdle: true }, at(5_000))).toBe(false);
+    expect(shouldDismissPendingQuestion(pending, { sessionId: 'deck_alpha_brain', sessionIdle: true }, at(ASK_QUESTION_WAIT_MS + ASK_QUESTION_STALE_GRACE_MS - 1))).toBe(false);
+    expect(shouldDismissPendingQuestion(pending, { sessionId: 'deck_alpha_brain', sessionIdle: true }, at(ASK_QUESTION_WAIT_MS + ASK_QUESTION_STALE_GRACE_MS))).toBe(true);
   });
 
   it('does NOT dismiss while the model is still working (not idle)', () => {
-    expect(shouldDismissPendingQuestion(pending, { sessionId: 'deck_alpha_brain', sessionIdle: false }, at(60_000))).toBe(false);
+    expect(shouldDismissPendingQuestion(pending, { sessionId: 'deck_alpha_brain', sessionIdle: false }, at(ASK_QUESTION_WAIT_MS + 60_000))).toBe(false);
   });
 
-  it('does NOT dismiss on an idle "blip" inside the grace window', () => {
-    expect(shouldDismissPendingQuestion(pending, { sessionId: 'deck_alpha_brain', sessionIdle: true }, at(0))).toBe(false);
-    expect(shouldDismissPendingQuestion(pending, { sessionId: 'deck_alpha_brain', sessionIdle: true }, at(ASK_QUESTION_STALE_GRACE_MS))).toBe(false);
-    expect(shouldDismissPendingQuestion(pending, { sessionId: 'deck_alpha_brain', sessionIdle: true }, at(ASK_QUESTION_STALE_GRACE_MS + 1))).toBe(true);
+  it('does NOT dismiss on an idle "blip" inside the grace window when waitMs=0', () => {
+    expect(shouldDismissPendingQuestion(zeroWaitPending, { sessionId: 'deck_alpha_brain', sessionIdle: true }, at(0))).toBe(false);
+    expect(shouldDismissPendingQuestion(zeroWaitPending, { sessionId: 'deck_alpha_brain', sessionIdle: true }, at(ASK_QUESTION_STALE_GRACE_MS - 1))).toBe(false);
+    expect(shouldDismissPendingQuestion(zeroWaitPending, { sessionId: 'deck_alpha_brain', sessionIdle: true }, at(ASK_QUESTION_STALE_GRACE_MS))).toBe(true);
   });
 
   it('does NOT dismiss for a different session going idle', () => {
-    expect(shouldDismissPendingQuestion(pending, { sessionId: 'deck_other_brain', sessionIdle: true }, at(60_000))).toBe(false);
+    expect(shouldDismissPendingQuestion(pending, { sessionId: 'deck_other_brain', sessionIdle: true }, at(ASK_QUESTION_WAIT_MS + 60_000))).toBe(false);
   });
 
   it('is a no-op when there is no pending question', () => {
-    expect(shouldDismissPendingQuestion(null, { sessionId: 'deck_alpha_brain', sessionIdle: true }, at(60_000))).toBe(false);
+    expect(shouldDismissPendingQuestion(null, { sessionId: 'deck_alpha_brain', sessionIdle: true }, at(ASK_QUESTION_WAIT_MS + 60_000))).toBe(false);
   });
 
-  it('honors a custom grace window', () => {
-    expect(shouldDismissPendingQuestion(pending, { sessionId: 'deck_alpha_brain', sessionIdle: true }, at(400), 300)).toBe(true);
-    expect(shouldDismissPendingQuestion(pending, { sessionId: 'deck_alpha_brain', sessionIdle: true }, at(200), 300)).toBe(false);
+  it('honors explicit waitMs and custom grace window', () => {
+    const shortWaitPending = { sessionName: 'deck_alpha_brain', askedAt: 1_000_000, waitMs: 5_000 };
+    expect(shouldDismissPendingQuestion(shortWaitPending, { sessionId: 'deck_alpha_brain', sessionIdle: true }, at(5_200), 300)).toBe(false);
+    expect(shouldDismissPendingQuestion(shortWaitPending, { sessionId: 'deck_alpha_brain', sessionIdle: true }, at(5_300), 300)).toBe(true);
+    expect(shouldDismissPendingQuestion(zeroWaitPending, { sessionId: 'deck_alpha_brain', sessionIdle: true }, at(400), 300)).toBe(true);
+    expect(shouldDismissPendingQuestion(zeroWaitPending, { sessionId: 'deck_alpha_brain', sessionIdle: true }, at(200), 300)).toBe(false);
   });
 });
 

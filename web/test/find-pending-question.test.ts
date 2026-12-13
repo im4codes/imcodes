@@ -358,15 +358,15 @@ describe('resolveAskQuestionAnswerMap', () => {
         payload: { toolUseId: 'tu-stop', questions: [{ question: 'Assistant next?', options: [{ label: 'A' }] }] },
       },
       {
-        eventId: 'a-100ms',
+        eventId: 'a-2001ms',
         type: 'assistant.text',
-        ts: 1_700_000_010_100,
+        ts: 1_700_000_012_001,
         payload: { text: 'Continuing automatically', streaming: false },
       },
       {
         eventId: 'u-later-cmd',
         type: 'user.message',
-        ts: 1_700_000_010_500,
+        ts: 1_700_000_012_500,
         payload: { text: 'Restart worker' },
       },
       {
@@ -995,5 +995,68 @@ describe('resolveAskQuestionAnswerMap', () => {
     ]);
     expect(resolveAskQuestionAnswerMap(afterAnswer).get('evt-fallback-direct')).toBe('Yes');
     expect(resolveAskQuestionAnswerMap(afterAnswer).has('evt-fallback-wrap')).toBe(false);
+  });
+
+  it('ignores 4ms pre-ask assistant.text flush after blocking or nonBlocking ask.question when resolving pending and answers', () => {
+    const t0 = 1_797_196_246_030;
+    const blockingEvents = [
+      {
+        eventId: 'ask-block-flush',
+        type: 'ask.question',
+        ts: t0,
+        payload: {
+          toolUseId: 'call_block_flush',
+          questions: [{ question: 'Pick environment?', options: [{ label: 'Test' }, { label: 'Prod' }] }],
+        },
+      },
+      {
+        eventId: 'flush-4ms',
+        type: 'assistant.text',
+        ts: t0 + 4,
+        payload: { text: 'Pre-ask text flushed right after tool emit', streaming: false },
+      },
+      {
+        eventId: 'u-reply',
+        type: 'user.message',
+        ts: t0 + 5_000,
+        payload: { text: 'Test' },
+      },
+    ];
+    expect(resolveAskQuestionAnswerMap(blockingEvents).get('ask-block-flush')).toBe('Test');
+
+    const asyncEvents = [
+      {
+        eventId: 'ask-async-051046',
+        type: 'ask.question',
+        ts: t0,
+        payload: {
+          toolUseId: 'call_14990409351015248358',
+          nonBlocking: true,
+          questions: [{ question: 'Confirm pricing formula?', options: [{ label: 'Plan A' }, { label: 'Plan B' }] }],
+        },
+      },
+      {
+        eventId: 'flush-4ms',
+        type: 'assistant.text',
+        ts: t0 + 4,
+        payload: { text: 'Trailing turn flush', streaming: false },
+      },
+      {
+        eventId: 'idle-8ms',
+        type: 'session.state',
+        ts: t0 + 8,
+        payload: { state: 'idle' },
+      },
+      {
+        eventId: 'u-unrelated-31s',
+        type: 'user.message',
+        ts: t0 + 31_000,
+        payload: { text: 'Continue other work' },
+      },
+    ];
+    expect(findPendingAsyncQuestions(asyncEvents, { nowMs: t0 + 32_000 }).map((q) => q.toolUseId)).toEqual([
+      'call_14990409351015248358',
+    ]);
+    expect(resolveAskQuestionAnswerMap(asyncEvents).has('ask-async-051046')).toBe(false);
   });
 });

@@ -1717,4 +1717,39 @@ describe('AgySdkProvider (fake agy process)', () => {
       }
     }
   });
+
+  it('sets nonBlocking=true on ask_question, Run ask_question, and call_mcp_tool(ask_user) tool calls while leaving read_file unset', async () => {
+    const sid = await provider.createSession({ sessionKey: 'agy-ask-nonblocking', cwd: dir });
+    const toolEvents: ToolCallEvent[] = [];
+    provider.onToolCall((_s, tool) => toolEvents.push(tool));
+    const state = (provider as any).sessions.get(sid);
+    state.conversationId = 'conv-agy-ask-nonblocking';
+
+    const emitTool = (stepIndex: number, toolName: string, parameters: Record<string, unknown>) => {
+      (provider as any).handleLine(sid, state, JSON.stringify({
+        event: 'step_update',
+        step_update: {
+          conversation_id: 'conv-agy-ask-nonblocking',
+          step_index: stepIndex,
+          state: 'DONE',
+          step_type: 'tool',
+          tool_name: toolName,
+          tool_call_id: `call-${stepIndex}`,
+          tool_info: { name: toolName, parameters },
+        },
+      }));
+    };
+
+    emitTool(1, 'ask_question', { question: 'Pick?', options: ['A', 'B'] });
+    emitTool(2, 'Run ask_question', { question: 'Approve?', options: ['Yes', 'No'] });
+    emitTool(3, 'call_mcp_tool', { ServerName: 'imcodes-memory', ToolName: 'ask_user', Arguments: { questions: [{ question: 'Go?', options: ['Y'] }] } });
+    emitTool(4, 'read_file', { Path: '/tmp/foo' });
+
+    expect(toolEvents).toHaveLength(4);
+    const byId = new Map(toolEvents.map((t) => [t.id, t]));
+    expect(byId.get('conv-agy-ask-nonblocking:1')?.nonBlocking).toBe(true);
+    expect(byId.get('conv-agy-ask-nonblocking:2')?.nonBlocking).toBe(true);
+    expect(byId.get('conv-agy-ask-nonblocking:3')?.nonBlocking).toBe(true);
+    expect(byId.get('conv-agy-ask-nonblocking:4')?.nonBlocking).toBeUndefined();
+  });
 });

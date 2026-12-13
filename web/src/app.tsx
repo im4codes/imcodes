@@ -11298,7 +11298,11 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
             const next = prev.filter((pq) => {
               const cardKey = getPendingQuestionKey(pq.sessionName, pq.toolUseId, pq.eventId);
               const dismiss = !pq.nonBlocking && shouldDismissPendingQuestion(
-                { sessionName: pq.sessionName, askedAt: pendingQuestionAtMapRef.current.get(cardKey) ?? 0 },
+                {
+                  sessionName: pq.sessionName,
+                  askedAt: pendingQuestionAtMapRef.current.get(cardKey) ?? now,
+                  waitMs: pq.waitMs,
+                },
                 { sessionId: event.sessionId, sessionIdle: true },
                 now,
               );

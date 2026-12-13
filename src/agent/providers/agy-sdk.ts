@@ -29,6 +29,7 @@ import type { ProviderContextPayload } from '../../../shared/context-types.js';
 import type { TransportAttachment } from '../../../shared/transport-attachments.js';
 import { NATIVE_AGENT_ADMISSION_MODES } from '../../../shared/native-collaboration-policy.js';
 import { isSlashControlCommandText } from '../../../shared/session-control-commands.js';
+import { isAskQuestionToolName, resolveAskQuestionToolCall } from '../../../shared/ask-question-normalize.js';
 import {
   AGY_CLI_BINARY,
   AGY_CLI_FLAG,
@@ -988,11 +989,13 @@ export class AgySdkProvider implements TransportProvider {
       const id = existingStep.id;
       state.sawToolCall = true;
       const output = typeof info.output === 'string' ? info.output : info.output !== undefined ? JSON.stringify(info.output) : undefined;
+      const isAskTool = isAskQuestionToolName(name) || resolveAskQuestionToolCall(name, info.parameters) !== null;
       const tool: ToolCallEvent = {
         id,
         name,
         status: failed ? 'error' : done ? 'complete' : 'running',
         input: info.parameters,
+        ...(isAskTool ? { nonBlocking: true } : {}),
         ...(done && output !== undefined ? { output } : {}),
       };
 

@@ -13,10 +13,18 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 
 const getSessionMock = vi.hoisted(() => vi.fn());
 const getCachedPresetContextWindowMock = vi.hoisted(() => vi.fn());
+const timelineListeners = vi.hoisted(() => [] as Array<(event: any) => void>);
 
 vi.mock('../../src/daemon/timeline-emitter.js', () => ({
   timelineEmitter: {
     emit: vi.fn(),
+    on: vi.fn((cb: (event: any) => void) => {
+      timelineListeners.push(cb);
+      return () => {
+        const idx = timelineListeners.indexOf(cb);
+        if (idx >= 0) timelineListeners.splice(idx, 1);
+      };
+    }),
   },
 }));
 
@@ -92,7 +100,10 @@ type StatusCb = (sessionId: string, status: { status: string | null; label?: str
 type UsageCb = (sessionId: string, update: { messageId?: string; finalized?: boolean; usage?: Record<string, unknown>; model?: string }) => void;
 type ApprovalCb = (sessionId: string, request: { id: string; description: string; tool?: string }) => void;
 
-function makeMockProvider() {
+function makeMockProvider(opts?: {
+  blockingQuestions?: boolean;
+  hasPendingQuestion?: (sid: string, expectedToolUseId?: string) => boolean;
+}) {
   let deltaCb: DeltaCb | undefined;
   let completeCb: CompleteCb | undefined;
   let errorCb: ErrorCb | undefined;
@@ -110,6 +121,8 @@ function makeMockProvider() {
       onStatus: (cb: StatusCb) => { statusCb = cb; return () => { statusCb = undefined; }; },
       onUsage: (cb: UsageCb) => { usageCb = cb; return () => { usageCb = undefined; }; },
       onApprovalRequest: (cb: ApprovalCb) => { approvalCb = cb; },
+      ...(opts?.blockingQuestions ? { resolvePendingQuestion: vi.fn(() => true) } : {}),
+      ...(opts?.hasPendingQuestion ? { hasPendingQuestion: opts.hasPendingQuestion } : {}),
     } as unknown as TransportProvider,
     fireDelta: (sid: string, delta: MessageDelta) => deltaCb?.(sid, delta),
     fireComplete: (sid: string, msg: AgentMessage) => completeCb?.(sid, msg),
@@ -2565,7 +2578,7 @@ describe('transport-relay (timeline-emitter based)', () => {
     };
 
     it('emits ask.question (not a raw tool.call) once the call completes with its input', () => {
-      const { provider, fireTool } = makeMockProvider();
+      const { provider, fireTool } = makeMockProvider({ blockingQuestions: true });
       wireProviderToRelay(provider);
 
       // Input streams in incrementally — the completed call carries the questions.
@@ -2681,7 +2694,7 @@ describe('transport-relay (timeline-emitter based)', () => {
           multiSelect: true,
           options: [{ label: 'Web' }, { label: 'Daemon' }],
         }],
-        waitMs: 120_000,
+        nonBlocking: true,
       });
 
       // Follow-up generic tool result is suppressed once surfaced
@@ -2748,7 +2761,7 @@ describe('transport-relay (timeline-emitter based)', () => {
           multiSelect: false,
           options: [{ label: 'Yes' }, { label: 'No' }],
         }],
-        waitMs: 120_000,
+        nonBlocking: true,
       });
       expect(toolCalls).toHaveLength(0);
       expect(toolResults).toHaveLength(0);
@@ -2771,13 +2784,123 @@ describe('transport-relay (timeline-emitter based)', () => {
 
       const askCalls = emitMock.mock.calls.filter((c) => c[1] === 'ask.question');
       expect(askCalls).toHaveLength(1);
-      expect(askCalls[0][2].waitMs).toBe(120_000);
-      expect(askCalls[0][2].nonBlocking).toBeUndefined();
+      expect(askCalls[0][2].nonBlocking).toBe(true);
+      expect(askCalls[0][2].waitMs).toBeUndefined();
       expect(askCalls[0][2].questions).toEqual([{
         question: 'Which region?',
         options: [{ label: 'US' }, { label: 'EU' }],
       }]);
       expect(emitMock.mock.calls.filter((c) => c[1] === 'tool.call')).toHaveLength(0);
+    });
+
+    it('forces nonBlocking=true for AskUserQuestion when provider lacks resolvePendingQuestion/resolvePendingQuestionAsync', () => {
+      const { provider, fireTool } = makeMockProvider();
+      wireProviderToRelay(provider);
+
+      fireTool('sess-no-blocking', { id: 'tu-nb', name: 'AskUserQuestion', status: 'complete', input: askInput });
+
+      const askCalls = emitMock.mock.calls.filter((c) => c[1] === 'ask.question');
+      expect(askCalls).toHaveLength(1);
+      expect(askCalls[0][2]).toMatchObject({
+        toolUseId: 'tu-nb',
+        questions: askInput.questions,
+        nonBlocking: true,
+      });
+      expect(askCalls[0][2]).not.toHaveProperty('waitMs');
+    });
+
+    it('promotes unanswered blocking ask.question to nonBlocking=true on premature onComplete and deduplicates repeat complete', () => {
+      const { provider, fireTool, fireComplete } = makeMockProvider({
+        blockingQuestions: true,
+        hasPendingQuestion: () => false,
+      });
+      wireProviderToRelay(provider);
+
+      fireTool('sess-premature', { id: 'tu-prem', name: 'AskUserQuestion', status: 'complete', input: askInput });
+      expect(emitMock.mock.calls.filter((c) => c[1] === 'ask.question')).toHaveLength(1);
+      expect(emitMock.mock.calls.filter((c) => c[1] === 'ask.question')[0][2].waitMs).toBe(120_000);
+
+      fireComplete('sess-premature', makeMessage({ sessionId: 'sess-premature', content: '' }));
+      fireComplete('sess-premature', makeMessage({ sessionId: 'sess-premature', content: '' }));
+
+      const askCalls = emitMock.mock.calls.filter((c) => c[1] === 'ask.question');
+      expect(askCalls).toHaveLength(2);
+      expect(askCalls[1][2]).toMatchObject({
+        toolUseId: 'tu-prem',
+        questions: askInput.questions,
+        nonBlocking: true,
+      });
+      expect(askCalls[1][2]).not.toHaveProperty('waitMs');
+      expect(askCalls[1][3]?.eventId).toBe(askCalls[0][3]?.eventId);
+    });
+
+    it('promotes blocking ask.question on CANCELLED or non-retryable error, skips retryable error and post-waitMs expiry', () => {
+      vi.useFakeTimers();
+      try {
+        const { provider, fireTool, fireError } = makeMockProvider({
+          blockingQuestions: true,
+          hasPendingQuestion: () => false,
+        });
+        wireProviderToRelay(provider);
+
+        // Retryable error must NOT promote prematurely
+        fireTool('sess-err-retry', { id: 'tu-retry', name: 'AskUserQuestion', status: 'complete', input: askInput });
+        fireError('sess-err-retry', {
+          code: PROVIDER_ERROR_CODES.PROVIDER_ERROR,
+          message: 'API Error: 529 overloaded_error',
+          recoverable: true,
+          details: { status: 529 },
+        });
+        expect(emitMock.mock.calls.filter((c) => c[1] === 'ask.question')).toHaveLength(1);
+
+        // CANCELLED promotes immediately
+        fireError('sess-err-retry', { code: 'CANCELLED', message: 'cancelled', recoverable: true });
+        let askCalls = emitMock.mock.calls.filter((c) => c[1] === 'ask.question');
+        expect(askCalls).toHaveLength(2);
+        expect(askCalls[1][2].nonBlocking).toBe(true);
+
+        // Post-waitMs completion does NOT promote
+        emitMock.mockClear();
+        fireTool('sess-expired', { id: 'tu-exp', name: 'AskUserQuestion', status: 'complete', input: askInput });
+        vi.advanceTimersByTime(120_001);
+        fireError('sess-expired', { code: PROVIDER_ERROR_CODES.PROVIDER_ERROR, message: 'fatal', recoverable: false });
+        askCalls = emitMock.mock.calls.filter((c) => c[1] === 'ask.question');
+        expect(askCalls).toHaveLength(1);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('promotes on session.state=idle when hasPendingQuestion=false, and skips when resolved or still live in provider', () => {
+      let stillLive = true;
+      const { provider, fireTool, fireComplete } = makeMockProvider({
+        blockingQuestions: true,
+        hasPendingQuestion: () => stillLive,
+      });
+      wireProviderToRelay(provider);
+
+      // Still pending in provider -> idle must NOT promote
+      fireTool('sess-live', { id: 'tu-live', name: 'AskUserQuestion', status: 'complete', input: askInput });
+      for (const listener of timelineListeners) {
+        listener({ type: 'session.state', sessionId: 'sess-live', payload: { state: 'idle' } });
+      }
+      expect(emitMock.mock.calls.filter((c) => c[1] === 'ask.question')).toHaveLength(1);
+
+      // User message marks resolved -> later complete does NOT promote even when hasPendingQuestion=false
+      stillLive = false;
+      emitTransportUserMessage('sess-live', 'Option A');
+      fireComplete('sess-live', makeMessage({ sessionId: 'sess-live', content: '' }));
+      expect(emitMock.mock.calls.filter((c) => c[1] === 'ask.question')).toHaveLength(1);
+
+      // Unanswered + hasPendingQuestion=false -> session.state=idle promotes to nonBlocking
+      emitMock.mockClear();
+      fireTool('sess-idle-promo', { id: 'tu-idle', name: 'AskUserQuestion', status: 'complete', input: askInput });
+      for (const listener of timelineListeners) {
+        listener({ type: 'session.state', sessionId: 'sess-idle-promo', payload: { state: 'idle' } });
+      }
+      const askCalls = emitMock.mock.calls.filter((c) => c[1] === 'ask.question');
+      expect(askCalls).toHaveLength(2);
+      expect(askCalls[1][2]).toMatchObject({ toolUseId: 'tu-idle', nonBlocking: true });
     });
 
     it('keeps running empty "Run ask_question" silent and falls back to generic tool.call on completed empty input', () => {

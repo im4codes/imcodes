@@ -182,6 +182,8 @@ export interface InteractiveQuestionAnswerer {
     expectedToolUseId?: string,
     options?: ResolvePendingQuestionOptions,
   ): Promise<ResolvedQuestionAsyncStatus>;
+  /** True when the session currently holds an active paused question (optionally matching `expectedToolUseId`). */
+  hasPendingQuestion?(sessionId: string, expectedToolUseId?: string): boolean;
 }
 
 interface Entry<R> {
@@ -232,9 +234,15 @@ export class PendingQuestionRegistry<R> {
     });
   }
 
-  /** True if the session currently has a paused question. */
-  has(sessionId: string): boolean {
-    return this.pending.has(sessionId);
+  /** True if the session currently has a paused question (optionally matching `expectedToolUseId`). */
+  has(sessionId: string, expectedToolUseId?: string): boolean {
+    const entry = this.pending.get(sessionId);
+    if (!entry) return false;
+    const trimmedExpected = typeof expectedToolUseId === 'string' && expectedToolUseId.trim()
+      ? expectedToolUseId.trim()
+      : undefined;
+    if (!trimmedExpected || !entry.toolUseId) return true;
+    return entry.toolUseId === trimmedExpected;
   }
 
   /** ToolUseId associated with the active pending question, if any. */

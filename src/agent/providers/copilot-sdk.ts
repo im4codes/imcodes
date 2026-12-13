@@ -417,8 +417,8 @@ export class CopilotSdkProvider implements TransportProvider, InteractiveQuestio
     return this.resolvePendingQuestion(sessionName, answer, expectedToolUseId) === 'resolved';
   }
 
-  hasPendingQuestion(sessionId: string): boolean {
-    return this.questions.has(sessionId);
+  hasPendingQuestion(sessionId: string, expectedToolUseId?: string): boolean {
+    return this.questions.has(sessionId, expectedToolUseId);
   }
 
   async connect(config: ProviderConfig): Promise<void> {

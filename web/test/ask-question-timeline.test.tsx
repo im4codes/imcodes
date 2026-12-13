@@ -229,15 +229,15 @@ describe('ask.question timeline card in ChatView', () => {
     expect(card?.querySelector('button.ask-btn-submit')).toBeNull();
   });
 
-  it('uses Question asked badge when an ask card has no attributed answer after a 100ms assistant continuation + unrelated user message', () => {
+  it('uses Question asked badge when an ask card has no attributed answer after a 2001ms assistant continuation + unrelated user message', () => {
     const events = [
-      makeAskEvent('ask-100ms', [{ header: 'Check', question: 'Confirm rollout?', options: [{ label: 'Yes' }] }], 'tu-100ms', 1_700_000_000_000),
-      makeTextEvent('a-100ms', 'assistant.text', 'Proceeding without answer.', false, 1_700_000_000_100),
-      makeTextEvent('u-unrelated', 'user.message', 'Restart worker', false, 1_700_000_000_500),
+      makeAskEvent('ask-2001ms', [{ header: 'Check', question: 'Confirm rollout?', options: [{ label: 'Yes' }] }], 'tu-2001ms', 1_700_000_000_000),
+      makeTextEvent('a-2001ms', 'assistant.text', 'Proceeding without answer.', false, 1_700_000_002_001),
+      makeTextEvent('u-unrelated', 'user.message', 'Restart worker', false, 1_700_000_002_500),
     ];
 
     const { container } = render(<ChatView events={events} loading={false} />);
-    const card = container.querySelector('[data-event-id="ask-100ms"].ask-question-timeline-card');
+    const card = container.querySelector('[data-event-id="ask-2001ms"].ask-question-timeline-card');
     expect(card).not.toBeNull();
     expect(card?.classList.contains('ask-question-timeline-card-compact')).toBe(true);
     expect(card?.getAttribute('data-ask-state')).toBe('answered');
@@ -2105,5 +2105,43 @@ describe('ask.question timeline card option clickability & indicators', () => {
     const failedCard = container.querySelector('[data-event-id="tc-nonadj-fail"]');
     expect(failedCard?.getAttribute('data-ask-state')).not.toBe('pending');
     expect(failedCard?.querySelector('button.ask-btn-submit')).toBeNull();
+  });
+
+  it('keeps nonBlocking ask.question interactive and answerable across 4ms assistant flush, idle, and unrelated user messages', () => {
+    const t0 = 1_797_196_246_030;
+    const events: TimelineEvent[] = [
+      {
+        eventId: 'ask-051046',
+        type: 'ask.question',
+        ts: t0,
+        seq: 1,
+        epoch: 1,
+        sessionId: 'deck_cd_brain',
+        payload: {
+          toolUseId: 'call_14990409351015248358',
+          nonBlocking: true,
+          questions: [
+            {
+              header: 'Formula',
+              question: 'Confirm pricing formula?',
+              options: [{ label: 'Plan A (Recommended)' }, { label: 'Plan B' }],
+            },
+          ],
+        },
+      },
+      makeTextEvent('a-flush-4ms', 'assistant.text', 'Turn ending notice', false, t0 + 4),
+      makeTextEvent('u-unrelated-31s', 'user.message', 'Check status', false, t0 + 31_000),
+    ];
+
+    const onAskAnswer = vi.fn(() => true);
+    const { container } = render(
+      <ChatView events={events} loading={false} onAskAnswer={onAskAnswer} />,
+    );
+    const card = container.querySelector('[data-event-id="ask-051046"].ask-question-timeline-card');
+    expect(card).not.toBeNull();
+    expect(card?.getAttribute('data-ask-state')).toBe('pending');
+    expect(card?.textContent).not.toContain('Question asked');
+    expect(card?.querySelectorAll('input[type="radio"]').length).toBe(2);
+    expect(card?.querySelector('button.ask-btn-submit')).not.toBeNull();
   });
 });

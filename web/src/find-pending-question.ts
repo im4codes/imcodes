@@ -500,6 +500,14 @@ export function resolveAskQuestionAnswerMap(
         break;
       }
       if (next.type === 'assistant.text' && isUserVisible(next)) {
+        if (
+          typeof event.ts === 'number' && Number.isFinite(event.ts)
+          && typeof next.ts === 'number' && Number.isFinite(next.ts)
+          && next.ts >= event.ts
+          && next.ts - event.ts <= PRE_ASK_FLUSH_REORDER_WINDOW_MS
+        ) {
+          continue;
+        }
         break;
       }
     }

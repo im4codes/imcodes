@@ -55,7 +55,9 @@ import { TIMELINE_EVENT_FILE_CHANGE } from '../../shared/file-change.js';
 import { ASK_QUESTION_WAIT_MS } from '../../shared/ask-question-timing.js';
 import {
   resolveAskQuestionToolCall,
+  type AskQuestionItem,
 } from '../../shared/ask-question-normalize.js';
+import type { InteractiveQuestionAnswerer } from '../agent/pending-question-registry.js';
 import { normalizeCodexSdkFileChange, normalizeQwenFileChange } from './file-change-normalizer.js';
 import { SESSION_CONTROL_METADATA_COMMAND_FIELD } from '../../shared/session-control-commands.js';
 import {
@@ -186,6 +188,66 @@ const CHECKLIST_TOOL_NAMES = new Set([
 const askQuestionToolIds = new Set<string>();
 const fallbackAskToolCallIds = new Set<string>();
 const MAX_TRACKED_FILE_TOOLS = 512;
+
+interface PendingBlockingAskEntry {
+  toolUseId: string;
+  eventId: string;
+  questions: AskQuestionItem[];
+  askedAt: number;
+  waitMs: number;
+  providerSid: string;
+  provider: TransportProvider;
+}
+
+const pendingBlockingAsks = new Map<string, PendingBlockingAskEntry>();
+
+export function markBlockingAskQuestionResolved(sessionName: string, toolUseId?: string): void {
+  const existing = pendingBlockingAsks.get(sessionName);
+  if (!existing) return;
+  if (toolUseId && existing.toolUseId !== toolUseId) return;
+  pendingBlockingAsks.delete(sessionName);
+}
+
+/**
+ * Promote an unanswered blocking `ask.question` to `nonBlocking: true` if the
+ * turn ended (`onComplete` / non-retryable `onError` / `session.state: idle`)
+ * before `waitMs` elapsed and the provider is no longer paused on it.
+ */
+export function promotePrematureBlockingAskQuestion(sessionName: string, nowMs: number = Date.now()): boolean {
+  const entry = pendingBlockingAsks.get(sessionName);
+  if (!entry) return false;
+  if (nowMs - entry.askedAt >= entry.waitMs) {
+    pendingBlockingAsks.delete(sessionName);
+    return false;
+  }
+  const answerer = entry.provider as Partial<InteractiveQuestionAnswerer>;
+  if (answerer.hasPendingQuestion?.(entry.providerSid, entry.toolUseId) === true) {
+    return false;
+  }
+  pendingBlockingAsks.delete(sessionName);
+  timelineEmitter.emit(sessionName, 'ask.question', {
+    toolUseId: entry.toolUseId,
+    questions: entry.questions,
+    nonBlocking: true,
+  }, {
+    source: 'daemon',
+    confidence: 'high',
+    eventId: entry.eventId,
+  });
+  return true;
+}
+
+if (typeof (timelineEmitter as { on?: (cb: (e: { sessionId?: string; type?: string; hidden?: boolean; payload?: Record<string, unknown> }) => void) => unknown }).on === 'function') {
+  timelineEmitter.on((event) => {
+    if (typeof event.sessionId !== 'string' || typeof event.type !== 'string' || event.hidden === true) return;
+    if (event.type === 'user.message') {
+      const askToolUseId = typeof event.payload?.askToolUseId === 'string' ? event.payload.askToolUseId : undefined;
+      markBlockingAskQuestionResolved(event.sessionId, askToolUseId);
+    } else if (event.type === 'session.state' && event.payload?.state === 'idle') {
+      promotePrematureBlockingAskQuestion(event.sessionId);
+    }
+  });
+}
 
 function rememberBoundedSetId(set: Set<string>, key: string): void {
   if (set.size >= MAX_TRACKED_FILE_TOOLS) {
@@ -427,6 +489,7 @@ export function forgetTransportRelaySession(sessionName: string): void {
   }
   clearTurnFinalizationState(sessionName);
   clearPendingStatusUpdate(sessionName);
+  pendingBlockingAsks.delete(sessionName);
   const prefix = `${sessionName}:`;
   for (const key of pendingFileLikeTools.keys()) {
     if (key.startsWith(prefix)) pendingFileLikeTools.delete(key);
@@ -790,6 +853,7 @@ export function wireProviderToRelay(provider: TransportProvider): void {
       && !delegationClaim,
     );
     clearTurnFinalizationState(sessionName);
+    promotePrematureBlockingAskQuestion(sessionName);
     if (!alreadyFinalizedSameMessage && !emptyAfterMidTurnFinal) {
       timelineEmitter.emit(sessionName, 'assistant.text', {
         text: finalText,
@@ -931,6 +995,7 @@ export function wireProviderToRelay(provider: TransportProvider): void {
           memoryExcluded: true,
         });
       }
+      promotePrematureBlockingAskQuestion(sessionName);
       return;
     }
 
@@ -990,6 +1055,7 @@ export function wireProviderToRelay(provider: TransportProvider): void {
       error: error.message,
       code: error.code,
     });
+    promotePrematureBlockingAskQuestion(sessionName);
     });
   });
 
@@ -1029,7 +1095,24 @@ export function wireProviderToRelay(provider: TransportProvider): void {
         flushPreAskInFlightMessage(sessionName);
         turnSurfacedAskQuestions.add(sessionName);
         rememberBoundedSetId(askQuestionToolIds, askResultKey);
-        const isNonBlockingAsk = tool.nonBlocking === true || resolvedAsk.isMcpAskUser === true;
+        const answerer = provider as Partial<InteractiveQuestionAnswerer>;
+        const supportsBlockingQuestion = typeof answerer.resolvePendingQuestion === 'function'
+          || typeof answerer.resolvePendingQuestionAsync === 'function';
+        const isNonBlockingAsk = tool.nonBlocking === true
+          || resolvedAsk.isMcpAskUser === true
+          || !supportsBlockingQuestion;
+        const eventId = `transport-ask:${sessionName}:${tool.id}`;
+        if (!isNonBlockingAsk) {
+          pendingBlockingAsks.set(sessionName, {
+            toolUseId: tool.id,
+            eventId,
+            questions,
+            askedAt: Date.now(),
+            waitMs: ASK_QUESTION_WAIT_MS,
+            providerSid,
+            provider,
+          });
+        }
         timelineEmitter.emit(sessionName, 'ask.question', {
           toolUseId: tool.id,
           questions,
@@ -1037,7 +1120,7 @@ export function wireProviderToRelay(provider: TransportProvider): void {
         }, {
           source: 'daemon',
           confidence: 'high',
-          eventId: `transport-ask:${sessionName}:${tool.id}`,
+          eventId,
         });
         return;
       }
@@ -1380,6 +1463,7 @@ export function emitTransportUserMessage(
   runWithRelaySessionPrivacy(sessionId, () => {
     preAskFinalizedTexts.delete(sessionId);
     turnSurfacedAskQuestions.delete(sessionId);
+    markBlockingAskQuestionResolved(sessionId, typeof extra.askToolUseId === 'string' ? extra.askToolUseId : undefined);
     const payload = { text, allowDuplicate: true, ...extra };
     const emitted = timelineEmitter.emit(
       sessionId,
@@ -1469,6 +1553,7 @@ export const __testing__ = {
     pendingFileLikeTools.clear();
     completedFileLikeTools.clear();
     askQuestionToolIds.clear();
+    pendingBlockingAsks.clear();
     emittedSdkTurnLostRecoveryPhases.clear();
   },
 };

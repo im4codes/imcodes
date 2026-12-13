@@ -95,6 +95,7 @@ import {
   emitTransportUserMessage as emitTransportUserMessageEvent,
   persistTransportUserMessage,
 } from './transport-relay.js';
+import * as transportRelay from './transport-relay.js';
 import { TimelinePreferredReadError, timelineStore } from './timeline-store.js';
 import { hasAssistantFileReadGrant } from './session-file-read-grants.js';
 import {
@@ -10618,6 +10619,7 @@ async function deliverAskAnswer(
     }
 
     if (answeredInPlace) {
+      transportRelay.markBlockingAskQuestionResolved?.(sessionName, toolUseId);
       bindingRef.current?.commit();
       if (!bindingRef.current && !recordedViaFallback && runtime && typeof runtime.recordInPlaceAnswerOrigin === 'function' && originEntry) {
         runtime.recordInPlaceAnswerOrigin(originEntry);
@@ -10652,9 +10654,11 @@ async function deliverAskAnswer(
         ...(commandId ? { askAnswerCommandId: commandId } : {}),
       });
       if (result === 'sent') {
+        transportRelay.markBlockingAskQuestionResolved?.(sessionName, toolUseId);
         emitTransportUserMessageEvent(sessionName, answer, echoExtra);
         return ASK_ANSWER_DELIVERY.SENT;
       }
+      transportRelay.markBlockingAskQuestionResolved?.(sessionName, toolUseId);
       // DEADLOCK BREAK. `queuePlacement: 'front'` only wins against other
       // QUEUED messages — it still waits for the active turn to settle. But
       // the active turn is usually the very turn that is paused ON this
