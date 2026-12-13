@@ -123,10 +123,11 @@ impl AttachmentEntry {
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct UploadOwner {
     uid: libc::uid_t,
     gid: libc::gid_t,
+    supplementary_gids: Vec<libc::gid_t>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -151,17 +152,14 @@ fn resolve_effective_upload_root_unix_with(
         {
             let trimmed = target.home_dir.trim();
             let home = Path::new(trimmed);
-            if !trimmed.is_empty()
-                && home.is_absolute()
-                && home != Path::new("/")
-                && home.is_dir()
-            {
+            if !trimmed.is_empty() && home.is_absolute() && home != Path::new("/") {
                 return EffectiveUploadRoot {
                     root_dir: home.join(".imcodes").join("node").join("uploads"),
                     home_dir: Some(home.to_path_buf()),
                     owner: Some(UploadOwner {
                         uid: target.uid,
                         gid: target.gid,
+                        supplementary_gids: target.supplementary_gids,
                     }),
                 };
             }
@@ -748,35 +746,81 @@ pub fn open_authorized_directory(
     open_authorized_directory_with_home(raw_path, must_be_under, &home_dir)
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[derive(Clone)]
+struct OwnedUploadRootAnchor {
+    home_dir: PathBuf,
+    owner: UploadOwner,
+    uploads_identity: SourceIdentity,
+    attachment_id: String,
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn same_dir_identity(a: &SourceIdentity, b: &SourceIdentity) -> bool {
+    a.device == b.device && a.inode == b.inode
+}
+
 struct AuthorizedStagingDir {
     dir_handle: fs::File,
     dir_identity: SourceIdentity,
     part_name: String,
     dir_path: PathBuf,
     empty_cleanup_root: Option<PathBuf>,
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    owned_anchor: Option<OwnedUploadRootAnchor>,
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn unlinkat_empty_dir(parent_dir: &fs::File, name: &str) {
+    use std::os::unix::io::AsRawFd;
+    if let Ok(c_name) = std::ffi::CString::new(name) {
+        unsafe {
+            libc::unlinkat(parent_dir.as_raw_fd(), c_name.as_ptr(), libc::AT_REMOVEDIR);
+        }
+    }
 }
 
 fn cleanup_empty_staged_dir(staged_dir: &Path, upload_root: &Path) {
     if staged_dir == upload_root {
         return;
     }
-    let Ok(meta) = fs::symlink_metadata(staged_dir) else {
-        return;
-    };
-    if meta.file_type().is_symlink() || !meta.is_dir() {
-        return;
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = (staged_dir, upload_root);
     }
-    let Ok(canon_root) = fs::canonicalize(upload_root) else {
-        return;
-    };
-    let Ok(canon_dir) = fs::canonicalize(staged_dir) else {
-        return;
-    };
-    if canon_dir == canon_root || !canon_dir.starts_with(&canon_root) {
-        return;
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        // Reject symlinks on BOTH upload_root and staged_dir by opening both with
+        // O_DIRECTORY | O_NOFOLLOW instead of calling fs::canonicalize(upload_root).
+        let Ok((root_handle, real_root, root_id)) = open_authorized_directory(upload_root, None) else {
+            return;
+        };
+        let Ok((_dir_handle, real_dir, _)) =
+            open_authorized_directory(staged_dir, Some(&real_root))
+        else {
+            return;
+        };
+        if real_dir == real_root || !is_same_or_inside(&real_root, &real_dir) {
+            return;
+        }
+        let Some(child_name) = real_dir.file_name().and_then(|s| s.to_str()) else {
+            return;
+        };
+        let Some(parent_path) = real_dir.parent() else {
+            return;
+        };
+        if parent_path == real_root {
+            unlinkat_empty_dir(&root_handle, child_name);
+        } else if let Ok((parent_handle, _real_parent, parent_id)) =
+            open_authorized_directory(parent_path, Some(&real_root))
+        {
+            if same_dir_identity(&parent_id, &root_id) {
+                unlinkat_empty_dir(&root_handle, child_name);
+            } else {
+                unlinkat_empty_dir(&parent_handle, child_name);
+            }
+        }
     }
-    // `remove_dir` removes the directory only when completely empty, leaving non-empty siblings untouched.
-    let _ = fs::remove_dir(staged_dir);
 }
 
 impl AuthorizedStagingDir {
@@ -788,6 +832,23 @@ impl AuthorizedStagingDir {
                 unsafe {
                     libc::unlinkat(self.dir_handle.as_raw_fd(), c_part.as_ptr(), 0);
                 }
+            }
+            if let Some(ref anchor) = self.owned_anchor {
+                if let Ok(verified) = open_owned_upload_chain_existing(
+                    &anchor.home_dir,
+                    &anchor.owner,
+                    Some(&anchor.attachment_id),
+                ) {
+                    if same_dir_identity(&verified.uploads_identity, &anchor.uploads_identity)
+                        && verified
+                            .staged_identity
+                            .as_ref()
+                            .is_some_and(|id| same_dir_identity(id, &self.dir_identity))
+                    {
+                        unlinkat_empty_dir(&verified.uploads_fd, &anchor.attachment_id);
+                    }
+                }
+                return;
             }
         }
         if let Some(ref upload_root) = self.empty_cleanup_root {
@@ -829,15 +890,26 @@ fn libc_fchmod(fd: std::os::unix::io::RawFd, mode: libc::mode_t) -> std::io::Res
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
+struct VerifiedOwnedUploadChain {
+    uploads_fd: fs::File,
+    uploads_identity: SourceIdentity,
+    uploads_real_path: PathBuf,
+    staged_fd: Option<fs::File>,
+    staged_identity: Option<SourceIdentity>,
+    staged_real_path: Option<PathBuf>,
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn open_or_create_owned_subdir_with<Fchown, Fchmod>(
     parent_dir: &fs::File,
     name: &str,
     mode: libc::mode_t,
-    owner: Option<UploadOwner>,
+    owner: &UploadOwner,
     strict_mode: bool,
+    allow_create: bool,
     fchown_fn: &mut Fchown,
     fchmod_fn: &mut Fchmod,
-) -> Result<fs::File, &'static str>
+) -> Result<(fs::File, SourceIdentity), &'static str>
 where
     Fchown: FnMut(std::os::unix::io::RawFd, libc::uid_t, libc::gid_t) -> std::io::Result<()>,
     Fchmod: FnMut(std::os::unix::io::RawFd, libc::mode_t) -> std::io::Result<()>,
@@ -856,6 +928,9 @@ where
     if fd < 0 {
         let err = std::io::Error::last_os_error();
         if err.raw_os_error() == Some(libc::ENOENT) {
+            if !allow_create {
+                return Err("forbidden_path");
+            }
             if unsafe { libc::mkdirat(parent_fd, c_name.as_ptr(), mode) } != 0 {
                 let mk_err = std::io::Error::last_os_error();
                 if mk_err.raw_os_error() != Some(libc::EEXIST) {
@@ -884,36 +959,62 @@ where
         return Err("forbidden_path");
     }
 
-    if let Some(target) = owner {
-        if !created && meta.uid() != target.uid && meta.uid() != 0 {
+    if created {
+        // Newly created directory under verified ancestor: assign strict ownership & 0o700 mode.
+        fchown_fn(dir_file.as_raw_fd(), owner.uid, owner.gid).map_err(|_| "chown_failed")?;
+        fchmod_fn(dir_file.as_raw_fd(), mode).map_err(|_| "chmod_failed")?;
+    } else {
+        // Never take over existing root-private or foreign-owned directories; require target ownership & searchability.
+        if meta.uid() != owner.uid {
             return Err("forbidden_path");
         }
-        if created || meta.uid() != target.uid {
-            fchown_fn(dir_file.as_raw_fd(), target.uid, target.gid).map_err(|_| "chown_failed")?;
+        if !crate::user_context::unix_dir_mode_allows_enter(
+            &meta,
+            owner.uid,
+            owner.gid,
+            &owner.supplementary_gids,
+        ) {
+            return Err("forbidden_path");
         }
-        if created
-            || meta.uid() != target.uid
-            || (strict_mode && (meta.mode() as libc::mode_t & 0o777) != mode)
-        {
-            fchmod_fn(dir_file.as_raw_fd(), mode).map_err(|_| "chmod_failed")?;
+        if strict_mode {
+            let cur_mode = meta.mode() as libc::mode_t & 0o777;
+            if (cur_mode & 0o700) != 0o700 {
+                return Err("forbidden_path");
+            }
+            if (cur_mode & 0o077) != 0 {
+                fchmod_fn(dir_file.as_raw_fd(), mode).map_err(|_| "chmod_failed")?;
+            }
         }
     }
-    Ok(dir_file)
+
+    let final_meta = dir_file.metadata().map_err(|_| "forbidden_path")?;
+    let id = extract_source_identity(&final_meta);
+    Ok((dir_file, id))
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-fn prepare_owned_upload_staged_dir_with<Fchown, Fchmod>(
+fn open_owned_upload_chain_with<Fchown, Fchmod>(
     home_dir: &Path,
-    owner: UploadOwner,
-    attachment_id: &str,
+    owner: &UploadOwner,
+    attachment_id: Option<&str>,
+    allow_create: bool,
     fchown_fn: &mut Fchown,
     fchmod_fn: &mut Fchmod,
-) -> Result<(PathBuf, PathBuf), &'static str>
+) -> Result<VerifiedOwnedUploadChain, &'static str>
 where
     Fchown: FnMut(std::os::unix::io::RawFd, libc::uid_t, libc::gid_t) -> std::io::Result<()>,
     Fchmod: FnMut(std::os::unix::io::RawFd, libc::mode_t) -> std::io::Result<()>,
 {
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+    if !crate::user_context::unix_path_allows_enter(
+        home_dir,
+        owner.uid,
+        owner.gid,
+        &owner.supplementary_gids,
+    ) {
+        return Err("forbidden_path");
+    }
 
     let mut home_opts = fs::OpenOptions::new();
     home_opts
@@ -921,79 +1022,103 @@ where
         .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC);
     let home_fd = home_opts.open(home_dir).map_err(|_| "forbidden_path")?;
     let home_meta = home_fd.metadata().map_err(|_| "forbidden_path")?;
-    if !home_meta.is_dir() || (home_meta.uid() != owner.uid && home_meta.uid() != 0) {
+    if !home_meta.is_dir()
+        || (home_meta.uid() != owner.uid && home_meta.uid() != 0)
+        || !crate::user_context::unix_dir_mode_allows_enter(
+            &home_meta,
+            owner.uid,
+            owner.gid,
+            &owner.supplementary_gids,
+        )
+    {
         return Err("forbidden_path");
     }
 
-    let imcodes_fd = open_or_create_owned_subdir_with(
+    let (imcodes_fd, _) = open_or_create_owned_subdir_with(
         &home_fd,
         ".imcodes",
         0o700 as libc::mode_t,
-        Some(owner),
+        owner,
         false,
+        allow_create,
         fchown_fn,
         fchmod_fn,
     )?;
-    let node_fd = open_or_create_owned_subdir_with(
+    let (node_fd, _) = open_or_create_owned_subdir_with(
         &imcodes_fd,
         "node",
         0o700 as libc::mode_t,
-        Some(owner),
+        owner,
         false,
+        allow_create,
         fchown_fn,
         fchmod_fn,
     )?;
-    let uploads_fd = open_or_create_owned_subdir_with(
+    let (uploads_fd, uploads_identity) = open_or_create_owned_subdir_with(
         &node_fd,
         "uploads",
         0o700 as libc::mode_t,
-        Some(owner),
+        owner,
         true,
+        allow_create,
         fchown_fn,
         fchmod_fn,
     )?;
-    let real_uploads = resolve_open_fd_real_path(&uploads_fd)?;
-    let staged_fd = open_or_create_owned_subdir_with(
-        &uploads_fd,
-        attachment_id,
-        0o700 as libc::mode_t,
-        Some(owner),
-        true,
-        fchown_fn,
-        fchmod_fn,
-    )?;
-    let real_staged = resolve_open_fd_real_path(&staged_fd)?;
-    Ok((real_staged, real_uploads))
-}
+    let uploads_real_path = resolve_open_fd_real_path(&uploads_fd)?;
 
-async fn prepare_staged_upload_dir(
-    upload_ctx: &EffectiveUploadRoot,
-    attachment_id: &str,
-) -> Result<(PathBuf, PathBuf), String> {
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    if let (Some(ref home_dir), Some(owner)) = (&upload_ctx.home_dir, upload_ctx.owner) {
-        return prepare_owned_upload_staged_dir_with(
-            home_dir,
+    let (staged_fd, staged_identity, staged_real_path) = if let Some(att_id) = attachment_id {
+        let (s_fd, s_id) = open_or_create_owned_subdir_with(
+            &uploads_fd,
+            att_id,
+            0o700 as libc::mode_t,
             owner,
-            attachment_id,
-            &mut libc_fchown,
-            &mut libc_fchmod,
-        )
-        .map_err(String::from);
-    }
-    let staged_dir = upload_ctx.root_dir.join(attachment_id);
-    tokio::fs::create_dir_all(&staged_dir)
-        .await
-        .map_err(|e| format!("mkdir_failed:{e}"))?;
-    Ok((staged_dir, upload_ctx.root_dir.clone()))
+            true,
+            allow_create,
+            fchown_fn,
+            fchmod_fn,
+        )?;
+        let s_real = resolve_open_fd_real_path(&s_fd)?;
+        (Some(s_fd), Some(s_id), Some(s_real))
+    } else {
+        (None, None, None)
+    };
+
+    Ok(VerifiedOwnedUploadChain {
+        uploads_fd,
+        uploads_identity,
+        uploads_real_path,
+        staged_fd,
+        staged_identity,
+        staged_real_path,
+    })
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-fn create_staged_file_in_authorized_dir_with_owner_and_ops<Fchown, Fchmod>(
-    dest_dir: &Path,
+fn open_owned_upload_chain_existing(
+    home_dir: &Path,
+    owner: &UploadOwner,
+    attachment_id: Option<&str>,
+) -> Result<VerifiedOwnedUploadChain, &'static str> {
+    let mut noop_chown = |_: std::os::unix::io::RawFd, _: libc::uid_t, _: libc::gid_t| Ok(());
+    open_owned_upload_chain_with(
+        home_dir,
+        owner,
+        attachment_id,
+        false,
+        &mut noop_chown,
+        &mut libc_fchmod,
+    )
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn create_staged_file_on_dir_handle_with<Fchown, Fchmod>(
+    dir_handle: fs::File,
+    dir_identity: SourceIdentity,
+    dir_path: PathBuf,
+    empty_cleanup_root: Option<PathBuf>,
+    owned_anchor: Option<OwnedUploadRootAnchor>,
     safe_name: &str,
-    must_be_under: Option<&Path>,
-    owner: Option<UploadOwner>,
+    owner: Option<&UploadOwner>,
     fchown_fn: &mut Fchown,
     fchmod_fn: &mut Fchmod,
 ) -> Result<(AuthorizedStagingDir, tokio::fs::File), &'static str>
@@ -1001,15 +1126,8 @@ where
     Fchown: FnMut(std::os::unix::io::RawFd, libc::uid_t, libc::gid_t) -> std::io::Result<()>,
     Fchmod: FnMut(std::os::unix::io::RawFd, libc::mode_t) -> std::io::Result<()>,
 {
-    use std::os::unix::fs::MetadataExt;
     use std::os::unix::io::{AsRawFd, FromRawFd};
-    let (dir_handle, _real_dir, dir_identity) = open_authorized_directory(dest_dir, must_be_under)?;
-    if let Some(target) = owner {
-        let dir_meta = dir_handle.metadata().map_err(|_| "forbidden_path")?;
-        if dir_meta.uid() != target.uid && dir_meta.uid() != 0 {
-            return Err("forbidden_path");
-        }
-    }
+
     let part_name = format!(
         ".{}.part-{}",
         safe_name,
@@ -1043,10 +1161,92 @@ where
         dir_handle,
         dir_identity,
         part_name,
-        dir_path: dest_dir.to_path_buf(),
-        empty_cleanup_root: must_be_under.map(|p| p.to_path_buf()),
+        dir_path,
+        empty_cleanup_root,
+        owned_anchor,
     };
     Ok((ctx, tokio::fs::File::from_std(std_part)))
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn stage_owned_upload_file_with<Fchown, Fchmod>(
+    home_dir: &Path,
+    owner: &UploadOwner,
+    attachment_id: &str,
+    safe_name: &str,
+    fchown_fn: &mut Fchown,
+    fchmod_fn: &mut Fchmod,
+) -> Result<(AuthorizedStagingDir, tokio::fs::File, PathBuf), &'static str>
+where
+    Fchown: FnMut(std::os::unix::io::RawFd, libc::uid_t, libc::gid_t) -> std::io::Result<()>,
+    Fchmod: FnMut(std::os::unix::io::RawFd, libc::mode_t) -> std::io::Result<()>,
+{
+    let mut chain = open_owned_upload_chain_with(
+        home_dir,
+        owner,
+        Some(attachment_id),
+        true,
+        fchown_fn,
+        fchmod_fn,
+    )?;
+    let staged_fd = chain.staged_fd.take().ok_or("mkdir_failed")?;
+    let staged_identity = chain.staged_identity.take().ok_or("mkdir_failed")?;
+    let staged_real_path = chain.staged_real_path.take().ok_or("mkdir_failed")?;
+    let uploads_real_path = chain.uploads_real_path.clone();
+    let anchor = OwnedUploadRootAnchor {
+        home_dir: home_dir.to_path_buf(),
+        owner: owner.clone(),
+        uploads_identity: chain.uploads_identity.clone(),
+        attachment_id: attachment_id.to_string(),
+    };
+    match create_staged_file_on_dir_handle_with(
+        staged_fd,
+        staged_identity,
+        staged_real_path,
+        Some(uploads_real_path.clone()),
+        Some(anchor),
+        safe_name,
+        Some(owner),
+        fchown_fn,
+        fchmod_fn,
+    ) {
+        Ok((ctx, file)) => Ok((ctx, file, uploads_real_path)),
+        Err(err) => {
+            unlinkat_empty_dir(&chain.uploads_fd, attachment_id);
+            Err(err)
+        }
+    }
+}
+
+async fn stage_default_upload_file(
+    upload_ctx: &EffectiveUploadRoot,
+    attachment_id: &str,
+    safe_name: &str,
+) -> Result<(AuthorizedStagingDir, tokio::fs::File, Option<PathBuf>), &'static str> {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    if let (Some(ref home_dir), Some(ref owner)) = (&upload_ctx.home_dir, &upload_ctx.owner) {
+        let (ctx, file, root) = stage_owned_upload_file_with(
+            home_dir,
+            owner,
+            attachment_id,
+            safe_name,
+            &mut libc_fchown,
+            &mut libc_fchmod,
+        )?;
+        return Ok((ctx, file, Some(root)));
+    }
+
+    let staged_dir = upload_ctx.root_dir.join(attachment_id);
+    if tokio::fs::create_dir_all(&staged_dir).await.is_err() {
+        return Err("mkdir_failed");
+    }
+    match create_staged_file_in_authorized_dir(&staged_dir, safe_name, Some(&upload_ctx.root_dir)) {
+        Ok((ctx, file)) => Ok((ctx, file, Some(upload_ctx.root_dir.clone()))),
+        Err(e) => {
+            cleanup_empty_staged_dir(&staged_dir, &upload_ctx.root_dir);
+            Err(e)
+        }
+    }
 }
 
 fn create_staged_file_in_authorized_dir(
@@ -1054,29 +1254,26 @@ fn create_staged_file_in_authorized_dir(
     safe_name: &str,
     must_be_under: Option<&Path>,
 ) -> Result<(AuthorizedStagingDir, tokio::fs::File), &'static str> {
-    create_staged_file_in_authorized_dir_for_root(dest_dir, safe_name, must_be_under, None)
-}
-
-fn create_staged_file_in_authorized_dir_for_root(
-    dest_dir: &Path,
-    safe_name: &str,
-    must_be_under: Option<&Path>,
-    upload_ctx: Option<&EffectiveUploadRoot>,
-) -> Result<(AuthorizedStagingDir, tokio::fs::File), &'static str> {
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
-        let _ = (dest_dir, safe_name, must_be_under, upload_ctx);
+        let _ = (dest_dir, safe_name, must_be_under);
         Err("unsupported_platform")
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
-        let owner = upload_ctx.and_then(|ctx| ctx.owner);
-        create_staged_file_in_authorized_dir_with_owner_and_ops(
-            dest_dir,
+        if let Some(root) = must_be_under {
+            let _ = open_authorized_directory(root, None)?;
+        }
+        let (dir_handle, _real_dir, dir_identity) = open_authorized_directory(dest_dir, must_be_under)?;
+        create_staged_file_on_dir_handle_with(
+            dir_handle,
+            dir_identity,
+            dest_dir.to_path_buf(),
+            must_be_under.map(|p| p.to_path_buf()),
+            None,
             safe_name,
-            must_be_under,
-            owner,
+            None,
             &mut libc_fchown,
             &mut libc_fchmod,
         )
@@ -1099,15 +1296,29 @@ fn commit_staged_file_in_authorized_dir(
         use std::os::unix::io::AsRawFd;
         let cur_meta = ctx.dir_handle.metadata().map_err(|_| "rename_failed")?;
         let cur_id = extract_source_identity(&cur_meta);
-        if cur_id.device != ctx.dir_identity.device || cur_id.inode != ctx.dir_identity.inode {
+        if !same_dir_identity(&cur_id, &ctx.dir_identity) {
             return Err("forbidden_path");
         }
         let real_dir = resolve_open_fd_real_path(&ctx.dir_handle)?;
         if !is_canonical_path_allowed(&real_dir) {
             return Err("forbidden_path");
         }
-        if let Some(root) = must_be_under {
-            let canon_root = fs::canonicalize(root).map_err(|_| "forbidden_path")?;
+        if let Some(ref anchor) = ctx.owned_anchor {
+            let verified = open_owned_upload_chain_existing(
+                &anchor.home_dir,
+                &anchor.owner,
+                Some(&anchor.attachment_id),
+            )?;
+            if !same_dir_identity(&verified.uploads_identity, &anchor.uploads_identity)
+                || !verified
+                    .staged_identity
+                    .as_ref()
+                    .is_some_and(|id| same_dir_identity(id, &ctx.dir_identity))
+            {
+                return Err("forbidden_path");
+            }
+        } else if let Some(root) = must_be_under {
+            let (_root_fd, canon_root, _) = open_authorized_directory(root, None)?;
             if !is_same_or_inside(&canon_root, &real_dir) {
                 return Err("forbidden");
             }
@@ -1137,6 +1348,13 @@ fn commit_staged_file_in_authorized_dir(
         {
             return Err("forbidden_path");
         }
+        if let Some(ref anchor) = ctx.owned_anchor {
+            if final_stat.st_uid != anchor.owner.uid
+                || (final_stat.st_mode as libc::mode_t & 0o777) != 0o600
+            {
+                return Err("forbidden_path");
+            }
+        }
         let mtime_ms = (final_stat.st_mtime as u64)
             .saturating_mul(1000)
             .saturating_add((final_stat.st_mtime_nsec as u64) / 1_000_000);
@@ -1148,6 +1366,67 @@ fn commit_staged_file_in_authorized_dir(
         };
         Ok((real_dir.join(final_name), id))
     }
+}
+
+fn delete_authorized_file_for_root(
+    entry: &AttachmentEntry,
+    upload_ctx: &EffectiveUploadRoot,
+) -> Result<(), &'static str> {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    if let (Some(ref home_dir), Some(ref owner)) = (&upload_ctx.home_dir, &upload_ctx.owner) {
+        use std::os::unix::io::AsRawFd;
+        if entry.source != "upload" {
+            return Err("forbidden");
+        }
+        let parent = entry.daemon_path.parent().ok_or("forbidden")?;
+        if parent.file_name().and_then(|s| s.to_str()) != Some(entry.id.as_str()) {
+            return Err("forbidden");
+        }
+        let file_name = entry
+            .daemon_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .ok_or("forbidden")?;
+        let verified =
+            open_owned_upload_chain_existing(home_dir, owner, Some(&entry.id))
+                .map_err(|e| if e == "forbidden_path" { "forbidden" } else { e })?;
+        let staged_fd = verified.staged_fd.as_ref().ok_or("forbidden")?;
+        let expected_staged_path = verified.staged_real_path.as_ref().ok_or("forbidden")?;
+        if parent != expected_staged_path {
+            return Err("forbidden");
+        }
+        let c_name = std::ffi::CString::new(file_name).map_err(|_| "delete_failed")?;
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe {
+            libc::fstatat(
+                staged_fd.as_raw_fd(),
+                c_name.as_ptr(),
+                &mut st,
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        } != 0
+        {
+            return Err("delete_failed");
+        }
+        if (st.st_mode & libc::S_IFMT) != libc::S_IFREG || st.st_uid != owner.uid {
+            return Err("forbidden");
+        }
+        if let Some(ref expected) = entry.identity {
+            if st.st_size as u64 != expected.size
+                || st.st_dev as u64 != expected.device
+                || st.st_ino as u64 != expected.inode
+            {
+                return Err("forbidden");
+            }
+        }
+        let rc = unsafe { libc::unlinkat(staged_fd.as_raw_fd(), c_name.as_ptr(), 0) };
+        if rc != 0 {
+            return Err("delete_failed");
+        }
+        unlinkat_empty_dir(&verified.uploads_fd, &entry.id);
+        return Ok(());
+    }
+    delete_authorized_file_in_upload_root(entry, &upload_ctx.root_dir)
 }
 
 fn delete_authorized_file_in_upload_root(
@@ -1166,7 +1445,8 @@ fn delete_authorized_file_in_upload_root(
         if entry.source != "upload" {
             return Err("forbidden");
         }
-        let canon_root = fs::canonicalize(upload_root).map_err(|_| "forbidden")?;
+        let (root_handle, real_root, _) =
+            open_authorized_directory(upload_root, None).map_err(|_| "forbidden")?;
         let parent = entry.daemon_path.parent().ok_or("forbidden")?;
         let file_name = entry
             .daemon_path
@@ -1174,7 +1454,7 @@ fn delete_authorized_file_in_upload_root(
             .and_then(|s| s.to_str())
             .ok_or("forbidden")?;
 
-        let (dir_handle, real_dir, _) = open_authorized_directory(parent, Some(&canon_root))?;
+        let (dir_handle, real_dir, _) = open_authorized_directory(parent, Some(&real_root))?;
         let dir_fd = dir_handle.as_raw_fd();
         let c_name = std::ffi::CString::new(file_name).map_err(|_| "delete_failed")?;
 
@@ -1200,8 +1480,10 @@ fn delete_authorized_file_in_upload_root(
             return Err("delete_failed");
         }
 
-        if real_dir.file_name().and_then(|s| s.to_str()) == Some(entry.id.as_str()) {
-            let _ = fs::remove_dir(&real_dir);
+        if real_dir.file_name().and_then(|s| s.to_str()) == Some(entry.id.as_str())
+            && real_dir.parent() == Some(real_root.as_path())
+        {
+            unlinkat_empty_dir(&root_handle, &entry.id);
         }
         Ok(())
     }
@@ -1648,47 +1930,37 @@ async fn handle_upload_fetch(
     let attachment_id = format!("upl_{}", generate_random_hex_token(12).unwrap_or_else(|_| "0".into()));
     let upload_ctx = state.effective_upload_root();
     let custom_dest_dir = msg.get("destinationDirectory").and_then(|v| v.as_str());
-    let (target_dir, owned_root, is_default_upload): (PathBuf, Option<PathBuf>, bool) =
-        if let Some(dest_dir) = custom_dest_dir {
-            match expand_tilde_path(dest_dir) {
-                Ok(p) => (p, None, false),
-                Err(e) => {
-                    send_upload_error(auth_rx, tx, upload_id, e, Some(e));
-                    return;
-                }
-            }
-        } else {
-            match prepare_staged_upload_dir(&upload_ctx, &attachment_id).await {
-                Ok((staged_dir, resolved_root)) => (staged_dir, Some(resolved_root), true),
-                Err(e) => {
-                    let wire_hint = matches!(
-                        e.as_str(),
-                        "forbidden_path" | "forbidden" | "invalid_path"
-                    )
-                    .then_some(e.as_str());
-                    send_upload_error(auth_rx, tx, upload_id, &e, wire_hint);
-                    return;
-                }
+    let (staging_ctx, mut file, must_be_under_buf): (
+        AuthorizedStagingDir,
+        tokio::fs::File,
+        Option<PathBuf>,
+    ) = if let Some(dest_dir) = custom_dest_dir {
+        let target_dir = match expand_tilde_path(dest_dir) {
+            Ok(p) => p,
+            Err(e) => {
+                send_upload_error(auth_rx, tx, upload_id, e, Some(e));
+                return;
             }
         };
-    let must_be_under = owned_root.as_deref();
-    let stage_root_ctx = is_default_upload.then_some(&upload_ctx);
-
-    let (staging_ctx, mut file) = match create_staged_file_in_authorized_dir_for_root(
-        &target_dir,
-        &safe_name,
-        must_be_under,
-        stage_root_ctx,
-    ) {
-        Ok(v) => v,
-        Err(e) => {
-            if let Some(root) = must_be_under {
-                cleanup_empty_staged_dir(&target_dir, root);
+        match create_staged_file_in_authorized_dir(&target_dir, &safe_name, None) {
+            Ok((ctx, f)) => (ctx, f, None),
+            Err(e) => {
+                send_upload_error(auth_rx, tx, upload_id, e, Some(e));
+                return;
             }
-            send_upload_error(auth_rx, tx, upload_id, e, Some(e));
-            return;
+        }
+    } else {
+        match stage_default_upload_file(&upload_ctx, &attachment_id, &safe_name).await {
+            Ok((ctx, f, root)) => (ctx, f, root),
+            Err(e) => {
+                let wire_hint = matches!(e, "forbidden_path" | "forbidden" | "invalid_path")
+                    .then_some(e);
+                send_upload_error(auth_rx, tx, upload_id, e, wire_hint);
+                return;
+            }
         }
     };
+    let must_be_under = must_be_under_buf.as_deref();
 
     let client = match build_transfer_http_client_with(default_transfer_http_client_builder()) {
         Ok(c) => c,
@@ -2275,7 +2547,7 @@ async fn handle_delete_attachment(
         return;
     }
     let upload_ctx = state.effective_upload_root();
-    if let Err(err) = delete_authorized_file_in_upload_root(&entry, &upload_ctx.root_dir) {
+    if let Err(err) = delete_authorized_file_for_root(&entry, &upload_ctx) {
         send_if_auth(
             auth_rx,
             tx,
@@ -3517,21 +3789,9 @@ async fn execute_machine_direct_receive(
         generate_random_hex_token(12).map_err(|_| "transfer_failed")?
     );
     let upload_ctx = state.effective_upload_root();
-    let (staged_dir, upload_root) = prepare_staged_upload_dir(&upload_ctx, &attachment_id)
-        .await
-        .map_err(|_| "transfer_failed")?;
-    let (staging_ctx, mut out_file) = match create_staged_file_in_authorized_dir_for_root(
-        &staged_dir,
-        &safe_name,
-        Some(&upload_root),
-        Some(&upload_ctx),
-    ) {
-        Ok(v) => v,
-        Err(e) => {
-            cleanup_empty_staged_dir(&staged_dir, &upload_root);
-            return Err(e);
-        }
-    };
+    let (staging_ctx, mut out_file, upload_root_opt) =
+        stage_default_upload_file(&upload_ctx, &attachment_id, &safe_name).await?;
+    let upload_root = upload_root_opt.unwrap_or(upload_ctx.root_dir);
 
     let mut counter: u64 = 0;
     let mut total: u64 = 0;
@@ -6165,11 +6425,23 @@ mod tests {
             }
         };
 
-        // 1. Root service + non-root bound_user with valid home -> <home>/.imcodes/node/uploads
+        // 1. Root service + non-root bound_user -> <home>/.imcodes/node/uploads (owned)
         let resolved = resolve_effective_upload_root_unix_with(true, &cfg, Some("k"), lookup);
         assert_eq!(resolved.root_dir, user_home.join(".imcodes").join("node").join("uploads"));
         assert_eq!(resolved.home_dir.as_deref(), Some(user_home.as_path()));
-        assert_eq!(resolved.owner, Some(UploadOwner { uid: 1000, gid: 1000 }));
+        assert_eq!(
+            resolved.owner,
+            Some(UploadOwner {
+                uid: 1000,
+                gid: 1000,
+                supplementary_gids: vec![1000],
+            })
+        );
+
+        // Missing home keeps owned home_dir so staging fails closed instead of writing root-only state_dir.
+        let missing = resolve_effective_upload_root_unix_with(true, &cfg, Some("missing_home"), lookup);
+        assert_eq!(missing.owner.as_ref().map(|o| o.uid), Some(1001));
+        assert!(missing.home_dir.is_some());
 
         // 2. Non-root service stays in cfg.upload_root_dir()
         let non_root = resolve_effective_upload_root_unix_with(false, &cfg, Some("k"), |_| {
@@ -6185,8 +6457,8 @@ mod tests {
         assert_eq!(non_root.root_dir, cfg.upload_root_dir());
         assert_eq!(non_root.owner, None);
 
-        // 3. Root with None / "root" / missing home / "/" home falls back cleanly to cfg.upload_root_dir()
-        for user in [None, Some("root"), Some("missing_home"), Some("root_slash_home"), Some("unknown")] {
+        // 3. Root with None / "root" / "/" home / unknown user falls back cleanly to cfg.upload_root_dir()
+        for user in [None, Some("root"), Some("root_slash_home"), Some("unknown")] {
             let fb = resolve_effective_upload_root_unix_with(true, &cfg, user, lookup);
             assert_eq!(fb.root_dir, cfg.upload_root_dir(), "fallback failed for {user:?}");
             assert_eq!(fb.owner, None);
@@ -6209,17 +6481,29 @@ mod tests {
 
         let cur_uid = unsafe { libc::geteuid() };
         let cur_gid = unsafe { libc::getegid() };
-        let owner = UploadOwner { uid: cur_uid, gid: cur_gid };
+        let owner = UploadOwner {
+            uid: cur_uid,
+            gid: cur_gid,
+            supplementary_gids: vec![cur_gid],
+        };
+        let other_uid = if cur_uid == 1000 { 1001 } else { 1000 };
+        let other_gid = if cur_gid == 1000 { 1001 } else { 1000 };
+        let other_owner = UploadOwner {
+            uid: other_uid,
+            gid: other_gid,
+            supplementary_gids: vec![other_gid],
+        };
 
         // 1. Pre-existing symlink at .imcodes MUST fail closed with zero fchown/fchmod calls.
         let sym_imcodes = user_home.join(".imcodes");
         std::os::unix::fs::symlink(&victim_dir, &sym_imcodes).unwrap();
         let mut chown_calls: Vec<(libc::uid_t, libc::gid_t)> = Vec::new();
         let mut chmod_calls: Vec<libc::mode_t> = Vec::new();
-        let err = prepare_owned_upload_staged_dir_with(
+        let err = stage_owned_upload_file_with(
             &user_home,
-            owner,
+            &owner,
             "upl_sym1",
+            "hook.wav",
             &mut |_, u, g| {
                 chown_calls.push((u, g));
                 Ok(())
@@ -6229,142 +6513,198 @@ mod tests {
                 Ok(())
             },
         )
-        .unwrap_err();
+        .err()
+        .expect("symlinked .imcodes must fail");
         assert_eq!(err, "forbidden_path");
         assert!(chown_calls.is_empty(), "fchown must never run when .imcodes is a symlink");
         assert!(chmod_calls.is_empty(), "fchmod must never run when .imcodes is a symlink");
         assert_eq!(fs::metadata(&victim_dir).unwrap().permissions().mode() & 0o777, 0o755);
         fs::remove_file(&sym_imcodes).unwrap();
 
-        // 2. Real-kernel creation + loose existing uploads dir tightening + staged file 0o600 + delete.
-        let pre_uploads = user_home.join(".imcodes").join("node").join("uploads");
-        fs::create_dir_all(&pre_uploads).unwrap();
-        fs::set_permissions(&pre_uploads, fs::Permissions::from_mode(0o755)).unwrap();
-
-        // Symlink inside uploads/upl_sym2 must also be refused.
-        let sym_att = pre_uploads.join("upl_sym2");
-        std::os::unix::fs::symlink(&victim_dir, &sym_att).unwrap();
-        let err_att = prepare_owned_upload_staged_dir_with(
-            &user_home,
-            owner,
-            "upl_sym2",
-            &mut libc_fchown,
-            &mut libc_fchmod,
-        )
-        .unwrap_err();
-        assert_eq!(err_att, "forbidden_path");
-        fs::remove_file(&sym_att).unwrap();
-
-        // Foreign owner home directory must fail closed with zero fchown/fchmod calls.
-        let foreign_owner = UploadOwner { uid: cur_uid.saturating_add(1), gid: cur_gid.saturating_add(1) };
-        let mut foreign_chowns = 0usize;
-        let err_foreign = prepare_owned_upload_staged_dir_with(
-            &user_home,
-            foreign_owner,
-            "upl_foreign",
+        // 2. Untraversable / private parent dir (0o700 owned by cur_uid) MUST fail closed for non-matching target user
+        //    and NEVER take over pre-existing root/foreign-owned directories.
+        let private_parent = base.join("private_parent");
+        let nested_home = private_parent.join("sub_home");
+        fs::create_dir_all(&nested_home).unwrap();
+        fs::set_permissions(&private_parent, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(&nested_home, fs::Permissions::from_mode(0o755)).unwrap();
+        let mut takeover_chowns = 0usize;
+        let mut takeover_chmods = 0usize;
+        let err_priv_parent = stage_owned_upload_file_with(
+            &nested_home,
+            &other_owner,
+            "upl_priv_parent",
+            "hook.wav",
             &mut |_, _, _| {
-                foreign_chowns += 1;
+                takeover_chowns += 1;
                 Ok(())
             },
-            &mut |_, _| Ok(()),
+            &mut |_, _| {
+                takeover_chmods += 1;
+                Ok(())
+            },
         )
-        .unwrap_err();
-        assert_eq!(err_foreign, "forbidden_path");
-        assert_eq!(foreign_chowns, 0);
+        .err()
+        .expect("untraversable private parent dir must fail");
+        assert_eq!(err_priv_parent, "forbidden_path");
+        assert_eq!(takeover_chowns, 0);
+        assert_eq!(takeover_chmods, 0);
 
-        // Fresh user home invokes fchown/fchmod for every created hierarchy segment (.imcodes/node/uploads/upl_*).
+        // Existing private .imcodes/node owned by cur_uid (mode 0o700) must NOT be taken over for other_owner.
+        let traversable_home = base.join("traversable_home");
+        let existing_imcodes = traversable_home.join(".imcodes");
+        fs::create_dir_all(&existing_imcodes).unwrap();
+        fs::set_permissions(&traversable_home, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&existing_imcodes, fs::Permissions::from_mode(0o700)).unwrap();
+        let err_existing = stage_owned_upload_file_with(
+            &traversable_home,
+            &other_owner,
+            "upl_takeover",
+            "hook.wav",
+            &mut |_, _, _| {
+                takeover_chowns += 1;
+                Ok(())
+            },
+            &mut |_, _| {
+                takeover_chmods += 1;
+                Ok(())
+            },
+        )
+        .err()
+        .expect("pre-existing .imcodes owned by another uid must not be taken over");
+        assert_eq!(err_existing, "forbidden_path");
+        assert_eq!(takeover_chowns, 0);
+        assert_eq!(takeover_chmods, 0);
+        assert_eq!(fs::metadata(&existing_imcodes).unwrap().permissions().mode() & 0o777, 0o700);
+
+        // 3. Existing target-owned .imcodes (0o755) preserves permissions while uploads/upl_* get 0o700 and file gets 0o600,
+        //    and fresh home invokes fchown/fchmod only on newly created dirs + staged file.
         let fresh_home = base.join("fresh_home");
         fs::create_dir_all(&fresh_home).unwrap();
         let mut recorded_chowns = 0usize;
         let mut recorded_chmods = 0usize;
-        let (staged_fresh, root_fresh) = prepare_owned_upload_staged_dir_with(
+        let (ctx_fresh, part_fresh, root_fresh) = stage_owned_upload_file_with(
             &fresh_home,
-            owner,
+            &owner,
             "upl_fresh",
+            "fresh.wav",
             &mut |fd, u, g| {
                 assert_eq!((u, g), (owner.uid, owner.gid));
                 recorded_chowns += 1;
                 libc_fchown(fd, u, g)
             },
             &mut |fd, m| {
-                assert_eq!(m, 0o700 as libc::mode_t);
                 recorded_chmods += 1;
                 libc_fchmod(fd, m)
             },
         )
         .unwrap();
-        assert_eq!(recorded_chowns, 4);
-        assert_eq!(recorded_chmods, 4);
-        assert!(staged_fresh.starts_with(&root_fresh));
-        let _ = fs::remove_dir(&staged_fresh);
+        assert_eq!(recorded_chowns, 5); // .imcodes, node, uploads, upl_fresh, .part file
+        assert_eq!(recorded_chmods, 5);
+        drop(part_fresh);
+        ctx_fresh.cleanup_part();
+        assert!(root_fresh.is_dir());
+        assert!(!root_fresh.join("upl_fresh").exists());
 
-        let (staged_dir, uploads_root) = prepare_owned_upload_staged_dir_with(
-            &user_home,
-            owner,
-            "upl_real1",
-            &mut libc_fchown,
-            &mut libc_fchmod,
-        )
-        .unwrap();
-        assert_eq!(
-            fs::metadata(&uploads_root).unwrap().permissions().mode() & 0o777,
-            0o700,
-            "uploads root must be tightened to 0700"
-        );
-        assert_eq!(
-            fs::metadata(&staged_dir).unwrap().permissions().mode() & 0o777,
-            0o700,
-            "per-attachment dir must be 0700"
-        );
+        // Pre-existing target-owned .imcodes (0o755) + node (0o750) keep their modes while loose uploads (0o755) tightens to 0o700.
+        let pre_imcodes = user_home.join(".imcodes");
+        let pre_node = pre_imcodes.join("node");
+        let pre_uploads = pre_node.join("uploads");
+        fs::create_dir_all(&pre_uploads).unwrap();
+        fs::set_permissions(&pre_imcodes, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&pre_node, fs::Permissions::from_mode(0o750)).unwrap();
+        fs::set_permissions(&pre_uploads, fs::Permissions::from_mode(0o755)).unwrap();
 
-        // Staged file fchown failure must immediately unlink the .part file and leave zero leftovers.
+        // Staged file fchown failure immediately unlinks .part AND cleans up newly created upl_* via dirfd.
         let mut staged_file_chown_ok = false;
-        let fchown_err = create_staged_file_in_authorized_dir_with_owner_and_ops(
-            &staged_dir,
+        let fchown_err = stage_owned_upload_file_with(
+            &user_home,
+            &owner,
+            "upl_fail_file_chown",
             "fail_chown.wav",
-            Some(&uploads_root),
-            Some(owner),
             &mut |_, u, g| {
                 assert_eq!((u, g), (owner.uid, owner.gid));
-                staged_file_chown_ok = true;
-                Err(std::io::Error::from_raw_os_error(libc::EPERM))
+                if u == owner.uid && g == owner.gid {
+                    // Fail on the file stage (only upl_fail_file_chown + .part were created after pre_uploads;
+                    // allow first dir fchown, fail on file fchown).
+                    if staged_file_chown_ok {
+                        return Err(std::io::Error::from_raw_os_error(libc::EPERM));
+                    }
+                    staged_file_chown_ok = true;
+                }
+                Ok(())
             },
             &mut libc_fchmod,
         )
         .err()
-        .expect("fchown error must fail closed");
+        .expect("fchown error on staged file must fail closed");
         assert_eq!(fchown_err, "chown_failed");
-        assert!(staged_file_chown_ok);
-        assert_eq!(
-            fs::read_dir(&staged_dir).unwrap().count(),
-            0,
-            "partial .part file must be unlinked on fchown error"
-        );
+        assert!(!pre_uploads.join("upl_fail_file_chown").exists());
 
-        let upload_ctx = EffectiveUploadRoot {
-            root_dir: uploads_root.clone(),
-            home_dir: Some(user_home.clone()),
-            owner: Some(owner),
-        };
-        let (staging_ctx, mut part_file) = create_staged_file_in_authorized_dir_for_root(
-            &staged_dir,
+        // Successful upload commit verifies traversability & readability for owner, tightens uploads -> 0o700, preserves .imcodes/.node modes.
+        let (staging_ctx, mut part_file, uploads_root) = stage_owned_upload_file_with(
+            &user_home,
+            &owner,
+            "upl_real1",
             "c01_hook.wav",
-            Some(&uploads_root),
-            Some(&upload_ctx),
+            &mut libc_fchown,
+            &mut libc_fchmod,
         )
         .unwrap();
+        assert_eq!(fs::metadata(&pre_imcodes).unwrap().permissions().mode() & 0o777, 0o755);
+        assert_eq!(fs::metadata(&pre_node).unwrap().permissions().mode() & 0o777, 0o750);
+        assert_eq!(fs::metadata(&uploads_root).unwrap().permissions().mode() & 0o777, 0o700);
         part_file.write_all(b"RIFFtest").await.unwrap();
         part_file.flush().await.unwrap();
         drop(part_file);
         let (final_path, identity) =
             commit_staged_file_in_authorized_dir(&staging_ctx, "c01_hook.wav", Some(&uploads_root))
                 .unwrap();
-        assert_eq!(
-            fs::metadata(&final_path).unwrap().permissions().mode() & 0o777,
-            0o600
-        );
+        assert_eq!(fs::metadata(&final_path).unwrap().permissions().mode() & 0o777, 0o600);
+        assert!(crate::user_context::unix_path_allows_enter(
+            final_path.parent().unwrap(),
+            owner.uid,
+            owner.gid,
+            &owner.supplementary_gids
+        ));
+        assert_eq!(fs::read(&final_path).unwrap(), b"RIFFtest");
 
-        let entry = AttachmentEntry {
+        let upload_ctx = EffectiveUploadRoot {
+            root_dir: uploads_root.clone(),
+            home_dir: Some(user_home.clone()),
+            owner: Some(owner.clone()),
+        };
+
+        // 4. Post-prepare symlink replacement counterexample:
+        //    (a) Stage upl_swap_commit, then rename uploads -> uploads.moved and symlink uploads -> uploads.moved.
+        //        commit must reject with forbidden_path, cleanup_part must NOT remove moved dir.
+        let (swap_commit_ctx, mut swap_part, swap_root) = stage_owned_upload_file_with(
+            &user_home,
+            &owner,
+            "upl_swap_commit",
+            "swap.wav",
+            &mut libc_fchown,
+            &mut libc_fchmod,
+        )
+        .unwrap();
+        swap_part.write_all(b"swap-data").await.unwrap();
+        swap_part.flush().await.unwrap();
+        drop(swap_part);
+
+        let moved_uploads = pre_node.join("uploads.moved");
+        fs::rename(&swap_root, &moved_uploads).unwrap();
+        std::os::unix::fs::symlink(&moved_uploads, &swap_root).unwrap();
+
+        assert_eq!(
+            commit_staged_file_in_authorized_dir(&swap_commit_ctx, "swap.wav", Some(&swap_root))
+                .unwrap_err(),
+            "forbidden_path"
+        );
+        swap_commit_ctx.cleanup_part();
+        assert!(moved_uploads.join("upl_swap_commit").is_dir());
+
+        //    (b) Delete across symlinked uploads root must refuse and preserve both file & dir!
+        let swapped_entry = AttachmentEntry {
             id: "upl_real1".into(),
             source: "upload".into(),
             server_id: "srv".into(),
@@ -6375,27 +6715,45 @@ mod tests {
             created_at: format_iso8601_utc(1_000),
             expires_at: None,
             expires_at_ms: None,
-            identity: Some(identity),
+            identity: Some(identity.clone()),
         };
-        delete_authorized_file_in_upload_root(&entry, &uploads_root).unwrap();
+        assert_eq!(
+            delete_authorized_file_for_root(&swapped_entry, &upload_ctx).unwrap_err(),
+            "forbidden"
+        );
+        let moved_final = moved_uploads.join("upl_real1").join("c01_hook.wav");
+        assert!(moved_final.is_file(), "original file must remain preserved when uploads root is symlinked");
+        assert!(moved_uploads.join("upl_real1").is_dir());
+
+        //    (c) cleanup_empty_staged_dir must also refuse symlinked upload_root!
+        cleanup_empty_staged_dir(&moved_uploads.join("upl_swap_commit"), &swap_root);
+        assert!(moved_uploads.join("upl_swap_commit").is_dir());
+
+        // Restore real uploads directory and verify real deletion succeeds cleanly.
+        fs::remove_file(&swap_root).unwrap();
+        fs::rename(&moved_uploads, &swap_root).unwrap();
+        fs::remove_dir(&swap_root.join("upl_swap_commit")).unwrap();
+        delete_authorized_file_for_root(&swapped_entry, &upload_ctx).unwrap();
         assert!(!final_path.exists());
-        assert!(!staged_dir.exists());
+        assert!(!uploads_root.join("upl_real1").exists());
         assert!(uploads_root.is_dir(), "uploads root must stay intact after deletion");
 
-        // 3. Symlinked user_home itself is rejected before touching anything inside.
+        // 5. Symlinked user_home itself is rejected before touching anything inside.
         let sym_home = base.join("sym_home");
         std::os::unix::fs::symlink(&user_home, &sym_home).unwrap();
-        let err_home = prepare_owned_upload_staged_dir_with(
+        let err_home = stage_owned_upload_file_with(
             &sym_home,
-            owner,
+            &owner,
             "upl_sym_home",
+            "hook.wav",
             &mut libc_fchown,
             &mut libc_fchmod,
         )
-        .unwrap_err();
+        .err()
+        .expect("symlinked home_dir must fail");
         assert_eq!(err_home, "forbidden_path");
 
-        // 4. Custom explicit destinationDirectory remains intact even when bound_user is set.
+        // 6. Custom explicit destinationDirectory remains intact even when bound_user is set.
         let custom_dest = base.join("custom_dest");
         fs::create_dir_all(&custom_dest).unwrap();
         let state_dir = base.join("state_dir");

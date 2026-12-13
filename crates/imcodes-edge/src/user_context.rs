@@ -194,7 +194,7 @@ pub fn resolve_supplementary_gids(
 }
 
 #[cfg(unix)]
-fn unix_dir_mode_allows_enter(
+pub fn unix_dir_mode_allows_enter(
     meta: &std::fs::Metadata,
     uid: libc::uid_t,
     gid: libc::gid_t,
@@ -217,7 +217,7 @@ fn unix_dir_mode_allows_enter(
 }
 
 #[cfg(unix)]
-fn unix_path_allows_enter(
+pub fn unix_path_allows_enter(
     path: &Path,
     uid: libc::uid_t,
     gid: libc::gid_t,
