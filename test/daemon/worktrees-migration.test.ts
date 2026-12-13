@@ -773,4 +773,268 @@ describe('migrateDaemonWorktrees & CLI `imcodes worktrees migrate`', () => {
     expect(existsSync(sample.repoPath)).toBe(true);
     rmSync(migLock);
   });
+
+  it('recovers interrupted migration when child exits immediately after git worktree move before DB or config write', async () => {
+    const home = makeTempDir('imcodes-wt-crash-');
+    const stateDir = join(home, 'state');
+    const sourceRoot = join(stateDir, 'worktrees');
+    const targetRoot = join(home, 'target-crash');
+    mkdirSync(sourceRoot, { recursive: true });
+
+    const sample = createSampleGitRepoWithWorktree(home, sourceRoot, { taskId: 'tsk_crash' });
+    const db = new DatabaseSync(join(stateDir, 'task-pairs.sqlite'));
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS task_pairs (
+        project TEXT NOT NULL,
+        task_id TEXT NOT NULL,
+        state_json TEXT NOT NULL,
+        updated_at INTEGER NOT NULL,
+        PRIMARY KEY (project, task_id)
+      );
+    `);
+    db.prepare('INSERT INTO task_pairs (project, task_id, state_json, updated_at) VALUES (?, ?, ?, ?)').run(
+      sample.projectName,
+      sample.taskId,
+      JSON.stringify({
+        taskId: sample.taskId,
+        workspace: { kind: 'worktree', path: sample.repoPath, workingDir: sample.repoPath },
+        material: { worktree: sample.repoPath },
+      }),
+      Date.now(),
+    );
+    db.close();
+
+    // Run real child process that crashes (exit 89) after git worktree move succeeds inside verifyMovedWorktree.
+    const crashScript = `
+      import { migrateDaemonWorktrees } from ${JSON.stringify(resolve('src/daemon/worktrees-migration.ts'))};
+      await migrateDaemonWorktrees(
+        { targetRoot: ${JSON.stringify(targetRoot)} },
+        {
+          verifyMovedWorktree: async () => {
+            process.exit(89);
+          },
+        },
+      );
+    `;
+    // Run dedicated node --import tsx subprocess directly so process.exit(89) runs migrateDaemonWorktrees cleanly.
+    const childExit = await new Promise<{ code: number; stderr: string }>((done) => {
+      const child = execFile(
+        process.execPath,
+        ['--import', 'tsx', '--input-type=module', '-e', crashScript],
+        {
+          env: { ...process.env, HOME: home, IMCODES_HOME: stateDir, IMCODES_WORKTREES_ROOT: '' },
+          timeout: 30_000,
+        },
+        (error, _stdout, stderr) => {
+          const code = error && typeof error.code === 'number' ? error.code : (error ? 1 : 0);
+          done({ code, stderr: String(stderr ?? '') });
+        },
+      );
+      child.stdin?.end();
+    });
+    expect(childExit.code).toBe(89);
+
+    const movedRepo = join(targetRoot, sample.projectName, sample.sessionName, sample.assignmentId, 'repo');
+    const journalPath = join(stateDir, 'worktrees-migration-journal.json');
+    expect(existsSync(sample.repoPath)).toBe(false);
+    expect(existsSync(movedRepo)).toBe(true);
+    expect(existsSync(journalPath)).toBe(true);
+    expect(existsSync(join(stateDir, 'config.yaml'))).toBe(false);
+
+    vi.stubEnv('HOME', home);
+    vi.stubEnv('IMCODES_HOME', stateDir);
+    vi.stubEnv('IMCODES_WORKTREES_ROOT', '');
+    delete process.env['IMCODES_WORKTREES_ROOT'];
+
+    // Mark the crashed child's file locks expired so retry can reclaim them (daemon.sock/daemon.lock.json are reclaimed via dead PID).
+    for (const lockFile of [join(stateDir, 'worktrees-migration.lock'), join(sourceRoot, '.supervision-worktree-gc.lock')]) {
+      const parsedLock = JSON.parse(readFileSync(lockFile, 'utf8')) as Record<string, unknown>;
+      writeFileSync(lockFile, JSON.stringify({ ...parsedLock, startedAt: 0 }), 'utf8');
+    }
+
+    // Retry reclaims dead child's locks, completes metadata + SQLite + config.yaml cleanly.
+    const { migrateDaemonWorktrees } = await import('../../src/daemon/worktrees-migration.js');
+    const retryRes = await migrateDaemonWorktrees({ targetRoot });
+    expect(retryRes.ok).toBe(true);
+    expect(retryRes.discovered).toBe(1);
+    expect(retryRes.migrated).toHaveLength(1);
+    expect(retryRes.migrated[0]!.method).toBe('recovered');
+    expect(retryRes.dbUpdatedPairs).toBe(1);
+    expect(retryRes.configUpdated).toBe(true);
+    expect(existsSync(journalPath)).toBe(false);
+    expect(existsSync(sample.metadataPath)).toBe(false);
+
+    const dbAfter = new DatabaseSync(join(stateDir, 'task-pairs.sqlite'));
+    const row = dbAfter.prepare('SELECT state_json FROM task_pairs WHERE task_id = ?').get(sample.taskId) as { state_json: string };
+    dbAfter.close();
+    const parsed = JSON.parse(row.state_json) as { workspace: { path: string; workingDir: string }; material: { worktree: string } };
+    expect(parsed.workspace.path).toBe(movedRepo);
+    expect(parsed.workspace.workingDir).toBe(movedRepo);
+    expect(parsed.material.worktree).toBe(movedRepo);
+  });
+
+  it('preserves dstRepo and untracked data when same-device rollback fails, and keeps pre-existing metadata files intact', async () => {
+    const home = makeTempDir('imcodes-wt-revfail-');
+    const stateDir = join(home, 'state');
+    const sourceRoot = join(stateDir, 'worktrees');
+    const targetRoot = join(home, 'target-revfail');
+    mkdirSync(sourceRoot, { recursive: true });
+
+    vi.stubEnv('HOME', home);
+    vi.stubEnv('IMCODES_HOME', stateDir);
+    vi.stubEnv('IMCODES_WORKTREES_ROOT', '');
+    delete process.env['IMCODES_WORKTREES_ROOT'];
+
+    const sample = createSampleGitRepoWithWorktree(home, sourceRoot, { taskId: 'tsk_revfail' });
+    writeFileSync(join(sample.repoPath, 'untracked-notes.txt'), 'must not lose this\n', 'utf8');
+    const { migrateDaemonWorktrees } = await import('../../src/daemon/worktrees-migration.js');
+
+    // Inject obstacle at srcRepo right after git worktree move succeeds so reverse git move fails.
+    const movedDst = join(targetRoot, sample.projectName, sample.sessionName, sample.assignmentId, 'repo');
+    const failRes = await migrateDaemonWorktrees(
+      { targetRoot, updateConfig: false },
+      {
+        verifyMovedWorktree: async () => {
+          mkdirSync(sample.repoPath, { recursive: true });
+          writeFileSync(join(sample.repoPath, 'blocker.txt'), 'occupied\n', 'utf8');
+          throw new Error('injected_same_device_verify_failure');
+        },
+      },
+    );
+    expect(failRes.ok).toBe(false);
+    expect(failRes.failed).toHaveLength(1);
+    expect(failRes.failed[0]!.error).toContain(movedDst);
+    expect(existsSync(movedDst)).toBe(true);
+    expect(readFileSync(join(movedDst, 'untracked-notes.txt'), 'utf8')).toBe('must not lose this\n');
+    expect(runGit(sample.mainRepo, ['worktree', 'list', '--porcelain'])).toContain(realpathSync(movedDst));
+    expect(existsSync(join(stateDir, 'worktrees-migration-journal.json'))).toBe(true);
+
+    // Clean up failed run obstacle to test pre-existing dstMetadata collision does not delete foreign metadata.json.
+    rmSync(join(stateDir, 'worktrees-migration-journal.json'));
+    const sample2 = createSampleGitRepoWithWorktree(home, sourceRoot, { projectName: 'myproj2', taskId: 'tsk_metaexist' });
+    const foreignDstMeta = join(targetRoot, sample2.projectName, sample2.sessionName, sample2.assignmentId, 'metadata.json');
+    const metaFailRes = await migrateDaemonWorktrees(
+      { sourceRoot, targetRoot, updateConfig: false },
+      {
+        verifyMovedWorktree: async () => {
+          mkdirSync(join(targetRoot, sample2.projectName, sample2.sessionName, sample2.assignmentId), { recursive: true });
+          writeFileSync(foreignDstMeta, '{"foreign":true}', 'utf8');
+        },
+      },
+    );
+    expect(metaFailRes.ok).toBe(false);
+    expect(readFileSync(foreignDstMeta, 'utf8')).toBe('{"foreign":true}');
+  });
+
+  it('mutually excludes concurrent daemon startup via acquireInstanceLock and fails closed on truncated/timed-out/uninspectable process probes', async () => {
+    const home = makeTempDir('imcodes-wt-race-');
+    const stateDir = join(home, 'state');
+    const sourceRoot = join(stateDir, 'worktrees');
+    const targetRoot = join(home, 'target-race');
+    mkdirSync(sourceRoot, { recursive: true });
+
+    vi.stubEnv('HOME', home);
+    vi.stubEnv('IMCODES_HOME', stateDir);
+    vi.stubEnv('IMCODES_WORKTREES_ROOT', '');
+    delete process.env['IMCODES_WORKTREES_ROOT'];
+
+    const sample = createSampleGitRepoWithWorktree(home, sourceRoot, { taskId: 'tsk_race' });
+    const { migrateDaemonWorktrees, probeProcessesInsidePaths } = await import('../../src/daemon/worktrees-migration.js');
+    const { acquireInstanceLock, DaemonInstanceLockError, releaseInstanceLock } = await import('../../src/daemon/instance-lock.js');
+
+    // 1. Synchronization-point race: migration pauses inside locks while daemon startup tries acquireInstanceLock().
+    let notifyLockHeld!: () => void;
+    let releaseMigration!: () => void;
+    const lockHeldPromise = new Promise<void>((resolve) => { notifyLockHeld = resolve; });
+    const waitReleasePromise = new Promise<void>((resolve) => { releaseMigration = resolve; });
+
+    const migPromise = migrateDaemonWorktrees(
+      { targetRoot, dryRun: false },
+      {
+        probeProcessesInside: async () => {
+          notifyLockHeld();
+          await waitReleasePromise;
+          return { ok: true, matches: [] };
+        },
+      },
+    );
+
+    await lockHeldPromise;
+    await expect(acquireInstanceLock({
+      socketPath: join(stateDir, 'daemon.sock'),
+      metadataPath: join(stateDir, 'daemon.lock.json'),
+      pidPath: join(stateDir, 'daemon.pid'),
+    })).rejects.toMatchObject({ code: 'DAEMON_ALREADY_RUNNING' } satisfies Partial<InstanceType<typeof DaemonInstanceLockError>>);
+
+    releaseMigration();
+    const migDone = await migPromise;
+    expect(migDone.ok).toBe(true);
+
+    // Reverse: active daemon instance lock blocks migration before reading/migrating.
+    const sampleBack = join(home, 'target-race-2');
+    const daemonLock = await acquireInstanceLock({
+      socketPath: join(stateDir, 'daemon.sock'),
+      metadataPath: join(stateDir, 'daemon.lock.json'),
+      pidPath: join(stateDir, 'daemon.pid'),
+    });
+    try {
+      const migBlockedByDaemon = await migrateDaemonWorktrees({ targetRoot: sampleBack });
+      expect(migBlockedByDaemon.ok).toBe(false);
+      expect(migBlockedByDaemon.blocked).toBe(true);
+      expect(migBlockedByDaemon.blockers.some((b) => b.kind === 'daemon_running')).toBe(true);
+    } finally {
+      await releaseInstanceLock(daemonLock);
+    }
+
+    // 2. Real subprocess process probes returning partial stdout on timeout and maxBuffer must fail closed.
+    if (process.platform !== 'win32') {
+      const timeoutHelper = join(home, 'fake-lsof-timeout.sh');
+      writeFileSync(timeoutHelper, '#!/bin/sh\nprintf "p99991\\nn/tmp/safe\\n"\nsleep 5\n', { mode: 0o755 });
+      const timeoutRes = await probeProcessesInsidePaths([sample.repoPath], {
+        lsofCommand: timeoutHelper,
+        lsofTimeoutMs: 120,
+      });
+      expect(timeoutRes.ok).toBe(false);
+      if (!timeoutRes.ok) expect(timeoutRes.reason).toContain('lsof_failed');
+
+      const maxBufHelper = join(home, 'fake-lsof-maxbuf.sh');
+      writeFileSync(maxBufHelper, '#!/bin/sh\nprintf "p99992\\nn/tmp/safe\\n"\nprintf "%0200d\\n" 1\n', { mode: 0o755 });
+      const maxBufRes = await probeProcessesInsidePaths([sample.repoPath], {
+        lsofCommand: maxBufHelper,
+        lsofMaxBuffer: 64,
+      });
+      expect(maxBufRes.ok).toBe(false);
+      if (!maxBufRes.ok) expect(maxBufRes.reason).toContain('lsof_failed');
+
+      // Linux /proc probe: live unreadable fd/ fails closed while exited missing PID is ignored.
+      const fakeProc = join(home, 'fake-proc');
+      const livePidDir = join(fakeProc, '4242');
+      const liveFdDir = join(livePidDir, 'fd');
+      mkdirSync(liveFdDir, { recursive: true });
+      symlinkSync('/tmp/safe-cwd', join(livePidDir, 'cwd'));
+      writeFileSync(join(livePidDir, 'stat'), '4242 (node) S 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 100 0 0\n');
+      // Reaped/zombie pid with vanished cwd/fd must be ignored cleanly rather than failing closed.
+      const exitedDir = join(fakeProc, '4243');
+      mkdirSync(exitedDir, { recursive: true });
+      writeFileSync(join(exitedDir, 'stat'), '4243 (node) Z 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 100 0 0\n');
+
+      chmodSync(liveFdDir, 0o000);
+      try {
+        const procBlocked = await probeProcessesInsidePaths([sample.repoPath], { procRoot: fakeProc });
+        // Note: as root (uid=0 in some CI containers) chmod 0o000 is bypassed; check non-root real permission failure.
+        if (typeof process.getuid === 'function' && process.getuid() !== 0) {
+          expect(procBlocked.ok).toBe(false);
+          if (!procBlocked.ok) expect(procBlocked.reason).toContain('proc_fd_uninspectable');
+        }
+      } finally {
+        chmodSync(liveFdDir, 0o755);
+      }
+
+      // Restore readable fd and verify live open fd match works + missing fd ignores cleanly.
+      symlinkSync(sample.mainRepo, join(liveFdDir, '3'));
+      const matched = await probeProcessesInsidePaths([sample.mainRepo], { procRoot: fakeProc });
+      expect(matched.ok).toBe(true);
+      if (matched.ok) expect(matched.matches.some((m) => m.pid === 4242)).toBe(true);
+    }
+  });
 });
