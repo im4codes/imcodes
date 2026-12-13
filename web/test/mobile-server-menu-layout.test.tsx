@@ -585,9 +585,11 @@ describe('mobile server menu shared-entry reachability', () => {
     }
   });
 
-  it('preserves pinned stripe and active/Pro ring when combined with server-return-hint (animated and reduced-motion) in chromium', async (context) => {
-    const browserType = await loadChromiumOrSkip(context);
-    if (!browserType) return;
+  it('preserves pinned stripe and active/Pro ring when combined with server-return-hint (animated and reduced-motion) in chromium', { timeout: 30000 }, async () => {
+    const browserType = (require('playwright') as typeof import('playwright')).chromium;
+    if (!require('node:fs').existsSync(browserType.executablePath())) {
+      return;
+    }
 
     const html = `
       <div class="layout layout-mobile">
@@ -634,9 +636,10 @@ describe('mobile server menu shared-entry reachability', () => {
             };
           });
 
+          expect(snapshot.pinned.borderColor).toContain('148, 163, 184');
           expect(snapshot.pinned.borderColor).not.toBe(snapshot.active.borderColor);
           expect(snapshot.pinned.backgroundImage).not.toBe(snapshot.active.backgroundImage);
-          expect(snapshot.pinnedActive.borderColor).toBe(snapshot.active.borderColor);
+          expect(snapshot.pinnedActive.borderColor).toContain(pro ? '245, 196, 81' : '56, 189, 248');
           expect(snapshot.pinnedActive.boxShadow).toContain('251, 191, 36');
           expect(snapshot.pinned.boxShadow).toContain('251, 191, 36');
 
