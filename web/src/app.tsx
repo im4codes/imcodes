@@ -303,7 +303,7 @@ import {
   PRE_ASK_FLUSH_REORDER_WINDOW_MS,
   extractToolResultIdentity,
   isHumanUserMessage,
-  isNonBlockingAskQuestion,
+  isInteractiveNonBlockingAskEvent,
   isStaleLiveAskQuestionEvent,
   readUserMessageAskToolUseId,
   resolveSnapshotAskEventTs,
@@ -9877,7 +9877,10 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       if (typeof q.toolUseId !== 'string') continue;
       const eventId = typeof q.eventId === 'string' && q.eventId.trim().length > 0 ? q.eventId.trim() : undefined;
       const cardKey = getPendingQuestionKey(sessionName, q.toolUseId, eventId);
-      if (!desiredByKey.has(cardKey)) desiredByKey.set(cardKey, q);
+      const existing = desiredByKey.get(cardKey);
+      if (!existing || (!existing.nonBlocking && q.nonBlocking)) {
+        desiredByKey.set(cardKey, q);
+      }
     }
     const answeredToolIds = snapshot.answeredToolIds;
     const completedToolIds = snapshot.completedToolIds;
@@ -11171,7 +11174,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         if (event.type === 'ask.question' || (isAskToolCall && liveAskQuestions && liveAskQuestions.length > 0)) {
           const normalizedQuestions = liveAskQuestions ?? [];
           const toolUseId = resolveAskQuestionEventToolUseId(event);
-          const nonBlockingAsk = isNonBlockingAskQuestion(event);
+          const nonBlockingAsk = isInteractiveNonBlockingAskEvent(event);
           const eventId = typeof event.eventId === 'string' && event.eventId.trim().length > 0
             ? event.eventId.trim()
             : undefined;
@@ -11210,10 +11213,10 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                     ...(eventId ? { eventId } : {}),
                     questions: normalizedQuestions,
                     ...(typeof event.payload.waitMs === 'number' ? { waitMs: event.payload.waitMs } : {}),
-                    ...(isNonBlockingAskQuestion(event) ? { nonBlocking: true } : {}),
+                    ...(nonBlockingAsk ? { nonBlocking: true } : {}),
                   });
                   updatedExisting = true;
-                } else if (!existing.nonBlocking && !isNonBlockingAskQuestion(event) && existing.sessionName === event.sessionId) {
+                } else if (!existing.nonBlocking && !nonBlockingAsk && existing.sessionName === event.sessionId) {
                   pendingQuestionAtMapRef.current.delete(existingKey);
                   pendingQuestionEventTsMapRef.current.delete(existingKey);
                   askQuestionMetaByKeyRef.current.delete(existingKey);
@@ -11232,7 +11235,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                   ...(eventId ? { eventId } : {}),
                   questions: normalizedQuestions,
                   ...(typeof event.payload.waitMs === 'number' ? { waitMs: event.payload.waitMs } : {}),
-                    ...(isNonBlockingAskQuestion(event) ? { nonBlocking: true } : {}),
+                  ...(nonBlockingAsk ? { nonBlocking: true } : {}),
                 });
               }
               return next;
@@ -11240,7 +11243,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           }
           const notificationKey = JSON.stringify([targetServerId, cardKey]);
           const notified = notifiedAsyncQuestionsRef.current;
-          const nonBlocking = isNonBlockingAskQuestion(event);
+          const nonBlocking = nonBlockingAsk;
           if (!suppressAskPopup && (!nonBlocking || (!isDismissed && !notified.has(notificationKey)))) {
             if (nonBlocking) {
               notified.add(notificationKey);

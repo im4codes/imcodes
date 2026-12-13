@@ -288,7 +288,7 @@ function emitClaudeToolCallBlock(
   if (!block.name) return;
   const resolvedAsk = resolveAskQuestionToolCall(block.name, block.input);
   if (resolvedAsk) {
-    const { canonicalToolName, questions } = resolvedAsk;
+    const { canonicalToolName, questions, isMcpAskUser } = resolvedAsk;
     if (questions.length > 0 || canonicalToolName === 'AskUserQuestion') {
       if (hasSurfacedAskToolId(ctx, sessionName, block.id)) {
         return;
@@ -297,6 +297,7 @@ function emitClaudeToolCallBlock(
       pushEmit(out, sessionName, 'ask.question', {
         toolUseId: block.id,
         questions,
+        ...(isMcpAskUser ? { nonBlocking: true } : {}),
       }, {
         source: 'daemon',
         confidence: 'high',

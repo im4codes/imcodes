@@ -780,7 +780,7 @@ if (typeof (timelineEmitter as { on?: (cb: (e: { type?: string; sessionId?: stri
   timelineEmitter.on((event) => {
     if (event.type === 'ask.question' && typeof event.sessionId === 'string') {
       const tid = typeof event.payload?.toolUseId === 'string' ? event.payload.toolUseId : undefined;
-      if (tid && event.payload?.nonBlocking === true && isCodexAsyncQuestionId(tid)) {
+      if (tid && event.payload?.nonBlocking === true) {
         askAnswerLedger.recordAsyncQuestion(
           event.sessionId, tid, normalizeAskQuestionsPayload(event.payload.questions).map(q => q.question).join('\n'),
         );
@@ -5564,6 +5564,7 @@ type SendAuthorityBinding = { current?: ProcessSharedMachineBinding };
 interface InternalAskAnswerMetadata {
   askToolUseId?: string;
   askAnswerCommandId?: string;
+  providerText?: string;
 }
 
 async function handleSend(
@@ -6946,12 +6947,17 @@ async function handleSendBound(
       // `aliasAudit` must ride the metadata, not just the immediate emit: a
       // queued/resent message emits its user.message later from session-manager,
       // which can only anchor what the entry carries.
-      const hasAskMeta = Boolean(internalAskMetadata?.askToolUseId || internalAskMetadata?.askAnswerCommandId);
-      const sendMetadata = (sharedActor || sharedMachineAuthority || ownerMachineAuthority || aliasProviderText || aliasAudit || requestedDeliveryMode || targetMachineNodeId || hasAskMeta)
+      const hasAskMeta = Boolean(
+        internalAskMetadata?.askToolUseId
+        || internalAskMetadata?.askAnswerCommandId
+        || internalAskMetadata?.providerText,
+      );
+      const effectiveProviderText = aliasProviderText ?? internalAskMetadata?.providerText;
+      const sendMetadata = (sharedActor || sharedMachineAuthority || ownerMachineAuthority || effectiveProviderText || aliasAudit || requestedDeliveryMode || targetMachineNodeId || hasAskMeta)
         ? {
             ...(sharedActor ? { sharedActor } : {}),
             ...liveCommandAuthorities(),
-            ...(aliasProviderText ? { providerText: aliasProviderText } : {}),
+            ...(effectiveProviderText ? { providerText: effectiveProviderText } : {}),
             ...(aliasAudit ? { aliasAudit } : {}),
             ...(requestedDeliveryMode ? { deliveryMode: requestedDeliveryMode } : {}),
             ...(targetMachineNodeId ? { targetMachineNodeId } : {}),
@@ -10169,10 +10175,26 @@ async function handleAskAnswer(cmd: Record<string, unknown>, serverLink: ServerL
 
   if (toolUseId) {
     if (!isCodexAsyncQuestionId(toolUseId)) {
-      const latestQuestionId = askAnswerLedger.getLatestQuestion(sessionName);
-      if (latestQuestionId && latestQuestionId !== toolUseId) {
-        fail(ASK_ANSWER_ACK_ERRORS.QUESTION_MISMATCH);
-        return;
+      const record = getSession(sessionName);
+      const isTransportSession = record?.runtimeType === 'transport'
+        || (typeof record?.agentType === 'string' && isTransportAgent(record.agentType));
+      let asyncPrompt = askAnswerLedger.getAsyncQuestion(sessionName, toolUseId);
+      if (asyncPrompt === undefined && isTransportSession) {
+        const recovered = await recoverPersistedAsyncQuestion(sessionName, toolUseId);
+        if (recovered === 'answered') {
+          fail(ASK_ANSWER_ACK_ERRORS.QUESTION_MISMATCH);
+          return;
+        }
+        if (recovered !== null) {
+          asyncPrompt = recovered;
+        }
+      }
+      if (asyncPrompt === undefined) {
+        const latestQuestionId = askAnswerLedger.getLatestQuestion(sessionName);
+        if (latestQuestionId && latestQuestionId !== toolUseId) {
+          fail(ASK_ANSWER_ACK_ERRORS.QUESTION_MISMATCH);
+          return;
+        }
       }
     }
     if (commandId && !askAnswerLedger.claimQuestion(sessionName, toolUseId, commandId)) {
@@ -10213,6 +10235,26 @@ async function handleAskAnswer(cmd: Record<string, unknown>, serverLink: ServerL
   }
 }
 
+async function recoverPersistedAsyncQuestion(
+  sessionName: string,
+  toolUseId: string,
+): Promise<string | null | 'answered'> {
+  const cached = askAnswerLedger.getAsyncQuestion(sessionName, toolUseId);
+  if (cached !== undefined) return cached;
+  // A nonBlocking question remains answerable after the daemon reconnects/restarts.
+  // Bind to the exact persisted session and card, including previous answer echoes.
+  const history = await timelineStore.readByTypesPreferred(sessionName, ['ask.question', 'user.message'], { limit: 5_000 });
+  const question = history.find(event => event.type === 'ask.question'
+    && event.payload.nonBlocking === true && event.payload.toolUseId === toolUseId);
+  if (!question) return null;
+  if (history.some(event => event.type === 'user.message' && event.payload.askToolUseId === toolUseId)) {
+    return 'answered';
+  }
+  const prompt = normalizeAskQuestionsPayload(question.payload.questions).map(q => q.question).join('\n');
+  askAnswerLedger.recordAsyncQuestion(sessionName, toolUseId, prompt);
+  return prompt;
+}
+
 async function deliverAskAnswer(
   sessionName: string,
   answer: string,
@@ -10238,30 +10280,40 @@ async function deliverAskAnswer(
   const record = getSession(sessionName);
   const isTransportSession = record?.runtimeType === 'transport'
     || (typeof record?.agentType === 'string' && isTransportAgent(record.agentType));
-  if (isCodexAsyncQuestionId(toolUseId)) {
-    if (!isTransportSession || record?.agentType !== 'codex-sdk') return 'question_mismatch';
-    if (!commandId) return 'delivery_failed';
+  const isCodexAsync = isCodexAsyncQuestionId(toolUseId);
+  const cachedAsyncPrompt = toolUseId ? askAnswerLedger.getAsyncQuestion(sessionName, toolUseId) : undefined;
+  if (isCodexAsync || cachedAsyncPrompt !== undefined) {
+    if (isCodexAsync && (!isTransportSession || record?.agentType !== 'codex-sdk')) return 'question_mismatch';
+    if (!isTransportSession) return 'question_mismatch';
+    if (isCodexAsync && !commandId) return 'delivery_failed';
     if (!answer.trim()) return 'empty';
-    let prompt = askAnswerLedger.getAsyncQuestion(sessionName, toolUseId);
+    let prompt = cachedAsyncPrompt;
     if (prompt === undefined) {
-      // A question remains answerable after the daemon reconnects/restarts. Bind
-      // to the exact persisted session and card, including previous answer echoes.
-      const history = await timelineStore.readByTypesPreferred(sessionName, ['ask.question', 'user.message'], { limit: 5_000 });
-      const question = history.find(event => event.type === 'ask.question'
-        && event.payload.nonBlocking === true && event.payload.toolUseId === toolUseId);
-      if (!question) return 'question_mismatch';
-      if (history.some(event => event.type === 'user.message' && event.payload.askToolUseId === toolUseId)) {
-        return 'question_mismatch';
-      }
-      prompt = normalizeAskQuestionsPayload(question.payload.questions).map(q => q.question).join('\n');
-      askAnswerLedger.recordAsyncQuestion(sessionName, toolUseId, prompt);
+      if (!toolUseId) return 'question_mismatch';
+      const recovered = await recoverPersistedAsyncQuestion(sessionName, toolUseId);
+      if (recovered === null || recovered === 'answered') return 'question_mismatch';
+      prompt = recovered;
     }
+    const providerText = `Answer to your earlier question(s):\n${prompt}\n\n${answer}`;
     const runtime = getTransportRuntime(sessionName);
-    if (!runtime?.providerSessionId) return 'delivery_failed';
-    const result = runtime.send(answer, commandId, undefined, undefined, {
+    if (!runtime?.providerSessionId) {
+      if (isCodexAsync) return 'delivery_failed';
+      await handleSend({
+        sessionName,
+        text: answer,
+        ...(authority.sharedActor ? { sharedActor: authority.sharedActor } : {}),
+        ...authority.liveCommandAuthorities(),
+      }, serverLink, {
+        ...(toolUseId ? { askToolUseId: toolUseId } : {}),
+        ...(commandId ? { askAnswerCommandId: commandId } : {}),
+        providerText,
+      });
+      return ASK_ANSWER_DELIVERY.SENT;
+    }
+    const result = runtime.send(answer, commandId ?? `ask-${Date.now()}`, undefined, undefined, {
       ...(authority.sharedActor ? { sharedActor: authority.sharedActor } : {}),
       ...authority.liveCommandAuthorities(),
-      providerText: `Answer to your earlier question(s):\n${prompt}\n\n${answer}`,
+      providerText,
       timelineCommitted: true,
       // Ordinary native append respects synchronous-question fences and
       // queues on unsupported/stale admission without cancelling any turn.

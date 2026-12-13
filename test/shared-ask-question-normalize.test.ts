@@ -8,6 +8,7 @@ import {
   getDefaultAskQuestionSelections,
   isAskQuestionToolCallPayload,
   isAskQuestionToolName,
+  isMcpAskUserToolCallPayload,
   isRecommendedAskOption,
   normalizeAskQuestionsPayload,
   parseAskQuestionAnswers,
@@ -789,5 +790,28 @@ describe('shared ask-question normalization', () => {
       answer: longLabel,
       summaryLabel: `${'A'.repeat(57)}...`,
     });
+  });
+
+  it('distinguishes strict MCP ask_user payloads from blocking native ask tools and non-ask MCP tools', () => {
+    const validQuestions = [{ question: 'Deploy target?', options: [{ label: 'Staging' }, { label: 'Prod' }] }];
+    expect(isMcpAskUserToolCallPayload({ tool: 'mcp__imcodes-memory__ask_user', input: { questions: validQuestions } })).toBe(true);
+    expect(isMcpAskUserToolCallPayload({
+      tool: 'MCP Tool ask_user',
+      input: { ServerName: 'imcodes-memory', ToolName: 'ask_user', Arguments: { questions: validQuestions } },
+    })).toBe(true);
+    expect(isMcpAskUserToolCallPayload({
+      tool: 'call_mcp_tool',
+      input: { ServerName: 'imcodes-memory', ToolName: 'ask_user', Arguments: { questions: validQuestions } },
+    })).toBe(true);
+
+    // Blocking native tools, invalid schemas, empty inputs, and non-ask MCP tools return false
+    expect(isMcpAskUserToolCallPayload({ tool: 'AskUserQuestion', input: { questions: validQuestions } })).toBe(false);
+    expect(isMcpAskUserToolCallPayload({ tool: 'Run ask_question', input: { question: 'Proceed?', options: ['Yes', 'No'] } })).toBe(false);
+    expect(isMcpAskUserToolCallPayload({ tool: 'mcp__imcodes-memory__ask_user', input: { questions: [] } })).toBe(false);
+    expect(isMcpAskUserToolCallPayload({ tool: 'mcp__imcodes-memory__ask_user', input: { question: 'Invalid top-level' } })).toBe(false);
+    expect(isMcpAskUserToolCallPayload({
+      tool: 'call_mcp_tool',
+      input: { ServerName: 'imcodes-memory', ToolName: 'search_memory', Arguments: { query: 'test' } },
+    })).toBe(false);
   });
 });

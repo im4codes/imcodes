@@ -119,7 +119,7 @@ import {
   normalizeAskQuestionsPayload,
   resolveAskQuestionEventToolUseId,
 } from '@shared/ask-question-normalize.js';
-import { isNonBlockingAskQuestion, resolveAskQuestionAnswerMap } from '../find-pending-question.js';
+import { isInteractiveNonBlockingAskEvent, resolveAskQuestionAnswerMap } from '../find-pending-question.js';
 import { parseDelegationProtocolMessage } from '@shared/agent-delegation-markers.js';
 import { CHAT_MESSAGE_ORIGINS, classifyUserMessageOrigin } from '@shared/chat-message-origin.js';
 import { TIMELINE_DELETE_ERROR_CODES } from '@shared/timeline-protocol.js';
@@ -7619,11 +7619,11 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
                   />
                 );
               }
-              return <ChatEvent key={item.key} event={item.event!} visible={visible} sessionName={sessionId ?? undefined} sessions={sessions} taskPairMergedEvents={item.taskPairMergedEvents} onPathClick={pathClickHandler} onCloudDocClick={cloudDocClickHandler} onRemoteDesktopClick={remoteDesktopClickHandler} onRemoteDesktopQuote={remoteDesktopQuoteHandler} onUrlClick={urlClickHandler} onFileChangeOpen={fileChangeOpenHandler} onDownload={downloadHandler} onHtmlPreview={htmlPreviewHandler} onImagePreview={imagePreviewHandler} onOpenLocalWebPreview={onOpenLocalWebPreview} serverId={serverId} onResendFailed={onResendFailed} isPendingAskQuestion={(isDockedPendingAsk && activeAskQuestionEventId === item.event!.eventId) || (!preview && isNonBlockingAskQuestion(item.event!) && !askAnswerMap.has(item.event!.eventId))} answeredText={askAnswerMap.get(item.event!.eventId)} onAskAnswer={handleTimelineAskAnswer} />;
+              return <ChatEvent key={item.key} event={item.event!} visible={visible} sessionName={sessionId ?? undefined} sessions={sessions} taskPairMergedEvents={item.taskPairMergedEvents} onPathClick={pathClickHandler} onCloudDocClick={cloudDocClickHandler} onRemoteDesktopClick={remoteDesktopClickHandler} onRemoteDesktopQuote={remoteDesktopQuoteHandler} onUrlClick={urlClickHandler} onFileChangeOpen={fileChangeOpenHandler} onDownload={downloadHandler} onHtmlPreview={htmlPreviewHandler} onImagePreview={imagePreviewHandler} onOpenLocalWebPreview={onOpenLocalWebPreview} serverId={serverId} onResendFailed={onResendFailed} isPendingAskQuestion={(isDockedPendingAsk && activeAskQuestionEventId === item.event!.eventId) || (!preview && isInteractiveNonBlockingAskEvent(item.event!) && !askAnswerMap.has(item.event!.eventId))} answeredText={askAnswerMap.get(item.event!.eventId)} onAskAnswer={handleTimelineAskAnswer} />;
             }
             return (
               <div key={item.key} class="chat-linked-event-group">
-                <ChatEvent event={item.event!} visible={visible} sessionName={sessionId ?? undefined} sessions={sessions} onPathClick={pathClickHandler} onCloudDocClick={cloudDocClickHandler} onRemoteDesktopClick={remoteDesktopClickHandler} onRemoteDesktopQuote={remoteDesktopQuoteHandler} onUrlClick={urlClickHandler} onFileChangeOpen={fileChangeOpenHandler} onDownload={downloadHandler} onHtmlPreview={htmlPreviewHandler} onImagePreview={imagePreviewHandler} onOpenLocalWebPreview={onOpenLocalWebPreview} serverId={serverId} onResendFailed={onResendFailed} isPendingAskQuestion={(isDockedPendingAsk && activeAskQuestionEventId === item.event!.eventId) || (!preview && isNonBlockingAskQuestion(item.event!) && !askAnswerMap.has(item.event!.eventId))} answeredText={askAnswerMap.get(item.event!.eventId)} onAskAnswer={handleTimelineAskAnswer} />
+                <ChatEvent event={item.event!} visible={visible} sessionName={sessionId ?? undefined} sessions={sessions} onPathClick={pathClickHandler} onCloudDocClick={cloudDocClickHandler} onRemoteDesktopClick={remoteDesktopClickHandler} onRemoteDesktopQuote={remoteDesktopQuoteHandler} onUrlClick={urlClickHandler} onFileChangeOpen={fileChangeOpenHandler} onDownload={downloadHandler} onHtmlPreview={htmlPreviewHandler} onImagePreview={imagePreviewHandler} onOpenLocalWebPreview={onOpenLocalWebPreview} serverId={serverId} onResendFailed={onResendFailed} isPendingAskQuestion={(isDockedPendingAsk && activeAskQuestionEventId === item.event!.eventId) || (!preview && isInteractiveNonBlockingAskEvent(item.event!) && !askAnswerMap.has(item.event!.eventId))} answeredText={askAnswerMap.get(item.event!.eventId)} onAskAnswer={handleTimelineAskAnswer} />
                 {linkedEvents.map((linkedEvent) => (
                   <ChatEvent
                     key={linkedEvent.eventId}
@@ -7643,7 +7643,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
                     onOpenLocalWebPreview={onOpenLocalWebPreview}
                     serverId={serverId}
                     onResendFailed={onResendFailed}
-                    isPendingAskQuestion={(isDockedPendingAsk && activeAskQuestionEventId === linkedEvent.eventId) || (!preview && isNonBlockingAskQuestion(linkedEvent) && !askAnswerMap.has(linkedEvent.eventId))}
+                    isPendingAskQuestion={(isDockedPendingAsk && activeAskQuestionEventId === linkedEvent.eventId) || (!preview && isInteractiveNonBlockingAskEvent(linkedEvent) && !askAnswerMap.has(linkedEvent.eventId))}
                     answeredText={askAnswerMap.get(linkedEvent.eventId)}
                     onAskAnswer={handleTimelineAskAnswer}
                   />
@@ -9839,7 +9839,7 @@ const AskQuestionTimelineCard = memo(function AskQuestionTimelineCard({
       data-event-id={event.eventId}
       data-ask-state={isInteractive ? 'pending' : isUnansweredDismissal ? 'unanswered' : 'answered'}
     >
-      {isInteractive && isNonBlockingAskQuestion(event) && (
+      {isInteractive && isInteractiveNonBlockingAskEvent(event) && (
         <div class="ask-status ask-status-retained">{t('askQuestion.nonBlocking')}</div>
       )}
       {displayQuestions.length === 0 ? (

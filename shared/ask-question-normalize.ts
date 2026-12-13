@@ -536,21 +536,36 @@ function selectStrictAskInputCandidate(
   return undefined;
 }
 
-export function isAskQuestionToolCallPayload(
+export function resolveAskQuestionToolCallPayload(
   payload: Record<string, unknown> | undefined,
   fallbackText?: string,
-): boolean {
-  if (!payload || typeof payload !== 'object') return false;
+): ResolvedAskQuestionToolCall | null {
+  if (!payload || typeof payload !== 'object') return null;
   if (isAskQuestionToolName(payload.tool)) {
     const candidate = selectStrictAskInputCandidate(payload, fallbackText);
     const parsedWrapper = parseJsonPlainObject(candidate);
     if (parsedWrapper && isCallMcpWrapperRecord(parsedWrapper)) {
-      return resolveAskQuestionToolCall(payload.tool, candidate) !== null;
+      return resolveCallMcpWrapperRecord(parsedWrapper, payload.tool);
     }
-    return true;
+    return resolveAskQuestionToolCall(payload.tool, candidate);
   }
-  if (!isCallMcpToolName(payload.tool)) return false;
-  return resolveAskQuestionToolCall(payload.tool, selectStrictAskInputCandidate(payload, fallbackText)) !== null;
+  if (!isCallMcpToolName(payload.tool)) return null;
+  return resolveAskQuestionToolCall(payload.tool, selectStrictAskInputCandidate(payload, fallbackText));
+}
+
+export function isAskQuestionToolCallPayload(
+  payload: Record<string, unknown> | undefined,
+  fallbackText?: string,
+): boolean {
+  return resolveAskQuestionToolCallPayload(payload, fallbackText) !== null;
+}
+
+export function isMcpAskUserToolCallPayload(
+  payload: Record<string, unknown> | undefined,
+  fallbackText?: string,
+): boolean {
+  const resolved = resolveAskQuestionToolCallPayload(payload, fallbackText);
+  return resolved?.isMcpAskUser === true && resolved.questions.length > 0;
 }
 
 export function normalizeAskQuestionsPayload(raw: unknown): AskQuestionItem[] {

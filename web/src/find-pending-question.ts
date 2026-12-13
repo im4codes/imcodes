@@ -2,6 +2,7 @@ import { isUserVisible } from './util/isUserVisible.js';
 import {
   extractAskQuestionsFromToolCallPayload,
   isAskQuestionToolCallPayload,
+  isMcpAskUserToolCallPayload,
   normalizeAskQuestionsPayload,
   resolveAskQuestionEventToolUseId,
 } from '@shared/ask-question-normalize.js';
@@ -172,6 +173,16 @@ export function isNonBlockingAskQuestion(event: MinimalEvent): boolean {
   return event.type === 'ask.question' && (event.payload?.nonBlocking === true || isCodexAsyncQuestionId(event.payload?.toolUseId));
 }
 
+export function isAsyncFallbackMcpAskToolCall(event: MinimalEvent): boolean {
+  return event.type === 'tool.call'
+    && event.payload?._toolFailed !== true
+    && isMcpAskUserToolCallPayload(event.payload);
+}
+
+export function isInteractiveNonBlockingAskEvent(event: MinimalEvent): boolean {
+  return isNonBlockingAskQuestion(event) || isAsyncFallbackMcpAskToolCall(event);
+}
+
 /**
  * Async questions close on an explicitly correlated answer, OR expire for modal
  * re-surfacing once the human has clearly moved on in the conversation or the
@@ -195,11 +206,13 @@ export function findPendingAsyncQuestions(
     const event = events[index];
     if (event.hidden) continue;
 
-    if (isNonBlockingAskQuestion(event)) {
+    if (isInteractiveNonBlockingAskEvent(event)) {
       const toolUseId = resolveAskQuestionEventToolUseId(event);
       if (toolUseId && !seen.has(toolUseId)) {
         seen.add(toolUseId);
-        const questions = normalizeAskQuestionsPayload(event.payload?.questions);
+        const questions = event.type === 'tool.call'
+          ? extractAskQuestionsFromToolCallPayload(event.payload)
+          : normalizeAskQuestionsPayload(event.payload?.questions);
         if (questions.length > 0) {
           const expiredByTurn = humanUsersAfter >= 2 || sawHumanWithCompletedTurnAfter;
           const anchorTs = explicitNow !== undefined && maxLaterTs !== undefined
@@ -437,7 +450,7 @@ export function resolveAskQuestionAnswerMap(
       continue;
     }
 
-    if (isNonBlockingAskQuestion(event)) {
+    if (isInteractiveNonBlockingAskEvent(event)) {
       explicitAsyncAnswers ??= readExplicitAskAnswers(events);
       const answer = explicitAsyncAnswers.get(toolUseId);
       if (answer) answers.set(event.eventId, answer);

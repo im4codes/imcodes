@@ -2729,6 +2729,8 @@ describe('transport-relay (timeline-emitter based)', () => {
 
       const askCalls = emitMock.mock.calls.filter((c) => c[1] === 'ask.question');
       expect(askCalls).toHaveLength(1);
+      expect(askCalls[0][2].waitMs).toBe(120_000);
+      expect(askCalls[0][2].nonBlocking).toBeUndefined();
       expect(askCalls[0][2].questions).toEqual([{
         question: 'Which region?',
         options: [{ label: 'US' }, { label: 'EU' }],
@@ -2806,6 +2808,10 @@ describe('transport-relay (timeline-emitter based)', () => {
       const askCalls = emitMock.mock.calls.filter((c) => c[1] === 'ask.question');
       expect(askCalls).toHaveLength(4);
       expect(askCalls.map((c) => c[2].toolUseId)).toEqual(['mcp-ask-0', 'mcp-ask-1', 'mcp-ask-2', 'mcp-wrap-1']);
+      for (const call of askCalls) {
+        expect(call[2].nonBlocking).toBe(true);
+        expect(call[2].waitMs).toBeUndefined();
+      }
       expect(emitMock.mock.calls.filter((c) => c[1] === 'tool.call')).toHaveLength(0);
       expect(emitMock.mock.calls.filter((c) => c[1] === 'tool.result')).toHaveLength(0);
 
@@ -2915,7 +2921,10 @@ describe('transport-relay (timeline-emitter based)', () => {
         'call-stream-summary-then-questions',
         'call-wrap-summary',
       ]);
-      expect(askCalls[0][2].waitMs).toBe(120_000);
+      expect(askCalls[0][2].nonBlocking).toBe(true);
+      expect(askCalls[0][2].waitMs).toBeUndefined();
+      expect(askCalls[1][2].nonBlocking).toBe(true);
+      expect(askCalls[2][2].nonBlocking).toBe(true);
       expect(askCalls[0][2].questions).toHaveLength(2);
       expect(emitMock.mock.calls.filter((c) => c[1] === 'tool.call')).toHaveLength(0);
       expect(emitMock.mock.calls.filter((c) => c[1] === 'tool.result')).toHaveLength(0);

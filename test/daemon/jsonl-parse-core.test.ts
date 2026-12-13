@@ -412,6 +412,7 @@ describe('jsonl-parse-core', () => {
       });
       expect(typesOf(emits)).toEqual(['ask.question']);
       expect(emits[0].payload.toolUseId).toBe(call.id);
+      expect(emits[0].payload.nonBlocking).toBe(true);
     }
 
     // Rejected ask_user inputs ({ questions: [] }, { question: 'Choose' }, string options) fail closed
@@ -556,6 +557,9 @@ describe('jsonl-parse-core', () => {
     });
     expect(typesOf(mcpToolEmits)).toEqual(['ask.question', 'ask.question', 'ask.question', 'tool.call', 'tool.result']);
     expect(mcpToolEmits[0].payload.toolUseId).toBe('call_9924740466854945939');
+    expect(mcpToolEmits[0].payload.nonBlocking).toBe(true);
+    expect(mcpToolEmits[1].payload.nonBlocking).toBe(true);
+    expect(mcpToolEmits[2].payload.nonBlocking).toBe(true);
     expect(mcpToolEmits[0].payload.questions).toEqual([{
       question: 'Proceed via MCP Tool?',
       options: [{ label: 'Yes (Recommended)' }, { label: 'No' }],

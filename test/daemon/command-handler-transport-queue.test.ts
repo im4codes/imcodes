@@ -1299,6 +1299,88 @@ describe('handleWebCommand transport queue behavior', () => {
       }
     });
 
+    it('delivers non-Codex nonBlocking MCP ask_user answers across sessions and after daemon restart without mismatch', async () => {
+      getSessionMock.mockReturnValue({
+        name: 'deck_transport_brain', agentType: 'agy-sdk', runtimeType: 'transport',
+      });
+      const send = vi.fn(() => 'sent');
+      const cancel = vi.fn(async () => {});
+      const resolvePendingQuestion = vi.fn(() => 'mismatch');
+      getProviderMock.mockReturnValue({ id: 'agy-sdk', resolvePendingQuestion });
+      getTransportRuntimeMock.mockReturnValue({ providerSessionId: 'route-agy', send, cancel });
+
+      const q1 = 'call_mcp_agy_1';
+      const q2 = 'call_mcp_agy_2';
+      recordSurfacedAskQuestionForTests('deck_transport_brain', q1, 'Deploy target?');
+      recordSurfacedAskQuestionForTests('deck_transport_brain', q2, 'Rollback strategy?');
+      recordSurfacedAskQuestionForTests('deck_transport_brain', 'blocking_sync_newer');
+
+      handleWebCommand({ type: ASK_ANSWER_COMMAND, sessionName: 'deck_transport_brain', toolUseId: q1, commandId: 'mcp-ans-1', answer: 'Staging' }, serverLink as any);
+      await flushAsync();
+      handleWebCommand({ type: ASK_ANSWER_COMMAND, sessionName: 'deck_transport_brain', toolUseId: q1, commandId: 'mcp-dup-1', answer: 'Prod' }, serverLink as any);
+      handleWebCommand({ type: ASK_ANSWER_COMMAND, sessionName: 'deck_transport_brain', toolUseId: q2, commandId: 'mcp-ans-2', answer: 'Blue/Green' }, serverLink as any);
+      await flushAsync();
+
+      expect(send).toHaveBeenCalledTimes(2);
+      expect(send.mock.calls[0]).toEqual(['Staging', 'mcp-ans-1', undefined, undefined,
+        expect.objectContaining({
+          deliveryMode: MEMORY_MCP_SEND_DELIVERY_MODES.APPEND,
+          timelineCommitted: true,
+          providerText: expect.stringContaining('Deploy target?'),
+        })]);
+      expect(send.mock.calls[1]).toEqual(['Blue/Green', 'mcp-ans-2', undefined, undefined,
+        expect.objectContaining({
+          deliveryMode: MEMORY_MCP_SEND_DELIVERY_MODES.APPEND,
+          timelineCommitted: true,
+          providerText: expect.stringContaining('Rollback strategy?'),
+        })]);
+      expect(cancel).not.toHaveBeenCalled();
+      expect(resolvePendingQuestion).not.toHaveBeenCalled();
+      expect(userMessageEmits().map(call => call[2].askToolUseId)).toEqual([q1, q2]);
+      expect(ackCalls('mcp-ans-1')).toEqual([expect.objectContaining({ status: 'accepted', delivery: ASK_ANSWER_DELIVERY.SENT })]);
+      expect(ackCalls('mcp-ans-2')).toEqual([expect.objectContaining({ status: 'accepted', delivery: ASK_ANSWER_DELIVERY.SENT })]);
+      expect(ackCalls('mcp-dup-1')).toEqual([expect.objectContaining({ status: 'error', error: ASK_ANSWER_ACK_ERRORS.ALREADY_ANSWERED })]);
+
+      // Post-restart history recovery: non-Codex nonBlocking ask.question recovers from timelineStore even when a newer blocking question was recorded,
+      // while already-answered nonBlocking ids are rejected with QUESTION_MISMATCH and codex-async-question:* stays codex-sdk-only.
+      const persistedOpen = 'call_mcp_persisted_open';
+      const persistedClosed = 'call_mcp_persisted_closed';
+      const ask = (toolUseId: string, q: string) => ({
+        type: 'ask.question',
+        payload: { nonBlocking: true, toolUseId, questions: [{ question: q }] },
+      });
+      const history = [
+        ask(persistedOpen, 'Confirm restart choice?'),
+        ask(persistedClosed, 'Already answered?'),
+        { type: 'user.message', payload: { askToolUseId: persistedClosed, text: 'Yes' } },
+      ];
+      vi.mocked(timelineStore.readByTypesPreferred).mockImplementation(async (name) => (
+        name === 'deck_transport_brain' ? history as any : []
+      ));
+      try {
+        for (const [toolUseId, commandId] of [
+          [persistedClosed, 'mcp-closed-ans'],
+          ['codex-async-question:wrong-agent', 'codex-wrong-agent-ans'],
+          [persistedOpen, 'mcp-open-ans'],
+        ]) {
+          handleWebCommand({
+            type: ASK_ANSWER_COMMAND,
+            sessionName: 'deck_transport_brain',
+            toolUseId,
+            commandId,
+            answer: 'Proceed',
+          }, serverLink as any);
+          await flushAsync();
+        }
+        expect(ackCalls('mcp-closed-ans')).toEqual([expect.objectContaining({ status: 'error', error: ASK_ANSWER_ACK_ERRORS.QUESTION_MISMATCH })]);
+        expect(ackCalls('codex-wrong-agent-ans')).toEqual([expect.objectContaining({ status: 'error', error: ASK_ANSWER_ACK_ERRORS.QUESTION_MISMATCH })]);
+        expect(ackCalls('mcp-open-ans')).toEqual([expect.objectContaining({ status: 'accepted', delivery: ASK_ANSWER_DELIVERY.SENT })]);
+        expect(send).toHaveBeenCalledTimes(3);
+      } finally {
+        vi.mocked(timelineStore.readByTypesPreferred).mockImplementation(async () => []);
+      }
+    });
+
     it('resolves a paused question in place, records the answer in the timeline and acks the delivery', async () => {
       const answerPendingQuestion = vi.fn(() => true);
       getProviderMock.mockReturnValue({ id: 'mock-provider', answerPendingQuestion });

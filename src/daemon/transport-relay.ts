@@ -1029,10 +1029,11 @@ export function wireProviderToRelay(provider: TransportProvider): void {
         flushPreAskInFlightMessage(sessionName);
         turnSurfacedAskQuestions.add(sessionName);
         rememberBoundedSetId(askQuestionToolIds, askResultKey);
+        const isNonBlockingAsk = tool.nonBlocking === true || resolvedAsk.isMcpAskUser === true;
         timelineEmitter.emit(sessionName, 'ask.question', {
           toolUseId: tool.id,
           questions,
-          ...(tool.nonBlocking === true ? { nonBlocking: true } : { waitMs: ASK_QUESTION_WAIT_MS }),
+          ...(isNonBlockingAsk ? { nonBlocking: true } : { waitMs: ASK_QUESTION_WAIT_MS }),
         }, {
           source: 'daemon',
           confidence: 'high',

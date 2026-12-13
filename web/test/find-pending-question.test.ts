@@ -14,6 +14,7 @@ import {
   findTrailingAskQuestionWithBoundary,
   isAnyAskBoundaryEvent,
   isAskQuestionPushSuppressed,
+  isInteractiveNonBlockingAskEvent,
   isStaleLiveAskQuestionEvent,
   resolveAskQuestionAnswerMap,
 } from '../src/find-pending-question.js';
@@ -830,5 +831,115 @@ describe('resolveAskQuestionAnswerMap', () => {
       toolUseId: 'call_9924740466854945939',
       questions: [{ question: 'Pending MCP Tool ask_user?', options: [{ label: 'Yes' }, { label: 'No' }] }],
     });
+  });
+
+  it('keeps nonBlocking MCP ask_user ask.question and tool.call fallbacks interactive across >2s assistant.text and idle until explicit askToolUseId answer', () => {
+    const t0 = 1_700_000_100_000;
+    const mcpAskEvent = {
+      eventId: 'evt-mcp-nb',
+      type: 'ask.question',
+      ts: t0,
+      payload: {
+        toolUseId: 'call_9564134334035137910',
+        nonBlocking: true,
+        questions: [{ question: 'Confirm choice?', options: [{ label: 'Option 1 (Recommended)' }, { label: 'Option 2' }] }],
+      },
+    };
+    const trailingTextAfter5s = {
+      eventId: 'evt-close-text',
+      type: 'assistant.text',
+      ts: t0 + 5_000,
+      payload: { text: 'Done asking, waiting for your decision.', streaming: false },
+    };
+    const idleState = {
+      eventId: 'evt-idle',
+      type: 'session.state',
+      ts: t0 + 5_010,
+      payload: { state: 'idle' },
+    };
+
+    const timeline = [mcpAskEvent, trailingTextAfter5s, idleState];
+    expect(isInteractiveNonBlockingAskEvent(mcpAskEvent)).toBe(true);
+    expect(findTrailingAskQuestion(timeline)).toBeNull();
+    expect(findPendingAsyncQuestions(timeline, { nowMs: t0 + 6_000 })).toEqual([
+      {
+        toolUseId: 'call_9564134334035137910',
+        eventId: 'evt-mcp-nb',
+        questions: [{ question: 'Confirm choice?', options: [{ label: 'Option 1 (Recommended)' }, { label: 'Option 2' }] }],
+        nonBlocking: true,
+      },
+    ]);
+    expect(resolveAskQuestionAnswerMap(timeline).size).toBe(0);
+
+    // Fallback tool.call shapes (direct MCP ask_user & call_mcp_tool wrapper) with _merged: true and >2s assistant.text stay pending
+    // and never treat tool.result {"status":"ok","surfaced":true} as an answer.
+    const fallbackDirect = {
+      eventId: 'evt-fallback-direct',
+      type: 'tool.call',
+      ts: t0 + 1_000,
+      payload: {
+        tool: 'Run mcp_imcodes-memory_ask_user',
+        toolCallId: 'call_fb_direct',
+        _merged: true,
+        _output: '{"status":"ok","surfaced":true}',
+        input: {
+          questions: [{ question: 'Fallback direct?', options: [{ label: 'Yes' }, { label: 'No' }] }],
+        },
+      },
+    };
+    const fallbackWrapper = {
+      eventId: 'evt-fallback-wrap',
+      type: 'tool.call',
+      ts: t0 + 1_200,
+      payload: {
+        tool: 'call_mcp_tool',
+        toolCallId: 'call_fb_wrap',
+        input: {
+          ServerName: 'imcodes-memory',
+          ToolName: 'ask_user',
+          Arguments: {
+            questions: [{ question: 'Fallback wrapper?', options: [{ label: 'Alpha' }, { label: 'Beta' }] }],
+          },
+        },
+      },
+    };
+    const failedFallback = {
+      eventId: 'evt-fallback-failed',
+      type: 'tool.call',
+      ts: t0 + 1_300,
+      payload: {
+        tool: 'Run mcp_imcodes-memory_ask_user',
+        toolCallId: 'call_fb_failed',
+        _toolFailed: true,
+        input: {
+          questions: [{ question: 'Should be ignored?' }],
+        },
+      },
+    };
+    const fallbackTimeline = [fallbackDirect, fallbackWrapper, failedFallback, trailingTextAfter5s, idleState];
+    expect(isInteractiveNonBlockingAskEvent(fallbackDirect)).toBe(true);
+    expect(isInteractiveNonBlockingAskEvent(fallbackWrapper)).toBe(true);
+    expect(isInteractiveNonBlockingAskEvent(failedFallback)).toBe(false);
+    expect(findPendingAsyncQuestions(fallbackTimeline, { nowMs: t0 + 6_000 }).map((q) => ({
+      toolUseId: q.toolUseId,
+      nonBlocking: q.nonBlocking,
+      q: q.questions[0]?.question,
+    }))).toEqual([
+      { toolUseId: 'call_fb_direct', nonBlocking: true, q: 'Fallback direct?' },
+      { toolUseId: 'call_fb_wrap', nonBlocking: true, q: 'Fallback wrapper?' },
+    ]);
+    expect(resolveAskQuestionAnswerMap(fallbackTimeline).size).toBe(0);
+
+    // Only explicit askToolUseId reply closes each card
+    const explicitAnswer = {
+      eventId: 'evt-user-ans',
+      type: 'user.message',
+      ts: t0 + 7_000,
+      payload: { text: 'Yes', askToolUseId: 'call_fb_direct' },
+    };
+    const afterAnswer = [...fallbackTimeline, explicitAnswer];
+    expect(findPendingAsyncQuestions(afterAnswer, { nowMs: t0 + 8_000 }).map((q) => q.toolUseId)).toEqual(['call_fb_wrap']);
+    expect(resolveAskQuestionAnswerMap(afterAnswer).get('evt-fallback-direct')).toBe('Yes');
+    expect(resolveAskQuestionAnswerMap(afterAnswer).has('evt-fallback-wrap')).toBe(false);
   });
 });

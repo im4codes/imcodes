@@ -1955,4 +1955,111 @@ describe('ask.question timeline card option clickability & indicators', () => {
     expect(regularRows).toHaveLength(1);
     expect(regularRows[0]?.textContent).toContain('MCP Tool search_memory');
   });
+
+  it('keeps nonBlocking MCP ask_user cards interactive with options, input, and Answer button even after closing assistant.text >2s later and idle', () => {
+    const t0 = 1_700_000_200_000;
+    const events: TimelineEvent[] = [
+      {
+        eventId: 'aq-mcp-nonblocking',
+        type: 'ask.question',
+        ts: t0,
+        seq: 1,
+        epoch: 1,
+        sessionId: 'sess-agy',
+        payload: {
+          toolUseId: 'call_9564134334035137910',
+          nonBlocking: true,
+          questions: [
+            {
+              question: 'Pick deployment plan',
+              options: [{ label: 'Plan A (Recommended)' }, { label: 'Plan B' }],
+            },
+          ],
+        },
+      },
+      {
+        eventId: 'tc-mcp-fallback-nonblocking',
+        type: 'tool.call',
+        ts: t0 + 500,
+        seq: 2,
+        epoch: 1,
+        sessionId: 'sess-agy',
+        payload: {
+          tool: 'call_mcp_tool',
+          toolCallId: 'call_wrap_fb_nb',
+          input: {
+            ServerName: 'imcodes-memory',
+            ToolName: 'ask_user',
+            Arguments: {
+              questions: [
+                {
+                  question: 'Fallback wrapped choice',
+                  options: [{ label: 'Keep' }, { label: 'Replace' }],
+                },
+              ],
+            },
+          },
+        },
+      },
+      {
+        eventId: 'tr-mcp-fallback-nonblocking',
+        type: 'tool.result',
+        ts: t0 + 600,
+        seq: 3,
+        epoch: 1,
+        sessionId: 'sess-agy',
+        payload: {
+          tool: 'call_mcp_tool',
+          toolCallId: 'call_wrap_fb_nb',
+          output: '{"status":"ok","surfaced":true}',
+        },
+      },
+      {
+        eventId: 'at-closing-5s',
+        type: 'assistant.text',
+        ts: t0 + 5_000,
+        seq: 4,
+        epoch: 1,
+        sessionId: 'sess-agy',
+        payload: {
+          text: 'I have sent both questions above. Please pick an option.',
+          streaming: false,
+        },
+      },
+      {
+        eventId: 'ss-idle',
+        type: 'session.state',
+        ts: t0 + 5_010,
+        seq: 5,
+        epoch: 1,
+        sessionId: 'sess-agy',
+        payload: { state: 'idle' },
+      },
+    ];
+
+    const onAskAnswer = vi.fn(() => true);
+    const { container } = render(
+      <ChatView events={events} loading={false} onAskAnswer={onAskAnswer} />,
+    );
+
+    const askCards = Array.from(container.querySelectorAll('.ask-question-timeline-card'));
+    expect(askCards).toHaveLength(2);
+    for (const card of askCards) {
+      expect(card.getAttribute('data-ask-state')).toBe('pending');
+      expect(card.querySelectorAll('input[type="radio"]').length).toBeGreaterThanOrEqual(2);
+      expect(card.querySelector('input[type="text"]')).not.toBeNull();
+      expect(card.querySelector('button.ask-btn-submit')).not.toBeNull();
+      expect(card.querySelector('.ask-status-retained')).not.toBeNull();
+    }
+
+    // Answer the first card; it should invoke onAskAnswer with toolUseId and transition to answered while leaving the second pending.
+    const firstOpt = askCards[0]!.querySelector('input[type="radio"]') as HTMLInputElement;
+    fireEvent.click(firstOpt);
+    const firstSubmit = askCards[0]!.querySelector('button.ask-btn-submit') as HTMLButtonElement;
+    fireEvent.click(firstSubmit);
+
+    expect(onAskAnswer).toHaveBeenCalledWith('call_9564134334035137910', 'Plan A (Recommended)');
+    expect(container.querySelector('[data-event-id="aq-mcp-nonblocking"]')?.getAttribute('data-ask-state')).toBe('answered');
+    expect(container.querySelector('[data-event-id="tc-mcp-fallback-nonblocking"]')?.getAttribute('data-ask-state')).toBe('pending');
+  });
 });
