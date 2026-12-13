@@ -438,11 +438,21 @@ pub trait AideskAppRefreshHooks: Send + Sync {
     fn write_state(&self, state: &AideskAppRefreshState) -> Result<(), String>;
     fn terminate(&self, pid: u32) -> Result<(), String>;
     /// Atomically verifies zero active/pending remote-desktop sessions and sends `SIGTERM`
-    /// synchronously within the same critical section.
-    fn try_terminate_if_idle(&self, pid: u32) -> RefreshBoxFuture<'_, Result<(), TryRunIdleError>> {
+    /// synchronously within the same critical section, checking `shutdown_rx` before signaling.
+    fn try_terminate_if_idle(
+        &self,
+        pid: u32,
+        shutdown_rx: Option<watch::Receiver<bool>>,
+    ) -> RefreshBoxFuture<'_, Result<(), TryRunIdleError>> {
         Box::pin(async move {
+            if is_shutdown(shutdown_rx.as_ref()) {
+                return Err(TryRunIdleError::Cancelled);
+            }
             if self.active_connections().await > 0 {
                 return Err(TryRunIdleError::ActiveSession);
+            }
+            if is_shutdown(shutdown_rx.as_ref()) {
+                return Err(TryRunIdleError::Cancelled);
             }
             self.terminate(pid).map_err(TryRunIdleError::ActionFailed)
         })
@@ -720,22 +730,18 @@ pub async fn refresh_macos_aidesk_app_with(
                 return shutdown_refresh_result();
             }
 
-            let term_res = match shutdown_rx.as_deref_mut() {
-                None => hooks.try_terminate_if_idle(*pid).await,
-                Some(rx) => {
-                    if *rx.borrow() {
-                        let _ = hooks.write_state(&state);
-                        return shutdown_refresh_result();
-                    }
-                    match hooks.try_terminate_if_idle(*pid).await {
-                        Ok(()) => Ok(()),
-                        Err(e) => Err(e),
-                    }
-                }
-            };
+            let shutdown_for_closure = shutdown_rx.as_deref().cloned();
+            let term_res = await_or_shutdown(
+                shutdown_rx.as_deref_mut(),
+                hooks.try_terminate_if_idle(*pid, shutdown_for_closure),
+            )
+            .await;
             match term_res {
-                Ok(()) => {}
-                Err(TryRunIdleError::ActiveSession) => {
+                None | Some(Err(TryRunIdleError::Cancelled)) => {
+                    let _ = hooks.write_state(&state);
+                    return shutdown_refresh_result();
+                }
+                Some(Err(TryRunIdleError::ActiveSession)) => {
                     // Revert uncommitted attempt so an active connection never burns retry quota.
                     let _ = hooks.write_state(&state);
                     let defer = AideskAppRefreshDecision::Defer {
@@ -747,9 +753,16 @@ pub async fn refresh_macos_aidesk_app_with(
                         outcome: AideskAppRefreshReason::ActiveSession,
                     };
                 }
-                Err(TryRunIdleError::ActionFailed(err)) => {
+                Some(Err(TryRunIdleError::ActionFailed(err))) => {
                     eprintln!("imcodes-edge: aidesk app refresh SIGTERM pid={pid} failed: {err}");
+                    return AideskAppRefreshResult {
+                        decision: AideskAppRefreshDecision::None {
+                            reason: AideskAppRefreshReason::Error,
+                        },
+                        outcome: AideskAppRefreshReason::Error,
+                    };
                 }
+                Some(Ok(())) => {}
             }
 
             // SIGTERM has now been sent: finish within bounded wait (and shortened finalize grace if
@@ -819,6 +832,27 @@ pub async fn refresh_macos_aidesk_app_with(
             }
         }
     }
+}
+
+fn bridge_try_terminate_if_idle<'a, F>(
+    bridge: &'a Arc<dyn RemoteDesktopBridge>,
+    pid: u32,
+    shutdown_rx: Option<watch::Receiver<bool>>,
+    terminate_fn: F,
+) -> RefreshBoxFuture<'a, Result<(), TryRunIdleError>>
+where
+    F: FnOnce(u32) -> Result<(), String> + Send + 'static,
+{
+    Box::pin(async move {
+        bridge
+            .try_run_when_idle_sync(Box::new(move || {
+                if is_shutdown(shutdown_rx.as_ref()) {
+                    return Err(TryRunIdleError::Cancelled);
+                }
+                terminate_fn(pid).map_err(TryRunIdleError::ActionFailed)
+            }))
+            .await
+    })
 }
 
 #[cfg(target_os = "macos")]
@@ -1096,12 +1130,12 @@ mod macos_real {
             terminate_macos_pid(pid)
         }
 
-        fn try_terminate_if_idle(&self, pid: u32) -> RefreshBoxFuture<'_, Result<(), TryRunIdleError>> {
-            Box::pin(async move {
-                self.bridge
-                    .try_run_when_idle_sync(Box::new(move || terminate_macos_pid(pid)))
-                    .await
-            })
+        fn try_terminate_if_idle(
+            &self,
+            pid: u32,
+            shutdown_rx: Option<watch::Receiver<bool>>,
+        ) -> RefreshBoxFuture<'_, Result<(), TryRunIdleError>> {
+            bridge_try_terminate_if_idle(&self.bridge, pid, shutdown_rx, terminate_macos_pid)
         }
 
         fn is_alive(&self, pid: u32) -> bool {
@@ -1631,6 +1665,9 @@ mod tests {
         active_connections: AtomicUsize,
         activate_on_write: AtomicBool,
         fail_write_state: AtomicBool,
+        terminate_fails: AtomicBool,
+        write_notified_tx: StdMutex<Option<watch::Sender<bool>>>,
+        bridge_override: Option<Arc<dyn RemoteDesktopBridge>>,
         shutdown_on_ensure: StdMutex<Option<watch::Sender<bool>>>,
         shutdown_on_version_probe: StdMutex<Option<watch::Sender<bool>>>,
         shutdown_on_alive_poll: StdMutex<Option<(usize, watch::Sender<bool>)>>,
@@ -1656,6 +1693,9 @@ mod tests {
                 active_connections: AtomicUsize::new(0),
                 activate_on_write: AtomicBool::new(false),
                 fail_write_state: AtomicBool::new(false),
+                terminate_fails: AtomicBool::new(false),
+                write_notified_tx: StdMutex::new(None),
+                bridge_override: None,
                 shutdown_on_ensure: StdMutex::new(None),
                 shutdown_on_version_probe: StdMutex::new(None),
                 shutdown_on_alive_poll: StdMutex::new(None),
@@ -1758,14 +1798,59 @@ mod tests {
                 return Err("read_only_fs".to_string());
             }
             *self.state.lock().unwrap() = state.clone();
+            if let Some(tx) = self.write_notified_tx.lock().unwrap().as_ref() {
+                let _ = tx.send(state.attempts > 0);
+            }
             if self.activate_on_write.load(Ordering::Acquire) {
                 self.active_connections.store(1, Ordering::Release);
             }
             Ok(())
         }
         fn terminate(&self, pid: u32) -> Result<(), String> {
+            if self.terminate_fails.load(Ordering::Acquire) {
+                return Err("eperm_kill_failed".to_string());
+            }
             self.terminated_pids.lock().unwrap().push(pid);
             Ok(())
+        }
+        fn try_terminate_if_idle(
+            &self,
+            pid: u32,
+            shutdown_rx: Option<watch::Receiver<bool>>,
+        ) -> RefreshBoxFuture<'_, Result<(), TryRunIdleError>> {
+            if let Some(bridge) = self.bridge_override.as_ref() {
+                let terminated_pids = &self.terminated_pids;
+                let terminate_fails = self.terminate_fails.load(Ordering::Acquire);
+                return Box::pin(async move {
+                    bridge
+                        .try_run_when_idle_sync(Box::new(move || {
+                            if is_shutdown(shutdown_rx.as_ref()) {
+                                return Err(TryRunIdleError::Cancelled);
+                            }
+                            if terminate_fails {
+                                Err(TryRunIdleError::ActionFailed("eperm_kill_failed".to_string()))
+                            } else {
+                                Ok(())
+                            }
+                        }))
+                        .await
+                        .map(|()| {
+                            terminated_pids.lock().unwrap().push(pid);
+                        })
+                });
+            }
+            Box::pin(async move {
+                if is_shutdown(shutdown_rx.as_ref()) {
+                    return Err(TryRunIdleError::Cancelled);
+                }
+                if self.active_connections().await > 0 {
+                    return Err(TryRunIdleError::ActiveSession);
+                }
+                if is_shutdown(shutdown_rx.as_ref()) {
+                    return Err(TryRunIdleError::Cancelled);
+                }
+                self.terminate(pid).map_err(TryRunIdleError::ActionFailed)
+            })
         }
         fn is_alive(&self, _pid: u32) -> bool {
             let n = self.alive_polls.fetch_add(1, Ordering::AcqRel);
@@ -1972,6 +2057,113 @@ mod tests {
         let res = refresh_macos_aidesk_app_with(&no_install_ps_fail, None).await;
         assert_eq!(res.outcome, AideskAppRefreshReason::Error);
         assert_eq!(no_install_ps_fail.consumed_count.load(Ordering::Acquire), 0);
+
+        // ActionFailed (kill error) stops cleanly with Error without entering post-SIGTERM wait or launch
+        let kill_fail = MockRefreshHooks::new(Some("200"), Some("100"));
+        kill_fail.terminate_fails.store(true, Ordering::Release);
+        let res = refresh_macos_aidesk_app_with(&kill_fail, None).await;
+        assert_eq!(res.outcome, AideskAppRefreshReason::Error);
+        assert!(kill_fail.terminated_pids.lock().unwrap().is_empty());
+        assert_eq!(kill_fail.launched_count.load(Ordering::Acquire), 0);
+        assert_eq!(kill_fail.consumed_count.load(Ordering::Acquire), 0);
+    }
+
+    #[tokio::test]
+    async fn refresh_cancels_when_shutdown_arrives_while_waiting_for_real_bridge_lock() {
+        let dir = std::env::temp_dir().join(format!(
+            "imcodes-edge-refresh-lock-shutdown-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = EdgeConfig {
+            credential_path: crate::config::default_credential_path(&dir),
+            state_dir: dir.clone(),
+            binary_path: None,
+            log_level: "info".into(),
+            headless: true,
+        };
+        let cred = Arc::new(tokio::sync::Mutex::new(
+            crate::enrollment::ControlledNodeCredential {
+                version: 2,
+                server_id: "srv_lock".into(),
+                server_url: "https://im.example.com".into(),
+                node_id: Some("1234567890".into()),
+                token: "tok".into(),
+                install_id: "inst".into(),
+                abi_profile: "edge".into(),
+                node_role: "controlled".into(),
+                ref_name: None,
+                display_name: None,
+                enrolled_at: None,
+                bound_user: None,
+                claim_state: None,
+            },
+        ));
+        let real_bridge = crate::remote_desktop::bridge::EdgeRemoteDesktopBridge::new(cfg, cred);
+        let bridge_trait: Arc<dyn RemoteDesktopBridge> = Arc::new(real_bridge.clone());
+
+        // 1. Hold real EdgeRemoteDesktopBridge core lock until shutdown fires while waiting.
+        let core_guard = real_bridge.lock_core_for_test().await;
+        let (write_tx, mut write_rx) = watch::channel(false);
+        let mut hooks = MockRefreshHooks::new(Some("200"), Some("100"));
+        *hooks.write_notified_tx.lock().unwrap() = Some(write_tx);
+        hooks.bridge_override = Some(Arc::clone(&bridge_trait));
+        let hooks = Arc::new(hooks);
+        let hooks_task = Arc::clone(&hooks);
+
+        let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+        let refresh_handle = tokio::spawn(async move {
+            refresh_macos_aidesk_app_with(hooks_task.as_ref(), Some(&mut shutdown_rx)).await
+        });
+
+        // Wait until write_state committed attempt=1 just before entering try_terminate_if_idle.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !*write_rx.borrow_and_update() {
+                write_rx.changed().await.unwrap();
+            }
+        })
+        .await
+        .expect("refresh should reach pre-signal write_state");
+        tokio::task::yield_now().await;
+        assert!(hooks.terminated_pids.lock().unwrap().is_empty());
+
+        // Signal shutdown while lock is still held, give select! a tick, then release the lock.
+        let _ = shutdown_tx.send(true);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        drop(core_guard);
+
+        let res = tokio::time::timeout(Duration::from_secs(2), refresh_handle)
+            .await
+            .expect("refresh must exit promptly on shutdown while blocked on bridge lock")
+            .unwrap();
+        assert_eq!(res.outcome, AideskAppRefreshReason::Shutdown);
+        assert!(hooks.terminated_pids.lock().unwrap().is_empty());
+        assert_eq!(hooks.launched_count.load(Ordering::Acquire), 0);
+        assert_eq!(hooks.consumed_count.load(Ordering::Acquire), 0);
+        assert_eq!(hooks.read_state().attempts, 0);
+        assert_eq!(hooks.read_state().last_attempt_at_ms, None);
+
+        // 2. Also verify the in-closure shutdown_rx check after acquiring the real bridge lock.
+        let core_guard2 = real_bridge.lock_core_for_test().await;
+        let (tx2, rx2) = watch::channel(false);
+        let signaled = Arc::new(AtomicBool::new(false));
+        let signaled_c = Arc::clone(&signaled);
+        let bridge_waiter = Arc::clone(&bridge_trait);
+        let closure_handle = tokio::spawn(async move {
+            bridge_try_terminate_if_idle(&bridge_waiter, 515, Some(rx2), move |_pid| {
+                signaled_c.store(true, Ordering::Release);
+                Ok(())
+            })
+            .await
+        });
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        let _ = tx2.send(true);
+        drop(core_guard2);
+        let closure_res = closure_handle.await.unwrap();
+        assert_eq!(closure_res, Err(TryRunIdleError::Cancelled));
+        assert!(!signaled.load(Ordering::Acquire));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

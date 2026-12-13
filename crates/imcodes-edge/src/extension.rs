@@ -40,6 +40,7 @@ impl Default for LocalRemoteDesktopStatusSnapshot {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TryRunIdleError {
     ActiveSession,
+    Cancelled,
     ActionFailed(String),
 }
 
@@ -123,14 +124,14 @@ pub trait RemoteDesktopBridge: Send + Sync {
     /// admissions are active, returning `ActiveSession` otherwise.
     fn try_run_when_idle_sync(
         &self,
-        action: Box<dyn FnOnce() -> Result<(), String> + Send>,
+        action: Box<dyn FnOnce() -> Result<(), TryRunIdleError> + Send>,
     ) -> BoxFuture<'_, Result<(), TryRunIdleError>> {
         Box::pin(async move {
             let snap = self.local_status_snapshot().await;
             if !snap.connections.is_empty() {
                 return Err(TryRunIdleError::ActiveSession);
             }
-            action().map_err(TryRunIdleError::ActionFailed)
+            action()
         })
     }
 

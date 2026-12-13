@@ -330,6 +330,11 @@ struct BridgeInner {
 }
 
 impl EdgeRemoteDesktopBridge {
+    #[cfg(test)]
+    pub(crate) async fn lock_core_for_test(&self) -> impl Drop + '_ {
+        self.inner.core.lock().await
+    }
+
     pub fn new(cfg: EdgeConfig, cred: Arc<Mutex<ControlledNodeCredential>>) -> Self {
         let feature_enabled = is_remote_desktop_feature_enabled();
         let override_exe = std::env::var("IMCODES_REMOTE_DESKTOP_WORKER_EXE")
@@ -5285,7 +5290,7 @@ impl RemoteDesktopBridge for EdgeRemoteDesktopBridge {
 
     fn try_run_when_idle_sync(
         &self,
-        action: Box<dyn FnOnce() -> Result<(), String> + Send>,
+        action: Box<dyn FnOnce() -> Result<(), crate::extension::TryRunIdleError> + Send>,
     ) -> futures_util::future::BoxFuture<'_, Result<(), crate::extension::TryRunIdleError>> {
         Box::pin(async move {
             let core = self.inner.core.lock().await;
@@ -5296,7 +5301,7 @@ impl RemoteDesktopBridge for EdgeRemoteDesktopBridge {
             {
                 return Err(crate::extension::TryRunIdleError::ActiveSession);
             }
-            action().map_err(crate::extension::TryRunIdleError::ActionFailed)
+            action()
         })
     }
 
