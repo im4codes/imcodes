@@ -94,8 +94,9 @@ describe('PC App electron-builder schema validation', () => {
     expect(nsh).toContain('"${SHORTCUT_NAME}"');
     expect(nsh).toContain('${IfNot} ${isNoDesktopShortcut}');
     expect(nsh).toContain('pcAppReadShortcutTarget');
-    expect(nsh).toContain('un.pcAppReadShortcutTarget');
+    expect(nsh).toContain('_pcAppDefReadShortcutTarget "un."');
     expect(nsh).toContain('pcAppCheckOwnedShortcut');
+    expect(nsh).toContain('un.pcAppCheckOwnedShortcut');
     expect(nsh).toContain('pcAppCleanupOwnedShortcut');
     expect(nsh).toContain('pcAppTryMigrateShortcut');
     expect(nsh).toContain('IShellLinkW');
@@ -145,7 +146,6 @@ Unicode true
 Name "IM.codes Test"
 OutFile "${join(workDir, `test-${mode}.exe`)}"
 RequestExecutionLevel user
-!include "LogicLib.nsh"
 !define SHORTCUT_NAME "IM.codes"
 !define APP_EXECUTABLE_FILENAME "IM.codes.exe"
 !define APP_ID "app.imcodes.pc"
@@ -158,27 +158,43 @@ RequestExecutionLevel user
 !define isNoDesktopShortcut '"" == "1"'
 !define isKeepShortcuts '"" == "1"'
 ${mode === 'install-menu' ? '!define MENU_FILENAME "IM.codes"' : ''}
-Var MENU_FILENAME
-Var oldMenuDirectory
-Var launchLink
-Var appExe
-Var newStartMenuLink
-Var newDesktopLink
 ${mode === 'uninstall' ? '!define BUILD_UNINSTALLER' : ''}
+; Include installer.nsh in exact electron-builder sharedHeader order (before LogicLib.nsh and link/install Vars).
 !include "${stubIncludePath}"
+Var newStartMenuLink
+Var oldStartMenuLink
+Var newDesktopLink
+Var oldDesktopLink
+Var oldMenuDirectory
+!include "LogicLib.nsh"
+!ifndef BUILD_UNINSTALLER
+  Var appExe
+  Var launchLink
+!endif
+!ifmacrodef customHeader
+  !insertmacro customHeader
+!endif
 Section "Main"
-  StrCpy $MENU_FILENAME "IM.codes"
-  StrCpy $oldMenuDirectory "IM.codes"
-  StrCpy $launchLink "$SMPROGRAMS\\\\IM.codes.lnk"
-  StrCpy $appExe "$INSTDIR\\\\IM.codes.exe"
-  StrCpy $newStartMenuLink "$SMPROGRAMS\\\\IM.codes.lnk"
-  StrCpy $newDesktopLink "$DESKTOP\\\\IM.codes.lnk"
-  ${mode === 'uninstall' ? `WriteUninstaller "${join(workDir, 'uninst.exe')}"` : '!insertmacro customInstall'}
+  !ifndef BUILD_UNINSTALLER
+    StrCpy $oldDesktopLink "$DESKTOP\\\\IM.codes.lnk"
+    StrCpy $oldStartMenuLink "$SMPROGRAMS\\\\IM.codes.lnk"
+    StrCpy $oldMenuDirectory "IM.codes"
+    StrCpy $launchLink "$SMPROGRAMS\\\\IM.codes.lnk"
+    StrCpy $appExe "$INSTDIR\\\\IM.codes.exe"
+    StrCpy $newStartMenuLink "$SMPROGRAMS\\\\IM.codes.lnk"
+    StrCpy $newDesktopLink "$DESKTOP\\\\IM.codes.lnk"
+    !insertmacro customInstall
+  !else
+    WriteUninstaller "${join(workDir, 'uninst.exe')}"
+  !endif
 SectionEnd
 ${
   mode === 'uninstall'
     ? `Section "Uninstall"
-  StrCpy $MENU_FILENAME "IM.codes"
+  StrCpy $newStartMenuLink "$SMPROGRAMS\\\\IM.codes.lnk"
+  StrCpy $newDesktopLink "$DESKTOP\\\\IM.codes.lnk"
+  StrCpy $oldDesktopLink "$DESKTOP\\\\IM.codes.lnk"
+  StrCpy $oldStartMenuLink "$SMPROGRAMS\\\\IM.codes.lnk"
   StrCpy $oldMenuDirectory "IM.codes"
   !insertmacro customUnInstall
 SectionEnd`
@@ -189,7 +205,7 @@ SectionEnd`
       for (const mode of ['install', 'install-menu', 'uninstall'] as const) {
         const nsiPath = join(workDir, `${mode}.nsi`);
         writeFileSync(nsiPath, harness(mode), 'utf8');
-        const output = execFileSync('makensis', ['-V3', nsiPath], { encoding: 'utf8' });
+        const output = execFileSync('makensis', ['-WX', '-INPUTCHARSET', 'UTF8', '-V3', nsiPath], { encoding: 'utf8' });
         expect(output).not.toMatch(/\bwarning\b/i);
       }
     } finally {
@@ -200,15 +216,19 @@ SectionEnd`
   it('models bidirectional KeepShortcuts upgrades, deferred migration after --no-desktop-shortcut, Start Menu divergence, and failure rollback', () => {
     const nsh = readFileSync(PC_APP_WIN_INSTALLER_NSH, 'utf8');
 
+    const customHeaderIdx = nsh.indexOf('!macro customHeader');
     const desktopGuardIdx = nsh.indexOf('${IfNot} ${isNoDesktopShortcut}');
     const migrateCallIdx = nsh.indexOf('pcAppTryMigrateShortcut');
     const uninstCleanupIdx = nsh.indexOf('pcAppCleanupOwnedShortcut');
     const fallbackStartIdx = nsh.indexOf('Call pcAppCheckOwnedShortcut');
+    expect(customHeaderIdx).toBeGreaterThan(-1);
     expect(desktopGuardIdx).toBeGreaterThan(-1);
     expect(migrateCallIdx).toBeGreaterThan(-1);
     expect(uninstCleanupIdx).toBeGreaterThan(-1);
     expect(fallbackStartIdx).toBeGreaterThan(-1);
     expect(nsh.indexOf('${IfNot} ${isKeepShortcuts}')).toBeGreaterThan(nsh.indexOf('!macro customUnInstall'));
+    expect(nsh).toContain('StrCpy $oldDesktopLink ""');
+    expect(nsh).toContain('StrCpy $oldStartMenuLink ""');
 
     type LnkEntry = { target: string; locked?: boolean; pinned?: boolean };
     type ShortcutState = {
@@ -394,23 +414,50 @@ SectionEnd`
         }
       }
 
+      // End-of-customInstall launchLink ownership guard: never hand off an unowned shortcut to upstream launch.
+      if (state.launchLink !== APP_EXE && !isOwned(state, state.launchLink)) {
+        state.launchLink = APP_EXE;
+      }
+
       return { smResult, deskResult };
     };
 
     const runUninstall = (state: ShortcutState, opts: { keepShortcuts?: boolean }) => {
-      if (opts.keepShortcuts) return;
-      state.appInstalled = false;
-      for (const candidate of [
-        deskPath(DEFAULT_NAME),
-        deskPath(ZH_NAME),
-        smPath(DEFAULT_NAME),
-        smPath(ZH_NAME),
-        smPath(DEFAULT_NAME, DEFAULT_NAME),
-        smPath(ZH_NAME, DEFAULT_NAME),
-        ...(state.menuDirectoryReg ? [smPath(DEFAULT_NAME, state.menuDirectoryReg), smPath(ZH_NAME, state.menuDirectoryReg)] : []),
-      ]) {
-        if (isOwned(state, candidate)) {
-          state.files.delete(candidate);
+      // Upstream setLinkVars
+      const oldShortcutName = state.shortcutNameReg || DEFAULT_NAME;
+      let oldDesktopLink = deskPath(oldShortcutName);
+      let oldStartMenuLink = smPath(oldShortcutName, state.menuDirectoryReg);
+
+      // customUnInstall
+      if (!opts.keepShortcuts) {
+        for (const candidate of [
+          deskPath(DEFAULT_NAME),
+          deskPath(ZH_NAME),
+          smPath(DEFAULT_NAME),
+          smPath(ZH_NAME),
+          smPath(DEFAULT_NAME, DEFAULT_NAME),
+          smPath(ZH_NAME, DEFAULT_NAME),
+          ...(state.menuDirectoryReg ? [smPath(DEFAULT_NAME, state.menuDirectoryReg), smPath(ZH_NAME, state.menuDirectoryReg)] : []),
+          oldDesktopLink,
+          oldStartMenuLink,
+        ]) {
+          if (candidate && isOwned(state, candidate)) {
+            state.files.delete(candidate);
+          }
+        }
+        // Clear oldDesktopLink / oldStartMenuLink before upstream uninstaller.nsh:194-201 runs Delete.
+        oldDesktopLink = '';
+        oldStartMenuLink = '';
+      }
+
+      // Upstream uninstaller.nsh:187 deletes $INSTDIR, then lines 190-206 run Delete on $oldDesktopLink / $oldStartMenuLink.
+      if (!opts.keepShortcuts) {
+        state.appInstalled = false;
+        if (oldDesktopLink) {
+          state.files.delete(oldDesktopLink);
+        }
+        if (oldStartMenuLink) {
+          state.files.delete(oldStartMenuLink);
         }
       }
     };
@@ -512,6 +559,26 @@ SectionEnd`
     expect(failEnRes.smResult).toBe('failed');
     expect(failedEn.files.has(smPath(ZH_NAME))).toBe(true);
     expect(failedEn.shortcutNameReg).toBe(ZH_NAME);
+    expect(failedEn.launchLink).toBe(APP_EXE);
+
+    // 5b. Chinese install with --no-desktop-shortcut while Desktop has an unrelated OTHER_EXE shortcut
+    //     named "IM.codes 爱码.lnk": Start Menu switches ShortcutName to "IM.codes 爱码", and final
+    //     uninstall (customUnInstall + upstream Delete $oldDesktopLink/$oldStartMenuLink) must spare OTHER_EXE.
+    const noDeskWithForeign: ShortcutState = {
+      files: new Map([[deskPath(ZH_NAME), { target: OTHER_EXE }]]),
+      appInstalled: false,
+      keepShortcutsReg: false,
+      shortcutNameReg: DEFAULT_NAME,
+      menuDirectoryReg: '',
+      launchLink: '',
+    };
+    runInstall(noDeskWithForeign, { primaryLangId: 0x04, noDesktopShortcut: true });
+    expect(noDeskWithForeign.shortcutNameReg).toBe(ZH_NAME);
+    expect(noDeskWithForeign.files.has(smPath(ZH_NAME))).toBe(true);
+    expect(noDeskWithForeign.files.get(deskPath(ZH_NAME))?.target).toBe(OTHER_EXE);
+    runUninstall(noDeskWithForeign, { keepShortcuts: false });
+    expect(noDeskWithForeign.files.has(smPath(ZH_NAME))).toBe(false);
+    expect(noDeskWithForeign.files.get(deskPath(ZH_NAME))?.target).toBe(OTHER_EXE);
 
     // 6. Locked pre-existing owned target reuses DST cleanly and removes old link.
     const reuseState: ShortcutState = {

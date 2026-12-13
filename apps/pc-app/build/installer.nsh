@@ -40,27 +40,23 @@ Function ${UN_PREFIX}pcAppReadShortcutTarget
 FunctionEnd
 !macroend
 
-!macro pcAppCleanupOwnedShortcut FN_NAME LINK_PATH
-  ${If} ${FileExists} "${LINK_PATH}"
-    Push "${LINK_PATH}"
-    Call ${FN_NAME}
-    Pop $R9
-    ${If} $R9 == "$INSTDIR\${APP_EXECUTABLE_FILENAME}"
-      WinShell::UninstShortcut "${LINK_PATH}"
-      Delete "${LINK_PATH}"
-    ${EndIf}
+!macro pcAppCleanupOwnedShortcut CHECK_FN LINK_PATH
+  Push "${LINK_PATH}"
+  Call ${CHECK_FN}
+  Pop $R9
+  ${If} $R9 != ""
+    WinShell::UninstShortcut "${LINK_PATH}"
+    Delete "${LINK_PATH}"
   ${EndIf}
 !macroend
 
-!ifndef BUILD_UNINSTALLER
-!insertmacro _pcAppDefReadShortcutTarget ""
-
-Function pcAppCheckOwnedShortcut
+!macro _pcAppDefCheckOwnedShortcut UN_PREFIX
+Function ${UN_PREFIX}pcAppCheckOwnedShortcut
   Exch $0
   Push $1
   ${If} ${FileExists} "$0"
     Push "$0"
-    Call pcAppReadShortcutTarget
+    Call ${UN_PREFIX}pcAppReadShortcutTarget
     Pop $1
     ${If} $1 != "$INSTDIR\${APP_EXECUTABLE_FILENAME}"
       StrCpy $0 ""
@@ -71,7 +67,9 @@ Function pcAppCheckOwnedShortcut
   Pop $1
   Exch $0
 FunctionEnd
+!macroend
 
+!macro _pcAppDefTryMigrateShortcut
 Function pcAppTryMigrateShortcut
   Exch $1 ; DST_PATH
   Exch
@@ -155,6 +153,22 @@ _pcAppMigrateDone:
   Exch
   Pop $1
 FunctionEnd
+!macroend
+
+; Declare helper functions inside customHeader, after electron-builder loads LogicLib.nsh
+; and declares $appExe, $launchLink, $oldDesktopLink, $oldStartMenuLink, and link vars.
+!macro customHeader
+  !ifndef BUILD_UNINSTALLER
+    !insertmacro _pcAppDefReadShortcutTarget ""
+    !insertmacro _pcAppDefCheckOwnedShortcut ""
+    !insertmacro _pcAppDefTryMigrateShortcut
+  !else
+    !insertmacro _pcAppDefReadShortcutTarget "un."
+    !insertmacro _pcAppDefCheckOwnedShortcut "un."
+  !endif
+!macroend
+
+!ifndef BUILD_UNINSTALLER
 
 !macro customInstall
   Push $0
@@ -273,18 +287,18 @@ FunctionEnd
           StrCpy $3 "$SMPROGRAMS\IM.codes 爱码.lnk"
         !endif
         ${If} $3 != $R1
-          !insertmacro pcAppCleanupOwnedShortcut "pcAppReadShortcutTarget" "$3"
+          !insertmacro pcAppCleanupOwnedShortcut "pcAppCheckOwnedShortcut" "$3"
         ${EndIf}
       ${EndIf}
 
       ${If} $oldMenuDirectory != ""
         StrCpy $3 "$SMPROGRAMS\$oldMenuDirectory\IM.codes 爱码.lnk"
         ${If} $3 != $R1
-          !insertmacro pcAppCleanupOwnedShortcut "pcAppReadShortcutTarget" "$3"
+          !insertmacro pcAppCleanupOwnedShortcut "pcAppCheckOwnedShortcut" "$3"
         ${EndIf}
         StrCpy $3 "$SMPROGRAMS\$oldMenuDirectory\${SHORTCUT_NAME}.lnk"
         ${If} $3 != $R1
-          !insertmacro pcAppCleanupOwnedShortcut "pcAppReadShortcutTarget" "$3"
+          !insertmacro pcAppCleanupOwnedShortcut "pcAppCheckOwnedShortcut" "$3"
         ${EndIf}
         !ifdef MENU_FILENAME
           ${If} $oldMenuDirectory != "${MENU_FILENAME}"
@@ -324,7 +338,7 @@ FunctionEnd
       ${AndIf} $R5 != "absent"
         StrCpy $3 "$DESKTOP\IM.codes 爱码.lnk"
         ${If} $3 != $R2
-          !insertmacro pcAppCleanupOwnedShortcut "pcAppReadShortcutTarget" "$3"
+          !insertmacro pcAppCleanupOwnedShortcut "pcAppCheckOwnedShortcut" "$3"
         ${EndIf}
       ${EndIf}
     ${EndIf}
@@ -362,6 +376,16 @@ FunctionEnd
     WriteRegStr SHELL_CONTEXT "${UNINSTALL_REGISTRY_KEY}" DisplayName "${UNINSTALL_DISPLAY_NAME}"
   ${EndIf}
 
+  ; Ensure upstream launch step never executes a non-owned shortcut on failed migration or fallback.
+  ${If} $launchLink != "$INSTDIR\${APP_EXECUTABLE_FILENAME}"
+    Push "$launchLink"
+    Call pcAppCheckOwnedShortcut
+    Pop $3
+    ${If} $3 == ""
+      StrCpy $launchLink "$INSTDIR\${APP_EXECUTABLE_FILENAME}"
+    ${EndIf}
+  ${EndIf}
+
   System::Call 'Shell32::SHChangeNotify(i 0x8000000, i 0, i 0, i 0)'
 
   Pop $R9
@@ -378,26 +402,34 @@ FunctionEnd
 !endif
 
 !ifdef BUILD_UNINSTALLER
-!insertmacro _pcAppDefReadShortcutTarget "un."
-
 !macro customUnInstall
   ${IfNot} ${isKeepShortcuts}
     Push $R9
     !ifndef DO_NOT_CREATE_DESKTOP_SHORTCUT
-      !insertmacro pcAppCleanupOwnedShortcut "un.pcAppReadShortcutTarget" "$DESKTOP\${SHORTCUT_NAME}.lnk"
-      !insertmacro pcAppCleanupOwnedShortcut "un.pcAppReadShortcutTarget" "$DESKTOP\IM.codes 爱码.lnk"
+      !insertmacro pcAppCleanupOwnedShortcut "un.pcAppCheckOwnedShortcut" "$DESKTOP\${SHORTCUT_NAME}.lnk"
+      !insertmacro pcAppCleanupOwnedShortcut "un.pcAppCheckOwnedShortcut" "$DESKTOP\IM.codes 爱码.lnk"
+      ${If} $oldDesktopLink != ""
+        !insertmacro pcAppCleanupOwnedShortcut "un.pcAppCheckOwnedShortcut" "$oldDesktopLink"
+        ; Prevent upstream uninstaller.nsh from deleting an unowned shortcut with a matching name.
+        StrCpy $oldDesktopLink ""
+      ${EndIf}
     !endif
     !ifndef DO_NOT_CREATE_START_MENU_SHORTCUT
       !ifdef MENU_FILENAME
-        !insertmacro pcAppCleanupOwnedShortcut "un.pcAppReadShortcutTarget" "$SMPROGRAMS\${MENU_FILENAME}\${SHORTCUT_NAME}.lnk"
-        !insertmacro pcAppCleanupOwnedShortcut "un.pcAppReadShortcutTarget" "$SMPROGRAMS\${MENU_FILENAME}\IM.codes 爱码.lnk"
+        !insertmacro pcAppCleanupOwnedShortcut "un.pcAppCheckOwnedShortcut" "$SMPROGRAMS\${MENU_FILENAME}\${SHORTCUT_NAME}.lnk"
+        !insertmacro pcAppCleanupOwnedShortcut "un.pcAppCheckOwnedShortcut" "$SMPROGRAMS\${MENU_FILENAME}\IM.codes 爱码.lnk"
       !else
-        !insertmacro pcAppCleanupOwnedShortcut "un.pcAppReadShortcutTarget" "$SMPROGRAMS\${SHORTCUT_NAME}.lnk"
-        !insertmacro pcAppCleanupOwnedShortcut "un.pcAppReadShortcutTarget" "$SMPROGRAMS\IM.codes 爱码.lnk"
+        !insertmacro pcAppCleanupOwnedShortcut "un.pcAppCheckOwnedShortcut" "$SMPROGRAMS\${SHORTCUT_NAME}.lnk"
+        !insertmacro pcAppCleanupOwnedShortcut "un.pcAppCheckOwnedShortcut" "$SMPROGRAMS\IM.codes 爱码.lnk"
       !endif
       ${If} $oldMenuDirectory != ""
-        !insertmacro pcAppCleanupOwnedShortcut "un.pcAppReadShortcutTarget" "$SMPROGRAMS\$oldMenuDirectory\${SHORTCUT_NAME}.lnk"
-        !insertmacro pcAppCleanupOwnedShortcut "un.pcAppReadShortcutTarget" "$SMPROGRAMS\$oldMenuDirectory\IM.codes 爱码.lnk"
+        !insertmacro pcAppCleanupOwnedShortcut "un.pcAppCheckOwnedShortcut" "$SMPROGRAMS\$oldMenuDirectory\${SHORTCUT_NAME}.lnk"
+        !insertmacro pcAppCleanupOwnedShortcut "un.pcAppCheckOwnedShortcut" "$SMPROGRAMS\$oldMenuDirectory\IM.codes 爱码.lnk"
+      ${EndIf}
+      ${If} $oldStartMenuLink != ""
+        !insertmacro pcAppCleanupOwnedShortcut "un.pcAppCheckOwnedShortcut" "$oldStartMenuLink"
+        ; Prevent upstream uninstaller.nsh from deleting an unowned shortcut with a matching name.
+        StrCpy $oldStartMenuLink ""
       ${EndIf}
     !endif
     Pop $R9
