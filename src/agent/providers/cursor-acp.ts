@@ -92,6 +92,7 @@ import { filterAcpJsonLines } from './acp-json-filter.js';
 import { acpPlanEntriesToInput } from './acp-plan.js';
 import { bindSharedProviderProcessResource, type AgentProcessResource } from './agent-process-resource.js';
 import { getDefaultAcpMcpServers, getDefaultMcpServers } from './getDefaultMcpServers.js';
+import { mergeEnvWithoutAmbientHookCredential } from '../../../shared/hook-session-credential.js';
 
 const CURSOR_BIN = 'cursor-agent';
 const CURSOR_PROVIDER_ID = 'cursor-headless';
@@ -1479,8 +1480,10 @@ export class CursorAcpProvider implements TransportProvider {
     }
 
     const env: NodeJS.ProcessEnv = {
-      ...process.env,
-      ...((config.env && typeof config.env === 'object' ? config.env : {}) as NodeJS.ProcessEnv),
+      ...mergeEnvWithoutAmbientHookCredential(
+        process.env,
+        (config.env && typeof config.env === 'object' ? config.env : {}) as Record<string, string | undefined>,
+      ),
       ...(isTruthyString(config.apiKey) ? { CURSOR_API_KEY: config.apiKey.trim() } : {}),
       ...(isTruthyString(config.token) ? { CURSOR_AUTH_TOKEN: config.token.trim() } : {}),
     };
@@ -3084,10 +3087,10 @@ export class CursorAcpProvider implements TransportProvider {
         await this.runExecFile(plan.promoteStep.executable, [...plan.promoteStep.prependArgs, '--version'], {
           windowsHide: true,
           timeout: CONNECT_PROBE_TIMEOUT_MS,
-          env: {
-            ...process.env,
-            ...((config.env && typeof config.env === 'object' ? config.env : {}) as NodeJS.ProcessEnv),
-          },
+          env: mergeEnvWithoutAmbientHookCredential(
+            process.env,
+            (config.env && typeof config.env === 'object' ? config.env : {}) as Record<string, string | undefined>,
+          ),
         });
       } catch (err) {
         promoteError = err;

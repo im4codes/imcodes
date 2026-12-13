@@ -42,6 +42,7 @@ import {
 import { composeProviderSystemText } from '../provider-context-routing.js';
 import { SharedContextDispatchError, rematerializeOutboundPayload } from '../transport-runtime-assembly.js';
 import { getDefaultMcpServers } from './getDefaultMcpServers.js';
+import { mergeEnvWithoutAmbientHookCredential } from '../../../shared/hook-session-credential.js';
 import { mcpClientCallOptions } from '../../../shared/mcp-tool-discovery.js';
 import logger from '../../util/logger.js';
 import { imcodesStatePath } from '../../util/imcodes-state-dir.js';
@@ -615,13 +616,7 @@ export class SharedOpenCodeHostMcpCoordinator {
         }
         const signature = JSON.stringify(spec);
         const [command, ...args] = spec.command;
-        const env: Record<string, string> = {};
-        for (const [k, v] of Object.entries(process.env)) {
-          if (typeof v === 'string') env[k] = v;
-        }
-        for (const [k, v] of Object.entries(spec.environment ?? {})) {
-          if (typeof v === 'string') env[k] = v;
-        }
+        const env = mergeEnvWithoutAmbientHookCredential(process.env, spec.environment);
         const transport = new StdioClientTransport({
           command,
           args,

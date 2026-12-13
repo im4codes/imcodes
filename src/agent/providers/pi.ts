@@ -49,6 +49,7 @@ import type { AgentMessage, MessageDelta, ToolCallEvent } from '../../../shared/
 import type { TransportAttachment } from '../../../shared/transport-attachments.js';
 import type { ProviderContextPayload } from '../../../shared/context-types.js';
 import { INTERACTIVE_QUESTION_TOOL_NAME } from '../../../shared/codex-user-input.js';
+import { mergeEnvWithoutAmbientHookCredential } from '../../../shared/hook-session-credential.js';
 import { parseAskQuestionAnswers, type AskQuestionItem } from '../../../shared/ask-question-normalize.js';
 import {
   SESSION_CONTROL_METADATA_COMMAND_FIELD,
@@ -926,8 +927,7 @@ export class PiProvider implements TransportProvider, InteractiveQuestionAnswere
     const isPrivate = state.incognito === true;
     const executable = resolveExecutableForSpawn(resolvePiBinary());
     const childEnv: Record<string, string | undefined> = {
-      ...process.env,
-      ...(state.env ?? {}),
+      ...mergeEnvWithoutAmbientHookCredential(process.env, state.env),
       ...(state.llmConfig ? { [PI_PROVIDER_CONFIG_ENV]: JSON.stringify(state.llmConfig) } : {}),
       ...(state.llmConfig?.apiKey ? { [PI_PROVIDER_API_KEY_ENV]: state.llmConfig.apiKey } : {}),
     };

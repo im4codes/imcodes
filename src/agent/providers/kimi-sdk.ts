@@ -155,6 +155,7 @@ import {
   resolveExecutableForSpawn,
 } from '../transport-paths.js';
 import { getDefaultAcpMcpServers } from './getDefaultMcpServers.js';
+import { mergeEnvWithoutAmbientHookCredential } from '../../../shared/hook-session-credential.js';
 import {
   buildGenericRuntimeSubagentTool,
   buildSdkBackgroundShellToolEvent,
@@ -5203,12 +5204,12 @@ export class KimiSdkProvider implements TransportProvider {
   ): Record<string, string | undefined> {
     const configEnv = (options?.config ?? this.config)?.env as Record<string, string | undefined> | undefined;
     const includeStateEnv = options?.isolated ?? (state ? this.usesIsolatedTransport(state) : false);
-    return {
-      ...process.env,
-      ...configEnv,
-      ...(includeStateEnv ? state?.env : undefined),
-      ...(includeStateEnv ? (options?.incognitoEnv ?? state?.isolatedTransport?.incognitoEnv?.env) : undefined),
-    };
+    return mergeEnvWithoutAmbientHookCredential(
+      process.env,
+      configEnv,
+      includeStateEnv ? state?.env : undefined,
+      includeStateEnv ? (options?.incognitoEnv ?? state?.isolatedTransport?.incognitoEnv?.env) : undefined,
+    );
   }
 
   private resolveEffectiveCwd(state?: KimiSdkSessionState): string | undefined {

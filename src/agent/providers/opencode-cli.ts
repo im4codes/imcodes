@@ -11,6 +11,7 @@ import { gateChildStream } from '../../util/event-loop-backpressure.js';
 import { execFileOffMain } from '../../util/exec-helper.js';
 import { killProcessTree } from '../../util/kill-process-tree.js';
 import logger from '../../util/logger.js';
+import { envWithoutAmbientHookCredential } from '../../../shared/hook-session-credential.js';
 import type {
   OpenCodeClientLike,
   OpenCodeMcpServerSpec,
@@ -978,7 +979,7 @@ async function spawnV2ServeProcess(options: {
 
   const password = randomBytes(24).toString('base64url');
   const spawnEnv: NodeJS.ProcessEnv = {
-    ...(options.env ?? process.env),
+    ...(options.env ? envWithoutAmbientHookCredential(options.env) : envWithoutAmbientHookCredential(process.env)),
     OPENCODE_SERVER_USERNAME,
     OPENCODE_SERVER_PASSWORD: password,
     ...(options.configJson ? { OPENCODE_CONFIG_CONTENT: options.configJson } : {}),

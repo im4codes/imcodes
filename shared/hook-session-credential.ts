@@ -18,3 +18,46 @@ export function hookCredentialHeaders(env: NodeJS.ProcessEnv = process.env): Rec
   const credential = env[HOOK_SESSION_CREDENTIAL_ENV];
   return credential ? { [HOOK_SESSION_CREDENTIAL_HEADER]: credential } : {};
 }
+
+/**
+ * Copy ambient environment entries while excluding `HOOK_SESSION_CREDENTIAL_ENV`
+ * so shared provider hosts and stdio MCP servers never inherit an unrelated
+ * credential from the daemon's own process environment.
+ */
+export function envWithoutAmbientHookCredential(
+  sourceEnv: NodeJS.ProcessEnv | Record<string, string | undefined> = process.env,
+): Record<string, string> {
+  const env: Record<string, string> = {};
+  for (const [key, value] of Object.entries(sourceEnv)) {
+    if (typeof value === 'string' && key !== HOOK_SESSION_CREDENTIAL_ENV) {
+      env[key] = value;
+    }
+  }
+  return env;
+}
+
+/**
+ * Merge explicit session/MCP environment layers onto a sanitized ambient base,
+ * forwarding only non-empty trimmed `HOOK_SESSION_CREDENTIAL_ENV` values and
+ * omitting empty/whitespace ones.
+ */
+export function mergeEnvWithoutAmbientHookCredential(
+  sourceEnv: NodeJS.ProcessEnv | Record<string, string | undefined>,
+  ...explicitLayers: Array<Record<string, string | undefined> | undefined>
+): Record<string, string> {
+  const env = envWithoutAmbientHookCredential(sourceEnv);
+  for (const layer of explicitLayers) {
+    if (!layer) continue;
+    for (const [key, value] of Object.entries(layer)) {
+      if (typeof value !== 'string') continue;
+      if (key === HOOK_SESSION_CREDENTIAL_ENV) {
+        const trimmed = value.trim();
+        if (trimmed) env[key] = trimmed;
+        else delete env[key];
+        continue;
+      }
+      env[key] = value;
+    }
+  }
+  return env;
+}

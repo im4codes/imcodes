@@ -84,6 +84,7 @@ import { createAcpClientConnection, type AcpClientConnection } from './acp-clien
 import { filterAcpJsonLines } from './acp-json-filter.js';
 import { acpPlanEntriesToInput } from './acp-plan.js';
 import { getDefaultAcpMcpServers, type AcpMcpServerConfig } from './getDefaultMcpServers.js';
+import { mergeEnvWithoutAmbientHookCredential } from '../../../shared/hook-session-credential.js';
 import { composeMessageSideProviderPrompt, getProviderSystemTextParts } from '../provider-context-routing.js';
 import { SharedContextDispatchError, rematerializeOutboundPayload } from '../transport-runtime-assembly.js';
 import { confirmPromiseStop } from '../provider-stop-confirmation.js';
@@ -933,19 +934,13 @@ export class KimiV2Provider implements TransportProvider {
   }
 
   private buildSpawnEnv(sessionConfig?: SessionConfig): NodeJS.ProcessEnv {
-    const env: NodeJS.ProcessEnv = { ...process.env };
+    const env: NodeJS.ProcessEnv = mergeEnvWithoutAmbientHookCredential(
+      process.env,
+      sessionConfig?.authContext?.env,
+      sessionConfig?.env,
+    );
     if (this.providerConfig?.apiKey && typeof this.providerConfig.apiKey === 'string') {
       env.KIMI_API_KEY = this.providerConfig.apiKey;
-    }
-    if (sessionConfig?.authContext?.env) {
-      for (const [k, v] of Object.entries(sessionConfig.authContext.env)) {
-        if (typeof v === 'string') env[k] = v;
-      }
-    }
-    if (sessionConfig?.env) {
-      for (const [k, v] of Object.entries(sessionConfig.env)) {
-        if (typeof v === 'string') env[k] = v;
-      }
     }
     return env;
   }

@@ -45,6 +45,7 @@ import {
   AGY_STREAM_EVENT,
 } from '../../../shared/agy-agent.js';
 import logger from '../../util/logger.js';
+import { mergeEnvWithoutAmbientHookCredential } from '../../../shared/hook-session-credential.js';
 import { killProcessTree } from '../../util/kill-process-tree.js';
 import { execFileOffMain as execFileAsync } from '../../util/exec-helper.js';
 import { gateChildStream } from '../../util/event-loop-backpressure.js';
@@ -651,11 +652,11 @@ export class AgySdkProvider implements TransportProvider {
   }
 
   private spawnEnv(...extra: (Record<string, string> | undefined)[]): NodeJS.ProcessEnv {
-    const mergedExtra: Record<string, string> = {};
-    for (const e of extra) {
-      if (e) Object.assign(mergedExtra, e);
-    }
-    const env = { ...process.env, ...(this.config?.env as Record<string, string> | undefined), ...mergedExtra };
+    const env: NodeJS.ProcessEnv = mergeEnvWithoutAmbientHookCredential(
+      process.env,
+      this.config?.env as Record<string, string | undefined> | undefined,
+      ...extra,
+    );
     const pathKey = process.platform === 'win32'
       ? Object.keys(env).find((k) => k.toUpperCase() === 'PATH') ?? 'Path'
       : 'PATH';

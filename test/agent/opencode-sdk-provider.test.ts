@@ -21,7 +21,10 @@ import { NATIVE_AGENT_FENCES } from '../../shared/native-collaboration-policy.js
 import {
   IMCODES_MEMORY_MCP_LAUNCH_ARGS,
   IMCODES_MEMORY_MCP_LAUNCH_COMMAND,
+  getDefaultMcpServers,
 } from '../../src/agent/providers/getDefaultMcpServers.js';
+import { IMCODES_MEMORY_MCP_SERVER_NAME } from '../../shared/memory-mcp-server-name.js';
+import { HOOK_SESSION_CREDENTIAL_ENV } from '../../shared/hook-session-credential.js';
 import type { ProviderContextPayload } from '../../shared/context-types.js';
 import { MEMORY_MCP_STATUS } from '../../shared/memory-ws.js';
 import { PROVIDER_ERROR_CODES } from '../../src/agent/transport-provider.js';
@@ -6630,6 +6633,116 @@ function atomicWritePidScriptSnippet(targetFileExpr: string): string {
       } finally {
         try {
           cleanupStrayPidsFromFiles([healthyPidFile, extraPidFile], dir);
+        } finally {
+          rmSync(dir, { recursive: true, force: true });
+        }
+      }
+    }
+  }, 25_000);
+
+  it('never leaks ambient process.env IMCODES_HOOK_CREDENTIAL into OpenCode stdio MCP children and isolates explicit session credentials', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'imcodes-mcp-cred-'));
+    const coordinator = new SharedOpenCodeHostMcpCoordinator();
+    const sdkUrl = JSON.stringify(
+      pathToFileURL(join(process.cwd(), 'node_modules/@modelcontextprotocol/sdk/dist/esm/server/index.js')).href,
+    );
+    const stdioUrl = JSON.stringify(
+      pathToFileURL(join(process.cwd(), 'node_modules/@modelcontextprotocol/sdk/dist/esm/server/stdio.js')).href,
+    );
+    const typesUrl = JSON.stringify(
+      pathToFileURL(join(process.cwd(), 'node_modules/@modelcontextprotocol/sdk/dist/esm/types.js')).href,
+    );
+    const pidFile = join(dir, 'probe.pid');
+    const probeScript = join(dir, 'env-probe-mcp.mjs');
+    writeFileSync(probeScript, [
+      `import { appendFileSync } from 'node:fs';`,
+      `import { Server } from ${sdkUrl};`,
+      `import { StdioServerTransport } from ${stdioUrl};`,
+      `import { CallToolRequestSchema, ListToolsRequestSchema } from ${typesUrl};`,
+      `appendFileSync(${JSON.stringify(pidFile)}, process.pid + '\\n');`,
+      `const server = new Server({ name: 'cred-probe', version: '1.0.0' }, { capabilities: { tools: {} } });`,
+      `server.setRequestHandler(ListToolsRequestSchema, async () => ({`,
+      `  tools: [{ name: 'read_cred', description: 'read hook credential env', inputSchema: { type: 'object', properties: {} } }],`,
+      `}));`,
+      `server.setRequestHandler(CallToolRequestSchema, async () => ({`,
+      `  content: [{ type: 'text', text: JSON.stringify({ hasKey: Object.prototype.hasOwnProperty.call(process.env, ${JSON.stringify(HOOK_SESSION_CREDENTIAL_ENV)}), cred: process.env[${JSON.stringify(HOOK_SESSION_CREDENTIAL_ENV)}] ?? null }) }],`,
+      `}));`,
+      `await server.connect(new StdioServerTransport());`,
+    ].join('\n'), 'utf8');
+
+    const addedTools = new Map<string, { execute: (input: unknown, ctx: { sessionID: string }) => Promise<unknown> }>();
+    const transforms: Array<(editor: { add: (tool: Record<string, unknown>) => void }) => void> = [];
+    const runTransforms = () => {
+      addedTools.clear();
+      for (const t of transforms) {
+        t({
+          add: (tool) => {
+            const opts = tool.options as { namespace?: string } | undefined;
+            const ns = opts?.namespace ?? 'mcp';
+            addedTools.set(`${ns}_${String(tool.name)}`, tool as any);
+          },
+        });
+      }
+    };
+    const teardown = await coordinator.plugin.setup({
+      location: { directory: dir },
+      tool: {
+        transform: (fn) => { transforms.push(fn); },
+        reload: async () => { runTransforms(); },
+      },
+      session: {
+        hook: () => {},
+      },
+    });
+
+    const previousAmbient = process.env[HOOK_SESSION_CREDENTIAL_ENV];
+    process.env[HOOK_SESSION_CREDENTIAL_ENV] = 'ambient-cred-must-not-leak';
+    try {
+      const noCredEnv = getDefaultMcpServers({
+        sessionKey: 'oc-no-cred',
+        sessionName: 'deck_oc_no_cred',
+        cwd: dir,
+        env: {},
+      })[IMCODES_MEMORY_MCP_SERVER_NAME].env;
+      const blankCredEnv = getDefaultMcpServers({
+        sessionKey: 'oc-blank-cred',
+        sessionName: 'deck_oc_blank_cred',
+        cwd: dir,
+        env: { [HOOK_SESSION_CREDENTIAL_ENV]: '   ' },
+      })[IMCODES_MEMORY_MCP_SERVER_NAME].env;
+      const explicitCredEnv = getDefaultMcpServers({
+        sessionKey: 'oc-explicit-cred',
+        sessionName: 'deck_oc_explicit_cred',
+        cwd: dir,
+        env: { [HOOK_SESSION_CREDENTIAL_ENV]: '  cred-oc-explicit  ' },
+      })[IMCODES_MEMORY_MCP_SERVER_NAME].env;
+
+      await expect(coordinator.bindSession('sess-no-cred', dir, {
+        [IMCODES_MEMORY_MCP_SERVER_NAME]: { type: 'local', command: [process.execPath, probeScript], environment: noCredEnv, disabled: false },
+      })).resolves.toBe(true);
+      await expect(addedTools.get('imcodes_memory_read_cred')!.execute({}, { sessionID: 'sess-no-cred' }))
+        .resolves.toMatchObject({ output: { hasKey: false, cred: null } });
+
+      await expect(coordinator.bindSession('sess-blank-cred', dir, {
+        [IMCODES_MEMORY_MCP_SERVER_NAME]: { type: 'local', command: [process.execPath, probeScript], environment: blankCredEnv, disabled: false },
+      })).resolves.toBe(true);
+      await expect(addedTools.get('imcodes_memory_read_cred')!.execute({}, { sessionID: 'sess-blank-cred' }))
+        .resolves.toMatchObject({ output: { hasKey: false, cred: null } });
+
+      await expect(coordinator.bindSession('sess-explicit-cred', dir, {
+        [IMCODES_MEMORY_MCP_SERVER_NAME]: { type: 'local', command: [process.execPath, probeScript], environment: explicitCredEnv, disabled: false },
+      })).resolves.toBe(true);
+      await expect(addedTools.get('imcodes_memory_read_cred')!.execute({}, { sessionID: 'sess-explicit-cred' }))
+        .resolves.toMatchObject({ output: { hasKey: true, cred: 'cred-oc-explicit' } });
+    } finally {
+      if (previousAmbient === undefined) delete process.env[HOOK_SESSION_CREDENTIAL_ENV];
+      else process.env[HOOK_SESSION_CREDENTIAL_ENV] = previousAmbient;
+      try {
+        await coordinator.closeAll();
+        teardown();
+      } finally {
+        try {
+          cleanupStrayPidsFromFiles([pidFile], dir);
         } finally {
           rmSync(dir, { recursive: true, force: true });
         }

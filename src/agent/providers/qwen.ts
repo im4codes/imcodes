@@ -11,6 +11,7 @@ import {
 } from './agent-process-resource.js';
 import type { SessionResourceOwner } from '../../daemon/session-resource-registry.js';
 import { killProcessTree } from '../../util/kill-process-tree.js';
+import { mergeEnvWithoutAmbientHookCredential } from '../../../shared/hook-session-credential.js';
 import { promisify } from 'node:util';
 import { randomUUID } from 'node:crypto';
 import readline from 'node:readline';
@@ -1002,10 +1003,12 @@ export class QwenProvider implements TransportProvider {
       detached: process.platform !== 'win32',
       cwd: state.cwd,
       env: {
-        ...process.env,
-        ...((this.config.env as Record<string, string> | undefined) ?? {}),
-        ...(state.env ?? {}),
-        ...(state.mcpEnv ?? {}),
+        ...mergeEnvWithoutAmbientHookCredential(
+          process.env,
+          this.config.env as Record<string, string | undefined> | undefined,
+          state.env,
+          state.mcpEnv,
+        ),
         QWEN_CODE_SYSTEM_SETTINGS_PATH: settingsPath,
       },
       stdio: ['ignore', 'pipe', 'pipe'],

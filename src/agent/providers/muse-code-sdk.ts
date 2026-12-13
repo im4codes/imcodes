@@ -44,6 +44,7 @@ import {
 import type { AgentMessage, MessageDelta } from '../../../shared/agent-message.js';
 import type { ProviderContextPayload } from '../../../shared/context-types.js';
 import { isSlashControlCommandText } from '../../../shared/session-control-commands.js';
+import { mergeEnvWithoutAmbientHookCredential } from '../../../shared/hook-session-credential.js';
 import type { TransportAttachment } from '../../../shared/transport-attachments.js';
 import {
   MEMORY_MCP_PROVIDER_STATUS_REASON,
@@ -481,8 +482,10 @@ export class MuseCodeSdkProvider implements TransportProvider {
         args: [...resolved.prependArgs, ...args],
         cwd: typeof config.cwd === 'string' ? config.cwd : process.cwd(),
         env: {
-          ...process.env,
-          ...(config.env as Record<string, string> | undefined),
+          ...mergeEnvWithoutAmbientHookCredential(
+            process.env,
+            config.env as Record<string, string | undefined> | undefined,
+          ),
           ...(explicitApiKey ? { META_API_KEY: explicitApiKey } : {}),
         },
         onStderr: (chunk: string) => {

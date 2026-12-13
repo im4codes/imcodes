@@ -19,6 +19,7 @@ import { ProviderStopConfirmation, preserveProviderStopProof } from '../provider
  * instead of a process start.
  */
 import { gateChildStream } from '../../util/event-loop-backpressure.js';
+import { mergeEnvWithoutAmbientHookCredential } from '../../../shared/hook-session-credential.js';
 import { spawn, type ChildProcess } from 'node:child_process';
 import {
   agentResourceOwner,
@@ -635,8 +636,7 @@ export class DeepseekHarnessProvider implements TransportProvider {
     const spawnedModel = state.requestedModel;
     state.pendingModelSelection = undefined;
     const childEnv: NodeJS.ProcessEnv = {
-      ...process.env,
-      ...(state.env ?? {}),
+      ...mergeEnvWithoutAmbientHookCredential(process.env, state.env),
       [DSH_BRIDGE_CWD_ENV]: state.cwd,
       ...(resumeId ? { [DSH_BRIDGE_RESUME_ENV]: resumeId } : {}),
       // The harness picks the model when it creates the agent, so IM.codes

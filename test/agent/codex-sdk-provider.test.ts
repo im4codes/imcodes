@@ -5532,27 +5532,37 @@ describe('CodexSdkProvider', () => {
   });
 
   it('carries IMCODES_HOOK_CREDENTIAL and IMCODES_HOME in per-thread shell_environment_policy.set on thread/start RPC', async () => {
-    const provider = createCodexProvider();
-    await provider.connect({ binaryPath: 'codex' });
-    await provider.createSession({
-      sessionKey: 'route-shell-cred',
-      sessionName: 'deck_cd_cred',
-      label: 'cd',
-      cwd: '/tmp/project',
-      env: {
+    const previousAmbient = process.env[HOOK_SESSION_CREDENTIAL_ENV];
+    process.env[HOOK_SESSION_CREDENTIAL_ENV] = 'ambient-codex-must-not-leak';
+    try {
+      const provider = createCodexProvider();
+      await provider.connect({ binaryPath: 'codex' });
+      const spawnOpts = childProcessMock.spawn.mock.calls.at(-1)?.[2] as { env?: Record<string, string | undefined> } | undefined;
+      expect(spawnOpts?.env?.[HOOK_SESSION_CREDENTIAL_ENV]).toBeUndefined();
+
+      await provider.createSession({
+        sessionKey: 'route-shell-cred',
+        sessionName: 'deck_cd_cred',
+        label: 'cd',
+        cwd: '/tmp/project',
+        env: {
+          [HOOK_SESSION_CREDENTIAL_ENV]: 'cred-rpc-1',
+          [IMCODES_HOME_ENV]: '/tmp/rpc-home',
+        },
+      });
+      await provider.send('route-shell-cred', 'hello');
+      const child = childProcessMock.children[0];
+      const threadStartReq = child.requests.find((req) => req.method === 'thread/start');
+      expect((threadStartReq?.params?.config as Record<string, any> | undefined)?.shell_environment_policy?.set).toEqual({
+        [IMCODES_SESSION_ENV]: 'deck_cd_cred',
+        [IMCODES_SESSION_LABEL_ENV]: 'cd',
         [HOOK_SESSION_CREDENTIAL_ENV]: 'cred-rpc-1',
         [IMCODES_HOME_ENV]: '/tmp/rpc-home',
-      },
-    });
-    await provider.send('route-shell-cred', 'hello');
-    const child = childProcessMock.children[0];
-    const threadStartReq = child.requests.find((req) => req.method === 'thread/start');
-    expect((threadStartReq?.params?.config as Record<string, any> | undefined)?.shell_environment_policy?.set).toEqual({
-      [IMCODES_SESSION_ENV]: 'deck_cd_cred',
-      [IMCODES_SESSION_LABEL_ENV]: 'cd',
-      [HOOK_SESSION_CREDENTIAL_ENV]: 'cred-rpc-1',
-      [IMCODES_HOME_ENV]: '/tmp/rpc-home',
-    });
+      });
+    } finally {
+      if (previousAmbient === undefined) delete process.env[HOOK_SESSION_CREDENTIAL_ENV];
+      else process.env[HOOK_SESSION_CREDENTIAL_ENV] = previousAmbient;
+    }
   });
 
   it('lists codex models across paginated model/list responses', async () => {

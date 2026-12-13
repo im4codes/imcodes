@@ -4,7 +4,9 @@ import {
   HOOK_SESSION_CREDENTIAL_ENV,
   HOOK_SESSION_CREDENTIAL_ERROR,
   HOOK_SESSION_CREDENTIAL_HEADER,
+  envWithoutAmbientHookCredential,
   hookCredentialHeaders,
+  mergeEnvWithoutAmbientHookCredential,
 } from '../../shared/hook-session-credential.js';
 import { MEMORY_MCP_SESSION_MODEL_LIST_HOOK_PATH } from '../../shared/memory-mcp-contracts.js';
 
@@ -120,6 +122,17 @@ describe('hook session credential', () => {
   it('client headers come from the process environment only', () => {
     expect(hookCredentialHeaders({})).toEqual({});
     expect(hookCredentialHeaders({ [HOOK_SESSION_CREDENTIAL_ENV]: 'abc' })).toEqual({ [HOOK_SESSION_CREDENTIAL_HEADER]: 'abc' });
+  });
+
+  it('strips ambient IMCODES_HOOK_CREDENTIAL when building child envs and merges only trimmed non-empty explicit values', () => {
+    const base = { PATH: '/usr/bin', [HOOK_SESSION_CREDENTIAL_ENV]: 'ambient-must-not-leak' };
+    expect(envWithoutAmbientHookCredential(base)).toEqual({ PATH: '/usr/bin' });
+    expect(mergeEnvWithoutAmbientHookCredential(base, { FOO: '1' })).toEqual({ PATH: '/usr/bin', FOO: '1' });
+    expect(mergeEnvWithoutAmbientHookCredential(base, { [HOOK_SESSION_CREDENTIAL_ENV]: '   ' })).toEqual({ PATH: '/usr/bin' });
+    expect(mergeEnvWithoutAmbientHookCredential(base, { [HOOK_SESSION_CREDENTIAL_ENV]: '  cred-explicit  ' })).toEqual({
+      PATH: '/usr/bin',
+      [HOOK_SESSION_CREDENTIAL_ENV]: 'cred-explicit',
+    });
   });
 
   it('mints a distinct, unguessable credential per launch and exports it to the launched process', () => {

@@ -8,6 +8,7 @@ import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { gateChildStream } from '../../util/event-loop-backpressure.js';
+import { envWithoutAmbientHookCredential } from '../../../shared/hook-session-credential.js';
 import type {
   ApprovalRequest,
   ProviderCapabilities,
@@ -223,7 +224,7 @@ async function spawnV1OpencodeServer(options: OpenCodeV1RuntimeStartOptions): Pr
   const cmd = buildOpenCodeCliCommand(launchPlan, cliArgs);
 
   const spawnEnv: NodeJS.ProcessEnv = {
-    ...(options.env ?? process.env),
+    ...(options.env ? envWithoutAmbientHookCredential(options.env) : envWithoutAmbientHookCredential(process.env)),
     OPENCODE_SERVER_USERNAME,
     OPENCODE_SERVER_PASSWORD: password,
     OPENCODE_CONFIG_CONTENT: JSON.stringify(options.config ?? {}),
@@ -3779,7 +3780,9 @@ export class OpenCodeV1CliProvider implements TransportProvider, InteractiveQues
     openCodeApiKey?: string;
     authPath: string;
   } {
-    const env: NodeJS.ProcessEnv = this.spawnEnv ? { ...this.spawnEnv } : { ...process.env };
+    const env: NodeJS.ProcessEnv = this.spawnEnv
+      ? envWithoutAmbientHookCredential(this.spawnEnv)
+      : envWithoutAmbientHookCredential(process.env);
     const openCodeApiKey = safeString(env.OPENCODE_API_KEY);
     const authPath = resolveOpenCodeAuthFilePath(env);
     return {

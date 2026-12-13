@@ -32,6 +32,7 @@ import type { AgentMessage, MessageDelta } from '../../../shared/agent-message.j
 import type { ProviderContextPayload } from '../../../shared/context-types.js';
 import type { TransportAttachment } from '../../../shared/transport-attachments.js';
 import logger from '../../util/logger.js';
+import { mergeEnvWithoutAmbientHookCredential } from '../../../shared/hook-session-credential.js';
 import { composeMessageSideProviderPrompt, getProviderSystemTextParts } from '../provider-context-routing.js';
 import { rematerializeOutboundPayload } from '../transport-runtime-assembly.js';
 import {
@@ -532,11 +533,11 @@ export class CursorHeadlessProvider implements TransportProvider {
       // workers of the incident were unreachable on PPID=1.
       detached: process.platform !== 'win32',
       cwd: state.cwd,
-      env: {
-        ...process.env,
-        ...toProcessEnv(this.config.env),
-        ...(state.mcpEnv ?? {}),
-      },
+      env: mergeEnvWithoutAmbientHookCredential(
+        process.env,
+        toProcessEnv(this.config.env) as Record<string, string | undefined>,
+        state.mcpEnv,
+      ),
       stdio: ['ignore', 'pipe', 'pipe'],
       shell: false,
       windowsHide: true,
