@@ -2,7 +2,7 @@ import { isUserVisible } from './util/isUserVisible.js';
 import {
   extractAskQuestionsFromToolCallPayload,
   isAskQuestionToolCallPayload,
-  isMcpAskUserToolCallPayload,
+  isAsyncFallbackMcpAskToolCallEvent,
   normalizeAskQuestionsPayload,
   resolveAskQuestionEventToolUseId,
 } from '@shared/ask-question-normalize.js';
@@ -174,9 +174,7 @@ export function isNonBlockingAskQuestion(event: MinimalEvent): boolean {
 }
 
 export function isAsyncFallbackMcpAskToolCall(event: MinimalEvent): boolean {
-  return event.type === 'tool.call'
-    && event.payload?._toolFailed !== true
-    && isMcpAskUserToolCallPayload(event.payload);
+  return isAsyncFallbackMcpAskToolCallEvent(event);
 }
 
 export function isInteractiveNonBlockingAskEvent(event: MinimalEvent): boolean {

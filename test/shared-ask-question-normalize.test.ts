@@ -8,6 +8,7 @@ import {
   getDefaultAskQuestionSelections,
   isAskQuestionToolCallPayload,
   isAskQuestionToolName,
+  isAsyncFallbackMcpAskToolCallEvent,
   isMcpAskUserToolCallPayload,
   isRecommendedAskOption,
   normalizeAskQuestionsPayload,
@@ -812,6 +813,19 @@ describe('shared ask-question normalization', () => {
     expect(isMcpAskUserToolCallPayload({
       tool: 'call_mcp_tool',
       input: { ServerName: 'imcodes-memory', ToolName: 'search_memory', Arguments: { query: 'test' } },
+    })).toBe(false);
+
+    expect(isAsyncFallbackMcpAskToolCallEvent({
+      type: 'tool.call',
+      payload: { tool: 'Run mcp_imcodes-memory_ask_user', input: { questions: validQuestions } },
+    })).toBe(true);
+    expect(isAsyncFallbackMcpAskToolCallEvent({
+      type: 'tool.call',
+      payload: { tool: 'Run mcp_imcodes-memory_ask_user', _toolFailed: true, input: { questions: validQuestions } },
+    })).toBe(false);
+    expect(isAsyncFallbackMcpAskToolCallEvent({
+      type: 'ask.question',
+      payload: { nonBlocking: true, questions: validQuestions },
     })).toBe(false);
   });
 });

@@ -568,6 +568,15 @@ export function isMcpAskUserToolCallPayload(
   return resolved?.isMcpAskUser === true && resolved.questions.length > 0;
 }
 
+export function isAsyncFallbackMcpAskToolCallEvent(event: {
+  type: string;
+  payload?: Record<string, unknown>;
+}): boolean {
+  return event.type === 'tool.call'
+    && event.payload?._toolFailed !== true
+    && isMcpAskUserToolCallPayload(event.payload);
+}
+
 export function normalizeAskQuestionsPayload(raw: unknown): AskQuestionItem[] {
   if (!Array.isArray(raw)) return [];
   const normalized: AskQuestionItem[] = [];

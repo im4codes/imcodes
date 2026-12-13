@@ -196,7 +196,12 @@ import {
   type AskAnswerDelivery,
 } from '../../shared/ask-answer.js';
 import { isCodexAsyncQuestionId } from '../../shared/codex-user-input.js';
-import { normalizeAskQuestionsPayload } from '../../shared/ask-question-normalize.js';
+import {
+  extractAskQuestionsFromToolCallPayload,
+  isAsyncFallbackMcpAskToolCallEvent,
+  normalizeAskQuestionsPayload,
+  resolveAskQuestionEventToolUseId,
+} from '../../shared/ask-question-normalize.js';
 import {
   AskAnswerLedger,
   computeAskAnswerFingerprint,
@@ -776,7 +781,7 @@ const TIMELINE_HISTORY_TRANSIENT_REASONS = new Set<string>([
   TIMELINE_HISTORY_ERROR_REASONS.QUEUE_FULL,
 ]);
 const askAnswerLedger = new AskAnswerLedger();
-if (typeof (timelineEmitter as { on?: (cb: (e: { type?: string; sessionId?: string; payload?: Record<string, unknown> }) => void) => unknown }).on === 'function') {
+if (typeof (timelineEmitter as { on?: (cb: (e: { eventId?: string; type?: string; sessionId?: string; payload?: Record<string, unknown> }) => void) => unknown }).on === 'function') {
   timelineEmitter.on((event) => {
     if (event.type === 'ask.question' && typeof event.sessionId === 'string') {
       const tid = typeof event.payload?.toolUseId === 'string' ? event.payload.toolUseId : undefined;
@@ -785,6 +790,16 @@ if (typeof (timelineEmitter as { on?: (cb: (e: { type?: string; sessionId?: stri
           event.sessionId, tid, normalizeAskQuestionsPayload(event.payload.questions).map(q => q.question).join('\n'),
         );
       } else if (tid) askAnswerLedger.recordQuestion(event.sessionId, tid);
+    } else if (
+      typeof event.sessionId === 'string'
+      && typeof event.type === 'string'
+      && isAsyncFallbackMcpAskToolCallEvent({ type: event.type, payload: event.payload })
+    ) {
+      const tid = resolveAskQuestionEventToolUseId({ eventId: event.eventId, type: event.type, payload: event.payload });
+      if (tid) {
+        const prompt = extractAskQuestionsFromToolCallPayload(event.payload).map(q => q.question).join('\n');
+        askAnswerLedger.recordAsyncQuestion(event.sessionId, tid, prompt);
+      }
     }
   });
 }
@@ -5559,22 +5574,27 @@ function hasUnsupportedDelegationFields(cmd: Record<string, unknown>): boolean {
 }
 
 /** The participant-authority binding of one admitted send, shared with the process delivery below. */
-type SendAuthorityBinding = { current?: ProcessSharedMachineBinding };
+type SendAuthorityBinding = {
+  current?: ProcessSharedMachineBinding;
+  dispatchOutcome?: 'sent' | 'queued' | 'rejected';
+};
 
 interface InternalAskAnswerMetadata {
   askToolUseId?: string;
   askAnswerCommandId?: string;
   providerText?: string;
+  suppressReceiptAck?: boolean;
 }
 
 async function handleSend(
   cmd: Record<string, unknown>,
   serverLink: ServerLink,
   internalAskMetadata?: InternalAskAnswerMetadata,
-): Promise<void> {
+): Promise<'sent' | 'queued' | 'rejected'> {
   const binding: SendAuthorityBinding = {};
   try {
     await handleSendBound(cmd, serverLink, binding, internalAskMetadata);
+    return binding.dispatchOutcome ?? 'rejected';
   } finally {
     // Whatever path the send took (transport, rejection, error), a turn that was never
     // typed into a process terminal is not a turn that will run.
@@ -5696,8 +5716,9 @@ async function handleSendBound(
   const clientP2pSessionConfig = (cmd as any).p2pSessionConfig as P2pSessionConfig | undefined;
   const p2pScopeSession = resolveP2pConfigScopeSession(sessionName);
   let receiptAcked = false;
+  const suppressReceiptAck = internalAskMetadata?.suppressReceiptAck === true;
   const emitAcceptedReceiptAck = (): void => {
-    if (receiptAcked) return;
+    if (receiptAcked || suppressReceiptAck) return;
     const status = isLegacy ? 'accepted_legacy' : 'accepted';
     emitCommandAck(sessionName, effectiveId, status, undefined, serverLink);
     receiptAcked = true;
@@ -6575,7 +6596,9 @@ async function handleSendBound(
   const liveBeforeTransportDispatch = getSession(sessionName);
   if (!isSameLogicalSessionInstance(liveBeforeTransportDispatch, capturedInstanceId, capturedCreatedAt)) {
     logger.warn({ sessionName, commandId: effectiveId }, 'handleSend: session replaced or deleted before transport dispatch');
-    emitCommandAckReliable(serverLink, { commandId: effectiveId, sessionName, status: 'error', error: 'session_missing' });
+    if (!suppressReceiptAck) {
+      emitCommandAckReliable(serverLink, { commandId: effectiveId, sessionName, status: 'error', error: 'session_missing' });
+    }
     return;
   }
   record = liveBeforeTransportDispatch;
@@ -6599,10 +6622,11 @@ async function handleSendBound(
       { sessionName, providerId: currentEnqueueRecord.providerId, commandId: effectiveId },
       'session.send: transport session has no runtime — queuing for resend after reconnect',
     );
+    const effectiveProviderText = aliasProviderText ?? internalAskMetadata?.providerText;
     const enqueueResult = enqueueResend(sessionName, {
       ...(recipientFromSessionRecord(currentEnqueueRecord) ? { recipient: recipientFromSessionRecord(currentEnqueueRecord) } : {}),
       text: displayText,
-      ...(aliasProviderText ? { providerText: aliasProviderText } : {}),
+      ...(effectiveProviderText ? { providerText: effectiveProviderText } : {}),
       // The anchor travels with the expansion it describes. Without it an
       // offline-queued send still delivers the alias VALUE to the provider on
       // reconnect while the timeline records nothing about what was delivered.
@@ -6620,9 +6644,12 @@ async function handleSendBound(
     });
     if (!enqueueResult.accepted) {
       timelineEmitter.emit(sessionName, 'session.state', { state: 'error', error: 'transport_queue_unavailable' }, { source: 'daemon', confidence: 'high' });
-      emitCommandAckReliable(serverLink, { commandId: effectiveId, sessionName, status: 'error', error: 'transport_queue_unavailable' });
+      if (!suppressReceiptAck) {
+        emitCommandAckReliable(serverLink, { commandId: effectiveId, sessionName, status: 'error', error: 'transport_queue_unavailable' });
+      }
       return;
     }
+    authorityBinding.dispatchOutcome = 'queued';
     // N-R3 fix (audit 0419d1ac-1f4) — surface a user-visible warning when
     // the resend queue overflow drops the oldest entry. Previously the
     // drop only logged at warn-level on the daemon, and the dropped
@@ -6724,10 +6751,11 @@ async function handleSendBound(
       { sessionName, providerId: currentEnqueueRecord?.providerId, commandId: effectiveId },
       'session.send: transport runtime missing provider session id — queuing and auto-resuming',
     );
+    const effectiveProviderText = aliasProviderText ?? internalAskMetadata?.providerText;
     const enqueueResultMissingSid = enqueueResend(sessionName, {
       ...(recipientFromSessionRecord(currentEnqueueRecord) ? { recipient: recipientFromSessionRecord(currentEnqueueRecord) } : {}),
       text: displayText,
-      ...(aliasProviderText ? { providerText: aliasProviderText } : {}),
+      ...(effectiveProviderText ? { providerText: effectiveProviderText } : {}),
       // Same reason as the no-runtime branch above: the anchor must accompany
       // the expansion, or this delivery lands unauditable.
       ...(aliasAudit ? { aliasAudit } : {}),
@@ -6744,9 +6772,12 @@ async function handleSendBound(
     });
     if (!enqueueResultMissingSid.accepted) {
       timelineEmitter.emit(sessionName, 'session.state', { state: 'error', error: 'transport_queue_unavailable' }, { source: 'daemon', confidence: 'high' });
-      emitCommandAckReliable(serverLink, { commandId: effectiveId, sessionName, status: 'error', error: 'transport_queue_unavailable' });
+      if (!suppressReceiptAck) {
+        emitCommandAckReliable(serverLink, { commandId: effectiveId, sessionName, status: 'error', error: 'transport_queue_unavailable' });
+      }
       return;
     }
+    authorityBinding.dispatchOutcome = 'queued';
     // N-R3 fix (audit 0419d1ac-1f4) — surface droppedOldest the same way as
     // the no-runtime branch above.
     if (enqueueResultMissingSid.droppedOldest) {
@@ -6987,6 +7018,7 @@ async function handleSendBound(
             : (sendMetadata
                 ? transportRuntime.send(displayText, effectiveId, undefined, undefined, sendMetadata)
                 : transportRuntime.send(displayText, effectiveId)));
+      authorityBinding.dispatchOutcome = result === 'queued' ? 'queued' : 'sent';
       if (shouldTrackSupervisionTaskRun && supervisionSnapshot) {
         // A busy-turn Append is an extension of the task already being
         // supervised, not a queued replacement task. queueTaskIntent() clears
@@ -7045,7 +7077,7 @@ async function handleSendBound(
         memoryExcluded: true,
       }, { source: 'daemon', confidence: 'high' });
       timelineEmitter.emit(sessionName, 'session.state', { state: 'idle', error: errMsg }, { source: 'daemon', confidence: 'high' });
-      if (!receiptAcked) {
+      if (!receiptAcked && !suppressReceiptAck) {
         emitCommandAckReliable(serverLink, { commandId: effectiveId, sessionName, status: 'error', error: errMsg });
       }
     } finally {
@@ -10241,16 +10273,25 @@ async function recoverPersistedAsyncQuestion(
 ): Promise<string | null | 'answered'> {
   const cached = askAnswerLedger.getAsyncQuestion(sessionName, toolUseId);
   if (cached !== undefined) return cached;
-  // A nonBlocking question remains answerable after the daemon reconnects/restarts.
-  // Bind to the exact persisted session and card, including previous answer echoes.
-  const history = await timelineStore.readByTypesPreferred(sessionName, ['ask.question', 'user.message'], { limit: 5_000 });
-  const question = history.find(event => event.type === 'ask.question'
-    && event.payload.nonBlocking === true && event.payload.toolUseId === toolUseId);
-  if (!question) return null;
-  if (history.some(event => event.type === 'user.message' && event.payload.askToolUseId === toolUseId)) {
+  // A nonBlocking question (or fallback MCP ask_user tool.call) remains answerable
+  // after the daemon reconnects/restarts. Bind to the exact persisted session and card,
+  // including previous answer echoes.
+  const history = await timelineStore.readByTypesPreferred(sessionName, ['ask.question', 'tool.call', 'user.message'], { limit: 5_000 });
+  const askQuestionEvent = history.find(event => event.type === 'ask.question'
+    && event.payload?.nonBlocking === true && event.payload?.toolUseId === toolUseId);
+  const fallbackToolCallEvent = askQuestionEvent
+    ? undefined
+    : history.find(event =>
+        isAsyncFallbackMcpAskToolCallEvent(event)
+        && resolveAskQuestionEventToolUseId(event) === toolUseId);
+  if (!askQuestionEvent && !fallbackToolCallEvent) return null;
+  if (history.some(event => event.type === 'user.message' && event.payload?.askToolUseId === toolUseId)) {
     return 'answered';
   }
-  const prompt = normalizeAskQuestionsPayload(question.payload.questions).map(q => q.question).join('\n');
+  const questions = askQuestionEvent
+    ? normalizeAskQuestionsPayload(askQuestionEvent.payload?.questions)
+    : extractAskQuestionsFromToolCallPayload(fallbackToolCallEvent!.payload);
+  const prompt = questions.map(q => q.question).join('\n');
   askAnswerLedger.recordAsyncQuestion(sessionName, toolUseId, prompt);
   return prompt;
 }
@@ -10298,17 +10339,20 @@ async function deliverAskAnswer(
     const runtime = getTransportRuntime(sessionName);
     if (!runtime?.providerSessionId) {
       if (isCodexAsync) return 'delivery_failed';
-      await handleSend({
+      const sendOutcome = await handleSend({
         sessionName,
         text: answer,
+        deliveryMode: MEMORY_MCP_SEND_DELIVERY_MODES.APPEND,
         ...(authority.sharedActor ? { sharedActor: authority.sharedActor } : {}),
         ...authority.liveCommandAuthorities(),
       }, serverLink, {
         ...(toolUseId ? { askToolUseId: toolUseId } : {}),
         ...(commandId ? { askAnswerCommandId: commandId } : {}),
         providerText,
+        suppressReceiptAck: true,
       });
-      return ASK_ANSWER_DELIVERY.SENT;
+      if (sendOutcome === 'rejected') return 'delivery_failed';
+      return sendOutcome === 'queued' ? ASK_ANSWER_DELIVERY.QUEUED : ASK_ANSWER_DELIVERY.SENT;
     }
     const result = runtime.send(answer, commandId ?? `ask-${Date.now()}`, undefined, undefined, {
       ...(authority.sharedActor ? { sharedActor: authority.sharedActor } : {}),

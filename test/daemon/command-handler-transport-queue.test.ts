@@ -1381,6 +1381,165 @@ describe('handleWebCommand transport queue behavior', () => {
       }
     });
 
+    it('recovers tool.call-only MCP ask_user cards even when a newer latestQuestionId exists and rejects failed/ordinary tool.call', async () => {
+      getSessionMock.mockReturnValue({
+        name: 'deck_transport_brain', agentType: 'agy-sdk', runtimeType: 'transport',
+      });
+      const send = vi.fn(() => 'sent');
+      const cancel = vi.fn(async () => {});
+      getProviderMock.mockReturnValue({ id: 'agy-sdk' });
+      getTransportRuntimeMock.mockReturnValue({ providerSessionId: 'route-agy', send, cancel });
+
+      // Newer blocking question sets latestQuestionId so synchronous matching would normally reject older cards.
+      recordSurfacedAskQuestionForTests('deck_transport_brain', 'blocking_newer_card');
+
+      const fallbackOpenId = 'call_fallback_only_open';
+      const fallbackFailedId = 'call_fallback_failed';
+      const fallbackClosedId = 'call_fallback_closed';
+      const nonAskToolId = 'call_search_memory_only';
+      const history = [
+        {
+          type: 'tool.call',
+          payload: {
+            tool: 'call_mcp_tool',
+            toolCallId: fallbackOpenId,
+            input: {
+              ServerName: 'imcodes-memory',
+              ToolName: 'ask_user',
+              Arguments: { questions: [{ question: 'Approve fallback tool.call?' }] },
+            },
+          },
+        },
+        {
+          type: 'tool.call',
+          payload: {
+            tool: 'Run mcp_imcodes-memory_ask_user',
+            toolCallId: fallbackFailedId,
+            _toolFailed: true,
+            input: { questions: [{ question: 'Failed ask?' }] },
+          },
+        },
+        {
+          type: 'tool.call',
+          payload: {
+            tool: 'Run mcp_imcodes-memory_ask_user',
+            toolCallId: fallbackClosedId,
+            input: { questions: [{ question: 'Already answered fallback?' }] },
+          },
+        },
+        { type: 'user.message', payload: { askToolUseId: fallbackClosedId, text: 'Yes' } },
+        {
+          type: 'tool.call',
+          payload: {
+            tool: 'call_mcp_tool',
+            toolCallId: nonAskToolId,
+            input: { ServerName: 'imcodes-memory', ToolName: 'search_memory', Arguments: { query: 'x' } },
+          },
+        },
+      ];
+      vi.mocked(timelineStore.readByTypesPreferred).mockImplementation(async (name) => (
+        name === 'deck_transport_brain' ? history as any : []
+      ));
+      try {
+        for (const [toolUseId, commandId] of [
+          [fallbackFailedId, 'fb-failed-ans'],
+          [fallbackClosedId, 'fb-closed-ans'],
+          [nonAskToolId, 'fb-nonask-ans'],
+          [fallbackOpenId, 'fb-open-ans'],
+        ]) {
+          handleWebCommand({
+            type: ASK_ANSWER_COMMAND,
+            sessionName: 'deck_transport_brain',
+            toolUseId,
+            commandId,
+            answer: 'Approve',
+          }, serverLink as any);
+          await flushAsync();
+        }
+        expect(ackCalls('fb-failed-ans')).toEqual([expect.objectContaining({ status: 'error', error: ASK_ANSWER_ACK_ERRORS.QUESTION_MISMATCH })]);
+        expect(ackCalls('fb-closed-ans')).toEqual([expect.objectContaining({ status: 'error', error: ASK_ANSWER_ACK_ERRORS.QUESTION_MISMATCH })]);
+        expect(ackCalls('fb-nonask-ans')).toEqual([expect.objectContaining({ status: 'error', error: ASK_ANSWER_ACK_ERRORS.QUESTION_MISMATCH })]);
+        expect(ackCalls('fb-open-ans')).toEqual([expect.objectContaining({ status: 'accepted', delivery: ASK_ANSWER_DELIVERY.SENT })]);
+        expect(send).toHaveBeenCalledTimes(1);
+        expect(send.mock.calls[0]).toEqual(['Approve', 'fb-open-ans', undefined, undefined,
+          expect.objectContaining({
+            deliveryMode: MEMORY_MCP_SEND_DELIVERY_MODES.APPEND,
+            timelineCommitted: true,
+            providerText: expect.stringContaining('Approve fallback tool.call?'),
+          })]);
+        expect(userMessageEmits().map(call => call[2].askToolUseId)).toEqual([fallbackOpenId]);
+      } finally {
+        vi.mocked(timelineStore.readByTypesPreferred).mockImplementation(async () => []);
+      }
+    });
+
+    it('fails closed and releases claim when cold-start/no-runtime async delivery fails, then supports retry and queued delivery with preserved metadata', async () => {
+      const { clearAllResend, enqueueResend, getResendEntries } = await import('../../src/daemon/transport-resend-queue.js');
+      clearAllResend();
+      const baseRecord = { name: 'deck_transport_brain', agentType: 'agy-sdk', runtimeType: 'transport', sessionInstanceId: 'inst-1', createdAt: 100 };
+      const qId = 'call_cold_start_retry';
+      recordSurfacedAskQuestionForTests('deck_transport_brain', qId, 'Confirm cold-start action?');
+      getSessionMock.mockReturnValue(baseRecord);
+      getTransportRuntimeMock.mockReturnValue(undefined);
+
+      try {
+        // 1. Exhaust resend queue with non-evictable entries so handleSend rejects (!enqueueResult.accepted)
+        for (let i = 0; i < 10; i++) {
+          expect(enqueueResend('deck_transport_brain', {
+            text: `held-${i}`,
+            commandId: `held-${i}`,
+            nonEvictable: true,
+            queuedAt: Date.now(),
+          }).accepted).toBe(true);
+        }
+
+        handleWebCommand({
+          type: ASK_ANSWER_COMMAND,
+          sessionName: 'deck_transport_brain',
+          toolUseId: qId,
+          commandId: 'cold-fail-1',
+          answer: 'Proceed',
+        }, serverLink as any);
+        await flushAsync();
+
+        expect(ackCalls('cold-fail-1')).toEqual([expect.objectContaining({
+          status: 'error',
+          error: ASK_ANSWER_ACK_ERRORS.DELIVERY_FAILED,
+        })]);
+        expect(getResendEntries('deck_transport_brain')).toHaveLength(10);
+        expect(userMessageEmits()).toHaveLength(0);
+
+        // 2. Claim was released on failure: clearing capacity & retrying with a new commandId while runtime is absent queues as QUEUED (not SENT)
+        clearAllResend();
+        handleWebCommand({
+          type: ASK_ANSWER_COMMAND,
+          sessionName: 'deck_transport_brain',
+          toolUseId: qId,
+          commandId: 'cold-retry-queued',
+          answer: 'Proceed',
+        }, serverLink as any);
+        await flushAsync();
+
+        expect(ackCalls('cold-retry-queued')).toEqual([expect.objectContaining({
+          status: 'accepted',
+          delivery: ASK_ANSWER_DELIVERY.QUEUED,
+        })]);
+        expect(getResendEntries('deck_transport_brain')).toEqual([
+          expect.objectContaining({
+            text: 'Proceed',
+            providerText: expect.stringContaining('Confirm cold-start action?'),
+            askToolUseId: qId,
+            askAnswerCommandId: 'cold-retry-queued',
+            deliveryMode: MEMORY_MCP_SEND_DELIVERY_MODES.APPEND,
+          }),
+        ]);
+        // Must not emit fake user.message while merely queued in resend queue
+        expect(userMessageEmits()).toHaveLength(0);
+      } finally {
+        clearAllResend();
+      }
+    });
+
     it('resolves a paused question in place, records the answer in the timeline and acks the delivery', async () => {
       const answerPendingQuestion = vi.fn(() => true);
       getProviderMock.mockReturnValue({ id: 'mock-provider', answerPendingQuestion });
