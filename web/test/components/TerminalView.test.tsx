@@ -1249,11 +1249,107 @@ describe('TerminalView desktop autoFocus guard', () => {
       // 4. Normal shell keys (Ctrl+Z, Ctrl+L) and cleared slots stay `true` (sent to shell)
       expect(customKeyHandler!(new KeyboardEvent('keydown', { key: 'z', code: 'KeyZ', ctrlKey: true }))).toBe(true);
       expect(customKeyHandler!(new KeyboardEvent('keydown', { key: 'l', code: 'KeyL', ctrlKey: true }))).toBe(true);
+      // Without desktopPasteShortcut enabled, Ctrl+V stays handled by xterm unless reserved
+      expect(customKeyHandler!(new KeyboardEvent('keydown', { key: 'v', code: 'KeyV', ctrlKey: true }))).toBe(true);
     } finally {
       setActiveAppShortcutConfig(null);
       unmount();
       xtermWrap.remove();
     }
+  });
+
+  it('hands standard platform paste shortcuts to the browser only when desktopPasteShortcut is active and writable', async () => {
+    const { Terminal } = await import('xterm');
+    let customKeyHandler: ((ev: KeyboardEvent) => boolean) | undefined;
+    (Terminal as ReturnType<typeof vi.fn>).mockImplementation(() => ({
+      open: vi.fn(),
+      write: vi.fn(),
+      reset: vi.fn(),
+      loadAddon: vi.fn(),
+      dispose: vi.fn(),
+      options: {},
+      attachCustomKeyEventHandler: vi.fn((cb: (ev: KeyboardEvent) => boolean) => {
+        customKeyHandler = cb;
+      }),
+      hasSelection: vi.fn().mockReturnValue(false),
+      getSelection: vi.fn().mockReturnValue(''),
+      onData: vi.fn(),
+      onResize: vi.fn(),
+      onScroll: vi.fn(),
+      focus: vi.fn(),
+      scrollToBottom: vi.fn(),
+      buffer: { active: { baseY: 0, viewportY: 0 } },
+      cols: 80,
+      rows: 24,
+    }));
+
+    const origPlatform = navigator.platform;
+    const { rerender, unmount } = render(
+      <TerminalView sessionName="deck_sub_sh_paste" ws={null} desktopPasteShortcut={true} readOnly={false} />,
+    );
+    expect(typeof customKeyHandler).toBe('function');
+
+    try {
+      Object.defineProperty(navigator, 'platform', { configurable: true, value: 'Linux x86_64' });
+      expect(customKeyHandler!(new KeyboardEvent('keydown', { key: 'v', code: 'KeyV', ctrlKey: true }))).toBe(false);
+      expect(customKeyHandler!(new KeyboardEvent('keydown', { key: 'l', code: 'KeyL', ctrlKey: true }))).toBe(true);
+
+      Object.defineProperty(navigator, 'platform', { configurable: true, value: 'MacIntel' });
+      expect(customKeyHandler!(new KeyboardEvent('keydown', { key: 'v', code: 'KeyV', metaKey: true }))).toBe(false);
+      expect(customKeyHandler!(new KeyboardEvent('keydown', { key: 'v', code: 'KeyV', ctrlKey: true }))).toBe(true);
+
+      // Read-only terminals do not bypass custom key handler for paste
+      rerender(<TerminalView sessionName="deck_sub_sh_paste" ws={null} desktopPasteShortcut={true} readOnly={true} />);
+      Object.defineProperty(navigator, 'platform', { configurable: true, value: 'Linux x86_64' });
+      expect(customKeyHandler!(new KeyboardEvent('keydown', { key: 'v', code: 'KeyV', ctrlKey: true }))).toBe(true);
+    } finally {
+      Object.defineProperty(navigator, 'platform', { configurable: true, value: origPlatform });
+      unmount();
+    }
+  });
+
+  it('prevents empty clipboard paste events from propagating to xterm internal paste handler', async () => {
+    const { Terminal } = await import('xterm');
+    const sendInput = vi.fn();
+    (Terminal as ReturnType<typeof vi.fn>).mockImplementation(() => ({
+      open: vi.fn(),
+      write: vi.fn(),
+      reset: vi.fn(),
+      loadAddon: vi.fn(),
+      dispose: vi.fn(),
+      options: {},
+      attachCustomKeyEventHandler: vi.fn(),
+      hasSelection: vi.fn().mockReturnValue(false),
+      getSelection: vi.fn().mockReturnValue(''),
+      onData: vi.fn(),
+      onResize: vi.fn(),
+      onScroll: vi.fn(),
+      focus: vi.fn(),
+      scrollToBottom: vi.fn(),
+      buffer: { active: { baseY: 0, viewportY: 0 } },
+      cols: 80,
+      rows: 24,
+    }));
+
+    const { container, unmount } = render(
+      <TerminalView sessionName="deck_sub_sh_empty_paste" ws={{ sendInput, onTerminalRaw: vi.fn(() => vi.fn()) } as never} />,
+    );
+    const termContainer = container.querySelector('.terminal-container') as HTMLDivElement;
+    Object.defineProperty(termContainer, 'clientWidth', { configurable: true, value: 400 });
+    Object.defineProperty(termContainer, 'clientHeight', { configurable: true, value: 200 });
+    const child = document.createElement('textarea');
+    termContainer.appendChild(child);
+    const bubbleSpy = vi.fn();
+    child.addEventListener('paste', bubbleSpy);
+
+    const emptyPaste = new Event('paste', { bubbles: true, cancelable: true }) as ClipboardEvent;
+    Object.defineProperty(emptyPaste, 'clipboardData', { value: { getData: () => '' } });
+    child.dispatchEvent(emptyPaste);
+
+    expect(emptyPaste.defaultPrevented).toBe(true);
+    expect(bubbleSpy).not.toHaveBeenCalled();
+    expect(sendInput).not.toHaveBeenCalled();
+    unmount();
   });
 
   it('routes input, resize, raw output, and readOnly state through custom TerminalTransport', async () => {

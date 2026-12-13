@@ -566,6 +566,7 @@ export function SessionPane({
             onFitFn={onFitFn}
             onScrollBottomFn={handleTermScrollFn}
             mobileInput={isShellLike && !terminalReadOnly}
+            desktopPasteShortcut={isShellLike && !terminalReadOnly}
             readOnly={terminalReadOnly}
             onRestart={onRestart}
           />}

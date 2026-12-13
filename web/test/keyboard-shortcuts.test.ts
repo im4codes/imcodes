@@ -36,6 +36,7 @@ import {
   getDefaultTaskPairSplitModifiers,
   isMacPlatform,
   matchMainTabQuickShortcut,
+  matchesDesktopTerminalPasteShortcut,
   matchesOpenSettingsShortcut,
   matchesReservedAppShortcutForTerminal,
   matchesShortcutChord,
@@ -1635,5 +1636,24 @@ describe('keyboard-shortcuts core helpers', () => {
       focusedSubSessionName: 'deck_proj_custom_w1',
       activeSession: 'deck_main',
     })).toBe('deck_main');
+  });
+
+  it('matches platform-specific desktop terminal paste shortcuts while keeping Mac Ctrl+V free', () => {
+    const origPlatform = navigator.platform;
+    try {
+      Object.defineProperty(navigator, 'platform', { configurable: true, value: 'Win32' });
+      expect(matchesDesktopTerminalPasteShortcut({ key: 'v', code: 'KeyV', ctrlKey: true, metaKey: false, altKey: false, shiftKey: false })).toBe(true);
+      expect(matchesDesktopTerminalPasteShortcut({ key: 'V', code: 'KeyV', ctrlKey: true, metaKey: false, altKey: false, shiftKey: true })).toBe(true);
+      expect(matchesDesktopTerminalPasteShortcut({ key: 'v', code: 'KeyV', ctrlKey: false, metaKey: true, altKey: false, shiftKey: false })).toBe(false);
+      expect(matchesDesktopTerminalPasteShortcut({ key: 'v', code: 'KeyV', ctrlKey: true, metaKey: false, altKey: true, shiftKey: false })).toBe(false);
+
+      Object.defineProperty(navigator, 'platform', { configurable: true, value: 'MacIntel' });
+      expect(matchesDesktopTerminalPasteShortcut({ key: 'v', code: 'KeyV', ctrlKey: false, metaKey: true, altKey: false, shiftKey: false })).toBe(true);
+      expect(matchesDesktopTerminalPasteShortcut({ key: 'V', code: 'KeyV', ctrlKey: false, metaKey: true, altKey: false, shiftKey: true })).toBe(true);
+      expect(matchesDesktopTerminalPasteShortcut({ key: 'v', code: 'KeyV', ctrlKey: true, metaKey: false, altKey: false, shiftKey: false })).toBe(false);
+      expect(matchesDesktopTerminalPasteShortcut({ key: 'v', code: 'KeyV', ctrlKey: false, metaKey: true, altKey: true, shiftKey: false })).toBe(false);
+    } finally {
+      Object.defineProperty(navigator, 'platform', { configurable: true, value: origPlatform });
+    }
   });
 });

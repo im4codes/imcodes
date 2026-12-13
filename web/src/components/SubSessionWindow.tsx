@@ -1340,6 +1340,7 @@ export function SubSessionWindow({
                 onFitFn={(fn) => { termFitFnRef.current = fn; }}
                 onScrollBottomFn={onTermScrollBottomFn}
                 mobileInput={isShell && !terminalReadOnly}
+                desktopPasteShortcut={isShell && !terminalReadOnly}
                 readOnly={terminalReadOnly}
                 onRestart={onRestart}
               />

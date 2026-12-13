@@ -1612,3 +1612,21 @@ export function resolveFocusedFallbackSessionName(options: {
   }
   return options.activeSession ?? null;
 }
+
+/**
+ * Match the host platform's standard desktop paste shortcut for focused shell terminals
+ * (`Cmd+V` on macOS, `Ctrl+V` / `Ctrl+Shift+V` on non-macOS) so xterm hands the key event
+ * back to the browser's native paste pipeline instead of emitting control bytes (`\x16`).
+ */
+export function matchesDesktopTerminalPasteShortcut(
+  e: Pick<KeyboardEvent, 'key' | 'code' | 'ctrlKey' | 'metaKey' | 'altKey' | 'shiftKey'>,
+): boolean {
+  if (e.altKey) return false;
+  const lowerKey = typeof e.key === 'string' ? e.key.toLowerCase() : '';
+  const isVKey = lowerKey === 'v' || (e.code === 'KeyV' && (!lowerKey || !/^[\x21-\x7e]$/.test(lowerKey)));
+  if (!isVKey) return false;
+  if (isMacPlatform()) {
+    return Boolean(e.metaKey) && !e.ctrlKey;
+  }
+  return Boolean(e.ctrlKey) && !e.metaKey;
+}

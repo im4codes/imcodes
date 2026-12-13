@@ -13,7 +13,7 @@ import { useGlobalFontDelta } from '../global-font.js';
 import { useUiScale } from '../ui-scale.js';
 import { TERMINAL_CONTROL } from '@shared/terminal-protocol.js';
 import { applyDiffToRows, fullFrameWriteFromDiff, isRenderableLineIndex, resolveDiffRows } from '../terminal-frame.js';
-import { hasDomBlockingOverlay, matchesReservedAppShortcutForTerminal } from '../keyboard-shortcuts.js';
+import { hasDomBlockingOverlay, matchesDesktopTerminalPasteShortcut, matchesReservedAppShortcutForTerminal } from '../keyboard-shortcuts.js';
 
 export interface TerminalTransport {
   sendInput: (data: string) => void;
@@ -49,6 +49,8 @@ interface Props {
   onScrollBottomFn?: (fn: () => void) => void;
   /** When true, allow keyboard input on mobile (for shell/ssh sessions). */
   mobileInput?: boolean;
+  /** When true, let platform paste shortcuts (`Ctrl+V` / `Cmd+V`) fall through to browser paste instead of xterm control bytes. */
+  desktopPasteShortcut?: boolean;
   /** When true, block terminal input/paste (used for viewer shares and participant-forbidden shell/script views). */
   readOnly?: boolean;
   /** Optional read-only notice banner shown over the top of the terminal. */
@@ -113,7 +115,7 @@ export function joinWrappedTerminalSelection(selection: string, continuationRows
   return joined;
 }
 
-export function TerminalView({ sessionName, ws, connected, transport, active = true, autoFocus = true, preview = false, onDiff, onHistory, onFocusFn, onFitFn, onScrollBottomFn, mobileInput, readOnly = false, readOnlyHint, onRestart }: Props) {
+export function TerminalView({ sessionName, ws, connected, transport, active = true, autoFocus = true, preview = false, onDiff, onHistory, onFocusFn, onFitFn, onScrollBottomFn, mobileInput, desktopPasteShortcut = false, readOnly = false, readOnlyHint, onRestart }: Props) {
   const { t } = useTranslation();
   const containerRef = useRef<HTMLDivElement>(null);
   const termRef = useRef<Terminal | null>(null);
@@ -133,6 +135,8 @@ export function TerminalView({ sessionName, ws, connected, transport, active = t
   readOnlyRef.current = readOnly;
   const mobileInputRef = useRef(mobileInput);
   mobileInputRef.current = mobileInput;
+  const desktopPasteShortcutRef = useRef(desktopPasteShortcut);
+  desktopPasteShortcutRef.current = desktopPasteShortcut;
   const focusTerminalIfEligible = useCallback(() => {
     const el = containerRef.current;
     if (
@@ -472,6 +476,14 @@ export function TerminalView({ sessionName, ws, connected, transport, active = t
         void navigator.clipboard.writeText(copiedText);
         return false; // prevent sending ^C to tmux when we're copying
       }
+      if (
+        desktopPasteShortcutRef.current
+        && !previewRef.current
+        && !readOnlyRef.current
+        && matchesDesktopTerminalPasteShortcut(ev)
+      ) {
+        return false;
+      }
       // App shortcuts already handled in capture phase or reserved by active app bindings
       // must never be swallowed/translated into PTY keystrokes by xterm.
       if (ev.defaultPrevented) {
@@ -529,7 +541,7 @@ export function TerminalView({ sessionName, ws, connected, transport, active = t
     // This prevents keys from going to the terminal in chat mode even if
     // xterm's hidden textarea still has focus.
     term.onData((data) => {
-      if (readOnlyRef.current) return;
+      if (!data || readOnlyRef.current) return;
       const el = containerRef.current;
       if (el && el.clientWidth === 0 && el.clientHeight === 0) return;
       if (transportRef.current) {
@@ -540,13 +552,13 @@ export function TerminalView({ sessionName, ws, connected, transport, active = t
     });
 
     const handlePaste = (ev: ClipboardEvent) => {
-      if (readOnlyRef.current) return;
       const el = containerRef.current;
       if (!el || (el.clientWidth === 0 && el.clientHeight === 0)) return;
-      const text = ev.clipboardData?.getData('text/plain') ?? '';
-      if (!text) return;
       ev.preventDefault();
       ev.stopPropagation();
+      if (readOnlyRef.current) return;
+      const text = ev.clipboardData?.getData('text/plain') ?? '';
+      if (!text) return;
       term.focus();
       if (transportRef.current) {
         transportRef.current.sendInput(text);

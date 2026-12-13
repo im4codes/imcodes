@@ -16352,7 +16352,8 @@ afterEach(() => {
           expect(pasteBtn.disabled).toBe(false);
 
           // Primary pointerDown preserves terminal focus
-          const pd = new MouseEvent('pointerdown', { bubbles: true, cancelable: true, button: 0 });
+          const pointerDownEventName = 'onpointerdown' in pasteBtn ? 'pointerdown' : 'PointerDown';
+          const pd = new MouseEvent(pointerDownEventName, { bubbles: true, cancelable: true, button: 0 });
           fireEvent(pasteBtn, pd);
           expect(pd.defaultPrevented).toBe(true);
 

@@ -132,7 +132,7 @@ function SubSessionContent({ panel, ctx }: { panel: PinnedPanel; ctx: PanelRende
   return (
     <>
       {mode === 'terminal' ? (
-        <TerminalView sessionName={sessionName} ws={ctx.ws} connected={ctx.connected} autoFocus={false} mobileInput={isShell} />
+        <TerminalView sessionName={sessionName} ws={ctx.ws} connected={ctx.connected} autoFocus={false} mobileInput={isShell} desktopPasteShortcut={isShell} />
       ) : (
         <ChatView
           events={events}

@@ -3419,8 +3419,34 @@ describe('SDK window startup budget', () => {
     const focusedProps = terminalViewMountSpy.mock.calls.at(-1)?.[0] as any;
     expect(focusedProps?.active).toBe(true);
     expect(focusedProps?.autoFocus).toBe(true);
+    expect(focusedProps?.desktopPasteShortcut).toBe(true);
     const controlsProps = sessionControlsSpy.mock.calls.at(-1)?.[0] as any;
     expect(controlsProps?.hideShortcuts).toBe(false);
     expect(controlsProps?.activeSession?.agentType).toBe('shell');
+
+    // Read-only viewer share keeps desktopPasteShortcut disabled
+    rerender(
+      <SubSessionWindow
+        sub={{ id: 'sh-refocus', sessionName: 'deck_sub_sh_refocus', type: 'shell', state: 'idle', label: 'Shell', cwd: '/tmp', parentSession: null } as any}
+        ws={fakeWs}
+        connected={true}
+        active={true}
+        visible={true}
+        defaultViewMode="terminal"
+        sharedState={{ outgoing: false, effectiveRole: 'viewer' } as any}
+        onDiff={vi.fn()}
+        onHistory={vi.fn()}
+        onMinimize={vi.fn()}
+        onClose={vi.fn()}
+        onRestart={vi.fn()}
+        onRename={vi.fn()}
+        zIndex={5002}
+        onFocus={vi.fn()}
+        serverId="srv-1"
+      />,
+    );
+    const readOnlyProps = terminalViewMountSpy.mock.calls.at(-1)?.[0] as any;
+    expect(readOnlyProps?.readOnly).toBe(true);
+    expect(readOnlyProps?.desktopPasteShortcut).toBe(false);
   });
 });
