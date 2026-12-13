@@ -2948,14 +2948,36 @@ describe('transport-relay (timeline-emitter based)', () => {
         input: { questions: liveInput.questions, toolSummary: 'ok', extraUnknown: 'foo' },
         output: 'validation_failed',
       });
+      fireTool('sess-agy-mcp', {
+        id: 'call-bad-outer-summary-type',
+        name: 'call_mcp_tool',
+        status: 'complete',
+        input: {
+          ServerName: 'imcodes-memory',
+          ToolName: 'ask_user',
+          Arguments: { questions: liveInput.questions },
+          toolSummary: 123,
+        },
+        output: 'validation_failed',
+      });
+      // Native AskUserQuestion / ask_question retain original inputForEmptyCheck and fall back to generic tool.call when completed with metadata only.
+      fireTool('sess-agy-mcp', {
+        id: 'call-native-metadata-fallback',
+        name: 'AskUserQuestion',
+        status: 'complete',
+        input: { toolSummary: 'Metadata' },
+        output: 'done',
+      });
 
       expect(emitMock.mock.calls.filter((c) => c[1] === 'ask.question')).toHaveLength(3);
       expect(emitMock.mock.calls.filter((c) => c[1] === 'tool.call').map((c) => c[2].toolCallId)).toEqual([
         'call-complete-summary-only',
         'call-bad-summary-type',
         'call-bad-extra-key',
+        'call-bad-outer-summary-type',
+        'call-native-metadata-fallback',
       ]);
-      expect(emitMock.mock.calls.filter((c) => c[1] === 'tool.result')).toHaveLength(3);
+      expect(emitMock.mock.calls.filter((c) => c[1] === 'tool.result')).toHaveLength(5);
     });
 
     it('finalizes in-flight assistant.text BEFORE ask.question and deduplicates late delta.final / onComplete with trimEnd or different step messageId', () => {

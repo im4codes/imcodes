@@ -1657,4 +1657,62 @@ describe('ask.question timeline card option clickability & indicators', () => {
     expect(onAskAnswer).toHaveBeenCalledTimes(1);
     expect(onAskAnswer.mock.calls[0]?.[0]).toBe('call_4838477385495512747');
   });
+
+  it('renders AskQuestionTimelineCard for call_mcp_tool ask_user fallback with toolSummary while keeping ordinary call_mcp_tool as ToolCallRow', () => {
+    const wrappedAskEvent: TimelineEvent = {
+      eventId: 'tc-wrap-summary-1',
+      sessionId: 'deck_aip_brain',
+      ts: 1_700_000_021_000,
+      seq: 21,
+      epoch: 1,
+      source: 'daemon',
+      confidence: 'high',
+      type: 'tool.call',
+      payload: {
+        tool: 'call_mcp_tool',
+        toolCallId: 'call_wrap_ask_1',
+        input: {
+          ServerName: 'imcodes-memory',
+          ToolName: 'ask_user',
+          Arguments: {
+            questions: [
+              { question: 'Proceed with wrapped ask_user?', options: [{ label: 'Yes (Recommended)' }, { label: 'No' }] },
+            ],
+            toolSummary: 'Inner summary',
+          },
+          toolSummary: 'Outer summary',
+        },
+      },
+    };
+    const ordinaryMcpCall: TimelineEvent = {
+      eventId: 'tc-wrap-search-1',
+      sessionId: 'deck_aip_brain',
+      ts: 1_700_000_022_000,
+      seq: 22,
+      epoch: 1,
+      source: 'daemon',
+      confidence: 'high',
+      type: 'tool.call',
+      payload: {
+        tool: 'call_mcp_tool',
+        toolCallId: 'call_wrap_search_1',
+        input: {
+          ServerName: 'imcodes-memory',
+          ToolName: 'search_memory',
+          Arguments: { query: 'test' },
+          toolSummary: 'Search project memory',
+        },
+      },
+    };
+
+    const onAskAnswer = vi.fn(() => true);
+    const { container } = render(<ChatView events={[ordinaryMcpCall, wrappedAskEvent]} loading={false} onAskAnswer={onAskAnswer} />);
+    const askCard = container.querySelector('[data-event-id="tc-wrap-summary-1"].ask-question-timeline-card-interactive');
+    expect(askCard).not.toBeNull();
+    expect(askCard?.textContent).toContain('Proceed with wrapped ask_user?');
+    const regularRows = container.querySelectorAll('.chat-tool');
+    expect(regularRows).toHaveLength(1);
+    expect(regularRows[0]?.textContent).toContain('call_mcp_tool');
+    expect(container.querySelectorAll('.ask-question-timeline-card')).toHaveLength(1);
+  });
 });

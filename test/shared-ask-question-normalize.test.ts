@@ -6,6 +6,7 @@ import {
   extractAskQuestionsFromToolName,
   getAskQuestionSignature,
   getDefaultAskQuestionSelections,
+  isAskQuestionToolCallPayload,
   isAskQuestionToolName,
   isRecommendedAskOption,
   normalizeAskQuestionsPayload,
@@ -236,7 +237,7 @@ describe('shared ask-question normalization', () => {
       toolSummary: 'Outer summary',
     })?.questions).toHaveLength(2);
 
-    // Web/App fallback payload extraction (object, _callPayloadInput, and JSON string)
+    // Web/App fallback payload extraction (object, _callPayloadInput, JSON string, and call_mcp_tool wrappers + inline JSON)
     expect(extractAskQuestionsFromToolCallPayload({
       tool: 'Run mcp_imcodes-memory_ask_user',
       input: withToolSummary,
@@ -245,16 +246,79 @@ describe('shared ask-question normalization', () => {
       tool: 'mcp_imcodes-memory_ask_user',
       _callPayloadInput: JSON.stringify(withToolSummary),
     })).toHaveLength(2);
+    const wrappedCallPayload = {
+      tool: 'call_mcp_tool',
+      input: {
+        ServerName: 'imcodes-memory',
+        ToolName: 'ask_user',
+        Arguments: withToolSummary,
+        toolSummary: 'Outer summary',
+      },
+    };
+    expect(isAskQuestionToolCallPayload(wrappedCallPayload)).toBe(true);
+    expect(extractAskQuestionsFromToolCallPayload(wrappedCallPayload)).toHaveLength(2);
 
-    // toolSummary alone without questions yields empty inputForEmptyCheck and no questions
+    const inlineWrapperTool = `Run call_mcp_tool ${JSON.stringify({
+      ServerName: 'imcodes-memory',
+      ToolName: 'ask_user',
+      Arguments: withToolSummary,
+      toolSummary: 'Outer inline summary',
+    })}`;
+    expect(resolveAskQuestionToolCall(inlineWrapperTool, undefined)?.questions).toHaveLength(2);
+    expect(extractAskQuestionsFromToolName(inlineWrapperTool)).toHaveLength(2);
+    expect(isAskQuestionToolCallPayload({ tool: inlineWrapperTool })).toBe(true);
+    expect(extractAskQuestionsFromToolCallPayload({ tool: inlineWrapperTool })).toHaveLength(2);
+
+    // Ordinary non-ask call_mcp_tool must never match as ask-question
+    const nonAskWrapperPayload = {
+      tool: 'call_mcp_tool',
+      input: { ServerName: 'imcodes-memory', ToolName: 'search_memory', Arguments: { query: 'test' } },
+    };
+    expect(isAskQuestionToolCallPayload(nonAskWrapperPayload)).toBe(false);
+    expect(extractAskQuestionsFromToolCallPayload(nonAskWrapperPayload)).toEqual([]);
+
+    // toolSummary alone without questions yields empty inputForEmptyCheck ONLY for MCP ask_user;
+    // native AskUserQuestion / ask_question retain original inputForEmptyCheck unchanged.
     const waitingOnly = resolveAskQuestionToolCall('Run mcp_imcodes-memory_ask_user', {
       toolSummary: 'Waiting for parameters...',
     });
     expect(waitingOnly?.questions).toEqual([]);
     expect(waitingOnly?.inputForEmptyCheck).toEqual({});
 
-    // Direct parseMcpAskUserInput remains strict, and extractor paths reject non-string toolSummary or extra unknown keys
+    const nativeAskUser = resolveAskQuestionToolCall('AskUserQuestion', { toolSummary: 'Metadata' });
+    expect(nativeAskUser?.questions).toEqual([]);
+    expect(nativeAskUser?.inputForEmptyCheck).toEqual({ toolSummary: 'Metadata' });
+
+    const nativeWrapped = resolveAskQuestionToolCall('call_mcp_tool', {
+      ToolName: 'AskUserQuestion',
+      Arguments: { toolSummary: 'Metadata' },
+    });
+    expect(nativeWrapped?.questions).toEqual([]);
+    expect(nativeWrapped?.inputForEmptyCheck).toEqual({ toolSummary: 'Metadata' });
+
+    // Direct parseMcpAskUserInput remains strict, and extractor paths reject non-string toolSummary (inner OR outer) or extra unknown keys
     expect(parseMcpAskUserInput(withToolSummary).ok).toBe(false);
+    expect(resolveAskQuestionToolCall('call_mcp_tool', {
+      ServerName: 'imcodes-memory',
+      ToolName: 'ask_user',
+      Arguments: { questions: liveQuestions },
+      toolSummary: 123,
+    })?.questions).toEqual([]);
+    expect(resolveAskQuestionToolCall('call_mcp_tool', {
+      ServerName: 'imcodes-memory',
+      ToolName: 'ask_user',
+      Arguments: withToolSummary,
+      toolSummary: null,
+    })?.questions).toEqual([]);
+    expect(extractAskQuestionsFromToolCallPayload({
+      tool: 'call_mcp_tool',
+      input: {
+        ServerName: 'imcodes-memory',
+        ToolName: 'ask_user',
+        Arguments: withToolSummary,
+        toolSummary: 123,
+      },
+    })).toEqual([]);
     for (const invalidInput of [
       { questions: liveQuestions, toolSummary: 123 },
       { questions: liveQuestions, toolSummary: 'Valid summary', unknownRootKey: 'x' },

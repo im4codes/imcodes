@@ -351,13 +351,12 @@ export function resolveAskQuestionToolCall(
       questions,
       isWrapper: false,
       isMcpAskUser: false,
-      inputForEmptyCheck: rawInput !== undefined ? stripAskUserHostWrapperFields(rawInput) : rawInput,
+      inputForEmptyCheck: rawInput,
     };
   }
-  if (typeof name !== 'string') return null;
-  if (stripAskQuestionToolNamespace(name, ['call_mcp_tool']) !== 'call_mcp_tool') return null;
+  if (!isCallMcpToolName(name)) return null;
 
-  let wrapperInput: unknown = rawInput;
+  let wrapperInput: unknown = rawInput !== undefined ? rawInput : extractInlineJsonSlice(name);
   if (typeof wrapperInput === 'string') {
     const trimmed = wrapperInput.trim();
     if (!trimmed.startsWith('{')) return null;
@@ -375,7 +374,8 @@ export function resolveAskQuestionToolCall(
   const wrappedArgs = record.Arguments ?? record.arguments ?? record.args ?? record.input;
   const isMcpAskUser = isMcpAskUserToolName(wrappedName);
   if (isMcpAskUser) {
-    const parsed = wrappedArgs !== undefined
+    const invalidOuterToolSummary = record.toolSummary !== undefined && typeof record.toolSummary !== 'string';
+    const parsed = !invalidOuterToolSummary && wrappedArgs !== undefined
       ? parseMcpAskUserInput(stripAskUserHostWrapperFields(wrappedArgs))
       : { ok: false as const, error: '' };
     return {
@@ -383,7 +383,9 @@ export function resolveAskQuestionToolCall(
       questions: parsed.ok ? parsed.questions : [],
       isWrapper: true,
       isMcpAskUser: true,
-      inputForEmptyCheck: wrappedArgs !== undefined ? stripAskUserHostWrapperFields(wrappedArgs) : wrappedArgs,
+      inputForEmptyCheck: invalidOuterToolSummary
+        ? record
+        : (wrappedArgs !== undefined ? stripAskUserHostWrapperFields(wrappedArgs) : wrappedArgs),
     };
   }
   return {
@@ -391,12 +393,48 @@ export function resolveAskQuestionToolCall(
     questions: extractAskQuestionsFromToolInput(wrappedArgs),
     isWrapper: true,
     isMcpAskUser: false,
-    inputForEmptyCheck: wrappedArgs !== undefined ? stripAskUserHostWrapperFields(wrappedArgs) : wrappedArgs,
+    inputForEmptyCheck: wrappedArgs,
   };
+}
+
+function isCallMcpToolName(name: unknown): boolean {
+  return typeof name === 'string' && stripAskQuestionToolNamespace(name, ['call_mcp_tool']) === 'call_mcp_tool';
 }
 
 export function isAskQuestionToolName(name: unknown): boolean {
   return canonicalAskQuestionToolName(name) !== null;
+}
+
+function collectToolCallPayloadCandidates(
+  payload: Record<string, unknown>,
+  fallbackText?: string,
+): unknown[] {
+  const hasCallPayloadInput = Object.prototype.hasOwnProperty.call(payload, '_callPayloadInput');
+  return [
+    ...(hasCallPayloadInput ? [payload._callPayloadInput] : []),
+    payload.input,
+    (payload._callDetail as Record<string, unknown> | undefined)?.input,
+    (payload.detail as Record<string, unknown> | undefined)?.input,
+    (payload._resultDetail as Record<string, unknown> | undefined)?.input,
+    (payload._callDetail as Record<string, unknown> | undefined)?.raw,
+    (payload.detail as Record<string, unknown> | undefined)?.raw,
+    (payload._resultDetail as Record<string, unknown> | undefined)?.raw,
+    ...(fallbackText !== undefined ? [fallbackText] : []),
+  ];
+}
+
+export function isAskQuestionToolCallPayload(
+  payload: Record<string, unknown> | undefined,
+  fallbackText?: string,
+): boolean {
+  if (!payload || typeof payload !== 'object') return false;
+  if (isAskQuestionToolName(payload.tool)) return true;
+  if (!isCallMcpToolName(payload.tool)) return false;
+  for (const candidate of collectToolCallPayloadCandidates(payload, fallbackText)) {
+    if (candidate === undefined || candidate === null) continue;
+    if (resolveAskQuestionToolCall(payload.tool, candidate) !== null) return true;
+  }
+  return resolveAskQuestionToolCall(payload.tool, undefined) !== null;
 }
 
 export function normalizeAskQuestionsPayload(raw: unknown): AskQuestionItem[] {
@@ -526,6 +564,9 @@ export function extractAskQuestionsFromToolInput(rawInput: unknown): AskQuestion
 }
 
 export function extractAskQuestionsFromToolName(name: unknown): AskQuestionItem[] {
+  if (isCallMcpToolName(name)) {
+    return resolveAskQuestionToolCall(name, undefined)?.questions ?? [];
+  }
   if (canonicalAskQuestionToolName(name) === null || typeof name !== 'string') return [];
   const slice = extractInlineJsonSlice(name);
   if (!slice) return [];
@@ -543,19 +584,16 @@ export function extractAskQuestionsFromToolCallPayload(
   if (!payload || typeof payload !== 'object') {
     return fallbackText ? extractAskQuestionsFromToolInput(fallbackText) : [];
   }
+  const candidates = collectToolCallPayloadCandidates(payload, fallbackText);
+  if (isCallMcpToolName(payload.tool)) {
+    for (const candidate of candidates) {
+      if (candidate === undefined || candidate === null) continue;
+      const resolved = resolveAskQuestionToolCall(payload.tool, candidate);
+      if (resolved && resolved.questions.length > 0) return resolved.questions;
+    }
+    return resolveAskQuestionToolCall(payload.tool, undefined)?.questions ?? [];
+  }
   const strictAskUser = typeof payload.tool === 'string' && isMcpAskUserToolName(payload.tool);
-  const hasCallPayloadInput = Object.prototype.hasOwnProperty.call(payload, '_callPayloadInput');
-  const candidates: unknown[] = [
-    ...(hasCallPayloadInput ? [payload._callPayloadInput] : []),
-    payload.input,
-    (payload._callDetail as Record<string, unknown> | undefined)?.input,
-    (payload.detail as Record<string, unknown> | undefined)?.input,
-    (payload._resultDetail as Record<string, unknown> | undefined)?.input,
-    (payload._callDetail as Record<string, unknown> | undefined)?.raw,
-    (payload.detail as Record<string, unknown> | undefined)?.raw,
-    (payload._resultDetail as Record<string, unknown> | undefined)?.raw,
-    fallbackText,
-  ];
   for (const candidate of candidates) {
     if (candidate === undefined || candidate === null) continue;
     if (strictAskUser) {

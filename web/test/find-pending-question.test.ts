@@ -11,6 +11,7 @@ import {
   findPendingAsyncQuestions,
   findTrailingAskQuestion,
   findTrailingAskQuestionWithBoundary,
+  isAnyAskBoundaryEvent,
   isAskQuestionPushSuppressed,
   isStaleLiveAskQuestionEvent,
   resolveAskQuestionAnswerMap,
@@ -625,5 +626,52 @@ describe('resolveAskQuestionAnswerMap', () => {
       },
     };
     expect(findTrailingAskQuestion([malformedSummary])).toBeNull();
+  });
+
+  it('detects pending call_mcp_tool ask_user fallback (including inline JSON) with toolSummary while ignoring ordinary call_mcp_tool wrappers', () => {
+    const wrappedAsk = {
+      eventId: 'evt-wrap-ask',
+      type: 'tool.call',
+      ts: 1_700_000_021_000,
+      payload: {
+        tool: 'call_mcp_tool',
+        toolCallId: 'call_wrap_ask_1',
+        input: {
+          ServerName: 'imcodes-memory',
+          ToolName: 'ask_user',
+          Arguments: {
+            questions: [{ question: 'Wrapped target?', options: [{ label: 'A (Recommended)' }, { label: 'B' }] }],
+            toolSummary: 'Inner summary',
+          },
+          toolSummary: 'Outer summary',
+        },
+      },
+    };
+    const found = findTrailingAskQuestion([wrappedAsk]);
+    expect(found?.toolUseId).toBe('call_wrap_ask_1');
+    expect(found?.questions).toHaveLength(1);
+
+    const ordinaryMcpAfterAsk = {
+      eventId: 'evt-wrap-search',
+      type: 'tool.call',
+      ts: 1_700_000_022_000,
+      payload: {
+        tool: 'call_mcp_tool',
+        toolCallId: 'call_wrap_search_1',
+        input: {
+          ServerName: 'imcodes-memory',
+          ToolName: 'search_memory',
+          Arguments: { query: 'test' },
+        },
+      },
+    };
+    expect(findTrailingAskQuestion([ordinaryMcpAfterAsk])).toBeNull();
+    const snap = collectHistoryAskQuestionSnapshot([ordinaryMcpAfterAsk]);
+    expect(snap.seenIdentities.has('tool:call_wrap_search_1')).toBe(false);
+    // An unrelated call_mcp_tool must NOT stop answer boundary scanning for an earlier ask
+    const snapAsk = collectHistoryAskQuestionSnapshot([wrappedAsk]);
+    expect(snapAsk.seenIdentities.has('tool:call_wrap_ask_1')).toBe(true);
+    expect(isAnyAskBoundaryEvent(ordinaryMcpAfterAsk)).toBe(false);
+    expect(isAnyAskBoundaryEvent(wrappedAsk)).toBe(true);
   });
 });

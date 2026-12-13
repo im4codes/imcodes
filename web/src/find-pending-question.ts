@@ -1,7 +1,7 @@
 import { isUserVisible } from './util/isUserVisible.js';
 import {
   extractAskQuestionsFromToolCallPayload,
-  isAskQuestionToolName,
+  isAskQuestionToolCallPayload,
   normalizeAskQuestionsPayload,
   resolveAskQuestionEventToolUseId,
 } from '@shared/ask-question-normalize.js';
@@ -116,7 +116,7 @@ export function findTrailingAskQuestionWithBoundary(
       }
       continue;
     }
-    if (event.type === 'tool.call' && isAskQuestionToolName(event.payload?.tool)) {
+    if (event.type === 'tool.call' && isAskQuestionToolCallPayload(event.payload)) {
       const questions = extractAskQuestionsFromToolCallPayload(event.payload);
       if (questions.length === 0) continue;
       if (event.payload?._merged === true || event.payload?._toolFailed === true) return { question: null, stopIndex: i };
@@ -278,7 +278,7 @@ function addSeenAskIdentity(
   askEventTsByIdentity?: Map<string, number>,
 ): void {
   if (event.hidden) return;
-  if (event.type !== 'ask.question' && !(event.type === 'tool.call' && isAskQuestionToolName(event.payload?.tool))) {
+  if (event.type !== 'ask.question' && !(event.type === 'tool.call' && isAskQuestionToolCallPayload(event.payload))) {
     return;
   }
   const ts = typeof event.ts === 'number' && Number.isFinite(event.ts) ? event.ts : undefined;
@@ -355,12 +355,12 @@ export function collectHistoryAskQuestionSnapshot(
 
 export function isAnyAskBoundaryEvent(event: MinimalEvent): boolean {
   return event.type === 'ask.question'
-    || (event.type === 'tool.call' && isAskQuestionToolName(event.payload?.tool));
+    || (event.type === 'tool.call' && isAskQuestionToolCallPayload(event.payload));
 }
 
 function isAskTimelineEvent(event: MinimalEvent): boolean {
   if (event.type === 'ask.question') return normalizeAskQuestionsPayload(event.payload?.questions).length > 0;
-  if (event.type === 'tool.call' && isAskQuestionToolName(event.payload?.tool)) {
+  if (event.type === 'tool.call' && isAskQuestionToolCallPayload(event.payload)) {
     return extractAskQuestionsFromToolCallPayload(event.payload).length > 0;
   }
   return false;

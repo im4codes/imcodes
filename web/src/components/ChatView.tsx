@@ -115,7 +115,7 @@ import { AskQuestionClearButton, AskQuestionOption, AskQuestionPagerControls, bu
 import {
   extractAskQuestionsFromToolCallPayload,
   getAskQuestionSignature,
-  isAskQuestionToolName,
+  isAskQuestionToolCallPayload,
   normalizeAskQuestionsPayload,
   resolveAskQuestionEventToolUseId,
 } from '@shared/ask-question-normalize.js';
@@ -9578,7 +9578,7 @@ const ChatEvent = memo(function ChatEvent({
 
     case 'tool.call': {
       const { toolName, toolInput } = deriveToolCallDisplay(event);
-      if (isAskQuestionToolName(toolName)) {
+      if (isAskQuestionToolCallPayload(event.payload, toolInput)) {
         const extractedQuestions = extractAskQuestionsFromToolCallPayload(event.payload, toolInput);
         if (extractedQuestions.length > 0) {
           return (
@@ -9756,7 +9756,7 @@ const ChatEvent = memo(function ChatEvent({
 
 function isAskQuestionToolCallEvent(event: TimelineEvent): boolean {
   return event.type === 'tool.call'
-    && isAskQuestionToolName(event.payload?.tool)
+    && isAskQuestionToolCallPayload(event.payload)
     && extractAskQuestionsFromToolCallPayload(event.payload).length > 0;
 }
 

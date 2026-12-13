@@ -19,7 +19,7 @@ import { syncIncognitoTimelineSessions, forgetIncognitoTimelineSessions, isIncog
 import { isIncognitoSession } from '@shared/session-incognito-types.js';
 import {
   extractAskQuestionsFromToolCallPayload,
-  isAskQuestionToolName,
+  isAskQuestionToolCallPayload,
   normalizeAskQuestionsPayload,
   resolveAskQuestionEventToolUseId,
 } from '@shared/ask-question-normalize.js';
@@ -11162,7 +11162,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
             triggerIdleAlert(event.sessionId);
           }
         }
-        const isAskToolCall = event.type === 'tool.call' && isAskQuestionToolName(event.payload.tool);
+        const isAskToolCall = event.type === 'tool.call' && isAskQuestionToolCallPayload(event.payload);
         const liveAskQuestions = event.type === 'ask.question'
           ? normalizeAskQuestionsPayload(event.payload.questions)
           : isAskToolCall
