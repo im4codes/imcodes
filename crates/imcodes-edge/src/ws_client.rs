@@ -1379,11 +1379,14 @@ async fn run_ws_loop_with_heartbeat(
     let terminal_manager = Arc::new(MachineTerminalManager::with_bound_user(
         initial_cred.bound_user.clone(),
     ));
-    let file_state = Arc::new(FileTransferState::new(
-        initial_cred.server_id.clone(),
-        initial_cred.server_url.clone(),
-        cfg.clone(),
-    ));
+    let file_state = Arc::new(
+        FileTransferState::new(
+            initial_cred.server_id.clone(),
+            initial_cred.server_url.clone(),
+            cfg.clone(),
+        )
+        .with_bound_user(initial_cred.bound_user.clone()),
+    );
     let upgrader = UpgradeCoordinator::new(cfg.clone(), cred_shared.clone(), bridge.clone())
         .with_instance_lock(instance_lock);
 
