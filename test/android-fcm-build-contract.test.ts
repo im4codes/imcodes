@@ -2,6 +2,7 @@ import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { dirname, resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
+import { parse as parseYaml } from 'yaml';
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const read = (relative: string): string => readFileSync(resolve(repoRoot, relative), 'utf8');
@@ -90,5 +91,50 @@ describe('Android FCM package split contract', () => {
     expect(withFcmManifest).toContain('withFcm');
     expect(withoutFcmManifest).toContain('com.im.codes.PUSH_FLAVOR');
     expect(withoutFcmManifest).toContain('withoutFcm');
+  });
+
+  it('caches Gradle dependencies/wrapper in android-release and retries without --refresh-dependencies', () => {
+    const workflow = parseYaml(read('.github/workflows/ci.yml')) as {
+      jobs: Record<string, {
+        'timeout-minutes'?: number;
+        steps?: Array<{ name?: string; uses?: string; if?: string; with?: Record<string, string>; run?: string }>;
+      }>;
+    };
+    const androidJob = workflow.jobs['android-release'];
+    expect(androidJob).toBeDefined();
+    expect(androidJob['timeout-minutes']).toBe(30);
+
+    const steps = androidJob.steps ?? [];
+    const cacheIndex = steps.findIndex((s) => s.uses === 'actions/cache@v4' && String(s.with?.path ?? '').includes('.gradle/caches'));
+    const warmIndex = steps.findIndex((s) => s.name === 'Warm Gradle wrapper distribution');
+    expect(cacheIndex).toBeGreaterThan(-1);
+    expect(warmIndex).toBeGreaterThan(cacheIndex);
+
+    const cacheWith = steps[cacheIndex]!.with ?? {};
+    expect(cacheWith.path).toContain('~/.gradle/caches');
+    expect(cacheWith.path).toContain('~/.gradle/wrapper');
+    expect(cacheWith.path).not.toContain('web/android/app/build');
+    expect(cacheWith.path).not.toContain('keystore');
+    expect(cacheWith.path).not.toContain('google-services.json');
+    expect(cacheWith.key).toContain('imcodes-android-gradle-${{ runner.os }}-');
+    expect(cacheWith.key).toContain("web/android/**/*.gradle*");
+    expect(cacheWith.key).toContain("web/android/gradle/wrapper/gradle-wrapper.properties");
+    expect(cacheWith.key).toContain("web/package-lock.json");
+    expect(cacheWith.key).toContain("packages/**/*.gradle*");
+    expect(cacheWith['restore-keys']).toContain('imcodes-android-gradle-${{ runner.os }}-');
+
+    const gradlewSteps = steps.filter((s) => (s.run ?? '').includes('./gradlew'));
+    expect(gradlewSteps.length).toBeGreaterThanOrEqual(4);
+    for (const step of gradlewSteps) {
+      expect(step.run).not.toContain('--refresh-dependencies');
+      if (step.run!.includes('assembleWithFcmRelease') || step.run!.includes('assembleWithoutFcmRelease') || step.run!.includes('testDebugUnitTest')) {
+        expect(step.run).toContain('--no-daemon');
+      }
+    }
+
+    const cleanupStep = steps.find((s) => (s.run ?? '').includes('--stop') && (s.run ?? '').includes('.gradle/caches'));
+    expect(cleanupStep).toBeDefined();
+    expect(cleanupStep!.if).toBe('always()');
+    expect(cleanupStep!.run).toContain("*.lock");
   });
 });

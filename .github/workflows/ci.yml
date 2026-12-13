@@ -3210,6 +3210,16 @@ jobs:
           yes | sdkmanager --licenses
           sdkmanager "platforms;android-36" "build-tools;36.0.0" "platform-tools"
 
+      - name: Cache Gradle dependencies and wrapper
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: imcodes-android-gradle-${{ runner.os }}-${{ hashFiles('web/android/**/*.gradle*', 'web/android/gradle/wrapper/gradle-wrapper.properties', 'web/package-lock.json', 'packages/**/*.gradle*') }}-v1
+          restore-keys: |
+            imcodes-android-gradle-${{ runner.os }}-
+
       - name: Warm Gradle wrapper distribution
         shell: bash
         run: |
@@ -3268,13 +3278,9 @@ jobs:
           (
             cd android
             # Gate both release flavors on native speech lifecycle/permission tests.
-            ../../scripts/ci-retry.sh 2 180 ./gradlew :imcodes-streaming-speech:testDebugUnitTest --stacktrace
+            ../../scripts/ci-retry.sh 2 180 ./gradlew :imcodes-streaming-speech:testDebugUnitTest --no-daemon --stacktrace
             for attempt in 1 2 3; do
-              extra_flag=""
-              if [ "$attempt" -gt 1 ]; then
-                extra_flag="--refresh-dependencies"
-              fi
-              if timeout --kill-after=15 600 ./gradlew assembleWithFcmRelease bundleWithFcmRelease --stacktrace ${extra_flag}; then
+              if timeout --kill-after=15 600 ./gradlew assembleWithFcmRelease bundleWithFcmRelease --no-daemon --stacktrace; then
                 exit 0
               fi
               if [ "$attempt" -lt 3 ]; then
@@ -3298,11 +3304,7 @@ jobs:
           (
             cd android
             for attempt in 1 2 3; do
-              extra_flag=""
-              if [ "$attempt" -gt 1 ]; then
-                extra_flag="--refresh-dependencies"
-              fi
-              if timeout --kill-after=15 600 ./gradlew assembleWithoutFcmRelease bundleWithoutFcmRelease --stacktrace ${extra_flag}; then
+              if timeout --kill-after=15 600 ./gradlew assembleWithoutFcmRelease bundleWithoutFcmRelease --no-daemon --stacktrace; then
                 exit 0
               fi
               if [ "$attempt" -lt 3 ]; then
@@ -3313,6 +3315,17 @@ jobs:
             echo "Gradle withoutFcmRelease build failed after 3 attempts." >&2
             exit 1
           )
+
+      - name: Stop Gradle daemon and clean cache lockfiles
+        if: always()
+        shell: bash
+        run: |
+          if [ -x web/android/gradlew ]; then
+            (cd web/android && ./gradlew --stop) || true
+          fi
+          if [ -d "$HOME/.gradle/caches" ]; then
+            find "$HOME/.gradle/caches" -type f -name '*.lock' -delete || true
+          fi
 
       - name: Get version info
         id: version
