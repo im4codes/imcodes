@@ -336,3 +336,57 @@ export function execFileOffMainCallback(
     (error: ExecFileException & { stdout?: unknown; stderr?: unknown }) => callback(error, String(error?.stdout ?? ''), String(error?.stderr ?? '')),
   );
 }
+
+const PROVEN_PRE_SPAWN_ERRNOS = new Set([
+  'ENOENT',
+  'EACCES',
+  'ENOTDIR',
+  'EPERM',
+  'E2BIG',
+  'ENOMEM',
+  'EMFILE',
+  'ENFILE',
+  'EAGAIN',
+  'ENAMETOOLONG',
+  'ELOOP',
+  'EFAULT',
+]);
+
+/**
+ * True ONLY when a Node `child_process` error proves the OS failed before
+ * spawning/executing the target subprocess (never killed/signaled, never a
+ * child exit code, and never an exec-helper crash/timeout).
+ */
+export function isProvenPreSpawnError(error: unknown): boolean {
+  if (!error || typeof error !== 'object') return false;
+  const e = error as {
+    code?: unknown;
+    syscall?: unknown;
+    killed?: unknown;
+    signal?: unknown;
+  };
+  if (e.killed === true || (e.signal !== undefined && e.signal !== null)) return false;
+  if (typeof e.code !== 'string' || !PROVEN_PRE_SPAWN_ERRNOS.has(e.code)) return false;
+  if (typeof e.syscall !== 'string') return false;
+  return e.syscall === 'spawn' || e.syscall.startsWith('spawn ') || e.syscall === 'posix_spawn';
+}
+
+/**
+ * Execute a subprocess write operation and fire `onWriteMayHaveStarted` once
+ * unless the failure is a proven OS pre-spawn error before any child started.
+ */
+export async function execWithPreWriteHook<T>(
+  run: () => Promise<T>,
+  onWriteMayHaveStarted?: () => void,
+): Promise<T> {
+  try {
+    const result = await run();
+    onWriteMayHaveStarted?.();
+    return result;
+  } catch (error) {
+    if (!isProvenPreSpawnError(error)) {
+      onWriteMayHaveStarted?.();
+    }
+    throw error;
+  }
+}

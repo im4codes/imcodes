@@ -34,7 +34,11 @@ import { registerTempFile, removeTrackedTempFile } from '../store/temp-file-stor
 import type { ResolvedWinTargetPlan, WinLaunchSpec } from './win-launch.js';
 import { terminalStageTrace } from '../util/terminal-stage-trace.js';
 import { shellQuote } from '../util/shell-quote.js';
-import { execFileOffMain as execFile, execFileOffMainIdempotent as execFileRead } from '../util/exec-helper.js';
+import {
+  execFileOffMain as execFile,
+  execFileOffMainIdempotent as execFileRead,
+  execWithPreWriteHook,
+} from '../util/exec-helper.js';
 
 
 // ── Backend detection ───────────────────────────────────────────────────────────
@@ -277,12 +281,24 @@ async function tmuxRunWithHook(args: string[], onBeforeExecute?: () => void): Pr
 
 async function tmuxRunSpawn(args: string[], trim = true, onBeforeExecute?: () => void): Promise<string> {
   let lastError: unknown;
+  // Preserve uncertainty across internal retries: once any attempt spawns (or
+  // fails post-spawn/ambiguously), a later ENOENT/ensure failure must not
+  // report a proven zero-byte outcome and trigger at-most-once rollback.
+  let writeUncertain = false;
+  const markUncertain = () => {
+    if (!writeUncertain) {
+      writeUncertain = true;
+      onBeforeExecute?.();
+    }
+  };
   const attempts = 3;
   for (let attempt = 0; attempt < attempts; attempt++) {
     await ensureTmuxServer();
-    onBeforeExecute?.();
     try {
-      const { stdout } = await (isCoalescableTmuxRead(args) ? execFileRead : execFile)('tmux', args);
+      const { stdout } = await execWithPreWriteHook(
+        () => (isCoalescableTmuxRead(args) ? execFileRead : execFile)('tmux', args),
+        markUncertain,
+      );
       return trim ? stdout.trim() : stdout;
     } catch (error) {
       if (!isRecoverableTmuxServerError(error)) throw error;

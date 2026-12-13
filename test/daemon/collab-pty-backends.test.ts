@@ -121,6 +121,7 @@ import {
   deliverInboundCollabPayload,
   resetCollabInboundStateForTests,
 } from '../../src/daemon/collab-inbound.js';
+import { registerPane, unregisterPane, weztermSendText } from '../../src/agent/wezterm.js';
 import { rustPtyHost } from '../../src/daemon/rust-pty-host.js';
 import { clearAllResend } from '../../src/daemon/transport-resend-queue.js';
 import { flushStore, removeSession, upsertSession } from '../../src/store/session-store.js';
@@ -372,6 +373,48 @@ describe('cross-server collab Option A pre-write rollback across real tmux and r
       hostInternals.sessions.delete(sessionName);
       hostInternals.child = null;
       store.close();
+    }
+  });
+
+  it('keeps onBeforeFirstByte false on WezTerm pre-spawn ENOENT and sets it true on post-spawn child exit failure', async () => {
+    const wezSession = `deck_wez_test_${Date.now()}`;
+    registerPane(wezSession, '42');
+    try {
+      mocks.execFile.mockImplementationOnce((_file: string, _args: readonly string[], optsOrCb?: unknown, maybeCb?: unknown) => {
+        const cb = (typeof optsOrCb === 'function' ? optsOrCb : maybeCb) as ((err: Error | null, res?: { stdout: string; stderr: string }) => void) | undefined;
+        queueMicrotask(() => cb?.(null, { stdout: '[]', stderr: '' }));
+        return {} as never;
+      });
+      mocks.execFile.mockImplementationOnce((_file: string, _args: readonly string[], optsOrCb?: unknown, maybeCb?: unknown) => {
+        const cb = (typeof optsOrCb === 'function' ? optsOrCb : maybeCb) as ((err: Error | null, res?: { stdout: string; stderr: string }) => void) | undefined;
+        const enoent = Object.assign(new Error('spawn wezterm ENOENT'), {
+          code: 'ENOENT',
+          errno: -2,
+          syscall: 'spawn wezterm',
+        });
+        queueMicrotask(() => cb?.(enoent));
+        return {} as never;
+      });
+
+      let writeStarted = false;
+      await expect(weztermSendText(wezSession, 'hello', () => { writeStarted = true; })).rejects.toThrow('ENOENT');
+      expect(writeStarted).toBe(false);
+
+      mocks.execFile.mockImplementationOnce((_file: string, _args: readonly string[], optsOrCb?: unknown, maybeCb?: unknown) => {
+        const cb = (typeof optsOrCb === 'function' ? optsOrCb : maybeCb) as ((err: Error | null, res?: { stdout: string; stderr: string }) => void) | undefined;
+        const childExit = Object.assign(new Error('wezterm send-text exit 1'), {
+          code: 1,
+          killed: false,
+          signal: null,
+        });
+        queueMicrotask(() => cb?.(childExit));
+        return {} as never;
+      });
+
+      await expect(weztermSendText(wezSession, 'hello', () => { writeStarted = true; })).rejects.toThrow('exit 1');
+      expect(writeStarted).toBe(true);
+    } finally {
+      unregisterPane(wezSession);
     }
   });
 });

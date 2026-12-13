@@ -17,7 +17,7 @@ import * as path from 'path';
 import * as os from 'os';
 import { Readable } from 'stream';
 import { TMUX_KEY_TO_ESCAPE } from './key-map.js';
-import { execFileOffMain as execFile } from '../util/exec-helper.js';
+import { execFileOffMain as execFile, execWithPreWriteHook } from '../util/exec-helper.js';
 import { imcodesStateDir } from '../util/imcodes-state-dir.js';
 
 
@@ -74,10 +74,18 @@ async function ensureWeztermServer(): Promise<void> {
 }
 
 /** Run a wezterm cli command and return trimmed stdout. */
-async function weztermRun(...args: string[]): Promise<string> {
+async function weztermRunWithHook(onBeforeExecute?: () => void, ...args: string[]): Promise<string> {
   await ensureWeztermServer();
-  const { stdout } = await execFile('wezterm', ['cli', ...args], { windowsHide: true });
+  const { stdout } = await execWithPreWriteHook(
+    () => execFile('wezterm', ['cli', ...args], { windowsHide: true }),
+    onBeforeExecute,
+  );
   return stdout.trim();
+}
+
+/** Run a wezterm cli command and return trimmed stdout. */
+async function weztermRun(...args: string[]): Promise<string> {
+  return weztermRunWithHook(undefined, ...args);
 }
 
 export interface WeztermNewSessionOptions {
@@ -192,8 +200,7 @@ export async function weztermListSessions(): Promise<string[]> {
 /** Send text literally to a WezTerm pane (no Enter). */
 export async function weztermSendText(name: string, text: string, onBeforeFirstByte?: () => void): Promise<void> {
   const paneId = requirePaneId(name);
-  onBeforeFirstByte?.();
-  await weztermRun('send-text', '--pane-id', paneId, '--no-paste', '--', text);
+  await weztermRunWithHook(onBeforeFirstByte, 'send-text', '--pane-id', paneId, '--no-paste', '--', text);
 }
 
 /** Send Enter key to a WezTerm pane. */
