@@ -723,18 +723,24 @@ int main() {
                 "missing-dimension persisted value resets to default bottom-right 54x38 compact");
         corruptRestart.Hide();
 
-        // 9. Stacked vertical dual-display coordinate invariance & monitor removal fallback under ASAN/UBSAN.
+        // 9. Stacked vertical dual-display selection & monitor removal fallback through production helpers under ASAN/UBSAN.
         {
-          const auto topWork = common::LocalIndicatorRect{
-              0, -1575, 1280, 775};
+          const std::vector<macos::MacosScreenBounds> stackedScreens = {
+              {{0, 0, 1280, 800}, {0, 40, 1280, 760}},
+              {{0, 800, 1280, 800}, {0, 800, 1280, 775}},
+          };
+          const common::LocalIndicatorRect topWork{0, -1575, 1280, 775};
           common::LocalIndicatorAnchorState dragged{};
-          const common::LocalIndicatorRect draggedTopDown{400, -1238, 54, 38};
-          common::LocalIndicatorRecordDragAnchor(dragged, topWork, draggedTopDown);
-          const auto persisted = common::LocalIndicatorPersistedStateFromAnchor(dragged, true);
+          // Drag near upper display at AppKit (400, 1200, 54, 38) -> top-down y = -(1200 + 38) = -1238.
+          common::LocalIndicatorRecordDragAnchor(dragged, topWork,
+                                                 {400, -1238, 54, 38});
+          const auto persisted =
+              common::LocalIndicatorPersistedStateFromAnchor(dragged, true);
           common::LocalIndicatorPersistedState parsed{};
           Require(common::LocalIndicatorParseState(
                       common::LocalIndicatorSerializeState(persisted), &parsed),
                   "stacked upper-display negative top-down coordinates serialize/parse cleanly");
+
           common::LocalIndicatorAnchorState restoredAnchor{};
           restoredAnchor.has_custom_position = parsed.has_custom_position;
           restoredAnchor.edge = parsed.edge;
@@ -742,23 +748,40 @@ int main() {
           restoredAnchor.anchor_y = parsed.anchor_y;
           restoredAnchor.anchor_width = parsed.anchor_width;
           restoredAnchor.anchor_height = parsed.anchor_height;
-          const auto pt = common::LocalIndicatorAnchorCenter(restoredAnchor);
-          const NSPoint appKitPt = NSMakePoint(static_cast<CGFloat>(pt.x),
-                                               -static_cast<CGFloat>(pt.y));
-          Require(!NSPointInRect(appKitPt, NSMakeRect(0, 0, 1280, 800)) &&
-                      NSPointInRect(appKitPt, NSMakeRect(0, 800, 1280, 800)),
-                  "global top-down anchor center disambiguates upper screen in vertically stacked displays");
-          // Removing upper display clamps fallback onto lower display visibleFrame [0, 40, 1280, 760].
-          const common::LocalIndicatorRect bottomWork{
-              0, -800, 1280, 760};
-          common::LocalIndicatorAnchorState unpluggedAnchor{};
-          bool unpluggedTucked = false;
-          common::LocalIndicatorApplyPersistedState(
-              parsed, bottomWork, &unpluggedAnchor, &unpluggedTucked);
-          Require(unpluggedTucked && unpluggedAnchor.anchor_x == 400 &&
-                      unpluggedAnchor.anchor_y == -800,
-                  "removed upper display clamps tucked anchor onto surviving lower display");
+
+          Require(macos::SelectMacosScreenIndexForAnchor(stackedScreens,
+                                                         restoredAnchor) == 1,
+                  "production screen selector picks upper display (index 1) for stacked vertical layout");
+          std::size_t selectedIdx = 0;
+          const auto restoredCompact = macos::RestoreMacosAnchorFrameOnScreens(
+              stackedScreens, &restoredAnchor, 54, 38,
+              common::LocalIndicatorDisplayMode::kCompact, 14, &selectedIdx);
+          Require(selectedIdx == 1 && restoredCompact.x == 400 &&
+                      restoredCompact.y == 1200 && restoredCompact.width == 54 &&
+                      restoredCompact.height == 38,
+                  "production restore places indicator on upper display at exact AppKit coordinates");
+
+          // Remove upper display -> production selector falls back to lower display (index 0) and clamps inside visible_frame.
+          const std::vector<macos::MacosScreenBounds> survivingScreens = {
+              stackedScreens[0],
+          };
+          common::LocalIndicatorAnchorState unpluggedAnchor = restoredAnchor;
+          Require(macos::SelectMacosScreenIndexForAnchor(survivingScreens,
+                                                         unpluggedAnchor) == 0,
+                  "removed upper display falls back to surviving lower display (index 0)");
+          std::size_t fallbackIdx = 99;
+          const auto clampedFallback = macos::RestoreMacosAnchorFrameOnScreens(
+              survivingScreens, &unpluggedAnchor, 54, 38,
+              common::LocalIndicatorDisplayMode::kCompact, 14, &fallbackIdx);
+          Require(fallbackIdx == 0 && unpluggedAnchor.anchor_x == 400 &&
+                      unpluggedAnchor.anchor_y == -800 &&
+                      clampedFallback.x == 400 && clampedFallback.y == 762 &&
+                      clampedFallback.width == 54 &&
+                      clampedFallback.height == 38,
+                  "removed upper display clamps indicator cleanly inside surviving lower display visibleFrame");
+
           // Overflow guard under UBSAN for INT_MIN/INT_MAX anchors.
+          const common::LocalIndicatorRect bottomWork{0, -800, 1280, 760};
           common::LocalIndicatorAnchorState extreme{
               true, common::LocalIndicatorEdge::kRight, INT_MAX, INT_MIN, 76, 38};
           const auto ec = common::LocalIndicatorAnchorCenter(extreme);

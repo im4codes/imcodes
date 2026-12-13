@@ -181,39 +181,29 @@ static NSRect IMCodesAppKitFromTopDown(
       static_cast<CGFloat>(rect.width), static_cast<CGFloat>(rect.height));
 }
 
-static NSScreen *IMCodesScreenForAnchor(
-    const imcodes::remote_desktop::common::LocalIndicatorAnchorState &anchor) {
-  const auto center =
-      imcodes::remote_desktop::common::LocalIndicatorAnchorCenter(anchor);
-  // Global top-down y converts back to AppKit y by negating.
-  const double targetX = static_cast<double>(center.x);
-  const double targetY = -static_cast<double>(center.y);
-  const NSPoint targetPt =
-      NSMakePoint(static_cast<CGFloat>(targetX), static_cast<CGFloat>(targetY));
-  for (NSScreen *candidate in [NSScreen screens]) {
-    if (NSPointInRect(targetPt, candidate.frame)) {
-      return candidate;
-    }
+static imcodes::remote_desktop::macos::MacosScreenBounds
+IMCodesScreenBoundsFromScreen(NSScreen *screen) {
+  if (screen == nil) {
+    return {{0, 0, 1280, 800}, {0, 0, 1280, 800}};
   }
-  NSScreen *nearest = nil;
-  double bestDistSq = 0.0;
+  auto toRect = [](NSRect r) {
+    return imcodes::remote_desktop::common::LocalIndicatorRect{
+        static_cast<int>(std::lround(NSMinX(r))),
+        static_cast<int>(std::lround(NSMinY(r))),
+        std::max(1, static_cast<int>(std::lround(NSWidth(r)))),
+        std::max(1, static_cast<int>(std::lround(NSHeight(r)))),
+    };
+  };
+  return {toRect(screen.frame), toRect(screen.visibleFrame)};
+}
+
+static std::vector<imcodes::remote_desktop::macos::MacosScreenBounds>
+IMCodesAllScreenBounds() {
+  std::vector<imcodes::remote_desktop::macos::MacosScreenBounds> result;
   for (NSScreen *candidate in [NSScreen screens]) {
-    const NSRect vis = candidate.visibleFrame;
-    const double clampedX =
-        std::clamp(targetX, static_cast<double>(NSMinX(vis)),
-                   static_cast<double>(NSMaxX(vis)));
-    const double clampedY =
-        std::clamp(targetY, static_cast<double>(NSMinY(vis)),
-                   static_cast<double>(NSMaxY(vis)));
-    const double dx = targetX - clampedX;
-    const double dy = targetY - clampedY;
-    const double distSq = dx * dx + dy * dy;
-    if (nearest == nil || distSq < bestDistSq) {
-      bestDistSq = distSq;
-      nearest = candidate;
-    }
+    result.push_back(IMCodesScreenBoundsFromScreen(candidate));
   }
-  return nearest ?: IMCodesScreenForPoint([NSEvent mouseLocation]);
+  return result;
 }
 
 @implementation IMCodesLocalDisclosureController
@@ -400,34 +390,31 @@ static NSScreen *IMCodesScreenForAnchor(
     width = static_cast<int>(std::lround(kIMCodesIndicatorExpandedWidth));
     height = static_cast<int>(std::lround(kIMCodesIndicatorExpandedHeight));
   }
-  NSScreen *screen = nil;
+  std::vector<imcodes::remote_desktop::macos::MacosScreenBounds> screens;
   NSScreen *windowScreen = _window.screen;
   if (_anchor.has_custom_position && _hasPositionedWindow &&
       windowScreen != nil && [[NSScreen screens] containsObject:windowScreen]) {
-    screen = windowScreen;
+    screens.push_back(IMCodesScreenBoundsFromScreen(windowScreen));
   } else if (_anchor.has_custom_position) {
-    screen = IMCodesScreenForAnchor(_anchor);
+    screens = IMCodesAllScreenBounds();
+    if (screens.empty()) {
+      screens.push_back(IMCodesScreenBoundsFromScreen(
+          IMCodesScreenForPoint([NSEvent mouseLocation])));
+    }
   } else {
-    screen = IMCodesScreenForPoint([NSEvent mouseLocation]);
+    screens.push_back(IMCodesScreenBoundsFromScreen(
+        IMCodesScreenForPoint([NSEvent mouseLocation])));
   }
-  const NSRect visible =
-      screen != nil ? screen.visibleFrame : NSMakeRect(0, 0, 1280, 800);
-  const auto work = IMCodesTopDownWorkRect(visible);
-  if (_anchor.has_custom_position) {
-    const auto clampedAnchor =
-        imcodes::remote_desktop::common::LocalIndicatorClampOrigin(
-            work, _anchor.anchor_width, _anchor.anchor_height, _anchor.anchor_x,
-            _anchor.anchor_y);
-    _anchor.anchor_x = clampedAnchor.x;
-    _anchor.anchor_y = clampedAnchor.y;
-    _anchor.anchor_width = clampedAnchor.width;
-    _anchor.anchor_height = clampedAnchor.height;
-  }
-  const auto target = imcodes::remote_desktop::common::LocalIndicatorAnchorGeometry(
-      work, width, height, mode,
-      static_cast<int>(std::lround(kIMCodesIndicatorCornerMargin)), _anchor);
+  const auto target =
+      imcodes::remote_desktop::macos::RestoreMacosAnchorFrameOnScreens(
+          screens, &_anchor, width, height, mode,
+          static_cast<int>(std::lround(kIMCodesIndicatorCornerMargin)));
   _indicatorView.edge = _anchor.edge;
-  [_window setFrame:IMCodesAppKitFromTopDown(target) display:YES];
+  [_window setFrame:NSMakeRect(static_cast<CGFloat>(target.x),
+                               static_cast<CGFloat>(target.y),
+                               static_cast<CGFloat>(target.width),
+                               static_cast<CGFloat>(target.height))
+            display:YES];
   _hasPositionedWindow = YES;
 }
 
@@ -997,6 +984,96 @@ static void IMCodesDrawTinyRobot(NSRect box, int frame, BOOL active,
 
 
 namespace imcodes::remote_desktop::macos {
+
+int SelectMacosScreenIndexForAnchor(
+    const std::vector<MacosScreenBounds> &screens,
+    const common::LocalIndicatorAnchorState &anchor) noexcept {
+  if (screens.empty()) return -1;
+  const auto center = common::LocalIndicatorAnchorCenter(anchor);
+  // Global top-down y converts back to AppKit y by negating.
+  const double target_x = static_cast<double>(center.x);
+  const double target_y = -static_cast<double>(center.y);
+  for (std::size_t i = 0; i < screens.size(); ++i) {
+    const auto &f = screens[i].frame;
+    if (target_x >= static_cast<double>(f.x) &&
+        target_x < static_cast<double>(f.x) + std::max(1, f.width) &&
+        target_y >= static_cast<double>(f.y) &&
+        target_y < static_cast<double>(f.y) + std::max(1, f.height)) {
+      return static_cast<int>(i);
+    }
+  }
+  std::size_t best_idx = 0;
+  double best_dist_sq = 0.0;
+  bool has_best = false;
+  for (std::size_t i = 0; i < screens.size(); ++i) {
+    const auto &v = screens[i].visible_frame;
+    const double min_x = static_cast<double>(v.x);
+    const double max_x = min_x + std::max(1, v.width);
+    const double min_y = static_cast<double>(v.y);
+    const double max_y = min_y + std::max(1, v.height);
+    const double cx = std::clamp(target_x, min_x, max_x);
+    const double cy = std::clamp(target_y, min_y, max_y);
+    const double dx = target_x - cx;
+    const double dy = target_y - cy;
+    const double dist_sq = dx * dx + dy * dy;
+    if (!has_best || dist_sq < best_dist_sq) {
+      has_best = true;
+      best_dist_sq = dist_sq;
+      best_idx = i;
+    }
+  }
+  return static_cast<int>(best_idx);
+}
+
+common::LocalIndicatorRect RestoreMacosAnchorFrameOnScreens(
+    const std::vector<MacosScreenBounds> &screens,
+    common::LocalIndicatorAnchorState *anchor_in_out, int width, int height,
+    common::LocalIndicatorDisplayMode mode, int margin,
+    std::size_t *selected_index_out) noexcept {
+  common::LocalIndicatorAnchorState fallback_anchor{};
+  common::LocalIndicatorAnchorState &anchor =
+      anchor_in_out != nullptr ? *anchor_in_out : fallback_anchor;
+  int idx = 0;
+  common::LocalIndicatorRect visible{0, 0, 1280, 800};
+  if (!screens.empty()) {
+    idx = anchor.has_custom_position
+              ? SelectMacosScreenIndexForAnchor(screens, anchor)
+              : 0;
+    if (idx < 0 || static_cast<std::size_t>(idx) >= screens.size()) {
+      idx = 0;
+    }
+    visible = screens[static_cast<std::size_t>(idx)].visible_frame;
+  }
+  if (selected_index_out != nullptr) {
+    *selected_index_out = static_cast<std::size_t>(idx);
+  }
+  const int safe_w = std::max(1, visible.width);
+  const int safe_h = std::max(1, visible.height);
+  const common::LocalIndicatorRect work{
+      visible.x,
+      -(visible.y + safe_h),
+      safe_w,
+      safe_h,
+  };
+  if (anchor.has_custom_position) {
+    const auto clamped = common::LocalIndicatorClampOrigin(
+        work, anchor.anchor_width, anchor.anchor_height, anchor.anchor_x,
+        anchor.anchor_y);
+    anchor.anchor_x = clamped.x;
+    anchor.anchor_y = clamped.y;
+    anchor.anchor_width = clamped.width;
+    anchor.anchor_height = clamped.height;
+  }
+  const auto top_down = common::LocalIndicatorAnchorGeometry(
+      work, width, height, mode, margin, anchor);
+  return {
+      top_down.x,
+      -(top_down.y + top_down.height),
+      top_down.width,
+      top_down.height,
+  };
+}
+
 namespace {
 
 

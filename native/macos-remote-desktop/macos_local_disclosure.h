@@ -4,13 +4,31 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <vector>
 
+#include "../remote-desktop-common/local_indicator_visuals.h"
 #include "../remote-desktop-common/platform_interfaces.h"
 
 namespace imcodes::remote_desktop::macos {
 
 inline constexpr std::uint32_t kMacosDisclosureMaxViewers = 64;
 inline constexpr std::uint32_t kMacosDisclosureMaxControllers = 64;
+
+struct MacosScreenBounds {
+  // AppKit global coordinates (origin at bottom-left of screen; +y points up).
+  common::LocalIndicatorRect frame;
+  common::LocalIndicatorRect visible_frame;
+};
+
+[[nodiscard]] int SelectMacosScreenIndexForAnchor(
+    const std::vector<MacosScreenBounds> &screens,
+    const common::LocalIndicatorAnchorState &anchor) noexcept;
+
+[[nodiscard]] common::LocalIndicatorRect RestoreMacosAnchorFrameOnScreens(
+    const std::vector<MacosScreenBounds> &screens,
+    common::LocalIndicatorAnchorState *anchor_in_out, int width, int height,
+    common::LocalIndicatorDisplayMode mode, int margin,
+    std::size_t *selected_index_out = nullptr) noexcept;
 
 struct MacosLocalDisclosureOptions {
   std::uint32_t max_viewers = kMacosDisclosureMaxViewers;
