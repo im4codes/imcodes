@@ -404,11 +404,26 @@ describe('transport queue projection builder', () => {
       qStore.enqueue({ sessionName: 'deck_sub_perf_exec', clientMessageId: 'human-1', text: 'hello', recipient, now: 100 });
       qStore.markFailed('deck_sub_perf_exec', 'human-1', 'dispatch_failed', 101);
 
+      const findByIdsSpy = vi.spyOn(pairStore, 'findPairsByTaskIds');
+      const scanSpies = [
+        vi.spyOn(pairStore, 'findPairsByTaskId'),
+        vi.spyOn(pairStore, 'listPairs'),
+        vi.spyOn(pairStore, 'listActivePairs'),
+        vi.spyOn(pairStore, 'listPairsForBrain'),
+        vi.spyOn(pairStore, 'listPairWindowIds'),
+        vi.spyOn(pairStore, 'pairsForSession'),
+        vi.spyOn(pairStore, 'listRecentTerminalPairs'),
+        vi.spyOn(pairStore, 'listRecentDonePairs'),
+        vi.spyOn(pairStore, 'listEndedWorkspacePairs'),
+      ];
+
       const t0NoNudge = performance.now();
       for (let i = 0; i < 50; i += 1) {
         buildTransportQueueSnapshot('deck_sub_perf_exec', 'test');
       }
       const noNudgePerCallMs = (performance.now() - t0NoNudge) / 50;
+      expect(findByIdsSpy).not.toHaveBeenCalled();
+      for (const spy of scanSpies) expect(spy).not.toHaveBeenCalled();
 
       // Seed 5 failed nudges for historical terminal pairs + measure single snapshot reconciliation pass
       for (let i = 0; i < 5; i += 1) {
@@ -421,6 +436,12 @@ describe('transport queue projection builder', () => {
       const reconcileMs = performance.now() - t0Reconcile;
       const isIntelMac = isIntelMacRunner();
       expect(snap.failedMessageEntries.map((e) => e.clientMessageId)).toEqual(['human-1']);
+      expect(findByIdsSpy).toHaveBeenCalledTimes(1);
+      const queriedIds = findByIdsSpy.mock.calls[0]![0];
+      expect(queriedIds.length).toBeLessThanOrEqual(10);
+      for (let i = 0; i < 5; i += 1) expect(queriedIds).toContain(`tsk_hist_${i}`);
+      expect(findByIdsSpy.mock.results[0]!.value).toHaveLength(5);
+      for (const spy of scanSpies) expect(spy).not.toHaveBeenCalled();
       expect(noNudgePerCallMs).toBeLessThan(isIntelMac ? 50 : 10);
       expect(reconcileMs).toBeLessThan(isIntelMac ? 1000 : 100);
       console.info(`[perf] snapshot noNudgePerCallMs=${noNudgePerCallMs.toFixed(3)}ms reconcile5Of520Ms=${reconcileMs.toFixed(3)}ms`);
