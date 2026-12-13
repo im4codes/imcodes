@@ -3219,9 +3219,9 @@ where
         if has_group_or_world_write && !is_root_sticky_temp {
             return false;
         }
-        if !st.is_symlink
-            && (!st.is_dir
-                || !can_identity_exec_or_traverse_with(current, st, exec_identity, access_x_ok))
+        if st.is_symlink
+            || !st.is_dir
+            || !can_identity_exec_or_traverse_with(current, st, exec_identity, access_x_ok)
         {
             return false;
         }
@@ -8647,6 +8647,37 @@ mod tests {
         )
         .unwrap();
         assert_eq!(canon_found, std::fs::canonicalize(&new_exe).unwrap());
+
+        // Symlink ancestor with macOS-style umask 0755 (not Linux 0777) MUST still be rejected.
+        let macos_sym_meta = UnixPathTrustMeta {
+            uid: 1000,
+            gid: 20,
+            mode: 0o755,
+            is_dir: false,
+            is_file: false,
+            is_symlink: true,
+        };
+        assert!(!ancestors_are_safe_with(
+            Path::new("/Users/k/tmp_alias"),
+            Some(1000),
+            &UnixExecIdentity::CurrentProcess,
+            false,
+            &|p| {
+                if p == Path::new("/Users/k/tmp_alias") {
+                    Some(macos_sym_meta)
+                } else {
+                    Some(UnixPathTrustMeta {
+                        uid: 0,
+                        gid: 0,
+                        mode: 0o755,
+                        is_dir: true,
+                        is_file: false,
+                        is_symlink: false,
+                    })
+                }
+            },
+            &|_| false,
+        ));
 
         // 6. Root-daemon dropping privileges (`Dropped`) vs non-root retaining supplementary groups (`CurrentProcess`/`Explicit`):
         // Newer root-private `chromium-9000` under `/root/.cache/ms-playwright` (mode 0700) MUST be skipped
