@@ -1402,5 +1402,25 @@ describe('the Phase 2B unbound setup wizard markup and strings', () => {
     await inflightReveal;
     expect(byId.get('localPwInput')!.value).toBe('');
     expect(byId.get('localPwInput')!.type).toBe('password');
+
+    // 5. Revealed timed password expiring locally clears via tick() without waiting for poll!
+    const expMs = Date.now() + 25;
+    activeRevealResp = { ok: true, password: 'TimedSecretGen11', generation: 11 };
+    currentState = {
+      ...currentState,
+      localPassword: { enabled: true, policy: '1h', expiresAt: expMs, generation: 11, hasStoredPassword: true, remoteControlLocked: false },
+    };
+    await intervals[1]();
+    await new Promise((r) => setTimeout(r, 15));
+    await byId.get('localPwToggleBtn')!.onclick();
+    await new Promise((r) => setTimeout(r, 15));
+    expect(byId.get('localPwInput')!.value).toBe('TimedSecretGen11');
+    expect(byId.get('localPwInput')!.type).toBe('text');
+
+    await new Promise((r) => setTimeout(r, 35));
+    intervals[0]();
+    expect(byId.get('localPwInput')!.value).toBe('');
+    expect(byId.get('localPwInput')!.type).toBe('password');
+    expect(byId.get('localPwCopyBtn')!.hidden).toBe(true);
   });
 });

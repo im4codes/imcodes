@@ -603,11 +603,14 @@ export const LOCAL_PANEL_PAGE_SCRIPT = String.raw`
     localPwRevealedFromServer = false;
     localPwRevealedGen = null;
   }
+  function isLocalPasswordExpired(lp) {
+    return Boolean(lp && lp.enabled && typeof lp.expiresAt === 'number' && lp.expiresAt <= Date.now());
+  }
   function canCopyLocalPassword() {
     if (!state || state.setup || offline) return false;
     if (isRemoteControlLocked()) return false;
     var lp = state.localPassword || null;
-    return Boolean(lp && lp.enabled && lp.hasStoredPassword);
+    return Boolean(lp && lp.enabled && !isLocalPasswordExpired(lp) && lp.hasStoredPassword);
   }
   function renderLocalPassword() {
     var card = $('localPwCard');
@@ -621,7 +624,8 @@ export const LOCAL_PANEL_PAGE_SCRIPT = String.raw`
     }
     card.hidden = false;
     var lp = state.localPassword || null;
-    var enabled = Boolean(lp && lp.enabled);
+    var expiredLocally = isLocalPasswordExpired(lp);
+    var enabled = Boolean(lp && lp.enabled && !expiredLocally);
     var remoteLocked = isRemoteControlLocked();
     var liveGen = lp && typeof lp.generation === 'number' ? lp.generation : null;
     var revealStillValid = Boolean(
@@ -1135,7 +1139,7 @@ export const LOCAL_PANEL_PAGE_SCRIPT = String.raw`
           return;
         }
         var lp = state && state.localPassword ? state.localPassword : null;
-        if (!$('localPwInput').value && lp && lp.enabled && lp.hasStoredPassword && !offline) {
+        if (!$('localPwInput').value && lp && lp.enabled && !isLocalPasswordExpired(lp) && lp.hasStoredPassword && !offline) {
           var myReq = ++pwRequestSeq;
           var reqGen = typeof lp.generation === 'number' ? lp.generation : null;
           localPwRevealReq = { seq: myReq, gen: reqGen };
@@ -1155,6 +1159,7 @@ export const LOCAL_PANEL_PAGE_SCRIPT = String.raw`
                   !isRemoteControlLocked() &&
                   curLp &&
                   curLp.enabled &&
+                  !isLocalPasswordExpired(curLp) &&
                   curLp.hasStoredPassword &&
                   data &&
                   typeof data.password === 'string' &&

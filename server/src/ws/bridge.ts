@@ -4321,6 +4321,33 @@ export class WsBridge {
     ) ?? false;
   }
 
+  static async notifyRemoteDesktopLocalPasswordStateChanged(
+    db: Database,
+    hostId: string,
+  ): Promise<void> {
+    if (!hostId) return;
+    const rows = await db.query<{ server_id: string }>(
+      'SELECT server_id FROM remote_desktop_host_endpoints WHERE host_id = $1 AND endpoint_role = $2',
+      [hostId, HOST_ENDPOINT_ROLE.CONTROLLED],
+    ).catch(() => [] as Array<{ server_id: string }>);
+    await Promise.all(rows.map(async (row) => {
+      const bridge = WsBridge.instances.get(row.server_id);
+      if (!bridge
+        || bridge.daemonNodeRole !== NODE_ROLE.CONTROLLED
+        || !bridge.authenticated
+        || !bridge.daemonWs
+        || bridge.daemonGeneration <= 0) {
+        return;
+      }
+      await bridge.pushRemoteDesktopLocalPasswordState(
+        db,
+        bridge.daemonWs,
+        bridge.daemonGeneration,
+        hostId,
+      );
+    }));
+  }
+
   /**
    * Production adapter for one-use signed-shell launch contexts. Resolution
    * and delivery both re-check the same live, authenticated controlled-node

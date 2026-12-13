@@ -139,11 +139,17 @@ struct LocalPasswordWaiter {
     tx: tokio::sync::oneshot::Sender<Result<ValidatedLocalPasswordState, String>>,
 }
 
+struct LocalPasswordQueryWaiter {
+    origin_epoch: u64,
+    tx: tokio::sync::oneshot::Sender<Result<(), String>>,
+}
+
 const LOCAL_PASSWORD_STATE_FILE: &str = "local_password_state.json";
 const MAX_AUTO_LOCAL_PASSWORD_ATTEMPTS: u32 = 3;
 const AUTO_LOCAL_PASSWORD_RETRY_DELAY_MS: u64 = 500;
 const LOCAL_PASSWORD_QUERY_TIMEOUT_MS: u64 = 5_000;
 const LOCAL_PASSWORD_AUTO_SET_TIMEOUT_MS: u64 = 8_000;
+const LOCAL_PASSWORD_POLL_REFRESH_MS: u64 = 3_000;
 
 fn default_local_password_file_version() -> u32 {
     1
@@ -182,11 +188,13 @@ struct LocalPasswordCoordinatorState {
     state: Option<LocalPanelPasswordState>,
     synced_host_id: Option<String>,
     synced_generation: Option<u64>,
+    last_sync_at_ms: u64,
     queried_host_id: Option<String>,
     queried_generation: Option<u64>,
     query_seq: u64,
     active_query: Option<(String, u64, u64, u64)>,
     query_attempts: u32,
+    query_waiters: Vec<LocalPasswordQueryWaiter>,
     deferred_auto_init: Option<(String, u64, u64)>,
     auto_provision_key: Option<(String, u64)>,
     auto_provision_attempts: u32,
@@ -248,6 +256,9 @@ struct BridgeInner {
     local_password_query_timeout_ms: AtomicU64,
     local_password_auto_timeout_ms: AtomicU64,
     local_password_retry_delay_ms: AtomicU64,
+    local_password_poll_refresh_ms: AtomicU64,
+    #[cfg(test)]
+    fail_next_local_password_persists: AtomicU64,
 }
 
 impl EdgeRemoteDesktopBridge {
@@ -409,6 +420,9 @@ impl EdgeRemoteDesktopBridge {
                 local_password_query_timeout_ms: AtomicU64::new(LOCAL_PASSWORD_QUERY_TIMEOUT_MS),
                 local_password_auto_timeout_ms: AtomicU64::new(LOCAL_PASSWORD_AUTO_SET_TIMEOUT_MS),
                 local_password_retry_delay_ms: AtomicU64::new(AUTO_LOCAL_PASSWORD_RETRY_DELAY_MS),
+                local_password_poll_refresh_ms: AtomicU64::new(LOCAL_PASSWORD_POLL_REFRESH_MS),
+                #[cfg(test)]
+                fail_next_local_password_persists: AtomicU64::new(0),
             }),
         };
         bridge.spawn_watchdog_loop();
@@ -503,6 +517,20 @@ impl EdgeRemoteDesktopBridge {
         self.inner
             .local_password_retry_delay_ms
             .store(retry_delay_ms.max(1), Ordering::Release);
+    }
+
+    #[cfg(test)]
+    pub fn set_local_password_poll_refresh_ms_for_test(&self, refresh_ms: u64) {
+        self.inner
+            .local_password_poll_refresh_ms
+            .store(refresh_ms.max(1), Ordering::Release);
+    }
+
+    #[cfg(test)]
+    pub fn fail_next_local_password_persists_for_test(&self, count: u64) {
+        self.inner
+            .fail_next_local_password_persists
+            .store(count, Ordering::Release);
     }
 
     #[cfg(test)]
@@ -647,10 +675,14 @@ impl EdgeRemoteDesktopBridge {
                 cs.local_password.state = None;
                 cs.local_password.synced_host_id = None;
                 cs.local_password.synced_generation = None;
+                cs.local_password.last_sync_at_ms = 0;
                 cs.local_password.queried_host_id = None;
                 cs.local_password.queried_generation = None;
                 cs.local_password.active_query = None;
                 cs.local_password.query_attempts = 0;
+                for w in cs.local_password.query_waiters.drain(..) {
+                    let _ = w.tx.send(Err("daemon_generation_changed".to_string()));
+                }
                 cs.local_password.deferred_auto_init = None;
                 cs.local_password.auto_provision_key = None;
                 cs.local_password.auto_provision_attempts = 0;
@@ -943,8 +975,14 @@ impl EdgeRemoteDesktopBridge {
                 );
             let local_password = match cs.local_password.state.clone() {
                 Some(mut st) => {
+                    let expired = st.enabled && is_local_password_expired(&st, now);
+                    if expired {
+                        st.enabled = false;
+                        st.has_stored_password = false;
+                    } else {
+                        st.has_stored_password = st.enabled && has_stored;
+                    }
                     st.busy = busy;
-                    st.has_stored_password = st.enabled && has_stored;
                     st.remote_control_locked = remote_control_locked;
                     Some(st)
                 }
@@ -981,8 +1019,13 @@ impl EdgeRemoteDesktopBridge {
             return;
         }
         let current_epoch = self.inner.auth_epoch.load(Ordering::Acquire);
+        let refresh_ms = self
+            .inner
+            .local_password_poll_refresh_ms
+            .load(Ordering::Acquire);
         let already_synced = cs.local_password.synced_generation == Some(daemon_gen)
-            && cs.local_password.synced_host_id.as_deref() == Some(host_id.as_str());
+            && cs.local_password.synced_host_id.as_deref() == Some(host_id.as_str())
+            && now.saturating_sub(cs.local_password.last_sync_at_ms) < refresh_ms;
         let query_inflight = cs.local_password.active_query.as_ref().is_some_and(|(h, g, ep, _)| {
             h == &host_id && *g == daemon_gen && *ep == current_epoch
         });
@@ -1219,6 +1262,7 @@ impl EdgeRemoteDesktopBridge {
             return Err("not_found".to_string());
         };
         if !live.enabled
+            || is_local_password_expired(live, now_epoch_ms())
             || !has_valid_stored_secret(&cs.local_password.persisted, host_id, live.generation)
         {
             return Err("not_found".to_string());
@@ -1230,6 +1274,75 @@ impl EdgeRemoteDesktopBridge {
             return Err("not_found".to_string());
         };
         Ok((secret.clone(), entry.generation))
+    }
+
+    pub async fn reveal_local_password_live_impl(&self) -> Result<(String, Option<u64>), String> {
+        {
+            let core = self.inner.core.lock().await;
+            if core
+                .active_connections_snapshot()
+                .iter()
+                .any(|c| c.mode == "control")
+            {
+                return Err("remote_control_locked".to_string());
+            }
+        }
+        let (rx, query_timeout_ms) = {
+            let mut cs = self.inner.control_state.lock().unwrap();
+            if self.inner.shutting_down.load(Ordering::Acquire) {
+                return Err("offline".to_string());
+            }
+            let current_epoch = self.inner.auth_epoch.load(Ordering::Acquire);
+            let Some(ref b) = cs.outbound else {
+                return Err("not_ready".to_string());
+            };
+            if b.epoch != current_epoch || !*b.auth_rx.borrow() {
+                return Err("offline".to_string());
+            }
+            let host_id = cs.node_context.authoritative_host_id.clone();
+            let Some(daemon_gen) = cs
+                .node_context
+                .daemon_generation
+                .filter(|&g| g > 0 && !host_id.is_empty())
+            else {
+                return Err("not_ready".to_string());
+            };
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            cs.local_password
+                .query_waiters
+                .push(LocalPasswordQueryWaiter {
+                    origin_epoch: current_epoch,
+                    tx,
+                });
+            let query_inflight = cs
+                .local_password
+                .active_query
+                .as_ref()
+                .is_some_and(|(h, g, ep, _)| {
+                    h == &host_id && *g == daemon_gen && *ep == current_epoch
+                });
+            if !query_inflight {
+                send_local_password_query_with_timeout_locked(
+                    &self.inner,
+                    &mut cs,
+                    host_id,
+                    daemon_gen,
+                    current_epoch,
+                );
+            }
+            (
+                rx,
+                self.inner
+                    .local_password_query_timeout_ms
+                    .load(Ordering::Acquire),
+            )
+        };
+        match tokio::time::timeout(Duration::from_millis(query_timeout_ms), rx).await {
+            Ok(Ok(Ok(()))) => self.reveal_local_password_impl().await,
+            Ok(Ok(Err(err))) => Err(err),
+            Ok(Err(_)) => Err("offline".to_string()),
+            Err(_) => Err("timeout".to_string()),
+        }
     }
 
     async fn await_local_password_reply(
@@ -1484,6 +1597,7 @@ impl EdgeRemoteDesktopBridge {
         let mut persist_waiter_error: Option<String> = None;
         let mut retry_ctx: Option<(String, u64, bool)> = None;
         let mut schedule_auto_action: Option<(String, u64)> = None;
+        let mut defer_sync_mark = false;
         let ctx_host_id = cs.node_context.authoritative_host_id.clone();
 
         if parsed.ok {
@@ -1524,7 +1638,7 @@ impl EdgeRemoteDesktopBridge {
                             set_host,
                             PersistedHostLocalPasswordState {
                                 cleared_by_user: false,
-                                secret: Some(secret),
+                                secret: Some(secret.clone()),
                                 policy: parsed.policy.clone(),
                                 generation: parsed.generation,
                                 pending_auto_secret: None,
@@ -1532,8 +1646,47 @@ impl EdgeRemoteDesktopBridge {
                                 pending_auto_expected_generation: None,
                             },
                         );
-                        if persist_local_password_state(&self.inner.cfg.state_dir, &next_file).is_ok() {
+                        if persist_local_password_state_for_bridge(&self.inner, &next_file).is_ok() {
                             cs.local_password.persisted = next_file;
+                        } else if is_auto {
+                            // Preserve the already-persisted pending_auto_secret across transient
+                            // promotion disk errors so the same candidate recovers in-process.
+                            defer_sync_mark = true;
+                            let prev_entry = cs
+                                .local_password
+                                .persisted
+                                .hosts
+                                .get(&target_host_id)
+                                .cloned()
+                                .unwrap_or_default();
+                            cs.local_password.persisted.hosts.insert(
+                                target_host_id.clone(),
+                                PersistedHostLocalPasswordState {
+                                    cleared_by_user: false,
+                                    secret: None,
+                                    policy: None,
+                                    generation: parsed.generation,
+                                    pending_auto_secret: prev_entry
+                                        .pending_auto_secret
+                                        .or(Some(secret)),
+                                    pending_auto_request_id: prev_entry
+                                        .pending_auto_request_id
+                                        .or_else(|| parsed.request_id.clone()),
+                                    pending_auto_expected_generation: Some(1),
+                                },
+                            );
+                            persist_waiter_error = Some("local_password_failed".to_string());
+                            if cs.local_password.auto_provision_attempts
+                                < MAX_AUTO_LOCAL_PASSWORD_ATTEMPTS
+                                && !ctx_host_id.is_empty()
+                                && parsed.daemon_generation > 0
+                            {
+                                retry_ctx = Some((
+                                    ctx_host_id.clone(),
+                                    parsed.daemon_generation,
+                                    false,
+                                ));
+                            }
                         } else {
                             // Never promise local recovery unless disk persistence succeeded.
                             if let Some(entry) = cs.local_password.persisted.hosts.get_mut(&target_host_id) {
@@ -1562,6 +1715,7 @@ impl EdgeRemoteDesktopBridge {
                                 && cs.local_password.inflight.is_empty()
                                 && cs.local_password.auto_provision_inflight_rid.is_none()
                             {
+                                defer_sync_mark = true;
                                 schedule_auto_action = Some((target_host_id.clone(), parsed.daemon_generation));
                             }
                         } else if !has_valid_stored_secret(
@@ -1713,12 +1867,22 @@ impl EdgeRemoteDesktopBridge {
                 has_stored_password,
                 remote_control_locked: false,
             });
-            if !ctx_host_id.is_empty() {
-                cs.local_password.synced_host_id = Some(ctx_host_id.clone());
-                cs.local_password.queried_host_id = Some(ctx_host_id);
+            if !defer_sync_mark {
+                if !ctx_host_id.is_empty() {
+                    cs.local_password.synced_host_id = Some(ctx_host_id.clone());
+                    cs.local_password.queried_host_id = Some(ctx_host_id);
+                }
+                cs.local_password.synced_generation = Some(parsed.daemon_generation);
+                cs.local_password.queried_generation = Some(parsed.daemon_generation);
+                cs.local_password.last_sync_at_ms = now_epoch_ms().max(1);
+            } else {
+                cs.local_password.synced_host_id = None;
+                cs.local_password.synced_generation = None;
+                cs.local_password.queried_host_id = None;
+                cs.local_password.queried_generation = None;
+                cs.local_password.active_query = None;
+                cs.local_password.last_sync_at_ms = 0;
             }
-            cs.local_password.synced_generation = Some(parsed.daemon_generation);
-            cs.local_password.queried_generation = Some(parsed.daemon_generation);
         } else {
             let pending_set_host = parsed
                 .request_id
@@ -1785,6 +1949,7 @@ impl EdgeRemoteDesktopBridge {
                         cs.local_password.queried_generation = Some(parsed.daemon_generation);
                         cs.local_password.active_query = None;
                         cs.local_password.query_attempts = 0;
+                        cs.local_password.last_sync_at_ms = now_epoch_ms().max(1);
                     }
                 } else if cs.local_password.auto_provision_attempts < MAX_AUTO_LOCAL_PASSWORD_ATTEMPTS
                     && !ctx_host_id.is_empty()
@@ -1836,6 +2001,31 @@ impl EdgeRemoteDesktopBridge {
                 }
             }
         }
+        let query_waiter_result = if parsed.request_id.is_none() {
+            if parsed.ok {
+                Some(Ok(()))
+            } else {
+                Some(Err(parsed
+                    .error
+                    .as_deref()
+                    .map(|e| sanitize_known_local_password_error(e).to_string())
+                    .unwrap_or_else(|| "local_password_failed".to_string())))
+            }
+        } else {
+            None
+        };
+        let mut ready_query_waiters = Vec::new();
+        if query_waiter_result.is_some() {
+            let mut remaining = Vec::new();
+            for w in cs.local_password.query_waiters.drain(..) {
+                if w.origin_epoch == origin_epoch {
+                    ready_query_waiters.push(w);
+                } else {
+                    remaining.push(w);
+                }
+            }
+            cs.local_password.query_waiters = remaining;
+        }
         if let Some(ref rid) = parsed.request_id {
             if cs
                 .local_password
@@ -1853,6 +2043,11 @@ impl EdgeRemoteDesktopBridge {
             }
         }
         drop(cs);
+        if let Some(res) = query_waiter_result {
+            for w in ready_query_waiters {
+                let _ = w.tx.send(res.clone());
+            }
+        }
         if let Some((auto_host, auto_gen)) = schedule_auto_action {
             spawn_auto_init_or_verify(&self.inner, auto_host, auto_gen, origin_epoch);
         }
@@ -2008,7 +2203,7 @@ fn reset_control_plane_connection(
     new_outbound: Option<(mpsc::UnboundedSender<Value>, watch::Receiver<bool>)>,
     disconnect_reason: &str,
 ) {
-    let waiters: Vec<LocalPasswordWaiter> = {
+    let (waiters, query_waiters): (Vec<LocalPasswordWaiter>, Vec<LocalPasswordQueryWaiter>) = {
         let mut cs = inner.control_state.lock().unwrap();
         let next_epoch = inner.auth_epoch.fetch_add(1, Ordering::AcqRel) + 1;
         cs.outbound = new_outbound.map(|(tx, auth_rx)| OutboundBinding {
@@ -2022,21 +2217,56 @@ fn reset_control_plane_connection(
         cs.local_password.state = None;
         cs.local_password.synced_host_id = None;
         cs.local_password.synced_generation = None;
+        cs.local_password.last_sync_at_ms = 0;
         cs.local_password.queried_host_id = None;
         cs.local_password.queried_generation = None;
         cs.local_password.active_query = None;
         cs.local_password.query_attempts = 0;
+        let query_waiters: Vec<LocalPasswordQueryWaiter> =
+            cs.local_password.query_waiters.drain(..).collect();
         cs.local_password.deferred_auto_init = None;
         cs.local_password.auto_provision_key = None;
         cs.local_password.auto_provision_attempts = 0;
         cs.local_password.auto_provision_inflight_rid = None;
         cs.local_password.pending_sets.clear();
         cs.local_password.pending_clears.clear();
-        cs.local_password.inflight.drain().map(|(_, w)| w).collect()
+        (
+            cs.local_password.inflight.drain().map(|(_, w)| w).collect(),
+            query_waiters,
+        )
     };
     for w in waiters {
         let _ = w.tx.send(Err(disconnect_reason.to_string()));
     }
+    for w in query_waiters {
+        let _ = w.tx.send(Err(disconnect_reason.to_string()));
+    }
+}
+
+fn is_local_password_expired(st: &LocalPanelPasswordState, now_ms: u64) -> bool {
+    st.expires_at.is_some_and(|exp| exp <= now_ms)
+}
+
+fn persist_local_password_state_for_bridge(
+    inner: &BridgeInner,
+    state: &PersistedLocalPasswordState,
+) -> Result<(), String> {
+    #[cfg(test)]
+    {
+        let mut prev = inner.fail_next_local_password_persists.load(Ordering::Acquire);
+        while prev > 0 {
+            match inner.fail_next_local_password_persists.compare_exchange(
+                prev,
+                prev - 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Err("injected_persist_failure".to_string()),
+                Err(cur) => prev = cur,
+            }
+        }
+    }
+    persist_local_password_state(&inner.cfg.state_dir, state)
 }
 
 fn take_matching_deferred_auto_init(
@@ -2288,7 +2518,7 @@ fn spawn_auto_init_or_verify(
                     pending_auto_expected_generation: Some(1),
                 },
             );
-            if persist_local_password_state(&inner_ref.cfg.state_dir, &next_file).is_err() {
+            if persist_local_password_state_for_bridge(&inner_ref, &next_file).is_err() {
                 if let Some(ref mut st) = cs.local_password.state {
                     st.last_error = Some("local_password_failed".to_string());
                 }
@@ -4961,7 +5191,7 @@ impl RemoteDesktopBridge for EdgeRemoteDesktopBridge {
     fn reveal_local_password(
         &self,
     ) -> futures_util::future::BoxFuture<'_, Result<(String, Option<u64>), String>> {
-        Box::pin(async move { self.reveal_local_password_impl().await })
+        Box::pin(async move { self.reveal_local_password_live_impl().await })
     }
 }
 
@@ -11245,6 +11475,285 @@ mod tests {
         };
         assert_eq!(view_set["hostId"], "host_view_ok");
         assert_eq!(view_set["createIfUnconfigured"], true);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn local_password_online_poll_refresh_pre_reveal_sync_and_local_expiry_invalidate_stale_secret() {
+        use crate::extension::RemoteDesktopBridge;
+        let dir = std::env::temp_dir().join(format!("rd_br_lpw_live_sync_{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let launcher = Arc::new(DuplexTestLauncher::new(
+            Arc::new(StdMutex::new(Vec::new())),
+            Arc::new(StdMutex::new(Vec::new())),
+            Arc::new(AtomicUsize::new(0)),
+        ));
+        let bridge = EdgeRemoteDesktopBridge::with_test_launcher(
+            test_cfg(&dir),
+            Arc::new(Mutex::new(test_cred())),
+            true,
+            false,
+            launcher,
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+        );
+        bridge.set_local_password_poll_refresh_ms_for_test(25);
+        bridge.update_local_password_timings_for_test(250, 250, 20);
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (_a_tx, a_rx) = watch::channel(true);
+        bridge.on_authenticated(tx.clone(), a_rx.clone());
+        assert!(bridge.dispatch_command(
+            REMOTE_DESKTOP_NODE_CONTEXT_MSG_CURRENT,
+            &json!({
+                "type": REMOTE_DESKTOP_NODE_CONTEXT_MSG_CURRENT,
+                "hostId": "host_live_sync",
+                "daemonGeneration": 8,
+            }),
+            &tx,
+            &a_rx,
+        ));
+        let _q0 = tokio::time::timeout(Duration::from_secs(1), rx.recv()).await.unwrap().unwrap();
+
+        // Store initial password at generation 1 with valid future expiry.
+        let b_set = bridge.clone();
+        let set_task = tokio::spawn(async move {
+            b_set.set_local_password("InitialSecretGen1".to_string(), "1h".to_string()).await
+        });
+        let s0 = tokio::time::timeout(Duration::from_secs(1), rx.recv()).await.unwrap().unwrap();
+        let rid0 = s0["requestId"].as_str().unwrap().to_string();
+        let future_exp = now_epoch_ms() + 3_600_000;
+        assert!(bridge.dispatch_command(
+            REMOTE_DESKTOP_LOCAL_PASSWORD_MSG_STATE,
+            &json!({
+                "type": REMOTE_DESKTOP_LOCAL_PASSWORD_MSG_STATE,
+                "requestId": rid0,
+                "ok": true,
+                "hostId": "host_live_sync",
+                "daemonGeneration": 8,
+                "enabled": true,
+                "policy": "1h",
+                "expiresAt": future_exp,
+                "generation": 1,
+            }),
+            &tx,
+            &a_rx,
+        ));
+        assert!(set_task.await.unwrap().unwrap().has_stored_password);
+
+        // 1. Same-WS poll refresh triggers bounded QUERY after poll_refresh_ms elapses!
+        bridge.record_local_ui_poll_impl();
+        assert!(rx.try_recv().is_err(), "within refresh window should not re-query");
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        bridge.record_local_ui_poll_impl();
+        let poll_q = tokio::time::timeout(Duration::from_secs(1), rx.recv()).await.unwrap().unwrap();
+        assert_eq!(poll_q["type"], REMOTE_DESKTOP_LOCAL_PASSWORD_MSG_QUERY);
+        assert!(bridge.dispatch_command(
+            REMOTE_DESKTOP_LOCAL_PASSWORD_MSG_STATE,
+            &json!({
+                "type": REMOTE_DESKTOP_LOCAL_PASSWORD_MSG_STATE,
+                "ok": true,
+                "hostId": "host_live_sync",
+                "daemonGeneration": 8,
+                "enabled": true,
+                "policy": "1h",
+                "expiresAt": future_exp,
+                "generation": 1,
+            }),
+            &tx,
+            &a_rx,
+        ));
+
+        // 2. Pre-reveal live check: user clicks Show/Copy right after Web rotated to generation 2
+        //    (before poll refresh or push arrived). RemoteDesktopBridge::reveal_local_password() queries server,
+        //    observes generation 2, invalidates old secret, and fails closed!
+        let dyn_bridge: Arc<dyn RemoteDesktopBridge> = Arc::new(bridge.clone());
+        let reveal_fut = tokio::spawn(async move { dyn_bridge.reveal_local_password().await });
+        let pre_q = tokio::time::timeout(Duration::from_secs(1), rx.recv()).await.unwrap().unwrap();
+        assert_eq!(pre_q["type"], REMOTE_DESKTOP_LOCAL_PASSWORD_MSG_QUERY);
+        assert!(bridge.dispatch_command(
+            REMOTE_DESKTOP_LOCAL_PASSWORD_MSG_STATE,
+            &json!({
+                "type": REMOTE_DESKTOP_LOCAL_PASSWORD_MSG_STATE,
+                "ok": true,
+                "hostId": "host_live_sync",
+                "daemonGeneration": 8,
+                "enabled": true,
+                "policy": "permanent",
+                "generation": 2,
+            }),
+            &tx,
+            &a_rx,
+        ));
+        assert_eq!(reveal_fut.await.unwrap().unwrap_err(), "not_found");
+        let snap_rot = bridge.status_snapshot().await.local_password.unwrap();
+        assert_eq!(snap_rot.generation, Some(2));
+        assert!(!snap_rot.has_stored_password);
+        assert!(!fs::read_to_string(dir.join(LOCAL_PASSWORD_STATE_FILE))
+            .unwrap()
+            .contains("InitialSecretGen1"));
+
+        // 3. Same-WS Web disable invalidates stored secret.
+        let b_set2 = bridge.clone();
+        let set2 = tokio::spawn(async move {
+            b_set2.set_local_password("SecondSecretGen3".to_string(), "1h".to_string()).await
+        });
+        let s1 = tokio::time::timeout(Duration::from_secs(1), rx.recv()).await.unwrap().unwrap();
+        let rid1 = s1["requestId"].as_str().unwrap().to_string();
+        let exp_soon = now_epoch_ms() + 30;
+        assert!(bridge.dispatch_command(
+            REMOTE_DESKTOP_LOCAL_PASSWORD_MSG_STATE,
+            &json!({
+                "type": REMOTE_DESKTOP_LOCAL_PASSWORD_MSG_STATE,
+                "requestId": rid1,
+                "ok": true,
+                "hostId": "host_live_sync",
+                "daemonGeneration": 8,
+                "enabled": true,
+                "policy": "1h",
+                "expiresAt": exp_soon,
+                "generation": 3,
+            }),
+            &tx,
+            &a_rx,
+        ));
+        assert!(set2.await.unwrap().unwrap().has_stored_password);
+
+        // Wait for local expiry -> status_snapshot AND reveal_local_password_impl both stop exposing it locally!
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        let snap_exp = bridge.status_snapshot().await.local_password.unwrap();
+        assert!(!snap_exp.enabled);
+        assert!(!snap_exp.has_stored_password);
+        assert_eq!(bridge.reveal_local_password_impl().await.unwrap_err(), "not_found");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn local_password_auto_init_promotion_write_failure_retains_candidate_and_recovers_in_process() {
+        let dir = std::env::temp_dir().join(format!("rd_br_lpw_prom_fail_{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let launcher = Arc::new(DuplexTestLauncher::new(
+            Arc::new(StdMutex::new(Vec::new())),
+            Arc::new(StdMutex::new(Vec::new())),
+            Arc::new(AtomicUsize::new(0)),
+        ));
+        let bridge = EdgeRemoteDesktopBridge::with_test_launcher(
+            test_cfg(&dir),
+            Arc::new(Mutex::new(test_cred())),
+            true,
+            false,
+            launcher,
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+        );
+        bridge.update_local_password_timings_for_test(40, 40, 20);
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (_a_tx, a_rx) = watch::channel(true);
+        bridge.on_authenticated(tx.clone(), a_rx.clone());
+        assert!(bridge.dispatch_command(
+            REMOTE_DESKTOP_NODE_CONTEXT_MSG_CURRENT,
+            &json!({
+                "type": REMOTE_DESKTOP_NODE_CONTEXT_MSG_CURRENT,
+                "hostId": "host_prom_recover",
+                "daemonGeneration": 9,
+            }),
+            &tx,
+            &a_rx,
+        ));
+        let _q1 = tokio::time::timeout(Duration::from_secs(1), rx.recv()).await.unwrap().unwrap();
+        assert!(bridge.dispatch_command(
+            REMOTE_DESKTOP_LOCAL_PASSWORD_MSG_STATE,
+            &json!({
+                "type": REMOTE_DESKTOP_LOCAL_PASSWORD_MSG_STATE,
+                "ok": true,
+                "hostId": "host_prom_recover",
+                "daemonGeneration": 9,
+                "enabled": false,
+                "generation": 0,
+            }),
+            &tx,
+            &a_rx,
+        ));
+        let s1 = tokio::time::timeout(Duration::from_secs(1), rx.recv()).await.unwrap().unwrap();
+        assert_eq!(s1["type"], REMOTE_DESKTOP_LOCAL_PASSWORD_MSG_SET);
+        let original_pw = s1["password"].as_str().unwrap().to_string();
+        let rid1 = s1["requestId"].as_str().unwrap().to_string();
+
+        // Inject a transient disk write failure on final promotion ONLY (pending_auto_secret is already on disk).
+        bridge.fail_next_local_password_persists_for_test(1);
+        assert!(bridge.dispatch_command(
+            REMOTE_DESKTOP_LOCAL_PASSWORD_MSG_STATE,
+            &json!({
+                "type": REMOTE_DESKTOP_LOCAL_PASSWORD_MSG_STATE,
+                "requestId": rid1,
+                "ok": true,
+                "hostId": "host_prom_recover",
+                "daemonGeneration": 9,
+                "enabled": true,
+                "policy": "permanent",
+                "generation": 1,
+                "claimed": false,
+            }),
+            &tx,
+            &a_rx,
+        ));
+
+        // While promotion failed, has_stored_password stays false, reveal fails, AND pending candidate survives!
+        assert!(!bridge.status_snapshot().await.local_password.unwrap().has_stored_password);
+        assert_eq!(bridge.reveal_local_password_impl().await.unwrap_err(), "not_found");
+        assert!(fs::read_to_string(dir.join(LOCAL_PASSWORD_STATE_FILE))
+            .unwrap()
+            .contains(&original_pw));
+
+        // Write recovery in the SAME bridge process (no restart, no regenerated password):
+        let q_rec = tokio::time::timeout(Duration::from_secs(1), rx.recv()).await.unwrap().unwrap();
+        assert_eq!(q_rec["type"], REMOTE_DESKTOP_LOCAL_PASSWORD_MSG_QUERY);
+        assert!(bridge.dispatch_command(
+            REMOTE_DESKTOP_LOCAL_PASSWORD_MSG_STATE,
+            &json!({
+                "type": REMOTE_DESKTOP_LOCAL_PASSWORD_MSG_STATE,
+                "ok": true,
+                "hostId": "host_prom_recover",
+                "daemonGeneration": 9,
+                "enabled": true,
+                "policy": "permanent",
+                "generation": 1,
+                "claimed": false,
+            }),
+            &tx,
+            &a_rx,
+        ));
+        let s2 = tokio::time::timeout(Duration::from_secs(1), rx.recv()).await.unwrap().unwrap();
+        assert_eq!(s2["type"], REMOTE_DESKTOP_LOCAL_PASSWORD_MSG_SET);
+        assert_eq!(s2["createIfUnconfigured"], true);
+        assert_eq!(s2["password"], original_pw);
+        let rid2 = s2["requestId"].as_str().unwrap().to_string();
+        assert!(bridge.dispatch_command(
+            REMOTE_DESKTOP_LOCAL_PASSWORD_MSG_STATE,
+            &json!({
+                "type": REMOTE_DESKTOP_LOCAL_PASSWORD_MSG_STATE,
+                "requestId": rid2,
+                "ok": true,
+                "hostId": "host_prom_recover",
+                "daemonGeneration": 9,
+                "enabled": true,
+                "policy": "permanent",
+                "generation": 1,
+                "claimed": false,
+            }),
+            &tx,
+            &a_rx,
+        ));
+        assert!(bridge.status_snapshot().await.local_password.unwrap().has_stored_password);
+        assert_eq!(
+            bridge.reveal_local_password_impl().await.unwrap(),
+            (original_pw, Some(1))
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

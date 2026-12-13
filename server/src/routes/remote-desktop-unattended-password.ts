@@ -26,6 +26,7 @@ import {
   type UnattendedPasswordPrivacyEpochRef,
   type UnattendedPasswordProofRefusal,
 } from '../services/remote-desktop-unattended-password.js';
+import { WsBridge } from '../ws/bridge.js';
 
 type RouteEnv = { Bindings: Env };
 type JsonRecord = Record<string, unknown>;
@@ -63,6 +64,11 @@ remoteDesktopUnattendedPasswordRoutes.post('/remote-desktop/unattended-password'
       peppers: createServerUnattendedPasswordPepperRing(serverSecret),
     });
     if (!used.ok) return c.json({ error: UNATTENDED_PASSWORD_MUTATION_ERROR.STEP_UP }, 403);
+    try {
+      await WsBridge.notifyRemoteDesktopLocalPasswordStateChanged(c.env.DB, used.result.hostId);
+    } catch {
+      // Best-effort online push; controlled daemon also refreshes on bounded poll/pre-reveal sync.
+    }
     return c.json({ ...used.result, replayed: used.replayed });
   } catch (error) {
     if (error instanceof UnattendedPasswordPolicyDeniedError) {

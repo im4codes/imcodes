@@ -735,4 +735,79 @@ describe('WsBridge local password sync and attended consent requester label', ()
       enabled: false,
     });
   });
+
+  it('pushes updated local_password.state to live controlled WsBridge after web rotation and disable', async () => {
+    const serverId = `srv-lp-${Date.now()}-push`;
+    const hostId = 'host-00000000-0000-4000-8000-000000000107';
+    const { bridge, internals, ws, mockDb, state } = makeBridgeWithControlledDaemon({
+      serverId,
+      hostId,
+      generation: 19,
+    });
+    const bridgeInternals = internals as unknown as {
+      authenticated: boolean;
+      daemonWs: MockWs | null;
+    };
+    const origQuery = mockDb.query.bind(mockDb);
+    mockDb.query = async <T>(sql: string, params?: unknown[]): Promise<T[]> => {
+      if (sql.toLowerCase().includes('from remote_desktop_host_endpoints')) {
+        return [{ server_id: serverId }] as T[];
+      }
+      return origQuery<T>(sql, params);
+    };
+
+    try {
+      // Simulate Web rotating password to generation 2
+      state.passwordRow = {
+        verifier_version: 'v1',
+        verifier: 'web-rotated-verifier',
+        salt: 'salt2',
+        pepper_version: 'p1',
+        generation: 2,
+        changed_at: Date.now(),
+        disabled_at: null,
+        expires_at: null,
+        use_policy: 'reusable',
+        claimed_browser_key_hash: null,
+        claimed_actor_user_id: null,
+        claimed_at: null,
+        flash_recover_until: null,
+        password_source: 'web',
+      };
+      ws.sent.length = 0;
+      await WsBridge.notifyRemoteDesktopLocalPasswordStateChanged(mockDb, hostId);
+      expect(ws.sent).toHaveLength(1);
+      expect(JSON.parse(ws.sent[0]!)).toMatchObject({
+        type: REMOTE_DESKTOP_LOCAL_PASSWORD_MSG.STATE,
+        ok: true,
+        hostId,
+        daemonGeneration: 19,
+        enabled: true,
+        policy: REMOTE_DESKTOP_PASSWORD_POLICY.PERMANENT,
+        generation: 2,
+      });
+
+      // Simulate Web disabling password at generation 3
+      state.passwordRow = {
+        ...state.passwordRow,
+        generation: 3,
+        disabled_at: Date.now(),
+      };
+      ws.sent.length = 0;
+      await WsBridge.notifyRemoteDesktopLocalPasswordStateChanged(mockDb, hostId);
+      expect(ws.sent).toHaveLength(1);
+      expect(JSON.parse(ws.sent[0]!)).toMatchObject({
+        type: REMOTE_DESKTOP_LOCAL_PASSWORD_MSG.STATE,
+        ok: true,
+        hostId,
+        daemonGeneration: 19,
+        enabled: false,
+        generation: 3,
+      });
+    } finally {
+      bridgeInternals.authenticated = false;
+      bridgeInternals.daemonWs = null;
+      void bridge;
+    }
+  });
 });

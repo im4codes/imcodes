@@ -1680,6 +1680,14 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<PanelServerState>) 
             snapshot.public_node_id = public_node_id;
             let locked = snapshot_has_active_control(&snapshot);
             if let Some(ref mut lpw) = snapshot.local_password {
+                if lpw.enabled
+                    && lpw
+                        .expires_at
+                        .is_some_and(|exp| exp <= crate::config::now_epoch_ms())
+                {
+                    lpw.enabled = false;
+                    lpw.has_stored_password = false;
+                }
                 if locked {
                     lpw.remote_control_locked = true;
                     lpw.has_stored_password = false;
@@ -2069,7 +2077,7 @@ fn local_password_error_http_status(err: &str) -> u16 {
         | "invalid_policy" | "too_weak" => 400,
         "not_found" => 404,
         "remote_control_locked" => 409,
-        "offline" | "not_ready" | "disconnected" => 503,
+        "offline" | "not_ready" | "disconnected" | "unavailable" => 503,
         "timeout" => 504,
         "unsupported_in_edge_build" => 501,
         _ => 500,

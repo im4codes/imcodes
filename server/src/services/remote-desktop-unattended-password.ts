@@ -1515,11 +1515,12 @@ export async function mutateLocalMachinePassword(
       const matchesOwnPendingAutoInit = current.generation === 1
         && current.password_source === 'local_machine'
         && existingPolicy === REMOTE_DESKTOP_PASSWORD_POLICY.PERMANENT
+        && current.verifier_version === UNATTENDED_PASSWORD_VERIFIER_VERSION
         && Boolean(input.peppers)
         && await verifyUnattendedPasswordMaterial(
           input.password ?? '',
           {
-            verifierVersion: current.verifier_version,
+            verifierVersion: UNATTENDED_PASSWORD_VERIFIER_VERSION,
             verifier: current.verifier,
             salt: current.salt,
             pepperVersion: current.pepper_version,
