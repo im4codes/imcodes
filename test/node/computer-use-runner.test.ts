@@ -910,14 +910,34 @@ describe('computer use runner open-computer-use CLI', () => {
         })).rejects.toThrow('browser_executable_not_found');
       }
 
-      // Unit coverage for passwd/group private-group parser rules
+      // Unit coverage for nsswitch + passwd/group private-group rules (strict uid == gid & fail-closed on hybrid NSS)
+      const nssFiles = 'passwd: files\ngroup: files\n';
+      const nssUbuntu = 'passwd: files systemd\ngroup: files systemd\n';
+      const nssHybridSss = 'passwd: files sss\ngroup: files systemd\n';
+      const nssHybridLdap = 'passwd: files\ngroup: files ldap\n';
+      const nssCompat = 'passwd: compat\ngroup: compat\n';
       const passwdOk = 'root:x:0:0:root:/root:/bin/bash\nk:x:1000:1000::/home/k:/bin/bash\n';
+      const passwdMismatchGid = 'root:x:0:0:root:/root:/bin/bash\nk:x:1000:1001::/home/k:/bin/bash\n';
       const passwdSharedGid = `${passwdOk}alice:x:1001:1000::/home/alice:/bin/bash\n`;
-      await expect(isSoleMemberPrivateGroupForTest(1000, 1000, passwdOk, 'k:x:1000:\n')).resolves.toBe(true);
-      await expect(isSoleMemberPrivateGroupForTest(1000, 1000, passwdOk, 'k:x:1000:k\n')).resolves.toBe(true);
-      await expect(isSoleMemberPrivateGroupForTest(1000, 1000, passwdOk, 'k:x:1000:k,alice\n')).resolves.toBe(false);
-      await expect(isSoleMemberPrivateGroupForTest(1000, 1000, passwdSharedGid, 'k:x:1000:\n')).resolves.toBe(false);
-      await expect(isSoleMemberPrivateGroupForTest(0, 0, passwdOk, 'root:x:0:\n')).resolves.toBe(false);
+
+      await expect(isSoleMemberPrivateGroupForTest(1000, 1000, passwdOk, 'k:x:1000:\n', nssFiles, [])).resolves.toBe(true);
+      await expect(isSoleMemberPrivateGroupForTest(1000, 1000, passwdOk, 'k:x:1000:k\n', nssUbuntu, ['io.systemd.DynamicUser'])).resolves.toBe(true);
+      // Hybrid NSS / systemd-homed active MUST fail closed
+      await expect(isSoleMemberPrivateGroupForTest(1000, 1000, passwdOk, 'k:x:1000:\n', nssHybridSss, ['io.systemd.DynamicUser'])).resolves.toBe(false);
+      await expect(isSoleMemberPrivateGroupForTest(1000, 1000, passwdOk, 'k:x:1000:\n', nssHybridLdap, [])).resolves.toBe(false);
+      await expect(isSoleMemberPrivateGroupForTest(1000, 1000, passwdOk, 'k:x:1000:\n', nssCompat, [])).resolves.toBe(false);
+      await expect(isSoleMemberPrivateGroupForTest(1000, 1000, passwdOk, 'k:x:1000:\n', nssUbuntu, ['io.systemd.DynamicUser', 'io.systemd.Home'])).resolves.toBe(false);
+      // uid != gid MUST fail closed
+      await expect(isSoleMemberPrivateGroupForTest(1000, 1001, passwdMismatchGid, 'k:x:1001:\n', nssFiles, [])).resolves.toBe(false);
+      // Shared group / extra passwd user / root MUST fail closed
+      await expect(isSoleMemberPrivateGroupForTest(1000, 1000, passwdOk, 'k:x:1000:k,alice\n', nssFiles, [])).resolves.toBe(false);
+      await expect(isSoleMemberPrivateGroupForTest(1000, 1000, passwdSharedGid, 'k:x:1000:\n', nssFiles, [])).resolves.toBe(false);
+      await expect(isSoleMemberPrivateGroupForTest(0, 0, passwdOk, 'root:x:0:\n', nssFiles, [])).resolves.toBe(false);
+
+      // Real Ubuntu UPG acceptance without injected isPrivateGroup mock
+      if (process.getuid && process.getgid && process.getuid() > 0 && process.getuid() === process.getgid()) {
+        await expect(firstExistingBrowserForTest({}, baseDeps)).resolves.toBe(realpathSync(exePath));
+      }
     } finally {
       rmSync(sandbox, { recursive: true, force: true });
     }

@@ -1570,9 +1570,11 @@ export async function isSoleMemberPrivateGroupForTest(
   gid: number,
   passwdText?: string,
   groupText?: string,
+  nsswitchText?: string,
+  systemdUserdbEntries?: string[] | null,
 ): Promise<boolean> {
-  if (typeof passwdText === 'string' && typeof groupText === 'string') {
-    return isSoleMemberPrivateGroupFromText(uid, gid, passwdText, groupText);
+  if (typeof passwdText === 'string' && typeof groupText === 'string' && typeof nsswitchText === 'string') {
+    return isSoleMemberPrivateGroupFromText(uid, gid, nsswitchText, systemdUserdbEntries ?? null, passwdText, groupText);
   }
   return isSoleMemberPrivateGroupReal(uid, gid);
 }
@@ -1742,6 +1744,7 @@ function parsePasswdEntries(text: string): PasswdEntry[] | null {
   for (const rawLine of text.split(/\r?\n/u)) {
     const line = rawLine.trim();
     if (!line || line.startsWith('#')) continue;
+    if (line.startsWith('+') || line.startsWith('-')) return null;
     const parts = line.split(':');
     if (parts.length < 4 || !/^\d+$/u.test(parts[2]) || !/^\d+$/u.test(parts[3])) {
       return null;
@@ -1756,6 +1759,7 @@ function parsePasswdEntries(text: string): PasswdEntry[] | null {
 }
 
 function parseGroupEntryLine(line: string): GroupEntry | null {
+  if (line.startsWith('+') || line.startsWith('-')) return null;
   const parts = line.split(':');
   if (parts.length < 4 || !/^\d+$/u.test(parts[2])) return null;
   const members = parts[3]
@@ -1781,63 +1785,111 @@ function parseGroupEntries(text: string): GroupEntry[] | null {
   return entries;
 }
 
+function parseNsswitchSources(value: string): string[] {
+  return value.replace(/\[[^\]]*\]/gu, ' ').trim().split(/\s+/u).filter(Boolean);
+}
+
+function nsswitchProvesLocalPasswdGroupAuthoritative(
+  nsswitchText: string,
+  uid: number,
+  systemdUserdbEntries: string[] | null,
+): boolean {
+  let passwdSources: string[] | null = null;
+  let groupSources: string[] | null = null;
+  for (const rawLine of nsswitchText.split(/\r?\n/u)) {
+    const line = rawLine.replace(/#.*$/u, '').trim();
+    if (!line) continue;
+    const colon = line.indexOf(':');
+    if (colon < 0) continue;
+    const db = line.slice(0, colon).trim();
+    const rest = line.slice(colon + 1);
+    if (db === 'passwd') {
+      if (passwdSources !== null) return false;
+      passwdSources = parseNsswitchSources(rest);
+    } else if (db === 'group') {
+      if (groupSources !== null) return false;
+      groupSources = parseNsswitchSources(rest);
+    }
+  }
+  if (!passwdSources || !groupSources) return false;
+  if (passwdSources[0] !== 'files' || groupSources[0] !== 'files') return false;
+
+  let usesSystemd = false;
+  for (const src of [...passwdSources, ...groupSources]) {
+    if (src === 'files') continue;
+    if (src === 'systemd') {
+      usesSystemd = true;
+      continue;
+    }
+    return false;
+  }
+  if (usesSystemd) {
+    if (uid >= 61_184 || !systemdUserdbEntries) return false;
+    if (systemdUserdbEntries.some((name) => name !== 'io.systemd.DynamicUser')) return false;
+  }
+  return true;
+}
+
 function isSoleMemberPrivateGroupFromText(
   uid: number,
   gid: number,
+  nsswitchText: string,
+  systemdUserdbEntries: string[] | null,
   passwdText: string,
   groupText: string,
 ): boolean {
-  if (!Number.isInteger(uid) || !Number.isInteger(gid) || uid <= 0 || gid <= 0) return false;
+  if (!Number.isInteger(uid) || !Number.isInteger(gid) || uid <= 0 || uid !== gid) return false;
+  if (!nsswitchProvesLocalPasswdGroupAuthoritative(nsswitchText, uid, systemdUserdbEntries)) return false;
+
   const passwdEntries = parsePasswdEntries(passwdText);
   if (!passwdEntries) return false;
-  const owner = passwdEntries.find((entry) => entry.uid === uid);
-  if (!owner || !owner.name || owner.gid !== gid) return false;
+  const matchingOwners = passwdEntries.filter((entry) => entry.uid === uid);
+  if (matchingOwners.length !== 1) return false;
+  const owner = matchingOwners[0];
+  if (!owner.name || owner.gid !== gid) return false;
   if (passwdEntries.some((entry) => entry.uid !== uid && entry.gid === gid)) return false;
 
   const groupEntries = parseGroupEntries(groupText);
   if (!groupEntries) return false;
-  const group = groupEntries.find((entry) => entry.gid === gid);
-  if (!group) return false;
+  const matchingGroups = groupEntries.filter((entry) => entry.gid === gid);
+  if (matchingGroups.length !== 1) return false;
+  const group = matchingGroups[0];
   return !group.members.some((member) => member !== owner.name);
 }
 
+async function readSystemdUserdbEntries(): Promise<string[] | null> {
+  try {
+    return await readdir('/run/systemd/userdb');
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    return code === 'ENOENT' ? [] : null;
+  }
+}
+
 async function isSoleMemberPrivateGroupReal(uid: number, gid: number): Promise<boolean> {
-  if (!Number.isInteger(uid) || !Number.isInteger(gid) || uid <= 0 || gid <= 0) return false;
+  if (!Number.isInteger(uid) || !Number.isInteger(gid) || uid <= 0 || uid !== gid) return false;
+  let nsswitchText: string;
   let passwdText: string;
   let groupText: string;
+  let userdbEntries: string[] | null;
   try {
-    [passwdText, groupText] = await Promise.all([
+    [nsswitchText, passwdText, groupText, userdbEntries] = await Promise.all([
+      readFile('/etc/nsswitch.conf', 'utf8'),
       readFile('/etc/passwd', 'utf8'),
       readFile('/etc/group', 'utf8'),
+      readSystemdUserdbEntries(),
     ]);
   } catch {
     return false;
   }
-  const passwdEntries = parsePasswdEntries(passwdText);
-  if (!passwdEntries) return false;
-  let owner = passwdEntries.find((entry) => entry.uid === uid);
-  if (!owner) {
-    const getentUser = await execFileBounded('getent', ['passwd', String(uid)], 1_000);
-    if (!getentUser.error && getentUser.stdout.trim()) {
-      const parsed = parsePasswdEntries(getentUser.stdout);
-      owner = parsed?.find((entry) => entry.uid === uid);
-    }
-  }
-  if (!owner || !owner.name || owner.gid !== gid) return false;
-  if (passwdEntries.some((entry) => entry.uid !== uid && entry.gid === gid)) return false;
-
-  const groupEntries = parseGroupEntries(groupText);
-  if (!groupEntries) return false;
-  let group = groupEntries.find((entry) => entry.gid === gid);
-  if (!group) {
-    const getentGroup = await execFileBounded('getent', ['group', String(gid)], 1_000);
-    if (!getentGroup.error && getentGroup.stdout.trim()) {
-      const parsed = parseGroupEntries(getentGroup.stdout);
-      group = parsed?.find((entry) => entry.gid === gid);
-    }
-  }
-  if (!group) return false;
-  return !group.members.some((member) => member !== owner.name);
+  return isSoleMemberPrivateGroupFromText(
+    uid,
+    gid,
+    nsswitchText,
+    userdbEntries,
+    passwdText,
+    groupText,
+  );
 }
 
 function makePrivateGroupChecker(

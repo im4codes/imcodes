@@ -3240,37 +3240,176 @@ fn lookup_unix_group_members_by_gid(gid: u32) -> Option<Vec<String>> {
 }
 
 #[cfg(all(unix, any(target_os = "linux", test)))]
-fn has_other_passwd_user_with_gid(passwd_text: &str, owner_uid: u32, gid: u32) -> bool {
+fn parse_nsswitch_sources(line_value: &str) -> Vec<String> {
+    let mut cleaned = String::with_capacity(line_value.len());
+    let mut in_bracket = false;
+    for ch in line_value.chars() {
+        if ch == '[' {
+            in_bracket = true;
+            cleaned.push(' ');
+        } else if ch == ']' {
+            in_bracket = false;
+            cleaned.push(' ');
+        } else if !in_bracket {
+            cleaned.push(ch);
+        }
+    }
+    cleaned.split_whitespace().map(str::to_string).collect()
+}
+
+#[cfg(all(unix, any(target_os = "linux", test)))]
+fn nsswitch_proves_local_passwd_group_authoritative(
+    nsswitch_text: &str,
+    uid: u32,
+    systemd_userdb_entries: Option<&[String]>,
+) -> bool {
+    let mut passwd_sources: Option<Vec<String>> = None;
+    let mut group_sources: Option<Vec<String>> = None;
+
+    for raw_line in nsswitch_text.lines() {
+        let no_comment = raw_line.split('#').next().unwrap_or("").trim();
+        if no_comment.is_empty() {
+            continue;
+        }
+        let Some((db, rest)) = no_comment.split_once(':') else {
+            continue;
+        };
+        let db = db.trim();
+        if db == "passwd" {
+            if passwd_sources.is_some() {
+                return false;
+            }
+            passwd_sources = Some(parse_nsswitch_sources(rest));
+        } else if db == "group" {
+            if group_sources.is_some() {
+                return false;
+            }
+            group_sources = Some(parse_nsswitch_sources(rest));
+        }
+    }
+
+    let (Some(pw), Some(gr)) = (passwd_sources, group_sources) else {
+        return false;
+    };
+    if pw.first().map(String::as_str) != Some("files")
+        || gr.first().map(String::as_str) != Some("files")
+    {
+        return false;
+    }
+
+    let mut uses_systemd = false;
+    for src in pw.iter().chain(gr.iter()) {
+        match src.as_str() {
+            "files" => {}
+            "systemd" => uses_systemd = true,
+            _ => return false,
+        }
+    }
+
+    if uses_systemd {
+        // Reject systemd dynamic-user range and any active external userdb service besides
+        // `io.systemd.DynamicUser` (for example `io.systemd.Home` / `systemd-homed`).
+        if uid >= 61_184 {
+            return false;
+        }
+        let Some(entries) = systemd_userdb_entries else {
+            return false;
+        };
+        if entries
+            .iter()
+            .any(|name| name != "io.systemd.DynamicUser")
+        {
+            return false;
+        }
+    }
+    true
+}
+
+#[cfg(all(unix, any(target_os = "linux", test)))]
+fn parse_passwd_entry_for_upg(passwd_text: &str, owner_uid: u32, gid: u32) -> Option<String> {
+    let mut matched_owner: Option<(String, u32)> = None;
     for raw_line in passwd_text.lines() {
         let line = raw_line.trim();
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
+        if line.starts_with('+') || line.starts_with('-') {
+            return None;
+        }
         let mut parts = line.split(':');
-        let Some(_name) = parts.next() else {
-            return true;
-        };
-        let Some(_pass) = parts.next() else {
-            return true;
-        };
-        let Some(Ok(uid)) = parts.next().map(str::parse::<u32>) else {
-            return true;
-        };
-        let Some(Ok(pw_gid)) = parts.next().map(str::parse::<u32>) else {
-            return true;
-        };
-        if uid != owner_uid && pw_gid == gid {
-            return true;
+        let name = parts.next()?.trim();
+        let _pass = parts.next()?;
+        let uid = parts.next()?.parse::<u32>().ok()?;
+        let pw_gid = parts.next()?.parse::<u32>().ok()?;
+        if uid == owner_uid {
+            if matched_owner.is_some() {
+                return None;
+            }
+            matched_owner = Some((name.to_string(), pw_gid));
+        } else if pw_gid == gid {
+            return None;
         }
     }
-    false
+    let (owner_name, owner_gid) = matched_owner?;
+    if owner_name.is_empty() || owner_gid != gid {
+        return None;
+    }
+    Some(owner_name)
 }
 
 #[cfg(all(unix, any(target_os = "linux", test)))]
+fn parse_group_has_only_owner(group_text: &str, owner_name: &str, gid: u32) -> bool {
+    let mut matched_members: Option<Vec<String>> = None;
+    for raw_line in group_text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if line.starts_with('+') || line.starts_with('-') {
+            return false;
+        }
+        let mut parts = line.split(':');
+        let Some(_name) = parts.next() else {
+            return false;
+        };
+        let Some(_pass) = parts.next() else {
+            return false;
+        };
+        let Some(Ok(entry_gid)) = parts.next().map(str::parse::<u32>) else {
+            return false;
+        };
+        let Some(members_str) = parts.next() else {
+            return false;
+        };
+        if entry_gid == gid {
+            if matched_members.is_some() {
+                return false;
+            }
+            matched_members = Some(
+                members_str
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|m| !m.is_empty())
+                    .map(str::to_string)
+                    .collect(),
+            );
+        }
+    }
+    let Some(members) = matched_members else {
+        return false;
+    };
+    !members.iter().any(|m| m != owner_name)
+}
+
+#[cfg(all(unix, any(target_os = "linux", test)))]
+#[allow(clippy::too_many_arguments)]
 fn is_sole_member_private_group_with<FUser, FGroup>(
     uid: u32,
     gid: u32,
+    nsswitch_text: &str,
+    systemd_userdb_entries: Option<&[String]>,
     passwd_text: &str,
+    group_text: &str,
     lookup_user: &FUser,
     lookup_group_members: &FGroup,
 ) -> bool
@@ -3278,22 +3417,45 @@ where
     FUser: Fn(u32) -> Option<(String, u32)>,
     FGroup: Fn(u32) -> Option<Vec<String>>,
 {
-    if uid == 0 || gid == 0 {
+    if uid == 0 || uid != gid {
         return false;
     }
-    let Some((owner_name, owner_gid)) = lookup_user(uid) else {
+    if !nsswitch_proves_local_passwd_group_authoritative(nsswitch_text, uid, systemd_userdb_entries) {
+        return false;
+    }
+    let Some(owner_name) = parse_passwd_entry_for_upg(passwd_text, uid, gid) else {
         return false;
     };
-    if owner_name.is_empty() || owner_gid != gid {
+    if !parse_group_has_only_owner(group_text, &owner_name, gid) {
         return false;
     }
-    let Some(members) = lookup_group_members(gid) else {
+    let Some((nss_name, nss_gid)) = lookup_user(uid) else {
         return false;
     };
-    if members.iter().any(|m| m != &owner_name) {
+    if nss_name != owner_name || nss_gid != gid {
         return false;
     }
-    !has_other_passwd_user_with_gid(passwd_text, uid, gid)
+    let Some(nss_members) = lookup_group_members(gid) else {
+        return false;
+    };
+    !nss_members.iter().any(|m| m != &owner_name)
+}
+
+#[cfg(all(unix, any(target_os = "linux", test)))]
+fn read_systemd_userdb_entries() -> Option<Vec<String>> {
+    let path = Path::new("/run/systemd/userdb");
+    match std::fs::read_dir(path) {
+        Ok(entries) => {
+            let mut names = Vec::new();
+            for entry in entries {
+                let entry = entry.ok()?;
+                names.push(entry.file_name().to_string_lossy().into_owned());
+            }
+            Some(names)
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Some(Vec::new()),
+        Err(_) => None,
+    }
 }
 
 #[cfg(all(unix, any(target_os = "linux", test)))]
@@ -3303,13 +3465,21 @@ fn make_cached_private_group_checker() -> impl Fn(u32, u32) -> bool {
         if let Some(&cached) = cache.borrow().get(&(uid, gid)) {
             return cached;
         }
-        let val = if uid == 0 || gid == 0 {
+        let val = if uid == 0 || uid != gid {
             false
-        } else if let Ok(passwd_text) = std::fs::read_to_string("/etc/passwd") {
+        } else if let (Ok(nsswitch_text), Ok(passwd_text), Ok(group_text)) = (
+            std::fs::read_to_string("/etc/nsswitch.conf"),
+            std::fs::read_to_string("/etc/passwd"),
+            std::fs::read_to_string("/etc/group"),
+        ) {
+            let userdb_entries = read_systemd_userdb_entries();
             is_sole_member_private_group_with(
                 uid,
                 gid,
+                &nsswitch_text,
+                userdb_entries.as_deref(),
                 &passwd_text,
+                &group_text,
                 &|u| {
                     crate::user_context::lookup_unix_user_by_uid(u as libc::uid_t)
                         .map(|info| (info.username, info.gid))
@@ -9506,45 +9676,151 @@ mod tests {
             "root 0775 must always be rejected"
         );
 
+        let sample_nss_files = "passwd: files\ngroup: files\n";
+        let sample_nss_ubuntu = "passwd: files systemd\ngroup: files systemd\n";
+        let sample_nss_hybrid_sss = "passwd: files sss\ngroup: files systemd\n";
+        let sample_nss_hybrid_ldap = "passwd: files\ngroup: files ldap\n";
+        let sample_nss_compat = "passwd: compat\ngroup: compat\n";
         let sample_passwd = "root:x:0:0:root:/root:/bin/bash\nk:x:1000:1000::/home/k:/bin/bash\n";
+        let sample_passwd_mismatch_gid =
+            "root:x:0:0:root:/root:/bin/bash\nk:x:1000:1001::/home/k:/bin/bash\n";
         let passwd_with_second_user =
             "root:x:0:0:root:/root:/bin/bash\nk:x:1000:1000::/home/k:/bin/bash\nother:x:1001:1000::/home/other:/bin/bash\n";
+        let group_empty = "root:x:0:\nk:x:1000:\n";
+        let group_self = "root:x:0:\nk:x:1000:k\n";
+        let group_shared = "root:x:0:\nk:x:1000:k,alice\n";
         let lookup_k = |u: u32| (u == 1000).then(|| ("k".to_string(), 1000u32));
+        let dynamic_only = vec!["io.systemd.DynamicUser".to_string()];
+        let homed_active = vec![
+            "io.systemd.DynamicUser".to_string(),
+            "io.systemd.Home".to_string(),
+        ];
+
         assert!(is_sole_member_private_group_with(
             1000,
             1000,
+            sample_nss_files,
+            None,
             sample_passwd,
+            group_empty,
             &lookup_k,
             &|g| (g == 1000).then(Vec::new),
         ));
         assert!(is_sole_member_private_group_with(
             1000,
             1000,
+            sample_nss_ubuntu,
+            Some(&dynamic_only),
             sample_passwd,
+            group_self,
             &lookup_k,
             &|g| (g == 1000).then(|| vec!["k".to_string()]),
+        ));
+        // Hybrid NSS sources (sss, ldap, compat, or systemd-homed active) MUST fail closed!
+        assert!(!is_sole_member_private_group_with(
+            1000,
+            1000,
+            sample_nss_hybrid_sss,
+            Some(&dynamic_only),
+            sample_passwd,
+            group_empty,
+            &lookup_k,
+            &|g| (g == 1000).then(Vec::new),
         ));
         assert!(!is_sole_member_private_group_with(
             1000,
             1000,
+            sample_nss_hybrid_ldap,
+            None,
             sample_passwd,
+            group_empty,
+            &lookup_k,
+            &|g| (g == 1000).then(Vec::new),
+        ));
+        assert!(!is_sole_member_private_group_with(
+            1000,
+            1000,
+            sample_nss_compat,
+            None,
+            sample_passwd,
+            group_empty,
+            &lookup_k,
+            &|g| (g == 1000).then(Vec::new),
+        ));
+        assert!(!is_sole_member_private_group_with(
+            1000,
+            1000,
+            sample_nss_ubuntu,
+            Some(&homed_active),
+            sample_passwd,
+            group_empty,
+            &lookup_k,
+            &|g| (g == 1000).then(Vec::new),
+        ));
+        // uid != gid MUST be rejected!
+        assert!(!is_sole_member_private_group_with(
+            1000,
+            1001,
+            sample_nss_files,
+            None,
+            sample_passwd_mismatch_gid,
+            "k:x:1001:\n",
+            &|u| (u == 1000).then(|| ("k".to_string(), 1001u32)),
+            &|g| (g == 1001).then(Vec::new),
+        ));
+        assert!(!is_sole_member_private_group_with(
+            1000,
+            1000,
+            sample_nss_files,
+            None,
+            sample_passwd,
+            group_shared,
             &lookup_k,
             &|g| (g == 1000).then(|| vec!["k".to_string(), "alice".to_string()]),
         ));
         assert!(!is_sole_member_private_group_with(
             1000,
             1000,
+            sample_nss_files,
+            None,
             passwd_with_second_user,
+            group_empty,
             &lookup_k,
             &|g| (g == 1000).then(Vec::new),
         ));
         assert!(!is_sole_member_private_group_with(
             0,
             0,
+            sample_nss_files,
+            None,
             sample_passwd,
+            group_empty,
             &|u| (u == 0).then(|| ("root".to_string(), 0u32)),
             &|g| (g == 0).then(Vec::new),
         ));
+
+        // On real Ubuntu host (non-root standard user with UPG), live private-group check passes for current uid==gid.
+        #[cfg(target_os = "linux")]
+        {
+            let cur_uid = unsafe { libc::geteuid() };
+            let cur_gid = unsafe { libc::getegid() };
+            if cur_uid > 0 && cur_uid == cur_gid && cur_uid < 61_184 {
+                let checker = make_cached_private_group_checker();
+                if let (Ok(nss), Ok(pw), Ok(gr)) = (
+                    std::fs::read_to_string("/etc/nsswitch.conf"),
+                    std::fs::read_to_string("/etc/passwd"),
+                    std::fs::read_to_string("/etc/group"),
+                ) {
+                    let userdb = read_systemd_userdb_entries();
+                    if nsswitch_proves_local_passwd_group_authoritative(&nss, cur_uid, userdb.as_deref())
+                        && parse_passwd_entry_for_upg(&pw, cur_uid, cur_gid).is_some()
+                    {
+                        let _ = gr;
+                        assert!(checker(cur_uid, cur_gid));
+                    }
+                }
+            }
+        }
 
         // System auto-browser helper also skips unreachable root-private binaries for `(1000, 1000)` while allowing `0:0`.
         let root_private_chrome = Path::new("/root/.cache/ms-playwright/chromium-9000/chrome-linux64/chrome");
