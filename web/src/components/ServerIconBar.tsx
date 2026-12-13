@@ -91,7 +91,7 @@ export function ServerIconBar({
     return (
       <button
         key={server.id}
-        class={`server-icon server-icon-server${isActive ? ' server-icon-active' : ''}${server.id === returnHintServerId ? ' server-icon-return-hint' : ''}${isSharedIn ? ' server-icon-shared-in' : ''}`}
+        class={`server-icon server-icon-server${isActive ? ' server-icon-active' : ''}${server.id === returnHintServerId ? ' server-icon-return-hint' : ''}${isSharedIn ? ' server-icon-shared-in' : ''}${server.accountBadge ? ' server-icon-has-account-badge' : ''}`}
         title={accessibleName}
         aria-label={accessibleName}
         aria-pressed={isActive}

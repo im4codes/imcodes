@@ -3324,5 +3324,8 @@ describe('styles.css regression contracts', () => {
     expect(cssWithoutComments).toMatch(/\.server-icon-active\s+\.server-icon-seq\s*\{[^}]*border-color:/);
     expect(cssWithoutComments).toMatch(/\.layout\s+\.server-icon-seq\s*\{/);
     expect(cssWithoutComments).toMatch(/\.layout\s+\.server-icon-active\s+\.server-icon-seq\s*\{/);
+    expect(cssWithoutComments).toMatch(/\.server-icon\.server-icon-server\.server-icon-has-account-badge\s*\{[^}]*height:\s*59px/);
+    expect(cssWithoutComments).toMatch(/\.server-icon-account-badge\s*\{[^}]*top:\s*8px/);
+    expect(cssWithoutComments).toMatch(/\.server-icon\s*>\s*\.share-state-indicator\s*\{[^}]*width:\s*12px/);
   });
 });

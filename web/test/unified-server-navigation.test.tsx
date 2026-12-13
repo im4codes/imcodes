@@ -368,10 +368,10 @@ describe('Chromium responsive layout and interaction verification', () => {
             window.__appLog.push({ action, payload, time: Date.now() });
           };
 
-          export function DesktopNavApp({ servers, sharedGrants, restrictedGrants }) {
-            const [activeServerId, setActiveServerId] = useState('dev-0');
+          export function DesktopNavApp({ servers, sharedGrants, restrictedGrants, order, pinnedServerIds, pushEnabledServerIds, sharedServerStates, activeId }) {
+            const [activeServerId, setActiveServerId] = useState(activeId || 'dev-0');
             const ownedIds = new Set(servers.map(s => s.id));
-            const unified = projectUnifiedServerList(servers, sharedGrants, ownedIds, ['dev-0']);
+            const unified = projectUnifiedServerList(servers, sharedGrants, ownedIds, order || servers.map(s => s.id));
             const restricted = filterRestrictedSharedEntries(restrictedGrants);
 
             return h('div', { class: 'layout' },
@@ -381,6 +381,9 @@ describe('Chromium responsive layout and interaction verification', () => {
               h(ServerIconBar, {
                 servers: unified,
                 activeServerId: activeServerId,
+                pinnedServerIds: pinnedServerIds ? new Set(pinnedServerIds) : undefined,
+                pushEnabledServerIds: pushEnabledServerIds ? new Set(pushEnabledServerIds) : undefined,
+                sharedServerStates: sharedServerStates ? new Map(sharedServerStates) : undefined,
                 onSelectServer: (id, name) => {
                   setActiveServerId(id);
                   log('select-server', { id, name });
@@ -821,6 +824,134 @@ describe('Chromium responsive layout and interaction verification', () => {
           const logs = await page.evaluate(() => (window as any).__appLog);
           expect(logs.some((l: any) => l.action === 'open-shared-entry')).toBe(true);
           expect(logs.some((l: any) => l.action === 'select-server')).toBe(true);
+
+          // 7. Dense sidebar badge-combination bounding-box regression (1-digit & 2-digit seq 10/11/12,
+          //    accountBadge Personal/Enterprise, pin, shared-in/shared-out, upgrade, push badge, status dot, 2-line label).
+          const denseServers = [
+            { id: 'dense-0', name: 'Alpha Bravo', status: 'online', lastHeartbeatAt: Date.now(), createdAt: 1000, accountBadge: 'Personal', daemonVersion: '0.1.0', latestDaemonVersion: '0.2.0' },
+            { id: 'shared-node-1', name: 'Enterprise Shared', status: 'online', lastHeartbeatAt: Date.now(), createdAt: 1001, accountBadge: 'Enterprise' },
+            ...Array.from({ length: 7 }, (_, i) => ({
+              id: `dense-${i + 2}`,
+              name: `Node-${i + 3}`,
+              status: 'online',
+              lastHeartbeatAt: Date.now(),
+              createdAt: 1002 + i,
+            })),
+            { id: 'dense-9', name: 'WWWWW XXXXX', status: 'online', lastHeartbeatAt: Date.now(), createdAt: 1010, accountBadge: 'Personal', daemonVersion: '0.1.0', latestDaemonVersion: '0.2.0' },
+            { id: 'shared-node-10', name: 'Shared Ten Eleven', status: 'online', lastHeartbeatAt: Date.now(), createdAt: 1011, accountBadge: 'Enterprise' },
+            { id: 'dense-11', name: 'MMMMM NNNNN', status: 'online', lastHeartbeatAt: Date.now(), createdAt: 1012, daemonVersion: '0.1.0', latestDaemonVersion: '0.2.0' },
+          ];
+          const denseSharedGrants = [
+            { id: 'g-d1', serverId: 'shared-node-1', serverName: 'Enterprise Shared', role: 'participant', status: 'active', accountBadge: 'Enterprise', target: { kind: 'server', serverId: 'shared-node-1' }, targetLabel: 'Enterprise Shared' },
+            { id: 'g-d10', serverId: 'shared-node-10', serverName: 'Shared Ten Eleven', role: 'participant', status: 'active', accountBadge: 'Enterprise', target: { kind: 'server', serverId: 'shared-node-10' }, targetLabel: 'Shared Ten Eleven' },
+          ];
+          const denseOwnedOnly = denseServers.filter((s) => !s.id.startsWith('shared-node-'));
+          await page.evaluate(({ s, g, order }) => {
+            (window as any).mountDesktopNav({
+              servers: s,
+              sharedGrants: g,
+              restrictedGrants: [],
+              order,
+              activeId: 'dense-0',
+              pinnedServerIds: ['dense-0', 'dense-9', 'shared-node-10', 'dense-11'],
+              pushEnabledServerIds: ['dense-0', 'dense-11'],
+              sharedServerStates: [
+                ['dense-0', 'active'],
+                ['dense-9', 'idle'],
+                ['dense-11', 'active'],
+              ],
+            });
+          }, { s: denseOwnedOnly, g: denseSharedGrants, order: denseServers.map((s) => s.id) });
+
+          const layoutAudit = await page.evaluate(() => {
+            const bar = document.querySelector('.server-icon-bar')!;
+            const barRect = bar.getBoundingClientRect();
+            const buttons = Array.from(document.querySelectorAll('.server-icon-bar .server-icon-server'));
+            const selectors = [
+              '.server-icon-seq',
+              '.server-icon-pin',
+              '.share-state-indicator',
+              '.server-icon-upgrade',
+              '.server-icon-account-badge',
+              '.server-icon-letter',
+              '.server-icon-push-badge',
+              '.server-icon-dot',
+            ];
+            const overlaps: Array<Record<string, unknown>> = [];
+            const rowGaps: Array<Record<string, unknown>> = [];
+            const sidebarClips: Array<Record<string, unknown>> = [];
+            const straddleChecks: Array<Record<string, unknown>> = [];
+            const heights: number[] = [];
+
+            const btnExtents = buttons.map((btn, idx) => {
+              const btnRect = btn.getBoundingClientRect();
+              heights.push(Math.round(btnRect.height));
+              const items: Array<{ sel: string; rect: { left: number; right: number; top: number; bottom: number } }> = [];
+              let minTop = btnRect.top;
+              let maxBottom = btnRect.bottom;
+              for (const sel of selectors) {
+                const el = btn.querySelector(sel);
+                if (!el) continue;
+                const r = el.getBoundingClientRect();
+                const rect = { left: r.left, right: r.right, top: r.top, bottom: r.bottom };
+                items.push({ sel, rect });
+                minTop = Math.min(minTop, rect.top);
+                maxBottom = Math.max(maxBottom, rect.bottom);
+                if (rect.left < barRect.left - 0.1 || rect.right > barRect.right + 0.1) {
+                  sidebarClips.push({ idx, sel, rect, barLeft: barRect.left, barRight: barRect.right });
+                }
+              }
+              const seqEl = btn.querySelector('.server-icon-seq');
+              if (seqEl) {
+                const sr = seqEl.getBoundingClientRect();
+                const seqMid = (sr.left + sr.right) / 2;
+                const btnMid = (btnRect.left + btnRect.right) / 2;
+                straddleChecks.push({
+                  idx,
+                  text: seqEl.textContent,
+                  straddlesTop: sr.top < btnRect.top && sr.bottom > btnRect.top,
+                  centered: Math.abs(seqMid - btnMid) <= 1.0,
+                });
+              }
+              for (let a = 0; a < items.length; a++) {
+                for (let b = a + 1; b < items.length; b++) {
+                  const ra = items[a].rect;
+                  const rb = items[b].rect;
+                  const ix = Math.min(ra.right, rb.right) - Math.max(ra.left, rb.left);
+                  const iy = Math.min(ra.bottom, rb.bottom) - Math.max(ra.top, rb.top);
+                  if (ix > 0.1 && iy > 0.1) {
+                    overlaps.push({ idx, a: items[a].sel, b: items[b].sel, ix, iy, ra, rb });
+                  }
+                }
+              }
+              return { idx, minTop, maxBottom };
+            });
+
+            for (let i = 0; i < btnExtents.length - 1; i++) {
+              const gap = btnExtents[i + 1].minTop - btnExtents[i].maxBottom;
+              if (gap < 0) {
+                rowGaps.push({ pair: [i, i + 1], gap });
+              }
+            }
+            return { count: buttons.length, heights, overlaps, rowGaps, sidebarClips, straddleChecks };
+          });
+
+          expect(layoutAudit.count).toBe(12);
+          expect(layoutAudit.overlaps).toEqual([]);
+          expect(layoutAudit.rowGaps).toEqual([]);
+          expect(layoutAudit.sidebarClips).toEqual([]);
+          expect(layoutAudit.straddleChecks).toHaveLength(12);
+          expect(layoutAudit.straddleChecks.every((c: any) => c.straddlesTop && c.centered)).toBe(true);
+          expect(layoutAudit.heights[0]).toBe(59);
+          expect(layoutAudit.heights[1]).toBe(59);
+          expect(layoutAudit.heights[2]).toBe(46);
+          expect(layoutAudit.heights[9]).toBe(59);
+          expect(layoutAudit.heights[10]).toBe(59);
+          expect(layoutAudit.heights[11]).toBe(46);
+          expect(await page.locator('.server-icon-account-badge').count()).toBe(4);
+          expect(await page.locator('[data-testid="server-icon-seq-dense-9"]').textContent()).toBe('10');
+          expect(await page.locator('[data-testid="server-icon-seq-shared-node-10"]').textContent()).toBe('11');
+          expect(await page.locator('.server-icon-upgrade').count()).toBe(3);
         }
       }
     } finally {
