@@ -2853,6 +2853,7 @@ export class CodexSdkProvider implements TransportProvider {
   private readonly nativeAgentFence = new NativeAgentFenceSlot('codex-sdk');
   private readonly normalChannel = createAppServerChannel('normal');
   private readonly incognitoChannel = createAppServerChannel('incognito');
+  private cachedBuiltInModelIds = new Set<string>();
   private disconnectGeneration = 0;
   private get child(): ChildProcessWithoutNullStreams | null {
     return this.normalChannel.child;
@@ -3083,6 +3084,7 @@ export class CodexSdkProvider implements TransportProvider {
     // Synchronously clear active config and capture only the starts already in-flight so
     // a subsequent connect() starting while we await cannot be wiped when disconnect() resolves.
     this.config = null;
+    this.cachedBuiltInModelIds.clear();
     this.stopIdleThreadSweepTimer();
     const normalStartInFlight = this.normalChannel.startChain;
     const incognitoStartInFlight = this.incognitoChannel.startChain;
@@ -5129,6 +5131,8 @@ export class CodexSdkProvider implements TransportProvider {
       models: catalogModels,
       contextWindow: configuredContextWindow,
       codexToolMode: provider.codexToolMode,
+      builtInModels: this.cachedBuiltInModelIds,
+      env: { ...process.env, ...sessionEnv },
     });
     const effectiveContextWindow = configuredContextWindow
       ?? (shouldGenerateCatalog ? CODEX_DEFAULT_CONTEXT_WINDOW : undefined);
@@ -7801,6 +7805,9 @@ export class CodexSdkProvider implements TransportProvider {
           ? result.nextCursor.trim()
           : null;
       } while (cursor);
+      this.cachedBuiltInModelIds = new Set(
+        discovered.map((m) => m.id.trim().toLowerCase()).filter(Boolean),
+      );
       return discovered;
     } catch {
       return undefined;

@@ -1585,6 +1585,7 @@ async function resolveProcessPresetLaunchState(opts: {
         models: codexCatalogModels,
         contextWindow: preset?.contextWindow,
         codexToolMode: preset?.codexToolMode,
+        env: { ...process.env, ...env },
       });
     const codexContextWindow = opts.agentType === 'codex'
       ? (preset?.contextWindow ?? (generateCatalog ? CODEX_DEFAULT_CONTEXT_WINDOW : undefined))

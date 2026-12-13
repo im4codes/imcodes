@@ -1578,6 +1578,36 @@ experimental_bearer_token = "sk-slash-1"
       expect(shouldGenerateCodexPresetCatalog({ models: ['gpt-6-luna'] })).toBe(false);
       expect(shouldGenerateCodexPresetCatalog({ models: ['gpt-6-luna'], codexToolMode: 'direct' })).toBe(true);
       expect(shouldGenerateCodexPresetCatalog({ models: ['sc117-qwen4-27b'] })).toBe(true);
+      // Custom Codex-prefixed slugs without contextWindow/codexToolMode must NOT be misclassified as built-in models
+      expect(shouldGenerateCodexPresetCatalog({ models: ['codex-team-model'] })).toBe(true);
+      expect(shouldGenerateCodexPresetCatalog({ models: ['codex-team-model', 'codex-team-model-v2'] })).toBe(true);
+      expect(shouldGenerateCodexPresetCatalog({ models: ['codex_custom_v1'] })).toBe(true);
+      expect(shouldGenerateCodexPresetCatalog({ models: ['gpt-4o-custom'] })).toBe(true);
+      expect(shouldGenerateCodexPresetCatalog({ models: ['o1-custom'] })).toBe(true);
+
+      // Cached models_cache.json / discovered builtInModels still qualify genuine built-in models for native catalog
+      const codexCacheDir = await mkdtemp(join(tmpdir(), 'imcodes-codex-cache-'));
+      try {
+        await writeFile(
+          join(codexCacheDir, 'models_cache.json'),
+          JSON.stringify({ models: [{ slug: 'gpt-6.4-preview' }] }),
+          'utf8',
+        );
+        expect(shouldGenerateCodexPresetCatalog({
+          models: ['gpt-6.4-preview'],
+          env: { CODEX_HOME: codexCacheDir },
+        })).toBe(false);
+        expect(shouldGenerateCodexPresetCatalog({
+          models: ['codex-team-model'],
+          env: { CODEX_HOME: codexCacheDir },
+        })).toBe(true);
+        expect(shouldGenerateCodexPresetCatalog({
+          models: ['gpt-6.5-live'],
+          builtInModels: ['gpt-6.5-live'],
+        })).toBe(false);
+      } finally {
+        rmSync(codexCacheDir, { recursive: true, force: true });
+      }
 
       const rogueDir = await mkdtemp(join(tmpdir(), 'imcodes-rogue-home-'));
       try {

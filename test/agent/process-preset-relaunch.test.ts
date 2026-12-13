@@ -380,6 +380,66 @@ describe('process-mode claude-code & codex preset/model relaunch', () => {
     expect(storeMocks.records.get(cxName)?.presetContextWindow).toBe(458_000);
   });
 
+  it('generates catalog with 258400 and code_mode_only for un-windowed custom Codex-prefixed models like codex-team-model while keeping gpt-6-luna native', async () => {
+    const { readFileSync } = await import('node:fs');
+    await savePresets([
+      {
+        name: 'PresetTeamCodexPrefix',
+        env: {
+          OPENAI_BASE_URL: 'https://team.example/v1',
+          OPENAI_API_KEY: 'sk-team',
+          OPENAI_MODEL: 'codex-team-model',
+        },
+        availableModels: [{ id: 'codex-team-model' }, { id: 'codex-team-model-v2' }],
+      },
+      {
+        name: 'PresetBuiltinLuna',
+        env: {
+          OPENAI_BASE_URL: 'https://relay.example/v1',
+          OPENAI_API_KEY: 'sk-relay',
+          OPENAI_MODEL: 'gpt-6-luna',
+        },
+        availableModels: [{ id: 'gpt-6-luna' }],
+      },
+    ]);
+
+    await launchSession({
+      name: 'deck_proc_team_codex',
+      projectName: 'procteam',
+      role: 'brain',
+      agentType: 'codex',
+      projectDir: stateDir,
+      fresh: true,
+      ccPreset: 'PresetTeamCodexPrefix',
+    });
+    const [, cmdTeam] = tmuxMocks.newSession.mock.calls.at(-1) as any[];
+    expect(cmdTeam).toContain('model_context_window=258400');
+    expect(cmdTeam).toContain('model_auto_compact_token_limit=232560');
+    const teamCatMatch = /model_catalog_json="([^"]+)"/.exec(String(cmdTeam));
+    expect(teamCatMatch?.[1]).toBeTruthy();
+    const teamDoc = JSON.parse(readFileSync(teamCatMatch![1]!, 'utf8'));
+    expect(teamDoc.models.map((m: any) => m.slug)).toEqual(['codex-team-model', 'codex-team-model-v2']);
+    expect(teamDoc.models[0]).toMatchObject({
+      slug: 'codex-team-model',
+      context_window: 258_400,
+      auto_compact_token_limit: 232_560,
+      tool_mode: 'code_mode_only',
+    });
+
+    await launchSession({
+      name: 'deck_proc_builtin_luna',
+      projectName: 'procluna',
+      role: 'brain',
+      agentType: 'codex',
+      projectDir: stateDir,
+      fresh: true,
+      ccPreset: 'PresetBuiltinLuna',
+    });
+    const [, cmdLuna] = tmuxMocks.newSession.mock.calls.at(-1) as any[];
+    expect(cmdLuna).not.toContain('model_catalog_json=');
+    expect(cmdLuna).not.toContain('model_context_window=');
+  });
+
   it('ignores preset env.IMCODES_HOME when writing process codex model_catalog_json', async () => {
     const { existsSync } = await import('node:fs');
     const rogueHome = mkdtempSync(join(tmpdir(), 'imcodes-proc-rogue-'));

@@ -1,14 +1,71 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join, resolve, sep } from 'node:path';
 import type { CcPresetCodexToolMode, CodexModelProviderConfig } from '../../shared/cc-presets.js';
 import { mergeCcPresetModelIds } from '../../shared/cc-presets.js';
-import { looksLikeCodexModelId } from '../shared/models/options.js';
+import { CODEX_MODEL_IDS } from '../shared/models/options.js';
+import { getCodexHome } from '../util/codex-rollout-path.js';
 import { resolveImcodesHome } from '../util/windows-daemon-lock.js';
 
 export const CODEX_DEFAULT_CATALOG_AUTO_COMPACT_RATIO = 0.9;
 export const CODEX_DEFAULT_TOOL_MODE: CcPresetCodexToolMode = 'code_mode_only';
 export const CODEX_DEFAULT_CONTEXT_WINDOW = 258_400;
+
+const STATIC_BUILT_IN_CODEX_MODEL_IDS = new Set(
+  CODEX_MODEL_IDS.map((id) => id.trim().toLowerCase()).filter(Boolean),
+);
+const cachedBuiltInModelsByPath = new Map<string, { mtimeMs: number; size: number; ids: Set<string> }>();
+
+export function readCachedBuiltInCodexModelIdsSync(env?: Record<string, string | undefined>): Set<string> {
+  const cachePath = join(getCodexHome(env ?? process.env), 'models_cache.json');
+  try {
+    const st = statSync(cachePath);
+    const prev = cachedBuiltInModelsByPath.get(cachePath);
+    if (prev && prev.mtimeMs === st.mtimeMs && prev.size === st.size) {
+      return prev.ids;
+    }
+    const parsed = JSON.parse(readFileSync(cachePath, 'utf8')) as {
+      models?: Array<{ slug?: unknown }>;
+    };
+    const ids = new Set<string>();
+    for (const entry of Array.isArray(parsed.models) ? parsed.models : []) {
+      const slug = typeof entry?.slug === 'string' ? entry.slug.trim().toLowerCase() : '';
+      if (slug) ids.add(slug);
+    }
+    cachedBuiltInModelsByPath.set(cachePath, { mtimeMs: st.mtimeMs, size: st.size, ids });
+    return ids;
+  } catch {
+    cachedBuiltInModelsByPath.delete(cachePath);
+    return new Set();
+  }
+}
+
+function buildKnownBuiltInCodexModelSet(
+  extraBuiltInModels?: Iterable<string>,
+  env?: Record<string, string | undefined>,
+): Set<string> {
+  const knownBuiltIns = new Set<string>(STATIC_BUILT_IN_CODEX_MODEL_IDS);
+  if (extraBuiltInModels) {
+    for (const id of extraBuiltInModels) {
+      const normalized = id.trim().toLowerCase();
+      if (normalized) knownBuiltIns.add(normalized);
+    }
+  }
+  for (const id of readCachedBuiltInCodexModelIdsSync(env)) {
+    knownBuiltIns.add(id);
+  }
+  return knownBuiltIns;
+}
+
+export function isKnownBuiltInCodexModelId(
+  modelId: string,
+  extraBuiltInModels?: Iterable<string>,
+  env?: Record<string, string | undefined>,
+): boolean {
+  const normalized = modelId.trim().toLowerCase();
+  if (!normalized) return false;
+  return buildKnownBuiltInCodexModelSet(extraBuiltInModels, env).has(normalized);
+}
 
 export function resolveCodexPresetContextWindow(
   provider?: Pick<CodexModelProviderConfig, 'contextWindow'>,
@@ -36,6 +93,8 @@ export function shouldGenerateCodexPresetCatalog(params: {
   models: readonly string[];
   contextWindow?: number;
   codexToolMode?: CcPresetCodexToolMode;
+  builtInModels?: Iterable<string>;
+  env?: Record<string, string | undefined>;
 }): boolean {
   if (params.models.length === 0) return false;
   if (
@@ -46,10 +105,16 @@ export function shouldGenerateCodexPresetCatalog(params: {
     return true;
   }
   if (params.codexToolMode !== undefined) return true;
-  // Built-in Codex models without explicit contextWindow/codexToolMode retain
-  // Codex's native built-in model catalog metadata; unknown custom slugs get
-  // a generated catalog entry with explicit window & auto-compact defaults.
-  return params.models.some((modelId) => !looksLikeCodexModelId(modelId));
+  // Only confirmed built-in Codex models (exact static CODEX_MODEL_IDS, live
+  // model/list, or cached models_cache.json slugs) retain Codex's native
+  // catalog when neither contextWindow nor codexToolMode is overridden. Custom
+  // slugs—even Codex-prefixed ones like `codex-team-model`—must still get a
+  // generated catalog with explicit window & code_mode_only defaults.
+  const knownBuiltIns = buildKnownBuiltInCodexModelSet(params.builtInModels, params.env);
+  return params.models.some((modelId) => {
+    const normalized = modelId.trim().toLowerCase();
+    return Boolean(normalized) && !knownBuiltIns.has(normalized);
+  });
 }
 
 interface CodexCatalogReasoningLevel {

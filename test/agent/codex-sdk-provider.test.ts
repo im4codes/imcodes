@@ -9558,6 +9558,36 @@ describe('CodexSdkProvider normalChannel startup serialization', () => {
         tool_mode: 'code_mode_only',
       });
 
+      // 1b) Custom Codex-prefixed models (e.g. codex-team-model) without contextWindow/codexToolMode
+      // must STILL generate a catalog with 258400 + code_mode_only (never treated as built-in by prefix)
+      await provider.createSession({
+        sessionKey: 'route-custom-codex-prefix',
+        cwd: '/tmp/project',
+        agentId: 'codex-team-model',
+        settings: {
+          codexModelProvider: {
+            providerId: 'team_relay',
+            baseUrl: 'https://relay.example.com/v1',
+            wireApi: 'responses',
+            models: ['codex-team-model', 'codex-team-model-v2'],
+          },
+        },
+      });
+      await provider.send('route-custom-codex-prefix', 'hello');
+      const reqCustomCodexPrefix = child.requests.filter((r) => r.method === 'thread/start').at(-1);
+      const cfgCustomCodexPrefix = reqCustomCodexPrefix?.params?.config as Record<string, any>;
+      expect(typeof cfgCustomCodexPrefix.model_catalog_json).toBe('string');
+      expect(cfgCustomCodexPrefix.model_context_window).toBe(258_400);
+      expect(cfgCustomCodexPrefix.model_auto_compact_token_limit).toBe(232_560);
+      const docCustomCodexPrefix = JSON.parse(readFileSync(cfgCustomCodexPrefix.model_catalog_json, 'utf8'));
+      expect(docCustomCodexPrefix.models.map((m: any) => m.slug)).toEqual(['codex-team-model', 'codex-team-model-v2']);
+      expect(docCustomCodexPrefix.models[0]).toMatchObject({
+        slug: 'codex-team-model',
+        context_window: 258_400,
+        auto_compact_token_limit: 232_560,
+        tool_mode: 'code_mode_only',
+      });
+
       // 2) Built-in gpt-6-luna without contextWindow or codexToolMode preserves Codex native catalog
       await provider.createSession({
         sessionKey: 'route-builtin-native',
