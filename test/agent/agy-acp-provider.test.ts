@@ -6660,6 +6660,110 @@ describe('AG ACP _meta.antigravity.systemPrompt.append delivery', () => {
     expect(provider.getActiveWorkSnapshot(id)?.busyReasons).not.toContain('open_tool_call');
   });
 
+  it('never settles an unrelated running native tool or leaks unmatched ACP terminals across PLANNER_RESPONSE batches', async () => {
+    const { provider } = await setup();
+    const id = 'deck_test_agy_acp_no_unrelated_settle';
+    await route(provider, id);
+    const state = (provider as any).sessions.get(id);
+    const nativeId = 'native-acp-strict-match';
+    state.acpSessionId = nativeId;
+    (provider as any).registerAcpRoute(nativeId, id);
+    const update = (upd: any) => (provider as any).handleSessionUpdate({ sessionId: nativeId, update: upd });
+
+    state.promptInFlight = true;
+
+    // 1) Unrelated ACP terminal arriving AFTER PLANNER_RESPONSE must NOT clear a running native run_command.
+    (provider as any).handleAgyTranscriptRow(id, state, nativeId, {
+      step_index: 1,
+      type: 'PLANNER_RESPONSE',
+      status: 'RUNNING',
+      tool_calls: [{ name: 'run_command', args: { CommandLine: 'npm test' } }],
+    });
+    update({
+      sessionUpdate: 'tool_call',
+      toolCallId: 'unrelated-after-1',
+      title: 'unrelated_other_tool',
+      status: 'completed',
+      rawInput: { other: 1 },
+      rawOutput: 'ok',
+    });
+    expect(provider.getActiveWorkSnapshot(id)?.activeToolCount).toBe(1);
+    expect(provider.getActiveWorkSnapshot(id)?.busyReasons).toContain('open_tool_call');
+
+    // Clear batch before testing pre-PLANNER order.
+    (provider as any).handleAgyTranscriptRow(id, state, nativeId, {
+      step_index: 2,
+      type: 'PLANNER_RESPONSE',
+      status: 'DONE',
+      content: 'step done',
+    });
+    expect(provider.getActiveWorkSnapshot(id)?.activeToolCount).toBe(0);
+
+    // 2) Unrelated ACP terminal arriving BEFORE PLANNER_RESPONSE must NOT clear run_command AND must NOT
+    //    leak across batch boundary into a later PLANNER_RESPONSE containing unrelated_other_tool.
+    update({
+      sessionUpdate: 'tool_call',
+      toolCallId: 'unrelated-before-1',
+      title: 'unrelated_other_tool',
+      status: 'failed',
+      rawInput: { other: 2 },
+    });
+    (provider as any).handleAgyTranscriptRow(id, state, nativeId, {
+      step_index: 3,
+      type: 'PLANNER_RESPONSE',
+      status: 'RUNNING',
+      tool_calls: [{ name: 'run_command', args: { CommandLine: 'sleep 20' } }],
+    });
+    expect(provider.getActiveWorkSnapshot(id)?.activeToolCount).toBe(1);
+    expect(provider.getActiveWorkSnapshot(id)?.busyReasons).toContain('open_tool_call');
+
+    // Step 4 introduces unrelated_other_tool in a later batch; the leftover step-2/3 terminal must have been pruned.
+    (provider as any).handleAgyTranscriptRow(id, state, nativeId, {
+      step_index: 4,
+      type: 'PLANNER_RESPONSE',
+      status: 'RUNNING',
+      tool_calls: [{ name: 'unrelated_other_tool', args: { other: 2 } }],
+    });
+    expect(provider.getActiveWorkSnapshot(id)?.activeToolCount).toBe(1);
+    expect(provider.getActiveWorkSnapshot(id)?.busyReasons).toContain('open_tool_call');
+
+    // Only when both tools receive their real terminals (including hashed MCP server suffix alias) does activeToolCount drop to 0.
+    update({
+      sessionUpdate: 'tool_call',
+      toolCallId: 'real-run-cmd',
+      title: 'run_command',
+      status: 'completed',
+      rawInput: { CommandLine: 'sleep 20' },
+    });
+    expect(provider.getActiveWorkSnapshot(id)?.activeToolCount).toBe(1);
+    update({
+      sessionUpdate: 'tool_call',
+      toolCallId: 'real-other-tool',
+      title: 'unrelated_other_tool',
+      status: 'completed',
+      rawInput: { other: 2 },
+    });
+    expect(provider.getActiveWorkSnapshot(id)?.activeToolCount).toBe(0);
+    expect(provider.getActiveWorkSnapshot(id)?.busyReasons).not.toContain('open_tool_call');
+
+    // 3) Hashed MCP server prefix (mcp_imcodes-memory_477ef7bb_exec_remote) matches ACP 'MCP Tool exec_remote'.
+    (provider as any).handleAgyTranscriptRow(id, state, nativeId, {
+      step_index: 5,
+      type: 'PLANNER_RESPONSE',
+      status: 'RUNNING',
+      tool_calls: [{ name: 'mcp_imcodes-memory_477ef7bb_exec_remote', args: { machine: 'm2', command: 'id' } }],
+    });
+    expect(provider.getActiveWorkSnapshot(id)?.activeToolCount).toBe(1);
+    update({
+      sessionUpdate: 'tool_call',
+      toolCallId: 'hashed-mcp-exec',
+      title: 'MCP Tool exec_remote',
+      status: 'failed',
+    });
+    expect(provider.getActiveWorkSnapshot(id)?.activeToolCount).toBe(0);
+    expect(provider.getActiveWorkSnapshot(id)?.busyReasons).not.toContain('open_tool_call');
+  });
+
   it('unwedges ordinary non-watchdog cancel when ACP child ignores session/cancel and recovers on next send (P0-1)', async () => {
     resetTransportQueueStoreForTests();
     vi.stubEnv('IMCODES_ACP_CANCEL_GRACE_MS', '120');

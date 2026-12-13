@@ -401,6 +401,7 @@ interface KimiSdkSessionState {
   agyNativeToolOrder?: AgyNativeOrderEntry[];
   agySettledAcpToolCallIds?: Set<string>;
   agyUnmatchedAcpSettlements?: AgyUnmatchedAcpSettlement[];
+  agyLastToolPlannerStep?: number;
   agyRecentAcpOutputs?: Array<{normalizedName:string;title?:string;output:string}>;
   agyReactive?: boolean;
   agyReactiveSinceMs?: number;
@@ -1836,7 +1837,8 @@ export class KimiSdkProvider implements TransportProvider {
         for (const [index, call] of row.tool_calls.entries()) {
           newEntries.push({ name: call.name ?? '', input: call.args, step: row.step_index, index });
         }
-        consumeUnmatchedAcpSettlementsForNativeBatch(state, newEntries);
+        consumeUnmatchedAcpSettlementsForNativeBatch(state, newEntries, row.step_index);
+        state.agyLastToolPlannerStep = row.step_index;
         (state.agyNativeToolOrder ??= []).push(...newEntries);
       } else {
         // Final response without tool_calls closes the tool batch so skipped/errored
@@ -5054,6 +5056,7 @@ export class KimiSdkProvider implements TransportProvider {
           title: merged.title,
           rawInput: merged.rawInput,
           isSubagent: isAgySubagentTool(merged.title),
+          afterStep: state.agyLastToolPlannerStep ?? -1,
         });
       }
       if (isAgySubagentTool(merged.title) && !state.agyConsumedNativeTools?.has(agEvt.id)) {
@@ -6472,12 +6475,14 @@ interface AgyUnmatchedAcpSettlement {
   title: string;
   rawInput?: unknown;
   isSubagent: boolean;
+  afterStep: number;
 }
 
 function clearAgyNativeToolOrder(state: KimiSdkSessionState): void {
   state.agyNativeToolOrder = [];
   state.agySettledAcpToolCallIds?.clear();
   state.agyUnmatchedAcpSettlements = [];
+  state.agyLastToolPlannerStep = undefined;
 }
 
 function normalizeAgyAcpDisplayTitle(title: string): string {
@@ -6493,6 +6498,10 @@ function getAgyNativeToolCandidateNames(entry: AgyNativeOrderEntry): string[] {
     if (parts.length >= 3) {
       const toolSuffix = normalizeAgyToolName(parts.slice(2).join('_'));
       if (toolSuffix) names.add(toolSuffix);
+      if (parts.length >= 4 && /^[0-9a-f]{6,}$/i.test(parts[2])) {
+        const unhashedSuffix = normalizeAgyToolName(parts.slice(3).join('_'));
+        if (unhashedSuffix) names.add(unhashedSuffix);
+      }
     }
   }
   if (norm === 'callmcptool' && entry.input && typeof entry.input === 'object' && !Array.isArray(entry.input)) {
@@ -6526,9 +6535,12 @@ function hasMatchingAgyToolInput(entryInput: unknown, acpRawInput: unknown): boo
 
 function scoreAgySettlementMatch(entry: AgyNativeOrderEntry, settlement: AgyUnmatchedAcpSettlement): 0 | 1 | 2 | 3 {
   if (isAgyInteractiveTool(entry.name) || isAgySubagentTool(entry.name) !== settlement.isSubagent) return 0;
-  if (hasMatchingAgyToolInput(entry.input, settlement.rawInput)) return 3;
-  if (doesAcpTitleMatchNativeEntry(settlement.title, entry)) return 2;
-  return 1;
+  const titleMatches = doesAcpTitleMatchNativeEntry(settlement.title, entry);
+  const inputMatches = hasMatchingAgyToolInput(entry.input, settlement.rawInput);
+  if (titleMatches && inputMatches) return 3;
+  if (inputMatches) return 2;
+  if (titleMatches) return 1;
+  return 0;
 }
 
 function recordAcpToolSettlement(state: KimiSdkSessionState, settlement: AgyUnmatchedAcpSettlement): void {
@@ -6543,7 +6555,7 @@ function recordAcpToolSettlement(state: KimiSdkSessionState, settlement: AgyUnma
       if (score === 3) break;
     }
   }
-  if (bestEntry) {
+  if (bestEntry && bestScore > 0) {
     bestEntry.acpSettled = true;
     return;
   }
@@ -6552,7 +6564,11 @@ function recordAcpToolSettlement(state: KimiSdkSessionState, settlement: AgyUnma
   if (unmatched.length > 32) unmatched.splice(0, unmatched.length - 32);
 }
 
-function consumeUnmatchedAcpSettlementsForNativeBatch(state: KimiSdkSessionState, entries: AgyNativeOrderEntry[]): void {
+function consumeUnmatchedAcpSettlementsForNativeBatch(
+  state: KimiSdkSessionState,
+  entries: AgyNativeOrderEntry[],
+  stepIndex: number,
+): void {
   const unmatched = state.agyUnmatchedAcpSettlements;
   if (!unmatched?.length || !entries.length) return;
   for (const minScore of [3, 2, 1] as const) {
@@ -6566,6 +6582,9 @@ function consumeUnmatchedAcpSettlementsForNativeBatch(state: KimiSdkSessionState
       }
     }
   }
+  // Drop leftover settlements recorded before this PLANNER_RESPONSE batch so they
+  // cannot cross batch boundaries into future PLANNER_RESPONSE steps.
+  state.agyUnmatchedAcpSettlements = unmatched.filter((s) => s.afterStep >= stepIndex);
 }
 
 function findMatchingPendingSubagent(
