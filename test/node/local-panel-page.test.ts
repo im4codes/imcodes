@@ -1254,6 +1254,7 @@ describe('the Phase 2B unbound setup wizard markup and strings', () => {
     let activeRevealResp = { ok: true, password: 'ServerSecretGen7', generation: 7 };
     let holdNextReveal = false;
     let resolvePendingReveal: ((val: any) => void) | null = null;
+    const clipboardWrites: string[] = [];
     const intervals: Array<() => Promise<void> | void> = [];
 
     const sandbox: Record<string, any> = {
@@ -1291,7 +1292,9 @@ describe('the Phase 2B unbound setup wizard markup and strings', () => {
       window: { location: { reload: () => {} } },
       navigator: {
         language: 'en-US',
-        clipboard: { writeText: async () => {} },
+        clipboard: {
+          writeText: async (txt: string) => { clipboardWrites.push(txt); },
+        },
       },
       localStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
       fetch: async (url: string, init?: { method?: string; body?: string }) => {
@@ -1422,5 +1425,29 @@ describe('the Phase 2B unbound setup wizard markup and strings', () => {
     expect(byId.get('localPwInput')!.value).toBe('');
     expect(byId.get('localPwInput')!.type).toBe('password');
     expect(byId.get('localPwCopyBtn')!.hidden).toBe(true);
+
+    // 6. Copy requested just before expiry whose response resolves AFTER expiresAt <= Date.now()
+    //    (even before the next tick() runs) must NOT write the expired password to clipboard.
+    clipboardWrites.length = 0;
+    const expCopySoon = Date.now() + 25;
+    currentState = {
+      ...currentState,
+      localPassword: { enabled: true, policy: '1h', expiresAt: expCopySoon, generation: 12, hasStoredPassword: true, remoteControlLocked: false },
+    };
+    await intervals[1]();
+    await new Promise((r) => setTimeout(r, 15));
+    expect(byId.get('localPwCopyBtn')!.hidden).toBe(false);
+
+    holdNextReveal = true;
+    const inflightCopy = byId.get('localPwCopyBtn')!.onclick();
+    await new Promise((r) => setTimeout(r, 35));
+    // Intentionally resolve BEFORE calling intervals[0]() (tick).
+    resolvePendingReveal?.({
+      ok: true,
+      status: 200,
+      json: async () => ({ ok: true, password: 'ExpiredDuringCopy12', generation: 12 }),
+    });
+    await inflightCopy;
+    expect(clipboardWrites).toEqual([]);
   });
 });

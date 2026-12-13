@@ -17510,9 +17510,7 @@ export class WsBridge {
       }
       return;
     }
-    const requestId = parsed.value.type === REMOTE_DESKTOP_LOCAL_PASSWORD_MSG.QUERY
-      ? undefined
-      : parsed.value.requestId;
+    const requestId = parsed.value.requestId;
     if (parsed.value.daemonGeneration !== connectionGeneration) {
       this.trySendRemoteDesktopLocalPasswordState(ws, connectionGeneration, {
         type: REMOTE_DESKTOP_LOCAL_PASSWORD_MSG.STATE,
@@ -17562,7 +17560,7 @@ export class WsBridge {
       const hostId = endpoint.host_id;
 
       if (parsed.value.type === REMOTE_DESKTOP_LOCAL_PASSWORD_MSG.QUERY) {
-        await this.pushRemoteDesktopLocalPasswordState(db, ws, connectionGeneration, hostId);
+        await this.pushRemoteDesktopLocalPasswordState(db, ws, connectionGeneration, hostId, requestId);
         return;
       }
 

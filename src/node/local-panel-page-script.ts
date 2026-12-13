@@ -606,6 +606,36 @@ export const LOCAL_PANEL_PAGE_SCRIPT = String.raw`
   function isLocalPasswordExpired(lp) {
     return Boolean(lp && lp.enabled && typeof lp.expiresAt === 'number' && lp.expiresAt <= Date.now());
   }
+  function resolveAcceptedLocalPasswordReveal(myReq, reqGen, data) {
+    var curLp = state && state.localPassword ? state.localPassword : null;
+    if (
+      myReq !== pwRequestSeq ||
+      offline ||
+      isRemoteControlLocked() ||
+      !curLp ||
+      !curLp.enabled ||
+      isLocalPasswordExpired(curLp) ||
+      !curLp.hasStoredPassword ||
+      !data ||
+      typeof data.password !== 'string' ||
+      !data.password ||
+      (typeof data.expiresAt === 'number' && data.expiresAt <= Date.now())
+    ) {
+      return null;
+    }
+    var curGen = typeof curLp.generation === 'number' ? curLp.generation : null;
+    var respGen = typeof data.generation === 'number' ? data.generation : curGen;
+    if (
+      (curGen !== null && respGen !== null && curGen !== respGen) ||
+      (reqGen !== null && curGen !== null && reqGen !== curGen)
+    ) {
+      return null;
+    }
+    return {
+      password: data.password,
+      generation: respGen !== null ? respGen : curGen
+    };
+  }
   function canCopyLocalPassword() {
     if (!state || state.setup || offline) return false;
     if (isRemoteControlLocked()) return false;
@@ -1152,30 +1182,12 @@ export const LOCAL_PANEL_PAGE_SCRIPT = String.raw`
             if (response && response.status === 401 && recoverExpiredSession()) { reloading = true; return null; }
             if (response.ok) {
               return response.json().catch(function () { return null; }).then(function (data) {
-                var curLp = state && state.localPassword ? state.localPassword : null;
-                if (
-                  myReq === pwRequestSeq &&
-                  !offline &&
-                  !isRemoteControlLocked() &&
-                  curLp &&
-                  curLp.enabled &&
-                  !isLocalPasswordExpired(curLp) &&
-                  curLp.hasStoredPassword &&
-                  data &&
-                  typeof data.password === 'string' &&
-                  data.password
-                ) {
-                  var curGen = typeof curLp.generation === 'number' ? curLp.generation : null;
-                  var respGen = typeof data.generation === 'number' ? data.generation : curGen;
-                  if (
-                    (curGen === null || respGen === null || curGen === respGen) &&
-                    (reqGen === null || curGen === null || reqGen === curGen)
-                  ) {
-                    $('localPwInput').value = data.password;
-                    localPwRevealedFromServer = true;
-                    localPwRevealedGen = respGen !== null ? respGen : curGen;
-                    localPwVisible = true;
-                  }
+                var accepted = resolveAcceptedLocalPasswordReveal(myReq, reqGen, data);
+                if (accepted) {
+                  $('localPwInput').value = accepted.password;
+                  localPwRevealedFromServer = true;
+                  localPwRevealedGen = accepted.generation;
+                  localPwVisible = true;
                 }
               });
             }
@@ -1232,27 +1244,10 @@ export const LOCAL_PANEL_PAGE_SCRIPT = String.raw`
           if (response && response.status === 401 && recoverExpiredSession()) { reloading = true; return null; }
           if (response.ok) {
             return response.json().catch(function () { return null; }).then(function (data) {
-              var curLp = state && state.localPassword ? state.localPassword : null;
-              if (
-                myReq === pwRequestSeq &&
-                !offline &&
-                !isRemoteControlLocked() &&
-                curLp &&
-                curLp.enabled &&
-                curLp.hasStoredPassword &&
-                data &&
-                typeof data.password === 'string' &&
-                data.password
-              ) {
-                var curGen = typeof curLp.generation === 'number' ? curLp.generation : null;
-                var respGen = typeof data.generation === 'number' ? data.generation : curGen;
-                if (
-                  (curGen === null || respGen === null || curGen === respGen) &&
-                  (reqGen === null || curGen === null || reqGen === curGen)
-                ) {
-                  var copyMsg = T('localPwCopyTemplate', { id: fmtId(B.publicNodeId), password: data.password });
-                  copyTextToClipboard(copyMsg, $('localPwCopyBtn'), 'copied');
-                }
+              var accepted = resolveAcceptedLocalPasswordReveal(myReq, reqGen, data);
+              if (accepted) {
+                var copyMsg = T('localPwCopyTemplate', { id: fmtId(B.publicNodeId), password: accepted.password });
+                copyTextToClipboard(copyMsg, $('localPwCopyBtn'), 'copied');
               }
             });
           }

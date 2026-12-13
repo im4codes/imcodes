@@ -804,6 +804,40 @@ describe('WsBridge local password sync and attended consent requester label', ()
         enabled: false,
         generation: 3,
       });
+      // Passive push must omit requestId while correlated QUERY echoes requestId and legacy QUERY omits it.
+      expect(JSON.parse(ws.sent[0]!).requestId).toBeUndefined();
+
+      ws.sent.length = 0;
+      await internals.handleRemoteDesktopLocalPasswordMessage({
+        type: REMOTE_DESKTOP_LOCAL_PASSWORD_MSG.QUERY,
+        daemonGeneration: 19,
+        requestId: 'lpq-correlated-1',
+      }, ws, 19);
+      expect(JSON.parse(ws.sent[0]!)).toMatchObject({
+        type: REMOTE_DESKTOP_LOCAL_PASSWORD_MSG.STATE,
+        requestId: 'lpq-correlated-1',
+        ok: true,
+        hostId,
+        daemonGeneration: 19,
+        enabled: false,
+        generation: 3,
+      });
+
+      ws.sent.length = 0;
+      await internals.handleRemoteDesktopLocalPasswordMessage({
+        type: REMOTE_DESKTOP_LOCAL_PASSWORD_MSG.QUERY,
+        daemonGeneration: 19,
+      }, ws, 19);
+      const legacyResp = JSON.parse(ws.sent[0]!);
+      expect(legacyResp.requestId).toBeUndefined();
+      expect(legacyResp).toMatchObject({
+        type: REMOTE_DESKTOP_LOCAL_PASSWORD_MSG.STATE,
+        ok: true,
+        hostId,
+        daemonGeneration: 19,
+        enabled: false,
+        generation: 3,
+      });
     } finally {
       bridgeInternals.authenticated = false;
       bridgeInternals.daemonWs = null;

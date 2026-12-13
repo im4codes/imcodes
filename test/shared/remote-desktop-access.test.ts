@@ -996,6 +996,18 @@ describe('local single-machine password & direct attended contracts', () => {
       type: REMOTE_DESKTOP_LOCAL_PASSWORD_MSG.QUERY,
       daemonGeneration: 3,
     }).ok).toBe(true);
+
+    expect(validateRemoteDesktopLocalPasswordClientMessage({
+      type: REMOTE_DESKTOP_LOCAL_PASSWORD_MSG.QUERY,
+      daemonGeneration: 3,
+      requestId: 'lpq-1234',
+    }).ok).toBe(true);
+
+    expect(validateRemoteDesktopLocalPasswordClientMessage({
+      type: REMOTE_DESKTOP_LOCAL_PASSWORD_MSG.QUERY,
+      daemonGeneration: 3,
+      requestId: 'bad whitespace',
+    }).ok).toBe(false);
   });
 
   it('validates server->node state messages and forbids secret fields', () => {

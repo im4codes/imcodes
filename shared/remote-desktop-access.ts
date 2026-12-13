@@ -1855,6 +1855,7 @@ export interface RemoteDesktopLocalPasswordClearMessage {
 export interface RemoteDesktopLocalPasswordQueryMessage {
   type: typeof REMOTE_DESKTOP_LOCAL_PASSWORD_MSG.QUERY;
   daemonGeneration: number;
+  requestId?: string;
 }
 
 export type RemoteDesktopLocalPasswordClientMessage =
@@ -1917,8 +1918,9 @@ export function validateRemoteDesktopLocalPasswordClientMessage(
     return ok<RemoteDesktopLocalPasswordClearMessage>(value);
   }
   if (value.type === REMOTE_DESKTOP_LOCAL_PASSWORD_MSG.QUERY) {
-    if (!hasExactRemoteDesktopKeys(value, ['type', 'daemonGeneration'])
+    if (!hasExactRemoteDesktopKeys(value, ['type', 'daemonGeneration'], ['requestId'])
       || !isSafeNonNegativeRemoteDesktopInteger(value.daemonGeneration)
+      || (value.requestId !== undefined && !isLocalPasswordRequestId(value.requestId))
       || containsRemoteDesktopSecretField(value)) {
       return invalid();
     }
