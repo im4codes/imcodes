@@ -2751,7 +2751,7 @@ describe('transport-relay (timeline-emitter based)', () => {
       expect(toolResults).toHaveLength(3);
     });
 
-    it('surfaces Antigravity ACP "Run ask_question" at running, suppresses duplicates on complete, and ignores generic tool result', () => {
+    it('surfaces Antigravity ACP "Run ask_question" at running as blocking waitMs, suppresses duplicates on complete, and ignores generic tool result', () => {
       const { provider, fireTool } = makeMockProvider();
       wireProviderToRelay(provider);
 
@@ -2771,15 +2771,15 @@ describe('transport-relay (timeline-emitter based)', () => {
           multiSelect: false,
           options: [{ label: 'Yes' }, { label: 'No' }],
         }],
-        nonBlocking: true,
+        waitMs: 120_000,
       });
       expect(toolCalls).toHaveLength(0);
       expect(toolResults).toHaveLength(1);
       expect(toolResults[0][2]).toMatchObject({ toolCallId: 'agy-acp-1', output: 'Yes' });
     });
 
-    it('surfaces "Run ask_question {...}" inline JSON when tool.input is absent', () => {
-      const { provider, fireTool } = makeMockProvider();
+    it('surfaces "Run ask_question {...}" inline JSON at running as blocking and promotes on premature completion without answer', () => {
+      const { provider, fireTool, fireComplete } = makeMockProvider();
       wireProviderToRelay(provider);
 
       fireTool('sess-agy-acp', {
@@ -2793,15 +2793,78 @@ describe('transport-relay (timeline-emitter based)', () => {
         status: 'complete',
       });
 
-      const askCalls = emitMock.mock.calls.filter((c) => c[1] === 'ask.question');
-      expect(askCalls).toHaveLength(1);
-      expect(askCalls[0][2].nonBlocking).toBe(true);
-      expect(askCalls[0][2].waitMs).toBeUndefined();
-      expect(askCalls[0][2].questions).toEqual([{
+      const askCallsBefore = emitMock.mock.calls.filter((c) => c[1] === 'ask.question');
+      expect(askCallsBefore).toHaveLength(1);
+      expect(askCallsBefore[0][2].waitMs).toBe(120_000);
+      expect(askCallsBefore[0][2].nonBlocking).toBeUndefined();
+      expect(askCallsBefore[0][2].questions).toEqual([{
         question: 'Which region?',
         options: [{ label: 'US' }, { label: 'EU' }],
       }]);
       expect(emitMock.mock.calls.filter((c) => c[1] === 'tool.call')).toHaveLength(0);
+
+      // Premature turn completion promotes the unanswered blocking ACP prompt on the same eventId
+      fireComplete('sess-agy-acp', { id: 'msg-premature', content: '', timestamp: Date.now() });
+      const askCallsAfter = emitMock.mock.calls.filter((c) => c[1] === 'ask.question');
+      expect(askCallsAfter).toHaveLength(2);
+      expect(askCallsAfter[1][2]).toMatchObject({
+        toolUseId: 'agy-acp-inline',
+        nonBlocking: true,
+      });
+      expect(askCallsAfter[1][2]).not.toHaveProperty('waitMs');
+      expect(askCallsAfter[1][3]?.eventId).toBe(askCallsAfter[0][3]?.eventId);
+    });
+
+    it('keeps completed, explicit nonBlocking, running MCP ask_user, and non-paused InteractiveQuestionAnswerer calls nonBlocking=true', () => {
+      const { provider, fireTool } = makeMockProvider();
+      wireProviderToRelay(provider);
+
+      // 1. Complete ask_question without InteractiveQuestionAnswerer -> immediate nonBlocking=true
+      fireTool('sess-nb', {
+        id: 'tu-complete',
+        name: 'Run ask_question',
+        status: 'complete',
+        input: { question: 'Completed ask?', options: ['Ok'] },
+      });
+      // 2. Running step_update with explicit nonBlocking=true -> immediate nonBlocking=true
+      fireTool('sess-nb', {
+        id: 'tu-explicit-nb',
+        name: 'Run ask_question',
+        status: 'running',
+        nonBlocking: true,
+        input: { question: 'Step update ask?', options: ['Ok'] },
+      });
+      // 3. Running MCP ask_user -> immediate nonBlocking=true + mcpAskUser=true
+      fireTool('sess-nb', {
+        id: 'tu-mcp-running',
+        name: 'Run mcp_imcodes-memory_ask_user',
+        status: 'running',
+        input: { questions: [{ question: 'MCP running ask?', options: [{ label: 'Ok' }] }] },
+      });
+
+      const askCalls = emitMock.mock.calls.filter((c) => c[1] === 'ask.question');
+      expect(askCalls).toHaveLength(3);
+      for (const call of askCalls) {
+        expect(call[2].nonBlocking).toBe(true);
+        expect(call[2].waitMs).toBeUndefined();
+      }
+      expect(askCalls[2][2].mcpAskUser).toBe(true);
+
+      // 4. Provider supporting InteractiveQuestionAnswerer with hasPendingQuestion === false -> immediate nonBlocking=true even at running
+      const { provider: interactiveProvider, fireTool: fireInteractiveTool } = makeMockProvider();
+      (interactiveProvider as any).resolvePendingQuestion = vi.fn(() => 'no_pending');
+      (interactiveProvider as any).hasPendingQuestion = vi.fn(() => false);
+      wireProviderToRelay(interactiveProvider);
+      fireInteractiveTool('sess-nb-interactive', {
+        id: 'tu-no-wait',
+        name: 'Run ask_question',
+        status: 'running',
+        input: { question: 'Interactive without wait?', options: ['Ok'] },
+      });
+      const interactiveCall = emitMock.mock.calls.filter((c) => c[0] === 'sess-nb-interactive' && c[1] === 'ask.question');
+      expect(interactiveCall).toHaveLength(1);
+      expect(interactiveCall[0][2].nonBlocking).toBe(true);
+      expect(interactiveCall[0][2].waitMs).toBeUndefined();
     });
 
     it('forces nonBlocking=true for AskUserQuestion when provider lacks resolvePendingQuestion/resolvePendingQuestionAsync', () => {
@@ -3385,6 +3448,8 @@ describe('transport-relay (timeline-emitter based)', () => {
           type: c[1],
           text: c[2]?.text,
           streaming: c[2]?.streaming,
+          nonBlocking: c[2]?.nonBlocking,
+          waitMs: c[2]?.waitMs,
           eventId: c[3]?.eventId,
         }));
       expect(timelineOrder).toEqual([
@@ -3392,18 +3457,32 @@ describe('transport-relay (timeline-emitter based)', () => {
           type: 'assistant.text',
           text: 'Let me clarify one detail first.\n',
           streaming: true,
+          nonBlocking: undefined,
+          waitMs: undefined,
           eventId: 'transport:sess-order:stream-1',
         },
         {
           type: 'assistant.text',
           text: 'Let me clarify one detail first.\n',
           streaming: false,
+          nonBlocking: undefined,
+          waitMs: undefined,
           eventId: 'transport:sess-order:stream-1',
         },
         {
           type: 'ask.question',
           text: undefined,
           streaming: undefined,
+          nonBlocking: undefined,
+          waitMs: 120_000,
+          eventId: 'transport-ask:sess-order:call-ask-1',
+        },
+        {
+          type: 'ask.question',
+          text: undefined,
+          streaming: undefined,
+          nonBlocking: true,
+          waitMs: undefined,
           eventId: 'transport-ask:sess-order:call-ask-1',
         },
       ]);
@@ -3430,7 +3509,15 @@ describe('transport-relay (timeline-emitter based)', () => {
 
       expect(emitMock.mock.calls.filter((c) => c[1] === 'assistant.text' && c[2]?.streaming === false)).toHaveLength(0);
       expect(appendMock.mock.calls.filter((c) => c[1]?.type === 'assistant.text')).toHaveLength(0);
-      expect(emitMock.mock.calls.filter((c) => c[1] === 'ask.question')).toHaveLength(1);
+      const wsAskCalls = emitMock.mock.calls.filter((c) => c[1] === 'ask.question');
+      expect(wsAskCalls.map((c) => ({
+        eventId: c[3]?.eventId,
+        waitMs: c[2]?.waitMs,
+        nonBlocking: c[2]?.nonBlocking,
+      }))).toEqual([
+        { eventId: 'transport-ask:sess-ws:call-ask-ws', waitMs: 120_000, nonBlocking: undefined },
+        { eventId: 'transport-ask:sess-ws:call-ask-ws', waitMs: undefined, nonBlocking: true },
+      ]);
 
       // New user answer clears preAskFinalizedTexts so subsequent turn text is never suppressed
       emitMock.mockClear();

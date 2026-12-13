@@ -1148,9 +1148,15 @@ export function wireProviderToRelay(provider: TransportProvider): void {
         const hasLivePendingWait = supportsBlockingQuestion
           && typeof answerer.hasPendingQuestion === 'function'
           && answerer.hasPendingQuestion(providerSid, tool.id) === true;
+        // Non-InteractiveQuestionAnswerer providers (e.g. agy-sdk ACP, kimi-sdk) block
+        // their active turn while an interactive ask_question call stays `running` and
+        // require command-handler DEADLOCK BREAK unless marked nonBlocking or completed.
+        const hasLiveBlockingHold = supportsBlockingQuestion
+          ? hasLivePendingWait
+          : tool.status === 'running';
         const isNonBlockingAsk = tool.nonBlocking === true
           || isMcpAskUser
-          || !hasLivePendingWait;
+          || !hasLiveBlockingHold;
         const eventId = `transport-ask:${sessionName}:${tool.id}`;
         if (!isNonBlockingAsk) {
           pendingBlockingAsks.set(sessionName, {
