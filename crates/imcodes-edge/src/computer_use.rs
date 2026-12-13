@@ -959,8 +959,9 @@ async fn wait_cancel_changed(rx: &mut watch::Receiver<u64>) {
 // Active Desktop User & Graphical Session Context (Linux / macOS / Windows)
 // ---------------------------------------------------------------------------
 
-#[cfg(target_os = "linux")]
+#[cfg(all(unix, any(target_os = "linux", test)))]
 #[derive(Debug, Clone)]
+#[allow(dead_code)]
 struct LinuxDesktopContext {
     user: Option<crate::remote_desktop::linux_desktop::LinuxDesktopUserProfile>,
     env: HashMap<String, String>,
