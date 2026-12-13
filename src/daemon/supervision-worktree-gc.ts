@@ -26,6 +26,7 @@ import {
 } from '../../shared/supervision-retention.js';
 import { execFileOffMain as execFileAsync } from '../util/exec-helper.js';
 import { imcodesStateDir } from '../util/imcodes-state-dir.js';
+import { resolveSupervisionWorktreesRoot } from './supervision-worktree-inspector.js';
 
 
 export const SUPERVISION_WORKTREE_GC_DEFAULT_LIMIT = 25 as const;
@@ -284,9 +285,9 @@ interface GcJournal {
   external?: boolean;
 }
 
-/** Where the daemon puts every pair worktree (`~/.imcodes/worktrees`). */
-export function defaultWorktreesRoot(): string {
-  return resolve(imcodesStateDir(), 'worktrees');
+/** Where the daemon puts every pair worktree (env override, `daemon.worktreesRoot`, or `~/.imcodes/worktrees`). */
+export function defaultWorktreesRoot(env: NodeJS.ProcessEnv = process.env): string {
+  return resolveSupervisionWorktreesRoot(env);
 }
 
 function defaultBackupsRoot(): string {

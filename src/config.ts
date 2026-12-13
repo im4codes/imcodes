@@ -1,8 +1,8 @@
 import { randomUUID } from 'node:crypto';
-import { chmodSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, lstatSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { readFile } from 'fs/promises';
 import { homedir } from 'os';
-import { dirname, join } from 'path';
+import { dirname, isAbsolute, join, resolve } from 'path';
 import yaml, { isMap, isPair, isScalar } from 'yaml';
 import { PROJECT_ROOT } from './util/project-root.js';
 import { resolveImcodesHome } from './util/windows-daemon-lock.js';
@@ -11,8 +11,8 @@ import { assertNotRealImcodesPathInTests } from './util/test-home-guard.js';
 import { isDaemonAutoUpgradeDisabledByEnv } from '../shared/daemon-upgrade.js';
 
 const DEFAULT_CONFIG_PATH = join(PROJECT_ROOT, 'config', 'default.yaml');
-function userConfigPath(): string {
-  return join(imcodesStateDir(), 'config.yaml');
+function userConfigPath(env: NodeJS.ProcessEnv = process.env): string {
+  return join(imcodesStateDir(env), 'config.yaml');
 }
 
 export interface Config {
@@ -30,6 +30,8 @@ export interface Config {
      *  upgrades and explicitly confirmed server upgrades still work). The
      *  shipped default is true; installations can opt out explicitly. */
     autoUpgrade: boolean;
+    /** Optional custom base directory for daemon git worktrees. */
+    worktreesRoot?: string;
   };
   agents: {
     defaultType: string;
@@ -124,6 +126,8 @@ function deepMerge(base: Record<string, unknown>, override: Record<string, unkno
 let cachedConfig: Config | null = null;
 let liveAutoUpgradeCache: { path: string; statKey: string; configDisabled: boolean } | null = null;
 let invalidAutoUpgradeStatCache: { path: string; statKey: string } | null = null;
+let liveWorktreesRootCache: { path: string; statKey: string; configured: string | null } | null = null;
+let invalidWorktreesRootStatCache: { path: string; statKey: string } | null = null;
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
@@ -207,8 +211,11 @@ export function getDaemonAutoUpgradeStatus(): DaemonAutoUpgradeStatus {
  * unrelated keys, comments, and existing file permissions (new files default
  * to `0o600`). Refuses malformed or non-mapping YAML files.
  */
-export function setDaemonAutoUpgrade(enabled: boolean): DaemonAutoUpgradeStatus {
-  const configPath = userConfigPath();
+function mutateDaemonConfigKey(
+  configPath: string,
+  key: 'autoUpgrade' | 'worktreesRoot',
+  value: boolean | string | undefined,
+): void {
   assertNotRealImcodesPathInTests(configPath, 'config.yaml');
 
   let raw = '';
@@ -220,6 +227,7 @@ export function setDaemonAutoUpgrade(enabled: boolean): DaemonAutoUpgradeStatus 
     if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') {
       throw err;
     }
+    if (value === undefined) return;
   }
 
   const doc = raw.length > 0 ? yaml.parseDocument(raw) : new yaml.Document({});
@@ -227,7 +235,8 @@ export function setDaemonAutoUpgrade(enabled: boolean): DaemonAutoUpgradeStatus 
     throw new Error(`Invalid YAML in ${configPath}: ${doc.errors[0]!.message}`);
   }
   if (doc.contents === null || doc.contents === undefined) {
-    doc.contents = doc.createNode({ daemon: { autoUpgrade: enabled } });
+    if (value === undefined) return;
+    doc.contents = doc.createNode({ daemon: { [key]: value } });
   } else {
     if (!isMap(doc.contents)) {
       throw new Error(`Refusing to modify ${configPath}: root YAML value must be a mapping`);
@@ -237,8 +246,14 @@ export function setDaemonAutoUpgrade(enabled: boolean): DaemonAutoUpgradeStatus 
     if (daemonNode !== undefined && !isEmptyDaemonScalar && !isMap(daemonNode)) {
       throw new Error(`Refusing to modify ${configPath}: "daemon" must be a YAML mapping`);
     }
-    if (isEmptyDaemonScalar) {
-      const nextDaemonMap = doc.createNode({ autoUpgrade: enabled });
+    if (value === undefined) {
+      if (isMap(daemonNode)) {
+        doc.deleteIn(['daemon', key]);
+      } else {
+        return;
+      }
+    } else if (isEmptyDaemonScalar) {
+      const nextDaemonMap = doc.createNode({ [key]: value });
       if (daemonNode.commentBefore) nextDaemonMap.commentBefore = daemonNode.commentBefore;
       if (daemonNode.spaceBefore) nextDaemonMap.spaceBefore = daemonNode.spaceBefore;
       const daemonPair = doc.contents.items.find(
@@ -259,7 +274,7 @@ export function setDaemonAutoUpgrade(enabled: boolean): DaemonAutoUpgradeStatus 
         doc.set('daemon', nextDaemonMap);
       }
     } else {
-      doc.setIn(['daemon', 'autoUpgrade'], enabled);
+      doc.setIn(['daemon', key], value);
     }
   }
 
@@ -275,6 +290,11 @@ export function setDaemonAutoUpgrade(enabled: boolean): DaemonAutoUpgradeStatus 
     try { unlinkSync(tmpPath); } catch { /* best-effort cleanup */ }
     throw err;
   }
+}
+
+export function setDaemonAutoUpgrade(enabled: boolean): DaemonAutoUpgradeStatus {
+  const configPath = userConfigPath();
+  mutateDaemonConfigKey(configPath, 'autoUpgrade', enabled);
 
   if (cachedConfig) {
     cachedConfig = {
@@ -299,6 +319,233 @@ export function setDaemonAutoUpgrade(enabled: boolean): DaemonAutoUpgradeStatus 
   }
 
   return getDaemonAutoUpgradeStatus();
+}
+
+export interface DaemonWorktreesRootStatus {
+  /** Effective worktrees root after env override, config.yaml, and default state dir. */
+  effectiveRoot: string;
+  /** Validated configured value from `daemon.worktreesRoot` in config.yaml, or null when unset. */
+  configured: string | null;
+  /** Resolved `IMCODES_WORKTREES_ROOT` environment override, or null when unset. */
+  envOverride: string | null;
+  /** Default worktrees directory under `imcodesStateDir(env)`. */
+  defaultRoot: string;
+  /** Precedence source supplying `effectiveRoot`. */
+  source: 'env' | 'config' | 'default';
+  /** True when `IMCODES_WORKTREES_ROOT` overrides `daemon.worktreesRoot`. */
+  overriddenByEnv: boolean;
+  /** Resolved path to user config.yaml. */
+  configPath: string;
+}
+
+/** Expand `~/.imcodes` and `~/` prefixes in a user-supplied path against `env`. */
+export function expandUserStatePath(rawPath: string, env: NodeJS.ProcessEnv = process.env): string {
+  const trimmed = rawPath.trim();
+  const stateDirPrefix = `~/${IMCODES_STATE_DIR_NAME}`;
+  if (trimmed === stateDirPrefix || trimmed.startsWith(`${stateDirPrefix}/`)) {
+    return join(imcodesStateDir(env), trimmed.slice(stateDirPrefix.length));
+  }
+  const home = (process.platform === 'win32' ? env.USERPROFILE?.trim() : env.HOME?.trim()) || homedir();
+  if (trimmed === '~') return home;
+  if (trimmed.startsWith('~/')) return join(home, trimmed.slice(2));
+  return trimmed;
+}
+
+function validateWorktreesRootCandidate(
+  rawPath: string,
+  env: NodeJS.ProcessEnv = process.env,
+  options: { checkExistingOnly?: boolean } = {},
+): string {
+  const trimmed = rawPath.trim();
+  if (!trimmed) {
+    throw new Error('daemon.worktreesRoot must not be empty');
+  }
+  const expanded = expandUserStatePath(trimmed, env);
+  if (!isAbsolute(expanded)) {
+    throw new Error(`daemon.worktreesRoot must be an absolute path (or ~/...): ${rawPath}`);
+  }
+  const resolved = resolve(expanded);
+  try {
+    const stat = lstatSync(resolved);
+    if (stat.isSymbolicLink()) {
+      throw new Error(`Refusing symlink worktreesRoot: ${resolved}`);
+    }
+    if (!stat.isDirectory()) {
+      throw new Error(`worktreesRoot exists and is not a directory: ${resolved}`);
+    }
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') {
+      throw err;
+    }
+    if (!options.checkExistingOnly) {
+      assertNotRealImcodesPathInTests(resolved, 'worktreesRoot');
+      mkdirSync(resolved, { recursive: true });
+      const created = lstatSync(resolved);
+      if (created.isSymbolicLink() || !created.isDirectory()) {
+        throw new Error(`Created worktreesRoot is not a canonical directory: ${resolved}`);
+      }
+    }
+  }
+  return resolved;
+}
+
+function readConfiguredWorktreesRootFromYaml(
+  raw: string,
+  configPath: string,
+  env: NodeJS.ProcessEnv = process.env,
+): string | null {
+  const doc = yaml.parseDocument(raw);
+  if (doc.errors.length > 0) {
+    throw new Error(`Invalid YAML in ${configPath}: ${doc.errors[0]!.message}`);
+  }
+  const parsed = parseConfigMapping(raw, configPath);
+  const daemon = parsed.daemon;
+  if (daemon !== undefined && daemon !== null) {
+    if (!isPlainRecord(daemon)) {
+      throw new Error(`Invalid YAML in ${configPath}: "daemon" must be a mapping`);
+    }
+    const rawValue = daemon.worktreesRoot;
+    if (rawValue === undefined || rawValue === null) return null;
+    if (typeof rawValue !== 'string') {
+      throw new Error(`Invalid YAML in ${configPath}: "daemon.worktreesRoot" must be a string`);
+    }
+    if (rawValue.trim().length === 0) return null;
+    return validateWorktreesRootCandidate(rawValue, env, { checkExistingOnly: true });
+  }
+  return null;
+}
+
+/**
+ * Inspect `daemon.worktreesRoot` in user config.yaml along with `IMCODES_WORKTREES_ROOT`
+ * and the default state-directory path. Fails on malformed YAML or invalid root shapes.
+ */
+export function getWorktreesRootStatus(env: NodeJS.ProcessEnv = process.env): DaemonWorktreesRootStatus {
+  const configPath = userConfigPath(env);
+  const defaultRoot = resolve(join(imcodesStateDir(env), 'worktrees'));
+  const rawEnv = env.IMCODES_WORKTREES_ROOT?.trim();
+  const envOverride = rawEnv ? resolve(expandUserStatePath(rawEnv, env)) : null;
+
+  let configured: string | null = null;
+  try {
+    const raw = readFileSync(configPath, 'utf8');
+    configured = readConfiguredWorktreesRootFromYaml(raw, configPath, env);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') {
+      throw err;
+    }
+  }
+
+  const effectiveRoot = envOverride ?? configured ?? defaultRoot;
+  const source: DaemonWorktreesRootStatus['source'] = envOverride ? 'env' : configured ? 'config' : 'default';
+  return {
+    effectiveRoot,
+    configured,
+    envOverride,
+    defaultRoot,
+    source,
+    overriddenByEnv: Boolean(envOverride && configured && envOverride !== configured),
+    configPath,
+  };
+}
+
+/**
+ * Atomically set or reset (`null`) `daemon.worktreesRoot` in user config.yaml while
+ * preserving unrelated keys, comments, and existing file permissions. When setting a path,
+ * ensures a canonical non-symlink directory exists on disk.
+ */
+export function setDaemonWorktreesRoot(
+  targetPath: string | null,
+  env: NodeJS.ProcessEnv = process.env,
+): DaemonWorktreesRootStatus {
+  const configPath = userConfigPath(env);
+  const resolvedTarget = targetPath === null ? undefined : validateWorktreesRootCandidate(targetPath, env);
+  if (resolvedTarget !== undefined) {
+    assertNotRealImcodesPathInTests(resolvedTarget, 'worktreesRoot');
+  }
+
+  mutateDaemonConfigKey(configPath, 'worktreesRoot', resolvedTarget);
+
+  if (cachedConfig && configPath === userConfigPath()) {
+    const nextDaemon = { ...cachedConfig.daemon };
+    if (resolvedTarget === undefined) {
+      delete nextDaemon.worktreesRoot;
+    } else {
+      nextDaemon.worktreesRoot = resolvedTarget;
+    }
+    cachedConfig = { ...cachedConfig, daemon: nextDaemon };
+  }
+
+  try {
+    const stat = statSync(configPath, { bigint: true });
+    liveWorktreesRootCache = {
+      path: configPath,
+      statKey: `${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`,
+      configured: resolvedTarget ?? null,
+    };
+    invalidWorktreesRootStatCache = null;
+  } catch {
+    liveWorktreesRootCache = null;
+    invalidWorktreesRootStatCache = null;
+  }
+
+  return getWorktreesRootStatus(env);
+}
+
+/**
+ * Synchronously resolve `daemon.worktreesRoot` from `join(imcodesStateDir(env), 'config.yaml')`,
+ * cached by file inode/size/nanosecond timestamps so daemon hot paths pick up live CLI edits
+ * without restarting. Invalid YAML/shapes preserve the last valid configured path for that file.
+ */
+export function getWorktreesRootConfigStatusSync(env: NodeJS.ProcessEnv = process.env): string | null {
+  const configPath = userConfigPath(env);
+  const fallbackConfigured = (): string | null => {
+    if (liveWorktreesRootCache?.path === configPath) return liveWorktreesRootCache.configured;
+    if (configPath === userConfigPath() && typeof cachedConfig?.daemon?.worktreesRoot === 'string') {
+      try {
+        return validateWorktreesRootCandidate(cachedConfig.daemon.worktreesRoot, env, { checkExistingOnly: true });
+      } catch {
+        return null;
+      }
+    }
+    return null;
+  };
+
+  let statKey: string;
+  try {
+    const stat = statSync(configPath, { bigint: true });
+    statKey = `${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') {
+      liveWorktreesRootCache = null;
+      invalidWorktreesRootStatCache = null;
+      return null;
+    }
+    return fallbackConfigured();
+  }
+
+  if (liveWorktreesRootCache && liveWorktreesRootCache.path === configPath && liveWorktreesRootCache.statKey === statKey) {
+    return liveWorktreesRootCache.configured;
+  }
+  if (invalidWorktreesRootStatCache && invalidWorktreesRootStatCache.path === configPath && invalidWorktreesRootStatCache.statKey === statKey) {
+    return fallbackConfigured();
+  }
+
+  let raw: string;
+  try {
+    raw = readFileSync(configPath, 'utf8');
+  } catch {
+    return fallbackConfigured();
+  }
+
+  try {
+    const configured = readConfiguredWorktreesRootFromYaml(raw, configPath, env);
+    liveWorktreesRootCache = { path: configPath, statKey, configured };
+    invalidWorktreesRootStatCache = null;
+    return configured;
+  } catch {
+    invalidWorktreesRootStatCache = { path: configPath, statKey };
+    return fallbackConfigured();
+  }
 }
 
 /**
@@ -392,6 +639,8 @@ export function resetConfigCache(): void {
   cachedConfig = null;
   liveAutoUpgradeCache = null;
   invalidAutoUpgradeStatCache = null;
+  liveWorktreesRootCache = null;
+  invalidWorktreesRootStatCache = null;
 }
 
 /**

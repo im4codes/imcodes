@@ -1609,6 +1609,91 @@ Note:
     }
   });
 
+configCmd
+  .command('worktrees [path]')
+  .allowExcessArguments(false)
+  .description('Inspect, set, or reset the default daemon git worktrees root directory (`daemon.worktreesRoot`)')
+  .option('--reset', 'Reset daemon.worktreesRoot to the default state directory path')
+  .option('--json', 'Output structured status as JSON')
+  .addHelpText('after', `
+Examples:
+  imcodes config worktrees                      Show effective worktrees root and config.yaml value
+  imcodes config worktrees /mnt/disk/worktrees  Set daemon.worktreesRoot (creates directory if needed)
+  imcodes config worktrees --reset              Remove daemon.worktreesRoot override from config.yaml
+
+Note:
+  This only updates daemon.worktreesRoot for new worktrees and tools.
+  To relocate existing worktrees safely, run: imcodes worktrees migrate <target>`)
+  .action(async (targetPath: string | undefined, opts: { reset?: boolean; json?: boolean }) => {
+    const { getWorktreesRootStatus, setDaemonWorktreesRoot } = await import('./config.js');
+    if (opts.reset && targetPath !== undefined) {
+      throw new Error('Cannot specify both a path and --reset');
+    }
+    const status = opts.reset
+      ? setDaemonWorktreesRoot(null)
+      : targetPath !== undefined
+        ? setDaemonWorktreesRoot(targetPath)
+        : getWorktreesRootStatus();
+
+    if (opts.json) {
+      console.log(JSON.stringify(status));
+      return;
+    }
+
+    if (opts.reset) {
+      console.log(`Updated ${status.configPath}: removed daemon.worktreesRoot (effective: ${status.effectiveRoot}).`);
+    } else if (targetPath !== undefined) {
+      console.log(`Updated ${status.configPath}: daemon.worktreesRoot = ${status.configured} (effective: ${status.effectiveRoot}).`);
+    } else {
+      console.log(`Worktrees root: ${status.effectiveRoot} (${status.source})`);
+      console.log(`Config:         ${status.configPath} (daemon.worktreesRoot: ${status.configured ?? 'unset'})`);
+    }
+    if (status.overriddenByEnv) {
+      console.log(`Warning: overridden by IMCODES_WORKTREES_ROOT=${status.envOverride}.`);
+    }
+  });
+
+const worktreesCmd = program
+  .command('worktrees')
+  .description('Inspect or migrate daemon git worktrees');
+
+worktreesCmd
+  .command('migrate <target>')
+  .allowExcessArguments(false)
+  .description('Safely migrate existing daemon git worktrees to a new directory and update config/DB references')
+  .option('--dry-run', 'Preview discovered worktrees and blockers without modifying files, SQLite, or config.yaml')
+  .option('--no-config', 'Do not update daemon.worktreesRoot in config.yaml after migration')
+  .option('--json', 'Output structured migration result as JSON')
+  .action(async (target: string, opts: { dryRun?: boolean; config?: boolean; json?: boolean }) => {
+    const { migrateDaemonWorktrees } = await import('./daemon/worktrees-migration.js');
+    const result = await migrateDaemonWorktrees({
+      targetRoot: target,
+      dryRun: Boolean(opts.dryRun),
+      updateConfig: opts.config !== false,
+    });
+
+    if (opts.json) {
+      console.log(JSON.stringify(result));
+      if (!result.ok) {
+        process.exitCode = 1;
+      }
+      return;
+    }
+
+    const prefix = result.dryRun ? '[dry-run] ' : '';
+    console.log(`${prefix}Worktrees migration: ${result.sourceRoot} -> ${result.targetRoot}`);
+    console.log(`${prefix}Discovered: ${result.discovered}, Migrated: ${result.migrated.length}, Failed: ${result.failed.length}, DB pairs updated: ${result.dbUpdatedPairs}, Config updated: ${result.configUpdated}`);
+    for (const blocker of result.blockers) {
+      console.error(`Blocker (${blocker.kind}): ${blocker.message}`);
+    }
+    for (const item of result.failed) {
+      console.error(`Failed: ${item.srcRepo} -> ${item.dstRepo}: ${item.error}`);
+    }
+    if (!result.ok) {
+      process.exitCode = 1;
+    }
+  });
+
 program
   .command('cloud-docs [args...]')
   .description('Unified Cloud Docs & ONLYOFFICE Document Builder CLI (`imcodes cloud-docs docs` for guide)')

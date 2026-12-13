@@ -26,10 +26,11 @@
  * executor reinstalls what it needs.
  */
 import { execFileOffMainCallback as execFile } from '../../util/exec-helper.js';
-import { cp, lstat, mkdir, readFile, readdir, readlink, realpath, rm, rmdir, stat, writeFile } from 'node:fs/promises';
+import { cp, lstat, mkdir, readFile, readdir, realpath, rm, rmdir, stat, writeFile } from 'node:fs/promises';
 import { rmSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { findProcessesInsidePaths } from '../worktrees-migration.js';
 import { getSession, listSessions } from '../../store/session-store.js';
 import {
   TASK_PAIR_WORKS_DIR,
@@ -590,24 +591,7 @@ function worktreeOwnerSession(repoPath: string, assignmentId: string): string | 
 
 /** Live processes whose working directory is inside `path` (a shell or test run the move would break). */
 async function defaultHasProcessInside(path: string): Promise<boolean> {
-  const inside = (cwd: string) => cwd === path || cwd.startsWith(path + sep);
-  if (process.platform === 'linux') {
-    const pids = await readdir('/proc').catch(() => [] as string[]);
-    for (const pid of pids) {
-      if (!/^\d+$/.test(pid)) continue;
-      const cwd = await readlink(`/proc/${pid}/cwd`).catch(() => undefined);
-      if (cwd && inside(cwd)) return true;
-    }
-    return false;
-  }
-  if (process.platform === 'win32') return false; // no cheap equivalent; the busy-session check still applies
-  return new Promise((resolvePromise) => {
-    execFile('lsof', ['-a', '-d', 'cwd', '-Fn'], { timeout: GIT_PROBE_TIMEOUT_MS * 2, maxBuffer: 8 * 1024 * 1024 }, (error, stdout) => {
-      // lsof exits 1 when nothing matched its filters; other failures mean "unknown": do not block on them.
-      if (error && !String(stdout ?? '')) return resolvePromise(false);
-      resolvePromise(String(stdout ?? '').split('\n').some((line) => line.startsWith('n') && inside(line.slice(1))));
-    });
-  });
+  return (await findProcessesInsidePaths([path])).length > 0;
 }
 
 function gitCommonDirOf(repoPath: string): Promise<string | undefined> {

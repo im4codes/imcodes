@@ -4,6 +4,7 @@ import {
   lstatSync, openSync, closeSync, readFileSync, readdirSync, realpathSync, statSync,
 } from 'node:fs';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { expandUserStatePath, getWorktreesRootConfigStatusSync } from '../config.js';
 import { imcodesStateDir } from '../util/imcodes-state-dir.js';
 
 const COMMIT_RE = /^[0-9a-f]{40}$/;
@@ -473,9 +474,16 @@ async function dirtyPathProbe(worktreePath: string, deadlineAt: number): Promise
 // Inspection
 // ---------------------------------------------------------------------------
 
-/** Root under which every assignment/pair worktree lives (`IMCODES_WORKTREES_ROOT` or `~/.imcodes/worktrees`). */
+/**
+ * Root under which every assignment/pair worktree lives:
+ * `IMCODES_WORKTREES_ROOT` env -> `daemon.worktreesRoot` in `config.yaml` -> `join(imcodesStateDir(env), 'worktrees')`.
+ */
 export function resolveSupervisionWorktreesRoot(env: NodeJS.ProcessEnv = process.env): string {
-  return resolve(env.IMCODES_WORKTREES_ROOT?.trim() || join(imcodesStateDir(env), 'worktrees'));
+  const envRoot = env.IMCODES_WORKTREES_ROOT?.trim();
+  if (envRoot) return resolve(expandUserStatePath(envRoot, env));
+  const configured = getWorktreesRootConfigStatusSync(env);
+  if (configured) return configured;
+  return resolve(join(imcodesStateDir(env), 'worktrees'));
 }
 
 export function resolveSupervisionAssignmentWorktree(input: {
