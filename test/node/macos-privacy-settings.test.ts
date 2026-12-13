@@ -243,9 +243,9 @@ describe('macOS privacy panes', () => {
     );
     expect(child.status).toBe(86);
     expect(existsSync(markerPath)).toBe(true);
-    expect(existsSync(claimPath)).toBe(true);
+    expect(existsSync(claimPath)).toBe(process.platform !== 'darwin');
 
-    // Restarted process detects dead claim PID and consumes the pending onboarding once cleanly.
+    // Restarted process acquires the kernel lock (or reclaims dead fallback lock) and consumes onboarding once.
     const postCrashLaunch = vi.fn(async () => {});
     expect(await consumeQueuedMacosPermissionOnboarding({
       platform: 'darwin',
@@ -436,83 +436,190 @@ describe('macOS privacy panes', () => {
     expect(existsSync(markerPath)).toBe(false);
   });
 
-  it('prevents two-process duplicate launch when stale lock is read concurrently before another process reclaims and holds the new lock', async () => {
-    const fakeHome = mkdtempSync(join(tmpdir(), 'imcodes-onboard-2proc-race-'));
-    tempDirs.push(fakeHome);
-    const stateDir = join(fakeHome, '.imcodes');
-    mkdirSync(stateDir, { recursive: true });
-    const markerPath = join(stateDir, MACOS_PERMISSION_ONBOARDING_PENDING_FILE);
-    const claimPath = `${markerPath}.claiming`;
-    const reclaimPath = `${claimPath}.reclaim`;
-    const pausedFlag = join(fakeHome, 'child-paused-after-read.flag');
-    const resumeFlag = join(fakeHome, 'resume-child.flag');
-    writeFileSync(markerPath, `${Date.now()}\n`);
-    writeFileSync(claimPath, JSON.stringify({
-      pid: 999999,
-      nonce: 'dead-nonce',
-      claimId: 'dead-claim',
-      createdAtMs: Date.now() - 120_000,
-    }));
+  it.skipIf(process.platform !== 'darwin')(
+    'excludes concurrent OS processes via Darwin O_EXLOCK and prevents duplicate launch on simultaneous post-crash recovery',
+    async () => {
+      const fakeHome = mkdtempSync(join(tmpdir(), 'imcodes-onboard-2proc-exlock-'));
+      tempDirs.push(fakeHome);
+      const stateDir = join(fakeHome, '.imcodes');
+      mkdirSync(stateDir, { recursive: true });
+      const markerPath = join(stateDir, MACOS_PERMISSION_ONBOARDING_PENDING_FILE);
+      const modUrl = new URL('../../src/node/macos-privacy-settings.ts', import.meta.url).href;
+      const tsxLoaderUrl = new URL('../../node_modules/tsx/dist/loader.mjs', import.meta.url).href;
 
-    const modUrl = new URL('../../src/node/macos-privacy-settings.ts', import.meta.url).href;
-    const tsxLoaderUrl = new URL('../../node_modules/tsx/dist/loader.mjs', import.meta.url).href;
-    const child = spawn(
-      process.execPath,
-      [
-        '--import', tsxLoaderUrl, '--input-type=module', '-e',
-        [
-          `import { existsSync, writeFileSync } from 'node:fs';`,
-          `import { consumeQueuedMacosPermissionOnboarding, MACOS_AIDESK_APPLICATION_PATH } from ${JSON.stringify(modUrl)};`,
-          `let childLaunched = 0;`,
-          `const consumed = await consumeQueuedMacosPermissionOnboarding({`,
-          `  platform: 'darwin',`,
-          `  env: { HOME: ${JSON.stringify(fakeHome)} },`,
-          `  exists: (p) => p === MACOS_AIDESK_APPLICATION_PATH,`,
-          `  resolveUser: async () => ({ name: 'tester', uid: 501, gid: 20, home: ${JSON.stringify(fakeHome)}, tempDir: ${JSON.stringify(fakeHome)} }),`,
-          `  onBeforeReclaim: async () => {`,
-          `    writeFileSync(${JSON.stringify(pausedFlag)}, '1');`,
-          `    while (!existsSync(${JSON.stringify(resumeFlag)})) { await new Promise((r) => setTimeout(r, 10)); }`,
-          `  },`,
-          `  launchUserApp: async () => { childLaunched += 1; },`,
-          `});`,
-          `process.stdout.write(JSON.stringify({ consumed, childLaunched }));`,
-        ].join('\n'),
-      ],
-      { encoding: 'utf8' },
-    );
-    let childStdout = '';
-    child.stdout?.on('data', (chunk) => { childStdout += String(chunk); });
-    const childDone = new Promise<number | null>((resolve) => {
-      child.once('exit', (code) => resolve(code));
-    });
-
-    try {
-      await vi.waitFor(() => expect(existsSync(pausedFlag)).toBe(true), { timeout: 5_000 });
-      let parentLaunches = 0;
-      let childExitDuringLaunch: number | null | undefined;
-      const parentConsumed = await consumeQueuedMacosPermissionOnboarding({
+      // 1. Live cross-process exclusion: while Parent holds Darwin O_EXLOCK inside launchUserApp,
+      // a spawned child cannot acquire O_EXLOCK and returns false with 0 launches.
+      writeFileSync(markerPath, `${Date.now()}\n`);
+      let parentLiveLaunches = 0;
+      let liveChildStdout = '';
+      let liveChildStatus: number | null = null;
+      const liveParentConsumed = await consumeQueuedMacosPermissionOnboarding({
         platform: 'darwin',
         env: { HOME: fakeHome },
         exists: (p) => p === MACOS_AIDESK_APPLICATION_PATH,
         resolveUser: async () => ({ name: 'tester', uid: 501, gid: 20, home: fakeHome, tempDir: fakeHome }),
         launchUserApp: async () => {
-          parentLaunches += 1;
-          writeFileSync(resumeFlag, '1');
-          // Wait until the resumed child tries to reclaim while this parent is STILL holding the live lock.
-          childExitDuringLaunch = await childDone;
+          parentLiveLaunches += 1;
+          const res = spawnSync(
+            process.execPath,
+            [
+              '--import', tsxLoaderUrl, '--input-type=module', '-e',
+              [
+                `import { consumeQueuedMacosPermissionOnboarding, MACOS_AIDESK_APPLICATION_PATH } from ${JSON.stringify(modUrl)};`,
+                `let childLaunched = 0;`,
+                `const consumed = await consumeQueuedMacosPermissionOnboarding({`,
+                `  platform: 'darwin',`,
+                `  env: { HOME: ${JSON.stringify(fakeHome)} },`,
+                `  exists: (p) => p === MACOS_AIDESK_APPLICATION_PATH,`,
+                `  resolveUser: async () => ({ name: 'tester', uid: 501, gid: 20, home: ${JSON.stringify(fakeHome)}, tempDir: ${JSON.stringify(fakeHome)} }),`,
+                `  launchUserApp: async () => { childLaunched += 1; },`,
+                `});`,
+                `process.stdout.write(JSON.stringify({ consumed, childLaunched }));`,
+              ].join('\n'),
+            ],
+            { encoding: 'utf8' },
+          );
+          liveChildStatus = res.status;
+          liveChildStdout = res.stdout ?? '';
         },
       });
-      expect(parentConsumed).toBe(true);
-      expect(parentLaunches).toBe(1);
-      expect(childExitDuringLaunch).toBe(0);
-      expect(JSON.parse(childStdout.trim())).toEqual({ consumed: false, childLaunched: 0 });
+      expect(liveParentConsumed).toBe(true);
+      expect(parentLiveLaunches).toBe(1);
+      expect(liveChildStatus).toBe(0);
+      expect(JSON.parse(liveChildStdout.trim())).toEqual({ consumed: false, childLaunched: 0 });
       expect(existsSync(markerPath)).toBe(false);
-      expect(existsSync(claimPath)).toBe(false);
-      expect(existsSync(reclaimPath)).toBe(false);
-    } finally {
-      if (!existsSync(resumeFlag)) writeFileSync(resumeFlag, '1');
-      if (child.exitCode === null) child.kill('SIGKILL');
-    }
+
+      // 2. Post-crash simultaneous two-process recovery: Child 1 crashes (exit 86) mid-launch holding O_EXLOCK;
+      // then Child 2 and Child 3 start concurrently right after Child 1's crash and only ONE consumes and launches.
+      writeFileSync(markerPath, `${Date.now()}\n`);
+      const crashed = spawnSync(
+        process.execPath,
+        [
+          '--import', tsxLoaderUrl, '--input-type=module', '-e',
+          [
+            `import { consumeQueuedMacosPermissionOnboarding, MACOS_AIDESK_APPLICATION_PATH } from ${JSON.stringify(modUrl)};`,
+            `await consumeQueuedMacosPermissionOnboarding({`,
+            `  platform: 'darwin',`,
+            `  env: { HOME: ${JSON.stringify(fakeHome)} },`,
+            `  exists: (p) => p === MACOS_AIDESK_APPLICATION_PATH,`,
+            `  resolveUser: async () => ({ name: 'tester', uid: 501, gid: 20, home: ${JSON.stringify(fakeHome)}, tempDir: ${JSON.stringify(fakeHome)} }),`,
+            `  launchUserApp: async () => { process.exit(86); },`,
+            `});`,
+          ].join('\n'),
+        ],
+        { encoding: 'utf8' },
+      );
+      expect(crashed.status).toBe(86);
+      expect(existsSync(markerPath)).toBe(true);
+      expect(existsSync(`${markerPath}.claiming`)).toBe(false);
+      expect(existsSync(`${markerPath}.claiming.reclaim`)).toBe(false);
+
+      const spawnRaceConsumer = (readyFile: string, goFile: string) => new Promise<{ status: number | null; stdout: string }>((resolve) => {
+        const proc = spawn(
+          process.execPath,
+          [
+            '--import', tsxLoaderUrl, '--input-type=module', '-e',
+            [
+              `import { existsSync, writeFileSync } from 'node:fs';`,
+              `import { consumeQueuedMacosPermissionOnboarding, MACOS_AIDESK_APPLICATION_PATH } from ${JSON.stringify(modUrl)};`,
+              `writeFileSync(${JSON.stringify(readyFile)}, '1');`,
+              `while (!existsSync(${JSON.stringify(goFile)})) { await new Promise((r) => setTimeout(r, 5)); }`,
+              `let launched = 0;`,
+              `const consumed = await consumeQueuedMacosPermissionOnboarding({`,
+              `  platform: 'darwin',`,
+              `  env: { HOME: ${JSON.stringify(fakeHome)} },`,
+              `  exists: (p) => p === MACOS_AIDESK_APPLICATION_PATH,`,
+              `  resolveUser: async () => ({ name: 'tester', uid: 501, gid: 20, home: ${JSON.stringify(fakeHome)}, tempDir: ${JSON.stringify(fakeHome)} }),`,
+              `  launchUserApp: async () => { launched += 1; await new Promise((r) => setTimeout(r, 80)); },`,
+              `});`,
+              `process.stdout.write(JSON.stringify({ consumed, launched }));`,
+            ].join('\n'),
+          ],
+          { encoding: 'utf8' },
+        );
+        let out = '';
+        proc.stdout?.on('data', (d) => { out += String(d); });
+        proc.once('exit', (status) => resolve({ status, stdout: out }));
+      });
+
+      const readyA = join(fakeHome, 'ready-a');
+      const readyB = join(fakeHome, 'ready-b');
+      const goFlag = join(fakeHome, 'go');
+      const childA = spawnRaceConsumer(readyA, goFlag);
+      const childB = spawnRaceConsumer(readyB, goFlag);
+      await vi.waitFor(() => {
+        expect(existsSync(readyA)).toBe(true);
+        expect(existsSync(readyB)).toBe(true);
+      }, { timeout: 10_000 });
+      writeFileSync(goFlag, '1');
+      const [resA, resB] = await Promise.all([childA, childB]);
+      expect(resA.status).toBe(0);
+      expect(resB.status).toBe(0);
+      const parsedA = JSON.parse(resA.stdout.trim()) as { consumed: boolean; launched: number };
+      const parsedB = JSON.parse(resB.stdout.trim()) as { consumed: boolean; launched: number };
+      expect([parsedA.consumed, parsedB.consumed].sort()).toEqual([false, true]);
+      expect(parsedA.launched + parsedB.launched).toBe(1);
+      expect(existsSync(markerPath)).toBe(false);
+    },
+  );
+
+  it('supports injected acquireMarkerLock on simulated hosts and always releases lock on launch failure or success', async () => {
+    const fakeHome = mkdtempSync(join(tmpdir(), 'imcodes-onboard-mocklock-'));
+    tempDirs.push(fakeHome);
+    const stateDir = join(fakeHome, '.imcodes');
+    mkdirSync(stateDir, { recursive: true });
+    const markerPath = join(stateDir, MACOS_PERMISSION_ONBOARDING_PENDING_FILE);
+    writeFileSync(markerPath, `${Date.now()}\n`);
+    const appExists = (p: string) => p === MACOS_AIDESK_APPLICATION_PATH;
+    const resolveUser = async () => ({ name: 'tester', uid: 501, gid: 20, home: fakeHome, tempDir: fakeHome });
+
+    // Lock contention -> returns false without launching.
+    const noLaunch = vi.fn(async () => {});
+    expect(await consumeQueuedMacosPermissionOnboarding({
+      platform: 'darwin',
+      hostPlatform: 'linux',
+      env: { HOME: fakeHome },
+      exists: appExists,
+      resolveUser,
+      acquireMarkerLock: async () => null,
+      launchUserApp: noLaunch,
+    })).toBe(false);
+    expect(noLaunch).not.toHaveBeenCalled();
+    expect(existsSync(markerPath)).toBe(true);
+
+    // Launch failure releases lock cleanly while keeping marker on disk.
+    let releases = 0;
+    expect(await consumeQueuedMacosPermissionOnboarding({
+      platform: 'darwin',
+      hostPlatform: 'linux',
+      env: { HOME: fakeHome },
+      exists: appExists,
+      resolveUser,
+      acquireMarkerLock: async () => ({ release: async () => { releases += 1; } }),
+      launchUserApp: async () => { throw new Error('boom'); },
+    })).toBe(false);
+    expect(releases).toBe(1);
+    expect(existsSync(markerPath)).toBe(true);
+
+    // Next attempt succeeds, removes marker while lock is held, then releases lock.
+    let markerExistedBeforeRelease = false;
+    expect(await consumeQueuedMacosPermissionOnboarding({
+      platform: 'darwin',
+      hostPlatform: 'linux',
+      env: { HOME: fakeHome },
+      exists: appExists,
+      resolveUser,
+      acquireMarkerLock: async () => ({
+        release: async () => {
+          markerExistedBeforeRelease = existsSync(markerPath);
+          releases += 1;
+        },
+      }),
+      launchUserApp: noLaunch,
+    })).toBe(true);
+    expect(noLaunch).toHaveBeenCalledTimes(1);
+    expect(markerExistedBeforeRelease).toBe(false);
+    expect(releases).toBe(2);
   });
 
   it('triggers standalone controlled-node post-install onboarding only for non-pending, non-headless macOS installs and never throws', async () => {

@@ -118,8 +118,19 @@ export async function openOrQueueMacosPermissionOnboarding(
   }
 }
 
+export interface MarkerLockIdentity {
+  dev: number;
+  ino: number;
+}
+
+export interface MarkerLockHandle {
+  identity?: MarkerLockIdentity;
+  release: () => Promise<void>;
+}
+
 export interface ConsumeQueuedMacosPermissionOnboardingDeps {
   platform?: NodeJS.Platform;
+  hostPlatform?: NodeJS.Platform;
   env?: NodeJS.ProcessEnv;
   appPath?: string;
   appPaths?: readonly string[];
@@ -127,29 +138,23 @@ export interface ConsumeQueuedMacosPermissionOnboardingDeps {
   exists?: (path: string) => boolean;
   resolveUser?: () => Promise<MacosUserSession>;
   removePendingMarker?: (path: string) => Promise<void>;
+  acquireMarkerLock?: (markerPath: string) => Promise<MarkerLockHandle | null>;
   isPidAlive?: (pid: number) => boolean;
   now?: () => number;
-  onBeforeReclaim?: () => void | Promise<void>;
   launchUserApp?: (user: MacosUserSession, appPath: string) => void | Promise<void>;
 }
 
 const ONBOARDING_OPEN_TIMEOUT_MS = 10_000;
-const ONBOARDING_CLAIM_STALE_MS = 60_000;
-const ONBOARDING_RECLAIM_STALE_MS = 5_000;
-const ONBOARDING_CLAIM_EMPTY_GRACE_MS = 2_000;
+const ONBOARDING_FALLBACK_STALE_MS = 60_000;
 const PERMISSION_READINESS_TIMEOUT_MS = 8_000;
 const PERMISSION_READINESS_MAX_BUFFER_BYTES = 64 * 1024;
 const PROCESS_CLAIM_NONCE = randomBytes(8).toString('hex');
 const inProcessMarkerConsumeChain = new Map<string, Promise<unknown>>();
 const NOFOLLOW_FLAG = fsConstants.O_NOFOLLOW ?? 0;
 const DIRECTORY_FLAG = fsConstants.O_DIRECTORY ?? 0;
-
-interface ClaimRecord {
-  pid: number;
-  nonce?: unknown;
-  claimId?: string;
-  createdAtMs?: number;
-}
+/** Darwin `sys/fcntl.h` O_EXLOCK (0x20): kernel-owned exclusive open lock auto-released on process exit/crash. */
+const DARWIN_O_EXLOCK = 0x20;
+const DARWIN_O_NONBLOCK = fsConstants.O_NONBLOCK ?? 0x04;
 
 function defaultIsPidAlive(pid: number): boolean {
   try {
@@ -190,194 +195,132 @@ function runSerializedMarkerConsume<T>(key: string, fn: () => Promise<T>): Promi
   return next;
 }
 
-async function readParsedClaim(claimPath: string): Promise<{ status: 'missing' | 'empty_or_invalid' | 'ok'; record?: ClaimRecord }> {
-  try {
-    const handle = await open(claimPath, fsConstants.O_RDONLY | NOFOLLOW_FLAG);
-    let raw = '';
-    try {
-      raw = await handle.readFile('utf8');
-    } finally {
-      await handle.close();
-    }
-    if (!raw.trim()) return { status: 'empty_or_invalid' };
-    const parsed = JSON.parse(raw) as unknown;
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return { status: 'empty_or_invalid' };
-    const rec = parsed as { pid?: unknown; nonce?: unknown; claimId?: unknown; createdAtMs?: unknown };
-    if (typeof rec.pid !== 'number' || !Number.isSafeInteger(rec.pid) || rec.pid <= 0) {
-      return { status: 'empty_or_invalid' };
-    }
-    return {
-      status: 'ok',
-      record: {
-        pid: rec.pid,
-        nonce: rec.nonce,
-        ...(typeof rec.claimId === 'string' ? { claimId: rec.claimId } : {}),
-        ...(typeof rec.createdAtMs === 'number' && Number.isFinite(rec.createdAtMs) ? { createdAtMs: rec.createdAtMs } : {}),
-      },
-    };
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { status: 'missing' };
-    return { status: 'empty_or_invalid' };
+async function removeRegularMarkerFile(markerPath: string, expectedIdentity?: MarkerLockIdentity): Promise<void> {
+  const current = await lstat(markerPath).catch(() => null);
+  if (!current || current.isSymbolicLink() || !current.isFile()) return;
+  if (expectedIdentity && (current.dev !== expectedIdentity.dev || current.ino !== expectedIdentity.ino)) {
+    return;
   }
+  await rm(markerPath, { force: true });
 }
 
-async function isClaimHolderAlive(
-  claimPath: string,
-  nowMs: number,
-  isPidAlive: (pid: number) => boolean,
-  staleMs = ONBOARDING_CLAIM_STALE_MS,
-): Promise<boolean> {
-  const parsed = await readParsedClaim(claimPath);
-  if (parsed.status === 'missing') return false;
-  if (parsed.status === 'empty_or_invalid') {
-    const info = await lstat(claimPath).catch(() => null);
-    if (!info || info.isSymbolicLink() || !info.isFile()) return false;
-    return nowMs - info.mtimeMs < ONBOARDING_CLAIM_EMPTY_GRACE_MS;
-  }
-  const rec = parsed.record!;
-  if (typeof rec.createdAtMs === 'number' && nowMs - rec.createdAtMs >= staleMs) {
-    return false;
-  }
-  if (rec.pid === process.pid && rec.nonce !== PROCESS_CLAIM_NONCE) {
-    return false;
-  }
-  return isPidAlive(rec.pid);
-}
-
-async function writeExclusiveClaimFile(claimPath: string, claimId: string, nowMs: number): Promise<boolean> {
+/**
+ * Acquire a kernel-managed exclusive lock (`O_EXLOCK | O_NONBLOCK | O_NOFOLLOW`) directly on the pending marker file
+ * on Darwin, verifying that the locked file descriptor still matches the path's `dev`/`ino` before returning.
+ * Because Darwin releases `O_EXLOCK` automatically when the holding fd closes or the process terminates/crashes,
+ * recovery requires no secondary lock files or stale-PID heuristics.
+ */
+async function acquireDarwinExlockMarkerLock(markerPath: string): Promise<MarkerLockHandle | null> {
+  if (!isRegularMarkerFile(markerPath)) return null;
+  let handle: FileHandle;
   try {
-    const handle = await open(
-      claimPath,
-      fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | NOFOLLOW_FLAG,
-      0o600,
+    handle = await open(
+      markerPath,
+      fsConstants.O_RDONLY | DARWIN_O_EXLOCK | DARWIN_O_NONBLOCK | NOFOLLOW_FLAG,
     );
-    try {
-      await handle.writeFile(JSON.stringify({
-        pid: process.pid,
-        nonce: PROCESS_CLAIM_NONCE,
-        claimId,
-        createdAtMs: nowMs,
-      }));
-    } finally {
-      await handle.close();
-    }
-    return true;
   } catch {
-    return false;
-  }
-}
-
-async function removeClaimIfOwned(claimPath: string, claimId: string): Promise<void> {
-  const parsed = await readParsedClaim(claimPath);
-  if (parsed.status !== 'ok' || parsed.record?.claimId !== claimId) return;
-  await rm(claimPath, { force: true }).catch(() => {});
-}
-
-async function acquireReclaimGuard(
-  reclaimPath: string,
-  now: () => number,
-  isPidAlive: (pid: number) => boolean,
-): Promise<string | null> {
-  for (let attempt = 0; attempt < 2; attempt += 1) {
-    const reclaimId = randomBytes(8).toString('hex');
-    if (await writeExclusiveClaimFile(reclaimPath, reclaimId, now())) {
-      return reclaimId;
-    }
-    if (await isClaimHolderAlive(reclaimPath, now(), isPidAlive, ONBOARDING_RECLAIM_STALE_MS)) {
-      return null;
-    }
-    await rm(reclaimPath, { force: true }).catch(() => {});
-  }
-  return null;
-}
-
-async function acquireExclusiveClaimLock(
-  markerPath: string,
-  claimPath: string,
-  reclaimPath: string,
-  markerPresent: () => boolean,
-  now: () => number,
-  isPidAlive: (pid: number) => boolean,
-  onBeforeReclaim?: () => void | Promise<void>,
-): Promise<string | null> {
-  if (!markerPresent()) return null;
-  const fastClaimId = randomBytes(8).toString('hex');
-  try {
-    const handle = await open(
-      claimPath,
-      fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | NOFOLLOW_FLAG,
-      0o600,
-    );
-    try {
-      await handle.writeFile(JSON.stringify({
-        pid: process.pid,
-        nonce: PROCESS_CLAIM_NONCE,
-        claimId: fastClaimId,
-        createdAtMs: now(),
-      }));
-    } finally {
-      await handle.close();
-    }
-    if (!markerPresent()) {
-      await releaseOwnedClaimLock(claimPath, reclaimPath, fastClaimId, now, isPidAlive);
-      return null;
-    }
-    return fastClaimId;
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== 'EEXIST') return null;
-  }
-
-  if (await isClaimHolderAlive(claimPath, now(), isPidAlive)) {
     return null;
   }
-  if (onBeforeReclaim) {
-    await onBeforeReclaim();
-  }
-  const reclaimId = await acquireReclaimGuard(reclaimPath, now, isPidAlive);
-  if (!reclaimId) return null;
   try {
-    if (!markerPresent()) return null;
-    // Re-verify under exclusive reclaim protection so another process that already recovered the dead lock
-    // and holds a live claim cannot have its live lock unlinked.
-    if (await isClaimHolderAlive(claimPath, now(), isPidAlive)) {
+    const handleStat = await handle.stat();
+    const pathStat = await lstat(markerPath).catch(() => null);
+    if (
+      !handleStat.isFile()
+      || !pathStat
+      || pathStat.isSymbolicLink()
+      || !pathStat.isFile()
+      || pathStat.dev !== handleStat.dev
+      || pathStat.ino !== handleStat.ino
+    ) {
+      await handle.close().catch(() => {});
       return null;
     }
-    await rm(claimPath, { force: true }).catch(() => {});
-    const newClaimId = randomBytes(8).toString('hex');
-    if (!await writeExclusiveClaimFile(claimPath, newClaimId, now())) {
-      return null;
-    }
-    if (!markerPresent()) {
-      await removeClaimIfOwned(claimPath, newClaimId);
-      return null;
-    }
-    return newClaimId;
-  } finally {
-    await removeClaimIfOwned(reclaimPath, reclaimId);
+    let released = false;
+    return {
+      identity: { dev: handleStat.dev, ino: handleStat.ino },
+      release: async () => {
+        if (released) return;
+        released = true;
+        await handle.close().catch(() => {});
+      },
+    };
+  } catch {
+    await handle.close().catch(() => {});
+    return null;
   }
 }
 
-async function releaseOwnedClaimLock(
-  claimPath: string,
-  reclaimPath: string,
-  claimId: string,
+/**
+ * Fallback lock used ONLY on non-Darwin hosts running mocked `platform: 'darwin'` unit tests where Darwin
+ * `O_EXLOCK` is unavailable.
+ */
+async function acquireFallbackMarkerLock(
+  markerPath: string,
   now: () => number,
   isPidAlive: (pid: number) => boolean,
-): Promise<void> {
-  const parsed = await readParsedClaim(claimPath);
-  if (parsed.status !== 'ok' || parsed.record?.claimId !== claimId) return;
-  for (let attempt = 0; attempt < 3; attempt += 1) {
-    const reclaimId = await acquireReclaimGuard(reclaimPath, now, isPidAlive);
-    if (reclaimId) {
+): Promise<MarkerLockHandle | null> {
+  const claimPath = `${markerPath}.claiming`;
+  const claimId = randomBytes(8).toString('hex');
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    if (!isRegularMarkerFile(markerPath)) return null;
+    try {
+      const handle = await open(
+        claimPath,
+        fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | NOFOLLOW_FLAG,
+        0o600,
+      );
       try {
-        await removeClaimIfOwned(claimPath, claimId);
+        await handle.writeFile(JSON.stringify({
+          pid: process.pid,
+          nonce: PROCESS_CLAIM_NONCE,
+          claimId,
+          createdAtMs: now(),
+        }));
       } finally {
-        await removeClaimIfOwned(reclaimPath, reclaimId);
+        await handle.close();
       }
-      return;
+      const pathStat = await lstat(markerPath).catch(() => null);
+      if (!pathStat || pathStat.isSymbolicLink() || !pathStat.isFile()) {
+        await rm(claimPath, { force: true }).catch(() => {});
+        return null;
+      }
+      return {
+        identity: { dev: pathStat.dev, ino: pathStat.ino },
+        release: async () => {
+          try {
+            const h = await open(claimPath, fsConstants.O_RDONLY | NOFOLLOW_FLAG);
+            let raw = '';
+            try { raw = await h.readFile('utf8'); } finally { await h.close(); }
+            const parsed = JSON.parse(raw) as { claimId?: unknown };
+            if (parsed.claimId === claimId) {
+              await rm(claimPath, { force: true }).catch(() => {});
+            }
+          } catch {
+            // Already removed or inaccessible.
+          }
+        },
+      };
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') return null;
+      let alive = false;
+      try {
+        const h = await open(claimPath, fsConstants.O_RDONLY | NOFOLLOW_FLAG);
+        let raw = '';
+        try { raw = await h.readFile('utf8'); } finally { await h.close(); }
+        const rec = JSON.parse(raw) as { pid?: unknown; nonce?: unknown; createdAtMs?: unknown };
+        if (typeof rec.pid === 'number' && Number.isSafeInteger(rec.pid) && rec.pid > 0) {
+          const fresh = typeof rec.createdAtMs !== 'number' || now() - rec.createdAtMs < ONBOARDING_FALLBACK_STALE_MS;
+          const sameLiveInstance = rec.pid !== process.pid || rec.nonce === PROCESS_CLAIM_NONCE;
+          alive = fresh && sameLiveInstance && isPidAlive(rec.pid);
+        }
+      } catch {
+        alive = false;
+      }
+      if (alive) return null;
+      await rm(claimPath, { force: true }).catch(() => {});
     }
-    await new Promise((resolve) => setTimeout(resolve, 15));
   }
+  return null;
 }
 
 function defaultLaunchUserAppChecked(user: MacosUserSession, appPath: string): Promise<void> {
@@ -399,14 +342,16 @@ function defaultLaunchUserAppChecked(user: MacosUserSession, appPath: string): P
 
 /**
  * Consume a pending permission-onboarding intent once `aiDesk.to by IM.codes.app` is present on disk and launch
- * onboarding in the active Aqua session. Keeps the pending marker on disk under a recoverable exclusive
- * `.claiming` lock until launch exit is confirmed, so both transient launch errors and mid-launch process exits
- * remain recoverable without duplicate concurrent launches.
+ * onboarding in the active Aqua session. On macOS (`hostPlatform === 'darwin'`), holds an exclusive Darwin
+ * `O_EXLOCK` on the pending marker fd until launch exit and marker unlink finish, so transient launch failures
+ * preserve the marker and process exits/crashes automatically release the kernel lock for immediate recovery
+ * without duplicate concurrent launches.
  */
 export async function consumeQueuedMacosPermissionOnboarding(
   deps: ConsumeQueuedMacosPermissionOnboardingDeps = {},
 ): Promise<boolean> {
   const platform = deps.platform ?? process.platform;
+  const hostPlatform = deps.hostPlatform ?? process.platform;
   const env = deps.env ?? process.env;
   if (platform !== 'darwin' || env.IMCODES_HOME?.trim()) return false;
   const appPath = resolveInstalledMacosAideskAppPath(deps);
@@ -420,43 +365,39 @@ export async function consumeQueuedMacosPermissionOnboarding(
   const userStateDir = deps.userStateDir ?? imcodesStateDirForHome(user.home, env);
   if (!isRegularStateDir(userStateDir)) return false;
   const markerPath = join(userStateDir, MACOS_PERMISSION_ONBOARDING_PENDING_FILE);
-  const claimPath = `${markerPath}.claiming`;
-  const reclaimPath = `${claimPath}.reclaim`;
-  const markerPresent = () => isRegularMarkerFile(markerPath);
   const now = deps.now ?? Date.now;
   const isPidAlive = deps.isPidAlive ?? defaultIsPidAlive;
   return await runSerializedMarkerConsume(markerPath, async () => {
-    const claimId = await acquireExclusiveClaimLock(
-      markerPath,
-      claimPath,
-      reclaimPath,
-      markerPresent,
-      now,
-      isPidAlive,
-      deps.onBeforeReclaim,
-    );
-    if (!claimId) return false;
+    const lock = await (deps.acquireMarkerLock
+      ? deps.acquireMarkerLock(markerPath)
+      : (hostPlatform === 'darwin'
+        ? acquireDarwinExlockMarkerLock(markerPath)
+        : acquireFallbackMarkerLock(markerPath, now, isPidAlive)));
+    if (!lock) return false;
     try {
-      await (deps.launchUserApp ?? defaultLaunchUserAppChecked)(user, appPath);
-    } catch {
-      // Leave markerPath untouched so refresh/retry can recover cleanly.
-      await releaseOwnedClaimLock(claimPath, reclaimPath, claimId, now, isPidAlive);
-      return false;
-    }
-    try {
-      if (isRegularMarkerFile(markerPath)) {
-        await (deps.removePendingMarker ?? ((p) => rm(p, { force: true })))(markerPath);
+      try {
+        await (deps.launchUserApp ?? defaultLaunchUserAppChecked)(user, appPath);
+      } catch {
+        // Leave markerPath untouched while releasing the lock so refresh/retry can recover cleanly.
+        return false;
       }
-    } catch {
-      // Best-effort cleanup once launch has already been confirmed.
+      try {
+        if (isRegularMarkerFile(markerPath)) {
+          await (deps.removePendingMarker ?? ((p) => removeRegularMarkerFile(p, lock.identity)))(markerPath);
+        }
+      } catch {
+        // Best-effort cleanup once launch has already been confirmed.
+      }
+      return true;
+    } finally {
+      await lock.release().catch(() => {});
     }
-    await releaseOwnedClaimLock(claimPath, reclaimPath, claimId, now, isPidAlive);
-    return true;
   });
 }
 
 export interface OpenMacosPermissionOnboardingForConsoleUserDeps {
   platform?: NodeJS.Platform;
+  hostPlatform?: NodeJS.Platform;
   env?: NodeJS.ProcessEnv;
   headlessProfile?: boolean;
   appPath?: string;
@@ -469,9 +410,9 @@ export interface OpenMacosPermissionOnboardingForConsoleUserDeps {
   chownHandle?: (path: string, handle: FileHandle, uid: number, gid: number) => Promise<void>;
   writePendingMarker?: (path: string) => Promise<void>;
   removePendingMarker?: (path: string) => Promise<void>;
+  acquireMarkerLock?: (markerPath: string) => Promise<MarkerLockHandle | null>;
   isPidAlive?: (pid: number) => boolean;
   now?: () => number;
-  onBeforeReclaim?: () => void | Promise<void>;
   launchUserApp?: (user: MacosUserSession, appPath: string) => void | Promise<void>;
 }
 
@@ -486,6 +427,7 @@ export async function openOrQueueMacosPermissionOnboardingForConsoleUser(
   deps: OpenMacosPermissionOnboardingForConsoleUserDeps = {},
 ): Promise<'launched' | 'queued' | 'skipped'> {
   const platform = deps.platform ?? process.platform;
+  const hostPlatform = deps.hostPlatform ?? process.platform;
   const env = deps.env ?? process.env;
   if (platform !== 'darwin' || deps.headlessProfile || env.IMCODES_HOME?.trim()) return 'skipped';
   let user: MacosUserSession;
@@ -531,11 +473,9 @@ export async function openOrQueueMacosPermissionOnboardingForConsoleUser(
       }
 
       try {
-        const handle = await open(
-          p,
-          fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | NOFOLLOW_FLAG,
-          0o600,
-        );
+        const createFlags = fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | NOFOLLOW_FLAG
+          | (hostPlatform === 'darwin' ? (DARWIN_O_EXLOCK | DARWIN_O_NONBLOCK) : 0);
+        const handle = await open(p, createFlags, 0o600);
         try {
           await handle.writeFile(`${Date.now()}\n`);
           if (runningAsRoot && user.uid !== 0) {
@@ -560,15 +500,16 @@ export async function openOrQueueMacosPermissionOnboardingForConsoleUser(
   if (!appPath) return 'queued';
   const launched = await consumeQueuedMacosPermissionOnboarding({
     platform,
+    hostPlatform,
     env,
     appPath,
     userStateDir,
     ...(deps.exists !== undefined ? { exists: deps.exists } : {}),
     resolveUser: async () => user,
     ...(deps.removePendingMarker !== undefined ? { removePendingMarker: deps.removePendingMarker } : {}),
+    ...(deps.acquireMarkerLock !== undefined ? { acquireMarkerLock: deps.acquireMarkerLock } : {}),
     ...(deps.isPidAlive !== undefined ? { isPidAlive: deps.isPidAlive } : {}),
     ...(deps.now !== undefined ? { now: deps.now } : {}),
-    ...(deps.onBeforeReclaim !== undefined ? { onBeforeReclaim: deps.onBeforeReclaim } : {}),
     ...(deps.launchUserApp !== undefined ? { launchUserApp: deps.launchUserApp } : {}),
   });
   if (launched) return 'launched';
