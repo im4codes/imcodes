@@ -3188,4 +3188,19 @@ describe('GlobalTaskModeView smart summaries', () => {
 
     view.unmount();
   });
+
+  it('does not single-line clamp global-task or session-tree smart summaries in styles.css', async () => {
+    const { readFileSync } = await import('node:fs');
+    const { resolve } = await import('node:path');
+    const css = readFileSync(resolve(process.cwd().endsWith('/web') ? process.cwd() : resolve(process.cwd(), 'web'), 'src/styles.css'), 'utf8');
+
+    expect(css).toMatch(/\.global-task-live-summary\s*\{[^}]*display:\s*block;[^}]*overflow:\s*visible;/s);
+    expect(css).not.toMatch(/\.global-task-live-summary\s*\{[^}]*-webkit-line-clamp:\s*1;/s);
+
+    expect(css).toMatch(/\.global-task-audit-strip-summary\s*\{[^}]*display:\s*block;[^}]*overflow:\s*visible;/s);
+    expect(css).not.toMatch(/\.global-task-audit-strip-summary\s*\{[^}]*-webkit-line-clamp:\s*1;/s);
+
+    expect(css).toMatch(/\.session-tree-summary-text\s*\{[^}]*-webkit-line-clamp:\s*2;[^}]*white-space:\s*normal;/s);
+    expect(css).not.toMatch(/\.session-tree-summary-text\s*\{[^}]*white-space:\s*nowrap;/s);
+  });
 });

@@ -613,7 +613,7 @@ export function TaskPairEventChip({
           {roleLabel(event.auditor, event.auditorLabel, event.auditorModel, event.auditorThinking, 'auditor', !expanded)}
         </div>}
         {!expanded && (proUnlocked && aiChipSummary ? (
-          <p class="task-pair-card-overview-note" title={overviewNoticeText || aiChipSummary} data-testid={`task-pair-chip-overview-ai-${taskId}`}>
+          <p class="task-pair-card-overview-note is-ai-summary" title={overviewNoticeText || aiChipSummary} data-testid={`task-pair-chip-overview-ai-${taskId}`}>
             <ProAiSummaryBadge size={10} testId={`task-pair-chip-ai-badge-${taskId}`} />
             {aiChipSummary}
           </p>
@@ -624,7 +624,7 @@ export function TaskPairEventChip({
       </div>}
       {isMobile && !expanded && proUnlocked && aiChipSummary && (
         <div class="task-pair-card-overview">
-          <p class="task-pair-card-overview-note" title={overviewNoticeText || aiChipSummary} data-testid={`task-pair-chip-overview-ai-${taskId}`}>
+          <p class="task-pair-card-overview-note is-ai-summary" title={overviewNoticeText || aiChipSummary} data-testid={`task-pair-chip-overview-ai-${taskId}`}>
             <ProAiSummaryBadge size={10} testId={`task-pair-chip-ai-badge-${taskId}`} />
             {aiChipSummary}
           </p>

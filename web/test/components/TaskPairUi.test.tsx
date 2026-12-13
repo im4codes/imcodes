@@ -4384,4 +4384,29 @@ describe('SupervisionTaskPairSnapshotBridge warm-cache recovery', () => {
     expect(briefContainer.querySelector('.task-pair-brief-content')).toBeNull();
     expect(briefToggle.getAttribute('aria-expanded')).toBe('false');
   });
+
+  it('keeps non-AI overview notes compact without is-ai-summary and unwraps .is-ai-summary in styles.css', () => {
+    const { container: plainDesktop, unmount: unmountPlainDesktop } = render(
+      <TaskPairEventChip
+        eventId="ev-plain-note"
+        payload={{
+          taskId: 'tsk_plain_note',
+          title: 'Plain note',
+          writer: 'daemon',
+          verb: 'WORKING',
+          toStatus: 'working',
+          noticeText: 'Compact single-line status notice',
+        }}
+      />,
+    );
+    const plainNote = plainDesktop.querySelector('.task-pair-card-overview-note');
+    expect(plainNote).not.toBeNull();
+    expect(plainNote?.classList.contains('is-ai-summary')).toBe(false);
+    unmountPlainDesktop();
+
+    const css = readFileSync(join(process.cwd().endsWith('/web') ? process.cwd() : join(process.cwd(), 'web'), 'src/styles.css'), 'utf8');
+    expect(css).toMatch(/\.task-pair-card-overview:has\(>\s*\.task-pair-card-overview-note\.is-ai-summary\)\s*\{[^}]*flex-wrap:\s*wrap;[^}]*overflow:\s*visible;/s);
+    expect(css).toMatch(/\.task-pair-card-overview-note\.is-ai-summary\s*\{[^}]*max-width:\s*100%;[^}]*white-space:\s*normal;[^}]*overflow:\s*visible;[^}]*text-overflow:\s*clip;/s);
+    expect(css).toMatch(/\.task-pair-card-overview-note\s*\{[^}]*max-width:\s*260px;[^}]*white-space:\s*nowrap;/s);
+  });
 });

@@ -2118,7 +2118,8 @@ describe('GlobalTaskModeView', () => {
     expect(css).toMatch(/\.global-task-card-meta\s*\{[^}]*flex-wrap:\s*nowrap;[^}]*overflow:\s*hidden;/s);
     expect(css).toMatch(/\.global-task-card-title\s*\{[^}]*-webkit-line-clamp:\s*1;[^}]*overflow:\s*hidden;/s);
     expect(css).toMatch(/\.global-task-card\.is-expanded\s+\.global-task-card-title\s*\{[^}]*-webkit-line-clamp:\s*unset;[^}]*display:\s*block;/s);
-    expect(css).toMatch(/\.global-task-live-summary\s*\{[^}]*-webkit-line-clamp:\s*1;[^}]*overflow:\s*hidden;/s);
+    expect(css).toMatch(/\.global-task-live-summary\s*\{[^}]*display:\s*block;[^}]*overflow:\s*visible;/s);
+    expect(css).not.toMatch(/\.global-task-live-summary\s*\{[^}]*-webkit-line-clamp:\s*1;/s);
     expect(css).toMatch(/\.global-task-card\.is-expanded\s+\.global-task-live-summary\s*\{[^}]*-webkit-line-clamp:\s*unset;[^}]*display:\s*block;/s);
     expect(css).toMatch(/\.global-task-brain-preview-text\s*\{[^}]*-webkit-line-clamp:\s*1;[^}]*overflow:\s*hidden;/s);
     expect(css).toMatch(/\.global-task-card\.is-expanded\s+\.global-task-brain-preview-text\s*\{[^}]*-webkit-line-clamp:\s*6;/s);

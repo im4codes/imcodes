@@ -388,6 +388,29 @@ describe('Task Pro summary prewarm & workspace/chat card rendering', () => {
     expect(calls.sort()).toEqual(['tsk_rw_chip_1', 'tsk_rw_chip_2']);
     expect(screen.getByTestId('task-pair-chip-ai-badge-tsk_rw_chip_1')).toBeTruthy();
     expect(screen.getByText('Core P0 (tsk_rw_chip_1): WS ticket bypasses parent verification')).toBeTruthy();
+    expect(screen.getByTestId('task-pair-chip-overview-ai-tsk_rw_chip_1').classList.contains('is-ai-summary')).toBe(true);
+    expect(screen.getByTestId('task-pair-chip-overview-ai-tsk_rw_chip_2').classList.contains('is-ai-summary')).toBe(true);
+
+    // Mobile overview branch also renders is-ai-summary on task-pair-chip-overview-ai-*
+    const origUa = Object.getOwnPropertyDescriptor(window.navigator, 'userAgent');
+    Object.defineProperty(window.navigator, 'userAgent', { configurable: true, value: 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X)' });
+    try {
+      const mobileChip = render(
+        <TaskPairEventChip
+          eventId={historyCards[0]!.eventId}
+          timestamp={historyCards[0]!.ts}
+          payload={{ ...historyCards[0]!.payload, taskId: 'tsk_rw_chip_1' }}
+        />,
+      );
+      await waitFor(() => {
+        const mobEl = mobileChip.container.querySelector('[data-testid="task-pair-chip-overview-ai-tsk_rw_chip_1"]');
+        expect(mobEl).not.toBeNull();
+        expect(mobEl?.classList.contains('is-ai-summary')).toBe(true);
+      });
+      mobileChip.unmount();
+    } finally {
+      if (origUa) Object.defineProperty(window.navigator, 'userAgent', origUa);
+    }
   });
 
   it('globalTaskModeStore prewarms on UPSERT transitions for Pro users and stays idle for non-Pro', async () => {

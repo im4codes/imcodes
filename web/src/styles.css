@@ -14537,11 +14537,11 @@ html.imcodes-window-dragging iframe { pointer-events: none !important; }
 /* Spacer between label and badges */
 .session-tree-spacer { flex: 1; min-width: 4px; }
 
-/* Compact 1-line live summary subtitle inside SessionNode */
+/* Compact 2-line live summary subtitle inside SessionNode */
 .session-tree-node--has-summary { flex-wrap: wrap; row-gap: 2px; padding-top: 5px; padding-bottom: 5px; }
-.session-tree-summary { flex: 0 0 100%; width: 100%; max-width: 100%; min-width: 0; display: flex; align-items: center; gap: 4px; pointer-events: none; }
-.session-tree-summary-ai-icon { flex: 0 0 auto; color: #f5c451; }
-.session-tree-summary-text { display: block; flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 10.5px; line-height: 1.3; color: #7e8fa6; }
+.session-tree-summary { flex: 0 0 100%; width: 100%; max-width: 100%; min-width: 0; display: flex; align-items: flex-start; gap: 4px; pointer-events: none; }
+.session-tree-summary-ai-icon { flex: 0 0 auto; color: #f5c451; margin-top: 1px; }
+.session-tree-summary-text { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: normal; overflow-wrap: anywhere; font-size: 10.5px; line-height: 1.3; color: #7e8fa6; }
 .session-tree-node--active .session-tree-summary-text { color: #cbd5e1; }
 
 /* State dot */
@@ -24093,6 +24093,21 @@ button.quick-agent-delegation-preset.active {
   overflow: hidden;
   text-overflow: ellipsis;
 }
+.task-pair-card-overview:has(> .task-pair-card-overview-note.is-ai-summary) {
+  flex-wrap: wrap;
+  align-items: flex-start;
+  overflow: visible;
+}
+.task-pair-card-overview-note.is-ai-summary {
+  flex: 1 1 100%;
+  width: 100%;
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  overflow: visible;
+  text-overflow: clip;
+  line-height: 1.4;
+}
 .task-pair-card-decision-loading { color: #94a3b8; }
 .task-pair-card-decision-error { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; font-size: 12px; }
 .task-pair-card-hover-preview .task-pair-chip-session { font-size: 11px; padding: 2px 7px; min-height: 21px; }
@@ -32430,11 +32445,9 @@ html.native-ios-mac .global-task-mode-entry-btn {
 .global-task-live-summary {
   font-size: 11px;
   color: #94a3b8;
-  line-height: 1.3;
-  display: -webkit-box;
-  -webkit-line-clamp: 1;
-  -webkit-box-orient: vertical;
-  overflow: hidden;
+  line-height: 1.35;
+  display: block;
+  overflow: visible;
   overflow-wrap: anywhere;
 }
 
@@ -32554,12 +32567,10 @@ html.native-ios-mac .global-task-mode-entry-btn {
 
 .global-task-audit-strip-summary {
   font-size: 11px;
-  line-height: 1.3;
+  line-height: 1.35;
   color: #cbd5e1;
-  display: -webkit-box;
-  -webkit-line-clamp: 1;
-  -webkit-box-orient: vertical;
-  overflow: hidden;
+  display: block;
+  overflow: visible;
   overflow-wrap: anywhere;
 }
 
@@ -33539,7 +33550,7 @@ html.native-ios-mac .global-task-mode-entry-btn {
   }
   .global-task-live-summary {
     font-size: 10.5px;
-    line-height: 1.2;
+    line-height: 1.35;
   }
   .global-task-audit-strip {
     padding: 4px 7px;
@@ -33554,7 +33565,7 @@ html.native-ios-mac .global-task-mode-entry-btn {
   }
   .global-task-audit-strip-summary {
     font-size: 10.5px;
-    line-height: 1.2;
+    line-height: 1.35;
   }
   .global-task-brain-preview {
     padding: 2px 5px;
