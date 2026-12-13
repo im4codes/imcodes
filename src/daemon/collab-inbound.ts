@@ -183,7 +183,21 @@ export function isValidCollabDeliverPayload(raw: unknown): raw is CollabDeliverP
   );
 }
 
-async function emitAck(messageId: string, deps: CollabInboundDeps): Promise<void> {
+export type CollabDeliveryOutcome =
+  | 'delivered'
+  | 'deduplicated'
+  | 'expired'
+  | 'target_not_found'
+  | 'capacity_exhausted'
+  | 'in_flight';
+
+interface DetailedDeliveryResult {
+  outcome: CollabDeliveryOutcome;
+  ackSucceeded: boolean;
+  needsRetry: boolean;
+}
+
+async function emitAck(messageId: string, deps: CollabInboundDeps): Promise<boolean> {
   let wsAcked = false;
   if (deps.sendWsAck) {
     try {
@@ -192,29 +206,36 @@ async function emitAck(messageId: string, deps: CollabInboundDeps): Promise<void
       wsAcked = false;
     }
   }
-  if (!wsAcked && deps.sendHttpAck) {
-    await deps.sendHttpAck(messageId).catch((err) => {
+  if (wsAcked) return true;
+  if (deps.sendHttpAck) {
+    try {
+      await deps.sendHttpAck(messageId);
+      return true;
+    } catch (err) {
       logger.warn({ err, messageId }, 'Cross-server collab HTTP ACK failed');
-    });
+      return false;
+    }
   }
+  // No HTTP fallback provided and WS ACK either failed or wasn't configured:
+  return deps.sendWsAck === undefined;
 }
 
-export async function deliverInboundCollabPayload(
+async function deliverInboundCollabPayloadDetailed(
   payload: CollabDeliverPayload,
   deps: CollabInboundDeps = {},
-): Promise<'delivered' | 'deduplicated' | 'expired' | 'target_not_found' | 'capacity_exhausted' | 'in_flight'> {
+): Promise<DetailedDeliveryResult> {
   const now = (deps.now ?? Date.now)();
   if (payload.expiresAt <= now) {
-    await emitAck(payload.messageId, deps);
-    return 'expired';
+    const ackSucceeded = await emitAck(payload.messageId, deps);
+    return { outcome: 'expired', ackSucceeded, needsRetry: !ackSucceeded };
   }
   if (inFlightMessageIds.has(payload.messageId)) {
-    return 'in_flight';
+    return { outcome: 'in_flight', ackSucceeded: true, needsRetry: false };
   }
   const seenStore = deps.seenStore ?? getDefaultSeenStore();
   if (seenStore.has(payload.messageId, now)) {
-    await emitAck(payload.messageId, deps);
-    return 'deduplicated';
+    const ackSucceeded = await emitAck(payload.messageId, deps);
+    return { outcome: 'deduplicated', ackSucceeded, needsRetry: !ackSucceeded };
   }
 
   const getSessionFn = deps.getSession ?? defaultGetSession;
@@ -225,7 +246,7 @@ export async function deliverInboundCollabPayload(
     label: target.label,
   })) {
     logger.warn({ messageId: payload.messageId, toSession: payload.toSession }, 'Cross-server collab target session missing or ineligible');
-    return 'target_not_found';
+    return { outcome: 'target_not_found', ackSucceeded: false, needsRetry: true };
   }
 
   inFlightMessageIds.add(payload.messageId);
@@ -245,40 +266,60 @@ export async function deliverInboundCollabPayload(
         seenStore.markSeen(payload.messageId, payload.expiresAt, now);
         durableReceiptRecorded = true;
       },
+      onBeforeProcessWrite: () => {
+        seenStore.markSeen(payload.messageId, payload.expiresAt, now);
+        durableReceiptRecorded = true;
+      },
+      onProcessPreWriteRollback: () => {
+        try {
+          seenStore.unmarkSeen(payload.messageId);
+        } catch {
+          // Best-effort rollback on pre-write failure.
+        }
+        durableReceiptRecorded = false;
+      },
     });
     if (dispatchOutcome === 'capacity_exhausted') {
       logger.warn(
         { messageId: payload.messageId, toSession: payload.toSession },
         'Cross-server collab transport queue full; preserving existing queued entries and leaving server row pending',
       );
-      return 'capacity_exhausted';
+      return { outcome: 'capacity_exhausted', ackSucceeded: false, needsRetry: true };
     }
     if (
       (dispatchOutcome === 'aborted' || dispatchOutcome === 'rejected' || dispatchOutcome === false)
       && !durableReceiptRecorded
     ) {
       logger.warn({ messageId: payload.messageId, toSession: payload.toSession, dispatchOutcome }, 'Cross-server collab local dispatch did not commit; keeping pending for retry');
-      return 'target_not_found';
+      return { outcome: 'target_not_found', ackSucceeded: false, needsRetry: true };
     }
     if (!durableReceiptRecorded) {
       seenStore.markSeen(payload.messageId, payload.expiresAt, now);
     }
-    await emitAck(payload.messageId, deps);
-    return 'delivered';
+    const ackSucceeded = await emitAck(payload.messageId, deps);
+    return { outcome: 'delivered', ackSucceeded, needsRetry: !ackSucceeded };
   } catch (err) {
     if (durableReceiptRecorded) {
       logger.warn(
         { err, messageId: payload.messageId, toSession: payload.toSession },
         'Cross-server collab dispatch threw after durable local receipt; ACKing without replay',
       );
-      await emitAck(payload.messageId, deps);
-      return 'delivered';
+      const ackSucceeded = await emitAck(payload.messageId, deps);
+      return { outcome: 'delivered', ackSucceeded, needsRetry: !ackSucceeded };
     }
     logger.warn({ err, messageId: payload.messageId, toSession: payload.toSession }, 'Cross-server collab local dispatch failed');
     throw err;
   } finally {
     inFlightMessageIds.delete(payload.messageId);
   }
+}
+
+export async function deliverInboundCollabPayload(
+  payload: CollabDeliverPayload,
+  deps: CollabInboundDeps = {},
+): Promise<CollabDeliveryOutcome> {
+  const result = await deliverInboundCollabPayloadDetailed(payload, deps);
+  return result.outcome;
 }
 
 function defaultDepsForLink(serverLink: ServerLink | null, clientDeps?: CollabClientDeps): CollabInboundDeps {
@@ -303,20 +344,22 @@ export async function handleCollabDeliverFrame(
     ...defaultDepsForLink(serverLink),
     ...deps,
   };
-  await deliverInboundCollabPayload(frame.message, mergedDeps)
-    .then((outcome) => {
-      if (outcome === 'capacity_exhausted') {
-        const retryDelays = mergedDeps.retryDelaysMs ?? DEFAULT_PENDING_DRAIN_RETRY_DELAYS_MS;
-        schedulePendingCollabResume(
-          serverLink,
-          deps,
-          undefined,
-          retryDelays[0] ?? 1_000,
-          null,
-        );
-      }
-    })
-    .catch(() => {});
+  let needsRetry = false;
+  try {
+    const detailed = await deliverInboundCollabPayloadDetailed(frame.message, mergedDeps);
+    needsRetry = detailed.needsRetry;
+  } catch (err) {
+    logger.warn({ err, messageId: frame.message.messageId }, 'Live WS collab frame delivery failed; scheduling bounded pending retry');
+    needsRetry = true;
+  }
+  if (needsRetry) {
+    const retryDelays = mergedDeps.retryDelaysMs ?? DEFAULT_PENDING_DRAIN_RETRY_DELAYS_MS;
+    if (pendingRetryAttempt < retryDelays.length) {
+      const delayMs = retryDelays[pendingRetryAttempt]!;
+      pendingRetryAttempt += 1;
+      schedulePendingCollabResume(serverLink, deps, undefined, delayMs, null);
+    }
+  }
   return true;
 }
 
@@ -375,6 +418,7 @@ interface PaginatedDrainResult {
   sawMoreBeyondBudget: boolean;
   sawFetchError: boolean;
   sawCapacityExhausted: boolean;
+  sawRecoverableFailure: boolean;
 }
 
 async function runPaginatedReconnectDrain(
@@ -387,6 +431,7 @@ async function runPaginatedReconnectDrain(
   let sawMoreBeyondBudget = false;
   let sawFetchError = false;
   let sawCapacityExhausted = false;
+  let sawRecoverableFailure = false;
   const maxPages = Math.max(1, effectiveDeps.maxPagesPerDrain ?? DEFAULT_MAX_PAGES_PER_DRAIN);
   for (let pageIndex = 0; pageIndex < maxPages; pageIndex += 1) {
     let page: CollabPendingPage;
@@ -410,10 +455,14 @@ async function runPaginatedReconnectDrain(
     for (const item of page.messages) {
       if (!isValidCollabDeliverPayload(item)) continue;
       try {
-        const outcome = await deliverInboundCollabPayload(item, effectiveDeps);
-        if (outcome === 'delivered') count += 1;
-        else if (outcome === 'capacity_exhausted') sawCapacityExhausted = true;
+        const detailed = await deliverInboundCollabPayloadDetailed(item, effectiveDeps);
+        if (detailed.outcome === 'delivered') count += 1;
+        else if (detailed.outcome === 'capacity_exhausted') sawCapacityExhausted = true;
+        if (detailed.needsRetry && detailed.outcome !== 'capacity_exhausted') {
+          sawRecoverableFailure = true;
+        }
       } catch {
+        sawRecoverableFailure = true;
         // Keep processing remaining pending messages independently.
       }
     }
@@ -432,6 +481,7 @@ async function runPaginatedReconnectDrain(
     sawMoreBeyondBudget,
     sawFetchError,
     sawCapacityExhausted,
+    sawRecoverableFailure,
   };
 }
 
@@ -463,6 +513,7 @@ async function runCollabDrainInternal(
       sawMoreBeyondBudget: false,
       sawFetchError: false,
       sawCapacityExhausted: false,
+      sawRecoverableFailure: false,
     };
     do {
       rerunReconnectDrainRequested = false;
@@ -486,6 +537,15 @@ async function runCollabDrainInternal(
         pendingRetryAttempt = 0;
         const continuationDelayMs = effectiveDeps.continuationDelayMs ?? DEFAULT_PENDING_DRAIN_CONTINUATION_DELAY_MS;
         schedulePendingCollabResume(serverLink, deps, clientDeps, continuationDelayMs, latestResult.nextCursor);
+      } else if (latestResult.sawRecoverableFailure) {
+        const retryDelays = effectiveDeps.retryDelaysMs ?? DEFAULT_PENDING_DRAIN_RETRY_DELAYS_MS;
+        if (pendingRetryAttempt < retryDelays.length) {
+          const delayMs = retryDelays[pendingRetryAttempt]!;
+          pendingRetryAttempt += 1;
+          schedulePendingCollabResume(serverLink, deps, clientDeps, delayMs, null);
+        } else {
+          pendingResumeCursor = null;
+        }
       } else if (latestResult.sawCapacityExhausted) {
         const retryDelays = effectiveDeps.retryDelaysMs ?? DEFAULT_PENDING_DRAIN_RETRY_DELAYS_MS;
         pendingRetryAttempt = 0;

@@ -121,6 +121,10 @@ export interface SessionDispatchMessageOptions {
   preserveExistingOnFull?: boolean;
   /** Synchronous callback fired only after local durable receipt (SQLite queue or PTY commit). */
   onDurableReceipt?: () => void;
+  /** Invoked inside process mutex right before PTY write commits (at-most-once claim). */
+  onBeforeProcessWrite?: () => void;
+  /** Rollback invoked only on proven pre-write failure before any PTY bytes are written. */
+  onProcessPreWriteRollback?: () => void;
   /** Process-session pre-typing dedup guard rechecked under the delivery lock. */
   isAlreadyCommitted?: () => boolean;
 }
@@ -449,7 +453,7 @@ export async function dispatchSessionMessage(
         ...(deliveryMode === MEMORY_MCP_SEND_DELIVERY_MODES.APPEND
           ? { deliveryMode: MEMORY_MCP_SEND_DELIVERY_MODES.APPEND }
           : {}),
-        ...(options.preserveExistingOnFull ? { preserveExistingOnFull: true } : {}),
+        ...(options.preserveExistingOnFull ? { preserveExistingOnFull: true, nonEvictable: true } : {}),
         queuedAt: Date.now(),
       });
       if (!queued.accepted) {
@@ -489,7 +493,7 @@ export async function dispatchSessionMessage(
         ...(deliveryMode === MEMORY_MCP_SEND_DELIVERY_MODES.APPEND
           ? { deliveryMode: MEMORY_MCP_SEND_DELIVERY_MODES.APPEND }
           : {}),
-        ...(options.preserveExistingOnFull ? { preserveExistingOnFull: true } : {}),
+        ...(options.preserveExistingOnFull ? { preserveExistingOnFull: true, nonEvictable: true } : {}),
         queuedAt: Date.now(),
       });
       if (!queued.accepted) {
@@ -670,8 +674,11 @@ export async function dispatchSessionMessage(
   // Command mode: the process sender delivers the text with no memory recall,
   // sandbox path rewriting or preamble.
   const processCommandMode = options.command ? { verbatim: true as const } : {};
+  const hasDurableReceiptBoundary = Boolean(
+    options.onDurableReceipt || options.onBeforeProcessWrite || options.isAlreadyCommitted,
+  );
   const processOptions = {
-    ...(options.messageId && (options.onDurableReceipt || options.isAlreadyCommitted)
+    ...(options.messageId && hasDurableReceiptBoundary
       ? { commandId: options.messageId, ackAlreadySent: true }
       : {}),
     ...((options.messageId.startsWith(TASK_PAIR_NUDGE_ID_PREFIX) || options.isAlreadyCommitted)
@@ -685,15 +692,17 @@ export async function dispatchSessionMessage(
           },
         }
       : {}),
+    ...(options.onBeforeProcessWrite ? { onBeforePtyWrite: options.onBeforeProcessWrite } : {}),
+    ...(options.onProcessPreWriteRollback ? { onPreWriteError: options.onProcessPreWriteRollback } : {}),
     ...(options.suppressTimeline ? { suppressTimeline: true as const } : {}),
     ...processDeliveryMode,
     ...userMessageMetadata,
     ...processCommandMode,
-    ...((processAuthorityBinding || options.onDurableReceipt)
+    ...((processAuthorityBinding || (options.onDurableReceipt && !options.onBeforeProcessWrite))
       ? {
           onTyped: () => {
             processAuthorityBinding?.typed();
-            options.onDurableReceipt?.();
+            if (!options.onBeforeProcessWrite) options.onDurableReceipt?.();
           },
         }
       : {}),

@@ -126,6 +126,12 @@ export interface EnqueueTransportQueueEntryInput {
   privateMaterialJson?: string;
   authorityIssueSeq?: number;
   supervisionReference?: QueueSupervisionReference;
+  /** Keep this entry exempt from FIFO capacity eviction across all queue producers. */
+  nonEvictable?: boolean;
+  /** Maximum live pending rows allowed when enforcing capacity eviction or rejection inside SQLite. */
+  maxPendingEntries?: number;
+  /** When true and capacity is full, refuse instead of evicting any existing row. */
+  preserveExistingOnFull?: boolean;
 }
 
 export interface EnqueueTransportQueueEntryResult {
@@ -133,6 +139,10 @@ export interface EnqueueTransportQueueEntryResult {
   dropSnapshot?: QueueSnapshot;
   /** A prior durable user cancellation won the enqueue race. */
   cancelled?: boolean;
+  /** Queue is full and no evictable entry may be removed cleanly. */
+  capacityExhausted?: boolean;
+  /** Exact clientMessageId evicted by this enqueue, if any. */
+  evictedClientMessageId?: string;
 }
 
 export interface CancelQueuedMessageResult {
@@ -385,6 +395,7 @@ export class TransportQueueStore {
         handoff_attempt INTEGER,
         private_material_ref TEXT,
         supervision_reference_json TEXT,
+        non_evictable INTEGER NOT NULL DEFAULT 0,
         recipient_session_instance_id TEXT,
         recipient_runtime_epoch TEXT,
         PRIMARY KEY (session_name, client_message_id)
@@ -475,6 +486,7 @@ export class TransportQueueStore {
     `);
     this.migrateRecipientIdentityColumns();
     this.migrateSupervisionReferenceColumn();
+    this.migrateNonEvictableColumn();
     this.migrateDeliveryConversationColumn();
     this.migrateCronDispatchLedgerColumns();
     this.scrubPersistedAuthorities();
@@ -804,6 +816,13 @@ export class TransportQueueStore {
    * Tombstones written before conversation stamping carry NULL: proof that a
    * message was delivered, never proof of WHICH provider conversation holds it.
    */
+  private migrateNonEvictableColumn(): void {
+    const columns = this.db.prepare('PRAGMA table_info(queue_entries)').all() as { name?: unknown }[];
+    if (!columns.some((column) => String(column.name ?? '') === 'non_evictable')) {
+      this.db.exec('ALTER TABLE queue_entries ADD COLUMN non_evictable INTEGER NOT NULL DEFAULT 0');
+    }
+  }
+
   private migrateDeliveryConversationColumn(): void {
     const columns = this.db.prepare('PRAGMA table_info(queue_delivery_tombstones)').all() as { name?: unknown }[];
     if (!columns.some((column) => String(column.name ?? '') === 'provider_conversation_key')) {
@@ -1094,9 +1113,56 @@ export class TransportQueueStore {
             AND command_id LIKE ?
         `).run(now, sessionName, `cron:${cronSchedule}:%`);
       }
-      if (evictClientMessageId) {
-        this.db.prepare('DELETE FROM queue_entries WHERE session_name = ? AND client_message_id = ?').run(sessionName, evictClientMessageId);
-        this.db.prepare('DELETE FROM queue_private_material WHERE session_name = ? AND client_message_id = ?').run(sessionName, evictClientMessageId);
+      let effectiveEvictClientMessageId: string | undefined;
+      if (evictClientMessageId && evictClientMessageId === clientMessageId) {
+        effectiveEvictClientMessageId = evictClientMessageId;
+        this.db.prepare('DELETE FROM queue_entries WHERE session_name = ? AND client_message_id = ?').run(sessionName, effectiveEvictClientMessageId);
+        this.db.prepare('DELETE FROM queue_private_material WHERE session_name = ? AND client_message_id = ?').run(sessionName, effectiveEvictClientMessageId);
+      } else {
+        const liveCountRow = this.db.prepare(`
+          SELECT COUNT(*) AS cnt
+          FROM queue_entries
+          WHERE session_name = ? AND status IN ('queued', 'handoff_inflight', 'dispatching')
+        `).get(sessionName) as { cnt?: number } | undefined;
+        const liveCount = Number(liveCountRow?.cnt ?? 0);
+        const capReached = Boolean(
+          evictClientMessageId
+          || (input.maxPendingEntries !== undefined && liveCount >= input.maxPendingEntries),
+        );
+        if (capReached) {
+          if (input.preserveExistingOnFull) {
+            this.db.exec('COMMIT');
+            return { queueSnapshot: this.readSnapshot(sessionName, 'enqueue'), capacityExhausted: true };
+          }
+          if (evictClientMessageId) {
+            const candidate = this.db.prepare(`
+              SELECT non_evictable AS nonEvictable
+              FROM queue_entries
+              WHERE session_name = ? AND client_message_id = ? AND status = 'queued'
+              LIMIT 1
+            `).get(sessionName, evictClientMessageId) as { nonEvictable?: number } | undefined;
+            if (candidate && Number(candidate.nonEvictable ?? 0) === 0) {
+              effectiveEvictClientMessageId = evictClientMessageId;
+            }
+          }
+          if (!effectiveEvictClientMessageId) {
+            const oldestEvictable = this.db.prepare(`
+              SELECT client_message_id AS clientMessageId
+              FROM queue_entries
+              WHERE session_name = ? AND status = 'queued' AND non_evictable = 0
+              ORDER BY ordinal ASC, created_at ASC, client_message_id ASC
+              LIMIT 1
+            `).get(sessionName) as { clientMessageId?: string } | undefined;
+            if (oldestEvictable?.clientMessageId) {
+              effectiveEvictClientMessageId = oldestEvictable.clientMessageId;
+            } else {
+              this.db.exec('COMMIT');
+              return { queueSnapshot: this.readSnapshot(sessionName, 'enqueue'), capacityExhausted: true };
+            }
+          }
+          this.db.prepare('DELETE FROM queue_entries WHERE session_name = ? AND client_message_id = ? AND non_evictable = 0').run(sessionName, effectiveEvictClientMessageId);
+          this.db.prepare('DELETE FROM queue_private_material WHERE session_name = ? AND client_message_id = ?').run(sessionName, effectiveEvictClientMessageId);
+        }
       }
       const ordinal = meta.nextOrdinal;
       this.db.prepare('UPDATE queue_meta SET next_ordinal = next_ordinal + 1, updated_at = ? WHERE session_name = ?').run(now, sessionName);
@@ -1104,8 +1170,8 @@ export class TransportQueueStore {
         INSERT INTO queue_entries (
           session_name, client_message_id, command_id, text, status, placement, ordinal,
           created_at, updated_at, activity_generation, replaces_client_message_id, private_material_ref,
-          supervision_reference_json, recipient_session_instance_id, recipient_runtime_epoch
-        ) VALUES (?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          supervision_reference_json, non_evictable, recipient_session_instance_id, recipient_runtime_epoch
+        ) VALUES (?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `).run(
         sessionName,
         clientMessageId,
@@ -1119,6 +1185,7 @@ export class TransportQueueStore {
         input.replacesClientMessageId?.trim() || null,
         input.privateMaterialJson === undefined ? null : clientMessageId,
         input.supervisionReference ? JSON.stringify(input.supervisionReference) : null,
+        input.nonEvictable ? 1 : 0,
         recipient?.sessionInstanceId ?? null,
         recipient?.runtimeEpoch ?? null,
       );
@@ -1138,7 +1205,7 @@ export class TransportQueueStore {
       }
       const version = this.bumpVersion(sessionName, now);
       this.db.exec('COMMIT');
-      if (evictClientMessageId) this.clearMemoryAuthorities(sessionName, evictClientMessageId);
+      if (effectiveEvictClientMessageId) this.clearMemoryAuthorities(sessionName, effectiveEvictClientMessageId);
       if (input.privateMaterialJson !== undefined) {
         const ramKey = this.authorityKey(sessionName, clientMessageId, recipient);
         if (extractedAuthorities) this.memoryAuthorities.set(ramKey, extractedAuthorities);
@@ -1146,7 +1213,12 @@ export class TransportQueueStore {
       }
       return {
         queueSnapshot: this.readSnapshot(sessionName, 'enqueue', version),
-        ...(evictClientMessageId ? { dropSnapshot: this.readSnapshot(sessionName, 'drop', { ...version, dropReason: 'capacity_evicted' }) } : {}),
+        ...(effectiveEvictClientMessageId && effectiveEvictClientMessageId !== clientMessageId
+          ? {
+              dropSnapshot: this.readSnapshot(sessionName, 'drop', { ...version, dropReason: 'capacity_evicted' }),
+              evictedClientMessageId: effectiveEvictClientMessageId,
+            }
+          : {}),
       };
     } catch (err) {
       this.db.exec('ROLLBACK');

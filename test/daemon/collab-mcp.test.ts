@@ -20,10 +20,13 @@ import {
 import {
   clearAllResend,
   drainResend,
+  enqueueDurableResend,
+  enqueueResend,
   getResendEntries,
   onTransportQueueSpaceAvailable,
   recipientFromSessionRecord,
 } from '../../src/daemon/transport-resend-queue.js';
+import { getTransportQueueStore } from '../../src/daemon/transport-queue-store.js';
 import { flushStore, getSession, removeSession, upsertSession } from '../../src/store/session-store.js';
 import { collabSendMessage } from '../../src/daemon/collab-client.js';
 import {
@@ -915,5 +918,235 @@ describe('cross-server collaboration MCP tools and inbound delivery', () => {
     const corrMatch = /correlationId=("(?:\\.|[^"\\])*")/u.exec(rendered);
     expect(corrMatch).not.toBeNull();
     expect(JSON.parse(corrMatch![1]!)).toBe('corr\t123\tid');
+  });
+
+  it('never evicts ACKed collab messages from SQLite or memory when ordinary local messages fill the queue (mixed queue & enqueueDurableResend)', async () => {
+    const tempHome = mkdtempSync(join(tmpdir(), 'imcodes-collab-mixed-'));
+    tempDirs.push(tempHome);
+    process.env.IMCODES_HOME = tempHome;
+    clearAllResend();
+
+    const sessionName = `deck_mixed_test_${Date.now()}`;
+    createdSessions.push(sessionName);
+    const session = upsertSession({
+      name: sessionName,
+      projectName: 'codedeck',
+      role: 'brain',
+      agentType: 'qwen',
+      runtimeType: 'transport',
+      state: 'running',
+      projectDir: tempHome,
+      restarts: 0,
+      restartTimestamps: [],
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+    });
+    await flushStore();
+    const recipient = recipientFromSessionRecord(session);
+    const seenStore = new SqliteCollabSeenStore(join(tempHome, 'collab-mixed.sqlite'));
+    const acked: string[] = [];
+
+    // 1. Deliver & ACK a protected collab message as the oldest queued row:
+    const collabOutcome = await deliverInboundCollabPayload({
+      messageId: 'msg-mixed-protected',
+      correlationId: 'corr-mixed',
+      replyToMessageId: null,
+      fromServerId: 'srv-src',
+      fromServerName: 'src',
+      fromSession: 'deck_src_brain',
+      fromProject: 'codedeck',
+      toServerId: 'srv-tgt',
+      toSession: sessionName,
+      toProject: 'codedeck',
+      body: 'Protected collab item #1',
+      createdAt: 100,
+      expiresAt: Date.now() + 60_000,
+    }, {
+      seenStore,
+      sendWsAck: (id) => { acked.push(id); return true; },
+    });
+    expect(collabOutcome).toBe('delivered');
+    expect(seenStore.has('msg-mixed-protected')).toBe(true);
+    expect(acked).toEqual(['msg-mixed-protected']);
+
+    // 2. Overflow the queue with 12 ordinary local messages (`preserveExistingOnFull` unset):
+    for (let i = 1; i <= 12; i += 1) {
+      const res = enqueueResend(sessionName, {
+        ...(recipient ? { recipient } : {}),
+        text: `ordinary local message #${i}`,
+        commandId: `local-cmd-${i}`,
+        clientMessageId: `local-client-${i}`,
+        queuedAt: Date.now() + i,
+      });
+      expect(res.accepted).toBe(true);
+    }
+
+    // Collab item #1 MUST STILL BE INTACT in BOTH RAM resend queue AND SQLite!
+    const ramTexts = getResendEntries(sessionName).map((e) => e.text);
+    expect(ramTexts).toHaveLength(10);
+    expect(ramTexts[0]).toContain('Protected collab item #1');
+    expect(ramTexts).not.toContain('ordinary local message #1');
+    expect(ramTexts).not.toContain('ordinary local message #2');
+    expect(ramTexts).not.toContain('ordinary local message #3');
+    expect(ramTexts).toContain('ordinary local message #12');
+
+    const sqlTexts = getTransportQueueStore().readSnapshot(sessionName).pendingMessageEntries.map((e) => e.text);
+    expect(sqlTexts).toHaveLength(10);
+    expect(sqlTexts[0]).toContain('Protected collab item #1');
+    expect(sqlTexts).toContain('ordinary local message #12');
+
+    // Non-daemon durable writer (`enqueueDurableResend`) also respects capacity cleanly:
+    const durableRes = enqueueDurableResend(sessionName, {
+      ...(recipient ? { recipient } : {}),
+      text: 'ordinary durable writer overflow',
+      commandId: 'local-durable-overflow',
+      clientMessageId: 'local-durable-overflow',
+      queuedAt: Date.now() + 99,
+    });
+    expect(durableRes.accepted).toBe(false);
+    if (!durableRes.accepted) expect(durableRes.reason).toBe('capacity_exhausted');
+
+    // 3. Even if all 10 slots are filled with non-evictable collab items, an ordinary enqueue fails closed without evicting #1:
+    const sessionAllCollab = `deck_mixed_full_${Date.now()}`;
+    createdSessions.push(sessionAllCollab);
+    const fullSession = upsertSession({
+      name: sessionAllCollab,
+      projectName: 'codedeck',
+      role: 'brain',
+      agentType: 'qwen',
+      runtimeType: 'transport',
+      state: 'running',
+      projectDir: tempHome,
+      restarts: 0,
+      restartTimestamps: [],
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+    });
+    await flushStore();
+    const fullRecipient = recipientFromSessionRecord(fullSession);
+    for (let i = 1; i <= 10; i += 1) {
+      const out = await deliverInboundCollabPayload({
+        messageId: `msg-all-collab-${i}`,
+        correlationId: `corr-all-${i}`,
+        replyToMessageId: null,
+        fromServerId: 'srv-src',
+        fromServerName: 'src',
+        fromSession: 'deck_src_brain',
+        fromProject: 'codedeck',
+        toServerId: 'srv-tgt',
+        toSession: sessionAllCollab,
+        toProject: 'codedeck',
+        body: `All collab #${i}`,
+        createdAt: 200 + i,
+        expiresAt: Date.now() + 60_000,
+      }, {
+        seenStore,
+        sendWsAck: () => true,
+      });
+      expect(out).toBe('delivered');
+    }
+    const blockedOrdinary = enqueueResend(sessionAllCollab, {
+      ...(fullRecipient ? { recipient: fullRecipient } : {}),
+      text: 'should not evict collab #1',
+      commandId: 'ordinary-blocked',
+      clientMessageId: 'ordinary-blocked',
+      queuedAt: Date.now() + 200,
+    });
+    expect(blockedOrdinary.accepted).toBe(false);
+    if (!blockedOrdinary.accepted) expect(blockedOrdinary.reason).toBe('capacity_exhausted');
+    expect(getResendEntries(sessionAllCollab)[0]!.text).toContain('All collab #1');
+    seenStore.close();
+  });
+
+  it('recovers while staying connected when live WS dispatch or HTTP ACK transiently fails once', async () => {
+    const memStore = new MemoryCollabSeenStore();
+    const targetSession = {
+      name: 'deck_codedeck_brain',
+      projectName: 'codedeck',
+      role: 'brain' as const,
+      agentType: 'claude-code' as const,
+      state: 'idle' as const,
+      projectDir: '/tmp/codedeck',
+      restarts: 0,
+      restartTimestamps: [],
+      createdAt: 1,
+      updatedAt: 1,
+    };
+
+    // Counterexample A: live WS frame dispatch throws transiently once while connected -> retry drains pending once & ACKs:
+    const payloadA: CollabDeliverPayload = {
+      messageId: 'msg-online-err-1',
+      correlationId: 'corr-online-err-1',
+      replyToMessageId: null,
+      fromServerId: 'srv-src',
+      fromServerName: 'src',
+      fromSession: 'deck_src_brain',
+      fromProject: 'codedeck',
+      toServerId: 'srv-tgt',
+      toSession: 'deck_codedeck_brain',
+      toProject: 'codedeck',
+      body: 'Transient live dispatch failure',
+      createdAt: 100,
+      expiresAt: Date.now() + 60_000,
+    };
+    let dispatchCountA = 0;
+    const ackedA: string[] = [];
+    const fakeLiveLink = { trySend: () => false } as never;
+    await handleCollabDeliverFrame({ type: COLLAB_WS_MSG.DELIVER, message: payloadA }, fakeLiveLink, {
+      seenStore: memStore,
+      getSession: () => targetSession,
+      retryDelaysMs: [15, 30],
+      dispatchMessage: async () => {
+        dispatchCountA += 1;
+        if (dispatchCountA === 1) throw new Error('transient dispatch lock error');
+        return 'sent';
+      },
+      fetchPendingPage: async () => {
+        if (ackedA.includes(payloadA.messageId)) return { messages: [], hasMore: false, nextCursor: null };
+        return { messages: [payloadA], hasMore: false, nextCursor: null };
+      },
+      sendHttpAck: async (id) => {
+        ackedA.push(id);
+      },
+    });
+    await vi.waitFor(() => {
+      expect(ackedA).toEqual(['msg-online-err-1']);
+    }, { timeout: 2_000 });
+    expect(dispatchCountA).toBe(2); // 1 failed + 1 succeeded
+
+    // Counterexample B: live WS dispatch succeeds & seen commits, while HTTP ACK throws once -> retry ACKs without double-dispatch:
+    resetCollabInboundStateForTests();
+    const payloadB: CollabDeliverPayload = {
+      ...payloadA,
+      messageId: 'msg-online-ack-fail-1',
+      correlationId: 'corr-online-ack-fail-1',
+      body: 'Transient ACK failure after local commit',
+    };
+    let dispatchCountB = 0;
+    let ackAttemptsB = 0;
+    const ackedB: string[] = [];
+    await handleCollabDeliverFrame({ type: COLLAB_WS_MSG.DELIVER, message: payloadB }, fakeLiveLink, {
+      seenStore: memStore,
+      getSession: () => targetSession,
+      retryDelaysMs: [15, 30],
+      dispatchMessage: async () => {
+        dispatchCountB += 1;
+        return 'sent';
+      },
+      fetchPendingPage: async () => {
+        if (ackedB.includes(payloadB.messageId)) return { messages: [], hasMore: false, nextCursor: null };
+        return { messages: [payloadB], hasMore: false, nextCursor: null };
+      },
+      sendHttpAck: async (id) => {
+        ackAttemptsB += 1;
+        if (ackAttemptsB === 1) throw new Error('transient 502 on ACK');
+        ackedB.push(id);
+      },
+    });
+    await vi.waitFor(() => {
+      expect(ackedB).toEqual(['msg-online-ack-fail-1']);
+    }, { timeout: 2_000 });
+    expect(dispatchCountB).toBe(1); // NEVER dispatched twice!
+    expect(ackAttemptsB).toBe(2);
   });
 });

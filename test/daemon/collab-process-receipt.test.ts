@@ -4,7 +4,9 @@ import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 const { sendKeysDelayedEnterMock } = vi.hoisted(() => ({
-  sendKeysDelayedEnterMock: vi.fn(async () => {}),
+  sendKeysDelayedEnterMock: vi.fn(async (_session: string, _text: string, opts?: { onBeforeFirstByte?: () => void }) => {
+    opts?.onBeforeFirstByte?.();
+  }),
 }));
 
 vi.mock('../../src/agent/tmux.js', async (importOriginal) => {
@@ -21,17 +23,21 @@ import {
   resetCollabInboundStateForTests,
 } from '../../src/daemon/collab-inbound.js';
 import { clearAllResend } from '../../src/daemon/transport-resend-queue.js';
+import { timelineEmitter } from '../../src/daemon/timeline-emitter.js';
 import { flushStore, removeSession, upsertSession } from '../../src/store/session-store.js';
+import { deterministicSendMessageId } from '../../shared/send-message-id.js';
 import type { CollabDeliverPayload } from '../../shared/cross-server-collab.js';
 
-describe('cross-server collab durable local receipt on process sessions', () => {
+describe('cross-server collab Option A durable claim on process sessions', () => {
   const tempDirs: string[] = [];
   const createdSessions: string[] = [];
   const originalImcodesHome = process.env.IMCODES_HOME;
 
   afterEach(() => {
     sendKeysDelayedEnterMock.mockReset();
-    sendKeysDelayedEnterMock.mockImplementation(async () => {});
+    sendKeysDelayedEnterMock.mockImplementation(async (_session: string, _text: string, opts?: { onBeforeFirstByte?: () => void }) => {
+      opts?.onBeforeFirstByte?.();
+    });
     resetCollabInboundStateForTests();
     clearAllResend();
     for (const s of createdSessions.splice(0)) {
@@ -48,7 +54,7 @@ describe('cross-server collab durable local receipt on process sessions', () => 
     vi.restoreAllMocks();
   });
 
-  it('commits durable SQLite seen receipt synchronously on PTY write and avoids double-typing if process restarts before ACK', async () => {
+  it('commits durable SQLite claim before PTY bytes, rolls back only pre-write errors, forwards commandId, and blocks replay after first PTY byte', async () => {
     const tempHome = mkdtempSync(join(tmpdir(), 'imcodes-collab-proc-'));
     tempDirs.push(tempHome);
     process.env.IMCODES_HOME = tempHome;
@@ -56,25 +62,24 @@ describe('cross-server collab durable local receipt on process sessions', () => 
 
     const sessionName = `deck_proc_test_${Date.now()}`;
     createdSessions.push(sessionName);
-    const session = {
+    upsertSession({
       name: sessionName,
       projectName: 'codedeck',
-      role: 'brain' as const,
-      agentType: 'claude-code' as const,
-      runtimeType: 'process' as const,
-      state: 'idle' as const,
+      role: 'brain',
+      agentType: 'claude-code',
+      runtimeType: 'process',
+      state: 'idle',
       projectDir: tempHome,
       restarts: 0,
       restartTimestamps: [],
       createdAt: Date.now(),
       updatedAt: Date.now(),
-    };
-    upsertSession(session);
+    });
     await flushStore();
 
     const payload: CollabDeliverPayload = {
-      messageId: 'msg-proc-1',
-      correlationId: 'corr-proc-1',
+      messageId: 'msg-proc-opt-a',
+      correlationId: 'corr-proc-opt-a',
       replyToMessageId: null,
       fromServerId: 'srv-src',
       fromServerName: 'src',
@@ -88,58 +93,75 @@ describe('cross-server collab durable local receipt on process sessions', () => 
       expiresAt: Date.now() + 60_000,
     };
 
-    // Counterexample 1: terminal write fails before onTyped -> seenStore stays uncommitted and ACK is never sent:
-    sendKeysDelayedEnterMock.mockRejectedValueOnce(new Error('tmux pane died before typing'));
-    const store1 = new SqliteCollabSeenStore(dbPath);
-    const acksBeforeRestart: string[] = [];
+    const capturedTimelineEvents: Array<{ type: string; payload: Record<string, unknown> }> = [];
+    const unsubTimeline = timelineEmitter.on((ev) => {
+      if (ev.sessionId === sessionName && ev.type === 'user.message') {
+        capturedTimelineEvents.push({ type: ev.type, payload: ev.payload });
+      }
+    });
+
+    // Counterexample 1: SQLite claim throws BEFORE PTY write -> 0 PTY writes, uncommitted, no ACK:
+    const storeFailClaim = new SqliteCollabSeenStore(dbPath);
+    const markSpyFail = vi.spyOn(storeFailClaim, 'markSeen').mockImplementationOnce(() => {
+      throw new Error('SQLITE_READONLY before typing');
+    });
+    const acks1: string[] = [];
     await expect(deliverInboundCollabPayload(payload, {
-      seenStore: store1,
-      sendWsAck: (id) => {
-        acksBeforeRestart.push(id);
-        return true;
-      },
-    })).rejects.toThrow('tmux pane died before typing');
-    expect(store1.has(payload.messageId)).toBe(false);
-    expect(acksBeforeRestart).toHaveLength(0);
-    store1.close();
+      seenStore: storeFailClaim,
+      sendWsAck: (id) => { acks1.push(id); return true; },
+    })).rejects.toThrow('SQLITE_READONLY before typing');
+    expect(sendKeysDelayedEnterMock).toHaveBeenCalledTimes(0);
+    expect(acks1).toHaveLength(0);
+    markSpyFail.mockRestore();
+    storeFailClaim.close();
 
-    // Counterexample 2: terminal write succeeds, committing SQLite seen receipt inside synchronous onTyped(),
-    // while ACK delivery fails transiently (simulating crash/disconnect right after PTY write and before server ACK):
-    let wroteCount = 0;
-    let seenAtMomentAfterTyped = false;
-    const store2 = new SqliteCollabSeenStore(dbPath);
+    // Counterexample 2: Proven pre-write failure (before onBeforeFirstByte) -> claim rolls back, no ACK, can retry cleanly:
+    const storePreWriteErr = new SqliteCollabSeenStore(dbPath);
     sendKeysDelayedEnterMock.mockImplementationOnce(async () => {
-      wroteCount += 1;
+      throw new Error('pre-write error before any PTY bytes');
     });
-    const postWriteOutcome = await deliverInboundCollabPayload(payload, {
-      seenStore: store2,
-      sendWsAck: () => false,
-      sendHttpAck: async () => {
-        seenAtMomentAfterTyped = store2.has(payload.messageId);
-        throw new Error('HTTP ACK timeout after PTY write');
-      },
-    });
-    // emitAck swallows HTTP ACK errors gracefully while preserving the durable local receipt:
-    expect(postWriteOutcome).toBe('delivered');
-    expect(wroteCount).toBe(1);
-    expect(seenAtMomentAfterTyped).toBe(true);
-    expect(store2.has(payload.messageId)).toBe(true);
-    store2.close();
+    const acks2: string[] = [];
+    await expect(deliverInboundCollabPayload(payload, {
+      seenStore: storePreWriteErr,
+      sendWsAck: (id) => { acks2.push(id); return true; },
+    })).rejects.toThrow('pre-write error before any PTY bytes');
+    expect(storePreWriteErr.has(payload.messageId)).toBe(false);
+    expect(acks2).toHaveLength(0);
+    storePreWriteErr.close();
 
-    // Reopen fresh SqliteCollabSeenStore (simulating daemon restart replaying pending server message):
+    // Counterexample 3: PTY bytes start (onBeforeFirstByte called), then throws / crashes BEFORE server ACK!
+    // Per Option A at-most-once semantics, claim is ALREADY committed in SQLite, so restart replay NEVER double-types:
+    const storeCrashMidWrite = new SqliteCollabSeenStore(dbPath);
+    sendKeysDelayedEnterMock.mockImplementationOnce(async (_s, _t, opts) => {
+      opts?.onBeforeFirstByte?.();
+      throw new Error('process crashed after typing began');
+    });
+    const acks3: string[] = [];
+    const postFirstByteOutcome = await deliverInboundCollabPayload(payload, {
+      seenStore: storeCrashMidWrite,
+      sendWsAck: (id) => { acks3.push(id); return true; },
+    });
+    expect(postFirstByteOutcome).toBe('delivered');
+    expect(storeCrashMidWrite.has(payload.messageId)).toBe(true);
+    expect(acks3).toEqual(['msg-proc-opt-a']);
+    storeCrashMidWrite.close();
+
+    // Forwarded commandId arrived in user.message timeline event:
+    expect(capturedTimelineEvents.some(
+      (e) => e.payload.commandId === deterministicSendMessageId(`collab:${payload.messageId}`),
+    )).toBe(true);
+
+    // Simulated daemon restart opening fresh SqliteCollabSeenStore: replay returns 'deduplicated' without re-typing:
     const storeRestarted = new SqliteCollabSeenStore(dbPath);
-    const acksOnReplay: string[] = [];
+    const acksReplay: string[] = [];
     const replayOutcome = await deliverInboundCollabPayload(payload, {
       seenStore: storeRestarted,
-      sendWsAck: (id) => {
-        acksOnReplay.push(id);
-        return true;
-      },
+      sendWsAck: (id) => { acksReplay.push(id); return true; },
     });
     expect(replayOutcome).toBe('deduplicated');
-    expect(wroteCount).toBe(1);
-    expect(sendKeysDelayedEnterMock).toHaveBeenCalledTimes(2); // 1 failed write + 1 successful write; ZERO replay write
-    expect(acksOnReplay).toEqual(['msg-proc-1']);
+    expect(sendKeysDelayedEnterMock).toHaveBeenCalledTimes(2); // 1 pre-write error + 1 started write; 0 replay writes
+    expect(acksReplay).toEqual(['msg-proc-opt-a']);
     storeRestarted.close();
+    unsubTimeline();
   });
 });

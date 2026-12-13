@@ -362,6 +362,7 @@ async function resolveReplyToSessionOnSource(
 }
 
 const DEFAULT_SERVER_DELIVERY_RETRY_DELAYS_MS = [250, 1_000, 3_000, 8_000] as const;
+const DEFAULT_ONLINE_ACK_WATCHDOG_DELAYS_MS = [1_500, 4_000, 10_000] as const;
 let serverDeliveryRetryDelaysOverride: readonly number[] | null = null;
 const pendingServerDeliveryTimers = new Map<string, ReturnType<typeof setTimeout>>();
 
@@ -376,19 +377,29 @@ export function cancelCollabDeliveryRetriesForTests(): void {
   pendingServerDeliveryTimers.clear();
 }
 
+function clearPendingCollabDeliveryTimer(messageId: string): void {
+  const existing = pendingServerDeliveryTimers.get(messageId);
+  if (existing) {
+    clearTimeout(existing);
+    pendingServerDeliveryTimers.delete(messageId);
+  }
+}
+
 export function scheduleCollabDeliveryRetry(
   db: Database,
   messageId: string,
   toServerId: string,
   attempt = 0,
+  options?: { waitForAck?: boolean },
 ): void {
   if (pendingServerDeliveryTimers.has(messageId)) return;
-  const delays = serverDeliveryRetryDelaysOverride ?? DEFAULT_SERVER_DELIVERY_RETRY_DELAYS_MS;
+  const delays = serverDeliveryRetryDelaysOverride
+    ?? (options?.waitForAck ? DEFAULT_ONLINE_ACK_WATCHDOG_DELAYS_MS : DEFAULT_SERVER_DELIVERY_RETRY_DELAYS_MS);
   if (attempt >= delays.length) return;
   const delayMs = Math.max(1, delays[attempt]!);
   const timer = setTimeout(() => {
     pendingServerDeliveryTimers.delete(messageId);
-    void retryPersistedCollabDelivery(db, messageId, toServerId, attempt);
+    void retryPersistedCollabDelivery(db, messageId, toServerId, attempt, options);
   }, delayMs);
   if (typeof timer.unref === 'function') timer.unref();
   pendingServerDeliveryTimers.set(messageId, timer);
@@ -399,20 +410,29 @@ async function retryPersistedCollabDelivery(
   messageId: string,
   toServerId: string,
   attempt: number,
+  options?: { waitForAck?: boolean },
 ): Promise<void> {
   const now = Date.now();
-  const row = await db.queryOne<CollabMessageRow>(
-    `SELECT *
-       FROM cross_server_collab_messages
-      WHERE id = $1
-        AND to_server_id = $2
-        AND status = $3
-        AND expires_at > $4
-      LIMIT 1`,
-    [messageId, toServerId, COLLAB_MESSAGE_STATUS.PENDING, now],
-  ).catch(() => null);
-  if (!row) return;
-  const eligibility = await verifyPersistedRowDeliveryEligibility(db, row, now).catch(() => ({ ok: false as const }));
+  let row: CollabMessageRow | null;
+  let eligibility: Awaited<ReturnType<typeof verifyPersistedRowDeliveryEligibility>>;
+  try {
+    row = await db.queryOne<CollabMessageRow>(
+      `SELECT *
+         FROM cross_server_collab_messages
+        WHERE id = $1
+          AND to_server_id = $2
+          AND status = $3
+          AND expires_at > $4
+        LIMIT 1`,
+      [messageId, toServerId, COLLAB_MESSAGE_STATUS.PENDING, now],
+    );
+    if (!row) return;
+    eligibility = await verifyPersistedRowDeliveryEligibility(db, row, now);
+  } catch (err) {
+    logger.warn({ err, messageId, toServerId, attempt }, 'collab delivery retry transient DB read error; rescheduling');
+    scheduleCollabDeliveryRetry(db, messageId, toServerId, attempt + 1, options);
+    return;
+  }
   if (!eligibility.ok || !('targetServer' in eligibility)) return;
 
   const localBridge = WsBridge.get(toServerId);
@@ -421,12 +441,23 @@ async function retryPersistedCollabDelivery(
       type: COLLAB_WS_MSG.DELIVER,
       message: rowToCollabDeliverPayload(row),
     });
-    if (sent) return;
-    scheduleCollabDeliveryRetry(db, messageId, toServerId, attempt + 1);
+    if (sent) {
+      // Keep bounded ACK watchdog armed until ackCollabMessage cancels it or delays exhaust.
+      scheduleCollabDeliveryRetry(db, messageId, toServerId, attempt + 1, { waitForAck: true });
+    } else {
+      scheduleCollabDeliveryRetry(db, messageId, toServerId, attempt + 1);
+    }
     return;
   }
 
-  const online = await resolveServerOnline(eligibility.targetServer, now).catch(() => false);
+  let online = false;
+  try {
+    online = await resolveServerOnline(eligibility.targetServer, now);
+  } catch (err) {
+    logger.warn({ err, messageId, toServerId, attempt }, 'collab delivery retry online check error; rescheduling');
+    scheduleCollabDeliveryRetry(db, messageId, toServerId, attempt + 1, options);
+    return;
+  }
   if (!online) {
     // Target went offline; reconnect drain will deliver when it returns.
     return;
@@ -438,9 +469,7 @@ async function retryPersistedCollabDelivery(
     logger.warn({ err, messageId, toServerId, attempt }, 'collab notify retry publish failed');
     return false;
   });
-  if (!notified) {
-    scheduleCollabDeliveryRetry(db, messageId, toServerId, attempt + 1);
-  }
+  scheduleCollabDeliveryRetry(db, messageId, toServerId, attempt + 1, notified ? { waitForAck: true } : undefined);
 }
 
 /** Deliver one persisted pending message directly if target daemon is connected on this pod. */
@@ -465,10 +494,14 @@ export async function deliverPendingCollabMessageOnPod(
   if (!row) return false;
   const eligibility = await verifyPersistedRowDeliveryEligibility(db, row, now);
   if (!eligibility.ok) return false;
-  return bridge.trySendCollabDeliver({
+  const sent = bridge.trySendCollabDeliver({
     type: COLLAB_WS_MSG.DELIVER,
     message: rowToCollabDeliverPayload(row),
   });
+  if (sent) {
+    scheduleCollabDeliveryRetry(db, messageId, toServerId, 0, { waitForAck: true });
+  }
+  return sent;
 }
 
 async function queryPendingRowsPage(
@@ -595,6 +628,7 @@ export async function ackCollabMessage(
     [COLLAB_MESSAGE_STATUS.DELIVERED, now, messageId, toServerId],
   );
   if (!updated) return { found: false };
+  clearPendingCollabDeliveryTimer(messageId);
   return { found: true, status: updated.status };
 }
 
@@ -1084,9 +1118,13 @@ collabRoutes.post('/messages', async (c) => {
       const localBridge = WsBridge.get(persistedRow.to_server_id);
       if (localBridge.isDaemonConnected()) {
         dispatched = localBridge.trySendCollabDeliver({ type: COLLAB_WS_MSG.DELIVER, message: payload });
-        if (!dispatched) {
-          scheduleCollabDeliveryRetry(c.env.DB, persistedRow.id, persistedRow.to_server_id);
-        }
+        scheduleCollabDeliveryRetry(
+          c.env.DB,
+          persistedRow.id,
+          persistedRow.to_server_id,
+          0,
+          dispatched ? { waitForAck: true } : undefined,
+        );
       } else {
         const online = await resolveServerOnline(eligibility.targetServer, now);
         const notified = await daemonPodRebalancer.publishCollabNotify(c.env.DB, {
@@ -1097,8 +1135,14 @@ collabRoutes.post('/messages', async (c) => {
           return false;
         });
         dispatched = online && notified;
-        if (online && !dispatched) {
-          scheduleCollabDeliveryRetry(c.env.DB, persistedRow.id, persistedRow.to_server_id);
+        if (online) {
+          scheduleCollabDeliveryRetry(
+            c.env.DB,
+            persistedRow.id,
+            persistedRow.to_server_id,
+            0,
+            dispatched ? { waitForAck: true } : undefined,
+          );
         }
       }
     }

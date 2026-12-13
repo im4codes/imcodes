@@ -4966,15 +4966,23 @@ export async function prepareProcessSessionPrivateWriter(sessionName: string): P
   return preparePrivateInputWriter(sessionName);
 }
 
-async function sendShellAwareCommand(sessionName: string, text: string, agentType: string, verbatim?: boolean): Promise<void> {
+async function sendShellAwareCommand(
+  sessionName: string,
+  text: string,
+  agentType: string,
+  verbatim?: boolean,
+  onBeforeFirstByte?: () => void,
+): Promise<void> {
   const isShellLike = agentType === 'shell' || agentType === 'script';
   if (isShellLike && getLiveSessionTerminalBackend(sessionName, getSession(sessionName)) === 'rust-pty') {
     const payload = (text.endsWith('\n') || text.endsWith('\r')) ? text : `${text}\r`;
+    onBeforeFirstByte?.();
     rustPtyHost.sendInput(sessionName, payload);
     return;
   }
   const isVerbatim = Boolean(verbatim || isShellLike);
-  const opts = resolveProcessSendOptions(sessionName, agentType, isVerbatim);
+  const resolvedOpts = resolveProcessSendOptions(sessionName, agentType, isVerbatim);
+  const opts = onBeforeFirstByte ? { ...resolvedOpts, onBeforeFirstByte } : resolvedOpts;
   if (isShellLike) {
     // Shell/script session: deliver verbatim directly, never treat leading '!' as claude-code escape
     await sendKeysDelayedEnter(sessionName, text, opts);
@@ -4989,7 +4997,7 @@ async function sendShellAwareCommand(sessionName: string, text: string, agentTyp
       // claude-code (and others): send `!` first to enter shell mode, then the command
       await sendKeysDelayedEnter(sessionName, '!', opts);
       await new Promise((r) => setTimeout(r, 300));
-      await sendKeysDelayedEnter(sessionName, shellCmd, opts);
+      await sendKeysDelayedEnter(sessionName, shellCmd, resolvedOpts);
     }
   } else {
     await sendKeysDelayedEnter(sessionName, text, opts);
@@ -7167,6 +7175,10 @@ async function sendProcessSessionMessage(
   options?: {
     /** Called once the text has been written to the terminal (not before: recall and the delivery lock come first). */
     onTyped?: () => void;
+    /** Committed durably before writing any PTY bytes; paired with onPreWriteError rollback. */
+    onBeforePtyWrite?: () => void;
+    /** Invoked only when sendShellAwareCommand fails before writing any PTY bytes. */
+    onPreWriteError?: () => void;
     /** Rechecked after async recall and the delivery lock, before any terminal typing. */
     beforeTyping?: () => boolean;
     /** Invoked if a queued automation turn aborts in beforeTyping during async drain. */
@@ -7279,8 +7291,27 @@ async function sendProcessSessionMessage(
       rollbackSummarySyncReservation(memoryContext.summaryReservation);
       return false;
     }
-    await sendShellAwareCommand(sessionName, sendText, liveAgentType, liveIsVerbatim);
-    options?.onTyped?.();
+    if (options?.beforeTyping && !options.beforeTyping()) {
+      rollbackSummarySyncReservation(memoryContext.summaryReservation);
+      return false;
+    }
+    let ptyWriteStarted = false;
+    try {
+      options?.onBeforePtyWrite?.();
+      await sendShellAwareCommand(sessionName, sendText, liveAgentType, liveIsVerbatim, () => {
+        ptyWriteStarted = true;
+      });
+      options?.onTyped?.();
+    } catch (sendErr) {
+      if (!ptyWriteStarted) {
+        try {
+          options?.onPreWriteError?.();
+        } catch {
+          // Best-effort rollback only when proven pre-write failure occurred.
+        }
+      }
+      throw sendErr;
+    }
   } catch (sendErr) {
     rollbackSummarySyncReservation(memoryContext.summaryReservation);
     const errMsg = sendErr instanceof Error ? sendErr.message : String(sendErr);
@@ -7393,12 +7424,18 @@ export async function sendProcessSessionMessageForAutomation(
   sessionName: string,
   text: string,
   options?: {
+    commandId?: string;
+    ackAlreadySent?: boolean;
     deliveryMode?: MemoryMcpSendDeliveryMode;
     suppressTimeline?: boolean;
     /** Command mode (shared/send-command-mode.ts): no memory recall, sandbox path rewrite or preamble. */
     verbatim?: boolean;
     /** The text reached the terminal (an idle edge after this ends the turn it started). */
     onTyped?: () => void;
+    /** Durable pre-write claim inside the mutex before typing PTY bytes. */
+    onBeforePtyWrite?: () => void;
+    /** Proven pre-write rollback before any PTY byte was emitted. */
+    onPreWriteError?: () => void;
     /** Rechecked after async recall and the delivery lock, before any terminal typing. */
     beforeTyping?: () => boolean;
     /** Invoked if a queued automation turn aborts in beforeTyping during async drain. */
@@ -7419,9 +7456,13 @@ export async function sendProcessSessionMessageForAutomation(
 ): Promise<'sent' | 'queued' | 'aborted'> {
   const sendOpts: Parameters<typeof sendProcessSessionMessage>[3] = {
     originalText: text,
+    ...(options?.commandId ? { commandId: options.commandId } : {}),
+    ...(options?.ackAlreadySent ? { ackAlreadySent: true } : {}),
     ...(options?.verbatim ? { verbatim: true } : {}),
     ...(options?.suppressTimeline ? { suppressTimeline: true } : {}),
     ...(options?.onTyped ? { onTyped: options.onTyped } : {}),
+    ...(options?.onBeforePtyWrite ? { onBeforePtyWrite: options.onBeforePtyWrite } : {}),
+    ...(options?.onPreWriteError ? { onPreWriteError: options.onPreWriteError } : {}),
     ...(options?.beforeTyping ? { beforeTyping: options.beforeTyping } : {}),
     ...(options?.onAborted ? { onAborted: options.onAborted } : {}),
     ...(options?.userMessageMetadata ? { userMessageMetadata: options.userMessageMetadata } : {}),

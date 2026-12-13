@@ -1366,5 +1366,46 @@ describe('cross-server collaboration routes and guards', () => {
         .map((f) => (f as { message: { body: string } }).message.body);
       expect(bodies).toEqual(['cont-msg-0', 'cont-msg-1', 'cont-msg-2']);
     }, { timeout: 2_000 });
+
+    // 4) Online missing-ACK watchdog + transient DB error recovery while staying connected:
+    tgtConnCont.sent.length = 0;
+    setCollabDeliveryRetryDelaysForTests([20, 40]);
+    const origQueryOne = ctx.db.queryOne.bind(ctx.db);
+    let failRetryReadOnce = true;
+    const queryOneSpy = vi.spyOn(ctx.db, 'queryOne').mockImplementation(async (sql, params) => {
+      if (failRetryReadOnce && sql.includes('FROM cross_server_collab_messages') && sql.includes('WHERE id = $1')) {
+        failRetryReadOnce = false;
+        throw new Error('transient DB pool error during retry lookup');
+      }
+      return origQueryOne(sql, params);
+    });
+    const onlineLossRes = await app.request('/api/collab/messages', {
+      method: 'POST',
+      headers: daemonHeaders('srv-src', tokSrc),
+      body: JSON.stringify({
+        targetServer: 'srv-tgt',
+        targetSession: 'deck_codedeck_brain',
+        message: 'Recover missing online ACK while staying connected',
+      }),
+    });
+    expect(onlineLossRes.status).toBe(201);
+    const onlineLossJson = await onlineLossRes.json() as { status: string; messageId: string };
+    expect(onlineLossJson.status).toBe('dispatched');
+
+    // Initial push arrived (simulated daemon dropped it before ACK), transient DB read failed on first watchdog tick,
+    // and second watchdog tick re-pushed while connected; emitting ACK settles the row:
+    await vi.waitFor(() => {
+      const deliverFrames = tgtConnCont.sent.filter(
+        (f) => f.type === COLLAB_WS_MSG.DELIVER
+          && (f as { message: { messageId: string } }).message.messageId === onlineLossJson.messageId,
+      );
+      expect(deliverFrames.length).toBeGreaterThanOrEqual(2);
+    }, { timeout: 2_000 });
+    expect(failRetryReadOnce).toBe(false);
+    tgtConnCont.emitAck(onlineLossJson.messageId);
+    await vi.waitFor(() => {
+      expect(ctx.messages.get(onlineLossJson.messageId)?.status).toBe('delivered');
+    }, { timeout: 2_000 });
+    queryOneSpy.mockRestore();
   });
 });

@@ -323,7 +323,12 @@ describeRealPg('cross-server collab real PostgreSQL + cross-pod LISTEN/NOTIFY + 
     // Connect REAL daemon ServerLink for target TGT_ID:
     const seenStore = new SqliteCollabSeenStore(join(tmpRoot, 'tgt-inbound.sqlite'));
     const deliveredTexts: string[] = [];
+    let throwOnlineOnce = false;
     const dispatchMessageMock = async (_target: unknown, text: string) => {
+      if (throwOnlineOnce && text.includes('Online stay-connected transient recovery!')) {
+        throwOnlineOnce = false;
+        throw new Error('transient daemon dispatch failure while connected');
+      }
       deliveredTexts.push(text);
       return 'queued';
     };
@@ -449,6 +454,11 @@ describeRealPg('cross-server collab real PostgreSQL + cross-pod LISTEN/NOTIFY + 
         seenStore,
         getSession: getSessionFn,
         dispatchMessage: dispatchMessageMock,
+        retryDelaysMs: [25, 50],
+        fetchPendingPage: async (cursor) => {
+          const { collabFetchPendingMessages } = await import('../../src/daemon/collab-client.js');
+          return collabFetchPendingMessages({ limit: 10, cursor }, tgtClientDeps);
+        },
         sendHttpAck: async (id) => {
           const { collabAckMessageHttp } = await import('../../src/daemon/collab-client.js');
           await collabAckMessageHttp(id, tgtClientDeps);
@@ -523,6 +533,37 @@ describeRealPg('cross-server collab real PostgreSQL + cross-pod LISTEN/NOTIFY + 
     }, 10_000, 'real PG status=delivered after transient notify retry');
     expect(deliveredTexts).toHaveLength(5);
     expect(deliveredTexts[4]).toContain('PG retry after transient notify failure!');
+
+    // 4. Online stays connected across transient local dispatch exception: server missing-ACK watchdog / daemon recovery settles PG row once without reconnect:
+    throwOnlineOnce = true;
+    const sendOnlineRecoverRes = await fetch(`${baseUrl}/api/collab/messages`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${SRC_TOKEN}`,
+        [SERVER_ID_HEADER]: SRC_ID,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        targetServer: TGT_ID,
+        fromSession: 'deck_codedeck_brain',
+        fromProject: 'Laptop Checkout',
+        fromProjectRoot: '/Users/alice/src/codedeck',
+        message: 'Online stay-connected transient recovery!',
+      }),
+    });
+    expect(sendOnlineRecoverRes.status).toBe(201);
+    const sendOnlineRecoverJson = await sendOnlineRecoverRes.json() as { status: string; messageId: string };
+    expect(sendOnlineRecoverJson.status).toBe('dispatched');
+    await waitForCondition(async () => {
+      const row = await db.queryOne<{ status: string }>(
+        'SELECT status FROM cross_server_collab_messages WHERE id = $1',
+        [sendOnlineRecoverJson.messageId],
+      );
+      return row?.status === 'delivered';
+    }, 10_000, 'real PG status=delivered after online transient dispatch error while connected');
+    expect(throwOnlineOnce).toBe(false);
+    expect(deliveredTexts).toHaveLength(6);
+    expect(deliveredTexts[5]).toContain('Online stay-connected transient recovery!');
 
     cancelCollabDeliveryRetriesForTests();
     setCollabDeliveryRetryDelaysForTests(null);

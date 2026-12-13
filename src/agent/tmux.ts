@@ -444,6 +444,8 @@ export interface SendKeysOptions {
   cwd?: string;
   /** Send keys verbatim (never convert to .imcodes-prompt temp file / "Read and execute all instructions in @..."). */
   verbatim?: boolean;
+  /** Invoked immediately before writing the first byte/keystroke to the terminal backend. */
+  onBeforeFirstByte?: () => void;
 }
 
 /**
@@ -485,6 +487,7 @@ export async function sendKeys(session: string, keys: string, opts?: SendKeysOpt
   if (BACKEND === 'conpty') {
     const c = await conpty();
     const isLong = keys.length > 200 || keys.includes('\n');
+    opts?.onBeforeFirstByte?.();
     await c.conptySendText(session, keys);
     // Delay before Enter — small floor so the foreground app has time to
     // consume the preceding text before Enter lands. Old floor was 180ms
@@ -521,6 +524,7 @@ export async function sendKeys(session: string, keys: string, opts?: SendKeysOpt
       reason: 'sendKeys',
     });
     const instruction = `Read and execute all instructions in @${filePath}`;
+    opts?.onBeforeFirstByte?.();
     await rawSendText(session, instruction);
     setTimeout(async () => {
       try { await fsp.unlink(filePath); } catch { /* already deleted */ }
@@ -528,6 +532,7 @@ export async function sendKeys(session: string, keys: string, opts?: SendKeysOpt
     }, 30 * 60_000);
   } else {
     // Short text or verbatim send: deliver keys directly
+    opts?.onBeforeFirstByte?.();
     if (BACKEND === 'tmux' && (keys.length > 2000 || keys.includes('\n'))) {
       await tmuxPasteBuffer(session, keys);
     } else {

@@ -117,6 +117,11 @@ export interface ResendEntry {
    * of evicting existing queued entries once `MAX_RESEND_ENTRIES` is reached.
    */
   preserveExistingOnFull?: boolean;
+  /**
+   * When true, keep this entry exempt from capacity eviction even when later
+   * ordinary messages fill the queue.
+   */
+  nonEvictable?: boolean;
   /** Private dynamic system contract required to reconstruct a queued cron turn. */
   registeredSystemContract?: {
     contractId: string;
@@ -260,6 +265,7 @@ function enqueueResendInternal(
   const normalizedEntry: ResendEntry = {
     ...entry,
     clientMessageId,
+    ...(entry.nonEvictable || entry.preserveExistingOnFull ? { nonEvictable: true } : {}),
   };
   const privateMaterialJson = JSON.stringify({
     clientMessageId: normalizedEntry.clientMessageId,
@@ -314,7 +320,7 @@ function enqueueResendInternal(
         ? list.find((candidate) => candidate.clientMessageId === clientMessageId)
         : undefined;
       const localMatches = !local || (() => {
-        const canonical = ({ queuedAt: _q, authorityIssueSeq: _seq, preserveExistingOnFull: _p, ...rest }: ResendEntry) => rest;
+        const canonical = ({ queuedAt: _q, authorityIssueSeq: _seq, preserveExistingOnFull: _p, nonEvictable: _n, ...rest }: ResendEntry) => rest;
         return isDeepStrictEqual(canonical(local), canonical(normalizedEntry));
       })();
       const durableReference = existing.supervisionReference;
@@ -381,9 +387,21 @@ function enqueueResendInternal(
       reason: 'capacity_exhausted',
     };
   }
-  const evicted = list.length >= MAX_RESEND_ENTRIES ? list[0] : undefined;
+  const isNonEvictable = Boolean(normalizedEntry.nonEvictable || normalizedEntry.preserveExistingOnFull);
+  const evicted = list.length >= MAX_RESEND_ENTRIES
+    ? (normalizedEntry.preserveExistingOnFull ? undefined : list.find((candidate) => !candidate.nonEvictable))
+    : undefined;
+  if (list.length >= MAX_RESEND_ENTRIES && !evicted) {
+    return {
+      accepted: false,
+      droppedOldest: false,
+      pendingVersion: 0,
+      reason: 'capacity_exhausted',
+    };
+  }
   let queueSnapshot: QueueSnapshot;
   let dropSnapshot: QueueSnapshot | undefined;
+  let sqliteEvictedClientMessageId: string | undefined;
   try {
     const result = getTransportQueueStore().enqueueWithCapacityEviction({
       sessionName,
@@ -393,6 +411,9 @@ function enqueueResendInternal(
       text: normalizedEntry.text,
       now: normalizedEntry.queuedAt,
       privateMaterialJson,
+      nonEvictable: isNonEvictable,
+      maxPendingEntries: MAX_RESEND_ENTRIES,
+      preserveExistingOnFull: Boolean(normalizedEntry.preserveExistingOnFull),
       ...(typeof normalizedEntry.authorityIssueSeq === 'number'
         ? { authorityIssueSeq: normalizedEntry.authorityIssueSeq }
         : {}),
@@ -400,12 +421,21 @@ function enqueueResendInternal(
     }, evicted?.clientMessageId);
     queueSnapshot = result.queueSnapshot;
     dropSnapshot = result.dropSnapshot;
+    sqliteEvictedClientMessageId = result.evictedClientMessageId;
     if (result.cancelled) {
       return {
         accepted: false,
         droppedOldest: false,
         pendingVersion: queueSnapshot.pendingMessageVersion,
         reason: 'cancelled',
+      };
+    }
+    if (result.capacityExhausted) {
+      return {
+        accepted: false,
+        droppedOldest: false,
+        pendingVersion: queueSnapshot.pendingMessageVersion,
+        reason: 'capacity_exhausted',
       };
     }
   } catch (err) {
@@ -486,13 +516,27 @@ function enqueueResendInternal(
       bumpTransportQueueRevision(sessionName);
     }
   }
-  if (list.length >= MAX_RESEND_ENTRIES) {
-    const removed = list.shift();
-    droppedOldest = true;
-    logger.warn(
-      { sessionName, droppedCommandId: removed?.commandId, size: list.length + 1 },
-      'transport resend queue full — dropped oldest entry',
-    );
+  const evictIdToMirror = sqliteEvictedClientMessageId ?? evicted?.clientMessageId;
+  if (evictIdToMirror) {
+    const idx = list.findIndex((candidate) => candidate.clientMessageId === evictIdToMirror);
+    if (idx >= 0) {
+      const [removed] = list.splice(idx, 1);
+      droppedOldest = true;
+      logger.warn(
+        { sessionName, droppedCommandId: removed?.commandId, size: list.length + 1 },
+        'transport resend queue full — dropped oldest entry',
+      );
+    }
+  } else if (list.length >= MAX_RESEND_ENTRIES) {
+    const evictIdx = list.findIndex((candidate) => !candidate.nonEvictable);
+    if (evictIdx >= 0) {
+      const [removed] = list.splice(evictIdx, 1);
+      droppedOldest = true;
+      logger.warn(
+        { sessionName, droppedCommandId: removed?.commandId, size: list.length + 1 },
+        'transport resend queue full — dropped oldest entry',
+      );
+    }
   }
   list.push(normalizedEntry);
   queues.set(sessionName, list);
