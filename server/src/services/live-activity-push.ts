@@ -63,7 +63,11 @@ export interface BridgeLiveActivityServerSnapshot {
   serverId: string;
   mainSessions: Array<LiveActivityActiveMainSessionLike & { state: string }>;
   subSessions: Array<LiveActivityActiveSubSessionLike & { state?: string; parentSession?: string | null; suppressedAuto?: boolean }>;
-  pendingQuestions?: Array<LiveActivityPendingQuestionLike & { serverId?: string | null; suppressedAuto?: boolean }>;
+  pendingQuestions?: Array<LiveActivityPendingQuestionLike & {
+    serverId?: string | null;
+    suppressedAuto?: boolean;
+    waitToken?: string;
+  }>;
 }
 
 export interface LiveActivityBridgeProvider {
@@ -91,6 +95,8 @@ export interface LiveActivityPushEventInput {
   data?: Record<string, string>;
   tokenNotificationTypeLists?: ReadonlyArray<readonly string[] | null | undefined>;
   attachAlert?: boolean;
+  liveActivityBridgeOrigin?: boolean;
+  liveActivityWaitToken?: string;
 }
 
 const DEFAULT_LIVE_ACTIVITY_DEBOUNCE_MS = 400;
@@ -448,6 +454,7 @@ async function buildContentStateForUser(
   localBridgeCount: number;
   hasUnobservedOnlineServer: boolean;
   includeSubSessionsInLiveActivity: boolean;
+  pushEventStaleBridgeWait: boolean;
 }> {
   let accessLookupFailed = false;
   const accesses = await resolveGlobalTaskAccessDetailsForUser(db, userId, nowMs).catch(() => {
@@ -489,6 +496,7 @@ async function buildContentStateForUser(
         localBridgeCount: 0,
         hasUnobservedOnlineServer: false,
         includeSubSessionsInLiveActivity: false,
+        pushEventStaleBridgeWait: false,
       };
     }
   }
@@ -717,10 +725,34 @@ async function buildContentStateForUser(
       || suppressedAutoSubKeys.has(`${pushEvent?.serverId?.trim() || ''}\u0000${pushEventSession}`)
     ),
   );
+  let pushEventStaleBridgeWait = false;
+  if (
+    pushEvent?.type === PUSH_NOTIFICATION_TYPE_WAITING_INPUT
+    && pushEvent.liveActivityBridgeOrigin === true
+    && pushEventSession
+  ) {
+    const qServerId = pushEvent.serverId?.trim() || '';
+    if (qServerId && localBridgeServerIds.has(qServerId)) {
+      const bridgeSnap = bridgeSnapshots.find((s) => s.serverId === qServerId);
+      const matchingPending = bridgeSnap?.pendingQuestions?.find(
+        (q) => q.sessionName === pushEventSession && (!q.serverId || q.serverId === qServerId),
+      );
+      if (
+        !matchingPending
+        || (
+          pushEvent.liveActivityWaitToken
+          && matchingPending.waitToken !== pushEvent.liveActivityWaitToken
+        )
+      ) {
+        pushEventStaleBridgeWait = true;
+      }
+    }
+  }
   const pushEventAllowedInContentState =
     pushEventMatchesAccess
     && !pushEventExcludedBySubFilter
-    && !pushEventWaitAutoSuppressed;
+    && !pushEventWaitAutoSuppressed
+    && !pushEventStaleBridgeWait;
   if (
     pushEventAllowedInContentState
     && waitingInputAllowed
@@ -949,6 +981,7 @@ async function buildContentStateForUser(
     localBridgeCount: localBridgeServerIds.size,
     hasUnobservedOnlineServer,
     includeSubSessionsInLiveActivity,
+    pushEventStaleBridgeWait,
   };
 }
 
@@ -1126,7 +1159,7 @@ async function dispatchLiveActivityForUserSerialized(
           ? tokenRows[0]!.push_token_notification_type_lists
           : []);
 
-  const attentionAlert = extractAttentionAlert(input.pushEvent, userNotificationTypes, tokenNotificationTypeLists);
+  let attentionAlert = extractAttentionAlert(input.pushEvent, userNotificationTypes, tokenNotificationTypeLists);
 
   const {
     contentState,
@@ -1139,6 +1172,7 @@ async function dispatchLiveActivityForUserSerialized(
     localBridgeCount,
     hasUnobservedOnlineServer,
     includeSubSessionsInLiveActivity,
+    pushEventStaleBridgeWait,
   } = await buildContentStateForUser(
     db,
     userId,
@@ -1150,6 +1184,9 @@ async function dispatchLiveActivityForUserSerialized(
     attentionAlert,
     nowMs,
   );
+  if (pushEventStaleBridgeWait) {
+    attentionAlert = undefined;
+  }
 
   if (isAutonomousSeedOrRotation) {
     const cancelReason = checkRotationCancellation();

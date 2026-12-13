@@ -6489,4 +6489,252 @@ describe('Live Activity remote push & registration', () => {
       vi.unstubAllGlobals();
     }
   });
+
+  it('prevents delayed in-flight ask.question delivery from resurrecting waits after subsession.closed (even if DB write fails) or across same-ID reopen', async () => {
+    resetLiveActivityPushForTesting();
+    setLiveActivityDebounceMsForTesting(15);
+    const serverId = 'srv-bridge-overlap-close';
+    const serverToken = 'tok-bridge-overlap';
+    const relayedPayloads: Array<Record<string, unknown>> = [];
+    const fetchMock = vi.fn(async (_url: string, init?: RequestInit) => {
+      const body = init?.body ? JSON.parse(String(init.body)) as Record<string, unknown> : {};
+      if (body.kind === PUSH_RELAY_KIND_LIVE_ACTIVITY && body.liveActivityPayload) {
+        relayedPayloads.push(body.liveActivityPayload as Record<string, unknown>);
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    let failSubCloseDb = false;
+    const prefTypes = [
+      ...DEFAULT_PUSH_NOTIFICATION_TYPES,
+      PUSH_NOTIFICATION_TYPE_SUBSESSION,
+      PUSH_NOTIFICATION_TYPE_LIVE_ACTIVITY_SUBSESSION,
+    ];
+    const bridgeDb = {
+      query: vi.fn(async (sql: string) => {
+        if (sql.includes('FROM users usr')) {
+          return [{
+            user_status: 'active',
+            push_enabled_server_ids: [serverId],
+            push_notification_types: prefTypes,
+            has_live_activity_tokens: true,
+            token: null,
+            platform: null,
+            notification_types: null,
+          }];
+        }
+        if (sql.includes('FROM live_activity_tokens')) {
+          return [{
+            user_status: 'active',
+            push_enabled_server_ids: [serverId],
+            push_notification_types: prefTypes,
+            push_token_notification_type_lists: [],
+            token: VALID_TOKEN_64,
+            token_kind: 'update',
+            bundle_id: 'com.im.codes',
+            locale: 'en',
+          }];
+        }
+        return [];
+      }),
+      queryOne: vi.fn(async (sql: string) => {
+        if (sql.includes('FROM servers')) {
+          return {
+            id: serverId,
+            user_id: 'user-overlap-close',
+            name: 'Mac',
+            token_hash: sha256Hex(serverToken),
+            owner_status: 'active',
+            node_role: 'full',
+            revoked_at: null,
+          };
+        }
+        return null;
+      }),
+      execute: vi.fn(async (sql: string) => {
+        if (failSubCloseDb && sql.includes('UPDATE sub_sessions SET closed_at')) {
+          throw new Error('injected close DB failure');
+        }
+        return { changes: 1 };
+      }),
+      exec: vi.fn(async () => {}),
+      transaction: vi.fn(async <T>(fn: (tx: unknown) => Promise<T>) => fn({})),
+    };
+
+    const bridge = WsBridge.get(serverId);
+    registerLiveActivityBridgeProvider({
+      getUserServerSnapshots: (uid) => (uid === 'user-overlap-close' ? [bridge.getLiveActivitySessionsSnapshot()] : []),
+      hasActiveMobileSocketForUser: () => false,
+    });
+    resolveGlobalTaskAccessDetailsForUserMock.mockResolvedValue({
+      accesses: [{ server: { id: serverId, name: 'Mac', status: 'online' } }],
+      earliestExpiresAt: null,
+    });
+
+    const idleSnapshot = {
+      tasks: [],
+      brains: [{ serverId, serverName: 'Mac', serverOnline: true, sessionName: 'deck_ovl_brain', projectName: 'App', label: 'Brain', state: 'idle', agentType: 'codex-sdk' }],
+      servers: [{ id: serverId, name: 'Mac', online: true }],
+      stats: { h24: { completedCount: 0, avgDurationMs: null }, h48: { completedCount: 0, avgDurationMs: null }, w1: { completedCount: 0, avgDurationMs: null }, m1: { completedCount: 0, avgDurationMs: null } },
+      ts: Date.now(),
+    };
+    listGlobalTaskSnapshotForUserMock.mockResolvedValue(idleSnapshot);
+
+    const daemonWs = new (class extends EventEmitter {
+      sent: string[] = [];
+      readyState = 1;
+      send(data: string | Buffer, _opts?: unknown, cb?: () => void) {
+        this.sent.push(typeof data === 'string' ? data : data.toString());
+        cb?.();
+      }
+      close() { this.readyState = 3; this.emit('close'); }
+    })();
+
+    try {
+      const env = { DB: bridgeDb, PUSH_RELAY_URL: 'https://relay.example.test' } as any;
+      bridge.handleDaemonConnection(daemonWs as never, bridgeDb as never, env);
+      daemonWs.emit('message', JSON.stringify({ type: 'auth', serverId, token: serverToken }));
+      await new Promise((r) => setTimeout(r, 25));
+      daemonWs.emit('message', JSON.stringify({
+        type: 'session_list',
+        sessions: [{ name: 'deck_ovl_brain', project: 'App', state: 'idle', agentType: 'codex-sdk' }],
+      }));
+      await new Promise((r) => setTimeout(r, 25));
+
+      // Case 1: Pause listGlobalTaskSnapshotForUser mid-delivery, close sub-session WITH DB failure,
+      // then resume snapshot -> delayed push MUST NOT resurrect wait or emit stale alert.
+      daemonWs.emit('message', JSON.stringify({
+        type: 'subsession.sync',
+        id: 'overlap_1',
+        sessionType: 'codex-sdk',
+        parentSession: 'deck_ovl_brain',
+        label: 'Overlap Sub',
+        state: 'running',
+      }));
+      await new Promise((r) => setTimeout(r, 20));
+
+      let snapshotStartedResolve!: () => void;
+      const snapshotStarted = new Promise<void>((r) => { snapshotStartedResolve = r; });
+      let resolvePausedSnapshot!: (snap: typeof idleSnapshot) => void;
+      const pausedSnapshotPromise = new Promise<typeof idleSnapshot>((r) => { resolvePausedSnapshot = r; });
+      listGlobalTaskSnapshotForUserMock.mockImplementationOnce(async () => {
+        snapshotStartedResolve();
+        return pausedSnapshotPromise;
+      });
+
+      daemonWs.emit('message', JSON.stringify({
+        type: TIMELINE_MESSAGES.EVENT,
+        event: {
+          eventId: 'evt-overlap-1',
+          sessionId: 'deck_sub_overlap_1',
+          ts: Date.now(),
+          seq: 1,
+          epoch: 1,
+          type: 'ask.question',
+          payload: { toolUseId: 'tool-ovl-1', questions: [{ question: 'Delayed closed question?' }] },
+        },
+      }));
+      await snapshotStarted;
+
+      // Close while pushEvent is awaiting listGlobalTaskSnapshotForUser AND make UPDATE sub_sessions fail.
+      failSubCloseDb = true;
+      daemonWs.emit('message', JSON.stringify({ type: 'subsession.closed', id: 'overlap_1' }));
+      expect(bridge.getLiveActivitySessionsSnapshot().pendingQuestions?.find((q) => q.sessionName === 'deck_sub_overlap_1')).toBeUndefined();
+      expect(bridge.getLiveActivitySessionsSnapshot().subSessions.find((s) => s.sessionName === 'deck_sub_overlap_1')).toBeUndefined();
+
+      // Resume the delayed ask.question snapshot and settle queued dispatch/debounce.
+      resolvePausedSnapshot(idleSnapshot);
+      await new Promise((r) => setTimeout(r, 60));
+      failSubCloseDb = false;
+
+      // Switch Brain to running (fresh digest) and verify zero resurrected wait or stale prompt/alert.
+      daemonWs.emit('message', JSON.stringify({
+        type: 'session_list',
+        sessions: [{ name: 'deck_ovl_brain', project: 'App', state: 'running', agentType: 'codex-sdk' }],
+      }));
+      await vi.waitFor(() => {
+        const lastAps = relayedPayloads.at(-1)?.aps as Record<string, any> | undefined;
+        expect(lastAps?.['content-state']).toMatchObject({ runningCount: 1, waitingCount: 0 });
+        expect(lastAps?.['content-state']?.urgentPrompt).toBeUndefined();
+        expect(lastAps?.alert).toBeUndefined();
+      });
+
+      // Case 2: Same-ID reopen while old ask.question is paused on listGlobalTaskSnapshotForUser.
+      // Old delayed push has evt:evt-reopen-old != current evt:evt-reopen-new and MUST be discarded cleanly.
+      daemonWs.emit('message', JSON.stringify({
+        type: 'session_list',
+        sessions: [{ name: 'deck_ovl_brain', project: 'App', state: 'idle', agentType: 'codex-sdk' }],
+      }));
+      daemonWs.emit('message', JSON.stringify({
+        type: 'subsession.sync',
+        id: 'reopen_same_id',
+        sessionType: 'codex-sdk',
+        parentSession: 'deck_ovl_brain',
+        label: 'Reopen Sub',
+        state: 'running',
+      }));
+      await new Promise((r) => setTimeout(r, 20));
+
+      let oldSnapStartedResolve!: () => void;
+      const oldSnapStarted = new Promise<void>((r) => { oldSnapStartedResolve = r; });
+      let resolveOldSnap!: (snap: typeof idleSnapshot) => void;
+      const oldSnapPromise = new Promise<typeof idleSnapshot>((r) => { resolveOldSnap = r; });
+      listGlobalTaskSnapshotForUserMock.mockImplementationOnce(async () => {
+        oldSnapStartedResolve();
+        return oldSnapPromise;
+      });
+
+      daemonWs.emit('message', JSON.stringify({
+        type: TIMELINE_MESSAGES.EVENT,
+        event: {
+          eventId: 'evt-reopen-old',
+          sessionId: 'deck_sub_reopen_same_id',
+          ts: Date.now(),
+          seq: 2,
+          epoch: 1,
+          type: 'ask.question',
+          payload: { toolUseId: 'tool-reopen-old', questions: [{ question: 'Stale old prompt?' }] },
+        },
+      }));
+      await oldSnapStarted;
+
+      // Close + reopen same ID + emit NEW ask.question while old ask.question is serialized/awaiting.
+      daemonWs.emit('message', JSON.stringify({ type: 'subsession.closed', id: 'reopen_same_id' }));
+      daemonWs.emit('message', JSON.stringify({
+        type: 'subsession.sync',
+        id: 'reopen_same_id',
+        sessionType: 'codex-sdk',
+        parentSession: 'deck_ovl_brain',
+        label: 'Reopen Sub',
+        state: 'running',
+      }));
+      daemonWs.emit('message', JSON.stringify({
+        type: TIMELINE_MESSAGES.EVENT,
+        event: {
+          eventId: 'evt-reopen-new',
+          sessionId: 'deck_sub_reopen_same_id',
+          ts: Date.now(),
+          seq: 3,
+          epoch: 1,
+          type: 'ask.question',
+          payload: { toolUseId: 'tool-reopen-new', questions: [{ question: 'Fresh new prompt?' }] },
+        },
+      }));
+
+      // Release old snapshot so serialized queue advances to new ask.question.
+      resolveOldSnap(idleSnapshot);
+      await vi.waitFor(() => {
+        const prompts = relayedPayloads.map((p) => (p.aps as Record<string, any>)?.['content-state']?.urgentPrompt);
+        expect(prompts).toContain('Fresh new prompt?');
+      });
+      const alertsSent = relayedPayloads
+        .map((p) => (p.aps as Record<string, any>)?.alert?.body)
+        .filter(Boolean);
+      expect(alertsSent).not.toContain('Stale old prompt?');
+      expect(alertsSent).toContain('Fresh new prompt?');
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
 });

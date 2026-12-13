@@ -3621,8 +3621,24 @@ export class WsBridge {
     header?: string;
     question?: string;
     suppressedAuto?: boolean;
+    waitToken?: string;
     updatedAt: number;
   }>();
+  private askQuestionWaitSeq = 0;
+  private readonly askQuestionWaitTokens = new WeakMap<object, string>();
+  private resolveAskQuestionWaitToken(rawEvent: Record<string, unknown>, payload: Record<string, unknown>): string {
+    const cached = this.askQuestionWaitTokens.get(rawEvent);
+    if (cached) return cached;
+    const rawEventId = typeof rawEvent.eventId === 'string' && rawEvent.eventId.trim() ? rawEvent.eventId.trim() : '';
+    const toolUseId = typeof payload.toolUseId === 'string' && payload.toolUseId.trim() ? payload.toolUseId.trim() : '';
+    const token = rawEventId
+      ? `evt:${rawEventId}`
+      : toolUseId
+        ? `tool:${toolUseId}`
+        : `seq:${++this.askQuestionWaitSeq}`;
+    this.askQuestionWaitTokens.set(rawEvent, token);
+    return token;
+  }
   private readonly pendingRestAskAnswers = new Map<string, {
     token: symbol;
     generation: number;
@@ -8807,11 +8823,14 @@ export class WsBridge {
               : {};
             const eventTs = typeof event.ts === 'number' ? event.ts : undefined;
             if (isSuppressedOrStaleTimelineEvent(payload, eventTs)) return;
+            const waitToken = this.resolveAskQuestionWaitToken(event, payload);
             this.dispatchEventPush(db, env, {
               type: 'ask.question',
               session: event.sessionId ?? '',
               eventId: event.eventId,
               eventTs: event.ts,
+              liveActivityBridgeOrigin: true,
+              liveActivityWaitToken: waitToken,
               ...payload,
             }).catch((err) => logger.error({ err }, 'Push dispatch failed'));
           }
@@ -11531,6 +11550,7 @@ export class WsBridge {
         serverId: this.serverId,
         sessionName: q.sessionName,
         ...(suppressedAuto ? { suppressedAuto: true } : {}),
+        ...(q.waitToken ? { waitToken: q.waitToken } : {}),
         ...(q.header || q.question
           ? {
               questions: [
@@ -12550,11 +12570,13 @@ export class WsBridge {
             const header = typeof firstQuestion?.header === 'string' && firstQuestion.header.trim()
               ? firstQuestion.header.trim()
               : undefined;
+            const waitToken = this.resolveAskQuestionWaitToken(rawEvent, payload);
             this.pendingLiveActivityQuestions.set(sessionId, {
               sessionName: sessionId,
               ...(header ? { header } : {}),
               ...(questionBody ? { question: questionBody } : {}),
               ...(suppressedAuto ? { suppressedAuto: true } : {}),
+              waitToken,
               updatedAt: Date.now(),
             });
             while (this.pendingLiveActivityQuestions.size > 256) {
@@ -12974,47 +12996,38 @@ export class WsBridge {
         }
         return;
       }
-      if (id && this.db) {
+      if (id) {
         const sessionName = `deck_sub_${id}`;
-        const clearClosedSubLiveActivity = (hadActiveBeforeDelete: boolean) => {
-          const hadPending = this.clearPendingLiveActivityQuestionState(sessionName);
-          this.clearLiveActivitySessionTracking(sessionName, true);
-          if (typeof msg.sessionName === 'string' && msg.sessionName && msg.sessionName !== sessionName) {
-            this.clearPendingLiveActivityQuestionState(msg.sessionName);
-            this.clearLiveActivitySessionTracking(msg.sessionName, true);
-          }
-          if (hadPending || hadActiveBeforeDelete) {
-            this.maybeScheduleLiveActivityUpdate();
-          }
-        };
-        void this.db.execute('UPDATE sub_sessions SET closed_at = $1 WHERE id = $2 AND server_id = $3',
-          [Date.now(), id, this.serverId])
-          .then(() => {
-            this.recentTextBySession.delete(sessionName);
-            const hadActiveSub = this.activeSubSessions.delete(sessionName);
-            clearClosedSubLiveActivity(hadActiveSub);
-            this.invalidateSessionOwnershipCache(sessionName);
-            this.invalidateSessionAgentTypeCache(sessionName);
-            this.broadcastToBrowsers(JSON.stringify({ type: 'subsession.removed', id, sessionName: msg.sessionName }));
-            // Revoke the grants as well, not just the live sockets. Closing
-            // masks coverage (`targetExists` needs `closed_at IS NULL`) but the
-            // rows survive, and the daemon's upsert clears `closed_at` on
-            // re-open — so the same id coming back restored the recipient's
-            // access with no fresh authorization. See revokeSharesForSubSession.
-            void revokeSharesForSubSession(this.db!, { serverId: this.serverId, subSessionId: id, now: Date.now() })
-              .catch((err: unknown) => logger.warn({ err, serverId: this.serverId, subSessionId: id }, 'Failed to revoke shares for closed sub-session'));
-            void this.revalidateShareSocketsForTarget({ kind: 'subsession', serverId: this.serverId, subSessionId: id });
-          })
-          .catch((err) => {
-            logger.error({ err, id, sessionName: msg.sessionName }, 'Failed to persist sub-session close from daemon');
-          });
-      } else if (id) {
-        const sessionName = `deck_sub_${id}`;
+        this.recentTextBySession.delete(sessionName);
         const hadActiveSub = this.activeSubSessions.delete(sessionName);
         const hadPending = this.clearPendingLiveActivityQuestionState(sessionName);
         this.clearLiveActivitySessionTracking(sessionName, true);
+        if (typeof msg.sessionName === 'string' && msg.sessionName && msg.sessionName !== sessionName) {
+          this.clearPendingLiveActivityQuestionState(msg.sessionName);
+          this.clearLiveActivitySessionTracking(msg.sessionName, true);
+        }
+        this.invalidateSessionOwnershipCache(sessionName);
+        this.invalidateSessionAgentTypeCache(sessionName);
         if (hadPending || hadActiveSub) {
           this.maybeScheduleLiveActivityUpdate();
+        }
+        if (this.db) {
+          void this.db.execute('UPDATE sub_sessions SET closed_at = $1 WHERE id = $2 AND server_id = $3',
+            [Date.now(), id, this.serverId])
+            .then(() => {
+              this.broadcastToBrowsers(JSON.stringify({ type: 'subsession.removed', id, sessionName: msg.sessionName }));
+              // Revoke the grants as well, not just the live sockets. Closing
+              // masks coverage (`targetExists` needs `closed_at IS NULL`) but the
+              // rows survive, and the daemon's upsert clears `closed_at` on
+              // re-open — so the same id coming back restored the recipient's
+              // access with no fresh authorization. See revokeSharesForSubSession.
+              void revokeSharesForSubSession(this.db!, { serverId: this.serverId, subSessionId: id, now: Date.now() })
+                .catch((err: unknown) => logger.warn({ err, serverId: this.serverId, subSessionId: id }, 'Failed to revoke shares for closed sub-session'));
+              void this.revalidateShareSocketsForTarget({ kind: 'subsession', serverId: this.serverId, subSessionId: id });
+            })
+            .catch((err) => {
+              logger.error({ err, id, sessionName: msg.sessionName }, 'Failed to persist sub-session close from daemon');
+            });
         }
       }
       return;
@@ -21678,6 +21691,14 @@ export class WsBridge {
         eventId: pushKey,
         ...suppressionFlags,
         ...(eventType === 'ask.question' && hasMobileSocket ? { preserveIosTokenPushOnMobileForeground: true } : {}),
+        ...(eventType === 'ask.question' && msg.liveActivityBridgeOrigin === true
+          ? {
+              liveActivityBridgeOrigin: true,
+              ...(typeof msg.liveActivityWaitToken === 'string' && msg.liveActivityWaitToken
+                ? { liveActivityWaitToken: msg.liveActivityWaitToken }
+                : {}),
+            }
+          : {}),
         data: {
           serverId: this.serverId,
           ...(boundedServerName ? { serverName: boundedServerName } : {}),

@@ -1073,6 +1073,10 @@ export interface PushPayload {
   suppressStreamPush?: boolean;
   suppressDesktopPush?: boolean;
   preserveIosTokenPushOnMobileForeground?: boolean;
+  /** True when dispatched by an in-process WsBridge timeline ask.question handler. */
+  liveActivityBridgeOrigin?: boolean;
+  /** Per-question identity token used to verify the prompt is still active on the bridge before persisting a wait. */
+  liveActivityWaitToken?: string;
 }
 
 export async function getAccessiblePushServerIds(db: Database, userId: string): Promise<string[]> {
@@ -1321,6 +1325,8 @@ export async function dispatchPush(
         data: effectivePayload.data,
         tokenNotificationTypeLists,
         attachAlert: laAttachAlert,
+        ...(effectivePayload.liveActivityBridgeOrigin ? { liveActivityBridgeOrigin: true } : {}),
+        ...(effectivePayload.liveActivityWaitToken ? { liveActivityWaitToken: effectivePayload.liveActivityWaitToken } : {}),
       },
       { sendApnsLiveActivity, relayLiveActivityPush },
     ).catch((err) => {
