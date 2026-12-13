@@ -38,7 +38,9 @@ const ALLOWED_NON_FS_READ_LITERAL_FILES = new Map<string, ReadonlySet<string>>([
   ['src/daemon/file-preview-read-observability.ts', new Set(['stale_read'])],
   ['src/daemon/session-group-clone.ts', new Set(['invalid_request', 'internal_error'])],
   ['web/src/components/CloneSessionGroupDialog.tsx', new Set(['internal_error'])],
+  // iOS native UIPasteControl clipboard paste limit error, alongside SessionControls.tsx (non-fs-read).
   ['web/src/components/SessionControls.tsx', new Set(['file_too_large'])],
+  ['web/src/hooks/useIosNativePasteOverlay.ts', new Set(['file_too_large'])],
 ]);
 
 function collectProductionSources(root: string): string[] {
