@@ -31,8 +31,10 @@ import {
   renderLinuxUserDaemonSystemdTemplate,
   renderPosixPhaseARunnerScript,
   resolveDesktopInstallerVersion,
+  resolveStagedNodeAbiProfile,
   stageDaemonRuntimePayload,
   toDebianVersion,
+  writeControlledNodeStagingMetadata,
   writeDesktopInstallerManifest,
 } from './desktop-installer-shared.mjs';
 
@@ -126,7 +128,7 @@ cp -Rp "$WORK_TMP/payload/daemon-runtime/." "$RELEASE_DIR/"
 chmod -R a+rX,go-w "$RELEASE_DIR" 2>/dev/null || true
 
 if [ -d "$WORK_TMP/payload/controlled-node" ]; then
-  for item in imcodes-node remote-desktop-worker computer-use-helper; do
+  for item in remote-desktop-worker computer-use-helper; do
     if [ -e "$WORK_TMP/payload/controlled-node/$item" ]; then
       rm -rf "$DEST_NODE_ROOT/$item"
       cp -Rp "$WORK_TMP/payload/controlled-node/$item" "$DEST_NODE_ROOT/$item"
@@ -135,7 +137,7 @@ if [ -d "$WORK_TMP/payload/controlled-node" ]; then
 fi
 
 # 3. Execute Phase A compatibility routing + current link + CLI wrapper + autostart + services
-"$RUNNER_PATH" --phase postinstall --probe-runtime-dir "$WORK_TMP/payload/daemon-runtime" "$@"
+"$RUNNER_PATH" --phase postinstall --probe-runtime-dir "$WORK_TMP/payload/daemon-runtime" --staged-node-dir "$WORK_TMP/payload/controlled-node-staging" --staged-default-node "$WORK_TMP/payload/controlled-node/imcodes-node" --node-preserve-in-place "$@"
 exit $?
 __ARCHIVE_BELOW__
 `;
@@ -154,6 +156,8 @@ function parseCliArgs(argv) {
     else if (token === '--runtime-dir') args.runtimeDir = argv[++i];
     else if (token === '--runtime-archive') args.runtimeArchive = argv[++i];
     else if (token === '--node-exe') args.nodeExe = argv[++i];
+    else if (token === '--node-abi') args.nodeAbi = argv[++i];
+    else if (token === '--edge-node-exe') args.edgeNodeExe = argv[++i];
     else if (token === '--remote-desktop-dir') args.remoteDesktopDir = argv[++i];
     else if (token === '--computer-use-dir') args.computerUseDir = argv[++i];
     else if (token === '--out-dir') args.outDir = resolve(argv[++i]);
@@ -205,14 +209,33 @@ export async function buildLinuxInstallers(options) {
     });
 
     const nodeStageDir = join(payloadRoot, 'controlled-node');
+    const nodeStagingDir = join(payloadRoot, 'controlled-node-staging');
     mkdirSync(nodeStageDir, { recursive: true });
     let hasNodeBinary = false;
+    let hasEdgeNodeBinary = false;
+    const defaultNodeAbi = resolveStagedNodeAbiProfile({
+      nodeExePath: options.nodeExe,
+      explicitAbi: options.nodeAbi,
+    });
     if (options.nodeExe && existsSync(options.nodeExe)) {
       const destNodeExe = join(nodeStageDir, 'imcodes-node');
       cpSync(resolve(options.nodeExe), destNodeExe);
       chmodSync(destNodeExe, 0o755);
       hasNodeBinary = true;
     }
+    if (options.edgeNodeExe && existsSync(options.edgeNodeExe)) {
+      mkdirSync(nodeStagingDir, { recursive: true });
+      const destEdgeExe = join(nodeStagingDir, 'imcodes-node-edge');
+      cpSync(resolve(options.edgeNodeExe), destEdgeExe);
+      chmodSync(destEdgeExe, 0o755);
+      hasEdgeNodeBinary = true;
+    }
+    writeControlledNodeStagingMetadata({
+      stagingDir: nodeStagingDir,
+      hasDefault: hasNodeBinary,
+      defaultAbi: defaultNodeAbi,
+      hasEdge: hasEdgeNodeBinary,
+    });
     stagePlatformSidecarDir(
       options.remoteDesktopDir,
       join(nodeStageDir, 'remote-desktop-worker'),
@@ -295,6 +318,9 @@ export async function buildLinuxInstallers(options) {
       const shareDir = join(debStage, 'usr', 'share', 'imcodes');
       mkdirSync(shareDir, { recursive: true });
       writeFileSync(join(shareDir, 'phase-a-runner.sh'), runnerScriptText, { mode: 0o755 });
+      const debNodeStaging = join(shareDir, 'controlled-node-staging');
+      mkdirSync(debNodeStaging, { recursive: true });
+      cpSync(nodeStagingDir, debNodeStaging, { recursive: true });
 
       const debianMetaDir = join(debStage, 'DEBIAN');
       mkdirSync(debianMetaDir, { recursive: true });

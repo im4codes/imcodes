@@ -10,14 +10,18 @@ import {
   rmSync,
   writeFileSync,
 } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import process from 'node:process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
   extractArchiveToDir,
   parseDaemonRuntimeTarget,
 } from './daemon-runtime-artifacts.mjs';
-import { normalizeNodeExeBuildVersion, sha256File } from './node-exe-artifacts.mjs';
+import {
+  NODE_EXE_MANIFEST_SUFFIX,
+  normalizeNodeExeBuildVersion,
+  sha256File,
+} from './node-exe-artifacts.mjs';
 
 const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url));
 export const REPO_ROOT = resolve(SCRIPT_DIR, '..');
@@ -87,6 +91,67 @@ export async function writeDesktopInstallerManifest(artifactPath, details) {
   writeFileSync(tmpPath, `${JSON.stringify(manifest, null, 2)}\n`, 'utf8');
   renameSync(tmpPath, manifestPath);
   return { manifestPath, manifest };
+}
+
+const VALID_STAGED_NODE_ABIS = new Set(['modern', 'linux-glibc217', 'edge']);
+
+export function resolveStagedNodeAbiProfile({ nodeExePath, explicitAbi } = {}) {
+  if (explicitAbi !== undefined && String(explicitAbi).trim() !== '') {
+    const trimmed = String(explicitAbi).trim();
+    if (!VALID_STAGED_NODE_ABIS.has(trimmed)) {
+      throw new Error(`Invalid --node-abi profile: ${trimmed}`);
+    }
+    return trimmed;
+  }
+  if (!nodeExePath) return 'modern';
+  const absExe = resolve(nodeExePath);
+  const manifestPath = `${absExe}${NODE_EXE_MANIFEST_SUFFIX}`;
+  if (existsSync(manifestPath)) {
+    let parsed;
+    try {
+      parsed = JSON.parse(readFileSync(manifestPath, 'utf8'));
+    } catch (err) {
+      throw new Error(
+        `Failed to parse controlled-node manifest ${manifestPath}: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+    const rawProfile = parsed?.artifact?.abiProfile;
+    if (rawProfile === undefined) return 'modern';
+    if (typeof rawProfile === 'string' && VALID_STAGED_NODE_ABIS.has(rawProfile)) {
+      return rawProfile;
+    }
+    throw new Error(`Unsupported abiProfile in ${manifestPath}: ${String(rawProfile)}`);
+  }
+  const fileName = basename(absExe);
+  if (fileName === 'imcodes-node-linux-glibc217') return 'linux-glibc217';
+  if (
+    fileName === 'imcodes-edge'
+    || fileName.startsWith('imcodes-edge-')
+    || fileName.startsWith('imcodes-edge.')
+  ) {
+    return 'edge';
+  }
+  return 'modern';
+}
+
+export function writeControlledNodeStagingMetadata({
+  stagingDir,
+  hasDefault,
+  defaultAbi,
+  hasEdge,
+}) {
+  mkdirSync(stagingDir, { recursive: true });
+  const manifest = {
+    schemaVersion: 1,
+    hasDefault: Boolean(hasDefault),
+    defaultAbi: hasDefault ? defaultAbi : null,
+    hasEdge: Boolean(hasEdge),
+  };
+  writeFileSync(join(stagingDir, 'staged-node.json'), `${JSON.stringify(manifest, null, 2)}\n`, 'utf8');
+  if (hasDefault && defaultAbi) {
+    writeFileSync(join(stagingDir, 'imcodes-node.abi'), `${defaultAbi}\n`, 'utf8');
+  }
+  return manifest;
 }
 
 /**
@@ -304,6 +369,9 @@ ROLLBACK_DIR=""
 SNAPSHOT_DIR=""
 STAGE_ARCHIVE=""
 PROBE_RUNTIME_DIR=""
+STAGED_NODE_DIR=""
+STAGED_DEFAULT_NODE=""
+NODE_ALREADY_UNPACKED=1
 INSTALLER_VERSION=${JSON.stringify(version)}
 PLATFORM=${JSON.stringify(platform)}
 WRAPPER_B64=${JSON.stringify(wrapperB64)}
@@ -325,6 +393,9 @@ while [ $# -gt 0 ]; do
       ;;
     --stage-archive) STAGE_ARCHIVE="$2"; shift 2 ;;
     --probe-runtime-dir) PROBE_RUNTIME_DIR="$2"; shift 2 ;;
+    --staged-node-dir) STAGED_NODE_DIR="$2"; shift 2 ;;
+    --staged-default-node) STAGED_DEFAULT_NODE="$2"; shift 2 ;;
+    --node-preserve-in-place) NODE_ALREADY_UNPACKED=0; shift ;;
     --force-takeover) FORCE_TAKEOVER=1; shift ;;
     --confirm-fda-switch) CONFIRM_FDA_SWITCH=1; shift ;;
     --no-service-control) APPLY_SERVICES=0; shift ;;
@@ -614,6 +685,18 @@ else
   fi
   if [ -z "$SNAPSHOT_DIR" ]; then
     SNAPSHOT_DIR="$NODE_ROOT/installer-rollback-$INSTALLER_VERSION"
+  fi
+fi
+
+if [ -z "$STAGED_NODE_DIR" ]; then
+  if [ -n "$ISOLATED_ROOT" ]; then
+    if [ -d "$ISOLATED_ROOT/controlled-node-staging" ]; then
+      STAGED_NODE_DIR="$ISOLATED_ROOT/controlled-node-staging"
+    fi
+  elif [ "$PLATFORM" = "darwin" ]; then
+    STAGED_NODE_DIR="/Library/Application Support/imcodes/controlled-node-staging"
+  else
+    STAGED_NODE_DIR="/usr/share/imcodes/controlled-node-staging"
   fi
 fi
 
@@ -1994,8 +2077,219 @@ if [ -n "$STAGE_ARCHIVE" ] && [ -f "$STAGE_ARCHIVE" ]; then
   mv "$stage_tmp" "$RELEASE_DIR"
 fi
 
+read_credential_abi_profile() {
+  cred_file="$1"
+  [ -f "$cred_file" ] || { printf 'absent\\n'; return 0; }
+  for node_helper in "$RELEASE_DIR/bin/node" "$CURRENT_LINK/bin/node" "$(command -v node 2>/dev/null || true)"; do
+    [ -n "$node_helper" ] && [ -x "$node_helper" ] || continue
+    parsed_abi="$(IMCODES_CRED_FILE="$cred_file" "$node_helper" -e '
+      const fs = require("node:fs");
+      try {
+        const raw = JSON.parse(fs.readFileSync(process.env.IMCODES_CRED_FILE, "utf8"));
+        if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+          process.stdout.write("abi:unknown");
+        } else if (!Object.prototype.hasOwnProperty.call(raw, "abiProfile") || raw.abiProfile === undefined) {
+          process.stdout.write("abi:modern");
+        } else if (raw.abiProfile === "modern" || raw.abiProfile === "linux-glibc217" || raw.abiProfile === "edge") {
+          process.stdout.write("abi:" + raw.abiProfile);
+        } else {
+          process.stdout.write("abi:unknown");
+        }
+      } catch {
+        process.stdout.write("abi:unknown");
+      }
+    ' 2>/dev/null || true)"
+    case "$parsed_abi" in
+      abi:modern|abi:linux-glibc217|abi:edge|abi:unknown)
+        printf '%s\\n' "\${parsed_abi#abi:}"
+        return 0
+        ;;
+    esac
+  done
+  if command -v python3 >/dev/null 2>&1; then
+    parsed_abi="$(IMCODES_CRED_FILE="$cred_file" python3 -c '
+import json, os, sys
+try:
+  with open(os.environ["IMCODES_CRED_FILE"], "r", encoding="utf-8") as f:
+    raw = json.load(f)
+  if not isinstance(raw, dict):
+    sys.stdout.write("abi:unknown")
+  elif "abiProfile" not in raw:
+    sys.stdout.write("abi:modern")
+  elif raw["abiProfile"] in ("modern", "linux-glibc217", "edge"):
+    sys.stdout.write("abi:" + raw["abiProfile"])
+  else:
+    sys.stdout.write("abi:unknown")
+except Exception:
+  sys.stdout.write("abi:unknown")
+' 2>/dev/null || true)"
+    case "$parsed_abi" in
+      abi:modern|abi:linux-glibc217|abi:edge|abi:unknown)
+        printf '%s\\n' "\${parsed_abi#abi:}"
+        return 0
+        ;;
+    esac
+  fi
+  # No reliable JSON parser available -> fail closed to unknown so existing binary is preserved
+  printf 'unknown\\n'
+}
+
+read_staged_node_manifest_posix() {
+  staging_dir="$1"
+  manifest_file="$staging_dir/staged-node.json"
+  if [ -n "$staging_dir" ] && [ -f "$manifest_file" ]; then
+    for node_helper in "$RELEASE_DIR/bin/node" "$CURRENT_LINK/bin/node" "$(command -v node 2>/dev/null || true)"; do
+      [ -n "$node_helper" ] && [ -x "$node_helper" ] || continue
+      parsed_m="$(IMCODES_STAGE_MANIFEST="$manifest_file" "$node_helper" -e '
+        const fs = require("node:fs");
+        try {
+          const raw = JSON.parse(fs.readFileSync(process.env.IMCODES_STAGE_MANIFEST, "utf8"));
+          if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+            process.stdout.write("manifest:0|unknown|0");
+          } else {
+            const hd = raw.hasDefault === true ? "1" : "0";
+            const he = raw.hasEdge === true ? "1" : "0";
+            const da = (raw.defaultAbi === "modern" || raw.defaultAbi === "linux-glibc217" || raw.defaultAbi === "edge") ? raw.defaultAbi : "unknown";
+            process.stdout.write("manifest:" + hd + "|" + da + "|" + he);
+          }
+        } catch {
+          process.stdout.write("manifest:0|unknown|0");
+        }
+      ' 2>/dev/null || true)"
+      case "$parsed_m" in
+        manifest:*)
+          printf '%s\\n' "\${parsed_m#manifest:}"
+          return 0
+          ;;
+      esac
+    done
+    if command -v python3 >/dev/null 2>&1; then
+      parsed_m="$(IMCODES_STAGE_MANIFEST="$manifest_file" python3 -c '
+import json, os, sys
+try:
+  with open(os.environ["IMCODES_STAGE_MANIFEST"], "r", encoding="utf-8") as f:
+    raw = json.load(f)
+  if not isinstance(raw, dict):
+    sys.stdout.write("manifest:0|unknown|0")
+  else:
+    hd = "1" if raw.get("hasDefault") is True else "0"
+    he = "1" if raw.get("hasEdge") is True else "0"
+    da = raw.get("defaultAbi") if raw.get("defaultAbi") in ("modern", "linux-glibc217", "edge") else "unknown"
+    sys.stdout.write(f"manifest:{hd}|{da}|{he}")
+except Exception:
+  sys.stdout.write("manifest:0|unknown|0")
+' 2>/dev/null || true)"
+      case "$parsed_m" in
+        manifest:*)
+          printf '%s\\n' "\${parsed_m#manifest:}"
+          return 0
+          ;;
+      esac
+    fi
+    printf '0|unknown|0\\n'
+    return 0
+  fi
+  # No staged-node.json present: default ABI from imcodes-node.abi if present (else modern), never authorize unmanifested edge binary
+  fallback_abi="modern"
+  if [ -n "$staging_dir" ] && [ -f "$staging_dir/imcodes-node.abi" ]; then
+    raw_abi="$(tr -d ' \\t\\r\\n' < "$staging_dir/imcodes-node.abi" 2>/dev/null || true)"
+    case "$raw_abi" in
+      modern|linux-glibc217|edge) fallback_abi="$raw_abi" ;;
+      *) fallback_abi="unknown" ;;
+    esac
+  fi
+  printf '1|%s|0\\n' "$fallback_abi"
+}
+
+install_staged_node_bin() {
+  src_bin="$1"
+  dst_bin="$NODE_ROOT/imcodes-node"
+  [ -f "$src_bin" ] || return 1
+  if [ -n "$ISOLATED_ROOT" ]; then
+    assert_safe_isolated_target "$dst_bin" entry
+  fi
+  mkdir -p "$NODE_ROOT"
+  tmp_bin="$dst_bin.stage.tmp.$$"
+  cp -p "$src_bin" "$tmp_bin"
+  chmod 755 "$tmp_bin"
+  mv -f "$tmp_bin" "$dst_bin"
+}
+
+restore_node_bin_from_snapshot() {
+  snap_manifest="$SNAPSHOT_DIR/snapshot.env"
+  dst_bin="$NODE_ROOT/imcodes-node"
+  [ -f "$snap_manifest" ] || return 0
+  if [ -n "$ISOLATED_ROOT" ]; then
+    assert_safe_isolated_target "$dst_bin" entry
+  fi
+  nb_kind="$(grep '^NODE_BIN_KIND=' "$snap_manifest" | cut -d= -f2- || true)"
+  case "$nb_kind" in
+    file)
+      if [ -f "$SNAPSHOT_DIR/files/NODE_BIN" ]; then
+        mkdir -p "$NODE_ROOT"
+        tmp_nb="$dst_bin.restore.tmp.$$"
+        cp -p "$SNAPSHOT_DIR/files/NODE_BIN" "$tmp_nb"
+        mv -f "$tmp_nb" "$dst_bin"
+      fi
+      ;;
+    symlink)
+      nb_sym="$(grep '^NODE_BIN_SYM=' "$snap_manifest" | cut -d= -f2- || true)"
+      if [ -n "$nb_sym" ]; then
+        mkdir -p "$NODE_ROOT"
+        rm -rf "$dst_bin"
+        ln -s "$nb_sym" "$dst_bin"
+      fi
+      ;;
+    absent)
+      rm -rf "$dst_bin"
+      ;;
+  esac
+}
+
+reconcile_controlled_node_binary_posix() {
+  required_abi="$(read_credential_abi_profile "$NODE_ROOT/credential.json")"
+  stage_meta="$(read_staged_node_manifest_posix "$STAGED_NODE_DIR")"
+  stage_has_default="\${stage_meta%%|*}"
+  stage_rest="\${stage_meta#*|}"
+  staged_default_abi="\${stage_rest%%|*}"
+  stage_has_edge="\${stage_rest#*|}"
+
+  default_src=""
+  if [ "$stage_has_default" = "1" ]; then
+    if [ -n "$STAGED_DEFAULT_NODE" ] && [ -f "$STAGED_DEFAULT_NODE" ]; then
+      default_src="$STAGED_DEFAULT_NODE"
+    elif [ -n "$STAGED_NODE_DIR" ] && [ -f "$STAGED_NODE_DIR/imcodes-node" ]; then
+      default_src="$STAGED_NODE_DIR/imcodes-node"
+    fi
+  fi
+
+  edge_src=""
+  if [ "$stage_has_edge" = "1" ] && [ -n "$STAGED_NODE_DIR" ] && [ -f "$STAGED_NODE_DIR/imcodes-node-edge" ]; then
+    edge_src="$STAGED_NODE_DIR/imcodes-node-edge"
+  fi
+
+  if [ "$required_abi" = "absent" ] || { [ "$staged_default_abi" != "unknown" ] && [ "$required_abi" = "$staged_default_abi" ]; }; then
+    if [ -n "$default_src" ]; then
+      install_staged_node_bin "$default_src"
+    fi
+    return 0
+  fi
+
+  if [ "$required_abi" = "edge" ] && [ -n "$edge_src" ]; then
+    install_staged_node_bin "$edge_src"
+    echo "INFO: installed edge controlled-node binary matching credential.json abiProfile=edge" >&2
+    return 0
+  fi
+
+  echo "INFO: preserving existing imcodes-node (credential.json abiProfile=$required_abi; stagedDefaultAbi=$staged_default_abi)" >&2
+  if [ "$NODE_ALREADY_UNPACKED" -eq 1 ]; then
+    restore_node_bin_from_snapshot
+  fi
+}
+
 # Never overwrite existing credential.json, server.json, or *.sqlite
 mkdir -p "$RUNTIME_ROOT/releases" "$NODE_ROOT"
+reconcile_controlled_node_binary_posix
 mkdir_for_target_user "$USER_STATE_DIR"
 if [ -d "$RELEASE_DIR" ]; then
   rm -rf "$CURRENT_LINK"

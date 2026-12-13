@@ -32,7 +32,9 @@ import {
   renderMacosControlledNodeWatchdogLaunchDaemonPlist,
   renderPosixPhaseARunnerScript,
   resolveDesktopInstallerVersion,
+  resolveStagedNodeAbiProfile,
   stageDaemonRuntimePayload,
+  writeControlledNodeStagingMetadata,
   writeDesktopInstallerManifest,
 } from './desktop-installer-shared.mjs';
 import { signInstallerPackage } from './macos-release-signing.mjs';
@@ -148,6 +150,12 @@ export async function stageMacosInstallerTree(options) {
   });
 
   let hasNodeBinary = false;
+  let hasEdgeNodeBinary = false;
+  const defaultNodeAbi = resolveStagedNodeAbiProfile({
+    nodeExePath: options.nodeExe,
+    explicitAbi: options.nodeAbi,
+  });
+  const macStagingDir = join(runtimeRoot, 'Library', 'Application Support', 'imcodes', 'controlled-node-staging');
   if (options.nodeExe && existsSync(options.nodeExe)) {
     const nodeSupportDir = join(runtimeRoot, 'Library', 'Application Support', 'imcodes-node');
     const launchDaemonsDir = join(runtimeRoot, 'Library', 'LaunchDaemons');
@@ -185,6 +193,19 @@ export async function stageMacosInstallerTree(options) {
       'utf8',
     );
   }
+  if (options.edgeNodeExe && existsSync(options.edgeNodeExe)) {
+    mkdirSync(macStagingDir, { recursive: true });
+    const destEdgeExe = join(macStagingDir, 'imcodes-node-edge');
+    cpSync(resolve(options.edgeNodeExe), destEdgeExe);
+    chmodSync(destEdgeExe, 0o755);
+    hasEdgeNodeBinary = true;
+  }
+  writeControlledNodeStagingMetadata({
+    stagingDir: macStagingDir,
+    hasDefault: hasNodeBinary,
+    defaultAbi: defaultNodeAbi,
+    hasEdge: hasEdgeNodeBinary,
+  });
 
   // 2. Component scripts (preinstall / postinstall)
   const scriptsDir = join(stageDir, 'runtime-scripts');
@@ -418,6 +439,8 @@ function parseCliArgs(argv) {
     else if (token === '--runtime-archive') args.runtimeArchive = argv[++i];
     else if (token === '--app-bundle') args.appBundle = argv[++i];
     else if (token === '--node-exe') args.nodeExe = argv[++i];
+    else if (token === '--node-abi') args.nodeAbi = argv[++i];
+    else if (token === '--edge-node-exe') args.edgeNodeExe = argv[++i];
     else if (token === '--remote-desktop-dir') args.remoteDesktopDir = argv[++i];
     else if (token === '--computer-use-dir') args.computerUseDir = argv[++i];
     else if (token === '--out-dir') args.outDir = resolve(argv[++i]);

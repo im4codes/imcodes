@@ -27,6 +27,7 @@ import {
   loadImcodesStateDirName,
   REPO_ROOT,
   resolveDesktopInstallerVersion,
+  resolveStagedNodeAbiProfile,
   stageDaemonRuntimePayload,
   writeDesktopInstallerManifest,
 } from './desktop-installer-shared.mjs';
@@ -47,6 +48,8 @@ export function renderWindowsPhaseAInstallerPs1({ version, cliWrapperContent, mi
   [string]$StartMenuShortcutPath = '',
   [string]$DesktopShortcutPath = '',
   [string]$SnapshotDir = '',
+  [string]$StagedNodeDir = '',
+  [string]$DefaultNodeAbi = 'modern',
   [string]$StagedCliWrapper = '',
   [string]$MinimumRuntimeVersion = ${JSON.stringify(minVersion)},
   [string]$TrustedSignerSha256 = ${JSON.stringify(trustedSignerSha256)},
@@ -60,6 +63,7 @@ export function renderWindowsPhaseAInstallerPs1({ version, cliWrapperContent, mi
   [switch]$ForceTakeover,
   [switch]$AllowSystemRoot,
   [switch]$ApplyServices,
+  [switch]$AllowStagedEdgeNode,
   [switch]$SkipOpenCode
 )
 
@@ -1201,6 +1205,84 @@ function Sync-WindowsAideskShortcut([string]$ShortcutPath, [string]$TargetExe, [
   } catch {}
 }
 
+function Get-ControlledNodeCredentialAbi([string]$TargetNodeRoot) {
+  $credPath = Join-Path $TargetNodeRoot 'credential.json'
+  if (-not (Test-Path -LiteralPath $credPath -PathType Leaf)) {
+    return 'absent'
+  }
+  try {
+    $rawText = [System.IO.File]::ReadAllText($credPath, [System.Text.Encoding]::UTF8)
+    $cred = $rawText | ConvertFrom-Json
+    if ($null -eq $cred -or -not ($cred -is [System.Management.Automation.PSCustomObject] -or $cred -is [System.Collections.IDictionary])) {
+      return 'unknown'
+    }
+    if ($cred -is [System.Collections.IDictionary]) {
+      if (-not $cred.Contains('abiProfile')) { return 'modern' }
+      $val = $cred['abiProfile']
+    } else {
+      $prop = $cred.PSObject.Properties['abiProfile']
+      if ($null -eq $prop) { return 'modern' }
+      $val = $prop.Value
+    }
+    if (-not ($val -is [string])) { return 'unknown' }
+    if ($val -ceq 'modern' -or $val -ceq 'linux-glibc217' -or $val -ceq 'edge') {
+      return $val
+    }
+    return 'unknown'
+  } catch {
+    Write-InstallerLog ("WARNING: unreadable or invalid credential.json abiProfile at $credPath; preserving existing imcodes-node.exe")
+    return 'unknown'
+  }
+}
+
+function Install-ControlledNodeBinary {
+  if ([string]::IsNullOrWhiteSpace($StagedNodeDir) -or -not (Test-Path -LiteralPath $StagedNodeDir -PathType Container)) {
+    return
+  }
+  $targetExe = Join-Path $NodeRoot 'imcodes-node.exe'
+  Assert-SafeTargetPath $targetExe $RealProfile -EntryMode
+  $requiredAbi = Get-ControlledNodeCredentialAbi $NodeRoot
+  $defaultStagedExe = Join-Path $StagedNodeDir 'imcodes-node.exe'
+  $edgeStagedExe = Join-Path $StagedNodeDir 'imcodes-node-edge.exe'
+  $effectiveDefaultAbi = if ($DefaultNodeAbi -ceq 'modern' -or $DefaultNodeAbi -ceq 'linux-glibc217' -or $DefaultNodeAbi -ceq 'edge') { $DefaultNodeAbi } else { 'unknown' }
+  $selectedSource = ''
+  if ($requiredAbi -eq 'absent') {
+    if ($effectiveDefaultAbi -ne 'unknown' -and (Test-Path -LiteralPath $defaultStagedExe -PathType Leaf)) {
+      $selectedSource = $defaultStagedExe
+    }
+  } elseif ($requiredAbi -ceq 'edge') {
+    if ($AllowStagedEdgeNode -and (Test-Path -LiteralPath $edgeStagedExe -PathType Leaf)) {
+      $selectedSource = $edgeStagedExe
+    } elseif ($effectiveDefaultAbi -ceq 'edge' -and (Test-Path -LiteralPath $defaultStagedExe -PathType Leaf)) {
+      $selectedSource = $defaultStagedExe
+    }
+  } elseif ($effectiveDefaultAbi -ne 'unknown' -and $requiredAbi -ceq $effectiveDefaultAbi) {
+    if (Test-Path -LiteralPath $defaultStagedExe -PathType Leaf) {
+      $selectedSource = $defaultStagedExe
+    }
+  }
+  if ([string]::IsNullOrWhiteSpace($selectedSource)) {
+    Write-InstallerLog ("Preserving existing imcodes-node.exe untouched (credentialAbi=$requiredAbi stagedDefaultAbi=$effectiveDefaultAbi allowEdge=$([bool]$AllowStagedEdgeNode) targetExists=$(Test-Path -LiteralPath $targetExe -PathType Leaf))")
+    return
+  }
+  New-Item -ItemType Directory -Force -Path $NodeRoot | Out-Null
+  $tmpExe = "$targetExe.tmp.$PID." + [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+  try {
+    Copy-Item -LiteralPath $selectedSource -Destination $tmpExe -Force
+    if (Test-Path -LiteralPath $targetExe) {
+      $existingItem = Get-Item -LiteralPath $targetExe -Force -ErrorAction SilentlyContinue
+      if ($existingItem -and ($existingItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint)) {
+        Remove-Item -LiteralPath $targetExe -Force
+      }
+    }
+    Move-Item -LiteralPath $tmpExe -Destination $targetExe -Force
+    Write-InstallerLog ("Installed controlled-node binary source=$selectedSource target=$targetExe credentialAbi=$requiredAbi")
+  } catch {
+    Remove-Item -LiteralPath $tmpExe -Force -ErrorAction SilentlyContinue
+    throw
+  }
+}
+
 function Register-WindowsServices($Plan, [bool]$RestartDaemon) {
   $nodeExe = Join-Path $NodeRoot 'imcodes-node.exe'
   if (Test-Path -LiteralPath $nodeExe -PathType Leaf) {
@@ -2023,6 +2105,9 @@ if ($plan.cleanExpiredTempArtifacts) {
   }
 }
 
+# 2b. Reconcile imcodes-node.exe respecting credential.json abiProfile
+Install-ControlledNodeBinary
+
 # 3. Point daemon-runtime\\current to releases\\<ver> when staged
 if (Test-Path -LiteralPath $ReleaseDir -PathType Container) {
   Remove-PathSafely $CurrentDir
@@ -2231,6 +2316,8 @@ export function renderWindowsInnoSetupIss({
   stageDirRelative = 'stage',
   outputBaseFilename,
   hasNodeExe = false,
+  defaultNodeAbi = 'modern',
+  hasEdgeNodeExe = false,
   hasRemoteDesktop = false,
   hasComputerUse = false,
   hasLocalUi = false,
@@ -2248,7 +2335,24 @@ export function renderWindowsInnoSetupIss({
   }
   if (hasNodeExe) {
     filesEntries.push(
-      `Source: "${stageDirRelative}\\controlled-node\\imcodes-node.exe"; DestDir: "{code:GetNodeRoot}"; Flags: ignoreversion`,
+      `Source: "${stageDirRelative}\\controlled-node\\imcodes-node.exe"; DestDir: "{code:GetNodeRoot}"; Flags: ignoreversion; Check: IsIsolatedInstall`,
+      `Source: "${stageDirRelative}\\controlled-node\\imcodes-node.exe"; DestDir: "{app}\\controlled-node-staging"; Flags: ignoreversion; Check: IsNotIsolatedInstall`,
+    );
+  }
+  if (hasEdgeNodeExe) {
+    filesEntries.push(
+      `Source: "${stageDirRelative}\\controlled-node-staging\\imcodes-node-edge.exe"; DestDir: "{app}\\controlled-node-staging"; Flags: ignoreversion; Check: IsNotIsolatedInstall`,
+    );
+  }
+  const installDeleteEntries = [];
+  if (!hasNodeExe) {
+    installDeleteEntries.push(
+      `Type: files; Name: "{app}\\controlled-node-staging\\imcodes-node.exe"; Check: IsNotIsolatedInstall`,
+    );
+  }
+  if (!hasEdgeNodeExe) {
+    installDeleteEntries.push(
+      `Type: files; Name: "{app}\\controlled-node-staging\\imcodes-node-edge.exe"; Check: IsNotIsolatedInstall`,
     );
   }
   if (hasRemoteDesktop) {
@@ -2302,10 +2406,10 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Files]
 ${filesEntries.join('\n')}
-
+${installDeleteEntries.length > 0 ? `\n[InstallDelete]\n${installDeleteEntries.join('\n')}\n` : ''}
 [Run]
 Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\\imcodes-windows-installer.ps1"" -Mode InstallOpenCode -AllowSystemRoot -Version ""${version}"" -RuntimeRoot ""{commonpf}\\IM.codes\\daemon-runtime"""; Flags: runhidden waituntilterminated runasoriginaluser; Check: IsNotIsolatedInstall
-Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\\imcodes-windows-installer.ps1"" -Mode PostInstall -AllowSystemRoot -SkipOpenCode -ApplyServices -Version ""${version}"" -RuntimeRoot ""{commonpf}\\IM.codes\\daemon-runtime"" -NodeRoot ""{commonappdata}\\imcodes-node"" -CliWrapperPath ""{localappdata}\\imcodes\\bin\\imcodes.cmd"" -StagedCliWrapper ""{app}\\imcodes.cmd.staged"" -LogPath ""{commonappdata}\\imcodes-node\\installer-postinstall.log"""; Flags: runhidden waituntilterminated; Check: IsNotIsolatedInstall
+Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\\imcodes-windows-installer.ps1"" -Mode PostInstall -AllowSystemRoot -SkipOpenCode -ApplyServices -Version ""${version}"" -RuntimeRoot ""{commonpf}\\IM.codes\\daemon-runtime"" -NodeRoot ""{commonappdata}\\imcodes-node"" -CliWrapperPath ""{localappdata}\\imcodes\\bin\\imcodes.cmd"" -StartMenuShortcutPath ""{userprograms}\\aiDesk.to by IM.codes.lnk"" -DesktopShortcutPath ""{userdesktop}\\aiDesk.to by IM.codes.lnk"" -StagedNodeDir ""{app}\\controlled-node-staging"" -DefaultNodeAbi ""${defaultNodeAbi}""${hasEdgeNodeExe ? ' -AllowStagedEdgeNode' : ''} -StagedCliWrapper ""{app}\\imcodes.cmd.staged"" -LogPath ""{commonappdata}\\imcodes-node\\installer-postinstall.log"""; Flags: runhidden waituntilterminated; Check: IsNotIsolatedInstall
 Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\\imcodes-windows-installer.ps1"" -Mode PostInstall -SkipOpenCode -Version ""${version}"" -IsolatedRoot ""{code:GetIsolatedRoot}"" -HomeDir ""{code:GetIsolatedHomeDir}"" -StagedCliWrapper ""{app}\\imcodes.cmd.staged"" -LogPath ""{code:GetNodeRoot}\\installer-postinstall.log"""; Flags: runhidden waituntilterminated; Check: IsIsolatedInstall
 
 [UninstallRun]
@@ -2473,7 +2577,7 @@ begin
     if IsIsolatedInstall() then begin
       Args := '-NoProfile -ExecutionPolicy Bypass -File "' + PsScriptPath + '" -Mode PreInstall -Version "${version}" -IsolatedRoot "' + GetIsolatedRoot('') + '" -HomeDir "' + GetIsolatedHomeDir('') + '" -LogPath "' + LogFilePath + '"';
     end else begin
-      Args := '-NoProfile -ExecutionPolicy Bypass -File "' + PsScriptPath + '" -Mode PreInstall -AllowSystemRoot -ApplyServices -Version "${version}" -RuntimeRoot "' + ExpandConstant('{commonpf}\\IM.codes\\daemon-runtime') + '" -NodeRoot "' + ExpandConstant('{commonappdata}\\imcodes-node') + '" -CliWrapperPath "' + ExpandConstant('{localappdata}\\imcodes\\bin\\imcodes.cmd') + '" -LogPath "' + LogFilePath + '"';
+      Args := '-NoProfile -ExecutionPolicy Bypass -File "' + PsScriptPath + '" -Mode PreInstall -AllowSystemRoot -ApplyServices -Version "${version}" -RuntimeRoot "' + ExpandConstant('{commonpf}\\IM.codes\\daemon-runtime') + '" -NodeRoot "' + ExpandConstant('{commonappdata}\\imcodes-node') + '" -CliWrapperPath "' + ExpandConstant('{localappdata}\\imcodes\\bin\\imcodes.cmd') + '" -StartMenuShortcutPath "' + ExpandConstant('{userprograms}\\aiDesk.to by IM.codes.lnk') + '" -DesktopShortcutPath "' + ExpandConstant('{userdesktop}\\aiDesk.to by IM.codes.lnk') + '" -LogPath "' + LogFilePath + '"';
     end;
     if not Exec('powershell.exe', Args, '', SW_HIDE, ewWaitUntilTerminated, ResultCode) or (ResultCode <> 0) then begin
       LogTail := ReadInstallerLogTail(LogFilePath);
@@ -2604,17 +2708,28 @@ export async function buildWindowsInstaller(options) {
     });
 
     const nodeStage = join(stageDir, 'controlled-node');
+    const nodeStaging = join(stageDir, 'controlled-node-staging');
     mkdirSync(nodeStage, { recursive: true });
     writeFileSync(join(nodeStage, 'aidesk.ico'), await buildIco());
     const hasAideskIcon = true;
     let hasNodeExe = false;
+    let hasEdgeNodeExe = false;
     let hasRemoteDesktop = false;
     let hasComputerUse = false;
     let hasLocalUi = false;
+    const defaultNodeAbi = resolveStagedNodeAbiProfile({
+      nodeExePath: options.nodeExe,
+      explicitAbi: options.nodeAbi,
+    });
 
     if (options.nodeExe && existsSync(options.nodeExe)) {
       cpSync(resolve(options.nodeExe), join(nodeStage, 'imcodes-node.exe'));
       hasNodeExe = true;
+    }
+    if (options.edgeNodeExe && existsSync(options.edgeNodeExe)) {
+      mkdirSync(nodeStaging, { recursive: true });
+      cpSync(resolve(options.edgeNodeExe), join(nodeStaging, 'imcodes-node-edge.exe'));
+      hasEdgeNodeExe = true;
     }
     if (options.remoteDesktopDir && existsSync(options.remoteDesktopDir)) {
       const resolvedRdDir = resolve(options.remoteDesktopDir);
@@ -2659,6 +2774,8 @@ export async function buildWindowsInstaller(options) {
       stageDirRelative: 'stage',
       outputBaseFilename: `imcodes-desktop-${version}-win32-${arch}`,
       hasNodeExe,
+      defaultNodeAbi,
+      hasEdgeNodeExe,
       hasRemoteDesktop,
       hasComputerUse,
       hasLocalUi,
@@ -2746,6 +2863,8 @@ export function parseCliArgs(argv) {
     else if (token === '--runtime-dir') args.runtimeDir = argv[++i];
     else if (token === '--runtime-archive') args.runtimeArchive = argv[++i];
     else if (token === '--node-exe') args.nodeExe = argv[++i];
+    else if (token === '--node-abi') args.nodeAbi = argv[++i];
+    else if (token === '--edge-node-exe') args.edgeNodeExe = argv[++i];
     else if (token === '--remote-desktop-dir') args.remoteDesktopDir = argv[++i];
     else if (token === '--computer-use-dir') args.computerUseDir = argv[++i];
     else if (token === '--local-ui-dir') args.localUiDir = argv[++i];

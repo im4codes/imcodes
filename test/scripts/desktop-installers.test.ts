@@ -4093,4 +4093,617 @@ chmod 755 "$home_arg/.codex/bin/codex" "$home_arg/.local/bin/claude"
       expect(res.toLowerCase()).toContain('.local\\bin');
     }
   });
+
+  it('preserves non-matching abiProfile binaries in place (same inode/mtime/symlink), rejects corrupt/non-object credentials without parser, respects real nodeAbi, and upgrades edge when --edge-node-exe is staged on Linux .sh and .deb', async () => {
+    const root = makeTempDir('imcodes-abi-preserve-');
+    const linuxRt = createFakeRuntimeDir(root, 'linux', '1.0.0');
+    const modernNodeBin = join(root, 'imcodes-node-modern');
+    const edgeNodeBin = join(root, 'imcodes-node-edge');
+    const glibcNodeBin = join(root, 'imcodes-node-linux-glibc217');
+    writeFileSync(modernNodeBin, '#!/bin/sh\necho MODERN_NODE_1_0_0\n', { mode: 0o755 });
+    writeFileSync(edgeNodeBin, '#!/bin/sh\necho EDGE_NODE_1_0_0\n', { mode: 0o755 });
+    writeFileSync(glibcNodeBin, '#!/bin/sh\necho GLIBC217_NODE_1_0_0\n', { mode: 0o755 });
+
+    // 1. Standard Linux installer without --edge-node-exe preserves existing edge, linux-glibc217, corrupt, and non-object credential.json binaries IN PLACE (no rewrite)
+    const stdOutDir = join(root, 'out-std');
+    const stdBuilt = await buildLinuxInstallers({
+      arch: 'x64',
+      version: '1.0.0',
+      runtimeDir: linuxRt,
+      nodeExe: modernNodeBin,
+      outDir: stdOutDir,
+      skipDeb: !HAS_DPKG_DEB,
+    });
+
+    for (const [label, credBody] of [
+      ['edge', '{"nodeId":"1111111111","token":"t","abiProfile":"edge"}'],
+      ['glibc217', '{"nodeId":"2222222222","token":"t","abiProfile":"linux-glibc217"}'],
+      ['corrupt', '{corrupt-json'],
+      ['scalar', '"edge"'],
+      ['array', '["edge"]'],
+      ['nullabi', '{"nodeId":"1","abiProfile":null}'],
+    ] as const) {
+      const iso = join(root, `iso-sh-${label}`);
+      const home = join(root, `home-sh-${label}`);
+      mkdirSync(join(iso, 'controlled-node'), { recursive: true });
+      mkdirSync(home, { recursive: true });
+      const existingNode = join(iso, 'controlled-node', 'imcodes-node');
+      const sentinelContent = `#!/bin/sh\necho EXISTING_${label.toUpperCase()}\n`;
+      writeFileSync(existingNode, sentinelContent, { mode: 0o755 });
+      const fixedPast = new Date(Date.now() - 120_000);
+      utimesSync(existingNode, fixedPast, fixedPast);
+      const beforeStat = lstatSync(existingNode);
+      writeFileSync(join(iso, 'controlled-node', 'credential.json'), credBody, 'utf8');
+
+      const out = execFileSync(
+        stdBuilt.shPath,
+        ['--isolated-root', iso, '--home', home, '--no-service-control'],
+        { env: { ...process.env, IMCODES_SKIP_AGENT_CLIS: '1' }, encoding: 'utf8' },
+      );
+      expect(out).toContain('INSTALL_OK');
+      const afterStat = lstatSync(existingNode);
+      expect(afterStat.ino).toBe(beforeStat.ino);
+      expect(afterStat.mtimeMs).toBe(beforeStat.mtimeMs);
+      expect(readFileSync(existingNode, 'utf8')).toBe(sentinelContent);
+    }
+
+    // Existing symlinked imcodes-node on ABI mismatch must NOT be removed/recreated by .sh
+    {
+      const isoSym = join(root, 'iso-sh-sym-edge');
+      const homeSym = join(root, 'home-sh-sym-edge');
+      mkdirSync(join(isoSym, 'controlled-node'), { recursive: true });
+      mkdirSync(homeSym, { recursive: true });
+      const symTarget = join(isoSym, 'controlled-node', 'imcodes-edge-real');
+      writeFileSync(symTarget, '#!/bin/sh\necho SYMLINK_EDGE\n', { mode: 0o755 });
+      const existingLink = join(isoSym, 'controlled-node', 'imcodes-node');
+      symlinkSync(symTarget, existingLink);
+      writeFileSync(
+        join(isoSym, 'controlled-node', 'credential.json'),
+        '{"nodeId":"sym1","token":"t","abiProfile":"edge"}',
+        'utf8',
+      );
+      const beforeLinkStat = lstatSync(existingLink);
+      execFileSync(
+        stdBuilt.shPath,
+        ['--isolated-root', isoSym, '--home', homeSym, '--no-service-control'],
+        { env: { ...process.env, IMCODES_SKIP_AGENT_CLIS: '1' }, encoding: 'utf8' },
+      );
+      const afterLinkStat = lstatSync(existingLink);
+      expect(afterLinkStat.isSymbolicLink()).toBe(true);
+      expect(afterLinkStat.ino).toBe(beforeLinkStat.ino);
+      expect(readlinkSync(existingLink)).toBe(symTarget);
+    }
+
+    // Nested metadata.abiProfile without top-level abiProfile resolves to modern (NOT edge) and upgrades normally
+    {
+      const isoNested = join(root, 'iso-sh-nested');
+      const homeNested = join(root, 'home-sh-nested');
+      mkdirSync(join(isoNested, 'controlled-node'), { recursive: true });
+      mkdirSync(homeNested, { recursive: true });
+      const existingNode = join(isoNested, 'controlled-node', 'imcodes-node');
+      writeFileSync(existingNode, '#!/bin/sh\necho OLD_MODERN\n', { mode: 0o755 });
+      writeFileSync(
+        join(isoNested, 'controlled-node', 'credential.json'),
+        '{"nodeId":"3333333333","metadata":{"abiProfile":"edge"}}',
+        'utf8',
+      );
+      execFileSync(stdBuilt.shPath, ['--isolated-root', isoNested, '--home', homeNested, '--no-service-control'], {
+        env: { ...process.env, IMCODES_SKIP_AGENT_CLIS: '1' },
+        encoding: 'utf8',
+      });
+      expect(readFileSync(existingNode, 'utf8')).toContain('MODERN_NODE_1_0_0');
+    }
+
+    // Legacy modern credential.json with linux-glibc217 --node-exe must preserve modern binary instead of mislabeling glibc217 as modern
+    const glibcBuilt = await buildLinuxInstallers({
+      arch: 'x64',
+      version: '1.0.0',
+      runtimeDir: linuxRt,
+      nodeExe: glibcNodeBin,
+      outDir: join(root, 'out-glibc'),
+      skipDeb: true,
+    });
+    {
+      const isoModKeep = join(root, 'iso-sh-modern-vs-glibc');
+      const homeModKeep = join(root, 'home-sh-modern-vs-glibc');
+      mkdirSync(join(isoModKeep, 'controlled-node'), { recursive: true });
+      mkdirSync(homeModKeep, { recursive: true });
+      const existingNode = join(isoModKeep, 'controlled-node', 'imcodes-node');
+      writeFileSync(existingNode, '#!/bin/sh\necho KEEP_MODERN\n', { mode: 0o755 });
+      const beforeStat = lstatSync(existingNode);
+      writeFileSync(join(isoModKeep, 'controlled-node', 'credential.json'), '{"nodeId":"m1","token":"t"}', 'utf8');
+      execFileSync(glibcBuilt.shPath, ['--isolated-root', isoModKeep, '--home', homeModKeep, '--no-service-control'], {
+        env: { ...process.env, IMCODES_SKIP_AGENT_CLIS: '1' },
+        encoding: 'utf8',
+      });
+      expect(lstatSync(existingNode).ino).toBe(beforeStat.ino);
+      expect(readFileSync(existingNode, 'utf8')).toBe('#!/bin/sh\necho KEEP_MODERN\n');
+
+      // Same glibc217 installer DOES upgrade a linux-glibc217 node
+      const isoGlibcUpgrade = join(root, 'iso-sh-glibc-upgrade');
+      const homeGlibcUpgrade = join(root, 'home-sh-glibc-upgrade');
+      mkdirSync(join(isoGlibcUpgrade, 'controlled-node'), { recursive: true });
+      mkdirSync(homeGlibcUpgrade, { recursive: true });
+      const upgradeGlibcPath = join(isoGlibcUpgrade, 'controlled-node', 'imcodes-node');
+      writeFileSync(upgradeGlibcPath, '#!/bin/sh\necho OLD_GLIBC217\n', { mode: 0o755 });
+      writeFileSync(
+        join(isoGlibcUpgrade, 'controlled-node', 'credential.json'),
+        '{"nodeId":"g1","token":"t","abiProfile":"linux-glibc217"}',
+        'utf8',
+      );
+      execFileSync(glibcBuilt.shPath, ['--isolated-root', isoGlibcUpgrade, '--home', homeGlibcUpgrade, '--no-service-control'], {
+        env: { ...process.env, IMCODES_SKIP_AGENT_CLIS: '1' },
+        encoding: 'utf8',
+      });
+      expect(readFileSync(upgradeGlibcPath, 'utf8')).toContain('GLIBC217_NODE_1_0_0');
+    }
+
+    // 2. Linux installer WITH --edge-node-exe upgrades abiProfile=edge and supports rollback
+    const edgeOutDir = join(root, 'out-edge');
+    const edgeBuilt = await buildLinuxInstallers({
+      arch: 'x64',
+      version: '1.0.0',
+      runtimeDir: linuxRt,
+      nodeExe: modernNodeBin,
+      edgeNodeExe: edgeNodeBin,
+      outDir: edgeOutDir,
+      skipDeb: !HAS_DPKG_DEB,
+    });
+
+    const isoUpgrade = join(root, 'iso-sh-edge-upgrade');
+    const homeUpgrade = join(root, 'home-sh-edge-upgrade');
+    mkdirSync(join(isoUpgrade, 'controlled-node'), { recursive: true });
+    mkdirSync(homeUpgrade, { recursive: true });
+    const upgradeNodePath = join(isoUpgrade, 'controlled-node', 'imcodes-node');
+    const oldEdgeContent = '#!/bin/sh\necho OLD_EDGE\n';
+    writeFileSync(upgradeNodePath, oldEdgeContent, { mode: 0o755 });
+    writeFileSync(
+      join(isoUpgrade, 'controlled-node', 'credential.json'),
+      '{"nodeId":"4444444444","token":"t","abiProfile":"edge"}',
+      'utf8',
+    );
+    execFileSync(
+      edgeBuilt.shPath,
+      ['--isolated-root', isoUpgrade, '--home', homeUpgrade, '--no-service-control'],
+      { env: { ...process.env, IMCODES_SKIP_AGENT_CLIS: '1' }, encoding: 'utf8' },
+    );
+    expect(readFileSync(upgradeNodePath, 'utf8')).toContain('EDGE_NODE_1_0_0');
+    execFileSync(
+      edgeBuilt.shPath,
+      ['--isolated-root', isoUpgrade, '--home', homeUpgrade, '--rollback', join(isoUpgrade, 'rollback-snapshot')],
+      { env: { ...process.env, IMCODES_SKIP_AGENT_CLIS: '1' }, encoding: 'utf8' },
+    );
+    expect(readFileSync(upgradeNodePath, 'utf8')).toBe(oldEdgeContent);
+
+    if (HAS_DPKG_DEB && stdBuilt.debPath && edgeBuilt.debPath) {
+      const debContents = execFileSync('dpkg-deb', ['--contents', edgeBuilt.debPath], { encoding: 'utf8' });
+      expect(debContents).toContain('./var/lib/imcodes-node/imcodes-node');
+      expect(debContents).toContain('./usr/share/imcodes/controlled-node-staging/imcodes-node.abi');
+      expect(debContents).toContain('./usr/share/imcodes/controlled-node-staging/imcodes-node-edge');
+
+      // Simulate dpkg preinst -> Payload unpack overwrite -> postinst for standard .deb (preserves edge)
+      const debExtract = join(root, 'deb-extract-std');
+      const debControl = join(root, 'deb-control-std');
+      execFileSync('dpkg-deb', ['-x', stdBuilt.debPath, debExtract]);
+      execFileSync('dpkg-deb', ['-e', stdBuilt.debPath, debControl]);
+      const isoDeb = join(root, 'iso-deb-edge');
+      const homeDeb = join(root, 'home-deb-edge');
+      mkdirSync(join(isoDeb, 'controlled-node'), { recursive: true });
+      mkdirSync(homeDeb, { recursive: true });
+      const debNodePath = join(isoDeb, 'controlled-node', 'imcodes-node');
+      const debOldEdge = '#!/bin/sh\necho DEB_OLD_EDGE\n';
+      writeFileSync(debNodePath, debOldEdge, { mode: 0o755 });
+      writeFileSync(
+        join(isoDeb, 'controlled-node', 'credential.json'),
+        '{"nodeId":"6666666666","token":"t","abiProfile":"edge"}',
+        'utf8',
+      );
+      execFileSync(
+        '/bin/sh',
+        [join(debControl, 'preinst'), '--isolated-root', isoDeb, '--home', homeDeb, '--no-service-control'],
+        { env: { ...process.env, IMCODES_SKIP_AGENT_CLIS: '1' }, encoding: 'utf8' },
+      );
+      mkdirSync(join(isoDeb, 'daemon-runtime', 'releases', '1.0.0'), { recursive: true });
+      execFileSync('cp', ['-Rp', `${join(debExtract, 'opt', 'imcodes', 'daemon-runtime', 'releases', '1.0.0')}/.`, join(isoDeb, 'daemon-runtime', 'releases', '1.0.0')]);
+      execFileSync('cp', ['-Rp', `${join(debExtract, 'usr', 'share', 'imcodes', 'controlled-node-staging')}`, join(isoDeb, 'controlled-node-staging')]);
+      writeFileSync(debNodePath, readFileSync(join(debExtract, 'var', 'lib', 'imcodes-node', 'imcodes-node')));
+      execFileSync(
+        '/bin/sh',
+        [
+          join(debExtract, 'usr', 'share', 'imcodes', 'phase-a-runner.sh'),
+          '--phase',
+          'postinst',
+          '--isolated-root',
+          isoDeb,
+          '--home',
+          homeDeb,
+          '--probe-runtime-dir',
+          join(isoDeb, 'daemon-runtime', 'releases', '1.0.0'),
+          '--no-service-control',
+        ],
+        { env: { ...process.env, IMCODES_SKIP_AGENT_CLIS: '1' }, encoding: 'utf8' },
+      );
+      expect(readFileSync(debNodePath, 'utf8')).toBe(debOldEdge);
+    }
+  }, 60_000);
+
+  it('fails closed to unknown in POSIX runner when no JSON parser is available on PATH (preserving existing imcodes-node)', () => {
+    const root = makeTempDir('imcodes-posix-noparser-');
+    const fakeRt = createFakeRuntimeDir(root, 'linux', '1.0.0');
+    const runnerPath = join(root, 'phase-a-runner.sh');
+    writeFileSync(
+      runnerPath,
+      renderPosixPhaseARunnerScript({ platform: 'linux', version: '1.0.0', cliWrapperContent: '#!/bin/sh\n' }),
+      { mode: 0o755 },
+    );
+
+    const stagedDefault = join(root, 'staged-modern');
+    const stagingDir = join(root, 'controlled-node-staging');
+    writeFileSync(stagedDefault, '#!/bin/sh\necho NEW_MODERN\n', { mode: 0o755 });
+    mkdirSync(stagingDir, { recursive: true });
+    writeFileSync(
+      join(stagingDir, 'staged-node.json'),
+      JSON.stringify({ schemaVersion: 1, hasDefault: true, defaultAbi: 'modern', hasEdge: false }),
+      'utf8',
+    );
+
+    // Copy only sh/cp/mv/chmod/tr/mkdir/grep/dirname/pwd/uname/id/rm/ln/readlink into isolated PATH so neither node nor python3 exists
+    const minimalBin = join(root, 'min-bin');
+    mkdirSync(minimalBin, { recursive: true });
+    for (const tool of ['sh', 'cp', 'mv', 'chmod', 'tr', 'mkdir', 'grep', 'dirname', 'basename', 'pwd', 'uname', 'id', 'rm', 'ln', 'readlink', 'cat', 'find', 'sed', 'awk', 'base64', 'cut', 'stat', 'sleep', 'ps', 'kill', 'expr', 'wc']) {
+      for (const dir of ['/bin', '/usr/bin']) {
+        if (existsSync(join(dir, tool))) {
+          symlinkSync(join(dir, tool), join(minimalBin, tool));
+          break;
+        }
+      }
+    }
+
+    for (const [label, credBody] of [
+      ['broken', '{broken'],
+      ['nested', '{"metadata":{"abiProfile":"edge"}}'],
+      ['valid-noprofile', '{"nodeId":"1"}'],
+    ] as const) {
+      const iso = join(root, `iso-${label}`);
+      const home = join(root, `home-${label}`);
+      mkdirSync(join(iso, 'controlled-node'), { recursive: true });
+      mkdirSync(join(iso, 'daemon-runtime', 'releases', '1.0.0'), { recursive: true });
+      execFileSync('cp', ['-Rp', `${fakeRt}/.`, join(iso, 'daemon-runtime', 'releases', '1.0.0')]);
+      mkdirSync(home, { recursive: true });
+      const nodePath = join(iso, 'controlled-node', 'imcodes-node');
+      const sentinel = `#!/bin/sh\necho KEEP_${label}\n`;
+      writeFileSync(nodePath, sentinel, { mode: 0o755 });
+      const beforeStat = lstatSync(nodePath);
+      writeFileSync(join(iso, 'controlled-node', 'credential.json'), credBody, 'utf8');
+
+      const out = execFileSync(
+        '/bin/sh',
+        [
+          runnerPath,
+          '--phase',
+          'postinstall',
+          '--isolated-root',
+          iso,
+          '--home',
+          home,
+          '--probe-runtime-dir',
+          join(iso, 'daemon-runtime', 'releases', '1.0.0'),
+          '--staged-node-dir',
+          stagingDir,
+          '--staged-default-node',
+          stagedDefault,
+          '--node-preserve-in-place',
+          '--no-service-control',
+        ],
+        {
+          env: { PATH: minimalBin, HOME: process.env.HOME ?? '/tmp', IMCODES_SKIP_AGENT_CLIS: '1' },
+          encoding: 'utf8',
+        },
+      );
+      expect(out).toContain('INSTALL_OK');
+      expect(lstatSync(nodePath).ino).toBe(beforeStat.ino);
+      expect(readFileSync(nodePath, 'utf8')).toBe(sentinel);
+    }
+  });
+
+  it('preserves edge binary on macOS .pkg install without --edge-node-exe, ignores leftover edge binary, and upgrades when --edge-node-exe is staged', async () => {
+    const root = makeTempDir('imcodes-mac-abi-preserve-');
+    const modernNodeBin = join(root, 'imcodes-node-modern');
+    const edgeNodeBin = join(root, 'imcodes-node-edge');
+    writeFileSync(modernNodeBin, '#!/bin/sh\necho MODERN_NODE_1_0_0\n', { mode: 0o755 });
+    writeFileSync(edgeNodeBin, '#!/bin/sh\necho EDGE_NODE_1_0_0\n', { mode: 0o755 });
+    const macRt = createFakeRuntimeDir(root, 'darwin', '1.0.0');
+    const macStdStage = await buildMacosInstaller({
+      arch: 'arm64',
+      version: '1.0.0',
+      runtimeDir: macRt,
+      nodeExe: modernNodeBin,
+      stageDir: join(root, 'mac-stage-std'),
+      emitStageOnly: true,
+    });
+    expect(
+      readFileSync(
+        join(macStdStage.stageDir, 'runtime-root', 'Library', 'Application Support', 'imcodes', 'controlled-node-staging', 'imcodes-node.abi'),
+        'utf8',
+      ).trim(),
+    ).toBe('modern');
+    expect(
+      existsSync(
+        join(macStdStage.stageDir, 'runtime-root', 'Library', 'Application Support', 'imcodes', 'controlled-node-staging', 'imcodes-node-edge'),
+      ),
+    ).toBe(false);
+
+    const macEdgeStage = await buildMacosInstaller({
+      arch: 'arm64',
+      version: '1.0.0',
+      runtimeDir: macRt,
+      nodeExe: modernNodeBin,
+      edgeNodeExe: edgeNodeBin,
+      stageDir: join(root, 'mac-stage-edge'),
+      emitStageOnly: true,
+    });
+    expect(
+      existsSync(
+        join(macEdgeStage.stageDir, 'runtime-root', 'Library', 'Application Support', 'imcodes', 'controlled-node-staging', 'imcodes-node-edge'),
+      ),
+    ).toBe(true);
+
+    // Simulate Apple Installer preinstall -> payload unpack overwrite -> postinstall on macOS edge node (standard pkg without edge payload)
+    const macIso = join(root, 'mac-iso-edge');
+    const macHome = join(root, 'mac-home-edge');
+    mkdirSync(join(macIso, 'controlled-node'), { recursive: true });
+    mkdirSync(join(macIso, 'daemon-runtime', 'releases', '1.0.0'), { recursive: true });
+    mkdirSync(macHome, { recursive: true });
+    const macNodePath = join(macIso, 'controlled-node', 'imcodes-node');
+    const macOldEdge = '#!/bin/sh\necho MAC_OLD_EDGE\n';
+    writeFileSync(macNodePath, macOldEdge, { mode: 0o755 });
+    writeFileSync(
+      join(macIso, 'controlled-node', 'credential.json'),
+      '{"nodeId":"5555555555","token":"t","abiProfile":"edge"}',
+      'utf8',
+    );
+    const macRunner = join(macStdStage.scriptsDir, 'phase-a-runner.sh');
+    execFileSync(
+      '/bin/sh',
+      [macRunner, '--phase', 'preinstall', '--isolated-root', macIso, '--home', macHome, '--probe-runtime-dir', join(macIso, 'daemon-runtime', 'releases', '1.0.0'), '--no-service-control'],
+      { env: { ...process.env, IMCODES_SKIP_AGENT_CLIS: '1' }, encoding: 'utf8' },
+    );
+    // Simulate pkg Payload unpack overwriting imcodes-node with modern binary (using standard pkg staged-node.json with hasEdge=false)
+    // Even if a leftover imcodes-node-edge exists on disk from a prior install, hasEdge: false must NOT install it!
+    execFileSync('cp', ['-Rp', `${macRt}/.`, join(macIso, 'daemon-runtime', 'releases', '1.0.0')]);
+    writeFileSync(macNodePath, '#!/bin/sh\necho MODERN_OVERWRITE\n', { mode: 0o755 });
+    execFileSync('cp', [
+      '-Rp',
+      join(macStdStage.stageDir, 'runtime-root', 'Library', 'Application Support', 'imcodes', 'controlled-node-staging'),
+      join(macIso, 'controlled-node-staging'),
+    ]);
+    writeFileSync(join(macIso, 'controlled-node-staging', 'imcodes-node-edge'), '#!/bin/sh\necho LEFTOVER_EDGE\n', {
+      mode: 0o755,
+    });
+    execFileSync(
+      '/bin/sh',
+      [macRunner, '--phase', 'postinstall', '--isolated-root', macIso, '--home', macHome, '--probe-runtime-dir', join(macIso, 'daemon-runtime', 'releases', '1.0.0'), '--no-service-control'],
+      { env: { ...process.env, IMCODES_SKIP_AGENT_CLIS: '1' }, encoding: 'utf8' },
+    );
+    expect(readFileSync(macNodePath, 'utf8')).toBe(macOldEdge);
+
+    // Now simulate upgrade with --edge-node-exe package (staged-node.json hasEdge=true)
+    rmSync(join(macIso, 'controlled-node-staging'), { recursive: true, force: true });
+    execFileSync('cp', [
+      '-Rp',
+      join(macEdgeStage.stageDir, 'runtime-root', 'Library', 'Application Support', 'imcodes', 'controlled-node-staging'),
+      join(macIso, 'controlled-node-staging'),
+    ]);
+    execFileSync(
+      '/bin/sh',
+      [macRunner, '--phase', 'postinstall', '--isolated-root', macIso, '--home', macHome, '--probe-runtime-dir', join(macIso, 'daemon-runtime', 'releases', '1.0.0'), '--no-service-control'],
+      { env: { ...process.env, IMCODES_SKIP_AGENT_CLIS: '1' }, encoding: 'utf8' },
+    );
+    expect(readFileSync(macNodePath, 'utf8')).toContain('EDGE_NODE_1_0_0');
+  });
+
+  it('stages Windows controlled-node-staging, restores IsIsolatedInstall direct [Files], rejects non-object credentials, and tracks --edge-node-exe / --node-abi cleanly', async () => {
+    expect(parseCliArgs(['--edge-node-exe', 'C:\\tmp\\edge.exe', '--node-abi', 'linux-glibc217'])).toMatchObject({
+      edgeNodeExe: 'C:\\tmp\\edge.exe',
+      nodeAbi: 'linux-glibc217',
+    });
+
+    const root = makeTempDir('imcodes-win-abi-shortcuts-');
+    const winRt = createFakeRuntimeDir(root, 'win32', '1.0.0');
+    const modernExe = join(root, 'imcodes-node.exe');
+    const edgeExe = join(root, 'imcodes-node-edge.exe');
+    const compatExe = join(root, 'imcodes-node-linux-glibc217');
+    writeFileSync(modernExe, 'modern-win-exe');
+    writeFileSync(edgeExe, 'edge-win-exe');
+    writeFileSync(compatExe, 'glibc217-exe');
+    writeFileSync(
+      `${compatExe}.manifest.json`,
+      JSON.stringify({ schemaVersion: 1, artifact: { fileName: 'imcodes-node-linux-glibc217', abiProfile: 'linux-glibc217' } }),
+      'utf8',
+    );
+
+    const stdBuilt = await buildWindowsInstaller({
+      version: '1.0.0',
+      runtimeDir: winRt,
+      nodeExe: modernExe,
+      outDir: join(root, 'win-out-std'),
+    });
+    const stdIss = readFileSync(stdBuilt.issPath, 'utf8');
+    expect(stdIss).toContain('Source: "stage\\controlled-node\\imcodes-node.exe"; DestDir: "{code:GetNodeRoot}"; Flags: ignoreversion; Check: IsIsolatedInstall');
+    expect(stdIss).toContain('Source: "stage\\controlled-node\\imcodes-node.exe"; DestDir: "{app}\\controlled-node-staging"; Flags: ignoreversion; Check: IsNotIsolatedInstall');
+    expect(stdIss).toContain('Type: files; Name: "{app}\\controlled-node-staging\\imcodes-node-edge.exe"; Check: IsNotIsolatedInstall');
+    expect(stdIss).toContain('-DefaultNodeAbi ""modern""');
+    expect(stdIss).not.toContain('-AllowStagedEdgeNode');
+
+    const edgeBuilt = await buildWindowsInstaller({
+      version: '1.0.0',
+      runtimeDir: winRt,
+      nodeExe: modernExe,
+      edgeNodeExe: edgeExe,
+      outDir: join(root, 'win-out-edge'),
+    });
+    const edgeIss = readFileSync(edgeBuilt.issPath, 'utf8');
+    expect(edgeIss).toContain('Source: "stage\\controlled-node-staging\\imcodes-node-edge.exe"; DestDir: "{app}\\controlled-node-staging"; Flags: ignoreversion; Check: IsNotIsolatedInstall');
+    expect(edgeIss).toContain('-AllowStagedEdgeNode');
+    expect(edgeIss).toContain('-StartMenuShortcutPath ""{userprograms}\\aiDesk.to by IM.codes.lnk""');
+    expect(edgeIss).toContain('-DesktopShortcutPath ""{userdesktop}\\aiDesk.to by IM.codes.lnk""');
+    expect(edgeIss).toContain("ExpandConstant('{userprograms}\\aiDesk.to by IM.codes.lnk')");
+    expect(edgeIss).toContain("ExpandConstant('{userdesktop}\\aiDesk.to by IM.codes.lnk')");
+
+    const compatBuilt = await buildWindowsInstaller({
+      version: '1.0.0',
+      runtimeDir: winRt,
+      nodeExe: compatExe,
+      outDir: join(root, 'win-out-compat'),
+    });
+    expect(readFileSync(compatBuilt.issPath, 'utf8')).toContain('-DefaultNodeAbi ""linux-glibc217""');
+
+    const ps1Text = readFileSync(edgeBuilt.ps1Path, 'utf8');
+    expect(ps1Text).toContain('PSCustomObject');
+    expect(ps1Text).toContain('IDictionary');
+    expect(ps1Text).toContain('function Install-ControlledNodeBinary');
+    expect(ps1Text).toContain('$ensureShortcut = ($plan.scenario -ne \'dev_symlink_exempt\')');
+    expect(ps1Text).toContain('Sync-WindowsAideskShortcut $StartMenuShortcutPath $installedNodeExe \'--open-local-panel\' $shortcutIconLocation $ensureShortcut');
+    expect(ps1Text).toContain('Sync-WindowsAideskShortcut $DesktopShortcutPath $installedNodeExe \'--open-local-panel\' $shortcutIconLocation $ensureShortcut');
+  });
+
+  it.runIf(process.platform === 'win32')(
+    'runs Windows PostInstall & Rollback for ABI preservation (edge/glibc217/non-object/leftover-edge), --edge-node-exe upgrade, and partial_preserve/legacy_broken_takeover/dev_symlink_exempt shortcuts',
+    async () => {
+      const root = makeTempDir('imcodes-win-runtime-abi-');
+      const winRt = createFakeRuntimeDir(root, 'win32', '1.0.0');
+      const modernExe = join(root, 'imcodes-node.exe');
+      const edgeExe = join(root, 'imcodes-node-edge.exe');
+      writeFileSync(modernExe, 'modern-win-exe');
+      writeFileSync(edgeExe, 'edge-win-exe');
+      const built = await buildWindowsInstaller({
+        version: '1.0.0',
+        runtimeDir: winRt,
+        nodeExe: modernExe,
+        edgeNodeExe: edgeExe,
+        outDir: join(root, 'win-out'),
+      });
+      const stagedDir = join(root, 'staged-node');
+      mkdirSync(stagedDir, { recursive: true });
+      writeFileSync(join(stagedDir, 'imcodes-node.exe'), 'modern-staged');
+      writeFileSync(join(stagedDir, 'imcodes-node-edge.exe'), 'new-edge-binary');
+
+      const setupWinCase = (name: string) => {
+        const iso = join(root, `iso-${name}`);
+        const home = join(root, `home-${name}`);
+        mkdirSync(join(iso, 'controlled-node'), { recursive: true });
+        mkdirSync(join(iso, 'daemon-runtime', 'releases', '1.0.0'), { recursive: true });
+        execFileSync('cmd.exe', ['/c', 'xcopy', '/E', '/I', '/Y', winRt, join(iso, 'daemon-runtime', 'releases', '1.0.0')]);
+        mkdirSync(join(home, '.imcodes'), { recursive: true });
+        return {
+          iso,
+          home,
+          nodeExe: join(iso, 'controlled-node', 'imcodes-node.exe'),
+          credPath: join(iso, 'controlled-node', 'credential.json'),
+          startSc: join(home, 'AppData', 'Roaming', 'Microsoft', 'Windows', 'Start Menu', 'Programs', 'aiDesk.to by IM.codes.lnk'),
+          deskSc: join(home, 'Desktop', 'aiDesk.to by IM.codes.lnk'),
+        };
+      };
+
+      // 1. partial_preserve + edge/glibc217/non-object/corrupt WITHOUT -AllowStagedEdgeNode (even with imcodes-node-edge.exe present on disk!)
+      for (const [label, credBody] of [
+        ['edge', '{"nodeId":"123","token":"tok","abiProfile":"edge"}'],
+        ['glibc217', '{"nodeId":"124","token":"tok","abiProfile":"linux-glibc217"}'],
+        ['scalar', '"edge"'],
+        ['corrupt', '{broken'],
+      ] as const) {
+        const c = setupWinCase(`partial-${label}`);
+        writeFileSync(c.nodeExe, `keep-${label}`);
+        writeFileSync(c.credPath, credBody);
+        writeFileSync(join(c.home, '.imcodes', 'server.json'), '{"serverId":"s","workerUrl":"https://app.im.codes","token":"t"}');
+        const out = execFileSync('powershell.exe', [
+          '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', built.ps1Path,
+          '-Mode', 'PostInstall', '-SkipOpenCode', '-IsolatedRoot', c.iso, '-HomeDir', c.home,
+          '-StagedNodeDir', stagedDir, '-DefaultNodeAbi', 'modern',
+          '-StartMenuShortcutPath', c.startSc, '-DesktopShortcutPath', c.deskSc,
+        ], { env: { ...process.env, IMCODES_SKIP_AGENT_CLIS: '1' }, encoding: 'utf8' });
+        expect(out).toContain('scenario=partial_preserve');
+        expect(readFileSync(c.nodeExe, 'utf8')).toBe(`keep-${label}`);
+        expect(existsSync(c.startSc)).toBe(true);
+        expect(existsSync(c.deskSc)).toBe(true);
+      }
+
+      // 2. partial_preserve + modern node vs DefaultNodeAbi=linux-glibc217 must preserve modern binary
+      {
+        const c = setupWinCase('modern-vs-glibc');
+        writeFileSync(c.nodeExe, 'keep-modern');
+        writeFileSync(c.credPath, '{"nodeId":"m1","token":"t"}');
+        writeFileSync(join(c.home, '.imcodes', 'server.json'), '{"serverId":"s","workerUrl":"https://app.im.codes","token":"t"}');
+        const out = execFileSync('powershell.exe', [
+          '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', built.ps1Path,
+          '-Mode', 'PostInstall', '-SkipOpenCode', '-IsolatedRoot', c.iso, '-HomeDir', c.home,
+          '-StagedNodeDir', stagedDir, '-DefaultNodeAbi', 'linux-glibc217',
+        ], { env: { ...process.env, IMCODES_SKIP_AGENT_CLIS: '1' }, encoding: 'utf8' });
+        expect(out).toContain('scenario=partial_preserve');
+        expect(readFileSync(c.nodeExe, 'utf8')).toBe('keep-modern');
+      }
+
+      // 3. With -AllowStagedEdgeNode: upgrades edge binary and rollback restores original binary + removes shortcuts
+      {
+        const c = setupWinCase('edge-upgrade');
+        writeFileSync(c.nodeExe, 'existing-edge-binary');
+        writeFileSync(c.credPath, '{"nodeId":"123","token":"tok","abiProfile":"edge"}');
+        writeFileSync(join(c.home, '.imcodes', 'server.json'), '{"serverId":"s","workerUrl":"https://app.im.codes","token":"t"}');
+        const out = execFileSync('powershell.exe', [
+          '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', built.ps1Path,
+          '-Mode', 'PostInstall', '-SkipOpenCode', '-IsolatedRoot', c.iso, '-HomeDir', c.home,
+          '-StagedNodeDir', stagedDir, '-DefaultNodeAbi', 'modern', '-AllowStagedEdgeNode',
+          '-StartMenuShortcutPath', c.startSc, '-DesktopShortcutPath', c.deskSc,
+        ], { env: { ...process.env, IMCODES_SKIP_AGENT_CLIS: '1' }, encoding: 'utf8' });
+        expect(out).toContain('scenario=partial_preserve');
+        expect(readFileSync(c.nodeExe, 'utf8')).toBe('new-edge-binary');
+        expect(existsSync(c.startSc)).toBe(true);
+        expect(existsSync(c.deskSc)).toBe(true);
+
+        execFileSync('powershell.exe', [
+          '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', built.ps1Path,
+          '-Mode', 'Rollback', '-IsolatedRoot', c.iso, '-HomeDir', c.home,
+        ]);
+        expect(readFileSync(c.nodeExe, 'utf8')).toBe('existing-edge-binary');
+        expect(existsSync(c.startSc)).toBe(false);
+        expect(existsSync(c.deskSc)).toBe(false);
+      }
+
+      // 4. legacy_broken_takeover creates missing shortcuts
+      {
+        const c = setupWinCase('legacy-takeover');
+        writeFileSync(c.nodeExe, 'legacy-node');
+        writeFileSync(join(c.home, '.imcodes', 'last-upgrade-error.json'), '{"exitCode":-2147020576}', 'utf8');
+        const out = execFileSync('powershell.exe', [
+          '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', built.ps1Path,
+          '-Mode', 'PostInstall', '-SkipOpenCode', '-IsolatedRoot', c.iso, '-HomeDir', c.home,
+          '-StartMenuShortcutPath', c.startSc, '-DesktopShortcutPath', c.deskSc,
+        ], { env: { ...process.env, IMCODES_SKIP_AGENT_CLIS: '1' }, encoding: 'utf8' });
+        expect(out).toContain('scenario=legacy_broken_takeover');
+        expect(existsSync(c.startSc)).toBe(true);
+        expect(existsSync(c.deskSc)).toBe(true);
+      }
+
+      // 5. dev_symlink_exempt must NOT create missing shortcuts
+      {
+        const c = setupWinCase('dev-exempt');
+        writeFileSync(c.nodeExe, 'dev-node');
+        const devRepo = join(root, 'win-dev-repo');
+        const devEntry = join(devRepo, 'dist', 'src', 'index.js');
+        mkdirSync(join(devRepo, '.git'), { recursive: true });
+        mkdirSync(join(devRepo, 'dist', 'src'), { recursive: true });
+        writeFileSync(devEntry, 'console.log("dev");\n', 'utf8');
+        mkdirSync(join(c.iso, 'bin'), { recursive: true });
+        writeFileSync(join(c.iso, 'bin', 'imcodes.cmd'), `@echo off\r\nnode "${devEntry}" %*\r\n`, 'utf8');
+        const out = execFileSync('powershell.exe', [
+          '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', built.ps1Path,
+          '-Mode', 'PostInstall', '-SkipOpenCode', '-IsolatedRoot', c.iso, '-HomeDir', c.home,
+          '-StartMenuShortcutPath', c.startSc, '-DesktopShortcutPath', c.deskSc,
+        ], { env: { ...process.env, IMCODES_SKIP_AGENT_CLIS: '1' }, encoding: 'utf8' });
+        expect(out).toContain('scenario=dev_symlink_exempt');
+        expect(existsSync(c.startSc)).toBe(false);
+        expect(existsSync(c.deskSc)).toBe(false);
+      }
+    },
+  );
 });
