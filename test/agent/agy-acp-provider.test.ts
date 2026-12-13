@@ -5563,19 +5563,164 @@ describe('AG ACP _meta.antigravity.systemPrompt.append delivery', () => {
       expect(state.agyBackgroundTasks.has(`${nativeId}/untracked-term`)).toBe(false);
       expect(state.agyBackgroundTasks.has(`${nativeId}/hist-done`)).toBe(false);
 
-      // 6. Close remaining tracked tasks, enforce FIFO bound (256), and verify closeAgyBridges clears agyTerminalBackgroundTaskIds.
+      // 6. Historical terminal from list -> first explicit status(DONE) emits once -> repeat status(DONE) suppressed -> stale RUNNING ignored.
+      const beforeHistStatus = events.length;
+      (provider as any).updateAgyBackgroundTasks(id, state, {
+        text: JSON.stringify({ taskId: `${nativeId}/hist-done`, status: 'DONE', description: 'Old completed job' }),
+        toolName: 'manage_task',
+        toolInput: { Action: 'status', TaskId: `${nativeId}/hist-done` },
+        toolStatus: 'complete',
+      });
+      (provider as any).updateAgyBackgroundTasks(id, state, {
+        text: JSON.stringify({ taskId: `${nativeId}/hist-done`, status: 'DONE' }),
+        toolName: 'manage_task',
+        toolInput: { Action: 'status', TaskId: `${nativeId}/hist-done` },
+        toolStatus: 'complete',
+      });
+      (provider as any).updateAgyBackgroundTasks(id, state, {
+        text: JSON.stringify([{ taskId: `${nativeId}/hist-done`, status: 'RUNNING' }]),
+        toolName: 'manage_task',
+        toolInput: { Action: 'list' },
+        toolStatus: 'complete',
+      });
+      const histStatusEmitted = events.slice(beforeHistStatus);
+      expect(histStatusEmitted).toHaveLength(1);
+      expect(histStatusEmitted[0]!.detail?.meta).toMatchObject({
+        taskId: `${nativeId}/hist-done`,
+        normalizedStatus: SDK_SUBAGENT_STATUS.COMPLETE,
+        active: false,
+        terminal: true,
+      });
+
+      // 7. Clear remaining tasks, then test P0-1 ("No running tasks." in Log output / Command),
+      //    P0-2 (in-flight/failed kill and kill returning RUNNING snapshot), P0-3 strict FIFO on duplicates,
+      //    and P0-4 (>256 active list stability without churn).
       (provider as any).terminalizeAgyBackgroundTasks(id, state, SDK_SUBAGENT_STATUS.COMPLETE, 'Done');
+      expect(state.agyBackgroundTasks.size).toBe(0);
+
+      // P0-1 counterexample: "No running tasks." inside Command or Log output must NOT clear active tasks.
+      (provider as any).updateAgyBackgroundTasks(id, state, {
+        text: [
+          `Task: ${nativeId}/keep-a`,
+          'Command: echo "No running tasks"',
+          'Status: RUNNING',
+          '',
+          `Task: ${nativeId}/keep-b`,
+          'Status: RUNNING',
+          'Log output:',
+          'No running tasks.',
+        ].join('\n'),
+        toolName: 'manage_task',
+        toolInput: { Action: 'list' },
+        toolStatus: 'complete',
+      });
+      expect([...state.agyBackgroundTasks.keys()]).toEqual([`${nativeId}/keep-a`, `${nativeId}/keep-b`]);
+
+      // P0-2 counterexample: in-flight/errored kill keeps keep-a running; untracked kill returning RUNNING does not spawn a card; repeat kill does not double-emit.
+      const beforeKillSeq = events.length;
+      (provider as any).updateAgyBackgroundTasks(id, state, {
+        text: '',
+        toolName: 'manage_task',
+        toolInput: { Action: 'kill', TaskId: `${nativeId}/keep-a` },
+        toolStatus: 'running',
+      });
+      (provider as any).updateAgyBackgroundTasks(id, state, {
+        text: 'Kill failed',
+        toolName: 'manage_task',
+        toolInput: { Action: 'kill', TaskId: `${nativeId}/keep-a` },
+        toolStatus: 'error',
+      });
+      (provider as any).updateAgyBackgroundTasks(id, state, {
+        text: `Task: ${nativeId}/keep-a\nStatus: RUNNING`,
+        toolName: 'manage_task',
+        toolInput: { Action: 'status', TaskId: `${nativeId}/keep-a` },
+        toolStatus: 'complete',
+      });
+      expect(events.slice(beforeKillSeq)).toHaveLength(0);
+      expect(state.agyBackgroundTasks.has(`${nativeId}/keep-a`)).toBe(true);
+
+      // Untracked kill returning active snapshot must not create an active card, while tracked kill emits once cleanly even if repeated.
+      const beforeUntrackedKill = events.length;
+      (provider as any).updateAgyBackgroundTasks(id, state, {
+        text: `Task: ${nativeId}/kill-untracked-z\nStatus: RUNNING`,
+        toolName: 'manage_task',
+        toolInput: { Action: 'kill', TaskId: `${nativeId}/kill-untracked-z` },
+        toolStatus: 'complete',
+      });
+      expect(events.slice(beforeUntrackedKill)).toHaveLength(0);
+      expect(state.agyBackgroundTasks.has(`${nativeId}/kill-untracked-z`)).toBe(false);
+      expect(state.agyTerminalBackgroundTaskIds.get(`${nativeId}/kill-untracked-z`)).toBe(false);
+
+      const beforeRealKill = events.length;
+      (provider as any).updateAgyBackgroundTasks(id, state, {
+        text: 'Task killed',
+        toolName: 'manage_task',
+        toolInput: { Action: 'kill', TaskId: `${nativeId}/keep-a` },
+        toolStatus: 'complete',
+      });
+      (provider as any).updateAgyBackgroundTasks(id, state, {
+        text: 'Task killed',
+        toolName: 'manage_task',
+        toolInput: { Action: 'kill', TaskId: `${nativeId}/keep-a` },
+        toolStatus: 'complete',
+      });
+      const killEmitted = events.slice(beforeRealKill);
+      expect(killEmitted).toHaveLength(1);
+      expect(killEmitted[0]!.detail?.meta).toMatchObject({
+        taskId: `${nativeId}/keep-a`,
+        normalizedStatus: SDK_SUBAGENT_STATUS.INTERRUPTED,
+        active: false,
+        terminal: true,
+      });
+
+      // Genuine empty list closes remaining keep-b cleanly.
+      (provider as any).updateAgyBackgroundTasks(id, state, {
+        text: 'No running tasks.',
+        toolName: 'manage_task',
+        toolInput: { Action: 'list' },
+        toolStatus: 'complete',
+      });
       expect(state.agyBackgroundTasks.size).toBe(0);
       expect(provider.getActiveWorkSnapshot(id)?.backgroundWorkCount).toBe(0);
 
-      for (let i = 0; i < 260; i += 1) {
-        (provider as any).recordAgyTerminalBackgroundTaskId(state, `fifo-${i}`);
+      // P0-4 counterexample: repeated identical >256 RUNNING snapshot keeps 256 active tasks with 0 churn events on the repeat call.
+      const bulkList = Array.from({ length: 257 }, (_, idx) => ({
+        taskId: `${nativeId}/bulk-${idx}`,
+        status: 'RUNNING',
+      }));
+      const beforeBulk1 = events.length;
+      (provider as any).updateAgyBackgroundTasks(id, state, {
+        text: JSON.stringify(bulkList),
+        toolName: 'manage_task',
+        toolInput: { Action: 'list' },
+        toolStatus: 'complete',
+      });
+      expect(events.slice(beforeBulk1)).toHaveLength(256);
+      expect(state.agyBackgroundTasks.size).toBe(256);
+
+      const beforeBulk2 = events.length;
+      (provider as any).updateAgyBackgroundTasks(id, state, {
+        text: JSON.stringify(bulkList),
+        toolName: 'manage_task',
+        toolInput: { Action: 'list' },
+        toolStatus: 'complete',
+      });
+      expect(events.slice(beforeBulk2)).toHaveLength(0);
+      expect(state.agyBackgroundTasks.size).toBe(256);
+
+      // Clear active before testing P0-3 strict FIFO bound with duplicates + closeAgyBridges reset.
+      (provider as any).terminalizeAgyBackgroundTasks(id, state, SDK_SUBAGENT_STATUS.COMPLETE, 'Bulk done');
+      state.agyTerminalBackgroundTaskIds.clear();
+      for (let i = 0; i < 256; i += 1) {
+        (provider as any).recordAgyTerminalBackgroundTaskId(state, `fifo-${i}`, false);
       }
+      // Duplicate existing oldest ID (`fifo-0`) must NOT refresh its FIFO position.
+      (provider as any).recordAgyTerminalBackgroundTaskId(state, 'fifo-0', false);
+      (provider as any).recordAgyTerminalBackgroundTaskId(state, 'fifo-256', false);
       expect(state.agyTerminalBackgroundTaskIds.size).toBe(256);
       expect(state.agyTerminalBackgroundTaskIds.has('fifo-0')).toBe(false);
-      expect(state.agyTerminalBackgroundTaskIds.has('fifo-3')).toBe(false);
-      expect(state.agyTerminalBackgroundTaskIds.has('fifo-4')).toBe(true);
-      expect(state.agyTerminalBackgroundTaskIds.has('fifo-259')).toBe(true);
+      expect(state.agyTerminalBackgroundTaskIds.has('fifo-1')).toBe(true);
+      expect(state.agyTerminalBackgroundTaskIds.has('fifo-256')).toBe(true);
 
       (provider as any).closeAgyBridges(state);
       expect(state.agyTerminalBackgroundTaskIds.size).toBe(0);

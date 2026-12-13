@@ -394,7 +394,7 @@ interface KimiSdkSessionState {
   agyCompactionWatermark?: AgyCompactionWatermark;
   agySubagents?: AgySubagentTracker;
   agyBackgroundTasks?: Map<string, AgyBackgroundTaskEntry>;
-  agyTerminalBackgroundTaskIds?: Set<string>;
+  agyTerminalBackgroundTaskIds?: Map<string, boolean>;
   agyBridges?: Map<string, AgyTranscriptBridge>;
   agyPendingNativeTools?: Map<string, ToolCallEvent>;
   agyConsumedNativeTools?: Set<string>;
@@ -1325,7 +1325,7 @@ export class KimiSdkProvider implements TransportProvider {
     const entries = [...tasks.values()];
     tasks.clear();
     for (const entry of entries) {
-      this.recordAgyTerminalBackgroundTaskId(state, entry.id);
+      this.recordAgyTerminalBackgroundTaskId(state, entry.id, true);
       this.emitAgyBackgroundTaskEvent(
         sessionId,
         this.buildAgyBackgroundShellToolEvent(sessionId, state, entry, status, output),
@@ -1416,56 +1416,24 @@ export class KimiSdkProvider implements TransportProvider {
         this.terminalizeAgyBackgroundTasks(sessionId, state, SDK_SUBAGENT_STATUS.COMPLETE, 'No running tasks');
       } else if (opts.isSystemMessage) {
         for (const { id, status: terminalStatus, output: terminalOutput } of extractAgyBackgroundTaskTerminals(text)) {
-          this.recordAgyTerminalBackgroundTaskId(state, id);
           const entry = tasks.get(id);
-          if (!entry) continue;
+          if (!entry) {
+            this.recordAgyTerminalBackgroundTaskId(state, id, false);
+            continue;
+          }
           tasks.delete(id);
+          this.recordAgyTerminalBackgroundTaskId(state, id, true);
           this.emitAgyBackgroundTaskEvent(
             sessionId,
             this.buildAgyBackgroundShellToolEvent(sessionId, state, entry, terminalStatus, terminalOutput),
           );
         }
-      } else if (opts.toolStatus !== 'error' && normalizeAgyToolName(opts.toolName ?? '') === 'managetask') {
-        const input = asToolInputRecord(opts.toolInput);
-        const action = String(input?.Action ?? input?.action ?? '').trim().toLowerCase();
-        for (const record of extractAgyManageTaskRecords(text, opts)) {
-          if (record.status === SDK_SUBAGENT_STATUS.RUNNING) {
-            if (state.agyTerminalBackgroundTaskIds?.has(record.id)) continue;
-            this.upsertAndEmitAgyBackgroundTask(sessionId, state, {
-              id: record.id,
-              description: record.description,
-              toolId: opts.toolId,
-              logPath: record.logPath,
-            });
-            continue;
-          }
-          const existing = tasks.get(record.id);
-          if (existing) {
-            tasks.delete(record.id);
-            this.recordAgyTerminalBackgroundTaskId(state, record.id);
-            this.emitAgyBackgroundTaskEvent(
-              sessionId,
-              this.buildAgyBackgroundShellToolEvent(sessionId, state, existing, record.status, record.output),
-            );
-            continue;
-          }
-          const alreadyTerminal = Boolean(state.agyTerminalBackgroundTaskIds?.has(record.id));
-          this.recordAgyTerminalBackgroundTaskId(state, record.id);
-          if (action === 'status' && !alreadyTerminal) {
-            const entry: AgyBackgroundTaskEntry = {
-              id: record.id,
-              canonicalKey: makeAgySubagentCanonicalKey(state.acpSessionId ?? sessionId, `bg:${record.id}`),
-              description: record.description,
-              startedAtMs: Date.now(),
-              ...(opts.toolId ? { toolId: opts.toolId } : {}),
-              ...(record.logPath ? { logPath: record.logPath } : {}),
-            };
-            this.emitAgyBackgroundTaskEvent(
-              sessionId,
-              this.buildAgyBackgroundShellToolEvent(sessionId, state, entry, record.status, record.output),
-            );
-          }
-        }
+      } else if (
+        !opts.isSystemMessage
+        && normalizeAgyToolName(opts.toolName ?? '') === 'managetask'
+        && isAgyManageTaskReadyStatus(opts.toolStatus)
+      ) {
+        this.applyAgyManageTaskUpdate(sessionId, state, text, opts);
       }
     }
 
@@ -1480,10 +1448,122 @@ export class KimiSdkProvider implements TransportProvider {
     }
   }
 
+  private applyAgyManageTaskUpdate(
+    sessionId: string,
+    state: KimiSdkSessionState,
+    text: string,
+    opts: { toolName?: string; toolInput?: unknown; toolStatus?: string; toolId?: string },
+  ): void {
+    const tasks = state.agyBackgroundTasks ??= new Map<string, AgyBackgroundTaskEntry>();
+    const input = asToolInputRecord(opts.toolInput);
+    const action = String(input?.Action ?? input?.action ?? '').trim().toLowerCase();
+    const actionTaskId = typeof input?.TaskId === 'string'
+      ? input.TaskId.trim()
+      : typeof input?.taskId === 'string'
+        ? input.taskId.trim()
+        : undefined;
+
+    if (action === 'kill') {
+      if (actionTaskId) {
+        const existing = tasks.get(actionTaskId);
+        if (existing) {
+          tasks.delete(actionTaskId);
+          this.recordAgyTerminalBackgroundTaskId(state, actionTaskId, true);
+          const output = sanitizeAgyBackgroundText(stripAgyLogOutputSection(text).trim() || text || 'Task killed');
+          this.emitAgyBackgroundTaskEvent(
+            sessionId,
+            this.buildAgyBackgroundShellToolEvent(sessionId, state, existing, SDK_SUBAGENT_STATUS.INTERRUPTED, output),
+          );
+        } else {
+          this.recordAgyTerminalBackgroundTaskId(state, actionTaskId, false);
+        }
+        return;
+      }
+      for (const record of extractAgyManageTaskRecords(text, opts)) {
+        if (record.status === SDK_SUBAGENT_STATUS.RUNNING) continue;
+        const existing = tasks.get(record.id);
+        if (existing) {
+          tasks.delete(record.id);
+          this.recordAgyTerminalBackgroundTaskId(state, record.id, true);
+          this.emitAgyBackgroundTaskEvent(
+            sessionId,
+            this.buildAgyBackgroundShellToolEvent(sessionId, state, existing, record.status, record.output),
+          );
+        } else {
+          this.recordAgyTerminalBackgroundTaskId(state, record.id, false);
+        }
+      }
+      return;
+    }
+
+    const records = extractAgyManageTaskRecords(text, opts);
+    const activeRecords: AgyManageTaskParsedRecord[] = [];
+    for (const record of records) {
+      if (record.status === SDK_SUBAGENT_STATUS.RUNNING) {
+        activeRecords.push(record);
+        continue;
+      }
+      const existing = tasks.get(record.id);
+      if (existing) {
+        tasks.delete(record.id);
+        this.recordAgyTerminalBackgroundTaskId(state, record.id, true);
+        this.emitAgyBackgroundTaskEvent(
+          sessionId,
+          this.buildAgyBackgroundShellToolEvent(sessionId, state, existing, record.status, record.output),
+        );
+        continue;
+      }
+      const alreadyEmitted = state.agyTerminalBackgroundTaskIds?.get(record.id) === true;
+      if (action === 'status' && !alreadyEmitted) {
+        this.recordAgyTerminalBackgroundTaskId(state, record.id, true);
+        const entry: AgyBackgroundTaskEntry = {
+          id: record.id,
+          canonicalKey: makeAgySubagentCanonicalKey(state.acpSessionId ?? sessionId, `bg:${record.id}`),
+          description: record.description,
+          startedAtMs: Date.now(),
+          ...(opts.toolId ? { toolId: opts.toolId } : {}),
+          ...(record.logPath ? { logPath: record.logPath } : {}),
+        };
+        this.emitAgyBackgroundTaskEvent(
+          sessionId,
+          this.buildAgyBackgroundShellToolEvent(sessionId, state, entry, record.status, record.output),
+        );
+      } else {
+        this.recordAgyTerminalBackgroundTaskId(state, record.id, false);
+      }
+    }
+
+    const stillRunningTrackedIds = new Set<string>();
+    const newActiveRecords: AgyManageTaskParsedRecord[] = [];
+    for (const record of activeRecords) {
+      if (state.agyTerminalBackgroundTaskIds?.has(record.id)) continue;
+      const existing = tasks.get(record.id);
+      if (existing) {
+        stillRunningTrackedIds.add(record.id);
+        if (!existing.logPath && record.logPath) {
+          existing.logPath = record.logPath;
+        }
+        continue;
+      }
+      newActiveRecords.push(record);
+    }
+
+    const remainingCapacity = Math.max(0, AGY_BACKGROUND_TASK_MAX_ACTIVE - stillRunningTrackedIds.size);
+    for (const record of newActiveRecords.slice(0, remainingCapacity)) {
+      this.upsertAndEmitAgyBackgroundTask(sessionId, state, {
+        id: record.id,
+        description: record.description,
+        toolId: opts.toolId,
+        logPath: record.logPath,
+      }, stillRunningTrackedIds);
+    }
+  }
+
   private upsertAndEmitAgyBackgroundTask(
     sessionId: string,
     state: KimiSdkSessionState,
     opts: { id: string; description: string; toolId?: string; logPath?: string },
+    protectedIds?: ReadonlySet<string>,
   ): void {
     const tasks = state.agyBackgroundTasks ??= new Map<string, AgyBackgroundTaskEntry>();
     const existing = tasks.get(opts.id);
@@ -1494,10 +1574,16 @@ export class KimiSdkProvider implements TransportProvider {
       return;
     }
     while (tasks.size >= AGY_BACKGROUND_TASK_MAX_ACTIVE) {
-      const oldestKey = tasks.keys().next().value;
-      if (oldestKey === undefined) break;
-      const oldest = tasks.get(oldestKey);
-      tasks.delete(oldestKey);
+      let evictKey: string | undefined;
+      for (const candidateKey of tasks.keys()) {
+        if (!protectedIds?.has(candidateKey)) {
+          evictKey = candidateKey;
+          break;
+        }
+      }
+      if (evictKey === undefined) return;
+      const oldest = tasks.get(evictKey);
+      tasks.delete(evictKey);
       if (oldest) {
         this.emitAgyBackgroundTaskEvent(
           sessionId,
@@ -1520,12 +1606,22 @@ export class KimiSdkProvider implements TransportProvider {
     );
   }
 
-  private recordAgyTerminalBackgroundTaskId(state: KimiSdkSessionState, id: string): void {
-    const terminalIds = (state.agyTerminalBackgroundTaskIds ??= new Set());
-    terminalIds.delete(id);
-    terminalIds.add(id);
+  private recordAgyTerminalBackgroundTaskId(
+    state: KimiSdkSessionState,
+    id: string,
+    emitted: boolean,
+  ): void {
+    const terminalIds = (state.agyTerminalBackgroundTaskIds ??= new Map<string, boolean>());
+    const existing = terminalIds.get(id);
+    if (existing !== undefined) {
+      if (!existing && emitted) {
+        terminalIds.set(id, true);
+      }
+      return;
+    }
+    terminalIds.set(id, emitted);
     while (terminalIds.size > AGY_BACKGROUND_TASK_MAX_ACTIVE) {
-      const oldest = terminalIds.values().next().value;
+      const oldest = terminalIds.keys().next().value;
       if (oldest === undefined) break;
       terminalIds.delete(oldest);
     }
@@ -5613,7 +5709,8 @@ const AGY_INLINE_AUTH_RE = /\b((?:Authorization|Proxy-Authorization)\s*:\s*(?:Ba
 const AGY_URL_CREDENTIALS_RE = /([a-z][a-z0-9+.-]*:\/\/)([^/\s@]+):([^/\s@]+)@/gi;
 const AGY_SHELL_SEPARATORS = new Set([';', '|', '&', '(', ')', '\n', '\r']);
 
-const AGY_EMPTY_MANAGE_TASK_LIST_RE = /\bno\s+(?:running|active|background)\s+tasks?\b/i;
+const AGY_EMPTY_MANAGE_TASK_LIST_RE = /^(?:there\s+(?:are|is)\s+)?no\s+(?:running|active|background)\s+tasks?(?:\s+(?:found|currently|right\s+now))?[.!]?$/i;
+const AGY_MANAGE_TASK_ANY_HEADER_RE = /(?:^|\n)[ \t]*Task:\s*[A-Za-z0-9._:/-]+\b/i;
 
 function asToolInputRecord(toolInput?: unknown): Record<string, unknown> | null {
   if (!toolInput) return null;
@@ -5675,27 +5772,40 @@ function resolveAgyGenericToolStatus(
   return pendingStatus ?? 'running';
 }
 
+function isAgyManageTaskReadyStatus(toolStatus?: string): boolean {
+  const normalized = (toolStatus ?? '').trim().toLowerCase();
+  return normalized === ''
+    || normalized === 'complete'
+    || normalized === 'completed'
+    || normalized === 'done'
+    || normalized === 'success';
+}
+
 function isEmptyManageTaskListResult(
   text: string,
-  opts: { toolName?: string; toolInput?: unknown; toolStatus?: string },
+  opts: { isSystemMessage?: boolean; toolName?: string; toolInput?: unknown; toolStatus?: string },
 ): boolean {
-  if (opts.toolStatus === 'error' || opts.toolStatus === 'running') return false;
+  if (opts.isSystemMessage || !isAgyManageTaskReadyStatus(opts.toolStatus)) return false;
   if (normalizeAgyToolName(opts.toolName ?? '') !== 'managetask') return false;
   const record = asToolInputRecord(opts.toolInput);
   const action = String(record?.Action ?? record?.action ?? '').trim().toLowerCase();
   if (action !== 'list') return false;
-  const trimmed = text.trim();
-  if (!trimmed) return false;
-  try {
-    const parsed = JSON.parse(trimmed);
-    if (Array.isArray(parsed)) return parsed.length === 0;
-    if (parsed && typeof parsed === 'object') {
-      const obj = parsed as Record<string, unknown>;
-      const list = [obj.tasks, obj.runningTasks, obj.running, obj.items].find(Array.isArray);
-      if (list) return list.length === 0;
-    }
-  } catch { /* fall back to prose match */ }
-  return AGY_EMPTY_MANAGE_TASK_LIST_RE.test(trimmed);
+  const headerSection = stripAgyLogOutputSection(text).trim();
+  if (!headerSection) return false;
+  if (headerSection.startsWith('{') || headerSection.startsWith('[')) {
+    try {
+      const parsed = JSON.parse(headerSection);
+      if (Array.isArray(parsed)) return parsed.length === 0;
+      if (parsed && typeof parsed === 'object') {
+        const obj = parsed as Record<string, unknown>;
+        const list = [obj.tasks, obj.runningTasks, obj.running, obj.items].find(Array.isArray);
+        return Array.isArray(list) && list.length === 0;
+      }
+      return false;
+    } catch { /* fall through to prose check */ }
+  }
+  if (AGY_MANAGE_TASK_ANY_HEADER_RE.test(headerSection)) return false;
+  return AGY_EMPTY_MANAGE_TASK_LIST_RE.test(headerSection);
 }
 
 function scanShellTokenEnd(value: string, start: number): { end: number; unclosedQuote: boolean } {
@@ -6203,7 +6313,7 @@ function extractAgyManageTaskRecords(
   opts: { toolName?: string; toolInput?: unknown; toolStatus?: string },
 ): AgyManageTaskParsedRecord[] {
   const results: AgyManageTaskParsedRecord[] = [];
-  if (opts.toolStatus === 'error' || normalizeAgyToolName(opts.toolName ?? '') !== 'managetask') {
+  if (!isAgyManageTaskReadyStatus(opts.toolStatus) || normalizeAgyToolName(opts.toolName ?? '') !== 'managetask') {
     return results;
   }
   const input = asToolInputRecord(opts.toolInput);
@@ -6288,15 +6398,21 @@ function extractAgyManageTaskRecords(
     }
   }
 
-  if (action === 'kill' && actionTaskId && !results.some((r) => r.id === actionTaskId)) {
-    results.push({
-      id: actionTaskId,
-      status: SDK_SUBAGENT_STATUS.INTERRUPTED,
-      description: extractAgyManageTaskRecordDescription([], opts.toolInput),
-      output: sanitizeAgyBackgroundText(headerSection.trim() || text || 'Task killed'),
+  const deduped = new Map<string, AgyManageTaskParsedRecord>();
+  for (const record of results) {
+    const prev = deduped.get(record.id);
+    if (!prev) {
+      deduped.set(record.id, record);
+      continue;
+    }
+    deduped.set(record.id, {
+      ...prev,
+      ...record,
+      logPath: record.logPath ?? prev.logPath,
+      description: record.description !== 'Background task' ? record.description : prev.description,
     });
   }
-  return results;
+  return [...deduped.values()];
 }
 
 function extractAgyBackgroundTaskTerminals(
