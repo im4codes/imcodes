@@ -16,7 +16,7 @@ export interface LocalPanelExtrasInput {
   screenRecordingRequired: boolean;
   /** The remote-desktop input adapter is advertised. */
   inputAvailable: boolean;
-  /** macOS only: direct readiness booleans from `--imcodes-readiness-v1` when already known. */
+  /** macOS only: direct readiness booleans from `--imcodes-readiness-v1` when already known; `null` = explicitly unverified/unavailable, `undefined` = legacy caller fallback. */
   macosPermissionReadiness?: {
     screenRecording: boolean;
     accessibility: boolean;
@@ -39,19 +39,24 @@ export function buildLocalPanelExtras(input: LocalPanelExtrasInput): RemoteDeskt
   if (name) out.deviceName = name;
   if (input.platform !== 'darwin') return out;
   const { GRANTED, DENIED, UNKNOWN } = REMOTE_DESKTOP_LOCAL_PERMISSION_STATE;
-  const readiness = input.macosPermissionReadiness ?? null;
+  const readiness = input.macosPermissionReadiness;
   const screenRecording: RemoteDesktopLocalPermissionState = readiness
     ? (readiness.screenRecording ? GRANTED : DENIED)
-    : input.remoteDesktopEnabled
-      ? GRANTED
-      : input.screenRecordingRequired ? DENIED : UNKNOWN;
-  // When remote desktop is active (capture ready) or readiness was explicitly inspected without Accessibility,
-  // missing input means Accessibility is denied; only unprobed states remain unknown.
+    : readiness === null
+      ? UNKNOWN
+      : input.remoteDesktopEnabled
+        ? GRANTED
+        : input.screenRecordingRequired ? DENIED : UNKNOWN;
+  // Explicit `null` means a production readiness check returned no trustworthy result: stay `unknown`
+  // instead of inferring grant/deny from advertised remote-session capabilities. Only legacy callers
+  // (`undefined`) retain capability inference.
   const accessibility: RemoteDesktopLocalPermissionState = readiness
     ? (readiness.accessibility ? GRANTED : DENIED)
-    : input.remoteDesktopEnabled
-      ? (input.inputAvailable ? GRANTED : DENIED)
-      : UNKNOWN;
+    : readiness === null
+      ? UNKNOWN
+      : input.remoteDesktopEnabled
+        ? (input.inputAvailable ? GRANTED : DENIED)
+        : UNKNOWN;
   out.permissions = {
     screenRecording,
     accessibility,

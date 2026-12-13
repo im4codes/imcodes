@@ -45,9 +45,19 @@ describe('buildLocalPanelExtras', () => {
       macosPermissionReadiness: { screenRecording: true, accessibility: true },
       fullDiskAccess: 'granted',
     }).permissions).toEqual({ screenRecording: 'granted', accessibility: 'granted', fullDiskAccess: 'granted' });
-    // Nothing known yet (worker not started): stays unknown.
+    // Nothing known yet (worker not started): stays unknown for legacy callers (undefined).
     expect(buildLocalPanelExtras({ ...base, platform: 'darwin' }).permissions)
       .toEqual({ screenRecording: 'unknown', accessibility: 'unknown', fullDiskAccess: 'unknown' });
+    // Explicit null from a failed/untrusted production worker probe must stay unknown even if remoteDesktopEnabled/inputAvailable are set.
+    expect(buildLocalPanelExtras({
+      ...base,
+      platform: 'darwin',
+      remoteDesktopEnabled: true,
+      screenRecordingRequired: true,
+      inputAvailable: false,
+      macosPermissionReadiness: null,
+      fullDiskAccess: 'denied',
+    }).permissions).toEqual({ screenRecording: 'unknown', accessibility: 'unknown', fullDiskAccess: 'denied' });
   });
 
   it('survives an empty host name', () => {

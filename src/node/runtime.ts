@@ -2840,7 +2840,9 @@ export function createControlledNodeRuntime(
       remoteDesktopEnabled,
       screenRecordingRequired: permissionRequiredCapabilities.length > 0,
       inputAvailable: advertisedAdapterCapabilities.includes(REMOTE_DESKTOP_INPUT_CAPABILITY),
-      macosPermissionReadiness: remoteDesktopWorker.localPermissionReadiness?.() ?? null,
+      macosPermissionReadiness: remoteDesktopWorker.localPermissionReadiness
+        ? remoteDesktopWorker.localPermissionReadiness()
+        : undefined,
       fullDiskAccess: cachedMacosFda?.fullDiskAccess,
       daemonFullDiskAccess: cachedMacosFda?.daemonFullDiskAccess,
     });

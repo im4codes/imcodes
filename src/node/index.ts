@@ -66,7 +66,10 @@ import {
   type RemoteDesktopLocalPermissionTarget,
 } from '../../shared/remote-desktop-local-management.js';
 import { DESKTOP_SETUP_DEFAULT_RELAY_URL } from '../../shared/desktop-setup-auth.js';
-import { openMacosPrivacyPane } from './macos-privacy-settings.js';
+import {
+  openMacosPrivacyPane,
+  probeMacosAideskAppPermissionReadiness,
+} from './macos-privacy-settings.js';
 import { probeMacosAppFullDiskAccess } from './macos-fs-delegate-client.js';
 import { isMacosReadinessUnverified } from './macos-remote-desktop-readiness.js';
 import { createPendingSetupLocalExtrasProvider } from './local-panel-extras.js';
@@ -394,17 +397,18 @@ async function main(): Promise<void> {
       platform: headlessProfile ? 'linux' : process.platform,
       readAppFullDiskAccess: () => probeMacosAppFullDiskAccess(),
       readDaemonFullDiskAccess: () => daemonController.readFdaState?.() ?? Promise.resolve(REMOTE_DESKTOP_LOCAL_PERMISSION_STATE.UNKNOWN),
-      ...(macosRemoteDesktopWorker ? {
-        readWorkerPermissions: async () => {
-          const artifact = await macosRemoteDesktopWorker.resolveVerifiedArtifact?.();
-          if (!artifact || !macosRemoteDesktopWorker.resolveUserSession) return null;
-          const user = await macosRemoteDesktopWorker.resolveUserSession();
-          const readiness = await macosRemoteDesktopWorker.inspectReadiness(artifact, user);
-          return isMacosReadinessUnverified(readiness)
-            ? null
-            : { screenRecording: readiness.screenRecording, accessibility: readiness.accessibility };
-        },
-      } : {}),
+      readWorkerPermissions: async () => {
+        const appReadiness = await probeMacosAideskAppPermissionReadiness();
+        if (appReadiness) return appReadiness;
+        if (!macosRemoteDesktopWorker) return null;
+        const artifact = await macosRemoteDesktopWorker.resolveVerifiedArtifact?.();
+        if (!artifact || !macosRemoteDesktopWorker.resolveUserSession) return null;
+        const user = await macosRemoteDesktopWorker.resolveUserSession();
+        const readiness = await macosRemoteDesktopWorker.inspectReadiness(artifact, user);
+        return isMacosReadinessUnverified(readiness)
+          ? null
+          : { screenRecording: readiness.screenRecording, accessibility: readiness.accessibility };
+      },
     });
     let resolveSetup!: (cred: ControlledNodeCredential) => void;
     const setupDone = new Promise<ControlledNodeCredential>((resolve) => {

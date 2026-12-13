@@ -451,6 +451,16 @@ void PrepareMacosPermissionResponsibleApplication() noexcept {
   PrepareResponsibleApplication(false);
 }
 
+void ReadQuietPermissionReadiness(bool* screen_recording,
+                                  bool* accessibility) noexcept {
+  // blocking-ok: non-prompting TCC preflight only called by headless CLI `--aidesk-permission-readiness`
+  const bool screen = CGPreflightScreenCaptureAccess();
+  // blocking-ok: non-prompting TCC preflight only called by headless CLI `--aidesk-permission-readiness`
+  const bool ax = AXIsProcessTrusted();
+  if (screen_recording != nullptr) *screen_recording = screen;
+  if (accessibility != nullptr) *accessibility = ax;
+}
+
 const char* SelectComputerUseHelperNameForDarwinRelease(
     const char* darwin_release) noexcept {
   if (darwin_release == nullptr || *darwin_release == '\0') {

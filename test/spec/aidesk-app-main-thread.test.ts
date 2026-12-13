@@ -88,7 +88,7 @@ describe('aiDesk macOS app: nothing blocks the main thread', () => {
       'aidesk_agent_main.mm': { dispatch_semaphore_wait: 1 },
       'aidesk_panel_window.mm': {},
       'aidesk_ui_support.mm': { dispatch_sync: 1, waitpid: 1, 'run-loop spin': 1 },
-      'macos_permission_onboarding.mm': { waitpid: 1, 'permission prompt/probe': 13, 'run-loop spin': 2, sleep: 2 },
+      'macos_permission_onboarding.mm': { waitpid: 1, 'permission prompt/probe': 15, 'run-loop spin': 2, sleep: 2 },
     });
   });
 
@@ -137,9 +137,12 @@ describe('aiDesk macOS app: nothing blocks the main thread', () => {
 
   it('the user-facing role takes the UI lock before it registers as an application, hands a second request to the first instance, and runs sequential onboarding on reopen/forwarded onboarding without overlapping runs', () => {
     const main = read('native/macos-remote-desktop/aidesk_agent_main.mm');
-    const claimIdx = main.indexOf('macos::ClaimUiRole(g_onboarding_on_launch)');
+    expect(main).toContain('--aidesk-permission-readiness');
+    expect(main).toContain('macos::ReadQuietPermissionReadiness(');
+    const uiBranch = main.slice(main.indexOf('const bool ui_role'));
+    const claimIdx = uiBranch.indexOf('macos::ClaimUiRole(g_onboarding_on_launch)');
     expect(claimIdx).toBeGreaterThan(-1);
-    expect(claimIdx).toBeLessThan(main.indexOf('macos::PrepareMacosPermissionResponsibleApplication();'));
+    expect(claimIdx).toBeLessThan(uiBranch.indexOf('macos::PrepareMacosPermissionResponsibleApplication();'));
     expect(main).toContain('macos::ObserveUiRequestsWithOnboarding(');
     expect(main).toContain('applicationShouldHandleReopen:');
     const reopenBranch = main.slice(main.indexOf('applicationShouldHandleReopen:'));

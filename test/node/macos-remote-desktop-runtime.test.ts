@@ -989,6 +989,70 @@ describe('macOS controlled-node remote-desktop runtime', () => {
     freshRuntime.stop();
     runtime.stop();
   });
+
+  it('keeps View capabilities advertised while slow readiness probe is in flight, and flips runtime extras permissions to unknown once probe times out/fails unverified', async () => {
+    let callCount = 0;
+    let resolveSlow!: (r: { screenRecording: boolean; encoder: boolean; accessibility: boolean; clipboard: boolean; disclosure: boolean }) => void;
+    const options = macosRuntimeOptions(
+      [REMOTE_DESKTOP_CAPTURE_CAPABILITY.SCREEN, REMOTE_DESKTOP_ENCODER_CAPABILITY.VIDEOTOOLBOX, REMOTE_DESKTOP_PLATFORM_CAPABILITY.MACOS],
+      { screenRecording: true, encoder: true, accessibility: false, clipboard: false, disclosure: true },
+    );
+    options.readinessPollMs = 100;
+    options.inspectReadiness = async () => {
+      callCount += 1;
+      if (callCount === 1) {
+        return { screenRecording: true, encoder: true, accessibility: false, clipboard: false, disclosure: true };
+      }
+      return await new Promise((resolve) => {
+        resolveSlow = resolve;
+      });
+    };
+    const sockets: MockSocket[] = [];
+    const runtime = createControlledNodeRuntime({
+      serverUrl: 'https://im.example',
+      serverId: 'controlled-view-unknown',
+      token: 'secret',
+      nodeRole: NODE_ROLE.CONTROLLED,
+    }, () => {
+      const socket = new MockSocket();
+      sockets.push(socket);
+      queueMicrotask(() => socket.open());
+      return socket;
+    }, {
+      platform: 'darwin',
+      arch: 'arm64',
+      macosRemoteDesktopComponentsInstalled: async () => true,
+      macosRemoteDesktopWorker: options,
+    });
+    runtime.start();
+    await vi.waitFor(() => expect(sockets).toHaveLength(1));
+    await vi.waitFor(() => expect(runtime.remoteDesktopLocalExtras().permissions).toEqual({
+      screenRecording: 'granted',
+      accessibility: 'denied',
+      fullDiskAccess: expect.any(String),
+    }));
+
+    // Wait for readinessPollMs to kick off probe #2 (in-flight): still retains last trusted View sample!
+    await vi.waitFor(() => expect(callCount).toBe(2), { timeout: 2_000 });
+    expect(runtime.remoteDesktopLocalExtras().permissions?.screenRecording).toBe('granted');
+    expect(runtime.remoteDesktopLocalExtras().permissions?.accessibility).toBe('denied');
+
+    // Probe #2 finishes as unverified timeout/error -> localPermissionReadiness becomes null and extras MUST say unknown (not infer View granted/denied from capabilities).
+    const { markMacosReadinessUnverified } = await import('../../src/node/macos-remote-desktop-readiness.js');
+    resolveSlow(markMacosReadinessUnverified({
+      screenRecording: false,
+      encoder: false,
+      accessibility: false,
+      clipboard: false,
+      disclosure: false,
+    }));
+    await vi.waitFor(() => {
+      const perms = runtime.remoteDesktopLocalExtras().permissions;
+      expect(perms?.screenRecording).toBe('unknown');
+      expect(perms?.accessibility).toBe('unknown');
+    }, { timeout: 2_000 });
+    runtime.stop();
+  });
 });
 
 describe('translateServerDeadlines', () => {

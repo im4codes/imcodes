@@ -548,6 +548,7 @@ export class MacosRemoteDesktopWorkerHost {
   private activePrincipal: MacosRemoteDesktopGraphicalSessionAuthority | null = null;
   private readinessTimer: NodeJS.Timeout | null = null;
   private lastLocalReadiness: LocalReadiness | null = null;
+  private lastLocalReadinessSubjectKey: string | null = null;
   private inFlightReadinessProbe: {
     generation: number;
     promise: Promise<MacosRemoteDesktopRuntimeProfile>;
@@ -863,6 +864,8 @@ export class MacosRemoteDesktopWorkerHost {
   close(): void {
     if (this.closed) return;
     this.closed = true;
+    this.lastLocalReadiness = null;
+    this.lastLocalReadinessSubjectKey = null;
     this.core.clearDisconnectGrace();
     this.cancelPendingAuthentication(this.lifecycleGeneration);
     ++this.lifecycleGeneration;
@@ -1287,22 +1290,50 @@ export class MacosRemoteDesktopWorkerHost {
       && session.principal.pidVersion === expected.pidVersion;
   }
 
+  private readinessSubjectKey(
+    principal: MacosRemoteDesktopGraphicalSessionAuthority | null,
+    user: MacosUserSession | null,
+  ): string {
+    if (principal) {
+      return principal.kind === 'aqua_user'
+        ? `aqua:${principal.user.uid}:${principal.auditSessionId}:${principal.pidVersion}`
+        : `loginwindow:${principal.uid}:${principal.auditSessionId}:${principal.pidVersion}`;
+    }
+    return user ? `user:${user.uid}:${user.name}` : 'none';
+  }
+
   private async inspectLocalReadiness(
     artifact: VerifiedMacosRemoteDesktopArtifact,
     principal: MacosRemoteDesktopGraphicalSessionAuthority | null,
     user: MacosUserSession | null,
   ): Promise<LocalReadiness> {
-    this.lastLocalReadiness = null;
-    let readiness: LocalReadiness;
-    if (principal && this.options.inspectGraphicalReadiness) {
-      readiness = await this.options.inspectGraphicalReadiness(artifact, principal);
-    } else if (user) {
-      readiness = await this.options.inspectReadiness(artifact, user);
-    } else {
-      throw new Error('macos_remote_desktop_loginwindow_readiness_unavailable');
+    const subjectKey = this.readinessSubjectKey(principal, user);
+    // Switching principals/users clears any prior session's cached TCC sample immediately.
+    // Refreshing the same active subject keeps the most recent trusted sample until the check settles.
+    if (subjectKey !== this.lastLocalReadinessSubjectKey) {
+      this.lastLocalReadiness = null;
+      this.lastLocalReadinessSubjectKey = subjectKey;
     }
-    if (!isMacosReadinessUnverified(readiness)) {
+    let readiness: LocalReadiness;
+    try {
+      if (principal && this.options.inspectGraphicalReadiness) {
+        readiness = await this.options.inspectGraphicalReadiness(artifact, principal);
+      } else if (user) {
+        readiness = await this.options.inspectReadiness(artifact, user);
+      } else {
+        throw new Error('macos_remote_desktop_loginwindow_readiness_unavailable');
+      }
+    } catch (error) {
+      this.lastLocalReadiness = null;
+      this.lastLocalReadinessSubjectKey = null;
+      throw error;
+    }
+    if (isMacosReadinessUnverified(readiness)) {
+      this.lastLocalReadiness = null;
+      this.lastLocalReadinessSubjectKey = null;
+    } else {
       this.lastLocalReadiness = readiness;
+      this.lastLocalReadinessSubjectKey = subjectKey;
     }
     return readiness;
   }

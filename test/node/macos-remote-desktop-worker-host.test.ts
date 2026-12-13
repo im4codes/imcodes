@@ -2012,4 +2012,53 @@ describe('macOS worker host management privacy', () => {
     expect(throwingHost.host.localPermissionReadiness()).toBeNull();
     throwingHost.host.close();
   });
+
+  it('retains the last trusted VIEW readiness sample while an async refresh for the same session is in flight, then drops to unknown on failure or subject change', async () => {
+    let probeCount = 0;
+    let releaseSlowProbe!: (r: { screenRecording: boolean; encoder: boolean; accessibility: boolean; clipboard: boolean; disclosure: boolean }) => void;
+    let activeUser = USER;
+    const viewHost = harness({
+      resolveUserSession: async () => activeUser,
+      inspectReadiness: async () => {
+        probeCount += 1;
+        if (probeCount === 1) {
+          return {
+            screenRecording: true,
+            encoder: true,
+            accessibility: false,
+            clipboard: false,
+            disclosure: true,
+          };
+        }
+        return await new Promise((resolve) => {
+          releaseSlowProbe = resolve;
+        });
+      },
+    });
+    await startAuthenticated(viewHost);
+    expect(viewHost.host.localPermissionReadiness()).toEqual({
+      screenRecording: true,
+      accessibility: false,
+    });
+
+    // While refresh probe #2 is in-flight for the SAME session, cached sample stays available instead of flashing unknown.
+    const slowPrepare = viewHost.host.handle(prepare());
+    await vi.waitFor(() => expect(probeCount).toBe(2));
+    expect(viewHost.host.localPermissionReadiness()).toEqual({
+      screenRecording: true,
+      accessibility: false,
+    });
+
+    // Unverified fallback settles -> drops cached sample back to null (unknown).
+    releaseSlowProbe(markMacosReadinessUnverified({
+      screenRecording: false,
+      encoder: false,
+      accessibility: false,
+      clipboard: false,
+      disclosure: false,
+    }));
+    await slowPrepare;
+    expect(viewHost.host.localPermissionReadiness()).toBeNull();
+    viewHost.host.close();
+  });
 });

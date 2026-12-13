@@ -4567,30 +4567,39 @@ chmod 755 "$home_arg/.codex/bin/codex" "$home_arg/.local/bin/claude"
     );
     expect(readFileSync(macNodePath, 'utf8')).toContain('EDGE_NODE_1_0_0');
 
-    // Verify P0-5: postinstall uses active Aqua console GUI uid (skipping root/loginwindow/_mbsetupuser/empty) and ignores SUDO_USER for open -a.
+    // Verify P0-5: postinstall reads /dev/console directly (ignoring env overrides / SUDO_USER / DOAS_USER) via stubbed stat/id on PATH.
     const macScript = readFileSync(macRunner, 'utf8');
     expect(macScript).toContain('aidesk_uid="$(resolve_macos_console_gui_uid)"');
     expect(macScript).toContain('run_launchctl asuser "$aidesk_uid" /usr/bin/open -a "$aidesk_app"');
+    expect(macScript).not.toContain('IMCODES_CONSOLE_USER');
     const resolveFn = macScript.slice(
       macScript.indexOf('resolve_macos_console_gui_uid() {'),
       macScript.indexOf('resolve_target_owner_spec() {'),
     );
-    const activeUser = process.env.USER && process.env.USER !== 'root' ? process.env.USER : '';
-    for (const badConsoleUser of ['', 'root', 'loginwindow', '_mbsetupuser', 'nonexistent_imcodes_user_xyz']) {
-      if (!badConsoleUser) continue;
+    const consoleStubDir = join(root, 'console-stubs');
+    mkdirSync(consoleStubDir, { recursive: true });
+    writeFileSync(
+      join(consoleStubDir, 'stat'),
+      '#!/bin/sh\nif [ "$*" = "-f %Su /dev/console" ]; then printf "%s\\n" "${TEST_FAKE_CONSOLE_OWNER:-}"; exit 0; fi\nexec /usr/bin/stat "$@"\n',
+      { mode: 0o755 },
+    );
+    writeFileSync(
+      join(consoleStubDir, 'id'),
+      '#!/bin/sh\nif [ "$1" = "-u" ] && [ "$2" = "alice" ]; then printf "502\\n"; exit 0; fi\nif [ "$1" = "-u" ] && [ "$2" = "root" ]; then printf "0\\n"; exit 0; fi\nexit 1\n',
+      { mode: 0o755 },
+    );
+    const stubPath = `${consoleStubDir}:/usr/bin:/bin`;
+    for (const badConsoleOwner of ['', 'root', 'loginwindow', '_mbsetupuser', 'unknown_user']) {
       expect(() => execFileSync('/bin/sh', ['-c', `PLATFORM=darwin\n${resolveFn}\nresolve_macos_console_gui_uid`], {
-        env: { ...process.env, SUDO_USER: activeUser || 'k', IMCODES_CONSOLE_USER: badConsoleUser },
+        env: { ...process.env, PATH: stubPath, SUDO_USER: 'alice', DOAS_USER: 'alice', IMCODES_CONSOLE_USER: 'alice', TEST_FAKE_CONSOLE_OWNER: badConsoleOwner },
         encoding: 'utf8',
       })).toThrow();
     }
-    if (activeUser) {
-      const expectedUid = execFileSync('/usr/bin/id', ['-u', activeUser], { encoding: 'utf8' }).trim();
-      const gotUid = execFileSync('/bin/sh', ['-c', `PLATFORM=darwin\n${resolveFn}\nresolve_macos_console_gui_uid`], {
-        env: { ...process.env, SUDO_USER: 'different_sudo_user', IMCODES_CONSOLE_USER: activeUser },
-        encoding: 'utf8',
-      }).trim();
-      expect(gotUid).toBe(expectedUid);
-    }
+    const gotUid = execFileSync('/bin/sh', ['-c', `PLATFORM=darwin\n${resolveFn}\nresolve_macos_console_gui_uid`], {
+      env: { ...process.env, PATH: stubPath, SUDO_USER: 'different_sudo_user', DOAS_USER: 'different_doas_user', IMCODES_CONSOLE_USER: 'root', TEST_FAKE_CONSOLE_OWNER: 'alice' },
+      encoding: 'utf8',
+    }).trim();
+    expect(gotUid).toBe('502');
   });
 
   it('stages Windows controlled-node-staging, restores IsIsolatedInstall direct [Files], rejects non-object credentials, and tracks --edge-node-exe / --node-abi cleanly', async () => {

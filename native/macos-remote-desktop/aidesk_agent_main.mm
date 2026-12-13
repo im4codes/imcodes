@@ -304,6 +304,20 @@ int main(int argc, char* argv[]) {
   }
   // `--aidesk-ui-log`: the diagnostics log (what the app did and when the main thread was late), headless.
   if (argc == 2 && std::strcmp(argv[1], macos::kAiDeskUiLogArgument) == 0) return macos::PrintUiLog();
+  // `--aidesk-permission-readiness`: headless non-prompting Screen Recording + Accessibility preflight for the signed app bundle.
+  if (argc == 2 && std::strcmp(argv[1], "--aidesk-permission-readiness") == 0) {
+    if (!macos::IsMacosPermissionResponsibleApplication()) {
+      std::cerr << "aidesk_agent_requires_signed_bundle\n";
+      return EX_USAGE;
+    }
+    macos::PrepareMacosPermissionResponsibleApplication();
+    bool screen = false;
+    bool accessibility = false;
+    macos::ReadQuietPermissionReadiness(&screen, &accessibility);
+    std::cout << "{\"screenRecording\":" << (screen ? "true" : "false")
+              << ",\"accessibility\":" << (accessibility ? "true" : "false") << "}\n";
+    return EXIT_SUCCESS;
+  }
   if (argc == 3 && std::strcmp(argv[1], "--aidesk-status-probe") == 0) {
     @autoreleasepool {
       NSURL *state_url = [NSURL URLWithString:[NSString stringWithUTF8String:argv[2]]];

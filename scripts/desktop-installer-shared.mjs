@@ -783,11 +783,7 @@ resolve_target_unix_user() {
 
 resolve_macos_console_gui_uid() {
   [ "$PLATFORM" = "darwin" ] || return 1
-  if [ -n "\${IMCODES_CONSOLE_USER:-}" ]; then
-    cu="$IMCODES_CONSOLE_USER"
-  else
-    cu="$(stat -f '%Su' /dev/console 2>/dev/null || true)"
-  fi
+  cu="$(stat -f '%Su' /dev/console 2>/dev/null || true)"
   case "$cu" in
     ""|"root"|"loginwindow"|"_mbsetupuser")
       return 1

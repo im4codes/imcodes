@@ -69,6 +69,11 @@ void StartPermissionRegistrationInBackground() noexcept;
 // than being attributed to a parent terminal.
 void PrepareMacosPermissionResponsibleApplication() noexcept;
 
+// Non-prompting preflight of Screen Recording and Accessibility for the
+// signed aiDesk.to application bundle.
+void ReadQuietPermissionReadiness(bool* screen_recording,
+                                  bool* accessibility) noexcept;
+
 // True only for the main executable of the signed aiDesk.to application. A
 // nested helper sees the same outer NSBundle, so the executable basename is
 // also checked to prevent recursive dispatch.

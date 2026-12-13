@@ -1,11 +1,15 @@
-import { spawn } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { mkdir, rm, writeFile } from 'node:fs/promises';
+import { mkdir, rename, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { MACOS_PRIVACY_PANE_URL, isRemoteDesktopLocalPermissionTarget, type RemoteDesktopLocalPermissionTarget } from '../../shared/remote-desktop-local-management.js';
 import { imcodesStateDir, imcodesStateDirForHome } from '../util/imcodes-state-dir.js';
-import { MACOS_REMOTE_DESKTOP_RESPONSIBLE_APP_PATH } from './macos-remote-desktop-responsible-spawn.js';
-import { launchMacosUserSessionCommand, resolveMacosUserSession, type MacosUserSession } from './user-session-launcher.js';
+import {
+  MACOS_REMOTE_DESKTOP_RESPONSIBLE_APP_PATH,
+  executeMacosAideskAppCommand,
+} from './macos-remote-desktop-responsible-spawn.js';
+import { MACOS_LAUNCHCTL_PATH, launchMacosUserSessionCommand, resolveMacosUserSession, type MacosUserSession } from './user-session-launcher.js';
 
 export const MACOS_AIDESK_APPLICATION_PATH = '/Applications/aiDesk.to by IM.codes.app';
 export const MACOS_PERMISSION_ONBOARDING_PENDING_FILE = 'macos-permission-onboarding.pending';
@@ -121,13 +125,50 @@ export interface ConsumeQueuedMacosPermissionOnboardingDeps {
   userStateDir?: string;
   exists?: (path: string) => boolean;
   resolveUser?: () => Promise<MacosUserSession>;
+  claimPendingMarker?: (markerPath: string, claimPath: string) => Promise<boolean>;
   removePendingMarker?: (path: string) => Promise<void>;
-  launchUserApp?: (user: MacosUserSession, appPath: string) => void;
+  restorePendingMarker?: (claimPath: string, markerPath: string) => Promise<void>;
+  launchUserApp?: (user: MacosUserSession, appPath: string) => void | Promise<void>;
+}
+
+const ONBOARDING_OPEN_TIMEOUT_MS = 10_000;
+const PERMISSION_READINESS_TIMEOUT_MS = 8_000;
+const PERMISSION_READINESS_MAX_BUFFER_BYTES = 64 * 1024;
+const inProcessMarkerConsumeChain = new Map<string, Promise<unknown>>();
+
+function runSerializedMarkerConsume<T>(key: string, fn: () => Promise<T>): Promise<T> {
+  const previous = inProcessMarkerConsumeChain.get(key) ?? Promise.resolve();
+  const next = previous.then(fn, fn);
+  const cleanup = next.then(() => undefined, () => undefined).finally(() => {
+    if (inProcessMarkerConsumeChain.get(key) === cleanup) {
+      inProcessMarkerConsumeChain.delete(key);
+    }
+  });
+  inProcessMarkerConsumeChain.set(key, cleanup);
+  return next;
+}
+
+function defaultLaunchUserAppChecked(user: MacosUserSession, appPath: string): Promise<void> {
+  return new Promise((resolvePromise, rejectPromise) => {
+    execFile(
+      MACOS_LAUNCHCTL_PATH,
+      ['asuser', String(user.uid), '/usr/bin/open', '-a', appPath],
+      { timeout: ONBOARDING_OPEN_TIMEOUT_MS, encoding: 'utf8' },
+      (error, _stdout, stderr) => {
+        if (error) {
+          rejectPromise(new Error(String(stderr || error.message).trim() || 'macos_onboarding_launch_failed'));
+          return;
+        }
+        resolvePromise();
+      },
+    );
+  });
 }
 
 /**
- * Consume a pending permission-onboarding intent once `aiDesk.to by IM.codes.app` is present on disk and launch
- * onboarding in the active Aqua session.
+ * Atomically claim and consume a pending permission-onboarding intent once `aiDesk.to by IM.codes.app`
+ * is present on disk and launch onboarding in the active Aqua session. Confirmed launch removes the claim;
+ * launch failure restores the marker cleanly for the next retry. Concurrent callers claim at most once.
  */
 export async function consumeQueuedMacosPermissionOnboarding(
   deps: ConsumeQueuedMacosPermissionOnboardingDeps = {},
@@ -135,7 +176,6 @@ export async function consumeQueuedMacosPermissionOnboarding(
   const platform = deps.platform ?? process.platform;
   const env = deps.env ?? process.env;
   if (platform !== 'darwin' || env.IMCODES_HOME?.trim()) return false;
-  const exists = deps.exists ?? existsSync;
   const appPath = resolveInstalledMacosAideskAppPath(deps);
   if (!appPath) return false;
   let user: MacosUserSession;
@@ -146,20 +186,84 @@ export async function consumeQueuedMacosPermissionOnboarding(
   }
   const userStateDir = deps.userStateDir ?? imcodesStateDirForHome(user.home, env);
   const markerPath = join(userStateDir, MACOS_PERMISSION_ONBOARDING_PENDING_FILE);
-  if (!exists(markerPath)) return false;
-  try {
-    await (deps.removePendingMarker ?? ((p) => rm(p, { force: true })))(markerPath);
-  } catch {
-    return false;
-  }
-  try {
-    if (deps.launchUserApp) {
-      deps.launchUserApp(user, appPath);
-    } else {
-      launchMacosUserSessionCommand(user, { executable: '/usr/bin/open', args: ['-a', appPath] });
+  return await runSerializedMarkerConsume(markerPath, async () => {
+    const claimPath = `${markerPath}.claiming.${process.pid}.${randomBytes(6).toString('hex')}`;
+    const claimMarker = deps.claimPendingMarker ?? (async (src: string, dst: string) => {
+      try {
+        await rename(src, dst);
+        return true;
+      } catch {
+        return false;
+      }
+    });
+    if (!(await claimMarker(markerPath, claimPath))) return false;
+    try {
+      await (deps.launchUserApp ?? defaultLaunchUserAppChecked)(user, appPath);
+    } catch {
+      const restoreMarker = deps.restorePendingMarker ?? (async (src: string, dst: string) => {
+        try {
+          await rename(src, dst);
+        } catch {
+          await rm(src, { force: true }).catch(() => {});
+        }
+      });
+      await restoreMarker(claimPath, markerPath).catch(() => {});
+      return false;
+    }
+    try {
+      await (deps.removePendingMarker ?? ((p) => rm(p, { force: true })))(claimPath);
+    } catch {
+      // Launch already succeeded; failing to unlink temporary claim file is non-fatal.
     }
     return true;
+  });
+}
+
+export interface ProbeMacosAideskAppPermissionReadinessDeps {
+  platform?: NodeJS.Platform;
+  appPath?: string;
+  appPaths?: readonly string[];
+  exists?: (path: string) => boolean;
+  resolveUser?: () => Promise<MacosUserSession>;
+  runAppCommand?: typeof executeMacosAideskAppCommand;
+}
+
+/**
+ * Quietly inspect Screen Recording and Accessibility directly from an installed & signed `aiDesk.to by IM.codes.app`
+ * bundle without requiring `remote-desktop-worker/darwin-<arch>/current` promotion or server enrollment.
+ * Never triggers TCC prompts; returns `null` when unavailable or unverified.
+ */
+export async function probeMacosAideskAppPermissionReadiness(
+  deps: ProbeMacosAideskAppPermissionReadinessDeps = {},
+): Promise<{ screenRecording: boolean; accessibility: boolean } | null> {
+  if ((deps.platform ?? process.platform) !== 'darwin') return null;
+  const appPath = resolveInstalledMacosAideskAppPath(deps);
+  if (!appPath) return null;
+  let user: MacosUserSession;
+  try {
+    user = await (deps.resolveUser ?? resolveMacosUserSession)();
   } catch {
-    return false;
+    return null;
+  }
+  try {
+    const output = await (deps.runAppCommand ?? executeMacosAideskAppCommand)({
+      user,
+      appPath,
+      args: ['--aidesk-permission-readiness'],
+      timeoutMs: PERMISSION_READINESS_TIMEOUT_MS,
+      maxBufferBytes: PERMISSION_READINESS_MAX_BUFFER_BYTES,
+    });
+    const parsed = JSON.parse(output.stdout.trim()) as unknown;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+    const rec = parsed as Record<string, unknown>;
+    if (typeof rec.screenRecording !== 'boolean' || typeof rec.accessibility !== 'boolean') {
+      return null;
+    }
+    return {
+      screenRecording: rec.screenRecording,
+      accessibility: rec.accessibility,
+    };
+  } catch {
+    return null;
   }
 }

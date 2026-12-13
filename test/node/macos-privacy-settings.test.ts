@@ -10,6 +10,7 @@ import {
   openMacosPermissionOnboarding,
   openMacosPrivacyPane,
   openOrQueueMacosPermissionOnboarding,
+  probeMacosAideskAppPermissionReadiness,
 } from '../../src/node/macos-privacy-settings.js';
 import { MACOS_REMOTE_DESKTOP_RESPONSIBLE_APP_PATH } from '../../src/node/macos-remote-desktop-responsible-spawn.js';
 
@@ -94,5 +95,111 @@ describe('macOS privacy panes', () => {
     const scopedEnv = { HOME: fakeHome, IMCODES_HOME: join(fakeHome, 'scoped') };
     expect(await openOrQueueMacosPermissionOnboarding({ platform: 'darwin', env: scopedEnv, exists: () => false, launchApp })).toBe('skipped');
     expect(existsSync(join(scopedEnv.IMCODES_HOME, MACOS_PERMISSION_ONBOARDING_PENDING_FILE))).toBe(false);
+  });
+
+  it('claims pending onboarding marker atomically under concurrent consumers and restores marker on launch failure', async () => {
+    const fakeHome = mkdtempSync(join(tmpdir(), 'imcodes-onboard-atomic-'));
+    tempDirs.push(fakeHome);
+    const stateDir = join(fakeHome, '.imcodes');
+    mkdirSync(stateDir, { recursive: true });
+    const markerPath = join(stateDir, MACOS_PERMISSION_ONBOARDING_PENDING_FILE);
+    const env = { HOME: fakeHome };
+    const appExists = (p: string) => p === MACOS_AIDESK_APPLICATION_PATH;
+    const resolveUser = async () => ({ name: 'tester', uid: 501, gid: 20, home: fakeHome, tempDir: fakeHome });
+
+    // Queue once, then race two concurrent consumers against the same real marker file.
+    expect(await openOrQueueMacosPermissionOnboarding({ platform: 'darwin', env, exists: () => false })).toBe('queued');
+    expect(existsSync(markerPath)).toBe(true);
+    let launched = 0;
+    const [r1, r2] = await Promise.all([
+      consumeQueuedMacosPermissionOnboarding({
+        platform: 'darwin',
+        env,
+        exists: appExists,
+        resolveUser,
+        launchUserApp: async () => {
+          launched += 1;
+          await new Promise((r) => setTimeout(r, 20));
+        },
+      }),
+      consumeQueuedMacosPermissionOnboarding({
+        platform: 'darwin',
+        env,
+        exists: appExists,
+        resolveUser,
+        launchUserApp: async () => {
+          launched += 1;
+        },
+      }),
+    ]);
+    expect([r1, r2].sort()).toEqual([false, true]);
+    expect(launched).toBe(1);
+    expect(existsSync(markerPath)).toBe(false);
+
+    // If open -a fails, marker MUST be restored so the next retry succeeds once user session accepts it.
+    expect(await openOrQueueMacosPermissionOnboarding({ platform: 'darwin', env, exists: () => false })).toBe('queued');
+    let shouldFail = true;
+    const retryLaunch = vi.fn(async () => {
+      if (shouldFail) throw new Error('open_failed');
+    });
+    expect(await consumeQueuedMacosPermissionOnboarding({
+      platform: 'darwin',
+      env,
+      exists: appExists,
+      resolveUser,
+      launchUserApp: retryLaunch,
+    })).toBe(false);
+    expect(existsSync(markerPath)).toBe(true);
+
+    shouldFail = false;
+    expect(await consumeQueuedMacosPermissionOnboarding({
+      platform: 'darwin',
+      env,
+      exists: appExists,
+      resolveUser,
+      launchUserApp: retryLaunch,
+    })).toBe(true);
+    expect(existsSync(markerPath)).toBe(false);
+    expect(retryLaunch).toHaveBeenCalledTimes(2);
+  });
+
+  it('probeMacosAideskAppPermissionReadiness reads quiet readiness directly from signed .pkg app bundle without remote-desktop-worker store', async () => {
+    const resolveUser = async () => ({ name: 'tester', uid: 501, gid: 20, home: '/Users/tester', tempDir: '/tmp' });
+    let nextJson = JSON.stringify({ screenRecording: false, accessibility: false });
+    const runAppCommand = vi.fn(async () => ({ stdout: nextJson, stderr: '' }));
+
+    const r1 = await probeMacosAideskAppPermissionReadiness({
+      platform: 'darwin',
+      exists: (p) => p === MACOS_AIDESK_APPLICATION_PATH,
+      resolveUser,
+      runAppCommand,
+    });
+    expect(r1).toEqual({ screenRecording: false, accessibility: false });
+    expect(runAppCommand).toHaveBeenCalledWith(expect.objectContaining({
+      appPath: MACOS_AIDESK_APPLICATION_PATH,
+      args: ['--aidesk-permission-readiness'],
+    }));
+
+    nextJson = JSON.stringify({ screenRecording: true, accessibility: true });
+    expect(await probeMacosAideskAppPermissionReadiness({
+      platform: 'darwin',
+      exists: (p) => p === MACOS_AIDESK_APPLICATION_PATH,
+      resolveUser,
+      runAppCommand,
+    })).toEqual({ screenRecording: true, accessibility: true });
+
+    // Malformed output or missing bundle fails safely to null.
+    expect(await probeMacosAideskAppPermissionReadiness({
+      platform: 'darwin',
+      exists: (p) => p === MACOS_AIDESK_APPLICATION_PATH,
+      resolveUser,
+      runAppCommand: async () => ({ stdout: 'not-json', stderr: '' }),
+    })).toBeNull();
+    expect(await probeMacosAideskAppPermissionReadiness({
+      platform: 'darwin',
+      exists: () => false,
+      resolveUser,
+      runAppCommand,
+    })).toBeNull();
   });
 });
