@@ -673,5 +673,78 @@ describe('resolveAskQuestionAnswerMap', () => {
     expect(snapAsk.seenIdentities.has('tool:call_wrap_ask_1')).toBe(true);
     expect(isAnyAskBoundaryEvent(ordinaryMcpAfterAsk)).toBe(false);
     expect(isAnyAskBoundaryEvent(wrappedAsk)).toBe(true);
+
+    // Inline JSON + host-placeholder { toolSummary } succeeds, while inline JSON + explicit invalid input stops fallback
+    const inlineDirectPlaceholder = {
+      eventId: 'evt-inline-direct-placeholder',
+      type: 'tool.call',
+      ts: 1_700_000_023_000,
+      payload: {
+        tool: `Run mcp_imcodes-memory_ask_user ${JSON.stringify({
+          questions: [{ question: 'Inline placeholder?', options: [{ label: 'Yes' }, { label: 'No' }] }],
+        })}`,
+        toolCallId: 'call_inline_direct_placeholder',
+        input: { toolSummary: 'Host metadata only' },
+      },
+    };
+    const inlineWrapPlaceholder = {
+      eventId: 'evt-inline-wrap-placeholder',
+      type: 'tool.call',
+      ts: 1_700_000_024_000,
+      payload: {
+        tool: `Run call_mcp_tool ${JSON.stringify({
+          ServerName: 'imcodes-memory',
+          ToolName: 'ask_user',
+          Arguments: {
+            questions: [{ question: 'Wrapped inline placeholder?', options: [{ label: 'Yes' }, { label: 'No' }] }],
+          },
+        })}`,
+        toolCallId: 'call_inline_wrap_placeholder',
+        input: { toolSummary: 'Host metadata only' },
+      },
+    };
+    expect(findTrailingAskQuestion([inlineDirectPlaceholder])?.questions).toHaveLength(1);
+    expect(findTrailingAskQuestion([inlineWrapPlaceholder])?.questions).toHaveLength(1);
+
+    const inlineDirectExplicitInvalid = {
+      eventId: 'evt-inline-direct-bad',
+      type: 'tool.call',
+      ts: 1_700_000_025_000,
+      payload: {
+        tool: `Run mcp_imcodes-memory_ask_user ${JSON.stringify({
+          questions: [{ question: 'Inline valid?', options: [{ label: 'Yes' }, { label: 'No' }] }],
+        })}`,
+        toolCallId: 'call_inline_direct_bad',
+        input: {
+          questions: [{ question: 'Input valid?', options: [{ label: 'Yes' }, { label: 'No' }] }],
+          toolSummary: 123,
+        },
+      },
+    };
+    const inlineWrapExplicitInvalid = {
+      eventId: 'evt-inline-wrap-bad',
+      type: 'tool.call',
+      ts: 1_700_000_026_000,
+      payload: {
+        tool: `Run call_mcp_tool ${JSON.stringify({
+          ServerName: 'imcodes-memory',
+          ToolName: 'ask_user',
+          Arguments: {
+            questions: [{ question: 'Wrapped inline valid?', options: [{ label: 'Yes' }, { label: 'No' }] }],
+          },
+        })}`,
+        toolCallId: 'call_inline_wrap_bad',
+        input: {
+          ServerName: 'imcodes-memory',
+          ToolName: 'ask_user',
+          Arguments: {
+            questions: [{ question: 'Input valid?', options: [{ label: 'Yes' }, { label: 'No' }] }],
+            toolSummary: 123,
+          },
+        },
+      },
+    };
+    expect(findTrailingAskQuestion([inlineDirectExplicitInvalid])).toBeNull();
+    expect(findTrailingAskQuestion([inlineWrapExplicitInvalid])).toBeNull();
   });
 });

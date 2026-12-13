@@ -322,6 +322,22 @@ function extractInlineJsonSlice(name: unknown): string | undefined {
  * Strict `ask_user` calls (direct or wrapped) validate exclusively via
  * `parseMcpAskUserInput`; legacy native tools retain `extractAskQuestionsFromToolInput`.
  */
+function isEmptyHostPlaceholderAfterStrip(raw: unknown): boolean {
+  if (raw === undefined || raw === null) return true;
+  if (typeof raw === 'string' && raw.trim().length === 0) return true;
+  let stripped = stripAskUserHostWrapperFields(raw);
+  if (typeof stripped === 'string') {
+    const trimmed = stripped.trim();
+    if (!trimmed.startsWith('{')) return false;
+    try {
+      stripped = JSON.parse(trimmed);
+    } catch {
+      return false;
+    }
+  }
+  return isPlainObject(stripped) && Object.keys(stripped).length === 0;
+}
+
 export function resolveAskQuestionToolCall(
   name: unknown,
   rawInput: unknown,
@@ -330,7 +346,9 @@ export function resolveAskQuestionToolCall(
   if (directCanonical) {
     const isMcpAskUser = isMcpAskUserToolName(name);
     if (isMcpAskUser) {
-      const candidateInput = rawInput !== undefined ? rawInput : extractInlineJsonSlice(name);
+      const candidateInput = !isEmptyHostPlaceholderAfterStrip(rawInput)
+        ? rawInput
+        : extractInlineJsonSlice(name);
       const parsed = candidateInput !== undefined
         ? parseMcpAskUserInput(stripAskUserHostWrapperFields(candidateInput))
         : { ok: false as const, error: '' };
@@ -356,7 +374,9 @@ export function resolveAskQuestionToolCall(
   }
   if (!isCallMcpToolName(name)) return null;
 
-  let wrapperInput: unknown = rawInput !== undefined ? rawInput : extractInlineJsonSlice(name);
+  let wrapperInput: unknown = !isEmptyHostPlaceholderAfterStrip(rawInput)
+    ? rawInput
+    : extractInlineJsonSlice(name);
   if (typeof wrapperInput === 'string') {
     const trimmed = wrapperInput.trim();
     if (!trimmed.startsWith('{')) return null;
@@ -423,6 +443,25 @@ function collectToolCallPayloadCandidates(
   ];
 }
 
+function selectStrictAskInputCandidate(
+  payload: Record<string, unknown>,
+  fallbackText?: string,
+): unknown {
+  for (const candidate of collectToolCallPayloadCandidates(payload)) {
+    if (!isEmptyHostPlaceholderAfterStrip(candidate)) {
+      return candidate;
+    }
+  }
+  if (
+    typeof fallbackText === 'string'
+    && fallbackText.trim().startsWith('{')
+    && !isEmptyHostPlaceholderAfterStrip(fallbackText)
+  ) {
+    return fallbackText;
+  }
+  return undefined;
+}
+
 export function isAskQuestionToolCallPayload(
   payload: Record<string, unknown> | undefined,
   fallbackText?: string,
@@ -430,11 +469,7 @@ export function isAskQuestionToolCallPayload(
   if (!payload || typeof payload !== 'object') return false;
   if (isAskQuestionToolName(payload.tool)) return true;
   if (!isCallMcpToolName(payload.tool)) return false;
-  for (const candidate of collectToolCallPayloadCandidates(payload, fallbackText)) {
-    if (candidate === undefined || candidate === null) continue;
-    if (resolveAskQuestionToolCall(payload.tool, candidate) !== null) return true;
-  }
-  return resolveAskQuestionToolCall(payload.tool, undefined) !== null;
+  return resolveAskQuestionToolCall(payload.tool, selectStrictAskInputCandidate(payload, fallbackText)) !== null;
 }
 
 export function normalizeAskQuestionsPayload(raw: unknown): AskQuestionItem[] {
@@ -584,23 +619,13 @@ export function extractAskQuestionsFromToolCallPayload(
   if (!payload || typeof payload !== 'object') {
     return fallbackText ? extractAskQuestionsFromToolInput(fallbackText) : [];
   }
-  const candidates = collectToolCallPayloadCandidates(payload, fallbackText);
-  if (isCallMcpToolName(payload.tool)) {
-    for (const candidate of candidates) {
-      if (candidate === undefined || candidate === null) continue;
-      const resolved = resolveAskQuestionToolCall(payload.tool, candidate);
-      if (resolved && resolved.questions.length > 0) return resolved.questions;
-    }
-    return resolveAskQuestionToolCall(payload.tool, undefined)?.questions ?? [];
+  if (isCallMcpToolName(payload.tool) || (typeof payload.tool === 'string' && isMcpAskUserToolName(payload.tool))) {
+    const candidate = selectStrictAskInputCandidate(payload, fallbackText);
+    return resolveAskQuestionToolCall(payload.tool, candidate)?.questions ?? [];
   }
-  const strictAskUser = typeof payload.tool === 'string' && isMcpAskUserToolName(payload.tool);
+  const candidates = collectToolCallPayloadCandidates(payload, fallbackText);
   for (const candidate of candidates) {
     if (candidate === undefined || candidate === null) continue;
-    if (strictAskUser) {
-      const parsed = parseMcpAskUserInput(stripAskUserHostWrapperFields(candidate));
-      if (parsed.ok) return parsed.questions;
-      continue;
-    }
     const questions = extractAskQuestionsFromToolInput(candidate);
     if (questions.length > 0) return questions;
   }

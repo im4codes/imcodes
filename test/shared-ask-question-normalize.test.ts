@@ -336,6 +336,54 @@ describe('shared ask-question normalization', () => {
         input: invalidInput,
       })).toEqual([]);
     }
+
+    // Inline JSON + host-placeholder input falls back identically on daemon and Web,
+    // while explicit non-empty invalid input stops fallback on BOTH daemon and Web.
+    const inlineDirectTool = `Run mcp_imcodes-memory_ask_user ${JSON.stringify({ questions: liveQuestions })}`;
+    const inlineWrappedTool = `Run call_mcp_tool ${JSON.stringify({
+      ServerName: 'imcodes-memory',
+      ToolName: 'ask_user',
+      Arguments: { questions: liveQuestions },
+    })}`;
+    expect(resolveAskQuestionToolCall(inlineDirectTool, { toolSummary: 'Host metadata only' })?.questions).toHaveLength(2);
+    expect(resolveAskQuestionToolCall(inlineWrappedTool, { toolSummary: 'Host metadata only' })?.questions).toHaveLength(2);
+    expect(extractAskQuestionsFromToolCallPayload(
+      { tool: inlineDirectTool, input: { toolSummary: 'Host metadata only' } },
+      'toolSummary: Host metadata only',
+    )).toHaveLength(2);
+    expect(extractAskQuestionsFromToolCallPayload(
+      { tool: inlineWrappedTool, input: { toolSummary: 'Host metadata only' } },
+      'toolSummary: Host metadata only',
+    )).toHaveLength(2);
+    expect(isAskQuestionToolCallPayload(
+      { tool: inlineWrappedTool, input: { toolSummary: 'Host metadata only' } },
+      'toolSummary: Host metadata only',
+    )).toBe(true);
+
+    // Explicit non-empty invalid input must stop fallback even when inline JSON is valid
+    for (const invalidInput of [
+      { questions: liveQuestions, toolSummary: 123 },
+      { questions: [] },
+      { questions: liveQuestions, extraUnknown: 'foo' },
+    ]) {
+      expect(resolveAskQuestionToolCall(inlineDirectTool, invalidInput)?.questions).toEqual([]);
+      expect(extractAskQuestionsFromToolCallPayload({ tool: inlineDirectTool, input: invalidInput })).toEqual([]);
+    }
+    const invalidWrappedWithInline = {
+      ServerName: 'imcodes-memory',
+      ToolName: 'ask_user',
+      Arguments: { questions: liveQuestions, toolSummary: 123 },
+    };
+    expect(resolveAskQuestionToolCall(inlineWrappedTool, invalidWrappedWithInline)?.questions).toEqual([]);
+    expect(extractAskQuestionsFromToolCallPayload({ tool: inlineWrappedTool, input: invalidWrappedWithInline })).toEqual([]);
+    const nonAskWrappedWithInline = {
+      ServerName: 'imcodes-memory',
+      ToolName: 'search_memory',
+      Arguments: { query: 'test' },
+    };
+    expect(resolveAskQuestionToolCall(inlineWrappedTool, nonAskWrappedWithInline)).toBeNull();
+    expect(isAskQuestionToolCallPayload({ tool: inlineWrappedTool, input: nonAskWrappedWithInline })).toBe(false);
+    expect(extractAskQuestionsFromToolCallPayload({ tool: inlineWrappedTool, input: nonAskWrappedWithInline })).toEqual([]);
   });
 
   it('normalizes OpenCode multiple + Copilot choices and parses ordered answers', () => {

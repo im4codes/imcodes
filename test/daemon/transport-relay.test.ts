@@ -2960,6 +2960,49 @@ describe('transport-relay (timeline-emitter based)', () => {
         },
         output: 'validation_failed',
       });
+      // 5. Inline JSON title + host-placeholder { toolSummary } extracts questions identically,
+      //    while valid inline JSON + explicit invalid input fails closed without falling back to inline JSON.
+      fireTool('sess-agy-mcp', {
+        id: 'call-inline-direct-placeholder',
+        name: `Run mcp_imcodes-memory_ask_user ${JSON.stringify({ questions: liveInput.questions })}`,
+        status: 'complete',
+        input: { toolSummary: 'Host metadata only' },
+        output: JSON.stringify({ status: 'ok', surfaced: true, questionCount: 2 }),
+      });
+      fireTool('sess-agy-mcp', {
+        id: 'call-inline-wrap-placeholder',
+        name: `Run call_mcp_tool ${JSON.stringify({
+          ServerName: 'imcodes-memory',
+          ToolName: 'ask_user',
+          Arguments: { questions: liveInput.questions },
+        })}`,
+        status: 'complete',
+        input: { toolSummary: 'Host metadata only' },
+        output: JSON.stringify({ status: 'ok', surfaced: true, questionCount: 2 }),
+      });
+      fireTool('sess-agy-mcp', {
+        id: 'call-inline-direct-explicit-invalid',
+        name: `Run mcp_imcodes-memory_ask_user ${JSON.stringify({ questions: liveInput.questions })}`,
+        status: 'complete',
+        input: { questions: liveInput.questions, toolSummary: 123 },
+        output: 'validation_failed',
+      });
+      fireTool('sess-agy-mcp', {
+        id: 'call-inline-wrap-explicit-invalid',
+        name: `Run call_mcp_tool ${JSON.stringify({
+          ServerName: 'imcodes-memory',
+          ToolName: 'ask_user',
+          Arguments: { questions: liveInput.questions },
+        })}`,
+        status: 'complete',
+        input: {
+          ServerName: 'imcodes-memory',
+          ToolName: 'ask_user',
+          Arguments: { questions: liveInput.questions, toolSummary: 123 },
+        },
+        output: 'validation_failed',
+      });
+
       // Native AskUserQuestion / ask_question retain original inputForEmptyCheck and fall back to generic tool.call when completed with metadata only.
       fireTool('sess-agy-mcp', {
         id: 'call-native-metadata-fallback',
@@ -2969,15 +3012,23 @@ describe('transport-relay (timeline-emitter based)', () => {
         output: 'done',
       });
 
-      expect(emitMock.mock.calls.filter((c) => c[1] === 'ask.question')).toHaveLength(3);
+      expect(emitMock.mock.calls.filter((c) => c[1] === 'ask.question').map((c) => c[2].toolUseId)).toEqual([
+        'call_4838477385495512747',
+        'call-stream-summary-then-questions',
+        'call-wrap-summary',
+        'call-inline-direct-placeholder',
+        'call-inline-wrap-placeholder',
+      ]);
       expect(emitMock.mock.calls.filter((c) => c[1] === 'tool.call').map((c) => c[2].toolCallId)).toEqual([
         'call-complete-summary-only',
         'call-bad-summary-type',
         'call-bad-extra-key',
         'call-bad-outer-summary-type',
+        'call-inline-direct-explicit-invalid',
+        'call-inline-wrap-explicit-invalid',
         'call-native-metadata-fallback',
       ]);
-      expect(emitMock.mock.calls.filter((c) => c[1] === 'tool.result')).toHaveLength(5);
+      expect(emitMock.mock.calls.filter((c) => c[1] === 'tool.result')).toHaveLength(7);
     });
 
     it('finalizes in-flight assistant.text BEFORE ask.question and deduplicates late delta.final / onComplete with trimEnd or different step messageId', () => {

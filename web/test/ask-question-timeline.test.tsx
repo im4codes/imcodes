@@ -1715,4 +1715,61 @@ describe('ask.question timeline card option clickability & indicators', () => {
     expect(regularRows[0]?.textContent).toContain('call_mcp_tool');
     expect(container.querySelectorAll('.ask-question-timeline-card')).toHaveLength(1);
   });
+
+  it('matches daemon source selection when inline JSON and host-placeholder or explicit invalid rawInput coexist', () => {
+    const inlinePlaceholderEvent: TimelineEvent = {
+      eventId: 'tc-inline-placeholder-1',
+      type: 'tool.call',
+      ts: 1_700_000_030_000,
+      seq: 1,
+      epoch: 1,
+      sessionId: 'sess-agy',
+      payload: {
+        tool: `Run mcp_imcodes-memory_ask_user ${JSON.stringify({
+          questions: [{ question: 'Pick target via inline JSON?', options: [{ label: 'Prod' }, { label: 'Test' }] }],
+        })}`,
+        toolCallId: 'call_inline_placeholder_1',
+        input: { toolSummary: 'Host metadata only' },
+      },
+    };
+    const inlineInvalidEvent: TimelineEvent = {
+      eventId: 'tc-inline-invalid-1',
+      type: 'tool.call',
+      ts: 1_700_000_031_000,
+      seq: 2,
+      epoch: 1,
+      sessionId: 'sess-agy',
+      payload: {
+        tool: `Run call_mcp_tool ${JSON.stringify({
+          ServerName: 'imcodes-memory',
+          ToolName: 'ask_user',
+          Arguments: {
+            questions: [{ question: 'Should NOT fallback when input is malformed?', options: [{ label: 'Yes' }, { label: 'No' }] }],
+          },
+        })}`,
+        toolCallId: 'call_inline_invalid_1',
+        status: 'complete',
+        input: {
+          ServerName: 'imcodes-memory',
+          ToolName: 'ask_user',
+          Arguments: {
+            questions: [{ question: 'Malformed summary type', options: [{ label: 'A' }, { label: 'B' }] }],
+            toolSummary: 123,
+          },
+        },
+      },
+    };
+
+    const { container } = render(
+      <ChatView events={[inlinePlaceholderEvent, inlineInvalidEvent]} loading={false} onAskAnswer={vi.fn(() => true)} />,
+    );
+    const askCards = container.querySelectorAll('.ask-question-timeline-card');
+    expect(askCards).toHaveLength(1);
+    expect(askCards[0]?.getAttribute('data-event-id')).toBe('tc-inline-placeholder-1');
+    expect(askCards[0]?.textContent).toContain('Pick target via inline JSON?');
+    const regularRows = container.querySelectorAll('.chat-tool');
+    expect(regularRows).toHaveLength(1);
+    expect(regularRows[0]?.textContent).toContain('call_mcp_tool');
+    expect(regularRows[0]?.textContent).not.toContain('Pick target via inline JSON?');
+  });
 });
