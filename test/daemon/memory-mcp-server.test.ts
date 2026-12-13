@@ -2336,3 +2336,71 @@ describe('createMemoryMcpServerFromEnv supervision wiring', () => {
     expect(seen[0]).toBe(marker);
   });
 });
+
+describe('ask_user eager MCP tool', () => {
+  it('exposes ask_user in both dynamic bootstrap and static_full tools/list without mcp_tool_search and validates payloads cleanly', async () => {
+    const { Client } = await import('@modelcontextprotocol/sdk/client/index.js');
+    const { InMemoryTransport } = await import('@modelcontextprotocol/sdk/inMemory.js');
+    const { createMemoryMcpServerFromEnv } = await import('../../src/daemon/memory-mcp-server.js');
+    const { createMemoryMcpToolHandlers } = await import('../../src/daemon/memory-mcp-tools.js');
+    const { MEMORY_MCP_TOOL_NAMES } = await import('../../shared/memory-mcp-contracts.js');
+
+    for (const mode of [undefined, 'static_full'] as const) {
+      const server = createMemoryMcpServerFromEnv({
+        env: mode ? { IMCODES_MCP_TOOL_CATALOG_MODE: mode } : {},
+      });
+      const client = new Client({ name: 'ask-user-test', version: '1' });
+      const [ct, st] = InMemoryTransport.createLinkedPair();
+      await Promise.all([client.connect(ct), server.connect(st)]);
+      try {
+        const listed = await client.listTools();
+        const askTool = listed.tools.find((t) => t.name === MEMORY_MCP_TOOL_NAMES.ASK_USER);
+        expect(askTool, `ask_user missing in mode=${mode ?? 'dynamic'}`).toBeDefined();
+        expect(askTool?.description).toContain('(Recommended)');
+
+        const okRes = await client.callTool({
+          name: MEMORY_MCP_TOOL_NAMES.ASK_USER,
+          arguments: {
+            questions: [{
+              question: 'Choose mode',
+              header: 'Mode',
+              options: [{ label: 'Fast (Recommended)', recommended: true }, { label: 'Thorough' }],
+            }],
+          },
+        });
+        expect(okRes.structuredContent ?? JSON.parse((okRes.content[0] as { text: string }).text)).toMatchObject({
+          status: 'ok',
+          surfaced: true,
+          questionCount: 1,
+        });
+
+        const emptyRes = await client.callTool({
+          name: MEMORY_MCP_TOOL_NAMES.ASK_USER,
+          arguments: { questions: [{ question: '   ' }] },
+        });
+        const emptyParsed = emptyRes.structuredContent ?? JSON.parse((emptyRes.content[0] as { text: string }).text);
+        expect(emptyParsed).toMatchObject({
+          status: 'error',
+          reason: 'validation_failed',
+        });
+      } finally {
+        await client.close();
+      }
+    }
+
+    const handlers = createMemoryMcpToolHandlers({ sessionName: 'deck_sub_1', projectName: 'proj' });
+    await expect(handlers[MEMORY_MCP_TOOL_NAMES.ASK_USER]({ questions: [] })).resolves.toMatchObject({
+      status: 'error',
+      reason: 'validation_failed',
+    });
+    await expect(handlers[MEMORY_MCP_TOOL_NAMES.ASK_USER]({
+      question: 'Direct single question?',
+      is_multi_select: true,
+      choices: ['A', 'B'],
+    })).resolves.toMatchObject({
+      status: 'ok',
+      surfaced: true,
+      questionCount: 1,
+    });
+  });
+});

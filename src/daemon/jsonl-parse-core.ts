@@ -20,9 +20,7 @@ import { normalizeClaudeFileChange } from './file-change-normalizer.js';
 import { resolveContextWindow } from '../shared/models/context.js';
 import { isClaudeSyntheticSeedAssistant } from '../shared/claude-synthetic-seed.js';
 import {
-  canonicalAskQuestionToolName,
-  extractAskQuestionsFromToolInput,
-  extractAskQuestionsFromToolName,
+  resolveAskQuestionToolCall,
 } from '../../shared/ask-question-normalize.js';
 
 // ── Types reproduced locally (structurally identical to jsonl-watcher) ──────
@@ -55,10 +53,12 @@ interface PendingClaudeToolCall {
 export interface ParseContext {
   /** sessionName -> toolUseId -> pending metadata. */
   readonly pendingToolCalls: Map<string, Map<string, PendingClaudeToolCall>>;
+  /** sessionName -> surfaced interactive question toolUseIds (for suppressing paired raw tool_result). */
+  readonly surfacedAskToolIds?: Map<string, Set<string>>;
 }
 
 export function createParseContext(): ParseContext {
-  return { pendingToolCalls: new Map() };
+  return { pendingToolCalls: new Map(), surfacedAskToolIds: new Map() };
 }
 
 /**
@@ -180,6 +180,26 @@ function takeClaudeToolCall(ctx: ParseContext, sessionName: string, toolUseId?: 
 /** Drop all pending state for a session — called by caller when the watcher stops. */
 export function forgetSession(ctx: ParseContext, sessionName: string): void {
   ctx.pendingToolCalls.delete(sessionName);
+  ctx.surfacedAskToolIds?.delete(sessionName);
+}
+
+function markSurfacedAskToolId(ctx: ParseContext, sessionName: string, toolUseId?: string): void {
+  if (!toolUseId || !ctx.surfacedAskToolIds) return;
+  let ids = ctx.surfacedAskToolIds.get(sessionName);
+  if (!ids) {
+    ids = new Set();
+    ctx.surfacedAskToolIds.set(sessionName, ids);
+  }
+  ids.add(toolUseId);
+}
+
+function consumeSurfacedAskToolId(ctx: ParseContext, sessionName: string, toolUseId?: string): boolean {
+  if (!toolUseId || !ctx.surfacedAskToolIds) return false;
+  const ids = ctx.surfacedAskToolIds.get(sessionName);
+  if (!ids) return false;
+  const deleted = ids.delete(toolUseId);
+  if (ids.size === 0) ctx.surfacedAskToolIds.delete(sessionName);
+  return deleted;
 }
 
 // ── Emit-collection helpers ──────────────────────────────────────────────────
@@ -251,13 +271,11 @@ function emitClaudeToolCallBlock(
   ts?: number,
 ): void {
   if (!block.name) return;
-  const canonicalAskTool = canonicalAskQuestionToolName(block.name);
-  if (canonicalAskTool) {
-    const questionsFromInput = extractAskQuestionsFromToolInput(block.input);
-    const questions = questionsFromInput.length > 0
-      ? questionsFromInput
-      : extractAskQuestionsFromToolName(block.name);
-    if (questions.length > 0 || canonicalAskTool === 'AskUserQuestion') {
+  const resolvedAsk = resolveAskQuestionToolCall(block.name, block.input);
+  if (resolvedAsk) {
+    const { canonicalToolName, questions } = resolvedAsk;
+    if (questions.length > 0 || canonicalToolName === 'AskUserQuestion') {
+      markSurfacedAskToolId(ctx, sessionName, block.id);
       pushEmit(out, sessionName, 'ask.question', {
         toolUseId: block.id,
         questions,
@@ -312,6 +330,9 @@ function emitClaudeToolResultBlock(
   ts?: number,
 ): void {
   const toolUseId = block.tool_use_id;
+  if (consumeSurfacedAskToolId(ctx, sessionName, toolUseId)) {
+    return;
+  }
   const pending = takeClaudeToolCall(ctx, sessionName, toolUseId);
   const toolUseResult = asRecord(block.toolUseResult);
   const contentResult = asRecord(block.content);

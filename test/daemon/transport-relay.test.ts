@@ -2764,6 +2764,63 @@ describe('transport-relay (timeline-emitter based)', () => {
       expect(toolResults).toHaveLength(1);
     });
 
+    it('surfaces MCP-prefixed ask_user and call_mcp_tool wrappers once and suppresses raw tool_call/tool_result leakage', () => {
+      const { provider, fireTool } = makeMockProvider();
+      wireProviderToRelay(provider);
+
+      const input = {
+        questions: [{ question: 'Deploy target?', options: [{ label: 'Staging (Recommended)' }, { label: 'Prod' }] }],
+      };
+      for (const [idx, name] of [
+        'mcp__imcodes-memory__ask_user',
+        'mcp_imcodes-memory_ask_user',
+        'imcodes-memory/ask_user',
+      ].entries()) {
+        const id = `mcp-ask-${idx}`;
+        fireTool('sess-mcp', { id, name, status: 'running', input });
+        fireTool('sess-mcp', {
+          id,
+          name,
+          status: 'complete',
+          input,
+          output: JSON.stringify({ status: 'ok', surfaced: true, questionCount: 1 }),
+        });
+      }
+
+      // call_mcp_tool lazy wrapper: empty running Arguments stays silent until complete populates Arguments.
+      fireTool('sess-mcp', {
+        id: 'mcp-wrap-1',
+        name: 'call_mcp_tool',
+        status: 'running',
+        input: { ServerName: 'imcodes-memory', ToolName: 'ask_user' },
+      });
+      expect(emitMock.mock.calls.filter((c) => c[1] === 'tool.call')).toHaveLength(0);
+      fireTool('sess-mcp', {
+        id: 'mcp-wrap-1',
+        name: 'call_mcp_tool',
+        status: 'complete',
+        input: { ServerName: 'imcodes-memory', ToolName: 'ask_user', Arguments: input },
+        output: JSON.stringify({ status: 'ok', surfaced: true }),
+      });
+
+      const askCalls = emitMock.mock.calls.filter((c) => c[1] === 'ask.question');
+      expect(askCalls).toHaveLength(4);
+      expect(askCalls.map((c) => c[2].toolUseId)).toEqual(['mcp-ask-0', 'mcp-ask-1', 'mcp-ask-2', 'mcp-wrap-1']);
+      expect(emitMock.mock.calls.filter((c) => c[1] === 'tool.call')).toHaveLength(0);
+      expect(emitMock.mock.calls.filter((c) => c[1] === 'tool.result')).toHaveLength(0);
+
+      // Empty questions on completed call_mcp_tool wrapper falls back to generic tool without emitting ask.question.
+      fireTool('sess-mcp', {
+        id: 'mcp-wrap-empty',
+        name: 'call_mcp_tool',
+        status: 'complete',
+        input: { ServerName: 'imcodes-memory', ToolName: 'ask_user', Arguments: { questions: [] } },
+      });
+      expect(emitMock.mock.calls.filter((c) => c[1] === 'ask.question')).toHaveLength(4);
+      expect(emitMock.mock.calls.filter((c) => c[1] === 'tool.call')).toHaveLength(1);
+      expect(emitMock.mock.calls.filter((c) => c[1] === 'tool.result')).toHaveLength(1);
+    });
+
     it('finalizes in-flight assistant.text BEFORE ask.question and deduplicates late delta.final / onComplete with trimEnd or different step messageId', () => {
       const { provider, fireDelta, fireTool, fireComplete } = makeMockProvider();
       wireProviderToRelay(provider);

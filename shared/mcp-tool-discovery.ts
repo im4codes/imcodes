@@ -259,6 +259,8 @@ export const MCP_TOOL_DISCOVERY_DEFAULT_ACTIVE: readonly string[] = Object.freez
   ALIAS_MCP_TOOLS.DELETE,
   // Callback status updates are invoked directly from callback prompts.
   MEMORY_MCP_TOOL_NAMES.CALLBACK_UPDATE,
+  // Interactive user questioning stays always-active (never compressed into mcp_tool_search).
+  MEMORY_MCP_TOOL_NAMES.ASK_USER,
 ]);
 
 export function isDefaultActiveMcpTool(name: string): boolean {

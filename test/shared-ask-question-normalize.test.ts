@@ -10,6 +10,7 @@ import {
   isRecommendedAskOption,
   normalizeAskQuestionsPayload,
   parseAskQuestionAnswers,
+  resolveAskQuestionToolCall,
 } from '../shared/ask-question-normalize.js';
 
 describe('shared ask-question normalization', () => {
@@ -92,10 +93,62 @@ describe('shared ask-question normalization', () => {
       'ask_user_helper',
       'request_user_input_v2',
       'ask_user_question_tool',
+      'search_memory',
+      'mcp__imcodes-memory__search_memory',
+      'mcp_imcodes-memory_search_memory',
+      'not_mcp_ask_user',
+      'mcp__ask_user',
     ]) {
       expect(canonicalAskQuestionToolName(candidate)).toBeNull();
       expect(isAskQuestionToolName(candidate)).toBe(false);
     }
+
+    for (const prefixed of [
+      'mcp__imcodes-memory__ask_user',
+      'mcp__imcodes-memory_858acb19__ask_user',
+      'mcp_imcodes-memory_ask_user',
+      'mcp_imcodes-memory_858acb19_ask_user',
+      'imcodes-memory/ask_user',
+      'imcodes-memory:ask_user',
+      'imcodes-memory.ask_user',
+      'Run mcp_imcodes-memory_ask_user',
+      'default_api:mcp_imcodes-memory_ask_user',
+      'mcp__imcodes-memory__ask_user {"questions":[{"question":"Proceed?"}]}',
+    ]) {
+      expect(canonicalAskQuestionToolName(prefixed)).toBe('ask_question');
+      expect(isAskQuestionToolName(prefixed)).toBe(true);
+    }
+    expect(canonicalAskQuestionToolName('mcp__imcodes__AskUserQuestion')).toBe('AskUserQuestion');
+    expect(canonicalAskQuestionToolName('mcp_imcodes_AskUserQuestion')).toBe('AskUserQuestion');
+
+    expect(resolveAskQuestionToolCall('call_mcp_tool', {
+      ServerName: 'imcodes-memory',
+      ToolName: 'ask_user',
+      Arguments: {
+        questions: [{ question: 'Pick target?', options: [{ label: 'A (Recommended)' }, { label: 'B' }] }],
+      },
+    })).toEqual({
+      canonicalToolName: 'ask_question',
+      isWrapper: true,
+      inputForEmptyCheck: {
+        questions: [{ question: 'Pick target?', options: [{ label: 'A (Recommended)' }, { label: 'B' }] }],
+      },
+      questions: [{
+        question: 'Pick target?',
+        options: [{ label: 'A (Recommended)' }, { label: 'B' }],
+      }],
+    });
+
+    expect(resolveAskQuestionToolCall('default_api:call_mcp_tool', JSON.stringify({
+      ToolName: 'imcodes-memory/ask_user',
+      Arguments: JSON.stringify({ questions: [{ question: 'Confirm?' }] }),
+    }))?.questions).toEqual([{ question: 'Confirm?' }]);
+
+    expect(resolveAskQuestionToolCall('call_mcp_tool', {
+      ServerName: 'imcodes-memory',
+      ToolName: 'search_memory',
+      Arguments: { query: 'test' },
+    })).toBeNull();
   });
 
   it('normalizes OpenCode multiple + Copilot choices and parses ordered answers', () => {

@@ -54,9 +54,7 @@ import { resolveSessionContextWindow } from './session-context-window.js';
 import { TIMELINE_EVENT_FILE_CHANGE } from '../../shared/file-change.js';
 import { ASK_QUESTION_WAIT_MS } from '../../shared/ask-question-timing.js';
 import {
-  canonicalAskQuestionToolName,
-  extractAskQuestionsFromToolInput,
-  extractAskQuestionsFromToolName,
+  resolveAskQuestionToolCall,
 } from '../../shared/ask-question-normalize.js';
 import { normalizeCodexSdkFileChange, normalizeQwenFileChange } from './file-change-normalizer.js';
 import { SESSION_CONTROL_METADATA_COMMAND_FIELD } from '../../shared/session-control-commands.js';
@@ -1004,29 +1002,27 @@ export function wireProviderToRelay(provider: TransportProvider): void {
     // answer was delivered via canUseTool deny) — rendering it would show a
     // confusing "< error: <answer>" line. The card + the model's continuation
     // already convey the outcome.
-    const canonicalAskTool = canonicalAskQuestionToolName(tool.name);
+    const resolvedAsk = resolveAskQuestionToolCall(tool.name, tool.input);
+    const canonicalAskTool = resolvedAsk?.canonicalToolName ?? null;
     const askResultKey = `${sessionName}:${tool.id}`;
     if (!canonicalAskTool && askQuestionToolIds.has(askResultKey)) {
       if (tool.status !== 'running') askQuestionToolIds.delete(askResultKey);
       return;
     }
 
-    // AskUserQuestion / ask_question are interactive tools: surface them as an
-    // `ask.question` event so the web renders the question/options dialog (same
-    // payload shape the process/JSONL path emits) instead of a raw tool-call
-    // line. The chosen answer comes back via `ask.answer` and is delivered to
-    // the provider as the next user turn (see handleAskAnswer).
-    if (canonicalAskTool) {
+    // AskUserQuestion / ask_question / ask_user (and call_mcp_tool wrappers)
+    // are interactive tools: surface them as an `ask.question` event so the web
+    // renders the question/options dialog instead of a raw tool-call line. The
+    // chosen answer comes back via `ask.answer` and is delivered to the provider
+    // as the next user turn (see handleAskAnswer).
+    if (canonicalAskTool && resolvedAsk) {
       if (askQuestionToolIds.has(askResultKey)) {
         return;
       }
-      const questionsFromInput = extractAskQuestionsFromToolInput(tool.input);
-      const questions = questionsFromInput.length > 0
-        ? questionsFromInput
-        : extractAskQuestionsFromToolName(tool.name);
+      const questions = resolvedAsk.questions;
       // AskUserQuestion streams input incrementally and only populates
-      // questions at completion; Antigravity's ask_question can emit populated
-      // parameters while still running/waiting for input.
+      // questions at completion; Antigravity's ask_question / MCP ask_user can
+      // emit populated parameters while still running/waiting for input.
       const readyToSurface = tool.status !== 'running'
         || (canonicalAskTool === 'ask_question' && questions.length > 0);
       if (readyToSurface && questions.length > 0) {
@@ -1046,11 +1042,12 @@ export function wireProviderToRelay(provider: TransportProvider): void {
       }
       // Preserve existing AskUserQuestion suppression for running/empty `{}` calls,
       // and avoid flashing raw ask_question at running before input streams in.
+      const emptyInput = isEmptyAskInput(resolvedAsk.inputForEmptyCheck);
       if (canonicalAskTool === 'AskUserQuestion') {
-        if (tool.status === 'running' || isEmptyAskInput(tool.input)) {
+        if (tool.status === 'running' || emptyInput) {
           return;
         }
-      } else if (tool.status === 'running' && isEmptyAskInput(tool.input)) {
+      } else if (tool.status === 'running' && emptyInput) {
         return;
       }
       // Un-surfaced call with malformed/invalid/completed-empty input falls back

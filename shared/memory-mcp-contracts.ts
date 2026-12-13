@@ -205,6 +205,7 @@ export const MEMORY_MCP_TOOL_NAMES = {
   LIST_MACHINE_GROUPS: 'list_machine_groups',
   ADD_MACHINE_TO_GROUP: 'add_machine_to_group',
   REMOVE_MACHINE_FROM_GROUP: 'remove_machine_from_group',
+  ASK_USER: 'ask_user',
 } as const;
 
 /** Structured pair close actions; lifecycle semantics are delegated to the marker state machine. */
@@ -297,6 +298,7 @@ export const MEMORY_MCP_TOOL_NAME_LIST = [
   MEMORY_MCP_TOOL_NAMES.LIST_MACHINE_GROUPS,
   MEMORY_MCP_TOOL_NAMES.ADD_MACHINE_TO_GROUP,
   MEMORY_MCP_TOOL_NAMES.REMOVE_MACHINE_FROM_GROUP,
+  MEMORY_MCP_TOOL_NAMES.ASK_USER,
 ] as const satisfies readonly MemoryMcpToolName[];
 
 /**
@@ -1824,6 +1826,37 @@ export const MEMORY_MCP_TOOL_CONTRACTS: Readonly<Record<MemoryMcpToolName, Memor
       groupName: stringSchema('Group name.'),
       member: booleanSchema('False.'),
     }, ['status', 'machine', 'serverId', 'teamId', 'member']),
+  },
+  [MEMORY_MCP_TOOL_NAMES.ASK_USER]: {
+    name: MEMORY_MCP_TOOL_NAMES.ASK_USER,
+    description: 'Ask user an interactive question (UI card + push). Put recommended choice first marked (Recommended). End turn after calling to wait for answer.',
+    inputSchema: objectSchema({
+      questions: {
+        type: 'array',
+        minItems: 1,
+        description: 'Questions to ask.',
+        items: objectSchema({
+          question: stringSchema('Question text.'),
+          header: stringSchema('Short header.'),
+          multiSelect: booleanSchema('Allow multiple answers.'),
+          options: {
+            type: 'array',
+            description: 'Choices.',
+            items: objectSchema({
+              label: stringSchema('Label.'),
+              description: stringSchema('Detail.'),
+              recommended: booleanSchema('Preselect recommended.'),
+            }, ['label']),
+          },
+        }, ['question']),
+      },
+    }, ['questions']),
+    outputSchema: objectSchema({
+      status: stringSchema('Always ok.', { enum: ['ok'] }),
+      surfaced: booleanSchema('Card surfaced.'),
+      questionCount: numberSchema('Question count.'),
+      nextStep: stringSchema('End turn and wait.'),
+    }, ['status', 'surfaced', 'questionCount', 'nextStep']),
   },
 };
 

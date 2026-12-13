@@ -375,4 +375,65 @@ describe('jsonl-parse-core', () => {
 
     forgetSession(ctx, 'pair1');
   });
+
+  it('surfaces MCP-prefixed ask_user and call_mcp_tool wrappers as ask.question and suppresses paired tool_result', () => {
+    const ctx = createParseContext();
+    const calls = [
+      { id: 'tu_mcp_1', name: 'mcp__imcodes-memory__ask_user', input: { questions: [{ question: 'Pick 1?', options: [{ label: 'A (Recommended)' }] }] } },
+      { id: 'tu_mcp_2', name: 'mcp_imcodes-memory_ask_user', input: { questions: [{ question: 'Pick 2?', options: [{ label: 'B' }] }] } },
+      { id: 'tu_mcp_3', name: 'imcodes-memory/ask_user', input: { questions: [{ question: 'Pick 3?' }] } },
+      {
+        id: 'tu_mcp_4',
+        name: 'call_mcp_tool',
+        input: {
+          ServerName: 'imcodes-memory',
+          ToolName: 'ask_user',
+          Arguments: { questions: [{ question: 'Pick 4?', multiSelect: true, options: [{ label: 'X' }, { label: 'Y' }] }] },
+        },
+      },
+    ];
+    for (const [idx, call] of calls.entries()) {
+      const useLine = jsonlLine({
+        type: 'assistant',
+        timestamp: '2026-04-24T00:00:00.000Z',
+        message: { content: [{ type: 'tool_use', ...call }] },
+      });
+      const resLine = jsonlLine({
+        type: 'user',
+        timestamp: '2026-04-24T00:00:01.000Z',
+        message: { content: [{ type: 'tool_result', tool_use_id: call.id, content: JSON.stringify({ status: 'ok', surfaced: true }) }] },
+      });
+      const { emits } = parseLines(ctx, {
+        sessionName: 's_mcp',
+        items: [
+          { line: useLine, lineByteOffset: idx * 2 },
+          { line: resLine, lineByteOffset: idx * 2 + 1 },
+        ],
+      });
+      expect(typesOf(emits)).toEqual(['ask.question']);
+      expect(emits[0].payload.toolUseId).toBe(call.id);
+    }
+
+    // Empty ask_user fails closed to generic tool.call + tool.result (no empty card).
+    const badUse = jsonlLine({
+      type: 'assistant',
+      timestamp: '2026-04-24T00:00:02.000Z',
+      message: { content: [{ type: 'tool_use', id: 'tu_mcp_bad', name: 'mcp__imcodes-memory__ask_user', input: { questions: [] } }] },
+    });
+    const badRes = jsonlLine({
+      type: 'user',
+      timestamp: '2026-04-24T00:00:03.000Z',
+      message: { content: [{ type: 'tool_result', tool_use_id: 'tu_mcp_bad', is_error: true, content: 'validation_failed' }] },
+    });
+    const { emits: badEmits } = parseLines(ctx, {
+      sessionName: 's_mcp',
+      items: [
+        { line: badUse, lineByteOffset: 10 },
+        { line: badRes, lineByteOffset: 11 },
+      ],
+    });
+    expect(typesOf(badEmits)).toEqual(['tool.call', 'tool.result']);
+    forgetSession(ctx, 's_mcp');
+    expect(ctx.surfacedAskToolIds?.has('s_mcp') ?? false).toBe(false);
+  });
 });

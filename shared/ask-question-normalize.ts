@@ -6,6 +6,7 @@ const ASK_QUESTION_ALIAS_NAMES = new Set([
   'ask_user_question',
   'request_user_input',
 ]);
+const ALL_ASK_QUESTION_TARGETS = ['AskUserQuestion', ...ASK_QUESTION_ALIAS_NAMES] as const;
 
 export type AskQuestionToolName = (typeof ASK_QUESTION_TOOL_NAMES)[number];
 
@@ -123,19 +124,103 @@ export function getAskQuestionSignature(questions: readonly AskQuestionItem[]): 
   );
 }
 
-export function canonicalAskQuestionToolName(name: unknown): AskQuestionToolName | null {
-  if (typeof name !== 'string') return null;
-  let normalized = name.trim();
-  if (!normalized) return null;
+function stripAskQuestionToolNamespace(raw: string, targets: readonly string[]): string {
+  let normalized = raw.trim();
+  if (!normalized) return '';
   // Some ACP builds append inline invocation JSON after the tool title.
   const jsonIdx = normalized.search(/\s*[\[{]/);
   if (jsonIdx >= 0) normalized = normalized.slice(0, jsonIdx).trim();
   // Antigravity ACP prefixes tool titles with "Run " and/or "default_api:".
   normalized = normalized.replace(/^run\s+/i, '').trim();
   normalized = normalized.replace(/^default_api:/i, '').trim();
+  if (!normalized || /\s/.test(normalized)) return normalized;
+
+  const doubleUnderscore = /^mcp__[A-Za-z0-9._-]+__(.+)$/u.exec(normalized);
+  if (doubleUnderscore) {
+    return doubleUnderscore[1]!;
+  }
+  if (normalized.startsWith('mcp_')) {
+    for (const target of targets) {
+      if (!normalized.endsWith(`_${target}`)) continue;
+      const prefix = normalized.slice(0, normalized.length - target.length);
+      if (/^mcp_[A-Za-z0-9._-]+_$/u.test(prefix)) {
+        return target;
+      }
+    }
+  }
+  const slashOrColon = /^[A-Za-z0-9._-]+[/:](.+)$/u.exec(normalized);
+  if (slashOrColon) {
+    return slashOrColon[1]!;
+  }
+  const dotted = /^[A-Za-z0-9_-]+\.(.+)$/u.exec(normalized);
+  if (dotted) {
+    return dotted[1]!;
+  }
+  return normalized;
+}
+
+export function canonicalAskQuestionToolName(name: unknown): AskQuestionToolName | null {
+  if (typeof name !== 'string') return null;
+  const normalized = stripAskQuestionToolNamespace(name, ALL_ASK_QUESTION_TARGETS);
+  if (!normalized) return null;
   if (normalized === 'AskUserQuestion') return 'AskUserQuestion';
   if (ASK_QUESTION_ALIAS_NAMES.has(normalized)) return 'ask_question';
   return null;
+}
+
+export interface ResolvedAskQuestionToolCall {
+  canonicalToolName: AskQuestionToolName;
+  questions: AskQuestionItem[];
+  isWrapper: boolean;
+  inputForEmptyCheck: unknown;
+}
+
+/**
+ * Resolve either a direct ask-question/ask_user tool call (with optional ACP/MCP
+ * namespace prefix) or a lazy `call_mcp_tool` bridge call wrapping one.
+ */
+export function resolveAskQuestionToolCall(
+  name: unknown,
+  rawInput: unknown,
+): ResolvedAskQuestionToolCall | null {
+  const directCanonical = canonicalAskQuestionToolName(name);
+  if (directCanonical) {
+    const questionsFromInput = extractAskQuestionsFromToolInput(rawInput);
+    const questions = questionsFromInput.length > 0
+      ? questionsFromInput
+      : extractAskQuestionsFromToolName(name);
+    return {
+      canonicalToolName: directCanonical,
+      questions,
+      isWrapper: false,
+      inputForEmptyCheck: rawInput,
+    };
+  }
+  if (typeof name !== 'string') return null;
+  if (stripAskQuestionToolNamespace(name, ['call_mcp_tool']) !== 'call_mcp_tool') return null;
+
+  let wrapperInput: unknown = rawInput;
+  if (typeof wrapperInput === 'string') {
+    const trimmed = wrapperInput.trim();
+    if (!trimmed.startsWith('{')) return null;
+    try {
+      wrapperInput = JSON.parse(trimmed);
+    } catch {
+      return null;
+    }
+  }
+  if (!wrapperInput || typeof wrapperInput !== 'object' || Array.isArray(wrapperInput)) return null;
+  const record = wrapperInput as Record<string, unknown>;
+  const wrappedName = record.ToolName ?? record.toolName ?? record.tool ?? record.name;
+  const wrappedCanonical = canonicalAskQuestionToolName(wrappedName);
+  if (!wrappedCanonical) return null;
+  const wrappedArgs = record.Arguments ?? record.arguments ?? record.args ?? record.input;
+  return {
+    canonicalToolName: wrappedCanonical,
+    questions: extractAskQuestionsFromToolInput(wrappedArgs),
+    isWrapper: true,
+    inputForEmptyCheck: wrappedArgs,
+  };
 }
 
 export function isAskQuestionToolName(name: unknown): boolean {

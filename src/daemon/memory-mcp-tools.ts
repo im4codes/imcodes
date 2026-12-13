@@ -1,3 +1,4 @@
+import { extractAskQuestionsFromToolInput } from '../../shared/ask-question-normalize.js';
 import { isIncognitoSessionName } from '../../shared/session-incognito-context.js';
 import { isMemoryScope, isSharedProjectionScope, MEMORY_RETIREMENT_ALLOW, MEMORY_RETIREMENT_ALREADY_DELETED } from '../../shared/memory-scope.js';
 import { SHARED_MACHINE_AUTHORITY_HEADER } from '../../shared/shared-machine-authority.js';
@@ -5326,6 +5327,35 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
     },
     [MEMORY_MCP_TOOL_NAMES.SEND_MESSAGE]: handleSendMessage,
     [MEMORY_MCP_TOOL_NAMES.SEND_IM_MESSAGE]: handleSendMessage,
+    [MEMORY_MCP_TOOL_NAMES.ASK_USER]: async (input) => {
+      const args = pickAllowedMcpArgs(input, [
+        'questions',
+        'question',
+        'header',
+        'multiSelect',
+        'is_multi_select',
+        'multiple',
+        'options',
+        'choices',
+      ]);
+      const questions = extractAskQuestionsFromToolInput(
+        args.questions !== undefined
+          ? (Array.isArray(args.questions) ? args.questions : { questions: args.questions })
+          : args,
+      );
+      if (questions.length === 0) {
+        return error(
+          MCP_ERROR_REASONS.VALIDATION_FAILED,
+          'ask_user requires at least one non-empty question',
+        );
+      }
+      return {
+        status: 'ok',
+        surfaced: true,
+        questionCount: questions.length,
+        nextStep: 'Interactive question card surfaced to user. End your turn now without repeating options in prose and wait for the user answer.',
+      };
+    },
     [MEMORY_MCP_TOOL_NAMES.DESTROY_EXECUTION_CLONE]: async (input) => {
       const sessions = await sendSessions();
       const args = pickAllowedMcpArgs(input, ['target', 'idempotencyKey']);
@@ -7064,6 +7094,18 @@ const schemas = {
   [MEMORY_MCP_TOOL_NAMES.SESSION_RUNTIME_IDENTITY_GET]: z.object({}).strict(),
   [MEMORY_MCP_TOOL_NAMES.SEND_MESSAGE]: sendMessageInputSchema,
   [MEMORY_MCP_TOOL_NAMES.SEND_IM_MESSAGE]: sendMessageInputSchema,
+  [MEMORY_MCP_TOOL_NAMES.ASK_USER]: z.object({
+    questions: z.array(z.object({
+      question: z.string(),
+      header: z.string().optional(),
+      multiSelect: z.boolean().optional(),
+      options: z.array(z.object({
+        label: z.string(),
+        description: z.string().optional(),
+        recommended: z.boolean().optional(),
+      })).optional(),
+    }).passthrough()).describe('Questions to ask.'),
+  }).passthrough(),
   [MEMORY_MCP_TOOL_NAMES.DESTROY_EXECUTION_CLONE]: z.object({
     target: z.string().describe('result.clone.target.'),
     idempotencyKey: z.string().optional(),
