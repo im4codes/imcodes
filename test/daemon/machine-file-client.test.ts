@@ -938,4 +938,31 @@ describe('machine file client', () => {
     }).catch((e) => e);
     expect(policyErr.message).toContain('private_device_blocked_for_host');
   });
+
+  it('downloads Rust edge pth_ handles cleanly over relay fallback', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'imcodes-machine-rust-pth-'));
+    dirs.push(dir);
+    const destinationPath = join(dir, 'edge.log');
+    const pthId = 'pth_0123456789abcdef01234567';
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(new Response(JSON.stringify({
+        ok: true,
+        attachment: { ...attachment(pthId, '/tmp/edge.log'), size: 8 },
+        sourceIdentity: sourceIdentity(1, 8),
+      }), { status: 200 }))
+      .mockResolvedValueOnce(new Response('edge-log', { status: 200, headers: { 'content-length': '8' } }));
+
+    await expect(fetchFileFromMachine({
+      serverUrl: 'https://relay.example',
+      sourceServerId: 'full-1',
+      sourceToken: 'token',
+      targetServerId: 'controlled-1',
+      sourcePath: '/tmp/edge.log',
+      destinationPath,
+      fetchImpl: fetchMock as typeof fetch,
+    })).resolves.toMatchObject({ transport: 'relay', attachmentId: pthId, size: 8, destinationPath });
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(String(fetchMock.mock.calls[1]![0])).toContain(`/api/server/controlled-1/uploads/${pthId}/download`);
+    await expect(readFile(destinationPath, 'utf8')).resolves.toBe('edge-log');
+  });
 });

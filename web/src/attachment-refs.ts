@@ -1,13 +1,13 @@
+import { isOpaqueAttachmentId } from '@shared/transport/file-transfer.js';
+
 /**
  * Attachment identifiers are opaque daemon handles, not filesystem paths.
  * Older chat events accidentally persisted the daemon path as `id`; for the
  * upload layout we can recover the stable handle from its parent directory
  * without ever sending that host path to a browser route.
  */
-const ATTACHMENT_ID_RE = /^[a-f0-9]+(?:\.[a-z0-9]+)?$/i;
-
 export function isAttachmentId(value: string | undefined | null): value is string {
-  return typeof value === 'string' && ATTACHMENT_ID_RE.test(value.trim());
+  return typeof value === 'string' && isOpaqueAttachmentId(value.trim());
 }
 
 export function attachmentDownloadId(id?: string, daemonPath?: string): string | null {

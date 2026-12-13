@@ -728,6 +728,15 @@ export type FileTransferValidationResult<T> =
   | { ok: false; error: string };
 
 const FILE_TRANSFER_ID_RE = /^[A-Za-z0-9_-]{1,128}(?:\.[A-Za-z0-9]{1,20})?$/;
+/**
+ * Canonical validator for opaque daemon attachment handles (TS hex IDs and
+ * Rust edge `pth_`/`upl_`/`dir_` prefixed hex IDs, with optional extension).
+ */
+export const ATTACHMENT_OPAQUE_ID_RE = /^(?:(?:pth|upl|dir)_)?[a-fA-F0-9]{1,128}(?:\.[A-Za-z0-9]{1,20})?$/;
+
+export function isOpaqueAttachmentId(value: unknown): value is string {
+  return typeof value === 'string' && ATTACHMENT_OPAQUE_ID_RE.test(value);
+}
 const FILE_TRANSFER_ERROR_RE = /^[a-z0-9_:-]{1,128}$/;
 const FILE_TRANSFER_ATTACHMENT_KEYS = new Set([
   'id', 'source', 'serverId', 'daemonPath', 'originalName', 'mime', 'size',

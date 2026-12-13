@@ -63,6 +63,7 @@ import {
   FILE_TRANSFER_PATH_HANDLE_CAPABILITY,
   FILE_TRANSFER_PATH_MAX_BYTES,
   FILE_TRANSFER_MSG,
+  isOpaqueAttachmentId,
   MACOS_OPEN_FULL_DISK_ACCESS_ERROR,
   validateFileDeleteRequest,
   validateFileDirectoryListRequest,
@@ -2098,7 +2099,7 @@ fileTransferRoutes.post('/:id/uploads/:attachmentId/download-token', async (c) =
     return c.json({ error: 'capability_unavailable' }, 409);
   }
 
-  if (!/^[a-f0-9]+(\.[a-zA-Z0-9]+)?$/.test(attachmentId)) {
+  if (!isOpaqueAttachmentId(attachmentId)) {
     return c.json({ error: 'invalid_attachment_id' }, 400);
   }
 
@@ -2157,8 +2158,8 @@ fileTransferRoutes.get('/:id/uploads/:attachmentId/download', async (c) => {
     downloadSharedActor = access.sharedActor ?? downloadSharedActor;
   }
 
-  // Validate attachment ID format (hex + optional extension)
-  if (!/^[a-f0-9]+(\.[a-zA-Z0-9]+)?$/.test(attachmentId)) {
+  // Validate attachment ID format (TS hex or Rust edge pth_/upl_/dir_ handle + optional extension)
+  if (!isOpaqueAttachmentId(attachmentId)) {
     return c.json({ error: 'invalid_attachment_id' }, 400);
   }
 
@@ -3093,7 +3094,7 @@ fileTransferRoutes.post(`/:id/${R2_RELAY_API.ROOT}/${R2_RELAY_API.UPLOADS}/:uplo
 fileTransferRoutes.post(`/:id/${R2_RELAY_API.ROOT}/${R2_RELAY_API.DOWNLOADS}/:attachmentId`, async (c) => {
   const access = await r2RouteAccess(c, 'read'); if ('response' in access) return access.response;
   const attachmentId = c.req.param('attachmentId');
-  if (!/^[a-f0-9]+(\.[a-zA-Z0-9]+)?$/.test(attachmentId)) return c.json({ error: R2_RELAY_ERROR.INVALID }, 400);
+  if (!isOpaqueAttachmentId(attachmentId)) return c.json({ error: R2_RELAY_ERROR.INVALID }, 400);
   const downloadId = randomHex(16); const key = r2StagingKey('download');
   let canceled = false;
   const encoder = new TextEncoder();

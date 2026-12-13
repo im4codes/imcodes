@@ -195,4 +195,37 @@ describe('download-token', () => {
     const res = await app.request(`/api/server/srv2/uploads/abc123/download?token=${token}`);
     expect(res.status).toBe(403);
   });
+
+  it('supports Rust edge pth_/upl_/dir_ prefixed handles and rejects malformed IDs with 400', async () => {
+    for (const id of [
+      'pth_0123456789abcdef01234567',
+      'upl_0123456789abcdef01234567',
+      'dir_0123456789abcdef01234567',
+      'pth_0123456789abcdef01234567.txt',
+    ]) {
+      const tokenRes = await app.request(`/api/server/srv1/uploads/${id}/download-token`, {
+        method: 'POST',
+        headers: { Authorization: 'Bearer test' },
+      });
+      expect(tokenRes.status, id).toBe(200);
+      const { token } = await tokenRes.json() as { token: string };
+      const dlRes = await app.request(`/api/server/srv1/uploads/${id}/download?token=${token}`);
+      expect(dlRes.status, id).toBe(200);
+      expect(await dlRes.text()).toBe('hello world');
+
+      // Token still enforces exact attachment binding
+      const mismatchRes = await app.request(`/api/server/srv1/uploads/def456/download?token=${token}`);
+      expect(mismatchRes.status).toBe(403);
+      expect(await mismatchRes.json()).toEqual({ error: 'token_resource_mismatch' });
+    }
+
+    for (const badId of ['foo_abc123', 'pth_', 'invalid', 'bad!id']) {
+      const res = await app.request(`/api/server/srv1/uploads/${badId}/download-token`, {
+        method: 'POST',
+        headers: { Authorization: 'Bearer test' },
+      });
+      expect(res.status, badId).toBe(400);
+      expect(await res.json()).toEqual({ error: 'invalid_attachment_id' });
+    }
+  });
 });

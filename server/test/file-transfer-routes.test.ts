@@ -3150,4 +3150,145 @@ describe('F1 sharedActor server->daemon propagation and capability gating', () =
       vi.unstubAllGlobals();
     }
   });
+
+  it('accepts Rust edge pth_/upl_/dir_ handles across machine-file-handle, download-token, download, and r2-relay/downloads while rejecting malformed IDs', async () => {
+    const app = makeApp('http://localhost', true);
+    const controlledOwnerRow = {
+      user_id: 'user-1',
+      node_role: 'controlled',
+      exec_enabled: true,
+      revoked_at: null,
+      access_role: 'owner',
+      access_source: 'owner',
+      exec_granted: false,
+      status: 'active',
+      owner_status: 'active',
+    };
+
+    // 1) machine-file-handle returns Rust pth_<24hex> handle -> download-token -> download
+    queryOneMock.mockResolvedValue(controlledOwnerRow);
+    hasDaemonCapabilityMock.mockReturnValue(true);
+    const pthId = 'pth_0123456789abcdef01234567';
+    const uplId = 'upl_89abcdef0123456789abcdef';
+    const dirId = 'dir_fedcba9876543210fedcba98';
+    const legacyHexId = 'aabbccdd11223344aabbccdd11223344.txt';
+
+    sendFileTransferRequestMock.mockImplementation(async (_reqId, rawCmd) => {
+      const cmd = rawCmd as Record<string, unknown>;
+      if (cmd.type === FILE_TRANSFER_MSG.PATH_HANDLE) {
+        return {
+          type: FILE_TRANSFER_MSG.PATH_HANDLE_DONE,
+          requestId: String(cmd.requestId),
+          attachment: {
+            id: pthId,
+            source: 'local',
+            serverId: '',
+            daemonPath: '/var/log/edge.log',
+            createdAt: new Date().toISOString(),
+            downloadable: true,
+          },
+          sourceIdentity: { size: 5, mtimeMs: 1, device: 2, inode: 3 },
+        };
+      }
+      if (cmd.type === FILE_TRANSFER_MSG.DOWNLOAD_STREAM) {
+        throw new Error('stream_fallback_to_inline');
+      }
+      if (cmd.type === FILE_TRANSFER_MSG.DOWNLOAD) {
+        return {
+          type: FILE_TRANSFER_MSG.DOWNLOAD_DONE,
+          content: Buffer.from(`body:${String(cmd.attachmentId)}`).toString('base64'),
+          mime: 'text/plain',
+          filename: 'edge.log',
+        };
+      }
+      if (cmd.type === R2_RELAY_MSG.DOWNLOAD) {
+        return { type: R2_RELAY_MSG.DONE, filename: `${String(cmd.attachmentId)}.bin`, size: 5, downloadId: cmd.downloadId };
+      }
+      throw new Error(`Unexpected command: ${String(cmd.type)}`);
+    });
+
+    const handleRes = await app.request('/api/server/controlled-1/machine-file-handle', {
+      method: 'POST',
+      headers: { Authorization: 'Bearer source-token', 'X-Server-Id': 'full-1', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ path: '/var/log/edge.log' }),
+    });
+    expect(handleRes.status).toBe(200);
+    const handleBody = await handleRes.json() as { attachment: { id: string } };
+    expect(handleBody.attachment.id).toBe(pthId);
+
+    for (const validId of [pthId, uplId, dirId, `${pthId}.log`, legacyHexId]) {
+      const tokRes = await app.request(`/api/server/controlled-1/uploads/${validId}/download-token`, {
+        method: 'POST',
+        headers: { Authorization: 'Bearer test' },
+      });
+      expect(tokRes.status, validId).toBe(200);
+      const { token } = await tokRes.json() as { token: string };
+
+      const dlRes = await app.request(`/api/server/controlled-1/uploads/${validId}/download?token=${token}`);
+      expect(dlRes.status, validId).toBe(200);
+      expect(await dlRes.text()).toBe(`body:${validId}`);
+    }
+
+    // 2) r2-relay/downloads accepts pth_, upl_, dir_ (and .ext) and forwards exact attachmentId
+    queryOneMock.mockResolvedValue({
+      user_id: 'user-1', node_role: 'full', exec_enabled: true, revoked_at: null,
+      access_role: 'owner', access_source: 'owner', exec_granted: false,
+    });
+    hasDaemonCapabilityMock.mockReturnValue(true);
+    vi.stubGlobal('fetch', vi.fn());
+    try {
+      for (const validId of [pthId, uplId, dirId, `${uplId}.bin`, legacyHexId]) {
+        const r2Res = await app.request(`/api/server/srv-1/r2-relay/downloads/${validId}`, {
+          method: 'POST',
+          headers: { Authorization: 'Bearer test' },
+        });
+        expect(r2Res.status, validId).toBe(200);
+        const lines = (await r2Res.text()).trim().split('\n').map((l) => JSON.parse(l) as Record<string, unknown>);
+        expect(lines.some((e) => e.phase === R2_RELAY_PHASE.READY)).toBe(true);
+      }
+    } finally {
+      vi.unstubAllGlobals();
+    }
+
+    // 3) Malformed / unknown-prefix / traversal / missing-hex IDs remain rejected with 400
+    sendFileTransferRequestMock.mockClear();
+    for (const badId of ['foo_0123456789abcdef', 'pth_', 'upl_', 'dir_', 'PTH_01234567', 'invalid', 'bad!id', 'abc%20123', '..secret', 'pth_0123%2Fsecret']) {
+      const tokBad = await app.request(`/api/server/controlled-1/uploads/${badId}/download-token`, {
+        method: 'POST',
+        headers: { Authorization: 'Bearer test' },
+      });
+      expect(tokBad.status, `download-token ${badId}`).toBe(400);
+      await expect(tokBad.json()).resolves.toEqual({ error: 'invalid_attachment_id' });
+
+      const dlBad = await app.request(`/api/server/controlled-1/uploads/${badId}/download`, {
+        headers: { Authorization: 'Bearer test' },
+      });
+      expect(dlBad.status, `download ${badId}`).toBe(400);
+      await expect(dlBad.json()).resolves.toEqual({ error: 'invalid_attachment_id' });
+
+      const r2Bad = await app.request(`/api/server/srv-1/r2-relay/downloads/${badId}`, {
+        method: 'POST',
+        headers: { Authorization: 'Bearer test' },
+      });
+      expect(r2Bad.status, `r2-relay ${badId}`).toBe(400);
+      await expect(r2Bad.json()).resolves.toEqual({ error: R2_RELAY_ERROR.INVALID });
+    }
+    expect(sendFileTransferRequestMock).not.toHaveBeenCalled();
+
+    // 4) Preserves controlled handle authorization for share participants using pth_... handles
+    queryOneMock.mockResolvedValue({
+      user_id: 'machine-owner',
+      node_role: 'controlled',
+      exec_enabled: true,
+      revoked_at: null,
+      access_role: 'participant',
+      access_source: 'share',
+      exec_granted: true,
+    });
+    const ungrantedRes = await app.request(`/api/server/controlled-1/uploads/${uplId}/download`, {
+      headers: { Authorization: 'Bearer other-actor' },
+    });
+    expect(ungrantedRes.status).toBe(403);
+    await expect(ungrantedRes.json()).resolves.toEqual({ error: 'forbidden' });
+  });
 });
