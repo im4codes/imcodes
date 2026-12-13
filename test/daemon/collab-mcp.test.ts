@@ -14,6 +14,7 @@ import {
   deliverInboundCollabPayload,
   drainPendingCollabOnReconnect,
   handleCollabDeliverFrame,
+  handleCollabHistoryRequestFrame,
   resetCollabInboundStateForTests,
   type CollabSeenStore,
 } from '../../src/daemon/collab-inbound.js';
@@ -28,8 +29,11 @@ import {
 } from '../../src/daemon/transport-resend-queue.js';
 import { getTransportQueueStore } from '../../src/daemon/transport-queue-store.js';
 import { flushStore, getSession, removeSession, upsertSession } from '../../src/store/session-store.js';
-import { collabSendMessage } from '../../src/daemon/collab-client.js';
+import { collabGetSessionHistory, collabSendMessage } from '../../src/daemon/collab-client.js';
+import { readSessionToolEvents } from '../../src/daemon/session-history.js';
+import { timelineStore } from '../../src/daemon/timeline-store.js';
 import {
+  COLLAB_ERRORS,
   COLLAB_LIMITS,
   COLLAB_WS_MSG,
   buildCollabInboundMessageText,
@@ -1328,5 +1332,306 @@ describe('cross-server collaboration MCP tools and inbound delivery', () => {
     await runtimeRehydrated.kill().catch(() => {});
     await runtime.kill().catch(() => {});
     seenStore.close();
+  });
+
+  it('discovers and calls collab_session_history with sticky serverId lookup, error mapping, and participant fail-closed', async () => {
+    const fetchMock = vi.fn(async (url: string) => {
+      if (url.includes('/api/collab/targets')) {
+        return new Response(JSON.stringify({
+          servers: [{
+            serverId: 'srv-macmini',
+            serverName: 'mac-mini',
+            status: 'online',
+            lastHeartbeatAt: Date.now(),
+            sessions: [],
+          }],
+        }), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      if (url.includes('/api/collab/session-history')) {
+        return new Response(JSON.stringify({
+          targetServerId: 'srv-macmini',
+          targetServerName: 'mac-mini',
+          sessionName: 'deck_codedeck_brain',
+          kind: 'text',
+          requested: 20,
+          count: 1,
+          messages: [{ role: 'assistant', text: 'DMG ready', ts: 123 }],
+        }), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      return new Response(JSON.stringify({ error: 'unexpected_url', url }), { status: 500 });
+    });
+
+    const { server, client } = await connectDynamicClient(
+      {
+        sessionName: 'deck_laptop_brain',
+        projectName: 'codedeck',
+        projectDir: '/tmp/work/codedeck',
+      },
+      {
+        collabDeps: {
+          clientDeps: {
+            loadCredential: async () => ({ serverUrl: 'https://app.example.invalid', serverId: 'srv-laptop', token: 'tok-src' }),
+            fetchImpl: fetchMock as unknown as typeof fetch,
+          },
+        },
+      },
+    );
+
+    const initialTools = (await client.listTools()).tools.map((t) => t.name);
+    expect(initialTools).not.toContain('collab_session_history');
+
+    const searchRes = await client.callTool({ name: 'mcp_tool_search', arguments: { query: 'group:collab' } });
+    expect(searchRes.isError).toBeFalsy();
+    const afterTools = (await client.listTools()).tools.map((t) => t.name);
+    expect(afterTools).toContain('collab_session_history');
+
+    // Without prior collab_list_targets cache, sticky ?serverId is resolved via /api/collab/targets first:
+    const histRes = await client.callTool({
+      name: 'collab_session_history',
+      arguments: { targetServer: 'mac-mini' },
+    });
+    expect(histRes.isError).toBeFalsy();
+    expect(JSON.parse((histRes.content as Array<{ text: string }>)[0]!.text)).toMatchObject({
+      status: 'ok',
+      targetServerId: 'srv-macmini',
+      targetServerName: 'mac-mini',
+      sessionName: 'deck_codedeck_brain',
+      kind: 'text',
+      count: 1,
+      messages: [{ role: 'assistant', text: 'DMG ready', ts: 123 }],
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(fetchMock.mock.calls[0]![0]).toContain('/api/collab/targets');
+    expect(fetchMock.mock.calls[0]![0]).toContain('sameProjectOnly=false');
+    expect(fetchMock.mock.calls[1]![0]).toContain('/api/collab/session-history');
+    expect(fetchMock.mock.calls[1]![0]).toContain('serverId=srv-macmini');
+    expect(fetchMock.mock.calls[1]![0]).toContain('kind=text');
+    expect(fetchMock.mock.calls[1]![0]).toContain(`limit=${COLLAB_LIMITS.DEFAULT_HISTORY_LIMIT}`);
+
+    // Second call uses cached targetServerId (single fetch):
+    const histRes2 = await client.callTool({
+      name: 'collab_session_history',
+      arguments: { targetServer: 'mac-mini', targetSession: 'deck_codedeck_brain', kind: 'summary', limit: 5 },
+    });
+    expect(histRes2.isError).toBeFalsy();
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    expect(fetchMock.mock.calls[2]![0]).toContain('serverId=srv-macmini');
+    expect(fetchMock.mock.calls[2]![0]).toContain('kind=summary');
+
+    await client.close();
+    await server.close();
+
+    // Target unavailable (503) and participant-turn rejection without outbound fetch:
+    const offlineFetch = vi.fn(async () => new Response(JSON.stringify({
+      error: COLLAB_ERRORS.TARGET_OFFLINE,
+      message: 'offline',
+    }), { status: 503, headers: { 'content-type': 'application/json' } }));
+    const { server: srvErr, client: cliErr } = await connectDynamicClient(
+      { sessionName: 'deck_laptop_brain', projectName: 'codedeck' },
+      {
+        collabDeps: {
+          clientDeps: {
+            loadCredential: async () => ({ serverUrl: 'https://app.example.invalid', serverId: 'srv-laptop', token: 'tok-src' }),
+            fetchImpl: offlineFetch as unknown as typeof fetch,
+          },
+        },
+      },
+    );
+    await cliErr.callTool({ name: 'mcp_tool_search', arguments: { query: 'group:collab' } });
+    const offlineRes = await cliErr.callTool({
+      name: 'collab_session_history',
+      arguments: { targetServer: 'srv-macmini', targetServerId: 'srv-macmini' },
+    });
+    expect(offlineRes.isError).toBe(true);
+    expect(JSON.parse((offlineRes.content as Array<{ text: string }>)[0]!.text)).toMatchObject({
+      status: 'error',
+      reason: 'target_unavailable',
+    });
+    await cliErr.close();
+    await srvErr.close();
+
+    // Participant / shared-machine authority blocked before outbound fetch:
+    const partFetch = vi.fn();
+    const { server: srvPart, client: cliPart } = await connectDynamicClient(
+      { sessionName: 'deck_laptop_brain', projectName: 'codedeck', isParticipantTurn: true },
+      {
+        collabDeps: {
+          clientDeps: {
+            loadCredential: async () => ({ serverUrl: 'https://app.example.invalid', serverId: 'srv-laptop', token: 'tok-src' }),
+            fetchImpl: partFetch as unknown as typeof fetch,
+          },
+        },
+      },
+    );
+    await cliPart.callTool({ name: 'mcp_tool_search', arguments: { query: 'group:collab' } });
+    const partRes = await cliPart.callTool({
+      name: 'collab_session_history',
+      arguments: { targetServer: 'mac-mini' },
+    });
+    expect(partRes.isError).toBe(true);
+    expect(JSON.stringify(partRes.content)).toContain('collab_participant_forbidden');
+    expect(partFetch).not.toHaveBeenCalled();
+    await cliPart.close();
+    await srvPart.close();
+
+    // Direct client helper rejects ambiguous server names returned by /targets:
+    const ambigFetch = vi.fn(async () => new Response(JSON.stringify({
+      servers: [
+        { serverId: 'srv-1', serverName: 'mac-mini', status: 'online', lastHeartbeatAt: Date.now(), sessions: [] },
+        { serverId: 'srv-2', serverName: 'mac-mini', status: 'online', lastHeartbeatAt: Date.now(), sessions: [] },
+      ],
+    }), { status: 200, headers: { 'content-type': 'application/json' } }));
+    await expect(collabGetSessionHistory(
+      { targetServer: 'mac-mini' },
+      {
+        loadCredential: async () => ({ serverUrl: 'https://app.example.invalid', serverId: 'srv-laptop', token: 'tok-src' }),
+        fetchImpl: ambigFetch as unknown as typeof fetch,
+      },
+    )).rejects.toMatchObject({ code: COLLAB_ERRORS.TARGET_AMBIGUOUS });
+  });
+
+  it('handles target-daemon collab.history_request with session eligibility, secret redaction (including tool payloads), and size bounding', async () => {
+    const sent: Array<Record<string, unknown>> = [];
+    const serverLink = { send: (msg: unknown) => { sent.push(msg as Record<string, unknown>); } };
+
+    const sessions = [
+      {
+        name: 'deck_codedeck_brain',
+        projectName: 'codedeck',
+        projectDir: '/repo/codedeck',
+        role: 'brain',
+        agentType: 'claude-code',
+        state: 'idle',
+        reconciles: 0,
+        label: null,
+        contextNamespace: { scope: 'user_private', userId: 'acct-1', projectId: 'codedeck' },
+      },
+      {
+        name: 'deck_sub_secret',
+        projectName: 'codedeck',
+        projectDir: '/repo/codedeck',
+        role: 'worker',
+        agentType: 'codex',
+        state: 'running',
+        reconciles: 0,
+        label: 'Worker',
+      },
+      {
+        name: 'deck_codedeck_w1',
+        projectName: 'codedeck',
+        projectDir: '/repo/codedeck',
+        role: 'w1',
+        agentType: 'codex',
+        state: 'idle',
+        reconciles: 0,
+        label: null,
+      },
+    ] as never;
+
+    // 1. Reject internal sub-session and unlabelled w1:
+    await handleCollabHistoryRequestFrame(
+      { type: COLLAB_WS_MSG.HISTORY_REQUEST, correlationId: 'c-sub', sessionName: 'deck_sub_secret', kind: 'text', limit: 10 },
+      serverLink,
+      { listSessions: () => sessions },
+    );
+    expect(sent.at(-1)).toMatchObject({
+      type: COLLAB_WS_MSG.HISTORY_RESPONSE,
+      correlationId: 'c-sub',
+      ok: false,
+      error: COLLAB_ERRORS.SESSION_NOT_FOUND,
+    });
+
+    await handleCollabHistoryRequestFrame(
+      { type: COLLAB_WS_MSG.HISTORY_REQUEST, correlationId: 'c-w1', sessionName: 'deck_codedeck_w1', kind: 'text', limit: 10 },
+      serverLink,
+      { listSessions: () => sessions },
+    );
+    expect(sent.at(-1)).toMatchObject({
+      type: COLLAB_WS_MSG.HISTORY_RESPONSE,
+      correlationId: 'c-w1',
+      ok: false,
+      error: COLLAB_ERRORS.SESSION_NOT_FOUND,
+    });
+
+    // 2. Redact secrets in readSessionToolEvents(..., true) AND in handleCollabHistoryRequestFrame (text, summary, tool):
+    const readSpy = vi.spyOn(timelineStore, 'readByTypesPreferred').mockResolvedValue([
+      {
+        eventId: 'ev-1',
+        sessionId: 'deck_codedeck_brain',
+        ts: 500,
+        seq: 1,
+        epoch: 1,
+        source: 'daemon',
+        confidence: 'high',
+        type: 'tool.call',
+        payload: { toolCallId: 'tc-1', input: { token: 'Bearer super-secret-jwt-token', key: 'sk-ant-api03-abcdefghijklmnop123456' } },
+      },
+    ] as never);
+    const redactedDirect = await readSessionToolEvents('deck_codedeck_brain', 10, true);
+    expect(redactedDirect).toHaveLength(1);
+    expect(redactedDirect[0]!.payload).not.toContain('super-secret-jwt-token');
+    expect(redactedDirect[0]!.payload).not.toContain('sk-ant-api03-abcdefghijklmnop123456');
+    readSpy.mockRestore();
+
+    await handleCollabHistoryRequestFrame(
+      { type: COLLAB_WS_MSG.HISTORY_REQUEST, correlationId: 'c-tool', sessionName: 'deck_codedeck_brain', kind: 'tool', limit: 10 },
+      serverLink,
+      {
+        listSessions: () => sessions,
+        readToolEvents: async (_s, _l, redact) => {
+          expect(redact).toBe(true);
+          return [{
+            eventId: 'ev-tool-1',
+            ts: 600,
+            type: 'tool.result',
+            payload: 'Authorization: Bearer super-secret-jwt-token-value sk-ant-api03-secretvalue123456',
+          }];
+        },
+      },
+    );
+    const toolReply = sent.at(-1) as { ok: boolean; events: Array<{ payload: string }> };
+    expect(toolReply.ok).toBe(true);
+    expect(toolReply.events[0]!.payload).not.toContain('super-secret-jwt-token-value');
+    expect(toolReply.events[0]!.payload).not.toContain('sk-ant-api03-secretvalue123456');
+
+    await handleCollabHistoryRequestFrame(
+      { type: COLLAB_WS_MSG.HISTORY_REQUEST, correlationId: 'c-sum', sessionName: 'deck_codedeck_brain', kind: 'summary', limit: 10 },
+      serverLink,
+      {
+        listSessions: () => sessions,
+        readSummaries: async (_s, ns, _l, redact) => {
+          expect(ns).toMatchObject({ scope: 'user_private', userId: 'acct-1', projectId: 'codedeck' });
+          expect(redact).toBe(true);
+          return [{ id: 's1', summary: 'Used token sk-ant-api03-secretvalue123456', createdAt: 700, projectionClass: 'recent_summary' }];
+        },
+      },
+    );
+    const sumReply = sent.at(-1) as { ok: boolean; items: Array<{ summary: string }> };
+    expect(sumReply.ok).toBe(true);
+    expect(sumReply.items[0]!.summary).not.toContain('sk-ant-api03-secretvalue123456');
+
+    // 3. Enforce bounded payload limit keeping newest entries and marking truncated=true:
+    const bigMsgs = Array.from({ length: 12 }, (_, idx) => ({
+      role: 'assistant' as const,
+      text: `msg-${idx} ` + 'hello world '.repeat(2200),
+      ts: 1000 + idx,
+    }));
+    await handleCollabHistoryRequestFrame(
+      { type: COLLAB_WS_MSG.HISTORY_REQUEST, correlationId: 'c-big', sessionName: 'deck_codedeck_brain', kind: 'text', limit: 20 },
+      serverLink,
+      {
+        listSessions: () => sessions,
+        readTextMessages: async (_s, _l, _after, redact) => {
+          expect(redact).toBe(true);
+          return bigMsgs;
+        },
+      },
+    );
+    const bigReply = sent.at(-1) as { ok: boolean; truncated?: boolean; messages: Array<{ text: string }> };
+    expect(bigReply.ok).toBe(true);
+    expect(bigReply.truncated).toBe(true);
+    expect(bigReply.messages.length).toBeLessThan(bigMsgs.length);
+    expect(bigReply.messages.at(-1)!.text).toContain('msg-11 ');
+    expect(Buffer.byteLength(JSON.stringify(bigReply), 'utf8')).toBeLessThanOrEqual(COLLAB_LIMITS.MAX_HISTORY_WIRE_BYTES);
   });
 });

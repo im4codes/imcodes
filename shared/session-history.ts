@@ -11,6 +11,7 @@ export interface SessionTextMessage {
 }
 
 export const SESSION_HISTORY_KINDS = ['text', 'summary', 'tool'] as const;
+export type SessionHistoryKind = (typeof SESSION_HISTORY_KINDS)[number];
 
 /** Native tool lifecycle events, returned in timeline order. */
 export const SESSION_HISTORY_TOOL_EVENT_TYPES = ['tool.call', 'tool.result'] as const;

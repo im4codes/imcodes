@@ -1,5 +1,12 @@
 import { neutralizeAgentDelegationEnvelopeMarkers } from './agent-delegation.js';
 import { isDiscoverableInterAgentSession } from './session-scope.js';
+import {
+  SESSION_HISTORY_KINDS,
+  SESSION_TEXT_HISTORY_DEFAULT_LIMIT,
+  SESSION_TEXT_HISTORY_MAX_LIMIT,
+  type SessionHistoryKind,
+  type SessionTextMessage,
+} from './session-history.js';
 
 export const COLLAB_API_PATH = '/api/collab' as const;
 
@@ -7,6 +14,7 @@ export const COLLAB_MCP_TOOLS = Object.freeze({
   LIST_TARGETS: 'collab_list_targets',
   LIST_TASKS: 'collab_list_tasks',
   SEND: 'collab_send',
+  SESSION_HISTORY: 'collab_session_history',
 } as const);
 
 export type CollabMcpToolName = (typeof COLLAB_MCP_TOOLS)[keyof typeof COLLAB_MCP_TOOLS];
@@ -15,11 +23,14 @@ export const COLLAB_MCP_TOOL_NAME_LIST = Object.freeze([
   COLLAB_MCP_TOOLS.LIST_TARGETS,
   COLLAB_MCP_TOOLS.LIST_TASKS,
   COLLAB_MCP_TOOLS.SEND,
+  COLLAB_MCP_TOOLS.SESSION_HISTORY,
 ] as const);
 
 export const COLLAB_WS_MSG = Object.freeze({
   DELIVER: 'collab.deliver',
   ACK: 'collab.ack',
+  HISTORY_REQUEST: 'collab.history_request',
+  HISTORY_RESPONSE: 'collab.history_response',
 } as const);
 
 export const COLLAB_NOTIFY_CHANNEL = 'imcodes_cross_server_collab' as const;
@@ -34,6 +45,11 @@ export const COLLAB_LIMITS = Object.freeze({
   MAX_TASK_LIMIT: 100,
   DEFAULT_PENDING_LIMIT: 50,
   MAX_PENDING_LIMIT: 200,
+  DEFAULT_HISTORY_LIMIT: SESSION_TEXT_HISTORY_DEFAULT_LIMIT,
+  MAX_HISTORY_LIMIT: SESSION_TEXT_HISTORY_MAX_LIMIT,
+  HISTORY_RPC_TIMEOUT_MS: 10_000,
+  MAX_HISTORY_RESPONSE_BYTES: 192 * 1024,
+  MAX_HISTORY_WIRE_BYTES: 256 * 1024,
   DEFAULT_MESSAGE_TTL_MS: 7 * 24 * 60 * 60 * 1000,
 } as const);
 
@@ -57,6 +73,8 @@ export const COLLAB_ERRORS = Object.freeze({
   CONTROLLED_BLOCKED: 'collab_controlled_node_blocked',
   TARGET_NOT_FOUND: 'collab_target_not_found',
   TARGET_AMBIGUOUS: 'collab_target_ambiguous',
+  TARGET_OFFLINE: 'collab_target_offline',
+  TIMEOUT: 'collab_timeout',
   SESSION_NOT_FOUND: 'collab_session_not_found',
   SESSION_AMBIGUOUS: 'collab_session_ambiguous',
   BODY_TOO_LARGE: 'collab_body_too_large',
@@ -144,6 +162,115 @@ export interface CollabPgNotifyPayload {
   ts: number;
   messageId: string;
   toServerId: string;
+}
+
+export interface CollabHistorySummaryItem {
+  id: string;
+  summary: string;
+  updatedAt: number;
+  truncated: boolean;
+  sourceLookup: {
+    kind: 'projection';
+    projectionId: string;
+  };
+}
+
+export interface CollabHistoryToolEvent {
+  eventId: string;
+  type: string;
+  ts: number;
+  toolCallId: string | null;
+  payload: string;
+  truncated: boolean;
+}
+
+export interface CollabHistoryRequestFrame {
+  type: typeof COLLAB_WS_MSG.HISTORY_REQUEST;
+  correlationId: string;
+  sessionName: string;
+  kind: SessionHistoryKind;
+  limit: number;
+  userId?: string;
+}
+
+export interface CollabHistoryResponseFrame {
+  type: typeof COLLAB_WS_MSG.HISTORY_RESPONSE;
+  correlationId: string;
+  ok: boolean;
+  error?: string;
+  message?: string;
+  kind?: SessionHistoryKind;
+  sessionName?: string;
+  requested?: number;
+  count?: number;
+  truncated?: boolean;
+  messages?: SessionTextMessage[];
+  items?: CollabHistorySummaryItem[];
+  events?: CollabHistoryToolEvent[];
+}
+
+export function isValidCollabHistoryKind(value: unknown): value is SessionHistoryKind {
+  return typeof value === 'string' && (SESSION_HISTORY_KINDS as readonly string[]).includes(value);
+}
+
+/**
+ * Bound a history entries array to `maxBytes` UTF-8 JSON bytes.
+ * For `summary` (sorted newest-first), trims trailing older items; for chronological tail
+ * (`text`/`tool`), trims leading older items so newest entries survive. If a single entry
+ * exceeds the budget on its own, its text/summary/payload string is sliced to fit.
+ */
+export function boundCollabHistoryEntries<T extends { truncated: boolean }>(
+  kind: SessionHistoryKind,
+  entries: readonly T[],
+  maxBytes: number = COLLAB_LIMITS.MAX_HISTORY_RESPONSE_BYTES,
+): { entries: T[]; truncated: boolean } {
+  const cloned = entries.map((item) => ({ ...item }));
+  let dropped = false;
+  const serializedBytes = (list: readonly T[]): number => collabUtf8ByteLength(JSON.stringify(list));
+
+  while (cloned.length > 1 && serializedBytes(cloned) > maxBytes) {
+    if (kind === 'summary') {
+      cloned.pop();
+    } else {
+      cloned.shift();
+    }
+    dropped = true;
+  }
+
+  if (cloned.length === 1 && serializedBytes(cloned) > maxBytes) {
+    const single = cloned[0] as T & { text?: string; summary?: string; payload?: string };
+    const textKey: 'text' | 'summary' | 'payload' | null =
+      kind === 'text' && typeof single.text === 'string'
+        ? 'text'
+        : kind === 'summary' && typeof single.summary === 'string'
+          ? 'summary'
+          : kind === 'tool' && typeof single.payload === 'string'
+            ? 'payload'
+            : null;
+    if (textKey) {
+      let lo = 0;
+      let hi = single[textKey]!.length;
+      const original = single[textKey]!;
+      while (lo < hi) {
+        const mid = Math.ceil((lo + hi) / 2);
+        single[textKey] = original.slice(0, mid);
+        single.truncated = true;
+        if (serializedBytes(cloned) <= maxBytes) {
+          lo = mid;
+        } else {
+          hi = mid - 1;
+        }
+      }
+      single[textKey] = original.slice(0, lo);
+      single.truncated = true;
+      dropped = true;
+    }
+  }
+
+  return {
+    entries: cloned,
+    truncated: dropped || cloned.some((item) => Boolean(item.truncated)),
+  };
 }
 
 const utf8Encoder = new TextEncoder();

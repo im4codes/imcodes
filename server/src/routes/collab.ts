@@ -7,6 +7,10 @@ import { isSharedOrContributedServer } from '../security/server-share-boundary.j
 import { resolveEffectivePresenceState } from '../util/presence-route.js';
 import logger from '../util/logger.js';
 import { WsBridge } from '../ws/bridge.js';
+import {
+  cancelPendingCollabHistory,
+  registerPendingCollabHistory,
+} from '../ws/collab-history-registry.js';
 import { daemonPodRebalancer, setDefaultCollabNotifyHandler } from '../ws/daemon-pod-rebalance.js';
 import { NODE_ROLE } from '../../../shared/remote-exec.js';
 import {
@@ -19,6 +23,7 @@ import {
   collabUtf8ByteLength,
   doesSessionMatchProject,
   isEligibleCollabTargetSession,
+  isValidCollabHistoryKind,
   normalizeCollabProjectName,
   resolveSessionProjectKeys,
   type CollabDeliverPayload,
@@ -270,6 +275,92 @@ async function resolvePrivateTargetServerByRef(
     };
   }
   return assertPrivateCollabServerEligible(db, candidate.id, userId, 'target', now);
+}
+
+type TargetSessionResolutionResult =
+  | { ok: true; session: CollabSessionRow }
+  | {
+      ok: false;
+      status: 404 | 409;
+      error: CollabErrorCode;
+      message: string;
+      candidates?: Array<{ name: string; projectName: string; projectDir: string }>;
+    };
+
+async function resolveCollabTargetSession(
+  db: Database,
+  targetServer: CollabServerRow,
+  requestedSession: string | null,
+  requestedProjectKeys: readonly string[],
+  requestedProject: string | null,
+): Promise<TargetSessionResolutionResult> {
+  const rawSessions = await db.query<CollabSessionRow>(
+    `SELECT server_id, name, project_name, project_dir, label, role, agent_type, state
+       FROM sessions
+      WHERE server_id = $1
+      ORDER BY created_at ASC`,
+    [targetServer.id],
+  );
+  const eligibleSessions = rawSessions.filter((s) =>
+    isEligibleCollabTargetSession({ name: s.name, role: s.role, label: s.label }),
+  );
+
+  if (requestedSession) {
+    const resolved = eligibleSessions.find((s) => s.name === requestedSession);
+    if (!resolved) {
+      return {
+        ok: false,
+        status: 404,
+        error: COLLAB_ERRORS.SESSION_NOT_FOUND,
+        message: `Session "${requestedSession}" not found on server "${targetServer.name}"`,
+      };
+    }
+    return { ok: true, session: resolved };
+  }
+
+  const projectMatches = requestedProjectKeys.length > 0
+    ? eligibleSessions.filter((s) =>
+        doesSessionMatchProject({ projectName: s.project_name, projectDir: s.project_dir }, requestedProjectKeys),
+      )
+    : eligibleSessions;
+  const brainMatches = projectMatches.filter((s) => s.role === 'brain' || s.name.endsWith('_brain'));
+  if (brainMatches.length === 1) {
+    return { ok: true, session: brainMatches[0]! };
+  }
+  if (brainMatches.length > 1) {
+    return {
+      ok: false,
+      status: 409,
+      error: COLLAB_ERRORS.SESSION_AMBIGUOUS,
+      message: `Multiple Brain sessions matched on server "${targetServer.name}" (${brainMatches.map((s) => s.name).join(', ')}); pass targetSession explicitly`,
+      candidates: brainMatches.map((s) => ({ name: s.name, projectName: s.project_name, projectDir: s.project_dir })),
+    };
+  }
+  if (projectMatches.length > 1) {
+    return {
+      ok: false,
+      status: 409,
+      error: COLLAB_ERRORS.SESSION_AMBIGUOUS,
+      message: `Multiple sessions matched on server "${targetServer.name}" (${projectMatches.map((s) => s.name).join(', ')}); pass targetSession explicitly`,
+      candidates: projectMatches.map((s) => ({ name: s.name, projectName: s.project_name, projectDir: s.project_dir })),
+    };
+  }
+  return {
+    ok: false,
+    status: 404,
+    error: COLLAB_ERRORS.SESSION_NOT_FOUND,
+    message: requestedProject
+      ? `No Brain session matching project "${requestedProject}" found on server "${targetServer.name}"`
+      : `No Brain session found on server "${targetServer.name}"`,
+    ...(projectMatches.length === 1 ? {
+      candidates: projectMatches.map((s) => ({ name: s.name, projectName: s.project_name, projectDir: s.project_dir })),
+    } : {}),
+  };
+}
+
+let collabHistoryTimeoutMsOverride: number | null = null;
+export function setCollabHistoryTimeoutForTests(timeoutMs: number | null): void {
+  collabHistoryTimeoutMsOverride = timeoutMs;
 }
 
 type PersistedRowEligibility =
@@ -850,6 +941,165 @@ collabRoutes.get('/tasks', async (c) => {
   });
 });
 
+collabRoutes.get('/session-history', async (c) => {
+  const authResult = await authenticateDaemonServer(c, null);
+  if (!authResult.ok) return daemonAuthFailure(c, authResult);
+  const { serverId, userId } = authResult.auth;
+
+  const now = Date.now();
+  const sourceCheck = await assertPrivateCollabServerEligible(c.env.DB, serverId, userId, 'source', now);
+  if (!sourceCheck.ok) {
+    return c.json({ error: sourceCheck.error, message: sourceCheck.message }, sourceCheck.status);
+  }
+
+  const queryServerId = parseQueryString(c.req.query('serverId'), COLLAB_LIMITS.MAX_SERVER_CHARS);
+  const targetRef = parseQueryString(
+    c.req.query('targetServer') ?? c.req.query('server') ?? c.req.query('targetServerId') ?? undefined,
+    COLLAB_LIMITS.MAX_SERVER_CHARS,
+  ) ?? queryServerId;
+  if (!targetRef) {
+    return c.json({ error: COLLAB_ERRORS.INVALID_REQUEST, message: 'targetServer is required' }, 400);
+  }
+
+  const kindRaw = c.req.query('kind');
+  const kind = kindRaw === undefined ? 'text' : kindRaw.trim();
+  if (!isValidCollabHistoryKind(kind)) {
+    return c.json({ error: COLLAB_ERRORS.INVALID_REQUEST, message: 'kind must be text, summary, or tool' }, 400);
+  }
+
+  const limitRaw = c.req.query('limit');
+  let limit: number = COLLAB_LIMITS.DEFAULT_HISTORY_LIMIT;
+  if (limitRaw !== undefined) {
+    const parsedLimit = Number(limitRaw);
+    if (!Number.isInteger(parsedLimit) || parsedLimit < 1 || parsedLimit > COLLAB_LIMITS.MAX_HISTORY_LIMIT) {
+      return c.json(
+        { error: COLLAB_ERRORS.INVALID_REQUEST, message: `limit must be an integer in 1..${COLLAB_LIMITS.MAX_HISTORY_LIMIT}` },
+        400,
+      );
+    }
+    limit = parsedLimit;
+  }
+
+  const requestedSession = parseQueryString(c.req.query('targetSession'), COLLAB_LIMITS.MAX_SESSION_CHARS);
+  const explicitProject = parseQueryString(c.req.query('project'), COLLAB_LIMITS.MAX_PROJECT_CHARS);
+  const callerProject = parseQueryString(c.req.query('callerProject'), COLLAB_LIMITS.MAX_PROJECT_CHARS);
+  const callerProjectRoot = parseQueryString(c.req.query('callerProjectRoot'), COLLAB_LIMITS.MAX_PROJECT_CHARS * 4);
+  const callerProjectKeys = buildCollabCallerProjectKeys({ projectName: callerProject, projectRoot: callerProjectRoot });
+  const requestedProjectKeys = explicitProject
+    ? buildCollabCallerProjectKeys({ projectName: explicitProject, projectRoot: explicitProject })
+    : callerProjectKeys;
+  const requestedProject = explicitProject ?? callerProject ?? (callerProjectKeys[0] ?? null);
+
+  const targetResult = await resolvePrivateTargetServerByRef(c.env.DB, userId, serverId, targetRef, now);
+  if (!targetResult.ok) {
+    return c.json({ error: targetResult.error, message: targetResult.message }, targetResult.status);
+  }
+  const targetServer = targetResult.server;
+  if (
+    queryServerId
+    && queryServerId !== targetServer.id
+    && queryServerId.trim().toLowerCase() !== targetServer.name.trim().toLowerCase()
+  ) {
+    return c.json(
+      { error: COLLAB_ERRORS.INVALID_REQUEST, message: 'serverId query does not match resolved targetServer' },
+      400,
+    );
+  }
+
+  const sessionResult = await resolveCollabTargetSession(
+    c.env.DB,
+    targetServer,
+    requestedSession,
+    requestedProjectKeys,
+    requestedProject,
+  );
+  if (!sessionResult.ok) {
+    return c.json(
+      {
+        error: sessionResult.error,
+        message: sessionResult.message,
+        ...(sessionResult.candidates ? { candidates: sessionResult.candidates } : {}),
+      },
+      sessionResult.status,
+    );
+  }
+  const resolvedSession = sessionResult.session;
+
+  const bridge = WsBridge.get(targetServer.id);
+  if (!bridge.isDaemonConnected()) {
+    daemonPodRebalancer.requestDaemonRebalance(targetServer.id, c.env.DB);
+    return c.json(
+      { error: COLLAB_ERRORS.TARGET_OFFLINE, message: `Target server "${targetServer.name}" is offline` },
+      503,
+    );
+  }
+
+  const generation = bridge.daemonConnectionGeneration();
+  const correlationId = randomUUID();
+  const timeoutMs = collabHistoryTimeoutMsOverride ?? COLLAB_LIMITS.HISTORY_RPC_TIMEOUT_MS;
+  const pending = registerPendingCollabHistory(targetServer.id, correlationId, generation, timeoutMs);
+  const sent = bridge.trySendCollabHistoryRequest(
+    {
+      type: COLLAB_WS_MSG.HISTORY_REQUEST,
+      correlationId,
+      sessionName: resolvedSession.name,
+      kind,
+      limit,
+      userId,
+    },
+    generation,
+  );
+  if (sent !== 'sent') {
+    cancelPendingCollabHistory(correlationId);
+    if (sent === 'offline') daemonPodRebalancer.requestDaemonRebalance(targetServer.id, c.env.DB);
+    return c.json(
+      { error: COLLAB_ERRORS.TARGET_OFFLINE, message: `Target server "${targetServer.name}" is unavailable` },
+      503,
+    );
+  }
+
+  const waitResult = await pending;
+  if (!waitResult.ok) {
+    if (waitResult.reason === 'abandoned') {
+      return c.json(
+        { error: COLLAB_ERRORS.TARGET_OFFLINE, message: `Target server "${targetServer.name}" disconnected during history request` },
+        503,
+      );
+    }
+    return c.json(
+      { error: COLLAB_ERRORS.TIMEOUT, message: `Timed out reading remote session history from "${targetServer.name}"` },
+      504,
+    );
+  }
+  const response = waitResult.frame;
+  if (!response.ok) {
+    const errCode = typeof response.error === 'string' && response.error ? response.error : COLLAB_ERRORS.INVALID_REQUEST;
+    const status = errCode === COLLAB_ERRORS.SESSION_NOT_FOUND ? 404 : 502;
+    return c.json(
+      { error: errCode, message: response.message ?? 'Remote session history read failed' },
+      status,
+    );
+  }
+
+  const items = response.items ?? [];
+  const events = response.events ?? [];
+  const messages = response.messages ?? [];
+  const count = kind === 'summary' ? items.length : kind === 'tool' ? events.length : messages.length;
+  return c.json({
+    ok: true,
+    targetServerId: targetServer.id,
+    targetServerName: targetServer.name,
+    sessionName: resolvedSession.name,
+    kind,
+    requested: limit,
+    count,
+    ...(response.truncated ? { truncated: true } : {}),
+    ...(kind === 'text' ? { messages } : {}),
+    ...(kind === 'summary' ? { items } : {}),
+    ...(kind === 'tool' ? { events } : {}),
+  });
+});
+
 collabRoutes.post('/messages', async (c) => {
   const authResult = await authenticateDaemonServer(c, null);
   if (!authResult.ok) return daemonAuthFailure(c, authResult);
@@ -947,59 +1197,24 @@ collabRoutes.post('/messages', async (c) => {
     );
   }
 
-  const rawSessions = await c.env.DB.query<CollabSessionRow>(
-    `SELECT server_id, name, project_name, project_dir, label, role, agent_type, state
-       FROM sessions
-      WHERE server_id = $1
-      ORDER BY created_at ASC`,
-    [targetServer.id],
+  const sessionResult = await resolveCollabTargetSession(
+    c.env.DB,
+    targetServer,
+    requestedSession,
+    requestedProjectKeys,
+    requestedProject,
   );
-  const eligibleSessions = rawSessions.filter((s) =>
-    isEligibleCollabTargetSession({ name: s.name, role: s.role, label: s.label }),
-  );
-
-  let resolvedSession: CollabSessionRow | undefined;
-  if (requestedSession) {
-    resolvedSession = eligibleSessions.find((s) => s.name === requestedSession);
-    if (!resolvedSession) {
-      return c.json(
-        { error: COLLAB_ERRORS.SESSION_NOT_FOUND, message: `Session "${requestedSession}" not found on server "${targetServer.name}"` },
-        404,
-      );
-    }
-  } else {
-    const projectMatches = requestedProjectKeys.length > 0
-      ? eligibleSessions.filter((s) =>
-          doesSessionMatchProject({ projectName: s.project_name, projectDir: s.project_dir }, requestedProjectKeys),
-        )
-      : eligibleSessions;
-    const brainMatches = projectMatches.filter((s) => s.role === 'brain' || s.name.endsWith('_brain'));
-    if (brainMatches.length === 1) {
-      resolvedSession = brainMatches[0];
-    } else if (brainMatches.length > 1) {
-      return c.json({
-        error: COLLAB_ERRORS.SESSION_AMBIGUOUS,
-        message: `Multiple Brain sessions matched on server "${targetServer.name}" (${brainMatches.map((s) => s.name).join(', ')}); pass targetSession explicitly`,
-        candidates: brainMatches.map((s) => ({ name: s.name, projectName: s.project_name, projectDir: s.project_dir })),
-      }, 409);
-    } else if (projectMatches.length > 1) {
-      return c.json({
-        error: COLLAB_ERRORS.SESSION_AMBIGUOUS,
-        message: `Multiple sessions matched on server "${targetServer.name}" (${projectMatches.map((s) => s.name).join(', ')}); pass targetSession explicitly`,
-        candidates: projectMatches.map((s) => ({ name: s.name, projectName: s.project_name, projectDir: s.project_dir })),
-      }, 409);
-    } else {
-      return c.json({
-        error: COLLAB_ERRORS.SESSION_NOT_FOUND,
-        message: requestedProject
-          ? `No Brain session matching project "${requestedProject}" found on server "${targetServer.name}"`
-          : `No Brain session found on server "${targetServer.name}"`,
-        ...(projectMatches.length === 1 ? {
-          candidates: projectMatches.map((s) => ({ name: s.name, projectName: s.project_name, projectDir: s.project_dir })),
-        } : {}),
-      }, 404);
-    }
+  if (!sessionResult.ok) {
+    return c.json(
+      {
+        error: sessionResult.error,
+        message: sessionResult.message,
+        ...(sessionResult.candidates ? { candidates: sessionResult.candidates } : {}),
+      },
+      sessionResult.status,
+    );
   }
+  const resolvedSession = sessionResult.session;
 
   const toProject = normalizeCollabProjectName(resolvedSession.project_name)
     ? resolvedSession.project_name.trim()

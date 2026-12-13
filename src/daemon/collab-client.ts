@@ -3,12 +3,16 @@ import {
   COLLAB_ERRORS,
   COLLAB_LIMITS,
   collabUtf8ByteLength,
+  isValidCollabHistoryKind,
   type CollabDeliverPayload,
+  type CollabHistorySummaryItem,
+  type CollabHistoryToolEvent,
   type CollabPendingCursor,
   type CollabSendOutcome,
   type CollabTargetServer,
   type CollabTaskSummary,
 } from '../../shared/cross-server-collab.js';
+import type { SessionHistoryKind, SessionTextMessage } from '../../shared/session-history.js';
 import { loadDaemonCredential, type DaemonCredential } from './machine-mcp-deps.js';
 
 const DEFAULT_COLLAB_HTTP_TIMEOUT_MS = 15_000;
@@ -38,6 +42,7 @@ export interface CollabClientDeps {
   loadCredential?: () => Promise<DaemonCredential | null>;
   fetchImpl?: typeof fetch;
   timeoutMs?: number;
+  hasParticipantSharedMachineAuthority?: () => Promise<boolean>;
 }
 
 export interface CollabListTargetsParams {
@@ -98,6 +103,31 @@ export interface CollabSendResponse {
   toServerId: string;
   toSession: string;
   deduplicated?: boolean;
+}
+
+export interface CollabGetSessionHistoryParams {
+  targetServer: string;
+  targetServerId?: string;
+  targetSession?: string;
+  project?: string;
+  callerProject?: string | null;
+  callerProjectRoot?: string | null;
+  kind?: SessionHistoryKind;
+  limit?: number;
+  sharedMachineAuthority?: string | null;
+}
+
+export interface CollabGetSessionHistoryResponse {
+  targetServerId: string;
+  targetServerName: string;
+  sessionName: string;
+  kind: SessionHistoryKind;
+  requested: number;
+  count: number;
+  truncated?: boolean;
+  messages?: SessionTextMessage[];
+  items?: CollabHistorySummaryItem[];
+  events?: CollabHistoryToolEvent[];
 }
 
 function normalizedBaseUrl(serverUrl: string): string {
@@ -325,4 +355,131 @@ export async function collabAckMessageHttp(
   if (!trimmed) return;
   const creds = await requireCredential(deps);
   await doCollabFetch(deps, creds, `/messages/${encodeURIComponent(trimmed)}/ack`, { method: 'POST' });
+}
+
+export async function collabGetSessionHistory(
+  params: CollabGetSessionHistoryParams,
+  deps: CollabClientDeps = {},
+): Promise<CollabGetSessionHistoryResponse> {
+  if (typeof params.sharedMachineAuthority === 'string' && params.sharedMachineAuthority.trim()) {
+    throw new CollabClientError(
+      COLLAB_ERRORS.PARTICIPANT_FORBIDDEN,
+      'cross-machine collaboration is disabled during shared-session participant turns',
+    );
+  }
+  if (deps.hasParticipantSharedMachineAuthority) {
+    let denied = true;
+    try {
+      denied = await deps.hasParticipantSharedMachineAuthority();
+    } catch {
+      denied = true;
+    }
+    if (denied) {
+      throw new CollabClientError(
+        COLLAB_ERRORS.PARTICIPANT_FORBIDDEN,
+        'cross-machine collaboration is disabled with participant authority',
+      );
+    }
+  }
+
+  const targetServer = params.targetServer.trim();
+  if (!targetServer) {
+    throw new CollabClientError(COLLAB_ERRORS.INVALID_REQUEST, 'targetServer is required');
+  }
+  const kind = params.kind ?? 'text';
+  if (!isValidCollabHistoryKind(kind)) {
+    throw new CollabClientError(COLLAB_ERRORS.INVALID_REQUEST, 'kind must be text, summary, or tool');
+  }
+  const limit = params.limit ?? COLLAB_LIMITS.DEFAULT_HISTORY_LIMIT;
+  if (!Number.isInteger(limit) || limit < 1 || limit > COLLAB_LIMITS.MAX_HISTORY_LIMIT) {
+    throw new CollabClientError(
+      COLLAB_ERRORS.INVALID_REQUEST,
+      `limit must be an integer in [1, ${COLLAB_LIMITS.MAX_HISTORY_LIMIT}]`,
+    );
+  }
+
+  const creds = await requireCredential(deps);
+  let stickyServer = params.targetServerId?.trim() || '';
+  if (!stickyServer) {
+    try {
+      const targetLookup = await collabListTargets(
+        {
+          sameProjectOnly: false,
+          includeOffline: true,
+          server: targetServer,
+        },
+        deps,
+      );
+      const exactIdMatch = targetLookup.servers.filter((s) => s.serverId === targetServer);
+      const matched = exactIdMatch.length > 0
+        ? exactIdMatch
+        : targetLookup.servers.filter((s) => s.serverName.trim().toLowerCase() === targetServer.toLowerCase());
+      if (matched.length === 1) {
+        stickyServer = matched[0]!.serverId;
+      } else if (matched.length > 1) {
+        throw new CollabClientError(
+          COLLAB_ERRORS.TARGET_AMBIGUOUS,
+          `Multiple servers named "${targetServer}"; specify exact serverId`,
+          { httpStatus: 409 },
+        );
+      }
+    } catch (err) {
+      if (err instanceof CollabClientError && (
+        err.code === COLLAB_ERRORS.TARGET_AMBIGUOUS
+        || err.code === COLLAB_ERRORS.SOURCE_SHARED_BLOCKED
+        || err.code === COLLAB_ERRORS.CONTROLLED_BLOCKED
+      )) {
+        throw err;
+      }
+      // Fall through to authoritative /session-history check for shared/controlled/unknown targets.
+    }
+  }
+
+  const query = new URLSearchParams({
+    serverId: stickyServer || targetServer,
+    targetServer,
+    kind,
+    limit: String(limit),
+  });
+  if (params.targetSession?.trim()) query.set('targetSession', params.targetSession.trim());
+  if (params.project?.trim()) query.set('project', params.project.trim());
+  if (params.callerProject?.trim()) query.set('callerProject', params.callerProject.trim());
+  if (params.callerProjectRoot?.trim()) query.set('callerProjectRoot', params.callerProjectRoot.trim());
+
+  const raw = await doCollabFetch<{
+    targetServerId?: string;
+    targetServerName?: string;
+    sessionName?: string;
+    kind?: SessionHistoryKind;
+    requested?: number;
+    count?: number;
+    truncated?: boolean;
+    messages?: SessionTextMessage[];
+    items?: CollabHistorySummaryItem[];
+    events?: CollabHistoryToolEvent[];
+  }>(deps, creds, `/session-history?${query.toString()}`, { method: 'GET' });
+
+  const resolvedKind = isValidCollabHistoryKind(raw.kind) ? raw.kind : kind;
+  const messages = Array.isArray(raw.messages) ? raw.messages : [];
+  const items = Array.isArray(raw.items) ? raw.items : [];
+  const events = Array.isArray(raw.events) ? raw.events : [];
+  const count = typeof raw.count === 'number'
+    ? raw.count
+    : resolvedKind === 'summary'
+      ? items.length
+      : resolvedKind === 'tool'
+        ? events.length
+        : messages.length;
+  return {
+    targetServerId: typeof raw.targetServerId === 'string' && raw.targetServerId ? raw.targetServerId : (stickyServer || targetServer),
+    targetServerName: typeof raw.targetServerName === 'string' && raw.targetServerName ? raw.targetServerName : targetServer,
+    sessionName: typeof raw.sessionName === 'string' ? raw.sessionName : (params.targetSession?.trim() || ''),
+    kind: resolvedKind,
+    requested: typeof raw.requested === 'number' ? raw.requested : limit,
+    count,
+    ...(raw.truncated ? { truncated: true } : {}),
+    ...(resolvedKind === 'text' ? { messages } : {}),
+    ...(resolvedKind === 'summary' ? { items } : {}),
+    ...(resolvedKind === 'tool' ? { events } : {}),
+  };
 }

@@ -6213,6 +6213,139 @@
       }
     },
     {
+      "name": "collab_session_history",
+      "description": "Read recent history from an eligible session on a private non-shared FULL server.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "targetServer": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "targetServerId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "targetSession": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "project": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "text",
+              "summary",
+              "tool"
+            ]
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 200
+          }
+        },
+        "required": [
+          "targetServer"
+        ],
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "status": {
+            "type": "string",
+            "const": "ok"
+          },
+          "targetServerId": {
+            "type": "string",
+            "minLength": 1
+          },
+          "targetServerName": {
+            "type": "string",
+            "minLength": 1
+          },
+          "sessionName": {
+            "type": "string",
+            "minLength": 1
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "text",
+              "summary",
+              "tool"
+            ]
+          },
+          "requested": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 9007199254740991
+          },
+          "count": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "truncated": {
+            "type": "boolean"
+          },
+          "messages": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "propertyNames": {
+                "type": "string"
+              },
+              "additionalProperties": {}
+            }
+          },
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "propertyNames": {
+                "type": "string"
+              },
+              "additionalProperties": {}
+            }
+          },
+          "events": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "propertyNames": {
+                "type": "string"
+              },
+              "additionalProperties": {}
+            }
+          }
+        },
+        "required": [
+          "status",
+          "targetServerId",
+          "targetServerName",
+          "sessionName",
+          "kind",
+          "requested",
+          "count"
+        ],
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "additionalProperties": false
+      },
+      "execution": {
+        "taskSupport": "forbidden"
+      }
+    },
+    {
       "name": "resolve_alias",
       "description": "Resolve exact case-sensitive NFC alias (not memory; missing -> found:false).",
       "inputSchema": {

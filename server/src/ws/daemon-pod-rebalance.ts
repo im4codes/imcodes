@@ -7,6 +7,7 @@ import logger from '../util/logger.js';
 import { WsBridge } from './bridge.js';
 import { abandonAllForTarget } from './machine-exec-registry.js';
 import { abandonAllComputerUseForTarget } from './computer-use-registry.js';
+import { abandonAllCollabHistoryForTarget } from './collab-history-registry.js';
 import { NODE_ROLE } from '../../../shared/remote-exec.js';
 import { REMOTE_DESKTOP_TERMINAL_REASON, type RemoteDesktopTerminalReason } from '../../../shared/remote-desktop.js';
 import { MACHINE_TERMINAL_ERROR, type MachineTerminalErrorCode } from '../../../shared/machine-terminal.js';
@@ -628,6 +629,7 @@ export class DaemonPodRebalancer {
   private stopMachineExecutionLocally(serverId: string, revoke: boolean): void {
     abandonAllForTarget(serverId);
     abandonAllComputerUseForTarget(serverId);
+    abandonAllCollabHistoryForTarget(serverId);
     const stopReason = revoke
       ? MACHINE_TERMINAL_ERROR.AUTHORITY_REVOKED
       : MACHINE_TERMINAL_ERROR.EXEC_DISABLED;

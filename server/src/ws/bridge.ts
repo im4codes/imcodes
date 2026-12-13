@@ -55,7 +55,12 @@ import {
 import { AGENT_SKILLS_MESSAGE_PREFIX, AGENT_SKILLS_MSG } from '../../../shared/agent-skills.js';
 import { AGENT_MCP_MESSAGE_PREFIX, AGENT_MCP_MSG } from '../../../shared/agent-mcp.js';
 import { CLOUD_DOC_AUTO_SUMMARY_WS } from '../../../shared/cloud-docs.js';
-import { COLLAB_LIMITS, COLLAB_WS_MSG, type CollabDeliverFrame } from '../../../shared/cross-server-collab.js';
+import {
+  COLLAB_LIMITS,
+  COLLAB_WS_MSG,
+  type CollabDeliverFrame,
+  type CollabHistoryRequestFrame,
+} from '../../../shared/cross-server-collab.js';
 import { ControlledBrowserReadGate } from './controlled-browser-read-gate.js';
 import { DaemonRequestTracker } from './daemon-request-tracker.js';
 import { CommandAckOriginRouter } from './command-ack-origin-router.js';
@@ -168,6 +173,12 @@ import {
   resolvePendingExecStop,
 } from './machine-exec-registry.js';
 import { resolvePendingComputerUse, abandonComputerUsePriorGenerations } from './computer-use-registry.js';
+import {
+  abandonAllCollabHistoryForTarget,
+  abandonCollabHistoryPriorGenerations,
+  resolvePendingCollabHistory,
+  validateCollabHistoryResponseFrame,
+} from './collab-history-registry.js';
 import { resolvePendingAutoUnlock } from './auto-unlock-registry.js';
 import { notifyRemoteDesktopAutoUnlock } from '../services/remote-desktop-auto-unlock-notification.js';
 import { validateControlledNodeAutoUnlockResult } from '../../../shared/controlled-node-auto-unlock.js';
@@ -7212,6 +7223,7 @@ export class WsBridge {
     this.rejectAllPendingAgyBankedResetsRequests(AGY_BANKED_RESETS_ERROR.OFFLINE);
     this.resolvePendingRestAskAnswersOffline(this.daemonGeneration);
     abandonComputerUsePriorGenerations(this.serverId, this.daemonGeneration);
+    abandonCollabHistoryPriorGenerations(this.serverId, this.daemonGeneration);
     this.authenticated = false;
     this.daemonAuthenticatedAt = 0;
     this.lastCapabilityRevisionSent = 0;
@@ -7764,6 +7776,7 @@ export class WsBridge {
         this.rejectedIncognitoSubSessions.clear();
         this.clearPendingIdlePushes();
         this.resolvePendingRestAskAnswersOffline();
+        abandonAllCollabHistoryForTarget(this.serverId);
         this.pendingLiveActivityQuestions.clear();
         clearPendingLiveActivityWaitsForServer(this.serverId);
         this.activeMainSessions.clear();
@@ -8699,6 +8712,21 @@ export class WsBridge {
         return;
       }
 
+      if (msg.type === COLLAB_WS_MSG.HISTORY_RESPONSE) {
+        if (
+          this.daemonWs === ws
+          && this.daemonGeneration === connectionGeneration
+          && this.authenticated
+          && this.daemonNodeRole === NODE_ROLE.FULL
+        ) {
+          const validated = validateCollabHistoryResponseFrame(msg);
+          if (validated.ok) {
+            resolvePendingCollabHistory(this.serverId, this.daemonGeneration, validated.value);
+          }
+        }
+        return;
+      }
+
       if (this.directFileTransferRouter.handleDaemon(msg, connectionGeneration)) {
         return;
       }
@@ -8962,6 +8990,7 @@ export class WsBridge {
         this.rejectedIncognitoSubSessions.clear();
         this.clearPendingIdlePushes();
         this.resolvePendingRestAskAnswersOffline();
+        abandonAllCollabHistoryForTarget(this.serverId);
         this.pendingLiveActivityQuestions.clear();
         clearPendingLiveActivityWaitsForServer(this.serverId);
         this.activeMainSessions.clear();
@@ -17481,6 +17510,24 @@ export class WsBridge {
       return true;
     } catch {
       return false;
+    }
+  }
+
+  /** Non-queueing, generation-bound request RPC for cross-server remote session history. */
+  trySendCollabHistoryRequest(
+    frame: CollabHistoryRequestFrame,
+    expectedGeneration: number,
+  ): 'sent' | 'offline' | 'generation_changed' | 'send_failed' {
+    if (!this.daemonWs || !this.authenticated || this.daemonWs.readyState !== WebSocket.OPEN) return 'offline';
+    if (this.daemonGeneration !== expectedGeneration) return 'generation_changed';
+    if (this.daemonNodeRole === NODE_ROLE.CONTROLLED || this.daemonClaimState === SERVER_CLAIM_STATE.UNCLAIMED) {
+      return 'offline';
+    }
+    try {
+      this.daemonWs.send(JSON.stringify(frame));
+      return 'sent';
+    } catch {
+      return 'send_failed';
     }
   }
 

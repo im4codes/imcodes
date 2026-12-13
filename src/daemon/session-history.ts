@@ -54,14 +54,19 @@ export function resolveHistorySession(sessions: readonly SessionRecord[], id: st
 }
 
 /** Bounded raw tool call/result payloads; IDs survive even when the payload is truncated. */
-export async function readSessionToolEvents(sessionName: string, limit = SESSION_TEXT_HISTORY_DEFAULT_LIMIT) {
+export async function readSessionToolEvents(
+  sessionName: string,
+  limit = SESSION_TEXT_HISTORY_DEFAULT_LIMIT,
+  redact = false,
+) {
   if (!Number.isInteger(limit) || limit < 1 || limit > SESSION_TEXT_HISTORY_MAX_LIMIT) throw new Error(`limit must be 1..${SESSION_TEXT_HISTORY_MAX_LIMIT}`);
   const events = (await timelineStore.readByTypesPreferred(sessionName, [...SESSION_HISTORY_TOOL_EVENT_TYPES], { limit }))
     .filter((event) => (SESSION_HISTORY_TOOL_EVENT_TYPES as readonly string[]).includes(event.type)
       && event.hidden !== true && event.payload.hidden !== true);
   const budget = Math.floor(SESSION_TEXT_HISTORY_MAX_CHARS / Math.max(1, events.length));
   return events.map((event) => {
-    const payload = JSON.stringify(event.payload);
+    const rawPayload = JSON.stringify(event.payload);
+    const payload = redact ? redactSensitiveText(rawPayload) : rawPayload;
     return { eventId: event.eventId, type: event.type, ts: event.ts,
       toolCallId: typeof event.payload.toolCallId === 'string' ? event.payload.toolCallId : null,
       payload: payload.slice(0, budget), truncated: payload.length > budget };

@@ -3,15 +3,28 @@ import { mkdirSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { CHAT_MESSAGE_ORIGINS } from '../../shared/chat-message-origin.js';
 import {
+  COLLAB_ERRORS,
   COLLAB_LIMITS,
   COLLAB_WS_MSG,
+  boundCollabHistoryEntries,
   buildCollabInboundMessageText,
   isEligibleCollabTargetSession,
+  isValidCollabHistoryKind,
   type CollabDeliverPayload,
+  type CollabHistoryResponseFrame,
   type CollabPendingCursor,
 } from '../../shared/cross-server-collab.js';
+import type { ContextNamespace } from '../../shared/context-types.js';
+import { redactSensitiveText } from '../../shared/redact-secrets.js';
 import { createSendDispatchId, deterministicSendMessageId } from '../../shared/send-message-id.js';
-import { getSession as defaultGetSession, type SessionRecord } from '../store/session-store.js';
+import { getSession as defaultGetSession, listSessions as defaultListSessions, type SessionRecord } from '../store/session-store.js';
+import { LEGACY_DAEMON_LOCAL_USER_ID, normalizeDaemonLocalMemoryNamespace } from '../../shared/memory-namespace.js';
+import {
+  readSessionSummaries as defaultReadSessionSummaries,
+  readSessionTextMessages as defaultReadSessionTextMessages,
+  readSessionToolEvents as defaultReadSessionToolEvents,
+  resolveHistorySession,
+} from './session-history.js';
 import logger from '../util/logger.js';
 import { suppressSqliteExperimentalWarning } from '../util/suppress-sqlite-warning.js';
 import { assertNotRealImcodesPathInTests, isUnderTestRunner } from '../util/test-home-guard.js';
@@ -572,4 +585,171 @@ export async function drainPendingCollabOnReconnect(
 ): Promise<number> {
   pendingRetryAttempt = 0;
   return runCollabDrainInternal(serverLink, deps, clientDeps, null);
+}
+
+export interface CollabHistoryHandlerDeps {
+  listSessions?: () => SessionRecord[];
+  readTextMessages?: typeof defaultReadSessionTextMessages;
+  readSummaries?: typeof defaultReadSessionSummaries;
+  readToolEvents?: typeof defaultReadSessionToolEvents;
+}
+
+function sendCollabHistoryError(
+  serverLink: Pick<ServerLink, 'send'> | null | undefined,
+  correlationId: string,
+  error: string,
+  message: string,
+): void {
+  if (!serverLink || !correlationId) return;
+  try {
+    const frame: CollabHistoryResponseFrame = {
+      type: COLLAB_WS_MSG.HISTORY_RESPONSE,
+      correlationId,
+      ok: false,
+      error,
+      message,
+    };
+    serverLink.send(frame);
+  } catch {
+    // Ignore transport failure while replying to transient RPC.
+  }
+}
+
+export async function handleCollabHistoryRequestFrame(
+  rawMsg: unknown,
+  serverLink: Pick<ServerLink, 'send'> | null | undefined,
+  deps: CollabHistoryHandlerDeps = {},
+): Promise<boolean> {
+  if (!rawMsg || typeof rawMsg !== 'object' || !serverLink) {
+    return false;
+  }
+  const raw = rawMsg as Record<string, unknown>;
+  const correlationId = typeof raw.correlationId === 'string' ? raw.correlationId.trim() : '';
+  if (!correlationId || correlationId.length > COLLAB_LIMITS.MAX_ID_CHARS) {
+    return false;
+  }
+  const sessionName = typeof raw.sessionName === 'string' ? raw.sessionName.trim() : '';
+  if (!sessionName || sessionName.length > COLLAB_LIMITS.MAX_SESSION_CHARS) {
+    sendCollabHistoryError(serverLink, correlationId, COLLAB_ERRORS.INVALID_REQUEST, 'sessionName is required');
+    return false;
+  }
+  const kind = raw.kind === undefined ? 'text' : raw.kind;
+  if (!isValidCollabHistoryKind(kind)) {
+    sendCollabHistoryError(serverLink, correlationId, COLLAB_ERRORS.INVALID_REQUEST, 'kind must be text, summary, or tool');
+    return false;
+  }
+  const limit = raw.limit === undefined ? COLLAB_LIMITS.DEFAULT_HISTORY_LIMIT : raw.limit;
+  if (typeof limit !== 'number' || !Number.isInteger(limit) || limit < 1 || limit > COLLAB_LIMITS.MAX_HISTORY_LIMIT) {
+    sendCollabHistoryError(
+      serverLink,
+      correlationId,
+      COLLAB_ERRORS.INVALID_REQUEST,
+      `limit must be an integer in 1..${COLLAB_LIMITS.MAX_HISTORY_LIMIT}`,
+    );
+    return false;
+  }
+
+  const sessions = (deps.listSessions ?? defaultListSessions)();
+  const matches = resolveHistorySession(sessions, sessionName);
+  if (matches.length !== 1) {
+    sendCollabHistoryError(
+      serverLink,
+      correlationId,
+      matches.length > 1 ? COLLAB_ERRORS.SESSION_AMBIGUOUS : COLLAB_ERRORS.SESSION_NOT_FOUND,
+      matches.length > 1 ? 'sessionName is ambiguous on target daemon' : `Session "${sessionName}" not found on target daemon`,
+    );
+    return false;
+  }
+  const session = matches[0]!;
+  if (!isEligibleCollabTargetSession({ name: session.name, role: session.role, label: session.label })) {
+    sendCollabHistoryError(
+      serverLink,
+      correlationId,
+      COLLAB_ERRORS.SESSION_NOT_FOUND,
+      `Session "${session.name}" is not eligible for cross-server history reads`,
+    );
+    return false;
+  }
+
+  try {
+    if (kind === 'summary') {
+      const normalizedStored = session.contextNamespace
+        ? normalizeDaemonLocalMemoryNamespace(session.contextNamespace)
+        : null;
+      const ns: ContextNamespace = normalizedStored && normalizedStored.scope && normalizedStored.userId
+        ? normalizedStored
+        : {
+            scope: 'user_private',
+            userId: typeof raw.userId === 'string' && raw.userId.trim() ? raw.userId.trim() : LEGACY_DAEMON_LOCAL_USER_ID,
+            ...(session.projectName?.trim() ? { projectId: session.projectName.trim() } : {}),
+          };
+      const rawItems = await (deps.readSummaries ?? defaultReadSessionSummaries)(session.name, ns, limit, true);
+      const redactedItems = rawItems.map((item) => ({
+        ...item,
+        summary: redactSensitiveText(item.summary),
+      }));
+      const bounded = boundCollabHistoryEntries('summary', redactedItems);
+      serverLink.send({
+        type: COLLAB_WS_MSG.HISTORY_RESPONSE,
+        correlationId,
+        ok: true,
+        kind,
+        sessionName: session.name,
+        requested: limit,
+        count: bounded.entries.length,
+        ...(bounded.truncated ? { truncated: true } : {}),
+        items: bounded.entries,
+      } satisfies CollabHistoryResponseFrame);
+      return true;
+    }
+
+    if (kind === 'tool') {
+      const rawEvents = await (deps.readToolEvents ?? defaultReadSessionToolEvents)(session.name, limit, true);
+      const redactedEvents = rawEvents.map((ev) => ({
+        ...ev,
+        payload: redactSensitiveText(ev.payload),
+      }));
+      const bounded = boundCollabHistoryEntries('tool', redactedEvents);
+      serverLink.send({
+        type: COLLAB_WS_MSG.HISTORY_RESPONSE,
+        correlationId,
+        ok: true,
+        kind,
+        sessionName: session.name,
+        requested: limit,
+        count: bounded.entries.length,
+        ...(bounded.truncated ? { truncated: true } : {}),
+        events: bounded.entries,
+      } satisfies CollabHistoryResponseFrame);
+      return true;
+    }
+
+    const rawMessages = await (deps.readTextMessages ?? defaultReadSessionTextMessages)(session.name, limit, undefined, true);
+    const redactedMessages = rawMessages.map((msg) => ({
+      ...msg,
+      text: redactSensitiveText(msg.text),
+    }));
+    const bounded = boundCollabHistoryEntries('text', redactedMessages);
+    serverLink.send({
+      type: COLLAB_WS_MSG.HISTORY_RESPONSE,
+      correlationId,
+      ok: true,
+      kind,
+      sessionName: session.name,
+      requested: limit,
+      count: bounded.entries.length,
+      ...(bounded.truncated ? { truncated: true } : {}),
+      messages: bounded.entries,
+    } satisfies CollabHistoryResponseFrame);
+    return true;
+  } catch (err) {
+    logger.warn({ err, sessionName: session.name, kind }, 'Cross-server collab history read failed');
+    sendCollabHistoryError(
+      serverLink,
+      correlationId,
+      COLLAB_ERRORS.INVALID_REQUEST,
+      'Failed to read session history on target daemon',
+    );
+    return false;
+  }
 }

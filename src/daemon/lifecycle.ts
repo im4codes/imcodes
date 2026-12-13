@@ -39,7 +39,12 @@ import { DaemonRemoteDesktop } from './remote-desktop-daemon.js';
 import { closeDaemonRemoteDesktop, refreshDaemonRemoteDesktop, setDaemonRemoteDesktop } from './remote-desktop-registry.js';
 import { handleWebCommand, closeDaemonPortForwards, pushSessionModelProjection, setRouterContext, refreshCodexQuotaMetadata, refreshClaudeSdkSubQuotaMetadata, refreshAgyQuotaMetadataForSessions, refreshGrokQuotaMetadataForSessions, refreshMuseQuotaMetadataForSessions } from './command-handler.js';
 import { COLLAB_WS_MSG } from '../../shared/cross-server-collab.js';
-import { cancelPendingCollabDrainRetry, drainPendingCollabOnReconnect, handleCollabDeliverFrame } from './collab-inbound.js';
+import {
+  cancelPendingCollabDrainRetry,
+  drainPendingCollabOnReconnect,
+  handleCollabDeliverFrame,
+  handleCollabHistoryRequestFrame,
+} from './collab-inbound.js';
 import { dispatchSessionMessageByName } from './session-dispatch.js';
 import { dispatchReadyAuditSweep } from './send-tool.js';
 import { initFileTransfer, startCleanupTimer } from './file-transfer-handler.js';
@@ -1331,6 +1336,10 @@ export async function startup(): Promise<DaemonContext> {
       }
       if (type === COLLAB_WS_MSG.DELIVER) {
         void handleCollabDeliverFrame(msg, serverLink!);
+        return;
+      }
+      if (type === COLLAB_WS_MSG.HISTORY_REQUEST) {
+        void handleCollabHistoryRequestFrame(msg, serverLink!);
         return;
       }
       handleWebCommand(msg, serverLink!);

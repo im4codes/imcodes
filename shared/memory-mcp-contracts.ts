@@ -203,6 +203,7 @@ export const MEMORY_MCP_TOOL_NAMES = {
   COLLAB_LIST_TARGETS: COLLAB_MCP_TOOLS.LIST_TARGETS,
   COLLAB_LIST_TASKS: COLLAB_MCP_TOOLS.LIST_TASKS,
   COLLAB_SEND: COLLAB_MCP_TOOLS.SEND,
+  COLLAB_SESSION_HISTORY: COLLAB_MCP_TOOLS.SESSION_HISTORY,
 } as const;
 
 /** Structured pair close actions; lifecycle semantics are delegated to the marker state machine. */
@@ -299,6 +300,7 @@ export const MEMORY_MCP_TOOL_NAME_LIST = [
   MEMORY_MCP_TOOL_NAMES.COLLAB_LIST_TARGETS,
   MEMORY_MCP_TOOL_NAMES.COLLAB_LIST_TASKS,
   MEMORY_MCP_TOOL_NAMES.COLLAB_SEND,
+  MEMORY_MCP_TOOL_NAMES.COLLAB_SESSION_HISTORY,
 ] as const satisfies readonly MemoryMcpToolName[];
 
 /**
@@ -369,6 +371,7 @@ export const FULL_ONLY_MCP_TOOLS: ReadonlySet<MemoryMcpToolName> = new Set([
   MEMORY_MCP_TOOL_NAMES.COLLAB_LIST_TARGETS,
   MEMORY_MCP_TOOL_NAMES.COLLAB_LIST_TASKS,
   MEMORY_MCP_TOOL_NAMES.COLLAB_SEND,
+  MEMORY_MCP_TOOL_NAMES.COLLAB_SESSION_HISTORY,
 ]);
 
 /** Whether a tool is available to a node of the given role. */
@@ -1913,6 +1916,31 @@ export const MEMORY_MCP_TOOL_CONTRACTS: Readonly<Record<MemoryMcpToolName, Memor
       toSession: stringSchema('Resolved target session.'),
       deduplicated: booleanSchema('True when matched existing idempotencyKey.'),
     }, ['status', 'deliveryStatus', 'messageId', 'correlationId', 'toServerId', 'toSession']),
+  },
+  [MEMORY_MCP_TOOL_NAMES.COLLAB_SESSION_HISTORY]: {
+    name: MEMORY_MCP_TOOL_NAMES.COLLAB_SESSION_HISTORY,
+    description: 'Read recent history from an eligible session on a private non-shared FULL server.',
+    inputSchema: objectSchema({
+      targetServer: stringSchema('Target private serverId or exact name.', { minLength: 1, maxLength: COLLAB_LIMITS.MAX_SERVER_CHARS }),
+      targetServerId: stringSchema('Optional exact target serverId for sticky routing.', { minLength: 1, maxLength: COLLAB_LIMITS.MAX_SERVER_CHARS }),
+      targetSession: stringSchema('Target session name; omitted resolves unique Brain.', { minLength: 1, maxLength: COLLAB_LIMITS.MAX_SESSION_CHARS }),
+      project: stringSchema('Project hint for Brain resolution (defaults to caller project).', { minLength: 1, maxLength: COLLAB_LIMITS.MAX_PROJECT_CHARS }),
+      kind: stringSchema('text (default), summary, or tool.', { enum: [...SESSION_HISTORY_KINDS] }),
+      limit: { type: 'integer', minimum: 1, maximum: COLLAB_LIMITS.MAX_HISTORY_LIMIT, description: `Max items (1..${COLLAB_LIMITS.MAX_HISTORY_LIMIT}, default ${COLLAB_LIMITS.DEFAULT_HISTORY_LIMIT}).` },
+    }, ['targetServer']),
+    outputSchema: objectSchema({
+      status: stringSchema('ok.', { enum: ['ok'] }),
+      targetServerId: stringSchema('Resolved target server id.'),
+      targetServerName: stringSchema('Resolved target server name.'),
+      sessionName: stringSchema('Resolved target session.'),
+      kind: stringSchema('History kind.', { enum: [...SESSION_HISTORY_KINDS] }),
+      requested: numberSchema('Requested limit.'),
+      count: numberSchema('Returned count.'),
+      truncated: booleanSchema('True when truncated to fit budget.'),
+      messages: { type: 'array', description: 'Text messages.', items: { type: 'object', additionalProperties: true } },
+      items: { type: 'array', description: 'Summary items.', items: { type: 'object', additionalProperties: true } },
+      events: { type: 'array', description: 'Tool events.', items: { type: 'object', additionalProperties: true } },
+    }, ['status', 'targetServerId', 'targetServerName', 'sessionName', 'kind', 'requested', 'count']),
   },
 };
 

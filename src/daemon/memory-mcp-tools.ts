@@ -40,9 +40,11 @@ import {
   COLLAB_SEND_OUTCOMES,
   collabUtf8ByteLength,
   extractProjectBasename,
+  isValidCollabHistoryKind,
 } from '../../shared/cross-server-collab.js';
 import {
   CollabClientError,
+  collabGetSessionHistory as clientCollabGetSessionHistory,
   collabListTargets as clientCollabListTargets,
   collabListTasks as clientCollabListTasks,
   collabSendMessage as clientCollabSendMessage,
@@ -586,6 +588,7 @@ export interface MemoryMcpToolDeps {
     listTargets?: typeof clientCollabListTargets;
     listTasks?: typeof clientCollabListTasks;
     sendMessage?: typeof clientCollabSendMessage;
+    getSessionHistory?: typeof clientCollabGetSessionHistory;
     clientDeps?: CollabClientDeps;
     hasParticipantSharedMachineAuthority?: () => Promise<boolean>;
   };
@@ -6707,7 +6710,12 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
             reason = MCP_ERROR_REASONS.MACHINE_NOT_FOUND;
           } else if (err.code === COLLAB_ERRORS.TARGET_AMBIGUOUS) {
             reason = MCP_ERROR_REASONS.MACHINE_AMBIGUOUS;
-          } else if (err.code === COLLAB_ERRORS.SESSION_NOT_FOUND || err.code === COLLAB_ERRORS.SESSION_AMBIGUOUS) {
+          } else if (
+            err.code === COLLAB_ERRORS.SESSION_NOT_FOUND
+            || err.code === COLLAB_ERRORS.SESSION_AMBIGUOUS
+            || err.code === COLLAB_ERRORS.TARGET_OFFLINE
+            || err.code === COLLAB_ERRORS.TIMEOUT
+          ) {
             reason = MCP_ERROR_REASONS.TARGET_UNAVAILABLE;
           } else if (err.code === COLLAB_ERRORS.BODY_TOO_LARGE || err.code === COLLAB_ERRORS.INVALID_REQUEST || err.code === COLLAB_ERRORS.IDEMPOTENCY_CONFLICT) {
             reason = MCP_ERROR_REASONS.VALIDATION_FAILED;
@@ -6867,6 +6875,71 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
               toServerId: res.toServerId,
               toSession: res.toSession,
               ...(res.deduplicated ? { deduplicated: true } : {}),
+            };
+          } catch (err) {
+            return mapCollabError(err);
+          }
+        },
+        [MEMORY_MCP_TOOL_NAMES.COLLAB_SESSION_HISTORY]: async (input) => {
+          const denied = await assertOwnerCollabAllowed();
+          if (denied) return denied;
+          const args = pickAllowedMcpArgs(input, [
+            'targetServer',
+            'targetServerId',
+            'targetSession',
+            'project',
+            'kind',
+            'limit',
+          ]);
+          const targetServer = stringArg(args, 'targetServer');
+          if (!targetServer || targetServer.length > COLLAB_LIMITS.MAX_SERVER_CHARS) {
+            return error(MCP_ERROR_REASONS.VALIDATION_FAILED, 'targetServer is required');
+          }
+          const explicitServerId = stringArg(args, 'targetServerId');
+          const cachedServerId = explicitServerId ?? knownServerIdsByName.get(targetServer.toLowerCase());
+          const targetSession = stringArg(args, 'targetSession');
+          const project = stringArg(args, 'project');
+          const rawKind = args.kind ?? SESSION_HISTORY_KINDS[0];
+          if (!isValidCollabHistoryKind(rawKind)) {
+            return error(MCP_ERROR_REASONS.VALIDATION_FAILED, `kind must be ${SESSION_HISTORY_KINDS.join(', ')}`);
+          }
+          const rawLimit = args.limit ?? COLLAB_LIMITS.DEFAULT_HISTORY_LIMIT;
+          if (
+            typeof rawLimit !== 'number'
+            || !Number.isInteger(rawLimit)
+            || rawLimit < 1
+            || rawLimit > COLLAB_LIMITS.MAX_HISTORY_LIMIT
+          ) {
+            return error(MCP_ERROR_REASONS.VALIDATION_FAILED, `limit must be an integer in [1, ${COLLAB_LIMITS.MAX_HISTORY_LIMIT}]`);
+          }
+          try {
+            const historyFn = deps.collabDeps?.getSessionHistory ?? clientCollabGetSessionHistory;
+            const res = await historyFn({
+              targetServer,
+              ...(cachedServerId ? { targetServerId: cachedServerId } : {}),
+              ...(targetSession ? { targetSession } : {}),
+              ...(project ? { project } : {}),
+              callerProject: resolveCallerProjectHint(),
+              callerProjectRoot: resolveCallerProjectRootHint(),
+              kind: rawKind,
+              limit: rawLimit,
+              ...(caller.participantAuthority ? { sharedMachineAuthority: caller.participantAuthority } : {}),
+            }, deps.collabDeps?.clientDeps);
+            if (res.targetServerName?.trim() && res.targetServerId?.trim()) {
+              knownServerIdsByName.set(res.targetServerName.trim().toLowerCase(), res.targetServerId.trim());
+            }
+            return {
+              status: 'ok',
+              targetServerId: res.targetServerId,
+              targetServerName: res.targetServerName,
+              sessionName: res.sessionName,
+              kind: res.kind,
+              requested: res.requested,
+              count: res.count,
+              ...(res.truncated ? { truncated: true } : {}),
+              ...(res.kind === 'text' ? { messages: res.messages ?? [] } : {}),
+              ...(res.kind === 'summary' ? { items: res.items ?? [] } : {}),
+              ...(res.kind === 'tool' ? { events: res.events ?? [] } : {}),
             };
           } catch (err) {
             return mapCollabError(err);
@@ -7500,6 +7573,14 @@ const schemas = {
     replyToMessageId: z.string().min(1).max(COLLAB_LIMITS.MAX_ID_CHARS).optional(),
     idempotencyKey: z.string().min(1).max(COLLAB_LIMITS.MAX_ID_CHARS).optional(),
   }),
+  [MEMORY_MCP_TOOL_NAMES.COLLAB_SESSION_HISTORY]: z.strictObject({
+    targetServer: z.string().min(1).max(COLLAB_LIMITS.MAX_SERVER_CHARS),
+    targetServerId: z.string().min(1).max(COLLAB_LIMITS.MAX_SERVER_CHARS).optional(),
+    targetSession: z.string().min(1).max(COLLAB_LIMITS.MAX_SESSION_CHARS).optional(),
+    project: z.string().min(1).max(COLLAB_LIMITS.MAX_PROJECT_CHARS).optional(),
+    kind: z.enum(SESSION_HISTORY_KINDS).optional(),
+    limit: z.number().int().min(1).max(COLLAB_LIMITS.MAX_HISTORY_LIMIT).optional(),
+  }),
 } as const;
 
 /**
@@ -7715,6 +7796,19 @@ const machineToolOutputSchemas: Partial<Record<MemoryMcpToolName, z.ZodTypeAny>>
     toServerId: z.string().min(1),
     toSession: z.string().min(1),
     deduplicated: z.boolean().optional(),
+  }),
+  [MEMORY_MCP_TOOL_NAMES.COLLAB_SESSION_HISTORY]: z.strictObject({
+    status: z.literal('ok'),
+    targetServerId: z.string().min(1),
+    targetServerName: z.string().min(1),
+    sessionName: z.string().min(1),
+    kind: z.enum(SESSION_HISTORY_KINDS),
+    requested: z.number().int().min(1),
+    count: z.number().int().min(0),
+    truncated: z.boolean().optional(),
+    messages: z.array(z.record(z.string(), z.unknown())).optional(),
+    items: z.array(z.record(z.string(), z.unknown())).optional(),
+    events: z.array(z.record(z.string(), z.unknown())).optional(),
   }),
 } as const;
 

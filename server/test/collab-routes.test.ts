@@ -14,7 +14,9 @@ import {
   drainPendingCollabMessagesForServer,
   ensureCollabRuntimeHooksRegistered,
   setCollabDeliveryRetryDelaysForTests,
+  setCollabHistoryTimeoutForTests,
 } from '../src/routes/collab.js';
+import { collabHistoryRegistryStats } from '../src/ws/collab-history-registry.js';
 import { activeUserAnswer } from './helpers/user-status.js';
 import { SERVER_ID_HEADER } from '../../shared/http-header-names.js';
 import { NODE_ROLE } from '../../shared/remote-exec.js';
@@ -332,6 +334,7 @@ describe('cross-server collaboration routes and guards', () => {
   afterEach(() => {
     cancelCollabDeliveryRetriesForTests();
     setCollabDeliveryRetryDelaysForTests(null);
+    setCollabHistoryTimeoutForTests(null);
     WsBridge.disposeAll();
     createdServerIds.splice(0);
     vi.restoreAllMocks();
@@ -372,7 +375,12 @@ describe('cross-server collaboration routes and guards', () => {
     ctx: ReturnType<typeof makeCollabTestEnv>,
     serverId: string,
     token: string,
-  ): Promise<{ sent: Array<Record<string, unknown>>; close: () => void }> {
+  ): Promise<{
+    sent: Array<Record<string, unknown>>;
+    close: () => void;
+    emitAck: (messageId: string) => void;
+    emitRaw: (frame: Record<string, unknown>) => void;
+  }> {
     const sent: Array<Record<string, unknown>> = [];
     const bridge = WsBridge.get(serverId);
     class MockWs extends EventEmitter {
@@ -400,7 +408,10 @@ describe('cross-server collaboration routes and guards', () => {
       emitAck: (messageId: string) => {
         fakeWs.emit('message', JSON.stringify({ type: COLLAB_WS_MSG.ACK, messageId }));
       },
-    } as { sent: Array<Record<string, unknown>>; close: () => void; emitAck: (messageId: string) => void };
+      emitRaw: (frame: Record<string, unknown>) => {
+        fakeWs.emit('message', JSON.stringify(frame));
+      },
+    };
   }
 
   it('defines idempotent 148_cross_server_collab.sql schema and indexes', () => {
@@ -1407,5 +1418,335 @@ describe('cross-server collaboration routes and guards', () => {
       expect(ctx.messages.get(onlineLossJson.messageId)?.status).toBe('delivered');
     }, { timeout: 2_000 });
     queryOneSpy.mockRestore();
+  });
+
+  it('serves GET /api/collab/session-history with unambiguous Brain resolution, sticky serverId check, and non-shared/controlled isolation', async () => {
+    const ctx = makeCollabTestEnv();
+    const now = Date.now();
+    const tokSrc = registerServer(ctx, { id: 'srv-src', name: 'laptop', status: 'online', heartbeatAt: now });
+    const tokTgt = registerServer(ctx, { id: 'srv-tgt', name: 'mac-mini', status: 'online', heartbeatAt: now });
+    const tokShared = registerServer(ctx, { id: 'srv-shared', name: 'shared-box', status: 'online', heartbeatAt: now });
+    const tokCtrl = registerServer(ctx, { id: 'srv-ctrl', name: 'ctrl-win', nodeRole: NODE_ROLE.CONTROLLED, heartbeatAt: now });
+    const tokBob = registerServer(ctx, { id: 'srv-bob', name: 'bob-box', userId: 'user-2', heartbeatAt: now });
+    registerServer(ctx, { id: 'srv-offline', name: 'offline-nas', status: 'offline', heartbeatAt: now - 3600_000 });
+
+    ctx.serverShares.push({ server_id: 'srv-shared', expires_at: null });
+    ctx.sessions.push(
+      {
+        server_id: 'srv-tgt',
+        name: 'deck_codedeck_brain',
+        project_name: 'codedeck',
+        project_dir: '/repo/codedeck',
+        label: 'Codedeck Brain',
+        role: 'brain',
+        agent_type: 'claude-code',
+        state: 'idle',
+        created_at: 1,
+      },
+      {
+        server_id: 'srv-tgt',
+        name: 'deck_sub_hidden',
+        project_name: 'codedeck',
+        project_dir: '/repo/codedeck',
+        label: 'Subagent',
+        role: 'worker',
+        agent_type: 'codex',
+        state: 'running',
+        created_at: 2,
+      },
+      {
+        server_id: 'srv-tgt',
+        name: 'deck_codedeck_w1',
+        project_name: 'codedeck',
+        project_dir: '/repo/codedeck',
+        label: null,
+        role: 'w1',
+        agent_type: 'codex',
+        state: 'idle',
+        created_at: 3,
+      },
+      {
+        server_id: 'srv-bob',
+        name: 'deck_bob_brain',
+        project_name: 'codedeck',
+        project_dir: '/bob/codedeck',
+        label: 'Bob Brain',
+        role: 'brain',
+        agent_type: 'claude-code',
+        state: 'idle',
+        created_at: 4,
+      },
+      {
+        server_id: 'srv-offline',
+        name: 'deck_codedeck_brain',
+        project_name: 'codedeck',
+        project_dir: '/nas/codedeck',
+        label: 'NAS Brain',
+        role: 'brain',
+        agent_type: 'claude-code',
+        state: 'stopped',
+        created_at: 5,
+      },
+    );
+
+    const app = buildApp(ctx.env);
+    const tgtConn = await attachMockDaemonBridge(ctx, 'srv-tgt', tokTgt);
+
+    // Default kind=text, limit=20, auto-resolved unambiguous single Brain session:
+    const reqPromise = app.request('/api/collab/session-history?targetServer=srv-tgt&serverId=srv-tgt', {
+      headers: daemonHeaders('srv-src', tokSrc),
+    });
+    let rpcFrame: Record<string, unknown> | undefined;
+    await vi.waitFor(() => {
+      rpcFrame = tgtConn.sent.find((f) => f.type === COLLAB_WS_MSG.HISTORY_REQUEST);
+      expect(rpcFrame).toBeDefined();
+    }, { timeout: 2_000 });
+    expect(rpcFrame).toMatchObject({
+      type: COLLAB_WS_MSG.HISTORY_REQUEST,
+      sessionName: 'deck_codedeck_brain',
+      kind: 'text',
+      limit: COLLAB_LIMITS.DEFAULT_HISTORY_LIMIT,
+    });
+    tgtConn.emitRaw({
+      type: COLLAB_WS_MSG.HISTORY_RESPONSE,
+      correlationId: rpcFrame!.correlationId,
+      ok: true,
+      kind: 'text',
+      sessionName: 'deck_codedeck_brain',
+      messages: [{ role: 'assistant', text: 'Build succeeded', ts: 100 }],
+      truncated: false,
+    });
+    const okRes = await reqPromise;
+    expect(okRes.status).toBe(200);
+    expect(await okRes.json()).toMatchObject({
+      ok: true,
+      targetServerId: 'srv-tgt',
+      targetServerName: 'mac-mini',
+      sessionName: 'deck_codedeck_brain',
+      kind: 'text',
+      requested: 20,
+      count: 1,
+      messages: [{ role: 'assistant', text: 'Build succeeded', ts: 100 }],
+    });
+
+    // Reject internal deck_sub_* and unlabelled w1:
+    for (const hidden of ['deck_sub_hidden', 'deck_codedeck_w1']) {
+      const res = await app.request(
+        `/api/collab/session-history?targetServer=srv-tgt&targetSession=${encodeURIComponent(hidden)}`,
+        { headers: daemonHeaders('srv-src', tokSrc) },
+      );
+      expect(res.status).toBe(404);
+      expect(await res.json()).toMatchObject({ error: COLLAB_ERRORS.SESSION_NOT_FOUND });
+    }
+
+    // Multiple Brain sessions without targetSession -> 409 ambiguous with candidates:
+    ctx.sessions.push({
+      server_id: 'srv-tgt',
+      name: 'deck_other_brain',
+      project_name: 'other',
+      project_dir: '/repo/other',
+      label: 'Other Brain',
+      role: 'brain',
+      agent_type: 'claude-code',
+      state: 'idle',
+      created_at: 5,
+    });
+    const ambigRes = await app.request('/api/collab/session-history?targetServer=srv-tgt', {
+      headers: daemonHeaders('srv-src', tokSrc),
+    });
+    expect(ambigRes.status).toBe(409);
+    const ambigBody = await ambigRes.json() as {
+      error: string;
+      candidates: Array<{ name: string; projectName: string; projectDir: string }>;
+    };
+    expect(ambigBody.error).toBe(COLLAB_ERRORS.SESSION_AMBIGUOUS);
+    expect(ambigBody.candidates).toEqual([
+      { name: 'deck_codedeck_brain', projectName: 'codedeck', projectDir: '/repo/codedeck' },
+      { name: 'deck_other_brain', projectName: 'other', projectDir: '/repo/other' },
+    ]);
+
+    // Explicit targetSession + kind=summary & kind=tool succeed cleanly:
+    tgtConn.sent.length = 0;
+    const summaryPromise = app.request(
+      '/api/collab/session-history?targetServer=srv-tgt&targetSession=deck_other_brain&kind=summary&limit=5',
+      { headers: daemonHeaders('srv-src', tokSrc) },
+    );
+    let summaryFrame: Record<string, unknown> | undefined;
+    await vi.waitFor(() => {
+      summaryFrame = tgtConn.sent.find((f) => f.type === COLLAB_WS_MSG.HISTORY_REQUEST);
+      expect(summaryFrame).toBeDefined();
+    }, { timeout: 2_000 });
+    expect(summaryFrame).toMatchObject({ sessionName: 'deck_other_brain', kind: 'summary', limit: 5 });
+    tgtConn.emitRaw({
+      type: COLLAB_WS_MSG.HISTORY_RESPONSE,
+      correlationId: summaryFrame!.correlationId,
+      ok: true,
+      kind: 'summary',
+      sessionName: 'deck_other_brain',
+      items: [{ turnId: 't1', summary: 'Checked deployment', ts: 200 }],
+      truncated: false,
+    });
+    const summaryRes = await summaryPromise;
+    expect(summaryRes.status).toBe(200);
+    expect(await summaryRes.json()).toMatchObject({
+      kind: 'summary',
+      items: [{ turnId: 't1', summary: 'Checked deployment', ts: 200 }],
+    });
+
+    // Reject sticky serverId mismatch:
+    const mismatchRes = await app.request('/api/collab/session-history?targetServer=srv-tgt&serverId=srv-wrong', {
+      headers: daemonHeaders('srv-src', tokSrc),
+    });
+    expect(mismatchRes.status).toBe(400);
+
+    // Reject shared target (server_shares, session_shares, sub_session_shares, machine_groups):
+    const sharedTgtRes = await app.request('/api/collab/session-history?targetServer=srv-shared', {
+      headers: daemonHeaders('srv-src', tokSrc),
+    });
+    expect(sharedTgtRes.status).toBe(403);
+    expect(await sharedTgtRes.json()).toMatchObject({ error: COLLAB_ERRORS.TARGET_SHARED_BLOCKED });
+
+    ctx.sessionShares.push({ server_id: 'srv-tgt', expires_at: null });
+    expect((await app.request('/api/collab/session-history?targetServer=srv-tgt', { headers: daemonHeaders('srv-src', tokSrc) })).status).toBe(403);
+    ctx.sessionShares.length = 0;
+
+    ctx.subSessionShares.push({ server_id: 'srv-tgt', expires_at: null });
+    expect((await app.request('/api/collab/session-history?targetServer=srv-tgt', { headers: daemonHeaders('srv-src', tokSrc) })).status).toBe(403);
+    ctx.subSessionShares.length = 0;
+
+    ctx.machineGroupTeams.push({ server_id: 'srv-tgt', user_id: 'member-2', owner_user_id: 'user-1' });
+    expect((await app.request('/api/collab/session-history?targetServer=srv-tgt', { headers: daemonHeaders('srv-src', tokSrc) })).status).toBe(403);
+    ctx.machineGroupTeams.length = 0;
+
+    // Reject shared/controlled source daemon and cross-user/controlled targets:
+    expect((await app.request('/api/collab/session-history?targetServer=srv-tgt', { headers: daemonHeaders('srv-shared', tokShared) })).status).toBe(403);
+    expect((await app.request('/api/collab/session-history?targetServer=srv-tgt', { headers: daemonHeaders('srv-ctrl', tokCtrl) })).status).toBe(403);
+    expect((await app.request('/api/collab/session-history?targetServer=srv-ctrl', { headers: daemonHeaders('srv-src', tokSrc) })).status).toBe(403);
+    expect((await app.request('/api/collab/session-history?targetServer=srv-bob', { headers: daemonHeaders('srv-src', tokSrc) })).status).toBe(404);
+    expect((await app.request('/api/collab/session-history?targetServer=srv-offline', { headers: daemonHeaders('srv-src', tokSrc) })).status).toBe(503);
+    void tokBob;
+  });
+
+  it('fences collab history RPC against correlation spoofing, controlled nodes, stale generations, disconnects, oversized frames, and timeouts', async () => {
+    const ctx = makeCollabTestEnv();
+    const now = Date.now();
+    const tokSrc = registerServer(ctx, { id: 'srv-src', name: 'laptop', status: 'online', heartbeatAt: now });
+    const tokTgt = registerServer(ctx, { id: 'srv-tgt', name: 'mac-mini', status: 'online', heartbeatAt: now });
+    const tokOther = registerServer(ctx, { id: 'srv-other', name: 'other-box', status: 'online', heartbeatAt: now });
+    const tokCtrl = registerServer(ctx, { id: 'srv-ctrl', name: 'ctrl-box', nodeRole: NODE_ROLE.CONTROLLED, status: 'online', heartbeatAt: now });
+
+    ctx.sessions.push({
+      server_id: 'srv-tgt',
+      name: 'deck_codedeck_brain',
+      project_name: 'codedeck',
+      project_dir: '/repo/codedeck',
+      label: 'Brain',
+      role: 'brain',
+      agent_type: 'claude-code',
+      state: 'idle',
+      created_at: 1,
+    });
+
+    const app = buildApp(ctx.env);
+
+    // 1) Offline target -> 503 and attaching WS afterward never delivers stale RPC:
+    const offlineRes = await app.request('/api/collab/session-history?targetServer=srv-tgt&targetSession=deck_codedeck_brain', {
+      headers: daemonHeaders('srv-src', tokSrc),
+    });
+    expect(offlineRes.status).toBe(503);
+    expect(await offlineRes.json()).toMatchObject({ error: COLLAB_ERRORS.TARGET_OFFLINE });
+
+    const tgtConn = await attachMockDaemonBridge(ctx, 'srv-tgt', tokTgt);
+    const otherConn = await attachMockDaemonBridge(ctx, 'srv-other', tokOther);
+    const ctrlConn = await attachMockDaemonBridge(ctx, 'srv-ctrl', tokCtrl);
+    expect(tgtConn.sent.some((f) => f.type === COLLAB_WS_MSG.HISTORY_REQUEST)).toBe(false);
+
+    // 2) Cross-server spoofing, controlled-node spoofing, and oversized frame are dropped; genuine reply resolves:
+    const beforeDropped = collabHistoryRegistryStats().droppedResponses;
+    const spoofPromise = app.request('/api/collab/session-history?targetServer=srv-tgt&targetSession=deck_codedeck_brain', {
+      headers: daemonHeaders('srv-src', tokSrc),
+    });
+    let corrId = '';
+    await vi.waitFor(() => {
+      const req = tgtConn.sent.find((f) => f.type === COLLAB_WS_MSG.HISTORY_REQUEST);
+      expect(req).toBeDefined();
+      corrId = String(req!.correlationId);
+    }, { timeout: 2_000 });
+
+    otherConn.emitRaw({
+      type: COLLAB_WS_MSG.HISTORY_RESPONSE,
+      correlationId: corrId,
+      ok: true,
+      kind: 'text',
+      sessionName: 'deck_codedeck_brain',
+      messages: [{ role: 'assistant', text: 'SPOOFED_OTHER', ts: 1 }],
+    });
+    ctrlConn.emitRaw({
+      type: COLLAB_WS_MSG.HISTORY_RESPONSE,
+      correlationId: corrId,
+      ok: true,
+      kind: 'text',
+      sessionName: 'deck_codedeck_brain',
+      messages: [{ role: 'assistant', text: 'SPOOFED_CTRL', ts: 1 }],
+    });
+    tgtConn.emitRaw({
+      type: COLLAB_WS_MSG.HISTORY_RESPONSE,
+      correlationId: corrId,
+      ok: true,
+      kind: 'text',
+      sessionName: 'deck_codedeck_brain',
+      messages: [{ role: 'assistant', text: 'x'.repeat(COLLAB_LIMITS.MAX_HISTORY_WIRE_BYTES + 1024), ts: 1 }],
+    });
+    await new Promise((r) => setImmediate(r));
+    expect(collabHistoryRegistryStats().droppedResponses).toBeGreaterThan(beforeDropped);
+    expect(collabHistoryRegistryStats().inFlight).toBe(1);
+
+    tgtConn.emitRaw({
+      type: COLLAB_WS_MSG.HISTORY_RESPONSE,
+      correlationId: corrId,
+      ok: true,
+      kind: 'text',
+      sessionName: 'deck_codedeck_brain',
+      messages: [{ role: 'assistant', text: 'AUTHENTIC', ts: 2 }],
+      truncated: false,
+    });
+    const spoofRes = await spoofPromise;
+    expect(spoofRes.status).toBe(200);
+    expect(await spoofRes.json()).toMatchObject({ messages: [{ role: 'assistant', text: 'AUTHENTIC', ts: 2 }] });
+
+    // 3) Disconnect / new generation abandons in-flight RPC immediately as 503 and ignores stale-generation response:
+    tgtConn.sent.length = 0;
+    const genPromise = app.request('/api/collab/session-history?targetServer=srv-tgt&targetSession=deck_codedeck_brain', {
+      headers: daemonHeaders('srv-src', tokSrc),
+    });
+    let genCorrId = '';
+    await vi.waitFor(() => {
+      const req = tgtConn.sent.find((f) => f.type === COLLAB_WS_MSG.HISTORY_REQUEST);
+      expect(req).toBeDefined();
+      genCorrId = String(req!.correlationId);
+    }, { timeout: 2_000 });
+    const droppedBeforeGen = collabHistoryRegistryStats().droppedResponses;
+    const tgtConnGen2 = await attachMockDaemonBridge(ctx, 'srv-tgt', tokTgt);
+    const genRes = await genPromise;
+    expect(genRes.status).toBe(503);
+    tgtConn.emitRaw({
+      type: COLLAB_WS_MSG.HISTORY_RESPONSE,
+      correlationId: genCorrId,
+      ok: true,
+      kind: 'text',
+      sessionName: 'deck_codedeck_brain',
+      messages: [{ role: 'assistant', text: 'STALE_GEN', ts: 3 }],
+    });
+    await new Promise((r) => setImmediate(r));
+    expect(collabHistoryRegistryStats().droppedResponses).toBeGreaterThanOrEqual(droppedBeforeGen);
+    void tgtConnGen2;
+
+    // 4) RPC timeout -> 504 collab_timeout:
+    setCollabHistoryTimeoutForTests(25);
+    const timeoutRes = await app.request('/api/collab/session-history?targetServer=srv-tgt&targetSession=deck_codedeck_brain', {
+      headers: daemonHeaders('srv-src', tokSrc),
+    });
+    expect(timeoutRes.status).toBe(504);
+    expect(await timeoutRes.json()).toMatchObject({ error: COLLAB_ERRORS.TIMEOUT });
   });
 });

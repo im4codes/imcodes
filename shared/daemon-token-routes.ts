@@ -96,6 +96,7 @@ export const DAEMON_TOKEN_ROUTES: readonly DaemonTokenRoute[] = [
   full('DELETE', `${PORT_FORWARD_API_PATH}/:tunnelId`),
   full('GET', `${COLLAB_API_PATH}/targets`),
   full('GET', `${COLLAB_API_PATH}/tasks`),
+  full('GET', `${COLLAB_API_PATH}/session-history`),
   full('POST', `${COLLAB_API_PATH}/messages`),
   full('GET', `${COLLAB_API_PATH}/messages/pending`),
   full('POST', `${COLLAB_API_PATH}/messages/:messageId/ack`),
