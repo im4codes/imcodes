@@ -293,6 +293,59 @@ async function attachUnmappedLinkedChildrenTx(tx: Database, input: {
   return { conflict: false };
 }
 
+function computeLockedSameUserLinkGroup(
+  memberRows: readonly ServerIdentityRow[],
+  serverId: string,
+): { lockedRootId: string; connectedIds: string[] } {
+  const byId = new Map(memberRows.map((row) => [row.id, row]));
+  const target = byId.get(serverId);
+  if (!target) throw new HostIdentityError(HOST_IDENTITY_ERROR.HOST_NOT_FOUND);
+
+  const visitedUp = new Set<string>([target.id]);
+  let cursor = target;
+  while (cursor.host_server_id) {
+    const parent = byId.get(cursor.host_server_id);
+    if (!parent || parent.user_id !== target.user_id || visitedUp.has(parent.id)) {
+      break;
+    }
+    visitedUp.add(parent.id);
+    cursor = parent;
+  }
+  const lockedRootId = cursor.id;
+
+  const childrenByParent = new Map<string, string[]>();
+  for (const row of memberRows) {
+    if (row.user_id !== target.user_id || !row.host_server_id) continue;
+    const list = childrenByParent.get(row.host_server_id) ?? [];
+    list.push(row.id);
+    childrenByParent.set(row.host_server_id, list);
+  }
+
+  const connected = new Set<string>([lockedRootId]);
+  const queue = [lockedRootId];
+  while (queue.length > 0) {
+    const current = queue.shift()!;
+    for (const childId of childrenByParent.get(current) ?? []) {
+      if (connected.has(childId)) continue;
+      connected.add(childId);
+      queue.push(childId);
+    }
+  }
+
+  return {
+    lockedRootId,
+    connectedIds: Array.from(connected).sort(),
+  };
+}
+
+function stringArraysEqual(a: readonly string[], b: readonly string[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
 export async function ensureCanonicalHostForServer(input: {
   db: Database;
   serverId: string;
@@ -311,20 +364,76 @@ export async function ensureCanonicalHostForServer(input: {
       lockedRoots.add(rootInfo.rootId);
     }
 
-    const componentIds = await findSameUserLinkComponentIdsTx(tx, rootInfo.rootId, rootInfo.userId);
-    if (!componentIds.includes(serverId)) componentIds.push(serverId);
-    componentIds.sort();
+    let memberRows: ServerIdentityRow[] = [];
+    let lockedRootId = rootInfo.rootId;
+    for (let attempt = 0; ; attempt += 1) {
+      await tx.exec('SAVEPOINT canonical_host_snapshot');
 
-    const memberRows = await tx.query<ServerIdentityRow>(
-      `SELECT id, user_id, node_role, host_server_id, controlled_capabilities
-         FROM servers
-        WHERE id = ANY($1::text[])
-        ORDER BY id
-        FOR UPDATE`,
-      [componentIds],
-    );
+      const currentRoot = await findSameUserLinkRootTx(tx, serverId);
+      if (!currentRoot) throw new HostIdentityError(HOST_IDENTITY_ERROR.HOST_NOT_FOUND);
+      if (!lockedRoots.has(currentRoot.rootId)) {
+        await tx.exec('ROLLBACK TO SAVEPOINT canonical_host_snapshot');
+        await acquireCanonicalHostInitLockTx(tx, currentRoot.rootId);
+        lockedRoots.add(currentRoot.rootId);
+        continue;
+      }
+
+      const componentIds = await findSameUserLinkComponentIdsTx(tx, currentRoot.rootId, currentRoot.userId);
+      if (!componentIds.includes(serverId)) componentIds.push(serverId);
+      componentIds.sort();
+
+      const candidateRows = await tx.query<ServerIdentityRow>(
+        `SELECT id, user_id, node_role, host_server_id, controlled_capabilities
+           FROM servers
+          WHERE id = ANY($1::text[])
+          ORDER BY id
+          FOR UPDATE`,
+        [componentIds],
+      );
+      const lockedGroup = computeLockedSameUserLinkGroup(candidateRows, serverId);
+      const freshRoot = await findSameUserLinkRootTx(tx, serverId);
+      if (!freshRoot) throw new HostIdentityError(HOST_IDENTITY_ERROR.HOST_NOT_FOUND);
+      const freshComponentIds = await findSameUserLinkComponentIdsTx(tx, freshRoot.rootId, freshRoot.userId);
+      if (!freshComponentIds.includes(serverId)) freshComponentIds.push(serverId);
+      freshComponentIds.sort();
+
+      const lockedRowIds = candidateRows.map((r) => r.id).sort();
+      const snapshotConsistent = lockedGroup.lockedRootId === freshRoot.rootId
+        && currentRoot.rootId === freshRoot.rootId
+        && currentRoot.userId === freshRoot.userId
+        && stringArraysEqual(lockedGroup.connectedIds, freshComponentIds)
+        && stringArraysEqual(lockedGroup.connectedIds, lockedRowIds);
+
+      if (snapshotConsistent) {
+        await tx.exec('RELEASE SAVEPOINT canonical_host_snapshot');
+        memberRows = candidateRows;
+        lockedRootId = lockedGroup.lockedRootId;
+        rootInfo = freshRoot;
+        break;
+      }
+
+      if (attempt >= 32) {
+        await tx.exec('RELEASE SAVEPOINT canonical_host_snapshot');
+        if (lockedGroup.lockedRootId !== freshRoot.rootId || !lockedRoots.has(freshRoot.rootId)) {
+          throw new Error('canonical_host_link_topology_unstable');
+        }
+        const connectedSet = new Set(lockedGroup.connectedIds);
+        memberRows = candidateRows.filter((r) => connectedSet.has(r.id));
+        lockedRootId = lockedGroup.lockedRootId;
+        rootInfo = freshRoot;
+        break;
+      }
+
+      await tx.exec('ROLLBACK TO SAVEPOINT canonical_host_snapshot');
+      if (!lockedRoots.has(freshRoot.rootId)) {
+        await acquireCanonicalHostInitLockTx(tx, freshRoot.rootId);
+        lockedRoots.add(freshRoot.rootId);
+      }
+    }
+
     const server = memberRows.find((r) => r.id === serverId);
     if (!server) throw new HostIdentityError(HOST_IDENTITY_ERROR.HOST_NOT_FOUND);
+    rootInfo = { rootId: lockedRootId, userId: server.user_id };
 
     const endpoints = await tx.query<EndpointRow>(
       `SELECT server_id, host_id, endpoint_role

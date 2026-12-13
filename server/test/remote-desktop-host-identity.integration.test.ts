@@ -44,6 +44,7 @@ import {
   type PublicNodeIdRandom,
 } from '../src/services/remote-desktop-host-identity.js';
 import { getRemoteDesktopWall } from '../src/services/remote-desktop-wall.js';
+import { setControlledNodeHost } from '../src/services/controlled-node-host-link.js';
 
 let db: Database;
 const NOW = 1_700_000_000_000;
@@ -863,5 +864,90 @@ describe('merge state gate', () => {
       [userId],
     );
     expect(pending).toHaveLength(1);
+  });
+
+  function withOnceBeforeServersForUpdate(onBeforeLock: () => Promise<void>): Database {
+    let fired = false;
+    return new Proxy(db, {
+      get(target, prop, receiver) {
+        if (prop !== 'transaction') return Reflect.get(target, prop, receiver);
+        return async <T>(fn: (tx: Database) => Promise<T>): Promise<T> => (
+          target.transaction(async (tx) => {
+            const wrappedTx = new Proxy(tx, {
+              get(txTarget, txProp, txReceiver) {
+                if (txProp !== 'query') return Reflect.get(txTarget, txProp, txReceiver);
+                return async <R>(sql: string, params?: unknown[]) => {
+                  if (!fired && sql.includes('FROM servers') && sql.includes('FOR UPDATE')) {
+                    fired = true;
+                    await onBeforeLock();
+                  }
+                  return txTarget.query<R>(sql, params);
+                };
+              },
+            });
+            return fn(wrappedTx);
+          })
+        );
+      },
+    });
+  }
+
+  it('does not adopt a newly unlinked controlled endpoint when setControlledNodeHost commits unlink between member snapshot and row lock', async () => {
+    const userId = await seedUser();
+    const daemonId = await seedEndpoint({ userId, role: 'full' });
+    const controlledId = await seedEndpoint({ userId, role: 'controlled', hostServerId: daemonId });
+
+    const racedDb = withOnceBeforeServersForUpdate(async () => {
+      await setControlledNodeHost(db, { userId, nodeServerId: controlledId, hostServerId: null });
+    });
+
+    const provisioned = await provisionCanonicalHostIdentityForServer({
+      db: racedDb,
+      serverId: daemonId,
+      now: NOW,
+    });
+
+    expect(provisioned.conflict).toBe(false);
+    expect(provisioned.publicId).toMatch(/^[5-9][0-9]{9}$/);
+    expect(await resolveHostIdForServer(db, daemonId)).toBe(provisioned.hostId);
+    expect(await resolveHostIdForServer(db, controlledId)).toBeNull();
+
+    const endpoints = await db.query<{ server_id: string; endpoint_role: string }>(
+      'SELECT server_id, endpoint_role FROM remote_desktop_host_endpoints WHERE host_id = $1 ORDER BY server_id',
+      [provisioned.hostId],
+    );
+    expect(endpoints).toEqual([
+      { server_id: daemonId, endpoint_role: 'full' },
+    ]);
+  });
+
+  it('re-resolves to the newly linked FULL host when setControlledNodeHost changes link target between member snapshot and row lock', async () => {
+    const userId = await seedUser();
+    const oldDaemonId = await seedEndpoint({ userId, role: 'full' });
+    const newDaemonId = await seedEndpoint({ userId, role: 'full' });
+    const oldHost = await provisionCanonicalHostIdentityForServer({ db, serverId: oldDaemonId, now: NOW });
+    const newHost = await provisionCanonicalHostIdentityForServer({ db, serverId: newDaemonId, now: NOW + 1 });
+
+    const controlledId = await seedEndpoint({ userId, role: 'controlled', hostServerId: oldDaemonId });
+
+    const racedDb = withOnceBeforeServersForUpdate(async () => {
+      await setControlledNodeHost(db, { userId, nodeServerId: controlledId, hostServerId: newDaemonId });
+    });
+
+    const resolved = await ensureCanonicalHostForServer({
+      db: racedDb,
+      serverId: controlledId,
+      now: NOW + 2,
+    });
+
+    expect(resolved.conflict).toBe(false);
+    expect(resolved.hostId).toBe(newHost.hostId);
+    expect(await resolveHostIdForServer(db, controlledId)).toBe(newHost.hostId);
+
+    const oldHostEndpoints = await db.query<{ server_id: string }>(
+      'SELECT server_id FROM remote_desktop_host_endpoints WHERE host_id = $1',
+      [oldHost.hostId],
+    );
+    expect(oldHostEndpoints.map((e) => e.server_id)).toEqual([oldDaemonId]);
   });
 });
