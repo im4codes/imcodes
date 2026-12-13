@@ -1036,6 +1036,120 @@ describe('migrateDaemonWorktrees & CLI `imcodes worktrees migrate`', () => {
       const matched = await probeProcessesInsidePaths([sample.mainRepo], { procRoot: fakeProc });
       expect(matched.ok).toBe(true);
       if (matched.ok) expect(matched.matches.some((m) => m.pid === 4242)).toBe(true);
+
+      // Capability-bearing process (e.g. systemd --user with CapPrm != 0) hitting EACCES is skipped cleanly,
+      // while a status file with zero capabilities and chmod 0o000 fd still fails closed.
+      const capStatusPath = join(livePidDir, 'status');
+      writeFileSync(
+        capStatusPath,
+        'Name:\tsystemd\nUid:\t1000\t1000\t1000\t1000\nCapPrm:\t0000000800000000\nCapEff:\t0000000800000000\n',
+      );
+      chmodSync(liveFdDir, 0o000);
+      try {
+        const capSkipped = await probeProcessesInsidePaths([sample.repoPath], { procRoot: fakeProc });
+        expect(capSkipped).toEqual({ ok: true, matches: [] });
+
+        writeFileSync(
+          capStatusPath,
+          'Name:\tworker\nUid:\t1000\t1000\t1000\t1000\nCapPrm:\t0000000000000000\nCapEff:\t0000000000000000\n',
+        );
+        if (typeof process.getuid === 'function' && process.getuid() !== 0) {
+          const zeroCapBlocked = await probeProcessesInsidePaths([sample.repoPath], { procRoot: fakeProc });
+          expect(zeroCapBlocked.ok).toBe(false);
+          if (!zeroCapBlocked.ok) expect(zeroCapBlocked.reason).toContain('proc_fd_uninspectable');
+        }
+      } finally {
+        chmodSync(liveFdDir, 0o755);
+      }
+
+      // Kernel PR_SET_DUMPABLE=0 / setgid EACCES (zero CapPrm/CapEff, owner DAC bits 0o555/0o777/0o500/0o300
+      // already granted on cwd, fd, and fd/3 for non-root same-uid) skips cleanly, while lacking DAC bits fails closed.
+      const eaccesErr = () => Object.assign(new Error('EACCES: permission denied'), { code: 'EACCES' });
+      const nonDumpableRes = await probeProcessesInsidePaths([sample.repoPath], {
+        procRoot: '/fake-nondumpable-proc',
+        currentUid: 1000,
+        procFs: {
+          readdir: (async (target: string) => {
+            if (target === '/fake-nondumpable-proc') return ['769515'];
+            if (target === '/fake-nondumpable-proc/769515/fd') throw eaccesErr();
+            return [];
+          }) as NonNullable<import('../../src/daemon/worktrees-migration.js').ProcessProbeDeps['procFs']>['readdir'],
+          readlink: (async () => {
+            throw eaccesErr();
+          }) as NonNullable<import('../../src/daemon/worktrees-migration.js').ProcessProbeDeps['procFs']>['readlink'],
+          readFile: (async (target: string) => {
+            if (target.endsWith('/status')) {
+              return 'Name:\tssh-agent\nUid:\t1000\t1000\t1000\t1000\nCapPrm:\t0000000000000000\nCapEff:\t0000000000000000\n';
+            }
+            return '769515 (ssh-agent) S 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 100 0 0\n';
+          }) as NonNullable<import('../../src/daemon/worktrees-migration.js').ProcessProbeDeps['procFs']>['readFile'],
+          lstat: (async (target: string) => {
+            if (target === '/fake-nondumpable-proc/769515') {
+              return { uid: 1000, mode: 0o040555, isDirectory: () => true, isSymbolicLink: () => false };
+            }
+            if (target === '/fake-nondumpable-proc/769515/cwd') {
+              // Real Linux task_dump_owner sets uid=0 on non-dumpable cwd/fd inodes while keeping 0o777/0o500 modes.
+              return { uid: 0, mode: 0o120777, isDirectory: () => false, isSymbolicLink: () => true };
+            }
+            if (target === '/fake-nondumpable-proc/769515/fd') {
+              return { uid: 0, mode: 0o040500, isDirectory: () => true, isSymbolicLink: () => false };
+            }
+            throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+          }) as unknown as NonNullable<import('../../src/daemon/worktrees-migration.js').ProcessProbeDeps['procFs']>['lstat'],
+        },
+      });
+      expect(nonDumpableRes).toEqual({ ok: true, matches: [] });
+
+      // Also verify fd/<n> symlink EACCES (e.g. write-only fd mode 0o300) skips cleanly on PR_SET_DUMPABLE=0,
+      // whereas 0o000 symlink/file entry or zero-uid without CapPrm still fails closed.
+      const nonDumpableFdEntryRes = await probeProcessesInsidePaths([sample.repoPath], {
+        procRoot: '/fake-fd-entry-proc',
+        currentUid: 1000,
+        procFs: {
+          readdir: (async (target: string) => {
+            if (target === '/fake-fd-entry-proc') return ['769516'];
+            if (target === '/fake-fd-entry-proc/769516/fd') return ['1'];
+            return [];
+          }) as NonNullable<import('../../src/daemon/worktrees-migration.js').ProcessProbeDeps['procFs']>['readdir'],
+          readlink: (async (target: string) => {
+            if (target === '/fake-fd-entry-proc/769516/cwd') return '/tmp/safe-cwd';
+            throw eaccesErr();
+          }) as NonNullable<import('../../src/daemon/worktrees-migration.js').ProcessProbeDeps['procFs']>['readlink'],
+          readFile: (async () => 'Name:\tsshd\nCapPrm:\t0000000000000000\nCapEff:\t0000000000000000\n') as NonNullable<import('../../src/daemon/worktrees-migration.js').ProcessProbeDeps['procFs']>['readFile'],
+          lstat: (async (target: string) => {
+            if (target === '/fake-fd-entry-proc/769516') {
+              return { uid: 1000, mode: 0o040555, isDirectory: () => true, isSymbolicLink: () => false };
+            }
+            if (target === '/fake-fd-entry-proc/769516/fd/1') {
+              return { uid: 1000, mode: 0o120300, isDirectory: () => false, isSymbolicLink: () => true };
+            }
+            throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+          }) as unknown as NonNullable<import('../../src/daemon/worktrees-migration.js').ProcessProbeDeps['procFs']>['lstat'],
+        },
+      });
+      expect(nonDumpableFdEntryRes).toEqual({ ok: true, matches: [] });
+
+      const genuineCwdFailRes = await probeProcessesInsidePaths([sample.repoPath], {
+        procRoot: '/fake-dac-proc',
+        currentUid: 1000,
+        procFs: {
+          readdir: (async () => ['769517']) as NonNullable<import('../../src/daemon/worktrees-migration.js').ProcessProbeDeps['procFs']>['readdir'],
+          readlink: (async () => {
+            throw eaccesErr();
+          }) as NonNullable<import('../../src/daemon/worktrees-migration.js').ProcessProbeDeps['procFs']>['readlink'],
+          readFile: (async (target: string) => {
+            if (target.endsWith('/status')) return 'Name:\tapp\nCapPrm:\t0000000000000000\n';
+            return '769517 (app) S 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 100 0 0\n';
+          }) as NonNullable<import('../../src/daemon/worktrees-migration.js').ProcessProbeDeps['procFs']>['readFile'],
+          lstat: (async (target: string) => {
+            if (target === '/fake-dac-proc/769517') {
+              return { uid: 1000, mode: 0o040000, isDirectory: () => true, isSymbolicLink: () => false };
+            }
+            return { uid: 1000, mode: 0o120000, isDirectory: () => false, isSymbolicLink: () => true };
+          }) as unknown as NonNullable<import('../../src/daemon/worktrees-migration.js').ProcessProbeDeps['procFs']>['lstat'],
+        },
+      });
+      expect(genuineCwdFailRes).toEqual({ ok: false, reason: 'proc_cwd_uninspectable:769517:EACCES' });
     }
   });
 

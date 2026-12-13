@@ -108,6 +108,12 @@ export interface ProcessProbeDeps {
   lsofMaxBuffer?: number;
   procRoot?: string;
   currentUid?: number;
+  procFs?: {
+    lstat?: typeof lstat;
+    readdir?: typeof readdir;
+    readlink?: typeof readlink;
+    readFile?: typeof readFile;
+  };
 }
 
 export interface WorktreesMigrationDeps {
@@ -243,20 +249,87 @@ function runLsofFpn(
   });
 }
 
-async function isProcPidGoneOrZombie(procRoot: string, pidStr: string): Promise<boolean> {
+async function isProcPidGoneOrZombie(
+  procRoot: string,
+  pidStr: string,
+  fsOps: { lstat: typeof lstat; readFile: typeof readFile } = { lstat, readFile },
+): Promise<boolean> {
   try {
-    await lstat(join(procRoot, pidStr));
+    await fsOps.lstat(join(procRoot, pidStr));
   } catch (err) {
     const code = (err as NodeJS.ErrnoException)?.code;
     return code === 'ENOENT' || code === 'ESRCH';
   }
   try {
-    const statText = await readFile(join(procRoot, pidStr, 'stat'), 'utf8');
+    const statText = await fsOps.readFile(join(procRoot, pidStr, 'stat'), 'utf8');
     const parsed = linuxProcStatLiveness(statText);
     return parsed.status === 'reclaimable' || isReapedProcessState(statText.split(')').pop()?.trim().charAt(0) ?? '');
   } catch (err) {
     const code = (err as NodeJS.ErrnoException)?.code;
     return code === 'ENOENT' || code === 'ESRCH';
+  }
+}
+
+function parseProcStatusCapabilitiesNonZero(statusText: string): boolean {
+  for (const line of statusText.split('\n')) {
+    if (!line.startsWith('CapPrm:') && !line.startsWith('CapEff:')) continue;
+    const hex = line.slice(line.indexOf(':') + 1).trim();
+    if (hex.length > 0 && /^[0-9a-fA-F]+$/.test(hex) && /[^0]/.test(hex)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Distinguish Linux kernel `ptrace_may_access` denials on non-dumpable / capability-bearing OS
+ * processes (e.g. `systemd --user`, `ssh-agent`, `sshd`) from real DAC/unreadable probe errors.
+ */
+async function isKernelNonDumpableProcEacces(
+  procRoot: string,
+  pidStr: string,
+  entryName: 'cwd' | 'fd' | `fd/${string}`,
+  pidStat: { uid: number; mode: number },
+  currentUid: number | undefined,
+  fsOps: { lstat: typeof lstat; readFile: typeof readFile },
+): Promise<boolean> {
+  if ((pidStat.mode & 0o500) !== 0o500) {
+    return false;
+  }
+
+  try {
+    const statusText = await fsOps.readFile(join(procRoot, pidStr, 'status'), 'utf8');
+    if (parseProcStatusCapabilitiesNonZero(statusText)) {
+      return true;
+    }
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code === 'ENOENT' || code === 'ESRCH') {
+      if (await isProcPidGoneOrZombie(procRoot, pidStr, fsOps)) return true;
+    }
+  }
+
+  if (currentUid === undefined || currentUid === 0 || pidStat.uid !== currentUid) {
+    return false;
+  }
+
+  try {
+    const entryStat = await fsOps.lstat(join(procRoot, pidStr, entryName));
+    // Linux task_dump_owner sets non-dumpable /proc/<pid>/{cwd,fd} inode uid to 0 even when /proc/<pid> is owned by currentUid.
+    if (entryStat.uid !== currentUid && entryStat.uid !== 0) {
+      return false;
+    }
+    if (entryName === 'fd') {
+      return entryStat.isDirectory() && (entryStat.mode & 0o500) === 0o500;
+    }
+    // Always use lstat on cwd/fd/* symlinks because following cwd fails with EACCES.
+    return entryStat.isSymbolicLink() && (entryStat.mode & 0o700) !== 0;
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code === 'ENOENT' || code === 'ESRCH') {
+      return isProcPidGoneOrZombie(procRoot, pidStr, fsOps);
+    }
+    return false;
   }
 }
 
@@ -266,9 +339,15 @@ async function probeLinuxProcPaths(
 ): Promise<ProcessProbeResult> {
   const procRoot = deps.procRoot ?? '/proc';
   const currentUid = deps.currentUid ?? (typeof process.getuid === 'function' ? process.getuid() : undefined);
+  const fsOps = {
+    lstat: deps.procFs?.lstat ?? lstat,
+    readdir: deps.procFs?.readdir ?? readdir,
+    readlink: deps.procFs?.readlink ?? readlink,
+    readFile: deps.procFs?.readFile ?? readFile,
+  };
   let entries: string[];
   try {
-    entries = await readdir(procRoot);
+    entries = await fsOps.readdir(procRoot);
   } catch (err) {
     return { ok: false, reason: `proc_unavailable:${err instanceof Error ? err.message : String(err)}` };
   }
@@ -294,7 +373,7 @@ async function probeLinuxProcPaths(
 
     let pidStat;
     try {
-      pidStat = await lstat(join(procRoot, pidStr));
+      pidStat = await fsOps.lstat(join(procRoot, pidStr));
     } catch (err) {
       const code = (err as NodeJS.ErrnoException)?.code;
       if (code === 'ENOENT' || code === 'ESRCH') continue;
@@ -304,50 +383,62 @@ async function probeLinuxProcPaths(
     const isRelevantOwner = currentUid === undefined || currentUid === 0 || pidStat.uid === currentUid;
 
     try {
-      const cwd = await readlink(join(procRoot, pidStr, 'cwd'));
+      const cwd = await fsOps.readlink(join(procRoot, pidStr, 'cwd'));
       recordMatch(pid, cwd);
     } catch (err) {
       const code = (err as NodeJS.ErrnoException)?.code;
       if (code === 'ENOENT' || code === 'ESRCH') {
-        if (await isProcPidGoneOrZombie(procRoot, pidStr)) continue;
+        if (await isProcPidGoneOrZombie(procRoot, pidStr, fsOps)) continue;
         if (isRelevantOwner) {
           return { ok: false, reason: `proc_cwd_unavailable:${pid}:${code}` };
         }
       } else if (isRelevantOwner) {
-        return { ok: false, reason: `proc_cwd_uninspectable:${pid}:${code ?? 'unknown'}` };
+        const isNonDumpable = (code === 'EACCES' || code === 'EPERM')
+          && await isKernelNonDumpableProcEacces(procRoot, pidStr, 'cwd', pidStat, currentUid, fsOps);
+        if (!isNonDumpable) {
+          return { ok: false, reason: `proc_cwd_uninspectable:${pid}:${code ?? 'unknown'}` };
+        }
       }
     }
 
     let fdEntries: string[];
     try {
-      fdEntries = await readdir(join(procRoot, pidStr, 'fd'));
+      fdEntries = await fsOps.readdir(join(procRoot, pidStr, 'fd'));
     } catch (err) {
       const code = (err as NodeJS.ErrnoException)?.code;
       if (code === 'ENOENT' || code === 'ESRCH') {
-        if (await isProcPidGoneOrZombie(procRoot, pidStr)) continue;
+        if (await isProcPidGoneOrZombie(procRoot, pidStr, fsOps)) continue;
         if (isRelevantOwner) {
           return { ok: false, reason: `proc_fd_unavailable:${pid}:${code}` };
         }
         continue;
       }
       if (isRelevantOwner) {
-        return { ok: false, reason: `proc_fd_uninspectable:${pid}:${code ?? 'unknown'}` };
+        const isNonDumpable = (code === 'EACCES' || code === 'EPERM')
+          && await isKernelNonDumpableProcEacces(procRoot, pidStr, 'fd', pidStat, currentUid, fsOps);
+        if (!isNonDumpable) {
+          return { ok: false, reason: `proc_fd_uninspectable:${pid}:${code ?? 'unknown'}` };
+        }
       }
       continue;
     }
 
     for (const fd of fdEntries) {
       try {
-        const fdTarget = await readlink(join(procRoot, pidStr, 'fd', fd));
+        const fdTarget = await fsOps.readlink(join(procRoot, pidStr, 'fd', fd));
         if (fdTarget.startsWith('/')) recordMatch(pid, fdTarget);
       } catch (err) {
         const code = (err as NodeJS.ErrnoException)?.code;
         if (code === 'ENOENT' || code === 'ESRCH') {
-          if (await isProcPidGoneOrZombie(procRoot, pidStr)) break;
+          if (await isProcPidGoneOrZombie(procRoot, pidStr, fsOps)) break;
           continue;
         }
         if (isRelevantOwner) {
-          return { ok: false, reason: `proc_fd_entry_uninspectable:${pid}:${code ?? 'unknown'}` };
+          const isNonDumpable = (code === 'EACCES' || code === 'EPERM')
+            && await isKernelNonDumpableProcEacces(procRoot, pidStr, `fd/${fd}`, pidStat, currentUid, fsOps);
+          if (!isNonDumpable) {
+            return { ok: false, reason: `proc_fd_entry_uninspectable:${pid}:${code ?? 'unknown'}` };
+          }
         }
       }
     }
