@@ -11,6 +11,7 @@ import { NODE_ROLE } from '../../../shared/remote-exec.js';
 import { REMOTE_DESKTOP_TERMINAL_REASON, type RemoteDesktopTerminalReason } from '../../../shared/remote-desktop.js';
 import { MACHINE_TERMINAL_ERROR, type MachineTerminalErrorCode } from '../../../shared/machine-terminal.js';
 import { revokeRetainedMachineTerminalsForServer } from './machine-terminal-router.js';
+import { COLLAB_NOTIFY_CHANNEL, COLLAB_LIMITS, type CollabPgNotifyPayload } from '../../../shared/cross-server-collab.js';
 
 /** PostgreSQL NOTIFY/LISTEN channel carrying daemon WS rebalance hints across pods. */
 export const DAEMON_REBALANCE_NOTIFY_CHANNEL = 'imcodes_daemon_rebalance';
@@ -40,6 +41,9 @@ export const CLOUD_DOC_AUTO_SUMMARY_NOTIFY_CHANNEL = 'imcodes_cloud_doc_auto_sum
 /** PostgreSQL NOTIFY/LISTEN channel returning synchronous daemon accept/reject ACKs across pods. */
 export const CLOUD_DOC_AUTO_SUMMARY_ACK_CHANNEL = 'imcodes_cloud_doc_auto_summary_ack';
 
+/** PostgreSQL NOTIFY/LISTEN channel waking remote pods to deliver queued cross-server collab messages. */
+export const CROSS_SERVER_COLLAB_NOTIFY_CHANNEL = COLLAB_NOTIFY_CHANNEL;
+
 const REBALANCER_NOTIFY_CHANNELS = [
   DAEMON_REBALANCE_NOTIFY_CHANNEL,
   SHARED_CONTEXT_ACL_NOTIFY_CHANNEL,
@@ -50,6 +54,7 @@ const REBALANCER_NOTIFY_CHANNELS = [
   CLOUD_DOC_AUTO_SUMMARY_NOTIFY_CHANNEL,
   CLOUD_DOC_AUTO_SUMMARY_ACK_CHANNEL,
   MACHINE_STOP_EXECUTION_NOTIFY_CHANNEL,
+  CROSS_SERVER_COLLAB_NOTIFY_CHANNEL,
 ] as const;
 
 const DEFAULT_ACL_POLL_MS = 1_000;
@@ -216,6 +221,11 @@ export type ClaimStatePushPodHandler = (
   findBridge: (serverId: string) => RebalanceBridgeTarget | undefined,
 ) => Promise<void> | void;
 
+export type CollabNotifyPodHandler = (
+  db: Database,
+  notification: CollabPgNotifyPayload,
+) => Promise<boolean | void> | boolean | void;
+
 export type RuntimeConfigPushPodHandler = (
   db: Database,
   notification: RuntimeConfigPushPodNotification,
@@ -249,6 +259,11 @@ let defaultCliControlPolicyPushHandler: CliControlPolicyPushPodHandler | null = 
 let defaultSupervisionDefaultsPushHandler: SupervisionDefaultsPushPodHandler | null = null;
 let defaultCloudDocAutoSummaryHandler: CloudDocAutoSummaryPodHandler | null = null;
 let defaultClaimStatePushHandler: ClaimStatePushPodHandler | null = null;
+let defaultCollabNotifyHandler: CollabNotifyPodHandler | null = null;
+
+export function setDefaultCollabNotifyHandler(handler: CollabNotifyPodHandler | null): void {
+  defaultCollabNotifyHandler = handler;
+}
 
 export function setDefaultClaimStatePushHandler(handler: ClaimStatePushPodHandler | null): void {
   defaultClaimStatePushHandler = handler;
@@ -1432,6 +1447,66 @@ export class DaemonPodRebalancer {
     return true;
   }
 
+  /** Publish a compact cross-pod wake hint for an eligible private collab message (< 8 KiB). */
+  async publishCollabNotify(
+    db: QueryableDb | null | undefined,
+    input: { messageId: string; toServerId: string },
+  ): Promise<boolean> {
+    if (!input.messageId || !input.toServerId) return false;
+    const envelope: CollabPgNotifyPayload = {
+      originPodId: this.getPodId(),
+      ts: this.getNow(),
+      messageId: input.messageId,
+      toServerId: input.toServerId,
+    };
+    return this.publishChannelMessage(
+      db,
+      CROSS_SERVER_COLLAB_NOTIFY_CHANNEL,
+      envelope,
+      (err) => logger.debug({ messageId: input.messageId, err }, 'Failed to publish cross-server collab notify'),
+    );
+  }
+
+  async handleCollabNotifyPayload(raw: string): Promise<boolean> {
+    if (typeof raw !== 'string' || raw.length === 0) return false;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      return false;
+    }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return false;
+    const candidate = parsed as Partial<CollabPgNotifyPayload>;
+    if (
+      typeof candidate.originPodId !== 'string'
+      || candidate.originPodId.length === 0
+      || candidate.originPodId === this.getPodId()
+      || typeof candidate.ts !== 'number'
+      || !Number.isFinite(candidate.ts)
+      || typeof candidate.messageId !== 'string'
+      || candidate.messageId.length === 0
+      || candidate.messageId.length > COLLAB_LIMITS.MAX_ID_CHARS
+      || typeof candidate.toServerId !== 'string'
+      || candidate.toServerId.length === 0
+      || candidate.toServerId.length > COLLAB_LIMITS.MAX_SERVER_CHARS
+    ) {
+      return false;
+    }
+    if (this.getNow() - candidate.ts > Math.max(this.maxEventAgeMs, 5 * 60_000)) {
+      return false;
+    }
+    const db = this.fullDb;
+    const handler = defaultCollabNotifyHandler;
+    if (!db || !handler) return false;
+    await handler(db, {
+      originPodId: candidate.originPodId,
+      ts: candidate.ts,
+      messageId: candidate.messageId,
+      toServerId: candidate.toServerId,
+    });
+    return true;
+  }
+
   private stopReconnectTimer(): void {
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
@@ -1622,6 +1697,10 @@ export class DaemonPodRebalancer {
       });
     } else if (channel === CLOUD_DOC_AUTO_SUMMARY_ACK_CHANNEL) {
       this.handleCloudDocAutoSummaryAckPayload(payload);
+    } else if (channel === CROSS_SERVER_COLLAB_NOTIFY_CHANNEL) {
+      void this.handleCollabNotifyPayload(payload).catch((err) => {
+        logger.warn({ err }, `Cross-server collab ${sourceLabel} dispatch failed`);
+      });
     }
   }
 
@@ -1754,6 +1833,16 @@ export class DaemonPodRebalancer {
         client.query(`LISTEN ${MACHINE_STOP_EXECUTION_NOTIFY_CHANNEL}`),
         this.listenTimeoutMs,
         'machine_stop_execution_pg_listen_timeout',
+      );
+      if (!this.isActiveClient(gen, client)) {
+        await this.retireClient(client);
+        return;
+      }
+
+      await withTimeout(
+        client.query(`LISTEN ${CROSS_SERVER_COLLAB_NOTIFY_CHANNEL}`),
+        this.listenTimeoutMs,
+        'cross_server_collab_pg_listen_timeout',
       );
       if (!this.isActiveClient(gen, client)) {
         await this.retireClient(client);

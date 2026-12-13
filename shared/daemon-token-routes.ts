@@ -27,6 +27,7 @@ import { VOICE_HOTWORDS_API_PATH } from './voice-hotwords.js';
 import { CRON_RESTRICTED_ROUTE_SEGMENT } from './shared-machine-authority.js';
 import { CLI_CONTROL_DAEMON_SUBPATH } from './cli-control.js';
 import { MCP_EXTENSIONS_API_PATH, MCP_EXTENSIONS_INVOKE_API_PATH } from './mcp-extensions.js';
+import { COLLAB_API_PATH } from './cross-server-collab.js';
 
 export const DAEMON_TOKEN_ROUTE_NOT_ALLOWED = 'daemon_token_route_not_allowed';
 export type DaemonHttpMethod = 'GET' | 'HEAD' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
@@ -93,6 +94,11 @@ export const DAEMON_TOKEN_ROUTES: readonly DaemonTokenRoute[] = [
   full('GET', PORT_FORWARD_API_PATH),
   full('DELETE', PORT_FORWARD_API_PATH),
   full('DELETE', `${PORT_FORWARD_API_PATH}/:tunnelId`),
+  full('GET', `${COLLAB_API_PATH}/targets`),
+  full('GET', `${COLLAB_API_PATH}/tasks`),
+  full('POST', `${COLLAB_API_PATH}/messages`),
+  full('GET', `${COLLAB_API_PATH}/messages/pending`),
+  full('POST', `${COLLAB_API_PATH}/messages/:messageId/ack`),
   { method: 'POST', path: `${server}/heartbeat`, roles: [NODE_ROLE.FULL, NODE_ROLE.CONTROLLED] },
   { method: 'GET', path: `${server}/health/daemon`, roles: [NODE_ROLE.FULL, NODE_ROLE.CONTROLLED] },
   { method: 'POST', path: '/api/qr-auth/create', roles: [NODE_ROLE.FULL, NODE_ROLE.CONTROLLED] },

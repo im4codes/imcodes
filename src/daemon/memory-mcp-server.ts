@@ -1087,6 +1087,23 @@ export function mergeDefaultToolDeps(
       loadSharedMachineAuthority,
       ...(refreshSharedMachineAuthority ? { refreshSharedMachineAuthority } : {}),
     }),
+    collabDeps: toolDeps.collabDeps ?? {
+      ...(postSharedMachineAuthorityHook
+        ? {
+            hasParticipantSharedMachineAuthority: async () => {
+              try {
+                const answer = await postSharedMachineAuthorityHook();
+                if (answer.ok !== true || answer.required !== false) return true;
+                const auth = sharedMachineAuthorityFromHookResponse(answer);
+                if (!auth) return false;
+                return answer.actorKind !== SHARED_MACHINE_AUTHORITY_ACTOR_KIND.OWNER;
+              } catch {
+                return true;
+              }
+            },
+          }
+        : {}),
+    },
     sendDeps: {
       ...toolDeps.sendDeps,
       // The stdio MCP runs in a child process, so its local transport/tmux

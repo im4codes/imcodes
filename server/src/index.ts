@@ -130,6 +130,8 @@ import { discussionRoutes } from './routes/discussions.js';
 import { taskPairsRoutes } from './routes/task-pairs.js';
 import { tabSharingRoutes } from './routes/tab-sharing.js';
 import { onlyofficeRoutes } from './routes/onlyoffice.js';
+import { collabRoutes } from './routes/collab.js';
+import { COLLAB_API_PATH } from '../../shared/cross-server-collab.js';
 import { createCloudDocsRoutes, registerCloudDocSummaryRuntimeDeps } from './routes/cloud-docs.js';
 import { createWopiRoutes } from './routes/wopi.js';
 import { createCollaboraBrowserProxyRoutes } from './routes/collabora-proxy.js';
@@ -939,6 +941,7 @@ export function buildApp(env: Env, options: BuildAppOptions = {}) {
   app.route('/api', remoteDesktopGuestAccessRoutes);
   app.route('/api', tabSharingRoutes);
   app.route('/api', onlyofficeRoutes);
+  app.route(COLLAB_API_PATH, collabRoutes);
   const cloudDocStorage = options.cloudDocStorage ?? new LocalCloudDocStorage(
     resolveCloudDocsStorageDir(env.IMCODES_CLOUD_DOCS_DIR, env.NODE_ENV),
   );

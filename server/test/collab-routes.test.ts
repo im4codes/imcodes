@@ -1,0 +1,982 @@
+import { EventEmitter } from 'node:events';
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { buildApp } from '../src/index.js';
+import type { Database } from '../src/db/client.js';
+import type { Env } from '../src/env.js';
+import { sha256Hex } from '../src/security/crypto.js';
+import { WsBridge } from '../src/ws/bridge.js';
+import { daemonPodRebalancer } from '../src/ws/daemon-pod-rebalance.js';
+import {
+  deliverPendingCollabMessageOnPod,
+  drainPendingCollabMessagesForServer,
+  ensureCollabRuntimeHooksRegistered,
+} from '../src/routes/collab.js';
+import { activeUserAnswer } from './helpers/user-status.js';
+import { SERVER_ID_HEADER } from '../../shared/http-header-names.js';
+import { NODE_ROLE } from '../../shared/remote-exec.js';
+import { COLLAB_ERRORS, COLLAB_LIMITS, COLLAB_WS_MSG } from '../../shared/cross-server-collab.js';
+
+interface ServerRow {
+  id: string;
+  node_id: string | null;
+  user_id: string;
+  team_id: string | null;
+  name: string;
+  token_hash: string;
+  node_role: string | null;
+  revoked_at: number | null;
+  status: string;
+  last_heartbeat_at: number | null;
+  created_at: number;
+}
+
+interface SessionRow {
+  server_id: string;
+  name: string;
+  project_name: string;
+  project_dir: string;
+  label: string | null;
+  role: string;
+  agent_type: string;
+  state: string;
+  created_at: number;
+}
+
+interface TaskRow {
+  server_id: string;
+  task_id: string;
+  project_name: string;
+  brain_session: string;
+  brain_label: string;
+  title: string;
+  status: string;
+  round: number;
+  checklist_total: number;
+  checklist_implemented: number;
+  checklist_audited: number;
+  live_summary: string | null;
+  is_terminal: boolean;
+  needs_attention: boolean;
+  updated_at: number;
+}
+
+interface CollabRow {
+  id: string;
+  user_id: string;
+  from_server_id: string;
+  from_server_name: string;
+  from_session: string;
+  from_project: string;
+  to_server_id: string;
+  to_session: string;
+  to_project: string;
+  correlation_id: string;
+  reply_to_message_id: string | null;
+  idempotency_key: string | null;
+  body: string;
+  status: string;
+  created_at: number;
+  delivered_at: number | null;
+  expires_at: number;
+}
+
+function makeCollabTestEnv() {
+  const servers = new Map<string, ServerRow>();
+  const sessions: SessionRow[] = [];
+  const tasks: TaskRow[] = [];
+  const messages = new Map<string, CollabRow>();
+  const serverShares: Array<{ server_id: string; expires_at: number | null }> = [];
+  const sessionShares: Array<{ server_id: string; expires_at: number | null }> = [];
+  const subSessionShares: Array<{ server_id: string; expires_at: number | null }> = [];
+  const machineGroupTeams: Array<{ server_id: string; user_id: string; owner_user_id: string }> = [];
+  const notifyQueries: Array<{ channel: string; payload: string }> = [];
+
+  const db: Database = {
+    query: async <T = unknown>(sql: string, params: unknown[] = []): Promise<T[]> => {
+      if (sql.includes('AS shared') && sql.includes('server_shares')) {
+        const [serverId, now] = params as [string, number];
+        const shared = (
+          serverShares.some((r) => r.server_id === serverId && (r.expires_at === null || r.expires_at > now))
+          || sessionShares.some((r) => r.server_id === serverId && (r.expires_at === null || r.expires_at > now))
+          || subSessionShares.some((r) => r.server_id === serverId && (r.expires_at === null || r.expires_at > now))
+          || machineGroupTeams.some((r) => r.server_id === serverId && r.user_id !== r.owner_user_id)
+        );
+        return [{ shared }] as T[];
+      }
+      if (sql.includes('FROM servers') && sql.includes('ORDER BY created_at ASC')) {
+        const [userId, excludedRole] = params as [string, string];
+        return [...servers.values()]
+          .filter((s) => s.user_id === userId && s.revoked_at == null && s.node_role !== excludedRole)
+          .sort((a, b) => a.created_at - b.created_at) as T[];
+      }
+      if (sql.includes('FROM servers') && sql.includes('WHERE user_id = $1')) {
+        const [userId] = params as [string];
+        return [...servers.values()]
+          .filter((s) => s.user_id === userId && s.revoked_at == null) as T[];
+      }
+      if (sql.includes('FROM sessions') && sql.includes('WHERE server_id = ANY($1::text[])')) {
+        const ids = new Set((params[0] as string[]) ?? []);
+        return sessions.filter((s) => ids.has(s.server_id)) as T[];
+      }
+      if (sql.includes('FROM sessions') && sql.includes('WHERE server_id = $1')) {
+        const [serverId] = params as [string];
+        return sessions
+          .filter((s) => s.server_id === serverId)
+          .sort((a, b) => a.created_at - b.created_at) as T[];
+      }
+      if (sql.includes('FROM global_task_pair_summaries')) {
+        const ids = new Set((params[0] as string[]) ?? []);
+        const openOnly = sql.includes('is_terminal = FALSE');
+        return tasks
+          .filter((t) => ids.has(t.server_id) && (!openOnly || !t.is_terminal))
+          .sort((a, b) => b.updated_at - a.updated_at) as T[];
+      }
+      if (sql.includes('FROM cross_server_collab_messages') && sql.includes('WHERE to_server_id = $1')) {
+        const [toServerId, status, now, limit] = params as [string, string, number, number];
+        return [...messages.values()]
+          .filter((m) => m.to_server_id === toServerId && m.status === status && m.expires_at > now)
+          .sort((a, b) => a.created_at - b.created_at)
+          .slice(0, limit) as T[];
+      }
+      if (sql.includes('pg_notify')) {
+        notifyQueries.push({ channel: String(params[0]), payload: String(params[1]) });
+        return [] as T[];
+      }
+      return [] as T[];
+    },
+    queryOne: async <T = unknown>(sql: string, params: unknown[] = []): Promise<T | null> => {
+      const active = activeUserAnswer(sql);
+      if (active) return active as unknown as T;
+
+      if (sql.includes('FROM servers WHERE id = $1 AND token_hash = $2')) {
+        const [id, tokenHash] = params as [string, string];
+        const s = servers.get(id);
+        if (!s || s.token_hash !== tokenHash) return null;
+        return {
+          owner_status: 'active',
+          id: s.id,
+          token_hash: s.token_hash,
+          user_id: s.user_id,
+          team_id: s.team_id,
+          node_role: s.node_role ?? NODE_ROLE.FULL,
+          revoked_at: s.revoked_at,
+        } as T;
+      }
+      if (sql.includes('FROM servers WHERE token_hash = $1')) {
+        const [tokenHash] = params as [string];
+        const s = [...servers.values()].find((candidate) => candidate.token_hash === tokenHash);
+        if (!s) return null;
+        return {
+          owner_status: 'active',
+          id: s.id,
+          token_hash: s.token_hash,
+          user_id: s.user_id,
+          team_id: s.team_id,
+          node_role: s.node_role ?? NODE_ROLE.FULL,
+          revoked_at: s.revoked_at,
+        } as T;
+      }
+      if (sql.includes('FROM servers') && sql.includes('WHERE id = $1')) {
+        const [id] = params as [string];
+        const s = servers.get(id);
+        return (s ? { ...s, owner_status: 'active', node_role: s.node_role ?? NODE_ROLE.FULL } : null) as T | null;
+      }
+      if (sql.includes('FROM server_shares')) {
+        const [serverId, now] = params as [string, number];
+        const hit = serverShares.some((r) => r.server_id === serverId && (r.expires_at === null || r.expires_at > now));
+        return (hit ? { '?column?': 1 } : null) as T | null;
+      }
+      if (sql.includes('FROM session_shares')) {
+        const [serverId, now] = params as [string, number];
+        const hit = sessionShares.some((r) => r.server_id === serverId && (r.expires_at === null || r.expires_at > now));
+        return (hit ? { '?column?': 1 } : null) as T | null;
+      }
+      if (sql.includes('FROM sub_session_shares')) {
+        const [serverId, now] = params as [string, number];
+        const hit = subSessionShares.some((r) => r.server_id === serverId && (r.expires_at === null || r.expires_at > now));
+        return (hit ? { '?column?': 1 } : null) as T | null;
+      }
+      if (sql.includes('FROM machine_groups')) {
+        const [serverId] = params as [string];
+        const hit = machineGroupTeams.some((r) => r.server_id === serverId && r.user_id !== r.owner_user_id);
+        return (hit ? { '?column?': 1 } : null) as T | null;
+      }
+      if (sql.includes('INSERT INTO cross_server_collab_messages')) {
+        const [
+          id, user_id, from_server_id, from_server_name, from_session, from_project,
+          to_server_id, to_session, to_project, correlation_id, reply_to_message_id,
+          idempotency_key, body, status, created_at, expires_at,
+        ] = params as [
+          string, string, string, string, string, string,
+          string, string, string, string, string | null,
+          string | null, string, string, number, number,
+        ];
+        if (idempotency_key !== null) {
+          for (const existing of messages.values()) {
+            if (existing.from_server_id === from_server_id && existing.idempotency_key === idempotency_key) {
+              return null;
+            }
+          }
+        }
+        const row: CollabRow = {
+          id,
+          user_id,
+          from_server_id,
+          from_server_name,
+          from_session,
+          from_project,
+          to_server_id,
+          to_session,
+          to_project,
+          correlation_id,
+          reply_to_message_id,
+          idempotency_key,
+          body,
+          status,
+          created_at,
+          delivered_at: null,
+          expires_at,
+        };
+        messages.set(id, row);
+        return row as T;
+      }
+      if (sql.includes('FROM cross_server_collab_messages') && sql.includes('idempotency_key = $2')) {
+        const [fromServerId, key] = params as [string, string];
+        for (const row of messages.values()) {
+          if (row.from_server_id === fromServerId && row.idempotency_key === key) {
+            return row as T;
+          }
+        }
+        return null;
+      }
+      if (sql.includes('FROM cross_server_collab_messages') && sql.includes('WHERE id = $1')) {
+        const [id, toServerId, status, now] = params as [string, string, string, number];
+        const row = messages.get(id);
+        if (!row || row.to_server_id !== toServerId || row.status !== status || row.expires_at <= now) return null;
+        return row as T;
+      }
+      if (sql.includes('UPDATE cross_server_collab_messages')) {
+        const [status, deliveredAt, id, toServerId] = params as [string, number, string, string];
+        const row = messages.get(id);
+        if (!row || row.to_server_id !== toServerId) return null;
+        row.status = status;
+        row.delivered_at = row.delivered_at ?? deliveredAt;
+        return { id: row.id, status: row.status } as T;
+      }
+      return null;
+    },
+    execute: async () => ({ changes: 1 }),
+    exec: async () => {},
+    close: async () => {},
+  };
+
+  const env = {
+    DB: db,
+    JWT_SIGNING_KEY: 'test-jwt-signing-key-padding-32chars',
+    BOT_ENCRYPTION_KEY: 'a'.repeat(32),
+    TRUSTED_PROXIES: '',
+    SERVER_URL: 'http://localhost',
+  } as unknown as Env;
+
+  return {
+    db,
+    env,
+    servers,
+    sessions,
+    tasks,
+    messages,
+    serverShares,
+    sessionShares,
+    subSessionShares,
+    machineGroupTeams,
+    notifyQueries,
+  };
+}
+
+function daemonHeaders(serverId: string, token: string): Record<string, string> {
+  return {
+    Authorization: `Bearer ${token}`,
+    [SERVER_ID_HEADER]: serverId,
+    'Content-Type': 'application/json',
+  };
+}
+
+describe('cross-server collaboration routes and guards', () => {
+  const createdServerIds: string[] = [];
+
+  beforeEach(() => {
+    ensureCollabRuntimeHooksRegistered();
+  });
+
+  afterEach(() => {
+    WsBridge.disposeAll();
+    createdServerIds.splice(0);
+    vi.restoreAllMocks();
+  });
+
+  function registerServer(
+    ctx: ReturnType<typeof makeCollabTestEnv>,
+    opts: {
+      id: string;
+      name: string;
+      userId?: string;
+      token?: string;
+      nodeRole?: string | null;
+      revokedAt?: number | null;
+      status?: string;
+      heartbeatAt?: number | null;
+    },
+  ): string {
+    const token = opts.token ?? `tok-${opts.id}`;
+    ctx.servers.set(opts.id, {
+      id: opts.id,
+      node_id: null,
+      user_id: opts.userId ?? 'user-1',
+      team_id: null,
+      name: opts.name,
+      token_hash: sha256Hex(token),
+      node_role: opts.nodeRole ?? null,
+      revoked_at: opts.revokedAt ?? null,
+      status: opts.status ?? 'online',
+      last_heartbeat_at: opts.heartbeatAt ?? Date.now(),
+      created_at: ctx.servers.size + 1,
+    });
+    createdServerIds.push(opts.id);
+    return token;
+  }
+
+  async function attachMockDaemonBridge(
+    ctx: ReturnType<typeof makeCollabTestEnv>,
+    serverId: string,
+    token: string,
+  ): Promise<{ sent: Array<Record<string, unknown>>; close: () => void }> {
+    const sent: Array<Record<string, unknown>> = [];
+    const bridge = WsBridge.get(serverId);
+    class MockWs extends EventEmitter {
+      readyState = 1;
+      send(raw: string) {
+        sent.push(JSON.parse(raw));
+      }
+      close() {
+        this.readyState = 3;
+        this.emit('close');
+      }
+      terminate() {
+        this.readyState = 3;
+        this.emit('close');
+      }
+    }
+    const fakeWs = new MockWs();
+    bridge.handleDaemonConnection(fakeWs as never, ctx.db, ctx.env);
+    fakeWs.emit('message', JSON.stringify({ type: 'auth', serverId, token }));
+    for (let i = 0; i < 6; i += 1) await new Promise((r) => process.nextTick(r));
+    await new Promise((r) => setImmediate(r));
+    return {
+      sent,
+      close: () => fakeWs.close(),
+      emitAck: (messageId: string) => {
+        fakeWs.emit('message', JSON.stringify({ type: COLLAB_WS_MSG.ACK, messageId }));
+      },
+    } as { sent: Array<Record<string, unknown>>; close: () => void; emitAck: (messageId: string) => void };
+  }
+
+  it('defines idempotent 148_cross_server_collab.sql schema and indexes', () => {
+    const sqlPath = resolve(__dirname, '../src/db/migrations/148_cross_server_collab.sql');
+    const sql = readFileSync(sqlPath, 'utf8');
+    expect(sql).toContain('CREATE TABLE IF NOT EXISTS cross_server_collab_messages');
+    expect(sql).toContain('CREATE UNIQUE INDEX IF NOT EXISTS idx_collab_messages_idempotency');
+    expect(sql).toContain('WHERE idempotency_key IS NOT NULL');
+    expect(sql).toContain('idx_collab_messages_to_pending');
+  });
+
+  it('lists same-project targets and tasks across different checkout paths while excluding sub-sessions, offline filter, controlled, revoked, and other users', async () => {
+    const ctx = makeCollabTestEnv();
+    const now = Date.now();
+    const tokSrc = registerServer(ctx, { id: 'srv-src', name: 'laptop', status: 'online', heartbeatAt: now });
+    registerServer(ctx, { id: 'srv-macmini', name: 'mac-mini', status: 'online', heartbeatAt: now });
+    registerServer(ctx, { id: 'srv-offline', name: 'home-nas', status: 'offline', heartbeatAt: now - 3600_000 });
+    registerServer(ctx, { id: 'srv-ctrl', name: 'ctrl-win', nodeRole: NODE_ROLE.CONTROLLED, heartbeatAt: now });
+    registerServer(ctx, { id: 'srv-revoked', name: 'old-box', revokedAt: now - 1000, heartbeatAt: now });
+    registerServer(ctx, { id: 'srv-other-user', name: 'bob-box', userId: 'user-2', heartbeatAt: now });
+
+    ctx.sessions.push(
+      {
+        server_id: 'srv-macmini',
+        name: 'deck_codedeck_brain',
+        project_name: 'codedeck',
+        project_dir: '/Users/alice/work/codedeck',
+        label: 'Codedeck Brain',
+        role: 'brain',
+        agent_type: 'claude-code',
+        state: 'idle',
+        created_at: 1,
+      },
+      {
+        server_id: 'srv-macmini',
+        name: 'deck_sub_abcd1234',
+        project_name: 'codedeck',
+        project_dir: '/Users/alice/work/codedeck',
+        label: 'Subagent',
+        role: 'worker',
+        agent_type: 'codex',
+        state: 'running',
+        created_at: 2,
+      },
+      {
+        server_id: 'srv-macmini',
+        name: 'deck_codedeck_w1',
+        project_name: 'codedeck',
+        project_dir: '/Users/alice/work/codedeck',
+        label: null,
+        role: 'w1',
+        agent_type: 'codex',
+        state: 'idle',
+        created_at: 3,
+      },
+      {
+        server_id: 'srv-macmini',
+        name: 'deck_codedeck_w2',
+        project_name: 'codedeck',
+        project_dir: '/Users/alice/work/codedeck',
+        label: 'Labeled Worker',
+        role: 'worker',
+        agent_type: 'codex',
+        state: 'idle',
+        created_at: 4,
+      },
+      {
+        server_id: 'srv-macmini',
+        name: 'deck_other_brain',
+        project_name: 'billing-api',
+        project_dir: '/opt/repos/billing-api',
+        label: 'Billing',
+        role: 'brain',
+        agent_type: 'claude-code',
+        state: 'idle',
+        created_at: 5,
+      },
+      {
+        server_id: 'srv-offline',
+        name: 'deck_repo_main',
+        project_name: 'different-alias',
+        project_dir: '/srv/checkout/codedeck',
+        label: 'NAS Checkout',
+        role: 'brain',
+        agent_type: 'claude-code',
+        state: 'stopped',
+        created_at: 6,
+      },
+      {
+        server_id: 'srv-ctrl',
+        name: 'deck_ctrl_brain',
+        project_name: 'codedeck',
+        project_dir: '/c/codedeck',
+        label: null,
+        role: 'brain',
+        agent_type: 'claude-code',
+        state: 'idle',
+        created_at: 7,
+      },
+      {
+        server_id: 'srv-other-user',
+        name: 'deck_bob_brain',
+        project_name: 'codedeck',
+        project_dir: '/home/bob/codedeck',
+        label: null,
+        role: 'brain',
+        agent_type: 'claude-code',
+        state: 'idle',
+        created_at: 8,
+      },
+    );
+
+    ctx.tasks.push(
+      {
+        server_id: 'srv-macmini',
+        task_id: 'tsk_open_1',
+        project_name: 'codedeck',
+        brain_session: 'deck_codedeck_brain',
+        brain_label: 'Codedeck Brain',
+        title: 'Build release binary',
+        status: 'working',
+        round: 1,
+        checklist_total: 4,
+        checklist_implemented: 2,
+        checklist_audited: 0,
+        live_summary: 'Compiling Rust binary',
+        is_terminal: false,
+        needs_attention: false,
+        updated_at: now - 10,
+      },
+      {
+        server_id: 'srv-macmini',
+        task_id: 'tsk_done_1',
+        project_name: 'codedeck',
+        brain_session: 'deck_codedeck_brain',
+        brain_label: 'Codedeck Brain',
+        title: 'Closed task',
+        status: 'done',
+        round: 1,
+        checklist_total: 1,
+        checklist_implemented: 1,
+        checklist_audited: 1,
+        live_summary: null,
+        is_terminal: true,
+        needs_attention: false,
+        updated_at: now - 20,
+      },
+      {
+        server_id: 'srv-macmini',
+        task_id: 'tsk_billing',
+        project_name: 'billing-api',
+        brain_session: 'deck_other_brain',
+        brain_label: 'Billing',
+        title: 'Invoice fix',
+        status: 'working',
+        round: 1,
+        checklist_total: 2,
+        checklist_implemented: 0,
+        checklist_audited: 0,
+        live_summary: null,
+        is_terminal: false,
+        needs_attention: true,
+        updated_at: now - 5,
+      },
+    );
+
+    const app = buildApp(ctx.env);
+
+    // Default sameProjectOnly=true with callerProject=codedeck:
+    const targetsRes = await app.request('/api/collab/targets?callerProject=codedeck', {
+      headers: daemonHeaders('srv-src', tokSrc),
+    });
+    expect(targetsRes.status).toBe(200);
+    const targetsJson = await targetsRes.json() as {
+      ok: boolean;
+      sameProjectOnly: boolean;
+      filterProject: string | null;
+      servers: Array<{ serverId: string; online: boolean; sessions: Array<{ name: string; matchesProject: boolean }> }>;
+    };
+    expect(targetsJson.ok).toBe(true);
+    expect(targetsJson.sameProjectOnly).toBe(true);
+    expect(targetsJson.servers.map((s) => s.serverId)).toEqual(['srv-macmini', 'srv-offline']);
+    // Exclude deck_sub_abcd1234, unlabelled deck_codedeck_w1, and other-project deck_other_brain
+    expect(targetsJson.servers[0]!.sessions.map((s) => s.name)).toEqual(['deck_codedeck_brain', 'deck_codedeck_w2']);
+    // Baseline directory basename matched /srv/checkout/codedeck
+    expect(targetsJson.servers[1]!.sessions.map((s) => s.name)).toEqual(['deck_repo_main']);
+
+    // includeOffline=false hides offline NAS:
+    const onlineOnlyRes = await app.request('/api/collab/targets?callerProject=codedeck&includeOffline=false', {
+      headers: daemonHeaders('srv-src', tokSrc),
+    });
+    const onlineOnlyJson = await onlineOnlyRes.json() as { servers: Array<{ serverId: string }> };
+    expect(onlineOnlyJson.servers.map((s) => s.serverId)).toEqual(['srv-macmini']);
+
+    // sameProjectOnly=false with explicit project filters to billing-api:
+    const explicitProjRes = await app.request('/api/collab/targets?sameProjectOnly=false&project=billing-api', {
+      headers: daemonHeaders('srv-src', tokSrc),
+    });
+    const explicitProjJson = await explicitProjRes.json() as { servers: Array<{ serverId: string; sessions: Array<{ name: string }> }> };
+    expect(explicitProjJson.servers.map((s) => s.serverId)).toEqual(['srv-macmini']);
+    expect(explicitProjJson.servers[0]!.sessions.map((s) => s.name)).toEqual(['deck_other_brain']);
+
+    // sameProjectOnly=false returns all projects and keeps matchesProject accurate:
+    const allRes = await app.request('/api/collab/targets?sameProjectOnly=false&callerProject=codedeck', {
+      headers: daemonHeaders('srv-src', tokSrc),
+    });
+    const allJson = await allRes.json() as {
+      sameProjectOnly: boolean;
+      servers: Array<{ serverId: string; sessions: Array<{ name: string; matchesProject: boolean }> }>;
+    };
+    expect(allJson.sameProjectOnly).toBe(false);
+    expect(allJson.servers[0]!.sessions.find((s) => s.name === 'deck_other_brain')?.matchesProject).toBe(false);
+    expect(allJson.servers[0]!.sessions.find((s) => s.name === 'deck_codedeck_brain')?.matchesProject).toBe(true);
+
+    // GET /api/collab/tasks defaults to open same-project tasks:
+    const tasksRes = await app.request('/api/collab/tasks?callerProject=codedeck', {
+      headers: daemonHeaders('srv-src', tokSrc),
+    });
+    expect(tasksRes.status).toBe(200);
+    const tasksJson = await tasksRes.json() as { tasks: Array<{ taskId: string }> };
+    expect(tasksJson.tasks.map((t) => t.taskId)).toEqual(['tsk_open_1']);
+
+    // sameProjectOnly=false&status=all includes billing-api + terminal task:
+    const allTasksRes = await app.request('/api/collab/tasks?sameProjectOnly=false&status=all', {
+      headers: daemonHeaders('srv-src', tokSrc),
+    });
+    const allTasksJson = await allTasksRes.json() as { tasks: Array<{ taskId: string }> };
+    expect(allTasksJson.tasks.map((t) => t.taskId)).toEqual(['tsk_billing', 'tsk_open_1', 'tsk_done_1']);
+  });
+
+  it('strictly refuses every share boundary (server_shares, session_shares, sub_session_shares, multi-user machine_groups) on both source and target', async () => {
+    const shareKinds: Array<{
+      name: string;
+      attach: (ctx: ReturnType<typeof makeCollabTestEnv>, serverId: string) => void;
+    }> = [
+      {
+        name: 'server_shares',
+        attach: (ctx, serverId) => ctx.serverShares.push({ server_id: serverId, expires_at: null }),
+      },
+      {
+        name: 'session_shares',
+        attach: (ctx, serverId) => ctx.sessionShares.push({ server_id: serverId, expires_at: Date.now() + 60_000 }),
+      },
+      {
+        name: 'sub_session_shares',
+        attach: (ctx, serverId) => ctx.subSessionShares.push({ server_id: serverId, expires_at: null }),
+      },
+      {
+        name: 'multi-user machine_groups',
+        attach: (ctx, serverId) => ctx.machineGroupTeams.push({ server_id: serverId, user_id: 'user-2', owner_user_id: 'user-1' }),
+      },
+    ];
+
+    for (const shareCase of shareKinds) {
+      // Case A: target server is shared -> excluded from discovery & 403 on send & blocked from drain
+      {
+        const ctx = makeCollabTestEnv();
+        const tokSrc = registerServer(ctx, { id: 'srv-src', name: 'laptop' });
+        registerServer(ctx, { id: 'srv-shared-tgt', name: 'shared-box' });
+        ctx.sessions.push({
+          server_id: 'srv-shared-tgt',
+          name: 'deck_codedeck_brain',
+          project_name: 'codedeck',
+          project_dir: '/repo/codedeck',
+          label: null,
+          role: 'brain',
+          agent_type: 'claude-code',
+          state: 'idle',
+          created_at: 1,
+        });
+        shareCase.attach(ctx, 'srv-shared-tgt');
+        const app = buildApp(ctx.env);
+
+        const listRes = await app.request('/api/collab/targets?sameProjectOnly=false', {
+          headers: daemonHeaders('srv-src', tokSrc),
+        });
+        expect(listRes.status).toBe(200);
+        const listJson = await listRes.json() as { servers: unknown[] };
+        expect(listJson.servers).toHaveLength(0);
+
+        const sendRes = await app.request('/api/collab/messages', {
+          method: 'POST',
+          headers: daemonHeaders('srv-src', tokSrc),
+          body: JSON.stringify({ targetServer: 'srv-shared-tgt', message: `test ${shareCase.name}` }),
+        });
+        expect(sendRes.status, `${shareCase.name} target send status`).toBe(403);
+        const sendJson = await sendRes.json() as { error: string };
+        expect(sendJson.error).toBe(COLLAB_ERRORS.TARGET_SHARED_BLOCKED);
+      }
+
+      // Case B: source server is shared -> refused 403 on targets, tasks, send, pending, ack
+      {
+        const ctx = makeCollabTestEnv();
+        const tokSharedSrc = registerServer(ctx, { id: 'srv-shared-src', name: 'shared-src' });
+        registerServer(ctx, { id: 'srv-priv-tgt', name: 'priv-tgt' });
+        ctx.sessions.push({
+          server_id: 'srv-priv-tgt',
+          name: 'deck_codedeck_brain',
+          project_name: 'codedeck',
+          project_dir: '/repo/codedeck',
+          label: null,
+          role: 'brain',
+          agent_type: 'claude-code',
+          state: 'idle',
+          created_at: 1,
+        });
+        shareCase.attach(ctx, 'srv-shared-src');
+        const app = buildApp(ctx.env);
+
+        for (const [method, url, payload] of [
+          ['GET', '/api/collab/targets', undefined],
+          ['GET', '/api/collab/tasks', undefined],
+          ['GET', '/api/collab/messages/pending', undefined],
+          ['POST', '/api/collab/messages/msg-1/ack', undefined],
+          ['POST', '/api/collab/messages', { targetServer: 'srv-priv-tgt', message: 'hello' }],
+        ] as const) {
+          const res = await app.request(url, {
+            method,
+            headers: daemonHeaders('srv-shared-src', tokSharedSrc),
+            ...(payload ? { body: JSON.stringify(payload) } : {}),
+          });
+          expect(res.status, `${shareCase.name} source ${method} ${url}`).toBe(403);
+          const json = await res.json() as { error: string };
+          expect(json.error).toBe(
+            url.includes('/messages/') || url.endsWith('/pending')
+              ? COLLAB_ERRORS.TARGET_SHARED_BLOCKED
+              : COLLAB_ERRORS.SOURCE_SHARED_BLOCKED,
+          );
+        }
+      }
+    }
+  });
+
+  it('refuses controlled node role, ambiguous server name, self-target, serverId query mismatch, and oversized >32 KiB bodies before DB write', async () => {
+    const ctx = makeCollabTestEnv();
+    const tokSrc = registerServer(ctx, { id: 'srv-src', name: 'laptop' });
+    const tokCtrl = registerServer(ctx, { id: 'srv-ctrl', name: 'ctrl', nodeRole: NODE_ROLE.CONTROLLED });
+    registerServer(ctx, { id: 'srv-dup-1', name: 'worker' });
+    registerServer(ctx, { id: 'srv-dup-2', name: 'Worker' });
+    registerServer(ctx, { id: 'srv-tgt', name: 'mac-mini' });
+
+    const app = buildApp(ctx.env);
+
+    // Controlled caller blocked 403
+    const ctrlRes = await app.request('/api/collab/targets', {
+      headers: daemonHeaders('srv-ctrl', tokCtrl),
+    });
+    expect(ctrlRes.status).toBe(403);
+
+    // Controlled target blocked 403
+    const ctrlTargetRes = await app.request('/api/collab/messages', {
+      method: 'POST',
+      headers: daemonHeaders('srv-src', tokSrc),
+      body: JSON.stringify({ targetServer: 'srv-ctrl', message: 'hi' }),
+    });
+    expect(ctrlTargetRes.status).toBe(403);
+    expect((await ctrlTargetRes.json() as { error: string }).error).toBe(COLLAB_ERRORS.CONTROLLED_BLOCKED);
+
+    // Ambiguous target server name -> 409
+    const ambigRes = await app.request('/api/collab/messages', {
+      method: 'POST',
+      headers: daemonHeaders('srv-src', tokSrc),
+      body: JSON.stringify({ targetServer: 'worker', message: 'hi' }),
+    });
+    expect(ambigRes.status).toBe(409);
+    expect((await ambigRes.json() as { error: string }).error).toBe(COLLAB_ERRORS.TARGET_AMBIGUOUS);
+
+    // Self-target -> 400
+    const selfRes = await app.request('/api/collab/messages', {
+      method: 'POST',
+      headers: daemonHeaders('srv-src', tokSrc),
+      body: JSON.stringify({ targetServer: 'srv-src', message: 'hi' }),
+    });
+    expect(selfRes.status).toBe(400);
+
+    // Query ?serverId mismatch -> 400
+    const mismatchRes = await app.request('/api/collab/messages?serverId=srv-other', {
+      method: 'POST',
+      headers: daemonHeaders('srv-src', tokSrc),
+      body: JSON.stringify({ targetServer: 'srv-tgt', message: 'hi' }),
+    });
+    expect(mismatchRes.status).toBe(400);
+
+    // Body > 32 KiB rejected BEFORE DB insert
+    const hugeBody = 'x'.repeat(COLLAB_LIMITS.MAX_BODY_BYTES + 1);
+    const largeRes = await app.request('/api/collab/messages', {
+      method: 'POST',
+      headers: daemonHeaders('srv-src', tokSrc),
+      body: JSON.stringify({ targetServer: 'srv-tgt', message: hugeBody }),
+    });
+    expect(largeRes.status).toBe(400);
+    expect((await largeRes.json() as { error: string }).error).toBe(COLLAB_ERRORS.BODY_TOO_LARGE);
+    expect(ctx.messages.size).toBe(0);
+  });
+
+  it('auto-resolves unique project Brain, fails closed on ambiguous Brain sessions, dispatches over WS / offline queue / PG notify, dedups idempotencyKey, and drains/acks cleanly', async () => {
+    const ctx = makeCollabTestEnv();
+    const now = Date.now();
+    const tokSrc = registerServer(ctx, { id: 'srv-src', name: 'laptop', status: 'online', heartbeatAt: now });
+    const tokTgt = registerServer(ctx, { id: 'srv-tgt', name: 'mac-mini', status: 'online', heartbeatAt: now });
+
+    ctx.sessions.push(
+      {
+        server_id: 'srv-tgt',
+        name: 'deck_codedeck_brain',
+        project_name: 'codedeck',
+        project_dir: '/repo/codedeck',
+        label: 'Brain',
+        role: 'brain',
+        agent_type: 'claude-code',
+        state: 'idle',
+        created_at: 1,
+      },
+      {
+        server_id: 'srv-tgt',
+        name: 'deck_dup_brain_1',
+        project_name: 'dup-proj',
+        project_dir: '/repo/dup-proj',
+        label: 'B1',
+        role: 'brain',
+        agent_type: 'claude-code',
+        state: 'idle',
+        created_at: 2,
+      },
+      {
+        server_id: 'srv-tgt',
+        name: 'deck_dup_brain_2',
+        project_name: 'dup-proj',
+        project_dir: '/repo/dup-proj',
+        label: 'B2',
+        role: 'brain',
+        agent_type: 'claude-code',
+        state: 'idle',
+        created_at: 3,
+      },
+    );
+
+    const app = buildApp(ctx.env);
+
+    // 1. Ambiguous project Brain returns 409 with candidates:
+    const ambigSessionRes = await app.request('/api/collab/messages', {
+      method: 'POST',
+      headers: daemonHeaders('srv-src', tokSrc),
+      body: JSON.stringify({ targetServer: 'mac-mini', fromProject: 'dup-proj', message: 'check ambiguity' }),
+    });
+    expect(ambigSessionRes.status).toBe(409);
+    const ambigJson = await ambigSessionRes.json() as { error: string; candidates: Array<{ name: string }> };
+    expect(ambigJson.error).toBe(COLLAB_ERRORS.SESSION_AMBIGUOUS);
+    expect(ambigJson.candidates.map((c) => c.name)).toEqual(['deck_dup_brain_1', 'deck_dup_brain_2']);
+
+    // 2. Unmatched project returns 404:
+    const missingProjRes = await app.request('/api/collab/messages', {
+      method: 'POST',
+      headers: daemonHeaders('srv-src', tokSrc),
+      body: JSON.stringify({ targetServer: 'mac-mini', fromProject: 'nonexistent', message: 'check missing' }),
+    });
+    expect(missingProjRes.status).toBe(404);
+    expect((await missingProjRes.json() as { error: string }).error).toBe(COLLAB_ERRORS.SESSION_NOT_FOUND);
+
+    // 3. Connected local WsBridge dispatches immediately by server name & unique project Brain:
+    const tgtConn = await attachMockDaemonBridge(ctx, 'srv-tgt', tokTgt) as {
+      sent: Array<Record<string, unknown>>;
+      close: () => void;
+      emitAck: (messageId: string) => void;
+    };
+    const sentFrames = tgtConn.sent;
+    const dispatchRes = await app.request('/api/collab/messages?serverId=srv-tgt', {
+      method: 'POST',
+      headers: daemonHeaders('srv-src', tokSrc),
+      body: JSON.stringify({
+        targetServer: 'mac-mini',
+        fromSession: 'deck_laptop_brain',
+        fromProject: 'codedeck',
+        correlationId: 'corr-123',
+        idempotencyKey: 'idem-123',
+        message: 'Please run CI tests on mac-mini',
+      }),
+    });
+    expect(dispatchRes.status).toBe(201);
+    const dispatchJson = await dispatchRes.json() as {
+      ok: boolean;
+      status: string;
+      messageId: string;
+      correlationId: string;
+      toServerId: string;
+      toSession: string;
+    };
+    expect(dispatchJson.ok).toBe(true);
+    expect(dispatchJson.status).toBe('dispatched');
+    expect(dispatchJson.toServerId).toBe('srv-tgt');
+    expect(dispatchJson.toSession).toBe('deck_codedeck_brain');
+    expect(dispatchJson.correlationId).toBe('corr-123');
+    expect(sentFrames.filter((f) => f.type === COLLAB_WS_MSG.DELIVER)).toHaveLength(1);
+
+    // 4. Ack via WS inbound handler transitions status to delivered:
+    tgtConn.emitAck(dispatchJson.messageId);
+    await new Promise((r) => setTimeout(r, 30));
+    expect(ctx.messages.get(dispatchJson.messageId)?.status).toBe('delivered');
+
+    // 5. Idempotency replay returns same messageId with deduplicated=true and does NOT re-send delivered msg:
+    const replayRes = await app.request('/api/collab/messages', {
+      method: 'POST',
+      headers: daemonHeaders('srv-src', tokSrc),
+      body: JSON.stringify({
+        targetServer: 'mac-mini',
+        fromProject: 'codedeck',
+        idempotencyKey: 'idem-123',
+        message: 'Please run CI tests on mac-mini',
+      }),
+    });
+    expect(replayRes.status).toBe(200);
+    const replayJson = await replayRes.json() as { messageId: string; deduplicated?: boolean; status: string };
+    expect(replayJson.messageId).toBe(dispatchJson.messageId);
+    expect(replayJson.deduplicated).toBe(true);
+    expect(replayJson.status).toBe('dispatched');
+    expect(sentFrames.filter((f) => f.type === COLLAB_WS_MSG.DELIVER)).toHaveLength(1);
+
+    // 6. Disconnected target queues offline + publishes PG NOTIFY; cross-pod handler delivers on pod holding socket:
+    tgtConn.close();
+    ctx.servers.get('srv-tgt')!.status = 'offline';
+    ctx.servers.get('srv-tgt')!.last_heartbeat_at = now - 3600_000;
+
+    const notifySpy = vi.spyOn(daemonPodRebalancer, 'publishCollabNotify').mockResolvedValue(true);
+    const offlineRes = await app.request('/api/collab/messages', {
+      method: 'POST',
+      headers: daemonHeaders('srv-src', tokSrc),
+      body: JSON.stringify({
+        targetServer: 'srv-tgt',
+        targetSession: 'deck_codedeck_brain',
+        message: 'Queued offline message',
+      }),
+    });
+    expect(offlineRes.status).toBe(201);
+    const offlineJson = await offlineRes.json() as { status: string; messageId: string };
+    expect(offlineJson.status).toBe('queued_offline');
+    expect(notifySpy).toHaveBeenCalledWith(ctx.env.DB, {
+      messageId: offlineJson.messageId,
+      toServerId: 'srv-tgt',
+    });
+
+    // Inject an expired pending message directly into DB — should NOT be returned or drained:
+    ctx.messages.set('msg-expired', {
+      id: 'msg-expired',
+      user_id: 'user-1',
+      from_server_id: 'srv-src',
+      from_server_name: 'laptop',
+      from_session: 'deck_laptop_brain',
+      from_project: 'codedeck',
+      to_server_id: 'srv-tgt',
+      to_session: 'deck_codedeck_brain',
+      to_project: 'codedeck',
+      correlation_id: 'corr-expired',
+      reply_to_message_id: null,
+      idempotency_key: null,
+      body: 'Expired msg',
+      status: 'pending',
+      created_at: now - 10_000,
+      delivered_at: null,
+      expires_at: now - 1000,
+    });
+
+    // 7. Pending HTTP list omits expired + delivered messages:
+    const pendingRes = await app.request('/api/collab/messages/pending', {
+      headers: daemonHeaders('srv-tgt', tokTgt),
+    });
+    expect(pendingRes.status).toBe(200);
+    const pendingJson = await pendingRes.json() as { messages: Array<{ messageId: string }> };
+    expect(pendingJson.messages.map((m) => m.messageId)).toEqual([offlineJson.messageId]);
+
+    // 8. Reconnect bridge automatically drains pending non-expired message + explicit deliverPendingCollabMessageOnPod works:
+    const tgtConn2 = await attachMockDaemonBridge(ctx, 'srv-tgt', tokTgt);
+    const targetDeliverFrames = tgtConn2.sent.filter((f) => f.type === COLLAB_WS_MSG.DELIVER);
+    expect(targetDeliverFrames.length).toBeGreaterThanOrEqual(1);
+    const podDelivered = await deliverPendingCollabMessageOnPod(ctx.env.DB, offlineJson.messageId, 'srv-tgt');
+    expect(podDelivered).toBe(true);
+    const drained = await drainPendingCollabMessagesForServer(ctx.env.DB, 'srv-tgt');
+    expect(drained).toBe(1);
+    expect(tgtConn2.sent.filter((f) => f.type === COLLAB_WS_MSG.DELIVER).length).toBeGreaterThanOrEqual(3);
+
+    // 9. HTTP ACK marks delivered and subsequent pending list is empty:
+    const ackRes = await app.request(`/api/collab/messages/${offlineJson.messageId}/ack`, {
+      method: 'POST',
+      headers: daemonHeaders('srv-tgt', tokTgt),
+    });
+    expect(ackRes.status).toBe(200);
+    expect((await ackRes.json() as { status: string }).status).toBe('delivered');
+
+    const pendingAfterAck = await app.request('/api/collab/messages/pending', {
+      headers: daemonHeaders('srv-tgt', tokTgt),
+    });
+    expect((await pendingAfterAck.json() as { messages: unknown[] }).messages).toHaveLength(0);
+
+    // 10. Non-existent messageId ACK returns 404:
+    const missingAckRes = await app.request('/api/collab/messages/does-not-exist/ack', {
+      method: 'POST',
+      headers: daemonHeaders('srv-tgt', tokTgt),
+    });
+    expect(missingAckRes.status).toBe(404);
+  });
+});

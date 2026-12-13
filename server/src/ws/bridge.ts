@@ -55,6 +55,7 @@ import {
 import { AGENT_SKILLS_MESSAGE_PREFIX, AGENT_SKILLS_MSG } from '../../../shared/agent-skills.js';
 import { AGENT_MCP_MESSAGE_PREFIX, AGENT_MCP_MSG } from '../../../shared/agent-mcp.js';
 import { CLOUD_DOC_AUTO_SUMMARY_WS } from '../../../shared/cloud-docs.js';
+import { COLLAB_LIMITS, COLLAB_WS_MSG, type CollabDeliverFrame } from '../../../shared/cross-server-collab.js';
 import { ControlledBrowserReadGate } from './controlled-browser-read-gate.js';
 import { DaemonRequestTracker } from './daemon-request-tracker.js';
 import { CommandAckOriginRouter } from './command-ack-origin-router.js';
@@ -4328,6 +4329,18 @@ export class WsBridge {
     WsBridge.remoteDesktopReconnectRevalidator = revalidator;
   }
 
+  private static collabBridgeHandlers: {
+    drainPending: (db: Database, serverId: string, generation: number) => Promise<number>;
+    ackMessage: (db: Database, messageId: string, toServerId: string) => Promise<unknown>;
+  } | null = null;
+
+  static setCollabBridgeHandlers(handlers: {
+    drainPending: (db: Database, serverId: string, generation: number) => Promise<number>;
+    ackMessage: (db: Database, messageId: string, toServerId: string) => Promise<unknown>;
+  } | null): void {
+    WsBridge.collabBridgeHandlers = handlers;
+  }
+
   /** Deliver one durable privacy command only through the currently
    * authenticated, generation-bound daemon channel. It is never queued or
    * replayed onto a replacement generation. */
@@ -8012,6 +8025,13 @@ export class WsBridge {
               logger.warn({ error, serverId: this.serverId }, 'Initial capability snapshot failed');
             }
           })());
+          postAuthTasks.push((async () => {
+            try {
+              await WsBridge.collabBridgeHandlers?.drainPending(db, this.serverId, connectionGeneration);
+            } catch (error) {
+              logger.warn({ error, serverId: this.serverId }, 'Initial cross-server collab drain failed');
+            }
+          })());
         }
         if (postAuthTasks.length > 0) {
           await Promise.all(postAuthTasks);
@@ -8657,6 +8677,25 @@ export class WsBridge {
       if (msg.type === P2P_WORKFLOW_MSG.DAEMON_HELLO) {
         this.handleDaemonP2pWorkflowHello(msg);
         this.sendToDaemon(JSON.stringify({ type: SESSION_INCOGNITO_SERVER_READY }));
+        return;
+      }
+
+      if (msg.type === COLLAB_WS_MSG.ACK) {
+        if (
+          db
+          && this.daemonWs === ws
+          && this.daemonGeneration === connectionGeneration
+          && this.authenticated
+          && this.daemonNodeRole === NODE_ROLE.FULL
+          && typeof msg.messageId === 'string'
+        ) {
+          const messageId = msg.messageId.trim();
+          if (messageId && messageId.length <= COLLAB_LIMITS.MAX_ID_CHARS) {
+            void WsBridge.collabBridgeHandlers?.ackMessage(db, messageId, this.serverId).catch((err) => {
+              logger.warn({ err, messageId, serverId: this.serverId }, 'Collab WS ACK failed');
+            });
+          }
+        }
         return;
       }
 
@@ -17424,6 +17463,21 @@ export class WsBridge {
     }
     try {
       this.daemonWs.send(JSON.stringify(message));
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  /** Deliver an eligible same-account cross-server collaboration frame to the live FULL daemon socket. */
+  trySendCollabDeliver(frame: CollabDeliverFrame, expectedGeneration?: number): boolean {
+    if (!this.daemonWs || !this.authenticated || this.daemonWs.readyState !== WebSocket.OPEN) return false;
+    if (expectedGeneration !== undefined && this.daemonGeneration !== expectedGeneration) return false;
+    if (this.daemonNodeRole === NODE_ROLE.CONTROLLED || this.daemonClaimState === SERVER_CLAIM_STATE.UNCLAIMED) {
+      return false;
+    }
+    try {
+      this.daemonWs.send(JSON.stringify(frame));
       return true;
     } catch {
       return false;

@@ -6,6 +6,7 @@ import { MESSAGE_PIN_MCP_TOOLS } from './message-pins.js';
 import { P2P_MCP_TOOL_NAME_LIST } from './p2p-mcp-tools.js';
 import { REMOTE_EXEC_MAX_TIMEOUT_MS } from './remote-exec.js';
 import { VOICE_HOTWORDS_MCP_TOOLS } from './voice-hotwords.js';
+import { COLLAB_MCP_TOOL_NAME_LIST } from './cross-server-collab.js';
 export {
   MCP_TOOL_DISCOVERY_DESCRIPTION,
   MCP_TOOL_DISCOVERY_REFRESH_INSTRUCTIONS,
@@ -188,6 +189,12 @@ export const MCP_TOOL_GROUPS: readonly McpToolGroupDefinition[] = Object.freeze(
     aliases: Object.freeze(['team', 'discussion', 'team discussion', 'p2p discussion', '团队讨论']),
     summary: 'Start, inspect, list, and cancel Team P2P multi-agent discussions (p2p_start, p2p_status, p2p_list, p2p_cancel).',
     tools: Object.freeze([...P2P_MCP_TOOL_NAME_LIST]),
+  }),
+  Object.freeze({
+    id: 'collab',
+    aliases: Object.freeze(['cross server', 'cross machine', 'collab', '跨机器', '跨server', '跨机协作']),
+    summary: 'Discover private same-account servers/tasks and send cross-machine messages (collab_list_targets, collab_list_tasks, collab_send).',
+    tools: Object.freeze([...COLLAB_MCP_TOOL_NAME_LIST]),
   }),
 ]);
 

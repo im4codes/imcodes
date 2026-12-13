@@ -38,6 +38,8 @@ import { ServerLink, setServerLinkDisconnectSecurityHandler, setServerLinkReconn
 import { DaemonRemoteDesktop } from './remote-desktop-daemon.js';
 import { closeDaemonRemoteDesktop, refreshDaemonRemoteDesktop, setDaemonRemoteDesktop } from './remote-desktop-registry.js';
 import { handleWebCommand, closeDaemonPortForwards, pushSessionModelProjection, setRouterContext, refreshCodexQuotaMetadata, refreshClaudeSdkSubQuotaMetadata, refreshAgyQuotaMetadataForSessions, refreshGrokQuotaMetadataForSessions, refreshMuseQuotaMetadataForSessions } from './command-handler.js';
+import { COLLAB_WS_MSG } from '../../shared/cross-server-collab.js';
+import { drainPendingCollabOnReconnect, handleCollabDeliverFrame } from './collab-inbound.js';
 import { dispatchSessionMessageByName } from './session-dispatch.js';
 import { dispatchReadyAuditSweep } from './send-tool.js';
 import { initFileTransfer, startCleanupTimer } from './file-transfer-handler.js';
@@ -1266,6 +1268,7 @@ export async function startup(): Promise<DaemonContext> {
       resyncTransportSessionStatesAfterLinkRestore();
       sessionPersistQueue?.flushOnReconnect();
       void reconcileDurableTransportQueues();
+      void drainPendingCollabOnReconnect(serverLink ?? null);
       // Sub-sessions need the same treatment.
       //
       // The server drops its `activeSubSessions` map when the daemon socket
@@ -1318,6 +1321,10 @@ export async function startup(): Promise<DaemonContext> {
         void capabilitySyncHandler.handle(msg);
         return;
       }
+      if (type === COLLAB_WS_MSG.DELIVER) {
+        void handleCollabDeliverFrame(msg, serverLink!);
+        return;
+      }
       handleWebCommand(msg, serverLink!);
     });
     serverLink.onBinaryMessage((data) => {
@@ -1357,6 +1364,7 @@ export async function startup(): Promise<DaemonContext> {
           if (P2P_TERMINAL_RUN_STATUSES.has(run.status)) continue;
           try { serverLink.send({ type: 'p2p.run_save', run: serializeP2pRun(run) }); } catch { /* ignore */ }
         }
+        void drainPendingCollabOnReconnect(serverLink ?? null);
         // Re-sync all sub-sessions (including idle ones) so server DB and
         // frontend stay in sync. The previous `state === 'running'` filter
         // left idle sub-sessions with `state: 'unknown'` in the web sidebar

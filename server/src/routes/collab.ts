@@ -1,0 +1,869 @@
+import { randomUUID } from 'node:crypto';
+import { Hono } from 'hono';
+import type { Database } from '../db/client.js';
+import type { Env } from '../env.js';
+import { authenticateDaemonServer, daemonAuthFailure } from '../security/daemon-auth.js';
+import { isSharedOrContributedServer } from '../security/server-share-boundary.js';
+import { resolveEffectivePresenceState } from '../util/presence-route.js';
+import logger from '../util/logger.js';
+import { WsBridge } from '../ws/bridge.js';
+import { daemonPodRebalancer, setDefaultCollabNotifyHandler } from '../ws/daemon-pod-rebalance.js';
+import { NODE_ROLE } from '../../../shared/remote-exec.js';
+import {
+  COLLAB_ERRORS,
+  COLLAB_LIMITS,
+  COLLAB_MESSAGE_STATUS,
+  COLLAB_SEND_OUTCOMES,
+  COLLAB_WS_MSG,
+  collabUtf8ByteLength,
+  doesSessionMatchProject,
+  isEligibleCollabTargetSession,
+  normalizeCollabProjectName,
+  type CollabDeliverPayload,
+  type CollabErrorCode,
+  type CollabTargetServer,
+  type CollabTargetSession,
+  type CollabTaskSummary,
+} from '../../../shared/cross-server-collab.js';
+
+interface CollabServerRow {
+  id: string;
+  node_id?: string | null;
+  user_id: string;
+  name: string;
+  node_role?: string | null;
+  revoked_at?: number | null;
+  status: string;
+  last_heartbeat_at: number | null;
+}
+
+interface CollabSessionRow {
+  server_id: string;
+  name: string;
+  project_name: string;
+  project_dir: string;
+  label: string | null;
+  role: string;
+  agent_type: string;
+  state: string;
+}
+
+interface CollabTaskSummaryRow {
+  server_id: string;
+  task_id: string;
+  project_name: string;
+  brain_session: string;
+  brain_label: string;
+  title: string;
+  status: string;
+  round: number;
+  checklist_total: number;
+  checklist_implemented: number;
+  checklist_audited: number;
+  live_summary: string | null;
+  is_terminal: boolean | number;
+  needs_attention: boolean | number;
+  updated_at: number | string;
+}
+
+export interface CollabMessageRow {
+  id: string;
+  user_id: string;
+  from_server_id: string;
+  from_server_name: string;
+  from_session: string;
+  from_project: string;
+  to_server_id: string;
+  to_session: string;
+  to_project: string;
+  correlation_id: string;
+  reply_to_message_id: string | null;
+  idempotency_key: string | null;
+  body: string;
+  status: string;
+  created_at: number | string;
+  delivered_at: number | string | null;
+  expires_at: number | string;
+}
+
+export type ServerEligibilityResult =
+  | { ok: true; server: CollabServerRow }
+  | { ok: false; status: 403 | 404; error: CollabErrorCode; message: string };
+
+export function rowToCollabDeliverPayload(row: CollabMessageRow): CollabDeliverPayload {
+  return {
+    messageId: row.id,
+    correlationId: row.correlation_id,
+    replyToMessageId: row.reply_to_message_id ?? null,
+    fromServerId: row.from_server_id,
+    fromServerName: row.from_server_name,
+    fromSession: row.from_session,
+    fromProject: row.from_project ?? '',
+    toServerId: row.to_server_id,
+    toSession: row.to_session,
+    toProject: row.to_project ?? '',
+    body: row.body,
+    createdAt: Number(row.created_at),
+    expiresAt: Number(row.expires_at),
+  };
+}
+
+/**
+ * Fail-closed eligibility guard for same-account private cross-machine collaboration.
+ * Refuses any server that is controlled, revoked, owned by a different user, or exposed
+ * via server_shares / session_shares / sub_session_shares / multi-user machine_groups.
+ */
+export async function assertPrivateCollabServerEligible(
+  db: Database,
+  serverId: string,
+  userId: string,
+  roleInCheck: 'source' | 'target',
+  now = Date.now(),
+): Promise<ServerEligibilityResult> {
+  if (!serverId || !userId) {
+    return {
+      ok: false,
+      status: 404,
+      error: COLLAB_ERRORS.TARGET_NOT_FOUND,
+      message: 'Server not found',
+    };
+  }
+  const row = await db.queryOne<CollabServerRow>(
+    `SELECT id, node_id, user_id, name, node_role, revoked_at, status, last_heartbeat_at
+       FROM servers
+      WHERE id = $1
+      LIMIT 1`,
+    [serverId],
+  );
+  if (!row || row.revoked_at != null || row.user_id !== userId) {
+    return {
+      ok: false,
+      status: 404,
+      error: COLLAB_ERRORS.TARGET_NOT_FOUND,
+      message: 'Target private server not found',
+    };
+  }
+  if (row.node_role === NODE_ROLE.CONTROLLED) {
+    return {
+      ok: false,
+      status: 403,
+      error: COLLAB_ERRORS.CONTROLLED_BLOCKED,
+      message: 'Controlled nodes cannot participate in cross-machine collaboration',
+    };
+  }
+  if (await isSharedOrContributedServer(db, row.id, now)) {
+    return {
+      ok: false,
+      status: 403,
+      error: roleInCheck === 'source'
+        ? COLLAB_ERRORS.SOURCE_SHARED_BLOCKED
+        : COLLAB_ERRORS.TARGET_SHARED_BLOCKED,
+      message: roleInCheck === 'source'
+        ? 'Shared source devices cannot initiate cross-machine collaboration'
+        : 'Shared target devices cannot participate in cross-machine collaboration',
+    };
+  }
+  return { ok: true, server: row };
+}
+
+async function listEligiblePrivateServersForUser(
+  db: Database,
+  userId: string,
+  excludeServerId: string,
+  now = Date.now(),
+): Promise<CollabServerRow[]> {
+  const rows = await db.query<CollabServerRow>(
+    `SELECT id, node_id, user_id, name, node_role, revoked_at, status, last_heartbeat_at
+       FROM servers
+      WHERE user_id = $1
+        AND revoked_at IS NULL
+        AND (node_role IS NULL OR node_role <> $2)
+      ORDER BY created_at ASC`,
+    [userId, NODE_ROLE.CONTROLLED],
+  );
+  const eligible: CollabServerRow[] = [];
+  for (const row of rows) {
+    if (row.user_id !== userId) continue;
+    if (row.revoked_at != null) continue;
+    if (row.node_role === NODE_ROLE.CONTROLLED) continue;
+    if (row.id === excludeServerId) continue;
+    if (await isSharedOrContributedServer(db, row.id, now)) continue;
+    eligible.push(row);
+  }
+  return eligible;
+}
+
+async function resolveServerOnline(server: CollabServerRow, now: number): Promise<boolean> {
+  if (WsBridge.get(server.id).isDaemonConnected()) {
+    return true;
+  }
+  const presence = await resolveEffectivePresenceState({
+    serverId: server.id,
+    dbNodeId: server.node_id,
+    dbStatus: server.status,
+    dbLastHeartbeatAt: server.last_heartbeat_at,
+    now,
+  });
+  return presence.online;
+}
+
+function matchesServerFilter(server: CollabServerRow, filter: string | null): boolean {
+  if (!filter) return true;
+  if (server.id === filter) return true;
+  return server.name.trim().toLowerCase() === filter.toLowerCase();
+}
+
+async function resolvePrivateTargetServerByRef(
+  db: Database,
+  userId: string,
+  sourceServerId: string,
+  targetRef: string,
+  now = Date.now(),
+): Promise<
+  | { ok: true; server: CollabServerRow }
+  | { ok: false; status: 400 | 403 | 404 | 409; error: CollabErrorCode; message: string }
+> {
+  const rows = await db.query<CollabServerRow>(
+    `SELECT id, node_id, user_id, name, node_role, revoked_at, status, last_heartbeat_at
+       FROM servers
+      WHERE user_id = $1
+        AND revoked_at IS NULL`,
+    [userId],
+  );
+  const exactIdMatches = rows.filter((s) => s.user_id === userId && s.revoked_at == null && s.id === targetRef);
+  const matches = exactIdMatches.length > 0
+    ? exactIdMatches
+    : rows.filter((s) =>
+        s.user_id === userId
+        && s.revoked_at == null
+        && s.name.trim().toLowerCase() === targetRef.toLowerCase(),
+      );
+
+  if (matches.length === 0) {
+    return {
+      ok: false,
+      status: 404,
+      error: COLLAB_ERRORS.TARGET_NOT_FOUND,
+      message: `Target server "${targetRef}" not found`,
+    };
+  }
+  if (matches.length > 1) {
+    return {
+      ok: false,
+      status: 409,
+      error: COLLAB_ERRORS.TARGET_AMBIGUOUS,
+      message: `Multiple servers named "${targetRef}"; specify exact serverId`,
+    };
+  }
+  const candidate = matches[0]!;
+  if (candidate.id === sourceServerId) {
+    return {
+      ok: false,
+      status: 400,
+      error: COLLAB_ERRORS.INVALID_REQUEST,
+      message: 'targetServer must be a different server; use send_message for local sessions',
+    };
+  }
+  return assertPrivateCollabServerEligible(db, candidate.id, userId, 'target', now);
+}
+
+/** Deliver one persisted pending message directly if target daemon is connected on this pod. */
+export async function deliverPendingCollabMessageOnPod(
+  db: Database,
+  messageId: string,
+  toServerId: string,
+  now = Date.now(),
+): Promise<boolean> {
+  const bridge = WsBridge.get(toServerId);
+  if (!bridge.isDaemonConnected()) return false;
+  const row = await db.queryOne<CollabMessageRow>(
+    `SELECT *
+       FROM cross_server_collab_messages
+      WHERE id = $1
+        AND to_server_id = $2
+        AND status = $3
+        AND expires_at > $4
+      LIMIT 1`,
+    [messageId, toServerId, COLLAB_MESSAGE_STATUS.PENDING, now],
+  );
+  if (!row) return false;
+  const [sourceCheck, targetCheck] = await Promise.all([
+    assertPrivateCollabServerEligible(db, row.from_server_id, row.user_id, 'source', now),
+    assertPrivateCollabServerEligible(db, row.to_server_id, row.user_id, 'target', now),
+  ]);
+  if (!sourceCheck.ok || !targetCheck.ok) return false;
+  return bridge.trySendCollabDeliver({
+    type: COLLAB_WS_MSG.DELIVER,
+    message: rowToCollabDeliverPayload(row),
+  });
+}
+
+/** Drain pending non-expired messages on daemon WS auth/reconnect for eligible private servers. */
+export async function drainPendingCollabMessagesForServer(
+  db: Database,
+  serverId: string,
+  expectedGeneration?: number,
+  now = Date.now(),
+  limit = COLLAB_LIMITS.DEFAULT_PENDING_LIMIT,
+): Promise<number> {
+  const bridge = WsBridge.get(serverId);
+  if (!bridge.isDaemonConnected()) return 0;
+  const serverRow = await db.queryOne<CollabServerRow>(
+    `SELECT id, node_id, user_id, name, node_role, revoked_at, status, last_heartbeat_at
+       FROM servers
+      WHERE id = $1
+      LIMIT 1`,
+    [serverId],
+  );
+  if (!serverRow || serverRow.revoked_at != null || serverRow.node_role === NODE_ROLE.CONTROLLED) return 0;
+  if (await isSharedOrContributedServer(db, serverId, now)) return 0;
+
+  const rows = await db.query<CollabMessageRow>(
+    `SELECT *
+       FROM cross_server_collab_messages
+      WHERE to_server_id = $1
+        AND status = $2
+        AND expires_at > $3
+      ORDER BY created_at ASC
+      LIMIT $4`,
+    [serverId, COLLAB_MESSAGE_STATUS.PENDING, now, limit],
+  );
+  let sentCount = 0;
+  for (const row of rows) {
+    const srcOk = await assertPrivateCollabServerEligible(db, row.from_server_id, serverRow.user_id, 'source', now);
+    if (!srcOk.ok) continue;
+    const pushed = bridge.trySendCollabDeliver(
+      { type: COLLAB_WS_MSG.DELIVER, message: rowToCollabDeliverPayload(row) },
+      expectedGeneration,
+    );
+    if (!pushed) break;
+    sentCount += 1;
+  }
+  return sentCount;
+}
+
+export async function ackCollabMessage(
+  db: Database,
+  messageId: string,
+  toServerId: string,
+  now = Date.now(),
+): Promise<{ found: boolean; status?: string }> {
+  const updated = await db.queryOne<{ id: string; status: string }>(
+    `UPDATE cross_server_collab_messages
+        SET status = $1,
+            delivered_at = COALESCE(delivered_at, $2)
+      WHERE id = $3
+        AND to_server_id = $4
+      RETURNING id, status`,
+    [COLLAB_MESSAGE_STATUS.DELIVERED, now, messageId, toServerId],
+  );
+  if (!updated) return { found: false };
+  return { found: true, status: updated.status };
+}
+
+function parseQueryString(raw: string | undefined, maxChars: number): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  return trimmed.length > maxChars ? trimmed.slice(0, maxChars) : trimmed;
+}
+
+export const collabRoutes = new Hono<{ Bindings: Env }>();
+
+collabRoutes.get('/targets', async (c) => {
+  const authResult = await authenticateDaemonServer(c, null);
+  if (!authResult.ok) return daemonAuthFailure(c, authResult);
+  const { serverId, userId } = authResult.auth;
+
+  const now = Date.now();
+  const sourceCheck = await assertPrivateCollabServerEligible(c.env.DB, serverId, userId, 'source', now);
+  if (!sourceCheck.ok) {
+    return c.json({ error: sourceCheck.error, message: sourceCheck.message }, sourceCheck.status);
+  }
+
+  const sameProjectOnly = c.req.query('sameProjectOnly') !== 'false';
+  const includeOffline = c.req.query('includeOffline') !== 'false';
+  const explicitProject = parseQueryString(c.req.query('project'), COLLAB_LIMITS.MAX_PROJECT_CHARS);
+  const callerProject = parseQueryString(c.req.query('callerProject'), COLLAB_LIMITS.MAX_PROJECT_CHARS);
+  const serverFilter = parseQueryString(c.req.query('server'), COLLAB_LIMITS.MAX_SERVER_CHARS);
+  const effectiveProject = explicitProject ?? callerProject;
+  const filterByProject = Boolean(explicitProject || (sameProjectOnly && callerProject));
+
+  const servers = (await listEligiblePrivateServersForUser(c.env.DB, userId, serverId, now))
+    .filter((s) => matchesServerFilter(s, serverFilter));
+
+  const out: CollabTargetServer[] = [];
+  for (const server of servers) {
+    const online = await resolveServerOnline(server, now);
+    if (!includeOffline && !online) continue;
+
+    const rawSessions = await c.env.DB.query<CollabSessionRow>(
+      `SELECT server_id, name, project_name, project_dir, label, role, agent_type, state
+         FROM sessions
+        WHERE server_id = $1
+        ORDER BY created_at ASC`,
+      [server.id],
+    );
+    const sessions: CollabTargetSession[] = [];
+    for (const s of rawSessions) {
+      if (!isEligibleCollabTargetSession({ name: s.name, role: s.role, label: s.label })) continue;
+      const matchesProject = effectiveProject
+        ? doesSessionMatchProject({ projectName: s.project_name, projectDir: s.project_dir }, effectiveProject)
+        : false;
+      if (filterByProject && !matchesProject) continue;
+      sessions.push({
+        name: s.name,
+        projectName: s.project_name,
+        projectDir: s.project_dir ?? '',
+        role: s.role,
+        agentType: s.agent_type,
+        label: s.label ?? null,
+        state: s.state,
+        matchesProject,
+      });
+    }
+    if (filterByProject && sessions.length === 0) continue;
+
+    out.push({
+      serverId: server.id,
+      serverName: server.name,
+      online,
+      lastHeartbeatAt: server.last_heartbeat_at ?? null,
+      matchesProject: sessions.some((s) => s.matchesProject),
+      sessions,
+    });
+  }
+
+  return c.json({
+    ok: true,
+    sameProjectOnly: filterByProject,
+    filterProject: filterByProject ? effectiveProject : null,
+    servers: out,
+  });
+});
+
+collabRoutes.get('/tasks', async (c) => {
+  const authResult = await authenticateDaemonServer(c, null);
+  if (!authResult.ok) return daemonAuthFailure(c, authResult);
+  const { serverId, userId } = authResult.auth;
+
+  const now = Date.now();
+  const sourceCheck = await assertPrivateCollabServerEligible(c.env.DB, serverId, userId, 'source', now);
+  if (!sourceCheck.ok) {
+    return c.json({ error: sourceCheck.error, message: sourceCheck.message }, sourceCheck.status);
+  }
+
+  const sameProjectOnly = c.req.query('sameProjectOnly') !== 'false';
+  const explicitProject = parseQueryString(c.req.query('project'), COLLAB_LIMITS.MAX_PROJECT_CHARS);
+  const callerProject = parseQueryString(c.req.query('callerProject'), COLLAB_LIMITS.MAX_PROJECT_CHARS);
+  const serverFilter = parseQueryString(c.req.query('server'), COLLAB_LIMITS.MAX_SERVER_CHARS);
+  const taskStatus = c.req.query('status') === 'all' ? 'all' : 'open';
+  const rawLimit = Number(c.req.query('limit'));
+  const limit = Number.isInteger(rawLimit) && rawLimit >= 1
+    ? Math.min(rawLimit, COLLAB_LIMITS.MAX_TASK_LIMIT)
+    : COLLAB_LIMITS.DEFAULT_TASK_LIMIT;
+  const effectiveProject = explicitProject ?? callerProject;
+  const filterByProject = Boolean(explicitProject || (sameProjectOnly && callerProject));
+
+  const servers = (await listEligiblePrivateServersForUser(c.env.DB, userId, serverId, now))
+    .filter((s) => matchesServerFilter(s, serverFilter));
+  if (servers.length === 0) {
+    return c.json({
+      ok: true,
+      sameProjectOnly: filterByProject,
+      filterProject: filterByProject ? effectiveProject : null,
+      tasks: [],
+    });
+  }
+
+  const serverById = new Map(servers.map((s) => [s.id, s]));
+  const onlineById = new Map<string, boolean>();
+  await Promise.all(servers.map(async (s) => {
+    onlineById.set(s.id, await resolveServerOnline(s, now));
+  }));
+
+  const serverIds = servers.map((s) => s.id);
+  const sessionRows = await c.env.DB.query<CollabSessionRow>(
+    `SELECT server_id, name, project_name, project_dir, label, role, agent_type, state
+       FROM sessions
+      WHERE server_id = ANY($1::text[])`,
+    [serverIds],
+  );
+  const dirByServerSession = new Map<string, string>();
+  for (const s of sessionRows) {
+    dirByServerSession.set(`${s.server_id}\0${s.name}`, s.project_dir ?? '');
+  }
+
+  const taskRows = await c.env.DB.query<CollabTaskSummaryRow>(
+    `SELECT server_id, task_id, project_name, brain_session, brain_label, title,
+            status, round, checklist_total, checklist_implemented, checklist_audited,
+            live_summary, is_terminal, needs_attention, updated_at
+       FROM global_task_pair_summaries
+      WHERE server_id = ANY($1::text[])
+        ${taskStatus === 'open' ? 'AND is_terminal = FALSE' : ''}
+      ORDER BY updated_at DESC`,
+    [serverIds],
+  );
+
+  const tasks: CollabTaskSummary[] = [];
+  for (const row of taskRows) {
+    const server = serverById.get(row.server_id);
+    if (!server) continue;
+    const isTerminal = row.is_terminal === true || row.is_terminal === 1;
+    if (taskStatus === 'open' && isTerminal) continue;
+
+    const projectDir = dirByServerSession.get(`${row.server_id}\0${row.brain_session}`) ?? '';
+    const matchesProject = effectiveProject
+      ? doesSessionMatchProject({ projectName: row.project_name, projectDir }, effectiveProject)
+      : false;
+    if (filterByProject && !matchesProject) continue;
+
+    tasks.push({
+      serverId: row.server_id,
+      serverName: server.name,
+      online: onlineById.get(row.server_id) ?? false,
+      taskId: row.task_id,
+      projectName: row.project_name,
+      brainSession: row.brain_session,
+      brainLabel: row.brain_label,
+      title: row.title,
+      status: row.status,
+      round: Number(row.round) || 0,
+      checklistTotal: Number(row.checklist_total) || 0,
+      checklistImplemented: Number(row.checklist_implemented) || 0,
+      checklistAudited: Number(row.checklist_audited) || 0,
+      liveSummary: row.live_summary ?? null,
+      needsAttention: row.needs_attention === true || row.needs_attention === 1,
+      isTerminal,
+      updatedAt: Number(row.updated_at) || 0,
+      matchesProject,
+    });
+    if (tasks.length >= limit) break;
+  }
+
+  return c.json({
+    ok: true,
+    sameProjectOnly: filterByProject,
+    filterProject: filterByProject ? effectiveProject : null,
+    tasks,
+  });
+});
+
+collabRoutes.post('/messages', async (c) => {
+  const authResult = await authenticateDaemonServer(c, null);
+  if (!authResult.ok) return daemonAuthFailure(c, authResult);
+  const { serverId, userId } = authResult.auth;
+
+  const now = Date.now();
+  const sourceCheck = await assertPrivateCollabServerEligible(c.env.DB, serverId, userId, 'source', now);
+  if (!sourceCheck.ok) {
+    return c.json({ error: sourceCheck.error, message: sourceCheck.message }, sourceCheck.status);
+  }
+
+  let body: Record<string, unknown>;
+  try {
+    const parsed = await c.req.json();
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return c.json({ error: COLLAB_ERRORS.INVALID_REQUEST, message: 'Request body must be an object' }, 400);
+    }
+    body = parsed as Record<string, unknown>;
+  } catch {
+    return c.json({ error: COLLAB_ERRORS.INVALID_REQUEST, message: 'Invalid JSON body' }, 400);
+  }
+
+  const queryServerId = parseQueryString(c.req.query('serverId'), COLLAB_LIMITS.MAX_SERVER_CHARS);
+  const bodyTarget = parseQueryString(
+    typeof body.targetServer === 'string' ? body.targetServer : typeof body.toServerId === 'string' ? body.toServerId : undefined,
+    COLLAB_LIMITS.MAX_SERVER_CHARS,
+  );
+  const targetRef = bodyTarget ?? queryServerId;
+  if (!targetRef) {
+    return c.json({ error: COLLAB_ERRORS.INVALID_REQUEST, message: 'targetServer is required' }, 400);
+  }
+
+  const rawBody = typeof body.message === 'string' ? body.message : typeof body.body === 'string' ? body.body : '';
+  if (!rawBody.trim()) {
+    return c.json({ error: COLLAB_ERRORS.INVALID_REQUEST, message: 'message must be non-empty' }, 400);
+  }
+  if (collabUtf8ByteLength(rawBody) > COLLAB_LIMITS.MAX_BODY_BYTES) {
+    return c.json(
+      { error: COLLAB_ERRORS.BODY_TOO_LARGE, message: `message exceeds ${COLLAB_LIMITS.MAX_BODY_BYTES} byte limit` },
+      400,
+    );
+  }
+
+  const fromSession = parseQueryString(
+    typeof body.fromSession === 'string' ? body.fromSession : undefined,
+    COLLAB_LIMITS.MAX_SESSION_CHARS,
+  ) ?? 'daemon';
+  const fromProject = parseQueryString(
+    typeof body.fromProject === 'string' ? body.fromProject : undefined,
+    COLLAB_LIMITS.MAX_PROJECT_CHARS,
+  ) ?? '';
+  const requestedProject = parseQueryString(
+    typeof body.project === 'string' ? body.project : undefined,
+    COLLAB_LIMITS.MAX_PROJECT_CHARS,
+  ) ?? (fromProject || null);
+  const requestedSession = parseQueryString(
+    typeof body.targetSession === 'string' ? body.targetSession : typeof body.toSession === 'string' ? body.toSession : undefined,
+    COLLAB_LIMITS.MAX_SESSION_CHARS,
+  );
+  const correlationInput = parseQueryString(
+    typeof body.correlationId === 'string' ? body.correlationId : undefined,
+    COLLAB_LIMITS.MAX_ID_CHARS,
+  );
+  const replyToMessageId = parseQueryString(
+    typeof body.replyToMessageId === 'string' ? body.replyToMessageId : undefined,
+    COLLAB_LIMITS.MAX_ID_CHARS,
+  );
+  const idempotencyKey = parseQueryString(
+    typeof body.idempotencyKey === 'string' ? body.idempotencyKey : undefined,
+    COLLAB_LIMITS.MAX_ID_CHARS,
+  );
+
+  const targetResult = await resolvePrivateTargetServerByRef(c.env.DB, userId, serverId, targetRef, now);
+  if (!targetResult.ok) {
+    return c.json({ error: targetResult.error, message: targetResult.message }, targetResult.status);
+  }
+  const targetServer = targetResult.server;
+  if (
+    queryServerId
+    && queryServerId !== targetServer.id
+    && queryServerId.trim().toLowerCase() !== targetServer.name.trim().toLowerCase()
+  ) {
+    return c.json(
+      { error: COLLAB_ERRORS.INVALID_REQUEST, message: 'serverId query does not match resolved targetServer' },
+      400,
+    );
+  }
+
+  const rawSessions = await c.env.DB.query<CollabSessionRow>(
+    `SELECT server_id, name, project_name, project_dir, label, role, agent_type, state
+       FROM sessions
+      WHERE server_id = $1
+      ORDER BY created_at ASC`,
+    [targetServer.id],
+  );
+  const eligibleSessions = rawSessions.filter((s) =>
+    isEligibleCollabTargetSession({ name: s.name, role: s.role, label: s.label }),
+  );
+
+  let resolvedSession: CollabSessionRow | undefined;
+  if (requestedSession) {
+    resolvedSession = eligibleSessions.find((s) => s.name === requestedSession);
+    if (!resolvedSession) {
+      return c.json(
+        { error: COLLAB_ERRORS.SESSION_NOT_FOUND, message: `Session "${requestedSession}" not found on server "${targetServer.name}"` },
+        404,
+      );
+    }
+  } else {
+    const projectMatches = requestedProject
+      ? eligibleSessions.filter((s) =>
+          doesSessionMatchProject({ projectName: s.project_name, projectDir: s.project_dir }, requestedProject),
+        )
+      : eligibleSessions;
+    const brainMatches = projectMatches.filter((s) => s.role === 'brain' || s.name.endsWith('_brain'));
+    if (brainMatches.length === 1) {
+      resolvedSession = brainMatches[0];
+    } else if (brainMatches.length > 1) {
+      return c.json({
+        error: COLLAB_ERRORS.SESSION_AMBIGUOUS,
+        message: `Multiple Brain sessions matched on server "${targetServer.name}" (${brainMatches.map((s) => s.name).join(', ')}); pass targetSession explicitly`,
+        candidates: brainMatches.map((s) => ({ name: s.name, projectName: s.project_name, projectDir: s.project_dir })),
+      }, 409);
+    } else if (projectMatches.length > 1) {
+      return c.json({
+        error: COLLAB_ERRORS.SESSION_AMBIGUOUS,
+        message: `Multiple sessions matched on server "${targetServer.name}" (${projectMatches.map((s) => s.name).join(', ')}); pass targetSession explicitly`,
+        candidates: projectMatches.map((s) => ({ name: s.name, projectName: s.project_name, projectDir: s.project_dir })),
+      }, 409);
+    } else {
+      return c.json({
+        error: COLLAB_ERRORS.SESSION_NOT_FOUND,
+        message: requestedProject
+          ? `No Brain session matching project "${requestedProject}" found on server "${targetServer.name}"`
+          : `No Brain session found on server "${targetServer.name}"`,
+        ...(projectMatches.length === 1 ? {
+          candidates: projectMatches.map((s) => ({ name: s.name, projectName: s.project_name, projectDir: s.project_dir })),
+        } : {}),
+      }, 404);
+    }
+  }
+
+  const toProject = normalizeCollabProjectName(resolvedSession.project_name)
+    ? resolvedSession.project_name.trim()
+    : (requestedProject ?? '');
+  const messageId = randomUUID();
+  const correlationId = correlationInput ?? messageId;
+  const expiresAt = now + COLLAB_LIMITS.DEFAULT_MESSAGE_TTL_MS;
+
+  let persistedRow: CollabMessageRow | null = null;
+  let deduplicated = false;
+  if (idempotencyKey) {
+    const existing = await c.env.DB.queryOne<CollabMessageRow>(
+      `SELECT *
+         FROM cross_server_collab_messages
+        WHERE from_server_id = $1
+          AND idempotency_key = $2
+        LIMIT 1`,
+      [serverId, idempotencyKey],
+    );
+    if (existing) {
+      persistedRow = existing;
+      deduplicated = true;
+    }
+  }
+
+  if (!persistedRow) {
+    const inserted = await c.env.DB.queryOne<CollabMessageRow>(
+      `INSERT INTO cross_server_collab_messages (
+         id, user_id, from_server_id, from_server_name, from_session, from_project,
+         to_server_id, to_session, to_project, correlation_id, reply_to_message_id,
+         idempotency_key, body, status, created_at, expires_at
+       ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
+       ON CONFLICT (from_server_id, idempotency_key) WHERE idempotency_key IS NOT NULL DO NOTHING
+       RETURNING *`,
+      [
+        messageId,
+        userId,
+        serverId,
+        sourceCheck.server.name,
+        fromSession,
+        fromProject,
+        targetServer.id,
+        resolvedSession.name,
+        toProject,
+        correlationId,
+        replyToMessageId,
+        idempotencyKey,
+        rawBody,
+        COLLAB_MESSAGE_STATUS.PENDING,
+        now,
+        expiresAt,
+      ],
+    );
+    if (inserted) {
+      persistedRow = inserted;
+    } else if (idempotencyKey) {
+      persistedRow = await c.env.DB.queryOne<CollabMessageRow>(
+        `SELECT *
+           FROM cross_server_collab_messages
+          WHERE from_server_id = $1
+            AND idempotency_key = $2
+          LIMIT 1`,
+        [serverId, idempotencyKey],
+      );
+      deduplicated = Boolean(persistedRow);
+    }
+  }
+
+  if (!persistedRow) {
+    return c.json({ error: COLLAB_ERRORS.INVALID_REQUEST, message: 'Failed to persist collab message' }, 500);
+  }
+
+  const payload = rowToCollabDeliverPayload(persistedRow);
+  const localBridge = WsBridge.get(persistedRow.to_server_id);
+  let dispatched = false;
+  if (persistedRow.status === COLLAB_MESSAGE_STATUS.DELIVERED) {
+    dispatched = true;
+  } else if (localBridge.isDaemonConnected()) {
+    dispatched = localBridge.trySendCollabDeliver({ type: COLLAB_WS_MSG.DELIVER, message: payload });
+  } else {
+    const online = await resolveServerOnline(targetServer, now);
+    await daemonPodRebalancer.publishCollabNotify(c.env.DB, {
+      messageId: persistedRow.id,
+      toServerId: persistedRow.to_server_id,
+    }).catch((err) => {
+      logger.warn({ err, messageId: persistedRow!.id, toServerId: persistedRow!.to_server_id }, 'collab notify publish failed');
+    });
+    dispatched = online;
+  }
+
+  return c.json({
+    ok: true,
+    status: dispatched ? COLLAB_SEND_OUTCOMES.DISPATCHED : COLLAB_SEND_OUTCOMES.QUEUED_OFFLINE,
+    messageId: persistedRow.id,
+    correlationId: persistedRow.correlation_id,
+    toServerId: persistedRow.to_server_id,
+    toSession: persistedRow.to_session,
+    ...(deduplicated ? { deduplicated: true } : {}),
+  }, deduplicated ? 200 : 201);
+});
+
+collabRoutes.get('/messages/pending', async (c) => {
+  const authResult = await authenticateDaemonServer(c, null);
+  if (!authResult.ok) return daemonAuthFailure(c, authResult);
+  const { serverId, userId } = authResult.auth;
+
+  const now = Date.now();
+  const targetCheck = await assertPrivateCollabServerEligible(c.env.DB, serverId, userId, 'target', now);
+  if (!targetCheck.ok) {
+    return c.json({ error: targetCheck.error, message: targetCheck.message }, targetCheck.status);
+  }
+
+  const rawLimit = Number(c.req.query('limit'));
+  const limit = Number.isInteger(rawLimit) && rawLimit >= 1
+    ? Math.min(rawLimit, COLLAB_LIMITS.MAX_PENDING_LIMIT)
+    : COLLAB_LIMITS.DEFAULT_PENDING_LIMIT;
+
+  const rows = await c.env.DB.query<CollabMessageRow>(
+    `SELECT *
+       FROM cross_server_collab_messages
+      WHERE to_server_id = $1
+        AND status = $2
+        AND expires_at > $3
+      ORDER BY created_at ASC
+      LIMIT $4`,
+    [serverId, COLLAB_MESSAGE_STATUS.PENDING, now, limit],
+  );
+
+  const messages: CollabDeliverPayload[] = [];
+  for (const row of rows) {
+    const srcOk = await assertPrivateCollabServerEligible(c.env.DB, row.from_server_id, userId, 'source', now);
+    if (!srcOk.ok) continue;
+    messages.push(rowToCollabDeliverPayload(row));
+  }
+
+  return c.json({ ok: true, messages });
+});
+
+collabRoutes.post('/messages/:messageId/ack', async (c) => {
+  const authResult = await authenticateDaemonServer(c, null);
+  if (!authResult.ok) return daemonAuthFailure(c, authResult);
+  const { serverId, userId } = authResult.auth;
+
+  const now = Date.now();
+  const targetCheck = await assertPrivateCollabServerEligible(c.env.DB, serverId, userId, 'target', now);
+  if (!targetCheck.ok) {
+    return c.json({ error: targetCheck.error, message: targetCheck.message }, targetCheck.status);
+  }
+
+  const messageId = c.req.param('messageId')?.trim() ?? '';
+  if (!messageId || messageId.length > COLLAB_LIMITS.MAX_ID_CHARS) {
+    return c.json({ error: COLLAB_ERRORS.INVALID_REQUEST, message: 'Invalid messageId' }, 400);
+  }
+
+  const res = await ackCollabMessage(c.env.DB, messageId, serverId, now);
+  if (!res.found) {
+    return c.json({ error: COLLAB_ERRORS.MESSAGE_NOT_FOUND, message: 'Message not found' }, 404);
+  }
+  return c.json({ ok: true, messageId, status: res.status });
+});
+
+let collabHooksRegistered = false;
+export function ensureCollabRuntimeHooksRegistered(): void {
+  if (collabHooksRegistered) return;
+  collabHooksRegistered = true;
+  setDefaultCollabNotifyHandler((db, payload) =>
+    deliverPendingCollabMessageOnPod(db, payload.messageId, payload.toServerId),
+  );
+  WsBridge.setCollabBridgeHandlers({
+    drainPending: (db, serverId, generation) =>
+      drainPendingCollabMessagesForServer(db, serverId, generation),
+    ackMessage: (db, messageId, toServerId) =>
+      ackCollabMessage(db, messageId, toServerId),
+  });
+}
+
+ensureCollabRuntimeHooksRegistered();

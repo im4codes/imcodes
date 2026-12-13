@@ -34,6 +34,20 @@ import { installMcpErrorResultBoundary } from './mcp-error-result-boundary.js';
 import { withPairsLegacyTools } from './task-pairs/legacy-tools.js';
 import { SEND_COMMAND_FIELD } from '../../shared/send-command-mode.js';
 import { CROSS_PROJECT_FORCE_DESCRIPTION, CROSS_PROJECT_FORCE_FIELD } from '../../shared/cross-project-send.js';
+import {
+  COLLAB_ERRORS,
+  COLLAB_LIMITS,
+  COLLAB_SEND_OUTCOMES,
+  collabUtf8ByteLength,
+  extractProjectBasename,
+} from '../../shared/cross-server-collab.js';
+import {
+  CollabClientError,
+  collabListTargets as clientCollabListTargets,
+  collabListTasks as clientCollabListTasks,
+  collabSendMessage as clientCollabSendMessage,
+  type CollabClientDeps,
+} from './collab-client.js';
 import { emitTaskPairDaemonEvent, taskPairService } from './task-pairs/service.js';
 import { isPairsEngineProject, isTaskPairsAvailable, projectBrainSession, projectOfSession, resolveTaskPairMaxConcurrency, taskPairSupervisionStatus } from './task-pairs/engine.js';
 import { taskPairAutomation } from './task-pairs/scheduler.js';
@@ -567,6 +581,14 @@ export interface MemoryMcpToolDeps {
   machineDeps?: MachineToolDeps;
   /** FULL-node Cloud Docs / ONLYOFFICE document tools with frontend & delegated-turn actor parity. */
   cloudDocsDeps?: CloudDocsToolDeps;
+  /** Phase 1 private same-account cross-machine collaboration deps. */
+  collabDeps?: {
+    listTargets?: typeof clientCollabListTargets;
+    listTasks?: typeof clientCollabListTasks;
+    sendMessage?: typeof clientCollabSendMessage;
+    clientDeps?: CollabClientDeps;
+    hasParticipantSharedMachineAuthority?: () => Promise<boolean>;
+  };
   /**
    * The node's own role. Only FULL nodes advertise the machine tools; a
    * controlled node excludes them from its tool surface (10.12). Defaults to
@@ -6663,6 +6685,189 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
         [MEMORY_MCP_TOOL_NAMES.REMOVE_MACHINE_FROM_GROUP]: handleGroupMembership(false),
       };
     })(),
+    ...(() => {
+      const knownServerIdsByName = new Map<string, string>();
+      const resolveCallerProjectHint = (): string | null => (
+        caller.projectName?.trim() || extractProjectBasename(caller.projectRoot) || null
+      );
+      const mapCollabError = (err: unknown): ToolResult => {
+        if (err instanceof CollabClientError) {
+          let reason: MCPErrorReason = MCP_ERROR_REASONS.CONTROL_PLANE_UNAVAILABLE;
+          if (
+            err.code === COLLAB_ERRORS.PARTICIPANT_FORBIDDEN
+            || err.code === COLLAB_ERRORS.SOURCE_SHARED_BLOCKED
+            || err.code === COLLAB_ERRORS.TARGET_SHARED_BLOCKED
+            || err.code === COLLAB_ERRORS.CONTROLLED_BLOCKED
+          ) {
+            reason = MCP_ERROR_REASONS.SCOPE_FORBIDDEN;
+          } else if (err.code === COLLAB_ERRORS.TARGET_NOT_FOUND) {
+            reason = MCP_ERROR_REASONS.MACHINE_NOT_FOUND;
+          } else if (err.code === COLLAB_ERRORS.TARGET_AMBIGUOUS) {
+            reason = MCP_ERROR_REASONS.MACHINE_AMBIGUOUS;
+          } else if (err.code === COLLAB_ERRORS.SESSION_NOT_FOUND || err.code === COLLAB_ERRORS.SESSION_AMBIGUOUS) {
+            reason = MCP_ERROR_REASONS.TARGET_UNAVAILABLE;
+          } else if (err.code === COLLAB_ERRORS.BODY_TOO_LARGE || err.code === COLLAB_ERRORS.INVALID_REQUEST) {
+            reason = MCP_ERROR_REASONS.VALIDATION_FAILED;
+          }
+          const candidateSuffix = err.candidates && err.candidates.length > 0
+            ? ` (candidates: ${err.candidates.map((c) => c.name).join(', ')})`
+            : '';
+          return error(reason, `${err.code}: ${err.message}${candidateSuffix}`);
+        }
+        return error(MCP_ERROR_REASONS.CONTROL_PLANE_UNAVAILABLE, err instanceof Error ? err.message : String(err));
+      };
+      const assertOwnerCollabAllowed = async (): Promise<ToolResult | null> => {
+        if (deps.nodeRole === NODE_ROLE.CONTROLLED) {
+          return error(MCP_ERROR_REASONS.SCOPE_FORBIDDEN, `${COLLAB_ERRORS.CONTROLLED_BLOCKED}: cross-machine collaboration requires a FULL daemon`);
+        }
+        if (caller.isParticipantTurn === true || Boolean(caller.participantAuthority?.trim())) {
+          return error(MCP_ERROR_REASONS.SCOPE_FORBIDDEN, `${COLLAB_ERRORS.PARTICIPANT_FORBIDDEN}: cross-machine collaboration is disabled during shared-session participant turns`);
+        }
+        if (deps.participantTurnRequired) {
+          let required = true;
+          try {
+            required = await deps.participantTurnRequired();
+          } catch {
+            required = true;
+          }
+          if (required) {
+            return error(MCP_ERROR_REASONS.SCOPE_FORBIDDEN, `${COLLAB_ERRORS.PARTICIPANT_FORBIDDEN}: cross-machine collaboration is disabled during shared-session participant turns`);
+          }
+        }
+        if (deps.collabDeps?.hasParticipantSharedMachineAuthority) {
+          let hasParticipantAuthority = true;
+          try {
+            hasParticipantAuthority = await deps.collabDeps.hasParticipantSharedMachineAuthority();
+          } catch {
+            hasParticipantAuthority = true;
+          }
+          if (hasParticipantAuthority) {
+            return error(MCP_ERROR_REASONS.SCOPE_FORBIDDEN, `${COLLAB_ERRORS.PARTICIPANT_FORBIDDEN}: cross-machine collaboration is disabled with participant authority`);
+          }
+        }
+        return null;
+      };
+      return {
+        [MEMORY_MCP_TOOL_NAMES.COLLAB_LIST_TARGETS]: async (input) => {
+          const denied = await assertOwnerCollabAllowed();
+          if (denied) return denied;
+          const args = pickAllowedMcpArgs(input, ['project', 'sameProjectOnly', 'server', 'includeOffline']);
+          const project = stringArg(args, 'project');
+          const sameProjectOnly = boolArg(args, 'sameProjectOnly') ?? true;
+          const server = stringArg(args, 'server');
+          const includeOffline = boolArg(args, 'includeOffline') ?? true;
+          try {
+            const listFn = deps.collabDeps?.listTargets ?? clientCollabListTargets;
+            const res = await listFn({
+              ...(project ? { project } : {}),
+              callerProject: resolveCallerProjectHint(),
+              sameProjectOnly,
+              includeOffline,
+              ...(server ? { server } : {}),
+            }, deps.collabDeps?.clientDeps);
+            for (const entry of res.servers) {
+              if (entry.serverName?.trim() && entry.serverId?.trim()) {
+                knownServerIdsByName.set(entry.serverName.trim().toLowerCase(), entry.serverId.trim());
+              }
+            }
+            return {
+              status: 'ok',
+              sameProjectOnly: res.sameProjectOnly,
+              servers: res.servers,
+            };
+          } catch (err) {
+            return mapCollabError(err);
+          }
+        },
+        [MEMORY_MCP_TOOL_NAMES.COLLAB_LIST_TASKS]: async (input) => {
+          const denied = await assertOwnerCollabAllowed();
+          if (denied) return denied;
+          const args = pickAllowedMcpArgs(input, ['project', 'sameProjectOnly', 'server', 'taskStatus', 'limit']);
+          const project = stringArg(args, 'project');
+          const sameProjectOnly = boolArg(args, 'sameProjectOnly') ?? true;
+          const server = stringArg(args, 'server');
+          const taskStatusRaw = stringArg(args, 'taskStatus');
+          const taskStatus = taskStatusRaw === 'all' ? 'all' : taskStatusRaw === 'open' || !taskStatusRaw ? 'open' : null;
+          if (!taskStatus) return error(MCP_ERROR_REASONS.VALIDATION_FAILED, 'taskStatus must be "open" or "all"');
+          const rawLimit = numberArg(args, 'limit');
+          if (rawLimit !== undefined && (!Number.isInteger(rawLimit) || rawLimit < 1 || rawLimit > COLLAB_LIMITS.MAX_TASK_LIMIT)) {
+            return error(MCP_ERROR_REASONS.VALIDATION_FAILED, `limit must be an integer in [1, ${COLLAB_LIMITS.MAX_TASK_LIMIT}]`);
+          }
+          try {
+            const listTasksFn = deps.collabDeps?.listTasks ?? clientCollabListTasks;
+            const res = await listTasksFn({
+              ...(project ? { project } : {}),
+              callerProject: resolveCallerProjectHint(),
+              sameProjectOnly,
+              ...(server ? { server } : {}),
+              taskStatus,
+              ...(rawLimit !== undefined ? { limit: rawLimit } : {}),
+            }, deps.collabDeps?.clientDeps);
+            return {
+              status: 'ok',
+              sameProjectOnly: res.sameProjectOnly,
+              tasks: res.tasks,
+            };
+          } catch (err) {
+            return mapCollabError(err);
+          }
+        },
+        [MEMORY_MCP_TOOL_NAMES.COLLAB_SEND]: async (input) => {
+          const denied = await assertOwnerCollabAllowed();
+          if (denied) return denied;
+          const args = pickAllowedMcpArgs(input, [
+            'targetServer',
+            'message',
+            'targetSession',
+            'project',
+            'correlationId',
+            'replyToMessageId',
+            'idempotencyKey',
+          ]);
+          const targetServer = stringArg(args, 'targetServer');
+          if (!targetServer || targetServer.length > COLLAB_LIMITS.MAX_SERVER_CHARS) {
+            return error(MCP_ERROR_REASONS.VALIDATION_FAILED, 'targetServer is required');
+          }
+          const message = typeof args.message === 'string' ? args.message : '';
+          if (!message.trim()) return error(MCP_ERROR_REASONS.VALIDATION_FAILED, 'message must be non-empty');
+          if (collabUtf8ByteLength(message) > COLLAB_LIMITS.MAX_BODY_BYTES) {
+            return error(MCP_ERROR_REASONS.VALIDATION_FAILED, `message exceeds ${COLLAB_LIMITS.MAX_BODY_BYTES} byte limit`);
+          }
+          const targetSession = stringArg(args, 'targetSession');
+          const project = stringArg(args, 'project') ?? resolveCallerProjectHint() ?? undefined;
+          const correlationId = stringArg(args, 'correlationId');
+          const replyToMessageId = stringArg(args, 'replyToMessageId');
+          const idempotencyKey = stringArg(args, 'idempotencyKey');
+          const cachedServerId = knownServerIdsByName.get(targetServer.toLowerCase());
+          try {
+            const sendFn = deps.collabDeps?.sendMessage ?? clientCollabSendMessage;
+            const res = await sendFn({
+              targetServer,
+              ...(cachedServerId ? { targetServerId: cachedServerId } : {}),
+              message,
+              ...(targetSession ? { targetSession } : {}),
+              ...(project ? { project } : {}),
+              ...(caller.sessionName ? { fromSession: caller.sessionName } : {}),
+              ...(resolveCallerProjectHint() ? { fromProject: resolveCallerProjectHint() } : {}),
+              ...(correlationId ? { correlationId } : {}),
+              ...(replyToMessageId ? { replyToMessageId } : {}),
+              ...(idempotencyKey ? { idempotencyKey } : {}),
+            }, deps.collabDeps?.clientDeps);
+            return {
+              status: 'ok',
+              deliveryStatus: res.status,
+              messageId: res.messageId,
+              correlationId: res.correlationId,
+              toServerId: res.toServerId,
+              toSession: res.toSession,
+              ...(res.deduplicated ? { deduplicated: true } : {}),
+            };
+          } catch (err) {
+            return mapCollabError(err);
+          }
+        },
+      };
+    })(),
   };
   if (deps.invokeDaemonMemoryTool) {
     for (const name of MEMORY_MCP_DAEMON_TOOL_NAMES) {
@@ -7267,6 +7472,28 @@ const schemas = {
     teamId: z.string().min(1).max(128).optional(),
     groupName: z.string().min(1).max(120).optional(),
   }),
+  [MEMORY_MCP_TOOL_NAMES.COLLAB_LIST_TARGETS]: z.strictObject({
+    project: z.string().min(1).max(COLLAB_LIMITS.MAX_PROJECT_CHARS).optional(),
+    sameProjectOnly: z.boolean().optional(),
+    server: z.string().min(1).max(COLLAB_LIMITS.MAX_SERVER_CHARS).optional(),
+    includeOffline: z.boolean().optional(),
+  }),
+  [MEMORY_MCP_TOOL_NAMES.COLLAB_LIST_TASKS]: z.strictObject({
+    project: z.string().min(1).max(COLLAB_LIMITS.MAX_PROJECT_CHARS).optional(),
+    sameProjectOnly: z.boolean().optional(),
+    server: z.string().min(1).max(COLLAB_LIMITS.MAX_SERVER_CHARS).optional(),
+    taskStatus: z.enum(['open', 'all']).optional(),
+    limit: z.number().int().min(1).max(COLLAB_LIMITS.MAX_TASK_LIMIT).optional(),
+  }),
+  [MEMORY_MCP_TOOL_NAMES.COLLAB_SEND]: z.strictObject({
+    targetServer: z.string().min(1).max(COLLAB_LIMITS.MAX_SERVER_CHARS),
+    message: boundedUtf8String(COLLAB_LIMITS.MAX_BODY_BYTES).refine((v) => v.trim().length > 0, 'message must be non-empty'),
+    targetSession: z.string().min(1).max(COLLAB_LIMITS.MAX_SESSION_CHARS).optional(),
+    project: z.string().min(1).max(COLLAB_LIMITS.MAX_PROJECT_CHARS).optional(),
+    correlationId: z.string().min(1).max(COLLAB_LIMITS.MAX_ID_CHARS).optional(),
+    replyToMessageId: z.string().min(1).max(COLLAB_LIMITS.MAX_ID_CHARS).optional(),
+    idempotencyKey: z.string().min(1).max(COLLAB_LIMITS.MAX_ID_CHARS).optional(),
+  }),
 } as const;
 
 /**
@@ -7463,6 +7690,25 @@ const machineToolOutputSchemas: Partial<Record<MemoryMcpToolName, z.ZodTypeAny>>
     teamId: z.string().min(1),
     groupName: z.string().optional(),
     member: z.literal(false),
+  }),
+  [MEMORY_MCP_TOOL_NAMES.COLLAB_LIST_TARGETS]: z.strictObject({
+    status: z.literal('ok'),
+    sameProjectOnly: z.boolean(),
+    servers: z.array(z.record(z.string(), z.unknown())),
+  }),
+  [MEMORY_MCP_TOOL_NAMES.COLLAB_LIST_TASKS]: z.strictObject({
+    status: z.literal('ok'),
+    sameProjectOnly: z.boolean(),
+    tasks: z.array(z.record(z.string(), z.unknown())),
+  }),
+  [MEMORY_MCP_TOOL_NAMES.COLLAB_SEND]: z.strictObject({
+    status: z.literal('ok'),
+    deliveryStatus: z.enum([COLLAB_SEND_OUTCOMES.DISPATCHED, COLLAB_SEND_OUTCOMES.QUEUED_OFFLINE]),
+    messageId: z.string().min(1),
+    correlationId: z.string().min(1),
+    toServerId: z.string().min(1),
+    toSession: z.string().min(1),
+    deduplicated: z.boolean().optional(),
   }),
 } as const;
 

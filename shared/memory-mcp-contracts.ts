@@ -103,14 +103,8 @@ import {
   VERIFICATION_MACHINE_MCP_TOOLS,
   VERIFICATION_MACHINE_SCOPE_LIST,
 } from './verification-machine.js';
-import {
-  CALLBACK_MAX_METADATA_BYTES,
-  CALLBACK_MAX_RELATED_TASK_ID_CHARS,
-  CALLBACK_MAX_SOURCE_CHARS,
-  CALLBACK_MAX_SUMMARY_CHARS,
-  CALLBACK_MCP_TOOLS,
-  CALLBACK_UPDATE_STATUSES,
-} from './callback-types.js';
+import { CALLBACK_MAX_METADATA_BYTES, CALLBACK_MAX_RELATED_TASK_ID_CHARS, CALLBACK_MAX_SOURCE_CHARS, CALLBACK_MAX_SUMMARY_CHARS, CALLBACK_MCP_TOOLS, CALLBACK_UPDATE_STATUSES } from './callback-types.js';
+import { COLLAB_LIMITS, COLLAB_MCP_TOOLS, COLLAB_SEND_OUTCOMES } from './cross-server-collab.js';
 export {
   MEMORY_MCP_SEND_DELIVERY_MODES,
   type MemoryMcpSendDeliveryMode,
@@ -206,6 +200,9 @@ export const MEMORY_MCP_TOOL_NAMES = {
   ADD_MACHINE_TO_GROUP: 'add_machine_to_group',
   REMOVE_MACHINE_FROM_GROUP: 'remove_machine_from_group',
   ASK_USER: 'ask_user',
+  COLLAB_LIST_TARGETS: COLLAB_MCP_TOOLS.LIST_TARGETS,
+  COLLAB_LIST_TASKS: COLLAB_MCP_TOOLS.LIST_TASKS,
+  COLLAB_SEND: COLLAB_MCP_TOOLS.SEND,
 } as const;
 
 /** Structured pair close actions; lifecycle semantics are delegated to the marker state machine. */
@@ -299,6 +296,9 @@ export const MEMORY_MCP_TOOL_NAME_LIST = [
   MEMORY_MCP_TOOL_NAMES.ADD_MACHINE_TO_GROUP,
   MEMORY_MCP_TOOL_NAMES.REMOVE_MACHINE_FROM_GROUP,
   MEMORY_MCP_TOOL_NAMES.ASK_USER,
+  MEMORY_MCP_TOOL_NAMES.COLLAB_LIST_TARGETS,
+  MEMORY_MCP_TOOL_NAMES.COLLAB_LIST_TASKS,
+  MEMORY_MCP_TOOL_NAMES.COLLAB_SEND,
 ] as const satisfies readonly MemoryMcpToolName[];
 
 /**
@@ -366,6 +366,9 @@ export const FULL_ONLY_MCP_TOOLS: ReadonlySet<MemoryMcpToolName> = new Set([
   MEMORY_MCP_TOOL_NAMES.LIST_MACHINE_GROUPS,
   MEMORY_MCP_TOOL_NAMES.ADD_MACHINE_TO_GROUP,
   MEMORY_MCP_TOOL_NAMES.REMOVE_MACHINE_FROM_GROUP,
+  MEMORY_MCP_TOOL_NAMES.COLLAB_LIST_TARGETS,
+  MEMORY_MCP_TOOL_NAMES.COLLAB_LIST_TASKS,
+  MEMORY_MCP_TOOL_NAMES.COLLAB_SEND,
 ]);
 
 /** Whether a tool is available to a node of the given role. */
@@ -1857,6 +1860,59 @@ export const MEMORY_MCP_TOOL_CONTRACTS: Readonly<Record<MemoryMcpToolName, Memor
       questionCount: numberSchema('Question count.'),
       nextStep: stringSchema('End turn and wait.'),
     }, ['status', 'surfaced', 'questionCount', 'nextStep']),
+  },
+  [MEMORY_MCP_TOOL_NAMES.COLLAB_LIST_TARGETS]: {
+    name: MEMORY_MCP_TOOL_NAMES.COLLAB_LIST_TARGETS,
+    description: 'List private non-shared servers and discoverable sessions; defaults to caller project.',
+    inputSchema: objectSchema({
+      project: stringSchema('Explicit project name/path filter.', { minLength: 1, maxLength: COLLAB_LIMITS.MAX_PROJECT_CHARS }),
+      sameProjectOnly: booleanSchema('Filter to same project (default true).'),
+      server: stringSchema('Filter by serverId or server name.', { minLength: 1, maxLength: COLLAB_LIMITS.MAX_SERVER_CHARS }),
+      includeOffline: booleanSchema('Include offline private servers (default true).'),
+    }),
+    outputSchema: objectSchema({
+      status: stringSchema('ok.', { enum: ['ok'] }),
+      sameProjectOnly: booleanSchema('Whether project filtering applied.'),
+      servers: { type: 'array', description: 'Private servers and sessions.', items: { type: 'object', additionalProperties: true } },
+    }, ['status', 'servers']),
+  },
+  [MEMORY_MCP_TOOL_NAMES.COLLAB_LIST_TASKS]: {
+    name: MEMORY_MCP_TOOL_NAMES.COLLAB_LIST_TASKS,
+    description: 'List task summaries across private non-shared servers; defaults to caller project.',
+    inputSchema: objectSchema({
+      project: stringSchema('Explicit project name/path filter.', { minLength: 1, maxLength: COLLAB_LIMITS.MAX_PROJECT_CHARS }),
+      sameProjectOnly: booleanSchema('Filter to same project (default true).'),
+      server: stringSchema('Filter by serverId or server name.', { minLength: 1, maxLength: COLLAB_LIMITS.MAX_SERVER_CHARS }),
+      taskStatus: stringSchema('Task status filter (default open).', { enum: ['open', 'all'] }),
+      limit: numberSchema(`Max rows (1..${COLLAB_LIMITS.MAX_TASK_LIMIT}).`, { minimum: 1, maximum: COLLAB_LIMITS.MAX_TASK_LIMIT }),
+    }),
+    outputSchema: objectSchema({
+      status: stringSchema('ok.', { enum: ['ok'] }),
+      sameProjectOnly: booleanSchema('Whether project filtering applied.'),
+      tasks: { type: 'array', description: 'Task summaries.', items: { type: 'object', additionalProperties: true } },
+    }, ['status', 'tasks']),
+  },
+  [MEMORY_MCP_TOOL_NAMES.COLLAB_SEND]: {
+    name: MEMORY_MCP_TOOL_NAMES.COLLAB_SEND,
+    description: 'Send a cross-machine message/delegation to an owned private non-shared FULL server.',
+    inputSchema: objectSchema({
+      targetServer: stringSchema('Target private serverId or exact name.', { minLength: 1, maxLength: COLLAB_LIMITS.MAX_SERVER_CHARS }),
+      message: stringSchema('Message body (<=32 KiB).', { minLength: 1 }),
+      targetSession: stringSchema('Target session name; omitted resolves unique Brain.', { minLength: 1, maxLength: COLLAB_LIMITS.MAX_SESSION_CHARS }),
+      project: stringSchema('Project hint for Brain resolution (defaults to caller project).', { minLength: 1, maxLength: COLLAB_LIMITS.MAX_PROJECT_CHARS }),
+      correlationId: stringSchema('Thread correlation id.', { minLength: 1, maxLength: COLLAB_LIMITS.MAX_ID_CHARS }),
+      replyToMessageId: stringSchema('Reply parent message id.', { minLength: 1, maxLength: COLLAB_LIMITS.MAX_ID_CHARS }),
+      idempotencyKey: stringSchema('Deduplication key.', { minLength: 1, maxLength: COLLAB_LIMITS.MAX_ID_CHARS }),
+    }, ['targetServer', 'message']),
+    outputSchema: objectSchema({
+      status: stringSchema('ok.', { enum: ['ok'] }),
+      deliveryStatus: stringSchema('dispatched or queued_offline.', { enum: [COLLAB_SEND_OUTCOMES.DISPATCHED, COLLAB_SEND_OUTCOMES.QUEUED_OFFLINE] }),
+      messageId: stringSchema('Message id.'),
+      correlationId: stringSchema('Correlation id.'),
+      toServerId: stringSchema('Target server id.'),
+      toSession: stringSchema('Resolved target session.'),
+      deduplicated: booleanSchema('True when matched existing idempotencyKey.'),
+    }, ['status', 'deliveryStatus', 'messageId', 'correlationId', 'toServerId', 'toSession']),
   },
 };
 

@@ -1,0 +1,297 @@
+import {
+  COLLAB_API_PATH,
+  COLLAB_ERRORS,
+  COLLAB_LIMITS,
+  collabUtf8ByteLength,
+  type CollabDeliverPayload,
+  type CollabSendOutcome,
+  type CollabTargetServer,
+  type CollabTaskSummary,
+} from '../../shared/cross-server-collab.js';
+import { loadDaemonCredential, type DaemonCredential } from './machine-mcp-deps.js';
+
+const DEFAULT_COLLAB_HTTP_TIMEOUT_MS = 15_000;
+
+export class CollabClientError extends Error {
+  readonly code: string;
+  readonly httpStatus?: number;
+  readonly candidates?: Array<{ name: string; projectName?: string; projectDir?: string }>;
+
+  constructor(
+    code: string,
+    message: string,
+    extra?: {
+      httpStatus?: number;
+      candidates?: Array<{ name: string; projectName?: string; projectDir?: string }>;
+    },
+  ) {
+    super(message);
+    this.name = 'CollabClientError';
+    this.code = code;
+    this.httpStatus = extra?.httpStatus;
+    this.candidates = extra?.candidates;
+  }
+}
+
+export interface CollabClientDeps {
+  loadCredential?: () => Promise<DaemonCredential | null>;
+  fetchImpl?: typeof fetch;
+  timeoutMs?: number;
+}
+
+export interface CollabListTargetsParams {
+  project?: string;
+  callerProject?: string | null;
+  sameProjectOnly?: boolean;
+  includeOffline?: boolean;
+  server?: string;
+}
+
+export interface CollabListTargetsResponse {
+  sameProjectOnly: boolean;
+  filterProject: string | null;
+  servers: CollabTargetServer[];
+}
+
+export interface CollabListTasksParams {
+  project?: string;
+  callerProject?: string | null;
+  sameProjectOnly?: boolean;
+  server?: string;
+  taskStatus?: 'open' | 'all';
+  limit?: number;
+}
+
+export interface CollabListTasksResponse {
+  sameProjectOnly: boolean;
+  filterProject: string | null;
+  tasks: CollabTaskSummary[];
+}
+
+export interface CollabSendParams {
+  targetServer: string;
+  targetServerId?: string;
+  message: string;
+  targetSession?: string;
+  project?: string;
+  fromSession?: string | null;
+  fromProject?: string | null;
+  correlationId?: string;
+  replyToMessageId?: string;
+  idempotencyKey?: string;
+}
+
+export interface CollabSendResponse {
+  status: CollabSendOutcome;
+  messageId: string;
+  correlationId: string;
+  toServerId: string;
+  toSession: string;
+  deduplicated?: boolean;
+}
+
+function normalizedBaseUrl(serverUrl: string): string {
+  return serverUrl.replace(/\/+$/u, '');
+}
+
+async function requireCredential(deps: CollabClientDeps): Promise<DaemonCredential> {
+  const load = deps.loadCredential ?? loadDaemonCredential;
+  const creds = await load();
+  if (!creds) {
+    throw new CollabClientError(
+      COLLAB_ERRORS.INVALID_REQUEST,
+      'Daemon is not bound to a server (~/.imcodes/server.json missing)',
+    );
+  }
+  return creds;
+}
+
+async function parseCollabJsonResponse<T>(res: Response): Promise<T> {
+  let parsed: Record<string, unknown> | null = null;
+  try {
+    const raw = await res.json();
+    if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+      parsed = raw as Record<string, unknown>;
+    }
+  } catch {
+    parsed = null;
+  }
+  if (!res.ok) {
+    const code = typeof parsed?.error === 'string' && parsed.error
+      ? parsed.error
+      : COLLAB_ERRORS.INVALID_REQUEST;
+    const message = typeof parsed?.message === 'string' && parsed.message
+      ? parsed.message
+      : `Collab request failed with HTTP ${res.status}`;
+    const candidates = Array.isArray(parsed?.candidates)
+      ? parsed.candidates.filter((c): c is { name: string; projectName?: string; projectDir?: string } =>
+          Boolean(c && typeof c === 'object' && typeof (c as { name?: unknown }).name === 'string'),
+        )
+      : undefined;
+    throw new CollabClientError(code, message, { httpStatus: res.status, candidates });
+  }
+  if (!parsed) {
+    throw new CollabClientError(COLLAB_ERRORS.INVALID_REQUEST, 'Malformed response from collab server', {
+      httpStatus: res.status,
+    });
+  }
+  return parsed as unknown as T;
+}
+
+async function doCollabFetch<T>(
+  deps: CollabClientDeps,
+  creds: DaemonCredential,
+  subpathWithQuery: string,
+  init: RequestInit,
+): Promise<T> {
+  const fetchFn = deps.fetchImpl ?? globalThis.fetch;
+  const timeoutMs = deps.timeoutMs ?? DEFAULT_COLLAB_HTTP_TIMEOUT_MS;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  timer.unref?.();
+  try {
+    const res = await fetchFn(`${normalizedBaseUrl(creds.serverUrl)}${COLLAB_API_PATH}${subpathWithQuery}`, {
+      ...init,
+      headers: {
+        Authorization: `Bearer ${creds.token}`,
+        ...(init.headers ?? {}),
+      },
+      signal: controller.signal,
+    });
+    return await parseCollabJsonResponse<T>(res);
+  } catch (err) {
+    if (err instanceof CollabClientError) throw err;
+    const message = err instanceof Error ? err.message : String(err);
+    throw new CollabClientError('control_plane_unavailable', `Collab transport failed: ${message}`);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export async function collabListTargets(
+  params: CollabListTargetsParams = {},
+  deps: CollabClientDeps = {},
+): Promise<CollabListTargetsResponse> {
+  const creds = await requireCredential(deps);
+  const query = new URLSearchParams();
+  if (params.project?.trim()) query.set('project', params.project.trim());
+  if (params.callerProject?.trim()) query.set('callerProject', params.callerProject.trim());
+  if (params.sameProjectOnly !== undefined) query.set('sameProjectOnly', String(params.sameProjectOnly));
+  if (params.includeOffline !== undefined) query.set('includeOffline', String(params.includeOffline));
+  if (params.server?.trim()) query.set('server', params.server.trim());
+  const suffix = query.toString() ? `/targets?${query.toString()}` : '/targets';
+  const raw = await doCollabFetch<{
+    sameProjectOnly?: boolean;
+    filterProject?: string | null;
+    servers?: CollabTargetServer[];
+  }>(deps, creds, suffix, { method: 'GET' });
+  return {
+    sameProjectOnly: Boolean(raw.sameProjectOnly),
+    filterProject: typeof raw.filterProject === 'string' ? raw.filterProject : null,
+    servers: Array.isArray(raw.servers) ? raw.servers : [],
+  };
+}
+
+export async function collabListTasks(
+  params: CollabListTasksParams = {},
+  deps: CollabClientDeps = {},
+): Promise<CollabListTasksResponse> {
+  const creds = await requireCredential(deps);
+  const query = new URLSearchParams();
+  if (params.project?.trim()) query.set('project', params.project.trim());
+  if (params.callerProject?.trim()) query.set('callerProject', params.callerProject.trim());
+  if (params.sameProjectOnly !== undefined) query.set('sameProjectOnly', String(params.sameProjectOnly));
+  if (params.server?.trim()) query.set('server', params.server.trim());
+  if (params.taskStatus) query.set('status', params.taskStatus);
+  if (typeof params.limit === 'number' && Number.isInteger(params.limit)) {
+    query.set('limit', String(params.limit));
+  }
+  const suffix = query.toString() ? `/tasks?${query.toString()}` : '/tasks';
+  const raw = await doCollabFetch<{
+    sameProjectOnly?: boolean;
+    filterProject?: string | null;
+    tasks?: CollabTaskSummary[];
+  }>(deps, creds, suffix, { method: 'GET' });
+  return {
+    sameProjectOnly: Boolean(raw.sameProjectOnly),
+    filterProject: typeof raw.filterProject === 'string' ? raw.filterProject : null,
+    tasks: Array.isArray(raw.tasks) ? raw.tasks : [],
+  };
+}
+
+export async function collabSendMessage(
+  params: CollabSendParams,
+  deps: CollabClientDeps = {},
+): Promise<CollabSendResponse> {
+  const targetServer = params.targetServer.trim();
+  if (!targetServer) {
+    throw new CollabClientError(COLLAB_ERRORS.INVALID_REQUEST, 'targetServer is required');
+  }
+  if (!params.message.trim()) {
+    throw new CollabClientError(COLLAB_ERRORS.INVALID_REQUEST, 'message must be non-empty');
+  }
+  if (collabUtf8ByteLength(params.message) > COLLAB_LIMITS.MAX_BODY_BYTES) {
+    throw new CollabClientError(
+      COLLAB_ERRORS.BODY_TOO_LARGE,
+      `message exceeds ${COLLAB_LIMITS.MAX_BODY_BYTES} byte limit`,
+    );
+  }
+  const creds = await requireCredential(deps);
+  const stickyServer = (params.targetServerId?.trim() || targetServer);
+  const query = new URLSearchParams({ serverId: stickyServer });
+  const raw = await doCollabFetch<{
+    status: CollabSendOutcome;
+    messageId: string;
+    correlationId: string;
+    toServerId: string;
+    toSession: string;
+    deduplicated?: boolean;
+  }>(deps, creds, `/messages?${query.toString()}`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      targetServer,
+      message: params.message,
+      ...(params.targetSession?.trim() ? { targetSession: params.targetSession.trim() } : {}),
+      ...(params.project?.trim() ? { project: params.project.trim() } : {}),
+      ...(params.fromSession?.trim() ? { fromSession: params.fromSession.trim() } : {}),
+      ...(params.fromProject?.trim() ? { fromProject: params.fromProject.trim() } : {}),
+      ...(params.correlationId?.trim() ? { correlationId: params.correlationId.trim() } : {}),
+      ...(params.replyToMessageId?.trim() ? { replyToMessageId: params.replyToMessageId.trim() } : {}),
+      ...(params.idempotencyKey?.trim() ? { idempotencyKey: params.idempotencyKey.trim() } : {}),
+    }),
+  });
+  return {
+    status: raw.status,
+    messageId: raw.messageId,
+    correlationId: raw.correlationId,
+    toServerId: raw.toServerId,
+    toSession: raw.toSession,
+    ...(raw.deduplicated ? { deduplicated: true } : {}),
+  };
+}
+
+export async function collabFetchPendingMessages(
+  limit: number = COLLAB_LIMITS.DEFAULT_PENDING_LIMIT,
+  deps: CollabClientDeps = {},
+): Promise<CollabDeliverPayload[]> {
+  const creds = await requireCredential(deps);
+  const query = new URLSearchParams({ limit: String(limit) });
+  const raw = await doCollabFetch<{ messages?: CollabDeliverPayload[] }>(
+    deps,
+    creds,
+    `/messages/pending?${query.toString()}`,
+    { method: 'GET' },
+  );
+  return Array.isArray(raw.messages) ? raw.messages : [];
+}
+
+export async function collabAckMessageHttp(
+  messageId: string,
+  deps: CollabClientDeps = {},
+): Promise<void> {
+  const trimmed = messageId.trim();
+  if (!trimmed) return;
+  const creds = await requireCredential(deps);
+  await doCollabFetch(deps, creds, `/messages/${encodeURIComponent(trimmed)}/ack`, { method: 'POST' });
+}
