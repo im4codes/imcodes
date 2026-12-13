@@ -191,6 +191,108 @@ async function acquireCanonicalHostInitLockTx(tx: Database, key: string): Promis
   await tx.query('SELECT pg_advisory_xact_lock(hashtext($1))', [`rd_host_init:${key}`]);
 }
 
+async function findSameUserLinkRootTx(
+  tx: Database,
+  serverId: string,
+): Promise<{ rootId: string; userId: string } | null> {
+  const row = await tx.queryOne<{ root_id: string; user_id: string }>(
+    `WITH RECURSIVE origin AS (
+       SELECT id, user_id FROM servers WHERE id = $1
+     ),
+     up AS (
+       SELECT s.id, s.user_id, s.host_server_id, ARRAY[s.id] AS path
+         FROM servers s
+         JOIN origin o ON s.id = o.id
+       UNION ALL
+       SELECT p.id, p.user_id, p.host_server_id, u.path || p.id
+         FROM servers p
+         JOIN up u ON p.id = u.host_server_id
+        WHERE p.user_id = u.user_id
+          AND NOT (p.id = ANY(u.path))
+     ),
+     roots AS (
+       SELECT u.id AS root_id, u.user_id, array_length(u.path, 1) AS depth
+         FROM up u
+        WHERE u.host_server_id IS NULL
+           OR NOT EXISTS (
+             SELECT 1 FROM servers p
+              WHERE p.id = u.host_server_id AND p.user_id = u.user_id
+           )
+           OR EXISTS (
+             SELECT 1 FROM servers p
+              WHERE p.id = u.host_server_id AND p.user_id = u.user_id AND p.id = ANY(u.path)
+           )
+     )
+     SELECT root_id, user_id
+       FROM roots
+      ORDER BY depth DESC, root_id
+      LIMIT 1`,
+    [serverId],
+  );
+  return row ? { rootId: row.root_id, userId: row.user_id } : null;
+}
+
+async function findSameUserLinkComponentIdsTx(
+  tx: Database,
+  rootId: string,
+  userId: string,
+): Promise<string[]> {
+  const rows = await tx.query<{ id: string }>(
+    `WITH RECURSIVE comp AS (
+       SELECT id, ARRAY[id] AS path
+         FROM servers
+        WHERE id = $1 AND user_id = $2
+       UNION ALL
+       SELECT c.id, comp.path || c.id
+         FROM servers c
+         JOIN comp ON c.host_server_id = comp.id
+        WHERE c.user_id = $2
+          AND NOT (c.id = ANY(comp.path))
+     )
+     SELECT DISTINCT id FROM comp ORDER BY id`,
+    [rootId, userId],
+  );
+  return rows.map((r) => r.id);
+}
+
+async function attachUnmappedLinkedChildrenTx(tx: Database, input: {
+  memberRows: ServerIdentityRow[];
+  skipIds: Set<string>;
+  hostId: string;
+  ownerUserId: string;
+  now: number;
+}): Promise<{ conflict: boolean }> {
+  for (const member of input.memberRows) {
+    if (input.skipIds.has(member.id)) continue;
+    const memberRole: HostEndpointRole = member.node_role === HOST_ENDPOINT_ROLE.CONTROLLED
+      ? HOST_ENDPOINT_ROLE.CONTROLLED
+      : HOST_ENDPOINT_ROLE.FULL;
+    const childAttached = await attachEndpointTx(tx, {
+      serverId: member.id,
+      hostId: input.hostId,
+      ownerUserId: member.user_id,
+      role: memberRole,
+      now: input.now,
+    });
+    if (!childAttached) {
+      const childWinner = await tx.queryOne<EndpointRow>(
+        'SELECT server_id, host_id, endpoint_role FROM remote_desktop_host_endpoints WHERE server_id = $1',
+        [member.id],
+      );
+      if (childWinner && childWinner.host_id !== input.hostId) {
+        await recordMergeConflictTx(tx, {
+          ownerUserId: input.ownerUserId,
+          hostA: input.hostId,
+          hostB: childWinner.host_id,
+          now: input.now,
+        });
+        return { conflict: true };
+      }
+    }
+  }
+  return { conflict: false };
+}
+
 export async function ensureCanonicalHostForServer(input: {
   db: Database;
   serverId: string;
@@ -199,85 +301,96 @@ export async function ensureCanonicalHostForServer(input: {
   const { db, serverId, now } = input;
 
   return db.transaction(async (tx) => {
-    const peek = await tx.queryOne<{ host_server_id: string | null }>(
-      'SELECT host_server_id FROM servers WHERE id = $1',
-      [serverId],
-    );
-    if (!peek) throw new HostIdentityError(HOST_IDENTITY_ERROR.HOST_NOT_FOUND);
-
-    const initialLockKeys = peek.host_server_id
-      ? [peek.host_server_id, serverId].sort()
-      : [serverId];
-    for (const key of new Set(initialLockKeys)) {
-      await acquireCanonicalHostInitLockTx(tx, key);
+    const lockedRoots = new Set<string>();
+    let rootInfo: { rootId: string; userId: string } | null = null;
+    for (;;) {
+      rootInfo = await findSameUserLinkRootTx(tx, serverId);
+      if (!rootInfo) throw new HostIdentityError(HOST_IDENTITY_ERROR.HOST_NOT_FOUND);
+      if (lockedRoots.has(rootInfo.rootId)) break;
+      await acquireCanonicalHostInitLockTx(tx, rootInfo.rootId);
+      lockedRoots.add(rootInfo.rootId);
     }
 
-    const server = await tx.queryOne<ServerIdentityRow>(
+    const componentIds = await findSameUserLinkComponentIdsTx(tx, rootInfo.rootId, rootInfo.userId);
+    if (!componentIds.includes(serverId)) componentIds.push(serverId);
+    componentIds.sort();
+
+    const memberRows = await tx.query<ServerIdentityRow>(
       `SELECT id, user_id, node_role, host_server_id, controlled_capabilities
-         FROM servers WHERE id = $1 FOR UPDATE`,
-      [serverId],
+         FROM servers
+        WHERE id = ANY($1::text[])
+        ORDER BY id
+        FOR UPDATE`,
+      [componentIds],
     );
+    const server = memberRows.find((r) => r.id === serverId);
     if (!server) throw new HostIdentityError(HOST_IDENTITY_ERROR.HOST_NOT_FOUND);
 
-    // If host_server_id was populated concurrently before we acquired initial locks,
-    // lock the root server's initialization lane too before inspecting/creating endpoints.
-    if (server.host_server_id && !initialLockKeys.includes(server.host_server_id)) {
-      await acquireCanonicalHostInitLockTx(tx, server.host_server_id);
-    }
-
-    const existing = await tx.queryOne<EndpointRow>(
-      'SELECT server_id, host_id, endpoint_role FROM remote_desktop_host_endpoints WHERE server_id = $1 FOR UPDATE',
-      [serverId],
+    const endpoints = await tx.query<EndpointRow>(
+      `SELECT server_id, host_id, endpoint_role
+         FROM remote_desktop_host_endpoints
+        WHERE server_id = ANY($1::text[])
+        ORDER BY server_id
+        FOR UPDATE`,
+      [memberRows.map((r) => r.id)],
     );
+    const existing = endpoints.find((e) => e.server_id === serverId) ?? null;
+    const distinctHostIds = Array.from(new Set(endpoints.map((e) => e.host_id))).sort();
 
-    // The daemon this endpoint was enrolled from, when there is one.
-    const peerId = server.host_server_id;
-    const peer = peerId
-      ? await tx.queryOne<EndpointRow>(
-        'SELECT server_id, host_id, endpoint_role FROM remote_desktop_host_endpoints WHERE server_id = $1 FOR UPDATE',
-        [peerId],
-      )
-      : null;
-
-    if (existing && peer && existing.host_id !== peer.host_id) {
-      await recordMergeConflictTx(tx, {
-        ownerUserId: server.user_id,
-        hostA: existing.host_id,
-        hostB: peer.host_id,
-        now,
-      });
-      return { hostId: existing.host_id, created: false, conflict: true };
+    if (distinctHostIds.length > 1) {
+      const primaryHostId = existing?.host_id ?? distinctHostIds[0]!;
+      for (const otherHostId of distinctHostIds) {
+        if (otherHostId === primaryHostId) continue;
+        await recordMergeConflictTx(tx, {
+          ownerUserId: server.user_id,
+          hostA: primaryHostId,
+          hostB: otherHostId,
+          now,
+        });
+      }
+      return { hostId: primaryHostId, created: false, conflict: true };
     }
-
-    if (existing) return { hostId: existing.host_id, created: false, conflict: false };
 
     const role: HostEndpointRole = server.node_role === HOST_ENDPOINT_ROLE.CONTROLLED
       ? HOST_ENDPOINT_ROLE.CONTROLLED
       : HOST_ENDPOINT_ROLE.FULL;
 
-    if (peer) {
-      const inserted = await attachEndpointTx(tx, {
-        serverId, hostId: peer.host_id, ownerUserId: server.user_id, role, now,
-      });
-      if (!inserted) {
-        const winner = await tx.queryOne<EndpointRow>(
-          'SELECT server_id, host_id, endpoint_role FROM remote_desktop_host_endpoints WHERE server_id = $1',
-          [serverId],
-        );
-        if (winner) {
-          if (winner.host_id !== peer.host_id) {
+    if (distinctHostIds.length === 1) {
+      const adoptedHostId = distinctHostIds[0]!;
+      if (!existing) {
+        const inserted = await attachEndpointTx(tx, {
+          serverId, hostId: adoptedHostId, ownerUserId: server.user_id, role, now,
+        });
+        if (!inserted) {
+          const winner = await tx.queryOne<EndpointRow>(
+            'SELECT server_id, host_id, endpoint_role FROM remote_desktop_host_endpoints WHERE server_id = $1',
+            [serverId],
+          );
+          if (winner && winner.host_id !== adoptedHostId) {
             await recordMergeConflictTx(tx, {
               ownerUserId: server.user_id,
               hostA: winner.host_id,
-              hostB: peer.host_id,
+              hostB: adoptedHostId,
               now,
             });
             return { hostId: winner.host_id, created: false, conflict: true };
           }
-          return { hostId: winner.host_id, created: false, conflict: false };
+          return { hostId: winner?.host_id ?? adoptedHostId, created: false, conflict: false };
         }
       }
-      return { hostId: peer.host_id, created: false, conflict: false };
+
+      if (server.id === rootInfo.rootId) {
+        const skipIds = new Set(endpoints.map((e) => e.server_id));
+        skipIds.add(serverId);
+        const childResult = await attachUnmappedLinkedChildrenTx(tx, {
+          memberRows, skipIds, hostId: adoptedHostId, ownerUserId: server.user_id, now,
+        });
+        if (childResult.conflict) {
+          return { hostId: adoptedHostId, created: false, conflict: true };
+        }
+      }
+
+      return { hostId: adoptedHostId, created: false, conflict: false };
     }
 
     const hostId = randomUUID();
@@ -308,39 +421,12 @@ export async function ensureCanonicalHostForServer(input: {
 
     // A daemon that already enrolled a controlled endpoint adopts it, so the
     // desktop keeps one principal no matter which side is seen first.
-    if (peerId === null) {
-      const hosted = await tx.query<{ id: string; user_id: string }>(
-        `SELECT id, user_id FROM servers
-          WHERE host_server_id = $1
-            AND id NOT IN (SELECT server_id FROM remote_desktop_host_endpoints)
-          ORDER BY id
-          FOR UPDATE`,
-        [serverId],
-      );
-      for (const row of hosted) {
-        if (row.user_id !== server.user_id) continue;
-        const childAttached = await attachEndpointTx(tx, {
-          serverId: row.id,
-          hostId,
-          ownerUserId: row.user_id,
-          role: HOST_ENDPOINT_ROLE.CONTROLLED,
-          now,
-        });
-        if (!childAttached) {
-          const childWinner = await tx.queryOne<EndpointRow>(
-            'SELECT server_id, host_id, endpoint_role FROM remote_desktop_host_endpoints WHERE server_id = $1',
-            [row.id],
-          );
-          if (childWinner && childWinner.host_id !== hostId) {
-            await recordMergeConflictTx(tx, {
-              ownerUserId: server.user_id,
-              hostA: hostId,
-              hostB: childWinner.host_id,
-              now,
-            });
-            return { hostId, created: true, conflict: true };
-          }
-        }
+    if (server.id === rootInfo.rootId) {
+      const childResult = await attachUnmappedLinkedChildrenTx(tx, {
+        memberRows, skipIds: new Set([serverId]), hostId, ownerUserId: server.user_id, now,
+      });
+      if (childResult.conflict) {
+        return { hostId, created: true, conflict: true };
       }
     }
 

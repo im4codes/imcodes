@@ -755,4 +755,113 @@ describe('merge state gate', () => {
     expect(publicIds).toHaveLength(1);
     expect(publicIds[0]!.public_id).toBe(b.publicId);
   });
+
+  it('adopts the linked controlled endpoint host and keeps its active public ID when FULL provisions second', async () => {
+    const userId = await seedUser();
+    const daemonId = await seedEndpoint({ userId, role: 'full' });
+    const controlledId = await seedEndpoint({
+      userId, role: 'controlled', hostServerId: daemonId,
+    });
+
+    const first = await provisionCanonicalHostIdentityForServer({ db, serverId: controlledId, now: NOW });
+    const second = await provisionCanonicalHostIdentityForServer({ db, serverId: daemonId, now: NOW + 1 });
+
+    expect(first.conflict).toBe(false);
+    expect(first.createdHost).toBe(true);
+    expect(first.publicId).toMatch(/^[5-9][0-9]{9}$/);
+    expect(second.conflict).toBe(false);
+    expect(second.createdHost).toBe(false);
+    expect(second.createdPublicId).toBe(false);
+    expect(second.hostId).toBe(first.hostId);
+    expect(second.publicId).toBe(first.publicId);
+
+    const hosts = await db.query<{ id: string }>(
+      'SELECT id FROM remote_desktop_hosts WHERE owner_user_id = $1',
+      [userId],
+    );
+    expect(hosts).toHaveLength(1);
+
+    const endpoints = await db.query<{ server_id: string; host_id: string; endpoint_role: string }>(
+      'SELECT server_id, host_id, endpoint_role FROM remote_desktop_host_endpoints WHERE host_id = $1 ORDER BY endpoint_role',
+      [first.hostId],
+    );
+    expect(endpoints).toEqual([
+      { server_id: controlledId, host_id: first.hostId, endpoint_role: 'controlled' },
+      { server_id: daemonId, host_id: first.hostId, endpoint_role: 'full' },
+    ]);
+
+    const activeIds = await db.query<{ public_id: string }>(
+      "SELECT public_id FROM remote_desktop_public_ids WHERE host_id = $1 AND status = 'active'",
+      [first.hostId],
+    );
+    expect(activeIds).toHaveLength(1);
+    expect(activeIds[0]!.public_id).toBe(first.publicId);
+    expect(await isGuestAdmissionReady({ db, hostId: first.hostId })).toBe(true);
+  });
+
+  it('converges linked FULL and controlled endpoints on a single host and active public ID under concurrent provisioning', async () => {
+    const userId = await seedUser();
+    const daemonId = await seedEndpoint({ userId, role: 'full' });
+    const controlledA = await seedEndpoint({ userId, role: 'controlled', hostServerId: daemonId });
+    const controlledB = await seedEndpoint({ userId, role: 'controlled', hostServerId: daemonId });
+
+    const [resA, resFull, resB] = await Promise.all([
+      provisionCanonicalHostIdentityForServer({ db, serverId: controlledA, now: NOW }),
+      provisionCanonicalHostIdentityForServer({ db, serverId: daemonId, now: NOW + 1 }),
+      provisionCanonicalHostIdentityForServer({ db, serverId: controlledB, now: NOW + 2 }),
+    ]);
+
+    expect(resA.conflict).toBe(false);
+    expect(resFull.conflict).toBe(false);
+    expect(resB.conflict).toBe(false);
+    expect(resFull.hostId).toBe(resA.hostId);
+    expect(resB.hostId).toBe(resA.hostId);
+    expect(resA.publicId).toMatch(/^[5-9][0-9]{9}$/);
+    expect(resFull.publicId).toBe(resA.publicId);
+    expect(resB.publicId).toBe(resA.publicId);
+
+    const hosts = await db.query<{ id: string }>(
+      'SELECT id FROM remote_desktop_hosts WHERE owner_user_id = $1',
+      [userId],
+    );
+    expect(hosts).toHaveLength(1);
+
+    const endpoints = await db.query<{ server_id: string }>(
+      'SELECT server_id FROM remote_desktop_host_endpoints WHERE host_id = $1 ORDER BY server_id',
+      [resA.hostId],
+    );
+    expect(endpoints.map((e) => e.server_id)).toEqual([controlledA, controlledB, daemonId].sort());
+
+    const activeIds = await db.query<{ public_id: string }>(
+      "SELECT public_id FROM remote_desktop_public_ids WHERE host_id = $1 AND status = 'active'",
+      [resA.hostId],
+    );
+    expect(activeIds).toHaveLength(1);
+    expect(activeIds[0]!.public_id).toBe(resA.publicId);
+  });
+
+  it('detects a merge conflict from the root FULL side when pre-existing independent hosts are linked', async () => {
+    const userId = await seedUser();
+    const daemonId = await seedEndpoint({ userId, role: 'full' });
+    const controlledId = await seedEndpoint({ userId, role: 'controlled' });
+
+    const daemonHost = await ensureCanonicalHostForServer({ db, serverId: daemonId, now: NOW });
+    const controlledHost = await ensureCanonicalHostForServer({ db, serverId: controlledId, now: NOW });
+    await allocateActivePublicNodeId({ db, hostId: daemonHost.hostId, now: NOW, random: sequence(['5836294207']) });
+    await allocateActivePublicNodeId({ db, hostId: controlledHost.hostId, now: NOW, random: sequence(['5836294208']) });
+
+    await db.execute('UPDATE servers SET host_server_id = $2 WHERE id = $1', [controlledId, daemonId]);
+    const checked = await ensureCanonicalHostForServer({ db, serverId: daemonId, now: NOW + 5 });
+
+    expect(checked.conflict).toBe(true);
+    expect(checked.hostId).toBe(daemonHost.hostId);
+    expect(await isGuestAdmissionReady({ db, hostId: daemonHost.hostId })).toBe(false);
+    expect(await isGuestAdmissionReady({ db, hostId: controlledHost.hostId })).toBe(false);
+
+    const pending = await db.query<{ id: string }>(
+      "SELECT id FROM remote_desktop_host_merge_conflicts WHERE owner_user_id = $1 AND resolution = 'pending'",
+      [userId],
+    );
+    expect(pending).toHaveLength(1);
+  });
 });
