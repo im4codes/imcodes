@@ -20,6 +20,8 @@ export const IOS_APP_STORE_URL = 'https://apps.apple.com/us/app/im-codes/id67610
 export const GITHUB_RELEASES_URL = 'https://github.com/im4codes/imcodes/releases';
 
 export const CLIENT_DOWNLOAD_PATHS = {
+  pcAppMac: '/api/downloads/latest/pc-app-mac',
+  pcAppWin: '/api/downloads/latest/pc-app-win',
   macArm64: '/api/downloads/latest/desktop-mac',
   macIntel: '/api/downloads/latest/desktop-mac-intel',
   windows: '/api/downloads/latest/desktop-win',
@@ -33,6 +35,8 @@ export type AndroidVariant = 'fcm' | 'no-fcm';
 
 export interface ClientDownloadUrls {
   origin: string;
+  pcAppMac: string;
+  pcAppWin: string;
   macArm64: string;
   macIntel: string;
   windows: string;
@@ -81,6 +85,8 @@ export function resolveClientDownloadUrls(explicitBaseUrl?: string | null): Clie
   const origin = resolveDownloadOrigin(explicitBaseUrl);
   return {
     origin,
+    pcAppMac: `${origin}${CLIENT_DOWNLOAD_PATHS.pcAppMac}`,
+    pcAppWin: `${origin}${CLIENT_DOWNLOAD_PATHS.pcAppWin}`,
     macArm64: `${origin}${CLIENT_DOWNLOAD_PATHS.macArm64}`,
     macIntel: `${origin}${CLIENT_DOWNLOAD_PATHS.macIntel}`,
     windows: `${origin}${CLIENT_DOWNLOAD_PATHS.windows}`,

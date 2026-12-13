@@ -71,6 +71,8 @@ describe('client-downloads helpers', () => {
 
   it('builds complete client download URLs and local QR matrices without remote requests', () => {
     const urls = resolveClientDownloadUrls('https://host.im.codes');
+    expect(urls.pcAppMac).toBe(`https://host.im.codes${CLIENT_DOWNLOAD_PATHS.pcAppMac}`);
+    expect(urls.pcAppWin).toBe(`https://host.im.codes${CLIENT_DOWNLOAD_PATHS.pcAppWin}`);
     expect(urls.macArm64).toBe(`https://host.im.codes${CLIENT_DOWNLOAD_PATHS.macArm64}`);
     expect(urls.macIntel).toBe(`https://host.im.codes${CLIENT_DOWNLOAD_PATHS.macIntel}`);
     expect(urls.windows).toBe(`https://host.im.codes${CLIENT_DOWNLOAD_PATHS.windows}`);
@@ -117,6 +119,7 @@ describe('client-downloads helpers', () => {
     configure('https://host.im.codes');
 
     expect(isDownloadApiUrl('https://host.im.codes/api/downloads/latest/desktop-mac')).toBe(true);
+    expect(isDownloadApiUrl('https://host.im.codes/api/downloads/latest/pc-app-win')).toBe(true);
     expect(isDownloadApiUrl('https://evil.example/api/downloads/latest/desktop-mac')).toBe(false);
     expect(isDownloadApiUrl('https://github.com/im4codes/imcodes/releases')).toBe(false);
     expect(isSafeHttpDownloadUrl('https://dl.im.codes/file.pkg')).toBe(true);

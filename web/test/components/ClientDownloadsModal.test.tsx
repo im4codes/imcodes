@@ -34,16 +34,24 @@ describe('ClientDownloadsModal', () => {
     expect(container.querySelector('[data-testid="client-downloads-modal"]')).toBeNull();
   });
 
-  it('renders all 5 platforms with OS SVG logos, exact links, and local QR SVGs', () => {
+  it('renders Desktop App and 3-in-1 Controlled Node platforms with OS SVG logos, exact links, and local QR SVGs', () => {
     configure('https://selfhosted.example.com:8443');
     const { container, getByTestId } = render(<ClientDownloadsModal open onClose={() => {}} />);
 
-    for (const platform of ['macos', 'windows', 'linux', 'android', 'ios']) {
+    for (const platform of ['pc-app-macos', 'pc-app-windows', 'macos', 'windows', 'linux', 'android', 'ios']) {
       const card = container.querySelector(`[data-platform="${platform}"]`);
       expect(card).not.toBeNull();
       expect(card!.querySelector('.client-downloads-os-logo svg')).not.toBeNull();
     }
 
+    const pcAppSection = getByTestId('client-downloads-pc-app-section');
+    expect(pcAppSection).toBeTruthy();
+    expect(getByTestId('download-link-pc-app-mac').getAttribute('href')).toBe(
+      `https://selfhosted.example.com:8443${CLIENT_DOWNLOAD_PATHS.pcAppMac}`,
+    );
+    expect(getByTestId('download-link-pc-app-win').getAttribute('href')).toBe(
+      `https://selfhosted.example.com:8443${CLIENT_DOWNLOAD_PATHS.pcAppWin}`,
+    );
     expect(getByTestId('download-link-mac-arm64').getAttribute('href')).toBe(
       `https://selfhosted.example.com:8443${CLIENT_DOWNLOAD_PATHS.macArm64}`,
     );
@@ -136,6 +144,7 @@ describe('ClientDownloadsModal', () => {
     const css = readFileSync(resolve(__dirname, '../../src/styles.css'), 'utf8');
     expect(css).toMatch(/\.client-downloads-mobile-card\s+\.client-downloads-qr-frame\s*\{[^}]*margin-top:\s*auto/s);
     expect(css).toMatch(/\.client-downloads-mobile-card\s+\.client-downloads-btn-full\s*\{[^}]*margin-top:\s*0/s);
+    expect(css).toMatch(/@media\s*\(max-width:\s*640px\)[\s\S]*\.client-downloads-pc-app-grid\s*\{[^}]*grid-template-columns:\s*1fr/s);
     expect(css).toMatch(/@media\s*\(max-width:\s*640px\)[\s\S]*\.client-downloads-mobile-grid\s*\{[^}]*grid-template-columns:\s*1fr/s);
   });
 
@@ -173,6 +182,25 @@ describe('ClientDownloadsModal', () => {
     await vi.waitFor(() => {
       expect(fetchMock).toHaveBeenCalledWith(
         'https://app.im.codes/api/downloads/latest/desktop-mac?resolve=json',
+        expect.objectContaining({ credentials: 'same-origin' }),
+      );
+      expect(openSpy).toHaveBeenCalledWith(
+        'https://dl.im.codes/releases/master/imcodes-desktop-v1.0.0-arm64.pkg',
+        '_blank',
+        'noopener,noreferrer',
+      );
+    });
+
+    // Also intercepts Desktop App (pc-app-win) /api/downloads/ click in Electron PC App
+    fetchMock.mockClear();
+    openSpy.mockClear();
+    const pcWinLink = pcRender.getByTestId('download-link-pc-app-win');
+    const pcWinClick = new MouseEvent('click', { bubbles: true, cancelable: true });
+    pcWinLink.dispatchEvent(pcWinClick);
+    expect(pcWinClick.defaultPrevented).toBe(true);
+    await vi.waitFor(() => {
+      expect(fetchMock).toHaveBeenCalledWith(
+        'https://app.im.codes/api/downloads/latest/pc-app-win?resolve=json',
         expect.objectContaining({ credentials: 'same-origin' }),
       );
       expect(openSpy).toHaveBeenCalledWith(

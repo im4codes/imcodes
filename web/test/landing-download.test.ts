@@ -123,11 +123,15 @@ describe('landing/index.html Liquid Glass UI, AIDesk 4K positioning & desktop-fi
     expect(downloadPanel).toBeTruthy();
 
     const groups = Array.from(downloadPanel!.querySelectorAll('.dl-group'));
-    expect(groups.length).toBe(2);
-    expect(groups[0].getAttribute('data-dl-group')).toBe('desktop');
-    expect(groups[1].getAttribute('data-dl-group')).toBe('android');
+    expect(groups.length).toBe(3);
+    expect(groups[0].getAttribute('data-dl-group')).toBe('pc-app');
+    expect(groups[1].getAttribute('data-dl-group')).toBe('desktop');
+    expect(groups[2].getAttribute('data-dl-group')).toBe('android');
 
     const panelHtml = downloadPanel!.innerHTML;
+    expect(panelHtml.indexOf('data-dl-group="pc-app"')).toBeLessThan(
+      panelHtml.indexOf('data-dl-group="desktop"'),
+    );
     expect(panelHtml.indexOf('data-dl-group="desktop"')).toBeLessThan(
       panelHtml.indexOf('apps.apple.com/us/app/im-codes/id6761014424'),
     );
@@ -136,6 +140,8 @@ describe('landing/index.html Liquid Glass UI, AIDesk 4K positioning & desktop-fi
     );
 
     const expectedRoutes = [
+      '/api/downloads/latest/pc-app-mac',
+      '/api/downloads/latest/pc-app-win',
       '/api/downloads/latest/desktop-mac',
       '/api/downloads/latest/desktop-mac-intel',
       '/api/downloads/latest/desktop-win',
@@ -221,24 +227,24 @@ describe('landing/index.html Liquid Glass UI, AIDesk 4K positioning & desktop-fi
     dom.window.close();
   });
 
-  it('targets Windows .exe installer and highlights Windows button on Windows UA', () => {
+  it('targets Windows Desktop App .exe and highlights pc-app-win button on Windows UA', () => {
     const dom = bootLanding({
       userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/130.0.0.0 Safari/537.36',
       platform: 'Win32',
     });
     const doc = dom.window.document;
     const cta = doc.getElementById('hero-primary-cta')!;
-    expect(cta.getAttribute('href')).toBe('/api/downloads/latest/desktop-win');
-    expect(cta.textContent).toContain('Windows (.exe)');
+    expect(cta.getAttribute('href')).toBe('/api/downloads/latest/pc-app-win');
+    expect(cta.textContent).toContain('.exe');
 
-    const winBtn = doc.querySelector('[data-platform-btn="win"]')!;
+    const winBtn = doc.querySelector('[data-platform-btn="pc-app-win"]')!;
     expect(winBtn.classList.contains('recommended')).toBe(true);
     expect(winBtn.querySelector('.dl-rec-badge')?.textContent).toBe('Recommended');
 
     dom.window.close();
   });
 
-  it('handles Safari/Intel macOS safely via #download and upgrades via userAgentData architecture', async () => {
+  it('targets Universal macOS Desktop App .dmg and highlights pc-app-mac on macOS UAs', async () => {
     const dom = bootLanding({
       userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 Safari/605.1.15',
       platform: 'MacIntel',
@@ -250,17 +256,17 @@ describe('landing/index.html Liquid Glass UI, AIDesk 4K positioning & desktop-fi
     const doc = dom.window.document;
     const cta = doc.getElementById('hero-primary-cta')!;
 
-    expect(cta.getAttribute('href')).toBe('#download');
-    expect(doc.querySelector('[data-platform-btn="mac-arm64"]')?.classList.contains('recommended')).toBe(true);
+    expect(cta.getAttribute('href')).toBe('/api/downloads/latest/pc-app-mac');
+    expect(cta.textContent).toContain('.dmg');
+    expect(doc.querySelector('[data-platform-btn="pc-app-mac"]')?.classList.contains('recommended')).toBe(true);
 
     await new Promise((r) => setTimeout(r, 0));
-    expect(cta.getAttribute('href')).toBe('/api/downloads/latest/desktop-mac');
-    expect(cta.textContent).toContain('Apple Silicon');
+    expect(cta.getAttribute('href')).toBe('/api/downloads/latest/pc-app-mac');
 
     dom.window.close();
   });
 
-  it('handles macOS x86 architecture hint and Linux Debian vs generic UAs', () => {
+  it('keeps macOS Universal CTA under x86 hint and handles Linux Debian vs generic UAs', () => {
     const macIntelDom = bootLanding({
       userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)',
       platform: 'MacIntel',
@@ -274,10 +280,10 @@ describe('landing/index.html Liquid Glass UI, AIDesk 4K positioning & desktop-fi
     api.setDetectedArchForTest('x86');
     api.applyPlatformRecommendation();
     expect(macIntelDom.window.document.getElementById('hero-primary-cta')?.getAttribute('href')).toBe(
-      '/api/downloads/latest/desktop-mac-intel',
+      '/api/downloads/latest/pc-app-mac',
     );
     expect(
-      macIntelDom.window.document.querySelector('[data-platform-btn="mac-intel"]')?.classList.contains('recommended'),
+      macIntelDom.window.document.querySelector('[data-platform-btn="pc-app-mac"]')?.classList.contains('recommended'),
     ).toBe(true);
     macIntelDom.window.close();
 
@@ -338,9 +344,9 @@ describe('landing/index.html Liquid Glass UI, AIDesk 4K positioning & desktop-fi
       win.__IMCODES_LANDING__.setLang(lang);
       const doc = dom.window.document;
       const cta = doc.getElementById('hero-primary-cta')!;
-      expect(cta.getAttribute('href')).toBe('/api/downloads/latest/desktop-win');
+      expect(cta.getAttribute('href')).toBe('/api/downloads/latest/pc-app-win');
       expect(cta.textContent).toBe(win.__IMCODES_LANDING__.PLATFORM_I18N[lang].cta_win);
-      expect(doc.querySelector('[data-platform-btn="win"] .dl-rec-badge')?.textContent).toBe(
+      expect(doc.querySelector('[data-platform-btn="pc-app-win"] .dl-rec-badge')?.textContent).toBe(
         win.__IMCODES_LANDING__.PLATFORM_I18N[lang].rec_badge,
       );
     }

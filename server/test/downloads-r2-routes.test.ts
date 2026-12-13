@@ -30,6 +30,7 @@ import {
   DEFAULT_CONTROLLED_NODE_ARTIFACT_R2_BASE_URL,
   invalidateReleaseArtifactsManifestCache,
   invalidateR2ReleaseManifestCache,
+  parsePcAppYamlManifestFilename,
   resolveArtifactChannel,
   resolveControlledNodeExternalArtifact,
   resolveR2ObjectUrl,
@@ -1264,5 +1265,180 @@ describe('two-channel R2 distribution, /api/downloads/latest, and Linux/macOS RD
     });
     const presignRes = await presignApp.request('/api/downloads/latest/desktop-mac?resolve=json');
     expect(presignRes.status).toBe(404);
+  });
+
+  it('resolves pc-app-win and pc-app-mac via R2 YAML manifests with strict validation and channel isolation', async () => {
+    const requestedUrls: string[] = [];
+    const fetchMock = vi.fn<typeof fetch>(async (input) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      requestedUrls.push(url);
+      if (url === 'https://dl.im.codes/pc-app/latest.yml') {
+        return new Response(
+          [
+            'version: 0.2.3',
+            'files:',
+            '  - url: IM.codes-Setup-0.2.3-x64.exe',
+            'path: IM.codes-Setup-0.2.3-x64.exe',
+          ].join('\n'),
+          { status: 200 },
+        );
+      }
+      if (url === 'https://dl.im.codes/pc-app/latest-mac.yml') {
+        return new Response(
+          [
+            'version: 0.2.3',
+            'files:',
+            "  - url: 'IM.codes-0.2.3-universal.dmg' # universal image",
+            '  - url: "IM.codes-0.2.3-universal.zip"',
+            'path: IM.codes-0.2.3-universal.zip',
+          ].join('\n'),
+          { status: 200 },
+        );
+      }
+      if (url === 'https://dl.im.codes/dev/pc-app/latest.yml') {
+        return new Response(
+          [
+            'version: 0.2.3-dev.7',
+            'path: IM.codes-Setup-0.2.3-dev.7-x64.exe',
+          ].join('\n'),
+          { status: 200 },
+        );
+      }
+      if (url === 'https://dl.im.codes/dev/pc-app/latest-mac.yml') {
+        return new Response(
+          [
+            'version: 0.2.3-dev.7',
+            'files:',
+            '  - url: IM.codes-0.2.3-dev.7-universal.zip',
+            'path: IM.codes-0.2.3-dev.7-universal.zip',
+          ].join('\n'),
+          { status: 200 },
+        );
+      }
+      return new Response('not found', { status: 404 });
+    });
+    setR2ManifestFetchForTests(fetchMock);
+
+    const makeAppWithEnv = (extraEnv: Partial<Env> = {}) => {
+      const app = new Hono<{ Bindings: Env }>();
+      app.use('*', async (c, next) => {
+        (c as unknown as { env: Record<string, unknown> }).env = {
+          ...extraEnv,
+        };
+        await next();
+      });
+      app.route('/api/downloads', createDownloadsRoutes(() => undefined));
+      return app;
+    };
+
+    const masterApp = makeAppWithEnv();
+
+    // Master default resolves pc-app/latest*.yml (no master/ prefix)
+    const winMaster302 = await masterApp.request('/api/downloads/latest/pc-app-win');
+    expect(winMaster302.status).toBe(302);
+    expect(winMaster302.headers.get('location')).toBe('https://dl.im.codes/pc-app/IM.codes-Setup-0.2.3-x64.exe');
+
+    const macMasterJson = await masterApp.request('/api/downloads/latest/pc-app-mac?resolve=json');
+    expect(macMasterJson.status).toBe(200);
+    expect(await macMasterJson.json()).toEqual({
+      ok: true,
+      mode: 'redirect',
+      url: 'https://dl.im.codes/pc-app/IM.codes-0.2.3-universal.dmg',
+    });
+
+    // Explicit ?channel=dev still fetches dev/pc-app/* even on a master server, and falls back to .zip if no .dmg exists
+    const winDevJson = await masterApp.request('/api/downloads/latest/pc-app-win?channel=dev&resolve=json');
+    expect(winDevJson.status).toBe(200);
+    expect(await winDevJson.json()).toEqual({
+      ok: true,
+      mode: 'redirect',
+      url: 'https://dl.im.codes/dev/pc-app/IM.codes-Setup-0.2.3-dev.7-x64.exe',
+    });
+
+    const macDev302 = await masterApp.request('/api/downloads/latest/pc-app-mac?channel=dev');
+    expect(macDev302.status).toBe(302);
+    expect(macDev302.headers.get('location')).toBe('https://dl.im.codes/dev/pc-app/IM.codes-0.2.3-dev.7-universal.zip');
+
+    // Subsequent master hits are served from cache (only 4 total R2 manifest fetches)
+    const winMasterCached = await masterApp.request('/api/downloads/latest/pc-app-win?resolve=json');
+    expect(await winMasterCached.json()).toEqual({
+      ok: true,
+      mode: 'redirect',
+      url: 'https://dl.im.codes/pc-app/IM.codes-Setup-0.2.3-x64.exe',
+    });
+    expect(requestedUrls).toEqual([
+      'https://dl.im.codes/pc-app/latest.yml',
+      'https://dl.im.codes/pc-app/latest-mac.yml',
+      'https://dl.im.codes/dev/pc-app/latest.yml',
+      'https://dl.im.codes/dev/pc-app/latest-mac.yml',
+    ]);
+
+    // USE_R2_ARTIFACT=false falls back to channel-appropriate GitHub Releases without calling R2
+    const githubOnlyApp = makeAppWithEnv({ USE_R2_ARTIFACT: 'false' });
+    const ghMaster = await githubOnlyApp.request('/api/downloads/latest/pc-app-mac?resolve=json');
+    expect(ghMaster.status).toBe(200);
+    expect(await ghMaster.json()).toEqual({
+      ok: true,
+      mode: 'redirect',
+      url: 'https://github.com/im4codes/imcodes/releases/latest',
+    });
+    const ghDev = await githubOnlyApp.request('/api/downloads/latest/pc-app-win?channel=dev&resolve=json');
+    expect(ghDev.status).toBe(200);
+    expect(await ghDev.json()).toEqual({
+      ok: true,
+      mode: 'redirect',
+      url: 'https://github.com/im4codes/imcodes/releases',
+    });
+
+    // Presigned private R2 mode presigns both the YAML manifest fetch and returned binary download URL
+    invalidateR2ReleaseManifestCache();
+    const presignRequested: string[] = [];
+    setR2ManifestFetchForTests(async (input) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      presignRequested.push(url);
+      return new Response('path: IM.codes-Setup-0.2.3-x64.exe\n', { status: 200 });
+    });
+    const presignApp = makeAppWithEnv({
+      CONTROLLED_NODE_ARTIFACT_R2_BASE_URL: undefined,
+      USE_R2_ARTIFACT: 'true',
+      R2_ACCOUNT_ID: 'c'.repeat(32),
+      R2_BUCKET: 'private-bucket',
+      R2_ACCESS_KEY_ID: 'AKIAIOSFODNN7EXAMPLE',
+      R2_SECRET_ACCESS_KEY: 'wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY',
+    });
+    const presignRes = await presignApp.request('/api/downloads/latest/pc-app-win?resolve=json');
+    expect(presignRes.status).toBe(200);
+    const presignBody = await presignRes.json() as { ok: boolean; mode: string; url: string };
+    expect(presignBody.ok).toBe(true);
+    expect(presignBody.mode).toBe('redirect');
+    expect(presignRequested[0]).toContain('/private-bucket/pc-app/latest.yml?');
+    expect(presignRequested[0]).toContain('X-Amz-Signature=');
+    expect(presignBody.url).toContain('/private-bucket/pc-app/IM.codes-Setup-0.2.3-x64.exe?');
+    expect(presignBody.url).toContain('X-Amz-Signature=');
+
+    // Malicious YAML manifest falls back cleanly to GitHub Releases
+    invalidateR2ReleaseManifestCache();
+    setR2ManifestFetchForTests(async () => new Response('path: ../evil.exe\n', { status: 200 }));
+    const rejectedRes = await masterApp.request('/api/downloads/latest/pc-app-win?resolve=json');
+    expect(rejectedRes.status).toBe(200);
+    expect(await rejectedRes.json()).toEqual({
+      ok: true,
+      mode: 'redirect',
+      url: 'https://github.com/im4codes/imcodes/releases/latest',
+    });
+  });
+
+  it('rejects unsafe or mismatched filenames in pc-app YAML manifests', () => {
+    expect(parsePcAppYamlManifestFilename('path: ../evil.exe', 'win')).toBeNull();
+    expect(parsePcAppYamlManifestFilename('path: sub/IM.codes-Setup-1.0.0.exe', 'win')).toBeNull();
+    expect(parsePcAppYamlManifestFilename('path: sub\\IM.codes-Setup-1.0.0.exe', 'win')).toBeNull();
+    expect(parsePcAppYamlManifestFilename('path: https://evil.com/app.exe', 'win')).toBeNull();
+    expect(parsePcAppYamlManifestFilename('path: IM.codes-Setup.exe?x=1', 'win')).toBeNull();
+    expect(parsePcAppYamlManifestFilename('path: "IM.codes Setup.exe"', 'win')).toBeNull();
+    expect(parsePcAppYamlManifestFilename('path: IM.codes-Setup.exe.blockmap', 'win')).toBeNull();
+    expect(parsePcAppYamlManifestFilename('files:\n  - url: ../evil.dmg\npath: IM.codes-1.0.0.zip', 'mac')).toBeNull();
+    expect(parsePcAppYamlManifestFilename('path: IM.codes-1.0.0.exe', 'mac')).toBeNull();
+    expect(parsePcAppYamlManifestFilename('path: IM.codes-1.0.0.dmg', 'win')).toBeNull();
+    expect(parsePcAppYamlManifestFilename('', 'mac')).toBeNull();
   });
 });

@@ -3,8 +3,11 @@ import { join } from 'node:path';
 import type { EnvConfig } from '../env.js';
 import logger from '../util/logger.js';
 import { presignR2Artifact, r2CredentialsFromEnv } from './r2-relay.js';
-import type {
-  AndroidReleaseManifestResponse,
+import {
+  PC_APP_MANIFEST_FILENAMES,
+  resolvePcAppR2Prefix,
+  type AndroidReleaseManifestResponse,
+  type PcAppDownloadPlatform,
 } from '../../../shared/client-downloads.js';
 import type { ControlledNodeAbiProfile } from '../../../shared/controlled-node-abi.js';
 import {
@@ -383,12 +386,13 @@ function setCachedR2Json(
   r2JsonCache.set(cacheKey, { expiresAt: Date.now() + ttlMs, result });
 }
 
-async function fetchCachedR2Json<T>(
+async function fetchCachedR2Text<T>(
   namespace: string,
   env: Partial<EnvConfig>,
   channel: ArtifactReleaseChannel,
   relativeKey: string,
-  parse: (value: unknown) => T | null,
+  accept: string,
+  parseRaw: (rawText: string) => T | null,
   waitTimeoutMs?: number,
 ): Promise<R2JsonFetchResult<T> | null> {
   const manifestUrl = resolveR2ObjectUrl(env, relativeKey);
@@ -429,7 +433,7 @@ async function fetchCachedR2Json<T>(
         const response = await fetchImpl(manifestUrl, {
           method: 'GET',
           signal: controller.signal,
-          headers: { accept: 'application/json' },
+          headers: { accept },
         });
         if (!response.ok) {
           await response.body?.cancel().catch(() => {});
@@ -444,13 +448,7 @@ async function fetchCachedR2Json<T>(
         const rawText = await response.text();
         const actualBytes = Buffer.byteLength(rawText, 'utf8');
         if (actualBytes <= 0 || actualBytes > MAX_MANIFEST_BYTES) return miss('invalid_size');
-        let json: unknown;
-        try {
-          json = JSON.parse(rawText) as unknown;
-        } catch {
-          return miss('invalid_manifest');
-        }
-        const parsed = parse(json);
+        const parsed = parseRaw(rawText);
         if (!parsed) return miss('invalid_manifest');
         const hit: R2JsonFetchResult<T> = { status: 'ok', data: parsed };
         setCachedR2Json(cacheKey, hit, R2_MANIFEST_CACHE_HIT_TTL_MS);
@@ -481,6 +479,31 @@ async function fetchCachedR2Json<T>(
   }
 
   return await promise;
+}
+
+async function fetchCachedR2Json<T>(
+  namespace: string,
+  env: Partial<EnvConfig>,
+  channel: ArtifactReleaseChannel,
+  relativeKey: string,
+  parse: (value: unknown) => T | null,
+  waitTimeoutMs?: number,
+): Promise<R2JsonFetchResult<T> | null> {
+  return await fetchCachedR2Text(
+    namespace,
+    env,
+    channel,
+    relativeKey,
+    'application/json',
+    (rawText) => {
+      try {
+        return parse(JSON.parse(rawText) as unknown);
+      } catch {
+        return null;
+      }
+    },
+    waitTimeoutMs,
+  );
 }
 
 async function fetchLiveR2VersionResult(
@@ -684,4 +707,104 @@ export function resolveGitHubReleasesUrl(
   const rawBase = env.CONTROLLED_NODE_ARTIFACT_GITHUB_BASE_URL?.trim();
   const baseUrl = (rawBase ? parseHttpsBaseUrl(rawBase) : null) ?? DEFAULT_GITHUB_BASE_URL;
   return channel === 'dev' ? `${baseUrl}/${repo}/releases` : `${baseUrl}/${repo}/releases/latest`;
+}
+
+function stripYamlScalar(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const quote = trimmed[0];
+  if (quote === '\'' || quote === '"') {
+    const closeIdx = trimmed.indexOf(quote, 1);
+    if (closeIdx === -1) return null;
+    const trailing = trimmed.slice(closeIdx + 1).trim();
+    if (trailing && !trailing.startsWith('#')) return null;
+    return trimmed.slice(1, closeIdx).trim() || null;
+  }
+  const commentIdx = trimmed.search(/\s+#/u);
+  const unquoted = (commentIdx === -1 ? trimmed : trimmed.slice(0, commentIdx)).trim();
+  return unquoted || null;
+}
+
+function parseSafeFlatFilename(rawScalar: string): string | null {
+  const value = stripYamlScalar(rawScalar);
+  if (!value || value.includes('..') || !SAFE_FLAT_FILENAME_RE.test(value)) {
+    return null;
+  }
+  return value;
+}
+
+export function parsePcAppYamlManifestFilename(
+  rawYaml: string,
+  platform: PcAppDownloadPlatform,
+): string | null {
+  if (!rawYaml.trim()) return null;
+  let pathCandidate: string | null = null;
+  const fileUrlCandidates: string[] = [];
+  let inFilesSection = false;
+
+  for (const line of rawYaml.split(/\r?\n/u)) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith('#')) continue;
+
+    if (!/^\s/u.test(line)) {
+      const pathMatch = /^path\s*:\s*(.*)$/u.exec(line);
+      if (pathMatch) {
+        const parsed = parseSafeFlatFilename(pathMatch[1] ?? '');
+        if (!parsed) return null;
+        pathCandidate = parsed;
+        inFilesSection = false;
+        continue;
+      }
+      if (/^files\s*:\s*(?:\[\s*\])?\s*(?:#.*)?$/u.test(line)) {
+        inFilesSection = !line.includes('[]');
+        continue;
+      }
+      inFilesSection = false;
+      continue;
+    }
+
+    if (inFilesSection) {
+      const urlMatch = /^\s+(?:-\s*)?url\s*:\s*(.+)$/u.exec(line);
+      if (urlMatch) {
+        const parsed = parseSafeFlatFilename(urlMatch[1] ?? '');
+        if (!parsed) return null;
+        fileUrlCandidates.push(parsed);
+      }
+    }
+  }
+
+  if (platform === 'win') {
+    if (pathCandidate && pathCandidate.toLowerCase().endsWith('.exe')) return pathCandidate;
+    return fileUrlCandidates.find((name) => name.toLowerCase().endsWith('.exe')) ?? null;
+  }
+
+  return (
+    fileUrlCandidates.find((name) => name.toLowerCase().endsWith('.dmg'))
+    ?? (pathCandidate && pathCandidate.toLowerCase().endsWith('.dmg') ? pathCandidate : null)
+    ?? fileUrlCandidates.find((name) => name.toLowerCase().endsWith('.zip'))
+    ?? (pathCandidate && pathCandidate.toLowerCase().endsWith('.zip') ? pathCandidate : null)
+  );
+}
+
+export async function resolvePcAppDownloadUrl(
+  env: Partial<EnvConfig>,
+  channel: ArtifactReleaseChannel,
+  platform: PcAppDownloadPlatform,
+  options?: { r2TimeoutMs?: number },
+): Promise<string | null> {
+  const prefix = resolvePcAppR2Prefix(channel);
+  const manifestKey = `${prefix}/${PC_APP_MANIFEST_FILENAMES[platform]}`;
+  const result = await fetchCachedR2Text(
+    `pc-app-${platform}`,
+    env,
+    channel,
+    manifestKey,
+    'application/yaml, text/yaml, text/plain, */*',
+    (rawText) => parsePcAppYamlManifestFilename(rawText, platform),
+    options?.r2TimeoutMs,
+  );
+  if (!result || result.status !== 'ok' || !result.data) {
+    return null;
+  }
+  return resolveR2ObjectUrl(env, `${prefix}/${result.data}`);
 }

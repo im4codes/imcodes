@@ -33692,6 +33692,11 @@ html.native-ios-mac .global-task-mode-entry-btn {
   flex-direction: column;
   gap: 10px;
 }
+.client-downloads-section-head {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
 .client-downloads-section-title {
   margin: 0;
   font-size: 11.5px;
@@ -33699,6 +33704,17 @@ html.native-ios-mac .global-task-mode-entry-btn {
   letter-spacing: 0.06em;
   text-transform: uppercase;
   color: #7dd3fc;
+}
+.client-downloads-section-desc {
+  margin: 0;
+  font-size: 12px;
+  color: #94a3b8;
+  line-height: 1.4;
+}
+.client-downloads-pc-app-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
 }
 .client-downloads-desktop-grid {
   display: grid;
@@ -33939,6 +33955,9 @@ html.native-ios-mac .global-task-mode-entry-btn {
   }
   .pc-app-update-actions {
     justify-content: flex-end;
+  }
+  .client-downloads-pc-app-grid {
+    grid-template-columns: 1fr;
   }
   .client-downloads-desktop-grid {
     grid-template-columns: 1fr;

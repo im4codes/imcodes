@@ -52,6 +52,29 @@ export const DESKTOP_DOWNLOAD_TARGET_MANIFEST_KEYS = Object.freeze({
 
 export type DesktopDownloadTarget = keyof typeof DESKTOP_DOWNLOAD_TARGET_MANIFEST_KEYS;
 
+export const PC_APP_DOWNLOAD_TARGETS = Object.freeze({
+  'pc-app-mac': 'mac',
+  'pc-app-win': 'win',
+} as const);
+
+export type PcAppDownloadTarget = keyof typeof PC_APP_DOWNLOAD_TARGETS;
+export type PcAppDownloadPlatform = (typeof PC_APP_DOWNLOAD_TARGETS)[PcAppDownloadTarget];
+
+export const PC_APP_MANIFEST_FILENAMES: Readonly<Record<PcAppDownloadPlatform, string>> = Object.freeze({
+  win: 'latest.yml',
+  mac: 'latest-mac.yml',
+});
+
+export function resolvePcAppPlatform(target: string): PcAppDownloadPlatform | null {
+  return Object.prototype.hasOwnProperty.call(PC_APP_DOWNLOAD_TARGETS, target)
+    ? PC_APP_DOWNLOAD_TARGETS[target as PcAppDownloadTarget]
+    : null;
+}
+
+export function resolvePcAppR2Prefix(channel: ClientDownloadChannel): string {
+  return channel === 'dev' ? 'dev/pc-app' : 'pc-app';
+}
+
 export function resolveDesktopManifestArtifactKey(target: string): string | null {
   return Object.prototype.hasOwnProperty.call(DESKTOP_DOWNLOAD_TARGET_MANIFEST_KEYS, target)
     ? DESKTOP_DOWNLOAD_TARGET_MANIFEST_KEYS[target as DesktopDownloadTarget]

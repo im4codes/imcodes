@@ -991,7 +991,7 @@ footer {
         <a class="cta-btn" href="#install" data-i18n="cta_install">CLI / Daemon Install</a>
         <a class="cta-btn" href="#selfhost" data-i18n="cta_selfhost">Self-Host Docker</a>
       </div>
-      <p class="hero-os-note" id="hero-os-note" data-i18n="hero_desktop_note">Desktop app bundles built-in Daemon, Controlled Nodes &amp; 4K Remote Desktop — no Node/npm required.</p>
+      <p class="hero-os-note" id="hero-os-note" data-i18n="hero_desktop_note">Desktop App (macOS Universal .dmg / Windows .exe) or 3-in-1 Daemon + Controlled Node installer — no Node/npm required.</p>
     </div>
     <div class="hero-visual">
       <a class="hero-showcase" href="#" onclick="openLightbox(3);return false">
@@ -1262,8 +1262,15 @@ footer {
 <section id="download">
   <h2><span data-i18n="h_download">download</span></h2>
   <div class="panel">
-    <div class="dl-group" data-dl-group="desktop" style="margin-top: 0;">
-      <div class="dl-label" data-i18n="dl_desktop_label">Desktop installers (Recommended &middot; Built-in Daemon + Controlled Nodes &middot; No npm required &middot; R2 CDN)</div>
+    <div class="dl-group" data-dl-group="pc-app" style="margin-top: 0;">
+      <div class="dl-label" data-i18n="dl_pc_app_label">Desktop App (IM.codes Electron GUI &middot; Windows / macOS Universal &middot; R2 CDN)</div>
+      <div class="dl-links">
+        <a class="dl-btn" data-platform-btn="pc-app-mac" href="/api/downloads/latest/pc-app-mac"><span data-i18n="dl_pc_app_mac">macOS Universal (.dmg)</span></a>
+        <a class="dl-btn" data-platform-btn="pc-app-win" href="/api/downloads/latest/pc-app-win"><span data-i18n="dl_pc_app_win">Windows Setup (.exe)</span></a>
+      </div>
+    </div>
+    <div class="dl-group" data-dl-group="desktop">
+      <div class="dl-label" data-i18n="dl_desktop_label">Daemon + Controlled Node (3-in-1 Installer &middot; Host a Machine &middot; No npm required &middot; R2 CDN)</div>
       <div class="dl-links">
         <a class="dl-btn" data-platform-btn="mac-arm64" href="/api/downloads/latest/desktop-mac"><span data-i18n="dl_desktop_mac">macOS Apple Silicon (.pkg)</span></a>
         <a class="dl-btn" data-platform-btn="mac-intel" href="/api/downloads/latest/desktop-mac-intel"><span data-i18n="dl_desktop_mac_intel">macOS Intel (.pkg)</span></a>
@@ -1450,7 +1457,7 @@ const I18N = {
     hero_output: '已绑定 app.im.codes · 守护进程已启动 · 已注册为系统服务',
     copy_hint: '点击复制',
     cta_download: '下载桌面版', cta_all_downloads: 'App 与全部平台', cta_install: '命令行安装 (CLI / Daemon)', cta_selfhost: 'Docker 自托管',
-    hero_desktop_note: '桌面端内置 Daemon、受控节点与 4K 远程桌面，开箱即用，无需预装 Node / npm。',
+    hero_desktop_note: '提供独立桌面客户端（macOS 通用 .dmg / Windows .exe）与三合一受控节点安装包（内置 Daemon、受控节点与 4K 远程桌面），免装 Node / npm。',
     self_host_warning: '<strong>强烈建议自行部署。</strong><code>app.im.codes</code> 是共享测试实例，无可用性保证，可能被限流、攻击或不可用。这是个人项目，不提供商用保障。正式使用请部署到自己的服务器。',
     h_pillars: '五大核心支柱',
     p1_title: '1. 免费 AI 控制的 4K 远程桌面（AIDesk · AIDesk.to）', p1_badge: '免费 · 不限速 · 多机 4K 远桌',
@@ -1553,7 +1560,8 @@ const I18N = {
     watch_badge: 'iPhone · iPad · Apple Watch',
     watch_download: 'Watch App 提供会话列表、未读计数和快捷回复。',
     dl_android_label: 'Android 最新版（R2 CDN）', dl_android_fcm: 'APK（Google 服务版）', dl_android_nofcm: 'APK（无谷歌独立版）',
-    dl_desktop_label: '桌面端安装包（推荐 · 内置 Daemon 与受控节点 · 免装 npm · R2 CDN）', dl_desktop_mac: 'macOS Apple Silicon (.pkg)', dl_desktop_mac_intel: 'macOS Intel (.pkg)', dl_desktop_win: 'Windows (.exe)', dl_desktop_deb: 'Linux (.deb)', dl_desktop_sh: 'Linux (.sh)',
+    dl_pc_app_label: '桌面客户端（IM.codes Electron GUI · macOS 通用版 / Windows · R2 CDN）', dl_pc_app_mac: 'macOS 通用版 (.dmg)', dl_pc_app_win: 'Windows 安装包 (.exe)',
+    dl_desktop_label: '受控节点与 Daemon 三合一安装包（部署被控主机 · 内置 Daemon + 受控节点 + 4K 远程桌面 · 免装 npm · R2 CDN）', dl_desktop_mac: 'macOS Apple Silicon (.pkg)', dl_desktop_mac_intel: 'macOS Intel (.pkg)', dl_desktop_win: 'Windows (.exe)', dl_desktop_deb: 'Linux (.deb)', dl_desktop_sh: 'Linux (.sh)',
     dl_archive_note: '最新版通过 R2 CDN 分发；历史/老版本请前往 <a href="https://github.com/im4codes/imcodes/releases" target="_blank" rel="noopener">GitHub Releases</a> 下载。',
     h_install: '安装',
     install_cli_note: '适用于无桌面服务器、WSL 或纯命令行安装（内置 R2 CDN 与国内镜像加速；上方桌面端安装包已内置 Daemon、受控节点与 4K 远程桌面，无需预装 Node / npm；兜底方案：<code>npm install -g imcodes</code>）。',
@@ -1600,7 +1608,7 @@ const I18N = {
     hero_output: '已綁定 app.im.codes · 守護程序已啟動 · 已註冊為系統服務',
     copy_hint: '點擊複製',
     cta_download: '下載桌面版', cta_all_downloads: 'App 與全部平台', cta_install: '命令列安裝 (CLI / Daemon)', cta_selfhost: 'Docker 自託管',
-    hero_desktop_note: '桌面端內建 Daemon、受控節點與 4K 遠端桌面，開箱即用，無需預裝 Node / npm。',
+    hero_desktop_note: '提供獨立桌面用戶端（macOS 通用 .dmg / Windows .exe）與三合一受控節點安裝包（內建 Daemon、受控節點與 4K 遠端桌面），免裝 Node / npm。',
     self_host_warning: '<strong>強烈建議自行部署。</strong><code>app.im.codes</code> 是共享測試實例，無可用性保證，可能被限流、攻擊或不可用。這是個人專案，不提供商用保障。正式使用請部署到自己的伺服器。',
     h_pillars: '五大核心支柱',
     p1_title: '1. 免費 AI 控制的 4K 遠端桌面（AIDesk · AIDesk.to）', p1_badge: '免費 · 不限速 · 多機 4K 遠桌',
@@ -1703,7 +1711,8 @@ const I18N = {
     watch_badge: 'iPhone · iPad · Apple Watch',
     watch_download: 'Watch App 提供會話列表、未讀計數和快捷回覆。',
     dl_android_label: 'Android 最新版（R2 CDN）', dl_android_fcm: 'APK（Google 服務版）', dl_android_nofcm: 'APK（無 Google 獨立版）',
-    dl_desktop_label: '桌面端安裝包（推薦 · 內建 Daemon 與受控節點 · 免裝 npm · R2 CDN）', dl_desktop_mac: 'macOS Apple Silicon (.pkg)', dl_desktop_mac_intel: 'macOS Intel (.pkg)', dl_desktop_win: 'Windows (.exe)', dl_desktop_deb: 'Linux (.deb)', dl_desktop_sh: 'Linux (.sh)',
+    dl_pc_app_label: '桌面用戶端（IM.codes Electron GUI · macOS 通用版 / Windows · R2 CDN）', dl_pc_app_mac: 'macOS 通用版 (.dmg)', dl_pc_app_win: 'Windows 安裝包 (.exe)',
+    dl_desktop_label: '受控節點與 Daemon 三合一安裝包（部署受控主機 · 內建 Daemon + 受控節點 + 4K 遠端桌面 · 免裝 npm · R2 CDN）', dl_desktop_mac: 'macOS Apple Silicon (.pkg)', dl_desktop_mac_intel: 'macOS Intel (.pkg)', dl_desktop_win: 'Windows (.exe)', dl_desktop_deb: 'Linux (.deb)', dl_desktop_sh: 'Linux (.sh)',
     dl_archive_note: '最新版透過 R2 CDN 分發；歷史／舊版本請前往 <a href="https://github.com/im4codes/imcodes/releases" target="_blank" rel="noopener">GitHub Releases</a> 下載。',
     h_install: '安裝',
     install_cli_note: '適用於無桌面伺服器、WSL 或純命令列安裝（內建 R2 CDN 與加速鏡像；上方桌面端安裝包已內建 Daemon、受控節點與 4K 遠端桌面，無需預裝 Node / npm；備援方案：<code>npm install -g imcodes</code>）。',
@@ -1750,7 +1759,7 @@ const I18N = {
     hero_output: 'app.im.codes にバインド完了 · デーモン起動 · システムサービスとして登録',
     copy_hint: 'クリックでコピー',
     cta_download: 'デスクトップ版をダウンロード', cta_all_downloads: 'アプリ & 全プラットフォーム', cta_install: 'CLI / デーモン導入', cta_selfhost: 'Docker セルフホスト',
-    hero_desktop_note: 'デスクトップ版は Daemon・制御対象ノード・4K リモートデスクトップを内蔵し、Node / npm 不要です。',
+    hero_desktop_note: 'デスクトップアプリ（macOS Universal .dmg / Windows .exe）と 3-in-1 Daemon・制御ノードインストーラー（Node / npm 不要）を用意。',
     self_host_warning: '<strong>セルフホスティングを強く推奨します。</strong><code>app.im.codes</code> は共有テストインスタンスであり、稼働保証はありません。レート制限、攻撃対象、利用不可の可能性があります。個人プロジェクトのため商用サポートはありません。評価以外の用途では自社インフラにデプロイしてください。',
     h_pillars: '5つのコア機能',
     p1_title: '1. 無料 AI 制御 4K リモートデスクトップ（AIDesk · AIDesk.to）', p1_badge: '無料 · 無制限速度 · マルチ OS 4K',
@@ -1853,7 +1862,8 @@ const I18N = {
     watch_badge: 'iPhone · iPad · Apple Watch',
     watch_download: 'Watch アプリはセッション一覧、未読数、クイック返信に対応しています。',
     dl_android_label: 'Android 最新版（R2 CDN）', dl_android_fcm: 'APK（Google 対応版）', dl_android_nofcm: 'APK（Google なし版）',
-    dl_desktop_label: 'デスクトップインストーラー（推奨 · Daemon・制御ノード内蔵 · npm 不要 · R2 CDN）', dl_desktop_mac: 'macOS Apple Silicon (.pkg)', dl_desktop_mac_intel: 'macOS Intel (.pkg)', dl_desktop_win: 'Windows (.exe)', dl_desktop_deb: 'Linux (.deb)', dl_desktop_sh: 'Linux (.sh)',
+    dl_pc_app_label: 'デスクトップアプリ（IM.codes Electron GUI · macOS Universal / Windows · R2 CDN）', dl_pc_app_mac: 'macOS Universal (.dmg)', dl_pc_app_win: 'Windows セットアップ (.exe)',
+    dl_desktop_label: 'Daemon + 制御ノード（3-in-1 インストーラー · ホスト登録用 · npm 不要 · R2 CDN）', dl_desktop_mac: 'macOS Apple Silicon (.pkg)', dl_desktop_mac_intel: 'macOS Intel (.pkg)', dl_desktop_win: 'Windows (.exe)', dl_desktop_deb: 'Linux (.deb)', dl_desktop_sh: 'Linux (.sh)',
     dl_archive_note: '最新版は R2 CDN から配信されます。旧バージョンは <a href="https://github.com/im4codes/imcodes/releases" target="_blank" rel="noopener">GitHub Releases</a> をご利用ください。',
     h_install: 'インストール',
     install_cli_note: 'ヘッドレスサーバー、WSL、または CLI のみの導入向けです（R2 CDN ＋ 高速ミラー対応。上のデスクトップ版は Daemon・制御ノード・4K リモートデスクトップを内蔵しており Node / npm 不要、フォールバック: <code>npm install -g imcodes</code>）。',
@@ -1900,7 +1910,7 @@ const I18N = {
     hero_output: 'app.im.codes에 바인딩 완료 · 데몬 시작됨 · 시스템 서비스로 등록됨',
     copy_hint: '클릭하여 복사',
     cta_download: '데스크톱 다운로드', cta_all_downloads: '앱 & 전체 플랫폼', cta_install: 'CLI / 데몬 설치', cta_selfhost: 'Docker 셀프 호스팅',
-    hero_desktop_note: '데스크톱 앱은 Daemon, 제어 노드, 4K 원격 데스크톱을 기본 내장하여 Node / npm 사전 설치가 필요 없습니다.',
+    hero_desktop_note: '독립 데스크톱 앱(macOS Universal .dmg / Windows .exe) 및 3-in-1 Daemon·제어 노드 설치 프로그램(Node / npm 불필요)을 제공합니다.',
     self_host_warning: '<strong>셀프 호스팅을 강력히 권장합니다.</strong> <code>app.im.codes</code>는 공유 테스트 인스턴스로 가동 보장이 없으며, 속도 제한, 공격 대상이 되거나 사용 불가할 수 있습니다. 개인 프로젝트로 상업적 지원은 제공되지 않습니다. 평가 이외의 용도에는 자체 인프라에 배포하세요.',
     h_pillars: '5대 핵심 기능',
     p1_title: '1. 무료 AI 제어 4K 원격 데스크톱 (AIDesk · AIDesk.to)', p1_badge: '무료 · 무제한 속도 · 멀티 OS 4K',
@@ -2003,7 +2013,8 @@ const I18N = {
     watch_badge: 'iPhone · iPad · Apple Watch',
     watch_download: 'Watch 앱은 세션 목록, 읽지 않음 수, 빠른 답장을 제공합니다.',
     dl_android_label: 'Android 최신 버전 (R2 CDN)', dl_android_fcm: 'APK (Google 서비스판)', dl_android_nofcm: 'APK (Google 미포함판)',
-    dl_desktop_label: '데스크톱 설치 프로그램 (권장 · Daemon 및 제어 노드 내장 · npm 불필요 · R2 CDN)', dl_desktop_mac: 'macOS Apple Silicon (.pkg)', dl_desktop_mac_intel: 'macOS Intel (.pkg)', dl_desktop_win: 'Windows (.exe)', dl_desktop_deb: 'Linux (.deb)', dl_desktop_sh: 'Linux (.sh)',
+    dl_pc_app_label: '데스크톱 앱 (IM.codes Electron GUI · macOS Universal / Windows · R2 CDN)', dl_pc_app_mac: 'macOS Universal (.dmg)', dl_pc_app_win: 'Windows 설치 파일 (.exe)',
+    dl_desktop_label: 'Daemon + 제어 노드 (3-in-1 설치 프로그램 · 호스트 등록용 · npm 불필요 · R2 CDN)', dl_desktop_mac: 'macOS Apple Silicon (.pkg)', dl_desktop_mac_intel: 'macOS Intel (.pkg)', dl_desktop_win: 'Windows (.exe)', dl_desktop_deb: 'Linux (.deb)', dl_desktop_sh: 'Linux (.sh)',
     dl_archive_note: '최신 버전은 R2 CDN으로 제공됩니다. 이전 버전은 <a href="https://github.com/im4codes/imcodes/releases" target="_blank" rel="noopener">GitHub Releases</a>에서 다운로드하세요.',
     h_install: '설치',
     install_cli_note: '헤드리스 서버, WSL 또는 CLI 전용 환경용입니다(내장 R2 CDN + 고속 미러 가속 지원. 상단 데스크톱 설치 프로그램은 Daemon·제어 노드·4K 원격 데스크톱을 내장해 Node / npm이 필요 없으며 <code>npm install -g imcodes</code> 폴백도 지원합니다).',
@@ -2050,7 +2061,7 @@ const I18N = {
     hero_output: 'vinculado a app.im.codes · daemon iniciado · registrado como servicio del sistema',
     copy_hint: 'clic para copiar',
     cta_download: 'Descargar escritorio', cta_all_downloads: 'Apps y plataformas', cta_install: 'Instalar CLI / Daemon', cta_selfhost: 'Autoalojar con Docker',
-    hero_desktop_note: 'La app de escritorio incluye Daemon, Nodos Controlados y Escritorio Remoto 4K integrados — sin instalar Node ni npm.',
+    hero_desktop_note: 'App de escritorio (macOS Universal .dmg / Windows .exe) o instalador 3 en 1 de Daemon + Nodo Controlado — sin Node ni npm.',
     self_host_warning: '<strong>Se recomienda encarecidamente el autoalojamiento.</strong> <code>app.im.codes</code> es una instancia de prueba compartida sin garantías de disponibilidad — puede tener límites, ser objetivo de ataques o no estar disponible. Este es un proyecto personal sin soporte comercial. Para uso más allá de la evaluación, despliega en tu propia infraestructura.',
     h_pillars: 'cinco pilares principales',
     p1_title: '1. Escritorio Remoto 4K gratuito controlado por IA (AIDesk · AIDesk.to)', p1_badge: 'Gratis · Sin límite · Multi-OS 4K',
@@ -2153,7 +2164,8 @@ const I18N = {
     watch_badge: 'iPhone · iPad · Apple Watch',
     watch_download: 'La app de Watch incluye lista de sesiones, contadores de no leídos y respuestas rápidas.',
     dl_android_label: 'Android (última versión · R2 CDN)', dl_android_fcm: 'APK (Con Google)', dl_android_nofcm: 'APK (Sin Google)',
-    dl_desktop_label: 'Instaladores de escritorio (Recomendado · Daemon + Nodos integrados · Sin npm · R2 CDN)', dl_desktop_mac: 'macOS Apple Silicon (.pkg)', dl_desktop_mac_intel: 'macOS Intel (.pkg)', dl_desktop_win: 'Windows (.exe)', dl_desktop_deb: 'Linux (.deb)', dl_desktop_sh: 'Linux (.sh)',
+    dl_pc_app_label: 'App de escritorio (IM.codes Electron GUI · macOS Universal / Windows · R2 CDN)', dl_pc_app_mac: 'macOS Universal (.dmg)', dl_pc_app_win: 'Instalador Windows (.exe)',
+    dl_desktop_label: 'Daemon + Nodo Controlado (Instalador 3 en 1 · Para host remoto · Sin npm · R2 CDN)', dl_desktop_mac: 'macOS Apple Silicon (.pkg)', dl_desktop_mac_intel: 'macOS Intel (.pkg)', dl_desktop_win: 'Windows (.exe)', dl_desktop_deb: 'Linux (.deb)', dl_desktop_sh: 'Linux (.sh)',
     dl_archive_note: 'Las últimas versiones se distribuyen por R2 CDN. Las versiones anteriores están en <a href="https://github.com/im4codes/imcodes/releases" target="_blank" rel="noopener">GitHub Releases</a>.',
     h_install: 'instalar',
     install_cli_note: 'Para servidores sin entorno gráfico, WSL o instalación por CLI (R2 CDN integrado + espejos rápidos; los instaladores de escritorio de arriba ya incluyen Daemon, Nodos y Escritorio Remoto 4K sin Node/npm; alternativa: <code>npm install -g imcodes</code>).',
@@ -2200,7 +2212,7 @@ const I18N = {
     hero_output: 'привязан к app.im.codes · демон запущен · зарегистрирован как системная служба',
     copy_hint: 'нажмите для копирования',
     cta_download: 'Скачать для ПК', cta_all_downloads: 'Все платформы и моб. приложения', cta_install: 'Установка CLI / Daemon', cta_selfhost: 'Docker Self-Host',
-    hero_desktop_note: 'Десктоп-версия уже включает Daemon, управляемые узлы и 4K Remote Desktop — без установки Node и npm.',
+    hero_desktop_note: 'Доступно десктоп-приложение (macOS Universal .dmg / Windows .exe) и установщик 3-в-1 Daemon + управляемый узел без Node и npm.',
     self_host_warning: '<strong>Настоятельно рекомендуется самостоятельный хостинг.</strong> <code>app.im.codes</code> — общий тестовый экземпляр без гарантий доступности. Может быть ограничен, атакован или недоступен. Это личный проект без коммерческой поддержки. Для использования помимо тестирования разверните на собственной инфраструктуре.',
     h_pillars: 'пять ключевых опор',
     p1_title: '1. Бесплатный 4K удалённый рабочий стол с ИИ (AIDesk · AIDesk.to)', p1_badge: 'Бесплатно · Без лимита скорости · Мульти-OS 4K',
@@ -2303,7 +2315,8 @@ const I18N = {
     watch_badge: 'iPhone · iPad · Apple Watch',
     watch_download: 'Приложение для Watch показывает список сессий, счётчики непрочитанного и быстрые ответы.',
     dl_android_label: 'Android (последняя версия · R2 CDN)', dl_android_fcm: 'APK (С Google)', dl_android_nofcm: 'APK (Без Google)',
-    dl_desktop_label: 'Установщики для ПК (Рекомендуется · встроенные Daemon и узлы · без npm · R2 CDN)', dl_desktop_mac: 'macOS Apple Silicon (.pkg)', dl_desktop_mac_intel: 'macOS Intel (.pkg)', dl_desktop_win: 'Windows (.exe)', dl_desktop_deb: 'Linux (.deb)', dl_desktop_sh: 'Linux (.sh)',
+    dl_pc_app_label: 'Десктоп-приложение (IM.codes Electron GUI · macOS Universal / Windows · R2 CDN)', dl_pc_app_mac: 'macOS Universal (.dmg)', dl_pc_app_win: 'Установщик Windows (.exe)',
+    dl_desktop_label: 'Daemon + управляемый узел (установщик 3-в-1 · для хоста · без npm · R2 CDN)', dl_desktop_mac: 'macOS Apple Silicon (.pkg)', dl_desktop_mac_intel: 'macOS Intel (.pkg)', dl_desktop_win: 'Windows (.exe)', dl_desktop_deb: 'Linux (.deb)', dl_desktop_sh: 'Linux (.sh)',
     dl_archive_note: 'Актуальные релизы раздаются через R2 CDN. Старые версии доступны в <a href="https://github.com/im4codes/imcodes/releases" target="_blank" rel="noopener">GitHub Releases</a>.',
     h_install: 'установка',
     install_cli_note: 'Для headless-серверов, WSL или установки через CLI (встроенный R2 CDN + ускорение зеркал; установщики для ПК выше уже содержат Daemon, управляемые узлы и 4K Remote Desktop без Node/npm; резервный вариант: <code>npm install -g imcodes</code>).',
@@ -2372,80 +2385,80 @@ function syncScrollPadding() {
 const PLATFORM_I18N = {
   en: {
     rec_badge: 'Recommended',
-    cta_win: 'Download for Windows (.exe)',
-    cta_mac_arm: 'Download for macOS (Apple Silicon)',
-    cta_mac_intel: 'Download for macOS (Intel)',
-    cta_mac: 'Download for macOS (.pkg)',
+    cta_win: 'Download Desktop App (.exe)',
+    cta_mac_arm: 'Download Desktop App (.dmg)',
+    cta_mac_intel: 'Download Desktop App (.dmg)',
+    cta_mac: 'Download Desktop App (.dmg)',
     cta_linux_deb: 'Download for Linux (.deb)',
     cta_linux: 'Download for Linux (.deb / .sh)',
-    note_mac: 'Apple Silicon (.pkg) recommended · Intel (.pkg) also available in Download section · Built-in Daemon & Controlled Nodes, no npm required.',
-    note_mobile: 'Mobile browser detected — open Download section for Desktop installers (placed first), iOS / Watch & Android APK.'
+    note_mac: 'Universal Desktop App (.dmg) recommended for Apple Silicon & Intel · 3-in-1 Daemon + Controlled Node (.pkg) installers also in Download section.',
+    note_mobile: 'Mobile browser detected — open Download section for Desktop App, 3-in-1 Node installers, iOS / Watch & Android APK.'
   },
   'zh-CN': {
     rec_badge: '推荐',
-    cta_win: '下载 Windows 桌面版 (.exe)',
-    cta_mac_arm: '下载 macOS 版 (Apple Silicon)',
-    cta_mac_intel: '下载 macOS 版 (Intel)',
-    cta_mac: '下载 macOS 桌面版 (.pkg)',
-    cta_linux_deb: '下载 Linux 桌面版 (.deb)',
-    cta_linux: '下载 Linux 桌面版 (.deb / .sh)',
-    note_mac: '推荐 macOS Apple Silicon (.pkg)，下方下载区同时提供 Intel (.pkg) · 内置 Daemon 与受控节点，免装 npm。',
-    note_mobile: '检测到移动端浏览器 —— 点击进入下载区（桌面端安装包已置顶，下方另含 iOS / Watch 与 Android APK）。'
+    cta_win: '下载桌面客户端 (.exe)',
+    cta_mac_arm: '下载桌面客户端 (.dmg)',
+    cta_mac_intel: '下载桌面客户端 (.dmg)',
+    cta_mac: '下载桌面客户端 (.dmg)',
+    cta_linux_deb: '下载 Linux 安装包 (.deb)',
+    cta_linux: '下载 Linux 安装包 (.deb / .sh)',
+    note_mac: '推荐 macOS 通用桌面客户端 (.dmg) · 下方下载区另提供受控节点与 Daemon 三合一安装包 (.pkg)。',
+    note_mobile: '检测到移动端浏览器 —— 点击进入下载区（含桌面客户端、三合一受控节点安装包、iOS / Watch 与 Android APK）。'
   },
   'zh-TW': {
     rec_badge: '推薦',
-    cta_win: '下載 Windows 桌面版 (.exe)',
-    cta_mac_arm: '下載 macOS 版 (Apple Silicon)',
-    cta_mac_intel: '下載 macOS 版 (Intel)',
-    cta_mac: '下載 macOS 桌面版 (.pkg)',
-    cta_linux_deb: '下載 Linux 桌面版 (.deb)',
-    cta_linux: '下載 Linux 桌面版 (.deb / .sh)',
-    note_mac: '推薦 macOS Apple Silicon (.pkg)，下方下載區亦提供 Intel (.pkg) · 內建 Daemon 與受控節點，免裝 npm。',
-    note_mobile: '偵測到行動裝置瀏覽器 —— 點擊前往下載區（桌面端安裝包已置頂，下方另含 iOS / Watch 與 Android APK）。'
+    cta_win: '下載桌面用戶端 (.exe)',
+    cta_mac_arm: '下載桌面用戶端 (.dmg)',
+    cta_mac_intel: '下載桌面用戶端 (.dmg)',
+    cta_mac: '下載桌面用戶端 (.dmg)',
+    cta_linux_deb: '下載 Linux 安裝包 (.deb)',
+    cta_linux: '下載 Linux 安裝包 (.deb / .sh)',
+    note_mac: '推薦 macOS 通用桌面用戶端 (.dmg) · 下方下載區另提供受控節點與 Daemon 三合一安裝包 (.pkg)。',
+    note_mobile: '偵測到行動裝置瀏覽器 —— 點擊前往下載區（含桌面用戶端、三合一受控節點安裝包、iOS / Watch 與 Android APK）。'
   },
   ja: {
     rec_badge: '推奨',
-    cta_win: 'Windows 版をダウンロード (.exe)',
-    cta_mac_arm: 'macOS 版をダウンロード (Apple Silicon)',
-    cta_mac_intel: 'macOS 版をダウンロード (Intel)',
-    cta_mac: 'macOS 版をダウンロード (.pkg)',
+    cta_win: 'デスクトップアプリをダウンロード (.exe)',
+    cta_mac_arm: 'デスクトップアプリをダウンロード (.dmg)',
+    cta_mac_intel: 'デスクトップアプリをダウンロード (.dmg)',
+    cta_mac: 'デスクトップアプリをダウンロード (.dmg)',
     cta_linux_deb: 'Linux 版をダウンロード (.deb)',
     cta_linux: 'Linux 版をダウンロード (.deb / .sh)',
-    note_mac: 'Apple Silicon (.pkg) を推奨 · 下部ダウンロード欄に Intel (.pkg) も用意 · Daemon と制御ノード内蔵、npm 不要。',
-    note_mobile: 'モバイル端末を検出 —— ダウンロード欄へ移動します（デスクトップ版を最上段に配置、iOS / Watch / Android APK も掲載）。'
+    note_mac: 'Apple Silicon / Intel 両対応のデスクトップアプリ (.dmg) を推奨 · 下部ダウンロード欄に 3-in-1 Daemon・制御ノード (.pkg) も掲載。',
+    note_mobile: 'モバイル端末を検出 —— ダウンロード欄へ移動します（デスクトップアプリ、3-in-1 制御ノード、iOS / Watch / Android APK）。'
   },
   ko: {
     rec_badge: '권장',
-    cta_win: 'Windows용 다운로드 (.exe)',
-    cta_mac_arm: 'macOS용 다운로드 (Apple Silicon)',
-    cta_mac_intel: 'macOS용 다운로드 (Intel)',
-    cta_mac: 'macOS용 다운로드 (.pkg)',
+    cta_win: '데스크톱 앱 다운로드 (.exe)',
+    cta_mac_arm: '데스크톱 앱 다운로드 (.dmg)',
+    cta_mac_intel: '데스크톱 앱 다운로드 (.dmg)',
+    cta_mac: '데스크톱 앱 다운로드 (.dmg)',
     cta_linux_deb: 'Linux용 다운로드 (.deb)',
     cta_linux: 'Linux용 다운로드 (.deb / .sh)',
-    note_mac: 'Apple Silicon (.pkg) 권장 · 아래 다운로드 섹션에서 Intel (.pkg)도 제공 · Daemon/제어 노드 내장, npm 불필요.',
-    note_mobile: '모바일 브라우저 감지됨 —— 다운로드 섹션으로 이동합니다(데스크톱 설치 파일 최상단, iOS / Watch / Android APK 포함).'
+    note_mac: 'Apple Silicon / Intel 통합 데스크톱 앱 (.dmg) 권장 · 아래 다운로드 섹션에서 3-in-1 Daemon·제어 노드(.pkg)도 제공합니다.',
+    note_mobile: '모바일 브라우저 감지됨 —— 다운로드 섹션으로 이동합니다(데스크톱 앱, 3-in-1 제어 노드, iOS / Watch 및 Android APK 포함).'
   },
   es: {
     rec_badge: 'Recomendado',
-    cta_win: 'Descargar para Windows (.exe)',
-    cta_mac_arm: 'Descargar para macOS (Apple Silicon)',
-    cta_mac_intel: 'Descargar para macOS (Intel)',
-    cta_mac: 'Descargar para macOS (.pkg)',
+    cta_win: 'Descargar App de escritorio (.exe)',
+    cta_mac_arm: 'Descargar App de escritorio (.dmg)',
+    cta_mac_intel: 'Descargar App de escritorio (.dmg)',
+    cta_mac: 'Descargar App de escritorio (.dmg)',
     cta_linux_deb: 'Descargar para Linux (.deb)',
     cta_linux: 'Descargar para Linux (.deb / .sh)',
-    note_mac: 'Se recomienda Apple Silicon (.pkg) · Intel (.pkg) también disponible en Descargas · Daemon y Nodos integrados, sin npm.',
-    note_mobile: 'Navegador móvil detectado — abre Descargas para ver primero los instaladores de escritorio, además de iOS / Watch y APK.'
+    note_mac: 'App de escritorio Universal (.dmg) recomendada para Apple Silicon e Intel · Instaladores 3 en 1 (.pkg) también en Descargas.',
+    note_mobile: 'Navegador móvil detectado — abre Descargas para ver la App de escritorio, instaladores 3 en 1, iOS / Watch y APK.'
   },
   ru: {
     rec_badge: 'Рекомендуется',
-    cta_win: 'Скачать для Windows (.exe)',
-    cta_mac_arm: 'Скачать для macOS (Apple Silicon)',
-    cta_mac_intel: 'Скачать для macOS (Intel)',
-    cta_mac: 'Скачать для macOS (.pkg)',
+    cta_win: 'Скачать десктоп-приложение (.exe)',
+    cta_mac_arm: 'Скачать десктоп-приложение (.dmg)',
+    cta_mac_intel: 'Скачать десктоп-приложение (.dmg)',
+    cta_mac: 'Скачать десктоп-приложение (.dmg)',
     cta_linux_deb: 'Скачать для Linux (.deb)',
     cta_linux: 'Скачать для Linux (.deb / .sh)',
-    note_mac: 'Рекомендуется Apple Silicon (.pkg) · Intel (.pkg) также в разделе загрузок · Встроенные Daemon и узлы, без npm.',
-    note_mobile: 'Обнаружен мобильный браузер — откройте раздел загрузок (установщики ПК сверху, ниже iOS / Watch и APK).'
+    note_mac: 'Рекомендуется универсальное десктоп-приложение (.dmg) для Apple Silicon и Intel · Установщики 3-в-1 (.pkg) также в разделе загрузок.',
+    note_mobile: 'Обнаружен мобильный браузер — откройте раздел загрузок (десктоп-приложение, установщики 3-в-1, iOS / Watch и APK).'
   }
 };
 
@@ -2467,16 +2480,10 @@ function detectDesktopPlatform(navOverride) {
 
   const platJoined = (uaDataPlat + ' ' + plat + ' ' + ua).toLowerCase();
   if (/windows|\bwin32\b|\bwin64\b/.test(platJoined)) {
-    return { kind: 'win', href: '/api/downloads/latest/desktop-win', highlightBtn: 'win' };
+    return { kind: 'win', href: '/api/downloads/latest/pc-app-win', highlightBtn: 'pc-app-win' };
   }
   if (/macos|macintosh|mac os x|macintel|macppc|mac68k/.test(platJoined)) {
-    if (archHint === 'arm' || /arm64|aarch64|apple silicon/.test(ua.toLowerCase())) {
-      return { kind: 'mac-arm64', href: '/api/downloads/latest/desktop-mac', highlightBtn: 'mac-arm64' };
-    }
-    if (archHint === 'x86') {
-      return { kind: 'mac-intel', href: '/api/downloads/latest/desktop-mac-intel', highlightBtn: 'mac-intel' };
-    }
-    return { kind: 'mac', href: '#download', highlightBtn: 'mac-arm64' };
+    return { kind: 'mac', href: '/api/downloads/latest/pc-app-mac', highlightBtn: 'pc-app-mac' };
   }
   if (/linux|x11/.test(platJoined)) {
     if (/ubuntu|debian|mint|pop!_os|kali|elementary/i.test(ua)) {

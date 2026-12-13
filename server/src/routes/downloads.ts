@@ -11,6 +11,7 @@ import {
   CLIENT_DOWNLOAD_RESOLVE_QUERY_VALUE,
   resolveDesktopManifestArtifactKey,
   type ClientDownloadResolveResponse,
+  type PcAppDownloadPlatform,
 } from '../../../shared/client-downloads.js';
 import {
   ANDROID_RELEASE_MANIFEST_FILENAME,
@@ -20,6 +21,7 @@ import {
   resolveArtifactChannel,
   resolveControlledNodeManifestEntryByKey,
   resolveGitHubReleasesUrl,
+  resolvePcAppDownloadUrl,
   resolvePublicR2ObjectUrl,
   resolveR2ObjectUrl,
   type ArtifactReleaseChannel,
@@ -39,11 +41,18 @@ interface DesktopTargetSpec {
   arch: string;
 }
 
-type DownloadTargetSpec = AndroidTargetSpec | DesktopTargetSpec;
+interface PcAppTargetSpec {
+  kind: 'pc-app';
+  platform: PcAppDownloadPlatform;
+}
+
+type DownloadTargetSpec = AndroidTargetSpec | DesktopTargetSpec | PcAppTargetSpec;
 
 const DOWNLOAD_TARGETS: Readonly<Record<string, DownloadTargetSpec>> = Object.freeze({
   'android-with-fcm': { kind: 'android', r2Key: 'android/imcodes-with-fcm-latest.apk' },
   'android-without-fcm': { kind: 'android', r2Key: 'android/imcodes-without-fcm-latest.apk' },
+  'pc-app-mac': { kind: 'pc-app', platform: 'mac' },
+  'pc-app-win': { kind: 'pc-app', platform: 'win' },
   'desktop-mac': { kind: 'desktop', asset: 'desktop-installer-pkg', os: 'mac', arch: 'arm64' },
   'desktop-mac-intel': { kind: 'desktop', asset: 'desktop-installer-pkg', os: 'mac', arch: 'x64' },
   'desktop-win': { kind: 'desktop', asset: 'desktop-installer-exe', os: 'win', arch: 'x64' },
@@ -205,6 +214,14 @@ export function createDownloadsRoutes(
 
     if (spec.kind === 'android') {
       const r2Url = resolveR2ObjectUrl(env, `${channel}/${spec.r2Key}`);
+      const location = r2Url ?? resolveGitHubReleasesUrl(env, channel);
+      return respondRedirect(location);
+    }
+
+    if (spec.kind === 'pc-app') {
+      const r2Url = await resolvePcAppDownloadUrl(env, channel, spec.platform, {
+        r2TimeoutMs: DOWNLOADS_R2_PROBE_TIMEOUT_MS,
+      });
       const location = r2Url ?? resolveGitHubReleasesUrl(env, channel);
       return respondRedirect(location);
     }

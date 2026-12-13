@@ -113,8 +113,61 @@ export function ClientDownloadsModal({ open, onClose }: Props) {
         </div>
 
         <div class="dialog-body client-downloads-body">
+          <section class="client-downloads-section" data-testid="client-downloads-pc-app-section">
+            <div class="client-downloads-section-head">
+              <h3 class="client-downloads-section-title">{t('client_downloads.pc_app_section')}</h3>
+              <p class="client-downloads-section-desc">{t('client_downloads.pc_app_subtitle')}</p>
+            </div>
+            <div class="client-downloads-pc-app-grid">
+              <div class="client-downloads-card" data-platform="pc-app-macos">
+                <div class="client-downloads-card-head">
+                  <span class="client-downloads-os-logo client-downloads-os-apple">
+                    <AppleLogoSvg />
+                  </span>
+                  <span class="client-downloads-os-name">{t('client_downloads.mac_title')}</span>
+                </div>
+                <div class="client-downloads-actions">
+                  <a
+                    class="client-downloads-btn"
+                    href={urls.pcAppMac}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    data-testid="download-link-pc-app-mac"
+                    onClick={(e) => handleClientDownloadClick(e, urls.pcAppMac)}
+                  >
+                    {t('client_downloads.pc_app_mac_universal')}
+                  </a>
+                </div>
+              </div>
+
+              <div class="client-downloads-card" data-platform="pc-app-windows">
+                <div class="client-downloads-card-head">
+                  <span class="client-downloads-os-logo client-downloads-os-windows">
+                    <WindowsLogoSvg />
+                  </span>
+                  <span class="client-downloads-os-name">{t('client_downloads.win_title')}</span>
+                </div>
+                <div class="client-downloads-actions">
+                  <a
+                    class="client-downloads-btn"
+                    href={urls.pcAppWin}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    data-testid="download-link-pc-app-win"
+                    onClick={(e) => handleClientDownloadClick(e, urls.pcAppWin)}
+                  >
+                    {t('client_downloads.pc_app_win_setup')}
+                  </a>
+                </div>
+              </div>
+            </div>
+          </section>
+
           <section class="client-downloads-section">
-            <h3 class="client-downloads-section-title">{t('client_downloads.desktop_section')}</h3>
+            <div class="client-downloads-section-head">
+              <h3 class="client-downloads-section-title">{t('client_downloads.desktop_section')}</h3>
+              <p class="client-downloads-section-desc">{t('client_downloads.desktop_subtitle')}</p>
+            </div>
             <div class="client-downloads-desktop-grid">
               <div class="client-downloads-card" data-platform="macos">
                 <div class="client-downloads-card-head">
