@@ -394,6 +394,7 @@ interface KimiSdkSessionState {
   agyCompactionWatermark?: AgyCompactionWatermark;
   agySubagents?: AgySubagentTracker;
   agyBackgroundTasks?: Map<string, AgyBackgroundTaskEntry>;
+  agyTerminalBackgroundTaskIds?: Set<string>;
   agyBridges?: Map<string, AgyTranscriptBridge>;
   agyPendingNativeTools?: Map<string, ToolCallEvent>;
   agyConsumedNativeTools?: Set<string>;
@@ -808,6 +809,7 @@ export class KimiSdkProvider implements TransportProvider {
       if (!opts?.preserveResumeId) {
         if (acpSessionId) this.releaseAcpRoute(acpSessionId, state.routeId);
         state.acpSessionId = undefined;
+        state.agyTerminalBackgroundTaskIds?.clear();
       }
       state.loaded = false;
       state.sessionModelCatalogLoaded = false;
@@ -1269,7 +1271,7 @@ export class KimiSdkProvider implements TransportProvider {
   private closeAgyBridges(state: KimiSdkSessionState): void {
     this.terminalizeAgyBackgroundTasks(state.routeId, state, SDK_SUBAGENT_STATUS.INTERRUPTED, 'Session closed');
     for (const bridge of state.agyBridges?.values() ?? []) bridge.close();
-    state.agyBridges?.clear(); state.agyBackgroundTasks?.clear(); setAgyReactive(state, false);
+    state.agyBridges?.clear(); state.agyBackgroundTasks?.clear(); state.agyTerminalBackgroundTaskIds?.clear(); setAgyReactive(state, false);
     state.agyPendingResponses?.clear(); state.agyNativeAcks = [];
     state.agyEmittedTextSteps?.clear();
     state.agyLastEmittedStepIndex = undefined;
@@ -1323,6 +1325,7 @@ export class KimiSdkProvider implements TransportProvider {
     const entries = [...tasks.values()];
     tasks.clear();
     for (const entry of entries) {
+      this.recordAgyTerminalBackgroundTaskId(state, entry.id);
       this.emitAgyBackgroundTaskEvent(
         sessionId,
         this.buildAgyBackgroundShellToolEvent(sessionId, state, entry, status, output),
@@ -1401,44 +1404,19 @@ export class KimiSdkProvider implements TransportProvider {
       ) {
         const logPath = extractAgyBackgroundTaskLogPath(text);
         for (const id of extractAgyBackgroundTaskStartIds(text)) {
-          const existing = tasks.get(id);
-          if (existing) {
-            if (!existing.logPath && logPath) {
-              existing.logPath = logPath;
-            }
-            continue;
-          }
-          while (tasks.size >= AGY_BACKGROUND_TASK_MAX_ACTIVE) {
-            const oldestKey = tasks.keys().next().value;
-            if (oldestKey === undefined) break;
-            const oldest = tasks.get(oldestKey);
-            tasks.delete(oldestKey);
-            if (oldest) {
-              this.emitAgyBackgroundTaskEvent(
-                sessionId,
-                this.buildAgyBackgroundShellToolEvent(sessionId, state, oldest, SDK_SUBAGENT_STATUS.INTERRUPTED, 'Evicted due to active background task limit'),
-              );
-            }
-          }
-          const entry: AgyBackgroundTaskEntry = {
+          this.upsertAndEmitAgyBackgroundTask(sessionId, state, {
             id,
-            canonicalKey: makeAgySubagentCanonicalKey(state.acpSessionId ?? sessionId, `bg:${id}`),
             description: extractAgyBackgroundTaskDescription(text, opts),
-            startedAtMs: Date.now(),
-            ...(opts.toolId ? { toolId: opts.toolId } : {}),
-            ...(logPath ? { logPath } : {}),
-          };
-          tasks.set(id, entry);
-          this.emitAgyBackgroundTaskEvent(
-            sessionId,
-            this.buildAgyBackgroundShellToolEvent(sessionId, state, entry, SDK_SUBAGENT_STATUS.RUNNING),
-          );
+            toolId: opts.toolId,
+            logPath,
+          });
         }
       }
       if (isEmptyManageTaskListResult(text, opts)) {
         this.terminalizeAgyBackgroundTasks(sessionId, state, SDK_SUBAGENT_STATUS.COMPLETE, 'No running tasks');
-      } else {
-        for (const { id, status: terminalStatus, output: terminalOutput } of extractAgyBackgroundTaskTerminals(text, opts)) {
+      } else if (opts.isSystemMessage) {
+        for (const { id, status: terminalStatus, output: terminalOutput } of extractAgyBackgroundTaskTerminals(text)) {
+          this.recordAgyTerminalBackgroundTaskId(state, id);
           const entry = tasks.get(id);
           if (!entry) continue;
           tasks.delete(id);
@@ -1446,6 +1424,47 @@ export class KimiSdkProvider implements TransportProvider {
             sessionId,
             this.buildAgyBackgroundShellToolEvent(sessionId, state, entry, terminalStatus, terminalOutput),
           );
+        }
+      } else if (opts.toolStatus !== 'error' && normalizeAgyToolName(opts.toolName ?? '') === 'managetask') {
+        const input = asToolInputRecord(opts.toolInput);
+        const action = String(input?.Action ?? input?.action ?? '').trim().toLowerCase();
+        for (const record of extractAgyManageTaskRecords(text, opts)) {
+          if (record.status === SDK_SUBAGENT_STATUS.RUNNING) {
+            if (state.agyTerminalBackgroundTaskIds?.has(record.id)) continue;
+            this.upsertAndEmitAgyBackgroundTask(sessionId, state, {
+              id: record.id,
+              description: record.description,
+              toolId: opts.toolId,
+              logPath: record.logPath,
+            });
+            continue;
+          }
+          const existing = tasks.get(record.id);
+          if (existing) {
+            tasks.delete(record.id);
+            this.recordAgyTerminalBackgroundTaskId(state, record.id);
+            this.emitAgyBackgroundTaskEvent(
+              sessionId,
+              this.buildAgyBackgroundShellToolEvent(sessionId, state, existing, record.status, record.output),
+            );
+            continue;
+          }
+          const alreadyTerminal = Boolean(state.agyTerminalBackgroundTaskIds?.has(record.id));
+          this.recordAgyTerminalBackgroundTaskId(state, record.id);
+          if (action === 'status' && !alreadyTerminal) {
+            const entry: AgyBackgroundTaskEntry = {
+              id: record.id,
+              canonicalKey: makeAgySubagentCanonicalKey(state.acpSessionId ?? sessionId, `bg:${record.id}`),
+              description: record.description,
+              startedAtMs: Date.now(),
+              ...(opts.toolId ? { toolId: opts.toolId } : {}),
+              ...(record.logPath ? { logPath: record.logPath } : {}),
+            };
+            this.emitAgyBackgroundTaskEvent(
+              sessionId,
+              this.buildAgyBackgroundShellToolEvent(sessionId, state, entry, record.status, record.output),
+            );
+          }
         }
       }
     }
@@ -1458,6 +1477,57 @@ export class KimiSdkProvider implements TransportProvider {
       if (this.syncAgyStatusAfterTurn(sessionId, state)) {
         this.scheduleDeferredSharedRecycleIfDrained();
       }
+    }
+  }
+
+  private upsertAndEmitAgyBackgroundTask(
+    sessionId: string,
+    state: KimiSdkSessionState,
+    opts: { id: string; description: string; toolId?: string; logPath?: string },
+  ): void {
+    const tasks = state.agyBackgroundTasks ??= new Map<string, AgyBackgroundTaskEntry>();
+    const existing = tasks.get(opts.id);
+    if (existing) {
+      if (!existing.logPath && opts.logPath) {
+        existing.logPath = opts.logPath;
+      }
+      return;
+    }
+    while (tasks.size >= AGY_BACKGROUND_TASK_MAX_ACTIVE) {
+      const oldestKey = tasks.keys().next().value;
+      if (oldestKey === undefined) break;
+      const oldest = tasks.get(oldestKey);
+      tasks.delete(oldestKey);
+      if (oldest) {
+        this.emitAgyBackgroundTaskEvent(
+          sessionId,
+          this.buildAgyBackgroundShellToolEvent(sessionId, state, oldest, SDK_SUBAGENT_STATUS.INTERRUPTED, 'Evicted due to active background task limit'),
+        );
+      }
+    }
+    const entry: AgyBackgroundTaskEntry = {
+      id: opts.id,
+      canonicalKey: makeAgySubagentCanonicalKey(state.acpSessionId ?? sessionId, `bg:${opts.id}`),
+      description: opts.description,
+      startedAtMs: Date.now(),
+      ...(opts.toolId ? { toolId: opts.toolId } : {}),
+      ...(opts.logPath ? { logPath: opts.logPath } : {}),
+    };
+    tasks.set(opts.id, entry);
+    this.emitAgyBackgroundTaskEvent(
+      sessionId,
+      this.buildAgyBackgroundShellToolEvent(sessionId, state, entry, SDK_SUBAGENT_STATUS.RUNNING),
+    );
+  }
+
+  private recordAgyTerminalBackgroundTaskId(state: KimiSdkSessionState, id: string): void {
+    const terminalIds = (state.agyTerminalBackgroundTaskIds ??= new Set());
+    terminalIds.delete(id);
+    terminalIds.add(id);
+    while (terminalIds.size > AGY_BACKGROUND_TASK_MAX_ACTIVE) {
+      const oldest = terminalIds.values().next().value;
+      if (oldest === undefined) break;
+      terminalIds.delete(oldest);
     }
   }
 
@@ -3686,6 +3756,7 @@ export class KimiSdkProvider implements TransportProvider {
               );
               this.releaseAcpRoute(state.acpSessionId, state.routeId);
               state.acpSessionId = undefined;
+              state.agyTerminalBackgroundTaskIds?.clear();
               await this.createFreshAcpSession(sessionId, state, resolveFreshSystemText, expectedGeneration);
             }
           } else {
@@ -3991,6 +4062,9 @@ export class KimiSdkProvider implements TransportProvider {
       // only this newly created worker, never publish its ID to a newer owner.
       void connection.closeSession?.({ sessionId: result.sessionId })?.catch(() => {});
       throw this.makeError(PROVIDER_ERROR_CODES.CANCELLED, 'ACP new session owner changed or stopped', true);
+    }
+    if (state.acpSessionId && state.acpSessionId !== result.sessionId) {
+      state.agyTerminalBackgroundTaskIds?.clear();
     }
     state.acpSessionId = result.sessionId;
     state.loaded = true;
@@ -5526,7 +5600,10 @@ const AGY_BACKGROUND_TASK_DESCRIPTION_RE = /(?:^|\n)\s*Task Description:\s*(.+)/
 const AGY_BACKGROUND_TASK_FINISHED_RE = /Task id "([^"]+)" finished/gi;
 const AGY_BACKGROUND_TASK_SENDER_RE = /\bsender=([^\s]+)/gi;
 const AGY_MANAGE_TASK_HEADER_RE = /(?:^|\n)[ \t]*Task:\s*([A-Za-z0-9._:/-]+)\b/gi;
+const AGY_MANAGE_TASK_STATUS_LINE_RE = /(?:^|\n)[ \t]*Status:\s*([A-Za-z0-9_-]+)\b/i;
 const AGY_MANAGE_TASK_STATUS_RE = /\bStatus:\s*([A-Za-z0-9_-]+)\b/i;
+const AGY_MANAGE_TASK_LOG_LINE_RE = /(?:^|\n)[ \t]*Log:\s*([^\r\n]+)/i;
+const AGY_MANAGE_TASK_DESC_LINE_RE = /(?:^|\n)[ \t]*(?:Task Description|Description|Command):\s*([^\r\n]+)/i;
 const AGY_ENV_IDENTIFIER_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const AGY_SECRET_KEY_NAME_RE = /(?:SECRET|TOKEN|PASSWORD|PASSWD|API[-_]?KEY|APIKEY|PRIVATE[-_]?KEY|CREDENTIAL|(?:^|_)(?:PASS|AUTH)(?:$|_))/i;
 const AGY_SECRET_FLAG_RE = /^--?(?:password|passwd|pass|token|access[-_]?token|refresh[-_]?token|id[-_]?token|api[-_]?key|apikey|secret|client[-_]?secret|auth[-_]?token|bearer|credential|credentials|private[-_]?key|secret[-_]?key)$/i;
@@ -5868,20 +5945,16 @@ export function isLocalAgyLogPath(candidate: string, platform: NodeJS.Platform =
   return candidate.startsWith('/') && !candidate.startsWith('//') && !candidate.startsWith('\\\\');
 }
 
-/**
- * Extracts a local filesystem log path from Antigravity background task start output
- * (`Task logs are available at: file:///...` or plain local absolute path).
- * Remote hosts and Windows UNC/network paths are rejected without I/O.
- */
-export function extractAgyBackgroundTaskLogPath(
-  text: string,
+function stripAgyLogOutputSection(text: string): string {
+  const logStart = text.search(/(?:^|\n)[ \t]*Log output:/i);
+  return logStart >= 0 ? text.slice(0, logStart) : text;
+}
+
+export function normalizeLocalAgyLogPath(
+  rawCandidate: string | undefined,
   platform: NodeJS.Platform = process.platform,
 ): string | undefined {
-  const logStart = text.search(/(?:^|\n)\s*Log output:/i);
-  const envelopeHead = logStart >= 0 ? text.slice(0, logStart) : text;
-  if (AGY_SYNC_OUTPUT_ENVELOPE_RE.test(envelopeHead)) return undefined;
-  const match = AGY_BACKGROUND_TASK_LOG_PATH_RE.exec(envelopeHead);
-  const raw = match?.[1]?.trim();
+  const raw = rawCandidate?.trim();
   if (!raw) return undefined;
   if (/^file:\/\//i.test(raw)) {
     try {
@@ -5899,6 +5972,21 @@ export function extractAgyBackgroundTaskLogPath(
     return undefined;
   }
   return isLocalAgyLogPath(raw, platform) ? raw : undefined;
+}
+
+/**
+ * Extracts a local filesystem log path from Antigravity background task start output
+ * (`Task logs are available at: file:///...` or plain local absolute path).
+ * Remote hosts and Windows UNC/network paths are rejected without I/O.
+ */
+export function extractAgyBackgroundTaskLogPath(
+  text: string,
+  platform: NodeJS.Platform = process.platform,
+): string | undefined {
+  const envelopeHead = stripAgyLogOutputSection(text);
+  if (AGY_SYNC_OUTPUT_ENVELOPE_RE.test(envelopeHead)) return undefined;
+  const match = AGY_BACKGROUND_TASK_LOG_PATH_RE.exec(envelopeHead);
+  return normalizeLocalAgyLogPath(match?.[1], platform);
 }
 
 function refreshAgyBackgroundTaskProgress(entry: AgyBackgroundTaskEntry, nowMs: number): number | undefined {
@@ -6041,79 +6129,187 @@ function extractSystemMessageTerminalSegments(text: string): string[] {
   return out;
 }
 
-function extractAgyBackgroundTaskTerminals(
-  text: string,
-  opts: { isSystemMessage?: boolean; toolName?: string; toolInput?: unknown; toolStatus?: string },
-): Array<{ id: string; status: SdkSubagentNormalizedStatus; output?: string }> {
-  const results: Array<{ id: string; status: SdkSubagentNormalizedStatus; output?: string }> = [];
-  if (opts.isSystemMessage) {
-    for (const segment of extractSystemMessageTerminalSegments(text)) {
-      const status = resolveAgyBackgroundSystemTerminalStatus(segment);
-      for (const match of segment.matchAll(AGY_BACKGROUND_TASK_FINISHED_RE)) {
-        if (match[1]) results.push({ id: match[1], status, output: segment });
-      }
-      for (const match of segment.matchAll(AGY_BACKGROUND_TASK_SENDER_RE)) {
-        if (match[1]) results.push({ id: match[1], status, output: segment });
-      }
-    }
+interface AgyManageTaskParsedRecord {
+  id: string;
+  status: SdkSubagentNormalizedStatus;
+  description: string;
+  logPath?: string;
+  output?: string;
+}
+
+function resolveAgyManageTaskStatus(rawStatus: string | undefined): SdkSubagentNormalizedStatus | null {
+  const normalized = (rawStatus ?? '').trim().toUpperCase();
+  if (
+    normalized === 'RUNNING'
+    || normalized === 'PENDING'
+    || normalized === 'QUEUED'
+    || normalized === 'IN_PROGRESS'
+    || normalized === 'ACTIVE'
+  ) {
+    return SDK_SUBAGENT_STATUS.RUNNING;
   }
-  if (normalizeAgyToolName(opts.toolName ?? '') === 'managetask') {
-    const input = asToolInputRecord(opts.toolInput);
-    const killId = typeof input?.TaskId === 'string' ? input.TaskId : typeof input?.taskId === 'string' ? input.taskId : undefined;
-    const action = String(input?.Action ?? input?.action ?? '').trim().toLowerCase();
-    if (action === 'kill' && killId && opts.toolStatus !== 'error') {
-      results.push({ id: killId, status: SDK_SUBAGENT_STATUS.INTERRUPTED, output: text || 'Task killed' });
-    }
-    let parsedJsonList = false;
-    const trimmed = text.trim();
-    if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
-      try {
-        const parsed = JSON.parse(trimmed);
-        const list = Array.isArray(parsed)
-          ? parsed
-          : parsed && typeof parsed === 'object'
-            ? [
-                (parsed as Record<string, unknown>).tasks,
-                (parsed as Record<string, unknown>).runningTasks,
-                (parsed as Record<string, unknown>).running,
-                (parsed as Record<string, unknown>).items,
-              ].find(Array.isArray)
-            : undefined;
+  return resolveAgyManageTaskTerminalStatus(normalized);
+}
+
+function extractAgyManageTaskRecordDescription(
+  primaryCandidates: Array<unknown>,
+  toolInput?: unknown,
+): string {
+  const fallback = 'Background task';
+  const input = asToolInputRecord(toolInput);
+  const candidates = [...primaryCandidates, input?.toolSummary];
+  for (const candidate of candidates) {
+    if (typeof candidate !== 'string' || !candidate.trim()) continue;
+    const sanitized = sanitizeAgyBackgroundText(candidate, fallback);
+    if (sanitized) return sanitized;
+  }
+  return fallback;
+}
+
+function parseAgyManageTaskJsonRow(
+  row: Record<string, unknown>,
+  fallbackId: string | undefined,
+  toolInput?: unknown,
+): AgyManageTaskParsedRecord | null {
+  const id = [row.taskId, row.task_id, row.id].find((v): v is string => typeof v === 'string' && v.trim().length > 0)?.trim()
+    ?? fallbackId;
+  const rawStatus = [row.status, row.state].find((v): v is string => typeof v === 'string' && v.trim().length > 0);
+  const status = resolveAgyManageTaskStatus(rawStatus);
+  if (!id || !status) return null;
+  const rawLog = [row.logPath, row.log_path, row.log, row.logUrl, row.log_url]
+    .find((v): v is string => typeof v === 'string' && v.trim().length > 0);
+  const logPath = normalizeLocalAgyLogPath(rawLog);
+  const description = extractAgyManageTaskRecordDescription([
+    row.description,
+    row.taskDescription,
+    row.task_description,
+    row.commandLine,
+    row.command_line,
+    row.command,
+    row.title,
+    row.summary,
+  ], toolInput);
+  return {
+    id,
+    status,
+    description,
+    ...(logPath ? { logPath } : {}),
+    ...(status !== SDK_SUBAGENT_STATUS.RUNNING ? { output: sanitizeAgyBackgroundText(JSON.stringify(row)) } : {}),
+  };
+}
+
+function extractAgyManageTaskRecords(
+  text: string,
+  opts: { toolName?: string; toolInput?: unknown; toolStatus?: string },
+): AgyManageTaskParsedRecord[] {
+  const results: AgyManageTaskParsedRecord[] = [];
+  if (opts.toolStatus === 'error' || normalizeAgyToolName(opts.toolName ?? '') !== 'managetask') {
+    return results;
+  }
+  const input = asToolInputRecord(opts.toolInput);
+  const actionTaskId = typeof input?.TaskId === 'string'
+    ? input.TaskId.trim()
+    : typeof input?.taskId === 'string'
+      ? input.taskId.trim()
+      : undefined;
+  const action = String(input?.Action ?? input?.action ?? '').trim().toLowerCase();
+
+  let parsedJson = false;
+  const trimmed = text.trim();
+  if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (Array.isArray(parsed)) {
+        parsedJson = true;
+        for (const item of parsed) {
+          if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+          const record = parseAgyManageTaskJsonRow(item as Record<string, unknown>, undefined, opts.toolInput);
+          if (record) results.push(record);
+        }
+      } else if (parsed && typeof parsed === 'object') {
+        const obj = parsed as Record<string, unknown>;
+        const list = [obj.tasks, obj.runningTasks, obj.running, obj.items].find(Array.isArray);
         if (Array.isArray(list)) {
-          parsedJsonList = true;
+          parsedJson = true;
           for (const item of list) {
-            if (!item || typeof item !== 'object') continue;
-            const row = item as Record<string, unknown>;
-            const id = typeof row.taskId === 'string'
-              ? row.taskId
-              : typeof row.task_id === 'string'
-                ? row.task_id
-                : typeof row.id === 'string'
-                  ? row.id
-                  : undefined;
-            const status = resolveAgyManageTaskTerminalStatus(
-              typeof row.status === 'string' ? row.status : typeof row.state === 'string' ? row.state : undefined,
-            );
-            if (id && status) results.push({ id, status, output: JSON.stringify(row) });
+            if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+            const record = parseAgyManageTaskJsonRow(item as Record<string, unknown>, undefined, opts.toolInput);
+            if (record) results.push(record);
+          }
+        } else {
+          const nested = [obj.task, obj.record, obj.data]
+            .find((v): v is Record<string, unknown> => Boolean(v && typeof v === 'object' && !Array.isArray(v)));
+          const row = nested ?? obj;
+          const record = parseAgyManageTaskJsonRow(
+            row,
+            action === 'status' ? actionTaskId : undefined,
+            opts.toolInput,
+          );
+          if (record) {
+            parsedJson = true;
+            results.push(record);
           }
         }
-      } catch { /* fall through to block parser */ }
-    }
-    if (!parsedJsonList) {
-      const headers = [...text.matchAll(AGY_MANAGE_TASK_HEADER_RE)];
+      }
+    } catch { /* fall through to block parser */ }
+  }
+
+  const headerSection = stripAgyLogOutputSection(text);
+  if (!parsedJson) {
+    const parseTextBlock = (id: string, block: string): AgyManageTaskParsedRecord | null => {
+      const statusMatch = AGY_MANAGE_TASK_STATUS_LINE_RE.exec(block) ?? AGY_MANAGE_TASK_STATUS_RE.exec(block);
+      const status = resolveAgyManageTaskStatus(statusMatch?.[1]);
+      if (!status) return null;
+      const logPath = normalizeLocalAgyLogPath(AGY_MANAGE_TASK_LOG_LINE_RE.exec(block)?.[1]);
+      const description = extractAgyManageTaskRecordDescription([AGY_MANAGE_TASK_DESC_LINE_RE.exec(block)?.[1]], opts.toolInput);
+      return {
+        id,
+        status,
+        description,
+        ...(logPath ? { logPath } : {}),
+        ...(status !== SDK_SUBAGENT_STATUS.RUNNING ? { output: sanitizeAgyBackgroundText(block.trim()) } : {}),
+      };
+    };
+
+    const headers = [...headerSection.matchAll(AGY_MANAGE_TASK_HEADER_RE)];
+    if (headers.length > 0) {
       for (let i = 0; i < headers.length; i += 1) {
         const match = headers[i]!;
         const id = match[1];
         if (!id) continue;
         const start = match.index ?? 0;
-        const end = i + 1 < headers.length ? (headers[i + 1]!.index ?? text.length) : text.length;
-        const block = text.slice(start, end);
-        const statusMatch = AGY_MANAGE_TASK_STATUS_RE.exec(block);
-        const terminalStatus = resolveAgyManageTaskTerminalStatus(statusMatch?.[1]);
-        if (terminalStatus) {
-          results.push({ id, status: terminalStatus, output: block.trim() });
-        }
+        const end = i + 1 < headers.length ? (headers[i + 1]!.index ?? headerSection.length) : headerSection.length;
+        const record = parseTextBlock(id, headerSection.slice(start, end));
+        if (record) results.push(record);
       }
+    } else if (action === 'status' && actionTaskId && headerSection.trim()) {
+      const record = parseTextBlock(actionTaskId, headerSection);
+      if (record) results.push(record);
+    }
+  }
+
+  if (action === 'kill' && actionTaskId && !results.some((r) => r.id === actionTaskId)) {
+    results.push({
+      id: actionTaskId,
+      status: SDK_SUBAGENT_STATUS.INTERRUPTED,
+      description: extractAgyManageTaskRecordDescription([], opts.toolInput),
+      output: sanitizeAgyBackgroundText(headerSection.trim() || text || 'Task killed'),
+    });
+  }
+  return results;
+}
+
+function extractAgyBackgroundTaskTerminals(
+  text: string,
+): Array<{ id: string; status: SdkSubagentNormalizedStatus; output?: string }> {
+  const results: Array<{ id: string; status: SdkSubagentNormalizedStatus; output?: string }> = [];
+  for (const segment of extractSystemMessageTerminalSegments(text)) {
+    const status = resolveAgyBackgroundSystemTerminalStatus(segment);
+    for (const match of segment.matchAll(AGY_BACKGROUND_TASK_FINISHED_RE)) {
+      if (match[1]) results.push({ id: match[1], status, output: segment });
+    }
+    for (const match of segment.matchAll(AGY_BACKGROUND_TASK_SENDER_RE)) {
+      if (match[1]) results.push({ id: match[1], status, output: segment });
     }
   }
   return results;

@@ -5404,6 +5404,186 @@ describe('AG ACP _meta.antigravity.systemPrompt.append delivery', () => {
     }
   });
 
+  it('upserts untracked active manage_task(status|list) records, enforces Log output spoofing defenses, and prevents terminal task resurrection', async () => {
+    const { provider } = await setup();
+    const id = 'deck_test_agy_manage_task_sync';
+    const runtime = new TransportSessionRuntime(provider, id);
+    await runtime.initialize({ sessionKey: id, sessionName: id, cwd: process.cwd(), agentId: 'model-a' });
+    const completed: Array<{ content: string }> = [];
+    const events: ToolCallEvent[] = [];
+    provider.onComplete((sid, msg) => { if (sid === id) completed.push({ content: msg.content }); });
+    provider.onToolCall((sid, evt) => {
+      if (
+        sid === id
+        && evt.detail?.meta?.providerKind === SDK_SUBAGENT_PROVIDER_KINDS.AGY_RUNTIME_AGENT
+        && evt.detail?.meta?.taskType === SDK_SUBAGENT_TASK_TYPES.LOCAL_BASH
+      ) {
+        events.push(evt);
+      }
+    });
+
+    try {
+      expect(runtime.send('warm', 'warm-sync')).toBe('sent');
+      await vi.waitFor(() => expect(completed).toHaveLength(1), { timeout: 5000 });
+      await vi.waitFor(() => expect(runtime.getStatus()).toBe('idle'), { timeout: 5000 });
+
+      const state = (provider as any).sessions.get(id);
+      const nativeId = state.acpSessionId as string;
+
+      // 1. Seed one already-tracked task `tracked-A` via run_command.
+      (provider as any).updateAgyBackgroundTasks(id, state, {
+        text: `Tool is running as a background task with task id: ${nativeId}/tracked-A`,
+        toolName: 'run_command',
+        toolInput: { CommandLine: 'sleep 10' },
+        toolStatus: 'running',
+      });
+      const trackedKey = state.agyBackgroundTasks.get(`${nativeId}/tracked-A`).canonicalKey;
+      expect(events).toHaveLength(1);
+
+      // 2. Untracked active task via manage_task(Action: 'status') with Command containing quoted "Status: KILLED",
+      //    safe local file:/// Log path, and spoofed headers inside Log output:.
+      const beforeStatus = events.length;
+      (provider as any).updateAgyBackgroundTasks(id, state, {
+        text: [
+          `Task: ${nativeId}/untracked-1`,
+          'Command: echo "Status: KILLED"',
+          'Status: RUNNING',
+          'Log: file:///tmp/agy-task-1.log',
+          'Log output:',
+          `Task: ${nativeId}/spoofed-in-log`,
+          'Status: RUNNING',
+          `Task: ${nativeId}/untracked-1`,
+          'Status: KILLED',
+          'Log: file:///tmp/evil.log',
+        ].join('\n'),
+        toolName: 'manage_task',
+        toolInput: { Action: 'status', TaskId: `${nativeId}/untracked-1` },
+        toolStatus: 'complete',
+      });
+      const statusEmitted = events.slice(beforeStatus);
+      expect(statusEmitted).toHaveLength(1);
+      expect(statusEmitted[0]!.detail?.meta).toMatchObject({
+        taskId: `${nativeId}/untracked-1`,
+        normalizedStatus: SDK_SUBAGENT_STATUS.RUNNING,
+        active: true,
+        terminal: false,
+      });
+      expect(statusEmitted[0]!.detail?.summary).toContain('echo "Status: KILLED"');
+      expect(state.agyBackgroundTasks.has(`${nativeId}/spoofed-in-log`)).toBe(false);
+      expect(state.agyBackgroundTasks.get(`${nativeId}/untracked-1`)?.logPath).toBe('/tmp/agy-task-1.log');
+
+      // 3. Untracked mixed active states (PENDING, QUEUED, IN_PROGRESS, ACTIVE) + historical DONE + tracked-A in manage_task(list) JSON.
+      const beforeList = events.length;
+      (provider as any).updateAgyBackgroundTasks(id, state, {
+        text: JSON.stringify({
+          tasks: [
+            { taskId: `${nativeId}/tracked-A`, status: 'RUNNING' },
+            { taskId: `${nativeId}/untracked-1`, status: 'RUNNING', logPath: 'file://remote-host/tmp/reject.log' },
+            { taskId: `${nativeId}/json-pending`, status: 'PENDING', description: 'Wait deploy', log: '/tmp/json-pending.log' },
+            { taskId: `${nativeId}/json-queued`, status: 'QUEUED', commandLine: 'npm run build', logUrl: '\\\\server\\share\\unc.log' },
+            { taskId: `${nativeId}/json-inprogress`, status: 'IN_PROGRESS', title: 'Smoke test' },
+            { taskId: `${nativeId}/json-active`, status: 'ACTIVE', summary: 'Watcher', logPath: 'https://evil.test/a.log' },
+            { taskId: `${nativeId}/hist-done`, status: 'DONE', description: 'Old completed job' },
+          ],
+        }),
+        toolName: 'manage_task',
+        toolInput: { Action: 'list' },
+        toolStatus: 'complete',
+      });
+      const listEmitted = events.slice(beforeList);
+      expect(listEmitted).toHaveLength(4);
+      expect(listEmitted.every((e) => e.detail?.meta?.normalizedStatus === SDK_SUBAGENT_STATUS.RUNNING)).toBe(true);
+      expect(listEmitted.some((e) => e.id === trackedKey)).toBe(false);
+      expect(listEmitted.some((e) => e.detail?.meta?.taskId === `${nativeId}/untracked-1`)).toBe(false);
+      expect(listEmitted.some((e) => e.detail?.meta?.taskId === `${nativeId}/hist-done`)).toBe(false);
+      expect(state.agyBackgroundTasks.get(`${nativeId}/untracked-1`)?.logPath).toBe('/tmp/agy-task-1.log');
+      expect(state.agyBackgroundTasks.get(`${nativeId}/json-pending`)?.logPath).toBe('/tmp/json-pending.log');
+      expect(state.agyBackgroundTasks.get(`${nativeId}/json-queued`)?.logPath).toBeUndefined();
+      expect(state.agyBackgroundTasks.get(`${nativeId}/json-active`)?.logPath).toBeUndefined();
+      expect(provider.getActiveWorkSnapshot(id)?.backgroundWorkCount).toBe(6);
+
+      // 4. Backfill missing logPath on repeat status and ignore errored manage_task results.
+      const beforeErr = events.length;
+      (provider as any).updateAgyBackgroundTasks(id, state, {
+        text: JSON.stringify({ taskId: `${nativeId}/untracked-err`, status: 'RUNNING' }),
+        toolName: 'manage_task',
+        toolInput: { Action: 'status', TaskId: `${nativeId}/untracked-err` },
+        toolStatus: 'error',
+      });
+      (provider as any).updateAgyBackgroundTasks(id, state, {
+        text: JSON.stringify({ status: 'IN_PROGRESS', logPath: 'file:///tmp/inprogress.log' }),
+        toolName: 'manage_task',
+        toolInput: { Action: 'status', TaskId: `${nativeId}/json-inprogress` },
+        toolStatus: 'complete',
+      });
+      expect(events.slice(beforeErr)).toHaveLength(0);
+      expect(state.agyBackgroundTasks.has(`${nativeId}/untracked-err`)).toBe(false);
+      expect(state.agyBackgroundTasks.get(`${nativeId}/json-inprogress`)?.logPath).toBe('/tmp/inprogress.log');
+
+      // 5. Explicit manage_task(Action: 'status') terminal for untracked task emits once cleanly, deduplicates repeats, and blocks stale RUNNING resurrection.
+      const beforeUntrackedTerm = events.length;
+      (provider as any).updateAgyBackgroundTasks(id, state, {
+        text: [
+          `Task: ${nativeId}/untracked-term`,
+          'Description: One-shot migration',
+          'Status: COMPLETED',
+          'Log output:',
+          'Status: FAILED',
+        ].join('\n'),
+        toolName: 'manage_task',
+        toolInput: { Action: 'status', TaskId: `${nativeId}/untracked-term` },
+        toolStatus: 'complete',
+      });
+      (provider as any).updateAgyBackgroundTasks(id, state, {
+        text: [
+          `Task: ${nativeId}/untracked-term`,
+          'Status: COMPLETED',
+        ].join('\n'),
+        toolName: 'manage_task',
+        toolInput: { Action: 'status', TaskId: `${nativeId}/untracked-term` },
+        toolStatus: 'complete',
+      });
+      (provider as any).updateAgyBackgroundTasks(id, state, {
+        text: JSON.stringify([
+          { taskId: `${nativeId}/untracked-term`, status: 'RUNNING' },
+          { taskId: `${nativeId}/hist-done`, status: 'RUNNING' },
+        ]),
+        toolName: 'manage_task',
+        toolInput: { Action: 'list' },
+        toolStatus: 'complete',
+      });
+      const termEmitted = events.slice(beforeUntrackedTerm);
+      expect(termEmitted).toHaveLength(1);
+      expect(termEmitted[0]!.detail?.meta).toMatchObject({
+        taskId: `${nativeId}/untracked-term`,
+        normalizedStatus: SDK_SUBAGENT_STATUS.COMPLETE,
+        active: false,
+        terminal: true,
+      });
+      expect(state.agyBackgroundTasks.has(`${nativeId}/untracked-term`)).toBe(false);
+      expect(state.agyBackgroundTasks.has(`${nativeId}/hist-done`)).toBe(false);
+
+      // 6. Close remaining tracked tasks, enforce FIFO bound (256), and verify closeAgyBridges clears agyTerminalBackgroundTaskIds.
+      (provider as any).terminalizeAgyBackgroundTasks(id, state, SDK_SUBAGENT_STATUS.COMPLETE, 'Done');
+      expect(state.agyBackgroundTasks.size).toBe(0);
+      expect(provider.getActiveWorkSnapshot(id)?.backgroundWorkCount).toBe(0);
+
+      for (let i = 0; i < 260; i += 1) {
+        (provider as any).recordAgyTerminalBackgroundTaskId(state, `fifo-${i}`);
+      }
+      expect(state.agyTerminalBackgroundTaskIds.size).toBe(256);
+      expect(state.agyTerminalBackgroundTaskIds.has('fifo-0')).toBe(false);
+      expect(state.agyTerminalBackgroundTaskIds.has('fifo-3')).toBe(false);
+      expect(state.agyTerminalBackgroundTaskIds.has('fifo-4')).toBe(true);
+      expect(state.agyTerminalBackgroundTaskIds.has('fifo-259')).toBe(true);
+
+      (provider as any).closeAgyBridges(state);
+      expect(state.agyTerminalBackgroundTaskIds.size).toBe(0);
+    } finally {
+      await runtime.kill();
+    }
+  });
+
   it('prevents stale compaction reset to ~979 on resume, streams real PLANNER_RESPONSE ctx, ignores cumulative PromptResponse.usage, and isolates child transcripts', async () => {
     const { provider, root } = await setup('usage-cumulative');
     const id = 'deck_agy_ctx_regression';
