@@ -6405,6 +6405,14 @@ function extractAgyManageTaskRecords(
       deduped.set(record.id, record);
       continue;
     }
+    if (prev.status !== SDK_SUBAGENT_STATUS.RUNNING && record.status === SDK_SUBAGENT_STATUS.RUNNING) {
+      deduped.set(record.id, {
+        ...prev,
+        logPath: prev.logPath ?? record.logPath,
+        description: prev.description !== 'Background task' ? prev.description : record.description,
+      });
+      continue;
+    }
     deduped.set(record.id, {
       ...prev,
       ...record,

@@ -5708,8 +5708,104 @@ describe('AG ACP _meta.antigravity.systemPrompt.append delivery', () => {
       expect(events.slice(beforeBulk2)).toHaveLength(0);
       expect(state.agyBackgroundTasks.size).toBe(256);
 
-      // Clear active before testing P0-3 strict FIFO bound with duplicates + closeAgyBridges reset.
+      // Clear active before testing P0-3 strict FIFO bound with duplicates + Round 2 same-batch DONE vs RUNNING merge precedence.
       (provider as any).terminalizeAgyBackgroundTasks(id, state, SDK_SUBAGENT_STATUS.COMPLETE, 'Bulk done');
+      state.agyTerminalBackgroundTaskIds.clear();
+
+      // Same-batch terminal precedence (both DONE -> RUNNING and RUNNING -> DONE across JSON & text, tracked & untracked).
+      for (const batchCase of ['json-done-first', 'json-run-first', 'text-done-first', 'text-run-first'] as const) {
+        const trackedId = `${nativeId}/tracked-${batchCase}`;
+        const untrackedId = `${nativeId}/untracked-${batchCase}`;
+        (provider as any).updateAgyBackgroundTasks(id, state, {
+          text: `Tool is running as a background task with task id: ${trackedId}`,
+          toolName: 'run_command',
+          toolInput: { CommandLine: `echo ${batchCase}` },
+          toolStatus: 'running',
+        });
+        const isJson = batchCase.startsWith('json');
+        const doneFirst = batchCase.endsWith('done-first');
+        const payload = isJson
+          ? JSON.stringify(
+              doneFirst
+                ? [
+                    { taskId: trackedId, status: 'DONE', description: 'Batch job' },
+                    { taskId: trackedId, status: 'RUNNING', logPath: '/tmp/batch-tracked.log' },
+                    { taskId: untrackedId, status: 'DONE', description: 'Hist job' },
+                    { taskId: untrackedId, status: 'RUNNING' },
+                  ]
+                : [
+                    { taskId: trackedId, status: 'RUNNING', logPath: '/tmp/batch-tracked.log' },
+                    { taskId: trackedId, status: 'DONE', description: 'Batch job' },
+                    { taskId: untrackedId, status: 'RUNNING' },
+                    { taskId: untrackedId, status: 'DONE', description: 'Hist job' },
+                  ],
+            )
+          : (doneFirst
+              ? [
+                  `Task: ${trackedId}`,
+                  'Status: DONE',
+                  '',
+                  `Task: ${trackedId}`,
+                  'Status: RUNNING',
+                  '',
+                  `Task: ${untrackedId}`,
+                  'Status: DONE',
+                  '',
+                  `Task: ${untrackedId}`,
+                  'Status: RUNNING',
+                ]
+              : [
+                  `Task: ${trackedId}`,
+                  'Status: RUNNING',
+                  '',
+                  `Task: ${trackedId}`,
+                  'Status: DONE',
+                  '',
+                  `Task: ${untrackedId}`,
+                  'Status: RUNNING',
+                  '',
+                  `Task: ${untrackedId}`,
+                  'Status: DONE',
+                ]
+            ).join('\n');
+
+        const beforeBatch = events.length;
+        (provider as any).updateAgyBackgroundTasks(id, state, {
+          text: payload,
+          toolName: 'manage_task',
+          toolInput: { Action: 'list' },
+          toolStatus: 'complete',
+        });
+        const batchEvents = events.slice(beforeBatch);
+        expect(batchEvents).toHaveLength(1);
+        expect(batchEvents[0]!.detail?.meta).toMatchObject({
+          taskId: trackedId,
+          normalizedStatus: SDK_SUBAGENT_STATUS.COMPLETE,
+          active: false,
+          terminal: true,
+        });
+        expect(state.agyBackgroundTasks.has(trackedId)).toBe(false);
+        expect(state.agyBackgroundTasks.has(untrackedId)).toBe(false);
+        expect(state.agyTerminalBackgroundTaskIds.get(trackedId)).toBe(true);
+        expect(state.agyTerminalBackgroundTaskIds.get(untrackedId)).toBe(false);
+
+        // Explicit status for untrackedId discovered silently above still emits once.
+        const beforeExplicit = events.length;
+        (provider as any).updateAgyBackgroundTasks(id, state, {
+          text: JSON.stringify({ taskId: untrackedId, status: 'DONE', description: 'Hist job' }),
+          toolName: 'manage_task',
+          toolInput: { Action: 'status', TaskId: untrackedId },
+          toolStatus: 'complete',
+        });
+        const explicitEvents = events.slice(beforeExplicit);
+        expect(explicitEvents).toHaveLength(1);
+        expect(explicitEvents[0]!.detail?.meta).toMatchObject({
+          taskId: untrackedId,
+          normalizedStatus: SDK_SUBAGENT_STATUS.COMPLETE,
+        });
+        expect(state.agyTerminalBackgroundTaskIds.get(untrackedId)).toBe(true);
+      }
+
       state.agyTerminalBackgroundTaskIds.clear();
       for (let i = 0; i < 256; i += 1) {
         (provider as any).recordAgyTerminalBackgroundTaskId(state, `fifo-${i}`, false);
