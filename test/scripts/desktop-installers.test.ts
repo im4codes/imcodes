@@ -540,7 +540,20 @@ ${programArgs.map((arg) => `    <string>${arg}</string>`).join('\n')}
         };
       };
 
-      const runPostInstall = (iso: string) => {
+      const probeScenario = (iso: string) => {
+        const out = execFileSync(
+          'powershell.exe',
+          [
+            '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', ps1Path,
+            '-Mode', 'Plan', '-IsolatedRoot', iso, '-Version', '2026.11.7132-dev.7022',
+          ],
+          { encoding: 'utf8' },
+        );
+        return (JSON.parse(out) as { scenario: string }).scenario;
+      };
+
+      const runPostInstall = (iso: string, expectedScenario: string) => {
+        expect(probeScenario(iso)).toBe(expectedScenario);
         execFileSync(
           'powershell.exe',
           [
@@ -553,7 +566,7 @@ ${programArgs.map((arg) => `    <string>${arg}</string>`).join('\n')}
 
       // 1. clean
       const clean = setupIsolatedScenario('clean');
-      runPostInstall(clean.iso);
+      runPostInstall(clean.iso, 'clean');
       expect(existsSync(clean.startMenuLnk)).toBe(true);
       expect(existsSync(clean.desktopLnk)).toBe(true);
       expect(readShortcutProps(clean.startMenuLnk)).toEqual({
@@ -569,7 +582,7 @@ ${programArgs.map((arg) => `    <string>${arg}</string>`).join('\n')}
         JSON.stringify({ exitCode: -2147020576, message: 'legacy upgrade -2147020576' }),
         'utf8',
       );
-      runPostInstall(legacy.iso);
+      runPostInstall(legacy.iso, 'legacy_broken_takeover');
       expect(existsSync(legacy.startMenuLnk)).toBe(true);
       expect(existsSync(legacy.desktopLnk)).toBe(true);
       expect(readShortcutProps(legacy.desktopLnk)).toEqual({
@@ -580,19 +593,29 @@ ${programArgs.map((arg) => `    <string>${arg}</string>`).join('\n')}
 
       // 3. partial_preserve (missing shortcuts)
       const partialMissing = setupIsolatedScenario('partial-missing');
-      writeFileSync(join(partialMissing.userState, 'credential.json'), JSON.stringify({ token: 'tok', serverId: 'srv1' }), 'utf8');
-      runPostInstall(partialMissing.iso);
+      writeFileSync(join(partialMissing.nodeRoot, 'credential.json'), JSON.stringify({ nodeId: 'node1', token: 'tok' }), 'utf8');
+      runPostInstall(partialMissing.iso, 'partial_preserve');
       expect(existsSync(partialMissing.startMenuLnk)).toBe(true);
       expect(existsSync(partialMissing.desktopLnk)).toBe(true);
+      expect(readShortcutProps(partialMissing.startMenuLnk)).toEqual({
+        target: partialMissing.nodeExe,
+        args: '--open-local-panel',
+        icon: partialMissing.iconLoc,
+      });
+      expect(readShortcutProps(partialMissing.desktopLnk)).toEqual({
+        target: partialMissing.nodeExe,
+        args: '--open-local-panel',
+        icon: partialMissing.iconLoc,
+      });
 
       // 4. partial_preserve (pre-existing custom Desktop shortcut preserved + stale icon Start Menu shortcut updated)
       const partialExisting = setupIsolatedScenario('partial-existing');
-      writeFileSync(join(partialExisting.userState, 'credential.json'), JSON.stringify({ token: 'tok', serverId: 'srv1' }), 'utf8');
+      writeFileSync(join(partialExisting.nodeRoot, 'credential.json'), JSON.stringify({ nodeId: 'node1', token: 'tok' }), 'utf8');
       const customTarget = join(root, 'custom-app.exe');
       writeFileSync(customTarget, 'MZ-custom');
       createShortcutProps(partialExisting.desktopLnk, customTarget, '--keep-me', 'C:\\custom\\keep.ico,0');
       createShortcutProps(partialExisting.startMenuLnk, partialExisting.nodeExe, '--existing-arg', 'C:\\old\\stale.ico,0');
-      runPostInstall(partialExisting.iso);
+      runPostInstall(partialExisting.iso, 'partial_preserve');
       expect(readShortcutProps(partialExisting.desktopLnk)).toEqual({
         target: customTarget,
         args: '--keep-me',
@@ -613,7 +636,7 @@ ${programArgs.map((arg) => `    <string>${arg}</string>`).join('\n')}
       writeFileSync(devEntry, 'console.log("dev");\n', 'utf8');
       mkdirSync(join(devExempt.iso, 'bin'), { recursive: true });
       writeFileSync(join(devExempt.iso, 'bin', 'imcodes.cmd'), `@echo off\r\nnode "${devEntry}" %*\r\n`, 'utf8');
-      runPostInstall(devExempt.iso);
+      runPostInstall(devExempt.iso, 'dev_symlink_exempt');
       expect(existsSync(devExempt.startMenuLnk)).toBe(false);
       expect(existsSync(devExempt.desktopLnk)).toBe(false);
     }
