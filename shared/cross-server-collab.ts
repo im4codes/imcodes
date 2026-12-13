@@ -61,6 +61,7 @@ export const COLLAB_ERRORS = Object.freeze({
   SESSION_AMBIGUOUS: 'collab_session_ambiguous',
   BODY_TOO_LARGE: 'collab_body_too_large',
   INVALID_REQUEST: 'collab_invalid_request',
+  IDEMPOTENCY_CONFLICT: 'collab_idempotency_conflict',
   MESSAGE_NOT_FOUND: 'collab_message_not_found',
 } as const);
 export type CollabErrorCode = (typeof COLLAB_ERRORS)[keyof typeof COLLAB_ERRORS];
@@ -110,6 +111,7 @@ export interface CollabDeliverPayload {
   messageId: string;
   correlationId: string;
   replyToMessageId: string | null;
+  replyToSession?: string | null;
   fromServerId: string;
   fromServerName: string;
   fromSession: string;
@@ -120,6 +122,11 @@ export interface CollabDeliverPayload {
   body: string;
   createdAt: number;
   expiresAt: number;
+}
+
+export interface CollabPendingCursor {
+  createdAt: number;
+  id: string;
 }
 
 export interface CollabDeliverFrame {
@@ -174,20 +181,31 @@ export function resolveSessionProjectKeys(input: {
   return [...keys];
 }
 
+/** Build normalized project matching keys from caller projectName and checkout projectRoot. */
+export function buildCollabCallerProjectKeys(input: {
+  projectName?: string | null;
+  projectRoot?: string | null;
+}): string[] {
+  return resolveSessionProjectKeys({ projectName: input.projectName, projectDir: input.projectRoot });
+}
+
 /**
- * Determine whether a remote session or task matches a project filter.
+ * Determine whether a remote session or task matches one or more project filter values.
  * Matches trimmed lowercased `projectName` OR `basename(projectDir)` against
- * both the normalized filter value and its path basename (when filter is a path).
+ * normalized values and their path basenames.
  */
 export function doesSessionMatchProject(
   input: { projectName?: string | null; projectDir?: string | null },
-  filterProject: string | null | undefined,
+  filterProject: string | readonly (string | null | undefined)[] | null | undefined,
 ): boolean {
+  const filters = Array.isArray(filterProject) ? filterProject : [filterProject];
   const candidateKeys = new Set<string>();
-  const directFilter = normalizeCollabProjectName(filterProject);
-  if (directFilter) candidateKeys.add(directFilter);
-  const baseFilter = extractProjectBasename(filterProject);
-  if (baseFilter) candidateKeys.add(baseFilter);
+  for (const rawFilter of filters) {
+    const directFilter = normalizeCollabProjectName(rawFilter);
+    if (directFilter) candidateKeys.add(directFilter);
+    const baseFilter = extractProjectBasename(rawFilter);
+    if (baseFilter) candidateKeys.add(baseFilter);
+  }
   if (candidateKeys.size === 0) return false;
   for (const key of resolveSessionProjectKeys(input)) {
     if (candidateKeys.has(key)) return true;
@@ -213,24 +231,50 @@ export function isEligibleCollabTargetSession(session: {
   });
 }
 
-function sanitizeBannerField(value: string | null | undefined, fallback: string, maxChars = 128): string {
+function sanitizeBannerField(value: string | null | undefined, fallback: string, maxChars: number = COLLAB_LIMITS.MAX_ID_CHARS): string {
   const raw = typeof value === 'string' ? value : '';
   const cleaned = raw.replace(/[\r\n\t\u0000-\u001f\u007f]+/gu, ' ').trim();
   if (!cleaned) return fallback;
   return cleaned.length > maxChars ? cleaned.slice(0, maxChars) : cleaned;
 }
 
+function sanitizeProtocolArg(value: string | null | undefined, maxChars: number = COLLAB_LIMITS.MAX_ID_CHARS): string | null {
+  if (typeof value !== 'string') return null;
+  const cleaned = value.replace(/[\r\n\t\u0000-\u001f\u007f]+/gu, ' ').trim();
+  if (!cleaned) return null;
+  return cleaned.length > maxChars ? cleaned.slice(0, maxChars) : cleaned;
+}
+
 /** Build the inbound text dispatched into a target daemon session, preserving provenance & reply hints. */
 export function buildCollabInboundMessageText(payload: CollabDeliverPayload): string {
-  const safeFromServerName = sanitizeBannerField(payload.fromServerName, payload.fromServerId, 96);
-  const safeFromServerId = sanitizeBannerField(payload.fromServerId, 'unknown-server', 96);
-  const safeFromSession = sanitizeBannerField(payload.fromSession, 'unknown-session', 96);
-  const safeFromProject = sanitizeBannerField(payload.fromProject, 'unknown-project', 96);
-  const safeMessageId = sanitizeBannerField(payload.messageId, 'unknown-msg', 96);
-  const safeCorrelationId = sanitizeBannerField(payload.correlationId, 'unknown-corr', 96);
+  const safeFromServerName = sanitizeBannerField(payload.fromServerName, payload.fromServerId, COLLAB_LIMITS.MAX_SERVER_CHARS);
+  const safeFromServerId = sanitizeProtocolArg(payload.fromServerId, COLLAB_LIMITS.MAX_SERVER_CHARS) ?? 'unknown-server';
+  const safeFromSession = sanitizeProtocolArg(payload.fromSession, COLLAB_LIMITS.MAX_SESSION_CHARS) ?? 'unknown-session';
+  const safeFromProject = sanitizeBannerField(payload.fromProject, 'unknown-project', COLLAB_LIMITS.MAX_PROJECT_CHARS);
+  const safeMessageId = sanitizeProtocolArg(payload.messageId, COLLAB_LIMITS.MAX_ID_CHARS) ?? 'unknown-msg';
+  const safeCorrelationId = sanitizeProtocolArg(payload.correlationId, COLLAB_LIMITS.MAX_ID_CHARS) ?? 'unknown-corr';
+  const explicitReplySession = sanitizeProtocolArg(payload.replyToSession, COLLAB_LIMITS.MAX_SESSION_CHARS);
+  const routableReplySession = explicitReplySession && isEligibleCollabTargetSession({ name: explicitReplySession })
+    ? explicitReplySession
+    : isEligibleCollabTargetSession({ name: safeFromSession })
+      ? safeFromSession
+      : null;
 
   const header = `[From machine: ${safeFromServerName} (${safeFromServerId}) · session: ${safeFromSession} · project: ${safeFromProject} | messageId=${safeMessageId} correlationId=${safeCorrelationId}]`;
-  const replyLine = `Reply via ${COLLAB_MCP_TOOLS.SEND}(targetServer=${JSON.stringify(safeFromServerId)}, targetSession=${JSON.stringify(safeFromSession)}, correlationId=${JSON.stringify(safeCorrelationId)}, replyToMessageId=${JSON.stringify(safeMessageId)}, message=...)`;
+  const replyArgs: string[] = [
+    `targetServer=${JSON.stringify(safeFromServerId)}`,
+    ...(routableReplySession ? [`targetSession=${JSON.stringify(routableReplySession)}`] : []),
+    ...(!routableReplySession && payload.fromProject?.trim() ? [`project=${JSON.stringify(safeFromProject)}`] : []),
+    `correlationId=${JSON.stringify(safeCorrelationId)}`,
+    `replyToMessageId=${JSON.stringify(safeMessageId)}`,
+    'message=...',
+  ];
+  const replyNote = !routableReplySession
+    ? ` (originated in sub-session ${safeFromSession}; omit targetSession to auto-route to project Brain or use collab_list_targets if ambiguous)`
+    : explicitReplySession && explicitReplySession !== safeFromSession
+      ? ` (routed back to parent/Brain session for sub-session ${safeFromSession})`
+      : '';
+  const replyLine = `Reply via ${COLLAB_MCP_TOOLS.SEND}(${replyArgs.join(', ')})${replyNote}`;
   const cleanBody = neutralizeAgentDelegationEnvelopeMarkers(payload.body)
     .replace(/^(\s*)\[From machine:/gmu, '$1[From machine (quoted):')
     .replace(/<!--(\s*)IMCODES_TASK/giu, '<!--$1[quoted] IMCODES_TASK');

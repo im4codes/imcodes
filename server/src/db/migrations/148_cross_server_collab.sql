@@ -11,6 +11,7 @@ CREATE TABLE IF NOT EXISTS cross_server_collab_messages (
   to_project          TEXT NOT NULL DEFAULT '',
   correlation_id      TEXT NOT NULL,
   reply_to_message_id TEXT,
+  reply_to_session    TEXT,
   idempotency_key     TEXT,
   body                TEXT NOT NULL,
   status              TEXT NOT NULL DEFAULT 'pending',
@@ -19,9 +20,12 @@ CREATE TABLE IF NOT EXISTS cross_server_collab_messages (
   expires_at          BIGINT NOT NULL
 );
 
+ALTER TABLE cross_server_collab_messages
+  ADD COLUMN IF NOT EXISTS reply_to_session TEXT;
+
 CREATE UNIQUE INDEX IF NOT EXISTS idx_collab_messages_idempotency
   ON cross_server_collab_messages (from_server_id, idempotency_key)
   WHERE idempotency_key IS NOT NULL;
 
 CREATE INDEX IF NOT EXISTS idx_collab_messages_to_pending
-  ON cross_server_collab_messages (to_server_id, status, created_at);
+  ON cross_server_collab_messages (to_server_id, status, created_at, id);

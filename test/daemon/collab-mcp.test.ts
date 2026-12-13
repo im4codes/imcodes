@@ -1,6 +1,7 @@
+import { execFileSync } from 'node:child_process';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -9,11 +10,18 @@ import type { McpRuntimeCaller } from '../../src/daemon/memory-mcp-caller.js';
 import {
   MemoryCollabSeenStore,
   SqliteCollabSeenStore,
+  deliverInboundCollabPayload,
   drainPendingCollabOnReconnect,
   handleCollabDeliverFrame,
+  type CollabSeenStore,
 } from '../../src/daemon/collab-inbound.js';
 import { collabSendMessage } from '../../src/daemon/collab-client.js';
-import { COLLAB_LIMITS, COLLAB_WS_MSG } from '../../shared/cross-server-collab.js';
+import {
+  COLLAB_LIMITS,
+  COLLAB_WS_MSG,
+  buildCollabInboundMessageText,
+  type CollabDeliverPayload,
+} from '../../shared/cross-server-collab.js';
 import { CHAT_MESSAGE_ORIGINS } from '../../shared/chat-message-origin.js';
 import { NODE_ROLE } from '../../shared/remote-exec.js';
 
@@ -147,7 +155,7 @@ describe('cross-server collaboration MCP tools and inbound delivery', () => {
     const afterTools = (await client.listTools()).tools.map((t) => t.name);
     expect(afterTools).toEqual(expect.arrayContaining(['collab_list_targets', 'collab_list_tasks', 'collab_send']));
 
-    // Default sameProjectOnly uses caller.projectName:
+    // Default sameProjectOnly forwards both callerProject and callerProjectRoot:
     const targetsRes = await client.callTool({
       name: 'collab_list_targets',
       arguments: {},
@@ -155,6 +163,7 @@ describe('cross-server collaboration MCP tools and inbound delivery', () => {
     expect(targetsRes.isError).toBeFalsy();
     expect(fetchMock.mock.calls[0]![0]).toContain('sameProjectOnly=true');
     expect(fetchMock.mock.calls[0]![0]).toContain('callerProject=codedeck');
+    expect(fetchMock.mock.calls[0]![0]).toContain('callerProjectRoot=%2Ftmp%2Fwork%2Fcodedeck');
 
     // Tasks call with explicit server + sameProjectOnly=false:
     const tasksRes = await client.callTool({
@@ -165,6 +174,7 @@ describe('cross-server collaboration MCP tools and inbound delivery', () => {
     expect(fetchMock.mock.calls[1]![0]).toContain('sameProjectOnly=false');
     expect(fetchMock.mock.calls[1]![0]).toContain('server=mac-mini');
     expect(fetchMock.mock.calls[1]![0]).toContain('status=all');
+    expect(fetchMock.mock.calls[1]![0]).toContain('callerProjectRoot=%2Ftmp%2Fwork%2Fcodedeck');
 
     // Send using friendly server name "mac-mini" — resolves cached serverId=srv-macmini for ?serverId sticky routing:
     const sendRes = await client.callTool({
@@ -384,5 +394,243 @@ describe('cross-server collaboration MCP tools and inbound delivery', () => {
     expect(drained).toBe(1);
     expect(dispatched).toHaveLength(2);
     expect(httpAcked).toEqual(['msg-reconnect-1']);
+  });
+
+  it('keeps full 128-char IDs and sub-session reply routing intact in inbound prompt banner', () => {
+    const id128 = 'c'.repeat(128);
+    const msgId128 = 'm'.repeat(128);
+    const srvId128 = 's'.repeat(128);
+    const sess128 = `deck_${'x'.repeat(123)}`; // 128 chars total
+    expect(sess128).toHaveLength(128);
+
+    const banner128 = buildCollabInboundMessageText({
+      messageId: msgId128,
+      correlationId: id128,
+      replyToMessageId: null,
+      replyToSession: null,
+      fromServerId: srvId128,
+      fromServerName: 'builder-mac',
+      fromSession: sess128,
+      fromProject: 'codedeck',
+      toServerId: 'srv-tgt',
+      toSession: 'deck_codedeck_brain',
+      toProject: 'codedeck',
+      body: '128-char check',
+      createdAt: 1,
+      expiresAt: 2,
+    });
+    expect(banner128).toContain(`targetServer="${srvId128}"`);
+    expect(banner128).toContain(`targetSession="${sess128}"`);
+    expect(banner128).toContain(`correlationId="${id128}"`);
+    expect(banner128).toContain(`replyToMessageId="${msgId128}"`);
+
+    // Sub-session sender with resolved parent Brain emits targetSession="deck_codedeck_brain", preserving sub-session provenance:
+    const subWithParent = buildCollabInboundMessageText({
+      messageId: 'msg-sub-1',
+      correlationId: 'corr-sub-1',
+      replyToMessageId: null,
+      replyToSession: 'deck_codedeck_brain',
+      fromServerId: 'srv-src',
+      fromServerName: 'laptop',
+      fromSession: 'deck_sub_worker1',
+      fromProject: 'codedeck',
+      toServerId: 'srv-tgt',
+      toSession: 'deck_codedeck_brain',
+      toProject: 'codedeck',
+      body: 'hi from sub',
+      createdAt: 1,
+      expiresAt: 2,
+    });
+    expect(subWithParent).toContain('session: deck_sub_worker1');
+    expect(subWithParent).toContain('targetSession="deck_codedeck_brain"');
+    expect(subWithParent).not.toContain('targetSession="deck_sub_worker1"');
+
+    // Sub-session sender without unique resolvable parent Brain omits targetSession entirely instead of emitting unroutable deck_sub_*:
+    const subUnresolved = buildCollabInboundMessageText({
+      messageId: 'msg-sub-2',
+      correlationId: 'corr-sub-2',
+      replyToMessageId: null,
+      replyToSession: null,
+      fromServerId: 'srv-src',
+      fromServerName: 'laptop',
+      fromSession: 'deck_sub_worker1',
+      fromProject: 'codedeck',
+      toServerId: 'srv-tgt',
+      toSession: 'deck_codedeck_brain',
+      toProject: 'codedeck',
+      body: 'hi from orphan sub',
+      createdAt: 1,
+      expiresAt: 2,
+    });
+    expect(subUnresolved).toContain('session: deck_sub_worker1');
+    expect(subUnresolved).not.toContain('targetSession=');
+    expect(subUnresolved).toContain('project="codedeck"');
+  });
+
+  it('recovers cleanly across child process crash before local dispatch commit (exit 86), aborted dispatch, markSeen throw in finally, multi-page drain, and ServerLink.trySend HTTP ACK fallback', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'collab-crash-'));
+    tempDirs.push(dir);
+    const dbPath = join(dir, 'crash.sqlite');
+
+    // 1. Real isolated child-process crash counterexample:
+    // Child 1 crashes inside dispatchMessage (process.exit(86)) BEFORE dispatch returns.
+    // Child 2 restarts with the SAME SQLite file -> must still deliver locally ONCE and emit ACK ONCE.
+    // Child 3 restarts with the SAME SQLite file -> returns deduplicated (0 local dispatches) + ACKs.
+    const crashScript = `
+      import { SqliteCollabSeenStore, deliverInboundCollabPayload } from ${JSON.stringify(resolve(__dirname, '../../src/daemon/collab-inbound.ts'))};
+      const dbPath = process.argv[1];
+      const mode = process.argv[2];
+      const store = new SqliteCollabSeenStore(dbPath);
+      let dispatches = 0;
+      let acks = 0;
+      const outcome = await deliverInboundCollabPayload({
+        messageId: 'msg-crash-86',
+        correlationId: 'corr-crash-86',
+        replyToMessageId: null,
+        fromServerId: 'srv-src',
+        fromServerName: 'laptop',
+        fromSession: 'deck_laptop_brain',
+        fromProject: 'codedeck',
+        toServerId: 'srv-tgt',
+        toSession: 'deck_codedeck_brain',
+        toProject: 'codedeck',
+        body: 'Crash recovery test',
+        createdAt: Date.now(),
+        expiresAt: Date.now() + 60_000,
+      }, {
+        seenStore: store,
+        getSession: (name) => ({ name, projectName: 'codedeck', projectDir: '/repo/codedeck', role: 'brain', agentType: 'claude-code', state: 'idle', reconciles: 0, label: null }),
+        dispatchMessage: async () => {
+          if (mode === 'crash') process.exit(86);
+          dispatches += 1;
+          return 'queued';
+        },
+        sendWsAck: () => { acks += 1; return true; },
+        sendHttpAck: async () => { acks += 1; },
+      });
+      store.close();
+      console.log(JSON.stringify({ outcome, dispatches, acks }));
+    `;
+    const tsxBin = resolve(__dirname, '../../node_modules/.bin/tsx');
+    let exitStatus = 0;
+    try {
+      execFileSync(tsxBin, ['--input-type=module', '-e', crashScript, dbPath, 'crash'], { stdio: 'pipe' });
+    } catch (err) {
+      exitStatus = (err as { status?: number }).status ?? 0;
+    }
+    expect(exitStatus).toBe(86);
+
+    const run2 = JSON.parse(
+      execFileSync(tsxBin, ['--input-type=module', '-e', crashScript, dbPath, 'recover'], { encoding: 'utf8' }).trim(),
+    ) as { outcome: string; dispatches: number; acks: number };
+    expect(run2).toEqual({ outcome: 'delivered', dispatches: 1, acks: 1 });
+
+    const run3 = JSON.parse(
+      execFileSync(tsxBin, ['--input-type=module', '-e', crashScript, dbPath, 'recover'], { encoding: 'utf8' }).trim(),
+    ) as { outcome: string; dispatches: number; acks: number };
+    expect(run3).toEqual({ outcome: 'deduplicated', dispatches: 0, acks: 1 });
+
+    // 2. markSeen throw releases inFlightMessageIds in finally, and next retry delivers & assigns deterministic local messageId; aborted dispatch does not mark seen or ACK:
+    let acked = 0;
+    let throwOnMark = true;
+    const seenIds = new Set<string>();
+    const flakyStore: CollabSeenStore = {
+      has: (id) => seenIds.has(id),
+      markSeen: (id) => {
+        if (throwOnMark) throw new Error('sqlite busy');
+        seenIds.add(id);
+      },
+      unmarkSeen: (id) => { seenIds.delete(id); },
+    };
+    const seenMessageIds: string[] = [];
+    const basePayload: CollabDeliverPayload = {
+      messageId: 'msg-flaky-1',
+      correlationId: 'corr-flaky-1',
+      replyToMessageId: null,
+      fromServerId: 'srv-src',
+      fromServerName: 'laptop',
+      fromSession: 'deck_laptop_brain',
+      fromProject: 'codedeck',
+      toServerId: 'srv-tgt',
+      toSession: 'deck_codedeck_brain',
+      toProject: 'codedeck',
+      body: 'Retry check',
+      createdAt: Date.now(),
+      expiresAt: Date.now() + 60_000,
+    };
+    const getSessionFn = (name: string) => (
+      { name, projectName: 'codedeck', projectDir: '/repo/codedeck', role: 'brain' as const, agentType: 'claude-code' as const, state: 'idle' as const, reconciles: 0, label: null }
+    ) as never;
+
+    await expect(deliverInboundCollabPayload(basePayload, {
+      seenStore: flakyStore,
+      getSession: getSessionFn,
+      dispatchMessage: async (_t, _txt, opts) => {
+        seenMessageIds.push(opts.messageId);
+        return 'queued';
+      },
+      sendWsAck: () => { acked += 1; return true; },
+    })).rejects.toThrow('sqlite busy');
+    expect(acked).toBe(0);
+
+    // Retry immediately after failure -> inFlight lock WAS released by finally, and deterministic messageId matches!
+    throwOnMark = false;
+    const retryOutcome = await deliverInboundCollabPayload(basePayload, {
+      seenStore: flakyStore,
+      getSession: getSessionFn,
+      dispatchMessage: async (_t, _txt, opts) => {
+        seenMessageIds.push(opts.messageId);
+        return 'queued';
+      },
+      sendWsAck: () => { acked += 1; return true; },
+    });
+    expect(retryOutcome).toBe('delivered');
+    expect(acked).toBe(1);
+    expect(seenMessageIds).toHaveLength(2);
+    expect(seenMessageIds[0]).toBe(seenMessageIds[1]);
+
+    // Aborted process dispatch does not mark seen or ACK:
+    const memStore = new MemoryCollabSeenStore();
+    let abortedAck = 0;
+    const abortedOutcome = await deliverInboundCollabPayload({ ...basePayload, messageId: 'msg-aborted' }, {
+      seenStore: memStore,
+      getSession: getSessionFn,
+      dispatchMessage: async () => 'aborted',
+      sendWsAck: () => { abortedAck += 1; return true; },
+    });
+    expect(abortedOutcome).toBe('target_not_found');
+    expect(memStore.has('msg-aborted')).toBe(false);
+    expect(abortedAck).toBe(0);
+
+    // 3. ServerLink.trySend returning false falls back to HTTP ACK + multi-page reconnect drain iterates all pages:
+    const httpFallbacks: string[] = [];
+    const fakeDisconnectedLink = { trySend: () => false } as never;
+    const page1: CollabDeliverPayload[] = [
+      { ...basePayload, messageId: 'msg-p1' },
+      { ...basePayload, messageId: 'msg-p2' },
+    ];
+    const page2: CollabDeliverPayload[] = [
+      { ...basePayload, messageId: 'msg-p3' },
+    ];
+    const dispatchedIds: string[] = [];
+    const multiCount = await drainPendingCollabOnReconnect(fakeDisconnectedLink, {
+      seenStore: memStore,
+      getSession: getSessionFn,
+      fetchPendingPage: async (cursor) => {
+        if (!cursor) {
+          return { messages: page1, hasMore: true, nextCursor: { createdAt: 100, id: 'msg-p2' } };
+        }
+        expect(cursor).toEqual({ createdAt: 100, id: 'msg-p2' });
+        return { messages: page2, hasMore: false, nextCursor: null };
+      },
+      dispatchMessage: async (_t, _txt, opts) => {
+        dispatchedIds.push(opts.messageId);
+        return 'queued';
+      },
+      sendHttpAck: async (id) => { httpFallbacks.push(id); },
+    });
+    expect(multiCount).toBe(3);
+    expect(dispatchedIds).toHaveLength(3);
+    expect(httpFallbacks).toEqual(['msg-p1', 'msg-p2', 'msg-p3']);
   });
 });

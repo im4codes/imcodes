@@ -120,7 +120,7 @@ export interface SessionDispatchMessageOptions {
 }
 
 export type SessionDispatchOptions = SessionDispatchMessageOptions;
-export type SessionDispatchMessageResult = 'sent' | 'queued' | void;
+export type SessionDispatchMessageResult = 'sent' | 'queued' | 'aborted' | void;
 
 type BuildSessionDispatchMessageInput = {
   message?: string;
@@ -666,7 +666,7 @@ export async function dispatchSessionMessage(
     const result = Object.keys(processOptions).length > 0
       ? await sendProcessSessionMessageForAutomation(target.name, message, processOptions)
       : await sendProcessSessionMessageForAutomation(target.name, message);
-    if (result === 'queued') return 'queued';
+    if (result === 'queued' || result === 'aborted' || result === 'sent') return result;
   } finally {
     // Delivery is over whatever happened: an input that never reached the terminal is not a turn that will run.
     processAuthorityBinding?.settle();

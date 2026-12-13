@@ -15,12 +15,14 @@ import {
   COLLAB_MESSAGE_STATUS,
   COLLAB_SEND_OUTCOMES,
   COLLAB_WS_MSG,
+  buildCollabCallerProjectKeys,
   collabUtf8ByteLength,
   doesSessionMatchProject,
   isEligibleCollabTargetSession,
   normalizeCollabProjectName,
   type CollabDeliverPayload,
   type CollabErrorCode,
+  type CollabPendingCursor,
   type CollabTargetServer,
   type CollabTargetSession,
   type CollabTaskSummary,
@@ -78,6 +80,7 @@ export interface CollabMessageRow {
   to_project: string;
   correlation_id: string;
   reply_to_message_id: string | null;
+  reply_to_session?: string | null;
   idempotency_key: string | null;
   body: string;
   status: string;
@@ -95,6 +98,7 @@ export function rowToCollabDeliverPayload(row: CollabMessageRow): CollabDeliverP
     messageId: row.id,
     correlationId: row.correlation_id,
     replyToMessageId: row.reply_to_message_id ?? null,
+    replyToSession: row.reply_to_session ?? null,
     fromServerId: row.from_server_id,
     fromServerName: row.from_server_name,
     fromSession: row.from_session,
@@ -267,6 +271,80 @@ async function resolvePrivateTargetServerByRef(
   return assertPrivateCollabServerEligible(db, candidate.id, userId, 'target', now);
 }
 
+type PersistedRowEligibility =
+  | { ok: true; sourceServer: CollabServerRow; targetServer: CollabServerRow }
+  | {
+      ok: false;
+      reason: 'not_pending' | 'expired' | 'ineligible';
+      failedCheck?: Extract<ServerEligibilityResult, { ok: false }>;
+    };
+
+async function verifyPersistedRowDeliveryEligibility(
+  db: Database,
+  row: CollabMessageRow,
+  now: number,
+): Promise<PersistedRowEligibility> {
+  if (row.status !== COLLAB_MESSAGE_STATUS.PENDING) {
+    return { ok: false, reason: 'not_pending' };
+  }
+  if (Number(row.expires_at) <= now) {
+    return { ok: false, reason: 'expired' };
+  }
+  const [sourceCheck, targetCheck] = await Promise.all([
+    assertPrivateCollabServerEligible(db, row.from_server_id, row.user_id, 'source', now),
+    assertPrivateCollabServerEligible(db, row.to_server_id, row.user_id, 'target', now),
+  ]);
+  if (!sourceCheck.ok) {
+    return { ok: false, reason: 'ineligible', failedCheck: sourceCheck };
+  }
+  if (!targetCheck.ok) {
+    return { ok: false, reason: 'ineligible', failedCheck: targetCheck };
+  }
+  return { ok: true, sourceServer: sourceCheck.server, targetServer: targetCheck.server };
+}
+
+async function resolveReplyToSessionOnSource(
+  db: Database,
+  fromServerId: string,
+  fromSession: string,
+  callerProjectKeys: readonly string[],
+): Promise<string | null> {
+  if (isEligibleCollabTargetSession({ name: fromSession })) {
+    return fromSession;
+  }
+  const rawSessions = await db.query<CollabSessionRow>(
+    `SELECT server_id, name, project_name, project_dir, label, role, agent_type, state
+       FROM sessions
+      WHERE server_id = $1
+      ORDER BY created_at ASC`,
+    [fromServerId],
+  );
+  const eligible = rawSessions.filter((s) =>
+    isEligibleCollabTargetSession({ name: s.name, role: s.role, label: s.label }),
+  );
+  if (eligible.length === 0) return null;
+
+  const subRow = await db.queryOne<{ parent_session?: string | null }>(
+    `SELECT parent_session
+       FROM sub_sessions
+      WHERE server_id = $1
+        AND name = $2
+      LIMIT 1`,
+    [fromServerId, fromSession],
+  );
+  if (subRow?.parent_session) {
+    const parent = eligible.find((s) => s.name === subRow.parent_session);
+    if (parent) return parent.name;
+  }
+
+  const projectMatches = callerProjectKeys.length > 0
+    ? eligible.filter((s) => doesSessionMatchProject({ projectName: s.project_name, projectDir: s.project_dir }, callerProjectKeys))
+    : eligible;
+  const brains = projectMatches.filter((s) => s.role === 'brain' || s.name.endsWith('_brain'));
+  if (brains.length === 1) return brains[0]!.name;
+  return null;
+}
+
 /** Deliver one persisted pending message directly if target daemon is connected on this pod. */
 export async function deliverPendingCollabMessageOnPod(
   db: Database,
@@ -287,24 +365,53 @@ export async function deliverPendingCollabMessageOnPod(
     [messageId, toServerId, COLLAB_MESSAGE_STATUS.PENDING, now],
   );
   if (!row) return false;
-  const [sourceCheck, targetCheck] = await Promise.all([
-    assertPrivateCollabServerEligible(db, row.from_server_id, row.user_id, 'source', now),
-    assertPrivateCollabServerEligible(db, row.to_server_id, row.user_id, 'target', now),
-  ]);
-  if (!sourceCheck.ok || !targetCheck.ok) return false;
+  const eligibility = await verifyPersistedRowDeliveryEligibility(db, row, now);
+  if (!eligibility.ok) return false;
   return bridge.trySendCollabDeliver({
     type: COLLAB_WS_MSG.DELIVER,
     message: rowToCollabDeliverPayload(row),
   });
 }
 
-/** Drain pending non-expired messages on daemon WS auth/reconnect for eligible private servers. */
+async function queryPendingRowsPage(
+  db: Database,
+  serverId: string,
+  now: number,
+  limit: number,
+  cursor: CollabPendingCursor | null,
+): Promise<CollabMessageRow[]> {
+  if (cursor) {
+    return db.query<CollabMessageRow>(
+      `SELECT *
+         FROM cross_server_collab_messages
+        WHERE to_server_id = $1
+          AND status = $2
+          AND expires_at > $3
+          AND (created_at > $5 OR (created_at = $5 AND id > $6))
+        ORDER BY created_at ASC, id ASC
+        LIMIT $4`,
+      [serverId, COLLAB_MESSAGE_STATUS.PENDING, now, limit, cursor.createdAt, cursor.id],
+    );
+  }
+  return db.query<CollabMessageRow>(
+    `SELECT *
+       FROM cross_server_collab_messages
+      WHERE to_server_id = $1
+        AND status = $2
+        AND expires_at > $3
+      ORDER BY created_at ASC, id ASC
+      LIMIT $4`,
+    [serverId, COLLAB_MESSAGE_STATUS.PENDING, now, limit],
+  );
+}
+
+/** Drain pending non-expired messages across all pages on daemon WS auth/reconnect for eligible private servers. */
 export async function drainPendingCollabMessagesForServer(
   db: Database,
   serverId: string,
   expectedGeneration?: number,
   now = Date.now(),
-  limit = COLLAB_LIMITS.DEFAULT_PENDING_LIMIT,
+  pageSize = COLLAB_LIMITS.DEFAULT_PENDING_LIMIT,
 ): Promise<number> {
   const bridge = WsBridge.get(serverId);
   if (!bridge.isDaemonConnected()) return 0;
@@ -315,29 +422,30 @@ export async function drainPendingCollabMessagesForServer(
       LIMIT 1`,
     [serverId],
   );
-  if (!serverRow || serverRow.revoked_at != null || serverRow.node_role === NODE_ROLE.CONTROLLED) return 0;
-  if (await isSharedOrContributedServer(db, serverId, now)) return 0;
+  if (!serverRow) return 0;
+  const targetCheck = await assertPrivateCollabServerEligible(db, serverId, serverRow.user_id, 'target', now);
+  if (!targetCheck.ok) return 0;
 
-  const rows = await db.query<CollabMessageRow>(
-    `SELECT *
-       FROM cross_server_collab_messages
-      WHERE to_server_id = $1
-        AND status = $2
-        AND expires_at > $3
-      ORDER BY created_at ASC
-      LIMIT $4`,
-    [serverId, COLLAB_MESSAGE_STATUS.PENDING, now, limit],
-  );
   let sentCount = 0;
-  for (const row of rows) {
-    const srcOk = await assertPrivateCollabServerEligible(db, row.from_server_id, serverRow.user_id, 'source', now);
-    if (!srcOk.ok) continue;
-    const pushed = bridge.trySendCollabDeliver(
-      { type: COLLAB_WS_MSG.DELIVER, message: rowToCollabDeliverPayload(row) },
-      expectedGeneration,
-    );
-    if (!pushed) break;
-    sentCount += 1;
+  let cursor: CollabPendingCursor | null = null;
+  const maxPages = 100;
+  for (let page = 0; page < maxPages; page += 1) {
+    const rows = await queryPendingRowsPage(db, serverId, now, pageSize, cursor);
+    if (rows.length === 0) break;
+    for (const row of rows) {
+      if (row.user_id !== serverRow.user_id) continue;
+      const eligibility = await verifyPersistedRowDeliveryEligibility(db, row, now);
+      if (!eligibility.ok) continue;
+      const pushed = bridge.trySendCollabDeliver(
+        { type: COLLAB_WS_MSG.DELIVER, message: rowToCollabDeliverPayload(row) },
+        expectedGeneration,
+      );
+      if (!pushed) return sentCount;
+      sentCount += 1;
+    }
+    if (rows.length < pageSize) break;
+    const last = rows[rows.length - 1]!;
+    cursor = { createdAt: Number(last.created_at), id: last.id };
   }
   return sentCount;
 }
@@ -385,9 +493,24 @@ collabRoutes.get('/targets', async (c) => {
   const includeOffline = c.req.query('includeOffline') !== 'false';
   const explicitProject = parseQueryString(c.req.query('project'), COLLAB_LIMITS.MAX_PROJECT_CHARS);
   const callerProject = parseQueryString(c.req.query('callerProject'), COLLAB_LIMITS.MAX_PROJECT_CHARS);
+  const callerProjectRoot = parseQueryString(c.req.query('callerProjectRoot'), COLLAB_LIMITS.MAX_PROJECT_CHARS * 4);
   const serverFilter = parseQueryString(c.req.query('server'), COLLAB_LIMITS.MAX_SERVER_CHARS);
-  const effectiveProject = explicitProject ?? callerProject;
-  const filterByProject = Boolean(explicitProject || (sameProjectOnly && callerProject));
+  const callerKeys = buildCollabCallerProjectKeys({ projectName: callerProject, projectRoot: callerProjectRoot });
+  const explicitKeys = explicitProject
+    ? buildCollabCallerProjectKeys({ projectName: explicitProject, projectRoot: explicitProject })
+    : [];
+  const filterByProject = Boolean(explicitProject || sameProjectOnly);
+  const effectiveMatchKeys = explicitKeys.length > 0 ? explicitKeys : callerKeys;
+  const filterDisplayProject = explicitProject ?? callerProject ?? (callerKeys[0] ?? null);
+
+  if (filterByProject && effectiveMatchKeys.length === 0) {
+    return c.json({
+      ok: true,
+      sameProjectOnly: true,
+      filterProject: null,
+      servers: [],
+    });
+  }
 
   const servers = (await listEligiblePrivateServersForUser(c.env.DB, userId, serverId, now))
     .filter((s) => matchesServerFilter(s, serverFilter));
@@ -407,8 +530,8 @@ collabRoutes.get('/targets', async (c) => {
     const sessions: CollabTargetSession[] = [];
     for (const s of rawSessions) {
       if (!isEligibleCollabTargetSession({ name: s.name, role: s.role, label: s.label })) continue;
-      const matchesProject = effectiveProject
-        ? doesSessionMatchProject({ projectName: s.project_name, projectDir: s.project_dir }, effectiveProject)
+      const matchesProject = effectiveMatchKeys.length > 0
+        ? doesSessionMatchProject({ projectName: s.project_name, projectDir: s.project_dir }, effectiveMatchKeys)
         : false;
       if (filterByProject && !matchesProject) continue;
       sessions.push({
@@ -437,7 +560,7 @@ collabRoutes.get('/targets', async (c) => {
   return c.json({
     ok: true,
     sameProjectOnly: filterByProject,
-    filterProject: filterByProject ? effectiveProject : null,
+    filterProject: filterByProject ? filterDisplayProject : null,
     servers: out,
   });
 });
@@ -456,14 +579,29 @@ collabRoutes.get('/tasks', async (c) => {
   const sameProjectOnly = c.req.query('sameProjectOnly') !== 'false';
   const explicitProject = parseQueryString(c.req.query('project'), COLLAB_LIMITS.MAX_PROJECT_CHARS);
   const callerProject = parseQueryString(c.req.query('callerProject'), COLLAB_LIMITS.MAX_PROJECT_CHARS);
+  const callerProjectRoot = parseQueryString(c.req.query('callerProjectRoot'), COLLAB_LIMITS.MAX_PROJECT_CHARS * 4);
   const serverFilter = parseQueryString(c.req.query('server'), COLLAB_LIMITS.MAX_SERVER_CHARS);
   const taskStatus = c.req.query('status') === 'all' ? 'all' : 'open';
   const rawLimit = Number(c.req.query('limit'));
   const limit = Number.isInteger(rawLimit) && rawLimit >= 1
     ? Math.min(rawLimit, COLLAB_LIMITS.MAX_TASK_LIMIT)
     : COLLAB_LIMITS.DEFAULT_TASK_LIMIT;
-  const effectiveProject = explicitProject ?? callerProject;
-  const filterByProject = Boolean(explicitProject || (sameProjectOnly && callerProject));
+  const callerKeys = buildCollabCallerProjectKeys({ projectName: callerProject, projectRoot: callerProjectRoot });
+  const explicitKeys = explicitProject
+    ? buildCollabCallerProjectKeys({ projectName: explicitProject, projectRoot: explicitProject })
+    : [];
+  const filterByProject = Boolean(explicitProject || sameProjectOnly);
+  const effectiveMatchKeys = explicitKeys.length > 0 ? explicitKeys : callerKeys;
+  const filterDisplayProject = explicitProject ?? callerProject ?? (callerKeys[0] ?? null);
+
+  if (filterByProject && effectiveMatchKeys.length === 0) {
+    return c.json({
+      ok: true,
+      sameProjectOnly: true,
+      filterProject: null,
+      tasks: [],
+    });
+  }
 
   const servers = (await listEligiblePrivateServersForUser(c.env.DB, userId, serverId, now))
     .filter((s) => matchesServerFilter(s, serverFilter));
@@ -471,7 +609,7 @@ collabRoutes.get('/tasks', async (c) => {
     return c.json({
       ok: true,
       sameProjectOnly: filterByProject,
-      filterProject: filterByProject ? effectiveProject : null,
+      filterProject: filterByProject ? filterDisplayProject : null,
       tasks: [],
     });
   }
@@ -513,8 +651,8 @@ collabRoutes.get('/tasks', async (c) => {
     if (taskStatus === 'open' && isTerminal) continue;
 
     const projectDir = dirByServerSession.get(`${row.server_id}\0${row.brain_session}`) ?? '';
-    const matchesProject = effectiveProject
-      ? doesSessionMatchProject({ projectName: row.project_name, projectDir }, effectiveProject)
+    const matchesProject = effectiveMatchKeys.length > 0
+      ? doesSessionMatchProject({ projectName: row.project_name, projectDir }, effectiveMatchKeys)
       : false;
     if (filterByProject && !matchesProject) continue;
 
@@ -544,7 +682,7 @@ collabRoutes.get('/tasks', async (c) => {
   return c.json({
     ok: true,
     sameProjectOnly: filterByProject,
-    filterProject: filterByProject ? effectiveProject : null,
+    filterProject: filterByProject ? filterDisplayProject : null,
     tasks,
   });
 });
@@ -600,10 +738,19 @@ collabRoutes.post('/messages', async (c) => {
     typeof body.fromProject === 'string' ? body.fromProject : undefined,
     COLLAB_LIMITS.MAX_PROJECT_CHARS,
   ) ?? '';
-  const requestedProject = parseQueryString(
+  const fromProjectRoot = parseQueryString(
+    typeof body.fromProjectRoot === 'string' ? body.fromProjectRoot : undefined,
+    COLLAB_LIMITS.MAX_PROJECT_CHARS * 4,
+  );
+  const explicitBodyProject = parseQueryString(
     typeof body.project === 'string' ? body.project : undefined,
     COLLAB_LIMITS.MAX_PROJECT_CHARS,
-  ) ?? (fromProject || null);
+  );
+  const callerProjectKeys = buildCollabCallerProjectKeys({ projectName: fromProject, projectRoot: fromProjectRoot });
+  const requestedProjectKeys = explicitBodyProject
+    ? buildCollabCallerProjectKeys({ projectName: explicitBodyProject, projectRoot: explicitBodyProject })
+    : callerProjectKeys;
+  const requestedProject = explicitBodyProject ?? (fromProject || callerProjectKeys[0] || null);
   const requestedSession = parseQueryString(
     typeof body.targetSession === 'string' ? body.targetSession : typeof body.toSession === 'string' ? body.toSession : undefined,
     COLLAB_LIMITS.MAX_SESSION_CHARS,
@@ -658,9 +805,9 @@ collabRoutes.post('/messages', async (c) => {
       );
     }
   } else {
-    const projectMatches = requestedProject
+    const projectMatches = requestedProjectKeys.length > 0
       ? eligibleSessions.filter((s) =>
-          doesSessionMatchProject({ projectName: s.project_name, projectDir: s.project_dir }, requestedProject),
+          doesSessionMatchProject({ projectName: s.project_name, projectDir: s.project_dir }, requestedProjectKeys),
         )
       : eligibleSessions;
     const brainMatches = projectMatches.filter((s) => s.role === 'brain' || s.name.endsWith('_brain'));
@@ -694,9 +841,23 @@ collabRoutes.post('/messages', async (c) => {
   const toProject = normalizeCollabProjectName(resolvedSession.project_name)
     ? resolvedSession.project_name.trim()
     : (requestedProject ?? '');
+  const replyToSession = await resolveReplyToSessionOnSource(c.env.DB, serverId, fromSession, callerProjectKeys);
   const messageId = randomUUID();
   const correlationId = correlationInput ?? messageId;
   const expiresAt = now + COLLAB_LIMITS.DEFAULT_MESSAGE_TTL_MS;
+
+  const doesIdempotentReplayMatch = (existing: CollabMessageRow): boolean => (
+    existing.user_id === userId
+    && existing.from_server_id === serverId
+    && existing.to_server_id === targetServer.id
+    && existing.to_session === resolvedSession!.name
+    && existing.from_session === fromSession
+    && existing.from_project === fromProject
+    && existing.to_project === toProject
+    && (existing.reply_to_message_id ?? null) === (replyToMessageId ?? null)
+    && (!correlationInput || existing.correlation_id === correlationInput)
+    && existing.body === rawBody
+  );
 
   let persistedRow: CollabMessageRow | null = null;
   let deduplicated = false;
@@ -710,6 +871,12 @@ collabRoutes.post('/messages', async (c) => {
       [serverId, idempotencyKey],
     );
     if (existing) {
+      if (!doesIdempotentReplayMatch(existing)) {
+        return c.json(
+          { error: COLLAB_ERRORS.IDEMPOTENCY_CONFLICT, message: 'idempotencyKey already used for a different message or target' },
+          409,
+        );
+      }
       persistedRow = existing;
       deduplicated = true;
     }
@@ -720,8 +887,8 @@ collabRoutes.post('/messages', async (c) => {
       `INSERT INTO cross_server_collab_messages (
          id, user_id, from_server_id, from_server_name, from_session, from_project,
          to_server_id, to_session, to_project, correlation_id, reply_to_message_id,
-         idempotency_key, body, status, created_at, expires_at
-       ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
+         reply_to_session, idempotency_key, body, status, created_at, expires_at
+       ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)
        ON CONFLICT (from_server_id, idempotency_key) WHERE idempotency_key IS NOT NULL DO NOTHING
        RETURNING *`,
       [
@@ -736,6 +903,7 @@ collabRoutes.post('/messages', async (c) => {
         toProject,
         correlationId,
         replyToMessageId,
+        replyToSession,
         idempotencyKey,
         rawBody,
         COLLAB_MESSAGE_STATUS.PENDING,
@@ -746,7 +914,7 @@ collabRoutes.post('/messages', async (c) => {
     if (inserted) {
       persistedRow = inserted;
     } else if (idempotencyKey) {
-      persistedRow = await c.env.DB.queryOne<CollabMessageRow>(
+      const existing = await c.env.DB.queryOne<CollabMessageRow>(
         `SELECT *
            FROM cross_server_collab_messages
           WHERE from_server_id = $1
@@ -754,6 +922,13 @@ collabRoutes.post('/messages', async (c) => {
           LIMIT 1`,
         [serverId, idempotencyKey],
       );
+      if (existing && !doesIdempotentReplayMatch(existing)) {
+        return c.json(
+          { error: COLLAB_ERRORS.IDEMPOTENCY_CONFLICT, message: 'idempotencyKey already used for a different message or target' },
+          409,
+        );
+      }
+      persistedRow = existing;
       deduplicated = Boolean(persistedRow);
     }
   }
@@ -763,21 +938,35 @@ collabRoutes.post('/messages', async (c) => {
   }
 
   const payload = rowToCollabDeliverPayload(persistedRow);
-  const localBridge = WsBridge.get(persistedRow.to_server_id);
   let dispatched = false;
   if (persistedRow.status === COLLAB_MESSAGE_STATUS.DELIVERED) {
     dispatched = true;
-  } else if (localBridge.isDaemonConnected()) {
-    dispatched = localBridge.trySendCollabDeliver({ type: COLLAB_WS_MSG.DELIVER, message: payload });
   } else {
-    const online = await resolveServerOnline(targetServer, now);
-    await daemonPodRebalancer.publishCollabNotify(c.env.DB, {
-      messageId: persistedRow.id,
-      toServerId: persistedRow.to_server_id,
-    }).catch((err) => {
-      logger.warn({ err, messageId: persistedRow!.id, toServerId: persistedRow!.to_server_id }, 'collab notify publish failed');
-    });
-    dispatched = online;
+    const eligibility = await verifyPersistedRowDeliveryEligibility(c.env.DB, persistedRow, now);
+    if (!eligibility.ok) {
+      if (eligibility.failedCheck) {
+        return c.json(
+          { error: eligibility.failedCheck.error, message: eligibility.failedCheck.message },
+          eligibility.failedCheck.status,
+        );
+      }
+      dispatched = false;
+    } else {
+      const localBridge = WsBridge.get(persistedRow.to_server_id);
+      if (localBridge.isDaemonConnected()) {
+        dispatched = localBridge.trySendCollabDeliver({ type: COLLAB_WS_MSG.DELIVER, message: payload });
+      } else {
+        const online = await resolveServerOnline(eligibility.targetServer, now);
+        const notified = await daemonPodRebalancer.publishCollabNotify(c.env.DB, {
+          messageId: persistedRow.id,
+          toServerId: persistedRow.to_server_id,
+        }).catch((err) => {
+          logger.warn({ err, messageId: persistedRow!.id, toServerId: persistedRow!.to_server_id }, 'collab notify publish failed');
+          return false;
+        });
+        dispatched = online && notified;
+      }
+    }
   }
 
   return c.json({
@@ -807,25 +996,32 @@ collabRoutes.get('/messages/pending', async (c) => {
     ? Math.min(rawLimit, COLLAB_LIMITS.MAX_PENDING_LIMIT)
     : COLLAB_LIMITS.DEFAULT_PENDING_LIMIT;
 
-  const rows = await c.env.DB.query<CollabMessageRow>(
-    `SELECT *
-       FROM cross_server_collab_messages
-      WHERE to_server_id = $1
-        AND status = $2
-        AND expires_at > $3
-      ORDER BY created_at ASC
-      LIMIT $4`,
-    [serverId, COLLAB_MESSAGE_STATUS.PENDING, now, limit],
-  );
-
-  const messages: CollabDeliverPayload[] = [];
-  for (const row of rows) {
-    const srcOk = await assertPrivateCollabServerEligible(c.env.DB, row.from_server_id, userId, 'source', now);
-    if (!srcOk.ok) continue;
-    messages.push(rowToCollabDeliverPayload(row));
+  const rawCursorCreatedAt = c.req.query('cursorCreatedAt');
+  const rawCursorId = parseQueryString(c.req.query('cursorId'), COLLAB_LIMITS.MAX_ID_CHARS);
+  let cursor: CollabPendingCursor | null = null;
+  if (rawCursorCreatedAt !== undefined || rawCursorId !== null) {
+    const parsedCreatedAt = Number(rawCursorCreatedAt);
+    if (!Number.isSafeInteger(parsedCreatedAt) || parsedCreatedAt < 0 || !rawCursorId) {
+      return c.json({ error: COLLAB_ERRORS.INVALID_REQUEST, message: 'Invalid pending cursor parameters' }, 400);
+    }
+    cursor = { createdAt: parsedCreatedAt, id: rawCursorId };
   }
 
-  return c.json({ ok: true, messages });
+  const rows = await queryPendingRowsPage(c.env.DB, serverId, now, limit, cursor);
+  const messages: CollabDeliverPayload[] = [];
+  for (const row of rows) {
+    if (row.user_id !== userId) continue;
+    const eligibility = await verifyPersistedRowDeliveryEligibility(c.env.DB, row, now);
+    if (!eligibility.ok) continue;
+    messages.push(rowToCollabDeliverPayload(row));
+  }
+  const hasMore = rows.length === limit;
+  const lastRawRow = rows[rows.length - 1];
+  const nextCursor: CollabPendingCursor | null = hasMore && lastRawRow
+    ? { createdAt: Number(lastRawRow.created_at), id: lastRawRow.id }
+    : null;
+
+  return c.json({ ok: true, messages, hasMore, nextCursor });
 });
 
 collabRoutes.post('/messages/:messageId/ack', async (c) => {

@@ -74,6 +74,7 @@ interface CollabRow {
   to_project: string;
   correlation_id: string;
   reply_to_message_id: string | null;
+  reply_to_session: string | null;
   idempotency_key: string | null;
   body: string;
   status: string;
@@ -85,6 +86,7 @@ interface CollabRow {
 function makeCollabTestEnv() {
   const servers = new Map<string, ServerRow>();
   const sessions: SessionRow[] = [];
+  const subSessions: Array<{ server_id: string; name: string; parent_session: string | null }> = [];
   const tasks: TaskRow[] = [];
   const messages = new Map<string, CollabRow>();
   const serverShares: Array<{ server_id: string; expires_at: number | null }> = [];
@@ -134,10 +136,18 @@ function makeCollabTestEnv() {
           .sort((a, b) => b.updated_at - a.updated_at) as T[];
       }
       if (sql.includes('FROM cross_server_collab_messages') && sql.includes('WHERE to_server_id = $1')) {
-        const [toServerId, status, now, limit] = params as [string, string, number, number];
+        const [toServerId, status, now, limit, cursorCreatedAt, cursorId] = params as [
+          string, string, number, number, number?, string?,
+        ];
         return [...messages.values()]
-          .filter((m) => m.to_server_id === toServerId && m.status === status && m.expires_at > now)
-          .sort((a, b) => a.created_at - b.created_at)
+          .filter((m) => {
+            if (m.to_server_id !== toServerId || m.status !== status || m.expires_at <= now) return false;
+            if (cursorCreatedAt !== undefined && cursorId !== undefined) {
+              return m.created_at > cursorCreatedAt || (m.created_at === cursorCreatedAt && m.id > cursorId);
+            }
+            return true;
+          })
+          .sort((a, b) => (a.created_at - b.created_at) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
           .slice(0, limit) as T[];
       }
       if (sql.includes('pg_notify')) {
@@ -203,15 +213,20 @@ function makeCollabTestEnv() {
         const hit = machineGroupTeams.some((r) => r.server_id === serverId && r.user_id !== r.owner_user_id);
         return (hit ? { '?column?': 1 } : null) as T | null;
       }
+      if (sql.includes('FROM sub_sessions')) {
+        const [serverId, name] = params as [string, string];
+        const hit = subSessions.find((s) => s.server_id === serverId && s.name === name);
+        return (hit ? { parent_session: hit.parent_session } : null) as T | null;
+      }
       if (sql.includes('INSERT INTO cross_server_collab_messages')) {
         const [
           id, user_id, from_server_id, from_server_name, from_session, from_project,
           to_server_id, to_session, to_project, correlation_id, reply_to_message_id,
-          idempotency_key, body, status, created_at, expires_at,
+          reply_to_session, idempotency_key, body, status, created_at, expires_at,
         ] = params as [
           string, string, string, string, string, string,
           string, string, string, string, string | null,
-          string | null, string, string, number, number,
+          string | null, string | null, string, string, number, number,
         ];
         if (idempotency_key !== null) {
           for (const existing of messages.values()) {
@@ -232,6 +247,7 @@ function makeCollabTestEnv() {
           to_project,
           correlation_id,
           reply_to_message_id,
+          reply_to_session,
           idempotency_key,
           body,
           status,
@@ -285,6 +301,7 @@ function makeCollabTestEnv() {
     env,
     servers,
     sessions,
+    subSessions,
     tasks,
     messages,
     serverShares,
@@ -885,6 +902,7 @@ describe('cross-server collaboration routes and guards', () => {
       headers: daemonHeaders('srv-src', tokSrc),
       body: JSON.stringify({
         targetServer: 'mac-mini',
+        fromSession: 'deck_laptop_brain',
         fromProject: 'codedeck',
         idempotencyKey: 'idem-123',
         message: 'Please run CI tests on mac-mini',
@@ -937,6 +955,7 @@ describe('cross-server collaboration routes and guards', () => {
       body: 'Expired msg',
       status: 'pending',
       created_at: now - 10_000,
+      reply_to_session: null,
       delivered_at: null,
       expires_at: now - 1000,
     });
@@ -978,5 +997,217 @@ describe('cross-server collaboration routes and guards', () => {
       headers: daemonHeaders('srv-tgt', tokTgt),
     });
     expect(missingAckRes.status).toBe(404);
+  });
+
+  it('re-checks persisted row eligibility and idempotency conflicts, supports multi-page reconnect drain across filtered head rows, and preserves caller basename / fail-closed missing project', async () => {
+    const ctx = makeCollabTestEnv();
+    const now = Date.now();
+    const tokSrc = registerServer(ctx, { id: 'srv-src', name: 'laptop', status: 'online', heartbeatAt: now });
+    const tokSrcSharedLater = registerServer(ctx, { id: 'srv-src-2', name: 'laptop-2', status: 'online', heartbeatAt: now });
+    const tokTgt = registerServer(ctx, { id: 'srv-tgt', name: 'mac-mini', status: 'online', heartbeatAt: now });
+
+    // Caller display name is custom ('Laptop Display'), checkout dir basename is 'codedeck';
+    // target display name is 'MacMini Display', checkout dir basename is also 'codedeck':
+    ctx.sessions.push(
+      {
+        server_id: 'srv-src',
+        name: 'deck_codedeck_brain',
+        project_name: 'Laptop Display',
+        project_dir: '/Users/alice/work/codedeck',
+        label: null,
+        role: 'brain',
+        agent_type: 'claude-code',
+        state: 'idle',
+        created_at: 1,
+      },
+      {
+        server_id: 'srv-tgt',
+        name: 'deck_codedeck_brain',
+        project_name: 'MacMini Display',
+        project_dir: '/opt/repos/codedeck',
+        label: null,
+        role: 'brain',
+        agent_type: 'claude-code',
+        state: 'idle',
+        created_at: 2,
+      },
+      {
+        server_id: 'srv-tgt',
+        name: 'deck_other_brain',
+        project_name: 'other-repo',
+        project_dir: '/opt/repos/other-repo',
+        label: null,
+        role: 'brain',
+        agent_type: 'claude-code',
+        state: 'idle',
+        created_at: 3,
+      },
+    );
+    ctx.subSessions.push({
+      server_id: 'srv-src',
+      name: 'deck_sub_worker1',
+      parent_session: 'deck_codedeck_brain',
+    });
+    ctx.tasks.push({
+      server_id: 'srv-tgt',
+      task_id: 'tsk_basename',
+      project_name: 'MacMini Display',
+      brain_session: 'deck_codedeck_brain',
+      brain_label: 'Brain',
+      title: 'Matched via checkout basename',
+      status: 'working',
+      round: 1,
+      checklist_total: 1,
+      checklist_implemented: 0,
+      checklist_audited: 0,
+      live_summary: null,
+      is_terminal: false,
+      needs_attention: false,
+      updated_at: now,
+    });
+
+    const app = buildApp(ctx.env);
+
+    // P0 #5a: caller sends both display projectName and checkout root -> matches target by basename despite differing display names
+    const basenameTargets = await app.request(
+      `/api/collab/targets?callerProject=${encodeURIComponent('Laptop Display')}&callerProjectRoot=${encodeURIComponent('/Users/alice/work/codedeck')}`,
+      { headers: daemonHeaders('srv-src', tokSrc) },
+    );
+    expect(basenameTargets.status).toBe(200);
+    const basenameJson = await basenameTargets.json() as { servers: Array<{ sessions: Array<{ name: string }> }> };
+    expect(basenameJson.servers[0]?.sessions.map((s) => s.name)).toEqual(['deck_codedeck_brain']);
+
+    const basenameTasks = await app.request(
+      `/api/collab/tasks?callerProject=${encodeURIComponent('Laptop Display')}&callerProjectRoot=${encodeURIComponent('/Users/alice/work/codedeck')}`,
+      { headers: daemonHeaders('srv-src', tokSrc) },
+    );
+    expect(((await basenameTasks.json()) as { tasks: Array<{ taskId: string }> }).tasks.map((t) => t.taskId)).toEqual(['tsk_basename']);
+
+    // P0 #5b: no caller project context + default sameProjectOnly -> fail closed (empty list, never cross-project leak)
+    const noCtxTargets = await app.request('/api/collab/targets', { headers: daemonHeaders('srv-src', tokSrc) });
+    expect(((await noCtxTargets.json()) as { servers: unknown[] }).servers).toHaveLength(0);
+    const noCtxTasks = await app.request('/api/collab/tasks', { headers: daemonHeaders('srv-src', tokSrc) });
+    expect(((await noCtxTasks.json()) as { tasks: unknown[] }).tasks).toHaveLength(0);
+
+    // P0 #4: Sub-session sender resolves routable parent session replyToSession
+    const tgtConn = await attachMockDaemonBridge(ctx, 'srv-tgt', tokTgt);
+    const subSendRes = await app.request('/api/collab/messages', {
+      method: 'POST',
+      headers: daemonHeaders('srv-src', tokSrc),
+      body: JSON.stringify({
+        targetServer: 'srv-tgt',
+        fromSession: 'deck_sub_worker1',
+        fromProject: 'Laptop Display',
+        fromProjectRoot: '/Users/alice/work/codedeck',
+        idempotencyKey: 'idem-sub-1',
+        message: 'From subsession with parent',
+      }),
+    });
+    expect(subSendRes.status).toBe(201);
+    const subDeliverFrame = tgtConn.sent.find((f) => f.type === COLLAB_WS_MSG.DELIVER) as { message: { replyToSession?: string | null; fromSession: string } };
+    expect(subDeliverFrame.message.fromSession).toBe('deck_sub_worker1');
+    expect(subDeliverFrame.message.replyToSession).toBe('deck_codedeck_brain');
+
+    // P0 #1: Same idempotencyKey with different body/target rejected 409; persisted message never delivered if target/user becomes ineligible
+    const conflictRes = await app.request('/api/collab/messages', {
+      method: 'POST',
+      headers: daemonHeaders('srv-src', tokSrc),
+      body: JSON.stringify({
+        targetServer: 'srv-tgt',
+        fromSession: 'deck_sub_worker1',
+        fromProject: 'Laptop Display',
+        fromProjectRoot: '/Users/alice/work/codedeck',
+        idempotencyKey: 'idem-sub-1',
+        message: 'MUTATED BODY',
+      }),
+    });
+    expect(conflictRes.status).toBe(409);
+    expect((await conflictRes.json() as { error: string }).error).toBe(COLLAB_ERRORS.IDEMPOTENCY_CONFLICT);
+
+    // P0 #3: Notify failure when offline/remote returns queued_offline even if server status was online:
+    tgtConn.close();
+    vi.spyOn(daemonPodRebalancer, 'publishCollabNotify').mockResolvedValue(false);
+    const notifyFailRes = await app.request('/api/collab/messages', {
+      method: 'POST',
+      headers: daemonHeaders('srv-src', tokSrc),
+      body: JSON.stringify({
+        targetServer: 'srv-tgt',
+        targetSession: 'deck_codedeck_brain',
+        message: 'Should be queued_offline when notify fails',
+      }),
+    });
+    expect(notifyFailRes.status).toBe(201);
+    expect((await notifyFailRes.json() as { status: string }).status).toBe('queued_offline');
+    const notifyFailId = ((await (await app.request('/api/collab/messages/pending', { headers: daemonHeaders('srv-tgt', tokTgt) })).json()) as {
+      messages: Array<{ messageId: string }>;
+    }).messages.find((m) => m.messageId)?.messageId;
+    expect(notifyFailId).toBeTruthy();
+
+    // P0 #3: Paginated pending drain across > pageSize and filtered head rows:
+    // Queue 2 messages from srv-src-2 (which then becomes shared so head is filtered!), followed by 3 eligible messages from srv-src:
+    ctx.messages.clear();
+    let monotonicTs = now;
+    vi.spyOn(Date, 'now').mockImplementation(() => {
+      monotonicTs += 10;
+      return monotonicTs;
+    });
+    for (let i = 0; i < 2; i += 1) {
+      await app.request('/api/collab/messages', {
+        method: 'POST',
+        headers: daemonHeaders('srv-src-2', tokSrcSharedLater),
+        body: JSON.stringify({ targetServer: 'srv-tgt', targetSession: 'deck_codedeck_brain', message: `filtered-head-${i}` }),
+      });
+    }
+    for (let i = 0; i < 3; i += 1) {
+      await app.request('/api/collab/messages', {
+        method: 'POST',
+        headers: daemonHeaders('srv-src', tokSrc),
+        body: JSON.stringify({ targetServer: 'srv-tgt', targetSession: 'deck_codedeck_brain', message: `eligible-${i}` }),
+      });
+    }
+    // Share srv-src-2 so its 2 head rows become ineligible BEFORE reconnect/drain!
+    ctx.serverShares.push({ server_id: 'srv-src-2', expires_at: null });
+
+    // Page 1 (limit=2): returns 0 eligible messages (both filtered), yet hasMore=true and nextCursor advances past filtered head!
+    const page1 = await (await app.request('/api/collab/messages/pending?limit=2', {
+      headers: daemonHeaders('srv-tgt', tokTgt),
+    })).json() as { messages: Array<{ body: string }>; hasMore: boolean; nextCursor: { createdAt: number; id: string } | null };
+    expect(page1.messages).toHaveLength(0);
+    expect(page1.hasMore).toBe(true);
+    expect(page1.nextCursor).not.toBeNull();
+
+    const page2 = await (await app.request(
+      `/api/collab/messages/pending?limit=2&cursorCreatedAt=${page1.nextCursor!.createdAt}&cursorId=${encodeURIComponent(page1.nextCursor!.id)}`,
+      { headers: daemonHeaders('srv-tgt', tokTgt) },
+    )).json() as { messages: Array<{ body: string }>; hasMore: boolean; nextCursor: { createdAt: number; id: string } | null };
+    expect(page2.messages).toHaveLength(2);
+    expect(page2.hasMore).toBe(true);
+
+    const page3 = await (await app.request(
+      `/api/collab/messages/pending?limit=2&cursorCreatedAt=${page2.nextCursor!.createdAt}&cursorId=${encodeURIComponent(page2.nextCursor!.id)}`,
+      { headers: daemonHeaders('srv-tgt', tokTgt) },
+    )).json() as { messages: Array<{ body: string }>; hasMore: boolean; nextCursor: null };
+    expect(page3.messages).toHaveLength(1);
+    expect(page3.hasMore).toBe(false);
+    expect([...page2.messages, ...page3.messages].map((m) => m.body).sort()).toEqual(['eligible-0', 'eligible-1', 'eligible-2']);
+
+    // WS drainPendingCollabMessagesForServer with pageSize=2 drains all 3 eligible messages across all pages (and skips 2 filtered):
+    const tgtConnPage = await attachMockDaemonBridge(ctx, 'srv-tgt', tokTgt);
+    const initialDrained = await drainPendingCollabMessagesForServer(ctx.env.DB, 'srv-tgt', undefined, Date.now(), 2);
+    expect(initialDrained).toBe(3);
+    const deliveredBodies = tgtConnPage.sent
+      .filter((f) => f.type === COLLAB_WS_MSG.DELIVER)
+      .map((f) => (f as { message: { body: string } }).message.body);
+    expect(deliveredBodies).toEqual(expect.arrayContaining(['eligible-0', 'eligible-1', 'eligible-2']));
+    expect(deliveredBodies).not.toContain('filtered-head-0');
+
+    // P0 #1: If persisted row user_id != target.user_id OR target became shared, deliverPendingCollabMessageOnPod refuses:
+    const eligibleRow = [...ctx.messages.values()].find((m) => m.body === 'eligible-0')!;
+    const tamperedRow = { ...eligibleRow, id: 'msg-user-mismatch', user_id: 'user-other' };
+    ctx.messages.set('msg-user-mismatch', tamperedRow);
+    expect(await deliverPendingCollabMessageOnPod(ctx.env.DB, 'msg-user-mismatch', 'srv-tgt')).toBe(false);
+
+    ctx.serverShares.push({ server_id: 'srv-tgt', expires_at: null });
+    expect(await deliverPendingCollabMessageOnPod(ctx.env.DB, eligibleRow.id, 'srv-tgt')).toBe(false);
   });
 });

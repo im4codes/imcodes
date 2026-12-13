@@ -4,6 +4,7 @@ import {
   COLLAB_LIMITS,
   collabUtf8ByteLength,
   type CollabDeliverPayload,
+  type CollabPendingCursor,
   type CollabSendOutcome,
   type CollabTargetServer,
   type CollabTaskSummary,
@@ -42,6 +43,7 @@ export interface CollabClientDeps {
 export interface CollabListTargetsParams {
   project?: string;
   callerProject?: string | null;
+  callerProjectRoot?: string | null;
   sameProjectOnly?: boolean;
   includeOffline?: boolean;
   server?: string;
@@ -56,6 +58,7 @@ export interface CollabListTargetsResponse {
 export interface CollabListTasksParams {
   project?: string;
   callerProject?: string | null;
+  callerProjectRoot?: string | null;
   sameProjectOnly?: boolean;
   server?: string;
   taskStatus?: 'open' | 'all';
@@ -76,9 +79,16 @@ export interface CollabSendParams {
   project?: string;
   fromSession?: string | null;
   fromProject?: string | null;
+  fromProjectRoot?: string | null;
   correlationId?: string;
   replyToMessageId?: string;
   idempotencyKey?: string;
+}
+
+export interface CollabPendingPage {
+  messages: CollabDeliverPayload[];
+  hasMore: boolean;
+  nextCursor: CollabPendingCursor | null;
 }
 
 export interface CollabSendResponse {
@@ -176,6 +186,7 @@ export async function collabListTargets(
   const query = new URLSearchParams();
   if (params.project?.trim()) query.set('project', params.project.trim());
   if (params.callerProject?.trim()) query.set('callerProject', params.callerProject.trim());
+  if (params.callerProjectRoot?.trim()) query.set('callerProjectRoot', params.callerProjectRoot.trim());
   if (params.sameProjectOnly !== undefined) query.set('sameProjectOnly', String(params.sameProjectOnly));
   if (params.includeOffline !== undefined) query.set('includeOffline', String(params.includeOffline));
   if (params.server?.trim()) query.set('server', params.server.trim());
@@ -200,6 +211,7 @@ export async function collabListTasks(
   const query = new URLSearchParams();
   if (params.project?.trim()) query.set('project', params.project.trim());
   if (params.callerProject?.trim()) query.set('callerProject', params.callerProject.trim());
+  if (params.callerProjectRoot?.trim()) query.set('callerProjectRoot', params.callerProjectRoot.trim());
   if (params.sameProjectOnly !== undefined) query.set('sameProjectOnly', String(params.sameProjectOnly));
   if (params.server?.trim()) query.set('server', params.server.trim());
   if (params.taskStatus) query.set('status', params.taskStatus);
@@ -256,6 +268,7 @@ export async function collabSendMessage(
       ...(params.project?.trim() ? { project: params.project.trim() } : {}),
       ...(params.fromSession?.trim() ? { fromSession: params.fromSession.trim() } : {}),
       ...(params.fromProject?.trim() ? { fromProject: params.fromProject.trim() } : {}),
+      ...(params.fromProjectRoot?.trim() ? { fromProjectRoot: params.fromProjectRoot.trim() } : {}),
       ...(params.correlationId?.trim() ? { correlationId: params.correlationId.trim() } : {}),
       ...(params.replyToMessageId?.trim() ? { replyToMessageId: params.replyToMessageId.trim() } : {}),
       ...(params.idempotencyKey?.trim() ? { idempotencyKey: params.idempotencyKey.trim() } : {}),
@@ -272,18 +285,36 @@ export async function collabSendMessage(
 }
 
 export async function collabFetchPendingMessages(
-  limit: number = COLLAB_LIMITS.DEFAULT_PENDING_LIMIT,
+  limitOrOptions: number | { limit?: number; cursor?: CollabPendingCursor | null } = COLLAB_LIMITS.DEFAULT_PENDING_LIMIT,
   deps: CollabClientDeps = {},
-): Promise<CollabDeliverPayload[]> {
+): Promise<CollabPendingPage> {
   const creds = await requireCredential(deps);
+  const opts = typeof limitOrOptions === 'number' ? { limit: limitOrOptions } : limitOrOptions;
+  const limit = opts.limit ?? COLLAB_LIMITS.DEFAULT_PENDING_LIMIT;
   const query = new URLSearchParams({ limit: String(limit) });
-  const raw = await doCollabFetch<{ messages?: CollabDeliverPayload[] }>(
+  if (opts.cursor) {
+    query.set('cursorCreatedAt', String(opts.cursor.createdAt));
+    query.set('cursorId', opts.cursor.id);
+  }
+  const raw = await doCollabFetch<{
+    messages?: CollabDeliverPayload[];
+    hasMore?: boolean;
+    nextCursor?: CollabPendingCursor | null;
+  }>(
     deps,
     creds,
     `/messages/pending?${query.toString()}`,
     { method: 'GET' },
   );
-  return Array.isArray(raw.messages) ? raw.messages : [];
+  const messages = Array.isArray(raw.messages) ? raw.messages : [];
+  const nextCursor = raw.nextCursor && typeof raw.nextCursor.createdAt === 'number' && typeof raw.nextCursor.id === 'string'
+    ? raw.nextCursor
+    : null;
+  return {
+    messages,
+    hasMore: Boolean(raw.hasMore && nextCursor),
+    nextCursor,
+  };
 }
 
 export async function collabAckMessageHttp(

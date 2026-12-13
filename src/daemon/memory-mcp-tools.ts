@@ -6690,6 +6690,9 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
       const resolveCallerProjectHint = (): string | null => (
         caller.projectName?.trim() || extractProjectBasename(caller.projectRoot) || null
       );
+      const resolveCallerProjectRootHint = (): string | null => (
+        caller.projectRoot?.trim() || null
+      );
       const mapCollabError = (err: unknown): ToolResult => {
         if (err instanceof CollabClientError) {
           let reason: MCPErrorReason = MCP_ERROR_REASONS.CONTROL_PLANE_UNAVAILABLE;
@@ -6706,7 +6709,7 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
             reason = MCP_ERROR_REASONS.MACHINE_AMBIGUOUS;
           } else if (err.code === COLLAB_ERRORS.SESSION_NOT_FOUND || err.code === COLLAB_ERRORS.SESSION_AMBIGUOUS) {
             reason = MCP_ERROR_REASONS.TARGET_UNAVAILABLE;
-          } else if (err.code === COLLAB_ERRORS.BODY_TOO_LARGE || err.code === COLLAB_ERRORS.INVALID_REQUEST) {
+          } else if (err.code === COLLAB_ERRORS.BODY_TOO_LARGE || err.code === COLLAB_ERRORS.INVALID_REQUEST || err.code === COLLAB_ERRORS.IDEMPOTENCY_CONFLICT) {
             reason = MCP_ERROR_REASONS.VALIDATION_FAILED;
           }
           const candidateSuffix = err.candidates && err.candidates.length > 0
@@ -6761,6 +6764,7 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
             const res = await listFn({
               ...(project ? { project } : {}),
               callerProject: resolveCallerProjectHint(),
+              callerProjectRoot: resolveCallerProjectRootHint(),
               sameProjectOnly,
               includeOffline,
               ...(server ? { server } : {}),
@@ -6798,6 +6802,7 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
             const res = await listTasksFn({
               ...(project ? { project } : {}),
               callerProject: resolveCallerProjectHint(),
+              callerProjectRoot: resolveCallerProjectRootHint(),
               sameProjectOnly,
               ...(server ? { server } : {}),
               taskStatus,
@@ -6849,6 +6854,7 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
               ...(project ? { project } : {}),
               ...(caller.sessionName ? { fromSession: caller.sessionName } : {}),
               ...(resolveCallerProjectHint() ? { fromProject: resolveCallerProjectHint() } : {}),
+              ...(resolveCallerProjectRootHint() ? { fromProjectRoot: resolveCallerProjectRootHint() } : {}),
               ...(correlationId ? { correlationId } : {}),
               ...(replyToMessageId ? { replyToMessageId } : {}),
               ...(idempotencyKey ? { idempotencyKey } : {}),

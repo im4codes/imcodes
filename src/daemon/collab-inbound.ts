@@ -8,8 +8,9 @@ import {
   buildCollabInboundMessageText,
   isEligibleCollabTargetSession,
   type CollabDeliverPayload,
+  type CollabPendingCursor,
 } from '../../shared/cross-server-collab.js';
-import { createSendDispatchId, createSendMessageId } from '../../shared/send-message-id.js';
+import { createSendDispatchId, deterministicSendMessageId } from '../../shared/send-message-id.js';
 import { getSession as defaultGetSession, type SessionRecord } from '../store/session-store.js';
 import logger from '../util/logger.js';
 import { suppressSqliteExperimentalWarning } from '../util/suppress-sqlite-warning.js';
@@ -19,6 +20,7 @@ import {
   collabAckMessageHttp,
   collabFetchPendingMessages,
   type CollabClientDeps,
+  type CollabPendingPage,
 } from './collab-client.js';
 import type { ServerLink } from './server-link.js';
 import { dispatchSessionMessage, type SessionDispatchMessageOptions } from './session-dispatch.js';
@@ -146,9 +148,10 @@ export interface CollabInboundDeps {
     message: string,
     options: SessionDispatchMessageOptions,
   ) => Promise<unknown>;
-  sendWsAck?: (messageId: string) => boolean | void;
+  sendWsAck?: (messageId: string) => boolean;
   sendHttpAck?: (messageId: string) => Promise<void>;
   fetchPending?: () => Promise<CollabDeliverPayload[]>;
+  fetchPendingPage?: (cursor: CollabPendingCursor | null) => Promise<CollabPendingPage>;
   seenStore?: CollabSeenStore;
   now?: () => number;
 }
@@ -219,20 +222,24 @@ export async function deliverInboundCollabPayload(
   }
 
   inFlightMessageIds.add(payload.messageId);
-  seenStore.markSeen(payload.messageId, payload.expiresAt, now);
   try {
     const dispatchFn = deps.dispatchMessage ?? dispatchSessionMessage;
     const text = buildCollabInboundMessageText(payload);
-    await dispatchFn(target, text, {
+    const localMessageId = deterministicSendMessageId(`collab:${payload.messageId}`);
+    const dispatchOutcome = await dispatchFn(target, text, {
       dispatchId: createSendDispatchId(),
-      messageId: createSendMessageId(),
+      messageId: localMessageId,
       durableQueue: true,
       messageOrigin: CHAT_MESSAGE_ORIGINS.AGENT,
     });
+    if (dispatchOutcome === 'aborted' || dispatchOutcome === 'rejected' || dispatchOutcome === false) {
+      logger.warn({ messageId: payload.messageId, toSession: payload.toSession, dispatchOutcome }, 'Cross-server collab local dispatch did not commit; keeping pending for retry');
+      return 'target_not_found';
+    }
+    seenStore.markSeen(payload.messageId, payload.expiresAt, now);
     await emitAck(payload.messageId, deps);
     return 'delivered';
   } catch (err) {
-    seenStore.unmarkSeen(payload.messageId);
     logger.warn({ err, messageId: payload.messageId, toSession: payload.toSession }, 'Cross-server collab local dispatch failed');
     throw err;
   } finally {
@@ -243,17 +250,9 @@ export async function deliverInboundCollabPayload(
 function defaultDepsForLink(serverLink: ServerLink | null, clientDeps?: CollabClientDeps): CollabInboundDeps {
   return {
     sendWsAck: serverLink
-      ? (messageId: string) => {
-          try {
-            serverLink.send({ type: COLLAB_WS_MSG.ACK, messageId } as never);
-            return true;
-          } catch {
-            return false;
-          }
-        }
+      ? (messageId: string) => serverLink.trySend({ type: COLLAB_WS_MSG.ACK, messageId })
       : undefined,
     sendHttpAck: (messageId) => collabAckMessageHttp(messageId, clientDeps),
-    fetchPending: () => collabFetchPendingMessages(COLLAB_LIMITS.DEFAULT_PENDING_LIMIT, clientDeps),
   };
 }
 
@@ -273,6 +272,49 @@ export async function handleCollabDeliverFrame(
   return true;
 }
 
+let activeReconnectDrain: Promise<number> | null = null;
+let rerunReconnectDrainRequested = false;
+
+async function runPaginatedReconnectDrain(
+  effectiveDeps: CollabInboundDeps,
+  clientDeps?: CollabClientDeps,
+): Promise<number> {
+  let count = 0;
+  let cursor: CollabPendingCursor | null = null;
+  const maxPages = 100;
+  for (let pageIndex = 0; pageIndex < maxPages; pageIndex += 1) {
+    let page: CollabPendingPage;
+    try {
+      if (effectiveDeps.fetchPending && !effectiveDeps.fetchPendingPage) {
+        const items = await effectiveDeps.fetchPending();
+        page = { messages: items, hasMore: false, nextCursor: null };
+      } else {
+        const fetchPage = effectiveDeps.fetchPendingPage
+          ?? ((nextCursor: CollabPendingCursor | null) => collabFetchPendingMessages({
+            limit: COLLAB_LIMITS.DEFAULT_PENDING_LIMIT,
+            cursor: nextCursor,
+          }, clientDeps));
+        page = await fetchPage(cursor);
+      }
+    } catch (err) {
+      logger.debug({ err }, 'Pending collab drain skipped/failed');
+      break;
+    }
+    for (const item of page.messages) {
+      if (!isValidCollabDeliverPayload(item)) continue;
+      try {
+        const outcome = await deliverInboundCollabPayload(item, effectiveDeps);
+        if (outcome === 'delivered') count += 1;
+      } catch {
+        // Keep processing remaining pending messages independently.
+      }
+    }
+    if (!page.hasMore || !page.nextCursor) break;
+    cursor = page.nextCursor;
+  }
+  return count;
+}
+
 export async function drainPendingCollabOnReconnect(
   serverLink: ServerLink | null,
   deps?: CollabInboundDeps,
@@ -282,22 +324,22 @@ export async function drainPendingCollabOnReconnect(
     ...defaultDepsForLink(serverLink, clientDeps),
     ...deps,
   };
-  let pending: CollabDeliverPayload[] = [];
+  if (activeReconnectDrain) {
+    rerunReconnectDrainRequested = true;
+    return activeReconnectDrain;
+  }
+  const runner = (async () => {
+    let total = 0;
+    do {
+      rerunReconnectDrainRequested = false;
+      total += await runPaginatedReconnectDrain(effectiveDeps, clientDeps);
+    } while (rerunReconnectDrainRequested);
+    return total;
+  })();
+  activeReconnectDrain = runner;
   try {
-    pending = await effectiveDeps.fetchPending!();
-  } catch (err) {
-    logger.debug({ err }, 'Pending collab drain skipped/failed');
-    return 0;
+    return await runner;
+  } finally {
+    if (activeReconnectDrain === runner) activeReconnectDrain = null;
   }
-  let count = 0;
-  for (const item of pending) {
-    if (!isValidCollabDeliverPayload(item)) continue;
-    try {
-      const outcome = await deliverInboundCollabPayload(item, effectiveDeps);
-      if (outcome === 'delivered') count += 1;
-    } catch {
-      // Keep processing remaining pending messages independently.
-    }
-  }
-  return count;
 }
