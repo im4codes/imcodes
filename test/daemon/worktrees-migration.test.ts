@@ -1507,4 +1507,130 @@ describe('migrateDaemonWorktrees & CLI `imcodes worktrees migrate`', () => {
     expect(existsSync(sample.metadataPath)).toBe(true);
     expect(runGit(sample.mainRepo, ['worktree', 'list', '--porcelain'])).toContain(realpathSync(sample.repoPath));
   });
+
+  it('preserves both source and published destination when source has uncommitted edits or new untracked files after publish interrupt', async () => {
+    const home = makeTempDir('imcodes-wt-diverge-');
+    const stateDir = join(home, 'state');
+    const sourceRoot = join(stateDir, 'worktrees');
+    const targetRoot = join(home, 'target-diverge');
+    mkdirSync(sourceRoot, { recursive: true });
+
+    const sample = createSampleGitRepoWithWorktree(home, sourceRoot, { taskId: 'tsk_diverge' });
+
+    const crashScript = `
+      import { migrateDaemonWorktrees } from ${JSON.stringify(resolve('src/daemon/worktrees-migration.ts'))};
+      await migrateDaemonWorktrees(
+        { targetRoot: ${JSON.stringify(targetRoot)} },
+        {
+          forceCrossDeviceFallback: true,
+          onStageTransition: async (stage) => {
+            if (stage === 'after_staging_rename') process.exit(89);
+          },
+        },
+      );
+    `;
+    const crashExit = await new Promise<{ code: number }>((done) => {
+      const child = execFile(
+        process.execPath,
+        ['--import', 'tsx', '--input-type=module', '-e', crashScript],
+        { env: { ...process.env, HOME: home, IMCODES_HOME: stateDir, IMCODES_WORKTREES_ROOT: '' }, timeout: 30_000 },
+        (error) => done({ code: error && typeof error.code === 'number' ? error.code : (error ? 1 : 0) }),
+      );
+      child.stdin?.end();
+    });
+    expect(crashExit.code).toBe(89);
+
+    for (const lockFile of [join(stateDir, 'worktrees-migration.lock'), join(sourceRoot, '.supervision-worktree-gc.lock')]) {
+      const parsedLock = JSON.parse(readFileSync(lockFile, 'utf8')) as Record<string, unknown>;
+      writeFileSync(lockFile, JSON.stringify({ ...parsedLock, startedAt: 0 }), 'utf8');
+    }
+
+    // Mutate source worktree AFTER the publish interrupt: edit uncommitted file AND add a new untracked file.
+    writeFileSync(join(sample.repoPath, 'uncommitted.txt'), 'newer user edit after crash\n', 'utf8');
+    writeFileSync(join(sample.repoPath, 'new-untracked.txt'), 'brand new file\n', 'utf8');
+
+    vi.stubEnv('HOME', home);
+    vi.stubEnv('IMCODES_HOME', stateDir);
+    vi.stubEnv('IMCODES_WORKTREES_ROOT', '');
+    delete process.env['IMCODES_WORKTREES_ROOT'];
+
+    const { migrateDaemonWorktrees } = await import('../../src/daemon/worktrees-migration.js');
+    const retryRes = await migrateDaemonWorktrees({ targetRoot });
+    expect(retryRes.ok).toBe(false);
+    expect(retryRes.failed).toHaveLength(1);
+    expect(retryRes.failed[0]!.error).toMatch(/Content divergence/i);
+    expect(retryRes.configUpdated).toBe(false);
+
+    const movedRepo = join(targetRoot, sample.projectName, sample.sessionName, sample.assignmentId, 'repo');
+    expect(readFileSync(join(sample.repoPath, 'uncommitted.txt'), 'utf8')).toBe('newer user edit after crash\n');
+    expect(readFileSync(join(sample.repoPath, 'new-untracked.txt'), 'utf8')).toBe('brand new file\n');
+    expect(readFileSync(join(movedRepo, 'uncommitted.txt'), 'utf8')).toBe('dirty working file\n');
+    expect(existsSync(join(movedRepo, 'new-untracked.txt'))).toBe(false);
+    expect(existsSync(sample.metadataPath)).toBe(true);
+    expect(existsSync(join(stateDir, 'worktrees-migration-journal.json'))).toBe(true);
+  });
+
+  it('preserves external empty destination directory inode and permissions when created after staged journal write before placeholder mkdir', async () => {
+    const home = makeTempDir('imcodes-wt-extempty-');
+    const stateDir = join(home, 'state');
+    const sourceRoot = join(stateDir, 'worktrees');
+    const targetRoot = join(home, 'target-extempty');
+    mkdirSync(sourceRoot, { recursive: true });
+
+    const sample = createSampleGitRepoWithWorktree(home, sourceRoot, { taskId: 'tsk_extempty' });
+
+    const crashScript = `
+      import { migrateDaemonWorktrees } from ${JSON.stringify(resolve('src/daemon/worktrees-migration.ts'))};
+      await migrateDaemonWorktrees(
+        { targetRoot: ${JSON.stringify(targetRoot)} },
+        {
+          forceCrossDeviceFallback: true,
+          onStageTransition: async (stage) => {
+            if (stage === 'after_staged_before_mkdir') process.exit(89);
+          },
+        },
+      );
+    `;
+    const crashExit = await new Promise<{ code: number }>((done) => {
+      const child = execFile(
+        process.execPath,
+        ['--import', 'tsx', '--input-type=module', '-e', crashScript],
+        { env: { ...process.env, HOME: home, IMCODES_HOME: stateDir, IMCODES_WORKTREES_ROOT: '' }, timeout: 30_000 },
+        (error) => done({ code: error && typeof error.code === 'number' ? error.code : (error ? 1 : 0) }),
+      );
+      child.stdin?.end();
+    });
+    expect(crashExit.code).toBe(89);
+
+    for (const lockFile of [join(stateDir, 'worktrees-migration.lock'), join(sourceRoot, '.supervision-worktree-gc.lock')]) {
+      const parsedLock = JSON.parse(readFileSync(lockFile, 'utf8')) as Record<string, unknown>;
+      writeFileSync(lockFile, JSON.stringify({ ...parsedLock, startedAt: 0 }), 'utf8');
+    }
+
+    // External actor creates an empty directory at dstRepo with distinct permissions before retry.
+    const dstRepo = join(targetRoot, sample.projectName, sample.sessionName, sample.assignmentId, 'repo');
+    mkdirSync(dstRepo, { recursive: true });
+    chmodSync(dstRepo, 0o700);
+    const extStatBefore = lstatSync(dstRepo);
+
+    vi.stubEnv('HOME', home);
+    vi.stubEnv('IMCODES_HOME', stateDir);
+    vi.stubEnv('IMCODES_WORKTREES_ROOT', '');
+    delete process.env['IMCODES_WORKTREES_ROOT'];
+
+    const { migrateDaemonWorktrees } = await import('../../src/daemon/worktrees-migration.js');
+    const retryRes = await migrateDaemonWorktrees({ targetRoot });
+    expect(retryRes.ok).toBe(false);
+    expect(retryRes.failed).toHaveLength(1);
+    expect(retryRes.failed[0]!.error).toMatch(/Destination conflict/i);
+    expect(retryRes.configUpdated).toBe(false);
+
+    // External empty directory must retain its exact inode and mode, and source repo + journal stay intact.
+    const extStatAfter = lstatSync(dstRepo);
+    expect(extStatAfter.ino).toBe(extStatBefore.ino);
+    expect(extStatAfter.dev).toBe(extStatBefore.dev);
+    expect(extStatAfter.mode & 0o777).toBe(0o700);
+    expect(existsSync(sample.repoPath)).toBe(true);
+    expect(existsSync(join(stateDir, 'worktrees-migration-journal.json'))).toBe(true);
+  });
 });

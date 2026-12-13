@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { existsSync, lstatSync, readFileSync, realpathSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
-import { cp, link, lstat, mkdir, readdir, readFile, readlink, realpath, rename, rm, rmdir, stat, unlink, writeFile } from 'node:fs/promises';
+import { cp, link, lstat, mkdir, open, readdir, readFile, readlink, realpath, rename, rm, rmdir, stat, unlink, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { expandUserStatePath, setDaemonWorktreesRoot } from '../config.js';
@@ -121,7 +121,7 @@ export interface WorktreesMigrationDeps {
   beforeRepoMove?: (repo: DiscoveredWorktreeRepo) => Promise<void> | void;
   beforeMetadataPublish?: (dstMetadataPath: string) => Promise<void> | void;
   linkMetadata?: (existingPath: string, newPath: string) => Promise<void>;
-  onStageTransition?: (stage: 'after_mkdir_placeholder' | 'after_staging_rename', repo: DiscoveredWorktreeRepo) => Promise<void> | void;
+  onStageTransition?: (stage: 'after_staged_before_mkdir' | 'after_mkdir_placeholder' | 'after_staging_rename', repo: DiscoveredWorktreeRepo) => Promise<void> | void;
   acquireGcLock?: (path: string, runId: string, now: number, pid: number, isAlive: (pid: number) => boolean) => Promise<boolean>;
   releaseGcLock?: (path: string, runId: string) => Promise<void>;
 }
@@ -138,7 +138,8 @@ interface MigrationJournalRecord {
   stagingBackup?: string;
   stagingDst?: string;
   stagingDstStat?: { dev: number; ino: number };
-  publishStage?: 'planned' | 'staged' | 'published';
+  placeholderStat?: { dev: number; ino: number };
+  publishStage?: 'planned' | 'staged' | 'placeholder' | 'published';
   srcMetadataPath?: string;
   dstMetadataPath?: string;
   metadataUpdated: boolean;
@@ -992,6 +993,65 @@ async function verifyDestinationWorktreeReady(opts: {
   }
 }
 
+async function filesMatchByteForByte(fileA: string, fileB: string): Promise<boolean> {
+  const fhA = await open(fileA, 'r');
+  const fhB = await open(fileB, 'r');
+  try {
+    const chunkSize = 64 * 1024;
+    const bufA = Buffer.allocUnsafe(chunkSize);
+    const bufB = Buffer.allocUnsafe(chunkSize);
+    while (true) {
+      const [resA, resB] = await Promise.all([
+        fhA.read(bufA, 0, chunkSize, null),
+        fhB.read(bufB, 0, chunkSize, null),
+      ]);
+      if (resA.bytesRead !== resB.bytesRead) return false;
+      if (resA.bytesRead === 0) return true;
+      if (bufA.subarray(0, resA.bytesRead).compare(bufB.subarray(0, resB.bytesRead)) !== 0) {
+        return false;
+      }
+    }
+  } finally {
+    await fhA.close().catch(() => undefined);
+    await fhB.close().catch(() => undefined);
+  }
+}
+
+async function treesMatchByteForByte(dirA: string, dirB: string): Promise<boolean> {
+  const entriesA = (await readdir(dirA)).sort();
+  const entriesB = (await readdir(dirB)).sort();
+  if (entriesA.length !== entriesB.length) return false;
+  for (let i = 0; i < entriesA.length; i += 1) {
+    if (entriesA[i] !== entriesB[i]) return false;
+  }
+
+  for (const name of entriesA) {
+    const pathA = join(dirA, name);
+    const pathB = join(dirB, name);
+    const [stA, stB] = await Promise.all([lstat(pathA), lstat(pathB)]);
+    if (stA.isSymbolicLink() !== stB.isSymbolicLink()
+      || stA.isDirectory() !== stB.isDirectory()
+      || stA.isFile() !== stB.isFile()) {
+      return false;
+    }
+    if (stA.isSymbolicLink()) {
+      const [linkA, linkB] = await Promise.all([readlink(pathA), readlink(pathB)]);
+      if (linkA !== linkB) return false;
+      continue;
+    }
+    if (stA.isDirectory()) {
+      if (!(await treesMatchByteForByte(pathA, pathB))) return false;
+      continue;
+    }
+    if (stA.isFile()) {
+      if (stA.size !== stB.size) return false;
+      if ((stA.mode & 0o111) !== (stB.mode & 0o111)) return false;
+      if (!(await filesMatchByteForByte(pathA, pathB))) return false;
+    }
+  }
+  return true;
+}
+
 async function matchesRecordedStagingInode(
   candidatePath: string,
   expectedStat?: { dev: number; ino: number },
@@ -1028,6 +1088,7 @@ async function executeRepoMigration(
   let method: MigrationJournalRecord['method'] | undefined;
   let stagingBackup: string | undefined;
   let stagingDstStat: { dev: number; ino: number } | undefined;
+  let placeholderStat: { dev: number; ino: number } | undefined;
   let createdStagingDst = false;
   let ownedDstRepo = false;
   let createdDstMetadata = false;
@@ -1042,6 +1103,7 @@ async function executeRepoMigration(
     const stagedStat = await stat(plannedStagingDst);
     stagingDstStat = { dev: stagedStat.dev, ino: stagedStat.ino };
     onProgressUpdate?.({ publishStage: 'staged', stagingDstStat });
+    await deps.onStageTransition?.('after_staged_before_mkdir', plan.repo);
     // Exclusive mkdir fails atomically with EEXIST if any file, symlink, or directory occupies dstRepo.
     try {
       await mkdir(dstRepo);
@@ -1052,11 +1114,14 @@ async function executeRepoMigration(
       throw err;
     }
     ownedDstRepo = true;
+    const phStat = await lstat(dstRepo);
+    placeholderStat = { dev: phStat.dev, ino: phStat.ino };
+    onProgressUpdate?.({ publishStage: 'placeholder', stagingDstStat, placeholderStat });
     await deps.onStageTransition?.('after_mkdir_placeholder', plan.repo);
     await rename(plannedStagingDst, dstRepo);
     createdStagingDst = false;
     await deps.onStageTransition?.('after_staging_rename', plan.repo);
-    onProgressUpdate?.({ publishStage: 'published', stagingDstStat });
+    onProgressUpdate?.({ publishStage: 'published', stagingDstStat, placeholderStat });
     await rename(srcRepo, plannedStagingBackup);
     stagingBackup = plannedStagingBackup;
   };
@@ -1107,11 +1172,22 @@ async function executeRepoMigration(
         if (await lstat(dstRepo).catch(() => undefined)) {
           throw new Error(`Destination worktree already exists: ${dstRepo}`);
         }
+        // Exclusive mkdir refuses pre-existing empty directories without overwriting them via rename.
+        try {
+          await mkdir(dstRepo);
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException)?.code === 'EEXIST') {
+            throw new Error(`Destination worktree already exists: ${dstRepo}`);
+          }
+          throw err;
+        }
+        ownedDstRepo = true;
         try {
           await rename(srcRepo, dstRepo);
-          ownedDstRepo = true;
           method = 'rename';
         } catch (err) {
+          await rmdir(dstRepo).catch(() => undefined);
+          ownedDstRepo = false;
           if ((err as NodeJS.ErrnoException)?.code !== 'EXDEV') throw err;
           await copyToStagingAndPublish();
           method = 'copy';
@@ -1324,15 +1400,24 @@ async function recoverPendingJournalEntry(
   }
 
   // Case 2: both srcRepo and dstRepo exist.
-  // Distinguish owned staged boundaries (empty placeholder dir + stagingDst, or already-published staging inode)
-  // from external pre-existing destination conflicts.
+  // Distinguish owned staged boundaries (placeholder inode + stagingDst + byte-identical source,
+  // or already-published staging inode + byte-identical source) from external destination conflicts
+  // and post-interrupt source divergence.
   if (srcExists && dstExists && !backupExists) {
-    // 2a. Interrupted right after exclusive mkdir(dstRepo) empty placeholder before rename(stagingDst, dstRepo).
-    if (stagingDstExists && rec.stagingDst && rec.publishStage === 'staged') {
+    // 2a. Interrupted right after exclusive mkdir(dstRepo) placeholder (must have matching placeholderStat!).
+    if (stagingDstExists && rec.stagingDst && rec.publishStage === 'placeholder') {
       const dstEntries = await readdir(rec.dstRepo).catch(() => undefined);
+      const placeholderMatches = await matchesRecordedStagingInode(rec.dstRepo, rec.placeholderStat);
       const stagingMatches = await matchesRecordedStagingInode(rec.stagingDst, rec.stagingDstStat);
-      if (Array.isArray(dstEntries) && dstEntries.length === 0 && stagingMatches) {
+      if (placeholderMatches && Array.isArray(dstEntries) && dstEntries.length === 0 && stagingMatches) {
         try {
+          if (!(await treesMatchByteForByte(rec.srcRepo, rec.stagingDst))) {
+            return {
+              outcome: 'failed',
+              record: rec,
+              error: `Content divergence between source ${rec.srcRepo} and staged copy ${rec.stagingDst}; preserving both and journal.`,
+            };
+          }
           await rename(rec.stagingDst, rec.dstRepo);
           return await finishPublishedCrossDeviceCopy();
         } catch (err) {
@@ -1342,11 +1427,19 @@ async function recoverPendingJournalEntry(
     }
 
     // 2b. Interrupted right after rename(stagingDst, dstRepo) before rename(srcRepo, stagingBackup).
-    if (!stagingDstExists && (rec.publishStage === 'staged' || rec.publishStage === 'published')) {
+    if (!stagingDstExists
+      && (rec.publishStage === 'staged' || rec.publishStage === 'placeholder' || rec.publishStage === 'published')) {
       const dstInodeMatches = await matchesRecordedStagingInode(rec.dstRepo, rec.stagingDstStat);
       const publishedPlainFallback = rec.publishStage === 'published' && (!rec.stagingDstStat || rec.stagingDstStat.ino === 0);
       if (dstInodeMatches || publishedPlainFallback) {
         try {
+          if (!(await treesMatchByteForByte(rec.srcRepo, rec.dstRepo))) {
+            return {
+              outcome: 'failed',
+              record: rec,
+              error: `Content divergence between source ${rec.srcRepo} and published copy ${rec.dstRepo}; preserving both and journal.`,
+            };
+          }
           return await finishPublishedCrossDeviceCopy();
         } catch (err) {
           return { outcome: 'failed', record: rec, error: err instanceof Error ? err.message : String(err) };
