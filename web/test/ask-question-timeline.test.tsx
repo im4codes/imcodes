@@ -1884,4 +1884,75 @@ describe('ask.question timeline card option clickability & indicators', () => {
     expect(container.querySelector('[data-event-id="tc-merged-invalid-call"].ask-question-timeline-card')).toBeNull();
     expect(container.querySelector('.chat-tool-result-preview')?.textContent).toContain('validation_failed');
   });
+
+  it('renders AskQuestionTimelineCard for Antigravity "MCP Tool ask_user" wrapper fallback while keeping "MCP Tool search_memory" as ToolCallRow', () => {
+    const events: TimelineEvent[] = [
+      {
+        eventId: 'tc-mcp-tool-ask',
+        type: 'tool.call',
+        ts: 1_700_000_050_000,
+        seq: 1,
+        epoch: 1,
+        sessionId: 'sess-agy',
+        payload: {
+          tool: 'MCP Tool ask_user',
+          toolCallId: 'call_9924740466854945939',
+          input: {
+            ServerName: 'imcodes-memory',
+            ToolName: 'ask_user',
+            Arguments: {
+              questions: [
+                {
+                  question: 'Approve wrapped MCP Tool ask_user card?',
+                  options: [{ label: 'Approve (Recommended)' }, { label: 'Cancel' }],
+                },
+              ],
+            },
+          },
+        },
+      },
+      {
+        eventId: 'tr-mcp-tool-ask',
+        type: 'tool.result',
+        ts: 1_700_000_050_100,
+        seq: 2,
+        epoch: 1,
+        sessionId: 'sess-agy',
+        payload: {
+          tool: 'MCP Tool ask_user',
+          toolCallId: 'call_9924740466854945939',
+          output: '{"status":"ok","surfaced":true}',
+        },
+      },
+      {
+        eventId: 'tc-mcp-tool-search',
+        type: 'tool.call',
+        ts: 1_700_000_051_000,
+        seq: 3,
+        epoch: 1,
+        sessionId: 'sess-agy',
+        payload: {
+          tool: 'MCP Tool search_memory',
+          toolCallId: 'call_search_mem',
+          input: {
+            ServerName: 'imcodes-memory',
+            ToolName: 'search_memory',
+            Arguments: { query: 'test' },
+          },
+        },
+      },
+    ];
+
+    const { container } = render(
+      <ChatView events={events} loading={false} onAskAnswer={vi.fn(() => true)} />,
+    );
+    const askCards = container.querySelectorAll('.ask-question-timeline-card');
+    expect(askCards).toHaveLength(1);
+    expect(askCards[0]?.getAttribute('data-event-id')).toBe('tc-mcp-tool-ask');
+    expect(askCards[0]?.textContent).toContain('Approve wrapped MCP Tool ask_user card?');
+
+    const regularRows = container.querySelectorAll('.chat-tool-command-row');
+    expect(regularRows).toHaveLength(1);
+    expect(regularRows[0]?.textContent).toContain('MCP Tool search_memory');
+  });
 });

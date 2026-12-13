@@ -3031,6 +3031,67 @@ describe('transport-relay (timeline-emitter based)', () => {
       expect(emitMock.mock.calls.filter((c) => c[1] === 'tool.result')).toHaveLength(7);
     });
 
+    it('surfaces live Antigravity "MCP Tool ask_user" with call_mcp_tool wrapper input and rejects "MCP Tool search_memory"', () => {
+      const { provider, fireTool } = makeMockProvider();
+      wireProviderToRelay(provider);
+
+      const liveQuestions = [
+        {
+          header: 'Scope',
+          question: 'Pick target?',
+          options: [{ label: 'Option A (Recommended)' }, { label: 'Option B' }],
+        },
+      ];
+      const wrappedPayload = {
+        ServerName: 'imcodes-memory',
+        ToolName: 'ask_user',
+        Arguments: { questions: liveQuestions },
+      };
+
+      // Live call_9924740466854945939 shape: running then complete -> ask.question once, no tool.call/tool.result
+      fireTool('sess-agy-mcp', {
+        id: 'call_9924740466854945939',
+        name: 'MCP Tool ask_user',
+        status: 'running',
+        input: wrappedPayload,
+      });
+      fireTool('sess-agy-mcp', {
+        id: 'call_9924740466854945939',
+        name: 'MCP Tool ask_user',
+        status: 'complete',
+        input: wrappedPayload,
+        output: JSON.stringify({ status: 'ok', surfaced: true, questionCount: 1 }),
+      });
+
+      // Unrelated "MCP Tool search_memory" MUST fall through to normal tool.call/tool.result
+      fireTool('sess-agy-mcp', {
+        id: 'call_search_mem',
+        name: 'MCP Tool search_memory',
+        status: 'running',
+        input: { ServerName: 'imcodes-memory', ToolName: 'search_memory', Arguments: { query: 'test' } },
+      });
+      fireTool('sess-agy-mcp', {
+        id: 'call_search_mem',
+        name: 'MCP Tool search_memory',
+        status: 'complete',
+        input: { ServerName: 'imcodes-memory', ToolName: 'search_memory', Arguments: { query: 'test' } },
+        output: '{"results":[]}',
+      });
+
+      const askCalls = emitMock.mock.calls.filter((c) => c[1] === 'ask.question');
+      expect(askCalls).toHaveLength(1);
+      expect(askCalls[0]?.[2]).toMatchObject({
+        toolUseId: 'call_9924740466854945939',
+        questions: [{
+          header: 'Scope',
+          question: 'Pick target?',
+          options: [{ label: 'Option A (Recommended)' }, { label: 'Option B' }],
+        }],
+      });
+      expect(emitMock.mock.calls.filter((c) => c[1] === 'tool.call').map((c) => c[2].toolCallId)).toEqual(['call_search_mem']);
+      expect(emitMock.mock.calls.filter((c) => c[1] === 'tool.result')).toHaveLength(1);
+    });
+
     it('finalizes in-flight assistant.text BEFORE ask.question and deduplicates late delta.final / onComplete with trimEnd or different step messageId', () => {
       const { provider, fireDelta, fireTool, fireComplete } = makeMockProvider();
       wireProviderToRelay(provider);

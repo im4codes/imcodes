@@ -92,12 +92,20 @@ describe('shared ask-question normalization', () => {
 
     for (const candidate of [
       'Run echo ask_user',
+      'Run cat ask_user.json',
+      'Read ask_user.json',
+      'MCP Tool echo ask_user',
+      'MCP Tool ask_user_helper',
+      'MCP Tool search_memory',
       'ask_user_helper',
       'request_user_input_v2',
       'ask_user_question_tool',
       'search_memory',
       'mcp__imcodes-memory__search_memory',
       'mcp_imcodes-memory_search_memory',
+      'mcp:imcodes-memory:search_memory',
+      'imcodes_memory_search_memory',
+      'imcodes-memory-search_memory',
       'not_mcp_ask_user',
       'mcp__ask_user',
     ]) {
@@ -110,11 +118,25 @@ describe('shared ask-question normalization', () => {
       'mcp__imcodes-memory_858acb19__ask_user',
       'mcp_imcodes-memory_ask_user',
       'mcp_imcodes-memory_858acb19_ask_user',
+      'mcp:imcodes-memory:ask_user',
+      'mcp:imcodes-memory_cd944a2f:ask_user',
+      'imcodes_memory_ask_user',
+      'imcodes_memory_cd944a2f_ask_user',
+      'imcodes-memory-ask_user',
+      'imcodes-memory_ask_user',
+      'imcodes-memory_cd944a2f-ask_user',
+      'imcodes-memory_cd944a2f_ask_user',
       'imcodes-memory/ask_user',
       'imcodes-memory:ask_user',
       'imcodes-memory.ask_user',
       'Run mcp_imcodes-memory_ask_user',
       'default_api:mcp_imcodes-memory_ask_user',
+      'MCP Tool ask_user',
+      'mcp tool ask_user',
+      'Run MCP Tool ask_user',
+      'MCP Tool imcodes-memory/ask_user',
+      'MCP Tool mcp_imcodes-memory_ask_user',
+      'MCP Tool default_api:ask_user',
       'mcp__imcodes-memory__ask_user {"questions":[{"question":"Proceed?"}]}',
     ]) {
       expect(canonicalAskQuestionToolName(prefixed)).toBe('ask_question');
@@ -428,6 +450,75 @@ describe('shared ask-question normalization', () => {
       _callPayloadInput: { toolSummary: 'Host metadata only' },
       _resultDetail: { input: { questions: liveQuestions, toolSummary: 123 } },
     })).toEqual([]);
+
+    // Antigravity ACP "MCP Tool ask_user" + call_mcp_tool wrapper payload (live call_9924740466854945939 shape)
+    const mcpToolWrapperInput = {
+      ServerName: 'imcodes-memory',
+      ToolName: 'ask_user',
+      Arguments: { questions: liveQuestions },
+    };
+    const mcpToolWrapperWithSummary = {
+      ServerName: 'imcodes-memory',
+      ToolName: 'ask_user',
+      Arguments: withToolSummary,
+      toolSummary: 'Outer ACP summary',
+    };
+    for (const toolTitle of [
+      'MCP Tool ask_user',
+      'MCP Tool imcodes-memory/ask_user',
+      'MCP Tool mcp_imcodes-memory_ask_user',
+      'MCP Tool call_mcp_tool',
+      'mcp:imcodes-memory:call_mcp_tool',
+      'imcodes_memory_call_mcp_tool',
+    ]) {
+      const resolved = resolveAskQuestionToolCall(toolTitle, mcpToolWrapperInput);
+      expect(resolved?.canonicalToolName).toBe('ask_question');
+      expect(resolved?.isWrapper).toBe(true);
+      expect(resolved?.isMcpAskUser).toBe(true);
+      expect(resolved?.questions).toHaveLength(2);
+      expect(resolveAskQuestionToolCall(toolTitle, mcpToolWrapperWithSummary)?.questions).toHaveLength(2);
+      expect(isAskQuestionToolCallPayload({ tool: toolTitle, input: mcpToolWrapperInput })).toBe(true);
+      expect(extractAskQuestionsFromToolCallPayload({ tool: toolTitle, input: mcpToolWrapperInput })).toHaveLength(2);
+    }
+    // Unwrapped direct { questions } under "MCP Tool ask_user" and provider-prefixed namespaces also resolve cleanly
+    for (const directTitle of ['MCP Tool ask_user', 'mcp:imcodes-memory:ask_user', 'imcodes_memory_ask_user', 'imcodes-memory-ask_user']) {
+      expect(resolveAskQuestionToolCall(directTitle, { questions: liveQuestions })?.questions).toHaveLength(2);
+      expect(extractAskQuestionsFromToolCallPayload({ tool: directTitle, input: withToolSummary })).toHaveLength(2);
+    }
+
+    // Negative boundary checks for "MCP Tool *" and strict wrapper/unwrapped rejection
+    expect(resolveAskQuestionToolCall('MCP Tool search_memory', {
+      ServerName: 'imcodes-memory',
+      ToolName: 'search_memory',
+      Arguments: { query: 'test' },
+    })).toBeNull();
+    expect(isAskQuestionToolCallPayload({
+      tool: 'MCP Tool search_memory',
+      input: { ServerName: 'imcodes-memory', ToolName: 'search_memory', Arguments: { query: 'test' } },
+    })).toBe(false);
+    expect(resolveAskQuestionToolCall('MCP Tool ask_user', {
+      ServerName: 'imcodes-memory',
+      ToolName: 'search_memory',
+      Arguments: { query: 'test' },
+    })).toBeNull();
+    expect(isAskQuestionToolCallPayload({
+      tool: 'MCP Tool ask_user',
+      input: { ServerName: 'imcodes-memory', ToolName: 'search_memory', Arguments: { query: 'test' } },
+    })).toBe(false);
+    expect(resolveAskQuestionToolCall('MCP Tool ask_user', {
+      ServerName: 'imcodes-memory',
+      ToolName: 'ask_user',
+      Arguments: { questions: liveQuestions, unknownField: true },
+    })?.questions).toEqual([]);
+    expect(resolveAskQuestionToolCall('MCP Tool ask_user', {
+      ServerName: 'imcodes-memory',
+      ToolName: 'ask_user',
+      Arguments: { question: 'bad' },
+    })?.questions).toEqual([]);
+    expect(resolveAskQuestionToolCall('ask_user', {
+      questions: liveQuestions,
+      ToolName: 'ask_user',
+    })?.questions).toEqual([]);
   });
 
   it('normalizes OpenCode multiple + Copilot choices and parses ordered answers', () => {

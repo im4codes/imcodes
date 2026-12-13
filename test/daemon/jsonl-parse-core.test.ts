@@ -496,6 +496,71 @@ describe('jsonl-parse-core', () => {
     });
     expect(typesOf(summaryBadEmits)).toEqual(['tool.call', 'tool.result']);
 
+    const mcpToolWrappedUse = jsonlLine({
+      type: 'assistant',
+      timestamp: '2026-04-24T00:00:08.000Z',
+      message: {
+        content: [
+          {
+            type: 'tool_use',
+            id: 'call_9924740466854945939',
+            name: 'MCP Tool ask_user',
+            input: {
+              ServerName: 'imcodes-memory',
+              ToolName: 'ask_user',
+              Arguments: {
+                questions: [{ question: 'Proceed via MCP Tool?', options: [{ label: 'Yes (Recommended)' }, { label: 'No' }] }],
+                toolSummary: 'Proceed?',
+              },
+            },
+          },
+          {
+            type: 'tool_use',
+            id: 'tu_codex_mcp_ask',
+            name: 'mcp:imcodes-memory:ask_user',
+            input: { questions: [{ question: 'Codex colon MCP?' }] },
+          },
+          {
+            type: 'tool_use',
+            id: 'tu_opencode_mcp_ask',
+            name: 'imcodes_memory_ask_user',
+            input: { questions: [{ question: 'OpenCode underscore MCP?' }] },
+          },
+          {
+            type: 'tool_use',
+            id: 'tu_mcp_tool_search',
+            name: 'MCP Tool search_memory',
+            input: { ServerName: 'imcodes-memory', ToolName: 'search_memory', Arguments: { query: 'test' } },
+          },
+        ],
+      },
+    });
+    const mcpToolWrappedRes = jsonlLine({
+      type: 'user',
+      timestamp: '2026-04-24T00:00:09.000Z',
+      message: {
+        content: [
+          { type: 'tool_result', tool_use_id: 'call_9924740466854945939', content: '{"status":"ok"}' },
+          { type: 'tool_result', tool_use_id: 'tu_codex_mcp_ask', content: '{"status":"ok"}' },
+          { type: 'tool_result', tool_use_id: 'tu_opencode_mcp_ask', content: '{"status":"ok"}' },
+          { type: 'tool_result', tool_use_id: 'tu_mcp_tool_search', content: '{"results":[]}' },
+        ],
+      },
+    });
+    const { emits: mcpToolEmits } = parseLines(ctx, {
+      sessionName: 's_mcp',
+      items: [
+        { line: mcpToolWrappedUse, lineByteOffset: 24 },
+        { line: mcpToolWrappedRes, lineByteOffset: 25 },
+      ],
+    });
+    expect(typesOf(mcpToolEmits)).toEqual(['ask.question', 'ask.question', 'ask.question', 'tool.call', 'tool.result']);
+    expect(mcpToolEmits[0].payload.toolUseId).toBe('call_9924740466854945939');
+    expect(mcpToolEmits[0].payload.questions).toEqual([{
+      question: 'Proceed via MCP Tool?',
+      options: [{ label: 'Yes (Recommended)' }, { label: 'No' }],
+    }]);
+
     forgetSession(ctx, 's_mcp');
     expect(ctx.surfacedAskToolIds?.has('s_mcp') ?? false).toBe(false);
   });

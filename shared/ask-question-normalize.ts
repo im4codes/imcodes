@@ -130,22 +130,25 @@ function stripAskQuestionToolNamespace(raw: string, targets: readonly string[]):
   // Some ACP builds append inline invocation JSON after the tool title.
   const jsonIdx = normalized.search(/\s*[\[{]/);
   if (jsonIdx >= 0) normalized = normalized.slice(0, jsonIdx).trim();
-  // Antigravity ACP prefixes tool titles with "Run " and/or "default_api:".
+  // Antigravity ACP prefixes tool titles with "Run ", "MCP Tool ", and/or "default_api:".
   normalized = normalized.replace(/^run\s+/i, '').trim();
+  normalized = normalized.replace(/^mcp\s+tool\s+/i, '').trim();
   normalized = normalized.replace(/^default_api:/i, '').trim();
   if (!normalized || /\s/.test(normalized)) return normalized;
 
+  const mcpColon = /^mcp:[A-Za-z0-9._-]+:(.+)$/u.exec(normalized);
+  if (mcpColon) {
+    return mcpColon[1]!;
+  }
   const doubleUnderscore = /^mcp__[A-Za-z0-9._-]+__(.+)$/u.exec(normalized);
   if (doubleUnderscore) {
     return doubleUnderscore[1]!;
   }
-  if (normalized.startsWith('mcp_')) {
-    for (const target of targets) {
-      if (!normalized.endsWith(`_${target}`)) continue;
-      const prefix = normalized.slice(0, normalized.length - target.length);
-      if (/^mcp_[A-Za-z0-9._-]+_$/u.test(prefix)) {
-        return target;
-      }
+  for (const target of targets) {
+    if (!normalized.endsWith(`_${target}`) && !normalized.endsWith(`-${target}`)) continue;
+    const prefix = normalized.slice(0, normalized.length - target.length);
+    if (/^(?:mcp_[A-Za-z0-9._-]+_|imcodes[-_]memory(?:_[A-Za-z0-9]+)?[-_])$/u.test(prefix)) {
+      return target;
     }
   }
   const slashOrColon = /^[A-Za-z0-9._-]+[/:](.+)$/u.exec(normalized);
@@ -338,56 +341,54 @@ function isEmptyHostPlaceholderAfterStrip(raw: unknown): boolean {
   return isPlainObject(stripped) && Object.keys(stripped).length === 0;
 }
 
-export function resolveAskQuestionToolCall(
-  name: unknown,
-  rawInput: unknown,
-): ResolvedAskQuestionToolCall | null {
-  const directCanonical = canonicalAskQuestionToolName(name);
-  if (directCanonical) {
-    const isMcpAskUser = isMcpAskUserToolName(name);
-    if (isMcpAskUser) {
-      const candidateInput = !isEmptyHostPlaceholderAfterStrip(rawInput)
-        ? rawInput
-        : extractInlineJsonSlice(name);
-      const parsed = candidateInput !== undefined
-        ? parseMcpAskUserInput(stripAskUserHostWrapperFields(candidateInput))
-        : { ok: false as const, error: '' };
-      return {
-        canonicalToolName: directCanonical,
-        questions: parsed.ok ? parsed.questions : [],
-        isWrapper: false,
-        isMcpAskUser: true,
-        inputForEmptyCheck: rawInput !== undefined ? stripAskUserHostWrapperFields(rawInput) : rawInput,
-      };
-    }
-    const questionsFromInput = extractAskQuestionsFromToolInput(rawInput);
-    const questions = questionsFromInput.length > 0
-      ? questionsFromInput
-      : extractAskQuestionsFromToolName(name);
-    return {
-      canonicalToolName: directCanonical,
-      questions,
-      isWrapper: false,
-      isMcpAskUser: false,
-      inputForEmptyCheck: rawInput,
-    };
-  }
-  if (!isCallMcpToolName(name)) return null;
+const CALL_MCP_WRAPPER_META_ONLY_KEYS = new Set([
+  'ServerName',
+  'serverName',
+  'ToolName',
+  'toolName',
+  'tool',
+  'name',
+  'toolSummary',
+]);
 
-  let wrapperInput: unknown = !isEmptyHostPlaceholderAfterStrip(rawInput)
-    ? rawInput
-    : extractInlineJsonSlice(name);
-  if (typeof wrapperInput === 'string') {
-    const trimmed = wrapperInput.trim();
+function parseJsonPlainObject(value: unknown): Record<string, unknown> | null {
+  let candidate: unknown = value;
+  if (typeof candidate === 'string') {
+    const trimmed = candidate.trim();
     if (!trimmed.startsWith('{')) return null;
     try {
-      wrapperInput = JSON.parse(trimmed);
+      candidate = JSON.parse(trimmed);
     } catch {
       return null;
     }
   }
-  if (!wrapperInput || typeof wrapperInput !== 'object' || Array.isArray(wrapperInput)) return null;
-  const record = wrapperInput as Record<string, unknown>;
+  return isPlainObject(candidate) ? candidate : null;
+}
+
+function hasWrapperToolNameKey(record: Record<string, unknown>): boolean {
+  return (
+    Object.prototype.hasOwnProperty.call(record, 'ToolName')
+    || Object.prototype.hasOwnProperty.call(record, 'toolName')
+    || Object.prototype.hasOwnProperty.call(record, 'tool')
+    || Object.prototype.hasOwnProperty.call(record, 'name')
+  );
+}
+
+function hasWrapperArgKey(record: Record<string, unknown>): boolean {
+  return (
+    Object.prototype.hasOwnProperty.call(record, 'Arguments')
+    || Object.prototype.hasOwnProperty.call(record, 'arguments')
+    || Object.prototype.hasOwnProperty.call(record, 'args')
+    || Object.prototype.hasOwnProperty.call(record, 'input')
+  );
+}
+
+function isCallMcpWrapperRecord(record: Record<string, unknown>): boolean {
+  if (!hasWrapperToolNameKey(record)) return false;
+  return hasWrapperArgKey(record) || hasOnlyKeys(record, CALL_MCP_WRAPPER_META_ONLY_KEYS);
+}
+
+function resolveCallMcpWrapperRecord(record: Record<string, unknown>): ResolvedAskQuestionToolCall | null {
   const wrappedName = record.ToolName ?? record.toolName ?? record.tool ?? record.name;
   const wrappedCanonical = canonicalAskQuestionToolName(wrappedName);
   if (!wrappedCanonical) return null;
@@ -415,6 +416,54 @@ export function resolveAskQuestionToolCall(
     isMcpAskUser: false,
     inputForEmptyCheck: wrappedArgs,
   };
+}
+
+export function resolveAskQuestionToolCall(
+  name: unknown,
+  rawInput: unknown,
+): ResolvedAskQuestionToolCall | null {
+  const directCanonical = canonicalAskQuestionToolName(name);
+  if (directCanonical) {
+    const candidateInput = !isEmptyHostPlaceholderAfterStrip(rawInput)
+      ? rawInput
+      : extractInlineJsonSlice(name);
+    const parsedWrapper = parseJsonPlainObject(candidateInput);
+    if (parsedWrapper && isCallMcpWrapperRecord(parsedWrapper)) {
+      return resolveCallMcpWrapperRecord(parsedWrapper);
+    }
+    const isMcpAskUser = isMcpAskUserToolName(name);
+    if (isMcpAskUser) {
+      const parsed = candidateInput !== undefined
+        ? parseMcpAskUserInput(stripAskUserHostWrapperFields(candidateInput))
+        : { ok: false as const, error: '' };
+      return {
+        canonicalToolName: directCanonical,
+        questions: parsed.ok ? parsed.questions : [],
+        isWrapper: false,
+        isMcpAskUser: true,
+        inputForEmptyCheck: rawInput !== undefined ? stripAskUserHostWrapperFields(rawInput) : rawInput,
+      };
+    }
+    const questionsFromInput = extractAskQuestionsFromToolInput(rawInput);
+    const questions = questionsFromInput.length > 0
+      ? questionsFromInput
+      : extractAskQuestionsFromToolName(name);
+    return {
+      canonicalToolName: directCanonical,
+      questions,
+      isWrapper: false,
+      isMcpAskUser: false,
+      inputForEmptyCheck: rawInput,
+    };
+  }
+  if (!isCallMcpToolName(name)) return null;
+
+  const wrapperInput: unknown = !isEmptyHostPlaceholderAfterStrip(rawInput)
+    ? rawInput
+    : extractInlineJsonSlice(name);
+  const record = parseJsonPlainObject(wrapperInput);
+  if (!record) return null;
+  return resolveCallMcpWrapperRecord(record);
 }
 
 function isCallMcpToolName(name: unknown): boolean {
@@ -466,7 +515,14 @@ export function isAskQuestionToolCallPayload(
   fallbackText?: string,
 ): boolean {
   if (!payload || typeof payload !== 'object') return false;
-  if (isAskQuestionToolName(payload.tool)) return true;
+  if (isAskQuestionToolName(payload.tool)) {
+    const candidate = selectStrictAskInputCandidate(payload, fallbackText);
+    const parsedWrapper = parseJsonPlainObject(candidate);
+    if (parsedWrapper && isCallMcpWrapperRecord(parsedWrapper)) {
+      return resolveAskQuestionToolCall(payload.tool, candidate) !== null;
+    }
+    return true;
+  }
   if (!isCallMcpToolName(payload.tool)) return false;
   return resolveAskQuestionToolCall(payload.tool, selectStrictAskInputCandidate(payload, fallbackText)) !== null;
 }

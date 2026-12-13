@@ -792,5 +792,43 @@ describe('resolveAskQuestionAnswerMap', () => {
     ]);
     expect(mergedSnap.seenIdentities.has('tool:call_merged_inline_placeholder')).toBe(true);
     expect(mergedSnap.seenIdentities.has('tool:call_merged_result_detail')).toBe(true);
+
+    // Antigravity ACP "MCP Tool ask_user" wrapping call_mcp_tool payload tracks pending question cleanly
+    const mcpToolAskCall = {
+      eventId: 'evt-mcp-tool-ask',
+      type: 'tool.call',
+      ts: 1_700_000_029_000,
+      payload: {
+        tool: 'MCP Tool ask_user',
+        toolCallId: 'call_9924740466854945939',
+        input: {
+          ServerName: 'imcodes-memory',
+          ToolName: 'ask_user',
+          Arguments: {
+            questions: [{ question: 'Pending MCP Tool ask_user?', options: [{ label: 'Yes' }, { label: 'No' }] }],
+          },
+        },
+      },
+    };
+    const mcpToolSearchCall = {
+      eventId: 'evt-mcp-tool-search',
+      type: 'tool.call',
+      ts: 1_700_000_029_500,
+      payload: {
+        tool: 'MCP Tool search_memory',
+        toolCallId: 'call_search_mem',
+        input: {
+          ServerName: 'imcodes-memory',
+          ToolName: 'search_memory',
+          Arguments: { query: 'test' },
+        },
+      },
+    };
+    expect(isAnyAskBoundaryEvent(mcpToolAskCall)).toBe(true);
+    expect(isAnyAskBoundaryEvent(mcpToolSearchCall)).toBe(false);
+    expect(findTrailingAskQuestion([mcpToolAskCall, mcpToolSearchCall])).toMatchObject({
+      toolUseId: 'call_9924740466854945939',
+      questions: [{ question: 'Pending MCP Tool ask_user?', options: [{ label: 'Yes' }, { label: 'No' }] }],
+    });
   });
 });
