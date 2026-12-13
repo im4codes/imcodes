@@ -431,8 +431,7 @@ function collectToolCallPayloadCandidates(
 ): unknown[] {
   const hasCallPayloadInput = Object.prototype.hasOwnProperty.call(payload, '_callPayloadInput');
   return [
-    ...(hasCallPayloadInput ? [payload._callPayloadInput] : []),
-    payload.input,
+    hasCallPayloadInput ? payload._callPayloadInput : payload.input,
     (payload._callDetail as Record<string, unknown> | undefined)?.input,
     (payload.detail as Record<string, unknown> | undefined)?.input,
     (payload._resultDetail as Record<string, unknown> | undefined)?.input,

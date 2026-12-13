@@ -384,6 +384,50 @@ describe('shared ask-question normalization', () => {
     expect(resolveAskQuestionToolCall(inlineWrappedTool, nonAskWrappedWithInline)).toBeNull();
     expect(isAskQuestionToolCallPayload({ tool: inlineWrappedTool, input: nonAskWrappedWithInline })).toBe(false);
     expect(extractAskQuestionsFromToolCallPayload({ tool: inlineWrappedTool, input: nonAskWrappedWithInline })).toEqual([]);
+
+    // Merged ChatView payloads overwrite `input` with synthetic display text ("... ✓") while keeping `_callPayloadInput`.
+    // Synthetic `payload.input` must NEVER preempt inline JSON or `_resultDetail.input`.
+    expect(extractAskQuestionsFromToolCallPayload({
+      tool: inlineDirectTool,
+      input: 'Host metadata only ✓',
+      _merged: true,
+      _callPayloadInput: { toolSummary: 'Host metadata only' },
+    })).toHaveLength(2);
+    expect(extractAskQuestionsFromToolCallPayload({
+      tool: 'Run mcp_imcodes-memory_ask_user',
+      input: 'Host metadata only ✓',
+      _merged: true,
+      _callPayloadInput: { toolSummary: 'Host metadata only' },
+      _resultDetail: { input: withToolSummary },
+    })).toHaveLength(2);
+    expect(extractAskQuestionsFromToolCallPayload({
+      tool: inlineWrappedTool,
+      input: 'Host metadata only ✓',
+      _merged: true,
+      _callPayloadInput: { toolSummary: 'Host metadata only' },
+      _resultDetail: {
+        input: {
+          ServerName: 'imcodes-memory',
+          ToolName: 'ask_user',
+          Arguments: withToolSummary,
+        },
+      },
+    })).toHaveLength(2);
+    // Explicit invalid `_callPayloadInput` or `_resultDetail.input` on merged payloads still fails closed without falling back to inline JSON
+    expect(extractAskQuestionsFromToolCallPayload({
+      tool: inlineDirectTool,
+      input: '✓',
+      _merged: true,
+      _callPayloadInput: { questions: liveQuestions, toolSummary: 123 },
+      _resultDetail: { input: withToolSummary },
+    })).toEqual([]);
+    expect(extractAskQuestionsFromToolCallPayload({
+      tool: inlineDirectTool,
+      input: '✓',
+      _merged: true,
+      _callPayloadInput: { toolSummary: 'Host metadata only' },
+      _resultDetail: { input: { questions: liveQuestions, toolSummary: 123 } },
+    })).toEqual([]);
   });
 
   it('normalizes OpenCode multiple + Copilot choices and parses ordered answers', () => {

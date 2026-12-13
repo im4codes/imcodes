@@ -1772,4 +1772,116 @@ describe('ask.question timeline card option clickability & indicators', () => {
     expect(regularRows[0]?.textContent).toContain('call_mcp_tool');
     expect(regularRows[0]?.textContent).not.toContain('Pick target via inline JSON?');
   });
+
+  it('does not let ChatView merged synthetic input preempt inline JSON, _resultDetail.input, or explicit invalid _callPayloadInput', () => {
+    const mergedInlineEvents: TimelineEvent[] = [
+      {
+        eventId: 'tc-merged-inline-call',
+        type: 'tool.call',
+        ts: 1_700_000_040_000,
+        seq: 1,
+        epoch: 1,
+        sessionId: 'sess-agy',
+        payload: {
+          tool: `Run mcp_imcodes-memory_ask_user ${JSON.stringify({
+            questions: [{ question: 'Merged inline target?', options: [{ label: 'Alpha' }, { label: 'Beta' }] }],
+          })}`,
+          toolCallId: 'call_merged_inline',
+          input: { toolSummary: 'Host metadata only' },
+        },
+      },
+      {
+        eventId: 'tr-merged-inline-res',
+        type: 'tool.result',
+        ts: 1_700_000_040_100,
+        seq: 2,
+        epoch: 1,
+        sessionId: 'sess-agy',
+        payload: {
+          tool: 'Run mcp_imcodes-memory_ask_user',
+          toolCallId: 'call_merged_inline',
+          output: JSON.stringify({ status: 'ok' }),
+        },
+      },
+      {
+        eventId: 'tc-merged-detail-call',
+        type: 'tool.call',
+        ts: 1_700_000_041_000,
+        seq: 3,
+        epoch: 1,
+        sessionId: 'sess-agy',
+        payload: {
+          tool: 'Run mcp_imcodes-memory_ask_user',
+          toolCallId: 'call_merged_detail',
+          input: { toolSummary: 'Waiting for args' },
+        },
+      },
+      {
+        eventId: 'tr-merged-detail-res',
+        type: 'tool.result',
+        ts: 1_700_000_041_100,
+        seq: 4,
+        epoch: 1,
+        sessionId: 'sess-agy',
+        payload: {
+          tool: 'Run mcp_imcodes-memory_ask_user',
+          toolCallId: 'call_merged_detail',
+          detail: {
+            input: {
+              questions: [{ question: 'Merged result detail target?', options: [{ label: 'One' }, { label: 'Two' }] }],
+              toolSummary: 'Completed summary',
+            },
+          },
+          output: JSON.stringify({ status: 'ok' }),
+        },
+      },
+      {
+        eventId: 'tc-merged-invalid-call',
+        type: 'tool.call',
+        ts: 1_700_000_042_000,
+        seq: 5,
+        epoch: 1,
+        sessionId: 'sess-agy',
+        payload: {
+          tool: `Run mcp_imcodes-memory_ask_user ${JSON.stringify({
+            questions: [{ question: 'Must NOT fallback on invalid call input', options: [{ label: 'X' }, { label: 'Y' }] }],
+          })}`,
+          toolCallId: 'call_merged_invalid',
+          input: {
+            questions: [{ question: 'Bad summary type', options: [{ label: 'X' }, { label: 'Y' }] }],
+            toolSummary: 123,
+          },
+        },
+      },
+      {
+        eventId: 'tr-merged-invalid-res',
+        type: 'tool.result',
+        ts: 1_700_000_042_100,
+        seq: 6,
+        epoch: 1,
+        sessionId: 'sess-agy',
+        payload: {
+          tool: 'Run mcp_imcodes-memory_ask_user',
+          toolCallId: 'call_merged_invalid',
+          error: 'validation_failed',
+        },
+      },
+    ];
+
+    const { container } = render(
+      <ChatView events={mergedInlineEvents} loading={false} onAskAnswer={vi.fn(() => true)} />,
+    );
+    const askCards = container.querySelectorAll('.ask-question-timeline-card');
+    expect(askCards).toHaveLength(2);
+    expect(askCards[0]?.getAttribute('data-event-id')).toBe('tc-merged-inline-call');
+    expect(askCards[0]?.textContent).toContain('Merged inline target?');
+    expect(askCards[1]?.getAttribute('data-event-id')).toBe('tc-merged-detail-call');
+    expect(askCards[1]?.textContent).toContain('Merged result detail target?');
+
+    const regularRows = container.querySelectorAll('.chat-tool-command-row');
+    expect(regularRows).toHaveLength(1);
+    expect(regularRows[0]?.textContent).toContain('ask_user');
+    expect(container.querySelector('[data-event-id="tc-merged-invalid-call"].ask-question-timeline-card')).toBeNull();
+    expect(container.querySelector('.chat-tool-result-preview')?.textContent).toContain('validation_failed');
+  });
 });

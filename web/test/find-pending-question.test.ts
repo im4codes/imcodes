@@ -1,5 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import { AGENT_DELEGATION_SENDER_MARKER } from '@shared/agent-delegation.js';
+import { extractAskQuestionsFromToolCallPayload } from '@shared/ask-question-normalize.js';
 import { CHAT_MESSAGE_ORIGINS } from '@shared/chat-message-origin.js';
 import { CRON_RUN_TIMELINE } from '@shared/cron-types.js';
 import { PUSH_TIMELINE_EVENT_MAX_AGE_MS, TIMELINE_SUPPRESS_PUSH_FIELD } from '@shared/push-notifications.js';
@@ -746,5 +747,50 @@ describe('resolveAskQuestionAnswerMap', () => {
     };
     expect(findTrailingAskQuestion([inlineDirectExplicitInvalid])).toBeNull();
     expect(findTrailingAskQuestion([inlineWrapExplicitInvalid])).toBeNull();
+
+    // Merged tool.call with synthetic display `input` ("... ✓") + `_callPayloadInput`
+    const mergedWithInlineAndPlaceholder = {
+      eventId: 'evt-merged-inline-placeholder',
+      type: 'tool.call',
+      ts: 1_700_000_027_000,
+      payload: {
+        tool: `Run mcp_imcodes-memory_ask_user ${JSON.stringify({
+          questions: [{ question: 'Merged inline?', options: [{ label: 'Yes' }, { label: 'No' }] }],
+        })}`,
+        toolCallId: 'call_merged_inline_placeholder',
+        input: 'Host metadata only ✓',
+        _merged: true,
+        _callPayloadInput: { toolSummary: 'Host metadata only' },
+      },
+    };
+    const mergedWithResultDetail = {
+      eventId: 'evt-merged-result-detail',
+      type: 'tool.call',
+      ts: 1_700_000_028_000,
+      payload: {
+        tool: 'Run mcp_imcodes-memory_ask_user',
+        toolCallId: 'call_merged_result_detail',
+        input: '✓',
+        _merged: true,
+        _callPayloadInput: { toolSummary: 'Host metadata only' },
+        _resultDetail: {
+          input: {
+            questions: [{ question: 'Merged detail?', options: [{ label: 'Yes' }, { label: 'No' }] }],
+            toolSummary: 'Result summary',
+          },
+        },
+      },
+    };
+    expect(findTrailingAskQuestion([mergedWithInlineAndPlaceholder])).toBeNull();
+    expect(extractAskQuestionsFromToolCallPayload(mergedWithInlineAndPlaceholder.payload)).toHaveLength(1);
+    expect(extractAskQuestionsFromToolCallPayload(mergedWithResultDetail.payload)).toHaveLength(1);
+    expect(isAnyAskBoundaryEvent(mergedWithInlineAndPlaceholder)).toBe(true);
+    expect(isAnyAskBoundaryEvent(mergedWithResultDetail)).toBe(true);
+    const mergedSnap = collectHistoryAskQuestionSnapshot([
+      mergedWithInlineAndPlaceholder,
+      mergedWithResultDetail,
+    ]);
+    expect(mergedSnap.seenIdentities.has('tool:call_merged_inline_placeholder')).toBe(true);
+    expect(mergedSnap.seenIdentities.has('tool:call_merged_result_detail')).toBe(true);
   });
 });
