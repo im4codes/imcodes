@@ -721,4 +721,121 @@ describe('agy stale active-turn watchdog', () => {
     expect(await recoverAgyStalledSession({ name: config.sessionKey, agentType: 'agy-sdk' }, t0 + 900_000)).toBe(false);
     expect(sendSpy).toHaveBeenCalledTimes(3);
   });
+
+  it('recovers at 12m (not 20m) via real AgyAcpProvider.getActiveWorkSnapshot when ACP tool errors without a GENERIC transcript row', async () => {
+    const { AgyAcpProvider } = await import('../../src/agent/providers/agy-acp.js');
+    const t0 = 1_700_650_000_000;
+    const nowSpy = vi.spyOn(Date, 'now').mockReturnValue(t0);
+
+    const provider = new AgyAcpProvider();
+    const realSend = vi.fn(async () => {});
+    const realCancel = vi.fn(async () => {});
+    const acpSessionId = 'acp-err-watchdog-1';
+    const sessionKey = `${config.sessionKey}_real_acp_err`;
+
+    vi.spyOn(provider, 'connect').mockResolvedValue(undefined);
+    vi.spyOn(provider, 'createSession').mockImplementation(async () => {
+      const sessions = (provider as unknown as { sessions: Map<string, Record<string, unknown>> }).sessions;
+      sessions.set(sessionKey, {
+        routeId: sessionKey,
+        acpSessionId,
+        cwd: process.cwd(),
+        model: 'model-a',
+        promptInFlight: false,
+        replaying: false,
+        turnGeneration: 0,
+        settledGeneration: 0,
+        activePromptGenerations: new Set<number>(),
+        activePromptAdmissions: new Set<string>(),
+        pendingDeltas: '',
+        currentText: '',
+        currentMessageId: null,
+        toolCalls: new Map(),
+        emittedToolSignatures: new Map(),
+        lastStatusSignature: null,
+      });
+      (provider as unknown as { registerAcpRoute: (acpId: string, rId: string) => void }).registerAcpRoute(acpSessionId, sessionKey);
+      return sessionKey;
+    });
+    vi.spyOn(provider, 'send').mockImplementation(async (sid) => {
+      const sessions = (provider as unknown as { sessions: Map<string, Record<string, unknown>> }).sessions;
+      const st = sessions.get(sid);
+      if (st) st.promptInFlight = true;
+      await realSend(sid);
+    });
+    vi.spyOn(provider, 'cancel').mockImplementation(async (sid, opts) => {
+      await realCancel(sid, opts);
+    });
+    vi.spyOn(provider, 'notifyActiveDelegation').mockResolvedValue(AGENT_DELEGATION_NOTIFICATION_RESULTS.DELIVERED);
+
+    const realRuntime = new TransportSessionRuntime(provider, sessionKey);
+    runtimeRef.current = realRuntime;
+    await realRuntime.initialize({ sessionKey, sessionName: sessionKey, cwd: process.cwd(), agentId: 'agy-sdk' });
+
+    try {
+      expect(realRuntime.send('run remote check', 'cmd-acp-err')).toBe('sent');
+      await waitForSendCount(realSend, 1);
+      await flushDispatch();
+
+      const state = (provider as unknown as { sessions: Map<string, Record<string, unknown>> }).sessions.get(sessionKey)!;
+      (provider as unknown as { handleAgyTranscriptRow: (...args: unknown[]) => void }).handleAgyTranscriptRow(
+        sessionKey,
+        state,
+        acpSessionId,
+        {
+          step_index: 1,
+          type: 'PLANNER_RESPONSE',
+          status: 'RUNNING',
+          tool_calls: [{ name: 'mcp_imcodes-memory_exec_remote', args: { machine: 'm1', command: 'uname' } }],
+        },
+      );
+      const handleSessionUpdate = (provider as unknown as { handleSessionUpdate: (n: unknown) => void }).handleSessionUpdate.bind(provider);
+      handleSessionUpdate({
+        sessionId: acpSessionId,
+        update: {
+          sessionUpdate: 'tool_call',
+          toolCallId: 'call-exec-err-1',
+          title: 'MCP Tool exec_remote',
+          status: 'in_progress',
+          rawInput: { machine: 'm1', command: 'uname' },
+        },
+      });
+      expect(realRuntime.getDiagnosticSnapshot(t0).activeToolCount).toBe(1);
+
+      // ACP tool fails with validation_failed and Antigravity stalls silently without emitting a GENERIC row.
+      handleSessionUpdate({
+        sessionId: acpSessionId,
+        update: {
+          sessionUpdate: 'tool_call_update',
+          toolCallId: 'call-exec-err-1',
+          status: 'failed',
+        },
+      });
+      expect(realRuntime.getDiagnosticSnapshot(t0).activeToolCount).toBe(0);
+
+      // Human queues an active-turn steering message at 11m (would previously wedge until 20m if activeToolCount === 1).
+      const t11 = t0 + 11 * 60_000;
+      nowSpy.mockReturnValue(t11);
+      expect(realRuntime.send('follow up during stall', 'steer-after-acp-err', undefined, undefined, {
+        deliveryMode: MEMORY_MCP_SEND_DELIVERY_MODES.APPEND,
+        timelineCommitted: true,
+      })).toBe('queued');
+      for (let i = 0; i < 50 && realRuntime.getDiagnosticSnapshot(t11).unacknowledgedActiveAppendCount !== 1; i++) {
+        await flushDispatch();
+      }
+
+      // Below 12m: still protected.
+      expect(await recoverAgyStalledSession({ name: sessionKey, agentType: 'agy-sdk' }, t0 + 11 * 60_000 + 59_000)).toBe(false);
+      expect(realCancel).not.toHaveBeenCalled();
+
+      // At 12m (NOT delayed to 20m!): watchdog fires, cancels wedged turn, and replays unacked steering append.
+      const t12 = t0 + 12 * 60_000;
+      nowSpy.mockReturnValue(t12);
+      expect(await recoverAgyStalledSession({ name: sessionKey, agentType: 'agy-sdk' }, t12)).toBe(true);
+      expect(realCancel).toHaveBeenCalledWith(sessionKey, { origin: PROVIDER_CANCEL_ORIGINS.STALE_WATCHDOG });
+    } finally {
+      await realRuntime.kill().catch(() => {});
+      await provider.disconnect().catch(() => {});
+    }
+  });
 });

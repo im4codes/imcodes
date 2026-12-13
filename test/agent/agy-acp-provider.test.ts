@@ -6547,6 +6547,119 @@ describe('AG ACP _meta.antigravity.systemPrompt.append delivery', () => {
     nowSpy.mockRestore();
   });
 
+  it('settles agyNativeToolOrder on terminal ACP tool_call_update (completed/failed) without GENERIC row while keeping active tools open', async () => {
+    const { provider } = await setup();
+    const id = 'deck_test_agy_acp_settles_native_order';
+    await route(provider, id);
+    const state = (provider as any).sessions.get(id);
+    const nativeId = 'native-acp-settle';
+    state.acpSessionId = nativeId;
+    (provider as any).registerAcpRoute(nativeId, id);
+    const update = (upd: any) => (provider as any).handleSessionUpdate({ sessionId: nativeId, update: upd });
+
+    // 1) Counterexample: PLANNER_RESPONSE emits call_mcp_tool + read_file, ACP tool_call_update fails/completes
+    //    WITHOUT a matching GENERIC transcript row -> activeToolCount MUST drop to 0 (no phantom open_tool_call).
+    state.promptInFlight = true;
+    (provider as any).handleAgyTranscriptRow(id, state, nativeId, {
+      step_index: 10,
+      type: 'PLANNER_RESPONSE',
+      status: 'RUNNING',
+      tool_calls: [
+        { name: 'read_file', args: { Path: '/missing.txt' } },
+        { name: 'call_mcp_tool', args: { ServerName: 'imcodes-memory', ToolName: 'exec_remote', Arguments: { machine: 'm1', command: 'echo hi' } } },
+      ],
+    });
+    expect(provider.getActiveWorkSnapshot(id)).toMatchObject({
+      activeToolCount: 1,
+      busyReasons: expect.arrayContaining(['provider_wait', 'open_tool_call']),
+    });
+
+    update({
+      sessionUpdate: 'tool_call',
+      toolCallId: 'call-read-1',
+      title: 'read_file',
+      status: 'in_progress',
+      rawInput: { Path: '/missing.txt' },
+    });
+    update({
+      sessionUpdate: 'tool_call',
+      toolCallId: 'call-exec-1',
+      title: 'MCP Tool exec_remote',
+      status: 'in_progress',
+      rawInput: { machine: 'm1', command: 'echo hi' },
+    });
+    expect(provider.getActiveWorkSnapshot(id)?.activeToolCount).toBe(2);
+
+    // read_file fails via ACP with no GENERIC row -> exec_remote is still running (activeToolCount === 1).
+    update({
+      sessionUpdate: 'tool_call_update',
+      toolCallId: 'call-read-1',
+      status: 'failed',
+      content: [{ type: 'content', content: { type: 'text', text: 'file does not exist' } }],
+    });
+    expect(provider.getActiveWorkSnapshot(id)?.activeToolCount).toBe(1);
+    expect(provider.getActiveWorkSnapshot(id)?.busyReasons).toContain('open_tool_call');
+
+    // Duplicate terminal update for the same toolCallId must NOT settle the still-running exec_remote entry.
+    update({
+      sessionUpdate: 'tool_call_update',
+      toolCallId: 'call-read-1',
+      status: 'failed',
+    });
+    expect(provider.getActiveWorkSnapshot(id)?.activeToolCount).toBe(1);
+
+    // Now exec_remote also fails via ACP (validation_failed, no rawOutput, no GENERIC row) -> activeToolCount === 0!
+    update({
+      sessionUpdate: 'tool_call_update',
+      toolCallId: 'call-exec-1',
+      status: 'failed',
+      rawOutput: undefined,
+    });
+    expect(provider.getActiveWorkSnapshot(id)).toMatchObject({
+      activeToolCount: 0,
+      busyReasons: ['provider_wait'],
+    });
+    expect(provider.getActiveWorkSnapshot(id)?.busyReasons).not.toContain('open_tool_call');
+
+    // 2) Out-of-order: ACP tool_call_update (failed) arrives BEFORE PLANNER_RESPONSE pushes [run_command, mcp_imcodes-memory_exec_remote].
+    //    MCP Tool exec_remote settles only its matching entry; run_command stays active until settled.
+    (provider as any).handleAgyTranscriptRow(id, state, nativeId, {
+      step_index: 11,
+      type: 'PLANNER_RESPONSE',
+      status: 'DONE',
+      content: 'ok',
+    });
+    update({
+      sessionUpdate: 'tool_call',
+      toolCallId: 'call-early-exec',
+      title: 'MCP Tool exec_remote',
+      status: 'failed',
+      rawInput: { command: 'ls' },
+    });
+    (provider as any).handleAgyTranscriptRow(id, state, nativeId, {
+      step_index: 12,
+      type: 'PLANNER_RESPONSE',
+      status: 'RUNNING',
+      tool_calls: [
+        { name: 'run_command', args: { CommandLine: 'sleep 10' } },
+        { name: 'mcp_imcodes-memory_exec_remote', args: { command: 'ls' } },
+      ],
+    });
+    expect(provider.getActiveWorkSnapshot(id)?.activeToolCount).toBe(1);
+    expect(provider.getActiveWorkSnapshot(id)?.busyReasons).toContain('open_tool_call');
+
+    // Once run_command finishes via ACP (without GENERIC row), activeToolCount drops to 0.
+    update({
+      sessionUpdate: 'tool_call',
+      toolCallId: 'call-bash-2',
+      title: 'run_command',
+      status: 'completed',
+      rawOutput: 'done',
+    });
+    expect(provider.getActiveWorkSnapshot(id)?.activeToolCount).toBe(0);
+    expect(provider.getActiveWorkSnapshot(id)?.busyReasons).not.toContain('open_tool_call');
+  });
+
   it('unwedges ordinary non-watchdog cancel when ACP child ignores session/cancel and recovers on next send (P0-1)', async () => {
     resetTransportQueueStoreForTests();
     vi.stubEnv('IMCODES_ACP_CANCEL_GRACE_MS', '120');

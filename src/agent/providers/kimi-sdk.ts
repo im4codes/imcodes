@@ -398,8 +398,10 @@ interface KimiSdkSessionState {
   agyBridges?: Map<string, AgyTranscriptBridge>;
   agyPendingNativeTools?: Map<string, ToolCallEvent>;
   agyConsumedNativeTools?: Set<string>;
-  agyNativeToolOrder?: Array<{name:string;input:unknown;step:number;index:number}>;
-  agyRecentAcpOutputs?: Array<{normalizedName:string;output:string}>;
+  agyNativeToolOrder?: AgyNativeOrderEntry[];
+  agySettledAcpToolCallIds?: Set<string>;
+  agyUnmatchedAcpSettlements?: AgyUnmatchedAcpSettlement[];
+  agyRecentAcpOutputs?: Array<{normalizedName:string;title?:string;output:string}>;
   agyReactive?: boolean;
   agyReactiveSinceMs?: number;
   agyReactiveLastActivityAt?: number;
@@ -916,7 +918,7 @@ export class KimiSdkProvider implements TransportProvider {
       .filter((tool) => tool.status === 'pending' || tool.status === 'in_progress').length;
     const hasNativeRunningTool = this.id === AGY_SDK_PROVIDER_ID
       && state.promptInFlight
-      && (state.agyNativeToolOrder?.some((entry) => !isAgyInteractiveTool(entry.name)) ?? false);
+      && (state.agyNativeToolOrder?.some((entry) => !entry.acpSettled && !isAgyInteractiveTool(entry.name)) ?? false);
     const activeToolCount = hasNativeRunningTool ? Math.max(acpActiveToolCount, 1) : acpActiveToolCount;
     const orphanToolCount = !state.promptInFlight && !state.replaying && pendingApprovalCount === 0
       ? acpActiveToolCount
@@ -1282,7 +1284,8 @@ export class KimiSdkProvider implements TransportProvider {
     state.agyForeground?.clear();
     if (state.agyForeground) state.agyForeground.authoritative = !!nativeAuthority;
     state.agyProvisionalAutoMessageId = undefined;
-    state.agyPendingNativeTools?.clear(); state.agyConsumedNativeTools?.clear(); state.agyNativeToolOrder = [];
+    state.agyPendingNativeTools?.clear(); state.agyConsumedNativeTools?.clear();
+    clearAgyNativeToolOrder(state);
     state.agyRecentAcpOutputs = [];
   }
 
@@ -1819,7 +1822,7 @@ export class KimiSdkProvider implements TransportProvider {
       this.useAgyNativeOutput(state);
     }
     if (row.type === 'USER_INPUT') {
-      state.agyNativeToolOrder = [];
+      clearAgyNativeToolOrder(state);
     }
     if (row.type === 'PLANNER_RESPONSE') {
       if (row.tool_calls?.length) {
@@ -1829,11 +1832,16 @@ export class KimiSdkProvider implements TransportProvider {
           }
           this.useAgyNativeOutput(state);
         }
-        for (const [index,call] of row.tool_calls.entries()) (state.agyNativeToolOrder ??= []).push({name:call.name ?? '',input:call.args,step:row.step_index,index});
+        const newEntries: AgyNativeOrderEntry[] = [];
+        for (const [index, call] of row.tool_calls.entries()) {
+          newEntries.push({ name: call.name ?? '', input: call.args, step: row.step_index, index });
+        }
+        consumeUnmatchedAcpSettlementsForNativeBatch(state, newEntries);
+        (state.agyNativeToolOrder ??= []).push(...newEntries);
       } else {
         // Final response without tool_calls closes the tool batch so skipped/errored
         // tool calls from an earlier step cannot misalign future GENERIC rows.
-        state.agyNativeToolOrder = [];
+        clearAgyNativeToolOrder(state);
       }
     }
     if (row.type === 'GENERIC' && (row.content || row.status !== 'RUNNING')) {
@@ -3367,7 +3375,7 @@ export class KimiSdkProvider implements TransportProvider {
     this.steeringRunTerminals.set(state, { terminal, complete });
     if (this.id === AGY_SDK_PROVIDER_ID) (state.agyForeground ??= new AgyForegroundOwnership()).beginTurn();
     state.promptInFlight = true;
-    state.agyNativeToolOrder = [];
+    clearAgyNativeToolOrder(state);
     state.agyTurnStartedAtMs = Date.now();
     state.promptSubmittedGeneration = null;
     (state.activePromptGenerations ??= new Set()).add(generation);
@@ -4383,7 +4391,7 @@ export class KimiSdkProvider implements TransportProvider {
       this.clearCancelGraceTimer(state);
     }
     if (!state.promptInFlight) {
-      state.agyNativeToolOrder = [];
+      clearAgyNativeToolOrder(state);
       if (
         steeringFailure !== undefined
         || stopReason === 'cancelled'
@@ -5032,8 +5040,21 @@ export class KimiSdkProvider implements TransportProvider {
       });
       if (normalizedStatus !== 'running' && outputValue !== undefined && !isAgySubagentTool(merged.title)) {
         const recent = state.agyRecentAcpOutputs ??= [];
-        recent.push({ normalizedName: normalizeAgyToolName(merged.title), output: outputValue });
+        recent.push({ normalizedName: normalizeAgyToolName(merged.title), title: merged.title, output: outputValue });
         if (recent.length > 32) recent.splice(0, recent.length - 32);
+      }
+      if (
+        normalizedStatus !== 'running'
+        && merged.kind !== 'plan'
+        && !isAgyInteractiveTool(merged.title)
+        && !state.agySettledAcpToolCallIds?.has(merged.toolCallId)
+      ) {
+        (state.agySettledAcpToolCallIds ??= new Set()).add(merged.toolCallId);
+        recordAcpToolSettlement(state, {
+          title: merged.title,
+          rawInput: merged.rawInput,
+          isSubagent: isAgySubagentTool(merged.title),
+        });
       }
       if (isAgySubagentTool(merged.title) && !state.agyConsumedNativeTools?.has(agEvt.id)) {
         (state.agyPendingNativeTools ??= new Map()).set(agEvt.id, agEvt);
@@ -6444,6 +6465,107 @@ interface AgyNativeOrderEntry {
   input: unknown;
   step: number;
   index: number;
+  acpSettled?: boolean;
+}
+
+interface AgyUnmatchedAcpSettlement {
+  title: string;
+  rawInput?: unknown;
+  isSubagent: boolean;
+}
+
+function clearAgyNativeToolOrder(state: KimiSdkSessionState): void {
+  state.agyNativeToolOrder = [];
+  state.agySettledAcpToolCallIds?.clear();
+  state.agyUnmatchedAcpSettlements = [];
+}
+
+function normalizeAgyAcpDisplayTitle(title: string): string {
+  return normalizeAgyToolName(title.trim().replace(/^MCP\s+Tool\s+/i, ''));
+}
+
+function getAgyNativeToolCandidateNames(entry: AgyNativeOrderEntry): string[] {
+  const names = new Set<string>();
+  const norm = normalizeAgyToolName(entry.name);
+  if (norm) names.add(norm);
+  if (entry.name.startsWith('mcp_')) {
+    const parts = entry.name.split('_');
+    if (parts.length >= 3) {
+      const toolSuffix = normalizeAgyToolName(parts.slice(2).join('_'));
+      if (toolSuffix) names.add(toolSuffix);
+    }
+  }
+  if (norm === 'callmcptool' && entry.input && typeof entry.input === 'object' && !Array.isArray(entry.input)) {
+    const toolName = (entry.input as Record<string, unknown>).ToolName;
+    if (typeof toolName === 'string' && toolName.trim()) {
+      const inner = normalizeAgyToolName(toolName);
+      if (inner) names.add(inner);
+    }
+  }
+  return [...names];
+}
+
+function doesAcpTitleMatchNativeEntry(title: string, entry: AgyNativeOrderEntry): boolean {
+  const titleNorm = normalizeAgyToolName(title);
+  const titleStripped = normalizeAgyAcpDisplayTitle(title);
+  if (!titleNorm && !titleStripped) return false;
+  return getAgyNativeToolCandidateNames(entry).some((candidate) => candidate === titleNorm || candidate === titleStripped);
+}
+
+function hasMatchingAgyToolInput(entryInput: unknown, acpRawInput: unknown): boolean {
+  if (acpRawInput === undefined) return false;
+  const acpJson = stableJson(acpRawInput);
+  if (!acpJson || acpJson === '{}' || acpJson === 'null') return false;
+  if (stableJson(entryInput) === acpJson) return true;
+  if (entryInput && typeof entryInput === 'object' && !Array.isArray(entryInput)) {
+    const innerArgs = (entryInput as Record<string, unknown>).Arguments;
+    if (innerArgs !== undefined && stableJson(innerArgs) === acpJson) return true;
+  }
+  return false;
+}
+
+function scoreAgySettlementMatch(entry: AgyNativeOrderEntry, settlement: AgyUnmatchedAcpSettlement): 0 | 1 | 2 | 3 {
+  if (isAgyInteractiveTool(entry.name) || isAgySubagentTool(entry.name) !== settlement.isSubagent) return 0;
+  if (hasMatchingAgyToolInput(entry.input, settlement.rawInput)) return 3;
+  if (doesAcpTitleMatchNativeEntry(settlement.title, entry)) return 2;
+  return 1;
+}
+
+function recordAcpToolSettlement(state: KimiSdkSessionState, settlement: AgyUnmatchedAcpSettlement): void {
+  let bestEntry: AgyNativeOrderEntry | undefined;
+  let bestScore = 0;
+  for (const entry of state.agyNativeToolOrder ?? []) {
+    if (entry.acpSettled) continue;
+    const score = scoreAgySettlementMatch(entry, settlement);
+    if (score > bestScore) {
+      bestEntry = entry;
+      bestScore = score;
+      if (score === 3) break;
+    }
+  }
+  if (bestEntry) {
+    bestEntry.acpSettled = true;
+    return;
+  }
+  const unmatched = state.agyUnmatchedAcpSettlements ??= [];
+  unmatched.push(settlement);
+  if (unmatched.length > 32) unmatched.splice(0, unmatched.length - 32);
+}
+
+function consumeUnmatchedAcpSettlementsForNativeBatch(state: KimiSdkSessionState, entries: AgyNativeOrderEntry[]): void {
+  const unmatched = state.agyUnmatchedAcpSettlements;
+  if (!unmatched?.length || !entries.length) return;
+  for (const minScore of [3, 2, 1] as const) {
+    if (!unmatched.length) break;
+    for (const entry of entries) {
+      if (entry.acpSettled || isAgyInteractiveTool(entry.name)) continue;
+      const idx = unmatched.findIndex((s) => scoreAgySettlementMatch(entry, s) >= minScore);
+      if (idx >= 0) {
+        unmatched.splice(idx, 1);
+        entry.acpSettled = true;
+      }
+    }
+  }
 }
 
 function findMatchingPendingSubagent(
@@ -6506,7 +6628,10 @@ function matchAgyGenericRowToNativeTool(
     const recentIdx = recent.findIndex((item) => item.output === content);
     if (recentIdx >= 0) {
       const matched = recent.splice(recentIdx, 1)[0];
-      const orderIdx = order.findIndex((entry) => normalizeAgyToolName(entry.name) === matched.normalizedName);
+      let orderIdx = order.findIndex((entry) => normalizeAgyToolName(entry.name) === matched.normalizedName);
+      if (orderIdx < 0 && matched.title) {
+        orderIdx = order.findIndex((entry) => doesAcpTitleMatchNativeEntry(matched.title!, entry));
+      }
       if (orderIdx >= 0) return { orderEntry: order.splice(orderIdx, 1)[0] };
     }
   }
