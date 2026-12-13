@@ -994,6 +994,7 @@ struct LinuxDesktopSessionPlan {
     wayland_display: Option<String>,
     xdg_runtime_dir: Option<String>,
     clear_inherited_display_env: bool,
+    managed_display_selected: bool,
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -1030,6 +1031,7 @@ fn resolve_linux_desktop_session_with<FLookupUid, FLookupName, FHostUser>(
     env_wayland: Option<&str>,
     env_xdg_runtime_dir: Option<&str>,
     managed_display: Option<u32>,
+    managed_user: Option<&str>,
     x11_sockets: &[LinuxX11SocketInfo],
     run_user_sessions: &[LinuxRunUserSessionInfo],
     bound_user: Option<&str>,
@@ -1048,18 +1050,25 @@ where
     if !is_root {
         let user = lookup_uid(current_uid);
         let display = env_display_clean.map(ToString::to_string).or_else(|| {
-            x11_sockets
-                .iter()
-                .find(|s| s.uid == current_uid && s.accessible)
+            managed_display
+                .and_then(|m| {
+                    x11_sockets
+                        .iter()
+                        .find(|s| s.display_num == m && s.accessible)
+                })
                 .or_else(|| {
-                    managed_display.and_then(|m| {
-                        x11_sockets
-                            .iter()
-                            .find(|s| s.display_num == m && s.accessible)
-                    })
+                    x11_sockets
+                        .iter()
+                        .find(|s| s.uid == current_uid && s.accessible)
                 })
                 .or_else(|| x11_sockets.iter().find(|s| s.accessible))
                 .map(|s| format!(":{}", s.display_num))
+        });
+        let managed_display_selected = managed_display.is_some_and(|m| {
+            display
+                .as_deref()
+                .and_then(parse_x11_display_number)
+                == Some(m)
         });
         let sess = run_user_sessions.iter().find(|s| s.uid == current_uid);
         let wayland_display = env_wayland_clean
@@ -1076,12 +1085,14 @@ where
             wayland_display,
             xdg_runtime_dir,
             clear_inherited_display_env: false,
+            managed_display_selected,
         });
     }
 
     // Helper: pick an X11 socket + matching Wayland/XDG info belonging strictly to the SAME UID.
     let session_for_uid_and_x11 = |prof: crate::remote_desktop::linux_desktop::LinuxDesktopUserProfile,
-                                   disp: Option<String>|
+                                   disp: Option<String>,
+                                   managed_display_selected: bool|
      -> LinuxDesktopSessionPlan {
         let sess = run_user_sessions.iter().find(|s| s.uid == prof.uid);
         let wayland = env_wayland_clean
@@ -1096,25 +1107,89 @@ where
             wayland_display: wayland,
             xdg_runtime_dir: xdg,
             clear_inherited_display_env: true,
+            managed_display_selected,
         }
     };
 
+    // Resolve the target non-root user for an accessible root-owned managed X11 display (:99).
+    let resolve_managed_root_display_user =
+        || -> Option<crate::remote_desktop::linux_desktop::LinuxDesktopUserProfile> {
+            if let Some(m_user) = managed_user
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && *s != "root")
+            {
+                if let Some(prof) = lookup_name(m_user).filter(|p| p.uid > 0 && p.uid < 65534) {
+                    return Some(prof);
+                }
+            }
+            if let Some(b_user) = bound_user
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && *s != "root")
+            {
+                if let Some(prof) = lookup_name(b_user).filter(|p| p.uid > 0 && p.uid < 65534) {
+                    return Some(prof);
+                }
+            }
+            let human_sessions: Vec<&LinuxRunUserSessionInfo> = run_user_sessions
+                .iter()
+                .filter(|s| (1000..65534).contains(&s.uid))
+                .collect();
+            if human_sessions.len() == 1 {
+                if let Some(prof) =
+                    lookup_uid(human_sessions[0].uid).filter(|p| p.uid > 0 && p.uid < 65534)
+                {
+                    return Some(prof);
+                }
+            }
+            if let Some(h_user) = host_unambiguous_user() {
+                if let Some(prof) = lookup_name(&h_user).filter(|p| p.uid > 0 && p.uid < 65534) {
+                    return Some(prof);
+                }
+            }
+            for fallback in [
+                crate::remote_desktop::linux_desktop::LINUX_FALLBACK_DESKTOP_USER,
+                "nobody",
+            ] {
+                if let Some(prof) = lookup_name(fallback).filter(|p| p.uid > 0) {
+                    return Some(prof);
+                }
+            }
+            None
+        };
+
     // 1. Explicit DISPLAY in environment: MUST resolve X socket matching THAT exact display AND
     // bind to THAT display's non-root owner (never fall back to another user's X socket or UID).
+    // A root-owned socket is only permitted when it explicitly matches an accessible managed display.
     if let Some(raw_disp) = env_display_clean {
         let Some(num) = parse_x11_display_number(raw_disp) else {
             return Err("linux_no_active_desktop_user");
         };
-        let Some(sock) = x11_sockets
+        let is_managed = managed_display == Some(num);
+        if let Some(sock) = x11_sockets
             .iter()
             .find(|s| s.display_num == num && s.uid > 0 && s.uid < 65534)
-        else {
-            return Err("linux_no_active_desktop_user");
-        };
-        let Some(prof) = lookup_uid(sock.uid).filter(|p| p.uid > 0 && p.uid < 65534) else {
-            return Err("linux_no_active_desktop_user");
-        };
-        return Ok(session_for_uid_and_x11(prof, Some(format!(":{num}"))));
+        {
+            let Some(prof) = lookup_uid(sock.uid).filter(|p| p.uid > 0 && p.uid < 65534) else {
+                return Err("linux_no_active_desktop_user");
+            };
+            return Ok(session_for_uid_and_x11(
+                prof,
+                Some(format!(":{num}")),
+                is_managed,
+            ));
+        }
+        if is_managed {
+            if let Some(_sock) = x11_sockets
+                .iter()
+                .find(|s| s.display_num == num && s.uid == 0 && s.accessible)
+            {
+                let Some(prof) = resolve_managed_root_display_user() else {
+                    return Err("linux_no_active_desktop_user");
+                };
+                return Ok(session_for_uid_and_x11(prof, Some(format!(":{num}")), true));
+            }
+        }
+        return Err("linux_no_active_desktop_user");
     }
 
     // 2. Explicit WAYLAND_DISPLAY in environment: disambiguate identically named sockets via
@@ -1202,31 +1277,42 @@ where
             wayland_display: Some(wl_socket_name.to_string()),
             xdg_runtime_dir: Some(format!("/run/user/{}", sess.uid)),
             clear_inherited_display_env: true,
+            managed_display_selected: false,
         });
     }
 
     // 3. No DISPLAY/WAYLAND preset: resolve coherent active X11 socket + user together.
-    let valid_x11: Vec<&LinuxX11SocketInfo> = x11_sockets
-        .iter()
-        .filter(|s| s.uid > 0 && s.uid < 65534)
-        .collect();
-    if !valid_x11.is_empty() {
-        let pool: Vec<&LinuxX11SocketInfo> = if valid_x11.iter().any(|s| s.accessible) {
-            valid_x11.iter().copied().filter(|s| s.accessible).collect()
-        } else {
-            valid_x11
-        };
-
-        // 3a. Managed desktop display marker (:99 etc.) if present in valid sockets.
-        if let Some(m_num) = managed_display {
-            if let Some(sock) = pool.iter().find(|s| s.display_num == m_num) {
-                if let Some(prof) = lookup_uid(sock.uid) {
-                    return Ok(session_for_uid_and_x11(prof, Some(format!(":{}", sock.display_num))));
-                }
-            }
+    // 3a. Accessible managed desktop display (:99 etc.) first — including root-owned Xvfb sockets.
+    if let Some(m_num) = managed_display {
+        if let Some(sock) = x11_sockets
+            .iter()
+            .find(|s| s.display_num == m_num && s.accessible)
+        {
+            let prof = if sock.uid > 0 && sock.uid < 65534 {
+                lookup_uid(sock.uid).filter(|p| p.uid > 0 && p.uid < 65534)
+            } else if sock.uid == 0 {
+                resolve_managed_root_display_user()
+            } else {
+                None
+            };
+            let Some(prof) = prof else {
+                return Err("linux_no_active_desktop_user");
+            };
+            return Ok(session_for_uid_and_x11(
+                prof,
+                Some(format!(":{}", sock.display_num)),
+                true,
+            ));
         }
+    }
 
-        // 3b. Explicit bound_user owning an active X socket.
+    // 3b. Accessible non-root X11 sockets only (never pick dead inaccessible sockets).
+    let pool: Vec<&LinuxX11SocketInfo> = x11_sockets
+        .iter()
+        .filter(|s| s.accessible && s.uid > 0 && s.uid < 65534)
+        .collect();
+    if !pool.is_empty() {
+        // Explicit bound_user owning an active X socket.
         let bound_prof = bound_user
             .map(str::trim)
             .filter(|s| !s.is_empty() && *s != "root")
@@ -1234,11 +1320,15 @@ where
             .filter(|p| p.uid > 0 && p.uid < 65534);
         if let Some(ref b) = bound_prof {
             if let Some(sock) = pool.iter().find(|s| s.uid == b.uid) {
-                return Ok(session_for_uid_and_x11(b.clone(), Some(format!(":{}", sock.display_num))));
+                return Ok(session_for_uid_and_x11(
+                    b.clone(),
+                    Some(format!(":{}", sock.display_num)),
+                    false,
+                ));
             }
         }
 
-        // 3c. Prefer real human UIDs (1000..65534) over system greeter UIDs (<1000).
+        // Prefer real human UIDs (1000..65534) over system greeter UIDs (<1000).
         let human_socks: Vec<&LinuxX11SocketInfo> = pool
             .iter()
             .copied()
@@ -1256,7 +1346,11 @@ where
             let uid = distinct_uids[0];
             if let Some(prof) = lookup_uid(uid) {
                 let sock = target_socks.iter().find(|s| s.uid == uid).unwrap();
-                return Ok(session_for_uid_and_x11(prof, Some(format!(":{}", sock.display_num))));
+                return Ok(session_for_uid_and_x11(
+                    prof,
+                    Some(format!(":{}", sock.display_num)),
+                    false,
+                ));
             }
         }
 
@@ -1264,7 +1358,7 @@ where
         return Err("linux_no_active_desktop_user");
     }
 
-    // 4. Wayland-only sessions (no non-root X11 sockets).
+    // 4. Wayland-only sessions (no active X11 sockets).
     let wl_sessions: Vec<&LinuxRunUserSessionInfo> = run_user_sessions
         .iter()
         .filter(|s| (1000..65534).contains(&s.uid) && !s.wayland_sockets.is_empty())
@@ -1283,6 +1377,7 @@ where
                     wayland_display: sess.wayland_sockets.first().cloned(),
                     xdg_runtime_dir: Some(format!("/run/user/{}", sess.uid)),
                     clear_inherited_display_env: true,
+                    managed_display_selected: false,
                 });
             }
         }
@@ -1295,6 +1390,7 @@ where
                     wayland_display: sess.wayland_sockets.first().cloned(),
                     xdg_runtime_dir: Some(format!("/run/user/{}", sess.uid)),
                     clear_inherited_display_env: true,
+                    managed_display_selected: false,
                 });
             }
         }
@@ -1320,6 +1416,7 @@ where
                     wayland_display: None,
                     xdg_runtime_dir: None,
                     clear_inherited_display_env: true,
+                    managed_display_selected: false,
                 });
             }
         }
@@ -1340,6 +1437,7 @@ where
                 display: None,
                 wayland_display: None,
                 clear_inherited_display_env: true,
+                managed_display_selected: false,
             });
         }
     }
@@ -1354,6 +1452,7 @@ where
                 display: None,
                 wayland_display: None,
                 clear_inherited_display_env: true,
+                managed_display_selected: false,
             });
         }
     }
@@ -1368,6 +1467,7 @@ where
                 display: None,
                 wayland_display: None,
                 clear_inherited_display_env: true,
+                managed_display_selected: false,
             });
         }
     }
@@ -1384,8 +1484,9 @@ async fn resolve_linux_desktop_context(
     use crate::local_panel_window::detect_wayland_sockets_in_dir;
     use crate::remote_desktop::ipc::{
         accessible_x11_display_numbers, list_x11_display_numbers,
-        read_managed_linux_desktop_display_number, LINUX_DESKTOP_DISPLAY_MARKER_PATH,
-        LINUX_DESKTOP_SESSION_SCRIPT_PATH, X11_SOCKET_DIR,
+        read_managed_linux_desktop_display_number, read_managed_linux_desktop_unit,
+        LINUX_DESKTOP_DISPLAY_MARKER_PATH, LINUX_DESKTOP_SESSION_SCRIPT_PATH,
+        LINUX_DESKTOP_SESSION_SERVICE_PATH, LINUX_RUNTIME_ROOT_DIR, X11_SOCKET_DIR,
     };
     use crate::remote_desktop::linux_desktop::LinuxDesktopUserProfile;
     use std::os::unix::fs::MetadataExt;
@@ -1475,6 +1576,9 @@ async fn resolve_linux_desktop_context(
         Some(Path::new(LINUX_DESKTOP_DISPLAY_MARKER_PATH)),
         Some(Path::new(LINUX_DESKTOP_SESSION_SCRIPT_PATH)),
     );
+    let managed_unit = read_managed_linux_desktop_unit(Some(Path::new(
+        LINUX_DESKTOP_SESSION_SERVICE_PATH,
+    )));
 
     let plan = resolve_linux_desktop_session_with(
         is_root,
@@ -1485,6 +1589,7 @@ async fn resolve_linux_desktop_context(
         env_wayland.as_deref(),
         env_xdg_runtime_dir.as_deref(),
         managed_display,
+        managed_unit.as_ref().map(|u| u.user.as_str()),
         &x11_sockets,
         &run_user_sessions,
         bound_user,
@@ -1507,29 +1612,57 @@ async fn resolve_linux_desktop_context(
             env.insert("LOGNAME".to_string(), u.name.clone());
             env.insert("HOME".to_string(), u.home.clone());
         }
-        if let Some(ref xdg) = plan.xdg_runtime_dir {
+        let managed_xdg = if plan.managed_display_selected {
+            managed_unit.as_ref().and_then(|unit| {
+                let candidate = Path::new(LINUX_RUNTIME_ROOT_DIR).join(&unit.runtime_dir_name);
+                let link_meta = std::fs::symlink_metadata(&candidate).ok()?;
+                if !link_meta.file_type().is_symlink()
+                    && link_meta.is_dir()
+                    && link_meta.uid() == u.uid
+                {
+                    Some(candidate.to_string_lossy().into_owned())
+                } else {
+                    None
+                }
+            })
+        } else {
+            None
+        };
+        let effective_xdg = managed_xdg.or_else(|| plan.xdg_runtime_dir.clone());
+        if let Some(ref xdg) = effective_xdg {
             if Path::new(xdg).is_dir() {
                 env.insert("XDG_RUNTIME_DIR".to_string(), xdg.clone());
-                let bus = Path::new(xdg).join("bus");
-                if bus.exists() {
-                    env.insert(
-                        "DBUS_SESSION_BUS_ADDRESS".to_string(),
-                        format!("unix:path={}", bus.display()),
-                    );
-                }
             }
+        }
+        let xdg_bus = effective_xdg
+            .as_deref()
+            .map(|xdg| Path::new(xdg).join("bus"))
+            .filter(|p| p.exists());
+        let user_bus = PathBuf::from(format!("/run/user/{}/bus", u.uid));
+        if let Some(bus) = xdg_bus.or_else(|| user_bus.exists().then_some(user_bus)) {
+            env.insert(
+                "DBUS_SESSION_BUS_ADDRESS".to_string(),
+                format!("unix:path={}", bus.display()),
+            );
         }
         if plan.display.is_some()
             && (plan.clear_inherited_display_env || env.get("XAUTHORITY").is_none_or(|s| s.trim().is_empty()))
         {
             let home_xauth = Path::new(&u.home).join(".Xauthority");
+            let xdg_xauth = env
+                .get("XDG_RUNTIME_DIR")
+                .map(|xdg| Path::new(xdg).join("Xauthority"))
+                .filter(|p| p.is_file());
+            let run_user_xauth = PathBuf::from(format!("/run/user/{}/Xauthority", u.uid));
             if home_xauth.is_file() {
                 env.insert("XAUTHORITY".to_string(), home_xauth.to_string_lossy().into_owned());
-            } else if let Some(xdg) = env.get("XDG_RUNTIME_DIR") {
-                let rt_xauth = Path::new(xdg).join("Xauthority");
-                if rt_xauth.is_file() {
-                    env.insert("XAUTHORITY".to_string(), rt_xauth.to_string_lossy().into_owned());
-                }
+            } else if let Some(rt_xauth) = xdg_xauth {
+                env.insert("XAUTHORITY".to_string(), rt_xauth.to_string_lossy().into_owned());
+            } else if run_user_xauth.is_file() {
+                env.insert(
+                    "XAUTHORITY".to_string(),
+                    run_user_xauth.to_string_lossy().into_owned(),
+                );
             }
         }
     }
@@ -2418,7 +2551,6 @@ fn browser_executable_candidates(args: &Map<String, Value>) -> Vec<String> {
                 "/usr/bin/chromium-browser".to_string(),
                 "chromium".to_string(),
                 "chromium-browser".to_string(),
-                "/snap/bin/chromium".to_string(),
             ]);
         }
         if wants("msedge") {
@@ -2462,18 +2594,445 @@ fn find_in_path(bin: &str) -> Option<PathBuf> {
     None
 }
 
-fn first_existing_browser(args: &Map<String, Value>) -> Result<PathBuf, &'static str> {
-    for candidate in browser_executable_candidates(args) {
-        let has_sep = candidate.contains('/') || candidate.contains('\\');
-        if has_sep {
-            let p = PathBuf::from(&candidate);
-            if is_executable_file(&p) {
-                return Ok(p);
-            }
-        } else if let Some(found) = find_in_path(&candidate) {
-            return Ok(found);
+#[cfg(all(unix, any(target_os = "linux", test)))]
+const SNAP_WRAPPER_MARKERS: &[&str] = &[
+    "/snap/bin/",
+    "/usr/bin/snap",
+    "snap run",
+    "snap install",
+    "chromium snap",
+    "firefox snap",
+    "transitional package",
+];
+
+#[cfg(all(unix, any(target_os = "linux", test)))]
+const MAX_SNAP_SYMLINK_HOPS: usize = 16;
+
+#[cfg(all(unix, any(target_os = "linux", test)))]
+fn matches_snap_path(candidate: &Path) -> bool {
+    let s = candidate.to_string_lossy();
+    s.starts_with("/snap/")
+        || s.starts_with("/var/lib/snapd/snap/")
+        || s == "/usr/bin/snap"
+        || candidate.file_name().and_then(|n| n.to_str()) == Some("snap")
+}
+
+#[cfg(all(unix, any(target_os = "linux", test)))]
+fn is_linux_snap_browser_wrapper(candidate: &Path) -> bool {
+    let raw = candidate.to_string_lossy();
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let normalized = Path::new(trimmed);
+    if matches_snap_path(normalized) {
+        return true;
+    }
+
+    let mut current = if normalized.is_absolute() {
+        normalized.to_path_buf()
+    } else {
+        let base = std::env::current_dir()
+            .ok()
+            .and_then(|d| std::fs::canonicalize(&d).ok().or(Some(d)))
+            .unwrap_or_else(|| PathBuf::from("."));
+        base.join(normalized)
+    };
+    let mut visited = HashSet::new();
+    for _ in 0..MAX_SNAP_SYMLINK_HOPS {
+        if matches_snap_path(&current) {
+            return true;
+        }
+        let parent_dir = current.parent().unwrap_or_else(|| Path::new("/"));
+        let real_parent =
+            std::fs::canonicalize(parent_dir).unwrap_or_else(|_| parent_dir.to_path_buf());
+        let canonical_entry = if let Some(name) = current.file_name() {
+            real_parent.join(name)
+        } else {
+            real_parent.clone()
+        };
+        if matches_snap_path(&canonical_entry) {
+            return true;
+        }
+        if !visited.insert(canonical_entry.clone()) {
+            break;
+        }
+        let Ok(link_meta) = std::fs::symlink_metadata(&canonical_entry) else {
+            break;
+        };
+        if !link_meta.file_type().is_symlink() {
+            break;
+        }
+        let Ok(raw_target) = std::fs::read_link(&canonical_entry) else {
+            break;
+        };
+        let next = if raw_target.is_absolute() {
+            raw_target
+        } else {
+            real_parent.join(raw_target)
+        };
+        if matches_snap_path(&next) {
+            return true;
+        }
+        current = next;
+    }
+
+    if let Ok(resolved) = std::fs::canonicalize(normalized) {
+        if matches_snap_path(&resolved) {
+            return true;
         }
     }
+
+    if let Ok(meta) = std::fs::metadata(normalized) {
+        if meta.is_file() && meta.len() <= 32 * 1024 {
+            if let Ok(mut f) = std::fs::File::open(normalized) {
+                use std::io::Read as _;
+                let limit = (meta.len() as usize).min(4096);
+                let mut buf = vec![0u8; limit];
+                if let Ok(n) = f.read(&mut buf) {
+                    if n >= 2 && buf[0] == b'#' && buf[1] == b'!' {
+                        let head = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+                        if SNAP_WRAPPER_MARKERS.iter().any(|m| head.contains(m)) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    false
+}
+
+#[cfg(all(unix, any(target_os = "linux", test)))]
+fn is_usable_linux_auto_browser(candidate: &Path) -> bool {
+    is_executable_file(candidate) && !is_linux_snap_browser_wrapper(candidate)
+}
+
+#[cfg(all(unix, any(target_os = "linux", test)))]
+fn is_trusted_owner(uid: u32, trusted_uid: Option<u32>) -> bool {
+    match trusted_uid {
+        None => true,
+        Some(0) => uid == 0,
+        Some(t) => uid == t || uid == 0,
+    }
+}
+
+#[cfg(all(unix, any(target_os = "linux", test)))]
+fn ancestors_are_safe(start_path: &Path, trusted_uid: Option<u32>, strict_from: bool) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let mut current = start_path;
+    loop {
+        let Ok(st) = std::fs::symlink_metadata(current) else {
+            return false;
+        };
+        if !is_trusted_owner(st.uid(), trusted_uid) {
+            return false;
+        }
+        let has_group_or_world_write = (st.mode() & 0o022) != 0;
+        let is_root_sticky_temp = !strict_from && st.uid() == 0 && (st.mode() & 0o1000) != 0;
+        if has_group_or_world_write && !is_root_sticky_temp {
+            return false;
+        }
+        let Some(parent) = current.parent() else {
+            break;
+        };
+        if parent == current {
+            break;
+        }
+        current = parent;
+    }
+    true
+}
+
+#[cfg(all(unix, any(target_os = "linux", test)))]
+fn resolve_trusted_playwright_executable(
+    root: &Path,
+    version_dir_name: &str,
+    rel_exe: &str,
+    trusted_uid: Option<u32>,
+) -> Option<PathBuf> {
+    use std::os::unix::fs::MetadataExt;
+    let configured_root = if root.is_absolute() {
+        root.to_path_buf()
+    } else {
+        std::env::current_dir().ok()?.join(root)
+    };
+    let version_dir = configured_root.join(version_dir_name);
+    let rel_path = Path::new(rel_exe);
+    let sub_dir = version_dir.join(rel_path.parent()?);
+    let exe_path = version_dir.join(rel_path);
+
+    let root_lstat = std::fs::symlink_metadata(&configured_root).ok()?;
+    if !is_trusted_owner(root_lstat.uid(), trusted_uid) {
+        return None;
+    }
+
+    for dir in [&version_dir, &sub_dir] {
+        let st = std::fs::symlink_metadata(dir).ok()?;
+        if st.file_type().is_symlink() || !st.is_dir() {
+            return None;
+        }
+    }
+    let exe_lstat = std::fs::symlink_metadata(&exe_path).ok()?;
+    if exe_lstat.file_type().is_symlink() || !exe_lstat.is_file() {
+        return None;
+    }
+
+    let real_root = std::fs::canonicalize(&configured_root).ok()?;
+    let real_exe = std::fs::canonicalize(&exe_path).ok()?;
+    let rel_from_root = real_exe.strip_prefix(&real_root).ok()?;
+    if rel_from_root.as_os_str().is_empty() {
+        return None;
+    }
+
+    if let Some(parent) = configured_root.parent() {
+        if !ancestors_are_safe(parent, trusted_uid, false) {
+            return None;
+        }
+    }
+
+    let mut cur: &Path = &real_exe;
+    loop {
+        let st = std::fs::symlink_metadata(cur).ok()?;
+        if !is_trusted_owner(st.uid(), trusted_uid) {
+            return None;
+        }
+        if (st.mode() & 0o022) != 0 {
+            return None;
+        }
+        if cur == real_root {
+            if let Some(parent_above_root) = cur.parent() {
+                if parent_above_root != cur
+                    && !ancestors_are_safe(parent_above_root, trusted_uid, false)
+                {
+                    return None;
+                }
+            }
+            break;
+        }
+        cur = cur.parent()?;
+    }
+
+    is_executable_file(&real_exe).then_some(real_exe)
+}
+
+#[cfg(all(unix, any(target_os = "linux", test)))]
+fn parse_playwright_chromium_revision(dir_name: &str) -> Option<u64> {
+    let rest = dir_name.strip_prefix("chromium-")?;
+    let digits_len = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if digits_len == 0 {
+        return None;
+    }
+    let tail = &rest[digits_len..];
+    if !tail.is_empty() && !tail.starts_with('-') && !tail.starts_with('_') {
+        return None;
+    }
+    rest[..digits_len].parse::<u64>().ok()
+}
+
+#[cfg(all(unix, any(target_os = "linux", test)))]
+fn collect_playwright_cache_roots_with(
+    xdg_cache_home: Option<&str>,
+    target_home: Option<&str>,
+    current_home: Option<&str>,
+    playwright_browsers_path: Option<&str>,
+    cwd: Option<&Path>,
+) -> Vec<PathBuf> {
+    let mut roots: Vec<PathBuf> = Vec::new();
+    let mut seen: HashSet<PathBuf> = HashSet::new();
+    let mut add_root = |candidate: Option<&str>, allow_relative: bool| {
+        let Some(trimmed) = candidate.map(str::trim).filter(|s| !s.is_empty()) else {
+            return;
+        };
+        let p = Path::new(trimmed);
+        let normalized = if p.is_absolute() {
+            p.to_path_buf()
+        } else if allow_relative {
+            let Some(base) = cwd else {
+                return;
+            };
+            base.join(p)
+        } else {
+            return;
+        };
+        if seen.insert(normalized.clone()) {
+            roots.push(normalized);
+        }
+    };
+
+    if let Some(xdg) = xdg_cache_home.map(str::trim).filter(|s| !s.is_empty()) {
+        if Path::new(xdg).is_absolute() {
+            let joined = Path::new(xdg).join("ms-playwright");
+            add_root(joined.to_str(), false);
+        }
+    }
+    if let Some(home) = target_home.map(str::trim).filter(|s| !s.is_empty()) {
+        let joined = Path::new(home).join(".cache").join("ms-playwright");
+        add_root(joined.to_str(), false);
+    }
+    if let Some(home) = current_home.map(str::trim).filter(|s| !s.is_empty()) {
+        let joined = Path::new(home).join(".cache").join("ms-playwright");
+        add_root(joined.to_str(), false);
+    }
+    if let Some(env_pw) = playwright_browsers_path
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "0")
+    {
+        add_root(Some(env_pw), true);
+    }
+    roots
+}
+
+#[cfg(all(unix, any(target_os = "linux", test)))]
+const PLAYWRIGHT_CHROMIUM_RELATIVE_EXES: &[&str] = &["chrome-linux64/chrome", "chrome-linux/chrome"];
+
+#[cfg(all(unix, any(target_os = "linux", test)))]
+fn find_playwright_chromium_executable_with(
+    xdg_cache_home: Option<&str>,
+    target_home: Option<&str>,
+    current_home: Option<&str>,
+    playwright_browsers_path: Option<&str>,
+    cwd: Option<&Path>,
+    trusted_uid: Option<u32>,
+) -> Option<PathBuf> {
+    #[derive(Clone)]
+    struct PwCandidate {
+        revision: u64,
+        root_order: usize,
+        rel_order: usize,
+        root: PathBuf,
+        version_dir_name: String,
+        rel_exe: &'static str,
+    }
+
+    let roots = collect_playwright_cache_roots_with(
+        xdg_cache_home,
+        target_home,
+        current_home,
+        playwright_browsers_path,
+        cwd,
+    );
+    let mut candidates: Vec<PwCandidate> = Vec::new();
+    for (root_order, root) in roots.iter().enumerate() {
+        let Ok(root_meta) = std::fs::metadata(root) else {
+            continue;
+        };
+        if !root_meta.is_dir() {
+            continue;
+        }
+        let Ok(entries) = std::fs::read_dir(root) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if !ft.is_dir() {
+                continue;
+            }
+            let dir_name = entry.file_name().to_string_lossy().into_owned();
+            let Some(revision) = parse_playwright_chromium_revision(&dir_name) else {
+                continue;
+            };
+            for (rel_order, &rel_exe) in PLAYWRIGHT_CHROMIUM_RELATIVE_EXES.iter().enumerate() {
+                candidates.push(PwCandidate {
+                    revision,
+                    root_order,
+                    rel_order,
+                    root: root.clone(),
+                    version_dir_name: dir_name.clone(),
+                    rel_exe,
+                });
+            }
+        }
+    }
+
+    candidates.sort_by(|a, b| {
+        b.revision
+            .cmp(&a.revision)
+            .then_with(|| a.root_order.cmp(&b.root_order))
+            .then_with(|| a.rel_order.cmp(&b.rel_order))
+    });
+
+    for c in candidates {
+        if let Some(verified) = resolve_trusted_playwright_executable(
+            &c.root,
+            &c.version_dir_name,
+            c.rel_exe,
+            trusted_uid,
+        ) {
+            return Some(verified);
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn find_playwright_chromium_executable(
+    target_user: Option<&crate::remote_desktop::linux_desktop::LinuxDesktopUserProfile>,
+) -> Option<PathBuf> {
+    let xdg_cache = std::env::var("XDG_CACHE_HOME").ok();
+    let current_home = std::env::var("HOME").ok();
+    let pw_path = std::env::var("PLAYWRIGHT_BROWSERS_PATH").ok();
+    let cwd = std::env::current_dir().ok();
+    let trusted_uid = target_user
+        .map(|u| u.uid)
+        .or_else(|| Some(unsafe { libc::geteuid() }));
+    find_playwright_chromium_executable_with(
+        xdg_cache.as_deref(),
+        target_user.map(|u| u.home.as_str()),
+        current_home.as_deref(),
+        pw_path.as_deref(),
+        cwd.as_deref(),
+        trusted_uid,
+    )
+}
+
+fn first_existing_browser(
+    args: &Map<String, Value>,
+    #[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
+    target_user: Option<&crate::remote_desktop::linux_desktop::LinuxDesktopUserProfile>,
+) -> Result<PathBuf, &'static str> {
+    let explicit = optional_nonempty_str(args, "executablePath")
+        .map(ToString::to_string)
+        .or_else(|| {
+            std::env::var("IMCODES_BROWSER_EXE")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        });
+    for candidate in browser_executable_candidates(args) {
+        let has_sep = candidate.contains('/') || candidate.contains('\\');
+        let resolved = if has_sep {
+            let p = PathBuf::from(&candidate);
+            if is_executable_file(&p) {
+                Some(p)
+            } else {
+                None
+            }
+        } else {
+            find_in_path(&candidate)
+        };
+        let Some(p) = resolved else {
+            continue;
+        };
+        #[cfg(target_os = "linux")]
+        if explicit.is_none() && !is_usable_linux_auto_browser(&p) {
+            continue;
+        }
+        return Ok(p);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let channel = optional_nonempty_str(args, "channel").map(|s| s.to_ascii_lowercase());
+        if explicit.is_none() && matches!(channel.as_deref(), None | Some("chromium")) {
+            if let Some(pw) = find_playwright_chromium_executable(target_user) {
+                return Ok(pw);
+            }
+        }
+    }
+    let _ = explicit;
     Err("browser_executable_not_found")
 }
 
@@ -2504,6 +3063,25 @@ enum SpawnedBrowserHandle {
 }
 
 impl SpawnedBrowserHandle {
+    fn try_wait_exit(&mut self) -> Option<Option<i32>> {
+        match self {
+            #[cfg(not(windows))]
+            Self::TokioChild { child, .. } => match child.try_wait() {
+                Ok(Some(status)) => Some(status.code()),
+                Ok(None) => None,
+                Err(_) => Some(None),
+            },
+            #[cfg(windows)]
+            Self::TokioChild(child) => match child.try_wait() {
+                Ok(Some(status)) => Some(status.code()),
+                Ok(None) => None,
+                Err(_) => Some(None),
+            },
+            #[cfg(windows)]
+            Self::ActiveUser(handle) => handle.try_wait_exit().map(Some),
+        }
+    }
+
     fn kill(&mut self) {
         match self {
             #[cfg(not(windows))]
@@ -3111,9 +3689,14 @@ impl BrowserController {
                 .ok_or_else(|| "browser_cdp_endpoint_invalid".to_string())?;
             let port_part = parsed.port().map(|p| format!(":{p}")).unwrap_or_default();
             let base = format!("{base_scheme}://{host}{port_part}");
-            let version_ua = wait_for_cdp(&http, &base, deadline.min(Instant::now() + Duration::from_secs(10)))
-                .await
-                .unwrap_or_default();
+            let version_ua = wait_for_cdp(
+                &http,
+                &base,
+                None,
+                deadline.min(Instant::now() + Duration::from_secs(10)),
+            )
+            .await
+            .unwrap_or_default();
             let needs_page_target =
                 matches!(scheme, "http" | "https") || parsed.path().contains("/devtools/browser/");
             let (ws_url, created_target_id) = if needs_page_target {
@@ -3138,7 +3721,22 @@ impl BrowserController {
             return Ok(());
         }
 
-        let browser_exe = first_existing_browser(args).map_err(ToString::to_string)?;
+        #[cfg(target_os = "linux")]
+        let pre_resolved_ctx = {
+            let explicit_headless = args.get("headless").and_then(|v| v.as_bool());
+            let require_gui = explicit_headless == Some(false);
+            let allow_unprivileged = explicit_headless != Some(false);
+            resolve_linux_desktop_context(require_gui, allow_unprivileged, bound_user).await
+        };
+        #[cfg(target_os = "linux")]
+        let target_linux_user = pre_resolved_ctx
+            .as_ref()
+            .ok()
+            .and_then(|c| c.user.as_ref());
+        #[cfg(not(target_os = "linux"))]
+        let target_linux_user: Option<&crate::remote_desktop::linux_desktop::LinuxDesktopUserProfile> = None;
+
+        let browser_exe = first_existing_browser(args, target_linux_user).map_err(ToString::to_string)?;
         let temp_dir = std::env::temp_dir().join(format!("imcodes-browser-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&temp_dir).map_err(|e| format!("browser_profile_dir_failed:{e}"))?;
         // Record profile ownership immediately after creation so cancellation/timeout during
@@ -3157,7 +3755,20 @@ impl BrowserController {
             }
         };
 
-        let spawned = match spawn_browser_process(&browser_exe, &temp_dir, args, bound_user, port).await {
+        #[cfg(target_os = "linux")]
+        let spawned = spawn_browser_process(
+            &browser_exe,
+            &temp_dir,
+            args,
+            bound_user,
+            port,
+            Some(pre_resolved_ctx),
+        )
+        .await;
+        #[cfg(not(target_os = "linux"))]
+        let spawned = spawn_browser_process(&browser_exe, &temp_dir, args, bound_user, port).await;
+
+        let spawned = match spawned {
             Ok(h) => h,
             Err(e) => {
                 let state = self.take_cleanup_state();
@@ -3169,7 +3780,7 @@ impl BrowserController {
 
         let base = format!("http://127.0.0.1:{port}");
         let setup_res = async {
-            let version_ua = wait_for_cdp(&http, &base, deadline).await?;
+            let version_ua = wait_for_cdp(&http, &base, self.child.as_mut(), deadline).await?;
             let target_url = optional_nonempty_str(args, "url").unwrap_or("about:blank");
             let (ws_url, created_target_id) =
                 new_page_target(&http, &base, target_url, deadline).await?;
@@ -3310,10 +3921,19 @@ fn remaining_until(deadline: Instant) -> Duration {
 async fn wait_for_cdp(
     http: &reqwest::Client,
     base: &str,
+    mut child: Option<&mut SpawnedBrowserHandle>,
     deadline: Instant,
 ) -> Result<String, String> {
     let url = format!("{base}/json/version");
     while Instant::now() < deadline {
+        if let Some(ref mut handle) = child {
+            if let Some(code) = handle.try_wait_exit() {
+                return Err(match code {
+                    Some(c) => format!("browser_process_exited:{c}"),
+                    None => "browser_process_exited".to_string(),
+                });
+            }
+        }
         let req_timeout = remaining_until(deadline).min(Duration::from_secs(2));
         if let Ok(resp) = http.get(&url).timeout(req_timeout).send().await {
             if resp.status().is_success() {
@@ -3325,6 +3945,14 @@ async fn wait_for_cdp(
                         .to_string();
                     return Ok(ua);
                 }
+            }
+        }
+        if let Some(ref mut handle) = child {
+            if let Some(code) = handle.try_wait_exit() {
+                return Err(match code {
+                    Some(c) => format!("browser_process_exited:{c}"),
+                    None => "browser_process_exited".to_string(),
+                });
             }
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -3627,15 +4255,23 @@ async fn spawn_browser_process(
     args: &Map<String, Value>,
     #[cfg_attr(not(target_os = "linux"), allow(unused_variables))] bound_user: Option<&str>,
     port: u16,
+    #[cfg(target_os = "linux")] pre_resolved_linux_ctx: Option<
+        Result<LinuxDesktopContext, &'static str>,
+    >,
 ) -> Result<SpawnedBrowserHandle, String> {
     #[cfg(target_os = "linux")]
     {
-        let explicit_headless = args.get("headless").and_then(|v| v.as_bool());
-        let require_gui = explicit_headless == Some(false);
-        let allow_unprivileged = explicit_headless != Some(false);
-        let ctx = resolve_linux_desktop_context(require_gui, allow_unprivileged, bound_user)
-            .await
-            .map_err(ToString::to_string)?;
+        let ctx = match pre_resolved_linux_ctx {
+            Some(res) => res.map_err(ToString::to_string)?,
+            None => {
+                let explicit_headless = args.get("headless").and_then(|v| v.as_bool());
+                let require_gui = explicit_headless == Some(false);
+                let allow_unprivileged = explicit_headless != Some(false);
+                resolve_linux_desktop_context(require_gui, allow_unprivileged, bound_user)
+                    .await
+                    .map_err(ToString::to_string)?
+            }
+        };
         if let Some(ref u) = ctx.user {
             chown_unix_path(user_data_dir, u.uid, u.gid);
         }
@@ -5964,6 +6600,7 @@ mod tests {
             None,
             None,
             None,
+            None,
             &[],
             &[],
             None,
@@ -5979,6 +6616,7 @@ mod tests {
             0,
             false,
             true,
+            None,
             None,
             None,
             None,
@@ -6003,6 +6641,7 @@ mod tests {
             true,
             false,
             Some(":0"),
+            None,
             None,
             None,
             None,
@@ -6069,6 +6708,7 @@ mod tests {
             None,
             None,
             None,
+            None,
             &two_users,
             &run_users,
             Some("alice"),
@@ -6097,6 +6737,7 @@ mod tests {
             None,
             None,
             None,
+            None,
             &dm_and_bob,
             &run_users,
             Some("bob"),
@@ -6116,6 +6757,7 @@ mod tests {
             0,
             true,
             false,
+            None,
             None,
             None,
             None,
@@ -6141,6 +6783,7 @@ mod tests {
             None,
             None,
             None,
+            None,
             &two_users,
             &run_users,
             None,
@@ -6155,6 +6798,7 @@ mod tests {
             0,
             false,
             false,
+            None,
             None,
             None,
             None,
@@ -6176,6 +6820,7 @@ mod tests {
             0,
             false,
             false,
+            None,
             None,
             None,
             None,
@@ -6218,6 +6863,7 @@ mod tests {
             Some("wayland-0"),
             Some("/run/user/1001"),
             None,
+            None,
             &[],
             &dual_wayland,
             Some("alice"),
@@ -6239,6 +6885,7 @@ mod tests {
             Some("wayland-0"),
             None,
             None,
+            None,
             &[],
             &dual_wayland,
             Some("bob"),
@@ -6257,6 +6904,7 @@ mod tests {
             false,
             None,
             Some("wayland-0"),
+            None,
             None,
             None,
             &[],
@@ -6317,6 +6965,7 @@ mod tests {
                 Some("wayland-0"),
                 None,
                 None,
+                None,
                 &[],
                 &enum_sessions,
                 None,
@@ -6343,6 +6992,7 @@ mod tests {
                     Some(bad_abs),
                     None,
                     None,
+                    None,
                     &[],
                     &enum_sessions,
                     None,
@@ -6364,6 +7014,7 @@ mod tests {
                 Some("/run/user/1001/wayland-0"),
                 None,
                 None,
+                None,
                 &[],
                 &enum_sessions,
                 None,
@@ -6383,6 +7034,7 @@ mod tests {
                 Some("/run/user/1001/wayland-0"),
                 Some("/run/user/1000"),
                 None,
+                None,
                 &[],
                 &enum_sessions,
                 None,
@@ -6392,6 +7044,336 @@ mod tests {
             );
             assert_eq!(conflict_abs, Err("linux_no_active_desktop_user"));
         }
+
+        // Case H: Root-owned accessible managed X11 `:99` + stale dead user X11 `:100..:102`
+        // resolves `:99` and `managed_user` (`alice`), never dead `:100`.
+        let managed_root_x99_with_dead_user_socks = vec![
+            LinuxX11SocketInfo { display_num: 99, uid: 0, accessible: true },
+            LinuxX11SocketInfo { display_num: 100, uid: 1000, accessible: false },
+            LinuxX11SocketInfo { display_num: 101, uid: 1000, accessible: false },
+            LinuxX11SocketInfo { display_num: 102, uid: 1000, accessible: false },
+        ];
+        let managed_plan = resolve_linux_desktop_session_with(
+            true,
+            0,
+            true,
+            false,
+            None,
+            None,
+            None,
+            Some(99),
+            Some("alice"),
+            &managed_root_x99_with_dead_user_socks,
+            &run_users,
+            None,
+            lookup_uid,
+            lookup_name,
+            || None,
+        )
+        .unwrap();
+        assert_eq!(managed_plan.display.as_deref(), Some(":99"));
+        assert_eq!(managed_plan.user.as_ref().map(|u| u.name.as_str()), Some("alice"));
+        assert!(managed_plan.managed_display_selected);
+
+        // Explicit DISPLAY=:99 matching accessible managed root display `:99` also succeeds,
+        // while Case B above (DISPLAY=:0, uid=0, managed_display=None) continues to fail closed.
+        let explicit_managed_plan = resolve_linux_desktop_session_with(
+            true,
+            0,
+            true,
+            false,
+            Some(":99"),
+            None,
+            None,
+            Some(99),
+            Some("alice"),
+            &managed_root_x99_with_dead_user_socks,
+            &run_users,
+            None,
+            lookup_uid,
+            lookup_name,
+            || None,
+        )
+        .unwrap();
+        assert_eq!(explicit_managed_plan.display.as_deref(), Some(":99"));
+        assert_eq!(explicit_managed_plan.user.as_ref().map(|u| u.name.as_str()), Some("alice"));
+        assert!(explicit_managed_plan.managed_display_selected);
+
+        // Fallback chain when managed_user is None: bound_user -> unique run_user_sessions -> host_unambiguous -> fallback, failing closed if none.
+        let no_non_root_user = resolve_linux_desktop_session_with(
+            true,
+            0,
+            true,
+            false,
+            None,
+            None,
+            None,
+            Some(99),
+            None,
+            &[LinuxX11SocketInfo { display_num: 99, uid: 0, accessible: true }],
+            &[],
+            None,
+            |_| None,
+            |_| None,
+            || None,
+        );
+        assert_eq!(no_non_root_user, Err("linux_no_active_desktop_user"));
+
+        // Case I: Unset DISPLAY with ONLY dead (accessible=false) user X11 sockets NEVER assigns `:100`;
+        // falls through to Wayland if available, headless if allowed, or fails closed when graphical is required.
+        let dead_only_x11 = vec![
+            LinuxX11SocketInfo { display_num: 100, uid: 1000, accessible: false },
+            LinuxX11SocketInfo { display_num: 101, uid: 1000, accessible: false },
+        ];
+        let wayland_fallthrough = resolve_linux_desktop_session_with(
+            true,
+            0,
+            true,
+            false,
+            None,
+            None,
+            None,
+            None,
+            None,
+            &dead_only_x11,
+            &[LinuxRunUserSessionInfo {
+                uid: 1001,
+                has_bus: true,
+                wayland_sockets: vec!["wayland-0".to_string()],
+            }],
+            None,
+            lookup_uid,
+            lookup_name,
+            || None,
+        )
+        .unwrap();
+        assert!(wayland_fallthrough.display.is_none(), "dead X11 must never be picked");
+        assert_eq!(wayland_fallthrough.wayland_display.as_deref(), Some("wayland-0"));
+        assert_eq!(wayland_fallthrough.user.as_ref().map(|u| u.name.as_str()), Some("bob"));
+
+        let dead_gui_err = resolve_linux_desktop_session_with(
+            true,
+            0,
+            true,
+            false,
+            None,
+            None,
+            None,
+            None,
+            None,
+            &dead_only_x11,
+            &[],
+            None,
+            lookup_uid,
+            lookup_name,
+            || Some("alice".to_string()),
+        );
+        assert_eq!(dead_gui_err, Err("linux_no_active_desktop_user"));
+
+        let dead_headless = resolve_linux_desktop_session_with(
+            true,
+            0,
+            false,
+            true,
+            None,
+            None,
+            None,
+            None,
+            None,
+            &dead_only_x11,
+            &[],
+            None,
+            lookup_uid,
+            |n| if n == "nobody" { Some(alice.clone()) } else { None },
+            || None,
+        )
+        .unwrap();
+        assert!(dead_headless.display.is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn linux_snap_wrapper_rejection_and_playwright_chromium_trust_boundaries() {
+        use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
+
+        // 1. Default Linux candidates no longer include /snap/bin/chromium, while explicit overrides work.
+        #[cfg(target_os = "linux")]
+        {
+            let auto_cands = browser_executable_candidates(&Map::new());
+            assert!(
+                !auto_cands.iter().any(|c| c == "/snap/bin/chromium"),
+                "auto candidates must not contain /snap/bin/chromium: {auto_cands:?}"
+            );
+        }
+
+        let dir = std::env::temp_dir().join(format!("imcodes_pw_snap_{}", Uuid::new_v4()));
+        struct DirDrop(PathBuf);
+        impl Drop for DirDrop {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        std::fs::create_dir_all(&dir).unwrap();
+        let _dir_guard = DirDrop(dir.clone());
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        // 2. Snap symlink + shebang wrapper detection.
+        let snap_link = dir.join("chromium-link");
+        symlink("/snap/bin/chromium", &snap_link).unwrap();
+        assert!(is_linux_snap_browser_wrapper(&snap_link));
+
+        let snap_script = dir.join("chromium-wrapper");
+        std::fs::write(
+            &snap_script,
+            b"#!/bin/sh\necho 'chromium snap transitional package'\nexec /usr/bin/snap run chromium \"$@\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&snap_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(is_linux_snap_browser_wrapper(&snap_script));
+        assert!(!is_usable_linux_auto_browser(&snap_script));
+
+        let real_bin = dir.join("real-chromium");
+        std::fs::write(&real_bin, b"\x7fELFdummy-binary").unwrap();
+        std::fs::set_permissions(&real_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(!is_linux_snap_browser_wrapper(&real_bin));
+        assert!(is_usable_linux_auto_browser(&real_bin));
+
+        // Explicit executablePath preserves direct override even if it resembles a wrapper.
+        let mut explicit_args = Map::new();
+        explicit_args.insert("executablePath".to_string(), json!(snap_script.to_string_lossy()));
+        assert_eq!(first_existing_browser(&explicit_args, None).unwrap(), snap_script);
+
+        // 3. Managed systemd service unit reader extracts User & RuntimeDirectory and rejects root/traversal.
+        let good_unit = dir.join("imcodes-desktop-session.service");
+        std::fs::write(
+            &good_unit,
+            "[Unit]\nDescription=Desktop\n[Service]\nUser=k\nGroup=k\nRuntimeDirectory=imcodes-desktop\n",
+        )
+        .unwrap();
+        let parsed = crate::remote_desktop::ipc::read_managed_linux_desktop_unit(Some(&good_unit)).unwrap();
+        assert_eq!(parsed.user, "k");
+        assert_eq!(parsed.runtime_dir_name, "imcodes-desktop");
+
+        let root_unit = dir.join("bad-root.service");
+        std::fs::write(&root_unit, "[Service]\nUser=root\nRuntimeDirectory=imcodes-desktop\n").unwrap();
+        assert!(crate::remote_desktop::ipc::read_managed_linux_desktop_unit(Some(&root_unit)).is_none());
+
+        // 4. Playwright Chromium cache discovery + trust checks + target user home priority.
+        let target_home = dir.join("home_k");
+        let pw_root = target_home.join(".cache").join("ms-playwright");
+        let ver_old = pw_root.join("chromium-1100").join("chrome-linux");
+        let ver_new = pw_root.join("chromium-1234").join("chrome-linux64");
+        let ver_bad_mode = pw_root.join("chromium-9999").join("chrome-linux64");
+        for p in [
+            &target_home,
+            &target_home.join(".cache"),
+            &pw_root,
+            &pw_root.join("chromium-1100"),
+            &ver_old,
+            &pw_root.join("chromium-1234"),
+            &ver_new,
+            &pw_root.join("chromium-9999"),
+            &ver_bad_mode,
+        ] {
+            std::fs::create_dir_all(p).unwrap();
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let old_exe = ver_old.join("chrome");
+        let new_exe = ver_new.join("chrome");
+        let bad_exe = ver_bad_mode.join("chrome");
+        for f in [&old_exe, &new_exe, &bad_exe] {
+            std::fs::write(f, b"\x7fELFchrome").unwrap();
+            std::fs::set_permissions(f, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        // Make chromium-9999 directory world/group writable -> MUST be rejected so chromium-1234 wins!
+        std::fs::set_permissions(
+            &pw_root.join("chromium-9999"),
+            std::fs::Permissions::from_mode(0o777),
+        )
+        .unwrap();
+
+        let my_uid = std::fs::metadata(&new_exe).unwrap().uid();
+        let found = find_playwright_chromium_executable_with(
+            None,
+            Some(&target_home.to_string_lossy()),
+            Some("/nonexistent_root_home"),
+            None,
+            None,
+            Some(my_uid),
+        )
+        .expect("trusted chromium-1234 under target user home should resolve");
+        assert_eq!(found, std::fs::canonicalize(&new_exe).unwrap());
+
+        // Mismatched trusted UID (not 0 and not owner) MUST reject cleanly.
+        assert!(find_playwright_chromium_executable_with(
+            None,
+            Some(&target_home.to_string_lossy()),
+            Some("/nonexistent_root_home"),
+            None,
+            None,
+            Some(my_uid.saturating_add(1)),
+        )
+        .is_none());
+
+        // Symlink binary escaping cache root MUST be rejected.
+        let escape_ver = pw_root.join("chromium-5000").join("chrome-linux64");
+        std::fs::create_dir_all(&escape_ver).unwrap();
+        std::fs::set_permissions(&pw_root.join("chromium-5000"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(&escape_ver, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let escape_link = escape_ver.join("chrome");
+        symlink(&real_bin, &escape_link).unwrap();
+        let found_after_symlink = find_playwright_chromium_executable_with(
+            None,
+            Some(&target_home.to_string_lossy()),
+            Some("/nonexistent_root_home"),
+            None,
+            None,
+            Some(my_uid),
+        )
+        .unwrap();
+        assert_eq!(found_after_symlink, std::fs::canonicalize(&new_exe).unwrap());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn browser_wait_for_cdp_fails_fast_when_child_exits_early() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("imcodes_browser_early_exit_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let exit_exe = dir.join("chrome-early-exit");
+        std::fs::write(&exit_exe, b"#!/bin/sh\nexit 42\n").unwrap();
+        std::fs::set_permissions(&exit_exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut ctrl = BrowserController::default();
+        let tracker = BrowserCleanupTracker::default();
+        let (_cancel_tx, cancel_rx) = watch::channel(0u64);
+        let mut args = Map::new();
+        args.insert("executablePath".to_string(), json!(exit_exe.to_string_lossy()));
+        args.insert("headless".to_string(), json!(true));
+
+        let t0 = Instant::now();
+        let res = ctrl
+            .run(
+                "browser_open",
+                &args,
+                Instant::now() + Duration::from_secs(10),
+                None,
+                &tracker,
+                cancel_rx,
+            )
+            .await;
+        tracker.drain_all(Duration::from_secs(2)).await;
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(!res.ok);
+        assert!(!res.timed_out, "early browser exit must not wait for browser_timeout: {res:?}");
+        assert_eq!(res.error.as_deref(), Some("browser_process_exited:42"));
+        assert!(
+            t0.elapsed() < Duration::from_secs(2),
+            "expected sub-2s fast failure on early child exit, got {:?}",
+            t0.elapsed()
+        );
     }
 
     #[test]

@@ -4476,9 +4476,10 @@ pub(crate) async fn accept_uds_worker_with_verifier(
     }
 
     #[allow(dead_code)]
-    struct ParsedManagedDesktopUnit {
-        user: String,
-        runtime_dir_name: String,
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct ParsedManagedDesktopUnit {
+        pub user: String,
+        pub runtime_dir_name: String,
     }
 
     #[allow(dead_code)]
@@ -4518,6 +4519,14 @@ pub(crate) async fn accept_uds_worker_with_verifier(
             user,
             runtime_dir_name,
         })
+    }
+
+    #[allow(dead_code)]
+    pub fn read_managed_linux_desktop_unit(
+        service_path: Option<&Path>,
+    ) -> Option<ParsedManagedDesktopUnit> {
+        let unit_content = std::fs::read_to_string(service_path?).ok()?;
+        parse_managed_desktop_service_unit(&unit_content)
     }
 
     #[allow(dead_code)]
