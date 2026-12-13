@@ -829,10 +829,10 @@ export class CursorHeadlessProvider implements TransportProvider {
         await this.runExecFile(plan.promoteStep.executable, [...plan.promoteStep.prependArgs, '--version'], {
           windowsHide: true,
           timeout: CONNECT_PROBE_TIMEOUT_MS,
-          env: {
-            ...process.env,
-            ...toProcessEnv(this.config?.env),
-          },
+          env: mergeEnvWithoutAmbientHookCredential(
+            process.env,
+            toProcessEnv(this.config?.env) as Record<string, string | undefined>,
+          ),
         });
       } catch (err) {
         promoteError = err;
@@ -887,11 +887,11 @@ export class CursorHeadlessProvider implements TransportProvider {
     const { stdout, stderr } = await this.runExecFile(resolved.executable, [...resolved.prependArgs, 'create-chat'], {
       windowsHide: true,
       timeout: CONNECT_PROBE_TIMEOUT_MS,
-      env: {
-        ...process.env,
-        ...toProcessEnv(this.config?.env),
-        ...(buildCursorMemoryMcpEnv(config) ?? {}),
-      },
+      env: mergeEnvWithoutAmbientHookCredential(
+        process.env,
+        toProcessEnv(this.config?.env) as Record<string, string | undefined>,
+        buildCursorMemoryMcpEnv(config),
+      ),
       cwd: normalizeTransportCwd(config.cwd) ?? normalizeTransportCwd(process.cwd())!,
     });
     const chatId = this.extractChatId(stdout, stderr);
@@ -959,11 +959,11 @@ export class CursorHeadlessProvider implements TransportProvider {
     const { stdout, stderr } = await this.runExecFile(resolved.executable, [...resolved.prependArgs, 'create-chat'], {
       windowsHide: true,
       timeout: CONNECT_PROBE_TIMEOUT_MS,
-      env: {
-        ...process.env,
-        ...toProcessEnv(this.config?.env),
-        ...(state.mcpEnv ?? {}),
-      },
+      env: mergeEnvWithoutAmbientHookCredential(
+        process.env,
+        toProcessEnv(this.config?.env) as Record<string, string | undefined>,
+        state.mcpEnv,
+      ),
       cwd: state.cwd,
     });
     const chatId = this.extractChatId(stdout, stderr);

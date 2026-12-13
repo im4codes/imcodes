@@ -133,6 +133,22 @@ describe('hook session credential', () => {
       PATH: '/usr/bin',
       [HOOK_SESSION_CREDENTIAL_ENV]: 'cred-explicit',
     });
+
+    const mixedCaseAmbient = {
+      PATH: '/usr/bin',
+      imcodes_hook_credential: 'ambient-lower',
+      Imcodes_Hook_Credential: 'ambient-mixed',
+    };
+    expect(envWithoutAmbientHookCredential(mixedCaseAmbient)).toEqual({ PATH: '/usr/bin' });
+    expect(mergeEnvWithoutAmbientHookCredential(mixedCaseAmbient, { imcodes_hook_credential: '  cred-win  ' })).toEqual({
+      PATH: '/usr/bin',
+      [HOOK_SESSION_CREDENTIAL_ENV]: 'cred-win',
+    });
+    expect(mergeEnvWithoutAmbientHookCredential(
+      { PATH: '/usr/bin' },
+      { imcodes_hook_credential: 'cred-1' },
+      { IocNotRelated: 'x', IpcMode: 'y', Ipc: 'z', Imcodes_Hook_Credential: '   ' },
+    )).toEqual({ PATH: '/usr/bin', IocNotRelated: 'x', IpcMode: 'y', Ipc: 'z' });
   });
 
   it('mints a distinct, unguessable credential per launch and exports it to the launched process', () => {

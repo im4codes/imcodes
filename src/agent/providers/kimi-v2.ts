@@ -934,15 +934,17 @@ export class KimiV2Provider implements TransportProvider {
   }
 
   private buildSpawnEnv(sessionConfig?: SessionConfig): NodeJS.ProcessEnv {
-    const env: NodeJS.ProcessEnv = mergeEnvWithoutAmbientHookCredential(
+    const providerApiKeyEnv = (
+      this.providerConfig?.apiKey && typeof this.providerConfig.apiKey === 'string'
+        ? { KIMI_API_KEY: this.providerConfig.apiKey }
+        : undefined
+    );
+    return mergeEnvWithoutAmbientHookCredential(
       process.env,
+      providerApiKeyEnv,
       sessionConfig?.authContext?.env,
       sessionConfig?.env,
     );
-    if (this.providerConfig?.apiKey && typeof this.providerConfig.apiKey === 'string') {
-      env.KIMI_API_KEY = this.providerConfig.apiKey;
-    }
-    return env;
   }
 
   private isEntryChildAlive(entry: KimiConnectionEntry | undefined): boolean {

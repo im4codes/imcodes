@@ -89,6 +89,7 @@ describe('Claude SDK environment isolation', () => {
       });
       expect(emptyEnv).not.toHaveProperty(HOOK_SESSION_CREDENTIAL_ENV);
       expect(buildClaudeAgentEnv({})).not.toHaveProperty(HOOK_SESSION_CREDENTIAL_ENV);
+      expect(buildClaudeAgentEnv({ imcodes_hook_credential: '  cred-lower  ' })[HOOK_SESSION_CREDENTIAL_ENV]).toBe('cred-lower');
     } finally {
       if (previousHookCred === undefined) delete process.env[HOOK_SESSION_CREDENTIAL_ENV];
       else process.env[HOOK_SESSION_CREDENTIAL_ENV] = previousHookCred;

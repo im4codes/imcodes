@@ -15,6 +15,7 @@ import {
 import { NATIVE_AGENT_ADMISSION_MODES } from '../../../shared/native-collaboration-policy.js';
 import { execFileOffMain } from '../../util/exec-helper.js';
 import logger from '../../util/logger.js';
+import { mergeEnvWithoutAmbientHookCredential } from '../../../shared/hook-session-credential.js';
 import { AgySdkProvider, resolveAgyBinary } from './agy-sdk.js';
 import { KimiSdkProvider, type AcpCliProviderProfile, type KimiSdkProviderOptions } from './kimi-sdk.js';
 
@@ -162,7 +163,11 @@ export async function createAgyProvider(config: ProviderConfig): Promise<Transpo
   // Version-only detection makes NO native session. Unknown/old installations
   // retain their old FIFO rather than claiming steering or retrying a prompt.
   const { stdout } = await execFileOffMain(binary.executable, [...binary.prependArgs, '--version'], {
-    timeout: 15_000, env: { ...process.env, ...(config.env as Record<string, string> | undefined) },
+    timeout: 15_000,
+    env: mergeEnvWithoutAmbientHookCredential(
+      process.env,
+      config.env as Record<string, string | undefined> | undefined,
+    ),
   });
   if (supportsAgyAcp(stdout)) return new AgyAcpProvider(binary);
   logger.warn({ provider: AGY_SDK_PROVIDER_ID }, 'Antigravity CLI has no verified ACP steering support; retaining stream-json FIFO');

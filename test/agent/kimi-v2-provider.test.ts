@@ -2778,4 +2778,51 @@ describe('KimiV2Provider', () => {
     expect(conn.prompt).not.toHaveBeenCalled();
     await provider.disconnect();
   });
+
+  it('preserves providerConfig.apiKey < authContext.env < sessionConfig.env KIMI_API_KEY precedence while stripping ambient hook credentials', async () => {
+    const conn1 = makeMockConn({ newSession: vi.fn().mockResolvedValue({ sessionId: 'k-sess-1', configOptions: [] }) });
+    const conn2 = makeMockConn({ newSession: vi.fn().mockResolvedValue({ sessionId: 'k-sess-2', configOptions: [] }) });
+    const conn3 = makeMockConn({ newSession: vi.fn().mockResolvedValue({ sessionId: 'k-sess-3', configOptions: [] }) });
+    state.connQueue.push(conn1, conn2, conn3);
+
+    const prevHookCred = process.env.IMCODES_HOOK_CREDENTIAL;
+    process.env.IMCODES_HOOK_CREDENTIAL = 'ambient-kimi-must-not-leak';
+    try {
+      const provider = new KimiV2Provider();
+      await provider.connect({ apiKey: 'provider-default-key' } as never);
+
+      // 1. No session override: uses providerConfig.apiKey and strips ambient IMCODES_HOOK_CREDENTIAL.
+      await provider.createSession({ sessionKey: 'k-default', cwd: os.tmpdir(), env: {} });
+      const env1 = (mockSpawn.mock.calls[0]?.[2] as { env: NodeJS.ProcessEnv }).env;
+      expect(env1.KIMI_API_KEY).toBe('provider-default-key');
+      expect(env1.IMCODES_HOOK_CREDENTIAL).toBeUndefined();
+
+      // 2. authContext.env overrides providerConfig.apiKey.
+      await provider.createSession({
+        sessionKey: 'k-auth',
+        cwd: os.tmpdir(),
+        authContext: { env: { KIMI_API_KEY: 'auth-context-key' } } as never,
+        env: { IMCODES_HOOK_CREDENTIAL: '  cred-kimi-auth  ' },
+      });
+      const env2 = (mockSpawn.mock.calls[1]?.[2] as { env: NodeJS.ProcessEnv }).env;
+      expect(env2.KIMI_API_KEY).toBe('auth-context-key');
+      expect(env2.IMCODES_HOOK_CREDENTIAL).toBe('cred-kimi-auth');
+
+      // 3. sessionConfig.env overrides both providerConfig.apiKey and authContext.env.
+      await provider.createSession({
+        sessionKey: 'k-session',
+        cwd: os.tmpdir(),
+        authContext: { env: { KIMI_API_KEY: 'auth-context-key' } } as never,
+        env: { KIMI_API_KEY: 'session-override-key', IMCODES_HOOK_CREDENTIAL: '   ' },
+      });
+      const env3 = (mockSpawn.mock.calls[2]?.[2] as { env: NodeJS.ProcessEnv }).env;
+      expect(env3.KIMI_API_KEY).toBe('session-override-key');
+      expect(env3.IMCODES_HOOK_CREDENTIAL).toBeUndefined();
+
+      await provider.disconnect();
+    } finally {
+      if (prevHookCred === undefined) delete process.env.IMCODES_HOOK_CREDENTIAL;
+      else process.env.IMCODES_HOOK_CREDENTIAL = prevHookCred;
+    }
+  });
 });

@@ -19,17 +19,22 @@ export function hookCredentialHeaders(env: NodeJS.ProcessEnv = process.env): Rec
   return credential ? { [HOOK_SESSION_CREDENTIAL_HEADER]: credential } : {};
 }
 
+function isHookCredentialEnvKey(key: string): boolean {
+  return key.toUpperCase() === HOOK_SESSION_CREDENTIAL_ENV;
+}
+
 /**
  * Copy ambient environment entries while excluding `HOOK_SESSION_CREDENTIAL_ENV`
- * so shared provider hosts and stdio MCP servers never inherit an unrelated
- * credential from the daemon's own process environment.
+ * (case-insensitively, matching Windows environment semantics) so shared
+ * provider hosts and stdio MCP servers never inherit an unrelated credential
+ * from the daemon's own process environment.
  */
 export function envWithoutAmbientHookCredential(
   sourceEnv: NodeJS.ProcessEnv | Record<string, string | undefined> = process.env,
 ): Record<string, string> {
   const env: Record<string, string> = {};
   for (const [key, value] of Object.entries(sourceEnv)) {
-    if (typeof value === 'string' && key !== HOOK_SESSION_CREDENTIAL_ENV) {
+    if (typeof value === 'string' && !isHookCredentialEnvKey(key)) {
       env[key] = value;
     }
   }
@@ -38,8 +43,8 @@ export function envWithoutAmbientHookCredential(
 
 /**
  * Merge explicit session/MCP environment layers onto a sanitized ambient base,
- * forwarding only non-empty trimmed `HOOK_SESSION_CREDENTIAL_ENV` values and
- * omitting empty/whitespace ones.
+ * forwarding only non-empty trimmed `HOOK_SESSION_CREDENTIAL_ENV` values under
+ * the canonical uppercase key and omitting empty/whitespace ones.
  */
 export function mergeEnvWithoutAmbientHookCredential(
   sourceEnv: NodeJS.ProcessEnv | Record<string, string | undefined>,
@@ -50,10 +55,10 @@ export function mergeEnvWithoutAmbientHookCredential(
     if (!layer) continue;
     for (const [key, value] of Object.entries(layer)) {
       if (typeof value !== 'string') continue;
-      if (key === HOOK_SESSION_CREDENTIAL_ENV) {
+      if (isHookCredentialEnvKey(key)) {
         const trimmed = value.trim();
-        if (trimmed) env[key] = trimmed;
-        else delete env[key];
+        if (trimmed) env[HOOK_SESSION_CREDENTIAL_ENV] = trimmed;
+        else delete env[HOOK_SESSION_CREDENTIAL_ENV];
         continue;
       }
       env[key] = value;

@@ -163,7 +163,12 @@ export function buildClaudeAgentEnv(extra: Record<string, string> = {}): Record<
   // Explicit per-launch session credential is minted onto session extra env and
   // matches BLOCKED_PATTERNS (/credential/i), so forward only trimmed non-empty
   // values from `extra` without weakening untrusted-key blocking.
-  const hookCredential = extra[HOOK_SESSION_CREDENTIAL_ENV]?.trim();
+  let hookCredential: string | undefined;
+  for (const [key, value] of Object.entries(extra)) {
+    if (key.toUpperCase() === HOOK_SESSION_CREDENTIAL_ENV && typeof value === 'string') {
+      hookCredential = value.trim() || undefined;
+    }
+  }
   if (hookCredential) safe[HOOK_SESSION_CREDENTIAL_ENV] = hookCredential;
   Object.assign(safe, claudeAuthUdsEnv({ ...process.env, ...extra }));
   return safe;

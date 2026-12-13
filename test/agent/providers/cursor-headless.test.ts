@@ -17,6 +17,7 @@ import {
   IMCODES_DAEMON_USER_ID_ENV,
 } from '../../../shared/memory-mcp-env.js';
 import { MEMORY_MCP_STATUS } from '../../../shared/memory-ws.js';
+import { HOOK_SESSION_CREDENTIAL_ENV } from '../../../shared/hook-session-credential.js';
 
 vi.mock('../../../src/util/logger.js', () => ({
   default: {
@@ -806,6 +807,67 @@ describe('CursorHeadlessProvider', () => {
       else process.env.LOCALAPPDATA = origLocalAppData;
       if (origUserProfile === undefined) delete process.env.USERPROFILE;
       else process.env.USERPROFILE = origUserProfile;
+    }
+  });
+
+  it('strips ambient IMCODES_HOOK_CREDENTIAL across createRemoteChat, ensureResumeId create-chat, and turn spawn while forwarding explicit session credentials', async () => {
+    const prevUpper = process.env[HOOK_SESSION_CREDENTIAL_ENV];
+    const prevLower = process.env.imcodes_hook_credential;
+    process.env[HOOK_SESSION_CREDENTIAL_ENV] = 'ambient-upper-must-not-leak';
+    process.env.imcodes_hook_credential = 'ambient-lower-must-not-leak';
+
+    try {
+      const provider = new CursorHeadlessProvider();
+      await provider.connect({ binaryPath: 'cursor-agent' });
+
+      // 1. Session without explicit credential: createSession -> createRemoteChat must not inherit ambient.
+      await provider.createSession({
+        sessionKey: 'cursor-no-cred',
+        sessionName: 'deck_cursor_no_cred',
+        cwd: '/tmp/project',
+        env: {},
+      });
+      const createChatCalls1 = harness.execFile.mock.calls.filter((call) => Array.isArray(call[1]) && (call[1] as string[]).includes('create-chat'));
+      const createEnv1 = (createChatCalls1.at(-1)?.[2] as { env?: Record<string, string> } | undefined)?.env ?? {};
+      expect(createEnv1[HOOK_SESSION_CREDENTIAL_ENV]).toBeUndefined();
+      expect(createEnv1.imcodes_hook_credential).toBeUndefined();
+
+      // 2. Blank credential + missing resumeId (skipCreate=true): send -> ensureResumeId create-chat AND spawn must not inherit ambient.
+      const routeBlank = await provider.createSession({
+        sessionKey: 'cursor-blank-missing-resume',
+        sessionName: 'deck_cursor_blank',
+        cwd: '/tmp/project',
+        skipCreate: true,
+        env: { [HOOK_SESSION_CREDENTIAL_ENV]: '   ' },
+      });
+      await provider.send(routeBlank, 'hello blank');
+      const createChatCalls2 = harness.execFile.mock.calls.filter((call) => Array.isArray(call[1]) && (call[1] as string[]).includes('create-chat'));
+      const ensureEnv = (createChatCalls2.at(-1)?.[2] as { env?: Record<string, string> } | undefined)?.env ?? {};
+      expect(ensureEnv[HOOK_SESSION_CREDENTIAL_ENV]).toBeUndefined();
+      expect(ensureEnv.imcodes_hook_credential).toBeUndefined();
+      expect(harness.lastSpawn().env?.[HOOK_SESSION_CREDENTIAL_ENV]).toBeUndefined();
+      expect(harness.lastSpawn().env?.imcodes_hook_credential).toBeUndefined();
+
+      // 3. Explicit trimmed credential: createRemoteChat and spawn forward exact session credential only.
+      const routeExplicit = await provider.createSession({
+        sessionKey: 'cursor-explicit-cred',
+        sessionName: 'deck_cursor_explicit',
+        cwd: '/tmp/project',
+        env: { [HOOK_SESSION_CREDENTIAL_ENV]: '  cred-cursor-explicit  ' },
+      });
+      const createChatCalls3 = harness.execFile.mock.calls.filter((call) => Array.isArray(call[1]) && (call[1] as string[]).includes('create-chat'));
+      const createEnv3 = (createChatCalls3.at(-1)?.[2] as { env?: Record<string, string> } | undefined)?.env ?? {};
+      expect(createEnv3[HOOK_SESSION_CREDENTIAL_ENV]).toBe('cred-cursor-explicit');
+      expect(createEnv3.imcodes_hook_credential).toBeUndefined();
+
+      await provider.send(routeExplicit, 'hello explicit');
+      expect(harness.lastSpawn().env?.[HOOK_SESSION_CREDENTIAL_ENV]).toBe('cred-cursor-explicit');
+      expect(harness.lastSpawn().env?.imcodes_hook_credential).toBeUndefined();
+    } finally {
+      if (prevUpper === undefined) delete process.env[HOOK_SESSION_CREDENTIAL_ENV];
+      else process.env[HOOK_SESSION_CREDENTIAL_ENV] = prevUpper;
+      if (prevLower === undefined) delete process.env.imcodes_hook_credential;
+      else process.env.imcodes_hook_credential = prevLower;
     }
   });
 });
