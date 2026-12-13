@@ -1217,12 +1217,20 @@ function Get-ControlledNodeCredentialAbi([string]$TargetNodeRoot) {
       return 'unknown'
     }
     if ($cred -is [System.Collections.IDictionary]) {
-      if (-not $cred.Contains('abiProfile')) { return 'modern' }
-      $val = $cred['abiProfile']
+      $foundExact = $false
+      $val = $null
+      foreach ($entry in $cred.GetEnumerator()) {
+        if (($entry.Key -is [string]) -and ($entry.Key -ceq 'abiProfile')) {
+          $foundExact = $true
+          $val = $entry.Value
+          break
+        }
+      }
+      if (-not $foundExact) { return 'modern' }
     } else {
-      $prop = $cred.PSObject.Properties['abiProfile']
-      if ($null -eq $prop) { return 'modern' }
-      $val = $prop.Value
+      $matchedProps = @($cred.PSObject.Properties | Where-Object { $_.Name -ceq 'abiProfile' })
+      if ($matchedProps.Count -eq 0) { return 'modern' }
+      $val = $matchedProps[0].Value
     }
     if (-not ($val -is [string])) { return 'unknown' }
     if ($val -ceq 'modern' -or $val -ceq 'linux-glibc217' -or $val -ceq 'edge') {

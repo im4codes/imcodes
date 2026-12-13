@@ -4404,6 +4404,46 @@ chmod 755 "$home_arg/.codex/bin/codex" "$home_arg/.local/bin/claude"
       expect(lstatSync(nodePath).ino).toBe(beforeStat.ino);
       expect(readFileSync(nodePath, 'utf8')).toBe(sentinel);
     }
+
+    // Explicit clean install (NO credential.json) MUST still install default --node-exe even with staged-node.json present and no JSON parser on PATH
+    {
+      const isoClean = join(root, 'iso-clean-noparser');
+      const homeClean = join(root, 'home-clean-noparser');
+      mkdirSync(join(isoClean, 'controlled-node'), { recursive: true });
+      mkdirSync(join(isoClean, 'daemon-runtime', 'releases', '1.0.0'), { recursive: true });
+      execFileSync('cp', ['-Rp', `${fakeRt}/.`, join(isoClean, 'daemon-runtime', 'releases', '1.0.0')]);
+      mkdirSync(homeClean, { recursive: true });
+      writeFileSync(join(stagingDir, 'imcodes-node.abi'), 'modern\n', 'utf8');
+
+      const outClean = execFileSync(
+        '/bin/sh',
+        [
+          runnerPath,
+          '--phase',
+          'postinstall',
+          '--isolated-root',
+          isoClean,
+          '--home',
+          homeClean,
+          '--probe-runtime-dir',
+          join(isoClean, 'daemon-runtime', 'releases', '1.0.0'),
+          '--staged-node-dir',
+          stagingDir,
+          '--staged-default-node',
+          stagedDefault,
+          '--node-preserve-in-place',
+          '--no-service-control',
+        ],
+        {
+          env: { PATH: minimalBin, HOME: process.env.HOME ?? '/tmp', IMCODES_SKIP_AGENT_CLIS: '1' },
+          encoding: 'utf8',
+        },
+      );
+      expect(outClean).toContain('INSTALL_OK scenario=clean');
+      const installedCleanBin = join(isoClean, 'controlled-node', 'imcodes-node');
+      expect(existsSync(installedCleanBin)).toBe(true);
+      expect(readFileSync(installedCleanBin, 'utf8')).toContain('NEW_MODERN');
+    }
   });
 
   it('preserves edge binary on macOS .pkg install without --edge-node-exe, ignores leftover edge binary, and upgrades when --edge-node-exe is staged', async () => {
@@ -4561,6 +4601,8 @@ chmod 755 "$home_arg/.codex/bin/codex" "$home_arg/.local/bin/claude"
     const ps1Text = readFileSync(edgeBuilt.ps1Path, 'utf8');
     expect(ps1Text).toContain('PSCustomObject');
     expect(ps1Text).toContain('IDictionary');
+    expect(ps1Text).toContain("$_.Name -ceq 'abiProfile'");
+    expect(ps1Text).toContain("$entry.Key -ceq 'abiProfile'");
     expect(ps1Text).toContain('function Install-ControlledNodeBinary');
     expect(ps1Text).toContain('$ensureShortcut = ($plan.scenario -ne \'dev_symlink_exempt\')');
     expect(ps1Text).toContain('Sync-WindowsAideskShortcut $StartMenuShortcutPath $installedNodeExe \'--open-local-panel\' $shortcutIconLocation $ensureShortcut');
@@ -4622,10 +4664,26 @@ chmod 755 "$home_arg/.codex/bin/codex" "$home_arg/.local/bin/claude"
           '-StagedNodeDir', stagedDir, '-DefaultNodeAbi', 'modern',
           '-StartMenuShortcutPath', c.startSc, '-DesktopShortcutPath', c.deskSc,
         ], { env: { ...process.env, IMCODES_SKIP_AGENT_CLIS: '1' }, encoding: 'utf8' });
-        expect(out).toContain('scenario=partial_preserve');
+        expect((JSON.parse(out.trim()) as { scenario: string }).scenario).toBe('partial_preserve');
         expect(readFileSync(c.nodeExe, 'utf8')).toBe(`keep-${label}`);
         expect(existsSync(c.startSc)).toBe(true);
         expect(existsSync(c.deskSc)).toBe(true);
+      }
+
+      // 1b. Wrong-cased AbiProfile field is ignored just like Node runtime (treated as modern even when -AllowStagedEdgeNode is set)
+      {
+        const c = setupWinCase('partial-wrongcase-abi');
+        writeFileSync(c.nodeExe, 'old-modern');
+        writeFileSync(c.credPath, '{"nodeId":"125","token":"tok","AbiProfile":"edge"}');
+        writeFileSync(join(c.home, '.imcodes', 'server.json'), '{"serverId":"s","workerUrl":"https://app.im.codes","token":"t"}');
+        const out = execFileSync('powershell.exe', [
+          '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', built.ps1Path,
+          '-Mode', 'PostInstall', '-SkipOpenCode', '-IsolatedRoot', c.iso, '-HomeDir', c.home,
+          '-StagedNodeDir', stagedDir, '-DefaultNodeAbi', 'modern', '-AllowStagedEdgeNode',
+          '-StartMenuShortcutPath', c.startSc, '-DesktopShortcutPath', c.deskSc,
+        ], { env: { ...process.env, IMCODES_SKIP_AGENT_CLIS: '1' }, encoding: 'utf8' });
+        expect((JSON.parse(out.trim()) as { scenario: string }).scenario).toBe('partial_preserve');
+        expect(readFileSync(c.nodeExe, 'utf8')).toBe('modern-staged');
       }
 
       // 2. partial_preserve + modern node vs DefaultNodeAbi=linux-glibc217 must preserve modern binary
@@ -4639,7 +4697,7 @@ chmod 755 "$home_arg/.codex/bin/codex" "$home_arg/.local/bin/claude"
           '-Mode', 'PostInstall', '-SkipOpenCode', '-IsolatedRoot', c.iso, '-HomeDir', c.home,
           '-StagedNodeDir', stagedDir, '-DefaultNodeAbi', 'linux-glibc217',
         ], { env: { ...process.env, IMCODES_SKIP_AGENT_CLIS: '1' }, encoding: 'utf8' });
-        expect(out).toContain('scenario=partial_preserve');
+        expect((JSON.parse(out.trim()) as { scenario: string }).scenario).toBe('partial_preserve');
         expect(readFileSync(c.nodeExe, 'utf8')).toBe('keep-modern');
       }
 
@@ -4655,7 +4713,7 @@ chmod 755 "$home_arg/.codex/bin/codex" "$home_arg/.local/bin/claude"
           '-StagedNodeDir', stagedDir, '-DefaultNodeAbi', 'modern', '-AllowStagedEdgeNode',
           '-StartMenuShortcutPath', c.startSc, '-DesktopShortcutPath', c.deskSc,
         ], { env: { ...process.env, IMCODES_SKIP_AGENT_CLIS: '1' }, encoding: 'utf8' });
-        expect(out).toContain('scenario=partial_preserve');
+        expect((JSON.parse(out.trim()) as { scenario: string }).scenario).toBe('partial_preserve');
         expect(readFileSync(c.nodeExe, 'utf8')).toBe('new-edge-binary');
         expect(existsSync(c.startSc)).toBe(true);
         expect(existsSync(c.deskSc)).toBe(true);
@@ -4679,7 +4737,7 @@ chmod 755 "$home_arg/.codex/bin/codex" "$home_arg/.local/bin/claude"
           '-Mode', 'PostInstall', '-SkipOpenCode', '-IsolatedRoot', c.iso, '-HomeDir', c.home,
           '-StartMenuShortcutPath', c.startSc, '-DesktopShortcutPath', c.deskSc,
         ], { env: { ...process.env, IMCODES_SKIP_AGENT_CLIS: '1' }, encoding: 'utf8' });
-        expect(out).toContain('scenario=legacy_broken_takeover');
+        expect((JSON.parse(out.trim()) as { scenario: string }).scenario).toBe('legacy_broken_takeover');
         expect(existsSync(c.startSc)).toBe(true);
         expect(existsSync(c.deskSc)).toBe(true);
       }
@@ -4700,7 +4758,7 @@ chmod 755 "$home_arg/.codex/bin/codex" "$home_arg/.local/bin/claude"
           '-Mode', 'PostInstall', '-SkipOpenCode', '-IsolatedRoot', c.iso, '-HomeDir', c.home,
           '-StartMenuShortcutPath', c.startSc, '-DesktopShortcutPath', c.deskSc,
         ], { env: { ...process.env, IMCODES_SKIP_AGENT_CLIS: '1' }, encoding: 'utf8' });
-        expect(out).toContain('scenario=dev_symlink_exempt');
+        expect((JSON.parse(out.trim()) as { scenario: string }).scenario).toBe('dev_symlink_exempt');
         expect(existsSync(c.startSc)).toBe(false);
         expect(existsSync(c.deskSc)).toBe(false);
       }

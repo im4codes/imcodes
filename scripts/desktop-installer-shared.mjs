@@ -2186,7 +2186,19 @@ except Exception:
           ;;
       esac
     fi
-    printf '0|unknown|0\\n'
+    # No reliable JSON parser available -> read default ABI metadata / staged binary path (never authorize edge without verified manifest)
+    fallback_has_default="0"
+    if { [ -n "$STAGED_DEFAULT_NODE" ] && [ -f "$STAGED_DEFAULT_NODE" ]; } || { [ -n "$staging_dir" ] && [ -f "$staging_dir/imcodes-node" ]; }; then
+      fallback_has_default="1"
+    fi
+    fallback_abi="unknown"
+    if [ -n "$staging_dir" ] && [ -f "$staging_dir/imcodes-node.abi" ]; then
+      raw_abi="$(tr -d ' \\t\\r\\n' < "$staging_dir/imcodes-node.abi" 2>/dev/null || true)"
+      case "$raw_abi" in
+        modern|linux-glibc217|edge) fallback_abi="$raw_abi" ;;
+      esac
+    fi
+    printf '%s|%s|0\\n' "$fallback_has_default" "$fallback_abi"
     return 0
   fi
   # No staged-node.json present: default ABI from imcodes-node.abi if present (else modern), never authorize unmanifested edge binary
