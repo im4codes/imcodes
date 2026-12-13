@@ -16,7 +16,6 @@ import logger from '../util/logger.js';
 import { buildMemoryContextTimelinePayload } from './memory-context-timeline.js';
 import * as sessionStoreModule from '../store/session-store.js';
 import * as ccPresetsModule from './cc-presets.js';
-const { updateSessionState } = sessionStoreModule;
 import { getCodexHome, codexSessionDir, recentCodexSessionDirs, findCodexRolloutPathByUuid, extractCodexRolloutUuid } from '../util/codex-rollout-path.js';
 import { resolveContextWindow } from '../util/model-context.js';
 import { registerWatcherControl, unregisterWatcherControl, type WatcherControl } from './watcher-controls.js';
@@ -221,7 +220,7 @@ function emitSessionState(
       state: 'idle',
       ...(historyReplaySessions.has(sessionName) ? { [TIMELINE_SUPPRESS_PUSH_FIELD]: true } : {}),
     }, { source: 'daemon', confidence: 'high', activityEpoch: expectedEpoch });
-    updateSessionState(sessionName, 'idle');
+    updateSessionStateIfPresent(sessionName, 'idle');
     return;
   }
   sessionStates.set(sessionName, 'running');
@@ -236,11 +235,19 @@ function emitSessionState(
     state: 'running',
     ...(historyReplaySessions.has(sessionName) ? { [TIMELINE_SUPPRESS_PUSH_FIELD]: true } : {}),
   }, { source: 'daemon', confidence: 'high' });
-  updateSessionState(sessionName, 'running');
+  updateSessionStateIfPresent(sessionName, 'running');
 }
 
 function readOptionalExport<T>(mod: object, key: string): T | undefined {
-  return key in mod ? ((mod as Record<string, unknown>)[key] as T | undefined) : undefined;
+  // Guard with Object.keys so partial vi.mock() factories never trip Vitest's missing-export Proxy trap.
+  return Object.keys(mod).includes(key) ? ((mod as Record<string, unknown>)[key] as T | undefined) : undefined;
+}
+
+function updateSessionStateIfPresent(sessionName: string, state: 'idle' | 'running'): void {
+  readOptionalExport<typeof sessionStoreModule.updateSessionState>(
+    sessionStoreModule,
+    'updateSessionState',
+  )?.(sessionName, state);
 }
 
 function resolveCodexWatcherPresetContextWindow(sessionName: string): number | undefined {

@@ -272,4 +272,21 @@ describe('codex watcher refresh()', () => {
       expect.any(Object),
     );
   });
+
+  it('invokes updateSessionState for running and idle transitions when exported by session-store', async () => {
+    const store = await import('../../src/store/session-store.js');
+    vi.mocked(store.updateSessionState).mockClear();
+
+    parseLine('codex-state-call', JSON.stringify({
+      type: 'event_msg',
+      payload: { type: 'task_started' },
+    }));
+    parseLine('codex-state-call', JSON.stringify({
+      type: 'event_msg',
+      payload: { type: 'task_complete' },
+    }));
+
+    expect(vi.mocked(store.updateSessionState)).toHaveBeenNthCalledWith(1, 'codex-state-call', 'running');
+    expect(vi.mocked(store.updateSessionState)).toHaveBeenNthCalledWith(2, 'codex-state-call', 'idle');
+  });
 });

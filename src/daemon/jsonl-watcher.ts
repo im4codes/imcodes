@@ -47,7 +47,8 @@ export function projectPathKey(absPath: string): string {
 }
 
 function readOptionalExport<T>(mod: object, key: string): T | undefined {
-  return key in mod ? ((mod as Record<string, unknown>)[key] as T | undefined) : undefined;
+  // Guard with Object.keys so partial vi.mock() factories never trip Vitest's missing-export Proxy trap.
+  return Object.keys(mod).includes(key) ? ((mod as Record<string, unknown>)[key] as T | undefined) : undefined;
 }
 
 function resolveWatcherPresetContextWindow(sessionName: string, ccSessionId?: string): number | undefined {
