@@ -4102,6 +4102,150 @@ describe('opencode-cli transport discovery, classification, and guards', () => {
 
       await order2Provider.disconnect();
       await order2RestoreProvider.disconnect();
+
+      // Order 3: Same-tick microtask counterexample (auditor reproduction):
+      // 3a) Resolve failing v1 catalog and synchronously in the SAME tick invoke createSession/restoreSession/listSessions:
+      // synchronous v1AdmissionCount acquisition prevents listModels continuation from tearing down v1 mid-admission!
+      openCodeSdkRuntimeHooks.start = savedSdkStart;
+      resetOpenCodeCliCache();
+      let resolveTickCatalog!: (v: any) => void;
+      const tickCatalogPromise = new Promise((resolve) => { resolveTickCatalog = resolve; });
+      const tickV1CloseSpy = vi.fn(async () => {});
+      openCodeV1RuntimeHooks.start = vi.fn(async (opts) => {
+        const q = createAsyncQueue<Record<string, any>>();
+        opts.signal.addEventListener('abort', q.close, { once: true });
+        return {
+          client: {
+            session: {
+              create: vi.fn(async () => ({ data: { id: 'ses-v1-same-tick' } })),
+              get: vi.fn(async () => ({ data: { id: 'ses-v1-same-tick' } })),
+              list: vi.fn(async () => ({ data: [{ id: 'ses-v1-same-tick', title: 'SameTick' }] })),
+              message: vi.fn(async () => ({ data: null })),
+              messages: vi.fn(async () => ({ data: [] })),
+              prompt: vi.fn(async () => ({ data: {} })),
+              promptAsync: vi.fn(async () => ({ data: undefined })),
+              abort: vi.fn(async () => ({ data: true })),
+            },
+            provider: { list: vi.fn(() => tickCatalogPromise) },
+            event: { subscribe: vi.fn(async () => ({ stream: q.stream })) },
+            postSessionIdPermissionsPermissionId: vi.fn(async () => ({ data: true })),
+          } as any,
+          server: { url: 'http://127.0.0.1:42084', close: tickV1CloseSpy },
+        };
+      });
+
+      const sameTickProvider = new OpenCodeSdkProvider();
+      await sameTickProvider.connect({ cwd: root } as any);
+      openCodeSdkRuntimeHooks.start = embeddedUnexpectedStart;
+
+      const tickListPromise = sameTickProvider.listModels(true);
+      // Wait one tick so tickListPromise is suspended on provider.list(), then resolve catalog & call all 3 in ONE synchronous tick
+      await Promise.resolve();
+      resolveTickCatalog({ data: { connected: [], default: {}, all: [] } });
+      const sameTickCreate = sameTickProvider.createSession({ sessionKey: 'r-same-tick', cwd: root });
+      const sameTickRestore = sameTickProvider.restoreSession('ses-v1-same-tick');
+      const sameTickListSessions = sameTickProvider.listSessions();
+
+      const [tickListRes, tickRoute, tickRestored, tickListed] = await Promise.all([
+        tickListPromise,
+        sameTickCreate,
+        sameTickRestore,
+        sameTickListSessions,
+      ]);
+      expect(tickListRes.isAuthenticated).toBe(false);
+      expect(tickRoute).toBe('r-same-tick');
+      expect(typeof tickRestored).toBe('boolean');
+      expect(tickListed.map((s) => s.key)).toEqual(['ses-v1-same-tick']);
+      expect(tickV1CloseSpy).not.toHaveBeenCalled();
+      expect(embeddedUnexpectedStart).not.toHaveBeenCalled();
+      await sameTickProvider.disconnect();
+
+      // 3b) Same-microtask fallback win: resolve catalog, flush 1 microtask so fallback pauses on v1 teardown gate,
+      // then invoke createSession/restoreSession/listSessions -> all await fallback and succeed on embedded!
+      openCodeSdkRuntimeHooks.start = savedSdkStart;
+      resetOpenCodeCliCache();
+      let resolveGateCatalog!: (v: any) => void;
+      const gateCatalogPromise = new Promise((resolve) => { resolveGateCatalog = resolve; });
+      let notifyV1TeardownPaused!: () => void;
+      const v1TeardownPaused = new Promise<void>((resolve) => { notifyV1TeardownPaused = resolve; });
+      let releaseV1TeardownGate!: () => void;
+      const v1TeardownGate = new Promise<void>((resolve) => { releaseV1TeardownGate = resolve; });
+      openCodeV1RuntimeHooks.start = vi.fn(async (opts) => {
+        const q = createAsyncQueue<Record<string, any>>();
+        opts.signal.addEventListener('abort', q.close, { once: true });
+        return {
+          client: {
+            session: {
+              create: vi.fn(async () => ({ data: { id: 'ses-unused' } })),
+              get: vi.fn(async () => ({ data: { id: 'ses-unused' } })),
+              list: vi.fn(async () => ({ data: [] })),
+              message: vi.fn(async () => ({ data: null })),
+              messages: vi.fn(async () => ({ data: [] })),
+              prompt: vi.fn(async () => ({ data: {} })),
+              promptAsync: vi.fn(async () => ({ data: undefined })),
+              abort: vi.fn(async () => ({ data: true })),
+            },
+            provider: { list: vi.fn(() => gateCatalogPromise) },
+            event: { subscribe: vi.fn(async () => ({ stream: q.stream })) },
+            postSessionIdPermissionsPermissionId: vi.fn(async () => ({ data: true })),
+          } as any,
+          server: {
+            url: 'http://127.0.0.1:42085',
+            close: vi.fn(async () => {
+              notifyV1TeardownPaused();
+              await v1TeardownGate;
+            }),
+          },
+        };
+      });
+
+      const gateProvider = new OpenCodeSdkProvider();
+      await gateProvider.connect({ cwd: root } as any);
+      openCodeSdkRuntimeHooks.start = vi.fn(async (opts) => {
+        const eq = createAsyncQueue<Record<string, any>>();
+        opts.signal.addEventListener('abort', eq.close, { once: true });
+        return {
+          client: {
+            sessions: {
+              create: vi.fn(async () => ({ id: 'ses-emb-gate' })),
+              get: vi.fn(async ({ sessionID }: { sessionID: string }) => ({ id: sessionID })),
+              prompt: vi.fn(async () => ({})),
+            },
+            session: {
+              list: vi.fn(async () => ({ data: [{ id: 'ses-emb-gate', title: 'EmbGate' }] })),
+              interrupt: vi.fn(async () => ({})),
+            },
+            provider: { list: vi.fn(async () => ({ data: [{ id: 'opencode', name: 'OpenCode', activation: 'enabled' }] })) },
+            model: {
+              list: vi.fn(async () => ({ data: [{ providerID: 'opencode', modelID: 'big-pickle', name: 'Big Pickle', enabled: true, type: 'chat' }] })),
+              default: vi.fn(async () => ({ data: { providerID: 'opencode', modelID: 'big-pickle' } })),
+            },
+            message: { list: vi.fn(async () => ({ data: [] })) },
+            events: { subscribe: vi.fn(async () => eq.stream) },
+          } as any,
+          server: { url: 'http://127.0.0.1:42086', close: vi.fn(async () => { eq.close(); }) },
+        };
+      });
+
+      const gateListPromise = gateProvider.listModels(true);
+      await Promise.resolve();
+      resolveGateCatalog({ data: { connected: [], default: {}, all: [] } });
+      await v1TeardownPaused;
+      const postGateCreate = gateProvider.createSession({ sessionKey: 'r-gate-emb', cwd: root });
+      const postGateRestore = gateProvider.restoreSession('ses-emb-gate');
+      const postGateListSessions = gateProvider.listSessions();
+      releaseV1TeardownGate();
+      const [gList, gRoute, gRestored, gListed] = await Promise.all([
+        gateListPromise,
+        postGateCreate,
+        postGateRestore,
+        postGateListSessions,
+      ]);
+      expect(gList.isAuthenticated).toBe(true);
+      expect(gRoute).toBe('r-gate-emb');
+      expect(gRestored).toBe(true);
+      expect(gListed.map((s) => s.key)).toEqual(['ses-emb-gate']);
+      await gateProvider.disconnect();
     } finally {
       openCodeSdkRuntimeHooks.start = savedSdkStart;
       if (savedPath !== undefined) process.env.PATH = savedPath;

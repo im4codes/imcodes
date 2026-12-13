@@ -2738,18 +2738,24 @@ export class OpenCodeSdkProvider implements TransportProvider, InteractiveQuesti
     return this.sessions.size > 0 || this.v1AdmissionCount > 0 || Boolean(v1?.hasActiveSessions());
   }
 
-  private async awaitPendingV1Fallback(): Promise<void> {
-    while (this.v1ToEmbeddedFallbackPromise) {
-      await this.v1ToEmbeddedFallbackPromise.catch(() => {});
-    }
-  }
-
-  private async withV1Admission<T>(fn: () => Promise<T>): Promise<T> {
-    this.v1AdmissionCount += 1;
-    try {
-      return await fn();
-    } finally {
-      this.v1AdmissionCount = Math.max(0, this.v1AdmissionCount - 1);
+  private async runWithStableTransportBoundary<T>(
+    fn: (v1: OpenCodeV1CliProvider | null) => Promise<T>,
+  ): Promise<T> {
+    while (true) {
+      if (this.v1ToEmbeddedFallbackPromise) {
+        await this.v1ToEmbeddedFallbackPromise.catch(() => {});
+        continue;
+      }
+      const v1 = this.v1Delegate;
+      if (v1) {
+        this.v1AdmissionCount += 1;
+        try {
+          return await fn(v1);
+        } finally {
+          this.v1AdmissionCount = Math.max(0, this.v1AdmissionCount - 1);
+        }
+      }
+      return await fn(null);
     }
   }
 
@@ -3037,13 +3043,8 @@ export class OpenCodeSdkProvider implements TransportProvider, InteractiveQuesti
     ) > 0;
   }
 
-  async createSession(config: SessionConfig): Promise<string> {
-    await this.awaitPendingV1Fallback();
-    const holdV1Admission = Boolean(this.v1Delegate);
-    if (holdV1Admission) {
-      this.v1AdmissionCount += 1;
-    }
-    try {
+  createSession(config: SessionConfig): Promise<string> {
+    return this.runWithStableTransportBoundary(async (v1) => {
       const routeId = config.bindExistingKey ?? config.sessionKey;
       const resumeId = safeString(config.resumeId);
       if (!config.skipCreate || config.fresh) {
@@ -3114,7 +3115,7 @@ export class OpenCodeSdkProvider implements TransportProvider, InteractiveQuesti
         }
       }
 
-      if (this.v1Delegate) {
+      if (v1) {
         if (config.skipCreate && resumeId) {
           const resolvedOwner = await this.resolveV1VsEmbeddedOwner(resumeId, {
             cwd: config.cwd,
@@ -3137,17 +3138,13 @@ export class OpenCodeSdkProvider implements TransportProvider, InteractiveQuesti
             this.embeddedFallbackRoutes.add(restoredRoute);
             return restoredRoute;
           }
-          return await this.v1Delegate.createSession(config);
+          return await v1.createSession(config);
         }
-        return await this.v1Delegate.createSession(config);
+        return await v1.createSession(config);
       }
       this.assertConnected();
       return await this.createEmbeddedOrV2SessionInner(config, routeId, resumeId, activeMode, confirmedV1Migration);
-    } finally {
-      if (holdV1Admission) {
-        this.v1AdmissionCount = Math.max(0, this.v1AdmissionCount - 1);
-      }
-    }
+    });
   }
 
   private async createEmbeddedOrV2SessionInner(
@@ -3867,12 +3864,9 @@ export class OpenCodeSdkProvider implements TransportProvider, InteractiveQuesti
     }
   }
 
-  async restoreSession(sessionId: string): Promise<boolean> {
-    await this.awaitPendingV1Fallback();
-    if (this.v1Delegate) {
-      return await this.withV1Admission(async () => {
-        const v1 = this.v1Delegate;
-        if (!v1) return await this.restoreSession(sessionId);
+  restoreSession(sessionId: string): Promise<boolean> {
+    return this.runWithStableTransportBoundary(async (v1) => {
+      if (v1) {
         const owner = await this.resolveV1VsEmbeddedOwner(sessionId, { cwd: this.catalogDirectory });
         if (owner === 'missing') return false;
         if (owner === 'embedded') {
@@ -3883,65 +3877,62 @@ export class OpenCodeSdkProvider implements TransportProvider, InteractiveQuesti
           return await fallback.restoreSession(sessionId);
         }
         return await v1.restoreSession(sessionId);
-      });
-    }
-    const client = this.assertConnected();
-    const isV2Cli = this.transportResolution?.mode === OPENCODE_TRANSPORT_MODES.V2_CLI;
-    if (isV2Cli) {
+      }
+      const client = this.assertConnected();
+      const isV2Cli = this.transportResolution?.mode === OPENCODE_TRANSPORT_MODES.V2_CLI;
+      if (isV2Cli) {
+        try {
+          const existing = await client.sessions.get({ sessionID: sessionId });
+          return safeString(existing?.id) === sessionId;
+        } catch (getError) {
+          if (isNotFoundError(getError) && await this.shouldGraduateUnownedV2Session(sessionId)) {
+            return true;
+          }
+        }
+      }
       try {
-        const existing = await client.sessions.get({ sessionID: sessionId });
-        return safeString(existing?.id) === sessionId;
-      } catch (getError) {
-        if (isNotFoundError(getError) && await this.shouldGraduateUnownedV2Session(sessionId)) {
-          return true;
+        const session = await this.ensureSessionPresentOrImportLegacy(client, sessionId, this.catalogDirectory);
+        return safeString(session?.id) === sessionId;
+      } catch (error) {
+        if (
+          isV2Cli
+          && isNotFoundError(error)
+          && await inspectOpenCodeSqliteSession(sessionId, resolveOpenCodeEmbeddedDbCandidates(this.databasePath))
+        ) {
+          if (await this.shouldGraduateUnownedV2Session(sessionId)) {
+            return true;
+          }
+          const fallback = await this.ensureEmbeddedFallbackDelegate();
+          return await fallback.restoreSession(sessionId);
         }
-      }
-    }
-    try {
-      const session = await this.ensureSessionPresentOrImportLegacy(client, sessionId, this.catalogDirectory);
-      return safeString(session?.id) === sessionId;
-    } catch (error) {
-      if (
-        isV2Cli
-        && isNotFoundError(error)
-        && await inspectOpenCodeSqliteSession(sessionId, resolveOpenCodeEmbeddedDbCandidates(this.databasePath))
-      ) {
-        if (await this.shouldGraduateUnownedV2Session(sessionId)) {
-          return true;
+        if (!isNotFoundError(error)) {
+          logger.warn({ provider: this.id, sessionId, error }, 'OpenCode restoreSession failed');
         }
-        const fallback = await this.ensureEmbeddedFallbackDelegate();
-        return await fallback.restoreSession(sessionId);
+        return false;
       }
-      if (!isNotFoundError(error)) {
-        logger.warn({ provider: this.id, sessionId, error }, 'OpenCode restoreSession failed');
-      }
-      return false;
-    }
+    });
   }
 
-  async listSessions(options: RemoteSessionListOptions = {}): Promise<RemoteSessionInfo[]> {
-    await this.awaitPendingV1Fallback();
-    if (this.v1Delegate) {
-      return await this.withV1Admission(async () => {
-        const v1 = this.v1Delegate;
-        if (!v1) return await this.listSessions(options);
+  listSessions(options: RemoteSessionListOptions = {}): Promise<RemoteSessionInfo[]> {
+    return this.runWithStableTransportBoundary(async (v1) => {
+      if (v1) {
         return await v1.listSessions(options);
+      }
+      const client = this.assertConnected();
+      const directory = safeString(options.directory);
+      const result = await client.session.list(directory ? { directory } : undefined);
+      const rows = Array.isArray(result?.data) ? result.data : [];
+      return rows.map((session) => {
+        const displayName = safeString(session.title);
+        const dir = safeString(session.location?.directory);
+        const updatedAt = positiveNumber(session.time?.updated);
+        return {
+          key: String(session.id),
+          ...(displayName ? { displayName } : {}),
+          ...(dir ? { directory: dir } : {}),
+          ...(updatedAt !== undefined ? { updatedAt } : {}),
+        };
       });
-    }
-    const client = this.assertConnected();
-    const directory = safeString(options.directory);
-    const result = await client.session.list(directory ? { directory } : undefined);
-    const rows = Array.isArray(result?.data) ? result.data : [];
-    return rows.map((session) => {
-      const displayName = safeString(session.title);
-      const dir = safeString(session.location?.directory);
-      const updatedAt = positiveNumber(session.time?.updated);
-      return {
-        key: String(session.id),
-        ...(displayName ? { displayName } : {}),
-        ...(dir ? { directory: dir } : {}),
-        ...(updatedAt !== undefined ? { updatedAt } : {}),
-      };
     });
   }
 
