@@ -30,8 +30,11 @@ export interface DaemonProcessIdentity {
   startToken: string;
 }
 
+export type InstanceLockOwnerKind = 'daemon' | 'worktrees-migration';
+
 export interface InstanceLockMetadata extends DaemonProcessIdentity {
   version: 1;
+  ownerKind?: InstanceLockOwnerKind;
   acquiredAt: number;
   socketPath: string;
   sessionIds: string[];
@@ -43,6 +46,7 @@ export interface InstanceLockHandle {
   socketPath: string;
   metadataPath: string;
   pidPath: string;
+  writePidFile: boolean;
   identity: DaemonProcessIdentity;
   metadata: InstanceLockMetadata;
   released: boolean;
@@ -52,6 +56,8 @@ export interface AcquireInstanceLockOptions {
   socketPath?: string;
   metadataPath?: string;
   pidPath?: string;
+  ownerKind?: InstanceLockOwnerKind;
+  writePidFile?: boolean;
   currentIdentity?: DaemonProcessIdentity;
   probeProcessStartToken?: (pid: number) => string | null;
   /** Fail-closed liveness seam. Takes precedence over `probeProcessStartToken`. */
@@ -111,6 +117,13 @@ export function daemonProcessAppearsRunning(
   probe: (pid: number) => ProcessLiveness = probeProcessLiveness,
 ): boolean {
   return daemonProcessAppearsRunningWithProbe(pid, probe);
+}
+
+export function isMigrationLockOwner(owner: Pick<InstanceLockMetadata, 'ownerKind' | 'residualResources'> | null | undefined): boolean {
+  return Boolean(
+    owner
+    && (owner.ownerKind === 'worktrees-migration' || owner.residualResources?.includes('worktrees-migration')),
+  );
 }
 
 export function readInstanceLockMetadata(metadataPath = join(resolveImcodesHome(), 'daemon.lock.json')): InstanceLockMetadata | null {
@@ -280,8 +293,10 @@ export async function acquireInstanceLock(options: AcquireInstanceLockOptions = 
   const connectTimeoutMs = options.connectTimeoutMs ?? 500;
   if (process.platform !== 'win32') mkdirSync(dirname(socketPath), { recursive: true });
 
+  const writePidFile = options.writePidFile !== false;
   let metadata: InstanceLockMetadata = {
     version: 1,
+    ...(options.ownerKind ? { ownerKind: options.ownerKind } : {}),
     ...identity,
     acquiredAt: Date.now(),
     socketPath,
@@ -295,15 +310,17 @@ export async function acquireInstanceLock(options: AcquireInstanceLockOptions = 
     if (outcome === 'listening') {
       try {
         writeMetadata(metadataPath, metadata);
-        writeFileSync(pidPath, String(identity.pid), { encoding: 'utf8', mode: 0o600 });
+        if (writePidFile) {
+          writeFileSync(pidPath, String(identity.pid), { encoding: 'utf8', mode: 0o600 });
+        }
       } catch (error) {
         await new Promise<void>((resolve) => server.close(() => resolve()));
         if (process.platform !== 'win32') removePath(socketPath);
         removePath(metadataPath);
-        removePath(pidPath);
+        if (writePidFile) removePath(pidPath);
         throw error;
       }
-      return { server, socketPath, metadataPath, pidPath, identity, metadata, released: false };
+      return { server, socketPath, metadataPath, pidPath, writePidFile, identity, metadata, released: false };
     }
 
     const socketOwner = await probeSocket(socketPath, connectTimeoutMs);
@@ -376,9 +393,11 @@ export async function releaseInstanceLock(handle: InstanceLockHandle): Promise<v
   if (!current || !sameIdentity(current, handle.identity)) return;
   if (process.platform !== 'win32') removePath(handle.socketPath);
   removePath(handle.metadataPath);
-  try {
-    if (Number.parseInt(readFileSync(handle.pidPath, 'utf8').trim(), 10) === handle.identity.pid) {
-      removePath(handle.pidPath);
-    }
-  } catch { /* missing or foreign PID file */ }
+  if (handle.writePidFile) {
+    try {
+      if (Number.parseInt(readFileSync(handle.pidPath, 'utf8').trim(), 10) === handle.identity.pid) {
+        removePath(handle.pidPath);
+      }
+    } catch { /* missing or foreign PID file */ }
+  }
 }

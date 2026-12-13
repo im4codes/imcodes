@@ -1037,4 +1037,239 @@ describe('migrateDaemonWorktrees & CLI `imcodes worktrees migrate`', () => {
       if (matched.ok) expect(matched.matches.some((m) => m.pid === 4242)).toBe(true);
     }
   });
+
+  it('atomically publishes metadata and refuses 0-byte or mismatched destination metadata without deleting source metadata', async () => {
+    const home = makeTempDir('imcodes-wt-meta-');
+    const stateDir = join(home, 'state');
+    const sourceRoot = join(stateDir, 'worktrees');
+    const targetRoot = join(home, 'target-meta');
+    mkdirSync(sourceRoot, { recursive: true });
+
+    const sample = createSampleGitRepoWithWorktree(home, sourceRoot, { taskId: 'tsk_metacrash' });
+
+    // 1. Subprocess exits 89 right before atomic metadata publish: dstMetadataPath never becomes 0-byte, retry completes cleanly.
+    const crashMetaScript = `
+      import { migrateDaemonWorktrees } from ${JSON.stringify(resolve('src/daemon/worktrees-migration.ts'))};
+      await migrateDaemonWorktrees(
+        { targetRoot: ${JSON.stringify(targetRoot)} },
+        {
+          beforeMetadataPublish: async () => {
+            process.exit(89);
+          },
+        },
+      );
+    `;
+    const crashExit = await new Promise<{ code: number }>((done) => {
+      const child = execFile(
+        process.execPath,
+        ['--import', 'tsx', '--input-type=module', '-e', crashMetaScript],
+        { env: { ...process.env, HOME: home, IMCODES_HOME: stateDir, IMCODES_WORKTREES_ROOT: '' }, timeout: 30_000 },
+        (error) => done({ code: error && typeof error.code === 'number' ? error.code : (error ? 1 : 0) }),
+      );
+      child.stdin?.end();
+    });
+    expect(crashExit.code).toBe(89);
+
+    const movedAsgDir = join(targetRoot, sample.projectName, sample.sessionName, sample.assignmentId);
+    const movedRepo = join(movedAsgDir, 'repo');
+    const dstMeta = join(movedAsgDir, 'metadata.json');
+    expect(existsSync(movedRepo)).toBe(true);
+    expect(existsSync(dstMeta)).toBe(false);
+    expect(existsSync(sample.metadataPath)).toBe(true);
+
+    // Expire crashed child's file locks, then place a 0-byte dstMeta and verify retry REFUSES and keeps srcMetadataPath + journal.
+    for (const lockFile of [join(stateDir, 'worktrees-migration.lock'), join(sourceRoot, '.supervision-worktree-gc.lock')]) {
+      const parsedLock = JSON.parse(readFileSync(lockFile, 'utf8')) as Record<string, unknown>;
+      writeFileSync(lockFile, JSON.stringify({ ...parsedLock, startedAt: 0 }), 'utf8');
+    }
+    writeFileSync(dstMeta, '', 'utf8');
+
+    vi.stubEnv('HOME', home);
+    vi.stubEnv('IMCODES_HOME', stateDir);
+    vi.stubEnv('IMCODES_WORKTREES_ROOT', '');
+    delete process.env['IMCODES_WORKTREES_ROOT'];
+
+    const { migrateDaemonWorktrees } = await import('../../src/daemon/worktrees-migration.js');
+    const emptyMetaRes = await migrateDaemonWorktrees({ targetRoot });
+    expect(emptyMetaRes.ok).toBe(false);
+    expect(emptyMetaRes.failed).toHaveLength(1);
+    expect(emptyMetaRes.failed[0]!.error).toContain('Destination metadata conflict');
+    expect(emptyMetaRes.configUpdated).toBe(false);
+    expect(existsSync(sample.metadataPath)).toBe(true);
+    expect(existsSync(join(stateDir, 'worktrees-migration-journal.json'))).toBe(true);
+
+    // Mismatched taskId metadata at destination must also fail closed without deleting source metadata.
+    writeFileSync(dstMeta, JSON.stringify({ taskId: 'tsk_wrong', repoPath: movedRepo }), 'utf8');
+    const mismatchMetaRes = await migrateDaemonWorktrees({ targetRoot });
+    expect(mismatchMetaRes.ok).toBe(false);
+    expect(mismatchMetaRes.failed[0]!.error).toContain('mismatched_taskId');
+    expect(existsSync(sample.metadataPath)).toBe(true);
+
+    // Removing the corrupt/foreign obstacle allows idempotent retry to publish full metadata and finish cleanly.
+    rmSync(dstMeta);
+    const recoveredRes = await migrateDaemonWorktrees({ targetRoot });
+    expect(recoveredRes.ok).toBe(true);
+    expect(recoveredRes.configUpdated).toBe(true);
+    expect(existsSync(sample.metadataPath)).toBe(false);
+    const finalMeta = JSON.parse(readFileSync(dstMeta, 'utf8')) as { taskId: string; repoPath: string };
+    expect(finalMeta.taskId).toBe(sample.taskId);
+    expect(finalMeta.repoPath).toBe(movedRepo);
+  });
+
+  it('preserves external destination directory sentinel on conflict during apply, cross-device copy, and journal retry', async () => {
+    const home = makeTempDir('imcodes-wt-extdst-');
+    const stateDir = join(home, 'state');
+    const sourceRoot = join(stateDir, 'worktrees');
+    const targetRoot = join(home, 'target-extdst');
+    mkdirSync(sourceRoot, { recursive: true });
+
+    vi.stubEnv('HOME', home);
+    vi.stubEnv('IMCODES_HOME', stateDir);
+    vi.stubEnv('IMCODES_WORKTREES_ROOT', '');
+    delete process.env['IMCODES_WORKTREES_ROOT'];
+
+    const sample = createSampleGitRepoWithWorktree(home, sourceRoot, { taskId: 'tsk_ext' });
+    const dstAsgDir = join(targetRoot, sample.projectName, sample.sessionName, sample.assignmentId);
+    const externalDst = join(dstAsgDir, 'repo');
+    const sentinel = join(externalDst, 'external-sentinel.txt');
+    const { migrateDaemonWorktrees } = await import('../../src/daemon/worktrees-migration.js');
+
+    // 1. Same-device race after in_progress journal write: external dstRepo created before git move.
+    const sameDevConflict = await migrateDaemonWorktrees(
+      { targetRoot, updateConfig: false },
+      {
+        beforeRepoMove: async () => {
+          mkdirSync(externalDst, { recursive: true });
+          writeFileSync(sentinel, 'do-not-delete\n', 'utf8');
+        },
+      },
+    );
+    expect(sameDevConflict.ok).toBe(false);
+    expect(sameDevConflict.failed).toHaveLength(1);
+    expect(existsSync(sample.repoPath)).toBe(true);
+    expect(readFileSync(sentinel, 'utf8')).toBe('do-not-delete\n');
+
+    // 2. Cross-device copy_repair race with external dstRepo: copies to staging, fails at exclusive dstRepo mkdir, preserves sentinel.
+    rmSync(externalDst, { recursive: true, force: true });
+    const copyConflict = await migrateDaemonWorktrees(
+      { targetRoot, updateConfig: false },
+      {
+        forceCrossDeviceFallback: true,
+        beforeRepoMove: async () => {
+          mkdirSync(externalDst, { recursive: true });
+          writeFileSync(sentinel, 'do-not-delete-copy\n', 'utf8');
+        },
+      },
+    );
+    expect(copyConflict.ok).toBe(false);
+    expect(copyConflict.failed).toHaveLength(1);
+    expect(existsSync(sample.repoPath)).toBe(true);
+    expect(readFileSync(sentinel, 'utf8')).toBe('do-not-delete-copy\n');
+
+    // 3. Pending in_progress journal retry when both srcRepo and external dstRepo exist preserves external sentinel.
+    const fakeStagingDst = `${externalDst}.staging-${sample.taskId}`;
+    mkdirSync(fakeStagingDst, { recursive: true });
+    writeFileSync(join(fakeStagingDst, 'partial.txt'), 'temp\n', 'utf8');
+    writeFileSync(
+      join(stateDir, 'worktrees-migration-journal.json'),
+      JSON.stringify({
+        version: 1,
+        sourceRoot,
+        targetRoot,
+        records: [{
+          status: 'in_progress',
+          srcRepo: sample.repoPath,
+          dstRepo: externalDst,
+          isLinkedWorktree: true,
+          hadGit: true,
+          stagingDst: fakeStagingDst,
+          srcMetadataPath: sample.metadataPath,
+          dstMetadataPath: join(dstAsgDir, 'metadata.json'),
+          metadataUpdated: false,
+          method: 'git_worktree_move',
+        }],
+        updatedAt: Date.now(),
+      }),
+      'utf8',
+    );
+    const retryConflict = await migrateDaemonWorktrees({ targetRoot, updateConfig: false });
+    expect(retryConflict.ok).toBe(false);
+    expect(retryConflict.failed[0]!.error).toContain('Destination conflict');
+    expect(existsSync(fakeStagingDst)).toBe(false);
+    expect(existsSync(sample.repoPath)).toBe(true);
+    expect(readFileSync(sentinel, 'utf8')).toBe('do-not-delete-copy\n');
+  });
+
+  it('protects active migration holder from daemon.pid targeting and macOS launchctl restart/signal paths', async () => {
+    const home = makeTempDir('imcodes-wt-norestart-');
+    const stateDir = join(home, 'state');
+    const sourceRoot = join(stateDir, 'worktrees');
+    const targetRoot = join(home, 'target-norestart');
+    mkdirSync(sourceRoot, { recursive: true });
+
+    vi.stubEnv('HOME', home);
+    vi.stubEnv('IMCODES_HOME', stateDir);
+    vi.stubEnv('IMCODES_WORKTREES_ROOT', '');
+    delete process.env['IMCODES_WORKTREES_ROOT'];
+
+    createSampleGitRepoWithWorktree(home, sourceRoot, { taskId: 'tsk_norestart' });
+    const { migrateDaemonWorktrees } = await import('../../src/daemon/worktrees-migration.js');
+    const { killStaleImcodesProcesses, restartMacosLaunchdService } = await import('../../src/cli.js');
+
+    let notifyLocked!: () => void;
+    let releaseMig!: () => void;
+    const lockedReady = new Promise<void>((resolve) => { notifyLocked = resolve; });
+    const waitRelease = new Promise<void>((resolve) => { releaseMig = resolve; });
+
+    const migPromise = migrateDaemonWorktrees(
+      { targetRoot },
+      {
+        probeProcessesInside: async () => {
+          notifyLocked();
+          await waitRelease;
+          return { ok: true, matches: [] };
+        },
+      },
+    );
+
+    await lockedReady;
+    // Migration must hold daemon.lock.json with ownerKind=worktrees-migration and must NOT write daemon.pid.
+    expect(existsSync(join(stateDir, 'daemon.pid'))).toBe(false);
+    const lockJson = JSON.parse(readFileSync(join(stateDir, 'daemon.lock.json'), 'utf8')) as {
+      pid: number;
+      startToken: string;
+      ownerKind?: string;
+    };
+    expect(lockJson.ownerKind).toBe('worktrees-migration');
+
+    const launchctlCalls: string[] = [];
+    const killCalls: Array<{ pid: number; signal: string | number }> = [];
+    const plistPath = join(home, 'com.imcodes.daemon.plist');
+    writeFileSync(plistPath, '<plist/>', 'utf8');
+
+    // Simulated macOS launchctl restart must block before unloading/reloading or signalling migration.
+    expect(() => restartMacosLaunchdService({
+      plistPath,
+      homeDir: stateDir,
+      runCommand: (cmd) => { launchctlCalls.push(cmd); },
+      staleDeps: {
+        homeDir: stateDir,
+        killProcess: (pid, sig) => { killCalls.push({ pid, signal: sig }); },
+      },
+    })).toThrow(/Worktrees migration/i);
+    expect(launchctlCalls).toEqual([]);
+    expect(killCalls).toEqual([]);
+
+    // Even if a synthetic daemon.pid points at another PID while ownerKind=worktrees-migration is active, killStaleImcodesProcesses never signals.
+    writeFileSync(join(stateDir, 'daemon.pid'), String(lockJson.pid), 'utf8');
+    expect(() => killStaleImcodesProcesses({
+      homeDir: stateDir,
+      killProcess: (pid, sig) => { killCalls.push({ pid, signal: sig }); },
+    })).toThrow(/Worktrees migration/i);
+    expect(killCalls).toEqual([]);
+
+    releaseMig();
+    const res = await migPromise;
+    expect(res.ok).toBe(true);
+  });
 });

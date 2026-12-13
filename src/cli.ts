@@ -99,7 +99,13 @@ import { PROJECT_ROOT } from './util/project-root.js';
 import { asReleaseChannel, getReleaseChannel } from '../shared/imcodes-version.js';
 import { DAEMON_UPGRADE_TARGET_LATEST } from '../shared/daemon-upgrade.js';
 import { INSTALLER_CONFIG_BASENAME, normalizeRegistryBase } from '../shared/installer-contract.js';
-import { daemonProcessAppearsRunning, isRecordedProcessIdentityCurrent, readInstanceLockMetadata } from './daemon/instance-lock.js';
+import {
+  daemonProcessAppearsRunning,
+  isMigrationLockOwner,
+  isRecordedProcessIdentityCurrent,
+  readInstanceLockMetadata,
+  type InstanceLockMetadata,
+} from './daemon/instance-lock.js';
 import { markNonDaemonProcess } from './daemon/process-role.js';
 import { resolveImcodesHome } from './util/windows-daemon-lock.js';
 import { resolvePosixDaemonServicePaths } from './util/posix-daemon-service.js';
@@ -238,10 +244,68 @@ function formatStorageStatus(storage: DaemonFilesystemSpace | null): string {
   return `${color}${storage.status}\x1b[0m (${formatBytes(storage.freeBytes)} free, ${storage.usedPercent}% used)`;
 }
 
+export interface StaleProcessControlDeps {
+  homeDir?: string;
+  readLockMetadata?: (metadataPath?: string) => InstanceLockMetadata | null;
+  isIdentityCurrent?: (owner: Pick<InstanceLockMetadata, 'pid' | 'startToken'>) => boolean;
+  killProcess?: (pid: number, signal: NodeJS.Signals | 0) => void;
+  sleepMs?: (ms: number) => void;
+}
+
+export function getActiveWorktreesMigrationOwner(
+  homeDir: string = resolveImcodesHome(),
+  deps: Pick<StaleProcessControlDeps, 'readLockMetadata' | 'isIdentityCurrent' | 'killProcess'> = {},
+): { pid: number; source: 'instance_lock' | 'migration_lock' } | null {
+  const readMeta = deps.readLockMetadata ?? readInstanceLockMetadata;
+  const isCurrent = deps.isIdentityCurrent ?? isRecordedProcessIdentityCurrent;
+  const owner = readMeta(join(homeDir, 'daemon.lock.json'));
+  if (owner && isMigrationLockOwner(owner) && isCurrent(owner)) {
+    return { pid: owner.pid, source: 'instance_lock' };
+  }
+
+  const migLockPath = join(homeDir, 'worktrees-migration.lock');
+  try {
+    const info = lstatSync(migLockPath);
+    if (info.isFile() && !info.isSymbolicLink()) {
+      const parsed = JSON.parse(readFileSync(migLockPath, 'utf8')) as { pid?: unknown };
+      const pid = Number(parsed.pid);
+      if (Number.isInteger(pid) && pid > 0 && pid !== process.pid) {
+        const checkKill = deps.killProcess ?? ((p, sig) => { process.kill(p, sig); });
+        try {
+          checkKill(pid, 0);
+          return { pid, source: 'migration_lock' };
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException)?.code === 'EPERM') {
+            return { pid, source: 'migration_lock' };
+          }
+        }
+      }
+    }
+  } catch { /* no active migration lock */ }
+  return null;
+}
+
+export function assertNoActiveWorktreesMigration(
+  actionLabel: string,
+  homeDir: string = resolveImcodesHome(),
+  deps: Pick<StaleProcessControlDeps, 'readLockMetadata' | 'isIdentityCurrent' | 'killProcess'> = {},
+): void {
+  const active = getActiveWorktreesMigrationOwner(homeDir, deps);
+  if (active) {
+    throw new Error(
+      `Worktrees migration (pid ${active.pid}) holds the daemon lock; cannot ${actionLabel} until migration finishes.`,
+    );
+  }
+}
+
 /** Kill any lingering imcodes daemon processes after launchctl unload.
- *  Uses PID file (~/.imcodes/daemon.pid) for reliable targeting. */
-function killStaleImcodesProcesses(): void {
-  const pidPath = resolve(resolveImcodesHome(), 'daemon.pid');
+ *  Uses PID file (~/.imcodes/daemon.pid) for reliable targeting, and refuses to
+ *  signal a process while worktrees migration owns the instance lock. */
+export function killStaleImcodesProcesses(deps: StaleProcessControlDeps = {}): void {
+  const stateHome = deps.homeDir ?? resolveImcodesHome();
+  assertNoActiveWorktreesMigration('kill stale daemon processes', stateHome, deps);
+
+  const pidPath = resolve(stateHome, 'daemon.pid');
   let pid: number | null = null;
   try {
     const raw = readFileSync(pidPath, 'utf8').trim();
@@ -249,25 +313,49 @@ function killStaleImcodesProcesses(): void {
     if (!pid || pid <= 0 || pid === process.pid) return;
   } catch { return; /* no PID file — nothing to kill */ }
 
-  const owner = readInstanceLockMetadata();
-  if (!owner || owner.pid !== pid || !isRecordedProcessIdentityCurrent(owner)) {
-    console.warn(`[imcodes-daemon] refusing PID-only cleanup for ${pid}: exact PID+start identity is unavailable or stale`);
+  const readMeta = deps.readLockMetadata ?? readInstanceLockMetadata;
+  const isCurrent = deps.isIdentityCurrent ?? isRecordedProcessIdentityCurrent;
+  const owner = readMeta(join(stateHome, 'daemon.lock.json'));
+  if (!owner || owner.pid !== pid || isMigrationLockOwner(owner) || !isCurrent(owner)) {
+    console.warn(`[imcodes-daemon] refusing PID-only cleanup for ${pid}: exact daemon PID+start identity is unavailable or stale`);
     return;
   }
 
-  // Check if process is actually alive
-  try { process.kill(pid, 0); } catch { return; /* already gone */ }
+  const killFn = deps.killProcess ?? ((p: number, sig: NodeJS.Signals | 0) => { process.kill(p, sig); });
+  const sleepFn = deps.sleepMs ?? ((ms: number) => { execSync(`sleep ${(ms / 1000).toFixed(2)}`); });
 
-  try { process.kill(pid, 'SIGTERM'); } catch { return; }
+  // Check if process is actually alive
+  try { killFn(pid, 0); } catch { return; /* already gone */ }
+
+  try { killFn(pid, 'SIGTERM'); } catch { return; }
 
   // Wait up to 3s for process to exit
   const deadline = Date.now() + 3000;
   while (Date.now() < deadline) {
-    try { process.kill(pid, 0); } catch { return; /* exited */ }
-    execSync('sleep 0.1');
+    try { killFn(pid, 0); } catch { return; /* exited */ }
+    sleepFn(100);
   }
   // Force kill if still alive
-  try { process.kill(pid, 'SIGKILL'); } catch { /* already gone */ }
+  try { killFn(pid, 'SIGKILL'); } catch { /* already gone */ }
+}
+
+export function restartMacosLaunchdService(opts: {
+  plistPath: string;
+  ignoreUnloadError?: boolean;
+  homeDir?: string;
+  runCommand?: (command: string, options: { stdio: 'inherit' | 'pipe' }) => void;
+  staleDeps?: StaleProcessControlDeps;
+}): void {
+  const stateHome = opts.homeDir ?? resolveImcodesHome();
+  assertNoActiveWorktreesMigration('restart daemon', stateHome, opts.staleDeps);
+  const runCmd = opts.runCommand ?? ((cmd, options) => { execSync(cmd, options); });
+  if (opts.ignoreUnloadError) {
+    try { runCmd(`launchctl unload "${opts.plistPath}" 2>/dev/null`, { stdio: 'pipe' }); } catch { /* ok */ }
+  } else {
+    runCmd(`launchctl unload "${opts.plistPath}"`, { stdio: 'inherit' });
+  }
+  killStaleImcodesProcesses({ ...opts.staleDeps, homeDir: stateHome });
+  runCmd(`launchctl load "${opts.plistPath}"`, { stdio: 'inherit' });
 }
 
 /**
@@ -403,6 +491,12 @@ program
     // this process's never-loaded empty session store over the live daemon.
     // Delegate to the service manager; a foreground invocation without an
     // installed service simply exits without touching sessions.json.
+    try {
+      assertNoActiveWorktreesMigration('stop daemon');
+    } catch (err) {
+      console.error(err instanceof Error ? err.message : String(err));
+      process.exit(1);
+    }
     const platform = process.platform;
     if (platform === 'darwin') {
       const plist = resolvePosixDaemonServicePaths().launchAgentPath;
@@ -1007,10 +1101,7 @@ program
             process.exit(1);
           }
           console.log('Restarting via launchctl...');
-          execSync(`launchctl unload "${plist}"`, { stdio: 'inherit' });
-          // Wait for old process to fully exit before starting new one
-          killStaleImcodesProcesses();
-          execSync(`launchctl load "${plist}"`, { stdio: 'inherit' });
+          restartMacosLaunchdService({ plistPath: plist });
           console.log('Done.');
         } else if (platform === 'linux') {
           const userService = resolvePosixDaemonServicePaths().systemdUnitPath;
@@ -1235,11 +1326,10 @@ program
       const plist = resolvePosixDaemonServicePaths().launchAgentPath;
       if (existsSync(plist)) {
         console.log('Restarting daemon via launchctl...');
-        try { execSync(`launchctl unload "${plist}" 2>/dev/null`, { stdio: 'pipe' }); } catch { /* ok */ }
-        killStaleImcodesProcesses();
-        execSync(`launchctl load "${plist}"`, { stdio: 'inherit' });
+        restartMacosLaunchdService({ plistPath: plist, ignoreUnloadError: true });
       }
     } else if (platform === 'linux') {
+      assertNoActiveWorktreesMigration('restart daemon');
       const userService = resolvePosixDaemonServicePaths().systemdUnitPath;
       if (existsSync(userService)) {
         console.log('Restarting daemon via systemd...');
@@ -1265,6 +1355,12 @@ program
   .command('restart')
   .description('Restart the imcodes daemon service')
   .action(async () => {
+    try {
+      assertNoActiveWorktreesMigration('restart daemon');
+    } catch (err) {
+      console.error(err instanceof Error ? err.message : String(err));
+      process.exit(1);
+    }
     ensureServiceForeground();
     await ensureMacosLaunchTarget();
     const platform = process.platform;
@@ -1272,9 +1368,12 @@ program
       const plist = resolvePosixDaemonServicePaths().launchAgentPath;
       if (!existsSync(plist)) { console.error(`Plist not found: ${plist}`); process.exit(1); }
       console.log('Restarting via launchctl...');
-      execSync(`launchctl unload "${plist}"`, { stdio: 'inherit' });
-      killStaleImcodesProcesses();
-      execSync(`launchctl load "${plist}"`, { stdio: 'inherit' });
+      try {
+        restartMacosLaunchdService({ plistPath: plist });
+      } catch (err) {
+        console.error(err instanceof Error ? err.message : String(err));
+        process.exit(1);
+      }
     } else if (platform === 'linux') {
       const userService = resolvePosixDaemonServicePaths().systemdUnitPath;
       const isUserService = existsSync(userService);
@@ -1347,9 +1446,7 @@ program
     if (platform === 'darwin') {
       const plist = resolvePosixDaemonServicePaths().launchAgentPath;
       if (existsSync(plist)) {
-        try { execSync(`launchctl unload "${plist}" 2>/dev/null`, { stdio: 'pipe' }); } catch { /* ok */ }
-        killStaleImcodesProcesses();
-        execSync(`launchctl load "${plist}"`, { stdio: 'inherit' });
+        restartMacosLaunchdService({ plistPath: plist, ignoreUnloadError: true });
       }
     } else if (platform === 'linux') {
       const userService = resolvePosixDaemonServicePaths().systemdUnitPath;
@@ -1385,9 +1482,7 @@ program
     if (platform === 'darwin') {
       const plist = resolvePosixDaemonServicePaths().launchAgentPath;
       if (existsSync(plist)) {
-        try { execSync(`launchctl unload "${plist}" 2>/dev/null`, { stdio: 'pipe' }); } catch { /* ok */ }
-        killStaleImcodesProcesses();
-        execSync(`launchctl load "${plist}"`, { stdio: 'inherit' });
+        restartMacosLaunchdService({ plistPath: plist, ignoreUnloadError: true });
       }
     } else if (platform === 'linux') {
       const userService = resolvePosixDaemonServicePaths().systemdUnitPath;
