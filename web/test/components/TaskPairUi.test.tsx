@@ -1991,6 +1991,7 @@ describe('TaskPairEventChip status colours', () => {
     const metaRule = /\.task-pair-card-meta\s*\{([^}]*)\}/.exec(css)?.[1] ?? '';
     expect(toggleRule).toContain('flex-direction: column;');
     expect(topRowRule).toContain('display: flex;');
+    expect(topRowRule).toContain('flex-wrap: nowrap;');
     expect(titleRule).toContain('width: 100%;');
     expect(metaRule).toContain('margin-left: auto;');
   });
@@ -4332,6 +4333,24 @@ describe('SupervisionTaskPairSnapshotBridge warm-cache recovery', () => {
     expect(mobile640Match?.[0]).not.toContain('flex: 1 0 100%');
     expect(mobile640Match?.[0]).not.toContain('width: 100%');
     expect(mobile640Match?.[0]).toMatch(/\.task-pair-card-progression\s*\{[^}]*flex:\s*1 1 auto;[^}]*min-width:\s*0;/);
+
+    const mobile720Block = [...css.matchAll(/@media\s*\(max-width:\s*720px\)\s*\{([\s\S]*?\n\})/g)]
+      .map((m) => m[1])
+      .find((block) => block.includes('.task-pair-card-top-row'));
+    expect(mobile720Block).not.toBeUndefined();
+    expect(mobile720Block).toMatch(/\.task-pair-card-top-row\s*\{[^}]*align-items:\s*flex-start;/);
+    expect(mobile720Block).toMatch(/\.task-pair-card-progression-trail\s*\{[^}]*display:\s*contents;/);
+    expect(mobile720Block).toMatch(/\.task-pair-card-progression-entry\s*\{[^}]*flex:\s*0 1 auto;[^}]*min-width:\s*0;[^}]*max-width:\s*100%;/);
+    expect(mobile720Block).toMatch(/\.task-pair-progression-step\s*\{[^}]*flex:\s*0 1 auto;/);
+    expect(mobile720Block).toMatch(/\.task-pair-event-card\s+\.task-pair-chip-status\s*\{[^}]*flex:\s*0 1 auto;/);
+
+    const desktop721Block = [...css.matchAll(/@media\s*\(min-width:\s*721px\)\s*\{([\s\S]*?\n\})/g)]
+      .map((m) => m[1])
+      .find((block) => block.includes('.task-pair-card-progression'));
+    expect(desktop721Block).not.toBeUndefined();
+    expect(desktop721Block).toMatch(/\.task-pair-card-progression\s*\{[^}]*flex-wrap:\s*nowrap;/);
+    expect(desktop721Block).toMatch(/\.task-pair-card-progression-trail\s*\{[^}]*flex-wrap:\s*nowrap;[^}]*overflow-x:\s*auto;/);
+    expect(desktop721Block).toMatch(/\.task-pair-progression-latest\s*\{[^}]*flex:\s*0 0 auto;/);
   });
 
   it('renders bottom-left collapse buttons only when expanded and collapses TaskPairEventChip and TaskPairBrief cleanly', () => {

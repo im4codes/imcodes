@@ -23048,7 +23048,7 @@ button.quick-agent-delegation-preset.active {
 .task-pair-card-toggle { display: flex; flex-direction: column; width: 100%; min-width: 0; align-items: stretch; gap: 4px; padding: 0; border: 0; color: inherit; background: transparent; font: inherit; text-align: left; cursor: pointer; }
 .task-pair-card-toggle:hover .task-pair-chip-task strong { color: #ecfeff; }
 .task-pair-card-toggle:focus-visible { outline: 2px solid var(--chrome-accent); outline-offset: 3px; border-radius: 5px; }
-.task-pair-card-top-row { display: flex; width: 100%; min-width: 0; align-items: center; gap: 5px 7px; flex-wrap: wrap; }
+.task-pair-card-top-row { display: flex; width: 100%; min-width: 0; align-items: center; gap: 5px 7px; flex-wrap: nowrap; }
 .task-pair-card-heading { display: inline-flex; flex: 0 0 auto; align-items: center; gap: 5px; }
 .task-pair-card-kicker { color: var(--chrome-accent); font-size: 9px; font-weight: 800; letter-spacing: .12em; line-height: 1.2; text-transform: uppercase; white-space: nowrap; }
 .task-pair-card-rework-badge {
@@ -23228,6 +23228,15 @@ button.quick-agent-delegation-preset.active {
    not become percentage heights, or a wrapping column lays audit/notice and
    subsequent siblings beside the writer with a content-sized blank column. */
 @media (max-width: 720px) {
+  .task-pair-card-top-row { align-items: flex-start; gap: 4px 5px; }
+  .task-pair-card-heading,
+  .task-pair-card-meta { min-height: 18px; }
+  .task-pair-card-progression { gap: 2px 3px; min-height: 18px; }
+  .task-pair-card-progression-trail { display: contents; }
+  .task-pair-card-progression-entry { flex: 0 1 auto; min-width: 0; max-width: 100%; gap: 2px; }
+  .task-pair-progression-latest { gap: 3px; }
+  .task-pair-progression-step { flex: 0 1 auto; padding: 0 4px; }
+  .task-pair-event-card .task-pair-chip-status { flex: 0 1 auto; padding: 0 5px; }
   .task-pair-card-body { align-items: stretch; flex-direction: column; flex-wrap: nowrap; gap: 5px; }
   .task-pair-card-body > * { flex: 0 0 auto; min-width: 0; max-width: 100%; box-sizing: border-box; }
   .task-pair-card-role { flex-wrap: wrap; }
@@ -24116,6 +24125,7 @@ button.quick-agent-delegation-preset.active {
   .task-pair-card-top-row { gap: 6px 8px; }
   .task-pair-card-progression { flex-wrap: nowrap; max-width: 100%; overflow: visible; }
   .task-pair-card-progression-trail { flex-wrap: nowrap; overflow-x: auto; overflow-y: hidden; scrollbar-width: none; }
+  .task-pair-progression-latest { flex: 0 0 auto; }
   .task-pair-card-progression-trail::-webkit-scrollbar { display: none; }
   .task-pair-event-card:not(.is-expanded) .task-pair-chip-task strong {
     display: block;

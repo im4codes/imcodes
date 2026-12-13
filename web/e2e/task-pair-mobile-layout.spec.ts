@@ -668,3 +668,173 @@ test('multi-round progression keeps latest status pill wholly visible without cl
   await expect(card.locator('.task-pair-card-history-item')).toHaveCount(10);
   await expectContained(page);
 });
+
+test('mobile compact header keeps heading, meta, and inline progression trail+latest without lone-line wrapping at 390px and 320px', async ({ page }) => {
+  // 1. Multi-step progression with concise latest status ("Passed") should share the line with preceding trail step(s) at 390px
+  const inlineEvents = [
+    { ...event('c-1', { taskId: 'compact-inline-pair', title: 'Compact inline progression test', writer: 'daemon', verb: 'DISPATCH', toStatus: 'working', executor: 'deck_fixture_executor', auditor: 'deck_fixture_auditor' }), ts: 1700000001000 },
+    { ...event('c-2', { taskId: 'compact-inline-pair', title: 'Compact inline progression test', writer: 'deck_fixture_executor', verb: 'READY_FOR_AUDIT', toStatus: 'in_audit', executor: 'deck_fixture_executor', auditor: 'deck_fixture_auditor' }), ts: 1700000002000 },
+    { ...event('c-3', { taskId: 'compact-inline-pair', title: 'Compact inline progression test', writer: 'deck_fixture_auditor', verb: 'REWORK', toStatus: 'rework', executor: 'deck_fixture_executor', auditor: 'deck_fixture_auditor' }), ts: 1700000003000 },
+    { ...event('c-4', { taskId: 'compact-inline-pair', title: 'Compact inline progression test', writer: 'deck_fixture_executor', verb: 'READY_FOR_AUDIT', toStatus: 'in_audit', executor: 'deck_fixture_executor', auditor: 'deck_fixture_auditor' }), ts: 1700000004000 },
+    { ...event('c-5', { taskId: 'compact-inline-pair', title: 'Compact inline progression test', writer: 'deck_fixture_auditor', verb: 'PASS', toStatus: 'passed', executor: 'deck_fixture_executor', auditor: 'deck_fixture_auditor' }), ts: 1700000005000 },
+  ];
+
+  await open(page, 390, 'en');
+  await publish(page, inlineEvents);
+  const inlineCard = page.locator('.task-pair-event-card');
+  await expect(inlineCard).toHaveAttribute('data-task-status', 'passed');
+  const inlineGeom = await inlineCard.evaluate((el) => {
+    const heading = el.querySelector<HTMLElement>('.task-pair-card-heading')!.getBoundingClientRect();
+    const meta = el.querySelector<HTMLElement>('.task-pair-card-meta')!.getBoundingClientRect();
+    const prog = el.querySelector<HTMLElement>('.task-pair-card-progression')!.getBoundingClientRect();
+    const latest = el.querySelector<HTMLElement>('.task-pair-progression-latest')!.getBoundingClientRect();
+    const steps = [...el.querySelectorAll<HTMLElement>('.task-pair-progression-step')].map((s) => s.getBoundingClientRect());
+    const lastStep = steps[steps.length - 1]!;
+    return {
+      headingTop: heading.top,
+      headingBottom: heading.bottom,
+      metaTop: meta.top,
+      progTop: prog.top,
+      latestLeft: latest.left,
+      latestTop: latest.top,
+      lastStepRight: lastStep.right,
+      lastStepTop: lastStep.top,
+      cardScroll: el.scrollWidth,
+      cardClient: el.clientWidth,
+      docOverflow: document.documentElement.scrollWidth > window.innerWidth,
+    };
+  });
+  expect(Math.abs(inlineGeom.headingTop - inlineGeom.metaTop)).toBeLessThanOrEqual(6);
+  expect(inlineGeom.progTop).toBeLessThanOrEqual(inlineGeom.headingBottom);
+  expect(inlineGeom.latestLeft).toBeGreaterThan(inlineGeom.lastStepRight - 1);
+  expect(Math.abs(inlineGeom.latestTop - inlineGeom.lastStepTop)).toBeLessThanOrEqual(6);
+  expect(inlineGeom.cardScroll).toBeLessThanOrEqual(inlineGeom.cardClient + 1);
+  expect(inlineGeom.docOverflow).toBe(false);
+
+  // 2. Long latest status ("Awaiting Brain Decision") at 390px and 320px remains contained without pushing meta or overflowing
+  const longEvents = [
+    ...inlineEvents,
+    { ...event('c-6', { taskId: 'compact-inline-pair', title: 'Compact inline progression test', writer: 'daemon', verb: 'NEEDS_DECISION', toStatus: 'awaiting_brain_decision', executor: 'deck_fixture_executor', auditor: 'deck_fixture_auditor' }), ts: 1700000006000 },
+  ];
+
+  for (const width of [390, 320]) {
+    await open(page, width, 'en');
+    await publish(page, longEvents);
+    const card = page.locator('.task-pair-event-card');
+    await expect(card).toHaveAttribute('data-task-status', 'awaiting_brain_decision');
+
+    const geom = await card.evaluate((el) => {
+      const heading = el.querySelector<HTMLElement>('.task-pair-card-heading')!.getBoundingClientRect();
+      const meta = el.querySelector<HTMLElement>('.task-pair-card-meta')!.getBoundingClientRect();
+      const prog = el.querySelector<HTMLElement>('.task-pair-card-progression')!.getBoundingClientRect();
+      const pill = el.querySelector<HTMLElement>('.task-pair-chip-status')!.getBoundingClientRect();
+      return {
+        headingTop: heading.top,
+        headingBottom: heading.bottom,
+        metaTop: meta.top,
+        progTop: prog.top,
+        pillWidth: pill.width,
+        pillLeft: pill.left,
+        pillRight: pill.right,
+        progLeft: prog.left,
+        progRight: prog.right,
+        cardScroll: el.scrollWidth,
+        cardClient: el.clientWidth,
+        docOverflow: document.documentElement.scrollWidth > window.innerWidth,
+      };
+    });
+
+    expect(Math.abs(geom.headingTop - geom.metaTop), `width=${width}`).toBeLessThanOrEqual(6);
+    expect(geom.progTop, `width=${width}`).toBeLessThanOrEqual(geom.headingBottom);
+    expect(geom.cardScroll, `width=${width}`).toBeLessThanOrEqual(geom.cardClient + 1);
+    expect(geom.docOverflow, `width=${width}`).toBe(false);
+    expect(geom.pillWidth, `width=${width}`).toBeGreaterThan(0);
+    expect(geom.pillLeft, `width=${width}`).toBeGreaterThanOrEqual(geom.progLeft - 1);
+    expect(geom.pillRight, `width=${width}`).toBeLessThanOrEqual(geom.progRight + 1);
+  }
+});
+
+test('320px Spanish card shrinks long historical trail entries inside progression without overlapping meta', async ({ page }) => {
+  const esEvents = [
+    { ...event('es-1', { taskId: 'es-long-history-pair', title: 'Prueba móvil etiqueta histórica larga', writer: 'daemon', verb: 'NEEDS_DECISION', toStatus: 'awaiting_brain_decision', executor: 'deck_fixture_executor', auditor: 'deck_fixture_auditor' }), ts: 1700000001000 },
+    { ...event('es-2', { taskId: 'es-long-history-pair', title: 'Prueba móvil etiqueta histórica larga', writer: 'daemon', verb: 'DISPATCH', toStatus: 'working', executor: 'deck_fixture_executor', auditor: 'deck_fixture_auditor' }), ts: 1700000002000 },
+  ];
+
+  await open(page, 320, 'es');
+  await publish(page, esEvents);
+  const card = page.locator('.task-pair-event-card');
+  await expect(card).toHaveAttribute('data-task-status', 'working');
+
+  const geom = await card.evaluate((el) => {
+    const cardRect = el.getBoundingClientRect();
+    const heading = el.querySelector<HTMLElement>('.task-pair-card-heading')!.getBoundingClientRect();
+    const meta = el.querySelector<HTMLElement>('.task-pair-card-meta')!.getBoundingClientRect();
+    const prog = el.querySelector<HTMLElement>('.task-pair-card-progression')!.getBoundingClientRect();
+    const pill = el.querySelector<HTMLElement>('.task-pair-chip-status')!.getBoundingClientRect();
+    const entries = [...el.querySelectorAll<HTMLElement>('.task-pair-card-progression-entry')].map((node) => {
+      const r = node.getBoundingClientRect();
+      return { left: r.left, right: r.right, top: r.top, bottom: r.bottom, width: r.width };
+    });
+    const steps = [...el.querySelectorAll<HTMLElement>('.task-pair-progression-step')].map((node) => {
+      const r = node.getBoundingClientRect();
+      const s = getComputedStyle(node);
+      return {
+        left: r.left,
+        right: r.right,
+        top: r.top,
+        bottom: r.bottom,
+        width: r.width,
+        text: node.textContent ?? '',
+        overflow: s.overflow,
+        textOverflow: s.textOverflow,
+      };
+    });
+    return {
+      cardRight: cardRect.right,
+      headingTop: heading.top,
+      metaTop: meta.top,
+      metaLeft: meta.left,
+      metaRight: meta.right,
+      metaBottom: meta.bottom,
+      metaWidth: meta.width,
+      progLeft: prog.left,
+      progRight: prog.right,
+      pillLeft: pill.left,
+      pillRight: pill.right,
+      pillWidth: pill.width,
+      entries,
+      steps,
+      cardScroll: el.scrollWidth,
+      cardClient: el.clientWidth,
+      docOverflow: document.documentElement.scrollWidth > window.innerWidth,
+    };
+  });
+
+  expect(Math.abs(geom.headingTop - geom.metaTop)).toBeLessThanOrEqual(6);
+  expect(geom.metaWidth).toBeGreaterThan(0);
+  expect(geom.metaRight).toBeLessThanOrEqual(geom.cardRight + 1);
+  expect(geom.progRight).toBeLessThanOrEqual(geom.metaLeft + 1);
+  expect(geom.entries.length).toBeGreaterThan(0);
+  for (const entry of geom.entries) {
+    expect(entry.width).toBeGreaterThan(0);
+    expect(entry.left).toBeGreaterThanOrEqual(geom.progLeft - 1);
+    expect(entry.right).toBeLessThanOrEqual(geom.progRight + 1);
+    if (entry.top < geom.metaBottom && entry.bottom > geom.metaTop) {
+      expect(entry.right).toBeLessThanOrEqual(geom.metaLeft - 1);
+    }
+  }
+  expect(geom.steps.length).toBeGreaterThan(0);
+  for (const step of geom.steps) {
+    expect(step.width).toBeGreaterThan(0);
+    expect(step.text.trim().length).toBeGreaterThan(0);
+    expect(step.left).toBeGreaterThanOrEqual(geom.progLeft - 1);
+    expect(step.right).toBeLessThanOrEqual(geom.progRight + 1);
+    expect(step.overflow).toBe('hidden');
+    expect(step.textOverflow).toBe('ellipsis');
+  }
+  expect(geom.pillWidth).toBeGreaterThan(0);
+  expect(geom.pillLeft).toBeGreaterThanOrEqual(geom.progLeft - 1);
+  expect(geom.pillRight).toBeLessThanOrEqual(geom.progRight + 1);
+  expect(geom.cardScroll).toBeLessThanOrEqual(geom.cardClient + 1);
+  expect(geom.docOverflow).toBe(false);
+});
