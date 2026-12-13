@@ -24,8 +24,8 @@
  * integration ref, a fetch or git failure (no reminder is claimed when git cannot tell).
  */
 import { createHash } from 'node:crypto';
-import { existsSync, realpathSync } from 'node:fs';
-import { isAbsolute, relative, resolve, sep } from 'node:path';
+import { existsSync, lstatSync, readFileSync, realpathSync } from 'node:fs';
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import {
   TASK_PAIR_EVIDENCE_COMMIT_PREFIX,
   TASK_PAIR_INTEGRATION_MAX_BRANCH_REFS,
@@ -35,6 +35,7 @@ import {
   TASK_PAIR_OVERLAP_MAX_LISTED_FILES,
   TASK_PAIR_OVERLAP_MAX_SUBJECTS_PER_FILE,
   TASK_PAIR_OVERLAP_MAX_TRACKED_FILES,
+  TASK_PAIR_WORKTREE_PREFIX,
   resolveTaskPairBrainReminderInterval,
   TASK_PAIR_INTEGRATION_REMINDER_GRACE_MS,
   TASK_PAIR_INTEGRATION_REMINDER_MAX_PAIRS,
@@ -44,6 +45,7 @@ import {
   type TaskPairState,
 } from '../../../shared/task-pair.js';
 import { execFileOffMain } from '../../util/exec-helper.js';
+import { imcodesStateDir } from '../../util/imcodes-state-dir.js';
 import logger from '../../util/logger.js';
 import {
   defaultWorktreesRoot,
@@ -55,7 +57,7 @@ import {
 } from '../supervision-worktree-gc.js';
 import { sendTaskPairMessage, type TaskPairDeliveryResult } from './delivery.js';
 import { isPairsEngineProject } from './engine.js';
-import { getTaskPairStore, type StoredTaskPair, type TaskPairLiveness } from './store.js';
+import { getInitializedTaskPairStore, getTaskPairStore, type StoredTaskPair, type TaskPairLiveness } from './store.js';
 import { buildIntegrationDriftDigest, buildStaleBaseBrainLine, buildStaleBaseExecutorNotice, type StaleBaseOverlapFile, type StaleBaseReport } from './messages.js';
 
 const GIT_TIMEOUT_MS = 8_000;
@@ -728,14 +730,46 @@ async function listWorktrees(repoPath: string): Promise<WorktreeEntry[] | undefi
   return entries;
 }
 
+function realPathOrResolve(target: string): string {
+  try { return realpathSync(target); } catch { return resolve(target); }
+}
+
 function samePath(a: string, b: string): boolean {
-  const real = (path: string): string => { try { return realpathSync(path); } catch { return resolve(path); } };
-  return real(a) === real(b);
+  return realPathOrResolve(a) === realPathOrResolve(b);
 }
 
 function isInsidePath(parent: string, child: string): boolean {
-  const rel = relative(resolve(parent), resolve(child));
-  return rel !== '' && !rel.startsWith('..') && !isAbsolute(rel) && rel.split(sep)[0] !== '..';
+  const rel = relative(realPathOrResolve(parent), realPathOrResolve(child));
+  if (rel === '' || isAbsolute(rel)) return false;
+  return rel.split(/[\\/]/)[0] !== '..';
+}
+
+const DAEMON_WORKTREE_ASSIGNMENT_RE = new RegExp(
+  `^(?:supervision_assignment_[0-9a-z-]+|asg_[0-9a-z]+|${TASK_PAIR_WORKTREE_PREFIX}[0-9a-z_-]+)$`,
+  'i',
+);
+
+function isVerifiedDaemonWorktreeMetadata(entryPath: string): boolean {
+  const metaPath = join(dirname(entryPath), 'metadata.json');
+  try {
+    const st = lstatSync(metaPath);
+    if (!st.isFile() || st.isSymbolicLink() || st.size > 16 * 1024) return false;
+    const parsed = JSON.parse(readFileSync(metaPath, 'utf8')) as {
+      repoPath?: unknown;
+      taskId?: unknown;
+      assignmentId?: unknown;
+    };
+    return (
+      typeof parsed?.repoPath === 'string'
+      && samePath(parsed.repoPath, entryPath)
+      && typeof parsed.taskId === 'string'
+      && parsed.taskId.trim().length > 0
+      && typeof parsed.assignmentId === 'string'
+      && DAEMON_WORKTREE_ASSIGNMENT_RE.test(parsed.assignmentId)
+    );
+  } catch {
+    return false;
+  }
 }
 
 const escapeRegExp = (value: string): string => value.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&');
@@ -747,10 +781,34 @@ const escapeRegExp = (value: string): string => value.replace(/[.*+?^${}()|[\]\\
  */
 function ownedBranchMatcher(worktrees: readonly WorktreeEntry[] | undefined, repoPath: string, taskId: string | undefined): (ref: string) => boolean {
   const owned = new Set<string>();
-  const pairRoot = defaultWorktreesRoot();
+  const currentRoot = defaultWorktreesRoot();
+  const stateDefaultRoot = resolve(join(imcodesStateDir(), 'worktrees'));
+  const recordedWorkspacePaths = new Set<string>();
+  const store = getInitializedTaskPairStore();
+  if (store) {
+    for (const pair of store.listActivePairsShared()) {
+      if (pair.state.workspace?.kind === 'worktree' && pair.state.workspace.path) {
+        recordedWorkspacePaths.add(realPathOrResolve(pair.state.workspace.path));
+      }
+    }
+    for (const pair of store.listEndedWorkspacePairs()) {
+      if (pair.state.workspace?.kind === 'worktree' && pair.state.workspace.path) {
+        recordedWorkspacePaths.add(realPathOrResolve(pair.state.workspace.path));
+      }
+    }
+  }
   for (const entry of worktrees ?? []) {
     if (!entry.branch) continue;
-    if (samePath(entry.path, repoPath) || isInsidePath(pairRoot, entry.path)) owned.add(shortTaskPairBranchName(entry.branch));
+    const canonicalEntry = realPathOrResolve(entry.path);
+    if (
+      samePath(entry.path, repoPath)
+      || isInsidePath(currentRoot, entry.path)
+      || isInsidePath(stateDefaultRoot, entry.path)
+      || recordedWorkspacePaths.has(canonicalEntry)
+      || isVerifiedDaemonWorktreeMetadata(entry.path)
+    ) {
+      owned.add(shortTaskPairBranchName(entry.branch));
+    }
   }
   const named = taskId ? new RegExp(`(^|[^a-z0-9])${escapeRegExp(taskId.toLowerCase())}($|[^a-z0-9])`, 'u') : undefined;
   return (ref) => {

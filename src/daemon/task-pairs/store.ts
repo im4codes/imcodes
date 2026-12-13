@@ -1560,6 +1560,10 @@ export function getTaskPairStore(): TaskPairStore {
   return singleton;
 }
 
+export function getInitializedTaskPairStore(): TaskPairStore | undefined {
+  return singleton;
+}
+
 /** Writes the current store's deferred activity stamps (daemon shutdown); a no-op when no store was ever opened. */
 export function flushTaskPairStoreLiveness(): void {
   try { singleton?.flushPendingLiveness(); } catch { /* the database may already be closed */ }

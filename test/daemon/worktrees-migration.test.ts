@@ -12,10 +12,14 @@ import {
   symlinkSync,
   writeFileSync,
 } from 'node:fs';
+import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { TaskPairStore } from '../../src/daemon/task-pairs/store.js';
+
+const require = createRequire(import.meta.url);
+const { DatabaseSync } = require('node:sqlite') as typeof import('node:sqlite');
 
 const cleanupDirs: string[] = [];
 const spawnChildren: Array<ReturnType<typeof spawn>> = [];
@@ -525,5 +529,248 @@ describe('migrateDaemonWorktrees & CLI `imcodes worktrees migrate`', () => {
 
     // Ensure chmod 0o600 isn't broken by missing config
     chmodSync(stateDir, 0o755);
+  });
+
+  it('recovers DB paths and source cleanup cleanly on retry after SQLite failure, and rolls back on metadata failure', async () => {
+    const home = makeTempDir('imcodes-wt-retry-');
+    const stateDir = join(home, 'state');
+    const sourceRoot = join(stateDir, 'worktrees');
+    const targetRoot = join(home, 'target-retry');
+    mkdirSync(sourceRoot, { recursive: true });
+
+    vi.stubEnv('HOME', home);
+    vi.stubEnv('IMCODES_HOME', stateDir);
+    vi.stubEnv('IMCODES_WORKTREES_ROOT', '');
+    delete process.env['IMCODES_WORKTREES_ROOT'];
+
+    const sample = createSampleGitRepoWithWorktree(home, sourceRoot, { taskId: 'tsk_retry' });
+    const dbPath = join(stateDir, 'task-pairs.sqlite');
+    const store = new TaskPairStore(dbPath);
+    const emptyLiveness = { silenceExecutor: 0, silenceAuditor: 0, progressExecutorAt: 0, progressAuditorAt: 0, lastTickAt: 0, notified: [] };
+    store.savePair(
+      join(home, sample.projectName),
+      {
+        taskId: sample.taskId,
+        brain: 'deck_brain',
+        executor: sample.sessionName,
+        auditor: 'none',
+        title: 'Retry recovery pair',
+        status: 'working',
+        flags: [],
+        flagSides: {},
+        round: 1,
+        blocking: ['P0'],
+        previousAuditors: [],
+        workspace: { kind: 'worktree', path: sample.repoPath, base: sample.baseSha, branch: `pair-${sample.taskId}`, status: 'active' },
+        material: { worktree: sample.repoPath, head: sample.headSha, base: sample.baseSha, at: Date.now() },
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+      },
+      { liveness: emptyLiveness },
+    );
+    store.close();
+
+    // Inject SQLite UPDATE failure trigger
+    const rawDb = new DatabaseSync(dbPath);
+    rawDb.exec(`CREATE TRIGGER fail_update BEFORE UPDATE ON task_pairs BEGIN SELECT RAISE(ABORT, 'injected_sqlite_write_failure'); END;`);
+    rawDb.close();
+
+    const { migrateDaemonWorktrees } = await import('../../src/daemon/worktrees-migration.js');
+    await expect(migrateDaemonWorktrees({ targetRoot })).rejects.toThrow(/injected_sqlite_write_failure/);
+
+    // Config must NOT be updated; journal + source metadata must remain for recovery
+    expect(existsSync(join(stateDir, 'config.yaml'))).toBe(false);
+    expect(existsSync(join(stateDir, 'worktrees-migration-journal.json'))).toBe(true);
+    expect(existsSync(sample.metadataPath)).toBe(true);
+
+    // Mismatched target during pending journal refuses cleanly
+    await expect(migrateDaemonWorktrees({ targetRoot: join(home, 'other-target') })).rejects.toThrow(/journal/i);
+
+    // Drop trigger and retry with same target: must repair DB, remove source metadata/journal, and update config
+    const fixDb = new DatabaseSync(dbPath);
+    fixDb.exec('DROP TRIGGER fail_update;');
+    fixDb.close();
+
+    const retry = await migrateDaemonWorktrees({ targetRoot });
+    expect(retry.ok).toBe(true);
+    expect(retry.dbUpdatedPairs).toBe(1);
+    expect(retry.configUpdated).toBe(true);
+    expect(existsSync(join(stateDir, 'worktrees-migration-journal.json'))).toBe(false);
+    expect(existsSync(sample.metadataPath)).toBe(false);
+
+    const checkStore = new TaskPairStore(dbPath);
+    const updatedPair = checkStore.getPair(join(home, sample.projectName), sample.taskId)!;
+    const movedRepo = join(targetRoot, sample.projectName, sample.sessionName, sample.assignmentId, 'repo');
+    expect(updatedPair.state.workspace?.path).toBe(movedRepo);
+    expect(updatedPair.state.material?.worktree).toBe(movedRepo);
+    checkStore.close();
+
+    // Corrupt source metadata.json must fail repo migration, roll back repo/git registration, and never update config
+    const home2 = makeTempDir('imcodes-wt-badmeta-');
+    const stateDir2 = join(home2, 'state');
+    const srcRoot2 = join(stateDir2, 'worktrees');
+    const dstRoot2 = join(home2, 'dst2');
+    mkdirSync(srcRoot2, { recursive: true });
+    vi.stubEnv('HOME', home2);
+    vi.stubEnv('IMCODES_HOME', stateDir2);
+    const sample2 = createSampleGitRepoWithWorktree(home2, srcRoot2, { taskId: 'tsk_badmeta' });
+    writeFileSync(sample2.metadataPath, '{not-valid-json', 'utf8');
+
+    const badMetaRes = await migrateDaemonWorktrees({ targetRoot: dstRoot2 });
+    expect(badMetaRes.ok).toBe(false);
+    expect(badMetaRes.failed).toHaveLength(1);
+    expect(badMetaRes.configUpdated).toBe(false);
+    expect(existsSync(sample2.repoPath)).toBe(true);
+    expect(existsSync(join(dstRoot2, sample2.projectName, sample2.sessionName, sample2.assignmentId, 'repo'))).toBe(false);
+    expect(runGit(sample2.mainRepo, ['worktree', 'list', '--porcelain'])).toContain(realpathSync(sample2.repoPath));
+  });
+
+  it('allows valid ..archive names inside root while rejecting intermediate target symlinks and existing metadata.json', async () => {
+    if (process.platform === 'win32') return;
+    const home = makeTempDir('imcodes-wt-path-');
+    const stateDir = join(home, 'state');
+    const sourceRoot = join(stateDir, 'worktrees');
+    mkdirSync(sourceRoot, { recursive: true });
+
+    vi.stubEnv('HOME', home);
+    vi.stubEnv('IMCODES_HOME', stateDir);
+    vi.stubEnv('IMCODES_WORKTREES_ROOT', '');
+    delete process.env['IMCODES_WORKTREES_ROOT'];
+
+    // 1. Valid `..archive` directory inside sourceRoot must be discovered and migrated
+    const sample = createSampleGitRepoWithWorktree(home, sourceRoot, { projectName: '..archive', taskId: 'tsk_dots' });
+    const { migrateDaemonWorktrees } = await import('../../src/daemon/worktrees-migration.js');
+
+    // 2. Intermediate symlink under targetRoot (`target/..archive -> external`) must fail with zero writes
+    const externalDir = join(home, 'external-secret');
+    mkdirSync(externalDir, { recursive: true });
+    const targetWithLink = join(home, 'target-with-mid-link');
+    mkdirSync(targetWithLink, { recursive: true });
+    symlinkSync(externalDir, join(targetWithLink, '..archive'));
+
+    await expect(migrateDaemonWorktrees({ targetRoot: targetWithLink })).rejects.toThrow(/symbolic link/i);
+    expect(existsSync(join(externalDir, sample.sessionName))).toBe(false);
+    expect(existsSync(sample.repoPath)).toBe(true);
+
+    // 3. Existing metadata.json at target blocks migration cleanly without overwriting
+    const targetExistingMeta = join(home, 'target-existing-meta');
+    const collidingMetaPath = join(targetExistingMeta, '..archive', sample.sessionName, sample.assignmentId, 'metadata.json');
+    mkdirSync(join(collidingMetaPath, '..'), { recursive: true });
+    writeFileSync(collidingMetaPath, '{"sentinel":true}', 'utf8');
+
+    const metaBlocked = await migrateDaemonWorktrees({ targetRoot: targetExistingMeta });
+    expect(metaBlocked.ok).toBe(false);
+    expect(metaBlocked.blocked).toBe(true);
+    expect(metaBlocked.blockers.some((b) => b.kind === 'destination_exists' && b.path === collidingMetaPath)).toBe(true);
+    expect(readFileSync(collidingMetaPath, 'utf8')).toBe('{"sentinel":true}');
+
+    // 4. Clean target migrates `..archive` successfully
+    const cleanTarget = join(home, 'target-dots-ok');
+    const okRes = await migrateDaemonWorktrees({ targetRoot: cleanTarget });
+    expect(okRes.ok).toBe(true);
+    expect(okRes.migrated).toHaveLength(1);
+    expect(existsSync(join(cleanTarget, '..archive', sample.sessionName, sample.assignmentId, 'repo'))).toBe(true);
+  });
+
+  it('refuses locked git worktrees without fallback copy and rolls back git backlink on copy_repair verification failure', async () => {
+    const home = makeTempDir('imcodes-wt-gitrollback-');
+    const stateDir = join(home, 'state');
+    const sourceRoot = join(stateDir, 'worktrees');
+    const targetRoot = join(home, 'target-rollback');
+    mkdirSync(sourceRoot, { recursive: true });
+
+    vi.stubEnv('HOME', home);
+    vi.stubEnv('IMCODES_HOME', stateDir);
+    vi.stubEnv('IMCODES_WORKTREES_ROOT', '');
+    delete process.env['IMCODES_WORKTREES_ROOT'];
+
+    const sample = createSampleGitRepoWithWorktree(home, sourceRoot, { taskId: 'tsk_lock' });
+    const { migrateDaemonWorktrees } = await import('../../src/daemon/worktrees-migration.js');
+
+    // 1. Locked worktree must be refused (even when cross-device fallback is forced) and remain untouched
+    runGit(sample.mainRepo, ['worktree', 'lock', sample.repoPath]);
+    const lockedRes = await migrateDaemonWorktrees(
+      { targetRoot, updateConfig: false },
+      { forceCrossDeviceFallback: true },
+    );
+    expect(lockedRes.ok).toBe(false);
+    expect(lockedRes.failed).toHaveLength(1);
+    expect(lockedRes.failed[0]!.error).toMatch(/locked/i);
+    expect(existsSync(sample.repoPath)).toBe(true);
+    expect(existsSync(join(targetRoot, sample.projectName))).toBe(false);
+
+    // Unlock and inject post-repair verification failure: git backlink MUST roll back cleanly to srcRepo
+    runGit(sample.mainRepo, ['worktree', 'unlock', sample.repoPath]);
+    const repairRollbackRes = await migrateDaemonWorktrees(
+      { targetRoot, updateConfig: false },
+      {
+        forceCrossDeviceFallback: true,
+        verifyMovedWorktree: async () => {
+          throw new Error('injected_post_repair_failure');
+        },
+      },
+    );
+    expect(repairRollbackRes.ok).toBe(false);
+    expect(repairRollbackRes.failed).toHaveLength(1);
+    expect(repairRollbackRes.failed[0]!.error).toContain('injected_post_repair_failure');
+    expect(existsSync(sample.repoPath)).toBe(true);
+    expect(existsSync(join(targetRoot, sample.projectName, sample.sessionName, sample.assignmentId, 'repo'))).toBe(false);
+    expect(readFileSync(join(sample.repoPath, 'uncommitted.txt'), 'utf8')).toBe('dirty working file\n');
+    const wtListAfterRollback = runGit(sample.mainRepo, ['worktree', 'list', '--porcelain']);
+    expect(wtListAfterRollback).toContain(realpathSync(sample.repoPath));
+    expect(wtListAfterRollback).not.toContain('target-rollback');
+  });
+
+  it('fails closed on unprovable process probes, pending GC journals, and concurrent migration/GC locks', async () => {
+    const home = makeTempDir('imcodes-wt-locks-');
+    const stateDir = join(home, 'state');
+    const sourceRoot = join(stateDir, 'worktrees');
+    const targetRoot = join(home, 'target-locks');
+    mkdirSync(sourceRoot, { recursive: true });
+
+    vi.stubEnv('HOME', home);
+    vi.stubEnv('IMCODES_HOME', stateDir);
+    vi.stubEnv('IMCODES_WORKTREES_ROOT', '');
+    delete process.env['IMCODES_WORKTREES_ROOT'];
+
+    const sample = createSampleGitRepoWithWorktree(home, sourceRoot, { taskId: 'tsk_lockchk' });
+    const { migrateDaemonWorktrees } = await import('../../src/daemon/worktrees-migration.js');
+
+    // 1. Unprovable process probe blocks apply and reports in dry-run
+    const probeFailApply = await migrateDaemonWorktrees(
+      { targetRoot },
+      { probeProcessesInside: async () => ({ ok: false, reason: 'lsof_failed:ENOENT' }) },
+    );
+    expect(probeFailApply.ok).toBe(false);
+    expect(probeFailApply.blocked).toBe(true);
+    expect(probeFailApply.blockers.some((b) => b.kind === 'process_probe_unavailable')).toBe(true);
+    expect(existsSync(targetRoot)).toBe(false);
+
+    const probeFailDry = await migrateDaemonWorktrees(
+      { targetRoot, dryRun: true },
+      { probeProcessesInside: async () => ({ ok: false, reason: 'lsof_failed:ENOENT' }) },
+    );
+    expect(probeFailDry.ok).toBe(true);
+    expect(probeFailDry.blocked).toBe(true);
+    expect(probeFailDry.blockers.some((b) => b.kind === 'process_probe_unavailable')).toBe(true);
+
+    // 2. Pending GC journal blocks migration before mutating
+    const gcJournal = join(sourceRoot, '.supervision-worktree-gc-journal.json');
+    writeFileSync(gcJournal, '{"state":"planned"}', 'utf8');
+    const gcJournalBlocked = await migrateDaemonWorktrees({ targetRoot });
+    expect(gcJournalBlocked.ok).toBe(false);
+    expect(gcJournalBlocked.blocked).toBe(true);
+    expect(gcJournalBlocked.blockers.some((b) => b.kind === 'gc_journal_pending')).toBe(true);
+    rmSync(gcJournal);
+
+    // 3. Concurrent active migration lock blocks before mutating
+    const migLock = join(stateDir, 'worktrees-migration.lock');
+    writeFileSync(migLock, JSON.stringify({ runId: 'other', pid: process.pid, startedAt: Date.now() }), 'utf8');
+    const lockBlocked = await migrateDaemonWorktrees({ targetRoot });
+    expect(lockBlocked.ok).toBe(false);
+    expect(lockBlocked.blocked).toBe(true);
+    expect(lockBlocked.blockers.some((b) => b.kind === 'migration_lock')).toBe(true);
+    expect(existsSync(sample.repoPath)).toBe(true);
+    rmSync(migLock);
   });
 });

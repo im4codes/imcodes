@@ -2026,7 +2026,7 @@ async function readJournal(path: string): Promise<GcJournal | undefined> {
   }
 }
 
-async function acquireRunLock(
+export async function acquireWorktreeRunLock(
   path: string,
   runId: string,
   now: number,
@@ -2062,12 +2062,15 @@ async function acquireRunLock(
   }
 }
 
-async function releaseRunLock(path: string, runId: string): Promise<void> {
+export async function releaseWorktreeRunLock(path: string, runId: string): Promise<void> {
   try {
     const lock = JSON.parse(await readFile(path, 'utf8')) as { runId?: unknown };
     if (lock.runId === runId) await unlink(path);
   } catch { /* a lost/replaced lock must never be removed */ }
 }
+
+const acquireRunLock = acquireWorktreeRunLock;
+const releaseRunLock = releaseWorktreeRunLock;
 
 /** Apply-time re-check for a pair worktree: its pair still exists, in this project, and has ended. */
 async function taskPairRemovalStillAuthorized(

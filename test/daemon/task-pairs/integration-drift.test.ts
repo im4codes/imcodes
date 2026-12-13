@@ -11,6 +11,8 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { SessionRecord } from '../../../src/store/session-store.js';
 import { removeSession, upsertSession } from '../../../src/store/session-store.js';
+import { setDaemonWorktreesRoot } from '../../../src/config.js';
+import { imcodesStateDir } from '../../../src/util/imcodes-state-dir.js';
 import { TaskPairStore, getTaskPairStore, setTaskPairStoreForTests } from '../../../src/daemon/task-pairs/store.js';
 import { listTaskPairBranchRefs, listTaskPairCommitsNotInAnyBranch, listTaskPairCommitsNotInIntegration } from '../../../src/daemon/supervision-worktree-gc.js';
 import { setTaskPairDeliveryDepsForTests } from '../../../src/daemon/task-pairs/delivery.js';
@@ -19,6 +21,7 @@ import {
   TASK_PAIR_INTEGRATION_DIGEST_ID,
   TASK_PAIR_INTEGRATION_DIGEST_REASON,
   checkStaleBaseNotice,
+  inspectPairIntegration,
   resetIntegrationDriftCachesForTests,
   runIntegrationDriftPass,
   setIntegrationDriftDepsForTests,
@@ -1146,6 +1149,63 @@ describe('integration drift', () => {
       const evilRes = await verifyPairTargetBranchIntegration(wtEvil, evilHead, base);
       expect(evilRes.integrated).toBe(false);
       expect(evilRes.reason).toBe('unintegrated');
+    });
+
+    it('still excludes retained daemon task branches under an old worktrees root after daemon.worktreesRoot is switched without migration', async () => {
+      const { base } = setUpRepos();
+      const oldRoot = join(root, 'wt-old');
+      const newRoot = join(root, 'wt-new');
+      const prevEnv = process.env.IMCODES_WORKTREES_ROOT;
+      delete process.env.IMCODES_WORKTREES_ROOT;
+      try {
+        setDaemonWorktreesRoot(oldRoot);
+
+        // Two daemon pair worktrees created under oldRoot whose branch names do not include the tested taskId.
+        const wt1Dir = join(oldRoot, PROJECT, EXEC, 'pair_t_alpha', 'repo');
+        const wt2Dir = join(oldRoot, PROJECT, AUD, 'pair_t_beta', 'repo');
+        mkdirSync(join(wt1Dir, '..'), { recursive: true });
+        mkdirSync(join(wt2Dir, '..'), { recursive: true });
+        run(main, 'worktree', 'add', '-q', '-b', 'feat/alpha-impl', wt1Dir, base);
+        run(main, 'worktree', 'add', '-q', '-b', 'feat/beta-other', wt2Dir, base);
+
+        writeFileSync(
+          join(wt1Dir, '..', 'metadata.json'),
+          JSON.stringify({ taskId: 't_alpha', assignmentId: 'pair_t_alpha', sessionName: EXEC, baseRevision: base, repoPath: wt1Dir, createdAt: new Date().toISOString() }),
+        );
+        writeFileSync(
+          join(wt2Dir, '..', 'metadata.json'),
+          JSON.stringify({ taskId: 't_beta', assignmentId: 'pair_t_beta', sessionName: AUD, baseRevision: base, repoPath: wt2Dir, createdAt: new Date().toISOString() }),
+        );
+
+        const hAlpha = commit(wt1Dir, 'alpha.txt', 'alpha-change\n', 'feat: alpha work');
+        // Pair beta incorporates alpha's commit on its own retained task branch (not dev).
+        run(wt2Dir, '-c', 'user.name=t', '-c', 'user.email=t@t', 'cherry-pick', hAlpha);
+
+        // Also test a retained worktree under the default ~/.imcodes/worktrees root WITHOUT metadata.json.
+        const defaultWtDir = join(imcodesStateDir(), 'worktrees', PROJECT, 'deck_sub_other', 'pair_t_gamma', 'repo');
+        mkdirSync(join(defaultWtDir, '..'), { recursive: true });
+        run(main, 'worktree', 'add', '-q', '-b', 'feat/gamma-retained', defaultWtDir, base);
+        run(defaultWtDir, '-c', 'user.name=t', '-c', 'user.email=t@t', 'cherry-pick', hAlpha);
+
+        // Switch daemon.worktreesRoot to a new empty directory WITHOUT migrating existing worktrees.
+        setDaemonWorktreesRoot(newRoot);
+        resetIntegrationDriftCachesForTests();
+
+        const res = await inspectPairIntegration(wt1Dir, hAlpha, base, { taskId: 't_alpha' });
+        expect(res.state).toBe('unintegrated');
+
+        // Positive control: a real user branch/worktree (outside daemon roots, no metadata, not in DB) IS integrated.
+        const userWtDir = join(root, 'manual-user-wt');
+        run(main, 'worktree', 'add', '-q', '-b', 'user/accepted-branch', userWtDir, base);
+        run(userWtDir, 'merge', '--ff-only', hAlpha);
+        resetIntegrationDriftCachesForTests();
+
+        const integratedRes = await inspectPairIntegration(wt1Dir, hAlpha, base, { taskId: 't_alpha' });
+        expect(integratedRes.state).toBe('integrated');
+        expect(integratedRes.reason).toBe('ancestor_any_branch');
+      } finally {
+        if (prevEnv !== undefined) process.env.IMCODES_WORKTREES_ROOT = prevEnv;
+      }
     });
   });
 });
