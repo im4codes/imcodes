@@ -51,6 +51,29 @@ function Resolve-WindowsSdkTool {
   return @($Versioned + $(if (Test-Path -LiteralPath $Unversioned -PathType Leaf) { $Unversioned }))[0]
 }
 
+function Remove-ArtifactAuthenticodeSignature {
+  param(
+    [Parameter(Mandatory = $true)][string]$ResolvedArtifact,
+    [switch]$IfSigned
+  )
+  if ($IfSigned) {
+    $ExistingSignature = Get-AuthenticodeSignature -LiteralPath $ResolvedArtifact
+    if ($ExistingSignature.Status -eq [System.Management.Automation.SignatureStatus]::NotSigned -and
+        $null -eq $ExistingSignature.SignerCertificate) {
+      return
+    }
+  }
+  $SignTool = Resolve-WindowsSdkTool -ToolName 'signtool.exe'
+  if (-not $SignTool) { throw 'Windows SDK signtool.exe was not found.' }
+  & $SignTool remove /s $ResolvedArtifact
+  if ($LASTEXITCODE -ne 0) { throw 'Authenticode signature removal failed.' }
+  $RemovedSignature = Get-AuthenticodeSignature -LiteralPath $ResolvedArtifact
+  if ($RemovedSignature.Status -ne [System.Management.Automation.SignatureStatus]::NotSigned -or
+      $null -ne $RemovedSignature.SignerCertificate) {
+    throw "Authenticode signature removal was incomplete: $($RemovedSignature.Status)"
+  }
+}
+
 function Read-ManifestFile {
   param(
     [Parameter(Mandatory = $true)][string]$ToolPath,
@@ -152,12 +175,13 @@ if ($Mode -eq 'Manifest') {
   # PC App bundles `resources\imcodes.exe` for spawning from an unelevated
   # desktop parent and resets it back to `asInvoker`.
   #
-  # ORDERING IS LOAD-BEARING: mt.exe rewrites the resource section and drops the
-  # Authenticode certificate table while doing so (measured on Windows 10
-  # 19045 + SDK 10.0.26100: an 81,471,184-byte signed artifact became
-  # 81,463,296 bytes and NotSigned, exactly the 7,888-byte certificate table).
-  # Write mode must therefore run BEFORE Sign, whereas -VerifyOnly only reads
-  # `#1` via mt.exe without touching the artifact or its Authenticode signature.
+  # ORDERING IS LOAD-BEARING: rewriting `#1` with mt.exe on an already-signed
+  # postject SEA executable leaves a malformed PE certificate table mismatch
+  # that causes subsequent `signtool sign` to reject the binary with 0x800700C1
+  # (ERROR_BAD_EXE_FORMAT). Write mode must therefore strip any existing
+  # Authenticode signature (`signtool remove /s`) BEFORE mt.exe runs, and run
+  # BEFORE Sign, whereas -VerifyOnly only reads `#1` via mt.exe without
+  # modifying the artifact or stripping its Authenticode signature.
   $ManifestTool = Resolve-WindowsSdkTool -ToolName 'mt.exe'
   if (-not $ManifestTool) { throw 'Windows SDK mt.exe was not found.' }
   $Work = Join-Path ([System.IO.Path]::GetTempPath()) ("imcodes-manifest-" + [guid]::NewGuid().ToString('N'))
@@ -174,6 +198,11 @@ if ($Mode -eq 'Manifest') {
       Assert-ManifestExecutionLevel -ManifestXml $Xml -ExpectedLevel $RequestedExecutionLevel
       exit 0
     }
+
+    # Strip any existing Authenticode signature prior to mt.exe resource writes;
+    # unsigned local-dev binaries (`Status -eq NotSigned`, `$null -eq SignerCertificate`)
+    # skip `signtool remove /s` cleanly.
+    Remove-ArtifactAuthenticodeSignature -ResolvedArtifact $ResolvedArtifact -IfSigned
 
     # Replace only the level attribute on assembly/trustInfo/security/requestedPrivileges/requestedExecutionLevel;
     # uiAccess and every other element of the inherited manifest (supportedOS compatibility ids in particular)
@@ -197,18 +226,13 @@ if ($Mode -eq 'Manifest') {
   exit 0
 }
 
-$SignTool = Resolve-WindowsSdkTool -ToolName 'signtool.exe'
-if (-not $SignTool) { throw 'Windows SDK signtool.exe was not found.' }
-
 if ($Mode -eq 'Remove') {
-  & $SignTool remove /s $ResolvedArtifact
-  if ($LASTEXITCODE -ne 0) { throw 'Base Node Authenticode signature removal failed.' }
-  $RemovedSignature = Get-AuthenticodeSignature -LiteralPath $ResolvedArtifact
-  if ($RemovedSignature.Status -ne [System.Management.Automation.SignatureStatus]::NotSigned) {
-    throw "Base Node Authenticode signature removal was incomplete: $($RemovedSignature.Status)"
-  }
+  Remove-ArtifactAuthenticodeSignature -ResolvedArtifact $ResolvedArtifact
   exit 0
 }
+
+$SignTool = Resolve-WindowsSdkTool -ToolName 'signtool.exe'
+if (-not $SignTool) { throw 'Windows SDK signtool.exe was not found.' }
 
 if ($ExpectedSignerSha256 -notmatch '^[0-9A-Fa-f]{64}$') {
   throw 'ExpectedSignerSha256 must be SHA-256 hex.'

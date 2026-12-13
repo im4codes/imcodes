@@ -957,6 +957,111 @@ Write-Output 'PS_MANIFEST_OK'
     expect(run.stdout).toContain('PS_MANIFEST_OK');
   });
 
+  it('strips existing Authenticode signature before mt.exe on Manifest write path while keeping -VerifyOnly read-only and unsigned dev PEs working', () => {
+    const psRaw = readFileSync('scripts/windows-sign-release-artifact.ps1', 'utf8');
+    const buildPcAppRaw = readFileSync('scripts/build-pc-app.mjs', 'utf8');
+
+    const manifestStart = psRaw.indexOf("if ($Mode -eq 'Manifest') {");
+    const removeStart = psRaw.indexOf("if ($Mode -eq 'Remove') {");
+    expect(manifestStart).toBeGreaterThan(-1);
+    expect(removeStart).toBeGreaterThan(manifestStart);
+    const manifestBlock = psRaw.slice(manifestStart, removeStart);
+
+    const verifyOnlyIdx = manifestBlock.indexOf('if ($VerifyOnly)');
+    const stripIdx = manifestBlock.indexOf('Remove-ArtifactAuthenticodeSignature -ResolvedArtifact $ResolvedArtifact -IfSigned');
+    const mtWriteIdx = manifestBlock.indexOf('-outputresource:"$ResolvedArtifact;#1"');
+    expect(verifyOnlyIdx).toBeGreaterThan(-1);
+    expect(stripIdx).toBeGreaterThan(verifyOnlyIdx);
+    expect(mtWriteIdx).toBeGreaterThan(stripIdx);
+
+    expect(psRaw).toContain('function Remove-ArtifactAuthenticodeSignature');
+    expect(psRaw).toContain('$ExistingSignature.Status -eq [System.Management.Automation.SignatureStatus]::NotSigned');
+    expect(psRaw).toContain('$null -eq $ExistingSignature.SignerCertificate');
+    expect(psRaw).toContain('& $SignTool remove /s $ResolvedArtifact');
+    expect(buildPcAppRaw).toContain('signtool remove /s');
+    expect(buildPcAppRaw).not.toContain('Rewriting via mt.exe\n      // also drops any stale Authenticode signature');
+  });
+
+  it.skipIf(!pwshBin)('Remove-ArtifactAuthenticodeSignature skips unsigned PEs under -IfSigned and strips signed PEs before verification', () => {
+    const psRaw = readFileSync('scripts/windows-sign-release-artifact.ps1', 'utf8');
+    const fnStart = psRaw.indexOf('function Remove-ArtifactAuthenticodeSignature {');
+    const fnEnd = psRaw.indexOf('function Read-ManifestFile {');
+    expect(fnStart).toBeGreaterThan(-1);
+    expect(fnEnd).toBeGreaterThan(fnStart);
+    const removeFnDef = psRaw.slice(fnStart, fnEnd);
+
+    const work = makeTempDir();
+    const mockSigntool = join(work, 'mock-signtool.ps1');
+    writeFileSync(
+      mockSigntool,
+      `param([Parameter(ValueFromRemainingArguments = $true)][string[]]$ArgsRest)
+$env:MOCK_SIGNTOOL_ARGS = ($ArgsRest -join ' ')
+if ($env:MOCK_SIGNTOOL_FAIL -eq '1') { exit 1 }
+exit 0
+`,
+      'utf8',
+    );
+    const mockPathPs = mockSigntool.replace(/'/g, "''");
+
+    const psTest = `
+$ErrorActionPreference = 'Stop'
+${removeFnDef}
+
+$script:FakeStatus = [System.Management.Automation.SignatureStatus]::NotSigned
+$script:FakeCert = $null
+$script:SignToolCalls = 0
+function Get-AuthenticodeSignature {
+  param([string]$LiteralPath)
+  if ($script:SignToolCalls -gt 0 -and $env:MOCK_SIGNTOOL_CLEAR -eq '1') {
+    return [pscustomobject]@{ Status = [System.Management.Automation.SignatureStatus]::NotSigned; SignerCertificate = $null }
+  }
+  return [pscustomobject]@{ Status = $script:FakeStatus; SignerCertificate = $script:FakeCert }
+}
+function Resolve-WindowsSdkTool {
+  param([string]$ToolName)
+  $script:SignToolCalls += 1
+  return '${mockPathPs}'
+}
+
+# 1. Unsigned PE with -IfSigned skips signtool remove /s completely.
+Remove-ArtifactAuthenticodeSignature -ResolvedArtifact 'C:\\unsigned.exe' -IfSigned
+if ($script:SignToolCalls -ne 0) { throw "Expected 0 signtool calls for NotSigned, got $script:SignToolCalls" }
+
+# 2. Signed PE with -IfSigned runs signtool remove /s and confirms NotSigned.
+$script:FakeStatus = [System.Management.Automation.SignatureStatus]::Valid
+$script:FakeCert = [pscustomobject]@{ RawData = [byte[]]@(1, 2, 3) }
+$env:MOCK_SIGNTOOL_CLEAR = '1'
+$env:MOCK_SIGNTOOL_FAIL = '0'
+Remove-ArtifactAuthenticodeSignature -ResolvedArtifact 'C:\\signed.exe' -IfSigned
+if ($script:SignToolCalls -ne 1) { throw "Expected 1 signtool call for signed PE, got $script:SignToolCalls" }
+if ($env:MOCK_SIGNTOOL_ARGS -cne 'remove /s C:\\signed.exe') { throw "Unexpected signtool args: $env:MOCK_SIGNTOOL_ARGS" }
+
+# 3. Signed PE where signature remains fails closed.
+$env:MOCK_SIGNTOOL_CLEAR = '0'
+$failedIncomplete = $false
+try {
+  Remove-ArtifactAuthenticodeSignature -ResolvedArtifact 'C:\\signed.exe' -IfSigned
+} catch {
+  $failedIncomplete = $_.Exception.Message -match 'incomplete'
+}
+if (-not $failedIncomplete) { throw 'Expected fail-closed error when signature remains' }
+
+# 4. Non-zero signtool exit fails closed.
+$env:MOCK_SIGNTOOL_FAIL = '1'
+$failedExit = $false
+try {
+  Remove-ArtifactAuthenticodeSignature -ResolvedArtifact 'C:\\signed.exe' -IfSigned
+} catch {
+  $failedExit = $_.Exception.Message -match 'removal failed'
+}
+if (-not $failedExit) { throw 'Expected fail-closed error when signtool remove exits non-zero' }
+Write-Output 'REMOVE_HELPER_OK'
+`;
+    const run = runPowerShell(pwshBin!, psTest);
+    expect(run.status, `stderr: ${run.stderr}`).toBe(0);
+    expect(run.stdout).toContain('REMOVE_HELPER_OK');
+  });
+
   it('wires build-pc-app.yml shell-only triggers, R2 publish --delete, explicit job timeouts, and CLI parsing', () => {
     const raw = readFileSync('.github/workflows/build-pc-app.yml', 'utf8');
     expect(raw).not.toContain('IMCODES_REQUIRE_COMPUTER_USE_HELPER');

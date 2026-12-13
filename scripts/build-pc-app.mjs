@@ -806,8 +806,9 @@ export function stagePcAppResources({
       // Controlled-node binaries embed `requireAdministrator` so double-clicked
       // installers elevate, whereas PC App runs unelevated (`perMachine: false`)
       // and must ship `resources\imcodes.exe` with `asInvoker` to avoid
-      // CreateProcess ERROR_ELEVATION_REQUIRED (EACCES). Rewriting via mt.exe
-      // also drops any stale Authenticode signature prior to electron-builder signing.
+      // CreateProcess ERROR_ELEVATION_REQUIRED (EACCES). `-Mode Manifest` strips
+      // any existing Authenticode certificate table (`signtool remove /s`) prior
+      // to `mt.exe` so subsequent electron-builder signing never fails with 0x800700C1.
       runWindowsSigningScript(
         [
           '-Mode',
