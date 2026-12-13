@@ -53,7 +53,7 @@ describe('native voice latency and CI regression locks', () => {
     expect(sync).toBeGreaterThanOrEqual(0);
     expect(unit).toBeGreaterThan(sync);
     expect(assembly).toBeGreaterThan(unit);
-    expect(androidJob).toMatch(/set -euo pipefail[\s\S]*?scripts\/ci-retry\.sh [1-3] \d+ \.\/gradlew :imcodes-streaming-speech:testDebugUnitTest --stacktrace\s*\n/);
+    expect(androidJob).toMatch(/set -euo pipefail[\s\S]*?scripts\/ci-retry\.sh [1-3] \d+ \.\/gradlew :imcodes-streaming-speech:testDebugUnitTest --no-daemon --stacktrace\s*\n/);
   });
 
   it('runs the Swift package XCTest target on a dynamically discovered simulator and requires actual passing tests', () => {
