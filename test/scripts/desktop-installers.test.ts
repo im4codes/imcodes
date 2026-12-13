@@ -46,6 +46,8 @@ import {
 import { createArchiveFromDir } from '../../scripts/daemon-runtime-artifacts.mjs';
 // @ts-expect-error ESM script module
 import { selectDeveloperIdSigningIdentity } from '../../scripts/macos-release-signing.mjs';
+// @ts-expect-error ESM script module
+import { killProcessTree } from '../../scripts/run-bounded-smoke.mjs';
 
 const tempDirs: string[] = [];
 
@@ -520,7 +522,14 @@ ${programArgs.map((arg) => `    <string>${arg}</string>`).join('\n')}
     expect(macRun).toContain('"$NODE_BIN_INSIDE" --version');
     expect(macRun).toContain('Contents/Helpers/OpenComputerUse');
     expect(macRun).toContain('Contents/MacOS/aidesk-agent" --aidesk-ui-log');
-    expect(macRun).toContain('phase-a-runner.sh" --phase preinstall --isolated-root');
+    // Host-arch check must never skip Phase A when phase-a-runner.sh is missing from the final pkg.
+    expect(macRun).toContain('if [ "$MAC_ARCH" = "$HOST_MAC_ARCH" ]; then');
+    expect(macRun).not.toMatch(/if \[ "\$MAC_ARCH" = "\$HOST_MAC_ARCH" \]\s*&&\s*\[ -f .*phase-a-runner\.sh/u);
+    const hostBranchIdx = macRun.indexOf('if [ "$MAC_ARCH" = "$HOST_MAC_ARCH" ]; then');
+    const phaseARequiredIdx = macRun.indexOf('test -f "$RUNTIME_PKG_DIR/Scripts/phase-a-runner.sh"', hostBranchIdx);
+    const preinstallIdx = macRun.indexOf('phase-a-runner.sh" --phase preinstall --isolated-root', hostBranchIdx);
+    expect(phaseARequiredIdx).toBeGreaterThan(hostBranchIdx);
+    expect(preinstallIdx).toBeGreaterThan(phaseARequiredIdx);
     expect(macRun).toContain('phase-a-runner.sh" --phase postinstall --isolated-root');
     expect(macRun).toContain('phase-a-runner.sh" --rollback');
     const signedMacMatch = /if \[ -n "\$\{IMCODES_MACOS_SIGNING_IDENTITY:-\}" \]; then([\s\S]*?)^\s*fi$/mu.exec(macRun);
@@ -537,11 +546,12 @@ ${programArgs.map((arg) => `    <string>${arg}</string>`).join('\n')}
     const winTimeoutMatch = /'--timeout-ms',\s*'(\d+)'/u.exec(winRun);
     expect(winTimeoutMatch).not.toBeNull();
     expect(Number(winTimeoutMatch![1])).toBeLessThan(30_000);
-    // Windows smoke runs the compiled Inno Setup .exe directly with isolated params (no raw Copy-Item bypass).
+    // Windows smoke runs the compiled Inno Setup .exe directly with a spaced path + quoted params (no raw Copy-Item bypass).
+    expect(winRun).toContain("('imcodes win inst-' +");
     expect(winRun).toContain('Start-Process -FilePath $ExeInstaller -ArgumentList');
-    expect(winRun).toContain('"/DIR=$IsoApp"');
-    expect(winRun).toContain('"/ISOLATEDROOT=$IsoRoot"');
-    expect(winRun).toContain('"/HOMEDIR=$IsoHome"');
+    expect(winRun).toContain('"/DIR=""$IsoApp"""');
+    expect(winRun).toContain('"/ISOLATEDROOT=""$IsoRoot"""');
+    expect(winRun).toContain('"/HOMEDIR=""$IsoHome"""');
     expect(winRun.slice(winRun.indexOf('$isoRoot ='))).not.toContain('Copy-Item');
     expect(winRun).toContain("Join-Path $IsoRoot 'controlled-node'");
     expect(winRun).toContain("Join-Path $isoNodeRoot 'imcodes-node.exe'");
@@ -576,6 +586,7 @@ ${programArgs.map((arg) => `    <string>${arg}</string>`).join('\n')}
       hasAideskIcon: true,
     });
     expect(fullIss).toContain('DefaultDirName={code:GetDefaultAppDir}');
+    expect(fullIss).toContain('UsePreviousAppDir=IsNotIsolatedInstall()');
     expect(fullIss).toContain('Uninstallable=IsNotIsolatedInstall()');
     expect(fullIss).toContain('CreateUninstallRegKey=IsNotIsolatedInstall()');
     expect(fullIss).toContain('DestDir: "{code:GetNodeRoot}"');
@@ -583,7 +594,11 @@ ${programArgs.map((arg) => `    <string>${arg}</string>`).join('\n')}
     expect(fullIss).toContain('Check: IsNotIsolatedInstall');
     expect(fullIss).toContain('Check: IsIsolatedInstall');
     expect(fullIss).toContain('-IsolatedRoot "');
-    expect(fullIss).toContain("MatchesOrChildOf(Iso, ExpandConstant('{commonappdata}'))");
+    expect(fullIss).toContain("MatchesOrChildOf(Target, ExpandConstant('{commonappdata}'))");
+    expect(fullIss).toContain('not MatchesOrChildOf(HomeDir, Iso)');
+    expect(fullIss).toContain("ExpandConstant('{param:DIR|}')");
+    expect(fullIss).toContain("ExpandConstant('{app}')");
+    expect(fullIss).toContain("RaiseException('Refusing isolated install outside ISOLATEDROOT:");
     expect(fullIss).toContain('stage\\controlled-node\\imcodes-node.exe');
     expect(fullIss).toContain('stage\\controlled-node\\aidesk-local-ui\\*');
 
@@ -650,6 +665,66 @@ setInterval(() => {}, 1000);
     } finally {
       rmSync(workDir, { recursive: true, force: true });
     }
+  });
+
+  it('bounds Windows taskkill timeout and falls back cleanly with diagnostics when tree kill fails', () => {
+    const calls: Array<{ cmd: string; args: string[]; opts: Record<string, unknown> }> = [];
+    const childKillSignals: string[] = [];
+    const okStderr: string[] = [];
+    const okOutcome = killProcessTree(
+      {
+        pid: 4242,
+        exitCode: null,
+        signalCode: null,
+        kill: (sig?: string) => {
+          childKillSignals.push(String(sig));
+        },
+      },
+      {
+        platform: 'win32',
+        killTimeoutMs: 2500,
+        spawnSyncImpl: (cmd: string, args: string[], opts: Record<string, unknown>) => {
+          calls.push({ cmd, args, opts });
+          return { status: 0, error: undefined, signal: null, stdout: '', stderr: '' };
+        },
+        stderr: { write: (msg: string) => { okStderr.push(msg); return true; } },
+      },
+    );
+    expect(okOutcome).toMatchObject({ ok: true, method: 'taskkill', status: 0 });
+    expect(calls).toHaveLength(1);
+    expect(calls[0].cmd).toBe('taskkill.exe');
+    expect(calls[0].args).toEqual(['/F', '/T', '/PID', '4242']);
+    expect(calls[0].opts.timeout).toBe(2500);
+    expect(childKillSignals).toEqual([]);
+    expect(okStderr).toEqual([]);
+
+    const failStderr: string[] = [];
+    const failOutcome = killProcessTree(
+      {
+        pid: 9898,
+        exitCode: null,
+        signalCode: null,
+        kill: (sig?: string) => {
+          childKillSignals.push(String(sig));
+        },
+      },
+      {
+        platform: 'win32',
+        killTimeoutMs: 2500,
+        spawnSyncImpl: () => ({
+          status: null,
+          error: Object.assign(new Error('spawnSync taskkill.exe ETIMEDOUT'), { code: 'ETIMEDOUT' }),
+          signal: null,
+          stdout: '',
+          stderr: '',
+        }),
+        stderr: { write: (msg: string) => { failStderr.push(msg); return true; } },
+      },
+    );
+    expect(failOutcome).toMatchObject({ ok: false, method: 'taskkill_fallback' });
+    expect(childKillSignals).toEqual(['SIGKILL']);
+    expect(failStderr.join('')).toContain('PID 9898');
+    expect(failStderr.join('')).toContain('ETIMEDOUT');
   });
 
   it('consumes a retained staged --runtime-dir via CLI args without requiring or extracting a zip archive', async () => {

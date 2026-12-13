@@ -2278,6 +2278,7 @@ AppName=aiDesk.to by IM.codes
 AppVersion=${version}
 AppPublisher=IM.codes
 DefaultDirName={code:GetDefaultAppDir}
+UsePreviousAppDir=IsNotIsolatedInstall()
 DefaultGroupName=aiDesk.to by IM.codes
 Uninstallable=IsNotIsolatedInstall()
 CreateUninstallRegKey=IsNotIsolatedInstall()
@@ -2363,20 +2364,53 @@ begin
   Result := (NormBase <> '') and ((NormTarget = NormBase) or (Pos(NormBase + '\\', NormTarget) = 1));
 end;
 
+function ContainsParentTraversal(const Target: String): Boolean;
+var
+  Normalized: String;
+begin
+  Normalized := Target;
+  StringChangeEx(Normalized, '/', '\', True);
+  Normalized := '\' + Lowercase(Trim(Normalized)) + '\';
+  Result := Pos('\..\', Normalized) > 0;
+end;
+
+function IsUnsafeSystemRoot(const Target: String): Boolean;
+begin
+  Result := MatchesOrChildOf(Target, ExpandConstant('{commonappdata}')) or
+            MatchesOrChildOf(Target, ExpandConstant('{commonpf}')) or
+            MatchesOrChildOf(Target, ExpandConstant('{commonpf32}')) or
+            MatchesOrChildOf(Target, ExpandConstant('{commonpf64}')) or
+            MatchesOrChildOf(Target, ExpandConstant('{win}')) or
+            MatchesOrChildOf(Target, ExpandConstant('{localappdata}\\imcodes'));
+end;
+
 function InitializeSetup(): Boolean;
 var
   Iso: String;
+  HomeDir: String;
+  ExplicitDir: String;
 begin
   Result := True;
   Iso := GetIsolatedRoot('');
   if Iso <> '' then begin
-    if MatchesOrChildOf(Iso, ExpandConstant('{commonappdata}')) or
-       MatchesOrChildOf(Iso, ExpandConstant('{commonpf}')) or
-       MatchesOrChildOf(Iso, ExpandConstant('{commonpf32}')) or
-       MatchesOrChildOf(Iso, ExpandConstant('{commonpf64}')) or
-       MatchesOrChildOf(Iso, ExpandConstant('{win}')) then begin
+    if ContainsParentTraversal(Iso) or IsUnsafeSystemRoot(Iso) then begin
       Log('Refusing unsafe /ISOLATEDROOT target: ' + Iso);
       Result := False;
+      Exit;
+    end;
+    HomeDir := GetIsolatedHomeDir('');
+    if ContainsParentTraversal(HomeDir) or IsUnsafeSystemRoot(HomeDir) or (not MatchesOrChildOf(HomeDir, Iso)) then begin
+      Log('Refusing unsafe or escaped /HOMEDIR target: ' + HomeDir + ' (root: ' + Iso + ')');
+      Result := False;
+      Exit;
+    end;
+    ExplicitDir := RemoveBackslashUnlessRoot(Trim(ExpandConstant('{param:DIR|}')));
+    if ExplicitDir <> '' then begin
+      if ContainsParentTraversal(ExplicitDir) or IsUnsafeSystemRoot(ExplicitDir) or (not MatchesOrChildOf(ExplicitDir, Iso)) then begin
+        Log('Refusing unsafe or escaped /DIR target: ' + ExplicitDir + ' (root: ' + Iso + ')');
+        Result := False;
+        Exit;
+      end;
     end;
   end;
 end;
@@ -2407,8 +2441,26 @@ var
   LogFilePath: String;
   LogTail: String;
   Args: String;
+  Iso: String;
+  ResolvedApp: String;
+  ResolvedHome: String;
 begin
   if CurStep = ssInstall then begin
+    if IsIsolatedInstall() then begin
+      Iso := GetIsolatedRoot('');
+      ResolvedApp := RemoveBackslashUnlessRoot(Trim(ExpandConstant('{app}')));
+      ResolvedHome := GetIsolatedHomeDir('');
+      if ContainsParentTraversal(ResolvedApp) or
+         ContainsParentTraversal(ResolvedHome) or
+         IsUnsafeSystemRoot(ResolvedApp) or
+         IsUnsafeSystemRoot(ResolvedHome) or
+         (not MatchesOrChildOf(ResolvedApp, Iso)) or
+         (not MatchesOrChildOf(ResolvedHome, Iso)) or
+         (not MatchesOrChildOf(GetNodeRoot(''), Iso)) or
+         (not MatchesOrChildOf(GetRuntimeReleaseDir(''), Iso)) then begin
+        RaiseException('Refusing isolated install outside ISOLATEDROOT: app=' + ResolvedApp + ', home=' + ResolvedHome + ', root=' + Iso);
+      end;
+    end;
     WizardForm.StatusLabel.Caption := 'Stopping background services and preparing upgrade...';
     WizardForm.StatusLabel.Refresh;
     ExtractTemporaryFile('imcodes-windows-installer.ps1');

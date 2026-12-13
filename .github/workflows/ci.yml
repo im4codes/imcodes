@@ -1899,7 +1899,8 @@ jobs:
                 env -i HOME="$EXPAND_DIR/iso-home" PATH="/usr/bin:/bin" "$APP_INSIDE/Contents/MacOS/aidesk-agent" --aidesk-ui-log
                 HOST_MAC_ARCH="$(uname -m)"
                 [ "$HOST_MAC_ARCH" = "x86_64" ] && HOST_MAC_ARCH="x64"
-                if [ "$MAC_ARCH" = "$HOST_MAC_ARCH" ] && [ -f "$RUNTIME_PKG_DIR/Scripts/phase-a-runner.sh" ]; then
+                if [ "$MAC_ARCH" = "$HOST_MAC_ARCH" ]; then
+                  test -f "$RUNTIME_PKG_DIR/Scripts/phase-a-runner.sh"
                   ISO_ROOT="$EXPAND_DIR/iso-root"
                   ISO_HOME="$EXPAND_DIR/iso-home"
                   ISO_RUNTIME="$ISO_ROOT/daemon-runtime/releases/$IMCODES_BUILD_VERSION"
@@ -1995,7 +1996,7 @@ jobs:
             if ($LASTEXITCODE -ne 0) { throw 'Windows installer build failed.' }
             $exeInstaller = "dist-node-exe\installers\imcodes-desktop-$($env:IMCODES_BUILD_VERSION)-win32-x64.exe"
             if (-not (Test-Path -LiteralPath $exeInstaller -PathType Leaf)) { throw "Missing compiled Windows installer: $exeInstaller" }
-            $isoRoot = Join-Path $env:RUNNER_TEMP ('imcodes-win-inst-' + [guid]::NewGuid().ToString('N'))
+            $isoRoot = Join-Path $env:RUNNER_TEMP ('imcodes win inst-' + [guid]::NewGuid().ToString('N'))
             $isoHome = Join-Path $isoRoot 'home'
             $isoApp = Join-Path $isoRoot 'app'
             $smokeScript = Join-Path $env:RUNNER_TEMP ('imcodes-win-smoke-' + [guid]::NewGuid().ToString('N') + '.ps1')
@@ -2022,9 +2023,9 @@ jobs:
                   '/NORESTART',
                   '/SP-',
                   '/NOICONS',
-                  "/DIR=$IsoApp",
-                  "/ISOLATEDROOT=$IsoRoot",
-                  "/HOMEDIR=$IsoHome"
+                  "/DIR=""$IsoApp""",
+                  "/ISOLATEDROOT=""$IsoRoot""",
+                  "/HOMEDIR=""$IsoHome"""
                 ) -Wait -PassThru
                 if ($instProc.ExitCode -ne 0) { throw "Windows isolated installer exited with code $($instProc.ExitCode)" }
                 $isoNodeRoot = Join-Path $IsoRoot 'controlled-node'

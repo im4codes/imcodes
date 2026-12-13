@@ -7,11 +7,15 @@
  */
 import { spawn, spawnSync } from 'node:child_process';
 
+const DEFAULT_TIMEOUT_MS = 25_000;
+const DEFAULT_KILL_TIMEOUT_MS = 3_000;
+
 function parseArgs(argv) {
-  let timeoutMs = 25_000;
-  let sep = argv.indexOf('--');
+  let timeoutMs = DEFAULT_TIMEOUT_MS;
+  let killTimeoutMs = DEFAULT_KILL_TIMEOUT_MS;
+  const sep = argv.indexOf('--');
   if (sep === -1) {
-    throw new Error('Usage: run-bounded-smoke.mjs [--timeout-ms <ms>] -- <command> [args...]');
+    throw new Error('Usage: run-bounded-smoke.mjs [--timeout-ms <ms>] [--kill-timeout-ms <ms>] -- <command> [args...]');
   }
   const flags = argv.slice(0, sep);
   const cmdArgs = argv.slice(sep + 1);
@@ -22,6 +26,12 @@ function parseArgs(argv) {
         throw new Error(`Invalid --timeout-ms: ${flags[i]}`);
       }
       timeoutMs = Math.floor(parsed);
+    } else if (flags[i] === '--kill-timeout-ms') {
+      const parsed = Number(flags[++i]);
+      if (!Number.isFinite(parsed) || parsed <= 0) {
+        throw new Error(`Invalid --kill-timeout-ms: ${flags[i]}`);
+      }
+      killTimeoutMs = Math.floor(parsed);
     } else {
       throw new Error(`Unknown flag: ${flags[i]}`);
     }
@@ -29,32 +39,71 @@ function parseArgs(argv) {
   if (cmdArgs.length === 0) {
     throw new Error('Missing command after --');
   }
-  return { timeoutMs, command: cmdArgs[0], args: cmdArgs.slice(1) };
+  return { timeoutMs, killTimeoutMs, command: cmdArgs[0], args: cmdArgs.slice(1) };
 }
 
-function killProcessTree(child) {
-  if (!child.pid) return;
-  if (process.platform === 'win32') {
-    spawnSync('taskkill.exe', ['/F', '/T', '/PID', String(child.pid)], { stdio: 'ignore' });
+function isWindowsProcessNotFound(result) {
+  const combined = `${result?.stdout ?? ''}\n${result?.stderr ?? ''}`;
+  return result?.status === 128 || /not found/iu.test(combined);
+}
+
+/**
+ * Terminate a smoke child process and its descendants within a bounded kill budget.
+ */
+export function killProcessTree(
+  child,
+  {
+    platform = process.platform,
+    spawnSyncImpl = spawnSync,
+    killImpl = process.kill,
+    killTimeoutMs = DEFAULT_KILL_TIMEOUT_MS,
+    stderr = process.stderr,
+  } = {},
+) {
+  if (!child?.pid) return { ok: true, reason: 'no_pid' };
+  if (platform === 'win32') {
+    const tk = spawnSyncImpl('taskkill.exe', ['/F', '/T', '/PID', String(child.pid)], {
+      stdio: 'pipe',
+      encoding: 'utf8',
+      timeout: killTimeoutMs,
+    });
+    const alreadyExited = child.exitCode !== null || child.signalCode !== null;
+    if (!tk?.error && !tk?.signal && (tk?.status === 0 || (alreadyExited && isWindowsProcessNotFound(tk)))) {
+      return { ok: true, method: 'taskkill', status: tk.status };
+    }
+    const detail = tk?.error
+      ? tk.error.message
+      : tk?.signal
+        ? `signal ${tk.signal}`
+        : `exit ${tk?.status ?? 'unknown'}: ${(tk?.stderr || tk?.stdout || '').trim()}`;
+    stderr.write(`Bounded smoke failed to terminate Windows process tree for PID ${child.pid}: ${detail}\n`);
     try {
-      child.kill();
+      child.kill?.('SIGKILL');
     } catch {
       // Child already exited.
     }
-    return;
+    return { ok: false, method: 'taskkill_fallback', detail, status: tk?.status ?? null };
   }
   try {
-    process.kill(-child.pid, 'SIGKILL');
+    killImpl(-child.pid, 'SIGKILL');
+    return { ok: true, method: 'posix_group' };
   } catch {
     try {
-      child.kill('SIGKILL');
-    } catch {
-      // Child already exited.
+      child.kill?.('SIGKILL');
+      return { ok: true, method: 'posix_child' };
+    } catch (err) {
+      stderr.write(`Bounded smoke failed to signal PID ${child.pid}: ${err instanceof Error ? err.message : String(err)}\n`);
+      return { ok: false, method: 'posix_failed' };
     }
   }
 }
 
-export async function runBoundedSmoke({ timeoutMs, command, args }) {
+export async function runBoundedSmoke({
+  timeoutMs = DEFAULT_TIMEOUT_MS,
+  killTimeoutMs = DEFAULT_KILL_TIMEOUT_MS,
+  command,
+  args,
+}) {
   return new Promise((resolve) => {
     const child = spawn(command, args, {
       stdio: 'inherit',
@@ -62,36 +111,51 @@ export async function runBoundedSmoke({ timeoutMs, command, args }) {
     });
     let timedOut = false;
     let settled = false;
+    let hardStopTimer = null;
+
+    const finish = (code) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (hardStopTimer) clearTimeout(hardStopTimer);
+      resolve(code);
+    };
 
     const timer = setTimeout(() => {
       timedOut = true;
       process.stderr.write(`Bounded smoke timed out after ${timeoutMs}ms: ${command}\n`);
-      killProcessTree(child);
+      const killOutcome = killProcessTree(child, { killTimeoutMs });
+      hardStopTimer = setTimeout(() => {
+        process.stderr.write(
+          `Bounded smoke process exit did not arrive within ${killTimeoutMs}ms kill budget (killOk=${String(killOutcome.ok)}); forcing exit 124\n`,
+        );
+        try {
+          child.unref?.();
+        } catch {
+          // Ignore unref error if already closed.
+        }
+        finish(124);
+      }, killTimeoutMs);
+      hardStopTimer.unref();
     }, timeoutMs);
     timer.unref();
 
     child.on('error', (err) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
       process.stderr.write(`Bounded smoke failed to launch ${command}: ${err.message}\n`);
-      resolve(1);
+      finish(1);
     });
 
     child.on('exit', (code, signal) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
       if (timedOut) {
-        resolve(124);
+        finish(124);
         return;
       }
       if (typeof code === 'number') {
-        resolve(code);
+        finish(code);
         return;
       }
       process.stderr.write(`Bounded smoke killed by signal ${signal ?? 'unknown'}: ${command}\n`);
-      resolve(1);
+      finish(1);
     });
   });
 }
