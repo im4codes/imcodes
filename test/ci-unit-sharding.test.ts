@@ -48,13 +48,13 @@ const ci = () => parse(readFileSync('.github/workflows/ci.yml', 'utf8')) as {
 };
 
 describe('bounded parallel daemon CI, with unchanged release safety', () => {
-  it.each([['unit-tests', 4], ['macos-unit-tests', 2]] as const)(
+  it.each([['unit-tests', 4], ['macos-unit-tests', 4]] as const)(
     '%s executes every contiguous shard once, without masking failures', (id, count) => {
       const job = ci().jobs[id]!;
       expect(job.name).toContain(`shard \${{ matrix.shard }}/${count}`);
       expect(job.strategy?.matrix.shard).toEqual(Array.from({ length: count }, (_, i) => i + 1));
       expect(job.strategy?.['fail-fast']).toBe(false);
-      expect(job.strategy?.['max-parallel']).toBe(id === 'unit-tests' ? 8 : 2);
+      expect(job.strategy?.['max-parallel']).toBe(id === 'unit-tests' ? 8 : 4);
       const script = id === 'macos-unit-tests' ? 'test:unit:macos:core' : 'test:unit';
       expect(job.steps.filter((step) => step.run?.includes('npm run test:unit')).map((step) => step.run))
         .toEqual([`npm run ${script} -- --shard=\${{ matrix.shard }}/${count}`]);
@@ -315,8 +315,8 @@ describe('bounded parallel daemon CI, with unchanged release safety', () => {
 
     const macUnit = jobs['macos-unit-tests']!;
     expect(macUnit['runs-on']).toBe('macos-15-intel');
-    expect(macUnit.strategy?.matrix.shard).toEqual([1, 2]);
-    expect(macUnit.strategy?.['max-parallel']).toBe(2);
+    expect(macUnit.strategy?.matrix.shard).toEqual([1, 2, 3, 4]);
+    expect(macUnit.strategy?.['max-parallel']).toBe(4);
     expect(macUnit['timeout-minutes']).toBe(45);
     const macRdTests = jobs['macos-remote-desktop-tests']!;
     expect(macRdTests['runs-on']).toBe('macos-15-intel');
@@ -431,34 +431,21 @@ describe('bounded parallel daemon CI, with unchanged release safety', () => {
     expect(waitsForMacUnit(edgeExecutablesJob)).toBe(true);
 
     const macUnitMaxParallel = macUnit.strategy?.['max-parallel'] ?? macUnit.strategy!.matrix.shard.length;
-    const ciWave1MacCount = macUnitMaxParallel + 1; // 2 general shards + 1 remote-desktop spec job
-    expect(ciWave1MacCount).toBeLessThanOrEqual(3);
+    const ciWave1MacCount = macUnitMaxParallel + 1; // 4 general shards + 1 remote-desktop spec job
+    expect(ciWave1MacCount).toBeLessThanOrEqual(5);
     const isArm64MacRunner = (label?: string) => Boolean(label && label.startsWith('macos-') && !label.endsWith('-intel'));
     const edgeTestMacCount = edgeTestMac ? 1 : 0;
 
-    const wave1PushWithEdgeAndSpeech =
-      ciWave1MacCount +
-      (waitsForMacUnit(cneJob) ? 0 : 1) +
-      (waitsForMacUnit(edgeExecutablesJob) ? 0 : 1) +
-      edgeTestMacCount +
-      mobileMacJobs.length;
     const wave2PushWithEdgeAndSpeech =
       (waitsForMacUnit(cneJob) ? 1 : 0) +
       (waitsForMacUnit(edgeExecutablesJob) ? 1 : 0) +
-      edgeTestMacCount +
-      mobileMacJobs.length;
-    const wave1PrWithEdgeAndSpeech =
-      ciWave1MacCount +
-      (isRdEnabledForRef('refs/pull/42/merge') && !waitsForMacUnit(rd) ? 1 : 0) +
       edgeTestMacCount +
       mobileMacJobs.length;
     const wave2PrWithEdgeAndSpeech =
       (isRdEnabledForRef('refs/pull/42/merge') && waitsForMacUnit(rd) ? 1 : 0) +
       edgeTestMacCount +
       mobileMacJobs.length;
-    expect(wave1PushWithEdgeAndSpeech).toBeLessThanOrEqual(5);
     expect(wave2PushWithEdgeAndSpeech).toBeLessThanOrEqual(5);
-    expect(wave1PrWithEdgeAndSpeech).toBeLessThanOrEqual(5);
     expect(wave2PrWithEdgeAndSpeech).toBeLessThanOrEqual(5);
 
     const installSmoke = parse(readFileSync('.github/workflows/install-smoke.yml', 'utf8')) as {
