@@ -44,18 +44,82 @@ pub const SERVER_CONN_REASON_REJECTED: &str = "rejected";
 pub const SERVER_CONN_REASON_OTHER: &str = "other";
 
 /// Extract sanitized `host[:port]` target from a configured server URL, never
-/// exposing credentials, paths, query strings, or tokens.
+/// exposing credentials, paths, query strings, tokens, or WHATWG-repaired host fragments.
 pub fn sanitize_server_connection_target(raw_url: &str) -> String {
     let trimmed = raw_url.trim();
-    if trimmed.is_empty() {
+    if trimmed.is_empty()
+        || trimmed
+            .bytes()
+            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+    {
         return "unknown".to_string();
+    }
+    let Some(scheme_end) = trimmed.find("://") else {
+        return "unknown".to_string();
+    };
+    let scheme = &trimmed[..scheme_end];
+    if !matches!(
+        scheme.to_ascii_lowercase().as_str(),
+        "http" | "https" | "ws" | "wss"
+    ) {
+        return "unknown".to_string();
+    }
+    let after_slashes = &trimmed[scheme_end + 3..];
+    if after_slashes.is_empty() || after_slashes.starts_with('/') || after_slashes.starts_with('\\') {
+        return "unknown".to_string();
+    }
+    let auth_end = after_slashes
+        .find(['/', '?', '#'])
+        .unwrap_or(after_slashes.len());
+    let raw_authority = &after_slashes[..auth_end];
+    // Reject backslashes, multiple `@`, percent-escapes, or empty authority components
+    // so WHATWG URL auto-repair cannot promote path or userinfo tokens into a host.
+    if raw_authority.is_empty()
+        || raw_authority.contains('\\')
+        || raw_authority.matches('@').count() > 1
+    {
+        return "unknown".to_string();
+    }
+    let raw_hostport = match raw_authority.rsplit_once('@') {
+        Some((_, hp)) => hp,
+        None => raw_authority,
+    };
+    if raw_hostport.is_empty() {
+        return "unknown".to_string();
+    }
+    if raw_hostport.starts_with('[') {
+        let Some(close_bracket) = raw_hostport.find(']') else {
+            return "unknown".to_string();
+        };
+        let rest = &raw_hostport[close_bracket + 1..];
+        if !rest.is_empty() {
+            let Some(port_str) = rest.strip_prefix(':') else {
+                return "unknown".to_string();
+            };
+            if port_str.is_empty()
+                || port_str.len() > 5
+                || !port_str.bytes().all(|b| b.is_ascii_digit())
+            {
+                return "unknown".to_string();
+            }
+        }
+    } else {
+        if raw_hostport.contains('%') {
+            return "unknown".to_string();
+        }
+        if let Some((h, port_str)) = raw_hostport.split_once(':') {
+            if h.is_empty()
+                || port_str.is_empty()
+                || port_str.len() > 5
+                || !port_str.bytes().all(|b| b.is_ascii_digit())
+            {
+                return "unknown".to_string();
+            }
+        }
     }
     let Ok(parsed) = Url::parse(trimmed) else {
         return "unknown".to_string();
     };
-    if !matches!(parsed.scheme(), "http" | "https" | "ws" | "wss") {
-        return "unknown".to_string();
-    }
     let Some(host) = parsed.host_str() else {
         return "unknown".to_string();
     };
@@ -5772,18 +5836,40 @@ Connection: close\r\n\r\n"
             "127.0.0.1:3000"
         );
         assert_eq!(
+            sanitize_server_connection_target("http://[::1]:3000/api?token=sec"),
+            "[::1]:3000"
+        );
+        assert_eq!(
+            sanitize_server_connection_target("https://user:secret@[2001:db8::1]/ws"),
+            "[2001:db8::1]"
+        );
+        assert_eq!(
             sanitize_server_connection_target("wss://edge.example.com:443/ws?apiKey=abc"),
             "edge.example.com"
         );
-        assert_eq!(
-            sanitize_server_connection_target("not-a-valid-url"),
-            "unknown"
-        );
-        assert_eq!(
-            sanitize_server_connection_target("ftp://im.example.com/file"),
-            "unknown"
-        );
-        assert_eq!(sanitize_server_connection_target("   "), "unknown");
+        // Malformed URLs that WHATWG Url::parse would otherwise auto-repair by
+        // promoting path/userinfo tokens into host_str must fail closed to "unknown".
+        for malformed in [
+            "https:///SENSITIVEpathToken/api?query=other",
+            "https://SENSITIVEtoken\\@host.example/api",
+            "https:/SENSITIVEpathToken/api",
+            "https:SENSITIVEpathToken",
+            "https://host\t.example/api",
+            "https://user\npass@host.example/api",
+            "https://SENSITIVEtoken@/api",
+            "https://secret@:8080/api",
+            "https://secret@SENSITIVE@host.example/api",
+            "https://host.example:/api",
+            "not-a-valid-url",
+            "ftp://im.example.com/file",
+            "   ",
+        ] {
+            assert_eq!(
+                sanitize_server_connection_target(malformed),
+                "unknown",
+                "malformed URL should not leak host/token: {malformed:?}"
+            );
+        }
     }
 
     #[tokio::test]
