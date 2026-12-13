@@ -17,7 +17,7 @@ import {
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { parse as parseYaml } from 'yaml';
 import { detectInstalledAgentsWithMetadata } from '../../src/agent/agent-availability.js';
 import { planDesktopInstallerCompatibility } from '../../shared/desktop-installer-compatibility.js';
@@ -497,6 +497,10 @@ ${programArgs.map((arg) => `    <string>${arg}</string>`).join('\n')}
     const steps = parsed.jobs['controlled-node-executables'].steps;
 
     const linuxRun = steps.find((s) => (s.name ?? '').includes('Linux unified installers'))?.run ?? '';
+    expect(linuxRun).toContain("trap 'rm -rf \"$ISO_ROOT\" \"$ISO_HOME\"' EXIT");
+    const linuxTimeoutMatch = /run-bounded-smoke\.mjs\s+--timeout-ms\s+(\d+)/u.exec(linuxRun);
+    expect(linuxTimeoutMatch).not.toBeNull();
+    expect(Number(linuxTimeoutMatch![1])).toBeLessThan(30_000);
     expect(linuxRun).toContain('"$ISO_ROOT/controlled-node/imcodes-node" --version');
     expect(linuxRun).toContain('$ISO_ROOT/controlled-node/computer-use-helper/linux-x64/open-computer-use');
     expect(linuxRun).toContain('$ISO_ROOT/controlled-node/remote-desktop-worker/linux-x64/imcodes-remote-desktop-worker');
@@ -506,6 +510,10 @@ ${programArgs.map((arg) => `    <string>${arg}</string>`).join('\n')}
       .toBeLessThan(linuxRun.indexOf('--rollback "$ISO_ROOT/rollback-snapshot"'));
 
     const macRun = steps.find((s) => (s.name ?? '').includes('macOS .pkg installer'))?.run ?? '';
+    expect(macRun).toContain("trap 'rm -rf \"${EXPAND_DIR:-}\"' EXIT");
+    const macTimeoutMatch = /run-bounded-smoke\.mjs\s+--timeout-ms\s+(\d+)/u.exec(macRun);
+    expect(macTimeoutMatch).not.toBeNull();
+    expect(Number(macTimeoutMatch![1])).toBeLessThan(30_000);
     expect(macRun).toContain('Library/Application Support/imcodes-node');
     expect(macRun).toContain('cc.imcodes.node.plist');
     expect(macRun).toContain('cc.imcodes.node.watchdog.plist');
@@ -515,16 +523,133 @@ ${programArgs.map((arg) => `    <string>${arg}</string>`).join('\n')}
     expect(macRun).toContain('phase-a-runner.sh" --phase preinstall --isolated-root');
     expect(macRun).toContain('phase-a-runner.sh" --phase postinstall --isolated-root');
     expect(macRun).toContain('phase-a-runner.sh" --rollback');
+    const signedMacMatch = /if \[ -n "\$\{IMCODES_MACOS_SIGNING_IDENTITY:-\}" \]; then([\s\S]*?)^\s*fi$/mu.exec(macRun);
+    expect(signedMacMatch).not.toBeNull();
+    expect(signedMacMatch![1]).toContain('codesign --verify --strict --verbose=2 "$NODE_BIN_INSIDE"');
+    expect(signedMacMatch![1]).toContain(
+      'codesign --verify --strict --verbose=2 "$NODE_PAYLOAD_DIR/remote-desktop-worker/imcodes-remote-desktop-worker"',
+    );
+    // Unsigned builds still keep ad-hoc/bundle codesign check outside the release-signing block.
+    expect(macRun).toContain('codesign --verify --strict --verbose=2 "$APP_INSIDE"');
 
     const winRun = steps.find((s) => (s.name ?? '').includes('Windows Inno Setup'))?.run ?? '';
+    expect(winRun).toContain('scripts\\run-bounded-smoke.mjs');
+    const winTimeoutMatch = /'--timeout-ms',\s*'(\d+)'/u.exec(winRun);
+    expect(winTimeoutMatch).not.toBeNull();
+    expect(Number(winTimeoutMatch![1])).toBeLessThan(30_000);
+    // Windows smoke runs the compiled Inno Setup .exe directly with isolated params (no raw Copy-Item bypass).
+    expect(winRun).toContain('Start-Process -FilePath $ExeInstaller -ArgumentList');
+    expect(winRun).toContain('"/DIR=$IsoApp"');
+    expect(winRun).toContain('"/ISOLATEDROOT=$IsoRoot"');
+    expect(winRun).toContain('"/HOMEDIR=$IsoHome"');
+    expect(winRun.slice(winRun.indexOf('$isoRoot ='))).not.toContain('Copy-Item');
+    expect(winRun).toContain("Join-Path $IsoRoot 'controlled-node'");
     expect(winRun).toContain("Join-Path $isoNodeRoot 'imcodes-node.exe'");
     expect(winRun).toContain("Join-Path $isoNodeRoot 'computer-use-helper\\open-computer-use.exe'");
     expect(winRun).toContain("Join-Path $isoNodeRoot 'remote-desktop-worker\\win32-x64\\imcodes-remote-desktop-worker.exe'");
     expect(winRun).toContain("Join-Path $isoNodeRoot 'aidesk-local-ui\\win32-x64\\aidesk-local-ui.exe'");
     expect(winRun).toContain('& $isoNodeExe --version');
-    expect(winRun).toContain('Start-Process -FilePath $isoUiExe');
-    expect(winRun.indexOf('& $isoNodeExe --version'))
-      .toBeLessThan(winRun.indexOf('-Mode Rollback'));
+    // Manifest verify runs unconditionally on both signed and unsigned branches; Authenticode verify stays gated on cert SHA-256.
+    const uiVerifyIdx = winRun.indexOf('scripts\\aidesk-ui-artifact.mjs verify');
+    const certGateIdx = winRun.indexOf('if (-not [string]::IsNullOrWhiteSpace($ExpectedSignerSha256))');
+    expect(uiVerifyIdx).toBeGreaterThan(-1);
+    expect(certGateIdx).toBeGreaterThan(uiVerifyIdx);
+    // UI smoke uses headless --self-check and verifies real LocalAppData\IM.codes is untouched.
+    expect(winRun).toContain('& $isoUiExe --self-check');
+    expect(winRun).not.toContain('Start-Process -FilePath $isoUiExe');
+    expect(winRun).toContain("Join-Path $env:LOCALAPPDATA 'IM.codes'");
+    expect(winRun).toContain('$afterLocalSnapshot -ne $realLocalSnapshot');
+    expect(winRun).toContain('Remove-Item -LiteralPath $smokeScript -Force');
+    expect(winRun).toContain('Remove-Item -LiteralPath $isoRoot -Recurse -Force');
+    expect(winRun.indexOf('& $isoNodeExe --version')).toBeLessThan(winRun.indexOf('-Mode Rollback'));
+  });
+
+  it('supports isolated Inno Setup params without uninstall keys and omits missing components from [Files]', () => {
+    const fullIss = renderWindowsInnoSetupIss({
+      version: '1.2.3',
+      arch: 'x64',
+      stageDirRelative: 'stage',
+      hasNodeExe: true,
+      hasRemoteDesktop: true,
+      hasComputerUse: true,
+      hasLocalUi: true,
+      hasAideskIcon: true,
+    });
+    expect(fullIss).toContain('DefaultDirName={code:GetDefaultAppDir}');
+    expect(fullIss).toContain('Uninstallable=IsNotIsolatedInstall()');
+    expect(fullIss).toContain('CreateUninstallRegKey=IsNotIsolatedInstall()');
+    expect(fullIss).toContain('DestDir: "{code:GetNodeRoot}"');
+    expect(fullIss).toContain('DestDir: "{code:GetRuntimeReleaseDir}"');
+    expect(fullIss).toContain('Check: IsNotIsolatedInstall');
+    expect(fullIss).toContain('Check: IsIsolatedInstall');
+    expect(fullIss).toContain('-IsolatedRoot "');
+    expect(fullIss).toContain("MatchesOrChildOf(Iso, ExpandConstant('{commonappdata}'))");
+    expect(fullIss).toContain('stage\\controlled-node\\imcodes-node.exe');
+    expect(fullIss).toContain('stage\\controlled-node\\aidesk-local-ui\\*');
+
+    const partialIss = renderWindowsInnoSetupIss({
+      version: '1.2.3',
+      arch: 'x64',
+      stageDirRelative: 'stage',
+      hasNodeExe: false,
+      hasRemoteDesktop: true,
+      hasComputerUse: true,
+      hasLocalUi: false,
+      hasAideskIcon: false,
+    });
+    expect(partialIss).not.toContain('stage\\controlled-node\\imcodes-node.exe');
+    expect(partialIss).not.toContain('stage\\controlled-node\\aidesk-local-ui\\*');
+    expect(partialIss).not.toContain('stage\\controlled-node\\aidesk.ico');
+  });
+
+  it('bounds hung smoke processes under deadline, kills child process tree, and passes clean exit codes', async () => {
+    const workDir = mkdtempSync(join(tmpdir(), 'imcodes-bounded-smoke-test-'));
+    try {
+      const childPidFile = join(workDir, 'grandchild.pid');
+      const hungScript = join(workDir, 'hang.cjs');
+      writeFileSync(
+        hungScript,
+        `const { spawn } = require('node:child_process');
+const { writeFileSync } = require('node:fs');
+const gc = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+writeFileSync(${JSON.stringify(childPidFile)}, String(gc.pid));
+setInterval(() => {}, 1000);
+`,
+      );
+      const startedAt = Date.now();
+      const timeoutRun = spawnSync(
+        process.execPath,
+        ['scripts/run-bounded-smoke.mjs', '--timeout-ms', '600', '--', process.execPath, hungScript],
+        { encoding: 'utf8', timeout: 5000 },
+      );
+      const elapsedMs = Date.now() - startedAt;
+      expect(timeoutRun.status).toBe(124);
+      expect(elapsedMs).toBeLessThan(3500);
+      expect(timeoutRun.stderr).toContain('timed out after 600ms');
+
+      expect(existsSync(childPidFile)).toBe(true);
+      const grandchildPid = Number(readFileSync(childPidFile, 'utf8').trim());
+      expect(grandchildPid).toBeGreaterThan(0);
+      await vi.waitFor(() => {
+        expect(() => process.kill(grandchildPid, 0)).toThrow();
+      }, { timeout: 2000, interval: 25 });
+
+      const okRun = spawnSync(
+        process.execPath,
+        ['scripts/run-bounded-smoke.mjs', '--timeout-ms', '2000', '--', process.execPath, '-e', 'process.exit(0)'],
+        { encoding: 'utf8', timeout: 5000 },
+      );
+      expect(okRun.status).toBe(0);
+
+      const failRun = spawnSync(
+        process.execPath,
+        ['scripts/run-bounded-smoke.mjs', '--timeout-ms', '2000', '--', process.execPath, '-e', 'process.exit(7)'],
+        { encoding: 'utf8', timeout: 5000 },
+      );
+      expect(failRun.status).toBe(7);
+    } finally {
+      rmSync(workDir, { recursive: true, force: true });
+    }
   });
 
   it('consumes a retained staged --runtime-dir via CLI args without requiring or extracting a zip archive', async () => {

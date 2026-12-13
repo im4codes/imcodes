@@ -90,6 +90,31 @@ describe('Windows panel window host source', () => {
     expect(host.match(/Log\("[a-z_]+"/gu)?.every((call) => !/uri|url/iu.test(call))).toBe(true);
   });
 
+  it('supports zero-GUI, zero-filesystem-write --self-check before mutex, LocalAppData profile creation, or window creation', () => {
+    expect(host).toContain('HasSelfCheckFlag()');
+    expect(host).toContain('L"--self-check"');
+    const runSelfCheckMatch = /int RunSelfCheck\(\) \{([\s\S]*?)^\}/mu.exec(host);
+    expect(runSelfCheckMatch).not.toBeNull();
+    const runSelfCheckBody = runSelfCheckMatch![1];
+    expect(runSelfCheckBody).toContain('IsPanelUri(PanelPrefix().c_str())');
+    expect(runSelfCheckBody).toContain('GetAvailableCoreWebView2BrowserVersionString');
+    expect(runSelfCheckBody).not.toContain('UserDataFolder');
+    expect(runSelfCheckBody).not.toContain('Log(');
+    expect(runSelfCheckBody).not.toContain('CreateMutexW');
+    expect(runSelfCheckBody).not.toContain('CreateWindowExW');
+    expect(runSelfCheckBody).not.toContain('SHGetKnownFolderPath');
+
+    const wWinMainAt = host.indexOf('int WINAPI wWinMain');
+    expect(wWinMainAt).toBeGreaterThan(-1);
+    const selfCheckCallAt = host.indexOf('if (HasSelfCheckFlag()) return RunSelfCheck();', wWinMainAt);
+    expect(selfCheckCallAt).toBeGreaterThan(wWinMainAt);
+    expect(selfCheckCallAt).toBeLessThan(host.indexOf('SetCurrentProcessExplicitAppUserModelID', wWinMainAt));
+    expect(selfCheckCallAt).toBeLessThan(host.indexOf('CreateMutexW', wWinMainAt));
+    expect(selfCheckCallAt).toBeLessThan(host.indexOf('UserDataFolder()', wWinMainAt));
+    expect(selfCheckCallAt).toBeLessThan(host.indexOf('Log("runtime_missing")', wWinMainAt));
+    expect(selfCheckCallAt).toBeLessThan(host.indexOf('CreateWindowExW', wWinMainAt));
+  });
+
   it('shows a skeleton the moment the window exists (the page\'s own background and the product name) and logs how long each start-up step took', () => {
     // The window is created and shown before anything slow (profile folder, WebView2 environment, navigation); until the page has
     // painted it is the same background as the page, in the system\'s light or dark choice, instead of a white rectangle.

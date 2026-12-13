@@ -1809,23 +1809,25 @@ jobs:
           ISO_ROOT="$(mktemp -d "${RUNNER_TEMP}/imcodes-linux-inst-iso.XXXXXX")"
           ISO_HOME="$(mktemp -d "${RUNNER_TEMP}/imcodes-linux-inst-home.XXXXXX")"
           trap 'rm -rf "$ISO_ROOT" "$ISO_HOME"' EXIT
-          "$SH" --isolated-root "$ISO_ROOT" --home "$ISO_HOME" --check
-          "$SH" --isolated-root "$ISO_ROOT" --home "$ISO_HOME" --no-service-control
-          env -i HOME="$ISO_HOME" IMCODES_HOME="$ISO_HOME/.imcodes" IMCODES_MUX="tmux" PATH="/nonexistent" \
-            "$ISO_ROOT/bin/imcodes" --version
-          test -x "$ISO_ROOT/controlled-node/imcodes-node"
-          NODE_VER="$(env -i HOME="$ISO_HOME" IMCODES_HOME="$ISO_HOME/.imcodes" PATH="/nonexistent" \
-            "$ISO_ROOT/controlled-node/imcodes-node" --version)"
-          printf '%s\n' "$NODE_VER"
-          printf '%s\n' "$NODE_VER" | grep -Fq "$IMCODES_BUILD_VERSION"
-          test -x "$ISO_ROOT/controlled-node/computer-use-helper/linux-x64/open-computer-use"
-          test -x "$ISO_ROOT/controlled-node/remote-desktop-worker/linux-x64/imcodes-remote-desktop-worker"
-          test -f "$ISO_ROOT/controlled-node/remote-desktop-worker/linux-x64/imcodes-remote-desktop-worker.manifest.json"
-          test -f "$ISO_ROOT/controlled-node/imcodes-node.service"
-          grep -Fq "ExecStart=$ISO_ROOT/controlled-node/imcodes-node" "$ISO_ROOT/controlled-node/imcodes-node.service"
-          test -f "$ISO_HOME/.local/share/applications/aidesk.desktop"
-          grep -Fq "Exec=\"$ISO_ROOT/controlled-node/imcodes-node\" --open-local-panel" "$ISO_HOME/.local/share/applications/aidesk.desktop"
-          "$SH" --isolated-root "$ISO_ROOT" --home "$ISO_HOME" --rollback "$ISO_ROOT/rollback-snapshot"
+          SH="$SH" ISO_ROOT="$ISO_ROOT" ISO_HOME="$ISO_HOME" node scripts/run-bounded-smoke.mjs --timeout-ms 25000 -- bash -euo pipefail -c '
+            "$SH" --isolated-root "$ISO_ROOT" --home "$ISO_HOME" --check
+            "$SH" --isolated-root "$ISO_ROOT" --home "$ISO_HOME" --no-service-control
+            env -i HOME="$ISO_HOME" IMCODES_HOME="$ISO_HOME/.imcodes" IMCODES_MUX="tmux" PATH="/nonexistent" \
+              "$ISO_ROOT/bin/imcodes" --version
+            test -x "$ISO_ROOT/controlled-node/imcodes-node"
+            NODE_VER="$(env -i HOME="$ISO_HOME" IMCODES_HOME="$ISO_HOME/.imcodes" PATH="/nonexistent" \
+              "$ISO_ROOT/controlled-node/imcodes-node" --version)"
+            printf "%s\n" "$NODE_VER"
+            printf "%s\n" "$NODE_VER" | grep -Fq "$IMCODES_BUILD_VERSION"
+            test -x "$ISO_ROOT/controlled-node/computer-use-helper/linux-x64/open-computer-use"
+            test -x "$ISO_ROOT/controlled-node/remote-desktop-worker/linux-x64/imcodes-remote-desktop-worker"
+            test -f "$ISO_ROOT/controlled-node/remote-desktop-worker/linux-x64/imcodes-remote-desktop-worker.manifest.json"
+            test -f "$ISO_ROOT/controlled-node/imcodes-node.service"
+            grep -Fq "ExecStart=$ISO_ROOT/controlled-node/imcodes-node" "$ISO_ROOT/controlled-node/imcodes-node.service"
+            test -f "$ISO_HOME/.local/share/applications/aidesk.desktop"
+            grep -Fq "Exec=\"$ISO_ROOT/controlled-node/imcodes-node\" --open-local-panel" "$ISO_HOME/.local/share/applications/aidesk.desktop"
+            "$SH" --isolated-root "$ISO_ROOT" --home "$ISO_HOME" --rollback "$ISO_ROOT/rollback-snapshot"
+          '
       - name: Build, sign/notarize (when installer cert available), and verify macOS .pkg installer
         if: runner.os == 'macOS'
         shell: bash
@@ -1861,58 +1863,62 @@ jobs:
                 --out-dir dist-node-exe/installers
               PKG="dist-node-exe/installers/imcodes-desktop-${IMCODES_BUILD_VERSION}-${TARGET}.pkg"
               EXPAND_DIR="$(mktemp -d "${RUNNER_TEMP}/imcodes-pkg-expand.XXXXXX")"
-              trap 'rm -rf "$EXPAND_DIR"' EXIT
-              pkgutil --expand-full "$PKG" "$EXPAND_DIR/pkg"
-              RUNTIME_PKG_DIR="$(find "$EXPAND_DIR/pkg" -maxdepth 2 -name "imcodes-runtime-${MAC_ARCH}.pkg" -type d | head -n 1)"
-              test -n "$RUNTIME_PKG_DIR"
-              NODE_PAYLOAD_DIR="$RUNTIME_PKG_DIR/Payload/Library/Application Support/imcodes-node"
-              NODE_BIN_INSIDE="$NODE_PAYLOAD_DIR/imcodes-node"
-              test -x "$NODE_BIN_INSIDE"
-              mkdir -p "$EXPAND_DIR/iso-home"
-              NODE_VER="$(env -i HOME="$EXPAND_DIR/iso-home" PATH="/usr/bin:/bin" "$NODE_BIN_INSIDE" --version)"
-              printf '%s\n' "$NODE_VER"
-              printf '%s\n' "$NODE_VER" | grep -Fq "$IMCODES_BUILD_VERSION"
-              test -f "$RUNTIME_PKG_DIR/Payload/Library/LaunchDaemons/cc.imcodes.node.plist"
-              test -f "$RUNTIME_PKG_DIR/Payload/Library/LaunchDaemons/cc.imcodes.node.watchdog.plist"
-              test -x "$NODE_PAYLOAD_DIR/remote-desktop-worker/imcodes-remote-desktop-worker"
-              test -f "$NODE_PAYLOAD_DIR/remote-desktop-worker/imcodes-remote-desktop-worker.manifest.json"
-              test -f "$NODE_PAYLOAD_DIR/computer-use-helper/open-computer-use.app.zip"
-              APP_INSIDE="$(find "$EXPAND_DIR/pkg" -maxdepth 4 -name "aiDesk.to by IM.codes.app" -type d | head -n 1)"
-              test -d "$APP_INSIDE"
-              codesign --verify --strict --verbose=2 "$APP_INSIDE"
-              test -x "$APP_INSIDE/Contents/Helpers/OpenComputerUse"
-              test -x "$APP_INSIDE/Contents/MacOS/aidesk-agent"
-              if [ "${IMCODES_REQUIRE_MACOS_LEGACY_OCU:-0}" = "1" ] || [ -e "$APP_INSIDE/Contents/Helpers/OpenComputerUseLegacy" ]; then
-                test -x "$APP_INSIDE/Contents/Helpers/OpenComputerUseLegacy"
-              fi
-              if [ -n "${IMCODES_MACOS_SIGNING_IDENTITY:-}" ]; then
-                codesign --verify --strict --verbose=2 "$NODE_BIN_INSIDE"
-                codesign --verify --strict --verbose=2 "$APP_INSIDE/Contents/Helpers/OpenComputerUse"
-                if [ -x "$APP_INSIDE/Contents/Helpers/OpenComputerUseLegacy" ]; then
-                  codesign --verify --strict --verbose=2 "$APP_INSIDE/Contents/Helpers/OpenComputerUseLegacy"
+              trap 'rm -rf "${EXPAND_DIR:-}"' EXIT
+              PKG="$PKG" EXPAND_DIR="$EXPAND_DIR" MAC_ARCH="$MAC_ARCH" node scripts/run-bounded-smoke.mjs --timeout-ms 25000 -- bash -euo pipefail -c '
+                pkgutil --expand-full "$PKG" "$EXPAND_DIR/pkg"
+                RUNTIME_PKG_DIR="$(find "$EXPAND_DIR/pkg" -maxdepth 2 -name "imcodes-runtime-${MAC_ARCH}.pkg" -type d | head -n 1)"
+                test -n "$RUNTIME_PKG_DIR"
+                NODE_PAYLOAD_DIR="$RUNTIME_PKG_DIR/Payload/Library/Application Support/imcodes-node"
+                NODE_BIN_INSIDE="$NODE_PAYLOAD_DIR/imcodes-node"
+                test -x "$NODE_BIN_INSIDE"
+                mkdir -p "$EXPAND_DIR/iso-home"
+                NODE_VER="$(env -i HOME="$EXPAND_DIR/iso-home" PATH="/usr/bin:/bin" "$NODE_BIN_INSIDE" --version)"
+                printf "%s\n" "$NODE_VER"
+                printf "%s\n" "$NODE_VER" | grep -Fq "$IMCODES_BUILD_VERSION"
+                test -f "$RUNTIME_PKG_DIR/Payload/Library/LaunchDaemons/cc.imcodes.node.plist"
+                test -f "$RUNTIME_PKG_DIR/Payload/Library/LaunchDaemons/cc.imcodes.node.watchdog.plist"
+                test -x "$NODE_PAYLOAD_DIR/remote-desktop-worker/imcodes-remote-desktop-worker"
+                test -f "$NODE_PAYLOAD_DIR/remote-desktop-worker/imcodes-remote-desktop-worker.manifest.json"
+                test -f "$NODE_PAYLOAD_DIR/computer-use-helper/open-computer-use.app.zip"
+                APP_INSIDE="$(find "$EXPAND_DIR/pkg" -maxdepth 4 -name "aiDesk.to by IM.codes.app" -type d | head -n 1)"
+                test -d "$APP_INSIDE"
+                codesign --verify --strict --verbose=2 "$APP_INSIDE"
+                test -x "$APP_INSIDE/Contents/Helpers/OpenComputerUse"
+                test -x "$APP_INSIDE/Contents/MacOS/aidesk-agent"
+                if [ "${IMCODES_REQUIRE_MACOS_LEGACY_OCU:-0}" = "1" ] || [ -e "$APP_INSIDE/Contents/Helpers/OpenComputerUseLegacy" ]; then
+                  test -x "$APP_INSIDE/Contents/Helpers/OpenComputerUseLegacy"
                 fi
-              fi
-              env -i HOME="$EXPAND_DIR/iso-home" PATH="/usr/bin:/bin" "$APP_INSIDE/Contents/MacOS/aidesk-agent" --aidesk-ui-log
-              HOST_MAC_ARCH="$(uname -m)"
-              [ "$HOST_MAC_ARCH" = "x86_64" ] && HOST_MAC_ARCH="x64"
-              if [ "$MAC_ARCH" = "$HOST_MAC_ARCH" ] && [ -f "$RUNTIME_PKG_DIR/Scripts/phase-a-runner.sh" ]; then
-                ISO_ROOT="$EXPAND_DIR/iso-root"
-                ISO_HOME="$EXPAND_DIR/iso-home"
-                ISO_RUNTIME="$ISO_ROOT/daemon-runtime/releases/$IMCODES_BUILD_VERSION"
-                ISO_NODE_ROOT="$ISO_ROOT/controlled-node"
-                mkdir -p "$ISO_RUNTIME" "$ISO_NODE_ROOT" "$ISO_ROOT/Applications" "$ISO_HOME"
-                cp -Rp "$RUNTIME_PKG_DIR/Payload/Library/Application Support/imcodes/daemon-runtime/releases/$IMCODES_BUILD_VERSION/." "$ISO_RUNTIME/"
-                cp -Rp "$NODE_PAYLOAD_DIR/." "$ISO_NODE_ROOT/"
-                ditto "$APP_INSIDE" "$ISO_ROOT/Applications/aiDesk.to by IM.codes.app"
-                /bin/sh "$RUNTIME_PKG_DIR/Scripts/phase-a-runner.sh" --phase preinstall --isolated-root "$ISO_ROOT" --home "$ISO_HOME" --probe-runtime-dir "$ISO_RUNTIME" --no-service-control
-                /bin/sh "$RUNTIME_PKG_DIR/Scripts/phase-a-runner.sh" --phase postinstall --isolated-root "$ISO_ROOT" --home "$ISO_HOME" --probe-runtime-dir "$ISO_RUNTIME" --no-service-control
-                test -f "$ISO_NODE_ROOT/cc.imcodes.node.plist"
-                test -f "$ISO_NODE_ROOT/cc.imcodes.node.watchdog.plist"
-                test -x "$ISO_ROOT/bin/imcodes"
-                env -i HOME="$ISO_HOME" IMCODES_HOME="$ISO_HOME/.imcodes" PATH="/usr/bin:/bin" "$ISO_ROOT/bin/imcodes" --version
-                env -i HOME="$ISO_HOME" PATH="/usr/bin:/bin" "$ISO_NODE_ROOT/imcodes-node" --version | grep -Fq "$IMCODES_BUILD_VERSION"
-                /bin/sh "$RUNTIME_PKG_DIR/Scripts/phase-a-runner.sh" --rollback "$ISO_ROOT/rollback-snapshot" --isolated-root "$ISO_ROOT" --home "$ISO_HOME" --no-service-control
-              fi
+                if [ -n "${IMCODES_MACOS_SIGNING_IDENTITY:-}" ]; then
+                  codesign --verify --strict --verbose=2 "$NODE_BIN_INSIDE"
+                  codesign --verify --strict --verbose=2 "$NODE_PAYLOAD_DIR/remote-desktop-worker/imcodes-remote-desktop-worker"
+                  codesign --verify --strict --verbose=2 "$APP_INSIDE/Contents/Helpers/OpenComputerUse"
+                  if [ -x "$APP_INSIDE/Contents/Helpers/OpenComputerUseLegacy" ]; then
+                    codesign --verify --strict --verbose=2 "$APP_INSIDE/Contents/Helpers/OpenComputerUseLegacy"
+                  fi
+                fi
+                env -i HOME="$EXPAND_DIR/iso-home" PATH="/usr/bin:/bin" "$APP_INSIDE/Contents/MacOS/aidesk-agent" --aidesk-ui-log
+                HOST_MAC_ARCH="$(uname -m)"
+                [ "$HOST_MAC_ARCH" = "x86_64" ] && HOST_MAC_ARCH="x64"
+                if [ "$MAC_ARCH" = "$HOST_MAC_ARCH" ] && [ -f "$RUNTIME_PKG_DIR/Scripts/phase-a-runner.sh" ]; then
+                  ISO_ROOT="$EXPAND_DIR/iso-root"
+                  ISO_HOME="$EXPAND_DIR/iso-home"
+                  ISO_RUNTIME="$ISO_ROOT/daemon-runtime/releases/$IMCODES_BUILD_VERSION"
+                  ISO_NODE_ROOT="$ISO_ROOT/controlled-node"
+                  mkdir -p "$ISO_RUNTIME" "$ISO_NODE_ROOT" "$ISO_ROOT/Applications" "$ISO_HOME"
+                  cp -Rp "$RUNTIME_PKG_DIR/Payload/Library/Application Support/imcodes/daemon-runtime/releases/$IMCODES_BUILD_VERSION/." "$ISO_RUNTIME/"
+                  cp -Rp "$NODE_PAYLOAD_DIR/." "$ISO_NODE_ROOT/"
+                  ditto "$APP_INSIDE" "$ISO_ROOT/Applications/aiDesk.to by IM.codes.app"
+                  /bin/sh "$RUNTIME_PKG_DIR/Scripts/phase-a-runner.sh" --phase preinstall --isolated-root "$ISO_ROOT" --home "$ISO_HOME" --probe-runtime-dir "$ISO_RUNTIME" --no-service-control
+                  /bin/sh "$RUNTIME_PKG_DIR/Scripts/phase-a-runner.sh" --phase postinstall --isolated-root "$ISO_ROOT" --home "$ISO_HOME" --probe-runtime-dir "$ISO_RUNTIME" --no-service-control
+                  test -f "$ISO_NODE_ROOT/cc.imcodes.node.plist"
+                  test -f "$ISO_NODE_ROOT/cc.imcodes.node.watchdog.plist"
+                  test -x "$ISO_ROOT/bin/imcodes"
+                  env -i HOME="$ISO_HOME" IMCODES_HOME="$ISO_HOME/.imcodes" PATH="/usr/bin:/bin" "$ISO_ROOT/bin/imcodes" --version
+                  env -i HOME="$ISO_HOME" PATH="/usr/bin:/bin" "$ISO_NODE_ROOT/imcodes-node" --version | grep -Fq "$IMCODES_BUILD_VERSION"
+                  /bin/sh "$RUNTIME_PKG_DIR/Scripts/phase-a-runner.sh" --rollback "$ISO_ROOT/rollback-snapshot" --isolated-root "$ISO_ROOT" --home "$ISO_HOME" --no-service-control
+                fi
+              '
+              rm -rf "$EXPAND_DIR"
             ) &
             build_pids+=("$!")
           done
@@ -1991,70 +1997,99 @@ jobs:
             if (-not (Test-Path -LiteralPath $exeInstaller -PathType Leaf)) { throw "Missing compiled Windows installer: $exeInstaller" }
             $isoRoot = Join-Path $env:RUNNER_TEMP ('imcodes-win-inst-' + [guid]::NewGuid().ToString('N'))
             $isoHome = Join-Path $isoRoot 'home'
-            $isoRuntimeVer = Join-Path $isoRoot "daemon-runtime\releases\$($env:IMCODES_BUILD_VERSION)"
-            $isoNodeRoot = Join-Path $isoRoot 'controlled-node'
-            New-Item -ItemType Directory -Force -Path $isoHome, $isoRuntimeVer, $isoNodeRoot | Out-Null
+            $isoApp = Join-Path $isoRoot 'app'
+            $smokeScript = Join-Path $env:RUNNER_TEMP ('imcodes-win-smoke-' + [guid]::NewGuid().ToString('N') + '.ps1')
+            New-Item -ItemType Directory -Force -Path $isoHome | Out-Null
             try {
-              Copy-Item -Path (Join-Path $stageRoot '*') -Destination $isoRuntimeVer -Recurse -Force
-              Copy-Item -LiteralPath 'dist-node-exe\imcodes-node.exe' -Destination (Join-Path $isoNodeRoot 'imcodes-node.exe') -Force
-              New-Item -ItemType Directory -Force -Path (Join-Path $isoNodeRoot 'remote-desktop-worker\win32-x64'), (Join-Path $isoNodeRoot 'computer-use-helper'), (Join-Path $isoNodeRoot 'aidesk-local-ui\win32-x64') | Out-Null
-              Copy-Item -Path 'dist-node-exe\remote-desktop-worker\win32-x64\*' -Destination (Join-Path $isoNodeRoot 'remote-desktop-worker\win32-x64') -Recurse -Force
-              Copy-Item -Path 'dist-node-exe\computer-use-helper\win32-x64\*' -Destination (Join-Path $isoNodeRoot 'computer-use-helper') -Recurse -Force
-              Copy-Item -Path (Join-Path $localUiDir '*') -Destination (Join-Path $isoNodeRoot 'aidesk-local-ui\win32-x64') -Recurse -Force
-              & 'dist-node-exe\installers\imcodes-windows-installer.ps1' -Mode PostInstall -Version $env:IMCODES_BUILD_VERSION -IsolatedRoot $isoRoot -HomeDir $isoHome -StagedCliWrapper 'dist-node-exe\installers\imcodes.cmd' | Out-Null
-              if ($LASTEXITCODE -ne 0) { throw 'Windows isolated PostInstall failed.' }
-              $isoCli = Join-Path $isoRoot 'bin\imcodes.cmd'
-              $isoNodeExe = Join-Path $isoNodeRoot 'imcodes-node.exe'
-              $isoOcuExe = Join-Path $isoNodeRoot 'computer-use-helper\open-computer-use.exe'
-              $isoRdExe = Join-Path $isoNodeRoot 'remote-desktop-worker\win32-x64\imcodes-remote-desktop-worker.exe'
-              $isoUiExe = Join-Path $isoNodeRoot 'aidesk-local-ui\win32-x64\aidesk-local-ui.exe'
-              foreach ($bin in @($isoCli, $isoNodeExe, $isoOcuExe, $isoRdExe, $isoUiExe)) {
-                if (-not (Test-Path -LiteralPath $bin -PathType Leaf)) { throw "Missing isolated Windows installed artifact: $bin" }
-              }
-              $prevHome = $env:IMCODES_HOME
-              $env:IMCODES_HOME = Join-Path $isoHome '.imcodes'
-              try {
-                $cliVer = (& $isoCli --version | Out-String).Trim()
-                if ($LASTEXITCODE -ne 0 -or -not $cliVer.Contains($env:IMCODES_BUILD_VERSION)) { throw "Unexpected isolated CLI version output: $cliVer" }
-                $nodeVer = (& $isoNodeExe --version | Out-String).Trim()
-                if ($LASTEXITCODE -ne 0 -or -not $nodeVer.Contains($env:IMCODES_BUILD_VERSION)) { throw "Unexpected isolated node version output: $nodeVer" }
-              } finally {
-                $env:IMCODES_HOME = $prevHome
-              }
-              if (-not [string]::IsNullOrWhiteSpace($env:IMCODES_WINDOWS_SIGNING_CERT_SHA256)) {
-                foreach ($signedExe in @($isoNodeExe, $isoOcuExe, $isoRdExe, $isoUiExe)) {
-                  & .\scripts\windows-sign-release-artifact.ps1 -Mode Verify -ArtifactPath $signedExe -ExpectedSignerSha256 $env:IMCODES_WINDOWS_SIGNING_CERT_SHA256
-                  if ($LASTEXITCODE -ne 0) { throw "Authenticode verify failed for isolated artifact: $signedExe" }
+              $smokeBlock = {
+                param(
+                  [Parameter(Mandatory = $true)][string]$ExeInstaller,
+                  [Parameter(Mandatory = $true)][string]$IsoRoot,
+                  [Parameter(Mandatory = $true)][string]$IsoHome,
+                  [Parameter(Mandatory = $true)][string]$IsoApp,
+                  [Parameter(Mandatory = $true)][string]$BuildVersion,
+                  [string]$ExpectedSignerSha256 = ''
+                )
+                $ErrorActionPreference = 'Stop'
+                $realLocalAppData = Join-Path $env:LOCALAPPDATA 'IM.codes'
+                $hadRealLocalAppData = Test-Path -LiteralPath $realLocalAppData
+                $realLocalSnapshot = if ($hadRealLocalAppData) {
+                  @(Get-ChildItem -LiteralPath $realLocalAppData -Recurse -Force -ErrorAction SilentlyContinue | ForEach-Object { "$($_.FullName)|$($_.Length)|$($_.LastWriteTimeUtc.Ticks)" }) -join "`n"
+                } else { '' }
+                $instProc = Start-Process -FilePath $ExeInstaller -ArgumentList @(
+                  '/VERYSILENT',
+                  '/SUPPRESSMSGBOXES',
+                  '/NORESTART',
+                  '/SP-',
+                  '/NOICONS',
+                  "/DIR=$IsoApp",
+                  "/ISOLATEDROOT=$IsoRoot",
+                  "/HOMEDIR=$IsoHome"
+                ) -Wait -PassThru
+                if ($instProc.ExitCode -ne 0) { throw "Windows isolated installer exited with code $($instProc.ExitCode)" }
+                $isoNodeRoot = Join-Path $IsoRoot 'controlled-node'
+                $isoCli = Join-Path $IsoRoot 'bin\imcodes.cmd'
+                $isoNodeExe = Join-Path $isoNodeRoot 'imcodes-node.exe'
+                $isoOcuExe = Join-Path $isoNodeRoot 'computer-use-helper\open-computer-use.exe'
+                $isoRdExe = Join-Path $isoNodeRoot 'remote-desktop-worker\win32-x64\imcodes-remote-desktop-worker.exe'
+                $isoUiExe = Join-Path $isoNodeRoot 'aidesk-local-ui\win32-x64\aidesk-local-ui.exe'
+                $isoPs1 = Join-Path $IsoApp 'imcodes-windows-installer.ps1'
+                foreach ($bin in @($isoCli, $isoNodeExe, $isoOcuExe, $isoRdExe, $isoUiExe, $isoPs1)) {
+                  if (-not (Test-Path -LiteralPath $bin -PathType Leaf)) { throw "Missing isolated Windows installed artifact: $bin" }
                 }
-                node scripts\aidesk-ui-artifact.mjs verify (Join-Path $isoNodeRoot 'aidesk-local-ui\win32-x64') win32 x64 $env:IMCODES_BUILD_VERSION
+                $prevHome = $env:IMCODES_HOME
+                $env:IMCODES_HOME = Join-Path $IsoHome '.imcodes'
+                try {
+                  $cliVer = (& $isoCli --version | Out-String).Trim()
+                  if ($LASTEXITCODE -ne 0 -or -not $cliVer.Contains($BuildVersion)) { throw "Unexpected isolated CLI version output: $cliVer" }
+                  $nodeVer = (& $isoNodeExe --version | Out-String).Trim()
+                  if ($LASTEXITCODE -ne 0 -or -not $nodeVer.Contains($BuildVersion)) { throw "Unexpected isolated node version output: $nodeVer" }
+                } finally {
+                  $env:IMCODES_HOME = $prevHome
+                }
+                node scripts\aidesk-ui-artifact.mjs verify (Join-Path $isoNodeRoot 'aidesk-local-ui\win32-x64') win32 x64 $BuildVersion
                 if ($LASTEXITCODE -ne 0) { throw 'Isolated Windows local UI manifest verify failed.' }
-              }
-              $uiHadPreExistingDir = Test-Path -LiteralPath (Join-Path $env:LOCALAPPDATA 'IM.codes') -PathType Container
-              $uiProc = $null
-              try {
-                $uiProc = Start-Process -FilePath $isoUiExe -PassThru
-                Start-Sleep -Milliseconds 1500
-                $uiProc.Refresh()
-                if ($uiProc.HasExited) {
-                  if ($uiProc.ExitCode -ne 3) {
-                    throw "aidesk-local-ui.exe exited unexpectedly with code $($uiProc.ExitCode)"
+                if (-not [string]::IsNullOrWhiteSpace($ExpectedSignerSha256)) {
+                  foreach ($signedExe in @($isoNodeExe, $isoOcuExe, $isoRdExe, $isoUiExe)) {
+                    & .\scripts\windows-sign-release-artifact.ps1 -Mode Verify -ArtifactPath $signedExe -ExpectedSignerSha256 $ExpectedSignerSha256
+                    if ($LASTEXITCODE -ne 0) { throw "Authenticode verify failed for isolated artifact: $signedExe" }
                   }
-                } else {
-                  Stop-Process -Id $uiProc.Id -Force -ErrorAction SilentlyContinue
-                  [void]$uiProc.WaitForExit(5000)
                 }
-              } finally {
-                if ($null -ne $uiProc -and -not $uiProc.HasExited) {
-                  Stop-Process -Id $uiProc.Id -Force -ErrorAction SilentlyContinue
-                  [void]$uiProc.WaitForExit(5000)
+                $uiOut = (& $isoUiExe --self-check 2>&1 | Out-String).Trim()
+                if ($LASTEXITCODE -ne 0) { throw "aidesk-local-ui.exe --self-check failed with code $($LASTEXITCODE): $uiOut" }
+                $afterHasRealLocal = Test-Path -LiteralPath $realLocalAppData
+                if (-not $hadRealLocalAppData -and $afterHasRealLocal) {
+                  throw "Isolated Windows UI --self-check unexpectedly wrote to $realLocalAppData"
                 }
-                if (-not $uiHadPreExistingDir) {
-                  Remove-Item -LiteralPath (Join-Path $env:LOCALAPPDATA 'IM.codes') -Recurse -Force -ErrorAction SilentlyContinue
+                if ($hadRealLocalAppData) {
+                  $afterLocalSnapshot = @(Get-ChildItem -LiteralPath $realLocalAppData -Recurse -Force -ErrorAction SilentlyContinue | ForEach-Object { "$($_.FullName)|$($_.Length)|$($_.LastWriteTimeUtc.Ticks)" }) -join "`n"
+                  if ($afterLocalSnapshot -ne $realLocalSnapshot) {
+                    throw "Isolated Windows UI --self-check modified existing $realLocalAppData"
+                  }
                 }
+                & $isoPs1 -Mode Rollback -IsolatedRoot $IsoRoot -HomeDir $IsoHome | Out-Null
+                if ($LASTEXITCODE -ne 0) { throw 'Windows isolated Rollback failed.' }
               }
-              & 'dist-node-exe\installers\imcodes-windows-installer.ps1' -Mode Rollback -IsolatedRoot $isoRoot -HomeDir $isoHome | Out-Null
-              if ($LASTEXITCODE -ne 0) { throw 'Windows isolated Rollback failed.' }
+              Set-Content -LiteralPath $smokeScript -Value $smokeBlock.ToString() -Encoding UTF8
+              $smokeProcArgs = @(
+                'scripts\run-bounded-smoke.mjs',
+                '--timeout-ms', '25000',
+                '--',
+                'powershell.exe', '-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
+                '-File', $smokeScript,
+                '-ExeInstaller', $exeInstaller,
+                '-IsoRoot', $isoRoot,
+                '-IsoHome', $isoHome,
+                '-IsoApp', $isoApp,
+                '-BuildVersion', $env:IMCODES_BUILD_VERSION
+              )
+              if (-not [string]::IsNullOrWhiteSpace($env:IMCODES_WINDOWS_SIGNING_CERT_SHA256)) {
+                $smokeProcArgs += @('-ExpectedSignerSha256', $env:IMCODES_WINDOWS_SIGNING_CERT_SHA256)
+              }
+              node @smokeProcArgs
+              if ($LASTEXITCODE -ne 0) { throw "Windows isolated installer smoke failed with exit code $LASTEXITCODE" }
             } finally {
+              Remove-Item -LiteralPath $smokeScript -Force -ErrorAction SilentlyContinue
               Remove-Item -LiteralPath $isoRoot -Recurse -Force -ErrorAction SilentlyContinue
             }
           } finally {

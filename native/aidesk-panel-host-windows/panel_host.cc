@@ -25,6 +25,7 @@
 #include <shobjidl.h>
 
 #include <atomic>
+#include <cwchar>
 #include <functional>
 #include <string>
 
@@ -375,9 +376,37 @@ void ActivateRunningInstance() {
   PostMessageW(existing, kActivateMessage, 0, 0);
 }
 
+bool HasSelfCheckFlag() {
+  int argc = 0;
+  wchar_t** argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+  if (argv == nullptr) return false;
+  bool found = false;
+  for (int i = 1; i < argc; ++i) {
+    if (std::wcscmp(argv[i], L"--self-check") == 0) {
+      found = true;
+      break;
+    }
+  }
+  LocalFree(argv);
+  return found;
+}
+
+// Headless startup verification for packaged smoke checks: exercises binary/CRT
+// load, panel origin configuration, and WebView2 static loader entry point
+// without creating a window, single-instance mutex, or LocalAppData files.
+int RunSelfCheck() {
+  if (!IsPanelUri(PanelPrefix().c_str())) return 2;
+  PWSTR runtime_version = nullptr;
+  if (SUCCEEDED(GetAvailableCoreWebView2BrowserVersionString(nullptr, &runtime_version)) && runtime_version != nullptr) {
+    CoTaskMemFree(runtime_version);
+  }
+  return 0;
+}
+
 }  // namespace
 
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
+  if (HasSelfCheckFlag()) return RunSelfCheck();
   g_started_tick = GetTickCount64();
   SetCurrentProcessExplicitAppUserModelID(ids::kAppUserModelId);
 

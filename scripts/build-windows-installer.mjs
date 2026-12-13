@@ -2240,31 +2240,31 @@ export function renderWindowsInnoSetupIss({
   ];
   if (hasAideskIcon) {
     filesEntries.push(
-      `Source: "${stageDirRelative}\\controlled-node\\aidesk.ico"; DestDir: "{commonappdata}\\imcodes-node"; Flags: ignoreversion`,
+      `Source: "${stageDirRelative}\\controlled-node\\aidesk.ico"; DestDir: "{code:GetNodeRoot}"; Flags: ignoreversion`,
     );
   }
   if (hasNodeExe) {
     filesEntries.push(
-      `Source: "${stageDirRelative}\\controlled-node\\imcodes-node.exe"; DestDir: "{commonappdata}\\imcodes-node"; Flags: ignoreversion`,
+      `Source: "${stageDirRelative}\\controlled-node\\imcodes-node.exe"; DestDir: "{code:GetNodeRoot}"; Flags: ignoreversion`,
     );
   }
   if (hasRemoteDesktop) {
     filesEntries.push(
-      `Source: "${stageDirRelative}\\controlled-node\\remote-desktop-worker\\*"; DestDir: "{commonappdata}\\imcodes-node\\remote-desktop-worker"; Flags: ignoreversion recursesubdirs createallsubdirs`,
+      `Source: "${stageDirRelative}\\controlled-node\\remote-desktop-worker\\*"; DestDir: "{code:GetNodeRoot}\\remote-desktop-worker"; Flags: ignoreversion recursesubdirs createallsubdirs`,
     );
   }
   if (hasComputerUse) {
     filesEntries.push(
-      `Source: "${stageDirRelative}\\controlled-node\\computer-use-helper\\*"; DestDir: "{commonappdata}\\imcodes-node\\computer-use-helper"; Flags: ignoreversion recursesubdirs createallsubdirs`,
+      `Source: "${stageDirRelative}\\controlled-node\\computer-use-helper\\*"; DestDir: "{code:GetNodeRoot}\\computer-use-helper"; Flags: ignoreversion recursesubdirs createallsubdirs`,
     );
   }
   if (hasLocalUi) {
     filesEntries.push(
-      `Source: "${stageDirRelative}\\controlled-node\\aidesk-local-ui\\*"; DestDir: "{commonappdata}\\imcodes-node\\aidesk-local-ui"; Flags: ignoreversion recursesubdirs createallsubdirs`,
+      `Source: "${stageDirRelative}\\controlled-node\\aidesk-local-ui\\*"; DestDir: "{code:GetNodeRoot}\\aidesk-local-ui"; Flags: ignoreversion recursesubdirs createallsubdirs`,
     );
   }
   filesEntries.push(
-    `Source: "${stageDirRelative}\\daemon-runtime\\*"; DestDir: "{commonpf}\\IM.codes\\daemon-runtime\\releases\\${version}"; Flags: ignoreversion recursesubdirs createallsubdirs`,
+    `Source: "${stageDirRelative}\\daemon-runtime\\*"; DestDir: "{code:GetRuntimeReleaseDir}"; Flags: ignoreversion recursesubdirs createallsubdirs`,
     `Source: "${stageDirRelative}\\imcodes-windows-installer.ps1"; DestDir: "{app}"; Flags: ignoreversion`,
     `Source: "${stageDirRelative}\\imcodes.cmd"; DestDir: "{app}"; DestName: "imcodes.cmd.staged"; Flags: ignoreversion`,
   );
@@ -2277,8 +2277,10 @@ AppId={{B3D77D71-3F7E-498E-B784-410C26C56F1A}
 AppName=aiDesk.to by IM.codes
 AppVersion=${version}
 AppPublisher=IM.codes
-DefaultDirName={commonpf}\\IM.codes
+DefaultDirName={code:GetDefaultAppDir}
 DefaultGroupName=aiDesk.to by IM.codes
+Uninstallable=IsNotIsolatedInstall()
+CreateUninstallRegKey=IsNotIsolatedInstall()
 ${hasAideskIcon ? `SetupIconFile=${stageDirRelative}\\controlled-node\\aidesk.ico\nUninstallDisplayIcon={commonappdata}\\imcodes-node\\aidesk.ico\n` : ''}ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 PrivilegesRequired=admin
@@ -2298,13 +2300,87 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 ${filesEntries.join('\n')}
 
 [Run]
-Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\\imcodes-windows-installer.ps1"" -Mode InstallOpenCode -AllowSystemRoot -Version ""${version}"" -RuntimeRoot ""{commonpf}\\IM.codes\\daemon-runtime"""; Flags: runhidden waituntilterminated runasoriginaluser
-Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\\imcodes-windows-installer.ps1"" -Mode PostInstall -AllowSystemRoot -SkipOpenCode -ApplyServices -Version ""${version}"" -RuntimeRoot ""{commonpf}\\IM.codes\\daemon-runtime"" -NodeRoot ""{commonappdata}\\imcodes-node"" -CliWrapperPath ""{localappdata}\\imcodes\\bin\\imcodes.cmd"" -StagedCliWrapper ""{app}\\imcodes.cmd.staged"" -LogPath ""{commonappdata}\\imcodes-node\\installer-postinstall.log"""; Flags: runhidden waituntilterminated
+Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\\imcodes-windows-installer.ps1"" -Mode InstallOpenCode -AllowSystemRoot -Version ""${version}"" -RuntimeRoot ""{commonpf}\\IM.codes\\daemon-runtime"""; Flags: runhidden waituntilterminated runasoriginaluser; Check: IsNotIsolatedInstall
+Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\\imcodes-windows-installer.ps1"" -Mode PostInstall -AllowSystemRoot -SkipOpenCode -ApplyServices -Version ""${version}"" -RuntimeRoot ""{commonpf}\\IM.codes\\daemon-runtime"" -NodeRoot ""{commonappdata}\\imcodes-node"" -CliWrapperPath ""{localappdata}\\imcodes\\bin\\imcodes.cmd"" -StagedCliWrapper ""{app}\\imcodes.cmd.staged"" -LogPath ""{commonappdata}\\imcodes-node\\installer-postinstall.log"""; Flags: runhidden waituntilterminated; Check: IsNotIsolatedInstall
+Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\\imcodes-windows-installer.ps1"" -Mode PostInstall -SkipOpenCode -Version ""${version}"" -IsolatedRoot ""{code:GetIsolatedRoot}"" -HomeDir ""{code:GetIsolatedHomeDir}"" -StagedCliWrapper ""{app}\\imcodes.cmd.staged"" -LogPath ""{code:GetNodeRoot}\\installer-postinstall.log"""; Flags: runhidden waituntilterminated; Check: IsIsolatedInstall
 
 [UninstallRun]
 Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\\imcodes-windows-installer.ps1"" -Mode Rollback -AllowSystemRoot -ApplyServices -SnapshotDir ""{commonappdata}\\imcodes-node\\installer-rollback-${version}"" -LogPath ""{commonappdata}\\imcodes-node\\installer-rollback.log"""; Flags: runhidden waituntilterminated; RunOnceId: "IMCodesDesktopRollback"
 
 [Code]
+function GetIsolatedRoot(Param: String): String;
+begin
+  Result := RemoveBackslashUnlessRoot(Trim(ExpandConstant('{param:ISOLATEDROOT|}')));
+end;
+
+function IsIsolatedInstall(): Boolean;
+begin
+  Result := GetIsolatedRoot('') <> '';
+end;
+
+function IsNotIsolatedInstall(): Boolean;
+begin
+  Result := not IsIsolatedInstall();
+end;
+
+function GetIsolatedHomeDir(Param: String): String;
+begin
+  Result := RemoveBackslashUnlessRoot(Trim(ExpandConstant('{param:HOMEDIR|}')));
+  if (Result = '') and IsIsolatedInstall() then
+    Result := GetIsolatedRoot('') + '\\home';
+end;
+
+function GetDefaultAppDir(Param: String): String;
+begin
+  if IsIsolatedInstall() then
+    Result := GetIsolatedRoot('') + '\\app'
+  else
+    Result := ExpandConstant('{commonpf}\\IM.codes');
+end;
+
+function GetNodeRoot(Param: String): String;
+begin
+  if IsIsolatedInstall() then
+    Result := GetIsolatedRoot('') + '\\controlled-node'
+  else
+    Result := ExpandConstant('{commonappdata}\\imcodes-node');
+end;
+
+function GetRuntimeReleaseDir(Param: String): String;
+begin
+  if IsIsolatedInstall() then
+    Result := GetIsolatedRoot('') + '\\daemon-runtime\\releases\\${version}'
+  else
+    Result := ExpandConstant('{commonpf}\\IM.codes\\daemon-runtime\\releases\\${version}');
+end;
+
+function MatchesOrChildOf(const Target, Base: String): Boolean;
+var
+  NormTarget, NormBase: String;
+begin
+  NormTarget := Lowercase(RemoveBackslashUnlessRoot(Target));
+  NormBase := Lowercase(RemoveBackslashUnlessRoot(Base));
+  Result := (NormBase <> '') and ((NormTarget = NormBase) or (Pos(NormBase + '\\', NormTarget) = 1));
+end;
+
+function InitializeSetup(): Boolean;
+var
+  Iso: String;
+begin
+  Result := True;
+  Iso := GetIsolatedRoot('');
+  if Iso <> '' then begin
+    if MatchesOrChildOf(Iso, ExpandConstant('{commonappdata}')) or
+       MatchesOrChildOf(Iso, ExpandConstant('{commonpf}')) or
+       MatchesOrChildOf(Iso, ExpandConstant('{commonpf32}')) or
+       MatchesOrChildOf(Iso, ExpandConstant('{commonpf64}')) or
+       MatchesOrChildOf(Iso, ExpandConstant('{win}')) then begin
+      Log('Refusing unsafe /ISOLATEDROOT target: ' + Iso);
+      Result := False;
+    end;
+  end;
+end;
+
 function ReadInstallerLogTail(const LogFile: String): String;
 var
   Lines: TArrayOfString;
@@ -2337,9 +2413,13 @@ begin
     WizardForm.StatusLabel.Refresh;
     ExtractTemporaryFile('imcodes-windows-installer.ps1');
     PsScriptPath := ExpandConstant('{tmp}\\imcodes-windows-installer.ps1');
-    LogFilePath := ExpandConstant('{commonappdata}\\imcodes-node\\installer-preinstall.log');
+    LogFilePath := GetNodeRoot('') + '\\installer-preinstall.log';
     ForceDirectories(ExtractFileDir(LogFilePath));
-    Args := '-NoProfile -ExecutionPolicy Bypass -File "' + PsScriptPath + '" -Mode PreInstall -AllowSystemRoot -ApplyServices -Version "${version}" -RuntimeRoot "' + ExpandConstant('{commonpf}\\IM.codes\\daemon-runtime') + '" -NodeRoot "' + ExpandConstant('{commonappdata}\\imcodes-node') + '" -CliWrapperPath "' + ExpandConstant('{localappdata}\\imcodes\\bin\\imcodes.cmd') + '" -LogPath "' + LogFilePath + '"';
+    if IsIsolatedInstall() then begin
+      Args := '-NoProfile -ExecutionPolicy Bypass -File "' + PsScriptPath + '" -Mode PreInstall -Version "${version}" -IsolatedRoot "' + GetIsolatedRoot('') + '" -HomeDir "' + GetIsolatedHomeDir('') + '" -LogPath "' + LogFilePath + '"';
+    end else begin
+      Args := '-NoProfile -ExecutionPolicy Bypass -File "' + PsScriptPath + '" -Mode PreInstall -AllowSystemRoot -ApplyServices -Version "${version}" -RuntimeRoot "' + ExpandConstant('{commonpf}\\IM.codes\\daemon-runtime') + '" -NodeRoot "' + ExpandConstant('{commonappdata}\\imcodes-node') + '" -CliWrapperPath "' + ExpandConstant('{localappdata}\\imcodes\\bin\\imcodes.cmd') + '" -LogPath "' + LogFilePath + '"';
+    end;
     if not Exec('powershell.exe', Args, '', SW_HIDE, ewWaitUntilTerminated, ResultCode) or (ResultCode <> 0) then begin
       LogTail := ReadInstallerLogTail(LogFilePath);
       RaiseException('IM.codes PreInstall check failed with exit code ' + IntToStr(ResultCode) + ' (log: ' + LogFilePath + ')' + LogTail);
