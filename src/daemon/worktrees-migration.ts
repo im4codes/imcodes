@@ -270,67 +270,230 @@ async function isProcPidGoneOrZombie(
   }
 }
 
-function parseProcStatusCapabilitiesNonZero(statusText: string): boolean {
+function parseProcStatusLine(statusText: string, prefix: string): string | undefined {
   for (const line of statusText.split('\n')) {
-    if (!line.startsWith('CapPrm:') && !line.startsWith('CapEff:')) continue;
-    const hex = line.slice(line.indexOf(':') + 1).trim();
-    if (hex.length > 0 && /^[0-9a-fA-F]+$/.test(hex) && /[^0]/.test(hex)) {
+    if (line.startsWith(prefix)) {
+      return line.slice(prefix.length).trim();
+    }
+  }
+  return undefined;
+}
+
+function parseProcStatusHasNonZeroCaps(statusText: string): boolean {
+  for (const prefix of ['CapPrm:', 'CapEff:']) {
+    const hex = parseProcStatusLine(statusText, prefix);
+    if (hex && hex.length > 0 && /^[0-9a-fA-F]+$/.test(hex) && /[^0]/.test(hex)) {
       return true;
     }
   }
   return false;
 }
 
+function parseProcStatusHasSetgid(statusText: string): boolean {
+  const gidLine = parseProcStatusLine(statusText, 'Gid:');
+  if (!gidLine) return false;
+  const parts = gidLine.split(/\s+/);
+  if (parts.length < 3) return false;
+  const [rgid, egid, sgid] = parts;
+  return Boolean(rgid && ((egid && egid !== rgid) || (sgid && sgid !== rgid)));
+}
+
+function parseProcStatPpid(statText: string): number | undefined {
+  const rparen = statText.lastIndexOf(')');
+  if (rparen === -1) return undefined;
+  const rest = statText.slice(rparen + 1).trim().split(/\s+/);
+  const ppid = Number(rest[1]);
+  return Number.isInteger(ppid) && ppid > 0 ? ppid : undefined;
+}
+
 /**
- * Distinguish Linux kernel `ptrace_may_access` denials on non-dumpable / capability-bearing OS
- * processes (e.g. `systemd --user`, `ssh-agent`, `sshd`) from real DAC/unreadable probe errors.
+ * Layer 1: verify `/proc/<pid>` entry type, DAC permission bits, and procfs ownership so
+ * genuine DAC denials (`chmod 0o000`, `0o400`, `0o100`) are NEVER mistaken for kernel
+ * `ptrace_may_access` denials—even if `status` carries non-zero capabilities.
  */
-async function isKernelNonDumpableProcEacces(
+async function isKernelProcPtraceDenial(
   procRoot: string,
   pidStr: string,
   entryName: 'cwd' | 'fd' | `fd/${string}`,
   pidStat: { uid: number; mode: number },
   currentUid: number | undefined,
   fsOps: { lstat: typeof lstat; readFile: typeof readFile },
-): Promise<boolean> {
+): Promise<'ptrace_denied' | 'gone' | 'dac_or_unknown'> {
   if ((pidStat.mode & 0o500) !== 0o500) {
-    return false;
+    return 'dac_or_unknown';
   }
-
-  try {
-    const statusText = await fsOps.readFile(join(procRoot, pidStr, 'status'), 'utf8');
-    if (parseProcStatusCapabilitiesNonZero(statusText)) {
-      return true;
-    }
-  } catch (err) {
-    const code = (err as NodeJS.ErrnoException)?.code;
-    if (code === 'ENOENT' || code === 'ESRCH') {
-      if (await isProcPidGoneOrZombie(procRoot, pidStr, fsOps)) return true;
-    }
-  }
-
   if (currentUid === undefined || currentUid === 0 || pidStat.uid !== currentUid) {
-    return false;
+    return 'dac_or_unknown';
   }
 
   try {
     const entryStat = await fsOps.lstat(join(procRoot, pidStr, entryName));
-    // Linux task_dump_owner sets non-dumpable /proc/<pid>/{cwd,fd} inode uid to 0 even when /proc/<pid> is owned by currentUid.
+    // Linux `task_dump_owner` assigns uid=0 on non-dumpable /proc/<pid>/{cwd,fd} inodes
+    // while keeping 0o777/0o500/0o300 procfs mode bits.
     if (entryStat.uid !== currentUid && entryStat.uid !== 0) {
-      return false;
+      return 'dac_or_unknown';
     }
     if (entryName === 'fd') {
-      return entryStat.isDirectory() && (entryStat.mode & 0o500) === 0o500;
+      return entryStat.isDirectory() && (entryStat.mode & 0o500) === 0o500
+        ? 'ptrace_denied'
+        : 'dac_or_unknown';
     }
-    // Always use lstat on cwd/fd/* symlinks because following cwd fails with EACCES.
-    return entryStat.isSymbolicLink() && (entryStat.mode & 0o700) !== 0;
+    if (entryName.startsWith('fd/')) {
+      const fdDirStat = await fsOps.lstat(join(procRoot, pidStr, 'fd'));
+      if (
+        (fdDirStat.uid !== currentUid && fdDirStat.uid !== 0)
+        || !fdDirStat.isDirectory()
+        || (fdDirStat.mode & 0o500) !== 0o500
+      ) {
+        return 'dac_or_unknown';
+      }
+      // Linux O_PATH fds expose procfs fd/<n> symlinks with mode 0o120000; symlink readlink only fails
+      // EACCES inside an r-x fd dir due to kernel ptrace_may_access, never DAC mode on the symlink.
+      return entryStat.isSymbolicLink() ? 'ptrace_denied' : 'dac_or_unknown';
+    }
+    // Never use stat() on cwd symlinks (following cwd fails with EACCES).
+    return entryStat.isSymbolicLink() && (entryStat.mode & 0o700) !== 0
+      ? 'ptrace_denied'
+      : 'dac_or_unknown';
   } catch (err) {
     const code = (err as NodeJS.ErrnoException)?.code;
     if (code === 'ENOENT' || code === 'ESRCH') {
-      return isProcPidGoneOrZombie(procRoot, pidStr, fsOps);
+      return (await isProcPidGoneOrZombie(procRoot, pidStr, fsOps)) ? 'gone' : 'dac_or_unknown';
     }
-    return false;
+    return 'dac_or_unknown';
   }
+}
+
+/**
+ * Layer 2: exempt ONLY verified Linux OS service / system-agent processes whose `/proc` metadata
+ * is kernel-protected (`systemd --user`, `(sd-pam)`, root-parented `sshd`, setgid/service
+ * `ssh-agent`, systemd user agents such as `gpg-agent`/`gnome-keyring-daemon`). Ordinary
+ * worker processes that drop dumpable stay fail-closed.
+ */
+async function isExemptNonDumpableOsServiceProcess(
+  procRoot: string,
+  pidStr: string,
+  fsOps: { lstat: typeof lstat; readFile: typeof readFile },
+): Promise<boolean> {
+  const readOptional = async (fileName: string): Promise<string> => {
+    try {
+      return await fsOps.readFile(join(procRoot, pidStr, fileName), 'utf8');
+    } catch {
+      return '';
+    }
+  };
+
+  const [commRaw, cmdlineRaw, cgroupRaw, statusRaw, statRaw] = await Promise.all([
+    readOptional('comm'),
+    readOptional('cmdline'),
+    readOptional('cgroup'),
+    readOptional('status'),
+    readOptional('stat'),
+  ]);
+
+  const comm = commRaw.trim();
+  const argv = cmdlineRaw.split('\0').map((part) => part.trim()).filter(Boolean);
+  const argv0 = argv[0] ?? '';
+  const cgroup = cgroupRaw.trim();
+
+  // 1. systemd --user & (sd-pam) inside user@<uid>.service/init.scope
+  const inUserManagerInitScope = /\/user@\d+\.service\/init\.scope$/m.test(cgroup);
+  if (
+    comm === 'systemd'
+    && /^\/(?:usr\/)?lib\/systemd\/systemd$/.test(argv0)
+    && argv.includes('--user')
+    && (inUserManagerInitScope || parseProcStatusHasNonZeroCaps(statusRaw))
+  ) {
+    return true;
+  }
+  if (comm === '(sd-pam)' && argv0 === '(sd-pam)' && inUserManagerInitScope) {
+    return true;
+  }
+
+  // 2. Root-parented OpenSSH user/session workers (sshd, sshd-session, sshd-auth)
+  if (
+    (comm === 'sshd' || comm === 'sshd-session' || comm === 'sshd-auth')
+    && /^(?:sshd(?:-session|-auth)?:.*|\/(?:usr\/)?(?:sbin|lib(?:exec)?\/openssh)\/sshd(?:-session|-auth)?)$/.test(argv0)
+  ) {
+    const ppid = parseProcStatPpid(statRaw);
+    if (ppid) {
+      try {
+        const ppidStat = await fsOps.lstat(join(procRoot, String(ppid)));
+        if (ppidStat.uid === 0) return true;
+      } catch {
+        // Parent gone or unreadable: fail closed.
+      }
+    }
+  }
+
+  // 3. System / desktop agents (setgid or dedicated systemd service unit)
+  if (comm === 'ssh-agent' && /(?:^|\/)ssh-agent$/.test(argv0)) {
+    if (parseProcStatusHasSetgid(statusRaw) || /\/(?:ssh-agent|gcr-ssh-agent)\.service$/m.test(cgroup)) {
+      return true;
+    }
+    if (/(?:^|\/)imcodes-desktop-session\.service$/m.test(cgroup) && parseProcStatPpid(statRaw) === 1) {
+      return true;
+    }
+  }
+  if (
+    (comm === 'gpg-agent' || comm === 'keyboxd' || comm === 'dirmngr')
+    && new RegExp(`(?:^|/)${comm}$`).test(argv0)
+    && /\/user@\d+\.service\/(?:app\.slice\/)?(?:gpg-agent|keyboxd|dirmngr)\.service$/m.test(cgroup)
+  ) {
+    return true;
+  }
+  if (
+    (comm === 'gnome-keyring-d' || comm === 'gnome-keyring-daemon')
+    && /(?:^|\/)gnome-keyring-daemon$/.test(argv0)
+    && (parseProcStatusHasNonZeroCaps(statusRaw) || /\/gnome-keyring[^/]*\.service$/m.test(cgroup))
+  ) {
+    return true;
+  }
+  if (
+    comm === 'gcr-ssh-agent'
+    && /(?:^|\/)gcr-ssh-agent$/.test(argv0)
+    && /\/gcr-ssh-agent\.service$/m.test(cgroup)
+  ) {
+    return true;
+  }
+
+  return false;
+}
+
+async function handleProcEntryAccessError(
+  err: unknown,
+  procRoot: string,
+  pidStr: string,
+  entryName: 'cwd' | 'fd' | `fd/${string}`,
+  pidStat: { uid: number; mode: number },
+  currentUid: number | undefined,
+  isRelevantOwner: boolean,
+  fsOps: { lstat: typeof lstat; readFile: typeof readFile },
+): Promise<'skip_entry' | 'skip_pid' | { reason: string }> {
+  const code = (err as NodeJS.ErrnoException)?.code;
+  const suffix = entryName === 'cwd'
+    ? 'proc_cwd'
+    : entryName === 'fd'
+      ? 'proc_fd'
+      : 'proc_fd_entry';
+  const pid = Number(pidStr);
+
+  if (code === 'ENOENT' || code === 'ESRCH') {
+    if (await isProcPidGoneOrZombie(procRoot, pidStr, fsOps)) return 'skip_pid';
+    if (entryName.startsWith('fd/')) return 'skip_entry';
+    return isRelevantOwner ? { reason: `${suffix}_unavailable:${pid}:${code}` } : 'skip_entry';
+  }
+  if (!isRelevantOwner) {
+    return 'skip_entry';
+  }
+  if (code === 'EACCES' || code === 'EPERM') {
+    const kind = await isKernelProcPtraceDenial(procRoot, pidStr, entryName, pidStat, currentUid, fsOps);
+    if (kind === 'gone') return 'skip_pid';
+    if (kind === 'ptrace_denied' && await isExemptNonDumpableOsServiceProcess(procRoot, pidStr, fsOps)) {
+      return 'skip_entry';
+    }
+  }
+  return { reason: `${suffix}_uninspectable:${pid}:${code ?? 'unknown'}` };
 }
 
 async function probeLinuxProcPaths(
@@ -386,40 +549,17 @@ async function probeLinuxProcPaths(
       const cwd = await fsOps.readlink(join(procRoot, pidStr, 'cwd'));
       recordMatch(pid, cwd);
     } catch (err) {
-      const code = (err as NodeJS.ErrnoException)?.code;
-      if (code === 'ENOENT' || code === 'ESRCH') {
-        if (await isProcPidGoneOrZombie(procRoot, pidStr, fsOps)) continue;
-        if (isRelevantOwner) {
-          return { ok: false, reason: `proc_cwd_unavailable:${pid}:${code}` };
-        }
-      } else if (isRelevantOwner) {
-        const isNonDumpable = (code === 'EACCES' || code === 'EPERM')
-          && await isKernelNonDumpableProcEacces(procRoot, pidStr, 'cwd', pidStat, currentUid, fsOps);
-        if (!isNonDumpable) {
-          return { ok: false, reason: `proc_cwd_uninspectable:${pid}:${code ?? 'unknown'}` };
-        }
-      }
+      const action = await handleProcEntryAccessError(err, procRoot, pidStr, 'cwd', pidStat, currentUid, isRelevantOwner, fsOps);
+      if (typeof action === 'object') return { ok: false, reason: action.reason };
+      if (action === 'skip_pid') continue;
     }
 
     let fdEntries: string[];
     try {
       fdEntries = await fsOps.readdir(join(procRoot, pidStr, 'fd'));
     } catch (err) {
-      const code = (err as NodeJS.ErrnoException)?.code;
-      if (code === 'ENOENT' || code === 'ESRCH') {
-        if (await isProcPidGoneOrZombie(procRoot, pidStr, fsOps)) continue;
-        if (isRelevantOwner) {
-          return { ok: false, reason: `proc_fd_unavailable:${pid}:${code}` };
-        }
-        continue;
-      }
-      if (isRelevantOwner) {
-        const isNonDumpable = (code === 'EACCES' || code === 'EPERM')
-          && await isKernelNonDumpableProcEacces(procRoot, pidStr, 'fd', pidStat, currentUid, fsOps);
-        if (!isNonDumpable) {
-          return { ok: false, reason: `proc_fd_uninspectable:${pid}:${code ?? 'unknown'}` };
-        }
-      }
+      const action = await handleProcEntryAccessError(err, procRoot, pidStr, 'fd', pidStat, currentUid, isRelevantOwner, fsOps);
+      if (typeof action === 'object') return { ok: false, reason: action.reason };
       continue;
     }
 
@@ -428,18 +568,9 @@ async function probeLinuxProcPaths(
         const fdTarget = await fsOps.readlink(join(procRoot, pidStr, 'fd', fd));
         if (fdTarget.startsWith('/')) recordMatch(pid, fdTarget);
       } catch (err) {
-        const code = (err as NodeJS.ErrnoException)?.code;
-        if (code === 'ENOENT' || code === 'ESRCH') {
-          if (await isProcPidGoneOrZombie(procRoot, pidStr, fsOps)) break;
-          continue;
-        }
-        if (isRelevantOwner) {
-          const isNonDumpable = (code === 'EACCES' || code === 'EPERM')
-            && await isKernelNonDumpableProcEacces(procRoot, pidStr, `fd/${fd}`, pidStat, currentUid, fsOps);
-          if (!isNonDumpable) {
-            return { ok: false, reason: `proc_fd_entry_uninspectable:${pid}:${code ?? 'unknown'}` };
-          }
-        }
+        const action = await handleProcEntryAccessError(err, procRoot, pidStr, `fd/${fd}`, pidStat, currentUid, isRelevantOwner, fsOps);
+        if (typeof action === 'object') return { ok: false, reason: action.reason };
+        if (action === 'skip_pid') break;
       }
     }
   }
