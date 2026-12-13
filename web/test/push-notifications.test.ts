@@ -1955,6 +1955,20 @@ describe('clearDeliveredAskQuestionNotifications', () => {
       notifications: [legacyNoTs],
     });
 
+    // Even when a newer blocking ask is already known in Web (so toolUseIds is omitted and only excludeToolUseIds + replyTs are passed),
+    // APNs-only older notifications with askTs < replyTs still prune cleanly while preserving newer & legacy notifications.
+    pushRemoveDeliveredNotificationsMock.mockClear();
+    const removedApnsOnlyWithExcludedNewer = await clearDeliveredAskQuestionNotifications({
+      serverId: 'srv-1',
+      session: 'deck_a',
+      replyTs: 1500,
+      excludeToolUseIds: new Set(['tu-new']),
+    });
+    expect(removedApnsOnlyWithExcludedNewer).toBe(1);
+    expect(pushRemoveDeliveredNotificationsMock).toHaveBeenCalledWith({
+      notifications: [oldAsk],
+    });
+
     // Fail-closed: calling without toolUseId, toolUseIds, or replyTs must not blindly wipe notifications.
     pushGetDeliveredNotificationsMock.mockClear();
     pushRemoveDeliveredNotificationsMock.mockClear();

@@ -8212,7 +8212,14 @@ describe('App shell', () => {
         });
         expect(screen.getByText('Blocking plain?')).toBeTruthy();
         expect(screen.getByText('Async keep?')).toBeTruthy();
-        expect(pushMod.clearDeliveredAskQuestionNotifications).not.toHaveBeenCalled();
+        // Pre-ask human message passes bounded replyTs=t0 and excludes BOTH open questions
+        expect(pushMod.clearDeliveredAskQuestionNotifications).toHaveBeenCalledWith({
+          serverId: 'srv-1',
+          session: 'deck_alpha_brain',
+          replyTs: t0,
+          excludeToolUseIds: new Set(['toolu_block_plain', 'codex-async-question:keep']),
+        });
+        vi.mocked(pushMod.clearDeliveredAskQuestionNotifications).mockClear();
 
         // 2. Non-human user.message (ts > t0) must NOT dismiss Blocking plain
         await act(async () => {
@@ -8375,7 +8382,13 @@ describe('App shell', () => {
           },
         });
       });
-      expect(pushMod.clearDeliveredAskQuestionNotifications).not.toHaveBeenCalled();
+      expect(pushMod.clearDeliveredAskQuestionNotifications).toHaveBeenCalledWith({
+        serverId: 'srv-1',
+        session: 'deck_alpha_brain',
+        replyTs: t0,
+        excludeToolUseIds: new Set(['toolu_chat_visible']),
+      });
+      vi.mocked(pushMod.clearDeliveredAskQuestionNotifications).mockClear();
 
       // Plain human reply in chat clears delivered notifications for known older blocking ask(s) & replyTs
       await act(async () => {
@@ -8505,7 +8518,8 @@ describe('App shell', () => {
         });
 
         // Part B: newer blocking ask (t0 + 200) followed by an older user.message (t0 + 100)
-        // must preserve Newer blocking? and NOT prune notifications
+        // must preserve Newer blocking? and pass bounded replyTs + excludeToolUseIds so APNs-only
+        // older notifications still clear while tu-newer is never removed.
         vi.mocked(pushMod.clearDeliveredAskQuestionNotifications).mockClear();
         await act(async () => {
           ws.emit({
@@ -8534,7 +8548,14 @@ describe('App shell', () => {
           });
         });
         expect(screen.getByText('Newer blocking?')).toBeTruthy();
-        expect(pushMod.clearDeliveredAskQuestionNotifications).not.toHaveBeenCalled();
+        await waitFor(() => {
+          expect(pushMod.clearDeliveredAskQuestionNotifications).toHaveBeenCalledWith({
+            serverId: 'srv-1',
+            session: 'deck_alpha_brain',
+            replyTs: t0 + 100,
+            excludeToolUseIds: new Set(['codex-async-question:newer', 'toolu_newer']),
+          });
+        });
       } finally {
         view.unmount();
       }
@@ -8606,7 +8627,13 @@ describe('App shell', () => {
           });
         });
         expect(screen.getByText('History clock skew?')).toBeTruthy();
-        expect(pushMod.clearDeliveredAskQuestionNotifications).not.toHaveBeenCalled();
+        expect(pushMod.clearDeliveredAskQuestionNotifications).toHaveBeenCalledWith({
+          serverId: 'srv-1',
+          session: 'deck_alpha_brain',
+          replyTs: askTs,
+          excludeToolUseIds: new Set(['toolu_hist_skew']),
+        });
+        vi.mocked(pushMod.clearDeliveredAskQuestionNotifications).mockClear();
 
         // Plain human reply whose daemon ts is between askTs and clientNow must close immediately & persist 'answered'
         await act(async () => {
@@ -8767,6 +8794,68 @@ describe('App shell', () => {
             serverId: 'srv-1',
             session: 'deck_alpha_brain',
             toolUseId: 'toolu_card_ack_ok',
+          });
+        });
+
+        // 4. Matching tool.result arriving BEFORE ACK (or without ACK) clears delivered notification
+        vi.mocked(pushMod.clearDeliveredAskQuestionNotifications).mockClear();
+        await act(async () => {
+          ws.emit(askEvent('toolu_card_tr_first'));
+        });
+        expect(await screen.findByText('ask-question-dialog')).toBeTruthy();
+        ws.askAnswer.mockReturnValue({ ok: true, commandId: 'ans-card-tr-first' });
+        fireEvent.click(screen.getByText('ask-submit'));
+        await waitFor(() => expect(screen.queryByText('ask-question-dialog')).toBeNull());
+        expect(pushMod.clearDeliveredAskQuestionNotifications).not.toHaveBeenCalled();
+
+        await act(async () => {
+          ws.emit({
+            type: 'timeline.event',
+            event: {
+              id: 'evt-card-tr-first',
+              ts: Date.now(),
+              sessionId: 'deck_alpha_brain',
+              type: 'tool.result',
+              payload: { toolUseId: 'toolu_card_tr_first', output: 'answer' },
+            },
+          });
+        });
+        await waitFor(() => {
+          expect(pushMod.clearDeliveredAskQuestionNotifications).toHaveBeenCalledWith({
+            serverId: 'srv-1',
+            session: 'deck_alpha_brain',
+            toolUseId: 'toolu_card_tr_first',
+          });
+        });
+
+        // 5. Legacy daemon omiting commandId: optimistic submit stays unpruned until matching tool.result arrives
+        vi.mocked(pushMod.clearDeliveredAskQuestionNotifications).mockClear();
+        await act(async () => {
+          ws.emit(askEvent('toolu_card_legacy_tr'));
+        });
+        expect(await screen.findByText('ask-question-dialog')).toBeTruthy();
+        ws.askAnswer.mockReturnValue({ ok: true });
+        fireEvent.click(screen.getByText('ask-submit'));
+        await waitFor(() => expect(screen.queryByText('ask-question-dialog')).toBeNull());
+        expect(pushMod.clearDeliveredAskQuestionNotifications).not.toHaveBeenCalled();
+
+        await act(async () => {
+          ws.emit({
+            type: 'timeline.event',
+            event: {
+              id: 'evt-card-legacy-tr',
+              ts: Date.now(),
+              sessionId: 'deck_alpha_brain',
+              type: 'tool.result',
+              payload: { toolCallId: 'toolu_card_legacy_tr', output: 'answer' },
+            },
+          });
+        });
+        await waitFor(() => {
+          expect(pushMod.clearDeliveredAskQuestionNotifications).toHaveBeenCalledWith({
+            serverId: 'srv-1',
+            session: 'deck_alpha_brain',
+            toolUseId: 'toolu_card_legacy_tr',
           });
         });
       } finally {
