@@ -456,8 +456,9 @@ HMONITOR MonitorForAnchor(const common::LocalIndicatorAnchorState& anchor) {
   if (!anchor.has_custom_position) {
     return ActiveMonitor();
   }
-  const POINT pt{anchor.anchor_x + anchor.anchor_width / 2,
-                 anchor.anchor_y + anchor.anchor_height / 2};
+  const common::LocalIndicatorPoint center =
+      common::LocalIndicatorAnchorCenter(anchor);
+  const POINT pt{static_cast<LONG>(center.x), static_cast<LONG>(center.y)};
   if (const HMONITOR monitor = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST)) {
     return monitor;
   }

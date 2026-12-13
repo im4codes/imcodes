@@ -157,29 +157,63 @@ static imcodes::remote_desktop::common::LocalIndicatorRect
 IMCodesTopDownWorkRect(NSRect visible) {
   return {
       static_cast<int>(std::lround(NSMinX(visible))),
-      0,
+      static_cast<int>(std::lround(-NSMaxY(visible))),
       std::max(1, static_cast<int>(std::lround(NSWidth(visible)))),
       std::max(1, static_cast<int>(std::lround(NSHeight(visible)))),
   };
 }
 
 static imcodes::remote_desktop::common::LocalIndicatorRect
-IMCodesTopDownFromAppKit(NSRect frame, NSRect visible) {
+IMCodesTopDownFromAppKit(NSRect frame) {
   return {
       static_cast<int>(std::lround(NSMinX(frame))),
-      static_cast<int>(std::lround(NSMaxY(visible) - NSMaxY(frame))),
+      static_cast<int>(std::lround(-NSMaxY(frame))),
       std::max(1, static_cast<int>(std::lround(NSWidth(frame)))),
       std::max(1, static_cast<int>(std::lround(NSHeight(frame)))),
   };
 }
 
 static NSRect IMCodesAppKitFromTopDown(
-    const imcodes::remote_desktop::common::LocalIndicatorRect &rect,
-    NSRect visible) {
+    const imcodes::remote_desktop::common::LocalIndicatorRect &rect) {
   return NSMakeRect(
       static_cast<CGFloat>(rect.x),
-      NSMaxY(visible) - static_cast<CGFloat>(rect.y + rect.height),
+      -static_cast<CGFloat>(static_cast<std::int64_t>(rect.y) + rect.height),
       static_cast<CGFloat>(rect.width), static_cast<CGFloat>(rect.height));
+}
+
+static NSScreen *IMCodesScreenForAnchor(
+    const imcodes::remote_desktop::common::LocalIndicatorAnchorState &anchor) {
+  const auto center =
+      imcodes::remote_desktop::common::LocalIndicatorAnchorCenter(anchor);
+  // Global top-down y converts back to AppKit y by negating.
+  const double targetX = static_cast<double>(center.x);
+  const double targetY = -static_cast<double>(center.y);
+  const NSPoint targetPt =
+      NSMakePoint(static_cast<CGFloat>(targetX), static_cast<CGFloat>(targetY));
+  for (NSScreen *candidate in [NSScreen screens]) {
+    if (NSPointInRect(targetPt, candidate.frame)) {
+      return candidate;
+    }
+  }
+  NSScreen *nearest = nil;
+  double bestDistSq = 0.0;
+  for (NSScreen *candidate in [NSScreen screens]) {
+    const NSRect vis = candidate.visibleFrame;
+    const double clampedX =
+        std::clamp(targetX, static_cast<double>(NSMinX(vis)),
+                   static_cast<double>(NSMaxX(vis)));
+    const double clampedY =
+        std::clamp(targetY, static_cast<double>(NSMinY(vis)),
+                   static_cast<double>(NSMaxY(vis)));
+    const double dx = targetX - clampedX;
+    const double dy = targetY - clampedY;
+    const double distSq = dx * dx + dy * dy;
+    if (nearest == nil || distSq < bestDistSq) {
+      bestDistSq = distSq;
+      nearest = candidate;
+    }
+  }
+  return nearest ?: IMCodesScreenForPoint([NSEvent mouseLocation]);
 }
 
 @implementation IMCodesLocalDisclosureController
@@ -321,15 +355,14 @@ static NSRect IMCodesAppKitFromTopDown(
   const auto work = IMCodesTopDownWorkRect(visible);
   const auto prevEdge = _anchor.edge;
   imcodes::remote_desktop::common::LocalIndicatorRecordDragAnchor(
-      _anchor, work, IMCodesTopDownFromAppKit(windowFrame, visible));
+      _anchor, work, IMCodesTopDownFromAppKit(windowFrame));
   _indicatorView.edge = _anchor.edge;
   if (_anchor.edge != prevEdge) {
     [_indicatorView setNeedsDisplay:YES];
   }
   return IMCodesAppKitFromTopDown(
       {_anchor.anchor_x, _anchor.anchor_y, _anchor.anchor_width,
-       _anchor.anchor_height},
-      visible);
+       _anchor.anchor_height});
 }
 
 - (CGFloat)desiredCollapsedWidth {
@@ -373,17 +406,7 @@ static NSRect IMCodesAppKitFromTopDown(
       windowScreen != nil && [[NSScreen screens] containsObject:windowScreen]) {
     screen = windowScreen;
   } else if (_anchor.has_custom_position) {
-    for (NSScreen *candidate in [NSScreen screens]) {
-      const NSRect candVisible = candidate.visibleFrame;
-      if (_anchor.anchor_x >= static_cast<int>(std::floor(NSMinX(candVisible))) &&
-          _anchor.anchor_x < static_cast<int>(std::ceil(NSMaxX(candVisible)))) {
-        screen = candidate;
-        break;
-      }
-    }
-    if (screen == nil) {
-      screen = IMCodesScreenForPoint([NSEvent mouseLocation]);
-    }
+    screen = IMCodesScreenForAnchor(_anchor);
   } else {
     screen = IMCodesScreenForPoint([NSEvent mouseLocation]);
   }
@@ -404,7 +427,7 @@ static NSRect IMCodesAppKitFromTopDown(
       work, width, height, mode,
       static_cast<int>(std::lround(kIMCodesIndicatorCornerMargin)), _anchor);
   _indicatorView.edge = _anchor.edge;
-  [_window setFrame:IMCodesAppKitFromTopDown(target, visible) display:YES];
+  [_window setFrame:IMCodesAppKitFromTopDown(target) display:YES];
   _hasPositionedWindow = YES;
 }
 

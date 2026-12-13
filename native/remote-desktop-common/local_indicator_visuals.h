@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <charconv>
 #include <cstdint>
+#include <limits>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -82,6 +83,22 @@ struct LocalIndicatorAnchorState {
   int anchor_width = kLocalIndicatorIdleWidth;
   int anchor_height = kLocalIndicatorCollapsedHeight;
 };
+
+inline constexpr LocalIndicatorPoint LocalIndicatorAnchorCenter(
+    const LocalIndicatorAnchorState& anchor) noexcept {
+  const std::int64_t safe_w = std::max(1, anchor.anchor_width);
+  const std::int64_t safe_h = std::max(1, anchor.anchor_height);
+  const std::int64_t cx =
+      static_cast<std::int64_t>(anchor.anchor_x) + safe_w / 2;
+  const std::int64_t cy =
+      static_cast<std::int64_t>(anchor.anchor_y) + safe_h / 2;
+  constexpr std::int64_t kMin = std::numeric_limits<int>::min();
+  constexpr std::int64_t kMax = std::numeric_limits<int>::max();
+  return {
+      static_cast<int>(std::clamp(cx, kMin, kMax)),
+      static_cast<int>(std::clamp(cy, kMin, kMax)),
+  };
+}
 
 inline constexpr LocalIndicatorDisplayMode LocalIndicatorResolveDisplayMode(
     bool collapsed, bool tucked) noexcept {
@@ -178,20 +195,32 @@ inline constexpr LocalIndicatorSize LocalIndicatorTuckedSize(
   return {kLocalIndicatorTuckedThickness, kLocalIndicatorTuckedLength};
 }
 
+inline constexpr LocalIndicatorRect LocalIndicatorClampOrigin64(
+    LocalIndicatorRect work, int width, int height, std::int64_t x,
+    std::int64_t y) noexcept {
+  const std::int64_t safe_work_w = std::max(1, work.width);
+  const std::int64_t safe_work_h = std::max(1, work.height);
+  const std::int64_t clamped_w =
+      std::max<std::int64_t>(1, std::min<std::int64_t>(width, safe_work_w));
+  const std::int64_t clamped_h =
+      std::max<std::int64_t>(1, std::min<std::int64_t>(height, safe_work_h));
+  const std::int64_t min_x = work.x;
+  const std::int64_t min_y = work.y;
+  const std::int64_t max_x =
+      min_x + std::max<std::int64_t>(0, safe_work_w - clamped_w);
+  const std::int64_t max_y =
+      min_y + std::max<std::int64_t>(0, safe_work_h - clamped_h);
+  return {
+      static_cast<int>(std::clamp(x, min_x, max_x)),
+      static_cast<int>(std::clamp(y, min_y, max_y)),
+      static_cast<int>(clamped_w),
+      static_cast<int>(clamped_h),
+  };
+}
+
 inline constexpr LocalIndicatorRect LocalIndicatorClampOrigin(
     LocalIndicatorRect work, int width, int height, int x, int y) noexcept {
-  const int safe_work_w = std::max(1, work.width);
-  const int safe_work_h = std::max(1, work.height);
-  const int clamped_w = std::max(1, std::min(width, safe_work_w));
-  const int clamped_h = std::max(1, std::min(height, safe_work_h));
-  const int max_x = work.x + std::max(0, safe_work_w - clamped_w);
-  const int max_y = work.y + std::max(0, safe_work_h - clamped_h);
-  return {
-      std::clamp(x, work.x, max_x),
-      std::clamp(y, work.y, max_y),
-      clamped_w,
-      clamped_h,
-  };
+  return LocalIndicatorClampOrigin64(work, width, height, x, y);
 }
 
 inline constexpr LocalIndicatorEdge LocalIndicatorNearestEdge(
@@ -256,63 +285,75 @@ inline constexpr LocalIndicatorRect LocalIndicatorAnchorGeometry(
     return LocalIndicatorClampOrigin(work, clamped_w, clamped_h, x, y);
   }
 
-  const int anchor_center_x = anchor.anchor_x + anchor.anchor_width / 2;
-  const int anchor_center_y = anchor.anchor_y + anchor.anchor_height / 2;
+  const std::int64_t safe_anchor_w = std::max(1, anchor.anchor_width);
+  const std::int64_t safe_anchor_h = std::max(1, anchor.anchor_height);
+  const std::int64_t anchor_center_x =
+      static_cast<std::int64_t>(anchor.anchor_x) + safe_anchor_w / 2;
+  const std::int64_t anchor_center_y =
+      static_cast<std::int64_t>(anchor.anchor_y) + safe_anchor_h / 2;
 
   if (mode == LocalIndicatorDisplayMode::kTucked) {
-    int x = anchor.anchor_x;
-    int y = anchor.anchor_y;
+    std::int64_t x = anchor.anchor_x;
+    std::int64_t y = anchor.anchor_y;
     switch (anchor.edge) {
       case LocalIndicatorEdge::kRight:
-        x = work.x + safe_work_w - clamped_w - kLocalIndicatorTuckedMargin;
+        x = static_cast<std::int64_t>(work.x) + safe_work_w - clamped_w -
+            kLocalIndicatorTuckedMargin;
         y = anchor_center_y - clamped_h / 2;
         break;
       case LocalIndicatorEdge::kLeft:
-        x = work.x + kLocalIndicatorTuckedMargin;
+        x = static_cast<std::int64_t>(work.x) + kLocalIndicatorTuckedMargin;
         y = anchor_center_y - clamped_h / 2;
         break;
       case LocalIndicatorEdge::kTop:
         x = anchor_center_x - clamped_w / 2;
-        y = work.y + kLocalIndicatorTuckedMargin;
+        y = static_cast<std::int64_t>(work.y) + kLocalIndicatorTuckedMargin;
         break;
       case LocalIndicatorEdge::kBottom:
         x = anchor_center_x - clamped_w / 2;
-        y = work.y + safe_work_h - clamped_h - kLocalIndicatorTuckedMargin;
+        y = static_cast<std::int64_t>(work.y) + safe_work_h - clamped_h -
+            kLocalIndicatorTuckedMargin;
         break;
     }
-    return LocalIndicatorClampOrigin(work, clamped_w, clamped_h, x, y);
+    return LocalIndicatorClampOrigin64(work, clamped_w, clamped_h, x, y);
   }
 
-  const int work_center_x = work.x + safe_work_w / 2;
-  const int work_center_y = work.y + safe_work_h / 2;
+  const std::int64_t work_center_x =
+      static_cast<std::int64_t>(work.x) + safe_work_w / 2;
+  const std::int64_t work_center_y =
+      static_cast<std::int64_t>(work.y) + safe_work_h / 2;
   const bool bottom_half = anchor_center_y >= work_center_y;
   const bool right_half = anchor_center_x >= work_center_x;
 
-  int x = anchor.anchor_x;
-  int y = anchor.anchor_y;
+  std::int64_t x = anchor.anchor_x;
+  std::int64_t y = anchor.anchor_y;
   switch (anchor.edge) {
     case LocalIndicatorEdge::kRight:
-      x = anchor.anchor_x + anchor.anchor_width - clamped_w;
-      y = bottom_half ? (anchor.anchor_y + anchor.anchor_height - clamped_h)
-                      : anchor.anchor_y;
+      x = static_cast<std::int64_t>(anchor.anchor_x) + safe_anchor_w - clamped_w;
+      y = bottom_half ? (static_cast<std::int64_t>(anchor.anchor_y) +
+                         safe_anchor_h - clamped_h)
+                      : static_cast<std::int64_t>(anchor.anchor_y);
       break;
     case LocalIndicatorEdge::kLeft:
-      x = anchor.anchor_x;
-      y = bottom_half ? (anchor.anchor_y + anchor.anchor_height - clamped_h)
-                      : anchor.anchor_y;
+      x = static_cast<std::int64_t>(anchor.anchor_x);
+      y = bottom_half ? (static_cast<std::int64_t>(anchor.anchor_y) +
+                         safe_anchor_h - clamped_h)
+                      : static_cast<std::int64_t>(anchor.anchor_y);
       break;
     case LocalIndicatorEdge::kTop:
-      x = right_half ? (anchor.anchor_x + anchor.anchor_width - clamped_w)
-                     : anchor.anchor_x;
-      y = anchor.anchor_y;
+      x = right_half ? (static_cast<std::int64_t>(anchor.anchor_x) +
+                        safe_anchor_w - clamped_w)
+                     : static_cast<std::int64_t>(anchor.anchor_x);
+      y = static_cast<std::int64_t>(anchor.anchor_y);
       break;
     case LocalIndicatorEdge::kBottom:
-      x = right_half ? (anchor.anchor_x + anchor.anchor_width - clamped_w)
-                     : anchor.anchor_x;
-      y = anchor.anchor_y + anchor.anchor_height - clamped_h;
+      x = right_half ? (static_cast<std::int64_t>(anchor.anchor_x) +
+                        safe_anchor_w - clamped_w)
+                     : static_cast<std::int64_t>(anchor.anchor_x);
+      y = static_cast<std::int64_t>(anchor.anchor_y) + safe_anchor_h - clamped_h;
       break;
   }
-  return LocalIndicatorClampOrigin(work, clamped_w, clamped_h, x, y);
+  return LocalIndicatorClampOrigin64(work, clamped_w, clamped_h, x, y);
 }
 
 inline std::string LocalIndicatorBadgeText(std::uint32_t connections) {
@@ -596,7 +637,7 @@ inline bool LocalIndicatorParseState(std::string_view input,
   }
 
   if (!seen_version || !seen_custom || !seen_edge || !seen_x || !seen_y ||
-      !seen_tucked) {
+      !seen_w || !seen_h || !seen_tucked) {
     *out = LocalIndicatorPersistedState{};
     return false;
   }

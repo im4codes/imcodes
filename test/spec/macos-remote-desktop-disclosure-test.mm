@@ -1,4 +1,5 @@
 #include "macos_local_disclosure.h"
+#include "local_indicator_visuals.h"
 
 #ifdef __APPLE__
 #import <AppKit/AppKit.h>
@@ -7,6 +8,8 @@
 #include <sysexits.h>
 #include <unistd.h>
 
+#include <climits>
+#include <cmath>
 #include <cstdlib>
 #include <iostream>
 #include <memory>
@@ -579,9 +582,10 @@ int main() {
                      static_cast<int>(panel.frame.size.height) == 10),
                 "cancelled gesture ignores subsequent mouseUp");
 
+        const NSRect persistedTuckedFrame = panel.frame;
         live.Hide();
 
-        // 5. Restarting controller restores persisted dragged position & tucked sliver inside visibleFrame.
+        // 5. Restarting controller restores exact persisted dragged position & tucked sliver inside visibleFrame.
         macos::MacosLocalDisclosureAdapter restarted([](std::uint64_t) {});
         Require(restarted.BeginSession(201) && restarted.Show(1, 0),
                 "restarted macOS disclosure opens with persisted state");
@@ -598,6 +602,15 @@ int main() {
                     (static_cast<int>(restoredPanel.frame.size.width) == 40 &&
                      static_cast<int>(restoredPanel.frame.size.height) == 10),
                 "restarted macOS panel stays tucked across restart");
+        Require(static_cast<int>(std::lround(restoredPanel.frame.origin.x)) ==
+                        static_cast<int>(std::lround(persistedTuckedFrame.origin.x)) &&
+                    static_cast<int>(std::lround(restoredPanel.frame.origin.y)) ==
+                        static_cast<int>(std::lround(persistedTuckedFrame.origin.y)) &&
+                    static_cast<int>(restoredPanel.frame.size.width) ==
+                        static_cast<int>(persistedTuckedFrame.size.width) &&
+                    static_cast<int>(restoredPanel.frame.size.height) ==
+                        static_cast<int>(persistedTuckedFrame.size.height),
+                "restarted macOS tucked panel matches exact saved origin and dimensions");
         NSScreen *restoredScreen =
             restoredPanel.screen ?: [NSScreen mainScreen];
         if (restoredScreen != nil) {
@@ -630,9 +643,10 @@ int main() {
         Require(static_cast<int>(restoredPanel.frame.size.width) == 76 &&
                     static_cast<int>(restoredPanel.frame.size.height) == 38,
                 "clicking restored tucked sliver untucks to compact 76x38");
+        const NSRect expectedUntuckedFrame = restoredPanel.frame;
         restarted.Hide();
 
-        // 6. Restart after untuck restores compact 76x38 (not tucked, not expanded).
+        // 6. Restart after untuck restores exact compact 76x38 origin & dimensions (not tucked, not expanded).
         macos::MacosLocalDisclosureAdapter untuckedRestart([](std::uint64_t) {});
         Require(untuckedRestart.BeginSession(202) && untuckedRestart.Show(1, 0),
                 "second restart opens compact panel");
@@ -645,11 +659,15 @@ int main() {
         }
         Require(untuckedPanel != nil &&
                     static_cast<int>(untuckedPanel.frame.size.width) == 76 &&
-                    static_cast<int>(untuckedPanel.frame.size.height) == 38,
-                "untucked state persists across restart");
+                    static_cast<int>(untuckedPanel.frame.size.height) == 38 &&
+                    static_cast<int>(std::lround(untuckedPanel.frame.origin.x)) ==
+                        static_cast<int>(std::lround(expectedUntuckedFrame.origin.x)) &&
+                    static_cast<int>(std::lround(untuckedPanel.frame.origin.y)) ==
+                        static_cast<int>(std::lround(expectedUntuckedFrame.origin.y)),
+                "untucked state and dragged position persist across restart");
         untuckedRestart.Hide();
 
-        // 7. Off-screen persisted coordinates clamp inside active visibleFrame on startup.
+        // 7. Off-screen persisted coordinates clamp cleanly to explicit bottom-right of visibleFrame on startup.
         [isolatedDefaults
             setObject:@"version=1\nhas_custom_position=1\nedge=right\nanchor_x=99999\nanchor_y=99999\nanchor_width=54\nanchor_height=38\ntucked=1\n"
                forKey:@"RemoteDesktopIndicatorPlacement"];
@@ -666,14 +684,20 @@ int main() {
         Require(clampedPanel != nil, "clamped panel visible");
         NSScreen *clampedScreen = clampedPanel.screen ?: [NSScreen mainScreen];
         if (clampedScreen != nil) {
-          Require(NSContainsRect(clampedScreen.visibleFrame,
-                                 clampedPanel.frame),
-                  "offscreen persisted anchor clamps cleanly inside visibleFrame");
+          const NSRect vis = clampedScreen.visibleFrame;
+          Require(NSContainsRect(vis, clampedPanel.frame) &&
+                      static_cast<int>(std::lround(NSMaxX(clampedPanel.frame))) ==
+                          static_cast<int>(std::lround(NSMaxX(vis))) &&
+                      static_cast<int>(std::lround(NSMinY(clampedPanel.frame))) ==
+                          static_cast<int>(std::lround(NSMinY(vis))) &&
+                      static_cast<int>(clampedPanel.frame.size.width) == 10 &&
+                      static_cast<int>(clampedPanel.frame.size.height) == 40,
+                  "offscreen persisted anchor clamps explicitly to bottom-right sliver inside visibleFrame");
         }
         clampedRestart.Hide();
 
-        // 8. Corrupt persisted value fails closed to default compact pill.
-        [isolatedDefaults setObject:@"corrupt=invalid\n"
+        // 8. Corrupt persisted value (including missing dimensions) fails closed to default compact pill.
+        [isolatedDefaults setObject:@"version=1\nhas_custom_position=1\nedge=left\nanchor_x=20\nanchor_y=-400\ntucked=1\n"
                              forKey:@"RemoteDesktopIndicatorPlacement"];
         macos::MacosLocalDisclosureAdapter corruptRestart([](std::uint64_t) {});
         Require(corruptRestart.BeginSession(204) && corruptRestart.Show(0, 0),
@@ -685,11 +709,66 @@ int main() {
             corruptPanel = win;
           }
         }
+        NSScreen *corruptScreen = corruptPanel.screen ?: [NSScreen mainScreen];
+        const NSRect corruptVis =
+            corruptScreen != nil ? corruptScreen.visibleFrame
+                                 : NSMakeRect(0, 0, 1280, 800);
         Require(corruptPanel != nil &&
                     static_cast<int>(corruptPanel.frame.size.width) == 54 &&
-                    static_cast<int>(corruptPanel.frame.size.height) == 38,
-                "corrupt persisted value resets to default 54x38 compact");
+                    static_cast<int>(corruptPanel.frame.size.height) == 38 &&
+                    static_cast<int>(std::lround(corruptPanel.frame.origin.x)) ==
+                        static_cast<int>(std::lround(NSMaxX(corruptVis))) - 54 - 14 &&
+                    static_cast<int>(std::lround(corruptPanel.frame.origin.y)) ==
+                        static_cast<int>(std::lround(NSMinY(corruptVis))) + 14,
+                "missing-dimension persisted value resets to default bottom-right 54x38 compact");
         corruptRestart.Hide();
+
+        // 9. Stacked vertical dual-display coordinate invariance & monitor removal fallback under ASAN/UBSAN.
+        {
+          const auto topWork = common::LocalIndicatorRect{
+              0, -1575, 1280, 775};
+          common::LocalIndicatorAnchorState dragged{};
+          const common::LocalIndicatorRect draggedTopDown{400, -1238, 54, 38};
+          common::LocalIndicatorRecordDragAnchor(dragged, topWork, draggedTopDown);
+          const auto persisted = common::LocalIndicatorPersistedStateFromAnchor(dragged, true);
+          common::LocalIndicatorPersistedState parsed{};
+          Require(common::LocalIndicatorParseState(
+                      common::LocalIndicatorSerializeState(persisted), &parsed),
+                  "stacked upper-display negative top-down coordinates serialize/parse cleanly");
+          common::LocalIndicatorAnchorState restoredAnchor{};
+          restoredAnchor.has_custom_position = parsed.has_custom_position;
+          restoredAnchor.edge = parsed.edge;
+          restoredAnchor.anchor_x = parsed.anchor_x;
+          restoredAnchor.anchor_y = parsed.anchor_y;
+          restoredAnchor.anchor_width = parsed.anchor_width;
+          restoredAnchor.anchor_height = parsed.anchor_height;
+          const auto pt = common::LocalIndicatorAnchorCenter(restoredAnchor);
+          const NSPoint appKitPt = NSMakePoint(static_cast<CGFloat>(pt.x),
+                                               -static_cast<CGFloat>(pt.y));
+          Require(!NSPointInRect(appKitPt, NSMakeRect(0, 0, 1280, 800)) &&
+                      NSPointInRect(appKitPt, NSMakeRect(0, 800, 1280, 800)),
+                  "global top-down anchor center disambiguates upper screen in vertically stacked displays");
+          // Removing upper display clamps fallback onto lower display visibleFrame [0, 40, 1280, 760].
+          const common::LocalIndicatorRect bottomWork{
+              0, -800, 1280, 760};
+          common::LocalIndicatorAnchorState unpluggedAnchor{};
+          bool unpluggedTucked = false;
+          common::LocalIndicatorApplyPersistedState(
+              parsed, bottomWork, &unpluggedAnchor, &unpluggedTucked);
+          Require(unpluggedTucked && unpluggedAnchor.anchor_x == 400 &&
+                      unpluggedAnchor.anchor_y == -800,
+                  "removed upper display clamps tucked anchor onto surviving lower display");
+          // Overflow guard under UBSAN for INT_MIN/INT_MAX anchors.
+          common::LocalIndicatorAnchorState extreme{
+              true, common::LocalIndicatorEdge::kRight, INT_MAX, INT_MIN, 76, 38};
+          const auto ec = common::LocalIndicatorAnchorCenter(extreme);
+          Require(ec.x == INT_MAX && ec.y == INT_MIN + 19,
+                  "anchor center avoids signed overflow at INT_MIN/INT_MAX");
+          const auto clampedExtreme = common::LocalIndicatorAnchorGeometry(
+              bottomWork, 76, 38, common::LocalIndicatorDisplayMode::kCompact, 14, extreme);
+          Require(clampedExtreme.x == 1280 - 76 && clampedExtreme.y == -800,
+                  "anchor geometry clamps INT_MIN/INT_MAX safely into work area");
+        }
       }
     }
     [isolatedDefaults removePersistentDomainForName:testSuite];
