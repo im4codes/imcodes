@@ -4,6 +4,7 @@ import {
   MAX_PERSISTED_ASK_DISMISSALS,
   buildAskQuestionDismissScope,
   clearPersistedAskDismissals,
+  shouldDismissBlockingQuestionOnUserMessage,
   shouldDismissPendingQuestion,
   getPendingQuestionKey,
   hasPendingQuestionIdentity,
@@ -119,6 +120,76 @@ describe('getPendingQuestionKey & hasPendingQuestionIdentity', () => {
         throw new DOMException('QuotaExceededError');
       });
       expect(() => persistAskQuestionDismissal(scopeU1, 'k4', 'dismissed')).not.toThrow();
+    });
+  });
+
+  describe('shouldDismissBlockingQuestionOnUserMessage', () => {
+    it('dismisses blocking pending question only for strictly newer user.message on the same session', () => {
+      const blocking = { sessionName: 'deck_alpha_brain', toolUseId: 'toolu_1', eventId: 'evt-1' };
+      // Prefer daemon askEventTs over client askedAt
+      expect(shouldDismissBlockingQuestionOnUserMessage(
+        blocking,
+        { sessionId: 'deck_alpha_brain', ts: 2_001 },
+        2_000,
+        5_000,
+      )).toBe(true);
+      // Pre-ask or equal-ts reordered user.message must NOT dismiss even if > client askedAt
+      expect(shouldDismissBlockingQuestionOnUserMessage(
+        blocking,
+        { sessionId: 'deck_alpha_brain', ts: 2_000 },
+        2_000,
+        1_000,
+      )).toBe(false);
+      expect(shouldDismissBlockingQuestionOnUserMessage(
+        blocking,
+        { sessionId: 'deck_alpha_brain', ts: 1_999 },
+        2_000,
+        1_000,
+      )).toBe(false);
+
+      // Falls back to client askedAt when askEventTs is unavailable
+      expect(shouldDismissBlockingQuestionOnUserMessage(
+        blocking,
+        { sessionId: 'deck_alpha_brain', ts: 1_001 },
+        undefined,
+        1_000,
+      )).toBe(true);
+      expect(shouldDismissBlockingQuestionOnUserMessage(
+        blocking,
+        { sessionId: 'deck_alpha_brain', ts: 1_000 },
+        undefined,
+        1_000,
+      )).toBe(false);
+    });
+
+    it('preserves nonBlocking async questions, other sessions, and events without timestamps', () => {
+      const asyncPq = { sessionName: 'deck_alpha_brain', toolUseId: 'codex-async-question:1', nonBlocking: true };
+      expect(shouldDismissBlockingQuestionOnUserMessage(
+        asyncPq,
+        { sessionId: 'deck_alpha_brain', ts: 9_999 },
+        1_000,
+        1_000,
+      )).toBe(false);
+
+      const blocking = { sessionName: 'deck_alpha_brain', toolUseId: 'toolu_1' };
+      expect(shouldDismissBlockingQuestionOnUserMessage(
+        blocking,
+        { sessionId: 'deck_beta_brain', ts: 9_999 },
+        1_000,
+        1_000,
+      )).toBe(false);
+      expect(shouldDismissBlockingQuestionOnUserMessage(
+        blocking,
+        { sessionId: 'deck_alpha_brain', ts: undefined },
+        1_000,
+        1_000,
+      )).toBe(false);
+      expect(shouldDismissBlockingQuestionOnUserMessage(
+        blocking,
+        { sessionId: 'deck_alpha_brain', ts: 9_999 },
+        undefined,
+        undefined,
+      )).toBe(false);
     });
   });
 });

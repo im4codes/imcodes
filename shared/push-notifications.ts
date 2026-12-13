@@ -279,6 +279,7 @@ export function isPushTypeAllowedForUserAndTokens(
 }
 
 /** APNs interactive notification category IDs and action identifiers for ask.question. */
+export const PUSH_DATA_TYPE_ASK_QUESTION = 'ask.question' as const;
 export const APNS_CATEGORY_ASK_QUESTION = 'IMCODES_ASK_QUESTION' as const;
 export const APNS_CATEGORY_ASK_QUESTION_REPLY = 'IMCODES_ASK_QUESTION_REPLY' as const;
 export const APNS_ACTION_APPROVE_RECOMMENDED = 'IMCODES_APPROVE_RECOMMENDED' as const;

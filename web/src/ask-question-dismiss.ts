@@ -21,6 +21,36 @@ export interface PendingQuestionDismissRef {
   askedAt: number;
 }
 
+export interface LivePendingQuestionLike {
+  sessionName: string;
+  toolUseId: string;
+  eventId?: string;
+  nonBlocking?: boolean;
+}
+
+/**
+ * Decide whether a live human `user.message` (without an explicit `askToolUseId`)
+ * settles a blocking pending question on the same session.
+ * Mirrors `reconcilePendingQuestionsFromHistory`'s `latestHumanTerminalTs` check:
+ * prefers the daemon `event.ts` (`askEventTs`) when known and falls back to client
+ * `askedAt`, ignoring non-blocking async prompts and pre-ask / equal-ts events.
+ */
+export function shouldDismissBlockingQuestionOnUserMessage(
+  pq: LivePendingQuestionLike,
+  event: { sessionId?: string; ts?: number },
+  askEventTs: number | undefined,
+  askedAt: number | undefined,
+): boolean {
+  if (pq.nonBlocking) return false;
+  if (!event.sessionId || pq.sessionName !== event.sessionId) return false;
+  if (typeof event.ts !== 'number' || !Number.isFinite(event.ts)) return false;
+  const referenceTs = typeof askEventTs === 'number' && Number.isFinite(askEventTs)
+    ? askEventTs
+    : (typeof askedAt === 'number' && Number.isFinite(askedAt) ? askedAt : undefined);
+  if (referenceTs === undefined) return false;
+  return event.ts > referenceTs;
+}
+
 export type AskQuestionDisposition = 'dismissed' | 'answered';
 
 export const AskQuestionDismissContext = createContext<{

@@ -291,6 +291,7 @@ import {
   hasPendingQuestionIdentity,
   loadPersistedAskDismissals,
   persistAskQuestionDismissal,
+  shouldDismissBlockingQuestionOnUserMessage,
   shouldDismissPendingQuestion,
   type AskQuestionDisposition,
 } from './ask-question-dismiss.js';
@@ -299,9 +300,11 @@ import { AskAnswerFailedDialog } from './components/AskAnswerFailedDialog.js';
 import { ASK_ANSWER_ACK_WAIT_MS } from '@shared/ask-answer.js';
 import {
   PRE_ASK_FLUSH_REORDER_WINDOW_MS,
+  extractToolResultIdentity,
   isHumanUserMessage,
   isNonBlockingAskQuestion,
   isStaleLiveAskQuestionEvent,
+  readUserMessageAskToolUseId,
   type HistoryAskQuestionSnapshot,
   type TrailingAskQuestion,
 } from './find-pending-question.js';
@@ -578,6 +581,7 @@ import {
 import {
   initPushNotifications,
   resetPushBadge,
+  clearDeliveredAskQuestionNotifications,
   stopAndroidBackgroundPushOnLogout,
   getCurrentPushNotificationEditGeneration,
   getLocalPushNotificationPreferences,
@@ -6461,6 +6465,10 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   /** Daemon event timestamps (`event.ts`) for live WS ask events, used for same-clock termination checks in history reconcile. */
   const pendingQuestionEventTsMapRef = useRef<Map<string, number>>(new Map());
   const notifiedAsyncQuestionsRef = useRef(new Set<string>());
+  /** Known ask.question / ask tool.call toolUseIds per session (`session\0toolUseId` -> nonBlocking) for live tool.result cleanup even when ChatView hides the modal deck. */
+  const knownAskToolUseIdsRef = useRef(new Map<string, boolean>());
+  /** Latest daemon `event.ts` for a live blocking ask on each session (pre-ask reorder guard when ChatView is visible). */
+  const latestBlockingAskTsBySessionRef = useRef(new Map<string, number>());
   /** Scoped identity keys suppressed when a stale or `suppressPush` live ask arrives via WS so cache/history recovery cannot re-pop it. */
   const suppressedLiveAskKeysRef = useRef(new Set<string>());
   // Questions the user already answered/dismissed (persisted per account+server) —
@@ -8582,6 +8590,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     }
     pendingQuestionAtMapRef.current.clear();
     pendingQuestionEventTsMapRef.current.clear();
+    knownAskToolUseIdsRef.current.clear();
+    latestBlockingAskTsBySessionRef.current.clear();
     detectedModelsRef.current = new Map();
     subUsageBatcherRef.current?.cancel();
     activeSplitPairRef.current = null;
@@ -9590,10 +9600,25 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   // bringSubToFront so the callback can close over it). Just sync each render.
   subSessionsRef.current = subSessions;
 
+  const rememberKnownAskToolUseId = useCallback((sessionName: string, toolUseId: string, nonBlocking: boolean) => {
+    const trimmed = toolUseId.trim();
+    if (!sessionName || !trimmed) return;
+    const key = `${sessionName}\0${trimmed}`;
+    const map = knownAskToolUseIdsRef.current;
+    map.delete(key);
+    map.set(key, nonBlocking);
+    while (map.size > 512) {
+      const oldest = map.keys().next().value;
+      if (oldest === undefined) break;
+      map.delete(oldest);
+    }
+  }, []);
+
   const recordQuestionClosures = useCallback((
     sessionName: string,
     keys: ReadonlyArray<string>,
     disposition: AskQuestionDisposition,
+    deferRevUpdate = false,
   ): { map: ReadonlyMap<string, AskQuestionDisposition> | undefined; changed: boolean } => {
     const serverId = selectedServerIdRef.current ?? '';
     const scope = buildAskQuestionDismissScope(activeAskAccountUserIdRef.current, serverId);
@@ -9618,13 +9643,26 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       if (scope && workingMap) {
         dismissedQuestionsRef.current.set(scope, workingMap);
       }
-      setDismissedQuestionsRev((rev) => rev + 1);
+      if (deferRevUpdate) {
+        queueMicrotask(() => setDismissedQuestionsRev((rev) => rev + 1));
+      } else {
+        setDismissedQuestionsRev((rev) => rev + 1);
+      }
     }
     return { map: workingMap, changed };
   }, [getDismissedQuestionsForServer]);
 
   const dismissPendingQuestionCard = useCallback((sessionName: string, toolUseId: string, eventId?: string, disposition: AskQuestionDisposition = 'dismissed') => {
-    const rememberDismissal = (key: string) => recordQuestionClosures(sessionName, [key], disposition).changed;
+    const trimmedToolUseId = toolUseId.trim();
+    if (disposition === 'answered') {
+      void clearDeliveredAskQuestionNotifications({
+        serverId: selectedServerIdRef.current,
+        session: sessionName,
+        ...(trimmedToolUseId ? { toolUseId: trimmedToolUseId } : {}),
+      });
+    }
+    const rememberDismissal = (key: string, deferRev = false) =>
+      recordQuestionClosures(sessionName, [key], disposition, deferRev).changed;
     if (hasPendingQuestionIdentity(toolUseId, eventId)) {
       const cardKey = getPendingQuestionKey(sessionName, toolUseId, eventId);
       const newlyDismissed = rememberDismissal(cardKey);
@@ -9649,7 +9687,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           changed = true;
           const pqKey = getPendingQuestionKey(pq.sessionName, pq.toolUseId, pq.eventId);
           if (hasPendingQuestionIdentity(pq.toolUseId, pq.eventId)) {
-            rememberDismissal(pqKey);
+            rememberDismissal(pqKey, true);
           }
           historyPendingKeysRef.current.delete(pqKey);
           pendingQuestionAtMapRef.current.delete(pqKey);
@@ -9760,14 +9798,36 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
 
     // Persist explicit historical answers into scoped closure storage outside the
     // state updater so stale caches loaded later never re-pop answered questions.
+    const asyncToolIds = new Set(
+      snapshot.asyncQuestions.map((q) => q.toolUseId.trim()).filter(Boolean),
+    );
+    for (const identity of snapshot.seenIdentities) {
+      if (identity.startsWith('tool:')) {
+        const tid = identity.slice('tool:'.length).trim();
+        if (tid) rememberKnownAskToolUseId(sessionName, tid, asyncToolIds.has(tid));
+      }
+    }
     let dismissedMap = getDismissedQuestionsForServer(selectedServerIdRef.current);
     if (answeredToolIds && answeredToolIds.size > 0) {
       const keysToRecord: string[] = [];
+      const newlyAnsweredIds: string[] = [];
       for (const answeredId of answeredToolIds) {
-        if (answeredId) keysToRecord.push(getPendingQuestionKey(sessionName, answeredId));
+        if (!answeredId) continue;
+        const key = getPendingQuestionKey(sessionName, answeredId);
+        if (dismissedMap?.get(key) !== 'answered') {
+          newlyAnsweredIds.push(answeredId);
+        }
+        keysToRecord.push(key);
       }
       if (keysToRecord.length > 0) {
         dismissedMap = recordQuestionClosures(sessionName, keysToRecord, 'answered').map;
+        for (const answeredId of newlyAnsweredIds) {
+          void clearDeliveredAskQuestionNotifications({
+            serverId: selectedServerIdRef.current,
+            session: sessionName,
+            toolUseId: answeredId,
+          });
+        }
       }
     }
     const sessionVisible = isAskQuestionSessionVisible(sessionName, askQuestionUiStateRef.current);
@@ -9844,7 +9904,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
 
       return changed ? next : prev;
     });
-  }, [getDismissedQuestionsForServer, recordQuestionClosures]);
+  }, [getDismissedQuestionsForServer, recordQuestionClosures, rememberKnownAskToolUseId]);
 
   const visibleSubSessionStackKey = useMemo(
     () => visibleSubSessions
@@ -10424,11 +10484,121 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         }
       }
       if (msg.type === 'timeline.event' && msg.event.type === 'user.message') {
-        // The echo of an answer names the question it settled: close this
-        // device's copy of the card (answered from another tab/device).
-        const answeredId = msg.event.payload.askToolUseId;
-        if (typeof answeredId === 'string' && msg.event.sessionId && isHumanUserMessage(msg.event)) {
-          dismissPendingQuestionCard(msg.event.sessionId, answeredId, undefined, 'answered');
+        const event = msg.event;
+        const sessionName = typeof event.sessionId === 'string' ? event.sessionId : '';
+        if (sessionName && isHumanUserMessage(event)) {
+          const answeredId = readUserMessageAskToolUseId(event.payload);
+          if (answeredId) {
+            dismissPendingQuestionCard(sessionName, answeredId, undefined, 'answered');
+          } else {
+            const userEventTs = typeof event.ts === 'number' && Number.isFinite(event.ts) ? event.ts : undefined;
+            setPendingQuestions((prev) => {
+              const keysToClose: string[] = [];
+              const dismissedToolUseIds: string[] = [];
+              let dismissedEmptyToolUseId = false;
+              let keptBlockingForSession = false;
+              const preservedToolUseIds = new Set<string>();
+              const next: PendingQuestion[] = [];
+              for (const pq of prev) {
+                const pqKey = getPendingQuestionKey(pq.sessionName, pq.toolUseId, pq.eventId);
+                if (shouldDismissBlockingQuestionOnUserMessage(
+                  pq,
+                  event,
+                  pendingQuestionEventTsMapRef.current.get(pqKey),
+                  pendingQuestionAtMapRef.current.get(pqKey),
+                )) {
+                  if (hasPendingQuestionIdentity(pq.toolUseId, pq.eventId)) {
+                    keysToClose.push(pqKey);
+                  }
+                  const tid = pq.toolUseId.trim();
+                  if (tid) dismissedToolUseIds.push(tid);
+                  else dismissedEmptyToolUseId = true;
+                  historyPendingKeysRef.current.delete(pqKey);
+                  pendingQuestionAtMapRef.current.delete(pqKey);
+                  pendingQuestionEventTsMapRef.current.delete(pqKey);
+                  continue;
+                }
+                if (pq.sessionName === sessionName) {
+                  if (!pq.nonBlocking) keptBlockingForSession = true;
+                  const tid = pq.toolUseId.trim();
+                  if (tid) preservedToolUseIds.add(tid);
+                }
+                next.push(pq);
+              }
+              if (keysToClose.length > 0) {
+                recordQuestionClosures(sessionName, keysToClose, 'answered', true);
+              }
+              for (const tid of dismissedToolUseIds) {
+                void clearDeliveredAskQuestionNotifications({
+                  serverId: targetServerId,
+                  session: sessionName,
+                  toolUseId: tid,
+                });
+              }
+              const latestKnownAskTs = latestBlockingAskTsBySessionRef.current.get(sessionName);
+              const isReorderedPreAskForVisibleChat =
+                userEventTs !== undefined
+                && latestKnownAskTs !== undefined
+                && userEventTs <= latestKnownAskTs;
+              if (
+                dismissedEmptyToolUseId
+                || (!keptBlockingForSession && dismissedToolUseIds.length === 0 && !isReorderedPreAskForVisibleChat)
+              ) {
+                for (const [knownKey, isNonBlocking] of knownAskToolUseIdsRef.current) {
+                  if (isNonBlocking && knownKey.startsWith(`${sessionName}\0`)) {
+                    const knownTid = knownKey.slice(sessionName.length + 1);
+                    if (knownTid) preservedToolUseIds.add(knownTid);
+                  }
+                }
+                void clearDeliveredAskQuestionNotifications({
+                  serverId: targetServerId,
+                  session: sessionName,
+                  ...(preservedToolUseIds.size > 0 ? { excludeToolUseIds: preservedToolUseIds } : {}),
+                });
+              }
+              return next.length === prev.length ? prev : next;
+            });
+          }
+        }
+      }
+      if (msg.type === 'timeline.event' && msg.event.type === 'tool.result') {
+        const event = msg.event;
+        const sessionName = typeof event.sessionId === 'string' ? event.sessionId : '';
+        const resultToolUseId = extractToolResultIdentity(event.payload);
+        if (sessionName && resultToolUseId) {
+          setPendingQuestions((prev) => {
+            const keysToClose: string[] = [];
+            const next: PendingQuestion[] = [];
+            let matched = false;
+            for (const pq of prev) {
+              if (pq.sessionName === sessionName && pq.toolUseId.trim() === resultToolUseId) {
+                matched = true;
+                const pqKey = getPendingQuestionKey(pq.sessionName, pq.toolUseId, pq.eventId);
+                if (hasPendingQuestionIdentity(pq.toolUseId, pq.eventId)) {
+                  keysToClose.push(pqKey);
+                }
+                historyPendingKeysRef.current.delete(pqKey);
+                pendingQuestionAtMapRef.current.delete(pqKey);
+                pendingQuestionEventTsMapRef.current.delete(pqKey);
+                continue;
+              }
+              next.push(pq);
+            }
+            const knownAsk = knownAskToolUseIdsRef.current.has(`${sessionName}\0${resultToolUseId}`);
+            if (matched || knownAsk) {
+              if (keysToClose.length > 0) {
+                recordQuestionClosures(sessionName, keysToClose, 'answered', true);
+              } else if (knownAsk) {
+                recordQuestionClosures(sessionName, [getPendingQuestionKey(sessionName, resultToolUseId)], 'answered', true);
+              }
+              void clearDeliveredAskQuestionNotifications({
+                serverId: targetServerId,
+                session: sessionName,
+                toolUseId: resultToolUseId,
+              });
+            }
+            return matched ? next : prev;
+          });
         }
       }
       if (msg.type === DAEMON_MSG.CONTROLLED_NODE_WORKER_REFRESH_STATUS
@@ -10857,6 +11027,14 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         if (event.type === 'ask.question' || (isAskToolCall && liveAskQuestions && liveAskQuestions.length > 0)) {
           const normalizedQuestions = liveAskQuestions ?? [];
           const toolUseId = resolveAskQuestionEventToolUseId(event);
+          const nonBlockingAsk = isNonBlockingAskQuestion(event);
+          rememberKnownAskToolUseId(event.sessionId, toolUseId, nonBlockingAsk);
+          if (!nonBlockingAsk && typeof event.ts === 'number' && Number.isFinite(event.ts)) {
+            const prevLatestAskTs = latestBlockingAskTsBySessionRef.current.get(event.sessionId);
+            if (prevLatestAskTs === undefined || event.ts > prevLatestAskTs) {
+              latestBlockingAskTsBySessionRef.current.set(event.sessionId, event.ts);
+            }
+          }
           const eventId = typeof event.eventId === 'string' && event.eventId.trim().length > 0
             ? event.eventId.trim()
             : undefined;

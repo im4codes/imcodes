@@ -7,6 +7,7 @@ import {
   ASYNC_ASK_QUESTION_MAX_AGE_MS,
   PRE_ASK_FLUSH_REORDER_WINDOW_MS,
   collectHistoryAskQuestionSnapshot,
+  extractToolResultIdentity,
   findPendingAsyncQuestions,
   findTrailingAskQuestion,
   findTrailingAskQuestionWithBoundary,
@@ -580,5 +581,15 @@ describe('resolveAskQuestionAnswerMap', () => {
     // Inline ChatView cards stay readable & answerable even when suppressPush is set.
     const answer = { type: 'user.message', payload: { text: 'A', askToolUseId: 'tc-sup-raw' } };
     expect(resolveAskQuestionAnswerMap([suppressedRaw, answer]).get('evt-sup-raw')).toBe('A');
+  });
+
+  it('extractToolResultIdentity extracts trimmed string/numeric IDs across toolCallId, toolUseId, callId, and id', () => {
+    expect(extractToolResultIdentity({ toolCallId: ' tc-1 ' })).toBe('tc-1');
+    expect(extractToolResultIdentity({ toolUseId: ' tu-2 ' })).toBe('tu-2');
+    expect(extractToolResultIdentity({ callId: ' call-3 ' })).toBe('call-3');
+    expect(extractToolResultIdentity({ id: 42 })).toBe('42');
+    expect(extractToolResultIdentity({ toolCallId: '  ', toolUseId: 'tu-fallback' })).toBe('tu-fallback');
+    expect(extractToolResultIdentity({ toolCallId: '  ' })).toBe('');
+    expect(extractToolResultIdentity(undefined)).toBe('');
   });
 });

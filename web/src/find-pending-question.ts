@@ -108,9 +108,9 @@ export function findTrailingAskQuestionWithBoundary(
       return { question: null, stopIndex: i };
     }
     if (event.type === 'tool.result') {
-      const id = event.payload?.toolCallId ?? event.payload?.toolUseId ?? event.payload?.id;
-      if ((typeof id === 'string' && id.length > 0) || (typeof id === 'number' && Number.isFinite(id))) {
-        completedToolIds.add(String(id));
+      const id = extractToolResultIdentity(event.payload);
+      if (id) {
+        completedToolIds.add(id);
       } else {
         sawUnidentifiedToolResult = true;
       }
@@ -284,9 +284,9 @@ export function collectHistoryAskQuestionSnapshot(
       continue;
     }
     if (event.type === 'tool.result') {
-      const id = event.payload?.toolCallId ?? event.payload?.toolUseId ?? event.payload?.id;
-      if ((typeof id === 'string' && id.trim().length > 0) || (typeof id === 'number' && Number.isFinite(id))) {
-        completedToolIds.add(String(id).trim());
+      const id = extractToolResultIdentity(event.payload);
+      if (id) {
+        completedToolIds.add(id);
       } else if (ts !== null && (latestHumanTerminalTs === null || ts > latestHumanTerminalTs)) {
         latestHumanTerminalTs = ts;
       }
@@ -329,7 +329,21 @@ function isAskTimelineEvent(event: MinimalEvent): boolean {
   return false;
 }
 
-function readUserMessageAskToolUseId(payload: Record<string, unknown> | undefined): string {
+export function extractToolResultIdentity(payload: Record<string, unknown> | undefined): string {
+  if (!payload || typeof payload !== 'object') return '';
+  for (const key of ['toolCallId', 'toolUseId', 'callId', 'id'] as const) {
+    const raw = payload[key];
+    if (typeof raw === 'string') {
+      const trimmed = raw.trim();
+      if (trimmed.length > 0) return trimmed;
+    } else if (typeof raw === 'number' && Number.isFinite(raw)) {
+      return String(raw);
+    }
+  }
+  return '';
+}
+
+export function readUserMessageAskToolUseId(payload: Record<string, unknown> | undefined): string {
   const raw = payload?.askToolUseId;
   if (typeof raw === 'string') return raw.trim();
   if (typeof raw === 'number' && Number.isFinite(raw)) return String(raw);
@@ -424,8 +438,8 @@ export function resolveAskQuestionAnswerMap(
         break;
       }
       if (next.type === 'tool.result' && toolUseId) {
-        const resId = next.payload?.toolCallId ?? next.payload?.toolUseId ?? next.payload?.id;
-        if (resId !== undefined && resId !== null && String(resId) === toolUseId) {
+        const resId = extractToolResultIdentity(next.payload);
+        if (resId && resId === toolUseId) {
           if (event.type === 'tool.call') {
             resolvedFallback = readToolResultAnswerText(next.payload);
           }

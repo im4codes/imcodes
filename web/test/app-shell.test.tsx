@@ -335,6 +335,7 @@ const pushTypeListeners = new Set<(types: string[]) => void>();
 vi.mock('../src/push-notifications.js', () => ({
   initPushNotifications: vi.fn(async () => undefined),
   resetPushBadge: vi.fn(async () => undefined),
+  clearDeliveredAskQuestionNotifications: vi.fn(async () => 0),
   stopAndroidBackgroundPushOnLogout: vi.fn(async () => undefined),
   clearNativePushReplyAuth: vi.fn(async () => undefined),
   getLocalPushNotificationPreferences: vi.fn(() => ['task_complete', 'waiting_input', 'session_error', 'task_pair_done', 'task_pair_paused', 'remote_desktop']),
@@ -8130,6 +8131,173 @@ describe('App shell', () => {
       expect(screen.queryByText('ask-question-dialog')).toBeNull();
     }, 20_000);
 
+    it('dismisses blocking pending questions and clears notifications/Live Activity on plain human user.message or tool.result while preserving newer and non-blocking async prompts', async () => {
+      localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+      localStorage.setItem('rcc_server', 'srv-1');
+      localStorage.setItem('rcc_session', 'deck_alpha_brain');
+      localStorage.setItem('rcc_viewModes', JSON.stringify({ deck_alpha_brain: 'terminal' }));
+      const prevNative = nativeState.value;
+      nativeState.value = true;
+      getServerUrlMock.mockResolvedValue('http://localhost');
+      getAuthKeyMock.mockResolvedValue('secret-api-key');
+      const updateLiveActivitySpy = vi.fn(async () => ({ ok: true }));
+      const origCapacitor = (globalThis as Record<string, unknown>).Capacitor as Record<string, unknown> | undefined;
+      (globalThis as Record<string, unknown>).Capacitor = {
+        ...(origCapacitor ?? {}),
+        isNativePlatform: () => true,
+        getPlatform: () => 'ios',
+        Plugins: {
+          ...((origCapacitor?.Plugins as Record<string, unknown> | undefined) ?? {}),
+          ImcodesPro: {
+            updateLiveActivity: updateLiveActivitySpy,
+          },
+        },
+      };
+      let view: ReturnType<typeof render> | null = null;
+      try {
+        const { App } = await importApp();
+        const pushMod = await import('../src/push-notifications.js');
+        vi.mocked(pushMod.clearDeliveredAskQuestionNotifications).mockClear();
+        view = render(<App />);
+        expect(await screen.findByText('session-tabs')).toBeTruthy();
+        const ws = await getActiveWsClient();
+        const t0 = Date.now();
+
+        // Open a blocking question AND a nonBlocking async question on the same session
+        await act(async () => {
+          ws.emit({
+            type: 'timeline.event',
+            event: {
+              id: 'evt-block-1',
+              ts: t0,
+              sessionId: 'deck_alpha_brain',
+              type: 'ask.question',
+              payload: { toolUseId: 'toolu_block_plain', waitMs: 60_000, questions: [{ question: 'Blocking plain?', options: [{ label: 'Yes' }] }] },
+            },
+          });
+          ws.emit({
+            type: 'timeline.event',
+            event: {
+              id: 'evt-async-keep',
+              ts: t0 + 10,
+              sessionId: 'deck_alpha_brain',
+              type: 'ask.question',
+              payload: { toolUseId: 'codex-async-question:keep', nonBlocking: true, waitMs: 60_000, questions: [{ question: 'Async keep?', options: [{ label: 'Ok' }] }] },
+            },
+          });
+        });
+        expect(screen.getByText('Blocking plain?')).toBeTruthy();
+        expect(screen.getByText('Async keep?')).toBeTruthy();
+
+        await waitFor(() => {
+          expect(updateLiveActivitySpy).toHaveBeenCalledWith(expect.objectContaining({
+            waitingCount: 1,
+            urgentPrompt: 'Blocking plain?',
+          }));
+        });
+        updateLiveActivitySpy.mockClear();
+
+        // 1. Reordered pre-ask human user.message (ts <= t0) must NOT dismiss Blocking plain
+        await act(async () => {
+          ws.emit({
+            type: 'timeline.event',
+            event: {
+              id: 'evt-preask-user',
+              ts: t0,
+              sessionId: 'deck_alpha_brain',
+              type: 'user.message',
+              payload: { text: 'Earlier message' },
+            },
+          });
+        });
+        expect(screen.getByText('Blocking plain?')).toBeTruthy();
+        expect(screen.getByText('Async keep?')).toBeTruthy();
+        expect(pushMod.clearDeliveredAskQuestionNotifications).not.toHaveBeenCalled();
+
+        // 2. Non-human user.message (ts > t0) must NOT dismiss Blocking plain
+        await act(async () => {
+          ws.emit({
+            type: 'timeline.event',
+            event: {
+              id: 'evt-agent-after',
+              ts: t0 + 50,
+              sessionId: 'deck_alpha_brain',
+              type: 'user.message',
+              payload: { text: 'Agent note', messageOrigin: CHAT_MESSAGE_ORIGINS.AGENT },
+            },
+          });
+        });
+        expect(screen.getByText('Blocking plain?')).toBeTruthy();
+        expect(pushMod.clearDeliveredAskQuestionNotifications).not.toHaveBeenCalled();
+
+        // 3. Plain human user.message (no askToolUseId, ts > t0) dismisses Blocking plain & clears its notification,
+        // while preserving the nonBlocking async prompt!
+        await act(async () => {
+          ws.emit({
+            type: 'timeline.event',
+            event: {
+              id: 'evt-human-plain',
+              ts: t0 + 100,
+              sessionId: 'deck_alpha_brain',
+              type: 'user.message',
+              payload: { text: 'Yes go ahead' },
+            },
+          });
+        });
+        await waitFor(() => {
+          expect(screen.queryByText('Blocking plain?')).toBeNull();
+        });
+        expect(screen.getByText('Async keep?')).toBeTruthy();
+        expect(pushMod.clearDeliveredAskQuestionNotifications).toHaveBeenCalledWith({
+          serverId: 'srv-1',
+          session: 'deck_alpha_brain',
+          toolUseId: 'toolu_block_plain',
+        });
+        await waitFor(() => {
+          expect(updateLiveActivitySpy).toHaveBeenCalledWith(expect.objectContaining({
+            waitingCount: 1,
+            urgentPrompt: 'Async keep?',
+          }));
+        });
+        updateLiveActivitySpy.mockClear();
+
+        // 4. Matching tool.result closes the remaining question immediately & resets Live Activity waitingCount to 0
+        await act(async () => {
+          ws.emit({
+            type: 'timeline.event',
+            event: {
+              id: 'evt-tr-async',
+              ts: t0 + 200,
+              sessionId: 'deck_alpha_brain',
+              type: 'tool.result',
+              payload: { toolUseId: 'codex-async-question:keep', output: 'Ok' },
+            },
+          });
+        });
+        await waitFor(() => {
+          expect(screen.queryByText('Async keep?')).toBeNull();
+        });
+        expect(pushMod.clearDeliveredAskQuestionNotifications).toHaveBeenCalledWith({
+          serverId: 'srv-1',
+          session: 'deck_alpha_brain',
+          toolUseId: 'codex-async-question:keep',
+        });
+        await waitFor(() => {
+          expect(updateLiveActivitySpy).toHaveBeenCalledWith(expect.objectContaining({ waitingCount: 0 }));
+          const lastCall = updateLiveActivitySpy.mock.calls.at(-1)?.[0] as Record<string, unknown> | undefined;
+          expect(lastCall?.urgentPrompt).toBeUndefined();
+        });
+      } finally {
+        view?.unmount();
+        nativeState.value = prevNative;
+        if (origCapacitor === undefined) {
+          delete (globalThis as Record<string, unknown>).Capacitor;
+        } else {
+          (globalThis as Record<string, unknown>).Capacitor = origCapacitor;
+        }
+      }
+    }, 20_000);
+
     it('suppresses AskQuestionDialog when already viewing that session in chat mode and routes inline answers through ws.askAnswer', async () => {
       localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
       localStorage.setItem('rcc_server', 'srv-1');
@@ -8162,6 +8330,92 @@ describe('App shell', () => {
         });
       });
       expect(await screen.findByText('ask-question-dialog')).toBeTruthy();
+    }, 20_000);
+
+    it('clears delivered ask.question notifications when answering via plain chat reply or tool.result while viewing chat mode', async () => {
+      localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+      localStorage.setItem('rcc_server', 'srv-1');
+      localStorage.setItem('rcc_session', 'deck_alpha_brain');
+      localStorage.setItem('rcc_viewModes', JSON.stringify({ deck_alpha_brain: 'chat' }));
+      const { App } = await importApp();
+      const pushMod = await import('../src/push-notifications.js');
+      vi.mocked(pushMod.clearDeliveredAskQuestionNotifications).mockClear();
+      render(<App />);
+      expect(await screen.findByText('session-tabs')).toBeTruthy();
+      const ws = await getActiveWsClient();
+      const t0 = Date.now();
+
+      // In chat mode, AskQuestionDialog is suppressed, so pendingQuestions stays empty
+      await act(async () => {
+        ws.emit({
+          type: 'timeline.event',
+          event: {
+            id: 'evt-chat-ask',
+            ts: t0,
+            sessionId: 'deck_alpha_brain',
+            type: 'ask.question',
+            payload: { toolUseId: 'toolu_chat_visible', waitMs: 60_000, questions: [{ question: 'Chat visible?', options: [{ label: 'Yes' }] }] },
+          },
+        });
+      });
+      expect(screen.queryByText('ask-question-dialog')).toBeNull();
+
+      // Reordered pre-ask human user.message must NOT clear notification
+      await act(async () => {
+        ws.emit({
+          type: 'timeline.event',
+          event: {
+            id: 'evt-chat-pre',
+            ts: t0,
+            sessionId: 'deck_alpha_brain',
+            type: 'user.message',
+            payload: { text: 'Before ask' },
+          },
+        });
+      });
+      expect(pushMod.clearDeliveredAskQuestionNotifications).not.toHaveBeenCalled();
+
+      // Plain human reply in chat clears delivered notifications for the session
+      await act(async () => {
+        ws.emit({
+          type: 'timeline.event',
+          event: {
+            id: 'evt-chat-reply',
+            ts: t0 + 100,
+            sessionId: 'deck_alpha_brain',
+            type: 'user.message',
+            payload: { text: 'Yes' },
+          },
+        });
+      });
+      await waitFor(() => {
+        expect(pushMod.clearDeliveredAskQuestionNotifications).toHaveBeenCalledWith({
+          serverId: 'srv-1',
+          session: 'deck_alpha_brain',
+        });
+      });
+
+      vi.mocked(pushMod.clearDeliveredAskQuestionNotifications).mockClear();
+      // tool.result for the seen ask.question also clears exact toolUseId notification
+      await act(async () => {
+        ws.emit({
+          type: 'timeline.event',
+          event: {
+            id: 'evt-chat-tr',
+            ts: t0 + 200,
+            sessionId: 'deck_alpha_brain',
+            type: 'tool.result',
+            payload: { toolCallId: 'toolu_chat_visible', output: 'Yes' },
+          },
+        });
+      });
+      await waitFor(() => {
+        expect(pushMod.clearDeliveredAskQuestionNotifications).toHaveBeenCalledWith({
+          serverId: 'srv-1',
+          session: 'deck_alpha_brain',
+          toolUseId: 'toolu_chat_visible',
+        });
+      });
     }, 20_000);
 
     it('suppresses AskQuestionDialog on desktop for transport main sessions without rcc_viewModes and routes inline answers', async () => {

@@ -16,6 +16,7 @@ import {
   LIVE_ACTIVITY_TOKEN_KIND_PUSH_TO_START,
   LIVE_ACTIVITY_TOKEN_KIND_UPDATE,
   LIVE_ACTIVITY_UNREGISTER_PATH,
+  PUSH_DATA_TYPE_ASK_QUESTION,
   PUSH_PLATFORM_IOS,
   PUSH_PLATFORM_ANDROID_FCM,
   DEFAULT_PUSH_NOTIFICATION_TYPES,
@@ -28,6 +29,7 @@ import {
   type PushPlatform,
   type PushNotificationType,
 } from '@shared/push-notifications.js';
+import { isCodexAsyncQuestionId } from '@shared/codex-user-input.js';
 
 export type AndroidBackgroundPushConnectionState =
   | 'disabled'
@@ -1629,4 +1631,82 @@ async function initNativeProLiveActivityTokenSync(
 
 export function isPushSupported(): boolean {
   return pushSupported;
+}
+
+export interface ClearDeliveredAskQuestionNotificationsOptions {
+  serverId?: string | null;
+  session?: string | null;
+  toolUseId?: string | null;
+  excludeToolUseIds?: ReadonlySet<string>;
+  excludeAsync?: boolean;
+}
+
+export interface DeliveredNotificationLike {
+  data?: unknown;
+}
+
+/** True when a delivered native push notification matches the answered ask.question scope. */
+export function matchesDeliveredAskQuestionNotification(
+  notification: DeliveredNotificationLike | null | undefined,
+  options: ClearDeliveredAskQuestionNotificationsOptions,
+): boolean {
+  const serverId = typeof options.serverId === 'string' ? options.serverId.trim() : '';
+  const session = typeof options.session === 'string' ? options.session.trim() : '';
+  if (!serverId || !session) return false;
+  const rawData = notification?.data;
+  if (!rawData || typeof rawData !== 'object') return false;
+  const data = rawData as Record<string, unknown>;
+  if (data.type !== PUSH_DATA_TYPE_ASK_QUESTION) return false;
+  const notifServerId = typeof data.serverId === 'string' ? data.serverId.trim() : '';
+  const notifSession = typeof data.session === 'string' ? data.session.trim() : '';
+  if (notifServerId !== serverId || notifSession !== session) return false;
+
+  const targetToolUseId = typeof options.toolUseId === 'string' ? options.toolUseId.trim() : '';
+  const notifToolUseId = typeof data.toolUseId === 'string' ? data.toolUseId.trim() : '';
+  if (targetToolUseId) {
+    return notifToolUseId === targetToolUseId;
+  }
+  if (notifToolUseId && options.excludeToolUseIds?.has(notifToolUseId)) {
+    return false;
+  }
+  if (options.excludeAsync !== false) {
+    if (isCodexAsyncQuestionId(notifToolUseId)) return false;
+    if (data.nonBlocking === true || data.nonBlocking === '1' || data.nonBlocking === 'true') {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * Best-effort removal of matching delivered native ask.question notifications
+ * from iOS/Android Notification Center. Fails soft on web, without-FCM builds,
+ * or unsupported plugin versions.
+ */
+export async function clearDeliveredAskQuestionNotifications(
+  options: ClearDeliveredAskQuestionNotificationsOptions,
+): Promise<number> {
+  if (!isNative()) return 0;
+  if (getPlatform() === 'android' && !isFcmBuild()) return 0;
+  const serverId = typeof options.serverId === 'string' ? options.serverId.trim() : '';
+  const session = typeof options.session === 'string' ? options.session.trim() : '';
+  if (!serverId || !session) return 0;
+  try {
+    // @ts-ignore
+    const { PushNotifications } = await import('@capacitor/push-notifications');
+    if (
+      typeof PushNotifications?.getDeliveredNotifications !== 'function'
+      || typeof PushNotifications?.removeDeliveredNotifications !== 'function'
+    ) {
+      return 0;
+    }
+    const delivered = await PushNotifications.getDeliveredNotifications();
+    const list = Array.isArray(delivered?.notifications) ? delivered.notifications : [];
+    const matching = list.filter((item) => matchesDeliveredAskQuestionNotification(item, options));
+    if (matching.length === 0) return 0;
+    await PushNotifications.removeDeliveredNotifications({ notifications: matching });
+    return matching.length;
+  } catch {
+    return 0;
+  }
 }

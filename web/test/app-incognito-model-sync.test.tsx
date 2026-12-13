@@ -87,6 +87,7 @@ vi.mock('../src/biometric-auth.js', () => ({
 vi.mock('../src/push-notifications.js', () => ({
   initPushNotifications: async () => undefined,
   resetPushBadge: async () => undefined,
+  clearDeliveredAskQuestionNotifications: async () => 0,
   stopAndroidBackgroundPushOnLogout: async () => undefined,
   clearNativePushReplyAuth: async () => undefined,
   getLocalPushNotificationPreferences: () => ['task_complete', 'waiting_input', 'session_error', 'task_pair_done', 'task_pair_paused', 'remote_desktop'],

@@ -7,14 +7,18 @@ const {
   apiFetchMock,
   pushAddListenerMock,
   pushCheckPermissionsMock,
+  pushGetDeliveredNotificationsMock,
   pushRegisterMock,
+  pushRemoveDeliveredNotificationsMock,
   pushRequestPermissionsMock,
   pushListeners,
 } = vi.hoisted(() => ({
   apiFetchMock: vi.fn(),
   pushAddListenerMock: vi.fn(),
   pushCheckPermissionsMock: vi.fn(),
+  pushGetDeliveredNotificationsMock: vi.fn(),
   pushRegisterMock: vi.fn(),
+  pushRemoveDeliveredNotificationsMock: vi.fn(),
   pushRequestPermissionsMock: vi.fn(),
   pushListeners: {} as Record<string, (payload: unknown) => unknown>,
 }));
@@ -27,7 +31,9 @@ vi.mock('@capacitor/push-notifications', () => ({
   PushNotifications: {
     addListener: (...args: unknown[]) => pushAddListenerMock(...args),
     checkPermissions: (...args: unknown[]) => pushCheckPermissionsMock(...args),
+    getDeliveredNotifications: (...args: unknown[]) => pushGetDeliveredNotificationsMock(...args),
     register: (...args: unknown[]) => pushRegisterMock(...args),
+    removeDeliveredNotifications: (...args: unknown[]) => pushRemoveDeliveredNotificationsMock(...args),
     requestPermissions: (...args: unknown[]) => pushRequestPermissionsMock(...args),
   },
 }));
@@ -40,7 +46,9 @@ describe('push notification badge reset', () => {
       pushListeners[eventName] = handler;
     });
     pushCheckPermissionsMock.mockReset().mockResolvedValue({ receive: 'granted' });
+    pushGetDeliveredNotificationsMock.mockReset().mockResolvedValue({ notifications: [] });
     pushRegisterMock.mockReset().mockResolvedValue(undefined);
+    pushRemoveDeliveredNotificationsMock.mockReset().mockResolvedValue(undefined);
     pushRequestPermissionsMock.mockReset().mockResolvedValue({ receive: 'granted' });
     for (const eventName of Object.keys(pushListeners)) delete pushListeners[eventName];
     (globalThis as Record<string, unknown>).Capacitor = {
@@ -687,7 +695,9 @@ describe('push device token registration', () => {
       pushListeners[eventName] = handler;
     });
     pushCheckPermissionsMock.mockReset().mockResolvedValue({ receive: 'granted' });
+    pushGetDeliveredNotificationsMock.mockReset().mockResolvedValue({ notifications: [] });
     pushRegisterMock.mockReset().mockResolvedValue(undefined);
+    pushRemoveDeliveredNotificationsMock.mockReset().mockResolvedValue(undefined);
     pushRequestPermissionsMock.mockReset().mockResolvedValue({ receive: 'granted' });
     for (const eventName of Object.keys(pushListeners)) delete pushListeners[eventName];
     (globalThis as Record<string, unknown>).Capacitor = {
@@ -1874,5 +1884,86 @@ describe('push device token registration', () => {
       localStorage.removeItem('imcodes_lang');
       vi.unstubAllGlobals();
     }
+  });
+});
+
+describe('clearDeliveredAskQuestionNotifications', () => {
+  beforeEach(() => {
+    vi.resetModules();
+    pushGetDeliveredNotificationsMock.mockReset().mockResolvedValue({ notifications: [] });
+    pushRemoveDeliveredNotificationsMock.mockReset().mockResolvedValue(undefined);
+    (globalThis as Record<string, unknown>).Capacitor = {
+      isNativePlatform: () => true,
+      getPlatform: () => 'ios',
+    };
+  });
+
+  it('removes only matching ask.question notifications for serverId, session, and optional toolUseId', async () => {
+    const matchTarget = { id: 'n-match', data: { type: 'ask.question', serverId: 'srv-1', session: 'deck_a', toolUseId: 'tu-1' } };
+    const otherTool = { id: 'n-other-tool', data: { type: 'ask.question', serverId: 'srv-1', session: 'deck_a', toolUseId: 'tu-2' } };
+    const otherSession = { id: 'n-other-sess', data: { type: 'ask.question', serverId: 'srv-1', session: 'deck_b', toolUseId: 'tu-1' } };
+    const otherServer = { id: 'n-other-srv', data: { type: 'ask.question', serverId: 'srv-2', session: 'deck_a', toolUseId: 'tu-1' } };
+    const taskComplete = { id: 'n-complete', data: { type: 'session.idle', serverId: 'srv-1', session: 'deck_a', toolUseId: 'tu-1' } };
+    const asyncCodex = { id: 'n-async', data: { type: 'ask.question', serverId: 'srv-1', session: 'deck_a', toolUseId: 'codex-async-question:1' } };
+
+    pushGetDeliveredNotificationsMock.mockResolvedValue({
+      notifications: [matchTarget, otherTool, otherSession, otherServer, taskComplete, asyncCodex],
+    });
+
+    const { clearDeliveredAskQuestionNotifications } = await import('../src/push-notifications.js');
+    const removedCount = await clearDeliveredAskQuestionNotifications({
+      serverId: 'srv-1',
+      session: 'deck_a',
+      toolUseId: 'tu-1',
+    });
+
+    expect(removedCount).toBe(1);
+    expect(pushRemoveDeliveredNotificationsMock).toHaveBeenCalledTimes(1);
+    expect(pushRemoveDeliveredNotificationsMock).toHaveBeenCalledWith({
+      notifications: [matchTarget],
+    });
+
+    // Without toolUseId (plain chat reply): removes blocking ask.question notifications on (srv-1, deck_a),
+    // while preserving async non-blocking notifications, other sessions/servers, and non-ask notifications.
+    pushRemoveDeliveredNotificationsMock.mockClear();
+    const removedUnattributed = await clearDeliveredAskQuestionNotifications({
+      serverId: 'srv-1',
+      session: 'deck_a',
+      excludeToolUseIds: new Set(['tu-2']),
+    });
+    expect(removedUnattributed).toBe(1);
+    expect(pushRemoveDeliveredNotificationsMock).toHaveBeenCalledWith({
+      notifications: [matchTarget],
+    });
+  });
+
+  it('skips web and Android without-FCM builds and fails soft when plugin throws or is absent', async () => {
+    const { clearDeliveredAskQuestionNotifications } = await import('../src/push-notifications.js');
+
+    (globalThis as Record<string, unknown>).Capacitor = {
+      isNativePlatform: () => false,
+      getPlatform: () => 'web',
+    };
+    await expect(clearDeliveredAskQuestionNotifications({ serverId: 'srv-1', session: 'deck_a', toolUseId: 'tu-1' })).resolves.toBe(0);
+    expect(pushGetDeliveredNotificationsMock).not.toHaveBeenCalled();
+
+    (globalThis as Record<string, unknown>).__PUSH_FCM__ = false;
+    (globalThis as Record<string, unknown>).Capacitor = {
+      isNativePlatform: () => true,
+      getPlatform: () => 'android',
+    };
+    try {
+      await expect(clearDeliveredAskQuestionNotifications({ serverId: 'srv-1', session: 'deck_a', toolUseId: 'tu-1' })).resolves.toBe(0);
+      expect(pushGetDeliveredNotificationsMock).not.toHaveBeenCalled();
+    } finally {
+      delete (globalThis as Record<string, unknown>).__PUSH_FCM__;
+    }
+
+    (globalThis as Record<string, unknown>).Capacitor = {
+      isNativePlatform: () => true,
+      getPlatform: () => 'ios',
+    };
+    pushGetDeliveredNotificationsMock.mockRejectedValueOnce(new Error('UNUserNotificationCenter unavailable'));
+    await expect(clearDeliveredAskQuestionNotifications({ serverId: 'srv-1', session: 'deck_a', toolUseId: 'tu-1' })).resolves.toBe(0);
   });
 });
