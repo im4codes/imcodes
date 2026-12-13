@@ -642,6 +642,7 @@ export function RemoteDesktopPanel({
   const [localMenuBarHidden, setLocalMenuBarHidden] = useState(false);
   const effectiveMenuBarHidden = menuBarHidden ?? localMenuBarHidden;
   const [mobileKeyboardTab, setMobileKeyboardTab] = useState<MobileKeyboardTab>('keys');
+  const [computerKeyboardCapitals, setComputerKeyboardCapitals] = useState(false);
   const [remoteVoiceOpen, setRemoteVoiceOpen] = useState(false);
   const [heldModifiers, setHeldModifiers] = useState<readonly HeldMobileModifier[]>([]);
   const heldModifiersRef = useRef<readonly HeldMobileModifier[]>(heldModifiers);
@@ -4762,6 +4763,8 @@ export function RemoteDesktopPanel({
             inputEnabled={snapshot.inputEnabled}
             targetPlatform={targetPlatform}
             onClose={closeMobileKeyboard}
+            capitals={computerKeyboardCapitals}
+            onCapitalsChange={setComputerKeyboardCapitals}
             tab={mobileKeyboardTab}
             onTabChange={setMobileKeyboardTab}
             imeInputRef={mobileTextInputRef}

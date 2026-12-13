@@ -3293,7 +3293,10 @@ describe('styles.css regression contracts', () => {
 
     const controlsKbRule = cssWithoutComments.match(/\.controls-wrapper\s+\.remote-desktop-mobile-keyboard\s*\{([^}]*)\}/)?.[1] ?? '';
     expect(controlsKbRule).toContain('grid-row: auto');
+    expect(controlsKbRule).toContain('min-height: 0');
 
+    expect(cssWithoutComments).toMatch(/\.controls-wrapper:has\(\.shell-mobile-keyboard\)\s*\{[^}]*flex:\s*0 1 auto/);
+    expect(cssWithoutComments).toMatch(/\.subsession-session-surface:has\(\.shell-mobile-keyboard\)\s*>\s*\.subsession-content\s*\{[^}]*min-height:\s*48px/);
     expect(cssWithoutComments).toMatch(/\.shortcut-btn-keyboard\.is-active\s*\{[^}]*border-color:/);
     expect(cssWithoutComments).toMatch(/\.shortcut-btn-paste\s+svg\s*\{[^}]*pointer-events:\s*none/);
   });

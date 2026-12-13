@@ -2344,6 +2344,40 @@ describe('RemoteDesktopPanel mobile gestures', () => {
     act(() => caseKey.click());
     expect(letter('a')).toBeDefined();
   });
+
+  it('preserves selected uppercase state across closing and reopening the mobile keyboard', async () => {
+    const { container, getByRole } = await renderPanel();
+    const openKeyboard = () => {
+      act(() => { (getByRole('button', { name: 'remote_desktop.mobile_keyboard' }) as HTMLButtonElement).click(); });
+      act(() => { (getByRole('tab', { name: 'remote_desktop.mobile_keyboard_tab_keys' }) as HTMLButtonElement).click(); });
+    };
+    const letter = (name: string) => [...container.querySelectorAll('.remote-desktop-computer-keyboard button')]
+      .find((button) => button.textContent === name) as HTMLButtonElement | undefined;
+
+    openKeyboard();
+    const caseKey = getByRole('button', { name: 'remote_desktop.computer_key_case' }) as HTMLButtonElement;
+    act(() => caseKey.click());
+    expect(caseKey.getAttribute('aria-pressed')).toBe('true');
+    expect(letter('A')).toBeDefined();
+
+    // Close and reopen: capitals preference remains active
+    act(() => { (getByRole('button', { name: 'remote_desktop.close_mobile_keyboard' }) as HTMLButtonElement).click(); });
+    expect(container.querySelector('.remote-desktop-mobile-keyboard')).toBeNull();
+
+    openKeyboard();
+    const reopenedCaseKey = getByRole('button', { name: 'remote_desktop.computer_key_case' }) as HTMLButtonElement;
+    expect(reopenedCaseKey.getAttribute('aria-pressed')).toBe('true');
+    expect(letter('A')).toBeDefined();
+    expect(letter('a')).toBeUndefined();
+
+    key.mockClear();
+    act(() => letter('A')!.click());
+    const presses = key.mock.calls.map((call) => {
+      const [code, value, down] = call as unknown as [string, string, boolean];
+      return `${down ? 'down' : 'up'}:${code}:${value}`;
+    });
+    expect(presses).toEqual(['down:ShiftLeft:Shift', 'down:KeyA:A', 'up:KeyA:A', 'up:ShiftLeft:Shift']);
+  });
   it('sends a standalone computer-keyboard key, then one chord per combo-mode cycle', async () => {
     const { container, getByRole } = await renderPanel();
     act(() => { (getByRole('button', { name: 'remote_desktop.mobile_keyboard' }) as HTMLButtonElement).click(); });

@@ -34,7 +34,7 @@ describe('SubSessionWindow shell focus & paste real Chromium verification', () =
 
       const noop = () => {};
       window.__sentInputs = [];
-      window.__mountShellWindow = async ({ active, visible }) => {
+      window.__mountShellWindow = async ({ active, visible, withMobileChrome = false }) => {
         await i18n.changeLanguage('en');
         const ws = new Proxy({
           connected: true,
@@ -66,13 +66,27 @@ describe('SubSessionWindow shell focus & paste real Chromium verification', () =
         render(
           <I18nextProvider i18n={i18n}>
             <div>
-              <div
-                class="controls-input"
-                data-testid="external-composer"
-                contentEditable="true"
-                tabIndex={0}
-                style={{ width: '200px', height: '32px' }}
-              >draft</div>
+              {withMobileChrome && (
+                <>
+                  <div
+                    class="tab-bar"
+                    style={{ position: 'fixed', top: 0, left: 0, right: 0, height: '56px', zIndex: 100 }}
+                  />
+                  <div
+                    class="subcard-bar"
+                    style={{ position: 'fixed', bottom: 0, left: 0, right: 0, height: '64px', zIndex: 100 }}
+                  />
+                </>
+              )}
+              {!withMobileChrome && (
+                <div
+                  class="controls-input"
+                  data-testid="external-composer"
+                  contentEditable="true"
+                  tabIndex={0}
+                  style={{ width: '200px', height: '32px' }}
+                >draft</div>
+              )}
               <SubSessionWindow
                 sub={sub}
                 ws={ws}
@@ -302,6 +316,184 @@ describe('SubSessionWindow shell focus & paste real Chromium verification', () =
       const mobInputs = await mobPage.evaluate(() => (window as any).__sentInputs);
       expect(mobInputs).toEqual([['deck_sub_sh1', 'echo mobile paste\n']]);
       expect(mobErrors).toEqual([]);
+    } finally {
+      await browser.close();
+    }
+  });
+
+  it('keeps terminal visible and scrolls shell virtual keyboard inside short mobile sub-windows clear of bars', { timeout: 45000 }, async () => {
+    const require = createRequire(import.meta.url);
+    const { chromium } = require('playwright') as typeof import('playwright');
+    const executablePath = existsSync(chromium.executablePath())
+      ? chromium.executablePath()
+      : (existsSync('/snap/bin/chromium') ? '/snap/bin/chromium' : '');
+    if (!executablePath) {
+      return;
+    }
+
+    const { buildSync } = require('esbuild') as typeof import('esbuild');
+    const here = dirname(fileURLToPath(import.meta.url));
+    const webDir = resolve(here, '..');
+    const subWinPath = resolve(webDir, 'src/components/SubSessionWindow.tsx');
+    const i18nPath = resolve(webDir, 'src/i18n/index.ts');
+    const appCss = readFileSync(resolve(webDir, 'src/styles.css'), 'utf8');
+    const xtermCss = readFileSync(resolve(webDir, 'node_modules/xterm/css/xterm.css'), 'utf8');
+
+    const harnessEntry = `
+      import { render } from 'preact';
+      import { I18nextProvider } from 'react-i18next';
+      import i18n from ${JSON.stringify(i18nPath)};
+      import { SubSessionWindow } from ${JSON.stringify(subWinPath)};
+
+      const noop = () => {};
+      window.__sentInputs = [];
+      window.__mountShortShellWindow = async () => {
+        await i18n.changeLanguage('en');
+        const ws = new Proxy({
+          connected: true,
+          sendInput: (sessionName, data) => { window.__sentInputs.push([sessionName, data]); },
+          sendResize: noop,
+          sendSnapshotRequest: noop,
+          onTerminalRaw: () => noop,
+          onMessage: () => noop,
+          subscribeTerminal: noop,
+          subSessionSetModel: noop,
+          isTaskPairEngineEnvDisabled: () => false,
+          getDaemonCapabilitySnapshot: () => ({ capabilities: [] }),
+        }, {
+          get(target, prop) {
+            if (prop in target) return target[prop];
+            return () => noop;
+          },
+        });
+        const sub = {
+          id: 'sh1',
+          sessionName: 'deck_sub_sh1',
+          type: 'shell',
+          runtimeType: 'process',
+          state: 'idle',
+          label: 'Shell 1',
+          cwd: '/tmp',
+          parentSession: null,
+        };
+        render(
+          <I18nextProvider i18n={i18n}>
+            <div>
+              <div class="tab-bar" style={{ position: 'fixed', top: 0, left: 0, right: 0, height: '56px', zIndex: 100 }} />
+              <div class="subcard-bar" style={{ position: 'fixed', bottom: 0, left: 0, right: 0, height: '64px', zIndex: 100 }} />
+              <SubSessionWindow
+                sub={sub}
+                ws={ws}
+                connected={true}
+                active={true}
+                visible={true}
+                defaultViewMode="terminal"
+                onDiff={() => noop}
+                onHistory={() => noop}
+                onMinimize={noop}
+                onClose={noop}
+                onRestart={noop}
+                onRename={noop}
+                zIndex={5000}
+                onFocus={noop}
+                serverId="srv-1"
+                quickData={{ data: { history: [], sessionHistory: {}, commands: [], phrases: [] }, loaded: true, recordHistory: noop, addCommand: noop, addPhrase: noop, removeCommand: noop, removePhrase: noop, removeHistory: noop, removeSessionHistory: noop, clearHistory: noop, clearSessionHistory: noop }}
+              />
+            </div>
+          </I18nextProvider>,
+          document.getElementById('root'),
+        );
+      };
+    `;
+
+    const bundle = buildSync({
+      absWorkingDir: webDir,
+      stdin: { contents: harnessEntry, resolveDir: webDir, loader: 'tsx' },
+      define: {
+        __BUILD_TIME__: JSON.stringify(new Date(2026, 10, 14, 22, 10, 0).toISOString()),
+      },
+      bundle: true,
+      write: false,
+      loader: { '.css': 'empty' },
+      jsx: 'automatic',
+      jsxImportSource: 'preact',
+      platform: 'browser',
+      alias: {
+        '@shared': resolve(webDir, '../shared'),
+        '@enterprise': resolve(webDir, 'src/enterprise/noop.ts'),
+        react: require.resolve('preact/compat'),
+        'react-dom': require.resolve('preact/compat'),
+      },
+    }).outputFiles[0].text;
+
+    const browser = await chromium.launch({
+      executablePath,
+      headless: true,
+      args: ['--no-sandbox', '--disable-setuid-sandbox'],
+    });
+    try {
+      for (const viewport of [{ width: 390, height: 360 }, { width: 390, height: 320 }]) {
+        const shortPage = await browser.newPage({
+          viewport,
+          hasTouch: true,
+          userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1',
+        });
+        const shortErrors: string[] = [];
+        shortPage.on('pageerror', (err) => shortErrors.push(err.message));
+        try {
+          await shortPage.route('https://imcodes.shell-test/**', (route) =>
+            route.fulfill({
+              contentType: 'text/html',
+              body: `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><style>${xtermCss}\n${appCss}</style></head><body style="margin:0;background:#080d16;"><div id="root"></div></body></html>`,
+            }),
+          );
+          await shortPage.goto('https://imcodes.shell-test/');
+          await shortPage.addScriptTag({ content: bundle });
+          await shortPage.evaluate(() => (window as any).__mountShortShellWindow());
+          await shortPage.waitForSelector('[data-testid="shell-virtual-keyboard-btn"]', { timeout: 5000 });
+
+          await shortPage.click('[data-testid="shell-virtual-keyboard-btn"]');
+          await shortPage.waitForSelector('.shell-mobile-keyboard', { timeout: 5000 });
+          await shortPage.waitForTimeout(50);
+
+          const metrics = await shortPage.evaluate(() => {
+            const win = document.querySelector('.subsession-window') as HTMLElement;
+            const term = document.querySelector('.subsession-window .terminal-container') as HTMLElement;
+            const kb = document.querySelector('.shell-mobile-keyboard') as HTMLElement;
+            const tabBar = document.querySelector('.tab-bar') as HTMLElement;
+            const subBar = document.querySelector('.subcard-bar') as HTMLElement;
+            return {
+              win: win.getBoundingClientRect(),
+              term: term.getBoundingClientRect(),
+              kb: kb.getBoundingClientRect(),
+              kbScrollHeight: kb.scrollHeight,
+              kbClientHeight: kb.clientHeight,
+              tabBottom: tabBar.getBoundingClientRect().bottom,
+              subTop: subBar.getBoundingClientRect().top,
+            };
+          });
+
+          expect(metrics.term.height).toBeGreaterThanOrEqual(40);
+          expect(metrics.kb.height).toBeGreaterThan(40);
+          expect(metrics.kbScrollHeight).toBeGreaterThan(metrics.kbClientHeight);
+          expect(metrics.win.top).toBeGreaterThanOrEqual(metrics.tabBottom - 1);
+          expect(metrics.win.bottom).toBeLessThanOrEqual(metrics.subTop + 1);
+          expect(metrics.kb.bottom).toBeLessThanOrEqual(metrics.win.bottom + 1);
+          expect(metrics.term.bottom).toBeLessThanOrEqual(metrics.kb.top + 1);
+
+          // Verify scrolled key remains interactive
+          const ctrlBtn = shortPage.locator('.shell-mobile-keyboard .remote-desktop-combo-modifiers button', { hasText: 'CTRL' });
+          await ctrlBtn.click();
+          const cBtn = shortPage.locator('.shell-mobile-keyboard .remote-desktop-computer-keyboard-page').nth(1).locator('button', { hasText: /^c$/ });
+          await cBtn.scrollIntoViewIfNeeded();
+          await cBtn.click();
+          await shortPage.waitForFunction(() => (window as any).__sentInputs.length === 1, null, { timeout: 5000 });
+          expect(await shortPage.evaluate(() => (window as any).__sentInputs)).toEqual([['deck_sub_sh1', '\x03']]);
+          expect(shortErrors).toEqual([]);
+        } finally {
+          await shortPage.close();
+        }
+      }
     } finally {
       await browser.close();
     }

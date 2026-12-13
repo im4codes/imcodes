@@ -5089,6 +5089,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   }
   const [nativePasteOverlaySupported, setNativePasteOverlaySupported] = useState(false);
   const [shellKeyboardOpen, setShellKeyboardOpen] = useState(false);
+  const [shellKeyboardMaxHeight, setShellKeyboardMaxHeight] = useState<number | null>(null);
   useEffect(() => {
     histIdxRef.current = -1;
     draftRef.current = '';
@@ -13744,6 +13745,53 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   const sendDisabled = inputDisabled || sendBlockedByUpload || (!hasText && attachments.length === 0 && !pendingDelegateTarget) || !connected;
 
   const showTerminalPasteButton = !hideShortcuts && !compact && isShellLike;
+  const terminalControlsHidesComposer = showTerminalPasteButton && shellKeyboardOpen;
+
+  useLayoutEffect(() => {
+    if (!terminalControlsHidesComposer) {
+      setShellKeyboardMaxHeight(null);
+      return;
+    }
+    const computeBudget = () => {
+      const wrapper = controlsWrapperRef.current;
+      const pane = wrapper?.parentElement;
+      if (!wrapper || !pane || pane.clientHeight <= 0) {
+        setShellKeyboardMaxHeight(null);
+        return;
+      }
+      const paneHeight = pane.clientHeight;
+      let otherControlsHeight = 0;
+      for (const child of Array.from(wrapper.children)) {
+        if (!(child instanceof HTMLElement)) continue;
+        if (child.classList.contains('shell-mobile-keyboard')) continue;
+        otherControlsHeight += child.offsetHeight;
+      }
+      const minTerminalHeight = Math.min(72, Math.max(48, Math.round(paneHeight * 0.25)));
+      const viewportHeight = window.visualViewport?.height || window.innerHeight || paneHeight;
+      const viewportCap = Math.round(viewportHeight * 0.45);
+      const paneBudget = Math.max(40, paneHeight - otherControlsHeight - minTerminalHeight);
+      const nextMaxHeight = Math.max(40, Math.min(viewportCap, paneBudget));
+      setShellKeyboardMaxHeight((prev) => (prev === nextMaxHeight ? prev : nextMaxHeight));
+    };
+
+    computeBudget();
+    const wrapper = controlsWrapperRef.current;
+    const pane = wrapper?.parentElement;
+    const resizeObs = typeof ResizeObserver === 'function'
+      ? new ResizeObserver(computeBudget)
+      : null;
+    if (resizeObs) {
+      if (pane) resizeObs.observe(pane);
+      if (wrapper) resizeObs.observe(wrapper);
+    }
+    window.addEventListener('resize', computeBudget);
+    window.visualViewport?.addEventListener('resize', computeBudget);
+    return () => {
+      resizeObs?.disconnect();
+      window.removeEventListener('resize', computeBudget);
+      window.visualViewport?.removeEventListener('resize', computeBudget);
+    };
+  }, [activeSession?.name, terminalControlsHidesComposer]);
 
   useEffect(() => {
     if (!isNativeIosRuntime() || (!showEmbeddedPasteButton && !showTerminalPasteButton)) {
@@ -13769,11 +13817,12 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   // visible on mobile, composer owns it; otherwise Shell's terminal Paste owns it.
   const composerPasteOverlayBlocked = inputDisabled
     || pasteOverlayBaseBlocked
+    || terminalControlsHidesComposer
     || (showTerminalPasteButton && !composerFocused);
   const terminalPasteOverlayBlocked = disabled
     || inputDisabled
     || pasteOverlayBaseBlocked
-    || (showEmbeddedPasteButton && composerFocused);
+    || (showEmbeddedPasteButton && composerFocused && !terminalControlsHidesComposer);
 
   const {
     overlayActive: nativePasteOverlayActive,
@@ -17803,6 +17852,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
         <MobileComputerKeyboard
           key={activeSession?.name ?? 'shell'}
           className="shell-mobile-keyboard"
+          style={shellKeyboardMaxHeight !== null ? { maxHeight: `${shellKeyboardMaxHeight}px` } : undefined}
           inputEnabled={!disabled && !inputDisabled}
           targetPlatform={null}
           onClose={() => setShellKeyboardOpen(false)}

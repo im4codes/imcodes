@@ -1,3 +1,4 @@
+import type { JSX } from 'preact';
 import { useEffect, useRef, useState } from 'preact/hooks';
 import { useTranslation } from 'react-i18next';
 import {
@@ -81,8 +82,14 @@ export interface MobileComputerKeyboardProps {
   targetPlatform?: RemoteDesktopTargetPlatform;
   /** Optional extra CSS class appended to `.remote-desktop-mobile-keyboard`. */
   className?: string;
+  /** Optional inline styles (e.g. dynamic container height budget in short panes). */
+  style?: JSX.CSSProperties;
   /** Called when the user closes the mobile keyboard panel. */
   onClose: () => void;
+  /** Controlled capitals state when parent preserves case across close/reopen. */
+  capitals?: boolean;
+  /** Called whenever the user toggles letter case. */
+  onCapitalsChange?: (capitals: boolean) => void;
   /** Active tab when controlled; omit to manage `'keys' | 'ime'` internally. */
   tab?: MobileKeyboardTab;
   /** Called whenever the active tab changes. */
@@ -128,7 +135,10 @@ export function MobileComputerKeyboard({
   inputEnabled,
   targetPlatform = null,
   className,
+  style,
   onClose,
+  capitals: controlledCapitals,
+  onCapitalsChange,
   tab: controlledTab,
   onTabChange,
   imeInputRef: externalImeInputRef,
@@ -153,7 +163,8 @@ export function MobileComputerKeyboard({
   const [computerKeyboardPage, setComputerKeyboardPage] = useState(
     REMOTE_DESKTOP_COMPUTER_KEYBOARD_DEFAULT_PAGE,
   );
-  const [computerKeyboardCapitals, setComputerKeyboardCapitals] = useState(false);
+  const [uncontrolledCapitals, setUncontrolledCapitals] = useState(false);
+  const computerKeyboardCapitals = controlledCapitals ?? uncontrolledCapitals;
   const [computerKeyboardSwipeOffset, setComputerKeyboardSwipeOffset] = useState(0);
 
   const computerKeyboardSwipeRef = useRef<{
@@ -230,7 +241,11 @@ export function MobileComputerKeyboard({
 
   const pressComputerKey = (spec: RemoteDesktopComputerKeySpec) => {
     if (spec.code === REMOTE_DESKTOP_COMPUTER_CASE_KEY.code) {
-      setComputerKeyboardCapitals((capitals) => !capitals);
+      const nextCapitals = !computerKeyboardCapitals;
+      if (controlledCapitals === undefined) {
+        setUncontrolledCapitals(nextCapitals);
+      }
+      onCapitalsChange?.(nextCapitals);
       return;
     }
     if (!inputEnabled) return;
@@ -393,6 +408,7 @@ export function MobileComputerKeyboard({
   return (
     <div
       class={className ? `remote-desktop-mobile-keyboard ${className}` : 'remote-desktop-mobile-keyboard'}
+      style={style}
       role="group"
       aria-label={t('remote_desktop.mobile_keyboard')}
     >

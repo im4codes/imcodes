@@ -20428,8 +20428,37 @@ button.quick-agent-delegation-preset.active {
   opacity: 0.45;
 }
 
+.session-pane:has(.shell-mobile-keyboard) > div:has(> .terminal-container),
+.subsession-session-surface:has(.shell-mobile-keyboard) > .subsession-content {
+  min-height: 48px;
+}
+
+.controls-wrapper:has(.shell-mobile-keyboard) {
+  display: flex;
+  flex-direction: column;
+  flex: 0 1 auto;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.controls-wrapper:has(.shell-mobile-keyboard) > * {
+  flex-shrink: 0;
+}
+
+.controls-wrapper:has(.shell-mobile-keyboard) .controls,
+.controls-wrapper:has(.shell-mobile-keyboard) .attachment-badges {
+  display: none;
+}
+
+.controls-wrapper:has(.shell-mobile-keyboard) .shell-quick-trigger {
+  display: inline-flex !important;
+  color: #fbbf24 !important;
+}
+
 .controls-wrapper .remote-desktop-mobile-keyboard {
   grid-row: auto;
+  flex: 0 1 auto;
+  min-height: 0;
 }
 
 .remote-desktop-stage.is-controlling {
