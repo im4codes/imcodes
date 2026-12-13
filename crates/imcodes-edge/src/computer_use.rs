@@ -10385,6 +10385,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn macos_disclaimed_spawn_trampoline_validation_and_command_specs() {
         let aidesk_bin = PathBuf::from(
