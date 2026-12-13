@@ -1057,16 +1057,19 @@ describe('migrateDaemonWorktrees & CLI `imcodes worktrees migrate`', () => {
       if (!maxBufRes.ok) expect(maxBufRes.reason).toContain('lsof_failed');
 
       // Linux /proc probe: live unreadable fd/ fails closed while exited missing PID is ignored.
+      const syntheticPid = (offset: number, selfPid = process.pid): number => selfPid + 100 + offset;
       const fakeProc = join(home, 'fake-proc');
-      const livePidDir = join(fakeProc, '4242');
+      const livePidNum = syntheticPid(1);
+      const exitedPidNum = syntheticPid(2);
+      const livePidDir = join(fakeProc, String(livePidNum));
       const liveFdDir = join(livePidDir, 'fd');
       mkdirSync(liveFdDir, { recursive: true });
       symlinkSync('/tmp/safe-cwd', join(livePidDir, 'cwd'));
-      writeFileSync(join(livePidDir, 'stat'), '4242 (node) S 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 100 0 0\n');
+      writeFileSync(join(livePidDir, 'stat'), `${livePidNum} (node) S 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 100 0 0\n`);
       // Reaped/zombie pid with vanished cwd/fd must be ignored cleanly rather than failing closed.
-      const exitedDir = join(fakeProc, '4243');
+      const exitedDir = join(fakeProc, String(exitedPidNum));
       mkdirSync(exitedDir, { recursive: true });
-      writeFileSync(join(exitedDir, 'stat'), '4243 (node) Z 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 100 0 0\n');
+      writeFileSync(join(exitedDir, 'stat'), `${exitedPidNum} (node) Z 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 100 0 0\n`);
 
       chmodSync(liveFdDir, 0o000);
       try {
@@ -1084,7 +1087,7 @@ describe('migrateDaemonWorktrees & CLI `imcodes worktrees migrate`', () => {
       symlinkSync(sample.mainRepo, join(liveFdDir, '3'));
       const matched = await probeProcessesInsidePaths([sample.mainRepo], { procRoot: fakeProc });
       expect(matched.ok).toBe(true);
-      if (matched.ok) expect(matched.matches.some((m) => m.pid === 4242)).toBe(true);
+      if (matched.ok) expect(matched.matches.some((m) => m.pid === livePidNum)).toBe(true);
 
       // Genuine chmod 0o000 on fakeProc/fd MUST still fail closed even when status carries non-zero CapPrm/CapEff.
       const capStatusPath = join(livePidDir, 'status');
@@ -1178,11 +1181,13 @@ describe('migrateDaemonWorktrees & CLI `imcodes worktrees migrate`', () => {
       }
 
       // 2) Ordinary non-exempt worker process with task_dump_owner EACCES MUST still fail closed.
+      const nonDumpPid = syntheticPid(20);
+      const nonDumpPidStr = String(nonDumpPid);
       const ordinaryNonDumpableRes = await probeProcessesInsidePaths([sample.repoPath], {
         procRoot: '/fake-worker-proc',
         currentUid: 1000,
         procFs: {
-          readdir: (async () => ['769517']) as ProcFs['readdir'],
+          readdir: (async () => [nonDumpPidStr]) as ProcFs['readdir'],
           readlink: (async () => {
             throw eaccesErr();
           }) as ProcFs['readlink'],
@@ -1191,38 +1196,40 @@ describe('migrateDaemonWorktrees & CLI `imcodes worktrees migrate`', () => {
             if (target.endsWith('/cmdline')) return '/usr/bin/node\0worker.js\0';
             if (target.endsWith('/cgroup')) return '0::/user.slice/user-1000.slice/session-1.scope\n';
             if (target.endsWith('/status')) return 'Name:\tnode\nGid:\t1000\t1000\t1000\t1000\nCapPrm:\t0000000000000000\n';
-            return '769517 (node) S 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 100 0 0\n';
+            return `${nonDumpPidStr} (node) S 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 100 0 0\n`;
           }) as ProcFs['readFile'],
           lstat: (async (target: string) => {
-            if (target === '/fake-worker-proc/769517') {
+            if (target === `/fake-worker-proc/${nonDumpPidStr}`) {
               return { uid: 1000, mode: 0o040555, isDirectory: () => true, isSymbolicLink: () => false };
             }
             return { uid: 0, mode: 0o120777, isDirectory: () => false, isSymbolicLink: () => true };
           }) as unknown as ProcFs['lstat'],
         },
       });
-      expect(ordinaryNonDumpableRes).toEqual({ ok: false, reason: 'proc_cwd_uninspectable:769517:EACCES' });
+      expect(ordinaryNonDumpableRes).toEqual({ ok: false, reason: `proc_cwd_uninspectable:${nonDumpPidStr}:EACCES` });
 
       // 2b) Exit-race regression: initial cwd EACCES -> valid lstat -> stat becomes Z (zombie) or PID vanishes (ENOENT)
       //     during identity inspection MUST ignore the exited/reclaimed PID instead of reporting proc_cwd_uninspectable.
       const enoentErr = () => Object.assign(new Error('ENOENT: no such file'), { code: 'ENOENT' });
+      const zombiePidStr = String(syntheticPid(30));
+      const vanishedPidStr = String(syntheticPid(31));
       const zombieAfterEaccesRes = await probeProcessesInsidePaths([sample.repoPath], {
         procRoot: '/fake-zombie-race-proc',
         currentUid: 1000,
         procFs: {
           readdir: (async (target: string) => {
-            if (target === '/fake-zombie-race-proc') return ['730811', '730812'];
+            if (target === '/fake-zombie-race-proc') return [zombiePidStr, vanishedPidStr];
             return [];
           }) as ProcFs['readdir'],
           readlink: (async () => {
             throw eaccesErr();
           }) as ProcFs['readlink'],
           readFile: (async (target: string) => {
-            if (target.startsWith('/fake-zombie-race-proc/730811/')) {
-              if (target.endsWith('/stat')) return '730811 (git) Z 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 100 0 0\n';
+            if (target.startsWith(`/fake-zombie-race-proc/${zombiePidStr}/`)) {
+              if (target.endsWith('/stat')) return `${zombiePidStr} (git) Z 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 100 0 0\n`;
               throw enoentErr();
             }
-            if (target.startsWith('/fake-zombie-race-proc/730812/')) {
+            if (target.startsWith(`/fake-zombie-race-proc/${vanishedPidStr}/`)) {
               if (target.endsWith('/comm')) return '';
               throw enoentErr();
             }
@@ -1243,11 +1250,22 @@ describe('migrateDaemonWorktrees & CLI `imcodes worktrees migrate`', () => {
 
       // 2c) Mid-teardown do_exit() race: initial stat is still 'R'/'S' while cwd/fd returns ENOENT/ESRCH or EACCES,
       //     and transitions to 'Z'/ENOENT (or recovers readable target on execve) on the bounded re-check.
+      //     Use synthetic PIDs offset strictly above process.pid so self-PID filtering never skips a test case.
       const esrchErr = () => Object.assign(new Error('ESRCH: no such process'), { code: 'ESRCH' });
       const liveStatLine = (pid: string, state = 'S') =>
         `${pid} (worker) ${state} 1 1 1 0 -1 0 0 0 0 0 0 0 0 20 0 1 0 100 0 0\n`;
       const zombieStatLine = (pid: string) =>
         `${pid} (worker) Z 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 100 0 0\n`;
+
+      const raceCwdPidStr = String(syntheticPid(41));
+      const raceFdPidStr = String(syntheticPid(42));
+      const raceEaccesPidStr = String(syntheticPid(43));
+      const raceRecoverPid = syntheticPid(44);
+      const raceRecoverPidStr = String(raceRecoverPid);
+      const persistentPid = syntheticPid(49);
+      const persistentPidStr = String(persistentPid);
+      expect(syntheticPid(44, 8404)).not.toBe(8404);
+      expect(syntheticPid(49, 8499)).not.toBe(8499);
 
       const statReadsByPid = new Map<string, number>();
       const teardownRaceRes = await probeProcessesInsidePaths([sample.repoPath], {
@@ -1256,19 +1274,22 @@ describe('migrateDaemonWorktrees & CLI `imcodes worktrees migrate`', () => {
         procTransitionDelayMs: 0,
         procFs: {
           readdir: (async (target: string) => {
-            if (target === '/fake-teardown-race-proc') return ['8401', '8402', '8403', '8404'];
-            if (target === '/fake-teardown-race-proc/8401/fd') return [];
-            if (target === '/fake-teardown-race-proc/8402/fd') throw esrchErr();
-            if (target === '/fake-teardown-race-proc/8404/fd') return [];
+            if (target === '/fake-teardown-race-proc') {
+              return [raceCwdPidStr, raceFdPidStr, raceEaccesPidStr, raceRecoverPidStr];
+            }
+            if (target === `/fake-teardown-race-proc/${raceCwdPidStr}/fd`) return [];
+            if (target === `/fake-teardown-race-proc/${raceFdPidStr}/fd`) throw esrchErr();
+            if (target === `/fake-teardown-race-proc/${raceRecoverPidStr}/fd`) return [];
             return [];
           }) as ProcFs['readdir'],
           readlink: (async (target: string) => {
-            if (target === '/fake-teardown-race-proc/8401/cwd') throw enoentErr();
-            if (target === '/fake-teardown-race-proc/8402/cwd') return '/tmp/safe-cwd';
-            if (target === '/fake-teardown-race-proc/8403/cwd') throw eaccesErr();
-            if (target === '/fake-teardown-race-proc/8404/cwd') {
-              const prev = statReadsByPid.get('8404-cwd') ?? 0;
-              statReadsByPid.set('8404-cwd', prev + 1);
+            if (target === `/fake-teardown-race-proc/${raceCwdPidStr}/cwd`) throw enoentErr();
+            if (target === `/fake-teardown-race-proc/${raceFdPidStr}/cwd`) return '/tmp/safe-cwd';
+            if (target === `/fake-teardown-race-proc/${raceEaccesPidStr}/cwd`) throw eaccesErr();
+            if (target === `/fake-teardown-race-proc/${raceRecoverPidStr}/cwd`) {
+              const key = `${raceRecoverPidStr}-cwd`;
+              const prev = statReadsByPid.get(key) ?? 0;
+              statReadsByPid.set(key, prev + 1);
               if (prev === 0) throw enoentErr();
               return join(sample.repoPath, 'sub');
             }
@@ -1284,20 +1305,20 @@ describe('migrateDaemonWorktrees & CLI `imcodes worktrees migrate`', () => {
             if (file === 'status') return 'Name:\tnode\nGid:\t1000\t1000\t1000\t1000\nCapPrm:\t0000000000000000\n';
             const count = (statReadsByPid.get(pid) ?? 0) + 1;
             statReadsByPid.set(pid, count);
-            if (pid === '8401') return count === 1 ? liveStatLine(pid, 'R') : zombieStatLine(pid);
-            if (pid === '8402') {
+            if (pid === raceCwdPidStr) return count === 1 ? liveStatLine(pid, 'R') : zombieStatLine(pid);
+            if (pid === raceFdPidStr) {
               if (count === 1) return liveStatLine(pid, 'S');
               throw enoentErr();
             }
-            if (pid === '8403') return count <= 2 ? liveStatLine(pid, 'S') : zombieStatLine(pid);
-            if (pid === '8404') return liveStatLine(pid, 'S');
+            if (pid === raceEaccesPidStr) return count <= 2 ? liveStatLine(pid, 'S') : zombieStatLine(pid);
+            if (pid === raceRecoverPidStr) return liveStatLine(pid, 'S');
             throw enoentErr();
           }) as ProcFs['readFile'],
           lstat: (async (target: string) => {
             if (/^\/fake-teardown-race-proc\/\d+$/.test(target)) {
               return { uid: 1000, mode: 0o040555, isDirectory: () => true, isSymbolicLink: () => false };
             }
-            if (target === '/fake-teardown-race-proc/8403/cwd') {
+            if (target === `/fake-teardown-race-proc/${raceEaccesPidStr}/cwd`) {
               return { uid: 0, mode: 0o120777, isDirectory: () => false, isSymbolicLink: () => true };
             }
             throw enoentErr();
@@ -1307,7 +1328,7 @@ describe('migrateDaemonWorktrees & CLI `imcodes worktrees migrate`', () => {
       expect(teardownRaceRes).toEqual({
         ok: true,
         matches: [
-          { pid: 8404, cwd: join(sample.repoPath, 'sub'), target: resolve(sample.repoPath) },
+          { pid: raceRecoverPid, cwd: join(sample.repoPath, 'sub'), target: resolve(sample.repoPath) },
         ],
       });
 
@@ -1317,11 +1338,11 @@ describe('migrateDaemonWorktrees & CLI `imcodes worktrees migrate`', () => {
         currentUid: 1000,
         procTransitionDelayMs: 0,
         procFs: {
-          readdir: (async () => ['8499']) as ProcFs['readdir'],
+          readdir: (async () => [persistentPidStr]) as ProcFs['readdir'],
           readlink: (async () => {
             throw enoentErr();
           }) as ProcFs['readlink'],
-          readFile: (async () => liveStatLine('8499', 'S')) as ProcFs['readFile'],
+          readFile: (async () => liveStatLine(persistentPidStr, 'S')) as ProcFs['readFile'],
           lstat: (async () => ({
             uid: 1000,
             mode: 0o040555,
@@ -1332,7 +1353,7 @@ describe('migrateDaemonWorktrees & CLI `imcodes worktrees migrate`', () => {
       });
       expect(persistentEnoentRes).toEqual({
         ok: false,
-        reason: 'proc_cwd_unavailable:8499:ENOENT',
+        reason: `proc_cwd_unavailable:${persistentPidStr}:ENOENT`,
       });
 
       // 3) Real Linux child process sitting in an isolated target toggles PR_SET_DUMPABLE=0:
