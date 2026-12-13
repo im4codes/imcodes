@@ -88,11 +88,11 @@ describe('aiDesk macOS app: nothing blocks the main thread', () => {
       'aidesk_agent_main.mm': { dispatch_semaphore_wait: 1 },
       'aidesk_panel_window.mm': {},
       'aidesk_ui_support.mm': { dispatch_sync: 1, waitpid: 1, 'run-loop spin': 1 },
-      'macos_permission_onboarding.mm': { waitpid: 1, 'permission prompt/probe': 6, 'run-loop spin': 1, sleep: 1 },
+      'macos_permission_onboarding.mm': { waitpid: 1, 'permission prompt/probe': 13, 'run-loop spin': 2, sleep: 2 },
     });
   });
 
-  it('a Dock/Finder launch opens the window first and asks for the permissions on a queue of its own (the main thread never waits for the person)', () => {
+  it('a Dock/Finder launch opens the window first and asks for the permissions sequentially on a queue of its own (never overlapping)', () => {
     const main = read('native/macos-remote-desktop/aidesk_agent_main.mm');
     expect(main).not.toContain('RequestRegistration');
     const dockBranch = main.slice(main.indexOf('// A Dock / Finder launch'));
@@ -106,6 +106,17 @@ describe('aiDesk macOS app: nothing blocks the main thread', () => {
     const background = onboarding.slice(onboarding.indexOf('void StartPermissionRegistrationInBackground()'));
     expect(background.slice(0, 400)).toContain('dispatch_queue_create');
     expect(background.slice(0, 900)).toContain('dispatch_async(queue');
+    // Preflights both before emitting start/prompts so already-granted launches emit zero prompts.
+    const preflightIdx = background.indexOf('CGPreflightScreenCaptureAccess()');
+    const startEvtIdx = background.indexOf('EmitEvent("permission_registration_start")');
+    expect(preflightIdx).toBeGreaterThan(-1);
+    expect(startEvtIdx).toBeGreaterThan(preflightIdx);
+    // Screen Recording request & wait finish strictly before Accessibility prompt.
+    const screenReqIdx = background.indexOf('CGRequestScreenCaptureAccess()');
+    const axPromptIdx = background.indexOf('PromptAccessibilityTrustWithOption()');
+    expect(screenReqIdx).toBeGreaterThan(startEvtIdx);
+    expect(axPromptIdx).toBeGreaterThan(screenReqIdx);
+    expect(background.slice(screenReqIdx, axPromptIdx)).toContain('CGPreflightScreenCaptureAccess()');
   });
 
   it('the launcher role waits for its helper on a thread of its own and keeps an answering event loop (and handles a reopen request by starting the UI)', () => {

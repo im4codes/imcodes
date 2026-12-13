@@ -396,6 +396,30 @@ ${programArgs.map((arg) => `    <string>${arg}</string>`).join('\n')}
     expect(macDevDry).toContain('scenario=dev_symlink_exempt');
     expect(macDevDry).toContain('preserve_autostart=1');
 
+    // Verify macOS postinstall triggers aiDesk.to permission onboarding strictly when non-isolated & APPLY_SERVICES=1,
+    // and never runs /usr/bin/open under --isolated-root or --no-service-control.
+    const runnerScript = readFileSync(macRunner, 'utf8');
+    expect(runnerScript).toContain('if [ -z "$ISOLATED_ROOT" ] && [ "$DRY_RUN" -eq 0 ]; then');
+    expect(runnerScript).toContain('aidesk_app="/Applications/aiDesk.to by IM.codes.app"');
+    expect(runnerScript).toContain('run_launchctl asuser "$aidesk_uid" /usr/bin/open -a "$aidesk_app"');
+    const mockBinDir = join(root, 'mock-launchctl-bin');
+    const mockLaunchctlLog = join(root, 'mock-launchctl.log');
+    mkdirSync(mockBinDir, { recursive: true });
+    const mockLaunchctl = join(mockBinDir, 'launchctl');
+    writeFileSync(mockLaunchctl, `#!/bin/sh\necho "$@" >> "${mockLaunchctlLog}"\n`, { mode: 0o755 });
+    execFileSync(
+      macRunner,
+      ['--isolated-root', isoMacRoot, '--home', isoMacHome, '--no-service-control'],
+      { encoding: 'utf8', env: { ...process.env, IMCODES_LAUNCHCTL_BIN: mockLaunchctl } },
+    );
+    execFileSync(
+      macRunner,
+      ['--isolated-root', isoMacRoot, '--home', isoMacHome, '--apply-services'],
+      { encoding: 'utf8', env: { ...process.env, IMCODES_LAUNCHCTL_BIN: mockLaunchctl } },
+    );
+    const launchctlInvocations = existsSync(mockLaunchctlLog) ? readFileSync(mockLaunchctlLog, 'utf8') : '';
+    expect(launchctlInvocations).not.toContain('/usr/bin/open');
+
     // Verify Developer ID Installer selection works alongside Application selection
     const team = 'M675E26Q67';
     const keychainOut = [

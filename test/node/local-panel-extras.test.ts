@@ -14,26 +14,36 @@ describe('buildLocalPanelExtras', () => {
     }
   });
 
-  it('on macOS reports what the node already knows and says "unknown" for the rest', () => {
+  it('on macOS reports Screen Recording, Accessibility, Full Disk Access, and optional daemon node FDA accurately', () => {
     // Working remote desktop: capture and input are there.
     expect(buildLocalPanelExtras({ ...base, platform: 'darwin', remoteDesktopEnabled: true, inputAvailable: true }).permissions)
       .toEqual({ screenRecording: 'granted', accessibility: 'granted', fullDiskAccess: 'unknown' });
-    // The worker answers but advertises no capture: Screen Recording is what is missing.
-    expect(buildLocalPanelExtras({ ...base, platform: 'darwin', screenRecordingRequired: true }).permissions)
-      .toEqual({ screenRecording: 'denied', accessibility: 'unknown', fullDiskAccess: 'unknown' });
-    // Nothing known yet (worker not started): nothing is claimed.
+    // Remote desktop capture works without input adapter -> Accessibility is denied (VIEW profile).
+    expect(buildLocalPanelExtras({ ...base, platform: 'darwin', remoteDesktopEnabled: true, inputAvailable: false }).permissions)
+      .toEqual({ screenRecording: 'granted', accessibility: 'denied', fullDiskAccess: 'unknown' });
+    // Direct readiness booleans from --imcodes-readiness-v1 take precedence (including denied screenRecording + denied accessibility).
+    expect(buildLocalPanelExtras({
+      ...base,
+      platform: 'darwin',
+      screenRecordingRequired: true,
+      macosPermissionReadiness: { screenRecording: false, accessibility: false },
+      fullDiskAccess: 'denied',
+      daemonFullDiskAccess: 'denied',
+    })).toEqual({
+      deviceName: 'work-mac.local',
+      permissions: { screenRecording: 'denied', accessibility: 'denied', fullDiskAccess: 'denied' },
+      daemonFullDiskAccess: 'denied',
+    });
+    // Granted all three.
+    expect(buildLocalPanelExtras({
+      ...base,
+      platform: 'darwin',
+      macosPermissionReadiness: { screenRecording: true, accessibility: true },
+      fullDiskAccess: 'granted',
+    }).permissions).toEqual({ screenRecording: 'granted', accessibility: 'granted', fullDiskAccess: 'granted' });
+    // Nothing known yet (worker not started): stays unknown.
     expect(buildLocalPanelExtras({ ...base, platform: 'darwin' }).permissions)
       .toEqual({ screenRecording: 'unknown', accessibility: 'unknown', fullDiskAccess: 'unknown' });
-  });
-
-  it('never reports accessibility as denied from the absence of the input adapter, nor Full Disk Access as anything but unknown', () => {
-    const states = [true, false].flatMap((remoteDesktopEnabled) => [true, false].flatMap((screenRecordingRequired) => [true, false].map((inputAvailable) => (
-      buildLocalPanelExtras({ ...base, platform: 'darwin', remoteDesktopEnabled, screenRecordingRequired, inputAvailable }).permissions!
-    ))));
-    for (const permissions of states) {
-      expect(permissions.accessibility).not.toBe('denied');
-      expect(permissions.fullDiskAccess).toBe('unknown');
-    }
   });
 
   it('survives an empty host name', () => {
@@ -43,8 +53,15 @@ describe('buildLocalPanelExtras', () => {
 
 describe('sanitizeRemoteDesktopLocalExtras', () => {
   it('keeps well formed values', () => {
-    expect(sanitizeRemoteDesktopLocalExtras({ deviceName: ' My Mac ', permissions: { screenRecording: 'granted', accessibility: 'denied', fullDiskAccess: 'unknown' } }))
-      .toEqual({ deviceName: 'My Mac', permissions: { screenRecording: 'granted', accessibility: 'denied', fullDiskAccess: 'unknown' } });
+    expect(sanitizeRemoteDesktopLocalExtras({
+      deviceName: ' My Mac ',
+      permissions: { screenRecording: 'granted', accessibility: 'denied', fullDiskAccess: 'unknown' },
+      daemonFullDiskAccess: 'denied',
+    })).toEqual({
+      deviceName: 'My Mac',
+      permissions: { screenRecording: 'granted', accessibility: 'denied', fullDiskAccess: 'unknown' },
+      daemonFullDiskAccess: 'denied',
+    });
   });
   it('drops anything malformed instead of passing it on', () => {
     expect(sanitizeRemoteDesktopLocalExtras(null)).toEqual({});

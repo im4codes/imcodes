@@ -546,6 +546,7 @@ export class MacosRemoteDesktopWorkerHost {
   private activeUser: MacosUserSession | null = null;
   private activePrincipal: MacosRemoteDesktopGraphicalSessionAuthority | null = null;
   private readinessTimer: NodeJS.Timeout | null = null;
+  private lastLocalReadiness: LocalReadiness | null = null;
   private inFlightReadinessProbe: {
     generation: number;
     promise: Promise<MacosRemoteDesktopRuntimeProfile>;
@@ -636,6 +637,14 @@ export class MacosRemoteDesktopWorkerHost {
 
   sessionCapabilities(): readonly string[] {
     return this.available() ? this.profile.sessionCapabilities : Object.freeze([]);
+  }
+
+  localPermissionReadiness(): { screenRecording: boolean; accessibility: boolean } | null {
+    if (this.closed || !this.lastLocalReadiness) return null;
+    return {
+      screenRecording: this.lastLocalReadiness.screenRecording,
+      accessibility: this.lastLocalReadiness.accessibility,
+    };
   }
 
   /**
@@ -1282,11 +1291,16 @@ export class MacosRemoteDesktopWorkerHost {
     principal: MacosRemoteDesktopGraphicalSessionAuthority | null,
     user: MacosUserSession | null,
   ): Promise<LocalReadiness> {
+    let readiness: LocalReadiness;
     if (principal && this.options.inspectGraphicalReadiness) {
-      return await this.options.inspectGraphicalReadiness(artifact, principal);
+      readiness = await this.options.inspectGraphicalReadiness(artifact, principal);
+    } else if (user) {
+      readiness = await this.options.inspectReadiness(artifact, user);
+    } else {
+      throw new Error('macos_remote_desktop_loginwindow_readiness_unavailable');
     }
-    if (user) return await this.options.inspectReadiness(artifact, user);
-    throw new Error('macos_remote_desktop_loginwindow_readiness_unavailable');
+    this.lastLocalReadiness = readiness;
+    return readiness;
   }
 
   private async probeReadinessProfile(

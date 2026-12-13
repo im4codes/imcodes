@@ -1093,4 +1093,79 @@ describe('installLocalControlledNodeOnBind', () => {
     ]);
     expect(fetchUrls.some((u) => u.includes('/api/enroll/v2/ticket') || u.includes('/api/auth/user/me'))).toBe(false);
   });
+
+  it('triggers macOS permission onboarding hook only on non-scoped macOS install/setup success and swallows hook errors', async () => {
+    const tempRoot = await makeTempDir('imcodes-bind-onboarding-');
+    const makeFetch = () => vi.fn(async (input: string | URL) => {
+      const url = String(input);
+      if (url.endsWith('/api/auth/user/me')) return new Response(JSON.stringify({ id: 'usr_1' }), { status: 200 });
+      if (url.endsWith('/api/machines')) return new Response(JSON.stringify([]), { status: 200 });
+      if (url.endsWith('/api/enroll/v2/ticket')) {
+        const sha = createHash('sha256').update(SH_SCRIPT).digest('hex');
+        return new Response(JSON.stringify({ installCode: '01ABCD2345EF', installScriptSha256: sha }), { status: 200 });
+      }
+      if (url.endsWith('/i/01ABCD2345EF')) return new Response(SH_SCRIPT, { status: 200 });
+      return new Response('{}', { status: 404 });
+    }) as unknown as typeof fetch;
+
+    const macSpy = vi.fn(() => { throw new Error('open_failed'); });
+    const macOutcome = await installLocalControlledNodeOnBind(
+      { workerUrl: 'https://app.example.test', apiKey: 'api-secret', serverId: 'srv_mac', isRebind: false },
+      {
+        platform: 'darwin',
+        arch: 'arm64',
+        env: {},
+        tempRoot,
+        identityPaths: [join(tempRoot, 'none.json')],
+        fetchImpl: makeFetch(),
+        runCommand: vi.fn(async () => {}),
+        isRoot: () => true,
+        isScoped: () => false,
+        log: () => {},
+        warn: () => {},
+        openMacosPermissionOnboarding: macSpy,
+      },
+    );
+    expect(macOutcome).toEqual({ status: 'installed', os: 'mac', arch: 'universal' });
+    expect(macSpy).toHaveBeenCalledTimes(1);
+
+    const linuxSpy = vi.fn();
+    await installLocalControlledNodeOnBind(
+      { workerUrl: 'https://app.example.test', apiKey: 'api-secret', serverId: 'srv_linux', isRebind: false },
+      {
+        platform: 'linux',
+        arch: 'x64',
+        env: {},
+        tempRoot,
+        identityPaths: [join(tempRoot, 'none.json')],
+        fetchImpl: makeFetch(),
+        runCommand: vi.fn(async () => {}),
+        isRoot: () => true,
+        isScoped: () => false,
+        log: () => {},
+        warn: () => {},
+        openMacosPermissionOnboarding: linuxSpy,
+      },
+    );
+    expect(linuxSpy).not.toHaveBeenCalled();
+
+    const scopedSpy = vi.fn();
+    await installLocalControlledNodeOnBind(
+      { workerUrl: 'https://app.example.test', apiKey: 'api-secret', serverId: 'srv_scoped', isRebind: false },
+      {
+        platform: 'darwin',
+        arch: 'arm64',
+        env: { IMCODES_HOME: tempRoot },
+        tempRoot,
+        identityPaths: [join(tempRoot, 'none.json')],
+        fetchImpl: makeFetch(),
+        runCommand: vi.fn(async () => {}),
+        isRoot: () => true,
+        log: () => {},
+        warn: () => {},
+        openMacosPermissionOnboarding: scopedSpy,
+      },
+    );
+    expect(scopedSpy).not.toHaveBeenCalled();
+  });
 });

@@ -553,4 +553,47 @@ describe('PC App local controlled-node IPC', () => {
       'D:\\ProgramData\\imcodes-node\\public-identity.json',
     ]);
   });
+
+  it('triggers macOS permission onboarding hook best-effort after macOS installThisComputer and skips scoped or non-macOS installs', async () => {
+    const makeMacSetup = (opts: { platform?: NodeJS.Platform; env?: NodeJS.ProcessEnv; hook?: () => void }) => {
+      const dir = makeTempDir('pc-app-localnode-onboarding-');
+      const idPath = join(dir, 'public-identity.json');
+      const script = '#!/bin/sh\necho installed\n';
+      const sha = createHash('sha256').update(script).digest('hex');
+      const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.endsWith('/api/auth/user/me')) return new Response(JSON.stringify({ id: 'usr_1' }), { status: 200 });
+        if (url.endsWith('/api/enroll/v2/ticket')) {
+          return new Response(JSON.stringify({ installCode: '01ABCD2345EF', installScriptSha256: sha }), { status: 200 });
+        }
+        if (url.endsWith('/i/01ABCD2345EF')) return new Response(script, { status: 200 });
+        return new Response('', { status: 404 });
+      });
+      return createPcAppLocalNodeController(makeDeps({
+        platform: opts.platform ?? 'darwin',
+        arch: 'arm64',
+        env: opts.env ?? {},
+        identityPaths: [idPath],
+        tempRoot: dir,
+        fetchImpl: fetchMock as unknown as typeof fetch,
+        runCommand: vi.fn(async () => {
+          writeFileSync(idPath, JSON.stringify({ version: 1, nodeId: '9876543210', serverUrl: 'https://im.example' }));
+        }),
+        openMacosPermissionOnboarding: opts.hook,
+      }));
+    };
+
+    const macHook = vi.fn(() => { throw new Error('open failed'); });
+    const macResult = await makeMacSetup({ platform: 'darwin', env: {}, hook: macHook }).installThisComputer();
+    expect(macResult).toEqual({ ok: true, nodeId: '9876543210', localBoundServerId: 'srv-local-host' });
+    expect(macHook).toHaveBeenCalledTimes(1);
+
+    const scopedHook = vi.fn();
+    await makeMacSetup({ platform: 'darwin', env: { IMCODES_HOME: '/tmp/scoped' }, hook: scopedHook }).installThisComputer();
+    expect(scopedHook).not.toHaveBeenCalled();
+
+    const linuxHook = vi.fn();
+    await makeMacSetup({ platform: 'linux', env: {}, hook: linuxHook }).installThisComputer();
+    expect(linuxHook).not.toHaveBeenCalled();
+  });
 });

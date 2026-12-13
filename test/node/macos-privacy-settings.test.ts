@@ -1,6 +1,6 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { MACOS_PRIVACY_PANE_URL, REMOTE_DESKTOP_LOCAL_PERMISSION } from '../../shared/remote-desktop-local-management.js';
-import { openMacosPrivacyPane } from '../../src/node/macos-privacy-settings.js';
+import { openMacosPermissionOnboarding, openMacosPrivacyPane } from '../../src/node/macos-privacy-settings.js';
 
 describe('macOS privacy panes', () => {
   it('maps every permission key to exactly one System Settings deep link', () => {
@@ -12,5 +12,29 @@ describe('macOS privacy panes', () => {
     for (const platform of ['win32', 'linux'] as const) expect(await openMacosPrivacyPane('accessibility', platform)).toBe(false);
     expect(await openMacosPrivacyPane('camera' as never, 'darwin')).toBe(false);
     expect(await openMacosPrivacyPane('toString' as never, 'darwin')).toBe(false);
+  });
+
+  it('launches aiDesk.to onboarding only on non-scoped macOS when bundle exists and swallows launch failures', () => {
+    const launchApp = vi.fn();
+    expect(openMacosPermissionOnboarding({ platform: 'linux', exists: () => true, launchApp })).toBe(false);
+    expect(openMacosPermissionOnboarding({ platform: 'darwin', env: { IMCODES_HOME: '/tmp/scoped' }, exists: () => true, launchApp })).toBe(false);
+    expect(openMacosPermissionOnboarding({ platform: 'darwin', env: {}, exists: () => false, launchApp })).toBe(false);
+    expect(launchApp).not.toHaveBeenCalled();
+
+    expect(openMacosPermissionOnboarding({
+      platform: 'darwin',
+      env: {},
+      appPath: '/Applications/aiDesk.to by IM.codes.app',
+      exists: () => true,
+      launchApp,
+    })).toBe(true);
+    expect(launchApp).toHaveBeenCalledWith('/Applications/aiDesk.to by IM.codes.app');
+
+    expect(openMacosPermissionOnboarding({
+      platform: 'darwin',
+      env: {},
+      exists: () => true,
+      launchApp: () => { throw new Error('launch failed'); },
+    })).toBe(false);
   });
 });

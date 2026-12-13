@@ -2546,6 +2546,14 @@ if [ "$APPLY_SERVICES" -eq 1 ]; then
           run_launchctl kickstart -k "gui/$t_uid/imcodes.daemon" >/dev/null 2>&1 || true
         fi
       fi
+      if [ -z "$ISOLATED_ROOT" ] && [ "$DRY_RUN" -eq 0 ]; then
+        aidesk_app="/Applications/aiDesk.to by IM.codes.app"
+        aidesk_user="$(resolve_target_unix_user)"
+        aidesk_uid="$(id -u "$aidesk_user" 2>/dev/null || id -u)"
+        if [ -d "$aidesk_app" ] && [ -n "$aidesk_uid" ] && [ "$aidesk_uid" != "0" ]; then
+          run_launchctl asuser "$aidesk_uid" /usr/bin/open -a "$aidesk_app" >/dev/null 2>&1 || true
+        fi
+      fi
     fi
   fi
 fi

@@ -7,6 +7,7 @@ vi.mock('../../src/util/logger.js', () => ({ default: { info: vi.fn(), warn: vi.
 
 import {
   listDirectoryViaMacosApp,
+  probeMacosAppFullDiskAccess,
   readMacosFsDelegateCapabilityFromInfoPlist,
   resetMacosFsDelegateClientForTests,
   type MacosFsDelegateClientDeps,
@@ -285,5 +286,16 @@ describe('macOS fs delegate client', () => {
         expect(parseMacosFsDelegateAnswer(answerText(`realpath ${hexEncodeUtf8('/x')}`, `entry f ${hexEncodeUtf8('a')} ${bad}`, 'end 1 0')), bad).toBeNull();
       }
     });
+  });
+
+  it('probeMacosAppFullDiskAccess maps ok -> granted, permission_denied -> denied, unavailable -> unknown', async () => {
+    expect(await probeMacosAppFullDiskAccess({ platform: 'linux' })).toBe('unknown');
+    expect(await probeMacosAppFullDiskAccess(deps({ readInfoPlist: async () => null }))).toBe('unknown');
+    expect(await probeMacosAppFullDiskAccess(deps({
+      runApp: async () => ({ stdout: answerText('error permission_denied') }),
+    }))).toBe('denied');
+    expect(await probeMacosAppFullDiskAccess(deps({
+      runApp: async () => ({ stdout: answerText(`realpath ${hexEncodeUtf8('/Library/Application Support/com.apple.TCC')}`, 'end 0 0') }),
+    }))).toBe('granted');
   });
 });

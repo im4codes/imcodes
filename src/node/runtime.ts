@@ -130,8 +130,16 @@ import {
 } from '../../shared/remote-desktop-platform.js';
 import { dispatchRemoteDesktopCommand } from './remote-desktop-dispatch.js';
 import { isRemoteDesktopFeatureEnabled } from '../../shared/remote-desktop-feature.js';
-import { REMOTE_DESKTOP_LOCAL_MANAGEMENT, type RemoteDesktopLocalConnection, type RemoteDesktopLocalExtras } from '../../shared/remote-desktop-local-management.js';
+import {
+  REMOTE_DESKTOP_LOCAL_MANAGEMENT,
+  REMOTE_DESKTOP_LOCAL_PERMISSION_STATE,
+  type RemoteDesktopLocalConnection,
+  type RemoteDesktopLocalExtras,
+  type RemoteDesktopLocalPermissionState,
+} from '../../shared/remote-desktop-local-management.js';
 import { buildLocalPanelExtras } from './local-panel-extras.js';
+import { probeMacosAppFullDiskAccess } from './macos-fs-delegate-client.js';
+import { probeFullDiskAccess } from '../util/macos-full-disk-access.js';
 import { CLOCK_SYNC_FIELD, ServerClockEstimator } from '../../shared/clock-sync.js';
 import {
   REMOTE_DESKTOP_CAPTURE_CAPABILITY,
@@ -241,6 +249,7 @@ export interface ControlledNodeRemoteDesktopWorker {
   reloadFromDisk?(): boolean;
   sessionCapabilities?(): readonly string[];
   adapterCapabilities?(): readonly RemoteDesktopAdapterCapability[];
+  localPermissionReadiness?(): { screenRecording: boolean; accessibility: boolean } | null;
   sendConsentFrame?(frame: Record<string, unknown>): Promise<boolean> | boolean;
   sendPrivacyFrame?(frame: Record<string, unknown>): Promise<boolean> | boolean;
   onConsentFrame?(handler: (frame: WorkerConsentInboundFrame) => void): () => void;
@@ -481,6 +490,10 @@ export interface ControlledNodeRuntimeOptions {
   remoteDesktopAccessPaused?: boolean;
   credentialPath?: string;
   portForwardStateDir?: string;
+  probeMacosPermissions?: () => Promise<{
+    fullDiskAccess: RemoteDesktopLocalPermissionState;
+    daemonFullDiskAccess?: RemoteDesktopLocalPermissionState;
+  }>;
 }
 
 export interface ControlledNodeRuntimeClient extends AuthenticatedWebSocketClient {
@@ -2703,6 +2716,54 @@ export function createControlledNodeRuntime(
       if (reply) client.send({ type: DAEMON_MSG.MACHINE_EXEC_RESULT, ...reply });
     },
   };
+  const MACOS_FDA_PROBE_CACHE_GRANTED_MS = 30_000;
+  const MACOS_FDA_PROBE_CACHE_MISSING_MS = 4_000;
+  let cachedMacosFda: {
+    fullDiskAccess: RemoteDesktopLocalPermissionState;
+    daemonFullDiskAccess?: RemoteDesktopLocalPermissionState;
+    updatedAt: number;
+  } | null = null;
+  let macosFdaProbeInFlight: Promise<void> | null = null;
+  let runtimeDisposed = false;
+  const canProbeMacosFda = (): boolean => (
+    platform === 'darwin'
+    && remoteDesktopFeatureEnabled
+    && !runtimeDisposed
+    && (options.macosRemoteDesktopWorker !== undefined || options.probeMacosPermissions !== undefined)
+  );
+  const refreshMacosFdaProbe = (force = false): void => {
+    if (!canProbeMacosFda() || macosFdaProbeInFlight) return;
+    const nowMs = (options.now ?? Date.now)();
+    if (!force && cachedMacosFda) {
+      const ttl = cachedMacosFda.fullDiskAccess === REMOTE_DESKTOP_LOCAL_PERMISSION_STATE.GRANTED
+        && cachedMacosFda.daemonFullDiskAccess !== REMOTE_DESKTOP_LOCAL_PERMISSION_STATE.DENIED
+        ? MACOS_FDA_PROBE_CACHE_GRANTED_MS
+        : MACOS_FDA_PROBE_CACHE_MISSING_MS;
+      if (nowMs - cachedMacosFda.updatedAt < ttl) return;
+    }
+    let probe: Promise<void> | null = null;
+    probe = (async (): Promise<void> => {
+      try {
+        const result = options.probeMacosPermissions
+          ? await options.probeMacosPermissions()
+          : {
+            fullDiskAccess: await probeMacosAppFullDiskAccess(),
+            daemonFullDiskAccess: probeFullDiskAccess(),
+          };
+        if (runtimeDisposed) return;
+        cachedMacosFda = {
+          fullDiskAccess: result.fullDiskAccess,
+          ...(result.daemonFullDiskAccess ? { daemonFullDiskAccess: result.daemonFullDiskAccess } : {}),
+          updatedAt: (options.now ?? Date.now)(),
+        };
+      } catch {
+        // Best-effort probe; keep last cached state or default unknown.
+      } finally {
+        if (macosFdaProbeInFlight === probe) macosFdaProbeInFlight = null;
+      }
+    })();
+    macosFdaProbeInFlight = probe;
+  };
   if (remoteDesktopWorkerStartup) {
     client = new StartupGatedAuthenticatedWebSocketClient(clientOptions, async () => {
       // Only a set installed for THIS release is started here. Right after an
@@ -2738,15 +2799,29 @@ export function createControlledNodeRuntime(
       refreshRemoteDesktopCapabilityState();
       ensureSignedShellController();
       refreshAuthCapabilities();
-    }, () => remoteDesktopWorker.close());
+      if (options.probeMacosPermissions || remoteDesktopWorker.available()) {
+        refreshMacosFdaProbe();
+      }
+    }, () => {
+      runtimeDisposed = true;
+      remoteDesktopWorker.close();
+    });
   } else if (remoteDesktopWorker.onDaemonDisconnected) {
     client = new FinalizingAuthenticatedWebSocketClient(
       clientOptions,
-      () => remoteDesktopWorker.close(),
+      () => {
+        runtimeDisposed = true;
+        remoteDesktopWorker.close();
+      },
     );
   } else {
     client = new AuthenticatedWebSocketClient(clientOptions);
   }
+  const baseStop = client.stop.bind(client);
+  client.stop = () => {
+    runtimeDisposed = true;
+    baseStop();
+  };
   void refreshLinuxElevationState();
   const runtimeClient = client as ControlledNodeRuntimeClient;
   runtimeClient.connectionStatus = () => connection.status();
@@ -2755,12 +2830,18 @@ export function createControlledNodeRuntime(
     traffic: remoteDesktopWorker.trafficStatus?.(),
     connections: remoteDesktopWorker.activeConnections?.() ?? [],
   });
-  runtimeClient.remoteDesktopLocalExtras = () => buildLocalPanelExtras({
-    platform,
-    remoteDesktopEnabled,
-    screenRecordingRequired: permissionRequiredCapabilities.length > 0,
-    inputAvailable: advertisedAdapterCapabilities.includes(REMOTE_DESKTOP_INPUT_CAPABILITY),
-  });
+  runtimeClient.remoteDesktopLocalExtras = () => {
+    refreshMacosFdaProbe(false);
+    return buildLocalPanelExtras({
+      platform,
+      remoteDesktopEnabled,
+      screenRecordingRequired: permissionRequiredCapabilities.length > 0,
+      inputAvailable: advertisedAdapterCapabilities.includes(REMOTE_DESKTOP_INPUT_CAPABILITY),
+      macosPermissionReadiness: remoteDesktopWorker.localPermissionReadiness?.() ?? null,
+      fullDiskAccess: cachedMacosFda?.fullDiskAccess,
+      daemonFullDiskAccess: cachedMacosFda?.daemonFullDiskAccess,
+    });
+  };
   runtimeClient.stopAllRemoteDesktopConnections = async () => {
     await remoteDesktopWorker.stopAllConnections?.();
   };

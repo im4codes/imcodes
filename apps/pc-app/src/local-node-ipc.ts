@@ -1,6 +1,6 @@
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { createHash, timingSafeEqual } from 'node:crypto';
-import { constants as fsConstants, lstatSync, readFileSync } from 'node:fs';
+import { constants as fsConstants, existsSync, lstatSync, readFileSync } from 'node:fs';
 import { chmod, mkdtemp, open, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -88,6 +88,7 @@ export interface PcAppLocalNodeControllerDeps {
   isRoot?: () => boolean;
   pollAttempts?: number;
   pollIntervalMs?: number;
+  openMacosPermissionOnboarding?: () => Promise<void> | void;
 }
 
 export interface PcAppLocalNodeController {
@@ -550,12 +551,31 @@ export function createPcAppLocalNodeController(
         return { ok: false, errorCode: 'untrusted_origin' };
       }
 
+      const triggerMacosOnboarding = async (): Promise<void> => {
+        if (platform !== 'darwin' || env.IMCODES_HOME?.trim()) return;
+        try {
+          if (deps.openMacosPermissionOnboarding) {
+            await deps.openMacosPermissionOnboarding();
+            return;
+          }
+          if (deps.runCommand || process.platform !== 'darwin') return;
+          const appPath = '/Applications/aiDesk.to by IM.codes.app';
+          if (!existsSync(appPath)) return;
+          const child = spawn('/usr/bin/open', ['-a', appPath], { detached: true, stdio: 'ignore' });
+          child.on('error', () => {});
+          child.unref();
+        } catch {
+          // Best-effort post-install permission onboarding; never fail install.
+        }
+      };
+
       for (let i = 0; i < pollAttempts; i += 1) {
         if (!isSameTrustedContext()) {
           return { ok: false, errorCode: 'untrusted_origin' };
         }
         const current = getStatusForOrigin(initiatedOrigin);
         if (current.nodeId) {
+          await triggerMacosOnboarding();
           return { ok: true, nodeId: current.nodeId, localBoundServerId: current.localBoundServerId };
         }
         if (i + 1 < pollAttempts && pollIntervalMs > 0) {
@@ -566,6 +586,7 @@ export function createPcAppLocalNodeController(
         return { ok: false, errorCode: 'untrusted_origin' };
       }
       const finalStatus = getStatusForOrigin(initiatedOrigin);
+      await triggerMacosOnboarding();
       return { ok: true, nodeId: finalStatus.nodeId, localBoundServerId: finalStatus.localBoundServerId };
     } finally {
       installing = false;

@@ -4,6 +4,7 @@ import { constants as fsConstants, lstatSync, readFileSync } from 'node:fs';
 import { chmod, mkdtemp, open, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, win32 as pathWin32 } from 'node:path';
+import { openMacosPermissionOnboarding } from '../node/macos-privacy-settings.js';
 import { CONTROLLED_NODE_ABI_EDGE } from '../../shared/controlled-node-abi.js';
 import {
   CONTROLLED_NODE_ARCH_ARM64,
@@ -80,6 +81,7 @@ export interface InstallLocalControlledNodeDeps {
   isScoped?: () => boolean;
   log?: (line: string) => void;
   warn?: (line: string) => void;
+  openMacosPermissionOnboarding?: () => Promise<void> | void;
 }
 
 interface MachineListRecord {
@@ -554,6 +556,19 @@ export async function installLocalControlledNodeOnBind(
     return { status: 'skipped', reason: 'unsupported_platform' };
   }
 
+  const triggerMacosOnboarding = async (): Promise<void> => {
+    if (target.os !== CONTROLLED_NODE_OS_MAC || isScoped()) return;
+    try {
+      if (deps.openMacosPermissionOnboarding) {
+        await deps.openMacosPermissionOnboarding();
+      } else if (!deps.runCommand) {
+        openMacosPermissionOnboarding({ platform, env });
+      }
+    } catch {
+      // Best-effort post-bind permission onboarding; never fail bind.
+    }
+  };
+
   const origin = validateTrustedServerOrigin(input.workerUrl);
   if (!origin) {
     warn('Warning: skipped automatic controlled-node setup (server URL must use HTTPS or loopback HTTP).');
@@ -691,6 +706,7 @@ export async function installLocalControlledNodeOnBind(
           true,
         );
         log(`Requested remote desktop setup on existing controlled node ${existingIdentity.nodeId} (node identity preserved).`);
+        await triggerMacosOnboarding();
         return { status: 'updated_existing', nodeId: existingIdentity.nodeId };
       } catch (error) {
         const reason = extractServerErrorCode(error, 'remote_desktop_worker');
@@ -873,6 +889,7 @@ export async function installLocalControlledNodeOnBind(
     });
     if (outcome === 'ok') {
       log('Local controlled node installed and linked to this daemon.');
+      await triggerMacosOnboarding();
       return { status: 'installed', os: target.os, arch: target.arch };
     }
     const fallbackNote = installCommand ? ` Run manually with administrator/root privileges:\n  ${installCommand}` : ` Install manually from ${origin}.`;

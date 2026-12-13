@@ -92,7 +92,7 @@ function pageBody(): string {
 <button class="switch" id="allowSwitch" type="button" role="switch" aria-checked="true" aria-labelledby="allowLabel"><span class="sw-text sw-on">${ICON.check}<span id="swOn"></span></span><span class="sw-text sw-off"><span id="swOff"></span></span></button></div>
 <div class="actions"><button class="btn primary" id="share" type="button">${ICON.share}<span data-t="share"></span></button><button class="btn" id="manage" type="button">${ICON.external}<span data-t="manage"></span></button></div>
 </div></section>
-<section class="card perms" id="permsCard" hidden aria-labelledby="permsTitle"><h2 id="permsTitle" data-t="permissions"></h2><div id="permRows"></div></section>
+<section class="card perms" id="permsCard" hidden aria-labelledby="permsTitle"><div class="perms-head"><h2 id="permsTitle" data-t="permissions"></h2><div class="perms-head-actions"><span class="chip" id="permGuideBadge" hidden></span><button class="btn small" id="permGuideToggleBtn" type="button" hidden></button></div></div><p class="perm-guide-banner" id="permGuideBanner" hidden></p><div id="permRows"></div></section>
 </div>
 <section class="card claim-card" id="claimCard" hidden aria-labelledby="claimQrTitle">
 <div class="claim-head"><h2 id="claimQrTitle" data-t="claimQrTitle"></h2><div class="actions"><button class="btn small primary" id="claimQrStartBtn" type="button" data-t="claimQrStart"></button><button class="btn small" id="claimQrCancelBtn" type="button" hidden data-t="claimQrCancel"></button></div></div>

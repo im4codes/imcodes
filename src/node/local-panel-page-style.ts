@@ -86,13 +86,18 @@ h1,h2,h3{margin:0}
 .btn.danger:hover{background:var(--danger-soft);border-color:var(--danger)}
 .btn[disabled]{opacity:.5;cursor:not-allowed}
 .btn.small{min-height:26px;padding:2px 9px;font-size:12px}
-.perms h2{font-size:14px;margin-bottom:8px}
+.perms-head{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:8px}
+.perms h2{font-size:14px;margin:0}
+.perms-head-actions{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.perm-guide-banner{margin:0 0 6px;padding:6px 10px;border-radius:8px;background:var(--brand-soft);color:var(--brand);font-size:12px;font-weight:600;overflow-wrap:anywhere}
+.chip.perm-done{background:var(--ok-soft);color:var(--ok)}
 .perm{display:grid;grid-template-columns:auto minmax(0,1fr);column-gap:10px;align-items:center;padding:8px 0;border-top:1px solid var(--line)}
+.perm.active{background:var(--brand-soft);border-radius:8px;padding:8px 10px;margin:2px 0;border-top-color:transparent}
 .perm:first-of-type{border-top:0}
 .perm>svg{width:18px;height:18px;flex:none;grid-row:1/3;color:var(--muted)}
 .perm .t{font-weight:600;overflow-wrap:anywhere}
 .perm .s{font-size:12px;color:var(--muted);grid-column:2}
-.perm .help{grid-column:2;font-size:12px;color:var(--muted);margin-top:2px}
+.perm .help{grid-column:2;font-size:12px;color:var(--muted);margin-top:2px;overflow-wrap:anywhere}
 .perm .btn{grid-column:2;grid-row:auto;justify-self:start;margin-top:6px}
 .perm.ok>svg,.perm.ok .s{color:var(--ok)}
 .perm.bad>svg,.perm.bad .s{color:var(--warn)}

@@ -13,8 +13,13 @@
  */
 import { randomBytes } from 'node:crypto';
 import { chmod, lstat, mkdir, readFile, readdir, rm, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import logger from '../util/logger.js';
+import { MACOS_FDA_PROBE_PATH } from '../../shared/macos-full-disk-access.js';
+import {
+  REMOTE_DESKTOP_LOCAL_PERMISSION_STATE,
+  type RemoteDesktopLocalPermissionState,
+} from '../../shared/remote-desktop-local-management.js';
 import {
   MACOS_FS_DELEGATE_INFO_PLIST_OPS_KEY,
   MACOS_FS_DELEGATE_INFO_PLIST_VERSION_KEY,
@@ -226,4 +231,20 @@ export async function listDirectoryViaMacosApp(
       inFlightRequestFiles.delete(requestFile);
     }
   }
+}
+
+/**
+ * Probe whether `aiDesk.to by IM.codes.app` holds macOS Full Disk Access using the signed helper's TCC preflight.
+ * Returns `granted`, `denied`, or `unknown` (app missing, no console user, or helper unavailable); never throws.
+ */
+export async function probeMacosAppFullDiskAccess(
+  deps: MacosFsDelegateClientDeps = {},
+): Promise<RemoteDesktopLocalPermissionState> {
+  if ((deps.platform ?? process.platform) !== 'darwin') {
+    return REMOTE_DESKTOP_LOCAL_PERMISSION_STATE.UNKNOWN;
+  }
+  const result = await listDirectoryViaMacosApp(dirname(MACOS_FDA_PROBE_PATH), deps);
+  if (result.kind === 'ok') return REMOTE_DESKTOP_LOCAL_PERMISSION_STATE.GRANTED;
+  if (result.kind === 'app_denied') return REMOTE_DESKTOP_LOCAL_PERMISSION_STATE.DENIED;
+  return REMOTE_DESKTOP_LOCAL_PERMISSION_STATE.UNKNOWN;
 }

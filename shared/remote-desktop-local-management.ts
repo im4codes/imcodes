@@ -189,6 +189,7 @@ export interface RemoteDesktopLocalExtras {
   /** The node's own version, shown on the About page. */
   version?: string;
   permissions?: RemoteDesktopLocalPermissions;
+  daemonFullDiskAccess?: RemoteDesktopLocalPermissionState;
   daemon?: RemoteDesktopLocalDaemonStatus;
   claimState?: ServerClaimState;
   qrClaim?: RemoteDesktopLocalQrState | null;
@@ -308,6 +309,7 @@ export function sanitizeRemoteDesktopLocalExtras(value: unknown): RemoteDesktopL
   const raw = value as {
     deviceName?: unknown;
     permissions?: unknown;
+    daemonFullDiskAccess?: unknown;
     version?: unknown;
     daemon?: unknown;
     claimState?: unknown;
@@ -339,6 +341,9 @@ export function sanitizeRemoteDesktopLocalExtras(value: unknown): RemoteDesktopL
       if (states.has(state)) permissions[key] = state as RemoteDesktopLocalPermissionState;
     }
     if (Object.keys(permissions).length > 0) out.permissions = permissions;
+  }
+  if ((Object.values(REMOTE_DESKTOP_LOCAL_PERMISSION_STATE) as unknown[]).includes(raw.daemonFullDiskAccess)) {
+    out.daemonFullDiskAccess = raw.daemonFullDiskAccess as RemoteDesktopLocalPermissionState;
   }
   if (raw.daemon !== undefined) {
     const daemon = sanitizeRemoteDesktopLocalDaemonStatus(raw.daemon);

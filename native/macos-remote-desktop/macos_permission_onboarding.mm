@@ -187,6 +187,19 @@ const char* HelperFileName(AiDeskProductHelper helper) noexcept {
   return nullptr;
 }
 
+bool PromptAccessibilityTrustWithOption() noexcept {
+  const void* keys[] = {kAXTrustedCheckOptionPrompt};
+  const void* values[] = {kCFBooleanTrue};
+  CFDictionaryRef options = CFDictionaryCreate(
+      kCFAllocatorDefault, keys, values, 1, &kCFTypeDictionaryKeyCallBacks,
+      &kCFTypeDictionaryValueCallBacks);
+  if (options == nullptr) return false;
+  // blocking-ok: caller guarantees off-main-thread or explicit CLI command mode
+  const bool trusted = AXIsProcessTrustedWithOptions(options);
+  CFRelease(options);
+  return trusted;
+}
+
 class ApplePermissionOnboarding final : public NativePermissionOnboarding {
  public:
   bool RequestRegistration() noexcept override {
@@ -195,28 +208,42 @@ class ApplePermissionOnboarding final : public NativePermissionOnboarding {
     // responsible GUI application, matching the working Computer Use flow.
     PrepareResponsibleApplication(true);
     // blocking-ok: the worker's native command mode (macos_native_command_v1.cc), a CLI-style process with no app UI; the user-facing app uses StartPermissionRegistrationInBackground
-    (void)CGRequestScreenCaptureAccess();
-    const void* keys[] = {kAXTrustedCheckOptionPrompt};
-    const void* values[] = {kCFBooleanTrue};
-    CFDictionaryRef options = CFDictionaryCreate(
-        kCFAllocatorDefault, keys, values, 1, &kCFTypeDictionaryKeyCallBacks,
-        &kCFTypeDictionaryValueCallBacks);
-    if (options == nullptr)
-      return false;
+    const bool already_screen = CGPreflightScreenCaptureAccess();
     // blocking-ok: same command mode as above
-    (void)AXIsProcessTrustedWithOptions(options);
-    CFRelease(options);
+    const bool already_ax = AXIsProcessTrusted();
+    if (already_screen && already_ax)
+      return true;
 
     // Keep the responsible application alive while the user operates System
     // Settings. macOS only offers its normal "Quit & Reopen" flow for a live
     // application; exiting immediately after requesting registration leaves
     // a switch that appears enabled while a fresh process still reads denied.
-    // Poll only the two authoritative TCC probes and bound the wait so a
-    // forgotten onboarding launch cannot become a permanent background task.
+    // Poll sequentially so Accessibility never opens over Screen Recording.
     constexpr auto kPermissionWait = std::chrono::minutes(10);
+    constexpr auto kStepWait = std::chrono::minutes(2);
     constexpr auto kProbeInterval = std::chrono::milliseconds(250);
-    const auto deadline = std::chrono::steady_clock::now() + kPermissionWait;
-    while (std::chrono::steady_clock::now() < deadline) {
+    const auto total_deadline = std::chrono::steady_clock::now() + kPermissionWait;
+    if (!already_screen) {
+      // blocking-ok: same command mode as above
+      (void)CGRequestScreenCaptureAccess();
+      const auto step1_candidate = std::chrono::steady_clock::now() + kStepWait;
+      const auto step1_deadline = step1_candidate < total_deadline ? step1_candidate : total_deadline;
+      // blocking-ok: same command mode as above
+      while (!CGPreflightScreenCaptureAccess() && std::chrono::steady_clock::now() < step1_deadline) {
+        @autoreleasepool {
+          const auto interval =
+              std::chrono::duration<double>(kProbeInterval).count();
+          [[NSRunLoop currentRunLoop]
+              // blocking-ok: same command mode as above
+              runUntilDate:[NSDate dateWithTimeIntervalSinceNow:interval]];
+        }
+      }
+    }
+    // blocking-ok: same command mode as above
+    if (!AXIsProcessTrusted()) {
+      (void)PromptAccessibilityTrustWithOption();
+    }
+    while (std::chrono::steady_clock::now() < total_deadline) {
       // blocking-ok: same command mode as above
       if (CGPreflightScreenCaptureAccess() && AXIsProcessTrusted())
         return true;
@@ -377,20 +404,30 @@ void StartPermissionRegistrationInBackground() noexcept {
   // its own queue; the application keeps its event loop. Nothing here touches the main thread or NSApp.
   static dispatch_queue_t queue = dispatch_queue_create("to.aidesk.permission-registration", DISPATCH_QUEUE_SERIAL);
   dispatch_async(queue, ^{
+    const bool already_screen = CGPreflightScreenCaptureAccess();  // blocking-ok: own queue
+    const bool already_ax = AXIsProcessTrusted();  // blocking-ok: own queue
+    if (already_screen && already_ax) {
+      EmitEvent("permissions_ready");
+      return;
+    }
     EmitEvent("permission_registration_start");
-    (void)CGRequestScreenCaptureAccess();  // blocking-ok: own queue
-    const void* keys[] = {kAXTrustedCheckOptionPrompt};
-    const void* values[] = {kCFBooleanTrue};
-    CFDictionaryRef options = CFDictionaryCreate(kCFAllocatorDefault, keys, values, 1, &kCFTypeDictionaryKeyCallBacks,
-                                                 &kCFTypeDictionaryValueCallBacks);
-    if (options != nullptr) {
-      (void)AXIsProcessTrustedWithOptions(options);  // blocking-ok: own queue
-      CFRelease(options);
+    const auto total_deadline = std::chrono::steady_clock::now() + std::chrono::minutes(10);
+    const auto step1_candidate = std::chrono::steady_clock::now() + std::chrono::minutes(2);
+    const auto step1_deadline = step1_candidate < total_deadline ? step1_candidate : total_deadline;
+    // Step 1: Screen Recording first so Accessibility never overlaps on top of its system prompt.
+    if (!already_screen) {
+      (void)CGRequestScreenCaptureAccess();  // blocking-ok: own queue
+      while (!CGPreflightScreenCaptureAccess() && std::chrono::steady_clock::now() < step1_deadline) {  // blocking-ok: own queue
+        ::usleep(1000 * 1000);  // blocking-ok: own queue
+      }
+    }
+    // Step 2: Accessibility only after Screen Recording is granted or its bounded step wait ends.
+    if (!AXIsProcessTrusted()) {  // blocking-ok: own queue
+      (void)PromptAccessibilityTrustWithOption();
     }
     // Stay alive for the person to finish in System Settings ("Quit & Reopen" needs a live application), bounded so a forgotten
     // prompt cannot poll forever.
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::minutes(10);
-    while (std::chrono::steady_clock::now() < deadline) {
+    while (std::chrono::steady_clock::now() < total_deadline) {
       if (CGPreflightScreenCaptureAccess() && AXIsProcessTrusted()) {  // blocking-ok: own queue
         EmitEvent("permissions_ready");
         return;

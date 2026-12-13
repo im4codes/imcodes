@@ -18,6 +18,7 @@ export const LOCAL_PANEL_PAGE_SCRIPT = String.raw`
   var lastFocus = null;
   var listSignature = '';
   var permSignature = '';
+  var permGuideDismissed = false;
   var toastTimer = null;
   var remoteBusyCount = 0;
   var daemonBusyCount = 0;
@@ -200,7 +201,8 @@ export const LOCAL_PANEL_PAGE_SCRIPT = String.raw`
   function renderPermissions() {
     var card = $('permsCard');
     var permissions = state && state.permissions ? state.permissions : null;
-    var signature = JSON.stringify([permissions, locale]);
+    var daemonFda = state && state.daemonFullDiskAccess ? state.daemonFullDiskAccess : '';
+    var signature = JSON.stringify([permissions, daemonFda, permGuideDismissed, locale]);
     card.hidden = !permissions;
     $('topGrid').className = permissions ? 'top has-perms' : 'top';
     if (!permissions || signature === permSignature) return;
@@ -212,12 +214,58 @@ export const LOCAL_PANEL_PAGE_SCRIPT = String.raw`
       ['accessibility', 'permAccessibility', 'permHelpAccessibility'],
       ['fullDiskAccess', 'permDisk', 'permHelpDisk']
     ];
+    var activeIndex = -1;
+    var presentCount = 0;
+    var grantedCount = 0;
+    for (var idx = 0; idx < defs.length; idx += 1) {
+      var pVal = permissions[defs[idx][0]];
+      if (!pVal) continue;
+      presentCount += 1;
+      if (pVal === 'granted') grantedCount += 1;
+      else if (activeIndex === -1) activeIndex = idx;
+    }
+    var allGranted = presentCount > 0 && grantedCount === presentCount;
+    var badge = $('permGuideBadge');
+    var toggleBtn = $('permGuideToggleBtn');
+    var banner = $('permGuideBanner');
+    if (allGranted) {
+      badge.textContent = T('permGuideDone');
+      badge.className = 'chip perm-done';
+      badge.hidden = false;
+      toggleBtn.hidden = true;
+      banner.hidden = true;
+    } else if (activeIndex >= 0) {
+      var stepNum = 0;
+      for (var s = 0; s <= activeIndex; s += 1) if (permissions[defs[s][0]]) stepNum += 1;
+      badge.textContent = String(stepNum) + ' / ' + String(presentCount);
+      badge.className = 'chip';
+      badge.hidden = false;
+      toggleBtn.textContent = permGuideDismissed ? T('permGuideResume') : T('permGuideSkip');
+      toggleBtn.hidden = false;
+      toggleBtn.onclick = function () {
+        permGuideDismissed = !permGuideDismissed;
+        renderPermissions();
+      };
+      if (!permGuideDismissed) {
+        banner.textContent = T('permGuideStep', { n: stepNum, name: T(defs[activeIndex][1]) });
+        banner.hidden = false;
+      } else {
+        banner.hidden = true;
+      }
+    } else {
+      badge.hidden = true;
+      toggleBtn.hidden = true;
+      banner.hidden = true;
+    }
+    var stepCounter = 0;
     for (var i = 0; i < defs.length; i += 1) {
       var key = defs[i][0];
       var value = permissions[key];
       if (!value) continue;
+      stepCounter += 1;
       var ok = value === 'granted';
-      var row = el('div', ok ? 'perm ok' : 'perm bad');
+      var isActive = !permGuideDismissed && i === activeIndex;
+      var row = el('div', ok ? 'perm ok' : (isActive ? 'perm bad active' : 'perm bad'));
       var svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
       svg.setAttribute('viewBox', '0 0 24 24');
       svg.setAttribute('fill', 'none');
@@ -230,15 +278,18 @@ export const LOCAL_PANEL_PAGE_SCRIPT = String.raw`
         ? '<path d="M20 6L9 17l-5-5"/>'
         : '<path d="M12 9v4M12 17h.01"/><path d="M10.3 3.9L1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z"/>';
       row.appendChild(svg);
-      row.appendChild(el('div', 't', T(defs[i][1])));
+      row.appendChild(el('div', 't', String(stepCounter) + '. ' + T(defs[i][1])));
       row.appendChild(el('div', 's', ok ? T('permGranted') : value === 'denied' ? T('permDenied') : T('permUnknown')));
       if (!ok) {
-        var button = el('button', 'btn small', T('openSettings'));
+        var button = el('button', isActive ? 'btn small primary' : 'btn small', T('openSettings'));
         button.type = 'button';
         button.setAttribute('data-target', key);
         button.onclick = openSettings.bind(null, key);
         row.appendChild(button);
-        if (value === 'denied') row.appendChild(el('div', 'help', T(defs[i][2])));
+        if (value === 'denied' || isActive) row.appendChild(el('div', 'help', T(defs[i][2])));
+      }
+      if (key === 'fullDiskAccess' && daemonFda === 'denied') {
+        row.appendChild(el('div', 'help', T('permHelpNodeDisk')));
       }
       rows.appendChild(row);
     }

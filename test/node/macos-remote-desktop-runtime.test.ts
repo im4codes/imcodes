@@ -798,6 +798,62 @@ describe('macOS controlled-node remote-desktop runtime', () => {
     runtime.stop();
   });
 
+  it('reports real macOS accessibility denied (VIEW profile / readiness) and cached FDA probe states via remoteDesktopLocalExtras', async () => {
+    let now = 10_000;
+    let probeCalls = 0;
+    let nextFda: 'granted' | 'denied' = 'denied';
+    let nextDaemonFda: 'granted' | 'denied' = 'denied';
+    const options = macosRuntimeOptions(
+      [REMOTE_DESKTOP_CAPTURE_CAPABILITY.SCREEN, REMOTE_DESKTOP_ENCODER_CAPABILITY.VIDEOTOOLBOX, REMOTE_DESKTOP_PLATFORM_CAPABILITY.MACOS],
+      { screenRecording: true, encoder: true, accessibility: false, clipboard: false, disclosure: true },
+    );
+    const sockets: MockSocket[] = [];
+    const runtime = createControlledNodeRuntime({
+      serverUrl: 'https://im.example',
+      serverId: 'controlled-extras-1',
+      token: 'secret',
+      nodeRole: NODE_ROLE.CONTROLLED,
+    }, () => {
+      const socket = new MockSocket();
+      sockets.push(socket);
+      queueMicrotask(() => socket.open());
+      return socket;
+    }, {
+      platform: 'darwin',
+      arch: 'arm64',
+      now: () => now,
+      macosRemoteDesktopComponentsInstalled: async () => true,
+      macosRemoteDesktopWorker: options,
+      probeMacosPermissions: async () => {
+        probeCalls += 1;
+        return { fullDiskAccess: nextFda, daemonFullDiskAccess: nextDaemonFda };
+      },
+    });
+    runtime.start();
+    await vi.waitFor(() => expect(sockets).toHaveLength(1));
+    await vi.waitFor(() => expect(probeCalls).toBe(1));
+    const initial = runtime.remoteDesktopLocalExtras();
+    expect(initial.permissions).toEqual({
+      screenRecording: 'granted',
+      accessibility: 'denied',
+      fullDiskAccess: 'denied',
+    });
+    expect(initial.daemonFullDiskAccess).toBe('denied');
+    // Cached within 4s window.
+    expect(runtime.remoteDesktopLocalExtras().permissions?.fullDiskAccess).toBe('denied');
+    expect(probeCalls).toBe(1);
+
+    // Advance past 4s missing TTL -> next poll refreshes FDA asynchronously.
+    now += 5_000;
+    nextFda = 'granted';
+    nextDaemonFda = 'granted';
+    runtime.remoteDesktopLocalExtras();
+    await vi.waitFor(() => expect(probeCalls).toBe(2));
+    expect(runtime.remoteDesktopLocalExtras().permissions?.fullDiskAccess).toBe('granted');
+    expect(runtime.remoteDesktopLocalExtras().daemonFullDiskAccess).toBe('granted');
+    runtime.stop();
+  });
+
   it('restarts verified fallback components on explicit force request when worker is down, while truly uninstalled Macs stay installable on failure', async () => {
     const sockets: MockSocket[] = [];
     const options = macosRuntimeOptions([], { disclosure: true, accessibility: true });

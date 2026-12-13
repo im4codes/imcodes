@@ -407,6 +407,56 @@ describe('remote desktop local panel', () => {
     } finally { dom.window.close(); }
   });
 
+  it('guides through the 3 macOS permissions sequentially, auto-advances live, supports non-blocking skip/resume, and shows daemon node FDA hint', async () => {
+    let extras: Record<string, unknown> = {
+      permissions: { screenRecording: 'denied', accessibility: 'denied', fullDiskAccess: 'denied' },
+      daemonFullDiskAccess: 'denied',
+    };
+    const { dom } = await openPageInDom({ state: () => extras });
+    try {
+      await vi.waitFor(() => expect(byId(dom, 'permsCard').hidden).toBe(false));
+      const banner = byId(dom, 'permGuideBanner');
+      const badge = byId(dom, 'permGuideBadge');
+      const toggle = byId(dom, 'permGuideToggleBtn');
+      const rows = () => [...dom.window.document.querySelectorAll('.perm')];
+
+      expect(banner.hidden).toBe(false);
+      expect(banner.textContent).toContain('Step 1 of 3');
+      expect(banner.textContent).toContain('Screen recording');
+      expect(badge.textContent).toBe('1 / 3');
+      expect(rows()[0]!.classList.contains('active')).toBe(true);
+      expect(rows()[1]!.classList.contains('active')).toBe(false);
+      expect(dom.window.document.body.textContent).toContain('Background daemon runtime (node) also needs Full Disk Access');
+
+      toggle.click();
+      expect(banner.hidden).toBe(true);
+      expect(rows()[0]!.classList.contains('active')).toBe(false);
+      expect(toggle.textContent).toBe('Continue setup');
+      toggle.click();
+      expect(banner.hidden).toBe(false);
+      expect(rows()[0]!.classList.contains('active')).toBe(true);
+
+      extras = { permissions: { screenRecording: 'granted', accessibility: 'denied', fullDiskAccess: 'denied' } };
+      await vi.waitFor(() => expect(banner.textContent).toContain('Step 2 of 3'), { timeout: 3_000 });
+      expect(banner.textContent).toContain('Accessibility');
+      expect(badge.textContent).toBe('2 / 3');
+      expect(rows()[1]!.classList.contains('active')).toBe(true);
+
+      extras = { permissions: { screenRecording: 'granted', accessibility: 'granted', fullDiskAccess: 'denied' } };
+      await vi.waitFor(() => expect(banner.textContent).toContain('Step 3 of 3'), { timeout: 3_000 });
+      expect(banner.textContent).toContain('Full Disk Access');
+      expect(badge.textContent).toBe('3 / 3');
+      expect(rows()[2]!.classList.contains('active')).toBe(true);
+
+      extras = { permissions: { screenRecording: 'granted', accessibility: 'granted', fullDiskAccess: 'granted' } };
+      await vi.waitFor(() => expect(badge.textContent).toBe('All permissions ready'), { timeout: 3_000 });
+      expect(banner.hidden).toBe(true);
+      expect(toggle.hidden).toBe(true);
+    } finally {
+      dom.window.close();
+    }
+  });
+
   it('follows the system language, lets the person pick another that sticks, and "Follow system" goes back', async () => {
     const { dom, storage } = await openPageInDom({ languages: ['de-DE', 'zh-Hant-TW', 'en'] });
     try {
