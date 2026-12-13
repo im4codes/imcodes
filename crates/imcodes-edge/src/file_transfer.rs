@@ -2047,14 +2047,21 @@ async fn resolve_effective_directory_home() -> Option<PathBuf> {
 const FILE_BROWSER_FILTER_MAX_QUERY_CHARS: usize = 256;
 
 fn is_combining_mark(ch: char) -> bool {
+    use icu_properties::props::GeneralCategory;
     matches!(
-        ch,
-        '\u{0300}'..='\u{036F}'
-            | '\u{1AB0}'..='\u{1AFF}'
-            | '\u{1DC0}'..='\u{1DFF}'
-            | '\u{20D0}'..='\u{20FF}'
-            | '\u{FE20}'..='\u{FE2F}'
+        icu_properties::CodePointMapData::<GeneralCategory>::new().get(ch),
+        GeneralCategory::NonspacingMark
+            | GeneralCategory::SpacingMark
+            | GeneralCategory::EnclosingMark
     )
+}
+
+fn fold_fullwidth_ascii_char(ch: char) -> char {
+    match ch {
+        '\u{3000}' => ' ',
+        '\u{FF01}'..='\u{FF5E}' => char::from_u32((ch as u32) - 0xFEE0).unwrap_or(ch),
+        _ => ch,
+    }
 }
 
 fn parse_file_browser_filter(query: &str) -> Vec<String> {
@@ -2084,7 +2091,11 @@ fn file_browser_name_matches(name: &str, terms: &[String]) -> bool {
 
 fn fold_base_name(name: &str) -> String {
     let nfd = icu_normalizer::DecomposingNormalizerBorrowed::new_nfd().normalize(name);
-    let stripped: String = nfd.chars().filter(|c| !is_combining_mark(*c)).collect();
+    let stripped: String = nfd
+        .chars()
+        .filter(|c| !is_combining_mark(*c))
+        .map(fold_fullwidth_ascii_char)
+        .collect();
     // Strip combining marks again after lowercasing (e.g. 'İ' -> "i\u{0307}") so
     // base-level collation parity matches Intl.Collator(..., { sensitivity: 'base' }).
     stripped
@@ -2094,40 +2105,73 @@ fn fold_base_name(name: &str) -> String {
         .collect()
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CollationUnit<'a> {
-    Digits(&'a str),
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CollationUnit {
+    Digits(String),
     Char(char),
 }
 
-fn next_collation_unit<'a>(s: &'a str, idx: &mut usize) -> Option<CollationUnit<'a>> {
-    let rem = s.get(*idx..)?;
-    if rem.is_empty() {
+fn unicode_decimal_digit(ch: char) -> Option<u8> {
+    if ch.is_ascii_digit() {
+        return Some((ch as u8) - b'0');
+    }
+    use icu_properties::props::GeneralCategory;
+    let gc = icu_properties::CodePointMapData::<GeneralCategory>::new();
+    if gc.get(ch) != GeneralCategory::DecimalNumber {
         return None;
     }
-    if rem.as_bytes()[0].is_ascii_digit() {
-        let start = *idx;
-        let bytes = s.as_bytes();
-        while *idx < bytes.len() && bytes[*idx].is_ascii_digit() {
-            *idx += 1;
+    // Every Unicode Decimal_Number (Nd) block is a contiguous 10-digit run 0..=9;
+    // even adjacent blocks (e.g. mathematical bold/sans/mono digits) keep mod-10 parity.
+    let mut start = ch as u32;
+    while start > 0 {
+        if let Some(prev) = char::from_u32(start - 1) {
+            if gc.get(prev) == GeneralCategory::DecimalNumber {
+                start -= 1;
+                continue;
+            }
         }
-        Some(CollationUnit::Digits(&s[start..*idx]))
+        break;
+    }
+    Some((((ch as u32) - start) % 10) as u8)
+}
+
+fn next_collation_unit(s: &str, idx: &mut usize) -> Option<CollationUnit> {
+    let rem = s.get(*idx..)?;
+    let mut chars = rem.chars();
+    let first = chars.next()?;
+    if let Some(first_digit) = unicode_decimal_digit(first) {
+        let mut digits = String::new();
+        digits.push((b'0' + first_digit) as char);
+        *idx += first.len_utf8();
+        while let Some(next_ch) = s[*idx..].chars().next() {
+            let Some(d) = unicode_decimal_digit(next_ch) else {
+                break;
+            };
+            digits.push((b'0' + d) as char);
+            *idx += next_ch.len_utf8();
+        }
+        Some(CollationUnit::Digits(digits))
     } else {
-        let ch = rem.chars().next()?;
-        *idx += ch.len_utf8();
-        Some(CollationUnit::Char(ch))
+        *idx += first.len_utf8();
+        Some(CollationUnit::Char(first))
     }
 }
 
 /// Primary rank matching `Intl.Collator('en', { numeric: true, sensitivity: 'base' })`:
-/// 0 = whitespace/punctuation/symbols, 1 = numeric digit run, 2 = alphabetic/letters.
+/// 0 = whitespace/punctuation/symbols, 1 = Decimal_Number digit runs,
+/// 2 = non-decimal Other_Number (`²`, `½`), 3 = alphabetic/letters (ASCII a..z first).
 fn char_primary_key(c: char) -> (u8, u32) {
+    use icu_properties::props::GeneralCategory;
     if c.is_alphabetic() {
         if c.is_ascii_lowercase() {
-            (2, c as u32)
+            (3, c as u32)
         } else {
-            (2, 0x100 + (c as u32))
+            (3, 0x100 + (c as u32))
         }
+    } else if icu_properties::CodePointMapData::<GeneralCategory>::new().get(c)
+        == GeneralCategory::OtherNumber
+    {
+        (2, c as u32)
     } else {
         let ascii_punct_rank = match c {
             ' ' => Some(0),
@@ -2187,7 +2231,7 @@ fn compare_file_browser_names(a: &str, b: &str) -> std::cmp::Ordering {
             (Some(_), None) => return Ordering::Greater,
             (Some(ua), Some(ub)) => {
                 let ord = match (ua, ub) {
-                    (CollationUnit::Digits(da), CollationUnit::Digits(db)) => {
+                    (CollationUnit::Digits(ref da), CollationUnit::Digits(ref db)) => {
                         let na = da.trim_start_matches('0');
                         let nb = db.trim_start_matches('0');
                         na.len().cmp(&nb.len()).then_with(|| na.cmp(nb))
@@ -5656,5 +5700,96 @@ mod tests {
         assert_eq!(compare_file_browser_names("00", "0"), std::cmp::Ordering::Greater);
         assert_eq!(compare_file_browser_names("Caf\u{00e9}", "cafe"), std::cmp::Ordering::Less);
         assert_eq!(compare_file_browser_names("caf\u{00e9}", "cafe"), std::cmp::Ordering::Greater);
+
+        // Counterexample (Round 3 P0): 513 entries a0..a510 + 报告１０.txt + 报告２.txt (fullwidth Nd digits),
+        // plus non-ASCII Nd scripts (Arabic-Indic, Devanagari, mixed ASCII+Unicode Nd) and OtherNumber ('²').
+        let mut trunc_fw: Vec<RawFdDirEntry> = (0..=510)
+            .map(|i| RawFdDirEntry {
+                name: format!("a{i}.txt"),
+                is_dir: false,
+                size: Some(100),
+                mtime_ms: Some(1_700_000_000_000),
+                birthtime_ms: None,
+            })
+            .collect();
+        trunc_fw.push(RawFdDirEntry {
+            name: "\u{62a5}\u{544a}\u{ff11}\u{ff10}.txt".to_string(), // 报告１０.txt
+            is_dir: false,
+            size: Some(100),
+            mtime_ms: Some(1_700_000_000_000),
+            birthtime_ms: None,
+        });
+        trunc_fw.push(RawFdDirEntry {
+            name: "\u{62a5}\u{544a}\u{ff12}.txt".to_string(), // 报告２.txt
+            is_dir: false,
+            size: Some(100),
+            mtime_ms: Some(1_700_000_000_000),
+            birthtime_ms: None,
+        });
+        trunc_fw.reverse();
+
+        build_and_send_directory_list_done(
+            "req-513-fw-name",
+            "/tmp/shared_sort_check",
+            &root,
+            trunc_fw.clone(),
+            false,
+            q_name.as_object(),
+            &tx,
+            &auth_rx,
+        );
+        let msg_fw_name = rx.recv().await.unwrap();
+        assert_eq!(msg_fw_name["truncated"], true);
+        let arr_fw_name = msg_fw_name["entries"].as_array().unwrap();
+        assert_eq!(arr_fw_name.len(), DIRECTORY_MAX_ENTRIES);
+        assert_eq!(arr_fw_name[510]["name"], "a510.txt");
+        assert_eq!(arr_fw_name[511]["name"], "\u{62a5}\u{544a}\u{ff12}.txt");
+
+        build_and_send_directory_list_done(
+            "req-513-fw-tie",
+            "/tmp/shared_sort_check",
+            &root,
+            trunc_fw,
+            false,
+            q_mtime_desc.as_object(),
+            &tx,
+            &auth_rx,
+        );
+        let msg_fw_tie = rx.recv().await.unwrap();
+        assert_eq!(msg_fw_tie["truncated"], true);
+        let arr_fw_tie = msg_fw_tie["entries"].as_array().unwrap();
+        assert_eq!(arr_fw_tie.len(), DIRECTORY_MAX_ENTRIES);
+        assert_eq!(arr_fw_tie[510]["name"], "a510.txt");
+        assert_eq!(arr_fw_tie[511]["name"], "\u{62a5}\u{544a}\u{ff12}.txt");
+
+        assert_eq!(
+            compare_file_browser_names("\u{62a5}\u{544a}\u{ff12}.txt", "\u{62a5}\u{544a}\u{ff11}\u{ff10}.txt"),
+            std::cmp::Ordering::Less
+        );
+        assert_eq!(
+            compare_file_browser_names("\u{62a5}\u{544a}2.txt", "\u{62a5}\u{544a}\u{ff11}\u{ff10}.txt"),
+            std::cmp::Ordering::Less
+        );
+        assert_eq!(
+            compare_file_browser_names("\u{62a5}\u{544a}\u{ff10}\u{ff12}.txt", "\u{62a5}\u{544a}2.txt"),
+            std::cmp::Ordering::Greater
+        );
+        // Arabic-Indic (U+0660..0669) and Devanagari (U+0966..096F) + mixed ASCII Nd
+        assert_eq!(
+            compare_file_browser_names("a\u{0662}.txt", "a\u{0661}\u{0660}.txt"),
+            std::cmp::Ordering::Less
+        );
+        assert_eq!(
+            compare_file_browser_names("a2.txt", "a\u{0661}\u{0660}.txt"),
+            std::cmp::Ordering::Less
+        );
+        assert_eq!(
+            compare_file_browser_names("a\u{0968}.txt", "a\u{0967}\u{0966}.txt"),
+            std::cmp::Ordering::Less
+        );
+        // Fullwidth Latin and Other_Number ('²') match Intl.Collator('en')
+        assert_eq!(compare_file_browser_names("fullwidth\u{ff21}", "fullwidthb"), std::cmp::Ordering::Less);
+        assert_eq!(compare_file_browser_names("a\u{00b2}", "a10"), std::cmp::Ordering::Greater);
+        assert_eq!(compare_file_browser_names("a\u{00b2}", "aa"), std::cmp::Ordering::Less);
     }
 }

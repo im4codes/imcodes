@@ -24,6 +24,7 @@ hex = "0.4"
 base64 = "0.22"
 url = "2"
 icu_normalizer = { version = "2.4", default-features = false, features = ["compiled_data"] }
+icu_properties = { version = "2.4", default-features = false, features = ["compiled_data"] }
 uuid = { version = "1", features = ["v4"] }
 ed25519-dalek = { version = "2", features = ["rand_core", "pkcs8"] }
 x25519-dalek = { version = "2", features = ["static_secrets"] }
