@@ -17,9 +17,20 @@ import {
 
 const providers = new Map<string, TransportProvider>();
 const providerOps = new Map<string, Promise<void>>();
+const sharedProviders = new WeakSet<TransportProvider>();
+const PROBE_CONNECT_ABORT_DISCONNECT_BOUND_MS = 2_000;
+
+export interface EnsureProviderConnectedOptions {
+  signal?: AbortSignal;
+  /** True when connecting purely for a speculative probe (e.g. Welcome bootstrap). */
+  probe?: boolean;
+}
+
 interface PendingEnsureEntry {
   promise: Promise<TransportProvider>;
   waiters: number;
+  sharedWaiters: number;
+  connectAbort?: AbortController;
 }
 const pendingEnsureConnects = new Map<string, PendingEnsureEntry>();
 
@@ -59,10 +70,15 @@ export function getAllProviders(): TransportProvider[] {
 export async function ensureProviderConnected(
   id: string,
   config: ProviderConfig = {},
-  options?: { signal?: AbortSignal },
+  options?: EnsureProviderConnectedOptions,
 ): Promise<TransportProvider> {
+  const isProbe = options?.probe === true;
   if (!providerOps.has(id) && providers.has(id)) {
-    return providers.get(id)!;
+    const existing = providers.get(id)!;
+    if (!isProbe) {
+      sharedProviders.add(existing);
+    }
+    return existing;
   }
   const signal = options?.signal;
   if (signal?.aborted) {
@@ -70,7 +86,7 @@ export async function ensureProviderConnected(
   }
   let entry = pendingEnsureConnects.get(id);
   if (!entry) {
-    const created: PendingEnsureEntry = { promise: null!, waiters: 0 };
+    const created: PendingEnsureEntry = { promise: null!, waiters: 0, sharedWaiters: 0 };
     const pending = runSerialized(id, async () => {
       if (created.waiters <= 0) {
         if (pendingEnsureConnects.get(id) === created) {
@@ -79,10 +95,26 @@ export async function ensureProviderConnected(
         throw new Error(`Provider ensure superseded before connect: ${id}`);
       }
       const current = providers.get(id);
-      if (current) return current;
-      await connectProviderUnlocked(id, config);
+      if (current) {
+        if (created.sharedWaiters > 0) {
+          sharedProviders.add(current);
+        }
+        return current;
+      }
+      const connectAbort = new AbortController();
+      created.connectAbort = connectAbort;
+      if (created.waiters <= 0) {
+        connectAbort.abort();
+      }
+      await connectProviderUnlocked(id, config, {
+        signal: connectAbort.signal,
+        markShared: () => created.sharedWaiters > 0,
+      });
       const connected = providers.get(id);
       if (!connected) throw new Error(`Provider failed to connect: ${id}`);
+      if (created.sharedWaiters > 0) {
+        sharedProviders.add(connected);
+      }
       return connected;
     }).finally(() => {
       if (pendingEnsureConnects.get(id) === created) {
@@ -98,11 +130,21 @@ export async function ensureProviderConnected(
 
   const activeEntry = entry;
   activeEntry.waiters += 1;
+  if (!isProbe) {
+    activeEntry.sharedWaiters += 1;
+  }
   if (!signal) {
     try {
-      return await activeEntry.promise;
+      const resolved = await activeEntry.promise;
+      if (!isProbe) {
+        sharedProviders.add(resolved);
+      }
+      return resolved;
     } finally {
       activeEntry.waiters = Math.max(0, activeEntry.waiters - 1);
+      if (!isProbe) {
+        activeEntry.sharedWaiters = Math.max(0, activeEntry.sharedWaiters - 1);
+      }
     }
   }
 
@@ -113,8 +155,14 @@ export async function ensureProviderConnected(
       settled = true;
       signal.removeEventListener('abort', onAbort);
       activeEntry.waiters = Math.max(0, activeEntry.waiters - 1);
-      if (activeEntry.waiters === 0 && pendingEnsureConnects.get(id) === activeEntry) {
-        pendingEnsureConnects.delete(id);
+      if (!isProbe) {
+        activeEntry.sharedWaiters = Math.max(0, activeEntry.sharedWaiters - 1);
+      }
+      if (activeEntry.waiters === 0) {
+        if (pendingEnsureConnects.get(id) === activeEntry) {
+          pendingEnsureConnects.delete(id);
+        }
+        activeEntry.connectAbort?.abort();
       }
       reject(new Error(`Provider ensure aborted: ${id}`));
     };
@@ -125,6 +173,10 @@ export async function ensureProviderConnected(
         settled = true;
         signal.removeEventListener('abort', onAbort);
         activeEntry.waiters = Math.max(0, activeEntry.waiters - 1);
+        if (!isProbe) {
+          activeEntry.sharedWaiters = Math.max(0, activeEntry.sharedWaiters - 1);
+          sharedProviders.add(provider);
+        }
         resolve(provider);
       },
       (err) => {
@@ -132,26 +184,112 @@ export async function ensureProviderConnected(
         settled = true;
         signal.removeEventListener('abort', onAbort);
         activeEntry.waiters = Math.max(0, activeEntry.waiters - 1);
+        if (!isProbe) {
+          activeEntry.sharedWaiters = Math.max(0, activeEntry.sharedWaiters - 1);
+        }
         reject(err);
       },
     );
   });
 }
 
-async function connectProviderUnlocked(id: string, config: ProviderConfig): Promise<void> {
+async function boundedPromise(promise: Promise<unknown>, timeoutMs?: number): Promise<void> {
+  if (!(timeoutMs && timeoutMs > 0)) {
+    await promise;
+    return;
+  }
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  try {
+    await Promise.race([
+      promise,
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, timeoutMs);
+        timer.unref?.();
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+async function raceConnectAbort<T>(
+  promise: Promise<T>,
+  signal: AbortSignal | undefined,
+  onAbort: () => Error,
+): Promise<T> {
+  if (!signal) return await promise;
+  if (signal.aborted) {
+    throw onAbort();
+  }
+  return await new Promise<T>((resolve, reject) => {
+    const handleAbort = () => {
+      signal.removeEventListener('abort', handleAbort);
+      reject(onAbort());
+    };
+    signal.addEventListener('abort', handleAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener('abort', handleAbort);
+        resolve(value);
+      },
+      (err) => {
+        signal.removeEventListener('abort', handleAbort);
+        reject(err);
+      },
+    );
+  });
+}
+
+async function connectProviderUnlocked(
+  id: string,
+  config: ProviderConfig,
+  opts?: { signal?: AbortSignal; markShared?: () => boolean },
+): Promise<void> {
+  if (opts?.signal?.aborted) {
+    throw new Error(`Provider ensure aborted: ${id}`);
+  }
   // If already connected, disconnect first
   if (providers.has(id)) {
     await disconnectProviderUnlocked(id);
   }
+  if (opts?.signal?.aborted) {
+    throw new Error(`Provider ensure aborted: ${id}`);
+  }
 
   const provider = await createProvider(id, config);
+  if (opts?.signal?.aborted) {
+    await boundedPromise(Promise.resolve(provider.disconnect()).catch(() => {}), PROBE_CONNECT_ABORT_DISCONNECT_BOUND_MS);
+    throw new Error(`Provider ensure aborted: ${id}`);
+  }
+  let connectSettled = false;
+  const connectPromise = Promise.resolve(provider.connect(config)).finally(() => {
+    connectSettled = true;
+  });
   try {
-    await provider.connect(config);
+    await raceConnectAbort(connectPromise, opts?.signal, () => {
+      if (!connectSettled) {
+        void Promise.resolve(provider.disconnect()).catch(() => {});
+        void connectPromise.then(
+          () => Promise.resolve(provider.disconnect()).catch(() => {}),
+          () => {},
+        );
+      }
+      return new Error(`Provider ensure aborted: ${id}`);
+    });
+    if (opts?.signal?.aborted) {
+      throw new Error(`Provider ensure aborted: ${id}`);
+    }
   } catch (err) {
-    await provider.disconnect().catch(() => {});
+    await boundedPromise(
+      Promise.resolve(provider.disconnect()).catch(() => {}),
+      opts?.signal?.aborted ? PROBE_CONNECT_ABORT_DISCONNECT_BOUND_MS : undefined,
+    );
     throw err;
   }
   clearProviderRetiring(provider);
+  if (opts?.markShared?.() ?? true) {
+    sharedProviders.add(provider);
+  }
   providers.set(id, provider);
   // A reconnected provider may now be able to do what it could not before.
   clearTransportRestoreBackoffForProvider(id);
@@ -208,6 +346,26 @@ export function disconnectProvider(id: string): Promise<void> {
   // see the post-disconnect boundary rather than reusing a about-to-be-disconnected handle.
   pendingEnsureConnects.delete(id);
   return runSerialized(id, () => disconnectProviderUnlocked(id));
+}
+
+/**
+ * Disconnects a probe-created provider instance ONLY if it is still the registered instance
+ * for `id` AND has not been acquired by any non-probe caller (`sharedProviders`).
+ */
+export function disconnectOwnedProbeProvider(
+  id: string,
+  expectedProvider: Pick<TransportProvider, 'listModels'>,
+): Promise<void> {
+  return runSerialized(id, async () => {
+    const current = providers.get(id);
+    if (!current || current !== (expectedProvider as TransportProvider)) {
+      return;
+    }
+    if (sharedProviders.has(current)) {
+      return;
+    }
+    await disconnectProviderUnlocked(id);
+  });
 }
 
 export async function disconnectAll(): Promise<void> {

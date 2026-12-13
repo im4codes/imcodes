@@ -3737,4 +3737,192 @@ describe('opencode-cli transport discovery, classification, and guards', () => {
     },
     45_000,
   );
+
+  it('handles concurrent listModels() fallback without null-delegate deref and prevents disconnect()/fallback resurrection or embedded listModels deadlock', async () => {
+    const root = mkTemp();
+    const binDir = join(root, 'concurrent-bin');
+    mkdirSync(binDir, { recursive: true });
+    makeFakeExecutable(binDir, 'opencode', '#!/bin/sh\necho "1.18.4"\n');
+    const savedPath = process.env.PATH;
+    const savedTransport = process.env.IMCODES_OPENCODE_TRANSPORT;
+    const savedBin = process.env.OPENCODE_BIN;
+    const savedSdkStart = openCodeSdkRuntimeHooks.start;
+    process.env.PATH = `${binDir}:${savedPath ?? ''}`;
+    delete process.env.IMCODES_OPENCODE_TRANSPORT;
+    delete process.env.OPENCODE_BIN;
+    resetOpenCodeCliCache();
+
+    try {
+      // A) Concurrent listModels(true) calls sharing one delayed failing v1 catalog must fall back once and return identical embedded models
+      const v1ServerCloseA = vi.fn(async () => {});
+      openCodeV1RuntimeHooks.start = vi.fn(async (opts) => {
+        const q = createAsyncQueue<Record<string, any>>();
+        opts.signal.addEventListener('abort', q.close, { once: true });
+        return {
+          client: {
+            session: {
+              create: vi.fn(async () => ({ data: { id: 's-unused' } })),
+              get: vi.fn(async () => ({ data: { id: 's-unused' } })),
+              list: vi.fn(async () => ({ data: [] })),
+              message: vi.fn(async () => ({ data: null })),
+              messages: vi.fn(async () => ({ data: [] })),
+              prompt: vi.fn(async () => ({ data: {} })),
+              promptAsync: vi.fn(async () => ({ data: undefined })),
+              abort: vi.fn(async () => ({ data: true })),
+            },
+            provider: {
+              list: vi.fn(() => new Promise((resolve) => {
+                setTimeout(() => resolve({ data: { connected: [], default: {}, all: [] } }), 25);
+              })),
+            },
+            event: { subscribe: vi.fn(async () => ({ stream: q.stream })) },
+            postSessionIdPermissionsPermissionId: vi.fn(async () => ({ data: true })),
+          } as any,
+          server: { url: 'http://127.0.0.1:42071', close: v1ServerCloseA },
+        };
+      });
+
+      const concProvider = new OpenCodeSdkProvider();
+      await concProvider.connect({ cwd: root } as any);
+
+      let embeddedStartCount = 0;
+      const embeddedServerCloseA = vi.fn(async () => {});
+      openCodeSdkRuntimeHooks.start = vi.fn(async () => {
+        embeddedStartCount += 1;
+        return {
+          client: {
+            provider: { list: vi.fn(async () => ({ data: [{ id: 'opencode', name: 'OpenCode', activation: 'enabled' }] })) },
+            model: {
+              list: vi.fn(async () => ({ data: [{ providerID: 'opencode', modelID: 'big-pickle', name: 'Big Pickle', enabled: true, type: 'chat' }] })),
+              default: vi.fn(async () => ({ data: { providerID: 'opencode', modelID: 'big-pickle' } })),
+            },
+            event: { subscribe: vi.fn(async () => ({ stream: createAsyncQueue<Record<string, any>>().stream })) },
+          } as any,
+          server: { url: 'http://127.0.0.1:42072', close: embeddedServerCloseA },
+        };
+      });
+
+      const [r1, r2] = await Promise.all([concProvider.listModels(true), concProvider.listModels(true)]);
+      expect(r1.isAuthenticated).toBe(true);
+      expect(r1.models.map((m) => m.id)).toEqual(['opencode/big-pickle']);
+      expect(r2).toEqual(r1);
+      expect(embeddedStartCount).toBe(1);
+      expect(v1ServerCloseA).toHaveBeenCalledTimes(1);
+      await concProvider.disconnect();
+      expect(embeddedServerCloseA).toHaveBeenCalledTimes(1);
+
+      // B) disconnect() arriving while v1 teardown is in-flight must NOT allow fallbackFromV1CliToEmbedded to resurrect lifecycleAbort/runtime
+      openCodeSdkRuntimeHooks.start = savedSdkStart;
+      resetOpenCodeCliCache();
+      let resolveV1Disconnect!: () => void;
+      const v1DisconnectGate = new Promise<void>((resolve) => { resolveV1Disconnect = resolve; });
+      openCodeV1RuntimeHooks.start = vi.fn(async (opts) => {
+        const q = createAsyncQueue<Record<string, any>>();
+        opts.signal.addEventListener('abort', q.close, { once: true });
+        return {
+          client: {
+            session: {
+              create: vi.fn(async () => ({ data: { id: 's-unused' } })),
+              get: vi.fn(async () => ({ data: { id: 's-unused' } })),
+              list: vi.fn(async () => ({ data: [] })),
+              message: vi.fn(async () => ({ data: null })),
+              messages: vi.fn(async () => ({ data: [] })),
+              prompt: vi.fn(async () => ({ data: {} })),
+              promptAsync: vi.fn(async () => ({ data: undefined })),
+              abort: vi.fn(async () => ({ data: true })),
+            },
+            provider: {
+              list: vi.fn(async () => ({ data: { connected: [], default: {}, all: [] } })),
+            },
+            event: { subscribe: vi.fn(async () => ({ stream: q.stream })) },
+            postSessionIdPermissionsPermissionId: vi.fn(async () => ({ data: true })),
+          } as any,
+          server: { url: 'http://127.0.0.1:42073', close: vi.fn(async () => v1DisconnectGate) },
+        };
+      });
+
+      const raceProvider = new OpenCodeSdkProvider();
+      await raceProvider.connect({ cwd: root } as any);
+
+      const embeddedStartAfterDisconnect = vi.fn(async () => {
+        throw new Error('embedded fallback must NOT start after disconnect');
+      });
+      openCodeSdkRuntimeHooks.start = embeddedStartAfterDisconnect;
+
+      const listWhileDisconnecting = raceProvider.listModels(true);
+      await Promise.resolve();
+      const disconnectPromise = raceProvider.disconnect();
+      resolveV1Disconnect();
+      await disconnectPromise;
+      const postDisconnectList = await listWhileDisconnecting;
+      expect(embeddedStartAfterDisconnect).not.toHaveBeenCalled();
+      expect(postDisconnectList.models).toEqual([]);
+
+      // C) disconnect() while fallback listEmbeddedModels() is hung must abort & close server cleanly without deadlock
+      openCodeSdkRuntimeHooks.start = savedSdkStart;
+      resetOpenCodeCliCache();
+      openCodeV1RuntimeHooks.start = vi.fn(async (opts) => {
+        const q = createAsyncQueue<Record<string, any>>();
+        opts.signal.addEventListener('abort', q.close, { once: true });
+        return {
+          client: {
+            session: {
+              create: vi.fn(async () => ({ data: { id: 's-unused' } })),
+              get: vi.fn(async () => ({ data: { id: 's-unused' } })),
+              list: vi.fn(async () => ({ data: [] })),
+              message: vi.fn(async () => ({ data: null })),
+              messages: vi.fn(async () => ({ data: [] })),
+              prompt: vi.fn(async () => ({ data: {} })),
+              promptAsync: vi.fn(async () => ({ data: undefined })),
+              abort: vi.fn(async () => ({ data: true })),
+            },
+            provider: {
+              list: vi.fn(async () => ({ data: { connected: [], default: {}, all: [] } })),
+            },
+            event: { subscribe: vi.fn(async () => ({ stream: q.stream })) },
+            postSessionIdPermissionsPermissionId: vi.fn(async () => ({ data: true })),
+          } as any,
+          server: { url: 'http://127.0.0.1:42074', close: vi.fn(async () => {}) },
+        };
+      });
+
+      const hungProvider = new OpenCodeSdkProvider();
+      await hungProvider.connect({ cwd: root } as any);
+
+      let notifyEmbeddedCatalogEntered!: () => void;
+      const embeddedCatalogEntered = new Promise<void>((resolve) => { notifyEmbeddedCatalogEntered = resolve; });
+      const hungEmbeddedClose = vi.fn(async () => {});
+      openCodeSdkRuntimeHooks.start = vi.fn(async () => ({
+        client: {
+          provider: {
+            list: vi.fn(() => {
+              notifyEmbeddedCatalogEntered();
+              return new Promise(() => {});
+            }),
+          },
+          model: { list: vi.fn(() => new Promise(() => {})), default: vi.fn(async () => ({ data: null })) },
+          event: { subscribe: vi.fn(async () => ({ stream: createAsyncQueue<Record<string, any>>().stream })) },
+        } as any,
+        server: { url: 'http://127.0.0.1:42075', close: hungEmbeddedClose },
+      }));
+
+      const hungListPromise = hungProvider.listModels(true);
+      await embeddedCatalogEntered;
+      const tDisc = Date.now();
+      await hungProvider.disconnect();
+      expect(Date.now() - tDisc).toBeLessThan(1_000);
+      expect(hungEmbeddedClose).toHaveBeenCalledTimes(1);
+      const settledList = await hungListPromise;
+      expect(settledList.isAuthenticated).toBe(false);
+    } finally {
+      openCodeSdkRuntimeHooks.start = savedSdkStart;
+      if (savedPath !== undefined) process.env.PATH = savedPath;
+      else delete process.env.PATH;
+      if (savedTransport !== undefined) process.env.IMCODES_OPENCODE_TRANSPORT = savedTransport;
+      else delete process.env.IMCODES_OPENCODE_TRANSPORT;
+      if (savedBin !== undefined) process.env.OPENCODE_BIN = savedBin;
+      else delete process.env.OPENCODE_BIN;
+      resetOpenCodeCliCache();
+    }
+  });
 });

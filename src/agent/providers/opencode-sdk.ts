@@ -2626,11 +2626,35 @@ export class OpenCodeSdkProvider implements TransportProvider, InteractiveQuesti
       && isEmbeddedOpenCodeRuntimeSupported();
   }
 
+  private async raceWithAbort<T>(promise: Promise<T>, signal?: AbortSignal, errorMessage = 'OpenCode operation aborted'): Promise<T> {
+    if (!signal) return await promise;
+    if (signal.aborted) {
+      throw providerError(PROVIDER_ERROR_CODES.CANCELLED, errorMessage, true);
+    }
+    return await new Promise<T>((resolve, reject) => {
+      const onAbort = () => {
+        signal.removeEventListener('abort', onAbort);
+        reject(providerError(PROVIDER_ERROR_CODES.CANCELLED, errorMessage, true));
+      };
+      signal.addEventListener('abort', onAbort, { once: true });
+      promise.then(
+        (value) => {
+          signal.removeEventListener('abort', onAbort);
+          resolve(value);
+        },
+        (err) => {
+          signal.removeEventListener('abort', onAbort);
+          reject(err);
+        },
+      );
+    });
+  }
+
   private async connectEmbeddedOrV2Runtime(config: ProviderConfig, abort: AbortController): Promise<void> {
     const port = positiveNumber(config.port) || 0;
     const timeout = positiveNumber(config.startupTimeoutMs) || 10_000;
     try {
-      const started = await this.startConfiguredRuntime({
+      const startPromise = this.startConfiguredRuntime({
         hostname: LOOPBACK_HOST,
         port,
         timeout,
@@ -2640,12 +2664,21 @@ export class OpenCodeSdkProvider implements TransportProvider, InteractiveQuesti
         hostGroupKey: this.hostGroupKey,
         ...(this.databasePath ? { databasePath: this.databasePath } : {}),
       });
+      void startPromise.then(
+        (startedLate) => {
+          if (abort.signal.aborted || this.lifecycleAbort !== abort) {
+            void Promise.resolve(startedLate.server.close()).catch(() => {});
+          }
+        },
+        () => {},
+      );
+      const started = await this.raceWithAbort(startPromise, abort.signal, 'OpenCode connect cancelled');
       const url = new URL(started.server.url);
       if (!isLoopbackHostname(url.hostname)) {
         await Promise.resolve(started.server.close()).catch(() => {});
         throw providerError(PROVIDER_ERROR_CODES.CONFIG_ERROR, 'OpenCode SDK server did not bind to loopback', false);
       }
-      if (abort.signal.aborted) {
+      if (abort.signal.aborted || this.lifecycleAbort !== abort) {
         await Promise.resolve(started.server.close()).catch(() => {});
         throw providerError(PROVIDER_ERROR_CODES.CANCELLED, 'OpenCode connect cancelled', true);
       }
@@ -2659,6 +2692,7 @@ export class OpenCodeSdkProvider implements TransportProvider, InteractiveQuesti
       this.client = null;
       if (
         !abort.signal.aborted
+        && this.lifecycleAbort === abort
         && this.transportResolution?.mode === OPENCODE_TRANSPORT_MODES.V2_CLI
         && this.canFallbackFromCliToEmbedded()
       ) {
@@ -2676,9 +2710,15 @@ export class OpenCodeSdkProvider implements TransportProvider, InteractiveQuesti
     }
   }
 
-  private async fallbackFromV1CliToEmbedded(config: ProviderConfig): Promise<ProviderModelList | null> {
+  private async fallbackFromV1CliToEmbedded(
+    config: ProviderConfig,
+    expectedAbort: AbortController | null,
+  ): Promise<ProviderModelList | null> {
     if (this.v1ToEmbeddedFallbackPromise) {
       return await this.v1ToEmbeddedFallbackPromise;
+    }
+    if (!expectedAbort || expectedAbort.signal.aborted || this.lifecycleAbort !== expectedAbort) {
+      return null;
     }
     const task = (async (): Promise<ProviderModelList | null> => {
       const v1 = this.v1Delegate;
@@ -2688,16 +2728,21 @@ export class OpenCodeSdkProvider implements TransportProvider, InteractiveQuesti
         this.delegateDisposers = [];
         await v1.disconnect().catch(() => {});
       }
-      if (this.lifecycleAbort?.signal.aborted || !this.canFallbackFromCliToEmbedded()) {
+      if (
+        expectedAbort.signal.aborted
+        || this.lifecycleAbort !== expectedAbort
+        || !this.canFallbackFromCliToEmbedded()
+      ) {
         return null;
       }
       logger.warn({ provider: this.id }, 'OpenCode v1 CLI listModels unusable/timed out in auto mode; falling back to embedded @opencode/sdk');
       this.transportResolution = { mode: OPENCODE_TRANSPORT_MODES.EMBEDDED, reason: 'cli-list-models-fallback' };
-      const abort = this.lifecycleAbort ?? new AbortController();
-      this.lifecycleAbort = abort;
       try {
-        await this.connectEmbeddedOrV2Runtime(config, abort);
-        return await this.listEmbeddedModels(true);
+        await this.connectEmbeddedOrV2Runtime(config, expectedAbort);
+        if (expectedAbort.signal.aborted || this.lifecycleAbort !== expectedAbort) {
+          return null;
+        }
+        return await this.listEmbeddedModels(true, expectedAbort.signal);
       } catch (err) {
         logger.warn({ provider: this.id, err }, 'OpenCode embedded fallback connect failed after v1-cli teardown');
         return null;
@@ -2741,7 +2786,7 @@ export class OpenCodeSdkProvider implements TransportProvider, InteractiveQuesti
         this.v1Delegate = v1;
         try {
           await v1.connect(config, abort.signal);
-          if (abort.signal.aborted) {
+          if (abort.signal.aborted || this.lifecycleAbort !== abort) {
             await v1.disconnect().catch(() => {});
             throw providerError(PROVIDER_ERROR_CODES.CANCELLED, 'OpenCode v1 CLI connect cancelled', true);
           }
@@ -2751,7 +2796,7 @@ export class OpenCodeSdkProvider implements TransportProvider, InteractiveQuesti
           for (const dispose of this.delegateDisposers) dispose();
           this.delegateDisposers = [];
           await v1.disconnect().catch(() => {});
-          if (!abort.signal.aborted && this.canFallbackFromCliToEmbedded()) {
+          if (!abort.signal.aborted && this.lifecycleAbort === abort && this.canFallbackFromCliToEmbedded()) {
             logger.warn({ provider: this.id, error }, 'OpenCode v1 CLI connect failed in auto mode; falling back to embedded @opencode/sdk');
             this.transportResolution = { mode: OPENCODE_TRANSPORT_MODES.EMBEDDED, reason: 'cli-connect-failed-fallback' };
             await this.connectEmbeddedOrV2Runtime(config, abort);
@@ -2785,6 +2830,12 @@ export class OpenCodeSdkProvider implements TransportProvider, InteractiveQuesti
       await inflight.catch(() => {});
     }
     await v1DisconnectWhileConnecting;
+    const fallbackServer = this.server;
+    if (fallbackServer) {
+      this.server = null;
+      this.client = null;
+      await Promise.resolve(fallbackServer.close()).catch(() => {});
+    }
     if (this.embeddedFallbackConnectPromise) {
       await this.embeddedFallbackConnectPromise.catch(() => {});
     }
@@ -3818,36 +3869,63 @@ export class OpenCodeSdkProvider implements TransportProvider, InteractiveQuesti
     if (this.v1ToEmbeddedFallbackPromise) {
       const pendingFallback = await this.v1ToEmbeddedFallbackPromise;
       if (pendingFallback) return pendingFallback;
+      if (this.lifecycleAbort?.signal.aborted) {
+        return { models: [], isAuthenticated: false, error: 'OpenCode model lookup aborted' };
+      }
     }
-    if (this.v1Delegate) {
-      const v1List = await this.v1Delegate.listModels(force);
+    const v1 = this.v1Delegate;
+    const abort = this.lifecycleAbort;
+    if (v1) {
+      const v1List = await v1.listModels(force);
+      if (abort?.signal.aborted || this.lifecycleAbort !== abort) {
+        return v1List;
+      }
+      if (this.v1ToEmbeddedFallbackPromise) {
+        const pendingFallback = await this.v1ToEmbeddedFallbackPromise;
+        return pendingFallback ?? v1List;
+      }
+      if (this.v1Delegate !== v1) {
+        if (!this.v1Delegate && this.client && this.server) {
+          return await this.listEmbeddedModels(force, abort?.signal);
+        }
+        return v1List;
+      }
       if (
         (!v1List.isAuthenticated || v1List.models.length === 0 || Boolean(v1List.error))
         && this.sessions.size === 0
-        && !this.v1Delegate.hasActiveSessions()
-        && !this.lifecycleAbort?.signal.aborted
+        && !v1.hasActiveSessions()
         && this.canFallbackFromCliToEmbedded()
       ) {
-        const embeddedList = await this.fallbackFromV1CliToEmbedded({ ...this.connectConfig });
+        const embeddedList = await this.fallbackFromV1CliToEmbedded({ ...this.connectConfig }, abort);
         if (embeddedList) return embeddedList;
       }
       return v1List;
     }
-    return await this.listEmbeddedModels(force);
+    return await this.listEmbeddedModels(force, abort?.signal);
   }
 
-  private async listEmbeddedModels(force = false): Promise<ProviderModelList> {
+  private async listEmbeddedModels(force = false, signal?: AbortSignal): Promise<ProviderModelList> {
+    if (signal?.aborted) {
+      return { models: [], isAuthenticated: false, error: 'OpenCode model lookup aborted' };
+    }
     if (!force && this.modelCache && Date.now() - this.modelCache.at < MODEL_CACHE_TTL_MS) {
       return this.modelCache.value;
     }
     try {
       const client = this.assertConnected();
       const location = { directory: this.catalogDirectory };
-      const [providersRes, modelsRes, defaultRes] = await Promise.all([
-        client.provider.list({ location }),
-        client.model.list({ location }),
-        client.model.default({ location }).catch(() => ({ location, data: null })),
-      ]);
+      const [providersRes, modelsRes, defaultRes] = await this.raceWithAbort(
+        Promise.all([
+          client.provider.list({ location }),
+          client.model.list({ location }),
+          client.model.default({ location }).catch(() => ({ location, data: null })),
+        ]),
+        signal,
+        'OpenCode model lookup aborted',
+      );
+      if (signal?.aborted) {
+        return { models: [], isAuthenticated: false, error: 'OpenCode model lookup aborted' };
+      }
       const activeProviders = (Array.isArray(providersRes?.data) ? providersRes.data : [])
         .filter((provider) => provider.activation !== 'disabled');
       const providerNames = new Map(activeProviders.map((provider) => [provider.id, provider.name || provider.id]));

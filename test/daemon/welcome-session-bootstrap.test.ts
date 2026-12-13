@@ -1248,7 +1248,7 @@ describe('welcome-session-bootstrap', () => {
       isExecutableFile: async () => false,
     })).resolves.toBeNull();
 
-    // Case 4: probeWelcomeSdkCandidate disconnects timed-out provider cleanly so hung runtime isn't left cached
+    // Case 4: probeWelcomeSdkCandidate disconnects timed-out provider cleanly and bounds cleanup timeout
     const disconnectSpy = vi.fn(async () => {});
     const timedOutProbe = await probeWelcomeSdkCandidate('opencode-sdk', {
       installedAgents: { 'opencode-sdk': { installed: true } },
@@ -1260,5 +1260,148 @@ describe('welcome-session-bootstrap', () => {
     });
     expect(timedOutProbe).toBeNull();
     expect(disconnectSpy).toHaveBeenCalledWith('opencode-sdk');
+
+    // Hung disconnectProvider itself must be bounded by cleanupTimeoutMs so Welcome never blocks indefinitely
+    const tCleanup = Date.now();
+    const boundedCleanupProbe = await probeWelcomeSdkCandidate('opencode-sdk', {
+      installedAgents: { 'opencode-sdk': { installed: true } },
+      timeoutMs: 15,
+      cleanupTimeoutMs: 30,
+      ensureProviderConnected: async () => ({
+        listModels: () => new Promise(() => {}),
+      }),
+      disconnectProvider: () => new Promise(() => {}),
+    });
+    expect(boundedCleanupProbe).toBeNull();
+    expect(Date.now() - tCleanup).toBeLessThan(1_000);
+  });
+
+  it('provider-registry probe cancellation unblocks hung connect, keeps cleanup bounded, and never retires shared/replaced session providers', async () => {
+    const providerRegistry = await import('../../src/agent/provider-registry.js');
+    const { openCodeSdkRuntimeHooks } = await import('../../src/agent/providers/opencode-sdk.js');
+    const { openCodeV1RuntimeHooks, resetOpenCodeCliCache } = await import('../../src/agent/providers/opencode-cli.js').then(async (cli) => ({
+      ...(await import('../../src/agent/providers/opencode-v1-compat.js')),
+      resetOpenCodeCliCache: cli.resetOpenCodeCliCache,
+    }));
+
+    const savedSdkStart = openCodeSdkRuntimeHooks.start;
+    const savedV1Start = openCodeV1RuntimeHooks.start;
+    const savedTransport = process.env.IMCODES_OPENCODE_TRANSPORT;
+    process.env.IMCODES_OPENCODE_TRANSPORT = 'embedded';
+    resetOpenCodeCliCache();
+
+    const makeMockRuntime = (port: number, opts?: { hangList?: boolean; blockStart?: boolean }) => {
+      const serverClose = vi.fn(async () => {});
+      let resolveStart!: (val: any) => void;
+      const startGate = new Promise<any>((resolve) => { resolveStart = resolve; });
+      const runtime = {
+        client: {
+          provider: {
+            list: vi.fn(() => (opts?.hangList
+              ? new Promise(() => {})
+              : Promise.resolve({ data: [{ id: 'opencode', name: 'OpenCode', activation: 'enabled' }] }))),
+          },
+          model: {
+            list: vi.fn(() => (opts?.hangList
+              ? new Promise(() => {})
+              : Promise.resolve({ data: [{ providerID: 'opencode', modelID: 'big-pickle', name: 'Big Pickle', enabled: true, type: 'chat' }] }))),
+            default: vi.fn(async () => ({ data: { providerID: 'opencode', modelID: 'big-pickle' } })),
+          },
+          event: { subscribe: vi.fn(async () => ({ stream: (async function* () {})() })) },
+        } as any,
+        server: { url: `http://127.0.0.1:${port}`, close: serverClose },
+      };
+      return { runtime, serverClose, startGate, resolveStart: () => resolveStart(runtime) };
+    };
+
+    try {
+      await providerRegistry.disconnectAll();
+
+      // 1) Hung connect during probe: timeout aborts sole-owned connect cleanly without wedging future real user sessions
+      const hungConnect = makeMockRuntime(42181);
+      let connectAborted = false;
+      openCodeSdkRuntimeHooks.start = vi.fn((startOpts) => new Promise((_resolve, reject) => {
+        startOpts.signal.addEventListener('abort', () => {
+          connectAborted = true;
+          reject(new Error('probe connect aborted'));
+        }, { once: true });
+      }));
+      const tHungConnect = Date.now();
+      const connectTimeoutRes = await probeWelcomeSdkCandidate('opencode-sdk', {
+        installedAgents: { 'opencode-sdk': { installed: true } },
+        timeoutMs: 25,
+        cleanupTimeoutMs: 40,
+        ensureProviderConnected: (id, cfg, opts) => providerRegistry.ensureProviderConnected(id, cfg, { ...opts, probe: true }),
+        disconnectOwnedProvider: (id, provider) => providerRegistry.disconnectOwnedProbeProvider(id, provider),
+      });
+      expect(connectTimeoutRes).toBeNull();
+      expect(Date.now() - tHungConnect).toBeLessThan(1_000);
+      expect(connectAborted).toBe(true);
+      expect(providerRegistry.getProvider('opencode-sdk')).toBeUndefined();
+
+      // Subsequent real user connect must succeed cleanly once hung probe was cancelled
+      const healthyAfterAbort = makeMockRuntime(42182);
+      openCodeSdkRuntimeHooks.start = vi.fn(async () => healthyAfterAbort.runtime);
+      const recoveredUser = await providerRegistry.ensureProviderConnected('opencode-sdk', {});
+      expect(providerRegistry.getProvider('opencode-sdk')).toBe(recoveredUser);
+      await providerRegistry.disconnectAll();
+      expect(healthyAfterAbort.serverClose).toHaveBeenCalledTimes(1);
+
+      // 2) Concurrent real user session joins DURING probe listModels -> probe timeout MUST NOT disconnect shared instance!
+      const sharedRuntime = makeMockRuntime(42183, { hangList: true });
+      openCodeSdkRuntimeHooks.start = vi.fn(async () => sharedRuntime.runtime);
+      const probePromise = probeWelcomeSdkCandidate('opencode-sdk', {
+        installedAgents: { 'opencode-sdk': { installed: true } },
+        timeoutMs: 60,
+        cleanupTimeoutMs: 50,
+        ensureProviderConnected: (id, cfg, opts) => providerRegistry.ensureProviderConnected(id, cfg, { ...opts, probe: true }),
+        disconnectOwnedProvider: (id, provider) => providerRegistry.disconnectOwnedProbeProvider(id, provider),
+      });
+      await vi.waitFor(() => expect(providerRegistry.getProvider('opencode-sdk')).toBeDefined());
+      const concurrentUserProvider = await providerRegistry.ensureProviderConnected('opencode-sdk', {});
+      expect(await probePromise).toBeNull();
+      // Shared instance MUST remain connected & live for the real user session
+      expect(providerRegistry.getProvider('opencode-sdk')).toBe(concurrentUserProvider);
+      expect(sharedRuntime.serverClose).not.toHaveBeenCalled();
+
+      // 3) Probe timeout on a sole-owned (non-shared) instance whose listModels hangs cleanly disconnects it and unblocks
+      await providerRegistry.disconnectAll();
+      expect(sharedRuntime.serverClose).toHaveBeenCalledTimes(1);
+
+      const soleHungRuntime = makeMockRuntime(42184, { hangList: true });
+      openCodeSdkRuntimeHooks.start = vi.fn(async () => soleHungRuntime.runtime);
+      const soleTimeoutRes = await probeWelcomeSdkCandidate('opencode-sdk', {
+        installedAgents: { 'opencode-sdk': { installed: true } },
+        timeoutMs: 25,
+        cleanupTimeoutMs: 50,
+        ensureProviderConnected: (id, cfg, opts) => providerRegistry.ensureProviderConnected(id, cfg, { ...opts, probe: true }),
+        disconnectOwnedProvider: (id, provider) => providerRegistry.disconnectOwnedProbeProvider(id, provider),
+      });
+      expect(soleTimeoutRes).toBeNull();
+      expect(soleHungRuntime.serverClose).toHaveBeenCalledTimes(1);
+      expect(providerRegistry.getProvider('opencode-sdk')).toBeUndefined();
+
+      // 4) disconnectOwnedProbeProvider does NOT retire a newer instance replaced via connectProvider
+      const oldRuntime = makeMockRuntime(42185);
+      openCodeSdkRuntimeHooks.start = vi.fn(async () => oldRuntime.runtime);
+      const oldInstance = await providerRegistry.ensureProviderConnected('opencode-sdk', {}, { probe: true });
+      const newRuntime = makeMockRuntime(42186);
+      openCodeSdkRuntimeHooks.start = vi.fn(async () => newRuntime.runtime);
+      await providerRegistry.connectProvider('opencode-sdk', {});
+      const replacementInstance = providerRegistry.getProvider('opencode-sdk');
+      expect(replacementInstance).not.toBe(oldInstance);
+      await providerRegistry.disconnectOwnedProbeProvider('opencode-sdk', oldInstance);
+      expect(providerRegistry.getProvider('opencode-sdk')).toBe(replacementInstance);
+      expect(newRuntime.serverClose).not.toHaveBeenCalled();
+      expect(hungConnect.serverClose).not.toHaveBeenCalled();
+      await providerRegistry.disconnectAll();
+    } finally {
+      await providerRegistry.disconnectAll().catch(() => {});
+      openCodeSdkRuntimeHooks.start = savedSdkStart;
+      openCodeV1RuntimeHooks.start = savedV1Start;
+      if (savedTransport !== undefined) process.env.IMCODES_OPENCODE_TRANSPORT = savedTransport;
+      else delete process.env.IMCODES_OPENCODE_TRANSPORT;
+      resetOpenCodeCliCache();
+    }
   });
 });

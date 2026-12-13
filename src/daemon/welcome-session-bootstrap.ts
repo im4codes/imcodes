@@ -18,7 +18,7 @@ import {
 import type { AgentAvailabilityMap } from '../../shared/agent-availability.js';
 import type { WorkerSessionSyncStatus } from '../../shared/worker-session-snapshot.js';
 import { detectInstalledAgentsWithMetadata } from '../agent/agent-availability.js';
-import { disconnectProvider, ensureProviderConnected } from '../agent/provider-registry.js';
+import { disconnectOwnedProbeProvider, ensureProviderConnected } from '../agent/provider-registry.js';
 import { resolveOpenCodeCliAsyncForSdk } from '../agent/providers/opencode-cli.js';
 import { launchTransportSession } from '../agent/session-manager.js';
 import type { ProviderConfig, ProviderModelList, TransportProvider } from '../agent/transport-provider.js';
@@ -146,9 +146,15 @@ export type WelcomeBootstrapResult =
 
 export interface WelcomeProbeCandidateDeps {
   installedAgents: Partial<AgentAvailabilityMap>;
-  ensureProviderConnected: (id: string, config: ProviderConfig) => Promise<Pick<TransportProvider, 'listModels'>>;
+  ensureProviderConnected: (
+    id: string,
+    config: ProviderConfig,
+    options?: { signal?: AbortSignal; probe?: boolean },
+  ) => Promise<Pick<TransportProvider, 'listModels'>>;
   disconnectProvider?: (id: string) => Promise<void>;
+  disconnectOwnedProvider?: (id: string, provider: Pick<TransportProvider, 'listModels'>) => Promise<void>;
   timeoutMs?: number;
+  cleanupTimeoutMs?: number;
   onDiagnostic?: (reason: string) => void;
 }
 
@@ -171,7 +177,11 @@ export interface WelcomeBootstrapDeps {
   installOpenCodeCli?: () => Promise<{ status: string; path?: string; reason?: string }>;
   onAgentsRefreshed?: (agents: Partial<AgentAvailabilityMap>, checkedAt: number) => Promise<void> | void;
   onBackgroundBootstrapResult?: (result: WelcomeBootstrapResult) => Promise<void> | void;
-  ensureProviderConnected?: (id: string, config: ProviderConfig) => Promise<Pick<TransportProvider, 'listModels'>>;
+  ensureProviderConnected?: (
+    id: string,
+    config: ProviderConfig,
+    options?: { signal?: AbortSignal; probe?: boolean },
+  ) => Promise<Pick<TransportProvider, 'listModels'>>;
   disconnectProvider?: (id: string) => Promise<void>;
   launchSession?: (opts: {
     name: string;
@@ -217,6 +227,8 @@ async function withBoundedTimeout<T>(
   }
 }
 
+const DEFAULT_PROBE_CLEANUP_TIMEOUT_MS = 2_000;
+
 /**
  * Probe one transport SDK without burning LLM tokens.
  * Uninstalled SDKs are skipped immediately; hung or unauthenticated probes fail soft (`null`).
@@ -232,27 +244,61 @@ export async function probeWelcomeSdkCandidate(
   }
 
   const timeoutMs = deps.timeoutMs ?? DEFAULT_PROBE_TIMEOUT_MS;
+  const cleanupTimeoutMs = deps.cleanupTimeoutMs ?? DEFAULT_PROBE_CLEANUP_TIMEOUT_MS;
+  const probeAbort = new AbortController();
   let timedOut = false;
+  let connectedProvider: Pick<TransportProvider, 'listModels'> | undefined;
   let modelList: ProviderModelList | null = null;
+
+  const cleanupProviderInstance = async (instance?: Pick<TransportProvider, 'listModels'>) => {
+    const promise = instance && deps.disconnectOwnedProvider
+      ? deps.disconnectOwnedProvider(providerId, instance)
+      : (!deps.disconnectOwnedProvider && deps.disconnectProvider)
+        ? deps.disconnectProvider(providerId)
+        : undefined;
+    if (!promise) return;
+    await withBoundedTimeout(promise.catch(() => {}), cleanupTimeoutMs);
+  };
+
   try {
     modelList = await withBoundedTimeout(
       (async () => {
-        const provider = await deps.ensureProviderConnected(providerId, {});
+        const connectPromise = deps.ensureProviderConnected(providerId, {}, {
+          signal: probeAbort.signal,
+          probe: true,
+        });
+        void connectPromise.then(
+          (lateProvider) => {
+            if (probeAbort.signal.aborted && lateProvider && lateProvider !== connectedProvider) {
+              void cleanupProviderInstance(lateProvider);
+            }
+          },
+          () => {},
+        );
+        const provider = await connectPromise;
+        connectedProvider = provider;
+        if (probeAbort.signal.aborted) return null;
         if (typeof provider.listModels !== 'function') return null;
-        return await provider.listModels(true);
+        const listPromise = provider.listModels(true);
+        void listPromise.catch(() => {});
+        return await listPromise;
       })(),
       timeoutMs,
-      () => { timedOut = true; },
+      () => {
+        timedOut = true;
+        probeAbort.abort();
+      },
     );
   } catch (err) {
+    probeAbort.abort();
     logger.debug({ err, providerId }, 'welcome bootstrap: SDK probe failed');
-    await deps.disconnectProvider?.(providerId).catch(() => {});
+    await cleanupProviderInstance(connectedProvider);
     deps.onDiagnostic?.(err instanceof Error ? err.message : String(err));
     return null;
   }
 
   if (timedOut) {
-    await deps.disconnectProvider?.(providerId).catch(() => {});
+    await cleanupProviderInstance(connectedProvider);
   }
 
   if (
@@ -263,7 +309,7 @@ export async function probeWelcomeSdkCandidate(
     || modelList.models.length === 0
   ) {
     if (!timedOut && providerId === WELCOME_FALLBACK_PROVIDER_ID) {
-      await deps.disconnectProvider?.(providerId).catch(() => {});
+      await cleanupProviderInstance(connectedProvider);
     }
     const reason = timedOut
       ? 'timeout'
@@ -280,7 +326,10 @@ export async function probeWelcomeSdkCandidate(
 
   if (providerId === WELCOME_FALLBACK_PROVIDER_ID) {
     const freeModel = selectOpenCodeFreeModel(modelList);
-    if (!freeModel) deps.onDiagnostic?.('no_free_model');
+    if (!freeModel) {
+      await cleanupProviderInstance(connectedProvider);
+      deps.onDiagnostic?.('no_free_model');
+    }
     return freeModel ? { providerId, model: freeModel } : null;
   }
 
@@ -561,9 +610,13 @@ async function runBootstrap(
     }
   }
 
-  const connect = deps?.ensureProviderConnected ?? ((id: string, cfg: ProviderConfig) => ensureProviderConnected(id, cfg));
-  const disconnect = deps?.disconnectProvider
-    ?? (!deps?.ensureProviderConnected ? ((id: string) => disconnectProvider(id)) : undefined);
+  const connect = deps?.ensureProviderConnected
+    ?? ((id: string, cfg: ProviderConfig, opts?: { signal?: AbortSignal; probe?: boolean }) =>
+      ensureProviderConnected(id, cfg, { ...opts, probe: true }));
+  const disconnect = deps?.disconnectProvider;
+  const disconnectOwned = !deps?.ensureProviderConnected && !deps?.disconnectProvider
+    ? ((id: string, provider: Pick<TransportProvider, 'listModels'>) => disconnectOwnedProbeProvider(id, provider))
+    : undefined;
   const primaryTimeoutMs = deps?.probeTimeoutMs ?? DEFAULT_PROBE_TIMEOUT_MS;
   const fallbackTimeoutMs = deps?.fallbackProbeTimeoutMs ?? deps?.probeTimeoutMs ?? DEFAULT_FALLBACK_PROBE_TIMEOUT_MS;
   const shouldCheckRealCli = deps?.hasOpenCodeCliBinary !== undefined
@@ -588,6 +641,7 @@ async function runBootstrap(
       installedAgents,
       ensureProviderConnected: connect,
       ...(disconnect ? { disconnectProvider: disconnect } : {}),
+      ...(disconnectOwned ? { disconnectOwnedProvider: disconnectOwned } : {}),
       timeoutMs: primaryTimeoutMs,
       onDiagnostic: (reason) => { diag = reason; },
     });
@@ -605,6 +659,7 @@ async function runBootstrap(
       installedAgents,
       ensureProviderConnected: connect,
       ...(disconnect ? { disconnectProvider: disconnect } : {}),
+      ...(disconnectOwned ? { disconnectOwnedProvider: disconnectOwned } : {}),
       timeoutMs: fallbackTimeoutMs,
       onDiagnostic: (reason) => { fallbackDiag = reason; },
     });
