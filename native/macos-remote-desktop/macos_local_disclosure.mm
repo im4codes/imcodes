@@ -10,6 +10,7 @@
 
 #include <dispatch/dispatch.h>
 
+#include <cmath>
 #include <chrono>
 #include <functional>
 #include <mutex>
@@ -69,6 +70,8 @@ static NSImage *IMCodesIndicatorLogo() {
 
 @interface IMCodesIndicatorView : NSView
 @property(nonatomic) BOOL collapsed;
+@property(nonatomic) BOOL tucked;
+@property(nonatomic) imcodes::remote_desktop::common::LocalIndicatorEdge edge;
 @property(nonatomic) BOOL confirmingStop;
 @property(nonatomic) BOOL stopping;
 @property(nonatomic) std::uint32_t viewers;
@@ -76,7 +79,12 @@ static NSImage *IMCodesIndicatorLogo() {
 @property(nonatomic) std::int64_t burstStartMs;
 @property(nonatomic) std::int64_t lastActivityMs;
 @property(nonatomic) int activityFrame;
+@property(nonatomic) BOOL mouseDownActive;
+@property(nonatomic) BOOL dragging;
+@property(nonatomic) NSPoint dragStartScreenPoint;
+@property(nonatomic) NSPoint dragStartWindowOrigin;
 @property(nonatomic, weak) IMCodesLocalDisclosureController *owner;
+- (NSRect)tuckRect;
 - (NSRect)collapseRect;
 - (NSRect)stopRect;
 @end
@@ -93,6 +101,7 @@ static NSImage *IMCodesIndicatorLogo() {
   NSUInteger _autoCollapseGeneration;
   NSTimer *_activityTimer;
   CGFloat _presentedCollapsedWidth;
+  imcodes::remote_desktop::common::LocalIndicatorAnchorState _anchor;
 }
 
 @property(nonatomic, strong) NSWindow *window;
@@ -105,12 +114,52 @@ static NSImage *IMCodesIndicatorLogo() {
 - (void)stopPressed:(id)sender;
 - (void)openManagement;
 - (void)applyCollapsed:(BOOL)collapsed persist:(BOOL)persist;
+- (void)applyTucked:(BOOL)tucked;
+- (NSRect)recordDragFrame:(NSRect)windowFrame screenPoint:(NSPoint)screenPoint;
 - (void)anchorToCorner;
 - (void)hideWithoutEvent;
 - (void)scheduleAutoCollapse;
 - (void)recordInputActivity;
 
 @end
+
+static NSScreen *IMCodesScreenForPoint(NSPoint point) {
+  for (NSScreen *candidate in [NSScreen screens]) {
+    if (NSPointInRect(point, candidate.frame)) {
+      return candidate;
+    }
+  }
+  return [NSScreen mainScreen] ?: [[NSScreen screens] firstObject];
+}
+
+static imcodes::remote_desktop::common::LocalIndicatorRect
+IMCodesTopDownWorkRect(NSRect visible) {
+  return {
+      static_cast<int>(std::lround(NSMinX(visible))),
+      0,
+      std::max(1, static_cast<int>(std::lround(NSWidth(visible)))),
+      std::max(1, static_cast<int>(std::lround(NSHeight(visible)))),
+  };
+}
+
+static imcodes::remote_desktop::common::LocalIndicatorRect
+IMCodesTopDownFromAppKit(NSRect frame, NSRect visible) {
+  return {
+      static_cast<int>(std::lround(NSMinX(frame))),
+      static_cast<int>(std::lround(NSMaxY(visible) - NSMaxY(frame))),
+      std::max(1, static_cast<int>(std::lround(NSWidth(frame)))),
+      std::max(1, static_cast<int>(std::lround(NSHeight(frame)))),
+  };
+}
+
+static NSRect IMCodesAppKitFromTopDown(
+    const imcodes::remote_desktop::common::LocalIndicatorRect &rect,
+    NSRect visible) {
+  return NSMakeRect(
+      static_cast<CGFloat>(rect.x),
+      NSMaxY(visible) - static_cast<CGFloat>(rect.y + rect.height),
+      static_cast<CGFloat>(rect.width), static_cast<CGFloat>(rect.height));
+}
 
 @implementation IMCodesLocalDisclosureController
 
@@ -153,9 +202,42 @@ static NSImage *IMCodesIndicatorLogo() {
                                             forKey:kIMCodesIndicatorCollapsedKey];
   }
   _indicatorView.collapsed = collapsed;
+  if (!collapsed) {
+    _indicatorView.tucked = NO;
+  }
   [self anchorToCorner];
   [_indicatorView setNeedsDisplay:YES];
   [_window invalidateCursorRectsForView:_indicatorView];
+}
+
+- (void)applyTucked:(BOOL)tucked {
+  _indicatorView.tucked = tucked;
+  if (tucked) {
+    _indicatorView.collapsed = YES;
+    _indicatorView.confirmingStop = NO;
+    ++_autoCollapseGeneration;
+  }
+  [self anchorToCorner];
+  [_indicatorView setNeedsDisplay:YES];
+  [_window invalidateCursorRectsForView:_indicatorView];
+}
+
+- (NSRect)recordDragFrame:(NSRect)windowFrame screenPoint:(NSPoint)screenPoint {
+  NSScreen *screen = IMCodesScreenForPoint(screenPoint);
+  const NSRect visible =
+      screen != nil ? screen.visibleFrame : NSMakeRect(0, 0, 1280, 800);
+  const auto work = IMCodesTopDownWorkRect(visible);
+  const auto prevEdge = _anchor.edge;
+  imcodes::remote_desktop::common::LocalIndicatorRecordDragAnchor(
+      _anchor, work, IMCodesTopDownFromAppKit(windowFrame, visible));
+  _indicatorView.edge = _anchor.edge;
+  if (_anchor.edge != prevEdge) {
+    [_indicatorView setNeedsDisplay:YES];
+  }
+  return IMCodesAppKitFromTopDown(
+      {_anchor.anchor_x, _anchor.anchor_y, _anchor.anchor_width,
+       _anchor.anchor_height},
+      visible);
 }
 
 - (CGFloat)desiredCollapsedWidth {
@@ -173,32 +255,39 @@ static NSImage *IMCodesIndicatorLogo() {
     return;
   }
   const BOOL collapsed = _indicatorView.collapsed;
+  const BOOL tucked = _indicatorView.tucked;
+  const auto mode = imcodes::remote_desktop::common::LocalIndicatorResolveDisplayMode(
+      collapsed == YES, tucked == YES);
   const CGFloat collapsedWidth = [self desiredCollapsedWidth];
-  const CGFloat width =
-      collapsed ? collapsedWidth : kIMCodesIndicatorExpandedWidth;
-  const CGFloat height =
-      collapsed ? kIMCodesIndicatorCollapsedHeight : kIMCodesIndicatorExpandedHeight;
-  if (collapsed) {
+  int width = 0;
+  int height = 0;
+  if (mode == imcodes::remote_desktop::common::LocalIndicatorDisplayMode::kTucked) {
+    const auto tuckedSize =
+        imcodes::remote_desktop::common::LocalIndicatorTuckedSize(_anchor.edge);
+    width = tuckedSize.width;
+    height = tuckedSize.height;
+  } else if (mode ==
+             imcodes::remote_desktop::common::LocalIndicatorDisplayMode::kCompact) {
+    width = static_cast<int>(std::lround(collapsedWidth));
+    height = static_cast<int>(std::lround(kIMCodesIndicatorCollapsedHeight));
     _presentedCollapsedWidth = collapsedWidth;
+  } else {
+    width = static_cast<int>(std::lround(kIMCodesIndicatorExpandedWidth));
+    height = static_cast<int>(std::lround(kIMCodesIndicatorExpandedHeight));
   }
-  // The screen the operator is looking at: the one holding the pointer.
   NSScreen *screen = nil;
-  const NSPoint mouse = [NSEvent mouseLocation];
-  for (NSScreen *candidate in [NSScreen screens]) {
-    if (NSPointInRect(mouse, candidate.frame)) {
-      screen = candidate;
-      break;
-    }
-  }
-  if (screen == nil) {
-    screen = [NSScreen mainScreen] ?: [[NSScreen screens] firstObject];
+  if (_anchor.has_custom_position && _window.screen != nil) {
+    screen = _window.screen;
+  } else {
+    screen = IMCodesScreenForPoint([NSEvent mouseLocation]);
   }
   const NSRect visible =
       screen != nil ? screen.visibleFrame : NSMakeRect(0, 0, 1280, 800);
-  const NSRect frame = NSMakeRect(
-      NSMaxX(visible) - width - kIMCodesIndicatorCornerMargin,
-      NSMinY(visible) + kIMCodesIndicatorCornerMargin, width, height);
-  [_window setFrame:frame display:YES];
+  const auto target = imcodes::remote_desktop::common::LocalIndicatorAnchorGeometry(
+      IMCodesTopDownWorkRect(visible), width, height, mode,
+      static_cast<int>(std::lround(kIMCodesIndicatorCornerMargin)), _anchor);
+  _indicatorView.edge = _anchor.edge;
+  [_window setFrame:IMCodesAppKitFromTopDown(target, visible) display:YES];
 }
 
 - (void)scheduleAutoCollapse {
@@ -209,6 +298,9 @@ static NSImage *IMCodesIndicatorLogo() {
       imcodes::remote_desktop::common::kLocalIndicatorAutoCollapseDelayMs *
           NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
     if (generation == self->_autoCollapseGeneration &&
+        !self.indicatorView.tucked &&
+        !self.indicatorView.collapsed &&
+        !self.indicatorView.confirmingStop &&
         self.indicatorView.viewers > 0) {
       [self applyCollapsed:YES persist:NO];
     }
@@ -236,7 +328,7 @@ static NSImage *IMCodesIndicatorLogo() {
   _indicatorView.burstStartMs = state.burst_start_ms;
   _indicatorView.lastActivityMs = state.last_activity_ms;
   _indicatorView.activityFrame = state.Frame(now);
-  if (_indicatorView.collapsed &&
+  if (_indicatorView.collapsed && !_indicatorView.tucked &&
       [self desiredCollapsedWidth] != _presentedCollapsedWidth) {
     [self anchorToCorner];
   }
@@ -268,7 +360,7 @@ static NSImage *IMCodesIndicatorLogo() {
   if (!active) {
     [_activityTimer invalidate];
     _activityTimer = nil;
-    if (_indicatorView.collapsed &&
+    if (_indicatorView.collapsed && !_indicatorView.tucked &&
         [self desiredCollapsedWidth] != _presentedCollapsedWidth) {
       [self anchorToCorner];
     }
@@ -304,6 +396,11 @@ static NSImage *IMCodesIndicatorLogo() {
   // A non-activating panel never becomes key; without this the first click on
   // the collapsed badge was swallowed and the indicator could not be reopened.
   return YES;
+}
+
+- (NSRect)tuckRect {
+  const NSRect b = self.bounds;
+  return NSMakeRect(NSMaxX(b) - 80.0, 8.0, 34.0, 32.0);
 }
 
 - (NSRect)collapseRect {
@@ -423,16 +520,32 @@ static void IMCodesDrawTinyRobot(NSRect box, int frame, BOOL active,
   [[NSColor clearColor] setFill];
   NSRectFill(client);
   [self fillRounded:client
-             radius:(self.collapsed ? 12.0 : 18.0) * 2.0
+             radius:(self.tucked ? 5.0 : (self.collapsed ? 12.0 : 18.0)) * 2.0
                fill:surface
              border:border];
 
-  if (self.collapsed) {
-    // The window is pinned to the right edge, so '<' always points into the
-    // screen. Disjoint x-ranges separate the chevron, tiny robot, and badge.
+  if (self.tucked) {
     const char chevron =
-        imcodes::remote_desktop::common::LocalIndicatorExpandChevron(
-            imcodes::remote_desktop::common::LocalIndicatorEdge::kRight);
+        imcodes::remote_desktop::common::LocalIndicatorExpandChevron(self.edge);
+    NSString *arrow = [NSString stringWithFormat:@"%c", chevron];
+    NSMutableParagraphStyle *centered = [[NSMutableParagraphStyle alloc] init];
+    centered.alignment = NSTextAlignmentCenter;
+    NSDictionary *attrs = @{
+      NSFontAttributeName : [NSFont boldSystemFontOfSize:10.0],
+      NSForegroundColorAttributeName : border,
+      NSParagraphStyleAttributeName : centered,
+    };
+    const CGFloat h = [arrow sizeWithAttributes:attrs].height;
+    [arrow drawInRect:NSMakeRect(0.0, NSMidY(client) - h / 2.0,
+                                 NSWidth(client), h)
+        withAttributes:attrs];
+    return;
+  }
+
+  if (self.collapsed) {
+    // Disjoint x-ranges separate the chevron, tiny robot, and badge.
+    const char chevron =
+        imcodes::remote_desktop::common::LocalIndicatorExpandChevron(self.edge);
     NSString *arrow = [NSString stringWithFormat:@"%c", chevron];
     [arrow drawInRect:NSMakeRect(4.0, 7.0, 18.0, 24.0)
         withAttributes:@{
@@ -488,7 +601,7 @@ static void IMCodesDrawTinyRobot(NSRect box, int frame, BOOL active,
       imcodes::remote_desktop::common::kAiDeskProductName];
   NSString *heading = [product stringByAppendingString:@"  ·  Remote Desktop"];
   [heading drawInRect:NSMakeRect(NSMaxX(logo) + 10.0, 13.0,
-                                 NSWidth(client) - NSMaxX(logo) - 10.0 - 50.0,
+                                 NSWidth(client) - NSMaxX(logo) - 10.0 - 88.0,
                                  20.0)
        withAttributes:@{
          NSFontAttributeName : [NSFont systemFontOfSize:14.0
@@ -508,17 +621,37 @@ static void IMCodesDrawTinyRobot(NSRect box, int frame, BOOL active,
         NSParagraphStyleAttributeName : truncating,
       }];
 
+  const NSRect tuck = [self tuckRect];
+  [self fillRounded:tuck
+             radius:20.0
+               fill:IMCodesRgb(10, 35, 55)
+             border:IMCodesRgb(43, 111, 149)];
+  NSMutableParagraphStyle *tuckCentered = [[NSMutableParagraphStyle alloc] init];
+  tuckCentered.alignment = NSTextAlignmentCenter;
+  [@"—" drawInRect:NSMakeRect(NSMinX(tuck), NSMinY(tuck) + 6.0,
+                              NSWidth(tuck), NSHeight(tuck) - 6.0)
+      withAttributes:@{
+        NSFontAttributeName : [NSFont boldSystemFontOfSize:14.0],
+        NSForegroundColorAttributeName : IMCodesRgb(119, 213, 255),
+        NSParagraphStyleAttributeName : tuckCentered,
+      }];
+
   const NSRect fold = [self collapseRect];
   [self fillRounded:fold
              radius:20.0
                fill:IMCodesRgb(10, 35, 55)
              border:IMCodesRgb(43, 111, 149)];
-  [@">" drawInRect:NSMakeRect(NSMinX(fold), NSMinY(fold) + 4.0,
-                               NSWidth(fold), NSHeight(fold) - 4.0)
-      withAttributes:@{
-        NSFontAttributeName : [NSFont boldSystemFontOfSize:17.0],
-        NSForegroundColorAttributeName : IMCodesRgb(119, 213, 255),
-      }];
+  NSString *foldChevron = [NSString
+      stringWithFormat:@"%c",
+                       imcodes::remote_desktop::common::LocalIndicatorCollapseChevron(
+                           self.edge)];
+  [foldChevron drawInRect:NSMakeRect(NSMinX(fold), NSMinY(fold) + 4.0,
+                                     NSWidth(fold), NSHeight(fold) - 4.0)
+           withAttributes:@{
+             NSFontAttributeName : [NSFont boldSystemFontOfSize:17.0],
+             NSForegroundColorAttributeName : IMCodesRgb(119, 213, 255),
+             NSParagraphStyleAttributeName : tuckCentered,
+           }];
 
   const NSRect stop = [self stopRect];
   const BOOL stopping = self.stopping;
@@ -547,21 +680,64 @@ static void IMCodesDrawTinyRobot(NSRect box, int frame, BOOL active,
 }
 
 - (void)resetCursorRects {
-  if (self.collapsed) {
+  if (self.tucked || self.collapsed) {
     [self addCursorRect:self.bounds cursor:[NSCursor pointingHandCursor]];
     return;
   }
+  [self addCursorRect:[self tuckRect] cursor:[NSCursor pointingHandCursor]];
   [self addCursorRect:[self collapseRect] cursor:[NSCursor pointingHandCursor]];
   [self addCursorRect:[self stopRect] cursor:[NSCursor pointingHandCursor]];
 }
 
 - (void)mouseDown:(NSEvent *)event {
   (void)event;
+  self.mouseDownActive = YES;
+  self.dragging = NO;
+  self.dragStartScreenPoint = [NSEvent mouseLocation];
+  self.dragStartWindowOrigin = self.window.frame.origin;
+}
+
+- (void)mouseDragged:(NSEvent *)event {
+  (void)event;
+  if (!self.mouseDownActive || self.window == nil) return;
+  IMCodesLocalDisclosureController *owner = self.owner;
+  if (owner == nil) return;
+  const NSPoint current = [NSEvent mouseLocation];
+  if (!self.dragging) {
+    if (!imcodes::remote_desktop::common::LocalIndicatorDragExceeded(
+            static_cast<int>(std::lround(self.dragStartScreenPoint.x)),
+            static_cast<int>(std::lround(self.dragStartScreenPoint.y)),
+            static_cast<int>(std::lround(current.x)),
+            static_cast<int>(std::lround(current.y)))) {
+      return;
+    }
+    self.dragging = YES;
+  }
+  const NSRect curFrame = self.window.frame;
+  const NSRect rawFrame = NSMakeRect(
+      self.dragStartWindowOrigin.x + (current.x - self.dragStartScreenPoint.x),
+      self.dragStartWindowOrigin.y + (current.y - self.dragStartScreenPoint.y),
+      NSWidth(curFrame), NSHeight(curFrame));
+  const NSRect clamped = [owner recordDragFrame:rawFrame screenPoint:current];
+  [self.window setFrameOrigin:clamped.origin];
 }
 
 - (void)mouseUp:(NSEvent *)event {
   IMCodesLocalDisclosureController *owner = self.owner;
+  const BOOL wasDragging = self.dragging;
+  self.mouseDownActive = NO;
+  self.dragging = NO;
   if (owner == nil) {
+    return;
+  }
+  if (wasDragging) {
+    if (self.tucked) {
+      [owner anchorToCorner];
+    }
+    return;
+  }
+  if (self.tucked) {
+    [owner applyTucked:NO];
     return;
   }
   if (self.collapsed) {
@@ -570,7 +746,9 @@ static void IMCodesDrawTinyRobot(NSRect box, int frame, BOOL active,
     return;
   }
   const NSPoint point = [self convertPoint:event.locationInWindow fromView:nil];
-  if (NSPointInRect(point, [self collapseRect])) {
+  if (NSPointInRect(point, [self tuckRect])) {
+    [owner applyTucked:YES];
+  } else if (NSPointInRect(point, [self collapseRect])) {
     [owner applyCollapsed:YES persist:YES];
   } else if (NSPointInRect(point, [self stopRect]) && !self.stopping) {
     if (!self.confirmingStop) {
@@ -585,6 +763,15 @@ static void IMCodesDrawTinyRobot(NSRect box, int frame, BOOL active,
   } else {
     [owner openManagement];
   }
+}
+
+- (void)rightMouseUp:(NSEvent *)event {
+  (void)event;
+  IMCodesLocalDisclosureController *owner = self.owner;
+  if (owner == nil || !self.collapsed || self.tucked || self.dragging) {
+    return;
+  }
+  [owner applyTucked:YES];
 }
 
 @end
@@ -707,6 +894,8 @@ public:
           box_->controller = controller_;
           // Always launch compact: never restore legacy persisted expanded state.
           indicator.collapsed = YES;
+          indicator.tucked = NO;
+          indicator.edge = imcodes::remote_desktop::common::LocalIndicatorEdge::kRight;
         }
 
         const std::uint32_t previousViewers = controller_.indicatorView.viewers;

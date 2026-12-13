@@ -1628,6 +1628,7 @@ constexpr int kDisclosureExpandedHeight = 84;
 constexpr int kDisclosureCollapsedHeight =
     common::kLocalIndicatorCollapsedHeight;
 constexpr int kDisclosureMargin = 14;
+constexpr int kDisclosureTuckedRadius = 4;
 constexpr int kDisclosureCollapsedRadius = 12;
 constexpr int kDisclosureExpandedRadius = 16;
 constexpr int kDisclosureLogoSize = 20;
@@ -1964,6 +1965,24 @@ X11Rect ComputeDisclosureCollapseHitRect(int width, int height) noexcept {
   return X11Rect{x0, y0, std::max(0, x1 - x0), std::max(0, y1 - y0)};
 }
 
+X11Rect ComputeDisclosureTuckButtonRect(int width, int height) noexcept {
+  const X11Rect collapse = ComputeDisclosureCollapseButtonRect(width, height);
+  const int btn_w = std::min(26, std::max(1, collapse.x - 8));
+  const int btn_x = std::max(0, collapse.x - btn_w - 8);
+  return X11Rect{btn_x, collapse.y, btn_w, collapse.height};
+}
+
+X11Rect ComputeDisclosureTuckHitRect(int width, int height) noexcept {
+  const X11Rect btn = ComputeDisclosureTuckButtonRect(width, height);
+  const X11Rect collapse_hit = ComputeDisclosureCollapseHitRect(width, height);
+  constexpr int kHitPad = 4;
+  const int x0 = std::max(0, btn.x - kHitPad);
+  const int y0 = std::max(0, btn.y - kHitPad);
+  const int x1 = std::min(collapse_hit.x, btn.x + btn.width + kHitPad);
+  const int y1 = std::min(std::max(1, height), btn.y + btn.height + kHitPad);
+  return X11Rect{x0, y0, std::max(0, x1 - x0), std::max(0, y1 - y0)};
+}
+
 bool IsPointInRect(int px, int py, const X11Rect& rect) noexcept {
   return px >= rect.x && px < rect.x + rect.width &&
          py >= rect.y && py < rect.y + rect.height;
@@ -2021,7 +2040,45 @@ void X11DisclosureAdapter::SnapshotActivity(std::int64_t now_ms,
   *frame = activity_state_.Frame(now_ms);
 }
 
+void DrawX11TuckedChevron(Display* display, Window window, GC gc,
+                          int width, int height,
+                          common::LocalIndicatorEdge edge,
+                          unsigned long pixel) {
+  XSetForeground(display, gc, pixel);
+  const int cx = width / 2;
+  const int cy = height / 2;
+  switch (edge) {
+    case common::LocalIndicatorEdge::kRight:
+      // '<' chevron centered vertically
+      XFillRectangle(display, window, gc, cx - 1, cy - 1, 2, 2);
+      XFillRectangle(display, window, gc, cx, cy - 3, 2, 2);
+      XFillRectangle(display, window, gc, cx, cy + 1, 2, 2);
+      break;
+    case common::LocalIndicatorEdge::kLeft:
+      // '>' chevron centered vertically
+      XFillRectangle(display, window, gc, cx, cy - 1, 2, 2);
+      XFillRectangle(display, window, gc, cx - 1, cy - 3, 2, 2);
+      XFillRectangle(display, window, gc, cx - 1, cy + 1, 2, 2);
+      break;
+    case common::LocalIndicatorEdge::kTop:
+      // 'v' chevron centered horizontally
+      XFillRectangle(display, window, gc, cx - 1, cy, 2, 2);
+      XFillRectangle(display, window, gc, cx - 3, cy - 1, 2, 2);
+      XFillRectangle(display, window, gc, cx + 1, cy - 1, 2, 2);
+      break;
+    case common::LocalIndicatorEdge::kBottom:
+      // '^' chevron centered horizontally
+      XFillRectangle(display, window, gc, cx - 1, cy - 1, 2, 2);
+      XFillRectangle(display, window, gc, cx - 3, cy, 2, 2);
+      XFillRectangle(display, window, gc, cx + 1, cy, 2, 2);
+      break;
+  }
+}
+
 int X11DisclosureAdapter::DesiredWidthLocked() const noexcept {
+  if (tucked_.load()) {
+    return common::LocalIndicatorTuckedSize(anchor_.edge).width;
+  }
   if (!collapsed_.load()) return kDisclosureExpandedWidth;
   bool activity_active = false;
   int frame = 0;
@@ -2032,6 +2089,9 @@ int X11DisclosureAdapter::DesiredWidthLocked() const noexcept {
 }
 
 int X11DisclosureAdapter::DesiredHeightLocked() const noexcept {
+  if (tucked_.load()) {
+    return common::LocalIndicatorTuckedSize(anchor_.edge).height;
+  }
   return collapsed_.load() ? kDisclosureCollapsedHeight
                            : kDisclosureExpandedHeight;
 }
@@ -2041,9 +2101,14 @@ X11Rect X11DisclosureAdapter::DesiredGeometryLocked() const noexcept {
   if (display == nullptr) return X11Rect{};
   const int screen = DefaultScreen(display);
   const X11Rect work = ResolveDisclosureWorkArea(display, screen);
-  return ComputeDisclosureGeometry(
-      DesiredWidthLocked(), DesiredHeightLocked(), work.x, work.y, work.width,
-      work.height, kDisclosureMargin);
+  const common::LocalIndicatorRect target =
+      common::LocalIndicatorAnchorGeometry(
+          common::LocalIndicatorRect{work.x, work.y, work.width, work.height},
+          DesiredWidthLocked(), DesiredHeightLocked(),
+          common::LocalIndicatorResolveDisplayMode(collapsed_.load(),
+                                                   tucked_.load()),
+          kDisclosureMargin, anchor_);
+  return X11Rect{target.x, target.y, target.width, target.height};
 }
 
 void X11DisclosureAdapter::NotifyActivity() noexcept {
@@ -2058,7 +2123,8 @@ void X11DisclosureAdapter::SetOpenManagementHandlerForTest(
 }
 
 void X11DisclosureAdapter::ApplyRoundedShapeLocked(int width, int height,
-                                                   bool collapsed) noexcept {
+                                                   bool collapsed,
+                                                   bool tucked) noexcept {
   Display* display = Dpy(connection_);
   if (display == nullptr || window_ == 0 || width <= 0 || height <= 0) return;
   int shape_event = 0;
@@ -2077,8 +2143,9 @@ void X11DisclosureAdapter::ApplyRoundedShapeLocked(int width, int height,
                  static_cast<unsigned int>(width),
                  static_cast<unsigned int>(height));
   XSetForeground(display, mask_gc, 1);
-  const int radius =
-      collapsed ? kDisclosureCollapsedRadius : kDisclosureExpandedRadius;
+  const int radius = tucked ? kDisclosureTuckedRadius
+                            : (collapsed ? kDisclosureCollapsedRadius
+                                         : kDisclosureExpandedRadius);
   FillRoundedRect(display, mask, mask_gc, 0, 0, width, height, radius);
   XShapeCombineMask(display, window_, ShapeBounding, 0, 0, mask, ShapeSet);
   XFreeGC(display, mask_gc);
@@ -2094,6 +2161,7 @@ void X11DisclosureAdapter::DrawLocked() {
   const auto controllers = controllers_.load();
   const bool paused = access_paused_.load();
   const bool collapsed = collapsed_.load();
+  const bool tucked = tucked_.load();
   bool activity_active = false;
   int frame = 0;
   SnapshotActivity(NowMicroseconds() / 1000, &activity_active, &frame);
@@ -2101,7 +2169,8 @@ void X11DisclosureAdapter::DrawLocked() {
   // ResizeDisclosureLocked / XCreateWindow updates actual_window_width_.
   const int width = actual_window_width_;
   const int height = actual_window_height_;
-  last_drawn_frame_ = activity_active ? frame : -1;
+  actual_drawn_edge_ = anchor_.edge;
+  last_drawn_frame_ = (!tucked && activity_active) ? frame : -1;
 
   const DisclosurePalette palette =
       CurrentDisclosurePalette(paused, viewers, controllers);
@@ -2114,8 +2183,9 @@ void X11DisclosureAdapter::DrawLocked() {
   const unsigned long detail_pixel =
       ResolveX11ColorPixel(display, screen, palette.detail);
 
-  const int radius =
-      collapsed ? kDisclosureCollapsedRadius : kDisclosureExpandedRadius;
+  const int radius = tucked ? kDisclosureTuckedRadius
+                            : (collapsed ? kDisclosureCollapsedRadius
+                                         : kDisclosureExpandedRadius);
   XSetForeground(display, gc, border_pixel);
   XFillRectangle(display, window_, gc, 0, 0,
                  static_cast<unsigned int>(width),
@@ -2126,10 +2196,13 @@ void X11DisclosureAdapter::DrawLocked() {
                     std::max(1, radius - 2));
   }
 
-  if (collapsed) {
+  if (tucked) {
+    DrawX11TuckedChevron(display, window_, gc, width, height, anchor_.edge,
+                         border_pixel);
+  } else if (collapsed) {
     XSetForeground(display, gc, border_pixel);
-    const char arrow[] = {common::LocalIndicatorExpandChevron(
-        common::LocalIndicatorEdge::kRight), '\0'};
+    const char arrow[] = {common::LocalIndicatorExpandChevron(anchor_.edge),
+                          '\0'};
     XDrawString(display, window_, gc, 7, height / 2 + 5, arrow, 1);
     const std::string badge = common::LocalIndicatorBadgeText(viewers);
     if (width >= common::kLocalIndicatorActiveWidth &&
@@ -2171,7 +2244,7 @@ void X11DisclosureAdapter::DrawLocked() {
     }
 
     XSetForeground(display, gc, title_pixel);
-    const std::string heading = (width >= 260)
+    const std::string heading = (width >= 280)
         ? (std::string(common::kAiDeskProductName) + " - Remote Desktop")
         : std::string(common::kAiDeskProductName);
     XDrawString(display, window_, gc, logo_x + kDisclosureLogoSize + 10, 29,
@@ -2187,13 +2260,28 @@ void X11DisclosureAdapter::DrawLocked() {
     XDrawString(display, window_, gc, 18, 60, status.c_str(),
                 static_cast<int>(status.size()));
 
-    const X11Rect btn = ComputeDisclosureCollapseButtonRect(width, height);
     const unsigned long collapse_fill =
         ResolveX11ColorPixel(display, screen, palette.collapse_fill);
     const unsigned long collapse_border =
         ResolveX11ColorPixel(display, screen, palette.collapse_border);
     const unsigned long collapse_arrow =
         ResolveX11ColorPixel(display, screen, palette.collapse_arrow);
+
+    const X11Rect tuck_btn = ComputeDisclosureTuckButtonRect(width, height);
+    XSetForeground(display, gc, collapse_border);
+    FillRoundedRect(display, window_, gc, tuck_btn.x, tuck_btn.y,
+                    tuck_btn.width, tuck_btn.height, 8);
+    if (tuck_btn.width > 2 && tuck_btn.height > 2) {
+      XSetForeground(display, gc, collapse_fill);
+      FillRoundedRect(display, window_, gc, tuck_btn.x + 1, tuck_btn.y + 1,
+                      tuck_btn.width - 2, tuck_btn.height - 2, 7);
+    }
+    XSetForeground(display, gc, collapse_arrow);
+    XFillRectangle(display, window_, gc,
+                   tuck_btn.x + std::max(4, tuck_btn.width / 2 - 4),
+                   tuck_btn.y + tuck_btn.height / 2, 8, 2);
+
+    const X11Rect btn = ComputeDisclosureCollapseButtonRect(width, height);
     XSetForeground(display, gc, collapse_border);
     FillRoundedRect(display, window_, gc, btn.x, btn.y, btn.width, btn.height, 8);
     if (btn.width > 2 && btn.height > 2) {
@@ -2202,7 +2290,8 @@ void X11DisclosureAdapter::DrawLocked() {
                       btn.width - 2, btn.height - 2, 7);
     }
     XSetForeground(display, gc, collapse_arrow);
-    const char collapse[] = {'>', '\0'};
+    const char collapse[] = {common::LocalIndicatorCollapseChevron(anchor_.edge),
+                             '\0'};
     XDrawString(display, window_, gc, btn.x + std::max(2, btn.width / 2 - 3),
                 btn.y + std::max(10, btn.height / 2 + 4), collapse, 1);
   }
@@ -2213,11 +2302,13 @@ void X11DisclosureAdapter::ResizeDisclosureLocked() {
   Display* display = Dpy(connection_);
   if (display == nullptr || window_ == 0) return;
   const bool collapsed = collapsed_.load();
+  const bool tucked = tucked_.load();
   const X11Rect geom = DesiredGeometryLocked();
   const bool size_or_shape_changed =
       !has_applied_shape_ || geom.width != actual_window_width_ ||
       geom.height != actual_window_height_ ||
-      collapsed != actual_shape_collapsed_;
+      collapsed != actual_shape_collapsed_ ||
+      tucked != actual_shape_tucked_;
   if (geom.x != actual_window_x_ || geom.y != actual_window_y_ ||
       geom.width != actual_window_width_ ||
       geom.height != actual_window_height_) {
@@ -2230,8 +2321,9 @@ void X11DisclosureAdapter::ResizeDisclosureLocked() {
     actual_window_height_ = geom.height;
   }
   if (size_or_shape_changed) {
-    ApplyRoundedShapeLocked(geom.width, geom.height, collapsed);
+    ApplyRoundedShapeLocked(geom.width, geom.height, collapsed, tucked);
     actual_shape_collapsed_ = collapsed;
+    actual_shape_tucked_ = tucked;
     has_applied_shape_ = true;
   }
   XMapRaised(display, window_);
@@ -2242,6 +2334,7 @@ void X11DisclosureAdapter::RedrawLoop() {
   Display* display = Dpy(connection_);
   while (running_.load(std::memory_order_relaxed)) {
     bool open_management = false;
+    bool sleep_fast = false;
     std::function<void()> test_open_handler;
     {
       std::lock_guard<std::mutex> lock(state_mutex_);
@@ -2255,12 +2348,73 @@ void X11DisclosureAdapter::RedrawLoop() {
       // its own owner to find.
       XEvent event;
       bool saw_expose = false;
-      while (XCheckWindowEvent(display, window_, ExposureMask | ButtonPressMask,
-                               &event)) {
+      constexpr long kEventMask = ExposureMask | ButtonPressMask |
+                                  ButtonReleaseMask | PointerMotionMask;
+      while (XCheckWindowEvent(display, window_, kEventMask, &event)) {
         if (event.type == Expose) saw_expose = true;
         if (event.type == ButtonPress && event.xbutton.button == Button1) {
+          pointer_down_ = true;
+          pointer_dragging_ = false;
+          press_root_x_ = event.xbutton.x_root;
+          press_root_y_ = event.xbutton.y_root;
+          drag_start_win_x_ = actual_window_x_;
+          drag_start_win_y_ = actual_window_y_;
+        } else if (event.type == MotionNotify && pointer_down_) {
+          const int cur_rx = event.xmotion.x_root;
+          const int cur_ry = event.xmotion.y_root;
+          if (!pointer_dragging_ &&
+              common::LocalIndicatorDragExceeded(press_root_x_, press_root_y_,
+                                                 cur_rx, cur_ry)) {
+            pointer_dragging_ = true;
+          }
+          if (pointer_dragging_) {
+            const int screen = DefaultScreen(display);
+            const X11Rect work = ResolveDisclosureWorkArea(display, screen);
+            const int raw_x = drag_start_win_x_ + (cur_rx - press_root_x_);
+            const int raw_y = drag_start_win_y_ + (cur_ry - press_root_y_);
+            const auto prev_edge = anchor_.edge;
+            common::LocalIndicatorRecordDragAnchor(
+                anchor_,
+                common::LocalIndicatorRect{work.x, work.y, work.width,
+                                           work.height},
+                common::LocalIndicatorRect{raw_x, raw_y, actual_window_width_,
+                                           actual_window_height_});
+            if (anchor_.anchor_x != actual_window_x_ ||
+                anchor_.anchor_y != actual_window_y_) {
+              XMoveWindow(display, window_, anchor_.anchor_x, anchor_.anchor_y);
+              actual_window_x_ = anchor_.anchor_x;
+              actual_window_y_ = anchor_.anchor_y;
+            }
+            if (anchor_.edge != prev_edge) {
+              DrawLocked();
+            } else {
+              XFlush(display);
+            }
+          }
+        } else if (event.type == ButtonRelease &&
+                   event.xbutton.button == Button1 && pointer_down_) {
+          const bool was_dragging = pointer_dragging_;
+          pointer_down_ = false;
+          pointer_dragging_ = false;
+          if (was_dragging) {
+            if (tucked_.load()) {
+              ResizeDisclosureLocked();
+            }
+            saw_expose = false;
+            continue;
+          }
+          if (tucked_.load()) {
+            tucked_ = false;
+            collapsed_ = true;
+            collapse_deadline_ms_ = 0;
+            ResizeDisclosureLocked();
+            saw_expose = false;
+            continue;
+          }
           const bool collapsed = collapsed_.load();
           const X11Rect collapse_hit = ComputeDisclosureCollapseHitRect(
+              actual_window_width_, actual_window_height_);
+          const X11Rect tuck_hit = ComputeDisclosureTuckHitRect(
               actual_window_width_, actual_window_height_);
           if (collapsed ||
               IsPointInRect(event.xbutton.x, event.xbutton.y, collapse_hit)) {
@@ -2275,34 +2429,54 @@ void X11DisclosureAdapter::RedrawLoop() {
             saw_expose = false;
             continue;
           }
+          if (IsPointInRect(event.xbutton.x, event.xbutton.y, tuck_hit)) {
+            tucked_ = true;
+            collapsed_ = true;
+            collapse_deadline_ms_ = 0;
+            ResizeDisclosureLocked();
+            saw_expose = false;
+            continue;
+          }
           open_management = true;
           test_open_handler = open_management_handler_for_test_;
+        } else if (event.type == ButtonRelease &&
+                   event.xbutton.button == Button3) {
+          if (collapsed_.load() && !tucked_.load() && !pointer_dragging_) {
+            tucked_ = true;
+            collapse_deadline_ms_ = 0;
+            ResizeDisclosureLocked();
+            saw_expose = false;
+          }
         }
       }
+      sleep_fast = pointer_down_;
       const std::int64_t now_ms = NowMicroseconds() / 1000;
       const std::int64_t deadline = collapse_deadline_ms_.load();
       bool activity_active = false;
       int frame = 0;
-      if (collapsed_.load()) {
+      if (collapsed_.load() && !tucked_.load()) {
         SnapshotActivity(now_ms, &activity_active, &frame);
       }
-      if (!collapsed_.load() && deadline > 0 &&
+      if (!collapsed_.load() && !tucked_.load() && deadline > 0 &&
           now_ms >= deadline && viewers_.load() > 0) {
         collapsed_ = true;
         collapse_deadline_ms_ = 0;
         ResizeDisclosureLocked();
-      } else {
+      } else if (!pointer_dragging_) {
         const X11Rect desired = DesiredGeometryLocked();
         if (desired.x != actual_window_x_ || desired.y != actual_window_y_ ||
             desired.width != actual_window_width_ ||
             desired.height != actual_window_height_) {
           ResizeDisclosureLocked();
         } else if (saw_expose ||
-                   (collapsed_.load() &&
+                   anchor_.edge != actual_drawn_edge_ ||
+                   (collapsed_.load() && !tucked_.load() &&
                     (activity_active ? frame != last_drawn_frame_
                                      : last_drawn_frame_ != -1))) {
           DrawLocked();
         }
+      } else if (saw_expose) {
+        DrawLocked();
       }
     }
     if (open_management) {
@@ -2325,7 +2499,8 @@ void X11DisclosureAdapter::RedrawLoop() {
         if (child > 0) waitpid(child, nullptr, 0);
       }
     }
-    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    std::this_thread::sleep_for(
+        std::chrono::milliseconds(sleep_fast ? 16 : 100));
   }
 }
 
@@ -2355,6 +2530,7 @@ bool X11DisclosureAdapter::Show(std::uint32_t viewers,
 
   const int screen = DefaultScreen(display);
   const bool collapsed = collapsed_.load();
+  const bool tucked = tucked_.load();
   const X11Rect geom = DesiredGeometryLocked();
 
   XSetWindowAttributes attributes;
@@ -2368,7 +2544,8 @@ bool X11DisclosureAdapter::Show(std::uint32_t viewers,
                                         // cooperation with "always on top".
   attributes.background_pixel = ResolveX11ColorPixel(
       display, screen, DisclosureRgb{kSurfaceR, kSurfaceG, kSurfaceB});
-  attributes.event_mask = ExposureMask | ButtonPressMask;
+  attributes.event_mask =
+      ExposureMask | ButtonPressMask | ButtonReleaseMask | PointerMotionMask;
   window_ = XCreateWindow(
       display, DefaultRootWindow(display), geom.x, geom.y,
       static_cast<unsigned int>(geom.width),
@@ -2382,8 +2559,9 @@ bool X11DisclosureAdapter::Show(std::uint32_t viewers,
   actual_window_height_ = geom.height;
   gc_ = static_cast<unsigned long>(reinterpret_cast<uintptr_t>(
       XCreateGC(display, window_, 0, nullptr)));
-  ApplyRoundedShapeLocked(geom.width, geom.height, collapsed);
+  ApplyRoundedShapeLocked(geom.width, geom.height, collapsed, tucked);
   actual_shape_collapsed_ = collapsed;
+  actual_shape_tucked_ = tucked;
   has_applied_shape_ = true;
   XMapRaised(display, window_);
   DrawLocked();
@@ -2432,6 +2610,8 @@ void X11DisclosureAdapter::DestroyWindow() noexcept {
   }
   window_ = 0;
   gc_ = 0;
+  pointer_down_ = false;
+  pointer_dragging_ = false;
   actual_window_x_ = 0;
   actual_window_y_ = 0;
   has_applied_shape_ = false;

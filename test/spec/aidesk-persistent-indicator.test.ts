@@ -45,6 +45,15 @@ describe('aiDesk persistent local affordance', () => {
     expect(source).toContain('NotifyInputActivityOnUiThread(window)');
     expect(source).toContain('DrawTinyRobot(');
     expect(source).toContain('LocalIndicatorEdge::kRight');
+    expect(source).toContain('case WM_LBUTTONDOWN:');
+    expect(source).toContain('case WM_MOUSEMOVE:');
+    expect(source).toContain('case WM_CAPTURECHANGED:');
+    expect(source).toContain('case WM_RBUTTONUP:');
+    expect(source).toContain('SetTucked(true)');
+    expect(source).toContain('SetTucked(false)');
+    expect(source).toContain('TuckRect(const RECT& client, UINT dpi)');
+    expect(source).toContain('common::LocalIndicatorDragExceeded(');
+    expect(source).toContain('common::LocalIndicatorAnchorGeometry(');
   });
 
   it('anchors Linux at the bottom-right corner with branded aiDesk.to rendering, serialized Draw/Resize, and activity animation', async () => {
@@ -98,7 +107,13 @@ describe('aiDesk persistent local affordance', () => {
     // Expose or workarea change triggers ResizeDisclosureLocked when geometry changed.
     expect(loopBlock).toContain('const X11Rect desired = DesiredGeometryLocked();');
     expect(loopBlock).toContain('ComputeDisclosureCollapseHitRect');
+    expect(loopBlock).toContain('ComputeDisclosureTuckHitRect');
     expect(loopBlock).toContain('IsPointInRect(');
+    expect(loopBlock).toContain('PointerMotionMask');
+    expect(loopBlock).toContain('ButtonReleaseMask');
+    expect(loopBlock).toContain('MotionNotify');
+    expect(loopBlock).toContain('ButtonRelease');
+    expect(loopBlock).toContain('Button3');
     expect(source).toContain('(item_count % 4) != 0');
     expect(source).toContain('bytes_after == 0 && nitems >= 4 && (nitems % 4) == 0');
     expect(source).toContain('XGetWindowAttributes(display, root, &root_attrs)');
@@ -107,6 +122,7 @@ describe('aiDesk persistent local affordance', () => {
     expect(source).toContain('collapse_deadline_ms_');
     expect(source).toContain('next_collapsed = !collapsed');
     expect(source).toContain('LocalIndicatorEdge::kRight');
+    expect(drawBlock).toContain('DrawX11TuckedChevron(');
   });
 
   it('keeps the shared Linux/common generated brand header synced with the canonical logo', async () => {
@@ -174,8 +190,14 @@ describe('aiDesk persistent local affordance', () => {
             '  assert(tiny.x == 0 && tiny.y == 0 && tiny.width == 300 && tiny.height == 70);',
             '  const auto btn = rd::ComputeDisclosureCollapseButtonRect(320, 84);',
             '  const auto hit = rd::ComputeDisclosureCollapseHitRect(320, 84);',
+            '  const auto tuck_btn = rd::ComputeDisclosureTuckButtonRect(320, 84);',
+            '  const auto tuck_hit = rd::ComputeDisclosureTuckHitRect(320, 84);',
             '  assert(rd::IsPointInRect(btn.x + btn.width / 2, btn.y + btn.height / 2, hit));',
+            '  assert(rd::IsPointInRect(tuck_btn.x + tuck_btn.width / 2, tuck_btn.y + tuck_btn.height / 2, tuck_hit));',
+            '  assert(!rd::IsPointInRect(btn.x + btn.width / 2, btn.y + btn.height / 2, tuck_hit));',
+            '  assert(!rd::IsPointInRect(tuck_btn.x + tuck_btn.width / 2, tuck_btn.y + tuck_btn.height / 2, hit));',
             '  assert(!rd::IsPointInRect(286, 60, hit));',
+            '  assert(!rd::IsPointInRect(286, 60, tuck_hit));',
             '  if (argc > 1 && std::string(argv[1]) == "--live-x11") {',
             '    auto conn = rd::X11Connection::Open();',
             '    assert(conn != nullptr);',
@@ -277,7 +299,87 @@ describe('aiDesk persistent local affordance', () => {
             '    XGetWindowAttributes(dpy, win, &attrs);',
             '    assert(attrs.width == 320 && attrs.height == 84);',
             '    assert(attrs.x == 800 - 320 - 14 && attrs.y == 600 - 84 - 14);',
+            '    // Live drag, edge-snap, and complete edge-tuck interactions on fresh 800x600 adapter:',
             '    adapter.Hide();',
+            '  }',
+            '  if (argc > 1 && std::string(argv[1]) == "--live-x11") {',
+            '    auto conn2 = rd::X11Connection::Open();',
+            '    assert(conn2 != nullptr);',
+            '    Display* dpy = static_cast<Display*>(conn2->display());',
+            '    const int s = DefaultScreen(dpy);',
+            '    rd::X11DisclosureAdapter drag_adapter(conn2);',
+            '    std::atomic<int> drag_open_calls{0};',
+            '    drag_adapter.SetOpenManagementHandlerForTest([&] { drag_open_calls.fetch_add(1); });',
+            '    assert(drag_adapter.Show(1, 0));',
+            '    std::this_thread::sleep_for(std::chrono::milliseconds(150));',
+            '    const Window win = FindIndicator(dpy, RootWindow(dpy, s), 76, 38);',
+            '    assert(win != 0);',
+            '    XWindowAttributes attrs{};',
+            '    XGetWindowAttributes(dpy, win, &attrs);',
+            '    const int start_x = attrs.x, start_y = attrs.y;',
+            '    // Sub-threshold pointer jitter (< 5px) is a click -> expands cleanly.',
+            '    XTestFakeMotionEvent(dpy, -1, start_x + 20, start_y + 15, CurrentTime);',
+            '    XTestFakeButtonEvent(dpy, 1, True, CurrentTime);',
+            '    XTestFakeMotionEvent(dpy, -1, start_x + 22, start_y + 16, CurrentTime);',
+            '    XTestFakeButtonEvent(dpy, 1, False, CurrentTime);',
+            '    XSync(dpy, False);',
+            '    std::this_thread::sleep_for(std::chrono::milliseconds(200));',
+            '    XGetWindowAttributes(dpy, win, &attrs);',
+            '    assert(attrs.width == 320 && attrs.height == 84);',
+            '    // Click collapse back to compact 76x38.',
+            '    XTestFakeMotionEvent(dpy, -1, attrs.x + btn.x + btn.width / 2, attrs.y + btn.y + btn.height / 2, CurrentTime);',
+            '    XTestFakeButtonEvent(dpy, 1, True, CurrentTime);',
+            '    XTestFakeButtonEvent(dpy, 1, False, CurrentTime);',
+            '    XSync(dpy, False);',
+            '    std::this_thread::sleep_for(std::chrono::milliseconds(200));',
+            '    XGetWindowAttributes(dpy, win, &attrs);',
+            '    assert(attrs.width == 76 && attrs.height == 38);',
+            '    // Drag >= 5px near top-left edge -> moves window, does NOT expand or open management.',
+            '    const int press_x = attrs.x + 20, press_y = attrs.y + 15;',
+            '    XTestFakeMotionEvent(dpy, -1, press_x, press_y, CurrentTime);',
+            '    XTestFakeButtonEvent(dpy, 1, True, CurrentTime);',
+            '    XTestFakeMotionEvent(dpy, -1, 30, 22, CurrentTime);',
+            '    XTestFakeButtonEvent(dpy, 1, False, CurrentTime);',
+            '    XSync(dpy, False);',
+            '    std::this_thread::sleep_for(std::chrono::milliseconds(220));',
+            '    XGetWindowAttributes(dpy, win, &attrs);',
+            '    assert(attrs.width == 76 && attrs.height == 38);',
+            '    assert(attrs.x < 100 && attrs.y < 100);',
+            '    assert(drag_open_calls.load() == 0);',
+            '    // Expand from dragged top edge, then click Tuck button -> shrinks flush to top edge (40x10 at y=0).',
+            '    XTestFakeMotionEvent(dpy, -1, attrs.x + 20, attrs.y + 15, CurrentTime);',
+            '    XTestFakeButtonEvent(dpy, 1, True, CurrentTime);',
+            '    XTestFakeButtonEvent(dpy, 1, False, CurrentTime);',
+            '    XSync(dpy, False);',
+            '    std::this_thread::sleep_for(std::chrono::milliseconds(200));',
+            '    XGetWindowAttributes(dpy, win, &attrs);',
+            '    assert(attrs.width == 320 && attrs.height == 84);',
+            '    assert(attrs.x >= 0 && attrs.y >= 0 && attrs.x + attrs.width <= 800 && attrs.y + attrs.height <= 600);',
+            '    XTestFakeMotionEvent(dpy, -1, attrs.x + tuck_btn.x + tuck_btn.width / 2, attrs.y + tuck_btn.y + tuck_btn.height / 2, CurrentTime);',
+            '    XTestFakeButtonEvent(dpy, 1, True, CurrentTime);',
+            '    XTestFakeButtonEvent(dpy, 1, False, CurrentTime);',
+            '    XSync(dpy, False);',
+            '    std::this_thread::sleep_for(std::chrono::milliseconds(200));',
+            '    XGetWindowAttributes(dpy, win, &attrs);',
+            '    assert(attrs.width == 40 && attrs.height == 10 && attrs.y == 0);',
+            '    assert(drag_open_calls.load() == 0);',
+            '    // Click tucked sliver -> restores to 76x38 compact.',
+            '    XTestFakeMotionEvent(dpy, -1, attrs.x + 20, attrs.y + 5, CurrentTime);',
+            '    XTestFakeButtonEvent(dpy, 1, True, CurrentTime);',
+            '    XTestFakeButtonEvent(dpy, 1, False, CurrentTime);',
+            '    XSync(dpy, False);',
+            '    std::this_thread::sleep_for(std::chrono::milliseconds(200));',
+            '    XGetWindowAttributes(dpy, win, &attrs);',
+            '    assert(attrs.width == 76 && attrs.height == 38);',
+            '    // Right-click (Button3) compact pill near top edge -> tucks immediately to 40x10 flush edge.',
+            '    XTestFakeMotionEvent(dpy, -1, attrs.x + 20, attrs.y + 15, CurrentTime);',
+            '    XTestFakeButtonEvent(dpy, 3, True, CurrentTime);',
+            '    XTestFakeButtonEvent(dpy, 3, False, CurrentTime);',
+            '    XSync(dpy, False);',
+            '    std::this_thread::sleep_for(std::chrono::milliseconds(200));',
+            '    XGetWindowAttributes(dpy, win, &attrs);',
+            '    assert(attrs.width == 40 && attrs.height == 10 && attrs.y == 0);',
+            '    drag_adapter.Hide();',
             '  }',
             '  return 0;',
             '}',
@@ -421,7 +523,103 @@ describe('aiDesk persistent local affordance', () => {
     expect(mac).toContain('NSMakeRect(4.0, 7.0, 18.0, 24.0)');
     expect(mac).toContain('NSMakeRect(22.0, 8.0, 22.0, 22.0)');
     expect(mac).toContain('NSMakeRect(47.0, 7.0, 25.0, 24.0)');
+    expect(mac).toContain('mouseDragged:');
+    expect(mac).toContain('rightMouseUp:');
+    expect(mac).toContain('applyTucked:');
+    expect(mac).toContain('tuckRect');
+    expect(mac).toContain('LocalIndicatorRecordDragAnchor');
+    expect(mac).toContain('LocalIndicatorAnchorGeometry');
   });
+
+  it('computes shared drag thresholds, edge snapping, clamping, and flush tucked geometry cleanly', async () => {
+    const compiler = process.platform === 'darwin' ? 'clang++' : 'g++';
+    const dir = mkdtempSync(resolve(tmpdir(), 'imcodes-indicator-geom-'));
+    try {
+      const cppPath = resolve(dir, 'geom_test.cc');
+      const binPath = resolve(dir, 'geom_test');
+      const headerPath = resolve(__dirname, '..', '..', 'native', 'remote-desktop-common', 'local_indicator_visuals.h');
+      writeFileSync(
+        cppPath,
+        [
+          '#include <cassert>',
+          `#include "${headerPath}"`,
+          'using namespace imcodes::remote_desktop::common;',
+          'int main() {',
+          '  // 1. Drag threshold: < 5px stays click, >= 5px becomes drag.',
+          '  assert(!LocalIndicatorDragExceeded(100, 100, 104, 100));',
+          '  assert(!LocalIndicatorDragExceeded(100, 100, 103, 103));',
+          '  assert(LocalIndicatorDragExceeded(100, 100, 105, 100));',
+          '  assert(LocalIndicatorDragExceeded(100, 100, 103, 104));',
+          '  assert(LocalIndicatorDragExceeded(100, 100, 96, 97));',
+          '',
+          '  // 2. Tucked dimensions match edge orientation.',
+          '  const auto right_tab = LocalIndicatorTuckedSize(LocalIndicatorEdge::kRight);',
+          '  assert(right_tab.width == 10 && right_tab.height == 40);',
+          '  const auto left_tab = LocalIndicatorTuckedSize(LocalIndicatorEdge::kLeft);',
+          '  assert(left_tab.width == 10 && left_tab.height == 40);',
+          '  const auto top_tab = LocalIndicatorTuckedSize(LocalIndicatorEdge::kTop);',
+          '  assert(top_tab.width == 40 && top_tab.height == 10);',
+          '  const auto bottom_tab = LocalIndicatorTuckedSize(LocalIndicatorEdge::kBottom);',
+          '  assert(bottom_tab.width == 40 && bottom_tab.height == 10);',
+          '',
+          '  // 3. Nearest edge selection & tie-break across all 4 edges.',
+          '  const LocalIndicatorRect work{10, 20, 1280, 760};',
+          '  assert(LocalIndicatorNearestEdge(work, {1222, 728, 54, 38}) == LocalIndicatorEdge::kRight);',
+          '  assert(LocalIndicatorNearestEdge(work, {14, 300, 54, 38}) == LocalIndicatorEdge::kLeft);',
+          '  assert(LocalIndicatorNearestEdge(work, {400, 24, 54, 38}) == LocalIndicatorEdge::kTop);',
+          '  assert(LocalIndicatorNearestEdge(work, {400, 738, 54, 38}) == LocalIndicatorEdge::kBottom);',
+          '',
+          '  // 4. Default anchor (has_custom_position == false) stays pinned bottom-right, and tucks flush right.',
+          '  LocalIndicatorAnchorState anchor{};',
+          '  const auto def_compact = LocalIndicatorAnchorGeometry(work, 54, 38, LocalIndicatorDisplayMode::kCompact, 14, anchor);',
+          '  assert(def_compact.x == 1290 - 54 - 14 && def_compact.y == 780 - 38 - 14);',
+          '  const auto def_tucked = LocalIndicatorAnchorGeometry(work, 10, 40, LocalIndicatorDisplayMode::kTucked, 14, anchor);',
+          '  assert(def_tucked.x == 1290 - 10 && def_tucked.width == 10 && def_tucked.height == 40);',
+          '',
+          '  // 5. Drag near Left edge keeps left pinned on expand and tucks flush x = work.x (0px margin).',
+          '  LocalIndicatorRecordDragAnchor(anchor, work, {18, 220, 54, 38});',
+          '  assert(anchor.has_custom_position && anchor.edge == LocalIndicatorEdge::kLeft);',
+          '  const auto left_expanded = LocalIndicatorAnchorGeometry(work, 368, 148, LocalIndicatorDisplayMode::kExpanded, 14, anchor);',
+          '  assert(left_expanded.x == 18 && left_expanded.y == 220);',
+          '  assert(left_expanded.x + left_expanded.width <= work.x + work.width);',
+          '  const auto left_tucked = LocalIndicatorAnchorGeometry(work, 10, 40, LocalIndicatorDisplayMode::kTucked, 14, anchor);',
+          '  assert(left_tucked.x == work.x && left_tucked.width == 10 && left_tucked.height == 40);',
+          '',
+          '  // 6. Drag near Top edge tucks flush y = work.y and expands inward without offscreen overflow.',
+          '  LocalIndicatorRecordDragAnchor(anchor, work, {1200, 26, 54, 38});',
+          '  assert(anchor.edge == LocalIndicatorEdge::kTop);',
+          '  const auto top_expanded = LocalIndicatorAnchorGeometry(work, 320, 84, LocalIndicatorDisplayMode::kExpanded, 14, anchor);',
+          '  assert(top_expanded.y == 26 && top_expanded.x + top_expanded.width <= work.x + work.width);',
+          '  const auto top_tucked = LocalIndicatorAnchorGeometry(work, 40, 10, LocalIndicatorDisplayMode::kTucked, 14, anchor);',
+          '  assert(top_tucked.y == work.y && top_tucked.width == 40 && top_tucked.height == 10);',
+          '',
+          '  // 7. Activity width resize (54 <-> 76) on Right edge pins right edge inward.',
+          '  LocalIndicatorRecordDragAnchor(anchor, work, {1210, 200, 54, 38});',
+          '  assert(anchor.edge == LocalIndicatorEdge::kRight);',
+          '  const auto active_pill = LocalIndicatorAnchorGeometry(work, 76, 38, LocalIndicatorDisplayMode::kCompact, 14, anchor);',
+          '  assert(active_pill.x + active_pill.width == 1210 + 54);',
+          '',
+          '  // 8. Display shrink clamps dragged custom position safely inside smaller work area.',
+          '  const LocalIndicatorRect small_work{0, 0, 800, 600};',
+          '  const auto clamped = LocalIndicatorAnchorGeometry(small_work, 320, 84, LocalIndicatorDisplayMode::kExpanded, 14, anchor);',
+          '  assert(clamped.x >= 0 && clamped.y >= 0 && clamped.x + clamped.width <= 800 && clamped.y + clamped.height <= 600);',
+          '',
+          '  // 9. Tiny work area clamps cleanly without underflow.',
+          '  const LocalIndicatorRect tiny_work{0, 0, 240, 60};',
+          '  const auto tiny_clamped = LocalIndicatorClampOrigin(tiny_work, 368, 148, -20, -10);',
+          '  assert(tiny_clamped.x == 0 && tiny_clamped.y == 0 && tiny_clamped.width == 240 && tiny_clamped.height == 60);',
+          '  return 0;',
+          '}',
+        ].join('\n'),
+      );
+      const compile = await runNative(compiler, ['-std=c++20', '-Wall', '-Wextra', '-Werror', cppPath, '-o', binPath], { encoding: 'utf8' });
+      expect(compile.status, `${compile.stdout}\n${compile.stderr}`).toBe(0);
+      const run = await runNative(binPath, [], { encoding: 'utf8' });
+      expect(run.status, `${run.stdout}\n${run.stderr}`).toBe(0);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, NATIVE_COMPILE_TEST_TIMEOUT_MS);
 
   it('advances robot animation frames continuously across rapid <180ms input bursts and stops 1500ms after the last event', async () => {
     const compiler = process.platform === 'darwin' ? 'clang++' : 'g++';

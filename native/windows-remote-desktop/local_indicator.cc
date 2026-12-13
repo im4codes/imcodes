@@ -267,6 +267,11 @@ void WriteCollapsedPreference(bool collapsed) {
   RegCloseKey(key);
 }
 
+RECT TuckRect(const RECT& client, UINT dpi) {
+  return RECT{client.right - Scaled(dpi, 80), Scaled(dpi, 8),
+              client.right - Scaled(dpi, 46), Scaled(dpi, 40)};
+}
+
 RECT CollapseRect(const RECT& client, UINT dpi) {
   return RECT{client.right - Scaled(dpi, 42), Scaled(dpi, 8),
               client.right - Scaled(dpi, 8), Scaled(dpi, 40)};
@@ -277,9 +282,58 @@ RECT StopRect(const RECT& client, UINT dpi) {
               client.right - Scaled(dpi, 16), client.bottom - Scaled(dpi, 14)};
 }
 
+void DrawChevronLiteral(HDC dc, common::LocalIndicatorEdge edge, RECT& rect,
+                        bool collapse_direction) {
+  const auto visual_edge = edge;
+  if (!collapse_direction) {
+    switch (visual_edge) {
+      case common::LocalIndicatorEdge::kRight:
+        DrawTextW(dc, L"<", -1, &rect,
+                  DT_SINGLELINE | DT_CENTER | DT_VCENTER | DT_NOPREFIX);
+        break;
+      case common::LocalIndicatorEdge::kLeft:
+        DrawTextW(dc, L">", -1, &rect,
+                  DT_SINGLELINE | DT_CENTER | DT_VCENTER | DT_NOPREFIX);
+        break;
+      case common::LocalIndicatorEdge::kTop:
+        DrawTextW(dc, L"v", -1, &rect,
+                  DT_SINGLELINE | DT_CENTER | DT_VCENTER | DT_NOPREFIX);
+        break;
+      case common::LocalIndicatorEdge::kBottom:
+        DrawTextW(dc, L"^", -1, &rect,
+                  DT_SINGLELINE | DT_CENTER | DT_VCENTER | DT_NOPREFIX);
+        break;
+    }
+    return;
+  }
+  switch (visual_edge) {
+    case common::LocalIndicatorEdge::kRight:
+      DrawTextW(dc, L">", -1, &rect,
+                DT_SINGLELINE | DT_CENTER | DT_VCENTER | DT_NOPREFIX);
+      break;
+    case common::LocalIndicatorEdge::kLeft:
+      DrawTextW(dc, L"<", -1, &rect,
+                DT_SINGLELINE | DT_CENTER | DT_VCENTER | DT_NOPREFIX);
+      break;
+    case common::LocalIndicatorEdge::kTop:
+      DrawTextW(dc, L"^", -1, &rect,
+                DT_SINGLELINE | DT_CENTER | DT_VCENTER | DT_NOPREFIX);
+      break;
+    case common::LocalIndicatorEdge::kBottom:
+      DrawTextW(dc, L"v", -1, &rect,
+                DT_SINGLELINE | DT_CENTER | DT_VCENTER | DT_NOPREFIX);
+      break;
+  }
+}
+
 bool Contains(const RECT& rect, int x, int y) {
   const POINT point{x, y};
   return PtInRect(&rect, point) != FALSE;
+}
+
+common::LocalIndicatorRect RectFromWorkArea(const RECT& rc) {
+  return common::LocalIndicatorRect{rc.left, rc.top, rc.right - rc.left,
+                                    rc.bottom - rc.top};
 }
 
 HMONITOR ActiveMonitor() {
@@ -293,6 +347,18 @@ HMONITOR ActiveMonitor() {
   if (GetCursorPos(&cursor))
     return MonitorFromPoint(cursor, MONITOR_DEFAULTTOPRIMARY);
   return MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY);
+}
+
+HMONITOR MonitorForAnchor(const common::LocalIndicatorAnchorState& anchor) {
+  if (!anchor.has_custom_position) {
+    return ActiveMonitor();
+  }
+  const POINT pt{anchor.anchor_x + anchor.anchor_width / 2,
+                 anchor.anchor_y + anchor.anchor_height / 2};
+  if (const HMONITOR monitor = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST)) {
+    return monitor;
+  }
+  return ActiveMonitor();
 }
 
 HFONT CreateUiFont(HWND window, int points, int weight) {
@@ -514,7 +580,84 @@ LRESULT LocalIndicator::HandleMessage(HWND window, UINT message,
       return 0;
     case WM_ERASEBKGND:
       return 1;
+    case WM_LBUTTONDOWN: {
+      POINT screen_pt{};
+      if (!GetCursorPos(&screen_pt)) {
+        screen_pt.x = GET_X_LPARAM(lparam);
+        screen_pt.y = GET_Y_LPARAM(lparam);
+        ClientToScreen(window, &screen_pt);
+      }
+      RECT win_rect{};
+      GetWindowRect(window, &win_rect);
+      mouse_down_ = true;
+      dragging_ = false;
+      drag_press_screen_ = screen_pt;
+      drag_origin_ = POINT{win_rect.left, win_rect.top};
+      SetCapture(window);
+      return 0;
+    }
+    case WM_MOUSEMOVE: {
+      if (!mouse_down_) break;
+      POINT screen_pt{};
+      if (!GetCursorPos(&screen_pt)) break;
+      if (!dragging_) {
+        if (!common::LocalIndicatorDragExceeded(
+                drag_press_screen_.x, drag_press_screen_.y, screen_pt.x,
+                screen_pt.y)) {
+          return 0;
+        }
+        dragging_ = true;
+      }
+      RECT win_rect{};
+      GetWindowRect(window, &win_rect);
+      const int cur_w =
+          std::max(1, static_cast<int>(win_rect.right - win_rect.left));
+      const int cur_h =
+          std::max(1, static_cast<int>(win_rect.bottom - win_rect.top));
+      const int raw_x = drag_origin_.x + (screen_pt.x - drag_press_screen_.x);
+      const int raw_y = drag_origin_.y + (screen_pt.y - drag_press_screen_.y);
+      MONITORINFO info{};
+      info.cbSize = sizeof(info);
+      const HMONITOR monitor =
+          MonitorFromPoint(screen_pt, MONITOR_DEFAULTTONEAREST);
+      if (!GetMonitorInfoW(monitor, &info)) return 0;
+      const auto prev_edge = anchor_.edge;
+      common::LocalIndicatorRecordDragAnchor(
+          anchor_, RectFromWorkArea(info.rcWork),
+          common::LocalIndicatorRect{raw_x, raw_y, cur_w, cur_h});
+      SetWindowPos(window, HWND_TOPMOST, anchor_.anchor_x, anchor_.anchor_y,
+                   0, 0, SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER);
+      if (anchor_.edge != prev_edge) {
+        InvalidateRect(window, nullptr, FALSE);
+      }
+      return 0;
+    }
+    case WM_CAPTURECHANGED: {
+      const bool was_dragging = dragging_;
+      mouse_down_ = false;
+      dragging_ = false;
+      if (was_dragging && tucked_) {
+        AnchorToCorner(window);
+      }
+      return 0;
+    }
     case WM_LBUTTONUP: {
+      const bool was_dragging = dragging_;
+      mouse_down_ = false;
+      dragging_ = false;
+      if (GetCapture() == window) {
+        ReleaseCapture();
+      }
+      if (was_dragging) {
+        if (tucked_) {
+          AnchorToCorner(window);
+        }
+        return 0;
+      }
+      if (tucked_) {
+        SetTucked(false);
+        return 0;
+      }
       if (collapsed_) {
         SetCollapsed(false, false);
         if (viewers_.load() > 0) {
@@ -527,19 +670,29 @@ LRESULT LocalIndicator::HandleMessage(HWND window, UINT message,
       GetClientRect(window, &client);
       const int x = GET_X_LPARAM(lparam);
       const int y = GET_Y_LPARAM(lparam);
-      if (Contains(CollapseRect(client, WindowDpi(window)), x, y)) {
+      const UINT click_dpi = WindowDpi(window);
+      if (Contains(TuckRect(client, click_dpi), x, y)) {
+        SetTucked(true);
+      } else if (Contains(CollapseRect(client, click_dpi), x, y)) {
         SetCollapsed(true, true);
-      } else if (Contains(StopRect(client, WindowDpi(window)), x, y)) {
+      } else if (Contains(StopRect(client, click_dpi), x, y)) {
         RequestStopAll();
       } else {
         OpenLocalManagement();
       }
       return 0;
     }
+    case WM_RBUTTONUP: {
+      if (collapsed_ && !tucked_ && !dragging_) {
+        SetTucked(true);
+      }
+      return 0;
+    }
     case WM_TIMER:
       if (wparam == kAutoCollapseTimer) {
         KillTimer(window, kAutoCollapseTimer);
-        if (viewers_.load() > 0 && !confirming_stop_.load()) {
+        if (!collapsed_ && !tucked_ && viewers_.load() > 0 &&
+            !confirming_stop_.load()) {
           SetCollapsed(true, false);
         }
         return 0;
@@ -549,7 +702,7 @@ LRESULT LocalIndicator::HandleMessage(HWND window, UINT message,
         if (!activity_state_.IsActive(now)) {
           KillTimer(window, kActivityTimer);
           activity_timer_running_ = false;
-          if (collapsed_ &&
+          if (collapsed_ && !tucked_ &&
               DesiredCollapsedWidth() != presented_collapsed_width_) {
             AnchorToCorner(window);
           }
@@ -565,7 +718,8 @@ LRESULT LocalIndicator::HandleMessage(HWND window, UINT message,
       RECT client{};
       GetClientRect(window, &client);
       const UINT hover_dpi = WindowDpi(window);
-      if (collapsed_ ||
+      if (tucked_ || collapsed_ ||
+          Contains(TuckRect(client, hover_dpi), cursor.x, cursor.y) ||
           Contains(CollapseRect(client, hover_dpi), cursor.x, cursor.y) ||
           Contains(StopRect(client, hover_dpi), cursor.x, cursor.y)) {
         SetCursor(LoadCursorW(nullptr, IDC_HAND));
@@ -838,7 +992,8 @@ int LocalIndicator::DesiredCollapsedWidth() const {
 void LocalIndicator::NotifyInputActivityOnUiThread(HWND window) {
   activity_state_.RecordEvent(MonotonicNowMs());
   if (!window) return;
-  if (collapsed_ && DesiredCollapsedWidth() != presented_collapsed_width_) {
+  if (collapsed_ && !tucked_ &&
+      DesiredCollapsedWidth() != presented_collapsed_width_) {
     AnchorToCorner(window);
   }
   if (!activity_timer_running_) {
@@ -853,28 +1008,59 @@ void LocalIndicator::AnchorToCorner(HWND window) {
   if (!window) return;
   MONITORINFO info{};
   info.cbSize = sizeof(info);
-  if (!GetMonitorInfoW(ActiveMonitor(), &info)) return;
+  if (!GetMonitorInfoW(MonitorForAnchor(anchor_), &info)) return;
   const UINT dpi = WindowDpi(window);
-  const int collapsed_width = DesiredCollapsedWidth();
-  const int width = Scaled(dpi, collapsed_ ? collapsed_width : kExpandedWidth);
-  const int height = Scaled(dpi, collapsed_ ? kCollapsedHeight : kExpandedHeight);
-  if (collapsed_) presented_collapsed_width_ = collapsed_width;
+  const auto mode = common::LocalIndicatorResolveDisplayMode(collapsed_, tucked_);
+  int width = 0;
+  int height = 0;
+  if (mode == common::LocalIndicatorDisplayMode::kTucked) {
+    const auto tucked_size = common::LocalIndicatorTuckedSize(anchor_.edge);
+    width = Scaled(dpi, tucked_size.width);
+    height = Scaled(dpi, tucked_size.height);
+  } else if (mode == common::LocalIndicatorDisplayMode::kCompact) {
+    const int collapsed_width = DesiredCollapsedWidth();
+    width = Scaled(dpi, collapsed_width);
+    height = Scaled(dpi, kCollapsedHeight);
+    presented_collapsed_width_ = collapsed_width;
+  } else {
+    width = Scaled(dpi, kExpandedWidth);
+    height = Scaled(dpi, kExpandedHeight);
+  }
   const int margin = Scaled(dpi, kCornerMargin);
-  const int x = std::max(info.rcWork.left, info.rcWork.right - width - margin);
-  const int y = std::max(info.rcWork.top, info.rcWork.bottom - height - margin);
-  SetWindowPos(window, HWND_TOPMOST, x, y, width, height,
-               SWP_NOACTIVATE | SWP_SHOWWINDOW);
-  const int radius = Scaled(dpi, collapsed_ ? 12 : 18);
-  SetWindowRgn(window, CreateRoundRectRgn(0, 0, width + 1, height + 1,
-                                          radius, radius), TRUE);
+  const common::LocalIndicatorRect target = common::LocalIndicatorAnchorGeometry(
+      RectFromWorkArea(info.rcWork), width, height, mode, margin, anchor_);
+  SetWindowPos(window, HWND_TOPMOST, target.x, target.y, target.width,
+               target.height, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+  const int radius = Scaled(dpi, tucked_ ? 5 : (collapsed_ ? 12 : 18));
+  SetWindowRgn(window,
+               CreateRoundRectRgn(0, 0, target.width + 1, target.height + 1,
+                                  radius, radius),
+               TRUE);
 }
 
 void LocalIndicator::SetCollapsed(bool collapsed, bool persist) {
-  if (collapsed_ == collapsed) return;
+  if (collapsed_ == collapsed && (!collapsed || !tucked_)) return;
   collapsed_ = collapsed;
+  if (!collapsed) tucked_ = false;
   if (persist) WriteCollapsedPreference(collapsed);
   const HWND window = window_.load();
   if (!window) return;
+  AnchorToCorner(window);
+  InvalidateRect(window, nullptr, FALSE);
+}
+
+void LocalIndicator::SetTucked(bool tucked) {
+  if (tucked_ == tucked) return;
+  tucked_ = tucked;
+  if (tucked) {
+    collapsed_ = true;
+    confirming_stop_ = false;
+  }
+  const HWND window = window_.load();
+  if (!window) return;
+  if (tucked) {
+    KillTimer(window, kAutoCollapseTimer);
+  }
   AnchorToCorner(window);
   InvalidateRect(window, nullptr, FALSE);
 }
@@ -889,8 +1075,20 @@ void LocalIndicator::PaintWindow(HWND window) {
   const Palette palette = CurrentPalette(
       stopping, access_paused_.load(), viewers_.load(), controllers_.load());
   SetBkMode(dc, TRANSPARENT);
-  DrawRoundedFill(dc, client, Scaled(dpi, collapsed_ ? 12 : 18),
+  DrawRoundedFill(dc, client, Scaled(dpi, tucked_ ? 5 : (collapsed_ ? 12 : 18)),
                   palette.surface, palette.border);
+
+  if (tucked_) {
+    const HFONT tab_font = CreateUiFont(window, 8, FW_BOLD);
+    const HGDIOBJ old_font = SelectObject(dc, tab_font);
+    SetTextColor(dc, palette.border);
+    RECT chevron_rect = client;
+    DrawChevronLiteral(dc, anchor_.edge, chevron_rect, false);
+    SelectObject(dc, old_font);
+    DeleteObject(tab_font);
+    EndPaint(window, &paint);
+    return;
+  }
 
   if (collapsed_) {
     const HFONT arrow_font = CreateUiFont(window, 13, FW_BOLD);
@@ -900,8 +1098,7 @@ void LocalIndicator::PaintWindow(HWND window) {
                Scaled(dpi, 33)};
     static_assert(common::LocalIndicatorExpandChevron(
         common::LocalIndicatorEdge::kRight) == '<');
-    DrawTextW(dc, L"<", -1, &arrow,
-              DT_SINGLELINE | DT_CENTER | DT_VCENTER | DT_NOPREFIX);
+    DrawChevronLiteral(dc, anchor_.edge, arrow, false);
     const std::int64_t now_ms = MonotonicNowMs();
     const bool activity_active = activity_state_.IsActive(now_ms);
     const int frame = activity_state_.Frame(now_ms);
@@ -969,7 +1166,7 @@ void LocalIndicator::PaintWindow(HWND window) {
   const std::wstring heading =
       std::wstring(common::kAiDeskProductNameWide) + L"  ·  " + kSurfaceName;
   RECT title{logo_x + logo_edge + Scaled(dpi, 10), Scaled(dpi, 9),
-             client.right - Scaled(dpi, 50), Scaled(dpi, 39)};
+             client.right - Scaled(dpi, 88), Scaled(dpi, 39)};
   DrawTextW(dc, heading.c_str(), -1, &title,
             DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
 
@@ -985,14 +1182,22 @@ void LocalIndicator::PaintWindow(HWND window) {
   DrawTextW(dc, detail.c_str(), -1, &detail_rect,
             DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
 
+  const RECT tuck = TuckRect(client, dpi);
+  DrawRoundedFill(dc, tuck, Scaled(dpi, 10),
+                  HighContrastActive() ? palette.surface : RGB(10, 35, 55),
+                  HighContrastActive() ? palette.title : RGB(43, 111, 149));
+  SetTextColor(dc, HighContrastActive() ? palette.title : RGB(119, 213, 255));
+  RECT tuck_text = tuck;
+  DrawTextW(dc, L"—", -1, &tuck_text,
+            DT_SINGLELINE | DT_CENTER | DT_VCENTER | DT_NOPREFIX);
+
   const RECT collapse = CollapseRect(client, dpi);
   DrawRoundedFill(dc, collapse, Scaled(dpi, 10),
                   HighContrastActive() ? palette.surface : RGB(10, 35, 55),
                   HighContrastActive() ? palette.title : RGB(43, 111, 149));
   SetTextColor(dc, HighContrastActive() ? palette.title : RGB(119, 213, 255));
   RECT fold_text = collapse;
-  DrawTextW(dc, L">", -1, &fold_text,
-            DT_SINGLELINE | DT_CENTER | DT_VCENTER | DT_NOPREFIX);
+  DrawChevronLiteral(dc, anchor_.edge, fold_text, true);
 
   const RECT stop = StopRect(client, dpi);
   DrawRoundedFill(dc, stop, Scaled(dpi, 12), palette.stop_fill,

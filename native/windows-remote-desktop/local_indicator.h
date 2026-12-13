@@ -67,6 +67,7 @@ class LocalIndicator {
   void PaintWindow(HWND window);
   void AnchorToCorner(HWND window);
   void SetCollapsed(bool collapsed, bool persist);
+  void SetTucked(bool tucked);
   void NotifyInputActivityOnUiThread(HWND window);
   int DesiredCollapsedWidth() const;
   void RequestStopAll();
@@ -82,6 +83,12 @@ class LocalIndicator {
   bool start_complete_ = false;
   bool start_ok_ = false;
   bool collapsed_ = true;
+  bool tucked_ = false;
+  bool mouse_down_ = false;
+  bool dragging_ = false;
+  POINT drag_press_screen_{0, 0};
+  POINT drag_origin_{0, 0};
+  imcodes::remote_desktop::common::LocalIndicatorAnchorState anchor_{};
   int presented_collapsed_width_ = 54;
   int presented_viewers_ = 0;
   int presented_controllers_ = 0;
