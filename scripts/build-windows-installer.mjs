@@ -1161,7 +1161,10 @@ function Save-RollbackSnapshot($Plan, $ServiceSnapshot) {
 function Write-WindowsShortcut([string]$ShortcutPath, [string]$TargetExe, [string]$Arguments, [string]$IconLocation = '') {
   if ([string]::IsNullOrWhiteSpace($ShortcutPath)) { return }
   Assert-SafeTargetPath $ShortcutPath $RealProfile -EntryMode
-  New-Item -ItemType Directory -Force -Path (Split-Path -Parent $ShortcutPath) | Out-Null
+  $shortcutParent = Split-Path -Parent $ShortcutPath
+  if (-not [string]::IsNullOrWhiteSpace($shortcutParent) -and -not (Test-Path -LiteralPath $shortcutParent -PathType Container)) {
+    New-Item -ItemType Directory -Force -Path $shortcutParent | Out-Null
+  }
   try {
     $ws = New-Object -ComObject WScript.Shell
     $sc = $ws.CreateShortcut($ShortcutPath)
@@ -2052,9 +2055,9 @@ $installedNodeExe = Join-Path $NodeRoot 'imcodes-node.exe'
 $installedIconFile = Join-Path $NodeRoot 'aidesk.ico'
 $shortcutIconLocation = if (Test-Path -LiteralPath $installedIconFile -PathType Leaf) { "$installedIconFile,0" } else { '' }
 if (Test-Path -LiteralPath $installedNodeExe -PathType Leaf) {
-  $isCleanInstall = ($plan.scenario -eq 'clean')
-  Sync-WindowsAideskShortcut $StartMenuShortcutPath $installedNodeExe '--open-local-panel' $shortcutIconLocation $isCleanInstall
-  Sync-WindowsAideskShortcut $DesktopShortcutPath $installedNodeExe '--open-local-panel' $shortcutIconLocation $isCleanInstall
+  $ensureShortcut = ($plan.scenario -ne 'dev_symlink_exempt')
+  Sync-WindowsAideskShortcut $StartMenuShortcutPath $installedNodeExe '--open-local-panel' $shortcutIconLocation $ensureShortcut
+  Sync-WindowsAideskShortcut $DesktopShortcutPath $installedNodeExe '--open-local-panel' $shortcutIconLocation $ensureShortcut
 }
 if ($AllowSystemRoot -and [string]::IsNullOrWhiteSpace($IsolatedRoot)) {
   Add-UserPathEntry (Split-Path -Parent $CliWrapperPath)

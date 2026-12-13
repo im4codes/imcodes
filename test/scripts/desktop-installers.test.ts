@@ -443,6 +443,182 @@ ${programArgs.map((arg) => `    <string>${arg}</string>`).join('\n')}
     expect(ps1Text).toContain("Join-Path $NodeRoot 'aidesk.ico'");
   });
 
+  it('creates missing Windows Start Menu and Desktop shortcuts across clean, legacy_broken_takeover, and partial_preserve while skipping dev_symlink_exempt', () => {
+    const ps1Text = renderWindowsPhaseAInstallerPs1({ version: '2026.11.7132-dev.7022', cliWrapperContent: '@echo off\r\n' });
+
+    const shortcutStart = ps1Text.indexOf('# 6. Shortcuts for local panel');
+    expect(shortcutStart).toBeGreaterThan(-1);
+    const shortcutEnd = ps1Text.indexOf('if ($AllowSystemRoot -and [string]::IsNullOrWhiteSpace($IsolatedRoot))', shortcutStart);
+    expect(shortcutEnd).toBeGreaterThan(shortcutStart);
+    const shortcutStep = ps1Text.slice(shortcutStart, shortcutEnd);
+    expect(shortcutStep).not.toContain("$plan.scenario -eq 'clean'");
+    expect(shortcutStep).toContain("$ensureShortcut = ($plan.scenario -ne 'dev_symlink_exempt')");
+    expect(shortcutStep).toContain(
+      "Sync-WindowsAideskShortcut $StartMenuShortcutPath $installedNodeExe '--open-local-panel' $shortcutIconLocation $ensureShortcut",
+    );
+    expect(shortcutStep).toContain(
+      "Sync-WindowsAideskShortcut $DesktopShortcutPath $installedNodeExe '--open-local-panel' $shortcutIconLocation $ensureShortcut",
+    );
+
+    const writeFn = ps1Text.slice(
+      ps1Text.indexOf('function Write-WindowsShortcut'),
+      ps1Text.indexOf('function Sync-WindowsAideskShortcut'),
+    );
+    expect(writeFn).toContain('Assert-SafeTargetPath $ShortcutPath $RealProfile -EntryMode');
+    expect(writeFn).toContain('$shortcutParent = Split-Path -Parent $ShortcutPath');
+    expect(writeFn).toContain(
+      'if (-not [string]::IsNullOrWhiteSpace($shortcutParent) -and -not (Test-Path -LiteralPath $shortcutParent -PathType Container))',
+    );
+
+    const syncFn = ps1Text.slice(
+      ps1Text.indexOf('function Sync-WindowsAideskShortcut'),
+      ps1Text.indexOf('function Register-WindowsServices'),
+    );
+    expect(syncFn).toContain('Assert-SafeTargetPath $ShortcutPath $RealProfile -EntryMode');
+    expect(syncFn).toContain('$curTarget.Trim().ToLowerInvariant() -eq $TargetExe.Trim().ToLowerInvariant()');
+
+    if (process.platform === 'win32') {
+      const root = makeTempDir('imcodes-win-shortcuts-');
+      const ps1Path = join(root, 'imcodes-windows-installer.ps1');
+      writeFileSync(ps1Path, ps1Text, 'utf8');
+
+      const readShortcutProps = (lnkPath: string) => {
+        const script = `
+          $ws = New-Object -ComObject WScript.Shell
+          $sc = $ws.CreateShortcut('${lnkPath.replace(/'/g, "''")}')
+          [ordered]@{
+            target = [string]$sc.TargetPath
+            args = [string]$sc.Arguments
+            icon = [string]$sc.IconLocation
+          } | ConvertTo-Json -Compress
+        `;
+        return JSON.parse(
+          execFileSync('powershell.exe', ['-NoProfile', '-Command', script], { encoding: 'utf8' }).trim(),
+        ) as { target: string; args: string; icon: string };
+      };
+
+      const createShortcutProps = (lnkPath: string, target: string, args: string, icon: string) => {
+        const script = `
+          $parent = Split-Path -Parent '${lnkPath.replace(/'/g, "''")}'
+          if ($parent -and -not (Test-Path -LiteralPath $parent -PathType Container)) {
+            New-Item -ItemType Directory -Force -Path $parent | Out-Null
+          }
+          $ws = New-Object -ComObject WScript.Shell
+          $sc = $ws.CreateShortcut('${lnkPath.replace(/'/g, "''")}')
+          $sc.TargetPath = '${target.replace(/'/g, "''")}'
+          $sc.Arguments = '${args.replace(/'/g, "''")}'
+          $sc.IconLocation = '${icon.replace(/'/g, "''")}'
+          $sc.Save()
+        `;
+        execFileSync('powershell.exe', ['-NoProfile', '-Command', script], { encoding: 'utf8' });
+      };
+
+      const setupIsolatedScenario = (name: string) => {
+        const iso = join(root, name);
+        const home = join(iso, 'home');
+        const userState = join(home, '.imcodes');
+        const nodeRoot = join(iso, 'controlled-node');
+        const runtimeRoot = join(iso, 'daemon-runtime');
+        const relDir = join(runtimeRoot, 'releases', '2026.11.7132-dev.7022');
+        mkdirSync(userState, { recursive: true });
+        mkdirSync(nodeRoot, { recursive: true });
+        mkdirSync(join(relDir, 'package', 'dist', 'src'), { recursive: true });
+        writeFileSync(join(nodeRoot, 'imcodes-node.exe'), 'MZ-fake-node');
+        writeFileSync(join(nodeRoot, 'aidesk.ico'), 'ICO-fake');
+        writeFileSync(join(relDir, 'node.exe'), readFileSync(process.execPath));
+        writeFileSync(join(relDir, 'package', 'dist', 'src', 'index.js'), 'console.log("daemon");\n');
+        return {
+          iso,
+          home,
+          userState,
+          nodeRoot,
+          runtimeRoot,
+          nodeExe: join(nodeRoot, 'imcodes-node.exe'),
+          iconLoc: `${join(nodeRoot, 'aidesk.ico')},0`,
+          startMenuLnk: join(home, 'AppData', 'Roaming', 'Microsoft', 'Windows', 'Start Menu', 'Programs', 'aiDesk.to by IM.codes.lnk'),
+          desktopLnk: join(home, 'Desktop', 'aiDesk.to by IM.codes.lnk'),
+        };
+      };
+
+      const runPostInstall = (iso: string) => {
+        execFileSync(
+          'powershell.exe',
+          [
+            '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', ps1Path,
+            '-Mode', 'PostInstall', '-SkipOpenCode', '-IsolatedRoot', iso, '-Version', '2026.11.7132-dev.7022',
+          ],
+          { encoding: 'utf8' },
+        );
+      };
+
+      // 1. clean
+      const clean = setupIsolatedScenario('clean');
+      runPostInstall(clean.iso);
+      expect(existsSync(clean.startMenuLnk)).toBe(true);
+      expect(existsSync(clean.desktopLnk)).toBe(true);
+      expect(readShortcutProps(clean.startMenuLnk)).toEqual({
+        target: clean.nodeExe,
+        args: '--open-local-panel',
+        icon: clean.iconLoc,
+      });
+
+      // 2. legacy_broken_takeover (missing shortcuts)
+      const legacy = setupIsolatedScenario('legacy');
+      writeFileSync(
+        join(legacy.userState, 'last-upgrade-error.json'),
+        JSON.stringify({ exitCode: -2147020576, message: 'legacy upgrade -2147020576' }),
+        'utf8',
+      );
+      runPostInstall(legacy.iso);
+      expect(existsSync(legacy.startMenuLnk)).toBe(true);
+      expect(existsSync(legacy.desktopLnk)).toBe(true);
+      expect(readShortcutProps(legacy.desktopLnk)).toEqual({
+        target: legacy.nodeExe,
+        args: '--open-local-panel',
+        icon: legacy.iconLoc,
+      });
+
+      // 3. partial_preserve (missing shortcuts)
+      const partialMissing = setupIsolatedScenario('partial-missing');
+      writeFileSync(join(partialMissing.userState, 'credential.json'), JSON.stringify({ token: 'tok', serverId: 'srv1' }), 'utf8');
+      runPostInstall(partialMissing.iso);
+      expect(existsSync(partialMissing.startMenuLnk)).toBe(true);
+      expect(existsSync(partialMissing.desktopLnk)).toBe(true);
+
+      // 4. partial_preserve (pre-existing custom Desktop shortcut preserved + stale icon Start Menu shortcut updated)
+      const partialExisting = setupIsolatedScenario('partial-existing');
+      writeFileSync(join(partialExisting.userState, 'credential.json'), JSON.stringify({ token: 'tok', serverId: 'srv1' }), 'utf8');
+      const customTarget = join(root, 'custom-app.exe');
+      writeFileSync(customTarget, 'MZ-custom');
+      createShortcutProps(partialExisting.desktopLnk, customTarget, '--keep-me', 'C:\\custom\\keep.ico,0');
+      createShortcutProps(partialExisting.startMenuLnk, partialExisting.nodeExe, '--existing-arg', 'C:\\old\\stale.ico,0');
+      runPostInstall(partialExisting.iso);
+      expect(readShortcutProps(partialExisting.desktopLnk)).toEqual({
+        target: customTarget,
+        args: '--keep-me',
+        icon: 'C:\\custom\\keep.ico,0',
+      });
+      expect(readShortcutProps(partialExisting.startMenuLnk)).toEqual({
+        target: partialExisting.nodeExe,
+        args: '--existing-arg',
+        icon: partialExisting.iconLoc,
+      });
+
+      // 5. dev_symlink_exempt (must NOT create shortcuts)
+      const devExempt = setupIsolatedScenario('dev-exempt');
+      const devRepo = join(root, 'dev-repo');
+      const devEntry = join(devRepo, 'dist', 'src', 'index.js');
+      mkdirSync(join(devRepo, '.git'), { recursive: true });
+      mkdirSync(join(devRepo, 'dist', 'src'), { recursive: true });
+      writeFileSync(devEntry, 'console.log("dev");\n', 'utf8');
+      mkdirSync(join(devExempt.iso, 'bin'), { recursive: true });
+      writeFileSync(join(devExempt.iso, 'bin', 'imcodes.cmd'), `@echo off\r\nnode "${devEntry}" %*\r\n`, 'utf8');
+      runPostInstall(devExempt.iso);
+      expect(existsSync(devExempt.startMenuLnk)).toBe(false);
+      expect(existsSync(devExempt.desktopLnk)).toBe(false);
+    }
+  });
+
   it('integrates Linux, macOS, and Windows unified installer steps into .github/workflows/build-node-exe.yml and ci.yml', () => {
     for (const spec of [
       {
