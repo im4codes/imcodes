@@ -900,6 +900,246 @@ struct VerifiedOwnedUploadChain {
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
+fn rename_dir_noreplace_at(
+    parent_fd: std::os::unix::io::RawFd,
+    src: &std::ffi::CStr,
+    dst: &std::ffi::CStr,
+) -> Result<(), i32> {
+    #[cfg(target_os = "macos")]
+    {
+        let rc = unsafe {
+            libc::renameatx_np(
+                parent_fd,
+                src.as_ptr(),
+                parent_fd,
+                dst.as_ptr(),
+                libc::RENAME_EXCL,
+            )
+        };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error()
+                .raw_os_error()
+                .unwrap_or(libc::EIO))
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_renameat2,
+                parent_fd,
+                src.as_ptr(),
+                parent_fd,
+                dst.as_ptr(),
+                libc::RENAME_NOREPLACE as libc::c_uint,
+            )
+        };
+        if rc == 0 {
+            return Ok(());
+        }
+        let errno = std::io::Error::last_os_error()
+            .raw_os_error()
+            .unwrap_or(libc::EIO);
+        if errno == libc::ENOSYS {
+            let mut st: libc::stat = unsafe { std::mem::zeroed() };
+            if unsafe {
+                libc::fstatat(
+                    parent_fd,
+                    dst.as_ptr(),
+                    &mut st,
+                    libc::AT_SYMLINK_NOFOLLOW,
+                )
+            } == 0
+            {
+                return Err(libc::EEXIST);
+            }
+            if unsafe { libc::renameat(parent_fd, src.as_ptr(), parent_fd, dst.as_ptr()) } == 0 {
+                return Ok(());
+            }
+            return Err(std::io::Error::last_os_error()
+                .raw_os_error()
+                .unwrap_or(libc::EIO));
+        }
+        Err(errno)
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn validate_existing_owned_subdir<Fchmod>(
+    dir_file: fs::File,
+    mode: libc::mode_t,
+    owner: &UploadOwner,
+    strict_mode: bool,
+    fchmod_fn: &mut Fchmod,
+) -> Result<(fs::File, SourceIdentity), &'static str>
+where
+    Fchmod: FnMut(std::os::unix::io::RawFd, libc::mode_t) -> std::io::Result<()>,
+{
+    use std::os::unix::fs::MetadataExt;
+    use std::os::unix::io::AsRawFd;
+
+    let meta = dir_file.metadata().map_err(|_| "forbidden_path")?;
+    if !meta.is_dir() || meta.uid() != owner.uid {
+        return Err("forbidden_path");
+    }
+    if !crate::user_context::unix_dir_mode_allows_enter(
+        &meta,
+        owner.uid,
+        owner.gid,
+        &owner.supplementary_gids,
+    ) {
+        return Err("forbidden_path");
+    }
+    if strict_mode {
+        let cur_mode = meta.mode() as libc::mode_t & 0o777;
+        if (cur_mode & 0o700) != 0o700 {
+            return Err("forbidden_path");
+        }
+        if (cur_mode & 0o077) != 0 {
+            fchmod_fn(dir_file.as_raw_fd(), mode).map_err(|_| "chmod_failed")?;
+        }
+    }
+    let final_meta = dir_file.metadata().map_err(|_| "forbidden_path")?;
+    let id = extract_source_identity(&final_meta);
+    Ok((dir_file, id))
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn open_or_create_owned_subdir_with_hook<Fchown, Fchmod, Fhook>(
+    parent_dir: &fs::File,
+    name: &str,
+    mode: libc::mode_t,
+    owner: &UploadOwner,
+    strict_mode: bool,
+    allow_create: bool,
+    fchown_fn: &mut Fchown,
+    fchmod_fn: &mut Fchmod,
+    before_publish: &mut Fhook,
+) -> Result<(fs::File, SourceIdentity), &'static str>
+where
+    Fchown: FnMut(std::os::unix::io::RawFd, libc::uid_t, libc::gid_t) -> std::io::Result<()>,
+    Fchmod: FnMut(std::os::unix::io::RawFd, libc::mode_t) -> std::io::Result<()>,
+    Fhook: FnMut(&fs::File),
+{
+    use std::os::unix::fs::MetadataExt;
+    use std::os::unix::io::{AsRawFd, FromRawFd};
+
+    if name.is_empty() || name.contains('/') || name.contains('\0') || name == "." || name == ".." {
+        return Err("invalid_path");
+    }
+    let c_name = std::ffi::CString::new(name).map_err(|_| "invalid_path")?;
+    let parent_fd = parent_dir.as_raw_fd();
+    let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    let existing_fd = unsafe { libc::openat(parent_fd, c_name.as_ptr(), flags) };
+    if existing_fd >= 0 {
+        let dir_file = unsafe { fs::File::from_raw_fd(existing_fd) };
+        return validate_existing_owned_subdir(dir_file, mode, owner, strict_mode, fchmod_fn);
+    }
+
+    let err = std::io::Error::last_os_error();
+    if err.raw_os_error() != Some(libc::ENOENT) {
+        if matches!(
+            err.raw_os_error(),
+            Some(libc::ELOOP) | Some(libc::ENOTDIR) | Some(libc::EACCES) | Some(libc::EPERM)
+        ) {
+            return Err("forbidden_path");
+        }
+        return Err("mkdir_failed");
+    }
+    if !allow_create {
+        return Err("forbidden_path");
+    }
+
+    // Stage the new directory under an unpublished hidden temp name, configure ownership
+    // and strict mode BEFORE publishing, and clean it up immediately on any failure.
+    let tmp_name = format!(
+        ".imcodes_stage_{}",
+        generate_random_hex_token(8).unwrap_or_else(|_| "0".into())
+    );
+    let c_tmp = std::ffi::CString::new(tmp_name.as_str()).map_err(|_| "invalid_path")?;
+    if unsafe { libc::mkdirat(parent_fd, c_tmp.as_ptr(), mode) } != 0 {
+        return Err("mkdir_failed");
+    }
+
+    let tmp_fd = unsafe { libc::openat(parent_fd, c_tmp.as_ptr(), flags) };
+    if tmp_fd < 0 {
+        unlinkat_empty_dir(parent_dir, &tmp_name);
+        return Err("forbidden_path");
+    }
+    let tmp_file = unsafe { fs::File::from_raw_fd(tmp_fd) };
+    let expected_creator_uid = unsafe { libc::geteuid() };
+    let Ok(tmp_meta) = tmp_file.metadata() else {
+        drop(tmp_file);
+        unlinkat_empty_dir(parent_dir, &tmp_name);
+        return Err("forbidden_path");
+    };
+    if !tmp_meta.is_dir() || tmp_meta.uid() != expected_creator_uid {
+        drop(tmp_file);
+        unlinkat_empty_dir(parent_dir, &tmp_name);
+        return Err("forbidden_path");
+    }
+
+    if fchown_fn(tmp_file.as_raw_fd(), owner.uid, owner.gid).is_err() {
+        drop(tmp_file);
+        unlinkat_empty_dir(parent_dir, &tmp_name);
+        return Err("chown_failed");
+    }
+    if fchmod_fn(tmp_file.as_raw_fd(), mode).is_err() {
+        drop(tmp_file);
+        unlinkat_empty_dir(parent_dir, &tmp_name);
+        return Err("chmod_failed");
+    }
+
+    let Ok(configured_meta) = tmp_file.metadata() else {
+        drop(tmp_file);
+        unlinkat_empty_dir(parent_dir, &tmp_name);
+        return Err("forbidden_path");
+    };
+    let tmp_id = extract_source_identity(&configured_meta);
+
+    before_publish(parent_dir);
+
+    match rename_dir_noreplace_at(parent_fd, &c_tmp, &c_name) {
+        Ok(()) => {
+            drop(tmp_file);
+            let pub_fd = unsafe { libc::openat(parent_fd, c_name.as_ptr(), flags) };
+            if pub_fd < 0 {
+                return Err("forbidden_path");
+            }
+            let pub_file = unsafe { fs::File::from_raw_fd(pub_fd) };
+            let pub_meta = pub_file.metadata().map_err(|_| "forbidden_path")?;
+            if !pub_meta.is_dir() {
+                return Err("forbidden_path");
+            }
+            let pub_id = extract_source_identity(&pub_meta);
+            if !same_dir_identity(&pub_id, &tmp_id) {
+                return Err("forbidden_path");
+            }
+            Ok((pub_file, pub_id))
+        }
+        Err(libc::EEXIST) | Err(libc::ENOTEMPTY) => {
+            // Another initializer won the race: discard our unpublished staging dir and
+            // validate/reuse the winner strictly through the existing-directory path.
+            drop(tmp_file);
+            unlinkat_empty_dir(parent_dir, &tmp_name);
+            let winner_fd = unsafe { libc::openat(parent_fd, c_name.as_ptr(), flags) };
+            if winner_fd < 0 {
+                return Err("forbidden_path");
+            }
+            let winner_file = unsafe { fs::File::from_raw_fd(winner_fd) };
+            validate_existing_owned_subdir(winner_file, mode, owner, strict_mode, fchmod_fn)
+        }
+        Err(_) => {
+            drop(tmp_file);
+            unlinkat_empty_dir(parent_dir, &tmp_name);
+            Err("mkdir_failed")
+        }
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn open_or_create_owned_subdir_with<Fchown, Fchmod>(
     parent_dir: &fs::File,
     name: &str,
@@ -914,82 +1154,18 @@ where
     Fchown: FnMut(std::os::unix::io::RawFd, libc::uid_t, libc::gid_t) -> std::io::Result<()>,
     Fchmod: FnMut(std::os::unix::io::RawFd, libc::mode_t) -> std::io::Result<()>,
 {
-    use std::os::unix::fs::MetadataExt;
-    use std::os::unix::io::{AsRawFd, FromRawFd};
-
-    if name.is_empty() || name.contains('/') || name.contains('\0') || name == "." || name == ".." {
-        return Err("invalid_path");
-    }
-    let c_name = std::ffi::CString::new(name).map_err(|_| "invalid_path")?;
-    let parent_fd = parent_dir.as_raw_fd();
-    let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
-    let mut created = false;
-    let mut fd = unsafe { libc::openat(parent_fd, c_name.as_ptr(), flags) };
-    if fd < 0 {
-        let err = std::io::Error::last_os_error();
-        if err.raw_os_error() == Some(libc::ENOENT) {
-            if !allow_create {
-                return Err("forbidden_path");
-            }
-            if unsafe { libc::mkdirat(parent_fd, c_name.as_ptr(), mode) } != 0 {
-                let mk_err = std::io::Error::last_os_error();
-                if mk_err.raw_os_error() != Some(libc::EEXIST) {
-                    return Err("mkdir_failed");
-                }
-            } else {
-                created = true;
-            }
-            fd = unsafe { libc::openat(parent_fd, c_name.as_ptr(), flags) };
-            if fd < 0 {
-                return Err("forbidden_path");
-            }
-        } else if matches!(
-            err.raw_os_error(),
-            Some(libc::ELOOP) | Some(libc::ENOTDIR) | Some(libc::EACCES) | Some(libc::EPERM)
-        ) {
-            return Err("forbidden_path");
-        } else {
-            return Err("mkdir_failed");
-        }
-    }
-
-    let dir_file = unsafe { fs::File::from_raw_fd(fd) };
-    let meta = dir_file.metadata().map_err(|_| "forbidden_path")?;
-    if !meta.is_dir() {
-        return Err("forbidden_path");
-    }
-
-    if created {
-        // Newly created directory under verified ancestor: assign strict ownership & 0o700 mode.
-        fchown_fn(dir_file.as_raw_fd(), owner.uid, owner.gid).map_err(|_| "chown_failed")?;
-        fchmod_fn(dir_file.as_raw_fd(), mode).map_err(|_| "chmod_failed")?;
-    } else {
-        // Never take over existing root-private or foreign-owned directories; require target ownership & searchability.
-        if meta.uid() != owner.uid {
-            return Err("forbidden_path");
-        }
-        if !crate::user_context::unix_dir_mode_allows_enter(
-            &meta,
-            owner.uid,
-            owner.gid,
-            &owner.supplementary_gids,
-        ) {
-            return Err("forbidden_path");
-        }
-        if strict_mode {
-            let cur_mode = meta.mode() as libc::mode_t & 0o777;
-            if (cur_mode & 0o700) != 0o700 {
-                return Err("forbidden_path");
-            }
-            if (cur_mode & 0o077) != 0 {
-                fchmod_fn(dir_file.as_raw_fd(), mode).map_err(|_| "chmod_failed")?;
-            }
-        }
-    }
-
-    let final_meta = dir_file.metadata().map_err(|_| "forbidden_path")?;
-    let id = extract_source_identity(&final_meta);
-    Ok((dir_file, id))
+    let mut noop = |_: &fs::File| {};
+    open_or_create_owned_subdir_with_hook(
+        parent_dir,
+        name,
+        mode,
+        owner,
+        strict_mode,
+        allow_create,
+        fchown_fn,
+        fchmod_fn,
+        &mut noop,
+    )
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -6576,6 +6752,117 @@ mod tests {
         assert_eq!(takeover_chowns, 0);
         assert_eq!(takeover_chmods, 0);
         assert_eq!(fs::metadata(&existing_imcodes).unwrap().permissions().mode() & 0o777, 0o700);
+
+        // 2b. Failed first-time parent dir fchown/fchmod must NOT publish an unowned .imcodes/node/uploads
+        //     directory (preventing permanent self-lockout), and retrying after failure must succeed!
+        let retry_home = base.join("retry_home");
+        fs::create_dir_all(&retry_home).unwrap();
+        let err_init_chown = stage_owned_upload_file_with(
+            &retry_home,
+            &owner,
+            "upl_retry1",
+            "retry.wav",
+            &mut |_, _, _| Err(std::io::Error::from_raw_os_error(libc::EPERM)),
+            &mut libc_fchmod,
+        )
+        .err()
+        .expect("initial fchown failure must fail closed");
+        assert_eq!(err_init_chown, "chown_failed");
+        assert_eq!(
+            fs::read_dir(&retry_home).unwrap().count(),
+            0,
+            "unpublished staging dir must be removed on fchown failure without poisoning .imcodes"
+        );
+        // Also test failing on the 3rd level (uploads) after .imcodes and node succeeded, then retrying cleanly.
+        let mut init_chown_step = 0usize;
+        let err_uploads_chown = stage_owned_upload_file_with(
+            &retry_home,
+            &owner,
+            "upl_retry2",
+            "retry.wav",
+            &mut |fd, u, g| {
+                init_chown_step += 1;
+                if init_chown_step == 3 {
+                    return Err(std::io::Error::from_raw_os_error(libc::EPERM));
+                }
+                libc_fchown(fd, u, g)
+            },
+            &mut libc_fchmod,
+        )
+        .err()
+        .expect("uploads fchown failure must fail closed");
+        assert_eq!(err_uploads_chown, "chown_failed");
+        assert!(!retry_home.join(".imcodes").join("node").join("uploads").exists());
+        assert_eq!(fs::read_dir(retry_home.join(".imcodes").join("node")).unwrap().count(), 0);
+        let (ctx_retry, part_retry, root_retry) = stage_owned_upload_file_with(
+            &retry_home,
+            &owner,
+            "upl_retry_ok",
+            "retry.wav",
+            &mut libc_fchown,
+            &mut libc_fchmod,
+        )
+        .unwrap();
+        drop(part_retry);
+        let (_, retry_id) =
+            commit_staged_file_in_authorized_dir(&ctx_retry, "retry.wav", Some(&root_retry))
+                .unwrap();
+        assert_eq!(retry_id.size, 0);
+
+        // 2c. Concurrent publish race via RENAME_NOREPLACE / RENAME_EXCL:
+        //     - Valid owner-owned winner created before publish -> loser discards temp dir and reuses winner.
+        //     - Symlink/foreign winner created before publish -> loser discards temp dir and fails closed.
+        let race_parent = base.join("race_parent");
+        fs::create_dir_all(&race_parent).unwrap();
+        let race_parent_fd = fs::File::open(&race_parent).unwrap();
+        let winner_path = race_parent.join("uploads");
+        let (reused_fd, reused_id) = open_or_create_owned_subdir_with_hook(
+            &race_parent_fd,
+            "uploads",
+            0o700 as libc::mode_t,
+            &owner,
+            true,
+            true,
+            &mut libc_fchown,
+            &mut libc_fchmod,
+            &mut |_| {
+                fs::create_dir(&winner_path).unwrap();
+                fs::set_permissions(&winner_path, fs::Permissions::from_mode(0o700)).unwrap();
+                fs::write(winner_path.join("winner.txt"), b"keep").unwrap();
+            },
+        )
+        .unwrap();
+        assert!(winner_path.join("winner.txt").is_file(), "non-overwriting publish must preserve concurrent winner");
+        assert_eq!(reused_id.inode, std::os::unix::fs::MetadataExt::ino(&fs::metadata(&winner_path).unwrap()));
+        drop(reused_fd);
+        assert_eq!(fs::read_dir(&race_parent).unwrap().count(), 1, "loser temp staging dir must be removed");
+
+        let sym_race_target = race_parent.join("sym_race_target");
+        fs::create_dir_all(&sym_race_target).unwrap();
+        let raced_sym = race_parent.join("raced_sym");
+        let mut raced_sym_chowns = 0usize;
+        let err_raced_sym = open_or_create_owned_subdir_with_hook(
+            &race_parent_fd,
+            "raced_sym",
+            0o700 as libc::mode_t,
+            &owner,
+            true,
+            true,
+            &mut |fd, u, g| {
+                raced_sym_chowns += 1;
+                libc_fchown(fd, u, g)
+            },
+            &mut libc_fchmod,
+            &mut |_| {
+                std::os::unix::fs::symlink(&sym_race_target, &raced_sym).unwrap();
+            },
+        )
+        .err()
+        .expect("symlink winner during publish race must be refused");
+        assert_eq!(err_raced_sym, "forbidden_path");
+        assert_eq!(raced_sym_chowns, 1, "fchown must only run on unpublished temp dir, never raced target");
+        assert!(fs::symlink_metadata(&raced_sym).unwrap().file_type().is_symlink());
+        drop(race_parent_fd);
 
         // 3. Existing target-owned .imcodes (0o755) preserves permissions while uploads/upl_* get 0o700 and file gets 0o600,
         //    and fresh home invokes fchown/fchmod only on newly created dirs + staged file.
