@@ -1,4 +1,5 @@
 import { execFile, spawn, type ChildProcess } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import path, { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -6,6 +7,92 @@ import { normalizePcAppLocale, tPcApp, type PcAppLocale } from './i18n.js';
 import type { PcAppVoiceEvent } from './voice-ipc.js';
 
 export const GLOBAL_VOICE_LEVEL_MIN_INTERVAL_MS = 66;
+export const GLOBAL_VOICE_TAB_DOUBLE_TAP_MS = 300;
+export const GLOBAL_VOICE_RECENT_MESSAGES_MAX = 5;
+export const GLOBAL_VOICE_RECENT_MESSAGE_MAX_CHARS = 360;
+export const GLOBAL_VOICE_OVERLAY_MAX_HEIGHT = 580;
+export const GLOBAL_VOICE_OVERLAY_FALLBACK_MAX_HEIGHT = 480;
+
+export type GlobalVoiceActiveSessionState = 'running' | 'idle' | 'waiting' | 'error' | 'stopped';
+
+export interface GlobalVoiceRecentMessage {
+  role: 'user' | 'assistant';
+  text: string;
+  ts?: number;
+}
+
+export interface GlobalVoiceActiveTarget {
+  serverId: string;
+  serverName: string;
+  sessionName: string;
+  label: string;
+  isSub: boolean;
+  state: GlobalVoiceActiveSessionState;
+  recentMessages: GlobalVoiceRecentMessage[];
+}
+
+export interface GlobalVoiceSendRequest {
+  requestId: string;
+  text: string;
+  target: GlobalVoiceActiveTarget | null;
+}
+
+export interface GlobalVoiceSendResult {
+  ok: boolean;
+  sessionLabel?: string;
+  error?: string;
+}
+
+const VALID_ACTIVE_SESSION_STATES = new Set<GlobalVoiceActiveSessionState>([
+  'running',
+  'idle',
+  'waiting',
+  'error',
+  'stopped',
+]);
+
+function normalizeBoundedString(raw: unknown, maxLen: number): string {
+  if (typeof raw !== 'string') return '';
+  const cleaned = raw.replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, ' ').trim();
+  if (!cleaned) return '';
+  return cleaned.length > maxLen ? cleaned.slice(0, maxLen) : cleaned;
+}
+
+export function normalizeGlobalVoiceActiveTarget(raw: unknown): GlobalVoiceActiveTarget | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const obj = raw as Record<string, unknown>;
+  const serverId = normalizeBoundedString(obj.serverId, 160);
+  const sessionName = normalizeBoundedString(obj.sessionName, 256);
+  if (!serverId || !sessionName) return null;
+  const serverName = normalizeBoundedString(obj.serverName, 128) || serverId;
+  const label = normalizeBoundedString(obj.label, 128) || sessionName;
+  const isSub = obj.isSub === true;
+  const rawState = typeof obj.state === 'string' ? obj.state.trim() : '';
+  const state: GlobalVoiceActiveSessionState = VALID_ACTIVE_SESSION_STATES.has(rawState as GlobalVoiceActiveSessionState)
+    ? (rawState as GlobalVoiceActiveSessionState)
+    : 'idle';
+  const rawMsgs = Array.isArray(obj.recentMessages) ? obj.recentMessages : [];
+  const recentMessages: GlobalVoiceRecentMessage[] = [];
+  for (const entry of rawMsgs) {
+    if (!entry || typeof entry !== 'object') continue;
+    const rec = entry as Record<string, unknown>;
+    const role = rec.role === 'user' || rec.role === 'assistant' ? rec.role : null;
+    const text = normalizeBoundedString(rec.text, GLOBAL_VOICE_RECENT_MESSAGE_MAX_CHARS);
+    if (!role || !text) continue;
+    const ts = typeof rec.ts === 'number' && Number.isFinite(rec.ts) ? rec.ts : undefined;
+    recentMessages.push(ts !== undefined ? { role, text, ts } : { role, text });
+  }
+  const boundedMessages = recentMessages.slice(-GLOBAL_VOICE_RECENT_MESSAGES_MAX);
+  return {
+    serverId,
+    serverName,
+    sessionName,
+    label,
+    isSub,
+    state,
+    recentMessages: boundedMessages,
+  };
+}
 
 export interface GlobalVoiceWindowLike {
   isDestroyed?(): boolean;
@@ -87,6 +174,14 @@ export interface PcAppGlobalVoiceDeps {
   getOverlayWorkArea?: () => GlobalVoiceOverlayWorkArea | null;
   spawnHelper?: (binPath: string, args: string[]) => ChildProcess;
   runPasteHelper?: (binPath: string, args: string[], stdinText: string) => Promise<string>;
+  sendToActiveSession?: (request: GlobalVoiceSendRequest) => Promise<GlobalVoiceSendResult>;
+  onSendToActiveSuccess?: (text: string, sessionLabel: string) => void;
+  onSendToActiveFallback?: (
+    text: string,
+    reason: 'no_active_session' | 'send_failed',
+    sessionLabel?: string,
+    error?: string,
+  ) => void;
   onStateChanged?: (enabled: boolean) => void;
   onError?: (code: string, message?: string) => void;
   onAccessibilityDenied?: (text: string) => void;
@@ -99,6 +194,8 @@ export interface PcAppGlobalVoiceController {
   isEnabled(): boolean;
   start(): void;
   setEnabled(enabled: boolean): Promise<boolean>;
+  setActiveTarget(target: GlobalVoiceActiveTarget | null): void;
+  getActiveTarget(): GlobalVoiceActiveTarget | null;
   toggleDictation(): Promise<void>;
   dispose(): Promise<void>;
 }
@@ -169,14 +266,23 @@ export function resolveGlobalVoiceOverlayIconPath(options?: {
 }
 
 export const WIN_OVERLAY_WIDTH = 344;
+export const WIN_OVERLAY_MIN_ACTIVE_WIDTH = 440;
 export const WIN_OVERLAY_MAX_WIDTH = 680;
 export const WIN_OVERLAY_HEIGHT = 68;
-export const WIN_OVERLAY_MAX_HEIGHT = 180;
+export const WIN_OVERLAY_MAX_HEIGHT = GLOBAL_VOICE_OVERLAY_MAX_HEIGHT;
 const WIN_OVERLAY_EDGE_MARGIN = 16;
 const WIN_OVERLAY_BOTTOM_MARGIN = 28;
 const WIN_OVERLAY_HEADER_OVERHEAD_HEIGHT = 47;
+const WIN_OVERLAY_FOOTER_HEIGHT = 22;
 const WIN_OVERLAY_LINE_HEIGHT_PX = 17;
 const WIN_OVERLAY_BAR_COUNT = 16;
+
+export interface WinOverlayLayoutOptions {
+  hasFooterHint?: boolean;
+  previewExpanded?: boolean;
+  recentMessages?: GlobalVoiceRecentMessage[];
+  hasActiveSession?: boolean;
+}
 
 export interface WinOverlayLayoutBounds {
   width: number;
@@ -184,6 +290,7 @@ export interface WinOverlayLayoutBounds {
   x?: number;
   y?: number;
   textMaxHeight: number;
+  contextMaxHeight: number;
 }
 
 function measureWinOverlayLineUnits(line: string): number {
@@ -217,6 +324,7 @@ function measureWinOverlayLineUnits(line: string): number {
 export function computeWinOverlayLayout(
   text = '',
   workArea?: GlobalVoiceOverlayWorkArea | null,
+  options?: WinOverlayLayoutOptions,
 ): WinOverlayLayoutBounds {
   const workAreaWidth =
     workArea && Number.isFinite(workArea.width) ? Math.max(160, Math.floor(workArea.width)) : null;
@@ -228,47 +336,104 @@ export function computeWinOverlayLayout(
       ? Math.max(160, workAreaWidth - WIN_OVERLAY_EDGE_MARGIN * 2)
       : WIN_OVERLAY_MAX_WIDTH;
   const maxWidth = Math.min(WIN_OVERLAY_MAX_WIDTH, availWidth);
-  const minWidth = Math.min(WIN_OVERLAY_WIDTH, maxWidth);
-  const maxHeight =
+  const preferredBaseWidth = options?.hasActiveSession || options?.hasFooterHint
+    ? WIN_OVERLAY_MIN_ACTIVE_WIDTH
+    : WIN_OVERLAY_WIDTH;
+  const minWidth = Math.min(preferredBaseWidth, maxWidth);
+  const effectiveCap =
     workAreaHeight !== null
-      ? Math.min(WIN_OVERLAY_MAX_HEIGHT, Math.max(WIN_OVERLAY_HEIGHT, workAreaHeight - 40))
-      : WIN_OVERLAY_MAX_HEIGHT;
-  const minHeight = Math.min(WIN_OVERLAY_HEIGHT, maxHeight);
+      ? Math.min(
+          WIN_OVERLAY_MAX_HEIGHT,
+          Math.max(WIN_OVERLAY_HEIGHT, Math.floor(workAreaHeight * 0.65), Math.min(WIN_OVERLAY_HEIGHT, workAreaHeight - 40)),
+          Math.max(WIN_OVERLAY_HEIGHT, workAreaHeight - 40),
+        )
+      : GLOBAL_VOICE_OVERLAY_FALLBACK_MAX_HEIGHT;
+  const footerHeight = options?.hasFooterHint ? WIN_OVERLAY_FOOTER_HEIGHT : 0;
+  const baseHeight = WIN_OVERLAY_HEIGHT + footerHeight;
+  const minHeight = Math.min(baseHeight, effectiveCap);
+
+  const recentMessages = Array.isArray(options?.recentMessages) ? options.recentMessages : [];
+  const previewExpanded = options?.previewExpanded === true;
+  const hasContext = recentMessages.length > 0;
 
   const trimmed = typeof text === 'string' ? text.trim() : '';
   let width = minWidth;
-  let height = minHeight;
+  if (trimmed.length > 0 || hasContext) {
+    const charPx = 6.8;
+    let maxSingleLinePx = 0;
+    if (trimmed.length > 0) {
+      for (const line of trimmed.split(/\r?\n/)) {
+        const linePx = Math.ceil(measureWinOverlayLineUnits(line) * charPx);
+        if (linePx > maxSingleLinePx) maxSingleLinePx = linePx;
+      }
+    }
+    if (hasContext) {
+      const shown = previewExpanded ? recentMessages : [pickCollapsedContextMessage(recentMessages)];
+      for (const msg of shown) {
+        if (!msg) continue;
+        const px = Math.ceil((measureWinOverlayLineUnits(msg.text) + 6) * 6.2);
+        if (px > maxSingleLinePx) maxSingleLinePx = px;
+      }
+    }
+    width = Math.max(minWidth, Math.min(maxWidth, maxSingleLinePx + 36));
+  }
+
+  const contentWidth = Math.max(120, width - 32);
+  let contextHeight = 0;
+  let contextMaxHeight = 0;
+  if (hasContext) {
+    if (previewExpanded) {
+      let totalLines = 0;
+      for (const msg of recentMessages) {
+        const units = measureWinOverlayLineUnits(msg.text) + 5;
+        totalLines += Math.max(1, Math.ceil((units * 6.1 * 1.06) / Math.max(100, contentWidth - 16)));
+      }
+      const rawCtx = 14 + totalLines * 16 + Math.max(0, recentMessages.length - 1) * 5;
+      const capCtx = Math.max(60, Math.min(180, Math.floor(effectiveCap * 0.38)));
+      contextMaxHeight = capCtx;
+      contextHeight = Math.min(capCtx, rawCtx);
+    } else {
+      const single = pickCollapsedContextMessage(recentMessages);
+      const units = single ? measureWinOverlayLineUnits(single.text) + 5 : 0;
+      const lines = single ? Math.min(2, Math.max(1, Math.ceil((units * 6.1 * 1.06) / Math.max(100, contentWidth - 16)))) : 0;
+      contextMaxHeight = 42;
+      contextHeight = lines > 0 ? 12 + lines * 15 : 0;
+    }
+  }
+
+  const overheadWithContextAndFooter =
+    WIN_OVERLAY_HEADER_OVERHEAD_HEIGHT + footerHeight + (contextHeight > 0 ? contextHeight + 6 : 0);
+  let height = Math.min(effectiveCap, Math.max(minHeight, overheadWithContextAndFooter + (trimmed.length > 0 ? WIN_OVERLAY_LINE_HEIGHT_PX + 4 : 0)));
   let textMaxHeight = 0;
 
   if (trimmed.length > 0) {
-    const lines = trimmed.split(/\r?\n/);
     const charPx = 6.8;
-    let maxSingleLinePx = 0;
-    for (const line of lines) {
-      const linePx = Math.ceil(measureWinOverlayLineUnits(line) * charPx);
-      if (linePx > maxSingleLinePx) maxSingleLinePx = linePx;
-    }
-    width = Math.max(minWidth, Math.min(maxWidth, maxSingleLinePx + 36));
-
-    const contentWidth = Math.max(120, width - 32);
+    const lines = trimmed.split(/\r?\n/);
     let wrappedLines = 0;
     for (const line of lines) {
       const units = measureWinOverlayLineUnits(line);
       const linePx = units * charPx * 1.06;
       wrappedLines += Math.max(1, Math.ceil(linePx / contentWidth));
     }
-    const desiredHeight = WIN_OVERLAY_HEADER_OVERHEAD_HEIGHT + wrappedLines * WIN_OVERLAY_LINE_HEIGHT_PX + 4;
-    height = Math.max(minHeight, Math.min(maxHeight, desiredHeight));
-    textMaxHeight = Math.max(WIN_OVERLAY_LINE_HEIGHT_PX, height - WIN_OVERLAY_HEADER_OVERHEAD_HEIGHT);
+    const desiredHeight = overheadWithContextAndFooter + wrappedLines * WIN_OVERLAY_LINE_HEIGHT_PX + 4;
+    height = Math.max(minHeight, Math.min(effectiveCap, desiredHeight));
+    textMaxHeight = Math.max(WIN_OVERLAY_LINE_HEIGHT_PX, height - overheadWithContextAndFooter);
   }
 
   if (!workArea) {
-    return { width, height, textMaxHeight };
+    return { width, height, textMaxHeight, contextMaxHeight };
   }
   const x = Math.round(workArea.x + Math.max(0, (workArea.width - width) / 2));
   const rawY = workArea.y + workArea.height - height - WIN_OVERLAY_BOTTOM_MARGIN;
   const y = Math.round(Math.max(workArea.y + 8, Math.min(rawY, workArea.y + workArea.height - height)));
-  return { x, y, width, height, textMaxHeight };
+  return { x, y, width, height, textMaxHeight, contextMaxHeight };
+}
+
+function pickCollapsedContextMessage(messages: GlobalVoiceRecentMessage[]): GlobalVoiceRecentMessage | undefined {
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    if (messages[i]?.role === 'assistant') return messages[i];
+  }
+  return messages[messages.length - 1];
 }
 
 export function buildWinOverlayDataUri(iconPath: string | null): string {
@@ -311,20 +476,53 @@ export function buildWinOverlayDataUri(iconPath: string | null): string {
     display: flex; flex-direction: column; justify-content: center; gap: 4px;
   }
   .header {
-    display: flex; align-items: center; gap: 10px; width: 100%; min-width: 0; flex-shrink: 0;
+    display: flex; align-items: center; gap: 8px; width: 100%; min-width: 0; flex-shrink: 0;
   }
-  .logo { width: 26px; height: 26px; border-radius: 7px; flex-shrink: 0; object-fit: cover; }
+  .logo { width: 24px; height: 24px; border-radius: 7px; flex-shrink: 0; object-fit: cover; }
   .dot { width: 8px; height: 8px; border-radius: 9999px; flex-shrink: 0; background: #f59e0b; }
   .dot.listening { background: #22d3ee; }
-  .title { flex: 1; min-width: 0; font-size: 12px; font-weight: 600; color: #f8fafc; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .title { flex: 0 1 auto; min-width: 0; font-size: 12px; font-weight: 600; color: #f8fafc; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .session-pill {
+    display: inline-flex; align-items: center; gap: 5px; min-width: 0; max-width: 220px;
+    padding: 2px 8px; border-radius: 9999px; background: rgba(30, 41, 59, 0.9);
+    border: 1px solid rgba(148, 163, 184, 0.22); font-size: 11px; color: #e2e8f0;
+    margin-left: auto; flex-shrink: 1;
+  }
+  .session-pill.empty { opacity: 0.7; }
+  .session-dot { width: 6px; height: 6px; border-radius: 9999px; flex-shrink: 0; background: #94a3b8; }
+  .session-dot.running { background: #22d3ee; }
+  .session-dot.waiting { background: #f59e0b; }
+  .session-dot.error { background: #ef4444; }
+  .session-dot.idle { background: #34d399; }
+  .session-dot.stopped { background: #64748b; }
+  .session-text { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .context {
+    display: none; flex-direction: column; gap: 4px; width: 100%; box-sizing: border-box;
+    padding: 6px 8px; border-radius: 8px; background: rgba(255, 255, 255, 0.05);
+    border: 1px solid rgba(148, 163, 184, 0.14); overflow-y: auto; scrollbar-width: none; flex-shrink: 0;
+  }
+  .context.visible { display: flex; }
+  .context::-webkit-scrollbar { display: none; }
+  .ctx-row { font-size: 11px; line-height: 15px; color: #94a3b8; overflow-wrap: anywhere; word-break: break-word; }
+  .ctx-row.collapsed {
+    display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
+  }
+  .ctx-role { font-weight: 600; margin-right: 4px; }
+  .ctx-role.assistant { color: #6ee7b7; }
+  .ctx-role.user { color: #93c5fd; }
   .text {
-    font-size: 12px; line-height: 17px; color: #cbd5e1;
+    font-size: 12px; line-height: 17px; color: #f1f5f9;
     white-space: pre-wrap; overflow-wrap: anywhere; word-break: break-word;
     overflow-y: auto; scrollbar-width: none; width: 100%;
   }
   .text:empty { display: none; }
   .text::-webkit-scrollbar { display: none; }
-  .bars { display: flex; align-items: center; gap: 2px; height: 26px; flex-shrink: 0; }
+  .footer {
+    font-size: 10.5px; line-height: 14px; color: #94a3b8;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis; flex-shrink: 0;
+  }
+  .footer:empty { display: none; }
+  .bars { display: flex; align-items: center; gap: 2px; height: 24px; flex-shrink: 0; }
   .bar { width: 3px; height: 4px; border-radius: 9999px; background: linear-gradient(180deg, #34d399 0%, #22d3ee 100%); opacity: 0.6; transition: height 60ms ease-out; }
 </style>
 </head>
@@ -334,9 +532,15 @@ export function buildWinOverlayDataUri(iconPath: string | null): string {
       <img class="logo" src="${imgUrl}" alt="" />
       <span id="dot" class="dot"></span>
       <div id="title" class="title"></div>
+      <div id="session-pill" class="session-pill empty">
+        <span id="session-dot" class="session-dot"></span>
+        <span id="session-text" class="session-text"></span>
+      </div>
       <div id="bars" class="bars"></div>
     </div>
+    <div id="context" class="context"></div>
     <div id="text" class="text"></div>
+    <div id="footer" class="footer"></div>
   </div>
   <script>
     const BAR_COUNT = ${WIN_OVERLAY_BAR_COUNT};
@@ -352,9 +556,60 @@ export function buildWinOverlayDataUri(iconPath: string | null): string {
       if (!payload || typeof payload !== 'object') return;
       const dot = document.getElementById('dot');
       const title = document.getElementById('title');
+      const sessionPill = document.getElementById('session-pill');
+      const sessionDot = document.getElementById('session-dot');
+      const sessionText = document.getElementById('session-text');
+      const contextEl = document.getElementById('context');
       const text = document.getElementById('text');
+      const footer = document.getElementById('footer');
+
       dot.className = payload.state === 'listening' ? 'dot listening' : 'dot';
       title.textContent = typeof payload.title === 'string' ? payload.title : '';
+
+      const active = payload.activeSession && typeof payload.activeSession === 'object' ? payload.activeSession : null;
+      if (active && typeof active.label === 'string' && active.label) {
+        sessionPill.className = 'session-pill';
+        sessionDot.className = 'session-dot ' + (typeof active.state === 'string' ? active.state : 'idle');
+        sessionText.textContent = active.stateLabel ? (active.label + ' · ' + active.stateLabel) : active.label;
+      } else {
+        sessionPill.className = 'session-pill empty';
+        sessionDot.className = 'session-dot stopped';
+        sessionText.textContent = typeof payload.noSessionLabel === 'string' ? payload.noSessionLabel : '';
+      }
+
+      const msgs = Array.isArray(payload.recentMessages) ? payload.recentMessages : [];
+      const expanded = payload.previewExpanded === true;
+      contextEl.innerHTML = '';
+      if (active && msgs.length > 0) {
+        let shown = msgs;
+        if (!expanded) {
+          let latest = msgs[msgs.length - 1];
+          for (let i = msgs.length - 1; i >= 0; i--) {
+            if (msgs[i] && msgs[i].role === 'assistant') { latest = msgs[i]; break; }
+          }
+          shown = latest ? [latest] : [];
+        }
+        for (const msg of shown) {
+          if (!msg || !msg.text) continue;
+          const row = document.createElement('div');
+          row.className = expanded ? 'ctx-row' : 'ctx-row collapsed';
+          const role = document.createElement('span');
+          role.className = 'ctx-role ' + (msg.role === 'user' ? 'user' : 'assistant');
+          role.textContent = (msg.roleLabel || (msg.role === 'user' ? 'You' : 'AI')) + ':';
+          const body = document.createElement('span');
+          body.textContent = String(msg.text);
+          row.appendChild(role);
+          row.appendChild(body);
+          contextEl.appendChild(row);
+        }
+        contextEl.className = 'context visible';
+        contextEl.style.maxHeight = (typeof payload.contextMaxHeight === 'number' && payload.contextMaxHeight > 0 ? payload.contextMaxHeight : 160) + 'px';
+        contextEl.scrollTop = contextEl.scrollHeight;
+      } else {
+        contextEl.className = 'context';
+        contextEl.style.maxHeight = '';
+      }
+
       const nextText = typeof payload.text === 'string' ? payload.text : '';
       text.textContent = nextText;
       if (typeof payload.textMaxHeight === 'number' && payload.textMaxHeight > 0) {
@@ -365,6 +620,8 @@ export function buildWinOverlayDataUri(iconPath: string | null): string {
       if (nextText) {
         text.scrollTop = text.scrollHeight;
       }
+
+      footer.textContent = typeof payload.hintText === 'string' ? payload.hintText : '';
       const level = payload.state === 'listening' ? Math.max(0, Math.min(1, Number(payload.level) || 0)) : 0;
       history.shift();
       history.push(level);
@@ -410,7 +667,8 @@ function clampLevel(raw: unknown): number {
   return num;
 }
 
-type DictationPhase = 'idle' | 'starting' | 'listening' | 'draining' | 'pasting';
+type DictationPhase = 'idle' | 'starting' | 'listening' | 'draining' | 'pasting' | 'sending';
+type PendingStartStopAction = 'paste' | 'send_active';
 
 /**
  * Manage system-wide Double-Tap Shift hotkey detection (macOS NSEvent monitor / Windows WH_KEYBOARD_LL),
@@ -437,12 +695,19 @@ export function createPcAppGlobalVoice(deps: PcAppGlobalVoiceDeps): PcAppGlobalV
   let phase: DictationPhase = 'idle';
   let cancelRequestedDuringStart = false;
   let stopRequestedDuringStart = false;
+  let pendingStartStopAction: PendingStartStopAction = 'paste';
+  const readPendingStartStopAction = (): PendingStartStopAction => pendingStartStopAction;
   let pendingEnterOnPaste = false;
   let latestText = '';
   let finalText: string | null = null;
   let latestLevel = 0;
   let lastLevelSentAt = 0;
   let activeSessionId = 0;
+  let activeTarget: GlobalVoiceActiveTarget | null = null;
+  let previewExpanded = false;
+  let previewExpandedBeforeFirstTab = false;
+  let lastTabPressAt = 0;
+  let lastSyncedDictationActive: boolean | null = null;
 
   const currentNow = (): number => (deps.now ? deps.now() : Date.now());
   const resolveLocale = (): PcAppLocale => normalizePcAppLocale(deps.getLocale());
@@ -481,8 +746,30 @@ export function createPcAppGlobalVoice(deps: PcAppGlobalVoiceDeps): PcAppGlobalV
     }
   };
 
+  const isHotkeyCaptureActive = (): boolean =>
+    !disposed && enabled && (phase === 'starting' || phase === 'listening');
+
+  const syncHotkeyDictationState = (force = false): void => {
+    const next = isHotkeyCaptureActive();
+    if (!force && lastSyncedDictationActive === next) return;
+    if (!hotkeyProc?.stdin) return;
+    lastSyncedDictationActive = next;
+    try {
+      hotkeyProc.stdin.write(`${JSON.stringify({ cmd: 'dictation_state', active: next })}\n`);
+    } catch {
+      // Ignore closed stdin; monitor restart resyncs state.
+    }
+  };
+
+  const getOverlayLayoutOptions = (): WinOverlayLayoutOptions => ({
+    hasFooterHint: true,
+    previewExpanded,
+    recentMessages: activeTarget ? activeTarget.recentMessages : [],
+    hasActiveSession: Boolean(activeTarget),
+  });
+
   const computeWinOverlayBounds = (text = ''): WinOverlayLayoutBounds =>
-    computeWinOverlayLayout(text, deps.getOverlayWorkArea?.());
+    computeWinOverlayLayout(text, deps.getOverlayWorkArea?.(), getOverlayLayoutOptions());
 
   const pushWinOverlayPayload = (win: GlobalVoiceOverlayWindowLike, payload: Record<string, unknown>): void => {
     pendingWinOverlayState = payload;
@@ -613,7 +900,11 @@ export function createPcAppGlobalVoice(deps: PcAppGlobalVoiceDeps): PcAppGlobalV
       win.setAlwaysOnTop?.(true, 'screen-saver');
       win.setIgnoreMouseEvents?.(true, { forward: true });
       win.showInactive?.();
-      pushWinOverlayPayload(win, { ...payload, textMaxHeight: bounds.textMaxHeight });
+      pushWinOverlayPayload(win, {
+        ...payload,
+        textMaxHeight: bounds.textMaxHeight,
+        contextMaxHeight: bounds.contextMaxHeight,
+      });
       return;
     }
 
@@ -629,15 +920,37 @@ export function createPcAppGlobalVoice(deps: PcAppGlobalVoiceDeps): PcAppGlobalV
     }
   };
 
-  const showOverlay = (state: 'loading' | 'listening' | 'draining', text = '', level = 0): void => {
+  const showOverlay = (state: 'loading' | 'listening' | 'draining', text = '', level = 0, titleOverrideKey?: 'voiceHud.sending'): void => {
     const locale = resolveLocale();
-    const titleKey =
+    const titleKey = titleOverrideKey ?? (
       state === 'loading'
         ? 'voiceHud.loading'
         : state === 'draining'
           ? 'voiceHud.finishing'
-          : 'voiceHud.listening';
+          : 'voiceHud.listening'
+    );
     const iconPath = resolveIconPath();
+    const userRoleLabel = tPcApp(locale, 'voiceHud.role.user');
+    const assistantRoleLabel = tPcApp(locale, 'voiceHud.role.assistant');
+    const recentMessages = activeTarget
+      ? activeTarget.recentMessages.map((msg) => ({
+          role: msg.role,
+          roleLabel: msg.role === 'user' ? userRoleLabel : assistantRoleLabel,
+          text: msg.text,
+        }))
+      : [];
+    const hintKey = activeTarget
+      ? (previewExpanded ? 'voiceHud.hint.withTargetExpanded' : 'voiceHud.hint.withTargetCollapsed')
+      : 'voiceHud.hint.noTarget';
+    const activeSessionPayload = activeTarget
+      ? {
+          label: activeTarget.label,
+          state: activeTarget.state,
+          stateLabel: tPcApp(locale, `voiceHud.sessionState.${activeTarget.state}`),
+          isSub: activeTarget.isSub,
+        }
+      : null;
+
     sendOverlayCommand({
       cmd: 'show',
       state,
@@ -645,7 +958,22 @@ export function createPcAppGlobalVoice(deps: PcAppGlobalVoiceDeps): PcAppGlobalV
       text,
       level,
       ...(iconPath ? { iconPath } : {}),
+      activeSession: activeSessionPayload,
+      noSessionLabel: tPcApp(locale, 'voiceHud.noActiveSession'),
+      previewExpanded,
+      recentMessages,
+      hintText: tPcApp(locale, hintKey),
     });
+  };
+
+  const renderCurrentOverlay = (): void => {
+    if (phase === 'starting') {
+      showOverlay('loading', '', 0);
+    } else if (phase === 'listening') {
+      showOverlay('listening', latestText, latestLevel);
+    } else if (phase === 'draining') {
+      showOverlay('draining', latestText, 0);
+    }
   };
 
   const hideOverlay = (): void => {
@@ -710,17 +1038,23 @@ export function createPcAppGlobalVoice(deps: PcAppGlobalVoiceDeps): PcAppGlobalV
     phase = 'idle';
     cancelRequestedDuringStart = false;
     stopRequestedDuringStart = false;
+    pendingStartStopAction = 'paste';
     pendingEnterOnPaste = false;
     latestText = '';
     finalText = null;
     latestLevel = 0;
     lastLevelSentAt = 0;
+    previewExpanded = false;
+    previewExpandedBeforeFirstTab = false;
+    lastTabPressAt = 0;
+    syncHotkeyDictationState();
   };
 
   const finishAndPasteCurrent = async (sessionId: number): Promise<void> => {
     if (phase !== 'listening' && phase !== 'starting') return;
     const shouldSendEnter = pendingEnterOnPaste;
     phase = 'draining';
+    syncHotkeyDictationState();
     showOverlay('draining', latestText, 0);
     await deps.voice.stopListening();
     if (sessionId !== activeSessionId) return;
@@ -736,6 +1070,66 @@ export function createPcAppGlobalVoice(deps: PcAppGlobalVoiceDeps): PcAppGlobalV
     }
   };
 
+  const finishAndSendToActive = async (sessionId: number): Promise<void> => {
+    if (phase !== 'listening' && phase !== 'starting') return;
+    const targetSnapshot = activeTarget;
+    phase = 'draining';
+    syncHotkeyDictationState();
+    showOverlay('draining', latestText, 0, 'voiceHud.sending');
+    await deps.voice.stopListening();
+    if (sessionId !== activeSessionId) return;
+    hideOverlay();
+
+    const textToSend = (finalText ?? latestText).trim();
+    if (textToSend && !disposed && enabled) {
+      phase = 'sending';
+      if (!deps.sendToActiveSession) {
+        deps.log?.(`global-voice send_active fallback reason=no_active_session len=${textToSend.length}`);
+        deps.onSendToActiveFallback?.(textToSend, 'no_active_session');
+      } else {
+        try {
+          const result = await deps.sendToActiveSession({
+            requestId: randomUUID(),
+            text: textToSend,
+            target: targetSnapshot,
+          });
+          if (result.ok) {
+            const sessionLabel = result.sessionLabel?.trim() || targetSnapshot?.label || targetSnapshot?.sessionName || '';
+            deps.log?.(`global-voice send_active ok len=${textToSend.length} session=${sessionLabel || 'unknown'}`);
+            deps.onSendToActiveSuccess?.(textToSend, sessionLabel);
+          } else {
+            const reason: 'no_active_session' | 'send_failed' =
+              !targetSnapshot || result.error === 'no_active_session' ? 'no_active_session' : 'send_failed';
+            const sessionLabel = result.sessionLabel?.trim() || targetSnapshot?.label || targetSnapshot?.sessionName;
+            deps.log?.(`global-voice send_active fallback reason=${reason} len=${textToSend.length} err=${result.error ?? 'unknown'}`);
+            deps.onSendToActiveFallback?.(textToSend, reason, sessionLabel, result.error);
+          }
+        } catch (err) {
+          const errMsg = err instanceof Error ? err.message : String(err);
+          const sessionLabel = targetSnapshot?.label || targetSnapshot?.sessionName;
+          deps.log?.(`global-voice send_active fallback reason=send_failed len=${textToSend.length} err=${errMsg}`);
+          deps.onSendToActiveFallback?.(textToSend, 'send_failed', sessionLabel, errMsg);
+        }
+      }
+    }
+    if (sessionId === activeSessionId) {
+      resetActiveDictationState();
+    }
+  };
+
+  const cancelCurrentDictation = async (): Promise<void> => {
+    if (phase === 'idle') return;
+    activeSessionId += 1;
+    cancelRequestedDuringStart = true;
+    hideOverlay();
+    resetActiveDictationState();
+    try {
+      await deps.voice.stopListening({ abort: true });
+    } catch {
+      // Ignore abort failures on cancel.
+    }
+  };
+
   const startGlobalDictation = async (): Promise<void> => {
     if (disposed || !enabled || !isSupportedPlatform) return;
     if (phase !== 'idle') return;
@@ -744,10 +1138,15 @@ export function createPcAppGlobalVoice(deps: PcAppGlobalVoiceDeps): PcAppGlobalV
     phase = 'starting';
     cancelRequestedDuringStart = false;
     stopRequestedDuringStart = false;
+    pendingStartStopAction = 'paste';
     latestText = '';
     finalText = null;
     latestLevel = 0;
     lastLevelSentAt = 0;
+    previewExpanded = false;
+    previewExpandedBeforeFirstTab = false;
+    lastTabPressAt = 0;
+    syncHotkeyDictationState();
 
     showOverlay('loading', '', 0);
 
@@ -824,7 +1223,11 @@ export function createPcAppGlobalVoice(deps: PcAppGlobalVoiceDeps): PcAppGlobalV
     }
 
     if (stopRequestedDuringStart) {
-      await finishAndPasteCurrent(sessionId);
+      if (readPendingStartStopAction() === 'send_active') {
+        await finishAndSendToActive(sessionId);
+      } else {
+        await finishAndPasteCurrent(sessionId);
+      }
     }
   };
 
@@ -832,11 +1235,13 @@ export function createPcAppGlobalVoice(deps: PcAppGlobalVoiceDeps): PcAppGlobalV
     if (disposed || !enabled || !isSupportedPlatform) return;
     if (phase === 'idle') {
       pendingEnterOnPaste = false;
+      pendingStartStopAction = 'paste';
       await startGlobalDictation();
       return;
     }
     if (phase === 'starting') {
       pendingEnterOnPaste = false;
+      pendingStartStopAction = 'paste';
       stopRequestedDuringStart = true;
       return;
     }
@@ -848,16 +1253,19 @@ export function createPcAppGlobalVoice(deps: PcAppGlobalVoiceDeps): PcAppGlobalV
 
   const handleHotkeyEvent = async (eventType: string): Promise<void> => {
     if (disposed || !enabled || !isSupportedPlatform) return;
-    if (isMainWindowFocused()) return;
 
     if (eventType === 'double_tap') {
       if (phase === 'idle') {
+        if (isMainWindowFocused()) return;
         pendingEnterOnPaste = false;
+        pendingStartStopAction = 'paste';
         await startGlobalDictation();
         return;
       }
+      lastTabPressAt = 0;
       if (phase === 'starting') {
         pendingEnterOnPaste = true;
+        pendingStartStopAction = 'paste';
         stopRequestedDuringStart = true;
         return;
       }
@@ -870,8 +1278,10 @@ export function createPcAppGlobalVoice(deps: PcAppGlobalVoiceDeps): PcAppGlobalV
 
     if (eventType === 'single_tap') {
       if (phase === 'idle') return;
+      lastTabPressAt = 0;
       if (phase === 'starting') {
         pendingEnterOnPaste = false;
+        pendingStartStopAction = 'paste';
         stopRequestedDuringStart = true;
         return;
       }
@@ -882,8 +1292,49 @@ export function createPcAppGlobalVoice(deps: PcAppGlobalVoiceDeps): PcAppGlobalV
       return;
     }
 
+    if (eventType === 'confirm_space') {
+      if (phase !== 'starting' && phase !== 'listening') return;
+      lastTabPressAt = 0;
+      pendingEnterOnPaste = false;
+      if (phase === 'starting') {
+        pendingStartStopAction = 'paste';
+        stopRequestedDuringStart = true;
+        return;
+      }
+      await finishAndPasteCurrent(activeSessionId);
+      return;
+    }
+
+    if (eventType === 'cancel_esc') {
+      if (phase !== 'starting' && phase !== 'listening') return;
+      await cancelCurrentDictation();
+      return;
+    }
+
+    if (eventType === 'tab_press') {
+      if (phase !== 'starting' && phase !== 'listening') return;
+      const now = currentNow();
+      if (lastTabPressAt > 0 && now - lastTabPressAt <= GLOBAL_VOICE_TAB_DOUBLE_TAP_MS) {
+        lastTabPressAt = 0;
+        previewExpanded = previewExpandedBeforeFirstTab;
+        if (phase === 'starting') {
+          pendingStartStopAction = 'send_active';
+          stopRequestedDuringStart = true;
+          return;
+        }
+        await finishAndSendToActive(activeSessionId);
+        return;
+      }
+      previewExpandedBeforeFirstTab = previewExpanded;
+      lastTabPressAt = now;
+      previewExpanded = !previewExpanded;
+      renderCurrentOverlay();
+      return;
+    }
+
     // Legacy fallback alias
     if (eventType === 'toggle') {
+      if (phase === 'idle' && isMainWindowFocused()) return;
       await toggleDictation();
     }
   };
@@ -899,6 +1350,8 @@ export function createPcAppGlobalVoice(deps: PcAppGlobalVoiceDeps): PcAppGlobalV
       const proc = spawnHelper(bin, ['hotkey']);
       hotkeyProc = proc;
       hotkeyStdoutBuffer = '';
+      lastSyncedDictationActive = null;
+      syncHotkeyDictationState(true);
 
       proc.stdout?.on('data', (chunk: Buffer | string) => {
         if (hotkeyProc !== proc || disposed || !enabled) return;
@@ -912,9 +1365,12 @@ export function createPcAppGlobalVoice(deps: PcAppGlobalVoiceDeps): PcAppGlobalV
           try {
             const parsed = JSON.parse(line) as { type?: string };
             if (
-              parsed?.type === 'double_tap' ||
-              parsed?.type === 'single_tap' ||
-              parsed?.type === 'toggle'
+              parsed?.type === 'double_tap'
+              || parsed?.type === 'single_tap'
+              || parsed?.type === 'confirm_space'
+              || parsed?.type === 'tab_press'
+              || parsed?.type === 'cancel_esc'
+              || parsed?.type === 'toggle'
             ) {
               void handleHotkeyEvent(parsed.type);
             }
@@ -1005,10 +1461,19 @@ export function createPcAppGlobalVoice(deps: PcAppGlobalVoiceDeps): PcAppGlobalV
     await stopHelpers(true);
   };
 
+  const setActiveTarget = (nextTarget: GlobalVoiceActiveTarget | null): void => {
+    activeTarget = normalizeGlobalVoiceActiveTarget(nextTarget);
+    if (phase === 'starting' || phase === 'listening' || phase === 'draining') {
+      renderCurrentOverlay();
+    }
+  };
+
   return {
     isEnabled: () => enabled,
     start,
     setEnabled,
+    setActiveTarget,
+    getActiveTarget: () => activeTarget,
     toggleDictation,
     dispose,
   };

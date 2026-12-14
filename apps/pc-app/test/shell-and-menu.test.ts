@@ -12,7 +12,13 @@ import { buildWelcomeDataUrl, openAddServerPrompt } from '../src/server-prompt.j
 import { BIND_FAILURE_PROMPT_ORIGIN } from '../src/bind-failure-prompt.js';
 import { MIC_TEST_OVERLAY_ID } from '../src/mic-test.js';
 import { PC_APP_SHORTCUTS_CHANNELS, createPcAppShell, type ShellWindowLike } from '../src/shell.js';
-import type { PcAppRemoteVoiceEvent, PcAppSpeechModelManifest, PcAppSpeechVariant } from '../src/voice-ipc.js';
+import {
+  PC_APP_VOICE_CHANNELS,
+  type PcAppIpcMainLike,
+  type PcAppRemoteVoiceEvent,
+  type PcAppSpeechModelManifest,
+  type PcAppSpeechVariant,
+} from '../src/voice-ipc.js';
 
 function createFakeShellWindow(opts: {
   webPreferences: typeof MAIN_WINDOW_WEB_PREFERENCES & { backgroundThrottling?: boolean };
@@ -2418,5 +2424,122 @@ describe('PC App V1 shell lifecycle, server menu switcher, and sandboxed server 
     expect(promptLoads[0]).toContain('spawn EACCES');
     expect(clipboardWrites).toEqual(['imcodes bind https://app.im.codes/bind/<api-key> shell-win']);
     await shell.dispose();
+  });
+
+  it('enforces trusted top-frame IPC for global voice activeTarget/sendToActive and clears target on navigation or close', async () => {
+    const userDataDir = mkdtempSync(path.join(os.tmpdir(), 'imcodes-pc-shell-gv-'));
+    const handlers = new Map<string, (...args: unknown[]) => unknown>();
+    const ipcMain: PcAppIpcMainLike = {
+      handle: (ch, handler) => {
+        handlers.set(ch, handler);
+      },
+      removeHandler: (ch) => {
+        handlers.delete(ch);
+      },
+    };
+    const sentToRenderer: Array<{ channel: string; payload: unknown }> = [];
+    const activeTargetUpdates: Array<unknown> = [];
+    let mainWin: ReturnType<typeof createFakeShellWindow> | null = null;
+
+    const shell = createPcAppShell({
+      platform: 'darwin',
+      appName: 'IM.codes',
+      userDataDir,
+      ipcMain,
+      onGlobalVoiceActiveTarget: (target) => {
+        activeTargetUpdates.push(target);
+      },
+      createMainWindow: (opts) => {
+        const win = createFakeShellWindow({ webPreferences: opts.webPreferences });
+        win.webContents.send = (channel: string, payload?: unknown) => {
+          sentToRenderer.push({ channel, payload });
+        };
+        mainWin = win;
+        return win;
+      },
+      createPromptWindow: () => {
+        throw new Error('unused');
+      },
+      setApplicationMenu: () => {},
+      openExternal: () => {},
+      showSaveDialogSync: () => undefined,
+      showMessageBox: async () => ({ response: 0 }),
+    });
+
+    await shell.addAndSelectServer('https://app.im.codes');
+    expect(mainWin).not.toBeNull();
+    const trustedFrame = { url: 'https://app.im.codes/' };
+    const untrustedFrame = { url: 'https://evil.example.com/' };
+    Object.assign(mainWin!.webContents, { mainFrame: trustedFrame });
+
+    const setTargetHandler = handlers.get(PC_APP_VOICE_CHANNELS.setActiveTarget)!;
+    const ackSendHandler = handlers.get(PC_APP_VOICE_CHANNELS.ackSendToActive)!;
+
+    // Untrusted frame is rejected cleanly
+    expect(
+      await setTargetHandler(
+        { sender: mainWin!.webContents, senderFrame: untrustedFrame },
+        { serverId: 's1', serverName: 'S1', sessionName: 'deck_a_brain', label: 'A', isSub: false, state: 'idle', recentMessages: [] },
+      ),
+    ).toBe(false);
+    expect(activeTargetUpdates).toHaveLength(0);
+
+    // Trusted top-frame updates active target
+    expect(
+      await setTargetHandler(
+        { sender: mainWin!.webContents, senderFrame: trustedFrame },
+        {
+          serverId: 's1',
+          serverName: 'S1',
+          sessionName: 'deck_a_brain',
+          label: 'Brain',
+          isSub: false,
+          state: 'running',
+          recentMessages: [{ role: 'assistant', text: 'Ready' }],
+        },
+      ),
+    ).toBe(true);
+    expect(activeTargetUpdates[activeTargetUpdates.length - 1]).toMatchObject({
+      sessionName: 'deck_a_brain',
+      label: 'Brain',
+      state: 'running',
+    });
+
+    // sendGlobalVoiceToActive dispatches and resolves via trusted ackSendToActive
+    const sendPromise = shell.sendGlobalVoiceToActive({
+      requestId: 'req-gv-1',
+      text: 'ship it',
+      target: null,
+    });
+    expect(sentToRenderer).toContainEqual({
+      channel: PC_APP_VOICE_CHANNELS.sendToActive,
+      payload: { requestId: 'req-gv-1', text: 'ship it', target: null },
+    });
+    expect(
+      await ackSendHandler(
+        { sender: mainWin!.webContents, senderFrame: untrustedFrame },
+        { requestId: 'req-gv-1', ok: true, sessionLabel: 'Evil' },
+      ),
+    ).toBe(false);
+    expect(
+      await ackSendHandler(
+        { sender: mainWin!.webContents, senderFrame: trustedFrame },
+        { requestId: 'req-gv-1', ok: true, sessionLabel: 'Brain' },
+      ),
+    ).toBe(true);
+    expect(await sendPromise).toEqual({ ok: true, sessionLabel: 'Brain' });
+
+    // Navigation clears activeTarget to null and resolves pending sends without hanging
+    const pendingSend = shell.sendGlobalVoiceToActive({
+      requestId: 'req-gv-2',
+      text: 'aborted by nav',
+      target: null,
+    });
+    mainWin!.webContentsEmitter.emit('did-navigate');
+    expect(await pendingSend).toEqual({ ok: false, error: 'navigation' });
+    expect(activeTargetUpdates[activeTargetUpdates.length - 1]).toBeNull();
+
+    await shell.dispose();
+    rmSync(userDataDir, { recursive: true, force: true });
   });
 });

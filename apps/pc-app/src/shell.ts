@@ -77,11 +77,18 @@ import {
 } from './download-ipc.js';
 import {
   createPcAppVoiceController,
+  PC_APP_VOICE_CHANNELS,
   type PcAppIpcFrameLike,
   type PcAppIpcInvokeEventLike,
   type PcAppIpcMainLike,
   type PcAppVoiceControllerDeps,
 } from './voice-ipc.js';
+import {
+  normalizeGlobalVoiceActiveTarget,
+  type GlobalVoiceActiveTarget,
+  type GlobalVoiceSendRequest,
+  type GlobalVoiceSendResult,
+} from './global-voice.js';
 import {
   DEFAULT_PC_APP_CSP,
   createPcAppWebBundleController,
@@ -276,6 +283,7 @@ export interface PcAppShellDeps {
   onCheckForUpdates?: () => void;
   getGlobalVoiceEnabled?: () => boolean;
   onToggleGlobalVoice?: (enabled: boolean) => void;
+  onGlobalVoiceActiveTarget?: (target: GlobalVoiceActiveTarget | null) => void;
   onBindFallback?: (trustedOrigin: string | null) => Promise<void> | void;
   bindDeps?: Partial<
     Omit<
@@ -313,6 +321,7 @@ export interface PcAppShellInstance {
   getLocale: () => PcAppLocale;
   getWindow: () => ShellWindowLike | null;
   getMainWindow: () => ShellWindowLike | null;
+  sendGlobalVoiceToActive: (request: GlobalVoiceSendRequest) => Promise<GlobalVoiceSendResult>;
   ensureWindow: () => Promise<ShellWindowLike>;
   focusWindow: () => Promise<ShellWindowLike | null>;
   handleExternalDeepLink: (rawUrl: string, source?: PcAppDeepLinkSource) => Promise<boolean>;
@@ -991,6 +1000,43 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
     },
     ...(deps.webBundleDeps ?? {}),
   });
+  const pendingGlobalVoiceSends = new Map<
+    string,
+    { timer: ReturnType<typeof setTimeout>; resolve: (result: GlobalVoiceSendResult) => void }
+  >();
+  const clearGlobalVoiceTargetAndPending = (error = 'window_unavailable') => {
+    deps.onGlobalVoiceActiveTarget?.(null);
+    for (const [reqId, entry] of pendingGlobalVoiceSends) {
+      clearTimeout(entry.timer);
+      entry.resolve({ ok: false, error });
+      pendingGlobalVoiceSends.delete(reqId);
+    }
+  };
+  const sendGlobalVoiceToActive = (request: GlobalVoiceSendRequest): Promise<GlobalVoiceSendResult> => {
+    if (!mainWindow || mainWindow.isDestroyed() || !controller.currentTrustedOrigin()) {
+      return Promise.resolve({ ok: false, error: 'no_active_session' });
+    }
+    const requestId = typeof request.requestId === 'string' ? request.requestId.trim() : '';
+    if (!requestId) {
+      return Promise.resolve({ ok: false, error: 'invalid_request' });
+    }
+    return new Promise((resolveOut) => {
+      const timer = setTimeout(() => {
+        pendingGlobalVoiceSends.delete(requestId);
+        resolveOut({ ok: false, error: 'send_timeout' });
+      }, 5_000);
+      if (typeof timer.unref === 'function') timer.unref();
+      pendingGlobalVoiceSends.set(requestId, { timer, resolve: resolveOut });
+      try {
+        mainWindow?.webContents.send?.(PC_APP_VOICE_CHANNELS.sendToActive, request);
+      } catch (err) {
+        clearTimeout(timer);
+        pendingGlobalVoiceSends.delete(requestId);
+        resolveOut({ ok: false, error: err instanceof Error ? err.message : String(err) });
+      }
+    });
+  };
+
   if (deps.ipcMain) {
     voice.registerIpc(deps.ipcMain);
     downloads.registerIpc(deps.ipcMain);
@@ -1001,6 +1047,44 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
     tcpTunnelController.registerIpc(deps.ipcMain);
     localNodeController.registerIpc(deps.ipcMain);
     webBundle.registerIpc(deps.ipcMain, isTrustedMainWindowTopFrameSender);
+    deps.ipcMain.removeHandler?.(PC_APP_VOICE_CHANNELS.setActiveTarget);
+    deps.ipcMain.handle(
+      PC_APP_VOICE_CHANNELS.setActiveTarget,
+      async (event: PcAppIpcInvokeEventLike, rawTarget: unknown): Promise<boolean> => {
+        if (!isTrustedMainWindowTopFrameSender(event)) {
+          return false;
+        }
+        deps.onGlobalVoiceActiveTarget?.(normalizeGlobalVoiceActiveTarget(rawTarget));
+        return true;
+      },
+    );
+    deps.ipcMain.removeHandler?.(PC_APP_VOICE_CHANNELS.ackSendToActive);
+    deps.ipcMain.handle(
+      PC_APP_VOICE_CHANNELS.ackSendToActive,
+      async (event: PcAppIpcInvokeEventLike, rawAck: unknown): Promise<boolean> => {
+        if (!isTrustedMainWindowTopFrameSender(event)) {
+          return false;
+        }
+        if (!rawAck || typeof rawAck !== 'object') return false;
+        const rec = rawAck as Record<string, unknown>;
+        const requestId = typeof rec.requestId === 'string' ? rec.requestId.trim() : '';
+        if (!requestId) return false;
+        const pending = pendingGlobalVoiceSends.get(requestId);
+        if (!pending) return false;
+        clearTimeout(pending.timer);
+        pendingGlobalVoiceSends.delete(requestId);
+        pending.resolve({
+          ok: rec.ok === true,
+          ...(typeof rec.sessionLabel === 'string' && rec.sessionLabel.trim()
+            ? { sessionLabel: rec.sessionLabel.trim() }
+            : {}),
+          ...(typeof rec.error === 'string' && rec.error.trim()
+            ? { error: rec.error.trim() }
+            : {}),
+        });
+        return true;
+      },
+    );
     deps.ipcMain.removeHandler?.(PC_APP_SHORTCUTS_CHANNELS.setRecording);
     deps.ipcMain.handle(
       PC_APP_SHORTCUTS_CHANNELS.setRecording,
@@ -1278,6 +1362,7 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
       if (!controller.currentTrustedOrigin()) {
         void voice.stopListening({ abort: true });
       }
+      clearGlobalVoiceTargetAndPending('navigation');
       void downloads.cleanupOriginMismatch(controller.currentTrustedOrigin());
       void authController.dispose('navigation');
       void tcpTunnelController.closeAll();
@@ -1290,6 +1375,7 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
       resetWindowMenuShortcutSuppression(mainWebContents);
       reconcileChildShortcutCapture();
       deepLinkController.clearRendererReady();
+      clearGlobalVoiceTargetAndPending('renderer_gone');
       void voice.stopRemoteSession({ sessionId: '*', abort: true });
       void authController.dispose('renderer_gone');
       void tcpTunnelController.closeAll();
@@ -1406,6 +1492,7 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
       // Closing the window only cleans up window-scoped state; voice stays alive
       // across macOS window closes and is disposed by shell.dispose() on app quit.
       deepLinkController.clearRendererReady();
+      clearGlobalVoiceTargetAndPending('window_closed');
       void micTest.dispose();
       void voice.stopRemoteSession({ sessionId: '*', abort: true });
       void downloads.cleanupOriginMismatch(null);
@@ -1440,6 +1527,7 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
     if (disposePromise) return disposePromise;
     disposePromise = (async () => {
       deepLinkController.clearPending();
+      clearGlobalVoiceTargetAndPending('disposed');
       allowedDownloadWebContents.clear();
       mainWindow = null;
       await Promise.allSettled([
@@ -1461,6 +1549,8 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
         webBundle.unregisterIpc(deps.ipcMain);
         deps.ipcMain.removeHandler?.(PC_APP_SHORTCUTS_CHANNELS.setRecording);
         deps.ipcMain.removeHandler?.(PC_APP_SHORTCUTS_CHANNELS.setRemoteDesktopCapture);
+        deps.ipcMain.removeHandler?.(PC_APP_VOICE_CHANNELS.setActiveTarget);
+        deps.ipcMain.removeHandler?.(PC_APP_VOICE_CHANNELS.ackSendToActive);
       }
       resetMenuShortcutSuppression();
       bind.dispose();
@@ -1484,6 +1574,7 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
     getLocale: () => activeLocale,
     getWindow: () => mainWindow,
     getMainWindow: () => mainWindow,
+    sendGlobalVoiceToActive,
     ensureWindow,
     focusWindow,
     handleExternalDeepLink: (rawUrl, source = 'open') => deepLinkController.handleExternalUrl(rawUrl, source),

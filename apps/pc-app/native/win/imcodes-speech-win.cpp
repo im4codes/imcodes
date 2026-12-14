@@ -794,20 +794,97 @@ struct HookEventPayload {
   WPARAM wparam;
   DWORD vk_code;
   DWORD flags;
+  bool from_dictation;
 };
 
 static DWORD g_detector_thread_id = 0;
 static HHOOK g_keyboard_hook = nullptr;
+static std::atomic<bool> g_dictation_active{false};
+
+static bool extract_json_bool_field(const std::string& json, const std::string& key, bool& out_val) {
+  const std::string needle = "\"" + key + "\"";
+  size_t pos = json.find(needle);
+  if (pos == std::string::npos) return false;
+  pos = json.find(':', pos + needle.size());
+  if (pos == std::string::npos) return false;
+  ++pos;
+  while (pos < json.size() && (json[pos] == ' ' || json[pos] == '\t')) ++pos;
+  if (json.compare(pos, 4, "true") == 0) {
+    out_val = true;
+    return true;
+  }
+  if (json.compare(pos, 5, "false") == 0) {
+    out_val = false;
+    return true;
+  }
+  return false;
+}
+
+static bool any_dictation_action_modifier_held(DWORD ll_flags) {
+  if ((ll_flags & LLKHF_ALTDOWN) != 0) return true;
+  const int mods[] = {
+      VK_SHIFT, VK_LSHIFT, VK_RSHIFT,
+      VK_CONTROL, VK_LCONTROL, VK_RCONTROL,
+      VK_MENU, VK_LMENU, VK_RMENU,
+      VK_LWIN, VK_RWIN,
+  };
+  for (int vk : mods) {
+    if ((GetAsyncKeyState(vk) & 0x8000) != 0) return true;
+  }
+  return false;
+}
 
 LRESULT CALLBACK LowLevelKeyboardProc(int nCode, WPARAM wParam, LPARAM lParam) {
+  static bool s_space_down = false;
+  static bool s_space_consumed = false;
+  static bool s_tab_down = false;
+  static bool s_tab_consumed = false;
+  static bool s_esc_down = false;
+  static bool s_esc_consumed = false;
+
   if (nCode == HC_ACTION && lParam != 0) {
     const auto* kb = reinterpret_cast<const KBDLLHOOKSTRUCT*>(lParam);
     const bool injected = (kb->flags & (LLKHF_INJECTED | LLKHF_LOWER_IL_INJECTED)) != 0;
-    if (!injected && g_detector_thread_id != 0) {
-      auto* payload = new HookEventPayload{wParam, kb->vkCode, kb->flags};
-      if (!PostThreadMessageW(g_detector_thread_id, WM_IMCODES_HOOK_EVENT,
-                              reinterpret_cast<WPARAM>(payload), 0)) {
-        delete payload;
+    if (!injected) {
+      const bool is_down = (wParam == WM_KEYDOWN || wParam == WM_SYSKEYDOWN);
+      const bool is_up = (wParam == WM_KEYUP || wParam == WM_SYSKEYUP);
+      const bool is_target = (kb->vkCode == VK_SPACE || kb->vkCode == VK_TAB || kb->vkCode == VK_ESCAPE);
+
+      if (is_target) {
+        bool* down_flag = kb->vkCode == VK_SPACE ? &s_space_down
+            : (kb->vkCode == VK_TAB ? &s_tab_down : &s_esc_down);
+        bool* consumed_flag = kb->vkCode == VK_SPACE ? &s_space_consumed
+            : (kb->vkCode == VK_TAB ? &s_tab_consumed : &s_esc_consumed);
+
+        if (is_up) {
+          *down_flag = false;
+          if (*consumed_flag) {
+            *consumed_flag = false;
+            return 1;
+          }
+        } else if (is_down) {
+          const bool is_repeat = *down_flag;
+          *down_flag = true;
+          if (g_dictation_active.load() && !any_dictation_action_modifier_held(kb->flags)) {
+            *consumed_flag = true;
+            if (!is_repeat && g_detector_thread_id != 0) {
+              auto* payload = new HookEventPayload{wParam, kb->vkCode, kb->flags, true};
+              if (!PostThreadMessageW(g_detector_thread_id, WM_IMCODES_HOOK_EVENT,
+                                      reinterpret_cast<WPARAM>(payload), 0)) {
+                delete payload;
+              }
+            }
+            return 1;
+          }
+        }
+      }
+
+      if (g_detector_thread_id != 0) {
+        auto* payload = new HookEventPayload{wParam, kb->vkCode, kb->flags, false};
+        if (!PostThreadMessageW(g_detector_thread_id, WM_IMCODES_HOOK_EVENT,
+                                reinterpret_cast<WPARAM>(payload), 0)) {
+          delete payload;
+        }
       }
     }
   }
@@ -826,6 +903,7 @@ int run_hotkey_command() {
     std::optional<std::chrono::steady_clock::time_point> pending_single_deadline;
   } state;
 
+  g_dictation_active.store(false);
   std::atomic<bool> quit_flag{false};
   std::atomic<DWORD> hook_tid{0};
   std::thread hook_thread([&]() {
@@ -854,8 +932,20 @@ int run_hotkey_command() {
   std::thread stdin_watch([&]() {
     std::string tmp;
     while (std::getline(std::cin, tmp)) {
+      while (!tmp.empty() && (tmp.back() == '\r' || tmp.back() == ' ')) tmp.pop_back();
+      if (tmp.empty()) continue;
       if (tmp == "shutdown") break;
+      if (const auto cmd = imcodes::speech::extract_json_string_field(tmp, "cmd"); cmd.has_value()) {
+        if (*cmd == "shutdown") break;
+        if (*cmd == "dictation_state") {
+          bool active = false;
+          if (extract_json_bool_field(tmp, "active", active)) {
+            g_dictation_active.store(active);
+          }
+        }
+      }
     }
+    g_dictation_active.store(false);
     quit_flag.store(true);
     PostThreadMessageW(g_detector_thread_id, WM_QUIT, 0, 0);
   });
@@ -910,6 +1000,30 @@ int run_hotkey_command() {
       if (!ev) continue;
 
       const auto now = std::chrono::steady_clock::now();
+      if (ev->from_dictation && ev->vk_code == VK_SPACE && is_key_down(ev->wparam)) {
+        state.pending_single_deadline.reset();
+        state.other_key_pressed = true;
+        state.last_tap_up_at.reset();
+        state.second_tap_in_window = false;
+        emit_json_line("{\"type\":\"confirm_space\"}");
+        continue;
+      }
+      if (ev->from_dictation && ev->vk_code == VK_TAB && is_key_down(ev->wparam)) {
+        state.pending_single_deadline.reset();
+        state.other_key_pressed = true;
+        state.last_tap_up_at.reset();
+        state.second_tap_in_window = false;
+        emit_json_line("{\"type\":\"tab_press\"}");
+        continue;
+      }
+      if (ev->from_dictation && ev->vk_code == VK_ESCAPE && is_key_down(ev->wparam)) {
+        state.pending_single_deadline.reset();
+        state.other_key_pressed = true;
+        state.last_tap_up_at.reset();
+        state.second_tap_in_window = false;
+        emit_json_line("{\"type\":\"cancel_esc\"}");
+        continue;
+      }
       if (!is_shift_vk(ev->vk_code)) {
         state.pending_single_deadline.reset();
         if (state.shift_down || state.last_tap_up_at.has_value()) {

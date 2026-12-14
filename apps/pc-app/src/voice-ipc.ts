@@ -202,6 +202,9 @@ export const PC_APP_VOICE_CHANNELS = Object.freeze({
   pushRemotePcm: 'imcodes:pc-voice:push-remote-pcm',
   stopRemoteSession: 'imcodes:pc-voice:stop-remote-session',
   remoteEvent: 'imcodes:pc-voice:remote-event',
+  setActiveTarget: 'imcodes:pc-voice:set-active-target',
+  sendToActive: 'imcodes:pc-voice:send-to-active',
+  ackSendToActive: 'imcodes:pc-voice:ack-send-to-active',
 } as const);
 
 export type PcAppRemoteVoiceModelChoice = 'qwen3-0.6b' | 'qwen3-1.7b';

@@ -11,13 +11,29 @@ import {
   computeWinOverlayLayout,
   createPcAppGlobalVoice,
   GLOBAL_VOICE_LEVEL_MIN_INTERVAL_MS,
+  GLOBAL_VOICE_OVERLAY_FALLBACK_MAX_HEIGHT,
+  GLOBAL_VOICE_OVERLAY_MAX_HEIGHT,
+  GLOBAL_VOICE_RECENT_MESSAGES_MAX,
+  GLOBAL_VOICE_RECENT_MESSAGE_MAX_CHARS,
+  GLOBAL_VOICE_TAB_DOUBLE_TAP_MS,
+  normalizeGlobalVoiceActiveTarget,
   PcAppGlobalVoiceStore,
   resolveGlobalVoiceOverlayIconPath,
   WIN_OVERLAY_HEIGHT,
   WIN_OVERLAY_MAX_HEIGHT,
   WIN_OVERLAY_MAX_WIDTH,
+  WIN_OVERLAY_MIN_ACTIVE_WIDTH,
   WIN_OVERLAY_WIDTH,
+  type GlobalVoiceActiveTarget,
 } from '../src/global-voice.js';
+import { PC_APP_VOICE_CHANNELS } from '../src/voice-ipc.js';
+import {
+  GLOBAL_VOICE_IPC_CHANNELS,
+  GLOBAL_VOICE_OVERLAY_MAX_HEIGHT as SHARED_OVERLAY_MAX_HEIGHT,
+  GLOBAL_VOICE_RECENT_MESSAGES_MAX as SHARED_RECENT_MAX,
+  GLOBAL_VOICE_RECENT_MESSAGE_MAX_CHARS as SHARED_RECENT_CHARS,
+  GLOBAL_VOICE_TAB_DOUBLE_TAP_MS as SHARED_TAB_DOUBLE_TAP_MS,
+} from '../../../shared/pc-voice-global.js';
 import { tPcApp } from '../src/i18n.js';
 import type { PcAppVoiceEvent } from '../src/voice-ipc.js';
 
@@ -650,6 +666,7 @@ describe('createPcAppGlobalVoice', () => {
       x: 100 + Math.round((1920 - 344) / 2),
       y: 50 + 1040 - 68 - 28,
       textMaxHeight: 0,
+      contextMaxHeight: 0,
     });
     const shortLayout = computeWinOverlayLayout('hello world', workArea);
     expect(shortLayout.width).toBe(WIN_OVERLAY_WIDTH);
@@ -776,7 +793,7 @@ describe('createPcAppGlobalVoice', () => {
     await controller.dispose();
   });
 
-  it('dynamically widens and wraps macOS GlobalVoiceOverlayController panel without hardcoded 364pt/2-line fold', () => {
+  it('dynamically widens and wraps macOS GlobalVoiceOverlayController panel without ... truncation and supports CGEventTap hotkeys', () => {
     const testDir = dirname(fileURLToPath(import.meta.url));
     const swiftPath = resolve(testDir, '../native/imcodes-speech.swift');
     const swift = readFileSync(swiftPath, 'utf8');
@@ -789,41 +806,272 @@ describe('createPcAppGlobalVoice', () => {
     expect(body).not.toContain('private let panelWidth: CGFloat = 364');
     expect(body).not.toContain('textLabel.maximumNumberOfLines = 2');
     expect(body).not.toContain('textLabel.lineBreakMode = .byTruncatingHead');
-    expect(body).not.toContain('let textHeight: CGFloat = hasText ? 34 : 0');
-    expect(body).not.toContain('basePanelHeight + (hasText ? textHeight + 8 : 0)');
+    expect(body).not.toContain('func fitTailTextIfNeeded');
+    expect(body).not.toContain('maxTextHeight: CGFloat = 132');
 
-    expect(body).toContain('private let minPanelWidth: CGFloat = 364');
+    expect(body).toContain('private let minPanelWidth: CGFloat = 440');
     expect(body).toContain('private let maxPanelWidth: CGFloat = 680');
-    expect(body).toContain('private let compactSingleLineTextHeight: CGFloat = 18');
-    expect(body).toContain('textLabel.maximumNumberOfLines = 0');
-    expect(body).toContain('textLabel.lineBreakMode = .byWordWrapping');
-    expect(body).toContain('textLabel.usesSingleLineMode = false');
-    expect(body).toContain('func measureTextHeight');
-    expect(body).toContain('func fitTailTextIfNeeded');
-    expect(body).toContain('let extraTextHeight = hasText ? max(0.0, textHeight - compactSingleLineTextHeight) : 0.0');
-    expect(body).toContain('let topRowY = hasText ? (totalHeight - 28.0) : (totalHeight - 36.0)');
-    expect(body).toContain('reposition(width: currentWidth, height: totalHeight, in: screenFrame)');
-    expect(body).toContain('let barsStartX: CGFloat = currentWidth - 16 - barsWidth');
+    expect(body).toContain('private let maxPanelHeightCap: CGFloat = 580');
+    expect(body).toContain('dictationScrollView');
+    expect(body).toContain('dictationTextView');
+    expect(body).toContain('contextScrollView');
+    expect(body).toContain('sessionPillView');
+    expect(body).toContain('hintLabel');
+    expect(body).toContain('scrollTextViewToBottom');
+    expect(body).toContain('floor(screenFrame.height * 0.65)');
 
-    // Counterexample invariant check mirroring macOS show() height & non-overlapping header/text frames:
-    const computeMacShowFrames = (textHeight: number, hasText: boolean) => {
-      const basePanelHeight = 56;
-      const compactSingleLineTextHeight = 18;
-      const extraTextHeight = hasText ? Math.max(0, textHeight - compactSingleLineTextHeight) : 0;
-      const totalHeight = Math.max(basePanelHeight, basePanelHeight + extraTextHeight);
-      const clampedTextHeight = hasText ? Math.min(textHeight, Math.max(compactSingleLineTextHeight, totalHeight - 38)) : 0;
-      const topRowY = hasText ? totalHeight - 28 : totalHeight - 36;
-      const textMaxY = hasText ? 8 + clampedTextHeight : 0;
-      return { totalHeight, topRowY, textMaxY, titleMinY: topRowY + 1, barsMinY: topRowY };
+    const hotkeySection = swift.slice(swift.indexOf('private final class HotkeyTapCoordinator'), start);
+    expect(hotkeySection).toContain('CGEvent.tapCreate');
+    expect(hotkeySection).toContain('tapDisabledByTimeout');
+    expect(hotkeySection).toContain('keyboardEventAutorepeat');
+    expect(hotkeySection).toContain('confirm_space');
+    expect(hotkeySection).toContain('tab_press');
+    expect(hotkeySection).toContain('cancel_esc');
+    expect(hotkeySection).toContain('dictation_state');
+    expect(hotkeySection).toContain('NSEvent.addGlobalMonitorForEvents');
+
+    const cppPath = resolve(testDir, '../native/win/imcodes-speech-win.cpp');
+    const cpp = readFileSync(cppPath, 'utf8');
+    expect(cpp).toContain('g_dictation_active');
+    expect(cpp).toContain('any_dictation_action_modifier_held');
+    expect(cpp).toContain('from_dictation');
+    expect(cpp).toContain('confirm_space');
+    expect(cpp).toContain('tab_press');
+    expect(cpp).toContain('cancel_esc');
+    expect(cpp).toContain('dictation_state');
+  });
+
+  it('keeps shared/preload IPC contracts in sync and enforces non-truncating long-text Windows overlay growth', () => {
+    expect(GLOBAL_VOICE_TAB_DOUBLE_TAP_MS).toBe(SHARED_TAB_DOUBLE_TAP_MS);
+    expect(GLOBAL_VOICE_RECENT_MESSAGES_MAX).toBe(SHARED_RECENT_MAX);
+    expect(GLOBAL_VOICE_RECENT_MESSAGE_MAX_CHARS).toBe(SHARED_RECENT_CHARS);
+    expect(GLOBAL_VOICE_OVERLAY_MAX_HEIGHT).toBe(SHARED_OVERLAY_MAX_HEIGHT);
+    expect(WIN_OVERLAY_MAX_HEIGHT).toBe(580);
+    expect(GLOBAL_VOICE_OVERLAY_FALLBACK_MAX_HEIGHT).toBe(480);
+    expect(PC_APP_VOICE_CHANNELS.setActiveTarget).toBe(GLOBAL_VOICE_IPC_CHANNELS.setActiveTarget);
+    expect(PC_APP_VOICE_CHANNELS.sendToActive).toBe(GLOBAL_VOICE_IPC_CHANNELS.sendToActive);
+    expect(PC_APP_VOICE_CHANNELS.ackSendToActive).toBe(GLOBAL_VOICE_IPC_CHANNELS.ackSendToActive);
+
+    const testDir = dirname(fileURLToPath(import.meta.url));
+    const preload = readFileSync(resolve(testDir, '../src/preload.cts'), 'utf8');
+    expect(preload).toContain(PC_APP_VOICE_CHANNELS.setActiveTarget);
+    expect(preload).toContain(PC_APP_VOICE_CHANNELS.sendToActive);
+    expect(preload).toContain(PC_APP_VOICE_CHANNELS.ackSendToActive);
+
+    const ultraLongCjk = '测试超长连续中文语音输入无空格不断行也不截断显示内容'.repeat(30);
+    const workArea = { x: 0, y: 0, width: 1440, height: 900 };
+    const expandedLayout = computeWinOverlayLayout(ultraLongCjk, workArea, {
+      hasFooterHint: true,
+      hasActiveSession: true,
+      previewExpanded: true,
+      recentMessages: [
+        { role: 'user', text: 'msg1' },
+        { role: 'assistant', text: 'reply1' },
+        { role: 'user', text: 'msg2' },
+        { role: 'assistant', text: 'reply2' },
+        { role: 'assistant', text: 'reply3' },
+      ],
+    });
+    expect(expandedLayout.width).toBe(WIN_OVERLAY_MAX_WIDTH);
+    expect(expandedLayout.height).toBeGreaterThan(220);
+    expect(expandedLayout.height).toBeLessThanOrEqual(580);
+    expect(expandedLayout.contextMaxHeight).toBeGreaterThan(60);
+    expect(expandedLayout.textMaxHeight).toBeGreaterThan(80);
+    expect(computeWinOverlayLayout(ultraLongCjk, null).height).toBeLessThanOrEqual(480);
+
+    const normalized = normalizeGlobalVoiceActiveTarget({
+      serverId: 'srv-1',
+      serverName: 'Work',
+      sessionName: 'deck_proj_brain',
+      label: 'Brain',
+      isSub: false,
+      state: 'waiting',
+      recentMessages: [
+        { role: 'user', text: '1' },
+        { role: 'assistant', text: '2' },
+        { role: 'user', text: '3' },
+        { role: 'assistant', text: '4' },
+        { role: 'user', text: '5' },
+        { role: 'assistant', text: '6'.repeat(500) },
+      ],
+    });
+    expect(normalized?.recentMessages).toHaveLength(5);
+    expect(normalized?.recentMessages[0]?.text).toBe('2');
+    expect(normalized?.recentMessages[4]?.text.length).toBe(360);
+  });
+
+  it('handles Scheme A hotkeys: dictation_state sync, Space paste, single-Tab preview without stopping, double-Tab sendToActive, Esc cancel, and restart resync', async () => {
+    const userDataDir = makeTempDir('imcodes-gv-scheme-a-');
+    const helpers: FakeHelperProcess[] = [];
+    const spawnHelper = vi.fn((_bin: string, args: string[]) => {
+      const h = createFakeHelper();
+      helpers.push(h);
+      void args;
+      return h.proc;
+    });
+    const runPasteHelper = vi.fn(async () => '{"type":"ok"}\n');
+    const sendToActiveSession = vi.fn(async (req: { requestId: string; text: string; target: GlobalVoiceActiveTarget | null }) => {
+      if (!req.target) {
+        return { ok: false, error: 'no_active_session' };
+      }
+      return {
+        ok: true,
+        sessionLabel: req.target.label,
+      };
+    });
+    const onSendToActiveSuccess = vi.fn();
+    const onSendToActiveFallback = vi.fn();
+
+    let capturedOnEvent: ((event: PcAppVoiceEvent) => void) | undefined;
+    const stopListening = vi.fn(async () => {
+      capturedOnEvent?.({ type: 'end' });
+    });
+    const startListening = vi.fn(async (opts?: { onEvent?: (e: PcAppVoiceEvent) => void }) => {
+      capturedOnEvent = opts?.onEvent;
+      return { ok: true };
+    });
+
+    let clock = 10_000;
+    const controller = createPcAppGlobalVoice({
+      platform: 'darwin',
+      userDataDir,
+      iconPath: null,
+      getLocale: () => 'zh-CN',
+      getMainWindow: () => ({ isDestroyed: () => false, isFocused: () => false }),
+      getSpeechHelperPath: () => '/usr/local/bin/imcodes-speech',
+      voice: { startListening, stopListening },
+      spawnHelper,
+      runPasteHelper,
+      sendToActiveSession,
+      onSendToActiveSuccess,
+      onSendToActiveFallback,
+      now: () => clock,
+    });
+
+    const targetMain: GlobalVoiceActiveTarget = {
+      serverId: 'srv-1',
+      serverName: 'MainSrv',
+      sessionName: 'deck_app_brain',
+      label: 'Brain',
+      isSub: false,
+      state: 'running',
+      recentMessages: [
+        { role: 'user', text: 'Question 1' },
+        { role: 'assistant', text: 'Answer 1' },
+        { role: 'assistant', text: 'Answer 2' },
+      ],
     };
-    const macEmpty = computeMacShowFrames(0, false);
-    const macShortSingleLine = computeMacShowFrames(17, true); // 1 single short word/line
-    const macWrappedTwoLines = computeMacShowFrames(34, true); // wrapped multi-line text
-    expect(macEmpty.totalHeight).toBe(56);
-    expect(macShortSingleLine.totalHeight).toBe(56); // stays compact 56pt without jumping!
-    expect(macShortSingleLine.textMaxY).toBeLessThanOrEqual(macShortSingleLine.barsMinY);
-    expect(macShortSingleLine.textMaxY).toBeLessThan(macShortSingleLine.titleMinY);
-    expect(macWrappedTwoLines.totalHeight).toBeGreaterThan(56);
-    expect(macWrappedTwoLines.textMaxY).toBeLessThanOrEqual(macWrappedTwoLines.barsMinY);
+    controller.setActiveTarget(targetMain);
+    controller.start();
+
+    const hotkey1 = helpers[0]!;
+    expect(hotkey1.stdinLines).toContain(JSON.stringify({ cmd: 'dictation_state', active: false }));
+
+    // 1. Start dictation -> syncs active:true; Space pastes without Enter & resets active:false
+    hotkey1.stdout.write('{"type":"double_tap"}\n');
+    await new Promise((r) => setTimeout(r, 10));
+    expect(hotkey1.stdinLines).toContain(JSON.stringify({ cmd: 'dictation_state', active: true }));
+    capturedOnEvent?.({ type: 'start' });
+    const overlay1 = helpers[1]!;
+    const longSpoken = '这是一段很长的中文测试语音内容'.repeat(25);
+    capturedOnEvent?.({ type: 'result', text: longSpoken, isFinal: false });
+    const overlayPayloads = overlay1.stdinLines.map((l) => JSON.parse(l));
+    const lastOverlayShow = [...overlayPayloads].reverse().find((p) => p.cmd === 'show');
+    expect(lastOverlayShow.text).toBe(longSpoken);
+    expect(lastOverlayShow.activeSession.label).toBe('Brain');
+    expect(lastOverlayShow.previewExpanded).toBe(false);
+
+    hotkey1.stdout.write('{"type":"confirm_space"}\n');
+    await new Promise((r) => setTimeout(r, 15));
+    expect(stopListening).toHaveBeenCalledTimes(1);
+    expect(runPasteHelper).toHaveBeenCalledWith('/usr/local/bin/imcodes-speech', ['paste', '--stdin'], longSpoken);
+    expect(hotkey1.stdinLines[hotkey1.stdinLines.length - 1]).toBe(JSON.stringify({ cmd: 'dictation_state', active: false }));
+
+    // 2. Restart dictation -> single Tab toggles previewExpanded WITHOUT stopping listening -> live target update refreshes overlay -> double Tab sends to active session
+    hotkey1.stdout.write('{"type":"double_tap"}\n');
+    await new Promise((r) => setTimeout(r, 10));
+    capturedOnEvent?.({ type: 'start' });
+    capturedOnEvent?.({ type: 'result', text: '发给当前子会话', isFinal: true });
+
+    clock += 1_000;
+    hotkey1.stdout.write('{"type":"tab_press"}\n');
+    await new Promise((r) => setTimeout(r, 10));
+    expect(stopListening).toHaveBeenCalledTimes(1); // still listening!
+    let latestShow = JSON.parse(overlay1.stdinLines[overlay1.stdinLines.length - 1]!);
+    expect(latestShow.previewExpanded).toBe(true);
+    expect(latestShow.recentMessages).toHaveLength(3);
+
+    // Live active target switch while listening updates overlay immediately
+    controller.setActiveTarget({
+      serverId: 'srv-1',
+      serverName: 'MainSrv',
+      sessionName: 'deck_sub_w1',
+      label: 'Worker 1',
+      isSub: true,
+      state: 'waiting',
+      recentMessages: [{ role: 'assistant', text: 'Waiting on your choice' }],
+    });
+    latestShow = JSON.parse(overlay1.stdinLines[overlay1.stdinLines.length - 1]!);
+    expect(latestShow.activeSession.label).toBe('Worker 1');
+    expect(latestShow.activeSession.state).toBe('waiting');
+
+    // Second Tab within <=300ms (after resetting single tap preview timing >300ms first)
+    clock += 500;
+    hotkey1.stdout.write('{"type":"tab_press"}\n'); // collapses preview
+    await new Promise((r) => setTimeout(r, 10));
+    clock += GLOBAL_VOICE_TAB_DOUBLE_TAP_MS - 50;
+    hotkey1.stdout.write('{"type":"tab_press"}\n'); // double-tap sends!
+    await new Promise((r) => setTimeout(r, 20));
+
+    expect(stopListening).toHaveBeenCalledTimes(2);
+    expect(runPasteHelper).toHaveBeenCalledTimes(1); // NOT pasted on double-Tab!
+    expect(sendToActiveSession).toHaveBeenCalledTimes(1);
+    expect(sendToActiveSession.mock.calls[0]![0]).toMatchObject({
+      text: '发给当前子会话',
+      target: { sessionName: 'deck_sub_w1', label: 'Worker 1', isSub: true },
+    });
+    expect(onSendToActiveSuccess).toHaveBeenCalledWith('发给当前子会话', 'Worker 1');
+    expect(hotkey1.stdinLines[hotkey1.stdinLines.length - 1]).toBe(JSON.stringify({ cmd: 'dictation_state', active: false }));
+
+    // 3. Esc cancels cleanly without paste or send, and no-active-session double-Tab preserves text via fallback
+    hotkey1.stdout.write('{"type":"double_tap"}\n');
+    await new Promise((r) => setTimeout(r, 10));
+    capturedOnEvent?.({ type: 'start' });
+    capturedOnEvent?.({ type: 'result', text: 'should be cancelled', isFinal: false });
+    hotkey1.stdout.write('{"type":"cancel_esc"}\n');
+    await new Promise((r) => setTimeout(r, 15));
+    expect(stopListening).toHaveBeenLastCalledWith({ abort: true });
+    expect(runPasteHelper).toHaveBeenCalledTimes(1);
+    expect(sendToActiveSession).toHaveBeenCalledTimes(1);
+    expect(hotkey1.stdinLines[hotkey1.stdinLines.length - 1]).toBe(JSON.stringify({ cmd: 'dictation_state', active: false }));
+
+    // No active session double-Tab triggers fallback (clipboard safety)
+    controller.setActiveTarget(null);
+    hotkey1.stdout.write('{"type":"double_tap"}\n');
+    await new Promise((r) => setTimeout(r, 10));
+    capturedOnEvent?.({ type: 'start' });
+    capturedOnEvent?.({ type: 'result', text: 'preserve me', isFinal: true });
+    clock += 1_000;
+    hotkey1.stdout.write('{"type":"tab_press"}\n');
+    clock += 100;
+    hotkey1.stdout.write('{"type":"tab_press"}\n');
+    await new Promise((r) => setTimeout(r, 20));
+    expect(onSendToActiveFallback).toHaveBeenCalledWith('preserve me', 'no_active_session', undefined, 'no_active_session');
+
+    // Hotkey helper crash restart resyncs dictation_state while listening
+    vi.useFakeTimers();
+    try {
+      hotkey1.stdout.write('{"type":"double_tap"}\n');
+      await vi.advanceTimersByTimeAsync(10);
+      hotkey1.emitExit(1);
+      await vi.advanceTimersByTimeAsync(1_600);
+      const restartedHotkey = helpers[helpers.length - 1]!;
+      expect(restartedHotkey).not.toBe(hotkey1);
+      expect(restartedHotkey.stdinLines).toContain(JSON.stringify({ cmd: 'dictation_state', active: true }));
+    } finally {
+      vi.useRealTimers();
+    }
+
+    await controller.dispose();
   });
 });

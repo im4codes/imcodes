@@ -19,6 +19,9 @@ const VOICE_CHANNELS = {
   pushRemotePcm: 'imcodes:pc-voice:push-remote-pcm',
   stopRemoteSession: 'imcodes:pc-voice:stop-remote-session',
   remoteEvent: 'imcodes:pc-voice:remote-event',
+  setActiveTarget: 'imcodes:pc-voice:set-active-target',
+  sendToActive: 'imcodes:pc-voice:send-to-active',
+  ackSendToActive: 'imcodes:pc-voice:ack-send-to-active',
 } as const;
 
 const DOWNLOAD_CHANNELS = {
@@ -135,6 +138,23 @@ if (isHttpContext) {
       return () => {
         ipcRenderer.removeListener(VOICE_CHANNELS.remoteEvent, handler);
       };
+    },
+    setActiveTarget: (target: unknown) =>
+      ipcRenderer.invoke(VOICE_CHANNELS.setActiveTarget, target ?? null).catch(() => false),
+    subscribeSendToActive: (listener: (payload: unknown) => void) => {
+      if (typeof listener !== 'function') return () => {};
+      const handler = (_ipcEvent: unknown, payload: unknown) => {
+        listener(payload);
+      };
+      ipcRenderer.on(VOICE_CHANNELS.sendToActive, handler);
+      return () => {
+        ipcRenderer.removeListener(VOICE_CHANNELS.sendToActive, handler);
+      };
+    },
+    ackSendToActive: (requestId: string, result: unknown) => {
+      if (typeof requestId !== 'string' || !requestId) return Promise.resolve(false);
+      const payload = result && typeof result === 'object' ? { requestId, ...(result as Record<string, unknown>) } : { requestId, ok: false };
+      return ipcRenderer.invoke(VOICE_CHANNELS.ackSendToActive, payload).catch(() => false);
     },
   });
 
@@ -282,6 +302,7 @@ if (isHttpContext) {
     pendingAckSeqsByUrl.clear();
     void ipcRenderer.invoke(SHORTCUTS_CHANNELS.setRecording, false).catch(() => {});
     void ipcRenderer.invoke(SHORTCUTS_CHANNELS.setRemoteDesktopCapture, false).catch(() => {});
+    void ipcRenderer.invoke(VOICE_CHANNELS.setActiveTarget, null).catch(() => {});
     if (!deepLinkIpcAttached) return;
     deepLinkIpcAttached = false;
     deepLinkListeners.clear();

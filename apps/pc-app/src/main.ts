@@ -152,6 +152,9 @@ export async function startPcApp(): Promise<void> {
         }
       });
     },
+    onGlobalVoiceActiveTarget: (target) => {
+      globalVoice?.setActiveTarget(target);
+    },
     voiceDeps: {
       resourcesPath: process.resourcesPath,
       speechModelsDir: join(app.getPath('appData'), 'imcodes-pc-app', 'speech-models'),
@@ -269,6 +272,35 @@ export async function startPcApp(): Promise<void> {
     getOverlayWorkArea: () => screen.getDisplayNearestPoint(screen.getCursorScreenPoint()).workArea,
     onStateChanged: () => pcShell.rebuildMenu(),
     log: (message) => pcShell.voice.appendLog(message),
+    sendToActiveSession: (request) => pcShell.sendGlobalVoiceToActive(request),
+    onSendToActiveSuccess: (_text, sessionLabel) => {
+      if (Notification.isSupported()) {
+        const locale = pcShell.getLocale();
+        new Notification({
+          title: tPcApp(locale, 'globalVoice.sendToActiveSuccess.title'),
+          body: tPcApp(locale, 'globalVoice.sendToActiveSuccess.body', { session: sessionLabel || 'IM.codes' }),
+        }).show();
+      }
+    },
+    onSendToActiveFallback: (text, reason, sessionLabel) => {
+      if (text) {
+        clipboard.writeText(text);
+      }
+      if (Notification.isSupported()) {
+        const locale = pcShell.getLocale();
+        if (reason === 'no_active_session') {
+          new Notification({
+            title: tPcApp(locale, 'globalVoice.sendToActiveFallback.title'),
+            body: tPcApp(locale, 'globalVoice.sendToActiveFallback.body'),
+          }).show();
+        } else {
+          new Notification({
+            title: tPcApp(locale, 'globalVoice.sendToActiveFailed.title'),
+            body: tPcApp(locale, 'globalVoice.sendToActiveFailed.body', { session: sessionLabel || 'IM.codes' }),
+          }).show();
+        }
+      }
+    },
     onAccessibilityDenied: (text) => {
       if (text) {
         clipboard.writeText(text);

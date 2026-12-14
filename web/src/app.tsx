@@ -700,6 +700,13 @@ import {
   shouldUseIosMacTextScale,
   type PcAppWebBundleStatus,
 } from './native-platform.js';
+import type { GlobalVoiceActiveTarget } from '@shared/pc-voice-global.js';
+import { scopeIncognitoTimelineCacheKey } from './incognito-session-registry.js';
+import { getTimelineStore, peekTimelineStore } from './stores/timeline-store.js';
+import {
+  dispatchGlobalVoiceTextToActiveSession,
+  resolveGlobalVoiceActiveTarget,
+} from './pc-voice-active-target.js';
 import { useMacInputInset } from './mac-input-inset.js';
 import { boundedVisualViewportHeight, createSettledViewportUpdater } from './visual-viewport.js';
 import { pickReadableSessionDisplay } from '@shared/session-display.js';
@@ -17297,6 +17304,111 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     }, 250);
     return () => clearTimeout(timer);
   }, [activeSession, globalTaskSnapshot, i18n?.language, i18n?.resolvedLanguage, isIncognitoMainSessionName, liveActivityServerNamesById, pendingQuestions, pushPreferences, selectedServerId, sessionsLoaded, subSessions, visibleMainSessions, watchLiveActivityHintVersion]);
+
+  const [pcVoiceTimelineVersion, setPcVoiceTimelineVersion] = useState(0);
+  const pcVoiceActiveTargetSessionKey = useMemo(() => {
+    if (!auth || !selectedServerId || manualDashboard) return null;
+    if (focusedSubId && openSubIds.has(focusedSubId)) {
+      const sub = subSessions.find((item) => item.id === focusedSubId);
+      return sub ? scopeIncognitoTimelineCacheKey(selectedServerId, sub.sessionName) : null;
+    }
+    if (activeSession) {
+      const main = sessions.find((item) => item.name === activeSession);
+      return main ? scopeIncognitoTimelineCacheKey(selectedServerId, main.name) : null;
+    }
+    return null;
+  }, [activeSession, auth, focusedSubId, manualDashboard, openSubIds, selectedServerId, sessions, subSessions]);
+
+  useEffect(() => {
+    if (!pcVoiceActiveTargetSessionKey || !getPcAppBridge()?.voice?.setActiveTarget) return;
+    const store = getTimelineStore(pcVoiceActiveTargetSessionKey);
+    const unsub = store.subscribe(() => {
+      setPcVoiceTimelineVersion((prev) => prev + 1);
+    });
+    return () => {
+      unsub();
+    };
+  }, [pcVoiceActiveTargetSessionKey]);
+
+  const pcVoiceActiveTarget = useMemo(
+    () => resolveGlobalVoiceActiveTarget({
+      authenticated: Boolean(auth),
+      selectedServerId,
+      serverName: selectedServerName ?? (selectedServerId ? liveActivityServerNamesById[selectedServerId] ?? null : null),
+      manualDashboard,
+      activeSession,
+      focusedSubId,
+      openSubIds,
+      sessions,
+      subSessions,
+      pendingQuestions,
+      getTimelineEvents: (srvId, sName) => peekTimelineStore(scopeIncognitoTimelineCacheKey(srvId, sName))?.events ?? [],
+    }),
+    [
+      activeSession,
+      auth,
+      focusedSubId,
+      liveActivityServerNamesById,
+      manualDashboard,
+      openSubIds,
+      pcVoiceTimelineVersion,
+      pendingQuestions,
+      selectedServerId,
+      selectedServerName,
+      sessions,
+      subSessions,
+    ],
+  );
+  const pcVoiceActiveTargetRef = useRef<GlobalVoiceActiveTarget | null>(pcVoiceActiveTarget);
+  pcVoiceActiveTargetRef.current = pcVoiceActiveTarget;
+  const pcVoiceLocaleRef = useRef<string | undefined>(undefined);
+  pcVoiceLocaleRef.current = i18n?.resolvedLanguage ?? i18n?.language;
+  const lastPcVoicePushKeyRef = useRef<string | null>(null);
+  const lastPcVoiceIdentityRef = useRef<string | null>(null);
+  const lastPcVoicePushAtRef = useRef<number>(0);
+
+  useEffect(() => {
+    const voiceBridge = getPcAppBridge()?.voice;
+    if (!voiceBridge?.setActiveTarget) return;
+    const nextKey = pcVoiceActiveTarget ? JSON.stringify(pcVoiceActiveTarget) : 'null';
+    if (nextKey === lastPcVoicePushKeyRef.current) return;
+    const nextIdentity = pcVoiceActiveTarget
+      ? `${pcVoiceActiveTarget.serverId}|${pcVoiceActiveTarget.sessionName}|${pcVoiceActiveTarget.label}|${pcVoiceActiveTarget.isSub ? '1' : '0'}|${pcVoiceActiveTarget.state}`
+      : 'null';
+    const identityChanged = nextIdentity !== lastPcVoiceIdentityRef.current;
+    const now = Date.now();
+    const pushNow = () => {
+      lastPcVoicePushKeyRef.current = nextKey;
+      lastPcVoiceIdentityRef.current = nextIdentity;
+      lastPcVoicePushAtRef.current = Date.now();
+      void voiceBridge.setActiveTarget?.(pcVoiceActiveTarget);
+    };
+    if (identityChanged || pcVoiceActiveTarget === null || now - lastPcVoicePushAtRef.current >= 250) {
+      pushNow();
+      return;
+    }
+    const timer = setTimeout(pushNow, 250);
+    return () => clearTimeout(timer);
+  }, [pcVoiceActiveTarget]);
+
+  useEffect(() => {
+    const voiceBridge = getPcAppBridge()?.voice;
+    if (!voiceBridge?.subscribeSendToActive) return;
+    return voiceBridge.subscribeSendToActive((req) => {
+      void (async () => {
+        const result = await dispatchGlobalVoiceTextToActiveSession({
+          ws: wsRef.current,
+          serverId: selectedServerIdRef.current,
+          liveTarget: pcVoiceActiveTargetRef.current,
+          text: req?.text ?? '',
+          uiLocale: pcVoiceLocaleRef.current,
+        });
+        if (req?.requestId) {
+          void voiceBridge.ackSendToActive?.(req.requestId, result);
+        }
+      })();
+    });
+  }, []);
 
   const hasRunningTask = useMemo(() => (
     activeGlobalTasks.length > 0

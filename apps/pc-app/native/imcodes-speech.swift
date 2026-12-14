@@ -972,6 +972,110 @@ final class ShiftDoubleTapDetector {
   }
 }
 
+private final class HotkeyTapCoordinator {
+  private let lock = NSLock()
+  private var dictationActive = false
+  private var consumedKeyUps = Set<Int64>()
+  let detector: ShiftDoubleTapDetector
+  var eventTap: CFMachPort?
+
+  init(detector: ShiftDoubleTapDetector) {
+    self.detector = detector
+  }
+
+  func setDictationActive(_ active: Bool) {
+    lock.lock()
+    dictationActive = active
+    lock.unlock()
+  }
+
+  func isDictationActive() -> Bool {
+    lock.lock()
+    let active = dictationActive
+    lock.unlock()
+    return active
+  }
+
+  func markConsumedKeyUp(_ keyCode: Int64) {
+    lock.lock()
+    consumedKeyUps.insert(keyCode)
+    lock.unlock()
+  }
+
+  func takeConsumedKeyUp(_ keyCode: Int64) -> Bool {
+    lock.lock()
+    let removed = consumedKeyUps.remove(keyCode) != nil
+    lock.unlock()
+    return removed
+  }
+}
+
+private func cgFlagsToNsModifierFlags(_ flags: CGEventFlags) -> NSEvent.ModifierFlags {
+  var ns: NSEvent.ModifierFlags = []
+  if flags.contains(.maskShift) { ns.insert(.shift) }
+  if flags.contains(.maskCommand) { ns.insert(.command) }
+  if flags.contains(.maskControl) { ns.insert(.control) }
+  if flags.contains(.maskAlternate) { ns.insert(.option) }
+  return ns
+}
+
+private let hotkeyTapCallback: CGEventTapCallBack = { _, type, event, userInfo in
+  guard let userInfo else {
+    return Unmanaged.passUnretained(event)
+  }
+  let coordinator = Unmanaged<HotkeyTapCoordinator>.fromOpaque(userInfo).takeUnretainedValue()
+
+  if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+    if let tap = coordinator.eventTap {
+      CGEvent.tapEnable(tap: tap, enable: true)
+    }
+    return Unmanaged.passUnretained(event)
+  }
+
+  let tabKeyCode: Int64 = 48
+  let spaceKeyCode: Int64 = 49
+  let escKeyCode: Int64 = 53
+  let disallowedModifiers: CGEventFlags = [.maskCommand, .maskControl, .maskAlternate, .maskShift]
+
+  switch type {
+  case .flagsChanged:
+    let keyCode = UInt16(truncatingIfNeeded: event.getIntegerValueField(.keyboardEventKeycode))
+    coordinator.detector.handleFlagsChanged(flags: cgFlagsToNsModifierFlags(event.flags), keyCode: keyCode)
+    return Unmanaged.passUnretained(event)
+  case .keyDown:
+    let keyCode = event.getIntegerValueField(.keyboardEventKeycode)
+    let isTargetKey = (keyCode == spaceKeyCode || keyCode == tabKeyCode || keyCode == escKeyCode)
+    if isTargetKey && coordinator.isDictationActive() && event.flags.intersection(disallowedModifiers).isEmpty {
+      coordinator.markConsumedKeyUp(keyCode)
+      let isAutoRepeat = event.getIntegerValueField(.keyboardEventAutorepeat) != 0
+      if !isAutoRepeat {
+        if keyCode == spaceKeyCode {
+          emitJson(["type": "confirm_space"])
+        } else if keyCode == tabKeyCode {
+          emitJson(["type": "tab_press"])
+        } else if keyCode == escKeyCode {
+          emitJson(["type": "cancel_esc"])
+        }
+      }
+      return nil
+    }
+    coordinator.detector.handleKeyDown()
+    return Unmanaged.passUnretained(event)
+  case .keyUp:
+    let keyCode = event.getIntegerValueField(.keyboardEventKeycode)
+    let isTargetKey = (keyCode == spaceKeyCode || keyCode == tabKeyCode || keyCode == escKeyCode)
+    if isTargetKey && (
+      coordinator.takeConsumedKeyUp(keyCode)
+      || (coordinator.isDictationActive() && event.flags.intersection(disallowedModifiers).isEmpty)
+    ) {
+      return nil
+    }
+    return Unmanaged.passUnretained(event)
+  default:
+    return Unmanaged.passUnretained(event)
+  }
+}
+
 func runHotkeyCommand() -> Int32 {
   let app = NSApplication.shared
   app.setActivationPolicy(.prohibited)
@@ -979,27 +1083,52 @@ func runHotkeyCommand() -> Int32 {
   let detector = ShiftDoubleTapDetector { eventType in
     emitJson(["type": eventType])
   }
+  let coordinator = HotkeyTapCoordinator(detector: detector)
 
   var globalMonitor: Any?
   var localMonitor: Any?
+  var tapSource: CFRunLoopSource?
 
-  let processEvent: (NSEvent) -> Void = { event in
-    switch event.type {
-    case .flagsChanged:
-      detector.handleFlagsChanged(flags: event.modifierFlags, keyCode: event.keyCode)
-    case .keyDown:
-      detector.handleKeyDown()
-    default:
-      break
+  let mask: CGEventMask =
+    (1 << CGEventType.flagsChanged.rawValue)
+    | (1 << CGEventType.keyDown.rawValue)
+    | (1 << CGEventType.keyUp.rawValue)
+  let selfPtr = Unmanaged.passUnretained(coordinator).toOpaque()
+  if let tap = CGEvent.tapCreate(
+    tap: .cgSessionEventTap,
+    place: .headInsertEventTap,
+    options: .defaultTap,
+    eventsOfInterest: mask,
+    callback: hotkeyTapCallback,
+    userInfo: selfPtr
+  ) {
+    coordinator.eventTap = tap
+    let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0)
+    tapSource = source
+    if let source {
+      CFRunLoopAddSource(CFRunLoopGetCurrent(), source, .commonModes)
     }
-  }
+    CGEvent.tapEnable(tap: tap, enable: true)
+  } else {
+    // Graceful read-only fallback when Accessibility is not yet granted.
+    let processEvent: (NSEvent) -> Void = { event in
+      switch event.type {
+      case .flagsChanged:
+        detector.handleFlagsChanged(flags: event.modifierFlags, keyCode: event.keyCode)
+      case .keyDown:
+        detector.handleKeyDown()
+      default:
+        break
+      }
+    }
 
-  globalMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.flagsChanged, .keyDown]) { event in
-    processEvent(event)
-  }
-  localMonitor = NSEvent.addLocalMonitorForEvents(matching: [.flagsChanged, .keyDown]) { event in
-    processEvent(event)
-    return event
+    globalMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.flagsChanged, .keyDown]) { event in
+      processEvent(event)
+    }
+    localMonitor = NSEvent.addLocalMonitorForEvents(matching: [.flagsChanged, .keyDown]) { event in
+      processEvent(event)
+      return event
+    }
   }
 
   signal(SIGTERM, SIG_IGN)
@@ -1012,7 +1141,21 @@ func runHotkeyCommand() -> Int32 {
   intSrc.resume()
 
   DispatchQueue.global(qos: .utility).async {
-    while readLine(strippingNewline: true) != nil {}
+    while let line = readLine(strippingNewline: true) {
+      let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+      if trimmed.isEmpty { continue }
+      if trimmed == "shutdown" { break }
+      guard let data = trimmed.data(using: .utf8),
+            let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+            let cmd = obj["cmd"] as? String else {
+        continue
+      }
+      if cmd == "shutdown" { break }
+      if cmd == "dictation_state" {
+        let active = (obj["active"] as? Bool) ?? false
+        coordinator.setDictationActive(active)
+      }
+    }
     DispatchQueue.main.async {
       NSApp.terminate(nil)
     }
@@ -1020,6 +1163,13 @@ func runHotkeyCommand() -> Int32 {
 
   app.run()
 
+  if let tap = coordinator.eventTap {
+    CGEvent.tapEnable(tap: tap, enable: false)
+    CFMachPortInvalidate(tap)
+  }
+  if let tapSource {
+    CFRunLoopRemoveSource(CFRunLoopGetCurrent(), tapSource, .commonModes)
+  }
   if let globalMonitor { NSEvent.removeMonitor(globalMonitor) }
   if let localMonitor { NSEvent.removeMonitor(localMonitor) }
   return 0
@@ -1027,25 +1177,72 @@ func runHotkeyCommand() -> Int32 {
 
 // MARK: - Non-Activating Floating Voice Overlay (NSPanel)
 
+struct OverlayContextMessageItem {
+  let role: String
+  let roleLabel: String
+  let text: String
+}
+
+struct OverlayActiveSessionInfo {
+  let label: String
+  let state: String
+  let stateLabel: String
+}
+
 final class GlobalVoiceOverlayController {
-  private let minPanelWidth: CGFloat = 364
+  private let minPanelWidth: CGFloat = 440
   private let maxPanelWidth: CGFloat = 680
-  private let basePanelHeight: CGFloat = 56
-  private let compactSingleLineTextHeight: CGFloat = 18
-  private let maxTextHeight: CGFloat = 132
-  private let textFont = NSFont.systemFont(ofSize: 12, weight: .regular)
+  private let maxPanelHeightCap: CGFloat = 580
+  private let basePanelHeight: CGFloat = 68
+  private let footerHeight: CGFloat = 18
+  private let headerHeight: CGFloat = 28
+  private let textFont = NSFont.systemFont(ofSize: 12.5, weight: .regular)
+  private let contextFont = NSFont.systemFont(ofSize: 11.0, weight: .regular)
+  private let contextRoleFont = NSFont.systemFont(ofSize: 11.0, weight: .semibold)
+  private let hintFont = NSFont.systemFont(ofSize: 10.5, weight: .regular)
   private let barCount = 16
 
   private let panel: NSPanel
   private let logoView = NSImageView()
   private let dotView = NSView()
   private let titleLabel = NSTextField(labelWithString: "")
-  private let textLabel = NSTextField(wrappingLabelWithString: "")
+  private let sessionPillView = NSView()
+  private let sessionDotView = NSView()
+  private let sessionLabel = NSTextField(labelWithString: "")
   private var barViews: [NSView] = []
   private var barHistory: [Double] = []
+
+  private let contextBoxView = NSView()
+  private let contextScrollView = NSScrollView()
+  private let contextTextView = NSTextView()
+
+  private let dictationScrollView = NSScrollView()
+  private let dictationTextView = NSTextView()
+
+  private let hintLabel = NSTextField(labelWithString: "")
+
   private var tickCount = 0
   private var loadedIconPath: String?
   private var hasLogo = false
+
+  private static func configureScrollTextContainer(scrollView: NSScrollView, textView: NSTextView) {
+    scrollView.drawsBackground = false
+    scrollView.hasVerticalScroller = false
+    scrollView.hasHorizontalScroller = false
+    scrollView.borderType = .noBorder
+    scrollView.autohidesScrollers = true
+
+    textView.drawsBackground = false
+    textView.isEditable = false
+    textView.isSelectable = false
+    textView.isHorizontallyResizable = false
+    textView.isVerticallyResizable = true
+    textView.textContainerInset = .zero
+    textView.textContainer?.lineFragmentPadding = 0
+    textView.textContainer?.widthTracksTextView = true
+    textView.textContainer?.containerSize = NSSize(width: 400, height: CGFloat.greatestFiniteMagnitude)
+    scrollView.documentView = textView
+  }
 
   init(initialIconPath: String?) {
     let style: NSWindow.StyleMask = [.borderless, .nonactivatingPanel]
@@ -1068,7 +1265,7 @@ final class GlobalVoiceOverlayController {
 
     let container = NSView(frame: NSRect(x: 0, y: 0, width: minPanelWidth, height: basePanelHeight))
     container.wantsLayer = true
-    container.layer?.backgroundColor = NSColor(calibratedRed: 0.06, green: 0.09, blue: 0.16, alpha: 0.88).cgColor
+    container.layer?.backgroundColor = NSColor(calibratedRed: 0.06, green: 0.09, blue: 0.16, alpha: 0.92).cgColor
     container.layer?.cornerRadius = 16
     container.layer?.borderWidth = 1
     container.layer?.borderColor = NSColor(calibratedWhite: 1.0, alpha: 0.16).cgColor
@@ -1082,20 +1279,34 @@ final class GlobalVoiceOverlayController {
     container.addSubview(logoView)
 
     dotView.wantsLayer = true
-    dotView.layer?.cornerRadius = 4.5
+    dotView.layer?.cornerRadius = 4
     dotView.layer?.backgroundColor = NSColor.systemOrange.cgColor
-    dotView.frame = NSRect(x: 16, y: 24, width: 9, height: 9)
     container.addSubview(dotView)
 
-    titleLabel.font = NSFont.systemFont(ofSize: 13, weight: .semibold)
+    titleLabel.font = NSFont.systemFont(ofSize: 12.5, weight: .semibold)
     titleLabel.textColor = NSColor(calibratedWhite: 0.98, alpha: 1.0)
     titleLabel.lineBreakMode = .byTruncatingTail
-    titleLabel.frame = NSRect(x: 32, y: 19, width: 128, height: 18)
     container.addSubview(titleLabel)
 
-    let barsStartX: CGFloat = minPanelWidth - 16 - CGFloat(barCount) * 5.5
-    for i in 0..<barCount {
-      let bar = NSView(frame: NSRect(x: barsStartX + CGFloat(i) * 5.5, y: 24, width: 3, height: 4))
+    sessionPillView.wantsLayer = true
+    sessionPillView.layer?.cornerRadius = 9
+    sessionPillView.layer?.backgroundColor = NSColor(calibratedRed: 0.12, green: 0.16, blue: 0.24, alpha: 0.9).cgColor
+    sessionPillView.layer?.borderWidth = 1
+    sessionPillView.layer?.borderColor = NSColor(calibratedWhite: 1.0, alpha: 0.14).cgColor
+    container.addSubview(sessionPillView)
+
+    sessionDotView.wantsLayer = true
+    sessionDotView.layer?.cornerRadius = 3
+    sessionDotView.layer?.backgroundColor = NSColor(calibratedWhite: 0.65, alpha: 1.0).cgColor
+    sessionPillView.addSubview(sessionDotView)
+
+    sessionLabel.font = NSFont.systemFont(ofSize: 11.0, weight: .medium)
+    sessionLabel.textColor = NSColor(calibratedRed: 0.88, green: 0.92, blue: 0.98, alpha: 0.95)
+    sessionLabel.lineBreakMode = .byTruncatingTail
+    sessionPillView.addSubview(sessionLabel)
+
+    for _ in 0..<barCount {
+      let bar = NSView(frame: NSRect(x: 0, y: 0, width: 3, height: 4))
       bar.wantsLayer = true
       bar.layer?.cornerRadius = 1.5
       bar.layer?.backgroundColor = NSColor(calibratedRed: 0.13, green: 0.83, blue: 0.93, alpha: 0.85).cgColor
@@ -1104,13 +1315,34 @@ final class GlobalVoiceOverlayController {
       barHistory.append(0)
     }
 
-    textLabel.font = textFont
-    textLabel.textColor = NSColor(calibratedRed: 0.88, green: 0.92, blue: 0.98, alpha: 0.95)
-    textLabel.maximumNumberOfLines = 0
-    textLabel.lineBreakMode = .byWordWrapping
-    textLabel.usesSingleLineMode = false
-    textLabel.isHidden = true
-    container.addSubview(textLabel)
+    contextBoxView.wantsLayer = true
+    contextBoxView.layer?.cornerRadius = 8
+    contextBoxView.layer?.backgroundColor = NSColor(calibratedWhite: 1.0, alpha: 0.05).cgColor
+    contextBoxView.layer?.borderWidth = 0.75
+    contextBoxView.layer?.borderColor = NSColor(calibratedWhite: 1.0, alpha: 0.10).cgColor
+    contextBoxView.isHidden = true
+    container.addSubview(contextBoxView)
+
+    GlobalVoiceOverlayController.configureScrollTextContainer(
+      scrollView: contextScrollView,
+      textView: contextTextView
+    )
+    contextBoxView.addSubview(contextScrollView)
+
+    GlobalVoiceOverlayController.configureScrollTextContainer(
+      scrollView: dictationScrollView,
+      textView: dictationTextView
+    )
+    dictationTextView.isRichText = false
+    dictationTextView.font = textFont
+    dictationTextView.textColor = NSColor(calibratedRed: 0.95, green: 0.97, blue: 1.0, alpha: 0.98)
+    dictationScrollView.isHidden = true
+    container.addSubview(dictationScrollView)
+
+    hintLabel.font = hintFont
+    hintLabel.textColor = NSColor(calibratedRed: 0.58, green: 0.64, blue: 0.72, alpha: 0.95)
+    hintLabel.lineBreakMode = .byTruncatingTail
+    container.addSubview(hintLabel)
 
     applyIconPath(initialIconPath)
   }
@@ -1135,40 +1367,104 @@ final class GlobalVoiceOverlayController {
     return NSScreen.main ?? NSScreen.screens.first
   }
 
-  private func measureTextHeight(_ text: String, maxWidth: CGFloat) -> CGFloat {
-    let attrs: [NSAttributedString.Key: Any] = [.font: textFont]
-    let rect = (text as NSString).boundingRect(
-      with: NSSize(width: maxWidth, height: CGFloat.greatestFiniteMagnitude),
-      options: [.usesLineFragmentOrigin, .usesFontLeading],
-      attributes: attrs
-    )
-    return ceil(rect.height)
+  private func measureAttributedHeight(_ attrStr: NSAttributedString, maxWidth: CGFloat) -> CGFloat {
+    if attrStr.length == 0 { return 0 }
+    let storage = NSTextStorage(attributedString: attrStr)
+    let manager = NSLayoutManager()
+    let container = NSTextContainer(size: NSSize(width: max(40.0, maxWidth), height: CGFloat.greatestFiniteMagnitude))
+    container.lineFragmentPadding = 0
+    manager.addTextContainer(container)
+    storage.addLayoutManager(manager)
+    _ = manager.glyphRange(for: container)
+    return ceil(manager.usedRect(for: container).height)
   }
 
-  private func fitTailTextIfNeeded(_ text: String, maxWidth: CGFloat, maxHeight: CGFloat) -> (String, CGFloat) {
-    let singleLineHeight = ceil(("Ag中" as NSString).size(withAttributes: [.font: textFont]).height)
-    let fullHeight = measureTextHeight(text, maxWidth: maxWidth)
-    if fullHeight <= singleLineHeight + 2 {
-      return (text, min(compactSingleLineTextHeight, max(16, fullHeight + 1)))
+  private func makeDictationAttributedString(_ text: String) -> NSAttributedString {
+    let para = NSMutableParagraphStyle()
+    para.lineBreakMode = .byWordWrapping
+    para.lineSpacing = 2.0
+    return NSAttributedString(
+      string: text,
+      attributes: [
+        .font: textFont,
+        .foregroundColor: NSColor(calibratedRed: 0.95, green: 0.97, blue: 1.0, alpha: 0.98),
+        .paragraphStyle: para,
+      ]
+    )
+  }
+
+  private func makeContextAttributedString(
+    messages: [OverlayContextMessageItem],
+    previewExpanded: Bool
+  ) -> NSAttributedString {
+    let result = NSMutableAttributedString()
+    let shown: [OverlayContextMessageItem]
+    if previewExpanded {
+      shown = messages
+    } else if let latestAssistant = messages.last(where: { $0.role == "assistant" }) ?? messages.last {
+      shown = [latestAssistant]
+    } else {
+      shown = []
     }
-    if fullHeight <= maxHeight {
-      return (text, min(maxHeight, fullHeight + 4))
-    }
-    let chars = Array(text)
-    var low = 0
-    var high = chars.count
-    var best = String(chars.suffix(min(chars.count, 32)))
-    while low <= high {
-      let mid = (low + high) / 2
-      let candidate = "..." + String(chars[mid..<chars.count])
-      if measureTextHeight(candidate, maxWidth: maxWidth) <= maxHeight {
-        best = candidate
-        high = mid - 1
-      } else {
-        low = mid + 1
+
+    let para = NSMutableParagraphStyle()
+    para.lineBreakMode = previewExpanded ? .byWordWrapping : .byTruncatingTail
+    para.lineSpacing = 1.5
+    para.paragraphSpacing = previewExpanded ? 3.5 : 0.0
+
+    for (idx, msg) in shown.enumerated() {
+      if idx > 0 {
+        result.append(NSAttributedString(string: "\n"))
       }
+      let roleColor = msg.role == "user"
+        ? NSColor(calibratedRed: 0.58, green: 0.77, blue: 0.99, alpha: 1.0)
+        : NSColor(calibratedRed: 0.43, green: 0.91, blue: 0.72, alpha: 1.0)
+      result.append(NSAttributedString(
+        string: "\(msg.roleLabel): ",
+        attributes: [
+          .font: contextRoleFont,
+          .foregroundColor: roleColor,
+          .paragraphStyle: para,
+        ]
+      ))
+      result.append(NSAttributedString(
+        string: msg.text,
+        attributes: [
+          .font: contextFont,
+          .foregroundColor: NSColor(calibratedRed: 0.67, green: 0.73, blue: 0.82, alpha: 0.96),
+          .paragraphStyle: para,
+        ]
+      ))
     }
-    return (best, maxHeight)
+    return result
+  }
+
+  private func colorForSessionState(_ state: String) -> NSColor {
+    switch state {
+    case "running":
+      return NSColor(calibratedRed: 0.13, green: 0.83, blue: 0.93, alpha: 1.0)
+    case "waiting":
+      return NSColor.systemOrange
+    case "error":
+      return NSColor.systemRed
+    case "stopped":
+      return NSColor(calibratedRed: 0.39, green: 0.45, blue: 0.55, alpha: 1.0)
+    default:
+      return NSColor(calibratedRed: 0.20, green: 0.83, blue: 0.60, alpha: 1.0)
+    }
+  }
+
+  private static func scrollTextViewToBottom(scrollView: NSScrollView, textView: NSTextView, contentWidth: CGFloat) {
+    textView.textContainer?.containerSize = NSSize(width: max(40.0, contentWidth), height: CGFloat.greatestFiniteMagnitude)
+    if let manager = textView.layoutManager, let container = textView.textContainer {
+      manager.ensureLayout(for: container)
+      let usedHeight = ceil(manager.usedRect(for: container).height)
+      let targetHeight = max(scrollView.bounds.height, usedHeight)
+      textView.frame = NSRect(x: 0, y: 0, width: max(40.0, contentWidth), height: targetHeight)
+      let maxOffset = max(0.0, targetHeight - scrollView.contentView.bounds.height)
+      scrollView.contentView.scroll(to: NSPoint(x: 0, y: maxOffset))
+      scrollView.reflectScrolledClipView(scrollView.contentView)
+    }
   }
 
   private func reposition(width: CGFloat, height: CGFloat, in screenFrame: NSRect) {
@@ -1178,7 +1474,18 @@ final class GlobalVoiceOverlayController {
     panel.contentView?.frame = NSRect(x: 0, y: 0, width: width, height: height)
   }
 
-  func show(state: String, title: String, text: String, level: Double, iconPath: String? = nil) {
+  func show(
+    state: String,
+    title: String,
+    text: String,
+    level: Double,
+    iconPath: String? = nil,
+    activeSession: OverlayActiveSessionInfo? = nil,
+    noSessionLabel: String = "",
+    previewExpanded: Bool = false,
+    recentMessages: [OverlayContextMessageItem] = [],
+    hintText: String = ""
+  ) {
     applyIconPath(iconPath)
     titleLabel.stringValue = title
     let trimmedText = text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1189,6 +1496,18 @@ final class GlobalVoiceOverlayController {
       dotView.layer?.backgroundColor = NSColor.systemYellow.cgColor
     } else {
       dotView.layer?.backgroundColor = NSColor(calibratedRed: 0.13, green: 0.83, blue: 0.93, alpha: 1.0).cgColor
+    }
+
+    if let activeSession, !activeSession.label.isEmpty {
+      sessionDotView.layer?.backgroundColor = colorForSessionState(activeSession.state).cgColor
+      sessionLabel.stringValue = activeSession.stateLabel.isEmpty
+        ? activeSession.label
+        : "\(activeSession.label) · \(activeSession.stateLabel)"
+      sessionPillView.layer?.opacity = 1.0
+    } else {
+      sessionDotView.layer?.backgroundColor = colorForSessionState("stopped").cgColor
+      sessionLabel.stringValue = noSessionLabel
+      sessionPillView.layer?.opacity = 0.72
     }
 
     let showBars = (state == "listening")
@@ -1202,55 +1521,113 @@ final class GlobalVoiceOverlayController {
     }
 
     let screenFrame = targetScreen()?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
-    let availMaxWidth = max(200.0, screenFrame.width - 48.0)
+    let availMaxWidth = max(220.0, screenFrame.width - 48.0)
     let upperWidth = min(maxPanelWidth, availMaxWidth)
     let lowerWidth = min(minPanelWidth, upperWidth)
-    let contentLeftX: CGFloat = hasLogo ? 50 : 16
-    let horizontalMargins = contentLeftX + 16.0
+    let contentLeftX: CGFloat = 14.0
+    let headerTextStartX: CGFloat = hasLogo ? 48.0 : 14.0
+    let horizontalMargins = contentLeftX * 2.0
 
+    let hasContext = (activeSession != nil) && !recentMessages.isEmpty
     let hasText = !trimmedText.isEmpty
     var currentWidth = lowerWidth
-    var textHeight: CGFloat = 0
-    var displayText = ""
 
-    if hasText {
+    if hasText || hasContext {
       let attrs: [NSAttributedString.Key: Any] = [.font: textFont]
-      let lines = trimmedText.components(separatedBy: .newlines)
       var widestLine: CGFloat = 0
-      for line in lines {
-        let w = (line as NSString).size(withAttributes: attrs).width
-        if w > widestLine { widestLine = w }
+      if hasText {
+        for line in trimmedText.components(separatedBy: .newlines) {
+          let w = (line as NSString).size(withAttributes: attrs).width
+          if w > widestLine { widestLine = w }
+        }
       }
-      let desiredWidth = ceil(widestLine) + horizontalMargins + 12.0
+      if hasContext {
+        let ctxFontAttrs: [NSAttributedString.Key: Any] = [.font: contextFont]
+        for msg in recentMessages {
+          let w = (("\(msg.roleLabel): \(msg.text)") as NSString).size(withAttributes: ctxFontAttrs).width
+          if w > widestLine { widestLine = w }
+        }
+      }
+      let desiredWidth = ceil(widestLine) + horizontalMargins + 24.0
       currentWidth = min(upperWidth, max(lowerWidth, desiredWidth))
-      let textMaxWidth = max(120.0, currentWidth - horizontalMargins)
-      let effectiveMaxTextHeight = min(maxTextHeight, max(44.0, screenFrame.height - basePanelHeight - 64.0))
-      (displayText, textHeight) = fitTailTextIfNeeded(
-        trimmedText,
-        maxWidth: textMaxWidth,
-        maxHeight: effectiveMaxTextHeight
-      )
     }
 
-    let extraTextHeight = hasText ? max(0.0, textHeight - compactSingleLineTextHeight) : 0.0
-    let rawTotalHeight = basePanelHeight + extraTextHeight
-    let totalHeight = min(max(basePanelHeight, rawTotalHeight), max(basePanelHeight, screenFrame.height - 56.0))
-    let clampedTextHeight = hasText ? min(textHeight, max(compactSingleLineTextHeight, totalHeight - 38.0)) : 0.0
+    let bodyWidth = max(140.0, currentWidth - horizontalMargins)
+    let panelMaxHeight = min(
+      maxPanelHeightCap,
+      max(basePanelHeight, min(floor(screenFrame.height * 0.65), screenFrame.height - 48.0))
+    )
+    let hasHint = !hintText.isEmpty
+    let effectiveFooterHeight: CGFloat = hasHint ? footerHeight : 0.0
+    let verticalPadding: CGFloat = 10.0 + 10.0
+    let fixedChromeHeight = verticalPadding + headerHeight + (hasHint ? (6.0 + effectiveFooterHeight) : 0.0)
+    let availBodyHeight = max(24.0, panelMaxHeight - fixedChromeHeight)
+
+    let contextAttr = hasContext
+      ? makeContextAttributedString(messages: recentMessages, previewExpanded: previewExpanded)
+      : NSAttributedString()
+    var contextHeight: CGFloat = 0.0
+    if hasContext {
+      let innerContextWidth = max(120.0, bodyWidth - 16.0)
+      let measuredContext = measureAttributedHeight(contextAttr, maxWidth: innerContextWidth)
+      let rawContextHeight = measuredContext + 12.0
+      if previewExpanded {
+        let expandedCap = max(56.0, min(180.0, floor(availBodyHeight * 0.42)))
+        contextHeight = min(expandedCap, rawContextHeight)
+      } else {
+        contextHeight = min(44.0, max(24.0, rawContextHeight))
+      }
+    }
+
+    let dictationAttr = hasText ? makeDictationAttributedString(trimmedText) : NSAttributedString()
+    var dictationHeight: CGFloat = 0.0
+    if hasText {
+      let measuredText = measureAttributedHeight(dictationAttr, maxWidth: bodyWidth)
+      let ctxGap: CGFloat = hasContext ? 6.0 : 0.0
+      let headerGap: CGFloat = 6.0
+      let remainingForText = max(20.0, availBodyHeight - headerGap - contextHeight - ctxGap)
+      dictationHeight = min(remainingForText, max(20.0, measuredText + 4.0))
+    }
+
+    var bodyUsedHeight: CGFloat = 0.0
+    if hasContext {
+      bodyUsedHeight += 6.0 + contextHeight
+    }
+    if hasText {
+      bodyUsedHeight += 6.0 + dictationHeight
+    }
+
+    let totalHeight = min(
+      panelMaxHeight,
+      max(basePanelHeight, fixedChromeHeight + bodyUsedHeight)
+    )
     reposition(width: currentWidth, height: totalHeight, in: screenFrame)
 
-    let topRowY = hasText ? (totalHeight - 28.0) : (totalHeight - 36.0)
+    // Top row layout
+    let topRowY = totalHeight - 10.0 - headerHeight
     if hasLogo {
-      logoView.frame = NSRect(x: 14, y: hasText ? (topRowY - 5.0) : (topRowY - 3.0), width: 28, height: 28)
+      logoView.frame = NSRect(x: 14, y: topRowY + 1.0, width: 26, height: 26)
     }
-    let barsWidth = CGFloat(barCount) * 5.5
-    let barsStartX: CGFloat = currentWidth - 16 - barsWidth
-    dotView.frame = NSRect(x: contentLeftX, y: topRowY + 5, width: 9, height: 9)
-    titleLabel.frame = NSRect(
-      x: contentLeftX + 15,
-      y: topRowY + 1,
-      width: max(40.0, barsStartX - (contentLeftX + 15) - 8.0),
-      height: 18
-    )
+    let barsWidth = CGFloat(barCount) * 5.0
+    let barsStartX: CGFloat = currentWidth - contentLeftX - barsWidth
+    dotView.frame = NSRect(x: headerTextStartX, y: topRowY + 10.0, width: 8, height: 8)
+
+    let titleWidth = min(96.0, max(52.0, (title as NSString).size(withAttributes: [.font: titleLabel.font!]).width + 6.0))
+    let titleX = headerTextStartX + 13.0
+    titleLabel.frame = NSRect(x: titleX, y: topRowY + 5.0, width: titleWidth, height: 18)
+
+    let pillX = titleX + titleWidth + 8.0
+    let maxPillWidth = max(60.0, barsStartX - pillX - 8.0)
+    let sessionTextWidth = (sessionLabel.stringValue as NSString).size(withAttributes: [.font: sessionLabel.font!]).width
+    let desiredPillWidth = min(maxPillWidth, max(76.0, sessionTextWidth + 24.0))
+    if maxPillWidth >= 60.0 && !sessionLabel.stringValue.isEmpty {
+      sessionPillView.isHidden = false
+      sessionPillView.frame = NSRect(x: pillX, y: topRowY + 4.0, width: desiredPillWidth, height: 20)
+      sessionDotView.frame = NSRect(x: 7, y: 7, width: 6, height: 6)
+      sessionLabel.frame = NSRect(x: 17, y: 2, width: max(20.0, desiredPillWidth - 23.0), height: 15)
+    } else {
+      sessionPillView.isHidden = true
+    }
 
     for i in 0..<barCount {
       let bar = barViews[i]
@@ -1260,25 +1637,61 @@ final class GlobalVoiceOverlayController {
         let centerDist = abs(Double(i) - Double(barCount - 1) / 2.0) / (Double(barCount - 1) / 2.0)
         let envelope = 1.0 - centerDist * 0.25
         let jitter = sample > 0.01 ? (0.85 + 0.15 * sin(Double(tickCount + i) * 0.9)) : 1.0
-        let h = CGFloat(round(4.0 + min(1.0, sample * envelope * jitter) * 20.0))
-        let y = topRowY + (20.0 - h) / 2.0
-        bar.frame = NSRect(x: barsStartX + CGFloat(i) * 5.5, y: y, width: 3, height: h)
+        let h = CGFloat(round(4.0 + min(1.0, sample * envelope * jitter) * 18.0))
+        let y = topRowY + (headerHeight - h) / 2.0
+        bar.frame = NSRect(x: barsStartX + CGFloat(i) * 5.0, y: y, width: 2.5, height: h)
         bar.layer?.opacity = sample > 0.02 ? 1.0 : 0.45
       }
     }
 
+    // Bottom hint bar
+    if hasHint {
+      hintLabel.isHidden = false
+      hintLabel.stringValue = hintText
+      hintLabel.frame = NSRect(x: contentLeftX, y: 8.0, width: bodyWidth, height: effectiveFooterHeight)
+    } else {
+      hintLabel.isHidden = true
+      hintLabel.stringValue = ""
+    }
+
+    // Middle stack from topRowY downward
+    var cursorTopY = topRowY
+    if hasContext {
+      cursorTopY -= 6.0
+      let ctxY = cursorTopY - contextHeight
+      contextBoxView.isHidden = false
+      contextBoxView.frame = NSRect(x: contentLeftX, y: ctxY, width: bodyWidth, height: contextHeight)
+      let innerW = max(120.0, bodyWidth - 16.0)
+      let innerH = max(14.0, contextHeight - 10.0)
+      contextScrollView.frame = NSRect(x: 8.0, y: 5.0, width: innerW, height: innerH)
+      contextTextView.textStorage?.setAttributedString(contextAttr)
+      GlobalVoiceOverlayController.scrollTextViewToBottom(
+        scrollView: contextScrollView,
+        textView: contextTextView,
+        contentWidth: innerW
+      )
+      cursorTopY = ctxY
+    } else {
+      contextBoxView.isHidden = true
+      contextTextView.textStorage?.setAttributedString(NSAttributedString())
+    }
+
     if hasText {
-      textLabel.stringValue = displayText
-      textLabel.isHidden = false
-      textLabel.frame = NSRect(
-        x: contentLeftX,
-        y: 8,
-        width: max(120.0, currentWidth - horizontalMargins),
-        height: clampedTextHeight
+      cursorTopY -= 6.0
+      let minTextY = hasHint ? (8.0 + effectiveFooterHeight + 4.0) : 8.0
+      let textY = max(minTextY, cursorTopY - dictationHeight)
+      let actualTextH = max(18.0, cursorTopY - textY)
+      dictationScrollView.isHidden = false
+      dictationScrollView.frame = NSRect(x: contentLeftX, y: textY, width: bodyWidth, height: actualTextH)
+      dictationTextView.textStorage?.setAttributedString(dictationAttr)
+      GlobalVoiceOverlayController.scrollTextViewToBottom(
+        scrollView: dictationScrollView,
+        textView: dictationTextView,
+        contentWidth: bodyWidth
       )
     } else {
-      textLabel.stringValue = ""
-      textLabel.isHidden = true
+      dictationScrollView.isHidden = true
+      dictationTextView.textStorage?.setAttributedString(NSAttributedString())
     }
 
     panel.orderFrontRegardless()
@@ -1339,7 +1752,43 @@ func runOverlayCommand(args: [String]) -> Int32 {
           let text = (obj["text"] as? String) ?? ""
           let iconPath = obj["iconPath"] as? String
           let level = (obj["level"] as? Double) ?? (obj["level"] as? NSNumber)?.doubleValue ?? 0.0
-          controller.show(state: state, title: title, text: text, level: level, iconPath: iconPath)
+          let noSessionLabel = (obj["noSessionLabel"] as? String) ?? ""
+          let previewExpanded = (obj["previewExpanded"] as? Bool) ?? false
+          let hintText = (obj["hintText"] as? String) ?? ""
+
+          var activeSession: OverlayActiveSessionInfo? = nil
+          if let activeObj = obj["activeSession"] as? [String: Any],
+             let label = activeObj["label"] as? String, !label.isEmpty {
+            activeSession = OverlayActiveSessionInfo(
+              label: label,
+              state: (activeObj["state"] as? String) ?? "idle",
+              stateLabel: (activeObj["stateLabel"] as? String) ?? ""
+            )
+          }
+
+          var recentMessages: [OverlayContextMessageItem] = []
+          if let rawMessages = obj["recentMessages"] as? [[String: Any]] {
+            for item in rawMessages {
+              let role = (item["role"] as? String) ?? "assistant"
+              let roleLabel = (item["roleLabel"] as? String) ?? (role == "user" ? "You" : "AI")
+              if let msgText = item["text"] as? String, !msgText.isEmpty {
+                recentMessages.append(OverlayContextMessageItem(role: role, roleLabel: roleLabel, text: msgText))
+              }
+            }
+          }
+
+          controller.show(
+            state: state,
+            title: title,
+            text: text,
+            level: level,
+            iconPath: iconPath,
+            activeSession: activeSession,
+            noSessionLabel: noSessionLabel,
+            previewExpanded: previewExpanded,
+            recentMessages: recentMessages,
+            hintText: hintText
+          )
         }
       }
     }
