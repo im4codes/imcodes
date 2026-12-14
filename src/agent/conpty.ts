@@ -16,6 +16,7 @@ import { terminalStageTrace } from '../util/terminal-stage-trace.js';
 import { TMUX_KEY_TO_ESCAPE } from './key-map.js';
 import { SESSION_RESOURCE_OWNER_ENV } from '../../shared/session-resource-lifecycle.js';
 import { execFileOffMain as execFile } from '../util/exec-helper.js';
+import { augmentEnvWithBundledNodeToolchain } from '../util/bundled-npm.js';
 import { getWindowsEnvValue, mergeWindowsEnv } from './transport-paths.js';
 import {
   materializeWindowsExecutableForConpty,
@@ -118,14 +119,15 @@ function feedRingBuffer(session: ConptySession, data: string): void {
  * npm-installed .cmd shims (claude, codex, etc.) resolve correctly.
  */
 function buildWindowsEnv(extraEnv?: Record<string, string>): Record<string, string> {
-  const env = mergeWindowsEnv(process.env, extraEnv);
+  const merged = mergeWindowsEnv(process.env, extraEnv);
+  const env = augmentEnvWithBundledNodeToolchain(merged, { platform: 'win32' });
   const pathKey = Object.keys(env).find((k) => k.toUpperCase() === 'PATH') ?? 'PATH';
   const current = env[pathKey] ?? '';
   const entries = current.split(';').filter(Boolean);
 
   const nodeDir = dirname(process.execPath);
   if (nodeDir && !entries.some((entry) => entry.toLowerCase() === nodeDir.toLowerCase())) {
-    entries.unshift(nodeDir);
+    entries.push(nodeDir);
   }
 
   const appData = getWindowsEnvValue(env, 'APPDATA');

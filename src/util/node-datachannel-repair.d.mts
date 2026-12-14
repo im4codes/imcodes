@@ -17,4 +17,14 @@ export function resolveNpmCliJs(
   env?: NodeJS.ProcessEnv,
 ): string;
 
+/**
+ * npx's own JavaScript entry point (`npx-cli.js`) beside this Node.js or on PATH,
+ * or '' when none is found.
+ */
+export function resolveNpxCliJs(
+  npxCommand?: string,
+  nodeExecPath?: string,
+  env?: NodeJS.ProcessEnv,
+): string;
+
 export function repairNodeDatachannel(options?: Record<string, unknown>): unknown;

@@ -9,7 +9,7 @@
  */
 
 import { execFileSync } from 'node:child_process';
-import { chmodSync, existsSync, lstatSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { readFile, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, relative, resolve, sep, win32 as win32Path } from 'node:path';
@@ -145,6 +145,194 @@ export function parseDaemonRuntimeTarget(osOrTriple, maybeArch) {
     archiveFormat: isWindows ? 'zip' : 'tar.gz',
     nodeRelativePath: isWindows ? 'node.exe' : 'bin/node',
   });
+}
+
+const PRUNED_NPM_DIR_NAMES = new Set([
+  'docs',
+  'doc',
+  'man',
+  'changelogs',
+  'changelog',
+  'test',
+  'tests',
+  '__tests__',
+  'tap-snapshots',
+  '.github',
+  '.bin',
+]);
+
+const PRUNED_NPM_EXACT_FILE_NAMES = new Set([
+  '.npmignore',
+  '.eslintrc',
+  '.eslintrc.json',
+  '.eslintrc.js',
+  '.eslintrc.cjs',
+  '.editorconfig',
+]);
+
+/**
+ * Check whether an entry inside a bundled `npm` tree is non-runtime documentation,
+ * test fixtures, or source maps that can be safely omitted from `daemon-runtime`.
+ */
+export function shouldPruneNpmEntry(name, isDirectory) {
+  const lower = String(name).toLowerCase();
+  if (isDirectory) {
+    return PRUNED_NPM_DIR_NAMES.has(lower);
+  }
+  return PRUNED_NPM_EXACT_FILE_NAMES.has(lower)
+    || lower.endsWith('.md')
+    || lower.endsWith('.markdown')
+    || lower.endsWith('.map')
+    || lower.endsWith('.tsbuildinfo');
+}
+
+/**
+ * Canonical relative POSIX paths for bundled `npm`/`npx` inside `daemon-runtime/<os>-<arch>`.
+ */
+export function resolveTargetNpmToolchainPaths(target) {
+  const npmDirRelativePath = target.isWindows ? 'node_modules/npm' : 'lib/node_modules/npm';
+  const npmWrapperRelativePath = target.isWindows ? 'npm.cmd' : 'bin/npm';
+  const npxWrapperRelativePath = target.isWindows ? 'npx.cmd' : 'bin/npx';
+  const npmPackageJsonRelativePath = `${npmDirRelativePath}/package.json`;
+  const npmCliRelativePath = `${npmDirRelativePath}/bin/npm-cli.js`;
+  const npxCliRelativePath = `${npmDirRelativePath}/bin/npx-cli.js`;
+  return Object.freeze({
+    npmDirRelativePath,
+    npmWrapperRelativePath,
+    npxWrapperRelativePath,
+    npmPackageJsonRelativePath,
+    npmCliRelativePath,
+    npxCliRelativePath,
+    requiredEntries: Object.freeze([
+      npmPackageJsonRelativePath,
+      npmCliRelativePath,
+      npxCliRelativePath,
+      npmWrapperRelativePath,
+      npxWrapperRelativePath,
+    ]),
+  });
+}
+
+/** Build a self-contained Windows `.cmd` wrapper pointing directly at bundled `node.exe`. */
+export function buildBundledWindowsCmdWrapper(cliScriptName) {
+  if (cliScriptName !== 'npm-cli.js' && cliScriptName !== 'npx-cli.js') {
+    throw new Error(`unsupported bundled npm CLI script: ${cliScriptName}`);
+  }
+  return [
+    '@ECHO off',
+    'SETLOCAL',
+    'IF EXIST "%~dp0node.exe" (',
+    `  "%~dp0node.exe" "%~dp0\\node_modules\\npm\\bin\\${cliScriptName}" %*`,
+    '  EXIT /B %ERRORLEVEL%',
+    ')',
+    `node.exe "%~dp0\\node_modules\\npm\\bin\\${cliScriptName}" %*`,
+    '',
+  ].join('\r\n');
+}
+
+/** Build a symlink-free POSIX shell wrapper pointing directly at sibling `node`. */
+export function buildBundledPosixShWrapper(cliScriptName) {
+  if (cliScriptName !== 'npm-cli.js' && cliScriptName !== 'npx-cli.js') {
+    throw new Error(`unsupported bundled npm CLI script: ${cliScriptName}`);
+  }
+  return [
+    '#!/bin/sh',
+    'set -eu',
+    'case "$0" in',
+    '  */*) basedir=$(CDPATH=\'\' cd -- "${0%/*}" && pwd) ;;',
+    '  *) basedir=$(pwd) ;;',
+    'esac',
+    'if [ -x "$basedir/node" ]; then',
+    `  exec "$basedir/node" "$basedir/../lib/node_modules/npm/bin/${cliScriptName}" "$@"`,
+    'fi',
+    `exec node "$basedir/../lib/node_modules/npm/bin/${cliScriptName}" "$@"`,
+    '',
+  ].join('\n');
+}
+
+/**
+ * Copy and prune a verified `npm` installation into `destNpmDir`, stripping docs/tests/markdown
+ * and refusing/skipping any symbolic links, special files, or escaping entry names.
+ */
+export function copyAndPruneNpmDir(sourceNpmDir, destNpmDir) {
+  const sourceStat = lstatSync(sourceNpmDir);
+  if (sourceStat.isSymbolicLink() || !sourceStat.isDirectory()) {
+    throw new Error(`bundled npm source must be a regular directory: ${sourceNpmDir}`);
+  }
+  const sourceReal = realpathSync(sourceNpmDir);
+  const sourcePrefix = sourceReal.endsWith(sep) ? sourceReal : sourceReal + sep;
+  removeDirForceSync(destNpmDir);
+  mkdirSync(destNpmDir, { recursive: true });
+
+  let bytesPruned = 0;
+  let symlinksSkipped = 0;
+  let filesCopied = 0;
+
+  const measureTree = (absPath) => {
+    const lst = lstatSync(absPath);
+    if (lst.isSymbolicLink() || !lst.isDirectory()) {
+      bytesPruned += lst.size;
+      return;
+    }
+    for (const child of readdirSync(absPath)) {
+      measureTree(join(absPath, child));
+    }
+  };
+
+  const walkCopy = (srcDir, dstDir, relPrefix) => {
+    const names = readdirSync(srcDir).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+    for (const name of names) {
+      if (name === '.' || name === '..' || name.includes('\0') || name.includes('/') || name.includes('\\')) {
+        throw new Error(`unsafe bundled npm entry name: ${relPrefix ? `${relPrefix}/${name}` : name}`);
+      }
+      const srcChild = join(srcDir, name);
+      const dstChild = join(dstDir, name);
+      const relPosix = relPrefix ? `${relPrefix}/${name}` : name;
+      sanitizeBundleRelativePath(relPosix);
+
+      const lst = lstatSync(srcChild);
+      if (lst.isSymbolicLink()) {
+        symlinksSkipped += 1;
+        bytesPruned += lst.size;
+        continue;
+      }
+      if (lst.isDirectory()) {
+        if (shouldPruneNpmEntry(name, true)) {
+          measureTree(srcChild);
+          continue;
+        }
+        const realChild = realpathSync(srcChild);
+        if (realChild !== sourceReal && !realChild.startsWith(sourcePrefix)) {
+          throw new Error(`bundled npm directory escapes root: ${relPosix}`);
+        }
+        mkdirSync(dstChild, { recursive: true });
+        walkCopy(srcChild, dstChild, relPosix);
+        continue;
+      }
+      if (!lst.isFile()) {
+        throw new Error(`bundled npm contains unsupported non-regular entry: ${relPosix}`);
+      }
+      if (shouldPruneNpmEntry(name, false)) {
+        bytesPruned += lst.size;
+        continue;
+      }
+      const realFile = realpathSync(srcChild);
+      if (!realFile.startsWith(sourcePrefix)) {
+        throw new Error(`bundled npm file escapes root: ${relPosix}`);
+      }
+      copyFileSync(srcChild, dstChild);
+      filesCopied += 1;
+    }
+  };
+
+  walkCopy(sourceReal, destNpmDir, '');
+  for (const requiredRel of ['package.json', 'bin/npm-cli.js', 'bin/npx-cli.js']) {
+    const abs = join(destNpmDir, ...requiredRel.split('/'));
+    if (!existsSync(abs) || lstatSync(abs).isSymbolicLink() || !lstatSync(abs).isFile()) {
+      throw new Error(`pruned bundled npm is missing required file: ${requiredRel}`);
+    }
+  }
+  return { filesCopied, bytesPruned, symlinksSkipped };
 }
 
 /**
@@ -429,6 +617,7 @@ export async function createDaemonRuntimeFilesDocument({
   nodeBinarySha256,
   buildCommit,
   buildVersion,
+  requireNpmToolchain = false,
 }) {
   const target = parseDaemonRuntimeTarget(os, arch);
   if (typeof nodeVersion !== 'string' || !NODE_VERSION_RE.test(nodeVersion)) {
@@ -458,9 +647,26 @@ export async function createDaemonRuntimeFilesDocument({
   });
   const totalUncompressedBytes = files.reduce((sum, entry) => sum + entry.size, 0);
   const filesByPath = new Set(files.map((entry) => entry.path));
+  const filesByPathMap = new Map(files.map((entry) => [entry.path, entry]));
   for (const required of [target.nodeRelativePath, ...DAEMON_RUNTIME_CRITICAL_ENTRIES]) {
     if (!filesByPath.has(required)) {
       throw new Error(`daemon-runtime bundle missing required entry: ${required}`);
+    }
+  }
+  const npmPaths = resolveTargetNpmToolchainPaths(target);
+  const hasAnyNpmArtifact = npmPaths.requiredEntries.some((rel) => filesByPath.has(rel));
+  if (requireNpmToolchain || hasAnyNpmArtifact) {
+    for (const required of npmPaths.requiredEntries) {
+      if (!filesByPath.has(required)) {
+        throw new Error(`daemon-runtime bundle missing required npm toolchain entry: ${required}`);
+      }
+    }
+    if (!target.isWindows && process.platform !== 'win32') {
+      for (const wrapper of [npmPaths.npmWrapperRelativePath, npmPaths.npxWrapperRelativePath]) {
+        if (!filesByPathMap.get(wrapper)?.executable) {
+          throw new Error(`daemon-runtime npm wrapper lost executable bit: ${wrapper}`);
+        }
+      }
     }
   }
 
@@ -505,6 +711,7 @@ export async function createDaemonRuntimeManifest({
   authenticodeSignerSha256,
   authenticodeSignerIdentity,
   macosSigningIdentitySha1,
+  requireNpmToolchain = false,
   filesDocument: precomputedFilesDocument,
 }) {
   const target = parseDaemonRuntimeTarget(os, arch);
@@ -548,6 +755,7 @@ export async function createDaemonRuntimeManifest({
       nodeBinarySha256,
       buildCommit,
       buildVersion,
+      requireNpmToolchain: requireNpmToolchain === true,
     });
   }
 
@@ -889,6 +1097,23 @@ export async function verifyDaemonRuntimeArchive(manifestPath, options = {}) {
   }
   if (options.expectedArch && manifest.artifact.arch !== options.expectedArch) {
     throw new Error(`daemon-runtime arch mismatch: expected ${options.expectedArch}, got ${manifest.artifact.arch}`);
+  }
+  const npmPaths = resolveTargetNpmToolchainPaths(parseDaemonRuntimeTarget(manifest.artifact.os, manifest.artifact.arch));
+  const manifestFileMap = new Map(manifest.files.map((entry) => [entry.path, entry]));
+  const hasAnyNpmArtifact = npmPaths.requiredEntries.some((rel) => manifestFileMap.has(rel));
+  if (options.requireNpmToolchain === true || hasAnyNpmArtifact) {
+    for (const required of npmPaths.requiredEntries) {
+      if (!manifestFileMap.has(required)) {
+        throw new Error(`daemon-runtime manifest missing required npm toolchain entry: ${required}`);
+      }
+    }
+    if (manifest.artifact.os !== 'win32') {
+      for (const wrapper of [npmPaths.npmWrapperRelativePath, npmPaths.npxWrapperRelativePath]) {
+        if (!manifestFileMap.get(wrapper)?.executable) {
+          throw new Error(`daemon-runtime manifest npm wrapper missing executable flag: ${wrapper}`);
+        }
+      }
+    }
   }
   if (options.manifestOnly) {
     return manifest;

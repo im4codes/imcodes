@@ -1,3 +1,5 @@
+import { INSTALLER_MIRROR_NPM_REGISTRY } from './installer-contract.js';
+
 export const API_KEY_SCOPE_FULL = 'full' as const;
 export const API_KEY_SCOPE_BIND_ONLY = 'bind_only' as const;
 export const API_KEY_SCOPES = [API_KEY_SCOPE_FULL, API_KEY_SCOPE_BIND_ONLY] as const;
@@ -15,7 +17,7 @@ export function normalizeApiKeyScope(value: unknown): ApiKeyScope {
 export const DAEMON_INSTALL_UNIX_COMMAND = 'curl -fsSL https://im.codes/install.sh | bash';
 export const DAEMON_INSTALL_WINDOWS_COMMAND = 'irm https://im.codes/install.ps1 | iex';
 export const DAEMON_INSTALL_NPM_COMMAND = 'npm install -g imcodes';
-export const NPM_TENCENT_MIRROR_REGISTRY = 'https://mirrors.cloud.tencent.com/npm/';
+export const NPM_TENCENT_MIRROR_REGISTRY = INSTALLER_MIRROR_NPM_REGISTRY;
 
 export interface DaemonBindCommands {
   bindUrl: string;

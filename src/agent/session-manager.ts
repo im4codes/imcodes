@@ -191,6 +191,7 @@ import { getAuthenticatedCapabilityOwner } from '../capability/capability-author
 import { registerMasterCompaction } from '../daemon/master-compaction-registry.js';
 import type { DaemonTransportQueuesSnapshot } from '../util/daemon-status.js';
 import { imcodesStateDirEnv } from '../util/imcodes-state-dir.js';
+import { buildBundledNodeToolchainEnvOverrides } from '../util/bundled-npm.js';
 import { cleanupShellHistoryFile, isShellLikeAgentType, shellHistoryEnv } from './shell-history.js';
 import { getLiveSessionTerminalBackend, resolvePreferredShellBackend, rustPtyHost } from '../daemon/rust-pty-host.js';
 import { extractSessionSupervisionSnapshot } from '../../shared/supervision-config.js';
@@ -1338,7 +1339,7 @@ export async function respawnSession(record: SessionRecord): Promise<boolean> {
     runtimeEpoch: resourceRuntimeEpoch,
   });
   const previousProxyOwnerToken = buildSessionProxyOwnerToken(record);
-  const mergedEnv: Record<string, string> = {
+  const mergedEnv: Record<string, string> = buildBundledNodeToolchainEnvOverrides({
     ...launchPresetState.env,
     ...imcodesStateDirEnv(),
     IMCODES_SESSION: record.name,
@@ -1349,7 +1350,7 @@ export async function respawnSession(record: SessionRecord): Promise<boolean> {
     }),
     ...hookCredentialEnv(hookCredential),
     ...shellHistoryEnv(record.name, effectiveRecord.agentType, effectiveRecord.shellBin),
-  };
+  });
 
   const releaseProxyLaunch = beginSessionCodexProxyLaunch(record.name, sessionProxyOwnerToken);
   let registeredProxyOwnerToken: string | undefined;
@@ -1705,11 +1706,11 @@ async function prepareProcessLaunchBeforeTeardown(params: {
       const winLaunch = driver.buildWinLaunchSpec(params.name, launchOpts);
       if (winLaunch) {
         const { preflightConptyWinLaunch } = await import('./conpty.js');
-        preparedWinTargets = preflightConptyWinLaunch(winLaunch, {
+        preparedWinTargets = preflightConptyWinLaunch(winLaunch, buildBundledNodeToolchainEnvOverrides({
           ...launchPresetState.env,
           ...imcodesStateDirEnv(),
           IMCODES_SESSION: params.name,
-        });
+        }));
       }
     }
   }
@@ -2349,13 +2350,13 @@ function buildTransportSessionEnv(
   extraEnv?: Record<string, string>,
   providerId?: string,
 ): Record<string, string> {
-  return {
+  return buildBundledNodeToolchainEnvOverrides({
     ...(providerId ? localAuthContextEnv(providerId) : {}),
     ...(extraEnv ?? {}),
     [IMCODES_SESSION_ENV]: sessionName,
     [IMCODES_SESSION_LABEL_ENV]: label?.trim() || sessionName,
     ...imcodesStateDirEnv(),
-  };
+  });
 }
 
 export async function resolveLaunchAuthContext(providerId: string, extraEnv?: Record<string, string>): Promise<LocalAuthContext | undefined> {
@@ -6629,7 +6630,7 @@ export async function launchSession(opts: LaunchOpts): Promise<void> {
       previousCcSessionId: storedBeforeLaunch?.ccSessionId,
     });
   }
-  const mergedEnv: Record<string, string> = {
+  const mergedEnv: Record<string, string> = buildBundledNodeToolchainEnvOverrides({
     ...extraEnv,
     ...launchPresetState.env,
     ...imcodesStateDirEnv(),
@@ -6637,7 +6638,7 @@ export async function launchSession(opts: LaunchOpts): Promise<void> {
     ...resourceOwnerEnv({ sessionName: name, sessionInstanceId: resourceSessionInstanceId, runtimeEpoch: resourceRuntimeEpoch }),
     ...hookCredentialEnv(hookCredential),
     ...shellHistoryEnv(name, agentType, opts.shellBin),
-  };
+  });
 
   const releaseRecovery = (!fresh && !exists && opts.onPostLaunchReady && agentType !== 'shell' && agentType !== 'script')
     ? claimProcessRestartContinuationRecovery(name, resourceRuntimeEpoch)

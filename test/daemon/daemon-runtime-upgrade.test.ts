@@ -17,7 +17,7 @@ import {
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { createDaemonRuntimeManifest } from '../../scripts/daemon-runtime-artifacts.mjs';
+import { createDaemonRuntimeFilesDocument, createDaemonRuntimeManifest } from '../../scripts/daemon-runtime-artifacts.mjs';
 // @ts-expect-error plain .mjs build script
 import { writeWindowsDaemonRuntimeReleaseAnchor } from '../../scripts/build-daemon-runtime.mjs';
 import { openDaemonRuntimeArtifact } from '../../server/src/services/controlled-node-artifact-catalog.js';
@@ -58,6 +58,7 @@ import {
   switchDaemonRuntimeCurrentPointer,
   transferRuntimeUpgradeLock,
   upgradeBundledDaemonRuntime,
+  verifyStagedDaemonRuntimeTree,
 } from '../../src/daemon/daemon-runtime-upgrade.js';
 import { runDetachedSwitchTransaction } from '../../src/daemon/daemon-runtime-switch-helper.mjs';
 import {
@@ -3264,5 +3265,68 @@ esac
       windowsReleaseAnchorDir: sealedAnchorDir,
       verifyWindowsSigners: (async () => false) as never,
     })).rejects.toThrow('daemon_runtime_windows_authenticity_failed');
+  });
+
+  it('accepts bundled symlink-free npm/npx scripts in verifyStagedDaemonRuntimeTree and rejects symlinks or tampered npx entries', async () => {
+    const version = '2.3.4';
+    const stageDir = makeTempDir('imcodes-npm-upgrade-check-');
+    mkdirSync(join(stageDir, 'bin'), { recursive: true });
+    writeFileSync(join(stageDir, 'bin', 'node'), 'node-bin', { mode: 0o755 });
+    writeFileSync(join(stageDir, 'bin', 'npm'), '#!/bin/sh\necho npm\n', { mode: 0o755 });
+    writeFileSync(join(stageDir, 'bin', 'npx'), '#!/bin/sh\necho npx\n', { mode: 0o755 });
+    const npmBinDir = join(stageDir, 'lib', 'node_modules', 'npm', 'bin');
+    mkdirSync(npmBinDir, { recursive: true });
+    writeFileSync(join(stageDir, 'lib', 'node_modules', 'npm', 'package.json'), JSON.stringify({ name: 'npm', version: '10.0.0' }));
+    writeFileSync(join(npmBinDir, 'npm-cli.js'), '// npm-cli\n');
+    writeFileSync(join(npmBinDir, 'npx-cli.js'), '// npx-cli\n');
+
+    for (const rel of DAEMON_RUNTIME_CRITICAL_ENTRY_PATHS) {
+      const p = join(stageDir, rel);
+      mkdirSync(dirname(p), { recursive: true });
+      writeFileSync(p, rel.endsWith('package.json') ? JSON.stringify({ name: 'imcodes', version }) : '// entry\n');
+    }
+
+    const filesDoc = await createDaemonRuntimeFilesDocument({
+      bundleRoot: stageDir,
+      os: process.platform === 'darwin' ? 'darwin' : 'linux',
+      arch: process.arch === 'arm64' ? 'arm64' : 'x64',
+      nodeVersion: 'v24.16.0',
+      nodeProvider: 'official-node',
+      nodeArchive: `node-v24.16.0-${process.platform === 'darwin' ? 'darwin' : 'linux'}-${process.arch === 'arm64' ? 'arm64' : 'x64'}.tar.gz`,
+      nodeArchiveSha256: 'e'.repeat(64),
+      buildCommit: '1234567890abcdef',
+      buildVersion: version,
+      requireNpmToolchain: true,
+    });
+    writeFileSync(join(stageDir, DAEMON_RUNTIME_FILES_FILENAME), JSON.stringify(filesDoc));
+
+    expect(() => verifyStagedDaemonRuntimeTree(
+      stageDir,
+      process.platform === 'darwin' ? 'darwin' : 'linux',
+      version,
+      { manifestFiles: filesDoc.files },
+    )).not.toThrow();
+
+    // Tampered npx-cli.js digest must be rejected.
+    writeFileSync(join(npmBinDir, 'npx-cli.js'), '// tampered\n');
+    expect(() => verifyStagedDaemonRuntimeTree(
+      stageDir,
+      process.platform === 'darwin' ? 'darwin' : 'linux',
+      version,
+      { manifestFiles: filesDoc.files },
+    )).toThrow(/digest_mismatch:lib\/node_modules\/npm\/bin\/npx-cli\.js/u);
+    writeFileSync(join(npmBinDir, 'npx-cli.js'), '// npx-cli\n');
+
+    // Escaping symlink in bin/npx must be rejected.
+    if (process.platform !== 'win32') {
+      rmSync(join(stageDir, 'bin', 'npx'));
+      symlinkSync('../../../escape-npx', join(stageDir, 'bin', 'npx'));
+      expect(() => verifyStagedDaemonRuntimeTree(
+        stageDir,
+        process.platform === 'darwin' ? 'darwin' : 'linux',
+        version,
+        { manifestFiles: filesDoc.files },
+      )).toThrow(/daemon_runtime_symlink_escape/u);
+    }
   });
 });

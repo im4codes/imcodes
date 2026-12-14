@@ -2,7 +2,9 @@ import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import {
   chmodSync,
+  copyFileSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
@@ -14,9 +16,10 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { parse as parseYaml } from 'yaml';
+import { parseNpmCmdShim } from '../../src/agent/transport-paths.js';
 // @ts-expect-error Plain ESM helper under scripts/
 import {
   DAEMON_RUNTIME_FILES_FILENAME,
@@ -31,6 +34,7 @@ import {
   pruneStagedNodeModulesForTarget,
   removeDirForceSync,
   resolvePlatformCommand,
+  resolveTargetNpmToolchainPaths,
   sanitizeBundleRelativePath,
   shouldKeepPackageLockEntry,
   verifyDaemonRuntimeArchive,
@@ -43,7 +47,10 @@ import {
   buildCrossDarwinNpmCiInvocation,
   buildCrossDarwinPrebuildInvocation,
   buildRuntimePackageJson,
+  collectWindowsSignablePeFiles,
+  discoverSiblingNpmDir,
   sh as buildDaemonRuntimeSh,
+  stageBundledNpmToolchain,
   verifyStagedDarwinNativeBinaries,
 } from '../../scripts/build-daemon-runtime.mjs';
 // @ts-expect-error Plain ESM helper under scripts/
@@ -1176,5 +1183,203 @@ describe('Windows .cmd/.bat command invocation resolution', () => {
 
     const fallback = JSON.parse(buildRuntimePackageJson(srcPkg));
     expect(fallback.version).toBe('0.1.2');
+  });
+
+  it('stages pruned symlink-free npm/npx with real POSIX wrappers, executes bin/npx --version, and passes verifyDaemonRuntimeArchive', async () => {
+    const root = tempDir('imcodes-dr-npm-posix-');
+    const sourceRoot = join(root, 'official-node');
+    const sourceBinDir = join(sourceRoot, 'bin');
+    const sourceNpmDir = join(sourceRoot, 'lib', 'node_modules', 'npm');
+    mkdirSync(sourceBinDir, { recursive: true });
+    mkdirSync(join(sourceNpmDir, 'bin'), { recursive: true });
+    mkdirSync(join(sourceNpmDir, 'docs', 'content'), { recursive: true });
+    mkdirSync(join(sourceNpmDir, 'man', 'man1'), { recursive: true });
+    mkdirSync(join(sourceNpmDir, 'test'), { recursive: true });
+    mkdirSync(join(sourceNpmDir, 'node_modules', 'foo', 'tap-snapshots'), { recursive: true });
+    mkdirSync(join(sourceNpmDir, 'node_modules', '.bin'), { recursive: true });
+
+    const stagedSourceNode = join(sourceBinDir, 'node');
+    copyFileSync(process.execPath, stagedSourceNode);
+    chmodSync(stagedSourceNode, 0o755);
+
+    writeFileSync(join(sourceNpmDir, 'package.json'), JSON.stringify({ name: 'npm', version: '10.99.0' }));
+    writeFileSync(join(sourceNpmDir, 'README.md'), '# readme bloat');
+    writeFileSync(join(sourceNpmDir, 'docs', 'content', 'guide.md'), '# doc bloat');
+    writeFileSync(join(sourceNpmDir, 'man', 'man1', 'npm.1'), 'man page');
+    writeFileSync(join(sourceNpmDir, 'test', 'unit.js'), 'test file');
+    writeFileSync(join(sourceNpmDir, 'node_modules', 'foo', 'index.js'), 'module.exports = {};\n');
+    writeFileSync(join(sourceNpmDir, 'node_modules', 'foo', 'index.js.map'), '{}');
+    writeFileSync(join(sourceNpmDir, 'node_modules', 'foo', 'tap-snapshots', 'snap.cjs'), '// snap');
+    writeFileSync(join(sourceNpmDir, 'bin', 'npm-cli.js'), "console.log('10.99.0');\n");
+    writeFileSync(join(sourceNpmDir, 'bin', 'npx-cli.js'), "console.log('10.99.0-npx');\n");
+    if (process.platform !== 'win32') {
+      symlinkSync('../foo/index.js', join(sourceNpmDir, 'node_modules', '.bin', 'foo'));
+      symlinkSync('/nonexistent/dangling-target', join(sourceNpmDir, 'dangling-link'));
+    }
+
+    const stageDir = join(root, 'stage');
+    const outDir = join(root, 'out');
+    mkdirSync(outDir, { recursive: true });
+    createFakeBundle(stageDir, 'linux');
+    // Replace fake bin/node with the real host Node binary so bin/npx actually executes end-to-end.
+    copyFileSync(process.execPath, join(stageDir, 'bin', 'node'));
+    chmodSync(join(stageDir, 'bin', 'node'), 0o755);
+
+    const targetInfo = parseDaemonRuntimeTarget('linux-x64');
+    expect(discoverSiblingNpmDir(stagedSourceNode, targetInfo)).toBe(sourceNpmDir);
+    const stagedStats = stageBundledNpmToolchain({
+      stageDir,
+      nodeBinPath: stagedSourceNode,
+      nodeProvider: 'official-node',
+      targetInfo,
+    });
+    expect(stagedStats.staged).toBe(true);
+    expect(stagedStats.bytesPruned).toBeGreaterThan(0);
+
+    // Pruned bloat & symlinks are excluded; wrappers are regular executable files (never symlinks).
+    expect(existsSync(join(stageDir, 'lib', 'node_modules', 'npm', 'docs'))).toBe(false);
+    expect(existsSync(join(stageDir, 'lib', 'node_modules', 'npm', 'man'))).toBe(false);
+    expect(existsSync(join(stageDir, 'lib', 'node_modules', 'npm', 'test'))).toBe(false);
+    expect(existsSync(join(stageDir, 'lib', 'node_modules', 'npm', 'README.md'))).toBe(false);
+    expect(existsSync(join(stageDir, 'lib', 'node_modules', 'npm', 'node_modules', 'foo', 'index.js.map'))).toBe(false);
+    expect(existsSync(join(stageDir, 'lib', 'node_modules', 'npm', 'node_modules', 'foo', 'tap-snapshots'))).toBe(false);
+    expect(existsSync(join(stageDir, 'lib', 'node_modules', 'npm', 'dangling-link'))).toBe(false);
+    expect(lstatSync(join(stageDir, 'bin', 'npm')).isSymbolicLink()).toBe(false);
+    expect(lstatSync(join(stageDir, 'bin', 'npx')).isSymbolicLink()).toBe(false);
+
+    if (process.platform !== 'win32') {
+      // Execute staged `bin/npx --version` & `bin/npm --version` cleanly even with empty PATH.
+      const npxOut = execFileSync(join(stageDir, 'bin', 'npx'), ['--version'], {
+        encoding: 'utf8',
+        env: { PATH: '' },
+      }).trim();
+      const npmOut = execFileSync(join(stageDir, 'bin', 'npm'), ['--version'], {
+        encoding: 'utf8',
+        env: { PATH: '' },
+      }).trim();
+      expect(npxOut).toBe('10.99.0-npx');
+      expect(npmOut).toBe('10.99.0');
+    }
+
+    const opts = {
+      bundleRoot: stageDir,
+      os: 'linux',
+      arch: 'x64',
+      nodeVersion: 'v24.16.0',
+      nodeProvider: 'official-node',
+      nodeArchive: 'node-v24.16.0-linux-x64.tar.gz',
+      nodeArchiveSha256: sha256('official-node-posix'),
+      buildCommit: 'a'.repeat(40),
+      buildVersion: '2026.12.9002',
+      requireNpmToolchain: true,
+    };
+    const filesDoc = await createDaemonRuntimeFilesDocument(opts);
+    await writeDaemonRuntimeJson(join(stageDir, DAEMON_RUNTIME_FILES_FILENAME), filesDoc);
+    const archivePath = join(outDir, 'daemon-runtime-linux-x64.tar.gz');
+    createArchiveFromDir(stageDir, archivePath, 'tar.gz');
+    const { manifest } = await createDaemonRuntimeManifest({
+      ...opts,
+      archivePath,
+      filesDocument: filesDoc,
+    });
+    const manifestPath = join(outDir, 'daemon-runtime-linux-x64.manifest.json');
+    await writeDaemonRuntimeJson(manifestPath, manifest);
+
+    const verified = await verifyDaemonRuntimeArchive(manifestPath, {
+      requireOfficialNode: true,
+      requireNpmToolchain: true,
+    });
+    const npmPaths = resolveTargetNpmToolchainPaths(targetInfo);
+    const verifiedPaths = new Set(verified.files.map((f: { path: string }) => f.path));
+    for (const rel of npmPaths.requiredEntries) {
+      expect(verifiedPaths.has(rel)).toBe(true);
+    }
+
+    // Missing sibling npm fails closed for official-node, while minimal local-node-bin skips gracefully.
+    const bareNode = join(root, 'bare-bin', 'node');
+    mkdirSync(dirname(bareNode), { recursive: true });
+    writeFileSync(bareNode, 'node');
+    expect(() => stageBundledNpmToolchain({
+      stageDir: join(root, 'bad-stage'),
+      nodeBinPath: bareNode,
+      nodeProvider: 'official-node',
+      targetInfo,
+    })).toThrow(/did not contain bundled npm/);
+    expect(stageBundledNpmToolchain({
+      stageDir: join(root, 'local-stage'),
+      nodeBinPath: bareNode,
+      nodeProvider: 'local-node-bin',
+      targetInfo,
+    }).staged).toBe(false);
+  });
+
+  it('stages Windows npm.cmd / npx.cmd compatible with parseNpmCmdShim, collects all stageDir PE files for signing, and rejects partial npm toolchains', async () => {
+    const root = tempDir('imcodes-dr-npm-win-');
+    const sourceWinDir = join(root, 'official-win-node');
+    const sourceNpmDir = join(sourceWinDir, 'node_modules', 'npm');
+    mkdirSync(join(sourceNpmDir, 'bin'), { recursive: true });
+    writeFileSync(join(sourceWinDir, 'node.exe'), 'mz-node');
+    writeFileSync(join(sourceNpmDir, 'package.json'), JSON.stringify({ name: 'npm', version: '10.99.0' }));
+    writeFileSync(join(sourceNpmDir, 'bin', 'npm-cli.js'), '// npm\n');
+    writeFileSync(join(sourceNpmDir, 'bin', 'npx-cli.js'), '// npx\n');
+    writeFileSync(join(sourceNpmDir, 'native-helper.dll'), 'mz-dll');
+
+    const stageDir = join(root, 'stage-win');
+    const outDir = join(root, 'out-win');
+    mkdirSync(outDir, { recursive: true });
+    createFakeBundle(stageDir, 'win32');
+    const targetInfo = parseDaemonRuntimeTarget('win32-x64');
+    const stats = stageBundledNpmToolchain({
+      stageDir,
+      nodeBinPath: join(sourceWinDir, 'node.exe'),
+      nodeProvider: 'official-node',
+      targetInfo,
+    });
+    expect(stats.staged).toBe(true);
+
+    const npxCmdPath = join(stageDir, 'npx.cmd');
+    const npxCmdBody = readFileSync(npxCmdPath, 'utf8');
+    expect(npxCmdBody).toContain('%~dp0node.exe');
+    expect(npxCmdBody).toContain('node_modules\\npm\\bin\\npx-cli.js');
+    expect(parseNpmCmdShim(npxCmdPath)).toBe(join(stageDir, 'node_modules', 'npm', 'bin', 'npx-cli.js'));
+    expect(parseNpmCmdShim(join(stageDir, 'npm.cmd'))).toBe(join(stageDir, 'node_modules', 'npm', 'bin', 'npm-cli.js'));
+
+    // Windows PE signer discovery covers node.exe, staged node_modules/*.dll, and package/**/*.exe|*.dll.
+    const ocuExe = join(stageDir, 'package', 'dist', 'computer-use-helper', 'win32-x64', 'helper.exe');
+    mkdirSync(dirname(ocuExe), { recursive: true });
+    writeFileSync(ocuExe, 'mz-ocu');
+    const peFiles = collectWindowsSignablePeFiles(stageDir);
+    expect(peFiles[0]).toBe(join(stageDir, 'node.exe'));
+    expect(peFiles).toContain(join(stageDir, 'node_modules', 'npm', 'native-helper.dll'));
+    expect(peFiles).toContain(ocuExe);
+
+    const opts = {
+      bundleRoot: stageDir,
+      os: 'win32',
+      arch: 'x64',
+      nodeVersion: 'v24.16.0',
+      nodeProvider: 'official-node',
+      nodeArchive: 'node-v24.16.0-win-x64.zip',
+      nodeArchiveSha256: sha256('official-node-win'),
+      buildCommit: 'b'.repeat(40),
+      buildVersion: '2026.12.9003',
+      requireNpmToolchain: true,
+    };
+    const filesDoc = await createDaemonRuntimeFilesDocument(opts);
+    await writeDaemonRuntimeJson(join(stageDir, DAEMON_RUNTIME_FILES_FILENAME), filesDoc);
+    const archivePath = join(outDir, 'daemon-runtime-win32-x64.zip');
+    writeFileSync(archivePath, Buffer.from('synthetic-win-zip'));
+    const { manifest } = await createDaemonRuntimeManifest({ ...opts, archivePath, filesDocument: filesDoc });
+    const manifestPath = join(outDir, 'daemon-runtime-win32-x64.manifest.json');
+    await writeDaemonRuntimeJson(manifestPath, manifest);
+    await expect(verifyDaemonRuntimeArchive(manifestPath, {
+      requireOfficialNode: true,
+      requireNpmToolchain: true,
+      verifyContents: false,
+    })).resolves.toMatchObject({ fileCount: filesDoc.fileCount });
+
+    // Removing npx.cmd causes partial npm toolchain check to fail closed.
+    rmSync(npxCmdPath);
+    await expect(createDaemonRuntimeFilesDocument(opts)).rejects.toThrow(/missing required npm toolchain entry: npx\.cmd/);
   });
 });

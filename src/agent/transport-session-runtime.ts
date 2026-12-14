@@ -14,6 +14,7 @@ import {
   type TurnAuthorityFence,
 } from '../daemon/shared-machine-authority-context.js';
 import { withMemoryMcpSessionEnv } from './providers/getDefaultMcpServers.js';
+import { buildBundledNodeToolchainEnvOverrides } from '../util/bundled-npm.js';
 import { onConfirmedProviderStop } from './provider-stop-confirmation.js';
 import { transportQueueSnapshotToPayload } from '../../shared/transport-queue-wire.js';
 import { TRANSPORT_STOP_QUEUE_OUTCOMES, TRANSPORT_STOP_QUEUE_TIMEOUT_MS } from '../../shared/transport-queue-types.js';
@@ -3938,9 +3939,11 @@ export class TransportSessionRuntime implements SessionRuntime {
     const preCreateIdentity = initSnapshot && !this.isSnapshotCurrent(initSnapshot)
       ? initPlainIdentity
       : (initSnapshot ? (config.identityPrompt?.trim() || undefined) : (initPlainIdentity ?? (config.identityPrompt?.trim() || undefined)));
+    const augmentedConfigEnv = buildBundledNodeToolchainEnvOverrides(config.env);
+    const baseConfig = { ...config, env: augmentedConfigEnv, identityPrompt: preCreateIdentity, providerId: this.provider.id };
     config = this.incognito
-      ? { ...config, identityPrompt: preCreateIdentity, providerId: this.provider.id }
-      : withMemoryMcpSessionEnv({ ...config, identityPrompt: preCreateIdentity, providerId: this.provider.id });
+      ? baseConfig
+      : withMemoryMcpSessionEnv(baseConfig);
     this._pendingHandoff = config.pendingHandoff ?? null;
     // When resuming/restoring an existing conversation, mark startup memory
     // injected BEFORE applyContextBootstrap runs so the bootstrap's

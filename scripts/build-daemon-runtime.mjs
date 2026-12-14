@@ -34,6 +34,9 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
   DAEMON_RUNTIME_FILES_FILENAME,
   DEFAULT_DAEMON_RUNTIME_NODE_VERSION,
+  buildBundledPosixShWrapper,
+  buildBundledWindowsCmdWrapper,
+  copyAndPruneNpmDir,
   createArchiveFromDir,
   createDaemonRuntimeFilesDocument,
   createDaemonRuntimeManifest,
@@ -42,6 +45,7 @@ import {
   pruneStagedNodeModulesForTarget,
   removeDirForceSync,
   resolvePlatformCommand,
+  resolveTargetNpmToolchainPaths,
   shouldKeepPackageLockEntry,
   verifyDaemonRuntimeArchive,
   writeDaemonRuntimeJson,
@@ -461,10 +465,110 @@ function walkRegularFiles(dir) {
   return results;
 }
 
+/**
+ * Locate the bundled `npm` directory beside a Node binary (either a verified official
+ * Node extraction or a `--node-bin` override that ships with sibling `npm`).
+ */
+export function discoverSiblingNpmDir(nodeBinPath, targetInfo) {
+  const candidates = [];
+  const addRootsFor = (binPath) => {
+    const binDir = dirname(binPath);
+    if (targetInfo.isWindows) {
+      candidates.push(join(binDir, 'node_modules', 'npm'));
+    } else {
+      candidates.push(join(binDir, '..', 'lib', 'node_modules', 'npm'));
+    }
+  };
+  addRootsFor(nodeBinPath);
+  try {
+    const real = realpathSync(nodeBinPath);
+    if (real !== nodeBinPath) addRootsFor(real);
+  } catch {
+    // Ignore realpath failures on synthetic paths; primary check stays authoritative.
+  }
+  for (const candidate of candidates) {
+    if (
+      existsSync(candidate)
+      && existsSync(join(candidate, 'package.json'))
+      && existsSync(join(candidate, 'bin', 'npm-cli.js'))
+      && existsSync(join(candidate, 'bin', 'npx-cli.js'))
+    ) {
+      return candidate;
+    }
+  }
+  return null;
+}
+
+/**
+ * Stage pruned `npm` and symlink-free `npm`/`npx` wrappers into `stageDir`.
+ * Required for official Node archives; optional for minimal local `--node-bin` fixtures.
+ */
+export function stageBundledNpmToolchain({
+  stageDir,
+  nodeBinPath,
+  nodeProvider,
+  targetInfo,
+  explicitNpmDir,
+}) {
+  const npmSourceDir = explicitNpmDir ?? discoverSiblingNpmDir(nodeBinPath, targetInfo);
+  if (!npmSourceDir) {
+    if (nodeProvider === 'official-node') {
+      throw new Error(`verified Node distribution did not contain bundled npm beside ${nodeBinPath}`);
+    }
+    return { staged: false, filesCopied: 0, bytesPruned: 0, symlinksSkipped: 0 };
+  }
+
+  const npmPaths = resolveTargetNpmToolchainPaths(targetInfo);
+  const destNpmDir = join(stageDir, ...npmPaths.npmDirRelativePath.split('/'));
+  const copyStats = copyAndPruneNpmDir(npmSourceDir, destNpmDir);
+
+  if (targetInfo.isWindows) {
+    writeFileSync(join(stageDir, 'npm.cmd'), buildBundledWindowsCmdWrapper('npm-cli.js'));
+    writeFileSync(join(stageDir, 'npx.cmd'), buildBundledWindowsCmdWrapper('npx-cli.js'));
+  } else {
+    const binDir = join(stageDir, 'bin');
+    mkdirSync(binDir, { recursive: true });
+    writeFileSync(join(binDir, 'npm'), buildBundledPosixShWrapper('npm-cli.js'), { mode: 0o755 });
+    writeFileSync(join(binDir, 'npx'), buildBundledPosixShWrapper('npx-cli.js'), { mode: 0o755 });
+  }
+
+  return {
+    staged: true,
+    ...copyStats,
+  };
+}
+
+/**
+ * Collect every `.exe` and `.dll` across the entire Windows `daemon-runtime` staging tree
+ * (top-level `node.exe`, `node_modules/`, and `package/`), sorted deterministically.
+ */
+export function collectWindowsSignablePeFiles(stageDir) {
+  const nodeExe = join(stageDir, 'node.exe');
+  const seen = new Set();
+  const extra = [];
+  for (const { path } of walkRegularFiles(stageDir)) {
+    const ext = extname(path).toLowerCase();
+    if (ext !== '.exe' && ext !== '.dll') continue;
+    if (path === nodeExe) continue;
+    if (!seen.has(path)) {
+      seen.add(path);
+      extra.push(path);
+    }
+  }
+  extra.sort();
+  return existsSync(nodeExe) ? [nodeExe, ...extra] : extra;
+}
+
 function normalizePosixExecutableBits(stageDir) {
+  const binDir = join(stageDir, 'bin');
+  const execFiles = new Set([
+    join(binDir, 'node'),
+    join(binDir, 'npm'),
+    join(binDir, 'npx'),
+  ]);
   for (const entry of walkRegularFiles(stageDir)) {
     const ext = extname(entry.path).toLowerCase();
-    const isBinaryOrScript = entry.path === join(stageDir, 'bin', 'node')
+    const isBinaryOrScript = execFiles.has(entry.path)
       || ext === '.node'
       || ext === '.dylib'
       || ext === '.sh'
@@ -533,15 +637,7 @@ function signWindowsBundle(stageDir) {
   }
   const ps = resolveWindowsPowerShellPath(process.env);
 
-  const peFiles = [
-    join(stageDir, 'node.exe'),
-    ...walkRegularFiles(join(stageDir, 'package'))
-      .filter(({ path }) => {
-        const ext = extname(path).toLowerCase();
-        return ext === '.exe' || ext === '.dll';
-      })
-      .map(({ path }) => path),
-  ];
+  const peFiles = collectWindowsSignablePeFiles(stageDir);
 
   const signOne = (artifactPath) => {
     const out = execFileSync(
@@ -656,6 +752,13 @@ async function main() {
     await mkdir(dirname(destNodePath), { recursive: true });
     await copyFile(nodeInfo.nodeBin, destNodePath);
 
+    const npmToolchainStats = stageBundledNpmToolchain({
+      stageDir,
+      nodeBinPath: nodeInfo.nodeBin,
+      nodeProvider: nodeInfo.nodeProvider,
+      targetInfo,
+    });
+
     const packageDir = join(stageDir, 'package');
     mkdirSync(packageDir, { recursive: true });
     writeFileSync(join(packageDir, 'package.json'), buildRuntimePackageJson(packageJson, buildVersion));
@@ -744,6 +847,7 @@ async function main() {
       writeWindowsDaemonRuntimeReleaseAnchor(stageDir, authenticodeSignerSha256);
     }
 
+    const requireNpmToolchain = npmToolchainStats.staged || nodeInfo.nodeProvider === 'official-node';
     const preFilesDoc = await createDaemonRuntimeFilesDocument({
       bundleRoot: stageDir,
       os: targetInfo.os,
@@ -755,6 +859,7 @@ async function main() {
       nodeBinarySha256: nodeInfo.nodeBinarySha256,
       buildCommit,
       buildVersion,
+      requireNpmToolchain,
     });
     await writeDaemonRuntimeJson(join(stageDir, DAEMON_RUNTIME_FILES_FILENAME), preFilesDoc);
 
@@ -779,17 +884,19 @@ async function main() {
       authenticodeSignerSha256,
       authenticodeSignerIdentity,
       macosSigningIdentitySha1,
+      requireNpmToolchain,
       filesDocument: preFilesDoc,
     });
     await writeDaemonRuntimeJson(manifestPath, manifest);
 
     const verified = await verifyDaemonRuntimeArchive(manifestPath, {
       requireOfficialNode: nodeInfo.nodeProvider === 'official-node',
+      requireNpmToolchain,
     });
 
     const compressedMb = (verified.artifact.size / 1048576).toFixed(2);
     const uncompressedMb = (verified.totalUncompressedBytes / 1048576).toFixed(2);
-    const prunedMb = (pruneStats.bytesRemoved / 1048576).toFixed(2);
+    const prunedMb = ((pruneStats.bytesRemoved + npmToolchainStats.bytesPruned) / 1048576).toFixed(2);
     console.log(
       `✅ built & verified ${verified.artifact.fileName} (${verified.fileCount} files, `
       + `${uncompressedMb} MB uncompressed, ${compressedMb} MB compressed, pruned ${prunedMb} MB)\n`

@@ -5,7 +5,7 @@ import {
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, join, resolve } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { isDirectInvocation, repairNodeDatachannel, resolveNpmCliJs } from '../../src/util/node-datachannel-repair.mjs';
+import { isDirectInvocation, repairNodeDatachannel, resolveNpmCliJs, resolveNpxCliJs } from '../../src/util/node-datachannel-repair.mjs';
 import { buildBashNodeDatachannelRepair } from '../../src/util/node-datachannel-repair-script.js';
 
 const cleanup: string[] = [];
@@ -60,6 +60,24 @@ describe('buildBashNodeDatachannelRepair', () => {
         npm_execpath: invalidNpmExecPath,
       })).toBe(npmCli);
     }
+
+    // resolveNpxCliJs mirrors resolveNpmCliJs for Windows & POSIX and never mistakes npm-cli.js for npx-cli.js.
+    const npxCli = join(nodeDir, 'node_modules', 'npm', 'bin', 'npx-cli.js');
+    const npxCommand = join(nodeDir, 'npx.cmd');
+    writeFileSync(npxCli, 'npx-cli');
+    writeFileSync(npxCommand, 'shim');
+    expect(resolveNpxCliJs(npxCommand, join(nodeDir, 'node.exe'), {})).toBe(npxCli);
+    expect(resolveNpxCliJs('npx', join(nodeDir, 'node.exe'), { Path: nodeDir })).toBe(npxCli);
+    expect(resolveNpxCliJs(npxCommand, join(nodeDir, 'node.exe'), { npm_execpath: npmCli })).toBe(npxCli);
+    const posixRoot = join(root, 'posix');
+    const posixBinDir = join(posixRoot, 'bin');
+    const posixNpmBinDir = join(posixRoot, 'lib', 'node_modules', 'npm', 'bin');
+    mkdirSync(posixBinDir, { recursive: true });
+    mkdirSync(posixNpmBinDir, { recursive: true });
+    const posixNpxCli = join(posixNpmBinDir, 'npx-cli.js');
+    writeFileSync(join(posixBinDir, 'node'), 'node');
+    writeFileSync(posixNpxCli, 'npx-cli');
+    expect(resolveNpxCliJs('npx', join(posixBinDir, 'node'), {})).toBe(posixNpxCli);
     const implementation = readFileSync(join(process.cwd(), 'src', 'util', 'node-datachannel-repair.mjs'), 'utf8');
     expect(implementation).toContain('shell: false');
     expect(implementation).not.toContain('shell: windowsCommandShim');

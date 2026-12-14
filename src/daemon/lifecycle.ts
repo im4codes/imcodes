@@ -90,6 +90,7 @@ import { loadCredentials } from '../bind/bind-flow.js';
 import logger from '../util/logger.js';
 import { startMemoryGuard, stopMemoryGuard } from './memory-guard.js';
 import { imcodesStateDir } from '../util/imcodes-state-dir.js';
+import { augmentEnvWithBundledNodeToolchain } from '../util/bundled-npm.js';
 import { registerMemoryProbe } from './memory-probes.js';
 import { DAEMON_MEMORY_GUARD_EXIT_CODE, DAEMON_MEMORY_GUARD_HARD_EXIT_MS } from '../../shared/daemon-memory-guard.js';
 import { recordDaemonStart } from '../util/daemon-status.js';
@@ -926,6 +927,15 @@ export function describeDaemonStartupFailure(error: unknown): DaemonStartupFailu
 
 /** Startup sequence: config → store → memory → sessions → server link */
 export async function startup(): Promise<DaemonContext> {
+  const augmentedProcessEnv = augmentEnvWithBundledNodeToolchain(process.env);
+  if (process.platform === 'win32') {
+    for (const key of Object.keys(process.env)) {
+      if (key.toUpperCase() === 'PATH' && !(key in augmentedProcessEnv)) {
+        delete process.env[key];
+      }
+    }
+  }
+  Object.assign(process.env, augmentedProcessEnv);
   // Fork the exec helper FIRST, while the daemon is still small: every later tmux/git/ps
   // spawn is posted to it instead of forking from this (soon multi-GB) process.
   startExecHelper();
