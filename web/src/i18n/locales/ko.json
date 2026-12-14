@@ -1219,7 +1219,19 @@
       "managePresets": "BYOK 관리",
       "byokFilter": "BYOK",
       "byokFilterHint": "BYOK / 사용자 지정 API 지원 SDK만 표시",
-      "noByokSdks": "사용 가능한 BYOK 지원 SDK 없음"
+      "noByokSdks": "사용 가능한 BYOK 지원 SDK 없음",
+      "install": "설치",
+      "installHint": "{{name}} 설치",
+      "installRetry": "재시도",
+      "installRetryHint": "설치에 실패했습니다. 클릭하여 다시 시도하세요.",
+      "installStage": {
+        "starting": "시작 중…",
+        "resolving": "확인 중…",
+        "downloading": "다운로드 중…",
+        "extracting": "압축 해제 중…",
+        "installing": "설치 중…",
+        "verifying": "검증 중…"
+      }
     },
     "capacity_retrying": "모델 용량이 가득 찼습니다. 자동으로 재시도 중 (15초 이내 간격)",
     "state_error": "세션 오류",

@@ -186,8 +186,15 @@ import { markSessionUserStopped, retireRestartContinuation } from './restart-con
 import { terminalStageTrace } from '../util/terminal-stage-trace.js';
 import { maybeCloneGitRemoteToDirectory } from './git-remote-clone.js';
 import { normalizeOptionalGitRemoteUrl } from '../../shared/git-remote-url.js';
-import { AGENT_AVAILABILITY_MSG } from '../../shared/agent-availability.js';
-import { detectInstalledAgentsWithMetadata } from '../agent/agent-availability.js';
+import {
+  AGENT_AVAILABILITY_MSG,
+  validateSessionInstallAgentMessage,
+} from '../../shared/agent-availability.js';
+import {
+  detectInstalledAgentsWithMetadata,
+  type DetectInstalledAgentsResult,
+} from '../agent/agent-availability.js';
+import { installAgentCli } from '../agent/agent-cli-installer.js';
 import { getDefaultAckOutbox } from './ack-outbox.js';
 import { COMMAND_ACK_ERROR_DUPLICATE_COMMAND_ID, MSG_COMMAND_ACK } from '../../shared/ack-protocol.js';
 import {
@@ -2924,6 +2931,9 @@ function dispatchWebCommand(cmd: Record<string, unknown>, serverLink: ServerLink
       break;
     case AGENT_AVAILABILITY_MSG.DETECT:
       void handleDetectAgents(cmd, serverLink);
+      break;
+    case AGENT_AVAILABILITY_MSG.INSTALL:
+      void handleInstallAgent(cmd, serverLink);
       break;
     case 'subsession.read_response':
       void handleSubSessionReadResponse(cmd, serverLink);
@@ -10104,11 +10114,11 @@ export function __resetDetectAgentsOrderForTests(): void {
   latestPublishedDetectAgentsEpoch = 0;
 }
 
-async function handleDetectAgents(cmd: Record<string, unknown>, serverLink: ServerLink): Promise<void> {
-  const mySeq = ++detectAgentsRequestSeq;
-  const forceRefresh = cmd.forceRefresh === true;
-  const result = await detectInstalledAgentsWithMetadata({ forceRefresh }).catch(() => null);
-  if (!result) return;
+function publishDetectAgentsResult(
+  result: DetectInstalledAgentsResult,
+  mySeq: number,
+  serverLink: ServerLink,
+): void {
   const isStaleEpoch = result.epoch < latestPublishedDetectAgentsEpoch;
   const isStaleSeqInSameEpoch = result.epoch === latestPublishedDetectAgentsEpoch && mySeq < latestPublishedDetectAgentsSeq;
   if (isStaleEpoch || isStaleSeqInSameEpoch) {
@@ -10123,6 +10133,41 @@ async function handleDetectAgents(cmd: Record<string, unknown>, serverLink: Serv
       checkedAt: result.checkedAt,
     });
   } catch { /* not connected */ }
+}
+
+async function handleDetectAgents(cmd: Record<string, unknown>, serverLink: ServerLink): Promise<void> {
+  const mySeq = ++detectAgentsRequestSeq;
+  const forceRefresh = cmd.forceRefresh === true;
+  const result = await detectInstalledAgentsWithMetadata({ forceRefresh }).catch(() => null);
+  if (!result) return;
+  publishDetectAgentsResult(result, mySeq, serverLink);
+}
+
+async function handleInstallAgent(cmd: Record<string, unknown>, serverLink: ServerLink): Promise<void> {
+  const parsed = validateSessionInstallAgentMessage(cmd);
+  if (!parsed) return;
+  await installAgentCli(parsed.agentId, {
+    onProgress: (msg) => {
+      try {
+        serverLink.send(msg);
+      } catch { /* not connected */ }
+    },
+    deps: {
+      verifyInstalled: async (agentId) => {
+        const mySeq = ++detectAgentsRequestSeq;
+        const result = await detectInstalledAgentsWithMetadata({ forceRefresh: true }).catch(() => null);
+        if (!result) {
+          return { installed: false, reason: 'Failed to verify agent availability after installation' };
+        }
+        publishDetectAgentsResult(result, mySeq, serverLink);
+        const entry = result.agents[agentId];
+        return {
+          installed: entry?.installed === true,
+          ...(entry?.reason ? { reason: entry.reason } : {}),
+        };
+      },
+    },
+  });
 }
 
 async function ensureSessionWorkingDirectory(dir: string): Promise<void> {

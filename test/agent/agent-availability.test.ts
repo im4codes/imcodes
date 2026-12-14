@@ -98,7 +98,15 @@ describe('detectInstalledAgents()', () => {
     for (const agentType of SESSION_AGENT_TYPES) {
       expect(result[agentType]).toBeDefined();
       expect(typeof result[agentType]?.installed).toBe('boolean');
+      expect(typeof result[agentType]?.installable).toBe('boolean');
     }
+
+    expect(result['kimi-sdk']?.installable).toBe(true);
+    expect(result['openclaw']?.installable).toBe(false);
+    expect(result['qoder-sdk']?.installable).toBe(false);
+    expect(result['copilot-sdk']?.installable).toBe(false);
+    expect(result['shell']?.installable).toBe(false);
+    expect(result['script']?.installable).toBe(false);
 
     expect(result['codex-sdk']?.installed).toBe(true);
     expect(result['codex']?.installed).toBe(true);

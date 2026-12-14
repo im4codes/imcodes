@@ -1219,7 +1219,19 @@
       "managePresets": "BYOK を管理",
       "byokFilter": "BYOK",
       "byokFilterHint": "BYOK / カスタム API 対応の SDK のみ表示",
-      "noByokSdks": "利用可能な BYOK 対応 SDK がありません"
+      "noByokSdks": "利用可能な BYOK 対応 SDK がありません",
+      "install": "インストール",
+      "installHint": "{{name}} をインストール",
+      "installRetry": "再試行",
+      "installRetryHint": "インストールに失敗しました。クリックして再試行します。",
+      "installStage": {
+        "starting": "開始中…",
+        "resolving": "解決中…",
+        "downloading": "ダウンロード中…",
+        "extracting": "展開中…",
+        "installing": "インストール中…",
+        "verifying": "確認中…"
+      }
     },
     "capacity_retrying": "モデルが混雑しています。自動で再試行中（15 秒以内の間隔）",
     "state_error": "セッションエラー",

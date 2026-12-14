@@ -23,6 +23,7 @@ import process from 'node:process';
 import { Readable } from 'node:stream';
 import tls from 'node:tls';
 import { createGunzip } from 'node:zlib';
+import type { AgentInstallStage } from '../../shared/agent-install-progress.js';
 import { imcodesStateDirForHome } from '../util/imcodes-state-dir.js';
 import { suppressSqliteExperimentalWarning } from '../util/suppress-sqlite-warning.js';
 
@@ -43,6 +44,18 @@ export interface NpmDistMetadata {
 export interface CliInstallLogger {
   info?: (msg: string) => void;
   warn?: (msg: string) => void;
+}
+
+export interface CliDownloadProgress {
+  receivedBytes: number;
+  totalBytes?: number;
+  percent?: number;
+}
+
+export interface CliInstallProgressEvent {
+  stage: AgentInstallStage;
+  percent?: number;
+  detail?: string;
 }
 
 export interface InstallCliResult {
@@ -923,10 +936,95 @@ class ManagedWriteStream {
   }
 }
 
+const PROGRESS_THROTTLE_MS = 150;
+const PROGRESS_MIN_PERCENT_DELTA = 2;
+
+export function createDownloadProgressTracker(
+  res: Response,
+  onProgress?: (progress: CliDownloadProgress) => void,
+): { update: (receivedBytes: number) => void; finish: (receivedBytes: number) => void } {
+  if (!onProgress) {
+    return { update: () => {}, finish: () => {} };
+  }
+  const rawLen = res.headers?.get?.('content-length');
+  const parsedLen = rawLen ? Number.parseInt(rawLen, 10) : NaN;
+  const totalBytes = Number.isFinite(parsedLen) && parsedLen > 0 ? parsedLen : undefined;
+  let lastEmitAt = 0;
+  let lastEmitPercent = -1;
+
+  const computePercent = (receivedBytes: number): number | undefined => {
+    if (!totalBytes) return undefined;
+    return Math.min(100, Math.max(0, Math.round((receivedBytes / totalBytes) * 100)));
+  };
+
+  return {
+    update(receivedBytes: number): void {
+      const now = Date.now();
+      const percent = computePercent(receivedBytes);
+      const percentChanged = percent !== undefined && Math.abs(percent - lastEmitPercent) >= PROGRESS_MIN_PERCENT_DELTA;
+      if (lastEmitAt === 0 || now - lastEmitAt >= PROGRESS_THROTTLE_MS || percentChanged) {
+        lastEmitAt = now;
+        if (percent !== undefined) lastEmitPercent = percent;
+        onProgress({
+          receivedBytes,
+          ...(totalBytes !== undefined ? { totalBytes } : {}),
+          ...(percent !== undefined ? { percent } : {}),
+        });
+      }
+    },
+    finish(receivedBytes: number): void {
+      const percent = totalBytes !== undefined ? 100 : undefined;
+      onProgress({
+        receivedBytes,
+        ...(totalBytes !== undefined ? { totalBytes } : {}),
+        ...(percent !== undefined ? { percent } : {}),
+      });
+    },
+  };
+}
+
+export async function readResponseBufferWithProgress(
+  res: Response,
+  opts: { maxBytes: number; onProgress?: (progress: CliDownloadProgress) => void },
+): Promise<Buffer> {
+  const tracker = createDownloadProgressTracker(res, opts.onProgress);
+  if (res.body && typeof (res.body as { getReader?: unknown }).getReader === 'function') {
+    const chunks: Buffer[] = [];
+    let byteLength = 0;
+    const nodeReadable = Readable.fromWeb(res.body as import('node:stream/web').ReadableStream<Uint8Array>);
+    for await (const rawChunk of nodeReadable) {
+      const buf = Buffer.isBuffer(rawChunk) ? rawChunk : Buffer.from(rawChunk);
+      if (buf.length === 0) continue;
+      byteLength += buf.length;
+      if (byteLength > opts.maxBytes) {
+        throw new Error(`invalid_tarball_size:${byteLength}`);
+      }
+      chunks.push(buf);
+      tracker.update(byteLength);
+    }
+    if (byteLength === 0) {
+      throw new Error('invalid_tarball_size:0');
+    }
+    tracker.finish(byteLength);
+    return Buffer.concat(chunks, byteLength);
+  }
+  const buf = Buffer.from(await res.arrayBuffer());
+  if (buf.length === 0 || buf.length > opts.maxBytes) {
+    throw new Error(`invalid_tarball_size:${buf.length}`);
+  }
+  tracker.finish(buf.length);
+  return buf;
+}
+
 export async function downloadResponseToFileWithIntegrity(
   res: Response,
   destFilePath: string,
-  opts: { maxBytes: number; dist?: NpmDistMetadata; expectedSha512Hex?: string },
+  opts: {
+    maxBytes: number;
+    dist?: NpmDistMetadata;
+    expectedSha512Hex?: string;
+    onProgress?: (progress: CliDownloadProgress) => void;
+  },
 ): Promise<{ byteLength: number }> {
   let check: { alg: 'sha512' | 'sha384' | 'sha256' | 'sha1'; expectedBuf: Buffer; mismatchErr: string };
   if (opts.expectedSha512Hex !== undefined) {
@@ -946,6 +1044,7 @@ export async function downloadResponseToFileWithIntegrity(
 
   const hash = createHash(check.alg);
   let byteLength = 0;
+  const tracker = createDownloadProgressTracker(res, opts.onProgress);
 
   const outStream = new ManagedWriteStream(destFilePath, { flags: 'wx' });
   const writeChunk = async (chunk: Buffer): Promise<void> => {
@@ -956,6 +1055,7 @@ export async function downloadResponseToFileWithIntegrity(
     }
     hash.update(chunk);
     await outStream.write(chunk);
+    tracker.update(byteLength);
   };
 
   try {
@@ -981,6 +1081,7 @@ export async function downloadResponseToFileWithIntegrity(
       throw new Error(check.mismatchErr);
     }
 
+    tracker.finish(byteLength);
     return { byteLength };
   } catch (err) {
     outStream.destroy();

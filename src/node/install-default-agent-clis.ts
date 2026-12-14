@@ -15,6 +15,7 @@ import { homedir } from 'node:os';
 import path from 'node:path';
 import process from 'node:process';
 import { fileURLToPath } from 'node:url';
+import { AGENT_INSTALL_STAGE } from '../../shared/agent-install-progress.js';
 import {
   buildAbortSignal,
   clearMacosQuarantineBestEffort,
@@ -41,6 +42,7 @@ import {
   withProcessExclusiveLock,
   fetchWithSafeRedirects,
   type CliInstallLogger,
+  type CliInstallProgressEvent,
   type InstallCliResult,
   type NpmDistMetadata,
 } from './cli-install-helpers.js';
@@ -81,6 +83,7 @@ export interface InstallSingleCliOptions {
   checkFileExecutable?: (filePath: string) => Promise<boolean>;
   verifyVersion?: (binPath: string, timeoutMs: number) => string | undefined;
   linkFile?: (existingPath: string, newPath: string) => void;
+  onProgress?: (event: CliInstallProgressEvent) => void;
   logger?: CliInstallLogger;
 }
 
@@ -544,6 +547,7 @@ export async function installCodexCli(opts: InstallSingleCliOptions = {}): Promi
         const strictOrigin = isolatedTest ? regUrl.origin : undefined;
 
         const encodedPkg = encodeNpmPackageName('@openai/codex');
+        opts.onProgress?.({ stage: AGENT_INSTALL_STAGE.RESOLVING });
         const rootMetaUrl = `${registry}/${encodedPkg}/latest`;
         const rootMetaRes = await fetchWithSafeRedirects(proxy.fetchFn, rootMetaUrl, {
           headers: { accept: 'application/json' },
@@ -594,11 +598,19 @@ export async function installCodexCli(opts: InstallSingleCliOptions = {}): Promi
           throw new Error(`tarball_http_${tarRes.status}`);
         }
 
+        opts.onProgress?.({ stage: AGENT_INSTALL_STAGE.DOWNLOADING, percent: 0 });
         await downloadResponseToFileWithIntegrity(tarRes, tmpTgz, {
           maxBytes: MAX_CODEX_TARBALL_BYTES,
           dist,
+          onProgress: (p) => {
+            opts.onProgress?.({
+              stage: AGENT_INSTALL_STAGE.DOWNLOADING,
+              ...(p.percent !== undefined ? { percent: p.percent } : {}),
+            });
+          },
         });
 
+        opts.onProgress?.({ stage: AGENT_INSTALL_STAGE.EXTRACTING });
         await extractVendorSubtreeFromTarGzFile(tmpTgz, stageDir, {
           prefixRegex: /^package\/vendor\/([^/]+)\/(.+)$/,
           requiredRelPaths: [`bin/${binaryName}`],
@@ -613,6 +625,7 @@ export async function installCodexCli(opts: InstallSingleCliOptions = {}): Promi
 
         let detectedVersion: string | undefined;
         const metaVersion = typeof rootMeta.version === 'string' ? rootMeta.version.trim() : subVersion;
+        opts.onProgress?.({ stage: AGENT_INSTALL_STAGE.VERIFYING });
         try {
           detectedVersion = verifyVer(stagedBin, versionTimeoutMs);
         } catch (verErr) {
@@ -825,6 +838,7 @@ export async function installClaudeCli(opts: InstallSingleCliOptions = {}): Prom
         const strictOrigin = isolatedTest ? regUrl.origin : undefined;
 
         const metaUrl = `${registry}/${encodeNpmPackageName(packageName)}/latest`;
+        opts.onProgress?.({ stage: AGENT_INSTALL_STAGE.RESOLVING });
         const metaRes = await fetchWithSafeRedirects(proxy.fetchFn, metaUrl, {
           headers: { accept: 'application/json' },
           signal: buildAbortSignal(metadataTimeoutMs),
@@ -857,11 +871,19 @@ export async function installClaudeCli(opts: InstallSingleCliOptions = {}): Prom
           throw new Error(`tarball_http_${tarRes.status}`);
         }
 
+        opts.onProgress?.({ stage: AGENT_INSTALL_STAGE.DOWNLOADING, percent: 0 });
         await downloadResponseToFileWithIntegrity(tarRes, tmpTgz, {
           maxBytes: MAX_CLAUDE_TARBALL_BYTES,
           dist,
+          onProgress: (p) => {
+            opts.onProgress?.({
+              stage: AGENT_INSTALL_STAGE.DOWNLOADING,
+              ...(p.percent !== undefined ? { percent: p.percent } : {}),
+            });
+          },
         });
 
+        opts.onProgress?.({ stage: AGENT_INSTALL_STAGE.EXTRACTING });
         await extractSingleBinaryFromTarGzFile(tmpTgz, entryCandidates, tmpBin, { platform });
 
         if (platform !== 'win32') {
@@ -871,6 +893,7 @@ export async function installClaudeCli(opts: InstallSingleCliOptions = {}): Prom
 
         const metaVersion = typeof meta.version === 'string' ? meta.version.trim() : undefined;
         let detectedVersion: string | undefined;
+        opts.onProgress?.({ stage: AGENT_INSTALL_STAGE.VERIFYING });
         try {
           detectedVersion = verifyVer(tmpBin, versionTimeoutMs);
         } catch (verErr) {
@@ -1064,6 +1087,7 @@ export async function installAgyCli(opts: InstallSingleCliOptions = {}): Promise
         const strictOrigin = isolatedTest ? parsedBase.origin : undefined;
 
         const manifestUrl = `${baseUrl}/manifests/${manifestPlatform}.json`;
+        opts.onProgress?.({ stage: AGENT_INSTALL_STAGE.RESOLVING });
         const manifestRes = await fetchWithSafeRedirects(proxy.fetchFn, manifestUrl, {
           headers: { accept: 'application/json' },
           signal: buildAbortSignal(metadataTimeoutMs),
@@ -1097,13 +1121,21 @@ export async function installAgyCli(opts: InstallSingleCliOptions = {}): Promise
           throw new Error(`download_http_${payloadRes.status}`);
         }
 
+        opts.onProgress?.({ stage: AGENT_INSTALL_STAGE.DOWNLOADING, percent: 0 });
         await downloadResponseToFileWithIntegrity(payloadRes, tmpPayload, {
           maxBytes: MAX_AGY_DOWNLOAD_BYTES,
           expectedSha512Hex: sha512,
+          onProgress: (p) => {
+            opts.onProgress?.({
+              stage: AGENT_INSTALL_STAGE.DOWNLOADING,
+              ...(p.percent !== undefined ? { percent: p.percent } : {}),
+            });
+          },
         });
 
         let stagedPath = tmpPayload;
         if (isGzipArchiveFile(tmpPayload, downloadUrl)) {
+          opts.onProgress?.({ stage: AGENT_INSTALL_STAGE.EXTRACTING });
           await extractSingleBinaryFromTarGzFile(tmpPayload, entryCandidates, tmpBin, { platform });
           stagedPath = tmpBin;
         }
@@ -1115,6 +1147,7 @@ export async function installAgyCli(opts: InstallSingleCliOptions = {}): Promise
 
         const metaVersion = typeof manifest.version === 'string' ? manifest.version.trim() : undefined;
         let detectedVersion: string | undefined;
+        opts.onProgress?.({ stage: AGENT_INSTALL_STAGE.VERIFYING });
         try {
           detectedVersion = verifyVer(stagedPath, versionTimeoutMs);
         } catch (verErr) {

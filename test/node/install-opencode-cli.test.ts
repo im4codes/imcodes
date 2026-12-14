@@ -602,6 +602,30 @@ describe('install-opencode-cli', () => {
         expect(symRes.reason).toContain('unsafe_symlink_target');
         expect(readdirSync(outsideDir)).toEqual([]);
       }
+
+      // 5. Real download progress callback reports resolving -> downloading(0..100) -> extracting -> verifying
+      if (hostPosixPlatform && hostValidPkg) {
+        const homeProgress = makeTempDir();
+        const stages: Array<{ stage: string; percent?: number }> = [];
+        const progRes = await installOpenCodeCli({
+          homeDir: homeProgress,
+          platform: hostPosixPlatform,
+          arch: 'x64',
+          isMusl: false,
+          env: { PATH: '' },
+          registry: `${isolatedSrv.url}/valid`,
+          noFallback: true,
+          isolatedTest: true,
+          verifyVersion: () => 'opencode 2.4.2',
+          onProgress: (ev) => stages.push(ev),
+        });
+        expect(progRes.status).toBe('installed');
+        expect(stages.some((e) => e.stage === 'resolving')).toBe(true);
+        expect(stages.some((e) => e.stage === 'downloading' && typeof e.percent === 'number')).toBe(true);
+        expect(stages.some((e) => e.stage === 'downloading' && e.percent === 100)).toBe(true);
+        expect(stages.some((e) => e.stage === 'extracting')).toBe(true);
+        expect(stages.some((e) => e.stage === 'verifying')).toBe(true);
+      }
     } finally {
       await externalSrv.close();
       await isolatedSrv.close();

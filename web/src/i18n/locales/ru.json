@@ -1219,7 +1219,19 @@
       "managePresets": "Управление BYOK",
       "byokFilter": "BYOK",
       "byokFilterHint": "Показывать только SDK с поддержкой BYOK / пользовательских API",
-      "noByokSdks": "Нет доступных SDK с поддержкой BYOK"
+      "noByokSdks": "Нет доступных SDK с поддержкой BYOK",
+      "install": "Установить",
+      "installHint": "Установить {{name}}",
+      "installRetry": "Повторить",
+      "installRetryHint": "Ошибка установки. Нажмите для повтора.",
+      "installStage": {
+        "starting": "Запуск…",
+        "resolving": "Подготовка…",
+        "downloading": "Загрузка…",
+        "extracting": "Распаковка…",
+        "installing": "Установка…",
+        "verifying": "Проверка…"
+      }
     },
     "capacity_retrying": "Модель перегружена — автоматический повтор (каждые ≤15 с)",
     "state_error": "Ошибка сеанса",

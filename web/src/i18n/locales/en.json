@@ -1219,7 +1219,19 @@
       "managePresets": "Manage BYOK",
       "byokFilter": "BYOK",
       "byokFilterHint": "Only show SDKs that support BYOK / custom APIs",
-      "noByokSdks": "No BYOK SDKs available"
+      "noByokSdks": "No BYOK SDKs available",
+      "install": "Install",
+      "installHint": "Install {{name}}",
+      "installRetry": "Retry",
+      "installRetryHint": "Installation failed. Click to retry.",
+      "installStage": {
+        "starting": "Starting…",
+        "resolving": "Resolving…",
+        "downloading": "Downloading…",
+        "extracting": "Extracting…",
+        "installing": "Installing…",
+        "verifying": "Verifying…"
+      }
     },
     "capacity_retrying": "Model at capacity — retrying automatically (every ≤15 s)",
     "state_error": "Session error",

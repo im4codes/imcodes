@@ -191,6 +191,7 @@ async function transpileStrippedRuntime(targetDir: string): Promise<{
       join(process.cwd(), 'src', 'util', 'windows-daemon-lock.ts'),
       join(process.cwd(), 'src', 'util', 'suppress-sqlite-warning.ts'),
       join(process.cwd(), 'shared', 'imcodes-home-env.ts'),
+      join(process.cwd(), 'shared', 'agent-install-progress.ts'),
     ],
     outdir: targetDir,
     outbase: process.cwd(),
@@ -1898,5 +1899,39 @@ export async function withProcessExclusiveLock(lockDbPath, opts, fn) {
     } finally {
       await srv.close();
     }
+  });
+
+  it('reports throttled real download percentage from downloadResponseToFileWithIntegrity', async () => {
+    const dir = makeTempDir();
+    const dest = join(dir, 'payload.bin');
+    const chunks = [
+      Buffer.alloc(1024, 0x61),
+      Buffer.alloc(1024, 0x62),
+      Buffer.alloc(2048, 0x63),
+    ];
+    const fullBuf = Buffer.concat(chunks);
+    const sha = createHash('sha512').update(fullBuf).digest('hex');
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        for (const chunk of chunks) {
+          controller.enqueue(chunk);
+        }
+        controller.close();
+      },
+    });
+    const res = new Response(stream, {
+      status: 200,
+      headers: { 'content-length': String(fullBuf.length) },
+    });
+    const seenPercents: Array<number | undefined> = [];
+    const out = await downloadResponseToFileWithIntegrity(res, dest, {
+      maxBytes: 10_000,
+      expectedSha512Hex: sha,
+      onProgress: (p) => seenPercents.push(p.percent),
+    });
+    expect(out.byteLength).toBe(fullBuf.length);
+    expect(seenPercents.length).toBeGreaterThanOrEqual(2);
+    expect(seenPercents.at(-1)).toBe(100);
+    expect(readFileSync(dest)).toEqual(fullBuf);
   });
 });

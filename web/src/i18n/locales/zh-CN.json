@@ -1219,7 +1219,19 @@
       "managePresets": "管理 BYOK",
       "byokFilter": "BYOK",
       "byokFilterHint": "仅显示支持 BYOK / 自定义 API 的 SDK",
-      "noByokSdks": "暂无支持 BYOK 的 SDK"
+      "noByokSdks": "暂无支持 BYOK 的 SDK",
+      "install": "安装",
+      "installHint": "安装 {{name}}",
+      "installRetry": "重试",
+      "installRetryHint": "安装失败，点击重试。",
+      "installStage": {
+        "starting": "启动中…",
+        "resolving": "解析中…",
+        "downloading": "下载中…",
+        "extracting": "解压中…",
+        "installing": "安装中…",
+        "verifying": "验证中…"
+      }
     },
     "capacity_retrying": "模型容量已满，正在自动重试（间隔不超过 15 秒）",
     "state_error": "会话错误",

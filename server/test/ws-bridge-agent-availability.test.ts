@@ -5,7 +5,11 @@
 import { EventEmitter } from 'node:events';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { WsBridge } from '../src/ws/bridge.js';
-import { AGENT_AVAILABILITY_MSG } from '../../shared/agent-availability.js';
+import {
+  AGENT_AVAILABILITY_MSG,
+  AGENT_INSTALL_STAGE,
+  AGENT_INSTALL_STATUS,
+} from '../../shared/agent-availability.js';
 import { SUBSESSION_CREATED_BATCH_MSG, SUBSESSION_SYNC_BATCH_MSG } from '../../shared/scale-limits.js';
 
 vi.mock('../src/security/crypto.js', () => ({ sha256Hex: (_s: string) => 'valid-hash' }));
@@ -70,6 +74,98 @@ describe('WsBridge: agent availability relay', () => {
     await flushAsync();
 
     expect(browser.sentJson).toContainEqual(availabilityPayload);
+  });
+
+  it('forwards valid session.install_agent from authorized owner, rejects invalid agentId and share/non-owner viewers, and broadcasts install progress', async () => {
+    const bridge = WsBridge.get(serverId);
+    const ownerDb = {
+      queryOne: async () => ({
+        token_hash: 'valid-hash',
+        user_id: 'owner-1',
+        owner_status: 'active',
+        node_role: 'full',
+        revoked_at: null,
+      }),
+      query: async () => [],
+      execute: async () => ({ changes: 1 }),
+      exec: async () => {},
+      transaction: async <T>(fn: (tx: unknown) => Promise<T>) => fn({}),
+      close: () => {},
+    } as unknown as import('../src/db/client.js').Database;
+
+    const daemon = new MockWs();
+    const ownerBrowser = new MockWs();
+    const nonOwnerBrowser = new MockWs();
+    const shareViewer = new MockWs();
+
+    bridge.handleDaemonConnection(daemon as never, ownerDb, {} as never);
+    daemon.emit('message', JSON.stringify({ type: 'auth', serverId, token: 'my-token' }));
+    await flushAsync();
+
+    bridge.handleBrowserConnection(ownerBrowser as never, 'owner-1', ownerDb);
+    bridge.handleBrowserConnection(nonOwnerBrowser as never, 'other-user', ownerDb, false, false, 0, true);
+    bridge.handleShareBrowserConnection(shareViewer as never, 'viewer-1', ownerDb, {
+      ticketId: 'ticket-1',
+      target: { kind: 'server', serverId },
+      snapshot: {
+        shareId: 'share-1',
+        token: 'tok-1',
+        effectiveRole: 'viewer',
+        serverParticipantAuthority: null,
+        expiresAt: Date.now() + 60_000,
+        revokedAt: null,
+      } as never,
+    });
+    await flushAsync();
+
+    // 1) Read-only share viewer and non-owner group sockets must not trigger install
+    shareViewer.emit('message', JSON.stringify({ type: AGENT_AVAILABILITY_MSG.INSTALL, agentId: 'kimi-sdk' }));
+    nonOwnerBrowser.emit('message', JSON.stringify({ type: AGENT_AVAILABILITY_MSG.INSTALL, agentId: 'kimi-sdk' }));
+    await flushAsync();
+
+    expect(daemon.sentJson.filter((m) => m.type === AGENT_AVAILABILITY_MSG.INSTALL)).toHaveLength(0);
+    expect(nonOwnerBrowser.sentJson).toContainEqual({
+      type: 'error',
+      code: 'unauthorized',
+      originalType: AGENT_AVAILABILITY_MSG.INSTALL,
+    });
+    expect(shareViewer.sentJson.some((m) => m.type === 'error' || m.type === 'command.failed')).toBe(true);
+
+    // 2) Invalid / unknown agentId is rejected cleanly
+    ownerBrowser.emit('message', JSON.stringify({ type: AGENT_AVAILABILITY_MSG.INSTALL, agentId: 'rm -rf /' }));
+    await flushAsync();
+    expect(daemon.sentJson.filter((m) => m.type === AGENT_AVAILABILITY_MSG.INSTALL)).toHaveLength(0);
+    expect(ownerBrowser.sentJson).toContainEqual({
+      type: 'error',
+      code: 'invalid_agent_id',
+      originalType: AGENT_AVAILABILITY_MSG.INSTALL,
+    });
+
+    // 3) Authorized owner request forwards canonical frame to daemon
+    ownerBrowser.emit('message', JSON.stringify({
+      type: AGENT_AVAILABILITY_MSG.INSTALL,
+      agentId: 'kimi-sdk',
+      extraIgnored: 'x',
+    }));
+    await flushAsync();
+    expect(daemon.sentJson).toContainEqual({
+      type: AGENT_AVAILABILITY_MSG.INSTALL,
+      agentId: 'kimi-sdk',
+    });
+
+    // 4) Daemon install progress broadcasts to owner browser
+    const progressPayload = {
+      type: AGENT_AVAILABILITY_MSG.INSTALL_PROGRESS,
+      agentId: 'kimi-sdk',
+      status: AGENT_INSTALL_STATUS.RUNNING,
+      stage: AGENT_INSTALL_STAGE.DOWNLOADING,
+      percent: 42,
+      updatedAt: 1_700_000_000_123,
+    };
+    daemon.emit('message', JSON.stringify(progressPayload));
+    await flushAsync();
+    expect(ownerBrowser.sentJson).toContainEqual(progressPayload);
+    expect(shareViewer.sentJson.some((m) => m.type === AGENT_AVAILABILITY_MSG.INSTALL_PROGRESS)).toBe(false);
   });
 
   it('correlates session/subsession restart responses, commits late acks on timeout with explicit null clearing, guards epochs, and falls back for legacy daemons', async () => {

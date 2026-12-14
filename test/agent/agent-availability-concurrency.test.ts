@@ -1,6 +1,25 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { AGENT_AVAILABILITY_MSG } from '../../shared/agent-availability.js';
+import { AGENT_AVAILABILITY_MSG, AGENT_INSTALL_STAGE, AGENT_INSTALL_STATUS } from '../../shared/agent-availability.js';
 import { AGY_SDK_PROVIDER_ID } from '../../shared/agy-agent.js';
+
+const { installAgentCliMock } = vi.hoisted(() => ({
+  installAgentCliMock: vi.fn(),
+}));
+vi.mock('../../src/agent/agent-cli-installer.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../src/agent/agent-cli-installer.js')>();
+  return {
+    ...actual,
+    installAgentCli: (
+      agentId: Parameters<typeof actual.installAgentCli>[0],
+      options?: Parameters<typeof actual.installAgentCli>[1],
+    ) => {
+      if (installAgentCliMock.getMockImplementation()) {
+        return installAgentCliMock(agentId, options);
+      }
+      return actual.installAgentCli(agentId, options);
+    },
+  };
+});
 
 const { statQueue, accessMock, statMock } = vi.hoisted(() => {
   const queue: Array<(p: string) => Promise<{ isFile(): boolean }>> = [];
@@ -198,6 +217,64 @@ describe('agent-availability concurrent forceRefresh ordering', () => {
     await vi.waitFor(() => {
       const latest = sentFrames[sentFrames.length - 1] as any;
       expect(latest?.agents?.[AGY_SDK_PROVIDER_ID]?.installed).toBe(true);
+    });
+  });
+
+  it('handles session.install_agent by streaming progress, running forceRefresh re-probe, broadcasting RESULT, and verifying target availability', async () => {
+    let agyPresent = false;
+    statQueue.push(async (filePath: string) => {
+      if (filePath.endsWith('/agy') && agyPresent) {
+        return { isFile: () => true };
+      }
+      const err = new Error('ENOENT') as NodeJS.ErrnoException;
+      err.code = 'ENOENT';
+      throw err;
+    });
+
+    const sentFrames: Array<Record<string, unknown>> = [];
+    const serverLink = {
+      send: vi.fn((frame: Record<string, unknown>) => { sentFrames.push(frame); }),
+      sendBinary: vi.fn(),
+      sendTimelineEvent: vi.fn(),
+      daemonVersion: '0.1.0',
+    };
+
+    installAgentCliMock.mockImplementationOnce(async (agentId, options) => {
+      const { installAgentCli } = await vi.importActual<typeof import('../../src/agent/agent-cli-installer.js')>(
+        '../../src/agent/agent-cli-installer.js',
+      );
+      return installAgentCli(agentId, {
+        ...options,
+        deps: {
+          ...options?.deps,
+          platform: 'linux',
+          installAgyCli: async (opts) => {
+            opts.onProgress?.({ stage: AGENT_INSTALL_STAGE.DOWNLOADING, percent: 50 });
+            agyPresent = true;
+            return { status: 'installed', path: '/home/alice/.local/bin/agy' };
+          },
+        },
+      });
+    });
+
+    handleWebCommand({ type: AGENT_AVAILABILITY_MSG.INSTALL, agentId: AGY_SDK_PROVIDER_ID }, serverLink as any);
+
+    await vi.waitFor(() => {
+      expect(sentFrames.some((f) =>
+        f.type === AGENT_AVAILABILITY_MSG.INSTALL_PROGRESS
+        && f.status === AGENT_INSTALL_STATUS.INSTALLED,
+      )).toBe(true);
+    });
+
+    const resultIndex = sentFrames.findIndex((f) => f.type === AGENT_AVAILABILITY_MSG.RESULT);
+    const doneIndex = sentFrames.findIndex((f) =>
+      f.type === AGENT_AVAILABILITY_MSG.INSTALL_PROGRESS && f.status === AGENT_INSTALL_STATUS.INSTALLED,
+    );
+    expect(resultIndex).toBeGreaterThan(-1);
+    expect(doneIndex).toBeGreaterThan(resultIndex);
+    expect((sentFrames[resultIndex] as any).agents[AGY_SDK_PROVIDER_ID]).toMatchObject({
+      installed: true,
+      installable: true,
     });
   });
 });

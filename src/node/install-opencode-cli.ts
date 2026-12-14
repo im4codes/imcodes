@@ -19,12 +19,15 @@ import path from 'node:path';
 import process from 'node:process';
 import { fileURLToPath } from 'node:url';
 import { gunzipSync } from 'node:zlib';
+import { AGENT_INSTALL_STAGE } from '../../shared/agent-install-progress.js';
 import { imcodesStateDirForHome } from '../util/imcodes-state-dir.js';
 import {
   collectConfiguredNonLoopbackUrls,
   createProxyAwareFetch,
   filterCandidatesForIsolation,
   isLoopbackHostname,
+  readResponseBufferWithProgress,
+  type CliInstallProgressEvent,
 } from './cli-install-helpers.js';
 
 export const OPENCODE_OFFICIAL_REGISTRY = 'https://registry.npmjs.org';
@@ -61,6 +64,7 @@ export interface InstallOpenCodeOptions {
   checkFileExecutable?: (filePath: string) => Promise<boolean>;
   verifyVersion?: (binPath: string, timeoutMs: number) => string | undefined;
   linkFile?: (existingPath: string, newPath: string) => void;
+  onProgress?: (event: CliInstallProgressEvent) => void;
   logger?: {
     info?: (msg: string) => void;
     warn?: (msg: string) => void;
@@ -697,6 +701,7 @@ export async function installOpenCodeCli(opts: InstallOpenCodeOptions = {}): Pro
         const strictOrigin = isolatedTest ? regUrl.origin : undefined;
 
         const metaUrl = `${registry}/${encodeURIComponent(packageName)}/latest`;
+        opts.onProgress?.({ stage: AGENT_INSTALL_STAGE.RESOLVING });
         const metaRes = await fetchWithSafeRedirects(proxy.fetchFn, metaUrl, {
           headers: { accept: 'application/json' },
           signal: buildAbortSignal(metadataTimeoutMs),
@@ -722,12 +727,19 @@ export async function installOpenCodeCli(opts: InstallOpenCodeOptions = {}): Pro
         if (!tarRes.ok) {
           throw new Error(`tarball_http_${tarRes.status}`);
         }
-      const tgzBuffer = Buffer.from(await tarRes.arrayBuffer());
-      if (tgzBuffer.length === 0 || tgzBuffer.length > MAX_TARBALL_BYTES) {
-        throw new Error(`invalid_tarball_size:${tgzBuffer.length}`);
-      }
+      opts.onProgress?.({ stage: AGENT_INSTALL_STAGE.DOWNLOADING, percent: 0 });
+      const tgzBuffer = await readResponseBufferWithProgress(tarRes, {
+        maxBytes: MAX_TARBALL_BYTES,
+        onProgress: (p) => {
+          opts.onProgress?.({
+            stage: AGENT_INSTALL_STAGE.DOWNLOADING,
+            ...(p.percent !== undefined ? { percent: p.percent } : {}),
+          });
+        },
+      });
 
       verifyBufferIntegrity(tgzBuffer, dist!);
+      opts.onProgress?.({ stage: AGENT_INSTALL_STAGE.EXTRACTING });
       const binaryBuf = extractBinaryFromTarGz(tgzBuffer, entryCandidates);
 
       if (platform === process.platform) {
@@ -750,6 +762,7 @@ export async function installOpenCodeCli(opts: InstallOpenCodeOptions = {}): Pro
           chmodSync(tmpPath, 0o755);
         }
 
+        opts.onProgress?.({ stage: AGENT_INSTALL_STAGE.VERIFYING });
         try {
           detectedVersion = verifyVer(tmpPath, versionTimeoutMs);
         } catch (verErr) {

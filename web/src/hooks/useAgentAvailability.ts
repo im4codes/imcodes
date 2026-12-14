@@ -1,12 +1,31 @@
 import { useCallback, useEffect, useState } from 'preact/hooks';
-import { AGENT_AVAILABILITY_MSG, type AgentAvailabilityMap } from '@shared/agent-availability.js';
+import {
+  AGENT_AVAILABILITY_MSG,
+  AGENT_INSTALL_STAGE,
+  AGENT_INSTALL_STATUS,
+  validateSessionInstallAgentProgressMessage,
+  type AgentAvailabilityMap,
+  type AgentInstallStage,
+  type AgentInstallStatus,
+} from '@shared/agent-availability.js';
+import type { SessionAgentType } from '@shared/agent-types.js';
 import type { WsClient } from '../ws-client.js';
+
+export interface AgentInstallState {
+  status: AgentInstallStatus;
+  stage: AgentInstallStage;
+  percent?: number;
+  detail?: string;
+  error?: string;
+  updatedAt: number;
+}
 
 interface AvailabilityStoreEntry {
   agents: AgentAvailabilityMap | null;
   checkedAt: number;
   lastRequestedAt: number;
   detecting: boolean;
+  installStates: Partial<Record<string, AgentInstallState>>;
   subscribers: Set<() => void>;
 }
 
@@ -21,6 +40,7 @@ function getOrCreateStore(ws: WsClient): AvailabilityStoreEntry {
       checkedAt: 0,
       lastRequestedAt: 0,
       detecting: false,
+      installStates: {},
       subscribers: new Set(),
     };
     wsAvailabilityStore.set(ws, entry);
@@ -42,7 +62,9 @@ export interface UseAgentAvailabilityOptions {
 export interface UseAgentAvailabilityResult {
   availability: AgentAvailabilityMap | null;
   detecting: boolean;
+  installStates: Partial<Record<string, AgentInstallState>>;
   refresh: (forceRefresh?: boolean) => void;
+  installAgent: (agentId: SessionAgentType) => void;
 }
 
 export function useAgentAvailability(
@@ -69,8 +91,37 @@ export function useAgentAvailability(
             if (typeof msg.checkedAt === 'number') {
               store.checkedAt = msg.checkedAt;
             }
-            store.agents = msg.agents ?? {};
+            const nextAgents = msg.agents ?? {};
+            store.agents = nextAgents;
             store.detecting = false;
+            // Clear completed or stale install states once availability confirms installed.
+            for (const [agentId, entry] of Object.entries(nextAgents)) {
+              if (entry?.installed) {
+                delete store.installStates[agentId];
+              }
+            }
+            notifyStore(store);
+            return;
+          }
+          if (msg.type === AGENT_AVAILABILITY_MSG.INSTALL_PROGRESS) {
+            const parsed = validateSessionInstallAgentProgressMessage(msg);
+            if (!parsed) return;
+            const prev = store.installStates[parsed.agentId];
+            if (prev && parsed.updatedAt < prev.updatedAt) {
+              return;
+            }
+            if (parsed.status === AGENT_INSTALL_STATUS.INSTALLED && store.agents?.[parsed.agentId]?.installed) {
+              delete store.installStates[parsed.agentId];
+            } else {
+              store.installStates[parsed.agentId] = {
+                status: parsed.status,
+                stage: parsed.stage,
+                ...(parsed.percent !== undefined ? { percent: parsed.percent } : {}),
+                ...(parsed.detail ? { detail: parsed.detail } : {}),
+                ...(parsed.error ? { error: parsed.error } : {}),
+                updatedAt: parsed.updatedAt,
+              };
+            }
             notifyStore(store);
           }
         })
@@ -113,9 +164,36 @@ export function useAgentAvailability(
     }
   }, [ws, store]);
 
+  const installAgent = useCallback((agentId: SessionAgentType) => {
+    if (!ws || !store || typeof ws.installAgent !== 'function') return;
+    if (store.installStates[agentId]?.status === AGENT_INSTALL_STATUS.RUNNING) {
+      return;
+    }
+    const now = Date.now();
+    store.installStates[agentId] = {
+      status: AGENT_INSTALL_STATUS.RUNNING,
+      stage: AGENT_INSTALL_STAGE.STARTING,
+      updatedAt: now,
+    };
+    notifyStore(store);
+    try {
+      ws.installAgent(agentId);
+    } catch (err) {
+      store.installStates[agentId] = {
+        status: AGENT_INSTALL_STATUS.FAILED,
+        stage: AGENT_INSTALL_STAGE.FAILED,
+        error: err instanceof Error ? err.message : String(err),
+        updatedAt: Date.now(),
+      };
+      notifyStore(store);
+    }
+  }, [ws, store]);
+
   return {
     availability: store?.agents ?? null,
     detecting: store?.detecting ?? false,
+    installStates: store?.installStates ?? {},
     refresh,
+    installAgent,
   };
 }

@@ -743,7 +743,13 @@ import {
   type SessionGroupCloneWarning,
 } from '../../../shared/session-group-clone.js';
 import { GIT_REMOTE_CLONE_CAPABILITY_V1 } from '../../../shared/git-remote-url.js';
-import { AGENT_AVAILABILITY_MSG } from '../../../shared/agent-availability.js';
+import {
+  AGENT_AVAILABILITY_MSG,
+  AGENT_INSTALL_STAGE,
+  AGENT_INSTALL_STATUS,
+  validateSessionInstallAgentMessage,
+  validateSessionInstallAgentProgressMessage,
+} from '../../../shared/agent-availability.js';
 import { P2P_CONFIG_MSG } from '../../../shared/p2p-config-events.js';
 import { p2pSessionConfigLegacyPrefKeys, p2pSessionConfigPrefKey } from '../../../shared/p2p-config-scope.js';
 import { isP2pSavedConfig, type P2pSavedConfig } from '../../../shared/p2p-modes.js';
@@ -9822,6 +9828,46 @@ export class WsBridge {
         return;
       }
 
+      if (browserMessageType === AGENT_AVAILABILITY_MSG.INSTALL) {
+        const isOwnerSocket = !this.browserShareStates.has(ws)
+          && !this.standardGroupBrowserSockets.has(ws)
+          && !this.controlledTargetBrowserSockets.has(ws)
+          && this.daemonNodeRole !== NODE_ROLE.CONTROLLED
+          && typeof userId === 'string'
+          && userId.length > 0
+          && (!this.daemonOwnerUserId || userId === this.daemonOwnerUserId);
+        if (!isOwnerSocket) {
+          safeSend(ws, JSON.stringify({
+            type: 'error',
+            code: 'unauthorized',
+            originalType: AGENT_AVAILABILITY_MSG.INSTALL,
+          }));
+          return;
+        }
+        const parsedInstall = validateSessionInstallAgentMessage(msg);
+        if (!parsedInstall) {
+          safeSend(ws, JSON.stringify({
+            type: 'error',
+            code: 'invalid_agent_id',
+            originalType: AGENT_AVAILABILITY_MSG.INSTALL,
+          }));
+          return;
+        }
+        if (!this.isDaemonConnected()) {
+          safeSend(ws, JSON.stringify({
+            type: AGENT_AVAILABILITY_MSG.INSTALL_PROGRESS,
+            agentId: parsedInstall.agentId,
+            status: AGENT_INSTALL_STATUS.FAILED,
+            stage: AGENT_INSTALL_STAGE.FAILED,
+            error: 'Daemon offline',
+            updatedAt: Date.now(),
+          }));
+          return;
+        }
+        this.sendToDaemon(JSON.stringify(parsedInstall));
+        return;
+      }
+
       if (AGY_BANKED_RESETS_REQUEST_TYPES.has(browserMessageType)) {
         this.handleAgyBankedResetsBrowserMessage(ws, userId, msg);
         return;
@@ -12912,9 +12958,16 @@ export class WsBridge {
       return;
     }
 
-    // session.agents_availability — broadcast host agent availability to all browsers
+    // session.agents_availability / session.install_agent_progress — broadcast host agent state to browsers
     if (type === AGENT_AVAILABILITY_MSG.RESULT) {
       this.broadcastToBrowsers(JSON.stringify(msg));
+      return;
+    }
+    if (type === AGENT_AVAILABILITY_MSG.INSTALL_PROGRESS) {
+      const validatedProgress = validateSessionInstallAgentProgressMessage(msg);
+      if (validatedProgress) {
+        this.broadcastToBrowsers(JSON.stringify(validatedProgress));
+      }
       return;
     }
 

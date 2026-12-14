@@ -2832,8 +2832,16 @@ html.pro-unlocked .controls-auto-dictate-toast.is-enabled .queue-append-success-
   margin: 4px 6px;
   background: var(--chrome-line-soft);
 }
-.quick-sdk-item {
+.quick-sdk-item-row {
   width: 100%;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+.quick-sdk-item {
+  flex: 1 1 auto;
+  min-width: 0;
   min-height: 36px;
   display: flex;
   align-items: center;
@@ -2849,6 +2857,91 @@ html.pro-unlocked .controls-auto-dictate-toast.is-enabled .queue-append-success-
   text-align: left;
   cursor: pointer;
   transition: background 0.12s, color 0.12s, border-color 0.12s, box-shadow 0.12s;
+}
+.quick-sdk-install-btn {
+  flex-shrink: 0;
+  height: 22px;
+  padding: 0 7px;
+  border-radius: 5px;
+  border: 1px solid rgba(56, 189, 248, 0.36);
+  background: rgba(14, 165, 233, 0.16);
+  color: #7dd3fc;
+  font-size: 10.5px;
+  font-weight: 600;
+  font-family: inherit;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background 0.12s, border-color 0.12s, color 0.12s;
+}
+.quick-sdk-install-btn:hover:not(:disabled) {
+  background: rgba(14, 165, 233, 0.28);
+  border-color: rgba(56, 189, 248, 0.58);
+  color: #e0f2fe;
+}
+.quick-sdk-install-btn:focus-visible {
+  outline: none;
+  border-color: rgba(56, 189, 248, 0.78);
+}
+.quick-sdk-install-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+.quick-sdk-install-btn.is-retry {
+  border-color: rgba(248, 113, 113, 0.42);
+  background: rgba(239, 68, 68, 0.16);
+  color: #fca5a5;
+}
+.quick-sdk-install-btn.is-retry:hover:not(:disabled) {
+  background: rgba(239, 68, 68, 0.26);
+  border-color: rgba(248, 113, 113, 0.64);
+  color: #fee2e2;
+}
+.quick-sdk-install-progress {
+  position: relative;
+  flex-shrink: 0;
+  min-width: 50px;
+  max-width: 78px;
+  height: 22px;
+  padding: 0 6px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  border-radius: 5px;
+  border: 1px solid rgba(56, 189, 248, 0.32);
+  background: rgba(15, 23, 42, 0.72);
+  color: #bae6fd;
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1;
+  white-space: nowrap;
+}
+.quick-sdk-install-progress-bar {
+  position: absolute;
+  inset: 0 auto 0 0;
+  background: linear-gradient(90deg, rgba(14, 165, 233, 0.38), rgba(56, 189, 248, 0.52));
+  transition: width 0.16s ease-out;
+  pointer-events: none;
+}
+.quick-sdk-install-progress-bar.is-indeterminate {
+  width: 45%;
+  animation: quick-sdk-install-indeterminate 1.15s ease-in-out infinite;
+}
+.quick-sdk-install-progress-text {
+  position: relative;
+  z-index: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+@keyframes quick-sdk-install-indeterminate {
+  0% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(240%);
+  }
 }
 .quick-sdk-item:hover:not(:disabled) {
   background: rgba(255, 255, 255, 0.08);
@@ -2997,6 +3090,18 @@ html.pro-unlocked .controls-auto-dictate-toast.is-enabled .queue-append-success-
     padding: 6px 5px;
     gap: 4px;
     font-size: 11.5px;
+  }
+  .quick-sdk-install-btn {
+    height: 20px;
+    padding: 0 5px;
+    font-size: 10px;
+  }
+  .quick-sdk-install-progress {
+    min-width: 44px;
+    max-width: 64px;
+    height: 20px;
+    padding: 0 4px;
+    font-size: 9.5px;
   }
   .menu-dropdown-models .quick-sdk-default-item {
     font-size: 11px;

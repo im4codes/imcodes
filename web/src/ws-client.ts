@@ -23,7 +23,12 @@ import type { MemoryShortRefHealth } from '@shared/memory-short-ref-health.js';
 import { P2P_CAPABILITY_FRESHNESS_TTL_MS } from '@shared/p2p-workflow-constants.js';
 import { TRANSPORT_MSG } from '@shared/transport-events.js';
 import { DAEMON_COMMAND_TYPES } from '@shared/daemon-command-types.js';
-import { AGENT_AVAILABILITY_MSG, type AgentAvailabilityMap } from '@shared/agent-availability.js';
+import {
+  AGENT_AVAILABILITY_MSG,
+  type AgentAvailabilityMap,
+  type SessionInstallAgentProgressMessage,
+} from '@shared/agent-availability.js';
+import type { SessionAgentType } from '@shared/agent-types.js';
 import type { ControlledNodeWorkerRefreshStatusMessage } from '@shared/controlled-node-worker-refresh.js';
 import { PEER_AUDIT_MESSAGES } from '@shared/peer-audit.js';
 import { FS_TRANSPORT_MSG } from '@shared/fs-transport-messages.js';
@@ -290,6 +295,7 @@ export type ServerMessage =
   | { type: 'pong'; id?: number | string }
   | { type: 'subsession.shells'; shells: string[] }
   | { type: typeof AGENT_AVAILABILITY_MSG.RESULT; agents: AgentAvailabilityMap; checkedAt: number }
+  | SessionInstallAgentProgressMessage
   | { type: 'subsession.response'; sessionName: string; status: 'working' | 'idle'; response?: string }
   | { type: 'discussion.started'; requestId?: string; discussionId: string; topic: string; maxRounds: number; totalHops?: number; filePath: string; participants: Array<{ sessionName: string; roleLabel: string; agentType: string; model?: string }>; sharedActor?: SharedActorEnvelope }
   | { type: 'discussion.update'; requestId?: string; discussionId: string; state: string; currentRound: number; maxRounds: number; completedHops?: number; totalHops?: number; currentSpeaker?: string | null; filePath?: string; lastResponse?: string; sharedActor?: SharedActorEnvelope }
@@ -1864,6 +1870,10 @@ export class WsClient {
 
   detectAgents(forceRefresh = false): void {
     this.send({ type: AGENT_AVAILABILITY_MSG.DETECT, ...(forceRefresh ? { forceRefresh: true } : {}) });
+  }
+
+  installAgent(agentId: SessionAgentType): void {
+    this.send({ type: AGENT_AVAILABILITY_MSG.INSTALL, agentId });
   }
 
   subSessionReadResponse(sessionName: string): void {

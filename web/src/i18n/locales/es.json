@@ -1219,7 +1219,19 @@
       "managePresets": "Gestionar BYOK",
       "byokFilter": "BYOK",
       "byokFilterHint": "Mostrar solo SDK compatibles con BYOK / API personalizadas",
-      "noByokSdks": "No hay SDK compatibles con BYOK disponibles"
+      "noByokSdks": "No hay SDK compatibles con BYOK disponibles",
+      "install": "Instalar",
+      "installHint": "Instalar {{name}}",
+      "installRetry": "Reintentar",
+      "installRetryHint": "Error de instalación. Haz clic para reintentar.",
+      "installStage": {
+        "starting": "Iniciando…",
+        "resolving": "Resolviendo…",
+        "downloading": "Descargando…",
+        "extracting": "Extrayendo…",
+        "installing": "Instalando…",
+        "verifying": "Verificando…"
+      }
     },
     "capacity_retrying": "Modelo al límite de capacidad: reintentando automáticamente (cada ≤15 s)",
     "state_error": "Error de sesión",

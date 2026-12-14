@@ -9,6 +9,7 @@ import { CODEBUDDY_CLI_PATH_ENVIRONMENT_VARIABLE, CODEBUDDY_PROVIDER_IDS } from 
 import { HERMES_AGENT_PROVIDER_ID } from '../../shared/hermes-agent.js';
 import { resolveImcodesHome } from '../util/windows-daemon-lock.js';
 import { resolveCopilotExplicitBinaryPath, resolveCopilotRuntimePlatform } from './copilot-runtime-config.js';
+import { isAgentInstallable } from './agent-cli-installer.js';
 import { getProvider } from './provider-registry.js';
 import { DSH_BINARY_ENV, DSH_DEFAULT_BINARY } from './providers/deepseek-harness/runtime.js';
 import {
@@ -776,7 +777,8 @@ async function runAgentAvailabilityProbe(deps: AgentAvailabilityProbeDeps, timeo
         timeoutMs,
         () => ({ installed: false, reason: 'Probe timed out' }),
       );
-      return [agentType, entry] as const;
+      const installable = isAgentInstallable(agentType, deps.platform);
+      return [agentType, { ...entry, installable }] as const;
     }),
   );
   return Object.fromEntries(entries) as AgentAvailabilityMap;
