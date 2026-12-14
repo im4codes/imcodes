@@ -732,8 +732,11 @@ describe('TaskPairStatusPanel', () => {
     expect(rows).toBeTruthy();
     expect(rows?.className).toContain('task-pair-status-rows');
     expect(view.container.querySelectorAll('.task-pair-status-row')).toHaveLength(30);
-    expect(view.container.querySelector('.task-pair-status-row .task-pair-status-sequence')?.textContent).toBe('R0');
-    expect(view.container.querySelectorAll('.task-pair-status-sequence')[29]?.textContent).toBe('R0');
+    expect(view.container.querySelector('.task-pair-status-row .task-pair-status-sequence')?.textContent).toBe('1');
+    expect(view.container.querySelectorAll('.task-pair-status-sequence')[29]?.textContent).toBe('30');
+    expect(view.container.querySelectorAll('.task-pair-status-sequence')[29]?.getAttribute('title')).toBe('#30');
+    expect(view.container.querySelector('.task-pair-status-row .task-pair-status-rework-badge')?.textContent).toBe('R0');
+    expect(view.container.querySelectorAll('.task-pair-status-rework-badge')[29]?.textContent).toBe('R0');
     expect(screen.getByText('Scrollable task 30')).toBeTruthy();
   });
   it('does not mount responsive panel effects for an ordinary chat, then activates on pair snapshot data', async () => {
@@ -1709,8 +1712,15 @@ describe('TaskPairStatusPanel', () => {
 
       const { container } = render(<TaskPairStatusPanel events={[]} serverId="s1" />);
       const rows = [...container.querySelectorAll('.task-pair-status-row')];
-      expect(rows.map((row) => row.querySelector('.task-pair-status-sequence')?.textContent)).toEqual(['R0', 'R0', 'R0', 'R0']);
-      expect(rows.every((row) => !row.querySelector('.task-pair-status-sequence')?.classList.contains('is-reworked'))).toBe(true);
+      expect(rows.map((row) => row.querySelector('.task-pair-status-sequence')?.textContent)).toEqual(['1', '2', '3', '4']);
+      expect(rows.map((row) => row.querySelector('.task-pair-status-sequence')?.getAttribute('title'))).toEqual([
+        expect.stringContaining('1'),
+        expect.stringContaining('2'),
+        expect.stringContaining('3'),
+        expect.stringContaining('4'),
+      ]);
+      expect(rows.map((row) => row.querySelector('.task-pair-status-rework-badge')?.textContent)).toEqual(['R0', 'R0', 'R0', 'R0']);
+      expect(rows.every((row) => !row.querySelector('.task-pair-status-rework-badge')?.classList.contains('is-reworked'))).toBe(true);
       expect(rows.map((row) => row.querySelector('.task-pair-status-row-title')?.textContent)).toEqual([
         'No auditor task',
         'Working task',
@@ -1846,32 +1856,36 @@ describe('TaskPairStatusPanel', () => {
       const { container } = render(<TaskPairStatusPanel events={events} serverId="s-rework" />);
       const rowByTask = (id: string) => container.querySelector(`.task-pair-status-row[data-task-id="${id}"]`);
 
-      const r0Badge = rowByTask('t-r0')?.querySelector('.task-pair-status-sequence');
+      const r0Badge = rowByTask('t-r0')?.querySelector('.task-pair-status-rework-badge');
       expect(r0Badge?.textContent).toBe('R0');
       expect(r0Badge?.classList.contains('is-reworked')).toBe(false);
 
-      const r0MultiBadge = rowByTask('t-r0-multi')?.querySelector('.task-pair-status-sequence');
+      const r0MultiBadge = rowByTask('t-r0-multi')?.querySelector('.task-pair-status-rework-badge');
       expect(r0MultiBadge?.textContent).toBe('R0');
       expect(r0MultiBadge?.classList.contains('is-reworked')).toBe(false);
 
-      const r1NextRoundBadge = rowByTask('t-r1-next-round')?.querySelector('.task-pair-status-sequence');
+      const r1NextRoundBadge = rowByTask('t-r1-next-round')?.querySelector('.task-pair-status-rework-badge');
       expect(r1NextRoundBadge?.textContent).toBe('R1');
       expect(r1NextRoundBadge?.classList.contains('is-reworked')).toBe(true);
 
-      const r1Badge = rowByTask('t-r1-snap')?.querySelector('.task-pair-status-sequence');
+      const r1Badge = rowByTask('t-r1-snap')?.querySelector('.task-pair-status-rework-badge');
       expect(r1Badge?.textContent).toBe('R1');
       expect(r1Badge?.classList.contains('is-reworked')).toBe(true);
       expect(r1Badge?.getAttribute('aria-label')).toContain('1');
 
       const r2Row = rowByTask('t-r2-ev');
-      const r2Badge = r2Row?.querySelector('.task-pair-status-sequence');
+      const r2Badge = r2Row?.querySelector('.task-pair-status-rework-badge');
       expect(r2Badge?.textContent).toBe('R2');
       expect(r2Badge?.classList.contains('is-reworked')).toBe(true);
       expect(r2Row?.querySelector('.task-pair-status-badge')?.textContent).toContain('2');
 
-      const rejectedThenRealBadge = rowByTask('t-rejected-then-real')?.querySelector('.task-pair-status-sequence');
+      const rejectedThenRealBadge = rowByTask('t-rejected-then-real')?.querySelector('.task-pair-status-rework-badge');
       expect(rejectedThenRealBadge?.textContent).toBe('R1');
       expect(rejectedThenRealBadge?.classList.contains('is-reworked')).toBe(true);
+
+      expect(
+        [...container.querySelectorAll('.task-pair-status-row .task-pair-status-corner-badges .task-pair-status-sequence')].map((el) => el.textContent),
+      ).toEqual(['1', '2', '3', '4', '5', '6']);
     } finally {
       delete (window as Window & { __imcodesTaskPairSnapshot?: unknown }).__imcodesTaskPairSnapshot;
     }
@@ -2221,9 +2235,10 @@ describe('TaskPairEventChip status colours', () => {
         payload: entry.payload,
       }));
       const panelView = render(<TaskPairStatusPanel events={panelEvents} serverId="s-agree" />);
-      const panelBadge = panelView.container.querySelector('.task-pair-status-row[data-task-id="tsk_mr2"] .task-pair-status-sequence');
+      const panelBadge = panelView.container.querySelector('.task-pair-status-row[data-task-id="tsk_mr2"] .task-pair-status-rework-badge');
       expect(panelBadge?.textContent).toBe(mrBadge.textContent);
       expect(panelBadge?.classList.contains('is-reworked')).toBe(mrBadge.classList.contains('is-reworked'));
+      expect(panelView.container.querySelector('.task-pair-status-row[data-task-id="tsk_mr2"] .task-pair-status-sequence')?.textContent).toBe('1');
     } finally {
       delete (window as Window & { __imcodesTaskPairSnapshot?: unknown }).__imcodesTaskPairSnapshot;
       localStorage.clear();
