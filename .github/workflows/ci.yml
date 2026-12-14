@@ -1898,12 +1898,19 @@ jobs:
                 test -f "$NODE_PAYLOAD_DIR/computer-use-helper/open-computer-use.app.zip"
                 APP_INSIDE="$(find "$EXPAND_DIR/pkg" -maxdepth 4 -name "aiDesk.to by IM.codes.app" -type d | head -n 1)"
                 test -d "$APP_INSIDE"
-                codesign --verify --strict --verbose=2 "$APP_INSIDE"
                 test -x "$APP_INSIDE/Contents/Helpers/OpenComputerUse"
                 test -x "$APP_INSIDE/Contents/MacOS/aidesk-agent"
                 if [ "${IMCODES_REQUIRE_MACOS_LEGACY_OCU:-0}" = "1" ] || [ -e "$APP_INSIDE/Contents/Helpers/OpenComputerUseLegacy" ]; then
                   test -x "$APP_INSIDE/Contents/Helpers/OpenComputerUseLegacy"
                 fi
+                env -i HOME="$EXPAND_DIR/iso-home" PATH="/usr/bin:/bin" "$APP_INSIDE/Contents/MacOS/aidesk-agent" --aidesk-ui-log
+              '
+              PKG="$PKG" EXPAND_DIR="$EXPAND_DIR" MAC_ARCH="$MAC_ARCH" node scripts/run-bounded-smoke.mjs --timeout-ms 90000 -- bash -euo pipefail -c '
+                RUNTIME_PKG_DIR="$(find "$EXPAND_DIR/pkg" -maxdepth 2 -name "imcodes-runtime-${MAC_ARCH}.pkg" -type d | head -n 1)"
+                NODE_PAYLOAD_DIR="$RUNTIME_PKG_DIR/Payload/Library/Application Support/imcodes-node"
+                NODE_BIN_INSIDE="$NODE_PAYLOAD_DIR/imcodes-node"
+                APP_INSIDE="$(find "$EXPAND_DIR/pkg" -maxdepth 4 -name "aiDesk.to by IM.codes.app" -type d | head -n 1)"
+                codesign --verify --strict --verbose=2 "$APP_INSIDE"
                 if [ -n "${IMCODES_MACOS_SIGNING_IDENTITY:-}" ]; then
                   codesign --verify --strict --verbose=2 "$NODE_BIN_INSIDE"
                   codesign --verify --strict --verbose=2 "$NODE_PAYLOAD_DIR/remote-desktop-worker/imcodes-remote-desktop-worker"
@@ -1912,7 +1919,6 @@ jobs:
                     codesign --verify --strict --verbose=2 "$APP_INSIDE/Contents/Helpers/OpenComputerUseLegacy"
                   fi
                 fi
-                env -i HOME="$EXPAND_DIR/iso-home" PATH="/usr/bin:/bin" "$APP_INSIDE/Contents/MacOS/aidesk-agent" --aidesk-ui-log
               '
               HOST_MAC_ARCH="$(uname -m)"
               [ "$HOST_MAC_ARCH" = "x86_64" ] && HOST_MAC_ARCH="x64"

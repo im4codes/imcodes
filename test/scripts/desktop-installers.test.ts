@@ -742,7 +742,7 @@ ${programArgs.map((arg) => `    <string>${arg}</string>`).join('\n')}
       macRun.matchAll(/run-bounded-smoke\.mjs\s+--timeout-ms\s+(\d+)/gu),
       (m) => Number(m[1]),
     );
-    expect(macTimeouts).toEqual([180_000, 25_000, 180_000, 25_000, 90_000]);
+    expect(macTimeouts).toEqual([180_000, 25_000, 90_000, 180_000, 25_000, 90_000]);
     expect(macRun).toContain('Library/Application Support/imcodes-node');
     expect(macRun).toContain('cc.imcodes.node.plist');
     expect(macRun).toContain('cc.imcodes.node.watchdog.plist');
