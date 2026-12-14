@@ -1,6 +1,8 @@
 #include "third_party/imcodes_remote_desktop/mf_h264_encoder.h"
 
 #include <windows.h>
+#include <d3d11.h>
+#include <d3d11_4.h>
 
 #include <algorithm>
 #include <atomic>
@@ -14,8 +16,10 @@
 
 #include <mfapi.h>
 
+#include "api/make_ref_counted.h"
 #include "api/video/i420_buffer.h"
 #include "api/video/video_frame.h"
+#include "api/video/video_frame_buffer.h"
 #include "api/units/data_rate.h"
 #include "modules/video_coding/include/video_error_codes.h"
 #include "test/gtest.h"
@@ -62,6 +66,131 @@ int64_t SteadyNowMicros() {
   return std::chrono::duration_cast<std::chrono::microseconds>(
              std::chrono::steady_clock::now().time_since_epoch())
       .count();
+}
+
+class UnknownNativeFrameBuffer : public webrtc::VideoFrameBuffer {
+ public:
+  UnknownNativeFrameBuffer(int width, int height)
+      : width_(width), height_(height) {}
+
+  Type type() const override { return Type::kNative; }
+  std::string storage_representation() const override {
+    return "unknown_external_native_v1";
+  }
+  int width() const override { return width_; }
+  int height() const override { return height_; }
+  webrtc::scoped_refptr<webrtc::I420BufferInterface> ToI420() override {
+    to_i420_calls.fetch_add(1);
+    auto buf = webrtc::I420Buffer::Create(width_, height_);
+    if (buf) webrtc::I420Buffer::SetBlack(buf.get());
+    return buf;
+  }
+
+  std::atomic<int> to_i420_calls{0};
+
+ private:
+  const int width_;
+  const int height_;
+};
+
+class TestD3D11TextureBuffer : public D3D11TextureBufferInterface {
+ public:
+  TestD3D11TextureBuffer(Microsoft::WRL::ComPtr<ID3D11Device> device,
+                         Microsoft::WRL::ComPtr<ID3D11DeviceContext> context,
+                         Microsoft::WRL::ComPtr<ID3D11Texture2D> texture,
+                         int tex_width,
+                         int tex_height,
+                         int rotation_degrees = 0)
+      : device_(std::move(device)),
+        context_(std::move(context)),
+        texture_(std::move(texture)),
+        tex_width_(tex_width),
+        tex_height_(tex_height),
+        rotation_degrees_(rotation_degrees) {}
+
+  Type type() const override { return Type::kNative; }
+  std::string storage_representation() const override {
+    return std::string(kD3D11TextureBufferStorageTag);
+  }
+  int width() const override {
+    return (rotation_degrees_ == 90 || rotation_degrees_ == 270) ? tex_height_
+                                                                 : tex_width_;
+  }
+  int height() const override {
+    return (rotation_degrees_ == 90 || rotation_degrees_ == 270) ? tex_width_
+                                                                 : tex_height_;
+  }
+  webrtc::scoped_refptr<webrtc::I420BufferInterface> ToI420() override {
+    to_i420_calls.fetch_add(1);
+    auto buf = webrtc::I420Buffer::Create(width(), height());
+    if (buf) webrtc::I420Buffer::SetBlack(buf.get());
+    return buf;
+  }
+
+  ID3D11Device* d3d11_device() const noexcept override { return device_.Get(); }
+  ID3D11DeviceContext* d3d11_context() const noexcept override {
+    return context_.Get();
+  }
+  ID3D11Texture2D* d3d11_texture() const noexcept override {
+    return texture_.Get();
+  }
+  int texture_width() const noexcept override { return tex_width_; }
+  int texture_height() const noexcept override { return tex_height_; }
+  int rotation_degrees() const noexcept override { return rotation_degrees_; }
+
+  std::atomic<int> to_i420_calls{0};
+
+ private:
+  Microsoft::WRL::ComPtr<ID3D11Device> device_;
+  Microsoft::WRL::ComPtr<ID3D11DeviceContext> context_;
+  Microsoft::WRL::ComPtr<ID3D11Texture2D> texture_;
+  const int tex_width_;
+  const int tex_height_;
+  const int rotation_degrees_;
+};
+
+bool CreateTestD3D11DeviceAndTexture(
+    int width,
+    int height,
+    Microsoft::WRL::ComPtr<ID3D11Device>* out_device,
+    Microsoft::WRL::ComPtr<ID3D11DeviceContext>* out_context,
+    Microsoft::WRL::ComPtr<ID3D11Texture2D>* out_texture) {
+  const D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_11_1,
+                                      D3D_FEATURE_LEVEL_11_0,
+                                      D3D_FEATURE_LEVEL_10_1,
+                                      D3D_FEATURE_LEVEL_10_0};
+  D3D_FEATURE_LEVEL selected{};
+  const UINT flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
+  for (D3D_DRIVER_TYPE type :
+       {D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP}) {
+    if (SUCCEEDED(D3D11CreateDevice(nullptr, type, nullptr, flags, levels,
+                                    ARRAYSIZE(levels), D3D11_SDK_VERSION,
+                                    out_device->ReleaseAndGetAddressOf(),
+                                    &selected,
+                                    out_context->ReleaseAndGetAddressOf()))) {
+      Microsoft::WRL::ComPtr<ID3D11Multithread> mt;
+      if (SUCCEEDED((*out_device).As(&mt)) && mt) {
+        mt->SetMultithreadProtected(TRUE);
+      }
+      D3D11_TEXTURE2D_DESC desc{};
+      desc.Width = static_cast<UINT>(width);
+      desc.Height = static_cast<UINT>(height);
+      desc.MipLevels = 1;
+      desc.ArraySize = 1;
+      desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+      desc.SampleDesc.Count = 1;
+      desc.Usage = D3D11_USAGE_DEFAULT;
+      desc.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
+      std::vector<uint8_t> bgra(static_cast<size_t>(width) * height * 4, 180);
+      D3D11_SUBRESOURCE_DATA init{};
+      init.pSysMem = bgra.data();
+      init.SysMemPitch = static_cast<UINT>(width * 4);
+      return SUCCEEDED((*out_device)
+                           ->CreateTexture2D(&desc, &init,
+                                             out_texture->ReleaseAndGetAddressOf()));
+    }
+  }
+  return false;
 }
 
 class RecordingCallback final : public webrtc::EncodedImageCallback {
@@ -489,6 +618,271 @@ TEST_F(MfH264EncoderTest, SustainsPacedProductionLadder) {
                     13.5);
   RunPacedBenchmark("static_2160p15_probe", 3840, 2160, 8000, false, 90,
                     13.5);
+}
+
+TEST_F(MfH264EncoderTest, UnknownNativeBufferFallsBackSafelyToToI420) {
+  for (const bool prefer_hardware : {false, true}) {
+    MfH264Encoder encoder(prefer_hardware);
+    RecordingCallback callback;
+    webrtc::VideoCodec codec{};
+    codec.codecType = webrtc::kVideoCodecH264;
+    codec.width = 1280;
+    codec.height = 720;
+    codec.startBitrate = 1500;
+    codec.minBitrate = 350;
+    codec.maxBitrate = 8000;
+    codec.maxFramerate = 30;
+    codec.numberOfSimulcastStreams = 1;
+    codec.mode = webrtc::VideoCodecMode::kScreensharing;
+    codec.active = true;
+    ASSERT_EQ(encoder.RegisterEncodeCompleteCallback(&callback),
+              WEBRTC_VIDEO_CODEC_OK);
+    ASSERT_EQ(encoder.InitEncode(
+                  &codec,
+                  webrtc::VideoEncoder::Settings(
+                      webrtc::VideoEncoder::Capabilities(false), 2, 1200)),
+              WEBRTC_VIDEO_CODEC_OK);
+    auto unknown = webrtc::make_ref_counted<UnknownNativeFrameBuffer>(1280, 720);
+    for (int i = 0; i < 20 && callback.frames.load() == 0; ++i) {
+      webrtc::VideoFrame frame = webrtc::VideoFrame::Builder()
+          .set_video_frame_buffer(unknown)
+          .set_timestamp_us(static_cast<int64_t>(i + 1) * 50'000)
+          .set_rtp_timestamp(static_cast<uint32_t>(i + 1) * 4'500)
+          .set_ntp_time_ms((i + 1) * 50)
+          .build();
+      const std::vector<webrtc::VideoFrameType> frame_types = {
+          i == 0 ? webrtc::VideoFrameType::kVideoFrameKey
+                 : webrtc::VideoFrameType::kVideoFrameDelta};
+      ASSERT_EQ(encoder.Encode(frame, &frame_types), WEBRTC_VIDEO_CODEC_OK);
+      Sleep(5);
+    }
+    const MfH264RuntimeDiagnostics diag = encoder.GetRuntimeDiagnostics();
+    EXPECT_GT(unknown->to_i420_calls.load(), 0);
+    EXPECT_EQ(diag.d3d11_zero_copy_frames, 0u);
+    EXPECT_GT(diag.cpu_fallback_frames, 0u);
+    EXPECT_EQ(encoder.Release(), WEBRTC_VIDEO_CODEC_OK);
+    EXPECT_GT(callback.frames.load(), 0);
+    EXPECT_TRUE(callback.keyframe.load());
+  }
+}
+
+TEST_F(MfH264EncoderTest,
+       D3D11NativeBufferSupportsZeroCopyOrCleanCpuFallbackAndMultiViewer) {
+  Microsoft::WRL::ComPtr<ID3D11Device> device_a;
+  Microsoft::WRL::ComPtr<ID3D11DeviceContext> ctx_a;
+  Microsoft::WRL::ComPtr<ID3D11Texture2D> tex_a;
+  ASSERT_TRUE(CreateTestD3D11DeviceAndTexture(1280, 720, &device_a, &ctx_a,
+                                              &tex_a));
+  auto native_a = webrtc::make_ref_counted<TestD3D11TextureBuffer>(
+      device_a, ctx_a, tex_a, 1280, 720, 0);
+
+  // 1. Software mode never attempts D3D11 zero-copy and cleanly uses ToI420().
+  {
+    MfH264Encoder sw_encoder(false, "sw-d3d11-fallback");
+    RecordingCallback sw_cb;
+    webrtc::VideoCodec codec{};
+    codec.codecType = webrtc::kVideoCodecH264;
+    codec.width = 1280;
+    codec.height = 720;
+    codec.startBitrate = 350;
+    codec.minBitrate = 350;
+    codec.maxBitrate = 8000;
+    codec.maxFramerate = 30;
+    codec.numberOfSimulcastStreams = 1;
+    codec.mode = webrtc::VideoCodecMode::kScreensharing;
+    codec.active = true;
+    ASSERT_EQ(sw_encoder.RegisterEncodeCompleteCallback(&sw_cb),
+              WEBRTC_VIDEO_CODEC_OK);
+    ASSERT_EQ(sw_encoder.InitEncode(
+                  &codec,
+                  webrtc::VideoEncoder::Settings(
+                      webrtc::VideoEncoder::Capabilities(false), 2, 1200)),
+              WEBRTC_VIDEO_CODEC_OK);
+    EXPECT_FALSE(sw_encoder.GetEncoderInfo().supports_native_handle);
+    for (int i = 0; i < 15 && sw_cb.frames.load() == 0; ++i) {
+      webrtc::VideoFrame frame = webrtc::VideoFrame::Builder()
+          .set_video_frame_buffer(native_a)
+          .set_timestamp_us(static_cast<int64_t>(i + 1) * 50'000)
+          .set_rtp_timestamp(static_cast<uint32_t>(i + 1) * 4'500)
+          .build();
+      ASSERT_EQ(sw_encoder.Encode(frame, nullptr), WEBRTC_VIDEO_CODEC_OK);
+      Sleep(5);
+    }
+    const MfH264RuntimeDiagnostics sw_diag = sw_encoder.GetRuntimeDiagnostics();
+    EXPECT_FALSE(sw_diag.d3d11_zero_copy_active);
+    EXPECT_EQ(sw_diag.d3d11_zero_copy_frames, 0u);
+    EXPECT_GT(sw_diag.cpu_fallback_frames, 0u);
+    EXPECT_GT(native_a->to_i420_calls.load(), 0);
+    EXPECT_EQ(sw_encoder.Release(), WEBRTC_VIDEO_CODEC_OK);
+    EXPECT_GT(sw_cb.frames.load(), 0);
+  }
+
+  // 2. Hardware mode: I420 privacy frame -> D3D11 zero-copy -> SetRates
+  //    reconfigure -> second D3D11 device switch.
+  native_a->to_i420_calls.store(0);
+  MfH264Encoder hw_encoder(true, "hw-d3d11-primary");
+  RecordingCallback hw_cb;
+  webrtc::VideoCodec codec{};
+  codec.codecType = webrtc::kVideoCodecH264;
+  codec.width = 1280;
+  codec.height = 720;
+  codec.startBitrate = 350;
+  codec.minBitrate = 350;
+  codec.maxBitrate = 8000;
+  codec.maxFramerate = 30;
+  codec.numberOfSimulcastStreams = 1;
+  codec.mode = webrtc::VideoCodecMode::kScreensharing;
+  codec.active = true;
+  ASSERT_EQ(hw_encoder.RegisterEncodeCompleteCallback(&hw_cb),
+            WEBRTC_VIDEO_CODEC_OK);
+  ASSERT_EQ(hw_encoder.InitEncode(
+                &codec,
+                webrtc::VideoEncoder::Settings(
+                    webrtc::VideoEncoder::Capabilities(false), 2, 1200)),
+            WEBRTC_VIDEO_CODEC_OK);
+
+  auto i420_initial = webrtc::I420Buffer::Create(1280, 720);
+  webrtc::I420Buffer::SetBlack(i420_initial.get());
+  ASSERT_EQ(hw_encoder.Encode(
+                webrtc::VideoFrame::Builder()
+                    .set_video_frame_buffer(i420_initial)
+                    .set_timestamp_us(50'000)
+                    .set_rtp_timestamp(4'500)
+                    .build(),
+                nullptr),
+            WEBRTC_VIDEO_CODEC_OK);
+
+  int64_t ts_us = 100'000;
+  for (int i = 0; i < 20; ++i, ts_us += 50'000) {
+    webrtc::VideoFrame frame = webrtc::VideoFrame::Builder()
+        .set_video_frame_buffer(native_a)
+        .set_timestamp_us(ts_us)
+        .set_rtp_timestamp(static_cast<uint32_t>(ts_us / 1000 * 90))
+        .build();
+    ASSERT_EQ(hw_encoder.Encode(frame, nullptr), WEBRTC_VIDEO_CODEC_OK);
+    Sleep(5);
+  }
+  const MfH264RuntimeDiagnostics mid_diag = hw_encoder.GetRuntimeDiagnostics();
+  std::cout << "D3D11_HW_MID;hardware=" << (mid_diag.hardware ? "true" : "false")
+            << ";zero_copy_active="
+            << (mid_diag.d3d11_zero_copy_active ? "true" : "false")
+            << ";zero_copy_frames=" << mid_diag.d3d11_zero_copy_frames
+            << ";cpu_fallback_frames=" << mid_diag.cpu_fallback_frames
+            << ";native_to_i420_calls=" << native_a->to_i420_calls.load()
+            << std::endl;
+  if (mid_diag.d3d11_zero_copy_active) {
+    EXPECT_GT(mid_diag.d3d11_zero_copy_frames, 0u);
+    EXPECT_EQ(native_a->to_i420_calls.load(), 0);
+  }
+
+  // Trigger resolution reconfigure (350 kbps 360p -> 3000 kbps 720p) while
+  // continuing D3D11 native input.
+  webrtc::VideoEncoder::RateControlParameters bump;
+  ASSERT_TRUE(bump.bitrate.SetBitrate(0, 0, 3'000'000));
+  bump.framerate_fps = 30.0;
+  hw_encoder.SetRates(bump);
+  for (int i = 0; i < 10; ++i, ts_us += 50'000) {
+    webrtc::VideoFrame frame = webrtc::VideoFrame::Builder()
+        .set_video_frame_buffer(native_a)
+        .set_timestamp_us(ts_us)
+        .set_rtp_timestamp(static_cast<uint32_t>(ts_us / 1000 * 90))
+        .build();
+    ASSERT_EQ(hw_encoder.Encode(frame, nullptr), WEBRTC_VIDEO_CODEC_OK);
+    Sleep(5);
+  }
+
+  // Switch to a second independent ID3D11Device mid-stream.
+  Microsoft::WRL::ComPtr<ID3D11Device> device_b;
+  Microsoft::WRL::ComPtr<ID3D11DeviceContext> ctx_b;
+  Microsoft::WRL::ComPtr<ID3D11Texture2D> tex_b;
+  ASSERT_TRUE(CreateTestD3D11DeviceAndTexture(1280, 720, &device_b, &ctx_b,
+                                              &tex_b));
+  auto native_b = webrtc::make_ref_counted<TestD3D11TextureBuffer>(
+      device_b, ctx_b, tex_b, 1280, 720, 0);
+  for (int i = 0; i < 10; ++i, ts_us += 50'000) {
+    webrtc::VideoFrame frame = webrtc::VideoFrame::Builder()
+        .set_video_frame_buffer(native_b)
+        .set_timestamp_us(ts_us)
+        .set_rtp_timestamp(static_cast<uint32_t>(ts_us / 1000 * 90))
+        .build();
+    ASSERT_EQ(hw_encoder.Encode(frame, nullptr), WEBRTC_VIDEO_CODEC_OK);
+    Sleep(5);
+  }
+  const MfH264RuntimeDiagnostics final_diag =
+      hw_encoder.GetRuntimeDiagnostics();
+  if (final_diag.d3d11_zero_copy_active) {
+    EXPECT_GT(final_diag.d3d11_zero_copy_frames,
+              mid_diag.d3d11_zero_copy_frames);
+    EXPECT_EQ(native_b->to_i420_calls.load(), 0);
+  }
+  EXPECT_EQ(hw_encoder.Release(), WEBRTC_VIDEO_CODEC_OK);
+  EXPECT_GT(hw_cb.frames.load(), 0);
+  EXPECT_TRUE(hw_cb.keyframe.load());
+
+  // 3. Two concurrent viewers encoding the SAME shared D3D11 buffer.
+  MfH264Encoder viewer_1(true, "viewer-gpu-1");
+  MfH264Encoder viewer_2(true, "viewer-gpu-2");
+  RecordingCallback cb_1;
+  RecordingCallback cb_2;
+  ASSERT_EQ(viewer_1.RegisterEncodeCompleteCallback(&cb_1),
+            WEBRTC_VIDEO_CODEC_OK);
+  ASSERT_EQ(viewer_2.RegisterEncodeCompleteCallback(&cb_2),
+            WEBRTC_VIDEO_CODEC_OK);
+  ASSERT_EQ(viewer_1.InitEncode(
+                &codec,
+                webrtc::VideoEncoder::Settings(
+                    webrtc::VideoEncoder::Capabilities(false), 2, 1200)),
+            WEBRTC_VIDEO_CODEC_OK);
+  ASSERT_EQ(viewer_2.InitEncode(
+                &codec,
+                webrtc::VideoEncoder::Settings(
+                    webrtc::VideoEncoder::Capabilities(false), 2, 1200)),
+            WEBRTC_VIDEO_CODEC_OK);
+  for (int i = 0; i < 20; ++i) {
+    webrtc::VideoFrame frame = webrtc::VideoFrame::Builder()
+        .set_video_frame_buffer(native_a)
+        .set_timestamp_us(static_cast<int64_t>(i + 1) * 50'000)
+        .set_rtp_timestamp(static_cast<uint32_t>(i + 1) * 4'500)
+        .build();
+    ASSERT_EQ(viewer_1.Encode(frame, nullptr), WEBRTC_VIDEO_CODEC_OK);
+    ASSERT_EQ(viewer_2.Encode(frame, nullptr), WEBRTC_VIDEO_CODEC_OK);
+    Sleep(5);
+  }
+  EXPECT_EQ(viewer_1.Release(), WEBRTC_VIDEO_CODEC_OK);
+  EXPECT_EQ(viewer_2.Release(), WEBRTC_VIDEO_CODEC_OK);
+  EXPECT_GT(cb_1.frames.load(), 0);
+  EXPECT_GT(cb_2.frames.load(), 0);
+
+  // 4. Rotated D3D11 native frame falls back safely via ToI420().
+  auto rotated_native = webrtc::make_ref_counted<TestD3D11TextureBuffer>(
+      device_a, ctx_a, tex_a, 1280, 720, 90);
+  MfH264Encoder rot_encoder(true, "hw-d3d11-rotated");
+  RecordingCallback rot_cb;
+  webrtc::VideoCodec rot_codec = codec;
+  rot_codec.width = 720;
+  rot_codec.height = 1280;
+  ASSERT_EQ(rot_encoder.RegisterEncodeCompleteCallback(&rot_cb),
+            WEBRTC_VIDEO_CODEC_OK);
+  ASSERT_EQ(rot_encoder.InitEncode(
+                &rot_codec,
+                webrtc::VideoEncoder::Settings(
+                    webrtc::VideoEncoder::Capabilities(false), 2, 1200)),
+            WEBRTC_VIDEO_CODEC_OK);
+  for (int i = 0; i < 15 && rot_cb.frames.load() == 0; ++i) {
+    webrtc::VideoFrame frame = webrtc::VideoFrame::Builder()
+        .set_video_frame_buffer(rotated_native)
+        .set_timestamp_us(static_cast<int64_t>(i + 1) * 50'000)
+        .set_rtp_timestamp(static_cast<uint32_t>(i + 1) * 4'500)
+        .build();
+    ASSERT_EQ(rot_encoder.Encode(frame, nullptr), WEBRTC_VIDEO_CODEC_OK);
+    Sleep(5);
+  }
+  const MfH264RuntimeDiagnostics rot_diag = rot_encoder.GetRuntimeDiagnostics();
+  EXPECT_GT(rotated_native->to_i420_calls.load(), 0);
+  EXPECT_EQ(rot_diag.d3d11_zero_copy_frames, 0u);
+  EXPECT_GT(rot_diag.cpu_fallback_frames, 0u);
+  EXPECT_EQ(rot_encoder.Release(), WEBRTC_VIDEO_CODEC_OK);
+  EXPECT_GT(rot_cb.frames.load(), 0);
 }
 
 }  // namespace

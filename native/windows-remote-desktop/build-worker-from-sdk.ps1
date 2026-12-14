@@ -54,7 +54,6 @@ $WindowsSdkLib = Join-Path $WindowsSdkRoot "Lib\$WindowsSdk"
 if (-not (Test-Path -LiteralPath $WindowsSdkLib -PathType Container)) {
   throw "SDK Windows Kit is not installed: $WindowsSdk"
 }
-$DriverKitBin = (& (Join-Path $RepositoryRoot 'scripts\resolve-windows-driver-kit.ps1')).Trim()
 
 $Compiler = Join-Path $SdkRoot 'toolchain\bin\clang-cl.exe'
 $Linker = Join-Path $SdkRoot 'toolchain\bin\lld-link.exe'
@@ -350,6 +349,7 @@ try {
     ).Replace('-', '').ToLowerInvariant()
   } finally { $SignerHasher.Dispose() }
 
+  $DriverKitBin = (& (Join-Path $RepositoryRoot 'scripts\resolve-windows-driver-kit.ps1')).Trim()
   $ThirdPartyNotices = Join-Path $SdkRoot 'THIRD_PARTY_NOTICES.webrtc.md'
   $VirtualDisplayBuild = Join-Path (Split-Path -Parent $SourceDirectory) 'windows-virtual-display\build-virtual-display.ps1'
   $VirtualDisplayPackage = Join-Path $ArtifactRoot 'virtual-display-package'

@@ -1,6 +1,7 @@
 #include "third_party/imcodes_remote_desktop/mf_h264_encoder.h"
 
 #include <codecapi.h>
+#include <d3d11_4.h>
 #include <mferror.h>
 
 #include <algorithm>
@@ -8,6 +9,7 @@
 #include <chrono>
 #include <cstring>
 #include <iterator>
+#include <memory>
 #include <set>
 #include <thread>
 #include <unordered_map>
@@ -149,6 +151,181 @@ VARIANT BoolVariant(bool value) {
   variant.boolVal = value ? VARIANT_TRUE : VARIANT_FALSE;
   return variant;
 }
+
+// {4B2E3C9A-7E1D-4D4B-9C1B-2E57A6D41801}
+constexpr GUID kNv12SampleLeaseGuid = {
+    0x4b2e3c9a, 0x7e1d, 0x4d4b,
+    {0x9c, 0x1b, 0x2e, 0x57, 0xa6, 0xd4, 0x18, 0x01}};
+
+#ifndef D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_16_235
+#define D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_16_235 1
+#endif
+#ifndef D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_0_255
+#define D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_0_255 2
+#endif
+
+}  // namespace
+
+class Nv12GpuPool final
+    : public std::enable_shared_from_this<Nv12GpuPool> {
+ public:
+  static constexpr size_t kMaxSlots = 8;
+  static constexpr size_t kUnpooledSlot = static_cast<size_t>(-1);
+
+  struct AcquiredSlot {
+    ComPtr<ID3D11Texture2D> texture;
+    ComPtr<ID3D11VideoProcessorOutputView> output_view;
+    size_t slot_index = kUnpooledSlot;
+    uint64_t generation = 0;
+  };
+
+  AcquiredSlot Acquire(ID3D11Device* device,
+                       ID3D11VideoDevice* video_device,
+                       ID3D11VideoProcessorEnumerator* vp_enum,
+                       int width,
+                       int height) {
+    const int even_width = width & ~1;
+    const int even_height = height & ~1;
+    if (!device || !video_device || !vp_enum || even_width < 2 ||
+        even_height < 2) {
+      return {};
+    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (device_.Get() != device || width_ != even_width ||
+        height_ != even_height) {
+      slots_.clear();
+      device_ = device;
+      width_ = even_width;
+      height_ = even_height;
+      ++generation_;
+    }
+    for (size_t index = 0; index < slots_.size(); ++index) {
+      if (!slots_[index].in_use && slots_[index].texture &&
+          slots_[index].output_view) {
+        slots_[index].in_use = true;
+        return {slots_[index].texture, slots_[index].output_view, index,
+                generation_};
+      }
+    }
+    ComPtr<ID3D11Texture2D> texture;
+    ComPtr<ID3D11VideoProcessorOutputView> output_view;
+    if (!CreateSlotResources(device, video_device, vp_enum, even_width,
+                             even_height, &texture, &output_view)) {
+      return {};
+    }
+    if (slots_.size() < kMaxSlots) {
+      slots_.push_back({texture, output_view, true});
+      return {std::move(texture), std::move(output_view), slots_.size() - 1,
+              generation_};
+    }
+    return {std::move(texture), std::move(output_view), kUnpooledSlot,
+            generation_};
+  }
+
+  void ReleaseSlot(size_t slot_index, uint64_t generation) {
+    if (slot_index == kUnpooledSlot) return;
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (generation != generation_ || slot_index >= slots_.size()) return;
+    slots_[slot_index].in_use = false;
+  }
+
+ private:
+  struct Slot {
+    ComPtr<ID3D11Texture2D> texture;
+    ComPtr<ID3D11VideoProcessorOutputView> output_view;
+    bool in_use = false;
+  };
+
+  static bool CreateSlotResources(
+      ID3D11Device* device,
+      ID3D11VideoDevice* video_device,
+      ID3D11VideoProcessorEnumerator* vp_enum,
+      int width,
+      int height,
+      ComPtr<ID3D11Texture2D>* out_texture,
+      ComPtr<ID3D11VideoProcessorOutputView>* out_view) {
+    D3D11_TEXTURE2D_DESC desc{};
+    desc.Width = static_cast<UINT>(width);
+    desc.Height = static_cast<UINT>(height);
+    desc.MipLevels = 1;
+    desc.ArraySize = 1;
+    desc.Format = DXGI_FORMAT_NV12;
+    desc.SampleDesc.Count = 1;
+    desc.Usage = D3D11_USAGE_DEFAULT;
+    desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+    desc.CPUAccessFlags = 0;
+    desc.MiscFlags = 0;
+    ComPtr<ID3D11Texture2D> texture;
+    if (FAILED(device->CreateTexture2D(&desc, nullptr, &texture))) {
+      return false;
+    }
+    D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC view_desc{};
+    view_desc.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2D;
+    view_desc.Texture2D.MipSlice = 0;
+    ComPtr<ID3D11VideoProcessorOutputView> view;
+    if (FAILED(video_device->CreateVideoProcessorOutputView(
+            texture.Get(), vp_enum, &view_desc, &view))) {
+      return false;
+    }
+    *out_texture = std::move(texture);
+    *out_view = std::move(view);
+    return true;
+  }
+
+  std::mutex mutex_;
+  ComPtr<ID3D11Device> device_;
+  int width_ = 0;
+  int height_ = 0;
+  uint64_t generation_ = 0;
+  std::vector<Slot> slots_;
+};
+
+namespace {
+
+class Nv12SampleLease final : public IUnknown {
+ public:
+  Nv12SampleLease(std::weak_ptr<Nv12GpuPool> pool,
+                  size_t slot_index,
+                  uint64_t generation)
+      : pool_(std::move(pool)),
+        slot_index_(slot_index),
+        generation_(generation) {}
+
+  HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid,
+                                           void** ppv_object) override {
+    if (!ppv_object) return E_POINTER;
+    if (riid == IID_IUnknown) {
+      *ppv_object = static_cast<IUnknown*>(this);
+      AddRef();
+      return S_OK;
+    }
+    *ppv_object = nullptr;
+    return E_NOINTERFACE;
+  }
+
+  ULONG STDMETHODCALLTYPE AddRef() override {
+    return ref_count_.fetch_add(1, std::memory_order_relaxed) + 1;
+  }
+
+  ULONG STDMETHODCALLTYPE Release() override {
+    const ULONG next =
+        ref_count_.fetch_sub(1, std::memory_order_acq_rel) - 1;
+    if (next == 0) delete this;
+    return next;
+  }
+
+ private:
+  ~Nv12SampleLease() {
+    if (auto pool = pool_.lock()) {
+      pool->ReleaseSlot(slot_index_, generation_);
+    }
+  }
+
+  std::atomic<ULONG> ref_count_{1};
+  std::weak_ptr<Nv12GpuPool> pool_;
+  const size_t slot_index_;
+  const uint64_t generation_;
+};
 
 }  // namespace
 
@@ -296,10 +473,15 @@ int MfH264Encoder::InitEncodeLocked(const webrtc::VideoCodec* codec_settings,
   }
   transform_.Reset();
   video_processor_.Reset();
+  ResetD3D11PipelineLocked();
   scaled_i420_ = nullptr;
   codec_api_.Reset();
   event_generator_.Reset();
   pending_.clear();
+  mft_d3d11_aware_ = false;
+  d3d11_zero_copy_disqualified_ = false;
+  d3d11_zero_copy_frames_ = 0;
+  cpu_fallback_frames_ = 0;
   async_input_requests_ = 0;
   async_output_events_ = 0;
   hardware_stall_polls_ = 0;
@@ -387,6 +569,7 @@ int32_t MfH264Encoder::Release() {
   event_generator_.Reset();
   transform_.Reset();
   video_processor_.Reset();
+  ResetD3D11PipelineLocked();
   scaled_i420_ = nullptr;
   async_input_requests_ = 0;
   async_output_events_ = 0;
@@ -399,6 +582,7 @@ int32_t MfH264Encoder::Release() {
   async_drain_complete_ = false;
   initialized_ = false;
   hardware_ = false;
+  mft_d3d11_aware_ = false;
   async_ = false;
   reconfigure_pending_ = false;
   last_encoded_timestamp_us_ = 0;
@@ -412,10 +596,11 @@ int32_t MfH264Encoder::Encode(
   std::lock_guard<std::mutex> lock(mutex_);
   if (!initialized_ || !transform_ || !callback_)
     return WEBRTC_VIDEO_CODEC_UNINITIALIZED;
-  const auto i420 = frame.video_frame_buffer()->ToI420();
-  if (!i420 || i420->width() != source_width_ ||
-      i420->height() != source_height_)
+  const auto& buffer = frame.video_frame_buffer();
+  if (!buffer || buffer->width() != source_width_ ||
+      buffer->height() != source_height_) {
     return WEBRTC_VIDEO_CODEC_ERR_PARAMETER;
+  }
   if (reconfigure_pending_ && !Reconfigure())
     return WEBRTC_VIDEO_CODEC_ERROR;
   const int64_t frame_timestamp_us = frame.timestamp_us();
@@ -469,12 +654,55 @@ int32_t MfH264Encoder::Encode(
   const int64_t sample_time = frame.timestamp_us() * 10;
   const int64_t sample_duration = 10'000'000LL / std::max(1, fps_);
   ComPtr<IMFSample> sample;
+  D3D11TextureBufferInterface* d3d11_native = nullptr;
+  if (buffer->type() == webrtc::VideoFrameBuffer::Type::kNative &&
+      buffer->storage_representation() == kD3D11TextureBufferStorageTag) {
+    d3d11_native = static_cast<D3D11TextureBufferInterface*>(buffer.get());
+  }
+
+  bool used_d3d11_zero_copy = false;
   const int64_t conversion_start_us = SteadyNowUs();
-  const bool converted = ConvertFrame(*i420, sample_time, sample_duration,
-                                      sample.ReleaseAndGetAddressOf());
+  if (d3d11_native && d3d11_native->rotation_degrees() == 0 &&
+      EnsureD3D11PipelineForFrameLocked(*d3d11_native)) {
+    bool device_lost = false;
+    if (ConvertD3D11FrameLocked(*d3d11_native, sample_time, sample_duration,
+                                sample.ReleaseAndGetAddressOf(),
+                                &device_lost)) {
+      used_d3d11_zero_copy = true;
+    } else {
+      ResetD3D11PipelineLocked();
+      if (!device_lost) d3d11_zero_copy_disqualified_ = true;
+      if (!RebindHardwareWithoutD3D11Locked() &&
+          !FallbackToSoftware("hardware MFT failed after D3D11 conversion")) {
+        return WEBRTC_VIDEO_CODEC_ERROR;
+      }
+      requested_keyframe = true;
+      RequestKeyFrame();
+    }
+  }
+  if (!used_d3d11_zero_copy) {
+    const auto i420 = buffer->ToI420();
+    if (!i420) {
+      performance_.conversion_us += SteadyNowUs() - conversion_start_us;
+      // If a transient GPU device reset prevented lazy readback of a native
+      // frame, drop cleanly rather than terminating the codec or blacklisting HW.
+      return d3d11_native ? WEBRTC_VIDEO_CODEC_OK
+                          : WEBRTC_VIDEO_CODEC_ERR_PARAMETER;
+    }
+    if (i420->width() != source_width_ || i420->height() != source_height_) {
+      performance_.conversion_us += SteadyNowUs() - conversion_start_us;
+      return WEBRTC_VIDEO_CODEC_ERR_PARAMETER;
+    }
+    const bool converted = ConvertFrame(*i420, sample_time, sample_duration,
+                                        sample.ReleaseAndGetAddressOf());
+    if (!converted) {
+      performance_.conversion_us += SteadyNowUs() - conversion_start_us;
+      return WEBRTC_VIDEO_CODEC_ERROR;
+    }
+  }
   performance_.conversion_us += SteadyNowUs() - conversion_start_us;
-  if (!converted)
-    return WEBRTC_VIDEO_CODEC_ERROR;
+
+  if (!transform_) return WEBRTC_VIDEO_CODEC_ERROR;
   HRESULT hr = S_OK;
   const auto wait_for_async_input = [this](size_t attempts) {
     const int64_t wait_start_us = SteadyNowUs();
@@ -491,6 +719,15 @@ int32_t MfH264Encoder::Encode(
     }
     if (!FallbackToSoftware("stopped granting input"))
       return WEBRTC_VIDEO_CODEC_ERROR;
+    if (used_d3d11_zero_copy) {
+      const auto fallback_i420 = buffer->ToI420();
+      if (!fallback_i420 ||
+          !ConvertFrame(*fallback_i420, sample_time, sample_duration,
+                        sample.ReleaseAndGetAddressOf())) {
+        return WEBRTC_VIDEO_CODEC_ERROR;
+      }
+      used_d3d11_zero_copy = false;
+    }
     requested_keyframe = true;
     RequestKeyFrame();
   }
@@ -513,9 +750,39 @@ int32_t MfH264Encoder::Encode(
       hr = process_input();
     }
   }
+  if (FAILED(hr) && used_d3d11_zero_copy && hardware_) {
+    // Fall back from D3D11 zero-copy to hardware MFT + CPU NV12 first without
+    // poisoning hardware encoding for the process.
+    ResetD3D11PipelineLocked();
+    d3d11_zero_copy_disqualified_ = true;
+    const auto fallback_i420 = buffer->ToI420();
+    if (RebindHardwareWithoutD3D11Locked() && fallback_i420 &&
+        fallback_i420->width() == source_width_ &&
+        fallback_i420->height() == source_height_ &&
+        ConvertFrame(*fallback_i420, sample_time, sample_duration,
+                     sample.ReleaseAndGetAddressOf())) {
+      used_d3d11_zero_copy = false;
+      requested_keyframe = true;
+      RequestKeyFrame();
+      if (async_) {
+        if (!wait_for_async_input(20)) return WEBRTC_VIDEO_CODEC_ERROR;
+        --async_input_requests_;
+      }
+      hr = process_input();
+    }
+  }
   if (FAILED(hr) && hardware_) {
     if (!FallbackToSoftware("ProcessInput failed"))
       return WEBRTC_VIDEO_CODEC_ERROR;
+    if (used_d3d11_zero_copy) {
+      const auto fallback_i420 = buffer->ToI420();
+      if (!fallback_i420 ||
+          !ConvertFrame(*fallback_i420, sample_time, sample_duration,
+                        sample.ReleaseAndGetAddressOf())) {
+        return WEBRTC_VIDEO_CODEC_ERROR;
+      }
+      used_d3d11_zero_copy = false;
+    }
     requested_keyframe = true;
     RequestKeyFrame();
     if (async_) {
@@ -525,6 +792,11 @@ int32_t MfH264Encoder::Encode(
     hr = process_input();
   }
   if (FAILED(hr)) return WEBRTC_VIDEO_CODEC_ERROR;
+  if (used_d3d11_zero_copy)
+    ++d3d11_zero_copy_frames_;
+  else
+    ++cpu_fallback_frames_;
+  PublishDiagnostics();
   hardware_stall_polls_ = 0;
   if (hardware_) {
     if (hardware_inputs_without_output_ == 0)
@@ -583,22 +855,35 @@ void MfH264Encoder::SetRates(const RateControlParameters& parameters) {
   PublishDiagnostics();
 }
 
+bool MfH264Encoder::d3d11_zero_copy_active() const {
+  std::lock_guard<std::mutex> lock(mutex_);
+  return d3d11_zero_copy_active_;
+}
+
 webrtc::VideoEncoder::EncoderInfo MfH264Encoder::GetEncoderInfo() const {
   std::lock_guard<std::mutex> lock(mutex_);
   EncoderInfo info;
   info.implementation_name = hardware_ ? "MediaFoundation-H264-Hardware"
                                        : "MediaFoundation-H264-Software";
   info.is_hardware_accelerated = hardware_;
-  info.supports_native_handle = false;
+  const bool native_supported = hardware_ && mft_d3d11_aware_ &&
+                                !d3d11_zero_copy_disqualified_;
+  info.supports_native_handle = native_supported;
   info.has_trusted_rate_controller = false;
   info.requested_resolution_alignment = 2;
   info.apply_alignment_to_all_simulcast_layers = true;
   info.scaling_settings = ScalingSettings(24, 37, 320 * 180);
-  info.preferred_pixel_formats = {webrtc::VideoFrameBuffer::Type::kI420};
+  if (native_supported) {
+    info.preferred_pixel_formats = {webrtc::VideoFrameBuffer::Type::kNative,
+                                    webrtc::VideoFrameBuffer::Type::kI420};
+  } else {
+    info.preferred_pixel_formats = {webrtc::VideoFrameBuffer::Type::kI420};
+  }
   return info;
 }
 
 bool MfH264Encoder::ActivateTransform(bool hardware) {
+  mft_d3d11_aware_ = false;
   MFT_REGISTER_TYPE_INFO input{MFMediaType_Video, MFVideoFormat_NV12};
   MFT_REGISTER_TYPE_INFO output{MFMediaType_Video, MFVideoFormat_H264};
   const UINT32 flags = hardware
@@ -641,7 +926,367 @@ bool MfH264Encoder::ActivateTransform(bool hardware) {
       }
     }
     attributes->SetUINT32(MF_LOW_LATENCY, TRUE);
+    if (hardware_) {
+      UINT32 d3d11_aware = FALSE;
+      attributes->GetUINT32(MF_SA_D3D11_AWARE, &d3d11_aware);
+      mft_d3d11_aware_ = (d3d11_aware == TRUE);
+    }
   }
+  return true;
+}
+
+void MfH264Encoder::ResetD3D11PipelineLocked() {
+  d3d_vp_.Reset();
+  d3d_vp_enum_.Reset();
+  d3d_video_context_.Reset();
+  d3d_video_device_.Reset();
+  d3d_context_.Reset();
+  d3d_device_.Reset();
+  dxgi_device_manager_.Reset();
+  nv12_gpu_pool_.reset();
+  d3d_reset_token_ = 0;
+  d3d_vp_src_width_ = 0;
+  d3d_vp_src_height_ = 0;
+  d3d_vp_dst_width_ = 0;
+  d3d_vp_dst_height_ = 0;
+  d3d11_zero_copy_active_ = false;
+}
+
+bool MfH264Encoder::EnsureVideoProcessorForDeviceLocked(
+    ID3D11Device* device,
+    ID3D11DeviceContext* context,
+    int source_width,
+    int source_height) {
+  const int dst_width = width_ & ~1;
+  const int dst_height = height_ & ~1;
+  if (!device || !context || source_width <= 0 || source_height <= 0 ||
+      dst_width < 2 || dst_height < 2) {
+    return false;
+  }
+  if (d3d_device_.Get() == device && d3d_context_.Get() == context &&
+      d3d_video_device_ && d3d_video_context_ && d3d_vp_enum_ && d3d_vp_ &&
+      nv12_gpu_pool_ && d3d_vp_src_width_ == source_width &&
+      d3d_vp_src_height_ == source_height && d3d_vp_dst_width_ == dst_width &&
+      d3d_vp_dst_height_ == dst_height) {
+    return true;
+  }
+
+  d3d_vp_.Reset();
+  d3d_vp_enum_.Reset();
+  if (d3d_device_.Get() != device || d3d_context_.Get() != context ||
+      !d3d_video_device_ || !d3d_video_context_) {
+    d3d_video_context_.Reset();
+    d3d_video_device_.Reset();
+    nv12_gpu_pool_.reset();
+    ComPtr<ID3D11Multithread> multithread;
+    if (SUCCEEDED(device->QueryInterface(IID_PPV_ARGS(&multithread))) &&
+        multithread) {
+      multithread->SetMultithreadProtected(TRUE);
+    }
+    if (FAILED(device->QueryInterface(IID_PPV_ARGS(&d3d_video_device_))) ||
+        !d3d_video_device_ ||
+        FAILED(context->QueryInterface(IID_PPV_ARGS(&d3d_video_context_))) ||
+        !d3d_video_context_) {
+      d3d_video_context_.Reset();
+      d3d_video_device_.Reset();
+      return false;
+    }
+    d3d_device_ = device;
+    d3d_context_ = context;
+  }
+
+  D3D11_VIDEO_PROCESSOR_CONTENT_DESC content_desc{};
+  content_desc.InputFrameFormat = D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE;
+  content_desc.InputFrameRate = {static_cast<UINT>(std::max(1, fps_)), 1};
+  content_desc.InputWidth = static_cast<UINT>(source_width);
+  content_desc.InputHeight = static_cast<UINT>(source_height);
+  content_desc.OutputFrameRate = {static_cast<UINT>(std::max(1, fps_)), 1};
+  content_desc.OutputWidth = static_cast<UINT>(dst_width);
+  content_desc.OutputHeight = static_cast<UINT>(dst_height);
+  content_desc.Usage = D3D11_VIDEO_USAGE_OPTIMAL_SPEED;
+  if (FAILED(d3d_video_device_->CreateVideoProcessorEnumerator(
+          &content_desc, &d3d_vp_enum_)) ||
+      !d3d_vp_enum_) {
+    d3d_vp_enum_.Reset();
+    return false;
+  }
+  UINT input_support = 0;
+  UINT output_support = 0;
+  if (FAILED(d3d_vp_enum_->CheckVideoProcessorFormat(
+          DXGI_FORMAT_B8G8R8A8_UNORM, &input_support)) ||
+      !(input_support & D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_INPUT) ||
+      FAILED(d3d_vp_enum_->CheckVideoProcessorFormat(DXGI_FORMAT_NV12,
+                                                     &output_support)) ||
+      !(output_support & D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_OUTPUT)) {
+    d3d_vp_enum_.Reset();
+    return false;
+  }
+  if (FAILED(d3d_video_device_->CreateVideoProcessor(d3d_vp_enum_.Get(), 0,
+                                                     &d3d_vp_)) ||
+      !d3d_vp_) {
+    d3d_vp_.Reset();
+    d3d_vp_enum_.Reset();
+    return false;
+  }
+
+  const RECT src_rect{0, 0, source_width, source_height};
+  const RECT dst_rect{0, 0, dst_width, dst_height};
+  d3d_video_context_->VideoProcessorSetStreamFrameFormat(
+      d3d_vp_.Get(), 0, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE);
+  d3d_video_context_->VideoProcessorSetStreamSourceRect(d3d_vp_.Get(), 0, TRUE,
+                                                        &src_rect);
+  d3d_video_context_->VideoProcessorSetStreamDestRect(d3d_vp_.Get(), 0, TRUE,
+                                                      &dst_rect);
+  d3d_video_context_->VideoProcessorSetOutputTargetRect(d3d_vp_.Get(), TRUE,
+                                                        &dst_rect);
+  D3D11_VIDEO_PROCESSOR_COLOR_SPACE input_cs{};
+  input_cs.Usage = 0;
+  input_cs.RGB_Range = 0;
+  input_cs.YCbCr_Matrix = 1;
+  input_cs.YCbCr_xvYCC = 0;
+  input_cs.Nominal_Range = D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_0_255;
+  d3d_video_context_->VideoProcessorSetStreamColorSpace(d3d_vp_.Get(), 0,
+                                                        &input_cs);
+  D3D11_VIDEO_PROCESSOR_COLOR_SPACE output_cs{};
+  output_cs.Usage = 0;
+  output_cs.RGB_Range = 1;
+  output_cs.YCbCr_Matrix = 1;
+  output_cs.YCbCr_xvYCC = 0;
+  output_cs.Nominal_Range = D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_16_235;
+  d3d_video_context_->VideoProcessorSetOutputColorSpace(d3d_vp_.Get(),
+                                                        &output_cs);
+
+  if (!nv12_gpu_pool_) nv12_gpu_pool_ = std::make_shared<Nv12GpuPool>();
+  d3d_vp_src_width_ = source_width;
+  d3d_vp_src_height_ = source_height;
+  d3d_vp_dst_width_ = dst_width;
+  d3d_vp_dst_height_ = dst_height;
+  return true;
+}
+
+bool MfH264Encoder::BindD3D11PipelineLocked(ID3D11Device* device,
+                                            ID3D11DeviceContext* context,
+                                            int source_width,
+                                            int source_height,
+                                            bool reactivate_transform) {
+  if (!hardware_ || !mft_d3d11_aware_ || d3d11_zero_copy_disqualified_ ||
+      !device || !context) {
+    return false;
+  }
+  if (!EnsureVideoProcessorForDeviceLocked(device, context, source_width,
+                                           source_height)) {
+    return false;
+  }
+  if (!dxgi_device_manager_) {
+    if (FAILED(MFCreateDXGIDeviceManager(&d3d_reset_token_,
+                                         &dxgi_device_manager_)) ||
+        !dxgi_device_manager_) {
+      dxgi_device_manager_.Reset();
+      d3d_reset_token_ = 0;
+      return false;
+    }
+  }
+  if (FAILED(dxgi_device_manager_->ResetDevice(device, d3d_reset_token_))) {
+    return false;
+  }
+
+  if (reactivate_transform) {
+    if (transform_) {
+      transform_->ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
+      transform_->ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0);
+      if (async_)
+        DrainAsyncTransform(500);
+      else
+        DrainOutput();
+      transform_->ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING, 0);
+    }
+    pending_.clear();
+    codec_api_.Reset();
+    event_generator_.Reset();
+    transform_.Reset();
+    async_input_requests_ = 0;
+    async_output_events_ = 0;
+    hardware_stall_polls_ = 0;
+    hardware_encode_attempts_without_output_ = 0;
+    hardware_inputs_without_output_ = 0;
+    hardware_output_stream_changes_ = 0;
+    first_hardware_input_at_ms_ = 0;
+    async_drain_complete_ = false;
+    if (!ActivateTransform(true) || !mft_d3d11_aware_) {
+      return false;
+    }
+    force_keyframe_ = true;
+  }
+
+  // Send MFT_MESSAGE_SET_D3D_MANAGER before setting media types / starting
+  // streaming as required by Media Foundation hardware MFT contracts.
+  const HRESULT set_mgr_hr = transform_->ProcessMessage(
+      MFT_MESSAGE_SET_D3D_MANAGER,
+      reinterpret_cast<ULONG_PTR>(dxgi_device_manager_.Get()));
+  if (FAILED(set_mgr_hr) || !ConfigureTransform()) {
+    return false;
+  }
+  d3d11_zero_copy_active_ = true;
+  return true;
+}
+
+bool MfH264Encoder::RebindHardwareWithoutD3D11Locked() {
+  if (!hardware_ && !prefer_hardware_) return false;
+  if (transform_) {
+    transform_->ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
+    transform_->ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
+    transform_->ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING, 0);
+  }
+  pending_.clear();
+  codec_api_.Reset();
+  event_generator_.Reset();
+  transform_.Reset();
+  async_input_requests_ = 0;
+  async_output_events_ = 0;
+  hardware_stall_polls_ = 0;
+  hardware_encode_attempts_without_output_ = 0;
+  hardware_inputs_without_output_ = 0;
+  hardware_output_stream_changes_ = 0;
+  first_hardware_input_at_ms_ = 0;
+  async_drain_complete_ = false;
+  d3d11_zero_copy_active_ = false;
+  if (!ActivateTransform(true) || !ConfigureTransform()) {
+    transform_.Reset();
+    codec_api_.Reset();
+    event_generator_.Reset();
+    return false;
+  }
+  force_keyframe_ = true;
+  return true;
+}
+
+bool MfH264Encoder::EnsureD3D11PipelineForFrameLocked(
+    const D3D11TextureBufferInterface& frame) {
+  if (!hardware_ || !mft_d3d11_aware_ || d3d11_zero_copy_disqualified_)
+    return false;
+  ID3D11Device* frame_device = frame.d3d11_device();
+  ID3D11DeviceContext* frame_context = frame.d3d11_context();
+  ID3D11Texture2D* frame_texture = frame.d3d11_texture();
+  if (!frame_device || !frame_context || !frame_texture ||
+      frame.texture_width() <= 0 || frame.texture_height() <= 0) {
+    return false;
+  }
+  if (FAILED(frame_device->GetDeviceRemovedReason())) {
+    ResetD3D11PipelineLocked();
+    return false;
+  }
+  if (d3d11_zero_copy_active_ && d3d_device_.Get() == frame_device) {
+    if (EnsureVideoProcessorForDeviceLocked(frame_device, frame_context,
+                                            frame.texture_width(),
+                                            frame.texture_height())) {
+      return true;
+    }
+    ResetD3D11PipelineLocked();
+    d3d11_zero_copy_disqualified_ = true;
+    if (!RebindHardwareWithoutD3D11Locked()) {
+      FallbackToSoftware("hardware MFT failed after VideoProcessor error");
+    }
+    return false;
+  }
+  if (BindD3D11PipelineLocked(frame_device, frame_context,
+                              frame.texture_width(), frame.texture_height(),
+                              /*reactivate_transform=*/true)) {
+    return true;
+  }
+  ResetD3D11PipelineLocked();
+  d3d11_zero_copy_disqualified_ = true;
+  if (!RebindHardwareWithoutD3D11Locked()) {
+    FallbackToSoftware("hardware MFT failed after D3D11 manager error");
+  }
+  return false;
+}
+
+bool MfH264Encoder::ConvertD3D11FrameLocked(
+    const D3D11TextureBufferInterface& frame,
+    int64_t sample_time_100ns,
+    int64_t sample_duration_100ns,
+    IMFSample** output,
+    bool* device_lost) {
+  if (device_lost) *device_lost = false;
+  if (!output || !d3d11_zero_copy_active_ || !d3d_device_ || !d3d_video_device_ ||
+      !d3d_video_context_ || !d3d_vp_enum_ || !d3d_vp_ || !nv12_gpu_pool_) {
+    return false;
+  }
+  *output = nullptr;
+  ID3D11Device* frame_device = frame.d3d11_device();
+  ID3D11Texture2D* frame_texture = frame.d3d11_texture();
+  if (frame_device != d3d_device_.Get() || !frame_texture) return false;
+  if (FAILED(frame_device->GetDeviceRemovedReason())) {
+    if (device_lost) *device_lost = true;
+    return false;
+  }
+
+  Nv12GpuPool::AcquiredSlot nv12_slot = nv12_gpu_pool_->Acquire(
+      d3d_device_.Get(), d3d_video_device_.Get(), d3d_vp_enum_.Get(), width_,
+      height_);
+  if (!nv12_slot.texture || !nv12_slot.output_view) return false;
+
+  D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC input_view_desc{};
+  input_view_desc.FourCC = 0;
+  input_view_desc.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
+  input_view_desc.Texture2D.MipSlice = 0;
+  input_view_desc.Texture2D.ArraySlice = 0;
+  ComPtr<ID3D11VideoProcessorInputView> input_view;
+  HRESULT hr = d3d_video_device_->CreateVideoProcessorInputView(
+      frame_texture, d3d_vp_enum_.Get(), &input_view_desc, &input_view);
+  if (FAILED(hr) || !input_view) {
+    nv12_gpu_pool_->ReleaseSlot(nv12_slot.slot_index, nv12_slot.generation);
+    if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET ||
+        FAILED(frame_device->GetDeviceRemovedReason())) {
+      if (device_lost) *device_lost = true;
+    }
+    return false;
+  }
+
+  D3D11_VIDEO_PROCESSOR_STREAM stream{};
+  stream.Enable = TRUE;
+  stream.pInputSurface = input_view.Get();
+  hr = d3d_video_context_->VideoProcessorBlt(
+      d3d_vp_.Get(), nv12_slot.output_view.Get(), 0, 1, &stream);
+  if (FAILED(hr)) {
+    nv12_gpu_pool_->ReleaseSlot(nv12_slot.slot_index, nv12_slot.generation);
+    if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET ||
+        FAILED(frame_device->GetDeviceRemovedReason())) {
+      if (device_lost) *device_lost = true;
+    }
+    return false;
+  }
+
+  ComPtr<IMFMediaBuffer> media_buffer;
+  hr = MFCreateDXGISurfaceBuffer(__uuidof(ID3D11Texture2D),
+                                 nv12_slot.texture.Get(), 0, FALSE,
+                                 &media_buffer);
+  if (FAILED(hr) || !media_buffer) {
+    nv12_gpu_pool_->ReleaseSlot(nv12_slot.slot_index, nv12_slot.generation);
+    return false;
+  }
+  ComPtr<IMF2DBuffer> buffer_2d;
+  if (SUCCEEDED(media_buffer.As(&buffer_2d)) && buffer_2d) {
+    DWORD contiguous_length = 0;
+    if (SUCCEEDED(buffer_2d->GetContiguousLength(&contiguous_length))) {
+      media_buffer->SetCurrentLength(contiguous_length);
+    }
+  }
+
+  ComPtr<IMFSample> sample;
+  if (FAILED(MFCreateSample(&sample)) ||
+      FAILED(sample->AddBuffer(media_buffer.Get())) ||
+      FAILED(sample->SetSampleTime(sample_time_100ns)) ||
+      FAILED(sample->SetSampleDuration(sample_duration_100ns))) {
+    nv12_gpu_pool_->ReleaseSlot(nv12_slot.slot_index, nv12_slot.generation);
+    return false;
+  }
+
+  ComPtr<IUnknown> lease;
+  lease.Attach(new Nv12SampleLease(nv12_gpu_pool_, nv12_slot.slot_index,
+                                   nv12_slot.generation));
+  sample->SetUnknown(kNv12SampleLeaseGuid, lease.Get());
+  *output = sample.Detach();
   return true;
 }
 
@@ -984,6 +1629,14 @@ bool MfH264Encoder::TryAcceptCompatibleOutputType() {
 }
 
 bool MfH264Encoder::Reconfigure() {
+  ComPtr<ID3D11Device> preserved_d3d_device = d3d_device_;
+  ComPtr<ID3D11DeviceContext> preserved_d3d_context = d3d_context_;
+  const bool had_d3d11_pipeline = d3d11_zero_copy_active_;
+  const int preserved_src_width =
+      d3d_vp_src_width_ > 0 ? d3d_vp_src_width_ : source_width_;
+  const int preserved_src_height =
+      d3d_vp_src_height_ > 0 ? d3d_vp_src_height_ : source_height_;
+
   if (transform_) {
     transform_->ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
     transform_->ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
@@ -999,6 +1652,7 @@ bool MfH264Encoder::Reconfigure() {
   event_generator_.Reset();
   transform_.Reset();
   video_processor_.Reset();
+  ResetD3D11PipelineLocked();
   scaled_i420_ = nullptr;
   async_input_requests_ = 0;
   async_output_events_ = 0;
@@ -1015,11 +1669,24 @@ bool MfH264Encoder::Reconfigure() {
   const bool attempted_hardware =
       ShouldAttemptHardwareEncoder(prefer_hardware_, hardware_disqualified_);
   initialized_ = attempted_hardware && ConfigureEncoderForQualityLocked(true);
+  if (initialized_ && hardware_ && had_d3d11_pipeline &&
+      preserved_d3d_device && preserved_d3d_context && mft_d3d11_aware_ &&
+      !d3d11_zero_copy_disqualified_) {
+    if (!BindD3D11PipelineLocked(preserved_d3d_device.Get(),
+                                 preserved_d3d_context.Get(),
+                                 preserved_src_width, preserved_src_height,
+                                 /*reactivate_transform=*/true)) {
+      ResetD3D11PipelineLocked();
+      d3d11_zero_copy_disqualified_ = true;
+      initialized_ = RebindHardwareWithoutD3D11Locked();
+    }
+  }
   if (!initialized_) {
     if (attempted_hardware) {
       hardware_disqualified_ = true;
       DisqualifyHardwareEncoderForProcess();
     }
+    ResetD3D11PipelineLocked();
     codec_api_.Reset();
     transform_.Reset();
     video_processor_.Reset();
@@ -1055,6 +1722,8 @@ bool MfH264Encoder::FallbackToSoftware(const char* reason) {
   event_generator_.Reset();
   transform_.Reset();
   video_processor_.Reset();
+  ResetD3D11PipelineLocked();
+  mft_d3d11_aware_ = false;
   scaled_i420_ = nullptr;
   async_input_requests_ = 0;
   async_output_events_ = 0;
@@ -1253,8 +1922,11 @@ void MfH264Encoder::RequestKeyFrame() {
 
 void MfH264Encoder::PublishDiagnostics() const {
   diagnostics_ = {
-      initialized_, hardware_, quality_.id, width_, height_, fps_,
-      bitrate_bps_,
+      initialized_,           hardware_,
+      quality_.id,            width_,
+      height_,                fps_,
+      bitrate_bps_,           d3d11_zero_copy_active_,
+      d3d11_zero_copy_frames_, cpu_fallback_frames_,
   };
   std::lock_guard lock(g_diagnostics_mutex);
   g_diagnostics = diagnostics_;

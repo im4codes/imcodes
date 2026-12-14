@@ -3,6 +3,7 @@
 #include "third_party/imcodes_remote_desktop/brand_logo_generated.h"
 
 #include <d3d11.h>
+#include <d3d11_4.h>
 #include <dxgi1_2.h>
 #include <shellscalingapi.h>
 
@@ -154,7 +155,251 @@ libyuv::RotationMode LibyuvRotation(int degrees) {
   }
 }
 
+Microsoft::WRL::ComPtr<ID3D11Texture2D> CreateVramBgraTexture(
+    ID3D11Device* device,
+    UINT width,
+    UINT height) {
+  if (!device || width == 0 || height == 0) return nullptr;
+  D3D11_TEXTURE2D_DESC desc{};
+  desc.Width = width;
+  desc.Height = height;
+  desc.MipLevels = 1;
+  desc.ArraySize = 1;
+  desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+  desc.SampleDesc.Count = 1;
+  desc.Usage = D3D11_USAGE_DEFAULT;
+  desc.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
+  desc.CPUAccessFlags = 0;
+  desc.MiscFlags = 0;
+  Microsoft::WRL::ComPtr<ID3D11Texture2D> texture;
+  if (FAILED(device->CreateTexture2D(&desc, nullptr, &texture))) return nullptr;
+  return texture;
+}
+
+Microsoft::WRL::ComPtr<ID3D11Texture2D> CreateStagingBgraTexture(
+    ID3D11Device* device,
+    UINT width,
+    UINT height) {
+  if (!device || width == 0 || height == 0) return nullptr;
+  D3D11_TEXTURE2D_DESC desc{};
+  desc.Width = width;
+  desc.Height = height;
+  desc.MipLevels = 1;
+  desc.ArraySize = 1;
+  desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+  desc.SampleDesc.Count = 1;
+  desc.Usage = D3D11_USAGE_STAGING;
+  desc.BindFlags = 0;
+  desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+  desc.MiscFlags = 0;
+  Microsoft::WRL::ComPtr<ID3D11Texture2D> staging;
+  if (FAILED(device->CreateTexture2D(&desc, nullptr, &staging))) return nullptr;
+  return staging;
+}
+
+webrtc::scoped_refptr<webrtc::I420BufferInterface> ConvertMappedBgraToI420(
+    ID3D11DeviceContext* context,
+    ID3D11Texture2D* staging,
+    ID3D11Texture2D* source,
+    int tex_width,
+    int tex_height,
+    int rotation_degrees) {
+  if (!context || !staging || !source || tex_width <= 0 || tex_height <= 0) {
+    return nullptr;
+  }
+  context->CopyResource(staging, source);
+  D3D11_MAPPED_SUBRESOURCE mapped{};
+  if (FAILED(context->Map(staging, 0, D3D11_MAP_READ, 0, &mapped)) ||
+      !mapped.pData) {
+    return nullptr;
+  }
+  auto raw = webrtc::I420Buffer::Create(tex_width, tex_height);
+  if (!raw) {
+    context->Unmap(staging, 0);
+    return nullptr;
+  }
+  const int converted = libyuv::ARGBToI420(
+      static_cast<const uint8_t*>(mapped.pData),
+      static_cast<int>(mapped.RowPitch), raw->MutableDataY(), raw->StrideY(),
+      raw->MutableDataU(), raw->StrideU(), raw->MutableDataV(), raw->StrideV(),
+      tex_width, tex_height);
+  context->Unmap(staging, 0);
+  if (converted != 0) return nullptr;
+  if (rotation_degrees == 0) return raw;
+  const bool swap = rotation_degrees == 90 || rotation_degrees == 270;
+  auto rotated = webrtc::I420Buffer::Create(swap ? tex_height : tex_width,
+                                            swap ? tex_width : tex_height);
+  if (!rotated ||
+      libyuv::I420Rotate(raw->DataY(), raw->StrideY(), raw->DataU(),
+                         raw->StrideU(), raw->DataV(), raw->StrideV(),
+                         rotated->MutableDataY(), rotated->StrideY(),
+                         rotated->MutableDataU(), rotated->StrideU(),
+                         rotated->MutableDataV(), rotated->StrideV(), tex_width,
+                         tex_height, LibyuvRotation(rotation_degrees)) != 0) {
+    return nullptr;
+  }
+  return rotated;
+}
+
 }  // namespace
+
+D3D11TexturePool::AcquiredSlot D3D11TexturePool::Acquire(ID3D11Device* device,
+                                                         UINT width,
+                                                         UINT height) {
+  if (!device || width == 0 || height == 0) return {};
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (device_.Get() != device || width_ != width || height_ != height) {
+    slots_.clear();
+    device_ = device;
+    width_ = width;
+    height_ = height;
+    ++generation_;
+  }
+  for (size_t index = 0; index < slots_.size(); ++index) {
+    if (!slots_[index].in_use && slots_[index].texture) {
+      slots_[index].in_use = true;
+      return {slots_[index].texture, index, generation_};
+    }
+  }
+  if (slots_.size() < kMaxPoolSlots) {
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> created =
+        CreateVramBgraTexture(device, width, height);
+    if (!created) return {};
+    slots_.push_back({created, true});
+    return {std::move(created), slots_.size() - 1, generation_};
+  }
+  Microsoft::WRL::ComPtr<ID3D11Texture2D> overflow =
+      CreateVramBgraTexture(device, width, height);
+  if (!overflow) return {};
+  return {std::move(overflow), kUnpooledSlot, generation_};
+}
+
+void D3D11TexturePool::ReleaseSlot(size_t slot_index, uint64_t generation) {
+  if (slot_index == kUnpooledSlot) return;
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (generation != generation_ || slot_index >= slots_.size()) return;
+  slots_[slot_index].in_use = false;
+}
+
+size_t D3D11TexturePool::PoolSize() const {
+  std::lock_guard<std::mutex> lock(mutex_);
+  return slots_.size();
+}
+
+size_t D3D11TexturePool::ActiveInUseCount() const {
+  std::lock_guard<std::mutex> lock(mutex_);
+  size_t active = 0;
+  for (const auto& slot : slots_) {
+    if (slot.in_use) ++active;
+  }
+  return active;
+}
+
+uint64_t D3D11TexturePool::Generation() const {
+  std::lock_guard<std::mutex> lock(mutex_);
+  return generation_;
+}
+
+webrtc::scoped_refptr<webrtc::I420BufferInterface>
+D3D11TexturePool::ReadbackToI420(ID3D11Device* device,
+                                 ID3D11DeviceContext* context,
+                                 ID3D11Texture2D* texture,
+                                 int tex_width,
+                                 int tex_height,
+                                 int rotation_degrees) {
+  if (!device || !context || !texture || tex_width <= 0 || tex_height <= 0) {
+    return nullptr;
+  }
+  std::lock_guard<std::mutex> lock(staging_mutex_);
+  const UINT w = static_cast<UINT>(tex_width);
+  const UINT h = static_cast<UINT>(tex_height);
+  if (!lazy_staging_ || lazy_staging_device_.Get() != device ||
+      lazy_staging_width_ != w || lazy_staging_height_ != h) {
+    lazy_staging_ = CreateStagingBgraTexture(device, w, h);
+    lazy_staging_device_ = lazy_staging_ ? device : nullptr;
+    lazy_staging_width_ = lazy_staging_ ? w : 0;
+    lazy_staging_height_ = lazy_staging_ ? h : 0;
+  }
+  return ConvertMappedBgraToI420(context, lazy_staging_.Get(), texture,
+                                 tex_width, tex_height, rotation_degrees);
+}
+
+webrtc::scoped_refptr<D3D11TextureVideoFrameBuffer>
+D3D11TextureVideoFrameBuffer::Create(
+    Microsoft::WRL::ComPtr<ID3D11Device> device,
+    Microsoft::WRL::ComPtr<ID3D11DeviceContext> context,
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> texture,
+    int tex_width,
+    int tex_height,
+    int rotation_degrees,
+    std::shared_ptr<D3D11TexturePool> pool,
+    size_t slot_index,
+    uint64_t pool_generation) {
+  if (!device || !context || !texture || tex_width <= 0 || tex_height <= 0) {
+    return nullptr;
+  }
+  return webrtc::scoped_refptr<D3D11TextureVideoFrameBuffer>(
+      new webrtc::RefCountedObject<D3D11TextureVideoFrameBuffer>(
+          std::move(device), std::move(context), std::move(texture), tex_width,
+          tex_height, rotation_degrees, std::move(pool), slot_index,
+          pool_generation));
+}
+
+D3D11TextureVideoFrameBuffer::D3D11TextureVideoFrameBuffer(
+    Microsoft::WRL::ComPtr<ID3D11Device> device,
+    Microsoft::WRL::ComPtr<ID3D11DeviceContext> context,
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> texture,
+    int tex_width,
+    int tex_height,
+    int rotation_degrees,
+    std::shared_ptr<D3D11TexturePool> pool,
+    size_t slot_index,
+    uint64_t pool_generation)
+    : device_(std::move(device)),
+      context_(std::move(context)),
+      texture_(std::move(texture)),
+      tex_width_(tex_width),
+      tex_height_(tex_height),
+      rotation_degrees_(rotation_degrees),
+      pool_(std::move(pool)),
+      slot_index_(slot_index),
+      pool_generation_(pool_generation) {}
+
+D3D11TextureVideoFrameBuffer::~D3D11TextureVideoFrameBuffer() {
+  texture_.Reset();
+  context_.Reset();
+  device_.Reset();
+  if (pool_) pool_->ReleaseSlot(slot_index_, pool_generation_);
+}
+
+int D3D11TextureVideoFrameBuffer::width() const {
+  return (rotation_degrees_ == 90 || rotation_degrees_ == 270) ? tex_height_
+                                                               : tex_width_;
+}
+
+int D3D11TextureVideoFrameBuffer::height() const {
+  return (rotation_degrees_ == 90 || rotation_degrees_ == 270) ? tex_width_
+                                                               : tex_height_;
+}
+
+webrtc::scoped_refptr<webrtc::I420BufferInterface>
+D3D11TextureVideoFrameBuffer::ToI420() {
+  std::lock_guard<std::mutex> lock(i420_mutex_);
+  if (cached_i420_) return cached_i420_;
+  if (pool_) {
+    cached_i420_ = pool_->ReadbackToI420(device_.Get(), context_.Get(),
+                                         texture_.Get(), tex_width_,
+                                         tex_height_, rotation_degrees_);
+  } else {
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> staging =
+        CreateStagingBgraTexture(device_.Get(), static_cast<UINT>(tex_width_),
+                                 static_cast<UINT>(tex_height_));
+    cached_i420_ = ConvertMappedBgraToI420(context_.Get(), staging.Get(),
+                                           texture_.Get(), tex_width_,
+                                           tex_height_, rotation_degrees_);
+  }
+  return cached_i420_;
+}
 
 /**
  * The resolutions a display's driver actually offers, deduplicated across
@@ -387,6 +632,10 @@ bool DxgiDesktopSource::InitializeDuplication() {
                                  levels, ARRAYSIZE(levels), D3D11_SDK_VERSION,
                                  &device_, &selected_level, &context_);
   if (FAILED(hr)) return false;
+  Microsoft::WRL::ComPtr<ID3D11Multithread> multithread;
+  if (SUCCEEDED(device_.As(&multithread)) && multithread) {
+    multithread->SetMultithreadProtected(TRUE);
+  }
   Microsoft::WRL::ComPtr<IDXGIOutput> output;
   if (FAILED(selected_adapter->EnumOutputs(display_.output_index, &output)))
     return false;
@@ -399,7 +648,7 @@ bool DxgiDesktopSource::InitializeDuplication() {
 }
 
 void DxgiDesktopSource::ResetDuplication() {
-  staging_.Reset();
+  texture_pool_.reset();
   duplication_.Reset();
   context_.Reset();
   device_.Reset();
@@ -546,14 +795,6 @@ void DxgiDesktopSource::CaptureLoop() {
 }
 
 bool DxgiDesktopSource::ReuseLastFrameAfterWait() {
-  if constexpr (kEmbedRemoteCursorInVideo) {
-    const CursorSnapshot cursor = ReadCursorSnapshot();
-    if (cursor.available &&
-        CursorSnapshotChanged(last_cursor_snapshot_, cursor) &&
-        BroadcastStagingFrame()) {
-      return true;
-    }
-  }
   // A completely static desktop may not yield another DXGI frame for a long
   // time. Re-submit the last immutable buffer at a bounded cadence so an
   // upstream PLI/keyframe request can recover without turning capture into a
@@ -566,97 +807,88 @@ bool DxgiDesktopSource::ReuseLastFrameAfterWait() {
 }
 
 bool DxgiDesktopSource::CaptureOne(CaptureWaitPolicy wait_policy) {
-  DXGI_OUTDUPL_FRAME_INFO frame_info{};
-  Microsoft::WRL::ComPtr<IDXGIResource> resource;
-  const HRESULT acquired =
-      duplication_->AcquireNextFrame(16, &frame_info, &resource);
-  const CaptureAcquireAction acquire_action =
-      ClassifyCaptureAcquireResult(acquired);
-  if (acquire_action == CaptureAcquireAction::kWait) {
-    last_capture_waited_ = true;
-    // A GDI recovery probe starts with the fallback's last_frame_. Reusing it
-    // here would falsely declare DXGI recovered and then freeze the session on
-    // that immutable GDI image. Only the ordinary active-DXGI path may reuse a
-    // cached frame while Desktop Duplication reports no desktop change.
-    if (!CanReuseCaptureFrameAfterWait(
-            wait_policy, has_dxgi_desktop_frame_ && last_frame_ != nullptr)) {
+  D3D11TexturePool::AcquiredSlot acquired_slot;
+  D3D11_TEXTURE2D_DESC desc{};
+  {
+    DXGI_OUTDUPL_FRAME_INFO frame_info{};
+    Microsoft::WRL::ComPtr<IDXGIResource> resource;
+    const HRESULT acquired =
+        duplication_->AcquireNextFrame(16, &frame_info, &resource);
+    const CaptureAcquireAction acquire_action =
+        ClassifyCaptureAcquireResult(acquired);
+    if (acquire_action == CaptureAcquireAction::kWait) {
+      last_capture_waited_ = true;
+      // A GDI recovery probe starts with the fallback's last_frame_. Reusing it
+      // here would falsely declare DXGI recovered and then freeze the session
+      // on that immutable GDI image. Only the ordinary active-DXGI path may
+      // reuse a cached frame while Desktop Duplication reports no desktop
+      // change.
+      if (!CanReuseCaptureFrameAfterWait(
+              wait_policy, has_dxgi_desktop_frame_ && last_frame_ != nullptr)) {
+        return false;
+      }
+      return ReuseLastFrameAfterWait();
+    }
+    if (acquire_action == CaptureAcquireAction::kReset) {
+      ResetDuplication();
       return false;
     }
-    return ReuseLastFrameAfterWait();
-  }
-  if (acquire_action == CaptureAcquireAction::kReset) {
-    ResetDuplication();
-    return false;
-  }
-  if (acquire_action != CaptureAcquireAction::kFrame) return false;
-  struct ReleaseFrame {
-    IDXGIOutputDuplication* duplication;
-    ~ReleaseFrame() { duplication->ReleaseFrame(); }
-  } release{duplication_.Get()};
+    if (acquire_action != CaptureAcquireAction::kFrame) return false;
+    struct ReleaseFrame {
+      IDXGIOutputDuplication* duplication;
+      ~ReleaseFrame() { duplication->ReleaseFrame(); }
+    } release{duplication_.Get()};
 
-  if (!ConsumeFrameMetadata(frame_info)) return false;
+    if (!ConsumeFrameMetadata(frame_info)) return false;
 
-  const DxgiAcquiredFrameAction frame_action = ClassifyDxgiAcquiredFrame(
-      frame_info.LastPresentTime.QuadPart, wait_policy,
-      has_dxgi_desktop_frame_ && last_frame_ != nullptr);
-  if (frame_action == DxgiAcquiredFrameAction::kWaitForDesktopImage) {
-    last_capture_waited_ = true;
-    return false;
-  }
-  if (frame_action == DxgiAcquiredFrameAction::kReuseLastFrame) {
-    last_capture_waited_ = true;
-    return ReuseLastFrameAfterWait();
-  }
-
-  Microsoft::WRL::ComPtr<ID3D11Texture2D> texture;
-  if (FAILED(resource.As(&texture))) return false;
-  D3D11_TEXTURE2D_DESC desc{};
-  texture->GetDesc(&desc);
-  if (desc.Width == 0 || desc.Height == 0 ||
-      desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM) {
-    return false;
-  }
-  if (!staging_ || surface_width_ != desc.Width ||
-      surface_height_ != desc.Height) {
-    D3D11_TEXTURE2D_DESC staging_desc = desc;
-    staging_desc.BindFlags = 0;
-    staging_desc.MiscFlags = 0;
-    staging_desc.Usage = D3D11_USAGE_STAGING;
-    staging_desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-    staging_desc.ArraySize = 1;
-    staging_desc.MipLevels = 1;
-    staging_desc.SampleDesc.Count = 1;
-    if (FAILED(device_->CreateTexture2D(&staging_desc, nullptr, &staging_)))
+    const DxgiAcquiredFrameAction frame_action = ClassifyDxgiAcquiredFrame(
+        frame_info.LastPresentTime.QuadPart, wait_policy,
+        has_dxgi_desktop_frame_ && last_frame_ != nullptr);
+    if (frame_action == DxgiAcquiredFrameAction::kWaitForDesktopImage) {
+      last_capture_waited_ = true;
       return false;
-    surface_width_ = desc.Width;
-    surface_height_ = desc.Height;
+    }
+    if (frame_action == DxgiAcquiredFrameAction::kReuseLastFrame) {
+      last_capture_waited_ = true;
+      return ReuseLastFrameAfterWait();
+    }
+
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> texture;
+    if (FAILED(resource.As(&texture))) return false;
+    texture->GetDesc(&desc);
+    if (desc.Width == 0 || desc.Height == 0 ||
+        desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM) {
+      return false;
+    }
+    if (!texture_pool_) {
+      texture_pool_ = std::make_shared<D3D11TexturePool>();
+    }
+    acquired_slot =
+        texture_pool_->Acquire(device_.Get(), desc.Width, desc.Height);
+    if (!acquired_slot.texture) return false;
+    // GPU-to-GPU copy inside VRAM before ReleaseFrame() returns the surface
+    // to DWM; no staging allocation or CPU Map happens on the DXGI hot path.
+    context_->CopyResource(acquired_slot.texture.Get(), texture.Get());
   }
-  context_->CopyResource(staging_.Get(), texture.Get());
-  if (!BroadcastStagingFrame()) return false;
+
+  surface_width_ = desc.Width;
+  surface_height_ = desc.Height;
+  auto native_buffer = D3D11TextureVideoFrameBuffer::Create(
+      device_, context_, std::move(acquired_slot.texture),
+      static_cast<int>(desc.Width), static_cast<int>(desc.Height),
+      display_.rotation_degrees, texture_pool_, acquired_slot.slot_index,
+      acquired_slot.generation);
+  if (!native_buffer) {
+    texture_pool_->ReleaseSlot(acquired_slot.slot_index,
+                               acquired_slot.generation);
+    return false;
+  }
+  last_frame_ = native_buffer;
+  last_cursor_snapshot_ = ReadCursorSnapshot();
+  BroadcastFrame(native_buffer);
+  ++native_dxgi_frames_;
   has_dxgi_desktop_frame_ = true;
   return true;
-}
-
-bool DxgiDesktopSource::BroadcastStagingFrame() {
-  if (!staging_ || !context_ || surface_width_ == 0 || surface_height_ == 0)
-    return false;
-  D3D11_MAPPED_SUBRESOURCE mapped{};
-  if (FAILED(context_->Map(staging_.Get(), 0, D3D11_MAP_READ, 0, &mapped)))
-    return false;
-  const bool cursor_ready = EnsureCursorSurface(surface_width_, surface_height_);
-  if (!cursor_ready) {
-    context_->Unmap(staging_.Get(), 0);
-    return false;
-  }
-  for (UINT row = 0; row < surface_height_; ++row) {
-    std::memcpy(cursor_bits_ + static_cast<size_t>(row) * surface_width_ * 4,
-                static_cast<const uint8_t*>(mapped.pData) +
-                    static_cast<size_t>(row) * mapped.RowPitch,
-                static_cast<size_t>(surface_width_) * 4);
-  }
-  context_->Unmap(staging_.Get(), 0);
-  return BroadcastBgraFrame(static_cast<int>(surface_width_),
-                            static_cast<int>(surface_height_));
 }
 
 bool DxgiDesktopSource::CaptureDesktopGdi() {
@@ -907,10 +1139,10 @@ webrtc::scoped_refptr<webrtc::I420Buffer> DxgiDesktopSource::PrivacyFrame(
 }
 
 void DxgiDesktopSource::BroadcastFrame(
-    const webrtc::scoped_refptr<webrtc::I420Buffer>& buffer) {
+    const webrtc::scoped_refptr<webrtc::VideoFrameBuffer>& buffer) {
   // Single chokepoint: every capture path reaches libwebrtc through here, so
   // the shield cannot be bypassed by adding another source.
-  webrtc::scoped_refptr<webrtc::I420Buffer> outgoing = buffer;
+  webrtc::scoped_refptr<webrtc::VideoFrameBuffer> outgoing = buffer;
   if (privacy_shielded_.load() && buffer) {
     outgoing = PrivacyFrame(buffer->width(), buffer->height());
     // If the substitute could not be allocated we drop the frame entirely

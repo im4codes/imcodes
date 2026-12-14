@@ -3,6 +3,8 @@
 
 #include <windows.h>
 #include <codecapi.h>
+#include <d3d11.h>
+#include <d3d11_4.h>
 #include <icodecapi.h>
 #include <mfapi.h>
 #include <mfidl.h>
@@ -27,9 +29,12 @@
 #include "api/video_codecs/video_encoder.h"
 #include "api/video_codecs/video_encoder_factory.h"
 #include "third_party/imcodes_remote_desktop/common/protocol_contracts.h"
+#include "third_party/imcodes_remote_desktop/d3d11_frame_buffer.h"
 #include "third_party/imcodes_remote_desktop/quality_ladder.h"
 
 namespace imcodes::rd {
+
+class Nv12GpuPool;
 
 struct MfH264RuntimeDiagnostics {
   bool initialized = false;
@@ -39,6 +44,9 @@ struct MfH264RuntimeDiagnostics {
   int height = 1080;
   int fps = 30;
   uint32_t bitrate_bps = kInitialVideoBitrateBps;
+  bool d3d11_zero_copy_active = false;
+  uint64_t d3d11_zero_copy_frames = 0;
+  uint64_t cpu_fallback_frames = 0;
 };
 
 struct MfH264PerformanceDiagnostics {
@@ -109,6 +117,10 @@ class MfH264Encoder final : public webrtc::VideoEncoder {
   // compatibility snapshot.
   MfH264RuntimeDiagnostics GetRuntimeDiagnostics() const;
 
+  // For test verification against mocked/custom D3D11/MF setups: returns
+  // whether D3D11 zero-copy can be attempted on the currently bound MFT.
+  bool d3d11_zero_copy_active() const;
+
  private:
   struct PendingFrame {
     uint32_t rtp_timestamp;
@@ -119,6 +131,23 @@ class MfH264Encoder final : public webrtc::VideoEncoder {
 
   bool ActivateTransform(bool hardware);
   bool ConfigureVideoProcessor();
+  void ResetD3D11PipelineLocked();
+  bool EnsureVideoProcessorForDeviceLocked(ID3D11Device* device,
+                                           ID3D11DeviceContext* context,
+                                           int source_width,
+                                           int source_height);
+  bool BindD3D11PipelineLocked(ID3D11Device* device,
+                               ID3D11DeviceContext* context,
+                               int source_width,
+                               int source_height,
+                               bool reactivate_transform);
+  bool EnsureD3D11PipelineForFrameLocked(const D3D11TextureBufferInterface& frame);
+  bool RebindHardwareWithoutD3D11Locked();
+  bool ConvertD3D11FrameLocked(const D3D11TextureBufferInterface& frame,
+                               int64_t sample_time_100ns,
+                               int64_t sample_duration_100ns,
+                               IMFSample** output,
+                               bool* device_lost);
   bool ConvertFrame(const webrtc::I420BufferInterface& frame,
                     int64_t sample_time_100ns,
                     int64_t sample_duration_100ns,
@@ -166,7 +195,25 @@ class MfH264Encoder final : public webrtc::VideoEncoder {
   // objects cannot thrash the same driver during this worker lifetime.
   bool hardware_disqualified_ = false;
   bool hardware_ = false;
+  bool mft_d3d11_aware_ = false;
+  bool d3d11_zero_copy_disqualified_ = false;
+  bool d3d11_zero_copy_active_ = false;
   bool async_ = false;
+  UINT d3d_reset_token_ = 0;
+  Microsoft::WRL::ComPtr<IMFDXGIDeviceManager> dxgi_device_manager_;
+  Microsoft::WRL::ComPtr<ID3D11Device> d3d_device_;
+  Microsoft::WRL::ComPtr<ID3D11DeviceContext> d3d_context_;
+  Microsoft::WRL::ComPtr<ID3D11VideoDevice> d3d_video_device_;
+  Microsoft::WRL::ComPtr<ID3D11VideoContext> d3d_video_context_;
+  Microsoft::WRL::ComPtr<ID3D11VideoProcessorEnumerator> d3d_vp_enum_;
+  Microsoft::WRL::ComPtr<ID3D11VideoProcessor> d3d_vp_;
+  int d3d_vp_src_width_ = 0;
+  int d3d_vp_src_height_ = 0;
+  int d3d_vp_dst_width_ = 0;
+  int d3d_vp_dst_height_ = 0;
+  std::shared_ptr<Nv12GpuPool> nv12_gpu_pool_;
+  uint64_t d3d11_zero_copy_frames_ = 0;
+  uint64_t cpu_fallback_frames_ = 0;
   size_t async_input_requests_ = 0;
   size_t async_output_events_ = 0;
   size_t hardware_stall_polls_ = 0;

@@ -21,13 +21,17 @@
 #include "api/peer_connection_interface.h"
 #include "api/video_codecs/builtin_video_decoder_factory.h"
 #include "gtest/gtest.h"
+#include "modules/video_coding/include/video_error_codes.h"
 #include "rtc_base/ssl_adapter.h"
 #include "rtc_base/thread.h"
 #include "rtc_base/win32_socket_init.h"
 #include "test/create_test_environment.h"
 #include "third_party/imcodes_remote_desktop/common/data_channel_constants.h"
 #include "third_party/imcodes_remote_desktop/common/loopback_audio_device_module.h"
+#include "third_party/imcodes_remote_desktop/display_capture.h"
 #include "third_party/imcodes_remote_desktop/mf_h264_encoder.h"
+
+#include <mfapi.h>
 #include "third_party/imcodes_remote_desktop/quality_ladder.h"
 
 namespace imcodes::rd {
@@ -788,6 +792,174 @@ TEST(PeerSessionTest,
   EXPECT_EQ(sent_frames[0]["type"].asString(), kControlRejectedType);
   EXPECT_EQ(sent_frames[0]["kind"].asString(), "unlock");
   EXPECT_EQ(sent_frames[0]["reason"].asString(), kRejectNotPermitted);
+}
+
+TEST(PeerSessionTest,
+     SmokeTestsLiveDxgiCaptureIntoMfH264ZeroCopyAndShieldFallback) {
+  wchar_t enabled[8] = {};
+  const DWORD len = GetEnvironmentVariableW(
+      L"IMCODES_RUN_D3D11_GPU_SMOKE", enabled, std::size(enabled));
+  if (len == 0 || len >= std::size(enabled) || enabled[0] != L'1') {
+    GTEST_SKIP() << "set IMCODES_RUN_D3D11_GPU_SMOKE=1 on Windows GPU node";
+  }
+
+  ASSERT_TRUE(SUCCEEDED(MFStartup(MF_VERSION, MFSTARTUP_FULL)));
+  struct MfShutdownGuard {
+    ~MfShutdownGuard() { MFShutdown(); }
+  } mf_guard;
+
+  SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+  const std::vector<DisplayInfo> displays = EnumerateDisplays();
+  ASSERT_FALSE(displays.empty());
+  const DisplayInfo& selected = displays.front();
+
+  auto source =
+      DxgiDesktopSource::Create(selected, CaptureFallback::kDesktopGdi);
+  ASSERT_TRUE(source);
+
+  class LiveGpuSmokeSink final
+      : public webrtc::VideoSinkInterface<webrtc::VideoFrame>,
+        public webrtc::EncodedImageCallback {
+   public:
+    explicit LiveGpuSmokeSink(const DisplayInfo& display)
+        : encoder_(true, "live-d3d11-gpu-smoke") {
+      webrtc::VideoCodec codec{};
+      codec.codecType = webrtc::kVideoCodecH264;
+      codec.width = display.width;
+      codec.height = display.height;
+      codec.startBitrate = 6000;
+      codec.minBitrate = 350;
+      codec.maxBitrate = 12000;
+      codec.maxFramerate = 30;
+      codec.numberOfSimulcastStreams = 1;
+      codec.mode = webrtc::VideoCodecMode::kScreensharing;
+      codec.active = true;
+      EXPECT_EQ(encoder_.RegisterEncodeCompleteCallback(this),
+                WEBRTC_VIDEO_CODEC_OK);
+      EXPECT_EQ(
+          encoder_.InitEncode(
+              &codec, webrtc::VideoEncoder::Settings(
+                          webrtc::VideoEncoder::Capabilities(false), 2, 1200)),
+          WEBRTC_VIDEO_CODEC_OK);
+    }
+
+    ~LiveGpuSmokeSink() override { encoder_.Release(); }
+
+    void OnFrame(const webrtc::VideoFrame& frame) override {
+      std::lock_guard<std::mutex> lock(mutex_);
+      const int64_t ts =
+          next_ts_us_ == 0 ? 33'333 : next_ts_us_ + 33'333;
+      next_ts_us_ = ts;
+      webrtc::VideoFrame paced = webrtc::VideoFrame::Builder()
+          .set_video_frame_buffer(frame.video_frame_buffer())
+          .set_timestamp_us(ts)
+          .set_rtp_timestamp(static_cast<uint32_t>(ts / 1000 * 90))
+          .build();
+      if (frame.video_frame_buffer()->type() ==
+          webrtc::VideoFrameBuffer::Type::kNative) {
+        ++native_frames_received;
+      } else {
+        ++i420_frames_received;
+      }
+      encoder_.Encode(paced, nullptr);
+    }
+
+    Result OnEncodedImage(const webrtc::EncodedImage& image,
+                          const webrtc::CodecSpecificInfo*) override {
+      encoded_frames.fetch_add(1);
+      if (image.IsKey()) keyframe_seen.store(true);
+      encoded_bytes.fetch_add(image.size());
+      return Result(Result::OK);
+    }
+
+    void OnFrameDropped(uint32_t, int, bool) override {}
+
+    MfH264RuntimeDiagnostics Diagnostics() const {
+      return encoder_.GetRuntimeDiagnostics();
+    }
+
+    std::atomic<int> native_frames_received{0};
+    std::atomic<int> i420_frames_received{0};
+    std::atomic<int> encoded_frames{0};
+    std::atomic<bool> keyframe_seen{false};
+    std::atomic<size_t> encoded_bytes{0};
+
+   private:
+    std::mutex mutex_;
+    MfH264Encoder encoder_;
+    int64_t next_ts_us_ = 0;
+  };
+
+  LiveGpuSmokeSink sink(selected);
+  source->AddOrUpdateSink(&sink, webrtc::VideoSinkWants());
+  source->SetTargetFps(30);
+  source->Start();
+
+  HWND stimulus = CreateWindowExW(
+      WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE, L"STATIC", L"",
+      WS_POPUP | WS_VISIBLE, selected.desktop_rect.left + 8,
+      selected.desktop_rect.top + 8, 48, 48, nullptr, nullptr,
+      GetModuleHandleW(nullptr), nullptr);
+  const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::seconds(8);
+  int step = 0;
+  while (sink.encoded_frames.load() < 5 &&
+         std::chrono::steady_clock::now() < deadline) {
+    if (stimulus) {
+      SetWindowPos(stimulus, HWND_TOPMOST,
+                   selected.desktop_rect.left + 8 + ((step++ % 8) * 4),
+                   selected.desktop_rect.top + 8, 48, 48,
+                   SWP_NOACTIVATE | SWP_SHOWWINDOW);
+      RedrawWindow(stimulus, nullptr, nullptr,
+                   RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN);
+      GdiFlush();
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(40));
+  }
+  const MfH264RuntimeDiagnostics active_diag = sink.Diagnostics();
+
+  // Exercise privacy shield transition on the live source + encoder.
+  source->EngagePrivacyShield();
+  const auto shield_deadline =
+      std::chrono::steady_clock::now() + std::chrono::seconds(3);
+  const int initial_i420 = sink.i420_frames_received.load();
+  while (sink.i420_frames_received.load() == initial_i420 &&
+         std::chrono::steady_clock::now() < shield_deadline) {
+    if (stimulus) {
+      SetWindowPos(stimulus, HWND_TOPMOST,
+                   selected.desktop_rect.left + 8 + ((step++ % 8) * 4),
+                   selected.desktop_rect.top + 8, 48, 48,
+                   SWP_NOACTIVATE | SWP_SHOWWINDOW);
+      GdiFlush();
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(40));
+  }
+  source->ReleasePrivacyShield();
+  if (stimulus) DestroyWindow(stimulus);
+
+  source->Stop();
+  source->RemoveSink(&sink);
+
+  const MfH264RuntimeDiagnostics final_diag = sink.Diagnostics();
+  RecordProperty("smoke_hardware", active_diag.hardware);
+  RecordProperty("smoke_zero_copy_active", active_diag.d3d11_zero_copy_active);
+  RecordProperty("smoke_zero_copy_frames",
+                 static_cast<int>(active_diag.d3d11_zero_copy_frames));
+  RecordProperty("smoke_native_frames_rx", sink.native_frames_received.load());
+  RecordProperty("smoke_i420_frames_rx", sink.i420_frames_received.load());
+  RecordProperty("smoke_encoded_frames", sink.encoded_frames.load());
+  RecordProperty("smoke_cpu_fallback_after_shield",
+                 static_cast<int>(final_diag.cpu_fallback_frames));
+
+  EXPECT_GT(sink.encoded_frames.load(), 0);
+  EXPECT_GT(sink.encoded_bytes.load(), 0u);
+  EXPECT_TRUE(sink.keyframe_seen.load());
+  if (source->native_dxgi_frames() > 0) {
+    EXPECT_GT(sink.native_frames_received.load(), 0);
+    if (active_diag.d3d11_zero_copy_active) {
+      EXPECT_GT(active_diag.d3d11_zero_copy_frames, 0u);
+    }
+  }
 }
 
 }  // namespace

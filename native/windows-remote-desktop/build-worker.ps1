@@ -35,6 +35,7 @@ $ExpectedSources = @(
   'libwebrtc-sdk.gni', 'sdk_anchor.cc',
   'load-native-pins.ps1', 'initialize-hermetic-windows-git.ps1',
   'invoke-native-logged.ps1',
+  'd3d11_frame_buffer.h',
   'display_capture.cc', 'display_capture.h', 'display_capture_unittest.cc',
   'display_preferences.cc', 'display_preferences.h',
   'input_injector.cc', 'input_injector.h', 'input_injector_unittest.cc',

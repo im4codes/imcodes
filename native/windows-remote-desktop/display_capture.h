@@ -4,6 +4,7 @@
 #include <windows.h>
 #include <dxgi1_2.h>
 
+#include "third_party/imcodes_remote_desktop/d3d11_frame_buffer.h"
 #include "third_party/imcodes_remote_desktop/worker_policy.h"
 
 #include <atomic>
@@ -21,6 +22,7 @@
 #include "api/scoped_refptr.h"
 #include "api/video/i420_buffer.h"
 #include "api/video/video_frame.h"
+#include "api/video/video_frame_buffer.h"
 #include "api/video/video_broadcaster.h"
 #include "pc/video_track_source.h"
 
@@ -31,6 +33,113 @@ struct IDXGIOutput1;
 struct IDXGIOutputDuplication;
 
 namespace imcodes::rd {
+
+class D3D11TexturePool final : public std::enable_shared_from_this<D3D11TexturePool> {
+ public:
+  static constexpr size_t kMaxPoolSlots = 6;
+  static constexpr size_t kUnpooledSlot = static_cast<size_t>(-1);
+
+  struct AcquiredSlot {
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> texture;
+    size_t slot_index = kUnpooledSlot;
+    uint64_t generation = 0;
+  };
+
+  AcquiredSlot Acquire(ID3D11Device* device, UINT width, UINT height);
+  void ReleaseSlot(size_t slot_index, uint64_t generation);
+  size_t PoolSize() const;
+  size_t ActiveInUseCount() const;
+  uint64_t Generation() const;
+
+  webrtc::scoped_refptr<webrtc::I420BufferInterface> ReadbackToI420(
+      ID3D11Device* device,
+      ID3D11DeviceContext* context,
+      ID3D11Texture2D* texture,
+      int tex_width,
+      int tex_height,
+      int rotation_degrees);
+
+ private:
+  struct Slot {
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> texture;
+    bool in_use = false;
+  };
+
+  mutable std::mutex mutex_;
+  Microsoft::WRL::ComPtr<ID3D11Device> device_;
+  UINT width_ = 0;
+  UINT height_ = 0;
+  uint64_t generation_ = 0;
+  std::vector<Slot> slots_;
+
+  // Allocated lazily only when CPU I420 fallback (software MFT / unit test)
+  // calls ToI420(); never touched on the GPU zero-copy path.
+  std::mutex staging_mutex_;
+  Microsoft::WRL::ComPtr<ID3D11Texture2D> lazy_staging_;
+  Microsoft::WRL::ComPtr<ID3D11Device> lazy_staging_device_;
+  UINT lazy_staging_width_ = 0;
+  UINT lazy_staging_height_ = 0;
+};
+
+class D3D11TextureVideoFrameBuffer : public D3D11TextureBufferInterface {
+ public:
+  static webrtc::scoped_refptr<D3D11TextureVideoFrameBuffer> Create(
+      Microsoft::WRL::ComPtr<ID3D11Device> device,
+      Microsoft::WRL::ComPtr<ID3D11DeviceContext> context,
+      Microsoft::WRL::ComPtr<ID3D11Texture2D> texture,
+      int tex_width,
+      int tex_height,
+      int rotation_degrees,
+      std::shared_ptr<D3D11TexturePool> pool = nullptr,
+      size_t slot_index = D3D11TexturePool::kUnpooledSlot,
+      uint64_t pool_generation = 0);
+
+  Type type() const override { return Type::kNative; }
+  std::string storage_representation() const override {
+    return std::string(kD3D11TextureBufferStorageTag);
+  }
+  int width() const override;
+  int height() const override;
+  webrtc::scoped_refptr<webrtc::I420BufferInterface> ToI420() override;
+
+  ID3D11Device* d3d11_device() const noexcept override { return device_.Get(); }
+  ID3D11DeviceContext* d3d11_context() const noexcept override {
+    return context_.Get();
+  }
+  ID3D11Texture2D* d3d11_texture() const noexcept override {
+    return texture_.Get();
+  }
+  int texture_width() const noexcept override { return tex_width_; }
+  int texture_height() const noexcept override { return tex_height_; }
+  int rotation_degrees() const noexcept override { return rotation_degrees_; }
+
+ protected:
+  D3D11TextureVideoFrameBuffer(
+      Microsoft::WRL::ComPtr<ID3D11Device> device,
+      Microsoft::WRL::ComPtr<ID3D11DeviceContext> context,
+      Microsoft::WRL::ComPtr<ID3D11Texture2D> texture,
+      int tex_width,
+      int tex_height,
+      int rotation_degrees,
+      std::shared_ptr<D3D11TexturePool> pool,
+      size_t slot_index,
+      uint64_t pool_generation);
+  ~D3D11TextureVideoFrameBuffer() override;
+
+ private:
+  Microsoft::WRL::ComPtr<ID3D11Device> device_;
+  Microsoft::WRL::ComPtr<ID3D11DeviceContext> context_;
+  Microsoft::WRL::ComPtr<ID3D11Texture2D> texture_;
+  const int tex_width_;
+  const int tex_height_;
+  const int rotation_degrees_;
+  std::shared_ptr<D3D11TexturePool> pool_;
+  const size_t slot_index_;
+  const uint64_t pool_generation_;
+
+  std::mutex i420_mutex_;
+  webrtc::scoped_refptr<webrtc::I420BufferInterface> cached_i420_;
+};
 
 struct DisplayInfo {
   std::string id;
@@ -95,12 +204,13 @@ enum class CaptureFallback {
   kDesktopGdi,
 };
 
-// DXGI Desktop Duplication capture source. Capture is obtained from a D3D11
-// output duplication surface, copied through one reusable staging texture and
-// delivered as post-rotation I420 frames to libwebrtc. When DXGI never presents
-// a first frame at all, capture falls back to an in-memory GDI read of the same
-// desktop rather than stalling the session. It never calls the
-// Computer Use screenshot path and never emits still-image application data.
+// DXGI Desktop Duplication capture source. Capture is copied GPU-to-GPU inside
+// VRAM into a bounded D3D11 texture pool and delivered as D3D11 native buffers
+// (`Type::kNative`) with lazy `ToI420()` readback for fallback consumers. When
+// DXGI never presents a first frame at all, capture falls back to an in-memory
+// GDI read of the same desktop rather than stalling the session. It never calls
+// the Computer Use screenshot path and never emits still-image application
+// data.
 class DxgiDesktopSource : public webrtc::VideoTrackSource {
  public:
   static webrtc::scoped_refptr<DxgiDesktopSource> Create(
@@ -137,6 +247,7 @@ class DxgiDesktopSource : public webrtc::VideoTrackSource {
   uint64_t move_regions() const { return move_regions_.load(); }
   uint64_t pointer_updates() const { return pointer_updates_.load(); }
   uint64_t gdi_attempts() const { return gdi_attempts_.load(); }
+  uint64_t native_dxgi_frames() const { return native_dxgi_frames_.load(); }
   DWORD gdi_last_error() const { return gdi_last_error_.load(); }
   bool protected_content_masked() const {
     return protected_content_masked_.load();
@@ -159,6 +270,10 @@ class DxgiDesktopSource : public webrtc::VideoTrackSource {
   void ReleasePrivacyShield();
   bool privacy_shielded() const { return privacy_shielded_.load(); }
   uint64_t shield_generation() const { return shield_generation_.load(); }
+  void BroadcastBufferForTest(
+      const webrtc::scoped_refptr<webrtc::VideoFrameBuffer>& buffer) {
+    BroadcastFrame(buffer);
+  }
 
   bool is_screencast() const override { return true; }
 
@@ -185,12 +300,11 @@ class DxgiDesktopSource : public webrtc::VideoTrackSource {
       CaptureWaitPolicy wait_policy = CaptureWaitPolicy::kReuseLastFrame);
   bool ReuseLastFrameAfterWait();
   bool CaptureDesktopGdi();
-  bool BroadcastStagingFrame();
   webrtc::scoped_refptr<webrtc::I420Buffer> PrivacyFrame(int width, int height);
   bool BindCaptureThreadToRequestedDesktop();
   bool BroadcastBgraFrame(int width, int height);
   void BroadcastFrame(
-      const webrtc::scoped_refptr<webrtc::I420Buffer>& frame);
+      const webrtc::scoped_refptr<webrtc::VideoFrameBuffer>& frame);
   bool ConsumeFrameMetadata(const DXGI_OUTDUPL_FRAME_INFO& frame_info);
   bool EnsureCursorSurface(int width, int height);
   void CompositeCursor(uint8_t* bgra, int stride, int width, int height);
@@ -216,6 +330,7 @@ class DxgiDesktopSource : public webrtc::VideoTrackSource {
   std::wstring bound_desktop_name_;
   HDESK bound_desktop_ = nullptr;
   std::atomic<uint64_t> gdi_attempts_{0};
+  std::atomic<uint64_t> native_dxgi_frames_{0};
   std::atomic<DWORD> gdi_last_error_{ERROR_SUCCESS};
   std::atomic<bool> protected_content_masked_{false};
   int consecutive_failures_ = 0;
@@ -229,7 +344,7 @@ class DxgiDesktopSource : public webrtc::VideoTrackSource {
   Microsoft::WRL::ComPtr<ID3D11Device> device_;
   Microsoft::WRL::ComPtr<ID3D11DeviceContext> context_;
   Microsoft::WRL::ComPtr<IDXGIOutputDuplication> duplication_;
-  Microsoft::WRL::ComPtr<ID3D11Texture2D> staging_;
+  std::shared_ptr<D3D11TexturePool> texture_pool_;
   UINT surface_width_ = 0;
   UINT surface_height_ = 0;
   std::vector<uint8_t> frame_metadata_;
@@ -240,7 +355,7 @@ class DxgiDesktopSource : public webrtc::VideoTrackSource {
   bool pointer_position_known_ = false;
   bool pointer_visible_ = false;
   CursorSnapshot last_cursor_snapshot_{};
-  webrtc::scoped_refptr<webrtc::I420Buffer> last_frame_;
+  webrtc::scoped_refptr<webrtc::VideoFrameBuffer> last_frame_;
   int64_t last_broadcast_us_ = 0;
 
   HDC cursor_dc_ = nullptr;

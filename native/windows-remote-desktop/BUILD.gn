@@ -8,6 +8,7 @@ import("libwebrtc-sdk.gni")
 rtc_executable("imcodes_remote_desktop_worker") {
   configs += [ "//build/config/win:windowed" ]
   sources = [
+    "d3d11_frame_buffer.h",
     "display_capture.cc",
     "display_capture.h",
     "display_preferences.cc",
@@ -74,6 +75,7 @@ rtc_executable("imcodes_remote_desktop_worker") {
 if (rtc_include_tests) {
   rtc_test("display_capture_unittests") {
     sources = [
+      "d3d11_frame_buffer.h",
       "display_capture.cc",
       "display_capture.h",
       "display_capture_unittest.cc",
@@ -275,6 +277,7 @@ if (rtc_include_tests) {
 
   rtc_test("mf_h264_encoder_unittests") {
     sources = [
+      "d3d11_frame_buffer.h",
       "mf_h264_encoder.cc",
       "mf_h264_encoder.h",
       "mf_h264_encoder_unittest.cc",
@@ -299,8 +302,11 @@ if (rtc_include_tests) {
       "//test:test_support",
       "//third_party/imcodes_remote_desktop/common:remote_desktop_common",
       "//third_party/jsoncpp",
+      "//third_party/libyuv",
     ]
     libs = [
+      "d3d11.lib",
+      "dxgi.lib",
       "mf.lib",
       "mfplat.lib",
       "mfuuid.lib",

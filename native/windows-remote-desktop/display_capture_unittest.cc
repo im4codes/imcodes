@@ -1,5 +1,8 @@
 #include "third_party/imcodes_remote_desktop/display_capture.h"
 
+#include <d3d11.h>
+#include <d3d11_4.h>
+
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -9,6 +12,7 @@
 #include <sstream>
 #include <string>
 #include <thread>
+#include <vector>
 
 #include "test/gtest.h"
 
@@ -44,18 +48,80 @@ class MetadataOnlyFrameSink final
   void OnFrame(const webrtc::VideoFrame& frame) override {
     width_ = frame.width();
     height_ = frame.height();
+    last_buffer_type_ = static_cast<int>(frame.video_frame_buffer()->type());
+    last_storage_ = frame.video_frame_buffer()->storage_representation();
     frames_++;
   }
 
   uint64_t frames() const { return frames_.load(); }
   int width() const { return width_.load(); }
   int height() const { return height_.load(); }
+  int last_buffer_type() const { return last_buffer_type_.load(); }
+  std::string last_storage() const { return last_storage_; }
 
  private:
   std::atomic<uint64_t> frames_{0};
   std::atomic<int> width_{0};
   std::atomic<int> height_{0};
+  std::atomic<int> last_buffer_type_{-1};
+  std::string last_storage_;
 };
+
+bool CreateTestD3D11Device(Microsoft::WRL::ComPtr<ID3D11Device>* out_device,
+                           Microsoft::WRL::ComPtr<ID3D11DeviceContext>* out_ctx) {
+  const D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_11_1,
+                                      D3D_FEATURE_LEVEL_11_0,
+                                      D3D_FEATURE_LEVEL_10_1,
+                                      D3D_FEATURE_LEVEL_10_0};
+  D3D_FEATURE_LEVEL selected{};
+  UINT flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
+  for (D3D_DRIVER_TYPE type :
+       {D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP}) {
+    if (SUCCEEDED(D3D11CreateDevice(nullptr, type, nullptr, flags, levels,
+                                    ARRAYSIZE(levels), D3D11_SDK_VERSION,
+                                    out_device->ReleaseAndGetAddressOf(),
+                                    &selected,
+                                    out_ctx->ReleaseAndGetAddressOf()))) {
+      Microsoft::WRL::ComPtr<ID3D11Multithread> mt;
+      if (SUCCEEDED((*out_device).As(&mt)) && mt) {
+        mt->SetMultithreadProtected(TRUE);
+      }
+      return true;
+    }
+  }
+  return false;
+}
+
+Microsoft::WRL::ComPtr<ID3D11Texture2D> CreateSolidTestBgraTexture(
+    ID3D11Device* device,
+    UINT width,
+    UINT height,
+    uint8_t b,
+    uint8_t g,
+    uint8_t r) {
+  D3D11_TEXTURE2D_DESC desc{};
+  desc.Width = width;
+  desc.Height = height;
+  desc.MipLevels = 1;
+  desc.ArraySize = 1;
+  desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+  desc.SampleDesc.Count = 1;
+  desc.Usage = D3D11_USAGE_DEFAULT;
+  desc.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
+  std::vector<uint8_t> pixels(static_cast<size_t>(width) * height * 4);
+  for (size_t i = 0; i < pixels.size(); i += 4) {
+    pixels[i] = b;
+    pixels[i + 1] = g;
+    pixels[i + 2] = r;
+    pixels[i + 3] = 255;
+  }
+  D3D11_SUBRESOURCE_DATA init{};
+  init.pSysMem = pixels.data();
+  init.SysMemPitch = width * 4;
+  Microsoft::WRL::ComPtr<ID3D11Texture2D> texture;
+  if (FAILED(device->CreateTexture2D(&desc, &init, &texture))) return nullptr;
+  return texture;
+}
 
 std::string UserObjectName(HANDLE object) {
   wchar_t value[256] = {};
@@ -219,11 +285,149 @@ TEST(DisplayCaptureTest, ProducesFramesWithoutPersistingPixels) {
   RecordProperty("frame_height", sink.height());
   RecordProperty("capture_failures",
                  static_cast<int>(source->dropped_frames()));
+  RecordProperty("native_dxgi_frames",
+                 static_cast<int>(source->native_dxgi_frames()));
   RecordProperty("gdi_attempts", static_cast<int>(source->gdi_attempts()));
   RecordProperty("gdi_last_error", static_cast<int>(source->gdi_last_error()));
   EXPECT_GT(sink.frames(), 0u);
   EXPECT_EQ(sink.width(), selected->width);
   EXPECT_EQ(sink.height(), selected->height);
+}
+
+TEST(DisplayCaptureTest, D3D11TexturePoolRecyclesSlotsAndRespectsGenerations) {
+  Microsoft::WRL::ComPtr<ID3D11Device> device;
+  Microsoft::WRL::ComPtr<ID3D11DeviceContext> context;
+  if (!CreateTestD3D11Device(&device, &context)) {
+    GTEST_SKIP() << "no D3D11 hardware or WARP adapter available";
+  }
+
+  auto pool = std::make_shared<D3D11TexturePool>();
+  std::vector<webrtc::scoped_refptr<D3D11TextureVideoFrameBuffer>> held;
+  for (size_t i = 0; i < D3D11TexturePool::kMaxPoolSlots; ++i) {
+    auto slot = pool->Acquire(device.Get(), 64, 32);
+    ASSERT_TRUE(slot.texture);
+    EXPECT_EQ(slot.slot_index, i);
+    auto buf = D3D11TextureVideoFrameBuffer::Create(
+        device, context, slot.texture, 64, 32, 0, pool, slot.slot_index,
+        slot.generation);
+    ASSERT_TRUE(buf);
+    held.push_back(buf);
+  }
+  EXPECT_EQ(pool->PoolSize(), D3D11TexturePool::kMaxPoolSlots);
+  EXPECT_EQ(pool->ActiveInUseCount(), D3D11TexturePool::kMaxPoolSlots);
+
+  // Acquiring past kMaxPoolSlots must yield an overflow slot without stalling
+  // or clobbering active slots.
+  auto overflow_slot = pool->Acquire(device.Get(), 64, 32);
+  ASSERT_TRUE(overflow_slot.texture);
+  EXPECT_EQ(overflow_slot.slot_index, D3D11TexturePool::kUnpooledSlot);
+  auto overflow_buf = D3D11TextureVideoFrameBuffer::Create(
+      device, context, overflow_slot.texture, 64, 32, 0, pool,
+      overflow_slot.slot_index, overflow_slot.generation);
+  ASSERT_TRUE(overflow_buf);
+
+  // Releasing slot 0 makes it reusable without growing the pool.
+  held[0] = nullptr;
+  EXPECT_EQ(pool->ActiveInUseCount(), D3D11TexturePool::kMaxPoolSlots - 1);
+  auto reused = pool->Acquire(device.Get(), 64, 32);
+  ASSERT_TRUE(reused.texture);
+  EXPECT_EQ(reused.slot_index, 0u);
+  EXPECT_EQ(pool->PoolSize(), D3D11TexturePool::kMaxPoolSlots);
+  held[0] = D3D11TextureVideoFrameBuffer::Create(
+      device, context, reused.texture, 64, 32, 0, pool, reused.slot_index,
+      reused.generation);
+
+  // Geometry change advances generation; dropping older-generation buffers must
+  // not release the newer generation's slot.
+  const uint64_t old_gen = pool->Generation();
+  auto resized_slot = pool->Acquire(device.Get(), 128, 64);
+  ASSERT_TRUE(resized_slot.texture);
+  EXPECT_GT(pool->Generation(), old_gen);
+  EXPECT_EQ(pool->ActiveInUseCount(), 1u);
+  auto resized_buf = D3D11TextureVideoFrameBuffer::Create(
+      device, context, resized_slot.texture, 128, 64, 0, pool,
+      resized_slot.slot_index, resized_slot.generation);
+  held.clear();
+  overflow_buf = nullptr;
+  EXPECT_EQ(pool->ActiveInUseCount(), 1u);
+  resized_buf = nullptr;
+  EXPECT_EQ(pool->ActiveInUseCount(), 0u);
+}
+
+TEST(DisplayCaptureTest,
+     D3D11TextureBufferPerformsLazyToI420WithRotationAndShieldEnforcement) {
+  Microsoft::WRL::ComPtr<ID3D11Device> device;
+  Microsoft::WRL::ComPtr<ID3D11DeviceContext> context;
+  if (!CreateTestD3D11Device(&device, &context)) {
+    GTEST_SKIP() << "no D3D11 hardware or WARP adapter available";
+  }
+
+  auto pool = std::make_shared<D3D11TexturePool>();
+  auto tex = CreateSolidTestBgraTexture(device.Get(), 64, 32, 40, 200, 120);
+  ASSERT_TRUE(tex);
+
+  // Non-rotated buffer: lazy ToI420() caches output and reads non-black pixels.
+  auto slot = pool->Acquire(device.Get(), 64, 32);
+  ASSERT_TRUE(slot.texture);
+  context->CopyResource(slot.texture.Get(), tex.Get());
+  auto buf = D3D11TextureVideoFrameBuffer::Create(
+      device, context, slot.texture, 64, 32, 0, pool, slot.slot_index,
+      slot.generation);
+  ASSERT_TRUE(buf);
+  EXPECT_EQ(buf->type(), webrtc::VideoFrameBuffer::Type::kNative);
+  EXPECT_EQ(buf->storage_representation(), kD3D11TextureBufferStorageTag);
+  EXPECT_EQ(buf->width(), 64);
+  EXPECT_EQ(buf->height(), 32);
+
+  auto i420_a = buf->ToI420();
+  auto i420_b = buf->ToI420();
+  ASSERT_TRUE(i420_a);
+  EXPECT_EQ(i420_a.get(), i420_b.get());
+  EXPECT_EQ(i420_a->width(), 64);
+  EXPECT_EQ(i420_a->height(), 32);
+  EXPECT_GT(i420_a->DataY()[0], 100);
+
+  // 90-degree rotated buffer swaps logical width/height and rotates ToI420().
+  auto rot_buf = D3D11TextureVideoFrameBuffer::Create(device, context, tex, 64,
+                                                      32, 90);
+  ASSERT_TRUE(rot_buf);
+  EXPECT_EQ(rot_buf->width(), 32);
+  EXPECT_EQ(rot_buf->height(), 64);
+  EXPECT_EQ(rot_buf->texture_width(), 64);
+  EXPECT_EQ(rot_buf->texture_height(), 32);
+  auto rot_i420 = rot_buf->ToI420();
+  ASSERT_TRUE(rot_i420);
+  EXPECT_EQ(rot_i420->width(), 32);
+  EXPECT_EQ(rot_i420->height(), 64);
+
+  // Privacy shield single chokepoint: native GPU frames must NEVER pass
+  // BroadcastFrame while EngagePrivacyShield() is active.
+  DisplayInfo display;
+  display.id = "test_display";
+  display.width = 64;
+  display.height = 32;
+  auto source = DxgiDesktopSource::Create(display, CaptureFallback::kNone);
+  ASSERT_TRUE(source);
+  MetadataOnlyFrameSink sink;
+  source->AddOrUpdateSink(&sink, webrtc::VideoSinkWants());
+
+  source->EngagePrivacyShield();
+  const uint64_t gen_before = source->shield_generation();
+  source->BroadcastBufferForTest(buf);
+  EXPECT_EQ(sink.frames(), 1u);
+  EXPECT_EQ(sink.last_buffer_type(),
+            static_cast<int>(webrtc::VideoFrameBuffer::Type::kI420));
+  EXPECT_NE(sink.last_storage(), kD3D11TextureBufferStorageTag);
+  EXPECT_GT(source->shield_generation(), gen_before);
+
+  source->ReleasePrivacyShield();
+  source->BroadcastBufferForTest(buf);
+  EXPECT_EQ(sink.frames(), 2u);
+  EXPECT_EQ(sink.last_buffer_type(),
+            static_cast<int>(webrtc::VideoFrameBuffer::Type::kNative));
+  EXPECT_EQ(sink.last_storage(), kD3D11TextureBufferStorageTag);
+
+  source->RemoveSink(&sink);
 }
 
 }  // namespace
