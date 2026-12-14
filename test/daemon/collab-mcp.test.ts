@@ -43,6 +43,7 @@ import { dispatchSessionMessage } from '../../src/daemon/session-dispatch.js';
 import { getTransportQueueStore, resetTransportQueueStoreForTests } from '../../src/daemon/transport-queue-store.js';
 import { flushStore, getSession, removeSession, upsertSession } from '../../src/store/session-store.js';
 import {
+  CollabClientError,
   collabAckMessageHttp,
   collabGetSessionHistory,
   collabGetTask,
@@ -3830,6 +3831,199 @@ describe('cross-server collaboration MCP tools and inbound delivery', () => {
       // ZERO extra dispatches and ZERO overwrite/corruption of attempt 2!
       expect(dispatchedAuths).toEqual(['trg_fresh_2']);
       expect(ackedIds).toEqual(['msg-redeem-inflight']);
+      expect(isRootTreeTurnBusy(rootSession)).toBe(false);
+    } finally {
+      clearProcessSharedMachineAuthoritiesForTests();
+      resetCollabInboundStateForTests();
+    }
+  });
+
+  it('fences paginated reconnect drain across disconnect so stale pages abort and reconnect retries transiently without waiting on old runners (Round 4 P0 #1)', async () => {
+    clearProcessSharedMachineAuthoritiesForTests();
+    resetCollabInboundStateForTests();
+
+    const rootSession = 'deck_paginated_epoch_brain';
+    const seenStore = new MemoryCollabSeenStore();
+    const makeParticipantMsg = (id: string): CollabDeliverPayload => ({
+      messageId: id,
+      correlationId: `corr-${id}`,
+      replyToMessageId: null,
+      fromServerId: 'srv-r',
+      fromServerName: 'remote',
+      fromSession: 'deck_r_brain',
+      fromProject: 'proj',
+      toServerId: 'srv-local',
+      toSession: rootSession,
+      toProject: 'proj',
+      body: `paginated epoch test ${id}`,
+      createdAt: Date.now(),
+      expiresAt: Date.now() + 60_000,
+      requiresParticipantTurn: true,
+      sharedActor: {
+        actorUserId: 'user-bob',
+        displayName: 'Bob',
+        effectiveActorRole: 'participant',
+        actionId: `collab-${id}`,
+      },
+    });
+    const baseGetSession = (name: string) => (name === rootSession ? {
+      name: rootSession,
+      projectName: 'proj',
+      role: 'brain',
+      agentType: 'claude-code-sdk',
+      state: 'idle',
+      reconciles: 0,
+      label: null,
+    } as never : undefined);
+
+    try {
+      // Case A: Suspended fetchPendingPage resolves AFTER disconnect — MUST abort before any redeem/dispatch/ACK:
+      let resolveStaleFetch!: (page: { messages: CollabDeliverPayload[]; hasMore: boolean; nextCursor: null }) => void;
+      let redeemCallsA = 0;
+      let dispatchCallsA = 0;
+      let ackCallsA = 0;
+      const staleFetchDrainPromise = drainPendingCollabOnReconnect(null, {
+        seenStore,
+        getSession: baseGetSession,
+        fetchPendingPage: () => new Promise((resolve) => {
+          resolveStaleFetch = resolve;
+        }),
+        redeemInboundAuthority: async () => {
+          redeemCallsA += 1;
+          return {
+            requiresParticipantTurn: true,
+            [SHARED_MACHINE_AUTHORITY_FIELD]: 'trg_never_used',
+            sharedActor: makeParticipantMsg('msg-stale-page').sharedActor!,
+          };
+        },
+        dispatchMessage: async () => {
+          dispatchCallsA += 1;
+          return 'sent' as const;
+        },
+        sendWsAck: () => false,
+        sendHttpAck: async () => {
+          ackCallsA += 1;
+        },
+        retryDelaysMs: [],
+      });
+
+      await Promise.resolve();
+      cancelPendingCollabDrainRetry();
+      resolveStaleFetch({
+        messages: [makeParticipantMsg('msg-stale-page')],
+        hasMore: false,
+        nextCursor: null,
+      });
+
+      expect(await staleFetchDrainPromise).toBe(0);
+      expect(redeemCallsA).toBe(0);
+      expect(dispatchCallsA).toBe(0);
+      expect(ackCallsA).toBe(0);
+      expect(seenStore.has('msg-stale-page')).toBe(false);
+      expect(isRootTreeTurnBusy(rootSession)).toBe(false);
+
+      // Case B: Old drainPendingCollabOnReconnect hangs inside redeemInboundAuthority across disconnect,
+      // new reconnect drain MUST NOT join/wait on the old runner, and transient 503 failure in new epoch MUST schedule retry & succeed once:
+      resetCollabInboundStateForTests();
+      let resolveOldRedeem!: (val: {
+        requiresParticipantTurn: boolean;
+        sharedActor: NonNullable<CollabDeliverPayload['sharedActor']>;
+        [key: string]: unknown;
+      }) => void;
+      const oldMsg = makeParticipantMsg('msg-old-drain-hung');
+      const newMsg = makeParticipantMsg('msg-reconnect-retry');
+      let oldRedeemEntered = false;
+      const dispatchedOld: string[] = [];
+      const ackedOld: string[] = [];
+
+      const oldDrainPromise = drainPendingCollabOnReconnect(null, {
+        seenStore,
+        getSession: baseGetSession,
+        fetchPendingPage: async () => ({
+          messages: [oldMsg],
+          hasMore: false,
+          nextCursor: null,
+        }),
+        redeemInboundAuthority: () => new Promise((resolve) => {
+          oldRedeemEntered = true;
+          resolveOldRedeem = resolve;
+        }),
+        dispatchMessage: async (_target, _text, opts) => {
+          dispatchedOld.push(String(opts[SHARED_MACHINE_AUTHORITY_FIELD]));
+          return 'sent' as const;
+        },
+        sendWsAck: () => false,
+        sendHttpAck: async (id) => {
+          ackedOld.push(id);
+        },
+        retryDelaysMs: [],
+      });
+
+      await vi.waitFor(() => expect(oldRedeemEntered).toBe(true), { timeout: 2_000 });
+
+      // Disconnect while old drain runner is suspended inside redeemInboundAuthority:
+      cancelPendingCollabDrainRetry();
+
+      // Reconnect immediately starts fresh epoch runner WITHOUT waiting for resolveOldRedeem!
+      let newFetchCalls = 0;
+      let newRedeemCalls = 0;
+      const dispatchedNew: string[] = [];
+      const ackedNew: string[] = [];
+      const newFirstAttempt = await drainPendingCollabOnReconnect(null, {
+        seenStore,
+        getSession: baseGetSession,
+        fetchPendingPage: async () => {
+          newFetchCalls += 1;
+          return {
+            messages: ackedNew.includes(newMsg.messageId) ? [] : [newMsg],
+            hasMore: false,
+            nextCursor: null,
+          };
+        },
+        redeemInboundAuthority: async () => {
+          newRedeemCalls += 1;
+          if (newRedeemCalls === 1) {
+            throw new CollabClientError('server_unavailable', 'transient 503', { httpStatus: 503 });
+          }
+          return {
+            requiresParticipantTurn: true,
+            [SHARED_MACHINE_AUTHORITY_FIELD]: 'trg_retry_ok',
+            sharedActor: newMsg.sharedActor!,
+          };
+        },
+        dispatchMessage: async (_target, _text, opts) => {
+          dispatchedNew.push(String(opts[SHARED_MACHINE_AUTHORITY_FIELD]));
+          return 'sent' as const;
+        },
+        sendWsAck: () => false,
+        sendHttpAck: async (id) => {
+          ackedNew.push(id);
+        },
+        retryDelaysMs: [5],
+      });
+
+      // Completed immediately with 0 delivered (scheduled bounded 5ms retry) even while oldRedeem is STILL suspended!
+      expect(newFirstAttempt).toBe(0);
+      expect(newFetchCalls).toBe(1);
+      expect(newRedeemCalls).toBe(1);
+      expect(dispatchedNew).toEqual([]);
+
+      // Now release old hung redeem AFTER disconnect & new retry scheduling; bounded retry in new epoch must fire and deliver once:
+      resolveOldRedeem({
+        requiresParticipantTurn: true,
+        [SHARED_MACHINE_AUTHORITY_FIELD]: 'trg_old_stale',
+        sharedActor: oldMsg.sharedActor!,
+      });
+      await expect(oldDrainPromise).resolves.toBe(0);
+
+      await vi.waitFor(() => {
+        expect(ackedNew).toEqual(['msg-reconnect-retry']);
+      }, { timeout: 2_000 });
+      expect(newFetchCalls).toBe(2);
+      expect(newRedeemCalls).toBe(2);
+      expect(dispatchedNew).toEqual(['trg_retry_ok']);
+      expect(dispatchedOld).toEqual([]);
+      expect(ackedOld).toEqual([]);
       expect(isRootTreeTurnBusy(rootSession)).toBe(false);
     } finally {
       clearProcessSharedMachineAuthoritiesForTests();

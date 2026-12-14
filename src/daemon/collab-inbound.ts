@@ -874,7 +874,8 @@ export async function handleCollabDeliverFrame(
     ...defaultDepsForLink(serverLink),
     ...deps,
   };
-  lastActiveLinkContext = { serverLink, deps: mergedDeps, epoch: drainEpoch };
+  const frameEpoch = drainEpoch;
+  lastActiveLinkContext = { serverLink, deps: mergedDeps, epoch: frameEpoch };
   let needsRetry = false;
   try {
     const detailed = await deliverInboundCollabPayloadDetailed(frame.message, mergedDeps, { deferBusyRoot: true });
@@ -883,19 +884,24 @@ export async function handleCollabDeliverFrame(
     logger.warn({ err, messageId: frame.message.messageId }, 'Live WS collab frame delivery failed; scheduling bounded pending retry');
     needsRetry = true;
   }
-  if (needsRetry) {
+  if (needsRetry && frameEpoch === drainEpoch) {
     const retryDelays = mergedDeps.retryDelaysMs ?? DEFAULT_PENDING_DRAIN_RETRY_DELAYS_MS;
     if (pendingRetryAttempt < retryDelays.length) {
       const delayMs = retryDelays[pendingRetryAttempt]!;
       pendingRetryAttempt += 1;
-      schedulePendingCollabResume(serverLink, deps, undefined, delayMs, null);
+      schedulePendingCollabResume(serverLink, deps, undefined, delayMs, null, frameEpoch);
     }
   }
   return true;
 }
 
-let activeReconnectDrain: Promise<number> | null = null;
-let rerunReconnectDrainRequested = false;
+interface ActiveReconnectDrainState {
+  epoch: number;
+  runner: Promise<number>;
+  rerunRequested: boolean;
+}
+
+let activeReconnectDrain: ActiveReconnectDrainState | null = null;
 let pendingResumeCursor: CollabPendingCursor | null = null;
 let pendingResumeTimer: ReturnType<typeof setTimeout> | null = null;
 let pendingRetryAttempt = 0;
@@ -904,6 +910,7 @@ let drainEpoch = 0;
 export function cancelPendingCollabDrainRetry(): void {
   drainEpoch += 1;
   inboundLaneEpoch += 1;
+  activeReconnectDrain = null;
   if (pendingResumeTimer) {
     clearTimeout(pendingResumeTimer);
     pendingResumeTimer = null;
@@ -932,7 +939,6 @@ export function cancelPendingCollabDrainRetry(): void {
 
 export function resetCollabInboundStateForTests(): void {
   cancelPendingCollabDrainRetry();
-  rerunReconnectDrainRequested = false;
   inFlightMessageTokens.clear();
   rootSessionLanes.clear();
   backgroundInboundPromises.clear();
@@ -951,16 +957,17 @@ function schedulePendingCollabResume(
   clientDeps: CollabClientDeps | undefined,
   delayMs: number,
   cursor: CollabPendingCursor | null,
+  expectedEpoch: number = drainEpoch,
 ): void {
+  if (expectedEpoch !== drainEpoch) return;
   if (pendingResumeTimer) {
     clearTimeout(pendingResumeTimer);
     pendingResumeTimer = null;
   }
   pendingResumeCursor = cursor;
-  const scheduledEpoch = drainEpoch;
   const timer = setTimeout(() => {
     pendingResumeTimer = null;
-    if (scheduledEpoch !== drainEpoch) return;
+    if (expectedEpoch !== drainEpoch) return;
     void runCollabDrainInternal(serverLink, deps, clientDeps, pendingResumeCursor);
   }, Math.max(1, delayMs));
   if (typeof timer.unref === 'function') timer.unref();
@@ -974,12 +981,14 @@ interface PaginatedDrainResult {
   sawFetchError: boolean;
   sawCapacityExhausted: boolean;
   sawRecoverableFailure: boolean;
+  abortedByEpoch: boolean;
 }
 
 async function runPaginatedReconnectDrain(
   effectiveDeps: CollabInboundDeps,
   clientDeps: CollabClientDeps | undefined,
   initialCursor: CollabPendingCursor | null,
+  expectedEpoch: number,
 ): Promise<PaginatedDrainResult> {
   let count = 0;
   let cursor: CollabPendingCursor | null = initialCursor;
@@ -987,8 +996,13 @@ async function runPaginatedReconnectDrain(
   let sawFetchError = false;
   let sawCapacityExhausted = false;
   let sawRecoverableFailure = false;
+  let abortedByEpoch = false;
   const maxPages = Math.max(1, effectiveDeps.maxPagesPerDrain ?? DEFAULT_MAX_PAGES_PER_DRAIN);
   for (let pageIndex = 0; pageIndex < maxPages; pageIndex += 1) {
+    if (expectedEpoch !== drainEpoch) {
+      abortedByEpoch = true;
+      break;
+    }
     let page: CollabPendingPage;
     try {
       if (effectiveDeps.fetchPending && !effectiveDeps.fetchPendingPage) {
@@ -1003,23 +1017,47 @@ async function runPaginatedReconnectDrain(
         page = await fetchPage(cursor);
       }
     } catch (err) {
+      if (expectedEpoch !== drainEpoch) {
+        abortedByEpoch = true;
+        break;
+      }
       logger.debug({ err, cursor }, 'Pending collab drain page fetch failed; preserving cursor for retry');
       sawFetchError = true;
       break;
     }
+    if (expectedEpoch !== drainEpoch) {
+      abortedByEpoch = true;
+      break;
+    }
     for (const item of page.messages) {
+      if (expectedEpoch !== drainEpoch) {
+        abortedByEpoch = true;
+        break;
+      }
       if (!isValidCollabDeliverPayload(item)) continue;
       try {
         const detailed = await deliverInboundCollabPayloadDetailed(item, effectiveDeps, { deferBusyRoot: true });
+        if (expectedEpoch !== drainEpoch) {
+          abortedByEpoch = true;
+          break;
+        }
         if (detailed.outcome === 'delivered') count += 1;
         else if (detailed.outcome === 'capacity_exhausted') sawCapacityExhausted = true;
         if (detailed.needsRetry && detailed.outcome !== 'capacity_exhausted') {
           sawRecoverableFailure = true;
         }
       } catch {
+        if (expectedEpoch !== drainEpoch) {
+          abortedByEpoch = true;
+          break;
+        }
         sawRecoverableFailure = true;
         // Keep processing remaining pending messages independently.
       }
+    }
+    if (abortedByEpoch || expectedEpoch !== drainEpoch) {
+      abortedByEpoch = true;
+      break;
     }
     if (!page.hasMore || !page.nextCursor) {
       cursor = null;
@@ -1037,6 +1075,7 @@ async function runPaginatedReconnectDrain(
     sawFetchError,
     sawCapacityExhausted,
     sawRecoverableFailure,
+    abortedByEpoch,
   };
 }
 
@@ -1050,16 +1089,21 @@ async function runCollabDrainInternal(
     ...defaultDepsForLink(serverLink, clientDeps),
     ...deps,
   };
-  lastActiveLinkContext = { serverLink, deps: effectiveDeps, clientDeps, epoch: drainEpoch };
-  if (activeReconnectDrain) {
-    rerunReconnectDrainRequested = true;
-    return activeReconnectDrain;
+  const runEpoch = drainEpoch;
+  lastActiveLinkContext = { serverLink, deps: effectiveDeps, clientDeps, epoch: runEpoch };
+  if (activeReconnectDrain && activeReconnectDrain.epoch === runEpoch) {
+    activeReconnectDrain.rerunRequested = true;
+    return activeReconnectDrain.runner;
   }
   if (pendingResumeTimer) {
     clearTimeout(pendingResumeTimer);
     pendingResumeTimer = null;
   }
-  const runEpoch = drainEpoch;
+  const drainState: ActiveReconnectDrainState = {
+    epoch: runEpoch,
+    rerunRequested: false,
+    runner: Promise.resolve(0),
+  };
   const runner = (async () => {
     let total = 0;
     let nextCursor = initialCursor;
@@ -1070,42 +1114,47 @@ async function runCollabDrainInternal(
       sawFetchError: false,
       sawCapacityExhausted: false,
       sawRecoverableFailure: false,
+      abortedByEpoch: false,
     };
     do {
-      rerunReconnectDrainRequested = false;
-      latestResult = await runPaginatedReconnectDrain(effectiveDeps, clientDeps, nextCursor);
+      if (runEpoch !== drainEpoch) return total;
+      drainState.rerunRequested = false;
+      latestResult = await runPaginatedReconnectDrain(effectiveDeps, clientDeps, nextCursor, runEpoch);
+      if (latestResult.abortedByEpoch || runEpoch !== drainEpoch) {
+        return total;
+      }
       total += latestResult.count;
       // An explicit rerun request (such as queue space freeing) restarts from the
       // beginning so capacity-blocked items earlier in the queue are retried.
       nextCursor = null;
-    } while (rerunReconnectDrainRequested);
+    } while (drainState.rerunRequested && runEpoch === drainEpoch);
     if (runEpoch === drainEpoch) {
       if (latestResult.sawFetchError) {
         const retryDelays = effectiveDeps.retryDelaysMs ?? DEFAULT_PENDING_DRAIN_RETRY_DELAYS_MS;
         if (pendingRetryAttempt < retryDelays.length) {
           const delayMs = retryDelays[pendingRetryAttempt]!;
           pendingRetryAttempt += 1;
-          schedulePendingCollabResume(serverLink, deps, clientDeps, delayMs, latestResult.nextCursor);
+          schedulePendingCollabResume(serverLink, deps, clientDeps, delayMs, latestResult.nextCursor, runEpoch);
         } else {
           pendingResumeCursor = latestResult.nextCursor;
         }
       } else if (latestResult.sawMoreBeyondBudget && latestResult.nextCursor) {
         pendingRetryAttempt = 0;
         const continuationDelayMs = effectiveDeps.continuationDelayMs ?? DEFAULT_PENDING_DRAIN_CONTINUATION_DELAY_MS;
-        schedulePendingCollabResume(serverLink, deps, clientDeps, continuationDelayMs, latestResult.nextCursor);
+        schedulePendingCollabResume(serverLink, deps, clientDeps, continuationDelayMs, latestResult.nextCursor, runEpoch);
       } else if (latestResult.sawRecoverableFailure) {
         const retryDelays = effectiveDeps.retryDelaysMs ?? DEFAULT_PENDING_DRAIN_RETRY_DELAYS_MS;
         if (pendingRetryAttempt < retryDelays.length) {
           const delayMs = retryDelays[pendingRetryAttempt]!;
           pendingRetryAttempt += 1;
-          schedulePendingCollabResume(serverLink, deps, clientDeps, delayMs, null);
+          schedulePendingCollabResume(serverLink, deps, clientDeps, delayMs, null, runEpoch);
         } else {
           pendingResumeCursor = null;
         }
       } else if (latestResult.sawCapacityExhausted) {
         const retryDelays = effectiveDeps.retryDelaysMs ?? DEFAULT_PENDING_DRAIN_RETRY_DELAYS_MS;
         pendingRetryAttempt = 0;
-        schedulePendingCollabResume(serverLink, deps, clientDeps, retryDelays[0] ?? 1_000, null);
+        schedulePendingCollabResume(serverLink, deps, clientDeps, retryDelays[0] ?? 1_000, null, runEpoch);
       } else {
         pendingResumeCursor = null;
         pendingRetryAttempt = 0;
@@ -1113,11 +1162,12 @@ async function runCollabDrainInternal(
     }
     return total;
   })();
-  activeReconnectDrain = runner;
+  drainState.runner = runner;
+  activeReconnectDrain = drainState;
   try {
     return await runner;
   } finally {
-    if (activeReconnectDrain === runner) activeReconnectDrain = null;
+    if (activeReconnectDrain === drainState) activeReconnectDrain = null;
   }
 }
 
