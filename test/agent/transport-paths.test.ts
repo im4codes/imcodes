@@ -1173,4 +1173,91 @@ describe('Windows .cmd unwrapping, prepareSpawnCommand, and Grok/Cursor agent co
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it('does not let npm-shim shortcut drop fixed flags or unwrap non-trailing %* (%dp0% and %~dp0)', () => {
+    const tmpDir = fs.mkdtempSync(path.join(require('os').tmpdir(), 'win-npm-shim-flags-'));
+    try {
+      const binDir = path.join(tmpDir, 'bin');
+      fs.mkdirSync(binDir, { recursive: true });
+      const extlessBin = path.join(binDir, 'codebuddy');
+      const cliJs = path.join(binDir, 'cli.js');
+      const outsideJs = path.join(tmpDir, '..', 'outside-npm-shim.js');
+      fs.writeFileSync(extlessBin, '#!/usr/bin/env node\n');
+      fs.writeFileSync(cliJs, 'console.log("ok");\n');
+
+      // 1. %_prog% with post-script fixed flag (both simple line and full cmd-shim preamble)
+      const progFixedCmd = path.join(tmpDir, 'prog-fixed.cmd');
+      fs.writeFileSync(
+        progFixedCmd,
+        '@ECHO off\r\nendLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "%_prog%"  "%dp0%\\bin\\codebuddy" --fixed %*\r\n',
+      );
+      expect(parseNpmCmdShim(progFixedCmd)).toBeNull();
+      expect(resolveClaudeCodePathForSdk(progFixedCmd, { platform: 'win32', env: {} })).toBe(progFixedCmd);
+      const progSpawn = resolveExecutableForSpawn(progFixedCmd, {}, 'win32');
+      expect(progSpawn).toEqual({ executable: process.execPath, prependArgs: [extlessBin, '--fixed'] });
+      expect(prepareSpawnCommand(progSpawn, ['acp'], { COMSPEC: 'C:\\Windows\\System32\\cmd.exe' }, 'win32')).toEqual({
+        command: process.execPath,
+        args: [extlessBin, '--fixed', 'acp'],
+      });
+
+      // 2. node with pre-script --no-warnings AND post-script --fixed using %~dp0
+      const nodeFlagsCmd = path.join(tmpDir, 'node-flags.cmd');
+      fs.writeFileSync(nodeFlagsCmd, '@ECHO off\r\nnode --no-warnings "%~dp0\\bin\\cli.js" --fixed %*\r\n');
+      expect(parseNpmCmdShim(nodeFlagsCmd)).toBeNull();
+      expect(resolveClaudeCodePathForSdk(nodeFlagsCmd, { platform: 'win32', env: {} })).toBe(nodeFlagsCmd);
+      const nodeFlagsSpawn = resolveExecutableForSpawn(nodeFlagsCmd, {}, 'win32');
+      expect(nodeFlagsSpawn).toEqual({
+        executable: process.execPath,
+        prependArgs: ['--no-warnings', cliJs, '--fixed'],
+      });
+      expect(prepareSpawnCommand(nodeFlagsSpawn, ['acp'], { COMSPEC: 'C:\\Windows\\System32\\cmd.exe' }, 'win32')).toEqual({
+        command: process.execPath,
+        args: ['--no-warnings', cliJs, '--fixed', 'acp'],
+      });
+
+      // 3. Non-trailing %* with node or %_prog% (plain & cmd-shim preamble) must fall back to ComSpec without dropping --tail
+      const nodeTailCmd = path.join(tmpDir, 'node-tail.cmd');
+      fs.writeFileSync(nodeTailCmd, '@ECHO off\r\nnode "%dp0%\\bin\\codebuddy" %* --tail\r\n');
+      expect(parseNpmCmdShim(nodeTailCmd)).toBeNull();
+      expect(resolveWindowsCmdWrapper(nodeTailCmd)).toBeNull();
+      const nodeTailSpawn = resolveExecutableForSpawn(nodeTailCmd, {}, 'win32');
+      expect(nodeTailSpawn).toEqual({ executable: nodeTailCmd, prependArgs: [] });
+      const nodeTailPrepared = prepareSpawnCommand(
+        nodeTailSpawn,
+        ['acp'],
+        { COMSPEC: 'C:\\Windows\\System32\\cmd.exe' },
+        'win32',
+      );
+      expect(nodeTailPrepared.command).toBe('C:\\Windows\\System32\\cmd.exe');
+      expect(nodeTailPrepared.windowsVerbatimArguments).toBe(true);
+      expect(nodeTailPrepared.args.slice(0, 3)).toEqual(['/d', '/s', '/c']);
+      expect(nodeTailPrepared.args[3]).toContain('acp');
+
+      const progTailCmd = path.join(tmpDir, 'prog-tail.cmd');
+      fs.writeFileSync(
+        progTailCmd,
+        '@ECHO off\r\nendLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "%_prog%" "%dp0%\\bin\\cli.js" %* --tail\r\n',
+      );
+      expect(parseNpmCmdShim(progTailCmd)).toBeNull();
+      expect(resolveWindowsCmdWrapper(progTailCmd)).toBeNull();
+      expect(resolveClaudeCodePathForSdk(progTailCmd, { platform: 'win32', env: {} })).toBe(progTailCmd);
+      const progTailPrepared = prepareSpawnCommand(
+        resolveExecutableForSpawn(progTailCmd, {}, 'win32'),
+        ['acp'],
+        { COMSPEC: 'C:\\Windows\\System32\\cmd.exe' },
+        'win32',
+      );
+      expect(progTailPrepared.command).toBe('C:\\Windows\\System32\\cmd.exe');
+      expect(progTailPrepared.windowsVerbatimArguments).toBe(true);
+
+      // 4. Escaping targets with flags still rejected
+      const escapeFlagsCmd = path.join(tmpDir, 'escape-flags.cmd');
+      fs.writeFileSync(escapeFlagsCmd, 'node --no-warnings "%~dp0\\..\\..\\outside-npm-shim.js" --fixed %*\r\n');
+      expect(parseNpmCmdShim(escapeFlagsCmd)).toBeNull();
+      expect(resolveWindowsCmdWrapper(escapeFlagsCmd)).toBeNull();
+      void outsideJs;
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

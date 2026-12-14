@@ -1710,6 +1710,15 @@ type ParseNpmCmdShimResult =
   | { status: 'rejected' }
   | { status: 'none' };
 
+const NPM_CMD_SHIM_PREAMBLE_RE = /^endLocal\s*&\s*goto\s+[^&\r\n]+\|\|\s*title\s+[^&\r\n]+&\s*/i;
+// Strict standard no-extra-args npm shim invocation line:
+// optional cmd-shim preamble (stripped first), node runner token, single "%dp0%\..." / "%~dp0\..." target, trailing %* only.
+const STANDARD_NPM_CMD_LINE_RE = /^(?:"%_prog%"|"(?:[^"\r\n]*?[\\/])?node(?:\.exe)?"|node(?:\.exe)?)\s+"%(?:~dp0|dp0%)[\\/]([^"\r\n]+)"\s+%\*\s*$/i;
+
+function stripNpmCmdShimPreamble(trimmedLine: string): string {
+  return trimmedLine.replace(NPM_CMD_SHIM_PREAMBLE_RE, '').trim();
+}
+
 function parseNpmCmdShimResult(cmdPath: string): ParseNpmCmdShimResult {
   let content: string;
   try {
@@ -1718,25 +1727,23 @@ function parseNpmCmdShimResult(cmdPath: string): ParseNpmCmdShimResult {
     return { status: 'none' };
   }
   const dp0 = dirnameSmart(cmdPath);
-  // 1. Standard JS/MJS/CJS target (`"%dp0%\...\cli.js"` or `"%~dp0\...\cli.js"`).
-  const jsMatch = content.match(/"%(?:~dp0|dp0%)[\\/]([^"\r\n]+\.(?:js|mjs|cjs))"/i);
-  if (jsMatch) {
-    const rawInner = jsMatch[1]!;
-    const inner = rawInner.split(/[\\/]/).join(path.sep);
-    const resolved = normalizeBatchPath(joinSmart(dp0, inner));
+  for (const rawLine of content.split(/\r?\n/)) {
+    const cmdLine = stripNpmCmdShimPreamble(rawLine.trim());
+    if (!cmdLine) continue;
+    const match = cmdLine.match(STANDARD_NPM_CMD_LINE_RE);
+    if (!match?.[1]) continue;
+    const rawInner = match[1].trim();
+    if (!rawInner || /[%&|<>^\r\n\0]/.test(rawInner)) return { status: 'rejected' };
+    if (/\.(?:exe|com|cmd|bat|ps1|vbs|dll)$/i.test(rawInner)) return { status: 'rejected' };
+    const resolved = normalizeBatchPath(joinSmart(dp0, rawInner.split(/[\\/]/).join(path.sep)));
     if (isRelativeBatchPathEscapingBase(dp0, rawInner, resolved)) return { status: 'rejected' };
+    if (JS_ENTRYPOINT_EXT_RE.test(rawInner)) {
+      return { status: 'matched', script: resolved };
+    }
+    if (!isRegularFileSync(resolved) || hasDosPeMagicSync(resolved)) return { status: 'rejected' };
     return { status: 'matched', script: resolved };
   }
-  // 2. Extensionless npm bin target invoked via `"%_prog%"` or `node` (e.g. `@tencent-ai/codebuddy-code\bin\codebuddy`).
-  const binMatch = content.match(/(?:"%_prog%"|"(?:[^"\r\n]*?[\\/])?node(?:\.exe)?"|\bnode(?:\.exe)?)\s+"%(?:~dp0|dp0%)[\\/]([^"\r\n]+)"/i);
-  if (!binMatch?.[1]) return { status: 'none' };
-  const rawInner = binMatch[1].trim();
-  if (!rawInner || /[%&|<>^\r\n\0]/.test(rawInner)) return { status: 'rejected' };
-  if (/\.(?:exe|com|cmd|bat|ps1|vbs|dll)$/i.test(rawInner)) return { status: 'rejected' };
-  const resolved = normalizeBatchPath(joinSmart(dp0, rawInner.split(/[\\/]/).join(path.sep)));
-  if (isRelativeBatchPathEscapingBase(dp0, rawInner, resolved)) return { status: 'rejected' };
-  if (!isRegularFileSync(resolved) || hasDosPeMagicSync(resolved)) return { status: 'rejected' };
-  return { status: 'matched', script: resolved };
+  return { status: 'none' };
 }
 
 /** Parse an npm-generated `.cmd` shim (both `.js`/`.mjs`/`.cjs` and extensionless Node bin targets)
@@ -1836,15 +1843,28 @@ export function resolveWindowsCmdWrapper(
       continue;
     }
 
-    if (/^(@?echo|setlocal|endlocal|goto|exit|if\s+errorlevel)\b/i.test(trimmed)) continue;
+    if (/^(@?echo|setlocal|endlocal|goto|exit|if\s+errorlevel)\b/i.test(trimmed) && !NPM_CMD_SHIM_PREAMBLE_RE.test(trimmed)) continue;
 
-    const rawTokens = splitCmdTokensWithQuotes(trimmed);
+    const cmdLine = stripNpmCmdShimPreamble(trimmed);
+    if (!cmdLine) continue;
+
+    const rawTokens = splitCmdTokensWithQuotes(cmdLine);
     if (!rawTokens || rawTokens.length < 2) continue;
 
-    const expandedTokens: CmdToken[] = rawTokens.map((t) => ({
-      value: expandBatchString(t.value, dp0, vars),
-      quoted: t.quoted,
-    }));
+    const usesImplicitNpmProg = rawTokens[0]!.value.toLowerCase() === '%_prog%' && !('_PROG' in vars);
+    const expandedTokens: CmdToken[] = rawTokens.map((t, idx) => {
+      if (idx === 0 && usesImplicitNpmProg) {
+        const bundledNode = normalizeBatchPath(joinSmart(dp0, 'node.exe'));
+        return {
+          value: isRegularFileSync(bundledNode) ? bundledNode : 'node',
+          quoted: t.quoted,
+        };
+      }
+      return {
+        value: expandBatchString(t.value, dp0, vars),
+        quoted: t.quoted,
+      };
+    });
 
     // Require `%*` strictly as the final unquoted forwarding token with no `%*` or `%1`-`%9` earlier.
     const lastExpanded = expandedTokens.at(-1)!;
@@ -1899,7 +1919,7 @@ export function resolveWindowsCmdWrapper(
           return null;
         }
         if (isRegularFileSync(scriptPath) && !hasDosPeMagicSync(scriptPath)) {
-          const headRefVars = collectReferencedBatchVars(headRawSource);
+          const headRefVars = usesImplicitNpmProg ? [] : collectReferencedBatchVars(headRawSource);
           if (headRefVars.some((ref) => taintedVars.has(ref))) return null;
           const hasExplicitDir = headRaw.includes('/') || headRaw.includes('\\');
           const explicitNode = normalizeBatchPath(headRaw);
