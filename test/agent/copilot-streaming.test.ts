@@ -1106,4 +1106,270 @@ describe('CopilotSdkProvider streaming accumulator', () => {
 
     await provider.disconnect();
   });
+
+  it('serializes same-session permission updates so overlapping transitions preserve final posture without blocking fresh/cancel', async () => {
+    const createHandlers: Array<(cfg: Record<string, any>) => Promise<Record<string, any>>> = [];
+    const resumeHandlers: Array<(_id: string, cfg: Record<string, any>) => Promise<Record<string, any>>> = [];
+    const configsBySessionId = new Map<string, Record<string, any>>();
+    const approvals: Array<{ sessionId: string; req: any }> = [];
+
+    const makeSess = (sessionId: string, initialMode: 'manual' | 'allow-all', withSetMode = true) => {
+      const modeCalls: string[] = [];
+      let liveMode: 'manual' | 'allow-all' = initialMode;
+      const queuedSetModeImpls: Array<(mode: 'manual' | 'allow-all') => Promise<{ success: boolean; mode: 'manual' | 'allow-all' }>> = [];
+      const sess: Record<string, any> = {
+        sessionId,
+        modeCalls,
+        getLiveMode: () => liveMode,
+        enqueueSetMode: (fn: (mode: 'manual' | 'allow-all') => Promise<{ success: boolean; mode: 'manual' | 'allow-all' }>) => {
+          queuedSetModeImpls.push(fn);
+        },
+        send: vi.fn().mockResolvedValue(undefined),
+        abort: vi.fn().mockResolvedValue(undefined),
+        setModel: vi.fn().mockResolvedValue(undefined),
+        disconnect: vi.fn().mockResolvedValue(undefined),
+        on: vi.fn(() => () => {}),
+        permissionModeResult: { success: true, mode: initialMode },
+      };
+      if (withSetMode) {
+        sess.rpc = {
+          permissions: {
+            setMode: vi.fn(async ({ mode }: { mode: 'manual' | 'allow-all' }) => {
+              modeCalls.push(mode);
+              const custom = queuedSetModeImpls.shift();
+              if (custom) {
+                const res = await custom(mode);
+                liveMode = res.mode;
+                return res;
+              }
+              liveMode = mode;
+              return { success: true, mode };
+            }),
+          },
+        };
+      }
+      return sess;
+    };
+
+    class SerialClient {
+      start = vi.fn().mockResolvedValue(undefined);
+      stop = vi.fn().mockResolvedValue(undefined);
+      getStatus = vi.fn().mockResolvedValue({ version: '1.0.117', protocolVersion: 4 });
+      getAuthStatus = vi.fn().mockResolvedValue({ isAuthenticated: true });
+      listModels = vi.fn().mockResolvedValue([]);
+      createSession = vi.fn().mockImplementation(async (cfg: Record<string, any>) => {
+        const next = createHandlers.shift();
+        if (!next) throw new Error('Unexpected createSession');
+        const sess = await next(cfg);
+        configsBySessionId.set(sess.sessionId, cfg);
+        return sess;
+      });
+      resumeSession = vi.fn().mockImplementation(async (id: string, cfg: Record<string, any>) => {
+        const next = resumeHandlers.shift();
+        if (!next) throw new Error('Unexpected resumeSession');
+        const sess = await next(id, cfg);
+        configsBySessionId.set(sess.sessionId, cfg);
+        return sess;
+      });
+      listSessions = vi.fn().mockResolvedValue([]);
+      deleteSession = vi.fn().mockResolvedValue(undefined);
+    }
+
+    copilotSdkRuntimeHooks.loadSdk = vi.fn().mockResolvedValue({ CopilotClient: SerialClient } as unknown as typeof import('@microsoft/copilot-sdk'));
+    const provider = new CopilotSdkProvider();
+    provider.onApprovalRequest((sessionId, req) => approvals.push({ sessionId, req }));
+    const sessionInfos: Array<{ routeId: string; resumeId?: string }> = [];
+    provider.onSessionInfo((routeId, info) => sessionInfos.push({ routeId, resumeId: info.resumeId }));
+    await provider.connect({ binaryPath: 'copilot' });
+
+    // 1. manual -> in-flight allow-all -> manual (same session via setMode)
+    const s1 = makeSess('ser-1', 'manual', true);
+    let resolveAllow!: (res: { success: boolean; mode: 'manual' | 'allow-all' }) => void;
+    let enteredAllow!: () => void;
+    const allowStarted = new Promise<void>((r) => { enteredAllow = r; });
+    s1.enqueueSetMode(() => new Promise((resolve) => {
+      resolveAllow = resolve;
+      enteredAllow();
+    }));
+    createHandlers.push(async () => s1);
+
+    await provider.createSession({
+      sessionKey: 'r-ser-1',
+      cwd: '/tmp/project',
+      settings: { dangerouslySkipPermissions: false },
+    });
+    const toAllow = provider.createSession({
+      sessionKey: 'r-ser-1',
+      cwd: '/tmp/project',
+      settings: { dangerouslySkipPermissions: true },
+    });
+    await allowStarted;
+    let secondSettled = false;
+    const toManual = provider.createSession({
+      sessionKey: 'r-ser-1',
+      cwd: '/tmp/project',
+      settings: { dangerouslySkipPermissions: false },
+    }).then((res) => {
+      secondSettled = true;
+      return res;
+    });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(secondSettled).toBe(false);
+    expect(s1.modeCalls).toEqual(['allow-all']);
+
+    resolveAllow({ success: true, mode: 'allow-all' });
+    await expect(toAllow).resolves.toBe('r-ser-1');
+    await expect(toManual).resolves.toBe('r-ser-1');
+    expect(s1.modeCalls).toEqual(['allow-all', 'manual']);
+    expect(s1.getLiveMode()).toBe('manual');
+
+    // Final cached & SDK posture must enforce manual approval
+    const permCheck1 = configsBySessionId.get('ser-1')!.permissions.onRequest({ kind: 'shell', toolCallId: 'c1', command: 'ls' });
+    await vi.waitFor(() => expect(approvals).toHaveLength(1), { timeout: 500 });
+    await provider.respondApproval('r-ser-1', approvals[0].req.id, true);
+    await expect(permCheck1).resolves.toEqual({ kind: 'approved' });
+    // Retry with false remains manual without extra RPC
+    await provider.createSession({
+      sessionKey: 'r-ser-1',
+      cwd: '/tmp/project',
+      settings: { dangerouslySkipPermissions: false },
+    });
+    expect(s1.modeCalls).toEqual(['allow-all', 'manual']);
+
+    // 2. Reverse: allow-all -> in-flight manual -> allow-all (same session via setMode)
+    const s2 = makeSess('ser-2', 'allow-all', true);
+    let resolveManual!: (res: { success: boolean; mode: 'manual' | 'allow-all' }) => void;
+    let enteredManual!: () => void;
+    const manualStarted = new Promise<void>((r) => { enteredManual = r; });
+    s2.enqueueSetMode(() => new Promise((resolve) => {
+      resolveManual = resolve;
+      enteredManual();
+    }));
+    createHandlers.push(async () => s2);
+
+    await provider.createSession({
+      sessionKey: 'r-ser-2',
+      cwd: '/tmp/project',
+      settings: { dangerouslySkipPermissions: true },
+    });
+    const revManual = provider.createSession({
+      sessionKey: 'r-ser-2',
+      cwd: '/tmp/project',
+      settings: { dangerouslySkipPermissions: false },
+    });
+    await manualStarted;
+    const revAllow = provider.createSession({
+      sessionKey: 'r-ser-2',
+      cwd: '/tmp/project',
+      settings: { dangerouslySkipPermissions: true },
+    });
+    resolveManual({ success: true, mode: 'manual' });
+    await expect(revManual).resolves.toBe('r-ser-2');
+    await expect(revAllow).resolves.toBe('r-ser-2');
+    expect(s2.modeCalls).toEqual(['manual', 'allow-all']);
+    expect(s2.getLiveMode()).toBe('allow-all');
+    await expect(configsBySessionId.get('ser-2')!.permissions.onRequest({ kind: 'shell', toolCallId: 'c2', command: 'pwd' }))
+      .resolves.toEqual({ kind: 'approved' });
+
+    // 3. manual -> in-flight allow-all -> manual when setMode is missing (same-ID replaceSession fallback)
+    const s3Init = makeSess('ser-3', 'manual', false);
+    const s3Allow = makeSess('ser-3', 'allow-all', false);
+    const s3Manual = makeSess('ser-3', 'manual', false);
+    let resolveFallbackAllow!: (sess: Record<string, any>) => void;
+    let enteredFallbackAllow!: () => void;
+    const fallbackAllowStarted = new Promise<void>((r) => { enteredFallbackAllow = r; });
+    const resumeModesSeen: string[] = [];
+    createHandlers.push(async () => s3Init);
+    resumeHandlers.push(
+      (_id, cfg) => {
+        resumeModesSeen.push(cfg.permissions.mode);
+        return new Promise((resolve) => {
+          resolveFallbackAllow = resolve;
+          enteredFallbackAllow();
+        });
+      },
+      async (_id, cfg) => {
+        resumeModesSeen.push(cfg.permissions.mode);
+        return s3Manual;
+      },
+    );
+
+    await provider.createSession({
+      sessionKey: 'r-ser-3',
+      cwd: '/tmp/project',
+      settings: { dangerouslySkipPermissions: false },
+    });
+    const fbAllow = provider.createSession({
+      sessionKey: 'r-ser-3',
+      cwd: '/tmp/project',
+      settings: { dangerouslySkipPermissions: true },
+    });
+    await fallbackAllowStarted;
+    const fbManual = provider.createSession({
+      sessionKey: 'r-ser-3',
+      cwd: '/tmp/project',
+      settings: { dangerouslySkipPermissions: false },
+    });
+    await Promise.resolve();
+    expect(resumeModesSeen).toEqual(['allow-all']);
+    resolveFallbackAllow(s3Allow);
+    await expect(fbAllow).resolves.toBe('r-ser-3');
+    await expect(fbManual).resolves.toBe('r-ser-3');
+    expect(resumeModesSeen).toEqual(['allow-all', 'manual']);
+    const fbPerm = configsBySessionId.get('ser-3')!.permissions.onRequest({ kind: 'shell', toolCallId: 'c3', command: 'ls' });
+    await vi.waitFor(() => expect(approvals).toHaveLength(2), { timeout: 500 });
+    await provider.respondApproval('r-ser-3', approvals[1].req.id, true);
+    await expect(fbPerm).resolves.toEqual({ kind: 'approved' });
+
+    // 4. fresh: true preempts BOTH hung setMode and queued !fresh update immediately without blocking
+    const s4Old = makeSess('ser-4-old', 'manual', true);
+    const s4Fresh = makeSess('ser-4-fresh', 'allow-all', true);
+    let resolveHungSetMode!: (res: { success: boolean; mode: 'manual' | 'allow-all' }) => void;
+    let enteredHungSetMode!: () => void;
+    const hungStarted = new Promise<void>((r) => { enteredHungSetMode = r; });
+    s4Old.enqueueSetMode(() => new Promise((resolve) => {
+      resolveHungSetMode = resolve;
+      enteredHungSetMode();
+    }));
+    createHandlers.push(async () => s4Old);
+    createHandlers.push(async () => s4Fresh);
+
+    await provider.createSession({
+      sessionKey: 'r-ser-4',
+      cwd: '/tmp/project',
+      settings: { dangerouslySkipPermissions: false },
+    });
+    const hungAllow = provider.createSession({
+      sessionKey: 'r-ser-4',
+      cwd: '/tmp/project',
+      settings: { dangerouslySkipPermissions: true },
+    });
+    await hungStarted;
+    const queuedManual = provider.createSession({
+      sessionKey: 'r-ser-4',
+      cwd: '/tmp/project',
+      settings: { dangerouslySkipPermissions: false },
+    });
+
+    // fresh: true resolves immediately without waiting for resolveHungSetMode, and queuedManual rejects immediately
+    await provider.createSession({
+      sessionKey: 'r-ser-4',
+      cwd: '/tmp/project',
+      fresh: true,
+    });
+    await expect(queuedManual).rejects.toMatchObject({ code: 'CANCELLED' });
+    expect(s4Old.modeCalls).toEqual(['allow-all']);
+
+    resolveHungSetMode({ success: true, mode: 'allow-all' });
+    await expect(hungAllow).rejects.toMatchObject({ code: 'CANCELLED' });
+    expect(sessionInfos.filter((i) => i.routeId === 'r-ser-4').map((i) => i.resumeId))
+      .toEqual(['ser-4-old', 'ser-4-fresh']);
+    await expect(configsBySessionId.get('ser-4-fresh')!.permissions.onRequest({ kind: 'shell', toolCallId: 'c4', command: 'pwd' }))
+      .resolves.toEqual({ kind: 'approved' });
+    await provider.send('r-ser-4', 'after fresh');
+    expect(s4Fresh.send).toHaveBeenCalledTimes(1);
+
+    await provider.disconnect();
+  });
 });

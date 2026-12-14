@@ -209,7 +209,9 @@ interface CopilotSessionState {
   compactCompletionEmitted: boolean;
   rotationInProgress: boolean;
   generation: number;
-  configSyncEpoch: number;
+  configQueue: Promise<void>;
+  detachedPromise: Promise<void>;
+  resolveDetached: () => void;
   activeTurnGeneration: number;
   activeTurnReady: Promise<boolean> | null;
   resolveActiveTurnReady: ((ready: boolean) => void) | null;
@@ -561,6 +563,7 @@ export class CopilotSdkProvider implements TransportProvider, InteractiveQuestio
     this.questions.releaseAll();
     this.pendingQuestionChoices.clear();
     for (const state of this.sessions.values()) {
+      state.resolveDetached();
       this.settleActiveTurnReady(state, false);
       state.unsubscribes.forEach((fn) => fn());
       try { await state.session.disconnect?.(); } catch {}
@@ -585,60 +588,59 @@ export class CopilotSdkProvider implements TransportProvider, InteractiveQuestio
     this.assertConnected();
     const routeId = config.bindExistingKey ?? config.sessionKey;
     const existing = this.sessions.get(routeId);
-    const effectiveSettings = !config.fresh && config.settings === undefined
-      ? existing?.sessionSettings
-      : config.settings;
-    const posture = resolveCopilotPermissionPosture(this.config as Record<string, unknown> | null, effectiveSettings);
     if (existing && !config.fresh) {
       const expectedRouteEpoch = this.getRouteEpoch(routeId);
-      let expectedGeneration = existing.generation;
-      const modeChanged = existing.permissionMode !== posture.permissionMode
-        || existing.autoApprovePermissions !== posture.autoApprovePermissions;
-      const shouldMutateRoute = (isNonEmptyString(config.resumeId) && config.resumeId !== existing.sessionId)
-        || modeChanged
-        || config.settings !== undefined;
-      const expectedConfigSyncEpoch = shouldMutateRoute ? ++existing.configSyncEpoch : existing.configSyncEpoch;
-      existing.sessionName = config.sessionName ?? existing.sessionName;
-      existing.projectName = config.projectName ?? existing.projectName;
-      existing.serverId = config.serverId ?? existing.serverId;
-      if (isNonEmptyString(config.agentId)) existing.model = config.agentId;
-      if (isNonEmptyString(config.resumeId) && config.resumeId !== existing.sessionId) {
-        expectedGeneration = await this.replaceSession(
-          existing,
-          config.resumeId,
-          effectiveSettings,
-          expectedRouteEpoch,
-          expectedConfigSyncEpoch,
-        );
-      } else if (modeChanged || config.settings !== undefined) {
-        if (modeChanged) {
-          expectedGeneration = await this.syncExistingSessionPermissionMode(
+      return await this.enqueueSessionConfigUpdate(existing, expectedRouteEpoch, async () => {
+        if (existing.rotationInProgress) {
+          throw this.makeRouteSupersededError(routeId, 'poisoned session rotation');
+        }
+        const effectiveSettings = config.settings === undefined
+          ? existing.sessionSettings
+          : config.settings;
+        const posture = resolveCopilotPermissionPosture(this.config as Record<string, unknown> | null, effectiveSettings);
+        existing.sessionName = config.sessionName ?? existing.sessionName;
+        existing.projectName = config.projectName ?? existing.projectName;
+        existing.serverId = config.serverId ?? existing.serverId;
+        if (isNonEmptyString(config.agentId)) existing.model = config.agentId;
+        const modeChanged = existing.permissionMode !== posture.permissionMode
+          || existing.autoApprovePermissions !== posture.autoApprovePermissions;
+        let expectedGeneration = existing.generation;
+        if (isNonEmptyString(config.resumeId) && config.resumeId !== existing.sessionId) {
+          expectedGeneration = await this.replaceSession(
             existing,
-            posture,
+            config.resumeId,
             effectiveSettings,
             expectedRouteEpoch,
-            expectedConfigSyncEpoch,
           );
-        } else {
-          existing.sessionSettings = effectiveSettings;
+        } else if (modeChanged || config.settings !== undefined) {
+          if (modeChanged) {
+            expectedGeneration = await this.syncExistingSessionPermissionMode(
+              existing,
+              posture,
+              effectiveSettings,
+              expectedRouteEpoch,
+            );
+          } else {
+            existing.sessionSettings = effectiveSettings;
+          }
         }
-      }
-      if (
-        this.sessions.get(routeId) !== existing
-        || existing.generation !== expectedGeneration
-        || existing.configSyncEpoch !== expectedConfigSyncEpoch
-        || this.getRouteEpoch(routeId) !== expectedRouteEpoch
-        || !this.client
-      ) {
-        throw this.makeRouteSupersededError(routeId, 'session update');
-      }
-      this.emitSessionInfo(routeId, {
-        resumeId: existing.sessionId,
-        ...(existing.model ? { model: existing.model } : {}),
-        ...(existing.effort ? { effort: existing.effort } : {}),
+        if (
+          this.sessions.get(routeId) !== existing
+          || existing.generation !== expectedGeneration
+          || this.getRouteEpoch(routeId) !== expectedRouteEpoch
+          || !this.client
+        ) {
+          throw this.makeRouteSupersededError(routeId, 'session update');
+        }
+        this.emitSessionInfo(routeId, {
+          resumeId: existing.sessionId,
+          ...(existing.model ? { model: existing.model } : {}),
+          ...(existing.effort ? { effort: existing.effort } : {}),
+        });
+        return routeId;
       });
-      return routeId;
     }
+    const effectiveSettings = config.settings;
     const expectedRouteEpoch = this.bumpRouteEpoch(routeId);
     if (existing && config.fresh) {
       this.detachSessionState(existing);
@@ -665,6 +667,10 @@ export class CopilotSdkProvider implements TransportProvider, InteractiveQuestio
       }
       throw this.makeRouteSupersededError(routeId, 'session creation');
     }
+    let resolveDetached!: () => void;
+    const detachedPromise = new Promise<void>((resolve) => {
+      resolveDetached = resolve;
+    });
     const state: CopilotSessionState = {
       routeId,
       sessionName: config.sessionName,
@@ -692,7 +698,9 @@ export class CopilotSdkProvider implements TransportProvider, InteractiveQuestio
       compactCompletionEmitted: false,
       rotationInProgress: false,
       generation: 0,
-      configSyncEpoch: 0,
+      configQueue: Promise.resolve(),
+      detachedPromise,
+      resolveDetached,
       activeTurnGeneration: 0,
       activeTurnReady: null,
       resolveActiveTurnReady: null,
@@ -735,6 +743,7 @@ export class CopilotSdkProvider implements TransportProvider, InteractiveQuestio
   }
 
   private detachSessionState(state: CopilotSessionState): void {
+    state.resolveDetached();
     this.settleActiveTurnReady(state, false);
     this.questions.release(state.routeId);
     this.pendingQuestionChoices.delete(state.routeId);
@@ -1774,13 +1783,11 @@ export class CopilotSdkProvider implements TransportProvider, InteractiveQuestio
     posture: ReturnType<typeof resolveCopilotPermissionPosture>,
     nextSettings: SessionConfig['settings'],
     expectedRouteEpoch: number,
-    expectedConfigSyncEpoch: number,
   ): Promise<number> {
     const expectedGeneration = state.generation;
     const ownsRoute = (): boolean =>
       this.sessions.get(state.routeId) === state
       && state.generation === expectedGeneration
-      && state.configSyncEpoch === expectedConfigSyncEpoch
       && this.getRouteEpoch(state.routeId) === expectedRouteEpoch
       && this.client !== null;
     const setMode = state.session.rpc?.permissions?.setMode;
@@ -1826,7 +1833,6 @@ export class CopilotSdkProvider implements TransportProvider, InteractiveQuestio
       state.sessionId,
       nextSettings,
       expectedRouteEpoch,
-      expectedConfigSyncEpoch,
     );
   }
 
@@ -1835,7 +1841,6 @@ export class CopilotSdkProvider implements TransportProvider, InteractiveQuestio
     resumeId: string,
     nextSettings: SessionConfig['settings'] = state.sessionSettings,
     expectedRouteEpoch: number = this.getRouteEpoch(state.routeId),
-    expectedConfigSyncEpoch: number = state.configSyncEpoch,
   ): Promise<number> {
     this.settleActiveTurnReady(state, false);
     const oldSessionId = state.sessionId;
@@ -1844,7 +1849,6 @@ export class CopilotSdkProvider implements TransportProvider, InteractiveQuestio
     const ownsPreAttachRoute = (): boolean =>
       this.sessions.get(state.routeId) === state
       && state.generation === expectedGeneration
-      && state.configSyncEpoch === expectedConfigSyncEpoch
       && this.getRouteEpoch(state.routeId) === expectedRouteEpoch
       && this.client !== null;
     const { session: resumed, verified, refusalError } = await this.openVerifiedSdkSession({
@@ -1915,7 +1919,6 @@ export class CopilotSdkProvider implements TransportProvider, InteractiveQuestio
     const ownsPostAttachRoute = (): boolean =>
       this.sessions.get(state.routeId) === state
       && state.generation === attachedGeneration
-      && state.configSyncEpoch === expectedConfigSyncEpoch
       && this.getRouteEpoch(state.routeId) === expectedRouteEpoch
       && this.client !== null;
     if (refusalError) {
@@ -1958,6 +1961,31 @@ export class CopilotSdkProvider implements TransportProvider, InteractiveQuestio
       if (state.sessionId === sessionId) return state;
     }
     return undefined;
+  }
+
+  private enqueueSessionConfigUpdate<T>(
+    state: CopilotSessionState,
+    expectedRouteEpoch: number,
+    action: () => Promise<T>,
+  ): Promise<T> {
+    const prev = state.configQueue;
+    const run = prev
+      .catch(() => undefined)
+      .then(async () => {
+        if (
+          this.sessions.get(state.routeId) !== state
+          || this.getRouteEpoch(state.routeId) !== expectedRouteEpoch
+          || !this.client
+        ) {
+          throw this.makeRouteSupersededError(state.routeId, 'session update');
+        }
+        return await action();
+      });
+    state.configQueue = Promise.race([
+      run.then(() => undefined, () => undefined),
+      state.detachedPromise,
+    ]);
+    return run;
   }
 
   private getRouteEpoch(routeId: string): number {
