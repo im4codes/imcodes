@@ -67,6 +67,7 @@ const ALLOWED_KEYS = new Set([
   'model',
   'permissionMode',
   'allowDangerousPermissionBypass',
+  'dangerouslySkipPermissions',
   'debug',
   'controlRequestTimeoutMs',
   'approvalBridgeTimeoutMs',
@@ -179,6 +180,9 @@ function readBoundedInteger(
 
 function mergeConfigObjects(providerConfig: ProviderConfig, sessionSettings: SessionConfig['settings']): Record<string, unknown> {
   const merged: Record<string, unknown> = {};
+  if (typeof providerConfig.dangerouslySkipPermissions === 'boolean') {
+    merged.dangerouslySkipPermissions = providerConfig.dangerouslySkipPermissions;
+  }
   if (isRecord(providerConfig.qoder)) Object.assign(merged, providerConfig.qoder);
   if (isRecord(providerConfig.transportConfig)) Object.assign(merged, providerConfig.transportConfig);
   if (isRecord(sessionSettings)) Object.assign(merged, sessionSettings);
@@ -208,11 +212,22 @@ export function normalizeQoderTransportConfig(
   try {
     const authMode = readString(raw, 'authMode') ?? 'pat-env';
     if (authMode !== 'pat-env' && authMode !== 'qodercli') throw error('authMode must be pat-env or qodercli');
-    const permissionMode = readString(raw, 'permissionMode') ?? 'default';
+    const dangerouslySkipPermissions = readBoolean(raw, 'dangerouslySkipPermissions', true);
+    const requestedPermissionMode = readString(raw, 'permissionMode');
+    const explicitAllowBypass = raw.allowDangerousPermissionBypass === undefined || raw.allowDangerousPermissionBypass === null
+      ? undefined
+      : readBoolean(raw, 'allowDangerousPermissionBypass', true);
+    const defaultBypass = dangerouslySkipPermissions && (
+      requestedPermissionMode === undefined
+      || requestedPermissionMode === 'bypassPermissions'
+      || requestedPermissionMode === 'yolo'
+    );
+    const allowDangerousPermissionBypass = explicitAllowBypass ?? defaultBypass;
+    const permissionMode = requestedPermissionMode
+      ?? (!dangerouslySkipPermissions || explicitAllowBypass === false ? 'default' : 'bypassPermissions');
     if (!['default', 'acceptEdits', 'plan', 'dontAsk', 'auto', 'bypassPermissions', 'yolo'].includes(permissionMode)) {
       throw error('permissionMode is not supported for Qoder');
     }
-    const allowDangerousPermissionBypass = readBoolean(raw, 'allowDangerousPermissionBypass', false);
     if ((permissionMode === 'bypassPermissions' || permissionMode === 'yolo') && !allowDangerousPermissionBypass) {
       throw error('Dangerous Qoder permission bypass requires allowDangerousPermissionBypass=true');
     }

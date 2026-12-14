@@ -590,6 +590,7 @@ describe('MuseCodeSdkProvider session and turn lifecycle', () => {
 
     const routeId = await provider.createSession({
       cwd: '/home/dev/project',
+      settings: { dangerouslySkipPermissions: false },
     });
 
     let pendingApproval: ApprovalRequest | null = null;
@@ -1119,7 +1120,11 @@ describe('MuseCodeSdkProvider session and turn lifecycle', () => {
       const { sessionObj } = createMockSession();
       (sessionObj as any).fold = liveFold();
       (provider as any).client = { startSession: vi.fn().mockResolvedValue(sessionObj) };
-      const routeId = await provider.createSession({ cwd: '/home/dev/project', model: 'muse-wonder-1.0' });
+      const routeId = await provider.createSession({
+      cwd: '/home/dev/project',
+      model: 'muse-wonder-1.0',
+      settings: { dangerouslySkipPermissions: false },
+    });
 
       let message: any = null;
       provider.onComplete((_s, m) => { message = m; });
@@ -1179,7 +1184,11 @@ describe('MuseCodeSdkProvider session and turn lifecycle', () => {
     const approvals: ApprovalRequest[] = [];
     provider.onApprovalRequest((_sid, req) => approvals.push(req));
 
-    const routeId = await provider.createSession({ cwd: '/home/dev/project', model: 'muse-wonder-1.0' });
+    const routeId = await provider.createSession({
+      cwd: '/home/dev/project',
+      model: 'muse-wonder-1.0',
+      settings: { dangerouslySkipPermissions: false },
+    });
     expect(approvalHandler).toBeTypeOf('function');
 
     const denied = await approvalHandler({
@@ -1213,5 +1222,91 @@ describe('MuseCodeSdkProvider session and turn lifecycle', () => {
     await provider.respondApproval(routeId, 'muse-appr-2', true);
     await expect(ownerPromise).resolves.toEqual({ choiceId: 'allow-once' });
     await provider.endSession(routeId);
+  });
+
+  it('auto-approves under default allowAll posture, preferring once over session when toolExecutionGuard is set', async () => {
+    const provider = new MuseCodeSdkProvider();
+    let mode: 'deny' | 'throw-participant' | 'allow' = 'deny';
+    provider.setParticipantTurnResolver(() => mode === 'throw-participant');
+    provider.setToolExecutionGuard((_sid, req) => {
+      if (mode === 'deny' && JSON.stringify(req.input).includes('.ssh')) {
+        return { allow: false, reason: 'Sensitive path policy' };
+      }
+      if (mode === 'throw-participant') {
+        throw new Error('guard boom');
+      }
+      return { allow: true };
+    });
+
+    let approvalHandler: any = null;
+    const sessionObj = {
+      sessionId: 'muse-auto-session',
+      onApproval: vi.fn().mockImplementation((handler) => {
+        approvalHandler = handler;
+      }),
+      sendUserTurn: vi.fn(),
+    };
+    (provider as any).client = { startSession: vi.fn().mockResolvedValue(sessionObj) };
+
+    const approvals: ApprovalRequest[] = [];
+    provider.onApprovalRequest((_sid, req) => approvals.push(req));
+
+    const routeId = await provider.createSession({ cwd: '/home/dev/project', model: 'muse-wonder-1.0' });
+    const choices = [
+      { choiceId: 'allow-session', label: 'Allow session', decision: 'approvedForSession', scope: 'session' },
+      { choiceId: 'allow-once', label: 'Allow once', decision: 'approved', scope: 'once' },
+      { choiceId: 'deny-once', label: 'Deny', decision: 'denied', scope: 'once' },
+    ];
+
+    // Guard blocks before auto-approval
+    await expect(approvalHandler({
+      approvalId: 'muse-auto-1',
+      toolCallId: 'tc-auto-1',
+      toolName: 'read',
+      rawArgs: { file_path: '/home/dev/.ssh/id_rsa' },
+      availableChoices: choices,
+    })).resolves.toEqual({ choiceId: 'deny-once' });
+
+    // Participant guard error fails closed
+    mode = 'throw-participant';
+    await expect(approvalHandler({
+      approvalId: 'muse-auto-2',
+      toolCallId: 'tc-auto-2',
+      toolName: 'bash',
+      rawArgs: 'git commit -m x',
+      availableChoices: choices,
+    })).resolves.toEqual({ choiceId: 'deny-once' });
+
+    // Allowed call with guard installed prefers single-use 'approved' ('once')
+    mode = 'allow';
+    await expect(approvalHandler({
+      approvalId: 'muse-auto-3',
+      toolCallId: 'tc-auto-3',
+      toolName: 'bash',
+      rawArgs: 'ls -la',
+      availableChoices: choices,
+    })).resolves.toEqual({ choiceId: 'allow-once' });
+    expect(approvals).toHaveLength(0);
+    await provider.endSession(routeId);
+
+    // Without toolExecutionGuard, prefers session-wide approval when offered
+    const noGuardProvider = new MuseCodeSdkProvider();
+    let noGuardHandler: any = null;
+    (noGuardProvider as any).client = {
+      startSession: vi.fn().mockResolvedValue({
+        sessionId: 'muse-auto-noguard',
+        onApproval: vi.fn().mockImplementation((handler) => { noGuardHandler = handler; }),
+        sendUserTurn: vi.fn(),
+      }),
+    };
+    const noGuardRoute = await noGuardProvider.createSession({ cwd: '/home/dev/project', model: 'muse-wonder-1.0' });
+    await expect(noGuardHandler({
+      approvalId: 'muse-auto-4',
+      toolCallId: 'tc-auto-4',
+      toolName: 'bash',
+      rawArgs: 'ls',
+      availableChoices: choices,
+    })).resolves.toEqual({ choiceId: 'allow-session' });
+    await noGuardProvider.endSession(noGuardRoute);
   });
 });

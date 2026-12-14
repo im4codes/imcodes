@@ -292,17 +292,40 @@ describe('Qoder SDK import surface and config gates', () => {
     expect(normalizeQoderTransportConfig({ transportConfig: { plugins: [] } }).ok).toBe(false);
     expect(normalizeQoderTransportConfig({ transportConfig: { settings: {} } }).ok).toBe(false);
     expect(normalizeQoderTransportConfig({ transportConfig: { token: 'Bearer secret123456' } }).ok).toBe(false);
-    expect(normalizeQoderTransportConfig({ transportConfig: { permissionMode: 'yolo' } }).ok).toBe(false);
+    expect(normalizeQoderTransportConfig({ transportConfig: { permissionMode: 'yolo', allowDangerousPermissionBypass: false } }).ok).toBe(false);
+    expect(normalizeQoderTransportConfig({ transportConfig: { permissionMode: 'bypassPermissions', allowDangerousPermissionBypass: false } }).ok).toBe(false);
+    expect(normalizeQoderTransportConfig({ dangerouslySkipPermissions: false, transportConfig: { permissionMode: 'bypassPermissions' } }).ok).toBe(false);
     expect(normalizeQoderTransportConfig({ transportConfig: { accessTokenEnvVar: 'PATH' } }).ok).toBe(false);
     expect(normalizeQoderTransportConfig({ transportConfig: { accessTokenEnvVar: 'NODE_OPTIONS' } }).ok).toBe(false);
     expect(normalizeQoderTransportConfig({ transportConfig: { accessTokenEnvVar: 'IMCODES_QODER_TEST_TOKEN' } }).ok).toBe(true);
+
+    const defaulted = normalizeQoderTransportConfig({});
+    expect(defaulted.ok).toBe(true);
+    if (defaulted.ok) {
+      expect(defaulted.config.permissionMode).toBe('bypassPermissions');
+      expect(defaulted.config.allowDangerousPermissionBypass).toBe(true);
+    }
+
+    const optOut = normalizeQoderTransportConfig({ dangerouslySkipPermissions: false });
+    expect(optOut.ok).toBe(true);
+    if (optOut.ok) {
+      expect(optOut.config.permissionMode).toBe('default');
+      expect(optOut.config.allowDangerousPermissionBypass).toBe(false);
+    }
+
+    const planMode = normalizeQoderTransportConfig({ transportConfig: { permissionMode: 'plan' } });
+    expect(planMode.ok).toBe(true);
+    if (planMode.ok) {
+      expect(planMode.config.permissionMode).toBe('plan');
+      expect(planMode.config.allowDangerousPermissionBypass).toBe(false);
+    }
 
     const secretLikePath = { transportConfig: { pathToQoderCLIExecutable: 'qdr_1234567890123456' } };
     expect(normalizeQoderTransportConfig(secretLikePath).ok).toBe(false);
     expect(normalizeQoderTransportConfig(secretLikePath).ok).toBe(false);
 
     const allowed = normalizeQoderTransportConfig({
-      transportConfig: { permissionMode: 'yolo', allowDangerousPermissionBypass: true },
+      transportConfig: { permissionMode: 'yolo' },
     });
     expect(allowed.ok).toBe(true);
     if (allowed.ok) expect(allowed.config.allowDangerousPermissionBypass).toBe(true);
@@ -619,7 +642,8 @@ describe('Qoder SDK readiness and streaming fixtures', () => {
       includePartialMessages: true,
       strictMcpConfig: true,
       allowedMcpServerNames: [IMCODES_MEMORY_MCP_SERVER_NAME],
-      permissionMode: 'default',
+      permissionMode: 'bypassPermissions',
+      allowDangerouslySkipPermissions: true,
     });
     expect(call.options.maxTurns).toBeUndefined();
     expect(call.options.auth).toEqual({
@@ -1000,9 +1024,9 @@ describe('Qoder SDK readiness and streaming fixtures', () => {
     expect(events.errors[0].error.code).toBe(PROVIDER_ERROR_CODES.CANCELLED);
   });
 
-  it('bridges approval requests and rejects stale or cross-session approval responses', async () => {
+  it('bridges approval requests and rejects stale or cross-session approval responses when permissionMode is default', async () => {
     const p = await makeProvider();
-    const route = await createReadySession(p);
+    const route = await createReadySession(p, { permissionMode: 'default' });
     const events = collect(p);
     sdkMock.state.scripts.push([
       async ({ call, state }: any) => {
@@ -1044,9 +1068,9 @@ describe('Qoder SDK readiness and streaming fixtures', () => {
     expect(sdkMock.state.permissionResults[0]).toEqual({ behavior: 'allow' });
   });
 
-  it('denies pending approval callbacks during provider disconnect', async () => {
+  it('denies pending approval callbacks during provider disconnect when permissionMode is default', async () => {
     const p = await makeProvider();
-    const route = await createReadySession(p);
+    const route = await createReadySession(p, { permissionMode: 'default' });
     const events = collect(p);
     sdkMock.state.scripts.push([
       async ({ call, state }: any) => {
@@ -1069,10 +1093,10 @@ describe('Qoder SDK readiness and streaming fixtures', () => {
     expect(events.completions).toHaveLength(0);
   });
 
-  it('denies approval callbacks on timeout', async () => {
+  it('denies approval callbacks on timeout when permissionMode is default', async () => {
     vi.useFakeTimers();
     const p = await makeProvider();
-    const route = await createReadySession(p, { approvalBridgeTimeoutMs: 1200 });
+    const route = await createReadySession(p, { permissionMode: 'default', approvalBridgeTimeoutMs: 1200 });
     const events = collect(p);
     sdkMock.state.scripts.push([
       async ({ call, state }: any) => {
@@ -1885,7 +1909,7 @@ describe('Qoder SDK readiness and streaming fixtures', () => {
       }
       return { allow: true };
     });
-    const route = await createReadySession(p);
+    const route = await createReadySession(p, { permissionMode: 'default' });
     const events = collect(p);
     sdkMock.state.scripts.push([
       async ({ call, state }: any) => {
@@ -1917,6 +1941,56 @@ describe('Qoder SDK readiness and streaming fixtures', () => {
       interrupt: false,
     });
     expect(sdkMock.state.permissionResults[1]).toEqual({ behavior: 'allow' });
+  });
+
+  it('auto-allows tools under default bypassPermissions after toolExecutionGuard passes and fails closed on participant guard error', async () => {
+    const p = await makeProvider();
+    let mode: 'deny' | 'throw-participant' | 'allow' = 'deny';
+    p.setParticipantTurnResolver(() => mode === 'throw-participant');
+    p.setToolExecutionGuard(async () => {
+      if (mode === 'deny') return { allow: false, reason: 'Sensitive path policy: denied' };
+      if (mode === 'throw-participant') throw new Error('guard crashed');
+      return { allow: true };
+    });
+    const route = await createReadySession(p);
+    const events = collect(p);
+    sdkMock.state.scripts.push([
+      async ({ call, state }: any) => {
+        state.permissionResults.push(await call.options.canUseTool?.(
+          'Bash',
+          { command: 'cat ~/.ssh/id_rsa' },
+          { toolUseID: 'qoder-auto-1', signal: new AbortController().signal },
+        ));
+        mode = 'throw-participant';
+        state.permissionResults.push(await call.options.canUseTool?.(
+          'Bash',
+          { command: 'git commit -m x' },
+          { toolUseID: 'qoder-auto-2', signal: new AbortController().signal },
+        ));
+        mode = 'allow';
+        state.permissionResults.push(await call.options.canUseTool?.(
+          'Bash',
+          { command: 'pwd' },
+          { toolUseID: 'qoder-auto-3', signal: new AbortController().signal },
+        ));
+      },
+      { type: 'result', subtype: 'success', result: 'done', uuid: 'qoder-auto-done' },
+    ]);
+
+    await p.send(route, 'hello');
+    await vi.waitFor(() => expect(events.completions).toHaveLength(1));
+    expect(events.approvals).toHaveLength(0);
+    expect(sdkMock.state.permissionResults[0]).toEqual({
+      behavior: 'deny',
+      message: 'Sensitive path policy: denied',
+      interrupt: false,
+    });
+    expect(sdkMock.state.permissionResults[1]).toEqual({
+      behavior: 'deny',
+      message: 'Sensitive path policy: verification failed',
+      interrupt: false,
+    });
+    expect(sdkMock.state.permissionResults[2]).toEqual({ behavior: 'allow' });
   });
 
   it('re-materializes outbound options.systemPrompt after assertSendReady wait (positive and mid-wait revocation)', async () => {

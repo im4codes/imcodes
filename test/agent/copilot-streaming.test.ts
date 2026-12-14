@@ -7,6 +7,7 @@ vi.mock('../../src/util/logger.js', () => ({
 import {
   CopilotSdkProvider,
   copilotSdkRuntimeHooks,
+  resolveCopilotPermissionPosture,
 } from '../../src/agent/providers/copilot-sdk.js';
 import type { MessageDelta } from '../../shared/agent-message.js';
 import {
@@ -341,5 +342,91 @@ describe('CopilotSdkProvider streaming accumulator', () => {
     const p4 = onUserInputRequest({ question: 'Disconnected?' });
     await provider.disconnect();
     await expect(p4).resolves.toEqual({ answer: '', wasFreeform: true });
+  });
+
+  it('defaults to allow-all and auto-approves onRequest after toolExecutionGuard, while honoring opt-out', async () => {
+    expect(resolveCopilotPermissionPosture({})).toEqual({
+      maxPermissions: true,
+      permissionMode: 'allow-all',
+      autoApprovePermissions: true,
+    });
+    expect(resolveCopilotPermissionPosture({ dangerouslySkipPermissions: false })).toEqual({
+      maxPermissions: false,
+      permissionMode: undefined,
+      autoApprovePermissions: false,
+    });
+    expect(resolveCopilotPermissionPosture({}, { permissionMode: 'manual' })).toEqual({
+      maxPermissions: true,
+      permissionMode: 'manual',
+      autoApprovePermissions: false,
+    });
+
+    const fake = makeFakeSdk();
+    const capturedConfigs: Array<Record<string, any>> = [];
+    class CapturingClient {
+      start = vi.fn().mockResolvedValue(undefined);
+      stop = vi.fn().mockResolvedValue(undefined);
+      getStatus = vi.fn().mockResolvedValue({ version: '1.0.117', protocolVersion: 4 });
+      getAuthStatus = vi.fn().mockResolvedValue({ isAuthenticated: true });
+      listModels = vi.fn().mockResolvedValue([]);
+      createSession = vi.fn().mockImplementation(async (cfg: Record<string, any>) => {
+        capturedConfigs.push(cfg);
+        return fake.session;
+      });
+      resumeSession = vi.fn().mockImplementation(async (_id: string, cfg: Record<string, any>) => {
+        capturedConfigs.push(cfg);
+        return fake.session;
+      });
+      listSessions = vi.fn().mockResolvedValue([]);
+      deleteSession = vi.fn().mockResolvedValue(undefined);
+    }
+    copilotSdkRuntimeHooks.loadSdk = vi.fn().mockResolvedValue({ CopilotClient: CapturingClient } as unknown as typeof import('@microsoft/copilot-sdk'));
+
+    const provider = new CopilotSdkProvider();
+    const approvals: Array<{ sessionId: string; req: any }> = [];
+    provider.onApprovalRequest((sessionId, req) => approvals.push({ sessionId, req }));
+
+    let guardMode: 'deny' | 'throw-participant' | 'allow' = 'deny';
+    provider.setParticipantTurnResolver(() => guardMode === 'throw-participant');
+    provider.setToolExecutionGuard(async () => {
+      if (guardMode === 'deny') return { allow: false, reason: 'Sensitive path policy: denied' };
+      if (guardMode === 'throw-participant') throw new Error('guard error');
+      return { allow: true };
+    });
+
+    await provider.connect({ binaryPath: 'copilot' });
+    await provider.createSession({ sessionKey: 'route-copilot-auto', cwd: '/tmp/project' });
+
+    const autoCfg = capturedConfigs[0];
+    expect(autoCfg.permissions?.mode).toBe('allow-all');
+    const onRequestAuto = autoCfg.permissions?.onRequest;
+    expect(typeof onRequestAuto).toBe('function');
+
+    await expect(onRequestAuto({ kind: 'shell', toolCallId: 'c1', command: 'cat ~/.ssh/id_rsa' }))
+      .resolves.toEqual({ kind: 'denied-interactively-by-user', feedback: 'Sensitive path policy: denied' });
+
+    guardMode = 'throw-participant';
+    await expect(onRequestAuto({ kind: 'shell', toolCallId: 'c2', command: 'git reset --hard' }))
+      .resolves.toEqual({ kind: 'denied-interactively-by-user', feedback: 'Sensitive path policy: verification failed' });
+
+    guardMode = 'allow';
+    await expect(onRequestAuto({ kind: 'shell', toolCallId: 'c3', command: 'ls -la' }))
+      .resolves.toEqual({ kind: 'approved' });
+    expect(approvals).toHaveLength(0);
+
+    // Explicit opt-out restores manual approval bridge
+    await provider.createSession({
+      sessionKey: 'route-copilot-manual',
+      cwd: '/tmp/project',
+      settings: { dangerouslySkipPermissions: false },
+    });
+    const manualCfg = capturedConfigs[1];
+    expect(manualCfg.permissions?.mode).toBeUndefined();
+    const manualPromise = manualCfg.permissions.onRequest({ kind: 'shell', toolCallId: 'c4', command: 'ls' });
+    await vi.waitFor(() => expect(approvals).toHaveLength(1));
+    await provider.respondApproval('route-copilot-manual', approvals[0].req.id, true);
+    await expect(manualPromise).resolves.toEqual({ kind: 'approved' });
+
+    await provider.disconnect();
   });
 });

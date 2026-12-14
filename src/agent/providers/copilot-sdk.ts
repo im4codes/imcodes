@@ -73,6 +73,31 @@ import type {
 type PreToolUseHookHandler = NonNullable<SessionHooks['onPreToolUse']>;
 type PreToolUseHookInput = Parameters<PreToolUseHookHandler>[0];
 type PreToolUseHookOutput = Awaited<ReturnType<PreToolUseHookHandler>>;
+export type CopilotPermissionMode = NonNullable<NonNullable<CreateSessionOptions['permissions']>['mode']>;
+
+const COPILOT_PERMISSION_MODES: readonly CopilotPermissionMode[] = ['manual', 'assisted', 'allow-all'];
+
+export function resolveCopilotPermissionPosture(
+  providerConfig: Record<string, unknown> | null | undefined,
+  sessionSettings?: SessionConfig['settings'] | null,
+): {
+  maxPermissions: boolean;
+  permissionMode: CopilotPermissionMode | undefined;
+  autoApprovePermissions: boolean;
+} {
+  const settingsRecord = sessionSettings && typeof sessionSettings === 'object' && !Array.isArray(sessionSettings)
+    ? sessionSettings
+    : undefined;
+  const merged = { ...(providerConfig ?? {}), ...(settingsRecord ?? {}) };
+  const maxPermissions = merged.dangerouslySkipPermissions !== false;
+  const requested = typeof merged.permissionMode === 'string' ? merged.permissionMode.trim() : undefined;
+  const explicit = COPILOT_PERMISSION_MODES.includes(requested as CopilotPermissionMode)
+    ? (requested as CopilotPermissionMode)
+    : undefined;
+  const permissionMode = explicit ?? (maxPermissions ? 'allow-all' : undefined);
+  const autoApprovePermissions = maxPermissions && permissionMode !== 'manual' && permissionMode !== 'assisted';
+  return { maxPermissions, permissionMode, autoApprovePermissions };
+}
 
 const COPILOT_NATIVE_AGENT_TOOL_NAMES: ReadonlySet<string> = new Set(COPILOT_NATIVE_AGENT_TOOLS);
 
@@ -150,6 +175,8 @@ interface CopilotSessionState {
   cwd: string;
   model?: string;
   effort?: TransportEffortLevel;
+  sessionSettings?: SessionConfig['settings'];
+  autoApprovePermissions: boolean;
   currentMessageId: string | null;
   currentText: string;
   completionEmittedForCurrentTurn: boolean;
@@ -545,10 +572,15 @@ export class CopilotSdkProvider implements TransportProvider, InteractiveQuestio
     this.assertConnected();
     const routeId = config.bindExistingKey ?? config.sessionKey;
     const existing = this.sessions.get(routeId);
+    const posture = resolveCopilotPermissionPosture(this.config as Record<string, unknown> | null, config.settings);
     if (existing && !config.fresh) {
       existing.sessionName = config.sessionName ?? existing.sessionName;
       existing.projectName = config.projectName ?? existing.projectName;
       existing.serverId = config.serverId ?? existing.serverId;
+      if (config.settings !== undefined) {
+        existing.sessionSettings = config.settings;
+        existing.autoApprovePermissions = posture.autoApprovePermissions;
+      }
       if (isNonEmptyString(config.agentId)) existing.model = config.agentId;
       if (isNonEmptyString(config.resumeId) && config.resumeId !== existing.sessionId) {
         await this.replaceSession(existing, config.resumeId);
@@ -579,6 +611,8 @@ export class CopilotSdkProvider implements TransportProvider, InteractiveQuestio
       cwd: isNonEmptyString(config.cwd) ? config.cwd : process.cwd(),
       model,
       effort,
+      sessionSettings: config.settings,
+      autoApprovePermissions: posture.autoApprovePermissions,
       currentMessageId: null,
       currentText: '',
       completionEmittedForCurrentTurn: false,
@@ -1098,6 +1132,7 @@ export class CopilotSdkProvider implements TransportProvider, InteractiveQuestio
   ): CreateSessionOptions & ResumeSessionOptions {
     const routeId = config.bindExistingKey ?? config.sessionKey;
     const mappedEffort = mapEffortToCopilot(effort);
+    const posture = resolveCopilotPermissionPosture(this.config as Record<string, unknown> | null, config.settings);
     return {
       workingDirectory: config.cwd,
       ...(model ? { model } : {}),
@@ -1107,6 +1142,7 @@ export class CopilotSdkProvider implements TransportProvider, InteractiveQuestio
       },
       permissions: {
         onRequest: (request) => this.handlePermissionRequest(routeId, request as unknown as Record<string, unknown>),
+        ...(posture.permissionMode ? { mode: posture.permissionMode } : {}),
       },
       interaction: {
         onUserInputRequest: (request: UserInputRequest) =>
@@ -1411,6 +1447,9 @@ export class CopilotSdkProvider implements TransportProvider, InteractiveQuestio
         logger.warn({ provider: this.id, routeId, err }, 'Copilot permission guard failed; forwarding approval');
       }
     }
+    if (state.autoApprovePermissions) {
+      return { kind: 'approved' };
+    }
     const generation = generationOverride ?? state.generation;
     if (!this.approvalCallbacks.length) {
       return { kind: 'denied-no-approval-rule-and-could-not-request-from-user' };
@@ -1501,6 +1540,7 @@ export class CopilotSdkProvider implements TransportProvider, InteractiveQuestio
         cwd: state.cwd,
         agentId: state.model,
         effort: state.effort,
+        settings: state.sessionSettings,
       }, state.model, state.effort);
       state.session = freshSession;
       state.sessionId = freshSession.sessionId;
@@ -1552,6 +1592,7 @@ export class CopilotSdkProvider implements TransportProvider, InteractiveQuestio
       cwd: state.cwd,
       agentId: state.model,
       effort: state.effort,
+      settings: state.sessionSettings,
       resumeId,
       skipCreate: true,
     }, state.model, state.effort);

@@ -1129,6 +1129,12 @@ export class QoderSdkProvider implements TransportProvider {
         logger.warn({ provider: this.id, routeId: state.routeId, err }, 'Qoder tool execution guard failed; allowing approval flow');
       }
     }
+    if (
+      state.config.allowDangerousPermissionBypass
+      && (state.config.permissionMode === 'bypassPermissions' || state.config.permissionMode === 'yolo')
+    ) {
+      return { behavior: 'allow' };
+    }
     const approvalId = `qoder:${state.routeId}:${state.activeGeneration}:${toolUseId}`;
     const description = options.description
       ?? options.title

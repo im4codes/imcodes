@@ -157,6 +157,7 @@ interface MuseSessionState {
   cwd: string;
   env?: Record<string, string>;
   model?: string;
+  autoApprovePermissions: boolean;
   museSessionId?: string;
   session?: Session;
   activeTurn?: Turn | null;
@@ -283,12 +284,19 @@ export type MuseApprovalMode = typeof MUSE_APPROVAL_MODES[number];
  * Opt out with `dangerouslySkipPermissions: false` in the provider config, and
  * pick a specific mode with `approvalMode`.
  */
-export function resolveMusePermissionPosture(config: Record<string, unknown> | null | undefined): {
+export function resolveMusePermissionPosture(
+  config: Record<string, unknown> | null | undefined,
+  sessionSettings?: SessionConfig['settings'] | null,
+): {
   maxPermissions: boolean;
   approvalMode: MuseApprovalMode | undefined;
 } {
-  const maxPermissions = config?.dangerouslySkipPermissions !== false;
-  const requested = typeof config?.approvalMode === 'string' ? config.approvalMode : undefined;
+  const settingsRecord = sessionSettings && typeof sessionSettings === 'object' && !Array.isArray(sessionSettings)
+    ? sessionSettings
+    : undefined;
+  const merged = settingsRecord ? { ...(config ?? {}), ...settingsRecord } : config;
+  const maxPermissions = merged?.dangerouslySkipPermissions !== false;
+  const requested = typeof merged?.approvalMode === 'string' ? merged.approvalMode : undefined;
   const explicit = (MUSE_APPROVAL_MODES as readonly string[]).includes(requested ?? '')
     ? (requested as MuseApprovalMode)
     : undefined;
@@ -591,7 +599,10 @@ export class MuseCodeSdkProvider implements TransportProvider {
     );
     let session: Session;
     let resumedSession = false;
-    const posture = resolveMusePermissionPosture(this.config as Record<string, unknown> | null);
+    const posture = resolveMusePermissionPosture(
+      this.config as Record<string, unknown> | null,
+      config.settings,
+    );
 
     try {
       if (config.resumeId) {
@@ -656,6 +667,7 @@ export class MuseCodeSdkProvider implements TransportProvider {
       cwd: workspaceRoot,
       env: config.env,
       model: requestedModel || existing?.model,
+      autoApprovePermissions: posture.maxPermissions && posture.approvalMode === 'allowAll',
       museSessionId: session.sessionId,
       session,
       activeTurn: null,
@@ -1160,6 +1172,19 @@ export class MuseCodeSdkProvider implements TransportProvider {
     }
   }
 
+  private pickAutoApproveChoice(
+    choices: MuseApprovalRequest['availableChoices'],
+  ): MuseApprovalRequest['availableChoices'][number] | undefined {
+    if (this.toolExecutionGuard) {
+      return choices.find((c) => c.decision === 'approved' && c.scope === 'once')
+        ?? choices.find((c) => c.decision === 'approved')
+        ?? choices.find((c) => c.decision === 'approvedForSession');
+    }
+    return choices.find((c) => c.decision === 'approvedForSession')
+      ?? choices.find((c) => c.decision === 'approved')
+      ?? choices.find((c) => c.decision === 'approvedPolicyAmendment');
+  }
+
   private async handleApprovalRequest(routeId: string, request: MuseApprovalRequest): Promise<ApprovalDecisionInput> {
     const state = this.sessions.get(routeId);
     if (!state) {
@@ -1188,6 +1213,12 @@ export class MuseCodeSdkProvider implements TransportProvider {
           return { choiceId: denyChoice?.choiceId ?? '' };
         }
         logger.warn({ provider: this.id, routeId, err }, 'Muse permission guard failed; forwarding approval');
+      }
+    }
+    if (state.autoApprovePermissions) {
+      const autoChoice = this.pickAutoApproveChoice(request.availableChoices);
+      if (autoChoice) {
+        return { choiceId: autoChoice.choiceId };
       }
     }
     return await new Promise<ApprovalDecisionInput>((resolve) => {
