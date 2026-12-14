@@ -855,4 +855,258 @@ describePg('collab quota persistence & race safety on real PostgreSQL', () => {
       return r?.agent_type === 'claude-code-sdk' && r.quota_label === '5h 4% · 7d 9%';
     });
   }, 30_000);
+
+  it('preserves latest quota when two switch frames overlap behind a 25ms queued task and throttles repeat identical post-switch subsession syncs', async () => {
+    await upsertDbSession(db, 's-overlap-main', SRC_ID, 'deck_overlap_pg_brain', 'pgoverlap', 'brain', 'codex-sdk', '/tmp/pgoverlap', 'idle');
+
+    let stallNextSubInsertMs = 0;
+    let subQuotaUpdateCount = 0;
+    const countedDb: Database = {
+      exec: (sql) => db.exec(sql),
+      execute: (sql, params) => db.execute(sql, params),
+      queryOne: async <T = unknown>(sql: string, params: unknown[] = []): Promise<T | null> => {
+        if (stallNextSubInsertMs > 0 && sql.includes('INSERT INTO sub_sessions')) {
+          const delay = stallNextSubInsertMs;
+          stallNextSubInsertMs = 0;
+          await new Promise((r) => setTimeout(r, delay));
+        }
+        return db.queryOne<T>(sql, params);
+      },
+      transaction: (fn) => db.transaction(fn),
+      withConnection: (fn) => db.withConnection(fn),
+      close: () => db.close(),
+      query: async <T = unknown>(sql: string, params: unknown[] = []): Promise<T[]> => {
+        if (stallNextSubInsertMs > 0 && sql.includes('INSERT INTO sub_sessions')) {
+          const delay = stallNextSubInsertMs;
+          stallNextSubInsertMs = 0;
+          await new Promise((r) => setTimeout(r, delay));
+        }
+        if (sql.startsWith('UPDATE sub_sessions AS t')) {
+          subQuotaUpdateCount += 1;
+        }
+        return db.query<T>(sql, params);
+      },
+    } as Database;
+
+    const conn = await attachMockDaemon(SRC_ID, SRC_TOK, countedDb);
+
+    // 1. Seed initial Codex 22% across single-identical, single-changing, batch-identical, and batch-changing rows
+    conn.emitRaw({
+      type: 'subsession.sync.batch',
+      items: [
+        {
+          id: 'sub-ov-s-same',
+          sessionType: 'codex-sdk',
+          parentSession: 'deck_overlap_pg_brain',
+          cwd: '/tmp/pgoverlap',
+          quotaLabel: '7d 22%',
+          quotaMeta: { primary: { usedPercent: 22, windowDurationMins: 10_080 } },
+        },
+        {
+          id: 'sub-ov-s-chg',
+          sessionType: 'codex-sdk',
+          parentSession: 'deck_overlap_pg_brain',
+          cwd: '/tmp/pgoverlap',
+          quotaLabel: '7d 22%',
+          quotaMeta: { primary: { usedPercent: 22, windowDurationMins: 10_080 } },
+        },
+        {
+          id: 'sub-ov-b-same',
+          sessionType: 'codex-sdk',
+          parentSession: 'deck_overlap_pg_brain',
+          cwd: '/tmp/pgoverlap',
+          quotaLabel: '7d 22%',
+          quotaMeta: { primary: { usedPercent: 22, windowDurationMins: 10_080 } },
+        },
+        {
+          id: 'sub-ov-b-chg',
+          sessionType: 'codex-sdk',
+          parentSession: 'deck_overlap_pg_brain',
+          cwd: '/tmp/pgoverlap',
+          quotaLabel: '7d 22%',
+          quotaMeta: { primary: { usedPercent: 22, windowDurationMins: 10_080 } },
+        },
+      ],
+    });
+    await waitFor(async () => (await getSubSessionById(db, 'sub-ov-b-chg', SRC_ID))?.quota_label === '7d 22%');
+
+    // 2. Occupy the same-key serialized queue for 25ms, then queue two overlapping switch frames immediately
+    stallNextSubInsertMs = 25;
+    conn.emitRaw({
+      type: 'subsession.sync',
+      id: 'sub-ov-s-same',
+      sessionType: 'codex-sdk',
+      parentSession: 'deck_overlap_pg_brain',
+      cwd: '/tmp/pgoverlap',
+      quotaLabel: '7d 22%',
+      quotaMeta: { primary: { usedPercent: 22, windowDurationMins: 10_080 } },
+    });
+    // Two identical Claude 9% switch frames behind the 25ms occupied queue
+    conn.emitRaw({
+      type: 'subsession.sync',
+      id: 'sub-ov-s-same',
+      sessionType: 'claude-code-sdk',
+      parentSession: 'deck_overlap_pg_brain',
+      cwd: '/tmp/pgoverlap',
+      quotaLabel: '5h 4% · 7d 9%',
+      quotaMeta: { primary: { usedPercent: 4, windowDurationMins: 300 }, secondary: { usedPercent: 9, windowDurationMins: 10_080 } },
+    });
+    conn.emitRaw({
+      type: 'subsession.sync',
+      id: 'sub-ov-s-same',
+      sessionType: 'claude-code-sdk',
+      parentSession: 'deck_overlap_pg_brain',
+      cwd: '/tmp/pgoverlap',
+      quotaLabel: '5h 4% · 7d 9%',
+      quotaMeta: { primary: { usedPercent: 4, windowDurationMins: 300 }, secondary: { usedPercent: 9, windowDurationMins: 10_080 } },
+    });
+
+    // Single changing: 25ms preceding queue -> 9% then 15%
+    stallNextSubInsertMs = 25;
+    conn.emitRaw({
+      type: 'subsession.sync',
+      id: 'sub-ov-s-chg',
+      sessionType: 'codex-sdk',
+      parentSession: 'deck_overlap_pg_brain',
+      cwd: '/tmp/pgoverlap',
+      quotaLabel: '7d 22%',
+      quotaMeta: { primary: { usedPercent: 22, windowDurationMins: 10_080 } },
+    });
+    conn.emitRaw({
+      type: 'subsession.sync',
+      id: 'sub-ov-s-chg',
+      sessionType: 'claude-code-sdk',
+      parentSession: 'deck_overlap_pg_brain',
+      cwd: '/tmp/pgoverlap',
+      quotaLabel: '5h 4% · 7d 9%',
+      quotaMeta: { primary: { usedPercent: 4, windowDurationMins: 300 }, secondary: { usedPercent: 9, windowDurationMins: 10_080 } },
+    });
+    conn.emitRaw({
+      type: 'subsession.sync',
+      id: 'sub-ov-s-chg',
+      sessionType: 'claude-code-sdk',
+      parentSession: 'deck_overlap_pg_brain',
+      cwd: '/tmp/pgoverlap',
+      quotaLabel: '5h 6% · 7d 15%',
+      quotaMeta: { primary: { usedPercent: 6, windowDurationMins: 300 }, secondary: { usedPercent: 15, windowDurationMins: 10_080 } },
+    });
+
+    // Batch 25ms preceding queue -> two identical (9%, 9%) and two changing (9% -> 15%)
+    stallNextSubInsertMs = 25;
+    conn.emitRaw({
+      type: 'subsession.sync.batch',
+      items: [
+        {
+          id: 'sub-ov-b-same',
+          sessionType: 'codex-sdk',
+          parentSession: 'deck_overlap_pg_brain',
+          cwd: '/tmp/pgoverlap',
+          quotaLabel: '7d 22%',
+          quotaMeta: { primary: { usedPercent: 22, windowDurationMins: 10_080 } },
+        },
+        {
+          id: 'sub-ov-b-chg',
+          sessionType: 'codex-sdk',
+          parentSession: 'deck_overlap_pg_brain',
+          cwd: '/tmp/pgoverlap',
+          quotaLabel: '7d 22%',
+          quotaMeta: { primary: { usedPercent: 22, windowDurationMins: 10_080 } },
+        },
+      ],
+    });
+    conn.emitRaw({
+      type: 'subsession.sync.batch',
+      items: [
+        {
+          id: 'sub-ov-b-same',
+          sessionType: 'claude-code-sdk',
+          parentSession: 'deck_overlap_pg_brain',
+          cwd: '/tmp/pgoverlap',
+          quotaLabel: '5h 4% · 7d 9%',
+          quotaMeta: { primary: { usedPercent: 4, windowDurationMins: 300 }, secondary: { usedPercent: 9, windowDurationMins: 10_080 } },
+        },
+        {
+          id: 'sub-ov-b-chg',
+          sessionType: 'claude-code-sdk',
+          parentSession: 'deck_overlap_pg_brain',
+          cwd: '/tmp/pgoverlap',
+          quotaLabel: '5h 4% · 7d 9%',
+          quotaMeta: { primary: { usedPercent: 4, windowDurationMins: 300 }, secondary: { usedPercent: 9, windowDurationMins: 10_080 } },
+        },
+      ],
+    });
+    conn.emitRaw({
+      type: 'subsession.sync.batch',
+      items: [
+        {
+          id: 'sub-ov-b-same',
+          sessionType: 'claude-code-sdk',
+          parentSession: 'deck_overlap_pg_brain',
+          cwd: '/tmp/pgoverlap',
+          quotaLabel: '5h 4% · 7d 9%',
+          quotaMeta: { primary: { usedPercent: 4, windowDurationMins: 300 }, secondary: { usedPercent: 9, windowDurationMins: 10_080 } },
+        },
+        {
+          id: 'sub-ov-b-chg',
+          sessionType: 'claude-code-sdk',
+          parentSession: 'deck_overlap_pg_brain',
+          cwd: '/tmp/pgoverlap',
+          quotaLabel: '5h 6% · 7d 15%',
+          quotaMeta: { primary: { usedPercent: 6, windowDurationMins: 300 }, secondary: { usedPercent: 15, windowDurationMins: 10_080 } },
+        },
+      ],
+    });
+
+    await waitFor(async () => (await getSubSessionById(db, 'sub-ov-s-same', SRC_ID))?.quota_label === '5h 4% · 7d 9%');
+    await waitFor(async () => (await getSubSessionById(db, 'sub-ov-s-chg', SRC_ID))?.quota_label === '5h 6% · 7d 15%');
+    await waitFor(async () => (await getSubSessionById(db, 'sub-ov-b-same', SRC_ID))?.quota_label === '5h 4% · 7d 9%');
+    await waitFor(async () => (await getSubSessionById(db, 'sub-ov-b-chg', SRC_ID))?.quota_label === '5h 6% · 7d 15%');
+
+    // Let any trailing queued workers drain cleanly, then snapshot DB write counter & timestamps
+    await new Promise((r) => setTimeout(r, 80));
+    const writesAfterDrain = subQuotaUpdateCount;
+    const tsSingleBeforeRepeat = (await getSubSessionById(db, 'sub-ov-s-same', SRC_ID))!.quota_updated_at;
+    const tsBatchBeforeRepeat = (await getSubSessionById(db, 'sub-ov-b-same', SRC_ID))!.quota_updated_at;
+
+    // 3. Repeat identical post-switch frames 3x within 5 min -> ZERO additional quota SQL writes!
+    for (let r = 0; r < 3; r += 1) {
+      conn.emitRaw({
+        type: 'subsession.sync',
+        id: 'sub-ov-s-same',
+        sessionType: 'claude-code-sdk',
+        parentSession: 'deck_overlap_pg_brain',
+        cwd: '/tmp/pgoverlap',
+        quotaLabel: '5h 4% · 7d 9%',
+        quotaMeta: { primary: { usedPercent: 4, windowDurationMins: 300 }, secondary: { usedPercent: 9, windowDurationMins: 10_080 } },
+      });
+      conn.emitRaw({
+        type: 'subsession.sync.batch',
+        items: [{
+          id: 'sub-ov-b-same',
+          sessionType: 'claude-code-sdk',
+          parentSession: 'deck_overlap_pg_brain',
+          cwd: '/tmp/pgoverlap',
+          quotaLabel: '5h 4% · 7d 9%',
+          quotaMeta: { primary: { usedPercent: 4, windowDurationMins: 300 }, secondary: { usedPercent: 9, windowDurationMins: 10_080 } },
+        }],
+      });
+    }
+    await new Promise((r) => setTimeout(r, 80));
+    expect(subQuotaUpdateCount).toBe(writesAfterDrain);
+    expect((await getSubSessionById(db, 'sub-ov-s-same', SRC_ID))!.quota_updated_at).toBe(tsSingleBeforeRepeat);
+    expect((await getSubSessionById(db, 'sub-ov-b-same', SRC_ID))!.quota_updated_at).toBe(tsBatchBeforeRepeat);
+
+    // 4. Changed value after repeats still writes immediately
+    conn.emitRaw({
+      type: 'subsession.sync',
+      id: 'sub-ov-s-same',
+      sessionType: 'claude-code-sdk',
+      parentSession: 'deck_overlap_pg_brain',
+      cwd: '/tmp/pgoverlap',
+      quotaLabel: '5h 7% · 7d 18%',
+      quotaMeta: { primary: { usedPercent: 7, windowDurationMins: 300 }, secondary: { usedPercent: 18, windowDurationMins: 10_080 } },
+    });
+    await waitFor(async () => (await getSubSessionById(db, 'sub-ov-s-same', SRC_ID))?.quota_label === '5h 7% · 7d 18%');
+    expect(subQuotaUpdateCount).toBe(writesAfterDrain + 1);
+  }, 30_000);
 });

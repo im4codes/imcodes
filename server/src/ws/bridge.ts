@@ -1775,6 +1775,7 @@ function observeSessionQuotaInputs(
   persistedMap: ReadonlyMap<string, CachedSessionQuotaState>,
   nowMs: number,
   nextSeq: () => number,
+  trackOldProviderClear = false,
 ): string[] {
   const dirtyKeys: string[] = [];
   for (const input of inputs) {
@@ -1795,11 +1796,13 @@ function observeSessionQuotaInputs(
     const quotaUsageLabel = input.hasExplicitQuotaFields ? (sanitizeProviderQuotaText(input.rawQuotaUsageLabel) ?? null) : null;
     const quotaMeta = input.hasExplicitQuotaFields ? (coerceProviderQuotaMeta(input.rawQuotaMeta) ?? null) : null;
     const signature = `${quotaLabel ?? ''}|${quotaUsageLabel ?? ''}|${quotaMeta ? JSON.stringify(quotaMeta) : ''}`;
-    const staleAgentTypeToClear = agentTypeChanged
-      ? knownPrevAgentType
-      : (prevObserved?.staleAgentTypeToClear && prevObserved.staleAgentTypeToClear !== (nextAgentType ?? knownPrevAgentType)
-          ? prevObserved.staleAgentTypeToClear
-          : null);
+    const staleAgentTypeToClear = !trackOldProviderClear
+      ? null
+      : (agentTypeChanged
+          ? knownPrevAgentType
+          : (prevObserved?.staleAgentTypeToClear && prevObserved.staleAgentTypeToClear !== (nextAgentType ?? knownPrevAgentType)
+              ? prevObserved.staleAgentTypeToClear
+              : null));
 
     const sameAsObserved = prevObserved
       && !agentTypeChanged
@@ -2862,6 +2865,7 @@ export class WsBridge {
   private latestMainSessionQuota = new Map<string, ObservedSessionQuotaState>();
   private persistedSubSessionQuota = new Map<string, CachedSessionQuotaState>();
   private latestSubSessionQuota = new Map<string, ObservedSessionQuotaState>();
+  private pendingSubSessionSwitchVersionByKey = new Map<string, { agentType: string; switchVersion: number }>();
   private lastPresenceLeaseSuccessAt = 0;
   private presenceLeaseOwnerSeq = 0;
   private presenceLeaseInFlight = false;
@@ -2885,6 +2889,7 @@ export class WsBridge {
     this.latestMainSessionQuota.clear();
     this.persistedSubSessionQuota.clear();
     this.latestSubSessionQuota.clear();
+    this.pendingSubSessionSwitchVersionByKey.clear();
     if (status === 'offline' || status === null) {
       this.lastHeartbeatReceivedAt = 0;
       this.lastPresenceLeaseSuccessAt = 0;
@@ -13348,7 +13353,6 @@ export class WsBridge {
                   [resolved.row.id],
                   new Map([[resolved.row.id, resolved.row.type]]),
                   confirmedTransport ? new Map([[resolved.row.id, confirmedTransport]]) : undefined,
-                  new Map([[resolved.row.id, capturedSeq]]),
                 );
               } catch (err) {
                 logger.warn({ err, serverId: this.serverId, subSessionId: resolved.row.id }, 'Failed to persist sub-session quota metadata');
@@ -13379,7 +13383,6 @@ export class WsBridge {
             const batchQuotaKeys: string[] = [];
             const batchResolvedTypes = new Map<string, string>();
             const batchConfirmedById = new Map<string, CommittedSubSessionTransport>();
-            const batchCapturedSeqById = new Map<string, number>();
             for (const entry of chunk) {
               this.registerActiveSubSessionFromSync(entry.item);
               const confirmed = confirmedById.get(entry.resolved.row.id);
@@ -13415,12 +13418,11 @@ export class WsBridge {
               if (!supersededByNewerProvider) {
                 batchQuotaKeys.push(entry.resolved.row.id);
                 batchResolvedTypes.set(entry.resolved.row.id, entry.resolved.row.type);
-                batchCapturedSeqById.set(entry.resolved.row.id, capturedSeq);
               }
             }
             if (batchQuotaKeys.length > 0) {
               try {
-                await this.persistSubSessionsQuota(db, batchQuotaKeys, batchResolvedTypes, batchConfirmedById, batchCapturedSeqById);
+                await this.persistSubSessionsQuota(db, batchQuotaKeys, batchResolvedTypes, batchConfirmedById);
               } catch (err) {
                 logger.warn({ err, serverId: this.serverId, count: batchQuotaKeys.length }, 'Failed to persist sub-session batch quota metadata');
               }
@@ -13444,6 +13446,7 @@ export class WsBridge {
       if (typeof msg.id === 'string' && msg.id) {
         this.persistedSubSessionQuota.delete(msg.id);
         this.latestSubSessionQuota.delete(msg.id);
+        this.pendingSubSessionSwitchVersionByKey.delete(msg.id);
         const sessionName = `deck_sub_${msg.id}`;
         const hadActive = this.activeSubSessions.delete(sessionName);
         this.subIdentityProjectKeys.delete(sessionName);
@@ -13533,6 +13536,7 @@ export class WsBridge {
       if (id) {
         this.persistedSubSessionQuota.delete(id);
         this.latestSubSessionQuota.delete(id);
+        this.pendingSubSessionSwitchVersionByKey.delete(id);
         const sessionName = `deck_sub_${id}`;
         this.recentTextBySession.delete(sessionName);
         const hadActiveSub = this.activeSubSessions.delete(sessionName);
@@ -14213,6 +14217,7 @@ export class WsBridge {
         this.sessionQuotaObserveSeq += 1;
         return this.sessionQuotaObserveSeq;
       },
+      true,
     );
     if (initialDirtyKeys.length === 0) return;
 
@@ -14273,8 +14278,23 @@ export class WsBridge {
     dirtyKeys: readonly string[],
     resolvedTypesByKey?: ReadonlyMap<string, string>,
     confirmedByKey?: ReadonlyMap<string, CommittedSubSessionTransport>,
-    capturedSeqByKey?: ReadonlyMap<string, number>,
   ): Promise<void> {
+    // Record any newly committed provider-switch/reopen epoch watermark before checking
+    // pending writes so overlapping same-generation frames arriving earlier in the queue
+    // can still complete under this switch epoch.
+    if (confirmedByKey) {
+      for (const [key, confirmed] of confirmedByKey) {
+        if (confirmed.switchedOrReopened && confirmed.quotaEmpty && confirmed.quotaUpdatedAt != null) {
+          const epochType = resolvedTypesByKey?.get(key) ?? this.latestSubSessionQuota.get(key)?.agentType ?? null;
+          if (epochType) {
+            this.pendingSubSessionSwitchVersionByKey.set(key, {
+              agentType: epochType,
+              switchVersion: confirmed.quotaUpdatedAt,
+            });
+          }
+        }
+      }
+    }
     if (dirtyKeys.length === 0) return;
     const toPersist = collectPendingSessionQuotaWrites(
       dirtyKeys,
@@ -14289,21 +14309,23 @@ export class WsBridge {
         item.expectedAgentType = resolvedType;
         item.agentType = resolvedType;
       }
-      const confirmed = confirmedByKey?.get(item.key);
-      const capturedSeq = capturedSeqByKey?.get(item.key);
-      const latestObs = this.latestSubSessionQuota.get(item.key);
-      const isSameArrivalFrame = capturedSeq === undefined || (latestObs && latestObs.observedSeq === capturedSeq);
-      if (isSameArrivalFrame && confirmed?.quotaEmpty && confirmed.quotaUpdatedAt != null && confirmed.switchedOrReopened) {
-        if (item.signature === SESSION_QUOTA_EMPTY_SIGNATURE) {
-          // Upsert already cleared quota_* and stamped quotaUpdatedAt cleanly in PG.
-          this.persistedSubSessionQuota.set(item.key, {
-            signature: item.signature,
-            updatedAt: confirmed.quotaUpdatedAt,
-            agentType: item.agentType,
-          });
-          continue;
+      const pendingSwitch = this.pendingSubSessionSwitchVersionByKey.get(item.key);
+      if (pendingSwitch) {
+        if (item.agentType && pendingSwitch.agentType !== item.agentType) {
+          this.pendingSubSessionSwitchVersionByKey.delete(item.key);
+        } else {
+          if (item.signature === SESSION_QUOTA_EMPTY_SIGNATURE) {
+            // Upsert already cleared quota_* and stamped quotaUpdatedAt cleanly in PG.
+            this.persistedSubSessionQuota.set(item.key, {
+              signature: item.signature,
+              updatedAt: pendingSwitch.switchVersion,
+              agentType: item.agentType,
+            });
+            this.pendingSubSessionSwitchVersionByKey.delete(item.key);
+            continue;
+          }
+          item.expectedSwitchVersion = pendingSwitch.switchVersion;
         }
-        item.expectedSwitchVersion = confirmed.quotaUpdatedAt;
       }
       sqlItems.push(item);
     }
@@ -14319,6 +14341,10 @@ export class WsBridge {
           updatedAt: effectiveUpdatedAt,
           agentType: item.agentType,
         });
+        this.pendingSubSessionSwitchVersionByKey.delete(item.key);
+      } else if (item.expectedSwitchVersion != null) {
+        // PG rejected switchVersion (e.g. another pod already wrote a newer value/type).
+        this.pendingSubSessionSwitchVersionByKey.delete(item.key);
       }
     }
   }
