@@ -338,6 +338,108 @@ describe('TraeCliProvider & DoubaoCliProvider', () => {
         executable: winDoubaoExe,
         prependArgs: [],
       });
+
+      // Bare command overrides (both env var and config.binaryPath) MUST resolve identically across
+      // async probe, sync resolver, and real provider connect()/spawn — even with empty PATH or PATH shims!
+      const isolatedHome = path.join(tempRoot, 'isolated-bare');
+      const isolatedCurrentDoubao = path.join(isolatedHome, '.local', 'share', 'doubao_cli', 'app', 'current', 'doubao');
+      const isolatedStandaloneTrae = path.join(isolatedHome, '.local', 'bin', 'traecli');
+      const isolatedPathShimDir = path.join(tempRoot, 'isolated-path-shim');
+      const isolatedDoubaoShim = path.join(isolatedPathShimDir, 'doubao');
+      for (const p of [isolatedCurrentDoubao, isolatedStandaloneTrae, isolatedDoubaoShim]) {
+        await mkdir(path.dirname(p), { recursive: true });
+        await writeFile(p, '#!/bin/sh\nexit 0\n', 'utf8');
+        await chmod(p, 0o755);
+      }
+
+      const emptyPathEnv: NodeJS.ProcessEnv = {
+        HOME: isolatedHome,
+        XDG_DATA_HOME: path.join(isolatedHome, '.local', 'share'),
+        PATH: '/usr/bin',
+        [DOUBAO_CLI_PATH_ENV]: 'doubao',
+        [TRAE_CLI_PATH_ENV]: 'traecli',
+      };
+      expect(resolveDoubaoCliBinaryPath(undefined, { platform: 'linux', env: emptyPathEnv, homeDir: isolatedHome }))
+        .toBe(isolatedCurrentDoubao);
+      await expect(resolveDoubaoCliBinaryPathAsync(undefined, { platform: 'linux', env: emptyPathEnv, homeDir: isolatedHome }))
+        .resolves.toBe(isolatedCurrentDoubao);
+      expect(resolveTraeCliBinaryPath(undefined, { platform: 'linux', env: emptyPathEnv, homeDir: isolatedHome }))
+        .toBe(isolatedStandaloneTrae);
+      await expect(resolveTraeCliBinaryPathAsync(undefined, { platform: 'linux', env: emptyPathEnv, homeDir: isolatedHome }))
+        .resolves.toBe(isolatedStandaloneTrae);
+
+      // Bare command with PATH npm shim STILL prefers Doubao official current/ in sync, async, and connect/spawn:
+      const shimPathEnv: NodeJS.ProcessEnv = {
+        ...emptyPathEnv,
+        PATH: `${isolatedPathShimDir}:/usr/bin`,
+      };
+      expect(resolveDoubaoCliBinaryPath(undefined, { platform: 'linux', env: shimPathEnv, homeDir: isolatedHome }))
+        .toBe(isolatedCurrentDoubao);
+      await expect(resolveDoubaoCliBinaryPathAsync(undefined, { platform: 'linux', env: shimPathEnv, homeDir: isolatedHome }))
+        .resolves.toBe(isolatedCurrentDoubao);
+
+      const spawnedBareCommands: string[] = [];
+      spawnHook.impl = (command) => {
+        spawnedBareCommands.push(command);
+        return makeFakeSpawnedAcpChild({ respondInitialize: true });
+      };
+      const doubaoBareEnvProvider = new DoubaoCliProvider();
+      await doubaoBareEnvProvider.connect({ env: shimPathEnv });
+      await doubaoBareEnvProvider.disconnect();
+
+      const doubaoBareCfgProvider = new DoubaoCliProvider();
+      await doubaoBareCfgProvider.connect({
+        binaryPath: 'doubao',
+        env: { ...shimPathEnv, [DOUBAO_CLI_PATH_ENV]: '' },
+      });
+      await doubaoBareCfgProvider.disconnect();
+
+      const traeBareEnvProvider = new TraeCliProvider();
+      await traeBareEnvProvider.connect({ env: emptyPathEnv });
+      await traeBareEnvProvider.disconnect();
+
+      const traeBareCfgProvider = new TraeCliProvider();
+      await traeBareCfgProvider.connect({
+        binaryPath: 'traecli',
+        env: { ...emptyPathEnv, [TRAE_CLI_PATH_ENV]: '' },
+      });
+      await traeBareCfgProvider.disconnect();
+
+      expect(spawnedBareCommands).toEqual([
+        isolatedCurrentDoubao,
+        isolatedCurrentDoubao,
+        isolatedStandaloneTrae,
+        isolatedStandaloneTrae,
+      ]);
+
+      // Windows bare overrides with and without extension resolve identically (never `.exe.exe`, honors `.cmd`):
+      const winBareEnv = { ...winEnv, [DOUBAO_CLI_PATH_ENV]: 'doubao', [TRAE_CLI_PATH_ENV]: 'traecli' };
+      expect(resolveDoubaoCliBinaryPath(undefined, {
+        platform: 'win32', env: winBareEnv, homeDir: 'C:\\Users\\alice', isExecutableFile: (p) => existingWin.has(p),
+      })).toBe(winDoubaoExe);
+      await expect(resolveDoubaoCliBinaryPathAsync(undefined, {
+        platform: 'win32', env: winBareEnv, homeDir: 'C:\\Users\\alice', isExecutableFile: async (p) => existingWin.has(p),
+      })).resolves.toBe(winDoubaoExe);
+      expect(resolveTraeCliBinaryPath(undefined, {
+        platform: 'win32', env: winBareEnv, homeDir: 'C:\\Users\\alice', isExecutableFile: (p) => existingWin.has(p),
+      })).toBe(winTraeCmd);
+      await expect(resolveTraeCliBinaryPathAsync(undefined, {
+        platform: 'win32', env: winBareEnv, homeDir: 'C:\\Users\\alice', isExecutableFile: async (p) => existingWin.has(p),
+      })).resolves.toBe(winTraeCmd);
+
+      const winExtEnv = { ...winEnv, [DOUBAO_CLI_PATH_ENV]: 'doubao.exe', [TRAE_CLI_PATH_ENV]: 'traecli.cmd' };
+      expect(resolveDoubaoCliBinaryPath(undefined, {
+        platform: 'win32', env: winExtEnv, homeDir: 'C:\\Users\\alice', isExecutableFile: (p) => existingWin.has(p),
+      })).toBe(winDoubaoExe);
+      await expect(resolveDoubaoCliBinaryPathAsync(undefined, {
+        platform: 'win32', env: winExtEnv, homeDir: 'C:\\Users\\alice', isExecutableFile: async (p) => existingWin.has(p),
+      })).resolves.toBe(winDoubaoExe);
+      expect(resolveTraeCliBinaryPath(undefined, {
+        platform: 'win32', env: winExtEnv, homeDir: 'C:\\Users\\alice', isExecutableFile: (p) => existingWin.has(p),
+      })).toBe(winTraeCmd);
+      await expect(resolveTraeCliBinaryPathAsync(undefined, {
+        platform: 'win32', env: winExtEnv, homeDir: 'C:\\Users\\alice', isExecutableFile: async (p) => existingWin.has(p),
+      })).resolves.toBe(winTraeCmd);
     } finally {
       await rm(tempRoot, { recursive: true, force: true });
     }

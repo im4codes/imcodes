@@ -52,12 +52,33 @@ export function isExecutableFileSync(filePath: string, platform: NodeJS.Platform
   }
 }
 
+export function hasPathSeparator(rawValue: string): boolean {
+  const trimmed = rawValue.trim();
+  return trimmed.includes('/') || trimmed.includes('\\') || path.win32.isAbsolute(trimmed);
+}
+
+export function expandPlatformCommandNames(rawCommand: string, platform: NodeJS.Platform): string[] {
+  const trimmed = rawCommand.trim();
+  if (!trimmed) return [];
+  if (platform === 'win32' && !/\.(exe|cmd|bat|com)$/i.test(trimmed)) {
+    return [`${trimmed}.exe`, `${trimmed}.cmd`, `${trimmed}.bat`, trimmed];
+  }
+  return [trimmed];
+}
+
 export function expandPathBinaryCandidates(
   binaryName: string,
   platform: NodeJS.Platform,
   env: NodeJS.ProcessEnv,
 ): string[] {
-  return findCommandInEnvPath([binaryName], platform, env);
+  const trimmed = binaryName.trim();
+  if (!trimmed) return [];
+  if (platform === 'win32' && /\.(exe|cmd|bat|com)$/i.test(trimmed)) {
+    const rawPath = readEnvCaseInsensitive(env, 'PATH') ?? '';
+    const pathDirs = rawPath.split(';').map((d) => d.trim()).filter(Boolean);
+    return pathDirs.map((dir) => path.win32.join(dir, trimmed));
+  }
+  return findCommandInEnvPath([trimmed], platform, env);
 }
 
 export function expandExplicitDirsCandidates(
@@ -74,41 +95,6 @@ export function expandExplicitDirsCandidates(
     }
   }
   return out;
-}
-
-export function resolveExplicitBinaryCandidateSync(
-  rawValue: string,
-  platform: NodeJS.Platform,
-  isExec: (filePath: string) => boolean,
-): string | null {
-  const trimmed = rawValue.trim();
-  if (!trimmed) return null;
-  if (platform === 'win32' && !/\.(exe|cmd|bat|com)$/i.test(trimmed)) {
-    for (const candidate of [`${trimmed}.exe`, `${trimmed}.cmd`, `${trimmed}.bat`, trimmed]) {
-      if (isExec(candidate)) return candidate;
-    }
-    return trimmed;
-  }
-  if (isExec(trimmed)) return trimmed;
-  return trimmed;
-}
-
-export async function resolveExplicitBinaryCandidateAsync(
-  rawValue: string,
-  platform: NodeJS.Platform,
-  isExec: (filePath: string) => Promise<boolean>,
-): Promise<string | null> {
-  const trimmed = rawValue.trim();
-  if (!trimmed) return null;
-  const hasSep = trimmed.includes('/') || trimmed.includes('\\') || path.win32.isAbsolute(trimmed);
-  if (!hasSep) return null;
-  const candidates = platform === 'win32' && !/\.(exe|cmd|bat|com)$/i.test(trimmed)
-    ? [`${trimmed}.exe`, `${trimmed}.cmd`, `${trimmed}.bat`, trimmed]
-    : [trimmed];
-  for (const candidate of candidates) {
-    if (await isExec(candidate)) return candidate;
-  }
-  return null;
 }
 
 export function pickFirstExecutableSync(
@@ -133,4 +119,54 @@ export async function pickFirstExecutableAsync(
     if (await check(candidate)) return candidate;
   }
   return null;
+}
+
+export function resolveProviderBinarySync(opts: {
+  override?: string;
+  defaultBinary: string;
+  platform: NodeJS.Platform;
+  buildBareCandidates: (commandName: string) => string[];
+  isExecutableFile?: (filePath: string) => boolean;
+}): string {
+  const trimmed = opts.override?.trim() ?? '';
+  if (trimmed) {
+    if (hasPathSeparator(trimmed)) {
+      return pickFirstExecutableSync(
+        expandPlatformCommandNames(trimmed, opts.platform),
+        opts.platform,
+        opts.isExecutableFile,
+      ) ?? trimmed;
+    }
+    return pickFirstExecutableSync(
+      opts.buildBareCandidates(trimmed),
+      opts.platform,
+      opts.isExecutableFile,
+    ) ?? trimmed;
+  }
+  return pickFirstExecutableSync(
+    opts.buildBareCandidates(opts.defaultBinary),
+    opts.platform,
+    opts.isExecutableFile,
+  ) ?? opts.defaultBinary;
+}
+
+export async function resolveProviderBinaryAsync(opts: {
+  override?: string;
+  defaultBinary: string;
+  platform: NodeJS.Platform;
+  buildBareCandidates: (commandName: string) => string[];
+  isExecutableFile?: (filePath: string) => Promise<boolean>;
+}): Promise<string | null> {
+  const trimmed = opts.override?.trim() ?? '';
+  if (trimmed) {
+    const candidates = hasPathSeparator(trimmed)
+      ? expandPlatformCommandNames(trimmed, opts.platform)
+      : opts.buildBareCandidates(trimmed);
+    return await pickFirstExecutableAsync(candidates, opts.platform, opts.isExecutableFile);
+  }
+  return await pickFirstExecutableAsync(
+    opts.buildBareCandidates(opts.defaultBinary),
+    opts.platform,
+    opts.isExecutableFile,
+  );
 }

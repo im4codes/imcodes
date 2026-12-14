@@ -1,4 +1,3 @@
-import path from 'node:path';
 import type {
   ProviderConfig,
   ProviderDelegationNotification,
@@ -12,17 +11,15 @@ import {
   TRAE_CLI_PATH_ENV,
   TRAE_CLI_PROVIDER_ID,
 } from '../../../shared/trae-cli.js';
-import { defaultCheckFileExecutable, getPathModule, readEnvCaseInsensitive } from '../../node/cli-install-helpers.js';
+import { getPathModule, readEnvCaseInsensitive } from '../../node/cli-install-helpers.js';
 import {
   type BinaryResolveAsyncDeps,
   type BinaryResolveDeps,
   expandExplicitDirsCandidates,
   expandPathBinaryCandidates,
-  isExecutableFileSync,
-  pickFirstExecutableAsync,
-  pickFirstExecutableSync,
-  resolveExplicitBinaryCandidateAsync,
-  resolveExplicitBinaryCandidateSync,
+  expandPlatformCommandNames,
+  resolveProviderBinaryAsync,
+  resolveProviderBinarySync,
   resolveProviderUserHome,
 } from './acp-binary-path.js';
 import { KimiSdkProvider, type AcpCliProviderProfile } from './kimi-sdk.js';
@@ -52,21 +49,32 @@ export function getTraeCliStandaloneDirs(opts: {
   ];
 }
 
-function getTraeCliOrderedCandidates(opts: {
-  platform: NodeJS.Platform;
-  env: NodeJS.ProcessEnv;
-  homeDir?: string;
-}): string[] {
-  const winNames = ['traecli.exe', 'traecli.cmd', 'traecli.bat'];
-  const fileNames = opts.platform === 'win32' ? winNames : [TRAE_CLI_BINARY_NAME];
+function buildTraeBareCandidates(
+  commandName: string,
+  opts: {
+    platform: NodeJS.Platform;
+    env: NodeJS.ProcessEnv;
+    homeDir?: string;
+  },
+): string[] {
   return [
-    ...expandPathBinaryCandidates(TRAE_CLI_BINARY_NAME, opts.platform, opts.env),
+    ...expandPathBinaryCandidates(commandName, opts.platform, opts.env),
     ...expandExplicitDirsCandidates(
       getTraeCliStandaloneDirs({ platform: opts.platform, env: opts.env, homeDir: opts.homeDir }),
-      fileNames,
+      expandPlatformCommandNames(commandName, opts.platform),
       opts.platform,
     ),
   ];
+}
+
+function getTraeOverride(
+  config: ProviderConfig | { binaryPath?: string } | null | undefined,
+  env: NodeJS.ProcessEnv,
+): string | undefined {
+  const direct = typeof config?.binaryPath === 'string' ? config.binaryPath.trim() : '';
+  if (direct) return direct;
+  const envConfigured = readEnvCaseInsensitive(env, TRAE_CLI_PATH_ENV)?.trim();
+  return envConfigured || undefined;
 }
 
 /** Resolve the `traecli` executable path honoring `config.binaryPath`, `TRAE_CLI_PATH`, PATH, and standalone install dirs. */
@@ -76,23 +84,13 @@ export function resolveTraeCliBinaryPath(
 ): string {
   const platform = deps.platform ?? process.platform;
   const env = deps.env ?? process.env;
-  const direct = typeof config?.binaryPath === 'string' ? config.binaryPath.trim() : '';
-  if (direct) return direct;
-
-  const envConfigured = readEnvCaseInsensitive(env, TRAE_CLI_PATH_ENV)?.trim();
-  if (envConfigured) {
-    return resolveExplicitBinaryCandidateSync(
-      envConfigured,
-      platform,
-      deps.isExecutableFile ?? ((p) => isExecutableFileSync(p, platform)),
-    ) ?? envConfigured;
-  }
-
-  return pickFirstExecutableSync(
-    getTraeCliOrderedCandidates({ platform, env, homeDir: deps.homeDir }),
+  return resolveProviderBinarySync({
+    override: getTraeOverride(config, env),
+    defaultBinary: TRAE_CLI_BINARY_NAME,
     platform,
-    deps.isExecutableFile,
-  ) ?? TRAE_CLI_BINARY_NAME;
+    buildBareCandidates: (cmd) => buildTraeBareCandidates(cmd, { platform, env, homeDir: deps.homeDir }),
+    isExecutableFile: deps.isExecutableFile,
+  });
 }
 
 /** Async binary resolution for availability probing (zero drift with `resolveTraeCliBinaryPath`). */
@@ -102,35 +100,13 @@ export async function resolveTraeCliBinaryPathAsync(
 ): Promise<string | null> {
   const platform = deps.platform ?? process.platform;
   const env = deps.env ?? process.env;
-  const rawOverride = (typeof config?.binaryPath === 'string' ? config.binaryPath.trim() : '')
-    || readEnvCaseInsensitive(env, TRAE_CLI_PATH_ENV)?.trim()
-    || '';
-
-  if (rawOverride) {
-    const check = deps.isExecutableFile ?? ((filePath: string) => defaultCheckFileExecutable(filePath, platform));
-    const hasSep = rawOverride.includes('/') || rawOverride.includes('\\') || path.win32.isAbsolute(rawOverride);
-    if (hasSep) {
-      return await resolveExplicitBinaryCandidateAsync(rawOverride, platform, check);
-    }
-    return await pickFirstExecutableAsync(
-      [
-        ...expandPathBinaryCandidates(rawOverride, platform, env),
-        ...expandExplicitDirsCandidates(
-          getTraeCliStandaloneDirs({ platform, env, homeDir: deps.homeDir }),
-          platform === 'win32' ? [`${rawOverride}.exe`, `${rawOverride}.cmd`, `${rawOverride}.bat`, rawOverride] : [rawOverride],
-          platform,
-        ),
-      ],
-      platform,
-      check,
-    );
-  }
-
-  return await pickFirstExecutableAsync(
-    getTraeCliOrderedCandidates({ platform, env, homeDir: deps.homeDir }),
+  return await resolveProviderBinaryAsync({
+    override: getTraeOverride(config, env),
+    defaultBinary: TRAE_CLI_BINARY_NAME,
     platform,
-    deps.isExecutableFile,
-  );
+    buildBareCandidates: (cmd) => buildTraeBareCandidates(cmd, { platform, env, homeDir: deps.homeDir }),
+    isExecutableFile: deps.isExecutableFile,
+  });
 }
 
 const TRAE_CLI_PROFILE: AcpCliProviderProfile = {
@@ -173,7 +149,10 @@ export class TraeCliProvider extends KimiSdkProvider {
   }
 
   protected override resolveBinaryPath(config: ProviderConfig | null): string {
-    return resolveTraeCliBinaryPath(config);
+    const env = config?.env && typeof config.env === 'object'
+      ? { ...process.env, ...(config.env as Record<string, string>) }
+      : process.env;
+    return resolveTraeCliBinaryPath(config, { env });
   }
 
   notifyActiveDelegation(

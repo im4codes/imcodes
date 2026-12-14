@@ -1,4 +1,3 @@
-import path from 'node:path';
 import {
   PROVIDER_ERROR_CODES,
   type ProviderConfig,
@@ -14,17 +13,15 @@ import {
   DOUBAO_CLI_PATH_ENV,
   DOUBAO_CLI_PROVIDER_ID,
 } from '../../../shared/doubao-cli.js';
-import { defaultCheckFileExecutable, getPathModule, readEnvCaseInsensitive } from '../../node/cli-install-helpers.js';
+import { getPathModule, readEnvCaseInsensitive } from '../../node/cli-install-helpers.js';
 import {
   type BinaryResolveAsyncDeps,
   type BinaryResolveDeps,
   expandExplicitDirsCandidates,
   expandPathBinaryCandidates,
-  isExecutableFileSync,
-  pickFirstExecutableAsync,
-  pickFirstExecutableSync,
-  resolveExplicitBinaryCandidateAsync,
-  resolveExplicitBinaryCandidateSync,
+  expandPlatformCommandNames,
+  resolveProviderBinaryAsync,
+  resolveProviderBinarySync,
   resolveProviderUserHome,
 } from './acp-binary-path.js';
 import { KimiSdkProvider, type AcpCliProviderProfile } from './kimi-sdk.js';
@@ -64,16 +61,35 @@ export function getDoubaoNativeBinaryCandidates(opts: {
   return [pathMod.join(appRoot, 'current', exe)];
 }
 
-function getDoubaoOrderedCandidates(opts: {
-  platform: NodeJS.Platform;
-  env: NodeJS.ProcessEnv;
-  homeDir?: string;
-}): string[] {
-  // Always check native `<appRoot>/current/doubao[.exe]` BEFORE `PATH` so npm/Node wrappers are bypassed.
+function buildDoubaoBareCandidates(
+  commandName: string,
+  opts: {
+    platform: NodeJS.Platform;
+    env: NodeJS.ProcessEnv;
+    homeDir?: string;
+  },
+): string[] {
+  const appRoot = getDoubaoNativeAppRoot({ platform: opts.platform, env: opts.env, homeDir: opts.homeDir });
+  const currentDir = getPathModule(opts.platform, appRoot).join(appRoot, 'current');
+  // Always check native `<appRoot>/current/<cmd>[.exe]` BEFORE `PATH` so npm/Node wrappers are bypassed.
   return [
-    ...getDoubaoNativeBinaryCandidates({ platform: opts.platform, env: opts.env, homeDir: opts.homeDir }),
-    ...expandPathBinaryCandidates(DOUBAO_CLI_BINARY_NAME, opts.platform, opts.env),
+    ...expandExplicitDirsCandidates(
+      [currentDir],
+      expandPlatformCommandNames(commandName, opts.platform),
+      opts.platform,
+    ),
+    ...expandPathBinaryCandidates(commandName, opts.platform, opts.env),
   ];
+}
+
+function getDoubaoOverride(
+  config: ProviderConfig | { binaryPath?: string } | null | undefined,
+  env: NodeJS.ProcessEnv,
+): string | undefined {
+  const direct = typeof config?.binaryPath === 'string' ? config.binaryPath.trim() : '';
+  if (direct) return direct;
+  const envConfigured = readEnvCaseInsensitive(env, DOUBAO_CLI_PATH_ENV)?.trim();
+  return envConfigured || undefined;
 }
 
 /** Resolve the `doubao` binary preferring `config.binaryPath`, `DOUBAO_CLI_PATH`, official native `current/`, then PATH. */
@@ -83,23 +99,13 @@ export function resolveDoubaoCliBinaryPath(
 ): string {
   const platform = deps.platform ?? process.platform;
   const env = deps.env ?? process.env;
-  const direct = typeof config?.binaryPath === 'string' ? config.binaryPath.trim() : '';
-  if (direct) return direct;
-
-  const envConfigured = readEnvCaseInsensitive(env, DOUBAO_CLI_PATH_ENV)?.trim();
-  if (envConfigured) {
-    return resolveExplicitBinaryCandidateSync(
-      envConfigured,
-      platform,
-      deps.isExecutableFile ?? ((p) => isExecutableFileSync(p, platform)),
-    ) ?? envConfigured;
-  }
-
-  return pickFirstExecutableSync(
-    getDoubaoOrderedCandidates({ platform, env, homeDir: deps.homeDir }),
+  return resolveProviderBinarySync({
+    override: getDoubaoOverride(config, env),
+    defaultBinary: DOUBAO_CLI_BINARY_NAME,
     platform,
-    deps.isExecutableFile,
-  ) ?? DOUBAO_CLI_BINARY_NAME;
+    buildBareCandidates: (cmd) => buildDoubaoBareCandidates(cmd, { platform, env, homeDir: deps.homeDir }),
+    isExecutableFile: deps.isExecutableFile,
+  });
 }
 
 /** Async binary resolution for availability probing (zero drift with `resolveDoubaoCliBinaryPath`). */
@@ -109,37 +115,13 @@ export async function resolveDoubaoCliBinaryPathAsync(
 ): Promise<string | null> {
   const platform = deps.platform ?? process.platform;
   const env = deps.env ?? process.env;
-  const rawOverride = (typeof config?.binaryPath === 'string' ? config.binaryPath.trim() : '')
-    || readEnvCaseInsensitive(env, DOUBAO_CLI_PATH_ENV)?.trim()
-    || '';
-
-  if (rawOverride) {
-    const check = deps.isExecutableFile ?? ((filePath: string) => defaultCheckFileExecutable(filePath, platform));
-    const hasSep = rawOverride.includes('/') || rawOverride.includes('\\') || path.win32.isAbsolute(rawOverride);
-    if (hasSep) {
-      return await resolveExplicitBinaryCandidateAsync(rawOverride, platform, check);
-    }
-    const appRoot = getDoubaoNativeAppRoot({ platform, env, homeDir: deps.homeDir });
-    const currentDir = getPathModule(platform, appRoot).join(appRoot, 'current');
-    return await pickFirstExecutableAsync(
-      [
-        ...expandExplicitDirsCandidates(
-          [currentDir],
-          [platform === 'win32' ? `${rawOverride}.exe` : rawOverride],
-          platform,
-        ),
-        ...expandPathBinaryCandidates(rawOverride, platform, env),
-      ],
-      platform,
-      check,
-    );
-  }
-
-  return await pickFirstExecutableAsync(
-    getDoubaoOrderedCandidates({ platform, env, homeDir: deps.homeDir }),
+  return await resolveProviderBinaryAsync({
+    override: getDoubaoOverride(config, env),
+    defaultBinary: DOUBAO_CLI_BINARY_NAME,
     platform,
-    deps.isExecutableFile,
-  );
+    buildBareCandidates: (cmd) => buildDoubaoBareCandidates(cmd, { platform, env, homeDir: deps.homeDir }),
+    isExecutableFile: deps.isExecutableFile,
+  });
 }
 
 const DOUBAO_CLI_PROFILE: AcpCliProviderProfile = {
@@ -185,7 +167,10 @@ export class DoubaoCliProvider extends KimiSdkProvider {
   }
 
   protected override resolveBinaryPath(config: ProviderConfig | null): string {
-    return resolveDoubaoCliBinaryPath(config);
+    const env = config?.env && typeof config.env === 'object'
+      ? { ...process.env, ...(config.env as Record<string, string>) }
+      : process.env;
+    return resolveDoubaoCliBinaryPath(config, { env });
   }
 
   protected override mapStartError(error: unknown, stderrTail: string): unknown {

@@ -1,8 +1,11 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { existsSync } from 'node:fs';
 import { chmod, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import * as zlib from 'node:zlib';
+import { deflateRawSync, gzipSync } from 'node:zlib';
 
 const { spawnHook } = vi.hoisted(() => ({
   spawnHook: { impl: null as ((command: string, args: readonly string[], options?: Record<string, unknown>) => unknown) | null },
@@ -871,5 +874,154 @@ describe('agent-cli-installer', () => {
     });
     expect(doubaoRes.status).toBe(AGENT_INSTALL_STATUS.INSTALLED);
     expect(doubaoCalls).toEqual([{ homeDir: 'C:\\Users\\alice', platform: 'win32', arch: 'x64' }]);
+
+    // Real end-to-end win32-x64 ZIP install through installAgentCli without mocking installDoubaoCli:
+    const winTempRoot = await mkdtemp(path.join(tmpdir(), 'imcodes-win-doubao-e2e-'));
+    try {
+      const makeStoredOrDeflateZip = (files: Array<{ name: string; content: Buffer }>) => {
+        const lChunks: Buffer[] = [];
+        const cChunks: Buffer[] = [];
+        let off = 0;
+        for (const f of files) {
+          const comp = deflateRawSync(f.content);
+          const nameBuf = Buffer.from(f.name, 'utf8');
+          const lfh = Buffer.alloc(30);
+          lfh.writeUInt32LE(0x04034b50, 0);
+          lfh.writeUInt16LE(20, 4);
+          lfh.writeUInt16LE(0x0800, 6);
+          lfh.writeUInt16LE(8, 8);
+          lfh.writeUInt32LE(comp.length, 18);
+          lfh.writeUInt32LE(f.content.length, 22);
+          lfh.writeUInt16LE(nameBuf.length, 26);
+          // Compute CRC via zlib when available (Node 22+); install-doubao-cli validates real CRC32!
+          const zlibMod = zlib as unknown as { crc32: (b: Buffer) => number };
+          const crc = zlibMod.crc32(f.content) >>> 0;
+          lfh.writeUInt32LE(crc, 14);
+          const cd = Buffer.alloc(46);
+          cd.writeUInt32LE(0x02014b50, 0);
+          cd.writeUInt16LE((3 << 8) | 20, 4);
+          cd.writeUInt16LE(20, 6);
+          cd.writeUInt16LE(0x0800, 8);
+          cd.writeUInt16LE(8, 10);
+          cd.writeUInt32LE(crc, 16);
+          cd.writeUInt32LE(comp.length, 20);
+          cd.writeUInt32LE(f.content.length, 24);
+          cd.writeUInt16LE(nameBuf.length, 28);
+          cd.writeUInt32LE((0o100755 << 16) >>> 0, 38);
+          cd.writeUInt32LE(off, 42);
+          lChunks.push(lfh, nameBuf, comp);
+          cChunks.push(cd, nameBuf);
+          off += lfh.length + nameBuf.length + comp.length;
+        }
+        const cdBuf = Buffer.concat(cChunks);
+        const eocd = Buffer.alloc(22);
+        eocd.writeUInt32LE(0x06054b50, 0);
+        eocd.writeUInt16LE(files.length, 8);
+        eocd.writeUInt16LE(files.length, 10);
+        eocd.writeUInt32LE(cdBuf.length, 12);
+        eocd.writeUInt32LE(off, 16);
+        return Buffer.concat([...lChunks, cdBuf, eocd]);
+      };
+      const buildTar = (items: Array<{ name: string; content: string }>) => {
+        const parts: Buffer[] = [];
+        for (const item of items) {
+          const data = Buffer.from(item.content, 'utf8');
+          const hdr = Buffer.alloc(512, 0);
+          Buffer.from(item.name, 'utf8').copy(hdr, 0);
+          Buffer.from('0000755\0', 'ascii').copy(hdr, 100);
+          Buffer.from('0000000\0', 'ascii').copy(hdr, 108);
+          Buffer.from('0000000\0', 'ascii').copy(hdr, 116);
+          Buffer.from(`${data.length.toString(8).padStart(11, '0')}\0`, 'ascii').copy(hdr, 124);
+          Buffer.from('00000000000\0', 'ascii').copy(hdr, 136);
+          hdr.fill(0x20, 148, 156);
+          hdr[156] = '0'.charCodeAt(0);
+          Buffer.from('ustar\0', 'ascii').copy(hdr, 257);
+          Buffer.from('00', 'ascii').copy(hdr, 263);
+          let sum = 0;
+          for (let i = 0; i < 512; i += 1) sum += hdr[i]!;
+          Buffer.from(`${sum.toString(8).padStart(6, '0')}\0 `, 'ascii').copy(hdr, 148);
+          parts.push(hdr, data);
+          const pad = (512 - (data.length % 512)) % 512;
+          if (pad > 0) parts.push(Buffer.alloc(pad, 0));
+        }
+        parts.push(Buffer.alloc(1024, 0));
+        return gzipSync(Buffer.concat(parts));
+      };
+
+      const zipPayload = makeStoredOrDeflateZip([
+        {
+          name: 'doubao_cli-win32-x64/manifest.json',
+          content: Buffer.from(JSON.stringify({
+            schema_version: 1,
+            entrypoint: 'doubao.exe',
+            files: ['doubao.exe', 'resources/js_app/cli-manifest.json'],
+          })),
+        },
+        { name: 'doubao_cli-win32-x64/doubao.exe', content: Buffer.from('MZ-real-zip') },
+        { name: 'doubao_cli-win32-x64/resources/js_app/cli-manifest.json', content: Buffer.from('{}') },
+      ]);
+      const zipSha = createHash('sha256').update(zipPayload).digest('hex');
+      const npmPkg = buildTar([
+        {
+          name: 'package/artifacts.json',
+          content: JSON.stringify({
+            version: '2.40.2',
+            platforms: {
+              'win32-x64': {
+                url: 'https://lf-flow-web-cdn.doubao.com/obj/flow-doubao/doubao_cli/2.40.2/doubao-win-x64.zip',
+                sha256: zipSha,
+                root: 'doubao_cli-win32-x64',
+              },
+            },
+          }),
+        },
+      ]);
+
+      const winEnv: NodeJS.ProcessEnv = {
+        USERPROFILE: winTempRoot,
+        HOME: winTempRoot,
+        LOCALAPPDATA: path.join(winTempRoot, 'AppData', 'Local'),
+        PATH: '',
+      };
+      __resetAgentAvailabilityCacheForTests();
+      const realWinRes = await installAgentCli('doubao-cli', {
+        deps: {
+          platform: 'win32',
+          arch: 'x64',
+          homeDir: winTempRoot,
+          env: winEnv,
+          isNpmAvailable: async () => false,
+          fetchImpl: async (input) => {
+            const url = String(input);
+            if (url.endsWith('/latest')) {
+              return new Response(JSON.stringify({
+                version: '2.40.2',
+                dist: { tarball: 'https://registry.npmjs.org/@bytedance/doubao-cli/-/doubao-cli-2.40.2.tgz' },
+              }), { status: 200 });
+            }
+            if (url.endsWith('.tgz')) return new Response(new Uint8Array(npmPkg), { status: 200 });
+            return new Response(new Uint8Array(zipPayload), { status: 200 });
+          },
+          verifyInstalled: async () => {
+            const detected = await detectInstalledAgents({
+              forceRefresh: true,
+              deps: {
+                platform: 'win32',
+                arch: 'x64',
+                homeDir: winTempRoot,
+                imcodesHomeDir: path.join(winTempRoot, '.imcodes'),
+                env: winEnv,
+                isProviderConnected: () => false,
+              },
+            });
+            return { installed: Boolean(detected['doubao-cli']?.installed) };
+          },
+        },
+      });
+      expect(realWinRes.status).toBe(AGENT_INSTALL_STATUS.INSTALLED);
+      expect(existsSync(path.join(winTempRoot, 'AppData', 'Local', 'doubao_cli', 'app', 'current', 'doubao.exe'))).toBe(true);
+    } finally {
+      await rm(winTempRoot, { recursive: true, force: true });
+    }
   });
 });
