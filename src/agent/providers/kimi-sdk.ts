@@ -116,6 +116,7 @@ import type {
   ProviderStatusUpdate,
   ProviderUsageUpdate,
   ToolCallEvent,
+  ToolExecutionGuard,
   ApprovalRequest,
   ProviderCompactCapability,
   ProviderCancelOptions,
@@ -294,6 +295,7 @@ interface KimiSdkSessionState {
   serverId?: string;
   cwd: string;
   env?: Record<string, string>;
+  dangerouslySkipPermissions?: boolean;
   contextNamespace?: SessionConfig['contextNamespace'];
   model?: string;
   modelIsDefault?: boolean;
@@ -599,6 +601,65 @@ interface MergedToolCall {
   rawOutput?: unknown;
 }
 
+export function selectAcpPermissionAllowOption(
+  options: readonly RequestPermissionRequest['options'][number][],
+  preferSingleUse: boolean,
+): RequestPermissionRequest['options'][number] | undefined {
+  if (preferSingleUse) {
+    return options.find((opt) => opt.kind === 'allow_once')
+      ?? options.find((opt) => opt.optionId === 'approve')
+      ?? options.find((opt) => opt.kind === 'allow_always')
+      ?? options.find((opt) => opt.optionId === 'approve_for_session');
+  }
+  return options.find((opt) => opt.optionId === 'approve_for_session')
+    ?? options.find((opt) => opt.kind === 'allow_always')
+    ?? options.find((opt) => opt.optionId === 'approve')
+    ?? options.find((opt) => opt.kind === 'allow_once');
+}
+
+export function selectAcpPermissionDenyResponse(
+  options: readonly RequestPermissionRequest['options'][number][],
+): RequestPermissionResponse {
+  const denyOpt = options.find((opt) => opt.kind === 'reject_once')
+    ?? options.find((opt) => opt.kind === 'reject_always');
+  return denyOpt
+    ? { outcome: { outcome: 'selected', optionId: denyOpt.optionId } }
+    : { outcome: { outcome: 'cancelled' } };
+}
+
+export async function evaluateAcpToolExecutionGuard(opts: {
+  guard: ToolExecutionGuard;
+  participantTurnResolver?: (sessionId: string) => boolean;
+  providerId: string;
+  sessionKey: string;
+  cwd?: string;
+  params: RequestPermissionRequest;
+}): Promise<{ allow: boolean }> {
+  const toolName = opts.params.toolCall?.title || opts.params.toolCall?.kind || 'tool';
+  try {
+    const decision = await opts.guard(opts.sessionKey, {
+      toolName,
+      input: opts.params.toolCall?.rawInput ?? opts.params.toolCall,
+      ...(opts.cwd ? { cwd: opts.cwd } : {}),
+      ...(opts.params.toolCall?.toolCallId ? { toolUseId: opts.params.toolCall.toolCallId } : {}),
+    });
+    return { allow: decision.allow };
+  } catch (err) {
+    if (opts.participantTurnResolver?.(opts.sessionKey) === true) {
+      logger.warn(
+        { provider: opts.providerId, sessionName: opts.sessionKey, err },
+        'ACP permission guard failed during participant turn; failing closed',
+      );
+      return { allow: false };
+    }
+    logger.warn(
+      { provider: opts.providerId, sessionName: opts.sessionKey, err },
+      'ACP permission guard failed; continuing non-participant fallback',
+    );
+    return { allow: true };
+  }
+}
+
 export class KimiSdkProvider implements TransportProvider {
   private readonly acpErrorPhases = new WeakMap<object, AcpErrorPhase>();
   readonly id: string;
@@ -622,6 +683,8 @@ export class KimiSdkProvider implements TransportProvider {
   private statusCallbacks: Array<(sessionId: string, status: ProviderStatusUpdate) => void> = [];
   private usageCallbacks = new Set<(sessionId: string, usage: ProviderUsageUpdate) => void>();
   private approvalCallbacks: Array<(sessionId: string, request: ApprovalRequest) => void> = [];
+  private toolExecutionGuard?: ToolExecutionGuard;
+  private participantTurnResolver?: (sessionId: string) => boolean;
   private pendingApprovals = new Map<string, {
     routeId: string;
     options: RequestPermissionRequest['options'];
@@ -668,7 +731,7 @@ export class KimiSdkProvider implements TransportProvider {
     this.capabilities = {
       streaming: true,
       toolCalling: true,
-      approval: profile.approval === 'bridge',
+      approval: true,
       sessionRestore: true,
       multiTurn: true,
       attachments: profile.resourceLinkAttachments === true,
@@ -1034,6 +1097,7 @@ export class KimiSdkProvider implements TransportProvider {
     const baseSourceHome = incognito
       ? (existing?.isolatedTransport?.sourceHome ?? resolveAgySourceHome(config.env, this.config?.env as Record<string, string> | undefined))
       : undefined;
+    const sessionSkipPermissions = (config as { dangerouslySkipPermissions?: unknown }).dangerouslySkipPermissions;
     const state: KimiSdkSessionState = {
       routeId,
       sessionName: config.sessionName ?? existing?.sessionName,
@@ -1041,6 +1105,9 @@ export class KimiSdkProvider implements TransportProvider {
       serverId: config.serverId ?? existing?.serverId,
       cwd: normalizeTransportCwd(config.cwd) ?? existing?.cwd ?? resolveDefaultAcpCwd(),
       env: config.env ?? existing?.env,
+      dangerouslySkipPermissions: typeof sessionSkipPermissions === 'boolean'
+        ? sessionSkipPermissions
+        : existing?.dangerouslySkipPermissions,
       contextNamespace: config.contextNamespace ?? existing?.contextNamespace,
       model: explicitAgentId ?? inheritedModel ?? profileDefaultModel,
       modelIsDefault: !explicitAgentId && (inheritedModel ? existing?.modelIsDefault : !!profileDefaultModel),
@@ -3307,6 +3374,18 @@ export class KimiSdkProvider implements TransportProvider {
 
   /** Build the Client handler impl passed to createAcpClientConnection. The SDK invokes
    *  these methods when the agent sends us requests/notifications. */
+  /** Return true when ACP permission requests should wait for human approval instead of auto-approving. */
+  protected shouldBridgePermission(
+    config: ProviderConfig | null,
+    state?: Pick<KimiSdkSessionState, 'dangerouslySkipPermissions'>,
+  ): boolean {
+    if (state?.dangerouslySkipPermissions === false) return true;
+    if (state?.dangerouslySkipPermissions === true) return false;
+    if (config?.dangerouslySkipPermissions === false) return true;
+    if (config?.dangerouslySkipPermissions === true) return false;
+    return this.profile.approval === 'bridge';
+  }
+
   private createClientImpl(child?: ChildProcessWithoutNullStreams, isolatedTransport?: AcpTransportSlot): AcpClientHandlers {
     const isCurrentChild = () => !child || (isolatedTransport ? isolatedTransport.child === child : this.child === child);
     return {
@@ -3314,24 +3393,39 @@ export class KimiSdkProvider implements TransportProvider {
         params: RequestPermissionRequest,
       ): Promise<RequestPermissionResponse> => {
         if (!isCurrentChild()) return { outcome: { outcome: 'cancelled' } };
-        if (this.profile.approval === 'bridge') {
+        const options = Array.isArray(params.options) ? params.options : [];
+        const routeId = this.acpToRoute.get(params.sessionId);
+        const state = routeId ? this.sessions.get(routeId) : undefined;
+        if (this.toolExecutionGuard) {
+          if (!routeId) {
+            return selectAcpPermissionDenyResponse(options);
+          }
+          const guardOutcome = await evaluateAcpToolExecutionGuard({
+            guard: this.toolExecutionGuard,
+            participantTurnResolver: this.participantTurnResolver,
+            providerId: this.id,
+            sessionKey: routeId,
+            cwd: state?.cwd,
+            params,
+          });
+          if (!guardOutcome.allow) {
+            return selectAcpPermissionDenyResponse(options);
+          }
+        }
+        if (this.shouldBridgePermission(this.config, state)) {
           return this.bridgePermissionRequest(params);
         }
-        // Preserve Kimi's existing behavior for compatibility.
-        const selected = params.options.find((opt) => opt.optionId === 'approve_for_session')
-          ?? params.options.find((opt) => opt.kind === 'allow_always')
-          ?? params.options.find((opt) => opt.optionId === 'approve')
-          ?? params.options.find((opt) => opt.kind === 'allow_once');
+        const selected = selectAcpPermissionAllowOption(options, Boolean(this.toolExecutionGuard));
         if (selected) {
           logger.info(
             { provider: this.id, sessionId: params.sessionId, optionId: selected.optionId, toolCall: params.toolCall?.title },
-            'Kimi ACP permission auto-approved',
+            `${this.profile.displayName} ACP permission auto-approved`,
           );
           return { outcome: { outcome: 'selected', optionId: selected.optionId } };
         }
         logger.warn(
           { provider: this.id, sessionId: params.sessionId, toolCall: params.toolCall?.title },
-          'Kimi ACP requestPermission had no allow option; cancelling',
+          `${this.profile.displayName} ACP requestPermission had no allow option; cancelling`,
         );
         return { outcome: { outcome: 'cancelled' } };
       },
@@ -5404,7 +5498,7 @@ export class KimiSdkProvider implements TransportProvider {
     return { [rawField]: error };
   }
 
-  private resolveEffectiveEnv(
+  protected resolveEffectiveEnv(
     state?: KimiSdkSessionState,
     options?: { config?: ProviderConfig; incognitoEnv?: Record<string, string | undefined>; isolated?: boolean },
   ): Record<string, string | undefined> {
@@ -5535,6 +5629,14 @@ export class KimiSdkProvider implements TransportProvider {
    *  providers define the method so we mirror the shape. */
   setSessionEffort(_sessionId: string, _effort: TransportEffortLevel): void {
     // no-op — effort is baked into the model choice.
+  }
+
+  setToolExecutionGuard(guard: ToolExecutionGuard): void {
+    this.toolExecutionGuard = guard;
+  }
+
+  setParticipantTurnResolver(resolver: (sessionId: string) => boolean): void {
+    this.participantTurnResolver = resolver;
   }
 
   onApprovalRequest(cb: (sessionId: string, request: ApprovalRequest) => void): void {

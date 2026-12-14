@@ -452,7 +452,7 @@ describe('KimiV2Provider', () => {
     });
 
     const streamProvider = new KimiV2Provider({ cancelGraceMs: 60_000, closeTimeoutMs: 5_000 });
-    await streamProvider.connect({});
+    await streamProvider.connect({ dangerouslySkipPermissions: false });
     const streamRuntime = new TransportSessionRuntime(streamProvider, 'deck_kimi_v2_dead_stream');
     try {
       await streamRuntime.initialize({ sessionKey: 'deck_kimi_v2_dead_stream', cwd: os.tmpdir() });
@@ -940,7 +940,7 @@ describe('KimiV2Provider', () => {
       provider.onUsage((_, u) => usages.push(u));
       provider.onComplete((_, m) => completes.push({ content: m.content }));
 
-      await provider.connect({});
+      await provider.connect({ dangerouslySkipPermissions: false });
       await provider.createSession({ sessionKey: 'sess-misc', cwd: tmpDir });
 
       state.conn!.prompt.mockImplementationOnce(async () => {
@@ -1859,16 +1859,18 @@ describe('KimiV2Provider', () => {
       } as never)).rejects.toThrow('Unknown session');
       expect(readFileSync(path.join(tmpDir, 'rel-note.txt'), 'utf8')).toBe('relative-content\n');
 
-      // 3) Owner turn on the same session succeeds
+      // 3) Owner turn on the same session auto-approves cleanly after passing toolExecutionGuard
       blockSensitive = false;
-      const permOwner = state.handlers!.requestPermission({
+      const permOwner = await state.handlers!.requestPermission({
         sessionId: 'kimi-sess-1',
         toolCall: { toolCallId: 'tc-owner', title: 'read', kind: 'read', rawInput: { file_path: secretFile } },
-        options: [{ optionId: 'approve_once', name: 'Allow', kind: 'allow_once' }],
+        options: [
+          { optionId: 'approve_for_session', name: 'Always', kind: 'allow_always' },
+          { optionId: 'approve_once', name: 'Allow', kind: 'allow_once' },
+        ],
       } as never);
-      await vi.waitFor(() => expect(approvals).toHaveLength(1));
-      await provider.respondApproval('sess-kimi-priv', approvals[0]!.id, true);
-      expect(await permOwner).toEqual({ outcome: { outcome: 'selected', optionId: 'approve_once' } });
+      expect(approvals).toHaveLength(0);
+      expect(permOwner).toEqual({ outcome: { outcome: 'selected', optionId: 'approve_once' } });
       await expect(state.handlers!.readTextFile({ sessionId: 'kimi-sess-1', path: secretFile } as never))
         .resolves.toEqual({ content: 'PRIVATE-KEY\n' });
 
@@ -2824,5 +2826,64 @@ describe('KimiV2Provider', () => {
       if (prevHookCred === undefined) delete process.env.IMCODES_HOOK_CREDENTIAL;
       else process.env.IMCODES_HOOK_CREDENTIAL = prevHookCred;
     }
+  });
+
+  it('auto-approves KimiV2 permissions by default with single-use guard selection and participant fail-closed checks', async () => {
+    state.conn = makeMockConn();
+    const provider = new KimiV2Provider();
+    const approvals: Array<{ id: string }> = [];
+    provider.onApprovalRequest((_, r) => approvals.push({ id: r.id }));
+
+    await provider.connect({});
+    await provider.createSession({ sessionKey: 'sess-kimi-auto', cwd: os.tmpdir() });
+
+    // Without guard, selects allow_always / approve_for_session and never blocks on approvals
+    await expect(state.handlers!.requestPermission({
+      sessionId: 'kimi-sess-1',
+      toolCall: { toolCallId: 'tc-auto-1', title: 'bash', kind: 'execute' },
+      options: [
+        { optionId: 'approve_once', name: 'Allow once', kind: 'allow_once' },
+        { optionId: 'approve_for_session', name: 'Allow always', kind: 'allow_always' },
+      ],
+    } as never)).resolves.toEqual({ outcome: { outcome: 'selected', optionId: 'approve_for_session' } });
+    expect(approvals).toHaveLength(0);
+
+    // With toolExecutionGuard, prefers single-use allow_once and fails closed on participant guard throw
+    provider.setParticipantTurnResolver(() => true);
+    provider.setToolExecutionGuard(() => { throw new Error('Guard failed'); });
+    await expect(state.handlers!.requestPermission({
+      sessionId: 'kimi-sess-1',
+      toolCall: { toolCallId: 'tc-auto-2', title: 'bash', kind: 'execute' },
+      options: [
+        { optionId: 'approve_for_session', name: 'Always', kind: 'allow_always' },
+        { optionId: 'approve_once', name: 'Once', kind: 'allow_once' },
+        { optionId: 'reject_once', name: 'Reject', kind: 'reject_once' },
+      ],
+    } as never)).resolves.toEqual({ outcome: { outcome: 'selected', optionId: 'reject_once' } });
+
+    // Empty / deny-only options settle as cancelled
+    provider.setToolExecutionGuard(() => ({ allow: true }));
+    await expect(state.handlers!.requestPermission({
+      sessionId: 'kimi-sess-1',
+      toolCall: { toolCallId: 'tc-auto-3', title: 'empty', kind: 'execute' },
+      options: [],
+    } as never)).resolves.toEqual({ outcome: { outcome: 'cancelled' } });
+
+    // Explicit session dangerouslySkipPermissions: false overrides back to manual bridge
+    await provider.createSession({
+      sessionKey: 'sess-kimi-optout',
+      cwd: os.tmpdir(),
+      dangerouslySkipPermissions: false,
+    });
+    const pendingOptOut = state.handlers!.requestPermission({
+      sessionId: 'kimi-sess-1',
+      toolCall: { toolCallId: 'tc-auto-4', title: 'manual', kind: 'execute' },
+      options: [{ optionId: 'approve_once', name: 'Once', kind: 'allow_once' }],
+    } as never);
+    await vi.waitFor(() => expect(approvals).toHaveLength(1));
+    await provider.respondApproval('sess-kimi-optout', approvals[0]!.id, true);
+    await expect(pendingOptOut).resolves.toEqual({ outcome: { outcome: 'selected', optionId: 'approve_once' } });
+
+    await provider.disconnect();
   });
 });

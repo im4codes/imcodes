@@ -62,7 +62,7 @@ const GROK_PROFILE: AcpCliProviderProfile = {
   displayName: 'Grok',
   binary: GROK_CLI_BINARY,
   args: ['--no-auto-update', 'agent', 'stdio'],
-  approval: 'bridge',
+  approval: 'auto-allow',
   loadFailure: 'error',
   compact: {
     execution: 'slash-command',
@@ -106,6 +106,14 @@ export class GrokSdkProvider extends KimiSdkProvider {
 
   protected override buildAcpArgs(config: ProviderConfig): string[] {
     return buildGrokAcpArgs(this.profile.args, config as Record<string, unknown>);
+  }
+
+  protected override shouldBridgePermission(
+    config: ProviderConfig | null,
+    state?: { dangerouslySkipPermissions?: boolean },
+  ): boolean {
+    if (state?.dangerouslySkipPermissions === false) return true;
+    return resolveGrokPermissionMode(config as Record<string, unknown> | null) !== 'bypassPermissions';
   }
 
   notifyActiveDelegation(

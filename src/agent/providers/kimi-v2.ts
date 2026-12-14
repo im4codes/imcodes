@@ -83,6 +83,11 @@ import { MEMORY_MCP_PROVIDER_STATUS_REASON, MEMORY_MCP_STATUS, type MemoryMcpPro
 import { createAcpClientConnection, type AcpClientConnection } from './acp-client-adapter.js';
 import { filterAcpJsonLines } from './acp-json-filter.js';
 import { acpPlanEntriesToInput } from './acp-plan.js';
+import {
+  evaluateAcpToolExecutionGuard,
+  selectAcpPermissionAllowOption,
+  selectAcpPermissionDenyResponse,
+} from './kimi-sdk.js';
 import { getDefaultAcpMcpServers, type AcpMcpServerConfig } from './getDefaultMcpServers.js';
 import { mergeEnvWithoutAmbientHookCredential } from '../../../shared/hook-session-credential.js';
 import { composeMessageSideProviderPrompt, getProviderSystemTextParts } from '../provider-context-routing.js';
@@ -199,6 +204,7 @@ interface KimiSessionState {
   mcpServers: AcpMcpServerConfig[];
   env?: Record<string, string>;
   kimiLlm?: KimiLlmConfig;
+  dangerouslySkipPermissions?: boolean;
 }
 
 interface ExtractedModelCatalog {
@@ -1913,6 +1919,10 @@ export class KimiV2Provider implements TransportProvider {
         mcpServers,
         env: config.env ?? existing?.env,
         kimiLlm: config.kimiLlm ?? existing?.kimiLlm,
+        dangerouslySkipPermissions: (() => {
+          const skip = (config as { dangerouslySkipPermissions?: unknown }).dangerouslySkipPermissions;
+          return typeof skip === 'boolean' ? skip : existing?.dangerouslySkipPermissions;
+        })(),
       };
       this.sessions.set(routeId, state);
 
@@ -3004,43 +3014,38 @@ export class KimiV2Provider implements TransportProvider {
     if (!state) {
       return { outcome: { outcome: 'cancelled' } };
     }
-    const options = params.options ?? [];
-    const toolName = params.toolCall.title || params.toolCall.kind || 'tool';
+    const options = Array.isArray(params.options) ? params.options : [];
+    const toolName = params.toolCall?.title || params.toolCall?.kind || 'tool';
     if (this.toolExecutionGuard) {
-      try {
-        const decision = await this.toolExecutionGuard(state.sessionKey, {
-          toolName,
-          input: params.toolCall.rawInput ?? params.toolCall,
-          cwd: state.cwd,
-          toolUseId: params.toolCall.toolCallId,
-        });
-        if (!decision.allow) {
-          const denyOpt = options.find((o) => o.kind === 'reject_once') ?? options.find((o) => o.kind === 'reject_always');
-          return denyOpt
-            ? { outcome: { outcome: 'selected', optionId: denyOpt.optionId } }
-            : { outcome: { outcome: 'cancelled' } };
-        }
-      } catch (err) {
-        if (this.participantTurnResolver?.(state.sessionKey) === true) {
-          logger.warn({ provider: this.id, sessionName: state.sessionKey, err }, 'Kimi v2 permission guard failed during participant turn; failing closed');
-          const denyOpt = options.find((o) => o.kind === 'reject_once') ?? options.find((o) => o.kind === 'reject_always');
-          return denyOpt
-            ? { outcome: { outcome: 'selected', optionId: denyOpt.optionId } }
-            : { outcome: { outcome: 'cancelled' } };
-        }
-        logger.warn({ provider: this.id, sessionName: state.sessionKey, err }, 'Kimi v2 permission guard failed; forwarding approval');
+      const guardOutcome = await evaluateAcpToolExecutionGuard({
+        guard: this.toolExecutionGuard,
+        participantTurnResolver: this.participantTurnResolver,
+        providerId: this.id,
+        sessionKey: state.sessionKey,
+        cwd: state.cwd,
+        params,
+      });
+      if (!guardOutcome.allow) {
+        return selectAcpPermissionDenyResponse(options);
       }
     }
 
-    if (this.approvalHandlers.size === 0) {
-      const allowOpt = options.find((o) => o.kind === 'allow_once' || o.kind === 'allow_always') ?? options[0];
+    const shouldBridge = state.dangerouslySkipPermissions === false
+      || (state.dangerouslySkipPermissions === undefined && this.providerConfig?.dangerouslySkipPermissions === false);
+
+    if (!shouldBridge) {
+      const allowOpt = selectAcpPermissionAllowOption(options, Boolean(this.toolExecutionGuard));
       return allowOpt
         ? { outcome: { outcome: 'selected', optionId: allowOpt.optionId } }
         : { outcome: { outcome: 'cancelled' } };
     }
 
+    if (this.approvalHandlers.size === 0) {
+      return { outcome: { outcome: 'cancelled' } };
+    }
+
     const reqId = `perm-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-    const preview = params.toolCall.rawInput !== undefined ? JSON.stringify(params.toolCall.rawInput).slice(0, 300) : undefined;
+    const preview = params.toolCall?.rawInput !== undefined ? JSON.stringify(params.toolCall.rawInput).slice(0, 300) : undefined;
 
     return new Promise<RequestPermissionResponse>((resolve, reject) => {
       state.pendingApprovals.set(reqId, { requestId: reqId, resolve, reject, options });

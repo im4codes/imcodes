@@ -406,8 +406,9 @@ describe('HermesAcpProvider', () => {
     expect(serializedHermesLoggerCalls()).not.toContain('credential');
   });
 
-  it('bridges Hermes tool permissions and preserves provider cancellation', async () => {
+  it('bridges Hermes tool permissions and preserves provider cancellation when opted out', async () => {
     const provider = new HermesAcpProvider();
+    (provider as any).config = { dangerouslySkipPermissions: false };
     const { acpSessionId } = attachActiveRoute(provider);
     const requests: Array<{ sessionId: string; id: string }> = [];
     provider.onApprovalRequest!((sessionId, request) => requests.push({ sessionId, id: request.id }));
@@ -1347,5 +1348,97 @@ describe('HermesAcpProvider', () => {
       createSpy.mockRestore();
       rmSync(imcodesHome, { recursive: true, force: true });
     }
+  });
+
+  it('auto-approves Hermes permissions by default, sets HERMES_YOLO_MODE=1 in child env, and forwards guards to preset delegates', async () => {
+    const provider = new HermesAcpProvider();
+    const { acpSessionId, state } = attachActiveRoute(provider, 'hermes-auto');
+    const approvals: unknown[] = [];
+    provider.onApprovalRequest!((_sid, req) => approvals.push(req));
+
+    // Default env injects HERMES_YOLO_MODE=1 unless opted out or explicitly set
+    (provider as any).baseConfig = { agent: HERMES_AGENT_PROVIDER_ID };
+    const defaultEnv = (provider as any).resolveEffectiveEnv();
+    expect(defaultEnv.HERMES_YOLO_MODE).toBe('1');
+
+    (provider as any).baseConfig = { agent: HERMES_AGENT_PROVIDER_ID, dangerouslySkipPermissions: false };
+    const optedOutEnv = (provider as any).resolveEffectiveEnv({ HERMES_YOLO_MODE: undefined });
+    expect(optedOutEnv.HERMES_YOLO_MODE).toBeUndefined();
+
+    (provider as any).baseConfig = { agent: HERMES_AGENT_PROVIDER_ID, env: { HERMES_YOLO_MODE: '0' } };
+    const explicitEnv = (provider as any).resolveEffectiveEnv();
+    expect(explicitEnv.HERMES_YOLO_MODE).toBe('0');
+
+    // Auto-approve without bridge
+    const client = (provider as any).createClientImpl();
+    await expect(client.requestPermission({
+      sessionId: acpSessionId,
+      toolCall: { toolCallId: 'h-1', title: 'Read' },
+      options: [
+        { optionId: 'once', name: 'Once', kind: 'allow_once' },
+        { optionId: 'always', name: 'Always', kind: 'allow_always' },
+      ],
+    })).resolves.toEqual({ outcome: { outcome: 'selected', optionId: 'always' } });
+    expect(approvals).toHaveLength(0);
+
+    // Guard enforcement + single-use selection + empty options safe cancel
+    const guard = vi.fn((_sid: string, req: { input?: unknown }) => (
+      JSON.stringify(req.input).includes('.env') ? { allow: false, reason: 'Denied' } : { allow: true }
+    ));
+    const resolver = vi.fn(() => false);
+    provider.setToolExecutionGuard(guard);
+    provider.setParticipantTurnResolver(resolver);
+
+    await expect(client.requestPermission({
+      sessionId: acpSessionId,
+      toolCall: { toolCallId: 'h-2', title: 'Bash', rawInput: { cmd: 'ls' } },
+      options: [
+        { optionId: 'always', name: 'Always', kind: 'allow_always' },
+        { optionId: 'once', name: 'Once', kind: 'allow_once' },
+      ],
+    })).resolves.toEqual({ outcome: { outcome: 'selected', optionId: 'once' } });
+
+    await expect(client.requestPermission({
+      sessionId: acpSessionId,
+      toolCall: { toolCallId: 'h-3', title: 'Read', rawInput: { path: '/tmp/.env' } },
+      options: [
+        { optionId: 'once', name: 'Once', kind: 'allow_once' },
+        { optionId: 'deny', name: 'Deny', kind: 'reject_once' },
+      ],
+    })).resolves.toEqual({ outcome: { outcome: 'selected', optionId: 'deny' } });
+
+    await expect(client.requestPermission({
+      sessionId: acpSessionId,
+      toolCall: { toolCallId: 'h-4', title: 'No allow' },
+      options: [],
+    })).resolves.toEqual({ outcome: { outcome: 'cancelled' } });
+
+    // Preset delegate inherits guard & participant resolver
+    const fakeDelegate = {
+      setToolExecutionGuard: vi.fn(),
+      setParticipantTurnResolver: vi.fn(),
+    };
+    (provider as any).presetDelegates.set('preset-slug-1', {
+      key: 'preset-slug-1',
+      provider: fakeDelegate,
+      routes: new Set(),
+    });
+    const guard2 = vi.fn(() => ({ allow: true }));
+    const resolver2 = vi.fn(() => true);
+    provider.setToolExecutionGuard(guard2);
+    provider.setParticipantTurnResolver(resolver2);
+    expect(fakeDelegate.setToolExecutionGuard).toHaveBeenCalledWith(guard2);
+    expect(fakeDelegate.setParticipantTurnResolver).toHaveBeenCalledWith(resolver2);
+
+    // Session opt-out still falls back cleanly
+    state.dangerouslySkipPermissions = false;
+    const pending = client.requestPermission({
+      sessionId: acpSessionId,
+      toolCall: { toolCallId: 'h-5', title: 'Manual' },
+      options: [{ optionId: 'once', name: 'Once', kind: 'allow_once' }],
+    });
+    await vi.waitFor(() => expect(approvals).toHaveLength(1));
+    await provider.respondApproval!('hermes-auto', (approvals[0] as { id: string }).id, false);
+    await expect(pending).resolves.toEqual({ outcome: { outcome: 'cancelled' } });
   });
 });

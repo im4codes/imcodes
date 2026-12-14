@@ -194,8 +194,9 @@ describe('GrokSdkProvider contract', () => {
     });
   });
 
-  it('bridges permission options and applies a session-scoped response', async () => {
+  it('bridges permission options and applies a session-scoped response when opted out', async () => {
     const provider = new GrokSdkProvider();
+    (provider as any).config = { dangerouslySkipPermissions: false };
     const { acpSessionId } = attachRoute(provider);
     const requests: Array<{ sessionId: string; id: string }> = [];
     provider.onApprovalRequest!((sessionId, request) => requests.push({ sessionId, id: request.id }));
@@ -216,8 +217,9 @@ describe('GrokSdkProvider contract', () => {
     await expect(pending).resolves.toEqual({ outcome: { outcome: 'selected', optionId: 'allow' } });
   });
 
-  it('fails permission requests closed when no approval consumer exists', async () => {
+  it('fails permission requests closed when no approval consumer exists in manual mode', async () => {
     const provider = new GrokSdkProvider();
+    (provider as any).config = { dangerouslySkipPermissions: false };
     const { acpSessionId } = attachRoute(provider);
     const client = (provider as any).createClientImpl();
     await expect(client.requestPermission({
@@ -457,8 +459,9 @@ describe('GrokSdkProvider contract', () => {
     expect(second.state.lastTurnUsage).toBeUndefined();
   });
 
-  it('isolates concurrent approvals and cancellation across two Grok routes', async () => {
+  it('isolates concurrent approvals and cancellation across two Grok routes when opted out', async () => {
     const provider = new GrokSdkProvider();
+    (provider as any).config = { dangerouslySkipPermissions: false };
     const first = attachRoute(provider, 'route-a');
     const second = attachRoute(provider, 'route-b');
     const requests = new Map<string, string>();
@@ -664,6 +667,80 @@ describe('GrokSdkProvider contract', () => {
     (provider as any).isDisconnecting = true;
     (provider as any).failTurn('disconnect-test', state, 1, new Error('Child process killed'));
     expect(errors).toHaveLength(0);
+  });
+
+  it('auto-approves requestPermission by default while enforcing toolExecutionGuard and participant fail-closed checks', async () => {
+    const provider = new GrokSdkProvider();
+    const { acpSessionId, state } = attachRoute(provider, 'grok-auto');
+    const approvalEvents: unknown[] = [];
+    provider.onApprovalRequest!((_sid, req) => approvalEvents.push(req));
+    const client = (provider as any).createClientImpl();
+
+    // 1. Default without guard prefers allow_always / approve_for_session and does not prompt
+    await expect(client.requestPermission({
+      sessionId: acpSessionId,
+      toolCall: { toolCallId: 'tc-1', title: 'Read file' },
+      options: [
+        { optionId: 'once', name: 'Allow once', kind: 'allow_once' },
+        { optionId: 'always', name: 'Allow always', kind: 'allow_always' },
+      ],
+    })).resolves.toEqual({ outcome: { outcome: 'selected', optionId: 'always' } });
+    expect(approvalEvents).toHaveLength(0);
+
+    // 2. With toolExecutionGuard, prefers single-use allow_once over allow_always
+    provider.setToolExecutionGuard((_sid, req) => (
+      JSON.stringify(req.input).includes('.ssh') ? { allow: false, reason: 'Blocked' } : { allow: true }
+    ));
+    await expect(client.requestPermission({
+      sessionId: acpSessionId,
+      toolCall: { toolCallId: 'tc-2', title: 'Edit', rawInput: { path: '/tmp/ok.ts' } },
+      options: [
+        { optionId: 'always', name: 'Always', kind: 'allow_always' },
+        { optionId: 'once', name: 'Once', kind: 'allow_once' },
+      ],
+    })).resolves.toEqual({ outcome: { outcome: 'selected', optionId: 'once' } });
+
+    // 3. Guard denial selects reject option
+    await expect(client.requestPermission({
+      sessionId: acpSessionId,
+      toolCall: { toolCallId: 'tc-3', title: 'Read', rawInput: { path: '/home/u/.ssh/id_ed25519' } },
+      options: [
+        { optionId: 'once', name: 'Once', kind: 'allow_once' },
+        { optionId: 'deny', name: 'Deny', kind: 'reject_once' },
+      ],
+    })).resolves.toEqual({ outcome: { outcome: 'selected', optionId: 'deny' } });
+
+    // 4. Missing/empty/no-allow options fail safe with cancelled
+    await expect(client.requestPermission({
+      sessionId: acpSessionId,
+      toolCall: { toolCallId: 'tc-4', title: 'Empty' },
+      options: [{ optionId: 'deny', name: 'Deny', kind: 'reject_once' }],
+    })).resolves.toEqual({ outcome: { outcome: 'cancelled' } });
+
+    // 5. Participant turn guard exception fails closed
+    provider.setParticipantTurnResolver(() => true);
+    provider.setToolExecutionGuard(() => { throw new Error('Guard unavailable'); });
+    await expect(client.requestPermission({
+      sessionId: acpSessionId,
+      toolCall: { toolCallId: 'tc-5', title: 'Tool' },
+      options: [
+        { optionId: 'once', name: 'Once', kind: 'allow_once' },
+        { optionId: 'deny', name: 'Deny', kind: 'reject_once' },
+      ],
+    })).resolves.toEqual({ outcome: { outcome: 'selected', optionId: 'deny' } });
+
+    // 6. Session-level opt-out falls back to manual bridge
+    provider.setParticipantTurnResolver(() => false);
+    provider.setToolExecutionGuard(() => ({ allow: true }));
+    state.dangerouslySkipPermissions = false;
+    const bridged = client.requestPermission({
+      sessionId: acpSessionId,
+      toolCall: { toolCallId: 'tc-6', title: 'Manual' },
+      options: [{ optionId: 'once', name: 'Once', kind: 'allow_once' }],
+    });
+    await vi.waitFor(() => expect(approvalEvents).toHaveLength(1));
+    await provider.respondApproval!('grok-auto', (approvalEvents[0] as { id: string }).id, true);
+    await expect(bridged).resolves.toEqual({ outcome: { outcome: 'selected', optionId: 'once' } });
   });
 });
 

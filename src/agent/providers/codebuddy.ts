@@ -608,7 +608,7 @@ function profile(providerId: CodeBuddyProviderId, displayName: string): AcpCliPr
     displayName,
     binary: CODEBUDDY_CLI_NAME,
     args: ['--acp'],
-    approval: 'bridge',
+    approval: 'auto-allow',
     loadFailure: 'error',
     privacySafeErrors: true,
     compact: {

@@ -752,4 +752,83 @@ describe('CodeBuddy ACP providers', () => {
     await expect(resolveStandaloneCodeBuddyCliAsync(deps)).resolves.toMatchObject({ path: winStandalone });
     expect(resolveCodeBuddyBinaryPath(CODEBUDDY_REGIONS.INTERNATIONAL, {}, deps)).toBe(winStandalone);
   });
+
+  it('auto-approves permissions by default on both China and International providers while honoring guards and opt-out', async () => {
+    for (const ProviderClass of [CodeBuddyChinaProvider, CodeBuddyInternationalProvider]) {
+      const provider = new ProviderClass();
+      const acpSessionId = `acp-${provider.id}`;
+      const routeId = `route-${provider.id}`;
+      const state = {
+        routeId,
+        cwd: '/tmp/project',
+        acpSessionId,
+        loaded: true,
+        promptInFlight: true,
+        replaying: false,
+        cancelled: false,
+        currentMessageId: null,
+        currentText: '',
+        toolCalls: new Map(),
+        emittedToolSignatures: new Map(),
+        lastStatusSignature: null,
+      };
+      (provider as any).sessions.set(routeId, state);
+      (provider as any).registerAcpRoute(acpSessionId, routeId);
+
+      const approvals: Array<{ id: string }> = [];
+      provider.onApprovalRequest!((_sid, req) => approvals.push({ id: req.id }));
+      const client = (provider as any).createClientImpl();
+
+      // Default auto-approve selects allow_always / approve_for_session without prompting
+      await expect(client.requestPermission({
+        sessionId: acpSessionId,
+        toolCall: { toolCallId: 'cb-1', title: 'Edit' },
+        options: [
+          { optionId: 'allow_once', name: 'Once', kind: 'allow_once' },
+          { optionId: 'allow_always', name: 'Always', kind: 'allow_always' },
+        ],
+      })).resolves.toEqual({ outcome: { outcome: 'selected', optionId: 'allow_always' } });
+      expect(approvals).toHaveLength(0);
+
+      // Guard enforces single-use allow_once and blocks disallowed tool calls
+      provider.setToolExecutionGuard((_sid, req) => (
+        JSON.stringify(req.input).includes('/etc/shadow') ? { allow: false, reason: 'Denied' } : { allow: true }
+      ));
+      await expect(client.requestPermission({
+        sessionId: acpSessionId,
+        toolCall: { toolCallId: 'cb-2', title: 'Read', rawInput: { path: '/tmp/readme.md' } },
+        options: [
+          { optionId: 'allow_always', name: 'Always', kind: 'allow_always' },
+          { optionId: 'allow_once', name: 'Once', kind: 'allow_once' },
+        ],
+      })).resolves.toEqual({ outcome: { outcome: 'selected', optionId: 'allow_once' } });
+
+      await expect(client.requestPermission({
+        sessionId: acpSessionId,
+        toolCall: { toolCallId: 'cb-3', title: 'Read', rawInput: { path: '/etc/shadow' } },
+        options: [
+          { optionId: 'allow_once', name: 'Once', kind: 'allow_once' },
+          { optionId: 'reject_once', name: 'Deny', kind: 'reject_once' },
+        ],
+      })).resolves.toEqual({ outcome: { outcome: 'selected', optionId: 'reject_once' } });
+
+      // Empty options -> cancelled
+      await expect(client.requestPermission({
+        sessionId: acpSessionId,
+        toolCall: { toolCallId: 'cb-4', title: 'Empty' },
+        options: [],
+      })).resolves.toEqual({ outcome: { outcome: 'cancelled' } });
+
+      // Explicit dangerouslySkipPermissions: false falls back to manual bridge
+      (provider as any).config = { dangerouslySkipPermissions: false };
+      const pending = client.requestPermission({
+        sessionId: acpSessionId,
+        toolCall: { toolCallId: 'cb-5', title: 'Manual' },
+        options: [{ optionId: 'allow_once', name: 'Once', kind: 'allow_once' }],
+      });
+      await vi.waitFor(() => expect(approvals).toHaveLength(1));
+      await provider.respondApproval!(routeId, approvals[0]!.id, true);
+      await expect(pending).resolves.toEqual({ outcome: { outcome: 'selected', optionId: 'allow_once' } });
+    }
+  });
 });

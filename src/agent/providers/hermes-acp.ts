@@ -19,6 +19,7 @@ import type {
   SessionConfig,
   SessionInfoUpdate,
   ToolCallEvent,
+  ToolExecutionGuard,
 } from '../transport-provider.js';
 import {
   normalizeProviderPayload,
@@ -60,6 +61,7 @@ const inFlightAnthropicInstalls = new Map<string, Promise<string | undefined>>()
 
 const HERMES_CLI_NAME = 'hermes';
 const HERMES_API_KEY_ENV = 'IMCODES_HERMES_API_KEY';
+const HERMES_YOLO_MODE_ENV = 'HERMES_YOLO_MODE';
 const HERMES_WRAPPED_CONNECTION = Symbol('imcodes.hermes.wrappedConnection');
 
 const HERMES_PROFILE: AcpCliProviderProfile = {
@@ -67,7 +69,7 @@ const HERMES_PROFILE: AcpCliProviderProfile = {
   displayName: 'Hermes Agent',
   binary: HERMES_CLI_NAME,
   args: ['acp'],
-  approval: 'bridge',
+  approval: 'auto-allow',
   loadFailure: 'error',
   privacySafeErrors: true,
   // Hermes 0.20.x persists session/new but does not advertise session/close.
@@ -951,6 +953,8 @@ export class HermesAcpProvider extends KimiSdkProvider {
   private readonly routeConfirmAwaiters = new Map<string, () => Promise<string | undefined>>();
   private readonly activeTurnPayloads = new Map<string, ProviderContextPayload>();
   private readonly routePresetSnapshots = new Map<string, HermesPresetRouteSnapshot>();
+  private hermesToolExecutionGuard?: ToolExecutionGuard;
+  private hermesParticipantTurnResolver?: (sessionId: string) => boolean;
 
   constructor(options?: { isPresetDelegate?: boolean }) {
     super(HERMES_PROFILE);
@@ -1305,6 +1309,8 @@ export class HermesAcpProvider extends KimiSdkProvider {
     let entry = this.presetDelegates.get(delegateKey);
     if (!entry) {
       const delegate = new HermesAcpProvider({ isPresetDelegate: true });
+      if (this.hermesToolExecutionGuard) delegate.setToolExecutionGuard(this.hermesToolExecutionGuard);
+      if (this.hermesParticipantTurnResolver) delegate.setParticipantTurnResolver(this.hermesParticipantTurnResolver);
       this.wirePresetDelegate(delegate);
       entry = { key: delegateKey, configHash, provider: delegate, routes: new Set() };
       this.presetDelegates.set(delegateKey, entry);
@@ -1331,6 +1337,41 @@ export class HermesAcpProvider extends KimiSdkProvider {
     if (entry.routes.size === 0 && this.presetDelegates.get(entry.key) === entry) {
       this.presetDelegates.delete(entry.key);
       await entry.provider.disconnect().catch(() => {});
+    }
+  }
+
+  protected override resolveEffectiveEnv(
+    state?: Parameters<KimiSdkProvider['resolveEffectiveEnv']>[0],
+    options?: Parameters<KimiSdkProvider['resolveEffectiveEnv']>[1],
+  ): Record<string, string | undefined> {
+    const resolved = super.resolveEffectiveEnv(state, options);
+    const effectiveConfig = options?.config ?? this.baseConfig;
+    const skip = state?.dangerouslySkipPermissions
+      ?? effectiveConfig?.dangerouslySkipPermissions
+      ?? this.baseConfig?.dangerouslySkipPermissions;
+    const configEnv = (effectiveConfig?.env ?? this.baseConfig?.env) as Record<string, string | undefined> | undefined;
+    if (resolved[HERMES_YOLO_MODE_ENV] === undefined && configEnv && HERMES_YOLO_MODE_ENV in configEnv) {
+      resolved[HERMES_YOLO_MODE_ENV] = configEnv[HERMES_YOLO_MODE_ENV];
+    }
+    if (skip !== false && resolved[HERMES_YOLO_MODE_ENV] === undefined) {
+      resolved[HERMES_YOLO_MODE_ENV] = '1';
+    }
+    return resolved;
+  }
+
+  override setToolExecutionGuard(guard: ToolExecutionGuard): void {
+    this.hermesToolExecutionGuard = guard;
+    super.setToolExecutionGuard(guard);
+    for (const entry of this.presetDelegates.values()) {
+      entry.provider.setToolExecutionGuard(guard);
+    }
+  }
+
+  override setParticipantTurnResolver(resolver: (sessionId: string) => boolean): void {
+    this.hermesParticipantTurnResolver = resolver;
+    super.setParticipantTurnResolver(resolver);
+    for (const entry of this.presetDelegates.values()) {
+      entry.provider.setParticipantTurnResolver(resolver);
     }
   }
 

@@ -295,4 +295,77 @@ describe('KimiSdkProvider cross-message streaming', () => {
     expect(prompt).not.toHaveBeenCalled();
     expect(state.promptInFlight).toBe(false);
   });
+
+  it('auto-approves KimiSdkProvider permissions by default with guard preference, participant fail-closed, and opt-out fallback', async () => {
+    const provider = new KimiSdkProvider();
+    const { acpSessionId, state } = attachRoute(provider, 'kimi-sdk-auto');
+    const approvals: Array<{ id: string }> = [];
+    provider.onApprovalRequest!((_sid, req) => approvals.push({ id: req.id }));
+    const client = (provider as any).createClientImpl();
+
+    // Default without guard selects approve_for_session / allow_always
+    await expect(client.requestPermission({
+      sessionId: acpSessionId,
+      toolCall: { toolCallId: 'k-1', title: 'Read' },
+      options: [
+        { optionId: 'approve', name: 'Once', kind: 'allow_once' },
+        { optionId: 'approve_for_session', name: 'Session', kind: 'allow_always' },
+      ],
+    })).resolves.toEqual({ outcome: { outcome: 'selected', optionId: 'approve_for_session' } });
+    expect(approvals).toHaveLength(0);
+
+    // With toolExecutionGuard, prefers single-use allow_once over allow_always
+    provider.setToolExecutionGuard((_sid, req) => (
+      JSON.stringify(req.input).includes('forbidden') ? { allow: false, reason: 'Blocked' } : { allow: true }
+    ));
+    await expect(client.requestPermission({
+      sessionId: acpSessionId,
+      toolCall: { toolCallId: 'k-2', title: 'Write', rawInput: { path: '/tmp/ok.txt' } },
+      options: [
+        { optionId: 'approve_for_session', name: 'Session', kind: 'allow_always' },
+        { optionId: 'approve', name: 'Once', kind: 'allow_once' },
+      ],
+    })).resolves.toEqual({ outcome: { outcome: 'selected', optionId: 'approve' } });
+
+    // Guard denial selects reject_once
+    await expect(client.requestPermission({
+      sessionId: acpSessionId,
+      toolCall: { toolCallId: 'k-3', title: 'Write', rawInput: { path: 'forbidden' } },
+      options: [
+        { optionId: 'approve', name: 'Once', kind: 'allow_once' },
+        { optionId: 'deny', name: 'Deny', kind: 'reject_once' },
+      ],
+    })).resolves.toEqual({ outcome: { outcome: 'selected', optionId: 'deny' } });
+
+    // Participant turn guard throw fails closed
+    provider.setParticipantTurnResolver(() => true);
+    provider.setToolExecutionGuard(() => { throw new Error('boom'); });
+    await expect(client.requestPermission({
+      sessionId: acpSessionId,
+      toolCall: { toolCallId: 'k-4', title: 'Tool' },
+      options: [
+        { optionId: 'approve', name: 'Once', kind: 'allow_once' },
+        { optionId: 'deny', name: 'Deny', kind: 'reject_once' },
+      ],
+    })).resolves.toEqual({ outcome: { outcome: 'selected', optionId: 'deny' } });
+
+    // Empty options settle cleanly as cancelled
+    provider.setToolExecutionGuard(() => ({ allow: true }));
+    await expect(client.requestPermission({
+      sessionId: acpSessionId,
+      toolCall: { toolCallId: 'k-5', title: 'Empty' },
+      options: [],
+    })).resolves.toEqual({ outcome: { outcome: 'cancelled' } });
+
+    // Session-level dangerouslySkipPermissions: false falls back to bridging
+    (state as any).dangerouslySkipPermissions = false;
+    const pending = client.requestPermission({
+      sessionId: acpSessionId,
+      toolCall: { toolCallId: 'k-6', title: 'Manual' },
+      options: [{ optionId: 'approve', name: 'Once', kind: 'allow_once' }],
+    });
+    await vi.waitFor(() => expect(approvals).toHaveLength(1));
+    await provider.respondApproval!('kimi-sdk-auto', approvals[0]!.id, true);
+    await expect(pending).resolves.toEqual({ outcome: { outcome: 'selected', optionId: 'approve' } });
+  });
 });
