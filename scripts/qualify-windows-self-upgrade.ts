@@ -24,15 +24,7 @@ import {
   LEGACY_WINDOWS_UPGRADE_RESCUE_GRACE_MS,
 } from '../server/src/ws/windows-controlled-node-upgrade-rescue.js';
 
-const signerSha256 = process.env.IMCODES_WINDOWS_SIGNING_CERT_SHA256?.trim().toLowerCase() ?? '';
 if (process.platform !== 'win32') throw new Error('Windows self-upgrade qualification requires Windows.');
-if (!/^[a-f0-9]{64}$/.test(signerSha256)) throw new Error('Windows release signer SHA-256 is required.');
-
-Object.assign(globalThis, {
-  __IMCODES_WINDOWS_RELEASE_SIGNER_SHA256__: signerSha256,
-});
-
-const { buildWindowsControlledNodeUpgradeScript } = await import('../src/node/self-upgrade.js');
 
 const root = resolve(import.meta.dirname, '..');
 const nodeArtifact = join(root, 'dist-node-exe', 'imcodes-node.exe');
@@ -49,6 +41,26 @@ const windowsPowerShell = 'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\power
 for (const path of [nodeArtifact, nodeManifest, helperArtifact]) {
   if (!(await stat(path)).isFile()) throw new Error(`qualification artifact missing: ${path}`);
 }
+
+const nodeManifestRaw = await readFile(nodeManifest, 'utf8').catch(() => '');
+let signerSha256 = process.env.IMCODES_WINDOWS_SIGNING_CERT_SHA256?.trim().toLowerCase() ?? '';
+if (!/^[a-f0-9]{64}$/.test(signerSha256) && nodeManifestRaw) {
+  try {
+    const parsedManifest = JSON.parse(nodeManifestRaw) as {
+      artifact?: { authenticodeSignerSha256?: string };
+    };
+    signerSha256 = String(parsedManifest.artifact?.authenticodeSignerSha256 ?? '').trim().toLowerCase();
+  } catch {
+    signerSha256 = '';
+  }
+}
+if (!/^[a-f0-9]{64}$/.test(signerSha256)) throw new Error('Windows release signer SHA-256 is required.');
+
+Object.assign(globalThis, {
+  __IMCODES_WINDOWS_RELEASE_SIGNER_SHA256__: signerSha256,
+});
+
+const { buildWindowsControlledNodeUpgradeScript } = await import('../src/node/self-upgrade.js');
 
 function psQuote(value: string): string {
   return `'${value.replaceAll("'", "''")}'`;

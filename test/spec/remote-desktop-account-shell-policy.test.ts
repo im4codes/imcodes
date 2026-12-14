@@ -367,9 +367,12 @@ describe('Windows remote-desktop account-shell policy foundation', () => {
     expect(shellUi).toContain('WS_TABSTOP | BS_DEFPUSHBUTTON');
   });
 
-  it('builds and Authenticode-signs a separate artifact, deleting it on signing failure', () => {
+  it('builds and Authenticode-signs a separate artifact (Azure + PFX), deleting it on signing failure', () => {
     expect(buildScript).toContain("'imcodes-remote-desktop-account-shell.exe'");
     expect(buildScript).toContain('& $SigningScript -Mode Sign -ArtifactPath $AccountShell');
+    expect(buildScript).toContain("'-SigningMode', 'azure'");
+    expect(buildScript).toContain('azure:e4fb3774-a811-4ea7-a5ff-e64fa131fd69');
+    expect(buildScript).toContain('$Manifest.signerIdentity = $AzurePublisherId');
     expect(buildScript).toContain('Remove-Item -Force -LiteralPath $AccountShell');
     expect(buildScript).toContain('account_shell_policy_selftest.cc');
     expect(buildScript).toContain('/W4 /WX');

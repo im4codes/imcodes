@@ -104,6 +104,7 @@ export async function createNodeExeManifest({
   helperPath,
   helperRelativePath,
   authenticodeSignerSha256,
+  helperAuthenticodeSignerSha256 = authenticodeSignerSha256,
   authenticodeSignerIdentity,
   abiProfile,
   nodeProvider,
@@ -123,6 +124,17 @@ export async function createNodeExeManifest({
   const file = await stat(artifactPath);
   if (!file.isFile()) throw new Error(`artifact is not a regular file: ${artifactPath}`);
   let computerUseHelper;
+  if (authenticodeSignerSha256 !== undefined
+    && (typeof authenticodeSignerSha256 !== 'string' || !SHA256_RE.test(authenticodeSignerSha256))) {
+    throw new Error('invalid Authenticode signer SHA-256');
+  }
+  if (helperAuthenticodeSignerSha256 !== undefined
+    && (typeof helperAuthenticodeSignerSha256 !== 'string' || !SHA256_RE.test(helperAuthenticodeSignerSha256))) {
+    throw new Error('invalid helper Authenticode signer SHA-256');
+  }
+  if (authenticodeSignerIdentity !== undefined && authenticodeSignerIdentity !== AZURE_ARTIFACT_SIGNING_PUBLISHER_ID) {
+    throw new Error('invalid Authenticode signer identity');
+  }
   if (helperPath !== undefined || helperRelativePath !== undefined) {
     if (typeof helperPath !== 'string' || typeof helperRelativePath !== 'string'
       || helperRelativePath.length === 0 || helperRelativePath.includes('\\')
@@ -135,16 +147,9 @@ export async function createNodeExeManifest({
       relativePath: helperRelativePath,
       size: helper.size,
       sha256: await sha256File(helperPath),
-      ...(authenticodeSignerSha256 ? { authenticodeSignerSha256 } : {}),
+      ...(helperAuthenticodeSignerSha256 ? { authenticodeSignerSha256: helperAuthenticodeSignerSha256 } : {}),
       ...(authenticodeSignerIdentity ? { authenticodeSignerIdentity } : {}),
     };
-  }
-  if (authenticodeSignerSha256 !== undefined
-    && (typeof authenticodeSignerSha256 !== 'string' || !SHA256_RE.test(authenticodeSignerSha256))) {
-    throw new Error('invalid Authenticode signer SHA-256');
-  }
-  if (authenticodeSignerIdentity !== undefined && authenticodeSignerIdentity !== AZURE_ARTIFACT_SIGNING_PUBLISHER_ID) {
-    throw new Error('invalid Authenticode signer identity');
   }
   const manifest = {
     schemaVersion: NODE_EXE_MANIFEST_SCHEMA_VERSION,

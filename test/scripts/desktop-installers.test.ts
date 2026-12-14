@@ -2428,6 +2428,7 @@ exit 0
         ' http://timestamp.example.test ',
       ]);
       expect(resolveWindowsSigningConfig(cliParsed)).toEqual({
+        mode: 'pfx',
         thumbprint,
         expectedSha256: sha256Lower,
         timestampUrl: 'http://timestamp.example.test',
@@ -2444,13 +2445,13 @@ exit 0
           signingThumbprint: 'not-a-thumbprint',
           expectedSignerSha256: sha256Upper,
         }),
-      ).toThrow(/40-char SHA-1 hex/);
+      ).toThrow(/40-char(?:acter)? SHA-1 hex/);
       expect(() =>
         resolveWindowsSigningConfig({
           signingThumbprint: thumbprint,
           expectedSignerSha256: 'not-a-sha256',
         }),
-      ).toThrow(/64-char SHA-256 hex/);
+      ).toThrow(/64-char(?:acter)? SHA-256 hex/);
     } finally {
       if (prevThumbprint === undefined) delete process.env.IMCODES_WINDOWS_SIGNING_CERT_THUMBPRINT;
       else process.env.IMCODES_WINDOWS_SIGNING_CERT_THUMBPRINT = prevThumbprint;
@@ -2586,6 +2587,53 @@ if (logFile) appendFileSync(logFile, JSON.stringify(process.argv.slice(2)) + '\\
         expect(readFileSync(logPath, 'utf8')).toBe('');
         const unsignedManifest = JSON.parse(readFileSync(`${unsignedRes.exePath}.manifest.json`, 'utf8'));
         expect(unsignedManifest.signed).toBe(false);
+
+        // 4. Azure Artifact Signing mode passes Azure flags in Sign + Verify and succeeds without thumbprint
+        writeFileSync(logPath, '');
+        const prevMode = process.env.IMCODES_WINDOWS_SIGNING_MODE;
+        const prevDlib = process.env.IMCODES_AZURE_SIGNING_DLIB_PATH;
+        const prevMeta = process.env.IMCODES_AZURE_SIGNING_METADATA_PATH;
+        const prevCid = process.env.AZURE_CLIENT_ID;
+        const prevTid = process.env.AZURE_TENANT_ID;
+        const prevSec = process.env.AZURE_CLIENT_SECRET;
+        try {
+          process.env.IMCODES_WINDOWS_SIGNING_MODE = 'azure';
+          process.env.IMCODES_AZURE_SIGNING_DLIB_PATH = 'C:\\tools\\Azure.CodeSigning.Dlib.dll';
+          process.env.IMCODES_AZURE_SIGNING_METADATA_PATH = 'C:\\temp\\metadata.json';
+          process.env.AZURE_CLIENT_ID = 'cid';
+          process.env.AZURE_TENANT_ID = 'tid';
+          process.env.AZURE_CLIENT_SECRET = 'secret';
+          const azureRes = await buildWindowsInstaller({
+            version: '0.9.5',
+            runtimeDir,
+            outDir: join(root, 'out-azure'),
+            isccPath: fakeIscc,
+          });
+          expect(azureRes.signed).toBe(true);
+          const azureCalls = readFileSync(logPath, 'utf8')
+            .trim()
+            .split('\n')
+            .map((line) => JSON.parse(line) as string[]);
+          expect(azureCalls).toHaveLength(2);
+          expect(azureCalls[0]).toContain('azure');
+          expect(azureCalls[0]).toContain('-AzureDlibPath');
+          expect(azureCalls[0]).toContain('http://timestamp.acs.microsoft.com');
+          expect(azureCalls[1]).toContain('Verify');
+          expect(azureCalls[1]).toContain('azure:e4fb3774-a811-4ea7-a5ff-e64fa131fd69');
+        } finally {
+          if (prevMode === undefined) delete process.env.IMCODES_WINDOWS_SIGNING_MODE;
+          else process.env.IMCODES_WINDOWS_SIGNING_MODE = prevMode;
+          if (prevDlib === undefined) delete process.env.IMCODES_AZURE_SIGNING_DLIB_PATH;
+          else process.env.IMCODES_AZURE_SIGNING_DLIB_PATH = prevDlib;
+          if (prevMeta === undefined) delete process.env.IMCODES_AZURE_SIGNING_METADATA_PATH;
+          else process.env.IMCODES_AZURE_SIGNING_METADATA_PATH = prevMeta;
+          if (prevCid === undefined) delete process.env.AZURE_CLIENT_ID;
+          else process.env.AZURE_CLIENT_ID = prevCid;
+          if (prevTid === undefined) delete process.env.AZURE_TENANT_ID;
+          else process.env.AZURE_TENANT_ID = prevTid;
+          if (prevSec === undefined) delete process.env.AZURE_CLIENT_SECRET;
+          else process.env.AZURE_CLIENT_SECRET = prevSec;
+        }
       } finally {
         if (prevPath === undefined) delete process.env.PATH;
         else process.env.PATH = prevPath;
@@ -2601,15 +2649,17 @@ if (logFile) appendFileSync(logFile, JSON.stringify(process.argv.slice(2)) + '\\
     },
   );
 
-  it('wires IMCODES_WINDOWS_SIGNING_CERT_SHA256 before build-windows-installer in CI workflows', () => {
+  it('wires Azure Artifact Signing setup before build-windows-installer in CI workflows', () => {
     for (const rel of ['.github/workflows/ci.yml', '.github/workflows/build-node-exe.yml']) {
       const yamlText = readFileSync(join(__dirname, '..', '..', rel), 'utf8');
-      const thumbIdx = yamlText.indexOf('IMCODES_WINDOWS_SIGNING_CERT_THUMBPRINT=');
-      const shaIdx = yamlText.indexOf('IMCODES_WINDOWS_SIGNING_CERT_SHA256=');
+      const setupIdx = yamlText.indexOf('uses: ./.github/actions/setup-azure-artifact-signing');
+      const accountIdx = yamlText.indexOf('AZURE_ARTIFACT_SIGNING_ACCOUNT');
       const buildIdx = yamlText.indexOf('build-windows-installer.mjs');
-      expect(thumbIdx, `${rel} missing IMCODES_WINDOWS_SIGNING_CERT_THUMBPRINT`).toBeGreaterThan(-1);
-      expect(shaIdx, `${rel} missing IMCODES_WINDOWS_SIGNING_CERT_SHA256`).toBeGreaterThan(-1);
-      expect(buildIdx, `${rel} missing build-windows-installer.mjs`).toBeGreaterThan(shaIdx);
+      const cleanupIdx = yamlText.indexOf('uses: ./.github/actions/cleanup-azure-artifact-signing');
+      expect(setupIdx, `${rel} missing setup-azure-artifact-signing`).toBeGreaterThan(-1);
+      expect(accountIdx, `${rel} missing AZURE_ARTIFACT_SIGNING_ACCOUNT`).toBeGreaterThan(-1);
+      expect(buildIdx, `${rel} missing build-windows-installer.mjs`).toBeGreaterThan(setupIdx);
+      expect(cleanupIdx, `${rel} missing cleanup-azure-artifact-signing`).toBeGreaterThan(buildIdx);
     }
   });
 

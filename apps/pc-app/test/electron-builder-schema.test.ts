@@ -22,6 +22,9 @@ const { Packager, CancellationToken } = require('app-builder-lib') as {
   ) => { validateConfig(): Promise<void> };
   CancellationToken: new () => unknown;
 };
+const { parseDn } = require('builder-util-runtime') as {
+  parseDn: (seq: string) => Map<string, string>;
+};
 
 describe('PC App electron-builder schema validation', () => {
   const pcAppDir = resolve(fileURLToPath(new URL('..', import.meta.url)));
@@ -63,8 +66,67 @@ describe('PC App electron-builder schema validation', () => {
     expect('zip' in winCfg).toBe(false);
     expect(winCfg.protocols).toEqual([{ name: 'IM.codes', schemes: ['imcodes'] }]);
     expect(winCfg.win.executableName).toBe(PC_APP_PRODUCT_NAME);
+    expect(winCfg.win.signtoolOptions.publisherName).toEqual([
+      'CN=Lei Sun, O=Lei Sun, L=Kent, S=wa, C=US',
+      'CN=Lei Sun, O=Lei Sun, L=Kent, S=WA, C=US',
+    ]);
     expect(winCfg.nsis.include).toBe(PC_APP_WIN_INSTALLER_NSH);
     await new Packager({ projectDir: pcAppDir, config: winCfg }, new CancellationToken()).validateConfig();
+
+    const azureWinCfg = createPcAppElectronBuilderConfig({
+      platform: 'win32',
+      winArch: 'x64',
+      version: '0.1.0',
+      env: {
+        IMCODES_PC_APP_REQUIRE_SIGNING: '1',
+        IMCODES_WINDOWS_SIGNING_MODE: 'azure',
+        IMCODES_AZURE_SIGNING_DLIB_PATH: 'C:\\tools\\Azure.CodeSigning.Dlib.dll',
+        IMCODES_AZURE_SIGNING_METADATA_PATH: 'C:\\temp\\metadata.json',
+        AZURE_CLIENT_ID: 'client-id',
+        AZURE_TENANT_ID: 'tenant-id',
+        AZURE_CLIENT_SECRET: 'client-secret',
+        IMCODES_PC_APP_UPDATE_URL: 'https://dl.im.codes/pc-app',
+      },
+    });
+    expect(azureWinCfg.win.signtoolOptions.publisherName).toEqual([
+      'CN=Lei Sun, O=Lei Sun, L=Kent, S=wa, C=US',
+      'CN=Lei Sun, O=Lei Sun, L=Kent, S=WA, C=US',
+    ]);
+    await new Packager({ projectDir: pcAppDir, config: azureWinCfg }, new CancellationToken()).validateConfig();
+
+    // electron-updater's verifySignature compares parseDn(name) === parseDn(Subject) case-sensitively;
+    // shipping both S=wa and S=WA guarantees full 5-RDN matching regardless of Windows casing.
+    const matchesElectronUpdaterPublisher = (certSubject: string, publisherNames: string[]): boolean => {
+      const subject = parseDn(certSubject);
+      return publisherNames.some((name) => {
+        const dn = parseDn(name);
+        return dn.size > 0 && Array.from(dn.keys()).every((key) => dn.get(key) === subject.get(key));
+      });
+    };
+    expect(matchesElectronUpdaterPublisher('CN=Lei Sun, O=Lei Sun, L=Kent, S=wa, C=US', azureWinCfg.win.signtoolOptions.publisherName)).toBe(true);
+    expect(matchesElectronUpdaterPublisher('CN=Lei Sun, O=Lei Sun, L=Kent, S=WA, C=US', azureWinCfg.win.signtoolOptions.publisherName)).toBe(true);
+    expect(matchesElectronUpdaterPublisher('CN=Evil, O=Evil, L=Kent, S=WA, C=US', azureWinCfg.win.signtoolOptions.publisherName)).toBe(false);
+
+    const unsignedWinCfg = createPcAppElectronBuilderConfig({
+      platform: 'win32',
+      winArch: 'x64',
+      version: '0.1.0',
+      env: {},
+    });
+    expect(unsignedWinCfg.win.signtoolOptions.publisherName).toBeUndefined();
+    await new Packager({ projectDir: pcAppDir, config: unsignedWinCfg }, new CancellationToken()).validateConfig();
+
+    expect(() =>
+      createPcAppElectronBuilderConfig({
+        platform: 'win32',
+        winArch: 'x64',
+        env: {
+          IMCODES_PC_APP_REQUIRE_SIGNING: '1',
+          IMCODES_WINDOWS_SIGNING_MODE: 'azure',
+          IMCODES_AZURE_SIGNING_DLIB_PATH: 'C:\\tools\\Azure.CodeSigning.Dlib.dll',
+        },
+      }),
+    ).toThrow(/Azure Artifact Signing requires/);
 
     const invalidWithZip = createPcAppElectronBuilderConfig({
       platform: 'darwin',

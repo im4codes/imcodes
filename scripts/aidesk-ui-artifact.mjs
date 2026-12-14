@@ -2,7 +2,7 @@
 /**
  * Writes and checks the manifest of a built native aiDesk window (shared/aidesk-local-ui-artifact.ts is the node-side contract).
  *
- *   node scripts/aidesk-ui-artifact.mjs write  <dir> <os> <arch> <version> [signerSha256]
+ *   node scripts/aidesk-ui-artifact.mjs write  <dir> <os> <arch> <version> [signerSha256] [signerIdentity]
  *   node scripts/aidesk-ui-artifact.mjs verify <dir> <os> <arch> [version]
  *
  * `write` hashes the executable in <dir> AS IT NOW IS (so on Windows run it after signing) and records it; `verify` re-reads both and
@@ -73,15 +73,22 @@ export function verifyManifest({ dir, os, arch, version }) {
 }
 
 if (process.argv[1] && process.argv[1].endsWith('aidesk-ui-artifact.mjs')) {
-  const [, , command, dir, os, arch, extra, signer] = process.argv;
+  const [, , command, dir, os, arch, extra, signer, signerIdentity] = process.argv;
   try {
     if (command === 'write' && dir && os && arch && extra) {
-      const manifest = writeManifest({ dir, os, arch, version: extra, signerSha256: signer });
+      const manifest = writeManifest({
+        dir,
+        os,
+        arch,
+        version: extra,
+        signerSha256: signer,
+        ...(signerIdentity ? { signerIdentity } : {}),
+      });
       process.stdout.write(`${JSON.stringify(manifest)}\n`);
     } else if (command === 'verify' && dir && os && arch) {
       process.stdout.write(`${JSON.stringify(verifyManifest({ dir, os, arch, version: extra }))}\n`);
     } else {
-      process.stderr.write('usage: aidesk-ui-artifact.mjs write <dir> <os> <arch> <version> [signerSha256] | verify <dir> <os> <arch> [version]\n');
+      process.stderr.write('usage: aidesk-ui-artifact.mjs write <dir> <os> <arch> <version> [signerSha256] [signerIdentity] | verify <dir> <os> <arch> [version]\n');
       process.exit(2);
     }
   } catch (error) {

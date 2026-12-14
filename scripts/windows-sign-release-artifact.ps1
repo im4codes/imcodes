@@ -9,7 +9,18 @@ param(
 
   [string]$ExpectedSignerSha256 = '',
 
-  [string]$TimestampUrl = 'http://timestamp.digicert.com',
+  [string]$TimestampUrl = '',
+
+  [ValidateSet('', 'pfx', 'azure')]
+  [string]$SigningMode = '',
+
+  [string]$AzureDlibPath = '',
+
+  [string]$AzureMetadataPath = '',
+
+  [string]$ExpectedSignerIdentity = '',
+
+  [switch]$PrintSignerSha256,
 
   # Manifest mode only. The requested execution level to write into or verify
   # against the PE application manifest.
@@ -231,28 +242,187 @@ if ($Mode -eq 'Remove') {
   exit 0
 }
 
+$AzurePublisherId = 'azure:e4fb3774-a811-4ea7-a5ff-e64fa131fd69'
+$AzureRootSha256 = '5367f20c7ade0e2bca790915056d086b720c33c1fa2a2661acf787e3292e1270'
+$CodeSigningEkuOid = '1.3.6.1.5.5.7.3.3'
+$AzureSigningEkuOid = '1.3.6.1.4.1.311.97.980526429.163243829.192580799.10579957'
+
+function Get-ImcodesCertificateSha256([System.Security.Cryptography.X509Certificates.X509Certificate2]$certificate) {
+  $sha256 = [System.Security.Cryptography.SHA256]::Create()
+  try {
+    return [BitConverter]::ToString($sha256.ComputeHash($certificate.RawData)).Replace('-', '').ToLowerInvariant()
+  } finally {
+    $sha256.Dispose()
+  }
+}
+
+function Test-ImcodesAzureArtifactSigningCert([System.Security.Cryptography.X509Certificates.X509Certificate2]$certificate) {
+  if ($null -eq $certificate) { return $false }
+  $rdnLines = @($certificate.SubjectName.Format($true) -split "\r?\n" | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne '' })
+  if ($rdnLines.Count -ne 5) { return $false }
+  $seen = @{}
+  foreach ($line in $rdnLines) {
+    $eqIdx = $line.IndexOf('=')
+    if ($eqIdx -le 0) { return $false }
+    $key = $line.Substring(0, $eqIdx).Trim().ToUpperInvariant()
+    $val = $line.Substring($eqIdx + 1).Trim()
+    if ($key -eq 'ST') { $key = 'S' }
+    if ($seen.ContainsKey($key)) { return $false }
+    $seen[$key] = $val
+  }
+  if ($seen['CN'] -cne 'Lei Sun') { return $false }
+  if ($seen['O'] -cne 'Lei Sun') { return $false }
+  if ($seen['L'] -cne 'Kent') { return $false }
+  if ($seen['S'] -ine 'WA') { return $false }
+  if ($seen['C'] -cne 'US') { return $false }
+  $ekuExt = $certificate.Extensions['2.5.29.37'] -as [System.Security.Cryptography.X509Certificates.X509EnhancedKeyUsageExtension]
+  if ($null -eq $ekuExt) { return $false }
+  $ekuOids = @($ekuExt.EnhancedKeyUsages | ForEach-Object { [string]$_.Value })
+  if (($ekuOids -notcontains $CodeSigningEkuOid) -or ($ekuOids -notcontains $AzureSigningEkuOid)) { return $false }
+  $chain = New-Object System.Security.Cryptography.X509Certificates.X509Chain
+  try {
+    $chain.ChainPolicy.RevocationMode = [System.Security.Cryptography.X509Certificates.X509RevocationMode]::NoCheck
+    $chain.ChainPolicy.VerificationFlags = [System.Security.Cryptography.X509Certificates.X509VerificationFlags]::NoFlag
+    $chain.ChainPolicy.VerificationTime = $certificate.NotBefore.AddSeconds(1)
+    if (-not $chain.Build($certificate)) { return $false }
+    if ($chain.ChainElements.Count -lt 2) { return $false }
+    $rootCert = $chain.ChainElements[$chain.ChainElements.Count - 1].Certificate
+    if ($null -eq $rootCert) { return $false }
+    if ((Get-ImcodesCertificateSha256 $rootCert) -cne $AzureRootSha256) { return $false }
+    return $true
+  } finally {
+    $chain.Dispose()
+  }
+}
+
+function Resolve-ImcodesEffectiveSigningMode {
+  if (-not [string]::IsNullOrWhiteSpace($ExpectedSignerIdentity) -and $ExpectedSignerIdentity.Trim() -cne $AzurePublisherId) {
+    throw "Unsupported ExpectedSignerIdentity: $ExpectedSignerIdentity"
+  }
+  $explicit = $SigningMode.Trim().ToLowerInvariant()
+  if (-not [string]::IsNullOrWhiteSpace($explicit)) { return $explicit }
+  $envMode = ([string]$env:IMCODES_WINDOWS_SIGNING_MODE).Trim().ToLowerInvariant()
+  if (-not [string]::IsNullOrWhiteSpace($envMode)) {
+    if ($envMode -ne 'azure' -and $envMode -ne 'pfx') {
+      throw "IMCODES_WINDOWS_SIGNING_MODE must be 'azure' or 'pfx' (got '$envMode')."
+    }
+    return $envMode
+  }
+  $hasAzureHints = (
+    -not [string]::IsNullOrWhiteSpace($AzureDlibPath) -or
+    -not [string]::IsNullOrWhiteSpace($AzureMetadataPath) -or
+    -not [string]::IsNullOrWhiteSpace($ExpectedSignerIdentity) -or
+    -not [string]::IsNullOrWhiteSpace($env:IMCODES_AZURE_SIGNING_DLIB_PATH) -or
+    -not [string]::IsNullOrWhiteSpace($env:IMCODES_AZURE_SIGNING_METADATA_PATH) -or
+    -not [string]::IsNullOrWhiteSpace($env:AZURE_ARTIFACT_SIGNING_ENDPOINT) -or
+    -not [string]::IsNullOrWhiteSpace($env:AZURE_ARTIFACT_SIGNING_ACCOUNT) -or
+    -not [string]::IsNullOrWhiteSpace($env:AZURE_ARTIFACT_SIGNING_PROFILE)
+  )
+  if ($hasAzureHints -and [string]::IsNullOrWhiteSpace($CodeSigningCertificateThumbprint)) {
+    return 'azure'
+  }
+  return 'pfx'
+}
+
 $SignTool = Resolve-WindowsSdkTool -ToolName 'signtool.exe'
 if (-not $SignTool) { throw 'Windows SDK signtool.exe was not found.' }
 
-if ($ExpectedSignerSha256 -notmatch '^[0-9A-Fa-f]{64}$') {
+$EffectiveSigningMode = Resolve-ImcodesEffectiveSigningMode
+if ($EffectiveSigningMode -eq 'azure' -and -not [string]::IsNullOrWhiteSpace($CodeSigningCertificateThumbprint)) {
+  throw 'Cannot combine Azure Artifact Signing mode with CodeSigningCertificateThumbprint.'
+}
+if ($EffectiveSigningMode -ne 'azure' -and $ExpectedSignerSha256 -notmatch '^[0-9A-Fa-f]{64}$') {
+  throw 'ExpectedSignerSha256 must be SHA-256 hex.'
+}
+if ($EffectiveSigningMode -eq 'azure' -and $Mode -eq 'Verify' -and -not [string]::IsNullOrWhiteSpace($ExpectedSignerSha256) -and ($ExpectedSignerSha256 -notmatch '^[0-9A-Fa-f]{64}$')) {
   throw 'ExpectedSignerSha256 must be SHA-256 hex.'
 }
 
 if ($Mode -eq 'Sign') {
-  if ($CodeSigningCertificateThumbprint -notmatch '^[0-9A-Fa-f]{40}$') {
-    throw 'CodeSigningCertificateThumbprint must be a SHA-1 certificate thumbprint.'
-  }
-  $SignArguments = @(
-    'sign', '/s', 'My', '/sha1', $CodeSigningCertificateThumbprint,
-    '/fd', 'sha256'
-  )
-  if (-not [string]::IsNullOrWhiteSpace($TimestampUrl)) {
-    $SignArguments += @('/tr', $TimestampUrl, '/td', 'sha256')
-  }
-  $SignArguments += $ResolvedArtifact
+  if ($EffectiveSigningMode -eq 'azure') {
+    $EffectiveDlibPath = if (-not [string]::IsNullOrWhiteSpace($AzureDlibPath)) { $AzureDlibPath.Trim() } else { ([string]$env:IMCODES_AZURE_SIGNING_DLIB_PATH).Trim() }
+    if ([string]::IsNullOrWhiteSpace($EffectiveDlibPath) -or -not (Test-Path -LiteralPath $EffectiveDlibPath -PathType Leaf)) {
+      throw 'Azure Artifact Signing requires an existing Azure.CodeSigning.Dlib.dll via -AzureDlibPath or IMCODES_AZURE_SIGNING_DLIB_PATH.'
+    }
+    $ResolvedDlibPath = (Resolve-Path -LiteralPath $EffectiveDlibPath).Path
+    foreach ($credVar in @('AZURE_CLIENT_ID', 'AZURE_TENANT_ID', 'AZURE_CLIENT_SECRET')) {
+      $credVal = [Environment]::GetEnvironmentVariable($credVar)
+      if ([string]::IsNullOrWhiteSpace($credVal)) {
+        throw "Azure Artifact Signing requires environment variable $credVar."
+      }
+    }
+    $TempMetadataPath = ''
+    try {
+      $EffectiveMetadataPath = if (-not [string]::IsNullOrWhiteSpace($AzureMetadataPath)) { $AzureMetadataPath.Trim() } else { ([string]$env:IMCODES_AZURE_SIGNING_METADATA_PATH).Trim() }
+      if (-not [string]::IsNullOrWhiteSpace($EffectiveMetadataPath)) {
+        if (-not (Test-Path -LiteralPath $EffectiveMetadataPath -PathType Leaf)) {
+          throw "Azure signing metadata file was not found: $EffectiveMetadataPath"
+        }
+        $ResolvedMetadataPath = (Resolve-Path -LiteralPath $EffectiveMetadataPath).Path
+      } else {
+        $Endpoint = ([string]$env:AZURE_ARTIFACT_SIGNING_ENDPOINT).Trim()
+        $Account = ([string]$env:AZURE_ARTIFACT_SIGNING_ACCOUNT).Trim()
+        $Profile = ([string]$env:AZURE_ARTIFACT_SIGNING_PROFILE).Trim()
+        if ([string]::IsNullOrWhiteSpace($Endpoint) -or [string]::IsNullOrWhiteSpace($Account) -or [string]::IsNullOrWhiteSpace($Profile)) {
+          throw 'Azure Artifact Signing requires IMCODES_AZURE_SIGNING_METADATA_PATH or AZURE_ARTIFACT_SIGNING_ENDPOINT, AZURE_ARTIFACT_SIGNING_ACCOUNT, and AZURE_ARTIFACT_SIGNING_PROFILE.'
+        }
+        $TempMetadataPath = Join-Path $env:TEMP ("imcodes-azure-signing-" + [Guid]::NewGuid().ToString('N') + '.json')
+        $MetadataJson = ([ordered]@{
+          Endpoint = $Endpoint
+          CodeSigningAccountName = $Account
+          CertificateProfileName = $Profile
+        } | ConvertTo-Json -Depth 2)
+        [IO.File]::WriteAllText($TempMetadataPath, $MetadataJson, (New-Object Text.UTF8Encoding($false)))
+        $ResolvedMetadataPath = $TempMetadataPath
+      }
+      if ([string]::IsNullOrWhiteSpace($TimestampUrl)) {
+        $EnvTimestamp = ([string]$env:IMCODES_WINDOWS_SIGNING_TIMESTAMP_URL).Trim()
+        $TimestampUrl = if (-not [string]::IsNullOrWhiteSpace($EnvTimestamp)) { $EnvTimestamp } else { 'http://timestamp.acs.microsoft.com' }
+      }
+      $SignArguments = @(
+        'sign', '/fd', 'sha256',
+        '/tr', $TimestampUrl, '/td', 'sha256',
+        '/dlib', $ResolvedDlibPath,
+        '/dmdf', $ResolvedMetadataPath,
+        $ResolvedArtifact
+      )
+      $SignSuccess = $false
+      for ($attempt = 1; $attempt -le 3; $attempt++) {
+        & $SignTool @SignArguments
+        if ($LASTEXITCODE -eq 0) {
+          $SignSuccess = $true
+          break
+        }
+        if ($attempt -lt 3) {
+          Start-Sleep -Seconds 3
+        }
+      }
+      if (-not $SignSuccess) { throw 'Windows release-artifact Azure Authenticode signing failed.' }
+    } finally {
+      if (-not [string]::IsNullOrWhiteSpace($TempMetadataPath)) {
+        Remove-Item -LiteralPath $TempMetadataPath -Force -ErrorAction SilentlyContinue
+      }
+    }
+  } else {
+    if ($CodeSigningCertificateThumbprint -notmatch '^[0-9A-Fa-f]{40}$') {
+      throw 'CodeSigningCertificateThumbprint must be a SHA-1 certificate thumbprint.'
+    }
+    if ([string]::IsNullOrWhiteSpace($TimestampUrl)) {
+      $EnvTimestamp = ([string]$env:IMCODES_WINDOWS_SIGNING_TIMESTAMP_URL).Trim()
+      $TimestampUrl = if (-not [string]::IsNullOrWhiteSpace($EnvTimestamp)) { $EnvTimestamp } else { 'http://timestamp.digicert.com' }
+    }
+    $SignArguments = @(
+      'sign', '/s', 'My', '/sha1', $CodeSigningCertificateThumbprint,
+      '/fd', 'sha256'
+    )
+    if (-not [string]::IsNullOrWhiteSpace($TimestampUrl)) {
+      $SignArguments += @('/tr', $TimestampUrl, '/td', 'sha256')
+    }
+    $SignArguments += $ResolvedArtifact
 
-  & $SignTool @SignArguments
-  if ($LASTEXITCODE -ne 0) { throw 'Windows release-artifact Authenticode signing failed.' }
+    & $SignTool @SignArguments
+    if ($LASTEXITCODE -ne 0) { throw 'Windows release-artifact Authenticode signing failed.' }
+  }
 }
 
 $Signature = Get-AuthenticodeSignature -LiteralPath $ResolvedArtifact
@@ -261,17 +431,26 @@ if ($Signature.Status -ne [System.Management.Automation.SignatureStatus]::Valid 
   throw "Windows release-artifact Authenticode verification failed: $($Signature.Status)"
 }
 
-$Sha256 = [System.Security.Cryptography.SHA256]::Create()
-try {
-  $ActualSignerSha256 = [BitConverter]::ToString(
-    $Sha256.ComputeHash($Signature.SignerCertificate.RawData)
-  ).Replace('-', '').ToLowerInvariant()
-} finally {
-  $Sha256.Dispose()
-}
-if ($ActualSignerSha256 -cne $ExpectedSignerSha256.ToLowerInvariant()) {
-  throw 'Windows release-artifact signer does not match the compiled release trust anchor.'
+$ActualSignerSha256 = Get-ImcodesCertificateSha256 $Signature.SignerCertificate
+
+if ($EffectiveSigningMode -eq 'azure' -or -not [string]::IsNullOrWhiteSpace($ExpectedSignerIdentity)) {
+  if (-not (Test-ImcodesAzureArtifactSigningCert $Signature.SignerCertificate)) {
+    throw 'Windows release-artifact signer is not a trusted Azure Artifact Signing certificate for Lei Sun.'
+  }
+  if ($Mode -eq 'Verify' -and -not [string]::IsNullOrWhiteSpace($ExpectedSignerSha256)) {
+    if ($ActualSignerSha256 -cne $ExpectedSignerSha256.ToLowerInvariant()) {
+      throw 'Windows release-artifact signer does not match the compiled release trust anchor.'
+    }
+  }
+} else {
+  if ($ActualSignerSha256 -cne $ExpectedSignerSha256.ToLowerInvariant()) {
+    throw 'Windows release-artifact signer does not match the compiled release trust anchor.'
+  }
 }
 
 & $SignTool verify /pa /all $ResolvedArtifact
 if ($LASTEXITCODE -ne 0) { throw 'Windows release-artifact WinVerifyTrust policy verification failed.' }
+
+if ($PrintSignerSha256) {
+  Write-Output "IMCODES_ACTUAL_SIGNER_SHA256=$ActualSignerSha256"
+}

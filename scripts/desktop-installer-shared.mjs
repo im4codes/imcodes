@@ -59,6 +59,24 @@ export async function loadImcodesStateDirName() {
   return cachedStateDirName;
 }
 
+let cachedPublisherModule;
+export async function loadWindowsArtifactPublisherModule() {
+  if (cachedPublisherModule) return cachedPublisherModule;
+  const distPath = join(REPO_ROOT, 'dist', 'shared', 'windows-artifact-publisher.js');
+  if (existsSync(distPath)) {
+    cachedPublisherModule = await import(pathToFileURL(distPath).href);
+    return cachedPublisherModule;
+  }
+  try {
+    cachedPublisherModule = await import('../shared/windows-artifact-publisher.js');
+    return cachedPublisherModule;
+  } catch (err) {
+    throw new Error(
+      `Windows artifact publisher module not built at ${distPath}. Run "npm run build" first (${err instanceof Error ? err.message : String(err)}).`,
+    );
+  }
+}
+
 export function resolveDesktopInstallerVersion(explicitVersion) {
   if (explicitVersion && String(explicitVersion).trim()) {
     return normalizeNodeExeBuildVersion(String(explicitVersion).trim());

@@ -2,7 +2,7 @@ import { existsSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import process from 'node:process';
 import { fileURLToPath } from 'node:url';
-import { resolveWindowsSigningConfig } from './scripts/win-sign.mjs';
+import { AZURE_ARTIFACT_SIGNING_PUBLISHER_NAMES, resolveWindowsSigningConfig } from './scripts/win-sign.mjs';
 
 const THIS_DIR = dirname(fileURLToPath(import.meta.url));
 export const PC_APP_DIR = THIS_DIR;
@@ -111,9 +111,9 @@ export function createPcAppElectronBuilderConfig({
   const macSigning = targetPlatform === 'darwin'
     ? resolveMacosSigningOptions(env)
     : resolveMacosSigningOptions({ ...env, IMCODES_PC_APP_REQUIRE_SIGNING: '0' });
-  if (targetPlatform === 'win32') {
-    resolveWindowsSigningConfig(env);
-  }
+  const winSigning = targetPlatform === 'win32'
+    ? resolveWindowsSigningConfig(env)
+    : null;
   const shouldIncludeMlxBinary = includeMlxSpeech ?? existsSync(join(macStageDir, 'imcodes-speech-mlx'));
   const macBinaries = shouldIncludeMlxBinary
     ? [...PC_APP_MAC_NESTED_BINARIES, PC_APP_MAC_MLX_BINARY]
@@ -189,6 +189,7 @@ export function createPcAppElectronBuilderConfig({
       signtoolOptions: {
         signingHashAlgorithms: ['sha256'],
         sign: winSignHook,
+        ...(winSigning?.configured ? { publisherName: [...AZURE_ARTIFACT_SIGNING_PUBLISHER_NAMES] } : {}),
       },
       extraResources: [
         {

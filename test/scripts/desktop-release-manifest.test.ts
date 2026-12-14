@@ -322,5 +322,41 @@ describe('desktop release manifest', () => {
     drManifest.artifact.authenticodeSignerIdentity = 'azure:wrong';
     expect(() => validateDaemonRuntimeManifest(drManifest, 'win32-x64'))
       .toThrow('daemon_runtime_manifest_invalid:authenticodeSignerIdentity');
+
+    // End-to-end buildDesktopReleaseManifest falls back to computerUseHelper inside imcodes-node manifest
+    // when open-computer-use has rotated leaves with Azure identity.
+    const nodeManifestPath = join(winDir, 'imcodes-node.exe.manifest.json');
+    const nodeSidecar = JSON.parse(readFileSync(nodeManifestPath, 'utf8'));
+    nodeSidecar.artifact.authenticodeSignerSha256 = '1'.repeat(64);
+    nodeSidecar.artifact.authenticodeSignerIdentity = AZURE_ARTIFACT_SIGNING_PUBLISHER_ID;
+    nodeSidecar.computerUseHelper = {
+      relativePath: 'computer-use-helper/win32-x64/open-computer-use.exe',
+      size: 10,
+      sha256: '2'.repeat(64),
+      authenticodeSignerSha256: '3'.repeat(64),
+      authenticodeSignerIdentity: AZURE_ARTIFACT_SIGNING_PUBLISHER_ID,
+    };
+    writeFileSync(nodeManifestPath, JSON.stringify(nodeSidecar));
+    const rdManifestPath = join(winDir, 'remote-desktop-worker/win32-x64/imcodes-remote-desktop-worker.exe.manifest.json');
+    const rdSidecar = JSON.parse(readFileSync(rdManifestPath, 'utf8'));
+    rdSidecar.authenticodeSignerSha256 = '4'.repeat(64);
+    rdSidecar.authenticodeSignerIdentity = AZURE_ARTIFACT_SIGNING_PUBLISHER_ID;
+    writeFileSync(rdManifestPath, JSON.stringify(rdSidecar));
+    const drManifestPath = join(winDir, 'daemon-runtime/daemon-runtime-win32-x64.manifest.json');
+    const drSidecar = JSON.parse(readFileSync(drManifestPath, 'utf8'));
+    drSidecar.artifact.authenticodeSignerSha256 = '5'.repeat(64);
+    drSidecar.artifact.authenticodeSignerIdentity = AZURE_ARTIFACT_SIGNING_PUBLISHER_ID;
+    writeFileSync(drManifestPath, JSON.stringify(drSidecar));
+
+    const builtAzureManifest = await buildDesktopReleaseManifest({
+      distDir: winDir,
+      target: 'win32-x64',
+      releaseVersion: version,
+      gitSha,
+    });
+    expect(builtAzureManifest.targets['win32-x64']!.components['open-computer-use'].compat).toMatchObject({
+      authenticodeSignerSha256: '3'.repeat(64),
+      authenticodeSignerIdentity: AZURE_ARTIFACT_SIGNING_PUBLISHER_ID,
+    });
   });
 });

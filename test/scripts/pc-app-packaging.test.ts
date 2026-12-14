@@ -245,6 +245,34 @@ describe('PC App V1 Phase D packaging, afterSign, and verification', () => {
     expect(psArgs).toContain(exePath);
     expect(psArgs).toContain(thumbprint);
     expect(psArgs).toContain(sha256);
+
+    const azureExec = vi.fn();
+    const azureRes = await runWindowsSign(
+      { path: exePath },
+      {
+        execFileSync: azureExec,
+        env: {
+          SystemRoot: 'C:\\Windows',
+          IMCODES_WINDOWS_SIGNING_MODE: 'azure',
+          IMCODES_AZURE_SIGNING_DLIB_PATH: 'C:\\tools\\Azure.CodeSigning.Dlib.dll',
+          IMCODES_AZURE_SIGNING_METADATA_PATH: 'C:\\temp\\metadata.json',
+          AZURE_CLIENT_ID: 'cid',
+          AZURE_TENANT_ID: 'tid',
+          AZURE_CLIENT_SECRET: 'secret',
+        },
+      },
+    );
+    expect(azureRes).toEqual({ skipped: false, signed: true, path: exePath });
+    const [, azurePsArgs] = azureExec.mock.calls[0]!;
+    expect(azurePsArgs).toContain('-SigningMode');
+    expect(azurePsArgs).toContain('azure');
+    expect(azurePsArgs).toContain('-AzureDlibPath');
+    expect(azurePsArgs).toContain('C:\\tools\\Azure.CodeSigning.Dlib.dll');
+    expect(azurePsArgs).toContain('-AzureMetadataPath');
+    expect(azurePsArgs).toContain('C:\\temp\\metadata.json');
+    expect(azurePsArgs).toContain('-ExpectedSignerIdentity');
+    expect(azurePsArgs).toContain('azure:e4fb3774-a811-4ea7-a5ff-e64fa131fd69');
+    expect(azurePsArgs).toContain('http://timestamp.acs.microsoft.com');
   });
 
   it('configures electron-builder with explicit nested binaries, single afterSign notarization, and per-user Windows NSIS', () => {
@@ -716,6 +744,29 @@ describe('PC App V1 Phase D packaging, afterSign, and verification', () => {
     expect(
       execMock.mock.calls.filter(([, args]) => Array.isArray(args) && args.includes('Verify')),
     ).toHaveLength(3);
+
+    const azureVerifyExec = vi.fn(() => '0.1.0\n');
+    verifyPackagedWindowsDir(winDir, {
+      installerExePath: installerExe,
+      execFn: azureVerifyExec,
+      env: {
+        SystemRoot: 'C:\\Windows',
+        IMCODES_WINDOWS_SIGNING_MODE: 'azure',
+        IMCODES_AZURE_SIGNING_DLIB_PATH: 'C:\\tools\\Azure.CodeSigning.Dlib.dll',
+        IMCODES_AZURE_SIGNING_METADATA_PATH: 'C:\\temp\\metadata.json',
+        AZURE_CLIENT_ID: 'cid',
+        AZURE_TENANT_ID: 'tid',
+        AZURE_CLIENT_SECRET: 'secret',
+      },
+    });
+    const azureVerifyCalls = azureVerifyExec.mock.calls.filter(([, args]) => Array.isArray(args) && args.includes('Verify'));
+    expect(azureVerifyCalls).toHaveLength(3);
+    for (const [, args] of azureVerifyCalls) {
+      expect(args).toContain('-SigningMode');
+      expect(args).toContain('azure');
+      expect(args).toContain('-ExpectedSignerIdentity');
+      expect(args).toContain('azure:e4fb3774-a811-4ea7-a5ff-e64fa131fd69');
+    }
 
     // On win32, verifyPackagedWindowsDir verifies asInvoker manifest on bundled imcodes.exe
     const win32Calls: Array<{ cmd: string; args: string[] }> = [];

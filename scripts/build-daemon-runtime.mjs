@@ -52,6 +52,12 @@ import {
   verifyOfficialNodeArtifact,
 } from './node-exe-artifacts.mjs';
 import { runCodesignWithTimestampRetry } from './macos-release-signing.mjs';
+import {
+  buildWindowsSigningPsArgs,
+  parsePrintedSignerSha256,
+  resolveWindowsPowerShellPath,
+  resolveWindowsSigningConfig,
+} from './windows-signing-config.mjs';
 
 const scriptDir = dirname(fileURLToPath(import.meta.url));
 const repoRoot = resolve(scriptDir, '..');
@@ -520,27 +526,12 @@ function signMacosBundle(stageDir) {
 
 function signWindowsBundle(stageDir) {
   if (process.platform !== 'win32') return undefined;
-  const thumbprint = process.env.IMCODES_WINDOWS_SIGNING_CERT_THUMBPRINT?.trim() ?? '';
-  const signerSha256 = process.env.IMCODES_WINDOWS_SIGNING_CERT_SHA256?.trim().toLowerCase() ?? '';
-  if (Boolean(thumbprint) !== Boolean(signerSha256)) {
-    throw new Error(
-      'Windows daemon-runtime signing requires both IMCODES_WINDOWS_SIGNING_CERT_THUMBPRINT and IMCODES_WINDOWS_SIGNING_CERT_SHA256',
-    );
-  }
-  if (!thumbprint) {
+  const signingConfig = resolveWindowsSigningConfig(process.env);
+  if (!signingConfig) {
     // Keep official node.exe's upstream signature when no CI cert is configured.
     return undefined;
   }
-  if (!/^[a-f0-9]{40}$/i.test(thumbprint)) {
-    throw new Error('IMCODES_WINDOWS_SIGNING_CERT_THUMBPRINT must be SHA-1 hex');
-  }
-  if (!/^[a-f0-9]{64}$/.test(signerSha256)) {
-    throw new Error('IMCODES_WINDOWS_SIGNING_CERT_SHA256 must be lowercase SHA-256 hex');
-  }
-  const systemRoot = process.env.SystemRoot?.trim();
-  if (!systemRoot) throw new Error('SystemRoot is required to locate Windows PowerShell');
-  const ps = join(systemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
-  const timestampUrl = process.env.IMCODES_WINDOWS_SIGNING_TIMESTAMP_URL?.trim() || 'http://timestamp.digicert.com';
+  const ps = resolveWindowsPowerShellPath(process.env);
 
   const peFiles = [
     join(stageDir, 'node.exe'),
@@ -552,18 +543,50 @@ function signWindowsBundle(stageDir) {
       .map(({ path }) => path),
   ];
 
+  const signOne = (artifactPath) => {
+    const out = execFileSync(
+      ps,
+      [
+        '-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
+        '-File', join(repoRoot, 'scripts', 'windows-sign-release-artifact.ps1'),
+        ...buildWindowsSigningPsArgs({
+          mode: 'Sign',
+          artifactPath,
+          config: signingConfig,
+          printSignerSha256: true,
+        }),
+      ],
+      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'inherit'] },
+    );
+    if (out) process.stdout.write(out);
+    return parsePrintedSignerSha256(out);
+  };
+
+  const leafByFile = new Map();
   for (const artifactPath of peFiles) {
-    sh(ps, [
-      '-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
-      '-File', join(repoRoot, 'scripts', 'windows-sign-release-artifact.ps1'),
-      '-Mode', 'Sign',
-      '-ArtifactPath', artifactPath,
-      '-CodeSigningCertificateThumbprint', thumbprint,
-      '-ExpectedSignerSha256', signerSha256,
-      '-TimestampUrl', timestampUrl,
-    ]);
+    leafByFile.set(artifactPath, signOne(artifactPath));
   }
-  return signerSha256;
+  const uniqueLeaves = new Set(leafByFile.values());
+  let finalLeafSha256 = leafByFile.get(peFiles[0]);
+  if (uniqueLeaves.size > 1) {
+    // If a short-lived Azure leaf rotated mid-bundle, re-sign the bundle so every PE inside shares one leaf SHA-256.
+    const latestLeaf = [...uniqueLeaves].pop();
+    for (const artifactPath of peFiles) {
+      if (leafByFile.get(artifactPath) !== latestLeaf) {
+        leafByFile.set(artifactPath, signOne(artifactPath));
+      }
+    }
+    const postLeaves = new Set(leafByFile.values());
+    if (postLeaves.size !== 1) {
+      throw new Error('Windows daemon-runtime executables rotated across multiple leaves twice during bundle signing');
+    }
+    finalLeafSha256 = [...postLeaves][0];
+  }
+
+  return {
+    authenticodeSignerSha256: finalLeafSha256,
+    ...(signingConfig.mode === 'azure' ? { authenticodeSignerIdentity: signingConfig.publisherId } : {}),
+  };
 }
 
 export const WINDOWS_DAEMON_RUNTIME_RELEASE_ANCHOR_FILENAME = 'windows-release-anchor.json';
@@ -714,7 +737,9 @@ async function main() {
     }
 
     const macosSigningIdentitySha1 = targetInfo.os === 'darwin' ? signMacosBundle(stageDir) : undefined;
-    const authenticodeSignerSha256 = targetInfo.os === 'win32' ? signWindowsBundle(stageDir) : undefined;
+    const windowsSignResult = targetInfo.os === 'win32' ? signWindowsBundle(stageDir) : undefined;
+    const authenticodeSignerSha256 = windowsSignResult?.authenticodeSignerSha256;
+    const authenticodeSignerIdentity = windowsSignResult?.authenticodeSignerIdentity;
     if (targetInfo.os === 'win32' && authenticodeSignerSha256) {
       writeWindowsDaemonRuntimeReleaseAnchor(stageDir, authenticodeSignerSha256);
     }
@@ -752,6 +777,7 @@ async function main() {
       buildCommit,
       buildVersion,
       authenticodeSignerSha256,
+      authenticodeSignerIdentity,
       macosSigningIdentitySha1,
       filesDocument: preFilesDoc,
     });

@@ -32,6 +32,8 @@ export const CONTROLLED_NODE_INPUT_DIRS = Object.freeze([
   'bin',
   '.github/actions/build-aidesk-ui',
   '.github/actions/build-controlled-node-compat',
+  '.github/actions/setup-azure-artifact-signing',
+  '.github/actions/cleanup-azure-artifact-signing',
 ]);
 
 export const CONTROLLED_NODE_INPUT_FILES = Object.freeze([
@@ -99,6 +101,7 @@ export const CONTROLLED_NODE_INPUT_FILES = Object.freeze([
   'scripts/sync-edge-local-panel-assets.mjs',
   'scripts/windows-libwebrtc-sdk-archive.ps1',
   'scripts/windows-sign-release-artifact.ps1',
+  'scripts/windows-signing-config.mjs',
   'scripts/windows-zip-archive.ps1',
 ]);
 

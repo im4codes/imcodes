@@ -5,6 +5,10 @@ param(
   [Parameter(Mandatory = $true)][string]$ThirdPartyNoticesPath,
   [string]$CodeSigningCertificateThumbprint = '',
   [string]$CodeSigningTimestampUrl = '',
+  [ValidateSet('', 'pfx', 'azure')]
+  [string]$SigningMode = '',
+  [string]$AzureDlibPath = '',
+  [string]$AzureMetadataPath = '',
   [switch]$RequireAuthenticodeSignature
 )
 
@@ -66,7 +70,80 @@ Copy-Item -LiteralPath (Join-Path $SourceDirectory 'LICENSE.microsoft.txt') -Des
 Copy-Item -LiteralPath $ThirdPartyNoticesPath `
   -Destination (Join-Path $ArtifactRoot 'THIRD_PARTY_NOTICES.webrtc.md')
 
-if (-not [string]::IsNullOrWhiteSpace($CodeSigningCertificateThumbprint)) {
+$AzurePublisherId = 'azure:e4fb3774-a811-4ea7-a5ff-e64fa131fd69'
+$RepositoryRoot = Split-Path -Parent (Split-Path -Parent $SourceDirectory)
+$EffectiveSigningMode = if (-not [string]::IsNullOrWhiteSpace($SigningMode)) {
+  $SigningMode.Trim().ToLowerInvariant()
+} elseif (-not [string]::IsNullOrWhiteSpace($env:IMCODES_WINDOWS_SIGNING_MODE)) {
+  ([string]$env:IMCODES_WINDOWS_SIGNING_MODE).Trim().ToLowerInvariant()
+} elseif (([string]::IsNullOrWhiteSpace($CodeSigningCertificateThumbprint)) -and (
+    -not [string]::IsNullOrWhiteSpace($AzureDlibPath) -or
+    -not [string]::IsNullOrWhiteSpace($AzureMetadataPath) -or
+    -not [string]::IsNullOrWhiteSpace($env:IMCODES_AZURE_SIGNING_DLIB_PATH) -or
+    -not [string]::IsNullOrWhiteSpace($env:IMCODES_AZURE_SIGNING_METADATA_PATH))) {
+  'azure'
+} elseif (-not [string]::IsNullOrWhiteSpace($CodeSigningCertificateThumbprint)) {
+  'pfx'
+} else {
+  ''
+}
+
+$TempAzureMetadata = ''
+$ResolvedAzureDlib = ''
+$ResolvedAzureMetadata = ''
+if ($EffectiveSigningMode -eq 'azure') {
+  if (-not [string]::IsNullOrWhiteSpace($CodeSigningCertificateThumbprint)) {
+    throw 'Cannot combine Azure Artifact Signing with CodeSigningCertificateThumbprint.'
+  }
+  $EffectiveDlib = if (-not [string]::IsNullOrWhiteSpace($AzureDlibPath)) { $AzureDlibPath.Trim() } else { ([string]$env:IMCODES_AZURE_SIGNING_DLIB_PATH).Trim() }
+  if ([string]::IsNullOrWhiteSpace($EffectiveDlib) -or -not (Test-Path -LiteralPath $EffectiveDlib -PathType Leaf)) {
+    throw 'Azure Artifact Signing requires an existing Azure.CodeSigning.Dlib.dll.'
+  }
+  $ResolvedAzureDlib = (Resolve-Path -LiteralPath $EffectiveDlib).Path
+  foreach ($credVar in @('AZURE_CLIENT_ID', 'AZURE_TENANT_ID', 'AZURE_CLIENT_SECRET')) {
+    if ([string]::IsNullOrWhiteSpace([Environment]::GetEnvironmentVariable($credVar))) {
+      throw "Azure Artifact Signing requires environment variable $credVar."
+    }
+  }
+  $EffectiveMeta = if (-not [string]::IsNullOrWhiteSpace($AzureMetadataPath)) { $AzureMetadataPath.Trim() } else { ([string]$env:IMCODES_AZURE_SIGNING_METADATA_PATH).Trim() }
+  if (-not [string]::IsNullOrWhiteSpace($EffectiveMeta)) {
+    if (-not (Test-Path -LiteralPath $EffectiveMeta -PathType Leaf)) {
+      throw "Azure signing metadata file was not found: $EffectiveMeta"
+    }
+    $ResolvedAzureMetadata = (Resolve-Path -LiteralPath $EffectiveMeta).Path
+  } else {
+    $Endpoint = ([string]$env:AZURE_ARTIFACT_SIGNING_ENDPOINT).Trim()
+    $Account = ([string]$env:AZURE_ARTIFACT_SIGNING_ACCOUNT).Trim()
+    $Profile = ([string]$env:AZURE_ARTIFACT_SIGNING_PROFILE).Trim()
+    if ([string]::IsNullOrWhiteSpace($Endpoint) -or [string]::IsNullOrWhiteSpace($Account) -or [string]::IsNullOrWhiteSpace($Profile)) {
+      throw 'Azure Artifact Signing requires IMCODES_AZURE_SIGNING_METADATA_PATH or AZURE_ARTIFACT_SIGNING_ENDPOINT, AZURE_ARTIFACT_SIGNING_ACCOUNT, and AZURE_ARTIFACT_SIGNING_PROFILE.'
+    }
+    $TempAzureMetadata = Join-Path $env:TEMP ("imcodes-vd-azure-" + [Guid]::NewGuid().ToString('N') + '.json')
+    [IO.File]::WriteAllText($TempAzureMetadata, ([ordered]@{
+      Endpoint = $Endpoint
+      CodeSigningAccountName = $Account
+      CertificateProfileName = $Profile
+    } | ConvertTo-Json -Depth 2), (New-Object Text.UTF8Encoding($false)))
+    $ResolvedAzureMetadata = $TempAzureMetadata
+  }
+  if ([string]::IsNullOrWhiteSpace($CodeSigningTimestampUrl)) {
+    $CodeSigningTimestampUrl = 'http://timestamp.acs.microsoft.com'
+  }
+}
+
+try {
+if ($EffectiveSigningMode -eq 'azure') {
+  $DllPath = Join-Path $ArtifactRoot $Dll.Name
+  $Arguments = @(
+    'sign', '/fd', 'sha256',
+    '/tr', $CodeSigningTimestampUrl, '/td', 'sha256',
+    '/dlib', $ResolvedAzureDlib,
+    '/dmdf', $ResolvedAzureMetadata
+  )
+  $Arguments += $DllPath
+  & $SignTool @Arguments
+  if ($LASTEXITCODE -ne 0) { throw "Signing failed: $DllPath" }
+} elseif (-not [string]::IsNullOrWhiteSpace($CodeSigningCertificateThumbprint)) {
   if ($CodeSigningCertificateThumbprint -notmatch '^[0-9A-Fa-f]{40}$') {
     throw 'CodeSigningCertificateThumbprint must be a SHA-1 certificate thumbprint.'
   }
@@ -88,7 +165,17 @@ if ($LASTEXITCODE -ne 0) { throw 'Virtual display catalog generation failed.' }
 $Catalog = Join-Path $ArtifactRoot 'imcodes-virtual-display.cat'
 if (-not (Test-Path $Catalog)) { throw 'Virtual display catalog was not created.' }
 
-if (-not [string]::IsNullOrWhiteSpace($CodeSigningCertificateThumbprint)) {
+if ($EffectiveSigningMode -eq 'azure') {
+  $Arguments = @(
+    'sign', '/fd', 'sha256',
+    '/tr', $CodeSigningTimestampUrl, '/td', 'sha256',
+    '/dlib', $ResolvedAzureDlib,
+    '/dmdf', $ResolvedAzureMetadata
+  )
+  $Arguments += $Catalog
+  & $SignTool @Arguments
+  if ($LASTEXITCODE -ne 0) { throw "Signing failed: $Catalog" }
+} elseif (-not [string]::IsNullOrWhiteSpace($CodeSigningCertificateThumbprint)) {
   $Arguments = @('sign', '/sha1', $CodeSigningCertificateThumbprint, '/fd', 'sha256')
   if (-not [string]::IsNullOrWhiteSpace($CodeSigningTimestampUrl)) {
     $Arguments += @('/tr', $CodeSigningTimestampUrl, '/td', 'sha256')
@@ -96,6 +183,11 @@ if (-not [string]::IsNullOrWhiteSpace($CodeSigningCertificateThumbprint)) {
   $Arguments += $Catalog
   & $SignTool @Arguments
   if ($LASTEXITCODE -ne 0) { throw "Signing failed: $Catalog" }
+}
+} finally {
+  if (-not [string]::IsNullOrWhiteSpace($TempAzureMetadata)) {
+    Remove-Item -LiteralPath $TempAzureMetadata -Force -ErrorAction SilentlyContinue
+  }
 }
 
 $Files = @(
@@ -127,6 +219,16 @@ if ($RequireAuthenticodeSignature) {
   if ($LASTEXITCODE -ne 0) {
     throw 'Virtual display DLL is not a valid member of the signed catalog.'
   }
+  if ($EffectiveSigningMode -eq 'azure') {
+    & (Join-Path $RepositoryRoot 'scripts\windows-sign-release-artifact.ps1') `
+      -Mode Verify `
+      -ArtifactPath (Join-Path $ArtifactRoot 'imcodes-virtual-display.dll') `
+      -SigningMode azure `
+      -ExpectedSignerIdentity $AzurePublisherId
+    if ($LASTEXITCODE -ne 0) {
+      throw 'Virtual display DLL signer identity verification failed.'
+    }
+  }
 }
 $DllSignature = Get-AuthenticodeSignature -LiteralPath (Join-Path $ArtifactRoot 'imcodes-virtual-display.dll')
 $CatalogSignature = Get-AuthenticodeSignature -LiteralPath $Catalog
@@ -144,15 +246,20 @@ try {
 } finally {
   $SignerHasher.Dispose()
 }
+$VdManifest = [ordered]@{
+  manifestVersion = 1
+  hardwareId = 'ImcodesVirtualDisplay'
+  dllSignerSha256 = $DllSignerSha256
+  catalogSignerSha256 = $CatalogSignerSha256
+  files = $FileManifest
+}
+if ($EffectiveSigningMode -eq 'azure') {
+  $VdManifest.dllSignerIdentity = $AzurePublisherId
+  $VdManifest.catalogSignerIdentity = $AzurePublisherId
+}
 $Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 [System.IO.File]::WriteAllText(
   (Join-Path $ArtifactRoot 'imcodes-virtual-display.manifest.json'),
-  ([ordered]@{
-      manifestVersion = 1
-      hardwareId = 'ImcodesVirtualDisplay'
-      dllSignerSha256 = $DllSignerSha256
-      catalogSignerSha256 = $CatalogSignerSha256
-      files = $FileManifest
-    } | ConvertTo-Json -Depth 4),
+  ($VdManifest | ConvertTo-Json -Depth 4),
   $Utf8NoBom)
 Write-Output "virtualDisplay=$ArtifactRoot"

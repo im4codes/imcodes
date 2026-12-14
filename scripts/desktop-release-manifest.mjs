@@ -216,11 +216,15 @@ async function buildTargetBundle({ distDir, target, releaseVersion }) {
   const cuSigner =
     typeof cuSidecar?.json?.artifact?.authenticodeSignerSha256 === 'string'
       ? cuSidecar.json.artifact.authenticodeSignerSha256.toLowerCase()
-      : undefined;
+      : (typeof nodeSidecar?.json?.computerUseHelper?.authenticodeSignerSha256 === 'string'
+          ? nodeSidecar.json.computerUseHelper.authenticodeSignerSha256.toLowerCase()
+          : undefined);
   const cuSignerIdentity =
     typeof cuSidecar?.json?.artifact?.authenticodeSignerIdentity === 'string'
       ? cuSidecar.json.artifact.authenticodeSignerIdentity
-      : undefined;
+      : (typeof nodeSidecar?.json?.computerUseHelper?.authenticodeSignerIdentity === 'string'
+          ? nodeSidecar.json.computerUseHelper.authenticodeSignerIdentity
+          : undefined);
   const cuStat = statSync(cuCandidate.absPath);
   const cuEntry = {
     component: 'open-computer-use',

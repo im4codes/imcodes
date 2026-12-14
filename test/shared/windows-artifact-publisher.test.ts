@@ -1,9 +1,12 @@
+import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import {
   AZURE_ARTIFACT_SIGNING_EKU_OID,
   AZURE_ARTIFACT_SIGNING_PUBLISHER_ID,
+  AZURE_ARTIFACT_SIGNING_PUBLISHER_NAMES,
   AZURE_ARTIFACT_SIGNING_ROOT_SHA256,
   AZURE_ARTIFACT_SIGNING_SUBJECT,
+  AZURE_ARTIFACT_SIGNING_TIMESTAMP_URL,
   WINDOWS_CODE_SIGNING_EKU_OID,
   areConsistentWindowsSignerManifestEntries,
   buildWindowsArtifactPublisherPowerShellHelpers,
@@ -14,6 +17,15 @@ import {
 import { replaceLiteralPlaceholders } from '../../shared/template-replace.js';
 // @ts-expect-error plain .mjs build script
 import { AZURE_ARTIFACT_SIGNING_PUBLISHER_ID as NODE_EXE_AZURE_PUBLISHER_ID } from '../../scripts/node-exe-artifacts.mjs';
+// @ts-expect-error plain .mjs build script
+import {
+  AZURE_ARTIFACT_SIGNING_PUBLISHER_ID as CFG_PUBLISHER_ID,
+  AZURE_ARTIFACT_SIGNING_PUBLISHER_NAMES as CFG_PUBLISHER_NAMES,
+  AZURE_ARTIFACT_SIGNING_TIMESTAMP_URL as CFG_TIMESTAMP_URL,
+  buildWindowsSigningPsArgs,
+  parsePrintedSignerSha256,
+  resolveWindowsSigningConfig,
+} from '../../scripts/windows-signing-config.mjs';
 
 const LEGACY_ANCHOR = 'a'.repeat(64);
 const ROTATED_AZURE_LEAF_1 = 'b'.repeat(64);
@@ -150,5 +162,83 @@ describe('windows-artifact-publisher dual-trust helpers', () => {
     expect(
       replaceLiteralPlaceholders('__T__:__T__', [['__T__', '__T__$1']]),
     ).toBe('__T__$1:__T__$1');
+  });
+
+  it('keeps windows-signing-config.mjs and windows-sign-release-artifact.ps1 aligned with shared Azure publisher constants', () => {
+    expect(CFG_PUBLISHER_ID).toBe(AZURE_ARTIFACT_SIGNING_PUBLISHER_ID);
+    expect(CFG_TIMESTAMP_URL).toBe(AZURE_ARTIFACT_SIGNING_TIMESTAMP_URL);
+    expect(CFG_PUBLISHER_NAMES).toEqual(AZURE_ARTIFACT_SIGNING_PUBLISHER_NAMES);
+    expect(AZURE_ARTIFACT_SIGNING_PUBLISHER_NAMES).toEqual([
+      'CN=Lei Sun, O=Lei Sun, L=Kent, S=wa, C=US',
+      'CN=Lei Sun, O=Lei Sun, L=Kent, S=WA, C=US',
+    ]);
+    const psRaw = readFileSync('scripts/windows-sign-release-artifact.ps1', 'utf8');
+    expect(psRaw).toContain(AZURE_ARTIFACT_SIGNING_PUBLISHER_ID);
+    expect(psRaw).toContain(AZURE_ARTIFACT_SIGNING_ROOT_SHA256);
+    expect(psRaw).toContain(AZURE_ARTIFACT_SIGNING_EKU_OID);
+    expect(psRaw).toContain(WINDOWS_CODE_SIGNING_EKU_OID);
+    expect(psRaw).toContain(AZURE_ARTIFACT_SIGNING_TIMESTAMP_URL);
+  });
+
+  it('resolves Azure Artifact Signing fail-closed, allows unconfigured unsigned dev builds, and parses printed leaf hashes', () => {
+    expect(resolveWindowsSigningConfig({})).toBeNull();
+    expect(() => resolveWindowsSigningConfig({}, { requireSigning: true })).toThrow(/Windows signing is required/);
+
+    const validAzureEnv = {
+      IMCODES_WINDOWS_SIGNING_MODE: 'azure',
+      IMCODES_AZURE_SIGNING_DLIB_PATH: 'C:\\tools\\Azure.CodeSigning.Dlib.dll',
+      IMCODES_AZURE_SIGNING_METADATA_PATH: 'C:\\temp\\metadata.json',
+      AZURE_CLIENT_ID: 'cid',
+      AZURE_TENANT_ID: 'tid',
+      AZURE_CLIENT_SECRET: 'secret',
+    };
+    const resolved = resolveWindowsSigningConfig(validAzureEnv);
+    expect(resolved).toMatchObject({
+      mode: 'azure',
+      publisherId: AZURE_ARTIFACT_SIGNING_PUBLISHER_ID,
+      timestampUrl: AZURE_ARTIFACT_SIGNING_TIMESTAMP_URL,
+      dlibPath: 'C:\\tools\\Azure.CodeSigning.Dlib.dll',
+      metadataPath: 'C:\\temp\\metadata.json',
+      expectedSha256: '',
+    });
+
+    // Optional probe leaf SHA-256 can co-exist with Azure mode cleanly.
+    const withProbeLeaf = resolveWindowsSigningConfig({
+      ...validAzureEnv,
+      IMCODES_WINDOWS_SIGNING_CERT_SHA256: 'd'.repeat(64),
+    });
+    expect(withProbeLeaf).toMatchObject({ mode: 'azure', expectedSha256: 'd'.repeat(64) });
+
+    // Partial/malformed Azure configs must fail closed.
+    expect(() => resolveWindowsSigningConfig({ ...validAzureEnv, IMCODES_AZURE_SIGNING_DLIB_PATH: '' }))
+      .toThrow(/IMCODES_AZURE_SIGNING_DLIB_PATH/);
+    expect(() => resolveWindowsSigningConfig({ ...validAzureEnv, AZURE_CLIENT_SECRET: '' }))
+      .toThrow(/AZURE_CLIENT_ID, AZURE_TENANT_ID, and AZURE_CLIENT_SECRET/);
+    expect(() => resolveWindowsSigningConfig({
+      ...validAzureEnv,
+      IMCODES_AZURE_SIGNING_METADATA_PATH: '',
+      AZURE_ARTIFACT_SIGNING_ENDPOINT: 'https://eus.codesigning.azure.net/',
+    })).toThrow(/IMCODES_AZURE_SIGNING_METADATA_PATH/);
+    expect(() => resolveWindowsSigningConfig({ ...validAzureEnv, IMCODES_WINDOWS_SIGNING_CERT_THUMBPRINT: 'a'.repeat(40) }))
+      .toThrow(/Ambiguous Windows signing configuration/);
+    expect(() => resolveWindowsSigningConfig({ IMCODES_WINDOWS_SIGNING_MODE: 'bogus' }))
+      .toThrow(/IMCODES_WINDOWS_SIGNING_MODE/);
+
+    const signArgs = buildWindowsSigningPsArgs({
+      mode: 'Sign',
+      artifactPath: 'C:\\dist\\imcodes-node.exe',
+      config: resolved,
+      printSignerSha256: true,
+    });
+    expect(signArgs).toContain('-SigningMode');
+    expect(signArgs).toContain('azure');
+    expect(signArgs).toContain('-ExpectedSignerIdentity');
+    expect(signArgs).toContain(AZURE_ARTIFACT_SIGNING_PUBLISHER_ID);
+    expect(signArgs).toContain('-PrintSignerSha256');
+    expect(signArgs).toContain(AZURE_ARTIFACT_SIGNING_TIMESTAMP_URL);
+
+    const leafHex = 'e'.repeat(64);
+    expect(parsePrintedSignerSha256(`signing...\r\nIMCODES_ACTUAL_SIGNER_SHA256=${leafHex.toUpperCase()}\r\n`)).toBe(leafHex);
+    expect(() => parsePrintedSignerSha256('missing output')).toThrow(/IMCODES_ACTUAL_SIGNER_SHA256/);
   });
 });

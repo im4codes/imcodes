@@ -7,6 +7,12 @@ import { dirname, join, resolve } from 'node:path';
 import process from 'node:process';
 import { fileURLToPath } from 'node:url';
 import { runCodesignWithTimestampRetry } from './macos-release-signing.mjs';
+import {
+  buildWindowsSigningPsArgs,
+  parsePrintedSignerSha256,
+  resolveWindowsPowerShellPath,
+  resolveWindowsSigningConfig,
+} from './windows-signing-config.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -260,19 +266,13 @@ export function runCargoBuild(
   });
 }
 
-function signAndVerifyWindowsExecutable(exePath, thumbprint, expectedSignerSha256) {
+function signAndVerifyWindowsExecutable(exePath, signingConfig) {
   if (process.platform !== 'win32') {
     throw new Error('Windows Authenticode signing requires a Windows host');
   }
-  if (!/^[a-f0-9]{40}$/i.test(thumbprint)) {
-    throw new Error('IMCODES_WINDOWS_SIGNING_CERT_THUMBPRINT must be SHA-1 hex');
-  }
-  const systemRoot = process.env.SystemRoot?.trim();
-  if (!systemRoot) {
-    throw new Error('SystemRoot is required to locate Windows PowerShell');
-  }
-  execFileSync(
-    join(systemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe'),
+  const ps = resolveWindowsPowerShellPath(process.env);
+  const out = execFileSync(
+    ps,
     [
       '-NoLogo',
       '-NoProfile',
@@ -281,19 +281,21 @@ function signAndVerifyWindowsExecutable(exePath, thumbprint, expectedSignerSha25
       'Bypass',
       '-File',
       join(REPO_ROOT, 'scripts', 'windows-sign-release-artifact.ps1'),
-      '-Mode',
-      'Sign',
-      '-ArtifactPath',
-      exePath,
-      '-CodeSigningCertificateThumbprint',
-      thumbprint,
-      '-ExpectedSignerSha256',
-      expectedSignerSha256,
-      '-TimestampUrl',
-      process.env.IMCODES_WINDOWS_SIGNING_TIMESTAMP_URL?.trim() || 'http://timestamp.digicert.com',
+      ...buildWindowsSigningPsArgs({
+        mode: 'Sign',
+        artifactPath: exePath,
+        config: signingConfig,
+        printSignerSha256: true,
+      }),
     ],
-    { stdio: 'inherit' },
+    { encoding: 'utf8', stdio: ['ignore', 'pipe', 'inherit'] },
   );
+  if (out) process.stdout.write(out);
+  const signerSha256 = parsePrintedSignerSha256(out);
+  return {
+    authenticodeSignerSha256: signerSha256,
+    ...(signingConfig.mode === 'azure' ? { authenticodeSignerIdentity: signingConfig.publisherId } : {}),
+  };
 }
 
 function signAndVerifyMacosExecutable(binPath, signingIdentity, { smoke = false } = {}) {
@@ -330,9 +332,10 @@ export async function buildEdgeArtifact({
   outDir = join(REPO_ROOT, 'dist-node-exe'),
   version,
   smoke = false,
-  authenticodeSignerSha256 = process.env.IMCODES_WINDOWS_SIGNING_CERT_SHA256,
-  windowsCertThumbprint = process.env.IMCODES_WINDOWS_SIGNING_CERT_THUMBPRINT,
+  authenticodeSignerSha256,
+  windowsCertThumbprint,
   macosSigningIdentity = process.env.IMCODES_MACOS_SIGNING_IDENTITY,
+  signingEnv = process.env,
 } = {}) {
   const spec = EDGE_TARGETS[targetKey];
   if (!spec) {
@@ -344,12 +347,15 @@ export async function buildEdgeArtifact({
     throw new Error(`Invalid build version: ${buildVersion}`);
   }
 
+  let windowsSigningConfig = null;
   if (spec.os === 'win' && !smoke) {
-    if (!windowsCertThumbprint?.trim() || !authenticodeSignerSha256 || !SHA256_RE.test(authenticodeSignerSha256.trim().toLowerCase())) {
-      throw new Error(
-        'Release win-x64 build requires IMCODES_WINDOWS_SIGNING_CERT_THUMBPRINT and valid 64-hex IMCODES_WINDOWS_SIGNING_CERT_SHA256 (pass --smoke only for non-release local smoke artifacts)',
-      );
-    }
+    windowsSigningConfig = resolveWindowsSigningConfig(signingEnv, {
+      requireSigning: true,
+      ...(windowsCertThumbprint !== undefined ? { signingThumbprint: windowsCertThumbprint } : {}),
+      ...(authenticodeSignerSha256 !== undefined ? { expectedSignerSha256: authenticodeSignerSha256 } : {}),
+      missingSigningErrorMessage:
+        'Release win-x64 build requires Azure Artifact Signing or paired IMCODES_WINDOWS_SIGNING_CERT_THUMBPRINT and IMCODES_WINDOWS_SIGNING_CERT_SHA256 (pass --smoke only for non-release local smoke artifacts)',
+    });
   }
   if (spec.os === 'mac' && !smoke) {
     const macIdentity = String(macosSigningIdentity ?? '').trim();
@@ -373,6 +379,7 @@ export async function buildEdgeArtifact({
 
   await mkdir(outDir, { recursive: true });
   const destPath = join(outDir, spec.fileName);
+  let winSignResult = null;
 
   if (targetKey === 'macos') {
     if (process.platform !== 'darwin') {
@@ -410,11 +417,7 @@ export async function buildEdgeArtifact({
       assertWindowsBinaryHasNoDynamicCrtImports(peBytes, spec.fileName);
     }
     if (spec.os === 'win' && !smoke) {
-      signAndVerifyWindowsExecutable(
-        destPath,
-        windowsCertThumbprint.trim(),
-        authenticodeSignerSha256.trim().toLowerCase(),
-      );
+      winSignResult = signAndVerifyWindowsExecutable(destPath, windowsSigningConfig);
     }
   }
 
@@ -465,7 +468,7 @@ export async function buildEdgeArtifact({
       abiProfile: 'edge',
       size: st.size,
       sha256,
-      ...(spec.os === 'win' ? { authenticodeSignerSha256: authenticodeSignerSha256.trim().toLowerCase() } : {}),
+      ...(winSignResult ? winSignResult : {}),
     },
   };
   const manifestPath = `${destPath}.manifest.json`;

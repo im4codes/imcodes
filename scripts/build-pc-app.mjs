@@ -37,6 +37,7 @@ import {
 } from './build-macos-bundled-tmux.mjs';
 import { createPcAppElectronBuilderConfig, PC_APP_DIR, resolveMacosSigningOptions } from '../apps/pc-app/electron-builder.config.mjs';
 import { writePcAppBuildConfig } from '../apps/pc-app/scripts/write-build-config.mjs';
+import { buildWindowsSigningPsArgs, resolveWindowsSigningConfig } from './windows-signing-config.mjs';
 
 const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url));
 export const REPO_ROOT = resolve(SCRIPT_DIR, '..');
@@ -1111,7 +1112,20 @@ export function verifyPackagedWindowsDir(
     manifestVerified = true;
   }
 
-  if (expectedSignerSha256) {
+  const windowsSigning = resolveWindowsSigningConfig(env);
+  if (windowsSigning?.mode === 'azure') {
+    const toVerify = [appExe, bundledDaemon, ...(installerExePath ? [resolve(installerExePath)] : [])];
+    for (const artifact of toVerify) {
+      runWindowsSigningScript(
+        buildWindowsSigningPsArgs({
+          mode: 'Verify',
+          artifactPath: artifact,
+          config: windowsSigning,
+        }),
+        { execFn, env, purpose: 'Windows signature verification' },
+      );
+    }
+  } else if (expectedSignerSha256) {
     const toVerify = [appExe, bundledDaemon, ...(installerExePath ? [resolve(installerExePath)] : [])];
     for (const artifact of toVerify) {
       runWindowsSigningScript(

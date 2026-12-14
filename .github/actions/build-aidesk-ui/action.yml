@@ -1,20 +1,31 @@
 name: Build, sign and describe the aiDesk panel window host
 description: >
   Builds the Windows panel window host (aidesk-local-ui.exe, a WebView2 window: native/aidesk-panel-host-windows/build.ps1), signs it
-  with the release certificate, THEN describes it by a manifest the controlled node verifies before it ever launches it (see
-  scripts/aidesk-ui-artifact.mjs and src/node/aidesk-local-ui-artifact.ts). Output: dist-node-exe/aidesk-local-ui/win32-x64/. NOT wired
-  into the release workflows yet -- shipping it to installed nodes is the distribution round (see
-  test/spec/aidesk-local-ui-release-wiring.test.ts). Build time only: nothing is downloaded when the product runs.
+  with Azure Artifact Signing (or legacy PFX release certificate), THEN describes it by a manifest the controlled node verifies before
+  it ever launches it (see scripts/aidesk-ui-artifact.mjs and src/node/aidesk-local-ui-artifact.ts).
+  Output: dist-node-exe/aidesk-local-ui/win32-x64/. Build time only: nothing is downloaded when the product runs.
 inputs:
   version:
     description: The controlled-node build version recorded in the manifest.
     required: true
+  windows-signing-mode:
+    description: Windows release signing mode ('azure' or 'pfx').
+    required: false
+    default: ''
+  azure-signing-dlib-path:
+    description: Path to Azure.CodeSigning.Dlib.dll when windows-signing-mode is 'azure'.
+    required: false
+    default: ''
+  azure-signing-metadata-path:
+    description: Path to Azure Artifact Signing metadata.json when windows-signing-mode is 'azure'.
+    required: false
+    default: ''
   windows-signing-cert-thumbprint:
-    description: Thumbprint of the imported Windows release-signing certificate (Windows only).
+    description: Thumbprint of the imported Windows legacy PFX release-signing certificate (Windows only).
     required: false
     default: ''
   windows-signing-cert-sha256:
-    description: sha256 of the release-signing certificate; recorded as the manifest's signer (Windows only).
+    description: sha256 of the legacy PFX release-signing certificate; recorded as the manifest's signer (Windows only).
     required: false
     default: ''
 runs:
@@ -25,27 +36,66 @@ runs:
       shell: powershell
       env:
         AIDESK_VERSION: ${{ inputs.version }}
+        AIDESK_SIGNING_MODE: ${{ inputs.windows-signing-mode }}
+        AIDESK_AZURE_DLIB_PATH: ${{ inputs.azure-signing-dlib-path }}
+        AIDESK_AZURE_METADATA_PATH: ${{ inputs.azure-signing-metadata-path }}
         AIDESK_THUMBPRINT: ${{ inputs.windows-signing-cert-thumbprint }}
         AIDESK_SIGNER_SHA256: ${{ inputs.windows-signing-cert-sha256 }}
       run: |
         $ErrorActionPreference = 'Stop'
-        if ([string]::IsNullOrWhiteSpace($env:AIDESK_THUMBPRINT) -or [string]::IsNullOrWhiteSpace($env:AIDESK_SIGNER_SHA256)) {
-          throw 'The Windows release-signing certificate must be imported before the panel window host is signed.'
+        $azurePublisherId = 'azure:e4fb3774-a811-4ea7-a5ff-e64fa131fd69'
+        $effectiveMode = $env:AIDESK_SIGNING_MODE.Trim().ToLowerInvariant()
+        if ([string]::IsNullOrWhiteSpace($effectiveMode)) {
+          if (-not [string]::IsNullOrWhiteSpace($env:AIDESK_AZURE_DLIB_PATH) -and [string]::IsNullOrWhiteSpace($env:AIDESK_THUMBPRINT)) {
+            $effectiveMode = 'azure'
+          } elseif (-not [string]::IsNullOrWhiteSpace($env:AIDESK_THUMBPRINT)) {
+            $effectiveMode = 'pfx'
+          }
         }
+        if ($effectiveMode -eq 'azure') {
+          if ([string]::IsNullOrWhiteSpace($env:AIDESK_AZURE_DLIB_PATH) -or [string]::IsNullOrWhiteSpace($env:AIDESK_AZURE_METADATA_PATH)) {
+            throw 'The Windows release-signing Azure Artifact Signing client and metadata must be configured before the panel window host is signed.'
+          }
+        } elseif ($effectiveMode -eq 'pfx') {
+          if ([string]::IsNullOrWhiteSpace($env:AIDESK_THUMBPRINT) -or [string]::IsNullOrWhiteSpace($env:AIDESK_SIGNER_SHA256)) {
+            throw 'The Windows release-signing certificate must be imported before the panel window host is signed.'
+          }
+        } else {
+          throw 'The Windows release-signing configuration (Azure Artifact Signing or certificate) must be configured before the panel window host is signed.'
+        }
+
         $art = 'dist-node-exe\aidesk-local-ui\win32-x64'
         & .\native\aidesk-panel-host-windows\build.ps1 -ArtifactRoot $art
         if ($LASTEXITCODE -ne 0) { throw 'building the panel window host failed' }
         $exe = Join-Path $art 'aidesk-local-ui.exe'
         if (-not (Test-Path $exe)) { throw "The panel window host was not built at $exe." }
         if (-not (Test-Path (Join-Path $art 'THIRD-PARTY-NOTICES.txt'))) { throw 'The panel window host third-party notices are missing.' }
-        & .\scripts\windows-sign-release-artifact.ps1 -Mode Sign -ArtifactPath $exe `
-          -CodeSigningCertificateThumbprint $env:AIDESK_THUMBPRINT -ExpectedSignerSha256 $env:AIDESK_SIGNER_SHA256 -TimestampUrl 'http://timestamp.digicert.com'
-        if ($LASTEXITCODE -ne 0) { throw 'signing the panel window host failed' }
-        & .\scripts\windows-sign-release-artifact.ps1 -Mode Verify -ArtifactPath $exe -ExpectedSignerSha256 $env:AIDESK_SIGNER_SHA256
-        if ($LASTEXITCODE -ne 0) { throw 'the panel window host does not verify against the release signer' }
-        # The manifest records the executable AS SIGNED.
-        node scripts/aidesk-ui-artifact.mjs write $art win32 x64 $env:AIDESK_VERSION $env:AIDESK_SIGNER_SHA256
-        if ($LASTEXITCODE -ne 0) { throw 'writing the panel window host manifest failed' }
+
+        if ($effectiveMode -eq 'azure') {
+          $signOut = (& .\scripts\windows-sign-release-artifact.ps1 -Mode Sign -ArtifactPath $exe `
+            -SigningMode azure -AzureDlibPath $env:AIDESK_AZURE_DLIB_PATH -AzureMetadataPath $env:AIDESK_AZURE_METADATA_PATH `
+            -ExpectedSignerIdentity $azurePublisherId -TimestampUrl 'http://timestamp.acs.microsoft.com' -PrintSignerSha256 | Out-String)
+          if ($LASTEXITCODE -ne 0) { throw 'signing the panel window host failed' }
+          if ($signOut -notmatch 'IMCODES_ACTUAL_SIGNER_SHA256=([0-9A-Fa-f]{64})') {
+            throw 'Failed to extract signed leaf SHA-256 for the panel window host.'
+          }
+          $actualSignerSha256 = $Matches[1].ToLowerInvariant()
+          & .\scripts\windows-sign-release-artifact.ps1 -Mode Verify -ArtifactPath $exe `
+            -SigningMode azure -ExpectedSignerIdentity $azurePublisherId -ExpectedSignerSha256 $actualSignerSha256
+          if ($LASTEXITCODE -ne 0) { throw 'the panel window host does not verify against the release signer' }
+          # The manifest records the executable AS SIGNED (with actual leaf + Azure publisher identity).
+          node scripts/aidesk-ui-artifact.mjs write $art win32 x64 $env:AIDESK_VERSION $actualSignerSha256 $azurePublisherId
+          if ($LASTEXITCODE -ne 0) { throw 'writing the panel window host manifest failed' }
+        } else {
+          & .\scripts\windows-sign-release-artifact.ps1 -Mode Sign -ArtifactPath $exe `
+            -CodeSigningCertificateThumbprint $env:AIDESK_THUMBPRINT -ExpectedSignerSha256 $env:AIDESK_SIGNER_SHA256 -TimestampUrl 'http://timestamp.digicert.com'
+          if ($LASTEXITCODE -ne 0) { throw 'signing the panel window host failed' }
+          & .\scripts\windows-sign-release-artifact.ps1 -Mode Verify -ArtifactPath $exe -ExpectedSignerSha256 $env:AIDESK_SIGNER_SHA256
+          if ($LASTEXITCODE -ne 0) { throw 'the panel window host does not verify against the release signer' }
+          # The manifest records the executable AS SIGNED.
+          node scripts/aidesk-ui-artifact.mjs write $art win32 x64 $env:AIDESK_VERSION $env:AIDESK_SIGNER_SHA256
+          if ($LASTEXITCODE -ne 0) { throw 'writing the panel window host manifest failed' }
+        }
         node scripts/aidesk-ui-artifact.mjs verify $art win32 x64 $env:AIDESK_VERSION
         if ($LASTEXITCODE -ne 0) { throw 'verifying the panel window host manifest failed' }
         "aiDesk panel window host (win32-x64): $((Get-Item $exe).Length) bytes" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append

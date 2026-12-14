@@ -33,6 +33,12 @@ import {
 
 import { CONTROLLED_NODE_ABI_PROFILES, ABI_MODERN, resolveNodeExeAbiProfile, verifyCompatNodeArtifact } from './controlled-node-abi.mjs';
 import { runCodesignWithTimestampRetry } from './macos-release-signing.mjs';
+import {
+  buildWindowsSigningPsArgs,
+  parsePrintedSignerSha256,
+  resolveWindowsPowerShellPath,
+  resolveWindowsSigningConfig,
+} from './windows-signing-config.mjs';
 
 const ABI_PROFILE = resolveNodeExeAbiProfile(process.env.NODE_EXE_ABI_PROFILE, process.platform, process.arch);
 const compat = ABI_PROFILE === ABI_MODERN ? null : CONTROLLED_NODE_ABI_PROFILES.GLIBC217;
@@ -97,20 +103,21 @@ function runMacosReleaseSigning(artifactPath) {
 }
 
 function runWindowsReleaseSigning(mode, artifactPath, expectedSignerSha256 = '') {
-  if (!isWin) return;
-  const thumbprint = process.env.IMCODES_WINDOWS_SIGNING_CERT_THUMBPRINT?.trim() ?? '';
-  if (mode === 'Sign' && Boolean(thumbprint) !== Boolean(expectedSignerSha256)) {
-    throw new Error(
-      'Windows node signing requires both IMCODES_WINDOWS_SIGNING_CERT_THUMBPRINT and IMCODES_WINDOWS_SIGNING_CERT_SHA256',
-    );
-  }
-  if (mode === 'Sign' && !thumbprint) return;
-  if (!/^[a-f0-9]{40}$/i.test(thumbprint)) {
-    if (mode === 'Sign') throw new Error('IMCODES_WINDOWS_SIGNING_CERT_THUMBPRINT must be SHA-1 hex');
-  }
-  const systemRoot = process.env.SystemRoot?.trim();
-  if (!systemRoot) throw new Error('SystemRoot is required to locate Windows PowerShell');
-  sh(join(systemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe'), [
+  if (!isWin) return null;
+  const signingConfig = mode === 'Sign'
+    ? resolveWindowsSigningConfig(process.env, expectedSignerSha256 ? { expectedSignerSha256 } : {})
+    : null;
+  if (mode === 'Sign' && !signingConfig) return null;
+  const powershell = resolveWindowsPowerShellPath(process.env);
+  const scriptArgs = mode === 'Sign'
+    ? buildWindowsSigningPsArgs({
+        mode: 'Sign',
+        artifactPath,
+        config: signingConfig,
+        printSignerSha256: true,
+      })
+    : ['-Mode', mode, '-ArtifactPath', artifactPath];
+  const psArgs = [
     '-NoLogo',
     '-NoProfile',
     '-NonInteractive',
@@ -118,19 +125,42 @@ function runWindowsReleaseSigning(mode, artifactPath, expectedSignerSha256 = '')
     'Bypass',
     '-File',
     join(root, 'scripts', 'windows-sign-release-artifact.ps1'),
-    '-Mode',
-    mode,
-    '-ArtifactPath',
-    artifactPath,
-    ...(mode === 'Sign' ? [
-      '-CodeSigningCertificateThumbprint',
-      thumbprint,
-      '-ExpectedSignerSha256',
-      expectedSignerSha256,
-      '-TimestampUrl',
-      process.env.IMCODES_WINDOWS_SIGNING_TIMESTAMP_URL?.trim() || 'http://timestamp.digicert.com',
-    ] : []),
-  ]);
+    ...scriptArgs,
+  ];
+  if (mode === 'Sign') {
+    const out = execFileSync(powershell, psArgs, {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'inherit'],
+    });
+    if (out) process.stdout.write(out);
+    const signerSha256 = parsePrintedSignerSha256(out);
+    return {
+      signerSha256,
+      ...(signingConfig.mode === 'azure' ? { signerIdentity: signingConfig.publisherId } : {}),
+    };
+  }
+  sh(powershell, psArgs);
+  return null;
+}
+
+async function resolveWindowsReleaseTrustAnchor(officialNodeBin) {
+  if (!isWin) return '';
+  const signingConfig = resolveWindowsSigningConfig(process.env);
+  if (!signingConfig) return '';
+  if (signingConfig.expectedSha256) return signingConfig.expectedSha256;
+  const probePath = join(workDir, 'imcodes-azure-probe.exe');
+  await rm(probePath, { force: true });
+  await copyFile(officialNodeBin, probePath);
+  try {
+    runWindowsReleaseSigning('Remove', probePath);
+    const signed = runWindowsReleaseSigning('Sign', probePath);
+    if (!signed?.signerSha256) {
+      throw new Error('Failed to capture Windows Azure release signer SHA-256 from probe executable');
+    }
+    return signed.signerSha256;
+  } finally {
+    await rm(probePath, { force: true });
+  }
 }
 
 async function downloadFile(url, destination, redirect = 'follow') {
@@ -210,10 +240,7 @@ async function main() {
   const packageJson = JSON.parse(await readFile(join(root, 'package.json'), 'utf8'));
   const packageVersion = typeof packageJson.version === 'string' ? packageJson.version : '0.0.0';
   const buildVersion = normalizeNodeExeBuildVersion(process.env.IMCODES_BUILD_VERSION?.trim() || packageVersion);
-  const windowsReleaseSignerSha256 = process.env.IMCODES_WINDOWS_SIGNING_CERT_SHA256?.trim().toLowerCase() ?? '';
-  if (windowsReleaseSignerSha256 && !/^[a-f0-9]{64}$/.test(windowsReleaseSignerSha256)) {
-    throw new Error('IMCODES_WINDOWS_SIGNING_CERT_SHA256 must be lowercase SHA-256 hex');
-  }
+  const windowsReleaseSignerSha256 = await resolveWindowsReleaseTrustAnchor(officialNode.nodeBin);
   const bundlePath = join(workDir, 'app.cjs');
   await build({
     entryPoints: [join(root, 'src/node/index.ts')],
@@ -308,13 +335,13 @@ async function main() {
     },
   });
 
-  if (isWin) {
-    runWindowsReleaseSigning(
-      'Sign',
-      join(buildDir, 'computer-use-helper', 'win32-x64', 'open-computer-use.exe'),
-      windowsReleaseSignerSha256,
-    );
-  }
+  const helperSignResult = isWin
+    ? runWindowsReleaseSigning(
+        'Sign',
+        join(buildDir, 'computer-use-helper', 'win32-x64', 'open-computer-use.exe'),
+        windowsReleaseSignerSha256,
+      )
+    : null;
 
   // Raise the UAC level before signing, never after.
   //
@@ -329,9 +356,9 @@ async function main() {
 
   // postject changes the official node.exe bytes and therefore invalidates its
   // Microsoft signature. Sign the final SEA executable before hashing it into
-  // the release manifest. Formal Windows CI always supplies both signer values;
+  // the release manifest. Formal Windows CI always supplies signing config;
   // unsigned local developer builds remain possible when neither is supplied.
-  runWindowsReleaseSigning('Sign', outPath, windowsReleaseSignerSha256);
+  const nodeSignResult = runWindowsReleaseSigning('Sign', outPath, windowsReleaseSignerSha256);
 
   const helperRelativePath = platform === 'darwin'
     ? 'computer-use-helper/darwin-universal/open-computer-use.app.zip'
@@ -386,8 +413,12 @@ async function main() {
       nodeBinarySha256: await sha256File(officialNode.nodeBin),
       seaBlobSha256: await sha256File(blobPath),
     } : {}),
-    ...(isWin && windowsReleaseSignerSha256
-      ? { authenticodeSignerSha256: windowsReleaseSignerSha256 }
+    ...(isWin && nodeSignResult?.signerSha256
+      ? {
+          authenticodeSignerSha256: nodeSignResult.signerSha256,
+          ...(helperSignResult?.signerSha256 ? { helperAuthenticodeSignerSha256: helperSignResult.signerSha256 } : {}),
+          ...(nodeSignResult.signerIdentity ? { authenticodeSignerIdentity: nodeSignResult.signerIdentity } : {}),
+        }
       : {}),
   });
   await writeNodeExeManifest(manifest, manifestPath);

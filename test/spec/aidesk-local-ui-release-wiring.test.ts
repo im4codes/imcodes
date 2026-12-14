@@ -25,9 +25,12 @@ describe('native aiDesk window release wiring', () => {
       expect(stepAt, path).toBeLessThan(buildAt);
       expect(workflow.match(/uses: \.\/\.github\/actions\/build-aidesk-ui/gu), path).toHaveLength(1);
       expect(workflow, path).toContain('dist-node-exe/aidesk-local-ui/**');
-      expect(workflow, path).toContain('windows-signing-cert-thumbprint: ${{ env.IMCODES_WINDOWS_SIGNING_CERT_THUMBPRINT }}');
-      expect(workflow.indexOf('IMCODES_WINDOWS_SIGNING_CERT_THUMBPRINT='), path).toBeGreaterThan(-1);
-      expect(workflow.indexOf('IMCODES_WINDOWS_SIGNING_CERT_THUMBPRINT='), path).toBeLessThan(stepAt);
+      expect(workflow, path).toContain('windows-signing-mode: ${{ env.IMCODES_WINDOWS_SIGNING_MODE }}');
+      expect(workflow, path).toContain('azure-signing-dlib-path: ${{ env.IMCODES_AZURE_SIGNING_DLIB_PATH }}');
+      expect(workflow, path).toContain('azure-signing-metadata-path: ${{ env.IMCODES_AZURE_SIGNING_METADATA_PATH }}');
+      const setupAt = workflow.indexOf('uses: ./.github/actions/setup-azure-artifact-signing');
+      expect(setupAt, path).toBeGreaterThan(-1);
+      expect(setupAt, path).toBeLessThan(stepAt);
     }
   });
 
@@ -53,8 +56,9 @@ describe('native aiDesk window release wiring', () => {
     expect(signAt).toBeGreaterThan(-1);
     expect(signAt).toBeLessThan(verifyAt);
     expect(verifyAt).toBeLessThan(writeAt);
-    expect(action).toContain('$env:AIDESK_SIGNER_SHA256');
-    expect(action).toContain("throw 'The Windows release-signing certificate must be imported");
+    expect(action).toContain('$actualSignerSha256');
+    expect(action).toContain('$azurePublisherId');
+    expect(action).toContain("throw 'The Windows release-signing configuration (Azure Artifact Signing or certificate) must be configured");
   });
 
   it('builds the WebView2 host with the shared build script BEFORE signing it, and carries no FLTK / jsoncpp sources or ad-hoc downloads', () => {

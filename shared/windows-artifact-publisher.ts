@@ -24,6 +24,22 @@ export const AZURE_ARTIFACT_SIGNING_SUBJECT = {
   C: 'US',
 } as const;
 
+export const AZURE_ARTIFACT_SIGNING_TIMESTAMP_URL = 'http://timestamp.acs.microsoft.com';
+export const LEGACY_PFX_TIMESTAMP_URL = 'http://timestamp.digicert.com';
+
+function formatSubjectDn(subject: typeof AZURE_ARTIFACT_SIGNING_SUBJECT, stateValue: string): string {
+  return `CN=${subject.CN}, O=${subject.O}, L=${subject.L}, S=${stateValue}, C=${subject.C}`;
+}
+
+/**
+ * Full Distinguished Name variants accepted by electron-updater's case-sensitive
+ * `parseDn` check against `SignerCertificate.Subject` (`S=wa` vs `S=WA`).
+ */
+export const AZURE_ARTIFACT_SIGNING_PUBLISHER_NAMES = Object.freeze([
+  formatSubjectDn(AZURE_ARTIFACT_SIGNING_SUBJECT, AZURE_ARTIFACT_SIGNING_SUBJECT.S.toLowerCase()),
+  formatSubjectDn(AZURE_ARTIFACT_SIGNING_SUBJECT, AZURE_ARTIFACT_SIGNING_SUBJECT.S),
+] as const);
+
 export const WINDOWS_CODE_SIGNING_EKU_OID = '1.3.6.1.5.5.7.3.3';
 export const AZURE_ARTIFACT_SIGNING_EKU_OID =
   '1.3.6.1.4.1.311.97.980526429.163243829.192580799.10579957';

@@ -1,0 +1,133 @@
+name: Setup Azure Artifact Signing
+description: >
+  Downloads, checksum-verifies, and caches Microsoft.ArtifactSigning.Client, generates temporary signing metadata.json
+  in RUNNER_TEMP, validates required Azure Artifact Signing credentials fail-closed, exports non-secret signing environment
+  variables, and optionally captures the active leaf SHA-256 via a probe binary.
+inputs:
+  client-id:
+    description: Azure AD application client ID with Artifact Signing Certificate Profile Signer role.
+    required: true
+  tenant-id:
+    description: Azure AD tenant ID.
+    required: true
+  subscription-id:
+    description: Azure subscription ID.
+    required: true
+  client-secret:
+    description: Azure AD service principal client secret.
+    required: true
+  account:
+    description: Azure Artifact Signing account name (e.g. imcodes).
+    required: true
+  endpoint:
+    description: Azure Artifact Signing regional endpoint URL.
+    required: true
+  profile:
+    description: Azure Artifact Signing certificate profile name.
+    required: true
+  probe-leaf-sha256:
+    description: Whether to sign a temporary probe executable to export IMCODES_WINDOWS_SIGNING_CERT_SHA256.
+    required: false
+    default: 'true'
+runs:
+  using: composite
+  steps:
+    - name: Cache Microsoft.ArtifactSigning.Client
+      if: runner.os == 'Windows'
+      uses: actions/cache@v4
+      with:
+        path: ${{ runner.temp }}/azure-artifact-signing-client
+        key: azure-artifact-signing-client-1.0.151-35375a4b
+    - name: Configure Azure Artifact Signing client and metadata
+      if: runner.os == 'Windows'
+      shell: powershell
+      env:
+        AZURE_CLIENT_ID: ${{ inputs.client-id }}
+        AZURE_TENANT_ID: ${{ inputs.tenant-id }}
+        AZURE_SUBSCRIPTION_ID: ${{ inputs.subscription-id }}
+        AZURE_CLIENT_SECRET: ${{ inputs.client-secret }}
+        AZURE_ARTIFACT_SIGNING_ACCOUNT: ${{ inputs.account }}
+        AZURE_ARTIFACT_SIGNING_ENDPOINT: ${{ inputs.endpoint }}
+        AZURE_ARTIFACT_SIGNING_PROFILE: ${{ inputs.profile }}
+        PROBE_LEAF_SHA256: ${{ inputs.probe-leaf-sha256 }}
+      run: |
+        $ErrorActionPreference = 'Stop'
+        foreach ($name in @(
+          'AZURE_CLIENT_ID',
+          'AZURE_TENANT_ID',
+          'AZURE_SUBSCRIPTION_ID',
+          'AZURE_CLIENT_SECRET',
+          'AZURE_ARTIFACT_SIGNING_ACCOUNT',
+          'AZURE_ARTIFACT_SIGNING_ENDPOINT',
+          'AZURE_ARTIFACT_SIGNING_PROFILE'
+        )) {
+          if ([string]::IsNullOrWhiteSpace([Environment]::GetEnvironmentVariable($name))) {
+            throw "Azure Artifact Signing secret $name is required."
+          }
+        }
+
+        $pkgVersion = '1.0.151'
+        $pkgSha256 = '35375a4bc4e1102da729fc3d8d9925f774c3baae6b8b7ff6398d948ca9ab0d8a'
+        $pkgUrl = "https://api.nuget.org/v3-flatcontainer/microsoft.artifactsigning.client/$pkgVersion/microsoft.artifactsigning.client.$pkgVersion.nupkg"
+        $clientRoot = Join-Path $env:RUNNER_TEMP 'azure-artifact-signing-client'
+        $pkgRoot = Join-Path $clientRoot "Microsoft.ArtifactSigning.Client.$pkgVersion"
+        $dlibPath = Join-Path $pkgRoot 'bin\x64\Azure.CodeSigning.Dlib.dll'
+
+        if (-not (Test-Path -LiteralPath $dlibPath -PathType Leaf)) {
+          Remove-Item -LiteralPath $pkgRoot -Recurse -Force -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Force -Path $pkgRoot | Out-Null
+          $nupkgPath = Join-Path $env:RUNNER_TEMP "microsoft.artifactsigning.client.$pkgVersion.nupkg"
+          try {
+            Invoke-WebRequest -Uri $pkgUrl -OutFile $nupkgPath -UseBasicParsing
+            $actualHash = (Get-FileHash -LiteralPath $nupkgPath -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($actualHash -cne $pkgSha256) {
+              throw "Microsoft.ArtifactSigning.Client nupkg SHA-256 mismatch: expected $pkgSha256, got $actualHash"
+            }
+            Add-Type -AssemblyName System.IO.Compression.FileSystem
+            [System.IO.Compression.ZipFile]::ExtractToDirectory($nupkgPath, $pkgRoot)
+          } finally {
+            Remove-Item -LiteralPath $nupkgPath -Force -ErrorAction SilentlyContinue
+          }
+        }
+        if (-not (Test-Path -LiteralPath $dlibPath -PathType Leaf)) {
+          throw "Azure.CodeSigning.Dlib.dll missing at $dlibPath"
+        }
+
+        $metadataPath = Join-Path $env:RUNNER_TEMP 'azure-artifact-signing-metadata.json'
+        $metadataJson = ([ordered]@{
+          Endpoint = $env:AZURE_ARTIFACT_SIGNING_ENDPOINT.Trim()
+          CodeSigningAccountName = $env:AZURE_ARTIFACT_SIGNING_ACCOUNT.Trim()
+          CertificateProfileName = $env:AZURE_ARTIFACT_SIGNING_PROFILE.Trim()
+        } | ConvertTo-Json -Depth 2)
+        [IO.File]::WriteAllText($metadataPath, $metadataJson, (New-Object Text.UTF8Encoding($false)))
+
+        "IMCODES_WINDOWS_SIGNING_MODE=azure" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+        "IMCODES_AZURE_SIGNING_DLIB_PATH=$dlibPath" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+        "IMCODES_AZURE_SIGNING_METADATA_PATH=$metadataPath" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+        "IMCODES_WINDOWS_SIGNING_TIMESTAMP_URL=http://timestamp.acs.microsoft.com" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+        if ($env:PROBE_LEAF_SHA256 -eq 'true') {
+          $nodeSource = (Get-Command node -ErrorAction Stop).Source
+          $probePath = Join-Path $env:RUNNER_TEMP 'imcodes-azure-probe.exe'
+          Copy-Item -LiteralPath $nodeSource -Destination $probePath -Force
+          try {
+            & .\scripts\windows-sign-release-artifact.ps1 -Mode Remove -ArtifactPath $probePath
+            if ($LASTEXITCODE -ne 0) { throw 'Azure signing probe signature removal failed.' }
+            $signOut = (& .\scripts\windows-sign-release-artifact.ps1 `
+              -Mode Sign `
+              -ArtifactPath $probePath `
+              -SigningMode azure `
+              -AzureDlibPath $dlibPath `
+              -AzureMetadataPath $metadataPath `
+              -ExpectedSignerIdentity 'azure:e4fb3774-a811-4ea7-a5ff-e64fa131fd69' `
+              -PrintSignerSha256 | Out-String)
+            if ($LASTEXITCODE -ne 0) { throw 'Azure signing probe failed.' }
+            if ($signOut -notmatch 'IMCODES_ACTUAL_SIGNER_SHA256=([0-9A-Fa-f]{64})') {
+              throw 'Failed to extract active Azure signing leaf SHA-256 from probe executable.'
+            }
+            $probeLeafSha256 = $Matches[1].ToLowerInvariant()
+            "IMCODES_WINDOWS_SIGNING_CERT_SHA256=$probeLeafSha256" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          } finally {
+            Remove-Item -LiteralPath $probePath -Force -ErrorAction SilentlyContinue
+          }
+        }

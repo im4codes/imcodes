@@ -51,7 +51,12 @@ describe('controlled-node executable release wiring', () => {
     expect(workflow).toContain('imcodes-node-linux imcodes-node-macos imcodes-node.exe');
     expect(workflow).toContain('dist-node-exe/${{ matrix.artifact }}.manifest.json');
     expect(workflow).toContain('dist-node-exe/computer-use-helper/**');
-    expect(workflow).toContain('IMCODES_WINDOWS_SIGNING_PFX_BASE64');
+    expect(workflow).toContain('uses: ./.github/actions/setup-azure-artifact-signing');
+    expect(workflow).toContain('uses: ./.github/actions/cleanup-azure-artifact-signing');
+    expect(workflow).toContain('AZURE_ARTIFACT_SIGNING_ACCOUNT');
+    expect(workflow).toContain('AZURE_ARTIFACT_SIGNING_ENDPOINT');
+    expect(workflow).toContain('AZURE_ARTIFACT_SIGNING_PROFILE');
+    expect(workflow).toContain('-SigningMode azure -ExpectedSignerIdentity');
     expect(workflow).toContain('dist-node-exe/remote-desktop-worker/**');
     expect(workflow).toContain('remote-desktop-worker-artifacts.mjs verify');
     expect(workflow).toContain('npx tsx scripts/qualify-windows-self-upgrade.ts');
@@ -464,10 +469,16 @@ describe('controlled-node executable release wiring', () => {
 
   it('strips the upstream signature before SEA injection and signs all final Windows executables before manifest hashing', () => {
     const buildScript = readFileSync('scripts/build-node-exe.mjs', 'utf8');
+    const signingConfig = readFileSync('scripts/windows-signing-config.mjs', 'utf8');
     const signingScript = readFileSync('scripts/windows-sign-release-artifact.ps1', 'utf8');
+    const setupAction = readFileSync('.github/actions/setup-azure-artifact-signing/action.yml', 'utf8');
+    const cleanupAction = readFileSync('.github/actions/cleanup-azure-artifact-signing/action.yml', 'utf8');
 
     expect(buildScript).toContain('function runWindowsReleaseSigning(');
-    expect(buildScript).toContain('IMCODES_WINDOWS_SIGNING_CERT_THUMBPRINT');
+    expect(buildScript).toContain('resolveWindowsSigningConfig');
+    expect(signingConfig).toContain('IMCODES_WINDOWS_SIGNING_CERT_THUMBPRINT');
+    expect(signingConfig).toContain('IMCODES_AZURE_SIGNING_DLIB_PATH');
+    expect(signingConfig).toContain('AZURE_ARTIFACT_SIGNING_ENDPOINT');
     expect(buildScript).toContain('windows-sign-release-artifact.ps1');
     expect(buildScript.indexOf("runWindowsReleaseSigning('Remove', destination);"))
       .toBeLessThan(buildScript.indexOf("postjectApi.inject(destination, 'NODE_SEA_BLOB'"));
@@ -475,6 +486,8 @@ describe('controlled-node executable release wiring', () => {
     expect(buildScript.indexOf("runWindowsReleaseSigning('Sign', outPath, windowsReleaseSignerSha256);"))
       .toBeLessThan(buildScript.indexOf('const manifest = await createNodeExeManifest({'));
     expect(signingScript).toContain("'sign', '/s', 'My', '/sha1', $CodeSigningCertificateThumbprint");
+    expect(signingScript).toContain("'/dlib', $ResolvedDlibPath");
+    expect(signingScript).toContain("'/dmdf', $ResolvedMetadataPath");
     expect(signingScript).toContain('& $SignTool remove /s $ResolvedArtifact');
     expect(signingScript).toContain("'/tr', $TimestampUrl, '/td', 'sha256'");
     expect(signingScript).toContain('Get-AuthenticodeSignature -LiteralPath $ResolvedArtifact');
@@ -482,15 +495,20 @@ describe('controlled-node executable release wiring', () => {
     expect(signingScript).toContain('Import-Module -Name $SecurityModulePath -ErrorAction Stop');
     expect(signingScript).toContain('$Signature.Status -ne [System.Management.Automation.SignatureStatus]::Valid');
     expect(signingScript).toContain('$ActualSignerSha256 -cne $ExpectedSignerSha256.ToLowerInvariant()');
+    expect(signingScript).toContain('Test-ImcodesAzureArtifactSigningCert $Signature.SignerCertificate');
     expect(signingScript).toContain('& $SignTool verify /pa /all $ResolvedArtifact');
+
+    expect(setupAction).toContain('Microsoft.ArtifactSigning.Client');
+    expect(setupAction).toContain('35375a4bc4e1102da729fc3d8d9925f774c3baae6b8b7ff6398d948ca9ab0d8a');
+    expect(setupAction).not.toContain('AZURE_CLIENT_SECRET=');
+    expect(cleanupAction).toContain('azure-artifact-signing-metadata.json');
+    expect(cleanupAction).toContain('Windows Azure signing material cleanup was incomplete.');
 
     for (const workflowPath of ['.github/workflows/build-node-exe.yml', '.github/workflows/ci.yml']) {
       const workflow = readFileSync(workflowPath, 'utf8');
-      expect(workflow).toContain('Cert:\\LocalMachine\\TrustedPeople');
-      expect(workflow).toContain('Cert:\\LocalMachine\\TrustedPublisher');
+      expect(workflow).toContain('uses: ./.github/actions/setup-azure-artifact-signing');
+      expect(workflow).toContain('uses: ./.github/actions/cleanup-azure-artifact-signing');
       expect(workflow).not.toContain('Cert:\\LocalMachine\\Root');
-      expect(workflow).toContain('Remove-Item -LiteralPath $pfxPath -Force');
-      expect(workflow).toContain('Windows release-signing material cleanup was incomplete.');
     }
   });
 

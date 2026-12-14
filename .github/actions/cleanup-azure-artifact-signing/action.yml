@@ -1,0 +1,24 @@
+name: Cleanup Azure Artifact Signing
+description: >
+  Removes temporary Azure Artifact Signing metadata and probe files from RUNNER_TEMP on Windows runners.
+runs:
+  using: composite
+  steps:
+    - name: Remove temporary Azure signing material
+      if: always() && runner.os == 'Windows'
+      shell: powershell
+      run: |
+        $ErrorActionPreference = 'Stop'
+        $materialPaths = @(
+          (Join-Path $env:RUNNER_TEMP 'azure-artifact-signing-metadata.json'),
+          (Join-Path $env:RUNNER_TEMP 'imcodes-azure-probe.exe')
+        )
+        if (-not [string]::IsNullOrWhiteSpace($env:IMCODES_AZURE_SIGNING_METADATA_PATH)) {
+          $materialPaths += $env:IMCODES_AZURE_SIGNING_METADATA_PATH
+        }
+        $uniquePaths = @($materialPaths | Select-Object -Unique)
+        $uniquePaths | ForEach-Object { Remove-Item -LiteralPath $_ -Force -ErrorAction SilentlyContinue }
+        $leftovers = @($uniquePaths | Where-Object { Test-Path -LiteralPath $_ })
+        if ($leftovers.Count -gt 0) {
+          throw 'Windows Azure signing material cleanup was incomplete.'
+        }

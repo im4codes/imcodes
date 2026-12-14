@@ -25,14 +25,19 @@ import { parseDaemonRuntimeTarget } from './daemon-runtime-artifacts.mjs';
 import {
   loadDesktopCompatibilityModule,
   loadImcodesStateDirName,
+  loadWindowsArtifactPublisherModule,
   REPO_ROOT,
   resolveDesktopInstallerVersion,
   resolveStagedNodeAbiProfile,
   stageDaemonRuntimePayload,
   writeDesktopInstallerManifest,
 } from './desktop-installer-shared.mjs';
+import {
+  buildWindowsSigningPsArgs,
+  resolveWindowsSigningConfig as resolveSharedWindowsSigningConfig,
+} from './windows-signing-config.mjs';
 
-export function renderWindowsPhaseAInstallerPs1({ version, cliWrapperContent, minVersion = '', trustedSignerSha256 = '' }) {
+export function renderWindowsPhaseAInstallerPs1({ version, cliWrapperContent, minVersion = '', trustedSignerSha256 = '', azurePublisherHelpers = '' }) {
   const wrapperB64 = Buffer.from(cliWrapperContent, 'utf8').toString('base64');
   return `param(
   [ValidateSet('Probe', 'Plan', 'PreInstall', 'PostInstall', 'InstallOpenCode', 'CleanupTmp', 'Rollback')]
@@ -2155,6 +2160,7 @@ if (Test-Path -LiteralPath $installedNodeExe -PathType Leaf) {
 if ($AllowSystemRoot -and [string]::IsNullOrWhiteSpace($IsolatedRoot)) {
   Add-UserPathEntry (Split-Path -Parent $CliWrapperPath)
 }
+${azurePublisherHelpers}
 function Ensure-WindowsReleasePublisherTrust([string]$TargetPath, [string]$ExpectedSha256) {
   if ([string]::IsNullOrWhiteSpace($TargetPath) -or -not (Test-Path -LiteralPath $TargetPath -PathType Leaf)) { return }
   $expected = ([string]$ExpectedSha256).Trim().ToLowerInvariant()
@@ -2166,6 +2172,11 @@ function Ensure-WindowsReleasePublisherTrust([string]$TargetPath, [string]$Expec
   $sig = Get-AuthenticodeSignature -LiteralPath $TargetPath
   if ($null -eq $sig.SignerCertificate) { throw 'release signer certificate is missing' }
   $signer = $sig.SignerCertificate
+  if ((Get-Command Test-ImcodesAzureArtifactSigningCert -ErrorAction SilentlyContinue) -and
+      ($sig.Status -eq [System.Management.Automation.SignatureStatus]::Valid) -and
+      (Test-ImcodesAzureArtifactSigningCert $signer)) {
+    return
+  }
   $sha = [System.Security.Cryptography.SHA256]::Create()
   try {
     $actual = [BitConverter]::ToString($sha.ComputeHash($signer.RawData)).Replace('-', '').ToLowerInvariant()
@@ -2613,33 +2624,11 @@ export function findWindowsIsccExecutable(explicitPath) {
  * Resolve and validate Windows Authenticode signing configuration, failing closed on partial or malformed inputs.
  */
 export function resolveWindowsSigningConfig(options = {}) {
-  const thumbprint = String(
-    options.signingThumbprint ?? process.env.IMCODES_WINDOWS_SIGNING_CERT_THUMBPRINT ?? '',
-  ).trim();
-  const expectedSha256 = String(
-    options.expectedSignerSha256 ?? process.env.IMCODES_WINDOWS_SIGNING_CERT_SHA256 ?? '',
-  )
-    .trim()
-    .toLowerCase();
-  const timestampUrl =
-    String(options.timestampUrl ?? process.env.IMCODES_WINDOWS_SIGNING_TIMESTAMP_URL ?? '').trim() ||
-    'http://timestamp.digicert.com';
-
-  if (Boolean(thumbprint) !== Boolean(expectedSha256)) {
-    throw new Error(
+  return resolveSharedWindowsSigningConfig(process.env, {
+    ...options,
+    pairedPfxErrorMessage:
       'Windows installer signing requires both IMCODES_WINDOWS_SIGNING_CERT_THUMBPRINT and IMCODES_WINDOWS_SIGNING_CERT_SHA256',
-    );
-  }
-  if (!thumbprint) {
-    return null;
-  }
-  if (!/^[a-f0-9]{40}$/i.test(thumbprint)) {
-    throw new Error('Windows installer signing thumbprint must be 40-char SHA-1 hex');
-  }
-  if (!/^[a-f0-9]{64}$/.test(expectedSha256)) {
-    throw new Error('Windows installer expected signer SHA-256 must be 64-char SHA-256 hex');
-  }
-  return { thumbprint, expectedSha256, timestampUrl };
+  });
 }
 
 function runWindowsSigningScript(scriptArgs) {
@@ -2690,6 +2679,7 @@ export async function buildWindowsInstaller(options) {
   mkdirSync(outDir, { recursive: true });
 
   const compat = await loadDesktopCompatibilityModule();
+  const publisherMod = await loadWindowsArtifactPublisherModule();
   const userStateDirName = await loadImcodesStateDirName();
   const cliWrapperContent = compat.renderWindowsImcodesCliWrapper({ userStateDirName });
   const trustedSignerSha256 = resolveWindowsTrustedSignerSha256(options);
@@ -2698,6 +2688,7 @@ export async function buildWindowsInstaller(options) {
     cliWrapperContent,
     minVersion: options.minVersion ?? '',
     trustedSignerSha256,
+    azurePublisherHelpers: publisherMod.buildWindowsArtifactPublisherPowerShellHelpers(),
   });
 
   const workDir = options.workDir
@@ -2801,26 +2792,21 @@ export async function buildWindowsInstaller(options) {
       execFileSync(isccExe, [`/O${outDir}`, workIssPath], { stdio: 'inherit' });
       exePath = join(outDir, `imcodes-desktop-${version}-win32-${arch}.exe`);
       if (signingConfig) {
-        runWindowsSigningScript([
-          '-Mode',
-          'Sign',
-          '-ArtifactPath',
-          exePath,
-          '-CodeSigningCertificateThumbprint',
-          signingConfig.thumbprint,
-          '-ExpectedSignerSha256',
-          signingConfig.expectedSha256,
-          '-TimestampUrl',
-          signingConfig.timestampUrl,
-        ]);
-        runWindowsSigningScript([
-          '-Mode',
-          'Verify',
-          '-ArtifactPath',
-          exePath,
-          '-ExpectedSignerSha256',
-          signingConfig.expectedSha256,
-        ]);
+        runWindowsSigningScript(
+          buildWindowsSigningPsArgs({
+            mode: 'Sign',
+            artifactPath: exePath,
+            config: signingConfig,
+          }),
+        );
+        runWindowsSigningScript(
+          buildWindowsSigningPsArgs({
+            mode: 'Verify',
+            artifactPath: exePath,
+            config: signingConfig,
+            verifyExpectedSha256: signingConfig.mode === 'pfx',
+          }),
+        );
         signed = true;
       }
       await writeDesktopInstallerManifest(exePath, {

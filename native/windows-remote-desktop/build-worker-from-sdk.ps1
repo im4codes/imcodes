@@ -5,7 +5,11 @@ param(
   [string]$VisualStudioRoot = '',
   [string]$CodeSigningCertificateThumbprint = '',
   [string]$ExpectedSignerSha256 = '',
-  [string]$CodeSigningTimestampUrl = 'http://timestamp.digicert.com',
+  [string]$CodeSigningTimestampUrl = '',
+  [ValidateSet('', 'pfx', 'azure')]
+  [string]$SigningMode = '',
+  [string]$AzureDlibPath = '',
+  [string]$AzureMetadataPath = '',
   [switch]$RequireAuthenticodeSignature,
   [switch]$RunNativeTests,
   [switch]$CompileAndTestOnly,
@@ -294,12 +298,42 @@ try {
   New-Item -ItemType Directory -Force -Path $ArtifactRoot | Out-Null
   $Artifact = Join-Path $ArtifactRoot 'imcodes-remote-desktop-worker.exe'
   Copy-Item -LiteralPath $Worker -Destination $Artifact -Force
-  if (-not [string]::IsNullOrWhiteSpace($CodeSigningCertificateThumbprint)) {
+  $AzurePublisherId = 'azure:e4fb3774-a811-4ea7-a5ff-e64fa131fd69'
+  $EffectiveSigningMode = if (-not [string]::IsNullOrWhiteSpace($SigningMode)) {
+    $SigningMode.Trim().ToLowerInvariant()
+  } elseif (-not [string]::IsNullOrWhiteSpace($env:IMCODES_WINDOWS_SIGNING_MODE)) {
+    ([string]$env:IMCODES_WINDOWS_SIGNING_MODE).Trim().ToLowerInvariant()
+  } elseif (([string]::IsNullOrWhiteSpace($CodeSigningCertificateThumbprint)) -and (
+      -not [string]::IsNullOrWhiteSpace($AzureDlibPath) -or
+      -not [string]::IsNullOrWhiteSpace($AzureMetadataPath) -or
+      -not [string]::IsNullOrWhiteSpace($env:IMCODES_AZURE_SIGNING_DLIB_PATH) -or
+      -not [string]::IsNullOrWhiteSpace($env:IMCODES_AZURE_SIGNING_METADATA_PATH))) {
+    'azure'
+  } elseif (-not [string]::IsNullOrWhiteSpace($CodeSigningCertificateThumbprint)) {
+    'pfx'
+  } else {
+    ''
+  }
+  if ($EffectiveSigningMode -eq 'azure') {
+    $WorkerTimestampUrl = if (-not [string]::IsNullOrWhiteSpace($CodeSigningTimestampUrl)) { $CodeSigningTimestampUrl } else { 'http://timestamp.acs.microsoft.com' }
+    $WorkerSignArgs = @(
+      '-Mode', 'Sign',
+      '-ArtifactPath', $Artifact,
+      '-SigningMode', 'azure',
+      '-ExpectedSignerIdentity', $AzurePublisherId,
+      '-TimestampUrl', $WorkerTimestampUrl
+    )
+    if (-not [string]::IsNullOrWhiteSpace($AzureDlibPath)) { $WorkerSignArgs += @('-AzureDlibPath', $AzureDlibPath) }
+    if (-not [string]::IsNullOrWhiteSpace($AzureMetadataPath)) { $WorkerSignArgs += @('-AzureMetadataPath', $AzureMetadataPath) }
+    & (Join-Path $RepositoryRoot 'scripts\windows-sign-release-artifact.ps1') @WorkerSignArgs
+    if ($LASTEXITCODE -ne 0) { throw 'Worker Authenticode signing failed.' }
+  } elseif (-not [string]::IsNullOrWhiteSpace($CodeSigningCertificateThumbprint)) {
+    $WorkerTimestampUrl = if (-not [string]::IsNullOrWhiteSpace($CodeSigningTimestampUrl)) { $CodeSigningTimestampUrl } else { 'http://timestamp.digicert.com' }
     & (Join-Path $RepositoryRoot 'scripts\windows-sign-release-artifact.ps1') `
       -Mode Sign -ArtifactPath $Artifact `
       -CodeSigningCertificateThumbprint $CodeSigningCertificateThumbprint `
       -ExpectedSignerSha256 $ExpectedSignerSha256 `
-      -TimestampUrl $CodeSigningTimestampUrl
+      -TimestampUrl $WorkerTimestampUrl
     if ($LASTEXITCODE -ne 0) { throw 'Worker Authenticode signing failed.' }
   }
   $Signature = Get-AuthenticodeSignature -LiteralPath $Artifact
@@ -326,7 +360,12 @@ try {
     ThirdPartyNoticesPath = $ThirdPartyNotices
     CodeSigningCertificateThumbprint = $CodeSigningCertificateThumbprint
   }
-  if (-not [string]::IsNullOrWhiteSpace($CodeSigningTimestampUrl)) {
+  if ($EffectiveSigningMode -eq 'azure') {
+    $VirtualDisplayArguments.SigningMode = 'azure'
+    if (-not [string]::IsNullOrWhiteSpace($AzureDlibPath)) { $VirtualDisplayArguments.AzureDlibPath = $AzureDlibPath }
+    if (-not [string]::IsNullOrWhiteSpace($AzureMetadataPath)) { $VirtualDisplayArguments.AzureMetadataPath = $AzureMetadataPath }
+    $VirtualDisplayArguments.CodeSigningTimestampUrl = if (-not [string]::IsNullOrWhiteSpace($CodeSigningTimestampUrl)) { $CodeSigningTimestampUrl } else { 'http://timestamp.acs.microsoft.com' }
+  } elseif (-not [string]::IsNullOrWhiteSpace($CodeSigningTimestampUrl)) {
     $VirtualDisplayArguments.CodeSigningTimestampUrl = $CodeSigningTimestampUrl
   }
   if ($RequireAuthenticodeSignature) { $VirtualDisplayArguments.RequireAuthenticodeSignature = $true }
@@ -362,6 +401,9 @@ try {
       ninja = 'not-used-sdk'
       depotTools = $DepotToolsRevision
     }
+  }
+  if ($EffectiveSigningMode -eq 'azure') {
+    $Manifest.authenticodeSignerIdentity = $AzurePublisherId
   }
   [IO.File]::WriteAllText(
     "$Artifact.manifest.json",
