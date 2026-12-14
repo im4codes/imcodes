@@ -1537,6 +1537,7 @@ describe('buildGlobalTaskFleetSnapshotPayload', () => {
     // After event retention prune wipes task_pair_events, persisted TaskPairState still preserves reworkCount & auditHistory:
     store.prune(ts + 100 * 24 * 60 * 60 * 1000);
     expect(store.listEvents('proj', taskId, 10)).toHaveLength(0);
+    const existingAfterPrune = store.getPair('proj', taskId)!;
     const storedAfterPrune = makePairState({
       taskId,
       status: 'rework',
@@ -1545,7 +1546,7 @@ describe('buildGlobalTaskFleetSnapshotPayload', () => {
       auditHistory: beforePrune.auditHistory,
       updatedAt: ts,
     });
-    store.savePair('proj', storedAfterPrune);
+    store.savePair('proj', storedAfterPrune, { expectedVersion: existingAfterPrune.version });
     const afterPrune = toGlobalTaskFleetSnapshotPair({ project: 'proj', state: storedAfterPrune });
     expect(afterPrune.reworkCount).toBe(21);
     expect(afterPrune.auditHistory).toEqual(beforePrune.auditHistory);

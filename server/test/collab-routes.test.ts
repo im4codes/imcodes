@@ -249,10 +249,13 @@ function makeCollabTestEnv() {
         return updatedKeys as T[];
       }
       if (sql.includes('FROM global_task_pair_summaries')) {
-        const ids = new Set((params[0] as string[]) ?? []);
+        const ids = Array.isArray(params[0])
+          ? new Set(params[0] as string[])
+          : new Set([String(params[0] ?? '')]);
+        const taskIdFilter = sql.includes('AND task_id = $2') ? String(params[1] ?? '') : null;
         const openOnly = sql.includes('is_terminal = FALSE');
         return tasks
-          .filter((t) => ids.has(t.server_id) && (!openOnly || !t.is_terminal))
+          .filter((t) => ids.has(t.server_id) && (!taskIdFilter || t.task_id === taskIdFilter) && (!openOnly || !t.is_terminal))
           .sort((a, b) => b.updated_at - a.updated_at) as T[];
       }
       if (sql.includes('FROM cross_server_collab_messages') && sql.includes('WHERE to_server_id = $1')) {
@@ -3207,12 +3210,19 @@ describe('cross-server collaboration routes and guards', () => {
 
   it('handles 101st task SQL lookup, non-owning pod routingHint vs genuine offline, duplicate server candidates, and full 550-char liveSummary', async () => {
     const now = Date.now();
-    const { serverId: srvSelf, token: tokSelf } = await registerServer('srv-pod-a', 'pod-a', { status: 'online', last_heartbeat_at: now });
-    const { serverId: srvRemoteOnline } = await registerServer('srv-pod-b', 'pod-b', { status: 'online', last_heartbeat_at: now });
-    const { serverId: srvDup1 } = await registerServer('srv-dup-1', 'worker-dup', { status: 'online', last_heartbeat_at: now });
-    const { serverId: srvDup2 } = await registerServer('srv-dup-2', 'worker-dup', { status: 'online', last_heartbeat_at: now });
-    const { serverId: srvDupShared } = await registerServer('srv-dup-shared', 'worker-partial', { status: 'online', last_heartbeat_at: now });
-    const { serverId: srvDupPrivate } = await registerServer('srv-dup-priv', 'worker-partial', { status: 'online', last_heartbeat_at: now });
+    const srvSelf = 'srv-pod-a';
+    const srvRemoteOnline = 'srv-pod-b';
+    const srvDup1 = 'srv-dup-1';
+    const srvDup2 = 'srv-dup-2';
+    const srvDupShared = 'srv-dup-shared';
+    const srvDupPrivate = 'srv-dup-priv';
+    const tokSelf = registerServer(ctx, { id: srvSelf, name: 'pod-a', status: 'online', heartbeatAt: now });
+    registerServer(ctx, { id: srvRemoteOnline, name: 'pod-b', status: 'online', heartbeatAt: now });
+    registerServer(ctx, { id: srvDup1, name: 'worker-dup', status: 'online', heartbeatAt: now });
+    registerServer(ctx, { id: srvDup2, name: 'worker-dup', status: 'online', heartbeatAt: now });
+    const tokDupShared = registerServer(ctx, { id: srvDupShared, name: 'worker-partial', status: 'online', heartbeatAt: now });
+    const tokDupPrivate = registerServer(ctx, { id: srvDupPrivate, name: 'worker-partial', status: 'online', heartbeatAt: now });
+    void tokDupShared;
     ctx.serverShares.push({ server_id: srvDupShared, expires_at: null });
 
     // Seed 105 newer tasks on srvSelf and the 101st+ older task on srvRemoteOnline:
@@ -3300,7 +3310,7 @@ describe('cross-server collaboration routes and guards', () => {
     });
 
     // When one duplicate is shared and only one private remains, resolves cleanly to the eligible private server:
-    const partialConn = attachMockDaemon(srvDupPrivate);
+    const partialConn = await attachMockDaemonBridge(ctx, srvDupPrivate, tokDupPrivate);
     const partialPromise = app.request('/api/collab/task?taskId=tsk_live_full&server=worker-partial', {
       headers: daemonHeaders(srvSelf, tokSelf),
     });

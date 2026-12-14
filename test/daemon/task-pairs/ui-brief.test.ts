@@ -364,19 +364,35 @@ describe('TaskPairService.getPairBriefForUi', () => {
         writer: AUD,
         marker: { verb: 'REWORK', knownVerb: 'REWORK', taskId: 'tsk_full_summary_and_burst', attrs: { blocking: 'P0', p0: String(20 - r), p1: '0' } },
         source: 'timeline',
-        turnText: `Summary: Round ${r}\n<!-- IMCODES_TASK REWORK tsk_full_summary_and_burst blocking=P0 p0=${20 - r} p1=0 -->`,
+        turnText: r === 19
+          ? `Summary: Round 19 ${'R'.repeat(530)}TAIL_REWORK_550\n<!-- IMCODES_TASK REWORK tsk_full_summary_and_burst blocking=P0 p0=1 p1=0 -->`
+          : `Summary: Round ${r}\n<!-- IMCODES_TASK REWORK tsk_full_summary_and_burst blocking=P0 p0=${20 - r} p1=0 -->`,
         eventId: `ev-fsb-rework-${r}`,
       });
     }
 
+    const briefRework = service.getPairBriefForUi('tsk_full_summary_and_burst');
+    expect(briefRework.reworkCount).toBe(19);
+    expect(briefRework.auditHistory).toHaveLength(8);
+    expect(briefRework.auditHistory?.[7]).toEqual({ round: 19, verb: 'REWORK', p0: 1, p1: 0 });
+    expect(briefRework.liveSummary).toContain('TAIL_REWORK_550');
+    const storedRework = getTaskPairStore().getPair(PROJECT, 'tsk_full_summary_and_burst')!;
+    expect(formatCollabTaskShortSummary(toGlobalTaskFleetSnapshotPair(storedRework).liveSummary)?.length).toBeLessThanOrEqual(140);
+
+    // Advance into in_audit (verdict no longer shadows live active progress), then emit 550-char active progress:
+    service.applyMarker({
+      project: PROJECT,
+      writer: EXEC,
+      marker: { verb: 'READY_FOR_AUDIT', knownVerb: 'READY_FOR_AUDIT', taskId: 'tsk_full_summary_and_burst', attrs: { path: '/tmp/dir' } },
+      source: 'timeline',
+      eventId: 'ev-fsb-ready-20',
+    });
+
     const tailProg = 'TAIL_PROGRESS_550_MARKER';
     const longProgress = `${'X'.repeat(550 - tailProg.length)}${tailProg}`;
     try {
-      timelineEmitter.emit(EXEC, 'assistant.text', { text: longProgress, streaming: false }, { ts: Date.now() + 10_000, eventId: 'ev-fsb-prog' });
+      timelineEmitter.emit(AUD, 'assistant.text', { text: longProgress, streaming: false }, { ts: Date.now() + 10_000, eventId: 'ev-fsb-prog' });
       const briefProg = service.getPairBriefForUi('tsk_full_summary_and_burst');
-      expect(briefProg.reworkCount).toBe(19);
-      expect(briefProg.auditHistory).toHaveLength(8);
-      expect(briefProg.auditHistory?.[7]).toEqual({ round: 19, verb: 'REWORK', p0: 1, p1: 0 });
       expect(briefProg.liveSummary).toBe(longProgress);
       expect(briefProg.liveSummary).toContain(tailProg);
 
@@ -400,7 +416,7 @@ describe('TaskPairService.getPairBriefForUi', () => {
       const storedBlocked = getTaskPairStore().getPair(PROJECT, 'tsk_full_summary_and_burst')!;
       expect(formatCollabTaskShortSummary(toGlobalTaskFleetSnapshotPair(storedBlocked).liveSummary)?.length).toBe(140);
     } finally {
-      timelineEmitter.forgetSession(EXEC);
+      timelineEmitter.forgetSession(AUD);
     }
   });
 });

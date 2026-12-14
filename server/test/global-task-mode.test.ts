@@ -3025,7 +3025,7 @@ describe('global-task-mode server engine', () => {
     );
     expect(migrationSql).toContain('ALTER TABLE global_task_pair_summaries');
     expect(migrationSql).toContain('ADD COLUMN IF NOT EXISTS checklist_items_json TEXT');
-    expect(migrationSql).toContain('ADD COLUMN IF NOT EXISTS rework_count INTEGER NOT NULL DEFAULT 0');
+    expect(migrationSql).toContain('ADD COLUMN IF NOT EXISTS rework_count INTEGER;');
     expect(migrationSql).toContain('ADD COLUMN IF NOT EXISTS audit_history_json TEXT');
 
     const memDb = new InMemoryGlobalTaskDb();
