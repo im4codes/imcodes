@@ -3325,6 +3325,15 @@ describe('styles.css regression contracts', () => {
       /\.machine-terminal-shell-root\s+\.machine-terminal-mobile-keyboard,\s*\.machine-terminal-session\s+\.machine-terminal-mobile-keyboard\s*\{[^}]*grid-row:\s*auto[^}]*flex:\s*0 1 auto[^}]*min-height:\s*0/,
     );
     expect(cssWithoutComments).toMatch(/\.machine-terminal-quick-btn\.is-active\s*\{[^}]*border-color:/);
+    expect(cssWithoutComments).toMatch(
+      /\.machine-terminal-shell-root\.is-mobile-keyboard-compact\s+\.machine-terminal-tabbar\s*\{[^}]*min-height:\s*28px/,
+    );
+    expect(cssWithoutComments).toMatch(
+      /\.machine-terminal-shell-root\.is-mobile-keyboard-compact\s+\.machine-terminal-toolbar,\s*\.machine-terminal-shell-root\.is-mobile-keyboard-compact\s+\.machine-terminal-quick-keys[^{]*\{[^}]*display:\s*none/,
+    );
+    expect(cssWithoutComments).toMatch(
+      /\.machine-terminal-shell-root\.is-mobile-keyboard-compact\s+\.machine-terminal-mobile-keyboard[^{]*\{[^}]*padding:\s*4px 8px/,
+    );
   });
 
   it('positions .server-icon-seq straddling the top-center border with sidebar gap clearance', () => {

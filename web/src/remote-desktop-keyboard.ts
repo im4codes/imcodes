@@ -1059,6 +1059,8 @@ export function resolveRemoteDesktopTargetPlatform(
   return null;
 }
 
+export const COMPACT_MOBILE_KEYBOARD_CONTAINER_HEIGHT_PX = 240;
+
 /**
  * Computes the max height (px) for `<MobileComputerKeyboard>` so the terminal viewport
  * above it preserves at least `minViewportHeight` even on short or IME-resized viewports.
@@ -1070,6 +1072,6 @@ export function computeMobileKeyboardMaxHeight(
 ): number {
   const minViewportHeight = Math.min(72, Math.max(48, Math.round(containerHeight * 0.25)));
   const viewportCap = Math.round(viewportHeight * 0.45);
-  const availableBudget = Math.max(40, containerHeight - reservedHeight - minViewportHeight);
-  return Math.max(40, Math.min(viewportCap, availableBudget));
+  const availableBudget = Math.max(35, containerHeight - reservedHeight - minViewportHeight);
+  return Math.max(35, Math.min(viewportCap, availableBudget));
 }

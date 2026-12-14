@@ -44,6 +44,7 @@ import {
 import { TerminalView, type TerminalTransport } from './TerminalView.js';
 import { MobileComputerKeyboard } from './MobileComputerKeyboard.js';
 import {
+  COMPACT_MOBILE_KEYBOARD_CONTAINER_HEIGHT_PX,
   computeMobileKeyboardMaxHeight,
   encodeImeEditingKeyToTerminalInput,
   encodeRemoteDesktopKeyToTerminalInput,
@@ -70,11 +71,85 @@ export interface MachineTerminalSessionProps {
   isActive: boolean;
   isMobile: boolean;
   standalone?: boolean;
+  compactMobileChrome?: boolean;
   recoveryKey?: string;
   authUserId?: string | null;
   wsFactory?: (machine: MachineListItem) => WsClient;
   onShellChange: (shell: MachineTerminalShell) => void;
   onPopOut?: () => void;
+  onMobileKeyboardControlChange?: (state: {
+    keyboardOpen: boolean;
+    readOnly: boolean;
+    paste: () => void;
+    toggleKeyboard: () => void;
+  }) => void;
+}
+
+function observeContainerResize(
+  el: HTMLElement | null,
+  onResize: () => void,
+): () => void {
+  const resizeObs = typeof ResizeObserver === 'function' ? new ResizeObserver(onResize) : null;
+  if (resizeObs && el) {
+    resizeObs.observe(el);
+  }
+  window.addEventListener('resize', onResize);
+  window.visualViewport?.addEventListener('resize', onResize);
+  return () => {
+    resizeObs?.disconnect();
+    window.removeEventListener('resize', onResize);
+    window.visualViewport?.removeEventListener('resize', onResize);
+  };
+}
+
+function MachineTerminalMobileActionButtons({
+  readOnly,
+  keyboardOpen,
+  compact = false,
+  onPaste,
+  onToggleKeyboard,
+  pasteLabel,
+  keyboardLabel,
+}: {
+  readOnly: boolean;
+  keyboardOpen: boolean;
+  compact?: boolean;
+  onPaste: () => void;
+  onToggleKeyboard: () => void;
+  pasteLabel: string;
+  keyboardLabel: string;
+}) {
+  const compactClass = compact ? ' machine-terminal-compact-btn' : '';
+  return (
+    <>
+      <button
+        type="button"
+        class={`machine-terminal-quick-btn${compactClass}`}
+        disabled={readOnly}
+        onMouseDown={(e) => e.preventDefault()}
+        onClick={onPaste}
+      >
+        {pasteLabel}
+      </button>
+      <button
+        type="button"
+        class={`machine-terminal-quick-btn${compactClass} machine-terminal-keyboard-btn${keyboardOpen ? ' is-active' : ''}`}
+        data-testid="machine-terminal-virtual-keyboard-btn"
+        disabled={readOnly}
+        aria-label={keyboardLabel}
+        aria-expanded={keyboardOpen}
+        aria-pressed={keyboardOpen}
+        onMouseDown={(e) => e.preventDefault()}
+        onPointerDown={(e) => {
+          if (e.button !== undefined && e.button !== 0) return;
+          e.preventDefault();
+        }}
+        onClick={onToggleKeyboard}
+      >
+        ⌨
+      </button>
+    </>
+  );
 }
 
 interface QuickKeyDef {
@@ -134,11 +209,13 @@ export function MachineTerminalSession({
   isActive,
   isMobile,
   standalone = false,
+  compactMobileChrome = false,
   recoveryKey,
   authUserId,
   wsFactory,
   onShellChange,
   onPopOut,
+  onMobileKeyboardControlChange,
 }: MachineTerminalSessionProps) {
   const { t } = useTranslation();
   const [generation, setGeneration] = useState(0);
@@ -150,6 +227,7 @@ export function MachineTerminalSession({
   const [errorInfo, setErrorInfo] = useState<{ code: string; message?: string } | null>(null);
   const [mobileKeyboardOpen, setMobileKeyboardOpen] = useState(false);
   const [mobileKeyboardMaxHeight, setMobileKeyboardMaxHeight] = useState<number | null>(null);
+  const [standaloneCompactKeyboard, setStandaloneCompactKeyboard] = useState(false);
   const sessionRootRef = useRef<HTMLDivElement>(null);
   const mobileKeyboardOpenRef = useRef(false);
   mobileKeyboardOpenRef.current = mobileKeyboardOpen;
@@ -1022,6 +1100,7 @@ export function MachineTerminalSession({
   // Refit xterm when switching back to an active tab or toggling the mobile virtual keyboard
   const readOnly = status !== 'open';
   const showMobileKeyboard = isMobile && mobileKeyboardOpen && !readOnly;
+  const compactChromeActive = showMobileKeyboard && Boolean(compactMobileChrome);
   const targetPlatform = resolveRemoteDesktopTargetPlatform(machine.os);
 
   useEffect(() => {
@@ -1033,13 +1112,24 @@ export function MachineTerminalSession({
   useLayoutEffect(() => {
     if (!showMobileKeyboard) {
       setMobileKeyboardMaxHeight(null);
+      setStandaloneCompactKeyboard(false);
       return;
     }
     const computeBudget = () => {
       const sessionEl = sessionRootRef.current;
       if (!sessionEl || sessionEl.clientHeight <= 0) {
         setMobileKeyboardMaxHeight(null);
+        setStandaloneCompactKeyboard(false);
         return;
+      }
+      if (standalone) {
+        const standaloneEl = sessionEl.closest('.machine-terminal-standalone');
+        const measuredStandaloneHeight = standaloneEl instanceof HTMLElement && standaloneEl.clientHeight > 0
+          ? standaloneEl.clientHeight
+          : sessionEl.clientHeight;
+        setStandaloneCompactKeyboard(
+          measuredStandaloneHeight > 0 && measuredStandaloneHeight < COMPACT_MOBILE_KEYBOARD_CONTAINER_HEIGHT_PX,
+        );
       }
       let reservedHeight = 0;
       for (const child of Array.from(sessionEl.children)) {
@@ -1058,19 +1148,8 @@ export function MachineTerminalSession({
     };
 
     computeBudget();
-    const sessionEl = sessionRootRef.current;
-    const resizeObs = typeof ResizeObserver === 'function' ? new ResizeObserver(computeBudget) : null;
-    if (resizeObs && sessionEl) {
-      resizeObs.observe(sessionEl);
-    }
-    window.addEventListener('resize', computeBudget);
-    window.visualViewport?.addEventListener('resize', computeBudget);
-    return () => {
-      resizeObs?.disconnect();
-      window.removeEventListener('resize', computeBudget);
-      window.visualViewport?.removeEventListener('resize', computeBudget);
-    };
-  }, [isActive, showMobileKeyboard]);
+    return observeContainerResize(sessionRootRef.current, computeBudget);
+  }, [isActive, showMobileKeyboard, compactChromeActive, standalone, standaloneCompactKeyboard]);
 
   useEffect(() => {
     if (!isActive) return;
@@ -1081,7 +1160,7 @@ export function MachineTerminalSession({
       }
     });
     return () => cancelAnimationFrame(raf);
-  }, [isActive, isMobile, showMobileKeyboard, mobileKeyboardMaxHeight]);
+  }, [isActive, isMobile, showMobileKeyboard, mobileKeyboardMaxHeight, compactChromeActive, standaloneCompactKeyboard]);
 
   const transport = useMemo<TerminalTransport>(() => {
     const isRenderCurrent = () => currentTerminalIdRef.current === terminalId;
@@ -1277,6 +1356,16 @@ export function MachineTerminalSession({
     return t('machine_terminal.status_error', { defaultValue: 'Error' });
   }, [status, resolvedShell, shell, pid, exitInfo, t]);
 
+  useEffect(() => {
+    if (!isActive || !onMobileKeyboardControlChange) return;
+    onMobileKeyboardControlChange({
+      keyboardOpen: showMobileKeyboard,
+      readOnly,
+      paste: () => { void handlePasteQuick(); },
+      toggleKeyboard: handleToggleMobileKeyboard,
+    });
+  }, [isActive, showMobileKeyboard, readOnly, handlePasteQuick, handleToggleMobileKeyboard, onMobileKeyboardControlChange]);
+
   const handleShellSelect = (e: Event) => {
     const next = ((e.currentTarget as HTMLSelectElement).value || 'default') as MachineTerminalShell;
     if (next !== shell) onShellChange(next);
@@ -1285,7 +1374,7 @@ export function MachineTerminalSession({
   return (
     <div
       ref={sessionRootRef}
-      class="machine-terminal-session"
+      class={`machine-terminal-session${standaloneCompactKeyboard ? ' is-standalone-compact-keyboard' : ''}`}
       style={{ display: isActive ? 'flex' : 'none' }}
       data-testid={`machine-terminal-session-${machine.serverId}`}
     >
@@ -1405,7 +1494,7 @@ export function MachineTerminalSession({
         />
       </div>
 
-      {isMobile && (
+      {isMobile && !compactChromeActive && (
         <div class="machine-terminal-quick-keys" data-testid="machine-terminal-quick-keys">
           {!showMobileKeyboard && MOBILE_QUICK_KEYS.map((item) => (
             <button
@@ -1419,32 +1508,15 @@ export function MachineTerminalSession({
               {item.labelKey ? t(item.labelKey, { defaultValue: item.fallbackLabel }) : item.fallbackLabel}
             </button>
           ))}
-          <button
-            type="button"
-            class="machine-terminal-quick-btn"
-            disabled={readOnly}
-            onMouseDown={(e) => e.preventDefault()}
-            onClick={() => { void handlePasteQuick(); }}
-          >
-            {t('machine_terminal.paste', { defaultValue: 'Paste' })}
-          </button>
-          <button
-            type="button"
-            class={`machine-terminal-quick-btn machine-terminal-keyboard-btn${showMobileKeyboard ? ' is-active' : ''}`}
-            data-testid="machine-terminal-virtual-keyboard-btn"
-            disabled={readOnly}
-            aria-label={t('machine_terminal.focus_keyboard', { defaultValue: 'Keyboard' })}
-            aria-expanded={showMobileKeyboard}
-            aria-pressed={showMobileKeyboard}
-            onMouseDown={(e) => e.preventDefault()}
-            onPointerDown={(e) => {
-              if (e.button !== undefined && e.button !== 0) return;
-              e.preventDefault();
-            }}
-            onClick={handleToggleMobileKeyboard}
-          >
-            ⌨
-          </button>
+          <MachineTerminalMobileActionButtons
+            readOnly={readOnly}
+            keyboardOpen={showMobileKeyboard}
+            compact={standaloneCompactKeyboard}
+            onPaste={() => { void handlePasteQuick(); }}
+            onToggleKeyboard={handleToggleMobileKeyboard}
+            pasteLabel={t('machine_terminal.paste', { defaultValue: 'Paste' })}
+            keyboardLabel={t('machine_terminal.focus_keyboard', { defaultValue: 'Keyboard' })}
+          />
         </div>
       )}
 
@@ -1512,6 +1584,14 @@ export function MachineTerminalPanel({
   const minimizeOriginRef = useRef<RemoteDesktopMinimizeOrigin | null>(null);
   const [pickerOpen, setPickerOpen] = useState(false);
   const addButtonRef = useRef<HTMLButtonElement>(null);
+  const shellRootRef = useRef<HTMLDivElement>(null);
+  const [shellAvailableHeight, setShellAvailableHeight] = useState(0);
+  const [activeTabControl, setActiveTabControl] = useState<{
+    tabId: string;
+    keyboardOpen: boolean;
+    readOnly: boolean;
+  } | null>(null);
+  const activeMobileActionsRef = useRef<{ paste: () => void; toggleKeyboard: () => void } | null>(null);
 
   useEffect(() => subscribeDeviceLayoutChange(() => {
     setIsMobile(isMobileDevice());
@@ -1523,16 +1603,37 @@ export function MachineTerminalPanel({
     }
   }, [tabs.length, onSelectMachine]);
 
+  useLayoutEffect(() => {
+    if (!isMobile || tabs.length === 0) {
+      setShellAvailableHeight(0);
+      return;
+    }
+    const measure = () => {
+      const next = shellRootRef.current?.clientHeight ?? 0;
+      setShellAvailableHeight((prev) => (prev === next ? prev : next));
+    };
+    measure();
+    return observeContainerResize(shellRootRef.current, measure);
+  }, [isMobile, tabs.length]);
+
   if (tabs.length === 0) return null;
 
   const activeTab = tabs.find((tab) => tab.tabId === activeTabId) ?? tabs[0]!;
+  const activeControlForTab = activeTabControl?.tabId === activeTab.tabId ? activeTabControl : null;
+  const isCompactMobileKeyboard = isMobile
+    && Boolean(activeControlForTab?.keyboardOpen && !activeControlForTab.readOnly)
+    && shellAvailableHeight > 0
+    && shellAvailableHeight < COMPACT_MOBILE_KEYBOARD_CONTAINER_HEIGHT_PX;
   const panelTitle = tabs.length === 1
     ? `${activeTab.machine.displayName} — ${t('machine_terminal.title', { defaultValue: 'Terminal' })}`
     : `${t('machine_terminal.title', { defaultValue: 'Terminal' })} (${tabs.length})`;
   const showTabbar = tabs.length > 1 || isMobile || Boolean(onSelectMachine);
 
   const body = (
-    <div class="machine-terminal-shell-root">
+    <div
+      ref={shellRootRef}
+      class={`machine-terminal-shell-root${isCompactMobileKeyboard ? ' is-mobile-keyboard-compact' : ''}`}
+    >
       {showTabbar && (
         <div class="machine-terminal-tabbar" data-testid="machine-terminal-tabbar">
           <div class="machine-terminal-tabs">
@@ -1582,6 +1683,19 @@ export function MachineTerminalPanel({
               </svg>
             </button>
           )}
+          {isCompactMobileKeyboard && (
+            <div class="machine-terminal-compact-actions" data-testid="machine-terminal-compact-actions">
+              <MachineTerminalMobileActionButtons
+                readOnly={Boolean(activeControlForTab?.readOnly)}
+                keyboardOpen={true}
+                compact={true}
+                onPaste={() => activeMobileActionsRef.current?.paste()}
+                onToggleKeyboard={() => activeMobileActionsRef.current?.toggleKeyboard()}
+                pasteLabel={t('machine_terminal.paste', { defaultValue: 'Paste' })}
+                keyboardLabel={t('machine_terminal.focus_keyboard', { defaultValue: 'Keyboard' })}
+              />
+            </div>
+          )}
           {isMobile && (
             <button
               type="button"
@@ -1625,11 +1739,25 @@ export function MachineTerminalPanel({
             shell={tab.shell}
             isActive={tab.tabId === activeTab.tabId}
             isMobile={isMobile}
+            compactMobileChrome={isCompactMobileKeyboard && tab.tabId === activeTab.tabId}
             recoveryKey={tab.tabId}
             authUserId={authUserId}
             wsFactory={wsFactory}
             onShellChange={(shell) => onChangeShell(tab.tabId, shell)}
             onPopOut={() => onCloseTab(tab.tabId)}
+            onMobileKeyboardControlChange={(state) => {
+              activeMobileActionsRef.current = {
+                paste: state.paste,
+                toggleKeyboard: state.toggleKeyboard,
+              };
+              setActiveTabControl((prev) => (
+                prev?.tabId === tab.tabId
+                && prev.keyboardOpen === state.keyboardOpen
+                && prev.readOnly === state.readOnly
+                  ? prev
+                  : { tabId: tab.tabId, keyboardOpen: state.keyboardOpen, readOnly: state.readOnly }
+              ));
+            }}
           />
         ))}
       </div>

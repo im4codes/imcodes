@@ -36039,6 +36039,76 @@ html.pro-unlocked .settings-page-root::-webkit-scrollbar-thumb:hover {
   min-height: 0;
 }
 
+.machine-terminal-compact-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-left: auto;
+  flex-shrink: 0;
+}
+
+.machine-terminal-compact-btn {
+  min-height: 24px;
+  padding: 0 7px;
+  font-size: 11px;
+}
+
+.machine-terminal-shell-root.is-mobile-keyboard-compact .machine-terminal-tabbar {
+  min-height: 28px;
+  padding: 2px 8px;
+  gap: 4px;
+}
+
+.machine-terminal-shell-root.is-mobile-keyboard-compact .machine-terminal-tab-btn {
+  padding: 3px 5px 3px 7px;
+  font-size: 11px;
+}
+
+.machine-terminal-shell-root.is-mobile-keyboard-compact .machine-terminal-tab-add,
+.machine-terminal-shell-root.is-mobile-keyboard-compact .machine-terminal-mobile-close {
+  width: 24px;
+  height: 24px;
+}
+
+.machine-terminal-shell-root.is-mobile-keyboard-compact .machine-terminal-mobile-close {
+  margin-left: 0;
+}
+
+.machine-terminal-shell-root.is-mobile-keyboard-compact .machine-terminal-toolbar,
+.machine-terminal-shell-root.is-mobile-keyboard-compact .machine-terminal-quick-keys,
+.machine-terminal-standalone:has(.machine-terminal-session.is-standalone-compact-keyboard) .machine-terminal-standalone-header,
+.machine-terminal-session.is-standalone-compact-keyboard .machine-terminal-toolbar {
+  display: none;
+}
+
+.machine-terminal-session.is-standalone-compact-keyboard .machine-terminal-quick-keys {
+  padding: 2px 8px;
+  gap: 4px;
+}
+
+.machine-terminal-shell-root.is-mobile-keyboard-compact .machine-terminal-mobile-keyboard,
+.machine-terminal-session.is-standalone-compact-keyboard .machine-terminal-mobile-keyboard {
+  padding: 4px 8px;
+  gap: 4px;
+}
+
+.machine-terminal-shell-root.is-mobile-keyboard-compact .remote-desktop-mobile-keyboard-head button,
+.machine-terminal-shell-root.is-mobile-keyboard-compact .remote-desktop-mobile-keyboard-tabs button,
+.machine-terminal-session.is-standalone-compact-keyboard .remote-desktop-mobile-keyboard-head button,
+.machine-terminal-session.is-standalone-compact-keyboard .remote-desktop-mobile-keyboard-tabs button {
+  height: 26px;
+  padding-top: 2px;
+  padding-bottom: 2px;
+  font-size: 12px;
+}
+
+.machine-terminal-shell-root.is-mobile-keyboard-compact .remote-desktop-mobile-keyboard-head > button,
+.machine-terminal-session.is-standalone-compact-keyboard .remote-desktop-mobile-keyboard-head > button {
+  width: 26px;
+  flex: 0 0 26px;
+  font-size: 16px;
+}
+
 .machine-terminal-standalone-state {
   margin: auto;
   max-width: 420px;

@@ -718,6 +718,6 @@ describe('encodeRemoteDesktopKeyToTerminalInput', () => {
     // Preserves min viewport height on short screens and caps at 45% of visual viewport on tall ones
     expect(computeMobileKeyboardMaxHeight(800, 76, 800)).toBe(360);
     expect(computeMobileKeyboardMaxHeight(300, 76, 800)).toBe(152);
-    expect(computeMobileKeyboardMaxHeight(140, 80, 300)).toBe(40);
+    expect(computeMobileKeyboardMaxHeight(140, 80, 300)).toBe(35);
   });
 });

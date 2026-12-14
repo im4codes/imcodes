@@ -2218,4 +2218,96 @@ describe('MachineTerminalPanel', () => {
       window.cancelAnimationFrame = origCaf;
     }
   });
+
+  it('switches into compact mobile-keyboard chrome when visible height shrinks below 240px and restores normal layout when height recovers', async () => {
+    mockIsMobile = true;
+    let mockShellHeight = 320;
+    const origClientHeight = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'clientHeight');
+    Object.defineProperty(HTMLElement.prototype, 'clientHeight', {
+      configurable: true,
+      get() {
+        if ((this as HTMLElement).classList?.contains('machine-terminal-shell-root')) {
+          return mockShellHeight;
+        }
+        return origClientHeight?.get ? origClientHeight.get.call(this) : 0;
+      },
+    });
+
+    const fakeWs = createFakeWs();
+    const noop = vi.fn();
+    try {
+      const view = render(
+        <MachineTerminalPanel
+          tabs={[{ tabId: 'tab-c', machine: makeMachine('srv-c', 'Compact Box'), shell: 'bash' }]}
+          activeTabId="tab-c"
+          onSelectTab={noop}
+          onCloseTab={noop}
+          onChangeShell={noop}
+          onClosePanel={noop}
+          wsFactory={() => fakeWs as unknown as WsClient}
+        />,
+      );
+
+      await waitFor(() => expect(fakeWs.openMachineTerminal).toHaveBeenCalledTimes(1));
+      const openCall = fakeWs.openMachineTerminal.mock.calls[0][0] as { terminalId: string };
+      act(() => {
+        fakeWs.emitMachineEvent(openCall.terminalId, {
+          type: MACHINE_TERMINAL_MSG.OPENED,
+          terminalId: openCall.terminalId,
+          shell: 'bash',
+          cols: 80,
+          rows: 24,
+        });
+      });
+
+      const rootEl = view.container.querySelector('.machine-terminal-shell-root') as HTMLElement;
+      expect(rootEl.classList.contains('is-mobile-keyboard-compact')).toBe(false);
+
+      // Open keyboard at 320px height -> still normal mode
+      act(() => {
+        screen.getByTestId('machine-terminal-virtual-keyboard-btn').click();
+      });
+      expect(rootEl.classList.contains('is-mobile-keyboard-compact')).toBe(false);
+      expect(screen.queryByTestId('machine-terminal-compact-actions')).toBeNull();
+      expect(screen.getByTestId('machine-terminal-quick-keys')).toBeTruthy();
+
+      // Shrink height to 120px (e.g. 568x320 with --kbh: 200px) -> compact mode moves Paste + ⌨ to tabbar and hides quick-keys row
+      mockShellHeight = 120;
+      act(() => {
+        window.dispatchEvent(new Event('resize'));
+      });
+      expect(rootEl.classList.contains('is-mobile-keyboard-compact')).toBe(true);
+      expect(screen.getByTestId('machine-terminal-compact-actions')).toBeTruthy();
+      expect(screen.queryByTestId('machine-terminal-quick-keys')).toBeNull();
+
+      // Clicking compact ⌨ button closes MobileComputerKeyboard and exits compact mode cleanly
+      act(() => {
+        screen.getByTestId('machine-terminal-virtual-keyboard-btn').click();
+      });
+      expect(rootEl.classList.contains('is-mobile-keyboard-compact')).toBe(false);
+      expect(view.container.querySelector('.machine-terminal-mobile-keyboard')).toBeNull();
+      expect(screen.getByTestId('machine-terminal-quick-keys')).toBeTruthy();
+
+      // Re-open keyboard in compact mode, then restore portrait height -> restores normal quick-keys layout automatically
+      act(() => {
+        screen.getByTestId('machine-terminal-virtual-keyboard-btn').click();
+      });
+      expect(rootEl.classList.contains('is-mobile-keyboard-compact')).toBe(true);
+      mockShellHeight = 509;
+      act(() => {
+        window.dispatchEvent(new Event('resize'));
+      });
+      expect(rootEl.classList.contains('is-mobile-keyboard-compact')).toBe(false);
+      expect(screen.getByTestId('machine-terminal-quick-keys')).toBeTruthy();
+      expect(view.container.querySelector('.machine-terminal-mobile-keyboard')).toBeTruthy();
+
+      view.unmount();
+    } finally {
+      if (origClientHeight) {
+        Object.defineProperty(HTMLElement.prototype, 'clientHeight', origClientHeight);
+      } else {
+        delete (HTMLElement.prototype as { clientHeight?: number }).clientHeight;
+      }
+    }
+  });
 });
