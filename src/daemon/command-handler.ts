@@ -785,6 +785,7 @@ const TIMELINE_HISTORY_TRANSIENT_REASONS = new Set<string>([
   TIMELINE_HISTORY_ERROR_REASONS.DEADLINE_EXCEEDED,
   TIMELINE_HISTORY_ERROR_REASONS.QUEUE_FULL,
 ]);
+const RECOVER_ASYNC_QUESTION_RETRY_DELAYS_MS: readonly number[] = [200, 400];
 const askAnswerLedger = new AskAnswerLedger();
 if (typeof (timelineEmitter as { on?: (cb: (e: { eventId?: string; type?: string; sessionId?: string; payload?: Record<string, unknown> }) => void) => unknown }).on === 'function') {
   timelineEmitter.on((event) => {
@@ -10354,8 +10355,6 @@ async function handleAskAnswer(cmd: Record<string, unknown>, serverLink: ServerL
     fail(ASK_ANSWER_ACK_ERRORS.DELIVERY_FAILED);
   }
 }
-
-const RECOVER_ASYNC_QUESTION_RETRY_DELAYS_MS: readonly number[] = [200, 400];
 
 type RecoverPersistedAsyncQuestionResult =
   | { status: 'ok'; prompt: string }
