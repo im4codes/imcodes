@@ -4,6 +4,7 @@
 import { cleanup, fireEvent, render, waitFor } from '@testing-library/preact';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AGENT_AVAILABILITY_MSG, AGENT_INSTALL_STAGE, AGENT_INSTALL_STATUS } from '@shared/agent-availability.js';
+import { MSG_DAEMON_OFFLINE, MSG_DAEMON_ONLINE } from '@shared/ack-protocol.js';
 import { AGY_DEFAULT_MODEL_ID, AGY_SDK_PROVIDER_ID } from '@shared/agy-agent.js';
 import { CC_PRESET_MSG, CUSTOM_PROVIDER_SDK_AGENT_TYPES } from '@shared/cc-presets.js';
 import { ApiError } from '../src/api.js';
@@ -2363,6 +2364,193 @@ describe('QuickSdkModelMenu inside SessionControls', () => {
       const kimiBtn = document.body.querySelector('[data-sdk-id="kimi-sdk"]') as HTMLButtonElement;
       expect(kimiBtn.disabled).toBe(true);
       expect(document.body.querySelector('[data-testid="quick-sdk-install-kimi-sdk"]')).toBeNull();
+    });
+  });
+
+  it('recovers from clock skew (+60s), rejected/offline sends, lost terminals across reconnect or menu reopen, and revokes stale install states on legacy or installable=false RESULT', async () => {
+    const { container, ws, unmount } = renderSessionControls({ agentType: 'claude-code-sdk' });
+    fireEvent.click(container.querySelector('[data-testid="session-model-trigger"]') as HTMLButtonElement);
+
+    // 1. Simulate browser clock 60 seconds ahead of daemon when clicking Install
+    const nowSpy = vi.spyOn(Date, 'now').mockReturnValue(1_800_060_000);
+    ws.emitMessage({
+      type: AGENT_AVAILABILITY_MSG.RESULT,
+      checkedAt: 1_800_000_000,
+      agents: {
+        'claude-code-sdk': { installed: true, installable: true },
+        'kimi-sdk': { installed: false, installable: true, reason: 'kimi CLI not found' },
+        'qwen': { installed: false, installable: true, reason: 'qwen CLI not found' },
+      },
+    });
+
+    await waitFor(() => {
+      expect(document.body.querySelector('[data-testid="quick-sdk-install-kimi-sdk"]')).not.toBeNull();
+    });
+
+    fireEvent.click(document.body.querySelector('[data-testid="quick-sdk-install-kimi-sdk"]') as HTMLButtonElement);
+    expect(document.body.querySelector('[data-testid="quick-sdk-install-progress-kimi-sdk"]')).not.toBeNull();
+
+    // Daemon clock is 60s behind browser clock and returns failure 5s later: must NOT be dropped!
+    ws.emitMessage({
+      type: AGENT_AVAILABILITY_MSG.INSTALL_PROGRESS,
+      agentId: 'kimi-sdk',
+      status: AGENT_INSTALL_STATUS.FAILED,
+      stage: AGENT_INSTALL_STAGE.FAILED,
+      error: 'network down',
+      updatedAt: 1_800_000_005,
+    });
+
+    await waitFor(() => {
+      const retry = document.body.querySelector('[data-testid="quick-sdk-install-kimi-sdk"]') as HTMLButtonElement;
+      expect(retry?.classList.contains('is-retry')).toBe(true);
+      expect(retry?.title).toBe('network down');
+    });
+
+    // 2. Capability revocation: switching to legacy daemon (installable omitted) OR explicit installable=false clears Retry UI
+    ws.emitMessage({
+      type: AGENT_AVAILABILITY_MSG.RESULT,
+      checkedAt: 1_800_000_010,
+      agents: {
+        'claude-code-sdk': { installed: true, installable: true },
+        'kimi-sdk': { installed: false },
+        'qwen': { installed: false, installable: false },
+      },
+    });
+
+    await waitFor(() => {
+      expect(document.body.querySelector('[data-testid="quick-sdk-install-kimi-sdk"]')).toBeNull();
+      expect(document.body.querySelector('[data-testid="quick-sdk-install-qwen"]')).toBeNull();
+    });
+
+    // 3. Re-enable capability, click Install while disconnected send returns false -> immediate Retry
+    ws.emitMessage({
+      type: AGENT_AVAILABILITY_MSG.RESULT,
+      checkedAt: 1_800_000_020,
+      agents: {
+        'claude-code-sdk': { installed: true, installable: true },
+        'kimi-sdk': { installed: false, installable: true },
+      },
+    });
+    await waitFor(() => {
+      expect(document.body.querySelector('[data-testid="quick-sdk-install-kimi-sdk"]')).not.toBeNull();
+    });
+    ws.installAgent.mockReturnValueOnce(false);
+    fireEvent.click(document.body.querySelector('[data-testid="quick-sdk-install-kimi-sdk"]') as HTMLButtonElement);
+    await waitFor(() => {
+      expect(document.body.querySelector('[data-testid="quick-sdk-install-kimi-sdk"]')?.classList.contains('is-retry')).toBe(true);
+    });
+
+    // 4. Bridge authorization/validation rejection while unacked -> immediate Retry
+    fireEvent.click(document.body.querySelector('[data-testid="quick-sdk-install-kimi-sdk"]') as HTMLButtonElement);
+    ws.emitMessage({
+      type: 'error',
+      code: 'unauthorized',
+      originalType: AGENT_AVAILABILITY_MSG.INSTALL,
+    });
+    await waitFor(() => {
+      const retry = document.body.querySelector('[data-testid="quick-sdk-install-kimi-sdk"]') as HTMLButtonElement;
+      expect(retry?.classList.contains('is-retry')).toBe(true);
+      expect(retry?.title).toBe('unauthorized');
+    });
+
+    // 5. Lost terminal event across disconnect + reconnect: recovers to Retry when RESULT reports still uninstalled with no running snapshot
+    fireEvent.click(document.body.querySelector('[data-testid="quick-sdk-install-kimi-sdk"]') as HTMLButtonElement);
+    ws.emitMessage({
+      type: AGENT_AVAILABILITY_MSG.INSTALL_PROGRESS,
+      agentId: 'kimi-sdk',
+      status: AGENT_INSTALL_STATUS.RUNNING,
+      stage: AGENT_INSTALL_STAGE.DOWNLOADING,
+      percent: 30,
+      updatedAt: 1_800_000_030,
+    });
+    await waitFor(() => {
+      expect(document.body.querySelector('[data-testid="quick-sdk-install-progress-kimi-sdk"]')?.textContent).toBe('30%');
+    });
+
+    const detectBeforeReconnect = ws.detectAgents.mock.calls.length;
+    ws.emitMessage({ type: MSG_DAEMON_OFFLINE });
+    ws.emitMessage({ type: MSG_DAEMON_ONLINE });
+    await waitFor(() => {
+      expect(ws.detectAgents.mock.calls.length).toBeGreaterThan(detectBeforeReconnect);
+    });
+    expect(ws.detectAgents).toHaveBeenLastCalledWith(true);
+
+    // Daemon sends RESULT without any running snapshot for kimi-sdk -> stuck running transitions to Retry!
+    ws.emitMessage({
+      type: AGENT_AVAILABILITY_MSG.RESULT,
+      checkedAt: 1_800_000_040,
+      agents: {
+        'claude-code-sdk': { installed: true, installable: true },
+        'kimi-sdk': { installed: false, installable: true },
+      },
+    });
+    await waitFor(() => {
+      expect(document.body.querySelector('[data-testid="quick-sdk-install-kimi-sdk"]')?.classList.contains('is-retry')).toBe(true);
+    });
+
+    // 6. Close menu with active install, reopen menu -> triggers reconcile DETECT and shows replayed second-client snapshot!
+    fireEvent.click(document.body.querySelector('[data-testid="quick-sdk-install-kimi-sdk"]') as HTMLButtonElement);
+    ws.emitMessage({
+      type: AGENT_AVAILABILITY_MSG.INSTALL_PROGRESS,
+      agentId: 'kimi-sdk',
+      status: AGENT_INSTALL_STATUS.RUNNING,
+      stage: AGENT_INSTALL_STAGE.DOWNLOADING,
+      percent: 55,
+      updatedAt: 1_800_000_050,
+    });
+    unmount();
+
+    const detectBeforeReopen = ws.detectAgents.mock.calls.length;
+    const reopened = renderSessionControls({ agentType: 'claude-code-sdk' }, { ws });
+    fireEvent.click(reopened.container.querySelector('[data-testid="session-model-trigger"]') as HTMLButtonElement);
+    await waitFor(() => {
+      expect(ws.detectAgents.mock.calls.length).toBeGreaterThan(detectBeforeReopen);
+    });
+    // Daemon replays running snapshot (e.g. 65%) then RESULT -> menu keeps live 65% progress bar!
+    ws.emitMessage({
+      type: AGENT_AVAILABILITY_MSG.INSTALL_PROGRESS,
+      agentId: 'kimi-sdk',
+      status: AGENT_INSTALL_STATUS.RUNNING,
+      stage: AGENT_INSTALL_STAGE.DOWNLOADING,
+      percent: 65,
+      updatedAt: 1_800_000_060,
+    });
+    ws.emitMessage({
+      type: AGENT_AVAILABILITY_MSG.RESULT,
+      checkedAt: 1_800_000_061,
+      agents: {
+        'claude-code-sdk': { installed: true, installable: true },
+        'kimi-sdk': { installed: false, installable: true },
+      },
+    });
+    await waitFor(() => {
+      expect(document.body.querySelector('[data-testid="quick-sdk-install-progress-kimi-sdk"]')?.textContent).toBe('65%');
+    });
+
+    nowSpy.mockRestore();
+  });
+
+  it('recovers unacked pending installs to FAILED after bounded ackTimeoutMs when terminal or ack frames are dropped', async () => {
+    const { useAgentAvailability } = await import('../src/hooks/useAgentAvailability.js');
+    const ws = makeWs();
+    let hookApi: ReturnType<typeof useAgentAvailability> | null = null;
+    function Harness() {
+      hookApi = useAgentAvailability(ws, { ackTimeoutMs: 40 });
+      return null;
+    }
+    render(<Harness />);
+    ws.emitMessage({
+      type: AGENT_AVAILABILITY_MSG.RESULT,
+      checkedAt: Date.now(),
+      agents: { 'kimi-sdk': { installed: false, installable: true } },
+    });
+    await waitFor(() => expect(hookApi?.availability?.['kimi-sdk']?.installable).toBe(true));
+
+    hookApi!.installAgent('kimi-sdk');
+    expect(hookApi!.installStates['kimi-sdk']?.status).toBe(AGENT_INSTALL_STATUS.RUNNING);
+
+    await waitFor(() => {
+      expect(hookApi!.installStates['kimi-sdk']?.status).toBe(AGENT_INSTALL_STATUS.FAILED);
     });
   });
 });

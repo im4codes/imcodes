@@ -643,7 +643,7 @@ export function QuickSdkModelMenu({
                 const installState = installStates[choice.id];
                 const canShowInstall = isUnavailable
                   && !isShareSession
-                  && (availability?.installable === true || installState !== undefined);
+                  && availability?.installable === true;
                 const tooltip = isUnavailable
                   ? `${label} — ${t('new_session.agent_not_installed_hint')}${unavailableReason ? `: ${unavailableReason}` : ''}`
                   : label;

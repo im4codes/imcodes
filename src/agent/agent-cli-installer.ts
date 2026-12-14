@@ -28,12 +28,22 @@ import {
   installAgyCli,
   installClaudeCli,
   installCodexCli,
+  isAgentCliOptedOut,
+  resolveAgyManifestPlatform,
+  resolveClaudePlatformPackage,
+  resolveCodexPlatformSuffix,
   type InstallSingleCliOptions,
 } from '../node/install-default-agent-clis.js';
-import { installOpenCodeCli, type InstallOpenCodeOptions } from '../node/install-opencode-cli.js';
+import {
+  installOpenCodeCli,
+  isOpenCodeOptedOut,
+  resolveOpenCodePlatformPackage,
+  type InstallOpenCodeOptions,
+} from '../node/install-opencode-cli.js';
 import { killProcessTree } from '../util/kill-process-tree.js';
 import { DSH_SUPPORTED_PACKAGE } from './providers/deepseek-harness/runtime.js';
 import { PI_SUPPORTED_PACKAGE } from './providers/pi/runtime.js';
+import { getNpmUserPrefixDir } from './transport-paths.js';
 
 const DEFAULT_COMMAND_TIMEOUT_MS = 5 * 60_000;
 const DEFAULT_SCRIPT_DOWNLOAD_TIMEOUT_MS = 30_000;
@@ -68,6 +78,8 @@ export interface CommandRunResult {
 
 export interface AgentCliInstallerDeps {
   platform: NodeJS.Platform;
+  arch: string;
+  isMusl?: boolean;
   env: NodeJS.ProcessEnv;
   homeDir: string;
   fetchImpl: typeof fetch;
@@ -103,22 +115,72 @@ export function __resetAgentCliInstallerForTests(): void {
   inFlightInstalls.clear();
 }
 
+/** Snapshot of currently running installs for reconnect / late-subscriber sync. */
+export function getInFlightInstallProgressSnapshots(): SessionInstallAgentProgressMessage[] {
+  return [...inFlightInstalls.values()].map((entry) => ({ ...entry.latest }));
+}
+
+export interface AgentInstallTargetOptions {
+  platform?: NodeJS.Platform;
+  arch?: string;
+  isMusl?: boolean;
+  env?: NodeJS.ProcessEnv;
+}
+
+function normalizeInstallTargetOptions(
+  platformOrOpts: NodeJS.Platform | AgentInstallTargetOptions = {},
+): Required<Pick<AgentInstallTargetOptions, 'platform' | 'arch' | 'env'>> & { isMusl?: boolean } {
+  if (typeof platformOrOpts === 'string') {
+    return {
+      platform: platformOrOpts,
+      arch: process.arch,
+      env: process.env,
+    };
+  }
+  return {
+    platform: platformOrOpts.platform ?? process.platform,
+    arch: platformOrOpts.arch ?? process.arch,
+    ...(platformOrOpts.isMusl !== undefined ? { isMusl: platformOrOpts.isMusl } : {}),
+    env: platformOrOpts.env ?? process.env,
+  };
+}
+
 export function resolveAgentInstallPlan(
   agentId: SessionAgentType,
-  platform: NodeJS.Platform = process.platform,
+  platformOrOpts: NodeJS.Platform | AgentInstallTargetOptions = process.platform,
 ): InstallPlanKind {
+  const { platform, arch, isMusl, env } = normalizeInstallTargetOptions(platformOrOpts);
+  if (platform !== 'darwin' && platform !== 'linux' && platform !== 'win32') {
+    return { kind: 'unsupported' };
+  }
   switch (agentId) {
     case AGY_SDK_PROVIDER_ID:
+      if (isAgentCliOptedOut('IMCODES_SKIP_AGY', { env }) || !resolveAgyManifestPlatform({ platform, arch, isMusl })) {
+        return { kind: 'unsupported' };
+      }
       return { kind: 'builtin', tool: 'agy' };
     case 'codex-sdk':
     case 'codex':
+      if (isAgentCliOptedOut('IMCODES_SKIP_CODEX', { env }) || !resolveCodexPlatformSuffix({ platform, arch })) {
+        return { kind: 'unsupported' };
+      }
       return { kind: 'builtin', tool: 'codex' };
     case 'claude-code-sdk':
     case CLAUDE_CODE_CLI_SDK_AGENT_TYPE:
     case 'claude-code':
+      if (isAgentCliOptedOut('IMCODES_SKIP_CLAUDE', { env }) || !resolveClaudePlatformPackage({ platform, arch, isMusl })) {
+        return { kind: 'unsupported' };
+      }
       return { kind: 'builtin', tool: 'claude' };
     case 'opencode-sdk':
     case 'opencode':
+      if (
+        parseBooleanEnv(env.IMCODES_SKIP_AGENT_CLIS)
+        || isOpenCodeOptedOut({ env })
+        || !resolveOpenCodePlatformPackage({ platform, arch, isMusl })
+      ) {
+        return { kind: 'unsupported' };
+      }
       return { kind: 'builtin', tool: 'opencode' };
     case 'kimi-sdk':
       return {
@@ -170,25 +232,28 @@ export function resolveAgentInstallPlan(
 
 export function isAgentInstallable(
   agentId: SessionAgentType,
-  platform: NodeJS.Platform = process.platform,
+  platformOrOpts: NodeJS.Platform | AgentInstallTargetOptions = process.platform,
 ): boolean {
-  if (platform !== 'darwin' && platform !== 'linux' && platform !== 'win32') {
-    return false;
-  }
-  return resolveAgentInstallPlan(agentId, platform).kind !== 'unsupported';
+  return resolveAgentInstallPlan(agentId, platformOrOpts).kind !== 'unsupported';
 }
 
 export function sanitizeInstallError(raw: unknown): string {
   const rawStr = raw instanceof Error ? raw.message : typeof raw === 'string' ? raw : String(raw ?? '');
   let cleaned = rawStr
-    // Strip URL query strings and userinfo credentials before anything else
-    .replace(/(https?:\/\/)([^/\s:@]+:[^/\s@]+@)?([^\s?#]+)\?[^\s"']*/gi, '$1$3')
+    // Strip URL userinfo credentials regardless of whether query/fragment exists
+    .replace(/(https?:\/\/)[^/\s@"'`]+@/gi, '$1[REDACTED]@')
+    // Strip URL query strings and fragments
+    .replace(/(https?:\/\/[^\s?#'"`]+)[?#][^\s"'`]*/gi, '$1')
     // Strip Authorization headers / Bearer tokens
     .replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+/gi, '$1 [REDACTED]')
     // Strip well-known API key/token prefixes
     .replace(/\b(?:sk|xai|ghp|gho|github_pat|glpat|npm|AIza|AKIA)[A-Za-z0-9_-]{8,}\b/g, '[REDACTED]')
-    // Strip env-style secret assignments
-    .replace(/\b([A-Z0-9_]*(?:TOKEN|KEY|SECRET|PASSWORD|PASS|AUTH)[A-Z0-9_]*)=([^\s"'`;]+)/gi, '$1=[REDACTED]')
+    // Strip CLI flags passing secrets (both `--flag=secret` and `--flag "secret"`)
+    .replace(/(--?(?:token|api[-_]?key|secret|password|auth(?:[-_]?token)?))(?:=|\s+)(?:"(?:[^"\\]|\\.)*"|'[^']*'|[^\s"'`;]+)/gi, '$1=[REDACTED]')
+    // Strip env-style secret assignments (double-quoted, single-quoted, and unquoted)
+    .replace(/\b([A-Z0-9_]*(?:TOKEN|KEY|SECRET|PASSWORD|PASS|AUTH|CREDENTIAL)[A-Z0-9_]*)\s*=\s*"(?:[^"\\]|\\.)*"/gi, '$1=[REDACTED]')
+    .replace(/\b([A-Z0-9_]*(?:TOKEN|KEY|SECRET|PASSWORD|PASS|AUTH|CREDENTIAL)[A-Z0-9_]*)\s*=\s*'[^']*'/gi, '$1=[REDACTED]')
+    .replace(/\b([A-Z0-9_]*(?:TOKEN|KEY|SECRET|PASSWORD|PASS|AUTH|CREDENTIAL)[A-Z0-9_]*)=([^\s"'`;]+)/gi, '$1=[REDACTED]')
     .replace(/[\r\n\t]+/g, ' ')
     .replace(/\s{2,}/g, ' ')
     .trim();
@@ -273,6 +338,8 @@ async function defaultIsPathWritable(targetPath: string): Promise<boolean> {
 function buildDefaultDeps(overrides?: Partial<AgentCliInstallerDeps>): AgentCliInstallerDeps {
   return {
     platform: overrides?.platform ?? process.platform,
+    arch: overrides?.arch ?? process.arch,
+    ...(overrides?.isMusl !== undefined ? { isMusl: overrides.isMusl } : {}),
     env: overrides?.env ?? process.env,
     homeDir: overrides?.homeDir ?? homedir(),
     fetchImpl: overrides?.fetchImpl ?? fetch,
@@ -309,13 +376,15 @@ function makeProgressMessage(
 
 function formatCommandFailure(res: CommandRunResult, fallback: string): string {
   if (res.timedOut) return 'Installation timed out';
+  const summary = `${fallback} (exit ${res.code ?? 'unknown'})`;
   const tail = (res.stderr || res.stdout)
     .split(/\r?\n/)
     .map((line) => line.trim())
     .filter(Boolean)
     .slice(-3)
     .join(' | ');
-  return tail || `${fallback} (exit ${res.code ?? 'unknown'})`;
+  if (!tail) return sanitizeInstallError(summary);
+  return sanitizeInstallError(`${summary}: ${tail}`);
 }
 
 async function runDownloadedInstallScript(
@@ -326,9 +395,11 @@ async function runDownloadedInstallScript(
   emit: (stage: AgentInstallStage, opts?: { percent?: number; detail?: string }) => void,
 ): Promise<{ ok: true } | { ok: false; reason: string }> {
   const isolatedTest = parseBooleanEnv(deps.env.IMCODES_OPENCODE_ISOLATED_TEST);
-  const proxy = await createProxyAwareFetch(deps.fetchImpl, deps.env, { isolatedTest });
-  const stageRoot = await mkdtemp(path.join(tmpdir(), 'imcodes-cli-install-'));
+  let proxy: Awaited<ReturnType<typeof createProxyAwareFetch>> | null = null;
+  let stageRoot: string | null = null;
   try {
+    proxy = await createProxyAwareFetch(deps.fetchImpl, deps.env, { isolatedTest });
+    stageRoot = await mkdtemp(path.join(tmpdir(), 'imcodes-cli-install-'));
     emit(AGENT_INSTALL_STAGE.RESOLVING);
     const parsedUrl = new URL(scriptUrl);
     const res = await fetchWithSafeRedirects(proxy.fetchFn, scriptUrl, {
@@ -371,8 +442,8 @@ async function runDownloadedInstallScript(
   } catch (err) {
     return { ok: false, reason: sanitizeInstallError(err) };
   } finally {
-    await proxy.close().catch(() => {});
-    await rm(stageRoot, { recursive: true, force: true }).catch(() => {});
+    if (proxy) await proxy.close().catch(() => {});
+    if (stageRoot) await rm(stageRoot, { recursive: true, force: true }).catch(() => {});
   }
 }
 
@@ -383,26 +454,27 @@ async function runNpmPackageInstall(
 ): Promise<{ ok: true } | { ok: false; reason: string }> {
   const npmBin = deps.platform === 'win32' ? 'npm.cmd' : 'npm';
   const baseArgs = ['install', '-g', '--no-audit', '--no-fund', ...(plan.extraArgs ?? []), plan.packageName];
+  const userPrefix = getNpmUserPrefixDir(deps.platform, deps.homeDir);
 
   emit(AGENT_INSTALL_STAGE.RESOLVING, { detail: plan.packageName });
 
-  // On Unix, probe global npm prefix first; if it exists and is unwritable (e.g. root-owned /usr/local),
-  // install into ~/.npm-global so non-root daemons do not fail with EACCES.
+  // Probe global npm prefix first; if unwritable (e.g. root-owned /usr/local or locked Windows prefix),
+  // install into user-scoped ~/.npm-global matching probe and launcher fallback resolution.
   let prefixArgs: string[] = [];
-  if (deps.platform !== 'win32' && deps.homeDir) {
+  if (userPrefix) {
     try {
       const prefixProbe = await deps.runCommand(npmBin, ['prefix', '-g'], {
         env: deps.env,
         timeoutMs: 10_000,
-        cwd: deps.homeDir,
+        cwd: deps.homeDir || undefined,
       });
       if (prefixProbe.code === 0) {
         const globalPrefix = prefixProbe.stdout.trim();
         if (globalPrefix) {
-          const libDir = path.posix.join(globalPrefix, 'lib');
-          const writable = (await deps.isPathWritable(libDir)) || (await deps.isPathWritable(globalPrefix));
+          const checkDir = deps.platform === 'win32' ? globalPrefix : path.posix.join(globalPrefix, 'lib');
+          const writable = (await deps.isPathWritable(checkDir)) || (await deps.isPathWritable(globalPrefix));
           if (!writable) {
-            prefixArgs = ['--prefix', path.posix.join(deps.homeDir, '.npm-global')];
+            prefixArgs = ['--prefix', userPrefix];
           }
         }
       }
@@ -423,18 +495,17 @@ async function runNpmPackageInstall(
     }
     const combined = `${first.stderr}\n${first.stdout}`;
     if (
-      deps.platform !== 'win32'
+      userPrefix
       && prefixArgs.length === 0
-      && deps.homeDir
-      && /EACCES|permission denied/i.test(combined)
+      && /EACCES|EPERM|permission denied|access is denied/i.test(combined)
     ) {
       const retry = await deps.runCommand(
         npmBin,
-        [...baseArgs, '--prefix', path.posix.join(deps.homeDir, '.npm-global')],
+        [...baseArgs, '--prefix', userPrefix],
         {
           env: deps.env,
           timeoutMs: deps.commandTimeoutMs,
-          cwd: deps.homeDir,
+          cwd: deps.homeDir || undefined,
         },
       );
       if (retry.code === 0 && !retry.timedOut) {
@@ -461,90 +532,101 @@ async function executeAgentInstall(
     publish(makeProgressMessage(agentId, AGENT_INSTALL_STATUS.RUNNING, stage, deps.now(), opts));
   };
 
-  const fail = (error: string): SessionInstallAgentProgressMessage => {
+  let terminalPublished = false;
+  const fail = (error: unknown): SessionInstallAgentProgressMessage => {
     const msg = makeProgressMessage(agentId, AGENT_INSTALL_STATUS.FAILED, AGENT_INSTALL_STAGE.FAILED, deps.now(), {
-      error,
+      error: sanitizeInstallError(error),
     });
-    publish(msg);
+    if (!terminalPublished) {
+      terminalPublished = true;
+      publish(msg);
+    }
     return msg;
   };
 
-  emitStage(AGENT_INSTALL_STAGE.STARTING);
-
-  const plan = resolveAgentInstallPlan(agentId, deps.platform);
-  if (plan.kind === 'unsupported') {
-    return fail(`One-click install is not supported for ${agentId}`);
-  }
-
-  if (plan.kind === 'builtin') {
-    const onProgress = (event: CliInstallProgressEvent) => {
-      emitStage(event.stage, {
-        ...(event.percent !== undefined ? { percent: event.percent } : {}),
-        ...(event.detail ? { detail: event.detail } : {}),
-      });
-    };
-    const commonOpts: InstallSingleCliOptions = {
-      homeDir: deps.homeDir,
-      platform: deps.platform,
-      env: deps.env,
-      fetchImpl: deps.fetchImpl,
-      onProgress,
-    };
-    let result: InstallCliResult;
-    if (plan.tool === 'agy') {
-      result = await deps.installAgyCli(commonOpts);
-    } else if (plan.tool === 'codex') {
-      result = await deps.installCodexCli(commonOpts);
-    } else if (plan.tool === 'claude') {
-      result = await deps.installClaudeCli(commonOpts);
-    } else {
-      result = await deps.installOpenCodeCli(commonOpts);
-    }
-    if (result.status !== 'installed' && result.status !== 'existing') {
-      return fail(result.reason || `Installer ended with status: ${result.status}`);
-    }
-  } else if (plan.kind === 'npm') {
-    const npmOutcome = await runNpmPackageInstall(plan, deps, emitStage);
-    if (!npmOutcome.ok) {
-      return fail(npmOutcome.reason);
-    }
-  } else {
-    const scriptUrl = deps.platform === 'win32' ? plan.winUrl : plan.unixUrl;
-    if (!scriptUrl) {
-      return fail(`One-click install is not supported for ${agentId} on ${deps.platform}`);
-    }
-    const scriptOutcome = await runDownloadedInstallScript(
-      scriptUrl,
-      deps.platform,
-      deps.platform === 'win32' ? [] : (plan.unixArgs ?? []),
-      deps,
-      emitStage,
-    );
-    if (!scriptOutcome.ok) {
-      return fail(scriptOutcome.reason);
-    }
-  }
-
-  emitStage(AGENT_INSTALL_STAGE.VERIFYING);
-  let verified: { installed: boolean; reason?: string };
   try {
-    verified = await deps.verifyInstalled(agentId);
-  } catch (err) {
-    return fail(sanitizeInstallError(err));
-  }
-  if (!verified.installed) {
-    return fail(verified.reason || `${agentId} CLI is still not detected after installation`);
-  }
+    emitStage(AGENT_INSTALL_STAGE.STARTING);
 
-  const done = makeProgressMessage(
-    agentId,
-    AGENT_INSTALL_STATUS.INSTALLED,
-    AGENT_INSTALL_STAGE.DONE,
-    deps.now(),
-    { percent: 100 },
-  );
-  publish(done);
-  return done;
+    const plan = resolveAgentInstallPlan(agentId, {
+      platform: deps.platform,
+      arch: deps.arch,
+      ...(deps.isMusl !== undefined ? { isMusl: deps.isMusl } : {}),
+      env: deps.env,
+    });
+    if (plan.kind === 'unsupported') {
+      return fail(`One-click install is not supported for ${agentId}`);
+    }
+
+    if (plan.kind === 'builtin') {
+      const onProgress = (event: CliInstallProgressEvent) => {
+        emitStage(event.stage, {
+          ...(event.percent !== undefined ? { percent: event.percent } : {}),
+          ...(event.detail ? { detail: event.detail } : {}),
+        });
+      };
+      const commonOpts: InstallSingleCliOptions = {
+        homeDir: deps.homeDir,
+        platform: deps.platform,
+        arch: deps.arch,
+        ...(deps.isMusl !== undefined ? { isMusl: deps.isMusl } : {}),
+        env: deps.env,
+        fetchImpl: deps.fetchImpl,
+        onProgress,
+      };
+      let result: InstallCliResult;
+      if (plan.tool === 'agy') {
+        result = await deps.installAgyCli(commonOpts);
+      } else if (plan.tool === 'codex') {
+        result = await deps.installCodexCli(commonOpts);
+      } else if (plan.tool === 'claude') {
+        result = await deps.installClaudeCli(commonOpts);
+      } else {
+        result = await deps.installOpenCodeCli(commonOpts);
+      }
+      if (result.status !== 'installed' && result.status !== 'existing') {
+        return fail(result.reason || `Installer ended with status: ${result.status}`);
+      }
+    } else if (plan.kind === 'npm') {
+      const npmOutcome = await runNpmPackageInstall(plan, deps, emitStage);
+      if (!npmOutcome.ok) {
+        return fail(npmOutcome.reason);
+      }
+    } else {
+      const scriptUrl = deps.platform === 'win32' ? plan.winUrl : plan.unixUrl;
+      if (!scriptUrl) {
+        return fail(`One-click install is not supported for ${agentId} on ${deps.platform}`);
+      }
+      const scriptOutcome = await runDownloadedInstallScript(
+        scriptUrl,
+        deps.platform,
+        deps.platform === 'win32' ? [] : (plan.unixArgs ?? []),
+        deps,
+        emitStage,
+      );
+      if (!scriptOutcome.ok) {
+        return fail(scriptOutcome.reason);
+      }
+    }
+
+    emitStage(AGENT_INSTALL_STAGE.VERIFYING);
+    const verified = await deps.verifyInstalled(agentId);
+    if (!verified.installed) {
+      return fail(verified.reason || `${agentId} CLI is still not detected after installation`);
+    }
+
+    const done = makeProgressMessage(
+      agentId,
+      AGENT_INSTALL_STATUS.INSTALLED,
+      AGENT_INSTALL_STAGE.DONE,
+      deps.now(),
+      { percent: 100 },
+    );
+    terminalPublished = true;
+    publish(done);
+    return done;
+  } catch (err) {
+    return fail(err);
+  }
 }
 
 /**

@@ -244,7 +244,7 @@ export function resolveOpenCodeCliSync(opts: ResolveOpenCodeCliOptions = {}): Re
 }
 
 export function quoteShellBinary(bin: string, platform: NodeJS.Platform = process.platform): string {
-  if (bin === 'opencode' || bin === 'codex') return bin;
+  if (bin === 'opencode' || bin === 'codex' || bin === 'claude') return bin;
   if (platform === 'win32') return `"${bin}"`;
   return `'${bin.replace(/'/gu, `'\\''`)}'`;
 }

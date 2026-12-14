@@ -30,8 +30,11 @@ import {
 import { PI_BINARY_ENV, PI_DEFAULT_BINARY } from './providers/pi/runtime.js';
 import {
   getBundledClaudeBinaryCandidates,
+  getNpmUserBinDir,
   getSupportedCursorWindowsExts,
   getUnixCursorCandidateDirs,
+  getUserClaudePtyDirs,
+  getUserNpmCliDirs,
   getWindowsCursorSearchDirs,
   KIMI_CLI_PATH_ENV,
   resolveCursorCmdLauncherPlan,
@@ -62,6 +65,8 @@ export interface AgentAvailabilityProbeDeps {
 
 export interface DetectInstalledAgentsOptions {
   forceRefresh?: boolean;
+  /** Bypass any earlier in-flight probe so post-install verification reflects binaries written by the install. */
+  afterInstall?: boolean;
   now?: number;
   timeoutMs?: number;
   deps?: Partial<AgentAvailabilityProbeDeps>;
@@ -156,9 +161,11 @@ function buildDefaultDeps(overrides?: Partial<AgentAvailabilityProbeDeps>): Agen
 
 function getWindowsGlobalCliDirs(deps: AgentAvailabilityProbeDeps): string[] {
   const p = pathModuleFor(deps.platform);
+  const winUserNpm = deps.homeDir ? getNpmUserBinDir('win32', deps.homeDir) : null;
   return uniqueNonEmpty([
     deps.env.APPDATA ? p.join(deps.env.APPDATA, 'npm') : undefined,
     deps.env.USERPROFILE ? p.join(deps.env.USERPROFILE, 'AppData', 'Roaming', 'npm') : undefined,
+    winUserNpm ?? undefined,
   ]);
 }
 
@@ -301,11 +308,14 @@ async function probeClaudeSdk(deps: AgentAvailabilityProbeDeps): Promise<AgentAv
 }
 
 async function probeClaudeCli(deps: AgentAvailabilityProbeDeps): Promise<AgentAvailabilityEntry> {
-  // Matches `ClaudeCodeDriver`: executes bare `claude` on PATH (and Windows global npm dirs via PATH/ConPTY).
+  // Matches `ClaudeCodeDriver` (`resolveClaudeCodePathForPty`): PATH first, then user install dirs (~/.local/bin, etc.).
   return probeBinary(
     deps,
     'claude',
-    { includeWindowsGlobalNpmDirs: false },
+    {
+      trailingDirs: getUserClaudePtyDirs({ platform: deps.platform, homeDir: deps.homeDir, env: deps.env }),
+      includeWindowsGlobalNpmDirs: false,
+    },
     'claude CLI not found',
   );
 }
@@ -714,26 +724,44 @@ async function probeAgentType(agentType: SessionAgentType, deps: AgentAvailabili
       return probeMuseCodeSdk(deps);
     case HERMES_AGENT_PROVIDER_ID:
       return probeHermes(deps);
-    case 'deepseek-harness':
+    case 'deepseek-harness': {
+      const configured = deps.env[DSH_BINARY_ENV]?.trim();
       return probeBinary(
         deps,
-        deps.env[DSH_BINARY_ENV]?.trim() || DSH_DEFAULT_BINARY,
-        { includeWindowsGlobalNpmDirs: true },
+        configured || DSH_DEFAULT_BINARY,
+        {
+          trailingDirs: configured ? [] : getUserNpmCliDirs({ platform: deps.platform, homeDir: deps.homeDir, env: deps.env }),
+          includeWindowsGlobalNpmDirs: Boolean(configured),
+        },
         'dsh CLI not found',
       );
-    case 'pi':
+    }
+    case 'pi': {
+      const configured = deps.env[PI_BINARY_ENV]?.trim();
       return probeBinary(
         deps,
-        deps.env[PI_BINARY_ENV]?.trim() || PI_DEFAULT_BINARY,
-        { includeWindowsGlobalNpmDirs: true },
+        configured || PI_DEFAULT_BINARY,
+        {
+          trailingDirs: configured ? [] : getUserNpmCliDirs({ platform: deps.platform, homeDir: deps.homeDir, env: deps.env }),
+          includeWindowsGlobalNpmDirs: Boolean(configured),
+        },
         'pi CLI not found',
       );
+    }
     case CODEBUDDY_PROVIDER_IDS.CHINA:
       return probeCodeBuddy(deps, true);
     case CODEBUDDY_PROVIDER_IDS.INTERNATIONAL:
       return probeCodeBuddy(deps, false);
     case 'qwen':
-      return probeBinary(deps, 'qwen', { includeWindowsGlobalNpmDirs: true }, 'qwen CLI not found');
+      return probeBinary(
+        deps,
+        'qwen',
+        {
+          trailingDirs: getUserNpmCliDirs({ platform: deps.platform, homeDir: deps.homeDir, env: deps.env }),
+          includeWindowsGlobalNpmDirs: false,
+        },
+        'qwen CLI not found',
+      );
     case 'openclaw':
       return probeOpenClaw(deps);
     case 'shell':
@@ -777,7 +805,12 @@ async function runAgentAvailabilityProbe(deps: AgentAvailabilityProbeDeps, timeo
         timeoutMs,
         () => ({ installed: false, reason: 'Probe timed out' }),
       );
-      const installable = isAgentInstallable(agentType, deps.platform);
+      const installable = isAgentInstallable(agentType, {
+        platform: deps.platform,
+        arch: deps.arch,
+        ...(deps.isMusl !== undefined ? { isMusl: deps.isMusl } : {}),
+        env: deps.env,
+      });
       return [agentType, { ...entry, installable }] as const;
     }),
   );
@@ -797,10 +830,12 @@ export async function detectInstalledAgentsWithMetadata(
 
   const now = options.now ?? Date.now();
   const forceRefresh = options.forceRefresh === true;
+  const afterInstall = options.afterInstall === true;
 
   // Coalesce normal requests onto any active probe (even if a stale TTL cache exists),
-  // and coalesce concurrent forceRefresh requests onto an already-running forced probe.
-  if (activeProbe && (!forceRefresh || activeProbe.forced)) {
+  // and coalesce concurrent forceRefresh requests onto an already-running forced probe
+  // UNLESS afterInstall=true requires a strictly newer generation started after install finished.
+  if (activeProbe && !afterInstall && (!forceRefresh || activeProbe.forced)) {
     const targetEpoch = activeProbe.epoch;
     const agents = await activeProbe.promise;
     if (cachedResult && cachedResult.epoch >= targetEpoch) {

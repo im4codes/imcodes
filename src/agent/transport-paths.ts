@@ -138,9 +138,153 @@ function getWindowsGlobalCliDirs(env: NodeJS.ProcessEnv = process.env): string[]
   const appData = getWindowsEnvValue(env, 'APPDATA');
   const userProfile = getWindowsEnvValue(env, 'USERPROFILE');
   return uniqueNonEmpty([
-    appData ? path.join(appData, 'npm') : undefined,
-    userProfile ? path.join(userProfile, 'AppData', 'Roaming', 'npm') : undefined,
+    appData ? joinSmart(appData, 'npm') : undefined,
+    userProfile ? joinSmart(userProfile, 'AppData', 'Roaming', 'npm') : undefined,
   ]);
+}
+
+/** Resolve user-scoped npm prefix directory used when global prefix is unwritable. */
+export function getNpmUserPrefixDir(
+  _platform: NodeJS.Platform = process.platform,
+  homeDir: string = homedir(),
+): string | null {
+  const trimmedHome = homeDir.trim();
+  if (!trimmedHome) return null;
+  return joinSmart(trimmedHome, '.npm-global');
+}
+
+/** Resolve executable bin directory for user-scoped npm global installs. */
+export function getNpmUserBinDir(
+  platform: NodeJS.Platform = process.platform,
+  homeDir: string = homedir(),
+): string | null {
+  const prefix = getNpmUserPrefixDir(platform, homeDir);
+  if (!prefix) return null;
+  return platform === 'win32' ? prefix : joinSmart(prefix, 'bin');
+}
+
+/** Trailing candidate dirs checked after PATH for npm-installed CLIs. */
+export function getUserNpmCliDirs(opts: {
+  platform?: NodeJS.Platform;
+  homeDir?: string;
+  env?: NodeJS.ProcessEnv;
+} = {}): string[] {
+  const platform = opts.platform ?? process.platform;
+  const env = opts.env ?? process.env;
+  const homeDir = opts.homeDir ?? (platform === 'win32' ? (getWindowsEnvValue(env, 'USERPROFILE') || getWindowsEnvValue(env, 'HOME')) : env.HOME) ?? homedir();
+  const npmBin = getNpmUserBinDir(platform, homeDir);
+  if (platform === 'win32') {
+    return uniqueNonEmpty([...getWindowsGlobalCliDirs(env), npmBin ?? undefined]);
+  }
+  return uniqueNonEmpty([npmBin ?? undefined]);
+}
+
+/** Trailing candidate dirs checked after PATH for the standalone Claude CLI (never bundled SDK binaries). */
+export function getUserClaudePtyDirs(opts: {
+  platform?: NodeJS.Platform;
+  homeDir?: string;
+  env?: NodeJS.ProcessEnv;
+} = {}): string[] {
+  const platform = opts.platform ?? process.platform;
+  const env = opts.env ?? process.env;
+  const homeDir = opts.homeDir ?? (platform === 'win32' ? (getWindowsEnvValue(env, 'USERPROFILE') || getWindowsEnvValue(env, 'HOME')) : env.HOME) ?? homedir();
+  const npmBin = getNpmUserBinDir(platform, homeDir);
+  if (platform === 'win32') {
+    const localAppData = getWindowsEnvValue(env, 'LOCALAPPDATA');
+    const programFiles = getWindowsEnvValue(env, 'ProgramFiles');
+    const programFilesX86 = getWindowsEnvValue(env, 'ProgramFiles(x86)');
+    return uniqueNonEmpty([
+      ...getWindowsGlobalCliDirs(env),
+      homeDir ? joinSmart(homeDir, '.local', 'bin') : undefined,
+      npmBin ?? undefined,
+      localAppData ? joinSmart(localAppData, 'Programs', 'Claude') : undefined,
+      localAppData ? joinSmart(localAppData, 'Programs', 'Claude Code') : undefined,
+      programFiles ? joinSmart(programFiles, 'Claude') : undefined,
+      programFiles ? joinSmart(programFiles, 'Claude Code') : undefined,
+      programFilesX86 ? joinSmart(programFilesX86, 'Claude') : undefined,
+      programFilesX86 ? joinSmart(programFilesX86, 'Claude Code') : undefined,
+    ]);
+  }
+  return uniqueNonEmpty([
+    homeDir ? joinSmart(homeDir, '.local', 'bin') : undefined,
+    homeDir ? joinSmart(homeDir, '.claude', 'local') : undefined,
+    npmBin ?? undefined,
+    '/usr/local/bin',
+    '/opt/homebrew/bin',
+  ]);
+}
+
+function searchBinaryInDirs(
+  name: string,
+  dirs: readonly string[],
+  opts: {
+    platform: NodeJS.Platform;
+    env: NodeJS.ProcessEnv;
+    isBinaryFile: (filePath: string) => boolean;
+  },
+): string | null {
+  if (opts.platform === 'win32') {
+    const WIN_DELIMITER = ';';
+    const pathExtRaw = getWindowsEnvValue(opts.env, 'PATHEXT') ?? '.COM;.EXE;.BAT;.CMD';
+    const exts = uniqueNonEmpty(
+      pathExtRaw
+        .split(WIN_DELIMITER)
+        .filter((e) => SUPPORTED_WIN_BINARY_EXTS.has(e.toLowerCase()))
+        .flatMap((e) => [e.toLowerCase(), e]),
+    );
+    const effectiveExts = exts.length > 0 ? exts : ['.com', '.exe', '.bat', '.cmd'];
+    const hasExt = SUPPORTED_WIN_BINARY_EXTS.has(path.extname(name).toLowerCase());
+    const extsToTry = hasExt ? [''] : effectiveExts;
+    for (const dir of dirs) {
+      for (const ext of extsToTry) {
+        const candidate = joinSmart(dir, name + ext);
+        if (opts.isBinaryFile(candidate)) return candidate;
+      }
+    }
+    return null;
+  }
+  for (const dir of dirs) {
+    const candidate = joinSmart(dir, name);
+    if (opts.isBinaryFile(candidate)) return candidate;
+  }
+  return null;
+}
+
+/**
+ * Resolve a CLI command while preserving explicit overrides and original PATH priority first,
+ * falling back to `trailingDirs` (such as `~/.npm-global/bin` or `~/.local/bin`) when absent from PATH.
+ */
+export function resolveCliBinaryWithFallback(
+  binOrPath: string,
+  opts: {
+    platform?: NodeJS.Platform;
+    env?: NodeJS.ProcessEnv;
+    trailingDirs?: readonly string[];
+    preferBareIfOnPath?: boolean;
+    isBinaryFile?: (filePath: string) => boolean;
+  } = {},
+): string {
+  const trimmed = binOrPath.trim();
+  if (!trimmed || isAbsoluteSmart(trimmed) || hasPathSeparator(trimmed)) {
+    return binOrPath;
+  }
+  const platform = opts.platform ?? process.platform;
+  const env = opts.env ?? process.env;
+  const checkFile = opts.isBinaryFile ?? ((filePath: string) => isBundledClaudeBinaryFileSync(filePath, platform));
+  const delimiter = platform === 'win32' ? ';' : ':';
+  const rawPath = (platform === 'win32' ? getWindowsEnvValue(env, 'PATH') : env.PATH) ?? '';
+  const pathDirs = uniqueNonEmpty(rawPath.split(delimiter).map((d) => d.trim()));
+
+  const onPath = searchBinaryInDirs(trimmed, pathDirs, { platform, env, isBinaryFile: checkFile });
+  if (onPath) {
+    return opts.preferBareIfOnPath ? trimmed : onPath;
+  }
+  const trailing = uniqueNonEmpty([...(opts.trailingDirs ?? [])]);
+  if (trailing.length > 0) {
+    const inFallback = searchBinaryInDirs(trimmed, trailing, { platform, env, isBinaryFile: checkFile });
+    if (inFallback) return inFallback;
+  }
+  return trimmed;
 }
 
 export function getWindowsClaudeInstallCandidates(name: string, env: NodeJS.ProcessEnv = process.env): string[] {
@@ -435,6 +579,30 @@ export function resolveClaudeCodePathForSdk(
     if (checkFile(candidate)) return candidate;
   }
   return name;
+}
+
+/**
+ * Resolve the standalone `claude` CLI binary for process/PTY sessions (never
+ * the SDK-bundled binary). Preserves explicit paths and PATH priority first,
+ * then falls back to `~/.local/bin`, `~/.claude/local`, `~/.npm-global/bin`,
+ * and Windows Claude/npm directories.
+ */
+export function resolveClaudeCodePathForPty(
+  name = 'claude',
+  opts: {
+    platform?: NodeJS.Platform;
+    env?: NodeJS.ProcessEnv;
+    homeDir?: string;
+    isBinaryFile?: (filePath: string) => boolean;
+  } = {},
+): string {
+  return resolveCliBinaryWithFallback(name, {
+    platform: opts.platform,
+    env: opts.env,
+    trailingDirs: getUserClaudePtyDirs(opts),
+    preferBareIfOnPath: true,
+    isBinaryFile: opts.isBinaryFile,
+  });
 }
 
 function getWindowsAgyInstallCandidates(name: string): string[] {

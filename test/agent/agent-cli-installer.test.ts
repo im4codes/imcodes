@@ -264,4 +264,121 @@ describe('agent-cli-installer', () => {
     });
     expect(res.error).toContain('openclaw');
   });
+
+  it('publishes and returns a single sanitized FAILED state to all subscribers when builtin/script init rejects, then allows retry', async () => {
+    const subA: Array<Record<string, unknown>> = [];
+    const subB: Array<Record<string, unknown>> = [];
+    let attempt = 0;
+
+    const p1 = installAgentCli('codex-sdk', {
+      onProgress: (m) => subA.push(m as unknown as Record<string, unknown>),
+      deps: {
+        platform: 'linux',
+        arch: 'x64',
+        installCodexCli: async () => {
+          attempt += 1;
+          await new Promise((r) => setTimeout(r, 15));
+          throw new Error('EIO https://tok:superpass@dl.example.com/codex.tgz?token=secret99');
+        },
+      },
+    });
+    const p2 = installAgentCli('codex-sdk', {
+      onProgress: (m) => subB.push(m as unknown as Record<string, unknown>),
+    });
+
+    const [r1, r2] = await Promise.all([p1, p2]);
+    expect(attempt).toBe(1);
+    expect(r1.status).toBe(AGENT_INSTALL_STATUS.FAILED);
+    expect(r2).toEqual(r1);
+    expect(r1.error).not.toContain('superpass');
+    expect(r1.error).not.toContain('secret99');
+    expect(subA.at(-1)?.status).toBe(AGENT_INSTALL_STATUS.FAILED);
+    expect(subB.at(-1)?.status).toBe(AGENT_INSTALL_STATUS.FAILED);
+
+    // Retry succeeds cleanly after failure cleared inFlightInstalls
+    const retry = await installAgentCli('codex-sdk', {
+      deps: {
+        platform: 'linux',
+        arch: 'x64',
+        installCodexCli: async () => ({ status: 'installed', path: '/home/alice/.codex/bin/codex' }),
+        verifyInstalled: async () => ({ installed: true }),
+      },
+    });
+    expect(retry.status).toBe(AGENT_INSTALL_STATUS.INSTALLED);
+
+    // Script install proxy/mkdtemp initialization failures must also publish FAILED (not reject)
+    const scriptFail = await installAgentCli('hermes-acp', {
+      deps: {
+        platform: 'linux',
+        env: { HTTP_PROXY: 'http://[::bad-proxy' },
+      },
+    });
+    expect(scriptFail.status).toBe(AGENT_INSTALL_STATUS.FAILED);
+  });
+
+  it('redacts quoted env assignments, CLI secret flags, and userinfo URLs without query strings in error output', async () => {
+    const raw = 'Command failed: API_TOKEN="tok_quoted_987" SECRET_KEY=\'tok_single_654\' '
+      + '--api-key "flag_secret_321" https://alice:hunter2@registry.example.com/pkg.tgz';
+    const cleaned = sanitizeInstallError(raw);
+    expect(cleaned).not.toContain('tok_quoted_987');
+    expect(cleaned).not.toContain('tok_single_654');
+    expect(cleaned).not.toContain('flag_secret_321');
+    expect(cleaned).not.toContain('hunter2');
+    expect(cleaned).toContain('https://[REDACTED]@registry.example.com/pkg.tgz');
+
+    const res = await installAgentCli('qwen', {
+      deps: {
+        platform: 'linux',
+        homeDir: '/home/alice',
+        isPathWritable: async () => true,
+        runCommand: async (_cmd, args) => {
+          if (args[0] === 'prefix') return { code: 0, stdout: '/usr/local\n', stderr: '' };
+          return {
+            code: 1,
+            stdout: '',
+            stderr: 'ERR https://bob:secret_url_pw@npm.example.com/@qwen/cli.tgz\nAPI_TOKEN="quoted_secret_val"',
+          };
+        },
+      },
+    });
+    expect(res.status).toBe(AGENT_INSTALL_STATUS.FAILED);
+    expect(res.error).toBeTruthy();
+    expect(res.error!.length).toBeLessThanOrEqual(240);
+    expect(res.error).not.toContain('secret_url_pw');
+    expect(res.error).not.toContain('quoted_secret_val');
+  });
+
+  it('respects target arch and skip env flags in both isAgentInstallable and installAgentCli', () => {
+    expect(isAgentInstallable('codex-sdk', { platform: 'linux', arch: 'arm' })).toBe(false);
+    expect(isAgentInstallable('claude-code-sdk', { platform: 'linux', arch: 'arm' })).toBe(false);
+    expect(isAgentInstallable('opencode-sdk', { platform: 'linux', arch: 'arm' })).toBe(false);
+    expect(isAgentInstallable('agy-sdk', { platform: 'linux', arch: 'arm' })).toBe(false);
+
+    expect(isAgentInstallable('codex-sdk', { platform: 'linux', arch: 'x64' })).toBe(true);
+    expect(isAgentInstallable('codex-sdk', { platform: 'linux', arch: 'x64', env: { IMCODES_SKIP_CODEX: '1' } })).toBe(false);
+    expect(isAgentInstallable('claude-code', { platform: 'linux', arch: 'x64', env: { IMCODES_SKIP_CLAUDE: 'true' } })).toBe(false);
+    expect(isAgentInstallable('agy-sdk', { platform: 'linux', arch: 'x64', env: { IMCODES_SKIP_AGY: '1' } })).toBe(false);
+    expect(isAgentInstallable('opencode-sdk', { platform: 'linux', arch: 'x64', env: { IMCODES_SKIP_OPENCODE: '1' } })).toBe(false);
+    expect(isAgentInstallable('opencode', { platform: 'linux', arch: 'x64', env: { IMCODES_SKIP_AGENT_CLIS: '1' } })).toBe(false);
+    expect(isAgentInstallable('kimi-sdk', { platform: 'linux', arch: 'arm', env: { IMCODES_SKIP_CODEX: '1' } })).toBe(true);
+  });
+
+  it('uses ~/.npm-global prefix on Windows when global npm prefix pre-check is unwritable', async () => {
+    const calls: string[][] = [];
+    const res = await installAgentCli('pi', {
+      deps: {
+        platform: 'win32',
+        homeDir: 'C:\\Users\\alice',
+        isPathWritable: async () => false,
+        runCommand: async (_cmd, args) => {
+          calls.push([...args]);
+          if (args[0] === 'prefix') return { code: 0, stdout: 'C:\\Program Files\\nodejs\\npm\r\n', stderr: '' };
+          return { code: 0, stdout: 'installed', stderr: '' };
+        },
+        verifyInstalled: async () => ({ installed: true }),
+      },
+    });
+    expect(res.status).toBe(AGENT_INSTALL_STATUS.INSTALLED);
+    expect(calls[1]).toEqual(['install', '-g', '--no-audit', '--no-fund', '--ignore-scripts', '@earendil-works/pi-coding-agent@1.7.0', '--prefix', 'C:\\Users\\alice\\.npm-global']);
+  });
 });

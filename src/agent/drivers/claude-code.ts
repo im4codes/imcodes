@@ -6,6 +6,8 @@ import type { AgentStatus } from '../detect.js';
 import { detectStatus } from '../detect.js';
 import { CRON_CONTROL_TRUSTED_SYSTEM_CLAUSE } from '../../../shared/cron-types.js';
 import { quoteShellArg } from '../../util/shell-quote.js';
+import { quoteShellBinary } from '../opencode-cli-path.js';
+import { resolveClaudeCodePathForPty } from '../transport-paths.js';
 
 const OVERLAY_PATTERNS = [
   /Allow|Deny/,
@@ -87,45 +89,51 @@ export class ClaudeCodeDriver implements AgentDriver {
 
   buildWinLaunchSpec(_sessionName: string, opts?: LaunchOptions): WinLaunchSpec {
     const common = buildCommonClaudeArgs(opts);
+    const program = resolveClaudeCodePathForPty('claude', { platform: 'win32' });
     if (opts?.ccSessionId) {
-      return { primary: { program: 'claude', args: [...common, '--session-id', opts.ccSessionId] } };
+      return { primary: { program, args: [...common, '--session-id', opts.ccSessionId] } };
     }
     if (opts?.fresh) {
-      return { primary: { program: 'claude', args: common } };
+      return { primary: { program, args: common } };
     }
     return {
-      primary: { program: 'claude', args: [...common, '-c'] },
-      fallback: { program: 'claude', args: common },
+      primary: { program, args: [...common, '-c'] },
+      fallback: { program, args: common },
     };
   }
 
   buildWinResumeSpec(sessionName: string, opts?: LaunchOptions): WinLaunchSpec {
     if (opts?.ccSessionId) {
       const common = buildCommonClaudeArgs(opts);
-      return { primary: { program: 'claude', args: [...common, '--resume', opts.ccSessionId] } };
+      const program = resolveClaudeCodePathForPty('claude', { platform: 'win32' });
+      return { primary: { program, args: [...common, '--resume', opts.ccSessionId] } };
     }
     return this.buildWinLaunchSpec(sessionName, opts);
   }
 
   buildLaunchCommand(_sessionName: string, opts?: LaunchOptions): string {
     const cwd = cwdPrefix(opts?.cwd);
+    const platform = opts?.platform ?? process.platform;
+    const bin = quoteShellBinary(resolveClaudeCodePathForPty('claude', { platform }), platform);
     const fence = opts?.nativeAgentsFenced ? claudeNativeAgentFenceFlag() : '';
     const modelFlag = opts?.requestedModel ? ` --model ${quoteShellArg(opts.requestedModel, opts?.platform)}` : '';
     if (opts?.ccSessionId) {
-      return `${cwd}claude --dangerously-skip-permissions${fence}${CRON_TRUST_SYSTEM_PROMPT_FLAG}${modelFlag} --session-id ${opts.ccSessionId}`;
+      return `${cwd}${bin} --dangerously-skip-permissions${fence}${CRON_TRUST_SYSTEM_PROMPT_FLAG}${modelFlag} --session-id ${opts.ccSessionId}`;
     }
     if (opts?.fresh) {
-      return `${cwd}claude --dangerously-skip-permissions${fence}${CRON_TRUST_SYSTEM_PROMPT_FLAG}${modelFlag}`;
+      return `${cwd}${bin} --dangerously-skip-permissions${fence}${CRON_TRUST_SYSTEM_PROMPT_FLAG}${modelFlag}`;
     }
-    return `${cwd}claude --dangerously-skip-permissions${fence}${CRON_TRUST_SYSTEM_PROMPT_FLAG}${modelFlag} -c || claude --dangerously-skip-permissions${fence}${CRON_TRUST_SYSTEM_PROMPT_FLAG}${modelFlag}`;
+    return `${cwd}${bin} --dangerously-skip-permissions${fence}${CRON_TRUST_SYSTEM_PROMPT_FLAG}${modelFlag} -c || ${bin} --dangerously-skip-permissions${fence}${CRON_TRUST_SYSTEM_PROMPT_FLAG}${modelFlag}`;
   }
 
   buildResumeCommand(_sessionName: string, opts?: LaunchOptions): string {
     const cwd = cwdPrefix(opts?.cwd);
+    const platform = opts?.platform ?? process.platform;
+    const bin = quoteShellBinary(resolveClaudeCodePathForPty('claude', { platform }), platform);
     const fence = opts?.nativeAgentsFenced ? claudeNativeAgentFenceFlag() : '';
     const modelFlag = opts?.requestedModel ? ` --model ${quoteShellArg(opts.requestedModel, opts?.platform)}` : '';
     if (opts?.ccSessionId) {
-      return `${cwd}claude --dangerously-skip-permissions${fence}${CRON_TRUST_SYSTEM_PROMPT_FLAG}${modelFlag} --resume ${opts.ccSessionId}`;
+      return `${cwd}${bin} --dangerously-skip-permissions${fence}${CRON_TRUST_SYSTEM_PROMPT_FLAG}${modelFlag} --resume ${opts.ccSessionId}`;
     }
     return this.buildLaunchCommand(_sessionName, opts);
   }

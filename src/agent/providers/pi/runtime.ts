@@ -3,14 +3,26 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { PiLlmConfig } from '../../../../shared/pi-agent.js';
 import { imcodesStateDir } from '../../../util/imcodes-state-dir.js';
+import { getUserNpmCliDirs, resolveCliBinaryWithFallback } from '../../transport-paths.js';
 
 export const PI_BINARY_ENV = 'IMCODES_PI_BIN';
 export const PI_DEFAULT_BINARY = 'pi';
 export const PI_SUPPORTED_PACKAGE = '@earendil-works/pi-coding-agent@1.7.0';
 export const PI_INSTALL_COMMAND = `npm install -g --ignore-scripts ${PI_SUPPORTED_PACKAGE}`;
 
-export function resolvePiBinary(): string {
-  return process.env[PI_BINARY_ENV]?.trim() || PI_DEFAULT_BINARY;
+export function resolvePiBinary(
+  env: NodeJS.ProcessEnv = process.env,
+  homeDir?: string,
+  platform: NodeJS.Platform = process.platform,
+): string {
+  const configured = env[PI_BINARY_ENV]?.trim();
+  if (configured) return configured;
+  return resolveCliBinaryWithFallback(PI_DEFAULT_BINARY, {
+    env,
+    platform,
+    trailingDirs: getUserNpmCliDirs({ platform, homeDir, env }),
+    preferBareIfOnPath: true,
+  });
 }
 
 export function piSessionDir(): string {

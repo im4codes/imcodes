@@ -41,7 +41,12 @@ import logger from '../../util/logger.js';
 import { inferContextWindow } from '../../util/model-context.js';
 import { composeProviderSystemText, getProviderSystemTextParts, composeProviderSystemTextSpanned } from '../provider-context-routing.js';
 import { rematerializeOutboundPayload } from '../transport-runtime-assembly.js';
-import { normalizeTransportCwd, resolveExecutableForSpawn } from '../transport-paths.js';
+import {
+  getUserNpmCliDirs,
+  normalizeTransportCwd,
+  resolveCliBinaryWithFallback,
+  resolveExecutableForSpawn,
+} from '../transport-paths.js';
 import {
   SESSION_CONTROL_METADATA_COMMAND_FIELD,
   isSessionCompactCommandText,
@@ -112,6 +117,20 @@ export function capQwenAppendSystemPrompt(prompt: SpannedText | string): string 
 
 const execFileAsync = promisify(execFile);
 const QWEN_BIN = 'qwen';
+
+/** Resolve the `qwen` CLI binary, checking PATH first and user npm global dirs (`~/.npm-global/bin`) next. */
+export function resolveQwenBinary(
+  env: NodeJS.ProcessEnv = process.env,
+  homeDir?: string,
+  platform: NodeJS.Platform = process.platform,
+): string {
+  return resolveCliBinaryWithFallback(QWEN_BIN, {
+    env,
+    platform,
+    trailingDirs: getUserNpmCliDirs({ platform, homeDir, env }),
+    preferBareIfOnPath: true,
+  });
+}
 const QWEN_COMPACT_SLASH_COMMAND = '/compress' as const;
 const TRANSIENT_RETRY_DELAY_MS = 250;
 const TRANSIENT_RETRY_MAX_ATTEMPTS = 1;
@@ -657,7 +676,7 @@ export class QwenProvider implements TransportProvider {
   private sessionInfoCallbacks: Array<(sessionId: string, info: SessionInfoUpdate) => void> = [];
 
   async connect(config: ProviderConfig): Promise<void> {
-    const resolved = resolveExecutableForSpawn(QWEN_BIN);
+    const resolved = resolveExecutableForSpawn(resolveQwenBinary());
     await execFileAsync(resolved.executable, [...resolved.prependArgs, '--version'], { windowsHide: true });
     this.mcpRegistration = await ensureQwenMcpHasImcodesEntry({
       qwenBinary: resolved.executable,
@@ -993,7 +1012,7 @@ export class QwenProvider implements TransportProvider {
     // turn process carries exactly the fence recorded for it.
     const nativeAgentsFenced = this.nativeAgentFence.required(sessionId, state.imcodesSessionName);
     if (nativeAgentsFenced) args.push('--exclude-tools', QWEN_NATIVE_AGENT_TOOLS.join(','));
-    const resolved = resolveExecutableForSpawn(QWEN_BIN);
+    const resolved = resolveExecutableForSpawn(resolveQwenBinary());
     const finalArgs = [...resolved.prependArgs, ...args];
     const child = spawn(resolved.executable, finalArgs, {
       // Own process group and session on POSIX. A reparented descendant keeps

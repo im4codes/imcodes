@@ -277,4 +277,105 @@ describe('agent-availability concurrent forceRefresh ordering', () => {
       installable: true,
     });
   });
+
+  it('starts a fresh post-install probe instead of coalescing onto a pre-install forced probe and replays active install snapshots on DETECT', async () => {
+    let agyPresent = false;
+    let releasePreInstallCodex!: () => void;
+    const preInstallCodexGate = new Promise<void>((resolve) => {
+      releasePreInstallCodex = resolve;
+    });
+    let prePhase = true;
+    let preInstallCodexBlocked = 0;
+
+    statQueue.push(async (filePath: string) => {
+      if (filePath.endsWith('/codex') && prePhase) {
+        preInstallCodexBlocked += 1;
+        await preInstallCodexGate;
+      }
+      if (filePath.endsWith('/agy') && agyPresent) {
+        return { isFile: () => true };
+      }
+      const err = new Error('ENOENT') as NodeJS.ErrnoException;
+      err.code = 'ENOENT';
+      throw err;
+    });
+
+    const sentFrames: Array<Record<string, unknown>> = [];
+    const serverLink = {
+      send: vi.fn((frame: Record<string, unknown>) => { sentFrames.push(frame); }),
+      sendBinary: vi.fn(),
+      sendTimelineEvent: vi.fn(),
+      daemonVersion: '0.1.0',
+    };
+
+    // 1. Pre-install manual forceRefresh probe starts and blocks on codex after probing agy=false.
+    handleWebCommand({ type: AGENT_AVAILABILITY_MSG.DETECT, forceRefresh: true }, serverLink as any);
+    await vi.waitFor(() => expect(preInstallCodexBlocked).toBeGreaterThanOrEqual(1));
+
+    // Switch post-install probes off the pre-install codex gate cleanly
+    prePhase = false;
+
+    // 2. While pre-install forceRefresh is STILL in-flight, install finishes writing agy.
+    let finishInstall!: () => void;
+    const installGate = new Promise<void>((resolve) => {
+      finishInstall = resolve;
+    });
+    installAgentCliMock.mockImplementationOnce(async (agentId, options) => {
+      const { installAgentCli } = await vi.importActual<typeof import('../../src/agent/agent-cli-installer.js')>(
+        '../../src/agent/agent-cli-installer.js',
+      );
+      return installAgentCli(agentId, {
+        ...options,
+        deps: {
+          ...options?.deps,
+          platform: 'linux',
+          installAgyCli: async (opts) => {
+            opts.onProgress?.({ stage: AGENT_INSTALL_STAGE.DOWNLOADING, percent: 45 });
+            await installGate;
+            agyPresent = true;
+            return { status: 'installed', path: '/home/alice/.local/bin/agy' };
+          },
+        },
+      });
+    });
+
+    handleWebCommand({ type: AGENT_AVAILABILITY_MSG.INSTALL, agentId: AGY_SDK_PROVIDER_ID }, serverLink as any);
+    await vi.waitFor(() => {
+      expect(sentFrames.some((f) => f.type === AGENT_AVAILABILITY_MSG.INSTALL_PROGRESS && f.percent === 45)).toBe(true);
+    });
+
+    // While install is running, a second browser's DETECT replays the in-flight snapshot!
+    const preDetectCount = sentFrames.length;
+    handleWebCommand({ type: AGENT_AVAILABILITY_MSG.DETECT, forceRefresh: false }, serverLink as any);
+    await vi.waitFor(() => {
+      const recent = sentFrames.slice(preDetectCount);
+      expect(recent.some((f) => f.type === AGENT_AVAILABILITY_MSG.INSTALL_PROGRESS && f.percent === 45)).toBe(true);
+    });
+
+    // Complete install while pre-install forceRefresh probe is STILL stalled!
+    finishInstall();
+
+    await vi.waitFor(() => {
+      expect(sentFrames.some((f) =>
+        f.type === AGENT_AVAILABILITY_MSG.INSTALL_PROGRESS
+        && f.status === AGENT_INSTALL_STATUS.INSTALLED,
+      )).toBe(true);
+    });
+
+    // Post-install verifyStarted a new generation so RESULT has agy=true BEFORE INSTALLED terminal frame!
+    const installedIdx = sentFrames.findIndex((f) =>
+      f.type === AGENT_AVAILABILITY_MSG.INSTALL_PROGRESS && f.status === AGENT_INSTALL_STATUS.INSTALLED,
+    );
+    const resultIdx = sentFrames.findIndex((f, i) =>
+      i < installedIdx && f.type === AGENT_AVAILABILITY_MSG.RESULT && (f as any).agents?.[AGY_SDK_PROVIDER_ID]?.installed === true,
+    );
+    expect(resultIdx).toBeGreaterThan(-1);
+
+    // Unblock the stale pre-install probe and ensure it cannot downgrade cachedResult or emit agy=false!
+    releasePreInstallCodex();
+    await new Promise((r) => setTimeout(r, 30));
+    expect(sentFrames.some((f, i) => i > resultIdx && f.type === AGENT_AVAILABILITY_MSG.RESULT && (f as any).agents?.[AGY_SDK_PROVIDER_ID]?.installed === false)).toBe(false);
+    const latestCached = await detectInstalledAgents({ forceRefresh: false });
+    expect(latestCached[AGY_SDK_PROVIDER_ID]?.installed).toBe(true);
+  });
 });

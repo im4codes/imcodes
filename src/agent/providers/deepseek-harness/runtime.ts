@@ -39,6 +39,7 @@ import {
 } from '../../../../shared/deepseek-harness.js';
 import { IMCODES_MEMORY_MCP_SERVER_NAME } from '../../../../shared/memory-mcp-server-name.js';
 import { imcodesStateDir } from '../../../util/imcodes-state-dir.js';
+import { getUserNpmCliDirs, resolveCliBinaryWithFallback } from '../../transport-paths.js';
 
 /** Stock profile we overlay. `dsh` owns its bootstrap and dependency install. */
 export const DSH_BASE_PROFILE = 'headless';
@@ -86,8 +87,19 @@ export const DSH_SUPPORTED_PACKAGE = '@deepseek-ai/dsh@0.2.2-rc.5';
 /** User-facing repair command when the external Harness CLI is absent. */
 export const DSH_INSTALL_COMMAND = `npm install -g ${DSH_SUPPORTED_PACKAGE}`;
 
-export function resolveDshBinary(): string {
-  return process.env[DSH_BINARY_ENV]?.trim() || DSH_DEFAULT_BINARY;
+export function resolveDshBinary(
+  env: NodeJS.ProcessEnv = process.env,
+  homeDir?: string,
+  platform: NodeJS.Platform = process.platform,
+): string {
+  const configured = env[DSH_BINARY_ENV]?.trim();
+  if (configured) return configured;
+  return resolveCliBinaryWithFallback(DSH_DEFAULT_BINARY, {
+    env,
+    platform,
+    trailingDirs: getUserNpmCliDirs({ platform, homeDir, env }),
+    preferBareIfOnPath: true,
+  });
 }
 
 /**

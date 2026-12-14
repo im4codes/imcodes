@@ -188,13 +188,15 @@ import { maybeCloneGitRemoteToDirectory } from './git-remote-clone.js';
 import { normalizeOptionalGitRemoteUrl } from '../../shared/git-remote-url.js';
 import {
   AGENT_AVAILABILITY_MSG,
+  AGENT_INSTALL_STAGE,
+  AGENT_INSTALL_STATUS,
   validateSessionInstallAgentMessage,
 } from '../../shared/agent-availability.js';
 import {
   detectInstalledAgentsWithMetadata,
   type DetectInstalledAgentsResult,
 } from '../agent/agent-availability.js';
-import { installAgentCli } from '../agent/agent-cli-installer.js';
+import { getInFlightInstallProgressSnapshots, installAgentCli, sanitizeInstallError } from '../agent/agent-cli-installer.js';
 import { getDefaultAckOutbox } from './ack-outbox.js';
 import { COMMAND_ACK_ERROR_DUPLICATE_COMMAND_ID, MSG_COMMAND_ACK } from '../../shared/ack-protocol.js';
 import {
@@ -10138,36 +10140,61 @@ function publishDetectAgentsResult(
 async function handleDetectAgents(cmd: Record<string, unknown>, serverLink: ServerLink): Promise<void> {
   const mySeq = ++detectAgentsRequestSeq;
   const forceRefresh = cmd.forceRefresh === true;
+  for (const snapshot of getInFlightInstallProgressSnapshots()) {
+    try {
+      serverLink.send(snapshot);
+    } catch { /* not connected */ }
+  }
   const result = await detectInstalledAgentsWithMetadata({ forceRefresh }).catch(() => null);
   if (!result) return;
+  for (const snapshot of getInFlightInstallProgressSnapshots()) {
+    try {
+      serverLink.send(snapshot);
+    } catch { /* not connected */ }
+  }
   publishDetectAgentsResult(result, mySeq, serverLink);
 }
 
 async function handleInstallAgent(cmd: Record<string, unknown>, serverLink: ServerLink): Promise<void> {
   const parsed = validateSessionInstallAgentMessage(cmd);
   if (!parsed) return;
-  await installAgentCli(parsed.agentId, {
-    onProgress: (msg) => {
-      try {
-        serverLink.send(msg);
-      } catch { /* not connected */ }
-    },
-    deps: {
-      verifyInstalled: async (agentId) => {
-        const mySeq = ++detectAgentsRequestSeq;
-        const result = await detectInstalledAgentsWithMetadata({ forceRefresh: true }).catch(() => null);
-        if (!result) {
-          return { installed: false, reason: 'Failed to verify agent availability after installation' };
-        }
-        publishDetectAgentsResult(result, mySeq, serverLink);
-        const entry = result.agents[agentId];
-        return {
-          installed: entry?.installed === true,
-          ...(entry?.reason ? { reason: entry.reason } : {}),
-        };
+  const emit = (msg: unknown) => {
+    try {
+      serverLink.send(msg);
+    } catch { /* not connected */ }
+  };
+  try {
+    await installAgentCli(parsed.agentId, {
+      onProgress: emit,
+      deps: {
+        verifyInstalled: async (agentId) => {
+          const mySeq = ++detectAgentsRequestSeq;
+          const result = await detectInstalledAgentsWithMetadata({
+            forceRefresh: true,
+            afterInstall: true,
+          }).catch(() => null);
+          if (!result) {
+            return { installed: false, reason: 'Failed to verify agent availability after installation' };
+          }
+          publishDetectAgentsResult(result, mySeq, serverLink);
+          const entry = result.agents[agentId];
+          return {
+            installed: entry?.installed === true,
+            ...(entry?.reason ? { reason: entry.reason } : {}),
+          };
+        },
       },
-    },
-  });
+    });
+  } catch (err) {
+    emit({
+      type: AGENT_AVAILABILITY_MSG.INSTALL_PROGRESS,
+      agentId: parsed.agentId,
+      status: AGENT_INSTALL_STATUS.FAILED,
+      stage: AGENT_INSTALL_STAGE.FAILED,
+      error: sanitizeInstallError(err),
+      updatedAt: Date.now(),
+    });
+  }
 }
 
 async function ensureSessionWorkingDirectory(dir: string): Promise<void> {

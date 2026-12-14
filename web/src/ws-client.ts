@@ -291,7 +291,7 @@ export type ServerMessage =
   | { type: typeof MSG_COMMAND_FAILED; commandId: string; session: string; reason: AckFailureReason | ShareDenialReason; retryable: boolean; /** Set when a shared participant's cancel was refused because the turn changed. */ activeDispatchId?: string | null }
   | { type: typeof MSG_DAEMON_ONLINE }
   | { type: typeof MSG_DAEMON_OFFLINE }
-  | { type: 'error'; message: string }
+  | { type: 'error'; message?: string; code?: string; originalType?: string; agentId?: string }
   | { type: 'pong'; id?: number | string }
   | { type: 'subsession.shells'; shells: string[] }
   | { type: typeof AGENT_AVAILABILITY_MSG.RESULT; agents: AgentAvailabilityMap; checkedAt: number }
@@ -1872,8 +1872,12 @@ export class WsClient {
     this.send({ type: AGENT_AVAILABILITY_MSG.DETECT, ...(forceRefresh ? { forceRefresh: true } : {}) });
   }
 
-  installAgent(agentId: SessionAgentType): void {
+  installAgent(agentId: SessionAgentType): boolean {
+    if (!this._connected || !this.ws || this.ws.readyState !== WebSocket.OPEN) {
+      return false;
+    }
     this.send({ type: AGENT_AVAILABILITY_MSG.INSTALL, agentId });
+    return true;
   }
 
   subSessionReadResponse(sessionName: string): void {

@@ -8,7 +8,11 @@ import {
   __resetAgentAvailabilityCacheForTests,
   type AgentAvailabilityProbeDeps,
 } from '../../src/agent/agent-availability.js';
+import { resolveQwenBinary } from '../../src/agent/providers/qwen.js';
+import { PI_BINARY_ENV, resolvePiBinary } from '../../src/agent/providers/pi/runtime.js';
+import { DSH_BINARY_ENV, resolveDshBinary } from '../../src/agent/providers/deepseek-harness/runtime.js';
 import {
+  resolveClaudeCodePathForPty,
   resolveClaudeCodePathForSdk,
   resolveExecutableForSpawn,
   resolveNodePackageRoot,
@@ -187,10 +191,9 @@ describe('detectInstalledAgents()', () => {
     });
 
     const result = await detectInstalledAgents({ deps });
-    // Exact PATH-only launchers must report false under sparse PATH:
+    // Exact PATH-only / custom-home launchers must report false when binary lives only in ~/.local/bin:
     expect(result['codex-sdk']?.installed).toBe(false);
     expect(result['codex']?.installed).toBe(false);
-    expect(result['claude-code']?.installed).toBe(false);
     expect(result['opencode']?.installed).toBe(false);
     expect(result['deepseek-harness']?.installed).toBe(false);
     expect(result['pi']?.installed).toBe(false);
@@ -199,6 +202,7 @@ describe('detectInstalledAgents()', () => {
     // Providers whose real launch path checks ~/.local/bin / candidate dirs must report true:
     expect(result['opencode-sdk']?.installed).toBe(true);
     expect(result['claude-code-sdk']?.installed).toBe(true);
+    expect(result['claude-code']?.installed).toBe(true);
     expect(result['cursor-headless']?.installed).toBe(true);
     expect(result[AGY_SDK_PROVIDER_ID]?.installed).toBe(true);
     expect(result['kimi-sdk']?.installed).toBe(true);
@@ -1216,5 +1220,84 @@ describe('detectInstalledAgents()', () => {
     });
     expect(winUserExeCustomPathext[CODEBUDDY_PROVIDER_IDS.CHINA]?.installed).toBe(true);
     expect(winUserExeCustomPathext[CODEBUDDY_PROVIDER_IDS.INTERNATIONAL]?.installed).toBe(true);
+  });
+
+  it('aligns ~/.npm-global/bin and ~/.local/bin detection with actual launchers while honoring PATH and env overrides', async () => {
+    tempRoot = await mkdtemp(path.join(tmpdir(), 'imcodes-npm-fallback-'));
+    const pathBinDir = path.join(tempRoot, 'path-bin');
+    const npmGlobalBinDir = path.join(tempRoot, '.npm-global', 'bin');
+    const localBinDir = path.join(tempRoot, '.local', 'bin');
+    await mkdir(pathBinDir, { recursive: true });
+    await mkdir(npmGlobalBinDir, { recursive: true });
+    await mkdir(localBinDir, { recursive: true });
+
+    const makeExec = async (p: string) => {
+      await writeFile(p, '#!/bin/sh\nexit 0\n');
+      await chmod(p, 0o755);
+    };
+
+    const qwenFallback = path.join(npmGlobalBinDir, 'qwen');
+    const piFallback = path.join(npmGlobalBinDir, 'pi');
+    const dshFallback = path.join(npmGlobalBinDir, 'dsh');
+    const claudeLocal = path.join(localBinDir, 'claude');
+    await makeExec(qwenFallback);
+    await makeExec(piFallback);
+    await makeExec(dshFallback);
+    await makeExec(claudeLocal);
+
+    const sparseEnv = { PATH: pathBinDir, HOME: tempRoot };
+    const detected = await detectInstalledAgents({
+      forceRefresh: true,
+      deps: {
+        platform: 'linux',
+        arch: 'x64',
+        env: sparseEnv,
+        homeDir: tempRoot,
+        imcodesHomeDir: path.join(tempRoot, '.imcodes'),
+        isProviderConnected: () => false,
+      },
+    });
+    expect(detected['qwen']?.installed).toBe(true);
+    expect(detected['pi']?.installed).toBe(true);
+    expect(detected['deepseek-harness']?.installed).toBe(true);
+    expect(detected['claude-code']?.installed).toBe(true);
+
+    expect(resolveQwenBinary(sparseEnv, tempRoot, 'linux')).toBe(qwenFallback);
+    expect(resolvePiBinary(sparseEnv, tempRoot, 'linux')).toBe(piFallback);
+    expect(resolveDshBinary(sparseEnv, tempRoot, 'linux')).toBe(dshFallback);
+    expect(resolveClaudeCodePathForPty('claude', { platform: 'linux', env: sparseEnv, homeDir: tempRoot })).toBe(claudeLocal);
+
+    // Explicit env overrides win over fallback discovery
+    expect(resolvePiBinary({ ...sparseEnv, [PI_BINARY_ENV]: '/custom/pi' }, tempRoot, 'linux')).toBe('/custom/pi');
+    expect(resolveDshBinary({ ...sparseEnv, [DSH_BINARY_ENV]: '/custom/dsh' }, tempRoot, 'linux')).toBe('/custom/dsh');
+
+    // Existing PATH binary retains priority (returns bare name for PATH resolution)
+    await makeExec(path.join(pathBinDir, 'qwen'));
+    await makeExec(path.join(pathBinDir, 'claude'));
+    expect(resolveQwenBinary(sparseEnv, tempRoot, 'linux')).toBe('qwen');
+    expect(resolveClaudeCodePathForPty('claude', { platform: 'linux', env: sparseEnv, homeDir: tempRoot })).toBe('claude');
+  });
+
+  it('propagates target arch and skip flags into installable capability metadata', async () => {
+    const armResult = await detectInstalledAgents({
+      deps: createFakeDeps({ platform: 'linux', arch: 'arm' }),
+    });
+    expect(armResult['codex-sdk']?.installable).toBe(false);
+    expect(armResult['claude-code-sdk']?.installable).toBe(false);
+    expect(armResult['opencode-sdk']?.installable).toBe(false);
+    expect(armResult[AGY_SDK_PROVIDER_ID]?.installable).toBe(false);
+
+    const skippedResult = await detectInstalledAgents({
+      deps: createFakeDeps({
+        platform: 'linux',
+        arch: 'x64',
+        env: { PATH: '/usr/bin', IMCODES_SKIP_CODEX: '1', IMCODES_SKIP_OPENCODE: 'true' },
+      }),
+    });
+    expect(skippedResult['codex']?.installable).toBe(false);
+    expect(skippedResult['codex-sdk']?.installable).toBe(false);
+    expect(skippedResult['opencode']?.installable).toBe(false);
+    expect(skippedResult['opencode-sdk']?.installable).toBe(false);
+    expect(skippedResult['kimi-sdk']?.installable).toBe(true);
   });
 });
