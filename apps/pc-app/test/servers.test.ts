@@ -2,7 +2,13 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { normalizeServerOrigin, ServerStore } from '../src/servers.js';
+import {
+  HTTPS_SERVER_URL_PREFIX,
+  normalizeAddedHttpsServerOrigin,
+  normalizeServerOrigin,
+  ServerStore,
+  stripServerUrlSchemePrefix,
+} from '../src/servers.js';
 
 describe('normalizeServerOrigin and ServerStore', () => {
   let tempDir: string;
@@ -90,5 +96,37 @@ describe('normalizeServerOrigin and ServerStore', () => {
     const recovered = new ServerStore(tempDir);
     expect(recovered.list()).toEqual([]);
     expect(recovered.getLastOrigin()).toBeNull();
+  });
+
+  it('strips leading http/https schemes and enforces strict https:// origins for added servers', () => {
+    expect(HTTPS_SERVER_URL_PREFIX).toBe('https://');
+    expect(stripServerUrlSchemePrefix('https://foo.com')).toBe('foo.com');
+    expect(stripServerUrlSchemePrefix('http://foo.com')).toBe('foo.com');
+    expect(stripServerUrlSchemePrefix('  HTTP://https://foo.com:8443/app')).toBe('foo.com:8443/app');
+    expect(stripServerUrlSchemePrefix('https://foo.com/?next=https://bar.com')).toBe('foo.com/?next=https://bar.com');
+    expect(stripServerUrlSchemePrefix('ftp://foo.com')).toBe('ftp://foo.com');
+
+    expect(normalizeAddedHttpsServerOrigin('my.imcodes.cn')).toBe('https://my.imcodes.cn');
+    expect(normalizeAddedHttpsServerOrigin('http://example.com')).toBe('https://example.com');
+    expect(normalizeAddedHttpsServerOrigin('http://localhost:3000')).toBe('https://localhost:3000');
+    expect(normalizeAddedHttpsServerOrigin('https://https://example.com:8443/app')).toBe('https://example.com:8443');
+    expect(normalizeAddedHttpsServerOrigin('https://my.imcodes.cn/?next=https://other.com')).toBe('https://my.imcodes.cn');
+
+    for (const bad of [
+      '',
+      '   ',
+      'https://',
+      'http://https://',
+      'not a url',
+      'javascript:alert(1)',
+      'file:///etc/passwd',
+      'ftp://files.im.codes',
+      'https://ftp://files.im.codes',
+      'https://user:pass@app.im.codes',
+      'user@app.im.codes',
+      '/relative/path',
+    ]) {
+      expect(() => normalizeAddedHttpsServerOrigin(bad)).toThrow();
+    }
   });
 });

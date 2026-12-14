@@ -1,5 +1,10 @@
 import { useState, useEffect, useMemo, useRef } from 'preact/hooks';
-import { isLoopbackServerHostname } from '@shared/locale-default-servers.js';
+import {
+  HTTPS_SERVER_URL_PREFIX,
+  buildHttpsServerUrlFromHostInput,
+  mergePastedHostInput,
+  stripServerUrlSchemePrefix,
+} from '@shared/server-url.js';
 import { useTranslation } from 'react-i18next';
 import {
   isNative,
@@ -15,9 +20,7 @@ import {
 } from '../native.js';
 import { readFromClipboard } from '../util/clipboard.js';
 import {
-  checkCanAddCustomServer,
   hasNativeProPlugin,
-  openNativeProPaywall,
   readSyncedCustomServersFromNativePro,
   syncCustomServersToNativePro,
 } from '../pro-extension.js';
@@ -42,13 +45,9 @@ export function ServerSetupPage({ onConnect }: Props) {
   const [error, setError] = useState<string | null>(null);
   const [adding, setAdding] = useState(false);
   const [inputUrl, setInputUrl] = useState('');
-  const [httpWarning, setHttpWarning] = useState(false);
   const [pasteHint, setPasteHint] = useState<string | null>(null);
-  const [checkingProQuota, setCheckingProQuota] = useState(false);
   const serversRef = useRef<string[]>([]);
   serversRef.current = servers;
-  const baseListLoadedRef = useRef(false);
-  const addRequestGenRef = useRef(0);
   const listMutationGenRef = useRef(0);
   const removedUrlsInSessionRef = useRef<Set<string>>(new Set());
   const localWriteChainRef = useRef<Promise<void>>(Promise.resolve());
@@ -86,11 +85,9 @@ export function ServerSetupPage({ onConnect }: Props) {
 
   useEffect(() => {
     let cancelled = false;
-    baseListLoadedRef.current = false;
     const mountListGen = listMutationGenRef.current;
     getServerList(activeLocale).then((list) => {
       if (cancelled) return;
-      baseListLoadedRef.current = true;
       const visibleBase = list.filter((u) => !removedUrlsInSessionRef.current.has(u));
       setServers((prev) => {
         if (listMutationGenRef.current === mountListGen) return visibleBase;
@@ -143,7 +140,6 @@ export function ServerSetupPage({ onConnect }: Props) {
     });
     return () => {
       cancelled = true;
-      addRequestGenRef.current += 1;
     };
   }, [activeLocale]);
 
@@ -193,53 +189,15 @@ export function ServerSetupPage({ onConnect }: Props) {
   };
 
   const handleSelectExisting = async (url: string) => {
-    addRequestGenRef.current += 1;
-    setCheckingProQuota(false);
     await handleConnect(url);
   };
 
   const handleAdd = async () => {
-    const rawTrimmed = inputUrl.trim().replace(/\/$/, '');
-    if (!rawTrimmed) return;
-    if (!isValidServerUrl(rawTrimmed)) {
+    if (!inputUrl.trim()) return;
+    const trimmed = buildHttpsServerUrlFromHostInput(inputUrl);
+    if (!trimmed) {
       setError(t('serverSetup.errorNotHttps'));
       return;
-    }
-    const trimmed = normalizeServerUrl(rawTrimmed) ?? rawTrimmed;
-    if (hasNativeProPlugin()) {
-      const requestGen = ++addRequestGenRef.current;
-      setCheckingProQuota(true);
-      try {
-        const knownServers = baseListLoadedRef.current
-          ? serversRef.current
-          : await getServerList(activeLocale);
-        if (addRequestGenRef.current !== requestGen) return;
-        const normalizedKnown = knownServers.map((u) => normalizeServerUrl(u) ?? u);
-        const isNewCustomServer =
-          !isBuiltInDefaultServerUrl(trimmed)
-          && !normalizedKnown.includes(trimmed);
-        if (isNewCustomServer) {
-          const customCount = normalizedKnown.filter((u) => !isBuiltInDefaultServerUrl(u)).length;
-          const quota = await checkCanAddCustomServer(customCount);
-          if (addRequestGenRef.current !== requestGen) return;
-          if (!quota.allowed) {
-            const paywall = await openNativeProPaywall('server_limit');
-            if (addRequestGenRef.current !== requestGen || !paywall.unlocked) return;
-          }
-        }
-      } finally {
-        if (addRequestGenRef.current === requestGen) {
-          setCheckingProQuota(false);
-        }
-      }
-      if (addRequestGenRef.current !== requestGen) return;
-    }
-    // Warn if using HTTP on a non-localhost host
-    try {
-      const parsed = new URL(trimmed);
-      setHttpWarning(parsed.protocol === 'http:' && !isLoopbackServerHostname(parsed.hostname));
-    } catch {
-      setHttpWarning(false);
     }
     setError(null);
     setPasteHint(null);
@@ -264,19 +222,28 @@ export function ServerSetupPage({ onConnect }: Props) {
   const handlePaste = async () => {
     const result = await readFromClipboard();
     if (result.ok) {
-      setInputUrl(result.text);
+      const cleaned = stripServerUrlSchemePrefix(result.text.trim());
+      setInputUrl(cleaned);
       setError(null);
       setPasteHint(null);
       inputRef.current?.focus();
-      requestAnimationFrame(keepAddPanelVisible);
+      requestAnimationFrame(() => {
+        keepAddPanelVisible();
+        const el = inputRef.current;
+        if (el) {
+          try {
+            el.setSelectionRange(cleaned.length, cleaned.length);
+          } catch {
+            // Ignore selection range errors on unsupported input environments
+          }
+        }
+      });
       return;
     }
     setPasteHint(t(result.reason === 'empty' ? 'serverSetup.pasteEmpty' : 'serverSetup.pasteUnavailable'));
   };
 
   const cancelAdd = () => {
-    addRequestGenRef.current += 1;
-    setCheckingProQuota(false);
     setAdding(false);
     setInputUrl('');
     setError(null);
@@ -296,12 +263,6 @@ export function ServerSetupPage({ onConnect }: Props) {
         {error && (
           <div class="server-setup-banner is-error">
             {error}
-          </div>
-        )}
-
-        {httpWarning && (
-          <div class="server-setup-banner is-warning">
-            {t('serverSetup.httpWarning')}
           </div>
         )}
 
@@ -348,24 +309,70 @@ export function ServerSetupPage({ onConnect }: Props) {
         {adding ? (
           <div ref={addPanelRef} class="server-setup-add-panel">
             <div class="server-setup-input-row">
-              <input
-                ref={inputRef}
-                class="input server-setup-input"
-                type="url"
-                placeholder={t('serverSetup.placeholder')}
-                value={inputUrl}
-                onFocus={keepAddPanelVisible}
-                onInput={(e) => {
-                  setInputUrl((e.target as HTMLInputElement).value);
-                  setError(null);
-                  setPasteHint(null);
-                }}
-                autoFocus
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter') handleAdd();
-                  if (e.key === 'Escape') cancelAdd();
-                }}
-              />
+              <div class="server-setup-url-field">
+                <span class="server-setup-url-prefix" aria-hidden="true">{HTTPS_SERVER_URL_PREFIX}</span>
+                <input
+                  ref={inputRef}
+                  class="input server-setup-input"
+                  type="text"
+                  inputMode="url"
+                  autoCapitalize="none"
+                  autoCorrect="off"
+                  spellcheck={false}
+                  placeholder={stripServerUrlSchemePrefix(t('serverSetup.placeholder'))}
+                  value={inputUrl}
+                  onFocus={keepAddPanelVisible}
+                  onPaste={(e) => {
+                    const pasted = e.clipboardData?.getData('text/plain');
+                    if (!pasted) return;
+                    e.preventDefault();
+                    const el = e.currentTarget;
+                    const { value: next, caretPosition } = mergePastedHostInput(
+                      el.value,
+                      pasted,
+                      el.selectionStart,
+                      el.selectionEnd,
+                    );
+                    el.value = next;
+                    setInputUrl(next);
+                    setError(null);
+                    setPasteHint(null);
+                    requestAnimationFrame(() => {
+                      try {
+                        el.setSelectionRange(caretPosition, caretPosition);
+                      } catch {
+                        // Ignore selection range errors on unsupported input environments
+                      }
+                    });
+                  }}
+                  onInput={(e) => {
+                    const el = e.currentTarget;
+                    const rawValue = el.value;
+                    const next = stripServerUrlSchemePrefix(rawValue);
+                    if (next !== rawValue) {
+                      const prevPos = el.selectionStart;
+                      const delta = rawValue.length - next.length;
+                      el.value = next;
+                      if (typeof prevPos === 'number') {
+                        const nextPos = Math.max(0, prevPos - delta);
+                        try {
+                          el.setSelectionRange(nextPos, nextPos);
+                        } catch {
+                          // Ignore selection range errors on unsupported input environments
+                        }
+                      }
+                    }
+                    setInputUrl(next);
+                    setError(null);
+                    setPasteHint(null);
+                  }}
+                  autoFocus
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') handleAdd();
+                    if (e.key === 'Escape') cancelAdd();
+                  }}
+                />
+              </div>
               <button
                 type="button"
                 class="btn btn-secondary server-setup-paste-btn"
@@ -389,7 +396,7 @@ export function ServerSetupPage({ onConnect }: Props) {
                 type="button"
                 class="btn btn-primary"
                 onClick={handleAdd}
-                disabled={!inputUrl.trim() || !!connecting || checkingProQuota}
+                disabled={!stripServerUrlSchemePrefix(inputUrl).trim() || !!connecting}
               >
                 {t('serverSetup.connect')}
               </button>

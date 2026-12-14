@@ -231,4 +231,44 @@ describe('native server URL list', () => {
       vi.unstubAllGlobals();
     }
   });
+
+  it('strips leading http/https schemes and forces https:// origins via shared server-url helpers', async () => {
+    const {
+      HTTPS_SERVER_URL_PREFIX,
+      buildHttpsServerUrlFromHostInput,
+      mergePastedHostInput,
+      stripServerUrlSchemePrefix,
+    } = await import('../../shared/server-url.js');
+
+    expect(HTTPS_SERVER_URL_PREFIX).toBe('https://');
+    expect(stripServerUrlSchemePrefix('https://foo.com')).toBe('foo.com');
+    expect(stripServerUrlSchemePrefix('http://foo.com')).toBe('foo.com');
+    expect(stripServerUrlSchemePrefix('https://https://foo.com:8443/app')).toBe('foo.com:8443/app');
+    expect(stripServerUrlSchemePrefix('  HTTP://  https://foo.com/?next=https://bar.com')).toBe('foo.com/?next=https://bar.com');
+    expect(stripServerUrlSchemePrefix('ftp://foo.com')).toBe('ftp://foo.com');
+    expect(stripServerUrlSchemePrefix('javascript:alert(1)')).toBe('javascript:alert(1)');
+
+    expect(mergePastedHostInput('', '  https://https://foo.com  ')).toEqual({ value: 'foo.com', caretPosition: 7 });
+    expect(mergePastedHostInput('https://', 'http://localhost:3000', 0, 0)).toEqual({
+      value: 'localhost:3000',
+      caretPosition: 14,
+    });
+    expect(mergePastedHostInput('a.com', 'https://sub.', 0, 0)).toEqual({
+      value: 'sub.a.com',
+      caretPosition: 4,
+    });
+
+    expect(buildHttpsServerUrlFromHostInput('my.imcodes.cn')).toBe('https://my.imcodes.cn');
+    expect(buildHttpsServerUrlFromHostInput('http://example.com')).toBe('https://example.com');
+    expect(buildHttpsServerUrlFromHostInput('http://localhost:3000')).toBe('https://localhost:3000');
+    expect(buildHttpsServerUrlFromHostInput('https://https://example.com:8443/app')).toBe('https://example.com:8443');
+    expect(buildHttpsServerUrlFromHostInput('https://my.imcodes.cn/?next=https://other.com')).toBe('https://my.imcodes.cn');
+    expect(buildHttpsServerUrlFromHostInput('')).toBeNull();
+    expect(buildHttpsServerUrlFromHostInput('https://')).toBeNull();
+    expect(buildHttpsServerUrlFromHostInput('javascript:alert(1)')).toBeNull();
+    expect(buildHttpsServerUrlFromHostInput('file:///etc/passwd')).toBeNull();
+    expect(buildHttpsServerUrlFromHostInput('ftp://foo.com')).toBeNull();
+    expect(buildHttpsServerUrlFromHostInput('https://user:pass@foo.com')).toBeNull();
+    expect(buildHttpsServerUrlFromHostInput('https://ftp://foo.com')).toBeNull();
+  });
 });

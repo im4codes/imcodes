@@ -16,6 +16,73 @@ export interface PersistedServersState {
 const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]', '::1']);
 
 /**
+ * Fixed external HTTPS scheme prefix for add-server inputs.
+ * Note: `apps/pc-app` compiles with `rootDir: "."` and cannot import `../../shared/`;
+ * keep semantics in sync with `shared/server-url.ts`.
+ */
+export const HTTPS_SERVER_URL_PREFIX = 'https://';
+
+const LEADING_HTTP_SCHEME_PREFIX_RE = /^\s*((?:https?:\/\/\s*)+)/i;
+
+/**
+ * Strip any leading `http://` or `https://` scheme prefixes while leaving other
+ * schemes (e.g. `ftp://`, `javascript:`, `file:///`) and query parameters intact.
+ */
+export function stripServerUrlSchemePrefix(raw: string): string {
+  const value = String(raw ?? '');
+  const match = value.match(LEADING_HTTP_SCHEME_PREFIX_RE);
+  if (!match) return value;
+  return value.slice(match[0].length);
+}
+
+/**
+ * Normalize and validate an added server URL strictly as an `https://` origin.
+ * Strips any leading `http://` or `https://` prefixes, prepends `https://`, and
+ * rejects non-HTTP(S) schemes, embedded credentials, and invalid hostnames.
+ */
+export function normalizeAddedHttpsServerOrigin(raw: string): string {
+  const trimmed = String(raw ?? '').trim();
+  if (!trimmed) {
+    throw new Error('Server URL cannot be empty');
+  }
+  const stripped = stripServerUrlSchemePrefix(trimmed).trim();
+  if (!stripped) {
+    throw new Error('Server URL cannot be empty');
+  }
+  if (stripped.startsWith('/') || stripped.startsWith('\\')) {
+    throw new Error(`Invalid server URL: ${raw}`);
+  }
+  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(stripped)) {
+    throw new Error('Unsupported server URL scheme; only https:// is supported');
+  }
+  const authorityPart = stripped.split(/[/?#]/, 1)[0] ?? '';
+  if (/^[a-z][a-z0-9+.-]*:(?!\d+$)/i.test(authorityPart)) {
+    throw new Error('Unsupported server URL scheme; only https:// is supported');
+  }
+  if (authorityPart.includes('@')) {
+    throw new Error('Server URL must not include embedded credentials');
+  }
+
+  let parsed: URL;
+  try {
+    parsed = new URL(`${HTTPS_SERVER_URL_PREFIX}${stripped}`);
+  } catch {
+    throw new Error(`Invalid server URL: ${raw}`);
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error('Server URL must not include embedded credentials');
+  }
+  const hostname = parsed.hostname.toLowerCase();
+  if (!hostname || hostname === '.' || hostname === '..') {
+    throw new Error('Server URL must include a hostname');
+  }
+  if (parsed.protocol !== 'https:') {
+    throw new Error('Unsupported server URL scheme; only https:// is supported');
+  }
+  return parsed.origin;
+}
+
+/**
  * Normalize and validate a server URL strictly to its exact URL origin.
  * Allows `https:` for any host and `http:` only for loopback development hosts.
  * Rejects embedded credentials and all other schemes.

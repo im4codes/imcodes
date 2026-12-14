@@ -8,7 +8,8 @@ import { COOKIE_CSRF, COOKIE_SESSION, type CookieLike, type CookiesChangeEventLi
 import { PC_APP_LOCALES, tPcApp } from '../src/i18n.js';
 import { buildAppMenuTemplate, matchPcAppMenuShortcut, type MenuItemOptionsLike } from '../src/menu.js';
 import { MAIN_WINDOW_WEB_PREFERENCES } from '../src/security.js';
-import { buildWelcomeDataUrl, openAddServerPrompt } from '../src/server-prompt.js';
+import { JSDOM } from 'jsdom';
+import { buildServerPromptDataUrl, buildWelcomeDataUrl, openAddServerPrompt } from '../src/server-prompt.js';
 import { BIND_FAILURE_PROMPT_ORIGIN } from '../src/bind-failure-prompt.js';
 import { MIC_TEST_OVERLAY_ID } from '../src/mic-test.js';
 import { PC_APP_SHORTCUTS_CHANNELS, createPcAppShell, type ShellWindowLike } from '../src/shell.js';
@@ -255,16 +256,24 @@ describe('PC App V1 shell lifecycle, server menu switcher, and sandboxed server 
 
     expect(windowOpenFn!({ url: 'https://evil.example' })).toEqual({ action: 'deny' });
 
-    // Invalid remote http submission re-renders inline error without closing
-    const badEv = { preventDefault: vi.fn() };
-    wc.emit('will-navigate', badEv, 'https://imcodes-prompt.local/submit?url=http%3A%2F%2Finsecure.example&label=Test');
-    expect(badEv.preventDefault).toHaveBeenCalledTimes(1);
-    expect(closed).toBe(false);
-    expect(decodeURIComponent(loadedUrls.at(-1)!)).toContain('Unsupported server URL scheme');
+    // Invalid scheme / credential submissions re-render inline error without closing, stripping leading scheme from echo value
+    for (const [badUrl, expectedValue] of [
+      ['ftp://insecure.example', 'ftp://insecure.example'],
+      ['javascript:alert(1)', 'javascript:alert(1)'],
+      ['https://u:p@host.example', 'u:p@host.example'],
+    ] as const) {
+      const badEv = { preventDefault: vi.fn() };
+      wc.emit('will-navigate', badEv, `https://imcodes-prompt.local/submit?url=${encodeURIComponent(badUrl)}&label=Test`);
+      expect(badEv.preventDefault).toHaveBeenCalledTimes(1);
+      expect(closed).toBe(false);
+      const errHtml = decodeURIComponent(loadedUrls.at(-1)!);
+      expect(errHtml).toContain('role="alert"');
+      expect(errHtml).toContain(`value="${expectedValue}"`);
+    }
 
-    // Valid https submission resolves normalized origin + label and closes modal
+    // Bare host or pasted http:// submission normalizes strictly to https:// and closes modal
     const goodEv = { preventDefault: vi.fn() };
-    wc.emit('will-navigate', goodEv, 'https://imcodes-prompt.local/submit?url=https%3A%2F%2Fmy.im.codes%2Fpath&label=Office');
+    wc.emit('will-navigate', goodEv, 'https://imcodes-prompt.local/submit?url=http%3A%2F%2Fmy.im.codes%2Fpath&label=Office');
     expect(goodEv.preventDefault).toHaveBeenCalledTimes(1);
     await expect(resultPromise).resolves.toEqual({ origin: 'https://my.im.codes', label: 'Office' });
     expect(closed).toBe(true);
@@ -324,7 +333,7 @@ describe('PC App V1 shell lifecycle, server menu switcher, and sandboxed server 
       expect(decodeURIComponent(buildWelcomeDataUrl(0))).toContain('https://imcodes-welcome.local/add');
 
       // Invalid URL submission renders inline role="alert" banner and preserves inputs
-      for (const badUrl of ['javascript:alert(1)', 'file:///etc/passwd', 'http://evil.com', 'https://u:p@host.example']) {
+      for (const badUrl of ['javascript:alert(1)', 'file:///etc/passwd', 'ftp://evil.com', 'https://u:p@host.example']) {
         const badEv = { preventDefault: vi.fn() };
         createdWin.webContentsEmitter.emit(
           'will-navigate',
@@ -378,6 +387,24 @@ describe('PC App V1 shell lifecycle, server menu switcher, and sandboxed server 
         expect(shell.store.list()).toEqual([]);
       });
 
+      // Submitting pasted http:// URL via /add upgrades strictly to https:// (forbidding http://)
+      const httpAddEv = { preventDefault: vi.fn() };
+      createdWin.webContentsEmitter.emit(
+        'will-navigate',
+        httpAddEv,
+        `https://imcodes-welcome.local/add?url=${encodeURIComponent('http://upgraded.im.codes/app')}&label=Upgraded`,
+      );
+      expect(httpAddEv.preventDefault).toHaveBeenCalled();
+      await vi.waitFor(() => {
+        expect(shell.controller.getActiveOrigin()).toBe('https://upgraded.im.codes');
+      });
+      expect(shell.store.list().map((s) => s.origin)).toEqual(['https://upgraded.im.codes']);
+      findMenuItem(latestMenu, 'server:switch')?.click?.();
+      await vi.waitFor(() => {
+        expect(shell.controller.getActiveOrigin()).toBeNull();
+        expect(createdWin.webContents.getURL().startsWith('data:text/html')).toBe(true);
+      });
+
       // Clicking detected server card connects directly
       const connectEv = { preventDefault: vi.fn() };
       createdWin.webContentsEmitter.emit(
@@ -391,6 +418,63 @@ describe('PC App V1 shell lifecycle, server menu switcher, and sandboxed server 
       });
     } finally {
       rmSync(fakeHome, { recursive: true, force: true });
+    }
+  });
+
+  it('renders fixed external https:// prefix, enforces SHA-256 CSP without unsafe-inline script, and strips pasted/typed prefixes in DOM for both welcome and prompt pages', () => {
+    const pages = [
+      {
+        name: 'welcome',
+        html: decodeURIComponent(buildWelcomeDataUrl({ locale: 'zh-CN' }).replace('data:text/html;charset=utf-8,', '')),
+        prefixSelector: '.server-setup-url-prefix',
+        inputSelector: '#welcome-url',
+      },
+      {
+        name: 'prompt',
+        html: decodeURIComponent(buildServerPromptDataUrl({ locale: 'zh-CN' }).replace('data:text/html;charset=utf-8,', '')),
+        prefixSelector: '.url-prefix',
+        inputSelector: '#url',
+      },
+    ] as const;
+
+    for (const page of pages) {
+      const dom = new JSDOM(page.html, { runScripts: 'dangerously' });
+      const doc = dom.window.document;
+
+      const csp = doc.querySelector('meta[http-equiv="Content-Security-Policy"]')?.getAttribute('content') ?? '';
+      expect(csp).toContain("default-src 'none'; style-src 'unsafe-inline';");
+      expect(csp).toMatch(/script-src 'sha256-[A-Za-z0-9+/=]+';/);
+      expect(csp).not.toMatch(/script-src[^;]*'unsafe-inline'/);
+
+      const scriptText = doc.querySelector('script')?.textContent ?? '';
+      const expectedHash = createHash('sha256').update(scriptText, 'utf8').digest('base64');
+      expect(csp).toContain(`script-src 'sha256-${expectedHash}';`);
+
+      const prefix = doc.querySelector(page.prefixSelector);
+      expect(prefix?.textContent).toBe('https://');
+
+      const input = doc.querySelector(page.inputSelector) as HTMLInputElement;
+      expect(input).toBeTruthy();
+      expect(input.value).toBe('');
+      expect(input.getAttribute('placeholder')).toBe('app.im.codes');
+
+      // Simulate paste of repeated/http schemes
+      const pasteEv = new dom.window.Event('paste', { bubbles: true, cancelable: true }) as Event & {
+        clipboardData?: { getData(type: string): string };
+      };
+      pasteEv.clipboardData = {
+        getData: (type: string) => (type === 'text/plain' ? 'HTTP://https://foo.com:8443/app' : ''),
+      };
+      input.dispatchEvent(pasteEv);
+      expect(pasteEv.defaultPrevented).toBe(true);
+      expect(input.value).toBe('foo.com:8443/app');
+
+      // Simulate input typing https:// prefix or query string URL
+      input.value = 'https://my.imcodes.cn/?next=https://other.com';
+      input.dispatchEvent(new dom.window.Event('input', { bubbles: true }));
+      expect(input.value).toBe('my.imcodes.cn/?next=https://other.com');
+
+      dom.window.close();
     }
   });
 

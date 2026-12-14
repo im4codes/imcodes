@@ -103,7 +103,7 @@ describe('ServerSetupPage locale-default servers', () => {
     await waitFor(() => expect(screen.queryByText('https://custom.example.com')).toBeNull());
   });
 
-  it('integrates optional native Pro server quota, paywall unlock, and synced servers while never blocking saved or default servers', async () => {
+  it('allows unlimited custom server additions without quota/paywall gating while keeping Pro synced servers', async () => {
     await addServerToList('https://saved.example.com');
     const canAddCustomServer = vi.fn(async () => ({ allowed: false, reason: 'server_limit' }));
     const openPaywall = vi.fn(async () => ({ unlocked: false }));
@@ -129,14 +129,14 @@ describe('ServerSetupPage locale-default servers', () => {
     await waitFor(() => expect(screen.getByText('https://synced.example.com')).toBeTruthy());
     expect(screen.queryByText('http://invalid.example.com')).toBeNull();
 
-    // Existing saved custom server and official default server can ALWAYS connect without gating.
+    // Existing saved custom server and official default server connect freely.
     fireEvent.click(screen.getByText('https://saved.example.com'));
     await waitFor(() => expect(onConnect).toHaveBeenCalledWith('https://saved.example.com'));
     fireEvent.click(screen.getByText(DEFAULT_SERVER_URL));
     await waitFor(() => expect(onConnect).toHaveBeenCalledWith(DEFAULT_SERVER_URL));
-    expect(canAddCustomServer).not.toHaveBeenCalled();
 
-    // Adding a NEW custom server checks quota and aborts when paywall is dismissed without unlock.
+    // Adding a NEW custom server succeeds directly without quota/paywall gating even when plugin reports server_limit,
+    // and continues syncing custom server URLs.
     fireEvent.click(screen.getByRole('button', { name: 'serverSetup.addServer' }));
     fireEvent.input(screen.getByPlaceholderText('serverSetup.placeholder'), {
       target: { value: 'https://brand-new.example.com' },
@@ -144,19 +144,11 @@ describe('ServerSetupPage locale-default servers', () => {
     fireEvent.click(screen.getByRole('button', { name: 'serverSetup.connect' }));
 
     await waitFor(() => {
-      expect(canAddCustomServer).toHaveBeenCalledWith({ count: 2 });
-      expect(openPaywall).toHaveBeenCalledWith({ reason: 'server_limit' });
-    });
-    expect(onConnect).toHaveBeenCalledTimes(2);
-    expect(screen.queryByText('https://brand-new.example.com')).toBeNull();
-
-    // Unlocking via paywall allows adding & connecting, then syncs custom server URLs.
-    openPaywall.mockResolvedValueOnce({ unlocked: true });
-    fireEvent.click(screen.getByRole('button', { name: 'serverSetup.connect' }));
-    await waitFor(() => {
       expect(onConnect).toHaveBeenCalledWith('https://brand-new.example.com');
     });
-    expect(syncCustomServers).toHaveBeenCalled();
+    expect(canAddCustomServer).not.toHaveBeenCalled();
+    expect(openPaywall).not.toHaveBeenCalled();
+    await waitFor(() => expect(syncCustomServers).toHaveBeenCalled());
 
     // Removing a custom server syncs updated custom URLs.
     const removeButtons = screen.getAllByRole('button', { name: 'Remove' });
@@ -242,9 +234,8 @@ describe('ServerSetupPage locale-default servers', () => {
     expect(canAddCustomServer).not.toHaveBeenCalled();
   });
 
-  it('does not block base server list behind slow synced custom server fetch and cancels stale add on Cancel or existing server click', async () => {
+  it('does not block base server list behind slow synced custom server fetch and resets draft on Cancel', async () => {
     let resolveSynced!: (v: { urls: string[] }) => void;
-    let resolvePaywall!: (v: { unlocked: boolean }) => void;
 
     stubNativeCapacitor({
       ImcodesPro: {
@@ -252,16 +243,6 @@ describe('ServerSetupPage locale-default servers', () => {
           () =>
             new Promise<{ urls: string[] }>((r) => {
               resolveSynced = r;
-            }),
-        ),
-        canAddCustomServer: vi.fn(async ({ count }: { count: number }) => ({
-          allowed: count < 1,
-          reason: count >= 1 ? 'server_limit' : undefined,
-        })),
-        openPaywall: vi.fn(
-          () =>
-            new Promise<{ unlocked: boolean }>((r) => {
-              resolvePaywall = r;
             }),
         ),
         syncCustomServers: vi.fn(async () => undefined),
@@ -277,41 +258,19 @@ describe('ServerSetupPage locale-default servers', () => {
     await waitFor(() => expect(screen.getByText('https://saved-a.example.com')).toBeTruthy());
     expect(screen.getByText(DEFAULT_SERVER_URL)).toBeTruthy();
 
-    // Start adding a second custom server while paywall is pending, then press Cancel before paywall resolves.
+    // Cancel clears draft without connecting, and selecting an existing saved server connects cleanly while late sync arrives.
     fireEvent.click(screen.getByRole('button', { name: 'serverSetup.addServer' }));
     fireEvent.input(screen.getByPlaceholderText('serverSetup.placeholder'), {
       target: { value: 'https://blocked-new.example.com' },
     });
-    fireEvent.click(screen.getByRole('button', { name: 'serverSetup.connect' }));
-    await waitFor(() => expect(resolvePaywall).toBeTypeOf('function'));
-
     fireEvent.click(screen.getByRole('button', { name: 'common.cancel' }));
-    resolvePaywall({ unlocked: true });
-    await Promise.resolve();
     expect(onConnect).not.toHaveBeenCalledWith('https://blocked-new.example.com');
 
-    // Selecting an existing saved server also supersedes a pending paywall add request.
-    let resolveSecondPaywall!: (v: { unlocked: boolean }) => void;
-    vi.mocked((globalThis as any).Capacitor.Plugins.ImcodesPro.openPaywall).mockImplementationOnce(
-      () =>
-        new Promise<{ unlocked: boolean }>((r) => {
-          resolveSecondPaywall = r;
-        }),
-    );
-    fireEvent.click(screen.getByRole('button', { name: 'serverSetup.addServer' }));
-    fireEvent.input(screen.getByPlaceholderText('serverSetup.placeholder'), {
-      target: { value: 'https://blocked-second.example.com' },
-    });
-    fireEvent.click(screen.getByRole('button', { name: 'serverSetup.connect' }));
-    await waitFor(() => expect(resolveSecondPaywall).toBeTypeOf('function'));
+    resolveSynced?.({ urls: ['https://late-sync.example.com'] });
+    await waitFor(() => expect(screen.getByText('https://late-sync.example.com')).toBeTruthy());
 
     fireEvent.click(screen.getByText('https://saved-a.example.com'));
     await waitFor(() => expect(onConnect).toHaveBeenCalledWith('https://saved-a.example.com'));
-
-    resolveSecondPaywall({ unlocked: true });
-    resolveSynced?.({ urls: ['https://late-sync.example.com'] });
-    await Promise.resolve();
-    expect(onConnect).not.toHaveBeenCalledWith('https://blocked-second.example.com');
   });
 
   it('does not resurrect a locally removed server when an older in-flight native cloud snapshot resolves afterward', async () => {
@@ -447,7 +406,7 @@ describe('ServerSetupPage locale-default servers', () => {
     const onConnect = vi.fn();
     const { rerender } = render(<ServerSetupPage onConnect={onConnect} />);
 
-    // 1. In zh-CN with DEFAULT_SERVER_URL + https://cn.example.test, adding the 1st real custom server sees count === 0.
+    // 1. In zh-CN with DEFAULT_SERVER_URL + https://cn.example.test, adding a custom server never triggers quota or paywall.
     await waitFor(() => expect(screen.getByText('https://cn.example.test')).toBeTruthy());
     fireEvent.click(screen.getByRole('button', { name: 'serverSetup.addServer' }));
     fireEvent.input(screen.getByPlaceholderText('serverSetup.placeholder'), {
@@ -455,7 +414,7 @@ describe('ServerSetupPage locale-default servers', () => {
     });
     fireEvent.click(screen.getByRole('button', { name: 'serverSetup.connect' }));
     await waitFor(() => expect(onConnect).toHaveBeenCalledWith('https://custom-one.example.test'));
-    expect(canAddCustomServer).toHaveBeenCalledWith({ count: 0 });
+    expect(canAddCustomServer).not.toHaveBeenCalled();
     expect(openPaywall).not.toHaveBeenCalled();
 
     // 2. Connect to https://cn.example.test while in zh-CN (persisting it into deck_server_list), then remove custom-one and switch to en.
@@ -470,14 +429,14 @@ describe('ServerSetupPage locale-default servers', () => {
     rerender(<ServerSetupPage onConnect={onConnect} />);
     await waitFor(() => expect(screen.getByText('https://cn.example.test')).toBeTruthy());
 
-    // 3. In en with persisted https://cn.example.test in list, adding a 1st real custom server still sees count === 0 and sync excludes built-ins.
+    // 3. In en with persisted https://cn.example.test in list, adding a custom server still never hits quota/paywall and sync excludes built-ins.
     fireEvent.click(screen.getByRole('button', { name: 'serverSetup.addServer' }));
     fireEvent.input(screen.getByPlaceholderText('serverSetup.placeholder'), {
       target: { value: 'https://custom-two.example.test' },
     });
     fireEvent.click(screen.getByRole('button', { name: 'serverSetup.connect' }));
     await waitFor(() => expect(onConnect).toHaveBeenCalledWith('https://custom-two.example.test'));
-    expect(canAddCustomServer).toHaveBeenCalledWith({ count: 0 });
+    expect(canAddCustomServer).not.toHaveBeenCalled();
     expect(openPaywall).not.toHaveBeenCalled();
     await waitFor(() => expect(syncCustomServers).toHaveBeenLastCalledWith({ urls: ['https://custom-two.example.test'] }));
 
@@ -494,10 +453,11 @@ describe('ServerSetupPage locale-default servers', () => {
     await waitFor(() => expect(syncCustomServers).toHaveBeenLastCalledWith({ urls: ['https://custom-two.example.test'] }));
   });
 
-  it('exempts IPv6 loopback HTTP compiled locale default servers ([::1]) from custom count, paywall, and pro sync', async () => {
+  it('exempts IPv6 loopback compiled locale default servers ([::1]) from custom count, paywall, and pro sync while enforcing https:// on manual add', async () => {
     const { parseLocaleDefaultServers } = await import('../../../shared/locale-default-servers.js');
     const parsedRules = parseLocaleDefaultServers(JSON.stringify([
       { url: 'http://[::1]:8765', locales: ['zh'], label: 'IPv6 Dev Relay' },
+      { url: 'https://[::1]:8443', locales: ['zh'], label: 'IPv6 HTTPS Relay' },
     ]));
     vi.stubGlobal('__LOCALE_DEFAULT_SERVERS__', parsedRules);
 
@@ -526,7 +486,7 @@ describe('ServerSetupPage locale-default servers', () => {
     expect(canAddCustomServer).not.toHaveBeenCalled();
 
     // Switch to en with visited http://[::1]:8765 in persisted list: adding 1st custom server sees count === 0,
-    // and manually entering http://[::1]:8765/ skips quota/paywall and syncs only custom servers.
+    // and manually entering http://[::1]:8443/ strips http:// -> connects as https://[::1]:8443 while skipping quota/paywall.
     i18nState.language = 'en';
     rerender(<ServerSetupPage onConnect={onConnect} />);
     await waitFor(() => expect(screen.getByText('http://[::1]:8765')).toBeTruthy());
@@ -537,20 +497,90 @@ describe('ServerSetupPage locale-default servers', () => {
     });
     fireEvent.click(screen.getByRole('button', { name: 'serverSetup.connect' }));
     await waitFor(() => expect(onConnect).toHaveBeenCalledWith('https://real-custom.example.test'));
-    expect(canAddCustomServer).toHaveBeenCalledWith({ count: 0 });
+    expect(canAddCustomServer).not.toHaveBeenCalled();
     expect(openPaywall).not.toHaveBeenCalled();
     await waitFor(() => expect(syncCustomServers).toHaveBeenLastCalledWith({ urls: ['https://real-custom.example.test'] }));
 
     canAddCustomServer.mockClear();
     fireEvent.click(screen.getByRole('button', { name: 'serverSetup.addServer' }));
-    fireEvent.input(screen.getByPlaceholderText('serverSetup.placeholder'), {
-      target: { value: 'http://[::1]:8765/' },
+    const ipv6Input = screen.getByPlaceholderText('serverSetup.placeholder') as HTMLInputElement;
+    fireEvent.input(ipv6Input, {
+      target: { value: 'http://[::1]:8443/' },
     });
+    expect(ipv6Input.value).toBe('[::1]:8443/');
     fireEvent.click(screen.getByRole('button', { name: 'serverSetup.connect' }));
-    await waitFor(() => expect(onConnect).toHaveBeenCalledTimes(3));
+    await waitFor(() => expect(onConnect).toHaveBeenCalledWith('https://[::1]:8443'));
     expect(canAddCustomServer).not.toHaveBeenCalled();
     expect(openPaywall).not.toHaveBeenCalled();
     expect(screen.queryByText('serverSetup.httpWarning')).toBeNull();
     await waitFor(() => expect(syncCustomServers).toHaveBeenLastCalledWith({ urls: ['https://real-custom.example.test'] }));
+  });
+
+  it('renders fixed external https:// prefix, strips typed/pasted schemes in real time, and forbids http or invalid schemes', async () => {
+    const { readFromClipboard } = await import('../../src/util/clipboard.js');
+    vi.stubGlobal('fetch', vi.fn(async () => ({ ok: true })));
+    const onConnect = vi.fn();
+    const { container } = render(<ServerSetupPage onConnect={onConnect} />);
+
+    await waitFor(() => expect(screen.getByText(DEFAULT_SERVER_URL)).toBeTruthy());
+    fireEvent.click(screen.getByRole('button', { name: 'serverSetup.addServer' }));
+
+    const prefix = container.querySelector('.server-setup-url-prefix');
+    expect(prefix?.textContent).toBe('https://');
+
+    const input = screen.getByPlaceholderText('serverSetup.placeholder') as HTMLInputElement;
+    expect(input.value).toBe('');
+    expect(input.getAttribute('type')).toBe('text');
+    expect(input.getAttribute('inputmode')).toBe('url');
+    expect(input.getAttribute('autocapitalize')).toBe('none');
+    expect(input.getAttribute('autocorrect')).toBe('off');
+
+    const connectBtn = screen.getByRole('button', { name: 'serverSetup.connect' }) as HTMLButtonElement;
+    expect(connectBtn.disabled).toBe(true);
+
+    // Typing or inputting repeated / mixed-case / http schemes strips prefix in real time
+    fireEvent.input(input, { target: { value: 'HTTP://https://foo.com:8443/app' } });
+    expect(input.value).toBe('foo.com:8443/app');
+    expect(connectBtn.disabled).toBe(false);
+
+    // Native DOM paste replaces scheme prefix and preserves query parameter URLs
+    fireEvent.input(input, { target: { value: '' } });
+    fireEvent.paste(input, {
+      clipboardData: {
+        getData: (type: string) => (type === 'text/plain' ? '  https://https://my.imcodes.cn/?next=https://other.com  ' : ''),
+      },
+    });
+    expect(input.value).toBe('my.imcodes.cn/?next=https://other.com');
+
+    // One-tap Paste button strips http:// (upgrades localhost/remote to https://)
+    vi.mocked(readFromClipboard).mockResolvedValueOnce({ ok: true, text: 'http://localhost:3000' });
+    fireEvent.click(screen.getByRole('button', { name: 'serverSetup.paste' }));
+    await waitFor(() => expect(input.value).toBe('localhost:3000'));
+    fireEvent.click(connectBtn);
+    await waitFor(() => expect(onConnect).toHaveBeenCalledWith('https://localhost:3000'));
+
+    // Rejects javascript:, file:, ftp:, embedded credentials, and spaces without calling onConnect
+    for (const bad of [
+      'javascript:alert(1)',
+      'file:///etc/passwd',
+      'ftp://foo.com',
+      'https://user:pass@foo.com',
+      'not a url',
+    ]) {
+      onConnect.mockClear();
+      fireEvent.click(screen.getByRole('button', { name: 'serverSetup.addServer' }));
+      const nextInput = screen.getByPlaceholderText('serverSetup.placeholder') as HTMLInputElement;
+      fireEvent.input(nextInput, { target: { value: bad } });
+      fireEvent.click(screen.getByRole('button', { name: 'serverSetup.connect' }));
+      expect(screen.getByText('serverSetup.errorNotHttps')).toBeTruthy();
+      expect(onConnect).not.toHaveBeenCalled();
+      fireEvent.click(screen.getByRole('button', { name: 'common.cancel' }));
+    }
+
+    // Bare domain connects as https://
+    fireEvent.click(screen.getByRole('button', { name: 'serverSetup.addServer' }));
+    fireEvent.input(screen.getByPlaceholderText('serverSetup.placeholder'), { target: { value: 'my.imcodes.cn' } });
+    fireEvent.click(screen.getByRole('button', { name: 'serverSetup.connect' }));
+    await waitFor(() => expect(onConnect).toHaveBeenCalledWith('https://my.imcodes.cn'));
   });
 });

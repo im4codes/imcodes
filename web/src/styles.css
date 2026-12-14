@@ -6342,6 +6342,55 @@ html.pro-unlocked .login-brand-logo {
   gap: 8px;
   margin-bottom: 10px;
 }
+.server-setup-url-field {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: stretch;
+  min-height: 40px;
+  border-radius: 7px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: var(--nd-bg, #080b10);
+  overflow: hidden;
+  transition: border-color 0.15s ease, box-shadow 0.15s ease;
+}
+.server-setup-url-field:hover {
+  border-color: rgba(255, 255, 255, 0.24);
+}
+.server-setup-url-field:focus-within {
+  border-color: rgba(56, 189, 248, 0.65);
+  box-shadow: 0 0 0 3px rgba(56, 189, 248, 0.12);
+}
+.server-setup-url-prefix {
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+  padding: 0 8px 0 10px;
+  font-family: 'SF Mono', 'Fira Code', ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 13px;
+  color: #94a3b8;
+  background: rgba(255, 255, 255, 0.05);
+  border-right: 1px solid rgba(255, 255, 255, 0.12);
+  user-select: none;
+  -webkit-user-select: none;
+}
+.server-setup-url-field .server-setup-input,
+.server-setup-url-field .server-setup-input:hover:not(:disabled),
+.server-setup-url-field .server-setup-input:focus,
+.server-setup-url-field .server-setup-input:focus-visible {
+  flex: 1;
+  min-width: 0;
+  width: 100%;
+  min-height: 38px;
+  padding: 8px 10px;
+  border: none;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+  outline: none;
+  font-size: 15px;
+  box-sizing: border-box;
+}
 .server-setup-input {
   flex: 1;
   min-width: 0;

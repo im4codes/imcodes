@@ -1,6 +1,13 @@
+import { createHash } from 'node:crypto';
 import { normalizePcAppLocale, tPcApp } from './i18n.js';
 import { MAIN_WINDOW_WEB_PREFERENCES } from './security.js';
-import { normalizeServerOrigin, type SavedServer } from './servers.js';
+import {
+  HTTPS_SERVER_URL_PREFIX,
+  normalizeAddedHttpsServerOrigin,
+  normalizeServerOrigin,
+  stripServerUrlSchemePrefix,
+  type SavedServer,
+} from './servers.js';
 import {
   loadPcAppBuildConfig,
   resolveLocaleDefaultServersForPcApp,
@@ -15,6 +22,63 @@ export interface ServerPromptInput {
 export const DEFAULT_SERVER_ORIGIN = 'https://app.im.codes';
 export const WELCOME_SUBMIT_ORIGIN = 'https://imcodes-welcome.local';
 const PROMPT_SUBMIT_ORIGIN = 'https://imcodes-prompt.local';
+
+/**
+ * Static inline script shared by the welcome and add-server prompt pages to strip
+ * leading `http://`/`https://` prefixes on paste, input, and submit while
+ * preserving strict `script-src 'sha256-...'` CSP (no `'unsafe-inline'`).
+ */
+const SERVER_URL_INPUT_SCRIPT = `(() => {
+  var el = document.getElementById('welcome-url') || document.getElementById('url');
+  if (!el) return;
+  function strip(raw) {
+    var m = String(raw || '').match(/^\\s*((?:https?:\\/\\/\\s*)+)/i);
+    return m ? String(raw).slice(m[0].length) : String(raw || '');
+  }
+  var initCleaned = strip(el.value);
+  if (initCleaned !== el.value) el.value = initCleaned;
+  el.addEventListener('paste', function (e) {
+    var pasted = e.clipboardData && typeof e.clipboardData.getData === 'function' ? e.clipboardData.getData('text/plain') : '';
+    if (!pasted) return;
+    e.preventDefault();
+    var val = el.value || '';
+    var cleanPaste = pasted.trim();
+    var start = typeof el.selectionStart === 'number' ? el.selectionStart : val.length;
+    var end = typeof el.selectionEnd === 'number' ? el.selectionEnd : val.length;
+    var replaceWhole = !strip(val).trim();
+    var mergedRaw = replaceWhole ? cleanPaste : val.slice(0, start) + cleanPaste + val.slice(end);
+    var next = strip(mergedRaw);
+    var strippedCount = mergedRaw.length - next.length;
+    var caretBase = replaceWhole ? cleanPaste.length : start + cleanPaste.length;
+    var pos = Math.max(0, Math.min(next.length, caretBase - strippedCount));
+    el.value = next;
+    try { el.setSelectionRange(pos, pos); } catch (_) {}
+  });
+  el.addEventListener('input', function () {
+    var raw = el.value || '';
+    var next = strip(raw);
+    if (next !== raw) {
+      var prevPos = typeof el.selectionStart === 'number' ? el.selectionStart : next.length;
+      var delta = raw.length - next.length;
+      el.value = next;
+      try {
+        var pos = Math.max(0, prevPos - delta);
+        el.setSelectionRange(pos, pos);
+      } catch (_) {}
+    }
+  });
+  if (el.form) {
+    el.form.addEventListener('submit', function () {
+      var next = strip(el.value || '').trim();
+      if (next !== el.value) el.value = next;
+    });
+  }
+})();`;
+
+const SERVER_URL_INPUT_SCRIPT_CSP_HASH = createHash('sha256')
+  .update(SERVER_URL_INPUT_SCRIPT, 'utf8')
+  .digest('base64');
+const SERVER_URL_PAGE_CSP = `default-src 'none'; style-src 'unsafe-inline'; script-src 'sha256-${SERVER_URL_INPUT_SCRIPT_CSP_HASH}';`;
 
 export interface WelcomeDataUrlOptions {
   servers?: readonly SavedServer[];
@@ -171,7 +235,7 @@ export function buildWelcomeDataUrl(optsOrSavedCount: number | WelcomeDataUrlOpt
   const defaultBadge = tPcApp(locale, 'welcome.defaultBadge');
   const detectedBadge = tPcApp(locale, 'welcome.detectedBadge');
   const addHeading = tPcApp(locale, 'welcome.addHeading');
-  const urlPlaceholder = DEFAULT_SERVER_ORIGIN;
+  const urlPlaceholder = stripServerUrlSchemePrefix(DEFAULT_SERVER_ORIGIN);
   const labelPlaceholder = tPcApp(locale, 'welcome.labelPlaceholder');
   const connectText = tPcApp(locale, 'welcome.connect');
   const removeLabel = tPcApp(locale, 'welcome.remove');
@@ -205,14 +269,14 @@ export function buildWelcomeDataUrl(optsOrSavedCount: number | WelcomeDataUrlOpt
     })
     .join('\n');
 
-  const initialUrl = escapeHtml(opts.initialUrl ?? '');
+  const initialUrl = escapeHtml(stripServerUrlSchemePrefix(opts.initialUrl ?? ''));
   const initialLabel = escapeHtml(opts.initialLabel ?? '');
 
   const html = `<!doctype html>
 <html lang="${locale}">
 <head>
   <meta charset="utf-8" />
-  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline';" />
+  <meta http-equiv="Content-Security-Policy" content="${SERVER_URL_PAGE_CSP}" />
   <title>IM.codes</title>
   <style>
     :root {
@@ -380,6 +444,45 @@ export function buildWelcomeDataUrl(optsOrSavedCount: number | WelcomeDataUrlOpt
       font-weight: 600;
       color: #94a3b8;
     }
+    .server-setup-url-field {
+      width: 100%;
+      display: flex;
+      align-items: stretch;
+      min-height: 38px;
+      border-radius: 8px;
+      border: 1px solid rgba(148, 163, 184, 0.26);
+      background: #020617;
+      overflow: hidden;
+    }
+    .server-setup-url-field:focus-within {
+      border-color: rgba(34, 211, 238, 0.65);
+      box-shadow: 0 0 0 2px rgba(34, 211, 238, 0.16);
+    }
+    .server-setup-url-prefix {
+      display: inline-flex;
+      align-items: center;
+      flex-shrink: 0;
+      padding: 0 9px;
+      background: rgba(148, 163, 184, 0.1);
+      border-right: 1px solid rgba(148, 163, 184, 0.22);
+      color: #94a3b8;
+      font-size: 13px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      user-select: none;
+      -webkit-user-select: none;
+    }
+    .server-setup-url-field .server-setup-input {
+      flex: 1;
+      min-width: 0;
+      border: none;
+      border-radius: 0;
+      background: transparent;
+      box-shadow: none;
+    }
+    .server-setup-url-field .server-setup-input:focus {
+      border: none;
+      box-shadow: none;
+    }
     .server-setup-input {
       width: 100%;
       min-height: 38px;
@@ -425,15 +528,22 @@ export function buildWelcomeDataUrl(optsOrSavedCount: number | WelcomeDataUrlOpt
     </div>
     <form class="server-setup-add-panel" action="${WELCOME_SUBMIT_ORIGIN}/add" method="GET">
       <div class="server-setup-add-title">${escapeHtml(addHeading)}</div>
-      <input
-        class="server-setup-input"
-        id="welcome-url"
-        name="url"
-        type="text"
-        placeholder="${escapeHtml(urlPlaceholder)}"
-        value="${initialUrl}"
-        required
-      />
+      <div class="server-setup-url-field">
+        <span class="server-setup-url-prefix" aria-hidden="true">${HTTPS_SERVER_URL_PREFIX}</span>
+        <input
+          class="server-setup-input"
+          id="welcome-url"
+          name="url"
+          type="text"
+          inputmode="url"
+          autocapitalize="none"
+          autocorrect="off"
+          spellcheck="false"
+          placeholder="${escapeHtml(urlPlaceholder)}"
+          value="${initialUrl}"
+          required
+        />
+      </div>
       <input
         class="server-setup-input"
         id="welcome-label"
@@ -445,6 +555,7 @@ export function buildWelcomeDataUrl(optsOrSavedCount: number | WelcomeDataUrlOpt
       <button type="submit" class="server-setup-submit">${escapeHtml(connectText)}</button>
     </form>
   </main>
+  <script>${SERVER_URL_INPUT_SCRIPT}</script>
 </body>
 </html>`;
   return `data:text/html;charset=utf-8,${encodeURIComponent(html)}`;
@@ -457,7 +568,8 @@ export function buildServerPromptDataUrl(opts?: {
   errorMessage?: string;
 }): string {
   const locale = normalizePcAppLocale(opts?.locale ?? Intl.DateTimeFormat().resolvedOptions().locale);
-  const initialUrl = escapeHtml(opts?.initialUrl ?? '');
+  const urlPlaceholder = stripServerUrlSchemePrefix(DEFAULT_SERVER_ORIGIN);
+  const initialUrl = escapeHtml(stripServerUrlSchemePrefix(opts?.initialUrl ?? ''));
   const initialLabel = escapeHtml(opts?.initialLabel ?? '');
   const windowTitle = escapeHtml(tPcApp(locale, 'prompt.windowTitle'));
   const heading = escapeHtml(tPcApp(locale, 'prompt.heading'));
@@ -473,7 +585,7 @@ export function buildServerPromptDataUrl(opts?: {
 <html lang="${locale}">
 <head>
   <meta charset="utf-8" />
-  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline';" />
+  <meta http-equiv="Content-Security-Policy" content="${SERVER_URL_PAGE_CSP}" />
   <title>${windowTitle}</title>
   <style>
     :root { color-scheme: dark; }
@@ -484,11 +596,26 @@ export function buildServerPromptDataUrl(opts?: {
     }
     h2 { margin: 0 0 12px; font-size: 16px; color: #f8fafc; }
     label { display: block; margin: 10px 0 4px; font-size: 12px; color: #94a3b8; }
+    .url-field {
+      width: 100%; display: flex; align-items: stretch; border-radius: 6px;
+      border: 1px solid #334155; background: #020617; overflow: hidden;
+    }
+    .url-field:focus-within { border-color: #38bdf8; }
+    .url-prefix {
+      display: inline-flex; align-items: center; flex-shrink: 0; padding: 0 9px;
+      background: rgba(148, 163, 184, 0.1); border-right: 1px solid #334155;
+      color: #94a3b8; font-size: 12px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      user-select: none; -webkit-user-select: none;
+    }
     input {
       width: 100%; padding: 8px 10px; border-radius: 6px; border: 1px solid #334155;
       background: #020617; color: #f8fafc; font-size: 13px; outline: none;
     }
+    .url-field input {
+      flex: 1; min-width: 0; border: none; border-radius: 0; background: transparent;
+    }
     input:focus { border-color: #38bdf8; }
+    .url-field input:focus { border: none; }
     .err {
       margin-top: 10px; padding: 8px 10px; border-radius: 6px; font-size: 12px;
       background: rgba(239, 68, 68, 0.14); border: 1px solid rgba(239, 68, 68, 0.45); color: #fca5a5;
@@ -505,7 +632,10 @@ export function buildServerPromptDataUrl(opts?: {
   <h2>${heading}</h2>
   <form action="${PROMPT_SUBMIT_ORIGIN}/submit" method="GET">
     <label for="url">${urlLabel}</label>
-    <input id="url" name="url" type="text" placeholder="https://app.im.codes" value="${initialUrl}" autofocus required />
+    <div class="url-field">
+      <span class="url-prefix" aria-hidden="true">${HTTPS_SERVER_URL_PREFIX}</span>
+      <input id="url" name="url" type="text" inputmode="url" autocapitalize="none" autocorrect="off" spellcheck="false" placeholder="${escapeHtml(urlPlaceholder)}" value="${initialUrl}" autofocus required />
+    </div>
     <label for="label">${labelLabel}</label>
     <input id="label" name="label" type="text" placeholder="${labelPlaceholder}" value="${initialLabel}" />
     ${errorBlock}
@@ -514,6 +644,7 @@ export function buildServerPromptDataUrl(opts?: {
       <button type="submit">${submitLabel}</button>
     </div>
   </form>
+  <script>${SERVER_URL_INPUT_SCRIPT}</script>
 </body>
 </html>`;
   return `data:text/html;charset=utf-8,${encodeURIComponent(html)}`;
@@ -597,7 +728,7 @@ export function openAddServerPrompt(
       const rawLabel = parsed.searchParams.get('label') ?? '';
       const cleanLabel = rawLabel.trim() || undefined;
       try {
-        const origin = normalizeServerOrigin(rawUrl);
+        const origin = normalizeAddedHttpsServerOrigin(rawUrl);
         finish({ origin, ...(cleanLabel ? { label: cleanLabel } : {}) });
         if (!modal.isDestroyed()) modal.close();
       } catch (err) {

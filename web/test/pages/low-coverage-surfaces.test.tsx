@@ -270,14 +270,14 @@ describe('low-coverage page and component surfaces', () => {
     fireEvent.click(screen.getByText('serverSetup.addServer'));
     expect(scrollIntoViewMock).toHaveBeenCalledWith({ block: 'nearest' });
 
-    // Invalid URL error clears when one-tap paste fills trimmed clipboard URL
+    // Invalid URL error clears when one-tap paste fills trimmed host without leading scheme
     const input = screen.getByPlaceholderText('serverSetup.placeholder') as HTMLInputElement;
-    fireEvent.input(input, { target: { value: 'not-a-url' } });
+    fireEvent.input(input, { target: { value: 'ftp://not-a-url' } });
     fireEvent.click(screen.getByText('serverSetup.connect'));
     expect(screen.getByText('serverSetup.errorNotHttps')).toBeTruthy();
 
     fireEvent.click(screen.getByText('serverSetup.paste'));
-    await waitFor(() => expect(input.value).toBe('https://pasted.example/'));
+    await waitFor(() => expect(input.value).toBe('pasted.example/'));
     expect(screen.queryByText('serverSetup.errorNotHttps')).toBeNull();
 
     // Empty clipboard shows non-blocking hint

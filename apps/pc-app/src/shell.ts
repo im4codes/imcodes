@@ -40,7 +40,7 @@ import {
   type WelcomeDataUrlOptions,
 } from './server-prompt.js';
 import type { LocaleDefaultServerRule } from './build-config.js';
-import { normalizeServerOrigin, ServerStore } from './servers.js';
+import { normalizeAddedHttpsServerOrigin, normalizeServerOrigin, ServerStore } from './servers.js';
 import { WIN32_GPU_MIN_VRAM_MB } from './speech-models.js';
 import { TrustedOriginController, type TrustedWindowLike } from './trust.js';
 import type { PcAppAutoUpdaterController } from './auto-updater.js';
@@ -1338,7 +1338,7 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
         const cleanLabel = rawLabel.trim() || undefined;
         void (async () => {
           try {
-            const origin = normalizeServerOrigin(rawUrl);
+            const origin = normalizeAddedHttpsServerOrigin(rawUrl);
             store.addServer(origin, cleanLabel);
             await selectTrustedServer(origin);
             rebuildMenu();
