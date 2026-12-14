@@ -621,6 +621,7 @@ import {
   handleFileDelete,
   tryCreateProjectFileHandle,
   lookupAttachment,
+  lstatWithExactIds,
   isSafeRelativePathInsideUploadRoot,
   isInsideCanonicalUploadRoot,
   type RegisteredUploadPreview,
@@ -12397,7 +12398,7 @@ async function resolveRegisteredUploadReadTarget(
   if (!isSafeRelativePathInsideUploadRoot(uploadRoot, registeredPath)) return null;
 
   try {
-    const linkStats = await fsLstat(registeredPath);
+    const { stat: linkStats, device, inode } = await lstatWithExactIds(registeredPath);
     if (linkStats.isSymbolicLink() || !linkStats.isFile()) return null;
     const [realRoot, realTarget] = await Promise.all([
       fsRealpath(uploadRoot),
@@ -12412,8 +12413,8 @@ async function resolveRegisteredUploadReadTarget(
         uploadId: entry.id,
         realPath: realTarget,
         sessionName: entrySessionName || undefined,
-        device: linkStats.dev,
-        inode: linkStats.ino,
+        device,
+        inode,
         size: linkStats.size,
         mtimeMs: linkStats.mtimeMs,
       },

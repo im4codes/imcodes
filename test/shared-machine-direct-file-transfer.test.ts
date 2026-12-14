@@ -85,6 +85,23 @@ describe('machine direct file-transfer trust boundary', () => {
       size: Number.MAX_SAFE_INTEGER,
       originalName: 'large.bin',
     });
+    expect(validateMachineDirectFetchStart({
+      size: 64,
+      originalName: 'ntfs.bin',
+      sourceIdentity: { size: 64, mtimeMs: 1700000000123, device: 9, inode: '57420895249428693' },
+      resumeOffset: 16,
+    })).toEqual({
+      size: 64,
+      originalName: 'ntfs.bin',
+      sourceIdentity: { size: 64, mtimeMs: 1700000000123, device: 9, inode: '57420895249428693' },
+      resumeOffset: 16,
+    });
+    expect(validateMachineDirectFetchStart({
+      type: 'fetch_start',
+      requestId: fetchRequest.requestId,
+      size: 5,
+      offset: 0,
+    })).toBeNull();
     expect(validateMachineDirectFetchStart({ size: 5, originalName: 'x', injected: true })).toBeNull();
     expect(validateMachineDirectFetchResponse({
       type: MACHINE_DIRECT_FILE_TRANSFER_MSG.FETCH_DONE,

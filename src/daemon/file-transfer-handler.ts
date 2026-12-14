@@ -14,7 +14,7 @@ import { resolveImcodesHome } from '../util/windows-daemon-lock.js';
  * Handles upload persistence, download resolution, and lifecycle cleanup.
  */
 import { constants as fsConstants, createReadStream, createWriteStream, realpathSync, type Stats } from 'node:fs';
-import { copyFile, link, mkdir, open, writeFile, readFile, readdir, stat, statfs, lstat, unlink, rm, realpath as fsRealpath } from 'node:fs/promises';
+import { copyFile, link, mkdir, open, writeFile, readFile, readdir, stat, statfs, lstat, unlink, rm, realpath as fsRealpath, type FileHandle } from 'node:fs/promises';
 import * as path from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { Readable, Transform } from 'node:stream';
@@ -22,6 +22,8 @@ import { pipeline } from 'node:stream/promises';
 import logger from '../util/logger.js';
 import {
   FILE_TRANSFER_LIMITS,
+  encodeFileTransferIdentityInteger,
+  normalizeFileTransferIdentityInteger,
   fileTransferUploadTimeoutMs,
   fileTransferStorageId,
   FILE_TRANSFER_DIRECTORY_PATH,
@@ -33,6 +35,7 @@ import {
   FILE_TRANSFER_DIRECTORY_LIST_ERROR,
   MACOS_OPEN_FULL_DISK_ACCESS_ERROR,
   type AttachmentRef,
+  type FileTransferIdentityInteger,
   type FileUploadRequest,
   type FileUploadFetchRequest,
   type FileUploadDone,
@@ -525,10 +528,44 @@ export interface RegisteredUploadPreview {
   uploadId: string;
   realPath: string;
   sessionName?: string;
-  device: number;
-  inode: number;
+  device: FileTransferIdentityInteger;
+  inode: FileTransferIdentityInteger;
   size: number;
   mtimeMs: number;
+}
+
+/**
+ * Capture regular `lstat` metadata alongside lossless uint64 `device`/`inode`
+ * identifiers (needed on Windows NTFS where 64-bit file IDs exceed `MAX_SAFE_INTEGER`).
+ */
+export async function lstatWithExactIds(filePath: string): Promise<{
+  stat: Stats;
+  device: FileTransferIdentityInteger;
+  inode: FileTransferIdentityInteger;
+}> {
+  const [regular, big] = await Promise.all([lstat(filePath), lstat(filePath, { bigint: true })]);
+  return {
+    stat: regular,
+    device: encodeFileTransferIdentityInteger(big.dev),
+    inode: encodeFileTransferIdentityInteger(big.ino),
+  };
+}
+
+/**
+ * Capture regular `FileHandle.stat()` metadata alongside lossless uint64 `device`/`inode`
+ * identifiers without losing sub-millisecond `mtimeMs` compatibility.
+ */
+export async function handleStatWithExactIds(handle: FileHandle): Promise<{
+  stat: Stats;
+  device: FileTransferIdentityInteger;
+  inode: FileTransferIdentityInteger;
+}> {
+  const [regular, big] = await Promise.all([handle.stat(), handle.stat({ bigint: true })]);
+  return {
+    stat: regular,
+    device: encodeFileTransferIdentityInteger(big.dev),
+    inode: encodeFileTransferIdentityInteger(big.ino),
+  };
 }
 
 export function isSafeRelativePathInsideUploadRoot(root: string, candidate: string): boolean {
@@ -570,8 +607,8 @@ interface AttachmentEntry {
   /** An exact registered upload read, not a general local-file handle. */
   registeredUploadId?: string;
   /** Local-handle identity prevents path replacement between mint and read. */
-  device?: number;
-  inode?: number;
+  device?: FileTransferIdentityInteger;
+  inode?: FileTransferIdentityInteger;
   mtimeMs?: number;
 }
 
@@ -721,10 +758,10 @@ export async function resolveDirectFileDownloadSource(attachmentId: string): Pro
   }
 
   if (entry.source === 'local') {
-    const current = await lstat(entry.daemonPath);
+    const { stat: current, device: currentDevice, inode: currentInode } = await lstatWithExactIds(entry.daemonPath);
     if (current.isSymbolicLink() || !current.isFile()) throw new Error('download_failed');
-    if ((entry.device !== undefined && current.dev !== entry.device)
-      || (entry.inode !== undefined && current.ino !== entry.inode)
+    if ((entry.device !== undefined && normalizeFileTransferIdentityInteger(currentDevice) !== normalizeFileTransferIdentityInteger(entry.device))
+      || (entry.inode !== undefined && normalizeFileTransferIdentityInteger(currentInode) !== normalizeFileTransferIdentityInteger(entry.inode))
       // Overlay/container filesystems can immediately reuse an inode when a
       // path is unlinked and recreated. Preserve the minted size as an
       // additional identity component so that replacement still fails closed.
@@ -745,15 +782,18 @@ export async function resolveDirectFileDownloadSource(attachmentId: string): Pro
       || !isSafeRelativePathInsideUploadRoot(matchingUploadRoot, upload.daemonPath)) {
       throw new Error('download_failed');
     }
-    const [realRoot, realUploadPath, uploadStat] = await Promise.all([
+    const [realRoot, realUploadPath, uploadSnap] = await Promise.all([
       fsRealpath(matchingUploadRoot),
       fsRealpath(upload.daemonPath),
-      lstat(upload.daemonPath),
+      lstatWithExactIds(upload.daemonPath),
     ]);
+    const uploadStat = uploadSnap.stat;
     if (readPath !== entry.daemonPath || realUploadPath !== readPath
       || !isSafeRelativePathInsideUploadRoot(realRoot, readPath)
       || !uploadStat.isFile() || uploadStat.isSymbolicLink()
-      || uploadStat.dev !== entry.device || uploadStat.ino !== entry.inode
+      || entry.device === undefined || entry.inode === undefined
+      || normalizeFileTransferIdentityInteger(uploadSnap.device) !== normalizeFileTransferIdentityInteger(entry.device)
+      || normalizeFileTransferIdentityInteger(uploadSnap.inode) !== normalizeFileTransferIdentityInteger(entry.inode)
       || uploadStat.size !== entry.size || uploadStat.mtimeMs !== entry.mtimeMs) {
       throw new Error('download_failed');
     }
@@ -1021,6 +1061,8 @@ async function finalizeUploadedFile(params: {
     const publishToDirectory = async (): Promise<{
       destination: string;
       destinationStat: Stats;
+      device: FileTransferIdentityInteger;
+      inode: FileTransferIdentityInteger;
       realDestination: string;
     }> => {
       let committedPath: string | null = null;
@@ -1036,7 +1078,7 @@ async function finalizeUploadedFile(params: {
             : undefined,
         );
         committedPath = destination;
-        const destinationStat = await lstat(destination);
+        const { stat: destinationStat, device, inode } = await lstatWithExactIds(destination);
         const realDestination = await fsRealpath(destination);
         if (hasStagingLease) {
           registerStagedTempFileLease({
@@ -1047,7 +1089,7 @@ async function finalizeUploadedFile(params: {
             leaseMs: stagingLeaseMs,
           });
         }
-        return { destination, destinationStat, realDestination };
+        return { destination, destinationStat, device, inode, realDestination };
       } catch (err) {
         if (committedPath && hasStagingLease) {
           const linkedDest = committedPath;
@@ -1074,6 +1116,8 @@ async function finalizeUploadedFile(params: {
     let published: {
       destination: string;
       destinationStat: Stats;
+      device: FileTransferIdentityInteger;
+      inode: FileTransferIdentityInteger;
       realDestination: string;
     };
     if (hasStagingLease) {
@@ -1102,7 +1146,7 @@ async function finalizeUploadedFile(params: {
       originalName ?? path.basename(published!.destination),
       mime,
       published!.destinationStat.size,
-      { device: published!.destinationStat.dev, inode: published!.destinationStat.ino },
+      { device: published!.device, inode: published!.inode },
       clientUploadId,
     );
     serverLink.send({ type: FILE_TRANSFER_MSG.UPLOAD_DONE, uploadId, attachment } satisfies FileUploadDone);
@@ -1237,13 +1281,13 @@ export async function finalizeDirectUploadedFile(params: {
       params.destinationDirectory,
       params.originalName,
     );
-    const destinationStat = await lstat(destination);
+    const { stat: destinationStat, device, inode } = await lstatWithExactIds(destination);
     return createProjectFileHandleFromValidatedPath(
       toValidatedRealPath(await fsRealpath(destination)),
       params.originalName,
       params.mime,
       destinationStat.size,
-      { device: destinationStat.dev, inode: destinationStat.ino },
+      { device, inode },
       params.clientUploadId,
     );
   }
@@ -1951,7 +1995,7 @@ export function createProjectFileHandleFromValidatedPath(
   originalName: string,
   mime?: string,
   size?: number,
-  identity?: { device: number; inode: number; mtimeMs?: number },
+  identity?: { device: FileTransferIdentityInteger; inode: FileTransferIdentityInteger; mtimeMs?: number },
   clientUploadId?: string,
   registeredUploadPreview?: RegisteredUploadPreview,
 ): AttachmentRef {
@@ -2270,7 +2314,7 @@ export async function handleFilePathHandle(cmd: Record<string, unknown>, sender:
   }
   try {
     const requested = path.resolve(parsed.value.path);
-    const requestedStat = await lstat(requested);
+    const { stat: requestedStat, device, inode } = await lstatWithExactIds(requested);
     if (requestedStat.isSymbolicLink()) throw new Error('symbolic_link');
     if (!requestedStat.isFile()) throw new Error('not_regular_file');
     if (requestedStat.size > FILE_TRANSFER_LIMITS.MAX_FILE_SIZE) {
@@ -2285,7 +2329,7 @@ export async function handleFilePathHandle(cmd: Record<string, unknown>, sender:
       path.basename(requested),
       undefined,
       requestedStat.size,
-      { device: requestedStat.dev, inode: requestedStat.ino, mtimeMs: requestedStat.mtimeMs },
+      { device, inode, mtimeMs: requestedStat.mtimeMs },
     );
     sender.send({
       type: FILE_TRANSFER_MSG.PATH_HANDLE_DONE,
@@ -2294,8 +2338,8 @@ export async function handleFilePathHandle(cmd: Record<string, unknown>, sender:
       sourceIdentity: {
         size: requestedStat.size,
         mtimeMs: requestedStat.mtimeMs,
-        device: requestedStat.dev,
-        inode: requestedStat.ino,
+        device,
+        inode,
       },
     });
   } catch (err) {

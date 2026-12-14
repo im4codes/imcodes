@@ -8,11 +8,13 @@ import {
   FILE_PATH_HANDLE_ERROR,
   FILE_TRANSFER_RESUMABLE_UPLOAD,
   FILE_TRANSFER_RESUMABLE_UPLOAD_FIELD,
+  fileTransferSourceIdentityEquals,
   formatFileTransferRangeRequest,
   parseFileTransferContentRange,
   validateAttachmentRef,
   validateFileTransferSourceIdentity,
   type AttachmentRef,
+  type FileTransferIdentityInteger,
   type FileTransferSourceIdentity,
 } from '../../shared/transport/file-transfer.js';
 import { withPreConnectRetry, type PreConnectRetryOptions } from '../util/pre-connect-retry.js';
@@ -41,6 +43,7 @@ import {
   startMachineDirectFetchReceiver,
   startMachineDirectSender,
 } from './machine-direct-transfer.js';
+import { lstatWithExactIds } from './file-transfer-handler.js';
 import { AUTHORITY_DENIAL_HEADER, SHARED_MACHINE_AUTHORITY_HEADER, TURN_AUTHORITY_INVALIDATED_REASON } from '../../shared/shared-machine-authority.js';
 
 const MAX_CONTROL_RESPONSE_BYTES = 64 * 1024;
@@ -205,16 +208,17 @@ async function resolveReadableRegularFile(sourcePath: string): Promise<{
   path: string;
   size: number;
   mtimeMs: number;
-  device: number;
-  inode: number;
+  device: FileTransferIdentityInteger;
+  inode: FileTransferIdentityInteger;
 }> {
   const requested = resolve(sourcePath);
-  let rawStat;
+  let rawSnap;
   try {
-    rawStat = await lstat(requested);
+    rawSnap = await lstatWithExactIds(requested);
   } catch {
     throw new MachineControlPlaneError('malformed', 'source file is unavailable');
   }
+  const rawStat = rawSnap.stat;
   if (rawStat.isSymbolicLink() || !rawStat.isFile()) {
     throw new MachineControlPlaneError('malformed', 'source must be a regular file');
   }
@@ -226,8 +230,8 @@ async function resolveReadableRegularFile(sourcePath: string): Promise<{
     path: canonical,
     size: rawStat.size,
     mtimeMs: rawStat.mtimeMs,
-    device: rawStat.dev,
-    inode: rawStat.ino,
+    device: rawSnap.device,
+    inode: rawSnap.inode,
   };
 }
 
@@ -619,11 +623,7 @@ export async function fetchFileFromMachine(options: FetchFileFromMachineOptions)
     }
     const storedIdentity = partial ? await readMachineFetchResumeIdentity(prepared.temp) : null;
     let resumeOffset = partial?.size ?? 0;
-    if (!partial || !storedIdentity
-      || storedIdentity.size !== sourceIdentity.size
-      || storedIdentity.mtimeMs !== sourceIdentity.mtimeMs
-      || storedIdentity.device !== sourceIdentity.device
-      || storedIdentity.inode !== sourceIdentity.inode) {
+    if (!partial || !fileTransferSourceIdentityEquals(storedIdentity, sourceIdentity)) {
       await discardMachineFetchResume(prepared.temp);
       resumeOffset = 0;
     }

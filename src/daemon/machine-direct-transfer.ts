@@ -7,7 +7,7 @@ import {
   timingSafeEqual,
 } from 'node:crypto';
 import type { Stats } from 'node:fs';
-import { mkdir, open, lstat, readFile, realpath, rename, stat, unlink, writeFile, type FileHandle } from 'node:fs/promises';
+import { mkdir, open, readFile, realpath, rename, stat, unlink, writeFile, type FileHandle } from 'node:fs/promises';
 import { isPathInsideUploadServiceRoot, publishWindowsCrossRootFile } from '../node/windows-upload-root.js';
 import { networkInterfaces } from 'node:os';
 import { createServer, connect, isIP, type Server, type Socket } from 'node:net';
@@ -32,7 +32,10 @@ import {
   type MachineDirectUploadResponse,
 } from '../../shared/machine-direct-file-transfer.js';
 import {
+  fileTransferSourceIdentityEquals,
+  normalizeFileTransferIdentityInteger,
   validateFileTransferSourceIdentity,
+  type FileTransferIdentityInteger,
   type FileTransferSourceIdentity,
 } from '../../shared/transport/file-transfer.js';
 import { isFilePreviewPathAllowed } from './file-preview-path-policy.js';
@@ -40,8 +43,10 @@ import {
   createDirectUploadFilename,
   ensureUploadDirectory,
   finalizeDirectUploadedFile,
+  handleStatWithExactIds,
   initFileTransfer,
   lookupAttachmentByClientUploadId,
+  lstatWithExactIds,
   releaseClientUploadClaim,
   resolveUploadPath,
   tryClaimClientUpload,
@@ -261,17 +266,6 @@ type MachineDirectSourceIdentity = FileTransferSourceIdentity;
 
 const MACHINE_FETCH_RESUME_IDENTITY_SUFFIX = '.identity.json';
 
-function machineFileSourceIdentityEquals(
-  left: FileTransferSourceIdentity | null | undefined,
-  right: FileTransferSourceIdentity | null | undefined,
-): boolean {
-  return Boolean(left && right
-    && left.size === right.size
-    && left.mtimeMs === right.mtimeMs
-    && left.device === right.device
-    && left.inode === right.inode);
-}
-
 export function machineFetchResumeIdentityPath(tempPath: string): string {
   return `${tempPath}${MACHINE_FETCH_RESUME_IDENTITY_SUFFIX}`;
 }
@@ -316,20 +310,21 @@ export async function bindMachineFetchResumeIdentity(
   identity: FileTransferSourceIdentity,
 ): Promise<void> {
   const existing = await readMachineFetchResumeIdentity(tempPath);
-  if (machineFileSourceIdentityEquals(existing, identity)) return;
+  if (fileTransferSourceIdentityEquals(existing, identity)) return;
   await removeMachineFetchResumeIdentity(tempPath);
   await writeMachineFetchResumeIdentity(tempPath, identity);
 }
 
 function machineDirectSourceIdentityMatches(
-  actual: Stats,
+  actual: { stat: Stats; device: FileTransferIdentityInteger; inode: FileTransferIdentityInteger },
   expected: MachineDirectSourceIdentity,
 ): boolean {
-  return actual.isFile()
-    && actual.size === expected.size
-    && actual.mtimeMs === expected.mtimeMs
-    && actual.dev === expected.device
-    && actual.ino === expected.inode;
+  return actual.stat.isFile() && fileTransferSourceIdentityEquals({
+    size: actual.stat.size,
+    mtimeMs: actual.stat.mtimeMs,
+    device: actual.device,
+    inode: actual.inode,
+  }, expected);
 }
 
 interface AuthenticatedMachineDirectSocket {
@@ -471,9 +466,10 @@ async function sendEncryptedFile(
   let total = resumeOffset;
   const source = typeof sourceFile === 'string' ? await open(sourceFile, 'r') : sourceFile;
   try {
-    const sourceStat = await source.stat();
+    const sourceSnap = await handleStatWithExactIds(source);
+    const sourceStat = sourceSnap.stat;
     if (!sourceStat.isFile() || sourceStat.size !== totalSize) throw new MachineDirectProtocolError('source_changed');
-    if (expectedSourceIdentity && !machineDirectSourceIdentityMatches(sourceStat, expectedSourceIdentity)) {
+    if (expectedSourceIdentity && !machineDirectSourceIdentityMatches(sourceSnap, expectedSourceIdentity)) {
       throw new MachineDirectProtocolError('source_changed');
     }
     if (start) {
@@ -500,12 +496,13 @@ async function sendEncryptedFile(
       ));
       onProgress?.();
     }
-    const completedStat = await source.stat();
-    if ((expectedSourceIdentity && !machineDirectSourceIdentityMatches(completedStat, expectedSourceIdentity))
+    const completedSnap = await handleStatWithExactIds(source);
+    const completedStat = completedSnap.stat;
+    if ((expectedSourceIdentity && !machineDirectSourceIdentityMatches(completedSnap, expectedSourceIdentity))
       || completedStat.size !== sourceStat.size
       || completedStat.mtimeMs !== sourceStat.mtimeMs
-      || completedStat.dev !== sourceStat.dev
-      || completedStat.ino !== sourceStat.ino) {
+      || normalizeFileTransferIdentityInteger(completedSnap.device) !== normalizeFileTransferIdentityInteger(sourceSnap.device)
+      || normalizeFileTransferIdentityInteger(completedSnap.inode) !== normalizeFileTransferIdentityInteger(sourceSnap.inode)) {
       throw new MachineDirectProtocolError('source_changed');
     }
   } finally {
@@ -644,17 +641,20 @@ async function openValidatedMachineDirectSource(sourcePath: string): Promise<{
   start: MachineDirectFetchStart;
 }> {
   const requested = resolve(sourcePath);
-  const before = await lstat(requested);
+  const beforeSnap = await lstatWithExactIds(requested);
+  const before = beforeSnap.stat;
   if (before.isSymbolicLink() || !before.isFile()) throw new MachineDirectProtocolError('source_invalid');
   const canonical = await realpath(requested);
   if (!isFilePreviewPathAllowed(canonical)) throw new MachineDirectProtocolError('source_invalid');
   const handle = await open(canonical, 'r');
   try {
-    const opened = await handle.stat();
+    const openedSnap = await handleStatWithExactIds(handle);
+    const opened = openedSnap.stat;
     if (!opened.isFile()
       || opened.size !== before.size
-      || opened.dev !== before.dev
-      || (before.ino !== 0 && opened.ino !== before.ino)
+      || normalizeFileTransferIdentityInteger(openedSnap.device) !== normalizeFileTransferIdentityInteger(beforeSnap.device)
+      || (normalizeFileTransferIdentityInteger(beforeSnap.inode) !== '0'
+        && normalizeFileTransferIdentityInteger(openedSnap.inode) !== normalizeFileTransferIdentityInteger(beforeSnap.inode))
       || !Number.isSafeInteger(opened.size)
       || opened.size < 0) {
       throw new MachineDirectProtocolError('source_invalid');
@@ -667,8 +667,8 @@ async function openValidatedMachineDirectSource(sourcePath: string): Promise<{
         sourceIdentity: {
           size: opened.size,
           mtimeMs: opened.mtimeMs,
-          device: opened.dev,
-          inode: opened.ino,
+          device: openedSnap.device,
+          inode: openedSnap.inode,
         },
       },
     };
@@ -781,7 +781,7 @@ export async function startMachineDirectFetchReceiver(options: {
         if ((start.resumeOffset ?? 0) !== resumeOffset || resumeOffset > start.size) {
           throw new MachineDirectProtocolError('size_mismatch');
         }
-        if (resumeOffset > 0 && !machineFileSourceIdentityEquals(storedIdentity, start.sourceIdentity)) {
+        if (resumeOffset > 0 && !fileTransferSourceIdentityEquals(storedIdentity, start.sourceIdentity)) {
           await discardMachineFetchResume(options.tempPath);
           throw new MachineDirectProtocolError('source_identity_mismatch');
         }

@@ -164,6 +164,40 @@ describe('WsBridge file transfer', () => {
       },
     })));
     await expect(promise).resolves.toMatchObject({ type: FILE_TRANSFER_MSG.PATH_HANDLE_DONE });
+
+    // Large >53-bit NTFS inode (both canonical uint64 string and legacy numeric version-skew) must not be dropped.
+    for (const [idx, inode] of ['57420895249428693', 57420895249428693].entries()) {
+      const reqId = `path-ntfs-${idx}`;
+      const ntfsPromise = bridge.sendFileTransferRequest(reqId, {
+        type: FILE_TRANSFER_MSG.PATH_HANDLE,
+        requestId: reqId,
+        path: 'C:\\Users\\k\\ntfs.bin',
+      }, 5_000);
+      const ntfsDroppedBefore = WsBridge.controlledInboundDropped;
+      daemon.emit('message', Buffer.from(JSON.stringify({
+        type: FILE_TRANSFER_MSG.PATH_HANDLE_DONE,
+        requestId: reqId,
+        attachment: {
+          id: `pth_${'b'.repeat(24)}`,
+          source: 'local',
+          serverId: '',
+          daemonPath: 'C:\\Users\\k\\ntfs.bin',
+          createdAt: new Date().toISOString(),
+          downloadable: true,
+        },
+        sourceIdentity: {
+          size: 128,
+          mtimeMs: 1700000000123,
+          device: 9,
+          inode,
+        },
+      })));
+      await expect(ntfsPromise).resolves.toMatchObject({
+        type: FILE_TRANSFER_MSG.PATH_HANDLE_DONE,
+        sourceIdentity: { size: 128, mtimeMs: 1700000000123, device: 9, inode },
+      });
+      expect(WsBridge.controlledInboundDropped).toBe(ntfsDroppedBefore);
+    }
   });
 
   it('strictly resolves controlled-node machine-direct terminals and drops generic bypasses', async () => {

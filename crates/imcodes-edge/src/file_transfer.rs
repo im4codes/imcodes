@@ -26,6 +26,8 @@ pub const MACHINE_DIRECT_MAX_CONCURRENT: usize = 4;
 pub const MACHINE_DIRECT_FRAME_DATA: u8 = 1;
 pub const MACHINE_DIRECT_FRAME_FINISH: u8 = 2;
 pub const MACHINE_DIRECT_FRAME_START: u8 = 3;
+pub const MACHINE_DIRECT_MAX_START_METADATA_BYTES: usize = 2 * 1024;
+pub const JS_MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
 pub const MAX_CACHED_ATTACHMENTS: usize = 512;
 
 /// Evicts expired attachment entries (`expires_at_ms <= now_ms`) without disturbing live capacity.
@@ -88,6 +90,25 @@ pub struct SourceIdentity {
     pub mtime_ms: u64,
     pub device: u64,
     pub inode: u64,
+}
+
+fn identity_u64_to_json(value: u64) -> Value {
+    if value <= JS_MAX_SAFE_INTEGER {
+        json!(value)
+    } else {
+        Value::String(value.to_string())
+    }
+}
+
+/// Serializes `SourceIdentity` with lossless JSON numbers for `<= JS_MAX_SAFE_INTEGER`
+/// and canonical decimal strings for larger 64-bit values (such as Windows NTFS file IDs).
+pub fn source_identity_to_json(identity: &SourceIdentity) -> Value {
+    json!({
+        "size": identity.size,
+        "mtimeMs": identity.mtime_ms,
+        "device": identity_u64_to_json(identity.device),
+        "inode": identity_u64_to_json(identity.inode),
+    })
 }
 
 #[derive(Debug, Clone)]
@@ -2274,12 +2295,7 @@ async fn handle_path_handle(
             "type": "file.path_handle_done",
             "requestId": request_id,
             "attachment": attachment,
-            "sourceIdentity": {
-                "size": identity.size,
-                "mtimeMs": identity.mtime_ms,
-                "device": identity.device,
-                "inode": identity.inode,
-            }
+            "sourceIdentity": source_identity_to_json(&identity)
         }),
     );
 }
@@ -4384,6 +4400,36 @@ async fn execute_machine_direct_receive(
     Ok(ref_val)
 }
 
+fn map_open_error_to_direct_fetch_error(err: &'static str) -> &'static str {
+    match err {
+        "invalid_path" | "not_found" | "forbidden_path" | "not_regular_file" | "file_too_large"
+        | "forbidden" | "file_changed" => "source_invalid",
+        _ => "transfer_failed",
+    }
+}
+
+fn bounded_original_name_for_fetch_start(real_path: &Path) -> String {
+    let raw = real_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("file");
+    if raw.len() <= 1024 {
+        return raw.to_string();
+    }
+    let mut end = 1024;
+    while end > 0 && !raw.is_char_boundary(end) {
+        end -= 1;
+    }
+    let truncated = &raw[..end];
+    if truncated.is_empty() {
+        "file".to_string()
+    } else {
+        truncated.to_string()
+    }
+}
+
 async fn handle_machine_direct_fetch(
     state: &FileTransferState,
     msg: &Value,
@@ -4414,13 +4460,42 @@ async fn handle_machine_direct_fetch(
         active.insert(request_id.clone());
     }
 
-    let attachment_id = msg.get("attachmentId").and_then(|v| v.as_str()).unwrap_or("");
-    let capability = msg.get("capability").and_then(|v| v.as_str()).unwrap_or("");
-    let candidates = msg.get("candidates").and_then(|v| v.as_array());
-
     let res: Result<u64, &'static str> = async {
-        let (_entry, mut file, identity) = resolve_and_open_download(state, attachment_id).await?;
-        let candidates = candidates.ok_or("transfer_failed")?;
+        let expires_at = msg
+            .get("expiresAt")
+            .and_then(|v| v.as_u64())
+            .filter(|v| *v > 0)
+            .ok_or("transfer_failed")?;
+        if now_epoch_ms() > expires_at {
+            return Err("expired");
+        }
+        let source_path = match msg.get("sourcePath").and_then(|v| v.as_str()) {
+            Some(p) if !p.is_empty() && !p.contains('\0') => p,
+            _ => return Err("source_invalid"),
+        };
+        let capability = msg
+            .get("capability")
+            .and_then(|v| v.as_str())
+            .filter(|c| !c.is_empty())
+            .ok_or("auth_failed")?;
+        let candidates = msg
+            .get("candidates")
+            .and_then(|v| v.as_array())
+            .filter(|c| !c.is_empty())
+            .ok_or("connect_failed")?;
+
+        let (eff_home, extra_home) = resolve_windows_effective_homes(state.bound_user.as_deref());
+        let (mut file, real_path, identity) = open_authorized_regular_file_with_policy(
+            Path::new(source_path),
+            None,
+            None,
+            &|| eff_home.clone(),
+            extra_home.as_deref(),
+        )
+        .map_err(map_open_error_to_direct_fetch_error)?;
+
+        let original_name = bounded_original_name_for_fetch_start(&real_path);
+
         let mut stream_opt = None;
         for cand in candidates {
             if !is_auth_active(auth_rx) {
@@ -4443,7 +4518,8 @@ async fn handle_machine_direct_fetch(
                 break;
             }
         }
-        let mut stream = stream_opt.ok_or("connect_timeout")?;
+        let mut stream = stream_opt.ok_or("connect_failed")?;
+
         // Receive target_hello first
         let mut line_buf = Vec::new();
         let mut b = [0u8; 1];
@@ -4459,19 +4535,29 @@ async fn handle_machine_direct_fetch(
                 break;
             }
             line_buf.push(b[0]);
-            if line_buf.len() > 4096 {
+            if line_buf.len() > 2048 {
                 return Err("transfer_failed");
             }
         }
-        let target_hello: Value = serde_json::from_slice(&line_buf).map_err(|_| "transfer_failed")?;
+        let target_hello: Value = serde_json::from_slice(&line_buf).map_err(|_| "auth_failed")?;
+        if target_hello.get("type").and_then(|v| v.as_str()) != Some("target_hello")
+            || target_hello.get("requestId").and_then(|v| v.as_str()) != Some(request_id.as_str())
+        {
+            return Err("auth_failed");
+        }
         let target_nonce = target_hello
             .get("nonce")
             .and_then(|v| v.as_str())
-            .ok_or("transfer_failed")?;
-        let resume_offset = target_hello
-            .get("resumeOffset")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0);
+            .filter(|n| !n.is_empty())
+            .ok_or("auth_failed")?;
+        let resume_offset = match target_hello.get("resumeOffset") {
+            None => 0,
+            Some(v) => v.as_u64().ok_or("size_mismatch")?,
+        };
+        let actual_target_proof = target_hello
+            .get("proof")
+            .and_then(|v| v.as_str())
+            .ok_or("auth_failed")?;
         let expected_target_proof = create_machine_direct_proof(
             capability,
             "target",
@@ -4479,11 +4565,16 @@ async fn handle_machine_direct_fetch(
             target_nonce,
             None,
             resume_offset,
-        )?;
-        if target_hello.get("proof").and_then(|v| v.as_str())
-            != Some(expected_target_proof.as_str())
-        {
-            return Err("transfer_failed");
+        )
+        .map_err(|_| "auth_failed")?;
+        if !crate::port_forward::crypto::constant_time_str_eq(
+            &expected_target_proof,
+            actual_target_proof,
+        ) {
+            return Err("auth_failed");
+        }
+        if resume_offset > identity.size {
+            return Err("size_mismatch");
         }
 
         let source_nonce_raw = generate_random_hex_token(12).map_err(|_| "transfer_failed")?;
@@ -4496,7 +4587,8 @@ async fn handle_machine_direct_fetch(
             target_nonce,
             Some(source_nonce),
             resume_offset,
-        )?;
+        )
+        .map_err(|_| "auth_failed")?;
         let src_hello = serde_json::to_string(&json!({
             "type": "source_hello",
             "requestId": request_id,
@@ -4509,19 +4601,32 @@ async fn handle_machine_direct_fetch(
             .await
             .map_err(|_| "transfer_failed")?;
 
-        let key = derive_machine_direct_key(capability, target_nonce, source_nonce, &request_id)?;
-        let start_msg = serde_json::to_vec(&json!({
-            "type": "fetch_start",
-            "requestId": request_id,
+        let key = derive_machine_direct_key(capability, target_nonce, source_nonce, &request_id)
+            .map_err(|e| {
+                if e == "invalid_capability" {
+                    "auth_failed"
+                } else {
+                    "transfer_failed"
+                }
+            })?;
+        let mut start_obj = json!({
             "size": identity.size,
-            "offset": resume_offset,
-        }))
-        .map_err(|_| "transfer_failed")?;
+            "originalName": original_name,
+            "sourceIdentity": source_identity_to_json(&identity),
+        });
+        if resume_offset > 0 {
+            start_obj["resumeOffset"] = json!(resume_offset);
+        }
+        let start_msg = serde_json::to_vec(&start_obj).map_err(|_| "transfer_failed")?;
+        if start_msg.len() > MACHINE_DIRECT_MAX_START_METADATA_BYTES {
+            return Err("transfer_failed");
+        }
         let mut start_plain = Vec::with_capacity(1 + start_msg.len());
         start_plain.push(MACHINE_DIRECT_FRAME_START);
         start_plain.extend_from_slice(&start_msg);
         let mut counter = 0u64;
-        let frame0 = encrypt_machine_direct_frame(&key, &request_id, counter, &start_plain)?;
+        let frame0 = encrypt_machine_direct_frame(&key, &request_id, counter, &start_plain)
+            .map_err(|_| "transfer_failed")?;
         counter += 1;
         stream
             .write_all(&frame0)
@@ -4534,6 +4639,7 @@ async fn handle_machine_direct_fetch(
                 .await
                 .map_err(|_| "transfer_failed")?;
         }
+        let mut sent_total = resume_offset;
         let mut buf = vec![0u8; 64 * 1024];
         loop {
             if !is_auth_active(auth_rx) {
@@ -4546,27 +4652,38 @@ async fn handle_machine_direct_fetch(
             if n == 0 {
                 break;
             }
+            sent_total = sent_total.saturating_add(n as u64);
+            if sent_total > identity.size {
+                return Err("size_mismatch");
+            }
             let mut plain = Vec::with_capacity(1 + n);
             plain.push(MACHINE_DIRECT_FRAME_DATA);
             plain.extend_from_slice(&buf[..n]);
-            let frame = encrypt_machine_direct_frame(&key, &request_id, counter, &plain)?;
+            let frame = encrypt_machine_direct_frame(&key, &request_id, counter, &plain)
+                .map_err(|_| "transfer_failed")?;
             counter += 1;
             tokio::select! {
                 _ = wait_auth_revoked(auth_rx) => return Err("session_revoked"),
                 res = stream.write_all(&frame) => res.map_err(|_| "transfer_failed")?,
             }
         }
+        if sent_total != identity.size {
+            return Err("size_mismatch");
+        }
         if !is_auth_active(auth_rx) {
             return Err("session_revoked");
         }
-        let finish_frame =
-            encrypt_machine_direct_frame(&key, &request_id, counter, &[MACHINE_DIRECT_FRAME_FINISH])?;
+        let mut finish_plain = [0u8; 9];
+        finish_plain[0] = MACHINE_DIRECT_FRAME_FINISH;
+        finish_plain[1..9].copy_from_slice(&sent_total.to_be_bytes());
+        let finish_frame = encrypt_machine_direct_frame(&key, &request_id, counter, &finish_plain)
+            .map_err(|_| "transfer_failed")?;
         stream
             .write_all(&finish_frame)
             .await
             .map_err(|_| "transfer_failed")?;
         let _ = stream.flush().await;
-        Ok(identity.size)
+        Ok(sent_total)
     }
     .await;
 
@@ -4652,6 +4769,317 @@ mod tests {
         let plain = decrypt_machine_direct_frame(&key, "req_1234567890abcdef", 0, &frame[4..]).unwrap();
         assert_eq!(plain, b"\x01hello-direct");
         assert!(decrypt_machine_direct_frame(&key, "req_1234567890abcdef", 1, &frame[4..]).is_err());
+    }
+
+    #[test]
+    fn source_identity_to_json_preserves_safe_numbers_and_64bit_ntfs_strings() {
+        let small = SourceIdentity {
+            size: 42,
+            mtime_ms: 1_700_000_000_123,
+            device: 7,
+            inode: JS_MAX_SAFE_INTEGER,
+        };
+        let small_json = source_identity_to_json(&small);
+        assert_eq!(small_json["device"], json!(7));
+        assert_eq!(small_json["inode"], json!(JS_MAX_SAFE_INTEGER));
+
+        let large = SourceIdentity {
+            size: 128,
+            mtime_ms: 1_700_000_000_456,
+            device: JS_MAX_SAFE_INTEGER + 1,
+            inode: 57_420_895_249_428_693,
+        };
+        let large_json = source_identity_to_json(&large);
+        assert_eq!(
+            large_json["device"],
+            Value::String((JS_MAX_SAFE_INTEGER + 1).to_string())
+        );
+        assert_eq!(
+            large_json["inode"],
+            Value::String("57420895249428693".to_string())
+        );
+
+        let max_id = SourceIdentity {
+            size: 1,
+            mtime_ms: 1,
+            device: u64::MAX,
+            inode: u64::MAX,
+        };
+        let max_json = source_identity_to_json(&max_id);
+        assert_eq!(max_json["inode"], Value::String(u64::MAX.to_string()));
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn handle_machine_direct_fetch_streams_with_source_path_and_strict_frames() {
+        use tokio::net::TcpListener;
+
+        const VALID_DIRECT_ERRORS: &[&str] = &[
+            "connect_failed",
+            "auth_failed",
+            "timeout",
+            "transfer_failed",
+            "size_mismatch",
+            "expired",
+            "source_invalid",
+        ];
+
+        async fn read_encrypted_frame(
+            sock: &mut tokio::net::TcpStream,
+            key: &[u8; 32],
+            req_id: &str,
+            counter: u64,
+        ) -> Vec<u8> {
+            let mut len_buf = [0u8; 4];
+            sock.read_exact(&mut len_buf).await.unwrap();
+            let frame_len = u32::from_be_bytes(len_buf) as usize;
+            let mut cipher = vec![0u8; frame_len];
+            sock.read_exact(&mut cipher).await.unwrap();
+            decrypt_machine_direct_frame(key, req_id, counter, &cipher).unwrap()
+        }
+
+        let dir = std::env::temp_dir().join(format!("imcodes_direct_fetch_{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let src_path = dir.join("payload.bin");
+        let payload = b"0123456789abcdef-direct-fetch-body";
+        fs::write(&src_path, payload).unwrap();
+
+        let state = FileTransferState::new(
+            "srv_fetch".into(),
+            "https://im.example.com".into(),
+            EdgeConfig {
+                credential_path: default_credential_path(&dir),
+                state_dir: dir.clone(),
+                binary_path: None,
+                log_level: "info".into(),
+                headless: true,
+            },
+        );
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (_auth_tx, mut auth_rx) = watch::channel(true);
+        let cap = B64URL.encode([9u8; 32]);
+
+        // 1. Full transfer + resumed transfer (resumeOffset = 10)
+        for resume_offset in [0u64, 10u64] {
+            let req_id = format!("req_fetch_ok_{resume_offset}");
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let cap_clone = cap.clone();
+            let req_clone = req_id.clone();
+            let target_task = tokio::spawn(async move {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let target_nonce = "targetNonce01234567890ab";
+                let proof = create_machine_direct_proof(
+                    &cap_clone,
+                    "target",
+                    &req_clone,
+                    target_nonce,
+                    None,
+                    resume_offset,
+                )
+                .unwrap();
+                let mut hello = json!({
+                    "type": "target_hello",
+                    "requestId": req_clone,
+                    "nonce": target_nonce,
+                    "proof": proof,
+                });
+                if resume_offset > 0 {
+                    hello["resumeOffset"] = json!(resume_offset);
+                }
+                sock.write_all(format!("{hello}\n").as_bytes()).await.unwrap();
+
+                let mut line = Vec::new();
+                let mut b = [0u8; 1];
+                loop {
+                    sock.read_exact(&mut b).await.unwrap();
+                    if b[0] == b'\n' {
+                        break;
+                    }
+                    line.push(b[0]);
+                }
+                let src_hello: Value = serde_json::from_slice(&line).unwrap();
+                assert_eq!(src_hello["type"], "source_hello");
+                assert_eq!(src_hello["requestId"], req_clone);
+                let source_nonce = src_hello["nonce"].as_str().unwrap();
+                assert_eq!(source_nonce.len(), 24);
+                let expected_src_proof = create_machine_direct_proof(
+                    &cap_clone,
+                    "source",
+                    &req_clone,
+                    target_nonce,
+                    Some(source_nonce),
+                    resume_offset,
+                )
+                .unwrap();
+                assert_eq!(src_hello["proof"], expected_src_proof);
+
+                let key =
+                    derive_machine_direct_key(&cap_clone, target_nonce, source_nonce, &req_clone)
+                        .unwrap();
+
+                // Frame 0: START
+                let f0 = read_encrypted_frame(&mut sock, &key, &req_clone, 0).await;
+                assert_eq!(f0[0], MACHINE_DIRECT_FRAME_START);
+                let start_json: Value = serde_json::from_slice(&f0[1..]).unwrap();
+                let obj = start_json.as_object().unwrap();
+                assert!(obj.get("type").is_none());
+                assert!(obj.get("requestId").is_none());
+                assert!(obj.get("offset").is_none());
+                assert_eq!(obj.get("size").and_then(|v| v.as_u64()), Some(payload.len() as u64));
+                assert_eq!(obj.get("originalName").and_then(|v| v.as_str()), Some("payload.bin"));
+                assert!(obj.get("sourceIdentity").is_some());
+                if resume_offset > 0 {
+                    assert_eq!(
+                        obj.get("resumeOffset").and_then(|v| v.as_u64()),
+                        Some(resume_offset)
+                    );
+                } else {
+                    assert!(!obj.contains_key("resumeOffset"));
+                }
+
+                // Frame 1+: DATA until FINISH
+                let mut counter = 1u64;
+                let mut received = Vec::new();
+                loop {
+                    let frame = read_encrypted_frame(&mut sock, &key, &req_clone, counter).await;
+                    counter += 1;
+                    match frame[0] {
+                        MACHINE_DIRECT_FRAME_DATA => received.extend_from_slice(&frame[1..]),
+                        MACHINE_DIRECT_FRAME_FINISH => {
+                            assert_eq!(frame.len(), 9);
+                            let declared = u64::from_be_bytes(frame[1..9].try_into().unwrap());
+                            assert_eq!(declared, payload.len() as u64);
+                            break;
+                        }
+                        other => panic!("unexpected frame tag {other}"),
+                    }
+                }
+                received
+            });
+
+            handle_machine_direct_fetch(
+                &state,
+                &json!({
+                    "type": "file.machine_direct.fetch_request",
+                    "requestId": req_id,
+                    "capability": cap,
+                    "candidates": [{ "host": "127.0.0.1", "port": port }],
+                    "sourcePath": src_path.to_string_lossy(),
+                    "expiresAt": now_epoch_ms() + 60_000,
+                }),
+                &tx,
+                &mut auth_rx,
+            )
+            .await;
+
+            let received = target_task.await.unwrap();
+            assert_eq!(received.as_slice(), &payload[resume_offset as usize..]);
+            let resp = rx.try_recv().unwrap();
+            assert_eq!(resp["type"], "file.machine_direct.fetch_done");
+            assert_eq!(resp["requestId"], req_id);
+            assert_eq!(resp["size"], payload.len() as u64);
+        }
+
+        // 2. Error paths must map strictly to MACHINE_DIRECT_FILE_TRANSFER_ERROR
+        let err_cases = [
+            (
+                "req_fetch_expired",
+                src_path.to_string_lossy().to_string(),
+                now_epoch_ms().saturating_sub(1_000),
+                vec![json!({ "host": "127.0.0.1", "port": 1 })],
+                "expired",
+            ),
+            (
+                "req_fetch_missing",
+                dir.join("missing.bin").to_string_lossy().to_string(),
+                now_epoch_ms() + 60_000,
+                vec![json!({ "host": "127.0.0.1", "port": 1 })],
+                "source_invalid",
+            ),
+            (
+                "req_fetch_connect_fail",
+                src_path.to_string_lossy().to_string(),
+                now_epoch_ms() + 60_000,
+                vec![json!({ "host": "127.0.0.1", "port": 1 })],
+                "connect_failed",
+            ),
+        ];
+        for (req_id, path, exp, cands, expected_err) in err_cases {
+            handle_machine_direct_fetch(
+                &state,
+                &json!({
+                    "type": "file.machine_direct.fetch_request",
+                    "requestId": req_id,
+                    "capability": cap,
+                    "candidates": cands,
+                    "sourcePath": path,
+                    "expiresAt": exp,
+                }),
+                &tx,
+                &mut auth_rx,
+            )
+            .await;
+            let resp = rx.try_recv().unwrap();
+            assert_eq!(resp["type"], "file.machine_direct.fetch_error");
+            assert_eq!(resp["requestId"], req_id);
+            let err_str = resp["error"].as_str().unwrap();
+            assert!(
+                VALID_DIRECT_ERRORS.contains(&err_str),
+                "unexpected error code {err_str}"
+            );
+            assert_eq!(err_str, expected_err);
+        }
+
+        // 3. Out-of-range resumeOffset > size must fail with size_mismatch
+        {
+            let req_id = "req_fetch_bad_resume";
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let cap_clone = cap.clone();
+            let target_task = tokio::spawn(async move {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let target_nonce = "targetNonce01234567890ab";
+                let bad_offset = (payload.len() as u64) + 1;
+                let proof = create_machine_direct_proof(
+                    &cap_clone,
+                    "target",
+                    req_id,
+                    target_nonce,
+                    None,
+                    bad_offset,
+                )
+                .unwrap();
+                let hello = json!({
+                    "type": "target_hello",
+                    "requestId": req_id,
+                    "nonce": target_nonce,
+                    "proof": proof,
+                    "resumeOffset": bad_offset,
+                });
+                sock.write_all(format!("{hello}\n").as_bytes()).await.unwrap();
+            });
+            handle_machine_direct_fetch(
+                &state,
+                &json!({
+                    "type": "file.machine_direct.fetch_request",
+                    "requestId": req_id,
+                    "capability": cap,
+                    "candidates": [{ "host": "127.0.0.1", "port": port }],
+                    "sourcePath": src_path.to_string_lossy(),
+                    "expiresAt": now_epoch_ms() + 60_000,
+                }),
+                &tx,
+                &mut auth_rx,
+            )
+            .await;
+            target_task.await.unwrap();
+            let resp = rx.try_recv().unwrap();
+            assert_eq!(resp["type"], "file.machine_direct.fetch_error");
+            assert_eq!(resp["error"], "size_mismatch");
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]

@@ -18,6 +18,7 @@ import {
   createMachineDirectProof,
   deriveMachineDirectTransferKey,
   encryptMachineDirectFrame,
+  readMachineFetchResumeIdentity,
   receiveMachineDirectUpload,
   sendMachineDirectFetch,
   startMachineDirectFetchReceiver,
@@ -678,5 +679,101 @@ describe('machine direct encrypted TCP transfer', () => {
     await expect(readFile(completed.attachment.daemonPath, 'utf8')).resolves.toBe('abcdef');
     await unlink(completed.attachment.daemonPath).catch(() => {});
     await unlink(`${completed.attachment.daemonPath}.meta.json`).catch(() => {});
+  });
+
+  it('binds and resumes reverse direct fetch with >53-bit uint64 sourceIdentity and strict fetch_start shape', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'imcodes-machine-fetch-ntfs-'));
+    cleanup.push(dir);
+    const tempPath = join(dir, '.ntfs.part');
+    const ntfsIdentity = {
+      size: 6,
+      mtimeMs: 1700000000456,
+      device: '57420895249428693',
+      inode: '18446744073709551615',
+    };
+
+    const req1 = {
+      type: MACHINE_DIRECT_FILE_TRANSFER_MSG.FETCH_REQUEST,
+      requestId: randomBytes(24).toString('base64url'),
+      capability: randomBytes(32).toString('base64url'),
+      expiresAt: Date.now() + MACHINE_DIRECT_FILE_TRANSFER_LIMITS.AUTHORITY_TTL_MS,
+    } as const;
+    const recv1 = await startMachineDirectFetchReceiver({ tempPath, request: req1, transferTimeoutMs: 200, stallTimeoutMs: 50 });
+    expect(recv1).not.toBeNull();
+    const sock1 = connect({ host: recv1!.candidates[0]!.host, port: recv1!.candidates[0]!.port });
+    await new Promise<void>((resolve, reject) => { sock1.once('connect', resolve); sock1.once('error', reject); });
+    const th1 = validateMachineDirectTargetHello(await readJsonLine(sock1))!;
+    const sn1 = randomBytes(MACHINE_DIRECT_FILE_TRANSFER_LIMITS.NONCE_BYTES).toString('base64url');
+    sock1.write(`${JSON.stringify({
+      type: MACHINE_DIRECT_HANDSHAKE_MSG.SOURCE_HELLO,
+      requestId: req1.requestId,
+      nonce: sn1,
+      proof: createMachineDirectProof(req1.capability, 'source', req1.requestId, th1.nonce, sn1),
+    })}\n`);
+    const key1 = deriveMachineDirectTransferKey(req1.capability, th1.nonce, sn1, req1.requestId);
+    sock1.write(encryptMachineDirectFrame(
+      key1,
+      req1.requestId,
+      0n,
+      Buffer.concat([
+        Buffer.from([MACHINE_DIRECT_FRAME_TYPE.START]),
+        Buffer.from(JSON.stringify({ size: 6, originalName: 'ntfs.bin', sourceIdentity: ntfsIdentity })),
+      ]),
+    ));
+    sock1.write(encryptMachineDirectFrame(
+      key1,
+      req1.requestId,
+      1n,
+      Buffer.concat([Buffer.from([MACHINE_DIRECT_FRAME_TYPE.DATA]), Buffer.from('abc')]),
+    ));
+    await expect(recv1!.completion).rejects.toThrow();
+    sock1.destroy();
+    recv1!.close();
+    await expect(readMachineFetchResumeIdentity(tempPath)).resolves.toEqual(ntfsIdentity);
+
+    // Resume on second attempt with identical >53-bit uint64 sourceIdentity
+    const req2 = {
+      type: MACHINE_DIRECT_FILE_TRANSFER_MSG.FETCH_REQUEST,
+      requestId: randomBytes(24).toString('base64url'),
+      capability: randomBytes(32).toString('base64url'),
+      expiresAt: Date.now() + MACHINE_DIRECT_FILE_TRANSFER_LIMITS.AUTHORITY_TTL_MS,
+    } as const;
+    const recv2 = await startMachineDirectFetchReceiver({ tempPath, request: req2 });
+    expect(recv2).not.toBeNull();
+    const sock2 = connect({ host: recv2!.candidates[0]!.host, port: recv2!.candidates[0]!.port });
+    await new Promise<void>((resolve, reject) => { sock2.once('connect', resolve); sock2.once('error', reject); });
+    const th2 = validateMachineDirectTargetHello(await readJsonLine(sock2))!;
+    expect(th2.resumeOffset).toBe(3);
+    const sn2 = randomBytes(MACHINE_DIRECT_FILE_TRANSFER_LIMITS.NONCE_BYTES).toString('base64url');
+    sock2.write(`${JSON.stringify({
+      type: MACHINE_DIRECT_HANDSHAKE_MSG.SOURCE_HELLO,
+      requestId: req2.requestId,
+      nonce: sn2,
+      proof: createMachineDirectProof(req2.capability, 'source', req2.requestId, th2.nonce, sn2, 3),
+    })}\n`);
+    const key2 = deriveMachineDirectTransferKey(req2.capability, th2.nonce, sn2, req2.requestId);
+    sock2.write(encryptMachineDirectFrame(
+      key2,
+      req2.requestId,
+      0n,
+      Buffer.concat([
+        Buffer.from([MACHINE_DIRECT_FRAME_TYPE.START]),
+        Buffer.from(JSON.stringify({ size: 6, originalName: 'ntfs.bin', sourceIdentity: ntfsIdentity, resumeOffset: 3 })),
+      ]),
+    ));
+    sock2.write(encryptMachineDirectFrame(
+      key2,
+      req2.requestId,
+      1n,
+      Buffer.concat([Buffer.from([MACHINE_DIRECT_FRAME_TYPE.DATA]), Buffer.from('def')]),
+    ));
+    const finish = Buffer.alloc(MACHINE_DIRECT_FILE_TRANSFER_LIMITS.FINISH_FRAME_PLAINTEXT_BYTES);
+    finish[0] = MACHINE_DIRECT_FRAME_TYPE.FINISH;
+    finish.writeBigUInt64BE(6n, 1);
+    sock2.end(encryptMachineDirectFrame(key2, req2.requestId, 2n, finish));
+    const completedStart = await recv2!.completion;
+    expect(completedStart.sourceIdentity).toEqual(ntfsIdentity);
+    await expect(readFile(tempPath, 'utf8')).resolves.toBe('abcdef');
+    recv2!.close();
   });
 });

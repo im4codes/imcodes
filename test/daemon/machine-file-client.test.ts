@@ -965,4 +965,52 @@ describe('machine file client', () => {
     expect(String(fetchMock.mock.calls[1]![0])).toContain(`/api/server/controlled-1/uploads/${pthId}/download`);
     await expect(readFile(destinationPath, 'utf8')).resolves.toBe('edge-log');
   });
+
+  it('resumes relay fallback cleanly with >53-bit uint64 NTFS sourceIdentity (string and cross-format number)', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'imcodes-machine-ntfs-relay-'));
+    dirs.push(dir);
+    const destinationPath = join(dir, 'ntfs.bin');
+    const pthId = 'pth_fedcba9876543210fedcba98';
+    const partPath = join(dir, '.ntfs.bin.imcodes-resume.part');
+    await writeFile(partPath, 'hello-');
+    const { bindMachineFetchResumeIdentity } = await import('../../src/daemon/machine-direct-transfer.js');
+    await bindMachineFetchResumeIdentity(partPath, {
+      size: 11,
+      mtimeMs: 1700000000789,
+      device: 42,
+      inode: '57420895249428693',
+    });
+
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(new Response(JSON.stringify({
+        ok: true,
+        attachment: { ...attachment(pthId, 'C:\\Users\\k\\ntfs.bin'), size: 11 },
+        sourceIdentity: {
+          size: 11,
+          mtimeMs: 1700000000789,
+          device: '42',
+          inode: '57420895249428693',
+        },
+      }), { status: 200 }))
+      .mockResolvedValueOnce(new Response('world', {
+        status: 206,
+        headers: {
+          'content-length': '5',
+          'content-range': 'bytes 6-10/11',
+        },
+      }));
+
+    await expect(fetchFileFromMachine({
+      serverUrl: 'https://relay.example',
+      sourceServerId: 'full-1',
+      sourceToken: 'token',
+      targetServerId: 'controlled-1',
+      sourcePath: 'C:\\Users\\k\\ntfs.bin',
+      destinationPath,
+      fetchImpl: fetchMock as typeof fetch,
+    })).resolves.toMatchObject({ transport: 'relay', attachmentId: pthId, size: 11, destinationPath });
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect((fetchMock.mock.calls[1]![1]?.headers as Record<string, string>)?.range).toBe('bytes=6-');
+    await expect(readFile(destinationPath, 'utf8')).resolves.toBe('hello-world');
+  });
 });

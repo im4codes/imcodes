@@ -35,11 +35,13 @@ export interface AttachmentRef {
  * separate from AttachmentRef so ordinary chat attachments do not expose host
  * filesystem metadata.
  */
+export type FileTransferIdentityInteger = number | string;
+
 export interface FileTransferSourceIdentity {
   size: number;
   mtimeMs: number;
-  device: number;
-  inode: number;
+  device: FileTransferIdentityInteger;
+  inode: FileTransferIdentityInteger;
 }
 
 export type PreviewType = 'text' | 'image' | 'pdf' | 'unsupported';
@@ -751,16 +753,69 @@ function isObject(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
 
+const UINT64_MAX_BIGINT = 0xffff_ffff_ffff_ffffn;
+const UINT64_MAX_SAFE_FLOAT_CEIL = 18_446_744_073_709_551_616;
+const CANONICAL_UINT64_DECIMAL_RE = /^(?:0|[1-9][0-9]{0,19})$/;
+
+export function isValidFileTransferIdentityInteger(value: unknown): value is FileTransferIdentityInteger {
+  if (typeof value === 'number') {
+    return Number.isInteger(value) && value >= 0 && value <= UINT64_MAX_SAFE_FLOAT_CEIL;
+  }
+  if (typeof value === 'string') {
+    return CANONICAL_UINT64_DECIMAL_RE.test(value) && BigInt(value) <= UINT64_MAX_BIGINT;
+  }
+  return false;
+}
+
+export function encodeFileTransferIdentityInteger(value: number | bigint): FileTransferIdentityInteger {
+  if (typeof value === 'bigint') {
+    if (value < 0n || value > UINT64_MAX_BIGINT) {
+      throw new RangeError('File transfer identity integer out of uint64 range');
+    }
+    return value <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(value) : value.toString();
+  }
+  if (!Number.isInteger(value) || value < 0 || value > UINT64_MAX_SAFE_FLOAT_CEIL) {
+    throw new RangeError('File transfer identity integer out of uint64 range');
+  }
+  if (value === 0) return 0;
+  if (value <= Number.MAX_SAFE_INTEGER) return value;
+  const asBigInt = BigInt(value);
+  if (asBigInt > UINT64_MAX_BIGINT) {
+    throw new RangeError('File transfer identity integer out of uint64 range');
+  }
+  return asBigInt.toString();
+}
+
+export function normalizeFileTransferIdentityInteger(value: FileTransferIdentityInteger): string {
+  return typeof value === 'number' ? (value === 0 ? '0' : String(value)) : value;
+}
+
+export function fileTransferSourceIdentityEquals(
+  left: FileTransferSourceIdentity | null | undefined,
+  right: FileTransferSourceIdentity | null | undefined,
+): boolean {
+  if (!left || !right) return false;
+  return left.size === right.size
+    && left.mtimeMs === right.mtimeMs
+    && normalizeFileTransferIdentityInteger(left.device) === normalizeFileTransferIdentityInteger(right.device)
+    && normalizeFileTransferIdentityInteger(left.inode) === normalizeFileTransferIdentityInteger(right.inode);
+}
+
 export function validateFileTransferSourceIdentity(value: unknown): FileTransferSourceIdentity | null {
   if (!isObject(value)
     || !hasOnlyKeys(value, new Set(['size', 'mtimeMs', 'device', 'inode']))
     || !isSafeSize(value.size)
     || typeof value.mtimeMs !== 'number' || !Number.isFinite(value.mtimeMs) || value.mtimeMs < 0
-    || typeof value.device !== 'number' || !Number.isSafeInteger(value.device) || value.device < 0
-    || typeof value.inode !== 'number' || !Number.isSafeInteger(value.inode) || value.inode < 0) {
+    || !isValidFileTransferIdentityInteger(value.device)
+    || !isValidFileTransferIdentityInteger(value.inode)) {
     return null;
   }
-  return value as unknown as FileTransferSourceIdentity;
+  return {
+    size: value.size,
+    mtimeMs: value.mtimeMs === 0 ? 0 : value.mtimeMs,
+    device: typeof value.device === 'number' && value.device === 0 ? 0 : value.device,
+    inode: typeof value.inode === 'number' && value.inode === 0 ? 0 : value.inode,
+  };
 }
 
 function hasOnlyKeys(value: Record<string, unknown>, allowed: ReadonlySet<string>): boolean {

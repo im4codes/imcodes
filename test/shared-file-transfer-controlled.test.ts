@@ -2,10 +2,13 @@ import { describe, expect, it } from 'vitest';
 import {
   FILE_TRANSFER_MSG,
   FILE_TRANSFER_PATH_MAX_BYTES,
+  encodeFileTransferIdentityInteger,
+  fileTransferSourceIdentityEquals,
   validateControlledFileTransferRequest,
   validateControlledFileTransferResponse,
   validateFileDirectoryListRequest,
   validateFilePathHandleRequest,
+  validateFileTransferSourceIdentity,
   formatFileTransferContentRange,
   formatFileTransferRangeRequest,
   parseFileTransferContentRange,
@@ -192,5 +195,106 @@ describe('controlled file-transfer trust boundary', () => {
     expect(fileTransferStagedUploadTtlMs(nearLimit)).toBeGreaterThan(FILE_TRANSFER_LIMITS.STAGED_UPLOAD_TTL_MS);
     expect(fileTransferUploadTimeoutMs(nearLimit)).toBeLessThanOrEqual(FILE_TRANSFER_LIMITS.LARGE_UPLOAD_MAX_LIFETIME_MS);
     expect(fileTransferStagedUploadTtlMs(nearLimit)).toBeLessThanOrEqual(FILE_TRANSFER_LIMITS.LARGE_UPLOAD_MAX_LIFETIME_MS);
+  });
+
+  it('accepts lossless >53-bit uint64 strings and legacy numeric inodes in sourceIdentity while rejecting malformed values', () => {
+    expect(validateFileTransferSourceIdentity({
+      size: 1024,
+      mtimeMs: 1700000000123,
+      device: 0,
+      inode: Number.MAX_SAFE_INTEGER,
+    })).toEqual({
+      size: 1024,
+      mtimeMs: 1700000000123,
+      device: 0,
+      inode: Number.MAX_SAFE_INTEGER,
+    });
+
+    // Canonical uint64 decimal strings (Windows NTFS MFT file index > 2^53 - 1)
+    for (const inode of ['57420895249428693', '59109745109701691', '18446744073709551615']) {
+      expect(validateFileTransferSourceIdentity({
+        size: 1024,
+        mtimeMs: 1700000000123,
+        device: '57420895249428693',
+        inode,
+      })).toEqual({
+        size: 1024,
+        mtimeMs: 1700000000123,
+        device: '57420895249428693',
+        inode,
+      });
+    }
+
+    // Version skew: older Windows Rust Edge nodes sending >53-bit inode as JSON number
+    expect(validateFileTransferSourceIdentity({
+      size: 1024,
+      mtimeMs: 1700000000123,
+      device: 12345,
+      inode: 57420895249428693,
+    })).toEqual({
+      size: 1024,
+      mtimeMs: 1700000000123,
+      device: 12345,
+      inode: 57420895249428693,
+    });
+    expect(validateFileTransferSourceIdentity({
+      size: 1024,
+      mtimeMs: 1700000000123,
+      device: 1,
+      inode: 18_446_744_073_709_551_616,
+    })).not.toBeNull();
+
+    // Malformed / overflow / negative / non-integer values must fail closed
+    for (const bad of ['01', '-1', '18446744073709551616', '0x10', '123 ', '', NaN, 1.5, Infinity, -5]) {
+      expect(validateFileTransferSourceIdentity({
+        size: 1024,
+        mtimeMs: 1,
+        device: 2,
+        inode: bad,
+      })).toBeNull();
+      expect(validateFileTransferSourceIdentity({
+        size: 1024,
+        mtimeMs: 1,
+        device: bad,
+        inode: 3,
+      })).toBeNull();
+    }
+
+    expect(encodeFileTransferIdentityInteger(0n)).toBe(0);
+    expect(encodeFileTransferIdentityInteger(BigInt(Number.MAX_SAFE_INTEGER))).toBe(Number.MAX_SAFE_INTEGER);
+    expect(encodeFileTransferIdentityInteger(57_420_895_249_428_693n)).toBe('57420895249428693');
+    expect(encodeFileTransferIdentityInteger(0xffff_ffff_ffff_ffffn)).toBe('18446744073709551615');
+    expect(() => encodeFileTransferIdentityInteger(-1n)).toThrow(RangeError);
+    expect(() => encodeFileTransferIdentityInteger(0x1_0000_0000_0000_0000n)).toThrow(RangeError);
+
+    expect(fileTransferSourceIdentityEquals(
+      { size: 5, mtimeMs: 1, device: 42, inode: '57420895249428693' },
+      { size: 5, mtimeMs: 1, device: '42', inode: '57420895249428693' },
+    )).toBe(true);
+    expect(fileTransferSourceIdentityEquals(
+      { size: 5, mtimeMs: 1, device: 42, inode: '57420895249428693' },
+      { size: 5, mtimeMs: 1, device: 42, inode: '57420895249428694' },
+    )).toBe(false);
+
+    const attachment = {
+      id: 'pth_0123456789abcdef01234567',
+      source: 'local',
+      serverId: '',
+      daemonPath: 'C:\\Users\\k\\report.bin',
+      createdAt: new Date().toISOString(),
+      downloadable: true,
+    };
+    expect(validateControlledFileTransferResponse({
+      type: FILE_TRANSFER_MSG.PATH_HANDLE_DONE,
+      requestId: 'request-ntfs-str',
+      attachment,
+      sourceIdentity: { size: 5, mtimeMs: 1, device: 123, inode: '57420895249428693' },
+    }).ok).toBe(true);
+    expect(validateControlledFileTransferResponse({
+      type: FILE_TRANSFER_MSG.PATH_HANDLE_DONE,
+      requestId: 'request-ntfs-num',
+      attachment,
+      sourceIdentity: { size: 5, mtimeMs: 1, device: 123, inode: 57420895249428693 },
+    }).ok).toBe(true);
   });
 });
