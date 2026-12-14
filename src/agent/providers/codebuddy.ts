@@ -1,4 +1,4 @@
-import { existsSync, readdirSync, realpathSync } from 'node:fs';
+import { accessSync, constants as fsConstants, existsSync, readdirSync, realpathSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import path from 'node:path';
 import { PROVIDER_ERROR_CODES, type ProviderConfig, type SessionConfig } from '../transport-provider.js';
@@ -18,11 +18,15 @@ import {
   type CodeBuddyProviderId,
   type CodeBuddyRegion,
 } from '../../../shared/codebuddy.js';
+import { getWindowsEnvValue } from '../transport-paths.js';
 import { KimiSdkProvider, type AcpCliProviderProfile } from './kimi-sdk.js';
 
 const CODEBUDDY_CLI_NAME = 'codebuddy';
 const WORKBUDDY_MACOS_CLI = '/Applications/WorkBuddy.app/Contents/Resources/app.asar.unpacked/cli/bin/codebuddy';
 const CODEBUDDY_DEFERRED_QUEUE_ENVIRONMENT_VARIABLE = 'CODEBUDDY_CODE_MESSAGE_QUEUE_DEFERRED_DISPATCH';
+const WORKBUDDY_LITE_WB_ENTRYPOINT = 'codebuddy-lite-wb.mjs';
+const SUPPORTED_WIN_BINARY_EXTS = new Set(['.com', '.exe', '.bat', '.cmd']);
+const DEFAULT_WIN_PATHEXT = '.COM;.EXE;.BAT;.CMD';
 
 export const WORKBUDDY_LITE_WB_UNSUPPORTED_REASON =
   'WorkBuddy bundled CLI does not support ACP (lite-wb only); install standalone codebuddy CLI';
@@ -40,6 +44,7 @@ export interface CodeBuddyBinaryResolutionDeps {
   platform?: NodeJS.Platform;
   env?: NodeJS.ProcessEnv;
   homeDir?: string;
+  isExecutableFile?: (filePath: string) => boolean;
   fileExists?: (filePath: string) => boolean;
   resolveRealPath?: (filePath: string) => string | undefined;
   listSubdirs?: (dirPath: string) => string[];
@@ -49,6 +54,14 @@ export type BundledWorkBuddyProbeResult =
   | { status: 'none' }
   | { status: 'acp_ready'; path: string }
   | { status: 'incompatible_lite_wb'; path: string };
+
+export interface StandaloneCodeBuddyResolutionResult {
+  path: string | null;
+  sawExcludedWorkBuddy: boolean;
+  sawIncompatibleWorkBuddy: boolean;
+}
+
+type WorkBuddyBundleClass = 'full_acp' | 'lite_wb_only' | 'missing_dist';
 
 let discoveryDepsOverride: CodeBuddyBinaryResolutionDeps | undefined;
 
@@ -64,6 +77,18 @@ function defaultResolveRealPathSync(filePath: string): string | undefined {
   }
 }
 
+function defaultIsExecutableFileSync(filePath: string, platform: NodeJS.Platform): boolean {
+  try {
+    const info = statSync(filePath);
+    if (!info.isFile()) return false;
+    if (platform === 'win32') return true;
+    accessSync(filePath, fsConstants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function defaultListSubdirsSync(dirPath: string): string[] {
   try {
     return readdirSync(dirPath, { withFileTypes: true })
@@ -76,6 +101,42 @@ function defaultListSubdirsSync(dirPath: string): string[] {
 
 function pathModuleForTarget(filePath: string) {
   return filePath.includes('\\') && !filePath.includes('/') ? path.win32 : path.posix;
+}
+
+function normalizePathForCompare(filePath: string, platform: NodeJS.Platform): string {
+  if (platform === 'win32') {
+    return path.win32.normalize(filePath.replace(/\//g, '\\')).toLowerCase();
+  }
+  return path.posix.normalize(filePath);
+}
+
+function uniqueNonEmptyPaths(values: Array<string | undefined>, platform: NodeJS.Platform): string[] {
+  const result: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of values) {
+    if (typeof raw !== 'string') continue;
+    const trimmed = raw.trim();
+    if (!trimmed) continue;
+    const key = normalizePathForCompare(trimmed, platform);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    result.push(trimmed);
+  }
+  return result;
+}
+
+export function isLaunchableCodeBuddyPathOnPlatform(
+  filePath: string,
+  platform: NodeJS.Platform = process.platform,
+): boolean {
+  if (platform !== 'win32') return true;
+  const ext = path.win32.extname(filePath).toLowerCase();
+  return SUPPORTED_WIN_BINARY_EXTS.has(ext);
+}
+
+function isWorkBuddyBundledLayoutPath(filePath: string): boolean {
+  const normalized = filePath.replace(/\\/g, '/');
+  return /(?:^|\/)WorkBuddy(?:\.app)?\/(?:.*\/)?cli\/bin\/codebuddy(?:\.(?:com|exe|bat|cmd))?$/i.test(normalized);
 }
 
 function compareWorkBuddyVersionsDesc(a: string, b: string): number {
@@ -103,7 +164,7 @@ function isUsableWorkBuddyVersionDirName(name: string): boolean {
 }
 
 function getWorkBuddyWindowsInstallRoots(env: NodeJS.ProcessEnv): string[] {
-  const localAppData = env.LOCALAPPDATA?.trim();
+  const localAppData = getWindowsEnvValue(env, 'LOCALAPPDATA')?.trim();
   if (!localAppData) return [];
   return [
     path.win32.join(localAppData, 'Programs', 'WorkBuddy'),
@@ -151,7 +212,7 @@ export function getWorkBuddyCliCandidates(
   return [];
 }
 
-async function getWorkBuddyCliCandidatesAsync(
+export async function getWorkBuddyCliCandidatesAsync(
   platform: NodeJS.Platform,
   env: NodeJS.ProcessEnv,
   listSubdirs?: (dirPath: string) => Promise<string[]>,
@@ -171,6 +232,30 @@ async function getWorkBuddyCliCandidatesAsync(
   return [];
 }
 
+function getWorkBuddyDistDirs(cliPath: string, resolvedPath?: string): string[] {
+  const dirs: string[] = [];
+  const seen = new Set<string>();
+  const addFromBinary = (targetPath: string) => {
+    const p = pathModuleForTarget(targetPath);
+    const binOrDistDir = p.dirname(targetPath);
+    const candidates = [p.join(p.dirname(binOrDistDir), 'dist')];
+    if (p.basename(binOrDistDir).toLowerCase() === 'dist') {
+      candidates.unshift(binOrDistDir);
+    }
+    for (const dir of candidates) {
+      if (!seen.has(dir)) {
+        seen.add(dir);
+        dirs.push(dir);
+      }
+    }
+  };
+  addFromBinary(cliPath);
+  if (resolvedPath && resolvedPath !== cliPath) {
+    addFromBinary(resolvedPath);
+  }
+  return dirs;
+}
+
 /**
  * Resolve all full ACP bundle entrypoints under `../dist/` relative to a
  * WorkBuddy `cli/bin/codebuddy(.exe)` launcher (and its resolved symlink target
@@ -179,28 +264,59 @@ async function getWorkBuddyCliCandidatesAsync(
 export function getWorkBuddyDistEntryCandidates(cliPath: string, resolvedPath?: string): string[] {
   const candidates: string[] = [];
   const seen = new Set<string>();
-  const addFromBinary = (targetPath: string) => {
-    const p = pathModuleForTarget(targetPath);
-    const binOrDistDir = p.dirname(targetPath);
-    const distDirs = [p.join(p.dirname(binOrDistDir), 'dist')];
-    if (p.basename(binOrDistDir).toLowerCase() === 'dist') {
-      distDirs.unshift(binOrDistDir);
-    }
-    for (const distDir of distDirs) {
-      for (const entry of WORKBUDDY_FULL_ACP_ENTRYPOINTS) {
-        const full = p.join(distDir, entry);
-        if (!seen.has(full)) {
-          seen.add(full);
-          candidates.push(full);
-        }
+  for (const distDir of getWorkBuddyDistDirs(cliPath, resolvedPath)) {
+    const p = pathModuleForTarget(distDir);
+    for (const entry of WORKBUDDY_FULL_ACP_ENTRYPOINTS) {
+      const full = p.join(distDir, entry);
+      if (!seen.has(full)) {
+        seen.add(full);
+        candidates.push(full);
       }
     }
-  };
-  addFromBinary(cliPath);
-  if (resolvedPath && resolvedPath !== cliPath) {
-    addFromBinary(resolvedPath);
   }
   return candidates;
+}
+
+function getWorkBuddyLiteWbEntryCandidates(cliPath: string, resolvedPath?: string): string[] {
+  const candidates: string[] = [];
+  const seen = new Set<string>();
+  for (const distDir of getWorkBuddyDistDirs(cliPath, resolvedPath)) {
+    const p = pathModuleForTarget(distDir);
+    const full = p.join(distDir, WORKBUDDY_LITE_WB_ENTRYPOINT);
+    if (!seen.has(full)) {
+      seen.add(full);
+      candidates.push(full);
+    }
+  }
+  return candidates;
+}
+
+function classifyWorkBuddyBundleSync(
+  cliPath: string,
+  resolvedPath: string | undefined,
+  fileExists: (filePath: string) => boolean,
+): WorkBuddyBundleClass {
+  if (getWorkBuddyDistEntryCandidates(cliPath, resolvedPath).some((entry) => fileExists(entry))) {
+    return 'full_acp';
+  }
+  if (getWorkBuddyLiteWbEntryCandidates(cliPath, resolvedPath).some((entry) => fileExists(entry))) {
+    return 'lite_wb_only';
+  }
+  return 'missing_dist';
+}
+
+async function classifyWorkBuddyBundleAsync(
+  cliPath: string,
+  resolvedPath: string | undefined,
+  fileExists: (filePath: string) => Promise<boolean>,
+): Promise<WorkBuddyBundleClass> {
+  for (const entry of getWorkBuddyDistEntryCandidates(cliPath, resolvedPath)) {
+    if (await fileExists(entry)) return 'full_acp';
+  }
+  for (const entry of getWorkBuddyLiteWbEntryCandidates(cliPath, resolvedPath)) {
+    if (await fileExists(entry)) return 'lite_wb_only';
+  }
+  return 'missing_dist';
 }
 
 export function inspectBundledWorkBuddyCliSync(deps?: CodeBuddyBinaryResolutionDeps): BundledWorkBuddyProbeResult {
@@ -208,19 +324,26 @@ export function inspectBundledWorkBuddyCliSync(deps?: CodeBuddyBinaryResolutionD
   const platform = effective?.platform ?? process.platform;
   const env = effective?.env ?? process.env;
   const fileExists = effective?.fileExists ?? existsSync;
+  const isExecutableFile = effective?.isExecutableFile
+    ?? effective?.fileExists
+    ?? ((filePath: string) => defaultIsExecutableFileSync(filePath, platform));
   const resolveRealPath = effective?.resolveRealPath
-    ?? (effective?.fileExists ? undefined : defaultResolveRealPathSync);
+    ?? (effective?.fileExists || effective?.isExecutableFile ? undefined : defaultResolveRealPathSync);
   const listSubdirs = effective?.listSubdirs
-    ?? (effective?.fileExists ? () => [] : defaultListSubdirsSync);
+    ?? (effective?.fileExists || effective?.isExecutableFile ? () => [] : defaultListSubdirsSync);
 
   let incompatiblePath: string | undefined;
   for (const candidate of getWorkBuddyCliCandidates(platform, env, listSubdirs)) {
-    if (!fileExists(candidate)) continue;
+    if (!isExecutableFile(candidate)) continue;
     const resolved = resolveRealPath?.(candidate);
-    const hasFullAcpBundle = getWorkBuddyDistEntryCandidates(candidate, resolved)
-      .some((entry) => fileExists(entry));
-    if (hasFullAcpBundle) {
-      return { status: 'acp_ready', path: candidate };
+    const bundleClass = classifyWorkBuddyBundleSync(candidate, resolved, fileExists);
+    if (bundleClass === 'full_acp') {
+      // On Windows, an extensionless `cli/bin/codebuddy` script cannot be spawned directly
+      // with shell: false; only use it for lite-wb detection so it never hijacks a working `.exe`.
+      if (isLaunchableCodeBuddyPathOnPlatform(candidate, platform)) {
+        return { status: 'acp_ready', path: candidate };
+      }
+      continue;
     }
     incompatiblePath ??= candidate;
   }
@@ -236,28 +359,239 @@ export async function inspectBundledWorkBuddyCliAsync(deps: {
   fileExists: (filePath: string) => Promise<boolean>;
   resolveRealPath?: (filePath: string) => Promise<string | undefined>;
   listSubdirs?: (dirPath: string) => Promise<string[]>;
+  candidates?: readonly string[];
 }): Promise<BundledWorkBuddyProbeResult> {
   let incompatiblePath: string | undefined;
-  const candidates = await getWorkBuddyCliCandidatesAsync(deps.platform, deps.env, deps.listSubdirs);
+  const candidates = deps.candidates ?? await getWorkBuddyCliCandidatesAsync(deps.platform, deps.env, deps.listSubdirs);
   for (const candidate of candidates) {
     if (!(await deps.isExecutableFile(candidate))) continue;
     const resolved = deps.resolveRealPath ? await deps.resolveRealPath(candidate) : undefined;
-    const distEntries = getWorkBuddyDistEntryCandidates(candidate, resolved);
-    let hasFullAcpBundle = false;
-    for (const entry of distEntries) {
-      if (await deps.fileExists(entry)) {
-        hasFullAcpBundle = true;
-        break;
+    const bundleClass = await classifyWorkBuddyBundleAsync(candidate, resolved, deps.fileExists);
+    if (bundleClass === 'full_acp') {
+      if (isLaunchableCodeBuddyPathOnPlatform(candidate, deps.platform)) {
+        return { status: 'acp_ready', path: candidate };
       }
-    }
-    if (hasFullAcpBundle) {
-      return { status: 'acp_ready', path: candidate };
+      continue;
     }
     incompatiblePath ??= candidate;
   }
   return incompatiblePath
     ? { status: 'incompatible_lite_wb', path: incompatiblePath }
     : { status: 'none' };
+}
+
+function getWindowsGlobalCliDirs(env: NodeJS.ProcessEnv): string[] {
+  const appData = getWindowsEnvValue(env, 'APPDATA')?.trim();
+  const userProfile = getWindowsEnvValue(env, 'USERPROFILE')?.trim();
+  return uniqueNonEmptyPaths([
+    appData ? path.win32.join(appData, 'npm') : undefined,
+    userProfile ? path.win32.join(userProfile, 'AppData', 'Roaming', 'npm') : undefined,
+  ], 'win32');
+}
+
+function getUnixPreferredToolDirs(homeDir?: string): string[] {
+  const home = homeDir?.trim();
+  return uniqueNonEmptyPaths([
+    home ? path.posix.join(home, '.local', 'bin') : undefined,
+    home ? path.posix.join(home, '.gemini', 'antigravity-cli', 'bin') : undefined,
+    home ? path.posix.join(home, '.npm-global', 'bin') : undefined,
+    '/opt/homebrew/bin',
+    '/usr/local/bin',
+    '/usr/bin',
+    '/bin',
+  ], 'linux');
+}
+
+function getWindowsLaunchableCodeBuddyNames(env: NodeJS.ProcessEnv): string[] {
+  const rawPathExt = getWindowsEnvValue(env, 'PATHEXT') ?? DEFAULT_WIN_PATHEXT;
+  const exts = rawPathExt
+    .split(';')
+    .map((ext) => ext.trim())
+    .filter((ext) => SUPPORTED_WIN_BINARY_EXTS.has(ext.toLowerCase()))
+    .flatMap((ext) => [ext.toLowerCase(), ext]);
+  const effectiveExts = exts.length > 0 ? exts : ['.com', '.exe', '.bat', '.cmd'];
+  const seen = new Set<string>();
+  const names: string[] = [];
+  for (const ext of effectiveExts) {
+    const fileName = `${CODEBUDDY_CLI_NAME}${ext}`;
+    if (!seen.has(fileName)) {
+      seen.add(fileName);
+      names.push(fileName);
+    }
+  }
+  return names;
+}
+
+function getStandaloneSearchCandidates(
+  platform: NodeJS.Platform,
+  env: NodeJS.ProcessEnv,
+  homeDir: string | undefined,
+): string[] {
+  if (platform === 'win32') {
+    const pathEntries = (getWindowsEnvValue(env, 'PATH') ?? '').split(';');
+    const dirs = uniqueNonEmptyPaths([
+      homeDir?.trim() ? path.win32.join(homeDir.trim(), '.local', 'bin') : undefined,
+      ...pathEntries,
+      ...getWindowsGlobalCliDirs(env),
+    ], 'win32');
+    const fileNames = getWindowsLaunchableCodeBuddyNames(env);
+    return dirs.flatMap((dir) => fileNames.map((fileName) => path.win32.join(dir, fileName)));
+  }
+  const pathEntries = (env.PATH ?? '').split(':');
+  const dirs = uniqueNonEmptyPaths([
+    homeDir?.trim() ? path.posix.join(homeDir.trim(), '.local', 'bin') : undefined,
+    ...pathEntries,
+    ...getUnixPreferredToolDirs(homeDir),
+  ], platform);
+  return dirs.map((dir) => path.posix.join(dir, CODEBUDDY_CLI_NAME));
+}
+
+function buildExcludedWorkBuddySetSync(
+  workbuddyCandidates: readonly string[],
+  platform: NodeJS.Platform,
+  resolveRealPath?: (filePath: string) => string | undefined,
+): Set<string> {
+  const excluded = new Set<string>();
+  for (const candidate of workbuddyCandidates) {
+    excluded.add(normalizePathForCompare(candidate, platform));
+    const resolved = resolveRealPath?.(candidate);
+    if (resolved) excluded.add(normalizePathForCompare(resolved, platform));
+  }
+  return excluded;
+}
+
+async function buildExcludedWorkBuddySetAsync(
+  workbuddyCandidates: readonly string[],
+  platform: NodeJS.Platform,
+  resolveRealPath?: (filePath: string) => Promise<string | undefined>,
+): Promise<Set<string>> {
+  const excluded = new Set<string>();
+  for (const candidate of workbuddyCandidates) {
+    excluded.add(normalizePathForCompare(candidate, platform));
+    const resolved = resolveRealPath ? await resolveRealPath(candidate) : undefined;
+    if (resolved) excluded.add(normalizePathForCompare(resolved, platform));
+  }
+  return excluded;
+}
+
+function matchesWorkBuddyIdentity(
+  candidatePath: string,
+  resolvedPath: string | undefined,
+  platform: NodeJS.Platform,
+  excludedSet: ReadonlySet<string>,
+): boolean {
+  if (excludedSet.has(normalizePathForCompare(candidatePath, platform))) return true;
+  if (resolvedPath && excludedSet.has(normalizePathForCompare(resolvedPath, platform))) return true;
+  if (isWorkBuddyBundledLayoutPath(candidatePath)) return true;
+  if (resolvedPath && isWorkBuddyBundledLayoutPath(resolvedPath)) return true;
+  return false;
+}
+
+export function resolveStandaloneCodeBuddyCliSync(
+  deps?: CodeBuddyBinaryResolutionDeps,
+  workbuddyCandidates?: readonly string[],
+): StandaloneCodeBuddyResolutionResult {
+  const effective = deps ?? discoveryDepsOverride;
+  const platform = effective?.platform ?? process.platform;
+  const env = effective?.env ?? process.env;
+  const homeDir = effective?.homeDir ?? homedir();
+  const fileExists = effective?.fileExists ?? existsSync;
+  const isExecutableFile = effective?.isExecutableFile
+    ?? effective?.fileExists
+    ?? ((filePath: string) => defaultIsExecutableFileSync(filePath, platform));
+  const resolveRealPath = effective?.resolveRealPath
+    ?? (effective?.fileExists || effective?.isExecutableFile ? undefined : defaultResolveRealPathSync);
+  const listSubdirs = effective?.listSubdirs
+    ?? (effective?.fileExists || effective?.isExecutableFile ? () => [] : defaultListSubdirsSync);
+
+  const bundledCandidates = workbuddyCandidates ?? getWorkBuddyCliCandidates(platform, env, listSubdirs);
+  const excludedSet = buildExcludedWorkBuddySetSync(bundledCandidates, platform, resolveRealPath);
+
+  let sawExcludedWorkBuddy = false;
+  let sawIncompatibleWorkBuddy = false;
+
+  for (const candidate of getStandaloneSearchCandidates(platform, env, homeDir)) {
+    if (!isLaunchableCodeBuddyPathOnPlatform(candidate, platform)) continue;
+    if (!isExecutableFile(candidate)) continue;
+    const resolved = resolveRealPath?.(candidate);
+    const isWorkBuddy = matchesWorkBuddyIdentity(candidate, resolved, platform, excludedSet);
+    const bundleClass = isWorkBuddy
+      ? classifyWorkBuddyBundleSync(candidate, resolved, fileExists)
+      : (getWorkBuddyLiteWbEntryCandidates(candidate, resolved).some((entry) => fileExists(entry))
+          && !getWorkBuddyDistEntryCandidates(candidate, resolved).some((entry) => fileExists(entry))
+          ? 'lite_wb_only'
+          : 'full_acp');
+    if (isWorkBuddy || bundleClass === 'lite_wb_only') {
+      sawExcludedWorkBuddy = true;
+      if (bundleClass !== 'full_acp') {
+        sawIncompatibleWorkBuddy = true;
+      }
+      continue;
+    }
+    return { path: candidate, sawExcludedWorkBuddy, sawIncompatibleWorkBuddy };
+  }
+
+  return { path: null, sawExcludedWorkBuddy, sawIncompatibleWorkBuddy };
+}
+
+export async function resolveStandaloneCodeBuddyCliAsync(deps: {
+  platform: NodeJS.Platform;
+  env: NodeJS.ProcessEnv;
+  homeDir: string;
+  isExecutableFile: (filePath: string) => Promise<boolean>;
+  fileExists: (filePath: string) => Promise<boolean>;
+  resolveRealPath?: (filePath: string) => Promise<string | undefined>;
+  listSubdirs?: (dirPath: string) => Promise<string[]>;
+  workbuddyCandidates?: readonly string[];
+}): Promise<StandaloneCodeBuddyResolutionResult> {
+  const bundledCandidates = deps.workbuddyCandidates
+    ?? await getWorkBuddyCliCandidatesAsync(deps.platform, deps.env, deps.listSubdirs);
+  const excludedSet = await buildExcludedWorkBuddySetAsync(bundledCandidates, deps.platform, deps.resolveRealPath);
+
+  let sawExcludedWorkBuddy = false;
+  let sawIncompatibleWorkBuddy = false;
+
+  for (const candidate of getStandaloneSearchCandidates(deps.platform, deps.env, deps.homeDir)) {
+    if (!isLaunchableCodeBuddyPathOnPlatform(candidate, deps.platform)) continue;
+    if (!(await deps.isExecutableFile(candidate))) continue;
+    const resolved = deps.resolveRealPath ? await deps.resolveRealPath(candidate) : undefined;
+    const isWorkBuddy = matchesWorkBuddyIdentity(candidate, resolved, deps.platform, excludedSet);
+    let isLiteWbOnly = false;
+    let isFullAcp = false;
+    if (isWorkBuddy) {
+      const bundleClass = await classifyWorkBuddyBundleAsync(candidate, resolved, deps.fileExists);
+      isFullAcp = bundleClass === 'full_acp';
+      isLiteWbOnly = bundleClass !== 'full_acp';
+    } else {
+      let hasLiteWb = false;
+      for (const entry of getWorkBuddyLiteWbEntryCandidates(candidate, resolved)) {
+        if (await deps.fileExists(entry)) {
+          hasLiteWb = true;
+          break;
+        }
+      }
+      if (hasLiteWb) {
+        let hasFull = false;
+        for (const entry of getWorkBuddyDistEntryCandidates(candidate, resolved)) {
+          if (await deps.fileExists(entry)) {
+            hasFull = true;
+            break;
+          }
+        }
+        isLiteWbOnly = !hasFull;
+      }
+    }
+    if (isWorkBuddy || isLiteWbOnly) {
+      sawExcludedWorkBuddy = true;
+      if (isLiteWbOnly || (isWorkBuddy && !isFullAcp)) {
+        sawIncompatibleWorkBuddy = true;
+      }
+      continue;
+    }
+    return { path: candidate, sawExcludedWorkBuddy, sawIncompatibleWorkBuddy };
+  }
+
+  return { path: null, sawExcludedWorkBuddy, sawIncompatibleWorkBuddy };
 }
 
 function profile(providerId: CodeBuddyProviderId, displayName: string): AcpCliProviderProfile {
@@ -287,15 +621,25 @@ function configuredBinaryPath(config: ProviderConfig, env: NodeJS.ProcessEnv = p
   return configured || undefined;
 }
 
-function installedUserCli(deps?: CodeBuddyBinaryResolutionDeps): string | undefined {
-  const effective = deps ?? discoveryDepsOverride;
-  const platform = effective?.platform ?? process.platform;
-  const home = effective?.homeDir ?? homedir();
-  const fileExists = effective?.fileExists ?? existsSync;
-  const p = platform === 'win32' ? path.win32 : path.posix;
-  const name = platform === 'win32' ? 'codebuddy.exe' : CODEBUDDY_CLI_NAME;
-  const candidate = p.join(home, '.local', 'bin', name);
-  return fileExists(candidate) ? candidate : undefined;
+function makeCodeBuddyUnavailableConfigError(region: CodeBuddyRegion, liteWbOnly: boolean): {
+  code: typeof PROVIDER_ERROR_CODES.CONFIG_ERROR;
+  message: string;
+  recoverable: false;
+} {
+  if (region === CODEBUDDY_REGIONS.CHINA) {
+    return {
+      code: PROVIDER_ERROR_CODES.CONFIG_ERROR,
+      message: liteWbOnly
+        ? 'CodeBuddy China CLI is unavailable: WorkBuddy bundled CLI does not support ACP (lite-wb only). Install the standalone codebuddy CLI and authenticate, then retry.'
+        : 'CodeBuddy China CLI is unavailable: WorkBuddy bundled CLI cannot be launched for ACP. Install the standalone codebuddy CLI and authenticate, then retry.',
+      recoverable: false,
+    };
+  }
+  return {
+    code: PROVIDER_ERROR_CODES.CONFIG_ERROR,
+    message: 'CodeBuddy International CLI is unavailable: WorkBuddy bundled CLI cannot be used for CodeBuddy International. Install the standalone codebuddy CLI and authenticate, then retry.',
+    recoverable: false,
+  };
 }
 
 export function resolveCodeBuddyBinaryPath(
@@ -304,17 +648,34 @@ export function resolveCodeBuddyBinaryPath(
   deps?: CodeBuddyBinaryResolutionDeps,
 ): string {
   const effective = deps ?? discoveryDepsOverride;
-  const configured = configuredBinaryPath(config, effective?.env ?? process.env);
+  const env = effective?.env ?? process.env;
+  const configured = configuredBinaryPath(config, env);
   if (configured) return configured;
+
   // The China WorkBuddy desktop login is intentionally separate from the
   // international standalone CLI login. Prefer its bundled CLI only for the
-  // China provider when it carries a full ACP bundle (WorkBuddy 2.185.0+
-  // lite-wb-only bundles cannot run `--acp` and must fall back to standalone).
-  if (region === CODEBUDDY_REGIONS.CHINA) {
-    const workbuddy = inspectBundledWorkBuddyCliSync(effective);
-    if (workbuddy.status === 'acp_ready') return workbuddy.path;
+  // China provider when it carries a full ACP bundle and is directly launchable
+  // (WorkBuddy 2.185.0+ lite-wb-only bundles cannot run `--acp` and must fall
+  // back to standalone; Windows extensionless scripts must not hijack `.exe`).
+  const workbuddy = region === CODEBUDDY_REGIONS.CHINA
+    ? inspectBundledWorkBuddyCliSync(effective)
+    : undefined;
+  if (workbuddy?.status === 'acp_ready') return workbuddy.path;
+
+  const standalone = resolveStandaloneCodeBuddyCliSync(effective);
+  if (standalone.path) return standalone.path;
+
+  // Never fall back to bare `'codebuddy'` when only an incompatible or excluded
+  // WorkBuddy launcher was found: `spawn('codebuddy')` would re-resolve PATH
+  // and crash inside WorkBuddy (or violate International isolation) instead of
+  // failing pre-spawn with a clear CONFIG_ERROR.
+  if (workbuddy?.status === 'incompatible_lite_wb' || standalone.sawIncompatibleWorkBuddy) {
+    throw makeCodeBuddyUnavailableConfigError(region, true);
   }
-  return installedUserCli(effective) ?? CODEBUDDY_CLI_NAME;
+  if (standalone.sawExcludedWorkBuddy) {
+    throw makeCodeBuddyUnavailableConfigError(region, false);
+  }
+  return CODEBUDDY_CLI_NAME;
 }
 
 function isCliUnavailableOrConfigError(error: unknown): boolean {
@@ -338,7 +699,8 @@ abstract class CodeBuddyProvider extends KimiSdkProvider {
     const env = config.env && typeof config.env === 'object'
       ? config.env as Record<string, string>
       : {};
-    const effectiveDeps = discoveryDepsOverride;
+    const effectiveDeps: CodeBuddyBinaryResolutionDeps | undefined = discoveryDepsOverride
+      ?? (config.env ? { env: { ...process.env, ...env } } : undefined);
     try {
       await super.connect({
         ...config,
@@ -360,11 +722,7 @@ abstract class CodeBuddyProvider extends KimiSdkProvider {
         && isCliUnavailableOrConfigError(error)
         && inspectBundledWorkBuddyCliSync(effectiveDeps).status === 'incompatible_lite_wb'
       ) {
-        throw {
-          code: PROVIDER_ERROR_CODES.CONFIG_ERROR,
-          message: 'CodeBuddy China CLI is unavailable: WorkBuddy bundled CLI does not support ACP (lite-wb only). Install the standalone codebuddy CLI and authenticate, then retry.',
-          recoverable: false,
-        };
+        throw makeCodeBuddyUnavailableConfigError(this.region, true);
       }
       throw error;
     }

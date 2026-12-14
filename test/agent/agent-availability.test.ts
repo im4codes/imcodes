@@ -35,11 +35,13 @@ function createFakeDeps(options: {
   imcodesHomeDir?: string;
   executables?: string[];
   files?: string[];
+  symlinks?: Record<string, string>;
   packages?: Record<string, string>;
   connectedProviders?: string[];
 }): AgentAvailabilityProbeDeps {
   const execSet = new Set(options.executables ?? []);
   const fileSet = new Set([...(options.files ?? []), ...(options.executables ?? [])]);
+  const symlinks = options.symlinks ?? {};
   const packages = options.packages ?? {};
   const connected = new Set(options.connectedProviders ?? []);
   const listDirNames = async (dirPath: string): Promise<string[]> => {
@@ -65,6 +67,7 @@ function createFakeDeps(options: {
     imcodesHomeDir: options.imcodesHomeDir ?? '/home/alice/.imcodes',
     isExecutableFile: async (filePath) => execSet.has(filePath),
     fileExists: async (filePath) => fileSet.has(filePath),
+    resolveRealPath: async (filePath) => symlinks[filePath],
     listDirNames,
     resolvePackageRoot: (specifier) => packages[specifier] ?? null,
     isProviderConnected: (id) => connected.has(id),
@@ -1092,5 +1095,104 @@ describe('detectInstalledAgents()', () => {
     const winLiteWithStandaloneRes = await detectInstalledAgents({ forceRefresh: true, deps: winLiteWithStandaloneDeps });
     expect(winLiteWithStandaloneRes[CODEBUDDY_PROVIDER_IDS.CHINA]?.installed).toBe(true);
     expect(winLiteWithStandaloneRes[CODEBUDDY_PROVIDER_IDS.INTERNATIONAL]?.installed).toBe(true);
+
+    // 6. PATH containing ONLY WorkBuddy cli/bin MUST NOT mark CN or International installed on macOS or Windows
+    const macPathDir = '/Applications/WorkBuddy.app/Contents/Resources/app.asar.unpacked/cli/bin';
+    const macPathOnlyRes = await detectInstalledAgents({
+      forceRefresh: true,
+      deps: createFakeDeps({
+        platform: 'darwin',
+        homeDir: '/Users/alice',
+        env: { PATH: macPathDir },
+        executables: [macBin],
+        files: [macLiteDist],
+      }),
+    });
+    expect(macPathOnlyRes[CODEBUDDY_PROVIDER_IDS.CHINA]).toEqual({
+      installed: false,
+      reason: 'WorkBuddy bundled CLI does not support ACP (lite-wb only); install standalone codebuddy CLI',
+    });
+    expect(macPathOnlyRes[CODEBUDDY_PROVIDER_IDS.INTERNATIONAL]).toEqual({
+      installed: false,
+      reason: 'codebuddy CLI not found',
+    });
+
+    // Full WorkBuddy in PATH must NOT mark International installed either
+    const macIntlFullPathOnly = await detectInstalledAgents({
+      forceRefresh: true,
+      deps: createFakeDeps({
+        platform: 'darwin',
+        homeDir: '/Users/alice',
+        env: { PATH: macPathDir },
+        executables: [macBin],
+        files: [macFullDist],
+      }),
+    });
+    expect(macIntlFullPathOnly[CODEBUDDY_PROVIDER_IDS.CHINA]?.installed).toBe(true);
+    expect(macIntlFullPathOnly[CODEBUDDY_PROVIDER_IDS.INTERNATIONAL]).toEqual({
+      installed: false,
+      reason: 'codebuddy CLI not found',
+    });
+
+    // WorkBuddy FIRST in PATH + standalone SECOND -> both installed=true (macOS & Windows)
+    const macBrewCli = '/opt/homebrew/bin/codebuddy';
+    const macPathFallback = await detectInstalledAgents({
+      forceRefresh: true,
+      deps: createFakeDeps({
+        platform: 'darwin',
+        homeDir: '/Users/alice',
+        env: { PATH: `${macPathDir}:/opt/homebrew/bin` },
+        executables: [macBin, macBrewCli],
+        files: [macLiteDist],
+      }),
+    });
+    expect(macPathFallback[CODEBUDDY_PROVIDER_IDS.CHINA]?.installed).toBe(true);
+    expect(macPathFallback[CODEBUDDY_PROVIDER_IDS.INTERNATIONAL]?.installed).toBe(true);
+
+    // Symlink ~/.local/bin/codebuddy -> WorkBuddy without standalone -> installed=false for both CN and International
+    const macSymlinkOnly = await detectInstalledAgents({
+      forceRefresh: true,
+      deps: createFakeDeps({
+        platform: 'darwin',
+        homeDir: '/Users/alice',
+        env: { PATH: '/usr/bin' },
+        executables: [macBin, macStandalone],
+        files: [macLiteDist],
+        symlinks: { [macStandalone]: macBin },
+      }),
+    });
+    expect(macSymlinkOnly[CODEBUDDY_PROVIDER_IDS.CHINA]?.installed).toBe(false);
+    expect(macSymlinkOnly[CODEBUDDY_PROVIDER_IDS.INTERNATIONAL]?.installed).toBe(false);
+
+    // Windows 5.13.1 extensionless cli\bin\codebuddy + FULL dist\codebuddy.js in PATH (no .exe/.cmd) -> installed=false
+    const win513Dir = `${localAppData}\\Programs\\WorkBuddy\\versions\\5.13.1\\resources\\app.asar.unpacked\\cli\\bin`;
+    const win513Full = `${localAppData}\\Programs\\WorkBuddy\\versions\\5.13.1\\resources\\app.asar.unpacked\\cli\\dist\\codebuddy.js`;
+    const winExtlessOnly = await detectInstalledAgents({
+      forceRefresh: true,
+      deps: createFakeDeps({
+        platform: 'win32',
+        homeDir: 'C:\\Users\\alice',
+        env: { PATH: win513Dir, PATHEXT: '.COM;.EXE;.BAT;.CMD', LOCALAPPDATA: localAppData },
+        executables: [win513Bin],
+        files: [win513Full],
+      }),
+    });
+    expect(winExtlessOnly[CODEBUDDY_PROVIDER_IDS.CHINA]?.installed).toBe(false);
+    expect(winExtlessOnly[CODEBUDDY_PROVIDER_IDS.INTERNATIONAL]?.installed).toBe(false);
+
+    // Windows WorkBuddy FIRST in PATH + standalone .cmd SECOND -> both installed=true
+    const winCmdCli = 'C:\\npm-tools\\codebuddy.cmd';
+    const winPathFallback = await detectInstalledAgents({
+      forceRefresh: true,
+      deps: createFakeDeps({
+        platform: 'win32',
+        homeDir: 'C:\\Users\\alice',
+        env: { PATH: `${win513Dir};C:\\npm-tools`, PATHEXT: '.COM;.EXE;.BAT;.CMD', LOCALAPPDATA: localAppData },
+        executables: [win513Bin, winCmdCli],
+        files: [win513Lite],
+      }),
+    });
+    expect(winPathFallback[CODEBUDDY_PROVIDER_IDS.CHINA]?.installed).toBe(true);
+    expect(winPathFallback[CODEBUDDY_PROVIDER_IDS.INTERNATIONAL]?.installed).toBe(true);
   });
 });

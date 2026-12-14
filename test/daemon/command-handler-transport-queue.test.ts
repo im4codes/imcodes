@@ -5680,7 +5680,8 @@ describe('handleWebCommand transport queue behavior', () => {
       requestId: 'codebuddy-cn-cli-unavailable',
       error: expect.stringContaining('unavailable or incompatible'),
     });
-    expect(String(response.error)).toContain('standalone codebuddy CLI');
+    expect(String(response.error)).toContain('If WorkBuddy includes only lite-wb, install the standalone codebuddy CLI.');
+    expect(String(response.error)).toContain('Otherwise verify the configured CLI supports ACP');
     expect(String(response.error)).not.toContain('model refresh failed');
     expect(JSON.stringify(response)).not.toContain('/Users/alice/secret/path');
     expect(logger.debug).toHaveBeenCalledWith({
