@@ -139,15 +139,28 @@ let pushedDefaultsSeq = 0;
 
 export interface SupervisorDefaultsMetadata {
   scope?: SupervisorDefaultsEffectiveScope;
+  savedScope?: SupervisorDefaultsWritableScope;
   deviceOverrideEnabled?: boolean;
   writableScope?: SupervisorDefaultsWritableScope;
+  supportedScopes?: readonly SupervisorDefaultsWritableScope[];
 }
 
 export interface SupervisorDefaultsUpdateResult {
   defaults: SupervisorDefaultConfig;
+  effectiveDefaults?: SupervisorDefaultConfig;
   scope?: SupervisorDefaultsEffectiveScope;
+  savedScope?: SupervisorDefaultsWritableScope;
   deviceOverrideEnabled?: boolean;
   writableScope?: SupervisorDefaultsWritableScope;
+  supportedScopes?: readonly SupervisorDefaultsWritableScope[];
+}
+
+function parseSupportedWritableScopes(raw: unknown): SupervisorDefaultsWritableScope[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  return raw.filter(
+    (entry): entry is SupervisorDefaultsWritableScope =>
+      entry === SUPERVISION_DEFAULTS_SCOPE.ACCOUNT || entry === SUPERVISION_DEFAULTS_SCOPE.DEVICE,
+  );
 }
 
 function parseSupervisorDefaultsMetadata(raw: unknown): SupervisorDefaultsMetadata | null {
@@ -158,6 +171,10 @@ function parseSupervisorDefaultsMetadata(raw: unknown): SupervisorDefaultsMetada
     || record.scope === SUPERVISION_DEFAULTS_SCOPE.NONE
     ? record.scope
     : undefined;
+  const savedScope = record.savedScope === SUPERVISION_DEFAULTS_SCOPE.ACCOUNT
+    || record.savedScope === SUPERVISION_DEFAULTS_SCOPE.DEVICE
+    ? record.savedScope
+    : undefined;
   const deviceOverrideEnabled = typeof record.deviceOverrideEnabled === 'boolean'
     ? record.deviceOverrideEnabled
     : undefined;
@@ -165,13 +182,22 @@ function parseSupervisorDefaultsMetadata(raw: unknown): SupervisorDefaultsMetada
     || record.writableScope === SUPERVISION_DEFAULTS_SCOPE.DEVICE
     ? record.writableScope
     : undefined;
-  if (scope === undefined && deviceOverrideEnabled === undefined && writableScope === undefined) {
+  const supportedScopes = parseSupportedWritableScopes(record.supportedScopes);
+  if (
+    scope === undefined
+    && savedScope === undefined
+    && deviceOverrideEnabled === undefined
+    && writableScope === undefined
+    && supportedScopes === undefined
+  ) {
     return null;
   }
   return {
     ...(scope !== undefined ? { scope } : {}),
+    ...(savedScope !== undefined ? { savedScope } : {}),
     ...(deviceOverrideEnabled !== undefined ? { deviceOverrideEnabled } : {}),
     ...(writableScope !== undefined ? { writableScope } : {}),
+    ...(supportedScopes !== undefined ? { supportedScopes } : {}),
   };
 }
 
@@ -211,6 +237,7 @@ interface SupervisorDefaultsRequestOptions {
 }
 
 export class SupervisorDefaultsAuthorityError extends Error {}
+export class SupervisorDefaultsUnsupportedScopeError extends Error {}
 
 function rejectScopeRefusal(response: Response): void {
   if (response.status === 401 || response.status === 403) {
@@ -358,7 +385,7 @@ export async function updateSupervisorDefaultsCacheWithResult(
       let value: SupervisorDefaultConfig;
       let expectedRevision: number | null = null;
       let expectedScope: 'account' | 'device' | null = null;
-      if (typeof update === 'function') {
+      if (typeof update === 'function' || options.scope !== undefined) {
         const getResponse = await withSharedMachineAuthorityRetry(
           {
             initialAuthority: currentAuthority,
@@ -380,17 +407,59 @@ export async function updateSupervisorDefaultsCacheWithResult(
         if (!getResponse.ok) return null;
         const body = await getResponse.json() as {
           defaults?: Partial<SupervisorDefaultConfig> | null;
+          accountDefaults?: Partial<SupervisorDefaultConfig> | null;
+          deviceDefaults?: Partial<SupervisorDefaultConfig> | null;
+          deviceOverrideEnabled?: unknown;
           revision?: unknown;
           scope?: unknown;
+          supportedScopes?: unknown;
         };
+        if (options.scope !== undefined) {
+          const supportedScopes = parseSupportedWritableScopes(body.supportedScopes);
+          if (!supportedScopes) {
+            throw new SupervisorDefaultsUnsupportedScopeError(
+              `server does not support explicit scope="${options.scope}" supervision defaults updates; upgrade the server or omit scope`,
+            );
+          }
+          if (!supportedScopes.includes(options.scope)) {
+            throw new SupervisorDefaultsAuthorityError(
+              `supervision defaults scope="${options.scope}" is not permitted for this session`,
+            );
+          }
+        }
         expectedRevision = parseRevision(body.revision);
         expectedScope = body.scope === 'account' || body.scope === 'device' ? body.scope : null;
-        value = update(normalizeSupervisorDefaultConfig(body.defaults ?? null));
+        if (typeof update === 'function') {
+          let mergeBase: Partial<SupervisorDefaultConfig> | null | undefined;
+          if (options.scope === SUPERVISION_DEFAULTS_SCOPE.ACCOUNT) {
+            if (Object.prototype.hasOwnProperty.call(body, 'accountDefaults')) {
+              mergeBase = body.accountDefaults ?? null;
+            } else if (body.scope === SUPERVISION_DEFAULTS_SCOPE.ACCOUNT && body.deviceOverrideEnabled !== true) {
+              mergeBase = body.defaults ?? null;
+            } else if (body.scope === SUPERVISION_DEFAULTS_SCOPE.NONE && body.deviceOverrideEnabled !== true) {
+              mergeBase = null;
+            } else {
+              throw new SupervisorDefaultsUnsupportedScopeError(
+                'server did not provide accountDefaults for explicit scope="account" update',
+              );
+            }
+          } else if (options.scope === SUPERVISION_DEFAULTS_SCOPE.DEVICE) {
+            mergeBase = Object.prototype.hasOwnProperty.call(body, 'deviceDefaults')
+              && body.deviceOverrideEnabled === true
+              ? (body.deviceDefaults ?? body.defaults ?? null)
+              : (body.defaults ?? null);
+          } else {
+            mergeBase = body.defaults ?? null;
+          }
+          value = update(normalizeSupervisorDefaultConfig(mergeBase));
+        } else {
+          value = update;
+        }
       } else {
         value = update;
       }
       // Recheck the live turn before a write that follows a read.
-      const latestAuthority = typeof update === 'function'
+      const latestAuthority = (typeof update === 'function' || options.scope !== undefined)
         ? await resolveDaemonSharedMachineAuthority(options.loadSharedMachineAuthority)
         : currentAuthority;
       const seqBeforePut = pushedDefaultsSeq;
@@ -440,31 +509,52 @@ export async function updateSupervisorDefaultsCacheWithResult(
       if (!response.ok) return null;
       const body = await response.json() as {
         defaults?: Partial<SupervisorDefaultConfig> | null;
+        savedDefaults?: Partial<SupervisorDefaultConfig> | null;
+        savedScope?: unknown;
         revision?: unknown;
         scope?: unknown;
         deviceOverrideEnabled?: unknown;
         writableScope?: unknown;
+        supportedScopes?: unknown;
       };
-      const next = normalizeSupervisorDefaultConfig(body.defaults ?? value);
-      const putRev = parseRevision(body.revision);
       const putMeta = parseSupervisorDefaultsMetadata(body);
+      if (options.scope !== undefined && putMeta?.savedScope && putMeta.savedScope !== options.scope) {
+        throw new SupervisorDefaultsUnsupportedScopeError(
+          `server saved scope="${putMeta.savedScope}" instead of requested scope="${options.scope}"`,
+        );
+      }
+      const nextEffective = normalizeSupervisorDefaultConfig(body.defaults ?? value);
+      const savedResult = body.savedDefaults !== undefined
+        ? normalizeSupervisorDefaultConfig(body.savedDefaults)
+        : (options.scope === SUPERVISION_DEFAULTS_SCOPE.ACCOUNT && body.deviceOverrideEnabled === true
+            ? normalizeSupervisorDefaultConfig(value)
+            : nextEffective);
+      const putRev = parseRevision(body.revision);
       const deferred = deferredPushedDefaults as { defaults: SupervisorDefaultConfig; revision: number | null; seq: number } | null;
       const deferredWins = Boolean(
         deferred
         && (
           (deferred.revision !== null && putRev !== null && deferred.revision > putRev)
-          || (putRev === null && deferred.seq > seqBeforePut && JSON.stringify(deferred.defaults) !== JSON.stringify(next))
+          || (putRev === null && deferred.seq > seqBeforePut && JSON.stringify(deferred.defaults) !== JSON.stringify(nextEffective))
         ),
       );
       if (deferredWins && deferred) {
         deferredPushedDefaults = null;
         commitCachedSupervisorDefaults(deferred.defaults, deferred.revision, null);
-        return { defaults: deferred.defaults };
+        if (options.scope === SUPERVISION_DEFAULTS_SCOPE.ACCOUNT && body.deviceOverrideEnabled === true) {
+          return {
+            defaults: savedResult,
+            effectiveDefaults: deferred.defaults,
+            ...(putMeta ?? {}),
+          };
+        }
+        return { defaults: deferred.defaults, effectiveDefaults: deferred.defaults };
       }
       deferredPushedDefaults = null;
-      commitCachedSupervisorDefaults(next, putRev, putMeta);
+      commitCachedSupervisorDefaults(nextEffective, putRev, putMeta);
       return {
-        defaults: next,
+        defaults: savedResult,
+        effectiveDefaults: nextEffective,
         ...(putMeta ?? {}),
       };
     }
@@ -473,7 +563,7 @@ export async function updateSupervisorDefaultsCacheWithResult(
     if (err instanceof DaemonSharedMachineAuthorityError) {
       throw new SupervisorDefaultsAuthorityError('could not verify shared-machine authority for supervision defaults', { cause: err.cause });
     }
-    if (err instanceof SupervisorDefaultsAuthorityError) throw err;
+    if (err instanceof SupervisorDefaultsAuthorityError || err instanceof SupervisorDefaultsUnsupportedScopeError) throw err;
     logger.debug({ err }, 'supervisor-defaults-cache: update failed');
     return null;
   } finally {

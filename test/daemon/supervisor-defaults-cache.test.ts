@@ -20,6 +20,7 @@ const {
   overlayCachedExecutionPools,
   refreshSupervisorDefaultsCache,
   SupervisorDefaultsAuthorityError,
+  SupervisorDefaultsUnsupportedScopeError,
   updateSupervisorDefaultsCache,
   updateSupervisorDefaultsCacheWithResult,
 } = await import('../../src/daemon/supervisor-defaults-cache.js');
@@ -597,6 +598,7 @@ describe('supervisor defaults cache', () => {
             scope: 'account',
             deviceOverrideEnabled: false,
             writableScope: 'device',
+            supportedScopes: ['account', 'device'],
             revision: getCount === 1 ? 4 : 5,
           });
         }
@@ -607,6 +609,7 @@ describe('supervisor defaults cache', () => {
             defaults: { backend: 'claude-code-sdk', model: 'sonnet' },
             scope: 'account',
             deviceOverrideEnabled: false,
+            supportedScopes: ['account', 'device'],
             revision: 5,
           }, { status: 409 });
         }
@@ -614,9 +617,12 @@ describe('supervisor defaults cache', () => {
         return Response.json({
           ok: true,
           defaults: body.defaults,
+          savedDefaults: body.defaults,
+          savedScope: 'device',
           scope: 'device',
           deviceOverrideEnabled: true,
           writableScope: 'device',
+          supportedScopes: ['account', 'device'],
           revision: 6,
         });
       });
@@ -628,14 +634,18 @@ describe('supervisor defaults cache', () => {
       );
       expect(res).toMatchObject({
         defaults: { model: 'opus' },
+        effectiveDefaults: { model: 'opus' },
+        savedScope: 'device',
         scope: 'device',
         deviceOverrideEnabled: true,
         writableScope: 'device',
       });
       expect(getCachedSupervisorDefaultsMeta()).toEqual({
         scope: 'device',
+        savedScope: 'device',
         deviceOverrideEnabled: true,
         writableScope: 'device',
+        supportedScopes: ['account', 'device'],
       });
       expect(putCount).toBe(2);
       expect(JSON.parse(String(fetchMock.mock.calls[1]?.[1]?.body))).toMatchObject({
@@ -648,6 +658,128 @@ describe('supervisor defaults cache', () => {
         expectedScope: 'account',
         scope: 'device',
       });
+    });
+
+    it('merges owner partial scope="account" against accountDefaults without leaking device override fields or corrupting local device cache', async () => {
+      const deviceConfig = normalizeSupervisorDefaultConfig({
+        backend: 'codex-sdk',
+        model: 'device-model',
+        pairMaxConcurrency: 2,
+      });
+      let serverAccountConfig = normalizeSupervisorDefaultConfig({
+        backend: 'claude-code-sdk',
+        model: 'account-model-v1',
+        pairMaxConcurrency: 2,
+      });
+      let getCount = 0;
+      let putCount = 0;
+      const fetchMock = vi.fn(async (_url: unknown, init?: RequestInit) => {
+        if (init?.method === 'GET') {
+          getCount += 1;
+          if (getCount === 2) {
+            serverAccountConfig = normalizeSupervisorDefaultConfig({
+              backend: 'claude-code-sdk',
+              model: 'account-model-v2',
+              pairMaxConcurrency: 2,
+            });
+          }
+          return Response.json({
+            defaults: deviceConfig,
+            accountDefaults: serverAccountConfig,
+            deviceOverrideEnabled: true,
+            scope: 'device',
+            writableScope: 'account',
+            supportedScopes: ['account', 'device'],
+            revision: getCount === 1 ? 10 : 11,
+          });
+        }
+        putCount += 1;
+        if (putCount === 1) {
+          return Response.json({ error: 'supervision_conflict', defaults: deviceConfig, revision: 11 }, { status: 409 });
+        }
+        const body = JSON.parse(String(init?.body ?? '{}')) as { defaults?: Record<string, unknown> };
+        serverAccountConfig = normalizeSupervisorDefaultConfig(body.defaults ?? null);
+        return Response.json({
+          ok: true,
+          defaults: deviceConfig,
+          accountDefaults: serverAccountConfig,
+          savedDefaults: serverAccountConfig,
+          savedScope: 'account',
+          deviceOverrideEnabled: true,
+          scope: 'device',
+          writableScope: 'account',
+          supportedScopes: ['account', 'device'],
+          revision: 12,
+        });
+      });
+      vi.stubGlobal('fetch', fetchMock);
+
+      const res = await updateSupervisorDefaultsCacheWithResult(
+        (current) => ({ ...current, pairMaxConcurrency: 7 }),
+        { scope: 'account' },
+      );
+      expect(res).toMatchObject({
+        defaults: { backend: 'claude-code-sdk', model: 'account-model-v2', pairMaxConcurrency: 7 },
+        effectiveDefaults: { backend: 'codex-sdk', model: 'device-model', pairMaxConcurrency: 2 },
+        savedScope: 'account',
+        scope: 'device',
+        deviceOverrideEnabled: true,
+      });
+      const firstPut = JSON.parse(String(fetchMock.mock.calls[1]?.[1]?.body));
+      expect(firstPut.defaults).toMatchObject({ backend: 'claude-code-sdk', model: 'account-model-v1', pairMaxConcurrency: 7 });
+      const secondPut = JSON.parse(String(fetchMock.mock.calls[3]?.[1]?.body));
+      expect(secondPut.defaults).toMatchObject({ backend: 'claude-code-sdk', model: 'account-model-v2', pairMaxConcurrency: 7 });
+      expect(secondPut.scope).toBe('account');
+      // Local device cache stays isolated on device-model / cap 2.
+      expect(getCachedSupervisorDefaults()).toMatchObject({
+        backend: 'codex-sdk',
+        model: 'device-model',
+        pairMaxConcurrency: 2,
+      });
+    });
+
+    it('refuses explicit scope="device" and scope="account" before PUT against an old server lacking supportedScopes while keeping omitted scope compatible', async () => {
+      const oldAccount = normalizeSupervisorDefaultConfig({
+        backend: 'codex-sdk',
+        model: 'old-account-model',
+        pairMaxConcurrency: 2,
+      });
+      const fetchMock = vi.fn(async (_url: unknown, init?: RequestInit) => {
+        if (init?.method === 'GET') {
+          return Response.json({
+            defaults: oldAccount,
+            deviceOverrideEnabled: false,
+            scope: 'account',
+            revision: 3,
+          });
+        }
+        const body = JSON.parse(String(init?.body ?? '{}')) as { defaults?: Record<string, unknown> };
+        return Response.json({
+          ok: true,
+          defaults: body.defaults,
+          deviceOverrideEnabled: false,
+          scope: 'account',
+          revision: 4,
+        });
+      });
+      vi.stubGlobal('fetch', fetchMock);
+
+      await expect(
+        updateSupervisorDefaultsCacheWithResult((current) => ({ ...current, pairMaxConcurrency: 7 }), { scope: 'device' }),
+      ).rejects.toBeInstanceOf(SupervisorDefaultsUnsupportedScopeError);
+      await expect(
+        updateSupervisorDefaultsCacheWithResult(normalizeSupervisorDefaultConfig({ model: 'override' }), { scope: 'device' }),
+      ).rejects.toBeInstanceOf(SupervisorDefaultsUnsupportedScopeError);
+      await expect(
+        updateSupervisorDefaultsCacheWithResult((current) => ({ ...current, pairMaxConcurrency: 7 }), { scope: 'account' }),
+      ).rejects.toBeInstanceOf(SupervisorDefaultsUnsupportedScopeError);
+      // Zero PUTs were ever issued to the old server for explicit cross-scope writes.
+      expect(fetchMock.mock.calls.every(([, init]) => init?.method === 'GET')).toBe(true);
+
+      // Omitting scope remains backwards-compatible with older servers.
+      const compat = await updateSupervisorDefaultsCacheWithResult((current) => ({ ...current, pairMaxConcurrency: 5 }));
+      expect(compat?.defaults).toMatchObject({ model: 'old-account-model', pairMaxConcurrency: 5 });
+      expect(fetchMock.mock.calls.at(-1)?.[1]?.method).toBe('PUT');
     });
   });
 });

@@ -3,6 +3,7 @@ import type { McpServer, RegisteredTool } from '@modelcontextprotocol/sdk/server
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 import {
   SupervisorDefaultsAuthorityError,
+  SupervisorDefaultsUnsupportedScopeError,
   type SupervisorDefaultsMetadata,
   type SupervisorDefaultsMutation,
   type SupervisorDefaultsUpdateResult,
@@ -397,6 +398,9 @@ export function createExecutionPoolMcpToolHandlers(caller: McpRuntimeCaller, dep
     try {
       return await run();
     } catch (err) {
+      if (err instanceof SupervisorDefaultsUnsupportedScopeError) {
+        return error(err.message, MCP_ERROR_REASONS.FEATURE_DISABLED);
+      }
       const classified = classifyExecutionPoolError(err);
       if (classified.kind === 'auth_refusal') return error(classified.message, MCP_ERROR_REASONS.SCOPE_FORBIDDEN);
       throw err;
@@ -461,14 +465,16 @@ export function createExecutionPoolMcpToolHandlers(caller: McpRuntimeCaller, dep
 
     let targetDefaults: SupervisorDefaultConfig | null;
     let resultMeta: SupervisorDefaultsMetadata | null = null;
+    let writeResult: SupervisorDefaultsUpdateResult | null = null;
     if (hasPoolOrPolicyChange) {
       const writeOpts = targetScope ? { scope: targetScope } : undefined;
       if (deps.setDefaultsWithResult) {
-        const writeResult = await deps.setDefaultsWithResult(caller, (current) => applyPatch(current, parsed), writeOpts);
+        writeResult = await deps.setDefaultsWithResult(caller, (current) => applyPatch(current, parsed), writeOpts);
         targetDefaults = writeResult?.defaults ?? null;
         if (writeResult) {
           resultMeta = {
             ...(writeResult.scope ? { scope: writeResult.scope } : {}),
+            ...(writeResult.savedScope ? { savedScope: writeResult.savedScope } : {}),
             ...(writeResult.deviceOverrideEnabled !== undefined ? { deviceOverrideEnabled: writeResult.deviceOverrideEnabled } : {}),
             ...(writeResult.writableScope ? { writableScope: writeResult.writableScope } : {}),
           };
@@ -494,23 +500,32 @@ export function createExecutionPoolMcpToolHandlers(caller: McpRuntimeCaller, dep
       Promise.resolve(probeSdks(caller)).catch(() => null),
       latestKnowledge ? Promise.resolve(latestKnowledge) : Promise.resolve(loadKnowledge()).catch(() => [] as LearnedModelTierRecord[]),
     ]);
-    const effectiveScope = resultMeta?.scope
+    const savedScope = writeResult?.savedScope
+      ?? resultMeta?.savedScope
+      ?? (hasPoolOrPolicyChange ? (targetScope ?? resultMeta?.scope) : resultMeta?.scope)
       ?? (turnAccess.kind === 'participant' && hasPoolOrPolicyChange ? SUPERVISION_DEFAULTS_SCOPE.DEVICE : undefined);
+    const effectiveScope = resultMeta?.scope ?? savedScope;
     const effectiveDeviceOverrideEnabled = resultMeta?.deviceOverrideEnabled
       ?? (turnAccess.kind === 'participant' && hasPoolOrPolicyChange ? true : undefined);
     const writableScope = turnAccess.kind === 'participant'
       ? SUPERVISION_DEFAULTS_SCOPE.DEVICE
       : (resultMeta?.writableScope ?? SUPERVISION_DEFAULTS_SCOPE.ACCOUNT);
-    const notice = hasPoolOrPolicyChange && (turnAccess.kind === 'participant' || targetScope === SUPERVISION_DEFAULTS_SCOPE.DEVICE)
-      ? 'Updated device-local override (scope="device") for this machine only; owner account-wide defaults were not modified.'
-      : undefined;
+    let notice: string | undefined;
+    if (hasPoolOrPolicyChange) {
+      if (turnAccess.kind === 'participant' || targetScope === SUPERVISION_DEFAULTS_SCOPE.DEVICE) {
+        notice = 'Updated device-local override (scope="device") for this machine only; owner account-wide defaults were not modified.';
+      } else if (targetScope === SUPERVISION_DEFAULTS_SCOPE.ACCOUNT && effectiveDeviceOverrideEnabled === true) {
+        notice = 'Updated account-wide defaults (scope="account"); this machine retains its active device-local override.';
+      }
+    }
     return poolOutput(
       targetDefaults,
       probe,
       loadedKnowledge,
       {
         ...(latestKnowledge !== undefined ? { learnedModelsUpdated: learnedTiers.length } : {}),
-        ...(effectiveScope ? { scope: effectiveScope } : {}),
+        ...(savedScope ? { scope: savedScope, savedScope } : {}),
+        ...(effectiveScope ? { effectiveScope } : {}),
         ...(effectiveDeviceOverrideEnabled !== undefined ? { deviceOverrideEnabled: effectiveDeviceOverrideEnabled } : {}),
         writableScope,
         ...(notice ? { notice } : {}),

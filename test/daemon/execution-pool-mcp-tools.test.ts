@@ -361,6 +361,8 @@ describe('execution pool MCP tools', () => {
 
     let remoteAccountDefaults: Record<string, unknown> = initialUnconfigured;
     let remoteDeviceOverride: { enabled: boolean; defaults: Record<string, unknown> } | null = null;
+    let savedScope: string | undefined;
+    let savedDefaults: Record<string, unknown> | undefined;
     vi.spyOn(bindFlow, 'loadCredentials').mockResolvedValue({
       workerUrl: 'http://127.0.0.1:9',
       serverId: 's',
@@ -374,6 +376,8 @@ describe('execution pool MCP tools', () => {
         return Response.json({ error: 'forbidden', reason: 'shared_host_daemon_authority_required' }, { status: 403 });
       }
       const isParticipantAuth = authHeader === participantAuthority;
+      savedScope = undefined;
+      savedDefaults = undefined;
       if ((init?.method ?? 'GET') === 'PUT') {
         if (rejectWrite) return Response.json({ error: 'forbidden' }, { status: 403 });
         const body = JSON.parse(String(init?.body ?? '{}')) as { defaults?: Record<string, unknown>; scope?: string };
@@ -381,10 +385,14 @@ describe('execution pool MCP tools', () => {
           return Response.json({ error: 'forbidden', reason: 'shared_participant_account_defaults_forbidden' }, { status: 403 });
         }
         if (body.defaults) {
-          if (isParticipantAuth || body.scope === SUPERVISION_DEFAULTS_SCOPE.DEVICE || remoteDeviceOverride?.enabled) {
+          if (isParticipantAuth || body.scope === SUPERVISION_DEFAULTS_SCOPE.DEVICE || (body.scope === undefined && remoteDeviceOverride?.enabled)) {
             remoteDeviceOverride = { enabled: true, defaults: body.defaults };
+            savedScope = SUPERVISION_DEFAULTS_SCOPE.DEVICE;
+            savedDefaults = body.defaults;
           } else {
             remoteAccountDefaults = body.defaults;
+            savedScope = SUPERVISION_DEFAULTS_SCOPE.ACCOUNT;
+            savedDefaults = body.defaults;
           }
         }
       }
@@ -392,9 +400,14 @@ describe('execution pool MCP tools', () => {
       const scope = remoteDeviceOverride?.enabled ? SUPERVISION_DEFAULTS_SCOPE.DEVICE : SUPERVISION_DEFAULTS_SCOPE.ACCOUNT;
       return new Response(JSON.stringify({
         defaults: effectiveDefaults,
+        ...(isParticipantAuth ? {} : { accountDefaults: remoteAccountDefaults }),
         deviceOverrideEnabled: Boolean(remoteDeviceOverride?.enabled),
         scope,
+        ...(savedScope ? { savedScope, savedDefaults } : {}),
         writableScope: isParticipantAuth ? SUPERVISION_DEFAULTS_SCOPE.DEVICE : SUPERVISION_DEFAULTS_SCOPE.ACCOUNT,
+        supportedScopes: isParticipantAuth
+          ? [SUPERVISION_DEFAULTS_SCOPE.DEVICE]
+          : [SUPERVISION_DEFAULTS_SCOPE.ACCOUNT, SUPERVISION_DEFAULTS_SCOPE.DEVICE],
       }), {
         status: 200,
         headers: { 'Content-Type': 'application/json' },
@@ -788,5 +801,56 @@ describe('execution pool MCP tools', () => {
     expect(seenSetOpts.at(-1)).toEqual({ scope: 'device' });
     await expect(ownerHandlers.execution_pool_set({ concurrencyCap: 8 })).resolves.toMatchObject({ status: 'ok', concurrencyCap: 8 });
     expect(seenSetOpts.at(-1)).toBeUndefined();
+
+    // 5. Unsupported-scope error from old server maps to feature_disabled without throwing unhandled rejection
+    const { SupervisorDefaultsUnsupportedScopeError } = await import('../../src/daemon/supervisor-defaults-cache.js');
+    const oldServerHandlers = createExecutionPoolMcpToolHandlers(caller, {
+      getDefaults: () => saved,
+      setDefaultsWithResult: async () => {
+        throw new SupervisorDefaultsUnsupportedScopeError('server does not support explicit scope');
+      },
+      isProjectBrain: () => true,
+      resolveTurnAccess: async () => ({ kind: 'owner' }),
+    });
+    await expect(oldServerHandlers.execution_pool_set({ concurrencyCap: 7, scope: 'device' })).resolves.toMatchObject({
+      status: 'error',
+      reason: MCP_ERROR_REASONS.FEATURE_DISABLED,
+    });
+
+    // 6. Owner scope='account' with setDefaultsWithResult preserves separate account vs device values in response
+    const deviceOnlySaved = normalizeSupervisorDefaultConfig({
+      backend: 'codex-sdk',
+      model: 'device-model',
+      pairMaxConcurrency: 2,
+    });
+    const accountOnlyUpdated = normalizeSupervisorDefaultConfig({
+      backend: 'claude-code-sdk',
+      model: 'account-model',
+      pairMaxConcurrency: 7,
+    });
+    const crossScopeHandlers = createExecutionPoolMcpToolHandlers(caller, {
+      getDefaults: () => deviceOnlySaved,
+      setDefaultsWithResult: async () => ({
+        defaults: accountOnlyUpdated,
+        effectiveDefaults: deviceOnlySaved,
+        savedScope: 'account',
+        scope: 'device',
+        deviceOverrideEnabled: true,
+        writableScope: 'account',
+        supportedScopes: ['account', 'device'],
+      }),
+      isProjectBrain: () => true,
+      resolveTurnAccess: async () => ({ kind: 'owner' }),
+    });
+    await expect(crossScopeHandlers.execution_pool_set({ concurrencyCap: 7, scope: 'account' })).resolves.toMatchObject({
+      status: 'ok',
+      concurrencyCap: 7,
+      scope: 'account',
+      savedScope: 'account',
+      effectiveScope: 'device',
+      deviceOverrideEnabled: true,
+      writableScope: 'account',
+      notice: expect.stringContaining('retains its active device-local override'),
+    });
   });
 });

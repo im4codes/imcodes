@@ -125,6 +125,7 @@ import {
   SHARED_PARTICIPANT_ACCOUNT_DEFAULTS_FORBIDDEN_REASON,
   SUPERVISION_DEFAULTS_SCOPE,
   SUPERVISION_USER_DEFAULT_PREF_KEY,
+  SUPERVISION_WRITABLE_SCOPES,
   normalizeSupervisorDefaultConfig,
   parseSupervisorDefaultConfig,
   resolveEffectiveSupervisorDefaults,
@@ -1664,14 +1665,20 @@ serverRoutes.get('/:id/supervision/user-defaults/daemon', async (c) => {
   const resolution = await withOwnerSupervisionPrefsTransaction(c.env.DB, serverRow.userId, (tx) => (
     readEffectiveServerSupervisionDefaults(tx, serverRow.userId, serverId)
   ));
-  const writableScope = access.authority.kind === SHARED_MACHINE_AUTHORITY_ACTOR_KIND.PARTICIPANT
+  const isParticipant = access.authority.kind === SHARED_MACHINE_AUTHORITY_ACTOR_KIND.PARTICIPANT;
+  const writableScope = isParticipant
     ? SUPERVISION_DEFAULTS_SCOPE.DEVICE
     : SUPERVISION_DEFAULTS_SCOPE.ACCOUNT;
+  const supportedScopes = isParticipant
+    ? [SUPERVISION_DEFAULTS_SCOPE.DEVICE]
+    : [...SUPERVISION_WRITABLE_SCOPES];
   return c.json({
     defaults: resolution.defaults,
+    ...(isParticipant ? {} : { accountDefaults: resolution.accountDefaults }),
     deviceOverrideEnabled: resolution.deviceOverrideEnabled,
     scope: resolution.effectiveScope,
     writableScope,
+    supportedScopes,
     revision: resolution.revision ?? 0,
   });
 });
@@ -1716,6 +1723,9 @@ serverRoutes.put('/:id/supervision/user-defaults/daemon', async (c) => {
     return c.json({ error: 'forbidden', reason: SHARED_PARTICIPANT_ACCOUNT_DEFAULTS_FORBIDDEN_REASON }, 403);
   }
   const writableScope = isParticipant ? SUPERVISION_DEFAULTS_SCOPE.DEVICE : SUPERVISION_DEFAULTS_SCOPE.ACCOUNT;
+  const supportedScopes = isParticipant
+    ? [SUPERVISION_DEFAULTS_SCOPE.DEVICE]
+    : [...SUPERVISION_WRITABLE_SCOPES];
   const defaults = normalizeSupervisorDefaultConfig(parsed);
   const overrideKey = supervisorServerOverridePrefKey(serverId);
   const committed = await withOwnerSupervisionPrefsTransaction(c.env.DB, authed.auth.userId, async (tx) => {
@@ -1728,6 +1738,7 @@ serverRoutes.put('/:id/supervision/user-defaults/daemon', async (c) => {
       return {
         conflict: true as const,
         defaults: current.defaults,
+        accountDefaults: current.accountDefaults,
         deviceOverrideEnabled: current.deviceOverrideEnabled,
         scope: current.effectiveScope,
         revision: currentRevision,
@@ -1749,6 +1760,8 @@ serverRoutes.put('/:id/supervision/user-defaults/daemon', async (c) => {
         accountChanged: false,
         effectiveDefaults: defaults,
         accountDefaults: current.accountDefaults,
+        savedDefaults: defaults,
+        savedScope: SUPERVISION_DEFAULTS_SCOPE.DEVICE,
         deviceOverrideEnabled: true,
         scope: SUPERVISION_DEFAULTS_SCOPE.DEVICE,
         revision,
@@ -1765,6 +1778,8 @@ serverRoutes.put('/:id/supervision/user-defaults/daemon', async (c) => {
       accountChanged: true,
       effectiveDefaults: resolution.defaults ?? defaults,
       accountDefaults: defaults,
+      savedDefaults: defaults,
+      savedScope: SUPERVISION_DEFAULTS_SCOPE.ACCOUNT,
       deviceOverrideEnabled: resolution.deviceOverrideEnabled,
       scope: resolution.effectiveScope,
       revision,
@@ -1775,8 +1790,10 @@ serverRoutes.put('/:id/supervision/user-defaults/daemon', async (c) => {
       error: 'supervision_conflict',
       message: 'Supervision defaults or effective scope changed concurrently; re-read before updating.',
       defaults: committed.defaults,
+      ...(isParticipant ? {} : { accountDefaults: committed.accountDefaults }),
       deviceOverrideEnabled: committed.deviceOverrideEnabled,
       scope: committed.scope,
+      supportedScopes,
       revision: committed.revision,
     }, 409);
   }
@@ -1793,9 +1810,13 @@ serverRoutes.put('/:id/supervision/user-defaults/daemon', async (c) => {
   return c.json({
     ok: true,
     defaults: committed.effectiveDefaults,
+    ...(isParticipant ? {} : { accountDefaults: committed.accountDefaults }),
     deviceOverrideEnabled: committed.deviceOverrideEnabled,
     scope: committed.scope,
+    savedScope: committed.savedScope,
+    savedDefaults: committed.savedDefaults,
     writableScope,
+    supportedScopes,
     revision: committed.revision,
   });
 });

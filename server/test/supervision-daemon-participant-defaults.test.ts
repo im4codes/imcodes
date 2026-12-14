@@ -149,7 +149,7 @@ describe('daemon supervision defaults participant device-override routes', () =>
     const accountDefaults = makeConfig('gpt-6-luna', 'both');
     prefsStore.set(`owner-1:${SUPERVISION_USER_DEFAULT_PREF_KEY}`, JSON.stringify(accountDefaults));
 
-    // 1. Participant GET sees effective account defaults + writableScope='device'
+    // 1. Participant GET sees effective account defaults + writableScope='device' + supportedScopes=['device'] without leaking accountDefaults
     const getRes = await app.request('/api/server/srv-shared/supervision/user-defaults/daemon', {
       headers: { [SHARED_MACHINE_AUTHORITY_HEADER]: 'trg_part_1' },
     });
@@ -159,9 +159,11 @@ describe('daemon supervision defaults participant device-override routes', () =>
       scope: SUPERVISION_DEFAULTS_SCOPE.ACCOUNT,
       deviceOverrideEnabled: false,
       writableScope: SUPERVISION_DEFAULTS_SCOPE.DEVICE,
+      supportedScopes: [SUPERVISION_DEFAULTS_SCOPE.DEVICE],
       revision: 0,
       defaults: { model: 'gpt-6-luna' },
     });
+    expect(getBody).not.toHaveProperty('accountDefaults');
 
     // 2. Participant first write from account->device (with expectedRevision=0, expectedScope='account')
     //    must NOT falsely 409, must write device override only, and must NOT push to srv-other.
@@ -320,5 +322,81 @@ describe('daemon supervision defaults participant device-override routes', () =>
       defaults: ownerDevice,
     });
     expect(mockSendToDaemon.mock.calls.map((c) => c[0])).toEqual(['srv-shared']);
+  });
+
+  it('owner PUT with explicit scope="account" while device override is enabled updates account without leaking device override or overwriting local cache', async () => {
+    const accountInitial = { ...makeConfig('gpt-6-luna', 'both'), pairMaxConcurrency: 2 };
+    const deviceInitial = { ...makeConfig('gpt-6-sol', 'executor'), pairMaxConcurrency: 2 };
+    prefsStore.set(`owner-1:${SUPERVISION_USER_DEFAULT_PREF_KEY}`, JSON.stringify(accountInitial));
+    prefsStore.set(
+      `owner-1:${supervisorServerOverridePrefKey('srv-shared')}`,
+      JSON.stringify({ enabled: true, defaults: deviceInitial }),
+    );
+    mockResolveSharedMachineAuthority.mockResolvedValue({ kind: 'owner', actorUserId: 'owner-1' });
+    const app = await buildTestApp();
+
+    const getRes = await app.request('/api/server/srv-shared/supervision/user-defaults/daemon', {
+      headers: { [SHARED_MACHINE_AUTHORITY_HEADER]: 'trg_owner' },
+    });
+    expect(getRes.status).toBe(200);
+    const getBody = await getRes.json() as {
+      defaults: { model: string; pairMaxConcurrency?: number };
+      accountDefaults?: { model: string; pairMaxConcurrency?: number };
+      scope: string;
+      deviceOverrideEnabled: boolean;
+      supportedScopes: string[];
+      revision: number;
+    };
+    expect(getBody.scope).toBe(SUPERVISION_DEFAULTS_SCOPE.DEVICE);
+    expect(getBody.deviceOverrideEnabled).toBe(true);
+    expect(getBody.supportedScopes).toEqual([SUPERVISION_DEFAULTS_SCOPE.ACCOUNT, SUPERVISION_DEFAULTS_SCOPE.DEVICE]);
+    expect(getBody.defaults).toMatchObject({ model: 'gpt-6-sol', pairMaxConcurrency: 2 });
+    expect(getBody.accountDefaults).toMatchObject({ model: 'gpt-6-luna', pairMaxConcurrency: 2 });
+
+    const accountUpdated = { ...makeConfig('gpt-6-luna', 'both'), pairMaxConcurrency: 7 };
+    const putRes = await app.request('/api/server/srv-shared/supervision/user-defaults/daemon', {
+      method: 'PUT',
+      headers: { [SHARED_MACHINE_AUTHORITY_HEADER]: 'trg_owner', 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        defaults: accountUpdated,
+        scope: SUPERVISION_DEFAULTS_SCOPE.ACCOUNT,
+        expectedRevision: getBody.revision,
+        expectedScope: getBody.scope,
+      }),
+    });
+    expect(putRes.status).toBe(200);
+    const putBody = await putRes.json() as {
+      ok: boolean;
+      scope: string;
+      savedScope: string;
+      deviceOverrideEnabled: boolean;
+      defaults: { model: string; pairMaxConcurrency?: number };
+      savedDefaults: { model: string; pairMaxConcurrency?: number };
+      accountDefaults?: { model: string; pairMaxConcurrency?: number };
+      supportedScopes: string[];
+    };
+    expect(putBody).toMatchObject({
+      ok: true,
+      scope: SUPERVISION_DEFAULTS_SCOPE.DEVICE,
+      savedScope: SUPERVISION_DEFAULTS_SCOPE.ACCOUNT,
+      deviceOverrideEnabled: true,
+      supportedScopes: [SUPERVISION_DEFAULTS_SCOPE.ACCOUNT, SUPERVISION_DEFAULTS_SCOPE.DEVICE],
+    });
+    expect(putBody.defaults).toMatchObject({ model: 'gpt-6-sol', pairMaxConcurrency: 2 });
+    expect(putBody.savedDefaults).toMatchObject({ model: 'gpt-6-luna', pairMaxConcurrency: 7 });
+    expect(putBody.accountDefaults).toMatchObject({ model: 'gpt-6-luna', pairMaxConcurrency: 7 });
+
+    // Persisted account defaults updated to 7; persisted device override untouched at 2
+    expect(JSON.parse(prefsStore.get(`owner-1:${SUPERVISION_USER_DEFAULT_PREF_KEY}`)!)).toEqual(accountUpdated);
+    expect(JSON.parse(prefsStore.get(`owner-1:${supervisorServerOverridePrefKey('srv-shared')}`)!)).toEqual({
+      enabled: true,
+      defaults: deviceInitial,
+    });
+
+    // Fan-out pushes accountDefaults (7) to srv-other, while srv-shared stays at device override (2)
+    expect(mockSendToDaemon).toHaveBeenCalledTimes(2);
+    const sentByServer = new Map(mockSendToDaemon.mock.calls.map((c) => [c[0] as string, JSON.parse(c[1] as string)]));
+    expect(sentByServer.get('srv-other').defaults).toMatchObject({ model: 'gpt-6-luna', pairMaxConcurrency: 7 });
+    expect(sentByServer.get('srv-shared').defaults).toMatchObject({ model: 'gpt-6-sol', pairMaxConcurrency: 2 });
   });
 });
