@@ -1066,17 +1066,24 @@ export function backfillProcessedNoiseBatch(limit = 256): { processed: number; d
   }
   const update = database.prepare('UPDATE context_processed_local SET is_noise = ? WHERE rowid = ?');
   const noiseIds: string[] = [];
-  for (const row of rows) {
-    const isNoise = isMemoryNoiseSummary(row.summary);
-    update.run(isNoise ? 1 : 0, row.rowid);
-    if (isNoise) noiseIds.push(row.id);
-  }
-  // The replication reader excludes noise. Drop newly classified noise from
-  // its pending queue too, including rows the older purge cursor has passed.
-  removeProjectionIdsFromReplicationState(database, noiseIds);
-  internalSetContextMeta(database, PROCESSED_NOISE_BACKFILL_CURSOR_KEY, String(rows[rows.length - 1]!.rowid));
   const done = rows.length < safeLimit;
-  if (done) internalSetContextMeta(database, 'processed_noise_backfill_complete', '1');
+  database.exec('BEGIN IMMEDIATE');
+  try {
+    for (const row of rows) {
+      const isNoise = isMemoryNoiseSummary(row.summary);
+      update.run(isNoise ? 1 : 0, row.rowid);
+      if (isNoise) noiseIds.push(row.id);
+    }
+    // The replication reader excludes noise. Drop newly classified noise from
+    // its pending queue too, including rows the older purge cursor has passed.
+    removeProjectionIdsFromReplicationState(database, noiseIds);
+    internalSetContextMeta(database, PROCESSED_NOISE_BACKFILL_CURSOR_KEY, String(rows[rows.length - 1]!.rowid));
+    if (done) internalSetContextMeta(database, 'processed_noise_backfill_complete', '1');
+    database.exec('COMMIT');
+  } catch (err) {
+    try { database.exec('ROLLBACK'); } catch { /* ignore */ }
+    throw err;
+  }
   clearPanelReadCache();
   return { processed: rows.length, done };
 }
