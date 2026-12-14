@@ -1655,6 +1655,8 @@ export interface TaskPairState {
   reworkCount?: number;
   /** Latest applied PASS/REWORK rounds (capped to GLOBAL_TASK_AUDIT_HISTORY_MAX_ITEMS, persisted across event pruning). */
   auditHistory?: GlobalTaskAuditHistoryEntry[];
+  /** Set once legacy task_pair_events audit history/counts have been reconciled into TaskPairState. */
+  auditProgressBackfilled?: boolean;
   previousAuditors: string[];
   previousExecutors?: string[];
   /** Blocker / decision explanation episode generation. Monotonically advanced on genuine entry or context change. */
@@ -2118,6 +2120,9 @@ function newPair(taskId: string, brain: string, ctx: TaskPairApplyContext, statu
     previousExecutors: [],
     capCounts: {},
     capRound: 0,
+    reworkCount: 0,
+    auditHistory: [],
+    auditProgressBackfilled: true,
     ...(status !== 'queued' ? { startedAt: ctx.now } : {}),
     createdAt: ctx.now,
     updatedAt: ctx.now,

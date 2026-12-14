@@ -419,4 +419,79 @@ describe('TaskPairService.getPairBriefForUi', () => {
       timelineEmitter.forgetSession(AUD);
     }
   });
+
+  it('backfills legacy pair lacking reworkCount/auditHistory before service verdict and prune, preserving 4 reworks and [4,3,2,1] in snapshot & getPairBriefForUi', () => {
+    const store = getTaskPairStore();
+    const now = Date.now();
+    const dayMs = 24 * 60 * 60 * 1000;
+    const old89d = now - 89 * dayMs;
+
+    // Seed legacy upgraded task row without reworkCount / auditHistory / auditProgressBackfilled:
+    store.savePair(PROJECT, {
+      taskId: 'tsk_legacy_upgrade_prune',
+      brain: BRAIN,
+      executor: EXEC,
+      auditor: AUD,
+      title: 'Legacy Upgraded Task',
+      status: 'in_audit',
+      flags: [],
+      flagSides: {},
+      round: 4,
+      blocking: ['P0'],
+      blockingSource: 'config',
+      previousAuditors: [],
+      previousExecutors: [],
+      capCounts: {},
+      capRound: 4,
+      material: { kind: 'dir', path: '/tmp/dir', at: now - 5_000 },
+      brief: '- [x][ ] 1. Upgraded step',
+      createdAt: old89d,
+      updatedAt: now - 1_000,
+    });
+    for (const [r, p0] of [[1, 4], [2, 3], [3, 2]] as const) {
+      store.recordEvent({
+        id: `ev-ui-leg-${r}`,
+        project: PROJECT,
+        taskId: 'tsk_legacy_upgrade_prune',
+        writer: AUD,
+        role: 'auditor',
+        verb: 'REWORK',
+        attrs: { __round: String(r), p0: String(p0), p1: '0' },
+        effect: 'verdict',
+        unusual: false,
+        source: 'mcp',
+        fromStatus: 'in_audit',
+        toStatus: 'rework',
+        at: old89d + r * 1000,
+      });
+    }
+
+    // Apply round 4 REWORK (p0=1) through service, then prune 89d-old events:
+    const tr = service.applyMarker({
+      project: PROJECT,
+      writer: AUD,
+      marker: { verb: 'REWORK', knownVerb: 'REWORK', taskId: 'tsk_legacy_upgrade_prune', attrs: { blocking: 'P0', p0: '1' } },
+      source: 'timeline',
+      turnText: 'Summary: Round 4\n<!-- IMCODES_TASK REWORK tsk_legacy_upgrade_prune blocking=P0 p0=1 -->',
+      eventId: 'ev-ui-leg-4',
+      now,
+    });
+    expect(tr.effect).toBe('verdict');
+
+    store.prune(now + 2 * dayMs);
+    expect(store.listEvents(PROJECT, 'tsk_legacy_upgrade_prune', 10)).toHaveLength(1); // only round 4 event survives; rounds 1..3 expired
+
+    const snap = toGlobalTaskFleetSnapshotPair(store.getPair(PROJECT, 'tsk_legacy_upgrade_prune')!);
+    const briefRes = service.getPairBriefForUi('tsk_legacy_upgrade_prune');
+    const expectedHistory = [
+      { round: 1, verb: 'REWORK', p0: 4, p1: 0 },
+      { round: 2, verb: 'REWORK', p0: 3, p1: 0 },
+      { round: 3, verb: 'REWORK', p0: 2, p1: 0 },
+      { round: 4, verb: 'REWORK', p0: 1, p1: 0 },
+    ];
+    expect(snap.reworkCount).toBe(4);
+    expect(snap.auditHistory).toEqual(expectedHistory);
+    expect(briefRes.reworkCount).toBe(4);
+    expect(briefRes.auditHistory).toEqual(expectedHistory);
+  });
 });

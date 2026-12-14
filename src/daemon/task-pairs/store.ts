@@ -15,6 +15,7 @@ import { dirname, join } from 'node:path';
 import { normalizeAuditBlockingSeverities } from '../../../shared/audit-convergence.js';
 import { finalizeSqliteLegacyScrub } from '../../store/sqlite-secure-scrub.js';
 import {
+  isAppliedVerdict,
   TASK_PAIR_BRAIN_NOTICE_STATUSES,
   TASK_PAIR_DEFAULT_MAX_CONCURRENCY,
   TASK_PAIR_NO_AUDITOR,
@@ -139,6 +140,38 @@ export interface TaskPairLiveness {
   /** Latest durable decision and the last Brain reminder for an unanswered request. */
   decisionLastAt?: number;
   decisionReminderAt?: number;
+}
+
+function reconcileLegacyAuditProgressFromEvents(
+  baseState: TaskPairState,
+  progress: { reworkCount: number; auditHistory: GlobalTaskAuditHistoryEntry[] },
+): { reworkCount: number; auditHistory: GlobalTaskAuditHistoryEntry[] } {
+  const existingRework = typeof baseState.reworkCount === 'number' && Number.isFinite(baseState.reworkCount)
+    ? Math.max(0, Math.floor(baseState.reworkCount))
+    : 0;
+  let reworkCount = Math.max(existingRework, progress.reworkCount);
+  const existingHist = normalizeGlobalAuditHistory(baseState.auditHistory, GLOBAL_TASK_AUDIT_HISTORY_MAX_ITEMS) ?? [];
+  const history = progress.auditHistory.length >= existingHist.length
+    ? [...progress.auditHistory]
+    : [...existingHist];
+  if (baseState.lastVerdict && isAppliedVerdict(baseState.lastVerdict.judgement)) {
+    const last = history[history.length - 1];
+    if (!last || last.round < baseState.lastVerdict.round || (last.round === baseState.lastVerdict.round && last.verb !== baseState.lastVerdict.verb)) {
+      history.push({
+        round: Math.max(0, Math.floor(Number(baseState.lastVerdict.round) || 0)),
+        verb: baseState.lastVerdict.verb,
+        p0: Math.max(0, Math.floor(Number(baseState.lastVerdict.counts.P0) || 0)),
+        p1: Math.max(0, Math.floor(Number(baseState.lastVerdict.counts.P1) || 0)),
+      });
+      if (baseState.lastVerdict.verb === 'REWORK' && reworkCount === progress.reworkCount) {
+        reworkCount += 1;
+      }
+    }
+  }
+  return {
+    reworkCount,
+    auditHistory: normalizeGlobalAuditHistory(history, GLOBAL_TASK_AUDIT_HISTORY_MAX_ITEMS) ?? [],
+  };
 }
 
 export interface StoredTaskPair {
@@ -449,6 +482,7 @@ export class TaskPairStore {
         this.#db.prepare('DELETE FROM task_pair_meta WHERE key = ?').run(scrubMarkerKey);
       },
     });
+    this.backfillLegacyAuditProgress();
   }
 
   close(): void {
@@ -813,13 +847,45 @@ export class TaskPairStore {
     const liveness = options.liveness ?? existing?.liveness ?? emptyLiveness(state.updatedAt);
     const queueOrder = existing?.queueOrder ?? this.#nextQueueOrder();
     const legacyTaskId = options.legacyTaskId ?? existing?.legacyTaskId;
+    const needsLegacyAuditMerge = Boolean(existing && (!existing.state.auditProgressBackfilled || !state.auditProgressBackfilled));
+    const useTx = Boolean(options.event || needsLegacyAuditMerge);
     const titleState = `CASE WHEN json_type(task_pairs.state_json, '$.${TASK_PAIR_TITLE_ACCESS_FIELD}') IS NOT NULL
       THEN json_set(excluded.state_json, '$.${TASK_PAIR_TITLE_ACCESS_FIELD}', json_extract(task_pairs.state_json, '$.${TASK_PAIR_TITLE_ACCESS_FIELD}'))
       ELSE json_remove(excluded.state_json, '$.${TASK_PAIR_TITLE_ACCESS_FIELD}') END`;
     const expected = options.expectedRevision ?? null;
-    if (options.event) this.#db.exec('BEGIN IMMEDIATE');
+    if (useTx) this.#db.exec('BEGIN IMMEDIATE');
     let saved: Record<string, unknown>;
     try {
+      let stateToSave = state;
+      if (existing && needsLegacyAuditMerge) {
+        const progress = this.getAuditProgress(project, state.taskId, GLOBAL_TASK_AUDIT_HISTORY_MAX_ITEMS);
+        const reconciled = reconcileLegacyAuditProgressFromEvents(existing.state, progress);
+        const prevRework = typeof existing.state.reworkCount === 'number' && Number.isFinite(existing.state.reworkCount)
+          ? Math.max(0, Math.floor(existing.state.reworkCount))
+          : 0;
+        const nextRework = typeof state.reworkCount === 'number' && Number.isFinite(state.reworkCount)
+          ? Math.max(0, Math.floor(state.reworkCount))
+          : 0;
+        const deltaRework = Math.max(0, nextRework - prevRework);
+        const mergedRework = existing.state.auditProgressBackfilled
+          ? Math.max(reconciled.reworkCount, nextRework)
+          : Math.max(reconciled.reworkCount + deltaRework, nextRework);
+        const incomingHist = normalizeGlobalAuditHistory(state.auditHistory, GLOBAL_TASK_AUDIT_HISTORY_MAX_ITEMS) ?? [];
+        const baseHist = [...reconciled.auditHistory];
+        for (const item of incomingHist) {
+          const tail = baseHist[baseHist.length - 1];
+          if (!tail || item.round > tail.round || (item.round === tail.round && item.verb !== tail.verb)) {
+            baseHist.push(item);
+          }
+        }
+        const mergedHistory = normalizeGlobalAuditHistory(baseHist, GLOBAL_TASK_AUDIT_HISTORY_MAX_ITEMS) ?? [];
+        stateToSave = {
+          ...state,
+          reworkCount: mergedRework,
+          auditHistory: mergedHistory,
+          auditProgressBackfilled: true,
+        };
+      }
       const row = this.#db.prepare(`
       INSERT INTO task_pairs (project, task_id, status, brain, executor, auditor, queue_order, legacy_task_id, state_json, liveness_json, updated_at)
       SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
@@ -835,17 +901,17 @@ export class TaskPairStore {
       WHERE task_pairs.state_json = ?
       RETURNING *
     `).get(
-      project, state.taskId, state.status, state.brain, state.executor ?? null, state.auditor ?? null,
-      queueOrder, legacyTaskId ?? null, JSON.stringify(state), JSON.stringify(liveness), state.updatedAt,
-      expected, project, state.taskId, expected, expected,
+      project, stateToSave.taskId, stateToSave.status, stateToSave.brain, stateToSave.executor ?? null, stateToSave.auditor ?? null,
+      queueOrder, legacyTaskId ?? null, JSON.stringify(stateToSave), JSON.stringify(liveness), stateToSave.updatedAt,
+      expected, project, stateToSave.taskId, expected, expected,
     ) as Record<string, unknown> | undefined;
       if (!row || (options.event && !this.recordEvent(options.event))) {
         throw new TaskPairWriteConflictError(project, state.taskId);
       }
       saved = row;
-      if (options.event) this.#db.exec('COMMIT');
+      if (useTx) this.#db.exec('COMMIT');
     } catch (error) {
-      if (options.event) this.#db.exec('ROLLBACK');
+      if (useTx) this.#db.exec('ROLLBACK');
       throw error;
     }
     this.#pendingLiveness.delete(pairKey(project, state.taskId));
@@ -1276,15 +1342,80 @@ export class TaskPairStore {
     this.#db.prepare('INSERT INTO task_pair_meta (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value').run(key, value);
   }
 
+  /**
+   * Idempotently backfill cumulative `reworkCount` and latest 8 `auditHistory` entries from surviving
+   * `task_pair_events` into legacy `TaskPairState` rows before event retention cleanup or new verdicts.
+   */
+  backfillLegacyAuditProgress(options?: { project?: string; taskId?: string; inTransaction?: boolean }): number {
+    const scopePair = Boolean(options?.project && options?.taskId);
+    const managedTx = !options?.inTransaction;
+    if (managedTx) this.#db.exec('BEGIN IMMEDIATE');
+    let updatedCount = 0;
+    try {
+      const rows = this.#db.prepare(
+        `SELECT project, task_id, state_json
+         FROM task_pairs
+         WHERE (? = 0 OR (project = ? AND task_id = ?))
+           AND (
+             json_type(state_json, '$.auditProgressBackfilled') IS NULL
+             OR json_type(state_json, '$.reworkCount') IS NULL
+             OR json_type(state_json, '$.auditHistory') IS NULL
+           )`,
+      ).all(scopePair ? 1 : 0, options?.project ?? '', options?.taskId ?? '') as Array<{
+        project: string;
+        task_id: string;
+        state_json: string;
+      }>;
+
+      for (const row of rows) {
+        let state: TaskPairState;
+        try {
+          state = JSON.parse(row.state_json) as TaskPairState;
+        } catch {
+          continue;
+        }
+        const progress = this.getAuditProgress(row.project, row.task_id, GLOBAL_TASK_AUDIT_HISTORY_MAX_ITEMS);
+        const reconciled = reconcileLegacyAuditProgressFromEvents(state, progress);
+        const nextState: TaskPairState = {
+          ...state,
+          reworkCount: reconciled.reworkCount,
+          auditHistory: reconciled.auditHistory,
+          auditProgressBackfilled: true,
+        };
+        const result = this.#db.prepare(
+          'UPDATE task_pairs SET state_json = ? WHERE project = ? AND task_id = ? AND state_json = ?',
+        ).run(JSON.stringify(nextState), row.project, row.task_id, row.state_json);
+        if (Number(result.changes) > 0) {
+          updatedCount += 1;
+          this.#refreshIndexEntry(row.project, row.task_id);
+        }
+      }
+      if (managedTx) this.#db.exec('COMMIT');
+    } catch (error) {
+      if (managedTx) this.#db.exec('ROLLBACK');
+      throw error;
+    }
+    return updatedCount;
+  }
+
   /** Drop terminal pairs older than 30 days and events older than 90 days. */
   prune(now = Date.now()): void {
-    const terminal = TASK_PAIR_TERMINAL_STATUSES.map(() => '?').join(',');
-    this.#db.prepare(`DELETE FROM task_pairs WHERE status IN (${terminal}) AND updated_at < ?`)
-      .run(...TASK_PAIR_TERMINAL_STATUSES, now - TERMINAL_PAIR_RETENTION_MS);
-    this.#db.prepare('DELETE FROM task_pair_events WHERE at < ?').run(now - EVENT_RETENTION_MS);
-    this.#db.prepare(
-      'DELETE FROM task_pair_private_authority WHERE NOT EXISTS (SELECT 1 FROM task_pairs WHERE task_pairs.project = task_pair_private_authority.project AND task_pairs.task_id = task_pair_private_authority.task_id)',
-    ).run();
+    this.#db.exec('BEGIN IMMEDIATE');
+    try {
+      // Backfill legacy tasks from still-present events before retention deletes old rows.
+      this.backfillLegacyAuditProgress({ inTransaction: true });
+      const terminal = TASK_PAIR_TERMINAL_STATUSES.map(() => '?').join(',');
+      this.#db.prepare(`DELETE FROM task_pairs WHERE status IN (${terminal}) AND updated_at < ?`)
+        .run(...TASK_PAIR_TERMINAL_STATUSES, now - TERMINAL_PAIR_RETENTION_MS);
+      this.#db.prepare('DELETE FROM task_pair_events WHERE at < ?').run(now - EVENT_RETENTION_MS);
+      this.#db.prepare(
+        'DELETE FROM task_pair_private_authority WHERE NOT EXISTS (SELECT 1 FROM task_pairs WHERE task_pairs.project = task_pair_private_authority.project AND task_pairs.task_id = task_pair_private_authority.task_id)',
+      ).run();
+      this.#db.exec('COMMIT');
+    } catch (error) {
+      this.#db.exec('ROLLBACK');
+      throw error;
+    }
     for (const key of this.#inMemoryPrivateAuthorities.keys()) {
       const sep = key.indexOf('\u0000');
       const project = sep >= 0 ? key.slice(0, sep) : '';

@@ -1592,4 +1592,161 @@ describe('buildGlobalTaskFleetSnapshotPayload', () => {
       timelineEmitter.forgetSession(execSess);
     }
   });
+
+  it('backfills legacy pairs lacking reworkCount/auditHistory before prune and new verdicts across restarts and batched expiration', () => {
+    const now = Date.now();
+    const dayMs = 24 * 60 * 60 * 1000;
+    const old89d = now - 89 * dayMs;
+    const old85d = now - 85 * dayMs;
+
+    // Case A: legacy pair without reworkCount/auditHistory + 3 old REWORK events -> direct prune() with no new verdict:
+    store.savePair('proj', makePairState({
+      taskId: 'tsk_legacy_direct_prune',
+      status: 'in_audit',
+      round: 4,
+      material: { kind: 'dir', path: '/tmp/wt', at: now - 1000 },
+      createdAt: old89d,
+      updatedAt: now - 500,
+    }));
+    for (const [r, p0] of [[1, 4], [2, 3], [3, 2]] as const) {
+      store.recordEvent({
+        id: `ev-leg-a-${r}`,
+        project: 'proj',
+        taskId: 'tsk_legacy_direct_prune',
+        writer: 'deck_sub_aud',
+        role: 'auditor',
+        verb: 'REWORK',
+        attrs: { __round: String(r), p0: String(p0), p1: '0' },
+        effect: 'verdict',
+        unusual: false,
+        source: 'mcp',
+        fromStatus: 'in_audit',
+        toStatus: 'rework',
+        at: old89d + r * 1000,
+      });
+    }
+    store.prune(now + 2 * dayMs);
+    expect(store.listEvents('proj', 'tsk_legacy_direct_prune', 10)).toHaveLength(0);
+    const afterDirectPrune = toGlobalTaskFleetSnapshotPair(store.getPair('proj', 'tsk_legacy_direct_prune')!);
+    expect(afterDirectPrune.reworkCount).toBe(3);
+    expect(afterDirectPrune.auditHistory).toEqual([
+      { round: 1, verb: 'REWORK', p0: 4, p1: 0 },
+      { round: 2, verb: 'REWORK', p0: 3, p1: 0 },
+      { round: 3, verb: 'REWORK', p0: 2, p1: 0 },
+    ]);
+
+    // Case B: legacy pair + 3 old REWORK events (89d) -> direct applyTaskPairMarker(REWORK p0=1) + savePair(expectedRevision) -> prune():
+    store.savePair('proj', makePairState({
+      taskId: 'tsk_legacy_direct_marker',
+      status: 'in_audit',
+      round: 4,
+      material: { kind: 'dir', path: '/tmp/wt', at: now - 1000 },
+      createdAt: old89d,
+      updatedAt: now - 500,
+    }));
+    for (const [r, p0] of [[1, 4], [2, 3], [3, 2]] as const) {
+      store.recordEvent({
+        id: `ev-leg-b-${r}`,
+        project: 'proj',
+        taskId: 'tsk_legacy_direct_marker',
+        writer: 'deck_sub_aud',
+        role: 'auditor',
+        verb: 'REWORK',
+        attrs: { __round: String(r), p0: String(p0), p1: '0' },
+        effect: 'verdict',
+        unusual: false,
+        source: 'mcp',
+        fromStatus: 'in_audit',
+        toStatus: 'rework',
+        at: old89d + r * 1000,
+      });
+    }
+    const beforeDirectMarker = store.getPair('proj', 'tsk_legacy_direct_marker')!;
+    const applied4 = applyTaskPairMarker(beforeDirectMarker.state, {
+      verb: 'REWORK',
+      knownVerb: 'REWORK',
+      taskId: 'tsk_legacy_direct_marker',
+      attrs: { blocking: 'P0', p0: '1' },
+    }, {
+      writer: 'deck_sub_aud',
+      now,
+      turnText: 'Summary: Round 4 blocker\n<!-- IMCODES_TASK REWORK tsk_legacy_direct_marker blocking=P0 p0=1 -->',
+      fallbackBrain: 'deck_proj_brain',
+    });
+    store.savePair('proj', applied4.pair!, { expectedRevision: beforeDirectMarker.revision });
+    store.prune(now + 2 * dayMs);
+    expect(store.listEvents('proj', 'tsk_legacy_direct_marker', 10)).toHaveLength(0);
+    const afterDirectMarkerPrune = toGlobalTaskFleetSnapshotPair(store.getPair('proj', 'tsk_legacy_direct_marker')!);
+    expect(afterDirectMarkerPrune.reworkCount).toBe(4);
+    expect(afterDirectMarkerPrune.auditHistory).toEqual([
+      { round: 1, verb: 'REWORK', p0: 4, p1: 0 },
+      { round: 2, verb: 'REWORK', p0: 3, p1: 0 },
+      { round: 3, verb: 'REWORK', p0: 2, p1: 0 },
+      { round: 4, verb: 'REWORK', p0: 1, p1: 0 },
+    ]);
+
+    // Case C: file-backed SQLite repeated restarts + batched event expiration:
+    const dir = mkdtempSync(join(tmpdir(), 'pair-legacy-restart-'));
+    const dbPath = join(dir, 'task-pairs.sqlite');
+    let disk1: TaskPairStore | undefined;
+    let disk2: TaskPairStore | undefined;
+    let disk3: TaskPairStore | undefined;
+    try {
+      disk1 = new TaskPairStore(dbPath);
+      disk1.savePair('proj', makePairState({
+        taskId: 'tsk_legacy_disk',
+        status: 'in_audit',
+        round: 4,
+        material: { kind: 'dir', path: '/tmp/wt', at: now - 1000 },
+        createdAt: old89d,
+        updatedAt: now - 500,
+      }));
+      disk1.recordEvent({
+        id: 'ev-disk-1', project: 'proj', taskId: 'tsk_legacy_disk', writer: 'deck_sub_aud', role: 'auditor',
+        verb: 'REWORK', attrs: { __round: '1', p0: '4', p1: '0' }, effect: 'verdict', unusual: false, source: 'mcp', at: old89d,
+      });
+      disk1.recordEvent({
+        id: 'ev-disk-2', project: 'proj', taskId: 'tsk_legacy_disk', writer: 'deck_sub_aud', role: 'auditor',
+        verb: 'REWORK', attrs: { __round: '2', p0: '3', p1: '0' }, effect: 'verdict', unusual: false, source: 'mcp', at: old89d + 1000,
+      });
+      disk1.recordEvent({
+        id: 'ev-disk-3', project: 'proj', taskId: 'tsk_legacy_disk', writer: 'deck_sub_aud', role: 'auditor',
+        verb: 'REWORK', attrs: { __round: '3', p0: '2', p1: '0' }, effect: 'verdict', unusual: false, source: 'mcp', at: old85d,
+      });
+      disk1.close();
+      disk1 = undefined;
+
+      // Restart #1 triggers startup backfill cleanly, then Restart #2 is idempotent:
+      disk2 = new TaskPairStore(dbPath);
+      disk2.close();
+      disk2 = undefined;
+      disk3 = new TaskPairStore(dbPath);
+      // Batch 1 prune expires 89d events (ev-disk-1, ev-disk-2), keeping ev-disk-3 (85d):
+      disk3.prune(now + 2 * dayMs);
+      expect(disk3.listEvents('proj', 'tsk_legacy_disk', 10)).toHaveLength(1);
+      // Round 4 REWORK arrives, then Batch 2 prune expires ev-disk-3:
+      const prevDisk = disk3.getPair('proj', 'tsk_legacy_disk')!;
+      const r4Disk = applyTaskPairMarker(prevDisk.state, {
+        verb: 'REWORK', knownVerb: 'REWORK', taskId: 'tsk_legacy_disk', attrs: { blocking: 'P0', p0: '1' },
+      }, { writer: 'deck_sub_aud', now: now + 3 * dayMs, fallbackBrain: 'deck_proj_brain' });
+      disk3.savePair('proj', r4Disk.pair!, { expectedRevision: prevDisk.revision });
+      disk3.prune(now + 6 * dayMs);
+      expect(disk3.listEvents('proj', 'tsk_legacy_disk', 10)).toHaveLength(0);
+      setTaskPairStoreForTests(disk3);
+      const finalDiskSnap = toGlobalTaskFleetSnapshotPair(disk3.getPair('proj', 'tsk_legacy_disk')!);
+      expect(finalDiskSnap.reworkCount).toBe(4);
+      expect(finalDiskSnap.auditHistory).toEqual([
+        { round: 1, verb: 'REWORK', p0: 4, p1: 0 },
+        { round: 2, verb: 'REWORK', p0: 3, p1: 0 },
+        { round: 3, verb: 'REWORK', p0: 2, p1: 0 },
+        { round: 4, verb: 'REWORK', p0: 1, p1: 0 },
+      ]);
+    } finally {
+      setTaskPairStoreForTests(store);
+      disk1?.close();
+      disk2?.close();
+      disk3?.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
