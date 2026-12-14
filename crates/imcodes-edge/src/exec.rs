@@ -13,8 +13,6 @@ use tokio::sync::{mpsc, watch, Mutex};
 pub const MAX_CONCURRENT_EXEC: usize = 10;
 pub const MAX_LIVE_EXEC_SCOPES: usize = crate::service::MAX_LIVE_EXEC_SCOPES;
 pub const MAX_PENDING_EXEC_ADMISSIONS: usize = 32;
-pub const EXEC_SLICE_ADMISSION_MAX_PERCENT: u64 = 75;
-pub const EXEC_MEMORY_MIN_AVAILABLE_FLOOR_BYTES: u64 = 256 * 1024 * 1024;
 pub const EXEC_STOP_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
 pub const EXEC_LIST_MAX_WORKLOADS: usize = 64;
 pub const EXEC_ERROR_TOP_WORKLOADS: usize = 5;
@@ -194,15 +192,6 @@ fn is_valid_exec_stop_target(target: &str) -> bool {
     is_valid_workload_id_target(target) || crate::service::is_valid_exec_scope_unit_name(target)
 }
 
-fn compute_host_min_available_ram_bytes(total_ram_bytes: u64) -> u64 {
-    if total_ram_bytes == 0 {
-        return 0;
-    }
-    let ten_pct = total_ram_bytes / 10;
-    let floor = EXEC_MEMORY_MIN_AVAILABLE_FLOOR_BYTES.min(total_ram_bytes / 2);
-    ten_pct.max(floor)
-}
-
 #[derive(Debug, Clone)]
 struct ExecEnvironmentSnapshot {
     systemd: crate::service::ExecSystemdSnapshot,
@@ -218,9 +207,6 @@ enum ExecAdmissionError {
         limit: usize,
     },
     Busy,
-    MemoryLimitExceeded {
-        reason: String,
-    },
 }
 
 fn build_merged_workloads(
@@ -314,34 +300,6 @@ fn evaluate_exec_admission(
     if tracked_count >= MAX_CONCURRENT_EXEC {
         return Err(ExecAdmissionError::Busy);
     }
-    if let Some(total) = snapshot.host_total_ram_bytes.filter(|&t| t > 0) {
-        if let Some(slice_mem) = snapshot.systemd.slice_memory_bytes {
-            let slice_limit = total.saturating_mul(EXEC_SLICE_ADMISSION_MAX_PERCENT) / 100;
-            if slice_limit > 0 && slice_mem >= slice_limit {
-                return Err(ExecAdmissionError::MemoryLimitExceeded {
-                    reason: format!(
-                        "slice_memory={}MiB/{}MiB (limit {}%)",
-                        slice_mem / (1024 * 1024),
-                        total / (1024 * 1024),
-                        EXEC_SLICE_ADMISSION_MAX_PERCENT,
-                    ),
-                });
-            }
-        }
-        if let Some(avail) = snapshot.host_available_ram_bytes {
-            let min_avail = compute_host_min_available_ram_bytes(total);
-            if avail < min_avail {
-                return Err(ExecAdmissionError::MemoryLimitExceeded {
-                    reason: format!(
-                        "host_available={}MiB/{}MiB (<{}MiB floor)",
-                        avail / (1024 * 1024),
-                        total / (1024 * 1024),
-                        min_avail / (1024 * 1024),
-                    ),
-                });
-            }
-        }
-    }
     Ok(())
 }
 
@@ -379,10 +337,6 @@ fn format_exec_limit_rejection(
             format!(
                 "exec_workload_limit_exceeded: {live_count}/{limit} live exec scopes; top=[{top_brief}]"
             ),
-        ),
-        ExecAdmissionError::MemoryLimitExceeded { reason } => (
-            "exec_memory_limit_exceeded",
-            format!("exec_memory_limit_exceeded: {reason}; top=[{top_brief}]"),
         ),
         ExecAdmissionError::Busy => {
             return error_result(correlation_id, "busy", 0);
@@ -3385,7 +3339,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn enforces_live_scope_cap_16_and_memory_ceiling_with_top_workload_summary() {
+    async fn enforces_scope_and_concurrency_admission_while_allowing_low_memory_execution() {
         let scopes: Vec<crate::service::LiveSystemdExecScope> = (0..MAX_LIVE_EXEC_SCOPES)
             .map(|i| crate::service::LiveSystemdExecScope {
                 unit: format!("imcodes-exec-orphan_{i}.scope"),
@@ -3449,6 +3403,9 @@ mod tests {
         assert_eq!(stderr_json["code"], "exec_workload_limit_exceeded");
         assert_eq!(stderr_json["liveScopeCount"], 16);
         assert_eq!(stderr_json["maxLiveScopes"], 16);
+        assert_eq!(stderr_json["sliceMemoryBytes"], 512 * 1024 * 1024);
+        assert_eq!(stderr_json["hostTotalRamBytes"], 16 * 1024 * 1024 * 1024u64);
+        assert_eq!(stderr_json["hostAvailableRamBytes"], 8 * 1024 * 1024 * 1024u64);
         assert_eq!(stderr_json["topWorkloads"].as_array().unwrap().len(), 5);
         assert_eq!(
             stderr_json["topWorkloads"][0]["unit"],
@@ -3500,26 +3457,154 @@ mod tests {
             .starts_with("exec_probe_failed:"));
         let pe_stderr: Value = serde_json::from_str(pe_msg["stderr"].as_str().unwrap()).unwrap();
         assert_eq!(pe_stderr["code"], "exec_probe_failed");
+        assert_eq!(pe_stderr["hostTotalRamBytes"], 16 * 1024 * 1024 * 1024u64);
+        assert_eq!(pe_stderr["hostAvailableRamBytes"], 8 * 1024 * 1024 * 1024u64);
 
-        // Slice admission threshold: 74% is admitted while 75% (< 80% hard cap) is rejected!
+        // Low host RAM and high slice memory must NOT block execution — memory pressure is delegated to the OS.
+        let total_64g = 64 * 1024 * 1024 * 1024u64;
+        let avail_5_4g = 5_400 * 1024 * 1024u64;
+        let total_32g = 32 * 1024 * 1024 * 1024u64;
         let total_10g = 10 * 1024 * 1024 * 1024u64;
-        let snap_74 = ExecEnvironmentSnapshot {
+
+        for snap in [
+            // 64 GiB host with 5.4 GiB available (<10%)
+            ExecEnvironmentSnapshot {
+                systemd: crate::service::ExecSystemdSnapshot {
+                    probe_ok: true,
+                    slice_memory_bytes: Some(512 * 1024 * 1024),
+                    live_scopes: Vec::new(),
+                },
+                host_total_ram_bytes: Some(total_64g),
+                host_available_ram_bytes: Some(avail_5_4g),
+            },
+            // 32 GiB host with 2 GiB available (<10%)
+            ExecEnvironmentSnapshot {
+                systemd: crate::service::ExecSystemdSnapshot {
+                    probe_ok: true,
+                    slice_memory_bytes: Some(128 * 1024 * 1024),
+                    live_scopes: Vec::new(),
+                },
+                host_total_ram_bytes: Some(total_32g),
+                host_available_ram_bytes: Some(2 * 1024 * 1024 * 1024),
+            },
+            // High slice memory (>=75%, >=100%) + critically low available RAM (100 MiB, 0 B)
+            ExecEnvironmentSnapshot {
+                systemd: crate::service::ExecSystemdSnapshot {
+                    probe_ok: true,
+                    slice_memory_bytes: Some(total_10g * 75 / 100),
+                    live_scopes: Vec::new(),
+                },
+                host_total_ram_bytes: Some(total_10g),
+                host_available_ram_bytes: Some(100 * 1024 * 1024),
+            },
+            ExecEnvironmentSnapshot {
+                systemd: crate::service::ExecSystemdSnapshot {
+                    probe_ok: true,
+                    slice_memory_bytes: Some(total_10g + 1024),
+                    live_scopes: Vec::new(),
+                },
+                host_total_ram_bytes: Some(total_10g),
+                host_available_ram_bytes: Some(0),
+            },
+            // Edge total RAM values (Some(0) / None)
+            ExecEnvironmentSnapshot {
+                systemd: crate::service::ExecSystemdSnapshot {
+                    probe_ok: true,
+                    slice_memory_bytes: Some(1024 * 1024),
+                    live_scopes: Vec::new(),
+                },
+                host_total_ram_bytes: Some(0),
+                host_available_ram_bytes: Some(0),
+            },
+            ExecEnvironmentSnapshot {
+                systemd: crate::service::ExecSystemdSnapshot {
+                    probe_ok: true,
+                    slice_memory_bytes: None,
+                    live_scopes: Vec::new(),
+                },
+                host_total_ram_bytes: None,
+                host_available_ram_bytes: None,
+            },
+        ] {
+            assert_eq!(evaluate_exec_admission(0, 0, true, &snap), Ok(()));
+        }
+
+        // Concurrency, scope-cap, and probe-fail limits remain enforced even under extreme memory pressure.
+        let low_mem_snap = ExecEnvironmentSnapshot {
             systemd: crate::service::ExecSystemdSnapshot {
                 probe_ok: true,
-                slice_memory_bytes: Some(total_10g * 74 / 100),
+                slice_memory_bytes: Some(total_10g * 90 / 100),
                 live_scopes: Vec::new(),
             },
             host_total_ram_bytes: Some(total_10g),
-            host_available_ram_bytes: Some(4 * 1024 * 1024 * 1024),
+            host_available_ram_bytes: Some(100 * 1024 * 1024),
         };
-        assert!(evaluate_exec_admission(0, 0, true, &snap_74).is_ok());
+        assert_eq!(
+            evaluate_exec_admission(MAX_CONCURRENT_EXEC, 0, true, &low_mem_snap),
+            Err(ExecAdmissionError::Busy)
+        );
+        assert_eq!(
+            evaluate_exec_admission(0, MAX_LIVE_EXEC_SCOPES, true, &low_mem_snap),
+            Err(ExecAdmissionError::WorkloadLimitExceeded {
+                live_count: MAX_LIVE_EXEC_SCOPES,
+                limit: MAX_LIVE_EXEC_SCOPES,
+            })
+        );
+        let probe_fail_low_mem_snap = ExecEnvironmentSnapshot {
+            systemd: crate::service::ExecSystemdSnapshot {
+                probe_ok: false,
+                ..low_mem_snap.systemd.clone()
+            },
+            ..low_mem_snap
+        };
+        assert_eq!(
+            evaluate_exec_admission(0, 0, true, &probe_fail_low_mem_snap),
+            Err(ExecAdmissionError::ProbeFailed)
+        );
 
-        // Slice memory >= 75% of host total triggers exec_memory_limit_exceeded (even below 80% hard cap).
-        let worker_slice_mem =
+        // End-to-end dispatch succeeds when 64 GiB host has 5.4 GiB available.
+        let worker_64g_5_4g =
             MachineExecWorker::with_test_admission_for_test(TestAdmissionOverride {
                 snapshot: crate::service::ExecSystemdSnapshot {
                     probe_ok: true,
-                    slice_memory_bytes: Some(total_10g * 75 / 100),
+                    slice_memory_bytes: Some(512 * 1024 * 1024),
+                    live_scopes: Vec::new(),
+                },
+                host_total_ram_bytes: Some(total_64g),
+                host_available_ram_bytes: Some(avail_5_4g),
+                ..Default::default()
+            });
+        let (tx_64g, mut rx_64g) = mpsc::unbounded_channel();
+        worker_64g_5_4g
+            .dispatch(
+                json!({
+                    "type": "machine.exec",
+                    "correlationId": "mem-64g-5g4-allow",
+                    "shell": default_shell(),
+                    "command": "echo admitted_64g_5g4",
+                }),
+                tx_64g,
+                auth_rx.clone(),
+            )
+            .await;
+        let msg_64g = tokio::time::timeout(Duration::from_secs(10), async {
+            while let Some(msg) = rx_64g.recv().await {
+                if msg["type"] == "machine.exec_result" && msg["correlationId"] == "mem-64g-5g4-allow" {
+                    return msg;
+                }
+            }
+            panic!("missing exec_result for mem-64g-5g4-allow");
+        })
+        .await
+        .expect("64g low-avail dispatch result");
+        assert_eq!(msg_64g["ok"], true, "msg={msg_64g:?}");
+
+        // End-to-end dispatch also succeeds when slice_memory >= 75% and host available is 100 MiB.
+        let worker_extreme_low =
+            MachineExecWorker::with_test_admission_for_test(TestAdmissionOverride {
+                snapshot: crate::service::ExecSystemdSnapshot {
+                    probe_ok: true,
+                    slice_memory_bytes: Some(total_10g * 85 / 100),
                     live_scopes: vec![crate::service::LiveSystemdExecScope {
                         unit: "imcodes-exec-hog.scope".to_string(),
                         active_state: "active".to_string(),
@@ -3529,90 +3614,33 @@ mod tests {
                     }],
                 },
                 host_total_ram_bytes: Some(total_10g),
-                host_available_ram_bytes: Some(4 * 1024 * 1024 * 1024),
+                host_available_ram_bytes: Some(100 * 1024 * 1024),
                 ..Default::default()
             });
-        let (tx_sm, mut rx_sm) = mpsc::unbounded_channel();
-        worker_slice_mem
+        let (tx_low, mut rx_low) = mpsc::unbounded_channel();
+        worker_extreme_low
             .dispatch(
                 json!({
                     "type": "machine.exec",
-                    "correlationId": "mem-slice-reject",
+                    "correlationId": "mem-100m-slice85-allow",
                     "shell": default_shell(),
-                    "command": "echo nope",
+                    "command": "echo admitted_100m",
                 }),
-                tx_sm,
-                auth_rx.clone(),
-            )
-            .await;
-        let sm_msg = rx_sm.recv().await.expect("slice memory rejection");
-        assert_eq!(sm_msg["ok"], false);
-        assert!(sm_msg["error"]
-            .as_str()
-            .unwrap()
-            .starts_with("exec_memory_limit_exceeded:"));
-        assert!(sm_msg["error"].as_str().unwrap().contains("limit 75%"));
-        assert!(sm_msg["error"]
-            .as_str()
-            .unwrap()
-            .contains("imcodes-exec-hog.scope"));
-        assert!(!sm_msg["stderr"].as_str().unwrap().contains("slice_secret_key"));
-
-        // Large host (32 GiB): 10% threshold = 3.2 GiB -> 2 GiB available MUST reject (no 1 GiB cap); 4 GiB passes.
-        let total_32g = 32 * 1024 * 1024 * 1024u64;
-        assert_eq!(compute_host_min_available_ram_bytes(total_32g), total_32g / 10);
-        assert_eq!(
-            compute_host_min_available_ram_bytes(1024 * 1024 * 1024),
-            EXEC_MEMORY_MIN_AVAILABLE_FLOOR_BYTES
-        );
-        let snap_32g_pass = ExecEnvironmentSnapshot {
-            systemd: crate::service::ExecSystemdSnapshot {
-                probe_ok: true,
-                slice_memory_bytes: Some(512 * 1024 * 1024),
-                live_scopes: Vec::new(),
-            },
-            host_total_ram_bytes: Some(total_32g),
-            host_available_ram_bytes: Some(4 * 1024 * 1024 * 1024),
-        };
-        assert!(evaluate_exec_admission(0, 0, true, &snap_32g_pass).is_ok());
-
-        let worker_host_mem =
-            MachineExecWorker::with_test_admission_for_test(TestAdmissionOverride {
-                snapshot: crate::service::ExecSystemdSnapshot {
-                    probe_ok: true,
-                    slice_memory_bytes: Some(128 * 1024 * 1024),
-                    live_scopes: vec![crate::service::LiveSystemdExecScope {
-                        unit: "imcodes-exec-availhog.scope".to_string(),
-                        active_state: "active".to_string(),
-                        main_pid: Some(5151),
-                        memory_bytes: Some(256 * 1024 * 1024),
-                        description: "mem_hog --token=avail_secret".to_string(),
-                    }],
-                },
-                host_total_ram_bytes: Some(total_32g),
-                host_available_ram_bytes: Some(2 * 1024 * 1024 * 1024),
-                ..Default::default()
-            });
-        let (tx_hm, mut rx_hm) = mpsc::unbounded_channel();
-        worker_host_mem
-            .dispatch(
-                json!({
-                    "type": "machine.exec",
-                    "correlationId": "mem-avail-reject",
-                    "shell": default_shell(),
-                    "command": "echo nope",
-                }),
-                tx_hm,
+                tx_low,
                 auth_rx,
             )
             .await;
-        let hm_msg = rx_hm.recv().await.expect("host available memory rejection");
-        assert_eq!(hm_msg["ok"], false);
-        assert!(hm_msg["error"]
-            .as_str()
-            .unwrap()
-            .starts_with("exec_memory_limit_exceeded:"));
-        assert!(!hm_msg["stderr"].as_str().unwrap().contains("avail_secret"));
+        let msg_low = tokio::time::timeout(Duration::from_secs(10), async {
+            while let Some(msg) = rx_low.recv().await {
+                if msg["type"] == "machine.exec_result" && msg["correlationId"] == "mem-100m-slice85-allow" {
+                    return msg;
+                }
+            }
+            panic!("missing exec_result for mem-100m-slice85-allow");
+        })
+        .await
+        .expect("100m low-avail dispatch result");
+        assert_eq!(msg_low["ok"], true, "msg={msg_low:?}");
     }
 
     #[tokio::test]
@@ -3661,6 +3689,9 @@ mod tests {
         assert_eq!(list_msg["ok"], true);
         assert_eq!(list_msg["liveScopeCount"], 16);
         assert_eq!(list_msg["maxLiveScopes"], 16);
+        assert_eq!(list_msg["sliceMemoryBytes"], 9 * 1024 * 1024 * 1024u64);
+        assert_eq!(list_msg["hostTotalRamBytes"], 10 * 1024 * 1024 * 1024u64);
+        assert_eq!(list_msg["hostAvailableRamBytes"], 100 * 1024 * 1024u64);
         let workloads = list_msg["workloads"].as_array().unwrap();
         assert_eq!(workloads.len(), 16);
         assert_eq!(workloads[0]["unit"], "imcodes-exec-sat_15.scope");
