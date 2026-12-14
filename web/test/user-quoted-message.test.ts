@@ -7,6 +7,7 @@ describe('splitLeadingUserQuotes', () => {
     expect(res).toEqual({
       quotes: ['quoted text'],
       body: 'my actual reply',
+      replyBody: 'my actual reply',
     });
   });
 
@@ -15,6 +16,7 @@ describe('splitLeadingUserQuotes', () => {
     expect(res).toEqual({
       quotes: ['line one\n\nline three'],
       body: 'actual reply',
+      replyBody: 'actual reply',
     });
   });
 
@@ -23,6 +25,7 @@ describe('splitLeadingUserQuotes', () => {
     expect(res).toEqual({
       quotes: ['first quote\nline 2', 'second quote'],
       body: 'my message',
+      replyBody: 'my message',
     });
   });
 
@@ -31,6 +34,7 @@ describe('splitLeadingUserQuotes', () => {
     expect(res).toEqual({
       quotes: ['quoted line 1\nquoted line 2'],
       body: 'reply immediately',
+      replyBody: 'reply immediately',
     });
   });
 
@@ -39,31 +43,58 @@ describe('splitLeadingUserQuotes', () => {
     expect(res).toEqual({
       quotes: ['> nested inner\nouter line'],
       body: 'follow-up',
+      replyBody: 'follow-up',
     });
     expect(extractQuoteSummaryLine(res.quotes)).toBe('nested inner');
   });
 
-  it('handles leading #N:(path) image attachment tags before quoted text', () => {
+  it('handles leading #N:(path) image attachment tags before quoted text and exposes untagged replyBody', () => {
     const res = splitLeadingUserQuotes(
       '#1:(/Users/dev/img(1).png) #2:(/Users/dev/two.jpg) > quoted context\n\nlook at these images',
     );
     expect(res).toEqual({
       quotes: ['quoted context'],
       body: '#1:(/Users/dev/img(1).png) #2:(/Users/dev/two.jpg) look at these images',
+      replyBody: 'look at these images',
     });
   });
 
-  it('leaves quote-only messages unsplit so the bubble is never empty', () => {
+  it('leaves quote-only messages unsplit even when they contain literal escaped \\n or \\r\\n', () => {
     const quoteOnly = '> only quoted content\n> line two';
     expect(splitLeadingUserQuotes(quoteOnly)).toEqual({
       quotes: [],
       body: quoteOnly,
+      replyBody: quoteOnly,
+    });
+
+    const quoteOnlyEscapedLf = String.raw`> only quoted \n text`;
+    expect(splitLeadingUserQuotes(quoteOnlyEscapedLf)).toEqual({
+      quotes: [],
+      body: quoteOnlyEscapedLf,
+      replyBody: quoteOnlyEscapedLf,
+    });
+
+    const quoteOnlyEscapedCrLf = String.raw`> only quoted \r\n text`;
+    expect(splitLeadingUserQuotes(quoteOnlyEscapedCrLf)).toEqual({
+      quotes: [],
+      body: quoteOnlyEscapedCrLf,
+      replyBody: quoteOnlyEscapedCrLf,
     });
 
     const quoteWithTrailingBlank = '> only quoted\n\n   ';
     expect(splitLeadingUserQuotes(quoteWithTrailingBlank)).toEqual({
       quotes: [],
       body: quoteWithTrailingBlank,
+      replyBody: quoteWithTrailingBlank,
+    });
+  });
+
+  it('keeps literal escaped \\n and \\r\\n inside quotes without leaking the tail into replyBody', () => {
+    const msg = `${String.raw`> quoted \n tail \r\n end`}\n\nmy reply`;
+    expect(splitLeadingUserQuotes(msg)).toEqual({
+      quotes: [String.raw`quoted \n tail \r\n end`],
+      body: 'my reply',
+      replyBody: 'my reply',
     });
   });
 
@@ -72,12 +103,14 @@ describe('splitLeadingUserQuotes', () => {
     expect(splitLeadingUserQuotes(midQuote)).toEqual({
       quotes: [],
       body: midQuote,
+      replyBody: midQuote,
     });
 
     const comparison = 'a > b is true';
     expect(splitLeadingUserQuotes(comparison)).toEqual({
       quotes: [],
       body: comparison,
+      replyBody: comparison,
     });
   });
 
@@ -86,6 +119,7 @@ describe('splitLeadingUserQuotes', () => {
     expect(splitLeadingUserQuotes(emptyQuote)).toEqual({
       quotes: [],
       body: emptyQuote,
+      replyBody: emptyQuote,
     });
   });
 
@@ -94,6 +128,7 @@ describe('splitLeadingUserQuotes', () => {
     expect(res).toEqual({
       quotes: ['line 1\nline 2'],
       body: 'reply line',
+      replyBody: 'reply line',
     });
   });
 
@@ -102,6 +137,7 @@ describe('splitLeadingUserQuotes', () => {
     expect(res).toEqual({
       quotes: ['leading quote'],
       body: 'my reply\n\n> inline comparison',
+      replyBody: 'my reply\n\n> inline comparison',
     });
   });
 });

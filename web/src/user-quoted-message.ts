@@ -1,8 +1,12 @@
+import { findTaggedAttachmentCloseParen } from './tagged-attachment.js';
+
 export interface SplitLeadingUserQuotesResult {
   /** Leading quoted blocks with outer `> ` markers stripped, or empty when not split. */
   quotes: string[];
-  /** Actual message body (retaining any leading `#N:(path)` attachment tags). */
+  /** Actual message body (retaining any leading `#N:(path)` attachment tags for bubble media hoisting). */
   body: string;
+  /** Actual reply body without re-attached leading `#N:(path)` tags (for compact pinned preview). */
+  replyBody: string;
 }
 
 const QUOTE_LINE_RE = /^>(?:\s?(.*))?$/;
@@ -24,21 +28,7 @@ function consumeLeadingAttachmentTags(text: string): { tags: string[]; restStart
 
     const tagStart = pos;
     const innerStart = tagStart + match[0].length;
-    let parenDepth = 1;
-    let closeIdx = -1;
-    for (let i = innerStart; i < text.length; i += 1) {
-      const ch = text[i];
-      if (ch === '\r' || ch === '\n') break;
-      if (ch === '(') {
-        parenDepth += 1;
-      } else if (ch === ')') {
-        parenDepth -= 1;
-        if (parenDepth === 0) {
-          closeIdx = i;
-          break;
-        }
-      }
-    }
+    const closeIdx = findTaggedAttachmentCloseParen(text, innerStart);
     if (closeIdx < 0) break;
 
     const inner = text.slice(innerStart, closeIdx);
@@ -61,20 +51,21 @@ function consumeLeadingAttachmentTags(text: string): { tags: string[]; restStart
  * Split one or more leading Markdown blockquote blocks (`> ...`) from the user's
  * actual reply body.
  *
- * Returns `{ quotes: [], body: text }` whenever there is no leading quote block,
- * when the quote is empty, or when there is no non-empty body following the quote
- * (quote-only messages stay directly visible instead of collapsing to nothing).
+ * Returns `{ quotes: [], body: text, replyBody: text }` whenever there is no
+ * leading quote block, when the quote is empty, or when there is no non-empty
+ * body following the quote (quote-only messages stay directly visible instead
+ * of collapsing to nothing).
  */
 export function splitLeadingUserQuotes(text: string): SplitLeadingUserQuotesResult {
   if (!text || !text.trim()) {
-    return { quotes: [], body: text };
+    return { quotes: [], body: text, replyBody: text };
   }
 
   const normalized = text.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
   const { tags: leadingTags, restStart } = consumeLeadingAttachmentTags(normalized);
   const rest = normalized.slice(restStart);
   if (!rest.startsWith('>')) {
-    return { quotes: [], body: text };
+    return { quotes: [], body: text, replyBody: text };
   }
 
   const lines = rest.split('\n');
@@ -119,11 +110,11 @@ export function splitLeadingUserQuotes(text: string): SplitLeadingUserQuotesResu
 
   const rawBody = lines.slice(i).join('\n');
   if (quotes.length === 0 || rawBody.trim().length === 0) {
-    return { quotes: [], body: text };
+    return { quotes: [], body: text, replyBody: text };
   }
 
   const body = leadingTags.length > 0 ? `${leadingTags.join(' ')} ${rawBody}` : rawBody;
-  return { quotes, body };
+  return { quotes, body, replyBody: rawBody };
 }
 
 /** Return the first meaningful single-line preview across parsed quote blocks. */

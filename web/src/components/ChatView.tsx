@@ -130,6 +130,7 @@ import { CHAT_MESSAGE_ORIGINS, classifyUserMessageOrigin } from '@shared/chat-me
 import { CollabMessageCard } from './CollabMessageCard.js';
 import { formatChatDateTime, resolveI18nLocale } from '../util/chat-datetime.js';
 import { renderedUserMessageExceedsLineLimit, useMessageLineFold } from '../util/message-fold.js';
+import { findTaggedAttachmentCloseParen } from '../tagged-attachment.js';
 import { extractQuoteSummaryLine, splitLeadingUserQuotes } from '../user-quoted-message.js';
 export { formatChatDateTime, renderedUserMessageExceedsLineLimit };
 import { TIMELINE_DELETE_ERROR_CODES } from '@shared/timeline-protocol.js';
@@ -3951,8 +3952,11 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
     const raw = lastSentUserMessage?.text ?? '';
     if (!raw) return '';
     const { prose } = parseDelegationProtocolMessage(raw);
-    const { body } = splitLeadingUserQuotes(prose);
-    return body;
+    const split = splitLeadingUserQuotes(prose);
+    if (split.quotes.length > 0) {
+      return parseTimelineDisplayText(split.replyBody);
+    }
+    return parseTimelineDisplayText(raw);
   }, [lastSentUserMessage?.text]);
   const pinnedPreviewText = recentMemoryProblemPreview ?? lastSentDisplayText;
   const pinnedCompactPreviewText = useMemo(() => {
@@ -9321,7 +9325,11 @@ const ChatEvent = memo(function ChatEvent({
           </div>
         );
       }
-      let userText = parseTimelineDisplayText(rawUserText);
+      const isHumanUser = origin === CHAT_MESSAGE_ORIGINS.USER;
+      // Defer parseTimelineDisplayText for human messages until after raw quote
+      // boundaries are split so literal `\n` / `\r\n` inside quotes cannot split
+      // quote-only messages or spill into the user's reply body.
+      let userText = isHumanUser ? rawUserText : parseTimelineDisplayText(rawUserText);
       const attachments = event.payload.attachments as Array<{ id?: string; originalName?: string; mime?: string; size?: number; daemonPath?: string }> | undefined;
       // Move the original reference to the badge's copy text when the badge
       // replaces it in the visible message.
@@ -10474,9 +10482,17 @@ function UserMessageText({
   const contentRef = useRef<HTMLDivElement>(null);
   const [quoteExpanded, setQuoteExpanded] = useState(false);
   const { prose, leadingSender, trailingReply } = parseDelegationProtocolMessage(text);
-  const { quotes, body: displayProse } = collapseLeadingQuotes
-    ? splitLeadingUserQuotes(prose)
-    : { quotes: [], body: prose };
+  let quotes: string[] = [];
+  let displayProse = prose;
+  if (collapseLeadingQuotes) {
+    const split = splitLeadingUserQuotes(prose);
+    if (split.quotes.length > 0) {
+      quotes = split.quotes.map((q) => parseTimelineDisplayText(q));
+      displayProse = parseTimelineDisplayText(split.body);
+    } else {
+      displayProse = parseTimelineDisplayText(prose);
+    }
+  }
   const quoteSummary = quotes.length > 0 ? extractQuoteSummaryLine(quotes) : '';
   const sharedRichOptions = {
     onPathClick,
@@ -10686,21 +10702,7 @@ function extractTaggedAttachmentSpans(
   while ((match = tagStartRe.exec(text)) !== null) {
     const tagStart = match.index;
     const innerStart = tagStart + match[0].length;
-    let parenDepth = 1;
-    let closeIdx = -1;
-    for (let i = innerStart; i < text.length; i += 1) {
-      const ch = text[i];
-      if (ch === '\r' || ch === '\n') break;
-      if (ch === '(') {
-        parenDepth += 1;
-      } else if (ch === ')') {
-        parenDepth -= 1;
-        if (parenDepth === 0) {
-          closeIdx = i;
-          break;
-        }
-      }
-    }
+    const closeIdx = findTaggedAttachmentCloseParen(text, innerStart);
     if (closeIdx < 0) {
       tagStartRe.lastIndex = tagStart + 1;
       continue;

@@ -299,6 +299,90 @@ describe('ChatView — collapsed quoted user messages', () => {
     expect(bannerText).toBe('real user question');
   });
 
+  it('keeps quote-only messages with literal \\n and \\r\\n uncollapsed in both bubble and pinned preview', async () => {
+    vi.stubGlobal('IntersectionObserver', FakeIntersectionObserver as unknown as typeof IntersectionObserver);
+    const quoteOnlyEscaped = String.raw`> only quoted \n middle \r\n tail`;
+    const events = [
+      makeUserEvent({ text: quoteOnlyEscaped }, 1000),
+      makeAssistantEvent('Ack.', 2000),
+    ];
+    const { container } = render(
+      <ChatView events={events} loading={false} hasOlderHistory={false} sessionId="deck_quote_test" />,
+    );
+
+    expect(container.querySelector('.chat-user-quote-card')).toBeNull();
+    const foldContent = container.querySelector('.chat-user-message-fold-content');
+    expect(foldContent?.textContent).toBe('> only quoted \n middle \n tail');
+
+    await waitFor(() => expect(ioInstances.length).toBeGreaterThan(0));
+    act(() => {
+      ioInstances[ioInstances.length - 1]!.fire([{
+        isIntersecting: false,
+        boundingClientRect: { bottom: -10, top: -30, height: 20, width: 100, left: 0, right: 100 } as DOMRectReadOnly,
+        rootBounds: { top: 0, bottom: 500, height: 500, width: 500, left: 0, right: 500 } as DOMRectReadOnly,
+      }]);
+    });
+    expect(container.querySelector('.chat-pinned-last-sent-text')?.textContent).toBe('> only quoted middle tail');
+  });
+
+  it('keeps literal \\n and \\r\\n inside collapsed quotes without leaking quote tails into the reply body', () => {
+    const text = `${String.raw`> quoted \n tail \r\n end`}\n\nmy actual reply`;
+    const { container } = render(
+      <ChatView events={[makeUserEvent({ text })]} loading={false} hasOlderHistory={false} sessionId="deck_quote_test" />,
+    );
+
+    const toggle = container.querySelector('.chat-user-quote-toggle') as HTMLButtonElement;
+    expect(toggle).toBeTruthy();
+    expect(container.querySelector('.chat-user-message-fold-content')?.textContent).toBe('my actual reply');
+
+    fireEvent.click(toggle);
+    const quoteBlock = container.querySelector('.chat-user-quote-block');
+    expect(quoteBlock?.textContent).toBe('quoted \n tail \n end');
+  });
+
+  it('surfaces the actual reply in the sticky pinned preview even when leading #N:(path) prefixes exceed 180 chars', async () => {
+    vi.stubGlobal('IntersectionObserver', FakeIntersectionObserver as unknown as typeof IntersectionObserver);
+    const ws = {
+      fsReadFile: vi.fn(() => 'read-image-preview'),
+      onMessage: vi.fn(() => () => undefined),
+    };
+    const longPath1 = `/Users/example/${'a'.repeat(90)}/one.png`;
+    const longPath2 = `/Users/example/${'b'.repeat(90)}/two.png`;
+    const text = `#1:(${longPath1}) #2:(${longPath2}) > normal quote\n\nmy reply`;
+    const events = [
+      makeUserEvent({ text }, 1000),
+      makeAssistantEvent('Got it.', 2000),
+    ];
+    const { container } = render(
+      <ChatView
+        events={events}
+        loading={false}
+        hasOlderHistory={false}
+        sessionId="deck_quote_test"
+        serverId="srv-1"
+        ws={ws as any}
+        onPreviewFile={vi.fn()}
+      />,
+    );
+
+    // Bubble keeps hoisted image previews + collapsed quote + actual reply
+    expect(container.querySelectorAll('.chat-user-media-pane .chat-local-image-preview')).toHaveLength(2);
+    expect(container.querySelector('.chat-user-quote-card')).toBeTruthy();
+    expect(container.querySelector('.chat-user-text-pane')?.textContent?.trim()).toBe('my reply');
+
+    await waitFor(() => expect(ioInstances.length).toBeGreaterThan(0));
+    act(() => {
+      ioInstances[ioInstances.length - 1]!.fire([{
+        isIntersecting: false,
+        boundingClientRect: { bottom: -10, top: -30, height: 20, width: 100, left: 0, right: 100 } as DOMRectReadOnly,
+        rootBounds: { top: 0, bottom: 500, height: 500, width: 500, left: 0, right: 500 } as DOMRectReadOnly,
+      }]);
+    });
+
+    const bannerText = container.querySelector('.chat-pinned-last-sent-text')?.textContent;
+    expect(bannerText).toBe('my reply');
+  });
+
   it('keeps quote card styles overflow-safe, copy-ignored, and defines translations in all 7 locales', async () => {
     const cssPath = join(__dirname, '..', '..', 'src', 'styles.css');
     const css = readFileSync(cssPath, 'utf8');
