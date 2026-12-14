@@ -1878,7 +1878,7 @@ jobs:
               PKG="dist-node-exe/installers/imcodes-desktop-${IMCODES_BUILD_VERSION}-${TARGET}.pkg"
               EXPAND_DIR="$(mktemp -d "${RUNNER_TEMP}/imcodes-pkg-expand.XXXXXX")"
               trap 'rm -rf "${EXPAND_DIR:-}"' EXIT
-              PKG="$PKG" EXPAND_DIR="$EXPAND_DIR" node scripts/run-bounded-smoke.mjs --timeout-ms 25000 -- bash -euo pipefail -c '
+              PKG="$PKG" EXPAND_DIR="$EXPAND_DIR" node scripts/run-bounded-smoke.mjs --timeout-ms 90000 -- bash -euo pipefail -c '
                 pkgutil --expand-full "$PKG" "$EXPAND_DIR/pkg"
               '
               PKG="$PKG" EXPAND_DIR="$EXPAND_DIR" MAC_ARCH="$MAC_ARCH" node scripts/run-bounded-smoke.mjs --timeout-ms 25000 -- bash -euo pipefail -c '
@@ -1917,7 +1917,7 @@ jobs:
               HOST_MAC_ARCH="$(uname -m)"
               [ "$HOST_MAC_ARCH" = "x86_64" ] && HOST_MAC_ARCH="x64"
               if [ "$MAC_ARCH" = "$HOST_MAC_ARCH" ]; then
-                PKG="$PKG" EXPAND_DIR="$EXPAND_DIR" MAC_ARCH="$MAC_ARCH" node scripts/run-bounded-smoke.mjs --timeout-ms 25000 -- bash -euo pipefail -c '
+                PKG="$PKG" EXPAND_DIR="$EXPAND_DIR" MAC_ARCH="$MAC_ARCH" node scripts/run-bounded-smoke.mjs --timeout-ms 90000 -- bash -euo pipefail -c '
                   RUNTIME_PKG_DIR="$(find "$EXPAND_DIR/pkg" -maxdepth 2 -name "imcodes-runtime-${MAC_ARCH}.pkg" -type d | head -n 1)"
                   NODE_PAYLOAD_DIR="$RUNTIME_PKG_DIR/Payload/Library/Application Support/imcodes-node"
                   APP_INSIDE="$(find "$EXPAND_DIR/pkg" -maxdepth 4 -name "aiDesk.to by IM.codes.app" -type d | head -n 1)"

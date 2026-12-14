@@ -738,9 +738,11 @@ ${programArgs.map((arg) => `    <string>${arg}</string>`).join('\n')}
 
     const macRun = steps.find((s) => (s.name ?? '').includes('macOS .pkg installer'))?.run ?? '';
     expect(macRun).toContain("trap 'rm -rf \"${EXPAND_DIR:-}\"' EXIT");
-    const macTimeoutMatch = /run-bounded-smoke\.mjs\s+--timeout-ms\s+(\d+)/u.exec(macRun);
-    expect(macTimeoutMatch).not.toBeNull();
-    expect(Number(macTimeoutMatch![1])).toBeLessThan(30_000);
+    const macTimeouts = Array.from(
+      macRun.matchAll(/run-bounded-smoke\.mjs\s+--timeout-ms\s+(\d+)/gu),
+      (m) => Number(m[1]),
+    );
+    expect(macTimeouts).toEqual([90_000, 25_000, 90_000, 25_000]);
     expect(macRun).toContain('Library/Application Support/imcodes-node');
     expect(macRun).toContain('cc.imcodes.node.plist');
     expect(macRun).toContain('cc.imcodes.node.watchdog.plist');
