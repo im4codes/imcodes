@@ -13,5 +13,7 @@ By submitting a pull request, patch, issue comment containing code, or other con
 
 ## Before Opening a PR
 
+- Follow the repository architecture, shared-module, and i18n conventions in [CLAUDE.md](CLAUDE.md).
 - Run `npm run lint -- --quiet`, `npm run typecheck`, and the relevant test suites for the areas you changed.
+- When touching subprojects, also run typecheck and tests in each affected package (`server/`, `web/`, `apps/pc-app/`, and `cargo test --workspace` for `crates/imcodes-edge/`).
 - Do not include API keys, tokens, credentials, or private machine identifiers in commits.
