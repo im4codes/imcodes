@@ -36,7 +36,7 @@ import {
 import { getTransportQueueStore, resetTransportQueueStoreForTests } from './transport-queue-store.js';
 import type { QueueRecipientIdentity } from './transport-queue-store.js';
 import type { ProviderActiveTurnDeliveryKind } from '../agent/transport-provider.js';
-import { captureTurnAuthorityFence } from './shared-machine-authority-context.js';
+import { captureTurnAuthorityFence, notifyRootTreeBusyReleased } from './shared-machine-authority-context.js';
 
 /** Queued entry age limit. Matches hook-server.ts QUEUE_EXPIRY_MS (5 minutes). */
 export const RESEND_EXPIRY_MS = 5 * 60 * 1000;
@@ -87,6 +87,8 @@ export interface ResendEntry {
   commandId: string;
   /** Stable queue identity. Command ids are receipts only and never queue authority ids. */
   clientMessageId?: string;
+  /** Cross-server collaboration messageId awaiting provider admission before ACK/seen commit. */
+  collabMessageId?: string;
   /** Attachment refs at enqueue time. Not resolved lazily — we do not re-walk the store. */
   attachments?: TransportAttachment[];
   /** Server-authored share actor for attribution only; never injected into provider prompts. */
@@ -136,6 +138,74 @@ const queues = new Map<string, ResendEntry[]>();
 let resendScrubGeneration = 0;
 const inFlightDrainedBatches = new Set<ResendEntry[]>();
 const queueSpaceListeners = new Set<(sessionName: string) => void>();
+const pendingCollabQueueEntries = new Map<string, string>();
+
+export interface CollabResendLifecycleHooks {
+  onAdmitted?: (collabMessageId: string, sessionName: string) => void;
+  onCancelled?: (collabMessageId: string, sessionName: string, reason: string) => void;
+  onScrubbed?: (collabMessageId: string, sessionName: string) => void;
+}
+
+let collabResendHooks: CollabResendLifecycleHooks | null = null;
+
+export function setCollabResendLifecycleHooks(hooks: CollabResendLifecycleHooks | null): void {
+  collabResendHooks = hooks;
+}
+
+export function hasPendingCollabQueueDelivery(collabMessageId: string): boolean {
+  return pendingCollabQueueEntries.has(collabMessageId);
+}
+
+export function notifyCollabResendAdmitted(collabMessageId: string, sessionName?: string): void {
+  const mappedSession = pendingCollabQueueEntries.get(collabMessageId);
+  if (mappedSession === undefined) return;
+  pendingCollabQueueEntries.delete(collabMessageId);
+  const resolvedSession = sessionName || mappedSession;
+  try {
+    collabResendHooks?.onAdmitted?.(collabMessageId, resolvedSession);
+  } catch (err) {
+    logger.warn({ err, collabMessageId, sessionName: resolvedSession }, 'collab resend onAdmitted hook threw');
+  }
+}
+
+export function notifyCollabResendCancelled(collabMessageId: string, sessionName: string, reason: string): void {
+  const mappedSession = pendingCollabQueueEntries.get(collabMessageId);
+  if (mappedSession === undefined) return;
+  pendingCollabQueueEntries.delete(collabMessageId);
+  const resolvedSession = sessionName || mappedSession;
+  try {
+    collabResendHooks?.onCancelled?.(collabMessageId, resolvedSession, reason);
+  } catch (err) {
+    logger.warn({ err, collabMessageId, sessionName: resolvedSession, reason }, 'collab resend onCancelled hook threw');
+  }
+}
+
+export function notifyCollabResendScrubbed(collabMessageId: string, sessionName: string): void {
+  pendingCollabQueueEntries.delete(collabMessageId);
+  try {
+    collabResendHooks?.onScrubbed?.(collabMessageId, sessionName);
+  } catch (err) {
+    logger.warn({ err, collabMessageId, sessionName }, 'collab resend onScrubbed hook threw');
+  }
+}
+
+export function hasPendingAuthorityResendForRoot(
+  rootSessionName: string,
+  resolveRoot: (sessionName: string) => string,
+): boolean {
+  for (const [sessionName, list] of queues.entries()) {
+    if (resolveRoot(sessionName) !== rootSessionName) continue;
+    if (list.some((entry) => Boolean(
+      entry.collabMessageId
+      || entry.sharedActor
+      || entry.sharedMachineAuthority
+      || entry.ownerMachineAuthority,
+    ))) {
+      return true;
+    }
+  }
+  return false;
+}
 
 /**
  * Subscribe to notifications fired when queued resend entries are removed or
@@ -271,6 +341,7 @@ function enqueueResendInternal(
   };
   const privateMaterialJson = JSON.stringify({
     clientMessageId: normalizedEntry.clientMessageId,
+    ...(normalizedEntry.collabMessageId ? { collabMessageId: normalizedEntry.collabMessageId } : {}),
     text: normalizedEntry.text,
     ...(normalizedEntry.providerText != null ? { providerText: normalizedEntry.providerText } : {}),
     ...(normalizedEntry.aliasAudit ? { aliasAudit: normalizedEntry.aliasAudit } : {}),
@@ -525,6 +596,9 @@ function enqueueResendInternal(
     if (idx >= 0) {
       const [removed] = list.splice(idx, 1);
       droppedOldest = true;
+      if (removed?.collabMessageId) {
+        notifyCollabResendCancelled(removed.collabMessageId, sessionName, 'evicted');
+      }
       logger.warn(
         { sessionName, droppedCommandId: removed?.commandId, size: list.length + 1 },
         'transport resend queue full — dropped oldest entry',
@@ -535,6 +609,9 @@ function enqueueResendInternal(
     if (evictIdx >= 0) {
       const [removed] = list.splice(evictIdx, 1);
       droppedOldest = true;
+      if (removed?.collabMessageId) {
+        notifyCollabResendCancelled(removed.collabMessageId, sessionName, 'evicted');
+      }
       logger.warn(
         { sessionName, droppedCommandId: removed?.commandId, size: list.length + 1 },
         'transport resend queue full — dropped oldest entry',
@@ -543,6 +620,9 @@ function enqueueResendInternal(
   }
   list.push(normalizedEntry);
   queues.set(sessionName, list);
+  if (normalizedEntry.collabMessageId) {
+    pendingCollabQueueEntries.set(normalizedEntry.collabMessageId, sessionName);
+  }
   return { accepted: true, droppedOldest, pendingVersion: queueSnapshot.pendingMessageVersion, queueSnapshot, ...(dropSnapshot ? { dropSnapshot } : {}) };
 }
 
@@ -585,8 +665,45 @@ export function getResendCount(sessionName: string): number {
  */
 export function scrubResendQueueTurnAuthorities(): void {
   resendScrubGeneration += 1;
-  for (const list of queues.values()) {
-    for (const entry of list) scrubResendEntryTurnAuthorities(entry);
+  for (const [sessionName, list] of queues.entries()) {
+    const kept: ResendEntry[] = [];
+    const droppedCollab: ResendEntry[] = [];
+    for (const entry of list) {
+      scrubResendEntryTurnAuthorities(entry);
+      if (entry.collabMessageId) {
+        droppedCollab.push(entry);
+      } else {
+        kept.push(entry);
+      }
+    }
+    if (droppedCollab.length > 0) {
+      if (kept.length > 0) {
+        queues.set(sessionName, kept);
+      } else {
+        queues.delete(sessionName);
+      }
+      bumpTransportQueueRevision(sessionName);
+      for (const entry of droppedCollab) {
+        if (entry.clientMessageId) {
+          try {
+            getTransportQueueStore().drop(
+              sessionName,
+              entry.clientMessageId,
+              'user_cleared',
+              undefined,
+              entry.recipient ?? null,
+            );
+          } catch (err) {
+            logger.warn({ err, sessionName, commandId: entry.commandId }, 'transport queue sqlite drop failed for scrubbed collab resend entry');
+          }
+        }
+        if (entry.collabMessageId) {
+          notifyCollabResendScrubbed(entry.collabMessageId, sessionName);
+        }
+      }
+      notifyTransportQueueSpaceAvailable(sessionName);
+      notifyRootTreeBusyReleased(sessionName);
+    }
   }
   for (const batch of inFlightDrainedBatches) {
     for (const entry of batch) scrubResendEntryTurnAuthorities(entry);
@@ -611,6 +728,9 @@ export function expireResendEntries(sessionName: string, nowMs: number = Date.no
 
   let snapshot: QueueSnapshot | undefined;
   for (const entry of expiredEntries) {
+    if (entry.collabMessageId) {
+      notifyCollabResendCancelled(entry.collabMessageId, sessionName, 'expired');
+    }
     const clientMessageId = entry.clientMessageId;
     if (!clientMessageId) {
       logger.warn({ sessionName, commandId: entry.commandId }, 'transport queue mark expired skipped for resend entry without clientMessageId');
@@ -627,6 +747,7 @@ export function expireResendEntries(sessionName: string, nowMs: number = Date.no
     'transport resend expired stale entries before queue projection',
   );
   notifyTransportQueueSpaceAvailable(sessionName);
+  notifyRootTreeBusyReleased(sessionName);
   return snapshot;
 }
 
@@ -648,18 +769,28 @@ export function removeResendEntries(
   if (removed > 0) {
     for (const entry of list) {
       if (predicate(entry)) {
+        if (entry.collabMessageId) {
+          notifyCollabResendCancelled(entry.collabMessageId, sessionName, 'removed');
+        }
         if (!entry.clientMessageId) {
           logger.warn({ sessionName, commandId: entry.commandId }, 'transport queue drop skipped for resend entry without clientMessageId');
           continue;
         }
         try {
-          getTransportQueueStore().drop(sessionName, entry.clientMessageId, 'user_cleared');
+          getTransportQueueStore().drop(
+            sessionName,
+            entry.clientMessageId,
+            'user_cleared',
+            undefined,
+            entry.recipient ?? null,
+          );
         } catch (err) {
           logger.warn({ err, sessionName, commandId: entry.commandId }, 'transport queue sqlite drop failed for removed resend entry');
         }
       }
     }
     notifyTransportQueueSpaceAvailable(sessionName);
+    notifyRootTreeBusyReleased(sessionName);
   }
   return removed;
 }
@@ -691,8 +822,15 @@ export function clearResend(
   } catch (err) {
     logger.warn({ err, sessionName, reason }, 'transport queue sqlite clear failed for clearResend');
   }
+  const previousEntries = queues.get(sessionName) ?? [];
   queues.delete(sessionName);
+  for (const entry of previousEntries) {
+    if (entry.collabMessageId) {
+      notifyCollabResendCancelled(entry.collabMessageId, sessionName, String(reason));
+    }
+  }
   notifyTransportQueueSpaceAvailable(sessionName);
+  notifyRootTreeBusyReleased(sessionName);
   return snapshot;
 }
 
@@ -713,6 +851,7 @@ export function clearAllResend(): void {
     logger.warn({ err }, 'transport queue store unavailable for clearAllResend');
   }
   queues.clear();
+  pendingCollabQueueEntries.clear();
   clearAllTransportQueueRevisions();
   if (process.env.VITEST) resetTransportQueueStoreForTests();
 }
@@ -823,11 +962,15 @@ export async function drainResend(
   let dispatched = 0;
   let expiredCount = 0;
   let failedCount = 0;
+  let staleCount = 0;
   const retryEntries: ResendEntry[] = [];
   inFlightDrainedBatches.add(list);
   try {
     for (const entry of list) {
       if (now - entry.queuedAt > RESEND_EXPIRY_MS) {
+        if (entry.collabMessageId) {
+          notifyCollabResendCancelled(entry.collabMessageId, sessionName, 'expired');
+        }
         if (!entry.clientMessageId) {
           logger.warn({ sessionName, commandId: entry.commandId }, 'transport queue mark expired skipped for resend entry without clientMessageId');
           continue;
@@ -857,7 +1000,16 @@ export async function drainResend(
           logger.warn({ sessionName, commandId: entry.commandId, clientMessageId }, 'transport resend dispatch missing committed handoff ownership');
           continue;
         }
-        if (wasScrubbed()) scrubResendEntryTurnAuthorities(entry);
+        if (wasScrubbed()) {
+          scrubResendEntryTurnAuthorities(entry);
+          if (entry.collabMessageId) {
+            getTransportQueueStore().drop(sessionName, clientMessageId, 'user_cleared', now, recipient ?? entry.recipient ?? null);
+            handoffs.delete(clientMessageId);
+            staleCount += 1;
+            notifyCollabResendScrubbed(entry.collabMessageId, sessionName);
+            continue;
+          }
+        }
         // This is the only ownership transfer edge.  The durable row stays
         // handoff_inflight while the callback either delivers it directly or
         // stages it in the runtime under this exact capability.  Making the row
@@ -867,7 +1019,15 @@ export async function drainResend(
         if (dispatchResult === RESEND_DISPATCH_CONTROL.RETRY) {
           getTransportQueueStore().releaseHandoff(sessionName, handoffId, [clientMessageId]);
           handoffs.delete(clientMessageId);
-          if (wasScrubbed()) scrubResendEntryTurnAuthorities(entry);
+          if (wasScrubbed()) {
+            scrubResendEntryTurnAuthorities(entry);
+            if (entry.collabMessageId) {
+              getTransportQueueStore().drop(sessionName, clientMessageId, 'user_cleared', now, recipient ?? entry.recipient ?? null);
+              staleCount += 1;
+              notifyCollabResendScrubbed(entry.collabMessageId, sessionName);
+              continue;
+            }
+          }
           retryEntries.push(entry);
           continue;
         }
@@ -876,6 +1036,10 @@ export async function drainResend(
           // private material without creating a delivery tombstone/evidence.
           getTransportQueueStore().drop(sessionName, clientMessageId, 'user_cleared', now, recipient ?? null);
           handoffs.delete(clientMessageId);
+          staleCount += 1;
+          if (entry.collabMessageId) {
+            notifyCollabResendCancelled(entry.collabMessageId, sessionName, 'stale');
+          }
           continue;
         }
         if (dispatchResult !== 'queued' && dispatchResult !== 'appended') {
@@ -892,6 +1056,9 @@ export async function drainResend(
             logger.warn({ err, sessionName, commandId: entry.commandId }, 'transport queue sqlite finalizeSent failed for resend entry');
           }
         }
+        if (entry.collabMessageId && (dispatchResult === 'sent' || dispatchResult === 'appended')) {
+          notifyCollabResendAdmitted(entry.collabMessageId, sessionName);
+        }
         // queued/appended means the runtime now owns this exact lease; sent was
         // finalized above.  In either case the resend holder must never release
         // or rehydrate the row again.
@@ -905,6 +1072,9 @@ export async function drainResend(
         );
       } catch (err) {
         failedCount += 1;
+        if (entry.collabMessageId) {
+          notifyCollabResendCancelled(entry.collabMessageId, sessionName, 'dispatch_failed');
+        }
         const clientMessageId = entry.clientMessageId;
         if (!clientMessageId) {
           logger.warn({ err, sessionName, commandId: entry.commandId }, 'transport queue sqlite mark failed skipped for resend entry without clientMessageId');
@@ -951,8 +1121,9 @@ export async function drainResend(
       logger.warn({ err, sessionName, failedCount }, 'drainResend: onDispatchFailed callback threw');
     }
   }
-  if (dispatched > 0 || expiredCount > 0 || failedCount > 0) {
+  if (dispatched > 0 || expiredCount > 0 || failedCount > 0 || staleCount > 0) {
     notifyTransportQueueSpaceAvailable(sessionName);
+    notifyRootTreeBusyReleased(sessionName);
   }
   return dispatched;
 }

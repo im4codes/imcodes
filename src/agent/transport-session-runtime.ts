@@ -178,7 +178,12 @@ import type { QueueDeliveryFact, QueueDropReason, QueuePlacement, QueueSnapshot,
 import type { PeerAuditCompletedTurnEvidence } from '../../shared/peer-audit.js';
 import { getTransportContextBudgetMs, readBoundedTimeoutMs } from './transport-context-budget.js';
 import { withTimeoutOutcome } from '../util/timeout-outcome.js';
-import { RESEND_EXPIRY_MS } from '../daemon/transport-resend-queue.js';
+import {
+  notifyCollabResendCancelled,
+  notifyCollabResendScrubbed,
+  RESEND_EXPIRY_MS,
+} from '../daemon/transport-resend-queue.js';
+import { notifyRootTreeBusyReleased } from '../daemon/shared-machine-authority-context.js';
 import {
   clearPreEvaluatedParticipantToolDecisions,
   evaluateParticipantToolAccess,
@@ -187,6 +192,13 @@ import {
 import { getSession } from '../store/session-store.js';
 import { isAskQuestionToolName } from '../../shared/ask-question-normalize.js';
 import { MEMORY_MCP_PROVIDER_ID } from '../../shared/memory-ws.js';
+
+function extractCollabMessageIdFromSharedActor(sharedActor?: SharedActorEnvelope): string | undefined {
+  const actionId = sharedActor?.actionId;
+  return typeof actionId === 'string' && actionId.startsWith('collab-') && actionId.length > 'collab-'.length
+    ? actionId.slice('collab-'.length)
+    : undefined;
+}
 
 export { getTransportContextBudgetMs };
 import {
@@ -2296,7 +2308,32 @@ export class TransportSessionRuntime implements SessionRuntime {
   scrubTurnAuthorities(): void {
     this._turnAuthorityScrubGeneration += 1;
     for (const entry of this._activeDispatchEntries) this.scrubEntryTurnAuthorities(entry);
-    for (const entry of this._pendingMessages) this.scrubEntryTurnAuthorities(entry);
+    const keptPending: PendingTransportMessage[] = [];
+    const scrubbedCollabPending: Array<{ clientMessageId: string; collabMessageId: string }> = [];
+    for (const entry of this._pendingMessages) {
+      this.scrubEntryTurnAuthorities(entry);
+      const collabMessageId = extractCollabMessageIdFromSharedActor(entry.sharedActor);
+      if (collabMessageId) {
+        scrubbedCollabPending.push({ clientMessageId: entry.clientMessageId, collabMessageId });
+      } else {
+        keptPending.push(entry);
+      }
+    }
+    if (scrubbedCollabPending.length > 0) {
+      this._pendingMessages = keptPending;
+      this._pendingVersion++;
+      for (const item of scrubbedCollabPending) {
+        this._queuedViaRuntimeIds.delete(item.clientMessageId);
+        this._pendingAuthorityRetryAttempts.delete(item.clientMessageId);
+        try {
+          getTransportQueueStore().drop(this.sessionKey, item.clientMessageId, 'user_cleared', undefined, this.queueRecipient ?? null);
+        } catch (err) {
+          logger.warn({ err, sessionKey: this.sessionKey, clientMessageId: item.clientMessageId }, 'scrubTurnAuthorities: sqlite drop failed for scrubbed collab pending entry');
+        }
+        notifyCollabResendScrubbed(item.collabMessageId, this.sessionKey);
+      }
+      notifyRootTreeBusyReleased(this.sessionKey);
+    }
     for (const item of this._unacknowledgedActiveAppends) this.scrubEntryTurnAuthorities(item.entry);
     for (const batch of this._inFlightActiveAppends.values()) {
       for (const entry of batch) this.scrubEntryTurnAuthorities(entry);
@@ -2696,10 +2733,12 @@ export class TransportSessionRuntime implements SessionRuntime {
         if (store.hasDeliveryTombstone(this.sessionKey, clientMessageId)) continue; // already delivered
       } catch { /* treat missing tombstone table as "no tombstone" */ }
       let entry: PendingTransportMessage | null = null;
+      let materialCollabMessageId: string | undefined;
       try {
         const materialJson = store.readPrivateDispatchMaterial(this.sessionKey, clientMessageId, this.queueRecipient ?? null);
         if (materialJson) {
           const material = JSON.parse(materialJson) as {
+            collabMessageId?: unknown;
             text?: unknown;
             providerText?: unknown;
             aliasAudit?: unknown;
@@ -2727,6 +2766,9 @@ export class TransportSessionRuntime implements SessionRuntime {
             registeredSystemContract?: unknown;
             nonEvictable?: unknown;
           };
+          if (typeof material.collabMessageId === 'string' && material.collabMessageId.trim()) {
+            materialCollabMessageId = material.collabMessageId.trim();
+          }
           if (typeof material.text === 'string') {
             const rehydratedIssueSeq = typeof material.authorityIssueSeq === 'number'
               && Number.isFinite(material.authorityIssueSeq)
@@ -2810,6 +2852,16 @@ export class TransportSessionRuntime implements SessionRuntime {
           try { store.markMissingPrivateMaterialFailed(this.sessionKey, clientMessageId); } catch { /* best-effort */ }
           continue;
         }
+      }
+      const collabMsgId = materialCollabMessageId ?? extractCollabMessageIdFromSharedActor(entry.sharedActor);
+      if (collabMsgId && !entry.sharedMachineAuthority) {
+        try {
+          store.drop(this.sessionKey, clientMessageId, 'user_cleared', undefined, this.queueRecipient ?? null);
+        } catch (err) {
+          logger.warn({ err, sessionKey: this.sessionKey, clientMessageId }, 'rehydratePendingFromStore: failed dropping un-admitted scrubbed collab row');
+        }
+        notifyCollabResendScrubbed(collabMsgId, this.sessionKey);
+        continue;
       }
       this._queuedViaRuntimeIds.add(clientMessageId);
       recovered.push(entry);
@@ -5175,6 +5227,11 @@ export class TransportSessionRuntime implements SessionRuntime {
       logger.warn({ err, sessionKey: this.sessionKey, clientMessageId }, 'transport queue sqlite drop failed; preserving runtime-local removal');
     }
     this._pendingVersion++;
+    const removedCollabId = extractCollabMessageIdFromSharedActor(removed?.sharedActor);
+    if (removedCollabId) {
+      notifyCollabResendCancelled(removedCollabId, this.sessionKey, 'removed');
+      notifyRootTreeBusyReleased(this.sessionKey);
+    }
     this.emitQueueFailureEvent(clientMessageId, 'user_cleared', 'removed');
     return removed ?? null;
   }
@@ -5192,8 +5249,15 @@ export class TransportSessionRuntime implements SessionRuntime {
     }
     if (removed.length > 0) {
       this._pendingMessages = kept;
-      for (const entry of removed) this._pendingAuthorityRetryAttempts.delete(entry.clientMessageId);
+      for (const entry of removed) {
+        this._pendingAuthorityRetryAttempts.delete(entry.clientMessageId);
+        const collabMsgId = extractCollabMessageIdFromSharedActor(entry.sharedActor);
+        if (collabMsgId) {
+          notifyCollabResendCancelled(collabMsgId, this.sessionKey, 'removed');
+        }
+      }
       this._pendingVersion++;
+      notifyRootTreeBusyReleased(this.sessionKey);
     }
     return removed;
   }
@@ -5235,8 +5299,13 @@ export class TransportSessionRuntime implements SessionRuntime {
     }
     this._pendingVersion++;
     for (const entry of removed) {
+      const collabMsgId = extractCollabMessageIdFromSharedActor(entry.sharedActor);
+      if (collabMsgId) {
+        notifyCollabResendCancelled(collabMsgId, this.sessionKey, String(reason));
+      }
       this.emitQueueFailureEvent(entry.clientMessageId, reason, reason);
     }
+    notifyRootTreeBusyReleased(this.sessionKey);
     return removed;
   }
 

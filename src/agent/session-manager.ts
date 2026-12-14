@@ -163,7 +163,17 @@ import { getAgentVersion } from './agent-version.js';
 import { repoCache } from '../repo/cache.js';
 import { closeSingleSession, collectProjectCloseTargets, type CloseFailure, type CloseTreeResult } from './session-close.js';
 import { cleanupKnownTestTerminalSessions } from './startup-test-session-cleanup.js';
-import { clearResend, drainResend, getResendCount, getResendEntries, listFreshResendQueues, recipientFromSessionRecord, RESEND_DISPATCH_CONTROL } from '../daemon/transport-resend-queue.js';
+import {
+  clearResend,
+  drainResend,
+  getResendCount,
+  getResendEntries,
+  hasPendingAuthorityResendForRoot,
+  listFreshResendQueues,
+  notifyCollabResendAdmitted,
+  recipientFromSessionRecord,
+  RESEND_DISPATCH_CONTROL,
+} from '../daemon/transport-resend-queue.js';
 import { preserveTransportRuntimeQueuesToResend } from '../daemon/transport-resend-preservation.js';
 import { deliverTransportResendEntry } from './transport-resend-delivery.js';
 import { resolveTransportQueueEntryAdmission } from '../daemon/delegation-reply-task-liveness.js';
@@ -196,6 +206,8 @@ import {
   cleanupSessionSharedMachineAuthorityOnRemoval,
   markTreeSessionActive,
   markTreeSessionIdle,
+  registerQueuedTreeTurnProbe,
+  resolveDaemonRootSessionName,
 } from '../daemon/shared-machine-authority-context.js';
 import { SHARED_MACHINE_ACTIVITY_KIND } from '../../shared/shared-machine-authority.js';
 import { identityPromptHash } from '../util/identity-prompt-hash.js';
@@ -2189,6 +2201,16 @@ export async function relaunchSessionWithSettings(
 
 /** In-memory map of active transport session runtimes */
 const transportRuntimes = new Map<string, TransportSessionRuntime>();
+registerQueuedTreeTurnProbe((rootSessionName) => {
+  if (hasPendingAuthorityResendForRoot(rootSessionName, resolveDaemonRootSessionName)) {
+    return true;
+  }
+  for (const [candidateSessionName, rt] of transportRuntimes.entries()) {
+    if (resolveDaemonRootSessionName(candidateSessionName) !== rootSessionName) continue;
+    if (rt.sending || rt.pendingCount > 0) return true;
+  }
+  return false;
+});
 if (hasResolverExport('registerLiveTransportRuntimeLookup') && typeof identityResolver.registerLiveTransportRuntimeLookup === 'function') {
   identityResolver.registerLiveTransportRuntimeLookup(
     (name) => transportRuntimes.get(name),
@@ -2937,7 +2959,16 @@ function wireTransportCallbacks(
     upsertSession(next);
     emitSessionPersist(next, sessionName);
   };
-  runtime.onTurnAdmitted = (origins) => bindSdkTurnOriginsAuthority(sessionName, origins);
+  runtime.onTurnAdmitted = (origins) => {
+    const generation = bindSdkTurnOriginsAuthority(sessionName, origins);
+    for (const origin of origins) {
+      const actionId = origin.sharedActor?.actionId;
+      if (typeof actionId === 'string' && actionId.startsWith('collab-') && actionId.length > 'collab-'.length) {
+        notifyCollabResendAdmitted(actionId.slice('collab-'.length), sessionName);
+      }
+    }
+    return generation;
+  };
   runtime.onStatusChange = (status) => {
     // Emit assistant.thinking for chat typing indicator (matches tmux watcher behavior)
     if (status === 'thinking') {

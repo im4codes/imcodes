@@ -75,6 +75,7 @@ export interface SessionDispatchRuntimeCaller {
 export interface SessionDispatchMessageOptions {
   dispatchId: SendDispatchId;
   messageId: SendMessageId;
+  collabMessageId?: string;
   sharedActor?: SharedActorEnvelope;
   /**
    * Server-minted participant authority carried with a participant-stamped message (sender's turn was started by a share participant):
@@ -438,6 +439,7 @@ export async function dispatchSessionMessage(
         text: message,
         commandId: options.messageId,
         clientMessageId: options.messageId,
+        ...(options.collabMessageId ? { collabMessageId: options.collabMessageId } : {}),
         ...(options.command ? { commandMode: true as const } : {}),
         ...(options.sharedActor ? { sharedActor: options.sharedActor } : {}),
         ...liveAuthorityFields(),
@@ -484,6 +486,7 @@ export async function dispatchSessionMessage(
         text: message,
         commandId: options.messageId,
         clientMessageId: options.messageId,
+        ...(options.collabMessageId ? { collabMessageId: options.collabMessageId } : {}),
         ...(options.command ? { commandMode: true as const } : {}),
         ...(options.sharedActor ? { sharedActor: options.sharedActor } : {}),
         ...liveAuthorityFields(),

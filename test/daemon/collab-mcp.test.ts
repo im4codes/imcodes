@@ -23,17 +23,22 @@ import {
 import {
   bindTreeTurnAuthority,
   clearProcessSharedMachineAuthoritiesForTests,
+  isRootTreeTurnBusy,
   markTreeSessionIdle,
 } from '../../src/daemon/shared-machine-authority-context.js';
 import {
   clearAllResend,
+  clearResend,
   drainResend,
   enqueueDurableResend,
   enqueueResend,
   getResendEntries,
+  notifyCollabResendAdmitted,
   onTransportQueueSpaceAvailable,
   recipientFromSessionRecord,
+  scrubResendQueueTurnAuthorities,
 } from '../../src/daemon/transport-resend-queue.js';
+import { dispatchSessionMessage } from '../../src/daemon/session-dispatch.js';
 import { getTransportQueueStore } from '../../src/daemon/transport-queue-store.js';
 import { flushStore, getSession, removeSession, upsertSession } from '../../src/store/session-store.js';
 import {
@@ -3241,6 +3246,335 @@ describe('cross-server collaboration MCP tools and inbound delivery', () => {
       expect(seenStore.has('msg-dave-3')).toBe(false);
       expect(ackedIds).not.toContain('msg-dave-3');
       blockDaveRedeem = false;
+    } finally {
+      clearProcessSharedMachineAuthoritiesForTests();
+      resetCollabInboundStateForTests();
+    }
+  });
+
+  it('prevents cold-start/queued same-root consecutive redemption race and recovers scrubbed queue without prematurely ACKing (P0 #1)', async () => {
+    const tempHome = mkdtempSync(join(tmpdir(), 'imcodes-collab-cold-'));
+    tempDirs.push(tempHome);
+    process.env.IMCODES_HOME = tempHome;
+    clearProcessSharedMachineAuthoritiesForTests();
+    resetCollabInboundStateForTests();
+    clearAllResend();
+
+    const rootSession = `deck_coldstart_${Date.now()}_brain`;
+    createdSessions.push(rootSession);
+    upsertSession({
+      name: rootSession,
+      projectName: 'coldstart',
+      role: 'brain',
+      agentType: 'qwen',
+      runtimeType: 'transport',
+      state: 'idle',
+      projectDir: tempHome,
+      sessionInstanceId: 'inst-cold-1',
+      runtimeEpoch: 'epoch-cold-1',
+      restarts: 0,
+      restartTimestamps: [],
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+      reconciles: 0,
+      label: null,
+    } as never);
+    await flushStore();
+
+    const seenStore = new MemoryCollabSeenStore();
+    const ackedIds: string[] = [];
+    const redeemCounts = new Map<string, number>();
+    let disconnectDropped = false;
+    let admittedDispatchCount = 0;
+
+    const makeCrossMsg = (id: string, userId: string, body: string): CollabDeliverPayload => ({
+      messageId: id,
+      correlationId: `corr-${id}`,
+      replyToMessageId: null,
+      fromServerId: 'srv-remote',
+      fromServerName: 'remote',
+      fromSession: 'deck_remote_brain',
+      fromProject: 'remote',
+      toServerId: 'srv-local',
+      toSession: rootSession,
+      toProject: 'coldstart',
+      body,
+      createdAt: Date.now(),
+      expiresAt: Date.now() + 60_000,
+      requiresParticipantTurn: true,
+      sharedActor: {
+        actorUserId: userId,
+        displayName: userId,
+        effectiveActorRole: 'participant',
+        actionId: `collab-${id}`,
+      },
+    });
+
+    const pendingServerMessages = [
+      makeCrossMsg('msg-cold-a', 'user-bob', 'cold msg A'),
+      makeCrossMsg('msg-cold-b', 'user-charlie', 'cold msg B'),
+    ];
+
+    const inboundDeps = {
+      seenStore,
+      now: () => Date.now(),
+      dispatchMessage: dispatchSessionMessage,
+      fetchPending: async () => pendingServerMessages.filter((m) => !ackedIds.includes(m.messageId)),
+      sendWsAck: () => false,
+      sendHttpAck: async (messageId: string) => {
+        ackedIds.push(messageId);
+      },
+      redeemInboundAuthority: async (messageId: string) => {
+        redeemCounts.set(messageId, (redeemCounts.get(messageId) ?? 0) + 1);
+        const target = pendingServerMessages.find((m) => m.messageId === messageId)!;
+        return {
+          requiresParticipantTurn: true,
+          [SHARED_MACHINE_AUTHORITY_FIELD]: `trg_${messageId}_${redeemCounts.get(messageId)}`,
+          sharedActor: target.sharedActor,
+        };
+      },
+      retryDelaysMs: [],
+    };
+
+    try {
+      // 1. Cold-start dispatch for msg-cold-a (no provider runtime -> queued in transport-resend-queue)
+      const resA = await deliverInboundCollabPayload(pendingServerMessages[0]!, inboundDeps);
+      expect(resA).toBe('delivered');
+      expect(getResendEntries(rootSession)).toHaveLength(1);
+      expect(getResendEntries(rootSession)[0]?.collabMessageId).toBe('msg-cold-a');
+      // MUST NOT ACK or markSeen while still un-admitted in resend queue!
+      expect(ackedIds).toEqual([]);
+      expect(seenStore.has('msg-cold-a')).toBe(false);
+      // Root turn reservation MUST stay busy while A is queued on cold start!
+      expect(isRootTreeTurnBusy(rootSession)).toBe(true);
+
+      // 2. msg-cold-b on the SAME root arrives while A is still queued -> MUST NOT redeem yet!
+      const handledB = await handleCollabDeliverFrame(
+        { type: COLLAB_WS_MSG.DELIVER, message: pendingServerMessages[1]! },
+        null,
+        inboundDeps,
+      );
+      expect(handledB).toBe(true);
+      await Promise.resolve();
+      expect(redeemCounts.get('msg-cold-a')).toBe(1);
+      expect(redeemCounts.get('msg-cold-b')).toBeUndefined();
+
+      // 3. Simulate ServerLink disconnect while A was queued (scrub + abort pending lane):
+      //    Un-admitted collab resend row MUST be dropped (not ACKed!), B wakes on reconnect, and A re-redeems cleanly!
+      cancelPendingCollabDrainRetry();
+      scrubResendQueueTurnAuthorities();
+      disconnectDropped = true;
+      expect(disconnectDropped).toBe(true);
+      expect(getResendEntries(rootSession)).toHaveLength(0);
+      expect(ackedIds).toEqual([]);
+      expect(seenStore.has('msg-cold-a')).toBe(false);
+      expect(isRootTreeTurnBusy(rootSession)).toBe(false);
+      await waitForCollabInboundQueuesForTests();
+
+      // 4. Reconnect drain pulls [msg-cold-a, msg-cold-b] again:
+      //    A redeems a fresh trg_, stays held while in resend queue, then provider drains & admits A:
+      const drainedCount = await drainPendingCollabOnReconnect(null, inboundDeps);
+      expect(drainedCount).toBe(1); // A delivered locally to resend queue; B deferred on busy root!
+      expect(redeemCounts.get('msg-cold-a')).toBe(2);
+      expect(redeemCounts.get('msg-cold-b')).toBeUndefined();
+      expect(ackedIds).toEqual([]); // Still not ACKed before drainResend admission
+
+      const liveRecipient = recipientFromSessionRecord(getSession(rootSession));
+      const drainedA = await drainResend(rootSession, async (entry) => {
+        admittedDispatchCount += 1;
+        expect(entry[SHARED_MACHINE_AUTHORITY_FIELD]).toBe('trg_msg-cold-a_2');
+        bindTreeTurnAuthority(rootSession, {
+          kind: SHARED_MACHINE_ACTIVITY_KIND.PARTICIPANT,
+          actorUserId: entry.sharedActor?.actorUserId,
+          authority: entry[SHARED_MACHINE_AUTHORITY_FIELD]!,
+        }, { markActive: true });
+        return 'sent';
+      }, undefined, undefined, undefined, liveRecipient);
+      expect(drainedA).toBe(1);
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(admittedDispatchCount).toBe(1);
+      expect(seenStore.has('msg-cold-a')).toBe(true);
+      expect(ackedIds).toContain('msg-cold-a');
+      // B MUST STILL NOT redeem until A's turn ends!
+      expect(redeemCounts.get('msg-cold-b')).toBeUndefined();
+
+      // 5. Ending A's turn unblocks B -> B redeems once cleanly:
+      markTreeSessionIdle(rootSession);
+      await waitForCollabInboundQueuesForTests();
+      const drainedB = await drainResend(rootSession, async (entry) => {
+        bindTreeTurnAuthority(rootSession, {
+          kind: SHARED_MACHINE_ACTIVITY_KIND.PARTICIPANT,
+          actorUserId: entry.sharedActor?.actorUserId,
+          authority: entry[SHARED_MACHINE_AUTHORITY_FIELD]!,
+        }, { markActive: true });
+        return 'sent';
+      }, undefined, undefined, undefined, liveRecipient);
+      expect(drainedB).toBe(1);
+      await waitForCollabInboundQueuesForTests();
+      expect(redeemCounts.get('msg-cold-b')).toBe(1);
+      expect(ackedIds).toContain('msg-cold-b');
+
+      // 6. Cancellation (/stop -> clearResend) while queued ALSO releases reservation & does NOT ACK:
+      markTreeSessionIdle(rootSession);
+      await waitForCollabInboundQueuesForTests();
+      const msgC = makeCrossMsg('msg-cold-c', 'user-bob', 'cold msg C');
+      pendingServerMessages.push(msgC);
+      await deliverInboundCollabPayload(msgC, inboundDeps);
+      expect(isRootTreeTurnBusy(rootSession)).toBe(true);
+      clearResend(rootSession, 'user_clear');
+      expect(isRootTreeTurnBusy(rootSession)).toBe(false);
+      expect(ackedIds).not.toContain('msg-cold-c');
+      expect(seenStore.has('msg-cold-c')).toBe(false);
+      notifyCollabResendAdmitted('non-existent');
+    } finally {
+      clearAllResend();
+      removeSession(rootSession);
+      clearProcessSharedMachineAuthoritiesForTests();
+      resetCollabInboundStateForTests();
+    }
+  });
+
+  it('schedules retry on deferBusyRoot background failure and aborts waiting lanes on disconnect for immediate reconnect takeover (P0 #2)', async () => {
+    clearProcessSharedMachineAuthoritiesForTests();
+    resetCollabInboundStateForTests();
+
+    const rootSession = 'deck_defer_retry_brain';
+    const seenStore = new MemoryCollabSeenStore();
+    const ackedIds: string[] = [];
+    const dispatchedIds: string[] = [];
+    let redeemCalls = 0;
+    let fetchPendingCalls = 0;
+
+    const msgRetry: CollabDeliverPayload = {
+      messageId: 'msg-bg-retry',
+      correlationId: 'corr-bg-retry',
+      replyToMessageId: null,
+      fromServerId: 'srv-r',
+      fromServerName: 'remote',
+      fromSession: 'deck_r_brain',
+      fromProject: 'proj',
+      toServerId: 'srv-local',
+      toSession: rootSession,
+      toProject: 'proj',
+      body: 'retry me after busy turns idle',
+      createdAt: Date.now(),
+      expiresAt: Date.now() + 60_000,
+      requiresParticipantTurn: true,
+      sharedActor: {
+        actorUserId: 'user-bob',
+        displayName: 'Bob',
+        effectiveActorRole: 'participant',
+        actionId: 'collab-msg-bg-retry',
+      },
+    };
+
+    const msgReconnectTakeover: CollabDeliverPayload = {
+      ...msgRetry,
+      messageId: 'msg-disconnect-takeover',
+      correlationId: 'corr-disconnect-takeover',
+      body: 'takeover immediately after reconnect',
+      sharedActor: {
+        ...msgRetry.sharedActor!,
+        actionId: 'collab-msg-disconnect-takeover',
+      },
+    };
+
+    try {
+      // 1. Busy root -> handleCollabDeliverFrame defers background task, which hits transient redeem 503 after root becomes idle -> schedules retryDelaysMs=[5] -> fetchPending recovers!
+      bindTreeTurnAuthority(rootSession, {
+        kind: SHARED_MACHINE_ACTIVITY_KIND.PARTICIPANT,
+        actorUserId: 'user-alice',
+        authority: 'trg_initial_busy',
+      }, { markActive: true });
+
+      const retryDeps = {
+        seenStore,
+        getSession: (name: string) => (name === rootSession ? {
+          name: rootSession,
+          projectName: 'proj',
+          role: 'brain',
+          agentType: 'claude-code-sdk',
+          state: 'idle',
+          reconciles: 0,
+          label: null,
+        } as never : undefined),
+        dispatchMessage: async (_target: unknown, text: string) => {
+          dispatchedIds.push(text.includes('takeover') ? 'msg-disconnect-takeover' : 'msg-bg-retry');
+          return 'sent' as const;
+        },
+        fetchPending: async () => {
+          fetchPendingCalls += 1;
+          return ackedIds.includes('msg-bg-retry') ? [] : [msgRetry];
+        },
+        sendWsAck: () => false,
+        sendHttpAck: async (messageId: string) => {
+          ackedIds.push(messageId);
+        },
+        redeemInboundAuthority: async (messageId: string) => {
+          redeemCalls += 1;
+          if (messageId === 'msg-bg-retry' && redeemCalls === 1) {
+            const err = new Error('transient 503');
+            Object.assign(err, { status: 503 });
+            throw err;
+          }
+          return {
+            requiresParticipantTurn: true,
+            [SHARED_MACHINE_AUTHORITY_FIELD]: `trg_${messageId}`,
+            sharedActor: msgRetry.sharedActor,
+          };
+        },
+        retryDelaysMs: [5],
+      };
+
+      const handled = await handleCollabDeliverFrame(
+        { type: COLLAB_WS_MSG.DELIVER, message: msgRetry },
+        null,
+        retryDeps,
+      );
+      expect(handled).toBe(true);
+      expect(redeemCalls).toBe(0);
+
+      // Release busy root -> background task runs, hits 503 (needsRetry: true), and automatically schedules 5ms retry!
+      markTreeSessionIdle(rootSession);
+      await waitForCollabInboundQueuesForTests();
+      expect(redeemCalls).toBe(1);
+      expect(dispatchedIds).toHaveLength(0);
+
+      for (let i = 0; i < 40 && !ackedIds.includes('msg-bg-retry'); i += 1) {
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      expect(fetchPendingCalls).toBeGreaterThanOrEqual(1);
+      expect(dispatchedIds).toEqual(['msg-bg-retry']);
+      expect(ackedIds).toContain('msg-bg-retry');
+
+      // 2. Disconnect while waiting in waitForDefaultRootTurnIdle MUST abort waiter & release inFlight so reconnect takes over immediately:
+      bindTreeTurnAuthority(rootSession, {
+        kind: SHARED_MACHINE_ACTIVITY_KIND.PARTICIPANT,
+        actorUserId: 'user-alice',
+        authority: 'trg_busy_2',
+      }, { markActive: true });
+
+      const takeoverDeps = {
+        ...retryDeps,
+        fetchPending: async () => (ackedIds.includes('msg-disconnect-takeover') ? [] : [msgReconnectTakeover]),
+      };
+      await handleCollabDeliverFrame(
+        { type: COLLAB_WS_MSG.DELIVER, message: msgReconnectTakeover },
+        null,
+        takeoverDeps,
+      );
+      // Disconnect NOW while background task is suspended inside waitForDefaultRootTurnIdle:
+      cancelPendingCollabDrainRetry();
+      await waitForCollabInboundQueuesForTests();
+
+      // Root becomes idle -> immediate reconnect drain MUST take over msg-disconnect-takeover cleanly (not skipped as in_flight):
+      markTreeSessionIdle(rootSession);
+      const drainedAfterDisconnect = await drainPendingCollabOnReconnect(null, takeoverDeps);
+      await waitForCollabInboundQueuesForTests();
+      expect(drainedAfterDisconnect).toBe(1);
+      expect(dispatchedIds).toContain('msg-disconnect-takeover');
+      expect(ackedIds).toContain('msg-disconnect-takeover');
     } finally {
       clearProcessSharedMachineAuthoritiesForTests();
       resetCollabInboundStateForTests();

@@ -4,6 +4,7 @@ import { isExecutionCloneRow } from '../db/queries.js';
 import { isHostCliControlEnabled } from '../share/host-cli-control.js';
 import {
   getSharedMachineAuthorityInvalidReason,
+  readSessionBinding,
   resolveSharedMachineAuthority,
 } from '../share/shared-machine-authority.js';
 import { resolveServerMembershipRole } from './authorization.js';
@@ -210,8 +211,7 @@ export async function resolveCollabCallerContext(
   let authoritativeRootSession: string | null = null;
 
   if (delegated.kind === 'participant') {
-    // Only `sub_session_shares` never authorizes cross-server collaboration.
-    if (!delegated.shareTarget || delegated.shareTarget.kind === 'subsession') {
+    if (!delegated.shareTarget) {
       return {
         ok: false,
         status: 403,
@@ -230,9 +230,24 @@ export async function resolveCollabCallerContext(
         message: sourceAccessRes.message,
       };
     }
-    const rootSessionName = typeof delegated.rootSessionName === 'string' ? delegated.rootSessionName.trim() : '';
+    const rawRoot = typeof delegated.rootSessionName === 'string' ? delegated.rootSessionName.trim() : '';
+    let rootSessionName = rawRoot;
+    if (delegated.shareTarget.kind === 'subsession' || /^deck_sub_[A-Za-z0-9_-]+$/u.test(delegated.sessionName)) {
+      const binding = await readSessionBinding(db, sourceServer.id, delegated.sessionName);
+      if (!binding?.rootSessionName || (rootSessionName && binding.rootSessionName !== rootSessionName)) {
+        return {
+          ok: false,
+          status: 403,
+          error: COLLAB_ERRORS.PARTICIPANT_FORBIDDEN,
+          reason: PERMISSION_DENIED_REASON,
+          message: 'Sub-session share alone does not authorize cross-machine collaboration',
+        };
+      }
+      rootSessionName = binding.rootSessionName;
+    }
     if (
       !rootSessionName
+      || !isEligibleCollabTargetSession({ name: rootSessionName })
       || !await canUserAccessCollabSession(db, sourceAccessRes.access, actingUserId, rootSessionName, now)
     ) {
       return {

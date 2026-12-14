@@ -4550,4 +4550,167 @@ describe('cross-server collaboration routes and guards', () => {
       await podBRebalancer.stop();
     }
   });
+
+  it('authorizes server_shares(participant) from real subsession shareTarget and re-verifies downgraded server_share source session on deferred delivery (P0 #3 & P0 #4)', async () => {
+    const ctx = makeCollabTestEnv();
+    const now = Date.now();
+    const tokSrc = registerServer(ctx, { id: 'srv-p3-src', name: 'p3-src', userId: 'user-1', status: 'online', heartbeatAt: now });
+    // Target starts offline so messages enqueue as pending and require deferred eligibility check on drain/redeem.
+    const tokTgt = registerServer(ctx, { id: 'srv-p3-tgt', name: 'p3-tgt', userId: 'user-1', status: 'offline', heartbeatAt: now });
+
+    ctx.users.set('user-1', { id: 'user-1', status: 'active', display_name: 'Alice', username: 'alice' });
+    ctx.users.set('user-2', { id: 'user-2', status: 'active', display_name: 'Bob', username: 'bob' });
+
+    ctx.sessions.push(
+      { server_id: 'srv-p3-src', name: 'deck_m_main', project_name: 'proj', project_dir: '/repo/proj', label: 'MainM', role: 'brain', agent_type: 'claude-code-sdk', state: 'idle', created_at: 1 },
+      { server_id: 'srv-p3-src', name: 'deck_sib_main', project_name: 'proj', project_dir: '/repo/proj', label: 'SiblingMain', role: 'brain', agent_type: 'claude-code-sdk', state: 'idle', created_at: 2 },
+      { server_id: 'srv-p3-src', name: 'deck_down_main', project_name: 'proj', project_dir: '/repo/proj', label: 'DownMain', role: 'brain', agent_type: 'claude-code-sdk', state: 'idle', created_at: 3 },
+      { server_id: 'srv-p3-tgt', name: 'deck_tgt_brain', project_name: 'proj', project_dir: '/repo/proj', label: 'TargetBrain', role: 'brain', agent_type: 'claude-code-sdk', state: 'idle', created_at: 4 },
+    );
+    ctx.subSessions.push(
+      { id: 'w_ok', server_id: 'srv-p3-src', parent_session: 'deck_m_main', type: 'codex-sdk', closed_at: null },
+      { id: 'w_down', server_id: 'srv-p3-src', parent_session: 'deck_down_main', type: 'codex-sdk', closed_at: null },
+      { id: 'w_orphan', server_id: 'srv-p3-src', parent_session: null, type: 'codex-sdk', closed_at: null },
+    );
+
+    ctx.serverShares.push(
+      { id: 'shr-p3-src', server_id: 'srv-p3-src', target_user_id: 'user-2', role: 'participant', expires_at: null },
+      { id: 'shr-p3-tgt', server_id: 'srv-p3-tgt', target_user_id: 'user-2', role: 'participant', expires_at: null },
+    );
+    ctx.sessionShares.push(
+      { id: 'shr-p3-down', server_id: 'srv-p3-src', session_name: 'deck_down_main', target_user_id: 'user-2', role: 'viewer', expires_at: null },
+    );
+    ctx.subSessionShares.push(
+      { id: 'shr-p3-orphan', server_id: 'srv-p3-src', sub_session_id: 'w_orphan', target_user_id: 'user-2', role: 'participant', expires_at: null },
+    );
+
+    const app = buildApp(ctx.env);
+
+    // P0 #3: Real sub-session token carrying `shareTarget: { kind: 'subsession', ... }` (matching session-mgmt.ts) MUST work under `server_shares(participant)`:
+    const bobRealSubAuth = await issueSharedMachineAuthorityForSession(ctx.env.DB, {
+      actorUserId: 'user-2',
+      sourceServerId: 'srv-p3-src',
+      sessionName: 'deck_sub_w_ok',
+      shareTarget: { kind: 'subsession', serverId: 'srv-p3-src', subSessionId: 'w_ok' },
+      actionId: 'act-real-sub-ok',
+    });
+    expect(bobRealSubAuth).toBeTruthy();
+
+    const targetsRes = await app.request('/api/collab/targets?sameProjectOnly=false', {
+      headers: { ...daemonHeaders('srv-p3-src', tokSrc), [SHARED_MACHINE_AUTHORITY_HEADER]: bobRealSubAuth! },
+    });
+    expect(targetsRes.status).toBe(200);
+    const targetsJson = await targetsRes.json() as { servers: Array<{ serverId: string; sessions: Array<{ name: string }> }> };
+    expect(targetsJson.servers.some((t) => t.serverId === 'srv-p3-tgt' && t.sessions.some((s) => s.name === 'deck_tgt_brain'))).toBe(true);
+
+    // Sub-session under a downgraded viewer parent OR an orphan sub-session MUST STILL be rejected 403:
+    const bobDownSubAuth = await issueSharedMachineAuthorityForSession(ctx.env.DB, {
+      actorUserId: 'user-2',
+      sourceServerId: 'srv-p3-src',
+      sessionName: 'deck_sub_w_down',
+      shareTarget: { kind: 'subsession', serverId: 'srv-p3-src', subSessionId: 'w_down' },
+      actionId: 'act-real-sub-down',
+    });
+    expect(bobDownSubAuth).toBeTruthy();
+    expect((await app.request('/api/collab/targets?sameProjectOnly=false', {
+      headers: { ...daemonHeaders('srv-p3-src', tokSrc), [SHARED_MACHINE_AUTHORITY_HEADER]: bobDownSubAuth! },
+    })).status).toBe(403);
+
+    const bobOrphanSubAuth = await issueSharedMachineAuthorityForSession(ctx.env.DB, {
+      actorUserId: 'user-2',
+      sourceServerId: 'srv-p3-src',
+      sessionName: 'deck_sub_w_orphan',
+      shareTarget: { kind: 'subsession', serverId: 'srv-p3-src', subSessionId: 'w_orphan' },
+      actionId: 'act-real-sub-orphan',
+    });
+    expect(bobOrphanSubAuth).toBeTruthy();
+    expect((await app.request('/api/collab/messages', {
+      method: 'POST',
+      headers: { ...daemonHeaders('srv-p3-src', tokSrc), [SHARED_MACHINE_AUTHORITY_HEADER]: bobOrphanSubAuth! },
+      body: JSON.stringify({ targetServer: 'srv-p3-tgt', fromSession: 'deck_sub_w_orphan', fromProject: 'proj', message: 'orphan denied' }),
+    })).status).toBe(403);
+
+    // P0 #4: Enqueue from `deck_m_main` (via its real subsession) AND from sibling `deck_sib_main` while `srv-p3-tgt` is offline:
+    const postFromMRes = await app.request('/api/collab/messages', {
+      method: 'POST',
+      headers: { ...daemonHeaders('srv-p3-src', tokSrc), [SHARED_MACHINE_AUTHORITY_HEADER]: bobRealSubAuth! },
+      body: JSON.stringify({
+        targetServer: 'srv-p3-tgt',
+        targetSession: 'deck_tgt_brain',
+        fromSession: 'deck_sub_w_ok',
+        fromProject: 'proj',
+        message: 'from subsession before parent M downgraded',
+      }),
+    });
+    expect(postFromMRes.status).toBe(201);
+    const postFromM = await postFromMRes.json() as { messageId: string; status: string };
+    expect(postFromM.status).toBe('queued_offline');
+
+    const bobSibAuth = await issueSharedMachineAuthorityForSession(ctx.env.DB, {
+      actorUserId: 'user-2',
+      sourceServerId: 'srv-p3-src',
+      sessionName: 'deck_sib_main',
+      shareTarget: { kind: 'server', serverId: 'srv-p3-src' },
+      actionId: 'act-sib-ok',
+    });
+    expect(bobSibAuth).toBeTruthy();
+    const postFromSibRes = await app.request('/api/collab/messages', {
+      method: 'POST',
+      headers: { ...daemonHeaders('srv-p3-src', tokSrc), [SHARED_MACHINE_AUTHORITY_HEADER]: bobSibAuth! },
+      body: JSON.stringify({
+        targetServer: 'srv-p3-tgt',
+        targetSession: 'deck_tgt_brain',
+        fromSession: 'deck_sib_main',
+        fromProject: 'proj',
+        message: 'sibling stays eligible',
+      }),
+    });
+    expect(postFromSibRes.status).toBe(201);
+    const postFromSib = await postFromSibRes.json() as { messageId: string; status: string };
+
+    // Downgrade `deck_m_main` to `viewer` BEFORE `srv-p3-tgt` reconnects:
+    ctx.sessionShares.push({
+      id: 'shr-p3-m-viewer',
+      server_id: 'srv-p3-src',
+      session_name: 'deck_m_main',
+      target_user_id: 'user-2',
+      role: 'viewer',
+      expires_at: null,
+    });
+
+    const tgtRow = ctx.servers.get('srv-p3-tgt')!;
+    tgtRow.status = 'online';
+    tgtRow.last_heartbeat_at = Date.now();
+    const tgtConn = await attachMockDaemonBridge(ctx, 'srv-p3-tgt', tokTgt, {
+      capabilities: [COLLAB_PARTICIPANT_INBOUND_CAPABILITY_V1],
+    });
+
+    // /messages/pending drain and deliverPendingCollabMessageOnPod MUST ONLY deliver `postFromSib.messageId`, NOT `postFromM.messageId`:
+    const pendingRes = await app.request('/api/collab/messages/pending', {
+      headers: daemonHeaders('srv-p3-tgt', tokTgt),
+    });
+    expect(pendingRes.status).toBe(200);
+    const pendingJson = await pendingRes.json() as { messages: Array<{ messageId: string }> };
+    expect(pendingJson.messages.map((m) => m.messageId)).toEqual([postFromSib.messageId]);
+
+    expect(await deliverPendingCollabMessageOnPod(ctx.env.DB, postFromM.messageId, 'srv-p3-tgt')).toBe(false);
+    expect(await deliverPendingCollabMessageOnPod(ctx.env.DB, postFromSib.messageId, 'srv-p3-tgt')).toBe(true);
+    expect(tgtConn.sent.some((f) => f.type === COLLAB_WS_MSG.DELIVER && (f.message as { messageId?: string }).messageId === postFromM.messageId)).toBe(false);
+    expect(tgtConn.sent.some((f) => f.type === COLLAB_WS_MSG.DELIVER && (f.message as { messageId?: string }).messageId === postFromSib.messageId)).toBe(true);
+
+    // Direct /redeem for downgraded M's message MUST ALSO fail closed 403 and must NOT mark delivered:
+    const redeemMRes = await app.request(`/api/collab/messages/${postFromM.messageId}/redeem`, {
+      method: 'POST',
+      headers: daemonHeaders('srv-p3-tgt', tokTgt),
+    });
+    expect(redeemMRes.status).toBe(403);
+    expect(ctx.messages.get(postFromM.messageId)?.status).toBe('pending');
+
+    // Sibling message redeems cleanly:
+    const redeemSibRes = await app.request(`/api/collab/messages/${postFromSib.messageId}/redeem`, {
+      method: 'POST',
+      headers: daemonHeaders('srv-p3-tgt', tokTgt),
+    });
+    expect(redeemSibRes.status).toBe(200);
+  });
 });

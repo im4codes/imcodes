@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { createServer, type Server as HttpServer } from 'node:http';
 import { createServer as createNetServer } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -29,6 +29,19 @@ import { NODE_ROLE } from '../../shared/remote-exec.js';
 
 const INITDB_BIN = '/opt/homebrew/bin/initdb';
 const PGCTL_BIN = '/opt/homebrew/bin/pg_ctl';
+function copyMigrationsBeforeVersion(targetDir: string, maxVersionExclusive: number): void {
+  mkdirSync(targetDir, { recursive: true });
+  const sourceDir = resolve(__dirname, '../src/db/migrations');
+  for (const entry of readdirSync(sourceDir)) {
+    const match = /^(\d+)_.+\.sql$/.exec(entry);
+    if (!match) continue;
+    const version = Number.parseInt(match[1]!, 10);
+    if (version < maxVersionExclusive) {
+      copyFileSync(join(sourceDir, entry), join(targetDir, entry));
+    }
+  }
+}
+
 const HAS_LOCAL_PG = existsSync(INITDB_BIN) && existsSync(PGCTL_BIN);
 const HAS_EXTERNAL_PG = Boolean(process.env.TEST_DATABASE_URL);
 
@@ -152,12 +165,11 @@ describeRealPg('cross-server collab real PostgreSQL + cross-pod LISTEN/NOTIFY + 
   }, 30_000);
 
   it('applies Migration 148 cleanly on pre-existing data, recovers idempotently from partial DDL, and enforces real PG concurrent idempotency', async () => {
-    // Prepare pre-148 schema in a clean folder copy so we explicitly prove upgrading pre-existing data to 148.
+    // Prepare pre-148 schema (< 148, excluding 148/152/153) so we explicitly prove upgrading pre-existing data through 148 -> latest.
     const pre148Dir = join(tmpRoot, 'migrations-pre-148');
-    execFileSync('cp', ['-R', resolve(__dirname, '../src/db/migrations'), pre148Dir]);
-    execFileSync('rm', ['-f', join(pre148Dir, '148_cross_server_collab.sql')]);
+    copyMigrationsBeforeVersion(pre148Dir, 148);
 
-    await runMigrations(db, { migrationsDir: pre148Dir });
+    await runMigrations(db, { publicDir: pre148Dir });
 
     const now = Date.now();
     await createUser(db, USER_ID, `pguser-${tag}`, 'hash', 'PG User');
@@ -579,8 +591,9 @@ describeRealPg('cross-server collab real PostgreSQL + cross-pod LISTEN/NOTIFY + 
     const recoveryDbName = `collab_148_recovery_${tag}`;
     const recoveryRoot = mkdtempSync(join(tmpdir(), 'collab-148-recovery-'));
     const pre148Dir = join(recoveryRoot, 'migrations-pre-148');
-    execFileSync('cp', ['-R', resolve(__dirname, '../src/db/migrations'), pre148Dir]);
-    execFileSync('rm', ['-f', join(pre148Dir, '148_cross_server_collab.sql')]);
+    const upTo148Dir = join(recoveryRoot, 'migrations-up-to-148');
+    copyMigrationsBeforeVersion(pre148Dir, 148);
+    copyMigrationsBeforeVersion(upTo148Dir, 149);
 
     // Create an isolated database on the local/external PostgreSQL cluster so we test clean 148 DDL failure -> retry
     await db.exec(`CREATE DATABASE "${recoveryDbName}"`);
@@ -589,9 +602,10 @@ describeRealPg('cross-server collab real PostgreSQL + cross-pod LISTEN/NOTIFY + 
     const rdb = createDatabase(urlObj.toString(), { max: 4 });
 
     try {
-      await runMigrations(rdb, { migrationsDir: pre148Dir, quiet: true });
+      await runMigrations(rdb, { publicDir: pre148Dir, quiet: true });
       const now = Date.now();
       await createUser(rdb, 'rec-u1', `rec-u1-${tag}`, 'hash', 'Recovery User');
+      await createUser(rdb, 'rec-u2', `rec-u2-${tag}`, 'hash', 'Recovery User 2');
       await createDbServer(rdb, 'rec-src', 'rec-u1', 'rec-src-name', sha256Hex('tok-src'), null);
       await createDbServer(rdb, 'rec-tgt', 'rec-u1', 'rec-tgt-name', sha256Hex('tok-tgt'), null);
 
@@ -622,8 +636,8 @@ describeRealPg('cross-server collab real PostgreSQL + cross-pod LISTEN/NOTIFY + 
       await rdb.execute(insertRowSql, ['dup-2', 'c2', now, now + 60_000]);
 
       // 1. Running 148 via runMigrationsDetailed fails on duplicate keys, records dirty failed state, and leaves invalid index
-      await expect(runMigrationsDetailed(rdb, { quiet: true })).rejects.toThrow();
-      await expect(runMigrationsDetailed(rdb, { quiet: true })).rejects.toThrowError(MigrationDirtyStateError);
+      await expect(runMigrationsDetailed(rdb, { publicDir: upTo148Dir, quiet: true })).rejects.toThrow();
+      await expect(runMigrationsDetailed(rdb, { publicDir: upTo148Dir, quiet: true })).rejects.toThrowError(MigrationDirtyStateError);
 
       const invalidIdem = await rdb.queryOne<{ indisvalid: boolean }>(
         `SELECT i.indisvalid
@@ -663,14 +677,32 @@ describeRealPg('cross-server collab real PostgreSQL + cross-pod LISTEN/NOTIFY + 
       expect(validPendingAfter?.oid).toBe(validPendingBefore?.oid);
 
       await markMigrationResolved(rdb, '148_cross_server_collab.sql', { appliedBy: 'ops@imcodes' });
-      await expect(verifyMigrationsUpToDate(rdb)).resolves.toMatchObject({ appliedCount: expect.any(Number) });
 
-      // 3. ON CONFLICT arbiter works against the recovered unique partial index
-      const conflictRes = await rdb.execute(
+      // 3. On exact migration 148 state, the 2-column ON CONFLICT arbiter works against the recovered unique partial index
+      const conflict148Res = await rdb.execute(
         `${insertRowSql} ON CONFLICT (from_server_id, idempotency_key) WHERE idempotency_key IS NOT NULL DO NOTHING`,
         ['dup-3', 'c3', now, now + 60_000],
       );
-      expect(conflictRes.changes).toBe(0);
+      expect(conflict148Res.changes).toBe(0);
+
+      // 4. Upgrading through Migration 152+ replaces the 2-col arbiter with per-user 3-col idempotency
+      await runMigrations(rdb, { quiet: true });
+      await expect(verifyMigrationsUpToDate(rdb)).resolves.toMatchObject({ appliedCount: expect.any(Number) });
+
+      const conflict152SameUserRes = await rdb.execute(
+        `${insertRowSql} ON CONFLICT (from_server_id, user_id, idempotency_key) WHERE idempotency_key IS NOT NULL DO NOTHING`,
+        ['dup-4', 'c4', now, now + 60_000],
+      );
+      expect(conflict152SameUserRes.changes).toBe(0);
+
+      const secondUserSql = `INSERT INTO cross_server_collab_messages (
+         id, user_id, from_server_id, from_server_name, from_session, from_project,
+         to_server_id, to_session, to_project, correlation_id, idempotency_key,
+         body, status, created_at, expires_at
+       ) VALUES ($1,'rec-u2','rec-src','src','s1','p1','rec-tgt','s2','p2',$2,'dup-key','hi','pending',$3,$4)
+       ON CONFLICT (from_server_id, user_id, idempotency_key) WHERE idempotency_key IS NOT NULL DO NOTHING`;
+      const conflict152OtherUserRes = await rdb.execute(secondUserSql, ['dup-other-user', 'c5', now, now + 60_000]);
+      expect(conflict152OtherUserRes.changes).toBe(1);
     } finally {
       await rdb.close().catch(() => {});
       await db.exec(`DROP DATABASE IF EXISTS "${recoveryDbName}"`).catch(() => {});

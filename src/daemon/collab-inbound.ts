@@ -24,10 +24,17 @@ import { getContextStoreClient } from '../store/context-store-worker-client.js';
 import { getSession as defaultGetSession, listSessions as defaultListSessions, type SessionRecord } from '../store/session-store.js';
 import { LEGACY_DAEMON_LOCAL_USER_ID } from '../../shared/memory-namespace.js';
 import {
-  isRootTreeTurnActive,
+  clearAllReservedRootTreeTurns,
+  isRootTreeTurnBusy,
   onRootTreeIdle,
+  releaseRootTreeTurn,
+  reserveRootTreeTurn,
   resolveDaemonRootSessionName,
 } from './shared-machine-authority-context.js';
+import {
+  hasPendingCollabQueueDelivery,
+  setCollabResendLifecycleHooks,
+} from './transport-resend-queue.js';
 import {
   readSessionSummaries as defaultReadSessionSummaries,
   readSessionTextMessages as defaultReadSessionTextMessages,
@@ -164,7 +171,7 @@ function getDefaultSeenStore(): CollabSeenStore {
   return defaultSeenStore;
 }
 
-const inFlightMessageIds = new Set<string>();
+const inFlightMessageTokens = new Map<string, symbol>();
 
 const DEFAULT_PENDING_DRAIN_RETRY_DELAYS_MS = [1_000, 3_000, 10_000, 30_000] as const;
 const DEFAULT_PENDING_DRAIN_CONTINUATION_DELAY_MS = 50;
@@ -172,7 +179,97 @@ const DEFAULT_MAX_PAGES_PER_DRAIN = 100;
 
 const rootSessionLanes = new Map<string, Promise<void>>();
 const backgroundInboundPromises = new Set<Promise<unknown>>();
+const activeIdleWaitAborters = new Set<() => void>();
 let inboundLaneEpoch = 0;
+
+interface DeferredCollabAdmissionEntry {
+  epoch: number;
+  seenStore: CollabSeenStore;
+  markSeenAndAck: () => Promise<boolean>;
+  onCancelled: (reason: string) => void;
+  onScrubbed: () => void;
+  releaseReservation: () => void;
+  ackPromise: Promise<boolean> | null;
+}
+
+const deferredCollabAdmissions = new Map<string, DeferredCollabAdmissionEntry>();
+
+interface ActiveCollabLinkContext {
+  serverLink: ServerLink | null;
+  deps?: CollabInboundDeps;
+  clientDeps?: CollabClientDeps;
+  epoch: number;
+}
+
+let lastActiveLinkContext: ActiveCollabLinkContext | null = null;
+
+function scheduleCollabRetryAfterBackgroundResult(
+  expectedEpoch: number,
+  retryDelaysOverride?: readonly number[],
+): void {
+  if (expectedEpoch !== drainEpoch) return;
+  const ctx = lastActiveLinkContext;
+  if (!ctx || ctx.epoch !== expectedEpoch) return;
+  const retryDelays = retryDelaysOverride ?? ctx.deps?.retryDelaysMs ?? DEFAULT_PENDING_DRAIN_RETRY_DELAYS_MS;
+  if (pendingRetryAttempt >= retryDelays.length) return;
+  const delayMs = retryDelays[pendingRetryAttempt]!;
+  pendingRetryAttempt += 1;
+  schedulePendingCollabResume(ctx.serverLink, ctx.deps, ctx.clientDeps, delayMs, null);
+}
+
+function registerCollabResendHooks(): void {
+  setCollabResendLifecycleHooks({
+    onAdmitted: (collabMessageId) => {
+      const entry = deferredCollabAdmissions.get(collabMessageId);
+      if (!entry) return;
+      entry.releaseReservation();
+      if (entry.epoch !== inboundLaneEpoch) {
+        deferredCollabAdmissions.delete(collabMessageId);
+        return;
+      }
+      if (!entry.ackPromise) {
+        entry.ackPromise = entry.markSeenAndAck().finally(() => {
+          if (deferredCollabAdmissions.get(collabMessageId) === entry) {
+            deferredCollabAdmissions.delete(collabMessageId);
+          }
+        });
+        backgroundInboundPromises.add(entry.ackPromise);
+        void entry.ackPromise.finally(() => {
+          backgroundInboundPromises.delete(entry.ackPromise!);
+        });
+      }
+    },
+    onCancelled: (collabMessageId, _sessionName, reason) => {
+      const entry = deferredCollabAdmissions.get(collabMessageId);
+      if (entry) {
+        deferredCollabAdmissions.delete(collabMessageId);
+        entry.releaseReservation();
+        entry.onCancelled(reason);
+        return;
+      }
+      try {
+        getDefaultSeenStore().unmarkSeen(collabMessageId);
+      } catch {
+        // best-effort
+      }
+    },
+    onScrubbed: (collabMessageId) => {
+      const entry = deferredCollabAdmissions.get(collabMessageId);
+      if (entry) {
+        deferredCollabAdmissions.delete(collabMessageId);
+        entry.releaseReservation();
+        entry.onScrubbed();
+        return;
+      }
+      try {
+        getDefaultSeenStore().unmarkSeen(collabMessageId);
+      } catch {
+        // best-effort
+      }
+    },
+  });
+}
+registerCollabResendHooks();
 
 export interface CollabInboundDeps {
   getSession?: (name: string) => SessionRecord | undefined;
@@ -290,8 +387,9 @@ async function waitForDefaultRootTurnIdle(
   expiresAt: number,
   expectedEpoch: number,
   nowFn: () => number,
+  isBusyFn: (root: string) => boolean = isRootTreeTurnBusy,
 ): Promise<void> {
-  while (isRootTreeTurnActive(rootSessionName)) {
+  while (isBusyFn(rootSessionName)) {
     if (inboundLaneEpoch !== expectedEpoch) return;
     const remainingMs = expiresAt - nowFn();
     if (remainingMs <= 0) return;
@@ -302,10 +400,12 @@ async function waitForDefaultRootTurnIdle(
       const done = () => {
         if (settled) return;
         settled = true;
+        activeIdleWaitAborters.delete(done);
         unsub?.();
         if (timer) clearTimeout(timer);
         resolve();
       };
+      activeIdleWaitAborters.add(done);
       unsub = onRootTreeIdle(rootSessionName, done);
       timer = setTimeout(done, Math.min(remainingMs, 5_000));
       timer.unref?.();
@@ -356,13 +456,16 @@ async function deliverInboundCollabPayloadDetailed(
     const ackSucceeded = await emitAck(payload.messageId, deps);
     return { outcome: 'expired', ackSucceeded, needsRetry: !ackSucceeded };
   }
-  if (inFlightMessageIds.has(payload.messageId)) {
+  if (inFlightMessageTokens.has(payload.messageId)) {
     return { outcome: 'in_flight', ackSucceeded: true, needsRetry: false };
   }
   const seenStore = deps.seenStore ?? getDefaultSeenStore();
-  if (seenStore.has(payload.messageId, now)) {
-    const ackSucceeded = await emitAck(payload.messageId, deps);
-    return { outcome: 'deduplicated', ackSucceeded, needsRetry: !ackSucceeded };
+  if (seenStore.has(payload.messageId, now) || hasPendingCollabQueueDelivery(payload.messageId)) {
+    if (seenStore.has(payload.messageId, now)) {
+      const ackSucceeded = await emitAck(payload.messageId, deps);
+      return { outcome: 'deduplicated', ackSucceeded, needsRetry: !ackSucceeded };
+    }
+    return { outcome: 'in_flight', ackSucceeded: true, needsRetry: false };
   }
 
   const getSessionFn = deps.getSession ?? defaultGetSession;
@@ -377,17 +480,27 @@ async function deliverInboundCollabPayloadDetailed(
   }
 
   const rootKey = resolveDaemonRootSessionName(initialTarget.name);
-  const isBusyFn = deps.isRootTurnBusy ?? isRootTreeTurnActive;
+  const isBusyFn = deps.isRootTurnBusy ?? isRootTreeTurnBusy;
   const needsSerialTurnGate = payload.requiresParticipantTurn === true
     || Boolean(payload.sharedActor)
     || typeof payload[SHARED_MACHINE_AUTHORITY_FIELD] === 'string';
   const isBusyNow = needsSerialTurnGate && (rootSessionLanes.has(rootKey) || isBusyFn(rootKey));
   const laneEpoch = inboundLaneEpoch;
+  const drainEpochAtStart = drainEpoch;
+  const inFlightToken = Symbol(payload.messageId);
 
-  inFlightMessageIds.add(payload.messageId);
+  inFlightMessageTokens.set(payload.messageId, inFlightToken);
 
   const runOnLane = (): Promise<DetailedDeliveryResult> => enqueueRootSessionLane(rootKey, async () => {
     let durableReceiptRecorded = false;
+    let reservationActive = false;
+    const releaseRootReservation = () => {
+      if (reservationActive) {
+        releaseRootTreeTurn(rootKey, payload.messageId);
+        reservationActive = false;
+      }
+    };
+    let keepReservationForDeferredDelivery = false;
     try {
       if (inboundLaneEpoch !== laneEpoch) {
         return { outcome: 'in_flight', ackSucceeded: false, needsRetry: true };
@@ -396,10 +509,14 @@ async function deliverInboundCollabPayloadDetailed(
         if (deps.waitForRootTurnIdle) {
           await deps.waitForRootTurnIdle(rootKey, payload.expiresAt, laneEpoch);
         } else {
-          await waitForDefaultRootTurnIdle(rootKey, payload.expiresAt, laneEpoch, nowFn);
+          await waitForDefaultRootTurnIdle(rootKey, payload.expiresAt, laneEpoch, nowFn, isBusyFn);
         }
         if (inboundLaneEpoch !== laneEpoch) {
           return { outcome: 'in_flight', ackSucceeded: false, needsRetry: true };
+        }
+        if (payload.expiresAt > nowFn()) {
+          reserveRootTreeTurn(rootKey, payload.messageId);
+          reservationActive = true;
         }
       }
 
@@ -464,9 +581,47 @@ async function deliverInboundCollabPayloadDetailed(
       const dispatchFn = deps.dispatchMessage ?? dispatchSessionMessage;
       const text = buildCollabInboundMessageText(payload);
       const localMessageId = deterministicSendMessageId(`collab:${payload.messageId}`);
+      const markSeenAndAck = async (): Promise<boolean> => {
+        try {
+          seenStore.markSeen(payload.messageId, payload.expiresAt, nowFn());
+        } catch {
+          // best-effort
+        }
+        const ackSucceeded = await emitAck(payload.messageId, deps);
+        if (!ackSucceeded) {
+          scheduleCollabRetryAfterBackgroundResult(drainEpochAtStart, deps.retryDelaysMs);
+        }
+        return ackSucceeded;
+      };
+      const deferredEntry: DeferredCollabAdmissionEntry = {
+        epoch: laneEpoch,
+        seenStore,
+        markSeenAndAck,
+        onCancelled: () => {
+          try {
+            seenStore.unmarkSeen(payload.messageId);
+          } catch {
+            // best-effort
+          }
+          scheduleCollabRetryAfterBackgroundResult(drainEpochAtStart, deps.retryDelaysMs);
+        },
+        onScrubbed: () => {
+          try {
+            seenStore.unmarkSeen(payload.messageId);
+          } catch {
+            // best-effort
+          }
+        },
+        releaseReservation: releaseRootReservation,
+        ackPromise: null,
+      };
+      if (needsSerialTurnGate) {
+        deferredCollabAdmissions.set(payload.messageId, deferredEntry);
+      }
       const dispatchOutcome = await dispatchFn(target, text, {
         dispatchId: createSendDispatchId(),
         messageId: localMessageId,
+        ...(needsSerialTurnGate ? { collabMessageId: payload.messageId } : {}),
         durableQueue: true,
         preserveExistingOnFull: true,
         messageOrigin: CHAT_MESSAGE_ORIGINS.AGENT,
@@ -474,7 +629,9 @@ async function deliverInboundCollabPayloadDetailed(
         ...(effectiveAuthority ? { [SHARED_MACHINE_AUTHORITY_FIELD]: effectiveAuthority } : {}),
         isAlreadyCommitted: () => seenStore.has(payload.messageId, activeNow),
         onDurableReceipt: () => {
-          seenStore.markSeen(payload.messageId, payload.expiresAt, activeNow);
+          if (!needsSerialTurnGate || !hasPendingCollabQueueDelivery(payload.messageId)) {
+            seenStore.markSeen(payload.messageId, payload.expiresAt, activeNow);
+          }
           durableReceiptRecorded = true;
         },
         onBeforeProcessWrite: () => {
@@ -491,6 +648,9 @@ async function deliverInboundCollabPayloadDetailed(
         },
       });
       if (dispatchOutcome === 'capacity_exhausted') {
+        if (deferredCollabAdmissions.get(payload.messageId) === deferredEntry) {
+          deferredCollabAdmissions.delete(payload.messageId);
+        }
         logger.warn(
           { messageId: payload.messageId, toSession: payload.toSession },
           'Cross-server collab transport queue full; preserving existing queued entries and leaving server row pending',
@@ -501,8 +661,23 @@ async function deliverInboundCollabPayloadDetailed(
         (dispatchOutcome === 'aborted' || dispatchOutcome === 'rejected' || dispatchOutcome === false)
         && !durableReceiptRecorded
       ) {
+        if (deferredCollabAdmissions.get(payload.messageId) === deferredEntry) {
+          deferredCollabAdmissions.delete(payload.messageId);
+        }
         logger.warn({ messageId: payload.messageId, toSession: payload.toSession, dispatchOutcome }, 'Cross-server collab local dispatch did not commit; keeping pending for retry');
         return { outcome: 'target_not_found', ackSucceeded: false, needsRetry: true };
+      }
+      if (hasPendingCollabQueueDelivery(payload.messageId)) {
+        // Cold-start or queued behind an active turn: hold root reservation & defer seen/ACK until provider admission.
+        keepReservationForDeferredDelivery = true;
+        return { outcome: 'delivered', ackSucceeded: true, needsRetry: false };
+      }
+      if (deferredEntry.ackPromise) {
+        const ackSucceeded = await deferredEntry.ackPromise;
+        return { outcome: 'delivered', ackSucceeded, needsRetry: !ackSucceeded };
+      }
+      if (deferredCollabAdmissions.get(payload.messageId) === deferredEntry) {
+        deferredCollabAdmissions.delete(payload.messageId);
       }
       if (!durableReceiptRecorded) {
         seenStore.markSeen(payload.messageId, payload.expiresAt, activeNow);
@@ -510,7 +685,8 @@ async function deliverInboundCollabPayloadDetailed(
       const ackSucceeded = await emitAck(payload.messageId, deps);
       return { outcome: 'delivered', ackSucceeded, needsRetry: !ackSucceeded };
     } catch (err) {
-      if (durableReceiptRecorded) {
+      deferredCollabAdmissions.delete(payload.messageId);
+      if (durableReceiptRecorded && !hasPendingCollabQueueDelivery(payload.messageId)) {
         logger.warn(
           { err, messageId: payload.messageId, toSession: payload.toSession },
           'Cross-server collab dispatch threw after durable local receipt; ACKing without replay',
@@ -521,14 +697,26 @@ async function deliverInboundCollabPayloadDetailed(
       logger.warn({ err, messageId: payload.messageId, toSession: payload.toSession }, 'Cross-server collab local dispatch failed');
       throw err;
     } finally {
-      inFlightMessageIds.delete(payload.messageId);
+      if (!keepReservationForDeferredDelivery) {
+        releaseRootReservation();
+      }
+      if (inFlightMessageTokens.get(payload.messageId) === inFlightToken) {
+        inFlightMessageTokens.delete(payload.messageId);
+      }
     }
   });
 
   if (options?.deferBusyRoot && isBusyNow) {
-    const bgPromise = runOnLane().catch((err) => {
-      logger.warn({ err, messageId: payload.messageId }, 'Deferred queued collab inbound execution failed');
-    });
+    const bgPromise = runOnLane()
+      .then((detailed) => {
+        if (detailed.needsRetry) {
+          scheduleCollabRetryAfterBackgroundResult(drainEpochAtStart, deps.retryDelaysMs);
+        }
+      })
+      .catch((err) => {
+        logger.warn({ err, messageId: payload.messageId }, 'Deferred queued collab inbound execution failed');
+        scheduleCollabRetryAfterBackgroundResult(drainEpochAtStart, deps.retryDelaysMs);
+      });
     backgroundInboundPromises.add(bgPromise);
     void bgPromise.finally(() => {
       backgroundInboundPromises.delete(bgPromise);
@@ -576,6 +764,7 @@ export async function handleCollabDeliverFrame(
     ...defaultDepsForLink(serverLink),
     ...deps,
   };
+  lastActiveLinkContext = { serverLink, deps: mergedDeps, epoch: drainEpoch };
   let needsRetry = false;
   try {
     const detailed = await deliverInboundCollabPayloadDetailed(frame.message, mergedDeps, { deferBusyRoot: true });
@@ -611,14 +800,29 @@ export function cancelPendingCollabDrainRetry(): void {
   }
   pendingResumeCursor = null;
   pendingRetryAttempt = 0;
+  lastActiveLinkContext = null;
+  inFlightMessageTokens.clear();
+  for (const [id, deferred] of deferredCollabAdmissions.entries()) {
+    deferred.releaseReservation();
+    deferred.onScrubbed();
+    deferredCollabAdmissions.delete(id);
+  }
+  clearAllReservedRootTreeTurns();
+  for (const abortWaiter of [...activeIdleWaitAborters]) {
+    abortWaiter();
+  }
+  activeIdleWaitAborters.clear();
 }
 
 export function resetCollabInboundStateForTests(): void {
   cancelPendingCollabDrainRetry();
   rerunReconnectDrainRequested = false;
-  inFlightMessageIds.clear();
+  inFlightMessageTokens.clear();
   rootSessionLanes.clear();
   backgroundInboundPromises.clear();
+  deferredCollabAdmissions.clear();
+  lastActiveLinkContext = null;
+  registerCollabResendHooks();
   if (defaultSeenStore && typeof (defaultSeenStore as { close?: unknown }).close === 'function') {
     (defaultSeenStore as SqliteCollabSeenStore).close();
   }
@@ -730,6 +934,7 @@ async function runCollabDrainInternal(
     ...defaultDepsForLink(serverLink, clientDeps),
     ...deps,
   };
+  lastActiveLinkContext = { serverLink, deps: effectiveDeps, clientDeps, epoch: drainEpoch };
   if (activeReconnectDrain) {
     rerunReconnectDrainRequested = true;
     return activeReconnectDrain;

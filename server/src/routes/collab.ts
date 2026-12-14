@@ -552,10 +552,17 @@ async function verifyPersistedRowDeliveryEligibility(
       },
     };
   }
-  if (sourceCheck.access.accessKind === 'session_share') {
-    const sourceSessionToVerify = row.reply_to_session?.trim()
-      || (isEligibleCollabTargetSession({ name: row.from_session }) ? row.from_session : '');
-    if (sourceSessionToVerify && !await canUserAccessCollabSession(db, sourceCheck.access, row.user_id, sourceSessionToVerify, now)) {
+  if (sourceCheck.access.accessKind === 'session_share' || sourceCheck.access.accessKind === 'server_share') {
+    let sourceSessionToVerify = row.reply_to_session?.trim() || '';
+    if (!sourceSessionToVerify) {
+      if (/^deck_sub_[A-Za-z0-9_-]+$/u.test(row.from_session)) {
+        const subBinding = await readSessionBinding(db, row.from_server_id, row.from_session);
+        sourceSessionToVerify = subBinding?.rootSessionName ?? '';
+      } else if (isEligibleCollabTargetSession({ name: row.from_session })) {
+        sourceSessionToVerify = row.from_session.trim();
+      }
+    }
+    if (!sourceSessionToVerify || !await canUserAccessCollabSession(db, sourceCheck.access, row.user_id, sourceSessionToVerify, now)) {
       return {
         ok: false,
         reason: 'ineligible',
@@ -2633,7 +2640,11 @@ collabRoutes.post('/messages', async (c) => {
     typeof body.fromSession === 'string' ? body.fromSession : undefined,
     COLLAB_LIMITS.MAX_SESSION_CHARS,
   );
-  if ((caller.hasAuthorityToken && caller.authoritativeRootSession) || caller.sourceAccess.accessKind === 'session_share') {
+  if (
+    (caller.hasAuthorityToken && caller.authoritativeRootSession)
+    || caller.sourceAccess.accessKind === 'session_share'
+    || caller.sourceAccess.accessKind === 'server_share'
+  ) {
     const sessionToVerify = rawFromSession ?? caller.authoritativeRootSession ?? '';
     if (!sessionToVerify) {
       return c.json(

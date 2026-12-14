@@ -1009,6 +1009,8 @@ export function markTreeSessionActive(sessionName: string, now = Date.now()): vo
 }
 
 const rootTreeIdleListeners = new Map<string, Set<() => void>>();
+const reservedRootTurns = new Map<string, Set<string>>();
+const queuedTreeTurnProbes = new Set<(rootSessionName: string) => boolean>();
 
 function notifyRootTreeIdleListeners(rootSessionName: string): void {
   const listeners = rootTreeIdleListeners.get(rootSessionName);
@@ -1022,10 +1024,77 @@ function notifyRootTreeIdleListeners(rootSessionName: string): void {
   }
 }
 
+export function registerQueuedTreeTurnProbe(probe: (rootSessionName: string) => boolean): () => void {
+  queuedTreeTurnProbes.add(probe);
+  return () => {
+    queuedTreeTurnProbes.delete(probe);
+  };
+}
+
+function hasQueuedTreeTurn(rootSessionName: string): boolean {
+  for (const probe of queuedTreeTurnProbes) {
+    try {
+      if (probe(rootSessionName)) return true;
+    } catch {
+      // Ignore failing diagnostic probes.
+    }
+  }
+  return false;
+}
+
 export function isRootTreeTurnActive(sessionName: string): boolean {
   const rootSessionName = resolveDaemonRootSessionName(sessionName);
   const entry = treeAuthorities.get(rootSessionName);
   return Boolean(entry && entry.activeSessions.size > 0);
+}
+
+export function isRootTreeTurnBusy(sessionName: string): boolean {
+  const rootSessionName = resolveDaemonRootSessionName(sessionName);
+  if (isRootTreeTurnActive(rootSessionName)) return true;
+  if ((reservedRootTurns.get(rootSessionName)?.size ?? 0) > 0) return true;
+  return hasQueuedTreeTurn(rootSessionName);
+}
+
+export function isRootTreeRuntimeOrQueuedBusy(sessionName: string): boolean {
+  const rootSessionName = resolveDaemonRootSessionName(sessionName);
+  return isRootTreeTurnActive(rootSessionName) || hasQueuedTreeTurn(rootSessionName);
+}
+
+export function reserveRootTreeTurn(sessionName: string, reservationId: string): void {
+  const rootSessionName = resolveDaemonRootSessionName(sessionName);
+  let set = reservedRootTurns.get(rootSessionName);
+  if (!set) {
+    set = new Set();
+    reservedRootTurns.set(rootSessionName, set);
+  }
+  set.add(reservationId);
+}
+
+export function releaseRootTreeTurn(sessionName: string, reservationId: string): void {
+  const rootSessionName = resolveDaemonRootSessionName(sessionName);
+  const set = reservedRootTurns.get(rootSessionName);
+  if (set) {
+    set.delete(reservationId);
+    if (set.size === 0) reservedRootTurns.delete(rootSessionName);
+  }
+  if (!isRootTreeTurnBusy(rootSessionName)) {
+    queueMicrotask(() => notifyRootTreeIdleListeners(rootSessionName));
+  }
+}
+
+export function clearAllReservedRootTreeTurns(): void {
+  const roots = [...reservedRootTurns.keys()];
+  reservedRootTurns.clear();
+  for (const rootSessionName of roots) {
+    notifyRootTreeIdleListeners(rootSessionName);
+  }
+}
+
+export function notifyRootTreeBusyReleased(sessionName: string): void {
+  const rootSessionName = resolveDaemonRootSessionName(sessionName);
+  queueMicrotask(() => {
+    notifyRootTreeIdleListeners(rootSessionName);
+  });
 }
 
 export function onRootTreeIdle(sessionName: string, listener: () => void): () => void {
@@ -1524,6 +1593,7 @@ export function clearAllDaemonTurnAuthoritiesOnDisconnect(hooks?: {
   hooks?.scrubResendQueues?.();
   (hooks?.scrubQueueStore ?? scrubLoadedTransportQueueMemoryAuthorities)();
   hooks?.clearTaskPairAuthorities?.();
+  clearAllReservedRootTreeTurns();
 }
 
 export interface CanonicalRuntimeAuthorityAdapter {
@@ -2639,5 +2709,6 @@ export function clearProcessSharedMachineAuthoritiesForTests(): void {
   treeAuthorities.clear();
   pendingIdleRevokeHashes.clear();
   ownerGrantLineageByHash.clear();
+  reservedRootTurns.clear();
   rootTreeIdleListeners.clear();
 }
