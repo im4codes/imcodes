@@ -2161,4 +2161,159 @@ describe('cross-server collaboration MCP tools and inbound delivery', () => {
     await client.close();
     await server.close();
   });
+
+  it('passes through selfServer and peer 5h/7d quotaSummary from /targets and falls back cleanly on older servers', async () => {
+    // 1. Modern server returning selfServer + peer quotaSummary + session quota fields
+    const modernFetch = vi.fn(async (url: string) => {
+      if (url.includes('/api/collab/targets')) {
+        return new Response(JSON.stringify({
+          ok: true,
+          sameProjectOnly: true,
+          filterProject: 'imcodes',
+          selfServer: {
+            serverId: 'srv-k1',
+            serverName: 'k1-srv',
+            quotaSummary: {
+              providers: [
+                { agentType: 'agy-sdk', groupId: 'gemini', groupLabel: 'Gemini', fiveHourUsedPercent: 2, sevenDayUsedPercent: 6.13, updatedAt: 1000 },
+                { agentType: 'codex-sdk', fiveHourUsedPercent: null, sevenDayUsedPercent: 21, updatedAt: 1000 },
+              ],
+              updatedAt: 1000,
+            },
+          },
+          servers: [
+            {
+              serverId: 'srv-mini',
+              serverName: 'mini',
+              online: true,
+              lastHeartbeatAt: 1700000000000,
+              matchesProject: true,
+              quotaSummary: {
+                providers: [
+                  { agentType: 'claude-code-sdk', fiveHourUsedPercent: 5, sevenDayUsedPercent: 3.2, updatedAt: 2000 },
+                ],
+                updatedAt: 2000,
+              },
+              sessions: [
+                {
+                  name: 'deck_imcodes_brain',
+                  projectName: 'imcodes',
+                  projectDir: '/Users/mini/imcodes',
+                  role: 'brain',
+                  agentType: 'claude-code-sdk',
+                  label: 'Brain',
+                  state: 'idle',
+                  matchesProject: true,
+                  quotaLabel: '5h 5% · 7d 3.2%',
+                  quotaMeta: {
+                    primary: { usedPercent: 5, windowDurationMins: 300 },
+                    secondary: { usedPercent: 3.2, windowDurationMins: 10080 },
+                  },
+                  quotaUpdatedAt: 2000,
+                },
+              ],
+            },
+          ],
+        }), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    });
+
+    const modern = await connectDynamicClient(
+      { sessionName: 'deck_imcodes_brain', projectName: 'imcodes' },
+      {
+        collabDeps: {
+          clientDeps: {
+            loadCredential: async () => ({ serverUrl: 'https://app.example.invalid', serverId: 'srv-k1', token: 'tok-src' }),
+            fetchImpl: modernFetch as unknown as typeof fetch,
+          },
+        },
+        sendDeps: {
+          listSessions: () => [],
+        },
+      },
+    );
+    await modern.client.callTool({ name: 'mcp_tool_search', arguments: { query: 'group:collab' } });
+    const modernRes = await modern.client.callTool({ name: 'collab_list_targets', arguments: {} });
+    expect(modernRes.isError).toBeFalsy();
+    const modernParsed = JSON.parse((modernRes.content as Array<{ text: string }>)[0]!.text);
+    expect(modernParsed).toMatchObject({
+      status: 'ok',
+      selfServer: {
+        serverId: 'srv-k1',
+        quotaSummary: {
+          providers: [
+            expect.objectContaining({ agentType: 'agy-sdk', groupId: 'gemini', sevenDayUsedPercent: 6.13 }),
+            expect.objectContaining({ agentType: 'codex-sdk', sevenDayUsedPercent: 21 }),
+          ],
+        },
+      },
+      servers: [
+        expect.objectContaining({
+          serverId: 'srv-mini',
+          quotaSummary: {
+            providers: [
+              expect.objectContaining({ agentType: 'claude-code-sdk', fiveHourUsedPercent: 5, sevenDayUsedPercent: 3.2 }),
+            ],
+            updatedAt: 2000,
+          },
+        }),
+      ],
+    });
+    await modern.client.close();
+    await modern.server.close();
+
+    // 2. Legacy server omitting `selfServer` + local session store fallback populates `selfServer.quotaSummary`
+    const legacyFetch = vi.fn(async () => new Response(JSON.stringify({
+      ok: true,
+      sameProjectOnly: true,
+      filterProject: 'imcodes',
+      servers: [],
+    }), { status: 200, headers: { 'content-type': 'application/json' } }));
+
+    const legacy = await connectDynamicClient(
+      { sessionName: 'deck_imcodes_brain', projectName: 'imcodes' },
+      {
+        collabDeps: {
+          clientDeps: {
+            loadCredential: async () => ({ serverUrl: 'https://app.example.invalid', serverId: 'srv-legacy', token: 'tok-src' }),
+            fetchImpl: legacyFetch as unknown as typeof fetch,
+          },
+        },
+        sendDeps: {
+          listSessions: () => [{
+            name: 'deck_imcodes_brain',
+            projectName: 'imcodes',
+            projectDir: '/home/k1/codedeck',
+            role: 'brain',
+            agentType: 'codex-sdk',
+            state: 'idle',
+            reconciles: 0,
+            label: null,
+            quotaLabel: '7d 14%',
+            quotaMeta: { primary: { usedPercent: 14, windowDurationMins: 10080 } },
+            updatedAt: 5555,
+          }] as any,
+        },
+      },
+    );
+    await legacy.client.callTool({ name: 'mcp_tool_search', arguments: { query: 'group:collab' } });
+    const legacyRes = await legacy.client.callTool({ name: 'collab_list_targets', arguments: {} });
+    expect(legacyRes.isError).toBeFalsy();
+    const legacyParsed = JSON.parse((legacyRes.content as Array<{ text: string }>)[0]!.text);
+    expect(legacyParsed).toMatchObject({
+      status: 'ok',
+      selfServer: {
+        serverId: 'srv-legacy',
+        quotaSummary: {
+          providers: [
+            expect.objectContaining({ agentType: 'codex-sdk', sevenDayUsedPercent: 14, fiveHourUsedPercent: null }),
+          ],
+        },
+      },
+      servers: [],
+    });
+    await legacy.client.close();
+    await legacy.server.close();
+  });
 });

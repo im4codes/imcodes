@@ -5997,7 +5997,7 @@
     },
     {
       "name": "collab_list_targets",
-      "description": "List private non-shared servers and discoverable sessions; defaults to caller project.",
+      "description": "List private servers, sessions, and 5h/7d quota summaries (selfServer + peers); defaults to caller project.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -6030,6 +6030,20 @@
           },
           "sameProjectOnly": {
             "type": "boolean"
+          },
+          "selfServer": {
+            "anyOf": [
+              {
+                "type": "object",
+                "propertyNames": {
+                  "type": "string"
+                },
+                "additionalProperties": {}
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "servers": {
             "type": "array",

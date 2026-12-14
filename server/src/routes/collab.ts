@@ -20,6 +20,7 @@ import {
   COLLAB_SEND_OUTCOMES,
   COLLAB_WS_MSG,
   buildCollabCallerProjectKeys,
+  buildCollabServerQuotaSummary,
   collabUtf8ByteLength,
   doesSessionMatchProject,
   isEligibleCollabTargetSession,
@@ -29,10 +30,18 @@ import {
   type CollabDeliverPayload,
   type CollabErrorCode,
   type CollabPendingCursor,
+  type CollabQuotaObservationInput,
+  type CollabSelfServerSummary,
   type CollabTargetServer,
   type CollabTargetSession,
   type CollabTaskSummary,
 } from '../../../shared/cross-server-collab.js';
+import { isExecutionCloneRow } from '../db/queries.js';
+import {
+  coerceProviderQuotaMeta,
+  sanitizeProviderQuotaText,
+  type ProviderQuotaMeta,
+} from '../../../shared/provider-quota.js';
 
 interface CollabServerRow {
   id: string;
@@ -54,6 +63,22 @@ interface CollabSessionRow {
   role: string;
   agent_type: string;
   state: string;
+  quota_label?: string | null;
+  quota_usage_label?: string | null;
+  quota_meta?: ProviderQuotaMeta | string | null;
+  quota_updated_at?: number | string | null;
+  updated_at?: number | string | null;
+}
+
+interface CollabSubSessionQuotaRow {
+  server_id: string;
+  type: string;
+  quota_label?: string | null;
+  quota_usage_label?: string | null;
+  quota_meta?: ProviderQuotaMeta | string | null;
+  quota_updated_at?: number | string | null;
+  updated_at?: number | string | null;
+  execution_clone_metadata?: Record<string, unknown> | string | null;
 }
 
 interface CollabTaskSummaryRow {
@@ -826,6 +851,58 @@ function parseQueryString(raw: string | undefined, maxChars: number): string | n
 
 export const collabRoutes = new Hono<{ Bindings: Env }>();
 
+async function loadServerQuotaObservations(
+  db: Database,
+  serverId: string,
+  prefetchedSessions?: readonly CollabSessionRow[],
+): Promise<CollabQuotaObservationInput[]> {
+  const sessionRows = prefetchedSessions ?? await db.query<CollabSessionRow>(
+    `SELECT server_id, name, project_name, project_dir, label, role, agent_type, state,
+            quota_label, quota_usage_label, quota_meta, quota_updated_at, updated_at
+       FROM sessions
+      WHERE server_id = $1
+      ORDER BY created_at ASC`,
+    [serverId],
+  );
+  const subRows = await db.query<CollabSubSessionQuotaRow>(
+    `SELECT server_id, type, quota_label, quota_usage_label, quota_meta, quota_updated_at, updated_at, execution_clone_metadata
+       FROM sub_sessions
+      WHERE server_id = $1
+        AND closed_at IS NULL
+      ORDER BY created_at ASC`,
+    [serverId],
+  );
+  const observations: CollabQuotaObservationInput[] = [];
+  for (const s of sessionRows) {
+    observations.push({
+      agentType: s.agent_type,
+      quotaLabel: s.quota_label ?? null,
+      quotaUsageLabel: s.quota_usage_label ?? null,
+      quotaMeta: s.quota_meta ?? null,
+      quotaUpdatedAt: s.quota_updated_at ?? null,
+      sessionUpdatedAt: s.updated_at ?? null,
+    });
+  }
+  for (const sub of subRows) {
+    if (isExecutionCloneRow({ execution_clone_metadata: sub.execution_clone_metadata ?? null })) continue;
+    observations.push({
+      agentType: sub.type,
+      quotaLabel: sub.quota_label ?? null,
+      quotaUsageLabel: sub.quota_usage_label ?? null,
+      quotaMeta: sub.quota_meta ?? null,
+      quotaUpdatedAt: sub.quota_updated_at ?? null,
+      sessionUpdatedAt: sub.updated_at ?? null,
+    });
+  }
+  return observations;
+}
+
+function parseOptionalQuotaEpoch(value: number | string | null | undefined): number | null {
+  if (value == null || value === '') return null;
+  const num = typeof value === 'number' ? value : Number(value);
+  return Number.isFinite(num) && num > 0 ? Math.trunc(num) : null;
+}
+
 collabRoutes.get('/targets', async (c) => {
   const authResult = await authenticateDaemonServer(c, null);
   if (!authResult.ok) return daemonAuthFailure(c, authResult);
@@ -851,11 +928,19 @@ collabRoutes.get('/targets', async (c) => {
   const effectiveMatchKeys = explicitKeys.length > 0 ? explicitKeys : callerKeys;
   const filterDisplayProject = explicitProject ?? callerProject ?? (callerKeys[0] ?? null);
 
+  const selfObservations = await loadServerQuotaObservations(c.env.DB, sourceCheck.server.id);
+  const selfServer: CollabSelfServerSummary = {
+    serverId: sourceCheck.server.id,
+    serverName: sourceCheck.server.name,
+    quotaSummary: buildCollabServerQuotaSummary(selfObservations),
+  };
+
   if (filterByProject && effectiveMatchKeys.length === 0) {
     return c.json({
       ok: true,
       sameProjectOnly: true,
       filterProject: null,
+      selfServer,
       servers: [],
     });
   }
@@ -869,7 +954,8 @@ collabRoutes.get('/targets', async (c) => {
     if (!includeOffline && !online) continue;
 
     const rawSessions = await c.env.DB.query<CollabSessionRow>(
-      `SELECT server_id, name, project_name, project_dir, label, role, agent_type, state
+      `SELECT server_id, name, project_name, project_dir, label, role, agent_type, state,
+              quota_label, quota_usage_label, quota_meta, quota_updated_at, updated_at
          FROM sessions
         WHERE server_id = $1
         ORDER BY created_at ASC`,
@@ -882,6 +968,10 @@ collabRoutes.get('/targets', async (c) => {
         ? doesSessionMatchProject({ projectName: s.project_name, projectDir: s.project_dir }, effectiveMatchKeys)
         : false;
       if (filterByProject && !matchesProject) continue;
+      const quotaLabel = sanitizeProviderQuotaText(s.quota_label) ?? null;
+      const quotaUsageLabel = sanitizeProviderQuotaText(s.quota_usage_label) ?? null;
+      const quotaMeta = coerceProviderQuotaMeta(s.quota_meta) ?? null;
+      const quotaUpdatedAt = parseOptionalQuotaEpoch(s.quota_updated_at);
       sessions.push({
         name: s.name,
         projectName: s.project_name,
@@ -891,16 +981,22 @@ collabRoutes.get('/targets', async (c) => {
         label: s.label ?? null,
         state: s.state,
         matchesProject,
+        ...(quotaLabel !== null ? { quotaLabel } : {}),
+        ...(quotaUsageLabel !== null ? { quotaUsageLabel } : {}),
+        ...(quotaMeta !== null ? { quotaMeta } : {}),
+        ...(quotaUpdatedAt !== null ? { quotaUpdatedAt } : {}),
       });
     }
     if (filterByProject && sessions.length === 0) continue;
 
+    const serverObservations = await loadServerQuotaObservations(c.env.DB, server.id, rawSessions);
     out.push({
       serverId: server.id,
       serverName: server.name,
       online,
       lastHeartbeatAt: server.last_heartbeat_at ?? null,
       matchesProject: sessions.some((s) => s.matchesProject),
+      quotaSummary: buildCollabServerQuotaSummary(serverObservations),
       sessions,
     });
   }
@@ -909,6 +1005,7 @@ collabRoutes.get('/targets', async (c) => {
     ok: true,
     sameProjectOnly: filterByProject,
     filterProject: filterByProject ? filterDisplayProject : null,
+    selfServer,
     servers: out,
   });
 });

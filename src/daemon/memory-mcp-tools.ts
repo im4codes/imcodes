@@ -1,5 +1,6 @@
 import { parseMcpAskUserInput } from '../../shared/ask-question-normalize.js';
 import { isIncognitoSessionName } from '../../shared/session-incognito-context.js';
+import { isKnownTestSessionLike } from '../../shared/test-session-guard.js';
 import { isMemoryScope, isSharedProjectionScope, MEMORY_RETIREMENT_ALLOW, MEMORY_RETIREMENT_ALREADY_DELETED } from '../../shared/memory-scope.js';
 import { SHARED_MACHINE_AUTHORITY_HEADER } from '../../shared/shared-machine-authority.js';
 import { SESSION_INCOGNITO_MEMORY_DISABLED } from '../../shared/session-incognito-types.js';
@@ -38,10 +39,14 @@ import {
   COLLAB_ERRORS,
   COLLAB_LIMITS,
   COLLAB_SEND_OUTCOMES,
+  buildCollabServerQuotaSummary,
   collabUtf8ByteLength,
   extractProjectBasename,
   isValidCollabHistoryKind,
+  type CollabQuotaObservationInput,
+  type CollabSelfServerSummary,
 } from '../../shared/cross-server-collab.js';
+import { loadDaemonCredential } from './machine-mcp-deps.js';
 import {
   CollabClientError,
   collabGetSessionHistory as clientCollabGetSessionHistory,
@@ -6833,9 +6838,61 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
                 knownServerIdsByName.delete(nameKey);
               }
             }
+            const localSessions = deps.sendDeps?.listSessions ? deps.sendDeps.listSessions() : listStoredSessions();
+            const localObservations: CollabQuotaObservationInput[] = [];
+            for (const s of localSessions) {
+              if (!s || isIncognitoSessionName(s.name)) continue;
+              if (isKnownTestSessionLike({ name: s.name, projectName: s.projectName, projectDir: s.projectDir })) continue;
+              if (!s.quotaLabel && !s.quotaUsageLabel && !s.quotaMeta) continue;
+              localObservations.push({
+                agentType: s.agentType,
+                quotaLabel: s.quotaLabel ?? null,
+                quotaUsageLabel: s.quotaUsageLabel ?? null,
+                quotaMeta: s.quotaMeta ?? null,
+                sessionUpdatedAt: s.updatedAt ?? null,
+              });
+            }
+            let selfServer: CollabSelfServerSummary | null | undefined = res.selfServer;
+            if (selfServer && localObservations.length > 0) {
+              const existingSummary = selfServer.quotaSummary;
+              if (!existingSummary || existingSummary.providers.length === 0) {
+                selfServer = {
+                  ...selfServer,
+                  quotaSummary: buildCollabServerQuotaSummary(localObservations),
+                };
+              } else {
+                const existingKeys = new Set(
+                  existingSummary.providers.map((entry) => `${entry.agentType}\0${entry.groupId ?? ''}`),
+                );
+                const localSummary = buildCollabServerQuotaSummary(localObservations);
+                const missingLocal = localSummary.providers.filter(
+                  (entry) => !existingKeys.has(`${entry.agentType}\0${entry.groupId ?? ''}`),
+                );
+                if (missingLocal.length > 0) {
+                  selfServer = {
+                    ...selfServer,
+                    quotaSummary: {
+                      providers: [...existingSummary.providers, ...missingLocal].sort((a, b) => {
+                        const agentCmp = a.agentType.localeCompare(b.agentType);
+                        return agentCmp !== 0 ? agentCmp : (a.groupId ?? '').localeCompare(b.groupId ?? '');
+                      }),
+                      updatedAt: existingSummary.updatedAt ?? localSummary.updatedAt ?? null,
+                    },
+                  };
+                }
+              }
+            } else if (!selfServer && localObservations.length > 0) {
+              const creds = await (deps.collabDeps?.clientDeps?.loadCredential ?? loadDaemonCredential)();
+              selfServer = {
+                serverId: creds?.serverId ?? 'local',
+                serverName: 'self',
+                quotaSummary: buildCollabServerQuotaSummary(localObservations),
+              };
+            }
             return {
               status: 'ok',
               sameProjectOnly: res.sameProjectOnly,
+              ...(selfServer !== undefined ? { selfServer } : {}),
               servers: res.servers,
             };
           } catch (err) {
@@ -7867,6 +7924,7 @@ const machineToolOutputSchemas: Partial<Record<MemoryMcpToolName, z.ZodTypeAny>>
   [MEMORY_MCP_TOOL_NAMES.COLLAB_LIST_TARGETS]: z.strictObject({
     status: z.literal('ok'),
     sameProjectOnly: z.boolean(),
+    selfServer: z.record(z.string(), z.unknown()).nullable().optional(),
     servers: z.array(z.record(z.string(), z.unknown())),
   }),
   [MEMORY_MCP_TOOL_NAMES.COLLAB_LIST_TASKS]: z.strictObject({

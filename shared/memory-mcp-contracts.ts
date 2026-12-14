@@ -1868,7 +1868,7 @@ export const MEMORY_MCP_TOOL_CONTRACTS: Readonly<Record<MemoryMcpToolName, Memor
   },
   [MEMORY_MCP_TOOL_NAMES.COLLAB_LIST_TARGETS]: {
     name: MEMORY_MCP_TOOL_NAMES.COLLAB_LIST_TARGETS,
-    description: 'List private non-shared servers and discoverable sessions; defaults to caller project.',
+    description: 'List private servers, sessions, and 5h/7d quota summaries (selfServer + peers); defaults to caller project.',
     inputSchema: objectSchema({
       project: stringSchema('Explicit project name/path filter.', { minLength: 1, maxLength: COLLAB_LIMITS.MAX_PROJECT_CHARS }),
       sameProjectOnly: booleanSchema('Filter to same project (default true).'),
@@ -1878,7 +1878,8 @@ export const MEMORY_MCP_TOOL_CONTRACTS: Readonly<Record<MemoryMcpToolName, Memor
     outputSchema: objectSchema({
       status: stringSchema('ok.', { enum: ['ok'] }),
       sameProjectOnly: booleanSchema('Whether project filtering applied.'),
-      servers: { type: 'array', description: 'Private servers and sessions.', items: { type: 'object', additionalProperties: true } },
+      selfServer: { type: 'object', description: 'Caller server quota summary.', additionalProperties: true },
+      servers: { type: 'array', description: 'Private servers, sessions, and quota summaries.', items: { type: 'object', additionalProperties: true } },
     }, ['status', 'servers']),
   },
   [MEMORY_MCP_TOOL_NAMES.COLLAB_LIST_TASKS]: {

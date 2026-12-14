@@ -508,7 +508,7 @@ import {
 import { resolveStandardServerTunnelAccess } from '../routes/share-http-auth.js';
 import { evaluateUserAccess, loadUserAccess } from '../security/user-status.js';
 import { getSessionRuntimeType } from '../../../shared/agent-types.js';
-import { updateServerHeartbeat, updateServerStatus, upsertDiscussion, insertDiscussionRound, upsertSubSessionWithResult, createSubSessionsBatch, getSubSessionById, deleteSubSession, isExecutionCloneRow, updateSubSession, upsertOrchestrationRun, updateProviderStatus, clearProviderStatus, updateProviderRemoteSessions, upsertSessionTextTailCacheEvent, scheduleSessionTextTailCacheEvent, flushSessionTextTailCacheForServer, getUserPref, setUserPref, deleteUserPref, getDbSessionsByServer, getUserById, insertDiscussionComment } from '../db/queries.js';
+import { updateServerHeartbeat, updateServerStatus, upsertDiscussion, insertDiscussionRound, upsertSubSessionWithResult, createSubSessionsBatch, getSubSessionById, deleteSubSession, isExecutionCloneRow, updateSubSession, updateSessionsQuotaBatch, updateSubSessionsQuotaBatch, upsertOrchestrationRun, updateProviderStatus, clearProviderStatus, updateProviderRemoteSessions, upsertSessionTextTailCacheEvent, scheduleSessionTextTailCacheEvent, flushSessionTextTailCacheForServer, getUserPref, setUserPref, deleteUserPref, getDbSessionsByServer, getUserById, insertDiscussionComment, type SessionQuotaPersistItem } from '../db/queries.js';
 import {
   SUBSESSION_CREATED_BATCH_MSG,
   SUBSESSION_SYNC_BATCH_MAX_ITEMS,
@@ -771,6 +771,10 @@ import {
   type TimelineSubscriptionMode,
 } from '../../../shared/timeline-protocol.js';
 import { isVisibleSessionStatePayload } from '../../../shared/session-activity-types.js';
+import {
+  coerceProviderQuotaMeta,
+  sanitizeProviderQuotaText,
+} from '../../../shared/provider-quota.js';
 import { TIMELINE_PAYLOAD_BUDGET_BYTES } from '../../../shared/timeline-payload-budget.js';
 import {
   TIMELINE_HISTORY_LIMITS,
@@ -1729,6 +1733,53 @@ type TimelineDataPlaneJob = {
 
 const WATCH_RECENT_TEXT_CAP = 5;
 const WATCH_RECENT_TEXT_MAX_CHARS = 160;
+const SESSION_QUOTA_PERSIST_REFRESH_MS = 5 * 60_000;
+const SESSION_QUOTA_EMPTY_SIGNATURE = '||';
+
+interface CachedSessionQuotaState {
+  signature: string;
+  updatedAt: number;
+}
+
+interface RawSessionQuotaInput {
+  key: string;
+  rawQuotaLabel: unknown;
+  rawQuotaUsageLabel: unknown;
+  rawQuotaMeta: unknown;
+}
+
+function collectChangedSessionQuotaWrites(
+  inputs: readonly RawSessionQuotaInput[],
+  cache: ReadonlyMap<string, CachedSessionQuotaState>,
+  nowMs: number,
+): Array<SessionQuotaPersistItem & { signature: string }> {
+  const pending: Array<SessionQuotaPersistItem & { signature: string }> = [];
+  for (const input of inputs) {
+    if (!input.key) continue;
+    const quotaLabel = sanitizeProviderQuotaText(input.rawQuotaLabel) ?? null;
+    const quotaUsageLabel = sanitizeProviderQuotaText(input.rawQuotaUsageLabel) ?? null;
+    const quotaMeta = coerceProviderQuotaMeta(input.rawQuotaMeta) ?? null;
+    const signature = `${quotaLabel ?? ''}|${quotaUsageLabel ?? ''}|${quotaMeta ? JSON.stringify(quotaMeta) : ''}`;
+    const prev = cache.get(input.key);
+    if (!prev && signature === SESSION_QUOTA_EMPTY_SIGNATURE) continue;
+    if (
+      prev
+      && prev.signature === signature
+      && (signature === SESSION_QUOTA_EMPTY_SIGNATURE || (nowMs - prev.updatedAt) < SESSION_QUOTA_PERSIST_REFRESH_MS)
+    ) {
+      continue;
+    }
+    pending.push({
+      key: input.key,
+      quotaLabel,
+      quotaUsageLabel,
+      quotaMeta,
+      quotaUpdatedAt: nowMs,
+      signature,
+    });
+  }
+  return pending;
+}
 let idlePushSettleMs = process.env.NODE_ENV === 'test' ? 0 : 300;
 // Human-facing heartbeat for no-subscriber drops. The counter records each one;
 // this keeps the log readable when a whole app-background window is discarded.
@@ -2696,6 +2747,8 @@ export class WsBridge {
   private lastHeartbeatDbStatus: 'online' | 'offline' | null = null;
   private controlledNodeRuntimeArch: string | null = null;
   private heartbeatDbStateSeq = 0;
+  private persistedMainSessionQuota = new Map<string, CachedSessionQuotaState>();
+  private persistedSubSessionQuota = new Map<string, CachedSessionQuotaState>();
   private lastPresenceLeaseSuccessAt = 0;
   private presenceLeaseOwnerSeq = 0;
   private presenceLeaseInFlight = false;
@@ -2715,6 +2768,8 @@ export class WsBridge {
     this.lastHeartbeatDbCapabilitiesGeneration = null;
     this.lastHeartbeatDbStatus = status;
     this.heartbeatDbStateSeq += 1;
+    this.persistedMainSessionQuota.clear();
+    this.persistedSubSessionQuota.clear();
     if (status === 'offline' || status === null) {
       this.lastHeartbeatReceivedAt = 0;
       this.lastPresenceLeaseSuccessAt = 0;
@@ -12757,6 +12812,7 @@ export class WsBridge {
         this.taskPairEngineEnvDisabled = msg.taskPairEngineEnvDisabled === true;
         this.replaceActiveMainSessions(msg.sessions);
         this.pruneMainSessionRecentText(msg.sessions);
+        this.persistMainSessionsQuotaFromList(msg.sessions);
         const sessions = Array.isArray(msg.sessions)
           ? msg.sessions.map((rawSession) => {
               if (!rawSession || typeof rawSession !== 'object') return rawSession;
@@ -13110,6 +13166,12 @@ export class WsBridge {
             if (Object.keys(resolved.explicitClearFields).length > 0) {
               await updateSubSession(db, resolved.row.id, this.serverId, resolved.explicitClearFields);
             }
+            await this.persistSubSessionsQuota(db, [{
+              key: resolved.row.id,
+              rawQuotaLabel: single.item.quotaLabel,
+              rawQuotaUsageLabel: single.item.quotaUsageLabel,
+              rawQuotaMeta: single.item.quotaMeta,
+            }]);
             if (confirmedTransport) {
               resolved.frame.transportConfig = confirmedTransport.transportConfig;
               resolved.frame.transportConfigVersion = confirmedTransport.transportConfigVersion;
@@ -13147,6 +13209,15 @@ export class WsBridge {
               }
               this.setCachedSessionAgentType(entry.sessionName, entry.resolved.row.type);
             }
+            await this.persistSubSessionsQuota(
+              db,
+              chunk.map((entry) => ({
+                key: entry.resolved.row.id,
+                rawQuotaLabel: entry.item.quotaLabel,
+                rawQuotaUsageLabel: entry.item.quotaUsageLabel,
+                rawQuotaMeta: entry.item.quotaMeta,
+              })),
+            );
             await this.refreshAllNonServerShareCoveredSessions();
             this.broadcastSubsessionCreatedBatch(chunk.map((entry) => entry.resolved.frame));
           }
@@ -13164,6 +13235,7 @@ export class WsBridge {
     if (type === 'subsession.close' && this.db) {
       if (typeof msg.id === 'string' && this.incognitoSessions.has(`deck_sub_${msg.id}`)) return;
       if (typeof msg.id === 'string' && msg.id) {
+        this.persistedSubSessionQuota.delete(msg.id);
         const sessionName = `deck_sub_${msg.id}`;
         const hadActive = this.activeSubSessions.delete(sessionName);
         this.subIdentityProjectKeys.delete(sessionName);
@@ -13251,6 +13323,7 @@ export class WsBridge {
         return;
       }
       if (id) {
+        this.persistedSubSessionQuota.delete(id);
         const sessionName = `deck_sub_${id}`;
         this.recentTextBySession.delete(sessionName);
         const hadActiveSub = this.activeSubSessions.delete(sessionName);
@@ -13878,6 +13951,79 @@ export class WsBridge {
       .sort()
       .join('|');
     if (prevDigest !== nextDigest) this.maybeScheduleLiveActivityUpdate();
+  }
+
+  private persistMainSessionsQuotaFromList(rawSessions: unknown): void {
+    const db = this.db;
+    if (!db || !Array.isArray(rawSessions) || this.daemonNodeRole === NODE_ROLE.CONTROLLED) return;
+
+    const inputs: RawSessionQuotaInput[] = [];
+    const activeNames = new Set<string>();
+    for (const rawItem of rawSessions) {
+      if (!rawItem || typeof rawItem !== 'object') continue;
+      const row = rawItem as Record<string, unknown>;
+      const name = typeof row.name === 'string' ? row.name.trim() : '';
+      if (!name || name.startsWith(SUBSESSION_NAME_PREFIX)) continue;
+      if (isIncognitoSession(row) || this.incognitoSessions.has(name)) continue;
+      if (isKnownTestSessionLike({
+        name,
+        projectName: typeof row.project === 'string' ? row.project : undefined,
+        projectDir: typeof row.projectDir === 'string' ? row.projectDir : undefined,
+      })) {
+        continue;
+      }
+      activeNames.add(name);
+      inputs.push({
+        key: name,
+        rawQuotaLabel: row.quotaLabel,
+        rawQuotaUsageLabel: row.quotaUsageLabel,
+        rawQuotaMeta: row.quotaMeta,
+      });
+    }
+    for (const cachedName of this.persistedMainSessionQuota.keys()) {
+      if (!activeNames.has(cachedName)) this.persistedMainSessionQuota.delete(cachedName);
+    }
+
+    const nowMs = Date.now();
+    const initialChanges = collectChangedSessionQuotaWrites(inputs, this.persistedMainSessionQuota, nowMs);
+    if (initialChanges.length === 0) return;
+
+    void this.runSerializedMultiSessionDbMutation(
+      initialChanges.map((item) => item.key),
+      async () => {
+        const toPersist = collectChangedSessionQuotaWrites(inputs, this.persistedMainSessionQuota, Date.now());
+        if (toPersist.length === 0) return;
+        const committed = await updateSessionsQuotaBatch(db, this.serverId, toPersist);
+        for (const item of toPersist) {
+          if (committed === null || committed.has(item.key)) {
+            this.persistedMainSessionQuota.set(item.key, {
+              signature: item.signature,
+              updatedAt: item.quotaUpdatedAt,
+            });
+          }
+        }
+      },
+    ).catch((err) => {
+      logger.warn({ err, serverId: this.serverId }, 'Failed to persist main session quota metadata');
+    });
+  }
+
+  private async persistSubSessionsQuota(
+    db: Database,
+    inputs: readonly RawSessionQuotaInput[],
+  ): Promise<void> {
+    if (inputs.length === 0) return;
+    const toPersist = collectChangedSessionQuotaWrites(inputs, this.persistedSubSessionQuota, Date.now());
+    if (toPersist.length === 0) return;
+    const committed = await updateSubSessionsQuotaBatch(db, this.serverId, toPersist);
+    for (const item of toPersist) {
+      if (committed === null || committed.has(item.key)) {
+        this.persistedSubSessionQuota.set(item.key, {
+          signature: item.signature,
+          updatedAt: item.quotaUpdatedAt,
+        });
+      }
+    }
   }
 
   private pruneMainSessionRecentText(rawSessions: unknown): void {

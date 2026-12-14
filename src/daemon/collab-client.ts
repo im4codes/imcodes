@@ -8,6 +8,7 @@ import {
   type CollabHistorySummaryItem,
   type CollabHistoryToolEvent,
   type CollabPendingCursor,
+  type CollabSelfServerSummary,
   type CollabSendOutcome,
   type CollabTargetServer,
   type CollabTaskSummary,
@@ -57,6 +58,7 @@ export interface CollabListTargetsParams {
 export interface CollabListTargetsResponse {
   sameProjectOnly: boolean;
   filterProject: string | null;
+  selfServer?: CollabSelfServerSummary | null;
   servers: CollabTargetServer[];
 }
 
@@ -228,11 +230,16 @@ export async function collabListTargets(
   const raw = await doCollabFetch<{
     sameProjectOnly?: boolean;
     filterProject?: string | null;
+    selfServer?: CollabSelfServerSummary | null;
     servers?: CollabTargetServer[];
   }>(deps, creds, suffix, { method: 'GET' });
+  const selfServer = raw.selfServer && typeof raw.selfServer === 'object' && typeof raw.selfServer.serverId === 'string'
+    ? raw.selfServer
+    : undefined;
   return {
     sameProjectOnly: Boolean(raw.sameProjectOnly),
     filterProject: typeof raw.filterProject === 'string' ? raw.filterProject : null,
+    ...(selfServer !== undefined ? { selfServer } : {}),
     servers: Array.isArray(raw.servers) ? raw.servers : [],
   };
 }

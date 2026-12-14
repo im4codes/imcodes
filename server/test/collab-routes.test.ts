@@ -45,7 +45,27 @@ interface SessionRow {
   role: string;
   agent_type: string;
   state: string;
+  quota_label?: string | null;
+  quota_usage_label?: string | null;
+  quota_meta?: unknown;
+  quota_updated_at?: number | null;
+  updated_at?: number | null;
   created_at: number;
+}
+
+interface SubSessionRow {
+  server_id: string;
+  name: string;
+  parent_session: string | null;
+  id?: string;
+  type?: string;
+  closed_at?: number | null;
+  quota_label?: string | null;
+  quota_usage_label?: string | null;
+  quota_meta?: unknown;
+  quota_updated_at?: number | null;
+  updated_at?: number | null;
+  execution_clone_metadata?: unknown;
 }
 
 interface TaskRow {
@@ -90,7 +110,7 @@ interface CollabRow {
 function makeCollabTestEnv() {
   const servers = new Map<string, ServerRow>();
   const sessions: SessionRow[] = [];
-  const subSessions: Array<{ server_id: string; name: string; parent_session: string | null }> = [];
+  const subSessions: SubSessionRow[] = [];
   const tasks: TaskRow[] = [];
   const messages = new Map<string, CollabRow>();
   const serverShares: Array<{ server_id: string; expires_at: number | null }> = [];
@@ -98,6 +118,7 @@ function makeCollabTestEnv() {
   const subSessionShares: Array<{ server_id: string; expires_at: number | null }> = [];
   const machineGroupTeams: Array<{ server_id: string; user_id: string; owner_user_id: string }> = [];
   const notifyQueries: Array<{ channel: string; payload: string }> = [];
+  const quotaDbWrites: Array<{ table: 'sessions' | 'sub_sessions'; serverId: string; keys: string[] }> = [];
 
   const db: Database = {
     query: async <T = unknown>(sql: string, params: unknown[] = []): Promise<T[]> => {
@@ -131,6 +152,53 @@ function makeCollabTestEnv() {
         return sessions
           .filter((s) => s.server_id === serverId)
           .sort((a, b) => a.created_at - b.created_at) as T[];
+      }
+      if (sql.includes('FROM sub_sessions') && sql.includes('WHERE server_id = $1') && sql.includes('closed_at IS NULL')) {
+        const [serverId] = params as [string];
+        return subSessions
+          .filter((s) => s.server_id === serverId && s.closed_at == null && typeof s.type === 'string' && s.type.length > 0) as T[];
+      }
+      if (sql.startsWith('UPDATE sessions AS t') && sql.includes('RETURNING t.name AS entity_key')) {
+        const serverId = String(params[0]);
+        const updatedKeys: Array<{ entity_key: string }> = [];
+        for (let i = 1; i < params.length; i += 5) {
+          const key = String(params[i]);
+          const qLabel = params[i + 1] as string | null;
+          const qUsage = params[i + 2] as string | null;
+          const qMeta = params[i + 3] == null ? null : JSON.parse(String(params[i + 3]));
+          const qUpdatedAt = Number(params[i + 4]);
+          const row = sessions.find((s) => s.server_id === serverId && s.name === key);
+          if (row) {
+            row.quota_label = qLabel;
+            row.quota_usage_label = qUsage;
+            row.quota_meta = qMeta;
+            row.quota_updated_at = qUpdatedAt;
+            updatedKeys.push({ entity_key: key });
+          }
+        }
+        quotaDbWrites.push({ table: 'sessions', serverId, keys: updatedKeys.map((r) => r.entity_key) });
+        return updatedKeys as T[];
+      }
+      if (sql.startsWith('UPDATE sub_sessions AS t') && sql.includes('RETURNING t.id AS entity_key')) {
+        const serverId = String(params[0]);
+        const updatedKeys: Array<{ entity_key: string }> = [];
+        for (let i = 1; i < params.length; i += 5) {
+          const key = String(params[i]);
+          const qLabel = params[i + 1] as string | null;
+          const qUsage = params[i + 2] as string | null;
+          const qMeta = params[i + 3] == null ? null : JSON.parse(String(params[i + 3]));
+          const qUpdatedAt = Number(params[i + 4]);
+          const row = subSessions.find((s) => s.server_id === serverId && s.id === key);
+          if (row) {
+            row.quota_label = qLabel;
+            row.quota_usage_label = qUsage;
+            row.quota_meta = qMeta;
+            row.quota_updated_at = qUpdatedAt;
+            updatedKeys.push({ entity_key: key });
+          }
+        }
+        quotaDbWrites.push({ table: 'sub_sessions', serverId, keys: updatedKeys.map((r) => r.entity_key) });
+        return updatedKeys as T[];
       }
       if (sql.includes('FROM global_task_pair_summaries')) {
         const ids = new Set((params[0] as string[]) ?? []);
@@ -216,6 +284,32 @@ function makeCollabTestEnv() {
         const [serverId] = params as [string];
         const hit = machineGroupTeams.some((r) => r.server_id === serverId && r.user_id !== r.owner_user_id);
         return (hit ? { '?column?': 1 } : null) as T | null;
+      }
+      if (sql.includes('INSERT INTO sub_sessions') && sql.includes('RETURNING')) {
+        const subId = String(params[0]);
+        const srvId = String(params[1]);
+        const subType = String(params[2]);
+        let row = subSessions.find((s) => s.server_id === srvId && s.id === subId);
+        if (!row) {
+          row = {
+            id: subId,
+            server_id: srvId,
+            name: `deck_sub_${subId}`,
+            type: subType,
+            parent_session: (params[8] as string | null) ?? null,
+            closed_at: null,
+            updated_at: Number(params[14] ?? Date.now()),
+            execution_clone_metadata: params[20] == null ? null : JSON.parse(String(params[20])),
+          };
+          subSessions.push(row);
+        } else {
+          row.type = subType;
+          row.closed_at = null;
+        }
+        return {
+          ...row,
+          transport_config: JSON.parse(String(params[19] ?? '{}')),
+        } as T;
       }
       if (sql.includes('FROM sub_sessions')) {
         const [serverId, name] = params as [string, string];
@@ -313,6 +407,7 @@ function makeCollabTestEnv() {
     subSessionShares,
     machineGroupTeams,
     notifyQueries,
+    quotaDbWrites,
   };
 }
 
@@ -1948,5 +2043,289 @@ describe('cross-server collaboration routes and guards', () => {
     });
     expect(msgRes.status).toBe(201);
     expect(await msgRes.json()).toMatchObject({ toServerId: 'srv-dup-2' });
+  });
+
+  it('defines idempotent 150_sessions_quota_metadata.sql columns on sessions and sub_sessions', () => {
+    const sqlPath = resolve(__dirname, '../src/db/migrations/150_sessions_quota_metadata.sql');
+    const sql = readFileSync(sqlPath, 'utf8');
+    expect(sql).toContain('ALTER TABLE sessions');
+    expect(sql).toContain('ALTER TABLE sub_sessions');
+    for (const col of ['quota_label TEXT', 'quota_usage_label TEXT', 'quota_meta JSONB', 'quota_updated_at BIGINT']) {
+      expect(sql).toContain(`ADD COLUMN IF NOT EXISTS ${col}`);
+    }
+  });
+
+  it('throttles WsBridge quota persistence to PG and serves multi-pod 5h/7d selfServer and peer quota summaries while enforcing share/account isolation', async () => {
+    const ctx = makeCollabTestEnv();
+    const now = Date.now();
+    const tokSrc = registerServer(ctx, { id: 'srv-k1', name: 'k1-srv', status: 'online', heartbeatAt: now });
+    const tokMini = registerServer(ctx, { id: 'srv-mini', name: 'mini', status: 'online', heartbeatAt: now });
+    registerServer(ctx, { id: 'srv-shared', name: 'shared-box', status: 'online', heartbeatAt: now });
+    registerServer(ctx, { id: 'srv-other', name: 'bob-box', userId: 'user-2', status: 'online', heartbeatAt: now });
+    ctx.serverShares.push({ server_id: 'srv-shared', expires_at: null });
+
+    ctx.sessions.push(
+      {
+        server_id: 'srv-k1',
+        name: 'deck_imcodes_brain',
+        project_name: 'imcodes',
+        project_dir: '/home/k1/codedeck',
+        label: 'Brain',
+        role: 'brain',
+        agent_type: 'agy-sdk',
+        state: 'idle',
+        created_at: 1,
+      },
+      {
+        server_id: 'srv-mini',
+        name: 'deck_imcodes_brain',
+        project_name: 'imcodes',
+        project_dir: '/Users/mini/imcodes',
+        label: 'Mini Brain',
+        role: 'brain',
+        agent_type: 'claude-code-sdk',
+        state: 'idle',
+        created_at: 2,
+      },
+      {
+        server_id: 'srv-shared',
+        name: 'deck_imcodes_brain',
+        project_name: 'imcodes',
+        project_dir: '/srv/shared/imcodes',
+        label: 'Shared Secret',
+        role: 'brain',
+        agent_type: 'codex-sdk',
+        state: 'idle',
+        quota_label: '7d 99%',
+        quota_meta: { primary: { usedPercent: 99, windowDurationMins: 10080 } },
+        quota_updated_at: now,
+        created_at: 3,
+      },
+      {
+        server_id: 'srv-other',
+        name: 'deck_imcodes_brain',
+        project_name: 'imcodes',
+        project_dir: '/srv/bob/imcodes',
+        label: 'Bob Secret',
+        role: 'brain',
+        agent_type: 'codex-sdk',
+        state: 'idle',
+        quota_label: '7d 88%',
+        quota_meta: { primary: { usedPercent: 88, windowDurationMins: 10080 } },
+        quota_updated_at: now,
+        created_at: 4,
+      },
+    );
+
+    const k1Conn = await attachMockDaemonBridge(ctx, 'srv-k1', tokSrc);
+    const miniConn = await attachMockDaemonBridge(ctx, 'srv-mini', tokMini);
+
+    const k1SessionList = {
+      type: 'session_list',
+      sessions: [
+        {
+          name: 'deck_imcodes_brain',
+          state: 'idle',
+          project: 'imcodes',
+          agentType: 'agy-sdk',
+          quotaLabel: 'Gemini 5h 1% · 7d 6.13% | Claude/GPT 5h 22% · 7d 31%',
+          quotaUsageLabel: '1/5',
+          quotaMeta: {
+            groups: [
+              {
+                id: 'gemini',
+                label: 'Gemini',
+                primary: { usedPercent: 1, windowDurationMins: 300 },
+                secondary: { usedPercent: 6.13, windowDurationMins: 10080, resetsAt: 1790001000 },
+              },
+              {
+                id: 'claude-gpt',
+                label: 'Claude/GPT',
+                primary: { usedPercent: 22, windowDurationMins: 300 },
+                secondary: { usedPercent: 31, windowDurationMins: 10080, resetsAt: 1790002000 },
+              },
+            ],
+            internalSecret: 'should-be-stripped',
+          },
+        },
+        {
+          // Incognito session MUST NOT be persisted to DB
+          name: 'deck_incognito_brain',
+          state: 'idle',
+          project: 'imcodes',
+          agentType: 'codex-sdk',
+          incognito: true,
+          quotaLabel: '7d 50%',
+          quotaMeta: { primary: { usedPercent: 50, windowDurationMins: 10080 } },
+        },
+      ],
+    };
+
+    // Emit identical session_list twice -> only 1 PG write due to change/throttle guard
+    k1Conn.emitRaw(k1SessionList);
+    await vi.waitFor(() => {
+      expect(ctx.quotaDbWrites.filter((w) => w.table === 'sessions' && w.serverId === 'srv-k1')).toHaveLength(1);
+    });
+    k1Conn.emitRaw(k1SessionList);
+    await new Promise((r) => setTimeout(r, 30));
+    expect(ctx.quotaDbWrites.filter((w) => w.table === 'sessions' && w.serverId === 'srv-k1')).toHaveLength(1);
+
+    // Emit subsession.sync for k1 Codex worker + closed/clone rows that must NOT enter quota summary
+    k1Conn.emitRaw({
+      type: 'subsession.sync',
+      id: 'cx1',
+      sessionType: 'codex-sdk',
+      parentSession: 'deck_imcodes_brain',
+      cwd: '/home/k1/codedeck',
+      quotaLabel: '7d 21%',
+      quotaUsageLabel: '3/5',
+      quotaMeta: { primary: { usedPercent: 21, windowDurationMins: 10080, resetsAt: 1790100000 } },
+    });
+    await vi.waitFor(() => {
+      expect(ctx.quotaDbWrites.filter((w) => w.table === 'sub_sessions' && w.serverId === 'srv-k1')).toHaveLength(1);
+    });
+    // Repeat unchanged subsession.sync -> 0 additional quota writes
+    k1Conn.emitRaw({
+      type: 'subsession.sync',
+      id: 'cx1',
+      sessionType: 'codex-sdk',
+      parentSession: 'deck_imcodes_brain',
+      cwd: '/home/k1/codedeck',
+      quotaLabel: '7d 21%',
+      quotaUsageLabel: '3/5',
+      quotaMeta: { primary: { usedPercent: 21, windowDurationMins: 10080, resetsAt: 1790100000 } },
+    });
+    await new Promise((r) => setTimeout(r, 30));
+    expect(ctx.quotaDbWrites.filter((w) => w.table === 'sub_sessions' && w.serverId === 'srv-k1')).toHaveLength(1);
+
+    // Batch subsession.sync_batch updates quota on change without rewriting unchanged entries
+    k1Conn.emitRaw({
+      type: 'subsession.sync.batch',
+      items: [
+        {
+          id: 'cx1',
+          sessionType: 'codex-sdk',
+          parentSession: 'deck_imcodes_brain',
+          cwd: '/home/k1/codedeck',
+          quotaLabel: '7d 23%',
+          quotaUsageLabel: '3/5',
+          quotaMeta: { primary: { usedPercent: 23, windowDurationMins: 10080, resetsAt: 1790100000 } },
+        },
+      ],
+    });
+    await vi.waitFor(() => {
+      expect(ctx.quotaDbWrites.filter((w) => w.table === 'sub_sessions' && w.serverId === 'srv-k1')).toHaveLength(2);
+    });
+    // Revert cx1 back to 21% cleanly for subsequent assertions, or expect 23% below:
+    expect(ctx.subSessions.find((s) => s.id === 'cx1')?.quota_label).toBe('7d 23%');
+
+    // Mini reports claude-code-sdk on Pod A
+    miniConn.emitRaw({
+      type: 'session_list',
+      sessions: [
+        {
+          name: 'deck_imcodes_brain',
+          state: 'idle',
+          project: 'imcodes',
+          agentType: 'claude-code-sdk',
+          quotaLabel: '5h 8% · 7d 4.5%',
+          quotaMeta: {
+            primary: { usedPercent: 8, windowDurationMins: 300 },
+            secondary: { usedPercent: 4.5, windowDurationMins: 10080, resetsAt: 1790200000 },
+          },
+        },
+      ],
+    });
+    await vi.waitFor(() => {
+      expect(ctx.quotaDbWrites.some((w) => w.table === 'sessions' && w.serverId === 'srv-mini')).toBe(true);
+    });
+
+    // Also add closed sub-session and execution-clone sub-session on k1 that must NOT pollute quotaSummary
+    ctx.subSessions.push(
+      {
+        id: 'closed-sub',
+        server_id: 'srv-k1',
+        name: 'deck_sub_closed-sub',
+        type: 'codex-sdk',
+        parent_session: 'deck_imcodes_brain',
+        closed_at: now - 100,
+        quota_label: '7d 99%',
+        quota_meta: { primary: { usedPercent: 99, windowDurationMins: 10080 } },
+        quota_updated_at: now + 10_000,
+      },
+      {
+        id: 'clone-sub',
+        server_id: 'srv-k1',
+        name: 'deck_sub_clone-sub',
+        type: 'codex-sdk',
+        parent_session: 'deck_imcodes_brain',
+        closed_at: null,
+        execution_clone_metadata: { kind: 'execution_clone', parentRunId: 'run-1' },
+        quota_label: '7d 97%',
+        quota_meta: { primary: { usedPercent: 97, windowDurationMins: 10080 } },
+        quota_updated_at: now + 10_000,
+      },
+    );
+
+    // Simulate Pod B serving GET /api/collab/targets with ZERO WsBridge instances in memory!
+    WsBridge.disposeAll();
+    const app = buildApp(ctx.env);
+    const res = await app.request('/api/collab/targets?callerProject=imcodes', {
+      headers: daemonHeaders('srv-k1', tokSrc),
+    });
+    expect(res.status).toBe(200);
+    const body = await res.json() as {
+      ok: boolean;
+      selfServer: {
+        serverId: string;
+        serverName: string;
+        quotaSummary: { providers: Array<Record<string, unknown>> };
+      };
+      servers: Array<{
+        serverId: string;
+        serverName: string;
+        quotaSummary: { providers: Array<Record<string, unknown>> };
+        sessions: Array<Record<string, unknown>>;
+      }>;
+    };
+
+    expect(body.selfServer.serverId).toBe('srv-k1');
+    expect(body.selfServer.serverName).toBe('k1-srv');
+    expect(body.selfServer.quotaSummary.providers).toEqual([
+      expect.objectContaining({
+        agentType: 'agy-sdk',
+        groupId: 'claude-gpt',
+        fiveHourUsedPercent: 22,
+        sevenDayUsedPercent: 31,
+      }),
+      expect.objectContaining({
+        agentType: 'agy-sdk',
+        groupId: 'gemini',
+        fiveHourUsedPercent: 1,
+        sevenDayUsedPercent: 6.13,
+      }),
+      expect.objectContaining({
+        agentType: 'codex-sdk',
+        fiveHourUsedPercent: null,
+        sevenDayUsedPercent: 23,
+      }),
+    ]);
+    // Must NOT include shared or other user's servers
+    expect(body.servers.map((s) => s.serverId)).toEqual(['srv-mini']);
+    expect(body.servers[0]!.quotaSummary.providers).toEqual([
+      expect.objectContaining({
+        agentType: 'claude-code-sdk',
+        fiveHourUsedPercent: 8,
+        sevenDayUsedPercent: 4.5,
+      }),
+    ]);
+    expect(body.servers[0]!.sessions[0]).toMatchObject({
+      name: 'deck_imcodes_brain',
+      quotaLabel: '5h 8% · 7d 4.5%',
+      quotaMeta: {
+        primary: { usedPercent: 8, windowDurationMins: 300 },
+        secondary: { usedPercent: 4.5, windowDurationMins: 10080, resetsAt: 1790200000 },
+      },
+    });
   });
 });

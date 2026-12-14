@@ -7,6 +7,14 @@ import {
   type SessionHistoryKind,
   type SessionTextMessage,
 } from './session-history.js';
+import {
+  PROVIDER_QUOTA_WINDOW_MINS,
+  PROVIDER_QUOTA_WINDOW_TOLERANCE_MINS,
+  coerceProviderQuotaMeta,
+  sanitizeProviderQuotaText,
+  type ProviderQuotaMeta,
+  type ProviderQuotaWindow,
+} from './provider-quota.js';
 
 export const COLLAB_API_PATH = '/api/collab' as const;
 
@@ -93,6 +101,34 @@ export interface CollabTargetSession {
   label: string | null;
   state: string;
   matchesProject: boolean;
+  quotaLabel?: string | null;
+  quotaUsageLabel?: string | null;
+  quotaMeta?: ProviderQuotaMeta | null;
+  quotaUpdatedAt?: number | null;
+}
+
+export interface CollabProviderQuotaEntry {
+  agentType: string;
+  groupId?: string | null;
+  groupLabel?: string | null;
+  quotaLabel?: string | null;
+  quotaUsageLabel?: string | null;
+  fiveHourUsedPercent?: number | null;
+  fiveHourResetsAt?: number | null;
+  sevenDayUsedPercent?: number | null;
+  sevenDayResetsAt?: number | null;
+  updatedAt?: number | null;
+}
+
+export interface CollabServerQuotaSummary {
+  providers: CollabProviderQuotaEntry[];
+  updatedAt?: number | null;
+}
+
+export interface CollabSelfServerSummary {
+  serverId: string;
+  serverName: string;
+  quotaSummary?: CollabServerQuotaSummary | null;
 }
 
 export interface CollabTargetServer {
@@ -101,7 +137,169 @@ export interface CollabTargetServer {
   online: boolean;
   lastHeartbeatAt: number | null;
   matchesProject: boolean;
+  quotaSummary?: CollabServerQuotaSummary | null;
   sessions: CollabTargetSession[];
+}
+
+export interface CollabQuotaObservationInput {
+  agentType: string;
+  quotaLabel?: string | null;
+  quotaUsageLabel?: string | null;
+  quotaMeta?: unknown;
+  quotaUpdatedAt?: number | string | null;
+  sessionUpdatedAt?: number | string | null;
+}
+
+function parseFinitePositiveEpoch(value: number | string | null | undefined): number | null {
+  if (value == null || value === '') return null;
+  const num = typeof value === 'number' ? value : Number(value);
+  return Number.isFinite(num) && num > 0 ? Math.trunc(num) : null;
+}
+
+function matchesWindowDuration(durationMins: number | undefined, targetMins: number): boolean {
+  return typeof durationMins === 'number'
+    && Number.isFinite(durationMins)
+    && Math.abs(durationMins - targetMins) <= PROVIDER_QUOTA_WINDOW_TOLERANCE_MINS;
+}
+
+function extractFiveHourAndSevenDayWindows(
+  primary?: ProviderQuotaWindow | null,
+  secondary?: ProviderQuotaWindow | null,
+): {
+  fiveHourUsedPercent: number | null;
+  fiveHourResetsAt: number | null;
+  sevenDayUsedPercent: number | null;
+  sevenDayResetsAt: number | null;
+} {
+  let fiveHour: ProviderQuotaWindow | undefined;
+  let sevenDay: ProviderQuotaWindow | undefined;
+
+  for (const w of [primary, secondary]) {
+    if (!w) continue;
+    if (matchesWindowDuration(w.windowDurationMins, PROVIDER_QUOTA_WINDOW_MINS.FIVE_HOUR)) {
+      fiveHour ??= w;
+    } else if (matchesWindowDuration(w.windowDurationMins, PROVIDER_QUOTA_WINDOW_MINS.SEVEN_DAY)) {
+      sevenDay ??= w;
+    }
+  }
+
+  // Fallback only for windows that omit `windowDurationMins` completely; when
+  // `windowDurationMins` is specified (e.g. Codex reporting 7d-only in `primary`),
+  // duration is authoritative and never misclassified positionally.
+  if (!fiveHour && primary && primary.windowDurationMins === undefined) {
+    fiveHour = primary;
+  }
+  if (!sevenDay && secondary && secondary.windowDurationMins === undefined) {
+    sevenDay = secondary;
+  }
+
+  return {
+    fiveHourUsedPercent: typeof fiveHour?.usedPercent === 'number' ? fiveHour.usedPercent : null,
+    fiveHourResetsAt: typeof fiveHour?.resetsAt === 'number' ? fiveHour.resetsAt : null,
+    sevenDayUsedPercent: typeof sevenDay?.usedPercent === 'number' ? sevenDay.usedPercent : null,
+    sevenDayResetsAt: typeof sevenDay?.resetsAt === 'number' ? sevenDay.resetsAt : null,
+  };
+}
+
+function scoreCollabQuotaEntryRichness(entry: CollabProviderQuotaEntry): number {
+  let score = 0;
+  if (typeof entry.sevenDayUsedPercent === 'number') score += 4;
+  if (typeof entry.fiveHourUsedPercent === 'number') score += 2;
+  if (entry.quotaLabel) score += 1;
+  if (entry.quotaUsageLabel) score += 1;
+  return score;
+}
+
+/**
+ * Aggregate per-(agentType, groupId) 5h / 7d usage summaries across a server's
+ * main and sub sessions, deduplicating to the latest valid observation per bucket.
+ */
+export function buildCollabServerQuotaSummary(
+  observations: readonly CollabQuotaObservationInput[],
+): CollabServerQuotaSummary {
+  const bestByKey = new Map<string, { entry: CollabProviderQuotaEntry; rankTs: number }>();
+
+  const consider = (entry: CollabProviderQuotaEntry, rankTs: number): void => {
+    const key = `${entry.agentType}\0${entry.groupId ?? ''}`;
+    const existing = bestByKey.get(key);
+    if (!existing) {
+      bestByKey.set(key, { entry, rankTs });
+      return;
+    }
+    if (rankTs > existing.rankTs) {
+      bestByKey.set(key, { entry, rankTs });
+      return;
+    }
+    if (rankTs === existing.rankTs
+      && scoreCollabQuotaEntryRichness(entry) > scoreCollabQuotaEntryRichness(existing.entry)) {
+      bestByKey.set(key, { entry, rankTs });
+    }
+  };
+
+  for (const obs of observations) {
+    if (!obs || typeof obs.agentType !== 'string') continue;
+    const agentType = obs.agentType.trim();
+    if (!agentType) continue;
+
+    const quotaLabel = sanitizeProviderQuotaText(obs.quotaLabel) ?? null;
+    const quotaUsageLabel = sanitizeProviderQuotaText(obs.quotaUsageLabel) ?? null;
+    const meta = coerceProviderQuotaMeta(obs.quotaMeta);
+    if (!meta && !quotaLabel && !quotaUsageLabel) continue;
+
+    const updatedAt = parseFinitePositiveEpoch(obs.quotaUpdatedAt);
+    const rankTs = updatedAt ?? (parseFinitePositiveEpoch(obs.sessionUpdatedAt) ?? 0);
+
+    if (meta?.groups && meta.groups.length > 0) {
+      for (const group of meta.groups) {
+        const windows = extractFiveHourAndSevenDayWindows(group.primary, group.secondary);
+        consider({
+          agentType,
+          groupId: group.id,
+          groupLabel: group.label,
+          quotaLabel,
+          ...(quotaUsageLabel ? { quotaUsageLabel } : {}),
+          fiveHourUsedPercent: windows.fiveHourUsedPercent,
+          ...(windows.fiveHourResetsAt !== null ? { fiveHourResetsAt: windows.fiveHourResetsAt } : {}),
+          sevenDayUsedPercent: windows.sevenDayUsedPercent,
+          sevenDayResetsAt: windows.sevenDayResetsAt,
+          updatedAt,
+        }, rankTs);
+      }
+      continue;
+    }
+
+    const windows = extractFiveHourAndSevenDayWindows(meta?.primary, meta?.secondary);
+    consider({
+      agentType,
+      quotaLabel,
+      ...(quotaUsageLabel ? { quotaUsageLabel } : {}),
+      fiveHourUsedPercent: windows.fiveHourUsedPercent,
+      ...(windows.fiveHourResetsAt !== null ? { fiveHourResetsAt: windows.fiveHourResetsAt } : {}),
+      sevenDayUsedPercent: windows.sevenDayUsedPercent,
+      sevenDayResetsAt: windows.sevenDayResetsAt,
+      updatedAt,
+    }, rankTs);
+  }
+
+  const providers = [...bestByKey.values()]
+    .map((item) => item.entry)
+    .sort((a, b) => {
+      const agentCmp = a.agentType.localeCompare(b.agentType);
+      if (agentCmp !== 0) return agentCmp;
+      return (a.groupId ?? '').localeCompare(b.groupId ?? '');
+    });
+
+  let maxUpdatedAt: number | null = null;
+  for (const entry of providers) {
+    if (typeof entry.updatedAt === 'number' && (maxUpdatedAt === null || entry.updatedAt > maxUpdatedAt)) {
+      maxUpdatedAt = entry.updatedAt;
+    }
+  }
+
+  return {
+    providers,
+    updatedAt: maxUpdatedAt,
+  };
 }
 
 export interface CollabTaskSummary {

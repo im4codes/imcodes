@@ -206,9 +206,26 @@ export function providerQuotaMetaEquals(a: ProviderQuotaMeta | null | undefined,
     && quotaGroupsEquals(a?.groups, b?.groups);
 }
 
+export const PROVIDER_QUOTA_WINDOW_MINS = Object.freeze({
+  FIVE_HOUR: 300,
+  SEVEN_DAY: 10_080,
+} as const);
+
+export const PROVIDER_QUOTA_WINDOW_TOLERANCE_MINS = 15;
 export const PROVIDER_QUOTA_MAX_GROUPS = 8;
 export const PROVIDER_QUOTA_GROUP_LABEL_MAX_CHARS = 64;
 export const PROVIDER_QUOTA_GROUP_ID_MAX_CHARS = 64;
+export const PROVIDER_QUOTA_TEXT_MAX_CHARS = 1_024;
+
+export function sanitizeProviderQuotaText(
+  value: unknown,
+  maxChars: number = PROVIDER_QUOTA_TEXT_MAX_CHARS,
+): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const trimmed = value.trim();
+  if (!trimmed) return undefined;
+  return trimmed.length > maxChars ? trimmed.slice(0, maxChars) : trimmed;
+}
 
 export function sanitizeProviderQuotaWindow(value: unknown): ProviderQuotaWindow | undefined {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
@@ -277,5 +294,18 @@ export function sanitizeProviderQuotaMeta(value: unknown): ProviderQuotaMeta | u
     ...(secondary ? { secondary } : {}),
     ...(groups && groups.length > 0 ? { groups } : {}),
   };
+}
+
+export function coerceProviderQuotaMeta(value: unknown): ProviderQuotaMeta | undefined {
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (!trimmed) return undefined;
+    try {
+      return sanitizeProviderQuotaMeta(JSON.parse(trimmed));
+    } catch {
+      return undefined;
+    }
+  }
+  return sanitizeProviderQuotaMeta(value);
 }
 

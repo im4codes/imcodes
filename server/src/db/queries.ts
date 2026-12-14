@@ -11,6 +11,7 @@ import type {
 } from '../../../shared/tab-sharing.js';
 import { EXECUTION_CLONE_KIND } from '../../../shared/execution-clone.js';
 import { MACHINE_PRESENCE_STALENESS_MS, NODE_ROLE, type NodeRole } from '../../../shared/remote-exec.js';
+import type { ProviderQuotaMeta } from '../../../shared/provider-quota.js';
 import { deleteTokenUsageFactsForServer, deleteTokenUsageFactsForUser } from './token-usage-queries.js';
 import { insertControlledServerWithNodeId } from '../services/controlled-node-identity.js';
 import { revokeAllGuestLinksForOwnerTx } from '../services/remote-desktop-guest-links.js';
@@ -130,6 +131,10 @@ export interface DbSession {
   effort: string | null;
   service_tier: string | null;
   transport_config: Record<string, unknown> | string | null;
+  quota_label?: string | null;
+  quota_usage_label?: string | null;
+  quota_meta?: ProviderQuotaMeta | string | null;
+  quota_updated_at?: number | string | null;
   created_at: number;
   updated_at: number;
 }
@@ -1963,6 +1968,10 @@ export interface DbSubSession {
   effort: string | null;
   transport_config: Record<string, unknown> | string | null;
   execution_clone_metadata: Record<string, unknown> | string | null;
+  quota_label?: string | null;
+  quota_usage_label?: string | null;
+  quota_meta?: ProviderQuotaMeta | string | null;
+  quota_updated_at?: number | string | null;
   /**
    * Projected from `execution_clone_metadata` by {@link projectSubSessionRow}.
    * Present only for execution-clone rows; lets the grouped execution-detail
@@ -2418,6 +2427,86 @@ export async function reorderSubSessions(db: Database, serverId: string, ids: st
 
 export async function deleteSubSession(db: Database, id: string, serverId: string): Promise<void> {
   await db.execute('DELETE FROM sub_sessions WHERE id = $1 AND server_id = $2', [id, serverId]);
+}
+
+export interface SessionQuotaPersistItem {
+  key: string;
+  quotaLabel: string | null;
+  quotaUsageLabel: string | null;
+  quotaMeta: ProviderQuotaMeta | null;
+  quotaUpdatedAt: number;
+}
+
+async function updateEntityQuotaBatch(
+  db: Database,
+  table: 'sessions' | 'sub_sessions',
+  serverId: string,
+  entries: readonly SessionQuotaPersistItem[],
+): Promise<Set<string> | null> {
+  if (entries.length === 0) return new Set();
+  const deduped = new Map<string, SessionQuotaPersistItem>();
+  for (const entry of entries) {
+    if (!entry.key) continue;
+    deduped.set(entry.key, entry);
+  }
+  const items = [...deduped.values()];
+  if (items.length === 0) return new Set();
+
+  const keyCol = table === 'sessions' ? 'name' : 'id';
+  const params: unknown[] = [serverId];
+  const tuples: string[] = [];
+  for (let i = 0; i < items.length; i += 1) {
+    const item = items[i]!;
+    const base = 1 + i * 5;
+    tuples.push(
+      `($${base + 1}::text, $${base + 2}::text, $${base + 3}::text, $${base + 4}::jsonb, $${base + 5}::bigint)`,
+    );
+    params.push(
+      item.key,
+      item.quotaLabel,
+      item.quotaUsageLabel,
+      item.quotaMeta == null ? null : JSON.stringify(item.quotaMeta),
+      item.quotaUpdatedAt,
+    );
+  }
+  const baseSql = `UPDATE ${table} AS t
+     SET quota_label = v.quota_label,
+         quota_usage_label = v.quota_usage_label,
+         quota_meta = v.quota_meta,
+         quota_updated_at = v.quota_updated_at
+    FROM (VALUES ${tuples.join(', ')}) AS v(entity_key, quota_label, quota_usage_label, quota_meta, quota_updated_at)
+   WHERE t.server_id = $1
+     AND t.${keyCol} = v.entity_key`;
+
+  if (typeof db.query === 'function') {
+    const rows = await db.query<{ entity_key?: unknown }>(`${baseSql} RETURNING t.${keyCol} AS entity_key`, params);
+    const updatedKeys = new Set<string>();
+    for (const row of rows) {
+      if (typeof row?.entity_key === 'string' && row.entity_key) {
+        updatedKeys.add(row.entity_key);
+      }
+    }
+    return updatedKeys;
+  }
+
+  await db.execute(baseSql, params);
+  return null;
+}
+
+export function updateSessionsQuotaBatch(
+  db: Database,
+  serverId: string,
+  entries: readonly SessionQuotaPersistItem[],
+): Promise<Set<string> | null> {
+  return updateEntityQuotaBatch(db, 'sessions', serverId, entries);
+}
+
+export function updateSubSessionsQuotaBatch(
+  db: Database,
+  serverId: string,
+  entries: readonly SessionQuotaPersistItem[],
+): Promise<Set<string> | null> {
+  return updateEntityQuotaBatch(db, 'sub_sessions', serverId, entries);
 }
 
 // ── User preferences ──────────────────────────────────────────────────────
