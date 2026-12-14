@@ -14,7 +14,8 @@ describe('SessionTabs mobile context menu regression', () => {
 
     expect(source).toContain('TAB_LONG_PRESS_MS');
     expect(source).toContain('TAB_LONG_PRESS_MOVE_CANCEL_PX');
-    expect(source).toContain('suppressNextClickRef');
+    expect(source).toContain('suppressClickReasonRef');
+    expect(source).toContain('suppressNextSyntheticClick');
     expect(source).toContain('openCtxAt');
     expect(source).toContain('onTabPointerDown');
     expect(source).toContain('onPointerDown={(e) => onTabPointerDown(e as PointerEvent, s)}');
