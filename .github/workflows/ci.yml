@@ -1920,17 +1920,19 @@ jobs:
                 PKG="$PKG" EXPAND_DIR="$EXPAND_DIR" MAC_ARCH="$MAC_ARCH" node scripts/run-bounded-smoke.mjs --timeout-ms 180000 -- bash -euo pipefail -c '
                   RUNTIME_PKG_DIR="$(find "$EXPAND_DIR/pkg" -maxdepth 2 -name "imcodes-runtime-${MAC_ARCH}.pkg" -type d | head -n 1)"
                   NODE_PAYLOAD_DIR="$RUNTIME_PKG_DIR/Payload/Library/Application Support/imcodes-node"
+                  PKG_RUNTIME_DIR="$RUNTIME_PKG_DIR/Payload/Library/Application Support/imcodes/daemon-runtime/releases/$IMCODES_BUILD_VERSION"
                   APP_INSIDE="$(find "$EXPAND_DIR/pkg" -maxdepth 4 -name "aiDesk.to by IM.codes.app" -type d | head -n 1)"
                   test -f "$RUNTIME_PKG_DIR/Scripts/phase-a-runner.sh"
                   ISO_ROOT="$EXPAND_DIR/iso-root"
                   ISO_HOME="$EXPAND_DIR/iso-home"
                   ISO_RUNTIME="$ISO_ROOT/daemon-runtime/releases/$IMCODES_BUILD_VERSION"
                   ISO_NODE_ROOT="$ISO_ROOT/controlled-node"
-                  mkdir -p "$ISO_RUNTIME" "$ISO_NODE_ROOT" "$ISO_ROOT/Applications" "$ISO_HOME"
-                  cp -cRp "$RUNTIME_PKG_DIR/Payload/Library/Application Support/imcodes/daemon-runtime/releases/$IMCODES_BUILD_VERSION/." "$ISO_RUNTIME/" 2>/dev/null || { rm -rf "$ISO_RUNTIME" && mkdir -p "$ISO_RUNTIME" && cp -Rp "$RUNTIME_PKG_DIR/Payload/Library/Application Support/imcodes/daemon-runtime/releases/$IMCODES_BUILD_VERSION/." "$ISO_RUNTIME/"; }
+                  mkdir -p "$ISO_ROOT" "$ISO_HOME"
+                  /bin/sh "$RUNTIME_PKG_DIR/Scripts/phase-a-runner.sh" --phase preinstall --isolated-root "$ISO_ROOT" --home "$ISO_HOME" --probe-runtime-dir "$PKG_RUNTIME_DIR" --no-service-control
+                  mkdir -p "$ISO_RUNTIME" "$ISO_NODE_ROOT" "$ISO_ROOT/Applications"
+                  cp -cRp "$PKG_RUNTIME_DIR/." "$ISO_RUNTIME/" 2>/dev/null || { rm -rf "$ISO_RUNTIME" && mkdir -p "$ISO_RUNTIME" && cp -Rp "$PKG_RUNTIME_DIR/." "$ISO_RUNTIME/"; }
                   cp -cRp "$NODE_PAYLOAD_DIR/." "$ISO_NODE_ROOT/" 2>/dev/null || { rm -rf "$ISO_NODE_ROOT" && mkdir -p "$ISO_NODE_ROOT" && cp -Rp "$NODE_PAYLOAD_DIR/." "$ISO_NODE_ROOT/"; }
                   ditto "$APP_INSIDE" "$ISO_ROOT/Applications/aiDesk.to by IM.codes.app"
-                  /bin/sh "$RUNTIME_PKG_DIR/Scripts/phase-a-runner.sh" --phase preinstall --isolated-root "$ISO_ROOT" --home "$ISO_HOME" --probe-runtime-dir "$ISO_RUNTIME" --no-service-control
                 '
                 PKG="$PKG" EXPAND_DIR="$EXPAND_DIR" MAC_ARCH="$MAC_ARCH" node scripts/run-bounded-smoke.mjs --timeout-ms 25000 -- bash -euo pipefail -c '
                   RUNTIME_PKG_DIR="$(find "$EXPAND_DIR/pkg" -maxdepth 2 -name "imcodes-runtime-${MAC_ARCH}.pkg" -type d | head -n 1)"
@@ -1944,6 +1946,11 @@ jobs:
                   test -x "$ISO_ROOT/bin/imcodes"
                   env -i HOME="$ISO_HOME" IMCODES_HOME="$ISO_HOME/.imcodes" PATH="/usr/bin:/bin" "$ISO_ROOT/bin/imcodes" --version
                   env -i HOME="$ISO_HOME" PATH="/usr/bin:/bin" "$ISO_NODE_ROOT/imcodes-node" --version | grep -Fq "$IMCODES_BUILD_VERSION"
+                '
+                PKG="$PKG" EXPAND_DIR="$EXPAND_DIR" MAC_ARCH="$MAC_ARCH" node scripts/run-bounded-smoke.mjs --timeout-ms 90000 -- bash -euo pipefail -c '
+                  RUNTIME_PKG_DIR="$(find "$EXPAND_DIR/pkg" -maxdepth 2 -name "imcodes-runtime-${MAC_ARCH}.pkg" -type d | head -n 1)"
+                  ISO_ROOT="$EXPAND_DIR/iso-root"
+                  ISO_HOME="$EXPAND_DIR/iso-home"
                   /bin/sh "$RUNTIME_PKG_DIR/Scripts/phase-a-runner.sh" --rollback "$ISO_ROOT/rollback-snapshot" --isolated-root "$ISO_ROOT" --home "$ISO_HOME" --no-service-control
                 '
               fi
