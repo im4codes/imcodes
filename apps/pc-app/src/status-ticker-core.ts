@@ -381,35 +381,18 @@ const PREVIEW_SYSTEM_ROOTS =
   'home|Users|tmp|var|opt|etc|usr|mnt|srv|root|Applications|Library|System|private|Volumes|proc|dev|run|bin|sbin|lib';
 const PREVIEW_FILE_EXTS =
   'ts|tsx|js|jsx|mjs|cjs|css|scss|less|html|htm|json|md|txt|log|yml|yaml|toml|ini|conf|cfg|env|rs|py|go|sh|bash|zsh|swift|kt|java|c|cpp|h|hpp|cs|rb|php|sql|sqlite|db|lock|png|jpg|jpeg|gif|webp|svg|pdf|doc|docx|xls|xlsx|ppt|pptx|csv|zip|tar|gz|dmg|exe|msi|asar|node';
-const PREVIEW_STOP_CHARS = '\\s<>\'"`,;!?\\)\\]\\u3000-\\u303F\\uFF01-\\uFFEF';
-const PREVIEW_PATH_CHAR = `[^${PREVIEW_STOP_CHARS}]`;
-const PREVIEW_PATH_SEG = `[^/${PREVIEW_STOP_CHARS}]`;
-const PREVIEW_PATH_END = `(?=[\\s<>'"\`,.;!?\\)\\]\\u3000-\\u303F\\uFF01-\\uFFEF]|$)`;
 const PREVIEW_URL_RE = /(?:https?|file):\/\/[^\s<>'"`\u3000-\u303F\uFF01-\uFFEF]+/gi;
-const PREVIEW_UNIX_TILDE_OR_DOT_RE = new RegExp(
-  `(^|[^A-Za-z0-9_./~-])(?:~\\/|\\.{1,2}\\/)${PREVIEW_PATH_CHAR}*`,
-  'g',
-);
-const PREVIEW_UNIX_SYSTEM_ROOT_RE = new RegExp(
-  `(^|[^A-Za-z0-9_./~-])\\/(?:${PREVIEW_SYSTEM_ROOTS})(?:\\/${PREVIEW_PATH_CHAR}*|${PREVIEW_PATH_END})`,
-  'g',
-);
-const PREVIEW_UNIX_MULTI_SEG_RE = new RegExp(
-  `(^|[^A-Za-z0-9_./~-])\\/(?:${PREVIEW_PATH_SEG}+\\/)+${PREVIEW_PATH_SEG}+`,
-  'g',
-);
-const PREVIEW_UNIX_ROOT_EXT_RE = new RegExp(
-  `(^|[^A-Za-z0-9_./~-])\\/${PREVIEW_PATH_SEG}+\\.(?:${PREVIEW_FILE_EXTS})${PREVIEW_PATH_END}`,
-  'gi',
-);
-const PREVIEW_REL_EXT_PATH_RE = new RegExp(
-  `(^|[^A-Za-z0-9_./~-])(?:[A-Za-z0-9._~-]+\\/)+[A-Za-z0-9._~-]+\\.(?:${PREVIEW_FILE_EXTS})${PREVIEW_PATH_END}`,
-  'gi',
-);
 const PREVIEW_ENTITY_BADGE_RE = /\[(?:CloudDoc|RemoteDesktop):\s*([^\]|]+?)\s*\|\s*id=[^\]]+\]/gi;
 const PREVIEW_LEADING_ROLE_PREFIX_RE = /^(?:(?:you|user|ai|assistant|tú|ии|вы)|你|あなた|나)\s*[:：]\s*/i;
+const PREVIEW_PATH_STOP_RE = /[\s<>'"`,;!?\)\]\u3000-\u303F\uFF01-\uFFEF]/;
 const PREVIEW_WIN_STOP_RE = /[\r\n"'`<>,;!?\u3000-\u303F\uFF01-\uFFEF]/;
-const PREVIEW_WIN_EXT_END_RE = new RegExp(`\\.(?:${PREVIEW_FILE_EXTS})$`, 'i');
+const PREVIEW_EXT_END_RE = new RegExp(`\\.(?:${PREVIEW_FILE_EXTS})$`, 'i');
+const PREVIEW_SINGLE_FILENAME_RE = new RegExp(`^[A-Za-z0-9._~-]+\\.(?:${PREVIEW_FILE_EXTS})$`, 'i');
+const PREVIEW_SYSTEM_ROOT_RE = new RegExp(`^\\/(?:${PREVIEW_SYSTEM_ROOTS})(?:\\/|$)`);
+const PREVIEW_REL_EXT_PATH_FULL_RE = new RegExp(
+  `^(?:\\/?[A-Za-z0-9._~-]+\\/)+[^/]+\\.(?:${PREVIEW_FILE_EXTS})$`,
+  'i',
+);
 
 function isPurePathOrUrlToken(value: string): boolean {
   const s = value.trim().replace(/^[`'"]+|[`'"]+$/g, '');
@@ -417,11 +400,9 @@ function isPurePathOrUrlToken(value: string): boolean {
   if (/^(?:https?|file):\/\//i.test(s)) return true;
   if (/^(?:[A-Za-z]:[\\/]|\\\\)/.test(s)) return true;
   if (/^(?:~\/|\.{1,2}\/)/.test(s)) return true;
-  if (new RegExp(`^\\/(?:${PREVIEW_SYSTEM_ROOTS})(?:\\/|$)`).test(s)) return true;
+  if (PREVIEW_SYSTEM_ROOT_RE.test(s)) return true;
   if (/^\/(?:[^\s/]+\/)+[^\s/]+$/.test(s)) return true;
-  if (new RegExp(`^(?:\\/?[A-Za-z0-9._~-]+\\/)+[A-Za-z0-9._~-]+\\.(?:${PREVIEW_FILE_EXTS})$`, 'i').test(s)) {
-    return true;
-  }
+  if (PREVIEW_REL_EXT_PATH_FULL_RE.test(s)) return true;
   return false;
 }
 
@@ -463,18 +444,48 @@ function stripAttachmentMarkersLinear(text: string): string {
   return out;
 }
 
+function stripQuotedPathsLinear(text: string): string {
+  let out = '';
+  let i = 0;
+  while (i < text.length) {
+    const ch = text[i]!;
+    if (ch === '`' || ch === '"' || ch === '\'') {
+      if (ch === '`' && text[i + 1] === '`' && text[i + 2] === '`') {
+        out += ch;
+        i += 1;
+        continue;
+      }
+      const closeIdx = text.indexOf(ch, i + 1);
+      const newlineIdx = text.indexOf('\n', i + 1);
+      if (closeIdx !== -1 && (newlineIdx === -1 || newlineIdx > closeIdx)) {
+        const inner = text.slice(i + 1, closeIdx).trim();
+        if (inner && isPurePathOrUrlToken(inner)) {
+          out += ' ';
+          i = closeIdx + 1;
+          continue;
+        }
+      }
+    }
+    out += ch;
+    i += 1;
+  }
+  return out;
+}
+
 function stripWindowsPathsLinear(text: string): string {
   let out = '';
   let i = 0;
   while (i < text.length) {
     const prevOk = i === 0 || !/[A-Za-z0-9_.-]/.test(text[i - 1]!);
     let pos = -1;
+    let driveSep = '\\';
     if (prevOk) {
       const ch0 = text[i]!;
       const ch1 = text[i + 1] ?? '';
       const ch2 = text[i + 2] ?? '';
       if (/[A-Za-z]/.test(ch0) && ch1 === ':' && (ch2 === '\\' || ch2 === '/')) {
         pos = i + 3;
+        driveSep = ch2;
       } else if (ch0 === '\\' && ch1 === '\\' && ch2 && !/[\s\\/]/.test(ch2) && !PREVIEW_WIN_STOP_RE.test(ch2)) {
         let h = i + 2;
         while (h < text.length && !/[\s\\/]/.test(text[h]!) && !PREVIEW_WIN_STOP_RE.test(text[h]!)) {
@@ -482,6 +493,7 @@ function stripWindowsPathsLinear(text: string): string {
         }
         if (h > i + 2 && (text[h] === '\\' || text[h] === '/')) {
           pos = h + 1;
+          driveSep = text[h]!;
         }
       }
     }
@@ -490,17 +502,27 @@ function stripWindowsPathsLinear(text: string): string {
       i += 1;
       continue;
     }
+    let lastSepPos = pos - 1;
     while (pos < text.length) {
       const ch = text[pos]!;
       if (PREVIEW_WIN_STOP_RE.test(ch)) break;
+      if (ch === '\\' || ch === '/') {
+        lastSepPos = pos;
+        pos += 1;
+        continue;
+      }
       if (ch === ' ' || ch === '\t') {
+        const curSeg = text.slice(lastSepPos + 1, pos).replace(/[.)\]]+$/, '');
+        if (curSeg && PREVIEW_EXT_END_RE.test(curSeg)) {
+          break;
+        }
         let la = pos;
         while (la < text.length && (text[la] === ' ' || text[la] === '\t')) la += 1;
         let segStart = la;
         let foundContinuation = false;
         let nextEnd = pos;
         let wordsChecked = 0;
-        while (segStart < text.length && wordsChecked < 6) {
+        while (segStart < text.length && wordsChecked < 3) {
           let segEnd = segStart;
           while (
             segEnd < text.length
@@ -508,18 +530,25 @@ function stripWindowsPathsLinear(text: string): string {
             && text[segEnd] !== '\t'
             && !PREVIEW_WIN_STOP_RE.test(text[segEnd]!)
           ) {
-            if (text[segEnd] === '\\' || text[segEnd] === '/') {
+            if (text[segEnd] === driveSep) {
               foundContinuation = true;
               nextEnd = segEnd + 1;
+              lastSepPos = segEnd;
+              break;
+            }
+            if (text[segEnd] === '\\' || text[segEnd] === '/') {
               break;
             }
             segEnd += 1;
           }
           if (foundContinuation) break;
+          if (segEnd < text.length && (text[segEnd] === '\\' || text[segEnd] === '/') && text[segEnd] !== driveSep) {
+            break;
+          }
           const word = text.slice(segStart, segEnd);
           if (!word) break;
           const cleanWord = word.replace(/[.)\]]+$/, '');
-          if (PREVIEW_WIN_EXT_END_RE.test(cleanWord)) {
+          if (PREVIEW_EXT_END_RE.test(cleanWord)) {
             foundContinuation = true;
             nextEnd = segEnd;
             break;
@@ -536,7 +565,7 @@ function stripWindowsPathsLinear(text: string): string {
       }
       pos += 1;
     }
-    while (pos > i + 3 && /[.)\]]/.test(text[pos - 1]!) && !PREVIEW_WIN_EXT_END_RE.test(text.slice(i, pos))) {
+    while (pos > i + 3 && /[.)\]]/.test(text[pos - 1]!) && !PREVIEW_EXT_END_RE.test(text.slice(i, pos))) {
       pos -= 1;
     }
     out += ' ';
@@ -545,55 +574,150 @@ function stripWindowsPathsLinear(text: string): string {
   return out;
 }
 
-function unwrapMarkdownLinksLinear(text: string): string {
+function stripUnixPathsLinear(text: string): string {
   let out = '';
   let i = 0;
   while (i < text.length) {
-    const isImage = text[i] === '!' && text[i + 1] === '[';
-    const labelOpen = isImage ? i + 1 : (text[i] === '[' ? i : -1);
+    const prevOk = i === 0 || !/[A-Za-z0-9_./~-]/.test(text[i - 1]!);
+    let kind: 'tilde' | 'rel' | 'abs' | null = null;
+    if (prevOk) {
+      if (text[i] === '~' && text[i + 1] === '/') {
+        kind = 'tilde';
+      } else if (
+        (text[i] === '.' && text[i + 1] === '/')
+        || (text[i] === '.' && text[i + 1] === '.' && text[i + 2] === '/')
+      ) {
+        kind = 'rel';
+      } else if (text[i] === '/') {
+        kind = 'abs';
+      } else if (/[A-Za-z0-9._~-]/.test(text[i]!)) {
+        let p = i;
+        let hasSlash = false;
+        while (p < text.length && !PREVIEW_PATH_STOP_RE.test(text[p]!)) {
+          if (text[p] === '/') hasSlash = true;
+          p += 1;
+        }
+        if (hasSlash) {
+          const candidate = text.slice(i, p).replace(/[.)\]]+$/, '');
+          if (PREVIEW_REL_EXT_PATH_FULL_RE.test(candidate)) {
+            out += ' ';
+            i += candidate.length;
+            continue;
+          }
+        }
+      }
+    }
+    if (!kind) {
+      out += text[i]!;
+      i += 1;
+      continue;
+    }
+
+    let pos = i + (kind === 'tilde' ? 2 : kind === 'abs' ? 1 : text[i + 1] === '.' ? 3 : 2);
+    let lastSlashPos = pos - 1;
+    while (pos < text.length && !PREVIEW_PATH_STOP_RE.test(text[pos]!)) {
+      if (text[pos] === '/') lastSlashPos = pos;
+      pos += 1;
+    }
+
+    const curSeg = text.slice(lastSlashPos + 1, pos).replace(/[.)\]]+$/, '');
+    if (
+      curSeg
+      && !PREVIEW_EXT_END_RE.test(curSeg)
+      && pos < text.length
+      && (text[pos] === ' ' || text[pos] === '\t')
+    ) {
+      let la = pos;
+      while (la < text.length && (text[la] === ' ' || text[la] === '\t')) la += 1;
+      let segEnd = la;
+      while (segEnd < text.length && !PREVIEW_PATH_STOP_RE.test(text[segEnd]!) && text[segEnd] !== '/') {
+        segEnd += 1;
+      }
+      const nextWord = text.slice(la, segEnd).replace(/[.)\]]+$/, '');
+      if (nextWord && PREVIEW_EXT_END_RE.test(nextWord) && (segEnd === text.length || PREVIEW_PATH_STOP_RE.test(text[segEnd]!) || text[segEnd] === '.')) {
+        pos = la + nextWord.length;
+      }
+    }
+
+    const token = text.slice(i, pos).replace(/[.)\]]+$/, '');
+    const isValidPath = kind === 'tilde'
+      || kind === 'rel'
+      || PREVIEW_SYSTEM_ROOT_RE.test(token)
+      || /^\/(?:[^/\s]+\/)+[^/\s]+/.test(token)
+      || new RegExp(`^\\/[^/\\s]+\\.(?:${PREVIEW_FILE_EXTS})$`, 'i').test(token);
+
+    if (!isValidPath) {
+      out += text[i]!;
+      i += 1;
+      continue;
+    }
+
+    out += ' ';
+    i += token.length;
+  }
+  return out;
+}
+
+function unwrapMarkdownLinksWithGuards(text: string): { text: string; keptLabels: string[] } {
+  const keptLabels: string[] = [];
+  const pushGuard = (rawLabel: string): string => {
+    const cleanLabel = rawLabel.trim();
+    if (!cleanLabel || isPurePathOrUrlToken(cleanLabel)) return ' ';
+    const idx = keptLabels.length;
+    keptLabels.push(cleanLabel);
+    return ` \uE000L${idx}\uE001 `;
+  };
+
+  let next = text.replace(PREVIEW_ENTITY_BADGE_RE, (_m, name: string) => pushGuard(name));
+  let out = '';
+  let i = 0;
+  while (i < next.length) {
+    const isImage = next[i] === '!' && next[i + 1] === '[';
+    const labelOpen = isImage ? i + 1 : (next[i] === '[' ? i : -1);
     if (labelOpen !== -1) {
-      const labelClose = text.indexOf(']', labelOpen + 1);
-      const newlineBeforeClose = labelClose !== -1 ? text.indexOf('\n', labelOpen + 1) : -1;
+      const labelClose = next.indexOf(']', labelOpen + 1);
+      const newlineBeforeClose = labelClose !== -1 ? next.indexOf('\n', labelOpen + 1) : -1;
       if (
         labelClose !== -1
         && (newlineBeforeClose === -1 || newlineBeforeClose > labelClose)
-        && text[labelClose + 1] === '('
+        && next[labelClose + 1] === '('
       ) {
         let depth = 1;
         let destEnd = labelClose + 2;
-        while (destEnd < text.length && depth > 0) {
-          const ch = text.charCodeAt(destEnd);
+        while (destEnd < next.length && depth > 0) {
+          const ch = next.charCodeAt(destEnd);
           if (ch === 10) break;
           if (ch === 40) depth += 1;
           else if (ch === 41) depth -= 1;
           destEnd += 1;
         }
         if (depth === 0) {
-          const label = text.slice(labelOpen + 1, labelClose).trim();
-          const destRaw = text.slice(labelClose + 2, destEnd - 1).trim();
+          const label = next.slice(labelOpen + 1, labelClose).trim();
+          const destRaw = next.slice(labelClose + 2, destEnd - 1).trim();
           const dest = destRaw.startsWith('<') && destRaw.endsWith('>')
             ? destRaw.slice(1, -1).trim()
             : destRaw;
           const isPathOrUrlDest =
             /^(?:https?:\/\/|file:\/\/|\/|~\/|\.{1,2}\/|[A-Za-z]:[\\/]|\\\\)/i.test(dest)
-            || isPurePathOrUrlToken(dest);
+            || isPurePathOrUrlToken(dest)
+            || PREVIEW_SINGLE_FILENAME_RE.test(dest);
           if (isImage) {
             out += ' ';
             i = destEnd;
             continue;
           }
           if (isPathOrUrlDest) {
-            out += isPurePathOrUrlToken(label) ? ' ' : ` ${label} `;
+            out += pushGuard(label);
             i = destEnd;
             continue;
           }
         }
       }
     }
-    out += text[i]!;
+    out += next[i]!;
     i += 1;
   }
-  return out;
+  return { text: out, keptLabels };
 }
 
 function stripLeadingRolePrefixes(text: string): string {
@@ -612,15 +736,14 @@ export function extractCleanMessagePreviewText(
   if (typeof rawText !== 'string') return '';
   let text = stripLoneSurrogates(rawText)
     .replace(/\r\n/g, '\n')
-    .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, ' ');
+    .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F\uE000\uE001]/g, ' ');
   if (!text.trim()) return '';
 
   text = stripLeadingRolePrefixes(text);
   text = stripAttachmentMarkersLinear(text);
-  text = text.replace(PREVIEW_ENTITY_BADGE_RE, (_m, name: string) => (
-    isPurePathOrUrlToken(name) ? ' ' : ` ${name.trim()} `
-  ));
-  text = unwrapMarkdownLinksLinear(text);
+  const unwrapped = unwrapMarkdownLinksWithGuards(text);
+  text = unwrapped.text;
+  text = stripQuotedPathsLinear(text);
   text = text.replace(PREVIEW_URL_RE, (match) => {
     const trimmed = match.replace(/[.,;:!?)\]]+$/, '');
     return ` ${match.slice(trimmed.length)}`;
@@ -637,27 +760,29 @@ export function extractCleanMessagePreviewText(
     })
     .join('\n');
 
+  text = stripWindowsPathsLinear(text);
+  text = stripUnixPathsLinear(text);
+
+  if (unwrapped.keptLabels.length > 0) {
+    text = text.replace(/\uE000L(\d+)\uE001/g, (_m, rawIdx: string) => {
+      const idx = Number(rawIdx);
+      return unwrapped.keptLabels[idx] ?? '';
+    });
+  }
+
   text = text
     .replace(/`+/g, '')
     .replace(/\*\*|__|~~/g, '');
 
-  text = stripWindowsPathsLinear(text);
-  text = text
-    .replace(PREVIEW_UNIX_TILDE_OR_DOT_RE, '$1 ')
-    .replace(PREVIEW_UNIX_SYSTEM_ROOT_RE, '$1 ')
-    .replace(PREVIEW_UNIX_MULTI_SEG_RE, '$1 ')
-    .replace(PREVIEW_UNIX_ROOT_EXT_RE, '$1 ')
-    .replace(PREVIEW_REL_EXT_PATH_RE, '$1 ');
-
   text = stripLeadingRolePrefixes(text);
   text = text
-    .replace(/\(\s*\)|\[\s*\]|（\s*）/g, ' ')
+    .replace(/\(\s*\)|\[\s*\]|（\s*）|"\s*"|'\s*'|“\s*”|‘\s*’/g, ' ')
     .replace(/\s+/g, ' ')
     .replace(/\s+([，。、；：！？）】》」』])/g, '$1')
     .replace(/([：；，。（【《「『])\s+/g, '$1')
     .trim();
 
-  if (!text || /^[,.:;!?()[\]{}<>\-_/\\|`~*#，。、；：！？（）【】《》「」『』]+$/.test(text)) {
+  if (!text || /^[,.:;!?()[\]{}<>\-_/\\|`~*#"'“”‘’，。、；：！？（）【】《》「」『』]+$/.test(text)) {
     return '';
   }
   return truncateUnicodeSafe(text, maxChars, '…');

@@ -1069,6 +1069,15 @@ describe('PC App status ticker core, macOS Tray ticker, and Windows status pill'
       ['[file](docs/readme.md)', 'file'],
       ['#1:(/home/k1/.imcodes/uploads/truncated/no-close-paren', ''],
       ['origin/dev', 'origin/dev'],
+      ['`/Users/me/Desktop/项目 计划.pdf`', ''],
+      ['~/Documents/Annual Report.pdf', ''],
+      ['/Users/me/Desktop/项目 计划.pdf', ''],
+      ['"/tmp/file.png"', ''],
+      ['C:\\build\\app.exe 已发布至 origin/dev ✅', '已发布至 origin/dev ✅'],
+      ['测试 C:\\build\\app.exe 后已恢复 5h/7d ✅', '测试 后已恢复 5h/7d ✅'],
+      ['请查看 C:\\build\\app.exe 和 [说明.md](file:///home/k1/a.md)', '请查看 和 说明.md'],
+      ['[说明.md](readme.md)', '说明.md'],
+      ['删除 /tmp/build 和 output.log', '删除 和 output.log'],
     ];
     for (const [raw, expected] of cleanerCases) {
       expect(extractCleanMessagePreviewText(raw)).toBe(expected);
@@ -1085,14 +1094,17 @@ describe('PC App status ticker core, macOS Tray ticker, and Windows status pill'
         state: 'idle',
         recentMessages: [
           { role: 'user', text: '你: #1:(/home/k1/a.png) #2:(/home/k1/b.png) 这是个啥玩意??' },
-          { role: 'assistant', text: 'AI: 修复了 [file](docs/readme.md)' },
+          { role: 'assistant', text: '请查看 C:\\build\\app.exe 和 [说明.md](file:///home/k1/a.md)' },
+          { role: 'assistant', text: '`/Users/me/Desktop/项目 计划.pdf`' },
+          { role: 'assistant', text: 'AI: 修复了 [说明.md](readme.md)' },
         ],
       },
       activeTasks: [],
     }, 'zh-CN');
     expect(legacyFormatted.recentItems).toEqual([
       { role: 'user', text: '这是个啥玩意??' },
-      { role: 'assistant', text: '修复了 file' },
+      { role: 'assistant', text: '请查看 和 说明.md' },
+      { role: 'assistant', text: '修复了 说明.md' },
     ]);
     expect(legacyFormatted.tooltipText).not.toContain('你: 你:');
     expect(legacyFormatted.tooltipText).not.toContain('AI: AI:');

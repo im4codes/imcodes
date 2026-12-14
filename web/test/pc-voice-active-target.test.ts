@@ -997,6 +997,17 @@ describe('pc-voice-active-target', () => {
     expect(extractCleanMessagePreviewText('AI: 已推送 `4652bfa0f` 至 `origin/dev`（[aidesk-fs-delegate.test.ts](file:///home/k1/repo/a.ts)）')).toBe('已推送 4652bfa0f 至 origin/dev（aidesk-fs-delegate.test.ts）');
     expect(extractCleanMessagePreviewText('[file](docs/readme.md)')).toBe('file');
     expect(extractCleanMessagePreviewText('#1:(/home/k1/.imcodes/uploads/truncated/no-close-paren')).toBe('');
+
+    // Round 2 counterexamples: quoted/spaced Unix paths, complete Windows files before prose/links, single-file Markdown links
+    expect(extractCleanMessagePreviewText('`/Users/me/Desktop/项目 计划.pdf`')).toBe('');
+    expect(extractCleanMessagePreviewText('~/Documents/Annual Report.pdf')).toBe('');
+    expect(extractCleanMessagePreviewText('/Users/me/Desktop/项目 计划.pdf')).toBe('');
+    expect(extractCleanMessagePreviewText('"/tmp/file.png"')).toBe('');
+    expect(extractCleanMessagePreviewText('C:\\build\\app.exe 已发布至 origin/dev ✅')).toBe('已发布至 origin/dev ✅');
+    expect(extractCleanMessagePreviewText('测试 C:\\build\\app.exe 后已恢复 5h/7d ✅')).toBe('测试 后已恢复 5h/7d ✅');
+    expect(extractCleanMessagePreviewText('请查看 C:\\build\\app.exe 和 [说明.md](file:///home/k1/a.md)')).toBe('请查看 和 说明.md');
+    expect(extractCleanMessagePreviewText('[说明.md](readme.md)')).toBe('说明.md');
+    expect(extractCleanMessagePreviewText('删除 /tmp/build 和 output.log')).toBe('删除 和 output.log');
   });
 
   it('preserves attention priority across equal-timestamp localSnapshot merges, local silent flags, and muted terminal tombstones (R1 P0-1 & P0-2)', () => {
