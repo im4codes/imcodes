@@ -497,15 +497,15 @@ const ACP_POSIX_SYSTEM_BIN_DIRS = new Set([
   '/sbin',
 ]);
 
-function normalizeAcpPosixPath(rawPath: string | undefined, homeDir: string | undefined): string {
+export function getAcpPosixSearchDirs(rawPath: string | undefined, homeDir: string | undefined): string[] {
   const entries = (rawPath ?? '').split(':').filter((entry) => entry.length > 0);
   const firstSystemIndex = entries.findIndex((entry) => ACP_POSIX_SYSTEM_BIN_DIRS.has(entry));
   const leading = firstSystemIndex === -1 ? entries : entries.slice(0, firstSystemIndex);
   const trailing = firstSystemIndex === -1 ? [] : entries.slice(firstSystemIndex);
   const preferredToolDirs = [
-    homeDir ? path.join(homeDir, '.local', 'bin') : undefined,
-    homeDir ? path.join(homeDir, '.gemini', 'antigravity-cli', 'bin') : undefined,
-    homeDir ? path.join(homeDir, '.npm-global', 'bin') : undefined,
+    homeDir ? path.posix.join(homeDir, '.local', 'bin') : undefined,
+    homeDir ? path.posix.join(homeDir, '.gemini', 'antigravity-cli', 'bin') : undefined,
+    homeDir ? path.posix.join(homeDir, '.npm-global', 'bin') : undefined,
     '/opt/homebrew/bin',
     '/usr/local/bin',
   ].filter((entry): entry is string => Boolean(entry));
@@ -521,7 +521,11 @@ function normalizeAcpPosixPath(rawPath: string | undefined, homeDir: string | un
   for (const entry of trailing) appendUnique(entry);
   appendUnique('/usr/bin');
   appendUnique('/bin');
-  return result.join(':');
+  return result;
+}
+
+function normalizeAcpPosixPath(rawPath: string | undefined, homeDir: string | undefined): string {
+  return getAcpPosixSearchDirs(rawPath, homeDir).join(':');
 }
 
 function resolveAcpSpawnCwd(preferredCwd?: string): string | undefined {

@@ -19,7 +19,7 @@ import {
   type CodeBuddyRegion,
 } from '../../../shared/codebuddy.js';
 import { getWindowsEnvValue } from '../transport-paths.js';
-import { KimiSdkProvider, type AcpCliProviderProfile } from './kimi-sdk.js';
+import { getAcpPosixSearchDirs, KimiSdkProvider, type AcpCliProviderProfile } from './kimi-sdk.js';
 
 const CODEBUDDY_CLI_NAME = 'codebuddy';
 const WORKBUDDY_MACOS_CLI = '/Applications/WorkBuddy.app/Contents/Resources/app.asar.unpacked/cli/bin/codebuddy';
@@ -389,19 +389,6 @@ function getWindowsGlobalCliDirs(env: NodeJS.ProcessEnv): string[] {
   ], 'win32');
 }
 
-function getUnixPreferredToolDirs(homeDir?: string): string[] {
-  const home = homeDir?.trim();
-  return uniqueNonEmptyPaths([
-    home ? path.posix.join(home, '.local', 'bin') : undefined,
-    home ? path.posix.join(home, '.gemini', 'antigravity-cli', 'bin') : undefined,
-    home ? path.posix.join(home, '.npm-global', 'bin') : undefined,
-    '/opt/homebrew/bin',
-    '/usr/local/bin',
-    '/usr/bin',
-    '/bin',
-  ], 'linux');
-}
-
 function getWindowsLaunchableCodeBuddyNames(env: NodeJS.ProcessEnv): string[] {
   const rawPathExt = getWindowsEnvValue(env, 'PATHEXT') ?? DEFAULT_WIN_PATHEXT;
   const exts = rawPathExt
@@ -427,23 +414,35 @@ function getStandaloneSearchCandidates(
   env: NodeJS.ProcessEnv,
   homeDir: string | undefined,
 ): string[] {
+  const trimmedHome = homeDir?.trim();
   if (platform === 'win32') {
+    // Preserve baseline `~/.local/bin/codebuddy.exe` lookup regardless of PATHEXT;
+    // apply PATHEXT (filtered to launchable Windows extensions) only to PATH and npm dirs.
+    const fixedUserExe = trimmedHome
+      ? path.win32.join(trimmedHome, '.local', 'bin', `${CODEBUDDY_CLI_NAME}.exe`)
+      : undefined;
     const pathEntries = (getWindowsEnvValue(env, 'PATH') ?? '').split(';');
     const dirs = uniqueNonEmptyPaths([
-      homeDir?.trim() ? path.win32.join(homeDir.trim(), '.local', 'bin') : undefined,
       ...pathEntries,
       ...getWindowsGlobalCliDirs(env),
     ], 'win32');
     const fileNames = getWindowsLaunchableCodeBuddyNames(env);
-    return dirs.flatMap((dir) => fileNames.map((fileName) => path.win32.join(dir, fileName)));
+    return uniqueNonEmptyPaths([
+      fixedUserExe,
+      ...dirs.flatMap((dir) => fileNames.map((fileName) => path.win32.join(dir, fileName))),
+    ], 'win32');
   }
-  const pathEntries = (env.PATH ?? '').split(':');
-  const dirs = uniqueNonEmptyPaths([
-    homeDir?.trim() ? path.posix.join(homeDir.trim(), '.local', 'bin') : undefined,
-    ...pathEntries,
-    ...getUnixPreferredToolDirs(homeDir),
+  const fixedUserCli = trimmedHome
+    ? path.posix.join(trimmedHome, '.local', 'bin', CODEBUDDY_CLI_NAME)
+    : undefined;
+  const dirs = uniqueNonEmptyPaths(
+    getAcpPosixSearchDirs(env.PATH, trimmedHome),
+    platform,
+  );
+  return uniqueNonEmptyPaths([
+    fixedUserCli,
+    ...dirs.map((dir) => path.posix.join(dir, CODEBUDDY_CLI_NAME)),
   ], platform);
-  return dirs.map((dir) => path.posix.join(dir, CODEBUDDY_CLI_NAME));
 }
 
 function buildExcludedWorkBuddySetSync(

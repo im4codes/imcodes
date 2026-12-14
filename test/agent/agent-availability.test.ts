@@ -1194,5 +1194,19 @@ describe('detectInstalledAgents()', () => {
     });
     expect(winPathFallback[CODEBUDDY_PROVIDER_IDS.CHINA]?.installed).toBe(true);
     expect(winPathFallback[CODEBUDDY_PROVIDER_IDS.INTERNATIONAL]?.installed).toBe(true);
+
+    // Windows PATHEXT omitting `.EXE` (`.CMD;.BAT`) STILL detects `~/.local/bin/codebuddy.exe` with lite-wb WorkBuddy
+    const winUserExeCustomPathext = await detectInstalledAgents({
+      forceRefresh: true,
+      deps: createFakeDeps({
+        platform: 'win32',
+        homeDir: 'C:\\Users\\alice',
+        env: { PATH: 'C:\\Windows\\System32', PATHEXT: '.CMD;.BAT', LOCALAPPDATA: localAppData },
+        executables: [win513Bin, winStandalone],
+        files: [win513Lite],
+      }),
+    });
+    expect(winUserExeCustomPathext[CODEBUDDY_PROVIDER_IDS.CHINA]?.installed).toBe(true);
+    expect(winUserExeCustomPathext[CODEBUDDY_PROVIDER_IDS.INTERNATIONAL]?.installed).toBe(true);
   });
 });

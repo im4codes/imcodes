@@ -21,6 +21,7 @@ import {
   inspectBundledWorkBuddyCliSync,
   isLaunchableCodeBuddyPathOnPlatform,
   resolveCodeBuddyBinaryPath,
+  resolveStandaloneCodeBuddyCliAsync,
 } from '../../src/agent/providers/codebuddy.js';
 import { resolveExecutableForSpawn } from '../../src/agent/transport-paths.js';
 import { PROVIDER_ERROR_CODES } from '../../src/agent/transport-provider.js';
@@ -562,6 +563,50 @@ describe('CodeBuddy ACP providers', () => {
         listSubdirs: () => [],
       })).toThrow();
     }
+
+    // Windows: PATHEXT omitting `.EXE` (`.CMD;.BAT`) still finds fixed `~/.local/bin/codebuddy.exe`
+    const winUserExe = 'C:\\Users\\alice\\.local\\bin\\codebuddy.exe';
+    const winCustomPathextFiles = new Set([winWbExe, winWbLite, winUserExe]);
+    expect(resolveCodeBuddyBinaryPath(CODEBUDDY_REGIONS.CHINA, {}, {
+      platform: 'win32',
+      homeDir: 'C:\\Users\\alice',
+      env: { PATH: 'C:\\Windows\\System32', PATHEXT: '.CMD;.BAT', LOCALAPPDATA: localAppData },
+      fileExists: (p) => winCustomPathextFiles.has(p),
+      listSubdirs: () => [],
+    })).toBe(winUserExe);
+
+    // POSIX International: `/opt/homebrew/bin` precedes system `/usr/bin` and trailing `/opt/old/bin` (matching normalizeAcpPosixPath)
+    const oldPosixCli = '/opt/old/bin/codebuddy';
+    const posixPriorityFiles = new Set([macBrewCli, oldPosixCli]);
+    expect(resolveCodeBuddyBinaryPath(CODEBUDDY_REGIONS.INTERNATIONAL, {}, {
+      platform: 'darwin',
+      homeDir: '/Users/alice',
+      env: { PATH: '/usr/bin:/opt/old/bin' },
+      fileExists: (p) => posixPriorityFiles.has(p),
+    })).toBe(macBrewCli);
+    expect(resolveCodeBuddyBinaryPath(CODEBUDDY_REGIONS.CHINA, {}, {
+      platform: 'darwin',
+      homeDir: '/Users/alice',
+      env: { PATH: '/usr/bin:/opt/old/bin' },
+      fileExists: (p) => posixPriorityFiles.has(p),
+    })).toBe(macBrewCli);
+
+    // Async standalone resolver agrees on both Windows fixed user exe (ignoring PATHEXT) and POSIX normalized PATH priority
+    await expect(resolveStandaloneCodeBuddyCliAsync({
+      platform: 'win32',
+      homeDir: 'C:\\Users\\alice',
+      env: { PATH: 'C:\\Windows\\System32', PATHEXT: '.CMD;.BAT', LOCALAPPDATA: localAppData },
+      isExecutableFile: async (p) => winCustomPathextFiles.has(p),
+      fileExists: async (p) => winCustomPathextFiles.has(p),
+      listSubdirs: async () => [],
+    })).resolves.toMatchObject({ path: winUserExe });
+    await expect(resolveStandaloneCodeBuddyCliAsync({
+      platform: 'darwin',
+      homeDir: '/Users/alice',
+      env: { PATH: '/usr/bin:/opt/old/bin' },
+      isExecutableFile: async (p) => posixPriorityFiles.has(p),
+      fileExists: async (p) => posixPriorityFiles.has(p),
+    })).resolves.toMatchObject({ path: macBrewCli });
   });
 
   it('handles Windows unversioned full WorkBuddy, versioned 5.13.1 lite-wb-only fallback, and skips unlaunchable extensionless Windows scripts even with full dist', () => {
