@@ -275,8 +275,11 @@ interface LiveGapCatchupEntry {
 }
 const liveGapCatchupByCacheKey = new Map<string, LiveGapCatchupEntry>();
 
+type StaleIdleProofLevel = 'weak' | 'proven';
 interface StaleIdleSelfHealCandidate {
   signature: string;
+  baseSignature: string;
+  proofLevel: StaleIdleProofLevel;
   backgroundInFlight: boolean;
   manualInFlight: boolean;
   nextAllowedAt: number;
@@ -289,6 +292,7 @@ interface StaleIdleSelfHealSubscriber {
 interface StaleIdleSelfHealEntry {
   lastAt: number | null;
   lastDispatchedSignature: string | null;
+  lastDispatchedProof: StaleIdleProofLevel | null;
   pendingSignature: string | null;
   timer: ReturnType<typeof setTimeout> | null;
   subscribers: Map<symbol, StaleIdleSelfHealSubscriber>;
@@ -364,7 +368,9 @@ function runOrScheduleStaleIdleSelfHeal(cacheKey: string): void {
     return;
   }
   const { sub, cand } = resolved;
-  if (entry.lastDispatchedSignature === cand.signature) {
+  const alreadyCovered = entry.lastDispatchedSignature === cand.baseSignature
+    && (entry.lastDispatchedProof === 'proven' || cand.proofLevel === 'weak');
+  if (alreadyCovered) {
     entry.pendingSignature = null;
     clearStaleIdleSelfHealEntryTimer(entry);
     return;
@@ -392,7 +398,8 @@ function runOrScheduleStaleIdleSelfHeal(cacheKey: string): void {
   clearStaleIdleSelfHealEntryTimer(entry);
   entry.pendingSignature = null;
   entry.lastAt = now;
-  entry.lastDispatchedSignature = cand.signature;
+  entry.lastDispatchedSignature = cand.baseSignature;
+  entry.lastDispatchedProof = cand.proofLevel;
   sub.trigger();
 }
 
@@ -7376,6 +7383,7 @@ export function useTimeline(
       entry = {
         lastAt: null,
         lastDispatchedSignature: null,
+        lastDispatchedProof: null,
         pendingSignature: null,
         timer: null,
         subscribers: new Map(),
@@ -7412,10 +7420,14 @@ export function useTimeline(
           || isWorkingSessionState(tailState);
         if (!hasStaleActiveTail) return null;
         const tailEventId = lastEvent?.eventId ?? 'empty';
-        const signature = `${key}:${tailEventId}:${activity.openToolCount}:${activeThinkingTs ?? 'none'}:${activeTurn ? '1' : '0'}:${tailState ?? 'none'}`;
+        const baseSignature = `${key}:${tailEventId}:${activity.openToolCount}:${activeThinkingTs ?? 'none'}:${activeTurn ? '1' : '0'}:${tailState ?? 'none'}`;
+        const proofLevel: StaleIdleProofLevel = idleAt != null ? 'proven' : 'weak';
+        const signature = `${baseSignature}:${proofLevel}`;
         const gate = backgroundBackfillGate(key);
         return {
           signature,
+          baseSignature,
+          proofLevel,
           backgroundInFlight: gate.inFlight > 0,
           manualInFlight: httpBackfillInFlightRef.current.manualLatestWindow > 0,
           nextAllowedAt: gate.nextAllowedAt,
@@ -7446,6 +7458,7 @@ export function useTimeline(
         entry.pendingSignature = null;
         clearStaleIdleSelfHealEntryTimer(entry);
         entry.lastDispatchedSignature = null;
+        entry.lastDispatchedProof = null;
       }
       return;
     }

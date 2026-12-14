@@ -7156,6 +7156,143 @@ describe('useTimeline window-isolated cache bounds', () => {
       expect(fetchHistorySpy).toHaveBeenCalledTimes(2);
       expect(latestEvents.some((e) => e.eventId === 'c-reply-2')).toBe(true);
       viewC.unmount();
+
+      // D. Weak idle pre-check (idleAt=undefined) must NOT consume authoritative idle (idleAt=20_000)
+      // check on the exact same timeline tail; duplicate proven notifications remain deduped.
+      const sessionD = `deck_sh_weak_to_proven_${Date.now()}`;
+      const serverD = `srv-sh-weak-${Date.now()}`;
+      const dEvents: TimelineEvent[] = [
+        { eventId: 'd-user', sessionId: sessionD, ts: 9_000, epoch: 1, seq: 20, source: 'daemon', confidence: 'high', type: 'user.message', payload: { text: 'go' } },
+        { eventId: 'd-think', sessionId: sessionD, ts: 10_000, epoch: 1, seq: 21, source: 'daemon', confidence: 'high', type: 'assistant.thinking', payload: {} },
+        { eventId: 'd-tool-done', sessionId: sessionD, ts: 12_000, epoch: 1, seq: 22, source: 'daemon', confidence: 'high', type: 'tool.result', payload: { toolCallId: 'dc1', status: 'succeeded' } },
+      ];
+      __setTimelineCacheForTests(`${serverD}:${sessionD}`, dEvents);
+      fetchHistorySpy.mockReset();
+      fetchHistorySpy
+        .mockResolvedValueOnce({
+          events: dEvents.slice(1),
+          epoch: 1,
+          hasMore: false,
+          nextCursor: null,
+        })
+        .mockResolvedValueOnce({
+          events: [
+            { eventId: 'd-final-64', sessionId: sessionD, ts: 15_000, epoch: 1, seq: 64, source: 'daemon', confidence: 'high', type: 'assistant.text', payload: { text: 'final answer 64' } },
+          ],
+          epoch: 1,
+          hasMore: false,
+          nextCursor: null,
+        });
+      const viewD = render(h(ProbeA, { server: serverD, session: sessionD, state: 'idle', idleAt: undefined }));
+      await act(async () => { await vi.advanceTimersByTimeAsync(20); });
+      expect(fetchHistorySpy).toHaveBeenCalledTimes(1);
+      expect(latestEvents.some((e) => e.eventId === 'd-final-64')).toBe(false);
+
+      // 700ms later: independent authoritative idle arrives with idleAt=20_000 while tail events are unchanged
+      await act(async () => { await vi.advanceTimersByTimeAsync(700); });
+      viewD.rerender(h(ProbeA, { server: serverD, session: sessionD, state: 'idle', idleAt: 20_000 }));
+      await act(async () => { await vi.advanceTimersByTimeAsync(5000); });
+      expect(fetchHistorySpy).toHaveBeenCalledTimes(2);
+      expect(latestEvents.some((e) => e.eventId === 'd-final-64')).toBe(true);
+
+      // Duplicate authoritative idle notification must NOT trigger extra fetches
+      viewD.rerender(h(ProbeA, { server: serverD, session: sessionD, state: 'idle', idleAt: 25_000 }));
+      await act(async () => { await vi.advanceTimersByTimeAsync(4000); });
+      expect(fetchHistorySpy).toHaveBeenCalledTimes(2);
+      viewD.unmount();
+
+      // E. Same-tail weak -> proven upgrade while the weak probe HTTP is STILL in flight:
+      // 1) if weak HTTP resolves empty/stale, proven follow-up still fires once after cooldown
+      // 2) if weak HTTP already recovered final reply, proven follow-up cancels cleanly (0 extra HTTP)
+      const sessionE = `deck_sh_weak_inflight_${Date.now()}`;
+      const serverE = `srv-sh-weak-inflight-${Date.now()}`;
+      const eEvents: TimelineEvent[] = [
+        { eventId: 'e-user', sessionId: sessionE, ts: 9_000, epoch: 1, seq: 20, source: 'daemon', confidence: 'high', type: 'user.message', payload: { text: 'go' } },
+        { eventId: 'e-think', sessionId: sessionE, ts: 10_000, epoch: 1, seq: 21, source: 'daemon', confidence: 'high', type: 'assistant.thinking', payload: {} },
+        { eventId: 'e-tool-done', sessionId: sessionE, ts: 12_000, epoch: 1, seq: 22, source: 'daemon', confidence: 'high', type: 'tool.result', payload: { toolCallId: 'ec1', status: 'succeeded' } },
+      ];
+      __setTimelineCacheForTests(`${serverE}:${sessionE}`, eEvents);
+      let resolveWeakE!: (val: any) => void;
+      const pendingWeakE = new Promise<any>((resolve) => { resolveWeakE = resolve; });
+      fetchHistorySpy.mockReset();
+      fetchHistorySpy
+        .mockReturnValueOnce(pendingWeakE)
+        .mockResolvedValueOnce({
+          events: [
+            { eventId: 'e-final-64', sessionId: sessionE, ts: 15_000, epoch: 1, seq: 64, source: 'daemon', confidence: 'high', type: 'assistant.text', payload: { text: 'final inflight 64' } },
+          ],
+          epoch: 1,
+          hasMore: false,
+          nextCursor: null,
+        });
+      const viewE = render(h(ProbeA, { server: serverE, session: sessionE, state: 'idle', idleAt: undefined }));
+      await act(async () => { await vi.advanceTimersByTimeAsync(20); });
+      expect(fetchHistorySpy).toHaveBeenCalledTimes(1);
+
+      // Authoritative idleAt arrives BEFORE weak probe resolves
+      viewE.rerender(h(ProbeA, { server: serverE, session: sessionE, state: 'idle', idleAt: 20_000 }));
+      await act(async () => { await Promise.resolve(); });
+
+      // Weak probe resolves stale -> proven upgrade still runs after cooldown and recovers e-final-64
+      await act(async () => {
+        resolveWeakE({ events: eEvents.slice(1), epoch: 1, hasMore: false, nextCursor: null });
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      await act(async () => { await vi.advanceTimersByTimeAsync(3500); });
+      expect(fetchHistorySpy).toHaveBeenCalledTimes(2);
+      expect(latestEvents.some((e) => e.eventId === 'e-final-64')).toBe(true);
+      viewE.unmount();
+
+      // E2. If in-flight weak HTTP ALREADY recovered the final text, proven follow-up cancels (0 extra HTTP)
+      const sessionE2 = `deck_sh_weak_inflight_recovered_${Date.now()}`;
+      const serverE2 = `srv-sh-weak-inflight-rec-${Date.now()}`;
+      const e2Events: TimelineEvent[] = [
+        { eventId: 'e2-user', sessionId: sessionE2, ts: 9_000, epoch: 1, seq: 20, source: 'daemon', confidence: 'high', type: 'user.message', payload: { text: 'go' } },
+        { eventId: 'e2-think', sessionId: sessionE2, ts: 10_000, epoch: 1, seq: 21, source: 'daemon', confidence: 'high', type: 'assistant.thinking', payload: {} },
+      ];
+      __setTimelineCacheForTests(`${serverE2}:${sessionE2}`, e2Events);
+      let resolveWeakE2!: (val: any) => void;
+      const pendingWeakE2 = new Promise<any>((resolve) => { resolveWeakE2 = resolve; });
+      fetchHistorySpy.mockReset();
+      fetchHistorySpy.mockReturnValueOnce(pendingWeakE2);
+      const viewE2 = render(h(ProbeA, { server: serverE2, session: sessionE2, state: 'idle', idleAt: undefined }));
+      await act(async () => { await vi.advanceTimersByTimeAsync(20); });
+      viewE2.rerender(h(ProbeA, { server: serverE2, session: sessionE2, state: 'idle', idleAt: 20_000 }));
+      await act(async () => { await Promise.resolve(); });
+      await act(async () => {
+        resolveWeakE2({
+          events: [
+            { eventId: 'e2-final-64', sessionId: sessionE2, ts: 15_000, epoch: 1, seq: 64, source: 'daemon', confidence: 'high', type: 'assistant.text', payload: { text: 'recovered on weak probe' } },
+          ],
+          epoch: 1,
+          hasMore: false,
+          nextCursor: null,
+        });
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      await act(async () => { await vi.advanceTimersByTimeAsync(3500); });
+      expect(fetchHistorySpy).toHaveBeenCalledTimes(1);
+      expect(latestEvents.some((e) => e.eventId === 'e2-final-64')).toBe(true);
+      viewE2.unmount();
+
+      // Repeated proven idleAt notifications on unchanged unresolved stale tail dedupe to a single proven check
+      const sessionF = `deck_sh_proven_dedup_${Date.now()}`;
+      const serverF = `srv-sh-proven-dedup-${Date.now()}`;
+      __setTimelineCacheForTests(`${serverF}:${sessionF}`, [
+        { eventId: 'f-user', sessionId: sessionF, ts: 9_000, epoch: 1, seq: 20, source: 'daemon', confidence: 'high', type: 'user.message', payload: { text: 'go' } },
+        { eventId: 'f-think', sessionId: sessionF, ts: 10_000, epoch: 1, seq: 21, source: 'daemon', confidence: 'high', type: 'assistant.thinking', payload: {} },
+      ]);
+      fetchHistorySpy.mockReset();
+      fetchHistorySpy.mockResolvedValue({ events: [], epoch: 1, hasMore: false, nextCursor: null });
+      const viewF = render(h(ProbeA, { server: serverF, session: sessionF, state: 'idle', idleAt: 20_000 }));
+      await act(async () => { await vi.advanceTimersByTimeAsync(20); });
+      expect(fetchHistorySpy).toHaveBeenCalledTimes(1);
+      viewF.rerender(h(ProbeA, { server: serverF, session: sessionF, state: 'idle', idleAt: 25_000 }));
+      await act(async () => { await vi.advanceTimersByTimeAsync(4000); });
+      expect(fetchHistorySpy).toHaveBeenCalledTimes(1);
+      viewF.unmount();
     } finally {
       vi.useRealTimers();
       fetchHistorySpy.mockReset();
