@@ -42,6 +42,12 @@ import {
 import { cleanupIsolatedSharedContextDb, createIsolatedSharedContextDb } from '../util/shared-context-db.js';
 import type { ContextNamespace } from '../../shared/context-types.js';
 import {
+  AUTHORITY_DENIAL_HEADER,
+  SHARED_MACHINE_AUTHORITY_FIELD,
+  SHARED_MACHINE_AUTHORITY_HEADER,
+  TURN_AUTHORITY_INVALIDATED_REASON,
+} from '../../shared/shared-machine-authority.js';
+import {
   COLLAB_ERRORS,
   COLLAB_LIMITS,
   COLLAB_WS_MSG,
@@ -288,21 +294,33 @@ describe('cross-server collaboration MCP tools and inbound delivery', () => {
       await server.close();
     }
 
-    // 3. Shared participant / participant-turn flags fail closed:
+    // 3. Participant / shared-machine turns forward turn authority to server and fail closed when server rejects:
     for (const override of [
       { caller: { isParticipantTurn: true } },
-      { caller: { participantAuthority: 'shared_member' as const } },
+      { caller: { participantAuthority: 'trg_part_token' as const } },
       { toolDeps: { participantTurnRequired: async () => true } },
-      { toolDeps: { collabDeps: { hasParticipantSharedMachineAuthority: async () => true } } },
+      { toolDeps: { collabDeps: { clientDeps: { loadSharedMachineAuthority: async () => 'trg_loaded_part' } } } },
     ]) {
-      const fetchMock = vi.fn();
+      const seenAuthHeaders: Array<string | null> = [];
+      const fetchMock = vi.fn(async (_url: string, init?: RequestInit) => {
+        const headers = new Headers(init?.headers);
+        seenAuthHeaders.push(headers.get(SHARED_MACHINE_AUTHORITY_HEADER));
+        return new Response(JSON.stringify({
+          error: COLLAB_ERRORS.PARTICIPANT_FORBIDDEN,
+          message: 'Participant permission required',
+        }), { status: 403, headers: { 'content-type': 'application/json' } });
+      });
       const { server, client } = await connectDynamicClient(
         { sessionName: 'deck_laptop_brain', projectName: 'codedeck', ...(override.caller ?? {}) },
         {
           ...override.toolDeps,
           collabDeps: {
             ...(override.toolDeps?.collabDeps ?? {}),
-            clientDeps: { ...clientDeps, fetchImpl: fetchMock as unknown as typeof fetch },
+            clientDeps: {
+              ...clientDeps,
+              ...(override.toolDeps?.collabDeps?.clientDeps ?? {}),
+              fetchImpl: fetchMock as unknown as typeof fetch,
+            },
           },
         },
       );
@@ -310,7 +328,12 @@ describe('cross-server collaboration MCP tools and inbound delivery', () => {
       const res = await client.callTool({ name: 'collab_list_tasks', arguments: {} });
       expect(res.isError).toBe(true);
       expect(JSON.stringify(res.content)).toContain('collab_participant_forbidden');
-      expect(fetchMock).not.toHaveBeenCalled();
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      if (override.caller?.participantAuthority) {
+        expect(seenAuthHeaders[0]).toBe('trg_part_token');
+      } else if (override.toolDeps?.collabDeps?.clientDeps?.loadSharedMachineAuthority) {
+        expect(seenAuthHeaders[0]).toBe('trg_loaded_part');
+      }
       await client.close();
       await server.close();
     }
@@ -1460,10 +1483,17 @@ describe('cross-server collaboration MCP tools and inbound delivery', () => {
     await cliErr.close();
     await srvErr.close();
 
-    // Participant / shared-machine authority blocked before outbound fetch:
-    const partFetch = vi.fn();
+    // Participant turn forwards authority to /session-history and still fails closed when server denies:
+    const seenHistoryAuthHeaders: Array<string | null> = [];
+    const partFetch = vi.fn(async (_url: string, init?: RequestInit) => {
+      seenHistoryAuthHeaders.push(new Headers(init?.headers).get(SHARED_MACHINE_AUTHORITY_HEADER));
+      return new Response(JSON.stringify({
+        error: COLLAB_ERRORS.PARTICIPANT_FORBIDDEN,
+        message: 'Session share is viewer-only',
+      }), { status: 403, headers: { 'content-type': 'application/json' } });
+    });
     const { server: srvPart, client: cliPart } = await connectDynamicClient(
-      { sessionName: 'deck_laptop_brain', projectName: 'codedeck', isParticipantTurn: true },
+      { sessionName: 'deck_laptop_brain', projectName: 'codedeck', isParticipantTurn: true, participantAuthority: 'trg_hist_part' },
       {
         collabDeps: {
           clientDeps: {
@@ -1480,7 +1510,8 @@ describe('cross-server collaboration MCP tools and inbound delivery', () => {
     });
     expect(partRes.isError).toBe(true);
     expect(JSON.stringify(partRes.content)).toContain('collab_participant_forbidden');
-    expect(partFetch).not.toHaveBeenCalled();
+    expect(partFetch).toHaveBeenCalled();
+    expect(seenHistoryAuthHeaders.every((h) => h === 'trg_hist_part')).toBe(true);
     await cliPart.close();
     await srvPart.close();
 
@@ -2602,17 +2633,55 @@ describe('cross-server collaboration MCP tools and inbound delivery', () => {
     await client.close();
     await server.close();
 
-    // 5. Participant shared authority fails closed on collab_get_task:
-    const blockedFetch = vi.fn();
+    // 5. Participant shared authority forwards authority header to collab_get_task and executes when server allows:
+    const seenTaskHeaders: Array<string | null> = [];
+    const participantAllowFetch = vi.fn(async (url: string, init?: RequestInit) => {
+      seenTaskHeaders.push(new Headers(init?.headers).get(SHARED_MACHINE_AUTHORITY_HEADER));
+      if (new URL(url).pathname === '/api/collab/task') {
+        return new Response(JSON.stringify({
+          ok: true,
+          task: {
+            serverId: 'srv-shared-tgt',
+            serverName: 'shared-tgt',
+            isSelf: false,
+            online: true,
+            taskId: 'tsk_shared_1',
+            projectName: 'codedeck',
+            brainSession: 'deck_codedeck_brain',
+            brainLabel: null,
+            title: 'Shared Task',
+            status: 'working',
+            round: 1,
+            flags: [],
+            needsAttention: false,
+            isTerminal: false,
+            offlineFallback: false,
+            brief: '# Brief',
+            liveSummary: null,
+            blockedBy: null,
+            lastAudit: null,
+            p0Trend: { current: null, previous: null, delta: null, history: [] },
+            checklist: { total: 0, implemented: 0, audited: 0, items: [] },
+            workspace: null,
+            startedAt: null,
+            endedAt: null,
+            createdAt: 1,
+            updatedAt: 1,
+          },
+        }), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      return new Response(JSON.stringify({ error: 'unexpected' }), { status: 500 });
+    });
     const { server: pSrv, client: pCli } = await connectDynamicClient(
-      { sessionName: 'deck_laptop_brain', projectName: 'codedeck', isParticipantTurn: true },
-      { collabDeps: { clientDeps: { loadCredential: async () => ({ serverUrl: 'https://app.example.invalid', serverId: 'srv-laptop', token: 'tok' }), fetchImpl: blockedFetch as unknown as typeof fetch } } },
+      { sessionName: 'deck_laptop_brain', projectName: 'codedeck', isParticipantTurn: true, participantAuthority: 'trg_task_part' },
+      { collabDeps: { clientDeps: { loadCredential: async () => ({ serverUrl: 'https://app.example.invalid', serverId: 'srv-laptop', token: 'tok' }), fetchImpl: participantAllowFetch as unknown as typeof fetch } } },
     );
     await pCli.callTool({ name: 'mcp_tool_search', arguments: { query: 'group:collab' } });
-    const deniedRes = await pCli.callTool({ name: 'collab_get_task', arguments: { taskId: 'tsk_1' } });
-    expect(deniedRes.isError).toBe(true);
-    expect(JSON.stringify(deniedRes.content)).toContain('collab_participant_forbidden');
-    expect(blockedFetch).not.toHaveBeenCalled();
+    const allowedRes = await pCli.callTool({ name: 'collab_get_task', arguments: { taskId: 'tsk_shared_1' } });
+    expect(allowedRes.isError).toBeFalsy();
+    const allowedParsed = JSON.parse((allowedRes.content as Array<{ text: string }>)[0]!.text) as { task: { taskId: string } };
+    expect(allowedParsed.task.taskId).toBe('tsk_shared_1');
+    expect(seenTaskHeaders).toEqual(['trg_task_part']);
     await pCli.close();
     await pSrv.close();
   });
@@ -2796,5 +2865,133 @@ describe('cross-server collaboration MCP tools and inbound delivery', () => {
 
     await client.close();
     await server.close();
+  });
+
+  it('threads sharedMachineAuthority refresh retry on invalidation, hides unshared local quotas on participant turns, and forwards cross-account inbound authority', async () => {
+    // 1. Authority invalidation (403 + AUTHORITY_DENIAL_HEADER) triggers one refresh and succeeds:
+    let calls = 0;
+    const seenAuths: Array<string | null> = [];
+    const retryFetch = vi.fn(async (_url: string, init?: RequestInit) => {
+      calls += 1;
+      const auth = new Headers(init?.headers).get(SHARED_MACHINE_AUTHORITY_HEADER);
+      seenAuths.push(auth);
+      if (calls === 1) {
+        return new Response(
+          JSON.stringify({ error: COLLAB_ERRORS.PARTICIPANT_FORBIDDEN, reason: TURN_AUTHORITY_INVALIDATED_REASON }),
+          { status: 403, headers: { 'content-type': 'application/json', [AUTHORITY_DENIAL_HEADER]: TURN_AUTHORITY_INVALIDATED_REASON } },
+        );
+      }
+      return new Response(JSON.stringify({
+        status: 'dispatched',
+        messageId: 'msg-retry-ok',
+        correlationId: 'corr-retry',
+        toServerId: 'srv-peer',
+        toSession: 'deck_codedeck_brain',
+      }), { status: 201, headers: { 'content-type': 'application/json' } });
+    });
+
+    const sent = await collabSendMessage(
+      { targetServer: 'srv-peer', message: 'hello retry' },
+      {
+        loadCredential: async () => ({ serverUrl: 'https://app.example.invalid', serverId: 'srv-src', token: 'tok-src' }),
+        fetchImpl: retryFetch as unknown as typeof fetch,
+        loadSharedMachineAuthority: async () => 'trg_stale_owner',
+        refreshSharedMachineAuthority: async () => ({ retry: true, authority: 'trg_fresh_owner' }),
+      },
+    );
+    expect(sent.messageId).toBe('msg-retry-ok');
+    expect(seenAuths).toEqual(['trg_stale_owner', 'trg_fresh_owner']);
+
+    // 2. On participant turns, collab_list_targets MUST NOT merge raw localStoredSessions quotas into selfServer:
+    const partTargetFetch = vi.fn(async () => new Response(JSON.stringify({
+      ok: true,
+      sameProjectOnly: false,
+      selfServer: {
+        serverId: 'srv-src',
+        serverName: 'shared-host',
+        quotaSummary: null,
+      },
+      servers: [],
+    }), { status: 200, headers: { 'content-type': 'application/json' } }));
+    const { server: qSrv, client: qCli } = await connectDynamicClient(
+      { sessionName: 'deck_shared_brain', projectName: 'shared', isParticipantTurn: true, participantAuthority: 'trg_part_q' },
+      {
+        sendDeps: {
+          listSessions: () => [{
+            name: 'deck_secret_brain',
+            projectName: 'secret',
+            projectDir: '/repo/secret',
+            role: 'brain',
+            agentType: 'claude-code',
+            state: 'idle',
+            reconciles: 0,
+            label: null,
+            quotaLabel: 'Secret 90%',
+            quotaUsageLabel: '90%',
+          }] as never[],
+        },
+        collabDeps: {
+          clientDeps: {
+            loadCredential: async () => ({ serverUrl: 'https://app.example.invalid', serverId: 'srv-src', token: 'tok-src' }),
+            fetchImpl: partTargetFetch as unknown as typeof fetch,
+          },
+        },
+      },
+    );
+    await qCli.callTool({ name: 'mcp_tool_search', arguments: { query: 'group:collab' } });
+    const qRes = await qCli.callTool({ name: 'collab_list_targets', arguments: { sameProjectOnly: false } });
+    const qBody = JSON.parse((qRes.content as Array<{ text: string }>)[0]!.text) as { selfServer?: { quotaSummary: unknown } };
+    expect(qBody.selfServer?.quotaSummary).toBeNull();
+    await qCli.close();
+    await qSrv.close();
+
+    // 3. Inbound cross-account delivery forwards sharedActor + sharedMachineAuthority to dispatchMessage:
+    const dispatchedOpts: Array<Record<string, unknown>> = [];
+    const inboundOutcome = await deliverInboundCollabPayload({
+      messageId: 'msg-xacct-1',
+      correlationId: 'corr-xacct-1',
+      replyToMessageId: null,
+      fromServerId: 'srv-src',
+      fromServerName: 'src-box',
+      fromSession: 'deck_codedeck_brain',
+      fromProject: 'codedeck',
+      toServerId: 'srv-tgt',
+      toSession: 'deck_codedeck_brain',
+      toProject: 'codedeck',
+      body: 'cross account inbound',
+      createdAt: Date.now(),
+      expiresAt: Date.now() + 60_000,
+      sharedActor: {
+        actorUserId: 'user-2',
+        actorDisplayName: 'Bob',
+        snapshot: {
+          target: { kind: 'main', serverId: 'srv-tgt', sessionName: 'deck_codedeck_brain' },
+          effectiveRole: 'participant',
+          historyCutoffAt: 0,
+          nextCoverageRecheckAt: null,
+          coveringShareIds: ['shr-1'],
+          primaryShareId: 'shr-1',
+          authorizedAt: 1,
+        },
+        primaryShareId: 'shr-1',
+        effectiveActorRole: 'participant',
+        actionId: 'collab-msg-xacct-1',
+        origin: 'shared-tab',
+        authorizedAt: 1,
+      },
+      [SHARED_MACHINE_AUTHORITY_FIELD]: 'trg_inbound_xacct_1',
+    }, {
+      seenStore: new MemoryCollabSeenStore(),
+      getSession: (name) => ({ name, projectName: 'codedeck', projectDir: '/repo/codedeck', role: 'brain', agentType: 'claude-code', state: 'idle', reconciles: 0, label: null }) as never,
+      dispatchMessage: async (_target, _text, opts) => {
+        dispatchedOpts.push(opts as unknown as Record<string, unknown>);
+        return 'sent';
+      },
+      sendWsAck: () => true,
+    });
+    expect(inboundOutcome).toBe('delivered');
+    expect(dispatchedOpts).toHaveLength(1);
+    expect(dispatchedOpts[0]?.sharedActor).toMatchObject({ actorUserId: 'user-2', origin: 'shared-tab' });
+    expect(dispatchedOpts[0]?.[SHARED_MACHINE_AUTHORITY_FIELD]).toBe('trg_inbound_xacct_1');
   });
 });

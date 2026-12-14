@@ -17,6 +17,13 @@ import {
 } from '../../shared/cross-server-collab.js';
 import type { SessionHistoryKind, SessionTextMessage } from '../../shared/session-history.js';
 import { loadDaemonCredential, type DaemonCredential } from './machine-mcp-deps.js';
+import {
+  DaemonSharedMachineAuthorityError,
+  isSharedMachineAuthorityInvalidationResponse,
+  resolveDaemonServerAuthHeaders,
+  withSharedMachineAuthorityRetry,
+  type RefreshSharedMachineAuthorityFn,
+} from './shared-machine-authority.js';
 
 const DEFAULT_COLLAB_HTTP_TIMEOUT_MS = 15_000;
 
@@ -48,6 +55,9 @@ export interface CollabClientDeps {
   loadCredential?: () => Promise<DaemonCredential | null>;
   fetchImpl?: typeof fetch;
   timeoutMs?: number;
+  loadSharedMachineAuthority?: () => Promise<string | null>;
+  refreshSharedMachineAuthority?: RefreshSharedMachineAuthorityFn;
+  /** @deprecated No longer blocks participant turns; preserved only for test compatibility. */
   hasParticipantSharedMachineAuthority?: () => Promise<boolean>;
 }
 
@@ -58,6 +68,7 @@ export interface CollabListTargetsParams {
   sameProjectOnly?: boolean;
   includeOffline?: boolean;
   server?: string;
+  sharedMachineAuthority?: string | null;
 }
 
 export interface CollabListTargetsResponse {
@@ -76,6 +87,7 @@ export interface CollabListTasksParams {
   server?: string;
   taskStatus?: 'open' | 'all';
   limit?: number;
+  sharedMachineAuthority?: string | null;
 }
 
 export interface CollabListTasksResponse {
@@ -111,6 +123,7 @@ export interface CollabSendParams {
   correlationId?: string;
   replyToMessageId?: string;
   idempotencyKey?: string;
+  sharedMachineAuthority?: string | null;
 }
 
 export interface CollabPendingPage {
@@ -171,47 +184,61 @@ async function requireCredential(deps: CollabClientDeps): Promise<DaemonCredenti
   return creds;
 }
 
-async function parseCollabJsonResponse<T>(res: Response): Promise<T> {
-  let parsed: Record<string, unknown> | null = null;
+function normalizeHeadersRecord(rawHeaders: HeadersInit | undefined): Record<string, string> {
+  if (!rawHeaders) return {};
+  if (rawHeaders instanceof Headers) {
+    const out: Record<string, string> = {};
+    rawHeaders.forEach((value, key) => {
+      out[key] = value;
+    });
+    return out;
+  }
+  if (Array.isArray(rawHeaders)) {
+    const out: Record<string, string> = {};
+    for (const [k, v] of rawHeaders) {
+      out[k] = v;
+    }
+    return out;
+  }
+  return { ...rawHeaders };
+}
+
+function buildCollabHttpError(res: Response, parsed: Record<string, unknown> | null): CollabClientError {
+  const code = typeof parsed?.error === 'string' && parsed.error
+    ? parsed.error
+    : COLLAB_ERRORS.INVALID_REQUEST;
+  const message = typeof parsed?.message === 'string' && parsed.message
+    ? parsed.message
+    : `Collab request failed with HTTP ${res.status}`;
+  const candidates = Array.isArray(parsed?.candidates)
+    ? parsed.candidates.filter((c): c is { name: string; serverId?: string; serverName?: string; projectName?: string; projectDir?: string } =>
+        Boolean(c && typeof c === 'object' && typeof (c as { name?: unknown }).name === 'string'),
+      )
+    : undefined;
+  const rawHint = parsed?.routingHint;
+  const routingHint: CollabRoutingHint | undefined = rawHint && typeof rawHint === 'object' && !Array.isArray(rawHint)
+    && typeof (rawHint as { serverId?: unknown }).serverId === 'string'
+    && (rawHint as { serverId: string }).serverId.trim()
+    ? {
+        serverId: (rawHint as { serverId: string }).serverId.trim(),
+        ...(typeof (rawHint as { serverName?: unknown }).serverName === 'string'
+          ? { serverName: (rawHint as { serverName: string }).serverName }
+          : {}),
+      }
+    : undefined;
+  return new CollabClientError(code, message, { httpStatus: res.status, candidates, routingHint });
+}
+
+async function parseCollabJsonRecord(res: Response): Promise<Record<string, unknown> | null> {
   try {
     const raw = await res.json();
     if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
-      parsed = raw as Record<string, unknown>;
+      return raw as Record<string, unknown>;
     }
+    return null;
   } catch {
-    parsed = null;
+    return null;
   }
-  if (!res.ok) {
-    const code = typeof parsed?.error === 'string' && parsed.error
-      ? parsed.error
-      : COLLAB_ERRORS.INVALID_REQUEST;
-    const message = typeof parsed?.message === 'string' && parsed.message
-      ? parsed.message
-      : `Collab request failed with HTTP ${res.status}`;
-    const candidates = Array.isArray(parsed?.candidates)
-      ? parsed.candidates.filter((c): c is { name: string; serverId?: string; serverName?: string; projectName?: string; projectDir?: string } =>
-          Boolean(c && typeof c === 'object' && typeof (c as { name?: unknown }).name === 'string'),
-        )
-      : undefined;
-    const rawHint = parsed?.routingHint;
-    const routingHint: CollabRoutingHint | undefined = rawHint && typeof rawHint === 'object' && !Array.isArray(rawHint)
-      && typeof (rawHint as { serverId?: unknown }).serverId === 'string'
-      && (rawHint as { serverId: string }).serverId.trim()
-      ? {
-          serverId: (rawHint as { serverId: string }).serverId.trim(),
-          ...(typeof (rawHint as { serverName?: unknown }).serverName === 'string'
-            ? { serverName: (rawHint as { serverName: string }).serverName }
-            : {}),
-        }
-      : undefined;
-    throw new CollabClientError(code, message, { httpStatus: res.status, candidates, routingHint });
-  }
-  if (!parsed) {
-    throw new CollabClientError(COLLAB_ERRORS.INVALID_REQUEST, 'Malformed response from collab server', {
-      httpStatus: res.status,
-    });
-  }
-  return parsed as unknown as T;
 }
 
 async function doCollabFetch<T>(
@@ -219,24 +246,86 @@ async function doCollabFetch<T>(
   creds: DaemonCredential,
   subpathWithQuery: string,
   init: RequestInit,
+  options?: { sharedMachineAuthority?: string | null; omitTurnAuthority?: boolean },
 ): Promise<T> {
   const fetchFn = deps.fetchImpl ?? globalThis.fetch;
   const timeoutMs = deps.timeoutMs ?? DEFAULT_COLLAB_HTTP_TIMEOUT_MS;
+  const extraHeaders = normalizeHeadersRecord(init.headers);
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   timer.unref?.();
   try {
-    const res = await fetchFn(`${normalizedBaseUrl(creds.serverUrl)}${COLLAB_API_PATH}${subpathWithQuery}`, {
-      ...init,
-      headers: {
-        Authorization: `Bearer ${creds.token}`,
-        ...(init.headers ?? {}),
+    if (options?.omitTurnAuthority) {
+      const headers = await resolveDaemonServerAuthHeaders(
+        { serverId: creds.serverId, token: creds.token, sharedMachineAuthority: null },
+        { extraHeaders },
+      );
+      const res = await fetchFn(`${normalizedBaseUrl(creds.serverUrl)}${COLLAB_API_PATH}${subpathWithQuery}`, {
+        ...init,
+        headers,
+        signal: controller.signal,
+      });
+      const parsed = await parseCollabJsonRecord(res);
+      if (!res.ok) throw buildCollabHttpError(res, parsed);
+      if (!parsed) {
+        throw new CollabClientError(COLLAB_ERRORS.INVALID_REQUEST, 'Malformed response from collab server', {
+          httpStatus: res.status,
+        });
+      }
+      return parsed as unknown as T;
+    }
+
+    type AttemptOutcome =
+      | { ok: true; data: T }
+      | { ok: false; err: CollabClientError };
+
+    const outcome = await withSharedMachineAuthorityRetry<AttemptOutcome>(
+      {
+        loadSharedMachineAuthority: deps.loadSharedMachineAuthority,
+        refreshSharedMachineAuthority: deps.refreshSharedMachineAuthority,
+        ...(options?.sharedMachineAuthority !== undefined ? { initialAuthority: options.sharedMachineAuthority } : {}),
       },
-      signal: controller.signal,
-    });
-    return await parseCollabJsonResponse<T>(res);
+      async (authority) => {
+        const headers = await resolveDaemonServerAuthHeaders(
+          { serverId: creds.serverId, token: creds.token, sharedMachineAuthority: authority },
+          { extraHeaders },
+        );
+        const res = await fetchFn(`${normalizedBaseUrl(creds.serverUrl)}${COLLAB_API_PATH}${subpathWithQuery}`, {
+          ...init,
+          headers,
+          signal: controller.signal,
+        });
+        const parsed = await parseCollabJsonRecord(res);
+        if (!res.ok) {
+          return {
+            result: { ok: false, err: buildCollabHttpError(res, parsed) },
+            authorityInvalidated: isSharedMachineAuthorityInvalidationResponse(res, parsed),
+          };
+        }
+        if (!parsed) {
+          return {
+            result: {
+              ok: false,
+              err: new CollabClientError(COLLAB_ERRORS.INVALID_REQUEST, 'Malformed response from collab server', {
+                httpStatus: res.status,
+              }),
+            },
+            authorityInvalidated: false,
+          };
+        }
+        return {
+          result: { ok: true, data: parsed as unknown as T },
+          authorityInvalidated: false,
+        };
+      },
+    );
+    if (!outcome.ok) throw outcome.err;
+    return outcome.data;
   } catch (err) {
     if (err instanceof CollabClientError) throw err;
+    if (err instanceof DaemonSharedMachineAuthorityError) {
+      throw new CollabClientError(COLLAB_ERRORS.PARTICIPANT_FORBIDDEN, err.message, { httpStatus: 403 });
+    }
     const message = err instanceof Error ? err.message : String(err);
     throw new CollabClientError('control_plane_unavailable', `Collab transport failed: ${message}`);
   } finally {
@@ -262,7 +351,13 @@ export async function collabListTargets(
     filterProject?: string | null;
     selfServer?: CollabSelfServerSummary | null;
     servers?: CollabTargetServer[];
-  }>(deps, creds, suffix, { method: 'GET' });
+  }>(
+    deps,
+    creds,
+    suffix,
+    { method: 'GET' },
+    params.sharedMachineAuthority !== undefined ? { sharedMachineAuthority: params.sharedMachineAuthority } : undefined,
+  );
   const selfServer = raw.selfServer && typeof raw.selfServer === 'object' && typeof raw.selfServer.serverId === 'string'
     ? raw.selfServer
     : undefined;
@@ -295,7 +390,13 @@ export async function collabListTasks(
     sameProjectOnly?: boolean;
     filterProject?: string | null;
     tasks?: CollabTaskSummary[];
-  }>(deps, creds, suffix, { method: 'GET' });
+  }>(
+    deps,
+    creds,
+    suffix,
+    { method: 'GET' },
+    params.sharedMachineAuthority !== undefined ? { sharedMachineAuthority: params.sharedMachineAuthority } : undefined,
+  );
   return {
     sameProjectOnly: Boolean(raw.sameProjectOnly),
     filterProject: typeof raw.filterProject === 'string' ? raw.filterProject : null,
@@ -307,27 +408,6 @@ export async function collabGetTask(
   params: CollabGetTaskParams,
   deps: CollabClientDeps = {},
 ): Promise<CollabGetTaskResponse> {
-  if (typeof params.sharedMachineAuthority === 'string' && params.sharedMachineAuthority.trim()) {
-    throw new CollabClientError(
-      COLLAB_ERRORS.PARTICIPANT_FORBIDDEN,
-      'cross-machine collaboration is disabled during shared-session participant turns',
-    );
-  }
-  if (deps.hasParticipantSharedMachineAuthority) {
-    let denied = true;
-    try {
-      denied = await deps.hasParticipantSharedMachineAuthority();
-    } catch {
-      denied = true;
-    }
-    if (denied) {
-      throw new CollabClientError(
-        COLLAB_ERRORS.PARTICIPANT_FORBIDDEN,
-        'cross-machine collaboration is disabled with participant authority',
-      );
-    }
-  }
-
   const taskId = params.taskId.trim();
   if (!taskId || taskId.length > COLLAB_LIMITS.MAX_ID_CHARS) {
     throw new CollabClientError(COLLAB_ERRORS.INVALID_REQUEST, 'taskId is required');
@@ -351,6 +431,7 @@ export async function collabGetTask(
           sameProjectOnly: false,
           includeOffline: true,
           server: serverRef,
+          ...(params.sharedMachineAuthority !== undefined ? { sharedMachineAuthority: params.sharedMachineAuthority } : {}),
         },
         deps,
       );
@@ -379,6 +460,7 @@ export async function collabGetTask(
         err.code === COLLAB_ERRORS.TARGET_AMBIGUOUS
         || err.code === COLLAB_ERRORS.SOURCE_SHARED_BLOCKED
         || err.code === COLLAB_ERRORS.CONTROLLED_BLOCKED
+        || err.code === COLLAB_ERRORS.PARTICIPANT_FORBIDDEN
       )) {
         throw err;
       }
@@ -396,6 +478,7 @@ export async function collabGetTask(
       creds,
       `/task?${query.toString()}`,
       { method: 'GET' },
+      params.sharedMachineAuthority !== undefined ? { sharedMachineAuthority: params.sharedMachineAuthority } : undefined,
     );
   };
 
@@ -447,23 +530,29 @@ export async function collabSendMessage(
     toServerId: string;
     toSession: string;
     deduplicated?: boolean;
-  }>(deps, creds, `/messages?${query.toString()}`, {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({
-      targetServer,
-      ...(params.targetServerId?.trim() ? { targetServerId: params.targetServerId.trim() } : {}),
-      message: params.message,
-      ...(params.targetSession?.trim() ? { targetSession: params.targetSession.trim() } : {}),
-      ...(params.project?.trim() ? { project: params.project.trim() } : {}),
-      ...(params.fromSession?.trim() ? { fromSession: params.fromSession.trim() } : {}),
-      ...(params.fromProject?.trim() ? { fromProject: params.fromProject.trim() } : {}),
-      ...(params.fromProjectRoot?.trim() ? { fromProjectRoot: params.fromProjectRoot.trim() } : {}),
-      ...(params.correlationId?.trim() ? { correlationId: params.correlationId.trim() } : {}),
-      ...(params.replyToMessageId?.trim() ? { replyToMessageId: params.replyToMessageId.trim() } : {}),
-      ...(params.idempotencyKey?.trim() ? { idempotencyKey: params.idempotencyKey.trim() } : {}),
-    }),
-  });
+  }>(
+    deps,
+    creds,
+    `/messages?${query.toString()}`,
+    {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        targetServer,
+        ...(params.targetServerId?.trim() ? { targetServerId: params.targetServerId.trim() } : {}),
+        message: params.message,
+        ...(params.targetSession?.trim() ? { targetSession: params.targetSession.trim() } : {}),
+        ...(params.project?.trim() ? { project: params.project.trim() } : {}),
+        ...(params.fromSession?.trim() ? { fromSession: params.fromSession.trim() } : {}),
+        ...(params.fromProject?.trim() ? { fromProject: params.fromProject.trim() } : {}),
+        ...(params.fromProjectRoot?.trim() ? { fromProjectRoot: params.fromProjectRoot.trim() } : {}),
+        ...(params.correlationId?.trim() ? { correlationId: params.correlationId.trim() } : {}),
+        ...(params.replyToMessageId?.trim() ? { replyToMessageId: params.replyToMessageId.trim() } : {}),
+        ...(params.idempotencyKey?.trim() ? { idempotencyKey: params.idempotencyKey.trim() } : {}),
+      }),
+    },
+    params.sharedMachineAuthority !== undefined ? { sharedMachineAuthority: params.sharedMachineAuthority } : undefined,
+  );
   return {
     status: raw.status,
     messageId: raw.messageId,
@@ -495,6 +584,7 @@ export async function collabFetchPendingMessages(
     creds,
     `/messages/pending?${query.toString()}`,
     { method: 'GET' },
+    { omitTurnAuthority: true },
   );
   const messages = Array.isArray(raw.messages) ? raw.messages : [];
   const nextCursor = raw.nextCursor && typeof raw.nextCursor.createdAt === 'number' && typeof raw.nextCursor.id === 'string'
@@ -514,34 +604,19 @@ export async function collabAckMessageHttp(
   const trimmed = messageId.trim();
   if (!trimmed) return;
   const creds = await requireCredential(deps);
-  await doCollabFetch(deps, creds, `/messages/${encodeURIComponent(trimmed)}/ack`, { method: 'POST' });
+  await doCollabFetch(
+    deps,
+    creds,
+    `/messages/${encodeURIComponent(trimmed)}/ack`,
+    { method: 'POST' },
+    { omitTurnAuthority: true },
+  );
 }
 
 export async function collabGetSessionHistory(
   params: CollabGetSessionHistoryParams,
   deps: CollabClientDeps = {},
 ): Promise<CollabGetSessionHistoryResponse> {
-  if (typeof params.sharedMachineAuthority === 'string' && params.sharedMachineAuthority.trim()) {
-    throw new CollabClientError(
-      COLLAB_ERRORS.PARTICIPANT_FORBIDDEN,
-      'cross-machine collaboration is disabled during shared-session participant turns',
-    );
-  }
-  if (deps.hasParticipantSharedMachineAuthority) {
-    let denied = true;
-    try {
-      denied = await deps.hasParticipantSharedMachineAuthority();
-    } catch {
-      denied = true;
-    }
-    if (denied) {
-      throw new CollabClientError(
-        COLLAB_ERRORS.PARTICIPANT_FORBIDDEN,
-        'cross-machine collaboration is disabled with participant authority',
-      );
-    }
-  }
-
   const targetServer = params.targetServer?.trim() ?? '';
   const explicitTargetId = params.targetServerId?.trim() ?? '';
   if (!targetServer && !explicitTargetId) {
@@ -568,6 +643,7 @@ export async function collabGetSessionHistory(
           sameProjectOnly: false,
           includeOffline: true,
           server: targetServer,
+          ...(params.sharedMachineAuthority !== undefined ? { sharedMachineAuthority: params.sharedMachineAuthority } : {}),
         },
         deps,
       );
@@ -589,6 +665,7 @@ export async function collabGetSessionHistory(
         err.code === COLLAB_ERRORS.TARGET_AMBIGUOUS
         || err.code === COLLAB_ERRORS.SOURCE_SHARED_BLOCKED
         || err.code === COLLAB_ERRORS.CONTROLLED_BLOCKED
+        || err.code === COLLAB_ERRORS.PARTICIPANT_FORBIDDEN
       )) {
         throw err;
       }
@@ -619,7 +696,13 @@ export async function collabGetSessionHistory(
     messages?: SessionTextMessage[];
     items?: CollabHistorySummaryItem[];
     events?: CollabHistoryToolEvent[];
-  }>(deps, creds, `/session-history?${query.toString()}`, { method: 'GET' });
+  }>(
+    deps,
+    creds,
+    `/session-history?${query.toString()}`,
+    { method: 'GET' },
+    params.sharedMachineAuthority !== undefined ? { sharedMachineAuthority: params.sharedMachineAuthority } : undefined,
+  );
 
   const resolvedKind = isValidCollabHistoryKind(raw.kind) ? raw.kind : kind;
   const messages = Array.isArray(raw.messages) ? raw.messages : [];

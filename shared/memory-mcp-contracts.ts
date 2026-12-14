@@ -1871,7 +1871,7 @@ export const MEMORY_MCP_TOOL_CONTRACTS: Readonly<Record<MemoryMcpToolName, Memor
   },
   [MEMORY_MCP_TOOL_NAMES.COLLAB_LIST_TARGETS]: {
     name: MEMORY_MCP_TOOL_NAMES.COLLAB_LIST_TARGETS,
-    description: 'List private servers, sessions, and 5h/7d quota summaries (selfServer + peers); defaults to caller project.',
+    description: 'List owner/participant servers, sessions, and 5h/7d quotas (selfServer + peers); defaults to caller project.',
     inputSchema: objectSchema({
       project: stringSchema('Project filter.', { minLength: 1, maxLength: COLLAB_LIMITS.MAX_PROJECT_CHARS }),
       sameProjectOnly: booleanSchema('Same project only (default true).'),
@@ -1882,12 +1882,12 @@ export const MEMORY_MCP_TOOL_CONTRACTS: Readonly<Record<MemoryMcpToolName, Memor
       status: stringSchema('ok.', { enum: ['ok'] }),
       sameProjectOnly: booleanSchema('Whether project filtering applied.'),
       selfServer: { type: 'object', description: 'Caller server quota summary.', additionalProperties: true },
-      servers: { type: 'array', description: 'Private servers, sessions, and quota summaries.', items: { type: 'object', additionalProperties: true } },
+      servers: { type: 'array', description: 'Authorized servers, sessions, and quotas.', items: { type: 'object', additionalProperties: true } },
     }, ['status', 'servers']),
   },
   [MEMORY_MCP_TOOL_NAMES.COLLAB_LIST_TASKS]: {
     name: MEMORY_MCP_TOOL_NAMES.COLLAB_LIST_TASKS,
-    description: 'List compact task summaries and check progress across private servers (default self+remote, caller project).',
+    description: 'List task summaries across owner/participant servers (default self+remote, caller project).',
     inputSchema: objectSchema({
       project: stringSchema('Project filter.', { minLength: 1, maxLength: COLLAB_LIMITS.MAX_PROJECT_CHARS }),
       sameProjectOnly: booleanSchema('Same project only (default true).'),
@@ -1904,7 +1904,7 @@ export const MEMORY_MCP_TOOL_CONTRACTS: Readonly<Record<MemoryMcpToolName, Memor
   },
   [MEMORY_MCP_TOOL_NAMES.COLLAB_GET_TASK]: {
     name: MEMORY_MCP_TOOL_NAMES.COLLAB_GET_TASK,
-    description: 'Read full brief, checklist, audit & workspace for a private task (DB fallback offline).',
+    description: 'Read full brief, checklist, audit & workspace for an authorized task (DB fallback offline).',
     inputSchema: objectSchema({
       taskId: stringSchema('Task id.', { minLength: 1, maxLength: COLLAB_LIMITS.MAX_ID_CHARS }),
       server: stringSchema('Server id/name.', { minLength: 1, maxLength: COLLAB_LIMITS.MAX_SERVER_CHARS }),
@@ -1916,7 +1916,7 @@ export const MEMORY_MCP_TOOL_CONTRACTS: Readonly<Record<MemoryMcpToolName, Memor
   },
   [MEMORY_MCP_TOOL_NAMES.COLLAB_SEND]: {
     name: MEMORY_MCP_TOOL_NAMES.COLLAB_SEND,
-    description: 'Send a cross-machine message/delegation to an owned private non-shared FULL server.',
+    description: 'Send cross-machine message to an owner/participant FULL server session.',
     inputSchema: objectSchema({
       targetServer: stringSchema('Target serverId or name.', { minLength: 1, maxLength: COLLAB_LIMITS.MAX_SERVER_CHARS }),
       message: stringSchema('Message body (<=32 KiB).', { minLength: 1 }),
@@ -1938,7 +1938,7 @@ export const MEMORY_MCP_TOOL_CONTRACTS: Readonly<Record<MemoryMcpToolName, Memor
   },
   [MEMORY_MCP_TOOL_NAMES.COLLAB_SESSION_HISTORY]: {
     name: MEMORY_MCP_TOOL_NAMES.COLLAB_SESSION_HISTORY,
-    description: 'Read recent history from a session on a private non-shared FULL server (targetServer or targetServerId required).',
+    description: 'Read history from an owner/participant FULL server session (targetServer or targetServerId required).',
     inputSchema: objectSchema({
       targetServer: stringSchema('Target serverId or name.', { minLength: 1, maxLength: COLLAB_LIMITS.MAX_SERVER_CHARS }),
       targetServerId: stringSchema('Exact serverId.', { minLength: 1, maxLength: COLLAB_LIMITS.MAX_SERVER_CHARS }),

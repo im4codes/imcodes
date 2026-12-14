@@ -1,9 +1,28 @@
 import { randomUUID } from 'node:crypto';
-import { Hono } from 'hono';
+import { Hono, type Context } from 'hono';
 import type { Database } from '../db/client.js';
 import type { Env } from '../env.js';
 import { authenticateDaemonServer, daemonAuthFailure } from '../security/daemon-auth.js';
-import { isSharedOrContributedServer } from '../security/server-share-boundary.js';
+import {
+  canUserAccessCollabSession,
+  canUserAccessCollabTask,
+  listAuthorizedCollabServersForUser,
+  loadAuthorizedCollabQuotaObservations,
+  resolveCollabCallerContext,
+  resolveCollabIneligibleRefError,
+  resolveCollabServerAccess,
+  type CollabAuthorizedServerAccess,
+  type CollabCallerResolutionResult,
+  type CollabServerRecord,
+  type CollabSessionRecord,
+} from '../security/collab-access.js';
+import { loadUserAccess } from '../security/user-status.js';
+import { resolveEffectiveShareCoverage } from '../db/tab-sharing.js';
+import { buildHttpSharedActor } from '../share/http-shared-actor.js';
+import {
+  issueSharedMachineAuthorityForSession,
+  revokeTurnAuthorityGrantByToken,
+} from '../share/shared-machine-authority.js';
 import { resolveEffectivePresenceState } from '../util/presence-route.js';
 import logger from '../util/logger.js';
 import { WsBridge } from '../ws/bridge.js';
@@ -21,6 +40,15 @@ import {
   parseTaskSchedulingJson,
 } from '../db/global-task-summaries.js';
 import { NODE_ROLE } from '../../../shared/remote-exec.js';
+import { isUserStatusActive } from '../../../shared/user-status.js';
+import type { EffectiveCoverage, ShareTarget, SharedActorEnvelope } from '../../../shared/tab-sharing.js';
+import {
+  AUTHORITY_DENIAL_HEADER,
+  SHARED_MACHINE_AUTHORITY_FIELD,
+  SHARED_MACHINE_AUTHORITY_HEADER,
+  TURN_AUTHORITY_INVALIDATED_REASON,
+  TURN_AUTHORITY_REVOKE_CAPABILITY_V1,
+} from '../../../shared/shared-machine-authority.js';
 import {
   isGlobalTaskAttentionNeeded,
   isGlobalTaskTerminalStatus,
@@ -60,7 +88,6 @@ import {
   type CollabDeliverPayload,
   type CollabErrorCode,
   type CollabPendingCursor,
-  type CollabQuotaObservationInput,
   type CollabRoutingHint,
   type CollabSelfServerSummary,
   type CollabTargetServer,
@@ -70,50 +97,14 @@ import {
   type CollabTaskDetail,
   type CollabTaskSummary,
 } from '../../../shared/cross-server-collab.js';
-import { isExecutionCloneRow } from '../db/queries.js';
 import {
   coerceProviderQuotaMeta,
   sanitizeProviderQuotaText,
-  type ProviderQuotaMeta,
 } from '../../../shared/provider-quota.js';
 
-interface CollabServerRow {
-  id: string;
-  node_id?: string | null;
-  user_id: string;
-  name: string;
-  node_role?: string | null;
-  revoked_at?: number | null;
-  status: string;
-  last_heartbeat_at: number | null;
-}
+type CollabServerRow = CollabServerRecord;
 
-interface CollabSessionRow {
-  server_id: string;
-  name: string;
-  project_name: string;
-  project_dir: string;
-  label: string | null;
-  role: string;
-  agent_type: string;
-  state: string;
-  quota_label?: string | null;
-  quota_usage_label?: string | null;
-  quota_meta?: ProviderQuotaMeta | string | null;
-  quota_updated_at?: number | string | null;
-  updated_at?: number | string | null;
-}
-
-interface CollabSubSessionQuotaRow {
-  server_id: string;
-  type: string;
-  quota_label?: string | null;
-  quota_usage_label?: string | null;
-  quota_meta?: ProviderQuotaMeta | string | null;
-  quota_updated_at?: number | string | null;
-  updated_at?: number | string | null;
-  execution_clone_metadata?: Record<string, unknown> | string | null;
-}
+type CollabSessionRow = CollabSessionRecord;
 
 interface CollabTaskSummaryRow {
   server_id: string;
@@ -191,19 +182,33 @@ export function rowToCollabDeliverPayload(row: CollabMessageRow): CollabDeliverP
   };
 }
 
+function respondCollabCallerFailure(
+  c: Context<{ Bindings: Env }>,
+  failure: Extract<CollabCallerResolutionResult, { ok: false }>,
+) {
+  if (failure.setInvalidatedHeader) {
+    c.header(AUTHORITY_DENIAL_HEADER, TURN_AUTHORITY_INVALIDATED_REASON);
+  }
+  return c.json(
+    {
+      error: failure.error,
+      ...(failure.reason ? { reason: failure.reason } : {}),
+      message: failure.message,
+    },
+    failure.status,
+  );
+}
+
 /**
- * Fail-closed eligibility guard for same-account private cross-machine collaboration.
- * Refuses any server that is controlled, revoked, owned by a different user, or exposed
- * via server_shares / session_shares / sub_session_shares / multi-user machine_groups.
+ * Verify a FULL daemon hosting a queue drain / ACK request is active, unrevoked,
+ * non-controlled, and owned by an active account (allowed even when shared).
  */
-export async function assertPrivateCollabServerEligible(
+async function assertCollabDaemonActive(
   db: Database,
   serverId: string,
-  userId: string,
-  roleInCheck: 'source' | 'target',
-  now = Date.now(),
+  ownerUserId: string,
 ): Promise<ServerEligibilityResult> {
-  if (!serverId || !userId) {
+  if (!serverId || !ownerUserId) {
     return {
       ok: false,
       status: 404,
@@ -218,12 +223,12 @@ export async function assertPrivateCollabServerEligible(
       LIMIT 1`,
     [serverId],
   );
-  if (!row || row.revoked_at != null || row.user_id !== userId) {
+  if (!row || row.revoked_at != null || row.user_id !== ownerUserId) {
     return {
       ok: false,
       status: 404,
       error: COLLAB_ERRORS.TARGET_NOT_FOUND,
-      message: 'Target private server not found',
+      message: 'Server not found',
     };
   }
   if (row.node_role === NODE_ROLE.CONTROLLED) {
@@ -234,46 +239,16 @@ export async function assertPrivateCollabServerEligible(
       message: 'Controlled nodes cannot participate in cross-machine collaboration',
     };
   }
-  if (await isSharedOrContributedServer(db, row.id, now)) {
+  const ownerAccess = await loadUserAccess(db, row.user_id);
+  if (!ownerAccess || !isUserStatusActive(ownerAccess.status)) {
     return {
       ok: false,
       status: 403,
-      error: roleInCheck === 'source'
-        ? COLLAB_ERRORS.SOURCE_SHARED_BLOCKED
-        : COLLAB_ERRORS.TARGET_SHARED_BLOCKED,
-      message: roleInCheck === 'source'
-        ? 'Shared source devices cannot initiate cross-machine collaboration'
-        : 'Shared target devices cannot participate in cross-machine collaboration',
+      error: COLLAB_ERRORS.PARTICIPANT_FORBIDDEN,
+      message: 'Server owner account is disabled',
     };
   }
   return { ok: true, server: row };
-}
-
-async function listEligiblePrivateServersForUser(
-  db: Database,
-  userId: string,
-  excludeServerId: string,
-  now = Date.now(),
-): Promise<CollabServerRow[]> {
-  const rows = await db.query<CollabServerRow>(
-    `SELECT id, node_id, user_id, name, node_role, revoked_at, status, last_heartbeat_at
-       FROM servers
-      WHERE user_id = $1
-        AND revoked_at IS NULL
-        AND (node_role IS NULL OR node_role <> $2)
-      ORDER BY created_at ASC`,
-    [userId, NODE_ROLE.CONTROLLED],
-  );
-  const eligible: CollabServerRow[] = [];
-  for (const row of rows) {
-    if (row.user_id !== userId) continue;
-    if (row.revoked_at != null) continue;
-    if (row.node_role === NODE_ROLE.CONTROLLED) continue;
-    if (row.id === excludeServerId) continue;
-    if (await isSharedOrContributedServer(db, row.id, now)) continue;
-    eligible.push(row);
-  }
-  return eligible;
 }
 
 async function resolveServerOnline(server: CollabServerRow, now: number): Promise<boolean> {
@@ -296,33 +271,25 @@ function matchesServerFilter(server: CollabServerRow, filter: string | null): bo
   return server.name.trim().toLowerCase() === filter.toLowerCase();
 }
 
-async function resolvePrivateTargetServerByRef(
+async function resolveAuthorizedTargetServerByRef(
   db: Database,
-  userId: string,
+  actingUserId: string,
   sourceServerId: string,
   targetRef: string,
   now = Date.now(),
 ): Promise<
-  | { ok: true; server: CollabServerRow }
+  | { ok: true; access: CollabAuthorizedServerAccess; server: CollabServerRow }
   | { ok: false; status: 400 | 403 | 404 | 409; error: CollabErrorCode; message: string }
 > {
-  const rows = await db.query<CollabServerRow>(
-    `SELECT id, node_id, user_id, name, node_role, revoked_at, status, last_heartbeat_at
-       FROM servers
-      WHERE user_id = $1
-        AND revoked_at IS NULL`,
-    [userId],
-  );
-  const exactIdMatches = rows.filter((s) => s.user_id === userId && s.revoked_at == null && s.id === targetRef);
+  const authorized = await listAuthorizedCollabServersForUser(db, actingUserId, null, now);
+  const exactIdMatches = authorized.filter((entry) => entry.server.id === targetRef);
   const matches = exactIdMatches.length > 0
     ? exactIdMatches
-    : rows.filter((s) =>
-        s.user_id === userId
-        && s.revoked_at == null
-        && s.name.trim().toLowerCase() === targetRef.toLowerCase(),
-      );
+    : authorized.filter((entry) => entry.server.name.trim().toLowerCase() === targetRef.toLowerCase());
 
   if (matches.length === 0) {
+    const denied = await resolveCollabIneligibleRefError(db, targetRef, actingUserId, now);
+    if (denied) return denied;
     return {
       ok: false,
       status: 404,
@@ -338,8 +305,8 @@ async function resolvePrivateTargetServerByRef(
       message: `Multiple servers named "${targetRef}"; specify exact serverId`,
     };
   }
-  const candidate = matches[0]!;
-  if (candidate.id === sourceServerId) {
+  const chosen = matches[0]!;
+  if (chosen.server.id === sourceServerId) {
     return {
       ok: false,
       status: 400,
@@ -347,7 +314,7 @@ async function resolvePrivateTargetServerByRef(
       message: 'targetServer must be a different server; use send_message for local sessions',
     };
   }
-  return assertPrivateCollabServerEligible(db, candidate.id, userId, 'target', now);
+  return { ok: true, access: chosen, server: chosen.server };
 }
 
 interface ResolvedTargetSpec {
@@ -358,32 +325,16 @@ interface ResolvedTargetSpec {
 
 async function resolveCollabTargetServerInput(
   db: Database,
-  userId: string,
+  actingUserId: string,
   sourceServerId: string,
   spec: ResolvedTargetSpec,
   now = Date.now(),
 ): Promise<
-  | { ok: true; server: CollabServerRow }
+  | { ok: true; access: CollabAuthorizedServerAccess; server: CollabServerRow }
   | { ok: false; status: 400 | 403 | 404 | 409; error: CollabErrorCode; message: string }
 > {
   if (spec.explicitTargetId) {
-    const rows = await db.query<CollabServerRow>(
-      `SELECT id, node_id, user_id, name, node_role, revoked_at, status, last_heartbeat_at
-         FROM servers
-        WHERE user_id = $1
-          AND revoked_at IS NULL`,
-      [userId],
-    );
-    const candidate = rows.find((s) => s.user_id === userId && s.revoked_at == null && s.id === spec.explicitTargetId);
-    if (!candidate) {
-      return {
-        ok: false,
-        status: 404,
-        error: COLLAB_ERRORS.TARGET_NOT_FOUND,
-        message: `Target server "${spec.explicitTargetId}" not found`,
-      };
-    }
-    if (candidate.id === sourceServerId) {
+    if (spec.explicitTargetId === sourceServerId) {
       return {
         ok: false,
         status: 400,
@@ -391,9 +342,9 @@ async function resolveCollabTargetServerInput(
         message: 'targetServer must be a different server; use send_message for local sessions',
       };
     }
-    const eligible = await assertPrivateCollabServerEligible(db, candidate.id, userId, 'target', now);
+    const eligible = await resolveCollabServerAccess(db, spec.explicitTargetId, actingUserId, now);
     if (!eligible.ok) return eligible;
-    const server = eligible.server;
+    const server = eligible.access.server;
     if (
       spec.targetNameOrRef
       && spec.targetNameOrRef !== server.id
@@ -414,7 +365,7 @@ async function resolveCollabTargetServerInput(
         message: 'serverId query does not match targetServerId',
       };
     }
-    return { ok: true, server };
+    return { ok: true, access: eligible.access, server };
   }
 
   const targetRef = spec.targetNameOrRef ?? spec.stickyQueryServerId;
@@ -426,7 +377,7 @@ async function resolveCollabTargetServerInput(
       message: 'targetServer or targetServerId is required',
     };
   }
-  const targetResult = await resolvePrivateTargetServerByRef(db, userId, sourceServerId, targetRef, now);
+  const targetResult = await resolveAuthorizedTargetServerByRef(db, actingUserId, sourceServerId, targetRef, now);
   if (!targetResult.ok) return targetResult;
   const server = targetResult.server;
   if (
@@ -441,7 +392,7 @@ async function resolveCollabTargetServerInput(
       message: 'serverId query does not match resolved targetServer',
     };
   }
-  return { ok: true, server };
+  return { ok: true, access: targetResult.access, server };
 }
 
 type TargetSessionResolutionResult =
@@ -456,11 +407,14 @@ type TargetSessionResolutionResult =
 
 async function resolveCollabTargetSession(
   db: Database,
-  targetServer: CollabServerRow,
+  targetAccess: CollabAuthorizedServerAccess,
+  actingUserId: string,
   requestedSession: string | null,
   requestedProjectKeys: readonly string[],
   requestedProject: string | null,
+  now = Date.now(),
 ): Promise<TargetSessionResolutionResult> {
+  const targetServer = targetAccess.server;
   const rawSessions = await db.query<CollabSessionRow>(
     `SELECT server_id, name, project_name, project_dir, label, role, agent_type, state
        FROM sessions
@@ -468,9 +422,12 @@ async function resolveCollabTargetSession(
       ORDER BY created_at ASC`,
     [targetServer.id],
   );
-  const eligibleSessions = rawSessions.filter((s) =>
-    isEligibleCollabTargetSession({ name: s.name, role: s.role, label: s.label }),
-  );
+  const eligibleSessions: CollabSessionRow[] = [];
+  for (const s of rawSessions) {
+    if (!isEligibleCollabTargetSession({ name: s.name, role: s.role, label: s.label })) continue;
+    if (!await canUserAccessCollabSession(db, targetAccess, actingUserId, s.name, now)) continue;
+    eligibleSessions.push(s);
+  }
 
   if (requestedSession) {
     const resolved = eligibleSessions.find((s) => s.name === requestedSession);
@@ -536,11 +493,17 @@ export function setCollabTaskDetailTimeoutForTests(timeoutMs: number | null): vo
 }
 
 type PersistedRowEligibility =
-  | { ok: true; sourceServer: CollabServerRow; targetServer: CollabServerRow }
+  | {
+      ok: true;
+      sourceServer: CollabServerRow;
+      sourceAccess: CollabAuthorizedServerAccess;
+      targetServer: CollabServerRow;
+      targetAccess: CollabAuthorizedServerAccess;
+    }
   | {
       ok: false;
       reason: 'not_pending' | 'expired' | 'ineligible';
-      failedCheck?: Extract<ServerEligibilityResult, { ok: false }>;
+      failedCheck?: { status: 403 | 404; error: CollabErrorCode; message: string };
     };
 
 async function verifyPersistedRowDeliveryEligibility(
@@ -555,8 +518,8 @@ async function verifyPersistedRowDeliveryEligibility(
     return { ok: false, reason: 'expired' };
   }
   const [sourceCheck, targetCheck] = await Promise.all([
-    assertPrivateCollabServerEligible(db, row.from_server_id, row.user_id, 'source', now),
-    assertPrivateCollabServerEligible(db, row.to_server_id, row.user_id, 'target', now),
+    resolveCollabServerAccess(db, row.from_server_id, row.user_id, now),
+    resolveCollabServerAccess(db, row.to_server_id, row.user_id, now),
   ]);
   if (!sourceCheck.ok) {
     return { ok: false, reason: 'ineligible', failedCheck: sourceCheck };
@@ -564,7 +527,161 @@ async function verifyPersistedRowDeliveryEligibility(
   if (!targetCheck.ok) {
     return { ok: false, reason: 'ineligible', failedCheck: targetCheck };
   }
-  return { ok: true, sourceServer: sourceCheck.server, targetServer: targetCheck.server };
+  if (!await canUserAccessCollabSession(db, targetCheck.access, row.user_id, row.to_session, now)) {
+    return {
+      ok: false,
+      reason: 'ineligible',
+      failedCheck: {
+        status: 403,
+        error: COLLAB_ERRORS.PARTICIPANT_FORBIDDEN,
+        message: 'Sender no longer holds participant permission on the target session',
+      },
+    };
+  }
+  if (sourceCheck.access.accessKind === 'session_share') {
+    const sourceSessionToVerify = row.reply_to_session?.trim()
+      || (isEligibleCollabTargetSession({ name: row.from_session }) ? row.from_session : '');
+    if (sourceSessionToVerify && !await canUserAccessCollabSession(db, sourceCheck.access, row.user_id, sourceSessionToVerify, now)) {
+      return {
+        ok: false,
+        reason: 'ineligible',
+        failedCheck: {
+          status: 403,
+          error: COLLAB_ERRORS.PARTICIPANT_FORBIDDEN,
+          message: 'Sender no longer holds participant permission on the source session',
+        },
+      };
+    }
+  }
+  return {
+    ok: true,
+    sourceServer: sourceCheck.access.server,
+    sourceAccess: sourceCheck.access,
+    targetServer: targetCheck.access.server,
+    targetAccess: targetCheck.access,
+  };
+}
+
+/**
+ * Build outbound WS / HTTP-pending payload for `row`.
+ * When `row.user_id !== targetServer.user_id` (cross-account delivery), fails closed unless
+ * the live target daemon advertises `TURN_AUTHORITY_REVOKE_CAPABILITY_V1` and a fresh runtime
+ * participant turn grant (`trg_...`) can be minted and atomically bound to the live generation.
+ */
+async function prepareCollabDeliverPayload(
+  db: Database,
+  row: CollabMessageRow,
+  eligibility: Extract<PersistedRowEligibility, { ok: true }>,
+  bridge: ReturnType<typeof WsBridge.get> | null,
+  signingKey: string | undefined,
+  now: number,
+  expectedGeneration?: number,
+): Promise<{ ok: true; payload: CollabDeliverPayload } | { ok: false; reason: string }> {
+  const basePayload = rowToCollabDeliverPayload(row);
+  if (row.user_id === eligibility.targetServer.user_id) {
+    return { ok: true, payload: basePayload };
+  }
+
+  const supportsTurnAuthority = Boolean(
+    bridge
+    && bridge.isDaemonConnected()
+    && typeof bridge.hasDaemonCapability === 'function'
+    && bridge.hasDaemonCapability(TURN_AUTHORITY_REVOKE_CAPABILITY_V1),
+  );
+  if (!bridge || !supportsTurnAuthority) {
+    return { ok: false, reason: 'target_lacks_turn_authority_capability' };
+  }
+  const deliveryGen = expectedGeneration ?? bridge.daemonConnectionGeneration();
+  if (bridge.daemonConnectionGeneration() !== deliveryGen) {
+    return { ok: false, reason: 'daemon_generation_changed' };
+  }
+
+  let coverage: EffectiveCoverage;
+  let shareTarget: ShareTarget;
+  let origin: SharedActorEnvelope['origin'];
+  let accessOrigin: 'share' | 'server-member';
+
+  if (eligibility.targetAccess.accessKind === 'server_member') {
+    shareTarget = { kind: 'server', serverId: eligibility.targetServer.id };
+    origin = 'server-member';
+    accessOrigin = 'server-member';
+    coverage = {
+      target: shareTarget,
+      effectiveRole: 'participant',
+      historyCutoffAt: 0,
+      nextCoverageRecheckAt: null,
+      coveringShareIds: [],
+      primaryShareId: null,
+      authorizedAt: now,
+    };
+  } else {
+    const resolvedCoverage = await resolveEffectiveShareCoverage(db, {
+      userId: row.user_id,
+      target: { kind: 'main', serverId: eligibility.targetServer.id, sessionName: row.to_session },
+      now,
+    });
+    if (!resolvedCoverage || resolvedCoverage.effectiveRole !== 'participant') {
+      return { ok: false, reason: 'share_coverage_invalid' };
+    }
+    coverage = resolvedCoverage;
+    shareTarget = coverage.target;
+    origin = eligibility.targetAccess.accessKind === 'server_share' ? 'shared-server' : 'shared-tab';
+    accessOrigin = 'share';
+  }
+
+  const actionId = `collab-${row.id}`;
+  const [sharedActor, turnAuthority] = await Promise.all([
+    buildHttpSharedActor(db, {
+      userId: row.user_id,
+      coverage,
+      actionId,
+      now,
+      origin,
+    }),
+    issueSharedMachineAuthorityForSession(db, {
+      actorUserId: row.user_id,
+      sourceServerId: eligibility.targetServer.id,
+      sessionName: row.to_session,
+      shareTarget,
+      actionId,
+      signingKey,
+      now,
+      accessOrigin,
+      shouldCommit: () => bridge.isDaemonConnected() && bridge.daemonConnectionGeneration() === deliveryGen,
+    }),
+  ]);
+  if (!turnAuthority) {
+    return { ok: false, reason: 'turn_authority_mint_failed' };
+  }
+  if (!bridge.isDaemonConnected() || bridge.daemonConnectionGeneration() !== deliveryGen) {
+    revokeTurnAuthorityGrantByToken(eligibility.targetServer.id, turnAuthority);
+    return { ok: false, reason: 'daemon_generation_changed' };
+  }
+
+  return {
+    ok: true,
+    payload: {
+      ...basePayload,
+      sharedActor,
+      [SHARED_MACHINE_AUTHORITY_FIELD]: turnAuthority,
+    },
+  };
+}
+
+function trySendCollabDeliverWithRollback(
+  bridge: ReturnType<typeof WsBridge.get>,
+  targetServerId: string,
+  payload: CollabDeliverPayload,
+  expectedGeneration?: number,
+): boolean {
+  const sent = bridge.trySendCollabDeliver(
+    { type: COLLAB_WS_MSG.DELIVER, message: payload },
+    expectedGeneration,
+  );
+  if (!sent && typeof payload[SHARED_MACHINE_AUTHORITY_FIELD] === 'string' && payload[SHARED_MACHINE_AUTHORITY_FIELD]) {
+    revokeTurnAuthorityGrantByToken(targetServerId, payload[SHARED_MACHINE_AUTHORITY_FIELD]);
+  }
+  return sent;
 }
 
 async function resolveReplyToSessionOnSource(
@@ -572,6 +689,9 @@ async function resolveReplyToSessionOnSource(
   fromServerId: string,
   fromSession: string,
   callerProjectKeys: readonly string[],
+  sourceAccess?: CollabAuthorizedServerAccess | null,
+  actingUserId?: string,
+  now = Date.now(),
 ): Promise<string | null> {
   const rawSessions = await db.query<CollabSessionRow>(
     `SELECT server_id, name, project_name, project_dir, label, role, agent_type, state
@@ -580,22 +700,36 @@ async function resolveReplyToSessionOnSource(
       ORDER BY created_at ASC`,
     [fromServerId],
   );
+  const canUseSession = async (sessionName: string): Promise<boolean> => {
+    if (!sourceAccess || !actingUserId) return true;
+    return canUserAccessCollabSession(db, sourceAccess, actingUserId, sessionName, now);
+  };
   const exactSession = rawSessions.find((s) => s.name === fromSession);
   if (exactSession) {
-    if (isEligibleCollabTargetSession({
-      name: exactSession.name,
-      role: exactSession.role,
-      label: exactSession.label,
-    })) {
+    if (
+      isEligibleCollabTargetSession({
+        name: exactSession.name,
+        role: exactSession.role,
+        label: exactSession.label,
+      })
+      && await canUseSession(exactSession.name)
+    ) {
       return exactSession.name;
     }
-  } else if (!/^deck_.+_w\d+$/u.test(fromSession) && isEligibleCollabTargetSession({ name: fromSession })) {
+  } else if (
+    !/^deck_.+_w\d+$/u.test(fromSession)
+    && isEligibleCollabTargetSession({ name: fromSession })
+    && await canUseSession(fromSession)
+  ) {
     return fromSession;
   }
 
-  const eligible = rawSessions.filter((s) =>
-    isEligibleCollabTargetSession({ name: s.name, role: s.role, label: s.label }),
-  );
+  const eligible: CollabSessionRow[] = [];
+  for (const s of rawSessions) {
+    if (!isEligibleCollabTargetSession({ name: s.name, role: s.role, label: s.label })) continue;
+    if (!await canUseSession(s.name)) continue;
+    eligible.push(s);
+  }
   if (eligible.length === 0) return null;
 
   const subRow = await db.queryOne<{ parent_session?: string | null }>(
@@ -700,10 +834,11 @@ async function retryPersistedCollabDelivery(
 
   const localBridge = WsBridge.get(toServerId);
   if (localBridge.isDaemonConnected()) {
-    const sent = localBridge.trySendCollabDeliver({
-      type: COLLAB_WS_MSG.DELIVER,
-      message: rowToCollabDeliverPayload(row),
-    });
+    const prepared = await prepareCollabDeliverPayload(db, row, eligibility, localBridge, undefined, now);
+    if (!prepared.ok) {
+      return;
+    }
+    const sent = trySendCollabDeliverWithRollback(localBridge, toServerId, prepared.payload);
     if (sent) {
       // Keep bounded ACK watchdog armed until ackCollabMessage cancels it or delays exhaust.
       scheduleCollabDeliveryRetry(db, messageId, toServerId, attempt + 1, { waitForAck: true });
@@ -757,10 +892,9 @@ export async function deliverPendingCollabMessageOnPod(
   if (!row) return false;
   const eligibility = await verifyPersistedRowDeliveryEligibility(db, row, now);
   if (!eligibility.ok) return false;
-  const sent = bridge.trySendCollabDeliver({
-    type: COLLAB_WS_MSG.DELIVER,
-    message: rowToCollabDeliverPayload(row),
-  });
+  const prepared = await prepareCollabDeliverPayload(db, row, eligibility, bridge, undefined, now);
+  if (!prepared.ok) return false;
+  const sent = trySendCollabDeliverWithRollback(bridge, toServerId, prepared.payload);
   if (sent) {
     scheduleCollabDeliveryRetry(db, messageId, toServerId, 0, { waitForAck: true });
   }
@@ -799,7 +933,7 @@ async function queryPendingRowsPage(
   );
 }
 
-/** Drain pending non-expired messages across all pages on daemon WS auth/reconnect for eligible private servers. */
+/** Drain pending non-expired messages across all pages on daemon WS auth/reconnect for eligible active FULL servers. */
 export async function drainPendingCollabMessagesForServer(
   db: Database,
   serverId: string,
@@ -821,7 +955,7 @@ export async function drainPendingCollabMessagesForServer(
     [serverId],
   );
   if (!serverRow) return 0;
-  const targetCheck = await assertPrivateCollabServerEligible(db, serverId, serverRow.user_id, 'target', effectiveNow);
+  const targetCheck = await assertCollabDaemonActive(db, serverId, serverRow.user_id);
   if (!targetCheck.ok) return 0;
 
   let sentCount = 0;
@@ -832,13 +966,19 @@ export async function drainPendingCollabMessagesForServer(
     const rows = await queryPendingRowsPage(db, serverId, effectiveNow, pageSize, cursor);
     if (rows.length === 0) break;
     for (const row of rows) {
-      if (row.user_id !== serverRow.user_id) continue;
       const eligibility = await verifyPersistedRowDeliveryEligibility(db, row, effectiveNow);
       if (!eligibility.ok) continue;
-      const pushed = bridge.trySendCollabDeliver(
-        { type: COLLAB_WS_MSG.DELIVER, message: rowToCollabDeliverPayload(row) },
+      const prepared = await prepareCollabDeliverPayload(
+        db,
+        row,
+        eligibility,
+        bridge,
+        undefined,
+        effectiveNow,
         expectedGeneration,
       );
+      if (!prepared.ok) continue;
+      const pushed = trySendCollabDeliverWithRollback(bridge, serverId, prepared.payload, expectedGeneration);
       if (!pushed) return sentCount;
       sentCount += 1;
     }
@@ -904,52 +1044,6 @@ function parseQueryString(raw: string | undefined, maxChars: number): string | n
 
 export const collabRoutes = new Hono<{ Bindings: Env }>();
 
-async function loadServerQuotaObservations(
-  db: Database,
-  serverId: string,
-  prefetchedSessions?: readonly CollabSessionRow[],
-): Promise<CollabQuotaObservationInput[]> {
-  const sessionRows = prefetchedSessions ?? await db.query<CollabSessionRow>(
-    `SELECT server_id, name, project_name, project_dir, label, role, agent_type, state,
-            quota_label, quota_usage_label, quota_meta, quota_updated_at, updated_at
-       FROM sessions
-      WHERE server_id = $1
-      ORDER BY created_at ASC`,
-    [serverId],
-  );
-  const subRows = await db.query<CollabSubSessionQuotaRow>(
-    `SELECT server_id, type, quota_label, quota_usage_label, quota_meta, quota_updated_at, updated_at, execution_clone_metadata
-       FROM sub_sessions
-      WHERE server_id = $1
-        AND closed_at IS NULL
-      ORDER BY created_at ASC`,
-    [serverId],
-  );
-  const observations: CollabQuotaObservationInput[] = [];
-  for (const s of sessionRows) {
-    observations.push({
-      agentType: s.agent_type,
-      quotaLabel: s.quota_label ?? null,
-      quotaUsageLabel: s.quota_usage_label ?? null,
-      quotaMeta: s.quota_meta ?? null,
-      quotaUpdatedAt: s.quota_updated_at ?? null,
-      sessionUpdatedAt: s.updated_at ?? null,
-    });
-  }
-  for (const sub of subRows) {
-    if (isExecutionCloneRow({ execution_clone_metadata: sub.execution_clone_metadata ?? null })) continue;
-    observations.push({
-      agentType: sub.type,
-      quotaLabel: sub.quota_label ?? null,
-      quotaUsageLabel: sub.quota_usage_label ?? null,
-      quotaMeta: sub.quota_meta ?? null,
-      quotaUpdatedAt: sub.quota_updated_at ?? null,
-      sessionUpdatedAt: sub.updated_at ?? null,
-    });
-  }
-  return observations;
-}
-
 function parseOptionalQuotaEpoch(value: number | string | null | undefined): number | null {
   if (value == null || value === '') return null;
   const num = typeof value === 'number' ? value : Number(value);
@@ -962,10 +1056,17 @@ collabRoutes.get('/targets', async (c) => {
   const { serverId, userId } = authResult.auth;
 
   const now = Date.now();
-  const sourceCheck = await assertPrivateCollabServerEligible(c.env.DB, serverId, userId, 'source', now);
-  if (!sourceCheck.ok) {
-    return c.json({ error: sourceCheck.error, message: sourceCheck.message }, sourceCheck.status);
+  const caller = await resolveCollabCallerContext(c.env.DB, {
+    sourceServerId: serverId,
+    authUserId: userId,
+    authorityToken: c.req.header(SHARED_MACHINE_AUTHORITY_HEADER),
+    signingKey: c.env.JWT_SIGNING_KEY,
+    now,
+  });
+  if (!caller.ok) {
+    return respondCollabCallerFailure(c, caller);
   }
+  const { sourceServer, actingUserId } = caller;
 
   const sameProjectOnly = c.req.query('sameProjectOnly') !== 'false';
   const includeOffline = c.req.query('includeOffline') !== 'false';
@@ -981,10 +1082,13 @@ collabRoutes.get('/targets', async (c) => {
   const effectiveMatchKeys = explicitKeys.length > 0 ? explicitKeys : callerKeys;
   const filterDisplayProject = explicitProject ?? callerProject ?? (callerKeys[0] ?? null);
 
-  const selfObservations = await loadServerQuotaObservations(c.env.DB, sourceCheck.server.id);
+  const selfAccessResult = await resolveCollabServerAccess(c.env.DB, sourceServer.id, actingUserId, now);
+  const selfObservations = selfAccessResult.ok
+    ? await loadAuthorizedCollabQuotaObservations(c.env.DB, selfAccessResult.access, actingUserId, undefined, now)
+    : [];
   const selfServer: CollabSelfServerSummary = {
-    serverId: sourceCheck.server.id,
-    serverName: sourceCheck.server.name,
+    serverId: sourceServer.id,
+    serverName: sourceServer.name,
     quotaSummary: buildCollabServerQuotaSummary(selfObservations),
   };
 
@@ -998,11 +1102,12 @@ collabRoutes.get('/targets', async (c) => {
     });
   }
 
-  const servers = (await listEligiblePrivateServersForUser(c.env.DB, userId, serverId, now))
-    .filter((s) => matchesServerFilter(s, serverFilter));
+  const authorizedServers = (await listAuthorizedCollabServersForUser(c.env.DB, actingUserId, serverId, now))
+    .filter((entry) => matchesServerFilter(entry.server, serverFilter));
 
   const out: CollabTargetServer[] = [];
-  for (const server of servers) {
+  for (const access of authorizedServers) {
+    const server = access.server;
     const online = await resolveServerOnline(server, now);
     if (!includeOffline && !online) continue;
 
@@ -1017,6 +1122,7 @@ collabRoutes.get('/targets', async (c) => {
     const sessions: CollabTargetSession[] = [];
     for (const s of rawSessions) {
       if (!isEligibleCollabTargetSession({ name: s.name, role: s.role, label: s.label })) continue;
+      if (!await canUserAccessCollabSession(c.env.DB, access, actingUserId, s.name, now)) continue;
       const matchesProject = effectiveMatchKeys.length > 0
         ? doesSessionMatchProject({ projectName: s.project_name, projectDir: s.project_dir }, effectiveMatchKeys)
         : false;
@@ -1042,7 +1148,7 @@ collabRoutes.get('/targets', async (c) => {
     }
     if (filterByProject && sessions.length === 0) continue;
 
-    const serverObservations = await loadServerQuotaObservations(c.env.DB, server.id, rawSessions);
+    const serverObservations = await loadAuthorizedCollabQuotaObservations(c.env.DB, access, actingUserId, rawSessions, now);
     out.push({
       serverId: server.id,
       serverName: server.name,
@@ -1419,9 +1525,9 @@ function buildLiveCollabTaskDetail(input: {
   };
 }
 
-async function resolvePrivateTaskServerInput(
+async function resolveAuthorizedTaskServerInput(
   db: Database,
-  userId: string,
+  actingUserId: string,
   spec: {
     targetServerId: string | null;
     serverRef: string | null;
@@ -1429,7 +1535,7 @@ async function resolvePrivateTaskServerInput(
   },
   now = Date.now(),
 ): Promise<
-  | { ok: true; server: CollabServerRow }
+  | { ok: true; access: CollabAuthorizedServerAccess; server: CollabServerRow }
   | {
       ok: false;
       status: 400 | 403 | 404 | 409;
@@ -1438,26 +1544,10 @@ async function resolvePrivateTaskServerInput(
       candidates?: Array<{ name: string; serverId: string; serverName: string }>;
     }
 > {
-  const rows = await db.query<CollabServerRow>(
-    `SELECT id, node_id, user_id, name, node_role, revoked_at, status, last_heartbeat_at
-       FROM servers
-      WHERE user_id = $1
-        AND revoked_at IS NULL`,
-    [userId],
-  );
   if (spec.targetServerId) {
-    const candidate = rows.find((s) => s.user_id === userId && s.revoked_at == null && s.id === spec.targetServerId);
-    if (!candidate) {
-      return {
-        ok: false,
-        status: 404,
-        error: COLLAB_ERRORS.TARGET_NOT_FOUND,
-        message: `Target server "${spec.targetServerId}" not found`,
-      };
-    }
-    const eligible = await assertPrivateCollabServerEligible(db, candidate.id, userId, 'target', now);
+    const eligible = await resolveCollabServerAccess(db, spec.targetServerId, actingUserId, now);
     if (!eligible.ok) return eligible;
-    const server = eligible.server;
+    const server = eligible.access.server;
     if (
       spec.serverRef
       && spec.serverRef !== server.id
@@ -1478,19 +1568,18 @@ async function resolvePrivateTaskServerInput(
         message: 'serverId query does not match targetServerId',
       };
     }
-    return { ok: true, server };
+    return { ok: true, access: eligible.access, server };
   }
 
   const targetRef = spec.serverRef!;
-  const exactIdMatches = rows.filter((s) => s.user_id === userId && s.revoked_at == null && s.id === targetRef);
+  const authorized = await listAuthorizedCollabServersForUser(db, actingUserId, null, now);
+  const exactIdMatches = authorized.filter((entry) => entry.server.id === targetRef);
   const matches = exactIdMatches.length > 0
     ? exactIdMatches
-    : rows.filter((s) =>
-        s.user_id === userId
-        && s.revoked_at == null
-        && s.name.trim().toLowerCase() === targetRef.toLowerCase(),
-      );
+    : authorized.filter((entry) => entry.server.name.trim().toLowerCase() === targetRef.toLowerCase());
   if (matches.length === 0) {
+    const denied = await resolveCollabIneligibleRefError(db, targetRef, actingUserId, now);
+    if (denied) return denied;
     return {
       ok: false,
       status: 404,
@@ -1498,38 +1587,21 @@ async function resolvePrivateTaskServerInput(
       message: `Target server "${targetRef}" not found`,
     };
   }
-  const eligibleServers: CollabServerRow[] = [];
-  let firstIneligible: Extract<ServerEligibilityResult, { ok: false }> | null = null;
-  for (const match of matches) {
-    const eligible = await assertPrivateCollabServerEligible(db, match.id, userId, 'target', now);
-    if (eligible.ok) {
-      eligibleServers.push(eligible.server);
-    } else if (!firstIneligible) {
-      firstIneligible = eligible;
-    }
-  }
-  if (eligibleServers.length === 0) {
-    return firstIneligible ?? {
-      ok: false,
-      status: 404,
-      error: COLLAB_ERRORS.TARGET_NOT_FOUND,
-      message: `Target server "${targetRef}" not found`,
-    };
-  }
-  if (eligibleServers.length > 1) {
+  if (matches.length > 1) {
     return {
       ok: false,
       status: 409,
       error: COLLAB_ERRORS.TARGET_AMBIGUOUS,
       message: `Multiple servers named "${targetRef}"; specify exact serverId`,
-      candidates: eligibleServers.map((s) => ({
-        name: `${s.name} (${s.id})`,
-        serverId: s.id,
-        serverName: s.name,
+      candidates: matches.map((m) => ({
+        name: `${m.server.name} (${m.server.id})`,
+        serverId: m.server.id,
+        serverName: m.server.name,
       })),
     };
   }
-  const server = eligibleServers[0]!;
+  const chosen = matches[0]!;
+  const server = chosen.server;
   if (
     spec.stickyQueryServerId
     && spec.stickyQueryServerId !== server.id
@@ -1542,7 +1614,7 @@ async function resolvePrivateTaskServerInput(
       message: 'serverId query does not match resolved server',
     };
   }
-  return { ok: true, server };
+  return { ok: true, access: chosen, server };
 }
 
 collabRoutes.get('/tasks', async (c) => {
@@ -1551,10 +1623,17 @@ collabRoutes.get('/tasks', async (c) => {
   const { serverId, userId } = authResult.auth;
 
   const now = Date.now();
-  const sourceCheck = await assertPrivateCollabServerEligible(c.env.DB, serverId, userId, 'source', now);
-  if (!sourceCheck.ok) {
-    return c.json({ error: sourceCheck.error, message: sourceCheck.message }, sourceCheck.status);
+  const caller = await resolveCollabCallerContext(c.env.DB, {
+    sourceServerId: serverId,
+    authUserId: userId,
+    authorityToken: c.req.header(SHARED_MACHINE_AUTHORITY_HEADER),
+    signingKey: c.env.JWT_SIGNING_KEY,
+    now,
+  });
+  if (!caller.ok) {
+    return respondCollabCallerFailure(c, caller);
   }
+  const { actingUserId } = caller;
 
   const sameProjectOnly = c.req.query('sameProjectOnly') !== 'false';
   const includeSelf = c.req.query('includeSelf') !== 'false';
@@ -1584,12 +1663,13 @@ collabRoutes.get('/tasks', async (c) => {
     });
   }
 
-  const remoteServers = await listEligiblePrivateServersForUser(c.env.DB, userId, serverId, now);
-  const allCandidateServers = includeSelf
-    ? [sourceCheck.server, ...remoteServers.filter((s) => s.id !== sourceCheck.server.id)]
-    : remoteServers;
-  const servers = allCandidateServers.filter((s) => matchesServerFilter(s, serverFilter));
-  if (servers.length === 0) {
+  const authorizedAccessList = (await listAuthorizedCollabServersForUser(
+    c.env.DB,
+    actingUserId,
+    includeSelf ? null : serverId,
+    now,
+  )).filter((entry) => matchesServerFilter(entry.server, serverFilter));
+  if (authorizedAccessList.length === 0) {
     return c.json({
       ok: true,
       sameProjectOnly: filterByProject,
@@ -1598,7 +1678,8 @@ collabRoutes.get('/tasks', async (c) => {
     });
   }
 
-  const serverById = new Map(servers.map((s) => [s.id, s]));
+  const accessById = new Map(authorizedAccessList.map((entry) => [entry.server.id, entry]));
+  const servers = authorizedAccessList.map((entry) => entry.server);
   const onlineById = new Map<string, boolean>();
   await Promise.all(servers.map(async (s) => {
     onlineById.set(s.id, await resolveServerOnline(s, now));
@@ -1638,10 +1719,11 @@ collabRoutes.get('/tasks', async (c) => {
 
   const tasks: CollabTaskSummary[] = [];
   for (const row of taskRows) {
-    const server = serverById.get(row.server_id);
-    if (!server) continue;
+    const access = accessById.get(row.server_id);
+    if (!access) continue;
     const isTerminal = row.is_terminal === true || row.is_terminal === 1;
     if (taskStatus === 'open' && isTerminal) continue;
+    if (!await canUserAccessCollabTask(c.env.DB, access, actingUserId, row.brain_session, now)) continue;
 
     const sessionKey = `${row.server_id}\0${row.brain_session}`;
     const projectDir = dirByServerSession.get(sessionKey) ?? '';
@@ -1652,7 +1734,7 @@ collabRoutes.get('/tasks', async (c) => {
 
     tasks.push(mapCollabTaskSummaryRow({
       row,
-      server,
+      server: access.server,
       online: onlineById.get(row.server_id) ?? false,
       isSelf: row.server_id === serverId,
       liveBrainLabel: labelByServerSession.get(sessionKey) ?? null,
@@ -1676,10 +1758,18 @@ collabRoutes.get('/task', async (c) => {
   const { serverId, userId } = authResult.auth;
 
   const now = Date.now();
-  const sourceCheck = await assertPrivateCollabServerEligible(c.env.DB, serverId, userId, 'source', now);
-  if (!sourceCheck.ok) {
-    return c.json({ error: sourceCheck.error, message: sourceCheck.message }, sourceCheck.status);
+  const authorityToken = c.req.header(SHARED_MACHINE_AUTHORITY_HEADER);
+  const caller = await resolveCollabCallerContext(c.env.DB, {
+    sourceServerId: serverId,
+    authUserId: userId,
+    authorityToken,
+    signingKey: c.env.JWT_SIGNING_KEY,
+    now,
+  });
+  if (!caller.ok) {
+    return respondCollabCallerFailure(c, caller);
   }
+  const { actingUserId } = caller;
 
   const taskId = parseQueryString(c.req.query('taskId'), COLLAB_LIMITS.MAX_ID_CHARS);
   if (!taskId) {
@@ -1693,13 +1783,14 @@ collabRoutes.get('/task', async (c) => {
   );
   const stickyQueryServerId = parseQueryString(c.req.query('serverId'), COLLAB_LIMITS.MAX_SERVER_CHARS);
 
+  let targetAccess: CollabAuthorizedServerAccess;
   let targetServer: CollabServerRow;
   let preloadedDbRow: CollabTaskSummaryRow | null = null;
 
   if (targetServerId || serverRef) {
-    const resolved = await resolvePrivateTaskServerInput(
+    const resolved = await resolveAuthorizedTaskServerInput(
       c.env.DB,
-      userId,
+      actingUserId,
       { targetServerId, serverRef, stickyQueryServerId },
       now,
     );
@@ -1713,12 +1804,12 @@ collabRoutes.get('/task', async (c) => {
         resolved.status,
       );
     }
+    targetAccess = resolved.access;
     targetServer = resolved.server;
   } else {
-    const remoteServers = await listEligiblePrivateServersForUser(c.env.DB, userId, serverId, now);
-    const eligibleServers = [sourceCheck.server, ...remoteServers.filter((s) => s.id !== sourceCheck.server.id)];
-    const eligibleById = new Map(eligibleServers.map((s) => [s.id, s]));
-    const candidateIds = eligibleServers.map((s) => s.id);
+    const authorizedAccessList = await listAuthorizedCollabServersForUser(c.env.DB, actingUserId, null, now);
+    const accessById = new Map(authorizedAccessList.map((entry) => [entry.server.id, entry]));
+    const candidateIds = authorizedAccessList.map((entry) => entry.server.id);
     const rows = candidateIds.length > 0
       ? await c.env.DB.query<CollabTaskSummaryRow>(
           `SELECT server_id, task_id, project_name, brain_session, brain_label, title,
@@ -1735,7 +1826,13 @@ collabRoutes.get('/task', async (c) => {
           [candidateIds, taskId],
         )
       : [];
-    const matchedRows = rows.filter((r) => r.task_id === taskId && eligibleById.has(r.server_id));
+    const matchedRows: CollabTaskSummaryRow[] = [];
+    for (const r of rows) {
+      const access = accessById.get(r.server_id);
+      if (!access || r.task_id !== taskId) continue;
+      if (!await canUserAccessCollabTask(c.env.DB, access, actingUserId, r.brain_session, now)) continue;
+      matchedRows.push(r);
+    }
     if (matchedRows.length === 0) {
       return c.json({ error: COLLAB_ERRORS.TARGET_NOT_FOUND, message: `Task "${taskId}" not found` }, 404);
     }
@@ -1745,7 +1842,7 @@ collabRoutes.get('/task', async (c) => {
           error: COLLAB_ERRORS.TARGET_AMBIGUOUS,
           message: `Task "${taskId}" exists on multiple servers; pass server explicitly`,
           candidates: matchedRows.map((r) => {
-            const s = eligibleById.get(r.server_id)!;
+            const s = accessById.get(r.server_id)!.server;
             return {
               name: `${s.name} (${s.id})`,
               serverId: s.id,
@@ -1758,7 +1855,8 @@ collabRoutes.get('/task', async (c) => {
       );
     }
     preloadedDbRow = matchedRows[0]!;
-    targetServer = eligibleById.get(preloadedDbRow.server_id)!;
+    targetAccess = accessById.get(preloadedDbRow.server_id)!;
+    targetServer = targetAccess.server;
   }
 
   if (!preloadedDbRow) {
@@ -1777,6 +1875,9 @@ collabRoutes.get('/task', async (c) => {
       [targetServer.id, taskId],
     );
     preloadedDbRow = serverRows.find((r) => r.server_id === targetServer.id && r.task_id === taskId) ?? null;
+  }
+  if (preloadedDbRow && !await canUserAccessCollabTask(c.env.DB, targetAccess, actingUserId, preloadedDbRow.brain_session, now)) {
+    return c.json({ error: COLLAB_ERRORS.TARGET_NOT_FOUND, message: `Task "${taskId}" not found` }, 404);
   }
 
   const sessionRows = await c.env.DB.query<CollabSessionRow>(
@@ -1835,14 +1936,20 @@ collabRoutes.get('/task', async (c) => {
     collabTaskDetailTimeoutMsOverride ?? COLLAB_LIMITS.TASK_DETAIL_RPC_TIMEOUT_MS,
   );
 
-  // Re-verify private eligibility on BOTH source and target after awaiting async daemon RPC
-  // so mid-flight share grants, role changes, or revocations fail closed.
+  // Re-verify caller authority, target access, and session access after async RPC wait
+  // so mid-flight revocations, downgrades, or turn-authority invalidations fail closed.
   const recheckNow = Date.now();
-  const sourceRecheck = await assertPrivateCollabServerEligible(c.env.DB, serverId, userId, 'source', recheckNow);
-  if (!sourceRecheck.ok) {
-    return c.json({ error: sourceRecheck.error, message: sourceRecheck.message }, sourceRecheck.status);
+  const callerRecheck = await resolveCollabCallerContext(c.env.DB, {
+    sourceServerId: serverId,
+    authUserId: userId,
+    authorityToken,
+    signingKey: c.env.JWT_SIGNING_KEY,
+    now: recheckNow,
+  });
+  if (!callerRecheck.ok) {
+    return respondCollabCallerFailure(c, callerRecheck);
   }
-  const targetRecheck = await assertPrivateCollabServerEligible(c.env.DB, targetServer.id, userId, 'target', recheckNow);
+  const targetRecheck = await resolveCollabServerAccess(c.env.DB, targetServer.id, callerRecheck.actingUserId, recheckNow);
   if (!targetRecheck.ok) {
     return c.json({ error: targetRecheck.error, message: targetRecheck.message }, targetRecheck.status);
   }
@@ -1850,11 +1957,14 @@ collabRoutes.get('/task', async (c) => {
   if ('error' in answer) {
     const fallbackReason = answer.error === TASK_PAIR_BRIEF_ERROR.TIMEOUT ? 'rpc_timeout' : 'target_offline';
     if (preloadedDbRow) {
+      if (!await canUserAccessCollabTask(c.env.DB, targetRecheck.access, callerRecheck.actingUserId, preloadedDbRow.brain_session, recheckNow)) {
+        return c.json({ error: COLLAB_ERRORS.TARGET_NOT_FOUND, message: `Task "${taskId}" not found` }, 404);
+      }
       return c.json({
         ok: true,
         task: buildOfflineCollabTaskDetail({
           row: preloadedDbRow,
-          server: targetRecheck.server,
+          server: targetRecheck.access.server,
           online,
           isSelf,
           liveBrainLabel: liveBrainSession?.label ?? null,
@@ -1883,11 +1993,14 @@ collabRoutes.get('/task', async (c) => {
       );
     }
     if (preloadedDbRow) {
+      if (!await canUserAccessCollabTask(c.env.DB, targetRecheck.access, callerRecheck.actingUserId, preloadedDbRow.brain_session, recheckNow)) {
+        return c.json({ error: COLLAB_ERRORS.TARGET_NOT_FOUND, message: `Task "${taskId}" not found` }, 404);
+      }
       return c.json({
         ok: true,
         task: buildOfflineCollabTaskDetail({
           row: preloadedDbRow,
-          server: targetRecheck.server,
+          server: targetRecheck.access.server,
           online,
           isSelf,
           liveBrainLabel: liveBrainSession?.label ?? null,
@@ -1905,6 +2018,9 @@ collabRoutes.get('/task', async (c) => {
   const liveBrainName = typeof reply.brainSession === 'string' && reply.brainSession.trim()
     ? reply.brainSession.trim()
     : preloadedDbRow?.brain_session;
+  if (!await canUserAccessCollabTask(c.env.DB, targetRecheck.access, callerRecheck.actingUserId, liveBrainName, recheckNow)) {
+    return c.json({ error: COLLAB_ERRORS.TARGET_NOT_FOUND, message: `Task "${taskId}" not found` }, 404);
+  }
   const resolvedBrainSession = liveBrainName
     ? sessionRows.find((s) => s.name === liveBrainName)
     : liveBrainSession;
@@ -1915,7 +2031,7 @@ collabRoutes.get('/task', async (c) => {
       taskId,
       reply,
       dbRow: preloadedDbRow,
-      server: targetRecheck.server,
+      server: targetRecheck.access.server,
       online,
       isSelf,
       liveBrainLabel: resolvedBrainSession?.label ?? null,
@@ -1930,10 +2046,18 @@ collabRoutes.get('/session-history', async (c) => {
   const { serverId, userId } = authResult.auth;
 
   const now = Date.now();
-  const sourceCheck = await assertPrivateCollabServerEligible(c.env.DB, serverId, userId, 'source', now);
-  if (!sourceCheck.ok) {
-    return c.json({ error: sourceCheck.error, message: sourceCheck.message }, sourceCheck.status);
+  const authorityToken = c.req.header(SHARED_MACHINE_AUTHORITY_HEADER);
+  const caller = await resolveCollabCallerContext(c.env.DB, {
+    sourceServerId: serverId,
+    authUserId: userId,
+    authorityToken,
+    signingKey: c.env.JWT_SIGNING_KEY,
+    now,
+  });
+  if (!caller.ok) {
+    return respondCollabCallerFailure(c, caller);
   }
+  const { actingUserId } = caller;
 
   const queryServerId = parseQueryString(c.req.query('serverId'), COLLAB_LIMITS.MAX_SERVER_CHARS);
   const explicitTargetId = parseQueryString(c.req.query('targetServerId'), COLLAB_LIMITS.MAX_SERVER_CHARS);
@@ -1976,7 +2100,7 @@ collabRoutes.get('/session-history', async (c) => {
 
   const targetResult = await resolveCollabTargetServerInput(
     c.env.DB,
-    userId,
+    actingUserId,
     serverId,
     { explicitTargetId, targetNameOrRef, stickyQueryServerId: queryServerId },
     now,
@@ -1988,10 +2112,12 @@ collabRoutes.get('/session-history', async (c) => {
 
   const sessionResult = await resolveCollabTargetSession(
     c.env.DB,
-    targetServer,
+    targetResult.access,
+    actingUserId,
     requestedSession,
     requestedProjectKeys,
     requestedProject,
+    now,
   );
   if (!sessionResult.ok) {
     return c.json(
@@ -2025,7 +2151,7 @@ collabRoutes.get('/session-history', async (c) => {
       sessionName: resolvedSession.name,
       kind,
       limit,
-      userId,
+      userId: actingUserId,
     },
     generation,
   );
@@ -2061,23 +2187,31 @@ collabRoutes.get('/session-history', async (c) => {
     );
   }
 
-  // Re-verify private eligibility and session eligibility after async WS RPC wait
-  // so mid-flight shares, revocations, role changes, or hidden/unlabelled sessions fail closed.
+  // Re-verify caller authority, target access, and session access after async WS RPC wait
+  // so mid-flight revocations, role downgrades, or turn-authority invalidations fail closed.
   const recheckNow = Date.now();
-  const sourceRecheck = await assertPrivateCollabServerEligible(c.env.DB, serverId, userId, 'source', recheckNow);
-  if (!sourceRecheck.ok) {
-    return c.json({ error: sourceRecheck.error, message: sourceRecheck.message }, sourceRecheck.status);
+  const callerRecheck = await resolveCollabCallerContext(c.env.DB, {
+    sourceServerId: serverId,
+    authUserId: userId,
+    authorityToken,
+    signingKey: c.env.JWT_SIGNING_KEY,
+    now: recheckNow,
+  });
+  if (!callerRecheck.ok) {
+    return respondCollabCallerFailure(c, callerRecheck);
   }
-  const targetRecheck = await assertPrivateCollabServerEligible(c.env.DB, targetServer.id, userId, 'target', recheckNow);
+  const targetRecheck = await resolveCollabServerAccess(c.env.DB, targetServer.id, callerRecheck.actingUserId, recheckNow);
   if (!targetRecheck.ok) {
     return c.json({ error: targetRecheck.error, message: targetRecheck.message }, targetRecheck.status);
   }
   const sessionRecheck = await resolveCollabTargetSession(
     c.env.DB,
-    targetRecheck.server,
+    targetRecheck.access,
+    callerRecheck.actingUserId,
     resolvedSession.name,
     requestedProjectKeys,
     requestedProject,
+    recheckNow,
   );
   if (!sessionRecheck.ok) {
     return c.json(
@@ -2111,10 +2245,17 @@ collabRoutes.post('/messages', async (c) => {
   const { serverId, userId } = authResult.auth;
 
   const now = Date.now();
-  const sourceCheck = await assertPrivateCollabServerEligible(c.env.DB, serverId, userId, 'source', now);
-  if (!sourceCheck.ok) {
-    return c.json({ error: sourceCheck.error, message: sourceCheck.message }, sourceCheck.status);
+  const caller = await resolveCollabCallerContext(c.env.DB, {
+    sourceServerId: serverId,
+    authUserId: userId,
+    authorityToken: c.req.header(SHARED_MACHINE_AUTHORITY_HEADER),
+    signingKey: c.env.JWT_SIGNING_KEY,
+    now,
+  });
+  if (!caller.ok) {
+    return respondCollabCallerFailure(c, caller);
   }
+  const { sourceServer, actingUserId } = caller;
 
   let body: Record<string, unknown>;
   try {
@@ -2191,7 +2332,7 @@ collabRoutes.post('/messages', async (c) => {
 
   const targetResult = await resolveCollabTargetServerInput(
     c.env.DB,
-    userId,
+    actingUserId,
     serverId,
     { explicitTargetId: explicitMsgTargetId, targetNameOrRef: bodyTarget, stickyQueryServerId: queryServerId },
     now,
@@ -2203,10 +2344,12 @@ collabRoutes.post('/messages', async (c) => {
 
   const sessionResult = await resolveCollabTargetSession(
     c.env.DB,
-    targetServer,
+    targetResult.access,
+    actingUserId,
     requestedSession,
     requestedProjectKeys,
     requestedProject,
+    now,
   );
   if (!sessionResult.ok) {
     return c.json(
@@ -2220,16 +2363,25 @@ collabRoutes.post('/messages', async (c) => {
   }
   const resolvedSession = sessionResult.session;
 
+  const sourceAccessResult = await resolveCollabServerAccess(c.env.DB, serverId, actingUserId, now);
   const toProject = normalizeCollabProjectName(resolvedSession.project_name)
     ? resolvedSession.project_name.trim()
     : (requestedProject ?? '');
-  const replyToSession = await resolveReplyToSessionOnSource(c.env.DB, serverId, fromSession, callerProjectKeys);
+  const replyToSession = await resolveReplyToSessionOnSource(
+    c.env.DB,
+    serverId,
+    fromSession,
+    callerProjectKeys,
+    sourceAccessResult.ok ? sourceAccessResult.access : null,
+    actingUserId,
+    now,
+  );
   const messageId = randomUUID();
   const correlationId = correlationInput ?? messageId;
   const expiresAt = now + COLLAB_LIMITS.DEFAULT_MESSAGE_TTL_MS;
 
   const doesIdempotentReplayMatch = (existing: CollabMessageRow): boolean => (
-    existing.user_id === userId
+    existing.user_id === actingUserId
     && existing.from_server_id === serverId
     && existing.to_server_id === targetServer.id
     && existing.to_session === resolvedSession!.name
@@ -2248,9 +2400,10 @@ collabRoutes.post('/messages', async (c) => {
       `SELECT *
          FROM cross_server_collab_messages
         WHERE from_server_id = $1
-          AND idempotency_key = $2
+          AND user_id = $2
+          AND idempotency_key = $3
         LIMIT 1`,
-      [serverId, idempotencyKey],
+      [serverId, actingUserId, idempotencyKey],
     );
     if (existing) {
       if (!doesIdempotentReplayMatch(existing)) {
@@ -2271,13 +2424,13 @@ collabRoutes.post('/messages', async (c) => {
          to_server_id, to_session, to_project, correlation_id, reply_to_message_id,
          reply_to_session, idempotency_key, body, status, created_at, expires_at
        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)
-       ON CONFLICT (from_server_id, idempotency_key) WHERE idempotency_key IS NOT NULL DO NOTHING
+       ON CONFLICT (from_server_id, user_id, idempotency_key) WHERE idempotency_key IS NOT NULL DO NOTHING
        RETURNING *`,
       [
         messageId,
-        userId,
+        actingUserId,
         serverId,
-        sourceCheck.server.name,
+        sourceServer.name,
         fromSession,
         fromProject,
         targetServer.id,
@@ -2300,9 +2453,10 @@ collabRoutes.post('/messages', async (c) => {
         `SELECT *
            FROM cross_server_collab_messages
           WHERE from_server_id = $1
-            AND idempotency_key = $2
+            AND user_id = $2
+            AND idempotency_key = $3
           LIMIT 1`,
-        [serverId, idempotencyKey],
+        [serverId, actingUserId, idempotencyKey],
       );
       if (existing && !doesIdempotentReplayMatch(existing)) {
         return c.json(
@@ -2319,7 +2473,6 @@ collabRoutes.post('/messages', async (c) => {
     return c.json({ error: COLLAB_ERRORS.INVALID_REQUEST, message: 'Failed to persist collab message' }, 500);
   }
 
-  const payload = rowToCollabDeliverPayload(persistedRow);
   let dispatched = false;
   if (persistedRow.status === COLLAB_MESSAGE_STATUS.DELIVERED) {
     dispatched = true;
@@ -2336,14 +2489,24 @@ collabRoutes.post('/messages', async (c) => {
     } else {
       const localBridge = WsBridge.get(persistedRow.to_server_id);
       if (localBridge.isDaemonConnected()) {
-        dispatched = localBridge.trySendCollabDeliver({ type: COLLAB_WS_MSG.DELIVER, message: payload });
-        scheduleCollabDeliveryRetry(
+        const prepared = await prepareCollabDeliverPayload(
           c.env.DB,
-          persistedRow.id,
-          persistedRow.to_server_id,
-          0,
-          dispatched ? { waitForAck: true } : undefined,
+          persistedRow,
+          eligibility,
+          localBridge,
+          c.env.JWT_SIGNING_KEY,
+          now,
         );
+        if (prepared.ok) {
+          dispatched = trySendCollabDeliverWithRollback(localBridge, persistedRow.to_server_id, prepared.payload);
+          scheduleCollabDeliveryRetry(
+            c.env.DB,
+            persistedRow.id,
+            persistedRow.to_server_id,
+            0,
+            dispatched ? { waitForAck: true } : undefined,
+          );
+        }
       } else {
         const online = await resolveServerOnline(eligibility.targetServer, now);
         const notified = await daemonPodRebalancer.publishCollabNotify(c.env.DB, {
@@ -2384,7 +2547,7 @@ collabRoutes.get('/messages/pending', async (c) => {
   const { serverId, userId } = authResult.auth;
 
   const now = Date.now();
-  const targetCheck = await assertPrivateCollabServerEligible(c.env.DB, serverId, userId, 'target', now);
+  const targetCheck = await assertCollabDaemonActive(c.env.DB, serverId, userId);
   if (!targetCheck.ok) {
     return c.json({ error: targetCheck.error, message: targetCheck.message }, targetCheck.status);
   }
@@ -2405,13 +2568,22 @@ collabRoutes.get('/messages/pending', async (c) => {
     cursor = { createdAt: parsedCreatedAt, id: rawCursorId };
   }
 
+  const bridge = WsBridge.get(serverId);
   const rows = await queryPendingRowsPage(c.env.DB, serverId, now, limit, cursor);
   const messages: CollabDeliverPayload[] = [];
   for (const row of rows) {
-    if (row.user_id !== userId) continue;
     const eligibility = await verifyPersistedRowDeliveryEligibility(c.env.DB, row, now);
     if (!eligibility.ok) continue;
-    messages.push(rowToCollabDeliverPayload(row));
+    const prepared = await prepareCollabDeliverPayload(
+      c.env.DB,
+      row,
+      eligibility,
+      bridge,
+      c.env.JWT_SIGNING_KEY,
+      now,
+    );
+    if (!prepared.ok) continue;
+    messages.push(prepared.payload);
   }
   const hasMore = rows.length === limit;
   const lastRawRow = rows[rows.length - 1];
@@ -2428,7 +2600,7 @@ collabRoutes.post('/messages/:messageId/ack', async (c) => {
   const { serverId, userId } = authResult.auth;
 
   const now = Date.now();
-  const targetCheck = await assertPrivateCollabServerEligible(c.env.DB, serverId, userId, 'target', now);
+  const targetCheck = await assertCollabDaemonActive(c.env.DB, serverId, userId);
   if (!targetCheck.ok) {
     return c.json({ error: targetCheck.error, message: targetCheck.message }, targetCheck.status);
   }

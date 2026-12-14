@@ -5997,7 +5997,7 @@
     },
     {
       "name": "collab_list_targets",
-      "description": "List private servers, sessions, and 5h/7d quota summaries (selfServer + peers); defaults to caller project.",
+      "description": "List owner/participant servers, sessions, and 5h/7d quotas (selfServer + peers); defaults to caller project.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -6070,7 +6070,7 @@
     },
     {
       "name": "collab_list_tasks",
-      "description": "List compact task summaries and check progress across private servers (default self+remote, caller project).",
+      "description": "List task summaries across owner/participant servers (default self+remote, caller project).",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -6141,7 +6141,7 @@
     },
     {
       "name": "collab_get_task",
-      "description": "Read full brief, checklist, audit & workspace for a private task (DB fallback offline).",
+      "description": "Read full brief, checklist, audit & workspace for an authorized task (DB fallback offline).",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -6168,7 +6168,7 @@
     },
     {
       "name": "collab_send",
-      "description": "Send a cross-machine message/delegation to an owned private non-shared FULL server.",
+      "description": "Send cross-machine message to an owner/participant FULL server session.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -6264,7 +6264,7 @@
     },
     {
       "name": "collab_session_history",
-      "description": "Read recent history from a session on a private non-shared FULL server (targetServer or targetServerId required).",
+      "description": "Read history from an owner/participant FULL server session (targetServer or targetServerId required).",
       "inputSchema": {
         "type": "object",
         "properties": {

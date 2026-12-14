@@ -18,6 +18,7 @@ import type { ContextNamespace } from '../../shared/context-types.js';
 import { scrubSensitiveQueryParams } from '../../shared/logging/redact.js';
 import { redactSensitiveText } from '../../shared/redact-secrets.js';
 import { createSendDispatchId, deterministicSendMessageId } from '../../shared/send-message-id.js';
+import { SHARED_MACHINE_AUTHORITY_FIELD } from '../../shared/shared-machine-authority.js';
 import { getContextStoreClient } from '../store/context-store-worker-client.js';
 import { getSession as defaultGetSession, listSessions as defaultListSessions, type SessionRecord } from '../store/session-store.js';
 import { LEGACY_DAEMON_LOCAL_USER_ID } from '../../shared/memory-namespace.js';
@@ -195,6 +196,14 @@ export function isValidCollabDeliverPayload(raw: unknown): raw is CollabDeliverP
     && typeof candidate.body === 'string' && candidate.body.length > 0
     && typeof candidate.createdAt === 'number' && Number.isFinite(candidate.createdAt)
     && typeof candidate.expiresAt === 'number' && Number.isFinite(candidate.expiresAt)
+    && (
+      candidate.sharedActor === undefined
+      || (Boolean(candidate.sharedActor) && typeof candidate.sharedActor === 'object' && !Array.isArray(candidate.sharedActor) && typeof candidate.sharedActor.actorUserId === 'string')
+    )
+    && (
+      candidate[SHARED_MACHINE_AUTHORITY_FIELD] === undefined
+      || (typeof candidate[SHARED_MACHINE_AUTHORITY_FIELD] === 'string' && candidate[SHARED_MACHINE_AUTHORITY_FIELD].trim().length > 0)
+    )
   );
 }
 
@@ -276,6 +285,10 @@ async function deliverInboundCollabPayloadDetailed(
       durableQueue: true,
       preserveExistingOnFull: true,
       messageOrigin: CHAT_MESSAGE_ORIGINS.AGENT,
+      ...(payload.sharedActor ? { sharedActor: payload.sharedActor } : {}),
+      ...(typeof payload[SHARED_MACHINE_AUTHORITY_FIELD] === 'string' && payload[SHARED_MACHINE_AUTHORITY_FIELD]
+        ? { [SHARED_MACHINE_AUTHORITY_FIELD]: payload[SHARED_MACHINE_AUTHORITY_FIELD] }
+        : {}),
       isAlreadyCommitted: () => seenStore.has(payload.messageId, now),
       onDurableReceipt: () => {
         seenStore.markSeen(payload.messageId, payload.expiresAt, now);

@@ -1,6 +1,7 @@
 import { createHash, randomBytes } from 'node:crypto';
 import type { Database } from '../db/client.js';
 import { resolveEffectiveShareCoverage } from '../db/tab-sharing.js';
+import { resolveServerMembershipRole } from '../security/authorization.js';
 import {
   isPrivateDeviceBlockedForActorOnSource,
   isSharedOrContributedServer,
@@ -42,6 +43,7 @@ export interface TurnAuthorityGrantRecord {
   ownerUserId: string;
   kind: 'owner' | 'participant';
   shareTarget?: ShareTarget;
+  accessOrigin?: 'share' | 'server-member';
   actionId: string;
   createdAt: number;
   lastUsedAt: number;
@@ -231,6 +233,7 @@ function mintTreeAuthorityGrant(input: {
   ownerUserId: string;
   kind: 'owner' | 'participant';
   shareTarget?: ShareTarget;
+  accessOrigin?: 'share' | 'server-member';
   actionId: string;
   now?: number;
 }): string {
@@ -250,6 +253,7 @@ function mintTreeAuthorityGrant(input: {
     ownerUserId: input.ownerUserId,
     kind: input.kind,
     ...(input.shareTarget ? { shareTarget: input.shareTarget } : {}),
+    ...(input.accessOrigin ? { accessOrigin: input.accessOrigin } : {}),
     actionId: input.actionId,
     createdAt: now,
     lastUsedAt: now,
@@ -459,6 +463,7 @@ export async function issueSharedMachineAuthorityForSession(
     actionId: string;
     signingKey?: string;
     now?: number;
+    accessOrigin?: 'share' | 'server-member';
     /** Optional synchronous pre-commit guard checked atomically right before replacing any live tree grant. */
     shouldCommit?: () => boolean;
   },
@@ -475,6 +480,7 @@ export async function issueSharedMachineAuthorityForSession(
     ownerUserId: '',
     kind: 'participant',
     shareTarget: input.shareTarget,
+    ...(input.accessOrigin ? { accessOrigin: input.accessOrigin } : {}),
     actionId: input.actionId,
     now: input.now,
   });
@@ -766,14 +772,26 @@ export async function resolveSharedMachineAuthority(
     || !targetCoversBinding(shareTarget, grant.sessionName, binding)) {
     return invalidAuthorityDecision('permission_denied');
   }
-  const coverage = await resolveEffectiveShareCoverage(db, {
-    userId: grant.actorUserId,
-    target: shareTarget,
-    now,
-  });
-  if (!coverage || coverage.effectiveRole !== 'participant') {
-    deleteGrantByHash(tokenHash);
-    return invalidAuthorityDecision('permission_denied');
+  if (grant.accessOrigin === 'server-member') {
+    if (shareTarget.kind !== 'server') {
+      deleteGrantByHash(tokenHash);
+      return invalidAuthorityDecision('permission_denied');
+    }
+    const role = await resolveServerMembershipRole(db, shareTarget.serverId, grant.actorUserId);
+    if (role !== 'admin' && role !== 'member') {
+      deleteGrantByHash(tokenHash);
+      return invalidAuthorityDecision('permission_denied');
+    }
+  } else {
+    const coverage = await resolveEffectiveShareCoverage(db, {
+      userId: grant.actorUserId,
+      target: shareTarget,
+      now,
+    });
+    if (!coverage || coverage.effectiveRole !== 'participant') {
+      deleteGrantByHash(tokenHash);
+      return invalidAuthorityDecision('permission_denied');
+    }
   }
   if (!confirmAndSlideLocalGrantRecord(tokenHash, grant, now)) {
     return invalidAuthorityDecision('turn_authority_invalidated');

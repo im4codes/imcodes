@@ -23,6 +23,21 @@ import { SERVER_ID_HEADER } from '../../shared/http-header-names.js';
 import { NODE_ROLE } from '../../shared/remote-exec.js';
 import { COLLAB_ERRORS, COLLAB_LIMITS, COLLAB_WS_MSG } from '../../shared/cross-server-collab.js';
 import { TASK_PAIR_BRIEF_ERROR, TASK_PAIR_BRIEF_MSG } from '../../shared/task-pair-brief.js';
+import {
+  AUTHORITY_DENIAL_HEADER,
+  SHARED_HOST_DAEMON_AUTHORITY_REQUIRED_REASON,
+  SHARED_MACHINE_AUTHORITY_FIELD,
+  SHARED_MACHINE_AUTHORITY_HEADER,
+  TURN_AUTHORITY_INVALIDATED_REASON,
+  TURN_AUTHORITY_REVOKE_CAPABILITY_V1,
+} from '../../shared/shared-machine-authority.js';
+import {
+  clearTurnAuthorityGrantsForTests,
+  issueOwnerMachineAuthorityForSession,
+  issueSharedMachineAuthorityForSession,
+  resolveSharedMachineAuthority,
+  revokeTurnAuthorityGrantByToken,
+} from '../src/share/shared-machine-authority.js';
 
 interface ServerRow {
   id: string;
@@ -33,6 +48,7 @@ interface ServerRow {
   token_hash: string;
   node_role: string | null;
   revoked_at: number | null;
+  cli_control_enabled?: boolean;
   status: string;
   last_heartbeat_at: number | null;
   created_at: number;
@@ -129,24 +145,157 @@ function makeCollabTestEnv() {
   const subSessions: SubSessionRow[] = [];
   const tasks: TaskRow[] = [];
   const messages = new Map<string, CollabRow>();
-  const serverShares: Array<{ server_id: string; expires_at: number | null }> = [];
-  const sessionShares: Array<{ server_id: string; expires_at: number | null }> = [];
-  const subSessionShares: Array<{ server_id: string; expires_at: number | null }> = [];
-  const machineGroupTeams: Array<{ server_id: string; user_id: string; owner_user_id: string }> = [];
+  const serverShares: Array<{
+    id?: string;
+    server_id: string;
+    target_user_id?: string;
+    role?: 'viewer' | 'participant';
+    created_at?: number;
+    expires_at: number | null;
+    revoked_at?: number | null;
+  }> = [];
+  const sessionShares: Array<{
+    id?: string;
+    server_id: string;
+    session_name?: string;
+    target_user_id?: string;
+    role?: 'viewer' | 'participant';
+    created_at?: number;
+    expires_at: number | null;
+    revoked_at?: number | null;
+  }> = [];
+  const subSessionShares: Array<{
+    id?: string;
+    server_id: string;
+    sub_session_id?: string;
+    target_user_id?: string;
+    role?: 'viewer' | 'participant';
+    created_at?: number;
+    expires_at: number | null;
+    revoked_at?: number | null;
+  }> = [];
+  const machineGroupTeams: Array<{
+    server_id: string;
+    team_id?: string;
+    user_id: string;
+    owner_user_id: string;
+    role?: 'owner' | 'admin' | 'member';
+  }> = [];
+  const users = new Map<string, { id: string; status: string; display_name?: string | null; username?: string | null }>();
   const notifyQueries: Array<{ channel: string; payload: string }> = [];
   const quotaDbWrites: Array<{ table: 'sessions' | 'sub_sessions'; serverId: string; keys: string[] }> = [];
+  const getUserStatus = (id: string): string => users.get(id)?.status ?? 'active';
+  const isShareRowActive = (r: { expires_at: number | null; revoked_at?: number | null }, now: number): boolean => (
+    r.revoked_at == null && (r.expires_at === null || r.expires_at > now)
+  );
+  const toDbShareRow = (
+    kind: 'server' | 'main' | 'subsession',
+    idx: number,
+    r: {
+      id?: string;
+      server_id: string;
+      session_name?: string;
+      sub_session_id?: string;
+      target_user_id?: string;
+      role?: 'viewer' | 'participant';
+      created_at?: number;
+      expires_at: number | null;
+      revoked_at?: number | null;
+    },
+  ) => ({
+    target_kind: kind,
+    id: r.id ?? `${kind}-shr-${idx}`,
+    server_id: r.server_id,
+    session_name: kind === 'main' ? (r.session_name ?? 'deck_codedeck_brain') : null,
+    sub_session_id: kind === 'subsession' ? (r.sub_session_id ?? 'sub1') : null,
+    target_user_id: r.target_user_id ?? 'user-2',
+    role: r.role ?? 'participant',
+    created_by: 'user-1',
+    created_at: r.created_at ?? idx + 1,
+    updated_at: r.created_at ?? idx + 1,
+    expires_at: r.expires_at,
+    revoked_at: r.revoked_at ?? null,
+  });
 
   const db: Database = {
     query: async <T = unknown>(sql: string, params: unknown[] = []): Promise<T[]> => {
+      if (sql.includes('FROM server_shares ss') && sql.includes('AS shared')) {
+        const [serverId, userId, now] = params as [string, string, number];
+        const s = servers.get(serverId);
+        const shared = Boolean(
+          s && s.user_id !== userId
+          && serverShares.some((r) => r.server_id === serverId && (r.target_user_id ?? 'user-2') === userId && isShareRowActive(r, now)),
+        );
+        return [{ shared }] as T[];
+      }
       if (sql.includes('AS shared') && sql.includes('server_shares')) {
         const [serverId, now] = params as [string, number];
         const shared = (
-          serverShares.some((r) => r.server_id === serverId && (r.expires_at === null || r.expires_at > now))
-          || sessionShares.some((r) => r.server_id === serverId && (r.expires_at === null || r.expires_at > now))
-          || subSessionShares.some((r) => r.server_id === serverId && (r.expires_at === null || r.expires_at > now))
+          serverShares.some((r) => r.server_id === serverId && isShareRowActive(r, now))
+          || sessionShares.some((r) => r.server_id === serverId && isShareRowActive(r, now))
+          || subSessionShares.some((r) => r.server_id === serverId && isShareRowActive(r, now))
           || machineGroupTeams.some((r) => r.server_id === serverId && r.user_id !== r.owner_user_id)
         );
         return [{ shared }] as T[];
+      }
+      if (sql.includes('UNION ALL') && sql.includes('server_shares') && sql.includes('target_user_id = $2')) {
+        const [now, userId] = params as [number, string];
+        const out = [
+          ...serverShares.map((r, i) => toDbShareRow('server', i, r)),
+          ...sessionShares.map((r, i) => toDbShareRow('main', i, r)),
+          ...subSessionShares.map((r, i) => toDbShareRow('subsession', i, r)),
+        ].filter((r) => r.target_user_id === userId && isShareRowActive(r, now));
+        return out.sort((a, b) => a.created_at - b.created_at) as T[];
+      }
+      if (sql.includes('FROM server_shares') && sql.includes('target_user_id = $2')) {
+        const [now, userId, serverId] = params as [number, string, string];
+        return serverShares
+          .map((r, i) => toDbShareRow('server', i, r))
+          .filter((r) => r.server_id === serverId && r.target_user_id === userId && isShareRowActive(r, now)) as T[];
+      }
+      if (sql.includes('FROM session_shares') && sql.includes('target_user_id = $2')) {
+        const [now, userId, serverId, sessionName] = params as [number, string, string, string];
+        return sessionShares
+          .map((r, i) => toDbShareRow('main', i, r))
+          .filter((r) => r.server_id === serverId && r.session_name === sessionName && r.target_user_id === userId && isShareRowActive(r, now)) as T[];
+      }
+      if (sql.includes('FROM sub_session_shares') && sql.includes('target_user_id = $2')) {
+        const [now, userId, serverId, subSessionId] = params as [number, string, string, string];
+        return subSessionShares
+          .map((r, i) => toDbShareRow('subsession', i, r))
+          .filter((r) => r.server_id === serverId && r.sub_session_id === subSessionId && r.target_user_id === userId && isShareRowActive(r, now)) as T[];
+      }
+      if (sql.includes('FROM team_members tm')) {
+        const [userId] = params as [string];
+        const seen = new Set<string>();
+        const rows: Array<{ team_id: string; role: string; name: string }> = [];
+        for (const entry of machineGroupTeams) {
+          if (entry.user_id !== userId) continue;
+          const tid = entry.team_id ?? `team-${entry.server_id}`;
+          if (seen.has(tid)) continue;
+          seen.add(tid);
+          rows.push({ team_id: tid, role: entry.role ?? 'member', name: tid });
+        }
+        return rows as T[];
+      }
+      if (sql.includes('JOIN machine_groups mg') && sql.includes('mg.team_id = ANY')) {
+        const [teamIdsRaw, excludedRole] = params as [string[], string];
+        const teamIds = new Set(teamIdsRaw ?? []);
+        const matchedIds = new Set(
+          machineGroupTeams
+            .filter((entry) => teamIds.has(entry.team_id ?? `team-${entry.server_id}`))
+            .map((entry) => entry.server_id),
+        );
+        return [...servers.values()]
+          .filter((s) => matchedIds.has(s.id) && s.revoked_at == null && s.node_role !== excludedRole)
+          .sort((a, b) => a.created_at - b.created_at) as T[];
+      }
+      if (sql.includes('FROM servers') && sql.includes('WHERE id = ANY($1::text[])')) {
+        const [idsRaw, excludedRole] = params as [string[], string];
+        const ids = new Set(idsRaw ?? []);
+        return [...servers.values()]
+          .filter((s) => ids.has(s.id) && s.revoked_at == null && s.node_role !== excludedRole)
+          .sort((a, b) => a.created_at - b.created_at) as T[];
       }
       if (sql.includes('FROM servers') && sql.includes('ORDER BY created_at ASC')) {
         const [userId, excludedRole] = params as [string, string];
@@ -280,6 +429,32 @@ function makeCollabTestEnv() {
       return [] as T[];
     },
     queryOne: async <T = unknown>(sql: string, params: unknown[] = []): Promise<T | null> => {
+      if (/select status, sessions_valid_after(?:,\s*password_must_change)? from users where id = \$1/i.test(sql.replace(/\s+/g, ' '))) {
+        const [uid] = params as [string];
+        return { status: getUserStatus(uid), sessions_valid_after: 0, password_must_change: false } as unknown as T;
+      }
+      if (sql.includes('SELECT display_name, username FROM users WHERE id = $1')) {
+        const [uid] = params as [string];
+        const u = users.get(uid);
+        return { display_name: u?.display_name ?? null, username: u?.username ?? uid } as unknown as T;
+      }
+      if (sql.includes('SELECT EXISTS (SELECT 1 FROM servers WHERE id = $1) AS exists')) {
+        const [id] = params as [string];
+        return { exists: servers.has(id) } as unknown as T;
+      }
+      if (sql.includes('SELECT EXISTS (SELECT 1 FROM sessions WHERE server_id = $1 AND name = $2) AS exists')) {
+        const [sid, name] = params as [string, string];
+        return { exists: sessions.some((s) => s.server_id === sid && s.name === name) } as unknown as T;
+      }
+      if (sql.includes('SELECT EXISTS (SELECT 1 FROM sub_sessions WHERE server_id = $1 AND id = $2 AND closed_at IS NULL) AS exists')) {
+        const [sid, subId] = params as [string, string];
+        return { exists: subSessions.some((s) => s.server_id === sid && s.id === subId && s.closed_at == null) } as unknown as T;
+      }
+      if (sql.includes('SELECT project_name FROM sessions WHERE server_id = $1 AND name = $2 LIMIT 1')) {
+        const [sid, name] = params as [string, string];
+        const s = sessions.find((row) => row.server_id === sid && row.name === name);
+        return (s ? { project_name: s.project_name } : null) as T | null;
+      }
       const active = activeUserAnswer(sql);
       if (active) return active as unknown as T;
 
@@ -288,7 +463,7 @@ function makeCollabTestEnv() {
         const s = servers.get(id);
         if (!s || s.token_hash !== tokenHash) return null;
         return {
-          owner_status: 'active',
+          owner_status: getUserStatus(s.user_id),
           id: s.id,
           token_hash: s.token_hash,
           user_id: s.user_id,
@@ -302,7 +477,7 @@ function makeCollabTestEnv() {
         const s = [...servers.values()].find((candidate) => candidate.token_hash === tokenHash);
         if (!s) return null;
         return {
-          owner_status: 'active',
+          owner_status: getUserStatus(s.user_id),
           id: s.id,
           token_hash: s.token_hash,
           user_id: s.user_id,
@@ -311,25 +486,47 @@ function makeCollabTestEnv() {
           revoked_at: s.revoked_at,
         } as T;
       }
+      if (sql.includes('FROM servers s') && sql.includes('LEFT JOIN users u ON u.id = $2')) {
+        const [id, actorId] = params as [string, string];
+        const s = servers.get(id);
+        return (s ? { user_id: s.user_id, user_status: getUserStatus(actorId) } : null) as T | null;
+      }
+      if (sql.includes('FROM servers s') && sql.includes('JOIN users u ON u.id = s.user_id')) {
+        const [id] = params as [string];
+        const s = servers.get(id);
+        return (s ? { ...s, cli_control_enabled: s.cli_control_enabled === true, owner_status: getUserStatus(s.user_id), node_role: s.node_role ?? NODE_ROLE.FULL } : null) as T | null;
+      }
+      if (sql.includes('AS owner_status') && sql.includes('AS actor_status') && sql.includes('FROM servers WHERE id = $1')) {
+        const [id, actorId] = params as [string, string];
+        const s = servers.get(id);
+        return (s ? { user_id: s.user_id, owner_status: getUserStatus(s.user_id), actor_status: getUserStatus(actorId) } : null) as T | null;
+      }
       if (sql.includes('FROM servers') && sql.includes('WHERE id = $1')) {
         const [id] = params as [string];
         const s = servers.get(id);
-        return (s ? { ...s, owner_status: 'active', node_role: s.node_role ?? NODE_ROLE.FULL } : null) as T | null;
+        return (s ? { ...s, owner_status: getUserStatus(s.user_id), node_role: s.node_role ?? NODE_ROLE.FULL } : null) as T | null;
       }
       if (sql.includes('FROM server_shares')) {
         const [serverId, now] = params as [string, number];
-        const hit = serverShares.some((r) => r.server_id === serverId && (r.expires_at === null || r.expires_at > now));
+        const hit = serverShares.some((r) => r.server_id === serverId && isShareRowActive(r, now));
         return (hit ? { '?column?': 1 } : null) as T | null;
       }
       if (sql.includes('FROM session_shares')) {
         const [serverId, now] = params as [string, number];
-        const hit = sessionShares.some((r) => r.server_id === serverId && (r.expires_at === null || r.expires_at > now));
+        const hit = sessionShares.some((r) => r.server_id === serverId && isShareRowActive(r, now));
         return (hit ? { '?column?': 1 } : null) as T | null;
       }
       if (sql.includes('FROM sub_session_shares')) {
         const [serverId, now] = params as [string, number];
-        const hit = subSessionShares.some((r) => r.server_id === serverId && (r.expires_at === null || r.expires_at > now));
+        const hit = subSessionShares.some((r) => r.server_id === serverId && isShareRowActive(r, now));
         return (hit ? { '?column?': 1 } : null) as T | null;
+      }
+      if (sql.includes('FROM machine_groups mg') && sql.includes('JOIN team_members tm')) {
+        const [serverId, userId] = params as [string, string];
+        const hits = machineGroupTeams.filter((r) => r.server_id === serverId && r.user_id === userId);
+        if (hits.length === 0) return null;
+        const best = hits.some((h) => h.role === 'owner') ? 'owner' : hits.some((h) => h.role === 'admin') ? 'admin' : 'member';
+        return { role: best } as T;
       }
       if (sql.includes('FROM machine_groups')) {
         const [serverId] = params as [string];
@@ -387,7 +584,11 @@ function makeCollabTestEnv() {
         ];
         if (idempotency_key !== null) {
           for (const existing of messages.values()) {
-            if (existing.from_server_id === from_server_id && existing.idempotency_key === idempotency_key) {
+            if (
+              existing.from_server_id === from_server_id
+              && existing.user_id === user_id
+              && existing.idempotency_key === idempotency_key
+            ) {
               return null;
             }
           }
@@ -414,6 +615,15 @@ function makeCollabTestEnv() {
         };
         messages.set(id, row);
         return row as T;
+      }
+      if (sql.includes('FROM cross_server_collab_messages') && sql.includes('idempotency_key = $3')) {
+        const [fromServerId, userId, key] = params as [string, string, string];
+        for (const row of messages.values()) {
+          if (row.from_server_id === fromServerId && row.user_id === userId && row.idempotency_key === key) {
+            return row as T;
+          }
+        }
+        return null;
       }
       if (sql.includes('FROM cross_server_collab_messages') && sql.includes('idempotency_key = $2')) {
         const [fromServerId, key] = params as [string, string];
@@ -465,6 +675,7 @@ function makeCollabTestEnv() {
     sessionShares,
     subSessionShares,
     machineGroupTeams,
+    users,
     notifyQueries,
     quotaDbWrites,
   };
@@ -486,6 +697,7 @@ describe('cross-server collaboration routes and guards', () => {
   });
 
   afterEach(() => {
+    clearTurnAuthorityGrantsForTests();
     cancelCollabDeliveryRetriesForTests();
     setCollabDeliveryRetryDelaysForTests(null);
     setCollabHistoryTimeoutForTests(null);
@@ -503,6 +715,7 @@ describe('cross-server collaboration routes and guards', () => {
       token?: string;
       nodeRole?: string | null;
       revokedAt?: number | null;
+      cliControlEnabled?: boolean;
       status?: string;
       heartbeatAt?: number | null;
     },
@@ -517,6 +730,7 @@ describe('cross-server collaboration routes and guards', () => {
       token_hash: sha256Hex(token),
       node_role: opts.nodeRole ?? null,
       revoked_at: opts.revokedAt ?? null,
+      ...(opts.cliControlEnabled !== undefined ? { cli_control_enabled: opts.cliControlEnabled } : {}),
       status: opts.status ?? 'online',
       last_heartbeat_at: opts.heartbeatAt ?? Date.now(),
       created_at: ctx.servers.size + 1,
@@ -529,6 +743,7 @@ describe('cross-server collaboration routes and guards', () => {
     ctx: ReturnType<typeof makeCollabTestEnv>,
     serverId: string,
     token: string,
+    opts?: { capabilities?: string[] },
   ): Promise<{
     sent: Array<Record<string, unknown>>;
     close: () => void;
@@ -556,6 +771,16 @@ describe('cross-server collaboration routes and guards', () => {
     fakeWs.emit('message', JSON.stringify({ type: 'auth', serverId, token }));
     for (let i = 0; i < 6; i += 1) await new Promise((r) => process.nextTick(r));
     await new Promise((r) => setImmediate(r));
+    if (opts?.capabilities && opts.capabilities.length > 0) {
+      fakeWs.emit('message', JSON.stringify({
+        type: 'daemon.hello',
+        daemonId: serverId,
+        helloEpoch: 1,
+        sentAt: Date.now(),
+        capabilities: opts.capabilities,
+      }));
+      await new Promise((r) => setImmediate(r));
+    }
     return {
       sent,
       close: () => fakeWs.close(),
@@ -797,31 +1022,31 @@ describe('cross-server collaboration routes and guards', () => {
     expect(allTasksJson.tasks.map((t) => t.taskId)).toEqual(['tsk_billing', 'tsk_open_1', 'tsk_done_1']);
   });
 
-  it('strictly refuses every share boundary (server_shares, session_shares, sub_session_shares, multi-user machine_groups) on both source and target', async () => {
+  it('allows owner across own shared servers while refusing shared source hosts lacking turn authority or Host CLI control', async () => {
     const shareKinds: Array<{
       name: string;
       attach: (ctx: ReturnType<typeof makeCollabTestEnv>, serverId: string) => void;
     }> = [
       {
         name: 'server_shares',
-        attach: (ctx, serverId) => ctx.serverShares.push({ server_id: serverId, expires_at: null }),
+        attach: (ctx, serverId) => ctx.serverShares.push({ server_id: serverId, target_user_id: 'user-2', role: 'participant', expires_at: null }),
       },
       {
         name: 'session_shares',
-        attach: (ctx, serverId) => ctx.sessionShares.push({ server_id: serverId, expires_at: Date.now() + 60_000 }),
+        attach: (ctx, serverId) => ctx.sessionShares.push({ server_id: serverId, session_name: 'deck_codedeck_brain', target_user_id: 'user-2', role: 'participant', expires_at: Date.now() + 60_000 }),
       },
       {
         name: 'sub_session_shares',
-        attach: (ctx, serverId) => ctx.subSessionShares.push({ server_id: serverId, expires_at: null }),
+        attach: (ctx, serverId) => ctx.subSessionShares.push({ server_id: serverId, sub_session_id: 'sub1', target_user_id: 'user-2', role: 'participant', expires_at: null }),
       },
       {
         name: 'multi-user machine_groups',
-        attach: (ctx, serverId) => ctx.machineGroupTeams.push({ server_id: serverId, user_id: 'user-2', owner_user_id: 'user-1' }),
+        attach: (ctx, serverId) => ctx.machineGroupTeams.push({ server_id: serverId, team_id: `team-${serverId}`, user_id: 'user-2', owner_user_id: 'user-1', role: 'member' }),
       },
     ];
 
     for (const shareCase of shareKinds) {
-      // Case A: target server is shared -> excluded from discovery & 403 on send & blocked from drain
+      // Case A: owner retains access to their own target server even when that target has shares/team grants:
       {
         const ctx = makeCollabTestEnv();
         const tokSrc = registerServer(ctx, { id: 'srv-src', name: 'laptop' });
@@ -844,20 +1069,19 @@ describe('cross-server collaboration routes and guards', () => {
           headers: daemonHeaders('srv-src', tokSrc),
         });
         expect(listRes.status).toBe(200);
-        const listJson = await listRes.json() as { servers: unknown[] };
-        expect(listJson.servers).toHaveLength(0);
+        const listJson = await listRes.json() as { servers: Array<{ serverId: string }> };
+        expect(listJson.servers.map((s) => s.serverId)).toEqual(['srv-shared-tgt']);
 
         const sendRes = await app.request('/api/collab/messages', {
           method: 'POST',
           headers: daemonHeaders('srv-src', tokSrc),
           body: JSON.stringify({ targetServer: 'srv-shared-tgt', message: `test ${shareCase.name}` }),
         });
-        expect(sendRes.status, `${shareCase.name} target send status`).toBe(403);
-        const sendJson = await sendRes.json() as { error: string };
-        expect(sendJson.error).toBe(COLLAB_ERRORS.TARGET_SHARED_BLOCKED);
+        expect(sendRes.status, `${shareCase.name} owner send status`).toBe(201);
       }
 
-      // Case B: source server is shared -> refused 403 on targets, tasks, send, pending, ack
+      // Case B: shared source host WITHOUT turn authority & WITHOUT cli_control_enabled is refused 403 on caller RPCs,
+      // while daemon queue drain (/messages/pending, /ack) on that server remains functional:
       {
         const ctx = makeCollabTestEnv();
         const tokSharedSrc = registerServer(ctx, { id: 'srv-shared-src', name: 'shared-src' });
@@ -879,8 +1103,8 @@ describe('cross-server collaboration routes and guards', () => {
         for (const [method, url, payload] of [
           ['GET', '/api/collab/targets', undefined],
           ['GET', '/api/collab/tasks', undefined],
-          ['GET', '/api/collab/messages/pending', undefined],
-          ['POST', '/api/collab/messages/msg-1/ack', undefined],
+          ['GET', '/api/collab/task?taskId=tsk_1', undefined],
+          ['GET', '/api/collab/session-history?targetServer=srv-priv-tgt', undefined],
           ['POST', '/api/collab/messages', { targetServer: 'srv-priv-tgt', message: 'hello' }],
         ] as const) {
           const res = await app.request(url, {
@@ -889,13 +1113,20 @@ describe('cross-server collaboration routes and guards', () => {
             ...(payload ? { body: JSON.stringify(payload) } : {}),
           });
           expect(res.status, `${shareCase.name} source ${method} ${url}`).toBe(403);
-          const json = await res.json() as { error: string };
-          expect(json.error).toBe(
-            url.includes('/messages/') || url.endsWith('/pending')
-              ? COLLAB_ERRORS.TARGET_SHARED_BLOCKED
-              : COLLAB_ERRORS.SOURCE_SHARED_BLOCKED,
-          );
+          const json = await res.json() as { error: string; reason?: string };
+          expect(json.error).toBe(COLLAB_ERRORS.SOURCE_SHARED_BLOCKED);
+          expect(json.reason).toBe(SHARED_HOST_DAEMON_AUTHORITY_REQUIRED_REASON);
         }
+
+        const pendingRes = await app.request('/api/collab/messages/pending', {
+          headers: daemonHeaders('srv-shared-src', tokSharedSrc),
+        });
+        expect(pendingRes.status).toBe(200);
+        const ackRes = await app.request('/api/collab/messages/msg-1/ack', {
+          method: 'POST',
+          headers: daemonHeaders('srv-shared-src', tokSharedSrc),
+        });
+        expect(ackRes.status).toBe(404);
       }
     }
   });
@@ -1335,8 +1566,8 @@ describe('cross-server collaboration routes and guards', () => {
         body: JSON.stringify({ targetServer: 'srv-tgt', targetSession: 'deck_codedeck_brain', message: `eligible-${i}` }),
       });
     }
-    // Share srv-src-2 so its 2 head rows become ineligible BEFORE reconnect/drain!
-    ctx.serverShares.push({ server_id: 'srv-src-2', expires_at: null });
+    // Revoke srv-src-2 so its 2 head rows become ineligible BEFORE reconnect/drain!
+    ctx.servers.get('srv-src-2')!.revoked_at = monotonicTs;
 
     // Page 1 (limit=2): returns 0 eligible messages (both filtered), yet hasMore=true and nextCursor advances past filtered head!
     const page1 = await (await app.request('/api/collab/messages/pending?limit=2', {
@@ -1371,14 +1602,15 @@ describe('cross-server collaboration routes and guards', () => {
     expect(deliveredBodies).toEqual(expect.arrayContaining(['eligible-0', 'eligible-1', 'eligible-2']));
     expect(deliveredBodies).not.toContain('filtered-head-0');
 
-    // P0 #1: If persisted row user_id != target.user_id OR target became shared, deliverPendingCollabMessageOnPod refuses:
+    // P0 #1: If persisted row user_id lacks target permission OR share revoked, deliverPendingCollabMessageOnPod refuses,
+    // while owner's own row remains deliverable even when target is shared:
     const eligibleRow = [...ctx.messages.values()].find((m) => m.body === 'eligible-0')!;
     const tamperedRow = { ...eligibleRow, id: 'msg-user-mismatch', user_id: 'user-other' };
     ctx.messages.set('msg-user-mismatch', tamperedRow);
     expect(await deliverPendingCollabMessageOnPod(ctx.env.DB, 'msg-user-mismatch', 'srv-tgt')).toBe(false);
 
-    ctx.serverShares.push({ server_id: 'srv-tgt', expires_at: null });
-    expect(await deliverPendingCollabMessageOnPod(ctx.env.DB, eligibleRow.id, 'srv-tgt')).toBe(false);
+    ctx.serverShares.push({ server_id: 'srv-tgt', target_user_id: 'user-2', role: 'participant', expires_at: null });
+    expect(await deliverPendingCollabMessageOnPod(ctx.env.DB, eligibleRow.id, 'srv-tgt')).toBe(true);
   });
 
   it('checks real DB session role/label before replyToSession, retries transient online delivery failure, and continues drain past maxPages', async () => {
@@ -1754,26 +1986,67 @@ describe('cross-server collaboration routes and guards', () => {
     });
     expect(mismatchRes.status).toBe(400);
 
-    // Reject shared target (server_shares, session_shares, sub_session_shares, machine_groups):
-    const sharedTgtRes = await app.request('/api/collab/session-history?targetServer=srv-shared', {
+    // Owner may read their own shared server, while unauthorized viewer/sub_session_shares/controlled/other users are refused:
+    tgtConn.sent.length = 0;
+    const offlineSharedResPromise = app.request('/api/collab/session-history?targetServer=srv-tgt&targetSession=deck_codedeck_brain', {
       headers: daemonHeaders('srv-src', tokSrc),
     });
-    expect(sharedTgtRes.status).toBe(403);
-    expect(await sharedTgtRes.json()).toMatchObject({ error: COLLAB_ERRORS.TARGET_SHARED_BLOCKED });
+    let ownerShareFrame: Record<string, unknown> | undefined;
+    await vi.waitFor(() => {
+      ownerShareFrame = tgtConn.sent.find((f) => f.type === COLLAB_WS_MSG.HISTORY_REQUEST);
+      expect(ownerShareFrame).toBeDefined();
+    }, { timeout: 2_000 });
+    tgtConn.emitRaw({
+      type: COLLAB_WS_MSG.HISTORY_RESPONSE,
+      correlationId: ownerShareFrame!.correlationId,
+      ok: true,
+      kind: 'text',
+      sessionName: 'deck_codedeck_brain',
+      messages: [{ role: 'assistant', text: 'Owner ok on shared', ts: 300 }],
+      truncated: false,
+    });
+    expect((await offlineSharedResPromise).status).toBe(200);
+    ctx.serverShares.push({ server_id: 'srv-tgt', target_user_id: 'user-2', role: 'viewer', expires_at: null });
+    ctx.sessions.push({
+      server_id: 'srv-src',
+      name: 'deck_codedeck_brain',
+      project_name: 'codedeck',
+      project_dir: '/repo/codedeck',
+      label: 'Brain',
+      role: 'brain',
+      agent_type: 'claude-code',
+      state: 'idle',
+      created_at: 1,
+    });
+    const viewerAuth = await issueSharedMachineAuthorityForSession(ctx.env.DB, {
+      actorUserId: 'user-2',
+      sourceServerId: 'srv-src',
+      sessionName: 'deck_codedeck_brain',
+      shareTarget: { kind: 'main', serverId: 'srv-src', sessionName: 'deck_codedeck_brain' },
+      actionId: 'act-viewer-test',
+    });
+    // Wait: user-2 needs a participant share on srv-src to even hold a valid participant authority on srv-src!
+    ctx.sessionShares.push({ server_id: 'srv-src', session_name: 'deck_codedeck_brain', target_user_id: 'user-2', role: 'participant', expires_at: null });
+    const partOnSrcAuth = await issueSharedMachineAuthorityForSession(ctx.env.DB, {
+      actorUserId: 'user-2',
+      sourceServerId: 'srv-src',
+      sessionName: 'deck_codedeck_brain',
+      shareTarget: { kind: 'main', serverId: 'srv-src', sessionName: 'deck_codedeck_brain' },
+      actionId: 'act-viewer-test-2',
+    });
+    expect(viewerAuth).toBeTruthy();
+    expect(partOnSrcAuth).toBeTruthy();
+    // Viewer-only token minted before share check is still rejected fail-closed at verification time (403):
+    expect((await app.request('/api/collab/session-history?targetServer=srv-tgt', {
+      headers: { ...daemonHeaders('srv-src', tokSrc), [SHARED_MACHINE_AUTHORITY_HEADER]: viewerAuth! },
+    })).status).toBe(403);
+    expect((await app.request('/api/collab/session-history?targetServer=srv-tgt', {
+      headers: { ...daemonHeaders('srv-src', tokSrc), [SHARED_MACHINE_AUTHORITY_HEADER]: partOnSrcAuth! },
+    })).status).toBe(403);
+    ctx.sessionShares.pop();
+    ctx.serverShares.pop();
 
-    ctx.sessionShares.push({ server_id: 'srv-tgt', expires_at: null });
-    expect((await app.request('/api/collab/session-history?targetServer=srv-tgt', { headers: daemonHeaders('srv-src', tokSrc) })).status).toBe(403);
-    ctx.sessionShares.length = 0;
-
-    ctx.subSessionShares.push({ server_id: 'srv-tgt', expires_at: null });
-    expect((await app.request('/api/collab/session-history?targetServer=srv-tgt', { headers: daemonHeaders('srv-src', tokSrc) })).status).toBe(403);
-    ctx.subSessionShares.length = 0;
-
-    ctx.machineGroupTeams.push({ server_id: 'srv-tgt', user_id: 'member-2', owner_user_id: 'user-1' });
-    expect((await app.request('/api/collab/session-history?targetServer=srv-tgt', { headers: daemonHeaders('srv-src', tokSrc) })).status).toBe(403);
-    ctx.machineGroupTeams.length = 0;
-
-    // Reject shared/controlled source daemon and cross-user/controlled targets:
+    // Reject shared source lacking authority/CLI control, controlled nodes, other users, and offline targets:
     expect((await app.request('/api/collab/session-history?targetServer=srv-tgt', { headers: daemonHeaders('srv-shared', tokShared) })).status).toBe(403);
     expect((await app.request('/api/collab/session-history?targetServer=srv-tgt', { headers: daemonHeaders('srv-ctrl', tokCtrl) })).status).toBe(403);
     expect((await app.request('/api/collab/session-history?targetServer=srv-ctrl', { headers: daemonHeaders('srv-src', tokSrc) })).status).toBe(403);
@@ -1924,16 +2197,40 @@ describe('cross-server collaboration routes and guards', () => {
     const app = buildApp(ctx.env);
     const tgtConn = await attachMockDaemonBridge(ctx, 'srv-tgt', tokTgt);
 
-    // Case A: target server becomes shared while history RPC is in flight -> 403, history withheld:
+    // Case A: participant share on target is downgraded/revoked while history RPC is in flight -> 403, history withheld:
+    ctx.sessions.push({
+      server_id: 'srv-src',
+      name: 'deck_codedeck_brain',
+      project_name: 'codedeck',
+      project_dir: '/repo/codedeck',
+      label: 'Brain',
+      role: 'brain',
+      agent_type: 'claude-code',
+      state: 'idle',
+      created_at: 1,
+    });
+    ctx.serverShares.push({ server_id: 'srv-src', target_user_id: 'user-2', role: 'participant', expires_at: null });
+    ctx.serverShares.push({ server_id: 'srv-tgt', target_user_id: 'user-2', role: 'participant', expires_at: null });
+    const partHistAuth = await issueSharedMachineAuthorityForSession(ctx.env.DB, {
+      actorUserId: 'user-2',
+      sourceServerId: 'srv-src',
+      sessionName: 'deck_codedeck_brain',
+      shareTarget: { kind: 'server', serverId: 'srv-src' },
+      actionId: 'act-hist-inflight',
+    });
     const tgtSharePromise = app.request('/api/collab/session-history?targetServerId=srv-tgt&serverId=srv-tgt', {
-      headers: daemonHeaders('srv-src', tokSrc),
+      headers: { ...daemonHeaders('srv-src', tokSrc), [SHARED_MACHINE_AUTHORITY_HEADER]: partHistAuth! },
     });
     let frameA: Record<string, unknown> | undefined;
     await vi.waitFor(() => {
       frameA = tgtConn.sent.find((f) => f.type === COLLAB_WS_MSG.HISTORY_REQUEST);
       expect(frameA).toBeDefined();
     }, { timeout: 2_000 });
-    ctx.serverShares.push({ server_id: 'srv-tgt', expires_at: null });
+    ctx.sessionShares.push({ server_id: 'srv-tgt', session_name: 'deck_codedeck_brain', target_user_id: 'user-2', role: 'viewer', expires_at: null });
+    ctx.serverShares.splice(
+      ctx.serverShares.findIndex((s) => s.server_id === 'srv-tgt' && s.target_user_id === 'user-2'),
+      1,
+    );
     tgtConn.emitRaw({
       type: COLLAB_WS_MSG.HISTORY_RESPONSE,
       correlationId: frameA!.correlationId,
@@ -1945,9 +2242,10 @@ describe('cross-server collaboration routes and guards', () => {
     const tgtShareRes = await tgtSharePromise;
     expect(tgtShareRes.status).toBe(403);
     const tgtShareText = await tgtShareRes.text();
-    expect(tgtShareText).toContain(COLLAB_ERRORS.TARGET_SHARED_BLOCKED);
+    expect(tgtShareText).toContain(COLLAB_ERRORS.PARTICIPANT_FORBIDDEN);
     expect(tgtShareText).not.toContain('MUST_NOT_LEAK_TARGET_SHARED');
     ctx.serverShares.length = 0;
+    ctx.sessionShares.length = 0;
 
     // Case B: source server becomes shared while history RPC is in flight -> 403, history withheld:
     tgtConn.sent.length = 0;
@@ -2369,8 +2667,8 @@ describe('cross-server collaboration routes and guards', () => {
         sevenDayUsedPercent: 23,
       }),
     ]);
-    // Must NOT include shared or other user's servers
-    expect(body.servers.map((s) => s.serverId)).toEqual(['srv-mini']);
+    // Owner sees their own servers (including shared srv-shared), and NEVER sees other users' unshared servers (srv-bob):
+    expect(body.servers.map((s) => s.serverId)).toEqual(['srv-mini', 'srv-shared']);
     expect(body.servers[0]!.quotaSummary.providers).toEqual([
       expect.objectContaining({
         agentType: 'claude-code-sdk',
@@ -3170,10 +3468,10 @@ describe('cross-server collaboration routes and guards', () => {
     expect(ambRes.status).toBe(409);
     expect(await ambRes.json()).toMatchObject({ error: COLLAB_ERRORS.TARGET_AMBIGUOUS });
 
-    // 7. Strict authorization: refuses shared server (403), controlled node (403), other user's server (404), and mid-flight share grant:
+    // 7. Strict authorization: owner may access shared-box, controlled node (403), other user's server (404), and mid-flight participant downgrade fails closed:
     expect((await app.request('/api/collab/task?taskId=tsk_secret_shared&server=shared-box', {
       headers: daemonHeaders('srv-src', tokSrc),
-    })).status).toBe(403);
+    })).status).toBe(200);
     expect((await app.request('/api/collab/task?taskId=tsk_any&server=ctrl-win', {
       headers: daemonHeaders('srv-src', tokSrc),
     })).status).toBe(403);
@@ -3184,28 +3482,62 @@ describe('cross-server collaboration routes and guards', () => {
       headers: daemonHeaders('srv-src', tokSrc),
     })).status).toBe(404);
 
-    // Mid-flight share added while awaiting daemon reply must fail closed (403) before releasing brief:
+    // Mid-flight participant revocation while awaiting daemon reply must fail closed before releasing brief:
+    ctx.sessions.push(
+      {
+        server_id: 'srv-src',
+        name: 'deck_codedeck_brain',
+        project_name: 'codedeck',
+        project_dir: '/repo/codedeck',
+        label: 'Brain',
+        role: 'brain',
+        agent_type: 'claude-code',
+        state: 'idle',
+        created_at: 1,
+      },
+      {
+        server_id: 'srv-mini',
+        name: 'deck_codedeck_brain',
+        project_name: 'codedeck',
+        project_dir: '/repo/codedeck',
+        label: 'Brain',
+        role: 'brain',
+        agent_type: 'claude-code',
+        state: 'idle',
+        created_at: 1,
+      },
+    );
+    ctx.serverShares.push({ server_id: 'srv-src', target_user_id: 'user-2', role: 'participant', expires_at: null });
+    ctx.serverShares.push({ server_id: 'srv-mini', target_user_id: 'user-2', role: 'participant', expires_at: null });
+    const partTaskAuth = await issueSharedMachineAuthorityForSession(ctx.env.DB, {
+      actorUserId: 'user-2',
+      sourceServerId: 'srv-src',
+      sessionName: 'deck_codedeck_brain',
+      shareTarget: { kind: 'server', serverId: 'srv-src' },
+      actionId: 'act-task-inflight',
+    });
     miniConn.sent.length = 0;
     const midFlightPromise = app.request('/api/collab/task?taskId=tsk_remote&server=mac-mini', {
-      headers: daemonHeaders('srv-src', tokSrc),
+      headers: { ...daemonHeaders('srv-src', tokSrc), [SHARED_MACHINE_AUTHORITY_HEADER]: partTaskAuth! },
     });
     let mfReq: Record<string, unknown> | undefined;
     await vi.waitFor(() => {
       mfReq = miniConn.sent.find((f) => f.type === TASK_PAIR_BRIEF_MSG.REQUEST && f.taskId === 'tsk_remote');
       expect(mfReq).toBeDefined();
     }, { timeout: 2_000 });
-    ctx.serverShares.push({ server_id: 'srv-mini', expires_at: null });
+    ctx.serverShares.splice(0, ctx.serverShares.length, { server_id: 'srv-src', target_user_id: 'user-2', role: 'participant', expires_at: null });
     miniConn.emitRaw({
       type: TASK_PAIR_BRIEF_MSG.RESPONSE,
       requestId: mfReq!.requestId,
       ok: true,
       taskId: 'tsk_remote',
+      brainSession: 'deck_codedeck_brain',
       brief: 'SENSITIVE SECRET BRIEF',
       updatedAt: now,
     });
     const mfRes = await midFlightPromise;
-    expect(mfRes.status).toBe(403);
-    expect(await mfRes.json()).toMatchObject({ error: COLLAB_ERRORS.TARGET_SHARED_BLOCKED });
+    expect(mfRes.status).toBe(404);
+    expect(await mfRes.text()).not.toContain('SENSITIVE SECRET BRIEF');
   });
 
   it('handles 101st task SQL lookup, non-owning pod routingHint vs genuine offline, duplicate server candidates, and full 550-char liveSummary', async () => {
@@ -3314,9 +3646,14 @@ describe('cross-server collaboration routes and guards', () => {
       ],
     });
 
-    // When one duplicate is shared and only one private remains, resolves cleanly to the eligible private server:
+    // Owner still sees both worker-partial servers -> 409 TARGET_AMBIGUOUS, while explicit targetServerId resolves full 550-char liveSummary:
+    const ambPartialRes = await app.request('/api/collab/task?taskId=tsk_live_full&server=worker-partial', {
+      headers: daemonHeaders(srvSelf, tokSelf),
+    });
+    expect(ambPartialRes.status).toBe(409);
+
     const partialConn = await attachMockDaemonBridge(ctx, srvDupPrivate, tokDupPrivate);
-    const partialPromise = app.request('/api/collab/task?taskId=tsk_live_full&server=worker-partial', {
+    const partialPromise = app.request(`/api/collab/task?taskId=tsk_live_full&targetServerId=${srvDupPrivate}&server=worker-partial`, {
       headers: daemonHeaders(srvSelf, tokSelf),
     });
     let partialReq: Record<string, unknown> | undefined;
@@ -3346,5 +3683,274 @@ describe('cross-server collaboration routes and guards', () => {
     expect(partialBody.task.serverId).toBe(srvDupPrivate);
     expect(partialBody.task.liveSummary).toBe(fullLiveSummary);
     expect(partialBody.task.truncated).toBeUndefined();
+  });
+
+  it('defines idempotent 152_cross_server_collab_per_user_idempotency.sql scoping uniqueness by (from_server_id, user_id, idempotency_key)', () => {
+    const sqlPath = resolve(__dirname, '../src/db/migrations/152_cross_server_collab_per_user_idempotency.sql');
+    const sql = readFileSync(sqlPath, 'utf8');
+    expect(sql).toContain('imcodes:no-transaction');
+    expect(sql).toContain('idx_collab_messages_user_idempotency');
+    expect(sql).toContain('(from_server_id, user_id, idempotency_key)');
+    expect(sql).toContain('DROP INDEX CONCURRENTLY IF EXISTS idx_collab_messages_idempotency');
+  });
+
+  it('authorizes owner and participant (team member, server_shares, session_shares) across endpoints while isolating single-session shares, viewer downgrades, sub-sessions, disabled users, and org_oversight', async () => {
+    const ctx = makeCollabTestEnv();
+    const now = Date.now();
+    // Alice (user-1) owns shared source srv-src and several targets:
+    // - srv-alice-priv: Alice private server (Bob has NO grant, only org_oversight / viewer test must NOT leak)
+    // - srv-team: Bob is team 'member'
+    // - srv-shr-full: Bob has server_shares(viewer) + session_shares(participant) ONLY on deck_proj_brain
+    //   (so deck_secret_brain stays viewer and MUST be excluded from /targets, /tasks, /task, /session-history, /messages, and sub_sessions quota!)
+    // - srv-shr-tab: Bob has session_shares(participant) ONLY on deck_shared_brain (sibling deck_private_brain MUST NOT leak!)
+    // - srv-bob-own: Bob owns this server himself (Alice must NOT see it)
+    const tokSrc = registerServer(ctx, { id: 'srv-src', name: 'shared-src', userId: 'user-1', status: 'online', heartbeatAt: now });
+    registerServer(ctx, { id: 'srv-alice-priv', name: 'alice-priv', userId: 'user-1', status: 'online', heartbeatAt: now });
+    const tokTeam = registerServer(ctx, { id: 'srv-team', name: 'team-box', userId: 'user-1', status: 'online', heartbeatAt: now });
+    const tokShrFull = registerServer(ctx, { id: 'srv-shr-full', name: 'full-shr-box', userId: 'user-1', status: 'online', heartbeatAt: now });
+    const tokShrTab = registerServer(ctx, { id: 'srv-shr-tab', name: 'tab-shr-box', userId: 'user-1', status: 'online', heartbeatAt: now });
+    registerServer(ctx, { id: 'srv-bob-own', name: 'bob-own', userId: 'user-2', status: 'online', heartbeatAt: now });
+
+    // Bob's account + Alice's account
+    ctx.users.set('user-1', { id: 'user-1', status: 'active', display_name: 'Alice', username: 'alice' });
+    ctx.users.set('user-2', { id: 'user-2', status: 'active', display_name: 'Bob', username: 'bob' });
+
+    // Sessions across machines
+    ctx.sessions.push(
+      { server_id: 'srv-src', name: 'deck_proj_brain', project_name: 'proj', project_dir: '/repo/proj', label: 'SrcProj', role: 'brain', agent_type: 'claude-code-sdk', state: 'idle', created_at: 1, quota_label: '5h 10%', quota_meta: { primary: { usedPercent: 10, windowDurationMins: 300 } } },
+      { server_id: 'srv-src', name: 'deck_secret_src_brain', project_name: 'secret_src', project_dir: '/repo/secret_src', label: 'SrcSecret', role: 'brain', agent_type: 'codex-sdk', state: 'idle', created_at: 2, quota_label: '7d 88%', quota_meta: { primary: { usedPercent: 88, windowDurationMins: 10080 } } },
+      { server_id: 'srv-alice-priv', name: 'deck_proj_brain', project_name: 'proj', project_dir: '/repo/proj', label: 'AlicePriv', role: 'brain', agent_type: 'claude-code-sdk', state: 'idle', created_at: 1 },
+      { server_id: 'srv-team', name: 'deck_proj_brain', project_name: 'proj', project_dir: '/repo/proj', label: 'TeamProj', role: 'brain', agent_type: 'claude-code-sdk', state: 'idle', created_at: 1 },
+      { server_id: 'srv-shr-full', name: 'deck_proj_brain', project_name: 'proj', project_dir: '/repo/proj', label: 'FullAllowed', role: 'brain', agent_type: 'claude-code-sdk', state: 'idle', created_at: 1, quota_label: '5h 12%', quota_meta: { primary: { usedPercent: 12, windowDurationMins: 300 } } },
+      { server_id: 'srv-shr-full', name: 'deck_secret_brain', project_name: 'proj', project_dir: '/repo/proj', label: 'DowngradedViewer', role: 'brain', agent_type: 'codex-sdk', state: 'idle', created_at: 2, quota_label: '7d 91%', quota_meta: { primary: { usedPercent: 91, windowDurationMins: 10080 } } },
+      { server_id: 'srv-shr-tab', name: 'deck_shared_brain', project_name: 'proj', project_dir: '/repo/proj', label: 'TabAllowed', role: 'brain', agent_type: 'claude-code-sdk', state: 'idle', created_at: 1, quota_label: '5h 7%', quota_meta: { primary: { usedPercent: 7, windowDurationMins: 300 } } },
+      { server_id: 'srv-shr-tab', name: 'deck_private_brain', project_name: 'proj', project_dir: '/repo/proj', label: 'TabSiblingPrivate', role: 'brain', agent_type: 'codex-sdk', state: 'idle', created_at: 2, quota_label: '7d 95%', quota_meta: { primary: { usedPercent: 95, windowDurationMins: 10080 } } },
+      { server_id: 'srv-bob-own', name: 'deck_proj_brain', project_name: 'proj', project_dir: '/repo/proj', label: 'BobOwn', role: 'brain', agent_type: 'claude-code-sdk', state: 'idle', created_at: 1 },
+    );
+    // Add sub-session quotas on srv-src and srv-shr-tab that MUST NOT leak to session_share Bob
+    ctx.subSessions.push(
+      { id: 'sub-src-sec', server_id: 'srv-src', name: 'deck_sub_sub-src-sec', parent_session: 'deck_secret_src_brain', type: 'gemini', closed_at: null, quota_label: '7d 77%', quota_meta: { primary: { usedPercent: 77, windowDurationMins: 10080 } } },
+      { id: 'sub-tab-priv', server_id: 'srv-shr-tab', name: 'deck_sub_sub-tab-priv', parent_session: 'deck_private_brain', type: 'codex-sdk', closed_at: null, quota_label: '7d 99%', quota_meta: { primary: { usedPercent: 99, windowDurationMins: 10080 } } },
+      { id: 'sub-full-sec', server_id: 'srv-shr-full', name: 'deck_sub_sub-full-sec', parent_session: 'deck_secret_brain', type: 'codex-sdk', closed_at: null, quota_label: '7d 91%', quota_meta: { primary: { usedPercent: 91, windowDurationMins: 10080 } } },
+    );
+
+    // Shares and teams for Bob (user-2):
+    ctx.sessionShares.push({ server_id: 'srv-src', session_name: 'deck_proj_brain', target_user_id: 'user-2', role: 'participant', expires_at: null });
+    ctx.machineGroupTeams.push({ server_id: 'srv-team', team_id: 'team-1', user_id: 'user-2', owner_user_id: 'user-1', role: 'member' });
+    ctx.serverShares.push({ server_id: 'srv-shr-full', target_user_id: 'user-2', role: 'viewer', expires_at: null });
+    ctx.sessionShares.push({ server_id: 'srv-shr-full', session_name: 'deck_proj_brain', target_user_id: 'user-2', role: 'participant', expires_at: null });
+    ctx.sessionShares.push({ server_id: 'srv-shr-full', session_name: 'deck_secret_brain', target_user_id: 'user-2', role: 'viewer', expires_at: null });
+    ctx.sessionShares.push({ server_id: 'srv-shr-tab', session_name: 'deck_shared_brain', target_user_id: 'user-2', role: 'participant', expires_at: null });
+    ctx.subSessionShares.push({ server_id: 'srv-alice-priv', sub_session_id: 'sub1', target_user_id: 'user-2', role: 'participant', expires_at: null });
+
+    ctx.tasks.push(
+      { server_id: 'srv-src', task_id: 'tsk_src_shared', project_name: 'proj', brain_session: 'deck_proj_brain', brain_label: 'SrcProj', title: 'Src Shared', status: 'working', round: 1, checklist_total: 0, checklist_implemented: 0, checklist_audited: 0, live_summary: null, is_terminal: false, needs_attention: false, updated_at: now },
+      { server_id: 'srv-src', task_id: 'tsk_src_secret', project_name: 'proj', brain_session: 'deck_secret_src_brain', brain_label: 'SrcSecret', title: 'Src Secret', status: 'working', round: 1, checklist_total: 0, checklist_implemented: 0, checklist_audited: 0, live_summary: null, is_terminal: false, needs_attention: false, updated_at: now },
+      { server_id: 'srv-alice-priv', task_id: 'tsk_alice_priv', project_name: 'proj', brain_session: 'deck_proj_brain', brain_label: 'AlicePriv', title: 'Alice Priv', status: 'working', round: 1, checklist_total: 0, checklist_implemented: 0, checklist_audited: 0, live_summary: null, is_terminal: false, needs_attention: false, updated_at: now },
+      { server_id: 'srv-shr-full', task_id: 'tsk_full_ok', project_name: 'proj', brain_session: 'deck_proj_brain', brain_label: 'FullAllowed', title: 'Full OK', status: 'working', round: 1, checklist_total: 0, checklist_implemented: 0, checklist_audited: 0, live_summary: null, is_terminal: false, needs_attention: false, updated_at: now },
+      { server_id: 'srv-shr-full', task_id: 'tsk_full_downgraded', project_name: 'proj', brain_session: 'deck_secret_brain', brain_label: 'Downgraded', title: 'Downgraded', status: 'working', round: 1, checklist_total: 0, checklist_implemented: 0, checklist_audited: 0, live_summary: null, is_terminal: false, needs_attention: false, updated_at: now },
+      { server_id: 'srv-shr-tab', task_id: 'tsk_tab_ok', project_name: 'proj', brain_session: 'deck_shared_brain', brain_label: 'TabAllowed', title: 'Tab OK', status: 'working', round: 1, checklist_total: 0, checklist_implemented: 0, checklist_audited: 0, live_summary: null, is_terminal: false, needs_attention: false, updated_at: now },
+      { server_id: 'srv-shr-tab', task_id: 'tsk_tab_sibling', project_name: 'proj', brain_session: 'deck_private_brain', brain_label: 'TabSibling', title: 'Tab Sibling', status: 'working', round: 1, checklist_total: 0, checklist_implemented: 0, checklist_audited: 0, live_summary: null, is_terminal: false, needs_attention: false, updated_at: now },
+    );
+
+    const app = buildApp(ctx.env);
+    const bobSrcAuth = await issueSharedMachineAuthorityForSession(ctx.env.DB, {
+      actorUserId: 'user-2',
+      sourceServerId: 'srv-src',
+      sessionName: 'deck_proj_brain',
+      shareTarget: { kind: 'main', serverId: 'srv-src', sessionName: 'deck_proj_brain' },
+      actionId: 'act-bob-src',
+    });
+    expect(bobSrcAuth).toBeTruthy();
+
+    // 1. /targets under Bob's participant turn returns ONLY Bob's own/team/participant servers and allowed sessions,
+    // strictly isolating selfServer quota, downgraded viewer sessions, sibling sessions, sub_session_shares, and org_oversight:
+    const bobTargetsRes = await app.request('/api/collab/targets?sameProjectOnly=false', {
+      headers: { ...daemonHeaders('srv-src', tokSrc), [SHARED_MACHINE_AUTHORITY_HEADER]: bobSrcAuth! },
+    });
+    expect(bobTargetsRes.status).toBe(200);
+    const bobTargets = await bobTargetsRes.json() as {
+      selfServer: { quotaSummary: { providers: Array<{ agentType: string }> } | null };
+      servers: Array<{
+        serverId: string;
+        sessions: Array<{ name: string }>;
+        quotaSummary: { providers: Array<{ agentType: string }> } | null;
+      }>;
+    };
+    expect(bobTargets.selfServer.quotaSummary?.providers.map((p) => p.agentType)).toEqual(['claude-code-sdk']);
+    expect(bobTargets.servers.map((s) => s.serverId).sort()).toEqual(['srv-bob-own', 'srv-shr-full', 'srv-shr-tab', 'srv-team']);
+    const shrFullEntry = bobTargets.servers.find((s) => s.serverId === 'srv-shr-full')!;
+    expect(shrFullEntry.sessions.map((s) => s.name)).toEqual(['deck_proj_brain']);
+    expect(shrFullEntry.quotaSummary?.providers.map((p) => p.agentType)).toEqual(['claude-code-sdk']);
+    const shrTabEntry = bobTargets.servers.find((s) => s.serverId === 'srv-shr-tab')!;
+    expect(shrTabEntry.sessions.map((s) => s.name)).toEqual(['deck_shared_brain']);
+    expect(shrTabEntry.quotaSummary?.providers.map((p) => p.agentType)).toEqual(['claude-code-sdk']);
+
+    // 2. /tasks under Bob's turn returns ONLY tasks tied to allowed main sessions (never tsk_src_secret, tsk_alice_priv, tsk_full_downgraded, tsk_tab_sibling):
+    const bobTasksRes = await app.request('/api/collab/tasks?sameProjectOnly=false', {
+      headers: { ...daemonHeaders('srv-src', tokSrc), [SHARED_MACHINE_AUTHORITY_HEADER]: bobSrcAuth! },
+    });
+    expect(bobTasksRes.status).toBe(200);
+    const bobTasks = await bobTasksRes.json() as { tasks: Array<{ taskId: string }> };
+    expect(bobTasks.tasks.map((t) => t.taskId).sort()).toEqual(['tsk_full_ok', 'tsk_src_shared', 'tsk_tab_ok']);
+
+    // /task rejects downgraded, sibling, and unshared tasks as 404 without leaking:
+    for (const forbiddenTaskId of ['tsk_src_secret', 'tsk_alice_priv', 'tsk_full_downgraded', 'tsk_tab_sibling']) {
+      expect((await app.request(`/api/collab/task?taskId=${forbiddenTaskId}`, {
+        headers: { ...daemonHeaders('srv-src', tokSrc), [SHARED_MACHINE_AUTHORITY_HEADER]: bobSrcAuth! },
+      })).status).toBe(404);
+    }
+
+    // 3. Auto-Brain resolution on srv-shr-tab resolves unambiguously to deck_shared_brain (NOT 409 from hidden deck_private_brain!)
+    // and rejects explicit targetSession=deck_private_brain / deck_secret_brain:
+    await attachMockDaemonBridge(ctx, 'srv-shr-tab', tokShrTab, { capabilities: [TURN_AUTHORITY_REVOKE_CAPABILITY_V1] });
+    await attachMockDaemonBridge(ctx, 'srv-shr-full', tokShrFull, { capabilities: [TURN_AUTHORITY_REVOKE_CAPABILITY_V1] });
+    const teamConn = await attachMockDaemonBridge(ctx, 'srv-team', tokTeam, { capabilities: [TURN_AUTHORITY_REVOKE_CAPABILITY_V1] });
+
+    const tabSendAutoRes = await app.request('/api/collab/messages', {
+      method: 'POST',
+      headers: { ...daemonHeaders('srv-src', tokSrc), [SHARED_MACHINE_AUTHORITY_HEADER]: bobSrcAuth! },
+      body: JSON.stringify({ targetServer: 'srv-shr-tab', fromSession: 'deck_proj_brain', fromProject: 'proj', message: 'hi tab', idempotencyKey: 'shared-idem-1' }),
+    });
+    expect(tabSendAutoRes.status).toBe(201);
+    expect((await tabSendAutoRes.json() as { toSession: string }).toSession).toBe('deck_shared_brain');
+
+    expect((await app.request('/api/collab/messages', {
+      method: 'POST',
+      headers: { ...daemonHeaders('srv-src', tokSrc), [SHARED_MACHINE_AUTHORITY_HEADER]: bobSrcAuth! },
+      body: JSON.stringify({ targetServer: 'srv-shr-tab', targetSession: 'deck_private_brain', message: 'nope' }),
+    })).status).toBe(404);
+    expect((await app.request('/api/collab/messages', {
+      method: 'POST',
+      headers: { ...daemonHeaders('srv-src', tokSrc), [SHARED_MACHINE_AUTHORITY_HEADER]: bobSrcAuth! },
+      body: JSON.stringify({ targetServer: 'srv-shr-full', targetSession: 'deck_secret_brain', message: 'nope' }),
+    })).status).toBe(404);
+    expect((await app.request('/api/collab/session-history?targetServer=srv-shr-tab&targetSession=deck_private_brain', {
+      headers: { ...daemonHeaders('srv-src', tokSrc), [SHARED_MACHINE_AUTHORITY_HEADER]: bobSrcAuth! },
+    })).status).toBe(404);
+
+    // 4. Per-user idempotency: Alice (owner) sending from the SAME srv-src with the SAME idempotencyKey='shared-idem-1' MUST succeed independently!
+    const aliceSrcAuth = await issueOwnerMachineAuthorityForSession(ctx.env.DB, {
+      actorUserId: 'user-1',
+      sourceServerId: 'srv-src',
+      sessionName: 'deck_proj_brain',
+      actionId: 'act-alice-src',
+    });
+    const aliceSendSameIdem = await app.request('/api/collab/messages', {
+      method: 'POST',
+      headers: { ...daemonHeaders('srv-src', tokSrc), [SHARED_MACHINE_AUTHORITY_HEADER]: aliceSrcAuth! },
+      body: JSON.stringify({ targetServer: 'srv-shr-tab', targetSession: 'deck_shared_brain', fromSession: 'deck_proj_brain', fromProject: 'proj', message: 'alice msg', idempotencyKey: 'shared-idem-1' }),
+    });
+    expect(aliceSendSameIdem.status).toBe(201);
+    // Minting Alice's owner turn on the same tree invalidated Bob's older grant (turn-switch boundary):
+    const staleBobRes = await app.request('/api/collab/messages', {
+      method: 'POST',
+      headers: { ...daemonHeaders('srv-src', tokSrc), [SHARED_MACHINE_AUTHORITY_HEADER]: bobSrcAuth! },
+      body: JSON.stringify({ targetServer: 'srv-shr-tab', fromSession: 'deck_proj_brain', fromProject: 'proj', message: 'hi tab', idempotencyKey: 'shared-idem-1' }),
+    });
+    expect(staleBobRes.status).toBe(403);
+    expect(staleBobRes.headers.get(AUTHORITY_DENIAL_HEADER)).toBe(TURN_AUTHORITY_INVALIDATED_REASON);
+
+    // Re-issue Bob's turn authority so Bob replays the same idempotencyKey -> deduplicates cleanly (never collides with Alice's row):
+    const bobSrcAuth2 = await issueSharedMachineAuthorityForSession(ctx.env.DB, {
+      actorUserId: 'user-2',
+      sourceServerId: 'srv-src',
+      sessionName: 'deck_proj_brain',
+      shareTarget: { kind: 'main', serverId: 'srv-src', sessionName: 'deck_proj_brain' },
+      actionId: 'act-bob-src-2',
+    });
+    const bobSendSameIdemReplay = await app.request('/api/collab/messages', {
+      method: 'POST',
+      headers: { ...daemonHeaders('srv-src', tokSrc), [SHARED_MACHINE_AUTHORITY_HEADER]: bobSrcAuth2! },
+      body: JSON.stringify({ targetServer: 'srv-shr-tab', fromSession: 'deck_proj_brain', fromProject: 'proj', message: 'hi tab', idempotencyKey: 'shared-idem-1' }),
+    });
+    expect(bobSendSameIdemReplay.status).toBe(200);
+    expect((await bobSendSameIdemReplay.json() as { deduplicated?: boolean }).deduplicated).toBe(true);
+
+    // 5. Cross-account WS delivery to team member target mints runtime sharedActor (origin='server-member') + trg_ token:
+    const teamSendRes = await app.request('/api/collab/messages', {
+      method: 'POST',
+      headers: { ...daemonHeaders('srv-src', tokSrc), [SHARED_MACHINE_AUTHORITY_HEADER]: bobSrcAuth2! },
+      body: JSON.stringify({ targetServer: 'srv-team', fromSession: 'deck_proj_brain', fromProject: 'proj', message: 'team hello' }),
+    });
+    expect(teamSendRes.status).toBe(201);
+    const teamFrame = teamConn.sent.find((f) => f.type === COLLAB_WS_MSG.DELIVER) as {
+      message: { sharedActor?: { actorUserId: string; origin: string; effectiveActorRole: string }; [key: string]: unknown };
+    } | undefined;
+    expect(teamFrame).toBeDefined();
+    expect(teamFrame!.message.sharedActor).toMatchObject({
+      actorUserId: 'user-2',
+      origin: 'server-member',
+      effectiveActorRole: 'participant',
+    });
+    const mintedToken = teamFrame!.message[SHARED_MACHINE_AUTHORITY_FIELD] as string;
+    expect(typeof mintedToken).toBe('string');
+    expect(mintedToken.startsWith('trg_')).toBe(true);
+    // DB row never stores turn authority token:
+    for (const storedRow of ctx.messages.values()) {
+      expect((storedRow as unknown as Record<string, unknown>)[SHARED_MACHINE_AUTHORITY_FIELD]).toBeUndefined();
+    }
+    // Verify minted trg_ re-validates on target daemon via resolveSharedMachineAuthority:
+    const verified = await resolveSharedMachineAuthority(ctx.env.DB, {
+      token: mintedToken,
+      authenticatedSourceServerId: 'srv-team',
+      sourceOwnerUserId: 'user-1',
+      now,
+    });
+    expect(verified).toMatchObject({ kind: 'participant', actorUserId: 'user-2' });
+
+    // 6. Legacy daemon WITHOUT TURN_AUTHORITY_REVOKE_CAPABILITY_V1 refuses cross-account delivery fail-closed:
+    await attachMockDaemonBridge(ctx, 'srv-team', tokTeam); // reconnect with NO capabilities!
+    const teamSendLegacyRes = await app.request('/api/collab/messages', {
+      method: 'POST',
+      headers: { ...daemonHeaders('srv-src', tokSrc), [SHARED_MACHINE_AUTHORITY_HEADER]: bobSrcAuth2! },
+      body: JSON.stringify({ targetServer: 'srv-team', fromSession: 'deck_proj_brain', fromProject: 'proj', message: 'legacy fail closed' }),
+    });
+    expect(teamSendLegacyRes.status).toBe(201);
+    const legacyJson = await teamSendLegacyRes.json() as { status: string; messageId: string };
+    expect(legacyJson.status).toBe('queued_offline');
+    // Reconnect WITH capability -> GET /messages/pending mints fresh runtime sharedActor + trg_!
+    await attachMockDaemonBridge(ctx, 'srv-team', tokTeam, { capabilities: [TURN_AUTHORITY_REVOKE_CAPABILITY_V1] });
+    const pendingCrossRes = await app.request('/api/collab/messages/pending', {
+      headers: daemonHeaders('srv-team', tokTeam),
+    });
+    expect(pendingCrossRes.status).toBe(200);
+    const pendingCrossJson = await pendingCrossRes.json() as {
+      messages: Array<{ messageId: string; sharedActor?: { actorUserId: string }; [key: string]: unknown }>;
+    };
+    const crossPending = pendingCrossJson.messages.find((m) => m.messageId === legacyJson.messageId);
+    expect(crossPending?.sharedActor?.actorUserId).toBe('user-2');
+    expect(typeof crossPending?.[SHARED_MACHINE_AUTHORITY_FIELD]).toBe('string');
+
+    // 7. Revoked turn authority -> 403 + AUTHORITY_DENIAL_HEADER: TURN_AUTHORITY_INVALIDATED_REASON:
+    revokeTurnAuthorityGrantByToken('srv-src', bobSrcAuth2!);
+    const revokedRes = await app.request('/api/collab/targets?sameProjectOnly=false', {
+      headers: { ...daemonHeaders('srv-src', tokSrc), [SHARED_MACHINE_AUTHORITY_HEADER]: bobSrcAuth2! },
+    });
+    expect(revokedRes.status).toBe(403);
+    expect(revokedRes.headers.get(AUTHORITY_DENIAL_HEADER)).toBe(TURN_AUTHORITY_INVALIDATED_REASON);
+
+    // 8. Host CLI Control enabled allows absent turn authority on shared source host as owner:
+    ctx.servers.get('srv-src')!.cli_control_enabled = true;
+    const cliCtrlRes = await app.request('/api/collab/targets?sameProjectOnly=false', {
+      headers: daemonHeaders('srv-src', tokSrc),
+    });
+    expect(cliCtrlRes.status).toBe(200);
+
+    // 9. Disabled actor account is rejected even with share/team rows:
+    ctx.users.set('user-2', { id: 'user-2', status: 'disabled', display_name: 'Bob', username: 'bob' });
+    const bobDisabledAuth = await issueSharedMachineAuthorityForSession(ctx.env.DB, {
+      actorUserId: 'user-2',
+      sourceServerId: 'srv-src',
+      sessionName: 'deck_proj_brain',
+      shareTarget: { kind: 'main', serverId: 'srv-src', sessionName: 'deck_proj_brain' },
+      actionId: 'act-bob-disabled',
+    });
+    if (bobDisabledAuth) {
+      const disRes = await app.request('/api/collab/targets?sameProjectOnly=false', {
+        headers: { ...daemonHeaders('srv-src', tokSrc), [SHARED_MACHINE_AUTHORITY_HEADER]: bobDisabledAuth },
+      });
+      expect(disRes.status).toBe(403);
+    }
   });
 });

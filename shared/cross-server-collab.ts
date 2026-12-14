@@ -32,6 +32,8 @@ import type {
   TaskPairBriefEventSummary,
   TaskPairBriefWorkspaceSummary,
 } from './task-pair-brief.js';
+import type { SharedActorEnvelope } from './tab-sharing.js';
+import { SHARED_MACHINE_AUTHORITY_FIELD } from './shared-machine-authority.js';
 
 export const COLLAB_API_PATH = '/api/collab' as const;
 
@@ -498,6 +500,10 @@ export interface CollabDeliverPayload {
   body: string;
   createdAt: number;
   expiresAt: number;
+  /** Attached when the sender is a cross-account owner/participant/team-member relative to target server owner. */
+  sharedActor?: SharedActorEnvelope;
+  /** Per-turn runtime authority token minted for cross-account inbound execution; never persisted in DB. */
+  [SHARED_MACHINE_AUTHORITY_FIELD]?: string;
 }
 
 export interface CollabPendingCursor {

@@ -1144,17 +1144,20 @@ export function mergeDefaultToolDeps(
       ...(refreshSharedMachineAuthority ? { refreshSharedMachineAuthority } : {}),
     }),
     collabDeps: toolDeps.collabDeps ?? {
+      clientDeps: {
+        loadSharedMachineAuthority,
+        ...(refreshSharedMachineAuthority ? { refreshSharedMachineAuthority } : {}),
+      },
       ...(postSharedMachineAuthorityHook
         ? {
-            hasParticipantSharedMachineAuthority: async () => {
+            isOwnerTurnAuthority: async () => {
               try {
                 const answer = await postSharedMachineAuthorityHook();
-                if (answer.ok !== true || answer.required !== false) return true;
-                const auth = sharedMachineAuthorityFromHookResponse(answer);
-                if (!auth) return false;
-                return answer.actorKind !== SHARED_MACHINE_AUTHORITY_ACTOR_KIND.OWNER;
+                return answer.ok === true
+                  && answer.required === false
+                  && (answer.authority == null || answer.actorKind === SHARED_MACHINE_AUTHORITY_ACTOR_KIND.OWNER);
               } catch {
-                return true;
+                return false;
               }
             },
           }

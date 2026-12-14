@@ -593,7 +593,7 @@ export interface MemoryMcpToolDeps {
   machineDeps?: MachineToolDeps;
   /** FULL-node Cloud Docs / ONLYOFFICE document tools with frontend & delegated-turn actor parity. */
   cloudDocsDeps?: CloudDocsToolDeps;
-  /** Phase 1 private same-account cross-machine collaboration deps. */
+  /** Cross-machine collaboration deps authorized per acting user (owner or participant). */
   collabDeps?: {
     listTargets?: typeof clientCollabListTargets;
     listTasks?: typeof clientCollabListTasks;
@@ -601,6 +601,8 @@ export interface MemoryMcpToolDeps {
     sendMessage?: typeof clientCollabSendMessage;
     getSessionHistory?: typeof clientCollabGetSessionHistory;
     clientDeps?: CollabClientDeps;
+    isOwnerTurnAuthority?: () => Promise<boolean>;
+    /** @deprecated No longer blocks participant turns; preserved only for test compatibility. */
     hasParticipantSharedMachineAuthority?: () => Promise<boolean>;
   };
   /**
@@ -6744,7 +6746,56 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
       };
     })(),
     ...(() => {
-      const knownServerIdsByName = new Map<string, string>();
+      const knownServerIdsByActorAndName = new Map<string, Map<string, string>>();
+      const resolveActorScopeKey = async (): Promise<string> => {
+        if (caller.participantAuthority?.trim()) {
+          return `auth:${caller.participantAuthority.trim()}`;
+        }
+        try {
+          const loaded = await deps.collabDeps?.clientDeps?.loadSharedMachineAuthority?.();
+          if (typeof loaded === 'string' && loaded.trim()) {
+            return `auth:${loaded.trim()}`;
+          }
+        } catch {
+          return 'transient';
+        }
+        return caller.isParticipantTurn ? 'participant' : 'owner';
+      };
+      const getKnownServerIdsMap = (actorKey: string): Map<string, string> => {
+        let map = knownServerIdsByActorAndName.get(actorKey);
+        if (!map) {
+          map = new Map<string, string>();
+          knownServerIdsByActorAndName.set(actorKey, map);
+        }
+        return map;
+      };
+      const isOwnerScopeForLocalQuota = async (): Promise<boolean> => {
+        if (caller.isParticipantTurn === true || Boolean(caller.participantAuthority?.trim())) {
+          return false;
+        }
+        if (deps.collabDeps?.isOwnerTurnAuthority) {
+          try {
+            return await deps.collabDeps.isOwnerTurnAuthority();
+          } catch {
+            return false;
+          }
+        }
+        if (deps.participantTurnRequired) {
+          try {
+            return !(await deps.participantTurnRequired());
+          } catch {
+            return false;
+          }
+        }
+        if (deps.collabDeps?.hasParticipantSharedMachineAuthority) {
+          try {
+            return !(await deps.collabDeps.hasParticipantSharedMachineAuthority());
+          } catch {
+            return false;
+          }
+        }
+        return true;
+      };
       const resolveCallerProjectHint = (): string | null => (
         caller.projectName?.trim() || extractProjectBasename(caller.projectRoot) || null
       );
@@ -6782,40 +6833,18 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
         }
         return error(MCP_ERROR_REASONS.CONTROL_PLANE_UNAVAILABLE, err instanceof Error ? err.message : String(err));
       };
-      const assertOwnerCollabAllowed = async (): Promise<ToolResult | null> => {
+      const assertCollabAllowed = (): ToolResult | null => {
         if (deps.nodeRole === NODE_ROLE.CONTROLLED) {
           return error(MCP_ERROR_REASONS.SCOPE_FORBIDDEN, `${COLLAB_ERRORS.CONTROLLED_BLOCKED}: cross-machine collaboration requires a FULL daemon`);
         }
-        if (caller.isParticipantTurn === true || Boolean(caller.participantAuthority?.trim())) {
-          return error(MCP_ERROR_REASONS.SCOPE_FORBIDDEN, `${COLLAB_ERRORS.PARTICIPANT_FORBIDDEN}: cross-machine collaboration is disabled during shared-session participant turns`);
-        }
-        if (deps.participantTurnRequired) {
-          let required = true;
-          try {
-            required = await deps.participantTurnRequired();
-          } catch {
-            required = true;
-          }
-          if (required) {
-            return error(MCP_ERROR_REASONS.SCOPE_FORBIDDEN, `${COLLAB_ERRORS.PARTICIPANT_FORBIDDEN}: cross-machine collaboration is disabled during shared-session participant turns`);
-          }
-        }
-        if (deps.collabDeps?.hasParticipantSharedMachineAuthority) {
-          let hasParticipantAuthority = true;
-          try {
-            hasParticipantAuthority = await deps.collabDeps.hasParticipantSharedMachineAuthority();
-          } catch {
-            hasParticipantAuthority = true;
-          }
-          if (hasParticipantAuthority) {
-            return error(MCP_ERROR_REASONS.SCOPE_FORBIDDEN, `${COLLAB_ERRORS.PARTICIPANT_FORBIDDEN}: cross-machine collaboration is disabled with participant authority`);
-          }
-        }
         return null;
       };
+      const authorityOption = () => (
+        caller.participantAuthority ? { sharedMachineAuthority: caller.participantAuthority } : {}
+      );
       return {
         [MEMORY_MCP_TOOL_NAMES.COLLAB_LIST_TARGETS]: async (input) => {
-          const denied = await assertOwnerCollabAllowed();
+          const denied = assertCollabAllowed();
           if (denied) return denied;
           const args = pickAllowedMcpArgs(input, ['project', 'sameProjectOnly', 'server', 'includeOffline']);
           const project = stringArg(args, 'project');
@@ -6831,7 +6860,10 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
               sameProjectOnly,
               includeOffline,
               ...(server ? { server } : {}),
+              ...authorityOption(),
             }, deps.collabDeps?.clientDeps);
+            const actorKey = await resolveActorScopeKey();
+            const knownServerIdsByName = getKnownServerIdsMap(actorKey);
             const seenIdsByName = new Map<string, Set<string>>();
             for (const entry of res.servers) {
               const nameKey = entry.serverName?.trim().toLowerCase();
@@ -6848,21 +6880,24 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
                 knownServerIdsByName.delete(nameKey);
               }
             }
-            const localSessions = deps.sendDeps?.listSessions ? deps.sendDeps.listSessions() : listStoredSessions();
+            const allowLocalQuotaEnrichment = await isOwnerScopeForLocalQuota();
             const localObservations: CollabQuotaObservationInput[] = [];
-            for (const s of localSessions) {
-              if (!s || isIncognitoSessionName(s.name)) continue;
-              if (s.state === 'stopped') continue;
-              if (s.executionCloneMetadata?.kind === EXECUTION_CLONE_KIND) continue;
-              if (isKnownTestSessionLike({ name: s.name, projectName: s.projectName, projectDir: s.projectDir })) continue;
-              if (!s.quotaLabel && !s.quotaUsageLabel && !s.quotaMeta) continue;
-              localObservations.push({
-                agentType: s.agentType,
-                quotaLabel: s.quotaLabel ?? null,
-                quotaUsageLabel: s.quotaUsageLabel ?? null,
-                quotaMeta: s.quotaMeta ?? null,
-                sessionUpdatedAt: s.updatedAt ?? null,
-              });
+            if (allowLocalQuotaEnrichment) {
+              const localSessions = deps.sendDeps?.listSessions ? deps.sendDeps.listSessions() : listStoredSessions();
+              for (const s of localSessions) {
+                if (!s || isIncognitoSessionName(s.name)) continue;
+                if (s.state === 'stopped') continue;
+                if (s.executionCloneMetadata?.kind === EXECUTION_CLONE_KIND) continue;
+                if (isKnownTestSessionLike({ name: s.name, projectName: s.projectName, projectDir: s.projectDir })) continue;
+                if (!s.quotaLabel && !s.quotaUsageLabel && !s.quotaMeta) continue;
+                localObservations.push({
+                  agentType: s.agentType,
+                  quotaLabel: s.quotaLabel ?? null,
+                  quotaUsageLabel: s.quotaUsageLabel ?? null,
+                  quotaMeta: s.quotaMeta ?? null,
+                  sessionUpdatedAt: s.updatedAt ?? null,
+                });
+              }
             }
             let selfServer: CollabSelfServerSummary | null | undefined = res.selfServer;
             if (selfServer && localObservations.length > 0) {
@@ -6912,7 +6947,7 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
           }
         },
         [MEMORY_MCP_TOOL_NAMES.COLLAB_LIST_TASKS]: async (input) => {
-          const denied = await assertOwnerCollabAllowed();
+          const denied = assertCollabAllowed();
           if (denied) return denied;
           const args = pickAllowedMcpArgs(input, ['project', 'sameProjectOnly', 'includeSelf', 'server', 'taskStatus', 'limit']);
           const project = stringArg(args, 'project');
@@ -6937,6 +6972,7 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
               ...(server ? { server } : {}),
               taskStatus,
               ...(rawLimit !== undefined ? { limit: rawLimit } : {}),
+              ...authorityOption(),
             }, deps.collabDeps?.clientDeps);
             return {
               status: 'ok',
@@ -6948,7 +6984,7 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
           }
         },
         [MEMORY_MCP_TOOL_NAMES.COLLAB_GET_TASK]: async (input) => {
-          const denied = await assertOwnerCollabAllowed();
+          const denied = assertCollabAllowed();
           if (denied) return denied;
           const args = pickAllowedMcpArgs(input, ['taskId', 'server']);
           const taskId = stringArg(args, 'taskId');
@@ -6960,6 +6996,8 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
             return error(MCP_ERROR_REASONS.VALIDATION_FAILED, 'server identifier exceeds maximum length');
           }
           const nameKey = server ? server.toLowerCase() : '';
+          const actorKey = await resolveActorScopeKey();
+          const knownServerIdsByName = getKnownServerIdsMap(actorKey);
           const cachedServerId = nameKey ? knownServerIdsByName.get(nameKey) : undefined;
           const getTaskFn = deps.collabDeps?.getTask ?? clientCollabGetTask;
           try {
@@ -6969,7 +7007,7 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
                 taskId,
                 ...(server ? { server } : {}),
                 ...(cachedServerId ? { stickyServerId: cachedServerId } : {}),
-                ...(caller.participantAuthority ? { sharedMachineAuthority: caller.participantAuthority } : {}),
+                ...authorityOption(),
               }, deps.collabDeps?.clientDeps);
             } catch (err) {
               if (!cachedServerId || !nameKey) throw err;
@@ -6982,7 +7020,7 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
               res = await getTaskFn({
                 taskId,
                 ...(server ? { server } : {}),
-                ...(caller.participantAuthority ? { sharedMachineAuthority: caller.participantAuthority } : {}),
+                ...authorityOption(),
               }, deps.collabDeps?.clientDeps);
             }
             if (nameKey && res.task.serverId) {
@@ -6997,7 +7035,7 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
           }
         },
         [MEMORY_MCP_TOOL_NAMES.COLLAB_SEND]: async (input) => {
-          const denied = await assertOwnerCollabAllowed();
+          const denied = assertCollabAllowed();
           if (denied) return denied;
           const args = pickAllowedMcpArgs(input, [
             'targetServer',
@@ -7023,6 +7061,8 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
           const replyToMessageId = stringArg(args, 'replyToMessageId');
           const idempotencyKey = stringArg(args, 'idempotencyKey');
           const nameKey = targetServer.toLowerCase();
+          const actorKey = await resolveActorScopeKey();
+          const knownServerIdsByName = getKnownServerIdsMap(actorKey);
           const cachedServerId = knownServerIdsByName.get(nameKey);
           const buildSendPayload = (stickyId?: string) => ({
             targetServer,
@@ -7036,6 +7076,7 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
             ...(correlationId ? { correlationId } : {}),
             ...(replyToMessageId ? { replyToMessageId } : {}),
             ...(idempotencyKey ? { idempotencyKey } : {}),
+            ...authorityOption(),
           });
           try {
             const sendFn = deps.collabDeps?.sendMessage ?? clientCollabSendMessage;
@@ -7069,7 +7110,7 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
           }
         },
         [MEMORY_MCP_TOOL_NAMES.COLLAB_SESSION_HISTORY]: async (input) => {
-          const denied = await assertOwnerCollabAllowed();
+          const denied = assertCollabAllowed();
           if (denied) return denied;
           const args = pickAllowedMcpArgs(input, [
             'targetServer',
@@ -7116,7 +7157,7 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
               callerProjectRoot: resolveCallerProjectRootHint(),
               kind: rawKind,
               limit: rawLimit,
-              ...(caller.participantAuthority ? { sharedMachineAuthority: caller.participantAuthority } : {}),
+              ...authorityOption(),
             }, deps.collabDeps?.clientDeps);
             return {
               status: 'ok',
