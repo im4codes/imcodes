@@ -25,6 +25,8 @@
 
 export const SESSION_IDENTITY_CAPABILITY_PROJECT_SYNC_V1 = 'session-identity.project-sync.v1' as const;
 export const SESSION_IDENTITY_NOTIFY_CHANNEL = 'imcodes_session_identity_sync' as const;
+export const SESSION_IDENTITY_REPORT_HOOK_PATH = '/session-identity/report' as const;
+export const SESSION_IDENTITY_HOOK_TOKEN_HEADER = 'x-imcodes-hook-token' as const;
 
 export const SESSION_IDENTITY_WS = {
   LOCAL_REQUEST: 'session_identity.local_request',
@@ -78,6 +80,13 @@ export const SESSION_IDENTITY_WS = {
    */
   RESOLVE_QUERY: 'session_identity.resolve_query',
   RESOLVE_RESPONSE: 'session_identity.resolve_response',
+  /**
+   * Server -> browser, fire-and-forget: lightweight metadata-only notification
+   * emitted when an identity profile changes via MCP, Web HTTP, or cross-pod
+   * PG NOTIFY. Contains no content; open SessionIdentityTabs panels subscribe
+   * to refresh automatically. Older browsers ignore unknown types safely.
+   */
+  CHANGED: 'session_identity.changed',
 } as const;
 
 export type SessionIdentityWsType = typeof SESSION_IDENTITY_WS[keyof typeof SESSION_IDENTITY_WS];
@@ -168,6 +177,17 @@ export interface SessionIdentityProjectSyncRequest {
   totalChunks?: number;
 }
 
+export interface SessionIdentityChangedMessage {
+  type: typeof SESSION_IDENTITY_WS.CHANGED;
+  scope: 'user' | 'project' | 'pair' | 'session';
+  scopeKey: string;
+  revision?: number;
+  deleted?: boolean;
+  updatedAt: number;
+  source?: 'web' | 'mcp';
+  localOverride?: boolean;
+}
+
 export interface SessionIdentityNotifyPayload {
   userId: string;
   scope: 'project';
@@ -210,7 +230,7 @@ export interface SessionIdentityMigrateConfirm {
 
 export interface SessionIdentityLocalReport {
   type: typeof SESSION_IDENTITY_WS.LOCAL_REPORT;
-  scope: 'project' | 'session';
+  scope: 'project' | 'session' | 'pair';
   scopeKey: string;
   deleted?: boolean;
   contentHash?: string;

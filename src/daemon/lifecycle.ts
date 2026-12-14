@@ -183,6 +183,7 @@ import {
 import { runOrderedDaemonShutdown } from './ordered-shutdown.js';
 import { startSessionIdentitySync, stopSessionIdentitySync } from './session-identity-sync.js';
 import { setSessionIdentityReportSender } from './session-identity-local-store.js';
+import { SESSION_IDENTITY_WS } from '../../shared/session-identity-ws.js';
 import {
   maybeSyncCanonicalProjectForSession,
   requestProjectIdentitySync,
@@ -1998,7 +1999,12 @@ export async function startup(): Promise<DaemonContext> {
   // tsk_cd_identity_daemon_storage). Set once here; session-identity-local-store.ts
   // calls it on every local write.
   if (serverLink) {
-    setSessionIdentityReportSender((report) => serverLink!.send(report));
+    setSessionIdentityReportSender((report) => {
+      serverLink!.send(report);
+      if (report.type === SESSION_IDENTITY_WS.PROJECT_REPORT) {
+        void syncActiveProjectSubscriptions(serverLink!).catch(() => {});
+      }
+    });
     serverLink.onOpen(() => {
       resetSyncedCanonicalProjectCache();
       void requestSessionIdentityMigration(serverLink!);

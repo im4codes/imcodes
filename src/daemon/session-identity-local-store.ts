@@ -1,9 +1,10 @@
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, statSync } from 'node:fs';
+import http from 'node:http';
 import { dirname, join } from 'node:path';
 import { createRequire } from 'node:module';
 import { resolveImcodesHome } from '../util/windows-daemon-lock.js';
-import { assertNotRealImcodesPathInTests } from '../util/test-home-guard.js';
+import { assertNotRealImcodesPathInTests, isRealImcodesPath, isUnderTestRunner } from '../util/test-home-guard.js';
 import { suppressSqliteExperimentalWarning } from '../util/suppress-sqlite-warning.js';
 import logger from '../util/logger.js';
 import {
@@ -17,7 +18,16 @@ import {
   type SessionIdentityProfile,
   type SessionIdentityScope,
 } from '../../shared/session-identity.js';
-import { SESSION_IDENTITY_WS } from '../../shared/session-identity-ws.js';
+import {
+  SESSION_IDENTITY_HOOK_TOKEN_HEADER,
+  SESSION_IDENTITY_REPORT_HOOK_PATH,
+  SESSION_IDENTITY_WS,
+} from '../../shared/session-identity-ws.js';
+import {
+  HOOK_SESSION_CREDENTIAL_ENV,
+  hookCredentialHeaders,
+} from '../../shared/hook-session-credential.js';
+import { imcodesHomeDir, readLocalDaemonServerToken, resolveHookAuthority } from './hook-port.js';
 import { registerMemoryProbe } from './memory-probes.js';
 
 const require = createRequire(import.meta.url);
@@ -40,12 +50,74 @@ let reportSender: SessionIdentityReportSender | null = null;
 export function setSessionIdentityReportSender(sender: SessionIdentityReportSender | null): void {
   reportSender = sender;
 }
-function report(payload: Record<string, unknown>): void {
+export function getSessionIdentityReportSender(): SessionIdentityReportSender | null {
+  return reportSender;
+}
+
+const HOOK_IDENTITY_REPORT_TIMEOUT_MS = 1500;
+
+async function forwardSessionIdentityReportViaHook(payload: Record<string, unknown>): Promise<void> {
+  if (isUnderTestRunner() && isRealImcodesPath(imcodesHomeDir())) return;
   try {
-    reportSender?.(payload);
+    const resolution = await resolveHookAuthority();
+    if (!resolution.ok) return;
+    const hookToken = readLocalDaemonServerToken();
+    const sessionName = process.env.IMCODES_SESSION?.trim() || process.env.IMCODES_DAEMON_SESSION_NAME?.trim();
+    const sessionCred = process.env[HOOK_SESSION_CREDENTIAL_ENV]?.trim();
+    if (!hookToken && !(sessionName && sessionCred)) return;
+
+    const body = JSON.stringify(payload);
+    const headers: Record<string, string | number> = {
+      'Content-Type': 'application/json',
+      'Content-Length': Buffer.byteLength(body),
+      ...(hookToken ? { [SESSION_IDENTITY_HOOK_TOKEN_HEADER]: hookToken } : {}),
+      ...(sessionName && (sessionCred || !hookToken)
+        ? { 'x-imcodes-session': sessionName, ...hookCredentialHeaders(process.env) }
+        : {}),
+    };
+
+    await new Promise<void>((resolve) => {
+      let settled = false;
+      const done = () => {
+        if (settled) return;
+        settled = true;
+        resolve();
+      };
+      const req = http.request({
+        agent: false,
+        hostname: '127.0.0.1',
+        port: resolution.port,
+        path: SESSION_IDENTITY_REPORT_HOOK_PATH,
+        method: 'POST',
+        headers,
+      }, (res) => {
+        res.resume();
+        res.on('end', done);
+        res.on('error', done);
+      });
+      req.setTimeout(HOOK_IDENTITY_REPORT_TIMEOUT_MS, () => {
+        req.destroy();
+        done();
+      });
+      req.on('error', done);
+      req.write(body);
+      req.end();
+    });
   } catch {
-    // Best-effort; the local write already succeeded.
+    // Best-effort; local write already succeeded.
   }
+}
+
+async function dispatchReport(payload: Record<string, unknown>): Promise<void> {
+  if (reportSender) {
+    try {
+      reportSender(payload);
+    } catch {
+      // Best-effort; the local write already succeeded.
+    }
+    return;
+  }
+  await forwardSessionIdentityReportViaHook(payload);
 }
 
 const STORE_FILE = 'session-identities.json';
@@ -922,14 +994,14 @@ export async function putLocalSessionIdentityProfile(input: LocalIdentityWrite):
 
   if (!input.skipReport) {
     if (profile.scope === 'user') {
-      report({
+      await dispatchReport({
         type: SESSION_IDENTITY_WS.USER_REPORT,
         content: truncateSessionIdentityForSync(profile.content, SESSION_IDENTITY_SCOPES.USER).content,
         source: profile.source, sourceFile: profile.sourceFile,
       });
     } else if (profile.scope === 'project') {
       if (!isLocalProjectIdentityOverrideKey(profile.scopeKey) && isCanonicalProjectIdentityKey(profile.scopeKey)) {
-        report({
+        await dispatchReport({
           type: SESSION_IDENTITY_WS.PROJECT_REPORT,
           scopeKey: profile.scopeKey,
           content: truncateSessionIdentityForSync(profile.content, SESSION_IDENTITY_SCOPES.PROJECT).content,
@@ -939,7 +1011,7 @@ export async function putLocalSessionIdentityProfile(input: LocalIdentityWrite):
       }
       // Non-canonical projects (tmp / local/...) and local:* overrides never report or sync to server.
     } else {
-      report({
+      await dispatchReport({
         type: SESSION_IDENTITY_WS.LOCAL_REPORT, scope: profile.scope, scopeKey: profile.scopeKey,
         contentHash: profile.contentHash, contentLength: sessionIdentityContentLength(profile.content),
         revision: profile.revision, updatedAt: profile.updatedAt,
@@ -1034,13 +1106,13 @@ export async function removeLocalSessionIdentityProfile(
   const existed = await removeLocalSessionIdentityProfileQuiet(scope, scopeKey);
   if (existed && !opts?.skipReport) {
     if (scope === 'user') {
-      report({ type: SESSION_IDENTITY_WS.USER_REPORT, deleted: true });
+      await dispatchReport({ type: SESSION_IDENTITY_WS.USER_REPORT, deleted: true });
     } else if (scope === 'project') {
       if (!isLocalProjectIdentityOverrideKey(scopeKey) && isCanonicalProjectIdentityKey(scopeKey)) {
-        report({ type: SESSION_IDENTITY_WS.PROJECT_REPORT, scopeKey, deleted: true });
+        await dispatchReport({ type: SESSION_IDENTITY_WS.PROJECT_REPORT, scopeKey, deleted: true });
       }
     } else {
-      report({ type: SESSION_IDENTITY_WS.LOCAL_REPORT, scope, scopeKey, deleted: true });
+      await dispatchReport({ type: SESSION_IDENTITY_WS.LOCAL_REPORT, scope, scopeKey, deleted: true });
     }
   }
   return existed;

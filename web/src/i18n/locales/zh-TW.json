@@ -1183,6 +1183,8 @@
     "identityProjectModeCloud": "雲端同步（跨裝置）",
     "identityProjectModeLocal": "本機覆蓋（僅目前裝置）",
     "identityProjectLocalActiveBadge": "本機覆蓋已生效",
+    "identityRemoteUpdatedNotice": "身份已在外部更新。點擊重新整理以載入最新內容（避免覆蓋未儲存修改）。",
+    "identityRemoteRefreshAction": "重新整理",
     "modelSettings": {
       "label": "工作階段模型",
       "help": "使用與模型捷徑相同的執行階段命令切換此工作階段的模型。",

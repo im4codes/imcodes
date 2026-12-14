@@ -1183,6 +1183,8 @@
     "identityProjectModeCloud": "Синхронизация (все устройства)",
     "identityProjectModeLocal": "Локальное переопределение (эта машина)",
     "identityProjectLocalActiveBadge": "Локальное переопределение активно",
+    "identityRemoteUpdatedNotice": "Обновлено извне. Нажмите «Обновить», чтобы загрузить актуальное содержимое.",
+    "identityRemoteRefreshAction": "Обновить",
     "modelSettings": {
       "label": "Модель сеанса",
       "help": "Переключите модель сеанса той же командой среды выполнения, что и в быстром меню.",

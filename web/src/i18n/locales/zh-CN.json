@@ -1183,6 +1183,8 @@
     "identityProjectModeCloud": "云端同步（跨设备）",
     "identityProjectModeLocal": "本机覆盖（仅当前设备）",
     "identityProjectLocalActiveBadge": "本机覆盖已生效",
+    "identityRemoteUpdatedNotice": "身份已在外部更新。点击刷新以加载最新内容（不会覆盖当前未保存修改，除非确认刷新）。",
+    "identityRemoteRefreshAction": "刷新",
     "modelSettings": {
       "label": "会话模型",
       "help": "使用与模型快捷入口相同的运行时命令切换此会话的模型。",

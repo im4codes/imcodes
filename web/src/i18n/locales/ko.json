@@ -1183,6 +1183,8 @@
     "identityProjectModeCloud": "동기화됨(모든 기기)",
     "identityProjectModeLocal": "로컬 재정의(이 머신)",
     "identityProjectLocalActiveBadge": "로컬 재정의 활성",
+    "identityRemoteUpdatedNotice": "외부에서 업데이트되었습니다. 저장되지 않은 편집을 덮어쓰지 않았습니다. 최신 내용을 불러오려면 새로고침하세요.",
+    "identityRemoteRefreshAction": "새로고침",
     "modelSettings": {
       "label": "세션 모델",
       "help": "모델 바로가기와 동일한 런타임 명령으로 이 세션의 모델을 전환합니다.",

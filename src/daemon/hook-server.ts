@@ -14,7 +14,7 @@
  * All hook scripts and plugins read this value at write time.
  */
 import { isLocalHookRequest } from './hook-request-guard.js';
-import { hookClaimAllowed, hookCredentialMatches } from './hook-session-credential.js';
+import { hookClaimAllowed, hookCredentialMatches, sameHookCredential } from './hook-session-credential.js';
 import { HOOK_SESSION_CREDENTIAL_ERROR, HOOK_SESSION_CREDENTIAL_HEADER } from '../../shared/hook-session-credential.js';
 import { FS_READ_ERROR_CODES } from '../../shared/fs-read-error-codes.js';
 import {
@@ -58,6 +58,7 @@ import {
   HOOK_BIND_RETRY_SPAN,
   HOOK_REBIND_RETRY,
   publishHookAuthority,
+  readLocalDaemonServerToken,
   readSavedHookPort,
 } from './hook-port.js';
 import { boundedExponentialBackoffMs } from '../../shared/context-store-rpc.js';
@@ -127,6 +128,18 @@ import {
 } from '../../shared/shared-machine-authority.js';
 import { MCP_ERROR_REASONS } from '../../shared/memory-mcp-errors.js';
 import { AMBIGUOUS_PARTICIPANT_ACTOR, readSenderParticipantTurn } from './sender-participant-turn.js';
+import {
+  SESSION_IDENTITY_HOOK_TOKEN_HEADER,
+  SESSION_IDENTITY_REPORT_HOOK_PATH,
+  SESSION_IDENTITY_WS,
+} from '../../shared/session-identity-ws.js';
+import {
+  SESSION_IDENTITY_SCOPES,
+  isCanonicalProjectIdentityKey,
+  isLocalProjectIdentityOverrideKey,
+  sessionIdentityScopeKeyError,
+} from '../../shared/session-identity.js';
+import { getSessionIdentityReportSender } from './session-identity-local-store.js';
 import {
   readActiveTreeAuthorityForSession,
   readProcessSharedMachineParticipants,
@@ -1289,6 +1302,113 @@ export interface HookServerOptions {
   switchSessionModel?: (sessionName: string, model?: string, thinking?: string) => Promise<import('../../shared/session-model-control.js').SessionModelSwitchResult | import('../../shared/session-model-control.js').SessionThinkingSwitchResult>;
   /** Test seam for live host CLI-control authoritative verification without touching local config files. */
   verifyCliControl?: () => Promise<CliControlVerifyResult>;
+  /** Test seam overriding the local `server.json` token used to authorize `/session-identity/report`. */
+  sessionIdentityReportToken?: string;
+  /** Test seam for forwarding validated `/session-identity/report` payloads to ServerLink. */
+  forwardSessionIdentityReport?: (report: Record<string, unknown>) => void | Promise<void>;
+}
+
+function readHookBearerOrHeaderToken(headers: http.IncomingHttpHeaders): string | null {
+  const explicit = headers[SESSION_IDENTITY_HOOK_TOKEN_HEADER];
+  const explicitVal = (Array.isArray(explicit) ? explicit[0] : explicit)?.trim();
+  if (explicitVal) return explicitVal;
+  const auth = headers.authorization;
+  const authVal = (Array.isArray(auth) ? auth[0] : auth)?.trim();
+  if (authVal && /^bearer\s+/i.test(authVal)) {
+    const token = authVal.slice(7).trim();
+    if (token) return token;
+  }
+  return null;
+}
+
+function validateSessionIdentityReportPayload(raw: unknown): Record<string, unknown> | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const record = raw as Record<string, unknown>;
+  const source = record.source === 'web' || record.source === 'mcp' ? record.source : undefined;
+  const sourceFile = typeof record.sourceFile === 'string' ? record.sourceFile : undefined;
+  switch (record.type) {
+    case SESSION_IDENTITY_WS.USER_REPORT: {
+      if (record.deleted === true) {
+        return {
+          type: SESSION_IDENTITY_WS.USER_REPORT,
+          deleted: true,
+          ...(source ? { source } : {}),
+        };
+      }
+      if (typeof record.content !== 'string') return null;
+      return {
+        type: SESSION_IDENTITY_WS.USER_REPORT,
+        content: record.content,
+        ...(source ? { source } : {}),
+        ...(sourceFile !== undefined ? { sourceFile } : {}),
+      };
+    }
+    case SESSION_IDENTITY_WS.PROJECT_REPORT: {
+      const scopeKey = typeof record.scopeKey === 'string' ? record.scopeKey.trim() : '';
+      if (
+        !scopeKey
+        || sessionIdentityScopeKeyError(SESSION_IDENTITY_SCOPES.PROJECT, scopeKey) !== null
+        || isLocalProjectIdentityOverrideKey(scopeKey)
+        || !isCanonicalProjectIdentityKey(scopeKey)
+      ) {
+        return null;
+      }
+      if (record.deleted === true) {
+        return {
+          type: SESSION_IDENTITY_WS.PROJECT_REPORT,
+          scopeKey,
+          deleted: true,
+          ...(source ? { source } : {}),
+        };
+      }
+      if (typeof record.content !== 'string') return null;
+      return {
+        type: SESSION_IDENTITY_WS.PROJECT_REPORT,
+        scopeKey,
+        content: record.content,
+        ...(source ? { source } : {}),
+        ...(sourceFile !== undefined ? { sourceFile } : {}),
+      };
+    }
+    case SESSION_IDENTITY_WS.LOCAL_REPORT: {
+      const scope = record.scope === SESSION_IDENTITY_SCOPES.SESSION || record.scope === SESSION_IDENTITY_SCOPES.PAIR
+        ? record.scope
+        : null;
+      const scopeKey = typeof record.scopeKey === 'string' ? record.scopeKey.trim() : '';
+      if (!scope || !scopeKey || sessionIdentityScopeKeyError(scope, scopeKey) !== null) return null;
+      if (record.deleted === true) {
+        return {
+          type: SESSION_IDENTITY_WS.LOCAL_REPORT,
+          scope,
+          scopeKey,
+          deleted: true,
+          ...(source ? { source } : {}),
+        };
+      }
+      if (
+        typeof record.contentHash !== 'string'
+        || !record.contentHash
+        || typeof record.contentLength !== 'number'
+        || !Number.isFinite(record.contentLength)
+        || record.contentLength < 0
+      ) {
+        return null;
+      }
+      return {
+        type: SESSION_IDENTITY_WS.LOCAL_REPORT,
+        scope,
+        scopeKey,
+        contentHash: record.contentHash,
+        contentLength: record.contentLength,
+        ...(typeof record.revision === 'number' && Number.isFinite(record.revision) ? { revision: record.revision } : {}),
+        ...(typeof record.updatedAt === 'number' && Number.isFinite(record.updatedAt) ? { updatedAt: record.updatedAt } : {}),
+        ...(source ? { source } : {}),
+        ...(sourceFile !== undefined ? { sourceFile } : {}),
+      };
+    }
+    default:
+      return null;
+  }
 }
 
 async function resolveLiveSessionSharedMachineAuthority(params: {
@@ -1725,6 +1845,45 @@ export async function startHookServer(
       } catch (err) {
         res.writeHead(500, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ ok: false, error: err instanceof Error ? err.message : String(err) }));
+      }
+      return;
+    }
+
+    if (urlPath === SESSION_IDENTITY_REPORT_HOOK_PATH) {
+      const senderHeader = req.headers['x-imcodes-session'];
+      const senderSessionName = (Array.isArray(senderHeader) ? senderHeader[0] : senderHeader)?.trim() || undefined;
+      const expectedToken = options.sessionIdentityReportToken ?? readLocalDaemonServerToken(options.authorityHome);
+      const presentedToken = readHookBearerOrHeaderToken(req.headers);
+      const tokenAuthorized = Boolean(
+        expectedToken
+        && presentedToken
+        && sameHookCredential(expectedToken, presentedToken),
+      );
+      const sessionAuthorized = Boolean(senderSessionName && hookCredentialMatches(senderSessionName, req.headers));
+      if (!tokenAuthorized && !sessionAuthorized) {
+        res.writeHead(403, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: false, error: 'session_identity_report_unauthorized' }));
+        return;
+      }
+      try {
+        const parsed = JSON.parse(await readBody(req, MEMORY_MCP_DAEMON_RPC_MAX_BODY_BYTES)) as unknown;
+        const validated = validateSessionIdentityReportPayload(parsed);
+        if (!validated) {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: false, error: 'session_identity_report_invalid' }));
+          return;
+        }
+        const forward = options.forwardSessionIdentityReport ?? getSessionIdentityReportSender();
+        if (forward) {
+          await forward(validated);
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, forwarded: Boolean(forward) }));
+      } catch (err) {
+        const msg = (err as Error).message;
+        const status = msg === 'body too large' ? 413 : 400;
+        res.writeHead(status, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: false, error: status === 413 ? 'request body too large' : 'bad request' }));
       }
       return;
     }

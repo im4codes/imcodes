@@ -1652,4 +1652,236 @@ describe('Cross-device shared PROJECT identity & security boundaries (server)', 
     }, true);
     expect(d2.sent.filter((m) => m.type === SESSION_IDENTITY_WS.PUSH)).toHaveLength(0);
   });
+
+  it('broadcasts SESSION_IDENTITY_WS.CHANGED to authorized browsers on MCP reports, PG NOTIFY, and HTTP writes with share/account isolation', async () => {
+    const mem = makeMemDb({
+      ownerUserId: 'user-1',
+      sessions: [
+        { serverId: uid('dummy'), name: 'deck_imcodes_brain' },
+      ],
+    });
+    const srvId = uid('srv-notify-web');
+    const daemon = await trackConnectDaemon(srvId, mem.db, {
+      sessions: [{ name: 'deck_imcodes_brain', project: 'imcodes', projectId: CANONICAL_PROJECT }],
+    });
+    const bridge = WsBridge.get(srvId);
+
+    const makeBrowser = () => {
+      const ws = new MockDaemonWs();
+      ws.localContent.clear();
+      ws.sent.length = 0;
+      return ws;
+    };
+
+    const ownerBrowser = makeBrowser();
+    bridge.handleBrowserConnection(ownerBrowser as never, 'user-1', mem.db);
+
+    const crossAccountBrowser = makeBrowser();
+    bridge.handleBrowserConnection(crossAccountBrowser as never, 'user-2', mem.db);
+
+    const viewerShareBrowser = makeBrowser();
+    bridge.handleShareBrowserConnection(viewerShareBrowser as never, 'viewer-user', mem.db, {
+      ticketId: 'tick-view',
+      target: { kind: 'server', serverId: srvId },
+      snapshot: {
+        target: { kind: 'server', serverId: srvId },
+        effectiveRole: 'viewer',
+        historyCutoffAt: 0,
+        nextCoverageRecheckAt: null,
+        coveringShareIds: ['s1'],
+        primaryShareId: 's1',
+        authorizedAt: 1,
+      },
+    });
+
+    const serverParticipantBrowser = makeBrowser();
+    bridge.handleShareBrowserConnection(serverParticipantBrowser as never, 'part-srv', mem.db, {
+      ticketId: 'tick-srv-part',
+      target: { kind: 'server', serverId: srvId },
+      snapshot: {
+        target: { kind: 'server', serverId: srvId },
+        effectiveRole: 'participant',
+        serverParticipantAuthority: true,
+        historyCutoffAt: 0,
+        nextCoverageRecheckAt: null,
+        coveringShareIds: ['s2'],
+        primaryShareId: 's2',
+        authorizedAt: 1,
+      },
+    });
+
+    const sessionParticipantBrowser = makeBrowser();
+    bridge.handleShareBrowserConnection(sessionParticipantBrowser as never, 'part-sess', mem.db, {
+      ticketId: 'tick-sess-part',
+      target: { kind: 'main', serverId: srvId, sessionName: 'deck_imcodes_brain' },
+      snapshot: {
+        target: { kind: 'main', serverId: srvId, sessionName: 'deck_imcodes_brain' },
+        effectiveRole: 'participant',
+        historyCutoffAt: 0,
+        nextCoverageRecheckAt: null,
+        coveringShareIds: ['s3'],
+        primaryShareId: 's3',
+        authorizedAt: 1,
+      },
+    });
+
+    const changedOf = (ws: MockDaemonWs) => ws.sent.filter((m) => m.type === SESSION_IDENTITY_WS.CHANGED);
+    const clearChanged = () => {
+      for (const b of [ownerBrowser, crossAccountBrowser, viewerShareBrowser, serverParticipantBrowser, sessionParticipantBrowser]) {
+        b.sent.length = 0;
+      }
+    };
+
+    try {
+      clearChanged();
+
+      // 1. Daemon USER_REPORT set & delete -> owner only
+      daemon.emit('message', Buffer.from(JSON.stringify({
+        type: SESSION_IDENTITY_WS.USER_REPORT,
+        content: 'Owner MCP user prompt',
+        source: 'mcp',
+      })));
+      await flushAsync();
+      daemon.emit('message', Buffer.from(JSON.stringify({
+        type: SESSION_IDENTITY_WS.USER_REPORT,
+        deleted: true,
+        source: 'mcp',
+      })));
+      await flushAsync();
+
+      expect(changedOf(ownerBrowser)).toEqual([
+        expect.objectContaining({ scope: 'user', scopeKey: '', deleted: false, source: 'mcp' }),
+        expect.objectContaining({ scope: 'user', scopeKey: '', deleted: true, source: 'mcp' }),
+      ]);
+      expect(changedOf(crossAccountBrowser)).toHaveLength(0);
+      expect(changedOf(viewerShareBrowser)).toHaveLength(0);
+      expect(changedOf(serverParticipantBrowser)).toHaveLength(0);
+      expect(changedOf(sessionParticipantBrowser)).toHaveLength(0);
+
+      // 2. Daemon canonical PROJECT_REPORT set & delete -> owner only
+      clearChanged();
+      daemon.emit('message', Buffer.from(JSON.stringify({
+        type: SESSION_IDENTITY_WS.PROJECT_REPORT,
+        scopeKey: CANONICAL_PROJECT,
+        content: 'MCP canonical project rule',
+        source: 'mcp',
+      })));
+      await flushAsync();
+      daemon.emit('message', Buffer.from(JSON.stringify({
+        type: SESSION_IDENTITY_WS.PROJECT_REPORT,
+        scopeKey: CANONICAL_PROJECT,
+        deleted: true,
+        source: 'mcp',
+      })));
+      await flushAsync();
+
+      expect(changedOf(ownerBrowser)).toEqual([
+        expect.objectContaining({ scope: 'project', scopeKey: CANONICAL_PROJECT, deleted: false, source: 'mcp' }),
+        expect.objectContaining({ scope: 'project', scopeKey: CANONICAL_PROJECT, deleted: true, source: 'mcp' }),
+      ]);
+      expect(changedOf(crossAccountBrowser)).toHaveLength(0);
+      expect(changedOf(viewerShareBrowser)).toHaveLength(0);
+      expect(changedOf(serverParticipantBrowser)).toHaveLength(0);
+      expect(changedOf(sessionParticipantBrowser)).toHaveLength(0);
+
+      // 3. Cross-pod PG NOTIFY with excludeServerId === srvId (NO eligible local daemon on this pod, ONLY open browser)
+      clearChanged();
+      const upsertNotifyPayload = mem.notifications.find((n) => n.channel === SESSION_IDENTITY_NOTIFY_CHANNEL && n.payload.includes('"deleted":false'))!.payload;
+      // Restore non-deleted row so handleSessionIdentityNotifyPayload verifies live content
+      mem.seedProfile({
+        user_id: 'user-1',
+        scope: 'project',
+        scope_key: CANONICAL_PROJECT,
+        content: 'Cross-pod canonical update',
+        content_hash: createHash('sha256').update('Cross-pod canonical update', 'utf8').digest('hex'),
+        revision: 9,
+        updated_at: 9000,
+        source: 'mcp',
+        source_file: null,
+        deleted_at: null,
+      });
+      await handleSessionIdentityNotifyPayload(mem.db, upsertNotifyPayload);
+      expect(changedOf(ownerBrowser)).toEqual([
+        expect.objectContaining({ scope: 'project', scopeKey: CANONICAL_PROJECT, deleted: false, revision: 9, source: 'mcp' }),
+      ]);
+      expect(changedOf(serverParticipantBrowser)).toHaveLength(0);
+
+      // 4. Daemon LOCAL_REPORT for session & pair (pair MUST NOT touch session_identity_metadata in PG)
+      clearChanged();
+      daemon.emit('message', Buffer.from(JSON.stringify({
+        type: SESSION_IDENTITY_WS.LOCAL_REPORT,
+        scope: 'pair',
+        scopeKey: 'tsk_notify_pair',
+        contentHash: 'h-pair',
+        contentLength: 10,
+        revision: 1,
+        updatedAt: 100,
+        source: 'mcp',
+      })));
+      await flushAsync();
+      expect(mem.metadata.get('user-1\0pair\0tsk_notify_pair')).toBeUndefined();
+      expect(changedOf(ownerBrowser)).toEqual([
+        expect.objectContaining({ scope: 'pair', scopeKey: 'tsk_notify_pair', deleted: false, source: 'mcp' }),
+      ]);
+      expect(changedOf(serverParticipantBrowser)).toHaveLength(1);
+      expect(changedOf(sessionParticipantBrowser)).toHaveLength(0);
+      expect(changedOf(viewerShareBrowser)).toHaveLength(0);
+
+      clearChanged();
+      daemon.emit('message', Buffer.from(JSON.stringify({
+        type: SESSION_IDENTITY_WS.LOCAL_REPORT,
+        scope: 'session',
+        scopeKey: `${srvId}:deck_imcodes_brain`,
+        contentHash: 'h-sess',
+        contentLength: 12,
+        revision: 2,
+        updatedAt: 200,
+        source: 'mcp',
+      })));
+      await flushAsync();
+      expect(changedOf(ownerBrowser)).toHaveLength(1);
+      expect(changedOf(serverParticipantBrowser)).toHaveLength(1);
+      expect(changedOf(sessionParticipantBrowser)).toHaveLength(1);
+      expect(changedOf(viewerShareBrowser)).toHaveLength(0);
+      expect(changedOf(crossAccountBrowser)).toHaveLength(0);
+
+      // 5. HTTP localOnly PUT/DELETE emits CHANGED with localOverride=true to owner only (never shares)
+      clearChanged();
+      const app = buildApp(makeEnv(mem.db));
+      const localPut = await app.request(`/api/session-identities?serverId=${srvId}`, {
+        method: 'PUT',
+        headers: { Authorization: bearer(), 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          scope: 'project',
+          scopeKey: CANONICAL_PROJECT,
+          localOnly: true,
+          content: 'Local override from web',
+        }),
+      });
+      expect(localPut.status).toBe(200);
+      expect(changedOf(ownerBrowser)).toEqual([
+        expect.objectContaining({ scope: 'project', localOverride: true, deleted: false, source: 'web' }),
+      ]);
+      expect(changedOf(serverParticipantBrowser)).toHaveLength(0);
+      expect(changedOf(sessionParticipantBrowser)).toHaveLength(0);
+
+      clearChanged();
+      const localDel = await app.request(`/api/session-identities?serverId=${srvId}&scope=project&scopeKey=${encodeURIComponent(CANONICAL_PROJECT)}&localOnly=true`, {
+        method: 'DELETE',
+        headers: { Authorization: bearer() },
+      });
+      expect(localDel.status).toBe(200);
+      expect(changedOf(ownerBrowser)).toEqual([
+        expect.objectContaining({ scope: 'project', localOverride: true, deleted: true, source: 'web' }),
+      ]);
+      expect(changedOf(serverParticipantBrowser)).toHaveLength(0);
+      expect(changedOf(sessionParticipantBrowser)).toHaveLength(0);
+    } finally {
+      ownerBrowser.close();
+      crossAccountBrowser.close();
+      viewerShareBrowser.close();
+      serverParticipantBrowser.close();
+      sessionParticipantBrowser.close();
+    }
+  });
 });

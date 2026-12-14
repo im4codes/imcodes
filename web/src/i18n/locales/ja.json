@@ -1183,6 +1183,8 @@
     "identityProjectModeCloud": "同期済み（全デバイス）",
     "identityProjectModeLocal": "ローカル上書き（このマシンのみ）",
     "identityProjectLocalActiveBadge": "ローカル上書きが有効",
+    "identityRemoteUpdatedNotice": "外部で更新されました。未保存の編集を失わないよう自動上書きはしていません。「更新」を押して最新内容を読み込んでください。",
+    "identityRemoteRefreshAction": "更新",
     "modelSettings": {
       "label": "セッションモデル",
       "help": "モデルショートカットと同じランタイムコマンドで、このセッションのモデルを切り替えます。",

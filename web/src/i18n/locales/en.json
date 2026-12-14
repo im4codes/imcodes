@@ -1183,6 +1183,8 @@
     "identityProjectModeCloud": "Synced (all devices)",
     "identityProjectModeLocal": "Local override (this machine)",
     "identityProjectLocalActiveBadge": "Local override active",
+    "identityRemoteUpdatedNotice": "Updated externally. Refresh to load the latest content without overwriting your edits.",
+    "identityRemoteRefreshAction": "Refresh",
     "modelSettings": {
       "label": "Session model",
       "help": "Switch the model for this session using the same runtime command as the model shortcut.",

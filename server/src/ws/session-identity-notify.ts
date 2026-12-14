@@ -56,7 +56,13 @@ export async function handleSessionIdentityNotifyPayload(
   const payload = parseSessionIdentityNotifyPayload(rawPayload);
   if (!payload) return;
 
-  if (!WsBridge.hasEligibleProjectSyncDaemon(payload.userId, payload.scopeKey, payload.excludeServerId)) {
+  const hasEligibleDaemon = WsBridge.hasEligibleProjectSyncDaemon(
+    payload.userId,
+    payload.scopeKey,
+    payload.excludeServerId,
+  );
+  const hasOpenBrowsers = WsBridge.hasOpenSessionIdentityOwnerBrowsers(payload.userId);
+  if (!hasEligibleDaemon && !hasOpenBrowsers) {
     return;
   }
 
@@ -66,14 +72,27 @@ export async function handleSessionIdentityNotifyPayload(
   if (!state) return;
 
   if (state.isDeleted) {
-    WsBridge.pushProjectIdentityToLocalDaemons({
-      userId: payload.userId,
-      scopeKey: payload.scopeKey,
-      deleted: true,
-      revision: state.profile.revision,
-      updatedAt: state.deletedAt ?? state.profile.updatedAt,
-      excludeServerId: payload.excludeServerId,
-    });
+    if (hasEligibleDaemon) {
+      WsBridge.pushProjectIdentityToLocalDaemons({
+        userId: payload.userId,
+        scopeKey: payload.scopeKey,
+        deleted: true,
+        revision: state.profile.revision,
+        updatedAt: state.deletedAt ?? state.profile.updatedAt,
+        excludeServerId: payload.excludeServerId,
+      });
+    }
+    if (hasOpenBrowsers) {
+      WsBridge.broadcastSessionIdentityChanged({
+        ownerUserId: payload.userId,
+        scope: SESSION_IDENTITY_SCOPES.PROJECT,
+        scopeKey: payload.scopeKey,
+        deleted: true,
+        revision: state.profile.revision,
+        updatedAt: state.deletedAt ?? state.profile.updatedAt,
+        source: state.profile.source,
+      });
+    }
     return;
   }
 
@@ -82,16 +101,29 @@ export async function handleSessionIdentityNotifyPayload(
   const projected = projectProfileForSync(state.profile);
   if (!projected.profile.content) return;
 
-  WsBridge.pushProjectIdentityToLocalDaemons({
-    userId: payload.userId,
-    scopeKey: payload.scopeKey,
-    deleted: false,
-    content: projected.profile.content,
-    contentHash: projected.profile.contentHash,
-    revision: projected.profile.revision,
-    updatedAt: projected.profile.updatedAt,
-    excludeServerId: payload.excludeServerId,
-  });
+  if (hasEligibleDaemon) {
+    WsBridge.pushProjectIdentityToLocalDaemons({
+      userId: payload.userId,
+      scopeKey: payload.scopeKey,
+      deleted: false,
+      content: projected.profile.content,
+      contentHash: projected.profile.contentHash,
+      revision: projected.profile.revision,
+      updatedAt: projected.profile.updatedAt,
+      excludeServerId: payload.excludeServerId,
+    });
+  }
+  if (hasOpenBrowsers) {
+    WsBridge.broadcastSessionIdentityChanged({
+      ownerUserId: payload.userId,
+      scope: SESSION_IDENTITY_SCOPES.PROJECT,
+      scopeKey: payload.scopeKey,
+      deleted: false,
+      revision: projected.profile.revision,
+      updatedAt: projected.profile.updatedAt,
+      source: projected.profile.source,
+    });
+  }
 }
 
 export function startSessionIdentityNotifyListener(

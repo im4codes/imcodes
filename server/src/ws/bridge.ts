@@ -391,6 +391,7 @@ import {
   SESSION_IDENTITY_CAPABILITY_PROJECT_SYNC_V1,
   SESSION_IDENTITY_LOCAL_RPC_TIMEOUT_MS,
   SESSION_IDENTITY_WS,
+  type SessionIdentityChangedMessage,
 } from '../../../shared/session-identity-ws.js';
 import {
   getLoadedEnterpriseServerPlugin,
@@ -21197,6 +21198,102 @@ export class WsBridge {
    * as `userId` (including owner, shared-session participant, and controlled sockets).
    * Strictly checks `browserUserIds.get(ws) === userId` to prevent cross-user leakage.
    */
+  static hasOpenSessionIdentityOwnerBrowsers(userId: string): boolean {
+    const cleanUserId = typeof userId === 'string' ? userId.trim() : '';
+    if (!cleanUserId) return false;
+    for (const bridge of WsBridge.instances.values()) {
+      if (bridge.daemonClaimState === SERVER_CLAIM_STATE.UNCLAIMED) continue;
+      if (bridge.daemonOwnerUserId !== cleanUserId) continue;
+      for (const ws of bridge.browserSockets) {
+        if (bridge.controlledTargetBrowserSockets.has(ws)) continue;
+        if (bridge.browserShareStates.has(ws)) continue;
+        if (bridge.browserUserIds.get(ws) !== cleanUserId) continue;
+        if (ws.readyState === WebSocket.OPEN) return true;
+      }
+    }
+    return false;
+  }
+
+  /**
+   * Broadcast a lightweight metadata-only identity change notification to
+   * authorized online browser sockets. Never leaks content and never broadcasts
+   * owner-only scopes (`user`, canonical `project`, `local:*` project overrides)
+   * or uncovered/incognito sessions to shared sockets or other accounts.
+   */
+  static broadcastSessionIdentityChanged(input: {
+    ownerUserId: string;
+    scope: 'user' | 'project' | 'pair' | 'session';
+    scopeKey: string;
+    revision?: number;
+    deleted?: boolean;
+    updatedAt?: number;
+    source?: 'web' | 'mcp';
+    localOverride?: boolean;
+    serverId?: string;
+    sessionName?: string;
+  }): number {
+    const cleanOwnerId = typeof input.ownerUserId === 'string' ? input.ownerUserId.trim() : '';
+    if (!cleanOwnerId) return 0;
+    const targetServerId = typeof input.serverId === 'string' && input.serverId.trim() ? input.serverId.trim() : undefined;
+    const isLocalOverrideKey = isLocalProjectIdentityOverrideKey(input.scopeKey);
+    const isCanonicalProject = input.scope === SESSION_IDENTITY_SCOPES.PROJECT && isCanonicalProjectIdentityKey(input.scopeKey);
+    const isProjectOwnerOnly = input.scope === SESSION_IDENTITY_SCOPES.PROJECT
+      && (input.localOverride === true || isLocalOverrideKey || isCanonicalProject);
+    const frame: SessionIdentityChangedMessage = {
+      type: SESSION_IDENTITY_WS.CHANGED,
+      scope: input.scope,
+      scopeKey: input.scopeKey,
+      ...(typeof input.revision === 'number' ? { revision: input.revision } : {}),
+      ...(input.deleted !== undefined ? { deleted: input.deleted } : {}),
+      updatedAt: typeof input.updatedAt === 'number' ? input.updatedAt : Date.now(),
+      ...(input.source ? { source: input.source } : {}),
+      ...(input.localOverride !== undefined ? { localOverride: input.localOverride } : {}),
+    };
+    const serialized = JSON.stringify(frame);
+    let sent = 0;
+    for (const bridge of WsBridge.instances.values()) {
+      if (targetServerId && bridge.serverId !== targetServerId) continue;
+      if (bridge.daemonClaimState === SERVER_CLAIM_STATE.UNCLAIMED) continue;
+      if (bridge.daemonOwnerUserId !== cleanOwnerId) continue;
+      for (const ws of bridge.browserSockets) {
+        if (bridge.controlledTargetBrowserSockets.has(ws)) continue;
+        if (ws.readyState !== WebSocket.OPEN) continue;
+        const shareState = bridge.browserShareStates.get(ws);
+        if (!shareState) {
+          if (bridge.browserUserIds.get(ws) !== cleanOwnerId) continue;
+          if (safeSend(ws, serialized)) sent += 1;
+          continue;
+        }
+        if (input.scope === SESSION_IDENTITY_SCOPES.USER) continue;
+        if (input.scope === SESSION_IDENTITY_SCOPES.PROJECT) {
+          if (isProjectOwnerOnly) continue;
+          // Non-canonical project identity is restricted to server-wide participants (never concrete session shares or viewers).
+          if (shareState.target.kind !== 'server' || shareState.snapshot.effectiveRole !== 'participant') continue;
+          if (safeSend(ws, serialized)) sent += 1;
+          continue;
+        }
+        if (input.scope === SESSION_IDENTITY_SCOPES.PAIR) {
+          const allowedPairShare = shareState.snapshot.effectiveRole === 'participant' && (
+            shareState.target.kind === 'server'
+            || (typeof input.sessionName === 'string' && input.sessionName.length > 0 && !bridge.incognitoSessions.has(input.sessionName) && shareStateMayUseIdentity(shareState, input.sessionName))
+          );
+          if (!allowedPairShare) continue;
+          if (safeSend(ws, serialized)) sent += 1;
+          continue;
+        }
+        if (input.scope === SESSION_IDENTITY_SCOPES.SESSION) {
+          const prefix = `${bridge.serverId}:`;
+          const sessionName = input.sessionName
+            || (input.scopeKey.startsWith(prefix) ? input.scopeKey.slice(prefix.length) : '');
+          if (!sessionName || bridge.incognitoSessions.has(sessionName)) continue;
+          if (!shareStateMayUseIdentity(shareState, sessionName)) continue;
+          if (safeSend(ws, serialized)) sent += 1;
+        }
+      }
+    }
+    return sent;
+  }
+
   static broadcastToUserBrowsers(
     userId: string,
     payload: Record<string, unknown>,
@@ -21484,25 +21581,79 @@ export class WsBridge {
   private async handleSessionIdentityLocalReport(msg: Record<string, unknown>): Promise<void> {
     const userId = this.daemonOwnerUserId;
     if (!userId || !this.db) return;
-    const scope = msg.scope === 'project' || msg.scope === 'session' ? msg.scope : undefined;
-    const scopeKey = typeof msg.scopeKey === 'string' ? msg.scopeKey : undefined;
-    if (!scope || !scopeKey) return;
+    const scope = msg.scope === 'project' || msg.scope === 'session' || msg.scope === 'pair' ? msg.scope : undefined;
+    const scopeKey = typeof msg.scopeKey === 'string' ? msg.scopeKey.trim() : undefined;
+    if (!scope || !scopeKey || sessionIdentityScopeKeyError(scope, scopeKey) !== null) return;
     // Non-canonical PROJECT and local:* overrides never touch shared PG metadata.
     if (scope === 'project') {
       return;
     }
-    try {
+    const source = msg.source === 'web' ? 'web' : 'mcp';
+    const revision = typeof msg.revision === 'number' && Number.isFinite(msg.revision) ? msg.revision : undefined;
+    const updatedAt = typeof msg.updatedAt === 'number' && Number.isFinite(msg.updatedAt) ? msg.updatedAt : Date.now();
+    // `pair` rows do not have a PG constraint entry in session_identity_metadata (CHECK allows user/project/session only);
+    // notify open authorized browsers directly without writing PG metadata.
+    if (scope === 'pair') {
       if (msg.deleted === true) {
-        await deleteSessionIdentityMetadata(this.db, userId, scope, scopeKey);
+        WsBridge.broadcastSessionIdentityChanged({
+          ownerUserId: userId,
+          scope,
+          scopeKey,
+          deleted: true,
+          ...(revision !== undefined ? { revision } : {}),
+          updatedAt,
+          source,
+          serverId: this.serverId,
+        });
         return;
       }
       const contentHash = typeof msg.contentHash === 'string' ? msg.contentHash : undefined;
       const contentLength = typeof msg.contentLength === 'number' ? msg.contentLength : undefined;
       if (!contentHash || contentLength === undefined) return;
-      await upsertSessionIdentityMetadata(this.db, {
+      WsBridge.broadcastSessionIdentityChanged({
+        ownerUserId: userId,
+        scope,
+        scopeKey,
+        deleted: false,
+        ...(revision !== undefined ? { revision } : {}),
+        updatedAt,
+        source,
+        serverId: this.serverId,
+      });
+      return;
+    }
+    try {
+      if (msg.deleted === true) {
+        await deleteSessionIdentityMetadata(this.db, userId, scope, scopeKey);
+        WsBridge.broadcastSessionIdentityChanged({
+          ownerUserId: userId,
+          scope,
+          scopeKey,
+          deleted: true,
+          ...(revision !== undefined ? { revision } : {}),
+          updatedAt,
+          source,
+          serverId: this.serverId,
+        });
+        return;
+      }
+      const contentHash = typeof msg.contentHash === 'string' ? msg.contentHash : undefined;
+      const contentLength = typeof msg.contentLength === 'number' ? msg.contentLength : undefined;
+      if (!contentHash || contentLength === undefined) return;
+      const saved = await upsertSessionIdentityMetadata(this.db, {
         userId, scope, scopeKey, contentHash, contentLength,
-        source: msg.source === 'web' ? 'web' : 'mcp',
+        source,
         sourceFile: typeof msg.sourceFile === 'string' ? msg.sourceFile : undefined,
+      });
+      WsBridge.broadcastSessionIdentityChanged({
+        ownerUserId: userId,
+        scope,
+        scopeKey,
+        deleted: false,
+        revision: saved.revision,
+        updatedAt: saved.updatedAt,
+        source: saved.source,
+        serverId: this.serverId,
       });
     } catch (error) {
       logger.warn({ err: error, serverId: this.serverId, scope, scopeKey }, 'session identity local report failed');
@@ -21541,12 +21692,20 @@ export class WsBridge {
           };
         });
         if (superseded) return;
+        const reportSource = msg.source === 'web' ? 'web' : 'mcp';
         if (hasCompose) {
           await WsBridge.pushEffectiveUserIdentityToOnlineDaemons(this.db, userId, {
             preloadedPersonal: null,
             expectedCommittedSeq: committedSeq ?? seqAfterLock,
             // Do not exclude the reporting daemon so remaining org identity is restored immediately.
             resolveExcludeServerId: (effective) => (effective && effective.content ? undefined : this.serverId),
+          });
+          WsBridge.broadcastSessionIdentityChanged({
+            ownerUserId: userId,
+            scope: SESSION_IDENTITY_SCOPES.USER,
+            scopeKey: '',
+            updatedAt: Date.now(),
+            source: reportSource,
           });
           return;
         }
@@ -21555,6 +21714,14 @@ export class WsBridge {
             preloadedPersonal: null,
             expectedCommittedSeq: committedSeq,
             excludeServerId: this.serverId,
+          });
+          WsBridge.broadcastSessionIdentityChanged({
+            ownerUserId: userId,
+            scope: SESSION_IDENTITY_SCOPES.USER,
+            scopeKey: '',
+            deleted: true,
+            updatedAt: Date.now(),
+            source: reportSource,
           });
           return;
         }
@@ -21566,6 +21733,14 @@ export class WsBridge {
             scope: 'user',
             deleted: true,
           })), this.serverId);
+          WsBridge.broadcastSessionIdentityChanged({
+            ownerUserId: userId,
+            scope: SESSION_IDENTITY_SCOPES.USER,
+            scopeKey: '',
+            deleted: true,
+            updatedAt: Date.now(),
+            source: reportSource,
+          });
         }
         return;
       }
@@ -21622,6 +21797,19 @@ export class WsBridge {
             return rawContent.length === 0 ? this.serverId : undefined;
           },
         });
+        WsBridge.broadcastSessionIdentityChanged({
+          ownerUserId: userId,
+          scope: SESSION_IDENTITY_SCOPES.USER,
+          scopeKey: '',
+          ...(dbResult.personalPayload
+            ? {
+                deleted: false,
+                revision: dbResult.personalPayload.revision,
+                updatedAt: dbResult.personalPayload.updatedAt,
+              }
+            : { updatedAt: Date.now() }),
+          source,
+        });
         return;
       }
 
@@ -21641,6 +21829,15 @@ export class WsBridge {
         dbResult.row,
         truncatedUser.truncated ? undefined : this.serverId,
       );
+      WsBridge.broadcastSessionIdentityChanged({
+        ownerUserId: userId,
+        scope: SESSION_IDENTITY_SCOPES.USER,
+        scopeKey: '',
+        deleted: false,
+        revision: dbResult.row.revision,
+        updatedAt: dbResult.row.updatedAt,
+        source,
+      });
     } catch (error) {
       logger.warn({ err: error, serverId: this.serverId }, 'session identity user report failed');
     }
@@ -21683,6 +21880,15 @@ export class WsBridge {
           updatedAt: outcome.deletedAt,
           excludeServerId: this.serverId,
         });
+        WsBridge.broadcastSessionIdentityChanged({
+          ownerUserId: userId,
+          scope: SESSION_IDENTITY_SCOPES.PROJECT,
+          scopeKey,
+          deleted: true,
+          revision: outcome.revision,
+          updatedAt: outcome.deletedAt,
+          source: msg.source === 'web' ? 'web' : 'mcp',
+        });
         return;
       }
 
@@ -21711,6 +21917,15 @@ export class WsBridge {
         revision: row.revision,
         updatedAt: row.updatedAt,
         excludeServerId,
+      });
+      WsBridge.broadcastSessionIdentityChanged({
+        ownerUserId: userId,
+        scope: SESSION_IDENTITY_SCOPES.PROJECT,
+        scopeKey,
+        deleted: false,
+        revision: row.revision,
+        updatedAt: row.updatedAt,
+        source,
       });
     } catch (error) {
       logger.warn({ err: error, serverId: this.serverId, scopeKey }, 'session identity project report failed');

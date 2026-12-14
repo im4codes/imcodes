@@ -25,6 +25,8 @@ vi.mock('../../src/api.js', () => ({
 vi.mock('../../src/session-identity-refresh.js', () => ({ requestSessionIdentityRefresh: vi.fn() }));
 vi.mock('../../src/components/file-browser-lazy.js', () => ({ FileBrowser: () => null }));
 
+import { SESSION_IDENTITY_WS, type SessionIdentityChangedMessage } from '@shared/session-identity-ws.js';
+import type { ServerMessage, WsClient } from '../../src/ws-client.js';
 import { SessionIdentityTabs } from '../../src/components/SessionIdentityTabs.js';
 import {
   clearSessionIdentityProfile,
@@ -334,5 +336,230 @@ describe('SessionIdentityTabs in shared sessions without pre-known projectKey', 
       );
       expect(vi.mocked(clearSessionIdentityProfile).mock.calls[0]?.[3]).toBeUndefined();
     });
+  });
+
+  it('auto-refreshes clean drafts across scopes on SESSION_IDENTITY_WS.CHANGED and rejects out-of-order stale responses', async () => {
+    const handlers = new Set<(msg: ServerMessage) => void>();
+    const mockWs = {
+      onMessage: (fn: (msg: ServerMessage) => void) => {
+        handlers.add(fn);
+        return () => { handlers.delete(fn); };
+      },
+    } as unknown as WsClient;
+    const emitChanged = (payload: Omit<SessionIdentityChangedMessage, 'type'>) => {
+      const msg: SessionIdentityChangedMessage = { type: SESSION_IDENTITY_WS.CHANGED, ...payload };
+      for (const fn of handlers) fn(msg);
+    };
+
+    let projVersion = 1;
+    let userVersion = 1;
+    let localProjVersion = 1;
+    let pairVersion = 1;
+    let sessVersion = 1;
+
+    let holdSlowProjectResolve: ((v: unknown) => void) | null = null;
+    let holdFirstProjectRefresh = false;
+
+    vi.mocked(fetchSessionIdentityProfile).mockImplementation(async (scope, key, _ctx, localOnly) => {
+      if (scope === 'project' && localOnly) {
+        return {
+          scope: 'project',
+          scopeKey: 'local:srv:github.com/im4codes/imcodes',
+          content: `Local v${localProjVersion}`,
+          revision: localProjVersion,
+          updatedAt: localProjVersion,
+        } as never;
+      }
+      if (scope === 'project') {
+        if (holdFirstProjectRefresh) {
+          holdFirstProjectRefresh = false;
+          return await new Promise((resolve) => { holdSlowProjectResolve = resolve as (v: unknown) => void; }) as never;
+        }
+        return {
+          scope: 'project',
+          scopeKey: key || 'github.com/im4codes/imcodes',
+          content: `Project v${projVersion}`,
+          revision: projVersion,
+          updatedAt: projVersion,
+          canonicalProject: true,
+        } as never;
+      }
+      if (scope === 'user') {
+        return { scope: 'user', scopeKey: '', content: `User v${userVersion}`, revision: userVersion, updatedAt: userVersion } as never;
+      }
+      if (scope === 'pair') {
+        return { scope: 'pair', scopeKey: key || 'tsk_live', content: `Pair v${pairVersion}`, revision: pairVersion, updatedAt: pairVersion } as never;
+      }
+      return { scope: 'session', scopeKey: key || 'srv:deck_imcodes_brain', content: `Session v${sessVersion}`, revision: sessVersion, updatedAt: sessVersion } as never;
+    });
+
+    const view = render(h(SessionIdentityTabs, {
+      serverId: 'srv',
+      sessionName: 'deck_imcodes_brain',
+      projectKey: 'github.com/im4codes/imcodes',
+      pairTaskId: 'tsk_live',
+      ws: mockWs,
+    }));
+
+    // Initial active tab is session
+    await waitFor(() => {
+      expect((view.getByLabelText('session-identity-content') as HTMLTextAreaElement).value).toBe('Session v1');
+    });
+
+    // Unrelated scopeKey event must be ignored (no refresh triggered)
+    const callsBeforeIgnore = vi.mocked(fetchSessionIdentityProfile).mock.calls.length;
+    emitChanged({ scope: 'project', scopeKey: 'github.com/other/repo', updatedAt: 10, source: 'mcp' });
+    emitChanged({ scope: 'session', scopeKey: 'srv:other_session', updatedAt: 10, source: 'mcp' });
+    expect(vi.mocked(fetchSessionIdentityProfile).mock.calls.length).toBe(callsBeforeIgnore);
+
+    // Update user & pair & session cleanly while session tab is open
+    userVersion = 2;
+    pairVersion = 2;
+    sessVersion = 2;
+    emitChanged({ scope: 'session', scopeKey: 'srv:deck_imcodes_brain', updatedAt: 20, source: 'mcp' });
+    emitChanged({ scope: 'user', scopeKey: '', updatedAt: 21, source: 'mcp' });
+    emitChanged({ scope: 'pair', scopeKey: 'tsk_live', updatedAt: 22, source: 'mcp' });
+
+    await waitFor(() => {
+      expect((view.getByLabelText('session-identity-content') as HTMLTextAreaElement).value).toBe('Session v2');
+    });
+
+    fireEvent.click(view.getByText('session.identityScope_user'));
+    await waitFor(() => {
+      expect((view.getByLabelText('session-identity-content') as HTMLTextAreaElement).value).toBe('User v2');
+    });
+
+    fireEvent.click(view.getByText('session.identityScope_pair'));
+    await waitFor(() => {
+      expect((view.getByLabelText('session-identity-content') as HTMLTextAreaElement).value).toBe('Pair v2');
+    });
+
+    // Out-of-order fetch guard on project scope: slow v2 arrives AFTER fast v3
+    fireEvent.click(view.getByText('session.identityScope_project'));
+    await waitFor(() => {
+      expect((view.getByLabelText('session-identity-content') as HTMLTextAreaElement).value).toBe('Project v1');
+    });
+    holdFirstProjectRefresh = true;
+    projVersion = 2;
+    emitChanged({ scope: 'project', scopeKey: 'github.com/im4codes/imcodes', updatedAt: 30, source: 'mcp' });
+    await waitFor(() => expect(holdSlowProjectResolve).not.toBeNull());
+
+    projVersion = 3;
+    emitChanged({ scope: 'project', scopeKey: 'github.com/im4codes/imcodes', updatedAt: 31, source: 'mcp' });
+    await waitFor(() => {
+      expect((view.getByLabelText('session-identity-content') as HTMLTextAreaElement).value).toBe('Project v3');
+    });
+
+    // Now resolve the stale slow v2 response -> MUST NOT revert v3!
+    holdSlowProjectResolve!({
+      scope: 'project',
+      scopeKey: 'github.com/im4codes/imcodes',
+      content: 'Project v2 STALE',
+      revision: 2,
+      updatedAt: 30,
+      canonicalProject: true,
+    });
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect((view.getByLabelText('session-identity-content') as HTMLTextAreaElement).value).toBe('Project v3');
+
+    // Local override slot auto-refresh
+    fireEvent.click(view.getByText('session.identityProjectModeLocal'));
+    await waitFor(() => {
+      expect((view.getByLabelText('session-identity-content') as HTMLTextAreaElement).value).toBe('Local v1');
+    });
+    localProjVersion = 2;
+    emitChanged({ scope: 'project', scopeKey: 'local:srv:github.com/im4codes/imcodes', localOverride: true, updatedAt: 40, source: 'web' });
+    await waitFor(() => {
+      expect((view.getByLabelText('session-identity-content') as HTMLTextAreaElement).value).toBe('Local v2');
+    });
+  });
+
+  it('preserves dirty unsaved edits and shows remote update banner until user clicks Refresh', async () => {
+    const handlers = new Set<(msg: ServerMessage) => void>();
+    const mockWs = {
+      onMessage: (fn: (msg: ServerMessage) => void) => {
+        handlers.add(fn);
+        return () => { handlers.delete(fn); };
+      },
+    } as unknown as WsClient;
+    const emitChanged = (payload: Omit<SessionIdentityChangedMessage, 'type'>) => {
+      const msg: SessionIdentityChangedMessage = { type: SESSION_IDENTITY_WS.CHANGED, ...payload };
+      for (const fn of handlers) fn(msg);
+    };
+
+    let projVersion = 1;
+    let holdInFlightProjectResolve: ((v: unknown) => void) | null = null;
+    let holdNextProjectFetch = false;
+
+    vi.mocked(fetchSessionIdentityProfile).mockImplementation(async (scope, key) => {
+      if (scope === 'project') {
+        if (holdNextProjectFetch) {
+          holdNextProjectFetch = false;
+          return await new Promise((resolve) => { holdInFlightProjectResolve = resolve as (v: unknown) => void; }) as never;
+        }
+        return {
+          scope: 'project',
+          scopeKey: key || 'github.com/im4codes/imcodes',
+          content: `Remote v${projVersion}`,
+          revision: projVersion,
+          updatedAt: projVersion,
+          canonicalProject: true,
+        } as never;
+      }
+      return null;
+    });
+
+    const view = render(h(SessionIdentityTabs, {
+      serverId: 'srv',
+      sessionName: 'deck_imcodes_brain',
+      projectKey: 'github.com/im4codes/imcodes',
+      ws: mockWs,
+    }));
+
+    fireEvent.click(view.getByText('session.identityScope_project'));
+    await waitFor(() => {
+      expect((view.getByLabelText('session-identity-content') as HTMLTextAreaElement).value).toBe('Remote v1');
+    });
+
+    // User makes unsaved edit -> incoming CHANGED must NOT overwrite, must show banner
+    const textarea = view.getByLabelText('session-identity-content') as HTMLTextAreaElement;
+    fireEvent.input(textarea, { target: { value: 'Unsaved user draft' } });
+    projVersion = 2;
+    emitChanged({ scope: 'project', scopeKey: 'github.com/im4codes/imcodes', updatedAt: 50, source: 'mcp' });
+
+    await waitFor(() => {
+      expect(view.getByText('session.identityRemoteUpdatedNotice')).toBeTruthy();
+      expect(view.getByText('session.identityRemoteRefreshAction')).toBeTruthy();
+    });
+    expect((view.getByLabelText('session-identity-content') as HTMLTextAreaElement).value).toBe('Unsaved user draft');
+
+    // Clicking Refresh explicitly loads Remote v2 and dismisses banner
+    fireEvent.click(view.getByText('session.identityRemoteRefreshAction'));
+    await waitFor(() => {
+      expect((view.getByLabelText('session-identity-content') as HTMLTextAreaElement).value).toBe('Remote v2');
+      expect(view.queryByText('session.identityRemoteUpdatedNotice')).toBeNull();
+    });
+
+    // Race case: auto-refresh starts while clean, user types BEFORE fetch resolves -> must NOT overwrite dirty edit
+    holdNextProjectFetch = true;
+    emitChanged({ scope: 'project', scopeKey: 'github.com/im4codes/imcodes', updatedAt: 51, source: 'mcp' });
+    await waitFor(() => expect(holdInFlightProjectResolve).not.toBeNull());
+
+    fireEvent.input(view.getByLabelText('session-identity-content') as HTMLTextAreaElement, {
+      target: { value: 'Typed during in-flight refresh' },
+    });
+    holdInFlightProjectResolve!({
+      scope: 'project',
+      scopeKey: 'github.com/im4codes/imcodes',
+      content: 'Remote v3',
+      revision: 3,
+      updatedAt: 51,
+      canonicalProject: true,
+    });
+
+    await waitFor(() => {
+      expect(view.getByText('session.identityRemoteUpdatedNotice')).toBeTruthy();
+    });
+    expect((view.getByLabelText('session-identity-content') as HTMLTextAreaElement).value).toBe('Typed during in-flight refresh');
   });
 });

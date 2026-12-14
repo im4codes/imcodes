@@ -133,6 +133,23 @@ export function hookAuthorityLockDirPath(home = imcodesHomeDir()): string {
   return join(home, HOOK_AUTHORITY_LOCK_DIR_NAME);
 }
 
+/**
+ * Read the daemon's local `server.json` token (0600 file in `IMCODES_HOME` /
+ * `~/.imcodes`) for authenticating local IPC callers (e.g. `imcodes memory mcp`)
+ * that do not carry a per-session `IMCODES_HOOK_CREDENTIAL`.
+ */
+export function readLocalDaemonServerToken(home = imcodesHomeDir()): string | null {
+  try {
+    const raw = readFileSync(join(home, 'server.json'), 'utf8');
+    const parsed = JSON.parse(raw) as { token?: unknown } | null;
+    if (!parsed || typeof parsed !== 'object' || typeof parsed.token !== 'string') return null;
+    const token = parsed.token.trim();
+    return token.length > 0 ? token : null;
+  } catch {
+    return null;
+  }
+}
+
 /** @deprecated Prefer `hookPortFilePath()`; kept for existing importers. */
 export const HOOK_PORT_FILE = hookPortFilePath();
 

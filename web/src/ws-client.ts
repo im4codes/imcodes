@@ -72,7 +72,10 @@ import type { TimelineSeqGap, TimelineSubscriptionMode } from '@shared/timeline-
 import { isVisibleSessionStatePayload } from '@shared/session-activity-types.js';
 import { CC_PRESET_MSG, type CcPreset, type CcPresetModelInfo } from '@shared/cc-presets.js';
 import { MEMORY_WS, type MemoryMcpStatusResponseMessage } from '@shared/memory-ws.js';
-import type { SessionIdentityResolveResponse } from '@shared/session-identity-ws.js';
+import type {
+  SessionIdentityChangedMessage,
+  SessionIdentityResolveResponse,
+} from '@shared/session-identity-ws.js';
 import type {
   MemoryFeatureAdminRecord,
   MemoryFeatureSetResponse,
@@ -291,6 +294,7 @@ export type ServerMessage =
   | { type: typeof MSG_COMMAND_FAILED; commandId: string; session: string; reason: AckFailureReason | ShareDenialReason; retryable: boolean; /** Set when a shared participant's cancel was refused because the turn changed. */ activeDispatchId?: string | null }
   | { type: typeof MSG_DAEMON_ONLINE }
   | { type: typeof MSG_DAEMON_OFFLINE }
+  | SessionIdentityChangedMessage
   | { type: 'error'; message?: string; code?: string; originalType?: string; agentId?: string }
   | { type: 'pong'; id?: number | string }
   | { type: 'subsession.shells'; shells: string[] }

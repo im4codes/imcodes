@@ -1183,6 +1183,8 @@
     "identityProjectModeCloud": "Sincronizado (todos los dispositivos)",
     "identityProjectModeLocal": "Anulación local (esta máquina)",
     "identityProjectLocalActiveBadge": "Anulación local activa",
+    "identityRemoteUpdatedNotice": "Se actualizó externamente. Pulsa Actualizar para cargar el contenido más reciente.",
+    "identityRemoteRefreshAction": "Actualizar",
     "modelSettings": {
       "label": "Modelo de la sesión",
       "help": "Cambia el modelo de esta sesión con el mismo comando de ejecución que el acceso rápido.",
