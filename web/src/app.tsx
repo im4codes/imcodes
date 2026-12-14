@@ -7795,6 +7795,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     currentSession: string | null | undefined,
     outgoingShareTarget: ShareTarget | null | undefined,
   ) => {
+    if (aggregateViewActiveRef.current) return;
     if (!leavingServerId || !currentSession) return;
     if (isIncognitoMainSessionName(leavingServerId, currentSession)) {
       incognitoActiveSessionByServerRef.current.set(leavingServerId, currentSession);
@@ -9488,6 +9489,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
             attemptedEntryIds: nextAttempted,
             source: options?.source,
             preserveAggregateView: options?.preserveAggregateView,
+            skipLeavePersist: Boolean(options?.skipLeavePersist || wasAggregateView),
             workspaceReqSeq: options?.workspaceReqSeq,
           });
         }
@@ -17482,13 +17484,15 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     const targetSharedEntry = targetPlan?.entry ?? (targetServer.isSharedIn ? (targetServer.sharedEntry ?? null) : null);
     const wasInDashboard = manualDashboardRef.current;
     const wasInTaskMode = showTaskModeRef.current;
+    const wasInAggregateView = aggregateViewActiveRef.current;
     if (wasInTaskMode) {
       setShowTaskMode(false);
     }
     const shouldActivate = targetServer.id !== currentServerId
       || (hasActiveShare && !targetServer.isSharedIn)
       || wasInDashboard
-      || wasInTaskMode;
+      || wasInTaskMode
+      || wasInAggregateView;
     if (!shouldActivate) return;
 
     setServerSwitchWatermark((prev) => ({
@@ -17524,8 +17528,9 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     const currentServerId = sharedOpenIntentRef.current?.serverId ?? selectedServerIdRef.current;
     const hasCurrent = currentServerId ? serversList.some((srv) => srv.id === currentServerId) : false;
     const hasActiveShare = selectedShareTargetNavRef.current !== null;
+    const wasInAggregateView = aggregateViewActiveRef.current;
     const maxDistinct = hasCurrent
-      ? (hasActiveShare ? serversList.length : Math.max(0, serversList.length - 1))
+      ? ((hasActiveShare || wasInAggregateView) ? serversList.length : Math.max(0, serversList.length - 1))
       : serversList.length;
     if (maxDistinct === 0) return minCount <= 1;
     const sign = normalizedStep >= 0 ? 1 : -1;
@@ -17536,7 +17541,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       sign * clampedAbs,
     );
     const nextServer = nextId ? serversList.find((srv) => srv.id === nextId) : null;
-    if (nextServer && (nextServer.id !== currentServerId || (hasActiveShare && !nextServer.isSharedIn))) {
+    if (nextServer && (nextServer.id !== currentServerId || (hasActiveShare && !nextServer.isSharedIn) || wasInAggregateView)) {
       activateServerFromNav(nextServer, shortcutKeycaps);
     }
     return true;

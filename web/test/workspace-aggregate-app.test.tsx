@@ -1963,4 +1963,149 @@ describe('App Workspace Aggregate integration', () => {
     expect(screen.queryByTestId('session-pane-deck_shared_b')).toBeNull();
     expect(screen.queryByText('+ New Session')).toBeNull();
   }, 15_000);
+
+  it('preserves leaving server saved session during shared 403 fallback recursion out of Workspace Aggregate', async () => {
+    const now = Date.now();
+    srv1SessionsState.push(
+      { name: 'deck_alpha_other', project_name: 'alpha-other', role: 'brain', agent_type: 'claude-code', state: 'idle', label: 'Alpha Other' },
+    );
+    localStorage.setItem('rcc_session', 'deck_alpha_other');
+    localStorage.setItem('rcc_session_srv-1', 'deck_alpha_other');
+
+    sharedEntriesState.push(
+      {
+        id: 'entry-a',
+        shareId: 'sh-a',
+        role: 'viewer',
+        status: 'active',
+        serverId: 'srv-shared',
+        serverName: 'Partner Box',
+        target: { kind: 'main', sessionName: 'deck_shared_a' },
+        targetLabel: 'Shared A',
+        serverStatus: 'active',
+        lastHeartbeatAt: now,
+      },
+      {
+        id: 'entry-b',
+        shareId: 'sh-b',
+        role: 'participant',
+        status: 'active',
+        serverId: 'srv-shared',
+        serverName: 'Partner Box',
+        target: { kind: 'main', sessionName: 'deck_shared_b' },
+        targetLabel: 'Shared B',
+        serverStatus: 'active',
+        lastHeartbeatAt: now,
+      },
+    );
+    sharedOpenOverrides.set('deck_shared_b', async () => makeJsonResponse({ error: 'share_revoked' }, 403));
+
+    const { App } = await import('../src/app.js');
+    render(<App />);
+
+    await waitFor(() => {
+      expect(screen.getByTestId('session-pane-deck_alpha_other').getAttribute('data-active')).toBe('true');
+    });
+
+    fireEvent.click(await screen.findByTestId('server-icon-workspace'));
+    await waitFor(() => {
+      expect(screen.getByTestId('session-pane-deck_alpha_brain').getAttribute('data-active')).toBe('true');
+    });
+    expect(localStorage.getItem('rcc_session_srv-1')).toBe('deck_alpha_other');
+
+    // Click Partner Box -> tries participant entry-b first, hits 403 share_revoked, falls back recursively to entry-a
+    fireEvent.click(screen.getByRole('button', { name: 'Partner Box' }));
+    await waitFor(() => {
+      expect(screen.getByTestId('server-icon-workspace').getAttribute('aria-pressed')).toBe('false');
+      expect(screen.getByTestId('session-pane-deck_shared_a').getAttribute('data-active')).toBe('true');
+    });
+    expect(openedShareTargets).toEqual([
+      { kind: 'main', sessionName: 'deck_shared_b' },
+      { kind: 'main', sessionName: 'deck_shared_a' },
+    ]);
+    expect(localStorage.getItem('rcc_session_srv-1')).toBe('deck_alpha_other');
+
+    // Return to srv-1 -> must restore deck_alpha_other, NOT deck_alpha_brain!
+    fireEvent.click(screen.getByRole('button', { name: 'k1-srv' }));
+    await waitFor(() => {
+      expect(screen.getByTestId('session-pane-deck_alpha_other').getAttribute('data-active')).toBe('true');
+    });
+  }, 15_000);
+
+  it('exits Workspace Aggregate and restores saved main session and sub-windows via keyboard server quick-switch for current server', async () => {
+    const now = Date.now();
+    srv1SessionsState.push(
+      { name: 'deck_alpha_other', project_name: 'alpha-other', role: 'brain', agent_type: 'claude-code', state: 'idle', label: 'Alpha Other' },
+    );
+    subSessionsByServerState.set('srv-1', [
+      {
+        id: 'sub-alpha-1',
+        server_id: 'srv-1',
+        type: 'claude-code',
+        shell_bin: null,
+        runtime_type: 'transport',
+        provider_id: 'claude-code-sdk',
+        provider_session_id: null,
+        cwd: '/tmp/alpha',
+        label: 'Worker 1',
+        closed_at: null,
+        created_at: now,
+        updated_at: now,
+        cc_session_id: null,
+        gemini_session_id: null,
+        parent_session: 'deck_alpha_brain',
+        description: null,
+        cc_preset_id: null,
+        requested_model: null,
+        active_model: null,
+        effort: null,
+        transport_config: null,
+      },
+    ]);
+    localStorage.setItem('rcc_session_srv-1', 'deck_alpha_brain');
+    localStorage.setItem('rcc_open_subs_deck_alpha_brain', JSON.stringify(['sub-alpha-1']));
+    serverPrefs.set(WORKSPACE_AGGREGATE_PREF_KEY, JSON.stringify({
+      v: {
+        version: 1,
+        items: [
+          { serverId: 'srv-1', sessionName: 'deck_alpha_other', serverName: 'k1-srv', label: 'Alpha Other', project: 'alpha-other', agentType: 'claude-code', addedAt: 1 },
+        ],
+      },
+      t: now,
+    }));
+
+    const { App } = await import('../src/app.js');
+    render(<App />);
+
+    await waitFor(() => {
+      expect(wsInstances.some((w) => w.serverId === 'srv-1')).toBe(true);
+    });
+    act(() => {
+      wsInstances.findLast((w) => w.serverId === 'srv-1')!.emitMessage({ type: 'session.event', event: 'connected' });
+    });
+
+    await waitFor(() => {
+      expect(screen.getByTestId('session-pane-deck_alpha_brain').getAttribute('data-active')).toBe('true');
+      expect(screen.getByTestId('subsession-window-sub-alpha-1').getAttribute('data-visible')).toBe('true');
+    });
+
+    // Enter Workspace Aggregate -> active tab is srv-1::deck_alpha_other while current underlying server is still srv-1
+    fireEvent.click(await screen.findByTestId('server-icon-workspace'));
+    await waitFor(() => {
+      expect(screen.getByTestId('server-icon-workspace').getAttribute('aria-pressed')).toBe('true');
+      expect(screen.getByTestId('session-pane-deck_alpha_other').getAttribute('data-active')).toBe('true');
+    });
+
+    // Press Meta+1 (server quick-switch for index 0 = k1-srv / current underlying server)
+    act(() => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: '1', code: 'Digit1', metaKey: true, bubbles: true, cancelable: true }));
+    });
+
+    await waitFor(() => {
+      expect(screen.getByTestId('server-icon-workspace').getAttribute('aria-pressed')).toBe('false');
+      expect(screen.getByTestId('session-pane-deck_alpha_brain').getAttribute('data-active')).toBe('true');
+      expect(screen.getByTestId('subsession-window-sub-alpha-1').getAttribute('data-visible')).toBe('true');
+    });
+    expect(screen.queryByText('+ New Session')).toBeNull();
+  }, 15_000);
 });
