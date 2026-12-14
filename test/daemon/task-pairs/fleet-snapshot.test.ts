@@ -1421,7 +1421,7 @@ describe('buildGlobalTaskFleetSnapshotPayload', () => {
         { round: 17, verb: 'REWORK', p0: 5, p1: 1 },
         { round: 18, verb: 'REWORK', p0: 4, p1: 1 },
         { round: 19, verb: 'REWORK', p0: 3, p1: 1 },
-        { round: 20, verb: 'REWORK', p0: 2, p1: 0 },
+        { round: 20, verb: 'REWORK', p0: 2, p1: 1 },
         { round: 21, verb: 'PASS', p0: 0, p1: 0 },
       ],
       lastVerdict: {
