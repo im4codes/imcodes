@@ -5,6 +5,7 @@ import {
   isRunningSessionState,
   resolveAuthoritativeTimelineSignals,
   resolveTimelineBackedSessionState,
+  resolveTimelineSessionStatePatch,
 } from '../src/session-live-status.js';
 import { hasActiveTimelineTurn } from '../src/timeline-running.js';
 import { SESSION_CONTROL_TIMELINE_REASON_USER_CANCEL } from '@shared/session-control-commands.js';
@@ -444,5 +445,115 @@ describe('session-live-status', () => {
       statusText: 'Running background task',
       transportActivityDetail: 'background_monitor',
     }).visualMode).toBe('error');
+  });
+
+  it('distinguishes authoritative idle proof from weak idle and non-zero active work counts (Round 2 P0)', () => {
+    const cleanPayload = {
+      state: 'idle',
+      authoritative: true,
+      blockingWorkCount: 0,
+      activeWorkCount: 0,
+      activeToolCount: 0,
+      pendingCount: 0,
+      pendingVersion: 2,
+      decisionReason: 'activity_reconciler_clear',
+      clearInputs: [{ source: 'transport-runtime', reason: 'clear', count: 0 }],
+      activityGeneration: { scope: 'session', sessionName: 'deck_test', generation: 2 },
+    };
+
+    // Weak idle after running must NOT fabricate authoritativeIdleAt
+    expect(resolveTimelineSessionStatePatch({
+      payload: { state: 'idle' },
+      eventTs: 11_000,
+      currentState: 'running',
+      currentAuthoritativeIdleAt: undefined,
+    })).toEqual({
+      state: 'idle',
+      authoritativeIdleAt: undefined,
+      hasAuthoritativeIdleAtPatch: true,
+      authoritativeIdleProof: false,
+    });
+
+    // Weak idle while already idle keeps earlier authoritativeIdleAt instead of bumping it to event.ts
+    expect(resolveTimelineSessionStatePatch({
+      payload: { state: 'idle' },
+      eventTs: 25_000,
+      currentState: 'idle',
+      currentAuthoritativeIdleAt: 10_000,
+    })).toEqual({
+      state: 'idle',
+      authoritativeIdleAt: 10_000,
+      hasAuthoritativeIdleAtPatch: true,
+      authoritativeIdleProof: false,
+    });
+
+    // Idle with non-zero work counts normalizes to running and clears authoritativeIdleAt
+    expect(resolveTimelineSessionStatePatch({
+      payload: { ...cleanPayload, activeToolCount: 1 },
+      eventTs: 15_000,
+      currentState: 'idle',
+      currentAuthoritativeIdleAt: 10_000,
+    })).toEqual({
+      state: 'running',
+      authoritativeIdleAt: undefined,
+      hasAuthoritativeIdleAtPatch: true,
+      authoritativeIdleProof: false,
+    });
+
+    // Older generation frame is ignored
+    expect(resolveTimelineSessionStatePatch({
+      payload: {
+        ...cleanPayload,
+        activityGeneration: { scope: 'session', sessionName: 'deck_test', generation: 1 },
+      },
+      eventTs: 30_000,
+      currentState: 'running',
+      currentActivityGeneration: { scope: 'session', sessionName: 'deck_test', generation: 2 },
+    })).toBeNull();
+
+    // Clean authoritative idle promotes authoritativeIdleAt = event.ts
+    expect(resolveTimelineSessionStatePatch({
+      payload: cleanPayload,
+      eventTs: 20_000,
+      currentState: 'running',
+      currentActivityGeneration: { scope: 'session', sessionName: 'deck_test', generation: 2 },
+    })).toEqual({
+      state: 'idle',
+      authoritativeIdleAt: 20_000,
+      hasAuthoritativeIdleAtPatch: true,
+      authoritativeIdleProof: true,
+    });
+
+    // Explicit user-cancel idle promotes authoritativeIdleAt
+    expect(resolveTimelineSessionStatePatch({
+      payload: { state: 'idle', decisionReason: 'command_handler_cancel_idle' },
+      eventTs: 21_000,
+      currentState: 'running',
+    })).toEqual({
+      state: 'idle',
+      authoritativeIdleAt: 21_000,
+      hasAuthoritativeIdleAtPatch: true,
+      authoritativeIdleProof: true,
+    });
+
+    // Historical idle@10 followed by thinking@20 (no running frame) stays running and never writes back idle
+    expect(resolveTimelineBackedSessionState({
+      timelineState: 'idle',
+      timelineStateTs: 10,
+      timelineLastEventTs: 20,
+      sessionState: 'running',
+      activeThinking: true,
+      authoritativeIdleAt: undefined,
+    })).toBe('running');
+
+    // Legacy weak idle@11 after tool@10 keeps timeline idle (11 > 11 false) and preserves activeToolCall
+    expect(resolveTimelineBackedSessionState({
+      timelineState: 'idle',
+      timelineStateTs: 11,
+      timelineLastEventTs: 11,
+      sessionState: 'idle',
+      activeToolCall: true,
+      authoritativeIdleAt: undefined,
+    })).toBe('idle');
   });
 });

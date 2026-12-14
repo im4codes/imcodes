@@ -6,7 +6,15 @@ import {
   selectSessionHasLiveQueue,
   type TransportQueueReducerState,
 } from '../../shared/transport-queue-reducer.js';
-import { isWorkingSessionState } from '../../shared/session-activity-types.js';
+import {
+  canReplaceActivityGeneration,
+  isAuthoritativeCleanIdlePayload,
+  isCancelIdlePayload,
+  isOlderActivityGeneration,
+  isWorkingSessionState,
+  sameActivityGeneration,
+  type ActivityGenerationLike,
+} from '../../shared/session-activity-types.js';
 import { CAPACITY_RETRY_ACTIVITY_DETAIL_PREFIX } from '../../shared/capacity-retry.js';
 
 export type SessionLiveStatusMode =
@@ -158,6 +166,92 @@ export function resolveAuthoritativeTimelineSignals(
  * assistant.text or usage.update must not revive an old running state over an
  * authoritative idle snapshot.
  */
+export interface InboundTimelineStateInput {
+  payload: Record<string, unknown> | null | undefined;
+  eventTs?: number | null;
+  currentState?: string | null;
+  currentAuthoritativeIdleAt?: number | undefined;
+  currentActivityGeneration?: ActivityGenerationLike;
+  now?: number;
+}
+
+export interface InboundTimelineStateResult {
+  state: string;
+  authoritativeIdleAt?: number;
+  hasAuthoritativeIdleAtPatch: boolean;
+  authoritativeIdleProof: boolean;
+}
+
+/**
+ * Normalize a live `timeline.event` `session.state` payload identically for
+ * main and sub-sessions. Preserves running when non-zero active work counts
+ * accompany `'idle'`, ignores older activity generations, and promotes
+ * `authoritativeIdleAt` ONLY for authoritative clean/cancel idle proofs (never
+ * for weak legacy `{ state: 'idle' }` payloads).
+ */
+export function resolveTimelineSessionStatePatch(
+  input: InboundTimelineStateInput,
+): InboundTimelineStateResult | null {
+  const payload = input.payload;
+  const incomingGeneration = payload?.activityGeneration as ActivityGenerationLike;
+  if (isOlderActivityGeneration(incomingGeneration, input.currentActivityGeneration)) {
+    return null;
+  }
+  const rawState = String(payload?.state ?? '');
+  const blockingWorkCount = Number(payload?.blockingWorkCount ?? 0);
+  const activeWorkCount = Number(payload?.activeWorkCount ?? 0);
+  const activeToolCount = Number(payload?.activeToolCount ?? 0);
+  if (rawState === 'idle' && (blockingWorkCount > 0 || activeWorkCount > 0 || activeToolCount > 0)) {
+    return {
+      state: 'running',
+      authoritativeIdleAt: undefined,
+      hasAuthoritativeIdleAtPatch: true,
+      authoritativeIdleProof: false,
+    };
+  }
+  if (rawState === 'idle') {
+    const generationOk = input.currentActivityGeneration === undefined
+      ? true
+      : (sameActivityGeneration(incomingGeneration, input.currentActivityGeneration)
+        || canReplaceActivityGeneration(incomingGeneration, input.currentActivityGeneration));
+    const authoritativeIdleProof = isCancelIdlePayload(payload)
+      || (isAuthoritativeCleanIdlePayload(payload) && generationOk);
+    if (authoritativeIdleProof) {
+      const validTs = typeof input.eventTs === 'number' && Number.isFinite(input.eventTs) && input.eventTs > 0
+        ? input.eventTs
+        : null;
+      const nextTs = validTs !== null
+        ? Math.max(validTs, input.currentAuthoritativeIdleAt ?? 0)
+        : (input.currentAuthoritativeIdleAt ?? (input.now ?? Date.now()));
+      return {
+        state: 'idle',
+        authoritativeIdleAt: nextTs,
+        hasAuthoritativeIdleAtPatch: true,
+        authoritativeIdleProof: true,
+      };
+    }
+    return {
+      state: 'idle',
+      authoritativeIdleAt: input.currentState === 'idle' ? input.currentAuthoritativeIdleAt : undefined,
+      hasAuthoritativeIdleAtPatch: true,
+      authoritativeIdleProof: false,
+    };
+  }
+  if (rawState === 'running') {
+    return {
+      state: 'running',
+      authoritativeIdleAt: undefined,
+      hasAuthoritativeIdleAtPatch: true,
+      authoritativeIdleProof: false,
+    };
+  }
+  return {
+    state: rawState,
+    hasAuthoritativeIdleAtPatch: false,
+    authoritativeIdleProof: false,
+  };
+}
+
 export function resolveTimelineBackedSessionState(input: ResolveTimelineBackedSessionStateInput): string | null {
   const timelineState = input.timelineState ?? null;
   const sessionState = input.sessionState ?? null;
@@ -176,6 +270,22 @@ export function resolveTimelineBackedSessionState(input: ResolveTimelineBackedSe
         && input.activeTransportTurn !== true))
   ) {
     return sessionState;
+  }
+  const hasActiveEvidence = !staleByAuthoritativeIdle
+    && (input.activeThinking === true
+      || input.activeToolCall === true
+      || input.activeTransportTurn === true);
+  if (
+    hasActiveEvidence
+    && timelineState
+    && !isRunningSessionState(timelineState)
+  ) {
+    const timelineStateOlderThanTail = input.timelineStateTs != null && input.timelineLastEventTs != null
+      ? input.timelineLastEventTs > input.timelineStateTs
+      : isRunningSessionState(sessionState);
+    if (timelineStateOlderThanTail && (isRunningSessionState(sessionState) || input.timelineStateTs != null)) {
+      return isRunningSessionState(sessionState) ? sessionState : 'running';
+    }
   }
   return timelineState ?? sessionState ?? null;
 }

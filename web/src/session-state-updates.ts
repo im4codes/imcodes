@@ -5,9 +5,9 @@ export function markSessionRunningIfNeeded(sessions: SessionInfo[], sessionName:
   let changed = false;
   const next = sessions.map((session) => {
     if (session.name !== sessionName) return session;
-    if (session.state === 'running') return session;
+    if (session.state === 'running' && session.authoritativeIdleAt === undefined) return session;
     changed = true;
-    return { ...session, state: 'running' as const };
+    return { ...session, state: 'running' as const, authoritativeIdleAt: undefined };
   });
   return changed ? next : sessions;
 }

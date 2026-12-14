@@ -38,7 +38,7 @@ import {
 } from '@shared/supervision-heartbeat.js';
 import { TRANSPORT_QUEUE_DELIVERY_EVENT_TYPE, type QueueEvent } from '@shared/transport-queue-types.js';
 import { isValidTransportQueueWireEvent } from '@shared/transport-queue-wire.js';
-import { isActiveTurnFinishedError } from '../session-live-status.js';
+import { isActiveTurnFinishedError, resolveTimelineSessionStatePatch } from '../session-live-status.js';
 import { SUBSESSION_CREATED_BATCH_MSG } from '@shared/scale-limits.js';
 import { SESSION_INCOGNITO_UNSUPPORTED } from '@shared/session-incognito-types.js';
 import { forgetIncognitoTimelineSessions, registerIncognitoTimelineSession } from './useTimeline.js';
@@ -612,7 +612,7 @@ export function useSubSessions(
                     : (m.providerSessionId !== undefined ? { providerSessionId: m.providerSessionId } : {})),
                   ...(m.state != null && { state: m.state as SubSession['state'] }),
                   ...(m.state === 'idle'
-                    ? { authoritativeIdleAt: existing.state !== 'idle' || existing.authoritativeIdleAt == null ? now : existing.authoritativeIdleAt }
+                    ? { authoritativeIdleAt: existing.authoritativeIdleAt }
                     : m.state === 'running'
                       ? { authoritativeIdleAt: undefined }
                       : {}),
@@ -666,7 +666,6 @@ export function useSubSessions(
                   createdAt: now,
                   updatedAt: now,
                   state: (m.state || 'idle') as SubSession['state'],
-                  ...((m.state || 'idle') === 'idle' ? { authoritativeIdleAt: now } : {}),
                   ...(isIncog ? { incognito: true } : {}),
                   ...(m.activityGeneration !== undefined ? { activityGeneration: m.activityGeneration as ActivityGenerationLike } : {}),
                   qwenModel: m.qwenModel ?? null,
@@ -765,7 +764,7 @@ export function useSubSessions(
               ...(m.activityGeneration !== undefined ? { activityGeneration: m.activityGeneration as ActivityGenerationLike } : {}),
               ...(m.state ? { state: m.state as SubSession['state'] } : {}),
               ...(m.state === 'idle'
-                ? { authoritativeIdleAt: s.state !== 'idle' || s.authoritativeIdleAt == null ? Date.now() : s.authoritativeIdleAt }
+                ? { authoritativeIdleAt: s.authoritativeIdleAt }
                 : m.state === 'running'
                   ? { authoritativeIdleAt: undefined }
                   : {}),
@@ -918,16 +917,7 @@ export function useSubSessions(
           return;
         }
         if (ev.type === 'session.state') {
-          const rawState = String(ev.payload?.state ?? '');
-          const payload = (ev.payload && typeof ev.payload === 'object' ? ev.payload : {}) as Record<string, unknown>;
-          const blockingWorkCount = Number(payload.blockingWorkCount ?? 0);
-          const activeWorkCount = Number(payload.activeWorkCount ?? 0);
-          const activeToolCount = Number(payload.activeToolCount ?? 0);
-          if (rawState === 'idle' && (blockingWorkCount > 0 || activeWorkCount > 0 || activeToolCount > 0)) {
-            state = 'running';
-          } else {
-            state = rawState;
-          }
+          state = String(ev.payload?.state ?? '');
           sessionName = ev.sessionId;
         } else if (ev.type === 'agent.status') {
           const agentStatus = ev.payload?.status;
@@ -961,25 +951,40 @@ export function useSubSessions(
         setSubSessions((prev) => {
           const idx = prev.findIndex((s) => s.sessionName === sessionName);
           if (idx === -1) return prev;
+          const isTimelineSessionState = msg.type === 'timeline.event' && msg.event.type === 'session.state';
           const statePayload = msg.type === 'timeline.event' && msg.event.payload && typeof msg.event.payload === 'object'
             ? msg.event.payload as Record<string, unknown>
             : undefined;
+          if (isTimelineSessionState) {
+            const patch = resolveTimelineSessionStatePatch({
+              payload: statePayload,
+              eventTs: msg.event.ts,
+              currentState: prev[idx].state,
+              currentAuthoritativeIdleAt: prev[idx].authoritativeIdleAt,
+              currentActivityGeneration: prev[idx].activityGeneration,
+            });
+            if (!patch) return prev;
+            const transportPendingPatch = buildTransportPendingSyncPatch(prev[idx], statePayload ?? {}, sessionName);
+            return replaceAtIfChanged(prev, idx, {
+              ...prev[idx],
+              state: patch.state as SubSession['state'],
+              ...(patch.hasAuthoritativeIdleAtPatch
+                ? { authoritativeIdleAt: patch.authoritativeIdleAt }
+                : {}),
+              ...(statePayload?.activityGeneration !== undefined
+                ? { activityGeneration: statePayload.activityGeneration as ActivityGenerationLike }
+                : {}),
+              ...transportPendingPatch,
+            });
+          }
           if (isOlderActivityGeneration(statePayload?.activityGeneration as ActivityGenerationLike, prev[idx].activityGeneration)) {
             return prev;
           }
-          const transportPendingPatch = msg.type === 'timeline.event' && msg.event.type === 'session.state'
-            ? buildTransportPendingSyncPatch(prev[idx], statePayload!, sessionName)
-            : {};
           const authoritativeIdleAtPatch = state === 'idle'
             ? {
-                authoritativeIdleAt: msg.type === 'timeline.event'
-                  && typeof msg.event.ts === 'number'
-                  && Number.isFinite(msg.event.ts)
-                  && msg.event.ts > 0
-                  ? Math.max(msg.event.ts, prev[idx].authoritativeIdleAt ?? 0)
-                  : (prev[idx].state !== 'idle' || prev[idx].authoritativeIdleAt == null
-                    ? Date.now()
-                    : prev[idx].authoritativeIdleAt),
+                authoritativeIdleAt: prev[idx].state !== 'idle' || prev[idx].authoritativeIdleAt == null
+                  ? Date.now()
+                  : prev[idx].authoritativeIdleAt,
               }
             : state === 'running'
               ? { authoritativeIdleAt: undefined }
@@ -991,27 +996,19 @@ export function useSubSessions(
             ...(statePayload?.activityGeneration !== undefined
               ? { activityGeneration: statePayload.activityGeneration as ActivityGenerationLike }
               : {}),
-            ...transportPendingPatch,
           });
         });
         return;
       }
-      if (state !== 'idle' && state !== 'running' && state !== 'stopping' && state !== 'stopped' && state !== 'error') return;
+      if (state !== 'stopping' && state !== 'stopped' && state !== 'error') return;
       setSubSessions((prev) => {
         const idx = prev.findIndex((s) => s.sessionName === sessionName);
         if (idx === -1) return prev;
-        if (
-          prev[idx].state === state
-        ) return prev;
+        if (prev[idx].state === state) return prev;
         const next = [...prev];
         next[idx] = {
           ...next[idx],
           state: state as SubSession['state'],
-          ...(state === 'idle'
-            ? { authoritativeIdleAt: Date.now() }
-            : state === 'running'
-              ? { authoritativeIdleAt: undefined }
-              : {}),
         };
         return next;
       });

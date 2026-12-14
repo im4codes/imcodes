@@ -260,12 +260,151 @@ const MAX_UNVERIFIED_LIVE_IDS = 1000;
 const LIVE_GAP_CATCHUP_DEBOUNCE_MS = 400;
 const LIVE_GAP_CATCHUP_COOLDOWN_MS = 1_500;
 const STALE_IDLE_SELF_HEAL_COOLDOWN_MS = 3_000;
+interface LiveGapSubscriber {
+  owner: symbol;
+  isEligible: () => boolean;
+  isPreferred: () => boolean;
+  runCatchup: (mode: 'latest' | 'newer', cur: VerifiedTimelineCursor | undefined) => void;
+}
 interface LiveGapCatchupEntry {
   cooldownUntil: number;
-  scheduledOwner: symbol | null;
+  timer: ReturnType<typeof setTimeout> | null;
+  pendingMode: 'latest' | 'newer' | null;
+  sourceEvent: TimelineEvent | null;
+  subscribers: Map<symbol, LiveGapSubscriber>;
 }
 const liveGapCatchupByCacheKey = new Map<string, LiveGapCatchupEntry>();
-const staleIdleSelfHealLastAtByCacheKey = new Map<string, number>();
+
+interface StaleIdleSelfHealCandidate {
+  signature: string;
+  backgroundInFlight: boolean;
+  manualInFlight: boolean;
+  nextAllowedAt: number;
+}
+interface StaleIdleSelfHealSubscriber {
+  owner: symbol;
+  evaluate: () => StaleIdleSelfHealCandidate | null;
+  trigger: () => void;
+}
+interface StaleIdleSelfHealEntry {
+  lastAt: number | null;
+  lastDispatchedSignature: string | null;
+  pendingSignature: string | null;
+  timer: ReturnType<typeof setTimeout> | null;
+  subscribers: Map<symbol, StaleIdleSelfHealSubscriber>;
+}
+const staleIdleSelfHealByCacheKey = new Map<string, StaleIdleSelfHealEntry>();
+
+function pickEligibleLiveGapSubscriber(entry: LiveGapCatchupEntry): LiveGapSubscriber | null {
+  let fallback: LiveGapSubscriber | null = null;
+  for (const sub of entry.subscribers.values()) {
+    if (!sub.isEligible()) continue;
+    if (sub.isPreferred()) return sub;
+    if (!fallback) fallback = sub;
+  }
+  return fallback;
+}
+
+function clearLiveGapCatchupEntryTimer(entry: LiveGapCatchupEntry): void {
+  if (entry.timer) {
+    clearTimeout(entry.timer);
+    entry.timer = null;
+  }
+  entry.pendingMode = null;
+  entry.sourceEvent = null;
+}
+
+function deleteLiveGapCatchupEntry(cacheKey: string): void {
+  const entry = liveGapCatchupByCacheKey.get(cacheKey);
+  if (!entry) return;
+  clearLiveGapCatchupEntryTimer(entry);
+  liveGapCatchupByCacheKey.delete(cacheKey);
+}
+
+function unregisterLiveGapSubscriber(cacheKey: string, owner: symbol): void {
+  const entry = liveGapCatchupByCacheKey.get(cacheKey);
+  if (!entry) return;
+  entry.subscribers.delete(owner);
+  if (!pickEligibleLiveGapSubscriber(entry)) {
+    clearLiveGapCatchupEntryTimer(entry);
+  }
+}
+
+function clearStaleIdleSelfHealEntryTimer(entry: StaleIdleSelfHealEntry): void {
+  if (entry.timer) {
+    clearTimeout(entry.timer);
+    entry.timer = null;
+  }
+}
+
+function deleteStaleIdleSelfHealEntry(cacheKey: string): void {
+  const entry = staleIdleSelfHealByCacheKey.get(cacheKey);
+  if (!entry) return;
+  clearStaleIdleSelfHealEntryTimer(entry);
+  staleIdleSelfHealByCacheKey.delete(cacheKey);
+}
+
+function evaluateStaleIdleSelfHealSubscribers(
+  entry: StaleIdleSelfHealEntry,
+): { sub: StaleIdleSelfHealSubscriber; cand: StaleIdleSelfHealCandidate } | null {
+  for (const sub of entry.subscribers.values()) {
+    const cand = sub.evaluate();
+    if (cand) return { sub, cand };
+  }
+  return null;
+}
+
+function runOrScheduleStaleIdleSelfHeal(cacheKey: string): void {
+  const entry = staleIdleSelfHealByCacheKey.get(cacheKey);
+  if (!entry) return;
+  const resolved = evaluateStaleIdleSelfHealSubscribers(entry);
+  if (!resolved) {
+    entry.pendingSignature = null;
+    clearStaleIdleSelfHealEntryTimer(entry);
+    return;
+  }
+  const { sub, cand } = resolved;
+  if (entry.lastDispatchedSignature === cand.signature) {
+    entry.pendingSignature = null;
+    clearStaleIdleSelfHealEntryTimer(entry);
+    return;
+  }
+  entry.pendingSignature = cand.signature;
+  if (cand.backgroundInFlight || cand.manualInFlight) {
+    return;
+  }
+  const now = Date.now();
+  const cooldownRemaining = entry.lastAt !== null
+    ? Math.max(0, entry.lastAt + STALE_IDLE_SELF_HEAL_COOLDOWN_MS - now)
+    : 0;
+  const backoffRemaining = cand.nextAllowedAt > now ? cand.nextAllowedAt - now : 0;
+  const delayMs = Math.max(cooldownRemaining, backoffRemaining);
+  if (delayMs > 0) {
+    clearStaleIdleSelfHealEntryTimer(entry);
+    entry.timer = setTimeout(() => {
+      const current = staleIdleSelfHealByCacheKey.get(cacheKey);
+      if (!current) return;
+      current.timer = null;
+      runOrScheduleStaleIdleSelfHeal(cacheKey);
+    }, delayMs);
+    return;
+  }
+  clearStaleIdleSelfHealEntryTimer(entry);
+  entry.pendingSignature = null;
+  entry.lastAt = now;
+  entry.lastDispatchedSignature = cand.signature;
+  sub.trigger();
+}
+
+function unregisterStaleIdleSelfHealSubscriber(cacheKey: string, owner: symbol): void {
+  const entry = staleIdleSelfHealByCacheKey.get(cacheKey);
+  if (!entry) return;
+  entry.subscribers.delete(owner);
+  if (!evaluateStaleIdleSelfHealSubscribers(entry)) {
+    entry.pendingSignature = null;
+    clearStaleIdleSelfHealEntryTimer(entry);
+  }
+}
 type IncognitoCacheEntry = {
   mode: 'incognito' | 'closed-tombstone' | 'normal';
   sessionInstanceId?: string;
@@ -1101,8 +1240,8 @@ function clearEvictedCacheKeyState(cacheKey: string): void {
   lastWrittenTimelineSnapshotTails.delete(cacheKey);
   verifiedCursorByCacheKey.delete(cacheKey);
   unverifiedLiveEventIdsByCacheKey.delete(cacheKey);
-  liveGapCatchupByCacheKey.delete(cacheKey);
-  staleIdleSelfHealLastAtByCacheKey.delete(cacheKey);
+  deleteLiveGapCatchupEntry(cacheKey);
+  deleteStaleIdleSelfHealEntry(cacheKey);
   staleCompactedOlderRequestIdsByCacheKey.delete(cacheKey);
   prewarmSettledEmptyKeys.delete(cacheKey);
   evictTimelineStoreIfIdle(cacheKey);
@@ -1326,8 +1465,8 @@ function resetTransientTimelineState(cacheKey: string): void {
   eventsCache.delete(cacheKey);
   verifiedCursorByCacheKey.delete(cacheKey);
   unverifiedLiveEventIdsByCacheKey.delete(cacheKey);
-  liveGapCatchupByCacheKey.delete(cacheKey);
-  staleIdleSelfHealLastAtByCacheKey.delete(cacheKey);
+  deleteLiveGapCatchupEntry(cacheKey);
+  deleteStaleIdleSelfHealEntry(cacheKey);
   staleCompactedOlderRequestIdsByCacheKey.delete(cacheKey);
   getTimelineStore(cacheKey).reset();
 }
@@ -2685,8 +2824,12 @@ export function __resetTimelineCacheForTests(): void {
   eventsCache.clear();
   verifiedCursorByCacheKey.clear();
   unverifiedLiveEventIdsByCacheKey.clear();
-  liveGapCatchupByCacheKey.clear();
-  staleIdleSelfHealLastAtByCacheKey.clear();
+  for (const key of [...liveGapCatchupByCacheKey.keys()]) {
+    deleteLiveGapCatchupEntry(key);
+  }
+  for (const key of [...staleIdleSelfHealByCacheKey.keys()]) {
+    deleteStaleIdleSelfHealEntry(key);
+  }
   staleCompactedOlderRequestIdsByCacheKey.clear();
   incognitoCacheState.clear();
   clearIncognitoTimelineRegistry();
@@ -3530,6 +3673,12 @@ export function useTimeline(
   const authoritativeSessionState = options?.authoritativeSessionState;
   const authoritativeIdleAt = options?.authoritativeIdleAt;
   const wsConnected = !!ws?.connected;
+  const disableHistoryRef = useRef(disableHistory);
+  disableHistoryRef.current = disableHistory;
+  const authoritativeSessionStateRef = useRef(authoritativeSessionState);
+  authoritativeSessionStateRef.current = authoritativeSessionState;
+  const authoritativeIdleAtRef = useRef(authoritativeIdleAt);
+  authoritativeIdleAtRef.current = authoritativeIdleAt;
   const cacheKeyRef = useRef(cacheKey);
   const timelineSubscriptionOwnerRef = useRef<symbol>(Symbol('timeline-subscription'));
   const previousSubscriptionModeRef = useRef<typeof subscriptionMode | null>(null);
@@ -6810,6 +6959,14 @@ export function useTimeline(
               if (totalHttpBackfillInFlight(inFlightCounts) === 0) setHttpRefreshing(false);
             }
           }
+          if (backfillCacheKey) {
+            const healEntry = staleIdleSelfHealByCacheKey.get(backfillCacheKey);
+            if (healEntry?.pendingSignature) {
+              queueMicrotask(() => {
+                runOrScheduleStaleIdleSelfHeal(backfillCacheKey);
+              });
+            }
+          }
           if (
             scopeGenerationRef.current === roundGeneration
             && cacheKeyRef.current === backfillCacheKey
@@ -6903,24 +7060,68 @@ export function useTimeline(
     }, TERMINAL_TAIL_IDLE_RECONCILE_MS);
   }, [clearTerminalTailIdleReconcile]);
 
-  const liveGapCatchupTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const liveGapCatchupKeyRef = useRef<string | null>(null);
-  const liveGapPendingModeRef = useRef<'latest' | 'newer' | null>(null);
+  // Coordinator-backed silent catch-up when live WS events arrive with a
+  // same-epoch sequence jump, cross-epoch transition, or missing verified cursor.
+  // Timers and pending mode live at cacheKey scope so closing one mounted view
+  // of a session never cancels a catch-up still needed by a sibling view.
   const liveGapOwnerRef = useRef<symbol>(Symbol('live-gap-owner'));
-  const clearLiveGapCatchupTimer = useCallback(() => {
-    if (liveGapCatchupTimerRef.current) {
-      clearTimeout(liveGapCatchupTimerRef.current);
-      liveGapCatchupTimerRef.current = null;
-    }
-    const prevKey = liveGapCatchupKeyRef.current;
-    if (prevKey) {
-      const entry = liveGapCatchupByCacheKey.get(prevKey);
-      if (entry && entry.scheduledOwner === liveGapOwnerRef.current) {
-        entry.scheduledOwner = null;
+  const liveGapRunCatchupRef = useRef<(mode: 'latest' | 'newer', cur: VerifiedTimelineCursor | undefined) => void>(() => {});
+  liveGapRunCatchupRef.current = (mode, cur) => {
+    const activeWs = wsRef.current;
+    if (mode === 'latest') {
+      if (activeWs?.connected) {
+        sendForwardHistoryRequest('refresh', { limit: MAX_FORWARD_PAGE_EVENTS }, true);
       }
+      if (serverId) {
+        fireHttpBackfillRef.current(0, {
+          phase: 'refresh',
+          visible: false,
+          force: isVisibleRef.current || isActiveSessionRef.current,
+          cooldownMs: 0,
+          mode: 'manualLatestWindow',
+        });
+      }
+      return;
     }
-    liveGapCatchupKeyRef.current = null;
-    liveGapPendingModeRef.current = null;
+    if (activeWs?.connected && supportsTimelineProtocol(activeWs) && cur) {
+      sendNewerHistoryPage('refresh', {
+        epoch: cur.epoch,
+        afterSeq: cur.seq,
+        direction: TIMELINE_CURSOR_DIRECTIONS.NEWER,
+      }, true);
+    }
+    if (serverId) {
+      fireHttpBackfillRef.current(0, {
+        phase: 'refresh',
+        visible: false,
+        cooldownMs: 0,
+      });
+    }
+  };
+  const registerLiveGapSubscriber = useCallback((key: string): LiveGapCatchupEntry => {
+    let entry = liveGapCatchupByCacheKey.get(key);
+    if (!entry) {
+      entry = {
+        cooldownUntil: 0,
+        timer: null,
+        pendingMode: null,
+        sourceEvent: null,
+        subscribers: new Map(),
+      };
+      liveGapCatchupByCacheKey.set(key, entry);
+    }
+    const scheduledGen = scopeGenerationRef.current;
+    entry.subscribers.set(liveGapOwnerRef.current, {
+      owner: liveGapOwnerRef.current,
+      isEligible: () =>
+        !disableHistoryRef.current
+        && cacheKeyRef.current === key
+        && scopeGenerationRef.current === scheduledGen
+        && (isActiveSessionRef.current || isVisibleRef.current || shouldBootstrapVisibleHistoryRef.current),
+      isPreferred: () => Boolean(wsRef.current?.connected),
+      runCatchup: (mode, cur) => liveGapRunCatchupRef.current(mode, cur),
+    });
+    return entry;
   }, []);
   const scheduleLiveGapCatchup = useCallback((event: TimelineEvent) => {
     const key = cacheKeyRef.current;
@@ -6934,97 +7135,68 @@ export function useTimeline(
     const isMissingCursorGap = (!cur || cur.epoch <= 0) && (event.seq > 1 || eventsRef.current.length > 0);
     if (!isCrossEpoch && !isSameEpochGap && !isMissingCursorGap) return;
 
+    const entry = registerLiveGapSubscriber(key);
     const modeForEvent: 'latest' | 'newer' = (isCrossEpoch || isMissingCursorGap) ? 'latest' : 'newer';
-    if (liveGapPendingModeRef.current !== 'latest') {
-      liveGapPendingModeRef.current = modeForEvent;
+    if (entry.pendingMode !== 'latest') {
+      entry.pendingMode = modeForEvent;
     }
-    if (liveGapCatchupTimerRef.current) {
-      // Burst of gapped streaming deltas: keep the single pending timer.
+    if (
+      !entry.sourceEvent
+      || event.epoch > entry.sourceEvent.epoch
+      || (event.epoch === entry.sourceEvent.epoch && event.seq > entry.sourceEvent.seq)
+    ) {
+      entry.sourceEvent = event;
+    }
+    if (entry.timer) {
+      // Burst of gapped streaming deltas: keep the single shared timer.
       return;
     }
 
-    let entry = liveGapCatchupByCacheKey.get(key);
-    if (!entry) {
-      entry = { cooldownUntil: 0, scheduledOwner: null };
-      liveGapCatchupByCacheKey.set(key, entry);
-    }
-    if (entry.scheduledOwner && entry.scheduledOwner !== liveGapOwnerRef.current) {
-      return;
-    }
-    entry.scheduledOwner = liveGapOwnerRef.current;
-    liveGapCatchupKeyRef.current = key;
-    const scheduledGen = scopeGenerationRef.current;
-    const scheduledModeSourceEvent = event;
     const now = Date.now();
     const cooldownDelay = entry.cooldownUntil > now ? entry.cooldownUntil - now : 0;
     const delayMs = Math.max(LIVE_GAP_CATCHUP_DEBOUNCE_MS, cooldownDelay);
 
-    liveGapCatchupTimerRef.current = setTimeout(() => {
-      liveGapCatchupTimerRef.current = null;
-      const pendingMode = liveGapPendingModeRef.current;
-      liveGapPendingModeRef.current = null;
-      liveGapCatchupKeyRef.current = null;
+    entry.timer = setTimeout(() => {
       const currentEntry = liveGapCatchupByCacheKey.get(key);
-      if (currentEntry && currentEntry.scheduledOwner === liveGapOwnerRef.current) {
-        currentEntry.scheduledOwner = null;
-      }
-      if (scopeGenerationRef.current !== scheduledGen || cacheKeyRef.current !== key) return;
-      if (!isActiveSessionRef.current && !isVisibleRef.current && !shouldBootstrapVisibleHistoryRef.current) return;
+      if (!currentEntry) return;
+      currentEntry.timer = null;
+      const pendingMode = currentEntry.pendingMode;
+      const sourceEvent = currentEntry.sourceEvent;
+      currentEntry.pendingMode = null;
+      currentEntry.sourceEvent = null;
+
+      const subscriber = pickEligibleLiveGapSubscriber(currentEntry);
+      if (!subscriber || !sourceEvent) return;
 
       const latestCur = verifiedCursorByCacheKey.get(key);
       const unverified = unverifiedLiveEventIdsByCacheKey.get(key);
       if (
         (!unverified || unverified.size === 0)
         && latestCur
-        && latestCur.epoch === scheduledModeSourceEvent.epoch
-        && latestCur.seq >= scheduledModeSourceEvent.seq
+        && latestCur.epoch === sourceEvent.epoch
+        && latestCur.seq >= sourceEvent.seq
       ) {
         return;
       }
 
-      const fireNow = Date.now();
-      if (currentEntry) {
-        currentEntry.cooldownUntil = fireNow + LIVE_GAP_CATCHUP_COOLDOWN_MS;
-      }
-
+      currentEntry.cooldownUntil = Date.now() + LIVE_GAP_CATCHUP_COOLDOWN_MS;
       const useLatestWindow =
         pendingMode === 'latest'
         || !latestCur
         || latestCur.epoch <= 0
-        || latestCur.epoch !== scheduledModeSourceEvent.epoch;
+        || latestCur.epoch !== sourceEvent.epoch;
 
-      if (useLatestWindow) {
-        if (ws?.connected) {
-          sendForwardHistoryRequest('refresh', { limit: MAX_FORWARD_PAGE_EVENTS }, true);
-        }
-        if (serverId) {
-          fireHttpBackfillRef.current(0, {
-            phase: 'refresh',
-            visible: false,
-            force: isVisibleRef.current || isActiveSessionRef.current,
-            cooldownMs: 0,
-            mode: 'manualLatestWindow',
-          });
-        }
-        return;
-      }
-
-      if (ws?.connected && supportsTimelineProtocol(ws)) {
-        sendNewerHistoryPage('refresh', {
-          epoch: latestCur.epoch,
-          afterSeq: latestCur.seq,
-          direction: TIMELINE_CURSOR_DIRECTIONS.NEWER,
-        }, true);
-      }
-      if (serverId) {
-        fireHttpBackfillRef.current(0, {
-          phase: 'refresh',
-          visible: false,
-          cooldownMs: 0,
-        });
-      }
+      subscriber.runCatchup(useLatestWindow ? 'latest' : 'newer', latestCur);
     }, delayMs);
-  }, [disableHistory, sendForwardHistoryRequest, sendNewerHistoryPage, serverId, sessionId, ws]);
+  }, [disableHistory, registerLiveGapSubscriber, sessionId]);
+  useEffect(() => {
+    const key = cacheKey;
+    if (!key || disableHistory || !sessionId) return;
+    registerLiveGapSubscriber(key);
+    return () => {
+      unregisterLiveGapSubscriber(key, liveGapOwnerRef.current);
+    };
+  }, [cacheKey, disableHistory, registerLiveGapSubscriber, sessionId]);
 
   // Explicit user-triggered sync (chat ↻ button). visible:true lights the
   // refreshing overlay so the user sees the catch-up; force:true bypasses the
@@ -7139,7 +7311,6 @@ export function useTimeline(
   // not observe. `manualLatestWindow` clears any pending tail backfill, so this
   // does not double-fetch after the mount bootstrap timer.
   const blankSelfHealRef = useRef<string | null>(null);
-  const staleToolSelfHealRef = useRef<string | null>(null);
   const hasGuaranteedVisibleTimelineContent = events.some((event) => (
     isGuaranteedVisibleTimelineEvent(event)
   ));
@@ -7182,39 +7353,11 @@ export function useTimeline(
   // thinking, active turn, or trailing running session.state (e.g. final frames
   // were dropped on mobile background/disconnect), pull one authoritative newest
   // window automatically instead of leaving the elapsed timer running forever.
-  useEffect(() => {
-    const key = cacheKey;
-    if (!key || disableHistory || authoritativeSessionState !== 'idle') {
-      staleToolSelfHealRef.current = null;
-      return;
-    }
-    const lastEvent = events.length > 0 ? events[events.length - 1] : undefined;
-    if (authoritativeIdleAt != null && lastEvent && lastEvent.ts > authoritativeIdleAt) {
-      staleToolSelfHealRef.current = null;
-      return;
-    }
-    const activity = reduceTimelineActivity(events);
-    const activeThinkingTs = getActiveThinkingTs(events);
-    const activeTurn = hasActiveTimelineTurn(events);
-    const tailState = getTailSessionStateInfo(events).state;
-    const hasStaleActiveTail =
-      activity.openToolCount > 0
-      || activeThinkingTs !== null
-      || activeTurn
-      || isWorkingSessionState(tailState);
-    if (!hasStaleActiveTail) {
-      staleToolSelfHealRef.current = null;
-      return;
-    }
-    if (!isActiveSessionRef.current && !shouldBootstrapVisibleHistoryRef.current) return;
-    const tailEventId = lastEvent?.eventId ?? 'empty';
-    const signature = `${key}:${tailEventId}:${activity.openToolCount}:${activeThinkingTs ?? 'none'}:${activeTurn ? '1' : '0'}:${tailState ?? 'none'}`;
-    if (staleToolSelfHealRef.current === signature) return;
-    const now = Date.now();
-    const lastSelfHealAt = staleIdleSelfHealLastAtByCacheKey.get(key) ?? 0;
-    if (lastSelfHealAt > 0 && now - lastSelfHealAt < STALE_IDLE_SELF_HEAL_COOLDOWN_MS) return;
-    staleToolSelfHealRef.current = signature;
-    staleIdleSelfHealLastAtByCacheKey.set(key, now);
+  // Coordinated at cacheKey scope so cooldown / in-flight backfills defer
+  // cleanly rather than permanently dropping a subsequent stale idle round.
+  const staleIdleSelfHealOwnerRef = useRef<symbol>(Symbol('stale-idle-self-heal-owner'));
+  const staleIdleTriggerRef = useRef<() => void>(() => {});
+  staleIdleTriggerRef.current = () => {
     void reloadLocalTimelineRef.current();
     fireHttpBackfillRef.current(0, {
       phase: 'refresh',
@@ -7222,10 +7365,92 @@ export function useTimeline(
       force: true,
       mode: 'manualLatestWindow',
     });
-    if (!serverId && ws?.connected && sessionId) {
+    const activeWs = wsRef.current;
+    if (!serverId && activeWs?.connected && sessionId) {
       sendForwardHistoryRequest('refresh', { limit: MAX_FORWARD_PAGE_EVENTS }, true);
     }
-  }, [authoritativeIdleAt, authoritativeSessionState, cacheKey, disableHistory, events, sendForwardHistoryRequest, serverId, sessionId, ws]);
+  };
+  const registerStaleIdleSelfHealSubscriber = useCallback((key: string): StaleIdleSelfHealEntry => {
+    let entry = staleIdleSelfHealByCacheKey.get(key);
+    if (!entry) {
+      entry = {
+        lastAt: null,
+        lastDispatchedSignature: null,
+        pendingSignature: null,
+        timer: null,
+        subscribers: new Map(),
+      };
+      staleIdleSelfHealByCacheKey.set(key, entry);
+    }
+    const scheduledGen = scopeGenerationRef.current;
+    entry.subscribers.set(staleIdleSelfHealOwnerRef.current, {
+      owner: staleIdleSelfHealOwnerRef.current,
+      evaluate: () => {
+        if (
+          disableHistoryRef.current
+          || cacheKeyRef.current !== key
+          || scopeGenerationRef.current !== scheduledGen
+          || authoritativeSessionStateRef.current !== 'idle'
+          || (!isActiveSessionRef.current && !shouldBootstrapVisibleHistoryRef.current)
+        ) {
+          return null;
+        }
+        const currentEvents = eventsCache.get(key) ?? eventsRef.current;
+        const lastEvent = currentEvents.length > 0 ? currentEvents[currentEvents.length - 1] : undefined;
+        const idleAt = authoritativeIdleAtRef.current;
+        if (idleAt != null && lastEvent && lastEvent.ts > idleAt) {
+          return null;
+        }
+        const activity = reduceTimelineActivity(currentEvents);
+        const activeThinkingTs = getActiveThinkingTs(currentEvents);
+        const activeTurn = hasActiveTimelineTurn(currentEvents);
+        const tailState = getTailSessionStateInfo(currentEvents).state;
+        const hasStaleActiveTail =
+          activity.openToolCount > 0
+          || activeThinkingTs !== null
+          || activeTurn
+          || isWorkingSessionState(tailState);
+        if (!hasStaleActiveTail) return null;
+        const tailEventId = lastEvent?.eventId ?? 'empty';
+        const signature = `${key}:${tailEventId}:${activity.openToolCount}:${activeThinkingTs ?? 'none'}:${activeTurn ? '1' : '0'}:${tailState ?? 'none'}`;
+        const gate = backgroundBackfillGate(key);
+        return {
+          signature,
+          backgroundInFlight: gate.inFlight > 0,
+          manualInFlight: httpBackfillInFlightRef.current.manualLatestWindow > 0,
+          nextAllowedAt: gate.nextAllowedAt,
+        };
+      },
+      trigger: () => staleIdleTriggerRef.current(),
+    });
+    return entry;
+  }, [sessionId]);
+
+  useEffect(() => {
+    const key = cacheKey;
+    if (!key || disableHistory || !sessionId) return;
+    registerStaleIdleSelfHealSubscriber(key);
+    return () => {
+      unregisterStaleIdleSelfHealSubscriber(key, staleIdleSelfHealOwnerRef.current);
+    };
+  }, [cacheKey, disableHistory, registerStaleIdleSelfHealSubscriber, sessionId]);
+
+  useEffect(() => {
+    const key = cacheKey;
+    if (!key || disableHistory || !sessionId) return;
+    const entry = registerStaleIdleSelfHealSubscriber(key);
+    const sub = entry.subscribers.get(staleIdleSelfHealOwnerRef.current);
+    const cand = sub?.evaluate() ?? null;
+    if (!cand) {
+      if (!evaluateStaleIdleSelfHealSubscribers(entry)) {
+        entry.pendingSignature = null;
+        clearStaleIdleSelfHealEntryTimer(entry);
+        entry.lastDispatchedSignature = null;
+      }
+      return;
+    }
+    runOrScheduleStaleIdleSelfHeal(key);
+  }, [authoritativeIdleAt, authoritativeSessionState, cacheKey, disableHistory, events, registerStaleIdleSelfHealSubscriber, sessionId, ws]);
 
   const lastActiveRefreshAtRef = useRef(0);
 
@@ -8201,11 +8426,10 @@ export function useTimeline(
       clearForwardHistoryTimeout();
       clearHttpBackfillTimer();
       clearTerminalTailIdleReconcile();
-      clearLiveGapCatchupTimer();
       reconnectRefreshInFlightRef.current = false;
       httpBackfillInFlightRef.current = createHttpBackfillCountState();
     };
-  }, [cacheKey, clearForwardHistoryTimeout, clearHttpBackfillTimer, clearLiveGapCatchupTimer, clearTerminalTailIdleReconcile, sessionId]);
+  }, [cacheKey, clearForwardHistoryTimeout, clearHttpBackfillTimer, clearTerminalTailIdleReconcile, sessionId]);
 
   // Re-hydrate / expire cached or restored `pending: true` optimistic bubbles
   // across session switches, remounts, or page reloads so no bubble ever

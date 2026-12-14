@@ -430,6 +430,7 @@ export function SubSessionWindow({
   const timelineLastEventTs = events.length > 0 ? (events[events.length - 1]?.ts ?? null) : null;
   const rawActiveTimelineTurn = useMemo(() => hasActiveTimelineTurn(events), [events]);
   const {
+    staleByAuthoritativeIdle,
     activeThinkingTs,
     activeToolCall,
     activeTimelineTurn,
@@ -462,12 +463,14 @@ export function SubSessionWindow({
     onLiveSessionStateChange?.(state);
   });
 
+  const hasNewerActiveEvidence = !staleByAuthoritativeIdle && (!!activeThinkingTs || activeToolCall || activeTimelineTurn);
   useEffect(() => {
     if (!liveSessionState || liveSessionState === sub.state) return;
+    if (liveSessionState === 'idle' && hasNewerActiveEvidence) return;
     if (liveSessionState === 'running' || liveSessionState === 'idle' || liveSessionState === 'queued') {
       handleLiveSessionStateChange(liveSessionState as SubSession['state']);
     }
-  }, [liveSessionState, sub.state, handleLiveSessionStateChange]);
+  }, [liveSessionState, sub.state, hasNewerActiveEvidence, handleLiveSessionStateChange]);
 
   // Dedicated per-sub-session file browser state. Each sub-session has its own
   // cwd, so opening 📁 here should browse THIS sub-session's working directory

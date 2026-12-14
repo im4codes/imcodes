@@ -3599,6 +3599,78 @@ describe('SDK window startup budget', () => {
       expect(freshFooter?.activeThinkingTs).toBe(30_000);
       expect(freshControls?.activeSession?.state).toBe('running');
       expect(freshControls?.activeThinking).toBe(true);
+
+      // Historical idle@10 followed by thinking@40_000 (without any running frame) must NOT write back 'idle' to App
+      onLiveSessionStateChange.mockClear();
+      usageFooterSpy.mockClear();
+      sessionControlsSpy.mockClear();
+      timelineEventsMock = [
+        { eventId: 'e-old-idle', sessionId: 'deck_sub_sub-cx10', ts: 10_000, epoch: 1, seq: 10, type: 'session.state', payload: { state: 'idle' } },
+        { eventId: 'e-think-only', sessionId: 'deck_sub_sub-cx10', ts: 40_000, epoch: 1, seq: 11, type: 'assistant.thinking', payload: {} },
+      ];
+      activeThinkingTsMock = 40_000;
+      activeToolCallMock = false;
+      const subThinkingOnly = makeSubSession({
+        id: 'sub-cx10',
+        sessionName: 'deck_sub_sub-cx10',
+        type: 'codex-sdk',
+        runtimeType: 'transport',
+        state: 'running',
+        authoritativeIdleAt: undefined,
+      });
+      view.rerender(
+        <SubSessionWindow
+          sub={subThinkingOnly}
+          ws={ws}
+          connected={true}
+          active={true}
+          visible={true}
+          onLiveSessionStateChange={onLiveSessionStateChange}
+          onDiff={vi.fn()}
+          onHistory={vi.fn()}
+          onMinimize={vi.fn()}
+          onClose={vi.fn()}
+          onRestart={vi.fn()}
+          onRename={vi.fn()}
+          zIndex={5004}
+          onFocus={vi.fn()}
+          serverId="srv-1"
+        />,
+      );
+      expect(onLiveSessionStateChange).not.toHaveBeenCalledWith('idle');
+      expect((usageFooterSpy.mock.calls.at(-1)?.[0] as any)?.sessionState).toBe('running');
+      expect((usageFooterSpy.mock.calls.at(-1)?.[0] as any)?.activeThinkingTs).toBe(40_000);
+
+      // Weak idle (state='idle' WITHOUT authoritativeIdleAt) preserves open thinking and tool.call
+      usageFooterSpy.mockClear();
+      timelineEventsMock = [
+        { eventId: 'e-t', sessionId: 'deck_sub_sub-cx10', ts: 10_000, epoch: 1, seq: 12, type: 'assistant.thinking', payload: {} },
+        { eventId: 'e-tool', sessionId: 'deck_sub_sub-cx10', ts: 10_500, epoch: 1, seq: 13, type: 'tool.call', payload: { toolCallId: 'A', tool: 'Bash' } },
+        { eventId: 'e-weak-idle', sessionId: 'deck_sub_sub-cx10', ts: 11_000, epoch: 1, seq: 14, type: 'session.state', payload: { state: 'idle' } },
+      ];
+      activeThinkingTsMock = 10_000;
+      activeToolCallMock = true;
+      view.rerender(
+        <SubSessionWindow
+          sub={{ ...subThinkingOnly, state: 'idle', authoritativeIdleAt: undefined }}
+          ws={ws}
+          connected={true}
+          active={true}
+          visible={true}
+          onLiveSessionStateChange={onLiveSessionStateChange}
+          onDiff={vi.fn()}
+          onHistory={vi.fn()}
+          onMinimize={vi.fn()}
+          onClose={vi.fn()}
+          onRestart={vi.fn()}
+          onRename={vi.fn()}
+          zIndex={5004}
+          onFocus={vi.fn()}
+          serverId="srv-1"
+        />,
+      );
+      expect((usageFooterSpy.mock.calls.at(-1)?.[0] as any)?.activeThinkingTs).toBe(10_000);
+      expect((usageFooterSpy.mock.calls.at(-1)?.[0] as any)?.activeToolCall).toBe(true);
     } finally {
       timelineEventsMock = prevEvents;
       activeToolCallMock = prevTool;

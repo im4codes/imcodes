@@ -6822,4 +6822,343 @@ describe('useTimeline window-isolated cache bounds', () => {
     freshView.unmount();
     vi.useRealTimers();
   });
+
+  it('counterexample (Round 2 P0 #1): preserves shared-cacheKey live-gap catch-up across sibling views when either view unmounts and cancels when all unmount', async () => {
+    const getRecentSpy = vi.spyOn(TimelineDB.prototype, 'getRecentEvents').mockResolvedValue([]);
+    const putEventsSpy = vi.spyOn(TimelineDB.prototype, 'putEvents').mockResolvedValue();
+    fetchHistorySpy.mockReset();
+    fetchHistorySpy.mockResolvedValue({ events: [], epoch: 2, hasMore: false, nextCursor: null });
+
+    const messageListeners = new Set<(msg: ServerMessage) => void>();
+    let reqCounter = 0;
+    const sendTimelineHistoryRequest = vi.fn(() => `hist-mv-${++reqCounter}`);
+    const ws = {
+      connected: true,
+      serverId: 'srv',
+      supportsTimelineProtocolRevision: () => true,
+      onMessage: vi.fn((fn: (msg: ServerMessage) => void) => {
+        messageListeners.add(fn);
+        return () => messageListeners.delete(fn);
+      }),
+      sendTimelineHistoryRequest,
+      sendTimelineRequest: sendTimelineHistoryRequest,
+      sendTimelinePageRequest: vi.fn(),
+      sendTimelineReplayRequest: vi.fn(),
+      sendSnapshotRequest: vi.fn(),
+    } as unknown as WsClient;
+    const emit = (msg: Record<string, unknown>) => {
+      for (const fn of messageListeners) fn(msg as unknown as ServerMessage);
+    };
+
+    try {
+      vi.useFakeTimers();
+      for (const order of ['secondary-unmounts', 'primary-unmounts'] as const) {
+        __resetTimelineCacheForTests();
+        const sMv = `deck_mv_${order}`;
+        function PrimaryView() {
+          useTimeline(sMv, ws, 'srv', { isActiveSession: true, isVisible: true });
+          return null;
+        }
+        function SecondaryView() {
+          useTimeline(sMv, ws, 'srv', { isActiveSession: false, isVisible: true });
+          return null;
+        }
+        const first = order === 'secondary-unmounts' ? render(h(PrimaryView)) : render(h(SecondaryView));
+        const second = order === 'secondary-unmounts' ? render(h(SecondaryView)) : render(h(PrimaryView));
+        await act(async () => { await vi.advanceTimersByTimeAsync(250); });
+
+        // Bootstrap verified seq=22
+        act(() => {
+          emit({
+            type: TIMELINE_MESSAGES.HISTORY,
+            sessionName: sMv,
+            requestId: 'hist-mv-boot',
+            epoch: 2,
+            events: [
+              { eventId: `${order}-22`, sessionId: sMv, ts: 1000, epoch: 2, seq: 22, source: 'daemon', confidence: 'high', type: 'tool.result', payload: { toolCallId: 't1', status: 'succeeded' } },
+            ],
+            hasMore: false,
+          });
+        });
+        await act(async () => { await vi.advanceTimersByTimeAsync(20); });
+        sendTimelineHistoryRequest.mockClear();
+        fetchHistorySpy.mockClear();
+
+        // Gapped live idle@seq=66 arrives
+        act(() => {
+          emit({
+            type: TIMELINE_MESSAGES.EVENT,
+            event: { eventId: `${order}-66`, sessionId: sMv, ts: 2000, epoch: 2, seq: 66, source: 'daemon', confidence: 'high', type: 'session.state', payload: { state: 'idle' } },
+          });
+        });
+
+        // After 100ms, unmount the closing view; the surviving visible/active view keeps catch-up alive
+        await act(async () => { await vi.advanceTimersByTimeAsync(100); });
+        if (order === 'secondary-unmounts') {
+          second.unmount();
+        } else {
+          second.unmount();
+        }
+        await act(async () => { await vi.advanceTimersByTimeAsync(2300); });
+
+        expect(sendTimelineHistoryRequest).toHaveBeenCalledWith(
+          sMv,
+          200,
+          undefined,
+          undefined,
+          { epoch: 2, afterSeq: 22, direction: 'newer' },
+          expect.any(Number),
+        );
+        expect(fetchHistorySpy).toHaveBeenCalledTimes(1);
+
+        const reqId = sendTimelineHistoryRequest.mock.results.at(-1)?.value as string;
+        act(() => {
+          emit({
+            type: TIMELINE_MESSAGES.HISTORY,
+            sessionName: sMv,
+            requestId: reqId,
+            epoch: 2,
+            events: [
+              { eventId: `${order}-65`, sessionId: sMv, ts: 1990, epoch: 2, seq: 65, source: 'daemon', confidence: 'high', type: 'assistant.text', payload: { text: 'done' } },
+              { eventId: `${order}-66`, sessionId: sMv, ts: 2000, epoch: 2, seq: 66, source: 'daemon', confidence: 'high', type: 'session.state', payload: { state: 'idle' } },
+            ],
+            hasMore: false,
+          });
+        });
+        await act(async () => { await vi.advanceTimersByTimeAsync(20); });
+        expect(__getVerifiedTimelineCursorForTests(`srv:${sMv}`)).toEqual({ epoch: 2, seq: 66, maxTs: 1990 });
+        expect(__getUnverifiedLiveEventIdsForTests(`srv:${sMv}`)).toEqual([]);
+
+        first.unmount();
+      }
+
+      // Closing ALL views before timer fires cancels pending catch-up cleanly
+      __resetTimelineCacheForTests();
+      const sCloseAll = 'deck_mv_close_all';
+      function CloseAllView({ active }: { active: boolean }) {
+        useTimeline(sCloseAll, ws, 'srv', { isActiveSession: active, isVisible: true });
+        return null;
+      }
+      const v1 = render(h(CloseAllView, { active: true }));
+      const v2 = render(h(CloseAllView, { active: false }));
+      await act(async () => { await vi.advanceTimersByTimeAsync(250); });
+      act(() => {
+        emit({
+          type: TIMELINE_MESSAGES.HISTORY,
+          sessionName: sCloseAll,
+          requestId: 'hist-close-boot',
+          epoch: 2,
+          events: [
+            { eventId: 'ca-22', sessionId: sCloseAll, ts: 1000, epoch: 2, seq: 22, source: 'daemon', confidence: 'high', type: 'tool.result', payload: { toolCallId: 't1', status: 'succeeded' } },
+          ],
+          hasMore: false,
+        });
+      });
+      await act(async () => { await vi.advanceTimersByTimeAsync(20); });
+      sendTimelineHistoryRequest.mockClear();
+      fetchHistorySpy.mockClear();
+      act(() => {
+        emit({
+          type: TIMELINE_MESSAGES.EVENT,
+          event: { eventId: 'ca-66', sessionId: sCloseAll, ts: 2000, epoch: 2, seq: 66, source: 'daemon', confidence: 'high', type: 'session.state', payload: { state: 'idle' } },
+        });
+      });
+      await act(async () => { await vi.advanceTimersByTimeAsync(100); });
+      v1.unmount();
+      v2.unmount();
+      await act(async () => { await vi.advanceTimersByTimeAsync(2500); });
+      expect(sendTimelineHistoryRequest).not.toHaveBeenCalled();
+      expect(fetchHistorySpy).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+      getRecentSpy.mockRestore();
+      putEventsSpy.mockRestore();
+      fetchHistorySpy.mockReset();
+    }
+  });
+
+  it('counterexample (Round 2 P0 #4): defers subsequent stale-idle self-heal across 3s cooldown and in-flight HTTP, and cancels on recovery or switch', async () => {
+    vi.useFakeTimers();
+    try {
+      const ws: WsClient = {
+        connected: true,
+        onMessage: () => () => { /* noop */ },
+        sendTimelineHistoryRequest: vi.fn(() => 'hist-sh-deferred'),
+      } as unknown as WsClient;
+
+      // A. Back-to-back stale idle within 3s cooldown must fire once cooldown expires and recover reply-2
+      const sessionA = `deck_sh_cd_${Date.now()}`;
+      const serverA = `srv-sh-cd-${Date.now()}`;
+      __setTimelineCacheForTests(`${serverA}:${sessionA}`, [
+        { eventId: 'sh-think-1', sessionId: sessionA, ts: 10_000, epoch: 1, seq: 21, source: 'daemon', confidence: 'high', type: 'assistant.thinking', payload: {} },
+      ]);
+      fetchHistorySpy.mockReset();
+      fetchHistorySpy
+        .mockResolvedValueOnce({
+          events: [
+            { eventId: 'sh-reply-1', sessionId: sessionA, ts: 12_000, epoch: 1, seq: 64, source: 'daemon', confidence: 'high', type: 'assistant.text', payload: { text: 'reply-1' } },
+            { eventId: 'sh-idle-1', sessionId: sessionA, ts: 12_100, epoch: 1, seq: 64, source: 'daemon', confidence: 'high', type: 'session.state', payload: { state: 'idle' } },
+          ],
+          epoch: 1,
+          hasMore: false,
+          nextCursor: null,
+        })
+        .mockResolvedValueOnce({
+          events: [
+            { eventId: 'sh-reply-2', sessionId: sessionA, ts: 18_000, epoch: 1, seq: 66, source: 'daemon', confidence: 'high', type: 'assistant.text', payload: { text: 'reply-2' } },
+          ],
+          epoch: 1,
+          hasMore: false,
+          nextCursor: null,
+        });
+
+      let latestEvents: TimelineEvent[] = [];
+      function ProbeA({ server = serverA, session, state, idleAt }: { server?: string; session: string; state: string; idleAt?: number }) {
+        const timeline = useTimeline(session, ws, server, {
+          authoritativeSessionState: state,
+          authoritativeIdleAt: idleAt,
+        });
+        latestEvents = timeline.events;
+        return null;
+      }
+
+      const viewA = render(h(ProbeA, { session: sessionA, state: 'idle', idleAt: 12_500 }));
+      await act(async () => { await vi.advanceTimersByTimeAsync(20); });
+      expect(fetchHistorySpy).toHaveBeenCalledTimes(1);
+      expect(latestEvents.some((e) => e.eventId === 'sh-reply-1')).toBe(true);
+
+      // 350ms later: round 2 starts thinking-2 (seq=65)
+      await act(async () => { await vi.advanceTimersByTimeAsync(350); });
+      __setTimelineCacheForTests(`${serverA}:${sessionA}`, [
+        ...latestEvents,
+        { eventId: 'sh-think-2', sessionId: sessionA, ts: 15_000, epoch: 1, seq: 65, source: 'daemon', confidence: 'high', type: 'assistant.thinking', payload: {} },
+      ]);
+      viewA.rerender(h(ProbeA, { session: sessionA, state: 'running', idleAt: undefined }));
+      await act(async () => { await Promise.resolve(); });
+
+      // 350ms later (700ms total < 3000ms cooldown): authoritative idle arrives while HTTP already has seq=66 reply-2
+      await act(async () => { await vi.advanceTimersByTimeAsync(350); });
+      fetchHistorySpy.mockClear();
+      viewA.rerender(h(ProbeA, { session: sessionA, state: 'idle', idleAt: 19_000 }));
+      await act(async () => { await vi.advanceTimersByTimeAsync(100); });
+      expect(fetchHistorySpy).not.toHaveBeenCalled();
+
+      // Advance remaining cooldown (up to 5000ms) -> deferred self-heal MUST fire and recover reply-2
+      await act(async () => { await vi.advanceTimersByTimeAsync(5000); });
+      expect(fetchHistorySpy).toHaveBeenCalledTimes(1);
+      expect(latestEvents.some((e) => e.eventId === 'sh-reply-2')).toBe(true);
+      viewA.unmount();
+
+      // B. If round 2 recovers via timeline BEFORE cooldown ends OR session switches away, 0 extra requests fire
+      const sessionB = `deck_sh_cancel_${Date.now()}`;
+      const serverB = `srv-sh-cancel-${Date.now()}`;
+      const bUser: TimelineEvent = { eventId: 'b-user-0', sessionId: sessionB, ts: 9_000, epoch: 1, seq: 0, source: 'daemon', confidence: 'high', type: 'user.message', payload: { text: 'prompt' } };
+      __setTimelineCacheForTests(`${serverB}:${sessionB}`, [
+        bUser,
+        { eventId: 'b-think-1', sessionId: sessionB, ts: 10_000, epoch: 1, seq: 1, source: 'daemon', confidence: 'high', type: 'assistant.thinking', payload: {} },
+      ]);
+      fetchHistorySpy.mockReset();
+      fetchHistorySpy.mockResolvedValue({ events: [], epoch: 1, hasMore: false, nextCursor: null });
+      const viewB = render(h(ProbeA, { server: serverB, session: sessionB, state: 'idle', idleAt: 11_000 }));
+      await act(async () => { await vi.advanceTimersByTimeAsync(20); });
+      expect(fetchHistorySpy).toHaveBeenCalledTimes(1);
+
+      await act(async () => { await vi.advanceTimersByTimeAsync(300); });
+      __setTimelineCacheForTests(`${serverB}:${sessionB}`, [
+        bUser,
+        { eventId: 'b-think-2', sessionId: sessionB, ts: 14_000, epoch: 1, seq: 2, source: 'daemon', confidence: 'high', type: 'assistant.thinking', payload: {} },
+      ]);
+      viewB.rerender(h(ProbeA, { server: serverB, session: sessionB, state: 'running', idleAt: undefined }));
+      await act(async () => { await Promise.resolve(); });
+      fetchHistorySpy.mockClear();
+      viewB.rerender(h(ProbeA, { server: serverB, session: sessionB, state: 'idle', idleAt: 15_000 }));
+      await act(async () => { await vi.advanceTimersByTimeAsync(200); });
+      // Recover before cooldown expires by delivering final reply
+      __setTimelineCacheForTests(`${serverB}:${sessionB}`, [
+        bUser,
+        { eventId: 'b-think-2', sessionId: sessionB, ts: 14_000, epoch: 1, seq: 2, source: 'daemon', confidence: 'high', type: 'assistant.thinking', payload: {} },
+        { eventId: 'b-reply-2', sessionId: sessionB, ts: 14_500, epoch: 1, seq: 3, source: 'daemon', confidence: 'high', type: 'assistant.text', payload: { text: 'already arrived' } },
+      ]);
+      viewB.rerender(h(ProbeA, { server: serverB, session: sessionB, state: 'idle', idleAt: 15_000 }));
+      await act(async () => { await vi.advanceTimersByTimeAsync(5000); });
+      expect(fetchHistorySpy).not.toHaveBeenCalled();
+
+      // Switch session while deferred cooldown is pending -> cancels cleanly for old sessionB
+      await act(async () => { await vi.advanceTimersByTimeAsync(300); });
+      __setTimelineCacheForTests(`${serverB}:${sessionB}`, [
+        bUser,
+        { eventId: 'b-think-3', sessionId: sessionB, ts: 20_000, epoch: 1, seq: 4, source: 'daemon', confidence: 'high', type: 'assistant.thinking', payload: {} },
+      ]);
+      viewB.rerender(h(ProbeA, { server: serverB, session: sessionB, state: 'running', idleAt: undefined }));
+      await act(async () => { await Promise.resolve(); });
+      viewB.rerender(h(ProbeA, { server: serverB, session: sessionB, state: 'idle', idleAt: 21_000 }));
+      await act(async () => { await vi.advanceTimersByTimeAsync(20); });
+      // Round 3 fired immediately (cooldown had elapsed) and starts a fresh 3s cooldown window
+      expect(fetchHistorySpy.mock.calls.filter(([, s]) => s === sessionB)).toHaveLength(1);
+
+      await act(async () => { await vi.advanceTimersByTimeAsync(300); });
+      fetchHistorySpy.mockClear();
+      __setTimelineCacheForTests(`${serverB}:${sessionB}`, [
+        bUser,
+        { eventId: 'b-think-4', sessionId: sessionB, ts: 25_000, epoch: 1, seq: 5, source: 'daemon', confidence: 'high', type: 'assistant.thinking', payload: {} },
+      ]);
+      viewB.rerender(h(ProbeA, { server: serverB, session: sessionB, state: 'running', idleAt: undefined }));
+      await act(async () => { await Promise.resolve(); });
+      viewB.rerender(h(ProbeA, { server: serverB, session: sessionB, state: 'idle', idleAt: 26_000 }));
+      await act(async () => { await vi.advanceTimersByTimeAsync(100); });
+      expect(fetchHistorySpy.mock.calls.filter(([, s]) => s === sessionB)).toHaveLength(0);
+
+      viewB.rerender(h(ProbeA, { server: serverB, session: `${sessionB}_other`, state: 'running', idleAt: undefined }));
+      await act(async () => { await vi.advanceTimersByTimeAsync(5000); });
+      expect(fetchHistorySpy.mock.calls.filter(([, s]) => s === sessionB)).toHaveLength(0);
+      viewB.unmount();
+
+      // C. If Round 1 manualLatestWindow HTTP is STILL in flight when Round 2 goes stale idle,
+      // settling Round 1 triggers Round 2 after cooldown without dropping it as already-dispatched
+      const sessionC = `deck_sh_inflight_${Date.now()}`;
+      const serverC = `srv-sh-inflight-${Date.now()}`;
+      __setTimelineCacheForTests(`${serverC}:${sessionC}`, [
+        { eventId: 'c-think-1', sessionId: sessionC, ts: 10_000, epoch: 1, seq: 1, source: 'daemon', confidence: 'high', type: 'assistant.thinking', payload: {} },
+      ]);
+      let resolveInFlight!: (val: any) => void;
+      const pendingFetch = new Promise<any>((resolve) => { resolveInFlight = resolve; });
+      fetchHistorySpy.mockReset();
+      fetchHistorySpy
+        .mockReturnValueOnce(pendingFetch)
+        .mockResolvedValueOnce({
+          events: [
+            { eventId: 'c-reply-2', sessionId: sessionC, ts: 16_000, epoch: 1, seq: 3, source: 'daemon', confidence: 'high', type: 'assistant.text', payload: { text: 'after inflight' } },
+          ],
+          epoch: 1,
+          hasMore: false,
+          nextCursor: null,
+        });
+
+      const viewC = render(h(ProbeA, { server: serverC, session: sessionC, state: 'idle', idleAt: 11_000 }));
+      await act(async () => { await vi.advanceTimersByTimeAsync(20); });
+      expect(fetchHistorySpy).toHaveBeenCalledTimes(1);
+
+      // While Round 1 is still pending, Round 2 thinking-2 arrives and goes idle
+      __setTimelineCacheForTests(`${serverC}:${sessionC}`, [
+        { eventId: 'c-think-1', sessionId: sessionC, ts: 10_000, epoch: 1, seq: 1, source: 'daemon', confidence: 'high', type: 'assistant.thinking', payload: {} },
+        { eventId: 'c-think-2', sessionId: sessionC, ts: 15_000, epoch: 1, seq: 2, source: 'daemon', confidence: 'high', type: 'assistant.thinking', payload: {} },
+      ]);
+      viewC.rerender(h(ProbeA, { server: serverC, session: sessionC, state: 'idle', idleAt: 16_500 }));
+      await act(async () => { await Promise.resolve(); });
+
+      // Now Round 1 resolves without c-reply-2; Round 2 stays queued until cooldown elapses then fires!
+      await act(async () => {
+        resolveInFlight({ events: [], epoch: 1, hasMore: false, nextCursor: null });
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      await act(async () => { await vi.advanceTimersByTimeAsync(3500); });
+      expect(fetchHistorySpy).toHaveBeenCalledTimes(2);
+      expect(latestEvents.some((e) => e.eventId === 'c-reply-2')).toBe(true);
+      viewC.unmount();
+    } finally {
+      vi.useRealTimers();
+      fetchHistorySpy.mockReset();
+    }
+  });
 });

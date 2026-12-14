@@ -96,7 +96,7 @@ import { VoiceLanguageSwitcher } from './components/VoiceLanguageSwitcher.js';
 import { remoteVoiceProvider } from './remote-voice-provider.js';
 import { installRemoteVoiceAutoRefresh, resetRemoteVoiceClientForTesting } from './remote-voice-client.js';
 import { LoginPage, type NativeLoginSubmission } from './pages/LoginPage.js';
-import { isActiveTurnFinishedError } from './session-live-status.js';
+import { isActiveTurnFinishedError, resolveTimelineSessionStatePatch } from './session-live-status.js';
 import { SessionTabs, type WorkspaceAggregateTabsProps } from './components/SessionTabs.js';
 import { WorkspaceIcon } from './components/SessionActionMenuIcon.js';
 import { WorkspaceSessionPickerModal } from './components/WorkspaceSessionPickerModal.js';
@@ -11915,14 +11915,22 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         }
         // Sync session state from live timeline events (running/idle)
         if (event.type === 'session.state' && !event.sessionId.startsWith('deck_sub_')) {
-          const liveState = String(event.payload.state ?? '');
-          if (liveState === 'queued' || liveState === 'running' || liveState === 'idle') {
+          const payload = (event.payload && typeof event.payload === 'object' ? event.payload : {}) as Record<string, unknown>;
+          const rawState = String(payload.state ?? '');
+          if (rawState === 'queued' || rawState === 'running' || rawState === 'idle') {
             // A frame that repeats what the record already says must not
             // re-render the app and every mounted pane (updateSessionIfChanged
             // returns the same array, so setSessions bails out).
             setSessions((prev) => updateSessionIfChanged(prev, event.sessionId, (s) => {
-              const incomingGeneration = (event.payload as Record<string, unknown>).activityGeneration as ActivityGenerationLike;
-              if (isOlderActivityGeneration(incomingGeneration, s.activityGeneration)) return s;
+              const incomingGeneration = payload.activityGeneration as ActivityGenerationLike;
+              const patch = resolveTimelineSessionStatePatch({
+                payload,
+                eventTs: event.ts,
+                currentState: s.state,
+                currentAuthoritativeIdleAt: s.authoritativeIdleAt,
+                currentActivityGeneration: s.activityGeneration,
+              });
+              if (!patch) return s;
               const queuePatch = buildTransportPendingSyncPatch({
                 transportPendingMessages: s.transportPendingMessages,
                 transportPendingMessageEntries: s.transportPendingMessageEntries,
@@ -11931,26 +11939,20 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                 queueAuthorityId: s.queueAuthorityId,
                 failedMessageEntries: s.failedMessageEntries,
                 transportPendingSettledMessageIds: s.transportPendingSettledMessageIds,
-              }, event.payload as Record<string, unknown>, event.sessionId);
+              }, payload, event.sessionId);
               return {
                 ...s,
-                ...(event.payload.activityGeneration !== undefined
+                ...(payload.activityGeneration !== undefined
                   ? { activityGeneration: incomingGeneration }
                   : {}),
-                state: liveState as SessionInfo['state'],
-                ...(liveState === 'idle'
-                  ? {
-                      authoritativeIdleAt: typeof event.ts === 'number' && Number.isFinite(event.ts) && event.ts > 0
-                        ? Math.max(event.ts, s.authoritativeIdleAt ?? 0)
-                        : (s.authoritativeIdleAt ?? Date.now()),
-                    }
-                  : liveState === 'running'
-                    ? { authoritativeIdleAt: undefined }
-                    : {}),
+                state: patch.state as SessionInfo['state'],
+                ...(patch.hasAuthoritativeIdleAtPatch
+                  ? { authoritativeIdleAt: patch.authoritativeIdleAt }
+                  : {}),
                 ...queuePatch,
               };
             }));
-          } else if (liveState === 'error') {
+          } else if (rawState === 'error') {
             const errorDetail = typeof event.payload.error === 'string' && event.payload.error.trim()
               ? event.payload.error.trim()
               : null;
@@ -11960,12 +11962,16 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           }
         }
         if (event.type === 'session.state' && String(event.payload.state ?? '') === 'idle') {
-          setSharedActiveDispatchIds((previous) => {
-            if (!previous.has(event.sessionId)) return previous;
-            const next = new Map(previous);
-            next.delete(event.sessionId);
-            return next;
-          });
+          const payload = (event.payload && typeof event.payload === 'object' ? event.payload : {}) as Record<string, unknown>;
+          const resolvedIdle = resolveTimelineSessionStatePatch({ payload, eventTs: event.ts });
+          if (resolvedIdle?.state === 'idle') {
+            setSharedActiveDispatchIds((previous) => {
+              if (!previous.has(event.sessionId)) return previous;
+              const next = new Map(previous);
+              next.delete(event.sessionId);
+              return next;
+            });
+          }
         }
         if (event.type === 'session.state') {
           const liveState = String(event.payload.state ?? '');
@@ -21880,11 +21886,9 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
               onOpenCcPresetManager={!selectedShareTarget && matchingWs ? openCcPresetManager : undefined}
               onLiveSessionStateChange={(liveState) => updateSubLocal(sub.id, {
                 state: liveState,
-                ...(liveState === 'idle'
-                  ? { authoritativeIdleAt: Date.now() }
-                  : liveState === 'running'
-                    ? { authoritativeIdleAt: undefined }
-                    : {}),
+                ...(liveState === 'running'
+                  ? { authoritativeIdleAt: undefined }
+                  : {}),
               })}
               onPreviewFile={(request) => handlePreviewFileRequest({ ...request, sourcePreviewLive: false })}
               onOpenLocalWebPreview={openLocalWebPreviewFromChat}

@@ -1877,4 +1877,96 @@ describe('queue visibility e2e — queued messages must stay visible until turn 
       { clientMessageId: 'q3', text: 'deploy to prod' },
     ]);
   });
+
+  it('keeps weak idle, missing snapshot state, and non-zero work counts from creating authoritativeIdleAt while stamping clean/push idle (Round 2 P0)', async () => {
+    const { ws, send } = createMockWs();
+    render(<Harness ws={ws} connected={true} />);
+    await waitFor(() => expect(ws.onMessage).toHaveBeenCalled());
+
+    // 1. subsession.created missing state -> state defaults to idle, authoritativeIdleAt MUST stay undefined
+    act(() => send({
+      type: 'subsession.created',
+      id: 'idle-proof-1',
+      sessionName: 'deck_sub_idle-proof-1',
+      sessionType: 'codex-sdk',
+    }));
+    expect(captured.find((s) => s.id === 'idle-proof-1')?.authoritativeIdleAt).toBeUndefined();
+
+    // 2. Weak timeline idle after running preserves undefined authoritativeIdleAt
+    act(() => send({
+      type: 'timeline.event',
+      event: { type: 'assistant.thinking', ts: 1000, sessionId: 'deck_sub_idle-proof-1', payload: {} },
+    }));
+    expect(captured.find((s) => s.id === 'idle-proof-1')?.state).toBe('running');
+    act(() => send({
+      type: 'timeline.event',
+      event: { type: 'session.state', ts: 1100, sessionId: 'deck_sub_idle-proof-1', payload: { state: 'idle' } },
+    }));
+    const afterWeak = captured.find((s) => s.id === 'idle-proof-1');
+    expect(afterWeak?.state).toBe('idle');
+    expect(afterWeak?.authoritativeIdleAt).toBeUndefined();
+
+    // 3. subsession.sync snapshot with state='idle' does NOT fabricate Date.now() authoritativeIdleAt
+    act(() => send({
+      type: 'subsession.sync',
+      id: 'idle-proof-1',
+      state: 'idle',
+    }));
+    expect(captured.find((s) => s.id === 'idle-proof-1')?.authoritativeIdleAt).toBeUndefined();
+
+    // 4. idle payload with activeToolCount > 0 normalizes back to running and clears authoritativeIdleAt
+    act(() => send({
+      type: 'timeline.event',
+      event: {
+        type: 'session.state',
+        ts: 1200,
+        sessionId: 'deck_sub_idle-proof-1',
+        payload: { state: 'idle', activeToolCount: 1 },
+      },
+    }));
+    expect(captured.find((s) => s.id === 'idle-proof-1')?.state).toBe('running');
+    expect(captured.find((s) => s.id === 'idle-proof-1')?.authoritativeIdleAt).toBeUndefined();
+
+    // 5. Clean authoritative idle DOES stamp authoritativeIdleAt=event.ts
+    act(() => send({
+      type: 'timeline.event',
+      event: {
+        type: 'session.state',
+        ts: 2000,
+        sessionId: 'deck_sub_idle-proof-1',
+        payload: {
+          state: 'idle',
+          authoritative: true,
+          blockingWorkCount: 0,
+          activeWorkCount: 0,
+          activeToolCount: 0,
+          pendingCount: 0,
+          pendingVersion: 1,
+          decisionReason: 'activity_reconciler_clear',
+          clearInputs: [{ source: 'transport-runtime', reason: 'clear', count: 0 }],
+          activityGeneration: { scope: 'session', sessionName: 'deck_sub_idle-proof-1', generation: 1 },
+        },
+      },
+    }));
+    expect(captured.find((s) => s.id === 'idle-proof-1')?.state).toBe('idle');
+    expect(captured.find((s) => s.id === 'idle-proof-1')?.authoritativeIdleAt).toBe(2000);
+
+    // 6. Historical thinking after idle@2000 clears authoritativeIdleAt and turns sub running without running frame
+    act(() => send({
+      type: 'timeline.event',
+      event: { type: 'assistant.thinking', ts: 3000, sessionId: 'deck_sub_idle-proof-1', payload: {} },
+    }));
+    const runningAgain = captured.find((s) => s.id === 'idle-proof-1');
+    expect(runningAgain?.state).toBe('running');
+    expect(runningAgain?.authoritativeIdleAt).toBeUndefined();
+
+    // 7. Independent session.idle push notification stamps authoritativeIdleAt
+    act(() => send({
+      type: 'session.idle',
+      session: 'deck_sub_idle-proof-1',
+    }));
+    const pushIdle = captured.find((s) => s.id === 'idle-proof-1');
+    expect(pushIdle?.state).toBe('idle');
+    expect(typeof pushIdle?.authoritativeIdleAt).toBe('number');
+  });
 });
