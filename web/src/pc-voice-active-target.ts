@@ -21,7 +21,12 @@ import {
   type PcAppActiveTargetIpcPayload,
   type PcAppTaskCounts,
 } from '@shared/pc-voice-global.js';
-import { isGlobalTaskTerminalStatus, isNoAuditorSentinel, type GlobalTaskSummaryRow } from '@shared/global-task-mode.js';
+import {
+  isGlobalTaskAttentionNeeded,
+  isGlobalTaskTerminalStatus,
+  isNoAuditorSentinel,
+  type GlobalTaskSummaryRow,
+} from '@shared/global-task-mode.js';
 import { normalizeLiveActivityTaskState } from '@shared/live-activity.js';
 import { pickReadableSessionDisplay } from '@shared/session-display.js';
 import { TASK_PAIR_TERMINAL_STATUSES, type TaskPairStatus } from '@shared/task-pair.js';
@@ -233,8 +238,10 @@ function resolveStageAndPriority(input: {
   scheduling?: { manual?: boolean; dependsOn?: string[]; hiddenDependencyCount?: number };
 }): { stage: PcAppActiveTaskStage; priority: number; needsAttention: boolean } {
   const normalizedStatus = input.status.trim().toLowerCase();
+  const computedAttention = Boolean(input.needsAttention)
+    || isGlobalTaskAttentionNeeded(normalizedStatus, input.flags ?? []);
   if (normalizedStatus === 'passed') {
-    return { stage: 'passed', priority: 6, needsAttention: Boolean(input.needsAttention) };
+    return { stage: 'passed', priority: 6, needsAttention: computedAttention };
   }
   const normalized = normalizeLiveActivityTaskState(input);
   switch (normalized.stage) {
@@ -243,14 +250,14 @@ function resolveStageAndPriority(input: {
     case 'waiting':
       return { stage: 'awaiting_brain_decision', priority: 2, needsAttention: true };
     case 'rework':
-      return { stage: 'rework', priority: 3, needsAttention: Boolean(input.needsAttention) };
+      return { stage: 'rework', priority: 3, needsAttention: computedAttention };
     case 'auditing':
-      return { stage: 'in_audit', priority: 4, needsAttention: Boolean(input.needsAttention) };
+      return { stage: 'in_audit', priority: 4, needsAttention: computedAttention };
     case 'working':
-      return { stage: 'working', priority: 5, needsAttention: Boolean(input.needsAttention) };
+      return { stage: 'working', priority: 5, needsAttention: computedAttention };
     case 'queued':
     default:
-      return { stage: 'queued', priority: 7, needsAttention: Boolean(input.needsAttention) };
+      return { stage: 'queued', priority: 7, needsAttention: computedAttention };
   }
 }
 
@@ -299,9 +306,17 @@ export function resolvePcAppStatusTasksAndCounts(
     terminal: boolean;
     countAsDone?: boolean;
     updatedAt: number;
+    serverId: string;
+    brainSession?: string;
+    muted: boolean;
     summary?: PcAppActiveTaskSummary;
   };
   const mergedByKey = new Map<string, MergedTaskEntry>();
+
+  const isEntryMuted = (serverId: string, brainSession?: string): boolean => (
+    mutedServerSet.has(serverId)
+    || Boolean(brainSession && mutedProjectSet.has(brainKey(serverId, brainSession)))
+  );
 
   const putEntry = (dedupKey: string, next: MergedTaskEntry): void => {
     const tKey = tombstoneKeyFor(dedupKey);
@@ -317,10 +332,15 @@ export function resolvePcAppStatusTasksAndCounts(
         if (prevTerm !== undefined) {
           if (next.updatedAt <= prevTerm) {
             const existing = mergedByKey.get(dedupKey);
+            const effBrainSession = next.brainSession || existing?.brainSession;
+            const effMuted = Boolean(existing?.muted || next.muted || isEntryMuted(next.serverId, effBrainSession));
             mergedByKey.set(dedupKey, {
               terminal: true,
               countAsDone: existing?.terminal ? existing.countAsDone : false,
               updatedAt: prevTerm,
+              serverId: next.serverId,
+              ...(effBrainSession ? { brainSession: effBrainSession } : {}),
+              muted: effMuted,
             });
             return;
           }
@@ -329,30 +349,55 @@ export function resolvePcAppStatusTasksAndCounts(
       }
     }
     const prev = mergedByKey.get(dedupKey);
+    const effectiveBrainSession = next.brainSession || prev?.brainSession;
+    const effectiveMuted = isEntryMuted(next.serverId, effectiveBrainSession)
+      || Boolean(!next.brainSession && prev?.muted)
+      || next.muted;
     const shouldReplace = !prev
       || next.updatedAt > prev.updatedAt
       || (next.updatedAt === prev.updatedAt && next.terminal && !prev.terminal)
       || (next.updatedAt === prev.updatedAt && next.terminal === prev.terminal);
-    if (!shouldReplace) return;
+    if (!shouldReplace) {
+      if (prev && (effectiveMuted !== prev.muted || (effectiveBrainSession && !prev.brainSession))) {
+        mergedByKey.set(dedupKey, {
+          ...prev,
+          ...(effectiveBrainSession ? { brainSession: effectiveBrainSession } : {}),
+          muted: effectiveMuted,
+        });
+      }
+      return;
+    }
     if (next.terminal || !next.summary) {
       const nextCountAsDone = next.countAsDone !== false;
       mergedByKey.set(dedupKey, {
         terminal: true,
         countAsDone: Boolean((prev?.terminal && prev.countAsDone) || nextCountAsDone),
         updatedAt: next.updatedAt,
+        serverId: next.serverId,
+        ...(effectiveBrainSession ? { brainSession: effectiveBrainSession } : {}),
+        muted: effectiveMuted,
       });
       return;
     }
     const prevSummary = prev && !prev.terminal ? prev.summary : undefined;
+    const equalTsAttention = Boolean(
+      prevSummary && next.updatedAt === prev!.updatedAt
+        ? (prevSummary.needsAttention || next.summary.needsAttention)
+        : next.summary.needsAttention,
+    );
     mergedByKey.set(dedupKey, {
       terminal: false,
       updatedAt: next.updatedAt,
+      serverId: next.serverId,
+      ...(effectiveBrainSession ? { brainSession: effectiveBrainSession } : {}),
+      muted: effectiveMuted,
       summary: prevSummary
         ? {
             ...next.summary,
             serverName: next.summary.serverName || prevSummary.serverName,
             brainLabel: next.summary.brainLabel || prevSummary.brainLabel,
             title: next.summary.title || prevSummary.title,
+            needsAttention: equalTsAttention,
           }
         : next.summary,
     });
@@ -363,15 +408,22 @@ export function resolvePcAppStatusTasksAndCounts(
     const status = typeof row.status === 'string' ? row.status.trim().toLowerCase() : '';
     const serverId = typeof row.serverId === 'string' ? row.serverId.trim() : '';
     if (!serverId) continue;
-    if (mutedServerSet.has(serverId)) continue;
-    if (row.brainSession && mutedProjectSet.has(brainKey(serverId, row.brainSession))) continue;
+    const rowBrainSession = typeof row.brainSession === 'string' ? row.brainSession.trim() : '';
+    const rowMuted = isEntryMuted(serverId, rowBrainSession);
     const updatedAt = typeof row.updatedAt === 'number' && Number.isFinite(row.updatedAt) ? row.updatedAt : 0;
     if (
       row.isTerminal === true
       || isGlobalTaskTerminalStatus(status)
       || TASK_PAIR_TERMINAL_STATUSES.includes(status as TaskPairStatus)
     ) {
-      putEntry(`${serverId}\u0000${row.taskId}`, { terminal: true, countAsDone: true, updatedAt });
+      putEntry(`${serverId}\u0000${row.taskId}`, {
+        terminal: true,
+        countAsDone: true,
+        updatedAt,
+        serverId,
+        ...(rowBrainSession ? { brainSession: rowBrainSession } : {}),
+        muted: rowMuted,
+      });
       continue;
     }
     const serverName = cleanTaskTickerField(
@@ -410,6 +462,9 @@ export function resolvePcAppStatusTasksAndCounts(
     putEntry(`${serverId}\u0000${row.taskId}`, {
       terminal: false,
       updatedAt,
+      serverId,
+      ...(rowBrainSession ? { brainSession: rowBrainSession } : {}),
+      muted: rowMuted,
       summary: {
         serverId,
         serverName,
@@ -450,7 +505,6 @@ export function resolvePcAppStatusTasksAndCounts(
       normalizedSelectedServerId
       && snapServerId === normalizedSelectedServerId
       && authorityMatchesUser
-      && !mutedServerSet.has(snapServerId)
     ) {
       const snapServerName = cleanTaskTickerField(
         (snapServerId === selectedServerId ? localServerName : undefined)
@@ -479,15 +533,20 @@ export function resolvePcAppStatusTasksAndCounts(
         const taskBrainSession = (typeof pair.brainSession === 'string' ? pair.brainSession.trim() : '')
           || (typeof task.brainSession === 'string' ? task.brainSession.trim() : '')
           || scopeCoordinator;
-        if (taskBrainSession && mutedProjectSet.has(brainKey(snapServerId, taskBrainSession))) {
-          continue;
-        }
+        const taskMuted = isEntryMuted(snapServerId, taskBrainSession);
         const flags = Array.isArray(pair.flags) ? pair.flags.filter((f): f is string => typeof f === 'string') : [];
         const rawUpdatedAt = Number(pair.updatedAt ?? task.updatedAt ?? 0);
         const updatedAt = Number.isFinite(rawUpdatedAt) ? rawUpdatedAt : 0;
         const status = String(pair.status ?? task.status ?? '').trim().toLowerCase();
         if (isGlobalTaskTerminalStatus(status) || TASK_PAIR_TERMINAL_STATUSES.includes(status as TaskPairStatus)) {
-          putEntry(`${snapServerId}\u0000${taskId}`, { terminal: true, countAsDone: true, updatedAt });
+          putEntry(`${snapServerId}\u0000${taskId}`, {
+            terminal: true,
+            countAsDone: true,
+            updatedAt,
+            serverId: snapServerId,
+            ...(taskBrainSession ? { brainSession: taskBrainSession } : {}),
+            muted: taskMuted,
+          });
           continue;
         }
         const rawChecklist = (pair.checklist && typeof pair.checklist === 'object'
@@ -501,10 +560,13 @@ export function resolvePcAppStatusTasksAndCounts(
         const scheduling = (pair.scheduling && typeof pair.scheduling === 'object'
           ? pair.scheduling
           : undefined) as { manual?: boolean; dependsOn?: string[]; hiddenDependencyCount?: number } | undefined;
+        const localNeedsAttention = pair.needsAttention === true
+          || (task as { needsAttention?: unknown }).needsAttention === true;
 
         const { stage, priority, needsAttention } = resolveStageAndPriority({
           status,
           flags,
+          needsAttention: localNeedsAttention,
           scheduling,
         });
 
@@ -535,6 +597,9 @@ export function resolvePcAppStatusTasksAndCounts(
         putEntry(`${snapServerId}\u0000${taskId}`, {
           terminal: false,
           updatedAt,
+          serverId: snapServerId,
+          ...(taskBrainSession ? { brainSession: taskBrainSession } : {}),
+          muted: taskMuted,
           summary: {
             serverId: snapServerId,
             serverName: snapServerName,
@@ -580,6 +645,7 @@ export function resolvePcAppStatusTasksAndCounts(
   let audit = 0;
   let done = 0;
   for (const entry of mergedByKey.values()) {
+    if (entry.muted) continue;
     if (entry.terminal || !entry.summary) {
       if (entry.terminal && entry.countAsDone !== false) {
         done += 1;

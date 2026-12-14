@@ -13,7 +13,7 @@ export interface MacosTrayLike {
   setTitle(title: string, options?: { fontType?: 'monospaced' | 'monospacedDigit' | 'default' }): void;
   setToolTip(toolTip: string): void;
   setContextMenu(menu: unknown): void;
-  setImage?(image: unknown): void;
+  setImage?(image: unknown): boolean | void;
   isDestroyed?(): boolean;
   destroy(): void;
 }
@@ -24,6 +24,7 @@ export interface PcAppMacosMenuBarTickerDeps {
   iconPath?: string | null;
   getLocale: () => string;
   createTray: (iconPath: string | null) => MacosTrayLike | null;
+  getFallbackImage?: () => unknown;
   buildContextMenu: (template: MenuItemOptionsLike[]) => unknown;
   executeInRenderer?: (code: string) => Promise<unknown>;
   nativeImageFromDataUrl?: (dataUrl: string) => unknown;
@@ -198,7 +199,8 @@ export function createPcAppMacosMenuBarTicker(
       return false;
     }
     try {
-      tray.setImage(image);
+      const result = tray.setImage(image);
+      if (result === false) return false;
       renderedImageKey = countsKey;
       hasRenderedPillImage = true;
       applyTitle('');
@@ -206,6 +208,23 @@ export function createPcAppMacosMenuBarTicker(
     } catch {
       return false;
     }
+  };
+
+  const fallbackToStaticTitle = (fallbackTitle: string): void => {
+    if (!tray || tray.isDestroyed?.() || disposed) return;
+    if (hasRenderedPillImage && typeof tray.setImage === 'function' && typeof deps.getFallbackImage === 'function') {
+      try {
+        const baseImg = deps.getFallbackImage();
+        if (baseImg) {
+          tray.setImage(baseImg);
+        }
+      } catch {
+        // Ignore disposed tray edge cases.
+      }
+    }
+    renderedImageKey = '';
+    hasRenderedPillImage = false;
+    applyTitle(fallbackTitle);
   };
 
   const cacheImage = (countsKey: string, image: unknown): void => {
@@ -227,19 +246,18 @@ export function createPcAppMacosMenuBarTicker(
 
     const cached = imageCache.get(countsKey);
     if (cached) {
+      renderSeq += 1;
       // Refresh LRU ordering.
       cacheImage(countsKey, cached);
-      if (renderedImageKey !== countsKey && applyPillImage(countsKey, cached)) {
-        return;
-      }
-      if (renderedImageKey === countsKey) {
+      if (renderedImageKey !== countsKey) {
+        if (applyPillImage(countsKey, cached)) {
+          return;
+        }
+        imageCache.delete(countsKey);
+      } else {
         applyTitle('');
         return;
       }
-    }
-
-    if (!hasRenderedPillImage) {
-      applyTitle(fallbackTitle);
     }
 
     if (
@@ -247,8 +265,13 @@ export function createPcAppMacosMenuBarTicker(
       || typeof deps.nativeImageFromDataUrl !== 'function'
       || typeof tray.setImage !== 'function'
     ) {
-      applyTitle(fallbackTitle);
+      renderSeq += 1;
+      fallbackToStaticTitle(fallbackTitle);
       return;
+    }
+
+    if (!hasRenderedPillImage) {
+      applyTitle(fallbackTitle);
     }
 
     const seq = ++renderSeq;
@@ -266,30 +289,33 @@ export function createPcAppMacosMenuBarTicker(
           return;
         }
         if (typeof result !== 'string' || !result.startsWith('data:image/png;base64,')) {
-          if (!hasRenderedPillImage) {
-            applyTitle(fallbackTitle);
-          }
+          fallbackToStaticTitle(fallbackTitle);
           return;
         }
         const image = deps.nativeImageFromDataUrl?.(result);
-        if (!image) {
-          if (!hasRenderedPillImage) {
-            applyTitle(fallbackTitle);
-          }
+        if (!image || !applyPillImage(countsKey, image)) {
+          fallbackToStaticTitle(fallbackTitle);
           return;
         }
         cacheImage(countsKey, image);
-        applyPillImage(countsKey, image);
       })
       .catch(() => {
-        if (!disposed && enabled && seq === renderSeq && !hasRenderedPillImage) {
-          applyTitle(fallbackTitle);
+        if (
+          !disposed
+          && enabled
+          && tray
+          && !tray.isDestroyed?.()
+          && seq === renderSeq
+          && activeCountsKey === countsKey
+        ) {
+          fallbackToStaticTitle(fallbackTitle);
         }
       });
   };
 
   const destroyTray = (): void => {
     renderSeq += 1;
+    imageCache.clear();
     lastMenuSignature = '';
     lastTitle = null;
     lastTooltip = '';

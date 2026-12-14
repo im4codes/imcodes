@@ -28,6 +28,7 @@ import {
   mapSessionStateToGlobalVoiceState,
   resolveGlobalVoiceActiveTarget,
   resolvePcAppDesktopStatusPayload,
+  resolvePcAppStatusTasksAndCounts,
   type GlobalVoiceWsClient,
 } from '../src/pc-voice-active-target.js';
 import { brainKey } from '../src/global-task-mode-store.js';
@@ -984,5 +985,171 @@ describe('pc-voice-active-target', () => {
     expect(msgs[1]?.text).toBe('已处理 部署清单.md 与 Win10 和 styles.css 以及');
     expect(extractCleanMessagePreviewText('`src/agent/providers/codebuddy.ts`')).toBe('');
     expect(extractCleanMessagePreviewText('5h/7d quota & CI/CD')).toBe('5h/7d quota & CI/CD');
+    expect(extractCleanMessagePreviewText('origin/dev')).toBe('origin/dev');
+
+    // Auditor counterexamples: tilde, arbitrary Unix roots, spaced Windows paths, fullwidth punctuation, truncated tags, duplicate role prefixes, relative links
+    expect(extractCleanMessagePreviewText('~/secret')).toBe('');
+    expect(extractCleanMessagePreviewText('/data/somefile')).toBe('');
+    expect(extractCleanMessagePreviewText('C:\\Program Files\\My App\\app.exe')).toBe('');
+    expect(extractCleanMessagePreviewText('请看：/home/me/a.png，修复完成✅')).toBe('请看：，修复完成✅');
+    expect(extractCleanMessagePreviewText('访问 https://example.org，完成了😀')).toBe('访问，完成了😀');
+    expect(extractCleanMessagePreviewText('你: #1:(/home/k1/.imcodes/uploads/82ab/image.png) #2:(/home/k1/.imcodes/uploads/b4bc/image.png) 这是个啥玩意??')).toBe('这是个啥玩意??');
+    expect(extractCleanMessagePreviewText('AI: 已推送 `4652bfa0f` 至 `origin/dev`（[aidesk-fs-delegate.test.ts](file:///home/k1/repo/a.ts)）')).toBe('已推送 4652bfa0f 至 origin/dev（aidesk-fs-delegate.test.ts）');
+    expect(extractCleanMessagePreviewText('[file](docs/readme.md)')).toBe('file');
+    expect(extractCleanMessagePreviewText('#1:(/home/k1/.imcodes/uploads/truncated/no-close-paren')).toBe('');
+  });
+
+  it('preserves attention priority across equal-timestamp localSnapshot merges, local silent flags, and muted terminal tombstones (R1 P0-1 & P0-2)', () => {
+    // P0-1a: equal-timestamp merge with global needsAttention=true & local passed+executor_silent
+    const passedSilentGlobal: GlobalTaskSummaryRow = {
+      serverId: 'srv-1',
+      serverName: 'k1-srv',
+      serverOnline: true,
+      projectName: 'imcodes',
+      brainSession: 'deck_proj_brain',
+      brainLabel: 'Ag2',
+      taskId: 'tsk_silent_passed',
+      title: 'Passed with silent executor',
+      status: 'passed',
+      flags: ['executor_silent'],
+      round: 1,
+      checklist: { total: 2, implemented: 2, audited: 2 },
+      createdAt: 100,
+      updatedAt: 200,
+      isTerminal: false,
+      needsAttention: true,
+    };
+    const equalTsLocal = {
+      authoritative: true,
+      serverId: 'srv-1',
+      authorityScopeKey: 'user-a\u0000https://app.im.codes',
+      scopeKey: 'srv-1\u0000imcodes\u0000deck_proj_brain',
+      tasks: [
+        {
+          taskId: 'tsk_silent_passed',
+          title: 'Passed with silent executor',
+          updatedAt: 200,
+          pair: { status: 'passed', flags: ['executor_silent'], updatedAt: 200, checklist: { total: 2, implemented: 2, audited: 2 } },
+        },
+      ],
+    };
+    expect(computePcAppTaskCounts({
+      globalTasks: [passedSilentGlobal],
+      localSnapshot: equalTsLocal,
+      selectedServerId: 'srv-1',
+      userId: 'user-a',
+      sessions: [MAIN_SESSION],
+    })).toEqual({ all: 1, attention: 1, working: 0, audit: 0, done: 0 });
+
+    // P0-1b: local-only silent/attention flags across passed, in_audit, rework, working (and newer timestamp clearing attention)
+    expect(computePcAppTaskCounts({
+      globalTasks: [],
+      localSnapshot: {
+        authoritative: true,
+        serverId: 'srv-1',
+        authorityScopeKey: 'user-a\u0000https://app.im.codes',
+        scopeKey: 'srv-1\u0000imcodes\u0000deck_proj_brain',
+        tasks: [
+          { taskId: 'tsk_lp', title: 'P', updatedAt: 10, pair: { status: 'passed', flags: ['executor_silent'], updatedAt: 10 } },
+          { taskId: 'tsk_la', title: 'A', updatedAt: 10, pair: { status: 'in_audit', flags: ['auditor_silent'], updatedAt: 10 } },
+          { taskId: 'tsk_lr', title: 'R', updatedAt: 10, pair: { status: 'rework', flags: ['needs_input'], updatedAt: 10 } },
+          { taskId: 'tsk_lw', title: 'W', updatedAt: 10, pair: { status: 'working', flags: ['blocked'], updatedAt: 10 } },
+          { taskId: 'tsk_clean_p', title: 'CP', updatedAt: 10, pair: { status: 'passed', flags: [], updatedAt: 10 } },
+          { taskId: 'tsk_clean_r', title: 'CR', updatedAt: 10, pair: { status: 'rework', flags: [], updatedAt: 10 } },
+        ],
+      },
+      selectedServerId: 'srv-1',
+      userId: 'user-a',
+      sessions: [MAIN_SESSION],
+    })).toEqual({ all: 6, attention: 4, working: 1, audit: 1, done: 0 });
+
+    // Newer global clear (updatedAt=201) overrides older local silent flag (updatedAt=200)
+    expect(computePcAppTaskCounts({
+      globalTasks: [{ ...passedSilentGlobal, flags: [], needsAttention: false, updatedAt: 201 }],
+      localSnapshot: equalTsLocal,
+      selectedServerId: 'srv-1',
+      userId: 'user-a',
+      sessions: [MAIN_SESSION],
+    })).toEqual({ all: 1, attention: 0, working: 0, audit: 1, done: 0 });
+
+    // P0-2a: server muted during global done -> rotates out -> unmuted must still suppress older local working@1
+    const serverMuteTombstones = new Map<string, number>();
+    const staleWorkingLocal = {
+      authoritative: true,
+      serverId: 'srv-1',
+      authorityScopeKey: 'user-a\u0000https://app.im.codes',
+      scopeKey: 'srv-1\u0000imcodes\u0000deck_proj_brain',
+      tasks: [
+        { taskId: 'tsk_muted_done', title: 'Was working', updatedAt: 1, pair: { status: 'working', updatedAt: 1 } },
+      ],
+    };
+    const whileServerMuted = resolvePcAppStatusTasksAndCounts({
+      globalTasks: [{
+        ...passedSilentGlobal,
+        taskId: 'tsk_muted_done',
+        status: 'done',
+        flags: [],
+        needsAttention: false,
+        isTerminal: true,
+        updatedAt: 2,
+      }],
+      localSnapshot: staleWorkingLocal,
+      selectedServerId: 'srv-1',
+      userId: 'user-a',
+      sessions: [MAIN_SESSION],
+      terminalTombstones: serverMuteTombstones,
+      mutedServerIds: ['srv-1'],
+    });
+    expect(whileServerMuted.taskCounts).toEqual({ all: 0, attention: 0, working: 0, audit: 0, done: 0 });
+    expect(whileServerMuted.activeTasks).toEqual([]);
+    expect(serverMuteTombstones.size).toBe(1);
+
+    const afterServerUnmuted = resolvePcAppStatusTasksAndCounts({
+      globalTasks: [],
+      localSnapshot: staleWorkingLocal,
+      selectedServerId: 'srv-1',
+      userId: 'user-a',
+      sessions: [MAIN_SESSION],
+      terminalTombstones: serverMuteTombstones,
+      mutedServerIds: [],
+    });
+    expect(afterServerUnmuted.taskCounts).toEqual({ all: 0, attention: 0, working: 0, audit: 0, done: 0 });
+    expect(afterServerUnmuted.activeTasks).toEqual([]);
+
+    // P0-2b: project muted during local done -> rotated out / stale working@1 after unmute stays suppressed
+    const projectMuteTombstones = new Map<string, number>();
+    const whileProjectMuted = resolvePcAppStatusTasksAndCounts({
+      globalTasks: [],
+      localSnapshot: {
+        ...staleWorkingLocal,
+        tasks: [
+          { taskId: 'tsk_proj_done', title: 'Local done', updatedAt: 2, pair: { status: 'done', updatedAt: 2 } },
+        ],
+      },
+      selectedServerId: 'srv-1',
+      userId: 'user-a',
+      sessions: [MAIN_SESSION],
+      terminalTombstones: projectMuteTombstones,
+      mutedProjectKeys: [brainKey('srv-1', 'deck_proj_brain')],
+    });
+    expect(whileProjectMuted.taskCounts).toEqual({ all: 0, attention: 0, working: 0, audit: 0, done: 0 });
+    expect(projectMuteTombstones.size).toBe(1);
+
+    const afterProjectUnmuted = resolvePcAppStatusTasksAndCounts({
+      globalTasks: [],
+      localSnapshot: {
+        ...staleWorkingLocal,
+        tasks: [
+          { taskId: 'tsk_proj_done', title: 'Local done', updatedAt: 1, pair: { status: 'working', updatedAt: 1 } },
+        ],
+      },
+      selectedServerId: 'srv-1',
+      userId: 'user-a',
+      sessions: [MAIN_SESSION],
+      terminalTombstones: projectMuteTombstones,
+      mutedProjectKeys: [],
+    });
+    expect(afterProjectUnmuted.taskCounts).toEqual({ all: 0, attention: 0, working: 0, audit: 0, done: 0 });
+    expect(afterProjectUnmuted.activeTasks).toEqual([]);
   });
 });

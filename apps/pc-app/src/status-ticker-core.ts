@@ -381,19 +381,35 @@ const PREVIEW_SYSTEM_ROOTS =
   'home|Users|tmp|var|opt|etc|usr|mnt|srv|root|Applications|Library|System|private|Volumes|proc|dev|run|bin|sbin|lib';
 const PREVIEW_FILE_EXTS =
   'ts|tsx|js|jsx|mjs|cjs|css|scss|less|html|htm|json|md|txt|log|yml|yaml|toml|ini|conf|cfg|env|rs|py|go|sh|bash|zsh|swift|kt|java|c|cpp|h|hpp|cs|rb|php|sql|sqlite|db|lock|png|jpg|jpeg|gif|webp|svg|pdf|doc|docx|xls|xlsx|ppt|pptx|csv|zip|tar|gz|dmg|exe|msi|asar|node';
-const PREVIEW_URL_RE = /\b(?:https?|file):\/\/[^\s)\]>'"`]+/gi;
-const PREVIEW_WINDOWS_PATH_RE =
-  /(^|[\s(["'`:=<>])(?:[A-Za-z]:[\\/]|\\\\[^\s\\]+[\\/])[^\s"'`)\],;!?<>]+/g;
-const PREVIEW_UNIX_ROOT_OR_REL_PATH_RE = new RegExp(
-  `(^|[\\s(["'\`:=<>])(?:~\\/|\\.{1,2}\\/|\\/(?:${PREVIEW_SYSTEM_ROOTS})(?:\\/[^\\s"'\`)\\],;!?<>]*|$))`,
+const PREVIEW_STOP_CHARS = '\\s<>\'"`,;!?\\)\\]\\u3000-\\u303F\\uFF01-\\uFFEF';
+const PREVIEW_PATH_CHAR = `[^${PREVIEW_STOP_CHARS}]`;
+const PREVIEW_PATH_SEG = `[^/${PREVIEW_STOP_CHARS}]`;
+const PREVIEW_PATH_END = `(?=[\\s<>'"\`,.;!?\\)\\]\\u3000-\\u303F\\uFF01-\\uFFEF]|$)`;
+const PREVIEW_URL_RE = /(?:https?|file):\/\/[^\s<>'"`\u3000-\u303F\uFF01-\uFFEF]+/gi;
+const PREVIEW_UNIX_TILDE_OR_DOT_RE = new RegExp(
+  `(^|[^A-Za-z0-9_./~-])(?:~\\/|\\.{1,2}\\/)${PREVIEW_PATH_CHAR}*`,
   'g',
 );
-const PREVIEW_DEEP_UNIX_PATH_RE = /(^|[\s(["'`:=<>])\/(?:[A-Za-z0-9._~-]+\/){2,}[A-Za-z0-9._~-]+/g;
-const PREVIEW_EXT_SEGMENT_PATH_RE = new RegExp(
-  `(^|[\\s(["'\`:=<>])(?:\\/?[A-Za-z0-9._~-]+\\/)+[A-Za-z0-9._~-]+\\.(?:${PREVIEW_FILE_EXTS})(?=[\\s)\\]"'\`,.:;!?<>]|$)`,
+const PREVIEW_UNIX_SYSTEM_ROOT_RE = new RegExp(
+  `(^|[^A-Za-z0-9_./~-])\\/(?:${PREVIEW_SYSTEM_ROOTS})(?:\\/${PREVIEW_PATH_CHAR}*|${PREVIEW_PATH_END})`,
+  'g',
+);
+const PREVIEW_UNIX_MULTI_SEG_RE = new RegExp(
+  `(^|[^A-Za-z0-9_./~-])\\/(?:${PREVIEW_PATH_SEG}+\\/)+${PREVIEW_PATH_SEG}+`,
+  'g',
+);
+const PREVIEW_UNIX_ROOT_EXT_RE = new RegExp(
+  `(^|[^A-Za-z0-9_./~-])\\/${PREVIEW_PATH_SEG}+\\.(?:${PREVIEW_FILE_EXTS})${PREVIEW_PATH_END}`,
+  'gi',
+);
+const PREVIEW_REL_EXT_PATH_RE = new RegExp(
+  `(^|[^A-Za-z0-9_./~-])(?:[A-Za-z0-9._~-]+\\/)+[A-Za-z0-9._~-]+\\.(?:${PREVIEW_FILE_EXTS})${PREVIEW_PATH_END}`,
   'gi',
 );
 const PREVIEW_ENTITY_BADGE_RE = /\[(?:CloudDoc|RemoteDesktop):\s*([^\]|]+?)\s*\|\s*id=[^\]]+\]/gi;
+const PREVIEW_LEADING_ROLE_PREFIX_RE = /^(?:(?:you|user|ai|assistant|tú|ии|вы)|你|あなた|나)\s*[:：]\s*/i;
+const PREVIEW_WIN_STOP_RE = /[\r\n"'`<>,;!?\u3000-\u303F\uFF01-\uFFEF]/;
+const PREVIEW_WIN_EXT_END_RE = new RegExp(`\\.(?:${PREVIEW_FILE_EXTS})$`, 'i');
 
 function isPurePathOrUrlToken(value: string): boolean {
   const s = value.trim().replace(/^[`'"]+|[`'"]+$/g, '');
@@ -402,7 +418,7 @@ function isPurePathOrUrlToken(value: string): boolean {
   if (/^(?:[A-Za-z]:[\\/]|\\\\)/.test(s)) return true;
   if (/^(?:~\/|\.{1,2}\/)/.test(s)) return true;
   if (new RegExp(`^\\/(?:${PREVIEW_SYSTEM_ROOTS})(?:\\/|$)`).test(s)) return true;
-  if (/^\/(?:[A-Za-z0-9._~-]+\/){2,}[A-Za-z0-9._~-]+$/.test(s)) return true;
+  if (/^\/(?:[^\s/]+\/)+[^\s/]+$/.test(s)) return true;
   if (new RegExp(`^(?:\\/?[A-Za-z0-9._~-]+\\/)+[A-Za-z0-9._~-]+\\.(?:${PREVIEW_FILE_EXTS})$`, 'i').test(s)) {
     return true;
   }
@@ -433,10 +449,98 @@ function stripAttachmentMarkersLinear(text: string): string {
           i = k;
           continue;
         }
+        const rest = text.slice(j + 2, k);
+        if (/^(?:\/|~\/|\.{1,2}\/|[A-Za-z]:[\\/]|\\\\|file:\/\/|https?:\/\/)/i.test(rest) || /[\\/]/.test(rest)) {
+          out += ' ';
+          i = k;
+          continue;
+        }
       }
     }
     out += text[i]!;
     i += 1;
+  }
+  return out;
+}
+
+function stripWindowsPathsLinear(text: string): string {
+  let out = '';
+  let i = 0;
+  while (i < text.length) {
+    const prevOk = i === 0 || !/[A-Za-z0-9_.-]/.test(text[i - 1]!);
+    let pos = -1;
+    if (prevOk) {
+      const ch0 = text[i]!;
+      const ch1 = text[i + 1] ?? '';
+      const ch2 = text[i + 2] ?? '';
+      if (/[A-Za-z]/.test(ch0) && ch1 === ':' && (ch2 === '\\' || ch2 === '/')) {
+        pos = i + 3;
+      } else if (ch0 === '\\' && ch1 === '\\' && ch2 && !/[\s\\/]/.test(ch2) && !PREVIEW_WIN_STOP_RE.test(ch2)) {
+        let h = i + 2;
+        while (h < text.length && !/[\s\\/]/.test(text[h]!) && !PREVIEW_WIN_STOP_RE.test(text[h]!)) {
+          h += 1;
+        }
+        if (h > i + 2 && (text[h] === '\\' || text[h] === '/')) {
+          pos = h + 1;
+        }
+      }
+    }
+    if (pos === -1) {
+      out += text[i]!;
+      i += 1;
+      continue;
+    }
+    while (pos < text.length) {
+      const ch = text[pos]!;
+      if (PREVIEW_WIN_STOP_RE.test(ch)) break;
+      if (ch === ' ' || ch === '\t') {
+        let la = pos;
+        while (la < text.length && (text[la] === ' ' || text[la] === '\t')) la += 1;
+        let segStart = la;
+        let foundContinuation = false;
+        let nextEnd = pos;
+        let wordsChecked = 0;
+        while (segStart < text.length && wordsChecked < 6) {
+          let segEnd = segStart;
+          while (
+            segEnd < text.length
+            && text[segEnd] !== ' '
+            && text[segEnd] !== '\t'
+            && !PREVIEW_WIN_STOP_RE.test(text[segEnd]!)
+          ) {
+            if (text[segEnd] === '\\' || text[segEnd] === '/') {
+              foundContinuation = true;
+              nextEnd = segEnd + 1;
+              break;
+            }
+            segEnd += 1;
+          }
+          if (foundContinuation) break;
+          const word = text.slice(segStart, segEnd);
+          if (!word) break;
+          const cleanWord = word.replace(/[.)\]]+$/, '');
+          if (PREVIEW_WIN_EXT_END_RE.test(cleanWord)) {
+            foundContinuation = true;
+            nextEnd = segEnd;
+            break;
+          }
+          wordsChecked += 1;
+          if (segEnd >= text.length || PREVIEW_WIN_STOP_RE.test(text[segEnd]!)) break;
+          let ws = segEnd;
+          while (ws < text.length && (text[ws] === ' ' || text[ws] === '\t')) ws += 1;
+          segStart = ws;
+        }
+        if (!foundContinuation) break;
+        pos = nextEnd;
+        continue;
+      }
+      pos += 1;
+    }
+    while (pos > i + 3 && /[.)\]]/.test(text[pos - 1]!) && !PREVIEW_WIN_EXT_END_RE.test(text.slice(i, pos))) {
+      pos -= 1;
+    }
+    out += ' ';
+    i = pos;
   }
   return out;
 }
@@ -471,7 +575,8 @@ function unwrapMarkdownLinksLinear(text: string): string {
             ? destRaw.slice(1, -1).trim()
             : destRaw;
           const isPathOrUrlDest =
-            /^(?:https?:\/\/|file:\/\/|\/|~\/|\.{1,2}\/|[A-Za-z]:[\\/]|\\\\)/i.test(dest);
+            /^(?:https?:\/\/|file:\/\/|\/|~\/|\.{1,2}\/|[A-Za-z]:[\\/]|\\\\)/i.test(dest)
+            || isPurePathOrUrlToken(dest);
           if (isImage) {
             out += ' ';
             i = destEnd;
@@ -491,6 +596,14 @@ function unwrapMarkdownLinksLinear(text: string): string {
   return out;
 }
 
+function stripLeadingRolePrefixes(text: string): string {
+  let out = text.trimStart();
+  while (PREVIEW_LEADING_ROLE_PREFIX_RE.test(out)) {
+    out = out.replace(PREVIEW_LEADING_ROLE_PREFIX_RE, '').trimStart();
+  }
+  return out;
+}
+
 /** Matches shared/pc-voice-global.ts extractCleanMessagePreviewText without breaking pc-app's rootDir. */
 export function extractCleanMessagePreviewText(
   rawText: string,
@@ -502,12 +615,16 @@ export function extractCleanMessagePreviewText(
     .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, ' ');
   if (!text.trim()) return '';
 
+  text = stripLeadingRolePrefixes(text);
   text = stripAttachmentMarkersLinear(text);
   text = text.replace(PREVIEW_ENTITY_BADGE_RE, (_m, name: string) => (
     isPurePathOrUrlToken(name) ? ' ' : ` ${name.trim()} `
   ));
   text = unwrapMarkdownLinksLinear(text);
-  text = text.replace(PREVIEW_URL_RE, ' ');
+  text = text.replace(PREVIEW_URL_RE, (match) => {
+    const trimmed = match.replace(/[.,;:!?)\]]+$/, '');
+    return ` ${match.slice(trimmed.length)}`;
+  });
 
   text = text
     .split('\n')
@@ -524,17 +641,26 @@ export function extractCleanMessagePreviewText(
     .replace(/`+/g, '')
     .replace(/\*\*|__|~~/g, '');
 
+  text = stripWindowsPathsLinear(text);
   text = text
-    .replace(PREVIEW_WINDOWS_PATH_RE, '$1 ')
-    .replace(PREVIEW_UNIX_ROOT_OR_REL_PATH_RE, '$1 ')
-    .replace(PREVIEW_DEEP_UNIX_PATH_RE, '$1 ')
-    .replace(PREVIEW_EXT_SEGMENT_PATH_RE, '$1 ');
+    .replace(PREVIEW_UNIX_TILDE_OR_DOT_RE, '$1 ')
+    .replace(PREVIEW_UNIX_SYSTEM_ROOT_RE, '$1 ')
+    .replace(PREVIEW_UNIX_MULTI_SEG_RE, '$1 ')
+    .replace(PREVIEW_UNIX_ROOT_EXT_RE, '$1 ')
+    .replace(PREVIEW_REL_EXT_PATH_RE, '$1 ');
 
-  const collapsed = text.replace(/\s+/g, ' ').trim();
-  if (!collapsed || /^[,.:;!?()[\]{}<>\-_/\\|`~*#]+$/.test(collapsed)) {
+  text = stripLeadingRolePrefixes(text);
+  text = text
+    .replace(/\(\s*\)|\[\s*\]|（\s*）/g, ' ')
+    .replace(/\s+/g, ' ')
+    .replace(/\s+([，。、；：！？）】》」』])/g, '$1')
+    .replace(/([：；，。（【《「『])\s+/g, '$1')
+    .trim();
+
+  if (!text || /^[,.:;!?()[\]{}<>\-_/\\|`~*#，。、；：！？（）【】《》「」『』]+$/.test(text)) {
     return '';
   }
-  return truncateUnicodeSafe(collapsed, maxChars, '…');
+  return truncateUnicodeSafe(text, maxChars, '…');
 }
 
 const graphemeSegmenter: { segment(input: string): Iterable<{ segment: string }> } | null =

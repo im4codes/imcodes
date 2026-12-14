@@ -439,12 +439,13 @@ describe('PC App status ticker core, macOS Tray ticker, and Windows status pill'
     expect(store.load()?.enabled).toBe(false);
     expect(toggleSpy).toHaveBeenCalledWith(false);
 
-    // Toggle back on with failing renderer first, then did-finish-load triggers notifyMainWindowReady()
+    // Toggle back on (cache was cleared on disable so it re-renders cleanly)
     renderResolvers = [];
     autoResolve = true;
     ticker.setEnabled(true);
     expect(createdTrays).toHaveLength(2);
-    expect(images).toHaveLength(2); // served immediately from LRU cache
+    await flushMicrotasks();
+    expect(images).toHaveLength(2);
 
     ticker.setSnapshot({
       target: null,
@@ -515,6 +516,9 @@ describe('PC App status ticker core, macOS Tray ticker, and Windows status pill'
     expect(html).toContain('textContent');
     expect(html).not.toContain('innerHTML');
     expect(html).not.toContain('stepScroll');
+    expect(html).toContain('pills-group');
+    expect(html).toContain('viewport.is-dense');
+    expect(html).toContain('fitPillsToViewport');
     expect(html).toContain('pill-all');
     expect(html).toContain('pill-attention');
     expect(html).toContain('pill-working');
@@ -1052,5 +1056,143 @@ describe('PC App status ticker core, macOS Tray ticker, and Windows status pill'
     const canvasScript = buildMacosTrayPillsCanvasScript({ all: 53, attention: 0, working: 2, audit: 0, done: 51 });
     expect(canvasScript).toContain('"all":53');
     expect(canvasScript).toContain('#94a3b8');
+
+    // Auditor P0-5 cleaner parity & legacy payload menu formatting counterexamples
+    const cleanerCases: Array<[string, string]> = [
+      ['~/secret', ''],
+      ['/data/somefile', ''],
+      ['C:\\Program Files\\My App\\app.exe', ''],
+      ['请看：/home/me/a.png，修复完成✅', '请看：，修复完成✅'],
+      ['访问 https://example.org，完成了😀', '访问，完成了😀'],
+      ['你: #1:(/home/k1/.imcodes/uploads/82ab/image.png) #2:(/home/k1/.imcodes/uploads/b4bc/image.png) 这是个啥玩意??', '这是个啥玩意??'],
+      ['AI: 已推送 `4652bfa0f` 至 `origin/dev`（[aidesk-fs-delegate.test.ts](file:///home/k1/repo/a.ts)）', '已推送 4652bfa0f 至 origin/dev（aidesk-fs-delegate.test.ts）'],
+      ['[file](docs/readme.md)', 'file'],
+      ['#1:(/home/k1/.imcodes/uploads/truncated/no-close-paren', ''],
+      ['origin/dev', 'origin/dev'],
+    ];
+    for (const [raw, expected] of cleanerCases) {
+      expect(extractCleanMessagePreviewText(raw)).toBe(expected);
+      expect(SHARED_EXTRACT_CLEAN(raw)).toBe(expected);
+    }
+
+    const legacyFormatted = formatPcAppStatusSnapshot({
+      target: {
+        serverId: 'srv-1',
+        serverName: 'k1-srv',
+        sessionName: 'deck_a_brain',
+        label: 'Brain',
+        isSub: false,
+        state: 'idle',
+        recentMessages: [
+          { role: 'user', text: '你: #1:(/home/k1/a.png) #2:(/home/k1/b.png) 这是个啥玩意??' },
+          { role: 'assistant', text: 'AI: 修复了 [file](docs/readme.md)' },
+        ],
+      },
+      activeTasks: [],
+    }, 'zh-CN');
+    expect(legacyFormatted.recentItems).toEqual([
+      { role: 'user', text: '这是个啥玩意??' },
+      { role: 'assistant', text: '修复了 file' },
+    ]);
+    expect(legacyFormatted.tooltipText).not.toContain('你: 你:');
+    expect(legacyFormatted.tooltipText).not.toContain('AI: AI:');
+  });
+
+  it('recovers macOS tray to fallback base icon + latest static counts on every failure after prior success and clears cache on disable (R1 P0-3)', async () => {
+    const flushMicrotasks = async (): Promise<void> => {
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    };
+    const store = new PcAppStatusTickerStore(tempDir);
+    const titles: string[] = [];
+    const images: unknown[] = [];
+    let failMode: 'none' | 'null' | 'reject' | 'bad_image' | 'set_image_false' | 'set_image_throw' = 'none';
+    let executeCount = 0;
+    let slowResolvers: Array<(v: unknown) => void> = [];
+    let holdSlow = false;
+    const baseIcon = { kind: 'base-icon' };
+
+    const ticker = createPcAppMacosMenuBarTicker({
+      platform: 'darwin',
+      store,
+      getLocale: () => 'en',
+      getFallbackImage: () => baseIcon,
+      executeInRenderer: async () => {
+        executeCount += 1;
+        if (holdSlow) {
+          return await new Promise((resolve) => slowResolvers.push(resolve));
+        }
+        if (failMode === 'null') return null;
+        if (failMode === 'reject') throw new Error('renderer gone');
+        return `data:image/png;base64,pill_${executeCount}`;
+      },
+      nativeImageFromDataUrl: (url) => (failMode === 'bad_image' ? null : { kind: 'pill', url }),
+      createTray: () => ({
+        setTitle: (t) => titles.push(t),
+        setToolTip: () => {},
+        setContextMenu: () => {},
+        setImage: (img) => {
+          if (failMode === 'set_image_throw' && img !== baseIcon) throw new Error('setImage error');
+          if (failMode === 'set_image_false' && img !== baseIcon) return false;
+          images.push(img);
+          return true;
+        },
+        isDestroyed: () => false,
+        destroy: () => {},
+      }),
+      buildContextMenu: (tpl) => tpl,
+      onFocusMainWindow: () => {},
+    });
+
+    ticker.start();
+    await flushMicrotasks(); // all=0 succeeds
+    expect(titles[titles.length - 1]).toBe('');
+    const count0Img = images[images.length - 1];
+
+    // Succeed on all=1 -> caches pill for all=1
+    ticker.setSnapshot({ target: null, activeTasks: [], taskCounts: { all: 1, attention: 0, working: 1, audit: 0, done: 0 } });
+    await flushMicrotasks();
+    expect(titles[titles.length - 1]).toBe('');
+
+    // Failure after prior success for null / reject / bad_image / set_image_false / set_image_throw
+    const modes: Array<typeof failMode> = ['null', 'reject', 'bad_image', 'set_image_false', 'set_image_throw'];
+    for (let idx = 0; idx < modes.length; idx += 1) {
+      failMode = modes[idx]!;
+      const n = idx + 2;
+      ticker.setSnapshot({ target: null, activeTasks: [], taskCounts: { all: n, attention: 0, working: n, audit: 0, done: 0 } });
+      await flushMicrotasks();
+      expect(images[images.length - 1]).toBe(baseIcon);
+      expect(titles[titles.length - 1]).toBe(`${n} · 0 · ${n} · 0 · 0`);
+    }
+
+    // Recovery after failure renders Retina PNG and clears title
+    failMode = 'none';
+    ticker.notifyMainWindowReady();
+    await flushMicrotasks();
+    expect(titles[titles.length - 1]).toBe('');
+    expect(images[images.length - 1]).toMatchObject({ kind: 'pill' });
+
+    // Cache hit bumps renderSeq so stale in-flight render cannot overwrite cached pill
+    holdSlow = true;
+    ticker.setSnapshot({ target: null, activeTasks: [], taskCounts: { all: 99, attention: 0, working: 99, audit: 0, done: 0 } });
+    ticker.setSnapshot({ target: null, activeTasks: [], taskCounts: { all: 0, attention: 0, working: 0, audit: 0, done: 0 } });
+    expect(images[images.length - 1]).toBe(count0Img);
+    slowResolvers.forEach((r) => r('data:image/png;base64,late_99'));
+    await flushMicrotasks();
+    expect(images[images.length - 1]).toBe(count0Img);
+    holdSlow = false;
+    slowResolvers = [];
+
+    // Disabling clears cache synchronously -> re-enabling and setting all=1 must re-render cleanly
+    const countBeforeDisable = executeCount;
+    ticker.setEnabled(false);
+    ticker.setEnabled(true);
+    await flushMicrotasks(); // re-renders all=0 because cache was cleared
+    expect(executeCount).toBe(countBeforeDisable + 1);
+    ticker.setSnapshot({ target: null, activeTasks: [], taskCounts: { all: 1, attention: 0, working: 1, audit: 0, done: 0 } });
+    await flushMicrotasks();
+    expect(executeCount).toBe(countBeforeDisable + 2);
+    ticker.dispose();
   });
 });

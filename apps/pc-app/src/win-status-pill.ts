@@ -128,8 +128,8 @@ export function buildWinStatusPillDataUri(iconPath?: string | null): string {
   }
   .pill {
     width: 100%; height: 100%;
-    display: flex; align-items: center; gap: 5px;
-    padding: 0 7px 0 8px;
+    display: flex; align-items: center; gap: 4px;
+    padding: 0 5px 0 6px;
     border-radius: 9999px;
     background: rgba(15, 23, 42, 0.94);
     backdrop-filter: blur(12px);
@@ -137,7 +137,7 @@ export function buildWinStatusPillDataUri(iconPath?: string | null): string {
     color: #f1f5f9;
   }
   .grip {
-    display: inline-flex; align-items: center; gap: 5px; flex-shrink: 0;
+    display: inline-flex; align-items: center; gap: 3px; flex-shrink: 0;
     -webkit-app-region: drag; cursor: grab;
   }
   .grip-dots {
@@ -148,18 +148,25 @@ export function buildWinStatusPillDataUri(iconPath?: string | null): string {
   .viewport {
     flex: 1 1 auto; min-width: 0; overflow: hidden;
     height: 100%; display: flex; align-items: center; justify-content: center;
-    gap: 4px; -webkit-app-region: no-drag; cursor: pointer;
+    -webkit-app-region: no-drag; cursor: pointer;
+  }
+  .pills-group {
+    display: inline-flex; align-items: center; gap: 3px;
+    white-space: nowrap; transform-origin: center center;
   }
   .count-pill {
-    display: inline-flex; align-items: center; gap: 3px;
-    padding: 3px 6px; border-radius: 999px;
+    display: inline-flex; align-items: center; gap: 2.5px;
+    padding: 3px 5px; border-radius: 999px;
     border: 1px solid rgba(255, 255, 255, 0.11);
     background: #0f172a;
     color: #cbd5e1;
-    font-size: 11px; line-height: 1; white-space: nowrap; flex-shrink: 0;
+    font-size: 10.5px; line-height: 1; white-space: nowrap; flex-shrink: 0;
   }
   .count-icon {
     display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0;
+  }
+  .count-icon svg {
+    width: 10px; height: 10px; display: block;
   }
   .count-pill[data-filter="all"] .count-icon { color: #94a3b8; }
   .count-pill[data-filter="attention"] .count-icon { color: #94a3b8; }
@@ -171,13 +178,17 @@ export function buildWinStatusPillDataUri(iconPath?: string | null): string {
   .count-pill[data-filter="audit"] .count-icon { color: #c084fc; }
   .count-pill[data-filter="done"] .count-icon { color: #34d399; }
   .count-num {
-    font-size: 11px; font-weight: 700; color: #e2e8f0;
+    font-size: 10.5px; font-weight: 700; color: #e2e8f0;
     font-variant-numeric: tabular-nums;
   }
+  .viewport.is-dense .pills-group { gap: 2px; }
+  .viewport.is-dense .count-pill { padding: 2px 3.5px; gap: 2px; }
+  .viewport.is-dense .count-icon svg { width: 9px; height: 9px; }
+  .viewport.is-dense .count-num { font-size: 9.5px; }
   .close-btn {
-    width: 18px; height: 18px; border-radius: 9999px; border: 0; padding: 0;
+    width: 16px; height: 16px; border-radius: 9999px; border: 0; padding: 0;
     background: transparent; color: rgba(148, 163, 184, 0.85);
-    font-size: 13px; line-height: 18px; text-align: center;
+    font-size: 13px; line-height: 16px; text-align: center;
     cursor: pointer; flex-shrink: 0; -webkit-app-region: no-drag;
     display: inline-flex; align-items: center; justify-content: center;
   }
@@ -191,32 +202,35 @@ export function buildWinStatusPillDataUri(iconPath?: string | null): string {
       <img class="logo" src="${imgUrl}" alt="" />
     </div>
     <div id="viewport" class="viewport">
-      <span id="pill-all" class="count-pill" data-filter="all">
-        <span class="count-icon" aria-hidden="true"><svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 2 2 7 12 12 22 7 12 2" fill="currentColor"/><polyline points="2 12 12 17 22 12"/><polyline points="2 17 12 22 22 17"/></svg></span>
-        <span id="num-all" class="count-num">0</span>
-      </span>
-      <span id="pill-attention" class="count-pill" data-filter="attention">
-        <span class="count-icon" aria-hidden="true"><svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0Z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg></span>
-        <span id="num-attention" class="count-num">0</span>
-      </span>
-      <span id="pill-working" class="count-pill" data-filter="working">
-        <span class="count-icon" aria-hidden="true"><svg width="11" height="11" viewBox="0 0 24 24" fill="currentColor"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg></span>
-        <span id="num-working" class="count-num">0</span>
-      </span>
-      <span id="pill-audit" class="count-pill" data-filter="audit">
-        <span class="count-icon" aria-hidden="true"><svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10Z"/><path d="m9 12 2 2 4-4"/></svg></span>
-        <span id="num-audit" class="count-num">0</span>
-      </span>
-      <span id="pill-done" class="count-pill" data-filter="done">
-        <span class="count-icon" aria-hidden="true"><svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="m9 12 2 2 4-4"/></svg></span>
-        <span id="num-done" class="count-num">0</span>
-      </span>
+      <div id="pills-group" class="pills-group">
+        <span id="pill-all" class="count-pill" data-filter="all">
+          <span class="count-icon" aria-hidden="true"><svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 2 2 7 12 12 22 7 12 2" fill="currentColor"/><polyline points="2 12 12 17 22 12"/><polyline points="2 17 12 22 22 17"/></svg></span>
+          <span id="num-all" class="count-num">0</span>
+        </span>
+        <span id="pill-attention" class="count-pill" data-filter="attention">
+          <span class="count-icon" aria-hidden="true"><svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0Z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg></span>
+          <span id="num-attention" class="count-num">0</span>
+        </span>
+        <span id="pill-working" class="count-pill" data-filter="working">
+          <span class="count-icon" aria-hidden="true"><svg width="10" height="10" viewBox="0 0 24 24" fill="currentColor"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg></span>
+          <span id="num-working" class="count-num">0</span>
+        </span>
+        <span id="pill-audit" class="count-pill" data-filter="audit">
+          <span class="count-icon" aria-hidden="true"><svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10Z"/><path d="m9 12 2 2 4-4"/></svg></span>
+          <span id="num-audit" class="count-num">0</span>
+        </span>
+        <span id="pill-done" class="count-pill" data-filter="done">
+          <span class="count-icon" aria-hidden="true"><svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="m9 12 2 2 4-4"/></svg></span>
+          <span id="num-done" class="count-num">0</span>
+        </span>
+      </div>
     </div>
     <button id="close-btn" class="close-btn" type="button">&times;</button>
   </div>
   <script>
     const ACTION_ORIGIN = ${JSON.stringify(WIN_STATUS_PILL_ACTION_ORIGIN)};
     const viewportEl = document.getElementById('viewport');
+    const pillsGroupEl = document.getElementById('pills-group');
     const pillAttentionEl = document.getElementById('pill-attention');
     const numAllEl = document.getElementById('num-all');
     const numAttentionEl = document.getElementById('num-attention');
@@ -307,6 +321,24 @@ export function buildWinStatusPillDataUri(iconPath?: string | null): string {
       return typeof n === 'number' && isFinite(n) && n >= 0 ? String(Math.floor(n)) : '0';
     }
 
+    function fitPillsToViewport() {
+      viewportEl.classList.remove('is-dense');
+      pillsGroupEl.style.transform = '';
+      var avail = viewportEl.clientWidth;
+      if (avail <= 0) return;
+      var needed = pillsGroupEl.scrollWidth;
+      if (needed > avail) {
+        viewportEl.classList.add('is-dense');
+        needed = pillsGroupEl.scrollWidth;
+      }
+      if (needed > avail) {
+        var scale = Math.max(0.6, (avail - 1) / needed);
+        pillsGroupEl.style.transform = 'scale(' + scale.toFixed(4) + ')';
+      }
+    }
+
+    window.addEventListener('resize', fitPillsToViewport);
+
     window.__imcodesStatusPillUpdate = function (state) {
       if (!state || typeof state !== 'object') return;
       const counts = state.counts && typeof state.counts === 'object' ? state.counts : {};
@@ -326,6 +358,7 @@ export function buildWinStatusPillDataUri(iconPath?: string | null): string {
         closeBtn.title = state.closeLabel;
         closeBtn.setAttribute('aria-label', state.closeLabel);
       }
+      fitPillsToViewport();
     };
   </script>
 </body>

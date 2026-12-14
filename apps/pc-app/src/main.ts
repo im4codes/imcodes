@@ -288,6 +288,7 @@ export async function startPcApp(): Promise<void> {
       iconPath: runtimeIconPath ?? null,
       getLocale: () => pcShell.getLocale(),
       createTray: (icon) => new Tray(createTrayIconImage(icon ?? undefined)),
+      getFallbackImage: () => createTrayIconImage(runtimeIconPath ?? undefined),
       buildContextMenu: (template) => Menu.buildFromTemplate(template as MenuItemConstructorOptions[]),
       executeInRenderer: async (code) => {
         const win = pcShell.getMainWindow();
@@ -298,7 +299,8 @@ export async function startPcApp(): Promise<void> {
         const commaIdx = dataUrl.indexOf(',');
         const base64 = commaIdx >= 0 ? dataUrl.slice(commaIdx + 1) : '';
         if (!base64) return null;
-        return nativeImage.createFromBuffer(Buffer.from(base64, 'base64'), { scaleFactor: 2 });
+        const img = nativeImage.createFromBuffer(Buffer.from(base64, 'base64'), { scaleFactor: 2 });
+        return img.isEmpty() ? null : img;
       },
       onFocusMainWindow: () => {
         void pcShell.focusWindow().catch((err) => {
