@@ -1,7 +1,8 @@
 import { AGY_SDK_PROVIDER_ID } from './agy-agent.js';
 import { CLAUDE_CODE_CLI_SDK_AGENT_TYPE } from './agent-types.js';
 import { CODEBUDDY_PROVIDER_IDS } from './codebuddy.js';
-import { isGlobalTaskAttentionNeeded, isGlobalTaskTerminalStatus } from './global-task-mode.js';
+import { isGlobalTaskTerminalStatus } from './global-task-mode.js';
+import { TASK_PAIR_STATUS_AWAITING_BRAIN_DECISION } from './task-pair.js';
 import { HERMES_AGENT_PROVIDER_ID } from './hermes-agent.js';
 import { TRAE_CLI_PROVIDER_ID } from './trae-cli.js';
 import { DOUBAO_CLI_PROVIDER_ID } from './doubao-cli.js';
@@ -599,20 +600,17 @@ export function normalizeLiveActivityTaskState(
   task: Pick<LiveActivityActiveTaskLike, 'status' | 'flags' | 'needsAttention' | 'scheduling'>,
 ): NormalizedLiveActivityTaskState {
   const status = (typeof task.status === 'string' ? task.status : '').trim().toLowerCase();
-  const flags = Array.isArray(task.flags) ? task.flags : [];
-  const hasRealBlocker = status === 'blocked'
-    || status === 'needs_input'
-    || flags.some((flag) => {
-      const normalized = typeof flag === 'string' ? flag.trim().toLowerCase() : '';
-      return normalized === 'blocked' || normalized === 'needs_input';
-    });
 
-  // Check real blockers BEFORE rework so a blocked rework pair escalates to priority 1 waiting.
-  if (hasRealBlocker) {
-    return { state: 'waiting', stage: LIVE_ACTIVITY_STAGE_BLOCKED, isAbnormal: true, priority: 1 };
-  }
-  if (status === 'awaiting_brain_decision') {
-    return { state: 'waiting', stage: LIVE_ACTIVITY_STAGE_WAITING, isAbnormal: false, priority: 2 };
+  // Task-pair internal Brain-decision wait states and participant blockers (awaiting_brain_decision,
+  // blocked, needs_input, needs_decision) are handled internally by Brain, NEVER require human-user
+  // action, and MUST NOT count toward waitingCount or trigger waiting/abnormal Live Activity alerts.
+  if (
+    status === TASK_PAIR_STATUS_AWAITING_BRAIN_DECISION
+    || status === 'blocked'
+    || status === 'needs_input'
+    || status === 'needs_decision'
+  ) {
+    return { state: 'running', stage: LIVE_ACTIVITY_STAGE_WORKING, isAbnormal: false, priority: 4 };
   }
   if (status === 'rework') {
     return { state: 'running', stage: LIVE_ACTIVITY_STAGE_REWORK, isAbnormal: true, priority: 2 };
@@ -627,9 +625,6 @@ export function normalizeLiveActivityTaskState(
     || (task.scheduling?.hiddenDependencyCount ?? 0) > 0;
   if (isQueuedOrPaused) {
     return { state: 'waiting', stage: LIVE_ACTIVITY_STAGE_QUEUED, isAbnormal: false, priority: 5 };
-  }
-  if (Boolean(task.needsAttention) || isGlobalTaskAttentionNeeded(status, flags)) {
-    return { state: 'waiting', stage: LIVE_ACTIVITY_STAGE_WAITING, isAbnormal: false, priority: 2 };
   }
   return { state: 'running', stage: LIVE_ACTIVITY_STAGE_WORKING, isAbnormal: false, priority: 4 };
 }

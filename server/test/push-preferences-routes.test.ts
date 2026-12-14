@@ -1122,9 +1122,15 @@ describe('push preferences and registration routes', () => {
   });
 
   describe('classifyTaskPairNotificationType', () => {
-    it('returns task_pair_done for valid completion transition', () => {
+    it('returns task_pair_done ONLY for true terminal done and suppresses auditor="none" DONE -> awaiting_brain_decision', () => {
       expect(classifyTaskPairNotificationType({ toStatus: 'done', fromStatus: 'passed' })).toBe(PUSH_NOTIFICATION_TYPE_TASK_PAIR_DONE);
       expect(classifyTaskPairNotificationType({ verb: 'DONE', effect: 'status', toStatus: 'done', fromStatus: 'passed' })).toBe(PUSH_NOTIFICATION_TYPE_TASK_PAIR_DONE);
+      expect(classifyTaskPairNotificationType({ toStatus: 'done', fromStatus: 'awaiting_brain_decision' })).toBe(PUSH_NOTIFICATION_TYPE_TASK_PAIR_DONE);
+      expect(classifyTaskPairNotificationType({ verb: 'DONE', effect: 'status', toStatus: 'done', fromStatus: 'awaiting_brain_decision' })).toBe(PUSH_NOTIFICATION_TYPE_TASK_PAIR_DONE);
+      // No-auditor executor DONE transitions to awaiting_brain_decision for Brain review — MUST NOT notify user
+      expect(classifyTaskPairNotificationType({ verb: 'DONE', toStatus: 'awaiting_brain_decision', fromStatus: 'working' })).toBeNull();
+      expect(classifyTaskPairNotificationType({ verb: 'DONE', effect: 'status', toStatus: 'awaiting_brain_decision', fromStatus: 'working' })).toBeNull();
+      expect(classifyTaskPairNotificationType({ verb: 'DONE', toStatus: 'working' })).toBeNull();
     });
 
     it('rejects invalid or rejected DONE (unusual=true)', () => {
@@ -1136,13 +1142,20 @@ describe('push preferences and registration routes', () => {
       expect(classifyTaskPairNotificationType({ toStatus: 'done', fromStatus: 'done' })).toBeNull();
     });
 
-    it('returns task_pair_paused only for manual pause and suppresses awaiting_brain_decision / NEEDS_DECISION', () => {
+    it('returns task_pair_paused only for manual pause and suppresses all awaiting_brain_decision / BLOCKED / NEEDS_INPUT / NEEDS_DECISION variants', () => {
       expect(classifyTaskPairNotificationType({ verb: 'PAUSE', effect: 'scheduled' })).toBe(PUSH_NOTIFICATION_TYPE_TASK_PAIR_PAUSED);
       expect(classifyTaskPairNotificationType({ scheduling: { manual: true, epoch: 2 } })).toBe(PUSH_NOTIFICATION_TYPE_TASK_PAIR_PAUSED);
       expect(classifyTaskPairNotificationType({ toStatus: 'awaiting_brain_decision', fromStatus: 'working' })).toBeNull();
+      expect(classifyTaskPairNotificationType({ verb: 'PAUSE', toStatus: 'awaiting_brain_decision', fromStatus: 'working' })).toBeNull();
+      expect(classifyTaskPairNotificationType({ toStatus: 'awaiting_brain_decision', scheduling: { manual: true, epoch: 2 } })).toBeNull();
       expect(classifyTaskPairNotificationType({ verb: 'BLOCKED', toStatus: 'awaiting_brain_decision', fromStatus: 'working' })).toBeNull();
       expect(classifyTaskPairNotificationType({ verb: 'NEEDS_INPUT', toStatus: 'awaiting_brain_decision', fromStatus: 'working' })).toBeNull();
       expect(classifyTaskPairNotificationType({ verb: 'NEEDS_DECISION' })).toBeNull();
+      expect(classifyTaskPairNotificationType({ toStatus: 'blocked', fromStatus: 'working' })).toBeNull();
+      expect(classifyTaskPairNotificationType({ toStatus: 'needs_input', fromStatus: 'working' })).toBeNull();
+      expect(classifyTaskPairNotificationType({ toStatus: 'needs_decision', fromStatus: 'working' })).toBeNull();
+      expect(classifyTaskPairNotificationType({ verb: 'DONE', toStatus: 'blocked', fromStatus: 'working' })).toBeNull();
+      expect(classifyTaskPairNotificationType({ verb: 'PAUSE', toStatus: 'needs_input', scheduling: { manual: true, epoch: 1 } })).toBeNull();
     });
 
     it('returns task_pair_audit for READY_FOR_AUDIT and PASS and suppresses REWORK across all forms', () => {
@@ -1307,7 +1320,16 @@ describe('push preferences and registration routes', () => {
       await (bridge as any).dispatchTaskPairPush(mockDb, mockEnv, 'brain-session', pausePayload);
       expect(fetchSpy).toHaveBeenCalledTimes(1); // STILL 1, suppressed!
 
-      // Internal Brain-decision states / NEEDS_DECISION must never send user pushes
+      // Internal Brain-decision states / no-auditor DONE->awaiting_brain_decision / blockers must never send user pushes
+      await (bridge as any).dispatchTaskPairPush(mockDb, mockEnv, 'executor-session', {
+        taskId: 'tsk_no_auditor_done',
+        verb: 'DONE',
+        effect: 'status',
+        fromStatus: 'working',
+        toStatus: 'awaiting_brain_decision',
+        title: 'No Auditor Done',
+        round: 1,
+      });
       await (bridge as any).dispatchTaskPairPush(mockDb, mockEnv, 'executor-session', {
         taskId: 'tsk_brain_wait',
         verb: 'NEEDS_INPUT',
@@ -1322,7 +1344,27 @@ describe('push preferences and registration routes', () => {
         title: 'Needs Decision',
         round: 1,
       });
+      await (bridge as any).dispatchTaskPairPush(mockDb, mockEnv, 'executor-session', {
+        taskId: 'tsk_blk_internal',
+        verb: 'BLOCKED',
+        toStatus: 'blocked',
+        title: 'Internal Blocked',
+        round: 1,
+      });
       expect(fetchSpy).toHaveBeenCalledTimes(1);
+
+      // True terminal close (pair_close action=done) still dispatches task_pair_done
+      await (bridge as any).dispatchTaskPairPush(mockDb, mockEnv, 'brain-session', {
+        taskId: 'tsk_no_auditor_done',
+        verb: 'DONE',
+        effect: 'status',
+        fromStatus: 'awaiting_brain_decision',
+        toStatus: 'done',
+        title: 'No Auditor Done',
+        round: 1,
+      });
+      expect(fetchSpy).toHaveBeenCalledTimes(2);
+      expect(String(fetchSpy.mock.calls[1]![1]?.body ?? '')).toContain('任务完成 (DONE) · No Auditor Done');
 
       fetchSpy.mockRestore();
     });

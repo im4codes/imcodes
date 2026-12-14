@@ -305,4 +305,61 @@ describe('desktop-notifications', () => {
       }),
     ).toBe(true);
   });
+
+  it('suppresses untyped task_pair.event desktop notifications while preserving ask.question and terminal done', () => {
+    setLocalPushNotificationPreferences([
+      PUSH_NOTIFICATION_TYPE_TASK_COMPLETE,
+      PUSH_NOTIFICATION_TYPE_WAITING_INPUT,
+      PUSH_NOTIFICATION_TYPE_TASK_PAIR_DONE,
+    ]);
+    setLocalPushEnabledServers(['srv-1']);
+
+    expect(
+      shouldShowDesktopNotification({
+        eventId: 'evt-untyped-pair',
+        title: 'Brain wait',
+        body: 'Should never pop',
+        eventType: 'task_pair.event',
+        serverId: 'srv-1',
+        ts: 11,
+      }),
+    ).toBe(false);
+
+    expect(
+      showDesktopNotification({
+        eventId: 'evt-untyped-pair-show',
+        title: 'Brain wait',
+        body: 'Should never pop',
+        eventType: 'task_pair.event',
+        serverId: 'srv-1',
+        ts: 12,
+      }),
+    ).toBeNull();
+
+    // Real user ask.question and terminal task_pair_done continue to notify normally
+    expect(
+      shouldShowDesktopNotification({
+        eventId: 'evt-ask-q',
+        title: 'Main · Question',
+        body: 'Approve deploy?',
+        notificationType: PUSH_NOTIFICATION_TYPE_WAITING_INPUT,
+        eventType: 'ask.question',
+        serverId: 'srv-1',
+        session: 'deck_proj_brain',
+        ts: 13,
+      }),
+    ).toBe(true);
+    expect(
+      shouldShowDesktopNotification({
+        eventId: 'evt-pair-done-terminal',
+        title: 'Task Done',
+        body: 'Completed',
+        notificationType: PUSH_NOTIFICATION_TYPE_TASK_PAIR_DONE,
+        eventType: 'task_pair.event',
+        serverId: 'srv-1',
+        session: 'deck_proj_brain',
+        ts: 14,
+      }),
+    ).toBe(true);
+  });
 });

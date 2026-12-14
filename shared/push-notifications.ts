@@ -1,4 +1,5 @@
 import type { LiveActivityContentState } from './live-activity.js';
+import { TASK_PAIR_STATUS_AWAITING_BRAIN_DECISION } from './task-pair.js';
 
 export const TIMELINE_SUPPRESS_PUSH_FIELD = 'suppressPush';
 export const PUSH_TIMELINE_EVENT_MAX_AGE_MS = 2 * 60 * 1000;
@@ -441,12 +442,28 @@ export function classifyTaskPairNotificationType(
     return null;
   }
 
-  const v = (verb ?? '').toUpperCase();
-  const s = (toStatus ?? '').toLowerCase();
-  const fs = (fromStatus ?? '').toLowerCase();
+  const v = (verb ?? '').trim().toUpperCase();
+  const s = (toStatus ?? '').trim().toLowerCase();
+  const fs = (fromStatus ?? '').trim().toLowerCase();
 
-  // Task done: must transition to 'done' and not be a repeat/metadata event while already done
-  if (s === 'done' || (v === 'DONE' && effect !== 'rejected' && effect !== 'none')) {
+  // Internal Brain-decision wait states and participant blockers NEVER notify the user —
+  // evaluated BEFORE DONE/PAUSE/AUDIT/scheduling.manual so e.g. auditor="none" DONE -> awaiting_brain_decision
+  // or events carrying scheduling.manual=true are never emitted as user push/desktop notifications.
+  if (
+    v === 'BLOCKED'
+    || v === 'NEEDS_INPUT'
+    || v === 'NEEDS_DECISION'
+    || s === TASK_PAIR_STATUS_AWAITING_BRAIN_DECISION
+    || s === 'blocked'
+    || s === 'needs_input'
+    || s === 'needs_decision'
+  ) {
+    return null;
+  }
+
+  // Task done: must transition cleanly to terminal 'done' (or legacy bare DONE with no non-'done' toStatus)
+  // and not be a repeat/metadata event while already done.
+  if (s === 'done' || (!s && v === 'DONE' && effect !== 'rejected' && effect !== 'none')) {
     if (fs === 'done') {
       return null;
     }
@@ -458,7 +475,7 @@ export function classifyTaskPairNotificationType(
     return null;
   }
 
-  // Explicit PAUSE event notifies (even when the pair is in rework or in_audit).
+  // Explicit PAUSE event notifies (even when the pair is in rework or in_audit; awaiting_brain_decision/blocked already excluded above).
   if (v === 'PAUSE') {
     return PUSH_NOTIFICATION_TYPE_TASK_PAIR_PAUSED;
   }
@@ -466,11 +483,6 @@ export function classifyTaskPairNotificationType(
   // Audit rework is an internal executor-auditor loop and must never fire user push notifications,
   // even when carrying scheduling.manual=true from an active manual pause.
   if (v === 'REWORK' || s === 'rework') {
-    return null;
-  }
-
-  // Internal Brain-decision wait states never prompt the user, even if carrying scheduling.manual=true.
-  if (v === 'BLOCKED' || v === 'NEEDS_INPUT' || v === 'NEEDS_DECISION' || s === 'awaiting_brain_decision') {
     return null;
   }
 

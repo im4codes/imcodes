@@ -586,6 +586,7 @@ import {
 } from '../../../shared/ask-question-normalize.js';
 import { isCodexAsyncQuestionId } from '../../../shared/codex-user-input.js';
 import {
+  TASK_PAIR_STATUS_AWAITING_BRAIN_DECISION,
   TASK_PAIR_TIMELINE_EVENT,
   SUBSESSION_NAME_PREFIX,
   isAppliedVerdict,
@@ -23208,10 +23209,20 @@ export class WsBridge {
       scheduling,
     });
     if (!notifType) {
-      const v = (verb ?? '').toUpperCase();
-      const s = (toStatus ?? '').toLowerCase();
-      if (v === 'REWORK' || s === 'rework') {
-        // Keep Live Activity synchronized silently when REWORK suppresses alert push notifications.
+      const v = (verb ?? '').trim().toUpperCase();
+      const s = (toStatus ?? '').trim().toLowerCase();
+      if (
+        v === 'REWORK'
+        || s === 'rework'
+        || v === 'BLOCKED'
+        || v === 'NEEDS_INPUT'
+        || v === 'NEEDS_DECISION'
+        || s === TASK_PAIR_STATUS_AWAITING_BRAIN_DECISION
+        || s === 'blocked'
+        || s === 'needs_input'
+        || s === 'needs_decision'
+      ) {
+        // Keep Live Activity synchronized silently when internal loop/Brain-wait events suppress alert pushes.
         this.maybeScheduleLiveActivityUpdate();
       }
       return;

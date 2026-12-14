@@ -29,7 +29,7 @@ import {
 } from '@shared/global-task-mode.js';
 import { normalizeLiveActivityTaskState } from '@shared/live-activity.js';
 import { pickReadableSessionDisplay } from '@shared/session-display.js';
-import { TASK_PAIR_TERMINAL_STATUSES, type TaskPairStatus } from '@shared/task-pair.js';
+import { TASK_PAIR_STATUS_AWAITING_BRAIN_DECISION, TASK_PAIR_TERMINAL_STATUSES, type TaskPairStatus } from '@shared/task-pair.js';
 import { taskPairDisplayTitle } from '@shared/task-pair-display.js';
 import { isUserDeletedTimelineEvent } from '../../src/shared/timeline/merge.js';
 import { projectAssistantTextForDisplay, type TimelineEvent } from '../../src/shared/timeline/types.js';
@@ -238,17 +238,26 @@ function resolveStageAndPriority(input: {
   scheduling?: { manual?: boolean; dependsOn?: string[]; hiddenDependencyCount?: number };
 }): { stage: PcAppActiveTaskStage; priority: number; needsAttention: boolean } {
   const normalizedStatus = input.status.trim().toLowerCase();
+  const flags = Array.isArray(input.flags) ? input.flags : [];
+  const hasInternalBlocker = normalizedStatus === 'blocked'
+    || normalizedStatus === 'needs_input'
+    || flags.some((flag) => {
+      const normalizedFlag = typeof flag === 'string' ? flag.trim().toLowerCase() : '';
+      return normalizedFlag === 'blocked' || normalizedFlag === 'needs_input';
+    });
+  if (hasInternalBlocker) {
+    return { stage: 'blocked', priority: 1, needsAttention: true };
+  }
   const computedAttention = Boolean(input.needsAttention)
-    || isGlobalTaskAttentionNeeded(normalizedStatus, input.flags ?? []);
+    || isGlobalTaskAttentionNeeded(normalizedStatus, flags);
+  if (normalizedStatus === TASK_PAIR_STATUS_AWAITING_BRAIN_DECISION) {
+    return { stage: TASK_PAIR_STATUS_AWAITING_BRAIN_DECISION, priority: 2, needsAttention: true };
+  }
   if (normalizedStatus === 'passed') {
     return { stage: 'passed', priority: 6, needsAttention: computedAttention };
   }
   const normalized = normalizeLiveActivityTaskState(input);
   switch (normalized.stage) {
-    case 'blocked':
-      return { stage: 'blocked', priority: 1, needsAttention: true };
-    case 'waiting':
-      return { stage: 'awaiting_brain_decision', priority: 2, needsAttention: true };
     case 'rework':
       return { stage: 'rework', priority: 3, needsAttention: computedAttention };
     case 'auditing':

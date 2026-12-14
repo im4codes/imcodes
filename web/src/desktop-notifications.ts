@@ -4,6 +4,7 @@ import {
   isPushTypeAllowedForPayload,
   shouldBypassServerPushMute,
 } from '@shared/push-notifications.js';
+import { TASK_PAIR_TIMELINE_EVENT } from '@shared/task-pair.js';
 import { ACTIVE_TIMELINE_REFRESH_EVENT } from './hooks/useTimeline.js';
 import { isNative } from './native.js';
 import {
@@ -154,6 +155,10 @@ export function shouldShowDesktopNotification(
 ): boolean {
   if (!canReceiveDesktopNotifications()) return false;
   if (!event.eventId || !event.title) return false;
+  // Never surface untyped task-pair lifecycle / Brain-decision notifications.
+  if (event.eventType === TASK_PAIR_TIMELINE_EVENT && !event.notificationType) {
+    return false;
+  }
 
   const allowedTypes = getLocalPushNotificationPreferences();
   if (!isPushTypeAllowedForPayload(allowedTypes, {

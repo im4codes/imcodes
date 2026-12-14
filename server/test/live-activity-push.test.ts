@@ -1129,9 +1129,35 @@ describe('Live Activity remote push & registration', () => {
     expect(sentPayloads).toHaveLength(2);
     const silentState = sentPayloads[1]!.aps['content-state'] as Record<string, unknown>;
     expect(silentState.activeItems).toHaveLength(8);
-    expect(silentState.waitingCount).toBe(7); // 6 blocked tasks + 1 pendingQuestion session (NOT truncated to 4!)
-    expect(silentState.runningCount).toBe(3); // 3 running tasks; permission session not double-counted as running
+    // Task-pair internal blocked tasks stay running (never inflate user waitingCount); only real pendingQuestion counts.
+    expect(silentState.waitingCount).toBe(1);
+    expect(silentState.runningCount).toBe(9);
     expect(silentState.urgentPrompt).toBe('Confirm database migration?');
+
+    // Multiple real permission sessions (>4) still report untruncated waitingCount while blocked/awaiting_brain_decision tasks add 0
+    listGlobalTaskSnapshotForUserMock.mockResolvedValueOnce({
+      tasks: [
+        { serverId: 'srv-1', taskId: 'tsk_brain_wait', title: 'Brain Wait', status: 'awaiting_brain_decision', needsAttention: true, isTerminal: false, startedAt: 1_700_000_000_000 },
+        { serverId: 'srv-1', taskId: 'tsk_internal_blk', title: 'Internal Blk', status: 'blocked', needsAttention: true, isTerminal: false, startedAt: 1_700_000_001_000 },
+      ],
+      brains: Array.from({ length: 5 }, (_, idx) => ({
+        serverId: 'srv-1',
+        serverName: 'Mac',
+        serverOnline: true,
+        sessionName: idx === 0 ? 'deck_cd_brain' : `deck_perm_${idx}`,
+        projectName: `App${idx}`,
+        label: `Brain ${idx}`,
+        state: 'permission',
+        agentType: 'codex-sdk',
+      })),
+      servers: [{ id: 'srv-1', name: 'Mac', online: true }],
+      stats: { h24: { completedCount: 0, avgDurationMs: null }, h48: { completedCount: 0, avgDurationMs: null }, w1: { completedCount: 0, avgDurationMs: null }, m1: { completedCount: 0, avgDurationMs: null } },
+      ts: Date.now(),
+    });
+    scheduleLiveActivityStateUpdate(mockDb as unknown as Database, env, 'user-wait', { transport });
+    await new Promise((r) => setTimeout(r, 40));
+    const multiPermState = sentPayloads[2]!.aps['content-state'] as Record<string, unknown>;
+    expect(multiPermState.waitingCount).toBe(5); // 5 real permission sessions (NOT truncated to 4; 0 from internal tasks)
 
     // Answering/idle clears pending question; with tasks gone and session idle, waitingCount drops to 0
     listGlobalTaskSnapshotForUserMock.mockResolvedValue({
@@ -6799,5 +6825,83 @@ describe('Live Activity remote push & registration', () => {
     } finally {
       vi.unstubAllGlobals();
     }
+  });
+
+  it('never counts awaiting_brain_decision or task-pair blocked/needs_input in waitingCount or Live Activity alerts while real ask.question keeps notifying', async () => {
+    const sentPayloads: Array<{ aps: Record<string, unknown> }> = [];
+    const transport = {
+      sendApnsLiveActivity: async (_tok: string, _bundle: string, payload: { aps: Record<string, unknown> }) => {
+        sentPayloads.push(payload);
+      },
+      relayLiveActivityPush: async (_url: string, _tok: string, _bundle: string, payload: { aps: Record<string, unknown> }) => {
+        sentPayloads.push(payload);
+      },
+    };
+    const localMockDb = {
+      query: vi.fn(async () => [
+        { user_status: 'active', push_enabled_server_ids: ['srv-1'], token: VALID_TOKEN_64, token_kind: 'update', bundle_id: 'com.im.codes', locale: 'zh-CN' },
+      ]),
+      execute: vi.fn(async () => ({ rowCount: 1 })),
+    };
+    const env = {
+      DB: localMockDb as unknown as Database,
+      APNS_TEAM_ID: 'TEAM123456',
+      APNS_KEY_ID: 'KEY1234567',
+      APNS_KEY: generateTestApnsKey(),
+    } as any;
+
+    listGlobalTaskSnapshotForUserMock.mockResolvedValueOnce({
+      tasks: [
+        { serverId: 'srv-1', taskId: 'tsk_dec_1', title: 'Awaiting Brain', status: 'awaiting_brain_decision', needsAttention: true, isTerminal: false, startedAt: 1_700_000_000_000 },
+        { serverId: 'srv-1', taskId: 'tsk_blk_1', title: 'Internal Blocked', status: 'blocked', flags: ['blocked'], needsAttention: true, isTerminal: false, startedAt: 1_700_000_001_000 },
+        { serverId: 'srv-1', taskId: 'tsk_ni_1', title: 'Internal Input', status: 'needs_input', flags: ['needs_input'], needsAttention: true, isTerminal: false, startedAt: 1_700_000_002_000 },
+      ],
+      brains: [{ serverId: 'srv-1', serverName: 'Mac', serverOnline: true, sessionName: 'deck_cd_brain', projectName: 'App', label: 'Brain', state: 'idle', agentType: 'codex-sdk' }],
+      servers: [{ id: 'srv-1', name: 'Mac', online: true }],
+      stats: { h24: { completedCount: 0, avgDurationMs: null }, h48: { completedCount: 0, avgDurationMs: null }, w1: { completedCount: 0, avgDurationMs: null }, m1: { completedCount: 0, avgDurationMs: null } },
+      ts: Date.now(),
+    });
+
+    const internalRes = await dispatchLiveActivityForUser(localMockDb as unknown as Database, env, {
+      userId: 'user-brain-silent',
+      transport,
+    });
+    expect(internalRes).toEqual({ dispatched: 1, alertDelivered: false });
+    expect(sentPayloads).toHaveLength(1);
+    const silentAps = sentPayloads[0]!.aps as Record<string, any>;
+    expect(silentAps.alert).toBeUndefined();
+    expect(silentAps['content-state'].waitingCount).toBe(0);
+    expect(silentAps['content-state'].runningCount).toBe(3);
+    expect(silentAps['content-state'].urgentPrompt).toBeUndefined();
+
+    // Real user ask.question in the same environment still delivers APNs alert + waitingCount=1 + urgentPrompt
+    listGlobalTaskSnapshotForUserMock.mockResolvedValueOnce({
+      tasks: [
+        { serverId: 'srv-1', taskId: 'tsk_dec_1', title: 'Awaiting Brain', status: 'awaiting_brain_decision', needsAttention: true, isTerminal: false, startedAt: 1_700_000_000_000 },
+      ],
+      brains: [{ serverId: 'srv-1', serverName: 'Mac', serverOnline: true, sessionName: 'deck_cd_brain', projectName: 'App', label: 'Brain', state: 'permission', agentType: 'codex-sdk' }],
+      servers: [{ id: 'srv-1', name: 'Mac', online: true }],
+      stats: { h24: { completedCount: 0, avgDurationMs: null }, h48: { completedCount: 0, avgDurationMs: null }, w1: { completedCount: 0, avgDurationMs: null }, m1: { completedCount: 0, avgDurationMs: null } },
+      ts: Date.now(),
+    });
+    const askRes = await dispatchLiveActivityForPushEvent(
+      localMockDb as unknown as Database,
+      env,
+      {
+        userId: 'user-brain-real-ask',
+        serverId: 'srv-1',
+        type: PUSH_NOTIFICATION_TYPE_WAITING_INPUT,
+        title: 'Mac · Brain',
+        body: 'Approve production deploy?',
+        data: { serverId: 'srv-1', session: 'deck_cd_brain', type: 'ask.question' },
+        attachAlert: true,
+      },
+      transport,
+    );
+    expect(askRes).toEqual({ dispatched: 1, alertDelivered: true });
+    const askAps = sentPayloads[1]!.aps as Record<string, any>;
+    expect(askAps.alert).toEqual({ title: 'Mac · Brain', body: 'Approve production deploy?', sound: 'default' });
+    expect(askAps['content-state'].waitingCount).toBe(1);
+    expect(askAps['content-state'].urgentPrompt).toBe('Approve production deploy?');
   });
 });

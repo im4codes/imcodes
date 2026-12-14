@@ -1232,10 +1232,11 @@ describe('GlobalTaskModeView smart summaries', () => {
         expect(receivedOverviewItems.at(-1)?.map((i) => i.rawText)).toEqual(['AI 3', 'AI 4', 'AI 5', 'Paused', 'AI 7']);
       });
       const secondOverview = receivedOverviewItems[receivedOverviewItems.length - 1]!;
+      // Internal blocked/needs_input task pairs stay running in Live Overview wire states (never count as user waiting).
       expect(secondOverview.map((i) => ({ id: i.taskId, state: i.state, stage: i.stage, detail: i.detail, rawText: i.rawText }))).toEqual([
         { id: 'tsk_scroll_3', state: 'running', stage: 'auditing', detail: 'Live 3', rawText: 'AI 3' },
-        { id: 'tsk_scroll_4', state: 'waiting', stage: 'blocked', detail: 'Live 4', rawText: 'AI 4' },
-        { id: 'tsk_scroll_5', state: 'waiting', stage: 'blocked', detail: 'Live 5', rawText: 'AI 5' },
+        { id: 'tsk_scroll_4', state: 'running', stage: 'working', detail: 'Live 4', rawText: 'AI 4' },
+        { id: 'tsk_scroll_5', state: 'running', stage: 'working', detail: 'Live 5', rawText: 'AI 5' },
         { id: 'tsk_scroll_6', state: 'waiting', stage: 'queued', detail: 'Paused', rawText: 'Paused' },
         { id: 'tsk_scroll_7', state: 'running', stage: 'working', detail: 'Live 7', rawText: 'AI 7' },
       ]);
@@ -2073,7 +2074,7 @@ describe('GlobalTaskModeView smart summaries', () => {
     const sharedBrainReply = '「加载页 IM.codes Logo 在 Pro 解锁时添加皇冠」已完成待合入';
 
     // 1. Multi-task Brain (2 active tasks sharing srv-1:deck_cd_brain) must NOT inject latestBrain into either task's rawText
-    //    and must classify awaiting_brain_decision as waiting (not blocked).
+    //    and awaiting_brain_decision stays running/working on Live Activity/Overview so it never triggers user waiting alerts.
     globalTaskModeStore.setState({
       loading: false,
       connected: true,
@@ -2141,8 +2142,8 @@ describe('GlobalTaskModeView smart summaries', () => {
       rawText: 'Editing mobile sidebar styles',
     });
     expect(multiItems.find((item) => item.taskId === 'tsk_multi_b')).toMatchObject({
-      state: 'waiting',
-      stage: 'waiting',
+      state: 'running',
+      stage: 'working',
       isAbnormal: false,
       rawText: '',
     });
@@ -2198,8 +2199,8 @@ describe('GlobalTaskModeView smart summaries', () => {
     expect(capturedCalls[1]!).toHaveLength(1);
     expect(capturedCalls[1]![0]).toMatchObject({
       taskId: 'tsk_multi_b',
-      state: 'waiting',
-      stage: 'waiting',
+      state: 'running',
+      stage: 'working',
       isAbnormal: false,
       rawText: '',
     });
@@ -2233,8 +2234,8 @@ describe('GlobalTaskModeView smart summaries', () => {
     await waitFor(() => expect(capturedCalls).toHaveLength(3));
     expect(capturedCalls[2]![0]).toMatchObject({
       taskId: 'tsk_single_only',
-      state: 'waiting',
-      stage: 'waiting',
+      state: 'running',
+      stage: 'working',
       isAbnormal: false,
       rawText: sharedBrainReply,
     });

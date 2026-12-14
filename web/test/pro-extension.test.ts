@@ -417,20 +417,9 @@ describe('pro-extension thin Capacitor bridge', () => {
       ],
     });
 
+    // Internal needs_input task pair stays running/working (never escalates as user waiting/abnormal).
     expect(items).toHaveLength(5);
     expect(items).toEqual([
-      {
-        label: 'Blocked decision',
-        badge: 'cc',
-        colorHex: '#7c3aed',
-        state: 'waiting',
-        stage: 'blocked',
-        round: 1,
-        detail: 'Needs API scope',
-        isAbnormal: true,
-        taskId: 'tsk_blocked',
-        sessionName: 'deck_m1',
-      },
       {
         label: 'Rework edge case',
         badge: 'ag',
@@ -464,6 +453,17 @@ describe('pro-extension thin Capacitor bridge', () => {
         startedAt: 1_700_000_100_000,
         detail: 'Editing bridge',
         taskId: 'tsk_work',
+      },
+      {
+        label: 'Blocked decision',
+        badge: 'cc',
+        colorHex: '#7c3aed',
+        state: 'running',
+        stage: 'working',
+        round: 1,
+        detail: 'Needs API scope',
+        taskId: 'tsk_blocked',
+        sessionName: 'deck_m1',
       },
       {
         label: 'Main Brain',
@@ -611,21 +611,8 @@ describe('pro-extension thin Capacitor bridge', () => {
       ],
     }, { includeSubSessions: true });
 
+    // Real pending question sorts ahead of rework; internal needs_input flag on rework stays rework (never waiting/blocked).
     expect(mixedItems).toEqual([
-      {
-        label: 'Blocked rework task',
-        badge: 'cc',
-        colorHex: '#7c3aed',
-        state: 'waiting',
-        stage: 'blocked',
-        round: 3,
-        startedAt: 1_700_000_200_000,
-        detail: 'Waiting on API key decision',
-        isAbnormal: true,
-        taskId: 'tsk_rework_blocked',
-        serverId: 'srv-1',
-        sessionName: 'deck_app_brain',
-      },
       {
         label: 'Exec',
         badge: 'cx',
@@ -650,6 +637,20 @@ describe('pro-extension thin Capacitor bridge', () => {
         serverId: 'srv-1',
       },
       {
+        label: 'Blocked rework task',
+        badge: 'cc',
+        colorHex: '#7c3aed',
+        state: 'running',
+        stage: 'rework',
+        round: 3,
+        startedAt: 1_700_000_200_000,
+        detail: 'Waiting on API key decision',
+        isAbnormal: true,
+        taskId: 'tsk_rework_blocked',
+        serverId: 'srv-1',
+        sessionName: 'deck_app_brain',
+      },
+      {
         label: 'Background audit',
         badge: 'cx',
         colorHex: '#d97706',
@@ -661,7 +662,7 @@ describe('pro-extension thin Capacitor bridge', () => {
         serverId: 'srv-1',
       },
     ]);
-    expect(mixedItems[1]!.detail!.length).toBeLessThanOrEqual(120);
+    expect(mixedItems[0]!.detail!.length).toBeLessThanOrEqual(120);
 
     // Server-scoped deduplication and badge lookup: identical taskId/title/brainSession on two servers
     // must keep both tasks and never apply srv-1 local session agentType ('cc') to srv-2/srv-3!
@@ -1014,16 +1015,17 @@ describe('pro-extension thin Capacitor bridge', () => {
       ],
     };
     const defaultProj = buildLiveActivityProjection(parityInputs, { includeSubSessions: false });
-    expect(defaultProj.runningCount).toBe(0);
-    expect(defaultProj.waitingCount).toBe(2);
+    // Internal blocked task runs without increasing user waitingCount; only real permission main session counts as waiting.
+    expect(defaultProj.runningCount).toBe(1);
+    expect(defaultProj.waitingCount).toBe(1);
     expect(defaultProj.totalCount).toBe(2);
-    expect(defaultProj.activeItems.map((i) => i.label)).toEqual(['Blocked Card', 'Srv1 Main']);
-    expect(defaultProj.activeItems[0]?.badge).toBe('ag');
+    expect(defaultProj.activeItems.map((i) => i.label)).toEqual(['Srv1 Main', 'Blocked Card']);
+    expect(defaultProj.activeItems[1]?.badge).toBe('ag');
 
     const optInProj = buildLiveActivityProjection(parityInputs, { includeSubSessions: true });
     expect(optInProj.runningCount).toBe(1);
-    expect(optInProj.waitingCount).toBe(3);
-    expect(optInProj.totalCount).toBe(4);
+    expect(optInProj.waitingCount).toBe(2);
+    expect(optInProj.totalCount).toBe(3);
   });
 
   it('preserves bounded detail and startedAt on main sessions and prioritizes imcodes_lang over OS and i18n locales', () => {
@@ -2716,71 +2718,36 @@ describe('summarizeTaskSummaryViaNativePro', () => {
     });
   });
 
-  it('classifies awaiting_brain_decision as waiting (not blocked) while preserving blocked and needs_input stage classification', async () => {
+  it('keeps awaiting_brain_decision and task-pair blocked/needs_input out of waitingCount and waiting alerts while preserving rework stage and real ask.question alerts', async () => {
     const { normalizeLiveActivityTaskState } = await import('../../shared/live-activity.js');
 
-    expect(
-      normalizeLiveActivityTaskState({ status: 'awaiting_brain_decision', flags: [], needsAttention: true }),
-    ).toEqual({
-      state: 'waiting',
-      stage: 'waiting',
-      isAbnormal: false,
-      priority: 2,
-    });
+    for (const tc of [
+      { status: 'awaiting_brain_decision', flags: [], needsAttention: true },
+      { status: 'blocked', flags: [], needsAttention: true },
+      { status: 'needs_input', flags: [], needsAttention: false },
+      { status: 'needs_decision', flags: ['blocked'], needsAttention: true },
+      { status: 'working', flags: ['blocked'], needsAttention: false },
+      { status: 'working', flags: ['executor_silent'], needsAttention: true },
+    ]) {
+      expect(normalizeLiveActivityTaskState(tc)).toEqual({
+        state: 'running',
+        stage: 'working',
+        isAbnormal: false,
+        priority: 4,
+      });
+    }
 
-    expect(
-      normalizeLiveActivityTaskState({ status: 'blocked', flags: [], needsAttention: true }),
-    ).toEqual({
-      state: 'waiting',
-      stage: 'blocked',
-      isAbnormal: true,
-      priority: 1,
-    });
-
-    expect(
-      normalizeLiveActivityTaskState({ status: 'needs_input', flags: [], needsAttention: false }),
-    ).toEqual({
-      state: 'waiting',
-      stage: 'blocked',
-      isAbnormal: true,
-      priority: 1,
-    });
-
-    expect(
-      normalizeLiveActivityTaskState({ status: 'working', flags: ['blocked'], needsAttention: false }),
-    ).toEqual({
-      state: 'waiting',
-      stage: 'blocked',
-      isAbnormal: true,
-      priority: 1,
-    });
-
-    expect(
-      normalizeLiveActivityTaskState({ status: 'rework', flags: ['needs_input'], needsAttention: true }),
-    ).toEqual({
-      state: 'waiting',
-      stage: 'blocked',
-      isAbnormal: true,
-      priority: 1,
-    });
-
-    expect(
-      normalizeLiveActivityTaskState({ status: 'rework', flags: ['executor_silent'], needsAttention: true }),
-    ).toEqual({
-      state: 'running',
-      stage: 'rework',
-      isAbnormal: true,
-      priority: 2,
-    });
-
-    expect(
-      normalizeLiveActivityTaskState({ status: 'working', flags: ['executor_silent'], needsAttention: true }),
-    ).toEqual({
-      state: 'waiting',
-      stage: 'waiting',
-      isAbnormal: false,
-      priority: 2,
-    });
+    for (const tc of [
+      { status: 'rework', flags: ['needs_input'], needsAttention: true },
+      { status: 'rework', flags: ['executor_silent'], needsAttention: true },
+    ]) {
+      expect(normalizeLiveActivityTaskState(tc)).toEqual({
+        state: 'running',
+        stage: 'rework',
+        isAbnormal: true,
+        priority: 2,
+      });
+    }
 
     const projection = buildLiveActivityProjection({
       selectedServerId: 'srv-a',
@@ -2791,15 +2758,36 @@ describe('summarizeTaskSummaryViaNativePro', () => {
       pendingQuestions: [],
       activeTasks: [
         { serverId: 'srv-a', taskId: 'tsk_dec', title: 'Awaiting Merge', status: 'awaiting_brain_decision', needsAttention: true },
-        { serverId: 'srv-a', taskId: 'tsk_blk', title: 'True Blocker', status: 'blocked', flags: ['blocked'], needsAttention: true },
+        { serverId: 'srv-a', taskId: 'tsk_blk', title: 'Internal Blocker', status: 'blocked', flags: ['blocked'], needsAttention: true },
+        { serverId: 'srv-a', taskId: 'tsk_ni', title: 'Needs Input', status: 'needs_input', flags: ['needs_input'], needsAttention: true },
       ],
     }, { includeKey: true });
 
-    const decItem = projection.activeItems.find((item) => item.taskId === 'tsk_dec');
-    const blkItem = projection.activeItems.find((item) => item.taskId === 'tsk_blk');
-    expect(decItem).toMatchObject({ state: 'waiting', stage: 'waiting' });
-    expect(decItem?.isAbnormal).toBeUndefined();
-    expect(blkItem).toMatchObject({ state: 'waiting', stage: 'blocked', isAbnormal: true });
+    expect(projection.waitingCount).toBe(0);
+    expect(projection.runningCount).toBe(3);
+    expect(projection.attentionItem).toBeUndefined();
+    expect(projection.urgentPrompt).toBeUndefined();
+    for (const id of ['tsk_dec', 'tsk_blk', 'tsk_ni']) {
+      const item = projection.activeItems.find((entry) => entry.taskId === id);
+      expect(item).toMatchObject({ state: 'running', stage: 'working' });
+      expect(item?.isAbnormal).toBeUndefined();
+    }
+
+    // Real user question still populates waitingCount=1, attentionItem, and urgentPrompt even alongside awaiting_brain_decision
+    const withRealQuestion = buildLiveActivityProjection({
+      selectedServerId: 'srv-a',
+      visibleMainSessions: [{ serverId: 'srv-a', name: 'deck_m_brain', label: 'Main Brain', agentType: 'codex-sdk', state: 'permission' }],
+      subSessions: [],
+      runningMain: [],
+      runningSubs: [],
+      pendingQuestions: [{ serverId: 'srv-a', sessionName: 'deck_m_brain', questions: [{ question: 'Proceed with user prompt?' }] }],
+      activeTasks: [
+        { serverId: 'srv-a', taskId: 'tsk_dec', title: 'Awaiting Merge', status: 'awaiting_brain_decision', needsAttention: true },
+      ],
+    }, { includeKey: true });
+    expect(withRealQuestion.waitingCount).toBe(1);
+    expect(withRealQuestion.urgentPrompt).toBe('Proceed with user prompt?');
+    expect(withRealQuestion.attentionItem).toMatchObject({ state: 'waiting', stage: 'waiting', sessionName: 'deck_m_brain' });
   });
 
   it('schedules high priority ahead of queued low priority in serial pool, evicts low tail when full, and skips cooldown on aborted low requests', async () => {
@@ -3302,14 +3290,14 @@ describe('summarizeTaskSummaryViaNativePro', () => {
       });
     }
 
-    // Real blockers still escalate ahead of queued/paused checks.
+    // Internal needs_input flags on queued tasks stay stage=queued and never escalate to waiting/abnormal alerts.
     expect(
       normalizeLiveActivityTaskState({ status: 'queued', flags: ['needs_input'], needsAttention: true }),
     ).toEqual({
       state: 'waiting',
-      stage: 'blocked',
-      isAbnormal: true,
-      priority: 1,
+      stage: 'queued',
+      isAbnormal: false,
+      priority: 5,
     });
 
     const projection = buildLiveActivityProjection({
