@@ -6,7 +6,9 @@ import type { AgentAvailabilityEntry, AgentAvailabilityMap } from '../../shared/
 import { CLAUDE_CODE_CLI_SDK_AGENT_TYPE, SESSION_AGENT_TYPES, type SessionAgentType } from '../../shared/agent-types.js';
 import { AGY_SDK_PROVIDER_ID } from '../../shared/agy-agent.js';
 import { CODEBUDDY_CLI_PATH_ENVIRONMENT_VARIABLE, CODEBUDDY_PROVIDER_IDS } from '../../shared/codebuddy.js';
+import { DOUBAO_CLI_PROVIDER_ID } from '../../shared/doubao-cli.js';
 import { HERMES_AGENT_PROVIDER_ID } from '../../shared/hermes-agent.js';
+import { TRAE_CLI_PROVIDER_ID } from '../../shared/trae-cli.js';
 import { resolveImcodesHome } from '../util/windows-daemon-lock.js';
 import { resolveCopilotExplicitBinaryPath, resolveCopilotRuntimePlatform, resolveCopilotStandaloneBinaryPath } from './copilot-runtime-config.js';
 import { resolveDefaultQoderProcessRuntime } from './qoder-sdk-config.js';
@@ -21,6 +23,8 @@ import {
 } from './providers/codebuddy.js';
 import { GROK_CLI_BINARY, GROK_CLI_PATH_ENV } from './providers/grok-sdk.js';
 import { getHermesStandaloneDirs } from './providers/hermes-acp.js';
+import { resolveDoubaoCliBinaryPathAsync } from './providers/doubao-cli.js';
+import { resolveTraeCliBinaryPathAsync } from './providers/trae-cli.js';
 import { getQwenSearchDirs } from './providers/qwen.js';
 import { canUseOpenCodeHomeFallbackAsync, resolveOpenCodeCliAsync } from './opencode-cli-path.js';
 import {
@@ -594,6 +598,26 @@ async function probeHermes(deps: AgentAvailabilityProbeDeps): Promise<AgentAvail
   return probeBinary(deps, configured, { leadingDirs }, 'hermes CLI not found');
 }
 
+async function probeTraeCli(deps: AgentAvailabilityProbeDeps): Promise<AgentAvailabilityEntry> {
+  const resolved = await resolveTraeCliBinaryPathAsync(undefined, {
+    platform: deps.platform,
+    env: deps.env,
+    homeDir: deps.homeDir,
+    isExecutableFile: (filePath) => deps.isExecutableFile(filePath),
+  });
+  return resolved ? { installed: true } : { installed: false, reason: 'traecli CLI not found' };
+}
+
+async function probeDoubaoCli(deps: AgentAvailabilityProbeDeps): Promise<AgentAvailabilityEntry> {
+  const resolved = await resolveDoubaoCliBinaryPathAsync(undefined, {
+    platform: deps.platform,
+    env: deps.env,
+    homeDir: deps.homeDir,
+    isExecutableFile: (filePath) => deps.isExecutableFile(filePath),
+  });
+  return resolved ? { installed: true } : { installed: false, reason: 'doubao CLI not found' };
+}
+
 async function probeCodeBuddy(deps: AgentAvailabilityProbeDeps, chinaRegion: boolean): Promise<AgentAvailabilityEntry> {
   const configured = deps.env[CODEBUDDY_CLI_PATH_ENVIRONMENT_VARIABLE]?.trim();
   if (configured) {
@@ -748,6 +772,10 @@ async function probeAgentType(agentType: SessionAgentType, deps: AgentAvailabili
       return probeCodeBuddy(deps, true);
     case CODEBUDDY_PROVIDER_IDS.INTERNATIONAL:
       return probeCodeBuddy(deps, false);
+    case TRAE_CLI_PROVIDER_ID:
+      return probeTraeCli(deps);
+    case DOUBAO_CLI_PROVIDER_ID:
+      return probeDoubaoCli(deps);
     case 'qwen':
       return probeBinary(
         deps,

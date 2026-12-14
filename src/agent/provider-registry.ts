@@ -7,6 +7,8 @@ import logger from '../util/logger.js';
 import { CODEBUDDY_PROVIDER_IDS } from '../../shared/codebuddy.js';
 import { HERMES_AGENT_PROVIDER_ID } from '../../shared/hermes-agent.js';
 import { AGY_SDK_PROVIDER_ID } from '../../shared/agy-agent.js';
+import { TRAE_CLI_PROVIDER_ID } from '../../shared/trae-cli.js';
+import { DOUBAO_CLI_PROVIDER_ID } from '../../shared/doubao-cli.js';
 import { clearTransportRestoreBackoffForProvider } from './transport-restore-backoff.js';
 import { CLAUDE_CODE_CLI_SDK_AGENT_TYPE } from '../../shared/agent-types.js';
 import {
@@ -463,6 +465,14 @@ async function createProvider(id: string, config: ProviderConfig): Promise<Trans
     case CODEBUDDY_PROVIDER_IDS.INTERNATIONAL: {
       const { CodeBuddyInternationalProvider } = await import('./providers/codebuddy.js');
       return new CodeBuddyInternationalProvider();
+    }
+    case TRAE_CLI_PROVIDER_ID: {
+      const { TraeCliProvider } = await import('./providers/trae-cli.js');
+      return new TraeCliProvider();
+    }
+    case DOUBAO_CLI_PROVIDER_ID: {
+      const { DoubaoCliProvider } = await import('./providers/doubao-cli.js');
+      return new DoubaoCliProvider();
     }
     default:
       throw new Error(`Unknown provider: ${id}`);

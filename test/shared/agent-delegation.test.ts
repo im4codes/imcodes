@@ -214,6 +214,8 @@ describe('agent delegation shared contract', () => {
       'muse-code-sdk',
       'codebuddy-cn',
       'codebuddy-international',
+      'trae-cli',
+      'doubao-cli',
     ]);
     expect(DELEGATION_REPLY_CAPABLE_PROCESS_AGENT_TYPES).toBe(DELEGATION_REPLY_CAPABLE_AGENT_TYPES);
     for (const agentType of DELEGATION_REPLY_CAPABLE_AGENT_TYPES) {

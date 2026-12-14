@@ -3,7 +3,9 @@ import { getApiKey } from './api.js';
 import { pushDurableEventToWatch, syncSnapshotToWatch } from './watch-bridge.js';
 import type { TimelineEvent } from '../../src/shared/timeline/types.js';
 import { CODEBUDDY_PROVIDER_IDS } from '@shared/codebuddy.js';
+import { DOUBAO_CLI_PROVIDER_ID } from '@shared/doubao-cli.js';
 import { HERMES_AGENT_PROVIDER_ID } from '@shared/hermes-agent.js';
+import { TRAE_CLI_PROVIDER_ID } from '@shared/trae-cli.js';
 import { AGY_SDK_PROVIDER_ID } from '@shared/agy-agent.js';
 import { CLAUDE_CODE_CLI_SDK_AGENT_TYPE } from '@shared/agent-types.js';
 import { isRunningTimelineEvent, isSdkSubagentTimelineEvent } from './timeline-running.js';
@@ -272,6 +274,8 @@ const BADGE_MAP: Record<string, string> = {
   pi: 'pi',
   [CODEBUDDY_PROVIDER_IDS.CHINA]: 'cb',
   [CODEBUDDY_PROVIDER_IDS.INTERNATIONAL]: 'cb',
+  [TRAE_CLI_PROVIDER_ID]: 'tr',
+  [DOUBAO_CLI_PROVIDER_ID]: 'db',
   'shell': 'sh',
   'script': 'sc',
 };

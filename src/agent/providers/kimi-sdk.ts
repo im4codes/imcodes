@@ -3155,9 +3155,11 @@ export class KimiSdkProvider implements TransportProvider {
       child.once('error', reject);
     });
 
+    let stderrTail = '';
     child.stderr.on('data', (chunk: Buffer | string) => {
       const text = chunk.toString().trim();
       if (!text) return;
+      stderrTail = `${stderrTail}\n${text}`.slice(-4096);
       // Kimi CLI writes verbose startup noise to stderr. Keep it at debug to
       // avoid polluting normal daemon logs.
       logger.debug({ provider: this.id, stderrBytes: Buffer.byteLength(text) }, `${this.profile.displayName} ACP stderr`);
@@ -3395,10 +3397,14 @@ export class KimiSdkProvider implements TransportProvider {
           false,
         );
       }
-      throw error;
+      throw this.mapStartError(error, stderrTail);
     } finally {
       if (initTimer) clearTimeout(initTimer);
     }
+  }
+
+  protected mapStartError(error: unknown, _stderrTail: string): unknown {
+    return error;
   }
 
   /** Build the Client handler impl passed to createAcpClientConnection. The SDK invokes
@@ -5511,7 +5517,7 @@ export class KimiSdkProvider implements TransportProvider {
       : this.profile.binary;
   }
 
-  private makeError(code: string, message: string, recoverable: boolean, details?: unknown): ProviderError {
+  protected makeError(code: string, message: string, recoverable: boolean, details?: unknown): ProviderError {
     return { code, message, recoverable, ...(details !== undefined ? { details } : {}) };
   }
 

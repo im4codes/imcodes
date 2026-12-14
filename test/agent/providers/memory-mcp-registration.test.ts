@@ -99,7 +99,7 @@ describe('managed provider MCP registration helpers', () => {
     expect(a.env?.[IMCODES_DAEMON_SESSION_NAME_ENV]).toBe(sessionConfig.sessionName);
     expect(a.env?.[SESSION_RESOURCE_OWNER_ENV.RUNTIME_EPOCH]).toBe(sessionConfig.runtimeEpoch);
   });
-  it('pins the exact fifteen managed provider matrix and excludes process/OpenClaw providers', () => {
+  it('pins the exact seventeen managed provider matrix and excludes process/OpenClaw providers', () => {
     expect(MEMORY_MCP_PROVIDER_IDS).toEqual([
       MEMORY_MCP_PROVIDER_ID.CLAUDE_CODE_SDK,
       MEMORY_MCP_PROVIDER_ID.GROK_SDK,
@@ -116,6 +116,8 @@ describe('managed provider MCP registration helpers', () => {
       MEMORY_MCP_PROVIDER_ID.MUSE_CODE_SDK,
       MEMORY_MCP_PROVIDER_ID.CODEBUDDY_CHINA,
       MEMORY_MCP_PROVIDER_ID.CODEBUDDY_INTERNATIONAL,
+      MEMORY_MCP_PROVIDER_ID.TRAE_CLI,
+      MEMORY_MCP_PROVIDER_ID.DOUBAO_CLI,
     ]);
 
     expect(TRANSPORT_SESSION_AGENT_TYPES.filter((agentType) => (

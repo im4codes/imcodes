@@ -1,5 +1,7 @@
 import { CLAUDE_CODE_CLI_SDK_AGENT_TYPE, type SessionAgentType } from './agent-types.js';
 import { AGY_SDK_PROVIDER_ID } from './agy-agent.js';
+import { TRAE_CLI_PROVIDER_ID } from './trae-cli.js';
+import { DOUBAO_CLI_PROVIDER_ID } from './doubao-cli.js';
 import { CLOUD_DOC_CHAT_CITATION_PATTERN } from './cloud-docs.js';
 import { REMOTE_DESKTOP_CHAT_CITATION_PATTERN } from './remote-desktop-reference.js';
 
@@ -66,6 +68,8 @@ export const MCP_TOOL_RUNTIME_BOUNDARIES = Object.freeze({
   'muse-code-sdk': { delivery: 'host_refresh_with_exact_fallback', boundary: 'managed_mcp' },
   'codebuddy-cn': { delivery: 'host_refresh_with_exact_fallback', boundary: 'managed_mcp' },
   'codebuddy-international': { delivery: 'host_refresh_with_exact_fallback', boundary: 'managed_mcp' },
+  [TRAE_CLI_PROVIDER_ID]: { delivery: 'host_refresh_with_exact_fallback', boundary: 'managed_mcp' },
+  [DOUBAO_CLI_PROVIDER_ID]: { delivery: 'host_refresh_with_exact_fallback', boundary: 'managed_mcp' },
   shell: { delivery: 'not_applicable', boundary: 'raw_command' },
   script: { delivery: 'not_applicable', boundary: 'raw_command' },
 } as const satisfies Record<SessionAgentType, McpToolRuntimeBoundary>);

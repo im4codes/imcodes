@@ -1532,4 +1532,58 @@ describe('detectInstalledAgents()', () => {
     const withStandaloneResult = await detectInstalledAgents({ deps: withStandaloneDeps });
     expect(withStandaloneResult['qoder-sdk']?.installed).toBe(true);
   });
+
+  it('detects trae-cli and doubao-cli standalone POSIX/Windows binaries, env overrides, and unsupported-arch PATH fallback', async () => {
+    const posixDetected = await detectInstalledAgents({
+      deps: createFakeDeps({
+        platform: 'linux',
+        arch: 'x64',
+        env: { PATH: '/usr/bin', XDG_DATA_HOME: '/home/alice/.local/share' },
+        executables: [
+          '/home/alice/.local/bin/traecli',
+          '/home/alice/.local/share/doubao_cli/app/current/doubao',
+        ],
+      }),
+    });
+    expect(posixDetected['trae-cli']).toMatchObject({ installed: true, installable: true });
+    expect(posixDetected['doubao-cli']).toMatchObject({ installed: true, installable: true });
+
+    const winLocal = 'C:\\Users\\alice\\AppData\\Local';
+    const winDetected = await detectInstalledAgents({
+      deps: createFakeDeps({
+        platform: 'win32',
+        arch: 'x64',
+        homeDir: 'C:\\Users\\alice',
+        env: { PATH: 'C:\\Windows\\System32', LOCALAPPDATA: winLocal, USERPROFILE: 'C:\\Users\\alice' },
+        executables: [
+          'C:\\Users\\alice\\AppData\\Local\\Programs\\TraeCLI\\bin\\traecli.cmd',
+          'C:\\Users\\alice\\AppData\\Local\\doubao_cli\\app\\current\\doubao.exe',
+        ],
+      }),
+    });
+    expect(winDetected['trae-cli']).toMatchObject({ installed: true, installable: true });
+    expect(winDetected['doubao-cli']).toMatchObject({ installed: true, installable: true });
+
+    // Unsupported install architecture (darwin/x64) marks installable: false yet still detects explicit DOUBAO_CLI_PATH
+    const unsupportedArchDetected = await detectInstalledAgents({
+      deps: createFakeDeps({
+        platform: 'darwin',
+        arch: 'x64',
+        env: { PATH: '/usr/bin', DOUBAO_CLI_PATH: '/opt/custom/doubao', TRAE_CLI_PATH: '/opt/custom/traecli' },
+        executables: ['/opt/custom/doubao', '/opt/custom/traecli'],
+      }),
+    });
+    expect(unsupportedArchDetected['doubao-cli']).toMatchObject({ installed: true, installable: false });
+    expect(unsupportedArchDetected['trae-cli']).toMatchObject({ installed: true, installable: true });
+
+    const missingDetected = await detectInstalledAgents({
+      deps: createFakeDeps({
+        platform: 'linux',
+        arch: 'arm64',
+        env: { PATH: '/usr/bin' },
+      }),
+    });
+    expect(missingDetected['trae-cli']).toMatchObject({ installed: false, installable: true });
+    expect(missingDetected['doubao-cli']).toMatchObject({ installed: false, installable: false });
+  });
 });

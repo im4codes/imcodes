@@ -297,6 +297,8 @@ import {
   isCodeBuddyProviderId,
 } from '@shared/codebuddy.js';
 import { HERMES_AGENT_PROVIDER_ID } from '@shared/hermes-agent.js';
+import { isDoubaoCliProviderId } from '@shared/doubao-cli.js';
+import { isTraeCliProviderId } from '@shared/trae-cli.js';
 import { AGY_SDK_PROVIDER_ID } from '@shared/agy-agent.js';
 import {
   buildAgentDelegationOrchestrationPrompt,
@@ -5883,9 +5885,11 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   const isAgySdk = activeSession?.agentType === AGY_SDK_PROVIDER_ID;
   const isOpenCodeSdk = activeSession?.agentType === 'opencode-sdk';
   const isCodeBuddy = isCodeBuddyProviderId(activeSession?.agentType);
+  const isTraeCli = isTraeCliProviderId(activeSession?.agentType);
+  const isDoubaoCli = isDoubaoCliProviderId(activeSession?.agentType);
   const isMuseSdk = activeSession?.agentType === 'muse-code-sdk';
   const isClaudeCodeCliSdk = activeSession?.agentType === CLAUDE_CODE_CLI_SDK_AGENT_TYPE;
-  const supportsGenericTransportModelSelect = isCopilot || isCursorHeadless || isDeepseekHarness || isPi || isGrokSdk || isKimiSdk || isHermesAgent || isAgySdk || isOpenCodeSdk || isCodeBuddy || isMuseSdk || isClaudeCodeCliSdk;
+  const supportsGenericTransportModelSelect = isCopilot || isCursorHeadless || isDeepseekHarness || isPi || isGrokSdk || isKimiSdk || isHermesAgent || isAgySdk || isOpenCodeSdk || isCodeBuddy || isTraeCli || isDoubaoCli || isMuseSdk || isClaudeCodeCliSdk;
   // Source-of-truth priority for the model picker:
   //   1. `useTransportModels` — live daemon probe via `transport.list_models`
   //      WS round-trip. Works uniformly for main sessions AND sub-sessions
@@ -5946,7 +5950,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     if (isAgySdk) {
       return AGY_SDK_MODEL_SUGGESTIONS;
     }
-    if (isKimiSdk || isHermesAgent || isGrokSdk) {
+    if (isKimiSdk || isHermesAgent || isGrokSdk || isTraeCli || isDoubaoCli) {
       return dynamicTransportModels.models.map((m) => m.id);
     }
     if (activeSession?.agentType === CODEBUDDY_PROVIDER_IDS.CHINA) {
@@ -5966,6 +5970,8 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     isAgySdk,
     isOpenCodeSdk,
     isCodeBuddy,
+    isTraeCli,
+    isDoubaoCli,
     isMuseSdk,
     isClaudeCodeCliSdk,
     genericTransportModel,

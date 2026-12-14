@@ -14,7 +14,9 @@ import {
 import { CLAUDE_CODE_CLI_SDK_AGENT_TYPE, type SessionAgentType } from '../../shared/agent-types.js';
 import { AGY_SDK_PROVIDER_ID } from '../../shared/agy-agent.js';
 import { CODEBUDDY_PROVIDER_IDS } from '../../shared/codebuddy.js';
+import { DOUBAO_CLI_PROVIDER_ID } from '../../shared/doubao-cli.js';
 import { HERMES_AGENT_PROVIDER_ID } from '../../shared/hermes-agent.js';
+import { TRAE_CLI_PROVIDER_ID } from '../../shared/trae-cli.js';
 import {
   buildAbortSignal,
   createProxyAwareFetch,
@@ -38,6 +40,11 @@ import {
   resolveCodexPlatformSuffix,
   type InstallSingleCliOptions,
 } from '../node/install-default-agent-clis.js';
+import {
+  installDoubaoCli,
+  resolveDoubaoPlatform,
+  type InstallDoubaoCliOptions,
+} from '../node/install-doubao-cli.js';
 import {
   installOpenCodeCli,
   isOpenCodeOptedOut,
@@ -70,9 +77,11 @@ const HERMES_UNIX_INSTALL_URL = 'https://hermes-agent.nousresearch.com/install.s
 const HERMES_WIN_INSTALL_URL = 'https://hermes-agent.nousresearch.com/install.ps1';
 const GROK_UNIX_INSTALL_URL = 'https://grok.com/product/build/install.sh';
 const GROK_WIN_INSTALL_URL = 'https://x.ai/cli/unified/install.ps1';
+const TRAE_UNIX_INSTALL_URL = 'https://trae.cn/trae-cli/install_v2.sh';
+const TRAE_WIN_INSTALL_URL = 'https://trae.cn/trae-cli/install_v2.ps1';
 
 export type InstallPlanKind =
-  | { kind: 'builtin'; tool: 'agy' | 'codex' | 'claude' | 'opencode' | 'copilot' }
+  | { kind: 'builtin'; tool: 'agy' | 'codex' | 'claude' | 'opencode' | 'copilot' | 'doubao' }
   | { kind: 'npm'; packageName: string; extraArgs?: readonly string[]; unixFallbackScriptUrl?: string }
   | {
       kind: 'script';
@@ -104,6 +113,7 @@ export interface AgentCliInstallerDeps {
   installClaudeCli: (opts: InstallSingleCliOptions) => Promise<InstallCliResult>;
   installOpenCodeCli: (opts: InstallOpenCodeOptions) => Promise<InstallCliResult>;
   installCopilotCli: (opts: InstallSingleCliOptions) => Promise<InstallCliResult>;
+  installDoubaoCli: (opts: InstallDoubaoCliOptions) => Promise<InstallCliResult>;
   resolvePackageRoot: (packageName: string) => string | null;
   hasExplicitTimeout?: boolean;
   runCommand: (
@@ -271,6 +281,17 @@ export function resolveAgentInstallPlan(
         return { kind: 'unsupported' };
       }
       return { kind: 'builtin', tool: 'copilot' };
+    case TRAE_CLI_PROVIDER_ID:
+      return {
+        kind: 'script',
+        unixUrl: TRAE_UNIX_INSTALL_URL,
+        winUrl: TRAE_WIN_INSTALL_URL,
+      };
+    case DOUBAO_CLI_PROVIDER_ID:
+      if (isAgentCliOptedOut('IMCODES_SKIP_DOUBAO', { env }) || !resolveDoubaoPlatform({ platform, arch })) {
+        return { kind: 'unsupported' };
+      }
+      return { kind: 'builtin', tool: 'doubao' };
     case 'openclaw':
     case 'shell':
     case 'script':
@@ -407,6 +428,7 @@ function buildDefaultDeps(overrides?: Partial<AgentCliInstallerDeps>): AgentCliI
     installClaudeCli: overrides?.installClaudeCli ?? installClaudeCli,
     installOpenCodeCli: overrides?.installOpenCodeCli ?? installOpenCodeCli,
     installCopilotCli: overrides?.installCopilotCli ?? installCopilotCli,
+    installDoubaoCli: overrides?.installDoubaoCli ?? installDoubaoCli,
     resolvePackageRoot: overrides?.resolvePackageRoot ?? resolveNodePackageRoot,
     runCommand: overrides?.runCommand ?? defaultRunCommand,
     isPathWritable: overrides?.isPathWritable ?? defaultIsPathWritable,
@@ -677,6 +699,8 @@ async function executeAgentInstall(
         result = await deps.installClaudeCli(commonOpts);
       } else if (plan.tool === 'copilot') {
         result = await deps.installCopilotCli(commonOpts);
+      } else if (plan.tool === 'doubao') {
+        result = await deps.installDoubaoCli(commonOpts);
       } else {
         result = await deps.installOpenCodeCli(commonOpts);
       }

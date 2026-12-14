@@ -13,7 +13,9 @@ import { readCachedTransportModels, supportsDynamicTransportModels, useTransport
 import type { WsClient } from '../ws-client.js';
 import { CLAUDE_CODE_CLI_SDK_AGENT_TYPE, SESSION_AGENT_TYPES, TRANSPORT_SESSION_AGENT_TYPES, getSessionRuntimeType, type SessionAgentType } from '@shared/agent-types.js';
 import { CODEBUDDY_PROVIDER_IDS } from '@shared/codebuddy.js';
+import { DOUBAO_CLI_PROVIDER_ID } from '@shared/doubao-cli.js';
 import { HERMES_AGENT_PROVIDER_ID } from '@shared/hermes-agent.js';
+import { TRAE_CLI_PROVIDER_ID } from '@shared/trae-cli.js';
 import { AGY_DEFAULT_MODEL_ID, AGY_SDK_PROVIDER_ID, sanitizeAgyStartupModel } from '@shared/agy-agent.js';
 import { DAEMON_USER_NOTICE_CODE } from '@shared/daemon-user-notices.js';
 import { loadAgyModelPreference, saveAgyModelPreference } from '../agy-model-preference.js';
@@ -1014,6 +1016,8 @@ export function SessionSettingsDialog({
       case 'pi': return t('session.agentType.pi');
       case CODEBUDDY_PROVIDER_IDS.CHINA: return t('session.agentType.codebuddy_china');
       case CODEBUDDY_PROVIDER_IDS.INTERNATIONAL: return t('session.agentType.codebuddy_international');
+      case TRAE_CLI_PROVIDER_ID: return t('session.agentType.trae_cli');
+      case DOUBAO_CLI_PROVIDER_ID: return t('session.agentType.doubao_cli');
       default: return value;
     }
   };

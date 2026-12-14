@@ -1,7 +1,9 @@
 import { CLAUDE_CODE_CLI_SDK_AGENT_TYPE, type SessionAgentType } from '@shared/agent-types.js';
 import { CUSTOM_PROVIDER_SDK_AGENT_TYPES } from '@shared/cc-presets.js';
 import { CODEBUDDY_PROVIDER_IDS } from '@shared/codebuddy.js';
+import { DOUBAO_CLI_PROVIDER_ID } from '@shared/doubao-cli.js';
 import { HERMES_AGENT_PROVIDER_ID } from '@shared/hermes-agent.js';
+import { TRAE_CLI_PROVIDER_ID } from '@shared/trae-cli.js';
 import { AGY_SDK_PROVIDER_ID } from '@shared/agy-agent.js';
 
 export const DEFAULT_CUSTOM_PROVIDER_SDK = 'codex-sdk' as const;
@@ -165,6 +167,22 @@ const SESSION_AGENT_CHOICES: SessionAgentChoice[] = [
     surfaces: ['new-session', 'sub-session'],
   },
   {
+    id: TRAE_CLI_PROVIDER_ID,
+    icon: 'Tr',
+    fallbackLabel: 'TRAE CLI',
+    labelKey: 'session.agentType.trae_cli',
+    group: 'transport',
+    surfaces: ['new-session', 'sub-session'],
+  },
+  {
+    id: DOUBAO_CLI_PROVIDER_ID,
+    icon: 'Db',
+    fallbackLabel: 'Doubao CLI',
+    labelKey: 'session.agentType.doubao_cli',
+    group: 'transport',
+    surfaces: ['new-session', 'sub-session'],
+  },
+  {
     id: 'qwen',
     icon: '千',
     fallbackLabel: 'Qwen Code',
@@ -270,4 +288,5 @@ export const PROJECT_ROLE_AGENT_TYPES: string[] = [
   'cursor-headless', 'opencode-sdk', 'opencode', 'grok-sdk',
   'kimi-sdk', 'muse-code-sdk', HERMES_AGENT_PROVIDER_ID, 'deepseek-harness', 'pi',
   CODEBUDDY_PROVIDER_IDS.CHINA, CODEBUDDY_PROVIDER_IDS.INTERNATIONAL,
+  TRAE_CLI_PROVIDER_ID, DOUBAO_CLI_PROVIDER_ID,
 ].filter(isSessionAgentTypeSelectable);

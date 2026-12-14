@@ -10,6 +10,8 @@ import { CODEX_MODEL_IDS, selectLatestCodexSolModel } from '../../../src/shared/
 import { AGY_DEFAULT_MODEL_ID, AGY_SDK_PROVIDER_ID } from '../../../shared/agy-agent.js';
 import { __clearTransportModelCacheForTests } from '../../src/hooks/useTransportModels.js';
 import { HERMES_AGENT_PROVIDER_ID } from '../../../shared/hermes-agent.js';
+import { DOUBAO_CLI_PROVIDER_ID } from '../../../shared/doubao-cli.js';
+import { TRAE_CLI_PROVIDER_ID } from '../../../shared/trae-cli.js';
 import { CLAUDE_CODE_CLI_SDK_AGENT_TYPE } from '../../../shared/agent-types.js';
 import { AGENT_AVAILABILITY_MSG } from '../../../shared/agent-availability.js';
 import { sanitizeProjectName } from '../../../shared/sanitize-project-name.js';
@@ -182,7 +184,7 @@ describe('NewSessionDialog', () => {
     const groups = Array.from(document.querySelectorAll('.session-agent-group'));
     expect(groups.map((group) => group.querySelector('.session-agent-group-title')?.textContent)).toEqual(['SDK', 'CLI']);
     const options = groups.flatMap((group) => Array.from(group.querySelectorAll<HTMLButtonElement>('[data-agent-type]')).map((button) => button.dataset.agentType));
-    expect(options.slice(0, 18)).toEqual([
+    expect(options.slice(0, 20)).toEqual([
       AGY_SDK_PROVIDER_ID,
       'codex-sdk',
       'claude-code-sdk',
@@ -199,10 +201,12 @@ describe('NewSessionDialog', () => {
       'pi',
       'codebuddy-cn',
       'codebuddy-international',
+      TRAE_CLI_PROVIDER_ID,
+      DOUBAO_CLI_PROVIDER_ID,
       'qwen',
       'openclaw',
     ]);
-    expect(options.slice(18)).toEqual([
+    expect(options.slice(20)).toEqual([
       'claude-code',
       'codex',
       'opencode',

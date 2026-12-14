@@ -16,6 +16,8 @@ import { resolveExactDelegationTarget } from './session-dispatch.js';
 import type { SessionRecord } from '../store/session-store.js';
 import { CODEBUDDY_PROVIDER_IDS } from '../../shared/codebuddy.js';
 import { HERMES_AGENT_PROVIDER_ID } from '../../shared/hermes-agent.js';
+import { TRAE_CLI_PROVIDER_ID } from '../../shared/trae-cli.js';
+import { DOUBAO_CLI_PROVIDER_ID } from '../../shared/doubao-cli.js';
 import { AGY_SDK_PROVIDER_ID } from '../../shared/agy-agent.js';
 import { CLAUDE_CODE_CLI_SDK_AGENT_TYPE } from '../../shared/agent-types.js';
 import { DELEGATION_AVAILABILITY, type DelegationTargetAvailability } from '../../shared/delegation-availability.js';
@@ -146,6 +148,10 @@ function peerAuditTypeLabel(agentType: string): string {
     case CODEBUDDY_PROVIDER_IDS.CHINA:
     case CODEBUDDY_PROVIDER_IDS.INTERNATIONAL:
       return 'CB';
+    case TRAE_CLI_PROVIDER_ID:
+      return 'Tr';
+    case DOUBAO_CLI_PROVIDER_ID:
+      return 'Db';
     default:
       return 'AI';
   }

@@ -7,6 +7,8 @@ import { canonicalizeTransportCwd } from './transport-paths.js';
 import { isCodeBuddyProviderId } from '../../shared/codebuddy.js';
 import { HERMES_AGENT_PROVIDER_ID } from '../../shared/hermes-agent.js';
 import { AGY_SDK_PROVIDER_ID } from '../../shared/agy-agent.js';
+import { isTraeCliProviderId } from '../../shared/trae-cli.js';
+import { isDoubaoCliProviderId } from '../../shared/doubao-cli.js';
 
 /** Providers whose durable conversation id is stored in SessionRecord.providerResumeId. */
 export function usesProviderResumeId(agentType: string | undefined): boolean {
@@ -20,7 +22,9 @@ export function usesProviderResumeId(agentType: string | undefined): boolean {
     || agentType === 'deepseek-harness'
     || agentType === 'pi'
     || agentType === 'muse-code-sdk'
-    || isCodeBuddyProviderId(agentType);
+    || isCodeBuddyProviderId(agentType)
+    || isTraeCliProviderId(agentType)
+    || isDoubaoCliProviderId(agentType);
 }
 
 /**
@@ -59,7 +63,9 @@ export function usesDirectoryScopedSessionListing(agentType: string | undefined)
     || agentType === 'kimi-sdk'
     || agentType === HERMES_AGENT_PROVIDER_ID
     || agentType === 'grok-sdk'
-    || isCodeBuddyProviderId(agentType);
+    || isCodeBuddyProviderId(agentType)
+    || isTraeCliProviderId(agentType)
+    || isDoubaoCliProviderId(agentType);
 }
 
 /**

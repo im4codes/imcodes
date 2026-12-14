@@ -2,6 +2,8 @@ import { PROVIDER_STATUS_REASON } from './provider-status-reasons.js';
 import { MCP_ERROR_REASONS } from './memory-mcp-errors.js';
 import { CODEBUDDY_PROVIDER_IDS } from './codebuddy.js';
 import { HERMES_AGENT_PROVIDER_ID } from './hermes-agent.js';
+import { TRAE_CLI_PROVIDER_ID } from './trae-cli.js';
+import { DOUBAO_CLI_PROVIDER_ID } from './doubao-cli.js';
 
 export const MEMORY_WS = {
   SEARCH: 'memory.search',
@@ -83,6 +85,8 @@ export const MEMORY_MCP_PROVIDER_ID = {
   MUSE_CODE_SDK: 'muse-code-sdk',
   CODEBUDDY_CHINA: CODEBUDDY_PROVIDER_IDS.CHINA,
   CODEBUDDY_INTERNATIONAL: CODEBUDDY_PROVIDER_IDS.INTERNATIONAL,
+  TRAE_CLI: TRAE_CLI_PROVIDER_ID,
+  DOUBAO_CLI: DOUBAO_CLI_PROVIDER_ID,
 } as const;
 
 export const MEMORY_MCP_PROVIDER_IDS = [
@@ -101,6 +105,8 @@ export const MEMORY_MCP_PROVIDER_IDS = [
   MEMORY_MCP_PROVIDER_ID.MUSE_CODE_SDK,
   MEMORY_MCP_PROVIDER_ID.CODEBUDDY_CHINA,
   MEMORY_MCP_PROVIDER_ID.CODEBUDDY_INTERNATIONAL,
+  MEMORY_MCP_PROVIDER_ID.TRAE_CLI,
+  MEMORY_MCP_PROVIDER_ID.DOUBAO_CLI,
 ] as const;
 
 export type MemoryMcpProviderId = (typeof MEMORY_MCP_PROVIDER_IDS)[number];

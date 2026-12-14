@@ -153,6 +153,8 @@ describe('exact model and provider-family normalization', () => {
     expect(resolvePeerAuditProviderFamily({ agentType: 'claude-code-sdk' })).toBe('anthropic');
     expect(resolvePeerAuditProviderFamily({ providerId: 'codebuddy-cn' })).toBe('codebuddy');
     expect(resolvePeerAuditProviderFamily({ agentType: 'codebuddy-international' })).toBe('codebuddy');
+    expect(resolvePeerAuditProviderFamily({ providerId: 'trae-cli' })).toBe('bytedance');
+    expect(resolvePeerAuditProviderFamily({ agentType: 'doubao-cli' })).toBe('bytedance');
     expect(resolvePeerAuditProviderFamily({ providerId: HERMES_AGENT_PROVIDER_ID })).toBe('hermes');
     expect(resolvePeerAuditProviderFamily({ providerId: AGY_SDK_PROVIDER_ID })).toBe('google');
     expect(resolvePeerAuditProviderFamily({ providerId: 'codex-ish' })).toBe('unknown');

@@ -7,6 +7,8 @@ import { CLAUDE_CODE_CLI_SDK_AGENT_TYPE, SESSION_AGENT_TYPES, type SessionAgentT
 import { CODEBUDDY_PROVIDER_IDS } from './codebuddy.js';
 import { AGY_SDK_PROVIDER_ID } from './agy-agent.js';
 import { HERMES_AGENT_PROVIDER_ID } from './hermes-agent.js';
+import { TRAE_CLI_PROVIDER_ID } from './trae-cli.js';
+import { DOUBAO_CLI_PROVIDER_ID } from './doubao-cli.js';
 import {
   ALIAS_NOTE_HARD_MAX,
   ALIAS_LEGEND_DIRECTIVE,
@@ -51,6 +53,8 @@ export const ALIAS_EXPANSION_MODE_BY_AGENT: Record<SessionAgentType, AliasExpans
   'muse-code-sdk': 'legend',
   [CODEBUDDY_PROVIDER_IDS.CHINA]: 'legend',
   [CODEBUDDY_PROVIDER_IDS.INTERNATIONAL]: 'legend',
+  [TRAE_CLI_PROVIDER_ID]: 'legend',
+  [DOUBAO_CLI_PROVIDER_ID]: 'legend',
   'shell': 'inline',
   'script': 'inline',
 };

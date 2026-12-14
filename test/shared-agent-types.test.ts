@@ -9,6 +9,8 @@ import {
 import { CODEBUDDY_PROVIDER_IDS } from '../shared/codebuddy.js';
 import { AGY_SDK_PROVIDER_ID } from '../shared/agy-agent.js';
 import { HERMES_AGENT_PROVIDER_ID } from '../shared/hermes-agent.js';
+import { DOUBAO_CLI_PROVIDER_ID } from '../shared/doubao-cli.js';
+import { TRAE_CLI_PROVIDER_ID } from '../shared/trae-cli.js';
 
 describe('shared agent type helpers', () => {
   it('recognizes transport-backed session agent types', () => {
@@ -25,6 +27,8 @@ describe('shared agent type helpers', () => {
     expect(isTransportSessionAgentType('pi')).toBe(true);
     expect(isTransportSessionAgentType(CODEBUDDY_PROVIDER_IDS.CHINA)).toBe(true);
     expect(isTransportSessionAgentType(CODEBUDDY_PROVIDER_IDS.INTERNATIONAL)).toBe(true);
+    expect(isTransportSessionAgentType(TRAE_CLI_PROVIDER_ID)).toBe(true);
+    expect(isTransportSessionAgentType(DOUBAO_CLI_PROVIDER_ID)).toBe(true);
     expect(isTransportSessionAgentType('opencode-sdk')).toBe(true);
     expect(isTransportSessionAgentType('qwen')).toBe(true);
     expect(isTransportSessionAgentType('openclaw')).toBe(true);
@@ -45,6 +49,8 @@ describe('shared agent type helpers', () => {
     expect(getSessionRuntimeType('pi')).toBe('transport');
     expect(getSessionRuntimeType(CODEBUDDY_PROVIDER_IDS.CHINA)).toBe('transport');
     expect(getSessionRuntimeType(CODEBUDDY_PROVIDER_IDS.INTERNATIONAL)).toBe('transport');
+    expect(getSessionRuntimeType(TRAE_CLI_PROVIDER_ID)).toBe('transport');
+    expect(getSessionRuntimeType(DOUBAO_CLI_PROVIDER_ID)).toBe('transport');
     expect(getSessionRuntimeType('opencode')).toBe('process');
     expect(getSessionRuntimeType('claude-code')).toBe('process');
     expect(getSessionRuntimeType('shell')).toBe('process');

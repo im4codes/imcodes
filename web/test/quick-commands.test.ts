@@ -39,8 +39,8 @@ describe('slash command suggestions', () => {
     ]));
   });
 
-  it('offers CodeBuddy model, compact, and fresh-conversation controls', () => {
-    for (const agentType of ['codebuddy-cn', 'codebuddy-international']) {
+  it('offers CodeBuddy, TRAE CLI, and Doubao CLI model, compact, and fresh-conversation controls', () => {
+    for (const agentType of ['codebuddy-cn', 'codebuddy-international', 'trae-cli', 'doubao-cli']) {
       expect(getDefaultQuickCommands(agentType)).toEqual(expect.arrayContaining([
         '/stop',
         '/compact',

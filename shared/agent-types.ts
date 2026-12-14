@@ -1,6 +1,8 @@
 import { CODEBUDDY_PROVIDER_IDS } from './codebuddy.js';
 import { AGY_SDK_PROVIDER_ID } from './agy-agent.js';
 import { HERMES_AGENT_PROVIDER_ID } from './hermes-agent.js';
+import { TRAE_CLI_PROVIDER_ID } from './trae-cli.js';
+import { DOUBAO_CLI_PROVIDER_ID } from './doubao-cli.js';
 
 export const SESSION_AGENT_TYPES = [
   AGY_SDK_PROVIDER_ID,
@@ -24,6 +26,8 @@ export const SESSION_AGENT_TYPES = [
   'muse-code-sdk',
   CODEBUDDY_PROVIDER_IDS.CHINA,
   CODEBUDDY_PROVIDER_IDS.INTERNATIONAL,
+  TRAE_CLI_PROVIDER_ID,
+  DOUBAO_CLI_PROVIDER_ID,
   'shell',
   'script',
 ] as const;
@@ -52,6 +56,8 @@ export const TRANSPORT_SESSION_AGENT_TYPES = [
   'muse-code-sdk',
   CODEBUDDY_PROVIDER_IDS.CHINA,
   CODEBUDDY_PROVIDER_IDS.INTERNATIONAL,
+  TRAE_CLI_PROVIDER_ID,
+  DOUBAO_CLI_PROVIDER_ID,
   'qwen',
   'openclaw',
 ] as const;

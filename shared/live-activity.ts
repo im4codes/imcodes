@@ -3,6 +3,8 @@ import { CLAUDE_CODE_CLI_SDK_AGENT_TYPE } from './agent-types.js';
 import { CODEBUDDY_PROVIDER_IDS } from './codebuddy.js';
 import { isGlobalTaskAttentionNeeded, isGlobalTaskTerminalStatus } from './global-task-mode.js';
 import { HERMES_AGENT_PROVIDER_ID } from './hermes-agent.js';
+import { TRAE_CLI_PROVIDER_ID } from './trae-cli.js';
+import { DOUBAO_CLI_PROVIDER_ID } from './doubao-cli.js';
 import { isSubSessionName } from './push-notifications.js';
 import { isWorkingSessionState } from './session-activity-types.js';
 
@@ -33,6 +35,8 @@ export const AGENT_BADGE_CONFIG: Record<string, AgentBadgeConfig> = {
   'muse-code-sdk': { label: 'mu', color: '#0081fb', autoLabelPrefix: 'Mu' },
   [CODEBUDDY_PROVIDER_IDS.CHINA]: { label: 'cb', color: '#22c55e', autoLabelPrefix: 'CB' },
   [CODEBUDDY_PROVIDER_IDS.INTERNATIONAL]: { label: 'cb', color: '#38bdf8', autoLabelPrefix: 'CB' },
+  [TRAE_CLI_PROVIDER_ID]: { label: 'tr', color: '#0ea5e9', autoLabelPrefix: 'Tr' },
+  [DOUBAO_CLI_PROVIDER_ID]: { label: 'db', color: '#3b82f6', autoLabelPrefix: 'Db' },
   'shell': { label: 'sh', color: '#475569', autoLabelPrefix: 'Sh' },
   'script': { label: 'sc', color: '#64748b', autoLabelPrefix: 'Sc' },
 };

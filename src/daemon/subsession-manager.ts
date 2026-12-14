@@ -34,6 +34,8 @@ import type { TransportEffortLevel } from '../../shared/effort-levels.js';
 import { usesProviderResumeId } from '../agent/transport-resume-opts.js';
 import { isCodeBuddyProviderId } from '../../shared/codebuddy.js';
 import { HERMES_AGENT_PROVIDER_ID } from '../../shared/hermes-agent.js';
+import { TRAE_CLI_PROVIDER_ID } from '../../shared/trae-cli.js';
+import { DOUBAO_CLI_PROVIDER_ID } from '../../shared/doubao-cli.js';
 import { AGY_DEFAULT_MODEL_ID, AGY_SDK_PROVIDER_ID, sanitizeAgyStartupModel } from '../../shared/agy-agent.js';
 import { isClaudeCodeSdkAgentType, isSessionAgentType, unsupportedAgentTypeError } from '../../shared/agent-types.js';
 
@@ -274,7 +276,7 @@ export async function startSubSession(sub: SubSessionRecord): Promise<void> {
       ...(sub.providerSessionId ? { ccSessionId: sub.ccSessionId ?? undefined, codexSessionId: sub.codexSessionId ?? undefined, fresh: sub.fresh } : {}),
       ...(!sub.providerSessionId && isClaudeCodeSdkAgentType(agentType) ? { ccSessionId: randomUUID(), fresh: true } : {}),
       ...((agentType === 'codex-sdk' && !sub.providerSessionId)
-        || ((agentType === 'kimi-sdk' || agentType === HERMES_AGENT_PROVIDER_ID || agentType === 'grok-sdk' || agentType === AGY_SDK_PROVIDER_ID || agentType === 'deepseek-harness' || agentType === 'pi' || isCodeBuddyProviderId(agentType)) && !providerResumeId)
+        || ((agentType === 'kimi-sdk' || agentType === HERMES_AGENT_PROVIDER_ID || agentType === 'grok-sdk' || agentType === AGY_SDK_PROVIDER_ID || agentType === 'deepseek-harness' || agentType === 'pi' || isCodeBuddyProviderId(agentType) || agentType === TRAE_CLI_PROVIDER_ID || agentType === DOUBAO_CLI_PROVIDER_ID) && !providerResumeId)
         ? { fresh: true }
         : {}),
       ...(sub.effort ? { effort: sub.effort } : {}),

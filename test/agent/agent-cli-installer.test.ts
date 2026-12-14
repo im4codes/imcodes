@@ -68,6 +68,16 @@ describe('agent-cli-installer', () => {
     expect(isAgentInstallable('cursor-headless', 'linux')).toBe(true);
     expect(isAgentInstallable('hermes-acp', 'darwin')).toBe(true);
     expect(isAgentInstallable('grok-sdk', 'linux')).toBe(true);
+    expect(isAgentInstallable('trae-cli', 'linux')).toBe(true);
+    expect(isAgentInstallable('trae-cli', 'darwin')).toBe(true);
+    expect(isAgentInstallable('trae-cli', 'win32')).toBe(true);
+    expect(isAgentInstallable('doubao-cli', { platform: 'linux', arch: 'x64' })).toBe(true);
+    expect(isAgentInstallable('doubao-cli', { platform: 'darwin', arch: 'arm64' })).toBe(true);
+    expect(isAgentInstallable('doubao-cli', { platform: 'win32', arch: 'x64' })).toBe(true);
+    expect(isAgentInstallable('doubao-cli', { platform: 'darwin', arch: 'x64' })).toBe(false);
+    expect(isAgentInstallable('doubao-cli', { platform: 'linux', arch: 'arm64' })).toBe(false);
+    expect(isAgentInstallable('doubao-cli', { platform: 'win32', arch: 'arm64' })).toBe(false);
+    expect(isAgentInstallable('doubao-cli', { platform: 'linux', arch: 'x64', env: { IMCODES_SKIP_DOUBAO: '1' } })).toBe(false);
 
     // Muse Code official script installer is POSIX-only.
     expect(isAgentInstallable('muse-code-sdk', 'linux')).toBe(true);
@@ -98,6 +108,21 @@ describe('agent-cli-installer', () => {
       kind: 'script',
       winArgs: ['-NonInteractive', '-SkipSetup', '-NoGatewayService'],
       timeoutMs: 15 * 60_000,
+    });
+    expect(resolveAgentInstallPlan('trae-cli', 'linux')).toEqual({
+      kind: 'script',
+      unixUrl: 'https://trae.cn/trae-cli/install_v2.sh',
+      winUrl: 'https://trae.cn/trae-cli/install_v2.ps1',
+    });
+    expect(resolveAgentInstallPlan('trae-cli', 'win32').kind).not.toBe('npm');
+    expect(resolveAgentInstallPlan('doubao-cli', { platform: 'linux', arch: 'x64' })).toEqual({
+      kind: 'builtin',
+      tool: 'doubao',
+    });
+    expect(resolveAgentInstallPlan('doubao-cli', { platform: 'win32', arch: 'x64' }).kind).toBe('builtin');
+    expect(resolveAgentInstallPlan('doubao-cli', { platform: 'darwin', arch: 'arm64' }).kind).not.toBe('npm');
+    expect(resolveAgentInstallPlan('doubao-cli', { platform: 'linux', arch: 'arm64' })).toEqual({
+      kind: 'unsupported',
     });
 
     // Pi intentionally includes --ignore-scripts
@@ -803,5 +828,48 @@ describe('agent-cli-installer', () => {
     } finally {
       await rm(tempDir, { recursive: true, force: true });
     }
+  });
+
+  it('installs trae-cli and doubao-cli with zero npm dependency even when npm is unavailable', async () => {
+    const eventsTrae: SessionInstallAgentProgressMessage[] = [];
+    const traeCommands: Array<{ command: string; args: readonly string[] }> = [];
+    const traeRes = await installAgentCli('trae-cli', {
+      onProgress: (m) => eventsTrae.push(m),
+      deps: {
+        platform: 'linux',
+        arch: 'x64',
+        isNpmAvailable: async () => false,
+        fetchImpl: async () => new Response('#!/bin/sh\necho ok\n', { status: 200 }),
+        runCommand: async (command, args) => {
+          traeCommands.push({ command, args });
+          return { code: 0, stdout: 'installed', stderr: '' };
+        },
+        verifyInstalled: async () => ({ installed: true }),
+      },
+    });
+    expect(traeRes.status).toBe(AGENT_INSTALL_STATUS.INSTALLED);
+    expect(traeCommands[0]?.command).toBe('bash');
+
+    const doubaoCalls: Array<{ homeDir: string; platform: NodeJS.Platform; arch: string }> = [];
+    const doubaoRes = await installAgentCli('doubao-cli', {
+      deps: {
+        platform: 'win32',
+        arch: 'x64',
+        homeDir: 'C:\\Users\\alice',
+        isNpmAvailable: async () => false,
+        installDoubaoCli: async (opts) => {
+          doubaoCalls.push({
+            homeDir: opts.homeDir ?? '',
+            platform: opts.platform ?? process.platform,
+            arch: opts.arch ?? process.arch,
+          });
+          opts.onProgress?.({ stage: AGENT_INSTALL_STAGE.DOWNLOADING, percent: 60 });
+          return { status: 'installed', path: 'C:\\Users\\alice\\AppData\\Local\\doubao_cli\\app\\current\\doubao.exe' };
+        },
+        verifyInstalled: async () => ({ installed: true }),
+      },
+    });
+    expect(doubaoRes.status).toBe(AGENT_INSTALL_STATUS.INSTALLED);
+    expect(doubaoCalls).toEqual([{ homeDir: 'C:\\Users\\alice', platform: 'win32', arch: 'x64' }]);
   });
 });

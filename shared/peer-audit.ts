@@ -2,6 +2,8 @@ import { redactSensitiveText } from './redact-secrets.js';
 import { CODEBUDDY_PROVIDER_IDS } from './codebuddy.js';
 import { AGY_SDK_PROVIDER_ID } from './agy-agent.js';
 import { HERMES_AGENT_PROVIDER_ID } from './hermes-agent.js';
+import { TRAE_CLI_PROVIDER_ID } from './trae-cli.js';
+import { DOUBAO_CLI_PROVIDER_ID } from './doubao-cli.js';
 import { CLAUDE_CODE_CLI_SDK_AGENT_TYPE } from './agent-types.js';
 
 // Single shared source of truth for the lightweight peer-supervision-audit
@@ -325,6 +327,8 @@ const PEER_AUDIT_PROVIDER_FAMILY_BY_ID: Readonly<Record<string, string>> = {
   'muse-code-sdk': 'meta',
   [CODEBUDDY_PROVIDER_IDS.CHINA]: 'codebuddy',
   [CODEBUDDY_PROVIDER_IDS.INTERNATIONAL]: 'codebuddy',
+  [TRAE_CLI_PROVIDER_ID]: 'bytedance',
+  [DOUBAO_CLI_PROVIDER_ID]: 'bytedance',
 };
 
 /** Provider family is independent of model normalization. Authoritative

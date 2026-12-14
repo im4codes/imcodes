@@ -944,6 +944,8 @@
       "hermes_agent": "Hermes Agent",
       "codebuddy_china": "CodeBuddy 중국 버전",
       "codebuddy_international": "CodeBuddy 국제 버전",
+      "trae_cli": "TRAE CLI",
+      "doubao_cli": "Doubao CLI",
       "deepseek_harness": "DeepSeek Harness",
       "pi": "Pi"
     },

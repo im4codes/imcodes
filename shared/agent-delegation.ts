@@ -5,6 +5,8 @@ import { isSessionAgentType } from './agent-types.js';
 import { CODEBUDDY_PROVIDER_IDS } from './codebuddy.js';
 import { AGY_SDK_PROVIDER_ID } from './agy-agent.js';
 import { HERMES_AGENT_PROVIDER_ID } from './hermes-agent.js';
+import { TRAE_CLI_PROVIDER_ID } from './trae-cli.js';
+import { DOUBAO_CLI_PROVIDER_ID } from './doubao-cli.js';
 import { CLAUDE_CODE_CLI_SDK_AGENT_TYPE } from './agent-types.js';
 import { isValidImcodesSessionName } from './session-scope.js';
 import { isSlashControlCommandText } from './session-control-commands.js';
@@ -416,6 +418,8 @@ export const DELEGATION_REPLY_CAPABLE_AGENT_TYPES = [
   'muse-code-sdk',
   CODEBUDDY_PROVIDER_IDS.CHINA,
   CODEBUDDY_PROVIDER_IDS.INTERNATIONAL,
+  TRAE_CLI_PROVIDER_ID,
+  DOUBAO_CLI_PROVIDER_ID,
 ] as const;
 export type DelegationReplyCapableAgentType = typeof DELEGATION_REPLY_CAPABLE_AGENT_TYPES[number];
 

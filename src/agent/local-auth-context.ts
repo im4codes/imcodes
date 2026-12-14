@@ -4,6 +4,8 @@ import { join } from 'node:path';
 import { isClaudeCodeFamily, isCodexFamily } from '../../shared/agent-types.js';
 import { claudeAuthUdsEnv, checkClaudeAuthUds } from './claude-auth-uds.js';
 import { MEMORY_MCP_PROVIDER_IDS } from '../../shared/memory-ws.js';
+import { TRAE_CLI_PROVIDER_ID } from '../../shared/trae-cli.js';
+import { DOUBAO_CLI_PROVIDER_ID } from '../../shared/doubao-cli.js';
 
 /** Providers currently constructible by provider-registry.  Entries without
  * a proven local auth protocol must still return an explicit unsupported
@@ -14,6 +16,7 @@ const REGISTRY_PROVIDER_IDS = new Set([
 const EXPLICITLY_UNSUPPORTED_PROVIDER_IDS = new Set([
   'openclaw', 'agy-sdk', 'qoder-sdk', 'cursor-headless', 'opencode-sdk',
   'deepseek-harness', 'pi', 'hermes-acp', 'codebuddy-cn', 'codebuddy-international',
+  TRAE_CLI_PROVIDER_ID, DOUBAO_CLI_PROVIDER_ID,
 ]);
 
 export function isKnownLocalAuthProvider(providerId: string): boolean {

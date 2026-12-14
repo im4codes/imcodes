@@ -378,6 +378,8 @@ import {
   CODEBUDDY_PROVIDER_IDS,
   isCodeBuddyProviderId,
 } from '../../shared/codebuddy.js';
+import { TRAE_CLI_PROVIDER_ID, isTraeCliProviderId } from '../../shared/trae-cli.js';
+import { DOUBAO_CLI_PROVIDER_ID, isDoubaoCliProviderId } from '../../shared/doubao-cli.js';
 import {
   DAEMON_UPGRADE_BLOCK_REASON,
   DAEMON_UPGRADE_DEFERRAL_FIELD,
@@ -1575,7 +1577,9 @@ export function supportsTransportClear(agentType: string | undefined): boolean {
     || agentType === AGY_SDK_PROVIDER_ID
     || agentType === 'deepseek-harness'
     || agentType === 'pi'
-    || isCodeBuddyProviderId(agentType);
+    || isCodeBuddyProviderId(agentType)
+    || isTraeCliProviderId(agentType)
+    || isDoubaoCliProviderId(agentType);
 }
 
 // `/compact` is provider-dispatched, not daemon-synthesized. Provider adapters
@@ -3761,7 +3765,7 @@ async function handleStart(cmd: Record<string, unknown>, serverLink: ServerLink)
       await ensureSessionWorkingDirectory(dir);
     }
 
-    if (isClaudeCodeSdkAgentType(agentType) || agentType === 'codex-sdk' || agentType === 'copilot-sdk' || agentType === 'cursor-headless' || agentType === 'opencode-sdk' || agentType === 'kimi-sdk' || agentType === HERMES_AGENT_PROVIDER_ID || agentType === 'grok-sdk' || agentType === AGY_SDK_PROVIDER_ID || agentType === 'deepseek-harness' || agentType === 'pi' || agentType === 'muse-code-sdk') {
+    if (isClaudeCodeSdkAgentType(agentType) || agentType === 'codex-sdk' || agentType === 'copilot-sdk' || agentType === 'cursor-headless' || agentType === 'opencode-sdk' || agentType === 'kimi-sdk' || agentType === HERMES_AGENT_PROVIDER_ID || agentType === 'grok-sdk' || agentType === AGY_SDK_PROVIDER_ID || agentType === 'deepseek-harness' || agentType === 'pi' || agentType === 'muse-code-sdk' || isTraeCliProviderId(agentType) || isDoubaoCliProviderId(agentType)) {
       logger.info({ project, agentType }, 'SDK fresh session.start removing stale main-session store record');
       // The fresh session starts under the SAME name, so its predecessor's
       // durable queue must be cleared and its authority rotated first.
@@ -3779,7 +3783,7 @@ async function handleStart(cmd: Record<string, unknown>, serverLink: ServerLink)
       brainType: agentType as ProjectConfig['brainType'],
       workerTypes: [],
       label,
-      fresh: isClaudeCodeSdkAgentType(agentType) || agentType === 'codex-sdk' || agentType === 'opencode-sdk' || agentType === 'kimi-sdk' || agentType === HERMES_AGENT_PROVIDER_ID || agentType === 'grok-sdk' || agentType === AGY_SDK_PROVIDER_ID || agentType === 'muse-code-sdk' || isCodeBuddyProviderId(agentType),
+      fresh: isClaudeCodeSdkAgentType(agentType) || agentType === 'codex-sdk' || agentType === 'opencode-sdk' || agentType === 'kimi-sdk' || agentType === HERMES_AGENT_PROVIDER_ID || agentType === 'grok-sdk' || agentType === AGY_SDK_PROVIDER_ID || agentType === 'muse-code-sdk' || isCodeBuddyProviderId(agentType) || isTraeCliProviderId(agentType) || isDoubaoCliProviderId(agentType),
       extraEnv,
       ccPreset: ccPresetName,
       requestedModel,
@@ -3839,7 +3843,7 @@ async function handleStart(cmd: Record<string, unknown>, serverLink: ServerLink)
         identityPrompt,
         ...(initialTransportConfig ? { transportConfig: initialTransportConfig } : {}),
       });
-    } else if (agentType === 'opencode-sdk' || agentType === 'kimi-sdk' || agentType === HERMES_AGENT_PROVIDER_ID || agentType === 'grok-sdk' || agentType === AGY_SDK_PROVIDER_ID || agentType === 'deepseek-harness' || agentType === 'pi' || agentType === 'muse-code-sdk' || isCodeBuddyProviderId(agentType)) {
+    } else if (agentType === 'opencode-sdk' || agentType === 'kimi-sdk' || agentType === HERMES_AGENT_PROVIDER_ID || agentType === 'grok-sdk' || agentType === AGY_SDK_PROVIDER_ID || agentType === 'deepseek-harness' || agentType === 'pi' || agentType === 'muse-code-sdk' || isCodeBuddyProviderId(agentType) || isTraeCliProviderId(agentType) || isDoubaoCliProviderId(agentType)) {
       // Transport providers share the codex-sdk launch shape. DSH/Pi additionally
       // receive ccPreset so their adapters can bind the selected third-party
       // provider and model atomically before the first turn.
@@ -4136,7 +4140,7 @@ function isGenericModelSwitchAgent(agentType: string | undefined): boolean {
   return agentType === 'copilot-sdk' || agentType === 'cursor-headless' || agentType === 'opencode-sdk'
     || agentType === 'kimi-sdk' || agentType === HERMES_AGENT_PROVIDER_ID
     || agentType === 'grok-sdk' || agentType === AGY_SDK_PROVIDER_ID || agentType === 'deepseek-harness' || agentType === 'pi'
-    || agentType === 'muse-code-sdk' || isCodeBuddyProviderId(agentType);
+    || agentType === 'muse-code-sdk' || isCodeBuddyProviderId(agentType) || isTraeCliProviderId(agentType) || isDoubaoCliProviderId(agentType);
 }
 
 function isModelSwitchAgent(agentType: string | undefined): boolean {
@@ -9839,7 +9843,7 @@ async function handleSubSessionStart(cmd: Record<string, unknown>, serverLink: S
           bindExistingKey,
           ...(ccPreset ? { ccPreset } : {}),
           ...(isClaudeCodeSdkAgentType(type) ? { ccSessionId: randomUUID(), fresh: true } : {}),
-          ...(type === 'codex-sdk' || type === 'opencode-sdk' || type === 'kimi-sdk' || type === HERMES_AGENT_PROVIDER_ID || type === 'grok-sdk' || type === AGY_SDK_PROVIDER_ID || type === 'deepseek-harness' || type === 'pi' || isCodeBuddyProviderId(type) ? { fresh: true } : {}),
+          ...(type === 'codex-sdk' || type === 'opencode-sdk' || type === 'kimi-sdk' || type === HERMES_AGENT_PROVIDER_ID || type === 'grok-sdk' || type === AGY_SDK_PROVIDER_ID || type === 'deepseek-harness' || type === 'pi' || isCodeBuddyProviderId(type) || isTraeCliProviderId(type) || isDoubaoCliProviderId(type) ? { fresh: true } : {}),
           ...(effort ? { effort } : {}),
           userCreated: true,
           parentSession: parentSession || undefined,
@@ -15965,7 +15969,9 @@ async function loadTransportListModels(agentType: string, force: boolean): Promi
     || agentType === 'copilot-sdk'
     || agentType === 'cursor-headless'
     || agentType === 'muse-code-sdk'
-    || isCodeBuddyProviderId(agentType);
+    || isCodeBuddyProviderId(agentType)
+    || agentType === TRAE_CLI_PROVIDER_ID
+    || agentType === DOUBAO_CLI_PROVIDER_ID;
 
   if (!provider && force && canAutoConnectForModels) {
     try {
@@ -16071,6 +16077,13 @@ function autoConnectModelDiscoveryFailure(
 ): TransportListModelsResult {
   const base = passive.error ? { models: [] as TransportListModelsResult['models'] } : passive;
   if (failureClass === 'authentication') {
+    if (agentType === DOUBAO_CLI_PROVIDER_ID) {
+      return {
+        ...base,
+        isAuthenticated: false,
+        error: 'Doubao CLI authentication is required. Run `doubao login`, then refresh.',
+      };
+    }
     return {
       ...base,
       isAuthenticated: false,
@@ -16178,7 +16191,8 @@ async function loadPassiveTransportListModels(agentType: string): Promise<Transp
     };
   }
   if (agentType === 'cursor-headless' || agentType === 'kimi-sdk' || agentType === HERMES_AGENT_PROVIDER_ID || agentType === 'grok-sdk'
-    || agentType === 'deepseek-harness' || agentType === 'pi') {
+    || agentType === 'deepseek-harness' || agentType === 'pi'
+    || isTraeCliProviderId(agentType) || isDoubaoCliProviderId(agentType)) {
     // DeepSeek Harness resolves provider routes and model catalogues from its
     // own `~/.dsh` configuration; IM.codes advertises no static list.
     return { models: [] };

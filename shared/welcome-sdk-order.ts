@@ -1,6 +1,8 @@
 import { AGY_SDK_PROVIDER_ID } from './agy-agent.js';
 import { CODEBUDDY_PROVIDER_IDS } from './codebuddy.js';
 import { HERMES_AGENT_PROVIDER_ID } from './hermes-agent.js';
+import { TRAE_CLI_PROVIDER_ID } from './trae-cli.js';
+import { DOUBAO_CLI_PROVIDER_ID } from './doubao-cli.js';
 
 export const WELCOME_FALLBACK_PROVIDER_ID = 'opencode-sdk' as const;
 export const WELCOME_SENTINEL_FILENAME = 'welcome-session-bootstrapped.json' as const;
@@ -25,6 +27,8 @@ export const WELCOME_SDK_PROBE_ORDER = [
   'pi',
   CODEBUDDY_PROVIDER_IDS.CHINA,
   CODEBUDDY_PROVIDER_IDS.INTERNATIONAL,
+  TRAE_CLI_PROVIDER_ID,
+  DOUBAO_CLI_PROVIDER_ID,
 ] as const;
 
 export type WelcomePrimarySdkId = typeof WELCOME_SDK_PROBE_ORDER[number];

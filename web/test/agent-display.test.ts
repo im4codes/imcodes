@@ -18,6 +18,8 @@ describe('agent display helpers', () => {
     expect(formatLabel('pi7')).toBe('Pi7');
     expect(formatLabel('codebuddy-cn8')).toBe('CB8');
     expect(formatLabel('codebuddy-international9')).toBe('CB9');
+    expect(formatLabel('trae-cli10')).toBe('Tr10');
+    expect(formatLabel('doubao-cli11')).toBe('Db11');
   });
 
   it('uses short auto label prefixes for sdk session creation', () => {
@@ -33,5 +35,7 @@ describe('agent display helpers', () => {
     expect(getAutoSessionLabelPrefix('pi')).toBe('Pi');
     expect(getAutoSessionLabelPrefix('codebuddy-cn')).toBe('CB');
     expect(getAutoSessionLabelPrefix('codebuddy-international')).toBe('CB');
+    expect(getAutoSessionLabelPrefix('trae-cli')).toBe('Tr');
+    expect(getAutoSessionLabelPrefix('doubao-cli')).toBe('Db');
   });
 });

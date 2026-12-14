@@ -12,6 +12,8 @@ import type { SessionRecord } from '../../src/store/session-store.js';
 import { CODEBUDDY_PROVIDER_IDS } from '../../shared/codebuddy.js';
 import { AGY_SDK_PROVIDER_ID } from '../../shared/agy-agent.js';
 import { HERMES_AGENT_PROVIDER_ID } from '../../shared/hermes-agent.js';
+import { DOUBAO_CLI_PROVIDER_ID } from '../../shared/doubao-cli.js';
+import { TRAE_CLI_PROVIDER_ID } from '../../shared/trae-cli.js';
 
 function rec(overrides: Partial<SessionRecord>): SessionRecord {
   return {
@@ -40,6 +42,8 @@ describe('buildTransportResumeLaunchOpts', () => {
     expect(usesProviderResumeId('muse-code-sdk')).toBe(true);
     expect(usesProviderResumeId(CODEBUDDY_PROVIDER_IDS.CHINA)).toBe(true);
     expect(usesProviderResumeId(CODEBUDDY_PROVIDER_IDS.INTERNATIONAL)).toBe(true);
+    expect(usesProviderResumeId(TRAE_CLI_PROVIDER_ID)).toBe(true);
+    expect(usesProviderResumeId(DOUBAO_CLI_PROVIDER_ID)).toBe(true);
     expect(usesProviderResumeId('gemini-sdk')).toBe(false);
   });
 
@@ -59,7 +63,7 @@ describe('buildTransportResumeLaunchOpts', () => {
   });
 
   it('threads providerResumeId for directory-backed and durable transport providers', () => {
-    for (const agentType of ['cursor-headless', 'copilot-sdk', 'opencode-sdk', 'kimi-sdk', HERMES_AGENT_PROVIDER_ID, 'grok-sdk', AGY_SDK_PROVIDER_ID, 'deepseek-harness', 'pi', CODEBUDDY_PROVIDER_IDS.CHINA, CODEBUDDY_PROVIDER_IDS.INTERNATIONAL] as const) {
+    for (const agentType of ['cursor-headless', 'copilot-sdk', 'opencode-sdk', 'kimi-sdk', HERMES_AGENT_PROVIDER_ID, 'grok-sdk', AGY_SDK_PROVIDER_ID, 'deepseek-harness', 'pi', CODEBUDDY_PROVIDER_IDS.CHINA, CODEBUDDY_PROVIDER_IDS.INTERNATIONAL, TRAE_CLI_PROVIDER_ID, DOUBAO_CLI_PROVIDER_ID] as const) {
       expect(buildTransportResumeLaunchOpts(rec({ agentType, providerResumeId: 'pr-1' }))).toMatchObject({ providerResumeId: 'pr-1' });
     }
   });

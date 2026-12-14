@@ -43,7 +43,9 @@ import { parseAliasMarkers } from '@shared/alias-types.js';
 import { useMachines } from '../hooks/useMachines.js';
 import { buildMachineSendExtra } from '../util/machine-send.js';
 import { CODEBUDDY_PROVIDER_IDS } from '@shared/codebuddy.js';
+import { DOUBAO_CLI_PROVIDER_ID } from '@shared/doubao-cli.js';
 import { HERMES_AGENT_PROVIDER_ID } from '@shared/hermes-agent.js';
+import { TRAE_CLI_PROVIDER_ID } from '@shared/trae-cli.js';
 import { AGY_SDK_PROVIDER_ID } from '@shared/agy-agent.js';
 import { CLAUDE_CODE_CLI_SDK_AGENT_TYPE } from '@shared/agent-types.js';
 import { recordPerfRender } from '../perf-render-debug.js';
@@ -69,6 +71,8 @@ const TYPE_ICON: Record<string, string> = {
   pi: 'π',
   [CODEBUDDY_PROVIDER_IDS.CHINA]: '云',
   [CODEBUDDY_PROVIDER_IDS.INTERNATIONAL]: 'CB',
+  [TRAE_CLI_PROVIDER_ID]: 'T',
+  [DOUBAO_CLI_PROVIDER_ID]: '豆',
   'shell': '🐚',
   'script': '🔄',
 };

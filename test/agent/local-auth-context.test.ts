@@ -133,7 +133,7 @@ describe('provider-neutral local auth context', () => {
   });
 
   it('returns explicit unsupported contexts for every registry provider without a verified adapter', async () => {
-    const unsupported = ['openclaw', 'agy-sdk', 'qoder-sdk', 'cursor-headless', 'opencode-sdk', 'deepseek-harness', 'pi', 'hermes-acp', 'codebuddy-cn', 'codebuddy-international'];
+    const unsupported = ['openclaw', 'agy-sdk', 'qoder-sdk', 'cursor-headless', 'opencode-sdk', 'deepseek-harness', 'pi', 'hermes-acp', 'codebuddy-cn', 'codebuddy-international', 'trae-cli', 'doubao-cli'];
     for (const providerId of unsupported) {
       await expect(detectLocalAuthContext(providerId, {})).resolves.toMatchObject({
         providerId, method: 'unsupported', authenticated: false, reusable: false,

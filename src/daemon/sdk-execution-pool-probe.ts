@@ -10,6 +10,8 @@ import {
 import { AGY_FALLBACK_MODEL_IDS, AGY_NATIVE_SESSION_STATE, AGY_SDK_PROVIDER_ID } from '../../shared/agy-agent.js';
 import { AGY_USAGE_MAX_PERSISTED_AGE_MS } from '../../shared/agy-usage.js';
 import { HERMES_AGENT_PROVIDER_ID } from '../../shared/hermes-agent.js';
+import { TRAE_CLI_PROVIDER_ID } from '../../shared/trae-cli.js';
+import { DOUBAO_CLI_PROVIDER_ID } from '../../shared/doubao-cli.js';
 import { resolvePeerAuditProviderFamily } from '../../shared/peer-audit.js';
 import { QWEN_MODEL_IDS } from '../../shared/qwen-models.js';
 import {
@@ -49,6 +51,8 @@ const CANDIDATE_SDKS = [
   'qoder-sdk',
   'pi',
   HERMES_AGENT_PROVIDER_ID,
+  TRAE_CLI_PROVIDER_ID,
+  DOUBAO_CLI_PROVIDER_ID,
 ] as const;
 
 const SAFE_CONNECTED_LIST_MODELS_SDKS = new Set<string>([

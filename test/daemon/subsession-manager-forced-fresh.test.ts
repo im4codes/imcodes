@@ -195,7 +195,7 @@ describe('startSubSession — forced fresh (transport families)', () => {
 
   // openclaw included; qwen/cursor-headless/copilot-sdk/grok-sdk/agy-sdk are the
   // families the OLD code never passed `fresh` to.
-  const TRANSPORT_FAMILIES = ['qwen', 'cursor-headless', 'copilot-sdk', 'opencode-sdk', 'grok-sdk', AGY_SDK_PROVIDER_ID, 'codebuddy-cn', 'codebuddy-international', 'openclaw'] as const;
+  const TRANSPORT_FAMILIES = ['qwen', 'cursor-headless', 'copilot-sdk', 'opencode-sdk', 'grok-sdk', AGY_SDK_PROVIDER_ID, 'codebuddy-cn', 'codebuddy-international', 'trae-cli', 'doubao-cli', 'openclaw'] as const;
 
   for (const type of TRANSPORT_FAMILIES) {
     it(`${type}: fresh:true reaches launch, NO old identity / bind reaches launchTransportSession`, async () => {

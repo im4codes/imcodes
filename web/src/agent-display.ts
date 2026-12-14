@@ -21,6 +21,8 @@ const LEGACY_AUTO_LABEL_PATTERNS: Array<{ pattern: RegExp; prefix: string }> = [
   { pattern: /^muse-code-sdk(\d+)?$/i, prefix: 'Mu' },
   { pattern: /^codebuddy-cn(\d+)?$/i, prefix: 'CB' },
   { pattern: /^codebuddy-international(\d+)?$/i, prefix: 'CB' },
+  { pattern: /^trae-cli(\d+)?$/i, prefix: 'Tr' },
+  { pattern: /^doubao-cli(\d+)?$/i, prefix: 'Db' },
 ];
 
 export function getAgentBadgeLabel(agentType: string | null | undefined): string {

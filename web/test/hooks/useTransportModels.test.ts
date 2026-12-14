@@ -6,6 +6,8 @@ import { supportsDynamicTransportModels } from '../../src/hooks/useTransportMode
 import { CODEBUDDY_PROVIDER_IDS } from '@shared/codebuddy.js';
 import { AGY_SDK_PROVIDER_ID } from '@shared/agy-agent.js';
 import { HERMES_AGENT_PROVIDER_ID } from '@shared/hermes-agent.js';
+import { DOUBAO_CLI_PROVIDER_ID } from '@shared/doubao-cli.js';
+import { TRAE_CLI_PROVIDER_ID } from '@shared/trae-cli.js';
 
 /**
  * `supportsDynamicTransportModels` is the root model-selection registry for the
@@ -30,6 +32,8 @@ describe('supportsDynamicTransportModels', () => {
       'qwen',
       CODEBUDDY_PROVIDER_IDS.CHINA,
       CODEBUDDY_PROVIDER_IDS.INTERNATIONAL,
+      TRAE_CLI_PROVIDER_ID,
+      DOUBAO_CLI_PROVIDER_ID,
     ];
     for (const agentType of supported) {
       expect(supportsDynamicTransportModels(agentType), agentType).toBe(true);

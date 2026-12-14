@@ -9,7 +9,9 @@ import type {
 } from '@shared/context-types.js';
 import { AGY_FALLBACK_MODEL_IDS } from '@shared/agy-agent.js';
 import { CODEBUDDY_PROVIDER_IDS } from '@shared/codebuddy.js';
+import { DOUBAO_CLI_PROVIDER_ID } from '@shared/doubao-cli.js';
 import { HERMES_AGENT_PROVIDER_ID } from '@shared/hermes-agent.js';
+import { TRAE_CLI_PROVIDER_ID } from '@shared/trae-cli.js';
 import {
   MEMORY_MCP_DEGRADED_REASON,
   MEMORY_MCP_PROVIDER_IDS,
@@ -1115,6 +1117,8 @@ const MCP_PROVIDER_LABEL_KEY: Record<MemoryMcpProviderId, string> = {
   pi: 'sharedContext.management.mcpProviderPi',
   [CODEBUDDY_PROVIDER_IDS.CHINA]: 'session.agentType.codebuddy_china',
   [CODEBUDDY_PROVIDER_IDS.INTERNATIONAL]: 'session.agentType.codebuddy_international',
+  [TRAE_CLI_PROVIDER_ID]: 'session.agentType.trae_cli',
+  [DOUBAO_CLI_PROVIDER_ID]: 'session.agentType.doubao_cli',
 };
 
 function isManagedMcpProviderId(providerId: string): providerId is MemoryMcpProviderId {

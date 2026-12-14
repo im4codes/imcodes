@@ -68,6 +68,8 @@ import {
   isCodeBuddyProviderId,
 } from "@shared/codebuddy.js";
 import { HERMES_AGENT_PROVIDER_ID } from "@shared/hermes-agent.js";
+import { DOUBAO_CLI_PROVIDER_ID, isDoubaoCliProviderId } from "@shared/doubao-cli.js";
+import { TRAE_CLI_PROVIDER_ID, isTraeCliProviderId } from "@shared/trae-cli.js";
 import { AGY_DEFAULT_MODEL_ID, AGY_SDK_PROVIDER_ID } from "@shared/agy-agent.js";
 import { SESSION_IDENTITY_SCOPES, normalizeSessionIdentityContent } from '@shared/session-identity.js';
 import {
@@ -885,6 +887,8 @@ export function NewSessionDialog({
           || agentType === "deepseek-harness"
           || agentType === "pi"
           || isCodeBuddyProviderId(agentType)
+          || isTraeCliProviderId(agentType)
+          || isDoubaoCliProviderId(agentType)
           || agentType === "qwen") &&
         requestedModel.trim()
       ) {
@@ -973,7 +977,7 @@ export function NewSessionDialog({
   const agentFlavor =
     agentType === "claude-code" || agentType === "codex"
       ? "cli"
-      : agentType === "claude-code-sdk" || agentType === CLAUDE_CODE_CLI_SDK_AGENT_TYPE || agentType === "codex-sdk" || agentType === "qoder-sdk" || agentType === "opencode-sdk" || agentType === "grok-sdk" || agentType === "kimi-sdk" || agentType === "muse-code-sdk" || agentType === HERMES_AGENT_PROVIDER_ID || agentType === AGY_SDK_PROVIDER_ID || agentType === "deepseek-harness" || agentType === "pi" || isCodeBuddyProviderId(agentType)
+      : agentType === "claude-code-sdk" || agentType === CLAUDE_CODE_CLI_SDK_AGENT_TYPE || agentType === "codex-sdk" || agentType === "qoder-sdk" || agentType === "opencode-sdk" || agentType === "grok-sdk" || agentType === "kimi-sdk" || agentType === "muse-code-sdk" || agentType === HERMES_AGENT_PROVIDER_ID || agentType === AGY_SDK_PROVIDER_ID || agentType === "deepseek-harness" || agentType === "pi" || isCodeBuddyProviderId(agentType) || isTraeCliProviderId(agentType) || isDoubaoCliProviderId(agentType)
         ? "sdk"
         : null;
   const qwenCompatibleApiPresetSelected = agentType === "qwen" && !!selectedCcPreset;
@@ -1039,6 +1043,8 @@ export function NewSessionDialog({
     || agentType === "deepseek-harness"
     || agentType === "pi"
     || isCodeBuddyProviderId(agentType)
+    || agentType === TRAE_CLI_PROVIDER_ID
+    || agentType === DOUBAO_CLI_PROVIDER_ID
     || (agentType === "qwen" && !!selectedCcPreset);
   const modelSuggestions = useMemo(() => {
     if (CUSTOM_PROVIDER_SDK_AGENT_TYPES.has(agentType) && selectedCcPreset) {

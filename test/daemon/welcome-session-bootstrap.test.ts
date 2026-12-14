@@ -50,6 +50,8 @@ describe('welcome-session-bootstrap', () => {
       'pi',
       'codebuddy-cn',
       'codebuddy-international',
+      'trae-cli',
+      'doubao-cli',
     ]);
     expect(WELCOME_SDK_PROBE_ORDER).not.toContain(WELCOME_FALLBACK_PROVIDER_ID);
     expect(WELCOME_SDK_PROBE_ORDER).not.toContain('openclaw');
