@@ -4682,12 +4682,13 @@ export function RemoteDesktopPanel({
                 setMediaPresented(true);
               }
               const target = event.currentTarget;
-              if (target.srcObject) {
-                const width = target.videoWidth > 0 ? target.videoWidth : undefined;
-                const height = target.videoHeight > 0 ? target.videoHeight : undefined;
+              if (typeof target.requestVideoFrameCallback !== 'function'
+                && target.srcObject
+                && target.videoWidth > 0
+                && target.videoHeight > 0) {
                 clientRef.current?.noteFirstFramePresented?.(
-                  width,
-                  height,
+                  target.videoWidth,
+                  target.videoHeight,
                   mediaStreamGenerationRef.current ?? undefined,
                 );
               }

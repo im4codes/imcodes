@@ -6,7 +6,7 @@
  * and process restart, so those are tested against the real database rather
  * than a mock: the atomicity claims here are `FOR UPDATE` claims.
  */
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { randomUUID } from 'node:crypto';
 import { createDatabase, type Database } from '../src/db/client.js';
 import { runMigrations } from '../src/db/migrate.js';
@@ -29,6 +29,7 @@ import { NODE_ROLE } from '../../shared/remote-exec.js';
 import type WebSocket from 'ws';
 import type { ControlledMachineAccessRow } from '../src/share/machine-access.js';
 import { RemoteDesktopRouter, postgresRouteRegistry, type RemoteDesktopRouteRegistry } from '../src/ws/remote-desktop-router.js';
+import { MachineGroupInvalidationRuntime } from '../src/services/machine-group-invalidation.js';
 import {
   PRIVACY_REFUSAL,
   PrivacyBarrierError,
@@ -1560,5 +1561,118 @@ describe('admitAccountRouteTx single-step admission', () => {
 
     expect(legacy).toEqual({ begin: 2, commit: 2, query: 0, queryOne: 5, execute: 2 });
     expect(fast).toEqual({ begin: 1, commit: 1, query: 0, queryOne: 4, execute: 0 });
+  });
+
+  it('aborts admitAccountRoute on real PG when privacy lock waits across another connection updating machine_group_invalidation_epoch without delayed local notification', async () => {
+    const { hostId, serverId, userId } = await seedHostEndpoint();
+    // Ensure privacy row exists and epoch singleton exists.
+    await db.transaction((tx) => assertAdmissionOpenTx(tx, hostId, NOW));
+
+    let accessRevoked = false;
+    let resolveCount = 0;
+    const daemonMessages: Array<Record<string, unknown>> = [];
+    const browserMessages: Array<Record<string, unknown>> = [];
+    const sqlLog: string[] = [];
+
+    const meteredDb: Database = {
+      query: db.query.bind(db),
+      queryOne: db.queryOne.bind(db),
+      execute: db.execute.bind(db),
+      transaction: <R>(fn: (tx: Database) => Promise<R>): Promise<R> => db.transaction((realTx) => {
+        const loggedTx: Database = {
+          query: realTx.query.bind(realTx),
+          queryOne: async <T>(sql: string, params?: unknown[]): Promise<T | null> => {
+            sqlLog.push(sql);
+            return realTx.queryOne<T>(sql, params);
+          },
+          execute: async (sql: string, params?: unknown[]) => {
+            sqlLog.push(sql);
+            return realTx.execute(sql, params);
+          },
+          transaction: realTx.transaction.bind(realTx),
+        } as unknown as Database;
+        return fn(loggedTx);
+      }),
+    } as unknown as Database;
+
+    const runtime = new MachineGroupInvalidationRuntime(meteredDb, async () => {}, async () => {});
+    await runtime.start();
+
+    const router = new RemoteDesktopRouter({
+      serverId: () => serverId,
+      database: () => meteredDb,
+      daemonAvailable: () => true,
+      daemonSupportsRemoteDesktop: () => true,
+      daemonRemoteDesktopCapabilities: () => [],
+      featureEnabled: () => true,
+      daemonGeneration: () => DAEMON_GEN,
+      iceServers: () => ({ iceServers: ['stun:stun.example.test:3478'] }),
+      sendDaemon: (m) => { daemonMessages.push(m); return true; },
+      sendBrowser: (_s, m) => { browserMessages.push(m); },
+      resolveAccess: async () => {
+        resolveCount++;
+        return accessRevoked ? null : makeAccessRow(serverId, userId, hostId);
+      },
+      routeRegistry: postgresRouteRegistry,
+      audit: () => {},
+    });
+
+    // Hold the privacy row lock in an external PG connection BEFORE starting START.
+    let releasePrivacyLock!: () => void;
+    let notifyLockHeld!: () => void;
+    const lockHeld = new Promise<void>((resolve) => { notifyLockHeld = resolve; });
+    const lockReleaseGate = new Promise<void>((resolve) => { releasePrivacyLock = resolve; });
+
+    const lockHolder = db.transaction(async (tx) => {
+      await tx.queryOne(
+        `SELECT host_id FROM remote_desktop_management_privacy WHERE host_id = $1 FOR UPDATE`,
+        [hostId],
+      );
+      notifyLockHeld();
+      await lockReleaseGate;
+    });
+
+    try {
+      await lockHeld;
+      const startPromise = router.handleBrowser({} as WebSocket, userId, {
+        type: REMOTE_DESKTOP_MSG.START,
+        protocolVersion: REMOTE_DESKTOP_PROTOCOL_VERSION,
+        requestId: `req_pg_rev_${randomUUID().slice(0, 8)}`,
+      });
+      // Wait until resolveAccess ran once and admitAccountRouteTx reached lockPrivacyRowTx (blocked by lockHolder).
+      await vi.waitFor(() => expect(resolveCount).toBe(1));
+      await new Promise((resolve) => setTimeout(resolve, 60));
+
+      // Another pod commits a share revocation + increments machine_group_invalidation_epoch;
+      // local router notification / revalidateUser has NOT arrived yet!
+      await db.execute(
+        `UPDATE machine_group_invalidation_epoch SET revision = revision + 1 WHERE singleton = TRUE`,
+      );
+      accessRevoked = true;
+
+      // Release privacy lock -> admitAccountRouteTx acquires privacy lock, checks revision FOR SHARE,
+      // detects mismatch, rolls back without inserting route, re-resolves revoked access, and rejects!
+      releasePrivacyLock();
+      await lockHolder;
+      await startPromise;
+
+      expect(daemonMessages).toHaveLength(0);
+      expect(browserMessages.at(-1)).toMatchObject({
+        type: REMOTE_DESKTOP_MSG.ERROR,
+        error: REMOTE_DESKTOP_ERROR.ACCESS_DENIED,
+      });
+      const routes = await db.transaction((tx) => getHostRoutesTx(tx, hostId));
+      expect(routes).toHaveLength(0);
+
+      // Verify lock/check order inside admitAccountRouteTx: privacy FOR UPDATE -> epoch FOR SHARE (no INSERT).
+      const privacyLockIdx = sqlLog.findIndex((s) => s.includes('FROM remote_desktop_management_privacy') && s.includes('FOR UPDATE'));
+      const epochShareIdx = sqlLog.findIndex((s) => s.includes('FROM machine_group_invalidation_epoch') && s.includes('FOR SHARE'));
+      expect(privacyLockIdx).toBeGreaterThanOrEqual(0);
+      expect(epochShareIdx).toBeGreaterThan(privacyLockIdx);
+    } finally {
+      releasePrivacyLock?.();
+      await lockHolder.catch(() => {});
+      await runtime.stop();
+    }
   });
 });

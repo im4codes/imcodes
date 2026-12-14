@@ -466,6 +466,7 @@ export async function admitAccountRouteTx(tx: Database, input: {
   routeGeneration?: number;
   executionServerId?: string | null;
   now: number;
+  beforeInsertTx?: () => Promise<void>;
 }): Promise<number> {
   assertSafeTimestamp(input.now, 'route_time');
   if (input.routeGeneration !== undefined
@@ -473,6 +474,7 @@ export async function admitAccountRouteTx(tx: Database, input: {
     throw new Error('invalid_route_generation');
   }
   await lockOpenHostGateAndCheckLimitTx(tx, input.hostId, input.now);
+  await input.beforeInsertTx?.();
   const row = input.routeGeneration !== undefined
     ? await tx.queryOne<{ route_generation: number }>(
       `INSERT INTO remote_desktop_host_routes (

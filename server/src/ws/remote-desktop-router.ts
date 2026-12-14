@@ -215,6 +215,15 @@ class AccountAdmissionStaleError extends Error {
   }
 }
 
+function isAccountAccessExpired(access: ControlledMachineAccessRow | null, now: number): boolean {
+  if (!access) return true;
+  return access.access_role !== 'owner'
+    && access.access_expires_at !== null
+    && (typeof access.access_expires_at !== 'number'
+      || !Number.isSafeInteger(access.access_expires_at)
+      || access.access_expires_at <= now);
+}
+
 export const postgresRouteRegistry: RemoteDesktopRouteRegistry = {
   reserve: (db, input) => db.transaction(async (tx) => {
     const hostId = await resolveHostIdForServer(tx, input.serverId);
@@ -247,12 +256,6 @@ export const postgresRouteRegistry: RemoteDesktopRouteRegistry = {
   admitAccountRoute: (db, input) => {
     const checkRevision = hasMachineGroupInvalidationRuntime(db) ? input.expectedGroupRevision : undefined;
     return db.transaction(async (tx) => {
-      if (checkRevision !== undefined) {
-        const currentRevision = await readMachineGroupInvalidationRevisionTx(tx);
-        if (currentRevision !== checkRevision) {
-          throw new AccountAdmissionStaleError();
-        }
-      }
       const hostId = await resolveHostIdForServer(tx, input.serverId);
       if (!hostId) throw new Error('remote_desktop_host_unmapped');
       const routeGeneration = await admitAccountRouteTx(tx, {
@@ -261,6 +264,14 @@ export const postgresRouteRegistry: RemoteDesktopRouteRegistry = {
         routeGeneration: input.routeGeneration,
         executionServerId: input.serverId,
         now: input.now,
+        // Check revision AFTER acquiring the privacy row lock (with FOR SHARE)
+        // so cross-pod revokes landing while waiting on privacy lock abort this TX.
+        beforeInsertTx: checkRevision === undefined ? undefined : async () => {
+          const currentRevision = await readMachineGroupInvalidationRevisionTx(tx);
+          if (currentRevision !== checkRevision) {
+            throw new AccountAdmissionStaleError();
+          }
+        },
       });
       return {
         hostId,
@@ -1956,9 +1967,15 @@ export class RemoteDesktopRouter {
         const hardIceExpiry = iceAuthority.credentialExpiresAt === undefined
           ? Number.MAX_SAFE_INTEGER
           : iceAuthority.credentialExpiresAt - TURN_SERVICE_DEFAULTS.CREDENTIAL_EXPIRY_SAFETY_MS;
+        const hardAccessExpiry = snapshot.access!.access_role !== 'owner'
+          && typeof snapshot.access!.access_expires_at === 'number'
+          && Number.isSafeInteger(snapshot.access!.access_expires_at)
+          ? snapshot.access!.access_expires_at
+          : Number.MAX_SAFE_INTEGER;
         const expiresAt = Math.min(
           authorizedAt + REMOTE_DESKTOP_LIMITS.ABSOLUTE_LIFETIME_MS,
           hardIceExpiry,
+          hardAccessExpiry,
         );
         if (expiresAt <= authorizedAt) {
           this.reject(socket, start.requestId, REMOTE_DESKTOP_ERROR.AUTHORITY_EXPIRED, true);
@@ -1979,6 +1996,12 @@ export class RemoteDesktopRouter {
             continue;
           }
           customRouteGeneration = allocated;
+        }
+        const preAdmitNow = this.now();
+        if (isAccountAccessExpired(snapshot.access, preAdmitNow)
+          || (snapshot.access?.node_role === NODE_ROLE.CONTROLLED && !machineGroupInvalidationReady(db))) {
+          this.reject(socket, start.requestId, REMOTE_DESKTOP_ERROR.ACCESS_DENIED, false);
+          return;
         }
         const attemptSessionId = mintOpaque();
         const attemptCapability = this.deriveCapability(start.requestId, attemptSessionId);
@@ -2011,6 +2034,16 @@ export class RemoteDesktopRouter {
           continue;
         }
         const releaseNow = this.now();
+        if ((snapshot.access?.node_role === NODE_ROLE.CONTROLLED && !machineGroupInvalidationReady(db))
+          || isAccountAccessExpired(snapshot.access, releaseNow)) {
+          await this.routeRegistry.close(db, {
+            ...registryIdentity,
+            routeId: attemptSessionId,
+            now: releaseNow,
+          }).catch(() => {});
+          this.reject(socket, start.requestId, REMOTE_DESKTOP_ERROR.ACCESS_DENIED, false);
+          return;
+        }
         if (generation !== this.hooks.daemonGeneration()
           || !this.hooks.daemonAvailable()
           || !this.hooks.daemonSupportsRemoteDesktop()) {
@@ -2245,15 +2278,21 @@ export class RemoteDesktopRouter {
     if (this.routesBySession.get(sessionId) !== route) return;
     const terminalReason = await this.revalidationFailure(snapshot.access);
     if (terminalReason) { this.failRoute(route, terminalReason, true); return; }
-    // Re-check route ownership after async presence (revalidationFailure) await.
+    // Re-check route ownership, controlled runtime readiness, share expiry, daemon and lifetime after async presence wait.
     if (this.routesBySession.get(sessionId) !== route) return;
+    const legacyReleaseNow = this.now();
+    if ((snapshot.access?.node_role === NODE_ROLE.CONTROLLED && !machineGroupInvalidationReady(db))
+      || isAccountAccessExpired(snapshot.access, legacyReleaseNow)) {
+      this.failRoute(route, REMOTE_DESKTOP_TERMINAL_REASON.AUTHORITY_REVOKED, true);
+      return;
+    }
     if (generation !== this.hooks.daemonGeneration()
       || !this.hooks.daemonAvailable()
       || !this.hooks.daemonSupportsRemoteDesktop()) {
       this.failRoute(route, REMOTE_DESKTOP_TERMINAL_REASON.DAEMON_REPLACED, false);
       return;
     }
-    if (route.expiresAt <= this.now()) {
+    if (route.expiresAt <= legacyReleaseNow) {
       this.failRoute(route, REMOTE_DESKTOP_TERMINAL_REASON.AUTHORITY_EXPIRED, true);
       return;
     }
@@ -2525,11 +2564,7 @@ export class RemoteDesktopRouter {
     // daemon those three facts are instead proven live — it advertises the
     // remote-desktop capability only on win32 with the worker installed, which
     // `daemonSupportsRemoteDesktop()` checks before and after this admission.
-    if (access.access_role !== 'owner'
-      && access.access_expires_at !== null
-      && (typeof access.access_expires_at !== 'number'
-        || !Number.isSafeInteger(access.access_expires_at)
-        || access.access_expires_at <= now)) {
+    if (isAccountAccessExpired(access, now)) {
       return 'denied';
     }
     if (controlledNode && !access.exec_enabled) return 'exec_disabled';

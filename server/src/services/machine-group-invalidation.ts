@@ -27,7 +27,9 @@ export function hasMachineGroupInvalidationRuntime(db: Database | null): boolean
 }
 
 export async function readMachineGroupInvalidationRevisionTx(tx: Database): Promise<number> {
-  const row = await tx.queryOne<{ revision: number }>('SELECT revision FROM machine_group_invalidation_epoch WHERE singleton = TRUE');
+  // Share-lock the singleton epoch row AFTER taking the privacy row lock so an
+  // in-flight group/share revoke cannot stay invisible behind an uncontended read.
+  const row = await tx.queryOne<{ revision: number }>('SELECT revision FROM machine_group_invalidation_epoch WHERE singleton = TRUE FOR SHARE');
   if (!row) throw new Error(POLICY.UNAVAILABLE);
   return row.revision;
 }

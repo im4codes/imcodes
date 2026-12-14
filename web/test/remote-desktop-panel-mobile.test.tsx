@@ -3697,6 +3697,13 @@ describe('RemoteDesktopPanel mobile gestures', () => {
     });
     const rendered = await renderPanel();
     expect(requestFrame).toHaveBeenCalledTimes(1);
+    noteFirstFramePresented.mockClear();
+    const video = rendered.container.querySelector('video')!;
+    Object.defineProperty(video, 'srcObject', { configurable: true, value: {} });
+    act(() => {
+      video.dispatchEvent(new Event('loadeddata'));
+    });
+    expect(noteFirstFramePresented).not.toHaveBeenCalled();
     act(() => presentedCallback?.(0, {} as VideoFrameCallbackMetadata));
     expect(noteFirstFramePresented).toHaveBeenCalledWith(1920, 1080, undefined);
     expect(acknowledgePresentedFrame).toHaveBeenCalledWith(1920, 1080);
@@ -3706,6 +3713,33 @@ describe('RemoteDesktopPanel mobile gestures', () => {
     getContext.mockRestore();
     delete (HTMLVideoElement.prototype as Partial<HTMLVideoElement>).requestVideoFrameCallback;
     delete (HTMLVideoElement.prototype as Partial<HTMLVideoElement>).cancelVideoFrameCallback;
+  });
+
+  it('falls back to loadeddata for firstFrameMs only when requestVideoFrameCallback is unavailable and video dimensions are positive', async () => {
+    delete (HTMLVideoElement.prototype as Partial<HTMLVideoElement>).requestVideoFrameCallback;
+    const rendered = await renderPanel();
+    noteFirstFramePresented.mockClear();
+    const video = rendered.container.querySelector('video')!;
+    Object.defineProperties(video, {
+      srcObject: { configurable: true, value: {} },
+      videoWidth: { configurable: true, value: 0 },
+      videoHeight: { configurable: true, value: 0 },
+    });
+    act(() => {
+      video.dispatchEvent(new Event('loadeddata'));
+    });
+    expect(noteFirstFramePresented).not.toHaveBeenCalled();
+
+    Object.defineProperties(video, {
+      videoWidth: { configurable: true, value: 1920 },
+      videoHeight: { configurable: true, value: 1080 },
+    });
+    act(() => {
+      video.dispatchEvent(new Event('loadeddata'));
+    });
+    expect(noteFirstFramePresented).toHaveBeenCalledTimes(1);
+    expect(noteFirstFramePresented).toHaveBeenCalledWith(1920, 1080, undefined);
+    rendered.unmount();
   });
 
   it('releases all remote input when the panel loses browser focus', async () => {

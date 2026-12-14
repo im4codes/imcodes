@@ -5499,6 +5499,12 @@ describe('remote desktop transport traffic', () => {
       expect(client.noteFirstFramePresented(1920, 1080, 0)).toBe(false);
       expect(lastSnapshot?.connectTimings?.firstFrameMs).toBeUndefined();
 
+      // Zero/non-positive dimensions must NEVER lock firstFrameMs.
+      expect(client.noteFirstFramePresented(0, 0, 1)).toBe(false);
+      expect(client.noteFirstFramePresented(1920, 0, 1)).toBe(false);
+      expect(client.noteFirstFramePresented(0, 1080, 1)).toBe(false);
+      expect(lastSnapshot?.connectTimings?.firstFrameMs).toBeUndefined();
+
       // First valid painted frame arrives at t=10_180 BEFORE any DataChannel is open or DISPLAY_TOPOLOGY arrives!
       now = 10_180;
       expect(client.noteFirstFramePresented(1920, 1080, 1)).toBe(true);

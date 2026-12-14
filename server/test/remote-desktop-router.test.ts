@@ -3774,4 +3774,220 @@ describe('RemoteDesktopRouter fast admitAccountRoute path', () => {
     expect(fastWithRt.begin).toBeLessThan(legacyWithRt.begin);
     expect(fastWithRt.queryOne + fastWithRt.execute).toBeLessThan(legacyWithRt.queryOne + legacyWithRt.execute);
   });
+
+  it('rejects expired participant authorization across async presence, fast admitAccountRoute, and legacy activate using fake clock', async () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(1_000);
+      const participantAccess = (): ControlledMachineAccessRow => ({
+        ...validAccess(Date.now()),
+        ...GRANTED_PARTICIPANT,
+        access_expires_at: 1_100,
+      });
+
+      // 1. Fast path: participant is valid at t=1000, expires at t=1100, admit finishes at t=1200 -> closes DB row, ZERO PREPARE!
+      let closedInFast = 0;
+      const fastDaemon: Array<Record<string, unknown>> = [];
+      const fastBrowser: Array<Record<string, unknown>> = [];
+      const fastRouter = new RemoteDesktopRouter({
+        serverId: () => 'controlled-win',
+        database: () => ({}) as Database,
+        daemonAvailable: () => true,
+        daemonSupportsRemoteDesktop: () => true,
+        daemonRemoteDesktopCapabilities: () => [],
+        featureEnabled: () => true,
+        daemonGeneration: () => 7,
+        iceServers: () => ({ iceServers: ['stun:stun.example.test:3478'] }),
+        sendDaemon: (m) => { fastDaemon.push(m); return true; },
+        sendBrowser: (_s, m) => { fastBrowser.push(m); },
+        resolveAccess: async () => participantAccess(),
+        routeRegistry: {
+          admitAccountRoute: async () => {
+            vi.setSystemTime(1_200);
+            return {
+              hostId: 'host-exp-1',
+              routeGeneration: 81,
+              authority: { actorSource: REMOTE_DESKTOP_ACTOR_SOURCE.ACCOUNT },
+            };
+          },
+          reserve: async () => { throw new Error('unexpected reserve'); },
+          activate: async () => { throw new Error('unexpected activate'); },
+          close: async () => { closedInFast++; },
+        },
+        audit: () => {},
+      });
+
+      await fastRouter.handleBrowser({} as WebSocket, 'participant-exp', start);
+      expect(closedInFast).toBe(1);
+      expect(fastDaemon).toHaveLength(0);
+      expect(fastBrowser.at(-1)).toMatchObject({
+        type: REMOTE_DESKTOP_MSG.ERROR,
+        error: REMOTE_DESKTOP_ERROR.ACCESS_DENIED,
+      });
+      expect(fastRouter.stats().active).toBe(0);
+
+      // 2. Fast path across async presence wait -> advance clock past 1100 during presence -> never calls admitAccountRoute!
+      vi.setSystemTime(1_000);
+      let fastAdmitCalled = 0;
+      const presDaemon: Array<Record<string, unknown>> = [];
+      const presBrowser: Array<Record<string, unknown>> = [];
+      const presRouter = new RemoteDesktopRouter({
+        serverId: () => 'controlled-win',
+        database: () => ({}) as Database,
+        daemonAvailable: () => true,
+        daemonSupportsRemoteDesktop: () => true,
+        daemonRemoteDesktopCapabilities: () => [],
+        featureEnabled: () => true,
+        daemonGeneration: () => 7,
+        iceServers: () => ({ iceServers: ['stun:stun.example.test:3478'] }),
+        sendDaemon: (m) => { presDaemon.push(m); return true; },
+        sendBrowser: (_s, m) => { presBrowser.push(m); },
+        resolveAccess: async () => participantAccess(),
+        routeRegistry: {
+          admitAccountRoute: async () => {
+            fastAdmitCalled++;
+            return { hostId: 'host-exp-2', routeGeneration: 82, authority: { actorSource: REMOTE_DESKTOP_ACTOR_SOURCE.ACCOUNT } };
+          },
+          reserve: async () => { throw new Error('unexpected'); },
+          activate: async () => { throw new Error('unexpected'); },
+          close: async () => {},
+        },
+        audit: () => {},
+      });
+      const presSpy = vi.spyOn(enterpriseHost, 'getPresenceRouteStore').mockReturnValue({
+        recordLease: async () => {},
+        clearLease: async () => {},
+        getRoute: async () => {
+          vi.setSystemTime(1_200);
+          return null;
+        },
+      });
+      try {
+        await presRouter.handleBrowser({} as WebSocket, 'participant-exp', start);
+        expect(fastAdmitCalled).toBe(0);
+        expect(presDaemon).toHaveLength(0);
+        expect(presBrowser.at(-1)).toMatchObject({
+          type: REMOTE_DESKTOP_MSG.ERROR,
+          error: REMOTE_DESKTOP_ERROR.ACCESS_DENIED,
+        });
+      } finally {
+        presSpy.mockRestore();
+      }
+
+      // 3. Legacy reserve/activate path: clock expires during final revalidationFailure presence await -> failRoute(AUTHORITY_REVOKED), ZERO PREPARE!
+      vi.setSystemTime(1_000);
+      const legacyDaemon: Array<Record<string, unknown>> = [];
+      const legacyBrowser: Array<Record<string, unknown>> = [];
+      let legacyActivateDone = false;
+      const legacyRouter = new RemoteDesktopRouter({
+        serverId: () => 'controlled-win',
+        database: () => ({}) as Database,
+        daemonAvailable: () => true,
+        daemonSupportsRemoteDesktop: () => true,
+        daemonRemoteDesktopCapabilities: () => [],
+        featureEnabled: () => true,
+        daemonGeneration: () => 7,
+        allocateRouteGeneration: async () => 83,
+        iceServers: () => ({ iceServers: ['stun:stun.example.test:3478'] }),
+        sendDaemon: (m) => { legacyDaemon.push(m); return true; },
+        sendBrowser: (_s, m) => { legacyBrowser.push(m); },
+        resolveAccess: async () => participantAccess(),
+        routeRegistry: {
+          reserve: async (_db, i) => ({
+            hostId: 'host-exp-3',
+            routeGeneration: i.routeGeneration,
+            authority: { actorSource: REMOTE_DESKTOP_ACTOR_SOURCE.ACCOUNT },
+          }),
+          activate: async () => { legacyActivateDone = true; },
+          close: async () => {},
+        },
+        audit: () => {},
+      });
+      const legacyPresSpy = vi.spyOn(enterpriseHost, 'getPresenceRouteStore').mockReturnValue({
+        recordLease: async () => {},
+        clearLease: async () => {},
+        getRoute: async () => {
+          if (legacyActivateDone) {
+            vi.setSystemTime(1_200);
+          }
+          return null;
+        },
+      });
+      try {
+        await legacyRouter.handleBrowser({} as WebSocket, 'participant-exp', start);
+        expect(legacyDaemon.filter((m) => m.type === REMOTE_DESKTOP_MSG.PREPARE)).toHaveLength(0);
+        expect(legacyBrowser.at(-1)).toMatchObject({
+          type: REMOTE_DESKTOP_MSG.TERMINAL,
+          reason: REMOTE_DESKTOP_TERMINAL_REASON.AUTHORITY_REVOKED,
+        });
+        expect(legacyRouter.stats().active).toBe(0);
+      } finally {
+        legacyPresSpy.mockRestore();
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('closes DB route and rejects fail-closed if controlled-node invalidation runtime stops or loses readiness during admitAccountRoute', async () => {
+    const db = {
+      query: async () => [],
+      queryOne: async <T>(sql: string): Promise<T | null> => {
+        if (sql.includes('FROM machine_group_invalidation_epoch')) {
+          return { revision: 15 } as unknown as T;
+        }
+        return null;
+      },
+      execute: async () => ({ changes: 1 }),
+      transaction: async <R>(fn: (tx: Database) => Promise<R>): Promise<R> => fn(db),
+    } as unknown as Database;
+
+    const runtime = new MachineGroupInvalidationRuntime(db, async () => {}, async () => {});
+    await runtime.start();
+    let closedCount = 0;
+    const daemonMessages: Array<Record<string, unknown>> = [];
+    const browserMessages: Array<Record<string, unknown>> = [];
+
+    const router = new RemoteDesktopRouter({
+      serverId: () => 'controlled-win',
+      database: () => db,
+      daemonAvailable: () => true,
+      daemonSupportsRemoteDesktop: () => true,
+      daemonRemoteDesktopCapabilities: () => [],
+      featureEnabled: () => true,
+      daemonGeneration: () => 7,
+      iceServers: () => ({ iceServers: ['stun:stun.example.test:3478'] }),
+      sendDaemon: (m) => { daemonMessages.push(m); return true; },
+      sendBrowser: (_s, m) => { browserMessages.push(m); },
+      resolveAccess: async () => validAccess(),
+      routeRegistry: {
+        admitAccountRoute: async () => {
+          // Runtime loses readiness/stops while admitAccountRoute awaits PG.
+          await runtime.stop();
+          return {
+            hostId: 'host-rt-1',
+            routeGeneration: 91,
+            authority: { actorSource: REMOTE_DESKTOP_ACTOR_SOURCE.ACCOUNT },
+          };
+        },
+        reserve: async () => { throw new Error('unexpected'); },
+        activate: async () => { throw new Error('unexpected'); },
+        close: async () => { closedCount++; },
+      },
+      audit: () => {},
+    });
+
+    try {
+      await router.handleBrowser({} as WebSocket, 'owner-user', start);
+      expect(closedCount).toBe(1);
+      expect(daemonMessages).toHaveLength(0);
+      expect(browserMessages.at(-1)).toMatchObject({
+        type: REMOTE_DESKTOP_MSG.ERROR,
+        error: REMOTE_DESKTOP_ERROR.ACCESS_DENIED,
+      });
+      expect(router.stats().active).toBe(0);
+    } finally {
+      await runtime.stop();
+    }
+  });
 });

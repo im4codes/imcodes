@@ -52,8 +52,8 @@ interface RemoteDesktopConnectionClient {
   setAudioEnabled?(enabled: boolean): boolean;
   requestRemoteClipboard(): Promise<string | null>;
   noteFirstFramePresented?(
-    frameWidth?: number,
-    frameHeight?: number,
+    frameWidth: number,
+    frameHeight: number,
     streamGeneration?: number,
   ): boolean;
   acknowledgePresentedFrame(frameWidth: number, frameHeight: number): boolean;
