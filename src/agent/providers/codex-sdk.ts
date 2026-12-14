@@ -3111,13 +3111,19 @@ export class CodexSdkProvider implements TransportProvider {
         throw new Error(`Preset provider "${p.providerId}" uses OpenAI Compatible (/chat/completions), which is not supported by Codex. Choose an OpenAI Responses (/responses) or Anthropic Compatible preset instead.`);
       }
       if (p?.providerId && p?.baseUrl) {
-        const contextWindow = resolveCodexPresetContextWindow(p, env) ?? existing?.contextWindow;
-        const models = p.models?.length ? p.models : existing?.models;
-        const codexToolMode = normalizeCcPresetCodexToolMode(p.codexToolMode) ?? existing?.codexToolMode;
-        const codexSupportsSearchTool = normalizeCcPresetCodexSupportsSearchTool(p.codexSupportsSearchTool)
-          ?? existing?.codexSupportsSearchTool;
+        const {
+          codexToolMode: rawToolMode,
+          codexSupportsSearchTool: rawSupportsSearchTool,
+          contextWindow: _rawContextWindow,
+          models: _rawModels,
+          ...rest
+        } = p;
+        const contextWindow = resolveCodexPresetContextWindow(p, env);
+        const models = p.models?.length ? p.models : undefined;
+        const codexToolMode = normalizeCcPresetCodexToolMode(rawToolMode);
+        const codexSupportsSearchTool = normalizeCcPresetCodexSupportsSearchTool(rawSupportsSearchTool);
         return {
-          ...p,
+          ...rest,
           ...(contextWindow !== undefined ? { contextWindow } : {}),
           ...(models?.length ? { models } : {}),
           ...(codexToolMode ? { codexToolMode } : {}),
@@ -3128,20 +3134,33 @@ export class CodexSdkProvider implements TransportProvider {
     const rawBaseUrl = env['OPENAI_BASE_URL']?.trim() || env['CODEX_BASE_URL']?.trim() || env['ANTHROPIC_BASE_URL']?.trim();
     if (rawBaseUrl) {
       const cleanedBaseUrl = normalizeCcPresetBaseUrlForProtocol(rawBaseUrl, 'openai_responses') || rawBaseUrl;
+      const normalizedBaseUrl = normalizeCodexBaseUrl(cleanedBaseUrl);
       const apiKey = env['OPENAI_API_KEY']?.trim() || env['CODEX_API_KEY']?.trim() || env['ANTHROPIC_API_KEY']?.trim() || env['ANTHROPIC_AUTH_TOKEN']?.trim();
       const presetName = env['IMCODES_CC_PRESET']?.trim();
-      const providerId = presetName ? normalizeCodexProviderId(presetName) : (existing?.providerId ?? 'custom');
-      const contextWindow = envContextWindow ?? existing?.contextWindow;
+      const sameExistingProvider = !!existing
+        && normalizeCodexBaseUrl(existing.baseUrl) === normalizedBaseUrl
+        && (!presetName || normalizeCodexProviderId(presetName) === existing.providerId);
+      const providerId = presetName
+        ? normalizeCodexProviderId(presetName)
+        : (sameExistingProvider ? existing.providerId : 'custom');
+      const contextWindow = envContextWindow ?? (sameExistingProvider ? existing?.contextWindow : undefined);
+      const existingModels = sameExistingProvider && existing?.models?.length ? existing.models : undefined;
+      const existingToolMode = sameExistingProvider
+        ? normalizeCcPresetCodexToolMode(existing?.codexToolMode)
+        : undefined;
+      const existingSupportsSearchTool = sameExistingProvider
+        ? normalizeCcPresetCodexSupportsSearchTool(existing?.codexSupportsSearchTool)
+        : undefined;
       return {
         providerId,
-        baseUrl: normalizeCodexBaseUrl(cleanedBaseUrl),
+        baseUrl: normalizedBaseUrl,
         ...(apiKey ? { apiKey } : {}),
         wireApi: 'responses',
         ...(contextWindow !== undefined ? { contextWindow } : {}),
-        ...(existing?.models?.length ? { models: existing.models } : {}),
-        ...(existing?.codexToolMode ? { codexToolMode: existing.codexToolMode } : {}),
-        ...(existing?.codexSupportsSearchTool !== undefined
-          ? { codexSupportsSearchTool: existing.codexSupportsSearchTool }
+        ...(existingModels ? { models: existingModels } : {}),
+        ...(existingToolMode ? { codexToolMode: existingToolMode } : {}),
+        ...(existingSupportsSearchTool !== undefined
+          ? { codexSupportsSearchTool: existingSupportsSearchTool }
           : {}),
       };
     }

@@ -1638,6 +1638,19 @@ experimental_bearer_token = "sk-slash-1"
       expect(shouldGenerateCodexPresetCatalog({ models: ['gpt-6-luna'], codexToolMode: 'direct' })).toBe(true);
       expect(shouldGenerateCodexPresetCatalog({ models: ['gpt-6-luna'], codexSupportsSearchTool: false })).toBe(true);
       expect(shouldGenerateCodexPresetCatalog({ models: ['gpt-6-luna'], codexSupportsSearchTool: true })).toBe(true);
+      expect(shouldGenerateCodexPresetCatalog({ models: ['gpt-6-luna'], codexSupportsSearchTool: 'true' as any })).toBe(false);
+      expect(shouldGenerateCodexPresetCatalog({ models: ['gpt-6-luna'], codexToolMode: 'bogus' as any })).toBe(false);
+      const invalidFlagCatalogPath = ensureCodexPresetCatalogFileSync({
+        models: ['model-a'],
+        codexToolMode: 'bogus' as any,
+        codexSupportsSearchTool: 'true' as any,
+      });
+      expect(invalidFlagCatalogPath).toBeTruthy();
+      expect(JSON.parse(readFileSync(invalidFlagCatalogPath!, 'utf8')).models[0]).toMatchObject({
+        slug: 'model-a',
+        tool_mode: 'direct',
+        supports_search_tool: false,
+      });
       expect(shouldGenerateCodexPresetCatalog({ models: ['sc117-qwen4-27b'] })).toBe(true);
       // Custom Codex-prefixed slugs without contextWindow/codexToolMode must NOT be misclassified as built-in models
       expect(shouldGenerateCodexPresetCatalog({ models: ['codex-team-model'] })).toBe(true);

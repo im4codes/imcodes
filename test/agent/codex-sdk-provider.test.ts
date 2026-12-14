@@ -9737,4 +9737,275 @@ describe('CodexSdkProvider normalChannel startup serialization', () => {
       rmSync(rogueHome, { recursive: true, force: true });
     }
   });
+
+  it('does not leak stale codexSupportsSearchTool or raw invalid values across bindExistingKey/rebind while preserving same-provider incremental env resume', async () => {
+    const { mkdtempSync, readFileSync, rmSync } = await import('node:fs');
+    const { join } = await import('node:path');
+    const { tmpdir } = await import('node:os');
+    const tempHome = mkdtempSync(join(tmpdir(), 'codex-sdk-rebind-'));
+    vi.stubEnv(IMCODES_HOME_ENV, tempHome);
+    const provider = createCodexProvider();
+    try {
+      await provider.connect({ binaryPath: 'codex' });
+      const routeId = 'route-rebind-search';
+
+      // 1) Initial session with provider A (codexSupportsSearchTool: true)
+      await provider.createSession({
+        sessionKey: routeId,
+        cwd: '/tmp/project',
+        agentId: 'sc117-qwen-a',
+        settings: {
+          codexModelProvider: {
+            providerId: 'prov_a',
+            baseUrl: 'https://a.example.com/v1',
+            wireApi: 'responses',
+            models: ['sc117-qwen-a'],
+            contextWindow: 400_000,
+            codexToolMode: 'direct',
+            codexSupportsSearchTool: true,
+          },
+        },
+      });
+      await provider.send(routeId, 'turn 1');
+      const child = childProcessMock.children.at(-1)!;
+      const cfg1 = child.requests.filter((r) => r.method === 'thread/start').at(-1)?.params?.config as Record<string, any>;
+      expect(JSON.parse(readFileSync(cfg1.model_catalog_json, 'utf8')).models[0]).toMatchObject({
+        slug: 'sc117-qwen-a',
+        supports_search_tool: true,
+      });
+      child.emits({
+        method: 'turn/completed',
+        params: { threadId: 'thread-1', turn: { id: 'turn-1', status: 'completed', error: null } },
+      });
+
+      // 2) Rebind same route with updated provider A omitting codexSupportsSearchTool -> must revert to false
+      await provider.createSession({
+        sessionKey: 'logical-rebind-1',
+        bindExistingKey: routeId,
+        skipCreate: true,
+        cwd: '/tmp/project',
+        agentId: 'sc117-qwen-a',
+        settings: {
+          codexModelProvider: {
+            providerId: 'prov_a',
+            baseUrl: 'https://a.example.com/v1',
+            wireApi: 'responses',
+            models: ['sc117-qwen-a'],
+          },
+        },
+      });
+      await provider.send(routeId, 'turn 2');
+      const cfg2 = child.requests.filter((r) => r.method === 'thread/resume').at(-1)?.params?.config as Record<string, any>;
+      expect(cfg2.model_context_window).toBe(258_400);
+      expect(JSON.parse(readFileSync(cfg2.model_catalog_json, 'utf8')).models[0]).toMatchObject({
+        slug: 'sc117-qwen-a',
+        tool_mode: 'direct',
+        supports_search_tool: false,
+      });
+      child.emits({
+        method: 'turn/completed',
+        params: { threadId: 'thread-1', turn: { id: 'turn-2', status: 'completed', error: null } },
+      });
+
+      // 3) Re-enable true, then rebind to provider B omitting it, and then provider B with non-boolean 'true' -> both false
+      await provider.createSession({
+        sessionKey: 'logical-rebind-2',
+        bindExistingKey: routeId,
+        skipCreate: true,
+        cwd: '/tmp/project',
+        agentId: 'sc117-qwen-a',
+        settings: {
+          codexModelProvider: {
+            providerId: 'prov_a',
+            baseUrl: 'https://a.example.com/v1',
+            wireApi: 'responses',
+            models: ['sc117-qwen-a'],
+            codexSupportsSearchTool: true,
+          },
+        },
+      });
+      await provider.createSession({
+        sessionKey: 'logical-rebind-3',
+        bindExistingKey: routeId,
+        skipCreate: true,
+        cwd: '/tmp/project',
+        agentId: 'sc117-qwen-b',
+        settings: {
+          codexModelProvider: {
+            providerId: 'prov_b',
+            baseUrl: 'https://b.example.com/v1',
+            wireApi: 'responses',
+            models: ['sc117-qwen-b'],
+          },
+        },
+      });
+      await provider.send(routeId, 'turn 3');
+      const cfg3 = child.requests.filter((r) => r.method === 'thread/resume').at(-1)?.params?.config as Record<string, any>;
+      expect(JSON.parse(readFileSync(cfg3.model_catalog_json, 'utf8')).models[0]).toMatchObject({
+        slug: 'sc117-qwen-b',
+        supports_search_tool: false,
+      });
+      child.emits({
+        method: 'turn/completed',
+        params: { threadId: 'thread-1', turn: { id: 'turn-3', status: 'completed', error: null } },
+      });
+
+      await provider.createSession({
+        sessionKey: 'logical-rebind-invalid',
+        bindExistingKey: routeId,
+        skipCreate: true,
+        cwd: '/tmp/project',
+        agentId: 'sc117-qwen-b',
+        settings: {
+          codexModelProvider: {
+            providerId: 'prov_b',
+            baseUrl: 'https://b.example.com/v1',
+            wireApi: 'responses',
+            models: ['sc117-qwen-b'],
+            codexSupportsSearchTool: 'true' as any,
+            codexToolMode: 'bogus' as any,
+          },
+        },
+      });
+      await provider.send(routeId, 'turn 4');
+      const cfg4 = child.requests.filter((r) => r.method === 'thread/resume').at(-1)?.params?.config as Record<string, any>;
+      expect(JSON.parse(readFileSync(cfg4.model_catalog_json, 'utf8')).models[0]).toMatchObject({
+        slug: 'sc117-qwen-b',
+        tool_mode: 'direct',
+        supports_search_tool: false,
+      });
+      child.emits({
+        method: 'turn/completed',
+        params: { threadId: 'thread-1', turn: { id: 'turn-4', status: 'completed', error: null } },
+      });
+
+      // 4) Explicit false after true on the same route -> false; built-in gpt-6-luna with non-boolean 'true' preserves native catalog
+      await provider.createSession({
+        sessionKey: 'logical-rebind-optin-again',
+        bindExistingKey: routeId,
+        skipCreate: true,
+        cwd: '/tmp/project',
+        agentId: 'sc117-qwen-a',
+        settings: {
+          codexModelProvider: {
+            providerId: 'prov_a',
+            baseUrl: 'https://a.example.com/v1',
+            wireApi: 'responses',
+            models: ['sc117-qwen-a'],
+            codexSupportsSearchTool: true,
+          },
+        },
+      });
+      await provider.createSession({
+        sessionKey: 'logical-rebind-explicit-false',
+        bindExistingKey: routeId,
+        skipCreate: true,
+        cwd: '/tmp/project',
+        agentId: 'sc117-qwen-a',
+        settings: {
+          codexModelProvider: {
+            providerId: 'prov_a',
+            baseUrl: 'https://a.example.com/v1',
+            wireApi: 'responses',
+            models: ['sc117-qwen-a'],
+            codexSupportsSearchTool: false,
+          },
+        },
+      });
+      await provider.send(routeId, 'turn 4b');
+      const cfgExplicitFalse = child.requests.filter((r) => r.method === 'thread/resume').at(-1)?.params?.config as Record<string, any>;
+      expect(JSON.parse(readFileSync(cfgExplicitFalse.model_catalog_json, 'utf8')).models[0]).toMatchObject({
+        slug: 'sc117-qwen-a',
+        supports_search_tool: false,
+      });
+      child.emits({
+        method: 'turn/completed',
+        params: { threadId: 'thread-1', turn: { id: 'turn-4b', status: 'completed', error: null } },
+      });
+
+      // Built-in gpt-6-luna with non-boolean 'true' preserves native catalog (no model_catalog_json generated)
+      await provider.createSession({
+        sessionKey: 'logical-rebind-builtin-invalid',
+        bindExistingKey: routeId,
+        skipCreate: true,
+        cwd: '/tmp/project',
+        agentId: 'gpt-6-luna',
+        settings: {
+          codexModelProvider: {
+            providerId: 'builtin_invalid',
+            baseUrl: 'https://relay.example.com/v1',
+            wireApi: 'responses',
+            models: ['gpt-6-luna'],
+            codexSupportsSearchTool: 'true' as any,
+          },
+        },
+      });
+      await provider.send(routeId, 'turn 5');
+      const cfg5 = child.requests.filter((r) => r.method === 'thread/resume').at(-1)?.params?.config as Record<string, any>;
+      expect(cfg5.model_catalog_json).toBeUndefined();
+      child.emits({
+        method: 'turn/completed',
+        params: { threadId: 'thread-1', turn: { id: 'turn-5', status: 'completed', error: null } },
+      });
+
+      // 5) Explicit false after true -> false; same-provider env incremental resume preserves true;
+      //    different-provider env does NOT inherit true
+      await provider.createSession({
+        sessionKey: 'route-env-rebind',
+        cwd: '/tmp/project',
+        agentId: 'sc117-env-a',
+        settings: {
+          codexModelProvider: {
+            providerId: 'env_a',
+            baseUrl: 'https://env-a.example.com/v1',
+            wireApi: 'responses',
+            models: ['sc117-env-a'],
+            contextWindow: 350_000,
+            codexSupportsSearchTool: true,
+          },
+        },
+      });
+      await provider.createSession({
+        sessionKey: 'logical-env-same',
+        bindExistingKey: 'route-env-rebind',
+        skipCreate: true,
+        cwd: '/tmp/project',
+        agentId: 'sc117-env-a',
+        env: {
+          OPENAI_BASE_URL: 'https://env-a.example.com/v1',
+          IMCODES_CC_PRESET: 'env_a',
+        },
+      });
+      await provider.send('route-env-rebind', 'env same');
+      const cfgEnvSame = child.requests.filter((r) => r.method === 'thread/start').at(-1)?.params?.config as Record<string, any>;
+      expect(cfgEnvSame.model_context_window).toBe(350_000);
+      expect(JSON.parse(readFileSync(cfgEnvSame.model_catalog_json, 'utf8')).models[0]).toMatchObject({
+        supports_search_tool: true,
+      });
+
+      await provider.createSession({
+        sessionKey: 'logical-env-diff',
+        bindExistingKey: 'route-env-rebind',
+        skipCreate: true,
+        cwd: '/tmp/project',
+        agentId: 'sc117-env-b',
+        env: {
+          OPENAI_BASE_URL: 'https://env-b.example.com/v1',
+        },
+      });
+      await provider.send('route-env-rebind', 'env diff');
+      const cfgEnvDiff = child.requests
+        .filter((r) => r.method === 'thread/start' || r.method === 'thread/resume')
+        .at(-1)?.params?.config as Record<string, any>;
+      expect(cfgEnvDiff.model_context_window).toBe(258_400);
+      expect(JSON.parse(readFileSync(cfgEnvDiff.model_catalog_json, 'utf8')).models[0]).toMatchObject({
+        slug: 'sc117-env-b',
+        supports_search_tool: false,
+      });
+    } finally {
+      await provider.disconnect();
+      vi.unstubAllEnvs();
+      rmSync(tempHome, { recursive: true, force: true });
+    }
+  });
 });

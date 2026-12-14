@@ -2,7 +2,11 @@ import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join, resolve, sep } from 'node:path';
 import type { CcPresetCodexToolMode, CodexModelProviderConfig } from '../../shared/cc-presets.js';
-import { mergeCcPresetModelIds } from '../../shared/cc-presets.js';
+import {
+  mergeCcPresetModelIds,
+  normalizeCcPresetCodexSupportsSearchTool,
+  normalizeCcPresetCodexToolMode,
+} from '../../shared/cc-presets.js';
 import { CODEX_MODEL_IDS } from '../shared/models/options.js';
 import { getCodexHome } from '../util/codex-rollout-path.js';
 import { resolveImcodesHome } from '../util/windows-daemon-lock.js';
@@ -105,8 +109,8 @@ export function shouldGenerateCodexPresetCatalog(params: {
   ) {
     return true;
   }
-  if (params.codexToolMode !== undefined) return true;
-  if (params.codexSupportsSearchTool !== undefined) return true;
+  if (normalizeCcPresetCodexToolMode(params.codexToolMode) !== undefined) return true;
+  if (normalizeCcPresetCodexSupportsSearchTool(params.codexSupportsSearchTool) !== undefined) return true;
   // Only confirmed built-in Codex models (exact static CODEX_MODEL_IDS, live
   // model/list, or cached models_cache.json slugs) retain Codex's native
   // catalog when neither contextWindow nor codexToolMode is overridden. Custom
@@ -175,7 +179,9 @@ export function buildCodexPresetCatalogDocument(params: {
   const uniqueModels = mergeCcPresetModelIds(undefined, params.models);
   if (uniqueModels.length === 0) return null;
 
-  const toolMode: CcPresetCodexToolMode = params.codexToolMode ?? CODEX_DEFAULT_TOOL_MODE;
+  const toolMode: CcPresetCodexToolMode = normalizeCcPresetCodexToolMode(params.codexToolMode) ?? CODEX_DEFAULT_TOOL_MODE;
+  const supportsSearchTool = toolMode === 'direct'
+    && normalizeCcPresetCodexSupportsSearchTool(params.codexSupportsSearchTool) === true;
   const contextWindow = typeof params.contextWindow === 'number'
     && Number.isFinite(params.contextWindow)
     && params.contextWindow > 0
@@ -204,7 +210,7 @@ export function buildCodexPresetCatalogDocument(params: {
       include_apps_usage_instructions: false,
       support_verbosity: true,
       default_verbosity: 'low',
-      supports_search_tool: toolMode === 'direct' && params.codexSupportsSearchTool === true,
+      supports_search_tool: supportsSearchTool,
       supports_reasoning_summaries: true,
       supports_parallel_tool_calls: true,
       experimental_supported_tools: [],
