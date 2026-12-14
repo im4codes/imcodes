@@ -35,6 +35,7 @@ vi.mock('../../src/daemon/session-resource-service.js', async (importOriginal) =
 });
 
 vi.mock('../../src/agent/tmux.js', () => ({
+  BACKEND: 'tmux',
   listSessions: vi.fn().mockResolvedValue([]),
   sessionExists: vi.fn().mockResolvedValue(false),
   getPaneCwd: vi.fn().mockResolvedValue('/proj'),

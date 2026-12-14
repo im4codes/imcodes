@@ -203,7 +203,7 @@ if [ -f "$COMPOSE_FILE" ]; then
         else
           CP_ERR_TEXT="$(cat "$CP_LOG")"
           rm -f "$CP_LOG"
-          if echo "$CP_ERR_TEXT" | grep -Eqi 'no such file or directory|could not find the file|no such container:path'; then
+          if printf '%s\n' "$CP_ERR_TEXT" | grep -Ei 'no such file or directory|could not find the file|no such container:path' >/dev/null; then
             rm -rf "$CANDIDATE_STAGING"
           else
             echo "Error: Failed to copy retained Windows installers from stopped server container: $CP_ERR_TEXT" >&2

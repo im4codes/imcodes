@@ -29,6 +29,7 @@ const {
 }));
 
 vi.mock('../../src/agent/tmux.js', () => ({
+  BACKEND: 'tmux',
   newSession: vi.fn().mockResolvedValue(undefined),
   killSession: killSessionMock,
   sessionExists: sessionExistsMock,

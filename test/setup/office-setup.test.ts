@@ -162,7 +162,7 @@ if [ "$1" = "compose" ] && [[ "$*" == *" config"* ]]; then
   for arg in "$@"; do
     if [[ "$arg" == *".candidate."* ]] && [ -f "$arg" ]; then
       cand_mode="$(stat -c '%a' "$arg" 2>/dev/null || stat -f '%Lp' "$arg" 2>/dev/null || true)"
-      echo "CANDIDATE_MODE=$cand_mode" >> "$LOG"
+      echo "CANDIDATE_MODE=$cand_mode" >> "${dockerLog}"
     fi
   done
   if [[ "$*" == *"FAIL_CONFIG"* ]] || grep -q 'INVALID_YAML_TRIGGER' "$@" 2>/dev/null; then
@@ -179,6 +179,11 @@ if [ "$1" = "compose" ] && [[ "$*" == *" config"* ]]; then
   echo "        target: /usr/share/coolwsd/browser/dist/branding.css"
   echo "      - source: ./deploy/collabora/branding-custom.js"
   echo "        target: /usr/share/coolwsd/browser/dist/branding.js"
+  if [ "\${FAKE_LARGE_COMPOSE_CONFIG:-0}" = "1" ]; then
+    # Emit >128KB trailing compose config so any early-close grep -q under pipefail reliably hits SIGPIPE
+    printf '  extra_pad:\n'
+    awk 'BEGIN { for (i = 0; i < 1800; i++) printf "    KEY_%d: val_%d_%064d\\n", i, i, 0 }'
+  fi
   exit 0
 fi
 exit 0
@@ -452,6 +457,19 @@ exit 0
       });
       expect(resConflictPort.status).not.toBe(0);
       expect(resConflictPort.stderr).toContain('conflicts with public PORT (19138)');
+
+      // 6e. Large compose config output (>128KB after Collabora mounts) must not fail with SIGPIPE under set -euo pipefail
+      writeFileSync(composePath, 'services:\n  server:\n    image: imcodes/server:latest\n  onlyoffice:\n    image: onlyoffice/documentserver:latest\n  caddy:\n    image: caddy:2-alpine\n');
+      writeFileSync(
+        envPath,
+        'DOMAIN=office.example.com\nPOSTGRES_PASSWORD=pg\nJWT_SIGNING_KEY=jwt\n',
+      );
+      const resLargeConfig = spawnSync(scriptPath, ['--engine=collabora', project], {
+        encoding: 'utf8',
+        timeout: 10000,
+        env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, FAKE_LARGE_COMPOSE_CONFIG: '1' },
+      });
+      expect(resLargeConfig.status, resLargeConfig.stderr).toBe(0);
     } finally {
       rmSync(tmpRoot, { recursive: true, force: true });
     }

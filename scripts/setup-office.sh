@@ -656,22 +656,22 @@ upgrade_collabora_compose() {
         echo "Error: candidate configuration failed compose config validation; preserving $compose_file." >&2
         exit 1
       fi
-      if [ -z "$rendered" ] || ! printf '%s\n' "$rendered" | grep -q 'collabora:'; then
+      if [ -z "$rendered" ] || ! printf '%s\n' "$rendered" | grep -F 'collabora:' >/dev/null; then
         rm -f "$tmp"
         echo "Error: candidate configuration does not contain collabora service; preserving $compose_file." >&2
         exit 1
       fi
-      if ! printf '%s\n' "$rendered" | grep -Eq '(^|[[:space:]'\''"])--o:welcome\.enable=false($|[[:space:]'\''"])'; then
+      if ! printf '%s\n' "$rendered" | grep -E '(^|[[:space:]'\''"])--o:welcome\.enable=false($|[[:space:]'\''"])' >/dev/null; then
         rm -f "$tmp"
         echo "Error: candidate configuration missing --o:welcome.enable=false in Collabora parameters; preserving $compose_file." >&2
         exit 1
       fi
-      if ! printf '%s\n' "$rendered" | grep -q '/usr/share/coolwsd/browser/dist/branding\.css'; then
+      if ! printf '%s\n' "$rendered" | grep -F '/usr/share/coolwsd/browser/dist/branding.css' >/dev/null; then
         rm -f "$tmp"
         echo "Error: candidate configuration missing branding.css volume mount in Collabora; preserving $compose_file." >&2
         exit 1
       fi
-      if ! printf '%s\n' "$rendered" | grep -q '/usr/share/coolwsd/browser/dist/branding\.js'; then
+      if ! printf '%s\n' "$rendered" | grep -F '/usr/share/coolwsd/browser/dist/branding.js' >/dev/null; then
         rm -f "$tmp"
         echo "Error: candidate configuration missing branding.js volume mount in Collabora; preserving $compose_file." >&2
         exit 1
@@ -793,7 +793,7 @@ stop_and_remove_service() {
   ps_out="$("${COMPOSE_CMD[@]}" "$@" --env-file "$ENV_FILE" ps -aq "$service" 2>&1)"
   ps_rc=$?
   if [ "$ps_rc" -ne 0 ]; then
-    if printf '%s' "$ps_out" | grep -qi "no such service"; then
+    if printf '%s\n' "$ps_out" | grep -i "no such service" >/dev/null; then
       return 0
     fi
     echo "Error: failed to inspect deactivated service '$service': $ps_out" >&2

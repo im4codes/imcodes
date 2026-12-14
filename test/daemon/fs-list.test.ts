@@ -67,6 +67,25 @@ function makeDirent(name: string, isDir: boolean, isSymbolicLink = false) {
 /** Flush the microtask + macrotask queue so async handlers complete. */
 const flushAsync = () => new Promise<void>((r) => setTimeout(r, 0));
 
+function makeMockLstatImpl(
+  overrides: { isSymbolicLink?: boolean; isFile?: boolean; size?: number; mtimeMs?: number; dev?: number; ino?: number } = {},
+) {
+  const isSymbolicLink = overrides.isSymbolicLink ?? false;
+  const isFile = overrides.isFile ?? true;
+  const devNum = overrides.dev ?? 1;
+  const inoNum = overrides.ino ?? 2;
+  const size = overrides.size ?? 1024;
+  const mtimeMs = overrides.mtimeMs ?? 1_700_000_000_000;
+  return (async (_target: unknown, opts?: { bigint?: boolean }) => ({
+    isSymbolicLink: () => isSymbolicLink,
+    isFile: () => isFile,
+    dev: opts?.bigint ? BigInt(devNum) : devNum,
+    ino: opts?.bigint ? BigInt(inoNum) : inoNum,
+    size,
+    mtimeMs,
+  })) as typeof fsp.lstat;
+}
+
 describe('fs.ls handler', () => {
   beforeEach(() => {
     vi.clearAllMocks();
@@ -76,6 +95,7 @@ describe('fs.ls handler', () => {
     mockPreviewCoordinator.handle.mockImplementation(() => {});
     mockLookupAttachment.mockReturnValue(undefined);
     mockStat.mockResolvedValue({ mtimeMs: 1, size: 0 } as any);
+    vi.mocked(fsp.lstat).mockImplementation(makeMockLstatImpl());
     vi.spyOn(timelineStore, 'readByTypesPreferred').mockResolvedValue([]);
     __resetSessionFileReadGrantsForTests();
   });
@@ -204,7 +224,7 @@ describe('fs.ls handler', () => {
     const outsideFile = path.join(homedir(), 'other', 'secret.png');
     vi.spyOn(sessionStore, 'getSession').mockReturnValue({ name: 'deck_project_brain', projectDir } as never);
     mockRealpath.mockImplementation(async (target) => String(target));
-    vi.mocked(fsp.lstat).mockResolvedValue({ isSymbolicLink: () => false } as fsp.Stats);
+    vi.mocked(fsp.lstat).mockImplementation(makeMockLstatImpl({ isSymbolicLink: false }));
 
     handleWebCommand({
       type: 'fs.read',
@@ -241,7 +261,7 @@ describe('fs.ls handler', () => {
       createdAt: Date.now(),
       expiresAt: Date.now() + 60_000,
     });
-    vi.mocked(fsp.lstat).mockResolvedValue({ isSymbolicLink: () => false, isFile: () => true } as fsp.Stats);
+    vi.mocked(fsp.lstat).mockImplementation(makeMockLstatImpl({ isSymbolicLink: false, isFile: true }));
     mockRealpath.mockImplementation(async (target) => String(target));
 
     const sharedActor = {
@@ -327,7 +347,7 @@ describe('fs.ls handler', () => {
       }
       return [] as never;
     });
-    vi.mocked(fsp.lstat).mockResolvedValue({ isSymbolicLink: () => false, isFile: () => true } as fsp.Stats);
+    vi.mocked(fsp.lstat).mockImplementation(makeMockLstatImpl({ isSymbolicLink: false, isFile: true }));
     mockRealpath.mockImplementation(async (target) => String(target));
 
     const sharedActorB = {
@@ -574,7 +594,7 @@ describe('fs.ls handler', () => {
       }
       return [] as never;
     });
-    vi.mocked(fsp.lstat).mockResolvedValue({ isSymbolicLink: () => false, isFile: () => true } as fsp.Stats);
+    vi.mocked(fsp.lstat).mockImplementation(makeMockLstatImpl({ isSymbolicLink: false, isFile: true }));
     mockRealpath.mockImplementation(async (target) => String(target));
 
     const sharedActorA = {
@@ -646,7 +666,7 @@ describe('fs.ls handler', () => {
     const projectDir = path.join(homedir(), 'project');
     const uploadPath = path.join(homedir(), '.imcodes', 'uploads', 'not-registered.png');
     vi.spyOn(sessionStore, 'getSession').mockReturnValue({ name: 'deck_project_brain', projectDir } as never);
-    vi.mocked(fsp.lstat).mockResolvedValue({ isSymbolicLink: () => false, isFile: () => true } as fsp.Stats);
+    vi.mocked(fsp.lstat).mockImplementation(makeMockLstatImpl({ isSymbolicLink: false, isFile: true }));
     mockRealpath.mockImplementation(async (target) => String(target));
 
     handleWebCommand({
@@ -686,7 +706,7 @@ describe('fs.ls handler', () => {
       type: 'assistant.text',
       payload: { text: `文件已生成：\n${publishedFile}` },
     }] as never);
-    vi.mocked(fsp.lstat).mockResolvedValue({ isSymbolicLink: () => false, isFile: () => true } as fsp.Stats);
+    vi.mocked(fsp.lstat).mockImplementation(makeMockLstatImpl({ isSymbolicLink: false, isFile: true }));
     mockRealpath.mockImplementation(async (target) => String(target));
 
     handleWebCommand({
@@ -725,7 +745,7 @@ describe('fs.ls handler', () => {
       type: 'assistant.text',
       payload: { text: `[企享云外贸财税申报管理系统_代码.pdf](${publishedFile})` },
     }] as never);
-    vi.mocked(fsp.lstat).mockResolvedValue({ isSymbolicLink: () => false, isFile: () => true } as fsp.Stats);
+    vi.mocked(fsp.lstat).mockImplementation(makeMockLstatImpl({ isSymbolicLink: false, isFile: true }));
     mockRealpath.mockImplementation(async (target) => String(target));
 
     handleWebCommand({
@@ -763,7 +783,7 @@ describe('fs.ls handler', () => {
       type: 'assistant.text',
       payload: { text: '[报告](dist/报告.pdf)' },
     }] as never);
-    vi.mocked(fsp.lstat).mockResolvedValue({ isSymbolicLink: () => false, isFile: () => true } as fsp.Stats);
+    vi.mocked(fsp.lstat).mockImplementation(makeMockLstatImpl({ isSymbolicLink: false, isFile: true }));
     mockRealpath.mockImplementation(async (target) => String(target));
     mockPreviewCoordinator.handle.mockImplementation((realPath, requestId, send) => {
       send({ type: 'fs.read_response', requestId, path: realPath, status: 'ok', downloadId: 'dl-relative' });
@@ -808,7 +828,7 @@ describe('fs.ls handler', () => {
       type: 'tool.result',
       payload: { text: `wrote ${toolOnlyFile}` },
     }] as never);
-    vi.mocked(fsp.lstat).mockResolvedValue({ isSymbolicLink: () => false, isFile: () => true } as fsp.Stats);
+    vi.mocked(fsp.lstat).mockImplementation(makeMockLstatImpl({ isSymbolicLink: false, isFile: true }));
     mockRealpath.mockImplementation(async (target) => String(target));
     mockPreviewCoordinator.handle.mockImplementation((realPath, requestId, send) => {
       send({ type: 'fs.read_response', requestId, path: realPath, status: 'ok', downloadId: 'dl-in-project' });
@@ -843,7 +863,7 @@ describe('fs.ls handler', () => {
       type: 'assistant.text',
       payload: { text: sensitiveFile },
     }] as never);
-    vi.mocked(fsp.lstat).mockResolvedValue({ isSymbolicLink: () => false, isFile: () => true } as fsp.Stats);
+    vi.mocked(fsp.lstat).mockImplementation(makeMockLstatImpl({ isSymbolicLink: false, isFile: true }));
     mockRealpath.mockImplementation(async (target) => String(target));
 
     handleWebCommand({
@@ -889,7 +909,7 @@ describe('fs.ls handler', () => {
       type: 'assistant.text',
       payload: { text: `已提供：\`${mentionedFile}\`` },
     }] as never);
-    vi.mocked(fsp.lstat).mockResolvedValue({ isSymbolicLink: () => false, isFile: () => true } as fsp.Stats);
+    vi.mocked(fsp.lstat).mockImplementation(makeMockLstatImpl({ isSymbolicLink: false, isFile: true }));
     mockRealpath.mockImplementation(async (target) => String(target));
 
     handleWebCommand({
@@ -929,7 +949,7 @@ describe('fs.ls handler', () => {
       type: 'assistant.text',
       payload: { text: `模板目录：\`${publishedDirectory}\`` },
     }] as never);
-    vi.mocked(fsp.lstat).mockResolvedValue({ isSymbolicLink: () => false, isFile: () => false } as fsp.Stats);
+    vi.mocked(fsp.lstat).mockImplementation(makeMockLstatImpl({ isSymbolicLink: false, isFile: false }));
     mockRealpath.mockImplementation(async (target) => String(target));
 
     handleWebCommand({
@@ -965,7 +985,7 @@ describe('fs.ls handler', () => {
       createdAt: Date.now(),
       expiresAt: Date.now() + 60_000,
     });
-    vi.mocked(fsp.lstat).mockResolvedValue({ isSymbolicLink: () => false, isFile: () => true } as fsp.Stats);
+    vi.mocked(fsp.lstat).mockImplementation(makeMockLstatImpl({ isSymbolicLink: false, isFile: true }));
     mockRealpath.mockImplementation(async (target) => String(target));
 
     handleWebCommand({
@@ -1563,16 +1583,16 @@ describe('fs.ls handler', () => {
     vi.spyOn(sessionStore, 'listSessions').mockReturnValue([]);
     const existingFiles = new Set([outsideFile, relativeInProject, sshKey, gnupgFile, pkiFile]);
     const existingDirs = new Set([projectDir]);
-    vi.mocked(fsp.lstat).mockImplementation(async (target) => {
+    vi.mocked(fsp.lstat).mockImplementation((async (target: unknown, opts?: { bigint?: boolean }) => {
       const p = String(target);
       if (existingFiles.has(p)) {
-        return { isSymbolicLink: () => false, isFile: () => true } as fsp.Stats;
+        return makeMockLstatImpl({ isSymbolicLink: false, isFile: true })(target, opts);
       }
       if (existingDirs.has(p)) {
-        return { isSymbolicLink: () => false, isFile: () => false } as fsp.Stats;
+        return makeMockLstatImpl({ isSymbolicLink: false, isFile: false })(target, opts);
       }
       throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
-    });
+    }) as typeof fsp.lstat);
     mockReaddir.mockResolvedValue([] as unknown as fsp.Dirent<string>[]);
     mockRealpath.mockImplementation(async (target) => {
       const p = String(target);
