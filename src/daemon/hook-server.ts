@@ -131,12 +131,16 @@ import { AMBIGUOUS_PARTICIPANT_ACTOR, readSenderParticipantTurn } from './sender
 import {
   SESSION_IDENTITY_HOOK_TOKEN_HEADER,
   SESSION_IDENTITY_REPORT_HOOK_PATH,
+  SESSION_IDENTITY_REPORT_MAX_BODY_BYTES,
   SESSION_IDENTITY_WS,
 } from '../../shared/session-identity-ws.js';
 import {
   SESSION_IDENTITY_SCOPES,
+  SESSION_IDENTITY_SOURCE_FILE_MAX_CHARS,
   isCanonicalProjectIdentityKey,
   isLocalProjectIdentityOverrideKey,
+  sessionIdentityContentError,
+  sessionIdentityMaxChars,
   sessionIdentityScopeKeyError,
 } from '../../shared/session-identity.js';
 import { getSessionIdentityReportSender } from './session-identity-local-store.js';
@@ -1325,7 +1329,18 @@ function validateSessionIdentityReportPayload(raw: unknown): Record<string, unkn
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
   const record = raw as Record<string, unknown>;
   const source = record.source === 'web' || record.source === 'mcp' ? record.source : undefined;
-  const sourceFile = typeof record.sourceFile === 'string' ? record.sourceFile : undefined;
+  let sourceFile: string | undefined;
+  if (record.sourceFile !== undefined) {
+    if (typeof record.sourceFile !== 'string') return null;
+    const trimmedSourceFile = record.sourceFile.trim();
+    if (
+      Array.from(trimmedSourceFile).length > SESSION_IDENTITY_SOURCE_FILE_MAX_CHARS
+      || /[\u0000-\u001f\u007f]/u.test(record.sourceFile)
+    ) {
+      return null;
+    }
+    sourceFile = trimmedSourceFile;
+  }
   switch (record.type) {
     case SESSION_IDENTITY_WS.USER_REPORT: {
       if (record.deleted === true) {
@@ -1336,6 +1351,7 @@ function validateSessionIdentityReportPayload(raw: unknown): Record<string, unkn
         };
       }
       if (typeof record.content !== 'string') return null;
+      if (sessionIdentityContentError(record.content, SESSION_IDENTITY_SCOPES.USER) !== null) return null;
       return {
         type: SESSION_IDENTITY_WS.USER_REPORT,
         content: record.content,
@@ -1362,6 +1378,7 @@ function validateSessionIdentityReportPayload(raw: unknown): Record<string, unkn
         };
       }
       if (typeof record.content !== 'string') return null;
+      if (sessionIdentityContentError(record.content, SESSION_IDENTITY_SCOPES.PROJECT) !== null) return null;
       return {
         type: SESSION_IDENTITY_WS.PROJECT_REPORT,
         scopeKey,
@@ -1391,6 +1408,7 @@ function validateSessionIdentityReportPayload(raw: unknown): Record<string, unkn
         || typeof record.contentLength !== 'number'
         || !Number.isFinite(record.contentLength)
         || record.contentLength < 0
+        || record.contentLength > sessionIdentityMaxChars(scope)
       ) {
         return null;
       }
@@ -1866,7 +1884,7 @@ export async function startHookServer(
         return;
       }
       try {
-        const parsed = JSON.parse(await readBody(req, MEMORY_MCP_DAEMON_RPC_MAX_BODY_BYTES)) as unknown;
+        const parsed = JSON.parse(await readBody(req, SESSION_IDENTITY_REPORT_MAX_BODY_BYTES)) as unknown;
         const validated = validateSessionIdentityReportPayload(parsed);
         if (!validated) {
           res.writeHead(400, { 'Content-Type': 'application/json' });

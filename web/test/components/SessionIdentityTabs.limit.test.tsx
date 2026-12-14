@@ -27,7 +27,10 @@ vi.mock('../../src/components/file-browser-lazy.js', () => ({ FileBrowser: () =>
 
 import { SESSION_IDENTITY_WS, type SessionIdentityChangedMessage } from '@shared/session-identity-ws.js';
 import type { ServerMessage, WsClient } from '../../src/ws-client.js';
-import { SessionIdentityTabs } from '../../src/components/SessionIdentityTabs.js';
+import {
+  LOCAL_PROJECT_RECHECK_INTERVAL_MS,
+  SessionIdentityTabs,
+} from '../../src/components/SessionIdentityTabs.js';
 import {
   clearSessionIdentityProfile,
   fetchSessionIdentityProfile,
@@ -35,6 +38,7 @@ import {
 } from '../../src/api.js';
 
 afterEach(() => {
+  vi.useRealTimers();
   cleanup();
   vi.mocked(fetchSessionIdentityProfile).mockReset();
   vi.mocked(saveSessionIdentityProfile).mockReset();
@@ -561,5 +565,241 @@ describe('SessionIdentityTabs in shared sessions without pre-known projectKey', 
       expect(view.getByText('session.identityRemoteUpdatedNotice')).toBeTruthy();
     });
     expect((view.getByLabelText('session-identity-content') as HTMLTextAreaElement).value).toBe('Typed during in-flight refresh');
+  });
+
+  it('auto-rechecks visible local project override and tmp project after MCP set/clear without CHANGED, and resolves slow initial reads after mid-flight CHANGED', async () => {
+    vi.useFakeTimers();
+
+    // 1. Visible local override (`project_local`) + MCP set & clear without any WS CHANGED event
+    let localVal: string | null = 'Local initial';
+    let localRev = 1;
+    vi.mocked(fetchSessionIdentityProfile).mockImplementation(async (scope, key, _ctx, localOnly) => {
+      if (scope === 'project' && localOnly) {
+        return localVal
+          ? { scope: 'project', scopeKey: `local:srv:${key}`, content: localVal, revision: localRev, updatedAt: localRev } as never
+          : null;
+      }
+      if (scope === 'project') {
+        return { scope: 'project', scopeKey: key || 'github.com/im4codes/imcodes', content: 'Cloud', revision: 1, updatedAt: 1, canonicalProject: true } as never;
+      }
+      return null;
+    });
+
+    const view = render(h(SessionIdentityTabs, {
+      serverId: 'srv',
+      sessionName: 'deck_imcodes_brain',
+      projectKey: 'github.com/im4codes/imcodes',
+    }));
+    await vi.waitFor(() => {
+      expect((view.getByLabelText('session-identity-content') as HTMLTextAreaElement).disabled).toBe(false);
+    });
+
+    fireEvent.click(view.getByText('session.identityScope_project'));
+    await vi.waitFor(() => {
+      expect((view.getByLabelText('session-identity-content') as HTMLTextAreaElement).value).toBe('Cloud');
+    });
+    fireEvent.click(view.getByText('session.identityProjectModeLocal'));
+    await vi.waitFor(() => {
+      expect((view.getByLabelText('session-identity-content') as HTMLTextAreaElement).value).toBe('Local initial');
+    });
+
+    // MCP updates local override directly on daemon (no CHANGED broadcast)
+    localVal = 'Local MCP updated';
+    localRev = 2;
+    await vi.advanceTimersByTimeAsync(LOCAL_PROJECT_RECHECK_INTERVAL_MS);
+    await vi.waitFor(() => {
+      expect((view.getByLabelText('session-identity-content') as HTMLTextAreaElement).value).toBe('Local MCP updated');
+    });
+
+    // MCP clears local override directly on daemon (no CHANGED broadcast)
+    localVal = null;
+    localRev = 0;
+    await vi.advanceTimersByTimeAsync(LOCAL_PROJECT_RECHECK_INTERVAL_MS);
+    await vi.waitFor(() => {
+      expect((view.getByLabelText('session-identity-content') as HTMLTextAreaElement).value).toBe('');
+    });
+    cleanup();
+    vi.useRealTimers();
+
+    // 2. Slow initial project_local read + mid-flight CHANGED arrives before initial read resolves
+    const handlers = new Set<(msg: ServerMessage) => void>();
+    const mockWs = {
+      onMessage: (fn: (msg: ServerMessage) => void) => {
+        handlers.add(fn);
+        return () => { handlers.delete(fn); };
+      },
+    } as unknown as WsClient;
+    let resolveSlowLocalInit: ((v: unknown) => void) | null = null;
+    let localAttempt = 0;
+    vi.mocked(fetchSessionIdentityProfile).mockImplementation(async (scope, key, _ctx, localOnly) => {
+      if (scope === 'project' && localOnly) {
+        localAttempt += 1;
+        if (localAttempt === 1) {
+          return await new Promise((resolve) => { resolveSlowLocalInit = resolve as (v: unknown) => void; }) as never;
+        }
+        return { scope: 'project', scopeKey: `local:srv:${key}`, content: 'Fresh post-CHANGED local', revision: 2, updatedAt: 20 } as never;
+      }
+      if (scope === 'project') {
+        return { scope: 'project', scopeKey: key || 'github.com/im4codes/imcodes', content: 'Cloud', revision: 1, updatedAt: 1, canonicalProject: true } as never;
+      }
+      return null;
+    });
+
+    const view2 = render(h(SessionIdentityTabs, {
+      serverId: 'srv',
+      sessionName: 'deck_imcodes_brain',
+      projectKey: 'github.com/im4codes/imcodes',
+      ws: mockWs,
+    }));
+    fireEvent.click(view2.getByText('session.identityScope_project'));
+    await waitFor(() => expect(resolveSlowLocalInit).not.toBeNull());
+
+    // Emit CHANGED while slow initial project_local read is STILL pending
+    for (const fn of handlers) {
+      fn({
+        type: SESSION_IDENTITY_WS.CHANGED,
+        scope: 'project',
+        scopeKey: 'local:srv:github.com/im4codes/imcodes',
+        localOverride: true,
+        updatedAt: 20,
+        source: 'web',
+      });
+    }
+    resolveSlowLocalInit!({
+      scope: 'project',
+      scopeKey: 'local:srv:github.com/im4codes/imcodes',
+      content: 'STALE local initial',
+      revision: 1,
+      updatedAt: 10,
+    });
+    fireEvent.click(view2.getByText('session.identityProjectModeLocal'));
+    await waitFor(() => {
+      expect((view2.getByLabelText('session-identity-content') as HTMLTextAreaElement).value).toBe('Fresh post-CHANGED local');
+    });
+  });
+
+  it('never lets forced Refresh, stale auto-refresh, or pair manual loads overwrite later edits, saves, or newer events', async () => {
+    const handlers = new Set<(msg: ServerMessage) => void>();
+    const mockWs = {
+      onMessage: (fn: (msg: ServerMessage) => void) => {
+        handlers.add(fn);
+        return () => { handlers.delete(fn); };
+      },
+    } as unknown as WsClient;
+    const emitChanged = (payload: Omit<SessionIdentityChangedMessage, 'type'>) => {
+      const msg: SessionIdentityChangedMessage = { type: SESSION_IDENTITY_WS.CHANGED, ...payload };
+      for (const fn of handlers) fn(msg);
+    };
+
+    const sessionResolvers: Array<(v: unknown) => void> = [];
+    let holdSessionFetch = false;
+    let sessionValue = 'remote1';
+    let sessionRev = 1;
+
+    const pairResolvers: Record<string, (v: unknown) => void> = {};
+
+    vi.mocked(fetchSessionIdentityProfile).mockImplementation(async (scope, key) => {
+      if (scope === 'session') {
+        if (holdSessionFetch) {
+          return await new Promise((resolve) => { sessionResolvers.push(resolve as (v: unknown) => void); }) as never;
+        }
+        return { scope: 'session', scopeKey: key, content: sessionValue, revision: sessionRev, updatedAt: sessionRev } as never;
+      }
+      if (scope === 'pair' && key && (key === 'tsk_slow' || key === 'tsk_fast')) {
+        return await new Promise((resolve) => { pairResolvers[key] = resolve as (v: unknown) => void; }) as never;
+      }
+      return null;
+    });
+    vi.mocked(saveSessionIdentityProfile).mockImplementation(async (input) => ({
+      scope: input.scope,
+      scopeKey: input.scopeKey,
+      content: input.content,
+      contentHash: 'h-save',
+      revision: 10,
+      updatedAt: 100,
+      source: 'web',
+    } as never));
+
+    const view = render(h(SessionIdentityTabs, {
+      serverId: 'srv',
+      sessionName: 'deck_imcodes_brain',
+      ws: mockWs,
+    }));
+    await waitFor(() => {
+      expect((view.getByLabelText('session-identity-content') as HTMLTextAreaElement).value).toBe('remote1');
+    });
+
+    // 1. Edit dirty -> CHANGED -> click Refresh (GET suspended) -> user types 'edit after click' -> resolve remote2 -> MUST keep 'edit after click'!
+    fireEvent.input(view.getByLabelText('session-identity-content') as HTMLTextAreaElement, { target: { value: 'dirty1' } });
+    sessionValue = 'remote2';
+    sessionRev = 2;
+    emitChanged({ scope: 'session', scopeKey: 'srv:deck_imcodes_brain', updatedAt: 2, source: 'mcp' });
+    await waitFor(() => expect(view.getByText('session.identityRemoteRefreshAction')).toBeTruthy());
+
+    holdSessionFetch = true;
+    fireEvent.click(view.getByText('session.identityRemoteRefreshAction'));
+    await waitFor(() => expect(sessionResolvers.length).toBe(1));
+
+    // User types AFTER clicking Refresh
+    fireEvent.input(view.getByLabelText('session-identity-content') as HTMLTextAreaElement, { target: { value: 'edit after click' } });
+    sessionResolvers.shift()!({ scope: 'session', scopeKey: 'srv:deck_imcodes_brain', content: 'remote2', revision: 2, updatedAt: 2 });
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    expect((view.getByLabelText('session-identity-content') as HTMLTextAreaElement).value).toBe('edit after click');
+    expect(view.getByText('session.identityRemoteUpdatedNotice')).toBeTruthy();
+
+    // 2. Refresh in-flight + newer CHANGED arrives BEFORE first Refresh returns (without typing) -> resolves to latest remote3!
+    holdSessionFetch = true;
+    fireEvent.click(view.getByText('session.identityRemoteRefreshAction'));
+    await waitFor(() => expect(sessionResolvers.length).toBe(1));
+    const refreshReq1 = sessionResolvers.shift()!;
+
+    sessionValue = 'remote3';
+    sessionRev = 3;
+    emitChanged({ scope: 'session', scopeKey: 'srv:deck_imcodes_brain', updatedAt: 3, source: 'mcp' });
+    await waitFor(() => expect(sessionResolvers.length).toBe(1));
+    const refreshReq2 = sessionResolvers.shift()!;
+
+    // Resolve stale req1 first, then req2 -> remote3 wins and banner clears
+    refreshReq1({ scope: 'session', scopeKey: 'srv:deck_imcodes_brain', content: 'remote2', revision: 2, updatedAt: 2 });
+    refreshReq2({ scope: 'session', scopeKey: 'srv:deck_imcodes_brain', content: 'remote3', revision: 3, updatedAt: 3 });
+    await waitFor(() => {
+      expect((view.getByLabelText('session-identity-content') as HTMLTextAreaElement).value).toBe('remote3');
+      expect(view.queryByText('session.identityRemoteUpdatedNotice')).toBeNull();
+    });
+
+    // 3. Auto-GET A suspended -> user types & saves B (now clean) -> stale GET A returns -> B MUST stay intact!
+    holdSessionFetch = true;
+    emitChanged({ scope: 'session', scopeKey: 'srv:deck_imcodes_brain', updatedAt: 4, source: 'mcp' });
+    await waitFor(() => expect(sessionResolvers.length).toBe(1));
+    const staleAutoGetA = sessionResolvers.shift()!;
+
+    fireEvent.input(view.getByLabelText('session-identity-content') as HTMLTextAreaElement, { target: { value: 'Saved B' } });
+    holdSessionFetch = false;
+    fireEvent.click(view.getByText('session.identityApply'));
+    await waitFor(() => expect(saveSessionIdentityProfile).toHaveBeenCalled());
+
+    staleAutoGetA({ scope: 'session', scopeKey: 'srv:deck_imcodes_brain', content: 'Stale A', revision: 4, updatedAt: 4 });
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    expect((view.getByLabelText('session-identity-content') as HTMLTextAreaElement).value).toBe('Saved B');
+
+    // 4. Pair manual load sequencing: slow tsk_slow overridden by fast tsk_fast -> late tsk_slow must NOT overwrite tsk_fast
+    fireEvent.click(view.getByText('session.identityScope_pair'));
+    await waitFor(() => expect(view.getByLabelText('session-identity-pair-task-id')).toBeTruthy());
+
+    fireEvent.input(view.getByLabelText('session-identity-pair-task-id'), { target: { value: 'tsk_slow' } });
+    fireEvent.click(view.getByText('session.identityPairLoadTask'));
+    await waitFor(() => expect(pairResolvers['tsk_slow']).toBeDefined());
+
+    fireEvent.input(view.getByLabelText('session-identity-pair-task-id'), { target: { value: 'tsk_fast' } });
+    fireEvent.click(view.getByText('session.identityPairLoadTask'));
+    await waitFor(() => expect(pairResolvers['tsk_fast']).toBeDefined());
+
+    pairResolvers['tsk_fast']!({ scope: 'pair', scopeKey: 'tsk_fast', content: 'Fast pair prompt', revision: 2, updatedAt: 2 });
+    await waitFor(() => {
+      expect((view.getByLabelText('session-identity-content') as HTMLTextAreaElement).value).toBe('Fast pair prompt');
+    });
+    pairResolvers['tsk_slow']!({ scope: 'pair', scopeKey: 'tsk_slow', content: 'Slow pair STALE', revision: 1, updatedAt: 1 });
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    expect((view.getByLabelText('session-identity-content') as HTMLTextAreaElement).value).toBe('Fast pair prompt');
   });
 });

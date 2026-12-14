@@ -30,9 +30,19 @@ import { FileBrowser, type FileBrowserPreviewState } from './file-browser-lazy.j
 
 type Draft = { content: string; initial: string; revision: number; sourceFile: string; loaded: boolean };
 type IdentitySlot = SessionSettingIdentityScope | 'project_local';
+export const LOCAL_PROJECT_RECHECK_INTERVAL_MS = 5_000;
 const emptyDraft = (): Draft => ({ content: '', initial: '', revision: 0, sourceFile: '', loaded: false });
 const emptyRemoteUpdated = (): Record<IdentitySlot, boolean> => ({
   user: false, project: false, project_local: false, pair: false, session: false,
+});
+const emptySlotFlags = (): Record<IdentitySlot, boolean> => ({
+  user: false, project: false, project_local: false, pair: false, session: false,
+});
+const emptySlotEditGen = (): Record<IdentitySlot, number> => ({
+  user: 0, project: 0, project_local: 0, pair: 0, session: 0,
+});
+const emptySlotNullableNums = (): Record<IdentitySlot, number | null> => ({
+  user: null, project: null, project_local: null, pair: null, session: null,
 });
 
 export function SessionIdentityTabs({
@@ -73,9 +83,12 @@ export function SessionIdentityTabs({
   const [error, setError] = useState('');
   const [remoteUpdatedSlots, setRemoteUpdatedSlots] = useState<Record<IdentitySlot, boolean>>(emptyRemoteUpdated);
   const mountedRef = useRef(true);
-  const fetchSeqRef = useRef<Record<IdentitySlot, number>>({
-    user: 0, project: 0, project_local: 0, pair: 0, session: 0,
-  });
+  const fetchSeqRef = useRef<Record<IdentitySlot, number>>(emptySlotEditGen());
+  const editGenRef = useRef<Record<IdentitySlot, number>>(emptySlotEditGen());
+  const activeForceRefreshEditGenRef = useRef<Record<IdentitySlot, number | null>>(emptySlotNullableNums());
+  const pendingRemoteChangeRef = useRef<Record<IdentitySlot, boolean>>(emptySlotFlags());
+  const savingSlotRef = useRef<IdentitySlot | null>(null);
+  const inFlightLocalRecheckRef = useRef(false);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -84,7 +97,7 @@ export function SessionIdentityTabs({
     };
   }, []);
 
-  const effectivePairTaskId = (pairTaskId?.trim() || manualPairTaskId.trim());
+  const effectivePairTaskId = pairTaskId?.trim() || '';
 
   const scopeKey = useMemo(() => ({
     user: '',
@@ -105,6 +118,12 @@ export function SessionIdentityTabs({
       session: ++fetchSeqRef.current.session,
     };
     fetchSeqRef.current.project_local += 1;
+    for (const slot of ['user', 'project', 'project_local', 'pair', 'session'] as const) {
+      editGenRef.current[slot] += 1;
+      activeForceRefreshEditGenRef.current[slot] = null;
+      pendingRemoteChangeRef.current[slot] = false;
+    }
+    savingSlotRef.current = null;
     setProjectMode('cloud');
     setServerCanonicalProject(null);
     setLocalProjectDraft(emptyDraft());
@@ -127,10 +146,16 @@ export function SessionIdentityTabs({
       }, profile?.scopeKey ?? '', profile?.canonicalProject] as const;
     })).then((entries) => {
       if (!live) return;
+      const pendingSlotsToRefresh: IdentitySlot[] = [];
       setDrafts((prev) => {
         const nextDrafts: Record<SessionSettingIdentityScope, Draft> = { ...prev };
         for (const [scope, draft] of entries) {
           if (fetchSeqRef.current[scope] !== initSeq[scope]) continue;
+          if (pendingRemoteChangeRef.current[scope]) {
+            pendingRemoteChangeRef.current[scope] = false;
+            pendingSlotsToRefresh.push(scope);
+            continue;
+          }
           nextDrafts[scope] = draft;
         }
         return nextDrafts;
@@ -151,9 +176,13 @@ export function SessionIdentityTabs({
       }
       setServerCanonicalProject(nextCanonicalProject);
       if (Object.keys(nextKeys).length > 0) {
+        resolvedScopeKeysRef.current = { ...resolvedScopeKeysRef.current, ...nextKeys };
         setResolvedScopeKeys((prev) => ({ ...prev, ...nextKeys }));
       }
       setError('');
+      for (const slot of pendingSlotsToRefresh) {
+        void refreshSlot(slot, false);
+      }
     }).catch((reason) => {
       if (live) setError(reason instanceof Error ? reason.message : String(reason));
     });
@@ -165,6 +194,141 @@ export function SessionIdentityTabs({
     ? serverCanonicalProject
     : (currentProjectKey ? isCanonicalProjectIdentityKey(currentProjectKey) : null);
   const canUseLocalProjectOverride = isCanonicalProject === true;
+
+  const draftsRef = useRef(drafts);
+  draftsRef.current = drafts;
+  const localProjectDraftRef = useRef(localProjectDraft);
+  localProjectDraftRef.current = localProjectDraft;
+  const scopeKeyRef = useRef(scopeKey);
+  scopeKeyRef.current = scopeKey;
+  const resolvedScopeKeysRef = useRef(resolvedScopeKeys);
+  resolvedScopeKeysRef.current = resolvedScopeKeys;
+  const canUseLocalProjectOverrideRef = useRef(canUseLocalProjectOverride);
+  canUseLocalProjectOverrideRef.current = canUseLocalProjectOverride;
+  const activeScopeRef = useRef(activeScope);
+  activeScopeRef.current = activeScope;
+
+  const refreshSlot = useCallback(async (
+    slot: IdentitySlot,
+    force = false,
+    options?: { isBackgroundPoll?: boolean },
+  ) => {
+    const isBackgroundPoll = options?.isBackgroundPoll === true;
+    if (isBackgroundPoll) {
+      if (inFlightLocalRecheckRef.current || savingSlotRef.current === slot) return;
+      inFlightLocalRecheckRef.current = true;
+    }
+    const startEditGen = editGenRef.current[slot];
+    const seq = ++fetchSeqRef.current[slot];
+    if (force) {
+      activeForceRefreshEditGenRef.current[slot] = startEditGen;
+    }
+    const scope: SessionSettingIdentityScope = slot === 'project_local' ? SESSION_IDENTITY_SCOPES.PROJECT : slot;
+    const isLocalOverrideSlot = slot === 'project_local';
+    const key = isLocalOverrideSlot
+      ? (resolvedScopeKeysRef.current.project || scopeKeyRef.current.project)
+      : (resolvedScopeKeysRef.current[scope] || scopeKeyRef.current[scope]);
+    if (
+      (scope === SESSION_IDENTITY_SCOPES.SESSION && !sessionName)
+      || (scope === SESSION_IDENTITY_SCOPES.PROJECT && !key && !sessionName)
+      || (scope === SESSION_IDENTITY_SCOPES.PAIR && !key && !sessionName)
+    ) {
+      if (isBackgroundPoll) inFlightLocalRecheckRef.current = false;
+      return;
+    }
+    try {
+      const profile = await fetchSessionIdentityProfileDirectFirst(
+        scope,
+        key,
+        accessContext,
+        ws,
+        isLocalOverrideSlot ? true : undefined,
+      );
+      if (!mountedRef.current || fetchSeqRef.current[slot] !== seq) return;
+      if (force && activeForceRefreshEditGenRef.current[slot] === startEditGen) {
+        activeForceRefreshEditGenRef.current[slot] = null;
+      }
+      pendingRemoteChangeRef.current[slot] = false;
+      const fetchedDraft: Draft = {
+        content: profile?.content ?? '',
+        initial: profile?.content ?? '',
+        revision: profile?.revision ?? 0,
+        sourceFile: profile?.sourceFile ?? '',
+        loaded: true,
+      };
+      const editedSinceStart = editGenRef.current[slot] !== startEditGen;
+      const hasRemoteDriftFrom = (current: Draft) => (
+        fetchedDraft.content !== current.initial
+        || fetchedDraft.revision !== current.revision
+      );
+      if (isLocalOverrideSlot) {
+        let keptDirty = false;
+        setLocalProjectDraft((prev) => {
+          const isDirty = prev.loaded && prev.content !== prev.initial;
+          if (editedSinceStart || (!force && isDirty)) {
+            keptDirty = !isBackgroundPoll || hasRemoteDriftFrom(prev);
+            return prev;
+          }
+          if (
+            prev.loaded
+            && prev.content === fetchedDraft.content
+            && prev.initial === fetchedDraft.initial
+            && prev.revision === fetchedDraft.revision
+            && prev.sourceFile === fetchedDraft.sourceFile
+          ) {
+            return prev;
+          }
+          return fetchedDraft;
+        });
+        setRemoteUpdatedSlots((prev) => (prev.project_local === keptDirty ? prev : { ...prev, project_local: keptDirty }));
+        return;
+      }
+      let keptDirty = false;
+      setDrafts((prev) => {
+        const current = prev[scope];
+        const isDirty = current.loaded && current.content !== current.initial;
+        if (editedSinceStart || (!force && isDirty)) {
+          keptDirty = !isBackgroundPoll || hasRemoteDriftFrom(current);
+          return prev;
+        }
+        if (
+          current.loaded
+          && current.content === fetchedDraft.content
+          && current.initial === fetchedDraft.initial
+          && current.revision === fetchedDraft.revision
+          && current.sourceFile === fetchedDraft.sourceFile
+        ) {
+          return prev;
+        }
+        return { ...prev, [scope]: fetchedDraft };
+      });
+      setRemoteUpdatedSlots((prev) => (prev[slot] === keptDirty ? prev : { ...prev, [slot]: keptDirty }));
+      if (!keptDirty) {
+        if (scope === SESSION_IDENTITY_SCOPES.PROJECT && typeof profile?.canonicalProject === 'boolean') {
+          setServerCanonicalProject(profile.canonicalProject);
+        }
+        if (profile?.scopeKey) {
+          resolvedScopeKeysRef.current = { ...resolvedScopeKeysRef.current, [scope]: profile.scopeKey };
+          setResolvedScopeKeys((prev) => (prev[scope] === profile.scopeKey ? prev : { ...prev, [scope]: profile.scopeKey }));
+          if (scope === SESSION_IDENTITY_SCOPES.PAIR) {
+            setDefaultPairTaskId((prev) => prev || profile.scopeKey);
+          }
+        }
+      }
+    } catch (reason) {
+      if (!mountedRef.current || fetchSeqRef.current[slot] !== seq) return;
+      if (force && activeForceRefreshEditGenRef.current[slot] === startEditGen) {
+        activeForceRefreshEditGenRef.current[slot] = null;
+      }
+      if (force) {
+        setError(reason instanceof Error ? reason.message : String(reason));
+      }
+    } finally {
+      if (isBackgroundPoll) {
+        inFlightLocalRecheckRef.current = false;
+      }
+    }
+  }, [accessContext, sessionName, ws]);
 
   useEffect(() => {
     if (activeScope !== SESSION_IDENTITY_SCOPES.PROJECT || !canUseLocalProjectOverride || localProjectDraft.loaded) {
@@ -180,6 +344,11 @@ export function SessionIdentityTabs({
       true,
     ).then((profile) => {
       if (!live || fetchSeqRef.current.project_local !== seq) return;
+      if (pendingRemoteChangeRef.current.project_local) {
+        pendingRemoteChangeRef.current.project_local = false;
+        void refreshSlot('project_local', false);
+        return;
+      }
       setLocalProjectDraft({
         content: profile?.content ?? '',
         initial: profile?.content ?? '',
@@ -193,89 +362,7 @@ export function SessionIdentityTabs({
       setLocalProjectDraft((prev) => ({ ...prev, loaded: true }));
     });
     return () => { live = false; };
-  }, [accessContext, activeScope, canUseLocalProjectOverride, currentProjectKey, localProjectDraft.loaded, ws]);
-
-  const draftsRef = useRef(drafts);
-  draftsRef.current = drafts;
-  const localProjectDraftRef = useRef(localProjectDraft);
-  localProjectDraftRef.current = localProjectDraft;
-  const scopeKeyRef = useRef(scopeKey);
-  scopeKeyRef.current = scopeKey;
-  const resolvedScopeKeysRef = useRef(resolvedScopeKeys);
-  resolvedScopeKeysRef.current = resolvedScopeKeys;
-  const canUseLocalProjectOverrideRef = useRef(canUseLocalProjectOverride);
-  canUseLocalProjectOverrideRef.current = canUseLocalProjectOverride;
-
-  const refreshSlot = useCallback(async (slot: IdentitySlot, force = false) => {
-    const seq = ++fetchSeqRef.current[slot];
-    const scope: SessionSettingIdentityScope = slot === 'project_local' ? SESSION_IDENTITY_SCOPES.PROJECT : slot;
-    const isLocalOverrideSlot = slot === 'project_local';
-    const key = isLocalOverrideSlot
-      ? (resolvedScopeKeysRef.current.project || scopeKeyRef.current.project)
-      : (resolvedScopeKeysRef.current[scope] || scopeKeyRef.current[scope]);
-    if (
-      (scope === SESSION_IDENTITY_SCOPES.SESSION && !sessionName)
-      || (scope === SESSION_IDENTITY_SCOPES.PROJECT && !key && !sessionName)
-      || (scope === SESSION_IDENTITY_SCOPES.PAIR && !key && !sessionName)
-    ) {
-      return;
-    }
-    try {
-      const profile = await fetchSessionIdentityProfileDirectFirst(
-        scope,
-        key,
-        accessContext,
-        ws,
-        isLocalOverrideSlot ? true : undefined,
-      );
-      if (!mountedRef.current || fetchSeqRef.current[slot] !== seq) return;
-      const fetchedDraft: Draft = {
-        content: profile?.content ?? '',
-        initial: profile?.content ?? '',
-        revision: profile?.revision ?? 0,
-        sourceFile: profile?.sourceFile ?? '',
-        loaded: true,
-      };
-      if (isLocalOverrideSlot) {
-        let keptDirty = false;
-        setLocalProjectDraft((prev) => {
-          if (!force && prev.loaded && prev.content !== prev.initial) {
-            keptDirty = true;
-            return prev;
-          }
-          return fetchedDraft;
-        });
-        setRemoteUpdatedSlots((prev) => ({ ...prev, project_local: keptDirty }));
-        return;
-      }
-      let keptDirty = false;
-      setDrafts((prev) => {
-        const current = prev[scope];
-        if (!force && current.loaded && current.content !== current.initial) {
-          keptDirty = true;
-          return prev;
-        }
-        return { ...prev, [scope]: fetchedDraft };
-      });
-      setRemoteUpdatedSlots((prev) => ({ ...prev, [slot]: keptDirty }));
-      if (!keptDirty) {
-        if (scope === SESSION_IDENTITY_SCOPES.PROJECT && typeof profile?.canonicalProject === 'boolean') {
-          setServerCanonicalProject(profile.canonicalProject);
-        }
-        if (profile?.scopeKey) {
-          setResolvedScopeKeys((prev) => ({ ...prev, [scope]: profile.scopeKey }));
-          if (scope === SESSION_IDENTITY_SCOPES.PAIR) {
-            setDefaultPairTaskId((prev) => prev || profile.scopeKey);
-          }
-        }
-      }
-    } catch (reason) {
-      if (!mountedRef.current || fetchSeqRef.current[slot] !== seq) return;
-      if (force) {
-        setError(reason instanceof Error ? reason.message : String(reason));
-      }
-    }
-  }, [accessContext, sessionName, ws]);
+  }, [accessContext, activeScope, canUseLocalProjectOverride, currentProjectKey, localProjectDraft.loaded, refreshSlot, ws]);
 
   useEffect(() => {
     if (!ws) return;
@@ -288,11 +375,13 @@ export function SessionIdentityTabs({
         const currentProjKey = resolvedScopeKeysRef.current.project || scopeKeyRef.current.project;
         const msgIsLocal = msg.localOverride === true || isLocalProjectIdentityOverrideKey(msg.scopeKey);
         if (msgIsLocal) {
-          if (!canUseLocalProjectOverrideRef.current || !localProjectDraftRef.current.loaded) return;
           const parsedLocal = parseLocalProjectIdentityOverrideKey(msg.scopeKey);
           const expectedLocalKey = currentProjKey ? sessionIdentityLocalProjectOverrideKey(serverId, currentProjKey) : null;
           const matchesLocal = msg.scopeKey === expectedLocalKey
-            || (parsedLocal && parsedLocal.serverId === serverId && parsedLocal.projectKey === currentProjKey)
+            || (parsedLocal && parsedLocal.serverId === serverId && (
+              parsedLocal.projectKey === currentProjKey
+              || (!currentProjKey && Boolean(sessionName))
+            ))
             || (currentProjKey && msg.scopeKey === currentProjKey);
           if (!matchesLocal) return;
           targetSlot = 'project_local';
@@ -314,10 +403,30 @@ export function SessionIdentityTabs({
         targetSlot = SESSION_IDENTITY_SCOPES.SESSION;
       }
       if (!targetSlot) return;
+      ++fetchSeqRef.current[targetSlot];
+      if (savingSlotRef.current === targetSlot) {
+        pendingRemoteChangeRef.current[targetSlot] = true;
+        return;
+      }
       const currentDraft = targetSlot === 'project_local'
         ? localProjectDraftRef.current
         : draftsRef.current[targetSlot];
-      if (currentDraft.loaded && currentDraft.content !== currentDraft.initial) {
+      if (!currentDraft.loaded) {
+        pendingRemoteChangeRef.current[targetSlot] = true;
+        if (
+          targetSlot !== 'project_local'
+          || (activeScopeRef.current === SESSION_IDENTITY_SCOPES.PROJECT && canUseLocalProjectOverrideRef.current)
+        ) {
+          void refreshSlot(targetSlot, false);
+        }
+        return;
+      }
+      const forceEditGen = activeForceRefreshEditGenRef.current[targetSlot];
+      if (forceEditGen !== null && forceEditGen === editGenRef.current[targetSlot]) {
+        void refreshSlot(targetSlot, true);
+        return;
+      }
+      if (currentDraft.content !== currentDraft.initial) {
         setRemoteUpdatedSlots((prev) => (prev[targetSlot!] ? prev : { ...prev, [targetSlot!]: true }));
         return;
       }
@@ -330,6 +439,37 @@ export function SessionIdentityTabs({
     && projectMode === 'local';
   const activeSlot: IdentitySlot = isLocalProjectMode ? 'project_local' : activeScope;
   const draft = isLocalProjectMode ? localProjectDraft : drafts[activeScope];
+  const isVisibleLocalProjectSlot = activeScope === SESSION_IDENTITY_SCOPES.PROJECT
+    && (isLocalProjectMode || isCanonicalProject === false)
+    && (Boolean(currentProjectKey) || Boolean(sessionName));
+
+  useEffect(() => {
+    if (!isVisibleLocalProjectSlot || !draft.loaded || saving) return;
+    const triggerRecheck = () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      void refreshSlot(activeSlot, false, { isBackgroundPoll: true });
+    };
+    const timer = setInterval(triggerRecheck, LOCAL_PROJECT_RECHECK_INTERVAL_MS);
+    const onFocus = () => { triggerRecheck(); };
+    const onVisibility = () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'visible') triggerRecheck();
+    };
+    if (typeof window !== 'undefined') {
+      window.addEventListener('focus', onFocus);
+    }
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', onVisibility);
+    }
+    return () => {
+      clearInterval(timer);
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('focus', onFocus);
+      }
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', onVisibility);
+      }
+    };
+  }, [activeSlot, draft.loaded, isVisibleLocalProjectSlot, refreshSlot, saving]);
   const validationError = draft.content.trim() ? sessionIdentityContentError(draft.content, activeScope) : null;
   const currentKey = effectiveScopeKey(activeScope);
   const canPersist = activeScope === SESSION_IDENTITY_SCOPES.USER
@@ -338,6 +478,8 @@ export function SessionIdentityTabs({
     || (activeScope === SESSION_IDENTITY_SCOPES.PAIR && Boolean(sessionName || currentKey));
 
   const updateDraft = (next: Partial<Draft>) => {
+    editGenRef.current[activeSlot] += 1;
+    activeForceRefreshEditGenRef.current[activeSlot] = null;
     if (isLocalProjectMode) {
       setLocalProjectDraft((current) => ({ ...current, ...next }));
       return;
@@ -348,49 +490,111 @@ export function SessionIdentityTabs({
     }
   };
 
+  const loadPairTask = (tid: string, clearManual = false) => {
+    const cleanTid = tid.trim();
+    if (!cleanTid) return;
+    if (clearManual) setManualPairTaskId('');
+    const seq = ++fetchSeqRef.current.pair;
+    editGenRef.current.pair += 1;
+    activeForceRefreshEditGenRef.current.pair = null;
+    pendingRemoteChangeRef.current.pair = false;
+    setRemoteUpdatedSlots((prev) => (prev.pair ? { ...prev, pair: false } : prev));
+    setDrafts((prev) => ({ ...prev, pair: { ...prev.pair, loaded: false } }));
+    void fetchSessionIdentityProfileDirectFirst(SESSION_IDENTITY_SCOPES.PAIR, cleanTid, accessContext, ws)
+      .then((profile) => {
+        if (!mountedRef.current || fetchSeqRef.current.pair !== seq) return;
+        if (pendingRemoteChangeRef.current.pair) {
+          pendingRemoteChangeRef.current.pair = false;
+          resolvedScopeKeysRef.current = { ...resolvedScopeKeysRef.current, pair: cleanTid };
+          setResolvedScopeKeys((prev) => ({ ...prev, pair: cleanTid }));
+          void refreshSlot(SESSION_IDENTITY_SCOPES.PAIR, false);
+          return;
+        }
+        resolvedScopeKeysRef.current = { ...resolvedScopeKeysRef.current, pair: cleanTid };
+        setDrafts((prev) => ({
+          ...prev,
+          pair: {
+            content: profile?.content ?? '', initial: profile?.content ?? '',
+            revision: profile?.revision ?? 0, sourceFile: profile?.sourceFile ?? '', loaded: true,
+          },
+        }));
+        setResolvedScopeKeys((prev) => ({ ...prev, pair: cleanTid }));
+      })
+      .catch((err) => {
+        if (!mountedRef.current || fetchSeqRef.current.pair !== seq) return;
+        setError(err instanceof Error ? err.message : String(err));
+        setDrafts((prev) => ({ ...prev, pair: { ...prev.pair, loaded: true } }));
+      });
+  };
+
   const save = async () => {
     if (!canPersist || validationError) return;
+    const slotToSave = activeSlot;
+    const scopeToSave = activeScope;
+    const isLocalToSave = isLocalProjectMode;
+    const draftAtSave = draft;
+    const saveStartEditGen = editGenRef.current[slotToSave];
+    fetchSeqRef.current[slotToSave] += 1;
+    activeForceRefreshEditGenRef.current[slotToSave] = null;
+    pendingRemoteChangeRef.current[slotToSave] = false;
+    savingSlotRef.current = slotToSave;
     setSaving(true);
     setError('');
     try {
-      const content = draft.content.trim() ? normalizeSessionIdentityContent(draft.content) : '';
+      const content = draftAtSave.content.trim() ? normalizeSessionIdentityContent(draftAtSave.content) : '';
       let profile: SessionIdentityProfile | null = null;
-      const contentChanged = content !== draft.initial;
-      const keyToSave = effectiveScopeKey(activeScope);
+      const contentChanged = content !== draftAtSave.initial;
+      const keyToSave = effectiveScopeKey(scopeToSave);
       if (content && contentChanged) {
         profile = await saveSessionIdentityProfileDirectFirst({
-          scope: activeScope,
+          scope: scopeToSave,
           scopeKey: keyToSave,
           content,
-          ...(draft.sourceFile ? { sourceFile: draft.sourceFile } : {}),
-          ...(isLocalProjectMode ? { localOnly: true } : {}),
+          ...(draftAtSave.sourceFile ? { sourceFile: draftAtSave.sourceFile } : {}),
+          ...(isLocalToSave ? { localOnly: true } : {}),
         }, accessContext, ws);
-      } else if (!content && contentChanged && draft.revision > 0) {
+      } else if (!content && contentChanged && draftAtSave.revision > 0) {
         await clearSessionIdentityProfileDirectFirst(
-          activeScope,
+          scopeToSave,
           keyToSave,
           accessContext,
-          isLocalProjectMode ? true : undefined,
+          isLocalToSave ? true : undefined,
         );
       }
-      if (!isLocalProjectMode && profile?.scopeKey) {
-        setResolvedScopeKeys((prev) => ({ ...prev, [activeScope]: profile.scopeKey }));
+      fetchSeqRef.current[slotToSave] += 1;
+      if (!isLocalToSave && profile?.scopeKey) {
+        resolvedScopeKeysRef.current = { ...resolvedScopeKeysRef.current, [scopeToSave]: profile.scopeKey };
+        setResolvedScopeKeys((prev) => ({ ...prev, [scopeToSave]: profile.scopeKey }));
       }
       if (contentChanged) {
-        const nextDraft: Draft = {
-          ...draft,
-          content,
-          initial: content,
-          revision: profile?.revision ?? 0,
-          sourceFile: profile?.sourceFile ?? (content ? draft.sourceFile : ''),
-          loaded: true,
-        };
-        if (isLocalProjectMode) {
-          setLocalProjectDraft(nextDraft);
-        } else {
-          setDrafts((current) => ({ ...current, [activeScope]: nextDraft }));
+        const editedDuringSave = editGenRef.current[slotToSave] !== saveStartEditGen;
+        const nextInitial = content;
+        const nextRevision = profile?.revision ?? 0;
+        const nextSourceFile = profile?.sourceFile ?? (content ? draftAtSave.sourceFile : '');
+        if (!editedDuringSave) {
+          editGenRef.current[slotToSave] += 1;
         }
-        setRemoteUpdatedSlots((prev) => (prev[activeSlot] ? { ...prev, [activeSlot]: false } : prev));
+        const applySavedDraft = (current: Draft): Draft => ({
+          ...current,
+          content: editedDuringSave ? current.content : content,
+          initial: nextInitial,
+          revision: nextRevision,
+          sourceFile: editedDuringSave ? current.sourceFile : nextSourceFile,
+          loaded: true,
+        });
+        if (isLocalToSave) {
+          setLocalProjectDraft(applySavedDraft);
+        } else {
+          setDrafts((current) => ({ ...current, [scopeToSave]: applySavedDraft(current[scopeToSave]) }));
+        }
+        setRemoteUpdatedSlots((prev) => (prev[slotToSave] ? { ...prev, [slotToSave]: false } : prev));
+      }
+      if (savingSlotRef.current === slotToSave) {
+        savingSlotRef.current = null;
+      }
+      if (pendingRemoteChangeRef.current[slotToSave]) {
+        pendingRemoteChangeRef.current[slotToSave] = false;
+        void refreshSlot(slotToSave, false);
       }
       if (sessionName && ws) {
         setRefreshPending(true);
@@ -406,6 +610,9 @@ export function SessionIdentityTabs({
         setError(reason instanceof Error ? reason.message : String(reason));
       }
     } finally {
+      if (savingSlotRef.current === slotToSave) {
+        savingSlotRef.current = null;
+      }
       setSaving(false);
     }
   };
@@ -465,8 +672,12 @@ export function SessionIdentityTabs({
                   class="btn btn-secondary btn-sm"
                   style={{ fontSize: 10, padding: '1px 6px' }}
                   onClick={() => {
+                    fetchSeqRef.current.pair += 1;
+                    pendingRemoteChangeRef.current.pair = false;
+                    resolvedScopeKeysRef.current = { ...resolvedScopeKeysRef.current, pair: '' };
                     setManualPairTaskId('');
                     setResolvedScopeKeys((prev) => ({ ...prev, pair: '' }));
+                    setRemoteUpdatedSlots((prev) => (prev.pair ? { ...prev, pair: false } : prev));
                     updateDraft({ content: '', initial: '', revision: 0, loaded: true });
                   }}
                 >
@@ -489,26 +700,7 @@ export function SessionIdentityTabs({
                 type="button"
                 class="btn btn-secondary btn-sm"
                 disabled={disabled || saving || !manualPairTaskId.trim()}
-                onClick={() => {
-                  const tid = manualPairTaskId.trim();
-                  if (!tid) return;
-                  setDrafts((prev) => ({ ...prev, pair: { ...prev.pair, loaded: false } }));
-                  fetchSessionIdentityProfileDirectFirst(SESSION_IDENTITY_SCOPES.PAIR, tid, accessContext, ws)
-                    .then((profile) => {
-                      setDrafts((prev) => ({
-                        ...prev,
-                        pair: {
-                          content: profile?.content ?? '', initial: profile?.content ?? '',
-                          revision: profile?.revision ?? 0, sourceFile: profile?.sourceFile ?? '', loaded: true,
-                        },
-                      }));
-                      setResolvedScopeKeys((prev) => ({ ...prev, pair: tid }));
-                    })
-                    .catch((err) => {
-                      setError(err instanceof Error ? err.message : String(err));
-                      setDrafts((prev) => ({ ...prev, pair: { ...prev.pair, loaded: true } }));
-                    });
-                }}
+                onClick={() => loadPairTask(manualPairTaskId)}
               >
                 {t('session.identityPairLoadTask')}
               </button>
@@ -518,25 +710,7 @@ export function SessionIdentityTabs({
                   class="btn btn-secondary btn-sm"
                   style={{ fontSize: 10, padding: '1px 6px' }}
                   disabled={disabled || saving}
-                  onClick={() => {
-                    setManualPairTaskId('');
-                    setDrafts((prev) => ({ ...prev, pair: { ...prev.pair, loaded: false } }));
-                    fetchSessionIdentityProfileDirectFirst(SESSION_IDENTITY_SCOPES.PAIR, defaultPairTaskId, accessContext, ws)
-                      .then((profile) => {
-                        setDrafts((prev) => ({
-                          ...prev,
-                          pair: {
-                            content: profile?.content ?? '', initial: profile?.content ?? '',
-                            revision: profile?.revision ?? 0, sourceFile: profile?.sourceFile ?? '', loaded: true,
-                          },
-                        }));
-                        setResolvedScopeKeys((prev) => ({ ...prev, pair: defaultPairTaskId }));
-                      })
-                      .catch((err) => {
-                        setError(err instanceof Error ? err.message : String(err));
-                        setDrafts((prev) => ({ ...prev, pair: { ...prev.pair, loaded: true } }));
-                      });
-                  }}
+                  onClick={() => loadPairTask(defaultPairTaskId, true)}
                 >
                   {t('session.identityPairResetTask')}
                 </button>

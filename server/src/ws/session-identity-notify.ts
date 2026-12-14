@@ -2,6 +2,7 @@ import type pg from 'pg';
 import type { Database } from '../db/client.js';
 import type { Env } from '../env.js';
 import logger from '../util/logger.js';
+import { getPodIdentity } from '../util/pod-identity.js';
 import { getSessionIdentityProfileState, projectProfileForSync } from '../db/session-identity-queries.js';
 import {
   SESSION_IDENTITY_SCOPES,
@@ -27,7 +28,11 @@ export function parseSessionIdentityNotifyPayload(rawPayload: string | undefined
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
   const record = parsed as Record<string, unknown>;
   const userId = typeof record.userId === 'string' ? record.userId.trim() : '';
-  const scope = record.scope === 'project' ? 'project' : null;
+  const scope = record.scope === SESSION_IDENTITY_SCOPES.PROJECT
+    ? SESSION_IDENTITY_SCOPES.PROJECT
+    : record.scope === SESSION_IDENTITY_SCOPES.USER
+      ? SESSION_IDENTITY_SCOPES.USER
+      : null;
   const scopeKey = typeof record.scopeKey === 'string' ? record.scopeKey.trim() : '';
   const revision = typeof record.revision === 'number' && Number.isFinite(record.revision) ? record.revision : null;
   const deleted = typeof record.deleted === 'boolean' ? record.deleted : null;
@@ -35,7 +40,18 @@ export function parseSessionIdentityNotifyPayload(rawPayload: string | undefined
   const excludeServerId = typeof record.excludeServerId === 'string' && record.excludeServerId.trim()
     ? record.excludeServerId.trim()
     : undefined;
-  if (!userId || !scope || !scopeKey || !isCanonicalProjectIdentityKey(scopeKey) || revision === null || deleted === null) {
+  const source = record.source === 'web' || record.source === 'mcp' ? record.source : undefined;
+  const updatedAt = typeof record.updatedAt === 'number' && Number.isFinite(record.updatedAt) ? record.updatedAt : undefined;
+  const originPodId = typeof record.originPodId === 'string' && record.originPodId.trim()
+    ? record.originPodId.trim()
+    : undefined;
+  if (!userId || !scope || revision === null || deleted === null) {
+    return null;
+  }
+  if (scope === SESSION_IDENTITY_SCOPES.PROJECT && (!scopeKey || !isCanonicalProjectIdentityKey(scopeKey))) {
+    return null;
+  }
+  if (scope === SESSION_IDENTITY_SCOPES.USER && scopeKey !== '') {
     return null;
   }
   return {
@@ -46,15 +62,55 @@ export function parseSessionIdentityNotifyPayload(rawPayload: string | undefined
     deleted,
     ...(contentHash ? { contentHash } : {}),
     ...(excludeServerId ? { excludeServerId } : {}),
+    ...(source ? { source } : {}),
+    ...(updatedAt !== undefined ? { updatedAt } : {}),
+    ...(originPodId ? { originPodId } : {}),
   };
 }
 
 export async function handleSessionIdentityNotifyPayload(
   db: Database,
   rawPayload: string | undefined,
+  currentPodId: string = getPodIdentity(),
 ): Promise<void> {
   const payload = parseSessionIdentityNotifyPayload(rawPayload);
   if (!payload) return;
+  if (payload.originPodId && payload.originPodId === currentPodId) {
+    return;
+  }
+
+  if (payload.scope === SESSION_IDENTITY_SCOPES.USER) {
+    const hasOnlineDaemons = WsBridge.hasOnlineUserIdentityDaemon(payload.userId, payload.excludeServerId);
+    const hasOpenBrowsers = WsBridge.hasOpenSessionIdentityOwnerBrowsers(payload.userId);
+    if (!hasOnlineDaemons && !hasOpenBrowsers) {
+      return;
+    }
+    const effective = await WsBridge.resolveEffectiveUserIdentity(db, payload.userId);
+    if (hasOnlineDaemons) {
+      await WsBridge.pushEffectiveUserIdentityToOnlineDaemons(db, payload.userId, {
+        ...(payload.excludeServerId ? { excludeServerId: payload.excludeServerId } : {}),
+      });
+    }
+    if (hasOpenBrowsers) {
+      WsBridge.broadcastSessionIdentityChanged({
+        ownerUserId: payload.userId,
+        scope: SESSION_IDENTITY_SCOPES.USER,
+        scopeKey: '',
+        ...(effective
+          ? {
+              deleted: false,
+              revision: effective.revision,
+              updatedAt: effective.updatedAt,
+            }
+          : {
+              deleted: true,
+              updatedAt: payload.updatedAt ?? Date.now(),
+            }),
+        ...(payload.source ? { source: payload.source } : {}),
+      });
+    }
+    return;
+  }
 
   const hasEligibleDaemon = WsBridge.hasEligibleProjectSyncDaemon(
     payload.userId,

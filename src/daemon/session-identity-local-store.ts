@@ -60,7 +60,9 @@ async function forwardSessionIdentityReportViaHook(payload: Record<string, unkno
   if (isUnderTestRunner() && isRealImcodesPath(imcodesHomeDir())) return;
   try {
     const resolution = await resolveHookAuthority();
-    if (!resolution.ok) return;
+    // Fail closed on legacy hook-port records with no verified owner identity so
+    // server.json credentials and identity content are never sent to an unverified listener.
+    if (!resolution.ok || !resolution.owner) return;
     const hookToken = readLocalDaemonServerToken();
     const sessionName = process.env.IMCODES_SESSION?.trim() || process.env.IMCODES_DAEMON_SESSION_NAME?.trim();
     const sessionCred = process.env[HOOK_SESSION_CREDENTIAL_ENV]?.trim();

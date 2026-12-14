@@ -422,6 +422,7 @@ import {
   upsertSessionIdentityMetadata,
   getSessionIdentityMetadata,
   deleteSessionIdentityMetadata,
+  emitSessionIdentityNotify,
   projectProfileForSync,
 } from '../db/session-identity-queries.js';
 import {
@@ -2581,6 +2582,7 @@ export class WsBridge {
     const prevClaimState = this.daemonClaimState;
     this.daemonClaimState = SERVER_CLAIM_STATE.CLAIMED;
     this.daemonOwnerUserId = input.userId;
+    this.verifiedServerOwnerUserId = input.userId && input.userId !== ANONYMOUS_USER_ID ? input.userId : null;
     if (typeof input.serverName === 'string' && input.serverName.trim()) {
       this.serverName = input.serverName.trim();
     }
@@ -2667,6 +2669,8 @@ export class WsBridge {
   /** The authenticated controlled node's public ID (from `servers.node_id`), sent back in its heartbeat acks. */
   private daemonControlledNodeId: ControlledNodeId | null = null;
   private daemonOwnerUserId: string | null = null;
+  /** Verified server owner retained across daemon WS disconnects so open owner browsers stay reachable; cleared only if unclaimed. */
+  private verifiedServerOwnerUserId: string | null = null;
   private lastUserIdentityPublishAttemptPushed = 0;
   private serverName: string | null = null;
   private lastCapabilityRevisionSent = 0;
@@ -7739,6 +7743,7 @@ export class WsBridge {
           this.closeAllTcpTunnels(1008, 'controlled_node_denied');
         }
         if (this.daemonClaimState === SERVER_CLAIM_STATE.UNCLAIMED) {
+          this.verifiedServerOwnerUserId = null;
           this.closeAllTcpTunnels(1008, 'server_unclaimed');
           for (const bs of [...this.browserSockets]) {
             try { bs.close(1008, 'server_unclaimed'); } catch { /* ignore */ }
@@ -7748,6 +7753,13 @@ export class WsBridge {
         this.daemonOwnerUserId = pendingClaimForGen
           ? pendingClaimForGen.userId
           : (typeof server.user_id === 'string' ? server.user_id : null);
+        this.verifiedServerOwnerUserId = (
+          this.daemonClaimState !== SERVER_CLAIM_STATE.UNCLAIMED
+          && this.daemonOwnerUserId
+          && this.daemonOwnerUserId !== ANONYMOUS_USER_ID
+        )
+          ? this.daemonOwnerUserId
+          : null;
         this.lastUserIdentityPublishAttemptPushed = 0;
         this.lastProjectIdentityPushed.clear();
         this.syncedCanonicalProjectKeys.clear();
@@ -8396,6 +8408,9 @@ export class WsBridge {
           this.pendingClaimTransition = null;
           this.daemonClaimState = SERVER_CLAIM_STATE.CLAIMED;
           this.daemonOwnerUserId = pendingClaim.userId;
+          this.verifiedServerOwnerUserId = pendingClaim.userId && pendingClaim.userId !== ANONYMOUS_USER_ID
+            ? pendingClaim.userId
+            : null;
           if (typeof pendingClaim.serverName === 'string' && pendingClaim.serverName.trim()) {
             this.serverName = pendingClaim.serverName.trim();
           }
@@ -21203,13 +21218,28 @@ export class WsBridge {
     if (!cleanUserId) return false;
     for (const bridge of WsBridge.instances.values()) {
       if (bridge.daemonClaimState === SERVER_CLAIM_STATE.UNCLAIMED) continue;
-      if (bridge.daemonOwnerUserId !== cleanUserId) continue;
+      const knownOwner = bridge.daemonOwnerUserId ?? bridge.verifiedServerOwnerUserId;
+      if (knownOwner !== null && knownOwner !== cleanUserId) continue;
       for (const ws of bridge.browserSockets) {
         if (bridge.controlledTargetBrowserSockets.has(ws)) continue;
         if (bridge.browserShareStates.has(ws)) continue;
+        if (bridge.standardGroupBrowserSockets.has(ws)) continue;
         if (bridge.browserUserIds.get(ws) !== cleanUserId) continue;
         if (ws.readyState === WebSocket.OPEN) return true;
       }
+    }
+    return false;
+  }
+
+  static hasOnlineUserIdentityDaemon(userId: string, excludeServerId?: string): boolean {
+    const cleanUserId = typeof userId === 'string' ? userId.trim() : '';
+    if (!cleanUserId) return false;
+    for (const bridge of WsBridge.instances.values()) {
+      if (bridge.serverId === excludeServerId) continue;
+      if (!bridge.authenticated || !bridge.daemonWs || !bridge.db) continue;
+      if (bridge.daemonNodeRole !== NODE_ROLE.FULL) continue;
+      if (bridge.daemonOwnerUserId !== cleanUserId) continue;
+      return true;
     }
     return false;
   }
@@ -21254,16 +21284,19 @@ export class WsBridge {
     for (const bridge of WsBridge.instances.values()) {
       if (targetServerId && bridge.serverId !== targetServerId) continue;
       if (bridge.daemonClaimState === SERVER_CLAIM_STATE.UNCLAIMED) continue;
-      if (bridge.daemonOwnerUserId !== cleanOwnerId) continue;
+      const knownOwner = bridge.daemonOwnerUserId ?? bridge.verifiedServerOwnerUserId;
+      if (knownOwner !== null && knownOwner !== cleanOwnerId) continue;
       for (const ws of bridge.browserSockets) {
         if (bridge.controlledTargetBrowserSockets.has(ws)) continue;
         if (ws.readyState !== WebSocket.OPEN) continue;
         const shareState = bridge.browserShareStates.get(ws);
         if (!shareState) {
+          if (bridge.standardGroupBrowserSockets.has(ws)) continue;
           if (bridge.browserUserIds.get(ws) !== cleanOwnerId) continue;
           if (safeSend(ws, serialized)) sent += 1;
           continue;
         }
+        if (knownOwner !== cleanOwnerId) continue;
         if (input.scope === SESSION_IDENTITY_SCOPES.USER) continue;
         if (input.scope === SESSION_IDENTITY_SCOPES.PROJECT) {
           if (isProjectOwnerOnly) continue;
@@ -21700,13 +21733,24 @@ export class WsBridge {
             // Do not exclude the reporting daemon so remaining org identity is restored immediately.
             resolveExcludeServerId: (effective) => (effective && effective.content ? undefined : this.serverId),
           });
+          const updatedAt = Date.now();
           WsBridge.broadcastSessionIdentityChanged({
             ownerUserId: userId,
             scope: SESSION_IDENTITY_SCOPES.USER,
             scopeKey: '',
-            updatedAt: Date.now(),
+            updatedAt,
             source: reportSource,
           });
+          void emitSessionIdentityNotify(this.db, {
+            userId,
+            scope: SESSION_IDENTITY_SCOPES.USER,
+            scopeKey: '',
+            revision: 0,
+            deleted: true,
+            source: reportSource,
+            updatedAt,
+            originPodId: getPodIdentity(),
+          }).catch(() => {});
           return;
         }
         if (committedSeq !== null) {
@@ -21715,14 +21759,26 @@ export class WsBridge {
             expectedCommittedSeq: committedSeq,
             excludeServerId: this.serverId,
           });
+          const updatedAt = Date.now();
           WsBridge.broadcastSessionIdentityChanged({
             ownerUserId: userId,
             scope: SESSION_IDENTITY_SCOPES.USER,
             scopeKey: '',
             deleted: true,
-            updatedAt: Date.now(),
+            updatedAt,
             source: reportSource,
           });
+          void emitSessionIdentityNotify(this.db, {
+            userId,
+            scope: SESSION_IDENTITY_SCOPES.USER,
+            scopeKey: '',
+            revision: 0,
+            deleted: true,
+            excludeServerId: this.serverId,
+            source: reportSource,
+            updatedAt,
+            originPodId: getPodIdentity(),
+          }).catch(() => {});
           return;
         }
         // No-plugin MCP clear when DB row is already absent: restore open-source broadcast
@@ -21733,14 +21789,26 @@ export class WsBridge {
             scope: 'user',
             deleted: true,
           })), this.serverId);
+          const updatedAt = Date.now();
           WsBridge.broadcastSessionIdentityChanged({
             ownerUserId: userId,
             scope: SESSION_IDENTITY_SCOPES.USER,
             scopeKey: '',
             deleted: true,
-            updatedAt: Date.now(),
+            updatedAt,
             source: reportSource,
           });
+          void emitSessionIdentityNotify(this.db, {
+            userId,
+            scope: SESSION_IDENTITY_SCOPES.USER,
+            scopeKey: '',
+            revision: 0,
+            deleted: true,
+            excludeServerId: this.serverId,
+            source: reportSource,
+            updatedAt,
+            originPodId: getPodIdentity(),
+          }).catch(() => {});
         }
         return;
       }
@@ -21797,6 +21865,7 @@ export class WsBridge {
             return rawContent.length === 0 ? this.serverId : undefined;
           },
         });
+        const updatedAt = dbResult.personalPayload?.updatedAt ?? Date.now();
         WsBridge.broadcastSessionIdentityChanged({
           ownerUserId: userId,
           scope: SESSION_IDENTITY_SCOPES.USER,
@@ -21805,11 +21874,21 @@ export class WsBridge {
             ? {
                 deleted: false,
                 revision: dbResult.personalPayload.revision,
-                updatedAt: dbResult.personalPayload.updatedAt,
+                updatedAt,
               }
-            : { updatedAt: Date.now() }),
+            : { updatedAt }),
           source,
         });
+        void emitSessionIdentityNotify(this.db, {
+          userId,
+          scope: SESSION_IDENTITY_SCOPES.USER,
+          scopeKey: '',
+          revision: dbResult.personalPayload?.revision ?? 0,
+          deleted: !dbResult.personalPayload,
+          source,
+          updatedAt,
+          originPodId: getPodIdentity(),
+        }).catch(() => {});
         return;
       }
 
@@ -21838,6 +21917,17 @@ export class WsBridge {
         updatedAt: dbResult.row.updatedAt,
         source,
       });
+      void emitSessionIdentityNotify(this.db, {
+        userId,
+        scope: SESSION_IDENTITY_SCOPES.USER,
+        scopeKey: '',
+        revision: dbResult.row.revision,
+        deleted: false,
+        ...(truncatedUser.truncated ? {} : { excludeServerId: this.serverId }),
+        source,
+        updatedAt: dbResult.row.updatedAt,
+        originPodId: getPodIdentity(),
+      }).catch(() => {});
     } catch (error) {
       logger.warn({ err: error, serverId: this.serverId }, 'session identity user report failed');
     }

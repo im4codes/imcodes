@@ -1,3 +1,9 @@
+import {
+  SESSION_IDENTITY_MAX_CHARS,
+  SESSION_IDENTITY_SCOPE_KEY_MAX_CHARS,
+  SESSION_IDENTITY_SOURCE_FILE_MAX_CHARS,
+} from './session-identity.js';
+
 /**
  * PROJECT/SESSION-scope identity content lives on the owning daemon's local
  * disk, never on the server (owner rule, tsk_cd_identity_daemon_storage: the
@@ -27,6 +33,16 @@ export const SESSION_IDENTITY_CAPABILITY_PROJECT_SYNC_V1 = 'session-identity.pro
 export const SESSION_IDENTITY_NOTIFY_CHANNEL = 'imcodes_session_identity_sync' as const;
 export const SESSION_IDENTITY_REPORT_HOOK_PATH = '/session-identity/report' as const;
 export const SESSION_IDENTITY_HOOK_TOKEN_HEADER = 'x-imcodes-hook-token' as const;
+/**
+ * Bounded IPC request byte budget for `/session-identity/report`: fits a
+ * full 100K-code-point identity with worst-case JSON escaping (`\uXXXX` = 6
+ * bytes/code point) plus scopeKey, sourceFile, and JSON envelope overhead.
+ */
+export const SESSION_IDENTITY_REPORT_MAX_BODY_BYTES = (
+  SESSION_IDENTITY_MAX_CHARS
+  + SESSION_IDENTITY_SCOPE_KEY_MAX_CHARS
+  + SESSION_IDENTITY_SOURCE_FILE_MAX_CHARS
+) * 6 + 4_096;
 
 export const SESSION_IDENTITY_WS = {
   LOCAL_REQUEST: 'session_identity.local_request',
@@ -190,12 +206,15 @@ export interface SessionIdentityChangedMessage {
 
 export interface SessionIdentityNotifyPayload {
   userId: string;
-  scope: 'project';
+  scope: 'project' | 'user';
   scopeKey: string;
   revision: number;
   deleted: boolean;
   contentHash?: string;
   excludeServerId?: string;
+  source?: 'web' | 'mcp';
+  updatedAt?: number;
+  originPodId?: string;
 }
 
 /** Daemon -> server: "here are the scope keys I might own; send me any content you still have for them." */

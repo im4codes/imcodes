@@ -5,6 +5,7 @@ import {
   deleteCanonicalProjectIdentityAtomic,
   deleteSessionIdentityProfile,
   deleteSessionIdentityMetadata,
+  emitSessionIdentityNotify,
   executeCanonicalProjectBackfill,
   getSessionIdentityProfile,
   getSessionIdentityProfileState,
@@ -19,6 +20,7 @@ import { resolveHttpShareAccess } from './share-http-auth.js';
 import { resolveServerMembershipRole } from '../security/authorization.js';
 import type { Database } from '../db/client.js';
 import logger from '../util/logger.js';
+import { getPodIdentity } from '../util/pod-identity.js';
 import {
   SESSION_IDENTITY_CAPABILITY_PROJECT_SYNC_V1,
   SESSION_IDENTITY_LOCAL_RPC_TIMEOUT_MS,
@@ -475,6 +477,16 @@ export async function handleSessionIdentityPut<
       updatedAt: result.updatedAt,
       source: 'web',
     });
+    void emitSessionIdentityNotify(c.env.DB, {
+      userId: ownerUserId,
+      scope: SESSION_IDENTITY_SCOPES.USER,
+      scopeKey: '',
+      revision: result.revision,
+      deleted: false,
+      source: 'web',
+      updatedAt: result.updatedAt,
+      originPodId: getPodIdentity(),
+    }).catch(() => {});
     return c.json({ profile: result });
   }
   let putProjectCanonicalFlag: boolean | undefined;
@@ -651,14 +663,25 @@ export async function handleSessionIdentityDelete<
         preloadedPersonal: null,
         expectedCommittedSeq: committedSeq,
       }).catch(() => {});
+      const deletedAt = Date.now();
       WsBridge.broadcastSessionIdentityChanged({
         ownerUserId,
         scope: SESSION_IDENTITY_SCOPES.USER,
         scopeKey: '',
         deleted: true,
-        updatedAt: Date.now(),
+        updatedAt: deletedAt,
         source: 'web',
       });
+      void emitSessionIdentityNotify(c.env.DB, {
+        userId: ownerUserId,
+        scope: SESSION_IDENTITY_SCOPES.USER,
+        scopeKey: '',
+        revision: 0,
+        deleted: true,
+        source: 'web',
+        updatedAt: deletedAt,
+        originPodId: getPodIdentity(),
+      }).catch(() => {});
     }
     return c.json({ deleted: result === 'deleted' });
   }

@@ -1786,7 +1786,11 @@ describe('Cross-device shared PROJECT identity & security boundaries (server)', 
 
       // 3. Cross-pod PG NOTIFY with excludeServerId === srvId (NO eligible local daemon on this pod, ONLY open browser)
       clearChanged();
-      const upsertNotifyPayload = mem.notifications.find((n) => n.channel === SESSION_IDENTITY_NOTIFY_CHANNEL && n.payload.includes('"deleted":false'))!.payload;
+      const upsertNotifyPayload = mem.notifications.find(
+        (n) => n.channel === SESSION_IDENTITY_NOTIFY_CHANNEL
+          && n.payload.includes('"scope":"project"')
+          && n.payload.includes('"deleted":false'),
+      )!.payload;
       // Restore non-deleted row so handleSessionIdentityNotifyPayload verifies live content
       mem.seedProfile({
         user_id: 'user-1',
@@ -1876,6 +1880,67 @@ describe('Cross-device shared PROJECT identity & security boundaries (server)', 
       ]);
       expect(changedOf(serverParticipantBrowser)).toHaveLength(0);
       expect(changedOf(sessionParticipantBrowser)).toHaveLength(0);
+
+      // 6. Disconnect daemon (daemonOwnerUserId === null) and verify owner browser STILL gets project & user CHANGED,
+      //    while standardGroupBrowserSockets (non-owner machine-group browser) receives ZERO owner-only notifications.
+      const standardGroupBrowser = makeBrowser();
+      bridge.handleBrowserConnection(standardGroupBrowser as never, 'user-1', mem.db, false, false, 0, true);
+      daemon.close();
+      await flushAsync();
+      clearChanged();
+      standardGroupBrowser.sent.length = 0;
+
+      // Cross-pod user PUT + PG NOTIFY delivered to Pod B (simulated with currentPodId='pod-b'), while same pod skips duplicate!
+      const userPutRes = await app.request('/api/session-identities', {
+        method: 'PUT',
+        headers: { Authorization: bearer(), 'Content-Type': 'application/json' },
+        body: JSON.stringify({ scope: 'user', content: 'Cross-pod user update' }),
+      });
+      expect(userPutRes.status).toBe(200);
+      await flushAsync();
+      expect(changedOf(ownerBrowser)).toEqual([
+        expect.objectContaining({ scope: 'user', scopeKey: '', deleted: false, source: 'web' }),
+      ]);
+      expect(changedOf(standardGroupBrowser)).toHaveLength(0);
+
+      const userNotify = [...mem.notifications].reverse().find(
+        (n) => n.channel === SESSION_IDENTITY_NOTIFY_CHANNEL && n.payload.includes('"scope":"user"') && n.payload.includes('"deleted":false'),
+      );
+      expect(userNotify).toBeTruthy();
+
+      // Same-pod NOTIFY is skipped (no duplicate)
+      clearChanged();
+      await handleSessionIdentityNotifyPayload(mem.db, userNotify!.payload);
+      expect(changedOf(ownerBrowser)).toHaveLength(0);
+
+      // Remote-pod NOTIFY ('pod-b') delivers USER CHANGED even with daemon offline, and keeps standardGroup isolated
+      await handleSessionIdentityNotifyPayload(mem.db, userNotify!.payload, 'pod-b');
+      expect(changedOf(ownerBrowser)).toEqual([
+        expect.objectContaining({ scope: 'user', scopeKey: '', deleted: false, source: 'web' }),
+      ]);
+      expect(changedOf(standardGroupBrowser)).toHaveLength(0);
+
+      // Remote-pod USER DELETE NOTIFY + offline-daemon PROJECT NOTIFY both deliver to open owner browser
+      const userDelRes = await app.request('/api/session-identities?scope=user', {
+        method: 'DELETE',
+        headers: { Authorization: bearer() },
+      });
+      expect(userDelRes.status).toBe(200);
+      await flushAsync();
+      const userDelNotify = [...mem.notifications].reverse().find(
+        (n) => n.channel === SESSION_IDENTITY_NOTIFY_CHANNEL && n.payload.includes('"scope":"user"') && n.payload.includes('"deleted":true'),
+      );
+      expect(userDelNotify).toBeTruthy();
+
+      clearChanged();
+      await handleSessionIdentityNotifyPayload(mem.db, userDelNotify!.payload, 'pod-b');
+      await handleSessionIdentityNotifyPayload(mem.db, upsertNotifyPayload, 'pod-b');
+      expect(changedOf(ownerBrowser)).toEqual([
+        expect.objectContaining({ scope: 'user', scopeKey: '', deleted: true }),
+        expect.objectContaining({ scope: 'project', scopeKey: CANONICAL_PROJECT, deleted: false }),
+      ]);
+      expect(changedOf(standardGroupBrowser)).toHaveLength(0);
+      standardGroupBrowser.close();
     } finally {
       ownerBrowser.close();
       crossAccountBrowser.close();

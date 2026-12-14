@@ -33,9 +33,15 @@ import {
 import {
   SESSION_IDENTITY_HOOK_TOKEN_HEADER,
   SESSION_IDENTITY_REPORT_HOOK_PATH,
+  SESSION_IDENTITY_REPORT_MAX_BODY_BYTES,
   SESSION_IDENTITY_WS,
 } from '../../shared/session-identity-ws.js';
-import { sessionIdentityLocalProjectOverrideKey } from '../../shared/session-identity.js';
+import { hookPortFilePath } from '../../src/daemon/hook-port.js';
+import {
+  SESSION_IDENTITY_MAX_CHARS,
+  SESSION_IDENTITY_SOURCE_FILE_MAX_CHARS,
+  sessionIdentityLocalProjectOverrideKey,
+} from '../../shared/session-identity.js';
 
 const homes: string[] = [];
 const servers: http.Server[] = [];
@@ -223,5 +229,116 @@ describe('stdio MCP -> daemon hook IPC identity reporting', () => {
     await closeHookServer(servers.pop()!);
     const saved = await putLocalSessionIdentityProfile({ scope: 'pair', scopeKey: 'tsk_offline', content: 'Offline safe', source: 'mcp' });
     expect(saved.content).toBe('Offline safe');
+  });
+
+  it('forwards valid worst-case escaped 100K identity + sourceFile over hook IPC and rejects payloads exceeding bounds', async () => {
+    const home = makeIsolatedHome();
+    vi.stubEnv('IMCODES_HOME', home);
+    const serverToken = 'tok-100k-escape-boundary';
+    writeFileSync(
+      join(home, 'server.json'),
+      JSON.stringify({ serverId: 'srv-1', token: serverToken, workerUrl: 'https://example.test' }),
+      'utf8',
+    );
+    chmodSync(join(home, 'server.json'), 0o600);
+
+    const forwarded: Array<Record<string, unknown>> = [];
+    const started = await startHookServer(vi.fn(), {
+      bindListener: bindEphemeral,
+      authorityHome: home,
+      sessionIdentityReportToken: serverToken,
+      forwardSessionIdentityReport: (payload) => {
+        forwarded.push(payload);
+      },
+    });
+    servers.push(started.server);
+    const port = started.port;
+
+    // 100K U+0001 escapes to \u0001 (6 bytes/char => >600KB JSON, previously rejected by 512KB limit)
+    const escaped100k = '\u0001'.repeat(SESSION_IDENTITY_MAX_CHARS);
+    const maxSourceFile = 'a'.repeat(SESSION_IDENTITY_SOURCE_FILE_MAX_CHARS);
+    expect(Buffer.byteLength(JSON.stringify({ content: escaped100k, sourceFile: maxSourceFile }))).toBeGreaterThan(512 * 1024);
+
+    await putLocalSessionIdentityProfile({
+      scope: 'project',
+      scopeKey: 'github.com/im4codes/imcodes',
+      content: escaped100k,
+      source: 'mcp',
+      sourceFile: maxSourceFile,
+    });
+    expect(forwarded).toHaveLength(1);
+    expect(forwarded[0]).toMatchObject({
+      type: SESSION_IDENTITY_WS.PROJECT_REPORT,
+      scopeKey: 'github.com/im4codes/imcodes',
+      sourceFile: maxSourceFile,
+    });
+    expect((forwarded[0]!.content as string).length).toBe(SESSION_IDENTITY_MAX_CHARS);
+
+    // Raw HTTP body exceeding SESSION_IDENTITY_REPORT_MAX_BODY_BYTES is rejected with 413
+    const overBudget = await fetch(`http://127.0.0.1:${port}${SESSION_IDENTITY_REPORT_HOOK_PATH}`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        [SESSION_IDENTITY_HOOK_TOKEN_HEADER]: serverToken,
+      },
+      body: JSON.stringify({
+        type: SESSION_IDENTITY_WS.USER_REPORT,
+        content: 'x'.repeat(SESSION_IDENTITY_REPORT_MAX_BODY_BYTES + 128),
+      }),
+    });
+    expect(overBudget.status).toBe(413);
+
+    // Valid-sized JSON body whose decoded content exceeds 100K code points is rejected with 400
+    const overChars = await fetch(`http://127.0.0.1:${port}${SESSION_IDENTITY_REPORT_HOOK_PATH}`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        [SESSION_IDENTITY_HOOK_TOKEN_HEADER]: serverToken,
+      },
+      body: JSON.stringify({
+        type: SESSION_IDENTITY_WS.USER_REPORT,
+        content: 'x'.repeat(SESSION_IDENTITY_MAX_CHARS + 1),
+      }),
+    });
+    expect(overChars.status).toBe(400);
+    expect(forwarded).toHaveLength(1);
+  });
+
+  it('refuses to send server.json token or identity body to a legacy hook-port with no verified owner', async () => {
+    const home = makeIsolatedHome();
+    vi.stubEnv('IMCODES_HOME', home);
+    writeFileSync(
+      join(home, 'server.json'),
+      JSON.stringify({ serverId: 'srv-1', token: 'secret-daemon-token', workerUrl: 'https://example.test' }),
+      'utf8',
+    );
+    chmodSync(join(home, 'server.json'), 0o600);
+
+    const receivedRequests: Array<{ url?: string; headers: http.IncomingHttpHeaders; body: string }> = [];
+    const rogueListener = http.createServer((req, res) => {
+      let body = '';
+      req.setEncoding('utf8');
+      req.on('data', (chunk) => { body += chunk; });
+      req.on('end', () => {
+        receivedRequests.push({ url: req.url, headers: req.headers, body });
+        res.writeHead(200);
+        res.end('{}');
+      });
+    });
+    await bindEphemeral(rogueListener);
+    servers.push(rogueListener);
+    const port = (rogueListener.address() as { port: number }).port;
+
+    // Write legacy numeric hook-port with NO authority sidecar -> resolveHookAuthority returns { ok: true, owner: null }
+    writeFileSync(hookPortFilePath(home), `${port}\n`, 'utf8');
+
+    const saved = await putLocalSessionIdentityProfile({
+      scope: 'user',
+      scopeKey: '',
+      content: 'Sensitive user identity',
+      source: 'mcp',
+    });
+    expect(saved.content).toBe('Sensitive user identity');
+    expect(receivedRequests).toHaveLength(0);
   });
 });
