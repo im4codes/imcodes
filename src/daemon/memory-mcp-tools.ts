@@ -6842,6 +6842,8 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
             const localObservations: CollabQuotaObservationInput[] = [];
             for (const s of localSessions) {
               if (!s || isIncognitoSessionName(s.name)) continue;
+              if (s.state === 'stopped') continue;
+              if (s.executionCloneMetadata?.kind === EXECUTION_CLONE_KIND) continue;
               if (isKnownTestSessionLike({ name: s.name, projectName: s.projectName, projectDir: s.projectDir })) continue;
               if (!s.quotaLabel && !s.quotaUsageLabel && !s.quotaMeta) continue;
               localObservations.push({

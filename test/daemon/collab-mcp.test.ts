@@ -2315,5 +2315,137 @@ describe('cross-server collaboration MCP tools and inbound delivery', () => {
     });
     await legacy.client.close();
     await legacy.server.close();
+
+    // 3. Stopped sessions and execution clones holding stale quota must NEVER leak into selfServer fallback
+    //    (covers both legacy selfServer-absent AND modern missing-provider merge paths)
+    const stoppedSessionsList = () => ([
+      {
+        name: 'deck_sub_stopped-clone',
+        projectName: 'imcodes',
+        projectDir: '/home/k1/codedeck',
+        role: 'w1',
+        agentType: 'codex-sdk',
+        state: 'stopped',
+        reconciles: 0,
+        label: null,
+        quotaLabel: '7d 99%',
+        quotaMeta: { primary: { usedPercent: 99, windowDurationMins: 10080 } },
+        executionCloneMetadata: { kind: 'execution_clone', parentRunId: 'run-stopped' },
+        updatedAt: 9999,
+      },
+      {
+        name: 'deck_stopped_main',
+        projectName: 'imcodes',
+        projectDir: '/home/k1/codedeck',
+        role: 'brain',
+        agentType: 'claude-code-sdk',
+        state: 'stopped',
+        reconciles: 0,
+        label: null,
+        quotaLabel: '7d 88%',
+        quotaMeta: { secondary: { usedPercent: 88, windowDurationMins: 10080 } },
+        updatedAt: 9999,
+      },
+      {
+        name: 'deck_sub_active-clone',
+        projectName: 'imcodes',
+        projectDir: '/home/k1/codedeck',
+        role: 'w2',
+        agentType: 'qwen',
+        state: 'idle',
+        reconciles: 0,
+        label: null,
+        quotaLabel: '5h 77%',
+        quotaMeta: { primary: { usedPercent: 77, windowDurationMins: 300 } },
+        executionCloneMetadata: { kind: 'execution_clone', parentRunId: 'run-active' },
+        updatedAt: 9999,
+      },
+      {
+        name: 'deck_imcodes_brain',
+        projectName: 'imcodes',
+        projectDir: '/home/k1/codedeck',
+        role: 'brain',
+        agentType: 'agy-sdk',
+        state: 'idle',
+        reconciles: 0,
+        label: null,
+        quotaLabel: 'Gemini 5h 1% · 7d 5%',
+        quotaMeta: {
+          groups: [
+            {
+              id: 'gemini',
+              label: 'Gemini',
+              primary: { usedPercent: 1, windowDurationMins: 300 },
+              secondary: { usedPercent: 5, windowDurationMins: 10080 },
+            },
+          ],
+        },
+        updatedAt: 8888,
+      },
+    ] as any);
+
+    const filteredLegacyFetch = vi.fn(async () => new Response(JSON.stringify({
+      ok: true,
+      sameProjectOnly: true,
+      filterProject: 'imcodes',
+      servers: [],
+    }), { status: 200, headers: { 'content-type': 'application/json' } }));
+    const filteredLegacy = await connectDynamicClient(
+      { sessionName: 'deck_imcodes_brain', projectName: 'imcodes' },
+      {
+        collabDeps: {
+          clientDeps: {
+            loadCredential: async () => ({ serverUrl: 'https://app.example.invalid', serverId: 'srv-legacy', token: 'tok-src' }),
+            fetchImpl: filteredLegacyFetch as unknown as typeof fetch,
+          },
+        },
+        sendDeps: { listSessions: stoppedSessionsList },
+      },
+    );
+    await filteredLegacy.client.callTool({ name: 'mcp_tool_search', arguments: { query: 'group:collab' } });
+    const filteredLegacyRes = await filteredLegacy.client.callTool({ name: 'collab_list_targets', arguments: {} });
+    const filteredLegacyParsed = JSON.parse((filteredLegacyRes.content as Array<{ text: string }>)[0]!.text);
+    expect(filteredLegacyParsed.selfServer.quotaSummary.providers).toEqual([
+      expect.objectContaining({ agentType: 'agy-sdk', groupId: 'gemini', sevenDayUsedPercent: 5 }),
+    ]);
+    await filteredLegacy.client.close();
+    await filteredLegacy.server.close();
+
+    const filteredModernFetch = vi.fn(async () => new Response(JSON.stringify({
+      ok: true,
+      sameProjectOnly: true,
+      filterProject: 'imcodes',
+      selfServer: {
+        serverId: 'srv-k1',
+        serverName: 'k1-srv',
+        quotaSummary: {
+          providers: [
+            { agentType: 'agy-sdk', groupId: 'gemini', fiveHourUsedPercent: 1, sevenDayUsedPercent: 5, updatedAt: 8888 },
+          ],
+          updatedAt: 8888,
+        },
+      },
+      servers: [],
+    }), { status: 200, headers: { 'content-type': 'application/json' } }));
+    const filteredModern = await connectDynamicClient(
+      { sessionName: 'deck_imcodes_brain', projectName: 'imcodes' },
+      {
+        collabDeps: {
+          clientDeps: {
+            loadCredential: async () => ({ serverUrl: 'https://app.example.invalid', serverId: 'srv-k1', token: 'tok-src' }),
+            fetchImpl: filteredModernFetch as unknown as typeof fetch,
+          },
+        },
+        sendDeps: { listSessions: stoppedSessionsList },
+      },
+    );
+    await filteredModern.client.callTool({ name: 'mcp_tool_search', arguments: { query: 'group:collab' } });
+    const filteredModernRes = await filteredModern.client.callTool({ name: 'collab_list_targets', arguments: {} });
+    const filteredModernParsed = JSON.parse((filteredModernRes.content as Array<{ text: string }>)[0]!.text);
+    expect(filteredModernParsed.selfServer.quotaSummary.providers).toEqual([
+      expect.objectContaining({ agentType: 'agy-sdk', groupId: 'gemini', sevenDayUsedPercent: 5 }),
+    ]);
+    await filteredModern.client.close();
+    await filteredModern.server.close();
   });
 });

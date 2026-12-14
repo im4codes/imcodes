@@ -160,6 +160,7 @@ function makeCollabTestEnv() {
       }
       if (sql.startsWith('UPDATE sessions AS t') && sql.includes('RETURNING t.name AS entity_key')) {
         const serverId = String(params[0]);
+        const clearOnlyExisting = sql.includes('t.quota_label IS NOT NULL');
         const updatedKeys: Array<{ entity_key: string }> = [];
         for (let i = 1; i < params.length; i += 5) {
           const key = String(params[i]);
@@ -168,7 +169,11 @@ function makeCollabTestEnv() {
           const qMeta = params[i + 3] == null ? null : JSON.parse(String(params[i + 3]));
           const qUpdatedAt = Number(params[i + 4]);
           const row = sessions.find((s) => s.server_id === serverId && s.name === key);
-          if (row) {
+          if (
+            row
+            && (row.quota_updated_at == null || row.quota_updated_at < qUpdatedAt)
+            && (!clearOnlyExisting || row.quota_label != null || row.quota_usage_label != null || row.quota_meta != null)
+          ) {
             row.quota_label = qLabel;
             row.quota_usage_label = qUsage;
             row.quota_meta = qMeta;
@@ -181,6 +186,7 @@ function makeCollabTestEnv() {
       }
       if (sql.startsWith('UPDATE sub_sessions AS t') && sql.includes('RETURNING t.id AS entity_key')) {
         const serverId = String(params[0]);
+        const clearOnlyExisting = sql.includes('t.quota_label IS NOT NULL');
         const updatedKeys: Array<{ entity_key: string }> = [];
         for (let i = 1; i < params.length; i += 5) {
           const key = String(params[i]);
@@ -189,7 +195,11 @@ function makeCollabTestEnv() {
           const qMeta = params[i + 3] == null ? null : JSON.parse(String(params[i + 3]));
           const qUpdatedAt = Number(params[i + 4]);
           const row = subSessions.find((s) => s.server_id === serverId && s.id === key);
-          if (row) {
+          if (
+            row
+            && (row.quota_updated_at == null || row.quota_updated_at < qUpdatedAt)
+            && (!clearOnlyExisting || row.quota_label != null || row.quota_usage_label != null || row.quota_meta != null)
+          ) {
             row.quota_label = qLabel;
             row.quota_usage_label = qUsage;
             row.quota_meta = qMeta;
@@ -303,6 +313,12 @@ function makeCollabTestEnv() {
           };
           subSessions.push(row);
         } else {
+          if (row.type !== subType || row.closed_at != null) {
+            row.quota_label = null;
+            row.quota_usage_label = null;
+            row.quota_meta = null;
+            row.quota_updated_at = null;
+          }
           row.type = subType;
           row.closed_at = null;
         }
@@ -2326,6 +2342,194 @@ describe('cross-server collaboration routes and guards', () => {
         primary: { usedPercent: 8, windowDurationMins: 300 },
         secondary: { usedPercent: 4.5, windowDurationMins: 10080, resetsAt: 1790200000 },
       },
+    });
+  });
+
+  it('prevents A->B->A fast queue drop, preserves omitted quota fields, executes cold explicit clear once, clears on provider switch, and isolates subsession quota failures', async () => {
+    const ctx = makeCollabTestEnv();
+    const now = Date.now();
+    const tok = registerServer(ctx, { id: 'srv-race', name: 'race-srv', status: 'online', heartbeatAt: now });
+    ctx.sessions.push({
+      server_id: 'srv-race',
+      name: 'deck_race_brain',
+      project_name: 'imcodes',
+      project_dir: '/home/k1/codedeck',
+      label: 'Brain',
+      role: 'brain',
+      agent_type: 'codex-sdk',
+      state: 'idle',
+      created_at: now - 5_000,
+      quota_label: 'stale 90%',
+      quota_usage_label: null,
+      quota_meta: { primary: { usedPercent: 90, windowDurationMins: 10080 } },
+      quota_updated_at: now - 2_000,
+    });
+
+    // Gate SQL updates on sessions so we can reproduce A -> B -> A while B write is in-flight
+    let releaseFirstBWrite: (() => void) | null = null;
+    let gateNextSessionQuotaWrite = false;
+    let shouldFailSubQuotaWrite = false;
+    const origQuery = ctx.db.query!;
+    ctx.db.query = async <T = unknown>(sql: string, params: unknown[] = []): Promise<T[]> => {
+      if (gateNextSessionQuotaWrite && sql.startsWith('UPDATE sessions AS t')) {
+        gateNextSessionQuotaWrite = false;
+        await new Promise<void>((res) => {
+          releaseFirstBWrite = res;
+        });
+      }
+      if (shouldFailSubQuotaWrite && sql.startsWith('UPDATE sub_sessions AS t')) {
+        throw new Error('simulated transient PG failure');
+      }
+      return origQuery<T>(sql, params);
+    };
+
+    const conn = await attachMockDaemonBridge(ctx, 'srv-race', tok);
+    const bridge = WsBridge.get('srv-race');
+
+    // 1. Cold reconnect with omitted quota fields preserves existing DB quota
+    conn.emitRaw({
+      type: 'session_list',
+      sessions: [{ name: 'deck_race_brain', state: 'idle', project: 'imcodes', agentType: 'codex-sdk' }],
+    });
+    await new Promise((r) => setTimeout(r, 25));
+    expect(ctx.sessions[0]!.quota_label).toBe('stale 90%');
+
+    // 2. Cold reconnect with explicit nulls clears stale DB quota ONCE, and repeating skips extra SQL
+    conn.emitRaw({
+      type: 'session_list',
+      sessions: [{
+        name: 'deck_race_brain',
+        state: 'idle',
+        project: 'imcodes',
+        agentType: 'codex-sdk',
+        quotaLabel: null,
+        quotaUsageLabel: null,
+        quotaMeta: null,
+      }],
+    });
+    await vi.waitFor(() => {
+      expect(ctx.sessions[0]!.quota_label).toBeNull();
+    });
+    const clearWriteCount = ctx.quotaDbWrites.filter((w) => w.table === 'sessions').length;
+    conn.emitRaw({
+      type: 'session_list',
+      sessions: [{
+        name: 'deck_race_brain',
+        state: 'idle',
+        project: 'imcodes',
+        agentType: 'codex-sdk',
+        quotaLabel: null,
+        quotaUsageLabel: null,
+        quotaMeta: null,
+      }],
+    });
+    await new Promise((r) => setTimeout(r, 25));
+    expect(ctx.quotaDbWrites.filter((w) => w.table === 'sessions').length).toBe(clearWriteCount);
+
+    // 3. Establish baseline A (11%), then emit B (55%, paused in-flight), then emit A (11%) BEFORE B resolves
+    conn.emitRaw({
+      type: 'session_list',
+      sessions: [{
+        name: 'deck_race_brain',
+        state: 'idle',
+        project: 'imcodes',
+        agentType: 'codex-sdk',
+        quotaLabel: '7d 11%',
+        quotaMeta: { primary: { usedPercent: 11, windowDurationMins: 10080 } },
+      }],
+    });
+    await vi.waitFor(() => {
+      expect(ctx.sessions[0]!.quota_label).toBe('7d 11%');
+    });
+
+    gateNextSessionQuotaWrite = true;
+    conn.emitRaw({
+      type: 'session_list',
+      sessions: [{
+        name: 'deck_race_brain',
+        state: 'idle',
+        project: 'imcodes',
+        agentType: 'codex-sdk',
+        quotaLabel: '7d 55%',
+        quotaMeta: { primary: { usedPercent: 55, windowDurationMins: 10080 } },
+      }],
+    });
+    await vi.waitFor(() => expect(releaseFirstBWrite).not.toBeNull());
+
+    // Frame A arrives while B's SQL update is still awaiting PG response
+    conn.emitRaw({
+      type: 'session_list',
+      sessions: [{
+        name: 'deck_race_brain',
+        state: 'idle',
+        project: 'imcodes',
+        agentType: 'codex-sdk',
+        quotaLabel: '7d 11%',
+        quotaMeta: { primary: { usedPercent: 11, windowDurationMins: 10080 } },
+      }],
+    });
+    releaseFirstBWrite!();
+    await vi.waitFor(() => {
+      expect(ctx.sessions[0]!.quota_label).toBe('7d 11%');
+    }, { timeout: 2000 });
+    // Ensure it didn't stick on B (55%) even after microtasks settle
+    await new Promise((r) => setTimeout(r, 25));
+    expect(ctx.sessions[0]!.quota_label).toBe('7d 11%');
+
+    // 4. Provider switch (codex-sdk -> claude-code-sdk) even omitting quota clears old quota
+    conn.emitRaw({
+      type: 'session_list',
+      sessions: [{ name: 'deck_race_brain', state: 'idle', project: 'imcodes', agentType: 'claude-code-sdk' }],
+    });
+    await vi.waitFor(() => {
+      expect(ctx.sessions[0]!.quota_label).toBeNull();
+    });
+
+    // 5. Subsession quota SQL error does NOT break subsession.created broadcast, and subsequent retry persists cleanly
+    const broadcasts: string[] = [];
+    class MockBrowserWs extends EventEmitter {
+      readyState = 1;
+      send(data: string) {
+        broadcasts.push(data);
+      }
+      close() {
+        this.readyState = 3;
+        this.emit('close');
+      }
+      terminate() {
+        this.readyState = 3;
+        this.emit('close');
+      }
+    }
+    const fakeBrowser = new MockBrowserWs();
+    bridge.handleBrowserConnection(fakeBrowser as never, 'user-1', ctx.db);
+
+    shouldFailSubQuotaWrite = true;
+    conn.emitRaw({
+      type: 'subsession.sync',
+      id: 'subfail1',
+      sessionType: 'codex-sdk',
+      parentSession: 'deck_race_brain',
+      cwd: '/home/k1/codedeck',
+      quotaLabel: '7d 19%',
+      quotaMeta: { primary: { usedPercent: 19, windowDurationMins: 10080 } },
+    });
+    await vi.waitFor(() => {
+      expect(broadcasts.some((b) => b.includes('subsession.created') && b.includes('subfail1'))).toBe(true);
+    });
+    // Row stayed uncached so recovery retry succeeds once DB recovers
+    shouldFailSubQuotaWrite = false;
+    conn.emitRaw({
+      type: 'subsession.sync',
+      id: 'subfail1',
+      sessionType: 'codex-sdk',
+      parentSession: 'deck_race_brain',
+      cwd: '/home/k1/codedeck',
+      quotaLabel: '7d 19%',
+      quotaMeta: { primary: { usedPercent: 19, windowDurationMins: 10080 } },
+    });
+    await vi.waitFor(() => {
+      expect(ctx.subSessions.find((s) => s.id === 'subfail1')?.quota_label).toBe('7d 19%');
     });
   });
 });

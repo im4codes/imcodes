@@ -1150,6 +1150,10 @@ export async function upsertDbSession(
        effort = excluded.effort,
        transport_config = excluded.transport_config,
        service_tier = excluded.service_tier,
+       quota_label = CASE WHEN sessions.agent_type IS DISTINCT FROM excluded.agent_type THEN NULL ELSE sessions.quota_label END,
+       quota_usage_label = CASE WHEN sessions.agent_type IS DISTINCT FROM excluded.agent_type THEN NULL ELSE sessions.quota_usage_label END,
+       quota_meta = CASE WHEN sessions.agent_type IS DISTINCT FROM excluded.agent_type THEN NULL ELSE sessions.quota_meta END,
+       quota_updated_at = CASE WHEN sessions.agent_type IS DISTINCT FROM excluded.agent_type THEN NULL ELSE sessions.quota_updated_at END,
        updated_at = GREATEST(COALESCE(sessions.updated_at, 0) + 1, excluded.updated_at)`,
     [
       id,
@@ -2169,7 +2173,7 @@ export async function upsertSubSessionWithResult(
   ];
   const baseSql = `INSERT INTO sub_sessions (id, server_id, type, shell_bin, cwd, label, closed_at, cc_session_id, gemini_session_id, parent_session, runtime_type, provider_id, provider_session_id, description, created_at, updated_at, cc_preset_id, requested_model, active_model, effort, transport_config, execution_clone_metadata)
      VALUES ($1, $2, $3, $4, $5, $6, NULL, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20::jsonb, $21::jsonb)
-     ON CONFLICT (id, server_id) DO UPDATE SET type = EXCLUDED.type, shell_bin = EXCLUDED.shell_bin, cwd = EXCLUDED.cwd, label = COALESCE(EXCLUDED.label, sub_sessions.label), closed_at = NULL, cc_session_id = CASE WHEN EXCLUDED.execution_clone_metadata->>'kind' = 'execution_clone' THEN EXCLUDED.cc_session_id ELSE COALESCE(EXCLUDED.cc_session_id, sub_sessions.cc_session_id) END, gemini_session_id = CASE WHEN EXCLUDED.execution_clone_metadata->>'kind' = 'execution_clone' THEN EXCLUDED.gemini_session_id ELSE COALESCE(EXCLUDED.gemini_session_id, sub_sessions.gemini_session_id) END, parent_session = COALESCE(EXCLUDED.parent_session, sub_sessions.parent_session), runtime_type = COALESCE(EXCLUDED.runtime_type, sub_sessions.runtime_type), provider_id = COALESCE(EXCLUDED.provider_id, sub_sessions.provider_id), provider_session_id = CASE WHEN EXCLUDED.execution_clone_metadata->>'kind' = 'execution_clone' THEN EXCLUDED.provider_session_id ELSE COALESCE(EXCLUDED.provider_session_id, sub_sessions.provider_session_id) END, description = COALESCE(EXCLUDED.description, sub_sessions.description), updated_at = GREATEST(COALESCE(sub_sessions.updated_at, 0) + 1, EXCLUDED.updated_at), cc_preset_id = COALESCE(EXCLUDED.cc_preset_id, sub_sessions.cc_preset_id), requested_model = COALESCE(EXCLUDED.requested_model, sub_sessions.requested_model), active_model = COALESCE(EXCLUDED.active_model, sub_sessions.active_model), effort = COALESCE(EXCLUDED.effort, sub_sessions.effort), transport_config = sub_sessions.transport_config, execution_clone_metadata = EXCLUDED.execution_clone_metadata`;
+     ON CONFLICT (id, server_id) DO UPDATE SET type = EXCLUDED.type, shell_bin = EXCLUDED.shell_bin, cwd = EXCLUDED.cwd, label = COALESCE(EXCLUDED.label, sub_sessions.label), closed_at = NULL, cc_session_id = CASE WHEN EXCLUDED.execution_clone_metadata->>'kind' = 'execution_clone' THEN EXCLUDED.cc_session_id ELSE COALESCE(EXCLUDED.cc_session_id, sub_sessions.cc_session_id) END, gemini_session_id = CASE WHEN EXCLUDED.execution_clone_metadata->>'kind' = 'execution_clone' THEN EXCLUDED.gemini_session_id ELSE COALESCE(EXCLUDED.gemini_session_id, sub_sessions.gemini_session_id) END, parent_session = COALESCE(EXCLUDED.parent_session, sub_sessions.parent_session), runtime_type = COALESCE(EXCLUDED.runtime_type, sub_sessions.runtime_type), provider_id = COALESCE(EXCLUDED.provider_id, sub_sessions.provider_id), provider_session_id = CASE WHEN EXCLUDED.execution_clone_metadata->>'kind' = 'execution_clone' THEN EXCLUDED.provider_session_id ELSE COALESCE(EXCLUDED.provider_session_id, sub_sessions.provider_session_id) END, description = COALESCE(EXCLUDED.description, sub_sessions.description), updated_at = GREATEST(COALESCE(sub_sessions.updated_at, 0) + 1, EXCLUDED.updated_at), cc_preset_id = COALESCE(EXCLUDED.cc_preset_id, sub_sessions.cc_preset_id), requested_model = COALESCE(EXCLUDED.requested_model, sub_sessions.requested_model), active_model = COALESCE(EXCLUDED.active_model, sub_sessions.active_model), effort = COALESCE(EXCLUDED.effort, sub_sessions.effort), transport_config = sub_sessions.transport_config, execution_clone_metadata = EXCLUDED.execution_clone_metadata, quota_label = CASE WHEN sub_sessions.type IS DISTINCT FROM EXCLUDED.type OR sub_sessions.closed_at IS NOT NULL THEN NULL ELSE sub_sessions.quota_label END, quota_usage_label = CASE WHEN sub_sessions.type IS DISTINCT FROM EXCLUDED.type OR sub_sessions.closed_at IS NOT NULL THEN NULL ELSE sub_sessions.quota_usage_label END, quota_meta = CASE WHEN sub_sessions.type IS DISTINCT FROM EXCLUDED.type OR sub_sessions.closed_at IS NOT NULL THEN NULL ELSE sub_sessions.quota_meta END, quota_updated_at = CASE WHEN sub_sessions.type IS DISTINCT FROM EXCLUDED.type OR sub_sessions.closed_at IS NOT NULL THEN NULL ELSE sub_sessions.quota_updated_at END`;
 
   let committed: DbSubSession | null = null;
   if (typeof db.queryOne === 'function') {
@@ -2336,7 +2340,7 @@ export async function createSubSessionsBatch(
   }
   const baseSql = `INSERT INTO sub_sessions (id, server_id, type, shell_bin, cwd, label, closed_at, cc_session_id, gemini_session_id, parent_session, runtime_type, provider_id, provider_session_id, description, created_at, updated_at, cc_preset_id, requested_model, active_model, effort, transport_config, execution_clone_metadata)
      VALUES ${tuples.join(', ')}
-     ON CONFLICT (id, server_id) DO UPDATE SET type = EXCLUDED.type, shell_bin = EXCLUDED.shell_bin, cwd = EXCLUDED.cwd, label = COALESCE(EXCLUDED.label, sub_sessions.label), closed_at = NULL, cc_session_id = CASE WHEN EXCLUDED.execution_clone_metadata->>'kind' = 'execution_clone' THEN EXCLUDED.cc_session_id ELSE COALESCE(EXCLUDED.cc_session_id, sub_sessions.cc_session_id) END, gemini_session_id = CASE WHEN EXCLUDED.execution_clone_metadata->>'kind' = 'execution_clone' THEN EXCLUDED.gemini_session_id ELSE COALESCE(EXCLUDED.gemini_session_id, sub_sessions.gemini_session_id) END, parent_session = COALESCE(EXCLUDED.parent_session, sub_sessions.parent_session), runtime_type = COALESCE(EXCLUDED.runtime_type, sub_sessions.runtime_type), provider_id = COALESCE(EXCLUDED.provider_id, sub_sessions.provider_id), provider_session_id = CASE WHEN EXCLUDED.execution_clone_metadata->>'kind' = 'execution_clone' THEN EXCLUDED.provider_session_id ELSE COALESCE(EXCLUDED.provider_session_id, sub_sessions.provider_session_id) END, description = COALESCE(EXCLUDED.description, sub_sessions.description), updated_at = GREATEST(COALESCE(sub_sessions.updated_at, 0) + 1, EXCLUDED.updated_at), cc_preset_id = COALESCE(EXCLUDED.cc_preset_id, sub_sessions.cc_preset_id), requested_model = COALESCE(EXCLUDED.requested_model, sub_sessions.requested_model), active_model = COALESCE(EXCLUDED.active_model, sub_sessions.active_model), effort = COALESCE(EXCLUDED.effort, sub_sessions.effort), transport_config = sub_sessions.transport_config, execution_clone_metadata = EXCLUDED.execution_clone_metadata`;
+     ON CONFLICT (id, server_id) DO UPDATE SET type = EXCLUDED.type, shell_bin = EXCLUDED.shell_bin, cwd = EXCLUDED.cwd, label = COALESCE(EXCLUDED.label, sub_sessions.label), closed_at = NULL, cc_session_id = CASE WHEN EXCLUDED.execution_clone_metadata->>'kind' = 'execution_clone' THEN EXCLUDED.cc_session_id ELSE COALESCE(EXCLUDED.cc_session_id, sub_sessions.cc_session_id) END, gemini_session_id = CASE WHEN EXCLUDED.execution_clone_metadata->>'kind' = 'execution_clone' THEN EXCLUDED.gemini_session_id ELSE COALESCE(EXCLUDED.gemini_session_id, sub_sessions.gemini_session_id) END, parent_session = COALESCE(EXCLUDED.parent_session, sub_sessions.parent_session), runtime_type = COALESCE(EXCLUDED.runtime_type, sub_sessions.runtime_type), provider_id = COALESCE(EXCLUDED.provider_id, sub_sessions.provider_id), provider_session_id = CASE WHEN EXCLUDED.execution_clone_metadata->>'kind' = 'execution_clone' THEN EXCLUDED.provider_session_id ELSE COALESCE(EXCLUDED.provider_session_id, sub_sessions.provider_session_id) END, description = COALESCE(EXCLUDED.description, sub_sessions.description), updated_at = GREATEST(COALESCE(sub_sessions.updated_at, 0) + 1, EXCLUDED.updated_at), cc_preset_id = COALESCE(EXCLUDED.cc_preset_id, sub_sessions.cc_preset_id), requested_model = COALESCE(EXCLUDED.requested_model, sub_sessions.requested_model), active_model = COALESCE(EXCLUDED.active_model, sub_sessions.active_model), effort = COALESCE(EXCLUDED.effort, sub_sessions.effort), transport_config = sub_sessions.transport_config, execution_clone_metadata = EXCLUDED.execution_clone_metadata, quota_label = CASE WHEN sub_sessions.type IS DISTINCT FROM EXCLUDED.type OR sub_sessions.closed_at IS NOT NULL THEN NULL ELSE sub_sessions.quota_label END, quota_usage_label = CASE WHEN sub_sessions.type IS DISTINCT FROM EXCLUDED.type OR sub_sessions.closed_at IS NOT NULL THEN NULL ELSE sub_sessions.quota_usage_label END, quota_meta = CASE WHEN sub_sessions.type IS DISTINCT FROM EXCLUDED.type OR sub_sessions.closed_at IS NOT NULL THEN NULL ELSE sub_sessions.quota_meta END, quota_updated_at = CASE WHEN sub_sessions.type IS DISTINCT FROM EXCLUDED.type OR sub_sessions.closed_at IS NOT NULL THEN NULL ELSE sub_sessions.quota_updated_at END`;
 
   if (typeof db.query === 'function') {
     const returned = await db.query<Pick<DbSubSession, 'id' | 'transport_config' | 'updated_at'>>(
@@ -2381,7 +2385,17 @@ export async function updateSubSession(
   const parts: string[] = [];
   const vals: unknown[] = [];
   let idx = 1;
-  if ('type' in fields && typeof fields.type === 'string' && fields.type.trim()) { parts.push(`type = $${idx++}`); vals.push(fields.type.trim()); }
+  if ('type' in fields && typeof fields.type === 'string' && fields.type.trim()) {
+    const typeParamIdx = idx++;
+    parts.push(`type = $${typeParamIdx}`);
+    vals.push(fields.type.trim());
+    parts.push(
+      `quota_label = CASE WHEN sub_sessions.type IS DISTINCT FROM $${typeParamIdx} THEN NULL ELSE sub_sessions.quota_label END`,
+      `quota_usage_label = CASE WHEN sub_sessions.type IS DISTINCT FROM $${typeParamIdx} THEN NULL ELSE sub_sessions.quota_usage_label END`,
+      `quota_meta = CASE WHEN sub_sessions.type IS DISTINCT FROM $${typeParamIdx} THEN NULL ELSE sub_sessions.quota_meta END`,
+      `quota_updated_at = CASE WHEN sub_sessions.type IS DISTINCT FROM $${typeParamIdx} THEN NULL ELSE sub_sessions.quota_updated_at END`,
+    );
+  }
   if ('label' in fields) { parts.push(`label = $${idx++}`); vals.push(fields.label ?? null); }
   if ('closed_at' in fields) { parts.push(`closed_at = $${idx++}`); vals.push(fields.closed_at ?? null); }
   if ('gemini_session_id' in fields) { parts.push(`gemini_session_id = $${idx++}`); vals.push(fields.gemini_session_id ?? null); }
@@ -2435,23 +2449,17 @@ export interface SessionQuotaPersistItem {
   quotaUsageLabel: string | null;
   quotaMeta: ProviderQuotaMeta | null;
   quotaUpdatedAt: number;
+  clearOnlyIfExisting?: boolean;
 }
 
-async function updateEntityQuotaBatch(
+async function runEntityQuotaBatchUpdate(
   db: Database,
   table: 'sessions' | 'sub_sessions',
   serverId: string,
-  entries: readonly SessionQuotaPersistItem[],
+  items: readonly SessionQuotaPersistItem[],
+  clearOnlyIfExisting: boolean,
 ): Promise<Set<string> | null> {
-  if (entries.length === 0) return new Set();
-  const deduped = new Map<string, SessionQuotaPersistItem>();
-  for (const entry of entries) {
-    if (!entry.key) continue;
-    deduped.set(entry.key, entry);
-  }
-  const items = [...deduped.values()];
   if (items.length === 0) return new Set();
-
   const keyCol = table === 'sessions' ? 'name' : 'id';
   const params: unknown[] = [serverId];
   const tuples: string[] = [];
@@ -2469,6 +2477,9 @@ async function updateEntityQuotaBatch(
       item.quotaUpdatedAt,
     );
   }
+  const existingFilter = clearOnlyIfExisting
+    ? '\n     AND (t.quota_label IS NOT NULL OR t.quota_usage_label IS NOT NULL OR t.quota_meta IS NOT NULL)'
+    : '';
   const baseSql = `UPDATE ${table} AS t
      SET quota_label = v.quota_label,
          quota_usage_label = v.quota_usage_label,
@@ -2476,7 +2487,8 @@ async function updateEntityQuotaBatch(
          quota_updated_at = v.quota_updated_at
     FROM (VALUES ${tuples.join(', ')}) AS v(entity_key, quota_label, quota_usage_label, quota_meta, quota_updated_at)
    WHERE t.server_id = $1
-     AND t.${keyCol} = v.entity_key`;
+     AND t.${keyCol} = v.entity_key
+     AND (t.quota_updated_at IS NULL OR t.quota_updated_at < v.quota_updated_at)${existingFilter}`;
 
   if (typeof db.query === 'function') {
     const rows = await db.query<{ entity_key?: unknown }>(`${baseSql} RETURNING t.${keyCol} AS entity_key`, params);
@@ -2491,6 +2503,45 @@ async function updateEntityQuotaBatch(
 
   await db.execute(baseSql, params);
   return null;
+}
+
+async function updateEntityQuotaBatch(
+  db: Database,
+  table: 'sessions' | 'sub_sessions',
+  serverId: string,
+  entries: readonly SessionQuotaPersistItem[],
+): Promise<Set<string> | null> {
+  if (entries.length === 0) return new Set();
+  const deduped = new Map<string, SessionQuotaPersistItem>();
+  for (const entry of entries) {
+    if (!entry.key) continue;
+    deduped.set(entry.key, entry);
+  }
+  const regularItems: SessionQuotaPersistItem[] = [];
+  const clearOnlyItems: SessionQuotaPersistItem[] = [];
+  for (const item of deduped.values()) {
+    if (item.clearOnlyIfExisting) clearOnlyItems.push(item);
+    else regularItems.push(item);
+  }
+  if (regularItems.length === 0 && clearOnlyItems.length === 0) return new Set();
+
+  let allNullMode = true;
+  const updated = new Set<string>();
+  if (regularItems.length > 0) {
+    const res = await runEntityQuotaBatchUpdate(db, table, serverId, regularItems, false);
+    if (res !== null) {
+      allNullMode = false;
+      for (const k of res) updated.add(k);
+    }
+  }
+  if (clearOnlyItems.length > 0) {
+    const res = await runEntityQuotaBatchUpdate(db, table, serverId, clearOnlyItems, true);
+    if (res !== null) {
+      allNullMode = false;
+      for (const k of res) updated.add(k);
+    }
+  }
+  return allNullMode ? null : updated;
 }
 
 export function updateSessionsQuotaBatch(

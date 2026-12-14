@@ -9,6 +9,7 @@ import {
   providerQuotaMetaEquals,
   sanitizeProviderQuotaGroup,
   sanitizeProviderQuotaMeta,
+  sanitizeProviderQuotaText,
   stripPercentDecimals,
   type ProviderQuotaGroup,
   type ProviderQuotaMeta,
@@ -374,6 +375,34 @@ describe('provider-quota groups and formatting contract', () => {
       const mobileLabel = formatProviderQuotaLabel(metaWithDecimals, fixedNowMs, { precision: 0 });
       expect(mobileLabel).toBe('Gemini 5h 5% 3h10m · 7d 12% 5d02h');
       expect(mobileLabel).not.toContain('.');
+    });
+  });
+
+  describe('PostgreSQL-safe Unicode & NUL sanitization', () => {
+    it('strips NUL bytes and unpaired surrogates and avoids splitting emoji surrogate pairs on truncation', () => {
+      // 63 ASCII chars + 2-unit emoji (total length 65 > 64) must truncate BEFORE the emoji, never leave a lone high surrogate!
+      const emojiBoundary = `${'a'.repeat(63)}😀`;
+      const safeLabel = sanitizeProviderQuotaText(emojiBoundary, 64);
+      expect(safeLabel).toBe('a'.repeat(63));
+      expect(safeLabel?.length).toBe(63);
+      expect(() => JSON.stringify(safeLabel)).not.toThrow();
+      // Verify no lone surrogate code units remain anywhere
+      expect(/[\uD800-\uDFFF]/.test(safeLabel!)).toBe(false);
+
+      // NUL bytes and stray lone surrogates are removed cleanly
+      const dirty = `5h\u0000 10%\uD800 · 7d\uDC00 20% 😀`;
+      const cleaned = sanitizeProviderQuotaText(dirty, 64);
+      expect(cleaned).toBe('5h 10% · 7d 20% 😀');
+      expect(cleaned).not.toContain('\u0000');
+
+      const sanitizedGroup = sanitizeProviderQuotaGroup({
+        id: `${'g'.repeat(63)}😀\u0000`,
+        label: `Gem\u0000ini\uD800 ${'x'.repeat(60)}😀`,
+        primary: { usedPercent: 10, windowDurationMins: 300 },
+      });
+      expect(sanitizedGroup?.id).toBe('g'.repeat(63));
+      expect(sanitizedGroup?.label.includes('\u0000')).toBe(false);
+      expect(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?:[^\uD800-\uDBFF]|^)[\uDC00-\uDFFF]/.test(sanitizedGroup!.label)).toBe(false);
     });
   });
 });

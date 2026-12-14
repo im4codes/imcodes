@@ -217,14 +217,42 @@ export const PROVIDER_QUOTA_GROUP_LABEL_MAX_CHARS = 64;
 export const PROVIDER_QUOTA_GROUP_ID_MAX_CHARS = 64;
 export const PROVIDER_QUOTA_TEXT_MAX_CHARS = 1_024;
 
+/** Strip NUL bytes and unpaired UTF-16 surrogates, trim, and truncate on Unicode code-point boundaries. */
+export function sanitizePgSafeQuotaText(value: unknown, maxChars: number): string | undefined {
+  if (typeof value !== 'string' || maxChars <= 0) return undefined;
+  let clean = '';
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code === 0) continue;
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = i + 1 < value.length ? value.charCodeAt(i + 1) : 0;
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        clean += value.slice(i, i + 2);
+        i += 1;
+      }
+      continue;
+    }
+    if (code >= 0xdc00 && code <= 0xdfff) continue;
+    clean += value[i];
+  }
+  const trimmed = clean.trim();
+  if (!trimmed) return undefined;
+  if (trimmed.length <= maxChars) return trimmed;
+  let end = maxChars;
+  const last = trimmed.charCodeAt(end - 1);
+  if (last >= 0xd800 && last <= 0xdbff) {
+    end -= 1;
+  }
+  if (end <= 0) return undefined;
+  const sliced = trimmed.slice(0, end).trimEnd();
+  return sliced || undefined;
+}
+
 export function sanitizeProviderQuotaText(
   value: unknown,
   maxChars: number = PROVIDER_QUOTA_TEXT_MAX_CHARS,
 ): string | undefined {
-  if (typeof value !== 'string') return undefined;
-  const trimmed = value.trim();
-  if (!trimmed) return undefined;
-  return trimmed.length > maxChars ? trimmed.slice(0, maxChars) : trimmed;
+  return sanitizePgSafeQuotaText(value, maxChars);
 }
 
 export function sanitizeProviderQuotaWindow(value: unknown): ProviderQuotaWindow | undefined {
@@ -252,19 +280,10 @@ export function sanitizeProviderQuotaWindow(value: unknown): ProviderQuotaWindow
 export function sanitizeProviderQuotaGroup(value: unknown): ProviderQuotaGroup | undefined {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
   const raw = value as Record<string, unknown>;
-  if (typeof raw.id !== 'string') return undefined;
-  const trimmedId = raw.id.trim();
-  if (!trimmedId) return undefined;
-  const id = trimmedId.length > PROVIDER_QUOTA_GROUP_ID_MAX_CHARS
-    ? trimmedId.slice(0, PROVIDER_QUOTA_GROUP_ID_MAX_CHARS)
-    : trimmedId;
-
-  if (typeof raw.label !== 'string') return undefined;
-  const trimmedLabel = raw.label.trim();
-  if (!trimmedLabel) return undefined;
-  const label = trimmedLabel.length > PROVIDER_QUOTA_GROUP_LABEL_MAX_CHARS
-    ? trimmedLabel.slice(0, PROVIDER_QUOTA_GROUP_LABEL_MAX_CHARS)
-    : trimmedLabel;
+  const id = sanitizePgSafeQuotaText(raw.id, PROVIDER_QUOTA_GROUP_ID_MAX_CHARS);
+  if (!id) return undefined;
+  const label = sanitizePgSafeQuotaText(raw.label, PROVIDER_QUOTA_GROUP_LABEL_MAX_CHARS);
+  if (!label) return undefined;
 
   const primary = sanitizeProviderQuotaWindow(raw.primary);
   const secondary = sanitizeProviderQuotaWindow(raw.secondary);

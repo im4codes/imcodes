@@ -11,7 +11,19 @@ import { buildApp } from '../src/index.js';
 import { createDatabase, type Database } from '../src/db/client.js';
 import { MigrationDirtyStateError, markMigrationResolved, runMigrations, runMigrationsDetailed, verifyMigrationsUpToDate } from '../src/db/migrate.js';
 import { splitSqlStatements } from '../src/db/sql-lexer.js';
-import { createServer as createDbServer, createUser, upsertDbSession } from '../src/db/queries.js';
+import {
+  createServer as createDbServer,
+  createSubSessionsBatch,
+  createUser,
+  getDbSessionByName,
+  getSubSessionById,
+  updateSessionsQuotaBatch,
+  updateSubSession,
+  updateSubSessionsQuotaBatch,
+  upsertDbSession,
+  upsertSubSessionWithResult,
+} from '../src/db/queries.js';
+import { sanitizeProviderQuotaMeta, sanitizeProviderQuotaText } from '../../shared/provider-quota.js';
 import type { Env } from '../src/env.js';
 import { randomHex, sha256Hex } from '../src/security/crypto.js';
 import {
@@ -677,4 +689,124 @@ describeRealPg('cross-server collab real PostgreSQL + cross-pod LISTEN/NOTIFY + 
       rmSync(recoveryRoot, { recursive: true, force: true });
     }
   }, 60_000);
+
+  it('enforces monotonic quota timestamps, cold clear, provider-change reset, and Unicode JSONB safety on real PostgreSQL', async () => {
+    const now = Date.now();
+    const qUserId = `pgq-user-${tag}`;
+    const qSrvId = `pgq-srv-${tag}`;
+    await createUser(db, qUserId, `pgquser-${tag}`, 'hash', 'PG Quota User');
+    await createDbServer(db, qSrvId, qUserId, 'quota-pg', sha256Hex(`tok-${tag}`), null);
+    await upsertDbSession(db, 'pgq-main', qSrvId, 'deck_pgq_brain', 'pgquota', 'brain', 'codex-sdk', '/tmp/pgquota', 'idle');
+
+    // 1. Write 77% at t+2000, then reject late stale 33% at t+1000
+    const first = await updateSessionsQuotaBatch(db, qSrvId, [{
+      key: 'deck_pgq_brain',
+      quotaLabel: '7d 77%',
+      quotaUsageLabel: '4/5',
+      quotaMeta: { primary: { usedPercent: 77, windowDurationMins: 10_080 } },
+      quotaUpdatedAt: now + 2000,
+    }]);
+    expect(first?.has('deck_pgq_brain')).toBe(true);
+
+    const stale = await updateSessionsQuotaBatch(db, qSrvId, [{
+      key: 'deck_pgq_brain',
+      quotaLabel: '7d 33%',
+      quotaUsageLabel: '1/5',
+      quotaMeta: { primary: { usedPercent: 33, windowDurationMins: 10_080 } },
+      quotaUpdatedAt: now + 1000,
+    }]);
+    expect(stale?.size).toBe(0);
+    const afterStale = await getDbSessionByName(db, qSrvId, 'deck_pgq_brain');
+    expect(afterStale?.quota_label).toBe('7d 77%');
+
+    // 2. Unicode boundary emoji + NUL sanitization commits cleanly to PG TEXT & JSONB
+    const dirtyLabel = sanitizeProviderQuotaText(`7d\u0000 44%\uD800 ${'a'.repeat(1015)}😀`)!;
+    const dirtyMeta = sanitizeProviderQuotaMeta({
+      groups: [{ id: `${'i'.repeat(63)}😀`, label: `Gem\u0000\uD800`, primary: { usedPercent: 44, windowDurationMins: 300 } }],
+    })!;
+    const uni = await updateSessionsQuotaBatch(db, qSrvId, [{
+      key: 'deck_pgq_brain',
+      quotaLabel: dirtyLabel,
+      quotaUsageLabel: null,
+      quotaMeta: dirtyMeta,
+      quotaUpdatedAt: now + 3000,
+    }]);
+    expect(uni?.has('deck_pgq_brain')).toBe(true);
+
+    // 3. Cold explicit clear removes non-null quota once, then is a no-op when already NULL
+    const cleared = await updateSessionsQuotaBatch(db, qSrvId, [{
+      key: 'deck_pgq_brain',
+      quotaLabel: null,
+      quotaUsageLabel: null,
+      quotaMeta: null,
+      quotaUpdatedAt: now + 4000,
+      clearOnlyIfExisting: true,
+    }]);
+    expect(cleared?.has('deck_pgq_brain')).toBe(true);
+    const clearedAgain = await updateSessionsQuotaBatch(db, qSrvId, [{
+      key: 'deck_pgq_brain',
+      quotaLabel: null,
+      quotaUsageLabel: null,
+      quotaMeta: null,
+      quotaUpdatedAt: now + 5000,
+      clearOnlyIfExisting: true,
+    }]);
+    expect(clearedAgain?.size).toBe(0);
+
+    // 4. Provider switch clears main & sub-session quota automatically while preserving when unchanged
+    await updateSessionsQuotaBatch(db, qSrvId, [{
+      key: 'deck_pgq_brain',
+      quotaLabel: '7d 12%',
+      quotaUsageLabel: null,
+      quotaMeta: { primary: { usedPercent: 12, windowDurationMins: 10_080 } },
+      quotaUpdatedAt: now + 6000,
+    }]);
+    await upsertDbSession(db, 'pgq-main', qSrvId, 'deck_pgq_brain', 'pgquota', 'brain', 'codex-sdk', '/tmp/pgquota', 'idle');
+    expect((await getDbSessionByName(db, qSrvId, 'deck_pgq_brain'))?.quota_label).toBe('7d 12%');
+    await upsertDbSession(db, 'pgq-main', qSrvId, 'deck_pgq_brain', 'pgquota', 'brain', 'claude-code-sdk', '/tmp/pgquota', 'idle');
+    expect((await getDbSessionByName(db, qSrvId, 'deck_pgq_brain'))?.quota_label).toBeNull();
+
+    // Sub-session upsert, batch upsert, and updateSubSession type change
+    await upsertSubSessionWithResult(db, 'pgq-sub1', qSrvId, 'codex-sdk', null, '/tmp/pgquota', 'Cx', null, null, 'deck_pgq_brain');
+    await updateSubSessionsQuotaBatch(db, qSrvId, [{
+      key: 'pgq-sub1',
+      quotaLabel: '7d 25%',
+      quotaUsageLabel: null,
+      quotaMeta: { primary: { usedPercent: 25, windowDurationMins: 10_080 } },
+      quotaUpdatedAt: now + 7000,
+    }]);
+    await upsertSubSessionWithResult(db, 'pgq-sub1', qSrvId, 'codex-sdk', null, '/tmp/pgquota', 'Cx', null, null, 'deck_pgq_brain');
+    expect((await getSubSessionById(db, 'pgq-sub1', qSrvId))?.quota_label).toBe('7d 25%');
+    await updateSubSession(db, 'pgq-sub1', qSrvId, { type: 'claude-code-sdk' });
+    expect((await getSubSessionById(db, 'pgq-sub1', qSrvId))?.quota_label).toBeNull();
+
+    await createSubSessionsBatch(db, [{
+      id: 'pgq-sub2',
+      serverId: qSrvId,
+      type: 'codex-sdk',
+      shellBin: null,
+      cwd: '/tmp/pgquota',
+      label: 'Cx2',
+      ccSessionId: null,
+      parentSession: 'deck_pgq_brain',
+    }]);
+    await updateSubSessionsQuotaBatch(db, qSrvId, [{
+      key: 'pgq-sub2',
+      quotaLabel: '7d 31%',
+      quotaUsageLabel: null,
+      quotaMeta: { primary: { usedPercent: 31, windowDurationMins: 10_080 } },
+      quotaUpdatedAt: now + 8000,
+    }]);
+    await createSubSessionsBatch(db, [{
+      id: 'pgq-sub2',
+      serverId: qSrvId,
+      type: 'agy-sdk',
+      shellBin: null,
+      cwd: '/tmp/pgquota',
+      label: 'Cx2',
+      ccSessionId: null,
+      parentSession: 'deck_pgq_brain',
+    }]);
+    expect((await getSubSessionById(db, 'pgq-sub2', qSrvId))?.quota_label).toBeNull();
+  }, 30_000);
 });
