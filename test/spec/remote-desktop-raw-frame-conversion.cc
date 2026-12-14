@@ -169,6 +169,46 @@ void RefusalsAreExplicit() {
   Require(!macos::ConvertNv12FrameToBgra(nv, 100).has_value(), "bounded allocation");
 }
 
+void FailedCpuMappingRefusesCleanly() {
+  struct FailingLazyStorage final : public common::FrameStorage {
+    bool null_on_map = true;
+    mutable std::size_t reported_size;
+    std::vector<std::byte> bytes;
+    FailingLazyStorage(bool null_map, std::size_t initial_size)
+        : null_on_map(null_map), reported_size(initial_size), bytes(initial_size) {}
+    const std::byte* data() const noexcept override {
+      if (null_on_map) return nullptr;
+      reported_size = 16;
+      return bytes.data();
+    }
+    std::size_t size() const noexcept override { return reported_size; }
+    bool has_valid_backing() const noexcept override { return true; }
+  };
+
+  Planes out(64, 32);
+  for (bool null_map : {true, false}) {
+    common::CapturedFrame bgra;
+    bgra.encoded_pixels = {64, 32};
+    bgra.pixel_format = common::PixelFormat::kBgra8888;
+    bgra.row_bytes = 64 * 4;
+    bgra.storage = std::make_shared<FailingLazyStorage>(null_map, 64U * 4U * 32U);
+    Require(bgra.IsValid() && !macos::ConvertFrameToI420(bgra, out.View()),
+            "BGRA->I420 must refuse failed or shrunk lazy CPU mapping");
+
+    common::CapturedFrame nv12;
+    nv12.encoded_pixels = {64, 32};
+    nv12.pixel_format = common::PixelFormat::kNv12;
+    nv12.row_bytes = 64;
+    nv12.uv_offset = 64 * 32;
+    nv12.uv_row_bytes = 64;
+    nv12.storage = std::make_shared<FailingLazyStorage>(null_map, 64U * 48U);
+    Require(nv12.IsValid() && !macos::ConvertFrameToI420(nv12, out.View()),
+            "NV12->I420 must refuse failed or shrunk lazy CPU mapping");
+    Require(!macos::ConvertNv12FrameToBgra(nv12, 1U << 20).has_value(),
+            "NV12->BGRA must refuse failed or shrunk lazy CPU mapping");
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -176,6 +216,7 @@ int main() {
   Nv12IsAPureSplitWithNoColourArithmetic();
   Nv12ToBgraAndBackStaysClose();
   RefusalsAreExplicit();
+  FailedCpuMappingRefusesCleanly();
   std::cout << "raw frame conversion counterfactuals passed\n";
   return 0;
 }

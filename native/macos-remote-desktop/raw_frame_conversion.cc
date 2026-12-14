@@ -27,11 +27,6 @@ class OwnedFrameStorage final : public common::FrameStorage {
   std::unique_ptr<std::byte[]> bytes_;
 };
 
-const std::uint8_t* Bytes(const common::CapturedFrame& frame,
-                          std::size_t offset) {
-  return reinterpret_cast<const std::uint8_t*>(frame.storage->data()) + offset;
-}
-
 }  // namespace
 
 bool ConvertFrameToI420(const common::CapturedFrame& frame,
@@ -51,18 +46,23 @@ bool ConvertFrameToI420(const common::CapturedFrame& frame,
       destination.v_stride < chroma_width) {
     return false;
   }
+  const std::byte* mapped = frame.MapCpuBytes();
+  if (mapped == nullptr) {
+    return false;
+  }
+  const auto* base = reinterpret_cast<const std::uint8_t*>(mapped);
   switch (frame.pixel_format) {
     case common::PixelFormat::kBgra8888:
       // The common BGRA frame is B,G,R,A in memory, which libyuv names ARGB.
       return libyuv::ARGBToI420Matrix(
-                 Bytes(frame, 0), static_cast<int>(frame.row_bytes),
+                 base, static_cast<int>(frame.row_bytes),
                  destination.y, destination.y_stride, destination.u,
                  destination.u_stride, destination.v, destination.v_stride,
                  &libyuv::kArgbH709Constants, width, height) == 0;
     case common::PixelFormat::kNv12:
-      return libyuv::NV12ToI420(Bytes(frame, 0),
+      return libyuv::NV12ToI420(base,
                                 static_cast<int>(frame.row_bytes),
-                                Bytes(frame, frame.uv_offset),
+                                base + frame.uv_offset,
                                 static_cast<int>(frame.uv_row_bytes),
                                 destination.y, destination.y_stride,
                                 destination.u, destination.u_stride,
@@ -80,11 +80,14 @@ std::optional<common::CapturedFrame> ConvertNv12FrameToBgra(
       static_cast<std::uint64_t>(frame.encoded_pixels.width) * 4;
   const std::uint64_t total = row_bytes * frame.encoded_pixels.height;
   if (total == 0 || total > max_bytes) return std::nullopt;
+  const std::byte* mapped = frame.MapCpuBytes();
+  if (mapped == nullptr) return std::nullopt;
+  const auto* base = reinterpret_cast<const std::uint8_t*>(mapped);
 
   auto storage = std::make_shared<OwnedFrameStorage>(static_cast<std::size_t>(total));
   if (libyuv::NV12ToARGBMatrix(
-          Bytes(frame, 0), static_cast<int>(frame.row_bytes),
-          Bytes(frame, frame.uv_offset), static_cast<int>(frame.uv_row_bytes),
+          base, static_cast<int>(frame.row_bytes),
+          base + frame.uv_offset, static_cast<int>(frame.uv_row_bytes),
           reinterpret_cast<std::uint8_t*>(storage->mutable_data()),
           static_cast<int>(row_bytes), &libyuv::kYuvH709Constants,
           static_cast<int>(frame.encoded_pixels.width),

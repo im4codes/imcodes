@@ -82,9 +82,9 @@ const DisplayTopology* DesktopTopology::FindDisplay(
   return it == displays.end() ? nullptr : &*it;
 }
 
-bool CapturedFrame::IsValid() const noexcept {
-  if (!encoded_pixels.IsValid() || capture_time_us < 0 || !storage ||
-      !storage->has_valid_backing()) {
+bool CapturedFrame::HasValidLayoutForSize(
+    std::size_t storage_size) const noexcept {
+  if (!encoded_pixels.IsValid() || capture_time_us < 0) {
     return false;
   }
   switch (pixel_format) {
@@ -94,7 +94,7 @@ bool CapturedFrame::IsValid() const noexcept {
       const std::uint64_t required =
           static_cast<std::uint64_t>(row_bytes) * encoded_pixels.height;
       return row_bytes >= minimum_row && required > 0 &&
-             required <= storage->size();
+             required <= storage_size;
     }
     case PixelFormat::kNv12: {
       // 4:2:0 needs even dimensions. The chroma plane follows the luma plane
@@ -109,10 +109,28 @@ bool CapturedFrame::IsValid() const noexcept {
           static_cast<std::uint64_t>(uv_row_bytes) * (encoded_pixels.height / 2);
       return row_bytes >= encoded_pixels.width &&
              uv_row_bytes >= encoded_pixels.width && luma > 0 &&
-             uv_offset >= luma && chroma_end <= storage->size();
+             uv_offset >= luma && chroma_end <= storage_size;
     }
   }
   return false;
+}
+
+bool CapturedFrame::IsValid() const noexcept {
+  if (!storage || !storage->has_valid_backing()) {
+    return false;
+  }
+  return HasValidLayoutForSize(storage->size());
+}
+
+const std::byte* CapturedFrame::MapCpuBytes() const noexcept {
+  if (!IsValid()) {
+    return nullptr;
+  }
+  const std::byte* base = storage->data();
+  if (base == nullptr) {
+    return nullptr;
+  }
+  return HasValidLayoutForSize(storage->size()) ? base : nullptr;
 }
 
 bool H264AccessUnit::IsValid() const noexcept {

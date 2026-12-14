@@ -9,6 +9,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstring>
 #include <functional>
 #include <limits>
@@ -26,7 +27,27 @@
 namespace imcodes::remote_desktop::macos {
 namespace {
 
-thread_local bool g_force_zero_copy_submit_failure_for_test = false;
+thread_local video_toolbox_detail::ZeroCopyFailureModeForTest
+    g_zero_copy_failure_mode_for_test =
+        video_toolbox_detail::ZeroCopyFailureModeForTest::kNone;
+
+struct ZeroCopyCallbackGateControl {
+  std::mutex mutex;
+  std::condition_variable cv;
+  bool fail_callback = false;
+  bool entered = false;
+  bool released = false;
+};
+
+std::mutex& ZeroCopyCallbackGateMutex() {
+  static auto* mutex = new std::mutex();
+  return *mutex;
+}
+
+std::shared_ptr<ZeroCopyCallbackGateControl>& ActiveZeroCopyCallbackGateSlot() {
+  static auto* slot = new std::shared_ptr<ZeroCopyCallbackGateControl>();
+  return *slot;
+}
 
 constexpr std::uint32_t kMaximumPendingFrames = 8;
 constexpr std::uint32_t kMaximumDimension = 16'384;
@@ -316,12 +337,19 @@ class ScopedPixelTransferSession {
 
 class ScopedNativeHandlePin {
  public:
-  explicit ScopedNativeHandlePin(const common::FrameStorage* storage) noexcept
-      : storage_(storage) {
-    if (storage_ != nullptr &&
+  ScopedNativeHandlePin() noexcept = default;
+  explicit ScopedNativeHandlePin(
+      std::shared_ptr<const common::FrameStorage> storage) noexcept
+      : storage_(std::move(storage)) {
+    if (storage_ &&
         storage_->native_handle_tag() ==
             common::FrameStorage::kNativeHandleTagCoreVideoPixelBuffer) {
       handle_ = storage_->AcquireNativeHandle();
+      if (handle_ == nullptr) {
+        storage_.reset();
+      }
+    } else {
+      storage_.reset();
     }
   }
   ~ScopedNativeHandlePin() { Reset(); }
@@ -329,20 +357,33 @@ class ScopedNativeHandlePin {
   ScopedNativeHandlePin(const ScopedNativeHandlePin&) = delete;
   ScopedNativeHandlePin& operator=(const ScopedNativeHandlePin&) = delete;
 
+  ScopedNativeHandlePin(ScopedNativeHandlePin&& other) noexcept
+      : storage_(std::move(other.storage_)),
+        handle_(std::exchange(other.handle_, nullptr)) {}
+
+  ScopedNativeHandlePin& operator=(ScopedNativeHandlePin&& other) noexcept {
+    if (this != &other) {
+      Reset();
+      storage_ = std::move(other.storage_);
+      handle_ = std::exchange(other.handle_, nullptr);
+    }
+    return *this;
+  }
+
   [[nodiscard]] CVPixelBufferRef get() const noexcept {
     return static_cast<CVPixelBufferRef>(const_cast<void*>(handle_));
   }
 
   void Reset() noexcept {
-    if (handle_ != nullptr && storage_ != nullptr) {
+    if (handle_ != nullptr && storage_) {
       storage_->ReleaseNativeHandle(handle_);
     }
     handle_ = nullptr;
-    storage_ = nullptr;
+    storage_.reset();
   }
 
  private:
-  const common::FrameStorage* storage_ = nullptr;
+  std::shared_ptr<const common::FrameStorage> storage_;
   const void* handle_ = nullptr;
 };
 
@@ -644,6 +685,8 @@ struct FrameContext {
   std::int64_t presentation_time_us = 0;
   common::H264Profile profile = common::H264Profile::kConstrainedBaseline;
   std::size_t max_access_unit_bytes = 0;
+  bool from_zero_copy = false;
+  ScopedNativeHandlePin native_pin;
   VideoToolboxBackendOutputSink output_sink;
   VideoToolboxBackendErrorSink error_sink;
 };
@@ -658,11 +701,31 @@ void CompressionOutput(void*,
   if (!context) {
     return;
   }
-  if (status != noErr) {
+  OSStatus effective_status = status;
+  if (context->from_zero_copy) {
+    std::shared_ptr<ZeroCopyCallbackGateControl> gate;
+    {
+      std::lock_guard lock(ZeroCopyCallbackGateMutex());
+      gate = ActiveZeroCopyCallbackGateSlot();
+    }
+    if (gate) {
+      if (gate->fail_callback) {
+        effective_status = kVTVideoEncoderMalfunctionErr;
+      }
+      std::unique_lock lock(gate->mutex);
+      gate->entered = true;
+      gate->cv.notify_all();
+      gate->cv.wait(lock, [&]() { return gate->released; });
+    }
+  }
+  // Release any async zero-copy pixel buffer pin before invoking sinks or
+  // handling errors so CPU readers never wait on downstream delivery.
+  context->native_pin.Reset();
+  if (effective_status != noErr) {
     context->error_sink(
         context->submission_id,
         {VideoToolboxEncoderErrorCode::kEncodeFailed,
-         StatusMessage("VideoToolbox encode callback", status)});
+         StatusMessage("VideoToolbox encode callback", effective_status)});
     return;
   }
   VideoToolboxEncoderError error;
@@ -914,12 +977,16 @@ class AppleVideoToolboxEncoderBackend final
                                   const common::CapturedFrame& frame,
                                   CVPixelBufferRef input,
                                   bool request_keyframe,
+                                  bool from_zero_copy,
+                                  ScopedNativeHandlePin native_pin,
                                   VideoToolboxEncoderError* error) {
     auto context = std::make_unique<FrameContext>(FrameContext{
         .submission_id = submission_id,
         .presentation_time_us = frame.capture_time_us,
         .profile = configuration_.profile,
         .max_access_unit_bytes = limits_.max_access_unit_bytes,
+        .from_zero_copy = from_zero_copy,
+        .native_pin = std::move(native_pin),
         .output_sink = output_sink_,
         .error_sink = error_sink_,
     });
@@ -935,9 +1002,14 @@ class AppleVideoToolboxEncoderBackend final
     const CMTime presentation_time =
         CMTimeMake(frame.capture_time_us, 1'000'000);
     FrameContext* raw_context = context.release();
-    const OSStatus status = VTCompressionSessionEncodeFrame(
-        session_, input, presentation_time, kCMTimeInvalid, frame_properties,
-        raw_context, &info_flags);
+    const OSStatus status =
+        (from_zero_copy &&
+         g_zero_copy_failure_mode_for_test ==
+             video_toolbox_detail::ZeroCopyFailureModeForTest::kEncodeSubmit)
+            ? kVTVideoEncoderMalfunctionErr
+            : VTCompressionSessionEncodeFrame(
+                  session_, input, presentation_time, kCMTimeInvalid,
+                  frame_properties, raw_context, &info_flags);
     if (status != noErr) {
       delete raw_context;
       if (error != nullptr) {
@@ -953,13 +1025,9 @@ class AppleVideoToolboxEncoderBackend final
                          const common::CapturedFrame& frame,
                          bool request_keyframe,
                          bool scaling) {
-    ScopedNativeHandlePin native_pin(frame.storage.get());
+    ScopedNativeHandlePin native_pin(frame.storage);
     CVPixelBufferRef zero_copy_source = native_pin.get();
     if (!IsEligibleZeroCopyPixelBuffer(frame, zero_copy_source, scaling)) {
-      return false;
-    }
-    if (g_force_zero_copy_submit_failure_for_test) {
-      zero_copy_disabled_for_session_ = true;
       return false;
     }
 
@@ -972,18 +1040,27 @@ class AppleVideoToolboxEncoderBackend final
         zero_copy_disabled_for_session_ = true;
         return false;
       }
-      const OSStatus transfer_status = VTPixelTransferSessionTransferImage(
-          transfer_session_, zero_copy_source, scaled.get());
+      const OSStatus transfer_status =
+          g_zero_copy_failure_mode_for_test ==
+                  video_toolbox_detail::ZeroCopyFailureModeForTest::
+                      kPixelTransfer
+              ? kVTPixelTransferNotSupportedErr
+              : VTPixelTransferSessionTransferImage(
+                    transfer_session_, zero_copy_source, scaled.get());
       if (transfer_status != noErr) {
         zero_copy_disabled_for_session_ = true;
         return false;
       }
+      // Scaled frames are already copied GPU-to-GPU into VT's scaled buffer,
+      // so the capture IOSurface pin can be released immediately.
+      native_pin.Reset();
       ApplyColorPrimaries(frame.color_primaries, scaled.get());
       input = scaled.get();
     }
 
     if (!SubmitToCompressionSession(submission_id, frame, input,
-                                    request_keyframe, nullptr)) {
+                                    request_keyframe, /*from_zero_copy=*/true,
+                                    std::move(native_pin), nullptr)) {
       zero_copy_disabled_for_session_ = true;
       return false;
     }
@@ -1046,7 +1123,8 @@ class AppleVideoToolboxEncoderBackend final
     }
 
     return SubmitToCompressionSession(submission_id, frame, input,
-                                      request_keyframe, error);
+                                      request_keyframe, /*from_zero_copy=*/false,
+                                      ScopedNativeHandlePin{}, error);
   }
 
   bool VendOrCreateScaledBuffer(ScopedPixelBuffer* scaled,
@@ -1341,7 +1419,15 @@ bool CopyBgraFrameRows(const common::CapturedFrame& frame,
     return false;
   }
 
-  const std::byte* source = frame.storage->data();
+  const std::byte* source = frame.MapCpuBytes();
+  if (source == nullptr) {
+    if (error != nullptr) {
+      *error = {
+          VideoToolboxEncoderErrorCode::kUnsupportedFrame,
+          "frame backing storage could not be mapped for CPU BGRA copy"};
+    }
+    return false;
+  }
   for (std::uint32_t row = 0; row < frame.encoded_pixels.height; ++row) {
     std::byte* destination_row =
         destination + static_cast<std::size_t>(row) * destination_row_bytes;
@@ -1419,14 +1505,54 @@ bool ConvertAvccPayloadToAnnexB(
 }
 
 ScopedForceZeroCopySubmitFailureForTest::
-    ScopedForceZeroCopySubmitFailureForTest() noexcept
-    : previous_(g_force_zero_copy_submit_failure_for_test) {
-  g_force_zero_copy_submit_failure_for_test = true;
+    ScopedForceZeroCopySubmitFailureForTest(
+        ZeroCopyFailureModeForTest mode) noexcept
+    : previous_mode_(g_zero_copy_failure_mode_for_test) {
+  g_zero_copy_failure_mode_for_test = mode;
 }
 
 ScopedForceZeroCopySubmitFailureForTest::
     ~ScopedForceZeroCopySubmitFailureForTest() {
-  g_force_zero_copy_submit_failure_for_test = previous_;
+  g_zero_copy_failure_mode_for_test = previous_mode_;
+}
+
+struct ScopedZeroCopyCallbackGateForTest::State {
+  std::shared_ptr<ZeroCopyCallbackGateControl> control =
+      std::make_shared<ZeroCopyCallbackGateControl>();
+};
+
+ScopedZeroCopyCallbackGateForTest::ScopedZeroCopyCallbackGateForTest(
+    bool fail_callback)
+    : state_(std::make_shared<State>()), previous_(nullptr) {
+  state_->control->fail_callback = fail_callback;
+  auto prev_state = std::make_shared<State>();
+  std::lock_guard lock(ZeroCopyCallbackGateMutex());
+  prev_state->control = ActiveZeroCopyCallbackGateSlot();
+  previous_ = std::move(prev_state);
+  ActiveZeroCopyCallbackGateSlot() = state_->control;
+}
+
+ScopedZeroCopyCallbackGateForTest::~ScopedZeroCopyCallbackGateForTest() {
+  Release();
+  std::lock_guard lock(ZeroCopyCallbackGateMutex());
+  if (ActiveZeroCopyCallbackGateSlot() == state_->control) {
+    ActiveZeroCopyCallbackGateSlot() =
+        previous_ ? previous_->control : nullptr;
+  }
+}
+
+bool ScopedZeroCopyCallbackGateForTest::WaitUntilEntered(
+    std::uint32_t timeout_ms) {
+  std::unique_lock lock(state_->control->mutex);
+  return state_->control->cv.wait_for(
+      lock, std::chrono::milliseconds(timeout_ms),
+      [this]() { return state_->control->entered; });
+}
+
+void ScopedZeroCopyCallbackGateForTest::Release() {
+  std::lock_guard lock(state_->control->mutex);
+  state_->control->released = true;
+  state_->control->cv.notify_all();
 }
 
 }  // namespace video_toolbox_detail

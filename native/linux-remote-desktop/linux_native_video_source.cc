@@ -63,7 +63,19 @@ class Source : public webrtc::AdaptedVideoTrackSource {
       OnFrameDropped();
       return;
     }
-    const uint8_t* bgra = reinterpret_cast<const uint8_t*>(frame.storage->data()) +
+    const std::byte* mapped = frame.MapCpuBytes();
+    if (mapped == nullptr || crop_x < 0 || crop_y < 0 || crop_width <= 0 ||
+        crop_height <= 0 ||
+        static_cast<std::uint64_t>(crop_y) +
+                static_cast<std::uint64_t>(crop_height) >
+            frame.encoded_pixels.height ||
+        static_cast<std::uint64_t>(crop_x) +
+                static_cast<std::uint64_t>(crop_width) >
+            frame.encoded_pixels.width) {
+      OnFrameDropped();
+      return;
+    }
+    const uint8_t* bgra = reinterpret_cast<const uint8_t*>(mapped) +
                           static_cast<std::size_t>(crop_y) * frame.row_bytes +
                           static_cast<std::size_t>(crop_x) * 4;
     // BGRA (X11's byte order: B,G,R,A in memory) is exactly what libyuv calls

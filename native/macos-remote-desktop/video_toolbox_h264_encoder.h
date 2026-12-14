@@ -192,12 +192,21 @@ bool ConvertAvccPayloadToAnnexB(
     std::vector<std::byte>* annex_b,
     VideoToolboxEncoderError* error);
 
-// Thread-local RAII test guard that injects a deterministic submission failure
-// into the zero-copy path so tests can prove same-frame CopyBgraFrameRows
-// fallback and sticky session disable on any host.
+enum class ZeroCopyFailureModeForTest : std::uint8_t {
+  kNone = 0,
+  kEncodeSubmit,
+  kPixelTransfer,
+};
+
+// Thread-local RAII test guard that injects a deterministic failure at the
+// exact pixel-transfer or compression-encode call boundary inside the zero-copy
+// path so tests can prove real error cleanup, same-frame CopyBgraFrameRows
+// fallback, and sticky disable.
 class ScopedForceZeroCopySubmitFailureForTest {
  public:
-  ScopedForceZeroCopySubmitFailureForTest() noexcept;
+  explicit ScopedForceZeroCopySubmitFailureForTest(
+      ZeroCopyFailureModeForTest mode =
+          ZeroCopyFailureModeForTest::kEncodeSubmit) noexcept;
   ~ScopedForceZeroCopySubmitFailureForTest();
   ScopedForceZeroCopySubmitFailureForTest(
       const ScopedForceZeroCopySubmitFailureForTest&) = delete;
@@ -205,7 +214,29 @@ class ScopedForceZeroCopySubmitFailureForTest {
       const ScopedForceZeroCopySubmitFailureForTest&) = delete;
 
  private:
-  bool previous_ = false;
+  ZeroCopyFailureModeForTest previous_mode_ =
+      ZeroCopyFailureModeForTest::kNone;
+};
+
+// Test-only RAII gate that pauses CompressionOutput for zero-copy frames
+// before releasing FrameContext::native_pin, allowing deterministic testing of
+// async pin lifetime, error status pin release, and Stop() flush.
+class ScopedZeroCopyCallbackGateForTest {
+ public:
+  explicit ScopedZeroCopyCallbackGateForTest(bool fail_callback = false);
+  ~ScopedZeroCopyCallbackGateForTest();
+  ScopedZeroCopyCallbackGateForTest(const ScopedZeroCopyCallbackGateForTest&) =
+      delete;
+  ScopedZeroCopyCallbackGateForTest& operator=(
+      const ScopedZeroCopyCallbackGateForTest&) = delete;
+
+  bool WaitUntilEntered(std::uint32_t timeout_ms);
+  void Release();
+
+ private:
+  struct State;
+  std::shared_ptr<State> state_;
+  std::shared_ptr<State> previous_;
 };
 
 }  // namespace video_toolbox_detail

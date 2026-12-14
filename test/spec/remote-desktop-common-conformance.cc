@@ -896,10 +896,47 @@ int main() {
   };
   Require(lazy_frame.IsValid() && lazy_storage->data_calls == 0,
           "CapturedFrame::IsValid must not force data() on native-backed FrameStorage");
+  Require(lazy_frame.MapCpuBytes() == lazy_storage->backing &&
+              lazy_storage->data_calls == 1,
+          "CapturedFrame::MapCpuBytes maps valid lazy backing once");
   Require(lazy_storage->AcquireNativeHandle() == lazy_storage->token &&
               lazy_storage->native_handle_tag() ==
                   common::FrameStorage::kNativeHandleTagCoreVideoPixelBuffer,
           "FrameStorage exposes platform-neutral native handle and 4-byte tag");
+
+  struct FailingLazyStorage final : public common::FrameStorage {
+    bool null_on_map = true;
+    mutable std::size_t reported_size = 64;
+    std::byte backing[64]{};
+    const std::byte* data() const noexcept override {
+      if (null_on_map) return nullptr;
+      reported_size = 8;
+      return backing;
+    }
+    std::size_t size() const noexcept override { return reported_size; }
+    bool has_valid_backing() const noexcept override { return true; }
+  };
+  auto null_map_storage = std::make_shared<FailingLazyStorage>();
+  common::CapturedFrame null_map_frame{
+      .encoded_pixels = {4, 4},
+      .pixel_format = common::PixelFormat::kBgra8888,
+      .row_bytes = 16,
+      .capture_time_us = 2,
+      .storage = null_map_storage,
+  };
+  Require(null_map_frame.IsValid() && null_map_frame.MapCpuBytes() == nullptr,
+          "MapCpuBytes must return nullptr when lazy data() fails after IsValid");
+  auto shrink_map_storage = std::make_shared<FailingLazyStorage>();
+  shrink_map_storage->null_on_map = false;
+  common::CapturedFrame shrink_map_frame{
+      .encoded_pixels = {4, 4},
+      .pixel_format = common::PixelFormat::kBgra8888,
+      .row_bytes = 16,
+      .capture_time_us = 3,
+      .storage = shrink_map_storage,
+  };
+  Require(shrink_map_frame.IsValid() && shrink_map_frame.MapCpuBytes() == nullptr,
+          "MapCpuBytes must return nullptr when lazy mapping shrinks storage below layout");
   struct DefaultStorage final : public common::FrameStorage {
     std::byte byte{0};
     const std::byte* data() const noexcept override { return &byte; }

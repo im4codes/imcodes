@@ -155,6 +155,14 @@ struct CapturedFrame {
   bool repeated_unchanged = false;
 
   [[nodiscard]] bool IsValid() const noexcept;
+  // Validates layout dimensions and strides against an explicit storage byte
+  // size without reading or triggering lazy mapping.
+  [[nodiscard]] bool HasValidLayoutForSize(
+      std::size_t storage_size) const noexcept;
+  // Maps CPU backing via storage->data() and re-validates layout against the
+  // mapped size (lazy mapping may fail or shrink size). Returns nullptr when
+  // unavailable.
+  [[nodiscard]] const std::byte* MapCpuBytes() const noexcept;
 };
 
 enum class H264Profile : std::uint8_t {
