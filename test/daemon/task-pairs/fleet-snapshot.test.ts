@@ -1732,8 +1732,10 @@ describe('buildGlobalTaskFleetSnapshotPayload', () => {
       disk3.savePair('proj', r4Disk.pair!, { expectedRevision: prevDisk.revision });
       disk3.prune(now + 6 * dayMs);
       expect(disk3.listEvents('proj', 'tsk_legacy_disk', 10)).toHaveLength(0);
+      store = disk3;
       setTaskPairStoreForTests(disk3);
-      const finalDiskSnap = toGlobalTaskFleetSnapshotPair(disk3.getPair('proj', 'tsk_legacy_disk')!);
+      disk3 = undefined;
+      const finalDiskSnap = toGlobalTaskFleetSnapshotPair(store.getPair('proj', 'tsk_legacy_disk')!);
       expect(finalDiskSnap.reworkCount).toBe(4);
       expect(finalDiskSnap.auditHistory).toEqual([
         { round: 1, verb: 'REWORK', p0: 4, p1: 0 },
@@ -1742,7 +1744,6 @@ describe('buildGlobalTaskFleetSnapshotPayload', () => {
         { round: 4, verb: 'REWORK', p0: 1, p1: 0 },
       ]);
     } finally {
-      setTaskPairStoreForTests(store);
       disk1?.close();
       disk2?.close();
       disk3?.close();

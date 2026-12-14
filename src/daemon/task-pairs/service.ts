@@ -987,7 +987,7 @@ export class TaskPairService {
     const now = input.now ?? Date.now();
     if (store.hasEvent(input.eventId)) return { effect: 'replayed', unusual: false, intents: [] };
     const taskId = this.resolveTaskId(input.project, input.writer, input.marker.taskId, input.marker.knownVerb);
-    let existing = taskId && taskId !== TASK_PAIR_INFER_TASK_ID ? store.getPair(input.project, taskId) : undefined;
+    const existing = taskId && taskId !== TASK_PAIR_INFER_TASK_ID ? store.getPair(input.project, taskId) : undefined;
     if (input.marker.knownVerb === 'CLAIM' && existing) {
       const resource = input.marker.attrs.resource?.trim();
       const mode = input.marker.attrs.mode === 'shared' || input.marker.attrs.mode === 'exclusive' ? input.marker.attrs.mode : undefined;
@@ -1005,12 +1005,6 @@ export class TaskPairService {
     // advance normally.
     if (isDuplicateVerdictMarker(store, existing, input, now)) {
       return { effect: 'replayed', unusual: false, intents: [] };
-    }
-    // Backfill legacy pairs from surviving events BEFORE applying a new verdict/reopen
-    // so cumulative reworkCount and auditHistory are preserved across event retention pruning.
-    if (existing && taskId && (!existing.state.auditProgressBackfilled || existing.state.reworkCount === undefined || existing.state.auditHistory === undefined)) {
-      store.backfillLegacyAuditProgress({ project: input.project, taskId });
-      existing = store.getPair(input.project, taskId);
     }
     // Read on both pair creation (newPair()) and a config-derived pair's next
     // round (READY_FOR_AUDIT starting a new round, applyTaskPairMarker), so

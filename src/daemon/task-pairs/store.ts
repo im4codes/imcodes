@@ -482,7 +482,6 @@ export class TaskPairStore {
         this.#db.prepare('DELETE FROM task_pair_meta WHERE key = ?').run(scrubMarkerKey);
       },
     });
-    this.backfillLegacyAuditProgress();
   }
 
   close(): void {
@@ -867,24 +866,33 @@ export class TaskPairStore {
           ? Math.max(0, Math.floor(state.reworkCount))
           : 0;
         const deltaRework = Math.max(0, nextRework - prevRework);
-        const mergedRework = existing.state.auditProgressBackfilled
-          ? Math.max(reconciled.reworkCount, nextRework)
-          : Math.max(reconciled.reworkCount + deltaRework, nextRework);
         const incomingHist = normalizeGlobalAuditHistory(state.auditHistory, GLOBAL_TASK_AUDIT_HISTORY_MAX_ITEMS) ?? [];
-        const baseHist = [...reconciled.auditHistory];
-        for (const item of incomingHist) {
-          const tail = baseHist[baseHist.length - 1];
-          if (!tail || item.round > tail.round || (item.round === tail.round && item.verb !== tail.verb)) {
-            baseHist.push(item);
+        const hasAuditData = Boolean(
+          reconciled.reworkCount > 0
+          || reconciled.auditHistory.length > 0
+          || deltaRework > 0
+          || incomingHist.length > 0
+          || state.auditProgressBackfilled,
+        );
+        if (hasAuditData) {
+          const mergedRework = existing.state.auditProgressBackfilled
+            ? Math.max(reconciled.reworkCount, nextRework)
+            : Math.max(reconciled.reworkCount + deltaRework, nextRework);
+          const baseHist = [...reconciled.auditHistory];
+          for (const item of incomingHist) {
+            const tail = baseHist[baseHist.length - 1];
+            if (!tail || item.round > tail.round || (item.round === tail.round && item.verb !== tail.verb)) {
+              baseHist.push(item);
+            }
           }
+          const mergedHistory = normalizeGlobalAuditHistory(baseHist, GLOBAL_TASK_AUDIT_HISTORY_MAX_ITEMS) ?? [];
+          stateToSave = {
+            ...state,
+            reworkCount: mergedRework,
+            auditHistory: mergedHistory,
+            auditProgressBackfilled: true,
+          };
         }
-        const mergedHistory = normalizeGlobalAuditHistory(baseHist, GLOBAL_TASK_AUDIT_HISTORY_MAX_ITEMS) ?? [];
-        stateToSave = {
-          ...state,
-          reworkCount: mergedRework,
-          auditHistory: mergedHistory,
-          auditProgressBackfilled: true,
-        };
       }
       const row = this.#db.prepare(`
       INSERT INTO task_pairs (project, task_id, status, brain, executor, auditor, queue_order, legacy_task_id, state_json, liveness_json, updated_at)
@@ -1360,6 +1368,16 @@ export class TaskPairStore {
              json_type(state_json, '$.auditProgressBackfilled') IS NULL
              OR json_type(state_json, '$.reworkCount') IS NULL
              OR json_type(state_json, '$.auditHistory') IS NULL
+           )
+           AND (
+             EXISTS (
+               SELECT 1 FROM task_pair_events e
+               WHERE e.project = task_pairs.project
+                 AND e.task_id = task_pairs.task_id
+                 AND e.verb IN ('PASS', 'REWORK')
+                 AND e.effect IN ('verdict', 'reopened')
+             )
+             OR json_type(state_json, '$.lastVerdict') IS NOT NULL
            )`,
       ).all(scopePair ? 1 : 0, options?.project ?? '', options?.taskId ?? '') as Array<{
         project: string;
