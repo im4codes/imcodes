@@ -1832,4 +1832,297 @@ describe('SessionTabs', () => {
     fireEvent.click(cloneBtn);
     expect(onCloneSession).toHaveBeenCalledWith(expect.objectContaining({ name: 'deck_llm_brain' }));
   });
+
+  it('reorders tabs via mouse pointer drag (left-to-right, right-to-left, gap/end-of-bar drop, pinned group) without firing onSelect', async () => {
+    const onSelect = vi.fn();
+    let order = ['hidden_srv2', 'p1', 'p2', 'u1', 'u2', 'u3'];
+    const setTabOrder = vi.fn((updater: string[] | ((prev: string[]) => string[])) => {
+      order = typeof updater === 'function' ? updater(order) : updater;
+    });
+    const sessions = makeSessions([
+      { name: 'p1', label: 'P1' },
+      { name: 'p2', label: 'P2' },
+      { name: 'u1', label: 'U1' },
+      { name: 'u2', label: 'U2' },
+      { name: 'u3', label: 'U3' },
+    ]);
+    const pinned = new Set(['p1', 'p2']);
+
+    const renderBar = () => render(
+      <SessionTabs
+        sessions={sessions}
+        activeSession="u1"
+        onSelect={onSelect}
+        sessionsLoaded={true}
+        {...defaultProps}
+        pinned={pinned}
+        tabOrder={order}
+        setTabOrder={setTabOrder}
+        tabOrderHydrated={true}
+      />,
+    );
+
+    const view = renderBar();
+    const mockWrapRects = () => {
+      const wraps = [...view.container.querySelectorAll<HTMLElement>('.tab-wrap')];
+      // [P1: 10..90, P2: 94..174, U1: 178..258, U2: 262..342, U3: 346..426]
+      wraps.forEach((el, i) => {
+        const left = 10 + i * 84;
+        el.getBoundingClientRect = () => ({
+          left,
+          right: left + 80,
+          width: 80,
+          top: 4,
+          bottom: 38,
+          height: 34,
+          x: left,
+          y: 4,
+          toJSON: () => ({}),
+        });
+      });
+      return wraps;
+    };
+
+    const dispatchWinPointer = (type: 'pointermove' | 'pointerup' | 'pointercancel', clientX: number, pointerId = 101) => {
+      const ev = new window.MouseEvent(type, { bubbles: true, cancelable: true, clientX, clientY: 20, button: 0 });
+      Object.defineProperties(ev, {
+        pointerId: { value: pointerId, configurable: true },
+        pointerType: { value: 'mouse', configurable: true },
+      });
+      act(() => {
+        window.dispatchEvent(ev);
+      });
+    };
+
+    // 1) Drag inactive U2 (262..342) into empty .tab-bar space right of U3 (clientX=520) -> moves U2 to end [U1, U3, U2]
+    mockWrapRects();
+    let tabs = screen.getAllByRole('tab');
+    firePointer(tabs[3], 'pointerdown', { pointerId: 101, pointerType: 'mouse', button: 0, clientX: 300, clientY: 20 });
+    // Even if native HTML5 dragstart fires while pointer press is tracked, it must be suppressed
+    const dragStartEv = new window.Event('dragstart', { bubbles: true, cancelable: true });
+    act(() => { mockWrapRects()[3].dispatchEvent(dragStartEv); });
+    expect(dragStartEv.defaultPrevented).toBe(true);
+
+    dispatchWinPointer('pointermove', 520, 101);
+    expect(view.container.querySelector('.tab-bar')?.classList.contains('is-tab-dragging')).toBe(true);
+    expect(mockWrapRects()[3].classList.contains('tab-dragging')).toBe(true);
+    expect(mockWrapRects()[4].classList.contains('tab-drop-target-after')).toBe(true);
+
+    dispatchWinPointer('pointerup', 520, 101);
+    fireEvent.mouseUp(tabs[3], { button: 0, clientX: 520, clientY: 20 });
+    fireEvent.click(tabs[3]);
+    expect(onSelect).not.toHaveBeenCalled();
+    expect(order).toEqual(['hidden_srv2', 'p1', 'p2', 'u1', 'u3', 'u2']);
+
+    // Re-render with updated order: [P1, P2, U1, U3, U2]
+    view.rerender(
+      <SessionTabs
+        sessions={sessions}
+        activeSession="u1"
+        onSelect={onSelect}
+        sessionsLoaded={true}
+        {...defaultProps}
+        pinned={pinned}
+        tabOrder={order}
+        setTabOrder={setTabOrder}
+        tabOrderHydrated={true}
+      />,
+    );
+
+    // 2) Drag U2 (idx=4, 346..426) right-to-left into gap between U1 and U3 (clientX=260, before U3 mid=302) -> [U1, U2, U3]
+    mockWrapRects();
+    tabs = screen.getAllByRole('tab');
+    firePointer(tabs[4], 'pointerdown', { pointerId: 102, pointerType: 'mouse', button: 0, clientX: 386, clientY: 20 });
+    dispatchWinPointer('pointermove', 260, 102);
+    expect(mockWrapRects()[3].classList.contains('tab-drop-target')).toBe(true);
+    dispatchWinPointer('pointerup', 260, 102);
+    expect(order).toEqual(['hidden_srv2', 'p1', 'p2', 'u1', 'u2', 'u3']);
+
+    view.rerender(
+      <SessionTabs
+        sessions={sessions}
+        activeSession="u1"
+        onSelect={onSelect}
+        sessionsLoaded={true}
+        {...defaultProps}
+        pinned={pinned}
+        tabOrder={order}
+        setTabOrder={setTabOrder}
+        tabOrderHydrated={true}
+      />,
+    );
+
+    // 3) Cross-group drag (unpinned U1 onto pinned P1 at clientX=40) must NOT mutate order
+    mockWrapRects();
+    const callsBeforeCross = setTabOrder.mock.calls.length;
+    tabs = screen.getAllByRole('tab');
+    firePointer(tabs[2], 'pointerdown', { pointerId: 103, pointerType: 'mouse', button: 0, clientX: 218, clientY: 20 });
+    dispatchWinPointer('pointermove', 40, 103);
+    expect(view.container.querySelectorAll('.tab-drop-target, .tab-drop-target-after')).toHaveLength(0);
+    dispatchWinPointer('pointerup', 40, 103);
+    expect(setTabOrder).toHaveBeenCalledTimes(callsBeforeCross);
+
+    // 4) Pinned-within-pinned drag: P2 (idx=1) before P1 (clientX=20)
+    mockWrapRects();
+    tabs = screen.getAllByRole('tab');
+    firePointer(tabs[1], 'pointerdown', { pointerId: 104, pointerType: 'mouse', button: 0, clientX: 134, clientY: 20 });
+    dispatchWinPointer('pointermove', 20, 104);
+    expect(mockWrapRects()[0].classList.contains('tab-drop-target')).toBe(true);
+    dispatchWinPointer('pointerup', 20, 104);
+    expect(order).toEqual(['hidden_srv2', 'p2', 'p1', 'u1', 'u2', 'u3']);
+
+    view.rerender(
+      <SessionTabs
+        sessions={sessions}
+        activeSession="u1"
+        onSelect={onSelect}
+        sessionsLoaded={true}
+        {...defaultProps}
+        pinned={pinned}
+        tabOrder={order}
+        setTabOrder={setTabOrder}
+        tabOrderHydrated={true}
+      />,
+    );
+
+    // 5) Escape cancels active drag without mutating order
+    mockWrapRects();
+    const callsBeforeEsc = setTabOrder.mock.calls.length;
+    tabs = screen.getAllByRole('tab');
+    firePointer(tabs[2], 'pointerdown', { pointerId: 105, pointerType: 'mouse', button: 0, clientX: 218, clientY: 20 });
+    dispatchWinPointer('pointermove', 400, 105);
+    expect(view.container.querySelector('.tab-bar')?.classList.contains('is-tab-dragging')).toBe(true);
+    act(() => {
+      window.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+    });
+    expect(view.container.querySelector('.tab-bar')?.classList.contains('is-tab-dragging')).toBe(false);
+    dispatchWinPointer('pointerup', 400, 105);
+    expect(setTabOrder).toHaveBeenCalledTimes(callsBeforeEsc);
+    expect(onSelect).not.toHaveBeenCalled();
+
+    // 6) Immediate click on another tab after drag completes must still select once
+    tabs = screen.getAllByRole('tab');
+    fireEvent.mouseDown(tabs[4], { button: 0, clientX: 386, clientY: 20 });
+    fireEvent.mouseUp(tabs[4], { button: 0, clientX: 386, clientY: 20 });
+    fireEvent.click(tabs[4]);
+    expect(onSelect).toHaveBeenCalledTimes(1);
+    expect(onSelect).toHaveBeenCalledWith('u3');
+  });
+
+  it('does not select an inactive tab when mouseLeave fires within 6px after mouseDown', () => {
+    const onSelect = vi.fn();
+    const sessions = makeSessions([{ name: 'session_a', label: 'A' }, { name: 'session_b', label: 'B' }]);
+    render(
+      <SessionTabs sessions={sessions} activeSession="session_a" onSelect={onSelect} sessionsLoaded={true} {...defaultProps} />,
+    );
+
+    const inactiveTab = screen.getAllByRole('tab')[1];
+    fireEvent.mouseDown(inactiveTab, { button: 0, clientX: 12, clientY: 20 });
+    fireEvent.mouseLeave(inactiveTab, { clientX: 14, clientY: 20 });
+    expect(onSelect).not.toHaveBeenCalled();
+  });
+
+  it('disables draggable while inline renaming and re-renders when setTabOrder prop changes', () => {
+    const sessions = makeSessions([
+      { name: 'session_a', label: 'Alpha' },
+      { name: 'session_b', label: 'Beta' },
+    ]);
+    const setOrder1 = vi.fn();
+    const setOrder2 = vi.fn();
+    const view = render(
+      <SessionTabs
+        sessions={sessions}
+        activeSession="session_a"
+        onSelect={vi.fn()}
+        sessionsLoaded={true}
+        {...defaultProps}
+        tabOrder={['session_a', 'session_b']}
+        setTabOrder={setOrder1}
+        tabOrderHydrated={true}
+      />,
+    );
+
+    const wrappers = [...view.container.querySelectorAll<HTMLElement>('.tab-wrap')];
+    expect(wrappers[0].draggable).toBe(true);
+
+    // Open context menu -> Rename -> draggable must be false during inline rename
+    fireEvent.contextMenu(screen.getAllByRole('tab')[0], { clientX: 20, clientY: 20 });
+    fireEvent.click(screen.getByText('Rename'));
+    expect(view.container.querySelector('.tab-rename-input')).not.toBeNull();
+    expect(view.container.querySelectorAll<HTMLElement>('.tab-wrap')[0].draggable).toBe(false);
+
+    // Close rename via Escape -> draggable restored
+    fireEvent.keyDown(view.container.querySelector('.tab-rename-input')!, { key: 'Escape' });
+    expect(view.container.querySelectorAll<HTMLElement>('.tab-wrap')[0].draggable).toBe(true);
+
+    // Re-render with a new setTabOrder callback (memo must NOT skip it!)
+    view.rerender(
+      <SessionTabs
+        sessions={sessions}
+        activeSession="session_a"
+        onSelect={vi.fn()}
+        sessionsLoaded={true}
+        {...defaultProps}
+        tabOrder={['session_a', 'session_b']}
+        setTabOrder={setOrder2}
+        tabOrderHydrated={true}
+      />,
+    );
+
+    const updatedWrappers = [...view.container.querySelectorAll<HTMLElement>('.tab-wrap')];
+    fireEvent.dragStart(updatedWrappers[0]);
+    fireEvent.dragOver(updatedWrappers[1]);
+    fireEvent.drop(updatedWrappers[1]);
+    fireEvent.dragEnd(updatedWrappers[0]);
+    expect(setOrder1).not.toHaveBeenCalled();
+    expect(setOrder2).toHaveBeenCalledOnce();
+  });
+
+  it('supports HTML5 .tab-bar onDragOver/onDrop fallback when dropping in gaps or past last tab', () => {
+    let order = ['s1', 's2', 's3'];
+    const setTabOrder = vi.fn((updater: string[] | ((prev: string[]) => string[])) => {
+      order = typeof updater === 'function' ? updater(order) : updater;
+    });
+    const sessions = makeSessions([
+      { name: 's1', label: 'S1' },
+      { name: 's2', label: 'S2' },
+      { name: 's3', label: 'S3' },
+    ]);
+    const view = render(
+      <SessionTabs
+        sessions={sessions}
+        activeSession="s1"
+        onSelect={vi.fn()}
+        sessionsLoaded={true}
+        {...defaultProps}
+        tabOrder={order}
+        setTabOrder={setTabOrder}
+        tabOrderHydrated={true}
+      />,
+    );
+
+    const bar = view.container.querySelector('.tab-bar') as HTMLElement;
+    const wraps = [...view.container.querySelectorAll<HTMLElement>('.tab-wrap')];
+    wraps.forEach((el, i) => {
+      const left = 10 + i * 84;
+      el.getBoundingClientRect = () => ({
+        left,
+        right: left + 80,
+        width: 80,
+        top: 4,
+        bottom: 38,
+        height: 34,
+        x: left,
+        y: 4,
+        toJSON: () => ({}),
+      });
+    });
+
+    fireEvent.dragStart(wraps[0]);
+    fireEvent.dragOver(bar, { clientX: 400 });
+    expect(wraps[2].classList.contains('tab-drop-target-after')).toBe(true);
+    fireEvent.drop(bar, { clientX: 400 });
+    fireEvent.dragEnd(wraps[0]);
+    expect(order).toEqual(['s2', 's3', 's1']);
+  });
 });

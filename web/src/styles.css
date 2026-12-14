@@ -488,13 +488,15 @@ html.native-ios-mac .chat-dl-btn {
 .tab-bar::after { content: ''; position: absolute; inset: 0; background: repeating-linear-gradient(90deg, transparent 0 24px, rgba(56,189,248,0.05) 24px 25px); pointer-events: none; opacity: 0.85; }
 .tab-bar::-webkit-scrollbar { display: none; }
 .tab-wrap { display: flex; align-items: stretch; transition: transform 0.15s; position: relative; z-index: 1; }
-.tab-wrap[draggable] { cursor: grab; }
+.tab-wrap[draggable="true"] { cursor: grab; }
 .tab-wrap.tab-drop-target { border-left: 2px solid var(--chrome-accent); filter: drop-shadow(0 0 8px rgba(34,211,238,0.45)); }
+.tab-wrap.tab-drop-target-after { border-right: 2px solid var(--chrome-accent); filter: drop-shadow(0 0 8px rgba(34,211,238,0.45)); }
 .tab-dragging { opacity: 0.4; }
 .tab-pin { position: absolute; bottom: 1px; left: 1px; font-size: 9px; line-height: 1; margin: 0; color: var(--chrome-warm); filter: drop-shadow(0 0 4px rgba(245,158,11,0.42)); z-index: 4; pointer-events: none; }
 .tab-session-error { margin-left: 4px; font-size: 11px; line-height: 1; flex-shrink: 0; }
 .tab.pinned { --tab-pinned-edge: inset 2px 0 0 rgba(251,191,36,0.45); box-shadow: inset 0 1px 0 rgba(245,158,11,0.34), var(--tab-pinned-edge); }
 .tab { min-height: 34px; min-width: calc(5ch + 30px); padding: 0 15px; cursor: pointer; color: #94a3b8; border: 1px solid rgba(148,163,184,0.26); border-bottom: none; border-radius: 8px 8px 0 0; white-space: nowrap; font-size: 12px; font-weight: 600; transition: color 0.14s, background 0.14s, border-color 0.14s, box-shadow 0.14s, transform 0.1s; background: linear-gradient(180deg, rgba(20,31,52,0.82) 0%, rgba(10,17,31,0.94) 100%); --tab-pinned-edge: 0 0 0 transparent; box-shadow: inset 0 1px 0 rgba(255,255,255,0.06); display: flex; align-items: center; justify-content: center; position: relative; overflow: visible; }
+.tab-bar.is-tab-dragging, .tab-bar.is-tab-dragging .tab { cursor: grabbing; user-select: none; -webkit-user-select: none; }
 .mobile-server-menu-badges,
 .tab-top-left-badges { position: absolute; top: -3px; left: 0; display: inline-flex; align-items: center; gap: 2px; z-index: 3; pointer-events: none; }
 .session-tab-seq { display: inline-flex; align-items: center; justify-content: center; font-size: 9px; font-weight: 700; line-height: 1; padding: 1px 3px; border-radius: 4px; background: rgba(11,19,35,0.96); border: 1px solid rgba(125,211,252,0.42); color: #bae6fd; font-variant-numeric: tabular-nums; box-sizing: border-box; vertical-align: middle; }

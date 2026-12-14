@@ -80,6 +80,25 @@ interface MousePressState {
   startY: number;
 }
 
+interface PointerDragState {
+  sessionName: string;
+  pointerId: number;
+  startX: number;
+  startY: number;
+  active: boolean;
+}
+
+interface DragIndicator {
+  idx: number;
+  position: 'before' | 'after';
+}
+
+interface ResolvedDropTarget {
+  toName: string;
+  targetIdx: number;
+  insertAfter: boolean;
+}
+
 type ControlledTabsProps = Omit<Props, 'tabOrder' | 'setTabOrder' | 'tabOrderHydrated'> & {
   tabOrder: string[];
   setTabOrder: (value: string[] | ((prev: string[]) => string[])) => void;
@@ -108,7 +127,10 @@ function SessionTabsControlled({ sessions, activeSession, idleAlerts, p2pSession
   // Drag state
   const dragIdx = useRef<number | null>(null);
   const dragName = useRef<string | null>(null);
-  const [dragOverIdx, setDragOverIdx] = useState<number | null>(null);
+  const pointerDragRef = useRef<PointerDragState | null>(null);
+  const pointerDragCleanupRef = useRef<(() => void) | null>(null);
+  const [draggingSession, setDraggingSession] = useState<string | null>(null);
+  const [dragIndicator, setDragIndicator] = useState<DragIndicator | null>(null);
 
   // Merge visible sessions with persisted order without mutating entries belonging
   // to other servers or currently offline views.
@@ -116,6 +138,12 @@ function SessionTabsControlled({ sessions, activeSession, idleAlerts, p2pSession
     () => sortSessionsByTabOrder(sessions, tabOrder, pinned),
     [sessions, tabOrder, pinned],
   );
+  const orderedSessionsRef = useRef(orderedSessions);
+  orderedSessionsRef.current = orderedSessions;
+  const pinnedRef = useRef(pinned);
+  pinnedRef.current = pinned;
+  const setTabOrderRef = useRef(setTabOrder);
+  setTabOrderRef.current = setTabOrder;
 
   // Append newly discovered session names only once both sessions and the
   // synced tab_order preference are hydrated. Never strip entries from other
@@ -162,6 +190,14 @@ function SessionTabsControlled({ sessions, activeSession, idleAlerts, p2pSession
     longPressRef.current = null;
   }, []);
 
+  const clearSuppressNextClick = useCallback(() => {
+    suppressNextClickRef.current = false;
+    if (suppressNextClickResetRef.current !== null) {
+      window.clearTimeout(suppressNextClickResetRef.current);
+      suppressNextClickResetRef.current = null;
+    }
+  }, []);
+
   const suppressNextSyntheticClick = useCallback((resetAfterMs = 800) => {
     suppressNextClickRef.current = true;
     if (suppressNextClickResetRef.current !== null) {
@@ -173,15 +209,33 @@ function SessionTabsControlled({ sessions, activeSession, idleAlerts, p2pSession
     }, resetAfterMs);
   }, []);
 
+  const cleanupPointerDrag = useCallback(() => {
+    pointerDragCleanupRef.current?.();
+    pointerDragCleanupRef.current = null;
+    pointerDragRef.current = null;
+    setDraggingSession(null);
+    setDragIndicator(null);
+  }, []);
+
   useEffect(() => () => {
     clearLongPress();
+    cleanupPointerDrag();
     touchPressRef.current = null;
     mousePressRef.current = null;
     if (suppressNextClickResetRef.current !== null) {
       window.clearTimeout(suppressNextClickResetRef.current);
       suppressNextClickResetRef.current = null;
     }
-  }, [clearLongPress]);
+  }, [cleanupPointerDrag, clearLongPress]);
+
+  useEffect(() => {
+    const activeName = pointerDragRef.current?.sessionName ?? dragName.current;
+    if (activeName && !orderedSessions.some((s) => s.name === activeName)) {
+      cleanupPointerDrag();
+      dragIdx.current = null;
+      dragName.current = null;
+    }
+  }, [orderedSessions, cleanupPointerDrag]);
 
   useEffect(() => {
     if (!activeSession) return;
@@ -275,9 +329,160 @@ function SessionTabsControlled({ sessions, activeSession, idleAlerts, p2pSession
     if (idleAlerts?.has(name)) onAlertDismiss?.(name);
   }, [idleAlerts, onAlertDismiss, onSelect]);
 
+  const resolveTabDropTarget = useCallback((clientX: number, fromName: string): ResolvedDropTarget | null => {
+    const currentOrdered = orderedSessionsRef.current;
+    const currentPinned = pinnedRef.current;
+    const bar = tabBarRef.current;
+    const fromIdx = currentOrdered.findIndex((s) => s.name === fromName);
+    if (fromIdx === -1 || !bar) return null;
+
+    const wraps = Array.from(bar.querySelectorAll<HTMLElement>('.tab-wrap'));
+    const fromPinned = currentPinned.has(fromName);
+    const sameGroup: Array<{ idx: number; name: string; rect: DOMRect }> = [];
+    const otherGroup: Array<{ idx: number; name: string; rect: DOMRect }> = [];
+
+    for (let i = 0; i < currentOrdered.length; i += 1) {
+      const s = currentOrdered[i];
+      const el = wraps.find((w) => w.dataset.sessionName === s.name) ?? wraps[i];
+      if (!el) continue;
+      const entry = { idx: i, name: s.name, rect: el.getBoundingClientRect() };
+      if (currentPinned.has(s.name) === fromPinned) sameGroup.push(entry);
+      else otherGroup.push(entry);
+    }
+
+    if (sameGroup.length <= 1) return null;
+
+    const hasMeasuredRects = sameGroup.some((entry) => entry.rect.width > 0);
+    let candidate: ResolvedDropTarget | null = null;
+
+    if (hasMeasuredRects) {
+      // Reject cross-group drops when cursor moves into the opposite group.
+      if (otherGroup.length > 0) {
+        if (fromPinned && clientX >= otherGroup[0].rect.left) return null;
+        if (!fromPinned && clientX <= otherGroup[otherGroup.length - 1].rect.right) return null;
+      }
+
+      for (let i = 0; i < sameGroup.length; i += 1) {
+        const item = sameGroup[i];
+        const mid = item.rect.left + item.rect.width / 2;
+        if (clientX < mid) {
+          candidate = { toName: item.name, targetIdx: item.idx, insertAfter: false };
+          break;
+        }
+        if (i === sameGroup.length - 1) {
+          candidate = { toName: item.name, targetIdx: item.idx, insertAfter: true };
+        }
+      }
+    } else {
+      // Fallback for unmeasured layouts (e.g. synthetic jsdom drops on .tab-bar).
+      const target = clientX <= 0 ? sameGroup[0] : sameGroup[sameGroup.length - 1];
+      candidate = { toName: target.name, targetIdx: target.idx, insertAfter: clientX > 0 };
+    }
+
+    if (!candidate) return null;
+    const insertPos = candidate.insertAfter ? candidate.targetIdx + 1 : candidate.targetIdx;
+    if (insertPos === fromIdx || insertPos === fromIdx + 1) return null;
+    return candidate;
+  }, []);
+
+  const commitTabReorder = useCallback((fromName: string, toName: string, insertAfter: boolean) => {
+    if (!fromName || !toName || fromName === toName) return;
+    const currentOrdered = orderedSessionsRef.current;
+    const currentPinned = pinnedRef.current;
+    if (currentPinned.has(fromName) !== currentPinned.has(toName)) return;
+    const currentFromIdx = currentOrdered.findIndex((s) => s.name === fromName);
+    const currentToIdx = currentOrdered.findIndex((s) => s.name === toName);
+    if (currentFromIdx === -1 || currentToIdx === -1 || currentFromIdx === currentToIdx) return;
+
+    const visibleNames = currentOrdered.map((s) => s.name);
+    setTabOrderRef.current((prev) => {
+      const next = reorderOrderIdsPreservingHidden(prev, visibleNames, fromName, toName, insertAfter);
+      return sameOrderIds(next, prev) ? prev : next;
+    });
+  }, []);
+
   const onTabPointerDown = useCallback((e: PointerEvent, session: SessionInfo) => {
     if (typeof e.button === 'number' && e.button !== 0) return;
-    if (e.pointerType === 'mouse') return;
+    clearSuppressNextClick();
+    if (e.pointerType !== 'touch') {
+      if (renaming === session.name) return;
+      cleanupPointerDrag();
+      const pointerId = e.pointerId;
+      const startX = e.clientX;
+      const startY = e.clientY;
+      pointerDragRef.current = {
+        sessionName: session.name,
+        pointerId,
+        startX,
+        startY,
+        active: false,
+      };
+
+      const onWindowPointerMove = (moveEvent: PointerEvent) => {
+        const state = pointerDragRef.current;
+        if (!state || moveEvent.pointerId !== state.pointerId) return;
+        if (!state.active) {
+          if (Math.hypot(moveEvent.clientX - state.startX, moveEvent.clientY - state.startY) <= TAB_MOUSE_CLICK_MOVE_CANCEL_PX) {
+            return;
+          }
+          state.active = true;
+          mousePressRef.current = null;
+          suppressNextSyntheticClick(400);
+          window.getSelection?.()?.removeAllRanges();
+          setDraggingSession(state.sessionName);
+        }
+        const target = resolveTabDropTarget(moveEvent.clientX, state.sessionName);
+        setDragIndicator(target ? { idx: target.targetIdx, position: target.insertAfter ? 'after' : 'before' } : null);
+      };
+
+      const onWindowPointerUp = (upEvent: PointerEvent) => {
+        const state = pointerDragRef.current;
+        if (!state || upEvent.pointerId !== state.pointerId) return;
+        const wasActive = state.active;
+        const fromName = state.sessionName;
+        const target = wasActive ? resolveTabDropTarget(upEvent.clientX, fromName) : null;
+        cleanupPointerDrag();
+        if (wasActive) {
+          mousePressRef.current = null;
+          suppressNextSyntheticClick(400);
+          if (target) {
+            commitTabReorder(fromName, target.toName, target.insertAfter);
+          }
+        }
+      };
+
+      const onWindowPointerCancel = (cancelEvent: PointerEvent) => {
+        const state = pointerDragRef.current;
+        if (!state || cancelEvent.pointerId !== state.pointerId) return;
+        if (state.active) suppressNextSyntheticClick(400);
+        mousePressRef.current = null;
+        cleanupPointerDrag();
+      };
+
+      const onWindowKeyDown = (keyEvent: KeyboardEvent) => {
+        if (keyEvent.key !== 'Escape') return;
+        const state = pointerDragRef.current;
+        if (!state) return;
+        if (state.active) {
+          keyEvent.preventDefault();
+          suppressNextSyntheticClick(400);
+        }
+        mousePressRef.current = null;
+        cleanupPointerDrag();
+      };
+
+      window.addEventListener('pointermove', onWindowPointerMove);
+      window.addEventListener('pointerup', onWindowPointerUp);
+      window.addEventListener('pointercancel', onWindowPointerCancel);
+      window.addEventListener('keydown', onWindowKeyDown);
+      pointerDragCleanupRef.current = () => {
+        window.removeEventListener('pointermove', onWindowPointerMove);
+        window.removeEventListener('pointerup', onWindowPointerUp);
+        window.removeEventListener('pointercancel', onWindowPointerCancel);
+        window.removeEventListener('keydown', onWindowKeyDown);
+      };
+      return;
+    }
     clearLongPress();
 
     const target = e.currentTarget as HTMLElement;
@@ -353,12 +558,13 @@ function SessionTabsControlled({ sessions, activeSession, idleAlerts, p2pSession
 
   const onTabMouseDown = useCallback((e: MouseEvent, session: SessionInfo) => {
     if (e.button !== 0) return;
+    clearSuppressNextClick();
     mousePressRef.current = {
       sessionName: session.name,
       startX: e.clientX,
       startY: e.clientY,
     };
-  }, []);
+  }, [clearSuppressNextClick]);
 
   const onTabMouseMove = useCallback((e: MouseEvent) => {
     const mouseState = mousePressRef.current;
@@ -374,13 +580,17 @@ function SessionTabsControlled({ sessions, activeSession, idleAlerts, p2pSession
     const mouseState = mousePressRef.current;
     if (!mouseState) return;
     mousePressRef.current = null;
-    if (suppressNextClickRef.current) return;
+    if (pointerDragRef.current?.active || suppressNextClickRef.current) return;
     const dx = e.clientX - mouseState.startX;
     const dy = e.clientY - mouseState.startY;
     if (Math.hypot(dx, dy) > TAB_MOUSE_CLICK_MOVE_CANCEL_PX) return;
     suppressNextSyntheticClick(180);
     selectTab(mouseState.sessionName);
   }, [selectTab, suppressNextSyntheticClick]);
+
+  const onTabMouseLeave = useCallback(() => {
+    mousePressRef.current = null;
+  }, []);
 
   const startRename = (s: SessionInfo) => {
     setCtx(null);
@@ -408,6 +618,10 @@ function SessionTabsControlled({ sessions, activeSession, idleAlerts, p2pSession
   // surgically moving the dragged name inside persisted tab_order so other
   // servers' IDs and unrelated/pinned entries keep their exact slots.
   const onDragStart = useCallback((e: DragEvent, idx: number) => {
+    if (pointerDragRef.current !== null || renaming !== null) {
+      e.preventDefault();
+      return;
+    }
     mousePressRef.current = null;
     dragIdx.current = idx;
     dragName.current = orderedSessions[idx]?.name ?? null;
@@ -415,35 +629,44 @@ function SessionTabsControlled({ sessions, activeSession, idleAlerts, p2pSession
       e.dataTransfer.effectAllowed = 'move';
       e.dataTransfer.setData('text/plain', String(idx));
     }
-    (e.currentTarget as HTMLElement).classList.add('tab-dragging');
-  }, [orderedSessions]);
+    setDraggingSession(dragName.current);
+  }, [orderedSessions, renaming]);
 
-  const onDragEnd = useCallback((e: DragEvent) => {
+  const onDragEnd = useCallback(() => {
     dragIdx.current = null;
     dragName.current = null;
-    setDragOverIdx(null);
-    (e.currentTarget as HTMLElement).classList.remove('tab-dragging');
+    setDraggingSession(null);
+    setDragIndicator(null);
   }, []);
 
   const onDragOver = useCallback((e: DragEvent, idx: number) => {
     e.preventDefault();
+    e.stopPropagation();
     const fromName = dragName.current ?? (dragIdx.current !== null ? orderedSessions[dragIdx.current]?.name ?? null : null);
     const toName = orderedSessions[idx]?.name ?? null;
     if (!fromName || !toName) return;
     // Only allow drag within the same group.
     if (pinned.has(fromName) !== pinned.has(toName)) {
       if (e.dataTransfer) e.dataTransfer.dropEffect = 'none';
+      setDragIndicator(null);
       return;
     }
     if (e.dataTransfer) e.dataTransfer.dropEffect = 'move';
-    setDragOverIdx(idx);
+    const currentFromIdx = orderedSessions.findIndex((s) => s.name === fromName);
+    if (currentFromIdx === -1 || currentFromIdx === idx) {
+      setDragIndicator(null);
+      return;
+    }
+    setDragIndicator({ idx, position: currentFromIdx < idx ? 'after' : 'before' });
   }, [pinned, orderedSessions]);
 
   const onDrop = useCallback((e: DragEvent, dropIdx: number) => {
     e.preventDefault();
+    e.stopPropagation();
     const fallbackIdx = dragIdx.current;
     const capturedName = dragName.current;
-    setDragOverIdx(null);
+    setDragIndicator(null);
+    setDraggingSession(null);
     dragIdx.current = null;
     dragName.current = null;
 
@@ -453,23 +676,49 @@ function SessionTabsControlled({ sessions, activeSession, idleAlerts, p2pSession
 
     const currentFromIdx = orderedSessions.findIndex((s) => s.name === fromName);
     if (currentFromIdx === -1 || currentFromIdx === dropIdx) return;
+    commitTabReorder(fromName, toName, currentFromIdx < dropIdx);
+  }, [orderedSessions, commitTabReorder]);
 
-    // Enforce same-group constraint without mutating tab_order.
-    if (pinned.has(fromName) !== pinned.has(toName)) return;
+  const onBarDragOver = useCallback((e: DragEvent) => {
+    const fromName = dragName.current ?? (dragIdx.current !== null ? orderedSessions[dragIdx.current]?.name ?? null : null);
+    if (!fromName) return;
+    e.preventDefault();
+    const target = resolveTabDropTarget(e.clientX, fromName);
+    if (!target) {
+      if (e.dataTransfer) e.dataTransfer.dropEffect = 'none';
+      setDragIndicator(null);
+      return;
+    }
+    if (e.dataTransfer) e.dataTransfer.dropEffect = 'move';
+    setDragIndicator({ idx: target.targetIdx, position: target.insertAfter ? 'after' : 'before' });
+  }, [orderedSessions, resolveTabDropTarget]);
 
-    const visibleNames = orderedSessions.map((s) => s.name);
-    const insertAfter = currentFromIdx < dropIdx;
-    setTabOrder((prev) => {
-      const next = reorderOrderIdsPreservingHidden(prev, visibleNames, fromName, toName, insertAfter);
-      return sameOrderIds(next, prev) ? prev : next;
-    });
-  }, [orderedSessions, pinned, setTabOrder]);
+  const onBarDrop = useCallback((e: DragEvent) => {
+    const fallbackIdx = dragIdx.current;
+    const capturedName = dragName.current;
+    const fromName = capturedName ?? (fallbackIdx !== null ? orderedSessions[fallbackIdx]?.name ?? null : null);
+    if (!fromName) return;
+    e.preventDefault();
+    setDragIndicator(null);
+    setDraggingSession(null);
+    dragIdx.current = null;
+    dragName.current = null;
+    const target = resolveTabDropTarget(e.clientX, fromName);
+    if (!target) return;
+    commitTabReorder(fromName, target.toName, target.insertAfter);
+  }, [orderedSessions, resolveTabDropTarget, commitTabReorder]);
 
   const menuX = ctx ? Math.min(ctx.x, window.innerWidth - 160) : 0;
   const menuY = ctx ? Math.min(ctx.y, window.innerHeight - 260) : 0;
 
   return (
-    <div ref={tabBarRef} class="tab-bar" role="tablist">
+    <div
+      ref={tabBarRef}
+      class={`tab-bar${draggingSession ? ' is-tab-dragging' : ''}`}
+      role="tablist"
+      onDragOver={(e) => onBarDragOver(e as DragEvent)}
+      onDrop={(e) => onBarDrop(e as DragEvent)}
+    >
       {sessions.length === 0 && sessionsLoaded && (
         <span class="tab-empty">No active sessions</span>
       )}
@@ -491,15 +740,19 @@ function SessionTabsControlled({ sessions, activeSession, idleAlerts, p2pSession
         const hasAlert = alertInProp && (isActive || !viewedActiveIdleAlertsRef.current.has(s.name));
         const stateClass = isWorkingSessionState(s.state) ? 'busy' : s.state === 'idle' ? 'idle' : '';
         const classes = ['tab', isBrain ? 'brain' : '', s.incognito ? 'incognito' : '', isActive ? 'active' : '', stateClass, hasAlert ? 'alert' : '', isPinned ? 'pinned' : ''].filter(Boolean).join(' ');
-        const isDragOver = dragOverIdx === idx;
+        const dropClass = dragIndicator?.idx === idx
+          ? (dragIndicator.position === 'after' ? ' tab-drop-target-after' : ' tab-drop-target')
+          : '';
+        const draggingClass = draggingSession === s.name ? ' tab-dragging' : '';
 
         return (
           <div
             key={s.name}
-            class={`tab-wrap${isDragOver ? ' tab-drop-target' : ''}`}
-            draggable
+            data-session-name={s.name}
+            class={`tab-wrap${draggingClass}${dropClass}`}
+            draggable={renaming !== s.name}
             onDragStart={(e) => onDragStart(e as DragEvent, idx)}
-            onDragEnd={(e) => onDragEnd(e as DragEvent)}
+            onDragEnd={() => onDragEnd()}
             onDragOver={(e) => onDragOver(e as DragEvent, idx)}
             onDrop={(e) => onDrop(e as DragEvent, idx)}
           >
@@ -526,11 +779,7 @@ function SessionTabsControlled({ sessions, activeSession, idleAlerts, p2pSession
                 aria-selected={isActive}
                 onClick={() => {
                   if (suppressNextClickRef.current) {
-                    suppressNextClickRef.current = false;
-                    if (suppressNextClickResetRef.current !== null) {
-                      window.clearTimeout(suppressNextClickResetRef.current);
-                      suppressNextClickResetRef.current = null;
-                    }
+                    clearSuppressNextClick();
                     return;
                   }
                   selectTab(s.name);
@@ -544,7 +793,7 @@ function SessionTabsControlled({ sessions, activeSession, idleAlerts, p2pSession
                 onMouseDown={(e) => onTabMouseDown(e as MouseEvent, s)}
                 onMouseMove={(e) => onTabMouseMove(e as MouseEvent)}
                 onMouseUp={(e) => onTabMouseEnd(e as MouseEvent)}
-                onMouseLeave={(e) => onTabMouseEnd(e as MouseEvent)}
+                onMouseLeave={onTabMouseLeave}
                 title={`${s.agentType}${s.agentVersion ? ` ${s.agentVersion}` : ''} — ${s.state}${isPinned ? ' (pinned)' : ''}`}
               >
                 <span class="tab-top-left-badges">
@@ -753,5 +1002,6 @@ export const SessionTabs = memo(SessionTabsImpl, (prev, next) => (
   && prev.pinned === next.pinned
   && prev.setPinnedArr === next.setPinnedArr
   && prev.tabOrder === next.tabOrder
+  && prev.setTabOrder === next.setTabOrder
   && prev.tabOrderHydrated === next.tabOrderHydrated
 ));
