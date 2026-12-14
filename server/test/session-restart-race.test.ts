@@ -58,21 +58,59 @@ function makeTrackedDb() {
     ['sub-race-1', { type: 'claude-code-sdk', cc_preset_id: 'InitPreset', requested_model: 'init', active_model: 'init' }],
   ]);
   const updates: Array<{ table: 'sessions' | 'sub_sessions'; key: string; patch: Record<string, unknown> }> = [];
+  const splitTopLevelCommas = (input: string): string[] => {
+    const parts: string[] = [];
+    let depth = 0;
+    let inSingleQuote = false;
+    let start = 0;
+    for (let i = 0; i < input.length; i += 1) {
+      const ch = input[i];
+      if (ch === "'" && input[i - 1] !== '\\') {
+        inSingleQuote = !inSingleQuote;
+      } else if (!inSingleQuote) {
+        if (ch === '(') depth += 1;
+        else if (ch === ')' && depth > 0) depth -= 1;
+        else if (ch === ',' && depth === 0) {
+          parts.push(input.slice(start, i));
+          start = i + 1;
+        }
+      }
+    }
+    parts.push(input.slice(start));
+    return parts;
+  };
+  const parseSetAssignments = (setClause: string, params: unknown[]) => {
+    const assignments: Array<{ col: string; value: unknown }> = [];
+    for (const raw of splitTopLevelCommas(setClause)) {
+      const eqIdx = raw.indexOf('=');
+      if (eqIdx === -1) continue;
+      const col = raw.slice(0, eqIdx).trim();
+      const expr = raw.slice(eqIdx + 1).trim();
+      if (!col) continue;
+      const paramMatch = /^\$(\d+)$/.exec(expr);
+      if (paramMatch) {
+        assignments.push({ col, value: params[Number(paramMatch[1]) - 1] });
+      } else if (/^null$/i.test(expr)) {
+        assignments.push({ col, value: null });
+      }
+    }
+    return assignments;
+  };
   const applySubSessionUpdate = (sql: string, params: unknown[]) => {
-    const id = String(params[params.length - 2]);
+    const whereMatch = /\bWHERE\b[\s\S]*?\bid\s*=\s*\$(\d+)/i.exec(sql);
+    const id = String(whereMatch ? params[Number(whereMatch[1]) - 1] : params[params.length - 2]);
     const row = subSessions.get(id) ?? {};
     const setClause = sql.slice('UPDATE sub_sessions SET '.length, sql.indexOf(' WHERE '));
-    const cols = setClause.split(',').map((s) => s.trim().split(' = ')[0]);
     const patch: Record<string, unknown> = {};
     let updatedAt = Number((row as Record<string, unknown>).updated_at ?? 0) + 1;
-    cols.forEach((col, i) => {
-      if (col && col !== 'updated_at') {
-        patch[col] = params[i];
-        (row as Record<string, unknown>)[col] = params[i];
-      } else if (col === 'updated_at') {
-        updatedAt = Math.max(updatedAt, Number(params[i] ?? 0));
+    for (const { col, value } of parseSetAssignments(setClause, params)) {
+      if (col !== 'updated_at') {
+        patch[col] = value;
+        (row as Record<string, unknown>)[col] = value;
+      } else {
+        updatedAt = Math.max(updatedAt, Number(value ?? 0));
       }
-    });
+    }
     (row as Record<string, unknown>).updated_at = updatedAt;
     subSessions.set(id, row);
     updates.push({ table: 'sub_sessions', key: id, patch });
@@ -102,17 +140,17 @@ function makeTrackedDb() {
     query: async () => [],
     execute: async (sql: string, params: unknown[] = []) => {
       if (sql.startsWith('UPDATE sessions SET')) {
-        const name = String(params[params.length - 1]);
+        const whereMatch = /\bWHERE\b[\s\S]*?\bname\s*=\s*\$(\d+)/i.exec(sql);
+        const name = String(whereMatch ? params[Number(whereMatch[1]) - 1] : params[params.length - 1]);
         const row = mainSessions.get(name) ?? {};
         const setClause = sql.slice('UPDATE sessions SET '.length, sql.indexOf(' WHERE '));
-        const cols = setClause.split(',').map((s) => s.trim().split(' = ')[0]);
         const patch: Record<string, unknown> = {};
-        cols.forEach((col, i) => {
-          if (col && col !== 'updated_at') {
-            patch[col] = params[i];
-            (row as Record<string, unknown>)[col] = params[i];
+        for (const { col, value } of parseSetAssignments(setClause, params)) {
+          if (col !== 'updated_at') {
+            patch[col] = value;
+            (row as Record<string, unknown>)[col] = value;
           }
-        });
+        }
         mainSessions.set(name, row);
         updates.push({ table: 'sessions', key: name, patch });
       } else if (sql.startsWith('UPDATE sub_sessions SET')) {

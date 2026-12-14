@@ -678,6 +678,9 @@ describe('db queries contracts', () => {
     expect(res.confirmedTransport).toEqual({
       transportConfig: { customFlag: 'persisted-B' },
       transportConfigVersion: 2_000,
+      quotaUpdatedAt: null,
+      quotaEmpty: true,
+      switchedOrReopened: false,
     });
 
     // When RETURNING returns null (row missing or unreturned), confirmedTransport stays null rather than fabricating from input.
@@ -739,6 +742,9 @@ describe('db queries contracts', () => {
     expect(confirmedMap.get('batch-1')).toEqual({
       transportConfig: { customFlag: 'persisted-batch-B' },
       transportConfigVersion: 3_000,
+      quotaUpdatedAt: null,
+      quotaEmpty: true,
+      switchedOrReopened: false,
     });
     expect(confirmedMap.has('batch-unreturned')).toBe(false);
   });
