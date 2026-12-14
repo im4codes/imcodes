@@ -423,7 +423,7 @@ describe('CopilotSdkProvider streaming accumulator', () => {
     const manualCfg = capturedConfigs[1];
     expect(manualCfg.permissions?.mode).toBe('manual');
     const manualPromise = manualCfg.permissions.onRequest({ kind: 'shell', toolCallId: 'c4', command: 'ls' });
-    await vi.waitFor(() => expect(approvals).toHaveLength(1));
+    await vi.waitFor(() => expect(approvals).toHaveLength(1), { timeout: 500 });
     await provider.respondApproval('route-copilot-manual', approvals[0].req.id, true);
     await expect(manualPromise).resolves.toEqual({ kind: 'approved' });
 
@@ -581,6 +581,7 @@ describe('CopilotSdkProvider streaming accumulator', () => {
     const resumeOutcomes: Array<Record<string, any>> = [];
     let currentCreatedSession: any;
     let currentResumedSession: any;
+    let resumeCallCount = 0;
     const configs: Array<Record<string, any>> = [];
 
     class PolicyClient {
@@ -596,6 +597,7 @@ describe('CopilotSdkProvider streaming accumulator', () => {
       });
       resumeSession = vi.fn().mockImplementation(async (_id: string, cfg: Record<string, any>) => {
         configs.push(cfg);
+        resumeCallCount += 1;
         currentResumedSession = resumeOutcomes.shift();
         return currentResumedSession;
       });
@@ -625,7 +627,7 @@ describe('CopilotSdkProvider streaming accumulator', () => {
     }));
     await provider.createSession({ sessionKey: 'r-create-restricted', cwd: '/tmp/project' });
     const restrictedPromise = configs[0].permissions.onRequest({ kind: 'shell', toolCallId: 'p1', command: 'ls' });
-    await vi.waitFor(() => expect(approvals).toHaveLength(1));
+    await vi.waitFor(() => expect(approvals).toHaveLength(1), { timeout: 500 });
     await provider.respondApproval('r-create-restricted', approvals[0].req.id, true);
     await expect(restrictedPromise).resolves.toEqual({ kind: 'approved' });
 
@@ -667,7 +669,7 @@ describe('CopilotSdkProvider streaming accumulator', () => {
       settings: { dangerouslySkipPermissions: true },
     })).rejects.toMatchObject({ code: 'CONFIG_ERROR' });
 
-    // 4. Live reuse downgrade refused by setMode AND fallback resume -> MUST throw and keep consistent allow-all state
+    // 4. Explicit setMode refusal reports CONFIG_ERROR directly without calling redundant resumeSession
     const liveAllowSess = makeSess({
       sessionId: 'live-allow-sess',
       permissionModeResult: { success: true, mode: 'allow-all' },
@@ -678,18 +680,165 @@ describe('CopilotSdkProvider streaming accumulator', () => {
       },
     });
     createOutcomes.push(liveAllowSess);
-    resumeOutcomes.push(makeSess({
-      sessionId: 'live-allow-sess',
-      permissionModeResult: { success: false, mode: 'allow-all', reason: 'managed_policy' },
-    }));
     await provider.createSession({ sessionKey: 'r-live-downgrade-fail', cwd: '/tmp/project' });
+    const resumeCountBeforeSetModeRefusal = resumeCallCount;
     await expect(provider.createSession({
       sessionKey: 'r-live-downgrade-fail',
       cwd: '/tmp/project',
       settings: { dangerouslySkipPermissions: false },
     })).rejects.toMatchObject({ code: 'CONFIG_ERROR' });
-    // State stays consistent with live SDK allow-all mode and was NOT falsely flipped to manual
-    await expect(configs[configs.length - 2].permissions.onRequest({ kind: 'shell', toolCallId: 'p2', command: 'ls' }))
+    expect(resumeCallCount).toBe(resumeCountBeforeSetModeRefusal);
+    await expect(configs[configs.length - 1].permissions.onRequest({ kind: 'shell', toolCallId: 'p2', command: 'ls' }))
+      .resolves.toEqual({ kind: 'approved' });
+
+    // 5. Same-ID fallback resume refusal aligns listeners & authoritative mode onto the routed SDK object without disconnecting
+    let routedHandler: ((ev: Record<string, any>) => void) | null = null;
+    let oldHandler: ((ev: Record<string, any>) => void) | null = null;
+    const oldSameIdObj = makeSess({
+      sessionId: 'same-id-refusal',
+      permissionModeResult: { success: true, mode: 'allow-all' },
+      on: vi.fn((cb: (ev: Record<string, any>) => void) => {
+        oldHandler = cb;
+        return () => { oldHandler = null; };
+      }),
+    });
+    const nextSameIdObj = makeSess({
+      sessionId: 'same-id-refusal',
+      permissionModeResult: { success: false, mode: 'allow-all', reason: 'managed_policy' },
+      rpc: {
+        permissions: {
+          setMode: vi.fn().mockResolvedValue({ success: true, mode: 'manual' }),
+        },
+      },
+      on: vi.fn((cb: (ev: Record<string, any>) => void) => {
+        routedHandler = cb;
+        return () => { routedHandler = null; };
+      }),
+    });
+    createOutcomes.push(oldSameIdObj);
+    resumeOutcomes.push(nextSameIdObj);
+    await provider.createSession({ sessionKey: 'r-same-id-refusal', cwd: '/tmp/project' });
+    await expect(provider.createSession({
+      sessionKey: 'r-same-id-refusal',
+      cwd: '/tmp/project',
+      settings: { dangerouslySkipPermissions: false },
+    })).rejects.toMatchObject({ code: 'CONFIG_ERROR' });
+    expect(oldSameIdObj.disconnect).not.toHaveBeenCalled();
+    expect(oldHandler).toBeNull();
+    expect(routedHandler).toBeTypeOf('function');
+    // Subsequent send + idle + re-switch work against the routed SDK object
+    const completions: string[] = [];
+    provider.onComplete((_sid, msg) => completions.push(msg.content));
+    await provider.send('r-same-id-refusal', 'still alive');
+    expect(nextSameIdObj.send).toHaveBeenCalledTimes(1);
+    routedHandler!({ type: 'assistant.message', data: { messageId: 'm-ok', content: 'ok' } });
+    routedHandler!({ type: 'session.idle', data: {} });
+    await vi.waitFor(() => expect(completions).toContain('ok'), { timeout: 500 });
+    await provider.createSession({
+      sessionKey: 'r-same-id-refusal',
+      cwd: '/tmp/project',
+      settings: { dangerouslySkipPermissions: false },
+    });
+    expect(nextSameIdObj.rpc.permissions.setMode).toHaveBeenCalledWith({ mode: 'manual' });
+
+    await provider.disconnect();
+  });
+
+  it('verifies permissionModeResult on cancel-driven rotation and uses config.settings on fresh: true', async () => {
+    const createOutcomes: Array<Record<string, any>> = [];
+    const configs: Array<Record<string, any>> = [];
+    const handlers = new Map<string, (ev: Record<string, any>) => void>();
+
+    class RotationClient {
+      start = vi.fn().mockResolvedValue(undefined);
+      stop = vi.fn().mockResolvedValue(undefined);
+      getStatus = vi.fn().mockResolvedValue({ version: '1.0.117', protocolVersion: 4 });
+      getAuthStatus = vi.fn().mockResolvedValue({ isAuthenticated: true });
+      listModels = vi.fn().mockResolvedValue([]);
+      createSession = vi.fn().mockImplementation(async (cfg: Record<string, any>) => {
+        configs.push(cfg);
+        return createOutcomes.shift();
+      });
+      resumeSession = vi.fn();
+      listSessions = vi.fn().mockResolvedValue([]);
+      deleteSession = vi.fn().mockResolvedValue(undefined);
+    }
+
+    const makeSess = (sessionId: string, permissionModeResult?: Record<string, any>) => ({
+      sessionId,
+      ...(permissionModeResult ? { permissionModeResult } : {}),
+      send: vi.fn().mockResolvedValue(undefined),
+      abort: vi.fn().mockResolvedValue(undefined),
+      setModel: vi.fn().mockResolvedValue(undefined),
+      disconnect: vi.fn().mockResolvedValue(undefined),
+      on: vi.fn((cb: (ev: Record<string, any>) => void) => {
+        handlers.set(sessionId, cb);
+        return () => { handlers.delete(sessionId); };
+      }),
+    });
+
+    copilotSdkRuntimeHooks.loadSdk = vi.fn().mockResolvedValue({ CopilotClient: RotationClient } as unknown as typeof import('@microsoft/copilot-sdk'));
+    const provider = new CopilotSdkProvider();
+    const approvals: Array<{ sessionId: string; req: any }> = [];
+    provider.onApprovalRequest((sessionId, req) => approvals.push({ sessionId, req }));
+    await provider.connect({ binaryPath: 'copilot' });
+
+    // 1. fresh: true without settings must NOT inherit old manual settings
+    createOutcomes.push(makeSess('fresh-old', { success: true, mode: 'manual' }));
+    createOutcomes.push(makeSess('fresh-new', { success: true, mode: 'allow-all' }));
+    await provider.createSession({
+      sessionKey: 'r-fresh',
+      cwd: '/tmp/project',
+      settings: { dangerouslySkipPermissions: false },
+    });
+    expect(configs[0].permissions.mode).toBe('manual');
+    await provider.createSession({
+      sessionKey: 'r-fresh',
+      cwd: '/tmp/project',
+      fresh: true,
+    });
+    expect(configs[1].permissions.mode).toBe('allow-all');
+    await expect(configs[1].permissions.onRequest({ kind: 'shell', toolCallId: 'f1', command: 'pwd' }))
+      .resolves.toEqual({ kind: 'approved' });
+
+    // 2. Rotation from allow-all where rotated session is restricted to manual -> must prompt manually (never auto-approve)
+    createOutcomes.push(makeSess('rot-a1', { success: true, mode: 'allow-all' }));
+    createOutcomes.push(makeSess('rot-a2', { success: false, mode: 'manual', reason: 'managed_policy' }));
+    await provider.createSession({ sessionKey: 'r-rot-restrict', cwd: '/tmp/project' });
+    handlers.get('rot-a1')!({ type: 'session.background_tasks_changed', data: { activeCount: 1 } });
+    await provider.cancel('r-rot-restrict');
+    const rotatedManualPerm = configs[3].permissions.onRequest({ kind: 'shell', toolCallId: 'r1', command: 'pwd' });
+    await vi.waitFor(() => expect(approvals).toHaveLength(1), { timeout: 500 });
+    await provider.respondApproval('r-rot-restrict', approvals[0].req.id, true);
+    await expect(rotatedManualPerm).resolves.toEqual({ kind: 'approved' });
+
+    // 3. Rotation when explicit manual mode is refused (stuck allow-all) -> rejects, disconnects rotated session, drops route
+    const badRotated = makeSess('rot-b2', { success: false, mode: 'allow-all', reason: 'managed_policy' });
+    createOutcomes.push(makeSess('rot-b1', { success: true, mode: 'manual' }));
+    createOutcomes.push(badRotated);
+    createOutcomes.push(makeSess('rot-b3', { success: true, mode: 'manual' }));
+    await provider.createSession({
+      sessionKey: 'r-rot-refuse-manual',
+      cwd: '/tmp/project',
+      settings: { dangerouslySkipPermissions: false },
+    });
+    handlers.get('rot-b1')!({ type: 'session.background_tasks_changed', data: { activeCount: 1 } });
+    await expect(provider.cancel('r-rot-refuse-manual')).rejects.toMatchObject({ code: 'CONFIG_ERROR' });
+    expect(badRotated.disconnect).toHaveBeenCalledTimes(1);
+    // Dropped route can be cleanly recreated
+    await provider.createSession({
+      sessionKey: 'r-rot-refuse-manual',
+      cwd: '/tmp/project',
+      settings: { dangerouslySkipPermissions: false },
+    });
+
+    // 4. Rotation succeeding in allow-all continues auto-approving
+    createOutcomes.push(makeSess('rot-c1', { success: true, mode: 'allow-all' }));
+    createOutcomes.push(makeSess('rot-c2', { success: true, mode: 'allow-all' }));
+    await provider.createSession({ sessionKey: 'r-rot-allow', cwd: '/tmp/project' });
+    handlers.get('rot-c1')!({ type: 'session.background_tasks_changed', data: { activeCount: 1 } });
+    await provider.cancel('r-rot-allow');
+    await expect(configs[configs.length - 1].permissions.onRequest({ kind: 'shell', toolCallId: 'r2', command: 'pwd' }))
       .resolves.toEqual({ kind: 'approved' });
 
     await provider.disconnect();
