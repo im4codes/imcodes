@@ -25,6 +25,7 @@ import logger from '../util/logger.js';
 import { getAgentVersion } from '../agent/agent-version.js';
 import { closeSingleSession, type CloseFailure, type CloseTreeResult } from '../agent/session-close.js';
 import { emitSessionInlineError } from './session-error.js';
+import { syncActiveProjectSubscriptions } from './session-identity-server-sync.js';
 import { resolveSubSessionCwd } from './subsession-cwd.js';
 import { clearResend } from './transport-resend-queue.js';
 import {
@@ -639,6 +640,9 @@ export async function stopSubSession(
     if (serverLink && id !== sessionName) {
       try { serverLink.send({ type: 'subsession.closed', id, sessionName }); } catch { /* ignore */ }
     }
+    if (serverLink) {
+      void syncActiveProjectSubscriptions(serverLink);
+    }
     clearResend(sessionName, 'session_removed');
     clearSessionRestartContinuation(sessionName);
     cleanupSessionSharedMachineAuthorityOnRemoval(sessionName);
@@ -713,6 +717,9 @@ export async function stopSubSession(
       const id = sessionName.replace(/^deck_sub_/, '');
       if (serverLink && id !== sessionName) {
         serverLink.send({ type: 'subsession.closed', id, sessionName });
+      }
+      if (serverLink) {
+        void syncActiveProjectSubscriptions(serverLink);
       }
       clearResend(sessionName, 'session_removed');
       clearSessionRestartContinuation(sessionName);

@@ -1163,6 +1163,7 @@
     "identityHelp_user": "套用到你的所有專案並在線同步。記錄所選檔名以供識別，只上傳文字內容。",
     "identityHelp_project": "套用到目前專案並在多裝置間在線同步。記錄所選檔名以供識別，只上傳文字內容。",
     "identityHelp_project_local": "僅在目前機器生效的本地覆蓋。會覆蓋本機上的雲端專案身份，且絕不反向同步到雲端或其他裝置。",
+    "identityHelp_project_noncanonical": "本地專案身份（非 Git 或未關聯遠端倉庫）。僅儲存在本機守護進程上，不跨裝置同步。",
     "identityHelp_pair": "套用到目前結對任務（Executor 與 Auditor 共享）。記錄所選檔名以供識別，只上傳文字內容。",
     "identityHelp_session": "僅套用到目前會話。可手動輸入，或選擇 daemon 主機上的任意可讀檔案。",
     "identityPairTask": "結對任務 ID",

@@ -17,7 +17,9 @@ import {
   handleSessionIdentityPush,
   maybeSyncCanonicalProjectForSession,
   requestProjectIdentitySync,
+  requestSessionIdentityMigration,
   resetSyncedCanonicalProjectCache,
+  syncActiveProjectSubscriptions,
 } from '../../src/daemon/session-identity-server-sync.js';
 import {
   resetSessionIdentityResolverCacheForTests,
@@ -26,10 +28,15 @@ import {
 import { SESSION_IDENTITY_WS } from '../../shared/session-identity-ws.js';
 import {
   SESSION_IDENTITY_PROJECT_MAX_CHARS,
+  SESSION_IDENTITY_SESSION_MAX_CHARS,
+  SESSION_IDENTITY_SYNC_MAX_PROFILES,
+  SESSION_IDENTITY_USER_MAX_CHARS,
   sessionIdentityContentLength,
   sessionIdentityLocalProjectOverrideKey,
 } from '../../shared/session-identity.js';
 import {
+  listSessions,
+  removeSession,
   upsertSession,
   type SessionRecord,
 } from '../../src/store/session-store.js';
@@ -63,6 +70,7 @@ describe('cross-device PROJECT identity daemon sync & local override isolation',
   beforeEach(async () => {
     home = makeHome();
     vi.stubEnv('IMCODES_HOME', home);
+    for (const s of listSessions()) removeSession(s.name);
     resetIdentityStoreCacheForTests();
     resetSessionIdentityResolverCacheForTests();
     resetSyncedCanonicalProjectCache();
@@ -70,6 +78,7 @@ describe('cross-device PROJECT identity daemon sync & local override isolation',
   });
 
   afterEach(async () => {
+    for (const s of listSessions()) removeSession(s.name);
     setSessionIdentityReportSender(null);
     resetIdentityStoreCacheForTests();
     resetSessionIdentityResolverCacheForTests();
@@ -78,7 +87,7 @@ describe('cross-device PROJECT identity daemon sync & local override isolation',
     await rm(home, { recursive: true, force: true });
   });
 
-  it('emits PROJECT_REPORT for canonical projects, LOCAL_REPORT for non-canonical, and ZERO reports for local:* overrides', async () => {
+  it('emits PROJECT_REPORT for canonical projects, and ZERO reports for non-canonical tmp/local/* or local:* overrides', async () => {
     const reports: Array<Record<string, unknown>> = [];
     setSessionIdentityReportSender((report) => reports.push(report));
 
@@ -98,12 +107,8 @@ describe('cross-device PROJECT identity daemon sync & local override isolation',
       content: 'non-git tmp identity',
       source: 'mcp',
     });
-    expect(reports).toHaveLength(1);
-    expect(reports[0]).toMatchObject({
-      type: SESSION_IDENTITY_WS.LOCAL_REPORT,
-      scope: 'project',
-      scopeKey: 'tmp',
-    });
+    await removeLocalSessionIdentityProfile('project', 'tmp');
+    expect(reports).toHaveLength(0);
 
     await putLocalSessionIdentityProfile({
       scope: 'project',
@@ -111,12 +116,8 @@ describe('cross-device PROJECT identity daemon sync & local override isolation',
       content: 'local fallback identity',
       source: 'mcp',
     });
-    expect(reports).toHaveLength(2);
-    expect(reports[1]).toMatchObject({
-      type: SESSION_IDENTITY_WS.LOCAL_REPORT,
-      scope: 'project',
-      scopeKey: 'local/deadbeef1234',
-    });
+    await removeLocalSessionIdentityProfile('project', 'local/deadbeef1234');
+    expect(reports).toHaveLength(0);
 
     await putLocalSessionIdentityProfile({
       scope: 'project',
@@ -124,8 +125,8 @@ describe('cross-device PROJECT identity daemon sync & local override isolation',
       content: 'cloud shared canonical rule',
       source: 'mcp',
     });
-    expect(reports).toHaveLength(3);
-    expect(reports[2]).toMatchObject({
+    expect(reports).toHaveLength(1);
+    expect(reports[0]).toMatchObject({
       type: SESSION_IDENTITY_WS.PROJECT_REPORT,
       scopeKey: CANONICAL_PROJECT,
       content: 'cloud shared canonical rule',
@@ -133,8 +134,8 @@ describe('cross-device PROJECT identity daemon sync & local override isolation',
     });
 
     await removeLocalSessionIdentityProfile('project', CANONICAL_PROJECT);
-    expect(reports).toHaveLength(4);
-    expect(reports[3]).toMatchObject({
+    expect(reports).toHaveLength(2);
+    expect(reports[1]).toMatchObject({
       type: SESSION_IDENTITY_WS.PROJECT_REPORT,
       scopeKey: CANONICAL_PROJECT,
       deleted: true,
@@ -352,9 +353,134 @@ describe('cross-device PROJECT identity daemon sync & local override isolation',
     maybeSyncCanonicalProjectForSession(newRepoSession, serverLink);
     await new Promise((resolve) => setTimeout(resolve, 20));
     expect(sent).toHaveLength(2);
-    expect((sent[1]?.projects as Array<{ scopeKey: string }>).map((p) => p.scopeKey)).toEqual([
-      CANONICAL_PROJECT,
-      'github.com/im4codes/newrepo',
-    ]);
+    expect(sent[1]).toMatchObject({
+      type: SESSION_IDENTITY_WS.PROJECT_SYNC_REQUEST,
+      incremental: true,
+      projects: [{ scopeKey: 'github.com/im4codes/newrepo' }],
+    });
+  });
+
+  it('enforces cloud revision watermarks on delete/recreate/stale PUSH and excludes non-canonical projects from migration', async () => {
+    // Delete tombstone watermark (rev 5) blocks stale older live PUSH (rev 4 even with higher local updatedAt)
+    await handleSessionIdentityPush({
+      type: SESSION_IDENTITY_WS.PUSH,
+      scope: 'project',
+      scopeKey: CANONICAL_PROJECT,
+      content: 'v4-initial',
+      revision: 4,
+      updatedAt: 1000,
+    });
+    await handleSessionIdentityPush({
+      type: SESSION_IDENTITY_WS.PUSH,
+      scope: 'project',
+      scopeKey: CANONICAL_PROJECT,
+      deleted: true,
+      revision: 5,
+      updatedAt: 2000,
+    });
+    expect(await getLocalSessionIdentityProfile('project', CANONICAL_PROJECT)).toBeNull();
+
+    await handleSessionIdentityPush({
+      type: SESSION_IDENTITY_WS.PUSH,
+      scope: 'project',
+      scopeKey: CANONICAL_PROJECT,
+      content: 'delayed-v4-stale',
+      revision: 4,
+      updatedAt: 9_999_999_999,
+    });
+    expect(await getLocalSessionIdentityProfile('project', CANONICAL_PROJECT)).toBeNull();
+
+    // Recreate at rev 6 succeeds, and delayed delete rev 5 cannot delete rev 6
+    await handleSessionIdentityPush({
+      type: SESSION_IDENTITY_WS.PUSH,
+      scope: 'project',
+      scopeKey: CANONICAL_PROJECT,
+      content: 'recreated-v6',
+      revision: 6,
+      updatedAt: 3000,
+    });
+    await handleSessionIdentityPush({
+      type: SESSION_IDENTITY_WS.PUSH,
+      scope: 'project',
+      scopeKey: CANONICAL_PROJECT,
+      deleted: true,
+      revision: 5,
+      updatedAt: 9_999_999_999,
+    });
+    expect(await getLocalSessionIdentityProfile('project', CANONICAL_PROJECT)).toMatchObject({
+      content: 'recreated-v6',
+      revision: 6,
+    });
+
+    // Migration only proposes canonical projects (never tmp / local/*)
+    upsertSession(makeSession({ name: 'deck_tmp_mig', projectName: 'tmp', contextNamespace: { scope: 'user_private', userId: 'user-1', projectId: 'local/abcd' } }));
+    upsertSession(makeSession({ name: 'deck_canon_mig' }));
+    const sentMig: Array<Record<string, unknown>> = [];
+    await requestSessionIdentityMigration({ send: (msg: Record<string, unknown>) => { sentMig.push(msg); return true; } } as never);
+    const migReq = sentMig.find((m) => m.type === SESSION_IDENTITY_WS.MIGRATE_REQUEST) as {
+      candidates: Array<{ scope: string; scopeKey: string }>;
+    };
+    const projectCandidates = migReq.candidates.filter((c) => c.scope === 'project').map((c) => c.scopeKey);
+    expect(projectCandidates).toEqual([CANONICAL_PROJECT]);
+  });
+
+  it('revokes subscriptions on empty active snapshot, chunks >256 active projects, and truncates SESSION/USER >100K sync cleanly', async () => {
+    const sent: Array<Record<string, unknown>> = [];
+    const serverLink = { send: (msg: Record<string, unknown>) => { sent.push(msg); return true; } };
+    const many = Array.from({ length: SESSION_IDENTITY_SYNC_MAX_PROFILES + 1 }, (_, i) => makeSession({
+      name: `deck_repo_${i}_brain`,
+      projectName: `repo-${i}`,
+      contextNamespace: { scope: 'user_private', userId: 'user-1', projectId: `github.com/im4codes/repo-${i}` },
+    }));
+
+    await requestProjectIdentitySync(serverLink, { listLocalSessions: () => many });
+    expect(sent).toHaveLength(2);
+    expect(sent[0]).toMatchObject({ type: SESSION_IDENTITY_WS.PROJECT_SYNC_REQUEST, chunkIndex: 0, totalChunks: 2 });
+    expect((sent[0]!.projects as unknown[])).toHaveLength(SESSION_IDENTITY_SYNC_MAX_PROFILES);
+    expect(sent[1]).toMatchObject({ type: SESSION_IDENTITY_WS.PROJECT_SYNC_REQUEST, chunkIndex: 1, totalChunks: 2 });
+    expect((sent[1]!.projects as unknown[])).toHaveLength(1);
+
+    // Stopping all sessions -> syncActiveProjectSubscriptions emits empty snapshot [] to revoke
+    await syncActiveProjectSubscriptions(serverLink, { listLocalSessions: () => [] });
+    expect(sent).toHaveLength(3);
+    expect(sent[2]).toEqual({ type: SESSION_IDENTITY_WS.PROJECT_SYNC_REQUEST, projects: [] });
+
+    // Oversized SESSION migration confirms with originalContentHash while truncating local stored copy
+    const sentConfirm: Array<Record<string, unknown>> = [];
+    await handleSessionIdentityMigrateResponse(
+      {
+        rows: [
+          {
+            scope: 'session',
+            scopeKey: 'srv-1:deck_oversized_brain',
+            content: 's'.repeat(SESSION_IDENTITY_SESSION_MAX_CHARS + 50),
+            contentHash: 'truncated-or-legacy-hash',
+            originalContentHash: 'orig-session-hash-100k-plus',
+            revision: 3,
+            updatedAt: 5000,
+          },
+        ],
+      },
+      { send: (msg: Record<string, unknown>) => { sentConfirm.push(msg); return true; } } as never,
+    );
+    const localSess = await getLocalSessionIdentityProfile('session', 'srv-1:deck_oversized_brain');
+    expect(sessionIdentityContentLength(localSess!.content)).toBe(SESSION_IDENTITY_SESSION_MAX_CHARS);
+    expect(sentConfirm[0]).toEqual({
+      type: SESSION_IDENTITY_WS.MIGRATE_CONFIRM,
+      confirmed: [{ scope: 'session', scopeKey: 'srv-1:deck_oversized_brain', contentHash: 'orig-session-hash-100k-plus' }],
+    });
+
+    // Oversized USER push truncates cleanly without breaking unicode
+    await handleSessionIdentityPush({
+      type: SESSION_IDENTITY_WS.PUSH,
+      scope: 'user',
+      content: `${'u'.repeat(SESSION_IDENTITY_USER_MAX_CHARS - 1)}😀😀`,
+      contentHash: 'orig-user-hash',
+      revision: 2,
+      updatedAt: 6000,
+    });
+    const localUser = await getLocalSessionIdentityProfile('user', '');
+    expect(sessionIdentityContentLength(localUser!.content)).toBe(SESSION_IDENTITY_USER_MAX_CHARS);
+    expect(localUser!.content.isWellFormed()).toBe(true);
   });
 });

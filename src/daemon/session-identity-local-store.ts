@@ -7,11 +7,13 @@ import { assertNotRealImcodesPathInTests } from '../util/test-home-guard.js';
 import { suppressSqliteExperimentalWarning } from '../util/suppress-sqlite-warning.js';
 import logger from '../util/logger.js';
 import {
+  SESSION_IDENTITY_SCOPES,
   isCanonicalProjectIdentityKey,
   isLocalProjectIdentityOverrideKey,
   normalizeSessionIdentityContent,
   sessionIdentityContentError,
   sessionIdentityContentLength,
+  truncateSessionIdentityForSync,
   type SessionIdentityProfile,
   type SessionIdentityScope,
 } from '../../shared/session-identity.js';
@@ -524,6 +526,36 @@ export async function markSessionIdentityMigrated(now = Date.now()): Promise<voi
   });
 }
 
+const PROJECT_CLOUD_REV_META_PREFIX = 'project_cloud_rev:';
+
+export async function getProjectCloudRevisionWatermark(scopeKey: string): Promise<number | null> {
+  const trimmed = scopeKey.trim();
+  if (!trimmed) return null;
+  const db = getDb();
+  const row = db.prepare(`SELECT value FROM session_identity_meta WHERE key = ?`)
+    .get(`${PROJECT_CLOUD_REV_META_PREFIX}${trimmed}`) as { value: string } | undefined;
+  if (!row) return null;
+  const parsed = Number(row.value);
+  return Number.isFinite(parsed) && parsed >= 0 ? Math.trunc(parsed) : null;
+}
+
+export async function setProjectCloudRevisionWatermark(scopeKey: string, revision: number): Promise<void> {
+  const trimmed = scopeKey.trim();
+  if (!trimmed || !Number.isFinite(revision)) return;
+  const nextRev = Math.max(0, Math.trunc(revision));
+  return enqueueMutation(async () => {
+    const db = getDb();
+    const metaKey = `${PROJECT_CLOUD_REV_META_PREFIX}${trimmed}`;
+    const currentRow = db.prepare(`SELECT value FROM session_identity_meta WHERE key = ?`).get(metaKey) as { value: string } | undefined;
+    const currentVal = currentRow && Number.isFinite(Number(currentRow.value)) ? Math.trunc(Number(currentRow.value)) : -1;
+    const effective = Math.max(currentVal, nextRev);
+    db.prepare(`
+      INSERT OR REPLACE INTO session_identity_meta (key, value) VALUES (?, ?)
+    `).run(metaKey, String(effective));
+    checkpointWal(db, activeDbPath ?? localSessionIdentityDbPath(), 'write');
+  });
+}
+
 let mutationQueue: Promise<unknown> = Promise.resolve();
 
 function enqueueMutation<T>(fn: () => Promise<T>): Promise<T> {
@@ -735,28 +767,21 @@ export async function putLocalSessionIdentityProfile(input: LocalIdentityWrite):
   if (!input.skipReport) {
     if (profile.scope === 'user') {
       report({
-        type: SESSION_IDENTITY_WS.USER_REPORT, content: profile.content,
+        type: SESSION_IDENTITY_WS.USER_REPORT,
+        content: truncateSessionIdentityForSync(profile.content, SESSION_IDENTITY_SCOPES.USER).content,
         source: profile.source, sourceFile: profile.sourceFile,
       });
     } else if (profile.scope === 'project') {
-      if (!isLocalProjectIdentityOverrideKey(profile.scopeKey)) {
-        if (isCanonicalProjectIdentityKey(profile.scopeKey)) {
-          report({
-            type: SESSION_IDENTITY_WS.PROJECT_REPORT,
-            scopeKey: profile.scopeKey,
-            content: profile.content,
-            source: profile.source,
-            ...(profile.sourceFile ? { sourceFile: profile.sourceFile } : {}),
-          });
-        } else {
-          report({
-            type: SESSION_IDENTITY_WS.LOCAL_REPORT, scope: profile.scope, scopeKey: profile.scopeKey,
-            contentHash: profile.contentHash, contentLength: sessionIdentityContentLength(profile.content),
-            revision: profile.revision, updatedAt: profile.updatedAt,
-            source: profile.source, sourceFile: profile.sourceFile,
-          });
-        }
+      if (!isLocalProjectIdentityOverrideKey(profile.scopeKey) && isCanonicalProjectIdentityKey(profile.scopeKey)) {
+        report({
+          type: SESSION_IDENTITY_WS.PROJECT_REPORT,
+          scopeKey: profile.scopeKey,
+          content: truncateSessionIdentityForSync(profile.content, SESSION_IDENTITY_SCOPES.PROJECT).content,
+          source: profile.source,
+          ...(profile.sourceFile ? { sourceFile: profile.sourceFile } : {}),
+        });
       }
+      // Non-canonical projects (tmp / local/...) and local:* overrides never report or sync to server.
     } else {
       report({
         type: SESSION_IDENTITY_WS.LOCAL_REPORT, scope: profile.scope, scopeKey: profile.scopeKey,
@@ -854,12 +879,8 @@ export async function removeLocalSessionIdentityProfile(
     if (scope === 'user') {
       report({ type: SESSION_IDENTITY_WS.USER_REPORT, deleted: true });
     } else if (scope === 'project') {
-      if (!isLocalProjectIdentityOverrideKey(scopeKey)) {
-        if (isCanonicalProjectIdentityKey(scopeKey)) {
-          report({ type: SESSION_IDENTITY_WS.PROJECT_REPORT, scopeKey, deleted: true });
-        } else {
-          report({ type: SESSION_IDENTITY_WS.LOCAL_REPORT, scope, scopeKey, deleted: true });
-        }
+      if (!isLocalProjectIdentityOverrideKey(scopeKey) && isCanonicalProjectIdentityKey(scopeKey)) {
+        report({ type: SESSION_IDENTITY_WS.PROJECT_REPORT, scopeKey, deleted: true });
       }
     } else {
       report({ type: SESSION_IDENTITY_WS.LOCAL_REPORT, scope, scopeKey, deleted: true });

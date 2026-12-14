@@ -17,7 +17,6 @@ import {
   isCanonicalProjectIdentityKey,
   isLocalProjectIdentityOverrideKey,
   sessionIdentityCanonicalProjectKey,
-  sessionIdentityProjectKey,
   sessionIdentitySessionKey,
   truncateSessionIdentityForSync,
   type SessionIdentityScope,
@@ -26,6 +25,7 @@ import { listSessions, type SessionRecord } from '../store/session-store.js';
 import type { ServerLink } from './server-link.js';
 import {
   getLocalSessionIdentityProfile,
+  getProjectCloudRevisionWatermark,
   isSessionIdentityMigrated,
   listLocalSessionIdentityMetadata,
   markSessionIdentityMigrated,
@@ -33,6 +33,7 @@ import {
   putLocalSessionIdentityProfileExact,
   removeLocalSessionIdentityProfile,
   removeLocalSessionIdentityProfileQuiet,
+  setProjectCloudRevisionWatermark,
   stripProtectedCloudDocsFromUserIdentity,
 } from './session-identity-local-store.js';
 import {
@@ -108,6 +109,23 @@ export async function handleSessionIdentityLocalRequest(cmd: Record<string, unkn
   }
 }
 
+const projectPushQueues = new Map<string, Promise<void>>();
+
+function enqueueProjectPush(scopeKey: string, fn: () => Promise<void>): Promise<void> {
+  const prev = projectPushQueues.get(scopeKey) ?? Promise.resolve();
+  const next = prev.then(fn, fn);
+  const tail = next.then(
+    () => {
+      if (projectPushQueues.get(scopeKey) === tail) projectPushQueues.delete(scopeKey);
+    },
+    () => {
+      if (projectPushQueues.get(scopeKey) === tail) projectPushQueues.delete(scopeKey);
+    },
+  );
+  projectPushQueues.set(scopeKey, tail);
+  return next;
+}
+
 /** Server -> daemon: USER or canonical PROJECT content changed (or was cleared) -- apply it locally. */
 export async function handleSessionIdentityPush(cmd: Record<string, unknown>): Promise<void> {
   if (cmd.scope === SESSION_IDENTITY_SCOPES.PROJECT) {
@@ -115,45 +133,53 @@ export async function handleSessionIdentityPush(cmd: Record<string, unknown>): P
     if (!scopeKey || isLocalProjectIdentityOverrideKey(scopeKey) || !isCanonicalProjectIdentityKey(scopeKey)) {
       return;
     }
-    try {
-      const existing = await getLocalSessionIdentityProfile(SESSION_IDENTITY_SCOPES.PROJECT, scopeKey);
-      if (cmd.deleted === true) {
-        if (typeof cmd.updatedAt === 'number' && Number.isFinite(cmd.updatedAt) && existing && existing.updatedAt > cmd.updatedAt) {
+    await enqueueProjectPush(scopeKey, async () => {
+      try {
+        const watermark = await getProjectCloudRevisionWatermark(scopeKey);
+        const existing = await getLocalSessionIdentityProfile(SESSION_IDENTITY_SCOPES.PROJECT, scopeKey);
+        const revision = typeof cmd.revision === 'number' && Number.isFinite(cmd.revision)
+          ? Math.trunc(cmd.revision)
+          : undefined;
+        if (cmd.deleted === true) {
+          if (revision !== undefined && watermark !== null && revision < watermark) {
+            return;
+          }
+          await removeLocalSessionIdentityProfileQuiet(SESSION_IDENTITY_SCOPES.PROJECT, scopeKey);
+          if (revision !== undefined) {
+            await setProjectCloudRevisionWatermark(scopeKey, revision);
+          }
+          await syncSessionIdentities();
           return;
         }
-        await removeLocalSessionIdentityProfileQuiet(SESSION_IDENTITY_SCOPES.PROJECT, scopeKey);
+        if (typeof cmd.content !== 'string') return;
+        const effectiveRev = revision ?? 1;
+        const updatedAt = typeof cmd.updatedAt === 'number' && Number.isFinite(cmd.updatedAt) ? cmd.updatedAt : Date.now();
+        if (watermark !== null && (effectiveRev < watermark || (effectiveRev === watermark && !existing))) {
+          return;
+        }
+        const { content, truncated } = truncateSessionIdentityForSync(cmd.content, SESSION_IDENTITY_SCOPES.PROJECT);
+        if (!content) return;
+        const contentHash = !truncated && typeof cmd.contentHash === 'string' && cmd.contentHash
+          ? cmd.contentHash
+          : createHash('sha256').update(content, 'utf8').digest('hex');
+        if (watermark !== null && effectiveRev === watermark && existing?.contentHash === contentHash) {
+          return;
+        }
+        await putLocalSessionIdentityProfileExact({
+          scope: SESSION_IDENTITY_SCOPES.PROJECT,
+          scopeKey,
+          content,
+          contentHash,
+          revision: effectiveRev,
+          updatedAt,
+          source: 'web',
+        });
+        await setProjectCloudRevisionWatermark(scopeKey, effectiveRev);
         await syncSessionIdentities();
-        return;
+      } catch {
+        // Best-effort: reconnect delta sync catches up cleanly.
       }
-      if (typeof cmd.content !== 'string') return;
-      const revision = typeof cmd.revision === 'number' && Number.isFinite(cmd.revision) ? cmd.revision : 1;
-      const updatedAt = typeof cmd.updatedAt === 'number' && Number.isFinite(cmd.updatedAt) ? cmd.updatedAt : Date.now();
-      const { content, truncated } = truncateSessionIdentityForSync(cmd.content, SESSION_IDENTITY_SCOPES.PROJECT);
-      if (!content) return;
-      const contentHash = !truncated && typeof cmd.contentHash === 'string' && cmd.contentHash
-        ? cmd.contentHash
-        : createHash('sha256').update(content, 'utf8').digest('hex');
-      if (existing) {
-        if (existing.contentHash === contentHash && existing.revision === revision) {
-          return;
-        }
-        if (updatedAt < existing.updatedAt || (updatedAt === existing.updatedAt && revision < existing.revision)) {
-          return;
-        }
-      }
-      await putLocalSessionIdentityProfileExact({
-        scope: SESSION_IDENTITY_SCOPES.PROJECT,
-        scopeKey,
-        content,
-        contentHash,
-        revision,
-        updatedAt,
-        source: 'web',
-      });
-      await syncSessionIdentities();
-    } catch {
-      // Best-effort: reconnect delta sync catches up cleanly.
-    }
+    });
     return;
   }
   if (cmd.scope !== 'user') return;
@@ -170,7 +196,11 @@ export async function handleSessionIdentityPush(cmd: Record<string, unknown>): P
       await removeLocalSessionIdentityProfileQuiet(SESSION_IDENTITY_SCOPES.USER, '');
     } else if (typeof cmd.content === 'string' && typeof cmd.contentHash === 'string'
       && typeof cmd.revision === 'number' && typeof cmd.updatedAt === 'number') {
-      const { stripped, protectedOverlay } = stripProtectedCloudDocsFromUserIdentity(cmd.content);
+      const { stripped: rawStripped, protectedOverlay } = stripProtectedCloudDocsFromUserIdentity(cmd.content);
+      const { content: stripped, truncated: userTruncated } = truncateSessionIdentityForSync(rawStripped, SESSION_IDENTITY_SCOPES.USER);
+      const effectiveContentHash = userTruncated
+        ? createHash('sha256').update(stripped, 'utf8').digest('hex')
+        : cmd.contentHash;
       const structuredEntries: ProtectedCloudDocEntry[] = [];
       if (Array.isArray(cmd.protectedCloudDocEntries)) {
         for (const rawEntry of cmd.protectedCloudDocEntries) {
@@ -238,7 +268,7 @@ export async function handleSessionIdentityPush(cmd: Record<string, unknown>): P
           : null,
       );
       await putLocalSessionIdentityProfileExact({
-        scope: SESSION_IDENTITY_SCOPES.USER, scopeKey: '', content: stripped, contentHash: cmd.contentHash,
+        scope: SESSION_IDENTITY_SCOPES.USER, scopeKey: '', content: stripped, contentHash: effectiveContentHash,
         revision: cmd.revision, updatedAt: cmd.updatedAt, source: 'web',
       });
       if (getGlobalAclInvalidationSeq() !== globalSeqBefore) {
@@ -259,7 +289,7 @@ export async function requestSessionIdentityMigration(serverLink: ServerLink): P
   const sessions = listSessions().filter((session) => session.state !== 'stopped');
   const candidates = new Map<string, { scope: SessionIdentityScope; scopeKey: string }>();
   for (const session of sessions) {
-    const projectKey = sessionIdentityProjectKey({ contextNamespace: session.contextNamespace, project: session.projectName });
+    const projectKey = sessionIdentityCanonicalProjectKey({ contextNamespace: session.contextNamespace });
     if (projectKey) candidates.set(`project\0${projectKey}`, { scope: SESSION_IDENTITY_SCOPES.PROJECT, scopeKey: projectKey });
     // SESSION scope needs this daemon's own bound serverId; resolved lazily below.
   }
@@ -297,6 +327,9 @@ export async function handleSessionIdentityMigrateResponse(cmd: Record<string, u
     const revision = typeof entry.revision === 'number' ? entry.revision : undefined;
     const updatedAt = typeof entry.updatedAt === 'number' ? entry.updatedAt : undefined;
     if (!scope || !scopeKey || content === undefined || !contentHash || revision === undefined || updatedAt === undefined) continue;
+    const originalContentHash = typeof entry.originalContentHash === 'string' && entry.originalContentHash.trim()
+      ? entry.originalContentHash.trim()
+      : contentHash;
     // Never clobber content this daemon already has locally (e.g. it wrote
     // its own copy between requesting and receiving this migrate response).
     const existing = await getLocalSessionIdentityProfile(scope, scopeKey);
@@ -309,7 +342,12 @@ export async function handleSessionIdentityMigrateResponse(cmd: Record<string, u
     const persisted = await putLocalSessionIdentityProfileExact({
       scope, scopeKey, content: syncedContent, contentHash: effectiveHash, revision, updatedAt, source: 'mcp',
     });
-    if (persisted.contentHash === contentHash) confirmed.push({ scope, scopeKey, contentHash });
+    if (persisted.contentHash === effectiveHash) {
+      if (scope === SESSION_IDENTITY_SCOPES.PROJECT && isCanonicalProjectIdentityKey(scopeKey)) {
+        await setProjectCloudRevisionWatermark(scopeKey, revision);
+      }
+      confirmed.push({ scope, scopeKey, contentHash: originalContentHash });
+    }
   }
   // Mark done regardless of `rows.length` -- an empty response means the
   // server had nothing left for these candidates, which is success too.
@@ -321,9 +359,22 @@ export async function handleSessionIdentityMigrateResponse(cmd: Record<string, u
 }
 
 const syncedCanonicalProjectsOnLink = new Set<string>();
+let lastSyncedActiveProjectKeysSignature: string | null = null;
+let projectSyncBatchSeq = 0;
 
 export function resetSyncedCanonicalProjectCache(): void {
   syncedCanonicalProjectsOnLink.clear();
+  lastSyncedActiveProjectKeysSignature = null;
+}
+
+function collectActiveCanonicalProjectKeys(listLocalSessions: typeof listSessions): string[] {
+  const sessions = listLocalSessions().filter((session) => session.state !== 'stopped');
+  const seen = new Set<string>();
+  for (const session of sessions) {
+    const projectKey = sessionIdentityCanonicalProjectKey({ contextNamespace: session.contextNamespace });
+    if (projectKey) seen.add(projectKey);
+  }
+  return [...seen].sort();
 }
 
 /**
@@ -337,18 +388,23 @@ export async function requestProjectIdentitySync(
     listLocalSessions?: typeof listSessions;
     listLocalMetadata?: typeof listLocalSessionIdentityMetadata;
   } = {},
+  options: { force?: boolean } = {},
 ): Promise<void> {
-  const sessions = (deps.listLocalSessions ?? listSessions)().filter((session) => session.state !== 'stopped');
-  const canonicalKeys: string[] = [];
-  const seen = new Set<string>();
-  for (const session of sessions) {
-    const projectKey = sessionIdentityCanonicalProjectKey({ contextNamespace: session.contextNamespace });
-    if (!projectKey || seen.has(projectKey)) continue;
-    seen.add(projectKey);
-    canonicalKeys.push(projectKey);
-    if (canonicalKeys.length >= SESSION_IDENTITY_SYNC_MAX_PROFILES) break;
+  const canonicalKeys = collectActiveCanonicalProjectKeys(deps.listLocalSessions ?? listSessions);
+  const signature = canonicalKeys.join('\0');
+  if (!options.force && lastSyncedActiveProjectKeysSignature === signature) return;
+
+  lastSyncedActiveProjectKeysSignature = signature;
+  syncedCanonicalProjectsOnLink.clear();
+  for (const key of canonicalKeys) syncedCanonicalProjectsOnLink.add(key);
+
+  if (canonicalKeys.length === 0) {
+    serverLink.send({
+      type: SESSION_IDENTITY_WS.PROJECT_SYNC_REQUEST,
+      projects: [],
+    });
+    return;
   }
-  if (canonicalKeys.length === 0) return;
 
   const metadataRows = await (deps.listLocalMetadata ?? listLocalSessionIdentityMetadata)().catch(() => []);
   const projectMetaByKey = new Map<string, { contentHash: string; revision: number }>();
@@ -359,26 +415,70 @@ export async function requestProjectIdentitySync(
   }
 
   const projects: SessionIdentityProjectSyncCandidate[] = canonicalKeys.map((scopeKey) => {
-    syncedCanonicalProjectsOnLink.add(scopeKey);
     const meta = projectMetaByKey.get(scopeKey);
     return meta
       ? { scopeKey, contentHash: meta.contentHash, revision: meta.revision }
       : { scopeKey };
   });
 
-  serverLink.send({
-    type: SESSION_IDENTITY_WS.PROJECT_SYNC_REQUEST,
-    projects,
-  });
+  if (projects.length <= SESSION_IDENTITY_SYNC_MAX_PROFILES) {
+    serverLink.send({
+      type: SESSION_IDENTITY_WS.PROJECT_SYNC_REQUEST,
+      projects,
+    });
+    return;
+  }
+
+  const totalChunks = Math.ceil(projects.length / SESSION_IDENTITY_SYNC_MAX_PROFILES);
+  const batchId = `psync-${Date.now()}-${++projectSyncBatchSeq}`;
+  for (let chunkIndex = 0; chunkIndex < totalChunks; chunkIndex += 1) {
+    const start = chunkIndex * SESSION_IDENTITY_SYNC_MAX_PROFILES;
+    const chunk = projects.slice(start, start + SESSION_IDENTITY_SYNC_MAX_PROFILES);
+    serverLink.send({
+      type: SESSION_IDENTITY_WS.PROJECT_SYNC_REQUEST,
+      projects: chunk,
+      batchId,
+      chunkIndex,
+      totalChunks,
+    });
+  }
+}
+
+export async function syncActiveProjectSubscriptions(
+  serverLink: Pick<ServerLink, 'send'>,
+  deps: {
+    listLocalSessions?: typeof listSessions;
+    listLocalMetadata?: typeof listLocalSessionIdentityMetadata;
+  } = {},
+): Promise<void> {
+  const canonicalKeys = collectActiveCanonicalProjectKeys(deps.listLocalSessions ?? listSessions);
+  const signature = canonicalKeys.join('\0');
+  if (lastSyncedActiveProjectKeysSignature === signature) return;
+  await requestProjectIdentitySync(serverLink, deps, { force: true });
 }
 
 export function maybeSyncCanonicalProjectForSession(
   session: Pick<SessionRecord, 'state' | 'contextNamespace'> | null | undefined,
   serverLink: Pick<ServerLink, 'send'> | null | undefined,
+  deps: {
+    listLocalMetadata?: typeof listLocalSessionIdentityMetadata;
+  } = {},
 ): void {
   if (!session || !serverLink || session.state === 'stopped') return;
   const projectKey = sessionIdentityCanonicalProjectKey({ contextNamespace: session.contextNamespace });
   if (!projectKey || syncedCanonicalProjectsOnLink.has(projectKey)) return;
   syncedCanonicalProjectsOnLink.add(projectKey);
-  void requestProjectIdentitySync(serverLink).catch(() => {});
+  lastSyncedActiveProjectKeysSignature = [...syncedCanonicalProjectsOnLink].sort().join('\0');
+  void (async () => {
+    const metadataRows = await (deps.listLocalMetadata ?? listLocalSessionIdentityMetadata)().catch(() => []);
+    const meta = metadataRows.find((row) => row.scope === SESSION_IDENTITY_SCOPES.PROJECT && row.scopeKey === projectKey);
+    const candidate: SessionIdentityProjectSyncCandidate = meta
+      ? { scopeKey: projectKey, contentHash: meta.contentHash, revision: meta.revision }
+      : { scopeKey: projectKey };
+    serverLink.send({
+      type: SESSION_IDENTITY_WS.PROJECT_SYNC_REQUEST,
+      projects: [candidate],
+      incremental: true,
+    });
+  })().catch(() => {});
 }

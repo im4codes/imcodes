@@ -49,6 +49,7 @@ export function SessionIdentityTabs({
   const { t } = useTranslation();
   const [activeScope, setActiveScope] = useState<SessionSettingIdentityScope>(SESSION_IDENTITY_SCOPES.SESSION);
   const [projectMode, setProjectMode] = useState<'cloud' | 'local'>('cloud');
+  const [serverCanonicalProject, setServerCanonicalProject] = useState<boolean | null>(null);
   const [drafts, setDrafts] = useState<Record<SessionSettingIdentityScope, Draft>>({
     user: emptyDraft(), project: emptyDraft(), pair: emptyDraft(), session: emptyDraft(),
   });
@@ -78,6 +79,7 @@ export function SessionIdentityTabs({
   useEffect(() => {
     let live = true;
     setProjectMode('cloud');
+    setServerCanonicalProject(null);
     setLocalProjectDraft(emptyDraft());
     void Promise.all(SESSION_SETTING_IDENTITY_SCOPES.map(async (scope) => {
       const key = scopeKey[scope];
@@ -88,13 +90,13 @@ export function SessionIdentityTabs({
         return [scope, {
           content: scope === SESSION_IDENTITY_SCOPES.SESSION ? pendingSessionIdentity ?? '' : '',
           initial: '', revision: 0, sourceFile: '', loaded: true,
-        }, ''] as const;
+        }, '', undefined] as const;
       }
       const profile = await fetchSessionIdentityProfileDirectFirst(scope, key, accessContext, ws);
       return [scope, {
         content: profile?.content ?? '', initial: profile?.content ?? '', revision: profile?.revision ?? 0,
         sourceFile: profile?.sourceFile ?? '', loaded: true,
-      }, profile?.scopeKey ?? ''] as const;
+      }, profile?.scopeKey ?? '', profile?.canonicalProject] as const;
     })).then((entries) => {
       if (!live) return;
       const nextDrafts: Record<SessionSettingIdentityScope, Draft> = {
@@ -103,8 +105,12 @@ export function SessionIdentityTabs({
       const nextKeys: Record<SessionSettingIdentityScope, string> = {
         user: '', project: '', pair: '', session: '',
       };
-      for (const [scope, draft, resolvedKey] of entries) {
+      let nextCanonicalProject: boolean | null = null;
+      for (const [scope, draft, resolvedKey, canonicalFlag] of entries) {
         nextDrafts[scope] = draft;
+        if (scope === SESSION_IDENTITY_SCOPES.PROJECT && typeof canonicalFlag === 'boolean') {
+          nextCanonicalProject = canonicalFlag;
+        }
         if (resolvedKey) {
           nextKeys[scope] = resolvedKey;
           if (scope === SESSION_IDENTITY_SCOPES.PAIR) {
@@ -112,21 +118,21 @@ export function SessionIdentityTabs({
           }
         }
       }
+      setServerCanonicalProject(nextCanonicalProject);
       setDrafts(nextDrafts);
       setResolvedScopeKeys((prev) => ({ ...prev, ...nextKeys }));
       setError('');
     }).catch((reason) => {
-      // eslint-disable-next-line no-console
-      console.error('DEBUG_TEMP', reason);
       if (live) setError(reason instanceof Error ? reason.message : String(reason));
     });
     return () => { live = false; };
   }, [accessContext, scopeKey, sessionName, ws]);
 
   const currentProjectKey = resolvedScopeKeys.project || scopeKey.project;
-  const canUseLocalProjectOverride = Boolean(
-    sessionName || isCanonicalProjectIdentityKey(currentProjectKey),
-  );
+  const isCanonicalProject: boolean | null = serverCanonicalProject !== null
+    ? serverCanonicalProject
+    : (currentProjectKey ? isCanonicalProjectIdentityKey(currentProjectKey) : null);
+  const canUseLocalProjectOverride = isCanonicalProject === true;
 
   useEffect(() => {
     if (activeScope !== SESSION_IDENTITY_SCOPES.PROJECT || !canUseLocalProjectOverride || localProjectDraft.loaded) {
@@ -155,7 +161,9 @@ export function SessionIdentityTabs({
     return () => { live = false; };
   }, [accessContext, activeScope, canUseLocalProjectOverride, currentProjectKey, localProjectDraft.loaded, ws]);
 
-  const isLocalProjectMode = activeScope === SESSION_IDENTITY_SCOPES.PROJECT && projectMode === 'local';
+  const isLocalProjectMode = activeScope === SESSION_IDENTITY_SCOPES.PROJECT
+    && canUseLocalProjectOverride
+    && projectMode === 'local';
   const draft = isLocalProjectMode ? localProjectDraft : drafts[activeScope];
   const validationError = draft.content.trim() ? sessionIdentityContentError(draft.content, activeScope) : null;
   const currentKey = effectiveScopeKey(activeScope);
@@ -248,7 +256,11 @@ export function SessionIdentityTabs({
         ))}
       </div>
       <div class="session-settings-help">
-        {isLocalProjectMode ? t('session.identityHelp_project_local') : t(`session.identityHelp_${activeScope}`)}
+        {isLocalProjectMode
+          ? t('session.identityHelp_project_local')
+          : activeScope === SESSION_IDENTITY_SCOPES.PROJECT && isCanonicalProject === false
+            ? t('session.identityHelp_project_noncanonical')
+            : t(`session.identityHelp_${activeScope}`)}
       </div>
       {activeScope === SESSION_IDENTITY_SCOPES.PROJECT && canUseLocalProjectOverride && (
         <div style={{ display: 'flex', alignItems: 'center', gap: 6, margin: '8px 0', flexWrap: 'wrap' }}>

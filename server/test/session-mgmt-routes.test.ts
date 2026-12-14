@@ -1693,6 +1693,7 @@ describe('session-mgmt persistence routes', () => {
     expect(read.status).toBe(200);
     await expect(read.json()).resolves.toEqual({
       profile: expect.objectContaining({ scope: 'project', scopeKey: 'repo-stable-id', content: 'Owner identity' }),
+      canonicalProject: false,
     });
     expect(sendSessionIdentityLocalRequestMock).toHaveBeenLastCalledWith(
       expect.stringContaining('identity-'),
@@ -1701,10 +1702,6 @@ describe('session-mgmt persistence routes', () => {
     );
 
     sendSessionIdentityLocalRequestMock.mockResolvedValueOnce({ status: 'ok', contentHash: 'overwrite-hash', revision: 1, updatedAt: 20 });
-    mockDbQueryOne.mockResolvedValueOnce({
-      scope: 'project', scope_key: 'repo-stable-id', content_hash: 'overwrite-hash', content_length: 20,
-      revision: 5, updated_at: 20, source: 'web', source_file: null,
-    });
     const write = await app.request('/api/server/srv-1/sessions/deck_proj_brain/identity', {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
@@ -1712,15 +1709,14 @@ describe('session-mgmt persistence routes', () => {
     });
     expect(write.status).toBe(200);
     await expect(write.json()).resolves.toEqual({
-      profile: expect.objectContaining({ content: 'Participant overwrite', revision: 5 }),
+      profile: expect.objectContaining({ content: 'Participant overwrite', revision: 1 }),
+      canonicalProject: false,
     });
     expect(sendSessionIdentityLocalRequestMock).toHaveBeenLastCalledWith(
       expect.stringContaining('identity-'),
       expect.objectContaining({ op: 'set', scope: 'project', scopeKey: 'repo-stable-id', content: 'Participant overwrite' }),
       expect.any(Number),
     );
-    expect(mockDbQueryOne).toHaveBeenLastCalledWith(expect.stringContaining('INSERT INTO session_identity_metadata'),
-      expect.arrayContaining(['owner-user', 'project', 'repo-stable-id', 'overwrite-hash']));
 
     sendSessionIdentityLocalRequestMock.mockResolvedValueOnce({ status: 'ok' });
     const clear = await app.request('/api/server/srv-1/sessions/deck_proj_brain/identity?scope=project&scopeKey=repo-stable-id', {
@@ -1733,9 +1729,6 @@ describe('session-mgmt persistence routes', () => {
       { op: 'delete', scope: 'project', scopeKey: 'repo-stable-id' },
       expect.any(Number),
     );
-    expect(mockDbExecute).toHaveBeenLastCalledWith(expect.stringContaining('DELETE FROM session_identity_metadata'), [
-      'owner-user', 'project', 'repo-stable-id',
-    ]);
     resolveSessionIdentityProjectKeyMock.mockImplementation(() => null);
   });
 
@@ -1761,10 +1754,6 @@ describe('session-mgmt persistence routes', () => {
     );
 
     sendSessionIdentityLocalRequestMock.mockResolvedValueOnce({ status: 'ok', contentHash: 'edited-hash', revision: 2, updatedAt: 30 });
-    mockDbQueryOne.mockResolvedValueOnce({
-      scope: 'project', scope_key: 'github-org/repo', content_hash: 'edited-hash', content_length: 21,
-      revision: 2, updated_at: 30, source: 'web', source_file: null,
-    });
     const write = await app.request('/api/server/srv-1/sessions/deck_proj_brain/identity', {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
@@ -1964,6 +1953,7 @@ describe('session-mgmt persistence routes', () => {
     expect(read.status).toBe(200);
     await expect(read.json()).resolves.toEqual({
       profile: expect.objectContaining({ scope: 'project', content: 'Owner project identity' }),
+      canonicalProject: false,
     });
     expect(sendSessionIdentityLocalRequestMock).toHaveBeenLastCalledWith(
       expect.stringContaining('identity-'),

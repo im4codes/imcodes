@@ -1278,6 +1278,24 @@ sessionMgmtRoutes.delete('/:id/identity', async (c) => {
   return handleSessionIdentityDelete(c, resolved.ownerUserId, undefined, c.req.param('id')!, true);
 });
 
+sessionMgmtRoutes.get('/:id/session-identities', async (c) => {
+  const resolved = await resolveServerIdentityOwner(c);
+  if (!resolved.ok) return resolved.response;
+  return handleSessionIdentityGet(c, resolved.ownerUserId, undefined, c.req.param('id')!, true);
+});
+
+sessionMgmtRoutes.put('/:id/session-identities', async (c) => {
+  const resolved = await resolveServerIdentityOwner(c);
+  if (!resolved.ok) return resolved.response;
+  return handleSessionIdentityPut(c, resolved.ownerUserId, undefined, c.req.param('id')!, true);
+});
+
+sessionMgmtRoutes.delete('/:id/session-identities', async (c) => {
+  const resolved = await resolveServerIdentityOwner(c);
+  if (!resolved.ok) return resolved.response;
+  return handleSessionIdentityDelete(c, resolved.ownerUserId, undefined, c.req.param('id')!, true);
+});
+
 /**
  * Session-bound identity keys come from the session itself, not the browser.
  * A share recipient's session list omits `contextNamespace`, so its browser

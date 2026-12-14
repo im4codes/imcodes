@@ -1163,6 +1163,7 @@
     "identityHelp_user": "应用到你的所有项目并在线同步。记录所选文件名以供识别，只上传文本内容。",
     "identityHelp_project": "应用到当前项目并在多设备间在线同步。记录所选文件名以供识别，只上传文本内容。",
     "identityHelp_project_local": "仅在当前机器生效的本地覆盖。会覆盖本机上的云端项目身份，且绝不反向同步到云端或其他设备。",
+    "identityHelp_project_noncanonical": "本地项目身份（非 Git 或未关联远程仓库）。仅保存在本机守护进程上，不跨设备同步。",
     "identityHelp_pair": "应用到当前结对任务（Executor 与 Auditor 共享）。记录所选文件名以供识别，只上传文本内容。",
     "identityHelp_session": "仅应用到当前会话。可手动输入，或选择 daemon 主机上的任意可读文件。",
     "identityPairTask": "结对任务 ID",

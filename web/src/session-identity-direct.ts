@@ -25,6 +25,7 @@ import {
   fetchSessionIdentityProfile,
   saveSessionIdentityProfile,
   type SessionIdentityAccessContext,
+  type SessionIdentityProfileWithMeta,
 } from './api.js';
 import { getSessionIdentityDirect, setSessionIdentityDirect, supportsSessionIdentityDirect } from './direct-file-transfer.js';
 import type { WsClient } from './ws-client.js';
@@ -37,8 +38,9 @@ function shouldUseDirectIdentityPath(
   if (localOnly) return false;
   if (scope === 'session') return true;
   if (scope === 'project') {
-    // Canonical cross-device PROJECT is server-authoritative (PG), never direct-lease.
-    return !isCanonicalProjectIdentityKey(scopeKey);
+    // Canonical cross-device PROJECT and unresolved project keys are server-authoritative (PG), never direct-lease.
+    const trimmed = scopeKey.trim();
+    return Boolean(trimmed) && !isCanonicalProjectIdentityKey(trimmed);
   }
   return false;
 }
@@ -177,7 +179,7 @@ export function fetchSessionIdentityProfileDirectFirst(
   context: SessionIdentityAccessContext,
   ws?: WsClient | null,
   localOnly?: boolean,
-): Promise<SessionIdentityProfile | null> {
+): Promise<SessionIdentityProfileWithMeta | null> {
   if (localOnly) {
     return fetchSessionIdentityProfile(scope, scopeKey, context, true);
   }

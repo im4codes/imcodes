@@ -1163,6 +1163,7 @@
     "identityHelp_user": "Se aplica a todos tus proyectos y se sincroniza en línea. Solo se sube el texto.",
     "identityHelp_project": "Se aplica a este proyecto en todos los dispositivos y se sincroniza en línea. Solo se sube el texto.",
     "identityHelp_project_local": "Anulación local solo para esta máquina. Reemplaza la identidad sincronizada del proyecto en este dispositivo y nunca se sincroniza con otras máquinas.",
+    "identityHelp_project_noncanonical": "Identidad de proyecto local (sin Git o sin repositorio vinculado). Se guarda solo en el daemon de esta máquina y nunca se sincroniza con otros dispositivos.",
     "identityHelp_pair": "Se aplica a esta tarea en pareja (compartida entre Executor y Auditor). Solo se sube el texto.",
     "identityHelp_session": "Se aplica solo a esta sesión. Escribe texto o elige cualquier archivo legible del host daemon.",
     "identityPairTask": "ID de tarea",

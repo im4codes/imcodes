@@ -2,13 +2,15 @@ import { createHash, randomUUID } from 'node:crypto';
 import type { Context, Input } from 'hono';
 import type { Env } from '../env.js';
 import {
-  backfillSessionIdentityProfileIfNull,
+  deleteCanonicalProjectIdentityAtomic,
   deleteSessionIdentityProfile,
   deleteSessionIdentityMetadata,
-  emitSessionIdentityNotify,
+  executeCanonicalProjectBackfill,
   getSessionIdentityProfile,
   getSessionIdentityProfileState,
   getSessionIdentityMetadata,
+  projectProfileForSync,
+  upsertCanonicalProjectIdentityAtomic,
   upsertSessionIdentityMetadata,
   upsertSessionIdentityProfile,
 } from '../db/session-identity-queries.js';
@@ -31,7 +33,6 @@ import {
   parseLocalProjectIdentityOverrideKey,
   sessionIdentityContentLength,
   sessionIdentityLocalProjectOverrideKey,
-  truncateSessionIdentityForSync,
   type SessionIdentityScope,
   sessionIdentityContentError,
   sessionIdentityScopeKeyError,
@@ -265,6 +266,7 @@ export async function handleSessionIdentityGet<
     const profile = await getSessionIdentityProfile(c.env.DB, ownerUserId, scope, scopeKey);
     return c.json({ profile });
   }
+  let projectCanonicalFlag: boolean | undefined;
   if (scope === SESSION_IDENTITY_SCOPES.PROJECT) {
     const resolvedProject = resolveProjectIdentityTarget(
       scopeKey,
@@ -276,6 +278,7 @@ export async function handleSessionIdentityGet<
       return c.json({ error: resolvedProject.error }, 400);
     }
     scopeKey = resolvedProject.scopeKey;
+    projectCanonicalFlag = resolvedProject.isCrossDeviceCanonical;
     if (resolvedProject.isCrossDeviceCanonical) {
       const canonicalScopeKey = resolvedProject.scopeKey;
       // P0: cross-device canonical PROJECT identity is strictly owner-only (including when ?serverId= is passed on /api/session-identities).
@@ -283,82 +286,76 @@ export async function handleSessionIdentityGet<
         return c.json({ error: 'forbidden', reason: 'share-role-denied' }, 403);
       }
       const state = await getSessionIdentityProfileState(c.env.DB, ownerUserId, scope, canonicalScopeKey);
+      if (state?.isDeleted) {
+        return c.json({ profile: null, scopeKey: canonicalScopeKey, canonicalProject: true });
+      }
       if (state && state.hasContent) {
-        const { content, truncated } = truncateSessionIdentityForSync(state.profile.content, scope);
-        const profile = truncated
-          ? { ...state.profile, content, contentHash: createHash('sha256').update(content, 'utf8').digest('hex') }
-          : state.profile;
-        return c.json({ profile });
+        const projected = projectProfileForSync(state.profile);
+        return c.json({ profile: projected.profile, canonicalProject: true });
       }
       const bridge = serverId ? WsBridge.get(serverId) : null;
       if (serverId && bridge?.isDaemonConnected()) {
-        const daemon = await callDaemonLocal(c, serverId, { op: 'get', scope, scopeKey: canonicalScopeKey }, sessionCoveredParticipant);
-        if (daemon.ok) {
-          const body = daemon.body;
-          if (body.contentHash === undefined || typeof body.content !== 'string' || !body.content.trim()) {
-            return c.json({ profile: null, scopeKey: canonicalScopeKey });
-          }
-          const { content } = truncateSessionIdentityForSync(body.content, scope);
-          const contentHash = createHash('sha256').update(content, 'utf8').digest('hex');
-          const casResult = await WsBridge.withProjectIdentityDbMutation(ownerUserId, canonicalScopeKey, async () => {
-            const opSeq = WsBridge.nextProjectIdentityOpSeq(ownerUserId, canonicalScopeKey);
-            const row = await backfillSessionIdentityProfileIfNull(c.env.DB, {
-              userId: ownerUserId,
-              scope,
-              scopeKey: canonicalScopeKey,
-              content,
-              contentHash,
-              source: 'mcp',
-            });
-            if (!row) {
-              WsBridge.markProjectIdentityValidOp(ownerUserId, canonicalScopeKey, opSeq);
+        let daemonFailedResponse: Response | null = null;
+        const outcome = await executeCanonicalProjectBackfill(c.env.DB, {
+          userId: ownerUserId,
+          scopeKey: canonicalScopeKey,
+          fetchLocalContent: async () => {
+            const daemon = await callDaemonLocal(
+              c,
+              serverId,
+              { op: 'get', scope, scopeKey: canonicalScopeKey },
+              sessionCoveredParticipant,
+            );
+            if (!daemon.ok) {
+              daemonFailedResponse = daemon.response;
               return null;
             }
-            await upsertSessionIdentityMetadata(c.env.DB, {
-              userId: ownerUserId,
-              scope,
-              scopeKey: canonicalScopeKey,
-              contentHash: row.contentHash,
-              contentLength: sessionIdentityContentLength(row.content),
-              source: row.source,
-              sourceFile: row.sourceFile,
-            }).catch(() => {});
-            const committedSeq = WsBridge.commitProjectIdentityMutation(ownerUserId, canonicalScopeKey, opSeq);
-            return { row, committedSeq };
-          });
-          if (casResult) {
-            void emitSessionIdentityNotify(c.env.DB, {
-              userId: ownerUserId,
-              scope: SESSION_IDENTITY_SCOPES.PROJECT,
-              scopeKey,
-              revision: casResult.row.revision,
-              deleted: false,
-              contentHash: casResult.row.contentHash,
-            }).catch(() => {});
-            WsBridge.pushProjectIdentityToLocalDaemons({
-              userId: ownerUserId,
-              scopeKey,
-              deleted: false,
-              content: casResult.row.content,
-              contentHash: casResult.row.contentHash,
-              revision: casResult.row.revision,
-              updatedAt: casResult.row.updatedAt,
-              expectedCommittedSeq: casResult.committedSeq,
-            });
-            return c.json({ profile: casResult.row });
-          }
-          const latest = await getSessionIdentityProfile(c.env.DB, ownerUserId, scope, scopeKey);
-          return c.json({ profile: latest });
+            const raw = daemon.body.content;
+            return daemon.body.contentHash !== undefined && typeof raw === 'string' && raw.trim() ? raw : null;
+          },
+        });
+        if (outcome.status === 'deleted') {
+          return c.json({ profile: null, scopeKey: canonicalScopeKey, canonicalProject: true });
         }
-        if (state) return c.json({ profile: state.profile, contentUnavailable: true });
-        const metadata = await getSessionIdentityMetadata(c.env.DB, ownerUserId, scope, scopeKey);
-        if (metadata) return c.json({ profile: metadata, contentUnavailable: true });
-        return daemon.response;
+        if (outcome.status === 'already_populated') {
+          return c.json({ profile: projectProfileForSync(outcome.state.profile).profile, canonicalProject: true });
+        }
+        if (outcome.status === 'backfilled') {
+          WsBridge.pushProjectIdentityToLocalDaemons({
+            userId: ownerUserId,
+            scopeKey: canonicalScopeKey,
+            deleted: false,
+            content: outcome.profile.content,
+            contentHash: outcome.profile.contentHash,
+            revision: outcome.profile.revision,
+            updatedAt: outcome.profile.updatedAt,
+            excludeServerId: outcome.truncated ? undefined : serverId,
+          });
+          return c.json({ profile: outcome.profile, canonicalProject: true });
+        }
+        if (daemonFailedResponse) {
+          if (state && !state.isDeleted) {
+            return c.json({ profile: state.profile, contentUnavailable: true, canonicalProject: true });
+          }
+          const metadata = await getSessionIdentityMetadata(c.env.DB, ownerUserId, scope, canonicalScopeKey);
+          if (metadata) return c.json({ profile: metadata, contentUnavailable: true, canonicalProject: true });
+          return daemonFailedResponse;
+        }
+        if (outcome.status === 'hash_mismatch') {
+          if (state && !state.isDeleted) {
+            return c.json({ profile: state.profile, contentUnavailable: true, canonicalProject: true });
+          }
+          const metadata = await getSessionIdentityMetadata(c.env.DB, ownerUserId, scope, canonicalScopeKey);
+          if (metadata) return c.json({ profile: metadata, contentUnavailable: true, canonicalProject: true });
+        }
+        return c.json({ profile: null, scopeKey: canonicalScopeKey, canonicalProject: true });
       }
-      if (state) return c.json({ profile: state.profile, contentUnavailable: true });
-      const metadata = await getSessionIdentityMetadata(c.env.DB, ownerUserId, scope, scopeKey);
-      if (metadata) return c.json({ profile: metadata, contentUnavailable: true });
-      return c.json({ profile: null, scopeKey });
+      if (state && !state.isDeleted) {
+        return c.json({ profile: state.profile, contentUnavailable: true, canonicalProject: true });
+      }
+      const metadata = await getSessionIdentityMetadata(c.env.DB, ownerUserId, scope, canonicalScopeKey);
+      if (metadata) return c.json({ profile: metadata, contentUnavailable: true, canonicalProject: true });
+      return c.json({ profile: null, scopeKey: canonicalScopeKey, canonicalProject: true });
     }
   }
   const daemon = await callDaemonLocal(c, serverId, {
@@ -366,17 +363,21 @@ export async function handleSessionIdentityGet<
     ...(scope === SESSION_IDENTITY_SCOPES.PAIR && sessionName ? { sessionName } : {}),
   }, sessionCoveredParticipant);
   if (!daemon.ok) {
-    // The daemon (the only content source for this scope) is unreachable --
-    // fall back to the metadata row so the editor can at least show hash/
-    // revision instead of an opaque failure, with no content.
-    const metadata = scopeKey ? await getSessionIdentityMetadata(c.env.DB, ownerUserId, scope, scopeKey) : null;
-    if (metadata) return c.json({ profile: metadata, contentUnavailable: true });
+    // Non-canonical PROJECT scope never shares or reads server PG metadata.
+    if (scope !== SESSION_IDENTITY_SCOPES.PROJECT) {
+      const metadata = scopeKey ? await getSessionIdentityMetadata(c.env.DB, ownerUserId, scope, scopeKey) : null;
+      if (metadata) return c.json({ profile: metadata, contentUnavailable: true });
+    }
     return daemon.response;
   }
   const body = daemon.body;
   const returnedScopeKey = typeof body.scopeKey === 'string' && body.scopeKey ? body.scopeKey : (scopeKey || undefined);
   if (body.contentHash === undefined) {
-    return c.json({ profile: null, ...(returnedScopeKey ? { scopeKey: returnedScopeKey } : {}) });
+    return c.json({
+      profile: null,
+      ...(returnedScopeKey ? { scopeKey: returnedScopeKey } : {}),
+      ...(projectCanonicalFlag !== undefined ? { canonicalProject: projectCanonicalFlag } : {}),
+    });
   }
   return c.json({
     profile: {
@@ -387,6 +388,7 @@ export async function handleSessionIdentityGet<
       updatedAt: typeof body.updatedAt === 'number' ? body.updatedAt : Date.now(),
       source: 'mcp',
     },
+    ...(projectCanonicalFlag !== undefined ? { canonicalProject: projectCanonicalFlag } : {}),
   });
 }
 
@@ -466,6 +468,7 @@ export async function handleSessionIdentityPut<
     }).catch(() => {});
     return c.json({ profile: result });
   }
+  let putProjectCanonicalFlag: boolean | undefined;
   if (scope === SESSION_IDENTITY_SCOPES.PROJECT) {
     const resolvedProject = resolveProjectIdentityTarget(
       scopeKey,
@@ -477,53 +480,20 @@ export async function handleSessionIdentityPut<
       return c.json({ error: resolvedProject.error }, 400);
     }
     scopeKey = resolvedProject.scopeKey;
+    putProjectCanonicalFlag = resolvedProject.isCrossDeviceCanonical;
     if (resolvedProject.isCrossDeviceCanonical) {
       if (await denyCrossDeviceCanonicalProjectAccess(c.env.DB, actingUserId, ownerUserId, serverId)) {
         return c.json({ error: 'forbidden', reason: 'share-role-denied' }, 403);
       }
       const resolvedScopeKey = scopeKey;
       const contentHash = createHash('sha256').update(content, 'utf8').digest('hex');
-      const myOpSeq = WsBridge.nextProjectIdentityOpSeq(ownerUserId, resolvedScopeKey);
-      const { result, committedSeq } = await WsBridge.withProjectIdentityDbMutation(ownerUserId, resolvedScopeKey, async () => {
-        if (WsBridge.isProjectIdentityOpSuperseded(ownerUserId, resolvedScopeKey, myOpSeq)) {
-          return { result: 'revision_conflict' as const, committedSeq: null as number | null };
-        }
-        const row = await upsertSessionIdentityProfile(c.env.DB, {
-          userId: ownerUserId,
-          scope,
-          scopeKey: resolvedScopeKey,
-          content,
-          contentHash,
-          source: 'web',
-          sourceFile: sourceFile || undefined,
-        });
-        if (row === 'revision_conflict') {
-          return { result: row, committedSeq: null as number | null };
-        }
-        await upsertSessionIdentityMetadata(c.env.DB, {
-          userId: ownerUserId,
-          scope,
-          scopeKey: resolvedScopeKey,
-          contentHash,
-          contentLength: sessionIdentityContentLength(content),
-          source: 'web',
-          sourceFile: sourceFile || undefined,
-        }).catch(() => {});
-        const committedSeq = WsBridge.commitProjectIdentityMutation(ownerUserId, resolvedScopeKey, myOpSeq);
-        return { result: row, committedSeq };
-      });
-      if (result === 'revision_conflict' || committedSeq === null) {
-        return c.json({ error: 'identity_write_failed' }, 500);
-      }
-      void emitSessionIdentityNotify(c.env.DB, {
+      const result = await upsertCanonicalProjectIdentityAtomic(c.env.DB, {
         userId: ownerUserId,
-        scope: SESSION_IDENTITY_SCOPES.PROJECT,
         scopeKey: resolvedScopeKey,
-        revision: result.revision,
-        deleted: false,
-        contentHash: result.contentHash,
-      }).catch((err) => {
-        logger.warn({ err, scopeKey: resolvedScopeKey }, 'failed to emit PG NOTIFY for project identity PUT');
+        content,
+        contentHash,
+        source: 'web',
+        sourceFile: sourceFile || undefined,
       });
       WsBridge.pushProjectIdentityToLocalDaemons({
         userId: ownerUserId,
@@ -533,7 +503,6 @@ export async function handleSessionIdentityPut<
         contentHash: result.contentHash,
         revision: result.revision,
         updatedAt: result.updatedAt,
-        expectedCommittedSeq: committedSeq,
       });
       maybeSyncLegacyProjectDaemon(serverId, {
         op: 'set',
@@ -541,7 +510,7 @@ export async function handleSessionIdentityPut<
         content,
         ...(sourceFile ? { sourceFile } : {}),
       });
-      return c.json({ profile: result });
+      return c.json({ profile: result, canonicalProject: true });
     }
   }
   const daemon = await callDaemonLocal(c, serverId, {
@@ -556,15 +525,16 @@ export async function handleSessionIdentityPut<
   const contentHash = typeof daemonBody.contentHash === 'string' ? daemonBody.contentHash : createHash('sha256').update(content, 'utf8').digest('hex');
   const revision = typeof daemonBody.revision === 'number' ? daemonBody.revision : 1;
   const updatedAt = typeof daemonBody.updatedAt === 'number' ? daemonBody.updatedAt : Date.now();
-  // The daemon-local write already succeeded -- a metadata-projection hiccup
-  // here must never surface as a write failure to the caller. A stale
-  // metadata row self-heals on the daemon's next LOCAL_REPORT or the next
-  // write; losing that report entirely would need the daemon to also be
-  // unreachable for its whole session, which callDaemonLocal above already
-  // guards against for the write itself.
-  // Skip PG metadata mutation for machine-local project overrides (`local:*`).
-  if (scope === SESSION_IDENTITY_SCOPES.PROJECT && isLocalProjectIdentityOverrideKey(scopeKey)) {
-    return c.json({ profile: { scope, scopeKey, content, contentHash, revision, updatedAt, source: 'web' as const } });
+  // Non-canonical PROJECT and local:* overrides are strictly single-daemon local
+  // and must never write into shared PG session_identity_metadata.
+  if (scope === SESSION_IDENTITY_SCOPES.PROJECT) {
+    if (!isLocalProjectIdentityOverrideKey(scopeKey) && serverId) {
+      WsBridge.get(serverId).setLocalProjectMetadata?.(scopeKey, { contentHash, revision, updatedAt });
+    }
+    return c.json({
+      profile: { scope, scopeKey, content, contentHash, revision, updatedAt, source: 'web' as const },
+      canonicalProject: putProjectCanonicalFlag ?? false,
+    });
   }
   try {
     const metadata = await upsertSessionIdentityMetadata(c.env.DB, {
@@ -652,39 +622,22 @@ export async function handleSessionIdentityDelete<
         return c.json({ error: 'forbidden', reason: 'share-role-denied' }, 403);
       }
       const resolvedScopeKey = scopeKey;
-      const myOpSeq = WsBridge.nextProjectIdentityOpSeq(ownerUserId, resolvedScopeKey);
-      const { result, committedSeq } = await WsBridge.withProjectIdentityDbMutation(ownerUserId, resolvedScopeKey, async () => {
-        if (WsBridge.isProjectIdentityOpSuperseded(ownerUserId, resolvedScopeKey, myOpSeq)) {
-          return { result: 'not_found' as const, committedSeq: null as number | null };
-        }
-        const outcome = await deleteSessionIdentityProfile(c.env.DB, ownerUserId, scope, resolvedScopeKey);
-        await deleteSessionIdentityMetadata(c.env.DB, ownerUserId, scope, resolvedScopeKey).catch(() => {});
-        if (outcome === 'deleted') {
-          const committedSeq = WsBridge.commitProjectIdentityMutation(ownerUserId, resolvedScopeKey, myOpSeq);
-          return { result: outcome, committedSeq };
-        }
-        WsBridge.markProjectIdentityValidOp(ownerUserId, resolvedScopeKey, myOpSeq);
-        return { result: outcome, committedSeq: null as number | null };
+      const outcome = await deleteCanonicalProjectIdentityAtomic(c.env.DB, {
+        userId: ownerUserId,
+        scopeKey: resolvedScopeKey,
+        source: 'web',
       });
-      if (result === 'deleted' && committedSeq !== null) {
-        void emitSessionIdentityNotify(c.env.DB, {
-          userId: ownerUserId,
-          scope: SESSION_IDENTITY_SCOPES.PROJECT,
-          scopeKey: resolvedScopeKey,
-          revision: committedSeq,
-          deleted: true,
-        }).catch(() => {});
+      if (outcome.deleted) {
         WsBridge.pushProjectIdentityToLocalDaemons({
           userId: ownerUserId,
           scopeKey: resolvedScopeKey,
           deleted: true,
-          revision: committedSeq,
-          updatedAt: Date.now(),
-          expectedCommittedSeq: committedSeq,
+          revision: outcome.revision,
+          updatedAt: outcome.deletedAt,
         });
         maybeSyncLegacyProjectDaemon(serverId, { op: 'delete', scopeKey: resolvedScopeKey });
       }
-      return c.json({ deleted: result === 'deleted' });
+      return c.json({ deleted: outcome.deleted });
     }
   }
   const daemon = await callDaemonLocal(c, serverId, {
@@ -693,7 +646,10 @@ export async function handleSessionIdentityDelete<
   }, sessionCoveredParticipant);
   if (!daemon.ok) return daemon.response;
   const deletedScopeKey = typeof daemon.body.scopeKey === 'string' && daemon.body.scopeKey ? daemon.body.scopeKey : scopeKey;
-  if (scope === SESSION_IDENTITY_SCOPES.PROJECT && isLocalProjectIdentityOverrideKey(deletedScopeKey)) {
+  if (scope === SESSION_IDENTITY_SCOPES.PROJECT) {
+    if (!isLocalProjectIdentityOverrideKey(deletedScopeKey) && serverId) {
+      WsBridge.get(serverId).clearLocalProjectMetadata?.(deletedScopeKey);
+    }
     return c.json({ deleted: true });
   }
   const deleted = deletedScopeKey ? await deleteSessionIdentityMetadata(c.env.DB, ownerUserId, scope, deletedScopeKey) : false;

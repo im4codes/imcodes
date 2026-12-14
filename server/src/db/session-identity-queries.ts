@@ -1,8 +1,13 @@
+import { createHash } from 'node:crypto';
 import type { Database } from './client.js';
 import {
+  SESSION_IDENTITY_SCOPES,
   SESSION_IDENTITY_SYNC_MAX_BYTES,
   SESSION_IDENTITY_SYNC_MAX_PROFILES,
   SESSION_IDENTITY_SYNC_STATEMENT_TIMEOUT_MS,
+  normalizeSessionIdentityContent,
+  sessionIdentityContentLength,
+  truncateSessionIdentityForSync,
   type SessionIdentityProfile,
   type SessionIdentityScope,
 } from '../../../shared/session-identity.js';
@@ -16,8 +21,8 @@ interface IdentityProfileRow {
   scope_key: string;
   /**
    * NULL once a PROJECT/SESSION row's content has been migrated to (and
-   * hash-confirmed by) its owning daemon -- see WsBridge's
-   * handleSessionIdentityMigrateConfirm. USER-scope rows are never null.
+   * hash-confirmed by) its owning daemon (legacy 097) OR deleted via tombstone
+   * (`deleted_at IS NOT NULL`). USER-scope rows are never null.
    */
   content: string | null;
   content_hash: string;
@@ -25,6 +30,70 @@ interface IdentityProfileRow {
   updated_at: number;
   source: 'web' | 'mcp';
   source_file: string | null;
+  deleted_at?: number | string | null;
+}
+
+export interface SessionIdentityProfileState {
+  profile: SessionIdentityProfile;
+  hasContent: boolean;
+  isDeleted: boolean;
+  deletedAt: number | null;
+  rawContentHash: string;
+}
+
+const fallbackProjectTxQueues = new Map<string, Promise<unknown>>();
+
+async function runFallbackQueue<T>(key: string, fn: () => Promise<T>): Promise<T> {
+  const prev = fallbackProjectTxQueues.get(key) ?? Promise.resolve();
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  fallbackProjectTxQueues.set(key, gate);
+  await prev;
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (fallbackProjectTxQueues.get(key) === gate) {
+      fallbackProjectTxQueues.delete(key);
+    }
+  }
+}
+
+export async function runIdentityTransaction<T>(
+  db: Database,
+  lockKey: string,
+  fn: (tx: Database) => Promise<T>,
+): Promise<T> {
+  const txCandidate = db as Database & {
+    transaction?: (cb: (tx: Database) => Promise<T>) => Promise<T>;
+  };
+  if (typeof txCandidate.transaction === 'function') {
+    return txCandidate.transaction(async (tx) => {
+      await tx.queryOne('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))', [lockKey]);
+      return fn(tx);
+    });
+  }
+  return runFallbackQueue(lockKey, () => fn(db));
+}
+
+export function projectProfileForSync(profile: SessionIdentityProfile): {
+  profile: SessionIdentityProfile;
+  originalContentHash: string;
+  truncated: boolean;
+} {
+  if (!profile.content) {
+    return { profile, originalContentHash: profile.contentHash, truncated: false };
+  }
+  const { content, truncated } = truncateSessionIdentityForSync(profile.content, profile.scope);
+  if (!truncated) {
+    return { profile, originalContentHash: profile.contentHash, truncated: false };
+  }
+  const contentHash = createHash('sha256').update(content, 'utf8').digest('hex');
+  return {
+    profile: { ...profile, content, contentHash },
+    originalContentHash: profile.contentHash,
+    truncated: true,
+  };
 }
 
 export interface SessionIdentityProfileSnapshot {
@@ -151,9 +220,9 @@ export async function getSessionIdentityProfile(
   scopeKey: string,
 ): Promise<SessionIdentityProfile | null> {
   const row = await db.queryOne<IdentityProfileRow>(
-    `SELECT scope, scope_key, content, content_hash, revision, updated_at, source, source_file
+    `SELECT scope, scope_key, content, content_hash, revision, updated_at, source, source_file, deleted_at
        FROM session_identity_profiles
-      WHERE user_id = $1 AND scope = $2 AND scope_key = $3`,
+      WHERE user_id = $1 AND scope = $2 AND scope_key = $3 AND deleted_at IS NULL`,
     [userId, scope, scopeKey],
   );
   return row ? mapRow(row) : null;
@@ -164,63 +233,252 @@ export async function getSessionIdentityProfileState(
   userId: string,
   scope: SessionIdentityScope,
   scopeKey: string,
-): Promise<{ profile: SessionIdentityProfile; hasContent: boolean } | null> {
+): Promise<SessionIdentityProfileState | null> {
   const row = await db.queryOne<IdentityProfileRow>(
-    `SELECT scope, scope_key, content, content_hash, revision, updated_at, source, source_file
+    `SELECT scope, scope_key, content, content_hash, revision, updated_at, source, source_file, deleted_at
        FROM session_identity_profiles
       WHERE user_id = $1 AND scope = $2 AND scope_key = $3`,
     [userId, scope, scopeKey],
   );
   if (!row) return null;
+  const deletedAt = row.deleted_at === null || row.deleted_at === undefined ? null : Number(row.deleted_at);
+  const isDeleted = deletedAt !== null;
   return {
     profile: mapRow(row),
-    hasContent: row.content !== null,
+    hasContent: !isDeleted && row.content !== null,
+    isDeleted,
+    deletedAt,
+    rawContentHash: row.content_hash,
   };
 }
 
-/**
- * One-time safe backfill for legacy migrated or metadata-only canonical PROJECT rows.
- * Atomic CAS: inserts a new row or populates `content` ONLY while `content IS NULL`,
- * so a stale offline daemon can never overwrite a newer server revision.
- */
-export async function backfillSessionIdentityProfileIfNull(
+export async function upsertCanonicalProjectIdentityAtomic(
   db: Database,
   input: {
     userId: string;
-    scope: SessionIdentityScope;
     scopeKey: string;
     content: string;
     contentHash: string;
     source: 'web' | 'mcp';
     sourceFile?: string;
+    excludeServerId?: string;
   },
-): Promise<SessionIdentityProfile | null> {
-  const now = Date.now();
-  const row = await db.queryOne<IdentityProfileRow>(
-    `INSERT INTO session_identity_profiles
-       (user_id, scope, scope_key, content, content_hash, source, revision, updated_at, source_file)
-     VALUES ($1, $2, $3, $4, $5, $6, 1, $7, $8)
-     ON CONFLICT (user_id, scope, scope_key) DO UPDATE SET
-       content = excluded.content,
-       content_hash = excluded.content_hash,
-       source = excluded.source,
-       source_file = excluded.source_file,
-       revision = session_identity_profiles.revision + 1,
-       updated_at = excluded.updated_at
-     WHERE session_identity_profiles.content IS NULL
-     RETURNING scope, scope_key, content, content_hash, revision, updated_at, source, source_file`,
-    [
-      input.userId,
-      input.scope,
-      input.scopeKey,
-      input.content,
-      input.contentHash,
-      input.source,
-      now,
-      input.sourceFile ?? null,
-    ],
-  );
-  return row ? mapRow(row) : null;
+): Promise<SessionIdentityProfile> {
+  const lockKey = `identity:project:${input.userId}:${input.scopeKey}`;
+  return runIdentityTransaction(db, lockKey, async (tx) => {
+    const now = Date.now();
+    const row = await tx.queryOne<IdentityProfileRow>(
+      `INSERT INTO session_identity_profiles
+         (user_id, scope, scope_key, content, content_hash, source, revision, updated_at, source_file, deleted_at)
+       VALUES ($1, $2, $3, $4, $5, $6, 1, $7, $8, NULL)
+       ON CONFLICT (user_id, scope, scope_key) DO UPDATE SET
+         content = excluded.content,
+         content_hash = excluded.content_hash,
+         source = excluded.source,
+         source_file = excluded.source_file,
+         deleted_at = NULL,
+         revision = session_identity_profiles.revision + 1,
+         updated_at = excluded.updated_at
+       RETURNING scope, scope_key, content, content_hash, revision, updated_at, source, source_file, deleted_at`,
+      [input.userId, SESSION_IDENTITY_SCOPES.PROJECT, input.scopeKey, input.content, input.contentHash, input.source, now, input.sourceFile ?? null],
+    );
+    if (!row) throw new Error('canonical project identity upsert failed');
+    const mapped = mapRow(row);
+    await upsertSessionIdentityMetadata(tx, {
+      userId: input.userId,
+      scope: SESSION_IDENTITY_SCOPES.PROJECT,
+      scopeKey: input.scopeKey,
+      contentHash: mapped.contentHash,
+      contentLength: sessionIdentityContentLength(mapped.content),
+      source: mapped.source,
+      sourceFile: mapped.sourceFile,
+    });
+    await emitSessionIdentityNotify(tx, {
+      userId: input.userId,
+      scope: SESSION_IDENTITY_SCOPES.PROJECT,
+      scopeKey: input.scopeKey,
+      revision: mapped.revision,
+      deleted: false,
+      contentHash: mapped.contentHash,
+      ...(input.excludeServerId ? { excludeServerId: input.excludeServerId } : {}),
+    });
+    return mapped;
+  });
+}
+
+export async function deleteCanonicalProjectIdentityAtomic(
+  db: Database,
+  input: {
+    userId: string;
+    scopeKey: string;
+    source: 'web' | 'mcp';
+    excludeServerId?: string;
+  },
+): Promise<{ deleted: boolean; revision: number; deletedAt: number }> {
+  const lockKey = `identity:project:${input.userId}:${input.scopeKey}`;
+  return runIdentityTransaction(db, lockKey, async (tx) => {
+    const existing = await getSessionIdentityProfileState(tx, input.userId, SESSION_IDENTITY_SCOPES.PROJECT, input.scopeKey);
+    if (!existing) {
+      await deleteSessionIdentityMetadata(tx, input.userId, SESSION_IDENTITY_SCOPES.PROJECT, input.scopeKey);
+      return { deleted: false, revision: 0, deletedAt: 0 };
+    }
+    if (existing.isDeleted) {
+      await deleteSessionIdentityMetadata(tx, input.userId, SESSION_IDENTITY_SCOPES.PROJECT, input.scopeKey);
+      return {
+        deleted: false,
+        revision: existing.profile.revision,
+        deletedAt: existing.deletedAt ?? existing.profile.updatedAt,
+      };
+    }
+    const now = Date.now();
+    const row = await tx.queryOne<IdentityProfileRow>(
+      `UPDATE session_identity_profiles
+          SET content = NULL,
+              content_hash = '',
+              deleted_at = $4,
+              revision = session_identity_profiles.revision + 1,
+              updated_at = $4,
+              source = $5,
+              source_file = NULL
+        WHERE user_id = $1 AND scope = $2 AND scope_key = $3 AND deleted_at IS NULL
+        RETURNING scope, scope_key, content, content_hash, revision, updated_at, source, source_file, deleted_at`,
+      [input.userId, SESSION_IDENTITY_SCOPES.PROJECT, input.scopeKey, now, input.source],
+    );
+    await deleteSessionIdentityMetadata(tx, input.userId, SESSION_IDENTITY_SCOPES.PROJECT, input.scopeKey);
+    if (!row) {
+      const latest = await getSessionIdentityProfileState(tx, input.userId, SESSION_IDENTITY_SCOPES.PROJECT, input.scopeKey);
+      return {
+        deleted: false,
+        revision: latest?.profile.revision ?? existing.profile.revision,
+        deletedAt: latest?.deletedAt ?? now,
+      };
+    }
+    const mapped = mapRow(row);
+    const deletedAt = Number(row.deleted_at ?? now);
+    await emitSessionIdentityNotify(tx, {
+      userId: input.userId,
+      scope: SESSION_IDENTITY_SCOPES.PROJECT,
+      scopeKey: input.scopeKey,
+      revision: mapped.revision,
+      deleted: true,
+      ...(input.excludeServerId ? { excludeServerId: input.excludeServerId } : {}),
+    });
+    return { deleted: true, revision: mapped.revision, deletedAt };
+  });
+}
+
+export type CanonicalProjectBackfillOutcome =
+  | { status: 'backfilled'; profile: SessionIdentityProfile; truncated: boolean }
+  | { status: 'already_populated'; state: SessionIdentityProfileState }
+  | { status: 'deleted'; state: SessionIdentityProfileState }
+  | { status: 'hash_mismatch'; state: SessionIdentityProfileState | null }
+  | { status: 'missing' };
+
+function contentMatchesHash(rawContent: string, normalizedContent: string, expectedHash: string): boolean {
+  const normHash = createHash('sha256').update(normalizedContent, 'utf8').digest('hex');
+  if (normHash === expectedHash) return true;
+  if (rawContent !== normalizedContent) {
+    return createHash('sha256').update(rawContent, 'utf8').digest('hex') === expectedHash;
+  }
+  return false;
+}
+
+export async function executeCanonicalProjectBackfill(
+  db: Database,
+  input: {
+    userId: string;
+    scopeKey: string;
+    declaredContentHash?: string;
+    excludeServerId?: string;
+    fetchLocalContent: () => Promise<string | null>;
+  },
+): Promise<CanonicalProjectBackfillOutcome> {
+  const preState = await getSessionIdentityProfileState(db, input.userId, SESSION_IDENTITY_SCOPES.PROJECT, input.scopeKey);
+  if (preState?.isDeleted) return { status: 'deleted', state: preState };
+  if (preState?.hasContent) return { status: 'already_populated', state: preState };
+
+  const preMeta = await getSessionIdentityMetadata(db, input.userId, SESSION_IDENTITY_SCOPES.PROJECT, input.scopeKey);
+  const preExpectedHash = preMeta?.contentHash || preState?.rawContentHash || null;
+  if (preExpectedHash && input.declaredContentHash && input.declaredContentHash !== preExpectedHash) {
+    return { status: 'hash_mismatch', state: preState };
+  }
+
+  const rawContent = await input.fetchLocalContent();
+  if (typeof rawContent !== 'string' || !rawContent.trim()) {
+    return { status: 'missing' };
+  }
+  const normalizedRaw = normalizeSessionIdentityContent(rawContent);
+  if (!normalizedRaw) return { status: 'missing' };
+
+  if (input.declaredContentHash && !contentMatchesHash(rawContent, normalizedRaw, input.declaredContentHash)) {
+    return { status: 'hash_mismatch', state: preState };
+  }
+  if (preExpectedHash && !contentMatchesHash(rawContent, normalizedRaw, preExpectedHash)) {
+    return { status: 'hash_mismatch', state: preState };
+  }
+
+  const { content: finalContent, truncated } = truncateSessionIdentityForSync(normalizedRaw, SESSION_IDENTITY_SCOPES.PROJECT);
+  if (!finalContent) return { status: 'missing' };
+  const finalHash = createHash('sha256').update(finalContent, 'utf8').digest('hex');
+
+  const lockKey = `identity:project:${input.userId}:${input.scopeKey}`;
+  return runIdentityTransaction(db, lockKey, async (tx) => {
+    const txState = await getSessionIdentityProfileState(tx, input.userId, SESSION_IDENTITY_SCOPES.PROJECT, input.scopeKey);
+    if (txState?.isDeleted) return { status: 'deleted', state: txState };
+    if (txState?.hasContent) return { status: 'already_populated', state: txState };
+
+    const txMeta = await getSessionIdentityMetadata(tx, input.userId, SESSION_IDENTITY_SCOPES.PROJECT, input.scopeKey);
+    const txExpectedHash = txMeta?.contentHash || txState?.rawContentHash || null;
+    if (txExpectedHash && !contentMatchesHash(rawContent, normalizedRaw, txExpectedHash)) {
+      return { status: 'hash_mismatch', state: txState };
+    }
+
+    const now = Date.now();
+    const row = await tx.queryOne<IdentityProfileRow>(
+      `INSERT INTO session_identity_profiles
+         (user_id, scope, scope_key, content, content_hash, source, revision, updated_at, source_file, deleted_at)
+       VALUES ($1, $2, $3, $4, $5, $6, 1, $7, $8, NULL)
+       ON CONFLICT (user_id, scope, scope_key) DO UPDATE SET
+         content = excluded.content,
+         content_hash = excluded.content_hash,
+         source = excluded.source,
+         source_file = excluded.source_file,
+         deleted_at = NULL,
+         revision = session_identity_profiles.revision + 1,
+         updated_at = excluded.updated_at
+       WHERE session_identity_profiles.content IS NULL
+         AND session_identity_profiles.deleted_at IS NULL
+       RETURNING scope, scope_key, content, content_hash, revision, updated_at, source, source_file, deleted_at`,
+      [input.userId, SESSION_IDENTITY_SCOPES.PROJECT, input.scopeKey, finalContent, finalHash, 'mcp', now, null],
+    );
+    if (!row) {
+      const afterState = await getSessionIdentityProfileState(tx, input.userId, SESSION_IDENTITY_SCOPES.PROJECT, input.scopeKey);
+      if (afterState?.isDeleted) return { status: 'deleted', state: afterState };
+      if (afterState?.hasContent) return { status: 'already_populated', state: afterState };
+      return { status: 'hash_mismatch', state: afterState };
+    }
+    const mapped = mapRow(row);
+    await upsertSessionIdentityMetadata(tx, {
+      userId: input.userId,
+      scope: SESSION_IDENTITY_SCOPES.PROJECT,
+      scopeKey: input.scopeKey,
+      contentHash: mapped.contentHash,
+      contentLength: sessionIdentityContentLength(mapped.content),
+      source: mapped.source,
+      sourceFile: mapped.sourceFile,
+    });
+    const notifyExclude = truncated ? undefined : input.excludeServerId;
+    await emitSessionIdentityNotify(tx, {
+      userId: input.userId,
+      scope: SESSION_IDENTITY_SCOPES.PROJECT,
+      scopeKey: input.scopeKey,
+      revision: mapped.revision,
+      deleted: false,
+      contentHash: mapped.contentHash,
+      ...(notifyExclude ? { excludeServerId: notifyExclude } : {}),
+    });
+    return { status: 'backfilled', profile: mapped, truncated };
+  });
 }
 
 export async function emitSessionIdentityNotify(
@@ -250,7 +508,7 @@ export async function listSessionIdentityProfiles(
       `SELECT COUNT(*)::int AS total_profiles,
               COALESCE(SUM(octet_length(content)), 0)::bigint AS total_bytes
          FROM session_identity_profiles
-        WHERE user_id = $1 AND ${relevant}`,
+        WHERE user_id = $1 AND deleted_at IS NULL AND ${relevant}`,
       [userId],
     );
     const rows = await queryDb.query<IdentityProfileRow>(
@@ -260,7 +518,7 @@ export async function listSessionIdentityProfiles(
                 ORDER BY CASE scope WHEN 'user' THEN 0 WHEN 'project' THEN 1 ELSE 2 END, scope_key ASC
               ) AS profile_rank
          FROM session_identity_profiles
-        WHERE user_id = $1 AND ${relevant}
+        WHERE user_id = $1 AND deleted_at IS NULL AND ${relevant}
         ORDER BY CASE scope WHEN 'user' THEN 0 WHEN 'project' THEN 1 ELSE 2 END, scope_key ASC
         LIMIT $2::int
      ), bounded AS (
@@ -282,7 +540,7 @@ export async function listSessionIdentityProfiles(
       params,
     );
     return {
-      profiles: rows.map(mapRow),
+      profiles: rows.map((row) => projectProfileForSync(mapRow(row)).profile),
       truncated: Number(bounds?.total_profiles ?? 0) > SESSION_IDENTITY_SYNC_MAX_PROFILES
         || Number(bounds?.total_bytes ?? 0) > SESSION_IDENTITY_SYNC_MAX_BYTES,
     };
@@ -329,18 +587,19 @@ export async function upsertSessionIdentityProfile(
   ];
   const row = await db.queryOne<IdentityProfileRow>(
     `INSERT INTO session_identity_profiles
-       (user_id, scope, scope_key, content, content_hash, source, revision, updated_at, source_file)
-     SELECT $1, $2, $3, $4, $5, $6, 1, $7, $9
+       (user_id, scope, scope_key, content, content_hash, source, revision, updated_at, source_file, deleted_at)
+     SELECT $1, $2, $3, $4, $5, $6, 1, $7, $9, NULL
       WHERE $8::bigint IS NULL OR $8::bigint = 0
      ON CONFLICT (user_id, scope, scope_key) DO UPDATE SET
        content = excluded.content,
        content_hash = excluded.content_hash,
        source = excluded.source,
        source_file = excluded.source_file,
+       deleted_at = NULL,
        revision = session_identity_profiles.revision + 1,
        updated_at = excluded.updated_at
       WHERE $8::bigint IS NULL OR session_identity_profiles.revision = $8::bigint
-     RETURNING scope, scope_key, content, content_hash, revision, updated_at, source, source_file`,
+     RETURNING scope, scope_key, content, content_hash, revision, updated_at, source, source_file, deleted_at`,
     values,
   );
   return row ? mapRow(row) : 'revision_conflict';

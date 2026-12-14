@@ -26,9 +26,18 @@ vi.mock('../../src/session-identity-refresh.js', () => ({ requestSessionIdentity
 vi.mock('../../src/components/file-browser-lazy.js', () => ({ FileBrowser: () => null }));
 
 import { SessionIdentityTabs } from '../../src/components/SessionIdentityTabs.js';
-import { fetchSessionIdentityProfile, saveSessionIdentityProfile } from '../../src/api.js';
+import {
+  clearSessionIdentityProfile,
+  fetchSessionIdentityProfile,
+  saveSessionIdentityProfile,
+} from '../../src/api.js';
 
-afterEach(() => { cleanup(); vi.mocked(fetchSessionIdentityProfile).mockReset(); vi.mocked(saveSessionIdentityProfile).mockReset(); });
+afterEach(() => {
+  cleanup();
+  vi.mocked(fetchSessionIdentityProfile).mockReset();
+  vi.mocked(saveSessionIdentityProfile).mockReset();
+  vi.mocked(clearSessionIdentityProfile).mockReset();
+});
 
 function renderPending(content: string) {
   return render(h(SessionIdentityTabs, { serverId: 'srv', pendingSessionIdentity: content }));
@@ -275,6 +284,55 @@ describe('SessionIdentityTabs in shared sessions without pre-known projectKey', 
         }),
         expect.objectContaining({ serverId: 'srv' }),
       );
+    });
+  });
+
+  it('shows single non-canonical local project editor for tmp projects and never mixes cloud/local modes or passes localOnly=true', async () => {
+    vi.mocked(fetchSessionIdentityProfile).mockImplementation(async (scope, _key, _ctx, localOnly) => {
+      if (localOnly) throw new Error('must not fetch localOnly for non-canonical project');
+      if (scope === 'project') {
+        return {
+          scope: 'project',
+          scopeKey: 'tmp',
+          content: 'Only tmp machine identity',
+          contentHash: 'h-tmp',
+          revision: 1,
+          updatedAt: 10,
+          source: 'mcp',
+          canonicalProject: false,
+        } as never;
+      }
+      return null;
+    });
+    vi.mocked(clearSessionIdentityProfile).mockResolvedValue(true);
+
+    const view = render(h(SessionIdentityTabs, {
+      serverId: 'srv',
+      sessionName: 'deck_tmp_brain',
+    }));
+
+    fireEvent.click(view.getByText('session.identityScope_project'));
+
+    await waitFor(() => {
+      expect((view.getByLabelText('session-identity-content') as HTMLTextAreaElement).value)
+        .toBe('Only tmp machine identity');
+      expect(view.getByText('session.identityHelp_project_noncanonical')).toBeTruthy();
+    });
+
+    expect(view.queryByText('session.identityProjectModeCloud')).toBeNull();
+    expect(view.queryByText('session.identityProjectModeLocal')).toBeNull();
+    expect(vi.mocked(fetchSessionIdentityProfile).mock.calls.every((call) => call[3] !== true)).toBe(true);
+
+    // Clearing + applying removes the single non-canonical row directly without localOnly=true
+    fireEvent.click(view.getByText('session.identityClear'));
+    fireEvent.click(view.getByText('session.identityApply'));
+    await waitFor(() => {
+      expect(clearSessionIdentityProfile).toHaveBeenCalledWith(
+        'project',
+        'tmp',
+        expect.objectContaining({ serverId: 'srv', sessionName: 'deck_tmp_brain' }),
+      );
+      expect(vi.mocked(clearSessionIdentityProfile).mock.calls[0]?.[3]).toBeUndefined();
     });
   });
 });

@@ -188,6 +188,7 @@ import {
   requestProjectIdentitySync,
   requestSessionIdentityMigration,
   resetSyncedCanonicalProjectCache,
+  syncActiveProjectSubscriptions,
 } from './session-identity-server-sync.js';
 
 export { acquireInstanceLock, releaseInstanceLock } from './instance-lock.js';
@@ -1595,8 +1596,9 @@ export async function startup(): Promise<DaemonContext> {
   // Wire session persist → D1 via Worker API
   if (creds) {
     setSessionPersistCallback(async (record, name, opts) => {
-      if (record && serverLink) {
-        maybeSyncCanonicalProjectForSession(record, serverLink);
+      if (serverLink) {
+        if (record) maybeSyncCanonicalProjectForSession(record, serverLink);
+        void syncActiveProjectSubscriptions(serverLink);
       }
       const queue = sessionPersistQueue;
       if (queue) {

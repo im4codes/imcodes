@@ -7,6 +7,7 @@ import { WsBridge } from '../src/ws/bridge.js';
 import {
   handleSessionIdentityNotifyPayload,
   parseSessionIdentityNotifyPayload,
+  startSessionIdentityNotifyListener,
 } from '../src/ws/session-identity-notify.js';
 import type { Database } from '../src/db/client.js';
 import type { Env } from '../src/env.js';
@@ -19,6 +20,9 @@ import {
 } from '../../shared/session-identity-ws.js';
 import {
   SESSION_IDENTITY_PROJECT_MAX_CHARS,
+  SESSION_IDENTITY_SESSION_MAX_CHARS,
+  SESSION_IDENTITY_SYNC_MAX_PROFILES,
+  SESSION_IDENTITY_USER_MAX_CHARS,
   sessionIdentityContentLength,
 } from '../../shared/session-identity.js';
 
@@ -38,6 +42,7 @@ interface ProfileRow {
   updated_at: number;
   source: 'web' | 'mcp';
   source_file: string | null;
+  deleted_at?: number | null;
 }
 
 interface MetadataRow {
@@ -57,12 +62,16 @@ interface ServerShareSpec {
   serverId: string;
   targetUserId: string;
   role: 'participant' | 'viewer';
+  targetKind?: 'server' | 'session';
+  sessionName?: string | null;
+  subSessionId?: string | null;
 }
 
 function makeMemDb(options: {
   ownerUserId?: string;
   serverShares?: ServerShareSpec[];
   sessions?: Array<{ serverId: string; name: string }>;
+  failOnMetadataUpsert?: boolean;
 } = {}) {
   const ownerUserId = options.ownerUserId ?? 'user-1';
   const profiles = new Map<string, ProfileRow>();
@@ -70,9 +79,26 @@ function makeMemDb(options: {
   const notifications: Array<{ channel: string; payload: string }> = [];
   const serverShares = options.serverShares ?? [];
   const sessions = options.sessions ?? [];
+  let failOnMetadataUpsert = options.failOnMetadataUpsert === true;
+  const txLocks = new Map<string, Promise<void>>();
   const key = (userId: string, scope: string, scopeKey: string) => `${userId}\0${scope}\0${scopeKey}`;
 
-  const db = {
+  const acquireAdvisoryLock = async (lockKey: string, heldLocks: Array<() => void>) => {
+    const prev = txLocks.get(lockKey) ?? Promise.resolve();
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const tail = prev.then(() => gate, () => gate);
+    txLocks.set(lockKey, tail);
+    await prev;
+    heldLocks.push(() => {
+      release();
+      if (txLocks.get(lockKey) === tail) txLocks.delete(lockKey);
+    });
+  };
+
+  const makeTxDb = (heldLocks: Array<() => void> | null) => ({
     query: async <T = unknown>(sql: string, params: unknown[] = []) => {
       const normalized = sql.toLowerCase().replace(/\s+/g, ' ');
       if (normalized.includes('from server_shares')) {
@@ -80,11 +106,11 @@ function makeMemDb(options: {
         return serverShares
           .filter((s) => s.targetUserId === targetUserId && s.serverId === serverId)
           .map((s) => ({
-            target_kind: 'server',
+            target_kind: s.targetKind ?? 'server',
             id: s.id,
             server_id: s.serverId,
-            session_name: null,
-            sub_session_id: null,
+            session_name: s.sessionName ?? null,
+            sub_session_id: s.subSessionId ?? null,
             target_user_id: s.targetUserId,
             role: s.role,
             created_by: ownerUserId,
@@ -95,7 +121,17 @@ function makeMemDb(options: {
           })) as T[];
       }
       if (normalized.includes('from session_identity_profiles')) {
-        return [...profiles.values()].filter((row) => row.user_id === params[0]) as T[];
+        let matched = [...profiles.values()].filter((row) => row.user_id === params[0]);
+        if (normalized.includes('deleted_at is null')) {
+          matched = matched.filter((row) => (row.deleted_at ?? null) === null);
+        }
+        if (normalized.includes("scope = 'user'")) {
+          matched = matched.filter((row) => row.scope === 'user');
+        }
+        return matched as T[];
+      }
+      if (normalized.includes('from session_identity_metadata')) {
+        return [...metadata.values()].filter((row) => row.user_id === params[0]) as T[];
       }
       return [] as T[];
     },
@@ -105,6 +141,10 @@ function makeMemDb(options: {
         if (activeUser) return activeUser as never;
       }
       const normalized = sql.toLowerCase().replace(/\s+/g, ' ');
+      if (normalized.includes('pg_advisory_xact_lock')) {
+        if (heldLocks) await acquireAdvisoryLock(String(params[0]), heldLocks);
+        return { pg_advisory_xact_lock: '' } as T;
+      }
       if (normalized.includes('from servers where id')) {
         return {
           id: params[0],
@@ -130,6 +170,9 @@ function makeMemDb(options: {
         return (found ? { server_id: found.serverId, name: found.name, project_name: 'imcodes', state: 'idle' } : null) as T | null;
       }
       if (normalized.includes('insert into session_identity_metadata')) {
+        if (failOnMetadataUpsert) {
+          throw new Error('simulated metadata write failure');
+        }
         const [userId, scope, scopeKey, contentHash, contentLength, source, updatedAt, sourceFile] = params as [
           string, string, string, string, number, MetadataRow['source'], number, string | null,
         ];
@@ -152,13 +195,34 @@ function makeMemDb(options: {
       if (normalized.includes('from session_identity_metadata')) {
         return (metadata.get(key(params[0] as string, params[1] as string, params[2] as string)) ?? null) as T | null;
       }
+      if (normalized.includes('update session_identity_profiles') && normalized.includes('set content = null')) {
+        const [userId, scope, scopeKey, deletedAt, source] = params as [
+          string, ProfileRow['scope'], string, number, ProfileRow['source'],
+        ];
+        const rowKey = key(userId, scope, scopeKey);
+        const existing = profiles.get(rowKey);
+        if (!existing || (existing.deleted_at ?? null) !== null) return null;
+        const next: ProfileRow = {
+          ...existing,
+          content: null,
+          content_hash: '',
+          deleted_at: deletedAt,
+          revision: existing.revision + 1,
+          updated_at: deletedAt,
+          source,
+          source_file: null,
+        };
+        profiles.set(rowKey, next);
+        return next as T;
+      }
       if (normalized.includes('insert into session_identity_profiles') && normalized.includes('where session_identity_profiles.content is null')) {
         const [userId, scope, scopeKey, content, contentHash, source, updatedAt, sourceFile] = params as [
           string, ProfileRow['scope'], string, string, string, ProfileRow['source'], number, string | null,
         ];
         const rowKey = key(userId, scope, scopeKey);
         const existing = profiles.get(rowKey);
-        if (existing && existing.content !== null) {
+        const requireDeletedNull = normalized.includes('session_identity_profiles.deleted_at is null');
+        if (existing && (existing.content !== null || (requireDeletedNull && (existing.deleted_at ?? null) !== null))) {
           return null;
         }
         const next: ProfileRow = {
@@ -171,6 +235,28 @@ function makeMemDb(options: {
           source_file: sourceFile,
           revision: existing ? existing.revision + 1 : 1,
           updated_at: updatedAt,
+          deleted_at: null,
+        };
+        profiles.set(rowKey, next);
+        return next as T;
+      }
+      if (normalized.includes('insert into session_identity_profiles') && !normalized.includes('where $8::bigint')) {
+        const [userId, scope, scopeKey, content, contentHash, source, updatedAt, sourceFile] = params as [
+          string, ProfileRow['scope'], string, string, string, ProfileRow['source'], number, string | null,
+        ];
+        const rowKey = key(userId, scope, scopeKey);
+        const existing = profiles.get(rowKey);
+        const next: ProfileRow = {
+          user_id: userId,
+          scope,
+          scope_key: scopeKey,
+          content,
+          content_hash: contentHash,
+          source,
+          source_file: sourceFile ?? null,
+          revision: existing ? existing.revision + 1 : 1,
+          updated_at: updatedAt,
+          deleted_at: null,
         };
         profiles.set(rowKey, next);
         return next as T;
@@ -195,12 +281,18 @@ function makeMemDb(options: {
           source_file: sourceFile ?? null,
           revision: existing ? existing.revision + 1 : 1,
           updated_at: updatedAt,
+          deleted_at: null,
         };
         profiles.set(rowKey, next);
         return next as T;
       }
       if (normalized.includes('from session_identity_profiles')) {
-        return (profiles.get(key(params[0] as string, params[1] as string, params[2] as string)) ?? null) as T | null;
+        const found = profiles.get(key(params[0] as string, params[1] as string, params[2] as string)) ?? null;
+        if (!found) return null;
+        if (normalized.includes('deleted_at is null') && (found.deleted_at ?? null) !== null) {
+          return null;
+        }
+        return found as T;
       }
       return null;
     },
@@ -208,6 +300,13 @@ function makeMemDb(options: {
       const normalized = sql.toLowerCase().replace(/\s+/g, ' ');
       if (normalized.includes('pg_notify') && params[0] === SESSION_IDENTITY_NOTIFY_CHANNEL) {
         notifications.push({ channel: String(params[0]), payload: String(params[1]) });
+        return { changes: 1 };
+      }
+      if (normalized.includes('update session_identity_profiles') && normalized.includes('set content = null')) {
+        const rowKey = key(params[0] as string, params[1] as string, params[2] as string);
+        const existing = profiles.get(rowKey);
+        if (!existing) return { changes: 0 };
+        profiles.set(rowKey, { ...existing, content: null });
         return { changes: 1 };
       }
       if (normalized.includes('delete from session_identity_metadata')) {
@@ -226,6 +325,28 @@ function makeMemDb(options: {
     },
     exec: async () => undefined,
     close: async () => undefined,
+  });
+
+  const db = {
+    ...makeTxDb(null),
+    transaction: async <T>(fn: (tx: Database) => Promise<T>): Promise<T> => {
+      const heldLocks: Array<() => void> = [];
+      const snapshotProfiles = new Map([...profiles.entries()].map(([k, v]) => [k, { ...v }]));
+      const snapshotMetadata = new Map([...metadata.entries()].map(([k, v]) => [k, { ...v }]));
+      const snapshotNotifyLen = notifications.length;
+      try {
+        return await fn(makeTxDb(heldLocks) as unknown as Database);
+      } catch (err) {
+        profiles.clear();
+        for (const [k, v] of snapshotProfiles.entries()) profiles.set(k, v);
+        metadata.clear();
+        for (const [k, v] of snapshotMetadata.entries()) metadata.set(k, v);
+        notifications.length = snapshotNotifyLen;
+        throw err;
+      } finally {
+        for (const rel of heldLocks.reverse()) rel();
+      }
+    },
   };
 
   return {
@@ -233,8 +354,14 @@ function makeMemDb(options: {
     profiles,
     metadata,
     notifications,
+    setFailOnMetadataUpsert(value: boolean) {
+      failOnMetadataUpsert = value;
+    },
     seedProfile(row: ProfileRow) {
-      profiles.set(key(row.user_id, row.scope, row.scope_key), row);
+      profiles.set(key(row.user_id, row.scope, row.scope_key), { deleted_at: null, ...row });
+    },
+    seedMetadata(row: MetadataRow) {
+      metadata.set(key(row.user_id, row.scope, row.scope_key), { ...row });
     },
   };
 }
@@ -533,14 +660,17 @@ describe('Cross-device shared PROJECT identity & security boundaries (server)', 
       revision: 2,
     });
 
-    // Delete via PROJECT_REPORT
+    // Delete via PROJECT_REPORT writes an authoritative tombstone (content=NULL, deleted_at!=NULL)
     srvA.emit('message', Buffer.from(JSON.stringify({
       type: SESSION_IDENTITY_WS.PROJECT_REPORT,
       scopeKey: CANONICAL_PROJECT,
       deleted: true,
     })));
     await new Promise((resolve) => setTimeout(resolve, 25));
-    expect(mem.profiles.get(`user-1\0project\0${CANONICAL_PROJECT}`)).toBeUndefined();
+    const tombstoned = mem.profiles.get(`user-1\0project\0${CANONICAL_PROJECT}`);
+    expect(tombstoned?.content).toBeNull();
+    expect(typeof tombstoned?.deleted_at).toBe('number');
+    expect(mem.metadata.get(`user-1\0project\0${CANONICAL_PROJECT}`)).toBeUndefined();
     const deletePushB = srvB.sent.filter((m) => m.type === SESSION_IDENTITY_WS.PUSH && m.deleted === true);
     expect(deletePushB).toHaveLength(1);
   });
@@ -574,14 +704,15 @@ describe('Cross-device shared PROJECT identity & security boundaries (server)', 
       source: 'web',
       source_file: null,
     });
-    // Legacy migrated row with content === NULL that can safely backfill once
+    // Legacy migrated row with content === NULL and matching hash that can safely backfill once
     const legacyProject = 'github.com/im4codes/legacy-null';
+    const legacyRecoveredHash = createHash('sha256').update('Recovered legacy content', 'utf8').digest('hex');
     mem.seedProfile({
       user_id: 'user-1',
       scope: 'project',
       scope_key: legacyProject,
       content: null,
-      content_hash: 'legacy-hash',
+      content_hash: legacyRecoveredHash,
       revision: 2,
       updated_at: 2000,
       source: 'mcp',
@@ -596,7 +727,7 @@ describe('Cross-device shared PROJECT identity & security boundaries (server)', 
       projects: [
         { scopeKey: CANONICAL_PROJECT, contentHash: 'stale-hash' },
         { scopeKey: OTHER_PROJECT, contentHash: upToDateHash, revision: 1 },
-        { scopeKey: legacyProject, contentHash: createHash('sha256').update('Recovered legacy content', 'utf8').digest('hex') },
+        { scopeKey: legacyProject, contentHash: legacyRecoveredHash },
       ],
     })));
     await new Promise((resolve) => setTimeout(resolve, 40));
@@ -753,5 +884,553 @@ describe('Cross-device shared PROJECT identity & security boundaries (server)', 
     const body = await getOversized.json() as { profile: { content: string } };
     expect(sessionIdentityContentLength(body.profile.content)).toBe(SESSION_IDENTITY_PROJECT_MAX_CHARS);
     expect(body.profile.content.isWellFormed()).toBe(true);
+  });
+
+  it('P0#1 counterexample: deleted copy never resurrects on reconnect/GET, and delayed delete notify never deletes a newer recreate', async () => {
+    const mem = makeMemDb();
+    const app = buildApp(makeEnv(mem.db));
+    const srvA = await trackConnectDaemon(uid('srv-a'), mem.db, {
+      sessions: [{ name: 'deck_imcodes_brain', project: 'imcodes', projectId: CANONICAL_PROJECT }],
+    });
+    const srvBId = uid('srv-b');
+    const srvB = await trackConnectDaemon(srvBId, mem.db, {
+      sessions: [{ name: 'deck_imcodes_brain', project: 'imcodes', projectId: CANONICAL_PROJECT }],
+    });
+    const oldContent = 'Old copy that must stay deleted';
+    const oldHash = createHash('sha256').update(oldContent, 'utf8').digest('hex');
+
+    // PUT old -> DELETE (tombstone rev 2)
+    const put1 = await app.request('/api/session-identities', {
+      method: 'PUT',
+      headers: { Authorization: bearer(), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ scope: 'project', scopeKey: CANONICAL_PROJECT, content: oldContent }),
+    });
+    expect(put1.status).toBe(200);
+    const del1 = await app.request(`/api/session-identities?scope=project&scopeKey=${encodeURIComponent(CANONICAL_PROJECT)}`, {
+      method: 'DELETE',
+      headers: { Authorization: bearer() },
+    });
+    expect(del1.status).toBe(200);
+    expect(await del1.json()).toEqual({ deleted: true });
+
+    // Stale offline machine B still holds oldContent and reconnects with PROJECT_SYNC_REQUEST + HTTP GET?serverId=B
+    srvB.localContent.set(`project\0${CANONICAL_PROJECT}`, { content: oldContent, revision: 1 });
+    srvB.sent.length = 0;
+    srvB.emit('message', Buffer.from(JSON.stringify({
+      type: SESSION_IDENTITY_WS.PROJECT_SYNC_REQUEST,
+      projects: [{ scopeKey: CANONICAL_PROJECT, contentHash: oldHash }],
+    })));
+    await new Promise((resolve) => setTimeout(resolve, 30));
+
+    // Must push deleted=true tombstone (rev 2), NOT backfill oldContent
+    const pushesB = srvB.sent.filter((m) => m.type === SESSION_IDENTITY_WS.PUSH && m.scope === 'project');
+    expect(pushesB.some((m) => m.deleted === true && m.revision === 2)).toBe(true);
+
+    const getB = await app.request(
+      `/api/session-identities?scope=project&scopeKey=${encodeURIComponent(CANONICAL_PROJECT)}&serverId=${srvBId}`,
+      { headers: { Authorization: bearer() } },
+    );
+    expect(getB.status).toBe(200);
+    expect(await getB.json()).toMatchObject({ profile: null, scopeKey: CANONICAL_PROJECT, canonicalProject: true });
+    expect(mem.profiles.get(`user-1\0project\0${CANONICAL_PROJECT}`)?.content).toBeNull();
+
+    // Recreate new version (rev 3) directly in PG (simulating Pod 2 write) then replay a delayed
+    // delete NOTIFY payload (rev 2) on Pod 1: Pod 1 reads authoritative PG state and pushes rev 3, NEVER deleting rev 3
+    mem.seedProfile({
+      user_id: 'user-1',
+      scope: 'project',
+      scope_key: CANONICAL_PROJECT,
+      content: 'Recreated v3 rule',
+      content_hash: createHash('sha256').update('Recreated v3 rule', 'utf8').digest('hex'),
+      revision: 3,
+      updated_at: 3000,
+      source: 'web',
+      source_file: null,
+      deleted_at: null,
+    });
+
+    srvA.sent.length = 0;
+    await handleSessionIdentityNotifyPayload(mem.db, JSON.stringify({
+      userId: 'user-1',
+      scope: 'project',
+      scopeKey: CANONICAL_PROJECT,
+      revision: 2,
+      deleted: true,
+    }));
+    expect(mem.profiles.get(`user-1\0project\0${CANONICAL_PROJECT}`)?.content).toBe('Recreated v3 rule');
+    const postReplayPushes = srvA.sent.filter((m) => m.type === SESSION_IDENTITY_WS.PUSH);
+    expect(postReplayPushes.every((m) => m.deleted !== true)).toBe(true);
+    expect(postReplayPushes.some((m) => m.content === 'Recreated v3 rule' && m.revision === 3)).toBe(true);
+  });
+
+  it('P0#2 counterexample: legacy backfill enforces metadata/profile hash match and local body verification inside tx', async () => {
+    const mem = makeMemDb();
+    const app = buildApp(makeEnv(mem.db));
+    const contentA = 'Daemon A stale copy';
+    const contentB = 'Daemon B authoritative legacy copy';
+    const hashB = createHash('sha256').update(contentB, 'utf8').digest('hex');
+
+    mem.seedProfile({
+      user_id: 'user-1',
+      scope: 'project',
+      scope_key: CANONICAL_PROJECT,
+      content: null,
+      content_hash: hashB,
+      revision: 1,
+      updated_at: 1000,
+      source: 'mcp',
+      source_file: null,
+    });
+    mem.seedMetadata({
+      user_id: 'user-1',
+      scope: 'project',
+      scope_key: CANONICAL_PROJECT,
+      content_hash: hashB,
+      content_length: contentB.length,
+      revision: 1,
+      updated_at: 1000,
+      source: 'mcp',
+      source_file: null,
+    });
+
+    const srvAId = uid('srv-a');
+    const srvA = await trackConnectDaemon(srvAId, mem.db, {
+      sessions: [{ name: 'deck_imcodes_brain', project: 'imcodes', projectId: CANONICAL_PROJECT }],
+    });
+    // Daemon A tries to lie or hold mismatched copy A
+    srvA.localContent.set(`project\0${CANONICAL_PROJECT}`, { content: contentA, revision: 1 });
+    srvA.emit('message', Buffer.from(JSON.stringify({
+      type: SESSION_IDENTITY_WS.PROJECT_SYNC_REQUEST,
+      projects: [{ scopeKey: CANONICAL_PROJECT, contentHash: hashB }],
+    })));
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    // Must REJECT hash mismatch even though request claimed hashB because returned body hashed to A!
+    expect(mem.profiles.get(`user-1\0project\0${CANONICAL_PROJECT}`)?.content).toBeNull();
+
+    // HTTP GET from srvA must also refuse backfilling A when metadata expects B
+    const getA = await app.request(
+      `/api/session-identities?scope=project&scopeKey=${encodeURIComponent(CANONICAL_PROJECT)}&serverId=${srvAId}`,
+      { headers: { Authorization: bearer() } },
+    );
+    expect(getA.status).toBe(200);
+    expect(await getA.json()).toMatchObject({ contentUnavailable: true });
+    expect(mem.profiles.get(`user-1\0project\0${CANONICAL_PROJECT}`)?.content).toBeNull();
+
+    // Daemon B holds the real contentB -> backfill succeeds cleanly!
+    const srvBId = uid('srv-b');
+    const srvB = await trackConnectDaemon(srvBId, mem.db, {
+      sessions: [{ name: 'deck_imcodes_brain', project: 'imcodes', projectId: CANONICAL_PROJECT }],
+    });
+    srvB.localContent.set(`project\0${CANONICAL_PROJECT}`, { content: contentB, revision: 1 });
+    srvB.emit('message', Buffer.from(JSON.stringify({
+      type: SESSION_IDENTITY_WS.PROJECT_SYNC_REQUEST,
+      projects: [{ scopeKey: CANONICAL_PROJECT, contentHash: hashB }],
+    })));
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(mem.profiles.get(`user-1\0project\0${CANONICAL_PROJECT}`)?.content).toBe(contentB);
+  });
+
+  it('P0#3 counterexample: transaction rollback keeps profile+metadata+pg_notify atomic and serializes concurrent writers', async () => {
+    const mem = makeMemDb();
+    const app = buildApp(makeEnv(mem.db));
+    mem.setFailOnMetadataUpsert(true);
+
+    const failedPut = await app.request('/api/session-identities', {
+      method: 'PUT',
+      headers: { Authorization: bearer(), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ scope: 'project', scopeKey: CANONICAL_PROJECT, content: 'Should roll back completely' }),
+    });
+    expect(failedPut.status).toBe(500);
+    expect(mem.profiles.get(`user-1\0project\0${CANONICAL_PROJECT}`)).toBeUndefined();
+    expect(mem.metadata.get(`user-1\0project\0${CANONICAL_PROJECT}`)).toBeUndefined();
+    expect(mem.notifications).toHaveLength(0);
+
+    mem.setFailOnMetadataUpsert(false);
+    // Concurrent writes serialize cleanly with matching profile + metadata + notify revision
+    await Promise.all([
+      app.request('/api/session-identities', {
+        method: 'PUT',
+        headers: { Authorization: bearer(), 'Content-Type': 'application/json' },
+        body: JSON.stringify({ scope: 'project', scopeKey: CANONICAL_PROJECT, content: 'Write-1' }),
+      }),
+      app.request('/api/session-identities', {
+        method: 'PUT',
+        headers: { Authorization: bearer(), 'Content-Type': 'application/json' },
+        body: JSON.stringify({ scope: 'project', scopeKey: CANONICAL_PROJECT, content: 'Write-2' }),
+      }),
+    ]);
+    const finalProfile = mem.profiles.get(`user-1\0project\0${CANONICAL_PROJECT}`);
+    const finalMeta = mem.metadata.get(`user-1\0project\0${CANONICAL_PROJECT}`);
+    expect(finalProfile?.revision).toBe(2);
+    expect(finalProfile?.content_hash).toBe(finalMeta?.content_hash);
+    expect(mem.notifications).toHaveLength(2);
+  });
+
+  it('P0#4 counterexample: non-canonical tmp projects isolate PG/metadata/migration across machines, and sub-session local/... does not inherit parent canonical flag', async () => {
+    const mem = makeMemDb();
+    const app = buildApp(makeEnv(mem.db));
+    // Historical PG row + metadata for project/tmp (legacy state) must never cross into non-canonical machines or migrate!
+    mem.seedProfile({
+      user_id: 'user-1',
+      scope: 'project',
+      scope_key: 'tmp',
+      content: 'Legacy PG tmp content',
+      content_hash: 'h-legacy-tmp',
+      revision: 1,
+      updated_at: 1000,
+      source: 'mcp',
+      source_file: null,
+    });
+    mem.seedMetadata({
+      user_id: 'user-1',
+      scope: 'project',
+      scope_key: 'tmp',
+      content_hash: 'h-legacy-tmp',
+      content_length: 21,
+      revision: 1,
+      updated_at: 1000,
+      source: 'mcp',
+      source_file: null,
+    });
+
+    const srv1Id = uid('srv-tmp-1');
+    const srv2Id = uid('srv-tmp-2');
+    const d1 = await trackConnectDaemon(srv1Id, mem.db, {
+      sessions: [
+        { name: 'deck_imcodes_brain', project: 'imcodes', projectId: CANONICAL_PROJECT },
+        { name: 'deck_sub_local', project: 'localproj', projectId: 'local/sub123' },
+      ],
+    });
+    const d2 = await trackConnectDaemon(srv2Id, mem.db);
+
+    // Sub-session with local/sub123 has canonicalProject=false even if parent project is canonical
+    const bridge1 = WsBridge.get(srv1Id);
+    bridge1.resolveSessionIdentityProjectKey; // keep type check explicit
+    d1.emit('message', Buffer.from(JSON.stringify({
+      type: 'subsession.sync',
+      id: 'sub_local',
+      sessionName: 'deck_sub_local',
+      projectName: 'localproj',
+      parentSession: 'deck_imcodes_brain',
+      projectDir: '/tmp/localproj',
+    })));
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(bridge1.resolveSessionIdentityProjectInfo('deck_sub_local')).toEqual({
+      scopeKey: 'local/sub123',
+      isCanonical: false,
+    });
+
+    // Two machines write/read/delete their own 'tmp' -> zero PG metadata writes, zero cross-visibility
+    await app.request(`/api/session-identities?serverId=${srv1Id}`, {
+      method: 'PUT',
+      headers: { Authorization: bearer(), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ scope: 'project', scopeKey: 'tmp', content: 'Machine 1 tmp' }),
+    });
+    await app.request(`/api/session-identities?serverId=${srv2Id}`, {
+      method: 'PUT',
+      headers: { Authorization: bearer(), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ scope: 'project', scopeKey: 'tmp', content: 'Machine 2 tmp' }),
+    });
+    expect(mem.metadata.get('user-1\0project\0tmp')?.content_hash).toBe('h-legacy-tmp');
+
+    const g1 = await (await app.request(`/api/session-identities?serverId=${srv1Id}&scope=project&scopeKey=tmp`, {
+      headers: { Authorization: bearer() },
+    })).json() as { profile: { content: string }; canonicalProject?: boolean };
+    const g2 = await (await app.request(`/api/session-identities?serverId=${srv2Id}&scope=project&scopeKey=tmp`, {
+      headers: { Authorization: bearer() },
+    })).json() as { profile: { content: string }; canonicalProject?: boolean };
+    expect(g1.profile.content).toBe('Machine 1 tmp');
+    expect(g1.canonicalProject).toBe(false);
+    expect(g2.profile.content).toBe('Machine 2 tmp');
+
+    // Legacy MIGRATE_REQUEST for non-canonical project/tmp must NOT return historical PG tmp row
+    d2.sent.length = 0;
+    d2.emit('message', Buffer.from(JSON.stringify({
+      type: SESSION_IDENTITY_WS.MIGRATE_REQUEST,
+      requestId: 'mig-tmp-1',
+      candidates: [{ scope: 'project', scopeKey: 'tmp' }],
+    })));
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    const migResp = d2.sent.find((m) => m.type === SESSION_IDENTITY_WS.MIGRATE_RESPONSE);
+    expect(migResp).toMatchObject({ requestId: 'mig-tmp-1', rows: [] });
+  });
+
+  it('P0#5 counterexample: revokes subscriptions when last session stops, handles >256 chunked batches, and delivers to #257', async () => {
+    const mem = makeMemDb();
+    const app = buildApp(makeEnv(mem.db));
+    const srvId = uid('srv-sub-churn');
+    const srv = await trackConnectDaemon(srvId, mem.db, {
+      sessions: [{ name: 'deck_imcodes_brain', project: 'imcodes', projectId: CANONICAL_PROJECT }],
+    });
+
+    // Stopping last session via session_list removes canonical subscription
+    srv.emit('message', Buffer.from(JSON.stringify({
+      type: 'session_list',
+      sessions: [{ name: 'deck_imcodes_brain', project: 'imcodes', state: 'stopped' }],
+    })));
+    await new Promise((resolve) => setTimeout(resolve, 20));
+
+    srv.sent.length = 0;
+    await app.request('/api/session-identities', {
+      method: 'PUT',
+      headers: { Authorization: bearer(), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ scope: 'project', scopeKey: CANONICAL_PROJECT, content: 'Should not push after stop' }),
+    });
+    expect(srv.sent.filter((m) => m.type === SESSION_IDENTITY_WS.PUSH)).toHaveLength(0);
+
+    // Chunked >256 PROJECT_SYNC_REQUEST: 257 projects across 2 chunks -> #257 subscribed and pushed!
+    const all257 = Array.from({ length: SESSION_IDENTITY_SYNC_MAX_PROFILES + 1 }, (_, i) => ({
+      scopeKey: `github.com/im4codes/repo-${i}`,
+    }));
+    const key257 = all257[SESSION_IDENTITY_SYNC_MAX_PROFILES]!.scopeKey;
+    mem.seedProfile({
+      user_id: 'user-1',
+      scope: 'project',
+      scope_key: key257,
+      content: 'Repo #257 cloud rule',
+      content_hash: createHash('sha256').update('Repo #257 cloud rule', 'utf8').digest('hex'),
+      revision: 1,
+      updated_at: 1000,
+      source: 'web',
+      source_file: null,
+    });
+
+    srv.sent.length = 0;
+    srv.emit('message', Buffer.from(JSON.stringify({
+      type: SESSION_IDENTITY_WS.PROJECT_SYNC_REQUEST,
+      batchId: 'batch-1',
+      chunkIndex: 0,
+      totalChunks: 2,
+      projects: all257.slice(0, SESSION_IDENTITY_SYNC_MAX_PROFILES),
+    })));
+    srv.emit('message', Buffer.from(JSON.stringify({
+      type: SESSION_IDENTITY_WS.PROJECT_SYNC_REQUEST,
+      batchId: 'batch-1',
+      chunkIndex: 1,
+      totalChunks: 2,
+      projects: all257.slice(SESSION_IDENTITY_SYNC_MAX_PROFILES),
+    })));
+    await new Promise((resolve) => setTimeout(resolve, 35));
+    expect(srv.sent.some((m) => m.type === SESSION_IDENTITY_WS.PUSH && m.scopeKey === key257 && m.content === 'Repo #257 cloud rule')).toBe(true);
+
+    // Empty PROJECT_SYNC_REQUEST snapshot revokes all 257 subscriptions
+    srv.emit('message', Buffer.from(JSON.stringify({
+      type: SESSION_IDENTITY_WS.PROJECT_SYNC_REQUEST,
+      projects: [],
+    })));
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    srv.sent.length = 0;
+    await app.request('/api/session-identities', {
+      method: 'PUT',
+      headers: { Authorization: bearer(), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ scope: 'project', scopeKey: key257, content: 'Updated #257 after empty snapshot' }),
+    });
+    expect(srv.sent.filter((m) => m.type === SESSION_IDENTITY_WS.PUSH)).toHaveLength(0);
+  });
+
+  it('P0#6 counterexample: truncates legacy >100k content on /all, USER_REPORT, and SESSION MIGRATE_RESPONSE + MIGRATE_CONFIRM clears PG', async () => {
+    const mem = makeMemDb();
+    const app = buildApp(makeEnv(mem.db));
+    const oversizedUser = `${'u'.repeat(SESSION_IDENTITY_USER_MAX_CHARS)}OVER`;
+    const oversizedSess = `${'s'.repeat(SESSION_IDENTITY_SESSION_MAX_CHARS)}OVER`;
+    const origSessHash = createHash('sha256').update(oversizedSess, 'utf8').digest('hex');
+
+    mem.seedProfile({
+      user_id: 'user-1',
+      scope: 'user',
+      scope_key: '',
+      content: oversizedUser,
+      content_hash: 'h-user-oversized',
+      revision: 1,
+      updated_at: 1000,
+      source: 'web',
+      source_file: null,
+    });
+    mem.seedProfile({
+      user_id: 'user-1',
+      scope: 'session',
+      scope_key: 'srv-1:deck_old_brain',
+      content: oversizedSess,
+      content_hash: origSessHash,
+      revision: 1,
+      updated_at: 1000,
+      source: 'mcp',
+      source_file: null,
+    });
+
+    // /all returns truncated projections
+    const allRes = await app.request('/api/session-identities/all?serverId=srv-1', {
+      headers: { Authorization: bearer() },
+    });
+    expect(allRes.status).toBe(200);
+    const allJson = await allRes.json() as { profiles: Array<{ scope: string; content: string }> };
+    for (const p of allJson.profiles) {
+      expect(sessionIdentityContentLength(p.content)).toBeLessThanOrEqual(100_000);
+    }
+
+    // Legacy MIGRATE_RESPONSE truncates SESSION content while preserving originalContentHash so MIGRATE_CONFIRM clears PG row
+    const srv = await trackConnectDaemon(uid('srv-mig'), mem.db);
+    srv.emit('message', Buffer.from(JSON.stringify({
+      type: SESSION_IDENTITY_WS.MIGRATE_REQUEST,
+      requestId: 'mig-oversized',
+      candidates: [{ scope: 'session', scopeKey: 'srv-1:deck_old_brain' }],
+    })));
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    const migResp = srv.sent.find((m) => m.type === SESSION_IDENTITY_WS.MIGRATE_RESPONSE) as {
+      rows: Array<{ scope: string; scopeKey: string; content: string; contentHash: string; originalContentHash?: string }>;
+    };
+    expect(migResp.rows).toHaveLength(1);
+    expect(sessionIdentityContentLength(migResp.rows[0]!.content)).toBe(SESSION_IDENTITY_SESSION_MAX_CHARS);
+    expect(migResp.rows[0]!.originalContentHash).toBe(origSessHash);
+
+    srv.emit('message', Buffer.from(JSON.stringify({
+      type: SESSION_IDENTITY_WS.MIGRATE_CONFIRM,
+      confirmed: [{ scope: 'session', scopeKey: 'srv-1:deck_old_brain', contentHash: migResp.rows[0]!.originalContentHash }],
+    })));
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    expect(mem.profiles.get('user-1\0session\0srv-1:deck_old_brain')?.content).toBeNull();
+  });
+
+  it('P0#8 counterexample: enforces Owner-only role x route x method matrix (viewer/participant/tab-share vs owner) and reconnects PG NOTIFY listener', async () => {
+    const serverId = uid('srv-matrix');
+    const mem = makeMemDb({
+      ownerUserId: 'owner-1',
+      serverShares: [
+        { id: 'sh-part', serverId, targetUserId: 'participant-srv', role: 'participant', targetKind: 'server' },
+        { id: 'sh-view', serverId, targetUserId: 'viewer-srv', role: 'viewer', targetKind: 'server' },
+        { id: 'sh-tab', serverId, targetUserId: 'tab-part', role: 'participant', targetKind: 'session', sessionName: 'deck_imcodes_brain' },
+      ],
+      sessions: [{ serverId, name: 'deck_imcodes_brain' }],
+    });
+    const app = buildApp(makeEnv(mem.db));
+    const daemon = await trackConnectDaemon(serverId, mem.db, {
+      sessions: [{ name: 'deck_imcodes_brain', project: 'imcodes', projectId: CANONICAL_PROJECT }],
+    });
+    mem.seedProfile({
+      user_id: 'owner-1',
+      scope: 'project',
+      scope_key: CANONICAL_PROJECT,
+      content: 'Owner confidential project identity',
+      content_hash: createHash('sha256').update('Owner confidential project identity', 'utf8').digest('hex'),
+      revision: 1,
+      updated_at: 1000,
+      source: 'web',
+      source_file: null,
+    });
+
+    const rolesToBlock = ['participant-srv', 'viewer-srv', 'tab-part', 'stranger-user'];
+    for (const actor of rolesToBlock) {
+      const headers = { Authorization: bearer(actor), 'Content-Type': 'application/json' };
+      const routes = [
+        {
+          get: `/api/session-identities?scope=project&scopeKey=${encodeURIComponent(CANONICAL_PROJECT)}&serverId=${serverId}`,
+          put: `/api/session-identities?serverId=${serverId}`,
+          del: `/api/session-identities?scope=project&scopeKey=${encodeURIComponent(CANONICAL_PROJECT)}&serverId=${serverId}`,
+          putBody: { scope: 'project', scopeKey: CANONICAL_PROJECT, content: 'pwn' },
+        },
+        {
+          get: `/api/server/${serverId}/identity?scope=project&scopeKey=${encodeURIComponent(CANONICAL_PROJECT)}`,
+          put: `/api/server/${serverId}/identity`,
+          del: `/api/server/${serverId}/identity?scope=project&scopeKey=${encodeURIComponent(CANONICAL_PROJECT)}`,
+          putBody: { scope: 'project', scopeKey: CANONICAL_PROJECT, content: 'pwn' },
+        },
+        {
+          get: `/api/server/${serverId}/session-identities?scope=project&scopeKey=${encodeURIComponent(CANONICAL_PROJECT)}`,
+          put: `/api/server/${serverId}/session-identities`,
+          del: `/api/server/${serverId}/session-identities?scope=project&scopeKey=${encodeURIComponent(CANONICAL_PROJECT)}`,
+          putBody: { scope: 'project', scopeKey: CANONICAL_PROJECT, content: 'pwn' },
+        },
+        {
+          get: `/api/server/${serverId}/sessions/deck_imcodes_brain/identity?scope=project`,
+          put: `/api/server/${serverId}/sessions/deck_imcodes_brain/identity`,
+          del: `/api/server/${serverId}/sessions/deck_imcodes_brain/identity?scope=project`,
+          putBody: { scope: 'project', content: 'pwn' },
+        },
+      ];
+      for (const route of routes) {
+        const g = await app.request(route.get, { headers });
+        const p = await app.request(route.put, { method: 'PUT', headers, body: JSON.stringify(route.putBody) });
+        const d = await app.request(route.del, { method: 'DELETE', headers });
+        expect(g.status).toBe(403);
+        expect(p.status).toBe(403);
+        expect(d.status).toBe(403);
+      }
+    }
+    expect(mem.profiles.get(`owner-1\0project\0${CANONICAL_PROJECT}`)?.content).toBe('Owner confidential project identity');
+
+    // Owner succeeds on /api/server/:id/session-identities alias too
+    const ownerAliasPut = await app.request(`/api/server/${serverId}/session-identities`, {
+      method: 'PUT',
+      headers: { Authorization: bearer('owner-1'), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ scope: 'project', scopeKey: CANONICAL_PROJECT, content: 'Owner alias updated' }),
+    });
+    expect(ownerAliasPut.status).toBe(200);
+    expect(await ownerAliasPut.json()).toMatchObject({ profile: { content: 'Owner alias updated', revision: 2 } });
+
+    // PG NOTIFY listener reconnect + stop lifecycle test with fake pg.Client
+    class FakePgClient extends EventEmitter {
+      queries: string[] = [];
+      ended = false;
+      async connect() { /* noop */ }
+      async query(sql: string) {
+        this.queries.push(sql);
+        return { rows: [] };
+      }
+      async end() {
+        this.ended = true;
+      }
+    }
+    const createdClients: FakePgClient[] = [];
+    const stopListener = startSessionIdentityNotifyListener(
+      mem.db,
+      { DATABASE_URL: 'postgres://test/db' },
+      {
+        reconnectDelayMs: 5,
+        clientFactory: () => {
+          const client = new FakePgClient();
+          createdClients.push(client);
+          return client as never;
+        },
+      },
+    );
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    expect(createdClients).toHaveLength(1);
+    expect(createdClients[0]!.queries.some((q) => q.includes(SESSION_IDENTITY_NOTIFY_CHANNEL))).toBe(true);
+
+    // Simulate PG client disconnect -> reconnects automatically
+    createdClients[0]!.emit('error', new Error('pg connection dropped'));
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    expect(createdClients.length).toBeGreaterThanOrEqual(2);
+
+    // Notification after reconnect for a newer pod2 revision drives PUSH to connected daemon cleanly
+    mem.seedProfile({
+      user_id: 'owner-1',
+      scope: 'project',
+      scope_key: CANONICAL_PROJECT,
+      content: 'Owner alias updated v3',
+      content_hash: createHash('sha256').update('Owner alias updated v3', 'utf8').digest('hex'),
+      revision: 3,
+      updated_at: 3000,
+      source: 'web',
+      source_file: null,
+      deleted_at: null,
+    });
+    daemon.sent.length = 0;
+    createdClients[1]!.emit('notification', {
+      channel: SESSION_IDENTITY_NOTIFY_CHANNEL,
+      payload: JSON.stringify({
+        userId: 'owner-1',
+        scope: 'project',
+        scopeKey: CANONICAL_PROJECT,
+        revision: 3,
+        deleted: false,
+      }),
+    });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(daemon.sent.some((m) => m.type === SESSION_IDENTITY_WS.PUSH && m.content === 'Owner alias updated v3' && m.revision === 3)).toBe(true);
+
+    stopListener();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(createdClients[createdClients.length - 1]!.ended).toBe(true);
   });
 });

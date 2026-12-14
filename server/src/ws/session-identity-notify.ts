@@ -1,13 +1,11 @@
 import type pg from 'pg';
-import { createHash } from 'node:crypto';
 import type { Database } from '../db/client.js';
 import type { Env } from '../env.js';
 import logger from '../util/logger.js';
-import { getSessionIdentityProfileState } from '../db/session-identity-queries.js';
+import { getSessionIdentityProfileState, projectProfileForSync } from '../db/session-identity-queries.js';
 import {
   SESSION_IDENTITY_SCOPES,
   isCanonicalProjectIdentityKey,
-  truncateSessionIdentityForSync,
 } from '../../../shared/session-identity.js';
 import {
   SESSION_IDENTITY_NOTIFY_CHANNEL,
@@ -62,38 +60,36 @@ export async function handleSessionIdentityNotifyPayload(
     return;
   }
 
-  if (payload.deleted) {
+  // Always verify authoritative latest PG state (including tombstones) instead of
+  // trusting notification payload blindly, so delayed/out-of-order deletes never clobber newer data.
+  const state = await getSessionIdentityProfileState(db, payload.userId, SESSION_IDENTITY_SCOPES.PROJECT, payload.scopeKey);
+  if (!state) return;
+
+  if (state.isDeleted) {
     WsBridge.pushProjectIdentityToLocalDaemons({
       userId: payload.userId,
       scopeKey: payload.scopeKey,
       deleted: true,
-      revision: payload.revision,
-      updatedAt: Date.now(),
+      revision: state.profile.revision,
+      updatedAt: state.deletedAt ?? state.profile.updatedAt,
       excludeServerId: payload.excludeServerId,
     });
     return;
   }
 
-  const state = await getSessionIdentityProfileState(db, payload.userId, SESSION_IDENTITY_SCOPES.PROJECT, payload.scopeKey);
-  if (!state || !state.hasContent) return;
+  if (!state.hasContent) return;
 
-  const { content, truncated } = truncateSessionIdentityForSync(
-    state.profile.content,
-    SESSION_IDENTITY_SCOPES.PROJECT,
-  );
-  if (!content) return;
-  const contentHash = truncated
-    ? createHash('sha256').update(content, 'utf8').digest('hex')
-    : state.profile.contentHash;
+  const projected = projectProfileForSync(state.profile);
+  if (!projected.profile.content) return;
 
   WsBridge.pushProjectIdentityToLocalDaemons({
     userId: payload.userId,
     scopeKey: payload.scopeKey,
     deleted: false,
-    content,
-    contentHash,
-    revision: state.profile.revision,
-    updatedAt: state.profile.updatedAt,
+    content: projected.profile.content,
+    contentHash: projected.profile.contentHash,
+    revision: projected.profile.revision,
+    updatedAt: projected.profile.updatedAt,
     excludeServerId: payload.excludeServerId,
   });
 }
@@ -101,8 +97,13 @@ export async function handleSessionIdentityNotifyPayload(
 export function startSessionIdentityNotifyListener(
   db: Database,
   env: Partial<Pick<Env, 'DATABASE_URL'>> = {},
+  options: {
+    reconnectDelayMs?: number;
+    clientFactory?: () => pg.Client;
+  } = {},
 ): () => void {
   const connectionString = typeof env.DATABASE_URL === 'string' ? env.DATABASE_URL.trim() : '';
+  const initialReconnectMs = options.reconnectDelayMs ?? LISTEN_RECONNECT_INITIAL_MS;
   let stopped = false;
   let listener: pg.Client | null = null;
   let listenerGeneration = 0;
@@ -120,7 +121,7 @@ export function startSessionIdentityNotifyListener(
       listener = null;
       if (client) void client.end().catch(() => {});
       if (reconnectTimer) return;
-      const delay = Math.min(LISTEN_RECONNECT_MAX_MS, LISTEN_RECONNECT_INITIAL_MS * Math.pow(2, reconnectAttempts));
+      const delay = Math.min(LISTEN_RECONNECT_MAX_MS, initialReconnectMs * Math.pow(2, reconnectAttempts));
       reconnectAttempts = Math.min(reconnectAttempts + 1, 10);
       reconnectTimer = setTimeout(() => {
         reconnectTimer = null;
@@ -130,12 +131,19 @@ export function startSessionIdentityNotifyListener(
     };
 
     try {
-      const { default: driver } = await import('pg');
-      if (!isCurrent()) return;
-      client = new driver.Client({
-        connectionString,
-        application_name: 'imcodes-session-identity-sync',
-      });
+      client = options.clientFactory
+        ? options.clientFactory()
+        : await (async () => {
+            const { default: driver } = await import('pg');
+            return new driver.Client({
+              connectionString,
+              application_name: 'imcodes-session-identity-sync',
+            });
+          })();
+      if (!isCurrent()) {
+        await client.end().catch(() => {});
+        return;
+      }
       listener = client;
 
       client.on('notification', (msg) => {

@@ -1163,6 +1163,7 @@
     "identityHelp_user": "Applied to every project and synchronized online. The selected file name is recorded for reference; only its text is uploaded.",
     "identityHelp_project": "Applied to this project across devices and synchronized online. The selected file name is recorded for reference; only its text is uploaded.",
     "identityHelp_project_local": "Local override for this machine only. Overrides the synced project identity on this device and never syncs to other machines.",
+    "identityHelp_project_noncanonical": "Local project identity (non-Git or unlinked repository). Stored only on this machine's daemon and never synced to other devices.",
     "identityHelp_pair": "Applied to this task pair (shared between Executor and Auditor). The selected file name is recorded for reference; only its text is uploaded.",
     "identityHelp_session": "Applied only to this session. You may type text or select any readable file on the daemon host.",
     "identityPairTask": "Task ID",

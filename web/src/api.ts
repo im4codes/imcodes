@@ -1408,26 +1408,38 @@ function sessionIdentityQuery(
   return `${sessionIdentityApiPath(context)}?scope=${encodeURIComponent(scope)}&scopeKey=${encodeURIComponent(scopeKey)}${localParam}`;
 }
 
+export type SessionIdentityProfileWithMeta = SessionIdentityProfile & {
+  canonicalProject?: boolean;
+};
+
 export async function fetchSessionIdentityProfile(
   scope: SessionIdentityScope,
   scopeKey: string,
   context?: SessionIdentityAccessContext,
   localOnly?: boolean,
-): Promise<SessionIdentityProfile | null> {
-  const response = await apiFetch<{ profile: SessionIdentityProfile | null; scopeKey?: string }>(
+): Promise<SessionIdentityProfileWithMeta | null> {
+  const response = await apiFetch<{
+    profile: SessionIdentityProfile | null;
+    scopeKey?: string;
+    canonicalProject?: boolean;
+  }>(
     sessionIdentityQuery(scope, scopeKey, context, localOnly),
     { cache: 'no-store' },
   );
-  if (response.profile) return response.profile;
-  if (response.scopeKey) {
+  const canonicalMeta = typeof response.canonicalProject === 'boolean'
+    ? { canonicalProject: response.canonicalProject }
+    : {};
+  if (response.profile) return { ...response.profile, ...canonicalMeta };
+  if (response.scopeKey || typeof response.canonicalProject === 'boolean') {
     return {
       scope,
-      scopeKey: response.scopeKey,
+      scopeKey: response.scopeKey ?? '',
       content: '',
       contentHash: '',
       revision: 0,
       updatedAt: 0,
       source: 'web',
+      ...canonicalMeta,
     };
   }
   return null;

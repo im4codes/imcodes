@@ -160,6 +160,12 @@ export interface SessionIdentityProjectSyncCandidate {
 export interface SessionIdentityProjectSyncRequest {
   type: typeof SESSION_IDENTITY_WS.PROJECT_SYNC_REQUEST;
   projects: SessionIdentityProjectSyncCandidate[];
+  /** True when reporting incremental newly active key(s) rather than replacing the full active set. */
+  incremental?: boolean;
+  /** Optional multi-chunk snapshot coordination when active canonical projects exceed 256. */
+  batchId?: string;
+  chunkIndex?: number;
+  totalChunks?: number;
 }
 
 export interface SessionIdentityNotifyPayload {
@@ -184,6 +190,8 @@ export interface SessionIdentityMigrateRow {
   scopeKey: string;
   content: string;
   contentHash: string;
+  /** Pre-truncation server content_hash when sync truncated legacy >100K content, so MIGRATE_CONFIRM matches PG. */
+  originalContentHash?: string;
   revision: number;
   updatedAt: number;
 }

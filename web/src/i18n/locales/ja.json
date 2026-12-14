@@ -1163,6 +1163,7 @@
     "identityHelp_user": "すべてのプロジェクトに適用しオンライン同期します。アップロードするのはテキストのみです。",
     "identityHelp_project": "このプロジェクトに適用し、デバイス間でオンライン同期します。アップロードするのはテキストのみです。",
     "identityHelp_project_local": "このマシン専用のローカル上書き。このデバイスの同期済みプロジェクト ID を上書きし、他のマシンには同期されません。",
+    "identityHelp_project_noncanonical": "ローカルプロジェクト ID（非 Git または未連携リポジトリ）。このマシンの daemon 上にのみ保存され、他のデバイスには同期されません。",
     "identityHelp_pair": "このペアタスクに適用します（Executor と Auditor 間で共有）。アップロードするのはテキストのみです。",
     "identityHelp_session": "このセッションだけに適用します。入力または daemon ホスト上の任意の読取可能ファイルを選択できます。",
     "identityPairTask": "タスク ID",
