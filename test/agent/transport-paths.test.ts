@@ -1046,7 +1046,7 @@ describe('Windows .cmd unwrapping, prepareSpawnCommand, and Grok/Cursor agent co
       // Args use double-caret-escaped outer quotes (`^^^"`), preventing cmd quote toggle or `&` split
       expect(cmdLine).toContain('^^^"a^^^&b^^^|c^^^"');
       expect(cmdLine).toContain('^^^"100^^^%done^^^"');
-      expect(cmdLine).toContain('^^^"say^ \\^^^"a^^^&b\\^^^"^^^"');
+      expect(cmdLine).toContain('^^^"say^^^ \\^^^"a^^^&b\\^^^"^^^"');
 
       expect(() => prepareSpawnCommand(
         { executable: dummyCmd, prependArgs: [] },
