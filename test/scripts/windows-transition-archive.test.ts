@@ -215,10 +215,23 @@ function buildSyntheticReleaseAndBundle(workDir: string) {
   return { srcDir, fullBundlePath, fullBundleBytes, slimBundlePath, slimBundleBytes, release };
 }
 
+function computeCompositeMultipartSha256(parts: Buffer[]): string {
+  const partDigests = Buffer.concat(parts.map((part) => createHash('sha256').update(part).digest()));
+  const root = createHash('sha256').update(partDigests).digest('base64');
+  return `${root}-${parts.length}`;
+}
+
 function makeInMemoryR2AndGhMocks(release: ReturnType<typeof buildSyntheticReleaseAndBundle>['release']) {
-  const r2Store = new Map<string, { body: Buffer; metadata: Record<string, string>; checksumSha256?: string }>();
+  const r2Store = new Map<string, {
+    body: Buffer;
+    metadata: Record<string, string>;
+    checksumSha256?: string;
+    checksumType?: string;
+  }>();
   const cpKeys: string[] = [];
+  const r2ReadBackKeys: string[] = [];
   let useChecksumHeader = false;
+  let defaultChecksumType: string | undefined = 'FULL_OBJECT';
 
   const runAws = async (args: string[]) => {
     if (args[0] === 's3api' && args[1] === 'head-object') {
@@ -229,11 +242,13 @@ function makeInMemoryR2AndGhMocks(release: ReturnType<typeof buildSyntheticRelea
         err.statusCode = 404;
         throw err;
       }
+      const checksumType = obj.checksumType ?? defaultChecksumType;
       return {
         stdout: JSON.stringify({
           ContentLength: obj.body.length,
           Metadata: obj.metadata,
           ...(useChecksumHeader && obj.checksumSha256 ? { ChecksumSHA256: obj.checksumSha256 } : {}),
+          ...(useChecksumHeader && checksumType ? { ChecksumType: checksumType } : {}),
         }),
         stderr: '',
       };
@@ -243,6 +258,7 @@ function makeInMemoryR2AndGhMocks(release: ReturnType<typeof buildSyntheticRelea
       const dest = args[3]!;
       if (src.startsWith('s3://')) {
         const key = src.replace(/^s3:\/\/my-bucket\//u, '');
+        r2ReadBackKeys.push(key);
         const obj = r2Store.get(key);
         if (!obj) {
           const err = new Error('fatal error: An error occurred (404) when calling the GetObject operation: Key does not exist') as Error & { statusCode?: number };
@@ -258,10 +274,15 @@ function makeInMemoryR2AndGhMocks(release: ReturnType<typeof buildSyntheticRelea
       const key = dest.replace(/^s3:\/\/my-bucket\//u, '');
       const body = readFileSync(src);
       cpKeys.push(key);
+      const isCompositeMode = defaultChecksumType === 'COMPOSITE';
+      const checksumSha256 = isCompositeMode
+        ? computeCompositeMultipartSha256([body.subarray(0, Math.ceil(body.length / 2)), body.subarray(Math.ceil(body.length / 2))])
+        : createHash('sha256').update(body).digest('base64');
       r2Store.set(key, {
         body,
         metadata: { sha256: metaSha },
-        checksumSha256: createHash('sha256').update(body).digest('base64'),
+        checksumSha256,
+        checksumType: defaultChecksumType,
       });
       return { stdout: '', stderr: '' };
     }
@@ -303,9 +324,11 @@ function makeInMemoryR2AndGhMocks(release: ReturnType<typeof buildSyntheticRelea
   return {
     r2Store,
     cpKeys,
+    r2ReadBackKeys,
     ghAssets,
     ghCalls,
     setUseChecksumHeader: (v: boolean) => { useChecksumHeader = v; },
+    setDefaultChecksumType: (t: string | undefined) => { defaultChecksumType = t; },
     runAws,
     runGh,
   };
@@ -561,8 +584,10 @@ describe('windows-transition-archive script and release pinning', () => {
     const firstUploadArgs = mocks.ghCalls.find((c) => c[0] === 'release' && c[1] === 'upload')!;
     expect(firstUploadArgs).not.toContain('--clobber');
 
-    // 2. Subsequent idempotent run (using storage ChecksumSHA256 when available) performs ZERO uploads.
+    // 2. Subsequent idempotent run with FULL_OBJECT ChecksumSHA256 performs ZERO uploads AND ZERO body read-backs.
     mocks.setUseChecksumHeader(true);
+    mocks.setDefaultChecksumType('FULL_OBJECT');
+    mocks.r2ReadBackKeys.length = 0;
     const beforeCpCount = mocks.cpKeys.length;
     const beforeUploadCalls = mocks.ghCalls.filter((c) => c[0] === 'release' && c[1] === 'upload').length;
     const second = await archiveWindowsTransitionRemote({
@@ -575,11 +600,135 @@ describe('windows-transition-archive script and release pinning', () => {
     });
     expect(second).toMatchObject({ skipped: true, reason: 'already_archived', version: release.version });
     expect(mocks.cpKeys.length).toBe(beforeCpCount);
+    expect(mocks.r2ReadBackKeys).toHaveLength(0);
     expect(mocks.ghCalls.filter((c) => c[0] === 'release' && c[1] === 'upload').length).toBe(beforeUploadCalls);
 
-    // 3. Same-length corrupted R2 body keeping old Metadata.sha256 (and no storage ChecksumSHA256) MUST be detected and healed!
-    mocks.setUseChecksumHeader(false);
+    // 2b. COMPOSITE multipart checksum (2 x 6 MiB parts, ChecksumType=COMPOSITE, ChecksumSHA256=...-2)
+    // and missing ChecksumType MUST fall back to body SHA-256 read-back rather than false mismatch/re-upload.
+    const multipartPartSize = 6 * 1024 * 1024;
+    const part1 = Buffer.alloc(multipartPartSize, 0x41);
+    const part2 = Buffer.alloc(multipartPartSize, 0x42);
+    const multipartBody = Buffer.concat([part1, part2]);
+    const multipartKey = `tenant-a/${release.r2Prefix}/${release.r2Channel}/imcodes-node.exe`;
+    const prevMultipartObj = mocks.r2Store.get(multipartKey)!;
+    const mpMocks = makeInMemoryR2AndGhMocks(release);
+    mpMocks.setUseChecksumHeader(true);
+    mpMocks.setDefaultChecksumType('COMPOSITE');
+    for (const [k, v] of mocks.r2Store.entries()) {
+      mpMocks.r2Store.set(k, { ...v });
+    }
+    const mpManifest = JSON.parse(mocks.r2Store.get(`tenant-a/${release.r2Prefix}/${release.r2Channel}/release-artifacts-manifest.json`)!.body.toString('utf8'));
+    mpManifest.artifacts['node:win:x64'].sizeBytes = multipartBody.length;
+    mpManifest.artifacts['node:win:x64'].sha256 = sha256(multipartBody);
+    const mpManifestBuf = Buffer.from(JSON.stringify(mpManifest, null, 2));
+    const mpRelease = {
+      ...release,
+      files: {
+        ...release.files,
+        'imcodes-node.exe': {
+          ...release.files['imcodes-node.exe'],
+          sha256: sha256(multipartBody),
+          sizeBytes: multipartBody.length,
+        },
+        'release-artifacts-manifest.json': {
+          sha256: sha256(mpManifestBuf),
+          sizeBytes: mpManifestBuf.length,
+        },
+      },
+    };
+    mpMocks.r2Store.set(multipartKey, {
+      ...prevMultipartObj,
+      body: multipartBody,
+      checksumSha256: computeCompositeMultipartSha256([part1, part2]),
+      checksumType: 'COMPOSITE',
+    });
+    mpMocks.r2Store.set(`tenant-a/${mpRelease.r2Prefix}/${mpRelease.r2Channel}/release-artifacts-manifest.json`, {
+      body: mpManifestBuf,
+      metadata: { sha256: sha256(mpManifestBuf) },
+      checksumSha256: createHash('sha256').update(mpManifestBuf).digest('base64'),
+      checksumType: 'FULL_OBJECT',
+    });
+    mpMocks.ghAssets.push(...mocks.ghAssets.map((a) => ({ ...a })));
+    const mpIdempotent = await archiveWindowsTransitionRemote({
+      env,
+      release: mpRelease,
+      bundlePath: join(workDir, 'intentionally-missing-source-bundle.tar.gz'),
+      tmpParentDir: workDir,
+      runAws: mpMocks.runAws,
+      runGh: mpMocks.runGh,
+      retryDelayMs: 0,
+    });
+    expect(mpIdempotent).toMatchObject({ skipped: true, reason: 'already_archived', version: mpRelease.version });
+    expect(mpMocks.cpKeys).toHaveLength(0);
+    expect(mpMocks.r2ReadBackKeys).toContain(multipartKey);
+
+    // 2c. Missing ChecksumType (even with a non-canonical ChecksumSHA256) also verifies via body read-back without uploading.
+    mpMocks.r2ReadBackKeys.length = 0;
+    mpMocks.setDefaultChecksumType(undefined);
+    mpMocks.r2Store.set(multipartKey, {
+      body: multipartBody,
+      metadata: { sha256: sha256(multipartBody) },
+      checksumSha256: computeCompositeMultipartSha256([part1, part2]),
+      checksumType: undefined,
+    });
+    const noTypeRes = await archiveWindowsTransitionRemote({
+      env: { ...env, GH_TOKEN: '' },
+      ghToken: '',
+      release: mpRelease,
+      tmpParentDir: workDir,
+      runAws: mpMocks.runAws,
+      retryDelayMs: 0,
+    });
+    expect(noTypeRes).toMatchObject({ skipped: true, reason: 'already_archived', r2: { skipped: true, reason: 'already_archived' } });
+    expect(mpMocks.cpKeys).toHaveLength(0);
+    expect(mpMocks.r2ReadBackKeys).toContain(multipartKey);
+
+    // 2d. Uploading a multipart object whose post-upload head-object returns COMPOSITE succeeds cleanly without retry loop.
     const r2BundleKey = `tenant-a/${release.r2Prefix}/${release.bundleAssetName}`;
+    mocks.r2Store.delete(r2BundleKey);
+    mocks.r2ReadBackKeys.length = 0;
+    mocks.cpKeys.length = 0;
+    mocks.setDefaultChecksumType('COMPOSITE');
+    const postUploadComposite = await archiveWindowsTransitionRemote({
+      env: { ...env, GH_TOKEN: '' },
+      ghToken: '',
+      release,
+      bundlePath: fullBundlePath,
+      tmpParentDir: workDir,
+      runAws: mocks.runAws,
+      retryDelayMs: 0,
+    });
+    expect(postUploadComposite).toMatchObject({
+      archived: true,
+      r2: { archived: true, uploadedCount: 1 },
+      github: { skipped: true, reason: 'missing_gh_token' },
+    });
+    expect(mocks.cpKeys).toEqual([r2BundleKey]);
+    expect(mocks.r2ReadBackKeys).toContain(r2BundleKey);
+    mocks.setDefaultChecksumType('FULL_OBJECT');
+
+    // 2e. Even if ChecksumType claims FULL_OBJECT, a non-canonical `-2` suffixed ChecksumSHA256 falls back to body read-back.
+    mpMocks.r2ReadBackKeys.length = 0;
+    mpMocks.r2Store.set(multipartKey, {
+      body: multipartBody,
+      metadata: { sha256: sha256(multipartBody) },
+      checksumSha256: computeCompositeMultipartSha256([part1, part2]),
+      checksumType: 'FULL_OBJECT',
+    });
+    const malformedFullObjRes = await archiveWindowsTransitionRemote({
+      env: { ...env, GH_TOKEN: '' },
+      ghToken: '',
+      release: mpRelease,
+      tmpParentDir: workDir,
+      runAws: mpMocks.runAws,
+      retryDelayMs: 0,
+    });
+    expect(malformedFullObjRes).toMatchObject({ skipped: true, reason: 'already_archived', r2: { skipped: true, reason: 'already_archived' } });
+    expect(mpMocks.cpKeys).toHaveLength(0);
+    expect(mpMocks.r2ReadBackKeys).toContain(multipartKey);
+
+    // 3. Same-length corrupted R2 body keeping old Metadata.sha256 (whether ChecksumSHA256 is absent OR COMPOSITE) MUST be detected and healed!
+    mocks.setUseChecksumHeader(false);
     const existingObj = mocks.r2Store.get(r2BundleKey)!;
     const sameLengthBadBody = Buffer.alloc(existingObj.body.length, 0x78);
     mocks.r2Store.set(r2BundleKey, {
@@ -601,6 +750,31 @@ describe('windows-transition-archive script and release pinning', () => {
       github: { skipped: true, reason: 'already_archived' },
     });
     expect(sha256(mocks.r2Store.get(r2BundleKey)!.body)).toBe(release.bundleSha256);
+
+    // Restore ChecksumType=FULL_OBJECT after verifying COMPOSITE corrupted body also heals cleanly.
+    mocks.setUseChecksumHeader(true);
+    mocks.setDefaultChecksumType('COMPOSITE');
+    mocks.r2Store.set(r2BundleKey, {
+      body: Buffer.alloc(existingObj.body.length, 0x79),
+      metadata: { sha256: release.bundleSha256 },
+      checksumSha256: existingObj.checksumSha256,
+      checksumType: 'COMPOSITE',
+    });
+    const healCompositeR2 = await archiveWindowsTransitionRemote({
+      env: { ...env, GH_TOKEN: '' },
+      ghToken: '',
+      release,
+      bundlePath: fullBundlePath,
+      tmpParentDir: workDir,
+      runAws: mocks.runAws,
+      retryDelayMs: 0,
+    });
+    expect(healCompositeR2).toMatchObject({
+      archived: true,
+      r2: { archived: true, uploadedCount: 1 },
+    });
+    expect(sha256(mocks.r2Store.get(r2BundleKey)!.body)).toBe(release.bundleSha256);
+    mocks.setDefaultChecksumType('FULL_OBJECT');
 
     // 4. R2 transient 503 on head-object retries and FAILS non-zero rather than treating as missing or overwriting.
     let headFailures = 0;
@@ -646,6 +820,30 @@ describe('windows-transition-archive script and release pinning', () => {
       github: { skipped: true, reason: 'already_archived' },
     });
     expect(dlAttempts).toBe(2);
+
+    // 5b. Non-sha256 GH asset digest format (e.g. sha512:...) falls back to download verification WITHOUT `--clobber`.
+    mocks.ghAssets[0] = {
+      name: release.bundleAssetName,
+      size: slimBundleBytes.length,
+      digest: `sha512:${'a'.repeat(128)}`,
+      browser_download_url: `https://gh.example.test/${release.bundleAssetName}`,
+      body: slimBundleBytes,
+    };
+    const nonSha256UploadBefore = mocks.ghCalls.filter((c) => c[0] === 'release' && c[1] === 'upload').length;
+    const nonSha256GhRes = await archiveWindowsTransitionRemote({
+      env: { GH_TOKEN: 'ghs_test' },
+      release,
+      tmpParentDir: workDir,
+      runGh: mocks.runGh,
+      fetchImpl: async () => new Response(slimBundleBytes, { status: 200 }),
+      retryDelayMs: 0,
+    });
+    expect(nonSha256GhRes).toMatchObject({
+      skipped: true,
+      reason: 'already_archived',
+      github: { skipped: true, reason: 'already_archived' },
+    });
+    expect(mocks.ghCalls.filter((c) => c[0] === 'release' && c[1] === 'upload').length).toBe(nonSha256UploadBefore);
 
     // If verification download stays 500 after 3 retries, archive MUST fail non-zero and NEVER invoke `--clobber`!
     const uploadCountBeforeDlFail = mocks.ghCalls.filter((c) => c[0] === 'release' && c[1] === 'upload').length;

@@ -773,12 +773,25 @@ async function queryR2ObjectStatus({
   }
 
   const rawStorageSha = headJson.ChecksumSHA256;
-  if (typeof rawStorageSha === 'string' && rawStorageSha.trim()) {
-    const storageShaHex = Buffer.from(rawStorageSha.trim(), 'base64').toString('hex').toLowerCase();
-    if (SHA256_RE.test(storageShaHex)) {
-      return storageShaHex === normalizedExpected
-        ? { status: 'verified' }
-        : { status: 'mismatch', reason: 'checksum_sha256_mismatch', actualSha256: storageShaHex };
+  const checksumType = typeof headJson.ChecksumType === 'string'
+    ? headJson.ChecksumType.trim().toUpperCase()
+    : '';
+  // Only trust HeadObject ChecksumSHA256 as a full-object digest when S3/R2 explicitly
+  // reports ChecksumType=FULL_OBJECT and a canonical 44-char base64 SHA-256 (32 bytes).
+  // COMPOSITE multipart checksums (with or without `-N` suffix), missing ChecksumType, or
+  // non-canonical values fall through to body read-back SHA-256 verification.
+  if (checksumType === 'FULL_OBJECT' && typeof rawStorageSha === 'string') {
+    const trimmedSha = rawStorageSha.trim();
+    if (/^[A-Za-z0-9+/]{43}=$/u.test(trimmedSha)) {
+      const decoded = Buffer.from(trimmedSha, 'base64');
+      if (decoded.length === 32 && decoded.toString('base64') === trimmedSha) {
+        const storageShaHex = decoded.toString('hex').toLowerCase();
+        if (SHA256_RE.test(storageShaHex)) {
+          return storageShaHex === normalizedExpected
+            ? { status: 'verified' }
+            : { status: 'mismatch', reason: 'checksum_sha256_mismatch', actualSha256: storageShaHex };
+        }
+      }
     }
   }
 
@@ -933,9 +946,11 @@ async function queryGitHubAssetStatus({
   }
   if (typeof asset.digest === 'string' && asset.digest.trim()) {
     const normalizedDigest = asset.digest.trim().toLowerCase();
-    return normalizedDigest === `sha256:${expectedSha}`
-      ? { status: 'verified' }
-      : { status: 'mismatch', reason: 'digest_mismatch', actualDigest: normalizedDigest };
+    if (/^sha256:[0-9a-f]{64}$/u.test(normalizedDigest)) {
+      return normalizedDigest === `sha256:${expectedSha}`
+        ? { status: 'verified' }
+        : { status: 'mismatch', reason: 'digest_mismatch', actualDigest: normalizedDigest };
+    }
   }
   if (!asset.browser_download_url) {
     throw new Error(`github_asset_missing_download_url:${release.bundleAssetName}`);
