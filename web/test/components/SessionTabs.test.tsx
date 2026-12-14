@@ -249,14 +249,14 @@ describe('SessionTabs', () => {
     expect(onSelect).toHaveBeenCalledWith('session_w2');
   });
 
-  it('does not double-select when a touch click follows pointer-up activation', () => {
+  it('does not double-select when a touch tap emits full compatibility mouse events (mousedown/mouseup/click)', () => {
     const onSelect = vi.fn();
-    const sessions = makeSessions([{ name: 'session_w1' }]);
+    const sessions = makeSessions([{ name: 'session_w1' }, { name: 'session_w2' }]);
     render(
-      <SessionTabs sessions={sessions} activeSession={null} onSelect={onSelect} sessionsLoaded={true} {...defaultProps} />,
+      <SessionTabs sessions={sessions} activeSession="session_w1" onSelect={onSelect} sessionsLoaded={true} {...defaultProps} />,
     );
 
-    const tab = screen.getByRole('tab');
+    const tab = screen.getAllByRole('tab')[1];
     firePointer(tab, 'pointerdown', {
       pointerId: 12,
       pointerType: 'touch',
@@ -271,10 +271,12 @@ describe('SessionTabs', () => {
       clientX: 24,
       clientY: 12,
     });
+    fireEvent.mouseDown(tab, { button: 0, clientX: 24, clientY: 12 });
+    fireEvent.mouseUp(tab, { button: 0, clientX: 24, clientY: 12 });
     fireEvent.click(tab);
 
     expect(onSelect).toHaveBeenCalledOnce();
-    expect(onSelect).toHaveBeenCalledWith('session_w1');
+    expect(onSelect).toHaveBeenCalledWith('session_w2');
   });
 
   it('does not activate the touch pointer-up fallback after a scroll-sized move', () => {
@@ -1985,18 +1987,27 @@ describe('SessionTabs', () => {
       />,
     );
 
-    // 5) Escape cancels active drag without mutating order
+    // 5) Escape cancels active drag; releasing >400ms later inside same button after moving still never triggers onSelect
+    vi.useFakeTimers();
     mockWrapRects();
     const callsBeforeEsc = setTabOrder.mock.calls.length;
     tabs = screen.getAllByRole('tab');
     firePointer(tabs[2], 'pointerdown', { pointerId: 105, pointerType: 'mouse', button: 0, clientX: 218, clientY: 20 });
+    fireEvent.mouseDown(tabs[2], { button: 0, clientX: 218, clientY: 20 });
     dispatchWinPointer('pointermove', 400, 105);
     expect(view.container.querySelector('.tab-bar')?.classList.contains('is-tab-dragging')).toBe(true);
     act(() => {
       window.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
     });
     expect(view.container.querySelector('.tab-bar')?.classList.contains('is-tab-dragging')).toBe(false);
-    dispatchWinPointer('pointerup', 400, 105);
+    act(() => {
+      vi.advanceTimersByTime(500);
+    });
+    dispatchWinPointer('pointermove', 410, 105);
+    expect(view.container.querySelector('.tab-bar')?.classList.contains('is-tab-dragging')).toBe(false);
+    dispatchWinPointer('pointerup', 220, 105);
+    fireEvent.mouseUp(tabs[2], { button: 0, clientX: 220, clientY: 20 });
+    fireEvent.click(tabs[2]);
     expect(setTabOrder).toHaveBeenCalledTimes(callsBeforeEsc);
     expect(onSelect).not.toHaveBeenCalled();
 
@@ -2007,6 +2018,98 @@ describe('SessionTabs', () => {
     fireEvent.click(tabs[4]);
     expect(onSelect).toHaveBeenCalledTimes(1);
     expect(onSelect).toHaveBeenCalledWith('u3');
+    vi.useRealTimers();
+  });
+
+  it('keeps sandwiched other-server hidden IDs at their exact array indices across forward, reverse, storage-interleaved, and HTML5 drags', async () => {
+    const initial = { v: ['a', 'hidden_mid', 'b', 'hidden_end'], t: 100 };
+    localStorage.setItem('rcc_sync_tab_order', JSON.stringify(initial));
+    getUserPrefMock.mockResolvedValue(JSON.stringify(initial));
+
+    const sessions = makeSessions([
+      { name: 'a', label: 'Alpha' },
+      { name: 'b', label: 'Beta' },
+    ]);
+
+    const view = render(
+      <SessionTabs
+        sessions={sessions}
+        activeSession="a"
+        onSelect={vi.fn()}
+        sessionsLoaded={true}
+        {...defaultProps}
+      />,
+    );
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    const mockRects = () => {
+      const wraps = [...view.container.querySelectorAll<HTMLElement>('.tab-wrap')];
+      wraps.forEach((el, i) => {
+        const left = 10 + i * 84;
+        el.getBoundingClientRect = () => ({
+          left,
+          right: left + 80,
+          width: 80,
+          top: 4,
+          bottom: 38,
+          height: 34,
+          x: left,
+          y: 4,
+          toJSON: () => ({}),
+        });
+      });
+      return wraps;
+    };
+    const dispatchWinPointer = (type: 'pointermove' | 'pointerup', clientX: number, pointerId: number) => {
+      const ev = new window.MouseEvent(type, { bubbles: true, cancelable: true, clientX, clientY: 20, button: 0 });
+      Object.defineProperties(ev, {
+        pointerId: { value: pointerId, configurable: true },
+        pointerType: { value: 'mouse', configurable: true },
+      });
+      act(() => { window.dispatchEvent(ev); });
+    };
+
+    // 1) Forward pointer drag: a after b -> ['b', 'hidden_mid', 'a', 'hidden_end']
+    mockRects();
+    let tabs = screen.getAllByRole('tab');
+    firePointer(tabs[0], 'pointerdown', { pointerId: 201, pointerType: 'mouse', button: 0, clientX: 50, clientY: 20 });
+    dispatchWinPointer('pointermove', 160, 201);
+    dispatchWinPointer('pointerup', 160, 201);
+    expect(JSON.parse(localStorage.getItem('rcc_sync_tab_order')!).v).toEqual(['b', 'hidden_mid', 'a', 'hidden_end']);
+
+    // 2) Reverse pointer drag: a before b -> ['a', 'hidden_mid', 'b', 'hidden_end']
+    mockRects();
+    tabs = screen.getAllByRole('tab');
+    firePointer(tabs[1], 'pointerdown', { pointerId: 202, pointerType: 'mouse', button: 0, clientX: 134, clientY: 20 });
+    dispatchWinPointer('pointermove', 20, 202);
+    dispatchWinPointer('pointerup', 20, 202);
+    expect(JSON.parse(localStorage.getItem('rcc_sync_tab_order')!).v).toEqual(['a', 'hidden_mid', 'b', 'hidden_end']);
+
+    // 3) Mid-drag storage update inserts another sandwiched hidden ID before HTML5 .tab-bar drop
+    const wraps = mockRects();
+    const bar = view.container.querySelector('.tab-bar') as HTMLElement;
+    fireEvent.dragStart(wraps[0]);
+    const remoteUpdate = { v: ['a', 'hidden_mid', 'hidden_mid_2', 'b', 'hidden_end'], t: Date.now() + 1000 };
+    localStorage.setItem('rcc_sync_tab_order', JSON.stringify(remoteUpdate));
+    await act(async () => {
+      window.dispatchEvent(new StorageEvent('storage', {
+        key: 'rcc_sync_tab_order',
+        newValue: JSON.stringify(remoteUpdate),
+      }));
+    });
+    fireEvent.dragOver(bar, { clientX: 300 });
+    fireEvent.drop(bar, { clientX: 300 });
+    fireEvent.dragEnd(wraps[0]);
+    expect(JSON.parse(localStorage.getItem('rcc_sync_tab_order')!).v).toEqual([
+      'b',
+      'hidden_mid',
+      'hidden_mid_2',
+      'a',
+      'hidden_end',
+    ]);
   });
 
   it('does not select an inactive tab when mouseLeave fires within 6px after mouseDown', () => {
@@ -2027,18 +2130,23 @@ describe('SessionTabs', () => {
       { name: 'session_a', label: 'Alpha' },
       { name: 'session_b', label: 'Beta' },
     ]);
+    const tabOrder = ['session_a', 'session_b'];
+    const onSelect = vi.fn();
     const setOrder1 = vi.fn();
     const setOrder2 = vi.fn();
+    const sharedProps = {
+      sessions,
+      activeSession: 'session_a' as string | null,
+      onSelect,
+      sessionsLoaded: true,
+      ...defaultProps,
+      tabOrder,
+      tabOrderHydrated: true,
+    };
     const view = render(
       <SessionTabs
-        sessions={sessions}
-        activeSession="session_a"
-        onSelect={vi.fn()}
-        sessionsLoaded={true}
-        {...defaultProps}
-        tabOrder={['session_a', 'session_b']}
+        {...sharedProps}
         setTabOrder={setOrder1}
-        tabOrderHydrated={true}
       />,
     );
 
@@ -2055,17 +2163,11 @@ describe('SessionTabs', () => {
     fireEvent.keyDown(view.container.querySelector('.tab-rename-input')!, { key: 'Escape' });
     expect(view.container.querySelectorAll<HTMLElement>('.tab-wrap')[0].draggable).toBe(true);
 
-    // Re-render with a new setTabOrder callback (memo must NOT skip it!)
+    // Re-render with identical prop references except setTabOrder (memo must NOT skip it!)
     view.rerender(
       <SessionTabs
-        sessions={sessions}
-        activeSession="session_a"
-        onSelect={vi.fn()}
-        sessionsLoaded={true}
-        {...defaultProps}
-        tabOrder={['session_a', 'session_b']}
+        {...sharedProps}
         setTabOrder={setOrder2}
-        tabOrderHydrated={true}
       />,
     );
 

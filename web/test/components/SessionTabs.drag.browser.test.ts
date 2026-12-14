@@ -202,19 +202,43 @@ describe('SessionTabs real-Chromium mouse drag-to-reorder', () => {
       expect(await page.evaluate(() => (window as unknown as { __dragEvents: string[]; __getTabState: () => { active: string } }).__dragEvents)).toEqual(['select:u_gamma']);
       expect(await page.evaluate(() => (window as unknown as { __getTabState: () => { active: string } }).__getTabState().active)).toBe('u_gamma');
 
-      // 5) Escape key mid-drag cancels cleanly without mutating tabOrder or selecting
+      // 5) Escape key mid-drag cancels cleanly even after waiting >400ms, moving, and releasing inside the same button
       rects = await getRects();
       const beta5 = rects.wraps.find((w) => w.name === 'u_beta')!;
-      const alpha5 = rects.wraps.find((w) => w.name === 'u_alpha')!;
       await page.mouse.move(beta5.cx, beta5.cy);
       await page.mouse.down();
-      await page.mouse.move(alpha5.left + 4, alpha5.cy, { steps: 8 });
+      await page.mouse.move(beta5.cx + 11, beta5.cy, { steps: 4 });
       expect(await page.evaluate(() => document.querySelector('.tab-bar')?.classList.contains('is-tab-dragging') ?? false)).toBe(true);
       await page.keyboard.press('Escape');
+      expect(await page.evaluate(() => document.querySelector('.tab-bar')?.classList.contains('is-tab-dragging') ?? false)).toBe(false);
+      await page.waitForTimeout(500);
+      await page.mouse.move(beta5.cx + 15, beta5.cy, { steps: 2 });
       expect(await page.evaluate(() => document.querySelector('.tab-bar')?.classList.contains('is-tab-dragging') ?? false)).toBe(false);
       await page.mouse.up();
       expect(await getVisibleOrder()).toEqual(['p_one', 'u_gamma', 'u_alpha', 'u_beta']);
       expect(await page.evaluate(() => (window as unknown as { __dragEvents: string[] }).__dragEvents)).toEqual(['select:u_gamma']);
+
+      // Normal click after cancelled drag selects u_beta once
+      await page.mouse.click(beta5.cx, beta5.cy);
+      expect(await page.evaluate(() => (window as unknown as { __dragEvents: string[] }).__dragEvents)).toEqual(['select:u_gamma', 'select:u_beta']);
+
+      // 6) Real Chromium touch tap (hasTouch: true) activates inactive tab exactly once (never double-fires from compat mouse events)
+      const touchCtx = await browser.newContext({ viewport: { width: 430, height: 400 }, hasTouch: true, isMobile: true });
+      const touchPage = await touchCtx.newPage();
+      try {
+        await touchPage.route('https://imcodes.test/**', (route) => route.fulfill({
+          contentType: 'text/html; charset=utf-8',
+          body: TEST_HTML.replace('</head>', () => `<style>${css}</style></head>`),
+        }));
+        await touchPage.goto('https://imcodes.test/session-tabs-touch');
+        await touchPage.addScriptTag({ content: bundleCode });
+        await touchPage.waitForSelector('.tab-bar [role="tab"]');
+        await touchPage.locator('.tab').nth(2).tap();
+        await touchPage.waitForTimeout(100);
+        expect(await touchPage.evaluate(() => (window as unknown as { __dragEvents: string[] }).__dragEvents)).toEqual(['select:u_beta']);
+      } finally {
+        await touchCtx.close();
+      }
     } finally {
       await browser.close();
     }

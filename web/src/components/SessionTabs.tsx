@@ -86,7 +86,10 @@ interface PointerDragState {
   startX: number;
   startY: number;
   active: boolean;
+  cancelled: boolean;
 }
+
+type SuppressClickReason = 'touch' | 'mouse';
 
 interface DragIndicator {
   idx: number;
@@ -119,7 +122,7 @@ function SessionTabsControlled({ sessions, activeSession, idleAlerts, p2pSession
   const longPressRef = useRef<LongPressState | null>(null);
   const touchPressRef = useRef<TouchPressState | null>(null);
   const mousePressRef = useRef<MousePressState | null>(null);
-  const suppressNextClickRef = useRef(false);
+  const suppressClickReasonRef = useRef<SuppressClickReason | null>(null);
   const suppressNextClickResetRef = useRef<number | null>(null);
   const viewedActiveIdleAlertsRef = useRef<Set<string>>(new Set());
   const prevActiveSessionRef = useRef<string | null>(activeSession);
@@ -191,20 +194,20 @@ function SessionTabsControlled({ sessions, activeSession, idleAlerts, p2pSession
   }, []);
 
   const clearSuppressNextClick = useCallback(() => {
-    suppressNextClickRef.current = false;
+    suppressClickReasonRef.current = null;
     if (suppressNextClickResetRef.current !== null) {
       window.clearTimeout(suppressNextClickResetRef.current);
       suppressNextClickResetRef.current = null;
     }
   }, []);
 
-  const suppressNextSyntheticClick = useCallback((resetAfterMs = 800) => {
-    suppressNextClickRef.current = true;
+  const suppressNextSyntheticClick = useCallback((reason: SuppressClickReason, resetAfterMs = 800) => {
+    suppressClickReasonRef.current = reason;
     if (suppressNextClickResetRef.current !== null) {
       window.clearTimeout(suppressNextClickResetRef.current);
     }
     suppressNextClickResetRef.current = window.setTimeout(() => {
-      suppressNextClickRef.current = false;
+      suppressClickReasonRef.current = null;
       suppressNextClickResetRef.current = null;
     }, resetAfterMs);
   }, []);
@@ -229,13 +232,21 @@ function SessionTabsControlled({ sessions, activeSession, idleAlerts, p2pSession
   }, [cleanupPointerDrag, clearLongPress]);
 
   useEffect(() => {
-    const activeName = pointerDragRef.current?.sessionName ?? dragName.current;
-    if (activeName && !orderedSessions.some((s) => s.name === activeName)) {
-      cleanupPointerDrag();
+    const pointerState = pointerDragRef.current;
+    if (pointerState && !orderedSessions.some((s) => s.name === pointerState.sessionName)) {
+      pointerState.cancelled = true;
+      mousePressRef.current = null;
+      setDraggingSession(null);
+      setDragIndicator(null);
+    }
+    const htmlDragName = dragName.current;
+    if (htmlDragName && !orderedSessions.some((s) => s.name === htmlDragName)) {
       dragIdx.current = null;
       dragName.current = null;
+      setDraggingSession(null);
+      setDragIndicator(null);
     }
-  }, [orderedSessions, cleanupPointerDrag]);
+  }, [orderedSessions]);
 
   useEffect(() => {
     if (!activeSession) return;
@@ -395,8 +406,29 @@ function SessionTabsControlled({ sessions, activeSession, idleAlerts, p2pSession
     if (currentFromIdx === -1 || currentToIdx === -1 || currentFromIdx === currentToIdx) return;
 
     const visibleNames = currentOrdered.map((s) => s.name);
+    const visibleSet = new Set(visibleNames);
     setTabOrderRef.current((prev) => {
-      const next = reorderOrderIdsPreservingHidden(prev, visibleNames, fromName, toName, insertAfter);
+      const base = appendMissingOrderIds(visibleNames, prev);
+      const visibleSlots: number[] = [];
+      const visibleInPrevOrder: string[] = [];
+      for (let i = 0; i < base.length; i += 1) {
+        const id = base[i];
+        if (visibleSet.has(id)) {
+          visibleSlots.push(i);
+          visibleInPrevOrder.push(id);
+        }
+      }
+      const reorderedVisible = reorderOrderIdsPreservingHidden(
+        visibleInPrevOrder,
+        visibleNames,
+        fromName,
+        toName,
+        insertAfter,
+      );
+      const next = [...base];
+      for (let i = 0; i < visibleSlots.length; i += 1) {
+        next[visibleSlots[i]] = reorderedVisible[i];
+      }
       return sameOrderIds(next, prev) ? prev : next;
     });
   }, []);
@@ -416,18 +448,19 @@ function SessionTabsControlled({ sessions, activeSession, idleAlerts, p2pSession
         startX,
         startY,
         active: false,
+        cancelled: false,
       };
 
       const onWindowPointerMove = (moveEvent: PointerEvent) => {
         const state = pointerDragRef.current;
-        if (!state || moveEvent.pointerId !== state.pointerId) return;
+        if (!state || moveEvent.pointerId !== state.pointerId || state.cancelled) return;
         if (!state.active) {
           if (Math.hypot(moveEvent.clientX - state.startX, moveEvent.clientY - state.startY) <= TAB_MOUSE_CLICK_MOVE_CANCEL_PX) {
             return;
           }
           state.active = true;
           mousePressRef.current = null;
-          suppressNextSyntheticClick(400);
+          suppressNextSyntheticClick('mouse', 400);
           window.getSelection?.()?.removeAllRanges();
           setDraggingSession(state.sessionName);
         }
@@ -438,23 +471,24 @@ function SessionTabsControlled({ sessions, activeSession, idleAlerts, p2pSession
       const onWindowPointerUp = (upEvent: PointerEvent) => {
         const state = pointerDragRef.current;
         if (!state || upEvent.pointerId !== state.pointerId) return;
-        const wasActive = state.active;
+        const shouldSuppressClick = state.active || state.cancelled;
+        const shouldCommit = state.active && !state.cancelled;
         const fromName = state.sessionName;
-        const target = wasActive ? resolveTabDropTarget(upEvent.clientX, fromName) : null;
+        const target = shouldCommit ? resolveTabDropTarget(upEvent.clientX, fromName) : null;
         cleanupPointerDrag();
-        if (wasActive) {
+        if (shouldSuppressClick) {
           mousePressRef.current = null;
-          suppressNextSyntheticClick(400);
-          if (target) {
-            commitTabReorder(fromName, target.toName, target.insertAfter);
-          }
+          suppressNextSyntheticClick('mouse', 400);
+        }
+        if (target) {
+          commitTabReorder(fromName, target.toName, target.insertAfter);
         }
       };
 
       const onWindowPointerCancel = (cancelEvent: PointerEvent) => {
         const state = pointerDragRef.current;
         if (!state || cancelEvent.pointerId !== state.pointerId) return;
-        if (state.active) suppressNextSyntheticClick(400);
+        if (state.active || state.cancelled) suppressNextSyntheticClick('mouse', 400);
         mousePressRef.current = null;
         cleanupPointerDrag();
       };
@@ -462,13 +496,13 @@ function SessionTabsControlled({ sessions, activeSession, idleAlerts, p2pSession
       const onWindowKeyDown = (keyEvent: KeyboardEvent) => {
         if (keyEvent.key !== 'Escape') return;
         const state = pointerDragRef.current;
-        if (!state) return;
-        if (state.active) {
-          keyEvent.preventDefault();
-          suppressNextSyntheticClick(400);
-        }
+        if (!state || state.cancelled) return;
+        keyEvent.preventDefault();
+        state.cancelled = true;
         mousePressRef.current = null;
-        cleanupPointerDrag();
+        setDraggingSession(null);
+        setDragIndicator(null);
+        if (state.active) suppressNextSyntheticClick('mouse', 400);
       };
 
       window.addEventListener('pointermove', onWindowPointerMove);
@@ -508,13 +542,13 @@ function SessionTabsControlled({ sessions, activeSession, idleAlerts, p2pSession
           touchPressRef.current.longPressTriggered = true;
         }
         longPressRef.current = null;
-        suppressNextSyntheticClick();
+        suppressNextSyntheticClick('touch', 800);
         try { target.releasePointerCapture?.(pointerId); } catch { /* best-effort on older WebViews */ }
         openCtxAt(startX, startY, session);
         triggerHaptic('medium', 20);
       }, TAB_LONG_PRESS_MS),
     };
-  }, [clearLongPress, openCtxAt, suppressNextSyntheticClick]);
+  }, [cleanupPointerDrag, clearLongPress, clearSuppressNextClick, commitTabReorder, openCtxAt, renaming, resolveTabDropTarget, suppressNextSyntheticClick]);
 
   const onTabPointerMove = useCallback((e: PointerEvent) => {
     const touchState = touchPressRef.current;
@@ -544,7 +578,7 @@ function SessionTabsControlled({ sessions, activeSession, idleAlerts, p2pSession
     const movedOnRelease = Math.hypot(dx, dy) > TAB_LONG_PRESS_MOVE_CANCEL_PX;
     if (touchState.moved || movedOnRelease || touchState.longPressTriggered) return;
 
-    suppressNextSyntheticClick(180);
+    suppressNextSyntheticClick('touch', 400);
     selectTab(touchState.sessionName);
   }, [clearLongPress, selectTab, suppressNextSyntheticClick]);
 
@@ -558,6 +592,7 @@ function SessionTabsControlled({ sessions, activeSession, idleAlerts, p2pSession
 
   const onTabMouseDown = useCallback((e: MouseEvent, session: SessionInfo) => {
     if (e.button !== 0) return;
+    if (suppressClickReasonRef.current === 'touch') return;
     clearSuppressNextClick();
     mousePressRef.current = {
       sessionName: session.name,
@@ -580,11 +615,17 @@ function SessionTabsControlled({ sessions, activeSession, idleAlerts, p2pSession
     const mouseState = mousePressRef.current;
     if (!mouseState) return;
     mousePressRef.current = null;
-    if (pointerDragRef.current?.active || suppressNextClickRef.current) return;
+    if (
+      pointerDragRef.current?.active
+      || pointerDragRef.current?.cancelled
+      || suppressClickReasonRef.current !== null
+    ) {
+      return;
+    }
     const dx = e.clientX - mouseState.startX;
     const dy = e.clientY - mouseState.startY;
     if (Math.hypot(dx, dy) > TAB_MOUSE_CLICK_MOVE_CANCEL_PX) return;
-    suppressNextSyntheticClick(180);
+    suppressNextSyntheticClick('mouse', 180);
     selectTab(mouseState.sessionName);
   }, [selectTab, suppressNextSyntheticClick]);
 
@@ -778,7 +819,7 @@ function SessionTabsControlled({ sessions, activeSession, idleAlerts, p2pSession
                 role="tab"
                 aria-selected={isActive}
                 onClick={() => {
-                  if (suppressNextClickRef.current) {
+                  if (suppressClickReasonRef.current !== null) {
                     clearSuppressNextClick();
                     return;
                   }
