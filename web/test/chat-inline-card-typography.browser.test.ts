@@ -24,11 +24,30 @@ const TEST_HTML = `<!doctype html>
 </body>
 </html>`;
 
+function resolveChromiumExecutable(chromiumPkg: typeof import('playwright').chromium): string | null {
+  const override = process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH;
+  if (override && existsSync(override)) return override;
+  const bundled = chromiumPkg.executablePath();
+  if (existsSync(bundled)) return bundled;
+  if (process.platform === 'darwin') {
+    const systemChrome = '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
+    if (existsSync(systemChrome)) return systemChrome;
+  }
+  if (process.platform === 'linux') {
+    for (const candidate of ['/usr/bin/google-chrome', '/usr/bin/chromium', '/usr/bin/chromium-browser', '/snap/bin/chromium']) {
+      if (existsSync(candidate)) return candidate;
+    }
+  }
+  return null;
+}
+
 describe('Chat inline card typography follows Aa preference in Chromium', () => {
-  it('aligns task-pair, collab, ask-question, delegation, cron, quote, and todo cards <= prose size across 11px/14px/18px and iOS/Android hosts', { timeout: 40000 }, async () => {
+  it('aligns task-pair, collab, ask-question, delegation, cron, quote, and todo cards <= prose size across 10px-20px and iOS/Android hosts', { timeout: 45000 }, async (ctx) => {
     const require = createRequire(import.meta.url);
     const { chromium } = require('playwright') as typeof import('playwright');
-    if (!existsSync(chromium.executablePath())) {
+    const executablePath = resolveChromiumExecutable(chromium);
+    if (!executablePath) {
+      ctx.skip();
       return;
     }
 
@@ -41,9 +60,24 @@ describe('Chat inline card typography follows Aa preference in Chromium', () => 
     const zhJson = JSON.parse(readFileSync(resolve(webDir, 'src/i18n/locales/zh-CN.json'), 'utf8'));
 
     const collabCardPath = resolve(webDir, 'src/components/CollabMessageCard.tsx');
+    const chatMarkdownPath = resolve(webDir, 'src/components/ChatMarkdown.tsx');
     const taskPairCardPath = resolve(webDir, 'src/components/TaskPairEventChip.tsx');
     const delegationCardPath = resolve(webDir, 'src/components/DelegationProtocolCard.tsx');
     const collabParserPath = resolve(sharedDir, 'cross-server-collab-markers.ts');
+
+    const richMarkdownSample = [
+      '# Heading 1',
+      '',
+      '## Heading 2',
+      '',
+      '### Heading 3',
+      '',
+      '**跨机协作正文** 与行内代码 `code_token_here` 测试。',
+      '',
+      '| 列 A | 列 B |',
+      '| --- | --- |',
+      '| 值 1 | 值 2 |',
+    ].join('\n');
 
     const inboundText = buildCollabInboundMessageText({
       messageId: 'msg_typo_1',
@@ -56,7 +90,7 @@ describe('Chat inline card typography follows Aa preference in Chromium', () => 
       toServerId: 'srv_local_1',
       toSession: 'deck_imcodes_w1',
       toProject: 'imcodes',
-      body: '**跨机协作正文**\n\n这里是普通列表与行内代码 `code_token_here` 测试。',
+      body: richMarkdownSample,
       createdAt: 1,
       expiresAt: 2,
     });
@@ -66,11 +100,12 @@ describe('Chat inline card typography follows Aa preference in Chromium', () => 
         contents: `
           import { h, render } from 'preact';
           import { CollabMessageCard } from ${JSON.stringify(collabCardPath)};
+          import { ChatMarkdown } from ${JSON.stringify(chatMarkdownPath)};
           import { TaskPairEventChip } from ${JSON.stringify(taskPairCardPath)};
           import { DelegationSenderCardView, DelegationReplyInstructionCardView } from ${JSON.stringify(delegationCardPath)};
           import { parseCollabInboundMessage } from ${JSON.stringify(collabParserPath)};
 
-          window.__mountTypographyHarness = (rawCollabText) => {
+          window.__mountTypographyHarness = (rawCollabText, richMd) => {
             const parsedCollab = parseCollabInboundMessage(rawCollabText);
             const root = document.getElementById('root');
             const taskPairPayload = {
@@ -97,9 +132,7 @@ describe('Chat inline card typography follows Aa preference in Chromium', () => 
 
             const renderCards = (testPrefix) => [
               h('div', { class: 'chat-event chat-assistant', 'data-testid': testPrefix + '-prose-assistant' },
-                h('div', { class: 'chat-rich-text' },
-                  h('p', null, '普通助手正文文本 ', h('code', { class: 'chat-inline-code' }, 'inline_var')),
-                ),
+                h(ChatMarkdown, { text: richMd }),
               ),
               h('div', { class: 'chat-event chat-user chat-user-origin-user', 'data-testid': testPrefix + '-prose-user' },
                 h('div', { class: 'chat-user-message-fold' },
@@ -190,7 +223,7 @@ describe('Chat inline card typography follows Aa preference in Chromium', () => 
                 h('details', { class: 'delegation-reply-card-findings', open: true },
                   h('summary', null, '发现摘要'),
                   h('div', { class: 'delegation-reply-card-body' },
-                    h('div', { class: 'chat-rich-text' }, h('p', null, '委托回复正文')),
+                    h(ChatMarkdown, { text: richMd }),
                   ),
                 ),
               ),
@@ -199,6 +232,10 @@ describe('Chat inline card typography follows Aa preference in Chromium', () => 
                 h('div', { class: 'peer-audit-result-objective' }, '互审目标'),
                 h('div', { class: 'peer-audit-result-verdict-row' },
                   h('span', { class: 'peer-audit-result-outcome peer-audit-result-outcome--pass' }, 'PASS'),
+                ),
+                h('details', { open: true },
+                  h('summary', null, '发现预览'),
+                  h(ChatMarkdown, { text: richMd }),
                 ),
               ),
               h('section', { class: 'chat-cron-run', 'data-testid': testPrefix + '-cron' },
@@ -310,15 +347,15 @@ describe('Chat inline card typography follows Aa preference in Chromium', () => 
     });
 
     const js = compiled.outputFiles[0]!.text;
-    const browser = await chromium.launch({ headless: true });
+    const browser = await chromium.launch({ executablePath, headless: true });
     try {
       const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
       await page.setContent(TEST_HTML);
       await page.addStyleTag({ content: css });
       await page.addScriptTag({ content: js });
-      await page.evaluate((txt) => {
-        (window as unknown as { __mountTypographyHarness: (t: string) => void }).__mountTypographyHarness(txt);
-      }, inboundText);
+      await page.evaluate(({ txt, md }) => {
+        (window as unknown as { __mountTypographyHarness: (t: string, m: string) => void }).__mountTypographyHarness(txt, md);
+      }, { txt: inboundText, md: richMarkdownSample });
 
       // Expand TaskPairEventChip and CollabMessageCard details so every internal region is rendered and measured
       await page.click('#main-chat-view .task-pair-card-toggle');
@@ -355,7 +392,8 @@ describe('Chat inline card typography follows Aa preference in Chromium', () => 
           const weight = (el: Element | null) => el ? Number.parseFloat(getComputedStyle(el).fontWeight) : Number.NaN;
           const root = document.getElementById('main-chat-view')!;
 
-          const proseAssistant = root.querySelector('[data-testid="main-prose-assistant"] .chat-rich-text');
+          const proseAssistant = root.querySelector('[data-testid="main-prose-assistant"] .chat-rich-text p');
+          const proseH1 = root.querySelector('[data-testid="main-prose-assistant"] h1.chat-heading');
           const proseUser = root.querySelector('[data-testid="main-prose-user"] .chat-user-message-fold-content');
 
           const tpStrong = root.querySelector('.task-pair-event-card .task-pair-chip-task strong');
@@ -373,6 +411,12 @@ describe('Chat inline card typography follows Aa preference in Chromium', () => 
 
           const collabBody = root.querySelector('.chat-collab-card-body');
           const collabRichText = root.querySelector('.chat-collab-card-body .chat-rich-text');
+          const collabH1 = root.querySelector('.chat-collab-card-body h1.chat-heading');
+          const collabH2 = root.querySelector('.chat-collab-card-body h2.chat-heading');
+          const collabH3 = root.querySelector('.chat-collab-card-body h3.chat-heading');
+          const collabTable = root.querySelector('.chat-collab-card-body .chat-table');
+          const collabTableTh = root.querySelector('.chat-collab-card-body .chat-table th');
+          const collabTableTd = root.querySelector('.chat-collab-card-body .chat-table td');
           const collabStrong = root.querySelector('.chat-collab-card-body strong');
           const collabInlineCode = root.querySelector('.chat-collab-card-body .chat-inline-code');
           const collabBadge = root.querySelector('.chat-collab-card-badge');
@@ -395,9 +439,15 @@ describe('Chat inline card typography follows Aa preference in Chromium', () => 
           const delegationReplyStrong = root.querySelector('[data-testid="main-delegation-reply"] .delegation-reply-card-head strong');
           const delegationReplyObj = root.querySelector('[data-testid="main-delegation-reply"] .delegation-reply-card-objective');
           const delegationReplyRich = root.querySelector('[data-testid="main-delegation-reply"] .chat-rich-text');
+          const delegationReplyH1 = root.querySelector('[data-testid="main-delegation-reply"] h1.chat-heading');
+          const delegationReplyTh = root.querySelector('[data-testid="main-delegation-reply"] .chat-table th');
+          const delegationReplyTd = root.querySelector('[data-testid="main-delegation-reply"] .chat-table td');
           const delegationReplySummary = root.querySelector('[data-testid="main-delegation-reply"] .delegation-reply-card-findings > summary');
           const delegationProtoPre = root.querySelector('.delegation-protocol-card-raw pre');
           const peerAuditStrong = root.querySelector('[data-testid="main-peer-audit"] > strong');
+          const peerAuditH1 = root.querySelector('[data-testid="main-peer-audit"] h1.chat-heading');
+          const peerAuditTh = root.querySelector('[data-testid="main-peer-audit"] .chat-table th');
+          const peerAuditTd = root.querySelector('[data-testid="main-peer-audit"] .chat-table td');
           const cronTitle = root.querySelector('[data-testid="main-cron"] .chat-cron-run-title');
           const cronChip = root.querySelector('[data-testid="main-cron"] .chat-cron-run-chip');
           const quoteToggle = root.querySelector('.chat-user-quote-toggle');
@@ -413,6 +463,7 @@ describe('Chat inline card typography follows Aa preference in Chromium', () => 
 
           return {
             proseAssistantPx: px(proseAssistant),
+            proseH1Px: px(proseH1),
             proseUserPx: px(proseUser),
             tpStrongPx: px(tpStrong),
             tpStrongWeight: weight(tpStrong),
@@ -421,6 +472,7 @@ describe('Chat inline card typography follows Aa preference in Chromium', () => 
             tpPayloadFamily: fam(tpPayloadPre),
             collabBodyPx: px(collabBody),
             collabRichPx: px(collabRichText),
+            collabH1Weight: weight(collabH1),
             collabStrongWeight: weight(collabStrong),
             collabInlineCodePx: px(collabInlineCode),
             collabRawFamily: fam(collabRaw),
@@ -448,6 +500,12 @@ describe('Chat inline card typography follows Aa preference in Chromium', () => 
               tpCollapseBtn: px(tpCollapseBtn),
               collabBody: px(collabBody),
               collabRichText: px(collabRichText),
+              collabH1: px(collabH1),
+              collabH2: px(collabH2),
+              collabH3: px(collabH3),
+              collabTable: px(collabTable),
+              collabTableTh: px(collabTableTh),
+              collabTableTd: px(collabTableTd),
               collabStrong: px(collabStrong),
               collabInlineCode: px(collabInlineCode),
               collabBadge: px(collabBadge),
@@ -468,9 +526,15 @@ describe('Chat inline card typography follows Aa preference in Chromium', () => 
               delegationReplyStrong: px(delegationReplyStrong),
               delegationReplyObj: px(delegationReplyObj),
               delegationReplyRich: px(delegationReplyRich),
+              delegationReplyH1: px(delegationReplyH1),
+              delegationReplyTh: px(delegationReplyTh),
+              delegationReplyTd: px(delegationReplyTd),
               delegationReplySummary: px(delegationReplySummary),
               delegationProtoPre: px(delegationProtoPre),
               peerAuditStrong: px(peerAuditStrong),
+              peerAuditH1: px(peerAuditH1),
+              peerAuditTh: px(peerAuditTh),
+              peerAuditTd: px(peerAuditTd),
               cronTitle: px(cronTitle),
               cronChip: px(cronChip),
               quoteToggle: px(quoteToggle),
@@ -482,15 +546,17 @@ describe('Chat inline card typography follows Aa preference in Chromium', () => 
           };
         });
 
-        // Ordinary prose matches requested Aa size
+        // Ordinary prose matches requested Aa size and preserves Markdown heading hierarchy
         expect(metrics.proseAssistantPx, `${scenario.label} assistant prose`).toBe(scenario.chatSize);
+        expect(metrics.proseH1Px, `${scenario.label} ordinary prose h1 preserves 1.3em`).toBeGreaterThan(metrics.proseAssistantPx);
         expect(metrics.proseUserPx, `${scenario.label} user prose`).toBe(scenario.chatSize);
 
-        // Task-pair title and Collab body match ordinary prose exactly, with bold retained on task-pair & collab titles
+        // Task-pair title and Collab body match ordinary prose exactly, with bold retained on titles/headings
         expect(metrics.tpStrongPx, `${scenario.label} tpStrongPx`).toBe(metrics.proseAssistantPx);
         expect(metrics.tpStrongWeight, `${scenario.label} tpStrongWeight`).toBeGreaterThanOrEqual(600);
         expect(metrics.collabBodyPx, `${scenario.label} collabBodyPx`).toBe(metrics.proseAssistantPx);
         expect(metrics.collabRichPx, `${scenario.label} collabRichPx`).toBe(metrics.proseAssistantPx);
+        expect(metrics.collabH1Weight, `${scenario.label} collabH1Weight`).toBeGreaterThanOrEqual(600);
         expect(metrics.collabStrongWeight, `${scenario.label} collabStrongWeight`).toBeGreaterThanOrEqual(600);
 
         // Every inline card element across every card family is strictly <= prose font-size

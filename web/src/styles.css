@@ -31252,6 +31252,7 @@ html[data-native-platform="android"] .subcard-bar-mobile-expanded .subcard {
 .chat-view:not(.chat-view-preview) .delegation-claim-execution code,
 .chat-view:not(.chat-view-preview) .delegation-protocol-card-field code,
 .chat-view:not(.chat-view-preview) .delegation-protocol-card-raw pre,
+.chat-view:not(.chat-view-preview) :is(.chat-collab-card, .delegation-reply-card, .peer-audit-result-card) code,
 .chat-view:not(.chat-view-preview) .expandable-task-objective-toggle,
 .chat-view:not(.chat-view-preview) .expandable-task-objective-activate,
 .chat-view:not(.chat-view-preview) .chat-collab-card-detail-row code {
@@ -31454,8 +31455,17 @@ html[data-native-platform="android"] .subcard-bar-mobile-expanded .subcard {
 .chat-view:not(.chat-view-preview) .chat-collab-card-body {
   font-size: var(--imcodes-chat-font-size, 14px);
 }
-.chat-view:not(.chat-view-preview) .chat-collab-card-body .chat-rich-text {
+.chat-view:not(.chat-view-preview) :is(.chat-collab-card, .delegation-reply-card, .peer-audit-result-card, .task-pair-event-card, .ask-question-timeline-card) .chat-rich-text {
   font-size: inherit;
+}
+.chat-view:not(.chat-view-preview) :is(.chat-collab-card, .delegation-reply-card, .peer-audit-result-card, .task-pair-event-card, .ask-question-timeline-card) :is(.chat-heading, h1, h2, h3, h4, h5, h6) {
+  font-size: inherit;
+}
+.chat-view:not(.chat-view-preview) :is(.chat-collab-card, .delegation-reply-card, .peer-audit-result-card, .task-pair-event-card, .ask-question-timeline-card) :is(.chat-table, .chat-table th, .chat-table td) {
+  font-size: inherit;
+}
+.chat-view:not(.chat-view-preview) :is(.chat-collab-card, .delegation-reply-card, .peer-audit-result-card, .task-pair-event-card, .ask-question-timeline-card) .katex {
+  font-size: 1em;
 }
 /* Inline ask-question timeline cards (leaving external modal dialogs untouched). */
 .chat-view:not(.chat-view-preview) .ask-question-timeline-card .ask-question-timeline-question,
@@ -31507,10 +31517,6 @@ html[data-native-platform="android"] .subcard-bar-mobile-expanded .subcard {
 .chat-view:not(.chat-view-preview) .agent-todos-count,
 .chat-view:not(.chat-view-preview) .agent-todos-chevron {
   font-size: max(8px, calc(var(--imcodes-chat-font-size, 14px) - 2px));
-}
-.chat-view:not(.chat-view-preview) .delegation-reply-card .chat-rich-text,
-.chat-view:not(.chat-view-preview) .peer-audit-result-card .chat-rich-text {
-  font-size: inherit;
 }
 .chat-view:not(.chat-view-preview) .delegation-reply-card-kicker,
 .chat-view:not(.chat-view-preview) .delegation-reply-card-head .delegation-reply-verdict,

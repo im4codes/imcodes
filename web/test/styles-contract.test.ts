@@ -3360,8 +3360,9 @@ describe('styles.css regression contracts', () => {
     expect(cssWithoutComments).toMatch(/\.chat-view:not\(\.chat-view-preview\)\s+\[class\*="task-pair-"\][\s\S]*?font-family:\s*var\(--imcodes-chat-font-family,/);
     expect(cssWithoutComments).toMatch(/\.chat-view:not\(\.chat-view-preview\)\s+\.task-pair-event-card\s+\.task-pair-chip-task\s+strong\s*\{[^}]*font-size:\s*var\(--imcodes-chat-font-size,\s*14px\);[^}]*font-weight:\s*700;/s);
     expect(cssWithoutComments).toMatch(/\.chat-view:not\(\.chat-view-preview\)\s+\.chat-collab-card-body\s*\{[^}]*font-size:\s*var\(--imcodes-chat-font-size,\s*14px\);/s);
-    expect(cssWithoutComments).toMatch(/\.chat-view:not\(\.chat-view-preview\)\s+\.chat-collab-card-body\s+\.chat-rich-text\s*\{[^}]*font-size:\s*inherit;/s);
+    expect(cssWithoutComments).toMatch(/\.chat-view:not\(\.chat-view-preview\)\s+:is\(\.chat-collab-card,\s*\.delegation-reply-card,\s*\.peer-audit-result-card,\s*\.task-pair-event-card,\s*\.ask-question-timeline-card\)\s+\.chat-rich-text\s*\{[^}]*font-size:\s*inherit;/s);
+    expect(cssWithoutComments).toMatch(/\.chat-view:not\(\.chat-view-preview\)\s+:is\(\.chat-collab-card,\s*\.delegation-reply-card,\s*\.peer-audit-result-card,\s*\.task-pair-event-card,\s*\.ask-question-timeline-card\)\s+:is\(\.chat-heading,\s*h1,\s*h2,\s*h3,\s*h4,\s*h5,\s*h6\)\s*\{[^}]*font-size:\s*inherit;/s);
+    expect(cssWithoutComments).toMatch(/\.chat-view:not\(\.chat-view-preview\)\s+:is\(\.chat-collab-card,\s*\.delegation-reply-card,\s*\.peer-audit-result-card,\s*\.task-pair-event-card,\s*\.ask-question-timeline-card\)\s+:is\(\.chat-table,\s*\.chat-table th,\s*\.chat-table td\)\s*\{[^}]*font-size:\s*inherit;/s);
     expect(cssWithoutComments).toMatch(/\.chat-view:not\(\.chat-view-preview\)\s+\.ask-question-timeline-card\s+\.ask-question-timeline-question[\s\S]*?font-size:\s*var\(--imcodes-chat-font-size,\s*14px\);/);
-    expect(cssWithoutComments).toMatch(/\.chat-view:not\(\.chat-view-preview\)\s+\.delegation-reply-card\s+\.chat-rich-text[\s\S]*?font-size:\s*inherit;/);
   });
 });
