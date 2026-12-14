@@ -3204,4 +3204,132 @@ describe('cross-server collaboration routes and guards', () => {
     expect(mfRes.status).toBe(403);
     expect(await mfRes.json()).toMatchObject({ error: COLLAB_ERRORS.TARGET_SHARED_BLOCKED });
   });
+
+  it('handles 101st task SQL lookup, non-owning pod routingHint vs genuine offline, duplicate server candidates, and full 550-char liveSummary', async () => {
+    const now = Date.now();
+    const { serverId: srvSelf, token: tokSelf } = await registerServer('srv-pod-a', 'pod-a', { status: 'online', last_heartbeat_at: now });
+    const { serverId: srvRemoteOnline } = await registerServer('srv-pod-b', 'pod-b', { status: 'online', last_heartbeat_at: now });
+    const { serverId: srvDup1 } = await registerServer('srv-dup-1', 'worker-dup', { status: 'online', last_heartbeat_at: now });
+    const { serverId: srvDup2 } = await registerServer('srv-dup-2', 'worker-dup', { status: 'online', last_heartbeat_at: now });
+    const { serverId: srvDupShared } = await registerServer('srv-dup-shared', 'worker-partial', { status: 'online', last_heartbeat_at: now });
+    const { serverId: srvDupPrivate } = await registerServer('srv-dup-priv', 'worker-partial', { status: 'online', last_heartbeat_at: now });
+    ctx.serverShares.push({ server_id: srvDupShared, expires_at: null });
+
+    // Seed 105 newer tasks on srvSelf and the 101st+ older task on srvRemoteOnline:
+    for (let i = 0; i < 105; i += 1) {
+      ctx.globalTaskPairSummaries.push({
+        server_id: srvSelf,
+        task_id: `tsk_newer_${i}`,
+        project_name: 'proj',
+        brain_session: 'deck_a_brain',
+        brain_label: 'A',
+        title: `Newer ${i}`,
+        status: 'working',
+        round: 1,
+        checklist_total: 0,
+        checklist_implemented: 0,
+        checklist_audited: 0,
+        needs_attention: 0,
+        updated_at: now - i,
+      });
+    }
+    ctx.globalTaskPairSummaries.push({
+      server_id: srvRemoteOnline,
+      task_id: 'tsk_older_106',
+      project_name: 'proj',
+      brain_session: 'deck_b_brain',
+      brain_label: 'B',
+      title: 'Older 106',
+      status: 'working',
+      round: 1,
+      checklist_total: 0,
+      checklist_implemented: 0,
+      checklist_audited: 0,
+      live_summary: 'Offline summary on Pod B',
+      needs_attention: 0,
+      updated_at: now - 500_000,
+    });
+
+    // 1. 101st+ older task is found directly in SQL and returns routingHint when target is online on another pod:
+    const nonOwningRes = await app.request('/api/collab/task?taskId=tsk_older_106', {
+      headers: daemonHeaders(srvSelf, tokSelf),
+    });
+    expect(nonOwningRes.status).toBe(200);
+    expect(await nonOwningRes.json()).toMatchObject({
+      ok: true,
+      routingHint: { serverId: srvRemoteOnline, serverName: 'pod-b' },
+      task: {
+        serverId: srvRemoteOnline,
+        taskId: 'tsk_older_106',
+        offlineFallback: true,
+        fallbackReason: 'pod_reroute_required',
+      },
+    });
+
+    // When no snapshot row exists yet on Pod A and server=pod-b is online on another pod without serverId=srv-pod-b,
+    // 503 still carries routingHint so the client can retry once with ?serverId=srv-pod-b:
+    const noRowRes = await app.request('/api/collab/task?taskId=tsk_live_only&server=pod-b', {
+      headers: daemonHeaders(srvSelf, tokSelf),
+    });
+    expect(noRowRes.status).toBe(503);
+    expect(await noRowRes.json()).toMatchObject({
+      error: COLLAB_ERRORS.TARGET_OFFLINE,
+      routingHint: { serverId: srvRemoteOnline, serverName: 'pod-b' },
+    });
+
+    // Once sticky serverId=srv-pod-b IS present and daemon WS is still absent, no routingHint loop is emitted:
+    const stickyOfflineRes = await app.request(`/api/collab/task?taskId=tsk_older_106&serverId=${srvRemoteOnline}`, {
+      headers: daemonHeaders(srvSelf, tokSelf),
+    });
+    expect(stickyOfflineRes.status).toBe(200);
+    const stickyBody = await stickyOfflineRes.json() as Record<string, unknown>;
+    expect(stickyBody.routingHint).toBeUndefined();
+    expect(stickyBody.task).toMatchObject({ offlineFallback: true, fallbackReason: 'target_offline' });
+
+    // 2. Duplicate private servers return 409 TARGET_AMBIGUOUS with eligible candidate names & IDs:
+    const dupServerRes = await app.request('/api/collab/task?taskId=tsk_any&server=worker-dup', {
+      headers: daemonHeaders(srvSelf, tokSelf),
+    });
+    expect(dupServerRes.status).toBe(409);
+    expect(await dupServerRes.json()).toMatchObject({
+      error: COLLAB_ERRORS.TARGET_AMBIGUOUS,
+      candidates: [
+        { name: `worker-dup (${srvDup1})`, serverId: srvDup1, serverName: 'worker-dup' },
+        { name: `worker-dup (${srvDup2})`, serverId: srvDup2, serverName: 'worker-dup' },
+      ],
+    });
+
+    // When one duplicate is shared and only one private remains, resolves cleanly to the eligible private server:
+    const partialConn = attachMockDaemon(srvDupPrivate);
+    const partialPromise = app.request('/api/collab/task?taskId=tsk_live_full&server=worker-partial', {
+      headers: daemonHeaders(srvSelf, tokSelf),
+    });
+    let partialReq: Record<string, unknown> | undefined;
+    await vi.waitFor(() => {
+      partialReq = partialConn.sent.find((f) => f.type === TASK_PAIR_BRIEF_MSG.REQUEST && f.taskId === 'tsk_live_full');
+      expect(partialReq).toBeDefined();
+    }, { timeout: 2_000 });
+    const tail550 = 'LIVE_SUMMARY_TAIL_550';
+    const fullLiveSummary = `${'S'.repeat(550 - tail550.length)}${tail550}`;
+    partialConn.emitRaw({
+      type: TASK_PAIR_BRIEF_MSG.RESPONSE,
+      requestId: partialReq!.requestId,
+      ok: true,
+      taskId: 'tsk_live_full',
+      title: 'Full Summary Check',
+      status: 'working',
+      round: 1,
+      brief: '# Brief',
+      liveSummary: fullLiveSummary,
+      checklist: { total: 0, implemented: 0, audited: 0 },
+      checklistItems: [],
+      updatedAt: now,
+    });
+    const partialRes = await partialPromise;
+    expect(partialRes.status).toBe(200);
+    const partialBody = await partialRes.json() as { task: Record<string, unknown> };
+    expect(partialBody.task.serverId).toBe(srvDupPrivate);
+    expect(partialBody.task.liveSummary).toBe(fullLiveSummary);
+    expect(partialBody.task.truncated).toBeUndefined();
+  });
 });

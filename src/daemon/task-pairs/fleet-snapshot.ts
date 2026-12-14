@@ -57,7 +57,7 @@ const EXPLICIT_FILE_TOOL_NAMES = new Set([
 ]);
 const FILE_TOOL_PATH_KEYS = ['file_path', 'filePath', 'target_file', 'TargetFile', 'Path', 'path', 'filename'] as const;
 
-function cleanParticipantAssistantText(raw: string): string | undefined {
+function cleanParticipantAssistantText(raw: string, maxChars?: number): string | undefined {
   if (!raw || !raw.trim()) return undefined;
   const stripped = stripTaskPairMarkersForDisplay(raw)
     .replace(/```[\s\S]*?```/g, ' ')
@@ -65,7 +65,7 @@ function cleanParticipantAssistantText(raw: string): string | undefined {
     .replace(/\s+/g, ' ')
     .trim();
   if (!stripped) return undefined;
-  return stripped.slice(0, LIVE_SUMMARY_MAX_CHARS);
+  return maxChars !== undefined ? stripped.slice(0, maxChars) : stripped;
 }
 
 function shortenPathForSummary(rawPath: string): string {
@@ -107,7 +107,7 @@ function extractTypedFileTarget(container: unknown): string | undefined {
   return undefined;
 }
 
-function formatParticipantToolCall(payload: Record<string, unknown>): string | undefined {
+function formatParticipantToolCall(payload: Record<string, unknown>, maxChars?: number): string | undefined {
   const rawTool = typeof payload.tool === 'string' ? payload.tool.trim().replace(/\s+/g, ' ') : '';
   if (!rawTool) return undefined;
   const detailObj = payload.detail && typeof payload.detail === 'object'
@@ -120,7 +120,7 @@ function formatParticipantToolCall(payload: Record<string, unknown>): string | u
       ?? extractTypedFileTarget(detailObj?.meta);
   }
   const text = safeTarget ? `${rawTool}: ${safeTarget}` : rawTool;
-  return text.slice(0, LIVE_SUMMARY_MAX_CHARS);
+  return maxChars !== undefined ? text.slice(0, maxChars) : text;
 }
 
 function readRecentParticipantEvents(sessionName: string, minTs: number): TimelineEvent[] {
@@ -227,6 +227,7 @@ function extractActiveParticipantProgress(
   liveness: StoredTaskPair['liveness'] | undefined,
   startedAt: number | undefined,
   project?: string,
+  maxChars?: number,
 ): string | undefined {
   if (state.status !== 'working' && state.status !== 'rework' && state.status !== 'in_audit') {
     return undefined;
@@ -245,14 +246,14 @@ function extractActiveParticipantProgress(
     if (event.type !== 'assistant.text') continue;
     if (event.payload?.streaming === true) continue;
     const raw = typeof event.payload?.text === 'string' ? event.payload.text : '';
-    const cleaned = cleanParticipantAssistantText(raw);
+    const cleaned = cleanParticipantAssistantText(raw, maxChars);
     if (cleaned) return cleaned;
   }
 
   for (let i = events.length - 1; i >= 0; i -= 1) {
     const event = events[i]!;
     if (event.type !== 'tool.call') continue;
-    const summary = formatParticipantToolCall(event.payload ?? {});
+    const summary = formatParticipantToolCall(event.payload ?? {}, maxChars);
     if (summary) return summary;
   }
 
@@ -287,33 +288,53 @@ function parseNonNegIntAttr(raw: string | undefined, fallback = 0): number {
   return Number.isFinite(parsed) && parsed >= 0 ? parsed : fallback;
 }
 
-function extractAuditProgressFromStore(
+export function extractAuditProgressFromStore(
   project: string,
   state: TaskPairState,
 ): { reworkCount: number; auditHistory: GlobalTaskAuditHistoryEntry[] } {
-  const history: GlobalTaskAuditHistoryEntry[] = [];
-  let reworkCount = 0;
+  let storeHistory: GlobalTaskAuditHistoryEntry[] = [];
+  let storeReworkCount = 0;
   try {
-    const events = getTaskPairStore().listEvents(project, state.taskId, 500);
-    // listEvents returns DESC; walk chronologically so history keeps oldest -> newest order.
-    for (let i = events.length - 1; i >= 0; i -= 1) {
-      const ev = events[i]!;
-      if (ev.unusual) continue;
-      if (ev.verb === 'REWORK' && (ev.effect === 'verdict' || ev.effect === 'reopened')) {
-        reworkCount += 1;
+    const store = getTaskPairStore() as {
+      getAuditProgress?: (p: string, id: string, limit?: number) => { reworkCount: number; auditHistory: GlobalTaskAuditHistoryEntry[] };
+      listEvents?: (p: string, id: string, limit?: number) => Array<{ verb: string; effect: string; attrs?: Record<string, string> }>;
+    };
+    if (typeof store.getAuditProgress === 'function') {
+      const progress = store.getAuditProgress(project, state.taskId, GLOBAL_TASK_AUDIT_HISTORY_MAX_ITEMS);
+      storeReworkCount = Math.max(0, Math.floor(Number(progress.reworkCount) || 0));
+      storeHistory = normalizeGlobalAuditHistory(progress.auditHistory, GLOBAL_TASK_AUDIT_HISTORY_MAX_ITEMS) ?? [];
+    } else if (typeof store.listEvents === 'function') {
+      const events = store.listEvents(project, state.taskId, 10_000);
+      const rawHistory: GlobalTaskAuditHistoryEntry[] = [];
+      for (let i = events.length - 1; i >= 0; i -= 1) {
+        const ev = events[i]!;
+        if (ev.verb === 'REWORK' && (ev.effect === 'verdict' || ev.effect === 'reopened')) {
+          storeReworkCount += 1;
+        }
+        if ((ev.verb === 'PASS' || ev.verb === 'REWORK') && ev.effect === 'verdict') {
+          rawHistory.push({
+            round: parseNonNegIntAttr(ev.attrs?.__round, 0),
+            verb: ev.verb,
+            p0: parseNonNegIntAttr(ev.attrs?.p0, 0),
+            p1: parseNonNegIntAttr(ev.attrs?.p1, 0),
+          });
+        }
       }
-      if ((ev.verb === 'PASS' || ev.verb === 'REWORK') && ev.effect === 'verdict') {
-        history.push({
-          round: parseNonNegIntAttr(ev.attrs?.__round, 0),
-          verb: ev.verb,
-          p0: parseNonNegIntAttr(ev.attrs?.p0, 0),
-          p1: parseNonNegIntAttr(ev.attrs?.p1, 0),
-        });
-      }
+      storeHistory = normalizeGlobalAuditHistory(rawHistory, GLOBAL_TASK_AUDIT_HISTORY_MAX_ITEMS) ?? [];
     }
   } catch {
     // Graceful fallback when store is mocked/unavailable.
   }
+
+  const stateReworkCount = typeof state.reworkCount === 'number' && Number.isFinite(state.reworkCount) && state.reworkCount >= 0
+    ? Math.floor(state.reworkCount)
+    : 0;
+  let reworkCount = Math.max(storeReworkCount, stateReworkCount);
+
+  const stateHistory = normalizeGlobalAuditHistory(state.auditHistory, GLOBAL_TASK_AUDIT_HISTORY_MAX_ITEMS) ?? [];
+  const history: GlobalTaskAuditHistoryEntry[] = storeHistory.length >= stateHistory.length
+    ? [...storeHistory]
+    : [...stateHistory];
 
   if (state.lastVerdict && isAppliedVerdict(state.lastVerdict.judgement)) {
     const last = history[history.length - 1];
@@ -334,6 +355,61 @@ function extractAuditProgressFromStore(
   }
   const boundedHistory = normalizeGlobalAuditHistory(history, GLOBAL_TASK_AUDIT_HISTORY_MAX_ITEMS) ?? [];
   return { reworkCount, auditHistory: boundedHistory };
+}
+
+function resolveTaskPairLiveSummary(
+  stored: StoredTaskPair,
+  options: { maxChars?: number; preferCompactAuditSummary: boolean },
+): string | undefined {
+  const { state, project } = stored;
+  const startedAt = validPositiveTs(state.startedAt) || undefined;
+  const verdictAppliesToLiveSummary = Boolean(
+    state.lastVerdict
+    && isAppliedVerdict(state.lastVerdict.judgement)
+    && (
+      state.status === 'passed'
+      || state.status === 'done'
+      || state.status === 'awaiting_audit'
+      || (state.status === 'rework' && state.lastVerdict.round === state.round)
+    ),
+  );
+  const blockedNote = state.blockedNote?.trim() || undefined;
+  let resolved: string | undefined = blockedNote;
+
+  if (!resolved && verdictAppliesToLiveSummary && state.lastVerdict) {
+    if (options.preferCompactAuditSummary) {
+      const compactAudit = buildGlobalTaskAuditSummary(state.lastVerdict, state.blocking);
+      const noticeText = state.lastVerdict.noticeText?.trim() || undefined;
+      resolved = compactAudit?.summary || noticeText;
+    } else {
+      const fullNotice = state.lastVerdict.fullNoticeText?.trim()
+        || state.lastVerdict.noticeText?.trim()
+        || undefined;
+      const compactAudit = buildGlobalTaskAuditSummary(state.lastVerdict, state.blocking);
+      resolved = fullNotice || compactAudit?.summary;
+    }
+  }
+
+  if (!resolved) {
+    resolved = extractActiveParticipantProgress(
+      state,
+      stored.liveness,
+      startedAt,
+      project,
+      options.maxChars,
+    );
+  }
+
+  if (!resolved) return undefined;
+  return options.maxChars !== undefined ? resolved.slice(0, options.maxChars) : resolved;
+}
+
+/**
+ * Extract the untruncated liveSummary for on-demand detail RPC (`collab_get_task` / `task_pair.brief_request`),
+ * sharing participant/window/status/priority selection with the compact fleet snapshot.
+ */
+export function extractFullTaskPairLiveSummary(stored: StoredTaskPair): string | undefined {
+  return resolveTaskPairLiveSummary(stored, { preferCompactAuditSummary: false });
 }
 
 export function toGlobalTaskFleetSnapshotPair(stored: StoredTaskPair): GlobalTaskFleetSnapshotPair {
@@ -358,27 +434,11 @@ export function toGlobalTaskFleetSnapshotPair(stored: StoredTaskPair): GlobalTas
   const auditorModel = sessionModel(state.auditor, state.auditorModel);
   const lastAudit = buildGlobalTaskAuditSummary(state.lastVerdict, state.blocking);
   const { reworkCount, auditHistory } = extractAuditProgressFromStore(project, state);
-  const appliedNoticeText = state.lastVerdict && isAppliedVerdict(state.lastVerdict.judgement)
-    ? state.lastVerdict.noticeText?.trim()
-    : undefined;
   const startedAt = validPositiveTs(state.startedAt) || undefined;
-  const verdictAppliesToLiveSummary = Boolean(
-    state.lastVerdict
-    && isAppliedVerdict(state.lastVerdict.judgement)
-    && (
-      state.status === 'passed'
-      || state.status === 'done'
-      || state.status === 'awaiting_audit'
-      || (state.status === 'rework' && state.lastVerdict.round === state.round)
-    ),
-  );
-  // Keep independent blockedNote and current-stage applied audit summary priority above live participant progress.
-  // Stale verdicts from earlier rounds (e.g. REWORK before a fresh READY_FOR_AUDIT or NEXT_ROUND) must not hide active progress.
-  const liveSummary = state.blockedNote?.trim()
-    || (verdictAppliesToLiveSummary ? lastAudit?.summary : undefined)
-    || (verdictAppliesToLiveSummary ? appliedNoticeText : undefined)
-    || extractActiveParticipantProgress(state, stored.liveness, startedAt, project)
-    || undefined;
+  const liveSummary = resolveTaskPairLiveSummary(stored, {
+    maxChars: LIVE_SUMMARY_MAX_CHARS,
+    preferCompactAuditSummary: true,
+  });
   const rawEndedAt = state.workspace?.endedAt;
   const endedAt = typeof rawEndedAt === 'number' && Number.isFinite(rawEndedAt) && rawEndedAt > 0
     ? rawEndedAt
@@ -416,7 +476,7 @@ export function toGlobalTaskFleetSnapshotPair(stored: StoredTaskPair): GlobalTas
     ...(executorModel ? { executorModel } : {}),
     ...(auditorModel ? { auditorModel } : {}),
     ...(state.auditor ? { auditor: state.auditor } : {}),
-    ...(liveSummary ? { liveSummary: liveSummary.slice(0, 240) } : {}),
+    ...(liveSummary ? { liveSummary } : {}),
     ...(lastAudit ? { lastAudit } : {}),
     ...(scheduling ? { scheduling } : {}),
     ...(startedAt !== undefined ? { startedAt } : {}),

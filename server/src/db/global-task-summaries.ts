@@ -818,7 +818,7 @@ export async function upsertGlobalTaskSummaryWithChange(
       CASE WHEN $25 = '' OR $25 = '__NULL__' THEN NULL ELSE $25 END,
       CASE WHEN $26 = '' OR $26 = '__NULL__' THEN NULL ELSE $26 END,
       CASE WHEN $28 = '' OR $28 = '__NULL__' THEN NULL ELSE $28 END,
-      CASE WHEN $29 >= 0 THEN $29 ELSE 0 END,
+      CASE WHEN $29 >= 0 THEN $29 ELSE NULL END,
       CASE WHEN $30 = '' OR $30 = '__NULL__' THEN NULL ELSE $30 END
     )
     ON CONFLICT (server_id, task_id) DO UPDATE SET

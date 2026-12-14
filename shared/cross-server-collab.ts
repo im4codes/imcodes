@@ -390,6 +390,11 @@ export interface CollabTaskSummary {
   matchesProject: boolean;
 }
 
+export interface CollabRoutingHint {
+  serverId: string;
+  serverName?: string;
+}
+
 export interface CollabTaskDetail {
   serverId: string;
   serverName: string;

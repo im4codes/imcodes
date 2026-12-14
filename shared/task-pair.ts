@@ -1,5 +1,10 @@
 import { SESSION_HISTORY_SUPERVISION_GUIDANCE } from './session-history.js';
-import type { GlobalTaskAuditSummary } from './global-task-mode.js';
+import {
+  GLOBAL_TASK_AUDIT_HISTORY_MAX_ITEMS,
+  normalizeGlobalAuditHistory,
+  type GlobalTaskAuditHistoryEntry,
+  type GlobalTaskAuditSummary,
+} from './global-task-mode.js';
 import { isTaskPairSuspended, type TaskPairScheduling } from './task-pair-suspension.js';
 import type { TaskPairTitleAccess, TaskPairTitleWireAccess } from './task-pair-title-access.js';
 /**
@@ -1646,6 +1651,10 @@ export interface TaskPairState {
    */
   blockingSource?: TaskPairBlockingSource;
   lastVerdict?: TaskPairLastVerdict;
+  /** Cumulative count of applied REWORK transitions across all rounds (persisted across event pruning). */
+  reworkCount?: number;
+  /** Latest applied PASS/REWORK rounds (capped to GLOBAL_TASK_AUDIT_HISTORY_MAX_ITEMS, persisted across event pruning). */
+  auditHistory?: GlobalTaskAuditHistoryEntry[];
   previousAuditors: string[];
   previousExecutors?: string[];
   /** Blocker / decision explanation episode generation. Monotonically advanced on genuine entry or context change. */
@@ -2481,6 +2490,9 @@ export function applyTaskPairMarker(
     pair.lastVerdict = undefined;
     pair.brainAcceptedAt = undefined;
     pair.integrationDismissedAt = undefined;
+    if (verb === 'REWORK') {
+      pair.reworkCount = (pair.reworkCount ?? 0) + 1;
+    }
     resetCaps(pair);
     intents.push({ kind: 'brain_reopen_notice', reason: attrs.note?.trim() || undefined });
     return done('reopened');
@@ -2923,6 +2935,19 @@ function applyVerdict(
     return;
   }
   removeFlag(pair, 'verdict_inconsistent');
+  const nextHistoryEntry: GlobalTaskAuditHistoryEntry = {
+    round: Math.max(0, Math.floor(Number(pair.round) || 0)),
+    verb,
+    p0: Math.max(0, Math.floor(Number(verdict.counts.P0) || 0)),
+    p1: Math.max(0, Math.floor(Number(verdict.counts.P1) || 0)),
+  };
+  pair.auditHistory = normalizeGlobalAuditHistory(
+    [...(pair.auditHistory ?? []), nextHistoryEntry],
+    GLOBAL_TASK_AUDIT_HISTORY_MAX_ITEMS,
+  );
+  if (verb === 'REWORK') {
+    pair.reworkCount = (pair.reworkCount ?? 0) + 1;
+  }
   if (verb === 'PASS') {
     const wasPassed = pair.status === 'passed';
     pair.status = 'passed';

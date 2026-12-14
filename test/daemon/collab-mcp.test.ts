@@ -2563,7 +2563,7 @@ describe('cross-server collaboration MCP tools and inbound delivery', () => {
     await client.callTool({ name: 'collab_list_tasks', arguments: { includeSelf: false } });
     expect(fetchMock.mock.calls[1]![0]).toContain('includeSelf=false');
 
-    // 2. collab_get_task without server resolves self via /tasks and routes ?serverId=srv-laptop:
+    // 2. collab_get_task without server goes directly to /task (never truncated by /tasks?limit=100) and follows routingHint once:
     const selfTaskRes = await client.callTool({ name: 'collab_get_task', arguments: { taskId: 'tsk_self_1' } });
     expect(selfTaskRes.isError).toBeFalsy();
     const selfParsed = JSON.parse((selfTaskRes.content as Array<{ text: string }>)[0]!.text);
@@ -2578,8 +2578,10 @@ describe('cross-server collaboration MCP tools and inbound delivery', () => {
         workspace: { kind: 'worktree', path: '/tmp/wt', base: 'abc', head: 'def' },
       },
     });
+    const listTasksCallsForSelf = fetchMock.mock.calls.filter((call) => String(call[0]).includes('/api/collab/tasks'));
+    expect(listTasksCallsForSelf).toHaveLength(2); // only the 2 explicit collab_list_tasks calls above, zero hidden /tasks pre-scan
     const getTaskCall = fetchMock.mock.calls.find((call) => String(call[0]).includes('/api/collab/task?'));
-    expect(String(getTaskCall?.[0])).toContain('serverId=srv-laptop');
+    expect(String(getTaskCall?.[0])).toContain('taskId=tsk_self_1');
 
     // 3. collab_get_task with server="mac-mini" resolves via /targets and routes ?serverId=srv-macmini:
     const remoteTaskRes = await client.callTool({ name: 'collab_get_task', arguments: { taskId: 'tsk_remote_1', server: 'mac-mini' } });
@@ -2613,5 +2615,186 @@ describe('cross-server collaboration MCP tools and inbound delivery', () => {
     expect(blockedFetch).not.toHaveBeenCalled();
     await pCli.close();
     await pSrv.close();
+  });
+
+  it('collab_get_task locates 101st task via routingHint retry (200 & 503), caps retries on offline, and includes duplicate server candidates', async () => {
+    const podAFetch = vi.fn(async (url: string) => {
+      const parsed = new URL(url);
+      if (parsed.pathname === '/api/collab/tasks') {
+        throw new Error('collab_get_task must not call /api/collab/tasks?limit=100');
+      }
+      if (parsed.pathname === '/api/collab/targets') {
+        const srv = parsed.searchParams.get('server');
+        if (srv === 'dup-worker') {
+          return new Response(JSON.stringify({
+            ok: true,
+            sameProjectOnly: false,
+            servers: [
+              { serverId: 'srv-dup-1', serverName: 'dup-worker', online: true, lastHeartbeatAt: 1, matchesProject: true, sessions: [] },
+              { serverId: 'srv-dup-2', serverName: 'dup-worker', online: true, lastHeartbeatAt: 1, matchesProject: true, sessions: [] },
+            ],
+          }), { status: 200, headers: { 'content-type': 'application/json' } });
+        }
+        return new Response(JSON.stringify({ ok: true, sameProjectOnly: false, servers: [] }), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      if (parsed.pathname === '/api/collab/task') {
+        const taskId = parsed.searchParams.get('taskId');
+        const serverId = parsed.searchParams.get('serverId');
+        // Case A: task #101 lives on Pod B -> Pod A returns 200 fallback with routingHint, retry with serverId=srv-pod-b returns live detail
+        if (taskId === 'tsk_older_101') {
+          if (serverId !== 'srv-pod-b') {
+            return new Response(JSON.stringify({
+              ok: true,
+              routingHint: { serverId: 'srv-pod-b', serverName: 'pod-b' },
+              task: {
+                serverId: 'srv-pod-b',
+                serverName: 'pod-b',
+                online: true,
+                isSelf: false,
+                taskId,
+                projectName: 'p',
+                brainSession: 'b',
+                brainLabel: 'B',
+                executorLabel: null,
+                auditorLabel: null,
+                executorModel: null,
+                auditorModel: null,
+                title: 'Older 101',
+                status: 'working',
+                round: 1,
+                reworkCount: 0,
+                flags: [],
+                needsAttention: false,
+                isTerminal: false,
+                offlineFallback: true,
+                fallbackReason: 'pod_reroute_required',
+                brief: null,
+                liveSummary: 'short',
+                blockedBy: null,
+                lastAudit: null,
+                p0Trend: { current: null, previous: null, delta: null, history: [] },
+                checklist: { total: 0, implemented: 0, audited: 0, items: [] },
+                workspace: null,
+                startedAt: null,
+                endedAt: null,
+                createdAt: 1,
+                updatedAt: 1,
+              },
+            }), { status: 200, headers: { 'content-type': 'application/json' } });
+          }
+          return new Response(JSON.stringify({
+            ok: true,
+            task: {
+              serverId: 'srv-pod-b',
+              serverName: 'pod-b',
+              online: true,
+              isSelf: false,
+              taskId,
+              projectName: 'p',
+              brainSession: 'b',
+              brainLabel: 'B',
+              executorLabel: null,
+              auditorLabel: null,
+              executorModel: null,
+              auditorModel: null,
+              title: 'Older 101',
+              status: 'working',
+              round: 1,
+              reworkCount: 0,
+              flags: [],
+              needsAttention: false,
+              isTerminal: false,
+              offlineFallback: false,
+              brief: 'FULL_101_BRIEF',
+              liveSummary: 'FULL_LIVE_SUMMARY',
+              blockedBy: null,
+              lastAudit: null,
+              p0Trend: { current: null, previous: null, delta: null, history: [] },
+              checklist: { total: 0, implemented: 0, audited: 0, items: [] },
+              workspace: null,
+              startedAt: null,
+              endedAt: null,
+              createdAt: 1,
+              updatedAt: 1,
+            },
+          }), { status: 200, headers: { 'content-type': 'application/json' } });
+        }
+        // Case B: no snapshot row yet on Pod A -> 503 with routingHint -> retry with serverId=srv-pod-c returns live detail
+        if (taskId === 'tsk_no_snapshot_on_pod_a') {
+          if (serverId !== 'srv-pod-c') {
+            return new Response(JSON.stringify({
+              error: 'collab_target_offline',
+              message: 'Target on another pod',
+              routingHint: { serverId: 'srv-pod-c', serverName: 'pod-c' },
+            }), { status: 503, headers: { 'content-type': 'application/json' } });
+          }
+          return new Response(JSON.stringify({
+            ok: true,
+            task: {
+              serverId: 'srv-pod-c',
+              serverName: 'pod-c',
+              online: true,
+              isSelf: false,
+              taskId,
+              projectName: 'p',
+              brainSession: 'b',
+              brainLabel: 'B',
+              executorLabel: null,
+              auditorLabel: null,
+              executorModel: null,
+              auditorModel: null,
+              title: 'Live only',
+              status: 'working',
+              round: 1,
+              reworkCount: 0,
+              flags: [],
+              needsAttention: false,
+              isTerminal: false,
+              offlineFallback: false,
+              brief: 'LIVE_ONLY_BRIEF',
+              liveSummary: null,
+              blockedBy: null,
+              lastAudit: null,
+              p0Trend: { current: null, previous: null, delta: null, history: [] },
+              checklist: { total: 0, implemented: 0, audited: 0, items: [] },
+              workspace: null,
+              startedAt: null,
+              endedAt: null,
+              createdAt: 1,
+              updatedAt: 1,
+            },
+          }), { status: 200, headers: { 'content-type': 'application/json' } });
+        }
+      }
+      return new Response(JSON.stringify({ error: 'unexpected' }), { status: 500 });
+    });
+
+    const { server, client } = await connectDynamicClient(
+      { sessionName: 'deck_laptop_brain', projectName: 'codedeck' },
+      {
+        collabDeps: {
+          clientDeps: {
+            loadCredential: async () => ({ serverUrl: 'https://app.example.invalid', serverId: 'srv-laptop', token: 'tok-src' }),
+            fetchImpl: podAFetch as unknown as typeof fetch,
+          },
+        },
+      },
+    );
+    await client.callTool({ name: 'mcp_tool_search', arguments: { query: 'group:collab' } });
+
+    const r101 = JSON.parse(((await client.callTool({ name: 'collab_get_task', arguments: { taskId: 'tsk_older_101' } })).content as Array<{ text: string }>)[0]!.text);
+    expect(r101.task).toMatchObject({ serverId: 'srv-pod-b', offlineFallback: false, brief: 'FULL_101_BRIEF' });
+
+    const r503 = JSON.parse(((await client.callTool({ name: 'collab_get_task', arguments: { taskId: 'tsk_no_snapshot_on_pod_a' } })).content as Array<{ text: string }>)[0]!.text);
+    expect(r503.task).toMatchObject({ serverId: 'srv-pod-c', offlineFallback: false, brief: 'LIVE_ONLY_BRIEF' });
+
+    const dupRes = await client.callTool({ name: 'collab_get_task', arguments: { taskId: 'tsk_any', server: 'dup-worker' } });
+    expect(dupRes.isError).toBe(true);
+    const dupText = (dupRes.content as Array<{ text: string }>)[0]!.text;
+    expect(dupText).toContain('srv-dup-1');
+    expect(dupText).toContain('srv-dup-2');
+
+    await client.close();
+    await server.close();
   });
 });

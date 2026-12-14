@@ -4,6 +4,9 @@ import { removeSession, upsertSession } from '../../../src/store/session-store.j
 import { TaskPairStore, setTaskPairStoreForTests, getTaskPairStore } from '../../../src/daemon/task-pairs/store.js';
 import { setTaskPairDeliveryDepsForTests } from '../../../src/daemon/task-pairs/delivery.js';
 import { TaskPairService, resetTaskPairTerminalStreamRecoveryForTests } from '../../../src/daemon/task-pairs/service.js';
+import { toGlobalTaskFleetSnapshotPair } from '../../../src/daemon/task-pairs/fleet-snapshot.js';
+import { timelineEmitter } from '../../../src/daemon/timeline-emitter.js';
+import { formatCollabTaskShortSummary } from '../../../shared/cross-server-collab.js';
 import { TASK_PAIR_BRIEF_ERROR, TASK_PAIR_BRIEF_MSG } from '../../../shared/task-pair-brief.js';
 
 const PROJECT = 'uibriefproj';
@@ -317,6 +320,87 @@ describe('TaskPairService.getPairBriefForUi', () => {
       expect(emitted.at(-1)?.payload.lastAudit).toBeNull();
     } finally {
       off();
+    }
+  });
+
+  it('preserves full 550-char liveSummary and accurate cumulative reworkCount across CHECK bursts via getPairBriefForUi', () => {
+    service.applyMarker({
+      project: PROJECT,
+      writer: BRAIN,
+      marker: {
+        verb: 'DISPATCH',
+        knownVerb: 'DISPATCH',
+        taskId: 'tsk_full_summary_and_burst',
+        attrs: { executor: EXEC, auditor: AUD, title: 'Full Summary And Burst' },
+        brief: '- [ ][ ] 1. Step 1',
+      },
+      source: 'mcp',
+      eventId: 'ev-fsb-dispatch',
+      suppressAutomaticBrief: true,
+    });
+
+    // Simulate 19 REWORK rounds (30 CHECKs before each) + trailing 50 CHECKs + active 550-char progress & blockedNote:
+    let evIdx = 0;
+    for (let r = 1; r <= 19; r += 1) {
+      service.applyMarker({
+        project: PROJECT,
+        writer: EXEC,
+        marker: { verb: 'READY_FOR_AUDIT', knownVerb: 'READY_FOR_AUDIT', taskId: 'tsk_full_summary_and_burst', attrs: { path: '/tmp/dir' } },
+        source: 'timeline',
+        eventId: `ev-fsb-ready-${r}`,
+      });
+      for (let c = 1; c <= 30; c += 1) {
+        evIdx += 1;
+        service.applyMarker({
+          project: PROJECT,
+          writer: EXEC,
+          marker: { verb: 'CHECK', knownVerb: 'CHECK', taskId: 'tsk_full_summary_and_burst', attrs: { box: 'implemented', items: '1', checked: c % 2 === 1 ? 'true' : 'false' } },
+          source: 'timeline',
+          eventId: `ev-fsb-chk-${evIdx}`,
+        });
+      }
+      service.applyMarker({
+        project: PROJECT,
+        writer: AUD,
+        marker: { verb: 'REWORK', knownVerb: 'REWORK', taskId: 'tsk_full_summary_and_burst', attrs: { blocking: 'P0', p0: String(20 - r), p1: '0' } },
+        source: 'timeline',
+        turnText: `Summary: Round ${r}\n<!-- IMCODES_TASK REWORK tsk_full_summary_and_burst blocking=P0 p0=${20 - r} p1=0 -->`,
+        eventId: `ev-fsb-rework-${r}`,
+      });
+    }
+
+    const tailProg = 'TAIL_PROGRESS_550_MARKER';
+    const longProgress = `${'X'.repeat(550 - tailProg.length)}${tailProg}`;
+    try {
+      timelineEmitter.emit(EXEC, 'assistant.text', { text: longProgress, streaming: false }, { ts: Date.now() + 10_000, eventId: 'ev-fsb-prog' });
+      const briefProg = service.getPairBriefForUi('tsk_full_summary_and_burst');
+      expect(briefProg.reworkCount).toBe(19);
+      expect(briefProg.auditHistory).toHaveLength(8);
+      expect(briefProg.auditHistory?.[7]).toEqual({ round: 19, verb: 'REWORK', p0: 1, p1: 0 });
+      expect(briefProg.liveSummary).toBe(longProgress);
+      expect(briefProg.liveSummary).toContain(tailProg);
+
+      const storedProg = getTaskPairStore().getPair(PROJECT, 'tsk_full_summary_and_burst')!;
+      const compactProg = formatCollabTaskShortSummary(toGlobalTaskFleetSnapshotPair(storedProg).liveSummary);
+      expect(compactProg?.length).toBe(140);
+
+      // Now add 550-char blockedNote and verify detail keeps full tail while list summary caps at 140 chars:
+      const tailBlocked = 'TAIL_BLOCKED_550_MARKER';
+      const longBlocked = `${'Y'.repeat(550 - tailBlocked.length)}${tailBlocked}`;
+      service.applyMarker({
+        project: PROJECT,
+        writer: EXEC,
+        marker: { verb: 'BLOCKED', knownVerb: 'BLOCKED', taskId: 'tsk_full_summary_and_burst', attrs: { note: longBlocked } },
+        source: 'timeline',
+        eventId: 'ev-fsb-blocked',
+      });
+      const briefBlocked = service.getPairBriefForUi('tsk_full_summary_and_burst');
+      expect(briefBlocked.liveSummary).toBe(longBlocked);
+      expect(briefBlocked.liveSummary).toContain(tailBlocked);
+      const storedBlocked = getTaskPairStore().getPair(PROJECT, 'tsk_full_summary_and_burst')!;
+      expect(formatCollabTaskShortSummary(toGlobalTaskFleetSnapshotPair(storedBlocked).liveSummary)?.length).toBe(140);
+    } finally {
+      timelineEmitter.forgetSession(EXEC);
     }
   });
 });

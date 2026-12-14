@@ -32,6 +32,11 @@ import {
 import { assertNotRealImcodesPathInTests } from '../../util/test-home-guard.js';
 import { imcodesStateDir } from '../../util/imcodes-state-dir.js';
 import { IMCODES_EXTERNAL_CLI_SENDER } from '../../../shared/imcodes-send.js';
+import {
+  GLOBAL_TASK_AUDIT_HISTORY_MAX_ITEMS,
+  normalizeGlobalAuditHistory,
+  type GlobalTaskAuditHistoryEntry,
+} from '../../../shared/global-task-mode.js';
 import { randomUUID } from 'node:crypto';
 
 const require = createRequire(import.meta.url);
@@ -1003,6 +1008,69 @@ export class TaskPairStore {
     const rows = this.#db.prepare('SELECT * FROM task_pair_events WHERE project = ? AND task_id = ? ORDER BY at DESC LIMIT ?')
       .all(project, taskId, limit) as Array<Record<string, unknown>>;
     return rows.map(eventFromRow);
+  }
+
+  /**
+   * Aggregate cumulative applied REWORK count (including Brain reopened-to-rework transitions)
+   * and the latest `historyLimit` applied PASS/REWORK verdicts in chronological order,
+   * filtering in SQL so bursts of non-audit events (e.g. CHECK updates) cannot crowd out verdicts.
+   */
+  getAuditProgress(
+    project: string,
+    taskId: string,
+    historyLimit = GLOBAL_TASK_AUDIT_HISTORY_MAX_ITEMS,
+  ): { reworkCount: number; auditHistory: GlobalTaskAuditHistoryEntry[] } {
+    const countRow = this.#db.prepare(
+      `SELECT COUNT(*) AS count
+       FROM task_pair_events
+       WHERE project = ? AND task_id = ?
+         AND verb = 'REWORK'
+         AND effect IN ('verdict', 'reopened')`,
+    ).get(project, taskId) as { count?: number | bigint } | undefined;
+    const reworkCount = Math.max(0, Number(countRow?.count ?? 0) || 0);
+
+    const safeLimit = Math.max(0, Math.floor(historyLimit));
+    if (safeLimit === 0) {
+      return { reworkCount, auditHistory: [] };
+    }
+    const rows = this.#db.prepare(
+      `SELECT verb, attrs_json
+       FROM task_pair_events
+       WHERE project = ? AND task_id = ?
+         AND verb IN ('PASS', 'REWORK')
+         AND effect = 'verdict'
+       ORDER BY at DESC, rowid DESC
+       LIMIT ?`,
+    ).all(project, taskId, safeLimit) as Array<{ verb: string; attrs_json: string }>;
+
+    const chronological: GlobalTaskAuditHistoryEntry[] = [];
+    for (let i = rows.length - 1; i >= 0; i -= 1) {
+      const row = rows[i]!;
+      const verb = row.verb === 'PASS' || row.verb === 'REWORK' ? row.verb : undefined;
+      if (!verb) continue;
+      let attrs: Record<string, string> = {};
+      try {
+        const parsed = JSON.parse(row.attrs_json);
+        if (parsed && typeof parsed === 'object') attrs = parsed as Record<string, string>;
+      } catch {
+        attrs = {};
+      }
+      const parseAttr = (raw: string | undefined): number => {
+        if (typeof raw !== 'string' || !raw.trim()) return 0;
+        const n = Number.parseInt(raw, 10);
+        return Number.isFinite(n) && n >= 0 ? n : 0;
+      };
+      chronological.push({
+        round: parseAttr(attrs.__round),
+        verb,
+        p0: parseAttr(attrs.p0),
+        p1: parseAttr(attrs.p1),
+      });
+    }
+    return {
+      reworkCount,
+      auditHistory: normalizeGlobalAuditHistory(chronological, safeLimit) ?? [],
+    };
   }
 
   /**

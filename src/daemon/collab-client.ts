@@ -8,6 +8,7 @@ import {
   type CollabHistorySummaryItem,
   type CollabHistoryToolEvent,
   type CollabPendingCursor,
+  type CollabRoutingHint,
   type CollabSelfServerSummary,
   type CollabSendOutcome,
   type CollabTargetServer,
@@ -22,14 +23,16 @@ const DEFAULT_COLLAB_HTTP_TIMEOUT_MS = 15_000;
 export class CollabClientError extends Error {
   readonly code: string;
   readonly httpStatus?: number;
-  readonly candidates?: Array<{ name: string; projectName?: string; projectDir?: string }>;
+  readonly candidates?: Array<{ name: string; serverId?: string; serverName?: string; projectName?: string; projectDir?: string }>;
+  readonly routingHint?: CollabRoutingHint;
 
   constructor(
     code: string,
     message: string,
     extra?: {
       httpStatus?: number;
-      candidates?: Array<{ name: string; projectName?: string; projectDir?: string }>;
+      candidates?: Array<{ name: string; serverId?: string; serverName?: string; projectName?: string; projectDir?: string }>;
+      routingHint?: CollabRoutingHint;
     },
   ) {
     super(message);
@@ -37,6 +40,7 @@ export class CollabClientError extends Error {
     this.code = code;
     this.httpStatus = extra?.httpStatus;
     this.candidates = extra?.candidates;
+    this.routingHint = extra?.routingHint;
   }
 }
 
@@ -185,11 +189,22 @@ async function parseCollabJsonResponse<T>(res: Response): Promise<T> {
       ? parsed.message
       : `Collab request failed with HTTP ${res.status}`;
     const candidates = Array.isArray(parsed?.candidates)
-      ? parsed.candidates.filter((c): c is { name: string; projectName?: string; projectDir?: string } =>
+      ? parsed.candidates.filter((c): c is { name: string; serverId?: string; serverName?: string; projectName?: string; projectDir?: string } =>
           Boolean(c && typeof c === 'object' && typeof (c as { name?: unknown }).name === 'string'),
         )
       : undefined;
-    throw new CollabClientError(code, message, { httpStatus: res.status, candidates });
+    const rawHint = parsed?.routingHint;
+    const routingHint: CollabRoutingHint | undefined = rawHint && typeof rawHint === 'object' && !Array.isArray(rawHint)
+      && typeof (rawHint as { serverId?: unknown }).serverId === 'string'
+      && (rawHint as { serverId: string }).serverId.trim()
+      ? {
+          serverId: (rawHint as { serverId: string }).serverId.trim(),
+          ...(typeof (rawHint as { serverName?: unknown }).serverName === 'string'
+            ? { serverName: (rawHint as { serverName: string }).serverName }
+            : {}),
+        }
+      : undefined;
+    throw new CollabClientError(code, message, { httpStatus: res.status, candidates, routingHint });
   }
   if (!parsed) {
     throw new CollabClientError(COLLAB_ERRORS.INVALID_REQUEST, 'Malformed response from collab server', {
@@ -329,57 +344,35 @@ export async function collabGetTask(
     stickyServerId = creds.serverId;
   }
 
-  if (!explicitTargetId && !stickyServerId) {
+  if (!explicitTargetId && !stickyServerId && serverRef) {
     try {
-      if (serverRef) {
-        const targetLookup = await collabListTargets(
+      const targetLookup = await collabListTargets(
+        {
+          sameProjectOnly: false,
+          includeOffline: true,
+          server: serverRef,
+        },
+        deps,
+      );
+      const exactIdMatch = targetLookup.servers.filter((s) => s.serverId === serverRef);
+      const matched = exactIdMatch.length > 0
+        ? exactIdMatch
+        : targetLookup.servers.filter((s) => s.serverName.trim().toLowerCase() === serverRef.toLowerCase());
+      if (matched.length === 1) {
+        stickyServerId = matched[0]!.serverId;
+      } else if (matched.length > 1) {
+        throw new CollabClientError(
+          COLLAB_ERRORS.TARGET_AMBIGUOUS,
+          `Multiple servers named "${serverRef}"; specify exact serverId`,
           {
-            sameProjectOnly: false,
-            includeOffline: true,
-            server: serverRef,
+            httpStatus: 409,
+            candidates: matched.map((s) => ({
+              name: `${s.serverName} (${s.serverId})`,
+              serverId: s.serverId,
+              serverName: s.serverName,
+            })),
           },
-          deps,
         );
-        const exactIdMatch = targetLookup.servers.filter((s) => s.serverId === serverRef);
-        const matched = exactIdMatch.length > 0
-          ? exactIdMatch
-          : targetLookup.servers.filter((s) => s.serverName.trim().toLowerCase() === serverRef.toLowerCase());
-        if (matched.length === 1) {
-          stickyServerId = matched[0]!.serverId;
-        } else if (matched.length > 1) {
-          throw new CollabClientError(
-            COLLAB_ERRORS.TARGET_AMBIGUOUS,
-            `Multiple servers named "${serverRef}"; specify exact serverId`,
-            { httpStatus: 409 },
-          );
-        } else {
-          // Server name may refer to the caller's own server (excluded by /targets): resolve via /tasks with includeSelf=true.
-          const selfOrTaskLookup = await collabListTasks(
-            { sameProjectOnly: false, taskStatus: 'all', includeSelf: true, server: serverRef, limit: COLLAB_LIMITS.MAX_TASK_LIMIT },
-            deps,
-          );
-          const uniqueIds = [...new Set(selfOrTaskLookup.tasks.map((t) => t.serverId))];
-          if (uniqueIds.length === 1) stickyServerId = uniqueIds[0]!;
-        }
-      } else {
-        const taskLookup = await collabListTasks(
-          { sameProjectOnly: false, taskStatus: 'all', includeSelf: true, limit: COLLAB_LIMITS.MAX_TASK_LIMIT },
-          deps,
-        );
-        const matched = taskLookup.tasks.filter((t) => t.taskId === taskId);
-        const uniqueServerIds = [...new Set(matched.map((t) => t.serverId))];
-        if (uniqueServerIds.length === 1) {
-          stickyServerId = uniqueServerIds[0]!;
-        } else if (uniqueServerIds.length > 1) {
-          throw new CollabClientError(
-            COLLAB_ERRORS.TARGET_AMBIGUOUS,
-            `Multiple servers contain task "${taskId}"; specify server`,
-            {
-              httpStatus: 409,
-              candidates: matched.map((t) => ({ name: `${t.serverName} (${t.serverId})`, projectName: t.projectName })),
-            },
-          );
-        }
       }
     } catch (err) {
       if (err instanceof CollabClientError && (
@@ -389,16 +382,38 @@ export async function collabGetTask(
       )) {
         throw err;
       }
-      // Fall through to authoritative /task server resolution.
+      // Fall through to authoritative /task server resolution (handles self server & taskId lookup).
     }
   }
 
-  const query = new URLSearchParams({ taskId });
-  if (stickyServerId) query.set('serverId', stickyServerId);
-  if (explicitTargetId) query.set('targetServerId', explicitTargetId);
-  if (serverRef) query.set('server', serverRef);
+  const fetchTaskOnce = async (currentStickyId: string): Promise<{ task?: CollabTaskDetail; routingHint?: CollabRoutingHint }> => {
+    const query = new URLSearchParams({ taskId });
+    if (currentStickyId) query.set('serverId', currentStickyId);
+    if (explicitTargetId) query.set('targetServerId', explicitTargetId);
+    if (serverRef) query.set('server', serverRef);
+    return doCollabFetch<{ task?: CollabTaskDetail; routingHint?: CollabRoutingHint }>(
+      deps,
+      creds,
+      `/task?${query.toString()}`,
+      { method: 'GET' },
+    );
+  };
 
-  const raw = await doCollabFetch<{ task?: CollabTaskDetail }>(deps, creds, `/task?${query.toString()}`, { method: 'GET' });
+  let raw: { task?: CollabTaskDetail; routingHint?: CollabRoutingHint };
+  try {
+    raw = await fetchTaskOnce(stickyServerId);
+    const hintId = raw.routingHint?.serverId?.trim();
+    if (hintId && hintId !== stickyServerId) {
+      raw = await fetchTaskOnce(hintId);
+    }
+  } catch (err) {
+    if (err instanceof CollabClientError && err.routingHint?.serverId && err.routingHint.serverId !== stickyServerId) {
+      raw = await fetchTaskOnce(err.routingHint.serverId);
+    } else {
+      throw err;
+    }
+  }
+
   if (!raw.task || typeof raw.task !== 'object') {
     throw new CollabClientError(COLLAB_ERRORS.INVALID_REQUEST, 'Malformed response from collab task endpoint');
   }

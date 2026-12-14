@@ -9,13 +9,16 @@ import {
   GLOBAL_TASK_FLEET_SNAPSHOT_MSG,
   GLOBAL_TASK_TERMINAL_WINDOW_MS,
 } from '../../../shared/global-task-mode.js';
+import { formatCollabTaskShortSummary } from '../../../shared/cross-server-collab.js';
 import { applyTaskPairMarker, TASK_PAIR_NO_AUDITOR, type TaskPairState } from '../../../shared/task-pair.js';
 import {
   buildGlobalTaskFleetSnapshotPayload,
   createGlobalTaskFleetSnapshotScheduler,
+  extractFullTaskPairLiveSummary,
   isActiveTaskPairProgressEvent,
+  toGlobalTaskFleetSnapshotPair,
 } from '../../../src/daemon/task-pairs/fleet-snapshot.js';
-import { setTaskPairStoreForTests, TaskPairStore } from '../../../src/daemon/task-pairs/store.js';
+import { setTaskPairStoreForTests, TaskPairStore, type StoredTaskPair } from '../../../src/daemon/task-pairs/store.js';
 import { timelineEmitter } from '../../../src/daemon/timeline-emitter.js';
 import { timelineStore } from '../../../src/daemon/timeline-store.js';
 import { removeSession, upsertSession, type SessionRecord } from '../../../src/store/session-store.js';
@@ -1401,5 +1404,199 @@ describe('buildGlobalTaskFleetSnapshotPayload', () => {
     const fallbackPair = buildGlobalTaskFleetSnapshotPayload(10_000).pairs.find((p) => p.taskId === 'tsk_verdict_fallback')!;
     expect(fallbackPair.reworkCount).toBe(1);
     expect(fallbackPair.auditHistory).toEqual([{ round: 2, verb: 'REWORK', p0: 3, p1: 2 }]);
+  });
+
+  it('preserves cumulative reworkCount and latest 8 verdicts across 620+ CHECK bursts, applied unusual verdicts, Brain reopen, and event pruning', () => {
+    const taskId = 'tsk_burst_620';
+    let ts = 10_000;
+    store.savePair('proj', makePairState({
+      taskId,
+      status: 'passed',
+      round: 21,
+      reworkCount: 21,
+      auditHistory: [
+        { round: 14, verb: 'REWORK', p0: 8, p1: 1 },
+        { round: 15, verb: 'REWORK', p0: 7, p1: 1 },
+        { round: 16, verb: 'REWORK', p0: 6, p1: 1 },
+        { round: 17, verb: 'REWORK', p0: 5, p1: 1 },
+        { round: 18, verb: 'REWORK', p0: 4, p1: 1 },
+        { round: 19, verb: 'REWORK', p0: 3, p1: 1 },
+        { round: 20, verb: 'REWORK', p0: 2, p1: 0 },
+        { round: 21, verb: 'PASS', p0: 0, p1: 0 },
+      ],
+      lastVerdict: {
+        verb: 'PASS',
+        counts: { P0: 0, P1: 0, P2: 0, P3: 0, P4: 0 },
+        judgement: 'consistent',
+        round: 21,
+      },
+      createdAt: 1000,
+      updatedAt: 999_000,
+    }));
+
+    // 19 normal REWORK rounds + 1 applied unusual blockingMismatch REWORK (round 20) + 1 PASS (round 21),
+    // each preceded by 30 CHECK events (> 620 total events), plus 1 Brain reopened REWORK and 500 trailing CHECKs:
+    for (let r = 1; r <= 21; r += 1) {
+      for (let c = 1; c <= 30; c += 1) {
+        ts += 10;
+        store.recordEvent({
+          id: `ev-chk-${r}-${c}`,
+          project: 'proj',
+          taskId,
+          writer: 'deck_sub_exec',
+          role: 'executor',
+          verb: 'CHECK',
+          attrs: { box: 'implemented', items: '1' },
+          effect: 'checklist_updated',
+          unusual: false,
+          source: 'marker',
+          at: ts,
+        });
+      }
+      ts += 10;
+      const isPass = r === 21;
+      store.recordEvent({
+        id: `ev-aud-${r}`,
+        project: 'proj',
+        taskId,
+        writer: 'deck_sub_aud',
+        role: 'auditor',
+        verb: isPass ? 'PASS' : 'REWORK',
+        attrs: { __round: String(r), p0: isPass ? '0' : String(22 - r), p1: isPass ? '0' : '1' },
+        effect: 'verdict',
+        // Round 20 simulates an applied blockingMismatch verdict marked unusual=true yet effect='verdict':
+        unusual: r === 20,
+        source: 'mcp',
+        fromStatus: 'in_audit',
+        toStatus: isPass ? 'passed' : 'rework',
+        at: ts,
+      });
+    }
+    // Brain REWORK reopen on passed pair (effect='reopened') + ignored verdict_held + 500 trailing CHECKs:
+    ts += 10;
+    store.recordEvent({
+      id: 'ev-brain-reopen',
+      project: 'proj',
+      taskId,
+      writer: 'deck_proj_brain',
+      role: 'brain',
+      verb: 'REWORK',
+      attrs: {},
+      effect: 'reopened',
+      unusual: false,
+      source: 'mcp',
+      fromStatus: 'passed',
+      toStatus: 'rework',
+      at: ts,
+    });
+    ts += 10;
+    store.recordEvent({
+      id: 'ev-held-pass-ignored',
+      project: 'proj',
+      taskId,
+      writer: 'deck_sub_aud',
+      role: 'auditor',
+      verb: 'REWORK',
+      attrs: { __round: '22', p0: '99', p1: '99' },
+      effect: 'verdict_held',
+      unusual: true,
+      source: 'marker',
+      at: ts,
+    });
+    for (let k = 1; k <= 500; k += 1) {
+      ts += 10;
+      store.recordEvent({
+        id: `ev-tail-chk-${k}`,
+        project: 'proj',
+        taskId,
+        writer: 'deck_sub_exec',
+        role: 'executor',
+        verb: 'CHECK',
+        attrs: { box: 'implemented', items: '1' },
+        effect: 'checklist_updated',
+        unusual: false,
+        source: 'marker',
+        at: ts,
+      });
+    }
+
+    const beforePrune = buildGlobalTaskFleetSnapshotPayload(ts + 1000).pairs.find((p) => p.taskId === taskId)!;
+    // 20 verdict REWORKs (including unusual round 20) + 1 Brain reopened REWORK = 21:
+    expect(beforePrune.reworkCount).toBe(21);
+    expect(beforePrune.auditHistory).toEqual([
+      { round: 14, verb: 'REWORK', p0: 8, p1: 1 },
+      { round: 15, verb: 'REWORK', p0: 7, p1: 1 },
+      { round: 16, verb: 'REWORK', p0: 6, p1: 1 },
+      { round: 17, verb: 'REWORK', p0: 5, p1: 1 },
+      { round: 18, verb: 'REWORK', p0: 4, p1: 1 },
+      { round: 19, verb: 'REWORK', p0: 3, p1: 1 },
+      { round: 20, verb: 'REWORK', p0: 2, p1: 1 },
+      { round: 21, verb: 'PASS', p0: 0, p1: 0 },
+    ]);
+
+    // After event retention prune wipes task_pair_events, persisted TaskPairState still preserves reworkCount & auditHistory:
+    store.prune(ts + 100 * 24 * 60 * 60 * 1000);
+    expect(store.listEvents('proj', taskId, 10)).toHaveLength(0);
+    const storedAfterPrune = makePairState({
+      taskId,
+      status: 'rework',
+      round: 21,
+      reworkCount: 21,
+      auditHistory: beforePrune.auditHistory,
+      updatedAt: ts,
+    });
+    store.savePair('proj', storedAfterPrune);
+    const afterPrune = toGlobalTaskFleetSnapshotPair({ project: 'proj', state: storedAfterPrune });
+    expect(afterPrune.reworkCount).toBe(21);
+    expect(afterPrune.auditHistory).toEqual(beforePrune.auditHistory);
+  });
+
+  it('keeps full 550-char liveSummary for detail RPC while fleet snapshot and list summary remain capped', () => {
+    const tailBlocked = 'BLOCKED_TAIL_SENTINEL_550';
+    const longBlockedNote = `${'B'.repeat(550 - tailBlocked.length)}${tailBlocked}`;
+    const blockedStored: StoredTaskPair = {
+      project: 'proj',
+      state: makePairState({
+        taskId: 'tsk_long_blocked',
+        status: 'working',
+        flags: ['blocked'],
+        blockedNote: longBlockedNote,
+      }),
+    };
+    const blockedSnap = toGlobalTaskFleetSnapshotPair(blockedStored);
+    const blockedFull = extractFullTaskPairLiveSummary(blockedStored);
+    expect(blockedFull).toBe(longBlockedNote);
+    expect(blockedFull).toContain(tailBlocked);
+    expect(blockedSnap.liveSummary?.length).toBe(240);
+    expect(formatCollabTaskShortSummary(blockedSnap.liveSummary)?.length).toBe(140);
+
+    const execSess = 'deck_sub_long_progress';
+    const tailProgress = 'PROGRESS_TAIL_SENTINEL_550';
+    const longProgress = `${'P'.repeat(550 - tailProgress.length)}${tailProgress}`;
+    try {
+      timelineEmitter.emit(execSess, 'assistant.text', {
+        text: longProgress,
+        streaming: false,
+      }, { ts: 5000, eventId: 'evt-long-progress-550' });
+      const progStored: StoredTaskPair = {
+        project: 'proj',
+        state: makePairState({
+          taskId: 'tsk_long_prog',
+          executor: execSess,
+          status: 'working',
+          startedAt: 1000,
+          createdAt: 1000,
+          updatedAt: 5000,
+        }),
+      };
+      const progSnap = toGlobalTaskFleetSnapshotPair(progStored);
+      const progFull = extractFullTaskPairLiveSummary(progStored);
+      expect(progFull).toBe(longProgress);
+      expect(progFull).toContain(tailProgress);
+      expect(progSnap.liveSummary?.length).toBe(240);
+      expect(formatCollabTaskShortSummary(progSnap.liveSummary)?.length).toBe(140);
+    } finally {
+      timelineEmitter.forgetSession(execSess);
+    }
   });
 });

@@ -15,7 +15,7 @@ import {
 } from '../../../shared/task-pair-brief.js';
 import { COLLAB_LIMITS } from '../../../shared/cross-server-collab.js';
 import { pickReadableSessionDisplay } from '../../../shared/session-display.js';
-import { toGlobalTaskFleetSnapshotPair } from './fleet-snapshot.js';
+import { extractFullTaskPairLiveSummary, toGlobalTaskFleetSnapshotPair } from './fleet-snapshot.js';
 import { projectPairScheduling, type TaskPairScheduling } from '../../../shared/task-pair-suspension.js';
 import { isReservedTrustedDelegationAttrKey } from '../../../shared/enterprise-delegation.js';
 import { buildDependencyCompletedIds, buildDependencyTitleRecord } from '../../../shared/task-pair-display.js';
@@ -3393,6 +3393,7 @@ export class TaskPairService {
     }));
     const lastAudit = extractAuditFindingsFromVerdict(stored.state.lastVerdict, stored.state.blocking);
     const snap = toGlobalTaskFleetSnapshotPair(stored);
+    const fullLiveSummary = extractFullTaskPairLiveSummary(stored);
     const brainRecord = stored.state.brain ? getSession(stored.state.brain) : undefined;
     const brainLabel = pickReadableSessionDisplay(
       [brainRecord?.label, brainRecord?.projectName, stored.project],
@@ -3447,7 +3448,7 @@ export class TaskPairService {
       ...(snap.executorModel ? { executorModel: snap.executorModel } : {}),
       ...(snap.auditorModel ? { auditorModel: snap.auditorModel } : {}),
       ...(snap.auditor ? { auditor: snap.auditor } : {}),
-      ...(snap.liveSummary ? { liveSummary: snap.liveSummary } : {}),
+      ...(fullLiveSummary ? { liveSummary: fullLiveSummary } : {}),
       ...(snap.scheduling ? { scheduling: snap.scheduling } : {}),
       ...(workspace ? { workspace } : {}),
       ...(recentEvents.length > 0 ? { recentEvents } : {}),

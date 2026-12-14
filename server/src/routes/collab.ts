@@ -61,6 +61,7 @@ import {
   type CollabErrorCode,
   type CollabPendingCursor,
   type CollabQuotaObservationInput,
+  type CollabRoutingHint,
   type CollabSelfServerSummary,
   type CollabTargetServer,
   type CollabTargetSession,
@@ -1309,10 +1310,20 @@ function buildLiveCollabTaskDetail(input: {
 
   const rawBrief = typeof reply.brief === 'string' ? reply.brief : '';
   const briefCodePoints = Array.from(rawBrief);
-  const truncated = briefCodePoints.length > COLLAB_LIMITS.MAX_TASK_DETAIL_BRIEF_CHARS;
+  const briefTruncated = briefCodePoints.length > COLLAB_LIMITS.MAX_TASK_DETAIL_BRIEF_CHARS;
   const brief = rawBrief
     ? truncateGlobalBrainText(rawBrief, COLLAB_LIMITS.MAX_TASK_DETAIL_BRIEF_CHARS)
     : null;
+
+  const rawLiveSummary = typeof reply.liveSummary === 'string' && reply.liveSummary.trim()
+    ? reply.liveSummary.trim()
+    : (typeof dbRow?.live_summary === 'string' && dbRow.live_summary.trim() ? dbRow.live_summary.trim() : '');
+  const liveSummaryCodePoints = Array.from(rawLiveSummary);
+  const liveSummaryTruncated = liveSummaryCodePoints.length > COLLAB_LIMITS.MAX_TASK_DETAIL_BRIEF_CHARS;
+  const liveSummary = rawLiveSummary
+    ? truncateGlobalBrainText(rawLiveSummary, COLLAB_LIMITS.MAX_TASK_DETAIL_BRIEF_CHARS)
+    : null;
+  const truncated = briefTruncated || liveSummaryTruncated;
 
   const counts = normalizeGlobalChecklist({
     total: reply.checklist?.total ?? dbRow?.checklist_total ?? 0,
@@ -1388,9 +1399,7 @@ function buildLiveCollabTaskDetail(input: {
     brief,
     ...(reply.briefRevision ? { briefRevision: reply.briefRevision } : {}),
     ...(truncated ? { truncated: true } : {}),
-    liveSummary: typeof reply.liveSummary === 'string' && reply.liveSummary.trim()
-      ? reply.liveSummary.trim()
-      : (typeof dbRow?.live_summary === 'string' && dbRow.live_summary.trim() ? dbRow.live_summary.trim() : null),
+    liveSummary,
     blockedBy,
     lastAudit,
     p0Trend,
@@ -1421,7 +1430,13 @@ async function resolvePrivateTaskServerInput(
   now = Date.now(),
 ): Promise<
   | { ok: true; server: CollabServerRow }
-  | { ok: false; status: 400 | 403 | 404 | 409; error: CollabErrorCode; message: string }
+  | {
+      ok: false;
+      status: 400 | 403 | 404 | 409;
+      error: CollabErrorCode;
+      message: string;
+      candidates?: Array<{ name: string; serverId: string; serverName: string }>;
+    }
 > {
   const rows = await db.query<CollabServerRow>(
     `SELECT id, node_id, user_id, name, node_role, revoked_at, status, last_heartbeat_at
@@ -1483,17 +1498,38 @@ async function resolvePrivateTaskServerInput(
       message: `Target server "${targetRef}" not found`,
     };
   }
-  if (matches.length > 1) {
+  const eligibleServers: CollabServerRow[] = [];
+  let firstIneligible: Extract<ServerEligibilityResult, { ok: false }> | null = null;
+  for (const match of matches) {
+    const eligible = await assertPrivateCollabServerEligible(db, match.id, userId, 'target', now);
+    if (eligible.ok) {
+      eligibleServers.push(eligible.server);
+    } else if (!firstIneligible) {
+      firstIneligible = eligible;
+    }
+  }
+  if (eligibleServers.length === 0) {
+    return firstIneligible ?? {
+      ok: false,
+      status: 404,
+      error: COLLAB_ERRORS.TARGET_NOT_FOUND,
+      message: `Target server "${targetRef}" not found`,
+    };
+  }
+  if (eligibleServers.length > 1) {
     return {
       ok: false,
       status: 409,
       error: COLLAB_ERRORS.TARGET_AMBIGUOUS,
       message: `Multiple servers named "${targetRef}"; specify exact serverId`,
+      candidates: eligibleServers.map((s) => ({
+        name: `${s.name} (${s.id})`,
+        serverId: s.id,
+        serverName: s.name,
+      })),
     };
   }
-  const eligible = await assertPrivateCollabServerEligible(db, matches[0]!.id, userId, 'target', now);
-  if (!eligible.ok) return eligible;
-  const server = eligible.server;
+  const server = eligibleServers[0]!;
   if (
     spec.stickyQueryServerId
     && spec.stickyQueryServerId !== server.id
@@ -1668,7 +1704,14 @@ collabRoutes.get('/task', async (c) => {
       now,
     );
     if (!resolved.ok) {
-      return c.json({ error: resolved.error, message: resolved.message }, resolved.status);
+      return c.json(
+        {
+          error: resolved.error,
+          message: resolved.message,
+          ...(resolved.candidates ? { candidates: resolved.candidates } : {}),
+        },
+        resolved.status,
+      );
     }
     targetServer = resolved.server;
   } else {
@@ -1687,8 +1730,9 @@ collabRoutes.get('/task', async (c) => {
                   started_at, ended_at, created_at, is_terminal, needs_attention, updated_at
              FROM global_task_pair_summaries
             WHERE server_id = ANY($1::text[])
+              AND task_id = $2
             ORDER BY updated_at DESC`,
-          [candidateIds],
+          [candidateIds, taskId],
         )
       : [];
     const matchedRows = rows.filter((r) => r.task_id === taskId && eligibleById.has(r.server_id));
@@ -1727,9 +1771,10 @@ collabRoutes.get('/task', async (c) => {
               live_summary, last_audit_json, scheduling_json,
               started_at, ended_at, created_at, is_terminal, needs_attention, updated_at
          FROM global_task_pair_summaries
-        WHERE server_id = ANY($1::text[])
+        WHERE server_id = $1
+          AND task_id = $2
         ORDER BY updated_at DESC`,
-      [[targetServer.id]],
+      [targetServer.id, taskId],
     );
     preloadedDbRow = serverRows.find((r) => r.server_id === targetServer.id && r.task_id === taskId) ?? null;
   }
@@ -1748,10 +1793,17 @@ collabRoutes.get('/task', async (c) => {
 
   const bridge = WsBridge.get(targetServer.id);
   if (!bridge.isDaemonConnected()) {
-    daemonPodRebalancer.requestDaemonRebalance(targetServer.id, c.env.DB);
+    const needsPodReroute = online && stickyQueryServerId !== targetServer.id;
+    const routingHint: CollabRoutingHint | undefined = needsPodReroute
+      ? { serverId: targetServer.id, serverName: targetServer.name }
+      : undefined;
+    if (!needsPodReroute) {
+      daemonPodRebalancer.requestDaemonRebalance(targetServer.id, c.env.DB);
+    }
     if (preloadedDbRow) {
       return c.json({
         ok: true,
+        ...(routingHint ? { routingHint } : {}),
         task: buildOfflineCollabTaskDetail({
           row: preloadedDbRow,
           server: targetServer,
@@ -1759,12 +1811,16 @@ collabRoutes.get('/task', async (c) => {
           isSelf,
           liveBrainLabel: liveBrainSession?.label ?? null,
           liveBrainProject: liveBrainSession?.project_name ?? null,
-          fallbackReason: 'target_offline',
+          fallbackReason: needsPodReroute ? 'pod_reroute_required' : 'target_offline',
         }),
       });
     }
     return c.json(
-      { error: COLLAB_ERRORS.TARGET_OFFLINE, message: `Target server "${targetServer.name}" is offline` },
+      {
+        error: COLLAB_ERRORS.TARGET_OFFLINE,
+        message: `Target server "${targetServer.name}" is offline`,
+        ...(routingHint ? { routingHint } : {}),
+      },
       503,
     );
   }
