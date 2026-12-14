@@ -161,23 +161,34 @@ function makeCollabTestEnv() {
       if (sql.startsWith('UPDATE sessions AS t') && sql.includes('RETURNING t.name AS entity_key')) {
         const serverId = String(params[0]);
         const updatedKeys: Array<{ entity_key: string }> = [];
-        for (let i = 1; i < params.length; i += 6) {
+        for (let i = 1; i < params.length; i += 7) {
           const key = String(params[i]);
           const qLabel = params[i + 1] as string | null;
           const qUsage = params[i + 2] as string | null;
           const qMeta = params[i + 3] == null ? null : JSON.parse(String(params[i + 3]));
           const qUpdatedAt = Number(params[i + 4]);
           const expectedAgentType = params[i + 5] as string | null;
+          const expectedSwitchVersion = params[i + 6] == null ? null : Number(params[i + 6]);
           const row = sessions.find((s) => s.server_id === serverId && s.name === key);
           if (
             row
-            && (row.quota_updated_at == null || row.quota_updated_at < qUpdatedAt)
+            && (
+              row.quota_updated_at == null
+              || row.quota_updated_at < qUpdatedAt
+              || (
+                expectedSwitchVersion != null
+                && row.quota_updated_at === expectedSwitchVersion
+                && row.quota_label == null
+                && row.quota_usage_label == null
+                && row.quota_meta == null
+              )
+            )
             && (expectedAgentType == null || row.agent_type === expectedAgentType)
           ) {
             row.quota_label = qLabel;
             row.quota_usage_label = qUsage;
             row.quota_meta = qMeta;
-            row.quota_updated_at = qUpdatedAt;
+            row.quota_updated_at = Math.max(qUpdatedAt, expectedSwitchVersion != null ? expectedSwitchVersion + 1 : 0);
             updatedKeys.push({ entity_key: key });
           }
         }
@@ -187,23 +198,34 @@ function makeCollabTestEnv() {
       if (sql.startsWith('UPDATE sub_sessions AS t') && sql.includes('RETURNING t.id AS entity_key')) {
         const serverId = String(params[0]);
         const updatedKeys: Array<{ entity_key: string }> = [];
-        for (let i = 1; i < params.length; i += 6) {
+        for (let i = 1; i < params.length; i += 7) {
           const key = String(params[i]);
           const qLabel = params[i + 1] as string | null;
           const qUsage = params[i + 2] as string | null;
           const qMeta = params[i + 3] == null ? null : JSON.parse(String(params[i + 3]));
           const qUpdatedAt = Number(params[i + 4]);
           const expectedAgentType = params[i + 5] as string | null;
+          const expectedSwitchVersion = params[i + 6] == null ? null : Number(params[i + 6]);
           const row = subSessions.find((s) => s.server_id === serverId && s.id === key);
           if (
             row
-            && (row.quota_updated_at == null || row.quota_updated_at < qUpdatedAt)
+            && (
+              row.quota_updated_at == null
+              || row.quota_updated_at < qUpdatedAt
+              || (
+                expectedSwitchVersion != null
+                && row.quota_updated_at === expectedSwitchVersion
+                && row.quota_label == null
+                && row.quota_usage_label == null
+                && row.quota_meta == null
+              )
+            )
             && (expectedAgentType == null || row.type === expectedAgentType)
           ) {
             row.quota_label = qLabel;
             row.quota_usage_label = qUsage;
             row.quota_meta = qMeta;
-            row.quota_updated_at = qUpdatedAt;
+            row.quota_updated_at = Math.max(qUpdatedAt, expectedSwitchVersion != null ? expectedSwitchVersion + 1 : 0);
             updatedKeys.push({ entity_key: key });
           }
         }
@@ -313,11 +335,13 @@ function makeCollabTestEnv() {
           };
           subSessions.push(row);
         } else {
+          const nextUpdatedAt = Math.max(row.updated_at + 1, Number(params[14] ?? Date.now()));
+          row.updated_at = nextUpdatedAt;
           if (row.type !== subType || row.closed_at != null) {
             row.quota_label = null;
             row.quota_usage_label = null;
             row.quota_meta = null;
-            row.quota_updated_at = Math.max(row.quota_updated_at ?? 0, Date.now());
+            row.quota_updated_at = Math.max(row.quota_updated_at ?? 0, nextUpdatedAt);
           }
           row.type = subType;
           row.closed_at = null;
