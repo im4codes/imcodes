@@ -31238,9 +31238,22 @@ html[data-native-platform="android"] .subcard-bar-mobile-expanded .subcard {
 .chat-view:not(.chat-view-preview) [class*="chat-"],
 .chat-view:not(.chat-view-preview) [class*="delegation-"],
 .chat-view:not(.chat-view-preview) [class*="peer-audit"],
+.chat-view:not(.chat-view-preview) [class*="task-pair-"],
+.chat-view:not(.chat-view-preview) [class*="agent-todos"],
+.chat-view:not(.chat-view-preview) .ask-question-timeline-card [class*="ask-"],
+.chat-view:not(.chat-view-preview) .ask-question-timeline-card button,
+.chat-view:not(.chat-view-preview) .ask-question-timeline-card input,
+.chat-view:not(.chat-view-preview) .task-pair-event-card pre,
+.chat-view:not(.chat-view-preview) .task-pair-event-card code,
+.chat-view:not(.chat-view-preview) .task-pair-event-card button,
+.chat-view:not(.chat-view-preview) .task-pair-event-card textarea,
 .chat-view:not(.chat-view-preview) .chat-code-block code,
 .chat-view:not(.chat-view-preview) .delegation-claim-id code,
+.chat-view:not(.chat-view-preview) .delegation-claim-execution code,
 .chat-view:not(.chat-view-preview) .delegation-protocol-card-field code,
+.chat-view:not(.chat-view-preview) .delegation-protocol-card-raw pre,
+.chat-view:not(.chat-view-preview) .expandable-task-objective-toggle,
+.chat-view:not(.chat-view-preview) .expandable-task-objective-activate,
 .chat-view:not(.chat-view-preview) .chat-collab-card-detail-row code {
   font-family: var(--imcodes-chat-font-family, var(--imcodes-app-font-family, ui-monospace, monospace));
 }
@@ -31344,6 +31357,170 @@ html[data-native-platform="android"] .subcard-bar-mobile-expanded .subcard {
 }
 .chat-view:not(.chat-view-preview) .chat-cron-run-title {
   font-size: var(--imcodes-chat-font-size, 14px);
+}
+/* Task-pair inline timeline cards: title may stay bold (700) without exceeding
+   ordinary chat prose; body and metadata scale down strictly <= prose size. */
+.chat-view:not(.chat-view-preview) .task-pair-event-card,
+.chat-view:not(.chat-view-preview) .task-pair-event-card .task-pair-card-overview,
+.chat-view:not(.chat-view-preview) .task-pair-event-card .task-pair-chip-session,
+.chat-view:not(.chat-view-preview) .task-pair-event-card .task-pair-card-unassigned,
+.chat-view:not(.chat-view-preview) .task-pair-event-card .task-pair-card-role-model,
+.chat-view:not(.chat-view-preview) .task-pair-event-card .task-pair-card-time,
+.chat-view:not(.chat-view-preview) .task-pair-event-card .task-pair-card-brain-notice,
+.chat-view:not(.chat-view-preview) .task-pair-event-card .task-pair-card-history-time,
+.chat-view:not(.chat-view-preview) .task-pair-event-card .task-pair-progression-step,
+.chat-view:not(.chat-view-preview) .task-pair-event-card .task-pair-card-history-status,
+.chat-view:not(.chat-view-preview) .task-pair-event-card .task-pair-chip-status,
+.chat-view:not(.chat-view-preview) .task-pair-event-card .task-pair-chip-counts,
+.chat-view:not(.chat-view-preview) .task-pair-event-card .task-pair-chip-verdict,
+.chat-view:not(.chat-view-preview) .task-pair-event-card .task-pair-chip-held,
+.chat-view:not(.chat-view-preview) .task-pair-event-card .task-pair-chip-unusual,
+.chat-view:not(.chat-view-preview) .task-pair-event-card .task-pair-progression-arrow,
+.chat-view:not(.chat-view-preview) .task-pair-event-card .task-pair-progression-ellipsis,
+.chat-view:not(.chat-view-preview) .task-pair-event-card .task-pair-split-btn,
+.chat-view:not(.chat-view-preview) .task-pair-event-card .task-pair-split-icon,
+.chat-view:not(.chat-view-preview) .task-pair-event-card .task-pair-card-payload pre,
+.chat-view:not(.chat-view-preview) .task-pair-event-card .task-pair-card-collapse-bottom,
+.chat-view:not(.chat-view-preview) .task-pair-event-card .task-pair-decision small {
+  font-size: max(8px, calc(var(--imcodes-chat-font-size, 14px) - 2px));
+}
+.chat-view:not(.chat-view-preview) .task-pair-event-card .task-pair-card-overview,
+.chat-view:not(.chat-view-preview) .task-pair-event-card .task-pair-card-overview-note {
+  line-height: 1.4;
+}
+.chat-view:not(.chat-view-preview) .task-pair-event-card .task-pair-card-overview .task-pair-chip-session {
+  height: auto;
+  min-height: 20px;
+  line-height: 1.3;
+}
+.chat-view:not(.chat-view-preview) .task-pair-event-card .task-pair-card-kicker,
+.chat-view:not(.chat-view-preview) .task-pair-event-card .task-pair-card-rework-badge,
+.chat-view:not(.chat-view-preview) .task-pair-event-card .task-pair-progression-p0,
+.chat-view:not(.chat-view-preview) .task-pair-event-card .task-pair-progression-delta,
+.chat-view:not(.chat-view-preview) .task-pair-event-card .task-pair-card-history h4,
+.chat-view:not(.chat-view-preview) .task-pair-event-card .task-pair-card-audit-details h4,
+.chat-view:not(.chat-view-preview) .task-pair-event-card .task-pair-card-finding-severity,
+.chat-view:not(.chat-view-preview) .task-pair-event-card .task-pair-card-event-meta > span:first-child,
+.chat-view:not(.chat-view-preview) .task-pair-event-card .task-pair-card-overview .task-pair-card-event-meta,
+.chat-view:not(.chat-view-preview) .task-pair-event-card .task-pair-card-role-label,
+.chat-view:not(.chat-view-preview) .task-pair-event-card .task-pair-card-overview .task-pair-card-role-label,
+.chat-view:not(.chat-view-preview) .task-pair-event-card .task-pair-card-role-thinking,
+.chat-view:not(.chat-view-preview) .task-pair-event-card .task-pair-card-payload-label,
+.chat-view:not(.chat-view-preview) .task-pair-event-card .expandable-task-objective-toggle {
+  font-size: max(8px, calc(var(--imcodes-chat-font-size, 14px) - 3px));
+}
+.chat-view:not(.chat-view-preview) .task-pair-event-card .task-pair-card-body,
+.chat-view:not(.chat-view-preview) .task-pair-event-card .task-pair-chip-text,
+.chat-view:not(.chat-view-preview) .task-pair-event-card .task-pair-card-overview-note,
+.chat-view:not(.chat-view-preview) .task-pair-event-card .task-pair-card-history-actor,
+.chat-view:not(.chat-view-preview) .task-pair-event-card .task-pair-card-history-note,
+.chat-view:not(.chat-view-preview) .task-pair-event-card .task-pair-card-finding,
+.chat-view:not(.chat-view-preview) .task-pair-event-card .task-pair-card-finding p,
+.chat-view:not(.chat-view-preview) .task-pair-event-card .task-pair-card-finding-summary,
+.chat-view:not(.chat-view-preview) .task-pair-event-card .task-pair-card-detail-line,
+.chat-view:not(.chat-view-preview) .task-pair-event-card .task-pair-card-details-unavailable,
+.chat-view:not(.chat-view-preview) .task-pair-event-card .task-pair-card-notice,
+.chat-view:not(.chat-view-preview) .task-pair-event-card .task-pair-card-cancel-meta,
+.chat-view:not(.chat-view-preview) .task-pair-event-card .task-pair-decision,
+.chat-view:not(.chat-view-preview) .task-pair-event-card .task-pair-decision p,
+.chat-view:not(.chat-view-preview) .task-pair-event-card .task-pair-card-decision-error,
+.chat-view:not(.chat-view-preview) .task-pair-event-card .task-pair-decision textarea,
+.chat-view:not(.chat-view-preview) .task-pair-event-card .task-pair-decision button {
+  font-size: max(8px, calc(var(--imcodes-chat-font-size, 14px) - 1px));
+}
+.chat-view:not(.chat-view-preview) .task-pair-event-card .task-pair-chip-task,
+.chat-view:not(.chat-view-preview) .task-pair-event-card .task-pair-card-chevron {
+  font-size: var(--imcodes-chat-font-size, 14px);
+}
+.chat-view:not(.chat-view-preview) .task-pair-event-card .task-pair-chip-task strong {
+  font-size: var(--imcodes-chat-font-size, 14px);
+  font-weight: 700;
+}
+/* Cross-server collab cards: body matches ordinary chat prose; chrome scales below. */
+.chat-view:not(.chat-view-preview) .chat-collab-card,
+.chat-view:not(.chat-view-preview) .chat-collab-card-badge,
+.chat-view:not(.chat-view-preview) .chat-collab-card-jump,
+.chat-view:not(.chat-view-preview) .chat-collab-card-jump-label,
+.chat-view:not(.chat-view-preview) .chat-collab-card-toggle,
+.chat-view:not(.chat-view-preview) .chat-collab-card-details,
+.chat-view:not(.chat-view-preview) .chat-collab-card-detail-row,
+.chat-view:not(.chat-view-preview) .chat-collab-card-detail-label,
+.chat-view:not(.chat-view-preview) .chat-collab-card-detail-text,
+.chat-view:not(.chat-view-preview) .chat-collab-card-detail-row code,
+.chat-view:not(.chat-view-preview) .chat-collab-card-raw-label,
+.chat-view:not(.chat-view-preview) .chat-collab-card-raw {
+  font-size: max(8px, calc(var(--imcodes-chat-font-size, 14px) - 2px));
+}
+.chat-view:not(.chat-view-preview) .chat-collab-card-body {
+  font-size: var(--imcodes-chat-font-size, 14px);
+}
+.chat-view:not(.chat-view-preview) .chat-collab-card-body .chat-rich-text {
+  font-size: inherit;
+}
+/* Inline ask-question timeline cards (leaving external modal dialogs untouched). */
+.chat-view:not(.chat-view-preview) .ask-question-timeline-card .ask-question-timeline-question,
+.chat-view:not(.chat-view-preview) .ask-question-timeline-card .ask-pager-btn {
+  font-size: var(--imcodes-chat-font-size, 14px);
+}
+.chat-view:not(.chat-view-preview) .ask-question-timeline-card .ask-option-label,
+.chat-view:not(.chat-view-preview) .ask-question-timeline-card .ask-question-timeline-input,
+.chat-view:not(.chat-view-preview) .ask-question-timeline-card .ask-question-compact-question,
+.chat-view:not(.chat-view-preview) .ask-question-timeline-card .ask-question-compact-answer,
+.chat-view:not(.chat-view-preview) .ask-question-timeline-card .ask-btn-cancel,
+.chat-view:not(.chat-view-preview) .ask-question-timeline-card .ask-btn-submit {
+  font-size: max(8px, calc(var(--imcodes-chat-font-size, 14px) - 1px));
+}
+.chat-view:not(.chat-view-preview) .ask-question-timeline-card,
+.chat-view:not(.chat-view-preview) .ask-question-timeline-card .ask-question-timeline-header,
+.chat-view:not(.chat-view-preview) .ask-question-timeline-card .ask-question-compact-header,
+.chat-view:not(.chat-view-preview) .ask-question-timeline-card .ask-status,
+.chat-view:not(.chat-view-preview) .ask-question-timeline-card .ask-question-timeline-empty,
+.chat-view:not(.chat-view-preview) .ask-question-timeline-card .ask-option-desc,
+.chat-view:not(.chat-view-preview) .ask-question-timeline-card .ask-pager-counter,
+.chat-view:not(.chat-view-preview) .ask-question-timeline-card .ask-btn-clear {
+  font-size: max(8px, calc(var(--imcodes-chat-font-size, 14px) - 2px));
+}
+.chat-view:not(.chat-view-preview) .ask-question-timeline-card .ask-question-compact-badge {
+  font-size: max(8px, calc(var(--imcodes-chat-font-size, 14px) - 3px));
+}
+/* Delegation, peer-audit, quote, snapshot, and todo inline cards. */
+.chat-view:not(.chat-view-preview) .delegation-reply-card-head strong,
+.chat-view:not(.chat-view-preview) .delegation-reply-card-head .delegation-reply-card-objective,
+.chat-view:not(.chat-view-preview) .peer-audit-result-card > strong,
+.chat-view:not(.chat-view-preview) .peer-audit-result-objective,
+.chat-view:not(.chat-view-preview) .chat-user-quote-block,
+.chat-view:not(.chat-view-preview) .agent-todos-title,
+.chat-view:not(.chat-view-preview) .agent-todos-item {
+  font-size: max(8px, calc(var(--imcodes-chat-font-size, 14px) - 1px));
+}
+.chat-view:not(.chat-view-preview) .delegation-reply-card-findings > summary,
+.chat-view:not(.chat-view-preview) .delegation-protocol-card-raw pre,
+.chat-view:not(.chat-view-preview) .chat-user-quote-toggle,
+.chat-view:not(.chat-view-preview) .chat-user-quote-label,
+.chat-view:not(.chat-view-preview) .chat-user-quote-preview,
+.chat-view:not(.chat-view-preview) .chat-user-quote-chevron,
+.chat-view:not(.chat-view-preview) .chat-user-message-fold-toggle,
+.chat-view:not(.chat-view-preview) .chat-user-retry-btn,
+.chat-view:not(.chat-view-preview) .chat-shared-actor-label,
+.chat-view:not(.chat-view-preview) .chat-snapshot-toggle,
+.chat-view:not(.chat-view-preview) .chat-snapshot-content,
+.chat-view:not(.chat-view-preview) .agent-todos-count,
+.chat-view:not(.chat-view-preview) .agent-todos-chevron {
+  font-size: max(8px, calc(var(--imcodes-chat-font-size, 14px) - 2px));
+}
+.chat-view:not(.chat-view-preview) .delegation-reply-card .chat-rich-text,
+.chat-view:not(.chat-view-preview) .peer-audit-result-card .chat-rich-text {
+  font-size: inherit;
+}
+.chat-view:not(.chat-view-preview) .delegation-reply-card-kicker,
+.chat-view:not(.chat-view-preview) .delegation-reply-card-head .delegation-reply-verdict,
+.chat-view:not(.chat-view-preview) .delegation-reply-task-ids,
+.chat-view:not(.chat-view-preview) .peer-audit-result-outcome,
+.chat-view:not(.chat-view-preview) .peer-audit-round-chip,
+.chat-view:not(.chat-view-preview) .delegation-reply-card .expandable-task-objective-toggle,
+.chat-view:not(.chat-view-preview) .chat-user-status-queued,
+.chat-view:not(.chat-view-preview) .chat-user-status-icon {
+  font-size: max(8px, calc(var(--imcodes-chat-font-size, 14px) - 3px));
 }
 .chat-tool-activity {
   min-height: 26px;

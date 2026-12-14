@@ -3355,4 +3355,13 @@ describe('styles.css regression contracts', () => {
     expect(mobileJumpLabel).toContain('white-space: normal');
     expect(mobileJumpLabel).toContain('overflow-wrap: anywhere');
   });
+
+  it('scopes inline chat card typography to Aa --imcodes-chat-font-size and --imcodes-chat-font-family inside .chat-view:not(.chat-view-preview)', () => {
+    expect(cssWithoutComments).toMatch(/\.chat-view:not\(\.chat-view-preview\)\s+\[class\*="task-pair-"\][\s\S]*?font-family:\s*var\(--imcodes-chat-font-family,/);
+    expect(cssWithoutComments).toMatch(/\.chat-view:not\(\.chat-view-preview\)\s+\.task-pair-event-card\s+\.task-pair-chip-task\s+strong\s*\{[^}]*font-size:\s*var\(--imcodes-chat-font-size,\s*14px\);[^}]*font-weight:\s*700;/s);
+    expect(cssWithoutComments).toMatch(/\.chat-view:not\(\.chat-view-preview\)\s+\.chat-collab-card-body\s*\{[^}]*font-size:\s*var\(--imcodes-chat-font-size,\s*14px\);/s);
+    expect(cssWithoutComments).toMatch(/\.chat-view:not\(\.chat-view-preview\)\s+\.chat-collab-card-body\s+\.chat-rich-text\s*\{[^}]*font-size:\s*inherit;/s);
+    expect(cssWithoutComments).toMatch(/\.chat-view:not\(\.chat-view-preview\)\s+\.ask-question-timeline-card\s+\.ask-question-timeline-question[\s\S]*?font-size:\s*var\(--imcodes-chat-font-size,\s*14px\);/);
+    expect(cssWithoutComments).toMatch(/\.chat-view:not\(\.chat-view-preview\)\s+\.delegation-reply-card\s+\.chat-rich-text[\s\S]*?font-size:\s*inherit;/);
+  });
 });
