@@ -4468,6 +4468,9 @@ describe('opencode-cli transport discovery, classification, and guards', () => {
     const seenServerConfigs: Array<Record<string, unknown> | undefined> = [];
     const seenPatchCalls: Array<{ id: string; permission: Array<{ permission: string; pattern: string; action: string }> }> = [];
 
+    let nextGetError: Error | null = null;
+    let nextUpdateError: Error | null = null;
+    let onUpdateHook: (() => Promise<void>) | null = null;
     const installStatefulV1Hook = () => {
       const queue = createAsyncQueue<Record<string, any>>();
       const replies: Array<Record<string, unknown>> = [];
@@ -4483,10 +4486,25 @@ describe('opencode-cli transport discovery, classification, and guards', () => {
                 return { data: { id, permission: [...(body?.permission ?? [])] } };
               }),
               get: vi.fn(async ({ path }: any) => {
+                if (nextGetError) {
+                  const err = nextGetError;
+                  nextGetError = null;
+                  throw err;
+                }
                 const found = storedSessions.get(path.id);
                 return { data: found ? { id: found.id, permission: [...found.permission] } : null };
               }),
               update: vi.fn(async ({ path, body }: any) => {
+                if (nextUpdateError) {
+                  const err = nextUpdateError;
+                  nextUpdateError = null;
+                  throw err;
+                }
+                if (onUpdateHook) {
+                  const hook = onUpdateHook;
+                  onUpdateHook = null;
+                  await hook();
+                }
                 const patch = [...(body?.permission ?? [])];
                 seenPatchCalls.push({ id: path.id, permission: patch });
                 const found = storedSessions.get(path.id);
@@ -4525,11 +4543,61 @@ describe('opencode-cli transport discovery, classification, and guards', () => {
       { permission: '*', pattern: '*', action: 'allow' },
     ]);
 
-    // 1b. Same-route reuse (!fresh) with dangerouslySkipPermissions:false patches ask & bridges
+    // 1b. Same-route reuse (!fresh) handles get/update failures atomically, preserves read deny, and serializes concurrent calls
+    storedSessions.get('ses-v1-dg-1')!.permission = [
+      { permission: '*', pattern: '*', action: 'allow' },
+      { permission: 'read', pattern: '*', action: 'deny' },
+    ];
+    seenPatchCalls.length = 0;
     const reuseApprovals: string[] = [];
     p1.onApprovalRequest((_sid, req) => reuseApprovals.push(req.id));
-    await p1.createSession({ sessionKey: 'v1-dg-route', cwd: root, dangerouslySkipPermissions: false });
-    expect(evalV1Perm(storedSessions.get('ses-v1-dg-1')!.permission, 'bash')).toBe('ask');
+    nextGetError = new Error('transient v1 get failure');
+    await expect(p1.createSession({
+      sessionKey: 'v1-dg-route',
+      cwd: root,
+      dangerouslySkipPermissions: false,
+    })).rejects.toThrow(/transient v1 get failure/);
+    expect(seenPatchCalls).toHaveLength(0);
+    expect(storedSessions.get('ses-v1-dg-1')!.permission).toEqual([
+      { permission: '*', pattern: '*', action: 'allow' },
+      { permission: 'read', pattern: '*', action: 'deny' },
+    ]);
+
+    nextUpdateError = new Error('transient v1 update failure');
+    await expect(p1.createSession({
+      sessionKey: 'v1-dg-route',
+      cwd: root,
+      dangerouslySkipPermissions: false,
+    })).rejects.toThrow(/transient v1 update failure/);
+    expect(seenPatchCalls).toHaveLength(0);
+    expect(storedSessions.get('ses-v1-dg-1')!.permission).toEqual([
+      { permission: '*', pattern: '*', action: 'allow' },
+      { permission: 'read', pattern: '*', action: 'deny' },
+    ]);
+
+    let releaseV1Update!: () => void;
+    let resolveV1UpdateStarted!: () => void;
+    const v1UpdateStarted = new Promise<void>((res) => { resolveV1UpdateStarted = res; });
+    onUpdateHook = async () => {
+      resolveV1UpdateStarted();
+      await new Promise<void>((res) => { releaseV1Update = res; });
+    };
+    const v1Retry1 = p1.createSession({ sessionKey: 'v1-dg-route', cwd: root, dangerouslySkipPermissions: false });
+    await v1UpdateStarted;
+    let v1SecondSettled = false;
+    const v1Retry2 = p1.createSession({ sessionKey: 'v1-dg-route', cwd: root, dangerouslySkipPermissions: false }).then((r) => {
+      v1SecondSettled = true;
+      return r;
+    });
+    await Promise.resolve();
+    expect(v1SecondSettled).toBe(false);
+    releaseV1Update();
+    await Promise.all([v1Retry1, v1Retry2]);
+    expect(seenPatchCalls).toHaveLength(1);
+
+    const v1ReusedPerms = storedSessions.get('ses-v1-dg-1')!.permission;
+    expect(evalV1Perm(v1ReusedPerms, 'bash')).toBe('ask');
+    expect(evalV1Perm(v1ReusedPerms, 'read', '/any/file')).toBe('deny');
     s1.queue.push({
       type: 'permission.asked',
       properties: { id: 'perm-v1-reuse', sessionID: 'ses-v1-dg-1', permission: 'bash', patterns: ['pwd'], metadata: {} },

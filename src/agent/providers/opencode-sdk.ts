@@ -69,6 +69,7 @@ import {
   evaluateOpenCodePermissionGuard,
   extractOpenCodePermissionPatterns,
   shouldOpenCodeAutoApprovePermissions,
+  syncOpenCodeRoutePermissions,
 } from './opencode-v1-compat.js';
 import { NativeAgentFenceSlot, OPENCODE_NATIVE_AGENT_TOOLS, fenceOf } from '../native-agent-fence.js';
 import {
@@ -1228,6 +1229,8 @@ interface OpenCodeSessionState {
   nativeAgentFence: NativeAgentFence;
   /** Default true: auto-reply `'once'` (when guarded) or `'always'` (when unguarded) unless opted out. */
   autoApprovePermissions: boolean;
+  permissionSyncPending?: boolean;
+  permissionSyncInFlight?: Promise<void>;
 }
 
 class OpenCodeRequestTimeoutError extends Error {
@@ -3190,32 +3193,42 @@ export class OpenCodeSdkProvider implements TransportProvider, InteractiveQuesti
     const nativeAgentsFenced = this.nativeAgentFence.required(routeId, config.sessionName);
     const existing = this.sessions.get(routeId);
     if (existing && !config.fresh) {
+      if (existing.autoApprovePermissions !== autoApprovePermissions || existing.permissionSyncPending || existing.permissionSyncInFlight) {
+        try {
+          await syncOpenCodeRoutePermissions(
+            existing,
+            autoApprovePermissions,
+            config,
+            async () => {
+              if (typeof existing.client.session?.update !== 'function') return;
+              const existingFenced = existing.nativeAgentFence === NATIVE_AGENT_FENCES.DISABLED || nativeAgentsFenced;
+              const fetched = await existing.client.sessions.get({ sessionID: existing.providerSessionId });
+              if (!fetched || typeof fetched !== 'object') {
+                throw providerError(
+                  PROVIDER_ERROR_CODES.SESSION_NOT_FOUND,
+                  `OpenCode session was not found during permission sync: ${existing.providerSessionId}`,
+                  false,
+                );
+              }
+              await existing.client.session.update({
+                sessionID: existing.providerSessionId,
+                permissions: mergeOpenCodeFencedPermissions(
+                  fetched.permissions,
+                  existingFenced,
+                  guardTools,
+                  autoApprovePermissions,
+                ),
+              });
+            },
+          );
+        } catch (error) {
+          throw this.normalizeError(error, 'restore');
+        }
+      }
       if (safeString(config.agentId)) existing.model = config.agentId!.trim();
       if (config.effort) existing.effort = config.effort;
       existing.appliedModelSignature = null;
       existing.runtimeConfig = { ...config };
-      if (existing.autoApprovePermissions !== autoApprovePermissions) {
-        existing.autoApprovePermissions = autoApprovePermissions;
-        if (typeof existing.client.session?.update === 'function') {
-          const existingFenced = existing.nativeAgentFence === NATIVE_AGENT_FENCES.DISABLED || nativeAgentsFenced;
-          let currentPerms: OpenCodeSessionPermissionRuleLike[] | undefined;
-          try {
-            const fetched = await existing.client.sessions?.get?.({ sessionID: existing.providerSessionId });
-            currentPerms = fetched?.permissions;
-          } catch {
-            currentPerms = undefined;
-          }
-          await existing.client.session.update({
-            sessionID: existing.providerSessionId,
-            permissions: mergeOpenCodeFencedPermissions(
-              currentPerms,
-              existingFenced,
-              guardTools,
-              autoApprovePermissions,
-            ),
-          });
-        }
-      }
       this.emitSessionInfo(existing);
       return routeId;
     }

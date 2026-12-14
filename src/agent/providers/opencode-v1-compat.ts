@@ -225,6 +225,48 @@ export async function evaluateOpenCodeToolExecutionGuard(
   return { action: 'allow' };
 }
 
+export interface OpenCodeRoutePermissionSyncState {
+  autoApprovePermissions: boolean;
+  permissionSyncPending?: boolean;
+  permissionSyncInFlight?: Promise<void>;
+  runtimeConfig: SessionConfig;
+}
+
+export async function syncOpenCodeRoutePermissions(
+  state: OpenCodeRoutePermissionSyncState,
+  targetAutoApprove: boolean,
+  nextConfig: SessionConfig,
+  syncRemote: () => Promise<void>,
+): Promise<void> {
+  while (state.permissionSyncInFlight) {
+    try {
+      await state.permissionSyncInFlight;
+    } catch {
+      // Previous sync failed; re-evaluate state below and retry if still needed.
+    }
+  }
+  if (state.autoApprovePermissions === targetAutoApprove && !state.permissionSyncPending) {
+    return;
+  }
+  const attempt = (async () => {
+    await syncRemote();
+    state.autoApprovePermissions = targetAutoApprove;
+    state.permissionSyncPending = false;
+    state.runtimeConfig = { ...nextConfig };
+  })();
+  state.permissionSyncInFlight = attempt;
+  try {
+    await attempt;
+  } catch (err) {
+    state.permissionSyncPending = true;
+    throw err;
+  } finally {
+    if (state.permissionSyncInFlight === attempt) {
+      state.permissionSyncInFlight = undefined;
+    }
+  }
+}
+
 export interface OpenCodePermissionGuardContext {
   operation?: string;
   pattern?: string;
@@ -747,6 +789,8 @@ interface OpenCodeSessionState {
   runtimeConfig: SessionConfig;
   nativeAgentFence: NativeAgentFence;
   autoApprovePermissions: boolean;
+  permissionSyncPending?: boolean;
+  permissionSyncInFlight?: Promise<void>;
   activeStepProviderId?: string;
 }
 
@@ -1670,38 +1714,50 @@ export class OpenCodeV1CliProvider implements TransportProvider, InteractiveQues
     const nativeAgentsFenced = this.nativeAgentFence.required(routeId, config.sessionName);
     const existing = this.sessions.get(routeId);
     if (existing && !config.fresh) {
-      if (safeString(config.agentId)) existing.model = config.agentId!.trim();
-      if (config.effort) existing.effort = config.effort;
-      existing.runtimeConfig = { ...config };
-      if (existing.autoApprovePermissions !== autoApprovePermissions) {
-        existing.autoApprovePermissions = autoApprovePermissions;
-        if (typeof existing.client.session?.update === 'function') {
-          const existingFenced = existing.nativeAgentFence === NATIVE_AGENT_FENCES.DISABLED || nativeAgentsFenced;
-          let currentPermission: unknown;
-          try {
-            if (typeof existing.client.session?.get === 'function') {
-              currentPermission = (await existing.client.session.get({
+      if (existing.autoApprovePermissions !== autoApprovePermissions || existing.permissionSyncPending || existing.permissionSyncInFlight) {
+        try {
+          await syncOpenCodeRoutePermissions(
+            existing,
+            autoApprovePermissions,
+            config,
+            async () => {
+              if (typeof existing.client.session?.update !== 'function') return;
+              const existingFenced = existing.nativeAgentFence === NATIVE_AGENT_FENCES.DISABLED || nativeAgentsFenced;
+              const sessionRes = await existing.client.session.get({
                 path: { id: existing.providerSessionId },
                 query: { directory: existing.cwd },
                 throwOnError: true,
-              }))?.data?.permission;
-            }
-          } catch {
-            currentPermission = undefined;
-          }
-          const patchRules = Array.isArray(currentPermission)
-            ? this.computeV1PermissionPatch(currentPermission, existingFenced, guardTools, autoApprovePermissions)
-            : this.buildV1SessionPermissions(existingFenced, autoApprovePermissions);
-          if (patchRules.length > 0) {
-            await existing.client.session.update({
-              path: { id: existing.providerSessionId },
-              query: { directory: existing.cwd },
-              body: { permission: patchRules },
-              throwOnError: true,
-            });
-          }
+              });
+              if (!sessionRes?.data || typeof sessionRes.data !== 'object') {
+                throw providerError(
+                  PROVIDER_ERROR_CODES.SESSION_NOT_FOUND,
+                  `OpenCode v1 session was not found during permission sync: ${existing.providerSessionId}`,
+                  false,
+                );
+              }
+              const patchRules = this.computeV1PermissionPatch(
+                sessionRes.data.permission,
+                existingFenced,
+                guardTools,
+                autoApprovePermissions,
+              );
+              if (patchRules.length > 0) {
+                await existing.client.session.update({
+                  path: { id: existing.providerSessionId },
+                  query: { directory: existing.cwd },
+                  body: { permission: patchRules },
+                  throwOnError: true,
+                });
+              }
+            },
+          );
+        } catch (error) {
+          throw this.normalizeError(error, 'restore');
         }
       }
+      if (safeString(config.agentId)) existing.model = config.agentId!.trim();
+      if (config.effort) existing.effort = config.effort;
+      existing.runtimeConfig = { ...config };
       this.emitSessionInfo(existing);
       return routeId;
     }

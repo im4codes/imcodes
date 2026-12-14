@@ -7161,17 +7161,70 @@ function atomicWritePidScriptSnippet(targetFileExpr: string): string {
       { action: '*', resource: '*', effect: 'allow' },
     ]);
 
-    // 1b. Same-route reuse (!fresh) with dangerouslySkipPermissions:false updates persisted rule & bridges approvals
+    // 1b. Same-route reuse (!fresh) with dangerouslySkipPermissions:false handles get/update failures atomically, preserves deny, and bridges concurrent callers
+    storedSessions.get('ses-v2-downgrade-1')!.permissions = [
+      { action: '*', resource: '*', effect: 'allow' },
+      { action: 'read', resource: '*', effect: 'deny' },
+    ];
     const reuseApprovals: string[] = [];
     pDefault.onApprovalRequest((_sid, req) => reuseApprovals.push(req.id));
-    await pDefault.createSession({
+    h1.client.sessions.get.mockRejectedValueOnce(new Error('transient get failure'));
+    await expect(pDefault.createSession({
+      sessionKey: 'r-v2-default',
+      cwd: '/tmp/project',
+      dangerouslySkipPermissions: false,
+    })).rejects.toThrow(/transient get failure/);
+    expect(h1.client.session.update).not.toHaveBeenCalled();
+    expect(storedSessions.get('ses-v2-downgrade-1')?.permissions).toEqual([
+      { action: '*', resource: '*', effect: 'allow' },
+      { action: 'read', resource: '*', effect: 'deny' },
+    ]);
+
+    h1.client.session.update.mockRejectedValueOnce(new Error('transient update failure'));
+    await expect(pDefault.createSession({
+      sessionKey: 'r-v2-default',
+      cwd: '/tmp/project',
+      dangerouslySkipPermissions: false,
+    })).rejects.toThrow(/transient update failure/);
+    expect(storedSessions.get('ses-v2-downgrade-1')?.permissions).toEqual([
+      { action: '*', resource: '*', effect: 'allow' },
+      { action: 'read', resource: '*', effect: 'deny' },
+    ]);
+
+    // Same-params concurrent retries wait for the single remote sync to finish
+    let releaseUpdate!: () => void;
+    const updateStarted = deferred<void>();
+    h1.client.session.update.mockImplementationOnce(async ({ sessionID, permissions }: any) => {
+      updateStarted.resolve();
+      await new Promise<void>((res) => { releaseUpdate = res; });
+      const found = storedSessions.get(sessionID);
+      if (found && Array.isArray(permissions)) found.permissions = [...permissions];
+    });
+    const updateCountBeforeRetry = h1.client.session.update.mock.calls.length;
+    const pFirstRetry = pDefault.createSession({
       sessionKey: 'r-v2-default',
       cwd: '/tmp/project',
       dangerouslySkipPermissions: false,
     });
-    expect(storedSessions.get('ses-v2-downgrade-1')?.permissions).toEqual([
-      { action: '*', resource: '*', effect: 'ask' },
-    ]);
+    await updateStarted.promise;
+    let secondSettled = false;
+    const pSecondConcurrent = pDefault.createSession({
+      sessionKey: 'r-v2-default',
+      cwd: '/tmp/project',
+      dangerouslySkipPermissions: false,
+    }).then((res) => {
+      secondSettled = true;
+      return res;
+    });
+    await Promise.resolve();
+    expect(secondSettled).toBe(false);
+    releaseUpdate();
+    await Promise.all([pFirstRetry, pSecondConcurrent]);
+    expect(h1.client.session.update.mock.calls.length - updateCountBeforeRetry).toBe(1);
+
+    const v2ReusedPerms = storedSessions.get('ses-v2-downgrade-1')!.permissions;
+    expect(evalV2Perm(v2ReusedPerms, 'bash', 'pwd')).toBe('ask');
+    expect(evalV2Perm(v2ReusedPerms, 'read', '/any/file')).toBe('deny');
     h1.queue.push({
       type: 'permission.asked',
       data: { id: 'perm-v2-reuse', sessionID: 'ses-v2-downgrade-1', action: 'bash', resources: ['pwd'], metadata: {} },
