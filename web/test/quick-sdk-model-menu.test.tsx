@@ -2437,10 +2437,12 @@ describe('QuickSdkModelMenu inside SessionControls', () => {
     ws.installAgent.mockReturnValueOnce(false);
     fireEvent.click(document.body.querySelector('[data-testid="quick-sdk-install-kimi-sdk"]') as HTMLButtonElement);
     await waitFor(() => {
-      expect(document.body.querySelector('[data-testid="quick-sdk-install-kimi-sdk"]')?.classList.contains('is-retry')).toBe(true);
+      const retry = document.body.querySelector('[data-testid="quick-sdk-install-kimi-sdk"]') as HTMLButtonElement;
+      expect(retry?.classList.contains('is-retry')).toBe(true);
+      expect(retry?.title).toBe('session.quickSwitch.installErrors.offline');
     });
 
-    // 4. Bridge authorization/validation rejection while unacked -> immediate Retry
+    // 4. Bridge authorization/validation rejection while unacked -> immediate localized Retry
     fireEvent.click(document.body.querySelector('[data-testid="quick-sdk-install-kimi-sdk"]') as HTMLButtonElement);
     ws.emitMessage({
       type: 'error',
@@ -2450,7 +2452,7 @@ describe('QuickSdkModelMenu inside SessionControls', () => {
     await waitFor(() => {
       const retry = document.body.querySelector('[data-testid="quick-sdk-install-kimi-sdk"]') as HTMLButtonElement;
       expect(retry?.classList.contains('is-retry')).toBe(true);
-      expect(retry?.title).toBe('unauthorized');
+      expect(retry?.title).toBe('session.quickSwitch.installErrors.unauthorized');
     });
 
     // 5. Lost terminal event across disconnect + reconnect: recovers to Retry when RESULT reports still uninstalled with no running snapshot
@@ -2551,6 +2553,136 @@ describe('QuickSdkModelMenu inside SessionControls', () => {
 
     await waitFor(() => {
       expect(hookApi!.installStates['kimi-sdk']?.status).toBe(AGENT_INSTALL_STATUS.FAILED);
+      expect(hookApi!.installStates['kimi-sdk']?.errorCode).toBe('ack_timeout');
     });
+  });
+
+  it('recovers cleanly when menu closes before first frame or before RESULT, even if ACK timeout fires or RESULT was missed while closed', async () => {
+    const { useAgentAvailability } = await import('../src/hooks/useAgentAvailability.js');
+
+    // Sequence 1: click -> immediate unmount before first frame -> frames missed + 35ms ack timeout while closed -> reopen forces detect and unlocks
+    {
+      const ws = makeWs();
+      let hookApi: ReturnType<typeof useAgentAvailability> | null = null;
+      function Harness() {
+        hookApi = useAgentAvailability(ws, { ackTimeoutMs: 35 });
+        return null;
+      }
+      const view1 = render(<Harness />);
+      ws.emitMessage({
+        type: AGENT_AVAILABILITY_MSG.RESULT,
+        checkedAt: Date.now(),
+        agents: { 'kimi-sdk': { installed: false, installable: true } },
+      });
+      await waitFor(() => expect(hookApi?.availability?.['kimi-sdk']?.installable).toBe(true));
+      expect(ws.detectAgents).toHaveBeenCalledTimes(1);
+
+      hookApi!.installAgent('kimi-sdk');
+      view1.unmount();
+
+      // Let ackTimeoutMs expire while unmounted
+      await new Promise((r) => setTimeout(r, 60));
+
+      const view2 = render(<Harness />);
+      await waitFor(() => expect(ws.detectAgents).toHaveBeenCalledTimes(2));
+      ws.emitMessage({
+        type: AGENT_AVAILABILITY_MSG.RESULT,
+        checkedAt: Date.now() + 100,
+        agents: { 'kimi-sdk': { installed: true, installable: true } },
+      });
+      await waitFor(() => {
+        expect(hookApi?.availability?.['kimi-sdk']?.installed).toBe(true);
+        expect(hookApi?.installStates['kimi-sdk']).toBeUndefined();
+      });
+      view2.unmount();
+    }
+
+    // Sequence 2: running -> unmount -> reopen triggers DETECT -> unmount BEFORE RESULT -> reopen again is NOT wedged by detecting=true or 60s TTL
+    {
+      const ws = makeWs();
+      let hookApi: ReturnType<typeof useAgentAvailability> | null = null;
+      function Harness() {
+        hookApi = useAgentAvailability(ws);
+        return null;
+      }
+      const view1 = render(<Harness />);
+      ws.emitMessage({
+        type: AGENT_AVAILABILITY_MSG.RESULT,
+        checkedAt: Date.now(),
+        agents: { 'kimi-sdk': { installed: false, installable: true } },
+      });
+      await waitFor(() => expect(hookApi?.availability?.['kimi-sdk']?.installable).toBe(true));
+
+      hookApi!.installAgent('kimi-sdk');
+      ws.emitMessage({
+        type: AGENT_AVAILABILITY_MSG.INSTALL_PROGRESS,
+        agentId: 'kimi-sdk',
+        status: AGENT_INSTALL_STATUS.RUNNING,
+        stage: AGENT_INSTALL_STAGE.DOWNLOADING,
+        percent: 40,
+        updatedAt: Date.now() + 5,
+      });
+      view1.unmount();
+
+      // Reopen 1: sends DETECT (#2), then unmount BEFORE RESULT arrives
+      const view2 = render(<Harness />);
+      await waitFor(() => expect(ws.detectAgents).toHaveBeenCalledTimes(2));
+      view2.unmount();
+
+      // Reopen 2: must trigger fresh DETECT (#3) rather than getting stuck on detecting=true / 60s cache!
+      const view3 = render(<Harness />);
+      await waitFor(() => expect(ws.detectAgents).toHaveBeenCalledTimes(3));
+      ws.emitMessage({
+        type: AGENT_AVAILABILITY_MSG.RESULT,
+        checkedAt: Date.now() + 200,
+        agents: { 'kimi-sdk': { installed: true, installable: true } },
+      });
+      await waitFor(() => {
+        expect(hookApi?.availability?.['kimi-sdk']?.installed).toBe(true);
+        expect(hookApi?.installStates['kimi-sdk']).toBeUndefined();
+      });
+      view3.unmount();
+    }
+
+    // Sequence 3: close menu while running, daemon finishes & pushes INSTALLED + RESULT while closed -> persistent ws listener receives them cleanly
+    {
+      const ws = makeWs();
+      let hookApi: ReturnType<typeof useAgentAvailability> | null = null;
+      function Harness() {
+        hookApi = useAgentAvailability(ws);
+        return null;
+      }
+      const view1 = render(<Harness />);
+      ws.emitMessage({
+        type: AGENT_AVAILABILITY_MSG.RESULT,
+        checkedAt: Date.now(),
+        agents: { 'kimi-sdk': { installed: false, installable: true } },
+      });
+      await waitFor(() => expect(hookApi?.availability?.['kimi-sdk']?.installable).toBe(true));
+      hookApi!.installAgent('kimi-sdk');
+      view1.unmount();
+
+      // Daemon broadcasts completion while menu is closed
+      ws.emitMessage({
+        type: AGENT_AVAILABILITY_MSG.RESULT,
+        checkedAt: Date.now() + 50,
+        agents: { 'kimi-sdk': { installed: true, installable: true } },
+      });
+      ws.emitMessage({
+        type: AGENT_AVAILABILITY_MSG.INSTALL_PROGRESS,
+        agentId: 'kimi-sdk',
+        status: AGENT_INSTALL_STATUS.INSTALLED,
+        stage: AGENT_INSTALL_STAGE.DONE,
+        percent: 100,
+        updatedAt: Date.now() + 60,
+      });
+
+      const view2 = render(<Harness />);
+      await waitFor(() => {
+        expect(hookApi?.availability?.['kimi-sdk']?.installed).toBe(true);
+        expect(hookApi?.installStates['kimi-sdk']).toBeUndefined();
+      });
+      view2.unmount();
+    }
   });
 });

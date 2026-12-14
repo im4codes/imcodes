@@ -1224,6 +1224,12 @@
       "installHint": "Instalar {{name}}",
       "installRetry": "Reintentar",
       "installRetryHint": "Error de instalación. Haz clic para reintentar.",
+      "installErrors": {
+        "unauthorized": "Solo el propietario del equipo puede instalar CLI de agentes.",
+        "rejected": "El servidor rechazó la solicitud de instalación.",
+        "offline": "El daemon está desconectado o fuera de línea.",
+        "timeout": "Se agotó el tiempo de espera de la instalación. Haz clic para reintentar."
+      },
       "installStage": {
         "starting": "Iniciando…",
         "resolving": "Resolviendo…",

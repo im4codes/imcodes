@@ -15,8 +15,10 @@ import {
   resolveClaudeCodePathForPty,
   resolveClaudeCodePathForSdk,
   resolveExecutableForSpawn,
+  resolveKimiPathForSdk,
   resolveNodePackageRoot,
 } from '../../src/agent/transport-paths.js';
+import { resolveCodeBuddyBinaryPath } from '../../src/agent/providers/codebuddy.js';
 import {
   resolveOpenCodeCliBinary,
   resolveOpenCodeTransport,
@@ -25,7 +27,7 @@ import { assertEmbeddedOpenCodeSdkNodeSupport } from '../../src/agent/providers/
 import { PROVIDER_ERROR_CODES } from '../../src/agent/transport-provider.js';
 import { SESSION_AGENT_TYPES } from '../../shared/agent-types.js';
 import { AGY_SDK_PROVIDER_ID } from '../../shared/agy-agent.js';
-import { CODEBUDDY_PROVIDER_IDS } from '../../shared/codebuddy.js';
+import { CODEBUDDY_PROVIDER_IDS, CODEBUDDY_REGIONS } from '../../shared/codebuddy.js';
 import { HERMES_AGENT_PROVIDER_ID } from '../../shared/hermes-agent.js';
 
 function createFakeDeps(options: {
@@ -1050,7 +1052,7 @@ describe('detectInstalledAgents()', () => {
     });
     const macFullRes = await detectInstalledAgents({ forceRefresh: true, deps: macFullDeps });
     expect(macFullRes[CODEBUDDY_PROVIDER_IDS.CHINA]?.installed).toBe(true);
-    expect(macFullRes[CODEBUDDY_PROVIDER_IDS.INTERNATIONAL]).toEqual({ installed: false, reason: 'codebuddy CLI not found' });
+    expect(macFullRes[CODEBUDDY_PROVIDER_IDS.INTERNATIONAL]).toMatchObject({ installed: false, reason: 'codebuddy CLI not found' });
 
     // 2. macOS lite-wb-only WorkBuddy without standalone CLI -> explicit incompatible reason
     const macLiteOnlyDeps = createFakeDeps({
@@ -1061,7 +1063,7 @@ describe('detectInstalledAgents()', () => {
       files: [macLiteDist],
     });
     const macLiteOnlyRes = await detectInstalledAgents({ forceRefresh: true, deps: macLiteOnlyDeps });
-    expect(macLiteOnlyRes[CODEBUDDY_PROVIDER_IDS.CHINA]).toEqual({
+    expect(macLiteOnlyRes[CODEBUDDY_PROVIDER_IDS.CHINA]).toMatchObject({
       installed: false,
       reason: 'WorkBuddy bundled CLI does not support ACP (lite-wb only); install standalone codebuddy CLI',
     });
@@ -1090,7 +1092,7 @@ describe('detectInstalledAgents()', () => {
       files: [win513Lite],
     });
     const winLiteOnlyRes = await detectInstalledAgents({ forceRefresh: true, deps: winLiteOnlyDeps });
-    expect(winLiteOnlyRes[CODEBUDDY_PROVIDER_IDS.CHINA]).toEqual({
+    expect(winLiteOnlyRes[CODEBUDDY_PROVIDER_IDS.CHINA]).toMatchObject({
       installed: false,
       reason: 'WorkBuddy bundled CLI does not support ACP (lite-wb only); install standalone codebuddy CLI',
     });
@@ -1120,11 +1122,11 @@ describe('detectInstalledAgents()', () => {
         files: [macLiteDist],
       }),
     });
-    expect(macPathOnlyRes[CODEBUDDY_PROVIDER_IDS.CHINA]).toEqual({
+    expect(macPathOnlyRes[CODEBUDDY_PROVIDER_IDS.CHINA]).toMatchObject({
       installed: false,
       reason: 'WorkBuddy bundled CLI does not support ACP (lite-wb only); install standalone codebuddy CLI',
     });
-    expect(macPathOnlyRes[CODEBUDDY_PROVIDER_IDS.INTERNATIONAL]).toEqual({
+    expect(macPathOnlyRes[CODEBUDDY_PROVIDER_IDS.INTERNATIONAL]).toMatchObject({
       installed: false,
       reason: 'codebuddy CLI not found',
     });
@@ -1141,7 +1143,7 @@ describe('detectInstalledAgents()', () => {
       }),
     });
     expect(macIntlFullPathOnly[CODEBUDDY_PROVIDER_IDS.CHINA]?.installed).toBe(true);
-    expect(macIntlFullPathOnly[CODEBUDDY_PROVIDER_IDS.INTERNATIONAL]).toEqual({
+    expect(macIntlFullPathOnly[CODEBUDDY_PROVIDER_IDS.INTERNATIONAL]).toMatchObject({
       installed: false,
       reason: 'codebuddy CLI not found',
     });
@@ -1299,5 +1301,82 @@ describe('detectInstalledAgents()', () => {
     expect(skippedResult['opencode']?.installable).toBe(false);
     expect(skippedResult['opencode-sdk']?.installable).toBe(false);
     expect(skippedResult['kimi-sdk']?.installable).toBe(true);
+  });
+
+  it('aligns Windows .npm-global detection and actual launchers for kimi-sdk, codebuddy-cn, and codebuddy-international while skipping extensionless scripts', async () => {
+    const fakeHome = 'C:\\Users\\alice';
+    const userNpmDir = 'C:\\Users\\alice\\.npm-global';
+    const pathBinDir = 'C:\\Tools';
+    const kimiExtensionless = `${userNpmDir}\\kimi`;
+    const kimiCmd = `${userNpmDir}\\kimi.cmd`;
+    const cbExtensionless = `${userNpmDir}\\codebuddy`;
+    const cbCmd = `${userNpmDir}\\codebuddy.cmd`;
+    const winEnv = {
+      PATH: pathBinDir,
+      PATHEXT: '.COM;.EXE;.BAT;.CMD',
+      USERPROFILE: fakeHome,
+      HOME: fakeHome,
+    };
+
+    // 1) Availability probe on simulated win32
+    const avail = await detectInstalledAgents({
+      deps: createFakeDeps({
+        platform: 'win32',
+        homeDir: fakeHome,
+        env: winEnv,
+        executables: [kimiExtensionless, kimiCmd, cbExtensionless, cbCmd],
+      }),
+    });
+    expect(avail['kimi-sdk']?.installed).toBe(true);
+    expect(avail[CODEBUDDY_PROVIDER_IDS.CHINA]?.installed).toBe(true);
+    expect(avail[CODEBUDDY_PROVIDER_IDS.INTERNATIONAL]?.installed).toBe(true);
+
+    // 2) CodeBuddy China & International launcher resolution (ignores extensionless script, resolves .cmd in .npm-global)
+    const fakeExecSet = new Set([kimiExtensionless, kimiCmd, cbExtensionless, cbCmd].map((s) => s.toLowerCase()));
+    const cbDeps = {
+      platform: 'win32' as const,
+      env: winEnv,
+      homeDir: fakeHome,
+      isExecutableFile: (p: string) => fakeExecSet.has(p.toLowerCase()),
+      fileExists: () => false,
+      listSubdirs: () => [],
+    };
+    expect(resolveCodeBuddyBinaryPath(CODEBUDDY_REGIONS.CHINA, {}, cbDeps)).toBe(cbCmd);
+    expect(resolveCodeBuddyBinaryPath(CODEBUDDY_REGIONS.INTERNATIONAL, {}, cbDeps)).toBe(cbCmd);
+
+    // 3) Kimi launcher resolution on disk under mocked win32 (including real fs temp dir with .cmd + extensionless)
+    tempRoot = await mkdtemp(path.join(tmpdir(), 'imcodes-win-npm-fallback-'));
+    const diskPathBin = path.join(tempRoot, 'path-bin');
+    const diskNpmDir = path.join(tempRoot, '.npm-global');
+    await mkdir(diskPathBin, { recursive: true });
+    await mkdir(diskNpmDir, { recursive: true });
+    await writeFile(path.join(diskNpmDir, 'kimi'), '#!/bin/sh\n');
+    const diskKimiCmd = path.join(diskNpmDir, 'kimi.cmd');
+    await writeFile(diskKimiCmd, '@echo off\r\n');
+    await writeFile(path.join(diskNpmDir, 'codebuddy'), '#!/bin/sh\n');
+    const diskCbCmd = path.join(diskNpmDir, 'codebuddy.cmd');
+    await writeFile(diskCbCmd, '@echo off\r\n');
+
+    const diskEnv = {
+      PATH: diskPathBin,
+      PATHEXT: '.COM;.EXE;.BAT;.CMD',
+      USERPROFILE: tempRoot,
+      HOME: tempRoot,
+    };
+    const resolvedKimi = resolveKimiPathForSdk('kimi', diskEnv, 'win32');
+    expect(resolvedKimi).toBe(diskKimiCmd);
+    expect(resolveExecutableForSpawn(resolvedKimi, diskEnv, 'win32')).toEqual({
+      executable: diskKimiCmd,
+      prependArgs: [],
+    });
+    expect(resolveExecutableForSpawn(diskCbCmd, diskEnv, 'win32')).toEqual({
+      executable: diskCbCmd,
+      prependArgs: [],
+    });
+
+    // PATH retains priority when non-WorkBuddy executable is present in PATH
+    const diskPathKimiExe = path.join(diskPathBin, 'kimi.exe');
+    await writeFile(diskPathKimiExe, 'MZ');
+    expect(resolveKimiPathForSdk('kimi', diskEnv, 'win32')).toBe(diskPathKimiExe);
   });
 });

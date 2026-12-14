@@ -1224,6 +1224,12 @@
       "installHint": "Install {{name}}",
       "installRetry": "Retry",
       "installRetryHint": "Installation failed. Click to retry.",
+      "installErrors": {
+        "unauthorized": "Only the machine owner can install agent CLIs.",
+        "rejected": "Install request was rejected by the server.",
+        "offline": "Daemon is offline or disconnected.",
+        "timeout": "Install request timed out. Click to retry."
+      },
       "installStage": {
         "starting": "Starting…",
         "resolving": "Resolving…",

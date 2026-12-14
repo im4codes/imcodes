@@ -18,7 +18,7 @@ import {
   type CodeBuddyProviderId,
   type CodeBuddyRegion,
 } from '../../../shared/codebuddy.js';
-import { getWindowsEnvValue } from '../transport-paths.js';
+import { getNpmUserBinDir, getWindowsEnvValue } from '../transport-paths.js';
 import { getAcpPosixSearchDirs, KimiSdkProvider, type AcpCliProviderProfile } from './kimi-sdk.js';
 
 const CODEBUDDY_CLI_NAME = 'codebuddy';
@@ -421,10 +421,12 @@ function getStandaloneSearchCandidates(
     const fixedUserExe = trimmedHome
       ? path.win32.join(trimmedHome, '.local', 'bin', `${CODEBUDDY_CLI_NAME}.exe`)
       : undefined;
+    const winUserNpmDir = trimmedHome ? getNpmUserBinDir('win32', trimmedHome) ?? undefined : undefined;
     const pathEntries = (getWindowsEnvValue(env, 'PATH') ?? '').split(';');
     const dirs = uniqueNonEmptyPaths([
       ...pathEntries,
       ...getWindowsGlobalCliDirs(env),
+      winUserNpmDir,
     ], 'win32');
     const fileNames = getWindowsLaunchableCodeBuddyNames(env);
     return uniqueNonEmptyPaths([

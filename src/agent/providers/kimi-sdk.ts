@@ -5374,7 +5374,10 @@ export class KimiSdkProvider implements TransportProvider {
     config: ProviderConfig,
     _options?: { refresh?: boolean },
   ): ReturnType<typeof resolveExecutableForSpawn> {
-    return resolveExecutableForSpawn(this.resolveBinaryPath(config));
+    const cfgEnv = config?.env && typeof config.env === 'object'
+      ? { ...process.env, ...(config.env as Record<string, string>) }
+      : process.env;
+    return resolveExecutableForSpawn(this.resolveBinaryPath(config), cfgEnv);
   }
 
   protected resolveBinaryPath(config: ProviderConfig | null): string {

@@ -1,5 +1,22 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { existsSync } from 'node:fs';
+
+const { spawnHook } = vi.hoisted(() => ({
+  spawnHook: { impl: null as ((command: string, args: readonly string[], options?: Record<string, unknown>) => unknown) | null },
+}));
+
+vi.mock('node:child_process', async (importOriginal) => {
+  const orig = await importOriginal<typeof import('node:child_process')>();
+  return {
+    ...orig,
+    spawn: (command: string, args?: readonly string[], options?: Record<string, unknown>) => {
+      if (spawnHook.impl) {
+        return spawnHook.impl(command, args ?? [], options);
+      }
+      return orig.spawn(command, args as readonly string[], options as never);
+    },
+  };
+});
 import {
   AGENT_AVAILABILITY_MSG,
   AGENT_INSTALL_STAGE,
@@ -18,6 +35,7 @@ import {
 describe('agent-cli-installer', () => {
   beforeEach(() => {
     __resetAgentCliInstallerForTests();
+    spawnHook.impl = null;
     vi.clearAllMocks();
   });
 
@@ -125,14 +143,14 @@ describe('agent-cli-installer', () => {
   });
 
   it('falls back to ~/.npm-global when global npm prefix is not writable on Unix', async () => {
-    const calls: Array<{ cmd: string; args: readonly string[] }> = [];
+    const calls: Array<{ cmd: string; args: readonly string[]; prefixEnv?: string }> = [];
     const res = await installAgentCli('kimi-sdk', {
       deps: {
         platform: 'linux',
         homeDir: '/home/alice',
         isPathWritable: async () => false,
-        runCommand: async (cmd, args) => {
-          calls.push({ cmd, args });
+        runCommand: async (cmd, args, opts) => {
+          calls.push({ cmd, args, prefixEnv: opts.env.npm_config_prefix });
           if (args[0] === 'prefix') return { code: 0, stdout: '/usr/local\n', stderr: '' };
           return { code: 0, stdout: 'added 1 package\n', stderr: '' };
         },
@@ -149,9 +167,8 @@ describe('agent-cli-installer', () => {
         '--no-audit',
         '--no-fund',
         '@moonshot-ai/kimi-code',
-        '--prefix',
-        '/home/alice/.npm-global',
       ],
+      prefixEnv: '/home/alice/.npm-global',
     });
   });
 
@@ -364,14 +381,14 @@ describe('agent-cli-installer', () => {
   });
 
   it('uses ~/.npm-global prefix on Windows when global npm prefix pre-check is unwritable', async () => {
-    const calls: string[][] = [];
+    const calls: Array<{ args: string[]; prefixEnv?: string }> = [];
     const res = await installAgentCli('pi', {
       deps: {
         platform: 'win32',
         homeDir: 'C:\\Users\\alice',
         isPathWritable: async () => false,
-        runCommand: async (_cmd, args) => {
-          calls.push([...args]);
+        runCommand: async (_cmd, args, opts) => {
+          calls.push({ args: [...args], prefixEnv: opts.env.npm_config_prefix });
           if (args[0] === 'prefix') return { code: 0, stdout: 'C:\\Program Files\\nodejs\\npm\r\n', stderr: '' };
           return { code: 0, stdout: 'installed', stderr: '' };
         },
@@ -379,6 +396,91 @@ describe('agent-cli-installer', () => {
       },
     });
     expect(res.status).toBe(AGENT_INSTALL_STATUS.INSTALLED);
-    expect(calls[1]).toEqual(['install', '-g', '--no-audit', '--no-fund', '--ignore-scripts', '@earendil-works/pi-coding-agent@1.7.0', '--prefix', 'C:\\Users\\alice\\.npm-global']);
+    expect(calls[1]).toEqual({
+      args: ['install', '-g', '--no-audit', '--no-fund', '--ignore-scripts', '@earendil-works/pi-coding-agent@1.7.0'],
+      prefixEnv: 'C:\\Users\\alice\\.npm-global',
+    });
+  });
+
+  it('passes spaced Windows user npm prefix cleanly via npm_config_prefix without cmd.exe --prefix splitting on precheck and EACCES retry', async () => {
+    const { EventEmitter } = await import('node:events');
+    const origPlatform = process.platform;
+    const spawned: Array<{ command: string; args: string[]; shell?: boolean; prefixEnv?: string; stalePrefixEnv?: string }> = [];
+
+    let scenario: 'precheck_unwritable' | 'eacces_retry' = 'precheck_unwritable';
+    spawnHook.impl = (command, args, options) => {
+      const child = new EventEmitter() as any;
+      child.stdout = new EventEmitter();
+      child.stderr = new EventEmitter();
+      child.kill = vi.fn();
+      const argList = [...args];
+      const env = (options?.env ?? {}) as Record<string, string | undefined>;
+      spawned.push({
+        command: String(command),
+        args: argList,
+        shell: options?.shell as boolean | undefined,
+        prefixEnv: env.npm_config_prefix,
+        stalePrefixEnv: env.NPM_CONFIG_PREFIX,
+      });
+      queueMicrotask(() => {
+        if (argList[0] === 'prefix') {
+          child.stdout.emit('data', Buffer.from('C:\\Program Files\\nodejs\r\n'));
+          child.emit('close', 0);
+          return;
+        }
+        if (scenario === 'eacces_retry' && !env.npm_config_prefix) {
+          child.stderr.emit('data', Buffer.from('npm ERR! Error: EACCES: permission denied'));
+          child.emit('close', 1);
+          return;
+        }
+        child.emit('close', 0);
+      });
+      return child;
+    };
+
+    Object.defineProperty(process, 'platform', { value: 'win32' });
+    try {
+      const spacedHome = 'C:\\Users\\Test User';
+      const expectedPrefix = 'C:\\Users\\Test User\\.npm-global';
+
+      // 1) Pre-check detects unwritable global prefix
+      scenario = 'precheck_unwritable';
+      const r1 = await installAgentCli('pi', {
+        deps: {
+          platform: 'win32',
+          homeDir: spacedHome,
+          env: { PATH: 'C:\\Windows\\System32', NPM_CONFIG_PREFIX: 'C:\\stale-prefix' },
+          isPathWritable: async () => false,
+          verifyInstalled: async () => ({ installed: true }),
+        },
+      });
+      expect(r1.status).toBe(AGENT_INSTALL_STATUS.INSTALLED);
+      const installCall1 = spawned.at(-1)!;
+      expect(installCall1.args).not.toContain('--prefix');
+      expect(installCall1.prefixEnv).toBe(expectedPrefix);
+      expect(installCall1.stalePrefixEnv).toBeUndefined();
+
+      // 2) Pre-check allows global install, fails EACCES, retries with npm_config_prefix
+      spawned.length = 0;
+      scenario = 'eacces_retry';
+      const r2 = await installAgentCli('pi', {
+        deps: {
+          platform: 'win32',
+          homeDir: spacedHome,
+          env: { PATH: 'C:\\Windows\\System32', NPM_CONFIG_PREFIX: 'C:\\stale-prefix' },
+          isPathWritable: async () => true,
+          verifyInstalled: async () => ({ installed: true }),
+        },
+      });
+      expect(r2.status).toBe(AGENT_INSTALL_STATUS.INSTALLED);
+      expect(spawned).toHaveLength(3);
+      expect(spawned[1].prefixEnv).toBeUndefined();
+      expect(spawned[2].args).not.toContain('--prefix');
+      expect(spawned[2].prefixEnv).toBe(expectedPrefix);
+      expect(spawned[2].stalePrefixEnv).toBeUndefined();
+    } finally {
+      spawnHook.impl = null;
+      Object.defineProperty(process, 'platform', { value: origPlatform });
+    }
   });
 });

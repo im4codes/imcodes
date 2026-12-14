@@ -12,12 +12,15 @@ import { MSG_DAEMON_OFFLINE, MSG_DAEMON_ONLINE } from '@shared/ack-protocol.js';
 import type { SessionAgentType } from '@shared/agent-types.js';
 import type { WsClient } from '../ws-client.js';
 
+export type AgentInstallClientErrorCode = 'unauthorized' | 'rejected' | 'offline' | 'ack_timeout';
+
 export interface AgentInstallState {
   status: AgentInstallStatus;
   stage: AgentInstallStage;
   percent?: number;
   detail?: string;
   error?: string;
+  errorCode?: AgentInstallClientErrorCode;
   /** Daemon-reported wall-clock timestamp; compared only against prior remote timestamps, never client Date.now(). */
   remoteUpdatedAt?: number;
   updatedAt: number;
@@ -37,6 +40,7 @@ interface AvailabilityStoreEntry {
   ackTimers: Map<string, ReturnType<typeof setTimeout>>;
   needsInstallSync: boolean;
   subscribers: Set<() => void>;
+  wsUnsub: (() => void) | null;
 }
 
 const DEFAULT_STALE_MS = 60_000;
@@ -56,6 +60,7 @@ function getOrCreateStore(ws: WsClient): AvailabilityStoreEntry {
       ackTimers: new Map(),
       needsInstallSync: false,
       subscribers: new Set(),
+      wsUnsub: null,
     };
     wsAvailabilityStore.set(ws, entry);
   }
@@ -81,34 +86,59 @@ function clearInstallState(store: AvailabilityStoreEntry, agentId: string): void
   delete store.installStates[agentId];
 }
 
+function hasActiveRunningInstall(store: AvailabilityStoreEntry): boolean {
+  return Object.values(store.installStates).some((s) => s?.status === AGENT_INSTALL_STATUS.RUNNING);
+}
+
+function cleanupWsSubscriptionIfIdle(store: AvailabilityStoreEntry): void {
+  if (
+    store.subscribers.size === 0
+    && !hasActiveRunningInstall(store)
+    && !store.detecting
+    && !store.needsInstallSync
+    && store.wsUnsub
+  ) {
+    const unsub = store.wsUnsub;
+    store.wsUnsub = null;
+    unsub();
+  }
+}
+
 function markInstallFailed(
   store: AvailabilityStoreEntry,
   agentId: string,
-  error?: string,
-  detectSeqSnapshot = store.detectSeq,
+  opts: {
+    error?: string;
+    errorCode?: AgentInstallClientErrorCode;
+    detectSeqSnapshot?: number;
+  } = {},
 ): void {
   clearAckTimer(store, agentId);
   const prev = store.installStates[agentId];
   store.installStates[agentId] = {
     status: AGENT_INSTALL_STATUS.FAILED,
     stage: AGENT_INSTALL_STAGE.FAILED,
-    ...(error ? { error } : {}),
+    ...(opts.error ? { error: opts.error } : {}),
+    ...(opts.errorCode ? { errorCode: opts.errorCode } : {}),
     ...(prev?.remoteUpdatedAt !== undefined ? { remoteUpdatedAt: prev.remoteUpdatedAt } : {}),
     updatedAt: Date.now(),
-    detectSeqSnapshot,
+    detectSeqSnapshot: opts.detectSeqSnapshot ?? store.detectSeq,
   };
 }
 
-function hasActiveRunningInstall(store: AvailabilityStoreEntry): boolean {
-  return Object.values(store.installStates).some((s) => s?.status === AGENT_INSTALL_STATUS.RUNNING);
-}
-
-function failUnackedInstalls(store: AvailabilityStoreEntry, error?: string, targetAgentId?: string): boolean {
+function failUnackedInstalls(
+  store: AvailabilityStoreEntry,
+  opts: { error?: string; errorCode?: AgentInstallClientErrorCode; targetAgentId?: string } = {},
+): boolean {
   let changed = false;
   for (const [agentId, state] of Object.entries(store.installStates)) {
     if (!state || state.status !== AGENT_INSTALL_STATUS.RUNNING || !state.awaitingRemoteAck) continue;
-    if (targetAgentId && agentId !== targetAgentId) continue;
-    markInstallFailed(store, agentId, error, state.detectSeqSnapshot);
+    if (opts.targetAgentId && agentId !== opts.targetAgentId) continue;
+    markInstallFailed(store, agentId, {
+      ...(opts.error ? { error: opts.error } : {}),
+      ...(opts.errorCode ? { errorCode: opts.errorCode } : {}),
+      detectSeqSnapshot: state.detectSeqSnapshot,
+    });
     changed = true;
   }
   return changed;
@@ -127,6 +157,99 @@ function requestDetect(store: AvailabilityStoreEntry, ws: WsClient, forceRefresh
     store.detecting = false;
     notifyStore(store);
   }
+}
+
+function ensureWsSubscription(store: AvailabilityStoreEntry, ws: WsClient): void {
+  if (store.wsUnsub || typeof ws.onMessage !== 'function') return;
+  store.wsUnsub = ws.onMessage((msg) => {
+    if (msg.type === AGENT_AVAILABILITY_MSG.RESULT) {
+      if (typeof msg.checkedAt === 'number' && msg.checkedAt < store.checkedAt) {
+        return;
+      }
+      if (typeof msg.checkedAt === 'number') {
+        store.checkedAt = msg.checkedAt;
+      }
+      const nextAgents = msg.agents ?? {};
+      store.agents = nextAgents;
+      store.detecting = false;
+      store.needsInstallSync = false;
+
+      for (const [agentId, state] of Object.entries(store.installStates)) {
+        if (!state) continue;
+        const entry = nextAgents[agentId];
+        // Authoritative capability check: clear completed, non-installable, or legacy-daemon states.
+        if (!entry || entry.installed === true || entry.installable !== true) {
+          clearInstallState(store, agentId);
+          continue;
+        }
+        // Reconcile lost terminal state when a newer DETECT round completes without an active snapshot.
+        if (
+          state.status === AGENT_INSTALL_STATUS.RUNNING
+          && store.detectSeq > state.detectSeqSnapshot
+        ) {
+          markInstallFailed(store, agentId, { detectSeqSnapshot: store.detectSeq });
+        }
+      }
+      notifyStore(store);
+      cleanupWsSubscriptionIfIdle(store);
+      return;
+    }
+
+    if (msg.type === AGENT_AVAILABILITY_MSG.INSTALL_PROGRESS) {
+      const parsed = validateSessionInstallAgentProgressMessage(msg);
+      if (!parsed) return;
+      const prev = store.installStates[parsed.agentId];
+      // Never compare remote daemon timestamps to local browser Date.now(); compare remote-to-remote only.
+      if (prev?.remoteUpdatedAt !== undefined && parsed.updatedAt < prev.remoteUpdatedAt) {
+        return;
+      }
+      clearAckTimer(store, parsed.agentId);
+      if (parsed.status === AGENT_INSTALL_STATUS.INSTALLED && store.agents?.[parsed.agentId]?.installed) {
+        clearInstallState(store, parsed.agentId);
+      } else {
+        store.installStates[parsed.agentId] = {
+          status: parsed.status,
+          stage: parsed.stage,
+          ...(parsed.percent !== undefined ? { percent: parsed.percent } : {}),
+          ...(parsed.detail ? { detail: parsed.detail } : {}),
+          ...(parsed.error ? { error: parsed.error } : {}),
+          remoteUpdatedAt: parsed.updatedAt,
+          updatedAt: parsed.updatedAt,
+          awaitingRemoteAck: false,
+          detectSeqSnapshot: store.detectSeq,
+        };
+      }
+      notifyStore(store);
+      cleanupWsSubscriptionIfIdle(store);
+      return;
+    }
+
+    if (msg.type === 'error' && msg.originalType === AGENT_AVAILABILITY_MSG.INSTALL) {
+      const errorCode: AgentInstallClientErrorCode = msg.code === 'unauthorized' ? 'unauthorized' : 'rejected';
+      if (failUnackedInstalls(store, { error: msg.message, errorCode, targetAgentId: msg.agentId })) {
+        notifyStore(store);
+        cleanupWsSubscriptionIfIdle(store);
+      }
+      return;
+    }
+
+    if (msg.type === MSG_DAEMON_OFFLINE) {
+      let changed = failUnackedInstalls(store, { errorCode: 'offline' });
+      if (hasActiveRunningInstall(store)) {
+        store.needsInstallSync = true;
+        changed = true;
+      }
+      if (changed) notifyStore(store);
+      cleanupWsSubscriptionIfIdle(store);
+      return;
+    }
+
+    if (msg.type === MSG_DAEMON_ONLINE) {
+      if (store.subscribers.size > 0 && (store.needsInstallSync || hasActiveRunningInstall(store))) {
+        requestDetect(store, ws, true);
+      }
+    }
+  });
 }
 
 export interface UseAgentAvailabilityOptions {
@@ -160,101 +283,15 @@ export function useAgentAvailability(
   useEffect(() => {
     if (!ws || !store) return;
     store.subscribers.add(bump);
-
-    const unsub = typeof ws.onMessage === 'function'
-      ? ws.onMessage((msg) => {
-          if (msg.type === AGENT_AVAILABILITY_MSG.RESULT) {
-            if (typeof msg.checkedAt === 'number' && msg.checkedAt < store.checkedAt) {
-              return;
-            }
-            if (typeof msg.checkedAt === 'number') {
-              store.checkedAt = msg.checkedAt;
-            }
-            const nextAgents = msg.agents ?? {};
-            store.agents = nextAgents;
-            store.detecting = false;
-
-            for (const [agentId, state] of Object.entries(store.installStates)) {
-              if (!state) continue;
-              const entry = nextAgents[agentId];
-              // Authoritative capability check: clear completed, non-installable, or legacy-daemon states.
-              if (!entry || entry.installed === true || entry.installable !== true) {
-                clearInstallState(store, agentId);
-                continue;
-              }
-              // Reconcile lost terminal state when a newer DETECT round completes without an active snapshot.
-              if (
-                state.status === AGENT_INSTALL_STATUS.RUNNING
-                && store.detectSeq > state.detectSeqSnapshot
-              ) {
-                markInstallFailed(store, agentId, undefined, store.detectSeq);
-              }
-            }
-            notifyStore(store);
-            return;
-          }
-
-          if (msg.type === AGENT_AVAILABILITY_MSG.INSTALL_PROGRESS) {
-            const parsed = validateSessionInstallAgentProgressMessage(msg);
-            if (!parsed) return;
-            const prev = store.installStates[parsed.agentId];
-            // Never compare remote daemon timestamps to local browser Date.now(); compare remote-to-remote only.
-            if (prev?.remoteUpdatedAt !== undefined && parsed.updatedAt < prev.remoteUpdatedAt) {
-              return;
-            }
-            clearAckTimer(store, parsed.agentId);
-            if (parsed.status === AGENT_INSTALL_STATUS.INSTALLED && store.agents?.[parsed.agentId]?.installed) {
-              clearInstallState(store, parsed.agentId);
-            } else {
-              store.installStates[parsed.agentId] = {
-                status: parsed.status,
-                stage: parsed.stage,
-                ...(parsed.percent !== undefined ? { percent: parsed.percent } : {}),
-                ...(parsed.detail ? { detail: parsed.detail } : {}),
-                ...(parsed.error ? { error: parsed.error } : {}),
-                remoteUpdatedAt: parsed.updatedAt,
-                updatedAt: parsed.updatedAt,
-                awaitingRemoteAck: false,
-                detectSeqSnapshot: store.detectSeq,
-              };
-            }
-            notifyStore(store);
-            return;
-          }
-
-          if (msg.type === 'error' && msg.originalType === AGENT_AVAILABILITY_MSG.INSTALL) {
-            const errText = msg.message || msg.code || 'Install request rejected';
-            if (failUnackedInstalls(store, errText, msg.agentId)) {
-              notifyStore(store);
-            }
-            return;
-          }
-
-          if (msg.type === MSG_DAEMON_OFFLINE) {
-            let changed = failUnackedInstalls(store);
-            if (hasActiveRunningInstall(store)) {
-              store.needsInstallSync = true;
-              changed = true;
-            }
-            if (changed) notifyStore(store);
-            return;
-          }
-
-          if (msg.type === MSG_DAEMON_ONLINE) {
-            if (enabled && (store.needsInstallSync || hasActiveRunningInstall(store))) {
-              requestDetect(store, ws, true);
-            }
-          }
-        })
-      : undefined;
+    ensureWsSubscription(store, ws);
 
     if (enabled && typeof ws.detectAgents === 'function') {
       const now = Date.now();
-      const hasRunning = hasActiveRunningInstall(store);
+      const needsSync = store.needsInstallSync || hasActiveRunningInstall(store);
       const isStale = store.agents === null
         ? (now - store.lastRequestedAt > staleMs)
         : (now - Math.max(store.checkedAt, store.lastRequestedAt) > staleMs);
-      if (hasRunning && ws.connected !== false && !store.detecting) {
+      if (needsSync && ws.connected !== false && !store.detecting) {
         requestDetect(store, ws, true);
       } else if (isStale) {
         requestDetect(store, ws, false);
@@ -263,7 +300,15 @@ export function useAgentAvailability(
 
     return () => {
       store.subscribers.delete(bump);
-      unsub?.();
+      if (store.subscribers.size === 0) {
+        // Keep persistent ws subscription alive while an install/probe is active,
+        // and mark for forced resync on next open in case the socket drops frames while closed.
+        if (store.detecting || hasActiveRunningInstall(store)) {
+          store.needsInstallSync = true;
+          store.detecting = false;
+        }
+        cleanupWsSubscriptionIfIdle(store);
+      }
     };
   }, [ws, store, enabled, staleMs, bump]);
 
@@ -273,7 +318,7 @@ export function useAgentAvailability(
     if (!ws || !store) return;
 
     if (!isConnected) {
-      let changed = failUnackedInstalls(store);
+      let changed = failUnackedInstalls(store, { errorCode: 'offline' });
       if (hasActiveRunningInstall(store)) {
         store.needsInstallSync = true;
         changed = true;
@@ -289,6 +334,7 @@ export function useAgentAvailability(
 
   const refresh = useCallback((forceRefresh = true) => {
     if (!ws || !store) return;
+    ensureWsSubscription(store, ws);
     requestDetect(store, ws, forceRefresh);
   }, [ws, store]);
 
@@ -298,6 +344,7 @@ export function useAgentAvailability(
     if (store.installStates[agentId]?.status === AGENT_INSTALL_STATUS.RUNNING) {
       return;
     }
+    ensureWsSubscription(store, ws);
 
     const sentSeq = store.detectSeq;
     clearAckTimer(store, agentId);
@@ -314,8 +361,15 @@ export function useAgentAvailability(
         store.ackTimers.delete(agentId);
         const cur = store.installStates[agentId];
         if (cur?.status === AGENT_INSTALL_STATUS.RUNNING && cur.awaitingRemoteAck) {
-          markInstallFailed(store, agentId, undefined, cur.detectSeqSnapshot);
+          if (store.subscribers.size === 0) {
+            store.needsInstallSync = true;
+          }
+          markInstallFailed(store, agentId, {
+            errorCode: 'ack_timeout',
+            detectSeqSnapshot: cur.detectSeqSnapshot,
+          });
           notifyStore(store);
+          cleanupWsSubscriptionIfIdle(store);
         }
       }, ackTimeoutMs);
       store.ackTimers.set(agentId, timer);
@@ -325,17 +379,20 @@ export function useAgentAvailability(
     try {
       const sent = ws.installAgent(agentId);
       if (sent === false) {
-        markInstallFailed(store, agentId, undefined, sentSeq);
+        markInstallFailed(store, agentId, {
+          errorCode: 'offline',
+          detectSeqSnapshot: sentSeq,
+        });
         notifyStore(store);
+        cleanupWsSubscriptionIfIdle(store);
       }
     } catch (err) {
-      markInstallFailed(
-        store,
-        agentId,
-        err instanceof Error ? err.message : String(err),
-        sentSeq,
-      );
+      markInstallFailed(store, agentId, {
+        error: err instanceof Error ? err.message : String(err),
+        detectSeqSnapshot: sentSeq,
+      });
       notifyStore(store);
+      cleanupWsSubscriptionIfIdle(store);
     }
   }, [ws, store, ackTimeoutMs]);
 

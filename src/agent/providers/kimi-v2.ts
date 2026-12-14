@@ -930,7 +930,7 @@ export class KimiV2Provider implements TransportProvider {
       ? this.providerConfig.binaryPath.trim()
       : '';
     const raw = explicit || resolveKimiPathForSdk('kimi', env);
-    return resolveExecutableForSpawn(raw);
+    return resolveExecutableForSpawn(raw, env);
   }
 
   private buildSpawnEnv(sessionConfig?: SessionConfig): NodeJS.ProcessEnv {

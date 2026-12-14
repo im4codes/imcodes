@@ -1224,6 +1224,12 @@
       "installHint": "安装 {{name}}",
       "installRetry": "重试",
       "installRetryHint": "安装失败，点击重试。",
+      "installErrors": {
+        "unauthorized": "仅宿主机所有者可执行一键安装。",
+        "rejected": "安装请求被服务端拒绝。",
+        "offline": "Daemon 离线或连接已断开。",
+        "timeout": "安装请求超时，请点击重试。"
+      },
       "installStage": {
         "starting": "启动中…",
         "resolving": "解析中…",

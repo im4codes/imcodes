@@ -1224,6 +1224,12 @@
       "installHint": "{{name}} をインストール",
       "installRetry": "再試行",
       "installRetryHint": "インストールに失敗しました。クリックして再試行します。",
+      "installErrors": {
+        "unauthorized": "エージェント CLI をインストールできるのはマシンの所有者のみです。",
+        "rejected": "インストール要求がサーバーに拒否されました。",
+        "offline": "デーモンがオフラインまたは切断されています。",
+        "timeout": "インストール要求がタイムアウトしました。クリックして再試行してください。"
+      },
       "installStage": {
         "starting": "開始中…",
         "resolving": "解決中…",

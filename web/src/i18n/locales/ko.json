@@ -1224,6 +1224,12 @@
       "installHint": "{{name}} 설치",
       "installRetry": "재시도",
       "installRetryHint": "설치에 실패했습니다. 클릭하여 다시 시도하세요.",
+      "installErrors": {
+        "unauthorized": "에이전트 CLI 설치는 머신 소유자만 실행할 수 있습니다.",
+        "rejected": "서버가 설치 요청을 거부했습니다.",
+        "offline": "데몬이 오프라인이거나 연결이 끊겼습니다.",
+        "timeout": "설치 요청 시간이 초과되었습니다. 클릭하여 다시 시도하세요."
+      },
       "installStage": {
         "starting": "시작 중…",
         "resolving": "확인 중…",

@@ -10,7 +10,7 @@ import {
 } from '@shared/cc-presets.js';
 import { patchSession, patchSubSession } from '../api.js';
 import { saveAgyModelPreference } from '../agy-model-preference.js';
-import { useAgentAvailability } from '../hooks/useAgentAvailability.js';
+import { useAgentAvailability, type AgentInstallState } from '../hooks/useAgentAvailability.js';
 import { useCcPresets } from '../hooks/useCcPresets.js';
 import { isShareScopedState } from '../tab-sharing-ui.js';
 import {
@@ -280,6 +280,14 @@ export function QuickSdkModelMenu({
   } = useAgentAvailability(ws, { enabled: splitAllowed && modelOpen });
   const isShareSession = isShareScopedState(activeSession?.sharedState);
   const { presets: ccPresets } = useCcPresets(ws, { enabled: splitAllowed && modelOpen });
+
+  const formatInstallError = (state?: AgentInstallState): string => {
+    if (state?.errorCode === 'unauthorized') return t('session.quickSwitch.installErrors.unauthorized');
+    if (state?.errorCode === 'rejected') return t('session.quickSwitch.installErrors.rejected');
+    if (state?.errorCode === 'offline') return t('session.quickSwitch.installErrors.offline');
+    if (state?.errorCode === 'ack_timeout') return t('session.quickSwitch.installErrors.timeout');
+    return state?.error || t('session.quickSwitch.installRetryHint');
+  };
 
   const formatInstallStage = (stage: AgentInstallStage): string => {
     switch (stage) {
@@ -700,7 +708,7 @@ export function QuickSdkModelMenu({
                           data-testid={`quick-sdk-install-${choice.id}`}
                           disabled={actionDisabled || !ws?.connected}
                           title={isInstallFailed
-                            ? (installState?.error || t('session.quickSwitch.installRetryHint'))
+                            ? formatInstallError(installState)
                             : t('session.quickSwitch.installHint', { name: label })}
                           onClick={(e) => {
                             e.stopPropagation();

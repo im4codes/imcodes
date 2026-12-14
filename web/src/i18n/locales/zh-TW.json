@@ -1224,6 +1224,12 @@
       "installHint": "安裝 {{name}}",
       "installRetry": "重試",
       "installRetryHint": "安裝失敗，點擊重試。",
+      "installErrors": {
+        "unauthorized": "僅主機擁有者可執行一鍵安裝。",
+        "rejected": "安裝請求已被伺服器拒絕。",
+        "offline": "Daemon 離線或連線已中斷。",
+        "timeout": "安裝請求逾時，請點擊重試。"
+      },
       "installStage": {
         "starting": "啟動中…",
         "resolving": "解析中…",

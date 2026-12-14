@@ -43,7 +43,7 @@ import {
 import { killProcessTree } from '../util/kill-process-tree.js';
 import { DSH_SUPPORTED_PACKAGE } from './providers/deepseek-harness/runtime.js';
 import { PI_SUPPORTED_PACKAGE } from './providers/pi/runtime.js';
-import { getNpmUserPrefixDir } from './transport-paths.js';
+import { getNpmUserPrefixDir, omitWindowsEnvKeys } from './transport-paths.js';
 
 const DEFAULT_COMMAND_TIMEOUT_MS = 5 * 60_000;
 const DEFAULT_SCRIPT_DOWNLOAD_TIMEOUT_MS = 30_000;
@@ -459,8 +459,8 @@ async function runNpmPackageInstall(
   emit(AGENT_INSTALL_STAGE.RESOLVING, { detail: plan.packageName });
 
   // Probe global npm prefix first; if unwritable (e.g. root-owned /usr/local or locked Windows prefix),
-  // install into user-scoped ~/.npm-global matching probe and launcher fallback resolution.
-  let prefixArgs: string[] = [];
+  // configure user-scoped ~/.npm-global via child env (npm_config_prefix) so paths with spaces never split under cmd.exe.
+  let useUserPrefixEnv = false;
   if (userPrefix) {
     try {
       const prefixProbe = await deps.runCommand(npmBin, ['prefix', '-g'], {
@@ -474,7 +474,7 @@ async function runNpmPackageInstall(
           const checkDir = deps.platform === 'win32' ? globalPrefix : path.posix.join(globalPrefix, 'lib');
           const writable = (await deps.isPathWritable(checkDir)) || (await deps.isPathWritable(globalPrefix));
           if (!writable) {
-            prefixArgs = ['--prefix', userPrefix];
+            useUserPrefixEnv = true;
           }
         }
       }
@@ -483,10 +483,16 @@ async function runNpmPackageInstall(
     }
   }
 
+  const envWithUserPrefix = (): NodeJS.ProcessEnv => (
+    userPrefix
+      ? { ...omitWindowsEnvKeys(deps.env, 'npm_config_prefix'), npm_config_prefix: userPrefix }
+      : deps.env
+  );
+
   emit(AGENT_INSTALL_STAGE.INSTALLING, { detail: plan.packageName });
   try {
-    const first = await deps.runCommand(npmBin, [...baseArgs, ...prefixArgs], {
-      env: deps.env,
+    const first = await deps.runCommand(npmBin, baseArgs, {
+      env: useUserPrefixEnv ? envWithUserPrefix() : deps.env,
       timeoutMs: deps.commandTimeoutMs,
       cwd: deps.homeDir || undefined,
     });
@@ -496,14 +502,14 @@ async function runNpmPackageInstall(
     const combined = `${first.stderr}\n${first.stdout}`;
     if (
       userPrefix
-      && prefixArgs.length === 0
+      && !useUserPrefixEnv
       && /EACCES|EPERM|permission denied|access is denied/i.test(combined)
     ) {
       const retry = await deps.runCommand(
         npmBin,
-        [...baseArgs, '--prefix', userPrefix],
+        baseArgs,
         {
-          env: deps.env,
+          env: envWithUserPrefix(),
           timeoutMs: deps.commandTimeoutMs,
           cwd: deps.homeDir || undefined,
         },

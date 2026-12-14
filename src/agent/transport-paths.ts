@@ -97,7 +97,7 @@ export function resolveBinaryOnWindows(
 ): string {
   if (platform !== 'win32') return name;
   // Already absolute and exists as a regular file? Use as-is.
-  if (path.isAbsolute(name) && isRegularFileSync(name)) return name;
+  if (isAbsoluteSmart(name) && isRegularFileSync(name)) return name;
   // Windows path/ext delimiter is always ';'.  Hard-code it instead of
   // importing `delimiter` from node:path because that constant is the host
   // OS delimiter (':' on Linux), which breaks tests that fake
@@ -105,7 +105,7 @@ export function resolveBinaryOnWindows(
   const WIN_DELIMITER = ';';
   const pathDirs = uniqueNonEmpty([
     ...(getWindowsEnvValue(env, 'PATH') ?? '').split(WIN_DELIMITER),
-    ...getWindowsGlobalCliDirs(env),
+    ...getUserNpmCliDirs({ platform: 'win32', env }),
   ]);
   const pathExtRaw = getWindowsEnvValue(env, 'PATHEXT') ?? '.COM;.EXE;.BAT;.CMD';
   const exts = uniqueNonEmpty(
@@ -1418,20 +1418,24 @@ export function resolveCursorPathForSdk(name = 'cursor-agent'): string {
 
 export const KIMI_CLI_PATH_ENV = 'KIMI_CLI_PATH';
 
-function getWindowsKimiInstallCandidates(name: string, env: NodeJS.ProcessEnv = process.env): string[] {
-  const basename = path.win32.basename(name);
-  const hasExt = /\.[^\\/]+$/.test(basename);
-  const fileNames = hasExt ? [basename] : [basename, `${basename}.exe`, `${basename}.cmd`, `${basename}.bat`];
-  const kimiCodeHome = env.KIMI_CODE_HOME?.trim();
-  const dirs = uniqueNonEmpty([
-    kimiCodeHome ? path.win32.join(kimiCodeHome, 'bin') : undefined,
-    env.USERPROFILE ? path.win32.join(env.USERPROFILE, '.kimi-code', 'bin') : undefined,
-    env.USERPROFILE ? path.win32.join(env.USERPROFILE, '.local', 'bin') : undefined,
-    ...getWindowsGlobalCliDirs(),
-    env.LOCALAPPDATA ? path.win32.join(env.LOCALAPPDATA, 'Programs', 'kimi-code', 'bin') : undefined,
-    env.LOCALAPPDATA ? path.win32.join(env.LOCALAPPDATA, 'bin') : undefined,
+function getWindowsKimiPreferredDirs(env: NodeJS.ProcessEnv = process.env): string[] {
+  const kimiCodeHome = getWindowsEnvValue(env, 'KIMI_CODE_HOME')?.trim();
+  const userProfile = getWindowsEnvValue(env, 'USERPROFILE') || getWindowsEnvValue(env, 'HOME');
+  return uniqueNonEmpty([
+    kimiCodeHome ? joinSmart(kimiCodeHome, 'bin') : undefined,
+    userProfile ? joinSmart(userProfile, '.kimi-code', 'bin') : undefined,
   ]);
-  return dirs.flatMap((dir) => fileNames.map((fileName) => path.win32.join(dir, fileName)));
+}
+
+function getWindowsKimiFallbackDirs(env: NodeJS.ProcessEnv = process.env): string[] {
+  const userProfile = getWindowsEnvValue(env, 'USERPROFILE') || getWindowsEnvValue(env, 'HOME');
+  const localAppData = getWindowsEnvValue(env, 'LOCALAPPDATA');
+  return uniqueNonEmpty([
+    ...getUserNpmCliDirs({ platform: 'win32', env }),
+    userProfile ? joinSmart(userProfile, '.local', 'bin') : undefined,
+    localAppData ? joinSmart(localAppData, 'Programs', 'kimi-code', 'bin') : undefined,
+    localAppData ? joinSmart(localAppData, 'bin') : undefined,
+  ]);
 }
 
 function getUnixKimiInstallCandidates(env: NodeJS.ProcessEnv = process.env): string[] {
@@ -1451,23 +1455,34 @@ function getUnixKimiInstallCandidates(env: NodeJS.ProcessEnv = process.env): str
 
 /** Resolve a CLI path for Kimi Code CLI (`kimi`).
  *  Supports both Kimi Code CLI v2 (`@moonshot-ai/kimi-code`, `~/.kimi-code/bin/kimi`, `$KIMI_CODE_HOME/bin/kimi`)
- *  and legacy Python `kimi-cli` 1.x (`~/.local/bin/kimi`) under sparse daemon PATHs. */
-export function resolveKimiPathForSdk(name = 'kimi', env: NodeJS.ProcessEnv = process.env): string {
-  const override = name === 'kimi' ? env[KIMI_CLI_PATH_ENV]?.trim() : undefined;
+ *  and legacy Python `kimi-cli` 1.x (`~/.local/bin/kimi`) as well as `~/.npm-global` under sparse daemon PATHs. */
+export function resolveKimiPathForSdk(
+  name = 'kimi',
+  env: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform,
+): string {
+  const override = name === 'kimi' ? getWindowsEnvValue(env, KIMI_CLI_PATH_ENV)?.trim() : undefined;
   if (override && existsSync(override)) {
-    if (process.platform === 'win32' && /\.(cmd|bat)$/i.test(override)) {
+    if (platform === 'win32' && /\.(cmd|bat)$/i.test(override)) {
       return parseNpmCmdShim(override) ?? override;
     }
     return override;
   }
-  if (process.platform === 'win32') {
+  if (platform === 'win32') {
     if (isAbsoluteSmart(name) || hasPathSeparator(name)) {
       if (/\.(cmd|bat)$/i.test(name)) {
         return parseNpmCmdShim(name) ?? name;
       }
       return name;
     }
-    const resolved = resolveBinaryWithWindowsFallbacks(name, getWindowsKimiInstallCandidates(name, env));
+    const isBinaryFile = (filePath: string) => isRegularFileSync(filePath);
+    const preferred = searchBinaryInDirs(name, getWindowsKimiPreferredDirs(env), { platform: 'win32', env, isBinaryFile });
+    const resolved = preferred ?? resolveCliBinaryWithFallback(name, {
+      platform: 'win32',
+      env,
+      trailingDirs: getWindowsKimiFallbackDirs(env),
+      isBinaryFile,
+    });
     if (/\.(cmd|bat)$/i.test(resolved)) {
       return parseNpmCmdShim(resolved) ?? resolved;
     }
@@ -1509,11 +1524,15 @@ export interface ResolvedExecutable {
  *    `node script.js` invocation, and returns `(node.exe, [scriptPath])`.
  *    This is what the @anthropic-ai/claude-agent-sdk needs because it spawns
  *    `pathToClaudeCodeExecutable` directly without `shell: true`. */
-export function resolveExecutableForSpawn(name: string): ResolvedExecutable {
-  if (process.platform !== 'win32') {
+export function resolveExecutableForSpawn(
+  name: string,
+  env: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform,
+): ResolvedExecutable {
+  if (platform !== 'win32') {
     return { executable: name, prependArgs: [] };
   }
-  const resolved = resolveBinaryOnWindows(name);
+  const resolved = resolveBinaryOnWindows(name, env, platform);
   // Real binary (.exe / .com): use directly.
   if (/\.(exe|com)$/i.test(resolved)) {
     return { executable: resolved, prependArgs: [] };
