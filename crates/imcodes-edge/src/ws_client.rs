@@ -1971,9 +1971,9 @@ mod tests {
         )
         .await;
         let reply = out_rx.recv().await.unwrap();
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
         assert_eq!(reply["type"], "file.directory_list_done");
-        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
         {
             assert_eq!(reply["type"], "file.directory_list_error");
             assert_eq!(reply["error"], "unsupported_platform");
