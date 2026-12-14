@@ -763,6 +763,7 @@ export function createPcAppGlobalVoice(deps: PcAppGlobalVoiceDeps): PcAppGlobalV
   let finalText: string | null = null;
   let latestLevel = 0;
   let lastLevelSentAt = 0;
+  let pendingDrainError: { code: string; message?: string } | null = null;
   let activeSessionId = 0;
   let activeTarget: GlobalVoiceActiveTarget | null = null;
   let previewExpanded = false;
@@ -1099,12 +1100,36 @@ export function createPcAppGlobalVoice(deps: PcAppGlobalVoiceDeps): PcAppGlobalV
     }
   };
 
+  const extractNonEmptyDictationText = (): string => {
+    const trimmedFinal = finalText?.trim() ?? '';
+    return trimmedFinal || latestText.trim();
+  };
+
+  const emitSendActiveFallbackOnce = (
+    text: string,
+    targetSnapshot: GlobalVoiceActiveTarget | null,
+    hadActiveTarget: boolean,
+    errorDetail?: string,
+  ): void => {
+    if (!hadActiveTarget || !targetSnapshot) {
+      deps.log?.(`global-voice send_active fallback reason=no_active_session len=${text.length}`);
+      deps.onSendToActiveFallback?.(text, 'no_active_session');
+      return;
+    }
+    const sessionLabel = targetSnapshot.label || targetSnapshot.sessionName;
+    deps.log?.(
+      `global-voice send_active fallback reason=send_failed len=${text.length} err=${errorDetail ?? 'unknown'}`,
+    );
+    deps.onSendToActiveFallback?.(text, 'send_failed', sessionLabel, errorDetail);
+  };
+
   const resetActiveDictationState = (): void => {
     phase = 'idle';
     cancelRequestedDuringStart = false;
     startCallSettled = false;
     pendingStartCompletion = null;
     pendingEnterOnPaste = false;
+    pendingDrainError = null;
     latestText = '';
     finalText = null;
     latestLevel = 0;
@@ -1134,10 +1159,12 @@ export function createPcAppGlobalVoice(deps: PcAppGlobalVoiceDeps): PcAppGlobalV
       if (sessionId !== activeSessionId) return;
       hideOverlay();
 
-      const textToPaste = (finalText ?? latestText).trim();
+      const textToPaste = extractNonEmptyDictationText();
       if (textToPaste && !disposed && enabled) {
         phase = 'pasting';
         await pasteRecognizedText(textToPaste, shouldSendEnter);
+      } else if (pendingDrainError) {
+        deps.onError?.(pendingDrainError.code, pendingDrainError.message);
       }
     } finally {
       if (sessionId === activeSessionId) {
@@ -1157,36 +1184,35 @@ export function createPcAppGlobalVoice(deps: PcAppGlobalVoiceDeps): PcAppGlobalV
     phase = 'draining';
     syncHotkeyDictationState();
     showOverlay('draining', latestText, 0, 'voiceHud.sending');
+    let stopErrorMsg: string | null = null;
     try {
       try {
         await deps.voice.stopListening();
       } catch (err) {
-        if (sessionId === activeSessionId) {
-          hideOverlay();
-          const textToPreserve = (finalText ?? latestText).trim();
-          if (textToPreserve && !disposed && enabled) {
-            const reason: 'no_active_session' | 'send_failed' = hadActiveTarget && targetSnapshot ? 'send_failed' : 'no_active_session';
-            const sessionLabel = targetSnapshot?.label || targetSnapshot?.sessionName;
-            deps.onSendToActiveFallback?.(
-              textToPreserve,
-              reason,
-              sessionLabel,
-              err instanceof Error ? err.message : String(err),
-            );
-          }
-          deps.onError?.('stop_failed', err instanceof Error ? err.message : String(err));
-        }
-        return;
+        stopErrorMsg = err instanceof Error ? err.message : String(err);
       }
       if (sessionId !== activeSessionId) return;
       hideOverlay();
 
-      const textToSend = (finalText ?? latestText).trim();
+      const textToSend = extractNonEmptyDictationText();
+      const helperError = pendingDrainError;
+      const effectiveFailure = stopErrorMsg ?? helperError?.message ?? helperError?.code ?? null;
+
+      if (effectiveFailure !== null) {
+        if (textToSend && !disposed && enabled) {
+          emitSendActiveFallbackOnce(textToSend, targetSnapshot, hadActiveTarget, effectiveFailure);
+        } else if (stopErrorMsg !== null) {
+          deps.onError?.('stop_failed', stopErrorMsg);
+        } else if (helperError) {
+          deps.onError?.(helperError.code, helperError.message);
+        }
+        return;
+      }
+
       if (textToSend && !disposed && enabled) {
         phase = 'sending';
         if (!hadActiveTarget || !targetSnapshot || !deps.sendToActiveSession) {
-          deps.log?.(`global-voice send_active fallback reason=no_active_session len=${textToSend.length}`);
-          deps.onSendToActiveFallback?.(textToSend, 'no_active_session');
+          emitSendActiveFallbackOnce(textToSend, null, false);
         } else {
           try {
             const result = await deps.sendToActiveSession({
@@ -1198,20 +1224,24 @@ export function createPcAppGlobalVoice(deps: PcAppGlobalVoiceDeps): PcAppGlobalV
               const sessionLabel = result.sessionLabel?.trim() || targetSnapshot.label || targetSnapshot.sessionName || '';
               deps.log?.(`global-voice send_active ok len=${textToSend.length} session=${sessionLabel || 'unknown'}`);
               deps.onSendToActiveSuccess?.(textToSend, sessionLabel);
+            } else if (result.error === 'no_active_session') {
+              emitSendActiveFallbackOnce(textToSend, null, false, result.error);
             } else {
-              const reason: 'no_active_session' | 'send_failed' =
-                result.error === 'no_active_session' ? 'no_active_session' : 'send_failed';
-              const sessionLabel = result.sessionLabel?.trim() || targetSnapshot.label || targetSnapshot.sessionName;
-              deps.log?.(`global-voice send_active fallback reason=${reason} len=${textToSend.length} err=${result.error ?? 'unknown'}`);
-              deps.onSendToActiveFallback?.(textToSend, reason, sessionLabel, result.error);
+              const resolvedLabel = result.sessionLabel?.trim() || targetSnapshot.label || targetSnapshot.sessionName;
+              emitSendActiveFallbackOnce(
+                textToSend,
+                { ...targetSnapshot, label: resolvedLabel },
+                true,
+                result.error,
+              );
             }
           } catch (err) {
             const errMsg = err instanceof Error ? err.message : String(err);
-            const sessionLabel = targetSnapshot.label || targetSnapshot.sessionName;
-            deps.log?.(`global-voice send_active fallback reason=send_failed len=${textToSend.length} err=${errMsg}`);
-            deps.onSendToActiveFallback?.(textToSend, 'send_failed', sessionLabel, errMsg);
+            emitSendActiveFallbackOnce(textToSend, targetSnapshot, true, errMsg);
           }
         }
+      } else if (helperError) {
+        deps.onError?.(helperError.code, helperError.message);
       }
     } finally {
       if (sessionId === activeSessionId) {
@@ -1254,6 +1284,7 @@ export function createPcAppGlobalVoice(deps: PcAppGlobalVoiceDeps): PcAppGlobalV
     cancelRequestedDuringStart = false;
     startCallSettled = false;
     pendingStartCompletion = null;
+    pendingDrainError = null;
     latestText = '';
     finalText = null;
     latestLevel = 0;
@@ -1303,22 +1334,36 @@ export function createPcAppGlobalVoice(deps: PcAppGlobalVoiceDeps): PcAppGlobalV
               showOverlay('listening', latestText, latestLevel);
               return;
             }
-            case 'result':
-              latestText = ev.text;
-              if (ev.isFinal) {
-                finalText = ev.text;
+            case 'result': {
+              const preserveExisting =
+                (phase === 'draining' || pendingDrainError !== null || pendingStartCompletion !== null)
+                && !ev.text.trim()
+                && Boolean(extractNonEmptyDictationText());
+              if (!preserveExisting) {
+                latestText = ev.text;
+                if (ev.isFinal) {
+                  finalText = ev.text;
+                }
               }
-              if ((phase === 'listening' || phase === 'draining') && !pendingStartCompletion) {
+              if ((phase === 'listening' || phase === 'draining') && !pendingStartCompletion && !pendingDrainError) {
                 showOverlay(phase === 'draining' ? 'draining' : 'listening', latestText, phase === 'draining' ? 0 : latestLevel);
               }
               return;
+            }
             case 'error':
+              if (phase === 'draining' || pendingStartCompletion !== null) {
+                if (!pendingDrainError) {
+                  pendingDrainError = { code: ev.code, message: ev.message };
+                }
+                syncHotkeyDictationState();
+                return;
+              }
               hideOverlay();
               resetActiveDictationState();
               deps.onError?.(ev.code, ev.message);
               return;
             case 'end':
-              if (phase === 'starting' || phase === 'listening') {
+              if ((phase === 'starting' && pendingStartCompletion === null) || phase === 'listening') {
                 hideOverlay();
                 resetActiveDictationState();
               }
@@ -1328,9 +1373,7 @@ export function createPcAppGlobalVoice(deps: PcAppGlobalVoiceDeps): PcAppGlobalV
       });
     } catch (err) {
       if (sessionId === activeSessionId) {
-        hideOverlay();
-        resetActiveDictationState();
-        deps.onError?.('start_failed', err instanceof Error ? err.message : String(err));
+        finishFailedStartup('start_failed', err instanceof Error ? err.message : String(err));
       }
       return;
     }
@@ -1339,9 +1382,7 @@ export function createPcAppGlobalVoice(deps: PcAppGlobalVoiceDeps): PcAppGlobalV
     startCallSettled = true;
 
     if (!res.ok) {
-      hideOverlay();
-      resetActiveDictationState();
-      deps.onError?.(res.error ?? 'start_failed');
+      finishFailedStartup(res.error ?? 'start_failed');
       return;
     }
 
@@ -1365,6 +1406,27 @@ export function createPcAppGlobalVoice(deps: PcAppGlobalVoiceDeps): PcAppGlobalV
     if (pendingStartCompletion !== null) return;
     pendingStartCompletion = completion;
     syncHotkeyDictationState();
+  };
+
+  const finishFailedStartup = (errorCode: string, errorMessage?: string): void => {
+    const pending: PendingStartCompletion | null = pendingStartCompletion;
+    const textToPreserve = extractNonEmptyDictationText();
+    hideOverlay();
+    resetActiveDictationState();
+    if (pending?.kind === 'send_active' && textToPreserve && !disposed && enabled) {
+      emitSendActiveFallbackOnce(
+        textToPreserve,
+        pending.targetSnapshot,
+        pending.hadActiveTarget,
+        errorMessage ?? errorCode,
+      );
+      return;
+    }
+    if (errorMessage !== undefined) {
+      deps.onError?.(errorCode, errorMessage);
+    } else {
+      deps.onError?.(errorCode);
+    }
   };
 
   const toggleDictation = async (): Promise<void> => {

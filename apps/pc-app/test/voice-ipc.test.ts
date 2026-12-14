@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { EventEmitter } from 'node:events';
+import { PassThrough } from 'node:stream';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -3908,5 +3909,122 @@ describe('PC App voice permissions, Settings deep-link, and Swift helper IPC', (
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it('drains trailing resident worker stdout chunks after early exit(0) and exit(1) before resolving stopListening or emitting end', async () => {
+    const weights = Buffer.from('weights-early-exit-drain');
+    const sha = createHash('sha256').update(weights).digest('hex');
+    const manifests: Record<PcAppSpeechVariant, PcAppSpeechModelManifest> = {
+      '0.6b': {
+        choice: 'qwen3-0.6b',
+        variant: '0.6b',
+        repoId: 'csukuangfj2/test-0.6b',
+        revision: 'r1',
+        files: [{ filename: 'encoder.int8.onnx', expectedSize: weights.length, expectedSha256: sha }],
+      },
+      '1.7b': {
+        choice: 'qwen3-1.7b',
+        variant: '1.7b',
+        repoId: 'ilmina/test-1.7b',
+        revision: 'r1',
+        files: [{ filename: 'encoder.int8.onnx', expectedSize: weights.length, expectedSha256: sha }],
+      },
+    };
+    const workDir = path.join(tempDir, 'resident-exit-drain');
+    mkdirSync(path.join(workDir, 'speech-models', '0.6b'), { recursive: true });
+    writeFileSync(path.join(workDir, 'speech-models', '0.6b', 'encoder.int8.onnx'), weights);
+    writeFileSync(path.join(workDir, 'speech-models', '0.6b', '.verified-r1'), '');
+
+    const spawned: Array<EventEmitter & {
+      stdout: PassThrough;
+      stderr: PassThrough;
+      stdin: { write: ReturnType<typeof vi.fn>; end: ReturnType<typeof vi.fn> };
+      kill: ReturnType<typeof vi.fn>;
+    }> = [];
+
+    const voice = createPcAppVoiceController({
+      platform: 'darwin',
+      arch: 'arm64',
+      userDataDir: workDir,
+      speechHelperPath: '/Applications/IM.codes.app/Contents/Resources/imcodes-speech',
+      mlxHelperPath: '/Applications/IM.codes.app/Contents/Resources/imcodes-speech-mlx',
+      isMlxSupported: () => true,
+      useResidentMlxWorker: true,
+      isMainWebContents: () => true,
+      getCurrentTrustedOrigin: () => 'https://deck.example',
+      getActiveOrigin: () => 'https://deck.example',
+      getTrustedOrigins: () => new Set(['https://deck.example']),
+      getSenderUrl: () => 'https://deck.example',
+      sendToRenderer: vi.fn(),
+      getMediaAccessStatus: () => 'granted',
+      manifests,
+      spawnHelper: () => {
+        const proc = new EventEmitter() as EventEmitter & {
+          stdout: PassThrough;
+          stderr: PassThrough;
+          stdin: { write: ReturnType<typeof vi.fn>; end: ReturnType<typeof vi.fn> };
+          kill: ReturnType<typeof vi.fn>;
+        };
+        proc.stdout = new PassThrough();
+        proc.stderr = new PassThrough();
+        proc.stdin = { write: vi.fn(), end: vi.fn() };
+        proc.kill = vi.fn(() => true);
+        queueMicrotask(() => {
+          proc.stdout.write('{"type":"ready","variant":"0.6b"}\n');
+        });
+        spawned.push(proc);
+        return proc as unknown as ChildProcess;
+      },
+    });
+    await voice.setSpeechModel('qwen3-0.6b');
+
+    // Case 1: Resident worker exits(0) BEFORE trailing 65535-byte split final JSON + stdout.end() + close
+    const expectedTail = `${'汉'.repeat(22_000)}🚀完`;
+    const fullLineBuf = Buffer.from(`${JSON.stringify({ type: 'result', text: expectedTail, isFinal: true })}\n`, 'utf8');
+    const splitPoint = 65535;
+    const events1: PcAppVoiceEvent[] = [];
+    expect(await voice.startListening({ source: 'global', locale: 'zh-CN', onEvent: (e) => events1.push(e) })).toEqual({ ok: true });
+    const w0 = spawned[0]!;
+    w0.stdout.write('{"type":"start"}\n');
+    let stop1Resolved = false;
+    const stop1 = voice.stopListening({ source: 'global' }).then(() => {
+      stop1Resolved = true;
+    });
+    await new Promise((r) => setTimeout(r, 10));
+    w0.stdout.write(fullLineBuf.subarray(0, splitPoint));
+    w0.emit('exit', 0, null);
+    await new Promise((r) => setTimeout(r, 5));
+    expect(stop1Resolved).toBe(false);
+    expect(events1.some((e) => e.type === 'end')).toBe(false);
+
+    w0.stdout.write(fullLineBuf.subarray(splitPoint));
+    w0.stdout.write('{"type":"end"}\n');
+    w0.stdout.end();
+    w0.stderr.end();
+    w0.emit('close', 0, null);
+    await stop1;
+    expect(events1.find((e) => e.type === 'result')).toEqual({ type: 'result', text: expectedTail, isFinal: true });
+    expect(events1.filter((e) => e.type === 'end')).toHaveLength(1);
+
+    // Case 2: Replacement resident worker exits(1) BEFORE trailing result + error + stdout.end() without explicit end frame
+    const events2: PcAppVoiceEvent[] = [];
+    expect(await voice.startListening({ source: 'global', locale: 'zh-CN', onEvent: (e) => events2.push(e) })).toEqual({ ok: true });
+    const w1 = spawned[1]!;
+    w1.stdout.write('{"type":"start"}\n');
+    const stop2 = voice.stopListening({ source: 'global' });
+    w1.stdout.write('{"type":"result","text":"崩溃前尾句","isFinal":true}\n');
+    w1.stderr.write('worker crashed');
+    w1.emit('exit', 1, null);
+    await new Promise((r) => setTimeout(r, 5));
+    expect(events2.some((e) => e.type === 'end')).toBe(false);
+    w1.stdout.end();
+    w1.stderr.end();
+    w1.emit('close', 1, null);
+    await stop2;
+    expect(events2).toContainEqual({ type: 'result', text: '崩溃前尾句', isFinal: true });
+    expect(events2).toContainEqual({ type: 'error', code: 'helper_exited', message: 'worker crashed' });
+    expect(events2.filter((e) => e.type === 'end')).toHaveLength(1);
+
+    await voice.dispose();
   });
 });

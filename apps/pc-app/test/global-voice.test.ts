@@ -45,9 +45,11 @@ import type { PcAppVoiceEvent } from '../src/voice-ipc.js';
 interface FakeHelperProcess {
   proc: ChildProcess;
   stdout: PassThrough;
+  stderr: PassThrough;
   stdinLines: string[];
   killCalls: Array<NodeJS.Signals | number | undefined>;
   emitExit: (code?: number | null) => void;
+  emitClose: (code?: number | null) => void;
 }
 
 function createFakeHelper(): FakeHelperProcess {
@@ -91,10 +93,14 @@ function createFakeHelper(): FakeHelperProcess {
   return {
     proc,
     stdout,
+    stderr,
     stdinLines,
     killCalls,
     emitExit: (code = 0) => {
       emitter.emit('exit', code, null);
+    },
+    emitClose: (code = 0) => {
+      emitter.emit('close', code, null);
     },
   };
 }
@@ -195,224 +201,6 @@ describe('resolveGlobalVoiceOverlayIconPath', () => {
     await controller.toggleDictation();
     expect(spawnedArgs).toContainEqual(['overlay', '--icon', diskIcns]);
     await controller.dispose();
-  });
-
-  it('re-audit P0 regressions: UTF-8 chunk split, surrogate boundaries, collapsed assistant-only, starting lock/abort/rejection, target snapshot, and zero hardcoded role text', async () => {
-    const hasLoneSurrogate = (s: string): boolean => /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(s);
-
-    // 1. Surrogate-safe slicing + shared parity
-    expect(GLOBAL_VOICE_SEND_ACK_TIMEOUT_MS).toBe(SHARED_SEND_ACK_TIMEOUT_MS);
-    const label127PlusEmoji = `${'a'.repeat(127)}\u{1F680}tail`;
-    const msg358CjkPlusEmoji = `${'汉'.repeat(358)}\u{1F680}尾文`;
-    expect(hasLoneSurrogate(sharedTruncateUnicodeSafe(msg358CjkPlusEmoji, 360, '…'))).toBe(false);
-    expect(sharedTruncateUnicodeSafe(msg358CjkPlusEmoji, 360, '…').length).toBeLessThanOrEqual(360);
-    expect(hasLoneSurrogate(sliceUnicodeSafe(label127PlusEmoji, 128))).toBe(false);
-    expect(sliceUnicodeSafe(label127PlusEmoji, 128)).toBe('a'.repeat(127));
-    expect(stripLoneSurrogates('hi\uD83Dthere\uDC00!')).toBe('hithere!');
-
-    const normalizedSurrogate = normalizeGlobalVoiceActiveTarget({
-      serverId: 'srv-1',
-      serverName: `${'s'.repeat(127)}\u{1F680}`,
-      sessionName: 'deck_app_brain',
-      label: `${'x'.repeat(127)}\u{1F680}`,
-      isSub: false,
-      state: 'idle',
-      recentMessages: [
-        { role: 'assistant', text: msg358CjkPlusEmoji },
-        { role: 'user', text: 'bad\uD83Dtext' },
-      ],
-    });
-    expect(hasLoneSurrogate(normalizedSurrogate!.label)).toBe(false);
-    expect(hasLoneSurrogate(normalizedSurrogate!.serverName)).toBe(false);
-    expect(hasLoneSurrogate(normalizedSurrogate!.recentMessages[0]!.text)).toBe(false);
-    expect(normalizedSurrogate!.recentMessages[1]!.text).toBe('badtext');
-
-    // 2. Multi-byte UTF-8 split at 65535-byte boundary in voice-ipc stdout + in-app preemption emits end to global onEvent
-    const voiceDir = makeTempDir('imcodes-gv-utf8-');
-    const spawnChildren: FakeHelperProcess[] = [];
-    const voiceEvents: PcAppVoiceEvent[] = [];
-    const voiceCtrl = createPcAppVoiceController({
-      platform: 'darwin',
-      arch: 'arm64',
-      userDataDir: voiceDir,
-      speechHelperPath: '/Applications/IM.codes.app/Contents/Resources/imcodes-speech',
-      isMainWebContents: () => true,
-      getCurrentTrustedOrigin: () => 'https://app.im.codes',
-      getActiveOrigin: () => 'https://app.im.codes',
-      getTrustedOrigins: () => new Set(['https://app.im.codes']),
-      getSenderUrl: () => 'https://app.im.codes/',
-      sendToRenderer: () => {},
-      getMediaAccessStatus: () => 'granted',
-      askForMediaAccess: async () => true,
-      runHelperAsync: async () => JSON.stringify({ mic: 'authorized', speech: 'authorized', speechAvailable: true }),
-      isMlxSupported: async () => false,
-      spawnHelper: () => {
-        const h = createFakeHelper();
-        spawnChildren.push(h);
-        return h.proc;
-      },
-    });
-    const bigText = `${'你'.repeat(21_844)}好🚀测试结尾`;
-    const fullLineBuf = Buffer.from(`${JSON.stringify({ type: 'result', text: bigText, isFinal: true })}\n`, 'utf8');
-    const splitPoint = 65535;
-    expect((fullLineBuf[splitPoint]! & 0b1100_0000) === 0b1000_0000).toBe(true);
-
-    const startGlobalRes = await voiceCtrl.startListening({
-      source: 'global',
-      onEvent: (ev) => voiceEvents.push(ev),
-    });
-    expect(startGlobalRes).toEqual({ ok: true });
-    expect(spawnChildren).toHaveLength(1);
-    spawnChildren[0]!.stdout.write(fullLineBuf.subarray(0, splitPoint));
-    spawnChildren[0]!.stdout.write(fullLineBuf.subarray(splitPoint));
-    await new Promise((r) => setTimeout(r, 15));
-    const resEv = voiceEvents.find((e) => e.type === 'result') as Extract<PcAppVoiceEvent, { type: 'result' }> | undefined;
-    expect(resEv?.text).toBe(bigText);
-    expect(resEv?.text).not.toContain('\uFFFD');
-
-    // In-app startListening preempting active global child emits { type: 'end' } to global callback
-    const preemptRes = await voiceCtrl.startListening({ source: 'in-app' });
-    expect(preemptRes).toEqual({ ok: true });
-    expect(voiceEvents.some((e) => e.type === 'end')).toBe(true);
-    await voiceCtrl.dispose();
-
-    // 3. Collapsed context MUST hide when only user messages exist, and Windows HTML + Swift omit hardcoded You/AI fallbacks
-    const userOnlyCollapsed = computeWinOverlayLayout('dictating', { x: 0, y: 0, width: 1280, height: 800 }, {
-      hasFooterHint: true,
-      hasActiveSession: true,
-      previewExpanded: false,
-      recentMessages: [{ role: 'user', text: 'Only user message should stay hidden when collapsed' }],
-    });
-    expect(userOnlyCollapsed.contextMaxHeight).toBe(0);
-
-    const html = decodeURIComponent(buildWinOverlayDataUri(null).replace('data:text/html;charset=utf-8,', ''));
-    expect(html).not.toContain("'You'");
-    expect(html).not.toContain("'AI'");
-    expect(html).toContain('roleLabel');
-
-    const testDir = dirname(fileURLToPath(import.meta.url));
-    const swift = readFileSync(resolve(testDir, '../native/imcodes-speech.swift'), 'utf8');
-    expect(swift).not.toContain('role == "user" ? "You" : "AI"');
-    expect(swift).not.toContain('?? messages.last');
-
-    // 4. Starting-state single-action lock, immediate dictation_state release, rejection/abort safety, and null->A snapshot isolation
-    const userDataDir = makeTempDir('imcodes-gv-rework-p0-');
-    const helpers: FakeHelperProcess[] = [];
-    let currentOnEvent: ((ev: PcAppVoiceEvent) => void) | undefined;
-    let resolveStart: ((v: { ok: boolean }) => void) | null = null;
-    let rejectStart: ((e: Error) => void) | null = null;
-    let resolveStop: (() => void) | null = null;
-    let stopCalls = 0;
-
-    const sendToActiveSession = vi.fn(async (req: { requestId: string; text: string; target: GlobalVoiceActiveTarget | null }) => (
-      req.target ? { ok: true, sessionLabel: req.target.label } : { ok: false, error: 'no_active_session' }
-    ));
-    const runPasteHelper = vi.fn(async () => '{"type":"ok"}\n');
-    const onError = vi.fn();
-    const onSendToActiveFallback = vi.fn();
-
-    let clock = 50_000;
-    const ctrl = createPcAppGlobalVoice({
-      platform: 'darwin',
-      userDataDir,
-      iconPath: null,
-      getLocale: () => 'en',
-      getMainWindow: () => ({ isDestroyed: () => false, isFocused: () => false }),
-      getSpeechHelperPath: () => '/usr/local/bin/imcodes-speech',
-      voice: {
-        startListening: vi.fn((opts?: { onEvent?: (e: PcAppVoiceEvent) => void }) => new Promise<{ ok: boolean }>((res, rej) => {
-          currentOnEvent = opts?.onEvent;
-          resolveStart = res;
-          rejectStart = rej;
-        })),
-        stopListening: vi.fn(async () => {
-          stopCalls += 1;
-          await new Promise<void>((res) => {
-            resolveStop = res;
-          });
-        }),
-      },
-      spawnHelper: () => {
-        const h = createFakeHelper();
-        helpers.push(h);
-        return h.proc;
-      },
-      runPasteHelper,
-      sendToActiveSession,
-      onSendToActiveFallback,
-      onError,
-      now: () => clock,
-    });
-    ctrl.start();
-    const hk = helpers[0]!;
-
-    // 4a. Confirm Space while in starting (before ready AND before startListening resolves): releases dictation_state immediately and runs stop ONCE
-    hk.stdout.write('{"type":"double_tap"}\n');
-    await new Promise((r) => setTimeout(r, 10));
-    expect(hk.stdinLines.at(-1)).toBe(JSON.stringify({ cmd: 'dictation_state', active: true }));
-    currentOnEvent?.({ type: 'result', text: 'early confirm text', isFinal: true });
-    hk.stdout.write('{"type":"confirm_space"}\n');
-    await new Promise((r) => setTimeout(r, 10));
-    expect(hk.stdinLines.at(-1)).toBe(JSON.stringify({ cmd: 'dictation_state', active: false }));
-    expect(stopCalls).toBe(0);
-    // Second Space ignored
-    hk.stdout.write('{"type":"confirm_space"}\n');
-    currentOnEvent?.({ type: 'ready' });
-    expect(stopCalls).toBe(0);
-    resolveStart!({ ok: true });
-    await new Promise((r) => setTimeout(r, 10));
-    expect(stopCalls).toBe(1);
-    resolveStop!();
-    await new Promise((r) => setTimeout(r, 15));
-    expect(runPasteHelper).toHaveBeenCalledTimes(1);
-
-    // 4b. Double-Tab with activeTarget=null, then setActiveTarget(sessionA) arrives while stopListening is draining -> MUST fallback, NEVER send to sessionA
-    ctrl.setActiveTarget(null);
-    hk.stdout.write('{"type":"double_tap"}\n');
-    await new Promise((r) => setTimeout(r, 10));
-    resolveStart!({ ok: true });
-    currentOnEvent?.({ type: 'start' });
-    currentOnEvent?.({ type: 'result', text: 'must stay preserved', isFinal: true });
-    clock += 1_000;
-    hk.stdout.write('{"type":"tab_press"}\n');
-    clock += 100;
-    hk.stdout.write('{"type":"tab_press"}\n');
-    await new Promise((r) => setTimeout(r, 10));
-    // Switch target to sessionA mid-drain
-    ctrl.setActiveTarget({
-      serverId: 'srv-1',
-      serverName: 'Srv',
-      sessionName: 'deck_late_opened',
-      label: 'Late Session',
-      isSub: false,
-      state: 'idle',
-      recentMessages: [],
-    });
-    resolveStop!();
-    await new Promise((r) => setTimeout(r, 15));
-    expect(sendToActiveSession).not.toHaveBeenCalled();
-    expect(onSendToActiveFallback).toHaveBeenCalledWith('must stay preserved', 'no_active_session');
-
-    // 4c. startListening rejection releases hotkeys and allows subsequent start
-    hk.stdout.write('{"type":"double_tap"}\n');
-    await new Promise((r) => setTimeout(r, 10));
-    rejectStart!(new Error('boom_start'));
-    await new Promise((r) => setTimeout(r, 15));
-    expect(onError).toHaveBeenCalledWith('start_failed', 'boom_start');
-    expect(hk.stdinLines.at(-1)).toBe(JSON.stringify({ cmd: 'dictation_state', active: false }));
-
-    // Can restart cleanly after rejection & hung abort releases hotkeys immediately before stopListening finishes
-    hk.stdout.write('{"type":"double_tap"}\n');
-    await new Promise((r) => setTimeout(r, 10));
-    expect(hk.stdinLines.at(-1)).toBe(JSON.stringify({ cmd: 'dictation_state', active: true }));
-    resolveStart!({ ok: true });
-    currentOnEvent?.({ type: 'start' });
-    hk.stdout.write('{"type":"cancel_esc"}\n');
-    await new Promise((r) => setTimeout(r, 10));
-    expect(hk.stdinLines.at(-1)).toBe(JSON.stringify({ cmd: 'dictation_state', active: false }));
-    resolveStop?.();
-
-    await ctrl.dispose();
   });
 });
 
@@ -1298,10 +1086,9 @@ describe('createPcAppGlobalVoice', () => {
     await controller.dispose();
   });
 
-  it('re-audit P0 regressions: UTF-8 chunk split, surrogate boundaries, collapsed assistant-only, starting lock/abort/rejection, target snapshot, and zero hardcoded role text', async () => {
+  it('enforces surrogate-safe slicing, UTF-8 65535-byte chunk decode, and in-app preemption end event', async () => {
     const hasLoneSurrogate = (s: string): boolean => /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(s);
 
-    // 1. Surrogate-safe slicing + shared parity
     expect(GLOBAL_VOICE_SEND_ACK_TIMEOUT_MS).toBe(SHARED_SEND_ACK_TIMEOUT_MS);
     const label127PlusEmoji = `${'a'.repeat(127)}\u{1F680}tail`;
     const msg358CjkPlusEmoji = `${'汉'.repeat(358)}\u{1F680}尾文`;
@@ -1328,7 +1115,6 @@ describe('createPcAppGlobalVoice', () => {
     expect(hasLoneSurrogate(normalizedSurrogate!.recentMessages[0]!.text)).toBe(false);
     expect(normalizedSurrogate!.recentMessages[1]!.text).toBe('badtext');
 
-    // 2. Multi-byte UTF-8 split at 65535-byte boundary in voice-ipc stdout + in-app preemption emits end to global onEvent
     const voiceDir = makeTempDir('imcodes-gv-utf8-');
     const spawnChildren: FakeHelperProcess[] = [];
     const voiceEvents: PcAppVoiceEvent[] = [];
@@ -1371,13 +1157,13 @@ describe('createPcAppGlobalVoice', () => {
     expect(resEv?.text).toBe(bigText);
     expect(resEv?.text).not.toContain('\uFFFD');
 
-    // In-app startListening preempting active global child emits { type: 'end' } to global callback
     const preemptRes = await voiceCtrl.startListening({ source: 'in-app' });
     expect(preemptRes).toEqual({ ok: true });
     expect(voiceEvents.some((e) => e.type === 'end')).toBe(true);
     await voiceCtrl.dispose();
+  });
 
-    // 3. Collapsed context MUST hide when only user messages exist, and Windows HTML + Swift omit hardcoded You/AI fallbacks
+  it('hides collapsed context when only user messages exist and omits hardcoded role fallbacks', () => {
     const userOnlyCollapsed = computeWinOverlayLayout('dictating', { x: 0, y: 0, width: 1280, height: 800 }, {
       hasFooterHint: true,
       hasActiveSession: true,
@@ -1395,8 +1181,9 @@ describe('createPcAppGlobalVoice', () => {
     const swift = readFileSync(resolve(testDir, '../native/imcodes-speech.swift'), 'utf8');
     expect(swift).not.toContain('role == "user" ? "You" : "AI"');
     expect(swift).not.toContain('?? messages.last');
+  });
 
-    // 4. Starting-state single-action lock, immediate dictation_state release, rejection/abort safety, and null->A snapshot isolation
+  it('locks single starting action, releases hotkeys on abort/rejection, and preserves null->A snapshot isolation', async () => {
     const userDataDir = makeTempDir('imcodes-gv-rework-p0-');
     const helpers: FakeHelperProcess[] = [];
     let currentOnEvent: ((ev: PcAppVoiceEvent) => void) | undefined;
@@ -1447,7 +1234,6 @@ describe('createPcAppGlobalVoice', () => {
     ctrl.start();
     const hk = helpers[0]!;
 
-    // 4a. Confirm Space while in starting (before ready AND before startListening resolves): releases dictation_state immediately and runs stop ONCE
     hk.stdout.write('{"type":"double_tap"}\n');
     await new Promise((r) => setTimeout(r, 10));
     expect(hk.stdinLines.at(-1)).toBe(JSON.stringify({ cmd: 'dictation_state', active: true }));
@@ -1456,7 +1242,6 @@ describe('createPcAppGlobalVoice', () => {
     await new Promise((r) => setTimeout(r, 10));
     expect(hk.stdinLines.at(-1)).toBe(JSON.stringify({ cmd: 'dictation_state', active: false }));
     expect(stopCalls).toBe(0);
-    // Second Space ignored
     hk.stdout.write('{"type":"confirm_space"}\n');
     currentOnEvent?.({ type: 'ready' });
     expect(stopCalls).toBe(0);
@@ -1467,7 +1252,6 @@ describe('createPcAppGlobalVoice', () => {
     await new Promise((r) => setTimeout(r, 15));
     expect(runPasteHelper).toHaveBeenCalledTimes(1);
 
-    // 4b. Double-Tab with activeTarget=null, then setActiveTarget(sessionA) arrives while stopListening is draining -> MUST fallback, NEVER send to sessionA
     ctrl.setActiveTarget(null);
     hk.stdout.write('{"type":"double_tap"}\n');
     await new Promise((r) => setTimeout(r, 10));
@@ -1479,7 +1263,6 @@ describe('createPcAppGlobalVoice', () => {
     clock += 100;
     hk.stdout.write('{"type":"tab_press"}\n');
     await new Promise((r) => setTimeout(r, 10));
-    // Switch target to sessionA mid-drain
     ctrl.setActiveTarget({
       serverId: 'srv-1',
       serverName: 'Srv',
@@ -1494,7 +1277,6 @@ describe('createPcAppGlobalVoice', () => {
     expect(sendToActiveSession).not.toHaveBeenCalled();
     expect(onSendToActiveFallback).toHaveBeenCalledWith('must stay preserved', 'no_active_session');
 
-    // 4c. startListening rejection releases hotkeys and allows subsequent start
     hk.stdout.write('{"type":"double_tap"}\n');
     await new Promise((r) => setTimeout(r, 10));
     rejectStart!(new Error('boom_start'));
@@ -1502,7 +1284,6 @@ describe('createPcAppGlobalVoice', () => {
     expect(onError).toHaveBeenCalledWith('start_failed', 'boom_start');
     expect(hk.stdinLines.at(-1)).toBe(JSON.stringify({ cmd: 'dictation_state', active: false }));
 
-    // Can restart cleanly after rejection & hung abort releases hotkeys immediately before stopListening finishes
     hk.stdout.write('{"type":"double_tap"}\n');
     await new Promise((r) => setTimeout(r, 10));
     expect(hk.stdinLines.at(-1)).toBe(JSON.stringify({ cmd: 'dictation_state', active: true }));
@@ -1514,5 +1295,330 @@ describe('createPcAppGlobalVoice', () => {
     resolveStop?.();
 
     await ctrl.dispose();
+  });
+
+  it('drains trailing stdout 65535-byte split final frames when helper exits BEFORE stdout.end/close across Space, double-Tab, and null-target fallback', async () => {
+    const userDataDir = makeTempDir('imcodes-gv-exit-drain-');
+    const voiceDir = makeTempDir('imcodes-voice-exit-drain-');
+    let speechProc: FakeHelperProcess | null = null;
+    let hotkeyProc: FakeHelperProcess | null = null;
+    let overlayProc: FakeHelperProcess | null = null;
+
+    const voiceCtrl = createPcAppVoiceController({
+      platform: 'darwin',
+      arch: 'arm64',
+      userDataDir: voiceDir,
+      speechHelperPath: '/Applications/IM.codes.app/Contents/Resources/imcodes-speech',
+      isMainWebContents: () => true,
+      getCurrentTrustedOrigin: () => 'https://app.im.codes',
+      getActiveOrigin: () => 'https://app.im.codes',
+      getTrustedOrigins: () => new Set(['https://app.im.codes']),
+      getSenderUrl: () => 'https://app.im.codes/',
+      sendToRenderer: () => {},
+      getMediaAccessStatus: () => 'granted',
+      askForMediaAccess: async () => true,
+      runHelperAsync: async () => JSON.stringify({ mic: 'authorized', speech: 'authorized', speechAvailable: true }),
+      isMlxSupported: async () => false,
+      spawnHelper: () => {
+        speechProc = createFakeHelper();
+        return speechProc.proc;
+      },
+    });
+
+    const sendToActiveSession = vi.fn(async (req: { text: string; target: GlobalVoiceActiveTarget | null }) => (
+      req.target ? { ok: true, sessionLabel: req.target.label } : { ok: false, error: 'no_active_session' }
+    ));
+    const runPasteHelper = vi.fn(async () => '{"type":"ok"}\n');
+    const onSendToActiveFallback = vi.fn();
+    const onError = vi.fn();
+
+    let clock = 80_000;
+    const ctrl = createPcAppGlobalVoice({
+      platform: 'darwin',
+      userDataDir,
+      iconPath: null,
+      getLocale: () => 'en',
+      getMainWindow: () => ({ isDestroyed: () => false, isFocused: () => false }),
+      getSpeechHelperPath: () => '/usr/local/bin/imcodes-speech',
+      voice: {
+        startListening: (opts) => voiceCtrl.startListening(opts),
+        stopListening: (opts) => voiceCtrl.stopListening(opts),
+      },
+      spawnHelper: (_bin, args) => {
+        const h = createFakeHelper();
+        if (args[0] === 'hotkey') hotkeyProc = h;
+        else if (args[0] === 'overlay') overlayProc = h;
+        return h.proc;
+      },
+      runPasteHelper,
+      sendToActiveSession,
+      onSendToActiveFallback,
+      onError,
+      now: () => clock,
+    });
+    ctrl.start();
+    const hk = hotkeyProc!;
+    const expectedTail = `${'汉'.repeat(22_000)}🚀完`;
+    expect(expectedTail.length).toBe(22_003);
+    const fullLineBuf = Buffer.from(`${JSON.stringify({ type: 'result', text: expectedTail, isFinal: true })}\n`, 'utf8');
+    const splitPoint = 65535;
+    expect((fullLineBuf[splitPoint]! & 0b1100_0000) === 0b1000_0000).toBe(true);
+
+    // Control order: stdout.end() BEFORE exit(0) on double-Tab null-target fallback
+    ctrl.setActiveTarget(null);
+    hk.stdout.write('{"type":"double_tap"}\n');
+    await new Promise((r) => setTimeout(r, 15));
+    const p1 = speechProc!;
+    p1.stdout.write('{"type":"start"}\n{"type":"result","text":"短中间片段","isFinal":false}\n');
+    await new Promise((r) => setTimeout(r, 15));
+    clock += 1_000;
+    hk.stdout.write('{"type":"tab_press"}\n');
+    clock += 100;
+    hk.stdout.write('{"type":"tab_press"}\n');
+    await new Promise((r) => setTimeout(r, 15));
+    p1.stdout.write(fullLineBuf.subarray(0, splitPoint));
+    p1.stdout.write(fullLineBuf.subarray(splitPoint));
+    p1.stdout.write('{"type":"end"}\n');
+    p1.stdout.end();
+    p1.stderr.end();
+    p1.emitExit(0);
+    p1.emitClose(0);
+    await new Promise((r) => setTimeout(r, 25));
+    expect(onSendToActiveFallback).toHaveBeenCalledTimes(1);
+    expect(onSendToActiveFallback).toHaveBeenLastCalledWith(expectedTail, 'no_active_session');
+
+    // Counterexample order (exit(0) BEFORE trailing chunk + stdout.end + close) for null-target fallback
+    onSendToActiveFallback.mockClear();
+    hk.stdout.write('{"type":"double_tap"}\n');
+    await new Promise((r) => setTimeout(r, 15));
+    const p2 = speechProc!;
+    p2.stdout.write('{"type":"start"}\n{"type":"result","text":"短中间片段","isFinal":false}\n');
+    await new Promise((r) => setTimeout(r, 15));
+    clock += 1_000;
+    hk.stdout.write('{"type":"tab_press"}\n');
+    clock += 100;
+    hk.stdout.write('{"type":"tab_press"}\n');
+    await new Promise((r) => setTimeout(r, 15));
+    p2.stdout.write(fullLineBuf.subarray(0, splitPoint));
+    p2.emitExit(0);
+    await new Promise((r) => setTimeout(r, 5));
+    expect(onSendToActiveFallback).not.toHaveBeenCalled();
+    p2.stdout.write(fullLineBuf.subarray(splitPoint));
+    p2.stdout.write('{"type":"end"}\n');
+    p2.stdout.end();
+    p2.stderr.end();
+    p2.emitClose(0);
+    await new Promise((r) => setTimeout(r, 25));
+    expect(onSendToActiveFallback).toHaveBeenCalledTimes(1);
+    expect(onSendToActiveFallback).toHaveBeenLastCalledWith(expectedTail, 'no_active_session');
+    const overlayShownTexts = overlayProc!.stdinLines
+      .map((line) => JSON.parse(line) as { cmd?: string; text?: string })
+      .filter((msg) => msg.cmd === 'show' && typeof msg.text === 'string' && msg.text.length > 0)
+      .map((msg) => msg.text!);
+    expect(overlayShownTexts).toContain(expectedTail);
+
+    // Counterexample order (exit(0) FIRST) for double-Tab send to active session AND Space paste
+    ctrl.setActiveTarget({
+      serverId: 'srv-1',
+      serverName: 'Srv',
+      sessionName: 'deck_app_brain',
+      label: 'App Brain',
+      isSub: false,
+      state: 'idle',
+      recentMessages: [],
+    });
+    hk.stdout.write('{"type":"double_tap"}\n');
+    await new Promise((r) => setTimeout(r, 15));
+    const p3 = speechProc!;
+    p3.stdout.write('{"type":"start"}\n{"type":"result","text":"短中间片段","isFinal":false}\n');
+    await new Promise((r) => setTimeout(r, 15));
+    clock += 1_000;
+    hk.stdout.write('{"type":"tab_press"}\n');
+    clock += 100;
+    hk.stdout.write('{"type":"tab_press"}\n');
+    await new Promise((r) => setTimeout(r, 15));
+    p3.stdout.write(fullLineBuf.subarray(0, splitPoint));
+    p3.emitExit(0);
+    await new Promise((r) => setTimeout(r, 5));
+    p3.stdout.write(fullLineBuf.subarray(splitPoint));
+    p3.stdout.write('{"type":"end"}\n');
+    p3.stdout.end();
+    p3.stderr.end();
+    p3.emitClose(0);
+    await new Promise((r) => setTimeout(r, 25));
+    expect(sendToActiveSession).toHaveBeenCalledTimes(1);
+    expect(sendToActiveSession.mock.calls[0]![0]).toMatchObject({ text: expectedTail });
+
+    // Space paste with exit(0) FIRST
+    hk.stdout.write('{"type":"double_tap"}\n');
+    await new Promise((r) => setTimeout(r, 15));
+    const p4 = speechProc!;
+    p4.stdout.write('{"type":"start"}\n{"type":"result","text":"短中间片段","isFinal":false}\n');
+    await new Promise((r) => setTimeout(r, 15));
+    hk.stdout.write('{"type":"confirm_space"}\n');
+    await new Promise((r) => setTimeout(r, 15));
+    p4.stdout.write(fullLineBuf.subarray(0, splitPoint));
+    p4.emitExit(0);
+    await new Promise((r) => setTimeout(r, 5));
+    p4.stdout.write(fullLineBuf.subarray(splitPoint));
+    p4.stdout.end();
+    p4.stderr.end();
+    p4.emitClose(0);
+    await new Promise((r) => setTimeout(r, 25));
+    expect(runPasteHelper).toHaveBeenCalledTimes(1);
+    expect(runPasteHelper).toHaveBeenCalledWith('/usr/local/bin/imcodes-speech', ['paste', '--stdin'], expectedTail);
+    expect(onError).not.toHaveBeenCalled();
+
+    await ctrl.dispose();
+    await voiceCtrl.dispose();
+  });
+
+  it('preserves confirmed text for single clipboard fallback without accidental send or double alerts on non-zero exit and error->end', async () => {
+    const userDataDir = makeTempDir('imcodes-gv-err-fallback-');
+    const voiceDir = makeTempDir('imcodes-voice-err-fallback-');
+    let speechProc: FakeHelperProcess | null = null;
+    let hotkeyProc: FakeHelperProcess | null = null;
+
+    const voiceCtrl = createPcAppVoiceController({
+      platform: 'darwin',
+      arch: 'arm64',
+      userDataDir: voiceDir,
+      speechHelperPath: '/Applications/IM.codes.app/Contents/Resources/imcodes-speech',
+      isMainWebContents: () => true,
+      getCurrentTrustedOrigin: () => 'https://app.im.codes',
+      getActiveOrigin: () => 'https://app.im.codes',
+      getTrustedOrigins: () => new Set(['https://app.im.codes']),
+      getSenderUrl: () => 'https://app.im.codes/',
+      sendToRenderer: () => {},
+      getMediaAccessStatus: () => 'granted',
+      askForMediaAccess: async () => true,
+      runHelperAsync: async () => JSON.stringify({ mic: 'authorized', speech: 'authorized', speechAvailable: true }),
+      isMlxSupported: async () => false,
+      spawnHelper: () => {
+        speechProc = createFakeHelper();
+        return speechProc.proc;
+      },
+    });
+
+    const sendToActiveSession = vi.fn(async () => ({ ok: true, sessionLabel: 'App Brain' }));
+    const onSendToActiveFallback = vi.fn();
+    const onError = vi.fn();
+    let clock = 90_000;
+
+    const ctrl = createPcAppGlobalVoice({
+      platform: 'darwin',
+      userDataDir,
+      iconPath: null,
+      getLocale: () => 'en',
+      getMainWindow: () => ({ isDestroyed: () => false, isFocused: () => false }),
+      getSpeechHelperPath: () => '/usr/local/bin/imcodes-speech',
+      voice: {
+        startListening: (opts) => voiceCtrl.startListening(opts),
+        stopListening: (opts) => voiceCtrl.stopListening(opts),
+      },
+      spawnHelper: (_bin, args) => {
+        const h = createFakeHelper();
+        if (args[0] === 'hotkey') hotkeyProc = h;
+        return h.proc;
+      },
+      runPasteHelper: vi.fn(async () => '{"type":"ok"}\n'),
+      sendToActiveSession,
+      onSendToActiveFallback,
+      onError,
+      now: () => clock,
+    });
+    ctrl.start();
+    const hk = hotkeyProc!;
+
+    // 1. Null-target double-Tab + helper exit(1) during draining -> clipboard fallback ONCE, no double onError, clean restart
+    ctrl.setActiveTarget(null);
+    hk.stdout.write('{"type":"double_tap"}\n');
+    await new Promise((r) => setTimeout(r, 15));
+    const p1 = speechProc!;
+    p1.stdout.write('{"type":"start"}\n{"type":"result","text":"已识别片段","isFinal":false}\n');
+    await new Promise((r) => setTimeout(r, 15));
+    clock += 1_000;
+    hk.stdout.write('{"type":"tab_press"}\n');
+    clock += 100;
+    hk.stdout.write('{"type":"tab_press"}\n');
+    await new Promise((r) => setTimeout(r, 15));
+    expect(hk.stdinLines.at(-1)).toBe(JSON.stringify({ cmd: 'dictation_state', active: false }));
+    p1.stdout.end();
+    p1.stderr.write('exit failure');
+    p1.stderr.end();
+    p1.emitExit(1);
+    p1.emitClose(1);
+    await new Promise((r) => setTimeout(r, 25));
+    expect(sendToActiveSession).not.toHaveBeenCalled();
+    expect(onError).not.toHaveBeenCalled();
+    expect(onSendToActiveFallback).toHaveBeenCalledTimes(1);
+    expect(onSendToActiveFallback).toHaveBeenCalledWith('已识别片段', 'no_active_session');
+
+    // 2. Active-target double-Tab + helper error -> end during draining -> fallback ONCE with send_failed, NEVER sends!
+    onSendToActiveFallback.mockClear();
+    ctrl.setActiveTarget({
+      serverId: 'srv-1',
+      serverName: 'Srv',
+      sessionName: 'deck_app_brain',
+      label: 'App Brain',
+      isSub: false,
+      state: 'idle',
+      recentMessages: [],
+    });
+    hk.stdout.write('{"type":"double_tap"}\n');
+    await new Promise((r) => setTimeout(r, 15));
+    const p2 = speechProc!;
+    p2.stdout.write('{"type":"start"}\n{"type":"result","text":"第二段完整识别","isFinal":false}\n');
+    await new Promise((r) => setTimeout(r, 15));
+    clock += 1_000;
+    hk.stdout.write('{"type":"tab_press"}\n');
+    clock += 100;
+    hk.stdout.write('{"type":"tab_press"}\n');
+    await new Promise((r) => setTimeout(r, 15));
+    p2.stdout.write('{"type":"error","code":"audio_capture_failed","message":"mic died"}\n{"type":"end"}\n');
+    p2.stdout.end();
+    p2.stderr.end();
+    p2.emitExit(0);
+    p2.emitClose(0);
+    await new Promise((r) => setTimeout(r, 25));
+    expect(sendToActiveSession).not.toHaveBeenCalled();
+    expect(onError).not.toHaveBeenCalled();
+    expect(onSendToActiveFallback).toHaveBeenCalledTimes(1);
+    expect(onSendToActiveFallback).toHaveBeenCalledWith('第二段完整识别', 'send_failed', 'App Brain', 'mic died');
+
+    // 3. Esc cancel still discards text cleanly without fallback, and next recording starts with empty buffer
+    onSendToActiveFallback.mockClear();
+    hk.stdout.write('{"type":"double_tap"}\n');
+    await new Promise((r) => setTimeout(r, 15));
+    const p3 = speechProc!;
+    p3.stdout.write('{"type":"start"}\n{"type":"result","text":"cancelled text","isFinal":false}\n');
+    await new Promise((r) => setTimeout(r, 15));
+    hk.stdout.write('{"type":"cancel_esc"}\n');
+    await new Promise((r) => setTimeout(r, 15));
+    expect(onSendToActiveFallback).not.toHaveBeenCalled();
+    expect(sendToActiveSession).not.toHaveBeenCalled();
+
+    // 4. Clean restart sends only new utterance text (zero cross-recording leakage)
+    hk.stdout.write('{"type":"double_tap"}\n');
+    await new Promise((r) => setTimeout(r, 15));
+    const p4 = speechProc!;
+    p4.stdout.write('{"type":"start"}\n{"type":"result","text":"fresh text","isFinal":true}\n');
+    await new Promise((r) => setTimeout(r, 15));
+    clock += 1_000;
+    hk.stdout.write('{"type":"tab_press"}\n');
+    clock += 100;
+    hk.stdout.write('{"type":"tab_press"}\n');
+    await new Promise((r) => setTimeout(r, 15));
+    p4.stdout.write('{"type":"end"}\n');
+    p4.stdout.end();
+    p4.stderr.end();
+    p4.emitExit(0);
+    p4.emitClose(0);
+    await new Promise((r) => setTimeout(r, 25));
+    expect(sendToActiveSession).toHaveBeenCalledTimes(1);
+    expect(sendToActiveSession.mock.calls[0]![0]).toMatchObject({ text: 'fresh text' });
+
+    await ctrl.dispose();
+    await voiceCtrl.dispose();
   });
 });

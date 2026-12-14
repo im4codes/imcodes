@@ -423,6 +423,197 @@ function defaultBuildDevHelper(outPath: string, arch = process.arch === 'x64' ? 
   }
 }
 
+const POST_EXIT_STDIO_DRAIN_GRACE_MS = 2_000;
+const STDERR_ONLY_POST_STDOUT_GRACE_MS = 25;
+
+function isTrackableReadableStream(stream: NodeJS.ReadableStream | null | undefined): boolean {
+  if (!stream) return false;
+  const candidate = stream as { readableEnded?: unknown };
+  // Real Node.js Readable streams (pipes / PassThrough) expose boolean readableEnded.
+  // Plain EventEmitter test mocks omit it, so exit settles immediately for those mocks.
+  return typeof candidate.readableEnded === 'boolean';
+}
+
+interface ChildProcessMonitor {
+  abort: () => void;
+  finalizeTimeout: () => void;
+  addFinalizeWaiter: (fn: () => void) => void;
+  isFinalized: () => boolean;
+}
+
+function attachChildProcessMonitor(
+  proc: ChildProcess,
+  callbacks: {
+    onStdoutText: (text: string) => void;
+    onStdoutFlush: (tail: string) => void;
+    onStderrText: (text: string) => void;
+    onExitObserved?: (code: number | null, signal: NodeJS.Signals | null) => void;
+    onErrorObserved?: (err: Error) => void;
+    onFinalize: (info: {
+      reason: 'completed' | 'error' | 'timeout' | 'abort';
+      code: number | null;
+      signal: NodeJS.Signals | null;
+      error?: Error;
+    }) => void;
+  },
+): ChildProcessMonitor {
+  const stdoutDecoder = new StringDecoder('utf8');
+  const stderrDecoder = new StringDecoder('utf8');
+  let stdoutFlushed = false;
+  let stderrFlushed = false;
+  let stdoutEnded =
+    !isTrackableReadableStream(proc.stdout)
+    || Boolean(
+      (proc.stdout as { readableEnded?: boolean; destroyed?: boolean })?.readableEnded
+      || (proc.stdout as { destroyed?: boolean })?.destroyed,
+    );
+  let stderrEnded =
+    !isTrackableReadableStream(proc.stderr)
+    || Boolean(
+      (proc.stderr as { readableEnded?: boolean; destroyed?: boolean })?.readableEnded
+      || (proc.stderr as { destroyed?: boolean })?.destroyed,
+    );
+  let exited = false;
+  let exitCode: number | null = null;
+  let exitSignal: NodeJS.Signals | null = null;
+  let spawnError: Error | undefined;
+  let finalized = false;
+  let postExitDrainTimer: ReturnType<typeof setTimeout> | null = null;
+  let stderrGraceTimer: ReturnType<typeof setTimeout> | null = null;
+  const finalizeWaiters: Array<() => void> = [];
+
+  const clearTimers = () => {
+    if (postExitDrainTimer !== null) {
+      clearTimeout(postExitDrainTimer);
+      postExitDrainTimer = null;
+    }
+    if (stderrGraceTimer !== null) {
+      clearTimeout(stderrGraceTimer);
+      stderrGraceTimer = null;
+    }
+  };
+
+  const flushStdout = () => {
+    if (stdoutFlushed) return;
+    stdoutFlushed = true;
+    const tail = stdoutDecoder.end();
+    callbacks.onStdoutFlush(tail);
+  };
+
+  const flushStderr = () => {
+    if (stderrFlushed) return;
+    stderrFlushed = true;
+    const tail = stderrDecoder.end();
+    if (tail) callbacks.onStderrText(tail);
+  };
+
+  const finalize = (reason: 'completed' | 'error' | 'timeout' | 'abort', err?: Error) => {
+    if (finalized) return;
+    finalized = true;
+    clearTimers();
+    if (reason !== 'abort') {
+      flushStdout();
+      flushStderr();
+    }
+    callbacks.onFinalize({ reason, code: exitCode, signal: exitSignal, error: err ?? spawnError });
+    while (finalizeWaiters.length > 0) {
+      finalizeWaiters.shift()!();
+    }
+  };
+
+  const maybeFinalizeAfterExit = () => {
+    if (finalized || !exited) return;
+    if (stdoutEnded && stderrEnded) {
+      finalize(spawnError ? 'error' : 'completed');
+      return;
+    }
+    if (stdoutEnded && !stderrEnded && stderrGraceTimer === null) {
+      stderrGraceTimer = setTimeout(() => {
+        stderrGraceTimer = null;
+        finalize(spawnError ? 'error' : 'completed');
+      }, STDERR_ONLY_POST_STDOUT_GRACE_MS);
+      if (typeof stderrGraceTimer.unref === 'function') stderrGraceTimer.unref();
+    }
+  };
+
+  const armPostExitDrainGuard = () => {
+    if (finalized || postExitDrainTimer !== null) return;
+    postExitDrainTimer = setTimeout(() => {
+      postExitDrainTimer = null;
+      finalize(spawnError ? 'error' : 'completed');
+    }, POST_EXIT_STDIO_DRAIN_GRACE_MS);
+    if (typeof postExitDrainTimer.unref === 'function') postExitDrainTimer.unref();
+  };
+
+  proc.stderr?.on('data', (chunk: Buffer | string) => {
+    if (finalized) return;
+    callbacks.onStderrText(typeof chunk === 'string' ? chunk : stderrDecoder.write(chunk));
+  });
+  proc.stderr?.once('end', () => {
+    if (finalized) return;
+    flushStderr();
+    stderrEnded = true;
+    maybeFinalizeAfterExit();
+  });
+
+  proc.stdout?.on('data', (chunk: Buffer | string) => {
+    if (finalized) return;
+    callbacks.onStdoutText(typeof chunk === 'string' ? chunk : stdoutDecoder.write(chunk));
+  });
+  proc.stdout?.once('end', () => {
+    if (finalized) return;
+    flushStdout();
+    stdoutEnded = true;
+    maybeFinalizeAfterExit();
+  });
+
+  proc.once('exit', (code, signal) => {
+    exited = true;
+    exitCode = code ?? null;
+    exitSignal = signal ?? null;
+    callbacks.onExitObserved?.(exitCode, exitSignal);
+    maybeFinalizeAfterExit();
+    if (!finalized) {
+      armPostExitDrainGuard();
+    }
+  });
+
+  proc.once('close', (code, signal) => {
+    if (!exited) {
+      exited = true;
+      exitCode = code ?? null;
+      exitSignal = signal ?? null;
+      callbacks.onExitObserved?.(exitCode, exitSignal);
+    }
+    stdoutEnded = true;
+    stderrEnded = true;
+    finalize(spawnError ? 'error' : 'completed');
+  });
+
+  proc.once('error', (err) => {
+    spawnError = err;
+    exited = true;
+    callbacks.onErrorObserved?.(err);
+    maybeFinalizeAfterExit();
+    if (!finalized) {
+      armPostExitDrainGuard();
+    }
+  });
+
+  return {
+    abort: () => finalize('abort'),
+    finalizeTimeout: () => finalize('timeout'),
+    addFinalizeWaiter: (fn: () => void) => {
+      if (finalized) {
+        fn();
+        return;
+      }
+      finalizeWaiters.push(fn);
+    },
+    isFinalized: () => finalized,
+  };
+}
+
 export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
   const isDarwin = deps.platform === 'darwin';
   const isWin32 = deps.platform === 'win32';
@@ -432,6 +623,7 @@ export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
   let activeChildIsMlx = false;
   let activeChildSource: 'in-app' | 'global' | undefined;
   let activeChildOnEvent: ((event: PcAppVoiceEvent) => void) | undefined;
+  let activeChildMonitor: ChildProcessMonitor | null = null;
   let activeStopTimer: ReturnType<typeof setTimeout> | null = null;
   let cachedDevHelperPath: string | null = null;
   let cachedMlxSupport: boolean | null =
@@ -457,6 +649,8 @@ export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
     sessionId?: string;
     remoteEnded?: boolean;
     stopRequested?: boolean;
+    drainingExit?: boolean;
+    ownerWorker?: ResidentMlxWorker;
     onEvent?: (event: PcAppVoiceEvent) => void;
     loggedFirstLevel: boolean;
     loggedFirstResult: boolean;
@@ -475,6 +669,8 @@ export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
     stderrBuffer: string;
     utterance: ActiveWorkerUtterance | null;
     awaitingAbortedEnd?: boolean;
+    monitor?: ChildProcessMonitor;
+    monitorFinalized?: boolean;
     abortedEndWait: {
       promise: Promise<boolean>;
       resolve: (drained: boolean) => void;
@@ -1632,8 +1828,7 @@ export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
       };
       mlxWorker = worker;
 
-      const mlxStdoutDecoder = new StringDecoder('utf8');
-      const mlxStderrDecoder = new StringDecoder('utf8');
+      let wasStoppingBeforeExit = false;
 
       const handleMlxStderrText = (text: string) => {
         if (text.trim()) {
@@ -1761,86 +1956,77 @@ export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
         }
       };
 
-      proc.stderr?.on('data', (chunk: Buffer | string) => {
-        handleMlxStderrText(typeof chunk === 'string' ? chunk : mlxStderrDecoder.write(chunk));
-      });
-      proc.stderr?.once('end', () => {
-        const tail = mlxStderrDecoder.end();
-        if (tail) handleMlxStderrText(tail);
-      });
-      proc.stdout?.on('data', (chunk: Buffer | string) => {
-        handleMlxStdoutText(typeof chunk === 'string' ? chunk : mlxStdoutDecoder.write(chunk));
-      });
-      proc.stdout?.once('end', () => {
-        const tail = mlxStdoutDecoder.end();
-        if (tail || worker.stdoutBuffer) {
-          handleMlxStdoutText(`${tail}\n`);
-        }
-      });
-
-      proc.once('exit', (code, signal) => {
-        appendVoiceLog(`mlx serve exit variant=${worker.variant} code=${code ?? 'null'} signal=${signal ?? 'null'}`);
-        if (worker.killTimer !== null) {
-          clearTimeout(worker.killTimer);
-          worker.killTimer = null;
-        }
-        if (mlxWorker === worker) {
-          mlxWorker = null;
-        }
-        const wasStopping = worker.state === 'stopping';
-        worker.state = 'stopping';
-        worker.awaitingAbortedEnd = false;
-        resolveAbortedEndWait(worker, false);
-        const utt = worker.utterance;
-        if (utt) {
-          worker.utterance = null;
-          if (activeWorkerUtterance === utt) {
-            activeWorkerUtterance = null;
+      worker.monitor = attachChildProcessMonitor(proc, {
+        onStderrText: handleMlxStderrText,
+        onStdoutText: handleMlxStdoutText,
+        onStdoutFlush: (tail) => {
+          if (tail || worker.stdoutBuffer) {
+            handleMlxStdoutText(`${tail}\n`);
           }
-          if (!wasStopping && ((code !== null && code !== 0) || signal !== null)) {
-            const message = worker.stderrBuffer.trim();
-            emitWorkerUtteranceEvent(utt, {
-              type: 'error',
-              code: 'helper_exited',
-              ...(message ? { message } : {}),
-            });
+        },
+        onExitObserved: (code, signal) => {
+          appendVoiceLog(`mlx serve exit variant=${worker.variant} code=${code ?? 'null'} signal=${signal ?? 'null'}`);
+          if (worker.killTimer !== null) {
+            clearTimeout(worker.killTimer);
+            worker.killTimer = null;
           }
-          emitWorkerUtteranceEvent(utt, { type: 'end' });
-          resolveUtteranceWaiters(utt);
-          emitRemoteProviderInfoChanged();
-        }
-      });
-
-      proc.once('error', (err) => {
-        appendVoiceLog(`mlx serve spawn_error variant=${worker.variant}: ${err.message}`);
-        if (worker.killTimer !== null) {
-          clearTimeout(worker.killTimer);
-          worker.killTimer = null;
-        }
-        if (mlxWorker === worker) {
-          mlxWorker = null;
-        }
-        const wasStopping = worker.state === 'stopping';
-        worker.state = 'stopping';
-        worker.awaitingAbortedEnd = false;
-        resolveAbortedEndWait(worker, false);
-        const utt = worker.utterance;
-        if (utt) {
-          worker.utterance = null;
-          if (activeWorkerUtterance === utt) {
-            activeWorkerUtterance = null;
+          if (mlxWorker === worker) {
+            mlxWorker = null;
           }
-          if (!wasStopping) {
-            emitWorkerUtteranceEvent(utt, {
-              type: 'error',
-              code: 'helper_spawn_failed',
-              message: err.message,
-            });
+          wasStoppingBeforeExit = worker.state === 'stopping';
+          worker.state = 'stopping';
+          worker.awaitingAbortedEnd = false;
+          resolveAbortedEndWait(worker, false);
+          if (worker.utterance) {
+            worker.utterance.drainingExit = true;
           }
-          emitWorkerUtteranceEvent(utt, { type: 'end' });
-          resolveUtteranceWaiters(utt);
-          emitRemoteProviderInfoChanged();
-        }
+        },
+        onErrorObserved: (err) => {
+          appendVoiceLog(`mlx serve spawn_error variant=${worker.variant}: ${err.message}`);
+          if (worker.killTimer !== null) {
+            clearTimeout(worker.killTimer);
+            worker.killTimer = null;
+          }
+          if (mlxWorker === worker) {
+            mlxWorker = null;
+          }
+          wasStoppingBeforeExit = worker.state === 'stopping';
+          worker.state = 'stopping';
+          worker.awaitingAbortedEnd = false;
+          resolveAbortedEndWait(worker, false);
+          if (worker.utterance) {
+            worker.utterance.drainingExit = true;
+          }
+        },
+        onFinalize: ({ reason, code, signal, error }) => {
+          worker.monitorFinalized = true;
+          const utt = worker.utterance;
+          if (utt) {
+            worker.utterance = null;
+            if (activeWorkerUtterance === utt) {
+              activeWorkerUtterance = null;
+            }
+            if (!wasStoppingBeforeExit) {
+              if (reason === 'error' && error) {
+                emitWorkerUtteranceEvent(utt, {
+                  type: 'error',
+                  code: 'helper_spawn_failed',
+                  message: error.message,
+                });
+              } else if (reason === 'completed' && ((code !== null && code !== 0) || signal !== null)) {
+                const message = worker.stderrBuffer.trim();
+                emitWorkerUtteranceEvent(utt, {
+                  type: 'error',
+                  code: 'helper_exited',
+                  ...(message ? { message } : {}),
+                });
+              }
+            }
+            emitWorkerUtteranceEvent(utt, { type: 'end' });
+            resolveUtteranceWaiters(utt);
+            emitRemoteProviderInfoChanged();
+          }
+        },
       });
 
       return worker;
@@ -2087,7 +2273,9 @@ export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
         activeStopTimer = null;
       }
       const utt = activeWorkerUtterance;
-      const worker = mlxWorker && mlxWorker.utterance === utt ? mlxWorker : null;
+      const worker =
+        utt.ownerWorker
+        ?? (mlxWorker && mlxWorker.utterance === utt ? mlxWorker : null);
       if (options?.abort) {
         activeWorkerUtterance = null;
         detachAndAbortWorker(worker, utt);
@@ -2097,9 +2285,9 @@ export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
         return;
       }
 
-      if (!worker || worker.state === 'stopping') {
+      if (!worker || worker.monitorFinalized || (worker.state === 'stopping' && !utt.drainingExit)) {
         activeWorkerUtterance = null;
-        if (worker) worker.utterance = null;
+        if (worker && worker.utterance === utt) worker.utterance = null;
         resolveUtteranceWaiters(utt);
         emitWorkerUtteranceEvent(utt, { type: 'end' });
         emitRemoteProviderInfoChanged();
@@ -2107,15 +2295,17 @@ export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
       }
 
       utt.stopRequested = true;
-      try {
-        worker.proc.stdin?.write(`${JSON.stringify({ cmd: 'stop' })}\n`);
-      } catch {
-        activeWorkerUtterance = null;
-        worker.utterance = null;
-        resolveUtteranceWaiters(utt);
-        shutdownMlxWorker(worker);
-        emitRemoteProviderInfoChanged();
-        return;
+      if (!utt.drainingExit) {
+        try {
+          worker.proc.stdin?.write(`${JSON.stringify({ cmd: 'stop' })}\n`);
+        } catch {
+          activeWorkerUtterance = null;
+          if (worker.utterance === utt) worker.utterance = null;
+          resolveUtteranceWaiters(utt);
+          shutdownMlxWorker(worker);
+          emitRemoteProviderInfoChanged();
+          return;
+        }
       }
 
       await new Promise<void>((resolveStop) => {
@@ -2150,25 +2340,31 @@ export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
     const isMlxChild = activeChildIsMlx;
     const childSource = activeChildSource;
     const childOnEvent = activeChildOnEvent;
+    const childMonitor = activeChildMonitor;
     if (!child || !matchesSource(activeChildSource)) return;
     if (activeStopTimer !== null) {
       clearTimeout(activeStopTimer);
       activeStopTimer = null;
     }
     if (options?.abort) {
-      activeChild = null;
-      activeChildIsMlx = false;
-      activeChildSource = undefined;
-      activeChildOnEvent = undefined;
+      if (childMonitor) {
+        childMonitor.abort();
+      } else {
+        activeChild = null;
+        activeChildIsMlx = false;
+        activeChildSource = undefined;
+        activeChildOnEvent = undefined;
+        activeChildMonitor = null;
+        if (childSource === 'global') {
+          childOnEvent?.({ type: 'end' });
+        } else {
+          notifyVoiceEvent({ type: 'end' });
+        }
+        emitRemoteProviderInfoChanged();
+      }
       try {
         child.kill('SIGTERM');
       } catch { /* already exited */ }
-      if (childSource === 'global') {
-        childOnEvent?.({ type: 'end' });
-      } else {
-        notifyVoiceEvent({ type: 'end' });
-      }
-      emitRemoteProviderInfoChanged();
       return;
     }
     try {
@@ -2189,13 +2385,20 @@ export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
         }
         resolveStop();
       };
-      child.once('exit', done);
+      if (childMonitor) {
+        childMonitor.addFinalizeWaiter(done);
+      } else {
+        child.once('exit', done);
+      }
       activeStopTimer = setTimeout(() => {
-        if (activeChild === child) {
+        if (childMonitor) {
+          childMonitor.finalizeTimeout();
+        } else if (activeChild === child) {
           activeChild = null;
           activeChildIsMlx = false;
           activeChildSource = undefined;
           activeChildOnEvent = undefined;
+          activeChildMonitor = null;
           if (childSource === 'global') {
             childOnEvent?.({ type: 'end' });
           } else {
@@ -2336,6 +2539,7 @@ export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
           }
           const utterance: ActiveWorkerUtterance = {
             source: options?.source,
+            ownerWorker: worker,
             onEvent: options?.onEvent,
             loggedFirstLevel: false,
             loggedFirstResult: false,
@@ -2505,11 +2709,16 @@ export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
 
     let stdoutBuffer = '';
     let stderrBuffer = '';
-    const stdoutDecoder = new StringDecoder('utf8');
-    const stderrDecoder = new StringDecoder('utf8');
     let loggedFirstLevel = false;
     let loggedFirstResult = false;
+    let childSessionClosed = false;
+    let endEmitted = false;
     const emitSafe = (payload: PcAppVoiceEvent) => {
+      if (childSessionClosed) return;
+      if (payload.type === 'end') {
+        if (endEmitted) return;
+        endEmitted = true;
+      }
       if (payload.type === 'loading') {
         appendVoiceLog(`helper model loading variant=${payload.variant ?? '-'}`);
       } else if (payload.type === 'level' && !loggedFirstLevel && payload.value > 0.01) {
@@ -2572,56 +2781,54 @@ export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
       }
     };
 
-    child.stderr?.on('data', (chunk: Buffer | string) => {
-      appendHelperStderrText(typeof chunk === 'string' ? chunk : stderrDecoder.write(chunk));
-    });
-    child.stderr?.once('end', () => {
-      const tail = stderrDecoder.end();
-      if (tail) appendHelperStderrText(tail);
-    });
-
-    child.stdout?.on('data', (chunk: Buffer | string) => {
-      processHelperStdoutText(typeof chunk === 'string' ? chunk : stdoutDecoder.write(chunk));
-    });
-    child.stdout?.once('end', () => {
-      const tail = stdoutDecoder.end();
-      if (tail || stdoutBuffer) {
-        processHelperStdoutText(`${tail}\n`);
-      }
-    });
-
-    child.once('exit', (code, signal) => {
-      appendVoiceLog(`helper exit code=${code ?? 'null'} signal=${signal ?? 'null'}`);
-      if (activeChild === child) {
-        activeChild = null;
-        activeChildIsMlx = false;
-        activeChildSource = undefined;
-        activeChildOnEvent = undefined;
-        emitRemoteProviderInfoChanged();
-        if (code && code !== 0) {
-          const message = stderrBuffer.trim();
-          emitSafe({
-            type: 'error',
-            code: 'helper_exited',
-            ...(message ? { message } : {}),
-          });
+    const monitor = attachChildProcessMonitor(child, {
+      onStderrText: appendHelperStderrText,
+      onStdoutText: processHelperStdoutText,
+      onStdoutFlush: (tail) => {
+        if (tail || stdoutBuffer) {
+          processHelperStdoutText(`${tail}\n`);
         }
-        emitSafe({ type: 'end' });
-      }
+      },
+      onExitObserved: (code, signal) => {
+        appendVoiceLog(`helper exit code=${code ?? 'null'} signal=${signal ?? 'null'}`);
+      },
+      onErrorObserved: (err) => {
+        appendVoiceLog(`helper spawn_error: ${err.message}`);
+      },
+      onFinalize: ({ reason, code, signal, error }) => {
+        if (activeChild === child) {
+          activeChild = null;
+          activeChildIsMlx = false;
+          activeChildSource = undefined;
+          activeChildOnEvent = undefined;
+          activeChildMonitor = null;
+          emitRemoteProviderInfoChanged();
+        }
+        if (reason === 'error' && error) {
+          emitSafe({ type: 'error', code: 'helper_spawn_failed', message: error.message });
+          emitSafe({ type: 'end' });
+        } else if (reason === 'completed') {
+          if ((code !== null && code !== 0) || signal !== null) {
+            const message = stderrBuffer.trim();
+            emitSafe({
+              type: 'error',
+              code: 'helper_exited',
+              ...(message ? { message } : {}),
+            });
+          }
+          emitSafe({ type: 'end' });
+        } else if (!endEmitted) {
+          endEmitted = true;
+          if (isGlobalSource) {
+            options?.onEvent?.({ type: 'end' });
+          } else {
+            notifyVoiceEvent({ type: 'end' });
+          }
+        }
+        childSessionClosed = true;
+      },
     });
-
-    child.once('error', (err) => {
-      appendVoiceLog(`helper spawn_error: ${err.message}`);
-      if (activeChild === child) {
-        activeChild = null;
-        activeChildIsMlx = false;
-        activeChildSource = undefined;
-        activeChildOnEvent = undefined;
-        emitRemoteProviderInfoChanged();
-      }
-      emitSafe({ type: 'error', code: 'helper_spawn_failed', message: err.message });
-      emitSafe({ type: 'end' });
-    });
+    activeChildMonitor = monitor;
 
     return { ok: true };
   };
