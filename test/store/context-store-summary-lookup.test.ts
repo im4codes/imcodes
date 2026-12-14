@@ -317,8 +317,46 @@ describe('context-store summary lookups', () => {
       expect(store.listProcessedProjections(NS, 'recent_summary', { sessionName: 'S1', excludeArchived: true }).map((p) => p.id))
         .toEqual(['null-s-valid', 'zero-s-valid']);
       store.setContextMeta('processed_noise_backfill_complete', '1');
-      expect(store.queryProcessedProjections({ scope: 'personal', userId: 'u1', projectId: 'github.com/acme/repo' }).map((p) => p.id))
-        .toEqual(['null-p-valid', 'null-s-valid', 'null-m-valid', 'zero-s-valid']);
+
+      // Inject 260+ rows after startup purge (which only scans first 256 rows) with a
+      // newest NULL noise row at the end; verify queryProcessedProjections, stats, and
+      // project summaries still exclude NULL noise while returning the newest normal NULL row.
+      const db2 = new DatabaseSync(process.env.IMCODES_CONTEXT_DB_PATH!);
+      try {
+        const nsKey = serializeContextNamespace(NS);
+        const ins2 = db2.prepare(`INSERT INTO context_processed_local
+          (id, namespace_key, scope, user_id, project_id, class, source_event_ids_json, summary, content_json, created_at, updated_at, status, is_noise)
+          VALUES (?, ?, 'personal', 'u1', 'github.com/acme/repo', 'recent_summary', '[]', ?, ?, ?, ?, 'active', NULL)`);
+        db2.exec('BEGIN');
+        for (let i = 0; i < 260; i += 1) {
+          ins2.run(`null-pad-${i}`, nsKey, `Normal padded summary ${i}`, JSON.stringify({ targetKind: 'session', sessionName: 'S2' }), 10_000 + i, 10_000 + i);
+        }
+        ins2.run('null-latest-valid', nsKey, 'Newest normal NULL summary', JSON.stringify({ targetKind: 'session', sessionName: 'S2' }), 20_000, 20_000);
+        ins2.run('null-latest-noise', nsKey, NOISE, JSON.stringify({ targetKind: 'session', sessionName: 'S2' }), 30_000, 30_000);
+        // Noise-only project with is_noise = NULL must not inflate project summaries
+        const noiseProjKey = serializeContextNamespace({ scope: 'personal', userId: 'u1', projectId: 'github.com/acme/null-noise-only' });
+        db2.prepare(`INSERT INTO context_processed_local
+          (id, namespace_key, scope, user_id, project_id, class, source_event_ids_json, summary, content_json, created_at, updated_at, status, is_noise)
+          VALUES ('null-noise-only-proj', ?, 'personal', 'u1', 'github.com/acme/null-noise-only', 'recent_summary', '[]', ?, '{}', 40000, 40000, 'active', NULL)`)
+          .run(noiseProjKey, NOISE);
+        db2.exec('COMMIT');
+        expect(db2.prepare("SELECT id FROM context_processed_local WHERE id = 'null-latest-noise'").get()).toBeTruthy();
+      } finally {
+        db2.close();
+      }
+
+      // limit=1 must skip 'null-latest-noise' (30_000) and return 'null-latest-valid' (20_000)
+      expect(store.queryProcessedProjections({ scope: 'personal', userId: 'u1', projectId: 'github.com/acme/repo', limit: 1 }).map((p) => p.id))
+        .toEqual(['null-latest-valid']);
+      const stats = store.getProcessedProjectionStats({ scope: 'personal', userId: 'u1', projectId: 'github.com/acme/repo' });
+      // 4 original non-noise rows (null-p-valid, null-s-valid, null-m-valid, zero-s-valid) + 260 padded + 1 latest valid = 265
+      expect(stats.totalRecords).toBe(265);
+      expect(store.listMemoryProjectSummaries({ scope: 'personal', userId: 'u1' }).map((p) => p.projectId))
+        .toEqual(['github.com/acme/repo']);
+      const searchFilter = { namespaceFilters: [{ scope: 'personal' as const, userId: 'u1', projectId: 'github.com/acme/repo' }] };
+      expect(store.countProcessedProjectionsForSearch(searchFilter).total).toBe(265);
+      expect(store.listProcessedProjectionsForSearch({ ...searchFilter, limit: 1 }).map((p) => p.id))
+        .toEqual(['null-latest-valid']);
 
       // Build maintenance indexes and re-verify identical results
       buildIndexes();
@@ -327,6 +365,8 @@ describe('context-store summary lookups', () => {
       expect(store.getLatestMasterSummaryUpdatedAt('S1', NS)).toBe(7000);
       expect(store.listProcessedProjections(NS, 'recent_summary', { sessionName: 'S1', excludeArchived: true }).map((p) => p.id))
         .toEqual(['null-s-valid', 'zero-s-valid']);
+      expect(store.queryProcessedProjections({ scope: 'personal', userId: 'u1', projectId: 'github.com/acme/repo', limit: 1 }).map((p) => p.id))
+        .toEqual(['null-latest-valid']);
     } finally {
       await cleanupIsolatedSharedContextDb(legacyDir);
     }

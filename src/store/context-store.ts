@@ -346,7 +346,13 @@ function appendProcessedNoiseVisibilitySql(
   conditions: string[],
   params: (string | number)[],
 ): void {
-  conditions.push(isProcessedNoiseNullable(database) ? '(is_noise = 0 OR is_noise IS NULL)' : 'is_noise = 0');
+  if (!isProcessedNoiseNullable(database)) {
+    conditions.push('is_noise = 0');
+  } else if (typeof database.function === 'function') {
+    conditions.push('(is_noise = 0 OR (is_noise IS NULL AND imcodes_is_noise_summary(summary) = 0))');
+  } else {
+    conditions.push('is_noise = 0');
+  }
   if (internalGetContextMeta(database, 'processed_noise_backfill_complete') === '1') return;
   const cursor = Number(internalGetContextMeta(database, PROCESSED_NOISE_BACKFILL_CURSOR_KEY) ?? 0) || 0;
   conditions.push('rowid <= ?');
@@ -985,6 +991,11 @@ function registerSearchFunctions(database: DatabaseSyncInstance): void {
       ].filter((value): value is string => typeof value === 'string' && value.length > 0).join(' ').toLowerCase();
       return memoryTextMatchesQuery(haystack, query) ? 1 : 0;
     },
+  );
+  database.function(
+    'imcodes_is_noise_summary',
+    { deterministic: true },
+    (summary: unknown) => (isMemoryNoiseSummary(typeof summary === 'string' ? summary : undefined) ? 1 : 0),
   );
 }
 
