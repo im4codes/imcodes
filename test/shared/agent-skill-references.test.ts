@@ -28,6 +28,49 @@ describe('agent skill reference markers', () => {
     expect(buildAgentSkillMarker(handMadeUser, all)).toBe('$$(custom@user:custom)');
   });
 
+  it('skips parenthesized or >300-char sources and always round-trips through parseAgentSkillMarkers', () => {
+    const parensUser = {
+      name: 'writer',
+      source: 'https://example.org/team(release)/writer',
+      uri: 'skill://user/writer',
+      layer: 'user' as const,
+    };
+    const longSourceProject = {
+      name: 'writer',
+      source: `https://example.org/${'a'.repeat(280)}`,
+      uri: 'skill://project/writer',
+      layer: 'project' as const,
+    };
+    const exact300Source = {
+      name: 'writer',
+      source: `https://example.org/${'b'.repeat(300 - 'writer@https://example.org/'.length)}`,
+      uri: 'skill://managed/writer',
+      layer: 'user' as const,
+    };
+    const all = [parensUser, longSourceProject, exact300Source];
+
+    const parensMarker = buildAgentSkillMarker(parensUser, all);
+    expect(parensMarker).toBe('$$(writer@skill://user/writer)');
+    expect(parseAgentSkillMarkers(parensMarker)).toEqual(['writer@skill://user/writer']);
+
+    const longMarker = buildAgentSkillMarker(longSourceProject, all);
+    expect(longMarker).toBe('$$(writer@skill://project/writer)');
+    expect(parseAgentSkillMarkers(longMarker)).toEqual(['writer@skill://project/writer']);
+
+    const boundaryMarker = buildAgentSkillMarker(exact300Source, all);
+    expect(boundaryMarker).toBe(`$$(writer@${exact300Source.source})`);
+    expect(parseAgentSkillMarkers(boundaryMarker)).toEqual([`writer@${exact300Source.source}`]);
+
+    // Single skill with parenthesized source and no uri/displayPath falls back safely to bare name
+    const singleInvalidSource = {
+      name: 'solo',
+      source: 'https://example.org/team(release)/solo',
+    };
+    const singleMarker = buildAgentSkillMarker(singleInvalidSource, [singleInvalidSource]);
+    expect(singleMarker).toBe('$$(solo)');
+    expect(parseAgentSkillMarkers(singleMarker)).toEqual(['solo']);
+  });
+
   it('rejects unsafe references and provides a stable source fallback', () => {
     expect(parseAgentSkillReference('writer)')).toBeNull();
     expect(parseAgentSkillReference('../writer')).toBeNull();

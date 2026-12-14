@@ -187,4 +187,41 @@ describe('QuickInputPanel skills tab', () => {
     expect(onInsertSkill).toHaveBeenCalledWith(sampleSkills[1]);
     expect(onClose).toHaveBeenCalledTimes(1);
   });
+
+  it('uses parseable disambiguated markers for duplicate skills when source contains parentheses or exceeds 300 chars', async () => {
+    const { parseAgentSkillMarkers } = await import('@shared/agent-skill-references.js');
+    const trickySkills: AgentSkillEntry[] = [
+      {
+        name: 'writer',
+        description: 'User writer with parens',
+        source: 'https://example.org/team(release)/writer',
+        uri: 'skill://user/writer',
+        layer: 'user',
+      },
+      {
+        name: 'writer',
+        description: 'Project writer with >300 char source',
+        source: `https://example.org/${'a'.repeat(280)}`,
+        uri: 'skill://project/writer',
+        layer: 'project',
+      },
+    ];
+    const onInsertSkill = vi.fn();
+    render(<QuickInputPanel {...props({ skills: trickySkills, onInsertSkill })} />);
+
+    fireEvent.click(document.body.querySelector('[data-testid="qp-tab-skills"]')!);
+
+    const buttons = Array.from(document.body.querySelectorAll<HTMLButtonElement>('.qp-skill-item-btn'));
+    const userMarker = buttons[0].getAttribute('data-skill-marker')!;
+    const projMarker = buttons[1].getAttribute('data-skill-marker')!;
+    expect(userMarker).toBe('$$(writer@skill://user/writer)');
+    expect(projMarker).toBe('$$(writer@skill://project/writer)');
+    expect(parseAgentSkillMarkers(userMarker)).toEqual(['writer@skill://user/writer']);
+    expect(parseAgentSkillMarkers(projMarker)).toEqual(['writer@skill://project/writer']);
+
+    // Copy button also copies the same parseable marker
+    const copyBtns = Array.from(document.body.querySelectorAll<HTMLButtonElement>('.qp-skill-copy-btn'));
+    fireEvent.click(copyBtns[0]);
+    expect(copyToClipboardMock).toHaveBeenCalledWith('$$(writer@skill://user/writer)', expect.any(Function));
+  });
 });

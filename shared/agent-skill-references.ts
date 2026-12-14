@@ -72,22 +72,32 @@ export function buildAgentSkillMarker(
   skill: AgentSkillMarkerFields,
   skills?: readonly AgentSkillMarkerFields[],
 ): string {
-  const candidates = [
+  const explicitCandidates = [
     skill.source?.trim(),
     skill.sourceUrl?.trim(),
     skill.uri?.trim(),
     skill.displayPath?.trim(),
   ].filter((value): value is string => Boolean(value));
+  const validExplicit = explicitCandidates.filter(
+    (key) => parseAgentSkillReference(`${skill.name}@${key}`) !== null,
+  );
+  const layerCandidate = skill.layer ? `${skill.layer}:${skill.name}` : undefined;
+  const validLayer = layerCandidate && parseAgentSkillReference(`${skill.name}@${layerCandidate}`) !== null
+    ? layerCandidate
+    : undefined;
+  const validAll = validLayer ? [...validExplicit, validLayer] : validExplicit;
   const duplicates = skills?.filter((entry) => entry.name === skill.name) ?? [];
-  let qualification = candidates[0];
+  let qualification: string | undefined = validExplicit[0];
   if (duplicates.length > 1) {
-    const withLayer = skill.layer ? [...candidates, `${skill.layer}:${skill.name}`] : candidates;
-    const uniqueKey = withLayer.find(
+    const uniqueKey = validAll.find(
       (key) => duplicates.filter((entry) => skillMatchesQualification(entry, key)).length === 1,
     );
-    qualification = uniqueKey ?? withLayer[0];
+    qualification = uniqueKey ?? validAll[0];
+  } else if (!qualification && explicitCandidates.length === 0) {
+    qualification = undefined;
   }
-  return `${AGENT_SKILL_REFERENCE_MARKER}${skill.name}${qualification ? `@${qualification}` : ''})`;
+  const safeName = skill.name.trim();
+  return `${AGENT_SKILL_REFERENCE_MARKER}${safeName}${qualification ? `@${qualification}` : ''})`;
 }
 
 /** Parse one marker body, accepting `name` or the disambiguating `name@source`. */

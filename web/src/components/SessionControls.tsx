@@ -4303,8 +4303,23 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   const [quickSuggestionKind, setQuickSuggestionKind] = useState<'command' | 'phrase' | 'model' | 'skill' | null>(null);
   const [quickSuggestionQuery, setQuickSuggestionQuery] = useState('');
   const [quickSuggestionHighlightIdx, setQuickSuggestionHighlightIdx] = useState(0);
-  const [agentSkills, setAgentSkills] = useState<AgentSkillEntry[]>([]);
-  const [agentSkillsLoading, setAgentSkillsLoading] = useState(false);
+  const agentSkillsContextKey = serverId
+    ? `${serverId}\0${activeSession?.name ?? ''}\0${activeSession?.projectDir ?? ''}`
+    : '';
+  const [agentSkillsState, setAgentSkillsState] = useState<{ contextKey: string; skills: AgentSkillEntry[] }>({
+    contextKey: '',
+    skills: [],
+  });
+  const [agentSkillsLoadingState, setAgentSkillsLoadingState] = useState<{ contextKey: string; loading: boolean }>({
+    contextKey: '',
+    loading: false,
+  });
+  const agentSkills = useMemo(
+    () => (agentSkillsContextKey && agentSkillsState.contextKey === agentSkillsContextKey ? agentSkillsState.skills : []),
+    [agentSkillsContextKey, agentSkillsState],
+  );
+  const agentSkillsLoading = Boolean(agentSkillsContextKey)
+    && (agentSkillsLoadingState.contextKey !== agentSkillsContextKey || agentSkillsLoadingState.loading);
   const agentSkillsReqGenRef = useRef(0);
   const closeQuickSuggestions = useCallback(() => {
     setQuickSuggestionKind(null);
@@ -4474,33 +4489,32 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   });
   const refreshAgentSkills = useCallback(() => {
     const reqGen = ++agentSkillsReqGenRef.current;
-    if (!serverId) {
-      setAgentSkills([]);
-      setAgentSkillsLoading(false);
+    const targetContextKey = agentSkillsContextKey;
+    if (!serverId || !targetContextKey) {
+      setAgentSkillsState({ contextKey: '', skills: [] });
+      setAgentSkillsLoadingState({ contextKey: '', loading: false });
       return;
     }
-    setAgentSkillsLoading(true);
+    setAgentSkillsLoadingState({ contextKey: targetContextKey, loading: true });
     void listAgentSkills(
       serverId,
       activeSession ? { sessionName: activeSession.name, projectDir: activeSession.projectDir } : undefined,
     ).then((skills) => {
       if (agentSkillsReqGenRef.current === reqGen) {
-        setAgentSkills(skills);
+        setAgentSkillsState({ contextKey: targetContextKey, skills });
       }
     }).catch(() => {
       if (agentSkillsReqGenRef.current === reqGen) {
-        setAgentSkills([]);
+        setAgentSkillsState({ contextKey: targetContextKey, skills: [] });
       }
     }).finally(() => {
       if (agentSkillsReqGenRef.current === reqGen) {
-        setAgentSkillsLoading(false);
+        setAgentSkillsLoadingState({ contextKey: targetContextKey, loading: false });
       }
     });
-  }, [serverId, activeSession?.name, activeSession?.projectDir]);
+  }, [agentSkillsContextKey, serverId, activeSession?.name, activeSession?.projectDir]);
 
   useEffect(() => {
-    // Clear immediately on server/session change so stale skills never flash while refreshing.
-    setAgentSkills([]);
     refreshAgentSkills();
     return () => {
       agentSkillsReqGenRef.current += 1;

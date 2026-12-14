@@ -1443,4 +1443,86 @@ describe('inline ^ controlled-node paste filtering', () => {
       apiFetchMock.mockResolvedValue({ data: { history: [], sessionHistory: {}, commands: [], phrases: [] } });
     }
   });
+
+  it('drops previous context skills on the very first render when switching projectDir while Skills tab is already open and target fetch is pending', async () => {
+    const apiMod = await import('../../src/api.js');
+    const apiFetchMock = vi.mocked(apiMod.apiFetch);
+    const projectAResolvers: Array<(val: unknown) => void> = [];
+    let resolveProjectB: ((val: unknown) => void) | null = null;
+    apiFetchMock.mockImplementation((url: string) => {
+      if (url.includes('/api/agent-skills') && url.includes('projectDir=%2Frepo-a')) {
+        return new Promise((resolve) => { projectAResolvers.push(resolve); });
+      }
+      if (url.includes('/api/agent-skills') && url.includes('projectDir=%2Frepo-b')) {
+        return new Promise((resolve) => { resolveProjectB = resolve; });
+      }
+      return Promise.resolve({ data: { history: [], sessionHistory: {}, commands: [], phrases: [] } });
+    });
+
+    try {
+      const ws = { connected: true, send: vi.fn(), sendSessionCommand: vi.fn(), sendInput: vi.fn(), onMessage: vi.fn(() => () => {}) } as any;
+      const quickData = makeQuickData();
+      const view = render(
+        <SessionControls
+          ws={ws}
+          activeSession={makeSession({ name: 'sess-shared', projectDir: '/repo-a' })}
+          quickData={quickData}
+          sessions={[]}
+          subSessions={[]}
+          serverId="srv-1"
+        />,
+      );
+
+      // Load repo-a skills and leave Skills tab open
+      fireEvent.click(screen.getByTitle('Quick input'));
+      fireEvent.click(document.body.querySelector('[data-testid="qp-tab-skills"]')!);
+
+      for (const resolve of projectAResolvers) {
+        resolve({
+          skills: [{ name: 'skill-only-in-repo-a', description: 'Repo A skill', source: 'repo-a/skill' }],
+        });
+      }
+      await waitFor(() => {
+        expect(document.body.querySelector('[data-testid="qp-skill-item-skill-only-in-repo-a"]')).toBeTruthy();
+      });
+
+      // Trigger an in-flight refresh for /repo-a before switching to /repo-b so we can also prove late settlement is ignored
+      const preSwitchCount = projectAResolvers.length;
+      fireEvent.click(document.body.querySelector('[data-testid="qp-skill-refresh"]')!);
+      expect(projectAResolvers.length).toBeGreaterThan(preSwitchCount);
+
+      // Switch projectDir in-place to /repo-b while B is STILL pending -> first commit must NOT show A's skill
+      view.rerender(
+        <SessionControls
+          ws={ws}
+          activeSession={makeSession({ name: 'sess-shared', projectDir: '/repo-b' })}
+          quickData={quickData}
+          sessions={[]}
+          subSessions={[]}
+          serverId="srv-1"
+        />,
+      );
+
+      expect(document.body.querySelector('[data-testid="qp-skill-item-skill-only-in-repo-a"]')).toBeNull();
+      expect(document.body.querySelector('[data-testid="qp-skill-loading"]')).toBeTruthy();
+
+      // Now settle B and verify out-of-order late A response cannot overwrite B
+      resolveProjectB?.({
+        skills: [{ name: 'skill-only-in-repo-b', description: 'Repo B skill', source: 'repo-b/skill' }],
+      });
+      await waitFor(() => {
+        expect(document.body.querySelector('[data-testid="qp-skill-item-skill-only-in-repo-b"]')).toBeTruthy();
+      });
+      for (const resolve of projectAResolvers) {
+        resolve({
+          skills: [{ name: 'skill-only-in-repo-a', description: 'Late Repo A skill', source: 'repo-a/skill' }],
+        });
+      }
+      await Promise.resolve();
+      expect(document.body.querySelector('[data-testid="qp-skill-item-skill-only-in-repo-a"]')).toBeNull();
+      expect(document.body.querySelector('[data-testid="qp-skill-item-skill-only-in-repo-b"]')).toBeTruthy();
+    } finally {
+      apiFetchMock.mockResolvedValue({ data: { history: [], sessionHistory: {}, commands: [], phrases: [] } });
+    }
+  });
 });
