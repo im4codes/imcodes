@@ -1,0 +1,182 @@
+import type pg from 'pg';
+import { createHash } from 'node:crypto';
+import type { Database } from '../db/client.js';
+import type { Env } from '../env.js';
+import logger from '../util/logger.js';
+import { getSessionIdentityProfileState } from '../db/session-identity-queries.js';
+import {
+  SESSION_IDENTITY_SCOPES,
+  isCanonicalProjectIdentityKey,
+  truncateSessionIdentityForSync,
+} from '../../../shared/session-identity.js';
+import {
+  SESSION_IDENTITY_NOTIFY_CHANNEL,
+  type SessionIdentityNotifyPayload,
+} from '../../../shared/session-identity-ws.js';
+import { WsBridge } from './bridge.js';
+
+const LISTEN_RECONNECT_INITIAL_MS = 1_000;
+const LISTEN_RECONNECT_MAX_MS = 30_000;
+
+export function parseSessionIdentityNotifyPayload(rawPayload: string | undefined): SessionIdentityNotifyPayload | null {
+  if (!rawPayload) return null;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawPayload);
+  } catch {
+    return null;
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+  const record = parsed as Record<string, unknown>;
+  const userId = typeof record.userId === 'string' ? record.userId.trim() : '';
+  const scope = record.scope === 'project' ? 'project' : null;
+  const scopeKey = typeof record.scopeKey === 'string' ? record.scopeKey.trim() : '';
+  const revision = typeof record.revision === 'number' && Number.isFinite(record.revision) ? record.revision : null;
+  const deleted = typeof record.deleted === 'boolean' ? record.deleted : null;
+  const contentHash = typeof record.contentHash === 'string' ? record.contentHash : undefined;
+  const excludeServerId = typeof record.excludeServerId === 'string' && record.excludeServerId.trim()
+    ? record.excludeServerId.trim()
+    : undefined;
+  if (!userId || !scope || !scopeKey || !isCanonicalProjectIdentityKey(scopeKey) || revision === null || deleted === null) {
+    return null;
+  }
+  return {
+    userId,
+    scope,
+    scopeKey,
+    revision,
+    deleted,
+    ...(contentHash ? { contentHash } : {}),
+    ...(excludeServerId ? { excludeServerId } : {}),
+  };
+}
+
+export async function handleSessionIdentityNotifyPayload(
+  db: Database,
+  rawPayload: string | undefined,
+): Promise<void> {
+  const payload = parseSessionIdentityNotifyPayload(rawPayload);
+  if (!payload) return;
+
+  if (!WsBridge.hasEligibleProjectSyncDaemon(payload.userId, payload.scopeKey, payload.excludeServerId)) {
+    return;
+  }
+
+  if (payload.deleted) {
+    WsBridge.pushProjectIdentityToLocalDaemons({
+      userId: payload.userId,
+      scopeKey: payload.scopeKey,
+      deleted: true,
+      revision: payload.revision,
+      updatedAt: Date.now(),
+      excludeServerId: payload.excludeServerId,
+    });
+    return;
+  }
+
+  const state = await getSessionIdentityProfileState(db, payload.userId, SESSION_IDENTITY_SCOPES.PROJECT, payload.scopeKey);
+  if (!state || !state.hasContent) return;
+
+  const { content, truncated } = truncateSessionIdentityForSync(
+    state.profile.content,
+    SESSION_IDENTITY_SCOPES.PROJECT,
+  );
+  if (!content) return;
+  const contentHash = truncated
+    ? createHash('sha256').update(content, 'utf8').digest('hex')
+    : state.profile.contentHash;
+
+  WsBridge.pushProjectIdentityToLocalDaemons({
+    userId: payload.userId,
+    scopeKey: payload.scopeKey,
+    deleted: false,
+    content,
+    contentHash,
+    revision: state.profile.revision,
+    updatedAt: state.profile.updatedAt,
+    excludeServerId: payload.excludeServerId,
+  });
+}
+
+export function startSessionIdentityNotifyListener(
+  db: Database,
+  env: Partial<Pick<Env, 'DATABASE_URL'>> = {},
+): () => void {
+  const connectionString = typeof env.DATABASE_URL === 'string' ? env.DATABASE_URL.trim() : '';
+  let stopped = false;
+  let listener: pg.Client | null = null;
+  let listenerGeneration = 0;
+  let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  let reconnectAttempts = 0;
+
+  const startListener = async (): Promise<void> => {
+    if (stopped || !connectionString) return;
+    const gen = ++listenerGeneration;
+    const isCurrent = () => !stopped && listenerGeneration === gen;
+    let client: pg.Client | null = null;
+
+    const scheduleReconnect = () => {
+      if (!isCurrent() || (client && listener !== client)) return;
+      listener = null;
+      if (client) void client.end().catch(() => {});
+      if (reconnectTimer) return;
+      const delay = Math.min(LISTEN_RECONNECT_MAX_MS, LISTEN_RECONNECT_INITIAL_MS * Math.pow(2, reconnectAttempts));
+      reconnectAttempts = Math.min(reconnectAttempts + 1, 10);
+      reconnectTimer = setTimeout(() => {
+        reconnectTimer = null;
+        void startListener();
+      }, delay);
+      reconnectTimer.unref?.();
+    };
+
+    try {
+      const { default: driver } = await import('pg');
+      if (!isCurrent()) return;
+      client = new driver.Client({
+        connectionString,
+        application_name: 'imcodes-session-identity-sync',
+      });
+      listener = client;
+
+      client.on('notification', (msg) => {
+        if (!isCurrent() || listener !== client) return;
+        if (msg.channel !== SESSION_IDENTITY_NOTIFY_CHANNEL) return;
+        void handleSessionIdentityNotifyPayload(db, msg.payload).catch((err) => {
+          logger.warn({ err }, 'session identity PG NOTIFY fanout failed');
+        });
+      });
+      client.on('error', scheduleReconnect);
+      client.on('end', scheduleReconnect);
+
+      await client.connect();
+      if (!isCurrent() || listener !== client) {
+        await client.end().catch(() => {});
+        return;
+      }
+      await client.query(`LISTEN ${SESSION_IDENTITY_NOTIFY_CHANNEL}`);
+      if (!isCurrent() || listener !== client) return;
+      reconnectAttempts = 0;
+    } catch (err) {
+      logger.warn({ err }, 'Session identity PG LISTEN setup failed — retrying');
+      scheduleReconnect();
+    }
+  };
+
+  if (connectionString) {
+    void startListener();
+  }
+
+  return () => {
+    stopped = true;
+    ++listenerGeneration;
+    if (reconnectTimer) {
+      clearTimeout(reconnectTimer);
+      reconnectTimer = null;
+    }
+    const activeListener = listener;
+    listener = null;
+    if (activeListener) {
+      void activeListener.end().catch(() => {});
+    }
+  };
+}

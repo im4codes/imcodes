@@ -6,18 +6,28 @@
  * USER scope (content stays server-side) it applies whatever the server
  * pushes and reports its own local writes back.
  */
-import { SESSION_IDENTITY_WS } from '../../shared/session-identity-ws.js';
+import { createHash } from 'node:crypto';
+import {
+  SESSION_IDENTITY_WS,
+  type SessionIdentityProjectSyncCandidate,
+} from '../../shared/session-identity-ws.js';
 import {
   SESSION_IDENTITY_SCOPES,
+  SESSION_IDENTITY_SYNC_MAX_PROFILES,
+  isCanonicalProjectIdentityKey,
+  isLocalProjectIdentityOverrideKey,
+  sessionIdentityCanonicalProjectKey,
   sessionIdentityProjectKey,
   sessionIdentitySessionKey,
+  truncateSessionIdentityForSync,
   type SessionIdentityScope,
 } from '../../shared/session-identity.js';
-import { listSessions } from '../store/session-store.js';
+import { listSessions, type SessionRecord } from '../store/session-store.js';
 import type { ServerLink } from './server-link.js';
 import {
   getLocalSessionIdentityProfile,
   isSessionIdentityMigrated,
+  listLocalSessionIdentityMetadata,
   markSessionIdentityMigrated,
   putLocalSessionIdentityProfile,
   putLocalSessionIdentityProfileExact,
@@ -80,13 +90,14 @@ export async function handleSessionIdentityLocalRequest(cmd: Record<string, unkn
         scope, scopeKey, content: cmd.content,
         source: cmd.source === 'mcp' ? 'mcp' : 'web',
         sourceFile: typeof cmd.sourceFile === 'string' ? cmd.sourceFile : undefined,
+        skipReport: true,
       });
       reply({ status: 'ok', contentHash: profile.contentHash, revision: profile.revision, updatedAt: profile.updatedAt });
       void syncSessionIdentities();
       return;
     }
     if (op === 'delete') {
-      await removeLocalSessionIdentityProfile(scope, scopeKey);
+      await removeLocalSessionIdentityProfile(scope, scopeKey, { skipReport: true });
       reply({ status: 'ok' });
       void syncSessionIdentities();
       return;
@@ -97,8 +108,54 @@ export async function handleSessionIdentityLocalRequest(cmd: Record<string, unkn
   }
 }
 
-/** Server -> daemon: USER-scope content changed (or was cleared) -- apply it locally. */
+/** Server -> daemon: USER or canonical PROJECT content changed (or was cleared) -- apply it locally. */
 export async function handleSessionIdentityPush(cmd: Record<string, unknown>): Promise<void> {
+  if (cmd.scope === SESSION_IDENTITY_SCOPES.PROJECT) {
+    const scopeKey = typeof cmd.scopeKey === 'string' ? cmd.scopeKey.trim() : '';
+    if (!scopeKey || isLocalProjectIdentityOverrideKey(scopeKey) || !isCanonicalProjectIdentityKey(scopeKey)) {
+      return;
+    }
+    try {
+      const existing = await getLocalSessionIdentityProfile(SESSION_IDENTITY_SCOPES.PROJECT, scopeKey);
+      if (cmd.deleted === true) {
+        if (typeof cmd.updatedAt === 'number' && Number.isFinite(cmd.updatedAt) && existing && existing.updatedAt > cmd.updatedAt) {
+          return;
+        }
+        await removeLocalSessionIdentityProfileQuiet(SESSION_IDENTITY_SCOPES.PROJECT, scopeKey);
+        await syncSessionIdentities();
+        return;
+      }
+      if (typeof cmd.content !== 'string') return;
+      const revision = typeof cmd.revision === 'number' && Number.isFinite(cmd.revision) ? cmd.revision : 1;
+      const updatedAt = typeof cmd.updatedAt === 'number' && Number.isFinite(cmd.updatedAt) ? cmd.updatedAt : Date.now();
+      const { content, truncated } = truncateSessionIdentityForSync(cmd.content, SESSION_IDENTITY_SCOPES.PROJECT);
+      if (!content) return;
+      const contentHash = !truncated && typeof cmd.contentHash === 'string' && cmd.contentHash
+        ? cmd.contentHash
+        : createHash('sha256').update(content, 'utf8').digest('hex');
+      if (existing) {
+        if (existing.contentHash === contentHash && existing.revision === revision) {
+          return;
+        }
+        if (updatedAt < existing.updatedAt || (updatedAt === existing.updatedAt && revision < existing.revision)) {
+          return;
+        }
+      }
+      await putLocalSessionIdentityProfileExact({
+        scope: SESSION_IDENTITY_SCOPES.PROJECT,
+        scopeKey,
+        content,
+        contentHash,
+        revision,
+        updatedAt,
+        source: 'web',
+      });
+      await syncSessionIdentities();
+    } catch {
+      // Best-effort: reconnect delta sync catches up cleanly.
+    }
+    return;
+  }
   if (cmd.scope !== 'user') return;
   try {
     if (cmd.deleted === true) {
@@ -244,8 +301,13 @@ export async function handleSessionIdentityMigrateResponse(cmd: Record<string, u
     // its own copy between requesting and receiving this migrate response).
     const existing = await getLocalSessionIdentityProfile(scope, scopeKey);
     if (existing) continue;
+    const { content: syncedContent, truncated } = truncateSessionIdentityForSync(content, scope);
+    if (!syncedContent) continue;
+    const effectiveHash = truncated
+      ? createHash('sha256').update(syncedContent, 'utf8').digest('hex')
+      : contentHash;
     const persisted = await putLocalSessionIdentityProfileExact({
-      scope, scopeKey, content, contentHash, revision, updatedAt, source: 'mcp',
+      scope, scopeKey, content: syncedContent, contentHash: effectiveHash, revision, updatedAt, source: 'mcp',
     });
     if (persisted.contentHash === contentHash) confirmed.push({ scope, scopeKey, contentHash });
   }
@@ -256,4 +318,67 @@ export async function handleSessionIdentityMigrateResponse(cmd: Record<string, u
     serverLink.send({ type: SESSION_IDENTITY_WS.MIGRATE_CONFIRM, confirmed });
   }
   void syncSessionIdentities();
+}
+
+const syncedCanonicalProjectsOnLink = new Set<string>();
+
+export function resetSyncedCanonicalProjectCache(): void {
+  syncedCanonicalProjectsOnLink.clear();
+}
+
+/**
+ * Daemon -> server: demand-filtered delta sync for canonical cross-device PROJECT
+ * identities. Sends ONLY active canonical project keys held on this daemon along
+ * with their locally persisted synced hashes (never local overrides or non-git names).
+ */
+export async function requestProjectIdentitySync(
+  serverLink: Pick<ServerLink, 'send'>,
+  deps: {
+    listLocalSessions?: typeof listSessions;
+    listLocalMetadata?: typeof listLocalSessionIdentityMetadata;
+  } = {},
+): Promise<void> {
+  const sessions = (deps.listLocalSessions ?? listSessions)().filter((session) => session.state !== 'stopped');
+  const canonicalKeys: string[] = [];
+  const seen = new Set<string>();
+  for (const session of sessions) {
+    const projectKey = sessionIdentityCanonicalProjectKey({ contextNamespace: session.contextNamespace });
+    if (!projectKey || seen.has(projectKey)) continue;
+    seen.add(projectKey);
+    canonicalKeys.push(projectKey);
+    if (canonicalKeys.length >= SESSION_IDENTITY_SYNC_MAX_PROFILES) break;
+  }
+  if (canonicalKeys.length === 0) return;
+
+  const metadataRows = await (deps.listLocalMetadata ?? listLocalSessionIdentityMetadata)().catch(() => []);
+  const projectMetaByKey = new Map<string, { contentHash: string; revision: number }>();
+  for (const row of metadataRows) {
+    if (row.scope === SESSION_IDENTITY_SCOPES.PROJECT && !isLocalProjectIdentityOverrideKey(row.scopeKey)) {
+      projectMetaByKey.set(row.scopeKey, { contentHash: row.contentHash, revision: row.revision });
+    }
+  }
+
+  const projects: SessionIdentityProjectSyncCandidate[] = canonicalKeys.map((scopeKey) => {
+    syncedCanonicalProjectsOnLink.add(scopeKey);
+    const meta = projectMetaByKey.get(scopeKey);
+    return meta
+      ? { scopeKey, contentHash: meta.contentHash, revision: meta.revision }
+      : { scopeKey };
+  });
+
+  serverLink.send({
+    type: SESSION_IDENTITY_WS.PROJECT_SYNC_REQUEST,
+    projects,
+  });
+}
+
+export function maybeSyncCanonicalProjectForSession(
+  session: Pick<SessionRecord, 'state' | 'contextNamespace'> | null | undefined,
+  serverLink: Pick<ServerLink, 'send'> | null | undefined,
+): void {
+  if (!session || !serverLink || session.state === 'stopped') return;
+  const projectKey = sessionIdentityCanonicalProjectKey({ contextNamespace: session.contextNamespace });
+  if (!projectKey || syncedCanonicalProjectsOnLink.has(projectKey)) return;
+  syncedCanonicalProjectsOnLink.add(projectKey);
+  void requestProjectIdentitySync(serverLink).catch(() => {});
 }

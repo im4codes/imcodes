@@ -183,7 +183,12 @@ import {
 import { runOrderedDaemonShutdown } from './ordered-shutdown.js';
 import { startSessionIdentitySync, stopSessionIdentitySync } from './session-identity-sync.js';
 import { setSessionIdentityReportSender } from './session-identity-local-store.js';
-import { requestSessionIdentityMigration } from './session-identity-server-sync.js';
+import {
+  maybeSyncCanonicalProjectForSession,
+  requestProjectIdentitySync,
+  requestSessionIdentityMigration,
+  resetSyncedCanonicalProjectCache,
+} from './session-identity-server-sync.js';
 
 export { acquireInstanceLock, releaseInstanceLock } from './instance-lock.js';
 
@@ -1590,6 +1595,9 @@ export async function startup(): Promise<DaemonContext> {
   // Wire session persist → D1 via Worker API
   if (creds) {
     setSessionPersistCallback(async (record, name, opts) => {
+      if (record && serverLink) {
+        maybeSyncCanonicalProjectForSession(record, serverLink);
+      }
       const queue = sessionPersistQueue;
       if (queue) {
         await createLifecycleSessionPersistCallback(queue)(record, name, opts);
@@ -1989,7 +1997,13 @@ export async function startup(): Promise<DaemonContext> {
   // calls it on every local write.
   if (serverLink) {
     setSessionIdentityReportSender((report) => serverLink!.send(report));
+    serverLink.onOpen(() => {
+      resetSyncedCanonicalProjectCache();
+      void requestSessionIdentityMigration(serverLink!);
+      void requestProjectIdentitySync(serverLink!);
+    });
     void requestSessionIdentityMigration(serverLink);
+    void requestProjectIdentitySync(serverLink);
   }
   startSessionIdentitySync((message) => {
     logger.warn({ reason: message }, 'session identity synchronization failed');

@@ -58,6 +58,7 @@ import {
 } from '../../shared/ask-answer.js';
 import { EXECUTION_CLONE_CAPABILITY_V1 } from '../../shared/execution-clone.js';
 import { GIT_REMOTE_CLONE_CAPABILITY_V1 } from '../../shared/git-remote-url.js';
+import { SESSION_IDENTITY_CAPABILITY_PROJECT_SYNC_V1 } from '../../shared/session-identity-ws.js';
 import {
   TIMELINE_HISTORY_CANCEL_CAPABILITY,
   TIMELINE_MESSAGES,
@@ -379,6 +380,7 @@ const DAEMON_STATIC_CAPABILITIES = [
   CRON_DELIVERY_LEDGER_CAPABILITY_V2,
   TURN_AUTHORITY_REVOKE_CAPABILITY_V1,
   FS_CONDITIONAL_WRITE_CAPABILITY_V1,
+  SESSION_IDENTITY_CAPABILITY_PROJECT_SYNC_V1,
 ] as const;
 
 export function directFileTransferDaemonCapabilities(available: boolean): readonly string[] {

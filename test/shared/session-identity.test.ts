@@ -21,6 +21,12 @@ import {
   sessionIdentityScopeKeyError,
   encodeSessionIdentityDirectHandle,
   decodeSessionIdentityDirectHandle,
+  truncateSessionIdentityForSync,
+  isCanonicalProjectIdentityKey,
+  sessionIdentityCanonicalProjectKey,
+  sessionIdentityLocalProjectOverrideKey,
+  parseLocalProjectIdentityOverrideKey,
+  isLocalProjectIdentityOverrideKey,
   type SessionIdentityProfile,
 } from '../../shared/session-identity.js';
 import { MEMORY_MCP_TOOL_CONTRACTS, MEMORY_MCP_TOOL_NAMES } from '../../shared/memory-mcp-contracts.js';
@@ -54,16 +60,11 @@ describe('session identity contracts', () => {
     expect(rendered).toContain('Platform system/developer instructions');
   });
 
-  it('enforces user 100k, project 500k, pair 200k, and session 500k character limits', () => {
-    // Pinned on purpose: these are product decisions, so a change should have
-    // to be made here too rather than slipping through as a side effect.
+  it('enforces unified 100k character limits across user, project, pair, and session scopes', () => {
     expect(SESSION_IDENTITY_USER_MAX_CHARS).toBe(100_000);
-    expect(SESSION_IDENTITY_PROJECT_MAX_CHARS).toBe(500_000);
-    expect(SESSION_IDENTITY_PAIR_MAX_CHARS).toBe(200_000);
-    expect(SESSION_IDENTITY_SESSION_MAX_CHARS).toBe(500_000);
-    // Derived, not restated: the file pre-read must track the session cap, and
-    // a second literal is how the two drift apart into a profile that validates
-    // but cannot be read back off disk.
+    expect(SESSION_IDENTITY_PROJECT_MAX_CHARS).toBe(100_000);
+    expect(SESSION_IDENTITY_PAIR_MAX_CHARS).toBe(100_000);
+    expect(SESSION_IDENTITY_SESSION_MAX_CHARS).toBe(100_000);
     expect(SESSION_IDENTITY_SOURCE_FILE_MAX_BYTES).toBe(SESSION_IDENTITY_SESSION_MAX_CHARS * 4 + 3);
     expect(SESSION_IDENTITY_MAX_CHARS).toBe(SESSION_IDENTITY_SESSION_MAX_CHARS);
     for (const [scope, limit] of [
@@ -94,7 +95,7 @@ describe('identity limit propagation', () => {
   it('derives the combined ceiling from the four scopes', () => {
     expect(SESSION_IDENTITY_COMBINED_MAX_CHARS)
       .toBe(SESSION_IDENTITY_USER_MAX_CHARS + SESSION_IDENTITY_PROJECT_MAX_CHARS + SESSION_IDENTITY_PAIR_MAX_CHARS + SESSION_IDENTITY_SESSION_MAX_CHARS);
-    expect(SESSION_IDENTITY_COMBINED_MAX_CHARS).toBe(1_300_000);
+    expect(SESSION_IDENTITY_COMBINED_MAX_CHARS).toBe(400_000);
   });
 
   it('accepts every scope at exactly its limit in 4-byte code points and rejects one more', () => {
@@ -111,11 +112,32 @@ describe('identity limit propagation', () => {
     }
   });
 
-  it('keeps a lower scope bounded by its own limit even though a higher scope allows more', () => {
-    expect(sessionIdentityContentError('x'.repeat(SESSION_IDENTITY_USER_MAX_CHARS + 1), SESSION_IDENTITY_SCOPES.USER))
-      .toBe('identity_content_too_large');
-    expect(sessionIdentityContentError('x'.repeat(SESSION_IDENTITY_USER_MAX_CHARS + 1), SESSION_IDENTITY_SCOPES.SESSION))
-      .toBeNull();
+  it('enforces the 100k ceiling consistently across all scopes', () => {
+    for (const scope of SESSION_IDENTITY_SCOPE_LIST) {
+      expect(sessionIdentityContentError('x'.repeat(SESSION_IDENTITY_USER_MAX_CHARS + 1), scope))
+        .toBe('identity_content_too_large');
+    }
+  });
+
+  it('truncates legacy >100k content cleanly on code-point boundaries for sync paths', () => {
+    const within = truncateSessionIdentityForSync('  hello  ', SESSION_IDENTITY_SCOPES.PROJECT);
+    expect(within).toEqual({ content: 'hello', truncated: false });
+
+    const asciiOver = truncateSessionIdentityForSync('a'.repeat(100_005), SESSION_IDENTITY_SCOPES.PROJECT);
+    expect(asciiOver.truncated).toBe(true);
+    expect(sessionIdentityContentLength(asciiOver.content)).toBe(100_000);
+
+    const cjkOver = truncateSessionIdentityForSync('中'.repeat(100_010), SESSION_IDENTITY_SCOPES.USER);
+    expect(cjkOver.truncated).toBe(true);
+    expect(sessionIdentityContentLength(cjkOver.content)).toBe(100_000);
+
+    // Ensure 4-byte emoji surrogate pairs are never split at the 100k boundary.
+    const emojiOver = truncateSessionIdentityForSync(`${'a'.repeat(99_999)}😀😀`, SESSION_IDENTITY_SCOPES.PROJECT);
+    expect(emojiOver.truncated).toBe(true);
+    expect(sessionIdentityContentLength(emojiOver.content)).toBe(100_000);
+    expect(emojiOver.content.endsWith('😀')).toBe(true);
+    expect(emojiOver.content.isWellFormed()).toBe(true);
+    expect(sessionIdentityContentError(emojiOver.content, SESSION_IDENTITY_SCOPES.PROJECT)).toBeNull();
   });
 
   it('renders the identity block with the exported delimiters providers cut against', () => {
@@ -261,5 +283,34 @@ describe('identity-over-lease handle (phase 2)', () => {
     expect(decodeSessionIdentityDirectHandle('imcodes-identity-user-')).toBeNull();
     expect(decodeSessionIdentityDirectHandle('imcodes-identity-project-zz')).toBeNull(); // not hex
     expect(decodeSessionIdentityDirectHandle('imcodes-identity-project-abc')).toBeNull(); // odd length
+  });
+});
+
+describe('canonical vs local-override project identity keys', () => {
+  it('distinguishes canonical repository keys from local fallbacks, bare names, and overrides', () => {
+    expect(isCanonicalProjectIdentityKey('github.com/im4codes/imcodes')).toBe(true);
+    expect(isCanonicalProjectIdentityKey('gitlab.com/group/sub/repo')).toBe(true);
+    expect(isCanonicalProjectIdentityKey('local/abc123def456')).toBe(false);
+    expect(isCanonicalProjectIdentityKey('local:srv-1:github.com/im4codes/imcodes')).toBe(false);
+    expect(isCanonicalProjectIdentityKey('tmp')).toBe(false);
+    expect(isCanonicalProjectIdentityKey('')).toBe(false);
+
+    expect(sessionIdentityCanonicalProjectKey({ contextNamespace: { projectId: 'github.com/im4codes/imcodes' } })).toBe('github.com/im4codes/imcodes');
+    expect(sessionIdentityCanonicalProjectKey({ contextNamespace: { projectId: 'local/abc123' } })).toBe('');
+    expect(sessionIdentityCanonicalProjectKey({ contextNamespace: null })).toBe('');
+  });
+
+  it('builds and parses machine-local override keys unambiguously', () => {
+    const key = sessionIdentityLocalProjectOverrideKey('srv-a', 'github.com/im4codes/imcodes');
+    expect(key).toBe('local:srv-a:github.com/im4codes/imcodes');
+    expect(isLocalProjectIdentityOverrideKey(key)).toBe(true);
+    expect(isCanonicalProjectIdentityKey(key)).toBe(false);
+    expect(parseLocalProjectIdentityOverrideKey(key)).toEqual({
+      serverId: 'srv-a',
+      projectKey: 'github.com/im4codes/imcodes',
+    });
+    expect(sessionIdentityLocalProjectOverrideKey('srv-a', key)).toBe(key);
+    expect(parseLocalProjectIdentityOverrideKey('local:bad')).toBeNull();
+    expect(parseLocalProjectIdentityOverrideKey('github.com/im4codes/imcodes')).toBeNull();
   });
 });

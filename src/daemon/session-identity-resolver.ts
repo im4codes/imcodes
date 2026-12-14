@@ -3,6 +3,7 @@ import {
   SESSION_IDENTITY_SCOPES,
   SESSION_IDENTITY_SCOPE_LIST,
   renderSessionIdentityProfiles,
+  sessionIdentityLocalProjectOverrideKey,
   sessionIdentityProjectKey,
   sessionIdentitySessionKey,
   type SessionIdentityProfile,
@@ -983,10 +984,18 @@ export function profilesForSession<T extends SessionIdentityProfileMeta>(
     contextNamespace: session.contextNamespace,
     project: session.projectName,
   });
+  const localOverrideKey = serverId && projectKey
+    ? sessionIdentityLocalProjectOverrideKey(serverId, projectKey)
+    : '';
+  const hasLocalOverride = Boolean(
+    localOverrideKey
+    && profiles.some((profile) => profile.scope === SESSION_IDENTITY_SCOPES.PROJECT && profile.scopeKey === localOverrideKey),
+  );
+  const effectiveProjectKey = hasLocalOverride ? localOverrideKey : projectKey;
   const effectivePairTaskId = (pairTaskId ?? session.pairTaskId)?.trim();
   return profiles.filter((profile) => (
     (profile.scope === SESSION_IDENTITY_SCOPES.USER && profile.scopeKey === '')
-    || (profile.scope === SESSION_IDENTITY_SCOPES.PROJECT && profile.scopeKey === projectKey)
+    || (profile.scope === SESSION_IDENTITY_SCOPES.PROJECT && Boolean(effectiveProjectKey) && profile.scopeKey === effectiveProjectKey)
     || (profile.scope === SESSION_IDENTITY_SCOPES.PAIR && Boolean(effectivePairTaskId) && profile.scopeKey === effectivePairTaskId)
     || (profile.scope === SESSION_IDENTITY_SCOPES.SESSION && profile.scopeKey === sessionKey)
   ));

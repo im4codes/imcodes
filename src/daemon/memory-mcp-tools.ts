@@ -318,10 +318,12 @@ import {
   SESSION_IDENTITY_SOURCE_FILE_MAX_CHARS,
   SESSION_IDENTITY_SCOPE_LIST,
   SESSION_IDENTITY_SCOPES,
+  isCanonicalProjectIdentityKey,
   isSessionIdentityScope,
   normalizeSessionIdentityContent,
   renderSessionIdentityProfiles,
   sessionIdentityContentError,
+  sessionIdentityLocalProjectOverrideKey,
   sessionIdentityProjectKey,
   sessionIdentitySessionKey,
   sessionIdentityPairKey,
@@ -3224,6 +3226,12 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
     return sessionIdentitySessionKey(caller.serverId ?? 'local', target.name);
   };
 
+  const identityProjectScopeKey = (target: SessionRecord, localOverride = false): string => {
+    const baseKey = identityScopeKey(SESSION_IDENTITY_SCOPES.PROJECT, target);
+    if (!localOverride || !baseKey || !isCanonicalProjectIdentityKey(baseKey)) return baseKey;
+    return sessionIdentityLocalProjectOverrideKey(caller.serverId ?? 'local', baseKey);
+  };
+
   const refreshIdentityTarget = async (target: SessionRecord, explicitPairTaskId?: unknown) => {
     try {
       const pairTaskId = typeof explicitPairTaskId === 'string' && explicitPairTaskId.trim()
@@ -4135,30 +4143,51 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
       if (resolved.status === 'error') return resolved.result;
       const { target } = resolved;
       const activePairTaskId = await defaultActivePairTaskIdForSession(target.name);
+      const baseProjectKey = identityScopeKey(SESSION_IDENTITY_SCOPES.PROJECT, target);
       const result = await identityGetEffective({
-        projectKey: identityScopeKey(SESSION_IDENTITY_SCOPES.PROJECT, target),
+        projectKey: baseProjectKey,
         sessionKey: identityScopeKey(SESSION_IDENTITY_SCOPES.SESSION, target),
         pairKey: activePairTaskId ? sessionIdentityPairKey(activePairTaskId) : undefined,
       }, identityOptions);
       if (result.status !== 'ok') return result;
       const prompt = renderSessionIdentityProfiles(result.profiles);
       const pairProfile = result.profiles.find((p) => p.scope === SESSION_IDENTITY_SCOPES.PAIR);
+      let projectExtra: Record<string, unknown> = {};
+      if (baseProjectKey && isCanonicalProjectIdentityKey(baseProjectKey) && (!deps.getEffectiveIdentityProfiles || deps.getIdentityProfile)) {
+        const overrideKey = identityProjectScopeKey(target, true);
+        const [syncedRes, overrideRes] = await Promise.all([
+          identityGet(SESSION_IDENTITY_SCOPES.PROJECT, baseProjectKey, identityOptions).catch(() => null),
+          overrideKey ? identityGet(SESSION_IDENTITY_SCOPES.PROJECT, overrideKey, identityOptions).catch(() => null) : Promise.resolve(null),
+        ]);
+        const syncedContent = syncedRes?.status === 'ok' ? (syncedRes.profile?.content ?? null) : null;
+        const overrideContent = overrideRes?.status === 'ok' ? (overrideRes.profile?.content ?? null) : null;
+        projectExtra = {
+          projectSyncedIdentity: syncedContent,
+          projectLocalOverride: overrideContent,
+          projectLocalOverrideActive: Boolean(overrideContent),
+        };
+      }
       return {
         status: 'ok',
         target: target.name,
         projectName: target.projectName,
         pairTaskId: activePairTaskId ?? null,
         pairIdentity: pairProfile?.content ?? null,
+        ...projectExtra,
         profiles: result.profiles,
         effectiveIdentity: prompt ?? null,
       };
     },
     [MEMORY_MCP_TOOL_NAMES.SESSION_IDENTITY_SET]: async (input) => {
-      const args = pickAllowedMcpArgs(input, ['identityScope', 'target', 'taskId', 'content', 'filePath', 'expectedRevision', 'all', 'append']);
+      const args = pickAllowedMcpArgs(input, ['identityScope', 'target', 'taskId', 'content', 'filePath', 'expectedRevision', 'all', 'append', 'localOverride']);
       const scopeValue = stringArg(args, 'identityScope');
       if (!isSessionIdentityScope(scopeValue)) return error(MCP_ERROR_REASONS.VALIDATION_FAILED, 'scope is invalid');
       const all = boolArg(args, 'all') ?? defaultIdentityRefreshAll(scopeValue);
       const append = boolArg(args, 'append') ?? false;
+      const localOverride = boolArg(args, 'localOverride') ?? false;
+      if (localOverride && scopeValue !== SESSION_IDENTITY_SCOPES.PROJECT) {
+        return error(MCP_ERROR_REASONS.VALIDATION_FAILED, 'localOverride is only supported for project scope');
+      }
 
       if (scopeValue === SESSION_IDENTITY_SCOPES.PAIR) {
         const pairResolved = await resolvePairForIdentity(stringArg(args, 'target'), stringArg(args, 'taskId'));
@@ -4242,7 +4271,9 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
       } catch (err) {
         return error(MCP_ERROR_REASONS.VALIDATION_FAILED, err instanceof Error ? err.message : 'identity_file_invalid');
       }
-      const targetScopeKey = identityScopeKey(scopeValue, target);
+      const targetScopeKey = scopeValue === SESSION_IDENTITY_SCOPES.PROJECT
+        ? identityProjectScopeKey(target, localOverride)
+        : identityScopeKey(scopeValue, target);
       const rawChunk = content;
       if (append) {
         const existing = await identityGet(scopeValue, targetScopeKey, identityOptions);
@@ -4296,6 +4327,7 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
         saved: true,
         target: target.name,
         all,
+        ...(scopeValue === SESSION_IDENTITY_SCOPES.PROJECT ? { localOverride } : {}),
         profile: { ...saved.profile, content: undefined },
         written: [target.name, ...fanoutWritten],
         ...(fanoutFailed.length ? { writeFailed: fanoutFailed } : {}),
@@ -4303,10 +4335,14 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
       };
     },
     [MEMORY_MCP_TOOL_NAMES.SESSION_IDENTITY_CLEAR]: async (input) => {
-      const args = pickAllowedMcpArgs(input, ['identityScope', 'target', 'taskId', 'expectedRevision', 'all']);
+      const args = pickAllowedMcpArgs(input, ['identityScope', 'target', 'taskId', 'expectedRevision', 'all', 'localOverride']);
       const scopeValue = stringArg(args, 'identityScope');
       if (!isSessionIdentityScope(scopeValue)) return error(MCP_ERROR_REASONS.VALIDATION_FAILED, 'scope is invalid');
       const all = boolArg(args, 'all') ?? defaultIdentityRefreshAll(scopeValue);
+      const localOverride = boolArg(args, 'localOverride') ?? false;
+      if (localOverride && scopeValue !== SESSION_IDENTITY_SCOPES.PROJECT) {
+        return error(MCP_ERROR_REASONS.VALIDATION_FAILED, 'localOverride is only supported for project scope');
+      }
 
       if (scopeValue === SESSION_IDENTITY_SCOPES.PAIR) {
         const pairResolved = await resolvePairForIdentity(stringArg(args, 'target'), stringArg(args, 'taskId'));
@@ -4342,9 +4378,12 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
         && callerRecord?.role !== 'brain') {
         return error(MCP_ERROR_REASONS.SCOPE_FORBIDDEN, 'only the project Brain may clear user/project identity defaults');
       }
+      const targetScopeKey = scopeValue === SESSION_IDENTITY_SCOPES.PROJECT
+        ? identityProjectScopeKey(target, localOverride)
+        : identityScopeKey(scopeValue, target);
       const cleared = await identityClear(
         scopeValue,
-        identityScopeKey(scopeValue, target),
+        targetScopeKey,
         undefined,
         identityOptions,
       );
@@ -4369,6 +4408,7 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
         deleted: cleared.deleted,
         target: target.name,
         all,
+        ...(scopeValue === SESSION_IDENTITY_SCOPES.PROJECT ? { localOverride } : {}),
         cleared: [target.name, ...fanoutDeleted],
         ...(fanoutFailed.length ? { clearFailed: fanoutFailed } : {}),
         refreshed: refreshedTargetNames(refreshed),
@@ -7187,9 +7227,13 @@ const schemas = {
     expectedRevision: z.number().int().nonnegative().optional(),
     all: z.boolean().optional(),
     append: z.boolean().optional().describe('Append vs overwrite.'),
+    localOverride: z.boolean().optional(),
   }).strict().superRefine((value, context) => {
     if (Boolean(value.content) === Boolean(value.filePath)) {
       context.addIssue({ code: z.ZodIssueCode.custom, message: 'provide exactly one of content or filePath' });
+    }
+    if (value.localOverride && value.identityScope !== SESSION_IDENTITY_SCOPES.PROJECT) {
+      context.addIssue({ code: z.ZodIssueCode.custom, message: 'localOverride is only supported for project scope' });
     }
   }),
   [MEMORY_MCP_TOOL_NAMES.SESSION_IDENTITY_CLEAR]: z.object({
@@ -7198,7 +7242,12 @@ const schemas = {
     taskId: z.string().optional(),
     expectedRevision: z.number().int().nonnegative().optional(),
     all: z.boolean().optional(),
-  }).strict(),
+    localOverride: z.boolean().optional(),
+  }).strict().superRefine((value, context) => {
+    if (value.localOverride && value.identityScope !== SESSION_IDENTITY_SCOPES.PROJECT) {
+      context.addIssue({ code: z.ZodIssueCode.custom, message: 'localOverride is only supported for project scope' });
+    }
+  }),
   [MEMORY_MCP_TOOL_NAMES.SESSION_IDENTITY_REFRESH]: z.object({
     target: z.string().optional(),
     all: z.boolean().optional(),

@@ -10,6 +10,7 @@
  */
 import {
   SESSION_IDENTITY_SCOPES,
+  sessionIdentityLocalProjectOverrideKey,
   sessionIdentitySessionKey,
   type SessionIdentityProfile,
   type SessionIdentityScope,
@@ -121,12 +122,17 @@ export async function getEffectiveSessionIdentityProfiles(
     ? sessionIdentitySessionKey(serverId, input.sessionName)
     : input.sessionKey ?? '';
   try {
-    const [userProfile, projectProfile, pairProfile, sessionProfile] = await Promise.all([
+    const overrideKey = serverId && input.projectKey
+      ? sessionIdentityLocalProjectOverrideKey(serverId, input.projectKey)
+      : '';
+    const [userProfile, projectOverrideProfile, syncedProjectProfile, pairProfile, sessionProfile] = await Promise.all([
       getLocalSessionIdentityProfile(SESSION_IDENTITY_SCOPES.USER, ''),
+      overrideKey ? getLocalSessionIdentityProfile(SESSION_IDENTITY_SCOPES.PROJECT, overrideKey) : Promise.resolve(null),
       input.projectKey ? getLocalSessionIdentityProfile(SESSION_IDENTITY_SCOPES.PROJECT, input.projectKey) : Promise.resolve(null),
       input.pairKey ? getLocalSessionIdentityProfile(SESSION_IDENTITY_SCOPES.PAIR, input.pairKey) : Promise.resolve(null),
       sessionKey ? getLocalSessionIdentityProfile(SESSION_IDENTITY_SCOPES.SESSION, sessionKey) : Promise.resolve(null),
     ]);
+    const projectProfile = projectOverrideProfile ?? syncedProjectProfile;
     return {
       status: 'ok',
       serverId,

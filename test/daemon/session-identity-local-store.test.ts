@@ -19,6 +19,7 @@ import {
   resetIdentityStoreCacheForTests,
   SESSION_IDENTITY_METADATA_COVERING_SELECT_SQL,
 } from '../../src/daemon/session-identity-local-store.js';
+import { sessionIdentityMaxChars } from '../../shared/session-identity.js';
 
 const require = createRequire(import.meta.url);
 const { DatabaseSync } = require('node:sqlite') as typeof import('node:sqlite');
@@ -55,9 +56,10 @@ describe('daemon-local session identity store', () => {
     expect(await getLocalSessionIdentityProfile('user', '')).toMatchObject({ content: 'local identity', revision: 1 });
   });
 
-  it.each(['project', 'session'] as const)('persists and reopens 500k code points for %s without accepting one more', async (scope) => {
+  it.each(['project', 'session'] as const)('persists and reopens 100k code points for %s without accepting one more', async (scope) => {
     vi.stubEnv('IMCODES_HOME', home);
-    const content = '😀'.repeat(500_000);
+    const limit = sessionIdentityMaxChars(scope);
+    const content = '😀'.repeat(limit);
     const saved = await putLocalSessionIdentityProfile({ scope, scopeKey: 'limit-test', content, source: 'mcp' });
     expect(saved.content).toBe(content);
 
@@ -178,7 +180,7 @@ describe('daemon-local session identity store', () => {
     expect(statsBeforeGets.loads).toBe(1);
 
     // Subsequent writes + single-key reads do not rewrite legacy JSON and do not full-scan the table.
-    const largePayload = 'X'.repeat(350_000);
+    const largePayload = '😀'.repeat(90_000);
     for (let i = 0; i < 35; i += 1) {
       await putLocalSessionIdentityProfile({
         scope: 'session',
@@ -388,7 +390,7 @@ describe('daemon-local session identity store', () => {
 
   it('enables auto_vacuum=INCREMENTAL for newly created DBs, reclaims dead pages after deletes, and opens legacy auto_vacuum=0 DBs safely', async () => {
     vi.stubEnv('IMCODES_HOME', home);
-    const large = 'A'.repeat(180_000);
+    const large = '😀'.repeat(45_000);
     for (let i = 0; i < 6; i += 1) {
       await putLocalSessionIdentityProfile({ scope: 'session', scopeKey: `srv-1:drop-${i}`, content: `${i}:${large}`, source: 'mcp' });
     }
@@ -458,7 +460,7 @@ describe('daemon-local session identity store', () => {
 
   it('serves listLocalSessionIdentityMetadata via covering index without reading 56x327KB content overflow pages', async () => {
     vi.stubEnv('IMCODES_HOME', home);
-    const large = 'M'.repeat(327_000);
+    const large = '😀'.repeat(90_000);
     for (let i = 0; i < 56; i += 1) {
       await putLocalSessionIdentityProfile({
         scope: 'session',

@@ -2165,6 +2165,9 @@
           "append": {
             "description": "Append vs overwrite.",
             "type": "boolean"
+          },
+          "localOverride": {
+            "type": "boolean"
           }
         },
         "required": [
@@ -2204,6 +2207,9 @@
             "maximum": 9007199254740991
           },
           "all": {
+            "type": "boolean"
+          },
+          "localOverride": {
             "type": "boolean"
           }
         },

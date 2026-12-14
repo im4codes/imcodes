@@ -342,12 +342,12 @@ describe('/api/session-identities', () => {
     expect(atLimit.status).toBe(200);
   });
 
-  it('round-trips a full 200k session identity of 4-byte code points over the daemon WS', async () => {
+  it('round-trips a full 100k session identity of 4-byte code points over the daemon WS', async () => {
     const serverId = `srv-${Math.random().toString(36).slice(2)}`;
     await connectDaemon(serverId, db);
     const content = '😀'.repeat(SESSION_IDENTITY_SESSION_MAX_CHARS);
     const body = JSON.stringify({ scope: 'session', scopeKey: 'server-1:deck_emoji_brain', content });
-    expect(Buffer.byteLength(body, 'utf8')).toBeGreaterThan(800_000);
+    expect(Buffer.byteLength(body, 'utf8')).toBeGreaterThan(400_000);
     const put = await app.request(`/api/session-identities?serverId=${serverId}`, {
       method: 'PUT', headers: { Authorization: bearer(), 'Content-Type': 'application/json' },
       body,

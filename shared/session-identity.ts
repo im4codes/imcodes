@@ -1,3 +1,5 @@
+import { parseCanonicalRepositoryKey } from './canonical-repo.js';
+
 /** Deterministic, server-synchronized Agent identity profiles. */
 
 export const SESSION_IDENTITY_SCOPES = {
@@ -24,10 +26,10 @@ export const SESSION_SETTING_IDENTITY_SCOPES = Object.freeze([
 export type SessionSettingIdentityScope = typeof SESSION_SETTING_IDENTITY_SCOPES[number];
 
 export const SESSION_IDENTITY_USER_MAX_CHARS = 100_000;
-export const SESSION_IDENTITY_PROJECT_MAX_CHARS = 500_000;
-export const SESSION_IDENTITY_PAIR_MAX_CHARS = 200_000;
-export const SESSION_IDENTITY_SESSION_MAX_CHARS = 500_000;
-/** Backward-compatible alias for the largest single profile (session scope). */
+export const SESSION_IDENTITY_PROJECT_MAX_CHARS = 100_000;
+export const SESSION_IDENTITY_PAIR_MAX_CHARS = 100_000;
+export const SESSION_IDENTITY_SESSION_MAX_CHARS = 100_000;
+/** Backward-compatible alias for the per-scope profile ceiling. */
 export const SESSION_IDENTITY_MAX_CHARS = SESSION_IDENTITY_SESSION_MAX_CHARS;
 export const SESSION_IDENTITY_MAX_CHARS_BY_SCOPE: Readonly<Record<SessionIdentityScope, number>> = Object.freeze({
   [SESSION_IDENTITY_SCOPES.USER]: SESSION_IDENTITY_USER_MAX_CHARS,
@@ -90,6 +92,66 @@ export interface SessionIdentityProfile {
   source: 'web' | 'mcp';
   /** Informational origin only. File bytes are uploaded; this path is never dereferenced remotely. */
   sourceFile?: string;
+}
+
+export const SESSION_IDENTITY_LOCAL_PROJECT_PREFIX = 'local:' as const;
+export const SESSION_IDENTITY_LOCAL_FALLBACK_PREFIX = 'local/' as const;
+
+export function isLocalProjectIdentityOverrideKey(scopeKey: string): boolean {
+  return typeof scopeKey === 'string' && scopeKey.startsWith(SESSION_IDENTITY_LOCAL_PROJECT_PREFIX);
+}
+
+export function sessionIdentityLocalProjectOverrideKey(serverId: string, projectKey: string): string {
+  const cleanServer = typeof serverId === 'string' ? serverId.trim() : '';
+  const cleanProject = typeof projectKey === 'string' ? projectKey.trim() : '';
+  if (!cleanServer || !cleanProject) return '';
+  const prefix = `${SESSION_IDENTITY_LOCAL_PROJECT_PREFIX}${cleanServer}:`;
+  const base = cleanProject.startsWith(prefix) ? cleanProject.slice(prefix.length) : cleanProject;
+  return base ? `${prefix}${base}` : '';
+}
+
+export function parseLocalProjectIdentityOverrideKey(
+  scopeKey: string,
+): { serverId: string; projectKey: string } | null {
+  if (!isLocalProjectIdentityOverrideKey(scopeKey)) return null;
+  const rest = scopeKey.slice(SESSION_IDENTITY_LOCAL_PROJECT_PREFIX.length);
+  const sep = rest.indexOf(':');
+  if (sep <= 0) return null;
+  const serverId = rest.slice(0, sep).trim();
+  const projectKey = rest.slice(sep + 1).trim();
+  if (!serverId || !projectKey) return null;
+  return { serverId, projectKey };
+}
+
+/**
+ * True ONLY for cross-device canonical repository IDs (e.g. `github.com/org/repo`),
+ * never for machine-local overrides (`local:<serverId>:...`), local path fallbacks
+ * (`local/<sha>`), or bare directory/project short names (`tmp`, `myapp`).
+ */
+export function isCanonicalProjectIdentityKey(scopeKey: string): boolean {
+  if (typeof scopeKey !== 'string') return false;
+  const trimmed = scopeKey.trim();
+  if (!trimmed) return false;
+  if (
+    trimmed.startsWith(SESSION_IDENTITY_LOCAL_PROJECT_PREFIX)
+    || trimmed.startsWith(SESSION_IDENTITY_LOCAL_FALLBACK_PREFIX)
+  ) {
+    return false;
+  }
+  return parseCanonicalRepositoryKey(trimmed) !== null;
+}
+
+/**
+ * The canonical cross-device PROJECT identity key when the session belongs to a
+ * remote-backed canonical repository, or `''` for non-git / local-only projects.
+ */
+export function sessionIdentityCanonicalProjectKey(session: {
+  contextNamespace?: { projectId?: unknown } | null;
+}): string {
+  const projectId = typeof session.contextNamespace?.projectId === 'string'
+    ? session.contextNamespace.projectId.trim()
+    : '';
+  return isCanonicalProjectIdentityKey(projectId) ? projectId : '';
 }
 
 /**
@@ -196,6 +258,27 @@ export function sessionIdentityContentLength(value: string): number {
 
 export function sessionIdentityMaxChars(scope: SessionIdentityScope): number {
   return SESSION_IDENTITY_MAX_CHARS_BY_SCOPE[scope];
+}
+
+/**
+ * NFC-normalize and trim, then truncate at Unicode code-point boundaries (never
+ * splitting UTF-16 surrogate pairs) to the scope's authoritative limit. Used on
+ * cross-device sync/backfill paths so legacy >100K entries converge without failing.
+ */
+export function truncateSessionIdentityForSync(
+  value: string,
+  scope: SessionIdentityScope = SESSION_IDENTITY_SCOPES.PROJECT,
+): { content: string; truncated: boolean } {
+  const normalized = normalizeSessionIdentityContent(value);
+  const limit = sessionIdentityMaxChars(scope);
+  const codePoints = Array.from(normalized);
+  if (codePoints.length <= limit) {
+    return { content: normalized, truncated: false };
+  }
+  return {
+    content: codePoints.slice(0, limit).join('').trim(),
+    truncated: true,
+  };
 }
 
 export function sessionIdentityContentError(

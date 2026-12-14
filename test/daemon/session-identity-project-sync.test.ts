@@ -1,0 +1,360 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { mkdtempSync } from 'node:fs';
+import { rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import {
+  getLocalSessionIdentityProfile,
+  putLocalSessionIdentityProfile,
+  putLocalSessionIdentityProfileExact,
+  removeLocalSessionIdentityProfile,
+  resetIdentityStoreCacheForTests,
+  setSessionIdentityReportSender,
+} from '../../src/daemon/session-identity-local-store.js';
+import { getEffectiveSessionIdentityProfiles } from '../../src/daemon/session-identity-mcp-client.js';
+import {
+  handleSessionIdentityMigrateResponse,
+  handleSessionIdentityPush,
+  maybeSyncCanonicalProjectForSession,
+  requestProjectIdentitySync,
+  resetSyncedCanonicalProjectCache,
+} from '../../src/daemon/session-identity-server-sync.js';
+import {
+  resetSessionIdentityResolverCacheForTests,
+  resolveEffectiveIdentitiesWithSnapshot,
+} from '../../src/daemon/session-identity-resolver.js';
+import { SESSION_IDENTITY_WS } from '../../shared/session-identity-ws.js';
+import {
+  SESSION_IDENTITY_PROJECT_MAX_CHARS,
+  sessionIdentityContentLength,
+  sessionIdentityLocalProjectOverrideKey,
+} from '../../shared/session-identity.js';
+import {
+  upsertSession,
+  type SessionRecord,
+} from '../../src/store/session-store.js';
+
+const CANONICAL_PROJECT = 'github.com/im4codes/imcodes';
+
+function makeHome(): string {
+  return mkdtempSync(join(tmpdir(), 'imcodes-project-sync-test-'));
+}
+
+function makeSession(overrides: Partial<SessionRecord> = {}): SessionRecord {
+  return {
+    name: 'deck_imcodes_brain',
+    projectName: 'imcodes',
+    role: 'brain',
+    agentType: 'codex-sdk',
+    projectDir: '/tmp/imcodes',
+    state: 'idle',
+    restarts: 0,
+    restartTimestamps: [],
+    createdAt: 1,
+    updatedAt: 1,
+    contextNamespace: { scope: 'user_private', userId: 'user-1', projectId: CANONICAL_PROJECT },
+    ...overrides,
+  };
+}
+
+describe('cross-device PROJECT identity daemon sync & local override isolation', () => {
+  let home = makeHome();
+
+  beforeEach(async () => {
+    home = makeHome();
+    vi.stubEnv('IMCODES_HOME', home);
+    resetIdentityStoreCacheForTests();
+    resetSessionIdentityResolverCacheForTests();
+    resetSyncedCanonicalProjectCache();
+    setSessionIdentityReportSender(null);
+  });
+
+  afterEach(async () => {
+    setSessionIdentityReportSender(null);
+    resetIdentityStoreCacheForTests();
+    resetSessionIdentityResolverCacheForTests();
+    resetSyncedCanonicalProjectCache();
+    vi.unstubAllEnvs();
+    await rm(home, { recursive: true, force: true });
+  });
+
+  it('emits PROJECT_REPORT for canonical projects, LOCAL_REPORT for non-canonical, and ZERO reports for local:* overrides', async () => {
+    const reports: Array<Record<string, unknown>> = [];
+    setSessionIdentityReportSender((report) => reports.push(report));
+
+    const localOverrideKey = sessionIdentityLocalProjectOverrideKey('srv-1', CANONICAL_PROJECT);
+    await putLocalSessionIdentityProfile({
+      scope: 'project',
+      scopeKey: localOverrideKey,
+      content: 'local-only override',
+      source: 'mcp',
+    });
+    await removeLocalSessionIdentityProfile('project', localOverrideKey);
+    expect(reports).toHaveLength(0);
+
+    await putLocalSessionIdentityProfile({
+      scope: 'project',
+      scopeKey: 'tmp',
+      content: 'non-git tmp identity',
+      source: 'mcp',
+    });
+    expect(reports).toHaveLength(1);
+    expect(reports[0]).toMatchObject({
+      type: SESSION_IDENTITY_WS.LOCAL_REPORT,
+      scope: 'project',
+      scopeKey: 'tmp',
+    });
+
+    await putLocalSessionIdentityProfile({
+      scope: 'project',
+      scopeKey: 'local/deadbeef1234',
+      content: 'local fallback identity',
+      source: 'mcp',
+    });
+    expect(reports).toHaveLength(2);
+    expect(reports[1]).toMatchObject({
+      type: SESSION_IDENTITY_WS.LOCAL_REPORT,
+      scope: 'project',
+      scopeKey: 'local/deadbeef1234',
+    });
+
+    await putLocalSessionIdentityProfile({
+      scope: 'project',
+      scopeKey: CANONICAL_PROJECT,
+      content: 'cloud shared canonical rule',
+      source: 'mcp',
+    });
+    expect(reports).toHaveLength(3);
+    expect(reports[2]).toMatchObject({
+      type: SESSION_IDENTITY_WS.PROJECT_REPORT,
+      scopeKey: CANONICAL_PROJECT,
+      content: 'cloud shared canonical rule',
+      source: 'mcp',
+    });
+
+    await removeLocalSessionIdentityProfile('project', CANONICAL_PROJECT);
+    expect(reports).toHaveLength(4);
+    expect(reports[3]).toMatchObject({
+      type: SESSION_IDENTITY_WS.PROJECT_REPORT,
+      scopeKey: CANONICAL_PROJECT,
+      deleted: true,
+    });
+  });
+
+  it('local override shadows synced PROJECT on that daemon only, survives cloud PUSH updates, and clearing restores cloud rule', async () => {
+    const reports: Array<Record<string, unknown>> = [];
+    setSessionIdentityReportSender((report) => reports.push(report));
+
+    await putLocalSessionIdentityProfileExact({
+      scope: 'project',
+      scopeKey: CANONICAL_PROJECT,
+      content: 'cloud-v1',
+      contentHash: 'h-v1',
+      revision: 1,
+      updatedAt: 1000,
+      source: 'web',
+    });
+
+    const overrideKey = sessionIdentityLocalProjectOverrideKey('srv-1', CANONICAL_PROJECT);
+    await putLocalSessionIdentityProfile({
+      scope: 'project',
+      scopeKey: overrideKey,
+      content: 'machine-a-local-override',
+      source: 'mcp',
+    });
+    expect(reports).toHaveLength(0);
+
+    // Effective resolution uses local override in place of synced cloud project identity
+    const effective = await getEffectiveSessionIdentityProfiles(
+      { projectKey: CANONICAL_PROJECT, sessionKey: 'srv-1:deck_imcodes_brain' },
+      { endpoint: { serverId: 'srv-1', workerUrl: 'http://localhost', token: 'tok' } },
+    );
+    expect(effective.status).toBe('ok');
+    if (effective.status === 'ok') {
+      expect(effective.profiles.map((p) => [p.scope, p.content])).toEqual([
+        ['project', 'machine-a-local-override'],
+      ]);
+    }
+
+    const sessionResolved = await resolveEffectiveIdentitiesWithSnapshot(
+      [makeSession()],
+      { boundServerId: async () => 'srv-1' },
+    );
+    expect(sessionResolved.identities.get('deck_imcodes_brain')?.prompt).toContain('machine-a-local-override');
+    expect(sessionResolved.identities.get('deck_imcodes_brain')?.prompt).not.toContain('cloud-v1');
+
+    // Cloud PUSH updates the synced row while leaving the local override intact
+    await handleSessionIdentityPush({
+      type: SESSION_IDENTITY_WS.PUSH,
+      scope: 'project',
+      scopeKey: CANONICAL_PROJECT,
+      content: 'cloud-v2',
+      contentHash: 'h-v2',
+      revision: 2,
+      updatedAt: 2000,
+    });
+    expect(await getLocalSessionIdentityProfile('project', CANONICAL_PROJECT)).toMatchObject({ content: 'cloud-v2', revision: 2 });
+    expect(await getLocalSessionIdentityProfile('project', overrideKey)).toMatchObject({ content: 'machine-a-local-override' });
+
+    // Stale cloud PUSH (older updatedAt) must be ignored
+    await handleSessionIdentityPush({
+      type: SESSION_IDENTITY_WS.PUSH,
+      scope: 'project',
+      scopeKey: CANONICAL_PROJECT,
+      content: 'cloud-stale-v0',
+      contentHash: 'h-v0',
+      revision: 1,
+      updatedAt: 500,
+    });
+    expect(await getLocalSessionIdentityProfile('project', CANONICAL_PROJECT)).toMatchObject({ content: 'cloud-v2', revision: 2 });
+
+    // Clearing local override immediately reveals cloud-v2 without modifying cloud
+    await removeLocalSessionIdentityProfile('project', overrideKey);
+    expect(reports).toHaveLength(0);
+    const restored = await getEffectiveSessionIdentityProfiles(
+      { projectKey: CANONICAL_PROJECT, sessionKey: 'srv-1:deck_imcodes_brain' },
+      { endpoint: { serverId: 'srv-1', workerUrl: 'http://localhost', token: 'tok' } },
+    );
+    expect(restored.status).toBe('ok');
+    if (restored.status === 'ok') {
+      expect(restored.profiles.map((p) => [p.scope, p.content])).toEqual([
+        ['project', 'cloud-v2'],
+      ]);
+    }
+  });
+
+  it('truncates legacy >100k content safely on cloud PUSH and MIGRATE_RESPONSE without breaking surrogate pairs', async () => {
+    const oversized = `${'a'.repeat(99_999)}😀😀`;
+    await handleSessionIdentityPush({
+      type: SESSION_IDENTITY_WS.PUSH,
+      scope: 'project',
+      scopeKey: CANONICAL_PROJECT,
+      content: oversized,
+      contentHash: 'orig-oversized-hash',
+      revision: 3,
+      updatedAt: 3000,
+    });
+    const pushed = await getLocalSessionIdentityProfile('project', CANONICAL_PROJECT);
+    expect(pushed).not.toBeNull();
+    expect(sessionIdentityContentLength(pushed!.content)).toBe(SESSION_IDENTITY_PROJECT_MAX_CHARS);
+    expect(pushed!.content.isWellFormed()).toBe(true);
+
+    // Non-canonical / local:* pushes must be dropped safely
+    await handleSessionIdentityPush({
+      type: SESSION_IDENTITY_WS.PUSH,
+      scope: 'project',
+      scopeKey: sessionIdentityLocalProjectOverrideKey('srv-1', CANONICAL_PROJECT),
+      content: 'forged-local',
+      revision: 1,
+      updatedAt: 4000,
+    });
+    await handleSessionIdentityPush({
+      type: SESSION_IDENTITY_WS.PUSH,
+      scope: 'project',
+      scopeKey: 'tmp',
+      content: 'forged-tmp',
+      revision: 1,
+      updatedAt: 4000,
+    });
+    expect(await getLocalSessionIdentityProfile('project', 'tmp')).toBeNull();
+
+    // Migrate response also truncates legacy >100k project row cleanly
+    const sent: Array<Record<string, unknown>> = [];
+    await handleSessionIdentityMigrateResponse(
+      {
+        rows: [
+          {
+            scope: 'project',
+            scopeKey: 'github.com/other/repo',
+            content: '中'.repeat(100_020),
+            contentHash: 'legacy-100k-plus',
+            revision: 4,
+            updatedAt: 4000,
+          },
+        ],
+      },
+      { send: (msg: Record<string, unknown>) => { sent.push(msg); return true; } } as never,
+    );
+    const migrated = await getLocalSessionIdentityProfile('project', 'github.com/other/repo');
+    expect(migrated).not.toBeNull();
+    expect(sessionIdentityContentLength(migrated!.content)).toBe(SESSION_IDENTITY_PROJECT_MAX_CHARS);
+  });
+
+  it('sends demand-filtered PROJECT_SYNC_REQUEST for active canonical projects only (never local overrides or stopped/non-git)', async () => {
+    await putLocalSessionIdentityProfileExact({
+      scope: 'project',
+      scopeKey: CANONICAL_PROJECT,
+      content: 'synced-cloud',
+      contentHash: 'cloud-hash-1',
+      revision: 2,
+      updatedAt: 1000,
+      source: 'web',
+    });
+    await putLocalSessionIdentityProfileExact({
+      scope: 'project',
+      scopeKey: sessionIdentityLocalProjectOverrideKey('srv-1', CANONICAL_PROJECT),
+      content: 'local-override',
+      contentHash: 'local-hash-should-not-report',
+      revision: 9,
+      updatedAt: 1000,
+      source: 'mcp',
+    });
+    await putLocalSessionIdentityProfileExact({
+      scope: 'project',
+      scopeKey: 'tmp',
+      content: 'non-git-tmp',
+      contentHash: 'tmp-hash',
+      revision: 1,
+      updatedAt: 1000,
+      source: 'mcp',
+    });
+
+    const sent: Array<Record<string, unknown>> = [];
+    const serverLink = { send: (msg: Record<string, unknown>) => { sent.push(msg); return true; } };
+
+    await requestProjectIdentitySync(serverLink, {
+      listLocalSessions: () => [
+        makeSession({ name: 'deck_imcodes_brain', state: 'idle' }),
+        makeSession({
+          name: 'deck_tmp_brain',
+          projectName: 'tmp',
+          state: 'running',
+          contextNamespace: { scope: 'user_private', userId: 'user-1', projectId: 'local/deadbeef1234' },
+        }),
+        makeSession({
+          name: 'deck_stopped_repo_brain',
+          state: 'stopped',
+          contextNamespace: { scope: 'user_private', userId: 'user-1', projectId: 'github.com/im4codes/stopped' },
+        }),
+      ],
+    });
+
+    expect(sent).toHaveLength(1);
+    expect(sent[0]).toEqual({
+      type: SESSION_IDENTITY_WS.PROJECT_SYNC_REQUEST,
+      projects: [
+        { scopeKey: CANONICAL_PROJECT, contentHash: 'cloud-hash-1', revision: 2 },
+      ],
+    });
+
+    // Already synced in this link epoch -> no duplicate sync
+    maybeSyncCanonicalProjectForSession(makeSession(), serverLink);
+    expect(sent).toHaveLength(1);
+
+    // Seed real session store inside stubbed IMCODES_HOME and trigger maybeSyncCanonicalProjectForSession for a brand-new repo
+    const newRepoSession = makeSession({
+      name: 'deck_new_brain',
+      projectName: 'newrepo',
+      contextNamespace: { scope: 'user_private', userId: 'user-1', projectId: 'github.com/im4codes/newrepo' },
+    });
+    upsertSession(makeSession());
+    upsertSession(newRepoSession);
+    maybeSyncCanonicalProjectForSession(newRepoSession, serverLink);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(sent).toHaveLength(2);
+    expect((sent[1]?.projects as Array<{ scopeKey: string }>).map((p) => p.scopeKey)).toEqual([
+      CANONICAL_PROJECT,
+      'github.com/im4codes/newrepo',
+    ]);
+  });
+});

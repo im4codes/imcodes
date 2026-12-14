@@ -3,6 +3,7 @@ import { useTranslation } from 'react-i18next';
 import {
   SESSION_SETTING_IDENTITY_SCOPES,
   SESSION_IDENTITY_SCOPES,
+  isCanonicalProjectIdentityKey,
   normalizeSessionIdentityContent,
   sessionIdentityContentError,
   sessionIdentityContentLength,
@@ -47,9 +48,11 @@ export function SessionIdentityTabs({
 }) {
   const { t } = useTranslation();
   const [activeScope, setActiveScope] = useState<SessionSettingIdentityScope>(SESSION_IDENTITY_SCOPES.SESSION);
+  const [projectMode, setProjectMode] = useState<'cloud' | 'local'>('cloud');
   const [drafts, setDrafts] = useState<Record<SessionSettingIdentityScope, Draft>>({
     user: emptyDraft(), project: emptyDraft(), pair: emptyDraft(), session: emptyDraft(),
   });
+  const [localProjectDraft, setLocalProjectDraft] = useState<Draft>(emptyDraft);
   const [resolvedScopeKeys, setResolvedScopeKeys] = useState<Record<SessionSettingIdentityScope, string>>({
     user: '', project: '', pair: '', session: '',
   });
@@ -74,6 +77,8 @@ export function SessionIdentityTabs({
 
   useEffect(() => {
     let live = true;
+    setProjectMode('cloud');
+    setLocalProjectDraft(emptyDraft());
     void Promise.all(SESSION_SETTING_IDENTITY_SCOPES.map(async (scope) => {
       const key = scopeKey[scope];
       const shouldSkipFetch = (scope === SESSION_IDENTITY_SCOPES.SESSION && !sessionName)
@@ -118,7 +123,40 @@ export function SessionIdentityTabs({
     return () => { live = false; };
   }, [accessContext, scopeKey, sessionName, ws]);
 
-  const draft = drafts[activeScope];
+  const currentProjectKey = resolvedScopeKeys.project || scopeKey.project;
+  const canUseLocalProjectOverride = Boolean(
+    sessionName || isCanonicalProjectIdentityKey(currentProjectKey),
+  );
+
+  useEffect(() => {
+    if (activeScope !== SESSION_IDENTITY_SCOPES.PROJECT || !canUseLocalProjectOverride || localProjectDraft.loaded) {
+      return;
+    }
+    let live = true;
+    void fetchSessionIdentityProfileDirectFirst(
+      SESSION_IDENTITY_SCOPES.PROJECT,
+      currentProjectKey,
+      accessContext,
+      ws,
+      true,
+    ).then((profile) => {
+      if (!live) return;
+      setLocalProjectDraft({
+        content: profile?.content ?? '',
+        initial: profile?.content ?? '',
+        revision: profile?.revision ?? 0,
+        sourceFile: profile?.sourceFile ?? '',
+        loaded: true,
+      });
+    }).catch(() => {
+      if (!live) return;
+      setLocalProjectDraft((prev) => ({ ...prev, loaded: true }));
+    });
+    return () => { live = false; };
+  }, [accessContext, activeScope, canUseLocalProjectOverride, currentProjectKey, localProjectDraft.loaded, ws]);
+
+  const isLocalProjectMode = activeScope === SESSION_IDENTITY_SCOPES.PROJECT && projectMode === 'local';
+  const draft = isLocalProjectMode ? localProjectDraft : drafts[activeScope];
   const validationError = draft.content.trim() ? sessionIdentityContentError(draft.content, activeScope) : null;
   const currentKey = effectiveScopeKey(activeScope);
   const canPersist = activeScope === SESSION_IDENTITY_SCOPES.USER
@@ -127,6 +165,10 @@ export function SessionIdentityTabs({
     || (activeScope === SESSION_IDENTITY_SCOPES.PAIR && Boolean(sessionName || currentKey));
 
   const updateDraft = (next: Partial<Draft>) => {
+    if (isLocalProjectMode) {
+      setLocalProjectDraft((current) => ({ ...current, ...next }));
+      return;
+    }
     setDrafts((current) => ({ ...current, [activeScope]: { ...current[activeScope], ...next } }));
     if (activeScope === SESSION_IDENTITY_SCOPES.SESSION && !sessionName && next.content !== undefined) {
       onPendingSessionIdentityChange?.(next.content, next.sourceFile ?? draft.sourceFile);
@@ -148,21 +190,33 @@ export function SessionIdentityTabs({
           scopeKey: keyToSave,
           content,
           ...(draft.sourceFile ? { sourceFile: draft.sourceFile } : {}),
+          ...(isLocalProjectMode ? { localOnly: true } : {}),
         }, accessContext, ws);
       } else if (!content && contentChanged && draft.revision > 0) {
-        await clearSessionIdentityProfileDirectFirst(activeScope, keyToSave, accessContext);
+        await clearSessionIdentityProfileDirectFirst(
+          activeScope,
+          keyToSave,
+          accessContext,
+          isLocalProjectMode ? true : undefined,
+        );
       }
-      if (profile?.scopeKey) {
+      if (!isLocalProjectMode && profile?.scopeKey) {
         setResolvedScopeKeys((prev) => ({ ...prev, [activeScope]: profile.scopeKey }));
       }
       if (contentChanged) {
-        setDrafts((current) => ({
-          ...current,
-          [activeScope]: {
-            ...current[activeScope], content, initial: content, revision: profile?.revision ?? 0,
-            sourceFile: profile?.sourceFile ?? (content ? draft.sourceFile : ''), loaded: true,
-          },
-        }));
+        const nextDraft: Draft = {
+          ...draft,
+          content,
+          initial: content,
+          revision: profile?.revision ?? 0,
+          sourceFile: profile?.sourceFile ?? (content ? draft.sourceFile : ''),
+          loaded: true,
+        };
+        if (isLocalProjectMode) {
+          setLocalProjectDraft(nextDraft);
+        } else {
+          setDrafts((current) => ({ ...current, [activeScope]: nextDraft }));
+        }
       }
       if (sessionName && ws) {
         setRefreshPending(true);
@@ -193,7 +247,34 @@ export function SessionIdentityTabs({
           </button>
         ))}
       </div>
-      <div class="session-settings-help">{t(`session.identityHelp_${activeScope}`)}</div>
+      <div class="session-settings-help">
+        {isLocalProjectMode ? t('session.identityHelp_project_local') : t(`session.identityHelp_${activeScope}`)}
+      </div>
+      {activeScope === SESSION_IDENTITY_SCOPES.PROJECT && canUseLocalProjectOverride && (
+        <div style={{ display: 'flex', alignItems: 'center', gap: 6, margin: '8px 0', flexWrap: 'wrap' }}>
+          <button
+            type="button"
+            class={`btn btn-sm ${projectMode === 'cloud' ? 'btn-primary' : 'btn-secondary'}`}
+            onClick={() => { setProjectMode('cloud'); setError(''); }}
+            disabled={saving}
+          >
+            {t('session.identityProjectModeCloud')}
+          </button>
+          <button
+            type="button"
+            class={`btn btn-sm ${projectMode === 'local' ? 'btn-primary' : 'btn-secondary'}`}
+            onClick={() => { setProjectMode('local'); setError(''); }}
+            disabled={saving}
+          >
+            {t('session.identityProjectModeLocal')}
+          </button>
+          {localProjectDraft.initial.trim() && (
+            <span class="session-settings-muted" style={{ fontSize: 11 }}>
+              {t('session.identityProjectLocalActiveBadge')}
+            </span>
+          )}
+        </div>
+      )}
       {activeScope === SESSION_IDENTITY_SCOPES.PAIR && (
         <div style={{ display: 'flex', alignItems: 'center', gap: 8, margin: '8px 0', flexWrap: 'wrap', fontSize: 12 }}>
           {currentKey ? (

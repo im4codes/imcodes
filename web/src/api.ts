@@ -1402,17 +1402,20 @@ function sessionIdentityQuery(
   scope: SessionIdentityScope,
   scopeKey: string,
   context?: SessionIdentityAccessContext,
+  localOnly?: boolean,
 ): string {
-  return `${sessionIdentityApiPath(context)}?scope=${encodeURIComponent(scope)}&scopeKey=${encodeURIComponent(scopeKey)}`;
+  const localParam = localOnly ? '&localOnly=true' : '';
+  return `${sessionIdentityApiPath(context)}?scope=${encodeURIComponent(scope)}&scopeKey=${encodeURIComponent(scopeKey)}${localParam}`;
 }
 
 export async function fetchSessionIdentityProfile(
   scope: SessionIdentityScope,
   scopeKey: string,
   context?: SessionIdentityAccessContext,
+  localOnly?: boolean,
 ): Promise<SessionIdentityProfile | null> {
   const response = await apiFetch<{ profile: SessionIdentityProfile | null; scopeKey?: string }>(
-    sessionIdentityQuery(scope, scopeKey, context),
+    sessionIdentityQuery(scope, scopeKey, context, localOnly),
     { cache: 'no-store' },
   );
   if (response.profile) return response.profile;
@@ -1435,6 +1438,7 @@ export async function saveSessionIdentityProfile(input: {
   scopeKey: string;
   content: string;
   sourceFile?: string;
+  localOnly?: boolean;
 }, context?: SessionIdentityAccessContext): Promise<SessionIdentityProfile> {
   const response = await apiFetch<{ profile: SessionIdentityProfile }>(sessionIdentityApiPath(context), {
     method: 'PUT',
@@ -1448,8 +1452,9 @@ export async function clearSessionIdentityProfile(
   scope: SessionIdentityScope,
   scopeKey: string,
   context?: SessionIdentityAccessContext,
+  localOnly?: boolean,
 ): Promise<boolean> {
-  const response = await apiFetch<{ deleted: boolean }>(sessionIdentityQuery(scope, scopeKey, context), {
+  const response = await apiFetch<{ deleted: boolean }>(sessionIdentityQuery(scope, scopeKey, context, localOnly), {
     method: 'DELETE',
   });
   return response.deleted;

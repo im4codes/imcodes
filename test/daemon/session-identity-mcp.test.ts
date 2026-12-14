@@ -364,7 +364,7 @@ describe('session identity MCP tools', () => {
     ]);
   });
 
-  it.each(['project', 'session'] as const)('accepts 500k code points through MCP for %s and rejects one more', async (identityScope) => {
+  it.each(['project', 'session'] as const)('accepts 100k code points through MCP for %s and rejects one more', async (identityScope) => {
     const setIdentityProfile = vi.fn(async (input: {
       scope: SessionIdentityProfile['scope']; scopeKey: string; content: string;
     }) => ({ status: 'ok' as const, profile: identity(input.scope, input.scopeKey, input.content) }));
@@ -374,7 +374,8 @@ describe('session identity MCP tools', () => {
       getEffectiveIdentityProfiles: async () => ({ status: 'ok', profiles: [] }),
       applyEffectiveIdentity: vi.fn(async () => ({ applied: true })),
     });
-    const content = '😀'.repeat(500_000);
+    const limit = identityScope === 'project' ? SESSION_IDENTITY_PROJECT_MAX_CHARS : SESSION_IDENTITY_SESSION_MAX_CHARS;
+    const content = '😀'.repeat(limit);
     await expect(handlers[MEMORY_MCP_TOOL_NAMES.SESSION_IDENTITY_SET]({
       identityScope, content,
     })).resolves.toMatchObject({ status: 'ok', saved: true });
@@ -719,6 +720,95 @@ describe('pair identity in MCP tools', () => {
         scopeKey: 'srv-1:deck_proj_brain',
         content: 'deployment role: worker\nport: 8080\n\nstatus: deployed successfully',
       }),
+      {},
+    );
+  });
+
+  it('supports localOverride: true / false on project scope and exposes synced + local override in session_identity_get', async () => {
+    const canonicalProjectId = 'github.com/im4codes/imcodes';
+    const canonicalSession = session({
+      contextNamespace: { scope: 'user_private', userId: 'user-1', projectId: canonicalProjectId },
+    });
+    const canonicalCaller: McpRuntimeCaller = {
+      ...caller,
+      namespace: { scope: 'user_private', userId: 'user-1', projectId: canonicalProjectId },
+    };
+    const setIdentityProfile = vi.fn(async (input: {
+      scope: SessionIdentityProfile['scope']; scopeKey: string; content: string;
+    }) => ({ status: 'ok' as const, profile: identity(input.scope, input.scopeKey, input.content) }));
+    const clearIdentityProfile = vi.fn(async () => ({ status: 'ok' as const, deleted: true }));
+    const getIdentityProfile = vi.fn(async (_scope: 'project', scopeKey: string) => ({
+      status: 'ok' as const,
+      profile: scopeKey === `local:srv-1:${canonicalProjectId}`
+        ? identity('project', scopeKey, 'local-only rule')
+        : identity('project', canonicalProjectId, 'cloud-synced rule'),
+    }));
+
+    const handlers = createMemoryMcpToolHandlers(canonicalCaller, {
+      sendDeps: { listSessions: () => [canonicalSession] },
+      setIdentityProfile: setIdentityProfile as never,
+      clearIdentityProfile: clearIdentityProfile as never,
+      getIdentityProfile: getIdentityProfile as never,
+      getEffectiveIdentityProfiles: async () => ({
+        status: 'ok',
+        profiles: [identity('project', `local:srv-1:${canonicalProjectId}`, 'local-only rule')],
+      }),
+      applyEffectiveIdentity: async () => ({ applied: true, runtimeType: 'transport' }),
+    });
+
+    await expect(handlers[MEMORY_MCP_TOOL_NAMES.SESSION_IDENTITY_SET]({
+      identityScope: 'project',
+      content: 'machine-local override',
+      localOverride: true,
+    })).resolves.toMatchObject({
+      status: 'ok',
+      saved: true,
+      localOverride: true,
+      profile: { scopeKey: `local:srv-1:${canonicalProjectId}` },
+    });
+    expect(setIdentityProfile).toHaveBeenLastCalledWith(expect.objectContaining({
+      scope: 'project',
+      scopeKey: `local:srv-1:${canonicalProjectId}`,
+      content: 'machine-local override',
+    }), {});
+
+    await expect(handlers[MEMORY_MCP_TOOL_NAMES.SESSION_IDENTITY_SET]({
+      identityScope: 'project',
+      content: 'cloud rule',
+      localOverride: false,
+    })).resolves.toMatchObject({
+      status: 'ok',
+      saved: true,
+      localOverride: false,
+      profile: { scopeKey: canonicalProjectId },
+    });
+    expect(setIdentityProfile).toHaveBeenLastCalledWith(expect.objectContaining({
+      scope: 'project',
+      scopeKey: canonicalProjectId,
+      content: 'cloud rule',
+    }), {});
+
+    await expect(handlers[MEMORY_MCP_TOOL_NAMES.SESSION_IDENTITY_GET]({})).resolves.toMatchObject({
+      status: 'ok',
+      projectSyncedIdentity: 'cloud-synced rule',
+      projectLocalOverride: 'local-only rule',
+      projectLocalOverrideActive: true,
+      effectiveIdentity: expect.stringContaining('local-only rule'),
+    });
+
+    await expect(handlers[MEMORY_MCP_TOOL_NAMES.SESSION_IDENTITY_CLEAR]({
+      identityScope: 'project',
+      localOverride: true,
+    })).resolves.toMatchObject({
+      status: 'ok',
+      deleted: true,
+      localOverride: true,
+      cleared: ['deck_proj_brain'],
+    });
+    expect(clearIdentityProfile).toHaveBeenLastCalledWith(
+      'project',
+      `local:srv-1:${canonicalProjectId}`,
+      undefined,
       {},
     );
   });

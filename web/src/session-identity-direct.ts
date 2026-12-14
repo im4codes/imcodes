@@ -14,7 +14,11 @@
  * unchanged.
  */
 import { DIRECT_FILE_TRANSFER_LIMITS } from '@shared/direct-file-transfer.js';
-import type { SessionIdentityProfile, SessionIdentityScope } from '@shared/session-identity.js';
+import {
+  isCanonicalProjectIdentityKey,
+  type SessionIdentityProfile,
+  type SessionIdentityScope,
+} from '@shared/session-identity.js';
 import { SESSION_IDENTITY_WS } from '@shared/session-identity-ws.js';
 import {
   clearSessionIdentityProfile,
@@ -25,8 +29,18 @@ import {
 import { getSessionIdentityDirect, setSessionIdentityDirect, supportsSessionIdentityDirect } from './direct-file-transfer.js';
 import type { WsClient } from './ws-client.js';
 
-function isDirectScope(scope: SessionIdentityScope): scope is 'project' | 'session' {
-  return scope === 'project' || scope === 'session';
+function shouldUseDirectIdentityPath(
+  scope: SessionIdentityScope,
+  scopeKey: string,
+  localOnly?: boolean,
+): scope is 'project' | 'session' {
+  if (localOnly) return false;
+  if (scope === 'session') return true;
+  if (scope === 'project') {
+    // Canonical cross-device PROJECT is server-authoritative (PG), never direct-lease.
+    return !isCanonicalProjectIdentityKey(scopeKey);
+  }
+  return false;
 }
 
 /**
@@ -158,9 +172,16 @@ async function resolveIdentityDirect(
  * timing existing callers/tests observe when nothing else changed.
  */
 export function fetchSessionIdentityProfileDirectFirst(
-  scope: SessionIdentityScope, scopeKey: string, context: SessionIdentityAccessContext, ws?: WsClient | null,
+  scope: SessionIdentityScope,
+  scopeKey: string,
+  context: SessionIdentityAccessContext,
+  ws?: WsClient | null,
+  localOnly?: boolean,
 ): Promise<SessionIdentityProfile | null> {
-  if (!ws || !isDirectScope(scope) || !supportsSessionIdentityDirect(ws) || !context.sessionName || isDirectRecentlyUnavailable(context.serverId)) {
+  if (localOnly) {
+    return fetchSessionIdentityProfile(scope, scopeKey, context, true);
+  }
+  if (!ws || !shouldUseDirectIdentityPath(scope, scopeKey, localOnly) || !supportsSessionIdentityDirect(ws) || !context.sessionName || isDirectRecentlyUnavailable(context.serverId)) {
     return fetchSessionIdentityProfile(scope, scopeKey, context);
   }
   const sessionName = context.sessionName;
@@ -196,10 +217,10 @@ export function fetchSessionIdentityProfileDirectFirst(
 
 /** See fetchSessionIdentityProfileDirectFirst's doc comment on why this is a plain function. */
 export function saveSessionIdentityProfileDirectFirst(
-  input: { scope: SessionIdentityScope; scopeKey: string; content: string; sourceFile?: string },
+  input: { scope: SessionIdentityScope; scopeKey: string; content: string; sourceFile?: string; localOnly?: boolean },
   context: SessionIdentityAccessContext, ws?: WsClient | null,
 ): Promise<SessionIdentityProfile> {
-  if (!ws || !isDirectScope(input.scope) || !supportsSessionIdentityDirect(ws) || !context.sessionName || isDirectRecentlyUnavailable(context.serverId)) {
+  if (!ws || !shouldUseDirectIdentityPath(input.scope, input.scopeKey, input.localOnly) || !supportsSessionIdentityDirect(ws) || !context.sessionName || isDirectRecentlyUnavailable(context.serverId)) {
     return saveSessionIdentityProfile(input, context);
   }
   const sessionName = context.sessionName;
@@ -220,7 +241,12 @@ export function saveSessionIdentityProfileDirectFirst(
 
 /** Always the HTTP relay path -- see the module doc comment. */
 export async function clearSessionIdentityProfileDirectFirst(
-  scope: SessionIdentityScope, scopeKey: string, context: SessionIdentityAccessContext,
+  scope: SessionIdentityScope,
+  scopeKey: string,
+  context: SessionIdentityAccessContext,
+  localOnly?: boolean,
 ): Promise<boolean> {
-  return clearSessionIdentityProfile(scope, scopeKey, context);
+  return localOnly
+    ? clearSessionIdentityProfile(scope, scopeKey, context, true)
+    : clearSessionIdentityProfile(scope, scopeKey, context);
 }

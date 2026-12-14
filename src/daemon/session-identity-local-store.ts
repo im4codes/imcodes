@@ -7,6 +7,8 @@ import { assertNotRealImcodesPathInTests } from '../util/test-home-guard.js';
 import { suppressSqliteExperimentalWarning } from '../util/suppress-sqlite-warning.js';
 import logger from '../util/logger.js';
 import {
+  isCanonicalProjectIdentityKey,
+  isLocalProjectIdentityOverrideKey,
   normalizeSessionIdentityContent,
   sessionIdentityContentError,
   sessionIdentityContentLength,
@@ -537,6 +539,8 @@ export interface LocalIdentityWrite {
   revision?: number;
   source: 'web' | 'mcp';
   sourceFile?: string;
+  /** Suppress outbound server report (e.g. when executing a server-initiated LOCAL_REQUEST). */
+  skipReport?: boolean;
 }
 
 /**
@@ -728,18 +732,39 @@ export async function putLocalSessionIdentityProfile(input: LocalIdentityWrite):
     return next;
   });
 
-  if (profile.scope === 'user') {
-    report({
-      type: SESSION_IDENTITY_WS.USER_REPORT, content: profile.content,
-      source: profile.source, sourceFile: profile.sourceFile,
-    });
-  } else {
-    report({
-      type: SESSION_IDENTITY_WS.LOCAL_REPORT, scope: profile.scope, scopeKey: profile.scopeKey,
-      contentHash: profile.contentHash, contentLength: sessionIdentityContentLength(profile.content),
-      revision: profile.revision, updatedAt: profile.updatedAt,
-      source: profile.source, sourceFile: profile.sourceFile,
-    });
+  if (!input.skipReport) {
+    if (profile.scope === 'user') {
+      report({
+        type: SESSION_IDENTITY_WS.USER_REPORT, content: profile.content,
+        source: profile.source, sourceFile: profile.sourceFile,
+      });
+    } else if (profile.scope === 'project') {
+      if (!isLocalProjectIdentityOverrideKey(profile.scopeKey)) {
+        if (isCanonicalProjectIdentityKey(profile.scopeKey)) {
+          report({
+            type: SESSION_IDENTITY_WS.PROJECT_REPORT,
+            scopeKey: profile.scopeKey,
+            content: profile.content,
+            source: profile.source,
+            ...(profile.sourceFile ? { sourceFile: profile.sourceFile } : {}),
+          });
+        } else {
+          report({
+            type: SESSION_IDENTITY_WS.LOCAL_REPORT, scope: profile.scope, scopeKey: profile.scopeKey,
+            contentHash: profile.contentHash, contentLength: sessionIdentityContentLength(profile.content),
+            revision: profile.revision, updatedAt: profile.updatedAt,
+            source: profile.source, sourceFile: profile.sourceFile,
+          });
+        }
+      }
+    } else {
+      report({
+        type: SESSION_IDENTITY_WS.LOCAL_REPORT, scope: profile.scope, scopeKey: profile.scopeKey,
+        contentHash: profile.contentHash, contentLength: sessionIdentityContentLength(profile.content),
+        revision: profile.revision, updatedAt: profile.updatedAt,
+        source: profile.source, sourceFile: profile.sourceFile,
+      });
+    }
   }
   return { ...profile };
 }
@@ -822,12 +847,23 @@ export async function removeLocalSessionIdentityProfileQuiet(
 export async function removeLocalSessionIdentityProfile(
   scope: SessionIdentityScope,
   scopeKey: string,
+  opts?: { skipReport?: boolean },
 ): Promise<boolean> {
   const existed = await removeLocalSessionIdentityProfileQuiet(scope, scopeKey);
-  if (existed) {
-    report(scope === 'user'
-      ? { type: SESSION_IDENTITY_WS.USER_REPORT, deleted: true }
-      : { type: SESSION_IDENTITY_WS.LOCAL_REPORT, scope, scopeKey, deleted: true });
+  if (existed && !opts?.skipReport) {
+    if (scope === 'user') {
+      report({ type: SESSION_IDENTITY_WS.USER_REPORT, deleted: true });
+    } else if (scope === 'project') {
+      if (!isLocalProjectIdentityOverrideKey(scopeKey)) {
+        if (isCanonicalProjectIdentityKey(scopeKey)) {
+          report({ type: SESSION_IDENTITY_WS.PROJECT_REPORT, scopeKey, deleted: true });
+        } else {
+          report({ type: SESSION_IDENTITY_WS.LOCAL_REPORT, scope, scopeKey, deleted: true });
+        }
+      }
+    } else {
+      report({ type: SESSION_IDENTITY_WS.LOCAL_REPORT, scope, scopeKey, deleted: true });
+    }
   }
   return existed;
 }

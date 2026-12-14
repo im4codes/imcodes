@@ -52,6 +52,7 @@ import {
   revokeCompanionWsSessions,
   startAccountConnectionWatch,
 } from './ws/account-watch.js';
+import { startSessionIdentityNotifyListener } from './ws/session-identity-notify.js';
 import {
   COMPANION_REVOKED_WS_REASON,
   parseCompanionTicketClaims,
@@ -2292,6 +2293,7 @@ async function main() {
   const wss = setupWebSocketUpgrade(httpServer as unknown as import('node:http').Server, env);
   // Every replica closes the live connections of accounts that were disabled (on any replica) within a few seconds.
   const stopAccountWatch = startAccountConnectionWatch(db, undefined, env);
+  const stopSessionIdentityNotify = startSessionIdentityNotifyListener(db, env);
 
   // Graceful shutdown — terminate the embedding worker so it doesn't keep
   // the process alive after SIGTERM (k8s rolling restart, docker stop, etc).
@@ -2305,6 +2307,7 @@ async function main() {
     setRemoteDesktopManagementPrivacyDispatcher(null);
     setRemoteDesktopShellLaunchContextDispatcher(null);
     stopAccountWatch();
+    stopSessionIdentityNotify();
     await defaultPortForwardRouter.stopCluster();
     await globalTaskHub.stop();
     await daemonPodRebalancer.stop();

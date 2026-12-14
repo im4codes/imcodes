@@ -26,9 +26,9 @@ vi.mock('../../src/session-identity-refresh.js', () => ({ requestSessionIdentity
 vi.mock('../../src/components/file-browser-lazy.js', () => ({ FileBrowser: () => null }));
 
 import { SessionIdentityTabs } from '../../src/components/SessionIdentityTabs.js';
-import { fetchSessionIdentityProfile } from '../../src/api.js';
+import { fetchSessionIdentityProfile, saveSessionIdentityProfile } from '../../src/api.js';
 
-afterEach(() => { cleanup(); vi.mocked(fetchSessionIdentityProfile).mockReset(); });
+afterEach(() => { cleanup(); vi.mocked(fetchSessionIdentityProfile).mockReset(); vi.mocked(saveSessionIdentityProfile).mockReset(); });
 
 function renderPending(content: string) {
   return render(h(SessionIdentityTabs, { serverId: 'srv', pendingSessionIdentity: content }));
@@ -202,6 +202,79 @@ describe('SessionIdentityTabs in shared sessions without pre-known projectKey', 
     await waitFor(() => {
       expect(view.getByText('task-pair-auto-456')).toBeTruthy();
       expect(view.queryByLabelText('session-identity-pair-task-id')).toBeNull();
+    });
+  });
+
+  it('supports switching between synced project identity and machine-local override mode', async () => {
+    vi.mocked(fetchSessionIdentityProfile).mockImplementation(async (scope, _key, _ctx, localOnly) => {
+      if (scope === 'project' && localOnly) {
+        return {
+          scope: 'project',
+          scopeKey: 'local:srv:github.com/im4codes/imcodes',
+          content: 'Machine-specific override rule',
+          revision: 2,
+          updatedAt: 20,
+        } as never;
+      }
+      if (scope === 'project') {
+        return {
+          scope: 'project',
+          scopeKey: 'github.com/im4codes/imcodes',
+          content: 'Cross-device synced project rule',
+          revision: 5,
+          updatedAt: 50,
+        } as never;
+      }
+      return null;
+    });
+    vi.mocked(saveSessionIdentityProfile).mockResolvedValue({
+      scope: 'project',
+      scopeKey: 'local:srv:github.com/im4codes/imcodes',
+      content: 'Updated machine-specific override rule',
+      contentHash: 'h-local',
+      revision: 3,
+      updatedAt: 60,
+      source: 'web',
+    } as never);
+
+    const view = render(h(SessionIdentityTabs, {
+      serverId: 'srv',
+      sessionName: 'deck_imcodes_brain',
+      projectKey: 'github.com/im4codes/imcodes',
+    }));
+
+    fireEvent.click(view.getByText('session.identityScope_project'));
+
+    await waitFor(() => {
+      expect((view.getByLabelText('session-identity-content') as HTMLTextAreaElement).value)
+        .toBe('Cross-device synced project rule');
+    });
+    // Local override active badge is visible because background local probe returned content
+    await waitFor(() => {
+      expect(view.getByText('session.identityProjectLocalActiveBadge')).toBeTruthy();
+    });
+
+    fireEvent.click(view.getByText('session.identityProjectModeLocal'));
+    await waitFor(() => {
+      expect((view.getByLabelText('session-identity-content') as HTMLTextAreaElement).value)
+        .toBe('Machine-specific override rule');
+      expect(view.getByText('session.identityHelp_project_local')).toBeTruthy();
+    });
+
+    const textarea = view.getByLabelText('session-identity-content') as HTMLTextAreaElement;
+    fireEvent.input(textarea, { target: { value: 'Updated machine-specific override rule' } });
+    fireEvent.click(view.getByText('session.identityApply'));
+
+    await waitFor(() => {
+      expect(saveSessionIdentityProfile).toHaveBeenCalledWith(
+        expect.objectContaining({
+          scope: 'project',
+          scopeKey: 'github.com/im4codes/imcodes',
+          content: 'Updated machine-specific override rule',
+          localOnly: true,
+        }),
+        expect.objectContaining({ serverId: 'srv' }),
+      );
     });
   });
 });

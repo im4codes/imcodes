@@ -23,6 +23,9 @@
  *   content only after the daemon confirms it persisted and hash-verified it.
  */
 
+export const SESSION_IDENTITY_CAPABILITY_PROJECT_SYNC_V1 = 'session-identity.project-sync.v1' as const;
+export const SESSION_IDENTITY_NOTIFY_CHANNEL = 'imcodes_session_identity_sync' as const;
+
 export const SESSION_IDENTITY_WS = {
   LOCAL_REQUEST: 'session_identity.local_request',
   LOCAL_RESPONSE: 'session_identity.local_response',
@@ -32,7 +35,7 @@ export const SESSION_IDENTITY_WS = {
   MIGRATE_CONFIRM: 'session_identity.migrate_confirm',
   /**
    * Daemon -> server, fire-and-forget: an MCP tool (an agent running on the
-   * daemon) wrote/cleared a PROJECT/SESSION profile straight to local disk
+   * daemon) wrote/cleared a non-canonical PROJECT or SESSION profile straight to local disk
    * (the daemon is the source of truth, no round trip needed to complete the
    * write); this just keeps the server's metadata row and any browser
    * watching the scope in sync.
@@ -45,6 +48,18 @@ export const SESSION_IDENTITY_WS = {
    * persists it and re-pushes to the user's other online daemons.
    */
   USER_REPORT: 'session_identity.user_report',
+  /**
+   * Daemon -> server, fire-and-forget: an MCP tool wrote/cleared a canonical
+   * cross-device PROJECT profile. Server persists it in PG, notifies all pods
+   * via PG NOTIFY, and pushes to sibling daemons holding that canonical project.
+   */
+  PROJECT_REPORT: 'session_identity.project_report',
+  /**
+   * Daemon -> server, on connect/reconnect or new canonical project session:
+   * daemon declares ONLY the canonical project keys it holds locally along with
+   * their current synced contentHash/revision so server pushes only changed entries.
+   */
+  PROJECT_SYNC_REQUEST: 'session_identity.project_sync_request',
   /**
    * Browser -> server -> browser, phase 2 (identity-over-lease): a tiny,
    * server-only control call, never touching the daemon. Resolves the
@@ -113,15 +128,48 @@ export interface ProtectedCloudDocPushEntry {
 
 export interface SessionIdentityPushMessage {
   type: typeof SESSION_IDENTITY_WS.PUSH;
-  scope: 'user';
-  content: string;
-  contentHash: string;
-  revision: number;
-  updatedAt: number;
+  scope: 'user' | 'project';
+  /** Canonical projectId when scope === 'project'. */
+  scopeKey?: string;
+  deleted?: boolean;
+  content?: string;
+  contentHash?: string;
+  revision?: number;
+  updatedAt?: number;
   authorizedSessionNames?: string[];
   aclEpoch?: number;
   protectedCloudDocsOverlay?: string;
   protectedCloudDocEntries?: ProtectedCloudDocPushEntry[];
+}
+
+export interface SessionIdentityProjectReport {
+  type: typeof SESSION_IDENTITY_WS.PROJECT_REPORT;
+  scopeKey: string;
+  deleted?: boolean;
+  content?: string;
+  source?: 'web' | 'mcp';
+  sourceFile?: string;
+}
+
+export interface SessionIdentityProjectSyncCandidate {
+  scopeKey: string;
+  contentHash?: string;
+  revision?: number;
+}
+
+export interface SessionIdentityProjectSyncRequest {
+  type: typeof SESSION_IDENTITY_WS.PROJECT_SYNC_REQUEST;
+  projects: SessionIdentityProjectSyncCandidate[];
+}
+
+export interface SessionIdentityNotifyPayload {
+  userId: string;
+  scope: 'project';
+  scopeKey: string;
+  revision: number;
+  deleted: boolean;
+  contentHash?: string;
+  excludeServerId?: string;
 }
 
 /** Daemon -> server: "here are the scope keys I might own; send me any content you still have for them." */

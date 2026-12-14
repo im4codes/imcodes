@@ -232,13 +232,13 @@ describe('metadata-first steady-state session identity reconciliation', () => {
 
     const userContent = `user-global:${'U'.repeat(90_000)}`;
     await putLocalSessionIdentityProfile({ scope: 'user', scopeKey: '', content: userContent, source: 'web' });
-    const projContent = `proj-rules:${'P'.repeat(220_000)}`;
+    const projContent = `proj-rules:${'😀'.repeat(60_000)}`;
     await putLocalSessionIdentityProfile({ scope: 'project', scopeKey: 'repo-1', content: projContent, source: 'mcp' });
 
     const liveSessions: SessionRecord[] = [];
     for (let i = 0; i < 50; i += 1) {
       const name = `deck_proj_worker_${i}`;
-      const sessContent = `worker-${i}:${'W'.repeat(220_000)}`;
+      const sessContent = `worker-${i}:${'😀'.repeat(60_000)}`;
       await putLocalSessionIdentityProfile({ scope: 'session', scopeKey: `srv-9:${name}`, content: sessContent, source: 'mcp' });
       liveSessions.push(session({ name }));
     }
@@ -247,7 +247,7 @@ describe('metadata-first steady-state session identity reconciliation', () => {
       await putLocalSessionIdentityProfile({
         scope: 'session',
         scopeKey: `srv-9:deck_dead_${i}`,
-        content: `dead-${i}:${'D'.repeat(220_000)}`,
+        content: `dead-${i}:${'😀'.repeat(60_000)}`,
         source: 'mcp',
       });
     }

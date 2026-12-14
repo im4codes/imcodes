@@ -6,6 +6,10 @@ import {
   type SessionIdentityProfile,
   type SessionIdentityScope,
 } from '../../../shared/session-identity.js';
+import {
+  SESSION_IDENTITY_NOTIFY_CHANNEL,
+  type SessionIdentityNotifyPayload,
+} from '../../../shared/session-identity-ws.js';
 
 interface IdentityProfileRow {
   scope: SessionIdentityScope;
@@ -153,6 +157,80 @@ export async function getSessionIdentityProfile(
     [userId, scope, scopeKey],
   );
   return row ? mapRow(row) : null;
+}
+
+export async function getSessionIdentityProfileState(
+  db: Database,
+  userId: string,
+  scope: SessionIdentityScope,
+  scopeKey: string,
+): Promise<{ profile: SessionIdentityProfile; hasContent: boolean } | null> {
+  const row = await db.queryOne<IdentityProfileRow>(
+    `SELECT scope, scope_key, content, content_hash, revision, updated_at, source, source_file
+       FROM session_identity_profiles
+      WHERE user_id = $1 AND scope = $2 AND scope_key = $3`,
+    [userId, scope, scopeKey],
+  );
+  if (!row) return null;
+  return {
+    profile: mapRow(row),
+    hasContent: row.content !== null,
+  };
+}
+
+/**
+ * One-time safe backfill for legacy migrated or metadata-only canonical PROJECT rows.
+ * Atomic CAS: inserts a new row or populates `content` ONLY while `content IS NULL`,
+ * so a stale offline daemon can never overwrite a newer server revision.
+ */
+export async function backfillSessionIdentityProfileIfNull(
+  db: Database,
+  input: {
+    userId: string;
+    scope: SessionIdentityScope;
+    scopeKey: string;
+    content: string;
+    contentHash: string;
+    source: 'web' | 'mcp';
+    sourceFile?: string;
+  },
+): Promise<SessionIdentityProfile | null> {
+  const now = Date.now();
+  const row = await db.queryOne<IdentityProfileRow>(
+    `INSERT INTO session_identity_profiles
+       (user_id, scope, scope_key, content, content_hash, source, revision, updated_at, source_file)
+     VALUES ($1, $2, $3, $4, $5, $6, 1, $7, $8)
+     ON CONFLICT (user_id, scope, scope_key) DO UPDATE SET
+       content = excluded.content,
+       content_hash = excluded.content_hash,
+       source = excluded.source,
+       source_file = excluded.source_file,
+       revision = session_identity_profiles.revision + 1,
+       updated_at = excluded.updated_at
+     WHERE session_identity_profiles.content IS NULL
+     RETURNING scope, scope_key, content, content_hash, revision, updated_at, source, source_file`,
+    [
+      input.userId,
+      input.scope,
+      input.scopeKey,
+      input.content,
+      input.contentHash,
+      input.source,
+      now,
+      input.sourceFile ?? null,
+    ],
+  );
+  return row ? mapRow(row) : null;
+}
+
+export async function emitSessionIdentityNotify(
+  db: Database,
+  payload: SessionIdentityNotifyPayload,
+): Promise<void> {
+  await db.execute('SELECT pg_notify($1, $2)', [
+    SESSION_IDENTITY_NOTIFY_CHANNEL,
+    JSON.stringify(payload),
+  ]);
 }
 
 export async function listSessionIdentityProfiles(

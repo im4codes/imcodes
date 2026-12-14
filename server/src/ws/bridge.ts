@@ -387,7 +387,12 @@ import {
   isMemoryManagementRequestType,
   isMemoryManagementResponseType,
 } from '../../../shared/memory-ws.js';
-import { SESSION_IDENTITY_WS, SESSION_IDENTITY_LOCAL_RPC_TIMEOUT_MS } from '../../../shared/session-identity-ws.js';
+import {
+  SESSION_IDENTITY_CAPABILITY_PROJECT_SYNC_V1,
+  SESSION_IDENTITY_LOCAL_RPC_TIMEOUT_MS,
+  SESSION_IDENTITY_WS,
+} from '../../../shared/session-identity-ws.js';
+import { IdentityMutationCoordinator } from './identity-mutation-coordinator.js';
 import {
   getLoadedEnterpriseServerPlugin,
   getPresenceRouteStore,
@@ -407,14 +412,29 @@ import {
 } from '../../../shared/enterprise-delegation.js';
 import {
   getSessionIdentityProfile as getServerSessionIdentityProfile,
+  getSessionIdentityProfileState as getServerSessionIdentityProfileState,
   upsertSessionIdentityProfile as upsertServerSessionIdentityProfile,
+  backfillSessionIdentityProfileIfNull,
   deleteSessionIdentityProfile as deleteServerSessionIdentityProfile,
   upsertSessionIdentityMetadata,
   deleteSessionIdentityMetadata,
   getSessionIdentityMetadata,
+  emitSessionIdentityNotify,
 } from '../db/session-identity-queries.js';
-import { sessionIdentitySessionKey } from '../../../shared/session-identity.js';
-import { normalizeSessionIdentityContent, sessionIdentityContentLength } from '../../../shared/session-identity.js';
+import {
+  SESSION_IDENTITY_SCOPES,
+  SESSION_IDENTITY_SYNC_MAX_PROFILES,
+  isCanonicalProjectIdentityKey,
+  isLocalProjectIdentityOverrideKey,
+  normalizeSessionIdentityContent,
+  parseLocalProjectIdentityOverrideKey,
+  sessionIdentityCanonicalProjectKey,
+  sessionIdentityContentLength,
+  sessionIdentityProjectKey,
+  sessionIdentityScopeKeyError,
+  sessionIdentitySessionKey,
+  truncateSessionIdentityForSync,
+} from '../../../shared/session-identity.js';
 import {
   buildSupervisorDefaultsChangedFrame,
   readEffectiveServerSupervisionDefaults,
@@ -722,7 +742,6 @@ import {
   type SessionGroupCloneSkippedMember,
   type SessionGroupCloneWarning,
 } from '../../../shared/session-group-clone.js';
-import { sessionIdentityProjectKey } from '../../../shared/session-identity.js';
 import { GIT_REMOTE_CLONE_CAPABILITY_V1 } from '../../../shared/git-remote-url.js';
 import { AGENT_AVAILABILITY_MSG } from '../../../shared/agent-availability.js';
 import { P2P_CONFIG_MSG } from '../../../shared/p2p-config-events.js';
@@ -3743,9 +3762,17 @@ export class WsBridge {
     iceServers: (userId) => createTurnIceServerAuthority(userId),
     sendDaemon: (message, generation) => this.trySendDirectFileTransfer(message, generation),
     sendBrowser: (socket, message) => { safeSend(socket, JSON.stringify(message)); },
-    authorizeIdentityOperation: (socket, scope, scopeKey, sessionName) => (
-      !!sessionName && this.canonicalIdentityScopeKeyForSocket(socket, scope, sessionName) === scopeKey
-    ),
+    authorizeIdentityOperation: (socket, scope, scopeKey, sessionName) => {
+      if (!sessionName) return false;
+      if (scope === SESSION_IDENTITY_SCOPES.PROJECT && isLocalProjectIdentityOverrideKey(scopeKey)) {
+        const parsed = parseLocalProjectIdentityOverrideKey(scopeKey);
+        if (!parsed || parsed.serverId !== this.serverId) return false;
+        const shareState = this.browserShareStates.get(socket);
+        if (shareState && !shareStateMayUseIdentity(shareState, sessionName)) return false;
+        return this.resolveSessionIdentityProjectKey(sessionName) === parsed.projectKey;
+      }
+      return this.canonicalIdentityScopeKeyForSocket(socket, scope, sessionName) === scopeKey;
+    },
   });
 
   /** Continuous-authority remote desktop signaling; media/input never enter Server. */
@@ -3998,6 +4025,10 @@ export class WsBridge {
    */
   private mainIdentityProjectKeys = new Map<string, string>();
   private subIdentityProjectKeys = new Map<string, string>();
+  private mainCanonicalProjectKeys = new Map<string, string>();
+  private subCanonicalProjectKeys = new Map<string, string>();
+  private syncedCanonicalProjectKeys = new Set<string>();
+  private lastProjectIdentityPushed = new Map<string, { revision: number; deleted: boolean; contentHash?: string }>();
 
   /**
    * File transfer correlation: requestId → { resolve, reject, timer }.
@@ -6958,7 +6989,11 @@ export class WsBridge {
     if (scope === 'pair') {
       return null;
     }
-    return this.resolveSessionIdentityProjectKey(sessionName);
+    const info = this.resolveSessionIdentityProjectInfo(sessionName);
+    if (!info) return null;
+    // P0: cross-device canonical PROJECT identity is strictly owner-only.
+    if (shareState && info.isCanonical) return null;
+    return info.scopeKey;
   }
 
   /**
@@ -6973,6 +7008,14 @@ export class WsBridge {
     const scope = msg.scope === 'project' || msg.scope === 'session' ? msg.scope : null;
     const sessionName = typeof msg.sessionName === 'string' ? msg.sessionName : '';
     const ownerUserId = this.daemonOwnerUserId;
+    if (scope === 'project') {
+      const info = sessionName ? this.resolveSessionIdentityProjectInfo(sessionName) : null;
+      // Canonical cross-device PROJECT is server-authoritative (HTTP + PG), never direct-lease.
+      if (info?.isCanonical) {
+        safeSend(ws, JSON.stringify({ type: SESSION_IDENTITY_WS.RESOLVE_RESPONSE, requestId, ok: false }));
+        return;
+      }
+    }
     const scopeKey = scope ? this.canonicalIdentityScopeKeyForSocket(ws, scope, sessionName) : null;
     if (!scope || !ownerUserId || !scopeKey || !this.db) {
       safeSend(ws, JSON.stringify({ type: SESSION_IDENTITY_WS.RESOLVE_RESPONSE, requestId, ok: false }));
@@ -7706,6 +7749,10 @@ export class WsBridge {
           ? pendingClaimForGen.userId
           : (typeof server.user_id === 'string' ? server.user_id : null);
         this.lastUserIdentityPublishAttemptPushed = 0;
+        this.lastProjectIdentityPushed.clear();
+        this.syncedCanonicalProjectKeys.clear();
+        this.mainCanonicalProjectKeys.clear();
+        this.subCanonicalProjectKeys.clear();
         const baseServerName = typeof server.name === 'string' && server.name.trim() ? server.name.trim() : null;
         this.serverName = pendingClaimForGen?.serverName?.trim()
           ? pendingClaimForGen.serverName.trim()
@@ -9083,6 +9130,10 @@ export class WsBridge {
         this.controlledNodeTransitionDbWritePendingGeneration = null;
         this.controlledNodeTransitionAuthGenToken = null;
         this.daemonOwnerUserId = null;
+      this.lastProjectIdentityPushed.clear();
+      this.syncedCanonicalProjectKeys.clear();
+      this.mainCanonicalProjectKeys.clear();
+      this.subCanonicalProjectKeys.clear();
         this.daemonClaimState = SERVER_CLAIM_STATE.CLAIMED;
         this.pendingClaimTransition = null;
         this.claimUpdatedSentGeneration = null;
@@ -12509,6 +12560,14 @@ export class WsBridge {
       void this.handleSessionIdentityUserReport(msg);
       return;
     }
+    if (type === SESSION_IDENTITY_WS.PROJECT_REPORT) {
+      void this.handleSessionIdentityProjectReport(msg);
+      return;
+    }
+    if (type === SESSION_IDENTITY_WS.PROJECT_SYNC_REQUEST) {
+      void this.handleSessionIdentityProjectSyncRequest(msg);
+      return;
+    }
 
     // Agent-configuration replies go to the waiting owner-only route only,
     // never to browsers.
@@ -13671,6 +13730,7 @@ export class WsBridge {
       .join('|');
     this.activeMainSessions.clear();
     this.mainIdentityProjectKeys.clear();
+    this.mainCanonicalProjectKeys.clear();
     this.hasActiveMainSessionSnapshot = true;
     if (!Array.isArray(rawSessions)) {
       this.invalidateSessionOwnershipCache();
@@ -13691,7 +13751,11 @@ export class WsBridge {
         contextNamespace: row.contextNamespace as { projectId?: unknown } | null | undefined,
         project: row.project,
       });
+      const canonicalProjectKey = sessionIdentityCanonicalProjectKey({
+        contextNamespace: row.contextNamespace as { projectId?: unknown } | null | undefined,
+      });
       if (name && identityProjectKey) this.mainIdentityProjectKeys.set(name, identityProjectKey);
+      if (name && canonicalProjectKey) this.mainCanonicalProjectKeys.set(name, canonicalProjectKey);
       const project = typeof row.project === 'string' ? row.project : '';
       const projectDir = typeof row.projectDir === 'string' && row.projectDir.trim() ? row.projectDir.trim() : undefined;
       const state = typeof row.state === 'string' ? row.state : 'stopped';
@@ -15144,7 +15208,11 @@ export class WsBridge {
       const subIdentityProjectKey = sessionIdentityProjectKey({
         contextNamespace: msg.contextNamespace as { projectId?: unknown } | null | undefined,
       });
+      const subCanonicalProjectKey = sessionIdentityCanonicalProjectKey({
+        contextNamespace: msg.contextNamespace as { projectId?: unknown } | null | undefined,
+      });
       if (subIdentityProjectKey) this.subIdentityProjectKeys.set(subSessionName, subIdentityProjectKey);
+      if (subCanonicalProjectKey) this.subCanonicalProjectKeys.set(subSessionName, subCanonicalProjectKey);
       this.sessionRuntimeTypes.set(subSessionName, this.normalizeRuntimeType(runtimeType));
       this.setCachedSessionAgentType(subSessionName, agentType ?? null);
       if (typeof msg.state === 'string') this.updateAuthoritativeSessionState(subSessionName, msg.state);
@@ -17311,6 +17379,10 @@ export class WsBridge {
       this.daemonControlledArch = null;
       this.daemonControlledNodeId = null;
       this.daemonOwnerUserId = null;
+      this.lastProjectIdentityPushed.clear();
+      this.syncedCanonicalProjectKeys.clear();
+      this.mainCanonicalProjectKeys.clear();
+      this.subCanonicalProjectKeys.clear();
       this.daemonClaimState = SERVER_CLAIM_STATE.CLAIMED;
       this.pendingClaimTransition = null;
       this.claimUpdatedSentGeneration = null;
@@ -20620,6 +20692,140 @@ export class WsBridge {
     return this.sessionIdentityRequests.resolve(requestId, msg);
   }
 
+  private static readonly projectIdentityCoordinator = new IdentityMutationCoordinator();
+
+  private static projectIdentityKey(userId: string, scopeKey: string): string {
+    return `${userId}\0${scopeKey}`;
+  }
+
+  static nextProjectIdentityOpSeq(userId: string, scopeKey: string): number {
+    return WsBridge.projectIdentityCoordinator.nextOpSeq(WsBridge.projectIdentityKey(userId, scopeKey));
+  }
+
+  static isProjectIdentityOpSuperseded(userId: string, scopeKey: string, opSeq: number): boolean {
+    return WsBridge.projectIdentityCoordinator.isOpSuperseded(WsBridge.projectIdentityKey(userId, scopeKey), opSeq);
+  }
+
+  static getProjectIdentityCommittedSeq(userId: string, scopeKey: string): number {
+    return WsBridge.projectIdentityCoordinator.getCommittedSeq(WsBridge.projectIdentityKey(userId, scopeKey));
+  }
+
+  static markProjectIdentityValidOp(userId: string, scopeKey: string, opSeq: number): void {
+    WsBridge.projectIdentityCoordinator.markValidOp(WsBridge.projectIdentityKey(userId, scopeKey), opSeq);
+  }
+
+  static commitProjectIdentityMutation(userId: string, scopeKey: string, opSeq: number): number {
+    return WsBridge.projectIdentityCoordinator.commitMutation(WsBridge.projectIdentityKey(userId, scopeKey), opSeq);
+  }
+
+  static async withProjectIdentityDbMutation<T>(userId: string, scopeKey: string, fn: () => Promise<T>): Promise<T> {
+    return WsBridge.projectIdentityCoordinator.withDbMutation(WsBridge.projectIdentityKey(userId, scopeKey), fn);
+  }
+
+  hasCanonicalProjectIdentityKey(projectKey: string): boolean {
+    if (this.syncedCanonicalProjectKeys.has(projectKey)) return true;
+    for (const key of this.mainCanonicalProjectKeys.values()) {
+      if (key === projectKey) return true;
+    }
+    for (const key of this.subCanonicalProjectKeys.values()) {
+      if (key === projectKey) return true;
+    }
+    return false;
+  }
+
+  private isEligibleForProjectSync(userId: string, scopeKey: string, excludeServerId?: string): boolean {
+    if (excludeServerId && this.serverId === excludeServerId) return false;
+    if (!this.authenticated || !this.daemonWs || this.daemonWs.readyState !== WebSocket.OPEN) return false;
+    if (this.daemonNodeRole !== NODE_ROLE.FULL) return false;
+    if (this.daemonClaimState === SERVER_CLAIM_STATE.UNCLAIMED) return false;
+    if (this.daemonOwnerUserId !== userId) return false;
+    if (!this.hasDaemonCapability(SESSION_IDENTITY_CAPABILITY_PROJECT_SYNC_V1)) return false;
+    return this.hasCanonicalProjectIdentityKey(scopeKey);
+  }
+
+  static hasEligibleProjectSyncDaemon(userId: string, scopeKey: string, excludeServerId?: string): boolean {
+    for (const bridge of WsBridge.instances.values()) {
+      if (bridge.isEligibleForProjectSync(userId, scopeKey, excludeServerId)) return true;
+    }
+    return false;
+  }
+
+  sendSessionIdentityProjectPush(
+    payload: {
+      scopeKey: string;
+      deleted?: boolean;
+      content?: string;
+      contentHash?: string;
+      revision: number;
+      updatedAt: number;
+    },
+    force = false,
+  ): void {
+    const deleted = Boolean(payload.deleted);
+    const prev = this.lastProjectIdentityPushed.get(payload.scopeKey);
+    if (
+      !force
+      && prev
+      && prev.deleted === deleted
+      && prev.revision === payload.revision
+      && (deleted || prev.contentHash === payload.contentHash)
+    ) {
+      return;
+    }
+    this.lastProjectIdentityPushed.set(payload.scopeKey, {
+      revision: payload.revision,
+      deleted,
+      ...(payload.contentHash ? { contentHash: payload.contentHash } : {}),
+    });
+    this.sendToDaemon(JSON.stringify({
+      type: SESSION_IDENTITY_WS.PUSH,
+      scope: SESSION_IDENTITY_SCOPES.PROJECT,
+      scopeKey: payload.scopeKey,
+      ...(deleted
+        ? { deleted: true, revision: payload.revision, updatedAt: payload.updatedAt }
+        : {
+            content: payload.content ?? '',
+            contentHash: payload.contentHash ?? '',
+            revision: payload.revision,
+            updatedAt: payload.updatedAt,
+          }),
+    }));
+  }
+
+  static pushProjectIdentityToLocalDaemons(input: {
+    userId: string;
+    scopeKey: string;
+    deleted?: boolean;
+    content?: string;
+    contentHash?: string;
+    revision: number;
+    updatedAt: number;
+    excludeServerId?: string;
+    expectedCommittedSeq?: number;
+  }): void {
+    if (
+      input.expectedCommittedSeq !== undefined
+      && WsBridge.getProjectIdentityCommittedSeq(input.userId, input.scopeKey) !== input.expectedCommittedSeq
+    ) {
+      return;
+    }
+    for (const bridge of WsBridge.instances.values()) {
+      if (!bridge.isEligibleForProjectSync(input.userId, input.scopeKey, input.excludeServerId)) continue;
+      try {
+        bridge.sendSessionIdentityProjectPush({
+          scopeKey: input.scopeKey,
+          deleted: input.deleted,
+          content: input.content,
+          contentHash: input.contentHash,
+          revision: input.revision,
+          updatedAt: input.updatedAt,
+        });
+      } catch (error) {
+        logger.warn({ err: error, serverId: bridge.serverId, scopeKey: input.scopeKey }, 'failed to push project identity to daemon');
+      }
+    }
+  }
+
   /** USER-scope content lives on the server; push it to this daemon over WS (never HTTP-polled). */
   private sendSessionIdentityUserPush(profile: EffectiveUserIdentityPayload): void {
     this.sendToDaemon(JSON.stringify({
@@ -21230,6 +21436,7 @@ export class WsBridge {
     const scope = msg.scope === 'project' || msg.scope === 'session' ? msg.scope : undefined;
     const scopeKey = typeof msg.scopeKey === 'string' ? msg.scopeKey : undefined;
     if (!scope || !scopeKey) return;
+    if (scope === 'project' && isLocalProjectIdentityOverrideKey(scopeKey)) return;
     try {
       if (msg.deleted === true) {
         await deleteSessionIdentityMetadata(this.db, userId, scope, scopeKey);
@@ -21377,6 +21584,281 @@ export class WsBridge {
       await WsBridge.pushSessionIdentityUserToOnlineDaemonsForUser(userId, dbResult.row, this.serverId);
     } catch (error) {
       logger.warn({ err: error, serverId: this.serverId }, 'session identity user report failed');
+    }
+  }
+
+  /**
+   * Daemon -> server, fire-and-forget: an MCP-driven write/delete of a canonical
+   * cross-device PROJECT profile. Truncates >100K sync content to 100K, persists
+   * in PostgreSQL under per-key mutex, emits PG NOTIFY, and pushes to sibling
+   * eligible daemons. Never accepts `local:*` or non-canonical project keys.
+   */
+  private async handleSessionIdentityProjectReport(msg: Record<string, unknown>): Promise<void> {
+    const userId = this.daemonOwnerUserId;
+    if (!userId || !this.db) return;
+    if (this.daemonNodeRole !== NODE_ROLE.FULL || this.daemonClaimState === SERVER_CLAIM_STATE.UNCLAIMED) return;
+    const scopeKey = typeof msg.scopeKey === 'string' ? msg.scopeKey.trim() : '';
+    if (
+      !scopeKey
+      || sessionIdentityScopeKeyError(SESSION_IDENTITY_SCOPES.PROJECT, scopeKey) !== null
+      || isLocalProjectIdentityOverrideKey(scopeKey)
+      || !isCanonicalProjectIdentityKey(scopeKey)
+    ) {
+      return;
+    }
+    this.syncedCanonicalProjectKeys.add(scopeKey);
+    try {
+      if (msg.deleted === true) {
+        const myOpSeq = WsBridge.nextProjectIdentityOpSeq(userId, scopeKey);
+        const { superseded, committedSeq, deleted } = await WsBridge.withProjectIdentityDbMutation(userId, scopeKey, async () => {
+          if (WsBridge.isProjectIdentityOpSuperseded(userId, scopeKey, myOpSeq)) {
+            return { superseded: true as const, committedSeq: null as number | null, deleted: false };
+          }
+          const outcome = await deleteServerSessionIdentityProfile(this.db!, userId, SESSION_IDENTITY_SCOPES.PROJECT, scopeKey);
+          await deleteSessionIdentityMetadata(this.db!, userId, SESSION_IDENTITY_SCOPES.PROJECT, scopeKey).catch(() => {});
+          if (outcome === 'deleted') {
+            const seq = WsBridge.commitProjectIdentityMutation(userId, scopeKey, myOpSeq);
+            return { superseded: false as const, committedSeq: seq, deleted: true };
+          }
+          WsBridge.markProjectIdentityValidOp(userId, scopeKey, myOpSeq);
+          return {
+            superseded: false as const,
+            committedSeq: WsBridge.getProjectIdentityCommittedSeq(userId, scopeKey),
+            deleted: false,
+          };
+        });
+        if (superseded || committedSeq === null || !deleted) return;
+        const updatedAt = Date.now();
+        await emitSessionIdentityNotify(this.db, {
+          userId,
+          scope: SESSION_IDENTITY_SCOPES.PROJECT,
+          scopeKey,
+          revision: committedSeq,
+          deleted: true,
+          excludeServerId: this.serverId,
+        }).catch((err) => {
+          logger.warn({ err, serverId: this.serverId, scopeKey }, 'failed to emit PG NOTIFY for project identity delete');
+        });
+        WsBridge.pushProjectIdentityToLocalDaemons({
+          userId,
+          scopeKey,
+          deleted: true,
+          revision: committedSeq,
+          updatedAt,
+          excludeServerId: this.serverId,
+          expectedCommittedSeq: committedSeq,
+        });
+        return;
+      }
+
+      if (typeof msg.content !== 'string') return;
+      const myOpSeq = WsBridge.nextProjectIdentityOpSeq(userId, scopeKey);
+      const { content, truncated } = truncateSessionIdentityForSync(msg.content, SESSION_IDENTITY_SCOPES.PROJECT);
+      if (!content) return;
+      const contentHash = createHash('sha256').update(content, 'utf8').digest('hex');
+      const source = msg.source === 'web' ? 'web' : 'mcp';
+      const sourceFile = typeof msg.sourceFile === 'string' ? msg.sourceFile.trim() : undefined;
+
+      const dbResult = await WsBridge.withProjectIdentityDbMutation(userId, scopeKey, async () => {
+        if (WsBridge.isProjectIdentityOpSuperseded(userId, scopeKey, myOpSeq)) return null;
+        const row = await upsertServerSessionIdentityProfile(this.db!, {
+          userId,
+          scope: SESSION_IDENTITY_SCOPES.PROJECT,
+          scopeKey,
+          content,
+          contentHash,
+          source,
+          sourceFile: sourceFile || undefined,
+        });
+        if (row === 'revision_conflict') return null;
+        await upsertSessionIdentityMetadata(this.db!, {
+          userId,
+          scope: SESSION_IDENTITY_SCOPES.PROJECT,
+          scopeKey,
+          contentHash,
+          contentLength: sessionIdentityContentLength(content),
+          source,
+          sourceFile: sourceFile || undefined,
+        }).catch(() => {});
+        const committedSeq = WsBridge.commitProjectIdentityMutation(userId, scopeKey, myOpSeq);
+        return { row, committedSeq };
+      });
+      if (!dbResult || WsBridge.getProjectIdentityCommittedSeq(userId, scopeKey) !== dbResult.committedSeq) return;
+      // If >100K content was truncated, push back to the sender too so it converges to 100K.
+      const excludeServerId = truncated ? undefined : this.serverId;
+      await emitSessionIdentityNotify(this.db, {
+        userId,
+        scope: SESSION_IDENTITY_SCOPES.PROJECT,
+        scopeKey,
+        revision: dbResult.row.revision,
+        deleted: false,
+        contentHash: dbResult.row.contentHash,
+        ...(excludeServerId ? { excludeServerId } : {}),
+      }).catch((err) => {
+        logger.warn({ err, serverId: this.serverId, scopeKey }, 'failed to emit PG NOTIFY for project identity report');
+      });
+      WsBridge.pushProjectIdentityToLocalDaemons({
+        userId,
+        scopeKey,
+        deleted: false,
+        content: dbResult.row.content,
+        contentHash: dbResult.row.contentHash,
+        revision: dbResult.row.revision,
+        updatedAt: dbResult.row.updatedAt,
+        excludeServerId,
+        expectedCommittedSeq: dbResult.committedSeq,
+      });
+    } catch (error) {
+      logger.warn({ err: error, serverId: this.serverId, scopeKey }, 'session identity project report failed');
+    }
+  }
+
+  /**
+   * Daemon -> server, demand-filtered delta sync: daemon lists ONLY its locally
+   * active canonical projectIds + synced hashes. Server pushes only matching
+   * projects whose hash differs, and safely CAS-backfills legacy `content IS NULL`
+   * (or metadata-matched) rows without ever letting a stale daemon overwrite newer state.
+   */
+  private async handleSessionIdentityProjectSyncRequest(msg: Record<string, unknown>): Promise<void> {
+    const userId = this.daemonOwnerUserId;
+    if (!userId || !this.db) return;
+    if (this.daemonNodeRole !== NODE_ROLE.FULL || this.daemonClaimState === SERVER_CLAIM_STATE.UNCLAIMED) return;
+    const rawProjects = Array.isArray(msg.projects) ? msg.projects : [];
+    const projects: Array<{ scopeKey: string; contentHash?: string }> = [];
+    const seen = new Set<string>();
+    for (const rawEntry of rawProjects) {
+      if (projects.length >= SESSION_IDENTITY_SYNC_MAX_PROFILES) break;
+      if (!rawEntry || typeof rawEntry !== 'object') continue;
+      const entry = rawEntry as Record<string, unknown>;
+      const scopeKey = typeof entry.scopeKey === 'string' ? entry.scopeKey.trim() : '';
+      if (
+        !scopeKey
+        || seen.has(scopeKey)
+        || sessionIdentityScopeKeyError(SESSION_IDENTITY_SCOPES.PROJECT, scopeKey) !== null
+        || isLocalProjectIdentityOverrideKey(scopeKey)
+        || !isCanonicalProjectIdentityKey(scopeKey)
+      ) {
+        continue;
+      }
+      seen.add(scopeKey);
+      const contentHash = typeof entry.contentHash === 'string' && entry.contentHash.trim()
+        ? entry.contentHash.trim()
+        : undefined;
+      projects.push({ scopeKey, ...(contentHash ? { contentHash } : {}) });
+    }
+    this.syncedCanonicalProjectKeys = new Set(projects.map((p) => p.scopeKey));
+    const db = this.db;
+    for (const entry of projects) {
+      try {
+        const state = await getServerSessionIdentityProfileState(db, userId, SESSION_IDENTITY_SCOPES.PROJECT, entry.scopeKey);
+        if (state && state.hasContent) {
+          const { content, truncated } = truncateSessionIdentityForSync(state.profile.content, SESSION_IDENTITY_SCOPES.PROJECT);
+          if (!content) continue;
+          const effectiveHash = truncated
+            ? createHash('sha256').update(content, 'utf8').digest('hex')
+            : state.profile.contentHash;
+          if (effectiveHash !== entry.contentHash) {
+            this.sendSessionIdentityProjectPush({
+              scopeKey: entry.scopeKey,
+              deleted: false,
+              content,
+              contentHash: effectiveHash,
+              revision: state.profile.revision,
+              updatedAt: state.profile.updatedAt,
+            }, true);
+          }
+          continue;
+        }
+        if (!entry.contentHash) continue;
+        // Safe one-time legacy backfill: only when PG row has `content IS NULL` OR
+        // metadata matches this daemon's local hash (never resurrect a deleted project!).
+        const metadata = !state
+          ? await getSessionIdentityMetadata(db, userId, SESSION_IDENTITY_SCOPES.PROJECT, entry.scopeKey).catch(() => null)
+          : null;
+        const canBackfill = Boolean((state && !state.hasContent) || (metadata && metadata.contentHash === entry.contentHash));
+        if (!canBackfill) continue;
+        const localResp = await this.sendSessionIdentityLocalRequest(
+          `identity-sync-backfill-${randomUUID()}`,
+          { op: 'get', scope: SESSION_IDENTITY_SCOPES.PROJECT, scopeKey: entry.scopeKey },
+          SESSION_IDENTITY_LOCAL_RPC_TIMEOUT_MS,
+        ).catch(() => null);
+        if (!localResp || localResp.status !== 'ok' || typeof localResp.content !== 'string' || !localResp.content.trim()) {
+          continue;
+        }
+        const { content, truncated } = truncateSessionIdentityForSync(localResp.content, SESSION_IDENTITY_SCOPES.PROJECT);
+        if (!content) continue;
+        const backfilledHash = createHash('sha256').update(content, 'utf8').digest('hex');
+        const casOutcome = await WsBridge.withProjectIdentityDbMutation(userId, entry.scopeKey, async () => {
+          const opSeq = WsBridge.nextProjectIdentityOpSeq(userId, entry.scopeKey);
+          const row = await backfillSessionIdentityProfileIfNull(db, {
+            userId,
+            scope: SESSION_IDENTITY_SCOPES.PROJECT,
+            scopeKey: entry.scopeKey,
+            content,
+            contentHash: backfilledHash,
+            source: 'mcp',
+          });
+          if (!row) {
+            WsBridge.markProjectIdentityValidOp(userId, entry.scopeKey, opSeq);
+            return null;
+          }
+          await upsertSessionIdentityMetadata(db, {
+            userId,
+            scope: SESSION_IDENTITY_SCOPES.PROJECT,
+            scopeKey: entry.scopeKey,
+            contentHash: row.contentHash,
+            contentLength: sessionIdentityContentLength(row.content),
+            source: row.source,
+            sourceFile: row.sourceFile,
+          }).catch(() => {});
+          const committedSeq = WsBridge.commitProjectIdentityMutation(userId, entry.scopeKey, opSeq);
+          return { row, committedSeq };
+        });
+        if (casOutcome) {
+          const excludeServerId = truncated ? undefined : this.serverId;
+          await emitSessionIdentityNotify(db, {
+            userId,
+            scope: SESSION_IDENTITY_SCOPES.PROJECT,
+            scopeKey: entry.scopeKey,
+            revision: casOutcome.row.revision,
+            deleted: false,
+            contentHash: casOutcome.row.contentHash,
+            ...(excludeServerId ? { excludeServerId } : {}),
+          }).catch(() => {});
+          WsBridge.pushProjectIdentityToLocalDaemons({
+            userId,
+            scopeKey: entry.scopeKey,
+            deleted: false,
+            content: casOutcome.row.content,
+            contentHash: casOutcome.row.contentHash,
+            revision: casOutcome.row.revision,
+            updatedAt: casOutcome.row.updatedAt,
+            excludeServerId,
+            expectedCommittedSeq: casOutcome.committedSeq,
+          });
+        } else {
+          // A concurrent server write landed first -- push the authoritative newer row back to this daemon.
+          const latest = await getServerSessionIdentityProfileState(db, userId, SESSION_IDENTITY_SCOPES.PROJECT, entry.scopeKey);
+          if (latest && latest.hasContent) {
+            const latestTrunc = truncateSessionIdentityForSync(latest.profile.content, SESSION_IDENTITY_SCOPES.PROJECT);
+            if (latestTrunc.content) {
+              const latestHash = latestTrunc.truncated
+                ? createHash('sha256').update(latestTrunc.content, 'utf8').digest('hex')
+                : latest.profile.contentHash;
+              this.sendSessionIdentityProjectPush({
+                scopeKey: entry.scopeKey,
+                deleted: false,
+                content: latestTrunc.content,
+                contentHash: latestHash,
+                revision: latest.profile.revision,
+                updatedAt: latest.profile.updatedAt,
+              }, true);
+            }
+          }
+        }
+      } catch (error) {
+        logger.warn({ err: error, serverId: this.serverId, scopeKey: entry.scopeKey }, 'project identity sync request item failed');
+      }
     }
   }
 
@@ -22178,6 +22660,21 @@ export class WsBridge {
     if (sub) return sub;
     const parent = this.activeSubSessions.get(sessionName)?.parentSession;
     return (parent && this.mainIdentityProjectKeys.get(parent)) || null;
+  }
+
+  resolveSessionIdentityProjectInfo(sessionName: string): { scopeKey: string; isCanonical: boolean } | null {
+    const mainCanonical = this.mainCanonicalProjectKeys.get(sessionName);
+    if (mainCanonical) return { scopeKey: mainCanonical, isCanonical: true };
+    const subCanonical = this.subCanonicalProjectKeys.get(sessionName);
+    if (subCanonical) return { scopeKey: subCanonical, isCanonical: true };
+    const parent = this.activeSubSessions.get(sessionName)?.parentSession;
+    if (parent) {
+      const parentCanonical = this.mainCanonicalProjectKeys.get(parent);
+      if (parentCanonical) return { scopeKey: parentCanonical, isCanonical: true };
+    }
+    const fallback = this.resolveSessionIdentityProjectKey(sessionName);
+    if (!fallback) return null;
+    return { scopeKey: fallback, isCanonical: isCanonicalProjectIdentityKey(fallback) };
   }
 
   hasDaemonCapability(capability: string, _now = Date.now()): boolean {

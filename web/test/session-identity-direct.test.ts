@@ -295,4 +295,91 @@ describe('clearSessionIdentityProfileDirectFirst', () => {
     expect(result).toBe(true);
     expect(clearSessionIdentityProfileMock).toHaveBeenCalledWith('project', 'p', context);
   });
+
+  it('bypasses direct-file-transfer lease for canonical cross-device PROJECT and localOnly overrides', async () => {
+    const context = makeContext();
+    const ws = makeWs(() => ({ scopeKey: 'github.com/im4codes/imcodes' }));
+
+    fetchSessionIdentityProfileMock.mockResolvedValue({
+      scope: 'project',
+      scopeKey: 'github.com/im4codes/imcodes',
+      source: 'web',
+      content: 'cloud canonical rule',
+      contentHash: 'h-cloud',
+      revision: 3,
+      updatedAt: 100,
+    });
+    const fetched = await fetchSessionIdentityProfileDirectFirst(
+      'project',
+      'github.com/im4codes/imcodes',
+      context,
+      ws as never,
+    );
+    expect(fetched?.content).toBe('cloud canonical rule');
+    expect(getSessionIdentityDirectMock).not.toHaveBeenCalled();
+    expect(fetchSessionIdentityProfileMock).toHaveBeenCalledWith(
+      'project',
+      'github.com/im4codes/imcodes',
+      context,
+    );
+
+    saveSessionIdentityProfileMock.mockResolvedValue({
+      scope: 'project',
+      scopeKey: 'github.com/im4codes/imcodes',
+      source: 'web',
+      content: 'updated cloud rule',
+      contentHash: 'h-cloud-2',
+      revision: 4,
+      updatedAt: 200,
+    });
+    await saveSessionIdentityProfileDirectFirst({
+      scope: 'project',
+      scopeKey: 'github.com/im4codes/imcodes',
+      content: 'updated cloud rule',
+    }, context, ws as never);
+    expect(setSessionIdentityDirectMock).not.toHaveBeenCalled();
+
+    // localOnly overrides also go through HTTP with localOnly: true
+    fetchSessionIdentityProfileMock.mockResolvedValueOnce(null);
+    await fetchSessionIdentityProfileDirectFirst(
+      'project',
+      'github.com/im4codes/imcodes',
+      context,
+      ws as never,
+      true,
+    );
+    expect(fetchSessionIdentityProfileMock).toHaveBeenLastCalledWith(
+      'project',
+      'github.com/im4codes/imcodes',
+      context,
+      true,
+    );
+    expect(getSessionIdentityDirectMock).not.toHaveBeenCalled();
+
+    saveSessionIdentityProfileMock.mockResolvedValueOnce({
+      scope: 'project',
+      scopeKey: 'local:srv:github.com/im4codes/imcodes',
+      source: 'web',
+      content: 'local-only override',
+      contentHash: 'h-local',
+      revision: 1,
+      updatedAt: 300,
+    });
+    await saveSessionIdentityProfileDirectFirst({
+      scope: 'project',
+      scopeKey: 'github.com/im4codes/imcodes',
+      content: 'local-only override',
+      localOnly: true,
+    }, context, ws as never);
+    expect(saveSessionIdentityProfileMock).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        scope: 'project',
+        scopeKey: 'github.com/im4codes/imcodes',
+        content: 'local-only override',
+        localOnly: true,
+      }),
+      context,
+    );
+    expect(setSessionIdentityDirectMock).not.toHaveBeenCalled();
+  });
 });
