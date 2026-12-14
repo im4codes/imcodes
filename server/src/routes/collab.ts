@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
 import { Hono, type Context } from 'hono';
 import type { Database } from '../db/client.js';
@@ -8,6 +9,7 @@ import {
   canUserAccessCollabTask,
   listAuthorizedCollabServersForUser,
   loadAuthorizedCollabQuotaObservations,
+  loadDirectViewerDowngradedSessions,
   resolveCollabCallerContext,
   resolveCollabIneligibleRefError,
   resolveCollabServerAccess,
@@ -21,6 +23,7 @@ import { resolveEffectiveShareCoverage } from '../db/tab-sharing.js';
 import { buildHttpSharedActor } from '../share/http-shared-actor.js';
 import {
   issueSharedMachineAuthorityForSession,
+  readSessionBinding,
   revokeTurnAuthorityGrantByToken,
 } from '../share/shared-machine-authority.js';
 import { resolveEffectivePresenceState } from '../util/presence-route.js';
@@ -29,8 +32,13 @@ import { WsBridge } from '../ws/bridge.js';
 import {
   cancelPendingCollabHistory,
   registerPendingCollabHistory,
+  type CollabHistoryRpcResult,
 } from '../ws/collab-history-registry.js';
-import { daemonPodRebalancer, setDefaultCollabNotifyHandler } from '../ws/daemon-pod-rebalance.js';
+import {
+  daemonPodRebalancer,
+  setDefaultCollabNotifyHandler,
+  setDefaultCollabRpcHandler,
+} from '../ws/daemon-pod-rebalance.js';
 import { askOwnedDaemon } from './owned-daemon-request.js';
 import {
   parseTaskAuditHistoryJson,
@@ -47,7 +55,6 @@ import {
   SHARED_MACHINE_AUTHORITY_FIELD,
   SHARED_MACHINE_AUTHORITY_HEADER,
   TURN_AUTHORITY_INVALIDATED_REASON,
-  TURN_AUTHORITY_REVOKE_CAPABILITY_V1,
 } from '../../../shared/shared-machine-authority.js';
 import {
   isGlobalTaskAttentionNeeded,
@@ -72,8 +79,10 @@ import {
   COLLAB_ERRORS,
   COLLAB_LIMITS,
   COLLAB_MESSAGE_STATUS,
+  COLLAB_PARTICIPANT_INBOUND_CAPABILITY_V1,
   COLLAB_SEND_OUTCOMES,
   COLLAB_WS_MSG,
+  type CollabRpcNotifyPayload,
   buildCollabCallerProjectKeys,
   buildCollabServerQuotaSummary,
   buildCollabTaskP0Trend,
@@ -252,7 +261,7 @@ async function assertCollabDaemonActive(
 }
 
 async function resolveServerOnline(server: CollabServerRow, now: number): Promise<boolean> {
-  if (WsBridge.get(server.id).isDaemonConnected()) {
+  if (getBridgeForPod(server.id).isDaemonConnected()) {
     return true;
   }
   const presence = await resolveEffectivePresenceState({
@@ -357,7 +366,11 @@ async function resolveCollabTargetServerInput(
         message: 'targetServer does not match targetServerId',
       };
     }
-    if (spec.stickyQueryServerId && spec.stickyQueryServerId !== server.id) {
+    if (
+      spec.stickyQueryServerId
+      && spec.stickyQueryServerId !== server.id
+      && spec.stickyQueryServerId !== sourceServerId
+    ) {
       return {
         ok: false,
         status: 400,
@@ -382,6 +395,7 @@ async function resolveCollabTargetServerInput(
   const server = targetResult.server;
   if (
     spec.stickyQueryServerId
+    && spec.stickyQueryServerId !== sourceServerId
     && spec.stickyQueryServerId !== server.id
     && spec.stickyQueryServerId.trim().toLowerCase() !== server.name.trim().toLowerCase()
   ) {
@@ -562,40 +576,30 @@ async function verifyPersistedRowDeliveryEligibility(
   };
 }
 
-/**
- * Build outbound WS / HTTP-pending payload for `row`.
- * When `row.user_id !== targetServer.user_id` (cross-account delivery), fails closed unless
- * the live target daemon advertises `TURN_AUTHORITY_REVOKE_CAPABILITY_V1` and a fresh runtime
- * participant turn grant (`trg_...`) can be minted and atomically bound to the live generation.
- */
-async function prepareCollabDeliverPayload(
-  db: Database,
-  row: CollabMessageRow,
-  eligibility: Extract<PersistedRowEligibility, { ok: true }>,
-  bridge: ReturnType<typeof WsBridge.get> | null,
-  signingKey: string | undefined,
-  now: number,
-  expectedGeneration?: number,
-): Promise<{ ok: true; payload: CollabDeliverPayload } | { ok: false; reason: string }> {
-  const basePayload = rowToCollabDeliverPayload(row);
-  if (row.user_id === eligibility.targetServer.user_id) {
-    return { ok: true, payload: basePayload };
-  }
-
-  const supportsTurnAuthority = Boolean(
+function supportsTargetParticipantInbound(bridge: ReturnType<typeof WsBridge.get> | null): boolean {
+  return Boolean(
     bridge
     && bridge.isDaemonConnected()
     && typeof bridge.hasDaemonCapability === 'function'
-    && bridge.hasDaemonCapability(TURN_AUTHORITY_REVOKE_CAPABILITY_V1),
+    && bridge.hasDaemonCapability(COLLAB_PARTICIPANT_INBOUND_CAPABILITY_V1),
   );
-  if (!bridge || !supportsTurnAuthority) {
-    return { ok: false, reason: 'target_lacks_turn_authority_capability' };
-  }
-  const deliveryGen = expectedGeneration ?? bridge.daemonConnectionGeneration();
-  if (bridge.daemonConnectionGeneration() !== deliveryGen) {
-    return { ok: false, reason: 'daemon_generation_changed' };
-  }
+}
 
+async function resolveCollabCrossAccountBinding(
+  db: Database,
+  row: CollabMessageRow,
+  eligibility: Extract<PersistedRowEligibility, { ok: true }>,
+  now: number,
+): Promise<
+  | {
+      ok: true;
+      sharedActor: SharedActorEnvelope;
+      shareTarget: ShareTarget;
+      accessOrigin: 'share' | 'server-member';
+      actionId: string;
+    }
+  | { ok: false; reason: string }
+> {
   let coverage: EffectiveCoverage;
   let shareTarget: ShareTarget;
   let origin: SharedActorEnvelope['origin'];
@@ -630,31 +634,49 @@ async function prepareCollabDeliverPayload(
   }
 
   const actionId = `collab-${row.id}`;
-  const [sharedActor, turnAuthority] = await Promise.all([
-    buildHttpSharedActor(db, {
-      userId: row.user_id,
-      coverage,
-      actionId,
-      now,
-      origin,
-    }),
-    issueSharedMachineAuthorityForSession(db, {
-      actorUserId: row.user_id,
-      sourceServerId: eligibility.targetServer.id,
-      sessionName: row.to_session,
-      shareTarget,
-      actionId,
-      signingKey,
-      now,
-      accessOrigin,
-      shouldCommit: () => bridge.isDaemonConnected() && bridge.daemonConnectionGeneration() === deliveryGen,
-    }),
-  ]);
-  if (!turnAuthority) {
-    return { ok: false, reason: 'turn_authority_mint_failed' };
+  const sharedActor = await buildHttpSharedActor(db, {
+    userId: row.user_id,
+    coverage,
+    actionId,
+    now,
+    origin,
+  });
+  return { ok: true, sharedActor, shareTarget, accessOrigin, actionId };
+}
+
+/**
+ * Build outbound WS / HTTP-pending payload for `row`.
+ * Cross-account delivery is gated on `COLLAB_PARTICIPANT_INBOUND_CAPABILITY_V1` and carries
+ * `requiresParticipantTurn: true` + `sharedActor`, deferring actual `trg_` minting to
+ * per-turn redemption (`POST /messages/:messageId/redeem`) so bulk pending pages or ACK-loss
+ * redeliveries never revoke an already-queued or running turn's active authority.
+ */
+async function prepareCollabDeliverPayload(
+  db: Database,
+  row: CollabMessageRow,
+  eligibility: Extract<PersistedRowEligibility, { ok: true }>,
+  bridge: ReturnType<typeof WsBridge.get> | null,
+  now: number,
+  expectedGeneration?: number,
+): Promise<{ ok: true; payload: CollabDeliverPayload } | { ok: false; reason: string }> {
+  const basePayload = rowToCollabDeliverPayload(row);
+  if (row.user_id === eligibility.targetServer.user_id) {
+    return { ok: true, payload: basePayload };
+  }
+
+  if (!bridge || !supportsTargetParticipantInbound(bridge)) {
+    return { ok: false, reason: 'target_lacks_participant_inbound_capability' };
+  }
+  const deliveryGen = expectedGeneration ?? bridge.daemonConnectionGeneration();
+  if (bridge.daemonConnectionGeneration() !== deliveryGen) {
+    return { ok: false, reason: 'daemon_generation_changed' };
+  }
+
+  const binding = await resolveCollabCrossAccountBinding(db, row, eligibility, now);
+  if (!binding.ok) {
+    return binding;
   }
   if (!bridge.isDaemonConnected() || bridge.daemonConnectionGeneration() !== deliveryGen) {
-    revokeTurnAuthorityGrantByToken(eligibility.targetServer.id, turnAuthority);
     return { ok: false, reason: 'daemon_generation_changed' };
   }
 
@@ -662,8 +684,8 @@ async function prepareCollabDeliverPayload(
     ok: true,
     payload: {
       ...basePayload,
-      sharedActor,
-      [SHARED_MACHINE_AUTHORITY_FIELD]: turnAuthority,
+      requiresParticipantTurn: true,
+      sharedActor: binding.sharedActor,
     },
   };
 }
@@ -689,10 +711,19 @@ async function resolveReplyToSessionOnSource(
   fromServerId: string,
   fromSession: string,
   callerProjectKeys: readonly string[],
-  sourceAccess?: CollabAuthorizedServerAccess | null,
-  actingUserId?: string,
+  sourceAccess: CollabAuthorizedServerAccess | null,
+  actingUserId: string,
+  authoritativeRootSession?: string | null,
   now = Date.now(),
 ): Promise<string | null> {
+  if (!sourceAccess || !actingUserId) return null;
+  const viewerDowngrades = (sourceAccess.accessKind === 'server_share' || sourceAccess.accessKind === 'session_share')
+    ? await loadDirectViewerDowngradedSessions(db, fromServerId, actingUserId, now)
+    : undefined;
+  const canUseSession = async (sessionName: string): Promise<boolean> => (
+    canUserAccessCollabSession(db, sourceAccess, actingUserId, sessionName, now, viewerDowngrades)
+  );
+
   const rawSessions = await db.query<CollabSessionRow>(
     `SELECT server_id, name, project_name, project_dir, label, role, agent_type, state
        FROM sessions
@@ -700,10 +731,32 @@ async function resolveReplyToSessionOnSource(
       ORDER BY created_at ASC`,
     [fromServerId],
   );
-  const canUseSession = async (sessionName: string): Promise<boolean> => {
-    if (!sourceAccess || !actingUserId) return true;
-    return canUserAccessCollabSession(db, sourceAccess, actingUserId, sessionName, now);
-  };
+  const eligible: CollabSessionRow[] = [];
+  for (const s of rawSessions) {
+    if (!isEligibleCollabTargetSession({ name: s.name, role: s.role, label: s.label })) continue;
+    if (!await canUseSession(s.name)) continue;
+    eligible.push(s);
+  }
+  const eligibleNames = new Set(eligible.map((s) => s.name));
+
+  // If the caller already holds a verified main/root session from turn authority, prefer it
+  // when replying from that tree or from any sub-session under that tree.
+  const trimmedAuthRoot = typeof authoritativeRootSession === 'string' ? authoritativeRootSession.trim() : '';
+  if (
+    trimmedAuthRoot
+    && isEligibleCollabTargetSession({ name: trimmedAuthRoot })
+    && (fromSession === trimmedAuthRoot || /^deck_sub_/u.test(fromSession))
+    && (eligibleNames.has(trimmedAuthRoot) || await canUseSession(trimmedAuthRoot))
+  ) {
+    if (!/^deck_sub_/u.test(fromSession)) {
+      return trimmedAuthRoot;
+    }
+    const subBinding = await readSessionBinding(db, fromServerId, fromSession);
+    if (!subBinding?.rootSessionName || subBinding.rootSessionName === trimmedAuthRoot) {
+      return trimmedAuthRoot;
+    }
+  }
+
   const exactSession = rawSessions.find((s) => s.name === fromSession);
   if (exactSession) {
     if (
@@ -724,25 +777,15 @@ async function resolveReplyToSessionOnSource(
     return fromSession;
   }
 
-  const eligible: CollabSessionRow[] = [];
-  for (const s of rawSessions) {
-    if (!isEligibleCollabTargetSession({ name: s.name, role: s.role, label: s.label })) continue;
-    if (!await canUseSession(s.name)) continue;
-    eligible.push(s);
-  }
   if (eligible.length === 0) return null;
 
-  const subRow = await db.queryOne<{ parent_session?: string | null }>(
-    `SELECT parent_session
-       FROM sub_sessions
-      WHERE server_id = $1
-        AND name = $2
-      LIMIT 1`,
-    [fromServerId, fromSession],
-  );
-  if (subRow?.parent_session) {
-    const parent = eligible.find((s) => s.name === subRow.parent_session);
-    if (parent) return parent.name;
+  if (/^deck_sub_[A-Za-z0-9_-]+$/u.test(fromSession)) {
+    const binding = await readSessionBinding(db, fromServerId, fromSession);
+    const parentCandidate = binding?.rootSessionName ?? binding?.parentSessionName ?? null;
+    if (parentCandidate) {
+      const parent = eligible.find((s) => s.name === parentCandidate);
+      if (parent) return parent.name;
+    }
   }
 
   const effectiveProjectKeys = callerProjectKeys.length > 0
@@ -758,8 +801,239 @@ async function resolveReplyToSessionOnSource(
   return null;
 }
 
+interface CollabPodRuntimeScope {
+  rebalancer: Pick<
+    typeof daemonPodRebalancer,
+    'isPgListening' | 'publishCollabNotify' | 'publishCollabRpcNotify' | 'registerCollabRpcWaiter' | 'cancelCollabRpcWaiter' | 'requestDaemonRebalance'
+  >;
+  getBridge: (serverId: string) => ReturnType<typeof WsBridge.get>;
+  askOwnedDaemonFn?: typeof askOwnedDaemon;
+}
+
+const collabPodScopeAls = new AsyncLocalStorage<CollabPodRuntimeScope>();
+
+export function withCollabPodRuntimeForTests<T>(
+  scope: Partial<CollabPodRuntimeScope>,
+  fn: () => T,
+): T {
+  const full: CollabPodRuntimeScope = {
+    rebalancer: scope.rebalancer ?? daemonPodRebalancer,
+    getBridge: scope.getBridge ?? ((id) => WsBridge.get(id)),
+    askOwnedDaemonFn: scope.askOwnedDaemonFn ?? askOwnedDaemon,
+  };
+  return collabPodScopeAls.run(full, fn);
+}
+
+function getCollabPodRuntime(): CollabPodRuntimeScope {
+  return collabPodScopeAls.getStore() ?? {
+    rebalancer: daemonPodRebalancer,
+    getBridge: (id) => WsBridge.get(id),
+    askOwnedDaemonFn: askOwnedDaemon,
+  };
+}
+
+function getBridgeForPod(serverId: string): ReturnType<typeof WsBridge.get> {
+  return getCollabPodRuntime().getBridge(serverId);
+}
 const DEFAULT_SERVER_DELIVERY_RETRY_DELAYS_MS = [250, 1_000, 3_000, 8_000] as const;
 const DEFAULT_ONLINE_ACK_WATCHDOG_DELAYS_MS = [1_500, 4_000, 10_000] as const;
+
+interface CrossPodTaskRpcRequest {
+  kind: 'task_brief';
+  taskId: string;
+  timeoutMs: number;
+}
+
+interface CrossPodHistoryRpcRequest {
+  kind: 'session_history';
+  sessionName: string;
+  historyKind: 'text' | 'summary' | 'tool';
+  limit: number;
+  userId: string;
+  timeoutMs: number;
+}
+
+type CrossPodCollabRpcRequest = CrossPodTaskRpcRequest | CrossPodHistoryRpcRequest;
+
+type CrossPodTaskRpcPayload = { ok: true; reply: Record<string, unknown> } | { ok: false; error: string };
+type CrossPodHistoryRpcPayload =
+  | CollabHistoryRpcResult
+  | { ok: false; reason: 'abandoned' | 'timeout' | 'offline' };
+
+async function executeLocalTaskBriefRpc(
+  targetServerId: string,
+  taskId: string,
+  timeoutMs: number,
+  askFn: typeof askOwnedDaemon = getCollabPodRuntime().askOwnedDaemonFn ?? askOwnedDaemon,
+): Promise<{ reply: Record<string, unknown> } | { error: string }> {
+  return askFn(
+    targetServerId,
+    {
+      type: TASK_PAIR_BRIEF_MSG.REQUEST,
+      requestId: `collab-task-${randomUUID()}`,
+      taskId,
+    },
+    timeoutMs,
+  );
+}
+
+async function executeLocalSessionHistoryRpc(
+  targetServerId: string,
+  params: {
+    sessionName: string;
+    kind: 'text' | 'summary' | 'tool';
+    limit: number;
+    userId: string;
+  },
+  timeoutMs: number,
+): Promise<CrossPodHistoryRpcPayload> {
+  const bridge = getBridgeForPod(targetServerId);
+  if (!bridge.isDaemonConnected()) {
+    return { ok: false, reason: 'offline' };
+  }
+  const generation = bridge.daemonConnectionGeneration();
+  const correlationId = randomUUID();
+  const pending = registerPendingCollabHistory(targetServerId, correlationId, generation, timeoutMs);
+  const sent = bridge.trySendCollabHistoryRequest(
+    {
+      type: COLLAB_WS_MSG.HISTORY_REQUEST,
+      correlationId,
+      sessionName: params.sessionName,
+      kind: params.kind,
+      limit: params.limit,
+      userId: params.userId,
+    },
+    generation,
+  );
+  if (sent !== 'sent') {
+    cancelPendingCollabHistory(correlationId);
+    return { ok: false, reason: sent === 'offline' ? 'offline' : 'abandoned' };
+  }
+  return pending;
+}
+
+async function executeCrossPodCollabRpc<T>(
+  db: Database,
+  targetServerId: string,
+  request: CrossPodCollabRpcRequest,
+): Promise<{ available: false } | { available: true; completed: true; payload: T } | { available: true; completed: false }> {
+  const runtime = getCollabPodRuntime();
+  if (!runtime.rebalancer.isPgListening()) {
+    return { available: false };
+  }
+  const now = Date.now();
+  const requestId = randomUUID();
+  const expiresAt = now + Math.max(1_000, request.timeoutMs + 5_000);
+  try {
+    await db.execute(
+      `INSERT INTO cross_server_collab_rpc (id, target_server_id, kind, request_json, status, created_at, expires_at)
+       VALUES ($1, $2, $3, $4, 'pending', $5, $6)`,
+      [requestId, targetServerId, request.kind, JSON.stringify(request), now, expiresAt],
+    );
+  } catch (err) {
+    logger.warn({ err, targetServerId, kind: request.kind }, 'Failed inserting cross-pod collab RPC row');
+    return { available: false };
+  }
+
+  const waiter = runtime.rebalancer.registerCollabRpcWaiter(requestId, request.timeoutMs);
+  const published = await runtime.rebalancer.publishCollabRpcNotify(db, {
+    kind: 'req',
+    requestId,
+    targetServerId,
+  }).catch(() => false);
+  if (!published) {
+    runtime.rebalancer.cancelCollabRpcWaiter(requestId);
+    await db.execute('DELETE FROM cross_server_collab_rpc WHERE id = $1', [requestId]).catch(() => {});
+    return { available: false };
+  }
+
+  const completed = await waiter;
+  const deleted = await db.queryOne<{ status: string; response_json: string | null }>(
+    'DELETE FROM cross_server_collab_rpc WHERE id = $1 RETURNING status, response_json',
+    [requestId],
+  ).catch(() => null);
+  void db.execute('DELETE FROM cross_server_collab_rpc WHERE expires_at < $1', [Date.now()]).catch(() => {});
+
+  if (!completed && (!deleted || deleted.status !== 'completed' || !deleted.response_json)) {
+    return { available: true, completed: false };
+  }
+  if (!deleted?.response_json) {
+    return { available: true, completed: false };
+  }
+  try {
+    return { available: true, completed: true, payload: JSON.parse(deleted.response_json) as T };
+  } catch {
+    return { available: true, completed: false };
+  }
+}
+
+export async function handleCollabRpcOnPod(
+  db: Database,
+  notification: CollabRpcNotifyPayload,
+): Promise<void> {
+  if (notification.kind !== 'req' || !notification.targetServerId) return;
+  const bridge = getBridgeForPod(notification.targetServerId);
+  if (!bridge.isDaemonConnected()) return;
+  const now = Date.now();
+  const claimed = await db.queryOne<{
+    id: string;
+    target_server_id: string;
+    kind: string;
+    request_json: string;
+    expires_at: number;
+  }>(
+    `UPDATE cross_server_collab_rpc
+        SET status = 'claimed'
+      WHERE id = $1
+        AND target_server_id = $2
+        AND status = 'pending'
+        AND expires_at > $3
+      RETURNING id, target_server_id, kind, request_json, expires_at`,
+    [notification.requestId, notification.targetServerId, now],
+  );
+  if (!claimed) return;
+
+  let responsePayload: CrossPodTaskRpcPayload | CrossPodHistoryRpcPayload;
+  try {
+    const req = JSON.parse(claimed.request_json) as CrossPodCollabRpcRequest;
+    if (req.kind === 'task_brief') {
+      const res = await executeLocalTaskBriefRpc(
+        claimed.target_server_id,
+        req.taskId,
+        req.timeoutMs,
+      );
+      responsePayload = 'reply' in res ? { ok: true, reply: res.reply } : { ok: false, error: res.error };
+    } else if (req.kind === 'session_history') {
+      responsePayload = await executeLocalSessionHistoryRpc(
+        claimed.target_server_id,
+        {
+          sessionName: req.sessionName,
+          kind: req.historyKind,
+          limit: req.limit,
+          userId: req.userId,
+        },
+        req.timeoutMs,
+      );
+    } else {
+      responsePayload = { ok: false, reason: 'abandoned' };
+    }
+  } catch {
+    responsePayload = { ok: false, reason: 'abandoned' };
+  }
+
+  await db.execute(
+    `UPDATE cross_server_collab_rpc
+        SET status = 'completed',
+            response_json = $2,
+            completed_at = $3
+      WHERE id = $1`,
+    [claimed.id, JSON.stringify(responsePayload), Date.now()],
+  );
+  await getCollabPodRuntime().rebalancer.publishCollabRpcNotify(db, {
+    kind: 'res',
+    requestId: claimed.id,
+  }).catch(() => {});
+}
 let serverDeliveryRetryDelaysOverride: readonly number[] | null = null;
 const pendingServerDeliveryTimers = new Map<string, ReturnType<typeof setTimeout>>();
 
@@ -832,9 +1106,9 @@ async function retryPersistedCollabDelivery(
   }
   if (!eligibility.ok || !('targetServer' in eligibility)) return;
 
-  const localBridge = WsBridge.get(toServerId);
+  const localBridge = getBridgeForPod(toServerId);
   if (localBridge.isDaemonConnected()) {
-    const prepared = await prepareCollabDeliverPayload(db, row, eligibility, localBridge, undefined, now);
+    const prepared = await prepareCollabDeliverPayload(db, row, eligibility, localBridge, now);
     if (!prepared.ok) {
       return;
     }
@@ -860,7 +1134,7 @@ async function retryPersistedCollabDelivery(
     // Target went offline; reconnect drain will deliver when it returns.
     return;
   }
-  const notified = await daemonPodRebalancer.publishCollabNotify(db, {
+  const notified = await getCollabPodRuntime().rebalancer.publishCollabNotify(db, {
     messageId,
     toServerId,
   }).catch((err) => {
@@ -877,7 +1151,7 @@ export async function deliverPendingCollabMessageOnPod(
   toServerId: string,
   now = Date.now(),
 ): Promise<boolean> {
-  const bridge = WsBridge.get(toServerId);
+  const bridge = getBridgeForPod(toServerId);
   if (!bridge.isDaemonConnected()) return false;
   const row = await db.queryOne<CollabMessageRow>(
     `SELECT *
@@ -892,7 +1166,7 @@ export async function deliverPendingCollabMessageOnPod(
   if (!row) return false;
   const eligibility = await verifyPersistedRowDeliveryEligibility(db, row, now);
   if (!eligibility.ok) return false;
-  const prepared = await prepareCollabDeliverPayload(db, row, eligibility, bridge, undefined, now);
+  const prepared = await prepareCollabDeliverPayload(db, row, eligibility, bridge, now);
   if (!prepared.ok) return false;
   const sent = trySendCollabDeliverWithRollback(bridge, toServerId, prepared.payload);
   if (sent) {
@@ -945,7 +1219,7 @@ export async function drainPendingCollabMessagesForServer(
 ): Promise<number> {
   const useWallClock = now === undefined;
   const effectiveNow = now ?? Date.now();
-  const bridge = WsBridge.get(serverId);
+  const bridge = getBridgeForPod(serverId);
   if (!bridge.isDaemonConnected()) return 0;
   const serverRow = await db.queryOne<CollabServerRow>(
     `SELECT id, node_id, user_id, name, node_role, revoked_at, status, last_heartbeat_at
@@ -973,7 +1247,6 @@ export async function drainPendingCollabMessagesForServer(
         row,
         eligibility,
         bridge,
-        undefined,
         effectiveNow,
         expectedGeneration,
       );
@@ -995,7 +1268,7 @@ export async function drainPendingCollabMessagesForServer(
     if (!pendingServerDeliveryTimers.has(continuationKey)) {
       const timer = setTimeout(() => {
         pendingServerDeliveryTimers.delete(continuationKey);
-        if (!WsBridge.get(serverId).isDaemonConnected()) return;
+        if (!getBridgeForPod(serverId).isDaemonConnected()) return;
         void drainPendingCollabMessagesForServer(
           db,
           serverId,
@@ -1082,10 +1355,13 @@ collabRoutes.get('/targets', async (c) => {
   const effectiveMatchKeys = explicitKeys.length > 0 ? explicitKeys : callerKeys;
   const filterDisplayProject = explicitProject ?? callerProject ?? (callerKeys[0] ?? null);
 
-  const selfAccessResult = await resolveCollabServerAccess(c.env.DB, sourceServer.id, actingUserId, now);
-  const selfObservations = selfAccessResult.ok
-    ? await loadAuthorizedCollabQuotaObservations(c.env.DB, selfAccessResult.access, actingUserId, undefined, now)
-    : [];
+  const selfObservations = await loadAuthorizedCollabQuotaObservations(
+    c.env.DB,
+    caller.sourceAccess,
+    actingUserId,
+    undefined,
+    now,
+  );
   const selfServer: CollabSelfServerSummary = {
     serverId: sourceServer.id,
     serverName: sourceServer.name,
@@ -1119,10 +1395,13 @@ collabRoutes.get('/targets', async (c) => {
         ORDER BY created_at ASC`,
       [server.id],
     );
+    const viewerDowngrades = (access.accessKind === 'server_share' || access.accessKind === 'session_share')
+      ? await loadDirectViewerDowngradedSessions(c.env.DB, server.id, actingUserId, now)
+      : undefined;
     const sessions: CollabTargetSession[] = [];
     for (const s of rawSessions) {
       if (!isEligibleCollabTargetSession({ name: s.name, role: s.role, label: s.label })) continue;
-      if (!await canUserAccessCollabSession(c.env.DB, access, actingUserId, s.name, now)) continue;
+      if (!await canUserAccessCollabSession(c.env.DB, access, actingUserId, s.name, now, viewerDowngrades)) continue;
       const matchesProject = effectiveMatchKeys.length > 0
         ? doesSessionMatchProject({ projectName: s.project_name, projectDir: s.project_dir }, effectiveMatchKeys)
         : false;
@@ -1148,7 +1427,14 @@ collabRoutes.get('/targets', async (c) => {
     }
     if (filterByProject && sessions.length === 0) continue;
 
-    const serverObservations = await loadAuthorizedCollabQuotaObservations(c.env.DB, access, actingUserId, rawSessions, now);
+    const serverObservations = await loadAuthorizedCollabQuotaObservations(
+      c.env.DB,
+      access,
+      actingUserId,
+      rawSessions,
+      now,
+      viewerDowngrades,
+    );
     out.push({
       serverId: server.id,
       serverName: server.name,
@@ -1528,6 +1814,7 @@ function buildLiveCollabTaskDetail(input: {
 async function resolveAuthorizedTaskServerInput(
   db: Database,
   actingUserId: string,
+  sourceServerId: string,
   spec: {
     targetServerId: string | null;
     serverRef: string | null;
@@ -1560,7 +1847,11 @@ async function resolveAuthorizedTaskServerInput(
         message: 'server does not match targetServerId',
       };
     }
-    if (spec.stickyQueryServerId && spec.stickyQueryServerId !== server.id) {
+    if (
+      spec.stickyQueryServerId
+      && spec.stickyQueryServerId !== server.id
+      && spec.stickyQueryServerId !== sourceServerId
+    ) {
       return {
         ok: false,
         status: 400,
@@ -1604,6 +1895,7 @@ async function resolveAuthorizedTaskServerInput(
   const server = chosen.server;
   if (
     spec.stickyQueryServerId
+    && spec.stickyQueryServerId !== sourceServerId
     && spec.stickyQueryServerId !== server.id
     && spec.stickyQueryServerId.trim().toLowerCase() !== server.name.trim().toLowerCase()
   ) {
@@ -1717,13 +2009,32 @@ collabRoutes.get('/tasks', async (c) => {
     [serverIds],
   );
 
+  const viewerDowngradesByServer = new Map<string, Set<string>>();
+  await Promise.all(
+    authorizedAccessList
+      .filter((entry) => entry.accessKind === 'server_share' || entry.accessKind === 'session_share')
+      .map(async (entry) => {
+        viewerDowngradesByServer.set(
+          entry.server.id,
+          await loadDirectViewerDowngradedSessions(c.env.DB, entry.server.id, actingUserId, now),
+        );
+      }),
+  );
+
   const tasks: CollabTaskSummary[] = [];
   for (const row of taskRows) {
     const access = accessById.get(row.server_id);
     if (!access) continue;
     const isTerminal = row.is_terminal === true || row.is_terminal === 1;
     if (taskStatus === 'open' && isTerminal) continue;
-    if (!await canUserAccessCollabTask(c.env.DB, access, actingUserId, row.brain_session, now)) continue;
+    if (!await canUserAccessCollabTask(
+      c.env.DB,
+      access,
+      actingUserId,
+      row.brain_session,
+      now,
+      viewerDowngradesByServer.get(row.server_id),
+    )) continue;
 
     const sessionKey = `${row.server_id}\0${row.brain_session}`;
     const projectDir = dirByServerSession.get(sessionKey) ?? '';
@@ -1791,6 +2102,7 @@ collabRoutes.get('/task', async (c) => {
     const resolved = await resolveAuthorizedTaskServerInput(
       c.env.DB,
       actingUserId,
+      serverId,
       { targetServerId, serverRef, stickyQueryServerId },
       now,
     );
@@ -1892,49 +2204,66 @@ collabRoutes.get('/task', async (c) => {
   const online = await resolveServerOnline(targetServer, now);
   const isSelf = targetServer.id === serverId;
 
-  const bridge = WsBridge.get(targetServer.id);
-  if (!bridge.isDaemonConnected()) {
-    const needsPodReroute = online && stickyQueryServerId !== targetServer.id;
-    const routingHint: CollabRoutingHint | undefined = needsPodReroute
-      ? { serverId: targetServer.id, serverName: targetServer.name }
-      : undefined;
-    if (!needsPodReroute) {
-      daemonPodRebalancer.requestDaemonRebalance(targetServer.id, c.env.DB);
-    }
-    if (preloadedDbRow) {
-      return c.json({
-        ok: true,
-        ...(routingHint ? { routingHint } : {}),
-        task: buildOfflineCollabTaskDetail({
-          row: preloadedDbRow,
-          server: targetServer,
-          online,
-          isSelf,
-          liveBrainLabel: liveBrainSession?.label ?? null,
-          liveBrainProject: liveBrainSession?.project_name ?? null,
-          fallbackReason: needsPodReroute ? 'pod_reroute_required' : 'target_offline',
-        }),
-      });
-    }
-    return c.json(
-      {
-        error: COLLAB_ERRORS.TARGET_OFFLINE,
-        message: `Target server "${targetServer.name}" is offline`,
-        ...(routingHint ? { routingHint } : {}),
-      },
-      503,
-    );
-  }
+  const timeoutMs = collabTaskDetailTimeoutMsOverride ?? COLLAB_LIMITS.TASK_DETAIL_RPC_TIMEOUT_MS;
+  const bridge = getBridgeForPod(targetServer.id);
+  let answer: { reply: Record<string, unknown> } | { error: string };
 
-  const answer = await askOwnedDaemon(
-    targetServer.id,
-    {
-      type: TASK_PAIR_BRIEF_MSG.REQUEST,
-      requestId: `collab-task-${randomUUID()}`,
-      taskId,
-    },
-    collabTaskDetailTimeoutMsOverride ?? COLLAB_LIMITS.TASK_DETAIL_RPC_TIMEOUT_MS,
-  );
+  if (bridge.isDaemonConnected()) {
+    answer = await executeLocalTaskBriefRpc(targetServer.id, taskId, timeoutMs);
+  } else {
+    let crossPodAttempted = false;
+    let crossPodAnswer: { reply: Record<string, unknown> } | { error: string } | null = null;
+    if (online) {
+      const forwarded = await executeCrossPodCollabRpc<CrossPodTaskRpcPayload>(c.env.DB, targetServer.id, {
+        kind: 'task_brief',
+        taskId,
+        timeoutMs,
+      });
+      if (forwarded.available) {
+        crossPodAttempted = true;
+        if (forwarded.completed) {
+          crossPodAnswer = forwarded.payload.ok
+            ? { reply: forwarded.payload.reply }
+            : { error: forwarded.payload.error };
+        } else {
+          crossPodAnswer = { error: TASK_PAIR_BRIEF_ERROR.TIMEOUT };
+        }
+      }
+    }
+    if (!crossPodAttempted || !crossPodAnswer) {
+      const needsPodReroute = online && !caller.hasAuthorityToken && stickyQueryServerId !== targetServer.id;
+      const routingHint: CollabRoutingHint | undefined = needsPodReroute
+        ? { serverId: targetServer.id, serverName: targetServer.name }
+        : undefined;
+      if (!needsPodReroute) {
+        getCollabPodRuntime().rebalancer.requestDaemonRebalance(targetServer.id, c.env.DB);
+      }
+      if (preloadedDbRow) {
+        return c.json({
+          ok: true,
+          ...(routingHint ? { routingHint } : {}),
+          task: buildOfflineCollabTaskDetail({
+            row: preloadedDbRow,
+            server: targetServer,
+            online,
+            isSelf,
+            liveBrainLabel: liveBrainSession?.label ?? null,
+            liveBrainProject: liveBrainSession?.project_name ?? null,
+            fallbackReason: needsPodReroute ? 'pod_reroute_required' : 'target_offline',
+          }),
+        });
+      }
+      return c.json(
+        {
+          error: COLLAB_ERRORS.TARGET_OFFLINE,
+          message: `Target server "${targetServer.name}" is offline`,
+          ...(routingHint ? { routingHint } : {}),
+        },
+        503,
+      );
+    }
+    answer = crossPodAnswer;
+  }
 
   // Re-verify caller authority, target access, and session access after async RPC wait
   // so mid-flight revocations, downgrades, or turn-authority invalidations fail closed.
@@ -2131,41 +2460,49 @@ collabRoutes.get('/session-history', async (c) => {
   }
   const resolvedSession = sessionResult.session;
 
-  const bridge = WsBridge.get(targetServer.id);
-  if (!bridge.isDaemonConnected()) {
-    daemonPodRebalancer.requestDaemonRebalance(targetServer.id, c.env.DB);
-    return c.json(
-      { error: COLLAB_ERRORS.TARGET_OFFLINE, message: `Target server "${targetServer.name}" is offline` },
-      503,
-    );
-  }
-
-  const generation = bridge.daemonConnectionGeneration();
-  const correlationId = randomUUID();
   const timeoutMs = collabHistoryTimeoutMsOverride ?? COLLAB_LIMITS.HISTORY_RPC_TIMEOUT_MS;
-  const pending = registerPendingCollabHistory(targetServer.id, correlationId, generation, timeoutMs);
-  const sent = bridge.trySendCollabHistoryRequest(
-    {
-      type: COLLAB_WS_MSG.HISTORY_REQUEST,
-      correlationId,
-      sessionName: resolvedSession.name,
-      kind,
-      limit,
-      userId: actingUserId,
-    },
-    generation,
-  );
-  if (sent !== 'sent') {
-    cancelPendingCollabHistory(correlationId);
-    if (sent === 'offline') daemonPodRebalancer.requestDaemonRebalance(targetServer.id, c.env.DB);
-    return c.json(
-      { error: COLLAB_ERRORS.TARGET_OFFLINE, message: `Target server "${targetServer.name}" is unavailable` },
-      503,
+  const bridge = getBridgeForPod(targetServer.id);
+  let waitResult: CrossPodHistoryRpcPayload;
+  if (bridge.isDaemonConnected()) {
+    waitResult = await executeLocalSessionHistoryRpc(
+      targetServer.id,
+      { sessionName: resolvedSession.name, kind, limit, userId: actingUserId },
+      timeoutMs,
     );
+  } else {
+    const online = await resolveServerOnline(targetServer, now);
+    let forwardedResult: CrossPodHistoryRpcPayload | null = null;
+    if (online) {
+      const forwarded = await executeCrossPodCollabRpc<CrossPodHistoryRpcPayload>(c.env.DB, targetServer.id, {
+        kind: 'session_history',
+        sessionName: resolvedSession.name,
+        historyKind: kind,
+        limit,
+        userId: actingUserId,
+        timeoutMs,
+      });
+      if (forwarded.available) {
+        forwardedResult = forwarded.completed ? forwarded.payload : { ok: false, reason: 'timeout' };
+      }
+    }
+    if (!forwardedResult) {
+      getCollabPodRuntime().rebalancer.requestDaemonRebalance(targetServer.id, c.env.DB);
+      return c.json(
+        { error: COLLAB_ERRORS.TARGET_OFFLINE, message: `Target server "${targetServer.name}" is offline` },
+        503,
+      );
+    }
+    waitResult = forwardedResult;
   }
 
-  const waitResult = await pending;
   if (!waitResult.ok) {
+    if (waitResult.reason === 'offline') {
+      getCollabPodRuntime().rebalancer.requestDaemonRebalance(targetServer.id, c.env.DB);
+      return c.json(
+        { error: COLLAB_ERRORS.TARGET_OFFLINE, message: `Target server "${targetServer.name}" is unavailable` },
+        503,
+      );
+    }
     if (waitResult.reason === 'abandoned') {
       return c.json(
         { error: COLLAB_ERRORS.TARGET_OFFLINE, message: `Target server "${targetServer.name}" disconnected during history request` },
@@ -2292,10 +2629,43 @@ collabRoutes.post('/messages', async (c) => {
     );
   }
 
-  const fromSession = parseQueryString(
+  const rawFromSession = parseQueryString(
     typeof body.fromSession === 'string' ? body.fromSession : undefined,
     COLLAB_LIMITS.MAX_SESSION_CHARS,
-  ) ?? 'daemon';
+  );
+  if ((caller.hasAuthorityToken && caller.authoritativeRootSession) || caller.sourceAccess.accessKind === 'session_share') {
+    const sessionToVerify = rawFromSession ?? caller.authoritativeRootSession ?? '';
+    if (!sessionToVerify) {
+      return c.json(
+        { error: COLLAB_ERRORS.PARTICIPANT_FORBIDDEN, message: 'Source session is required for shared source access' },
+        403,
+      );
+    }
+    let effectiveFromRoot = sessionToVerify;
+    if (/^deck_sub_[A-Za-z0-9_-]+$/u.test(sessionToVerify)) {
+      const subBinding = await readSessionBinding(c.env.DB, serverId, sessionToVerify);
+      if (!subBinding?.rootSessionName) {
+        return c.json(
+          { error: COLLAB_ERRORS.PARTICIPANT_FORBIDDEN, message: 'Source sub-session is unknown or closed' },
+          403,
+        );
+      }
+      effectiveFromRoot = subBinding.rootSessionName;
+    }
+    if (caller.authoritativeRootSession && effectiveFromRoot !== caller.authoritativeRootSession) {
+      return c.json(
+        { error: COLLAB_ERRORS.PARTICIPANT_FORBIDDEN, message: 'Source session does not match active turn authority' },
+        403,
+      );
+    }
+    if (!await canUserAccessCollabSession(c.env.DB, caller.sourceAccess, actingUserId, effectiveFromRoot, now)) {
+      return c.json(
+        { error: COLLAB_ERRORS.PARTICIPANT_FORBIDDEN, message: 'Caller lacks permission on source session' },
+        403,
+      );
+    }
+  }
+  const fromSession = rawFromSession ?? 'daemon';
   const fromProject = parseQueryString(
     typeof body.fromProject === 'string' ? body.fromProject : undefined,
     COLLAB_LIMITS.MAX_PROJECT_CHARS,
@@ -2363,7 +2733,6 @@ collabRoutes.post('/messages', async (c) => {
   }
   const resolvedSession = sessionResult.session;
 
-  const sourceAccessResult = await resolveCollabServerAccess(c.env.DB, serverId, actingUserId, now);
   const toProject = normalizeCollabProjectName(resolvedSession.project_name)
     ? resolvedSession.project_name.trim()
     : (requestedProject ?? '');
@@ -2372,8 +2741,9 @@ collabRoutes.post('/messages', async (c) => {
     serverId,
     fromSession,
     callerProjectKeys,
-    sourceAccessResult.ok ? sourceAccessResult.access : null,
+    caller.sourceAccess,
     actingUserId,
+    caller.authoritativeRootSession,
     now,
   );
   const messageId = randomUUID();
@@ -2487,14 +2857,13 @@ collabRoutes.post('/messages', async (c) => {
       }
       dispatched = false;
     } else {
-      const localBridge = WsBridge.get(persistedRow.to_server_id);
+      const localBridge = getBridgeForPod(persistedRow.to_server_id);
       if (localBridge.isDaemonConnected()) {
         const prepared = await prepareCollabDeliverPayload(
           c.env.DB,
           persistedRow,
           eligibility,
           localBridge,
-          c.env.JWT_SIGNING_KEY,
           now,
         );
         if (prepared.ok) {
@@ -2509,7 +2878,7 @@ collabRoutes.post('/messages', async (c) => {
         }
       } else {
         const online = await resolveServerOnline(eligibility.targetServer, now);
-        const notified = await daemonPodRebalancer.publishCollabNotify(c.env.DB, {
+        const notified = await getCollabPodRuntime().rebalancer.publishCollabNotify(c.env.DB, {
           messageId: persistedRow.id,
           toServerId: persistedRow.to_server_id,
         }).catch((err) => {
@@ -2568,7 +2937,7 @@ collabRoutes.get('/messages/pending', async (c) => {
     cursor = { createdAt: parsedCreatedAt, id: rawCursorId };
   }
 
-  const bridge = WsBridge.get(serverId);
+  const bridge = getBridgeForPod(serverId);
   const rows = await queryPendingRowsPage(c.env.DB, serverId, now, limit, cursor);
   const messages: CollabDeliverPayload[] = [];
   for (const row of rows) {
@@ -2579,7 +2948,6 @@ collabRoutes.get('/messages/pending', async (c) => {
       row,
       eligibility,
       bridge,
-      c.env.JWT_SIGNING_KEY,
       now,
     );
     if (!prepared.ok) continue;
@@ -2592,6 +2960,94 @@ collabRoutes.get('/messages/pending', async (c) => {
     : null;
 
   return c.json({ ok: true, messages, hasMore, nextCursor });
+});
+
+collabRoutes.post('/messages/:messageId/redeem', async (c) => {
+  const authResult = await authenticateDaemonServer(c, null);
+  if (!authResult.ok) return daemonAuthFailure(c, authResult);
+  const { serverId, userId } = authResult.auth;
+
+  const now = Date.now();
+  const targetCheck = await assertCollabDaemonActive(c.env.DB, serverId, userId);
+  if (!targetCheck.ok) {
+    return c.json({ error: targetCheck.error, message: targetCheck.message }, targetCheck.status);
+  }
+
+  const messageId = c.req.param('messageId')?.trim() ?? '';
+  if (!messageId || messageId.length > COLLAB_LIMITS.MAX_ID_CHARS) {
+    return c.json({ error: COLLAB_ERRORS.INVALID_REQUEST, message: 'Invalid messageId' }, 400);
+  }
+
+  const row = await c.env.DB.queryOne<CollabMessageRow>(
+    `SELECT *
+       FROM cross_server_collab_messages
+      WHERE id = $1
+        AND to_server_id = $2
+      LIMIT 1`,
+    [messageId, serverId],
+  );
+  if (!row) {
+    return c.json({ error: COLLAB_ERRORS.MESSAGE_NOT_FOUND, message: 'Message not found' }, 404);
+  }
+  if (Number(row.expires_at) <= now) {
+    return c.json({ error: COLLAB_ERRORS.INVALID_REQUEST, message: 'Message expired' }, 410);
+  }
+  if (row.status !== COLLAB_MESSAGE_STATUS.PENDING) {
+    return c.json({ error: COLLAB_ERRORS.MESSAGE_NOT_FOUND, message: 'Message already delivered' }, 409);
+  }
+
+  if (row.user_id === targetCheck.server.user_id) {
+    return c.json({ ok: true, messageId: row.id, requiresParticipantTurn: false });
+  }
+
+  const bridge = getBridgeForPod(serverId);
+  if (!supportsTargetParticipantInbound(bridge)) {
+    return c.json(
+      { error: COLLAB_ERRORS.PARTICIPANT_FORBIDDEN, message: 'Target daemon lacks participant inbound capability' },
+      409,
+    );
+  }
+
+  const eligibility = await verifyPersistedRowDeliveryEligibility(c.env.DB, row, now);
+  if (!eligibility.ok) {
+    if (eligibility.failedCheck) {
+      return c.json({ error: eligibility.failedCheck.error, message: eligibility.failedCheck.message }, eligibility.failedCheck.status);
+    }
+    return c.json({ error: COLLAB_ERRORS.PARTICIPANT_FORBIDDEN, message: 'Message is no longer eligible for delivery' }, 403);
+  }
+
+  const deliveryGen = bridge.daemonConnectionGeneration();
+  const binding = await resolveCollabCrossAccountBinding(c.env.DB, row, eligibility, now);
+  if (!binding.ok) {
+    return c.json({ error: COLLAB_ERRORS.PARTICIPANT_FORBIDDEN, message: 'Sender share coverage is no longer active' }, 403);
+  }
+
+  const turnAuthority = await issueSharedMachineAuthorityForSession(c.env.DB, {
+    actorUserId: row.user_id,
+    sourceServerId: eligibility.targetServer.id,
+    sessionName: row.to_session,
+    shareTarget: binding.shareTarget,
+    actionId: binding.actionId,
+    signingKey: c.env.JWT_SIGNING_KEY,
+    now,
+    accessOrigin: binding.accessOrigin,
+    shouldCommit: () => bridge.isDaemonConnected() && bridge.daemonConnectionGeneration() === deliveryGen,
+  });
+  if (!turnAuthority) {
+    return c.json({ error: COLLAB_ERRORS.TARGET_OFFLINE, message: 'Unable to mint target turn authority' }, 503);
+  }
+  if (!bridge.isDaemonConnected() || bridge.daemonConnectionGeneration() !== deliveryGen) {
+    revokeTurnAuthorityGrantByToken(eligibility.targetServer.id, turnAuthority);
+    return c.json({ error: COLLAB_ERRORS.TARGET_OFFLINE, message: 'Target daemon connection changed' }, 503);
+  }
+
+  return c.json({
+    ok: true,
+    messageId: row.id,
+    requiresParticipantTurn: true,
+    sharedActor: binding.sharedActor,
+    [SHARED_MACHINE_AUTHORITY_FIELD]: turnAuthority,
+  });
 });
 
 collabRoutes.post('/messages/:messageId/ack', async (c) => {
@@ -2623,6 +3079,9 @@ export function ensureCollabRuntimeHooksRegistered(): void {
   collabHooksRegistered = true;
   setDefaultCollabNotifyHandler((db, payload) =>
     deliverPendingCollabMessageOnPod(db, payload.messageId, payload.toServerId),
+  );
+  setDefaultCollabRpcHandler((db, notification) =>
+    handleCollabRpcOnPod(db, notification),
   );
   WsBridge.setCollabBridgeHandlers({
     drainPending: (db, serverId, generation) =>

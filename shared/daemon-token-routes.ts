@@ -100,6 +100,7 @@ export const DAEMON_TOKEN_ROUTES: readonly DaemonTokenRoute[] = [
   full('GET', `${COLLAB_API_PATH}/session-history`),
   full('POST', `${COLLAB_API_PATH}/messages`),
   full('GET', `${COLLAB_API_PATH}/messages/pending`),
+  full('POST', `${COLLAB_API_PATH}/messages/:messageId/redeem`),
   full('POST', `${COLLAB_API_PATH}/messages/:messageId/ack`),
   { method: 'POST', path: `${server}/heartbeat`, roles: [NODE_ROLE.FULL, NODE_ROLE.CONTROLLED] },
   { method: 'GET', path: `${server}/health/daemon`, roles: [NODE_ROLE.FULL, NODE_ROLE.CONTROLLED] },

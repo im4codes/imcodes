@@ -16,6 +16,8 @@ import {
   type CollabTaskSummary,
 } from '../../shared/cross-server-collab.js';
 import type { SessionHistoryKind, SessionTextMessage } from '../../shared/session-history.js';
+import { SHARED_MACHINE_AUTHORITY_FIELD } from '../../shared/shared-machine-authority.js';
+import type { SharedActorEnvelope } from '../../shared/tab-sharing.js';
 import { loadDaemonCredential, type DaemonCredential } from './machine-mcp-deps.js';
 import {
   DaemonSharedMachineAuthorityError,
@@ -241,6 +243,14 @@ async function parseCollabJsonRecord(res: Response): Promise<Record<string, unkn
   }
 }
 
+function setCollabQueryServerId(subpathWithQuery: string, serverId: string): string {
+  const qIndex = subpathWithQuery.indexOf('?');
+  const pathOnly = qIndex >= 0 ? subpathWithQuery.slice(0, qIndex) : subpathWithQuery;
+  const params = new URLSearchParams(qIndex >= 0 ? subpathWithQuery.slice(qIndex + 1) : '');
+  params.set('serverId', serverId);
+  return `${pathOnly}?${params.toString()}`;
+}
+
 async function doCollabFetch<T>(
   deps: CollabClientDeps,
   creds: DaemonCredential,
@@ -286,11 +296,14 @@ async function doCollabFetch<T>(
         ...(options?.sharedMachineAuthority !== undefined ? { initialAuthority: options.sharedMachineAuthority } : {}),
       },
       async (authority) => {
+        const routedSubpath = authority
+          ? setCollabQueryServerId(subpathWithQuery, creds.serverId)
+          : subpathWithQuery;
         const headers = await resolveDaemonServerAuthHeaders(
           { serverId: creds.serverId, token: creds.token, sharedMachineAuthority: authority },
           { extraHeaders },
         );
-        const res = await fetchFn(`${normalizedBaseUrl(creds.serverUrl)}${COLLAB_API_PATH}${subpathWithQuery}`, {
+        const res = await fetchFn(`${normalizedBaseUrl(creds.serverUrl)}${COLLAB_API_PATH}${routedSubpath}`, {
           ...init,
           headers,
           signal: controller.signal,
@@ -338,7 +351,7 @@ export async function collabListTargets(
   deps: CollabClientDeps = {},
 ): Promise<CollabListTargetsResponse> {
   const creds = await requireCredential(deps);
-  const query = new URLSearchParams();
+  const query = new URLSearchParams({ serverId: creds.serverId });
   if (params.project?.trim()) query.set('project', params.project.trim());
   if (params.callerProject?.trim()) query.set('callerProject', params.callerProject.trim());
   if (params.callerProjectRoot?.trim()) query.set('callerProjectRoot', params.callerProjectRoot.trim());
@@ -374,7 +387,7 @@ export async function collabListTasks(
   deps: CollabClientDeps = {},
 ): Promise<CollabListTasksResponse> {
   const creds = await requireCredential(deps);
-  const query = new URLSearchParams();
+  const query = new URLSearchParams({ serverId: creds.serverId });
   if (params.project?.trim()) query.set('project', params.project.trim());
   if (params.callerProject?.trim()) query.set('callerProject', params.callerProject.trim());
   if (params.callerProjectRoot?.trim()) query.set('callerProjectRoot', params.callerProjectRoot.trim());
@@ -570,7 +583,10 @@ export async function collabFetchPendingMessages(
   const creds = await requireCredential(deps);
   const opts = typeof limitOrOptions === 'number' ? { limit: limitOrOptions } : limitOrOptions;
   const limit = opts.limit ?? COLLAB_LIMITS.DEFAULT_PENDING_LIMIT;
-  const query = new URLSearchParams({ limit: String(limit) });
+  const query = new URLSearchParams({
+    serverId: creds.serverId,
+    limit: String(limit),
+  });
   if (opts.cursor) {
     query.set('cursorCreatedAt', String(opts.cursor.createdAt));
     query.set('cursorId', opts.cursor.id);
@@ -604,10 +620,37 @@ export async function collabAckMessageHttp(
   const trimmed = messageId.trim();
   if (!trimmed) return;
   const creds = await requireCredential(deps);
+  const query = new URLSearchParams({ serverId: creds.serverId });
   await doCollabFetch(
     deps,
     creds,
-    `/messages/${encodeURIComponent(trimmed)}/ack`,
+    `/messages/${encodeURIComponent(trimmed)}/ack?${query.toString()}`,
+    { method: 'POST' },
+    { omitTurnAuthority: true },
+  );
+}
+
+export interface CollabRedeemResult {
+  messageId: string;
+  requiresParticipantTurn: boolean;
+  sharedActor?: SharedActorEnvelope;
+  [SHARED_MACHINE_AUTHORITY_FIELD]?: string;
+}
+
+export async function collabRedeemInboundMessage(
+  messageId: string,
+  deps: CollabClientDeps = {},
+): Promise<CollabRedeemResult> {
+  const trimmed = messageId.trim();
+  if (!trimmed) {
+    throw new CollabClientError(COLLAB_ERRORS.INVALID_REQUEST, 'messageId is required');
+  }
+  const creds = await requireCredential(deps);
+  const query = new URLSearchParams({ serverId: creds.serverId });
+  return doCollabFetch<CollabRedeemResult>(
+    deps,
+    creds,
+    `/messages/${encodeURIComponent(trimmed)}/redeem?${query.toString()}`,
     { method: 'POST' },
     { omitTurnAuthority: true },
   );

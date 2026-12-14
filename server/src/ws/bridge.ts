@@ -58,6 +58,7 @@ import { AGENT_MCP_MESSAGE_PREFIX, AGENT_MCP_MSG } from '../../../shared/agent-m
 import { CLOUD_DOC_AUTO_SUMMARY_WS } from '../../../shared/cloud-docs.js';
 import {
   COLLAB_LIMITS,
+  COLLAB_PARTICIPANT_INBOUND_CAPABILITY_V1,
   COLLAB_WS_MSG,
   type CollabDeliverFrame,
   type CollabHistoryRequestFrame,
@@ -4555,6 +4556,10 @@ export class WsBridge {
       WsBridge.instances.set(serverId, bridge);
     }
     return bridge;
+  }
+
+  static createIsolatedForTests(serverId: string): WsBridge {
+    return new WsBridge(serverId);
   }
 
   /** Read an already-created bridge without manufacturing per-pod state. */
@@ -14048,6 +14053,7 @@ export class WsBridge {
       logger.warn({ serverId: this.serverId, helloEpoch, currentEpoch: existing.helloEpoch }, 'stale daemon.hello — dropped');
       return;
     }
+    const hadCollabParticipantInbound = existing?.capabilities.includes(COLLAB_PARTICIPANT_INBOUND_CAPABILITY_V1) ?? false;
     const sortedCapabilities = [...new Set(capabilities)].sort();
     const timelineProtocolRevision = sortedCapabilities.includes(TIMELINE_PROTOCOL_CAPABILITY)
       && typeof msg.timelineProtocolRevision === 'number'
@@ -14071,6 +14077,19 @@ export class WsBridge {
       sentAt,
       receivedAt: Date.now(),
     };
+    if (
+      !hadCollabParticipantInbound
+      && sortedCapabilities.includes(COLLAB_PARTICIPANT_INBOUND_CAPABILITY_V1)
+      && this.db
+      && this.daemonNodeRole === NODE_ROLE.FULL
+      && this.daemonClaimState !== SERVER_CLAIM_STATE.UNCLAIMED
+      && this.isDaemonConnected()
+    ) {
+      const drainGeneration = this.daemonGeneration;
+      void WsBridge.collabBridgeHandlers?.drainPending(this.db, this.serverId, drainGeneration).catch((err) => {
+        logger.warn({ err, serverId: this.serverId }, 'Post-hello cross-server collab drain failed');
+      });
+    }
     // Persist remote desktop / local-consent capabilities for FULL nodes so
     // DB-only attended direct checks see them even while unclaimed.
     if (this.db && this.daemonNodeRole === NODE_ROLE.FULL) {

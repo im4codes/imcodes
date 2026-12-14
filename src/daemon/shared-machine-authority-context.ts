@@ -1008,17 +1008,60 @@ export function markTreeSessionActive(sessionName: string, now = Date.now()): vo
   entry.updatedAt = now;
 }
 
+const rootTreeIdleListeners = new Map<string, Set<() => void>>();
+
+function notifyRootTreeIdleListeners(rootSessionName: string): void {
+  const listeners = rootTreeIdleListeners.get(rootSessionName);
+  if (!listeners || listeners.size === 0) return;
+  for (const listener of [...listeners]) {
+    try {
+      listener();
+    } catch {
+      // Best-effort turn-idle wakeup.
+    }
+  }
+}
+
+export function isRootTreeTurnActive(sessionName: string): boolean {
+  const rootSessionName = resolveDaemonRootSessionName(sessionName);
+  const entry = treeAuthorities.get(rootSessionName);
+  return Boolean(entry && entry.activeSessions.size > 0);
+}
+
+export function onRootTreeIdle(sessionName: string, listener: () => void): () => void {
+  const rootSessionName = resolveDaemonRootSessionName(sessionName);
+  let set = rootTreeIdleListeners.get(rootSessionName);
+  if (!set) {
+    set = new Set();
+    rootTreeIdleListeners.set(rootSessionName, set);
+  }
+  set.add(listener);
+  return () => {
+    const cur = rootTreeIdleListeners.get(rootSessionName);
+    if (!cur) return;
+    cur.delete(listener);
+    if (cur.size === 0) rootTreeIdleListeners.delete(rootSessionName);
+  };
+}
+
 export function markTreeSessionIdle(sessionName: string, now = Date.now()): void {
   const rootSessionName = resolveDaemonRootSessionName(sessionName);
   const entry = treeAuthorities.get(rootSessionName);
-  if (!entry) return;
+  if (!entry) {
+    queueMicrotask(() => notifyRootTreeIdleListeners(rootSessionName));
+    return;
+  }
   entry.activeSessions.delete(sessionName);
   entry.sessionActors.delete(sessionName);
   entry.updatedAt = now;
   const expectedTokenHash = entry.tokenHash;
   const expectedGeneration = entry.generation;
+  const becameIdle = entry.activeSessions.size === 0;
   queueMicrotask(() => {
     maybeRevokeIdleTreeAuthority(rootSessionName, expectedTokenHash, expectedGeneration);
+    if (becameIdle || !treeAuthorities.get(rootSessionName)?.activeSessions.size) {
+      notifyRootTreeIdleListeners(rootSessionName);
+    }
   });
 }
 
@@ -2596,4 +2639,5 @@ export function clearProcessSharedMachineAuthoritiesForTests(): void {
   treeAuthorities.clear();
   pendingIdleRevokeHashes.clear();
   ownerGrantLineageByHash.clear();
+  rootTreeIdleListeners.clear();
 }

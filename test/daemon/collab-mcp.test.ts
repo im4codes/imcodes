@@ -15,9 +15,16 @@ import {
   drainPendingCollabOnReconnect,
   handleCollabDeliverFrame,
   handleCollabHistoryRequestFrame,
+  isValidCollabDeliverPayload,
   resetCollabInboundStateForTests,
+  waitForCollabInboundQueuesForTests,
   type CollabSeenStore,
 } from '../../src/daemon/collab-inbound.js';
+import {
+  bindTreeTurnAuthority,
+  clearProcessSharedMachineAuthoritiesForTests,
+  markTreeSessionIdle,
+} from '../../src/daemon/shared-machine-authority-context.js';
 import {
   clearAllResend,
   drainResend,
@@ -29,7 +36,15 @@ import {
 } from '../../src/daemon/transport-resend-queue.js';
 import { getTransportQueueStore } from '../../src/daemon/transport-queue-store.js';
 import { flushStore, getSession, removeSession, upsertSession } from '../../src/store/session-store.js';
-import { collabGetSessionHistory, collabSendMessage } from '../../src/daemon/collab-client.js';
+import {
+  collabAckMessageHttp,
+  collabGetSessionHistory,
+  collabGetTask,
+  collabListTargets,
+  collabListTasks,
+  collabRedeemInboundMessage,
+  collabSendMessage,
+} from '../../src/daemon/collab-client.js';
 import { readSessionToolEvents } from '../../src/daemon/session-history.js';
 import { timelineStore } from '../../src/daemon/timeline-store.js';
 import { serializeContextNamespace } from '../../src/context/context-keys.js';
@@ -43,6 +58,7 @@ import { cleanupIsolatedSharedContextDb, createIsolatedSharedContextDb } from '.
 import type { ContextNamespace } from '../../shared/context-types.js';
 import {
   AUTHORITY_DENIAL_HEADER,
+  SHARED_MACHINE_ACTIVITY_KIND,
   SHARED_MACHINE_AUTHORITY_FIELD,
   SHARED_MACHINE_AUTHORITY_HEADER,
   TURN_AUTHORITY_INVALIDATED_REASON,
@@ -2993,5 +3009,241 @@ describe('cross-server collaboration MCP tools and inbound delivery', () => {
     expect(dispatchedOpts).toHaveLength(1);
     expect(dispatchedOpts[0]?.sharedActor).toMatchObject({ actorUserId: 'user-2', origin: 'shared-tab' });
     expect(dispatchedOpts[0]?.[SHARED_MACHINE_AUTHORITY_FIELD]).toBe('trg_inbound_xacct_1');
+  });
+
+  it('routes all 5 collab client endpoints with sticky source serverId when turn authority is present, validates deliver frames strictly, serializes same-root participant redeems, and handles ACK-loss without duplicate redeem', async () => {
+    clearProcessSharedMachineAuthoritiesForTests();
+    resetCollabInboundStateForTests();
+    try {
+      // 1. All 5 collab-client endpoints carry ?serverId=<sourceServerId> when authority is present:
+      const observedUrls: string[] = [];
+      const routingFetch = vi.fn(async (url: string) => {
+        observedUrls.push(url);
+        if (url.includes('/api/collab/targets')) {
+          return new Response(JSON.stringify({ ok: true, sameProjectOnly: false, selfServer: null, servers: [] }), { status: 200 });
+        }
+        if (url.includes('/api/collab/tasks')) {
+          return new Response(JSON.stringify({ ok: true, tasks: [], selfServerId: 'srv-src', truncated: false }), { status: 200 });
+        }
+        if (url.includes('/api/collab/task?')) {
+          return new Response(JSON.stringify({ ok: true, task: { taskId: 'tsk_1', brief: 'ok' } }), { status: 200 });
+        }
+        if (url.includes('/api/collab/session-history')) {
+          return new Response(JSON.stringify({ ok: true, events: [] }), { status: 200 });
+        }
+        return new Response(JSON.stringify({ ok: true, status: 'dispatched', messageId: 'm1', correlationId: 'c1', toServerId: 'srv-tgt', toSession: 'deck_b_brain' }), { status: 201 });
+      });
+      const authDeps = {
+        loadCredential: async () => ({ serverUrl: 'https://app.example.invalid', serverId: 'srv-src', token: 'tok-src' }),
+        fetchImpl: routingFetch as unknown as typeof fetch,
+        loadSharedMachineAuthority: async () => 'trg_sticky_src',
+      };
+      await collabListTargets({ sameProjectOnly: false }, authDeps);
+      await collabListTasks({ includeSelf: true }, authDeps);
+      await collabGetTask({ taskId: 'tsk_1', targetServer: 'srv-tgt' }, authDeps);
+      await collabGetSessionHistory({ targetServer: 'srv-tgt', targetSession: 'deck_b_brain' }, authDeps);
+      await collabSendMessage({ targetServer: 'srv-tgt', message: 'hi' }, authDeps);
+
+      expect(observedUrls.length).toBeGreaterThanOrEqual(5);
+      for (const pathPart of ['/api/collab/targets', '/api/collab/tasks', '/api/collab/task', '/api/collab/session-history', '/api/collab/messages']) {
+        expect(observedUrls.some((u) => new URL(u).pathname === pathPart)).toBe(true);
+      }
+      for (const u of observedUrls) {
+        const parsed = new URL(u);
+        expect(parsed.searchParams.get('serverId')).toBe('srv-src');
+      }
+
+      // 2. isValidCollabDeliverPayload rejects half-pairs and non-participant sharedActor:
+      const baseFrame = {
+        messageId: 'msg-valid-shape',
+        correlationId: 'corr-shape',
+        replyToMessageId: null,
+        fromServerId: 'srv-src',
+        fromServerName: 'src',
+        fromSession: 'deck_a_brain',
+        fromProject: 'a',
+        toServerId: 'srv-tgt',
+        toSession: 'deck_codedeck_brain',
+        toProject: 'codedeck',
+        body: 'hello',
+        createdAt: Date.now(),
+        expiresAt: Date.now() + 60_000,
+      };
+      const participantActor = {
+        actorUserId: 'user-bob',
+        actorDisplayName: 'Bob',
+        snapshot: {
+          target: { kind: 'main', serverId: 'srv-tgt', sessionName: 'deck_codedeck_brain' },
+          effectiveRole: 'participant',
+          historyCutoffAt: 0,
+          nextCoverageRecheckAt: null,
+          coveringShareIds: ['shr-1'],
+          primaryShareId: 'shr-1',
+          authorizedAt: 1,
+        },
+        primaryShareId: 'shr-1',
+        effectiveActorRole: 'participant',
+        actionId: 'collab-msg-shape',
+        origin: 'shared-tab',
+        authorizedAt: 1,
+      };
+      expect(isValidCollabDeliverPayload(baseFrame)).toBe(true);
+      expect(isValidCollabDeliverPayload({ ...baseFrame, requiresParticipantTurn: true, sharedActor: participantActor })).toBe(true);
+      expect(isValidCollabDeliverPayload({ ...baseFrame, sharedActor: participantActor, [SHARED_MACHINE_AUTHORITY_FIELD]: 'trg_ok' })).toBe(true);
+      expect(isValidCollabDeliverPayload({ ...baseFrame, sharedActor: participantActor })).toBe(false);
+      expect(isValidCollabDeliverPayload({ ...baseFrame, [SHARED_MACHINE_AUTHORITY_FIELD]: 'trg_orphan' })).toBe(false);
+      expect(isValidCollabDeliverPayload({ ...baseFrame, requiresParticipantTurn: true })).toBe(false);
+      expect(isValidCollabDeliverPayload({
+        ...baseFrame,
+        requiresParticipantTurn: true,
+        sharedActor: { ...participantActor, effectiveActorRole: 'viewer' },
+      })).toBe(false);
+      expect(isValidCollabDeliverPayload({
+        ...baseFrame,
+        requiresParticipantTurn: true,
+        sharedActor: { ...participantActor, actorUserId: '' },
+      })).toBe(false);
+
+      // 3. Same-root participant queue serialization + ACK-loss dedup + mid-wait 403 revocation fail-closed:
+      const makeCrossMsg = (id: string, actorId: string, body: string): CollabDeliverPayload => ({
+        ...baseFrame,
+        messageId: id,
+        correlationId: `corr-${id}`,
+        body,
+        requiresParticipantTurn: true,
+        sharedActor: {
+          ...participantActor,
+          actorUserId: actorId,
+          actorDisplayName: actorId,
+          actionId: `collab-${id}`,
+        },
+      });
+
+      const redeemCounts = new Map<string, number>();
+      const dispatchedLog: Array<{ body: string; auth?: unknown }> = [];
+      const ackedIds: string[] = [];
+      let releaseTurn1: (() => void) | null = null;
+      let releaseTurn2: (() => void) | null = null;
+      const turn1ActivePromise = new Promise<void>((res) => { releaseTurn1 = res; });
+      const turn2ActivePromise = new Promise<void>((res) => { releaseTurn2 = res; });
+      let blockDaveRedeem = true;
+
+      const fetchInbound = vi.fn(async (url: string, init?: RequestInit) => {
+        if (url.includes('/api/collab/messages/pending')) {
+          const parsed = new URL(url);
+          expect(parsed.searchParams.get('serverId')).toBe('srv-tgt');
+          return new Response(JSON.stringify({
+            ok: true,
+            messages: [
+              makeCrossMsg('msg-bob-1', 'user-bob', 'bob turn 1'),
+              makeCrossMsg('msg-charlie-2', 'user-charlie', 'charlie turn 2'),
+            ],
+            nextCursor: null,
+          }), { status: 200 });
+        }
+        const redeemMatch = url.match(/\/api\/collab\/messages\/([^/]+)\/redeem/);
+        if (redeemMatch) {
+          const msgId = decodeURIComponent(redeemMatch[1]!);
+          redeemCounts.set(msgId, (redeemCounts.get(msgId) ?? 0) + 1);
+          expect(new URL(url).searchParams.get('serverId')).toBe('srv-tgt');
+          expect(init?.method).toBe('POST');
+          if (msgId === 'msg-dave-3' && blockDaveRedeem) {
+            return new Response(JSON.stringify({ error: 'revoked' }), { status: 403 });
+          }
+          return new Response(JSON.stringify({
+            ok: true,
+            sharedActor: { ...participantActor, actorUserId: msgId === 'msg-charlie-2' ? 'user-charlie' : 'user-bob' },
+            [SHARED_MACHINE_AUTHORITY_FIELD]: `trg_${msgId}`,
+          }), { status: 200 });
+        }
+        if (url.includes('/ack')) {
+          const msgId = decodeURIComponent(url.match(/\/api\/collab\/messages\/([^/]+)\/ack/)?.[1] ?? '');
+          ackedIds.push(msgId);
+          return new Response(JSON.stringify({ ok: true }), { status: 200 });
+        }
+        return new Response(JSON.stringify({ error: 'unexpected' }), { status: 500 });
+      });
+
+      const seenStore = new MemoryCollabSeenStore();
+      const testClientDeps = {
+        loadCredential: async () => ({ serverUrl: 'https://app.example.invalid', serverId: 'srv-tgt', token: 'tok-tgt' }),
+        fetchImpl: fetchInbound as unknown as typeof fetch,
+      };
+      const inboundDeps = {
+        seenStore,
+        getSession: (name: string) => ({
+          name,
+          projectName: 'codedeck',
+          projectDir: '/repo/codedeck',
+          role: 'brain',
+          agentType: 'claude-code',
+          state: 'idle',
+          reconciles: 0,
+          label: null,
+        }) as never,
+        dispatchMessage: async (_target: string, text: string, opts?: Record<string, unknown>) => {
+          dispatchedLog.push({ body: text, auth: opts?.[SHARED_MACHINE_AUTHORITY_FIELD] });
+          if (typeof opts?.[SHARED_MACHINE_AUTHORITY_FIELD] === 'string') {
+            bindTreeTurnAuthority('deck_codedeck_brain', {
+              kind: SHARED_MACHINE_ACTIVITY_KIND.PARTICIPANT,
+              actorUserId: (opts.sharedActor as { actorUserId?: string } | undefined)?.actorUserId,
+              authority: opts[SHARED_MACHINE_AUTHORITY_FIELD] as string,
+            }, { markActive: true });
+          }
+          if (text.includes('bob turn 1')) {
+            releaseTurn1?.();
+          } else if (text.includes('charlie turn 2')) {
+            releaseTurn2?.();
+          }
+          return 'sent' as const;
+        },
+        sendWsAck: () => false, // simulate WS ACK loss so HTTP drain / ack path runs
+        sendHttpAck: (messageId: string) => collabAckMessageHttp(messageId, testClientDeps),
+        redeemInboundAuthority: (messageId: string) => collabRedeemInboundMessage(messageId, testClientDeps),
+        retryDelaysMs: [],
+      };
+
+      // Deliver msg-bob-1 and enqueue msg-charlie-2 + msg-dave-3 while turn 1 is active:
+      const bobHandled = await handleCollabDeliverFrame({ type: COLLAB_WS_MSG.DELIVER, message: makeCrossMsg('msg-bob-1', 'user-bob', 'bob turn 1') }, null, inboundDeps);
+      expect(bobHandled).toBe(true);
+      await turn1ActivePromise;
+      const charlieHandled = await handleCollabDeliverFrame({ type: COLLAB_WS_MSG.DELIVER, message: makeCrossMsg('msg-charlie-2', 'user-charlie', 'charlie turn 2') }, null, inboundDeps);
+      expect(charlieHandled).toBe(true);
+      const daveHandled = await handleCollabDeliverFrame({ type: COLLAB_WS_MSG.DELIVER, message: makeCrossMsg('msg-dave-3', 'user-dave', 'dave revoked') }, null, inboundDeps);
+      expect(daveHandled).toBe(true);
+      await Promise.resolve();
+      // While Bob's turn is still active, Charlie and Dave MUST NOT have redeemed yet!
+      expect(redeemCounts.get('msg-bob-1')).toBe(1);
+      expect(redeemCounts.get('msg-charlie-2')).toBeUndefined();
+      expect(redeemCounts.get('msg-dave-3')).toBeUndefined();
+
+      // Overlap HTTP pending drain (contains msg-bob-1 again due to simulated ACK loss):
+      // MUST NOT duplicate redeem msg-bob-1!
+      await drainPendingCollabOnReconnect(null, inboundDeps, testClientDeps);
+      expect(redeemCounts.get('msg-bob-1')).toBe(1);
+
+      // End Bob's turn -> queue wakes Charlie (redeems once & dispatches), while Dave waits behind Charlie's turn:
+      markTreeSessionIdle('deck_codedeck_brain');
+      await turn2ActivePromise;
+      expect(redeemCounts.get('msg-charlie-2')).toBe(1);
+      expect(redeemCounts.get('msg-dave-3')).toBeUndefined();
+
+      // End Charlie's turn -> queue wakes Dave (403 -> NOT delivered, NOT acked):
+      markTreeSessionIdle('deck_codedeck_brain');
+      await waitForCollabInboundQueuesForTests();
+
+      expect(redeemCounts.get('msg-bob-1')).toBe(1);
+      expect(redeemCounts.get('msg-charlie-2')).toBe(1);
+      expect(redeemCounts.get('msg-dave-3')).toBe(1);
+      expect(dispatchedLog).toHaveLength(2);
+      expect(dispatchedLog[0]?.auth).toBe('trg_msg-bob-1');
+      expect(dispatchedLog[1]?.auth).toBe('trg_msg-charlie-2');
+      expect(seenStore.has('msg-dave-3')).toBe(false);
+      expect(ackedIds).not.toContain('msg-dave-3');
+      blockDaveRedeem = false;
+    } finally {
+      clearProcessSharedMachineAuthoritiesForTests();
+      resetCollabInboundStateForTests();
+    }
   });
 });

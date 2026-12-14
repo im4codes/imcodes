@@ -63,6 +63,8 @@ export const COLLAB_WS_MSG = Object.freeze({
 } as const);
 
 export const COLLAB_NOTIFY_CHANNEL = 'imcodes_cross_server_collab' as const;
+export const COLLAB_RPC_NOTIFY_CHANNEL = 'imcodes_collab_rpc' as const;
+export const COLLAB_PARTICIPANT_INBOUND_CAPABILITY_V1 = 'collab_participant_inbound_v1' as const;
 
 export const COLLAB_LIMITS = Object.freeze({
   MAX_BODY_BYTES: 32 * 1024,
@@ -502,8 +504,18 @@ export interface CollabDeliverPayload {
   expiresAt: number;
   /** Attached when the sender is a cross-account owner/participant/team-member relative to target server owner. */
   sharedActor?: SharedActorEnvelope;
+  /** Signals the upgraded daemon must redeem a fresh participant turn-authority token right before turn start. */
+  requiresParticipantTurn?: boolean;
   /** Per-turn runtime authority token minted for cross-account inbound execution; never persisted in DB. */
   [SHARED_MACHINE_AUTHORITY_FIELD]?: string;
+}
+
+export interface CollabRpcNotifyPayload {
+  kind: 'req' | 'res';
+  originPodId: string;
+  ts: number;
+  requestId: string;
+  targetServerId?: string;
 }
 
 export interface CollabPendingCursor {

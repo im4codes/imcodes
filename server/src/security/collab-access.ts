@@ -55,7 +55,6 @@ export interface CollabSessionRecord {
 export interface CollabSubSessionQuotaRecord {
   server_id: string;
   id?: string;
-  name?: string;
   parent_session?: string | null;
   type: string;
   quota_label?: string | null;
@@ -82,6 +81,9 @@ export type CollabCallerResolutionResult =
       sourceServer: CollabServerRecord;
       actingUserId: string;
       authorityKind: 'owner' | 'participant' | 'absent';
+      sourceAccess: CollabAuthorizedServerAccess;
+      authoritativeRootSession: string | null;
+      hasAuthorityToken: boolean;
     }
   | {
       ok: false;
@@ -185,6 +187,7 @@ export async function resolveCollabCallerContext(
     }
   }
 
+  const hasAuthorityToken = Boolean(input.authorityToken?.trim());
   const actingUserId = delegated.kind === 'participant'
     ? delegated.actorUserId
     : sourceServer.user_id;
@@ -203,11 +206,65 @@ export async function resolveCollabCallerContext(
     };
   }
 
+  let sourceAccess: CollabAuthorizedServerAccess;
+  let authoritativeRootSession: string | null = null;
+
+  if (delegated.kind === 'participant') {
+    // Only `sub_session_shares` never authorizes cross-server collaboration.
+    if (!delegated.shareTarget || delegated.shareTarget.kind === 'subsession') {
+      return {
+        ok: false,
+        status: 403,
+        error: COLLAB_ERRORS.PARTICIPANT_FORBIDDEN,
+        reason: PERMISSION_DENIED_REASON,
+        message: 'Sub-session share alone does not authorize cross-machine collaboration',
+      };
+    }
+    const sourceAccessRes = await resolveCollabServerAccess(db, sourceServer.id, actingUserId, now);
+    if (!sourceAccessRes.ok) {
+      return {
+        ok: false,
+        status: 403,
+        error: COLLAB_ERRORS.PARTICIPANT_FORBIDDEN,
+        reason: PERMISSION_DENIED_REASON,
+        message: sourceAccessRes.message,
+      };
+    }
+    const rootSessionName = typeof delegated.rootSessionName === 'string' ? delegated.rootSessionName.trim() : '';
+    if (
+      !rootSessionName
+      || !await canUserAccessCollabSession(db, sourceAccessRes.access, actingUserId, rootSessionName, now)
+    ) {
+      return {
+        ok: false,
+        status: 403,
+        error: COLLAB_ERRORS.PARTICIPANT_FORBIDDEN,
+        reason: PERMISSION_DENIED_REASON,
+        message: 'Participant lacks active permission on source session',
+      };
+    }
+    sourceAccess = sourceAccessRes.access;
+    authoritativeRootSession = rootSessionName;
+  } else {
+    sourceAccess = {
+      server: sourceServer,
+      accessKind: 'owner',
+      scope: 'full',
+      allowedSessions: new Set(),
+    };
+    authoritativeRootSession = delegated.kind === 'owner'
+      ? (delegated.rootSessionName?.trim() || null)
+      : null;
+  }
+
   return {
     ok: true,
     sourceServer,
     actingUserId,
     authorityKind: delegated.kind,
+    sourceAccess,
+    authoritativeRootSession,
+    hasAuthorityToken,
   };
 }
 
@@ -332,12 +389,16 @@ export async function listAuthorizedCollabServersForUser(
 
   const teamRows = effectiveTeams.allTeamIds.length > 0
     ? await db.query<CollabServerRecord>(
-        `SELECT DISTINCT s.id, s.node_id, s.user_id, s.name, s.node_role, s.revoked_at, s.status, s.last_heartbeat_at
+        `SELECT s.id, s.node_id, s.user_id, s.name, s.node_role, s.revoked_at, s.status, s.last_heartbeat_at
            FROM servers s
-           JOIN machine_groups mg ON mg.server_id = s.id
-          WHERE mg.team_id = ANY($1::text[])
-            AND s.revoked_at IS NULL
+          WHERE s.revoked_at IS NULL
             AND (s.node_role IS NULL OR s.node_role <> $2)
+            AND EXISTS (
+              SELECT 1
+                FROM machine_groups mg
+               WHERE mg.server_id = s.id
+                 AND mg.team_id = ANY($1::text[])
+            )
           ORDER BY s.created_at ASC`,
         [effectiveTeams.allTeamIds, NODE_ROLE.CONTROLLED],
       )
@@ -469,11 +530,15 @@ export async function resolveCollabIneligibleRefError(
   ]);
   const teamRows = effectiveTeams.allTeamIds.length > 0
     ? await db.query<CollabServerRecord>(
-        `SELECT DISTINCT s.id, s.node_id, s.user_id, s.name, s.node_role, s.revoked_at, s.status, s.last_heartbeat_at
+        `SELECT s.id, s.node_id, s.user_id, s.name, s.node_role, s.revoked_at, s.status, s.last_heartbeat_at
            FROM servers s
-           JOIN machine_groups mg ON mg.server_id = s.id
-          WHERE mg.team_id = ANY($1::text[])
-            AND s.revoked_at IS NULL`,
+          WHERE s.revoked_at IS NULL
+            AND EXISTS (
+              SELECT 1
+                FROM machine_groups mg
+               WHERE mg.server_id = s.id
+                 AND mg.team_id = ANY($1::text[])
+            )`,
         [effectiveTeams.allTeamIds],
       )
     : [];
@@ -500,6 +565,53 @@ export async function resolveCollabIneligibleRefError(
 }
 
 /**
+ * Load all main session names explicitly downgraded to `viewer` via direct `session_shares`
+ * for `(serverId, actingUserId)` at `now`.
+ */
+export async function loadDirectViewerDowngradedSessions(
+  db: Database,
+  serverId: string,
+  actingUserId: string,
+  now = Date.now(),
+): Promise<Set<string>> {
+  if (!serverId || !actingUserId) return new Set();
+  const rows = await db.query<{ session_name: string }>(
+    `SELECT session_name
+       FROM session_shares
+      WHERE server_id = $1
+        AND target_user_id = $2
+        AND role = 'viewer'
+        AND revoked_at IS NULL
+        AND (expires_at IS NULL OR expires_at > $3)`,
+    [serverId, actingUserId, now],
+  );
+  return new Set(rows.map((r) => r.session_name).filter((name) => typeof name === 'string' && name.length > 0));
+}
+
+async function hasDirectSessionViewerDowngrade(
+  db: Database,
+  serverId: string,
+  actingUserId: string,
+  sessionName: string,
+  now: number,
+): Promise<boolean> {
+  const row = await db.queryOne<{ exists: boolean }>(
+    `SELECT EXISTS (
+       SELECT 1
+         FROM session_shares
+        WHERE server_id = $1
+          AND target_user_id = $2
+          AND session_name = $3
+          AND role = 'viewer'
+          AND revoked_at IS NULL
+          AND (expires_at IS NULL OR expires_at > $4)
+     ) AS exists`,
+    [serverId, actingUserId, sessionName, now],
+  );
+  return row?.exists === true;
+}
+
+/**
  * Determine whether `actingUserId` can inspect/message main session `sessionName` under `access`.
  * Enforces `server_shares(participant)` minus per-session `session_shares(viewer)` downgrades,
  * and restricts `session_share` access strictly to authorized main sessions.
@@ -510,10 +622,17 @@ export async function canUserAccessCollabSession(
   actingUserId: string,
   sessionName: string,
   now = Date.now(),
+  preloadedViewerDowngrades?: ReadonlySet<string>,
 ): Promise<boolean> {
   if (!sessionName || !isEligibleCollabTargetSession({ name: sessionName })) return false;
   if (access.accessKind === 'owner' || access.accessKind === 'server_member') {
     return true;
+  }
+  const viewerDowngraded = preloadedViewerDowngrades
+    ? preloadedViewerDowngrades.has(sessionName)
+    : await hasDirectSessionViewerDowngrade(db, access.server.id, actingUserId, sessionName, now);
+  if (viewerDowngraded) {
+    return false;
   }
   if (access.accessKind === 'session_share' && !access.allowedSessions.has(sessionName)) {
     return false;
@@ -536,13 +655,14 @@ export async function canUserAccessCollabTask(
   actingUserId: string,
   brainSession: string | null | undefined,
   now = Date.now(),
+  preloadedViewerDowngrades?: ReadonlySet<string>,
 ): Promise<boolean> {
   if (access.accessKind === 'owner' || access.accessKind === 'server_member') {
     return true;
   }
   const normalizedBrain = typeof brainSession === 'string' ? brainSession.trim() : '';
   if (!normalizedBrain) return false;
-  return canUserAccessCollabSession(db, access, actingUserId, normalizedBrain, now);
+  return canUserAccessCollabSession(db, access, actingUserId, normalizedBrain, now, preloadedViewerDowngrades);
 }
 
 /**
@@ -555,6 +675,7 @@ export async function loadAuthorizedCollabQuotaObservations(
   actingUserId: string,
   preloadedSessions?: readonly CollabSessionRecord[],
   now = Date.now(),
+  preloadedViewerDowngrades?: ReadonlySet<string>,
 ): Promise<CollabQuotaObservationInput[]> {
   const sessionRows = preloadedSessions ?? await db.query<CollabSessionRecord>(
     `SELECT server_id, name, project_name, project_dir, label, role, agent_type, state,
@@ -579,18 +700,11 @@ export async function loadAuthorizedCollabQuotaObservations(
       });
     }
   } else {
+    const viewerDowngrades = preloadedViewerDowngrades
+      ?? await loadDirectViewerDowngradedSessions(db, access.server.id, actingUserId, now);
     let anyExcluded = false;
     for (const s of sessionRows) {
-      const allowed = access.accessKind === 'session_share'
-        ? await canUserAccessCollabSession(db, access, actingUserId, s.name, now)
-        : await (async () => {
-            const cov = await resolveEffectiveShareCoverage(db, {
-              userId: actingUserId,
-              target: { kind: 'main', serverId: access.server.id, sessionName: s.name },
-              now,
-            });
-            return cov?.effectiveRole === 'participant';
-          })();
+      const allowed = await canUserAccessCollabSession(db, access, actingUserId, s.name, now, viewerDowngrades);
       if (!allowed) {
         anyExcluded = true;
         continue;

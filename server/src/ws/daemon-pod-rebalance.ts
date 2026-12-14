@@ -12,7 +12,13 @@ import { NODE_ROLE } from '../../../shared/remote-exec.js';
 import { REMOTE_DESKTOP_TERMINAL_REASON, type RemoteDesktopTerminalReason } from '../../../shared/remote-desktop.js';
 import { MACHINE_TERMINAL_ERROR, type MachineTerminalErrorCode } from '../../../shared/machine-terminal.js';
 import { revokeRetainedMachineTerminalsForServer } from './machine-terminal-router.js';
-import { COLLAB_NOTIFY_CHANNEL, COLLAB_LIMITS, type CollabPgNotifyPayload } from '../../../shared/cross-server-collab.js';
+import {
+  COLLAB_NOTIFY_CHANNEL,
+  COLLAB_RPC_NOTIFY_CHANNEL,
+  COLLAB_LIMITS,
+  type CollabPgNotifyPayload,
+  type CollabRpcNotifyPayload,
+} from '../../../shared/cross-server-collab.js';
 
 /** PostgreSQL NOTIFY/LISTEN channel carrying daemon WS rebalance hints across pods. */
 export const DAEMON_REBALANCE_NOTIFY_CHANNEL = 'imcodes_daemon_rebalance';
@@ -45,6 +51,9 @@ export const CLOUD_DOC_AUTO_SUMMARY_ACK_CHANNEL = 'imcodes_cloud_doc_auto_summar
 /** PostgreSQL NOTIFY/LISTEN channel waking remote pods to deliver queued cross-server collab messages. */
 export const CROSS_SERVER_COLLAB_NOTIFY_CHANNEL = COLLAB_NOTIFY_CHANNEL;
 
+/** PostgreSQL NOTIFY/LISTEN channel relaying cross-server collab RPCs between source & target pods. */
+export const CROSS_SERVER_COLLAB_RPC_NOTIFY_CHANNEL = COLLAB_RPC_NOTIFY_CHANNEL;
+
 const REBALANCER_NOTIFY_CHANNELS = [
   DAEMON_REBALANCE_NOTIFY_CHANNEL,
   SHARED_CONTEXT_ACL_NOTIFY_CHANNEL,
@@ -56,6 +65,7 @@ const REBALANCER_NOTIFY_CHANNELS = [
   CLOUD_DOC_AUTO_SUMMARY_ACK_CHANNEL,
   MACHINE_STOP_EXECUTION_NOTIFY_CHANNEL,
   CROSS_SERVER_COLLAB_NOTIFY_CHANNEL,
+  CROSS_SERVER_COLLAB_RPC_NOTIFY_CHANNEL,
 ] as const;
 
 const DEFAULT_ACL_POLL_MS = 1_000;
@@ -227,6 +237,11 @@ export type CollabNotifyPodHandler = (
   notification: CollabPgNotifyPayload,
 ) => Promise<boolean | void> | boolean | void;
 
+export type CollabRpcPodHandler = (
+  db: Database,
+  notification: CollabRpcNotifyPayload,
+) => Promise<void> | void;
+
 export type RuntimeConfigPushPodHandler = (
   db: Database,
   notification: RuntimeConfigPushPodNotification,
@@ -261,9 +276,14 @@ let defaultSupervisionDefaultsPushHandler: SupervisionDefaultsPushPodHandler | n
 let defaultCloudDocAutoSummaryHandler: CloudDocAutoSummaryPodHandler | null = null;
 let defaultClaimStatePushHandler: ClaimStatePushPodHandler | null = null;
 let defaultCollabNotifyHandler: CollabNotifyPodHandler | null = null;
+let defaultCollabRpcHandler: CollabRpcPodHandler | null = null;
 
 export function setDefaultCollabNotifyHandler(handler: CollabNotifyPodHandler | null): void {
   defaultCollabNotifyHandler = handler;
+}
+
+export function setDefaultCollabRpcHandler(handler: CollabRpcPodHandler | null): void {
+  defaultCollabRpcHandler = handler;
 }
 
 export function setDefaultClaimStatePushHandler(handler: ClaimStatePushPodHandler | null): void {
@@ -402,6 +422,10 @@ export class DaemonPodRebalancer {
   private readonly kickCooldowns = new Map<string, number>();
   private readonly pendingCloudDocSummaryAcks = new Map<string, {
     resolve: (ack: CloudDocAutoSummaryPodAck | null) => void;
+    timer: ReturnType<typeof setTimeout>;
+  }>();
+  private readonly pendingCollabRpcWaiters = new Map<string, {
+    resolve: (completed: boolean) => void;
     timer: ReturnType<typeof setTimeout>;
   }>();
   private readonly retiredClients = new WeakSet<PgListenerClient>();
@@ -580,6 +604,11 @@ export class DaemonPodRebalancer {
       waiter.resolve(null);
     }
     this.pendingCloudDocSummaryAcks.clear();
+    for (const [, waiter] of this.pendingCollabRpcWaiters) {
+      clearTimeout(waiter.timer);
+      waiter.resolve(false);
+    }
+    this.pendingCollabRpcWaiters.clear();
   }
 
   /**
@@ -1509,6 +1538,99 @@ export class DaemonPodRebalancer {
     return true;
   }
 
+  /** Publish a compact cross-pod collab RPC request or completion notice (< 8 KiB). */
+  async publishCollabRpcNotify(
+    db: QueryableDb | null | undefined,
+    input: { kind: 'req' | 'res'; requestId: string; targetServerId?: string },
+  ): Promise<boolean> {
+    if (!input.requestId) return false;
+    const envelope: CollabRpcNotifyPayload = {
+      kind: input.kind,
+      originPodId: this.getPodId(),
+      ts: this.getNow(),
+      requestId: input.requestId,
+      ...(input.targetServerId ? { targetServerId: input.targetServerId } : {}),
+    };
+    return this.publishChannelMessage(
+      db,
+      CROSS_SERVER_COLLAB_RPC_NOTIFY_CHANNEL,
+      envelope,
+      (err) => logger.debug({ requestId: input.requestId, err }, 'Failed to publish cross-server collab RPC notify'),
+    );
+  }
+
+  /** Register a bounded waiter for a cross-pod collab RPC completion notification. */
+  registerCollabRpcWaiter(requestId: string, timeoutMs: number): Promise<boolean> {
+    return new Promise<boolean>((resolve) => {
+      const timer = setTimeout(() => {
+        if (this.pendingCollabRpcWaiters.get(requestId)?.timer === timer) {
+          this.pendingCollabRpcWaiters.delete(requestId);
+        }
+        resolve(false);
+      }, Math.max(20, timeoutMs));
+      timer.unref?.();
+      this.pendingCollabRpcWaiters.set(requestId, { resolve, timer });
+    });
+  }
+
+  cancelCollabRpcWaiter(requestId: string): void {
+    const waiter = this.pendingCollabRpcWaiters.get(requestId);
+    if (!waiter) return;
+    clearTimeout(waiter.timer);
+    this.pendingCollabRpcWaiters.delete(requestId);
+    waiter.resolve(false);
+  }
+
+  async handleCollabRpcPayload(raw: string): Promise<boolean> {
+    if (typeof raw !== 'string' || raw.length === 0) return false;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      return false;
+    }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return false;
+    const candidate = parsed as Partial<CollabRpcNotifyPayload>;
+    if (
+      (candidate.kind !== 'req' && candidate.kind !== 'res')
+      || typeof candidate.originPodId !== 'string'
+      || candidate.originPodId.length === 0
+      || candidate.originPodId === this.getPodId()
+      || typeof candidate.ts !== 'number'
+      || !Number.isFinite(candidate.ts)
+      || typeof candidate.requestId !== 'string'
+      || candidate.requestId.length === 0
+      || candidate.requestId.length > COLLAB_LIMITS.MAX_ID_CHARS
+    ) {
+      return false;
+    }
+    if (this.getNow() - candidate.ts > Math.max(this.maxEventAgeMs, 5 * 60_000)) {
+      return false;
+    }
+    if (candidate.kind === 'res') {
+      const waiter = this.pendingCollabRpcWaiters.get(candidate.requestId);
+      if (!waiter) return false;
+      clearTimeout(waiter.timer);
+      this.pendingCollabRpcWaiters.delete(candidate.requestId);
+      waiter.resolve(true);
+      return true;
+    }
+    if (typeof candidate.targetServerId !== 'string' || candidate.targetServerId.length === 0) {
+      return false;
+    }
+    const db = this.fullDb;
+    const handler = defaultCollabRpcHandler;
+    if (!db || !handler) return false;
+    await handler(db, {
+      kind: 'req',
+      originPodId: candidate.originPodId,
+      ts: candidate.ts,
+      requestId: candidate.requestId,
+      targetServerId: candidate.targetServerId,
+    });
+    return true;
+  }
+
   private stopReconnectTimer(): void {
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
@@ -1703,6 +1825,10 @@ export class DaemonPodRebalancer {
       void this.handleCollabNotifyPayload(payload).catch((err) => {
         logger.warn({ err }, `Cross-server collab ${sourceLabel} dispatch failed`);
       });
+    } else if (channel === CROSS_SERVER_COLLAB_RPC_NOTIFY_CHANNEL) {
+      void this.handleCollabRpcPayload(payload).catch((err) => {
+        logger.warn({ err }, `Cross-server collab RPC ${sourceLabel} dispatch failed`);
+      });
     }
   }
 
@@ -1845,6 +1971,16 @@ export class DaemonPodRebalancer {
         client.query(`LISTEN ${CROSS_SERVER_COLLAB_NOTIFY_CHANNEL}`),
         this.listenTimeoutMs,
         'cross_server_collab_pg_listen_timeout',
+      );
+      if (!this.isActiveClient(gen, client)) {
+        await this.retireClient(client);
+        return;
+      }
+
+      await withTimeout(
+        client.query(`LISTEN ${CROSS_SERVER_COLLAB_RPC_NOTIFY_CHANNEL}`),
+        this.listenTimeoutMs,
+        'cross_server_collab_rpc_pg_listen_timeout',
       );
       if (!this.isActiveClient(gen, client)) {
         await this.retireClient(client);

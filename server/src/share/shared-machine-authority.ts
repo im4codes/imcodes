@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash, randomBytes } from 'node:crypto';
 import type { Database } from '../db/client.js';
 import { resolveEffectiveShareCoverage } from '../db/tab-sharing.js';
@@ -52,23 +53,37 @@ export interface TurnAuthorityGrantRecord {
 }
 
 const STORE_SYMBOL = Symbol.for('imcodes.server.turnAuthorityGrantStore.v1');
-interface TurnAuthorityGrantStore {
+export interface TurnAuthorityGrantStore {
   grantsByHash: Map<string, TurnAuthorityGrantRecord>;
   hashesByTree: Map<string, Set<string>>;
   hashesByServer: Map<string, Set<string>>;
 }
+const podGrantStoreAls = new AsyncLocalStorage<TurnAuthorityGrantStore>();
+
+export function createTurnAuthorityGrantStoreForTests(): TurnAuthorityGrantStore {
+  return {
+    grantsByHash: new Map(),
+    hashesByTree: new Map(),
+    hashesByServer: new Map(),
+  };
+}
+
+export function withTurnAuthorityGrantStoreForTests<T>(
+  store: TurnAuthorityGrantStore,
+  fn: () => T,
+): T {
+  return podGrantStoreAls.run(store, fn);
+}
+
 function getGrantStore(): TurnAuthorityGrantStore {
+  const scoped = podGrantStoreAls.getStore();
+  if (scoped) return scoped;
   const g = globalThis as Record<symbol, TurnAuthorityGrantStore | undefined>;
   if (!g[STORE_SYMBOL]) {
-    g[STORE_SYMBOL] = {
-      grantsByHash: new Map(),
-      hashesByTree: new Map(),
-      hashesByServer: new Map(),
-    };
+    g[STORE_SYMBOL] = createTurnAuthorityGrantStoreForTests();
   }
   return g[STORE_SYMBOL]!;
 }
-const { grantsByHash, hashesByTree, hashesByServer } = getGrantStore();
 
 function sha256Hex(value: string): string {
   return createHash('sha256').update(value).digest('hex');
@@ -79,6 +94,7 @@ function treeKey(serverId: string, rootSessionName: string): string {
 }
 
 function deleteGrantByHash(tokenHash: string): boolean {
+  const { grantsByHash, hashesByTree, hashesByServer } = getGrantStore();
   const existing = grantsByHash.get(tokenHash);
   if (!existing) return false;
   grantsByHash.delete(tokenHash);
@@ -98,6 +114,7 @@ function deleteGrantByHash(tokenHash: string): boolean {
 
 /** Delete every active turn grant for a single `(serverId, rootSessionName)` main-session tree. */
 export function revokeTurnAuthorityGrantsForTree(serverId: string, rootSessionName: string): number {
+  const { hashesByTree } = getGrantStore();
   const treeSet = hashesByTree.get(treeKey(serverId, rootSessionName));
   if (!treeSet || treeSet.size === 0) return 0;
   let removed = 0;
@@ -116,6 +133,7 @@ export function revokeTurnAuthorityGrantByHash(
   rootSessionName: string,
   tokenHash: string,
 ): boolean {
+  const { grantsByHash } = getGrantStore();
   const normalized = tokenHash.trim().toLowerCase();
   const grant = grantsByHash.get(normalized);
   if (!grant || grant.serverId !== serverId || grant.rootSessionName !== rootSessionName) return false;
@@ -125,6 +143,7 @@ export function revokeTurnAuthorityGrantByHash(
 /** Revoke a live turn grant by raw opaque token for a specific source serverId (any tree). */
 export function revokeTurnAuthorityGrantByToken(serverId: string, token: string): boolean {
   if (!token) return false;
+  const { grantsByHash } = getGrantStore();
   const tokenHash = sha256Hex(token);
   const grant = grantsByHash.get(tokenHash);
   if (!grant || grant.serverId !== serverId) return false;
@@ -136,6 +155,7 @@ function confirmAndSlideLocalGrantRecord(
   expectedGrant: TurnAuthorityGrantRecord,
   now: number,
 ): boolean {
+  const { grantsByHash } = getGrantStore();
   const live = grantsByHash.get(tokenHash);
   if (live !== expectedGrant) return false;
   if (live.expiresAt !== null && live.expiresAt <= now) {
@@ -155,6 +175,7 @@ function reconfirmLocalTurnAuthorityGrantLiveness(input: {
   expectedCreatedAt: number;
   now: number;
 }): boolean {
+  const { grantsByHash } = getGrantStore();
   const live = grantsByHash.get(input.tokenHash);
   if (!live || live.serverId !== input.serverId || live.createdAt !== input.expectedCreatedAt) return false;
   if (live.expiresAt !== null && live.expiresAt <= input.now) {
@@ -166,6 +187,7 @@ function reconfirmLocalTurnAuthorityGrantLiveness(input: {
 
 /** Delete every active turn grant associated with a disconnected/replaced daemon server WS. */
 export function revokeAllTurnAuthorityGrantsForServer(serverId: string): number {
+  const { hashesByServer } = getGrantStore();
   const serverSet = hashesByServer.get(serverId);
   if (!serverSet || serverSet.size === 0) return 0;
   let removed = 0;
@@ -178,6 +200,7 @@ export function revokeAllTurnAuthorityGrantsForServer(serverId: string): number 
 /** Synchronous in-memory liveness check for server input caching. Never logs or leaks the token. */
 export function isTurnAuthorityGrantActive(token: string | undefined | null, now = Date.now()): boolean {
   if (!token) return false;
+  const { grantsByHash } = getGrantStore();
   const grant = grantsByHash.get(sha256Hex(token));
   if (!grant) return false;
   return grant.expiresAt === null || grant.expiresAt > now;
@@ -186,6 +209,7 @@ export function isTurnAuthorityGrantActive(token: string | undefined | null, now
 export function isTokenHashParticipantGrant(serverId: string, tokenHash: string, now = Date.now()): boolean {
   const normalized = tokenHash.trim().toLowerCase();
   if (!normalized) return false;
+  const { grantsByHash } = getGrantStore();
   const grant = grantsByHash.get(normalized);
   if (!grant || grant.serverId !== serverId) return false;
   if (grant.expiresAt !== null && grant.expiresAt <= now) {
@@ -200,6 +224,7 @@ export function hasActiveParticipantGrantForTree(
   rootSessionName: string,
   now = Date.now(),
 ): boolean {
+  const { grantsByHash, hashesByTree } = getGrantStore();
   const treeSet = hashesByTree.get(treeKey(serverId, rootSessionName));
   if (!treeSet || treeSet.size === 0) return false;
   for (const tokenHash of [...treeSet]) {
@@ -215,13 +240,14 @@ export function hasActiveParticipantGrantForTree(
 }
 
 export function clearTurnAuthorityGrantsForTests(): void {
+  const { grantsByHash, hashesByTree, hashesByServer } = getGrantStore();
   grantsByHash.clear();
   hashesByTree.clear();
   hashesByServer.clear();
 }
 
 export function getTurnAuthorityGrantCountForTests(): number {
-  return grantsByHash.size;
+  return getGrantStore().grantsByHash.size;
 }
 
 function mintTreeAuthorityGrant(input: {
@@ -259,6 +285,7 @@ function mintTreeAuthorityGrant(input: {
     lastUsedAt: now,
     expiresAt: input.kind === 'owner' ? null : now + TURN_AUTHORITY_TTL_MS,
   };
+  const { grantsByHash, hashesByTree, hashesByServer } = getGrantStore();
   grantsByHash.set(tokenHash, record);
   const tKey = treeKey(input.serverId, input.rootSessionName);
   let treeSet = hashesByTree.get(tKey);
@@ -335,7 +362,7 @@ async function isVerifiedRealServerOwner(
   return isUserStatusActive(row.user_status);
 }
 
-type SessionBinding = {
+export type SessionBinding = {
   rootSessionName: string;
   projectName: string;
   parentSessionName: string | null;
@@ -343,7 +370,7 @@ type SessionBinding = {
   ancestorSubSessionIds: Set<string>;
 };
 
-async function readSessionBinding(
+export async function readSessionBinding(
   db: Database,
   sourceServerId: string,
   sessionName: string,
@@ -493,7 +520,7 @@ export function revokeOwnerTurnAuthorityHashIfPresent(
 ): boolean {
   const normalized = tokenHash?.trim().toLowerCase();
   if (!normalized) return false;
-  const existing = grantsByHash.get(normalized);
+  const existing = getGrantStore().grantsByHash.get(normalized);
   if (!existing || existing.serverId !== serverId || existing.rootSessionName !== rootSessionName) return false;
   if (existing.kind !== 'owner') return false;
   return deleteGrantByHash(normalized);
@@ -722,7 +749,7 @@ export async function resolveSharedMachineAuthority(
   if (!input.token) return { kind: 'absent' };
   const tokenHash = sha256Hex(input.token);
   const now = input.now;
-  const grant = grantsByHash.get(tokenHash);
+  const grant = getGrantStore().grantsByHash.get(tokenHash);
 
   if (!grant || grant.serverId !== input.authenticatedSourceServerId) {
     return invalidAuthorityDecision('turn_authority_invalidated');

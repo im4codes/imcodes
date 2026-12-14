@@ -19,9 +19,15 @@ import { scrubSensitiveQueryParams } from '../../shared/logging/redact.js';
 import { redactSensitiveText } from '../../shared/redact-secrets.js';
 import { createSendDispatchId, deterministicSendMessageId } from '../../shared/send-message-id.js';
 import { SHARED_MACHINE_AUTHORITY_FIELD } from '../../shared/shared-machine-authority.js';
+import type { SharedActorEnvelope } from '../../shared/tab-sharing.js';
 import { getContextStoreClient } from '../store/context-store-worker-client.js';
 import { getSession as defaultGetSession, listSessions as defaultListSessions, type SessionRecord } from '../store/session-store.js';
 import { LEGACY_DAEMON_LOCAL_USER_ID } from '../../shared/memory-namespace.js';
+import {
+  isRootTreeTurnActive,
+  onRootTreeIdle,
+  resolveDaemonRootSessionName,
+} from './shared-machine-authority-context.js';
 import {
   readSessionSummaries as defaultReadSessionSummaries,
   readSessionTextMessages as defaultReadSessionTextMessages,
@@ -33,10 +39,13 @@ import { suppressSqliteExperimentalWarning } from '../util/suppress-sqlite-warni
 import { assertNotRealImcodesPathInTests, isUnderTestRunner } from '../util/test-home-guard.js';
 import { resolveImcodesHome } from '../util/windows-daemon-lock.js';
 import {
+  CollabClientError,
   collabAckMessageHttp,
   collabFetchPendingMessages,
+  collabRedeemInboundMessage,
   type CollabClientDeps,
   type CollabPendingPage,
+  type CollabRedeemResult,
 } from './collab-client.js';
 import type { ServerLink } from './server-link.js';
 import { dispatchSessionMessage, type SessionDispatchMessageOptions } from './session-dispatch.js';
@@ -161,6 +170,10 @@ const DEFAULT_PENDING_DRAIN_RETRY_DELAYS_MS = [1_000, 3_000, 10_000, 30_000] as 
 const DEFAULT_PENDING_DRAIN_CONTINUATION_DELAY_MS = 50;
 const DEFAULT_MAX_PAGES_PER_DRAIN = 100;
 
+const rootSessionLanes = new Map<string, Promise<void>>();
+const backgroundInboundPromises = new Set<Promise<unknown>>();
+let inboundLaneEpoch = 0;
+
 export interface CollabInboundDeps {
   getSession?: (name: string) => SessionRecord | undefined;
   dispatchMessage?: (
@@ -170,6 +183,9 @@ export interface CollabInboundDeps {
   ) => Promise<unknown>;
   sendWsAck?: (messageId: string) => boolean;
   sendHttpAck?: (messageId: string) => Promise<void>;
+  redeemInboundAuthority?: (messageId: string) => Promise<CollabRedeemResult>;
+  isRootTurnBusy?: (rootSessionName: string) => boolean;
+  waitForRootTurnIdle?: (rootSessionName: string, expiresAt: number, epoch: number) => Promise<void>;
   fetchPending?: () => Promise<CollabDeliverPayload[]>;
   fetchPendingPage?: (cursor: CollabPendingCursor | null) => Promise<CollabPendingPage>;
   seenStore?: CollabSeenStore;
@@ -179,10 +195,20 @@ export interface CollabInboundDeps {
   retryDelaysMs?: readonly number[];
 }
 
+function isValidParticipantSharedActor(raw: unknown): raw is SharedActorEnvelope {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return false;
+  const actor = raw as Partial<SharedActorEnvelope>;
+  return (
+    typeof actor.actorUserId === 'string'
+    && actor.actorUserId.trim().length > 0
+    && actor.effectiveActorRole === 'participant'
+  );
+}
+
 export function isValidCollabDeliverPayload(raw: unknown): raw is CollabDeliverPayload {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return false;
   const candidate = raw as Partial<CollabDeliverPayload>;
-  return (
+  if (!(
     typeof candidate.messageId === 'string' && candidate.messageId.trim().length > 0 && candidate.messageId.length <= COLLAB_LIMITS.MAX_ID_CHARS
     && typeof candidate.correlationId === 'string' && candidate.correlationId.trim().length > 0
     && (candidate.replyToMessageId === null || candidate.replyToMessageId === undefined || typeof candidate.replyToMessageId === 'string')
@@ -196,15 +222,30 @@ export function isValidCollabDeliverPayload(raw: unknown): raw is CollabDeliverP
     && typeof candidate.body === 'string' && candidate.body.length > 0
     && typeof candidate.createdAt === 'number' && Number.isFinite(candidate.createdAt)
     && typeof candidate.expiresAt === 'number' && Number.isFinite(candidate.expiresAt)
-    && (
-      candidate.sharedActor === undefined
-      || (Boolean(candidate.sharedActor) && typeof candidate.sharedActor === 'object' && !Array.isArray(candidate.sharedActor) && typeof candidate.sharedActor.actorUserId === 'string')
-    )
-    && (
-      candidate[SHARED_MACHINE_AUTHORITY_FIELD] === undefined
-      || (typeof candidate[SHARED_MACHINE_AUTHORITY_FIELD] === 'string' && candidate[SHARED_MACHINE_AUTHORITY_FIELD].trim().length > 0)
-    )
-  );
+  )) {
+    return false;
+  }
+
+  if (candidate.requiresParticipantTurn !== undefined && typeof candidate.requiresParticipantTurn !== 'boolean') {
+    return false;
+  }
+  const hasActor = candidate.sharedActor !== undefined;
+  const hasAuthority = candidate[SHARED_MACHINE_AUTHORITY_FIELD] !== undefined;
+  if (hasActor && !isValidParticipantSharedActor(candidate.sharedActor)) {
+    return false;
+  }
+  if (
+    hasAuthority
+    && (typeof candidate[SHARED_MACHINE_AUTHORITY_FIELD] !== 'string' || candidate[SHARED_MACHINE_AUTHORITY_FIELD]!.trim().length === 0)
+  ) {
+    return false;
+  }
+  if (candidate.requiresParticipantTurn === true) {
+    // Two-phase cross-account payload MUST carry participant sharedActor (authority optional until redeem).
+    return hasActor;
+  }
+  // Legacy / pre-stamped frames must either omit BOTH or carry BOTH valid participant sharedActor + authority.
+  return hasActor === hasAuthority;
 }
 
 export type CollabDeliveryOutcome =
@@ -244,11 +285,73 @@ async function emitAck(messageId: string, deps: CollabInboundDeps): Promise<bool
   return deps.sendWsAck === undefined;
 }
 
+async function waitForDefaultRootTurnIdle(
+  rootSessionName: string,
+  expiresAt: number,
+  expectedEpoch: number,
+  nowFn: () => number,
+): Promise<void> {
+  while (isRootTreeTurnActive(rootSessionName)) {
+    if (inboundLaneEpoch !== expectedEpoch) return;
+    const remainingMs = expiresAt - nowFn();
+    if (remainingMs <= 0) return;
+    await new Promise<void>((resolve) => {
+      let settled = false;
+      let unsub: (() => void) | undefined;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const done = () => {
+        if (settled) return;
+        settled = true;
+        unsub?.();
+        if (timer) clearTimeout(timer);
+        resolve();
+      };
+      unsub = onRootTreeIdle(rootSessionName, done);
+      timer = setTimeout(done, Math.min(remainingMs, 5_000));
+      timer.unref?.();
+    });
+  }
+}
+
+function enqueueRootSessionLane<T>(
+  rootSessionName: string,
+  task: () => Promise<T>,
+): Promise<T> {
+  const prev = rootSessionLanes.get(rootSessionName) ?? Promise.resolve();
+  const next = prev.catch(() => {}).then(task);
+  const tail = next.then(() => undefined, () => undefined);
+  rootSessionLanes.set(rootSessionName, tail);
+  void tail.finally(() => {
+    if (rootSessionLanes.get(rootSessionName) === tail) {
+      rootSessionLanes.delete(rootSessionName);
+    }
+  });
+  return next;
+}
+
+function isPermanentRedeemDenial(err: unknown): { permanent: boolean; ackExpiredOrMissing: boolean } {
+  if (!(err instanceof CollabClientError)) return { permanent: false, ackExpiredOrMissing: false };
+  if (err.httpStatus === 404 || err.httpStatus === 410 || err.code === COLLAB_ERRORS.MESSAGE_NOT_FOUND) {
+    return { permanent: true, ackExpiredOrMissing: true };
+  }
+  if (
+    err.httpStatus === 403
+    || err.code === COLLAB_ERRORS.PARTICIPANT_FORBIDDEN
+    || err.code === COLLAB_ERRORS.SOURCE_SHARED_BLOCKED
+    || err.code === COLLAB_ERRORS.CONTROLLED_BLOCKED
+  ) {
+    return { permanent: true, ackExpiredOrMissing: false };
+  }
+  return { permanent: false, ackExpiredOrMissing: false };
+}
+
 async function deliverInboundCollabPayloadDetailed(
   payload: CollabDeliverPayload,
   deps: CollabInboundDeps = {},
+  options?: { deferBusyRoot?: boolean },
 ): Promise<DetailedDeliveryResult> {
-  const now = (deps.now ?? Date.now)();
+  const nowFn = deps.now ?? Date.now;
+  const now = nowFn();
   if (payload.expiresAt <= now) {
     const ackSucceeded = await emitAck(payload.messageId, deps);
     return { outcome: 'expired', ackSucceeded, needsRetry: !ackSucceeded };
@@ -263,82 +366,182 @@ async function deliverInboundCollabPayloadDetailed(
   }
 
   const getSessionFn = deps.getSession ?? defaultGetSession;
-  const target = getSessionFn(payload.toSession);
-  if (!target || !isEligibleCollabTargetSession({
-    name: target.name,
-    role: target.role,
-    label: target.label,
+  const initialTarget = getSessionFn(payload.toSession);
+  if (!initialTarget || !isEligibleCollabTargetSession({
+    name: initialTarget.name,
+    role: initialTarget.role,
+    label: initialTarget.label,
   })) {
     logger.warn({ messageId: payload.messageId, toSession: payload.toSession }, 'Cross-server collab target session missing or ineligible');
     return { outcome: 'target_not_found', ackSucceeded: false, needsRetry: true };
   }
 
+  const rootKey = resolveDaemonRootSessionName(initialTarget.name);
+  const isBusyFn = deps.isRootTurnBusy ?? isRootTreeTurnActive;
+  const needsSerialTurnGate = payload.requiresParticipantTurn === true
+    || Boolean(payload.sharedActor)
+    || typeof payload[SHARED_MACHINE_AUTHORITY_FIELD] === 'string';
+  const isBusyNow = needsSerialTurnGate && (rootSessionLanes.has(rootKey) || isBusyFn(rootKey));
+  const laneEpoch = inboundLaneEpoch;
+
   inFlightMessageIds.add(payload.messageId);
-  let durableReceiptRecorded = false;
-  try {
-    const dispatchFn = deps.dispatchMessage ?? dispatchSessionMessage;
-    const text = buildCollabInboundMessageText(payload);
-    const localMessageId = deterministicSendMessageId(`collab:${payload.messageId}`);
-    const dispatchOutcome = await dispatchFn(target, text, {
-      dispatchId: createSendDispatchId(),
-      messageId: localMessageId,
-      durableQueue: true,
-      preserveExistingOnFull: true,
-      messageOrigin: CHAT_MESSAGE_ORIGINS.AGENT,
-      ...(payload.sharedActor ? { sharedActor: payload.sharedActor } : {}),
-      ...(typeof payload[SHARED_MACHINE_AUTHORITY_FIELD] === 'string' && payload[SHARED_MACHINE_AUTHORITY_FIELD]
-        ? { [SHARED_MACHINE_AUTHORITY_FIELD]: payload[SHARED_MACHINE_AUTHORITY_FIELD] }
-        : {}),
-      isAlreadyCommitted: () => seenStore.has(payload.messageId, now),
-      onDurableReceipt: () => {
-        seenStore.markSeen(payload.messageId, payload.expiresAt, now);
-        durableReceiptRecorded = true;
-      },
-      onBeforeProcessWrite: () => {
-        seenStore.markSeen(payload.messageId, payload.expiresAt, now);
-        durableReceiptRecorded = true;
-      },
-      onProcessPreWriteRollback: () => {
-        try {
-          seenStore.unmarkSeen(payload.messageId);
-        } catch {
-          // Best-effort rollback on pre-write failure.
+
+  const runOnLane = (): Promise<DetailedDeliveryResult> => enqueueRootSessionLane(rootKey, async () => {
+    let durableReceiptRecorded = false;
+    try {
+      if (inboundLaneEpoch !== laneEpoch) {
+        return { outcome: 'in_flight', ackSucceeded: false, needsRetry: true };
+      }
+      if (needsSerialTurnGate) {
+        if (deps.waitForRootTurnIdle) {
+          await deps.waitForRootTurnIdle(rootKey, payload.expiresAt, laneEpoch);
+        } else {
+          await waitForDefaultRootTurnIdle(rootKey, payload.expiresAt, laneEpoch, nowFn);
         }
-        durableReceiptRecorded = false;
-      },
-    });
-    if (dispatchOutcome === 'capacity_exhausted') {
-      logger.warn(
-        { messageId: payload.messageId, toSession: payload.toSession },
-        'Cross-server collab transport queue full; preserving existing queued entries and leaving server row pending',
-      );
-      return { outcome: 'capacity_exhausted', ackSucceeded: false, needsRetry: true };
-    }
-    if (
-      (dispatchOutcome === 'aborted' || dispatchOutcome === 'rejected' || dispatchOutcome === false)
-      && !durableReceiptRecorded
-    ) {
-      logger.warn({ messageId: payload.messageId, toSession: payload.toSession, dispatchOutcome }, 'Cross-server collab local dispatch did not commit; keeping pending for retry');
-      return { outcome: 'target_not_found', ackSucceeded: false, needsRetry: true };
-    }
-    if (!durableReceiptRecorded) {
-      seenStore.markSeen(payload.messageId, payload.expiresAt, now);
-    }
-    const ackSucceeded = await emitAck(payload.messageId, deps);
-    return { outcome: 'delivered', ackSucceeded, needsRetry: !ackSucceeded };
-  } catch (err) {
-    if (durableReceiptRecorded) {
-      logger.warn(
-        { err, messageId: payload.messageId, toSession: payload.toSession },
-        'Cross-server collab dispatch threw after durable local receipt; ACKing without replay',
-      );
+        if (inboundLaneEpoch !== laneEpoch) {
+          return { outcome: 'in_flight', ackSucceeded: false, needsRetry: true };
+        }
+      }
+
+      const activeNow = nowFn();
+      if (payload.expiresAt <= activeNow) {
+        const ackSucceeded = await emitAck(payload.messageId, deps);
+        return { outcome: 'expired', ackSucceeded, needsRetry: !ackSucceeded };
+      }
+      if (seenStore.has(payload.messageId, activeNow)) {
+        const ackSucceeded = await emitAck(payload.messageId, deps);
+        return { outcome: 'deduplicated', ackSucceeded, needsRetry: !ackSucceeded };
+      }
+
+      const target = getSessionFn(payload.toSession);
+      if (!target || !isEligibleCollabTargetSession({
+        name: target.name,
+        role: target.role,
+        label: target.label,
+      })) {
+        logger.warn({ messageId: payload.messageId, toSession: payload.toSession }, 'Cross-server collab target session missing or ineligible');
+        return { outcome: 'target_not_found', ackSucceeded: false, needsRetry: true };
+      }
+
+      let effectiveSharedActor = payload.sharedActor;
+      let effectiveAuthority = typeof payload[SHARED_MACHINE_AUTHORITY_FIELD] === 'string'
+        && payload[SHARED_MACHINE_AUTHORITY_FIELD]!.trim().length > 0
+        ? payload[SHARED_MACHINE_AUTHORITY_FIELD]!.trim()
+        : undefined;
+
+      if (payload.requiresParticipantTurn === true && !effectiveAuthority) {
+        const redeemFn = deps.redeemInboundAuthority
+          ?? ((id: string) => collabRedeemInboundMessage(id));
+        try {
+          const redeemed = await redeemFn(payload.messageId);
+          if (redeemed.requiresParticipantTurn !== false) {
+            const redeemedToken = typeof redeemed[SHARED_MACHINE_AUTHORITY_FIELD] === 'string'
+              ? redeemed[SHARED_MACHINE_AUTHORITY_FIELD]!.trim()
+              : '';
+            const redeemedActor = redeemed.sharedActor ?? effectiveSharedActor;
+            if (!isValidParticipantSharedActor(redeemedActor) || !redeemedToken) {
+              logger.warn({ messageId: payload.messageId }, 'Redeemed collab inbound turn lacked valid participant identity or authority');
+              return { outcome: 'target_not_found', ackSucceeded: false, needsRetry: false };
+            }
+            effectiveSharedActor = redeemedActor;
+            effectiveAuthority = redeemedToken;
+          } else {
+            effectiveSharedActor = undefined;
+            effectiveAuthority = undefined;
+          }
+        } catch (err) {
+          const denial = isPermanentRedeemDenial(err);
+          if (denial.permanent) {
+            logger.warn({ err, messageId: payload.messageId }, 'Cross-server collab inbound authority redemption denied; dropping turn dispatch');
+            const ackSucceeded = denial.ackExpiredOrMissing ? await emitAck(payload.messageId, deps) : false;
+            return { outcome: 'target_not_found', ackSucceeded, needsRetry: false };
+          }
+          logger.warn({ err, messageId: payload.messageId }, 'Transient error redeeming cross-server collab turn authority; keeping pending');
+          return { outcome: 'target_not_found', ackSucceeded: false, needsRetry: true };
+        }
+      }
+
+      const dispatchFn = deps.dispatchMessage ?? dispatchSessionMessage;
+      const text = buildCollabInboundMessageText(payload);
+      const localMessageId = deterministicSendMessageId(`collab:${payload.messageId}`);
+      const dispatchOutcome = await dispatchFn(target, text, {
+        dispatchId: createSendDispatchId(),
+        messageId: localMessageId,
+        durableQueue: true,
+        preserveExistingOnFull: true,
+        messageOrigin: CHAT_MESSAGE_ORIGINS.AGENT,
+        ...(effectiveSharedActor ? { sharedActor: effectiveSharedActor } : {}),
+        ...(effectiveAuthority ? { [SHARED_MACHINE_AUTHORITY_FIELD]: effectiveAuthority } : {}),
+        isAlreadyCommitted: () => seenStore.has(payload.messageId, activeNow),
+        onDurableReceipt: () => {
+          seenStore.markSeen(payload.messageId, payload.expiresAt, activeNow);
+          durableReceiptRecorded = true;
+        },
+        onBeforeProcessWrite: () => {
+          seenStore.markSeen(payload.messageId, payload.expiresAt, activeNow);
+          durableReceiptRecorded = true;
+        },
+        onProcessPreWriteRollback: () => {
+          try {
+            seenStore.unmarkSeen(payload.messageId);
+          } catch {
+            // Best-effort rollback on pre-write failure.
+          }
+          durableReceiptRecorded = false;
+        },
+      });
+      if (dispatchOutcome === 'capacity_exhausted') {
+        logger.warn(
+          { messageId: payload.messageId, toSession: payload.toSession },
+          'Cross-server collab transport queue full; preserving existing queued entries and leaving server row pending',
+        );
+        return { outcome: 'capacity_exhausted', ackSucceeded: false, needsRetry: true };
+      }
+      if (
+        (dispatchOutcome === 'aborted' || dispatchOutcome === 'rejected' || dispatchOutcome === false)
+        && !durableReceiptRecorded
+      ) {
+        logger.warn({ messageId: payload.messageId, toSession: payload.toSession, dispatchOutcome }, 'Cross-server collab local dispatch did not commit; keeping pending for retry');
+        return { outcome: 'target_not_found', ackSucceeded: false, needsRetry: true };
+      }
+      if (!durableReceiptRecorded) {
+        seenStore.markSeen(payload.messageId, payload.expiresAt, activeNow);
+      }
       const ackSucceeded = await emitAck(payload.messageId, deps);
       return { outcome: 'delivered', ackSucceeded, needsRetry: !ackSucceeded };
+    } catch (err) {
+      if (durableReceiptRecorded) {
+        logger.warn(
+          { err, messageId: payload.messageId, toSession: payload.toSession },
+          'Cross-server collab dispatch threw after durable local receipt; ACKing without replay',
+        );
+        const ackSucceeded = await emitAck(payload.messageId, deps);
+        return { outcome: 'delivered', ackSucceeded, needsRetry: !ackSucceeded };
+      }
+      logger.warn({ err, messageId: payload.messageId, toSession: payload.toSession }, 'Cross-server collab local dispatch failed');
+      throw err;
+    } finally {
+      inFlightMessageIds.delete(payload.messageId);
     }
-    logger.warn({ err, messageId: payload.messageId, toSession: payload.toSession }, 'Cross-server collab local dispatch failed');
-    throw err;
-  } finally {
-    inFlightMessageIds.delete(payload.messageId);
+  });
+
+  if (options?.deferBusyRoot && isBusyNow) {
+    const bgPromise = runOnLane().catch((err) => {
+      logger.warn({ err, messageId: payload.messageId }, 'Deferred queued collab inbound execution failed');
+    });
+    backgroundInboundPromises.add(bgPromise);
+    void bgPromise.finally(() => {
+      backgroundInboundPromises.delete(bgPromise);
+    });
+    return { outcome: 'in_flight', ackSucceeded: true, needsRetry: false };
+  }
+
+  return runOnLane();
+}
+
+export async function waitForCollabInboundQueuesForTests(): Promise<void> {
+  while (backgroundInboundPromises.size > 0) {
+    await Promise.all([...backgroundInboundPromises]);
   }
 }
 
@@ -356,6 +559,7 @@ function defaultDepsForLink(serverLink: ServerLink | null, clientDeps?: CollabCl
       ? (messageId: string) => serverLink.trySend({ type: COLLAB_WS_MSG.ACK, messageId })
       : undefined,
     sendHttpAck: (messageId) => collabAckMessageHttp(messageId, clientDeps),
+    redeemInboundAuthority: (messageId) => collabRedeemInboundMessage(messageId, clientDeps),
   };
 }
 
@@ -374,7 +578,7 @@ export async function handleCollabDeliverFrame(
   };
   let needsRetry = false;
   try {
-    const detailed = await deliverInboundCollabPayloadDetailed(frame.message, mergedDeps);
+    const detailed = await deliverInboundCollabPayloadDetailed(frame.message, mergedDeps, { deferBusyRoot: true });
     needsRetry = detailed.needsRetry;
   } catch (err) {
     logger.warn({ err, messageId: frame.message.messageId }, 'Live WS collab frame delivery failed; scheduling bounded pending retry');
@@ -400,6 +604,7 @@ let drainEpoch = 0;
 
 export function cancelPendingCollabDrainRetry(): void {
   drainEpoch += 1;
+  inboundLaneEpoch += 1;
   if (pendingResumeTimer) {
     clearTimeout(pendingResumeTimer);
     pendingResumeTimer = null;
@@ -412,6 +617,8 @@ export function resetCollabInboundStateForTests(): void {
   cancelPendingCollabDrainRetry();
   rerunReconnectDrainRequested = false;
   inFlightMessageIds.clear();
+  rootSessionLanes.clear();
+  backgroundInboundPromises.clear();
   if (defaultSeenStore && typeof (defaultSeenStore as { close?: unknown }).close === 'function') {
     (defaultSeenStore as SqliteCollabSeenStore).close();
   }
@@ -483,7 +690,7 @@ async function runPaginatedReconnectDrain(
     for (const item of page.messages) {
       if (!isValidCollabDeliverPayload(item)) continue;
       try {
-        const detailed = await deliverInboundCollabPayloadDetailed(item, effectiveDeps);
+        const detailed = await deliverInboundCollabPayloadDetailed(item, effectiveDeps, { deferBusyRoot: true });
         if (detailed.outcome === 'delivered') count += 1;
         else if (detailed.outcome === 'capacity_exhausted') sawCapacityExhausted = true;
         if (detailed.needsRetry && detailed.outcome !== 'capacity_exhausted') {
