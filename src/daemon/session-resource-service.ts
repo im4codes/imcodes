@@ -231,7 +231,10 @@ export async function releaseSessionResource(
 }
 
 export async function releaseSessionResources(record: SessionRecord): Promise<ReleaseSummary> {
-  unregisterSessionCodexProxyRoute(record.name, buildSessionProxyOwnerToken(record));
+  unregisterSessionCodexProxyRoute(record.name, {
+    expectedOwnerToken: buildSessionProxyOwnerToken(record),
+    requireExactOwnerMatch: true,
+  });
   const owner = sessionResourceOwner(record);
   // Older persisted records may not carry the owner tuple. The session name
   // remains an exact terminal ownership boundary, so release those rows when

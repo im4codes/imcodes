@@ -8,6 +8,7 @@ import {
   buildSessionProxyOwnerToken,
   buildUpstreamHeaders,
   buildUpstreamTargetUrl,
+  capturePersistedCodexProxySnapshot,
   getCodexResponsesProxyConcurrencyTrackerCount,
   getCodexResponsesProxyPort,
   getCodexResponsesProxyRouteCount,
@@ -972,5 +973,108 @@ enabled = true
     expect(getPersistedSessionCodexProxyMeta('deck_repeat_s1')).toBeUndefined();
     expect(getCodexResponsesProxyRouteCount()).toBe(0);
     expect((await fetch(`${reg1.proxyBaseUrl}/responses`, { method: 'POST', headers: { connection: 'close' }, body: '{}' })).status).toBe(404);
+  });
+
+  it('rejects stale restore, stale expectedRouteId, and stale pre-enumeration reconcile calls (A -> B -> late A) without revoking same-named owner B', async () => {
+    const tempHome = mkdtempSync(join(tmpdir(), 'codex-proxy-stale-restore-'));
+    tempDirs.push(tempHome);
+    vi.stubEnv('IMCODES_HOME', tempHome);
+
+    const hostA = await startMockUpstream((_req, res) => {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ id: 'ok_a', output: [] }));
+    });
+    const hostB = await startMockUpstream((_req, res) => {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ id: 'ok_b', output: [] }));
+    });
+
+    const ownerA = buildSessionProxyOwnerToken({ sessionInstanceId: 'inst-stale', runtimeEpoch: 'ep-A' })!;
+    const ownerB = buildSessionProxyOwnerToken({ sessionInstanceId: 'inst-stale', runtimeEpoch: 'ep-B' })!;
+    const ownerDead = buildSessionProxyOwnerToken({ sessionInstanceId: 'inst-dead', runtimeEpoch: 'ep-dead' })!;
+    const ownerNew = buildSessionProxyOwnerToken({ sessionInstanceId: 'inst-new', runtimeEpoch: 'ep-new' })!;
+
+    const regA = await registerSessionCodexProxyRoute(
+      'deck_same_name_race',
+      { baseUrl: hostA.baseUrl, apiKey: 'key-A', allowClientAuthPassthrough: false },
+      { ownerToken: ownerA, persistForProcessRestart: true, ccPreset: 'preset-a' },
+    );
+    const regDead = await registerSessionCodexProxyRoute(
+      'deck_dead_before_enum',
+      { baseUrl: hostA.baseUrl, apiKey: 'key-dead', allowClientAuthPassthrough: false },
+      { ownerToken: ownerDead, persistForProcessRestart: true, ccPreset: 'preset-a' },
+    );
+
+    // Capture persisted candidate snapshot before enumeration, while A & dead exist.
+    const preEnumSnapshot = capturePersistedCodexProxySnapshot();
+    expect(preEnumSnapshot.get('deck_same_name_race')?.routeId).toBe(regA.routeId);
+    expect(preEnumSnapshot.get('deck_dead_before_enum')?.routeId).toBe(regDead.routeId);
+
+    // Rotate same-named session from ownerA to ownerB (and start a brand-new session after snapshot).
+    const regB = await registerSessionCodexProxyRoute(
+      'deck_same_name_race',
+      { baseUrl: hostB.baseUrl, apiKey: 'key-B', allowClientAuthPassthrough: false },
+      { ownerToken: ownerB, persistForProcessRestart: true, ccPreset: 'preset-b' },
+    );
+    const regNew = await registerSessionCodexProxyRoute(
+      'deck_created_after_enum',
+      { baseUrl: hostB.baseUrl, apiKey: 'key-new', allowClientAuthPassthrough: false },
+      { ownerToken: ownerNew, persistForProcessRestart: true, ccPreset: 'preset-b' },
+    );
+    expect(regB.routeId).not.toBe(regA.routeId);
+
+    // 1) Late restore with stale ownerA (both with and without expectedRouteId) and stale routeId must return null and NEVER revoke B.
+    expect(await restorePersistedSessionCodexProxyRoute({
+      sessionName: 'deck_same_name_race',
+      upstream: { baseUrl: hostA.baseUrl, apiKey: 'key-A' },
+      expectedOwnerToken: ownerA,
+    })).toBeNull();
+    expect(await restorePersistedSessionCodexProxyRoute({
+      sessionName: 'deck_same_name_race',
+      upstream: { baseUrl: hostA.baseUrl, apiKey: 'key-A' },
+      expectedOwnerToken: ownerA,
+      expectedRouteId: regA.routeId,
+    })).toBeNull();
+    expect(await restorePersistedSessionCodexProxyRoute({
+      sessionName: 'deck_same_name_race',
+      upstream: { baseUrl: hostB.baseUrl, apiKey: 'key-B' },
+      expectedOwnerToken: ownerB,
+      expectedRouteId: regA.routeId,
+    })).toBeNull();
+
+    // 2) Guarded unregister with undefined ownerToken or stale ownerToken/routeId must NEVER revoke B.
+    unregisterSessionCodexProxyRoute('deck_same_name_race', { expectedOwnerToken: undefined, requireExactOwnerMatch: true });
+    unregisterSessionCodexProxyRoute('deck_same_name_race', { expectedOwnerToken: ownerA, expectedRouteId: regA.routeId, requireExactOwnerMatch: true });
+
+    // 3) Late reconcile using the pre-enumeration snapshot must prune only unchanged stale deck_dead_before_enum,
+    // leaving both rotated B and newly created deck_created_after_enum intact in memory and on disk!
+    reconcilePersistedCodexProxyRoutes(new Map([['deck_same_name_race', ownerA]]), {
+      candidateRoutes: preEnumSnapshot,
+    });
+    expect(getPersistedSessionCodexProxyMeta('deck_dead_before_enum')).toBeUndefined();
+    expect(getPersistedSessionCodexProxyMeta('deck_same_name_race')).toMatchObject({
+      routeId: regB.routeId,
+      ownerToken: ownerB,
+    });
+    expect(getPersistedSessionCodexProxyMeta('deck_created_after_enum')).toMatchObject({
+      routeId: regNew.routeId,
+      ownerToken: ownerNew,
+    });
+    expect(getCodexResponsesProxyRouteCount()).toBe(2);
+    expect((await fetch(`${regB.proxyBaseUrl}/responses`, { method: 'POST', headers: { connection: 'close' }, body: '{}' })).status).toBe(200);
+    expect((await fetch(`${regNew.proxyBaseUrl}/responses`, { method: 'POST', headers: { connection: 'close' }, body: '{}' })).status).toBe(200);
+    expect((await fetch(`${regA.proxyBaseUrl}/responses`, { method: 'POST', headers: { connection: 'close' }, body: '{}' })).status).toBe(404);
+    expect((await fetch(`${regDead.proxyBaseUrl}/responses`, { method: 'POST', headers: { connection: 'close' }, body: '{}' })).status).toBe(404);
+
+    // 4) After another proxy shutdown, B's persisted metadata can still be restored to its original URL!
+    await shutdownCodexResponsesProxy();
+    const restoredB = await restorePersistedSessionCodexProxyRoute({
+      sessionName: 'deck_same_name_race',
+      upstream: { baseUrl: hostB.baseUrl, apiKey: 'key-B', allowClientAuthPassthrough: false },
+      expectedOwnerToken: ownerB,
+      expectedRouteId: regB.routeId,
+    });
+    expect(restoredB?.proxyBaseUrl).toBe(regB.proxyBaseUrl);
+    expect((await fetch(`${regB.proxyBaseUrl}/responses`, { method: 'POST', headers: { connection: 'close' }, body: '{}' })).status).toBe(200);
   });
 });

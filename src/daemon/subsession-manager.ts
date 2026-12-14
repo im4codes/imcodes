@@ -637,7 +637,10 @@ export async function startSubSession(sub: SubSessionRecord): Promise<void> {
     void injectInit();
   } catch (error) {
     if (!subLaunchCommitted && registeredProxyOwnerToken) {
-      unregisterSessionCodexProxyRoute(sessionName, registeredProxyOwnerToken);
+      unregisterSessionCodexProxyRoute(sessionName, {
+        expectedOwnerToken: registeredProxyOwnerToken,
+        requireExactOwnerMatch: true,
+      });
     }
     if (!recoveryHandedOff) releaseRecovery?.();
     throw error;

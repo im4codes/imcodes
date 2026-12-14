@@ -149,7 +149,12 @@ vi.mock('../../src/agent/provider-registry.js', async (importOriginal) => {
 import { DEFAULT_CODEX_SESSION_MODEL } from '../../src/shared/models/options.js';
 
 import { launchSession, relaunchSessionWithSettings, respawnSession, restoreFromStore } from '../../src/agent/session-manager.js';
-import { getCodexResponsesProxyRouteCount, shutdownCodexResponsesProxy } from '../../src/daemon/codex-responses-proxy.js';
+import { restoreSurvivingCodexProxyRouteIfNeeded } from '../../src/daemon/codex-process-preset.js';
+import {
+  getCodexResponsesProxyRouteCount,
+  getPersistedSessionCodexProxyMeta,
+  shutdownCodexResponsesProxy,
+} from '../../src/daemon/codex-responses-proxy.js';
 import { startSubSession, stopSubSession } from '../../src/daemon/subsession-manager.js';
 import { CodexUnsupportedPresetProtocolError, getSessionContextWindow, invalidateCache, savePresets } from '../../src/daemon/cc-presets.js';
 import { stopWatching as stopCodexWatching } from '../../src/daemon/codex-watcher.js';
@@ -881,6 +886,104 @@ describe('process-mode claude-code & codex preset/model relaunch', () => {
       expect(getCodexResponsesProxyRouteCount()).toBe(2);
     } finally {
       await shutdownCodexResponsesProxy({ clearPersisted: true });
+      await new Promise<void>((resolve) => mockServer.close(() => resolve()));
+    }
+  });
+
+  it('protects rotated same-named owner B and newly launched sessions against concurrent restoreFromStore and stale restoreSurvivingCodexProxyRouteIfNeeded', async () => {
+    const { createServer } = await import('node:http');
+    const mockServer = createServer((_req, res) => {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ id: 'upstream_concurrent', output: [] }));
+    });
+    await new Promise<void>((resolve) => mockServer.listen(0, '127.0.0.1', resolve));
+    const port = (mockServer.address() as import('node:net').AddressInfo).port;
+    const upstreamBase = `http://127.0.0.1:${port}/v1`;
+    try {
+      await savePresets([
+        {
+          name: 'ConcurrentPreset',
+          authType: 'openai',
+          wireApi: 'responses',
+          env: {
+            OPENAI_BASE_URL: upstreamBase,
+            OPENAI_API_KEY: 'concurrent-key',
+            OPENAI_MODEL: 'gpt-custom-main',
+          },
+        },
+      ]);
+
+      await launchSession({
+        name: 'deck_concurrent_brain',
+        projectName: 'concurrent',
+        role: 'brain',
+        agentType: 'codex',
+        projectDir: stateDir,
+        fresh: true,
+        ccPreset: 'ConcurrentPreset',
+      });
+      const recordA = { ...storeMocks.records.get('deck_concurrent_brain') };
+      const urlA = String((tmuxMocks.newSession.mock.calls.at(-1) as any[])[2].env.OPENAI_BASE_URL);
+      const routeIdA = getPersistedSessionCodexProxyMeta('deck_concurrent_brain')?.routeId;
+      expect(routeIdA).toBeTruthy();
+
+      // Pause restoreFromStore mid-flight during tmuxListSessions() after snapshotting recordA + persisted A.
+      let releaseListSessions!: (sessions: string[]) => void;
+      const listSessionsPromise = new Promise<string[]>((resolve) => {
+        releaseListSessions = resolve;
+      });
+      tmuxMocks.listSessions.mockReturnValueOnce(listSessionsPromise);
+      tmuxMocks.isPaneAlive.mockResolvedValue(true);
+
+      const pendingRestoreFromStore = restoreFromStore();
+      await Promise.resolve();
+
+      // While restoreFromStore awaits tmuxListSessions, replace deck_concurrent_brain with owner B and start a brand-new session.
+      await launchSession({
+        name: 'deck_concurrent_brain',
+        projectName: 'concurrent',
+        role: 'brain',
+        agentType: 'codex',
+        projectDir: stateDir,
+        fresh: true,
+        ccPreset: 'ConcurrentPreset',
+      });
+      const urlB = String((tmuxMocks.newSession.mock.calls.at(-1) as any[])[2].env.OPENAI_BASE_URL);
+      const metaB = getPersistedSessionCodexProxyMeta('deck_concurrent_brain');
+      expect(metaB?.routeId).toBeTruthy();
+      expect(metaB?.routeId).not.toBe(routeIdA);
+
+      await launchSession({
+        name: 'deck_brand_new_brain',
+        projectName: 'brandnew',
+        role: 'brain',
+        agentType: 'codex',
+        projectDir: stateDir,
+        fresh: true,
+        ccPreset: 'ConcurrentPreset',
+      });
+      const urlNew = String((tmuxMocks.newSession.mock.calls.at(-1) as any[])[2].env.OPENAI_BASE_URL);
+
+      releaseListSessions(['deck_concurrent_brain', 'deck_brand_new_brain']);
+      await pendingRestoreFromStore;
+
+      // Late restoreSurvivingCodexProxyRouteIfNeeded for stale recordA must also return false without clobbering B.
+      expect(await restoreSurvivingCodexProxyRouteIfNeeded(recordA)).toBe(false);
+
+      expect((await fetch(`${urlB}/responses`, { method: 'POST', headers: { connection: 'close' }, body: '{}' })).status).toBe(200);
+      expect((await fetch(`${urlNew}/responses`, { method: 'POST', headers: { connection: 'close' }, body: '{}' })).status).toBe(200);
+      expect((await fetch(`${urlA}/responses`, { method: 'POST', headers: { connection: 'close' }, body: '{}' })).status).toBe(404);
+      expect(getPersistedSessionCodexProxyMeta('deck_concurrent_brain')?.routeId).toBe(metaB?.routeId);
+
+      // Simulate daemon restart after the race: B's persisted route still recovers cleanly at urlB!
+      await shutdownCodexResponsesProxy();
+      tmuxMocks.listSessions.mockResolvedValueOnce(['deck_concurrent_brain', 'deck_brand_new_brain']);
+      await restoreFromStore();
+      expect((await fetch(`${urlB}/responses`, { method: 'POST', headers: { connection: 'close' }, body: '{}' })).status).toBe(200);
+      expect((await fetch(`${urlNew}/responses`, { method: 'POST', headers: { connection: 'close' }, body: '{}' })).status).toBe(200);
+    } finally {
+      await shutdownCodexResponsesProxy({ clearPersisted: true });
+      mockServer.closeAllConnections?.();
       await new Promise<void>((resolve) => mockServer.close(() => resolve()));
     }
   });

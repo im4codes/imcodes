@@ -194,32 +194,43 @@ export async function bindProcessSessionCodexProxy(params: {
     }
     return { registeredOwnerToken: params.ownerToken };
   }
-  unregisterSessionCodexProxyRoute(params.sessionName, params.previousOwnerToken ?? params.ownerToken);
+  unregisterSessionCodexProxyRoute(params.sessionName, {
+    expectedOwnerToken: params.previousOwnerToken ?? params.ownerToken,
+    requireExactOwnerMatch: true,
+  });
   return {};
 }
 
 export async function restoreSurvivingCodexProxyRouteIfNeeded(record: SessionRecord): Promise<boolean> {
   if (record.agentType !== 'codex' || record.state === 'stopped') return false;
   const persistedMeta = getPersistedSessionCodexProxyMeta(record.name);
-  const effectiveCcPreset = record.ccPreset ?? persistedMeta?.ccPreset;
-  if (!effectiveCcPreset) return false;
+  if (!persistedMeta) return false;
   const expectedOwnerToken = buildSessionProxyOwnerToken(record);
+  if (persistedMeta.ownerToken !== expectedOwnerToken) return false;
+  const expectedRouteId = persistedMeta.routeId;
+  const effectiveCcPreset = record.ccPreset ?? persistedMeta.ccPreset;
+  if (!effectiveCcPreset) return false;
   try {
     const launchPresetState = await resolveProcessPresetLaunchState({
       agentType: 'codex',
       ccPreset: effectiveCcPreset,
-      requestedModel: persistedMeta?.requestedModel ?? record.requestedModel,
-      ccSessionId: persistedMeta?.ccSessionId ?? record.ccSessionId,
+      requestedModel: persistedMeta.requestedModel ?? record.requestedModel,
+      ccSessionId: persistedMeta.ccSessionId ?? record.ccSessionId,
       syncContextWindow: false,
     });
     if (!launchPresetState.codexProxyUpstream) {
-      unregisterSessionCodexProxyRoute(record.name, expectedOwnerToken);
+      unregisterSessionCodexProxyRoute(record.name, {
+        expectedOwnerToken,
+        expectedRouteId,
+        requireExactOwnerMatch: true,
+      });
       return false;
     }
     const restored = await restorePersistedSessionCodexProxyRoute({
       sessionName: record.name,
       upstream: launchPresetState.codexProxyUpstream,
       expectedOwnerToken,
+      expectedRouteId,
     });
     return Boolean(restored);
   } catch (err) {

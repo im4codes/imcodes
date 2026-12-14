@@ -49,11 +49,28 @@ export interface RestoreSessionProxyOptions {
   sessionName: string;
   upstream: CodexResponsesProxyUpstream;
   expectedOwnerToken?: string;
+  expectedRouteId?: string;
+}
+
+export interface PersistedSessionProxyCandidate {
+  routeId: string;
+  ownerToken?: string;
+}
+
+export interface ReconcilePersistedProxyOptions {
+  candidateRoutes?: ReadonlyMap<string, PersistedSessionProxyCandidate>;
+}
+
+export interface UnregisterSessionProxyOptions {
+  expectedOwnerToken?: string;
+  expectedRouteId?: string;
+  requireExactOwnerMatch?: boolean;
 }
 
 interface InternalProxyRoute {
   routeId: string;
   boundPort: number;
+  ownerToken?: string;
   upstream: CodexResponsesProxyUpstream;
   wireState: CodexResponsesWireState;
 }
@@ -80,6 +97,7 @@ interface PersistedProxyRoutesState {
 interface RevocationRecord {
   seq: number;
   ownerToken?: string;
+  requireExactOwnerMatch?: boolean;
 }
 
 const ROUTE_PATH_RE = /^\/r\/([0-9a-f]{32})(\/.*)?$/;
@@ -130,6 +148,7 @@ const sessionRoutes = new Map<string, SessionProxyEntry>();
 const sessionLockTails = new Map<string, Promise<void>>();
 let actionSeqCounter = 0;
 const activeSessionOpCounts = new Map<string, number>();
+const activeSessionRegisterCounts = new Map<string, number>();
 const sessionRevocations = new Map<string, RevocationRecord[]>();
 
 export function supportsSurvivingProcessProxy(params: {
@@ -266,10 +285,25 @@ function savePersistedSessionRoute(
   writePersistedRoutesState(state);
 }
 
+function ownersMatch(
+  expectedOwnerToken: string | undefined,
+  entryOwnerToken: string | undefined,
+  requireExactOwnerMatch = false,
+): boolean {
+  if (requireExactOwnerMatch) {
+    return expectedOwnerToken === entryOwnerToken;
+  }
+  if (expectedOwnerToken !== undefined && entryOwnerToken !== undefined) {
+    return expectedOwnerToken === entryOwnerToken;
+  }
+  return true;
+}
+
 function deletePersistedSessionRoute(
   sessionName: string,
   expectedOwnerToken?: string,
   expectedRouteId?: string,
+  requireExactOwnerMatch = false,
 ): void {
   const state = readPersistedRoutesState();
   const existing = state.sessions[sessionName];
@@ -277,7 +311,7 @@ function deletePersistedSessionRoute(
   if (expectedRouteId !== undefined && existing.routeId !== expectedRouteId) {
     return;
   }
-  if (expectedOwnerToken !== undefined && existing.ownerToken !== undefined && existing.ownerToken !== expectedOwnerToken) {
+  if (!ownersMatch(expectedOwnerToken, existing.ownerToken, requireExactOwnerMatch)) {
     return;
   }
   delete state.sessions[sessionName];
@@ -310,11 +344,19 @@ async function withSessionLock<T>(sessionName: string, fn: () => Promise<T>): Pr
   }
 }
 
-function recordSessionRevocation(sessionName: string, ownerToken?: string): void {
+function recordSessionRevocation(
+  sessionName: string,
+  ownerToken?: string,
+  requireExactOwnerMatch = false,
+): void {
   if ((activeSessionOpCounts.get(sessionName) ?? 0) <= 0) return;
   const seq = nextActionSeq();
   const list = sessionRevocations.get(sessionName) ?? [];
-  list.push({ seq, ...(ownerToken !== undefined ? { ownerToken } : {}) });
+  list.push({
+    seq,
+    ...(ownerToken !== undefined ? { ownerToken } : {}),
+    ...(requireExactOwnerMatch ? { requireExactOwnerMatch: true } : {}),
+  });
   if (list.length > 32) {
     list.splice(0, list.length - 32);
   }
@@ -326,6 +368,10 @@ function wasSessionRegisterRevoked(sessionName: string, enteredSeq: number, owne
   if (!list) return false;
   for (const rec of list) {
     if (rec.seq <= enteredSeq) continue;
+    if (rec.requireExactOwnerMatch) {
+      if (rec.ownerToken === ownerToken) return true;
+      continue;
+    }
     if (rec.ownerToken === undefined || ownerToken === undefined || rec.ownerToken === ownerToken) {
       return true;
     }
@@ -920,6 +966,7 @@ function addRouteWithId(
   routes.set(routeId, {
     routeId,
     boundPort: port,
+    ...(ownerToken !== undefined ? { ownerToken } : {}),
     upstream: normalizedUpstream,
     wireState: new CodexResponsesWireState(),
   });
@@ -938,29 +985,30 @@ function detachInMemorySessionRoute(
   sessionName: string,
   expectedOwnerToken?: string,
   expectedRouteId?: string,
+  requireExactOwnerMatch = false,
 ): boolean {
   const existing = sessionRoutes.get(sessionName);
   if (existing) {
     if (expectedRouteId !== undefined && existing.routeId !== expectedRouteId) {
-      if (expectedRouteId !== undefined && routes.has(expectedRouteId)) {
+      const orphan = routes.get(expectedRouteId);
+      if (orphan && ownersMatch(expectedOwnerToken, orphan.ownerToken, requireExactOwnerMatch)) {
         routes.delete(expectedRouteId);
       }
       return false;
     }
-    if (
-      expectedOwnerToken !== undefined
-      && existing.ownerToken !== undefined
-      && existing.ownerToken !== expectedOwnerToken
-    ) {
+    if (!ownersMatch(expectedOwnerToken, existing.ownerToken, requireExactOwnerMatch)) {
       return false;
     }
     routes.delete(existing.routeId);
     sessionRoutes.delete(sessionName);
     return true;
   }
-  if (expectedRouteId !== undefined && routes.has(expectedRouteId)) {
-    routes.delete(expectedRouteId);
-    return true;
+  if (expectedRouteId !== undefined) {
+    const orphan = routes.get(expectedRouteId);
+    if (orphan && ownersMatch(expectedOwnerToken, orphan.ownerToken, requireExactOwnerMatch)) {
+      routes.delete(expectedRouteId);
+      return true;
+    }
   }
   return false;
 }
@@ -969,9 +1017,10 @@ function revokeSessionRouteCompletely(
   sessionName: string,
   expectedOwnerToken?: string,
   expectedRouteId?: string,
+  requireExactOwnerMatch = false,
 ): void {
-  detachInMemorySessionRoute(sessionName, expectedOwnerToken, expectedRouteId);
-  deletePersistedSessionRoute(sessionName, expectedOwnerToken, expectedRouteId);
+  detachInMemorySessionRoute(sessionName, expectedOwnerToken, expectedRouteId, requireExactOwnerMatch);
+  deletePersistedSessionRoute(sessionName, expectedOwnerToken, expectedRouteId, requireExactOwnerMatch);
 }
 
 export async function registerCodexResponsesProxyRoute(
@@ -990,87 +1039,97 @@ export async function registerSessionCodexProxyRoute(
   upstream: CodexResponsesProxyUpstream,
   options: RegisterSessionProxyOptions = {},
 ): Promise<RegisteredCodexResponsesProxyRoute> {
-  return await trackLifecycleOp(async (enteredLifecycleGen) => {
-    const enteredSeq = nextActionSeq();
-    return await withSessionLock(sessionName, async () => {
-      assertLifecycleActive(enteredLifecycleGen);
-      const nextKey = buildCodexProxyUpstreamKey(upstream);
-      const ownerToken = options.ownerToken;
-      const existing = sessionRoutes.get(sessionName);
-      if (
-        existing
-        && existing.upstreamKey === nextKey
-        && existing.ownerToken === ownerToken
-        && routes.has(existing.routeId)
-      ) {
-        const routeEntry = routes.get(existing.routeId)!;
-        const listenerAlive = (proxyServer?.listening && proxyPort === routeEntry.boundPort)
-          || Boolean(recoveryServers.get(routeEntry.boundPort)?.listening);
-        if (listenerAlive) {
-          if (options.persistForProcessRestart) {
-            savePersistedSessionRoute(sessionName, {
-              routeId: existing.routeId,
-              port: routeEntry.boundPort,
-              targetFingerprint: buildUpstreamTargetFingerprint(upstream.baseUrl),
-              ...(ownerToken !== undefined ? { ownerToken } : {}),
-              ...(options.ccPreset ? { ccPreset: options.ccPreset } : {}),
-              ...(options.requestedModel ? { requestedModel: options.requestedModel } : {}),
-              ...(options.ccSessionId ? { ccSessionId: options.ccSessionId } : {}),
-              updatedAt: Date.now(),
-            });
+  activeSessionRegisterCounts.set(sessionName, (activeSessionRegisterCounts.get(sessionName) ?? 0) + 1);
+  try {
+    return await trackLifecycleOp(async (enteredLifecycleGen) => {
+      const enteredSeq = nextActionSeq();
+      return await withSessionLock(sessionName, async () => {
+        assertLifecycleActive(enteredLifecycleGen);
+        const nextKey = buildCodexProxyUpstreamKey(upstream);
+        const ownerToken = options.ownerToken;
+        const existing = sessionRoutes.get(sessionName);
+        if (
+          existing
+          && existing.upstreamKey === nextKey
+          && existing.ownerToken === ownerToken
+          && routes.has(existing.routeId)
+        ) {
+          const routeEntry = routes.get(existing.routeId)!;
+          const listenerAlive = (proxyServer?.listening && proxyPort === routeEntry.boundPort)
+            || Boolean(recoveryServers.get(routeEntry.boundPort)?.listening);
+          if (listenerAlive) {
+            if (options.persistForProcessRestart) {
+              savePersistedSessionRoute(sessionName, {
+                routeId: existing.routeId,
+                port: routeEntry.boundPort,
+                targetFingerprint: buildUpstreamTargetFingerprint(upstream.baseUrl),
+                ...(ownerToken !== undefined ? { ownerToken } : {}),
+                ...(options.ccPreset ? { ccPreset: options.ccPreset } : {}),
+                ...(options.requestedModel ? { requestedModel: options.requestedModel } : {}),
+                ...(options.ccSessionId ? { ccSessionId: options.ccSessionId } : {}),
+                updatedAt: Date.now(),
+              });
+            }
+            return existing;
           }
-          return existing;
         }
-      }
 
-      const port = await ensureProxyListening(enteredLifecycleGen);
-      assertLifecycleActive(enteredLifecycleGen);
-      if (wasSessionRegisterRevoked(sessionName, enteredSeq, ownerToken)) {
-        throw new Error(`Session proxy registration superseded or revoked for ${sessionName}`);
-      }
-
-      const prev = sessionRoutes.get(sessionName);
-      if (prev) {
-        detachInMemorySessionRoute(sessionName, prev.ownerToken, prev.routeId);
-        if (prev.persisted && !options.persistForProcessRestart) {
-          deletePersistedSessionRoute(sessionName, prev.ownerToken, prev.routeId);
+        const port = await ensureProxyListening(enteredLifecycleGen);
+        assertLifecycleActive(enteredLifecycleGen);
+        if (wasSessionRegisterRevoked(sessionName, enteredSeq, ownerToken)) {
+          throw new Error(`Session proxy registration superseded or revoked for ${sessionName}`);
         }
-      }
 
-      const routeId = randomBytes(16).toString('hex');
-      const registered = addRouteWithId(routeId, port, upstream, ownerToken);
-      const wrapped: SessionProxyEntry = {
-        ...registered,
-        persisted: options.persistForProcessRestart === true,
-        unregister: () => {
-          detachInMemorySessionRoute(sessionName, ownerToken, registered.routeId);
-          if (options.persistForProcessRestart) {
-            deletePersistedSessionRoute(sessionName, ownerToken, registered.routeId);
+        const prev = sessionRoutes.get(sessionName);
+        if (prev) {
+          detachInMemorySessionRoute(sessionName, prev.ownerToken, prev.routeId, true);
+          if (prev.persisted && !options.persistForProcessRestart) {
+            deletePersistedSessionRoute(sessionName, prev.ownerToken, prev.routeId, true);
           }
-        },
-      };
-      sessionRoutes.set(sessionName, wrapped);
-      if (options.persistForProcessRestart) {
-        savePersistedSessionRoute(sessionName, {
-          routeId,
-          port,
-          targetFingerprint: buildUpstreamTargetFingerprint(upstream.baseUrl),
-          ...(ownerToken !== undefined ? { ownerToken } : {}),
-          ...(options.ccPreset ? { ccPreset: options.ccPreset } : {}),
-          ...(options.requestedModel ? { requestedModel: options.requestedModel } : {}),
-          ...(options.ccSessionId ? { ccSessionId: options.ccSessionId } : {}),
-          updatedAt: Date.now(),
-        });
-      }
-      return wrapped;
+        }
+
+        const routeId = randomBytes(16).toString('hex');
+        const registered = addRouteWithId(routeId, port, upstream, ownerToken);
+        const wrapped: SessionProxyEntry = {
+          ...registered,
+          persisted: options.persistForProcessRestart === true,
+          unregister: () => {
+            detachInMemorySessionRoute(sessionName, ownerToken, registered.routeId, true);
+            if (options.persistForProcessRestart) {
+              deletePersistedSessionRoute(sessionName, ownerToken, registered.routeId, true);
+            }
+          },
+        };
+        sessionRoutes.set(sessionName, wrapped);
+        if (options.persistForProcessRestart) {
+          savePersistedSessionRoute(sessionName, {
+            routeId,
+            port,
+            targetFingerprint: buildUpstreamTargetFingerprint(upstream.baseUrl),
+            ...(ownerToken !== undefined ? { ownerToken } : {}),
+            ...(options.ccPreset ? { ccPreset: options.ccPreset } : {}),
+            ...(options.requestedModel ? { requestedModel: options.requestedModel } : {}),
+            ...(options.ccSessionId ? { ccSessionId: options.ccSessionId } : {}),
+            updatedAt: Date.now(),
+          });
+        }
+        return wrapped;
+      });
     });
-  });
+  } finally {
+    const nextRegCount = (activeSessionRegisterCounts.get(sessionName) ?? 1) - 1;
+    if (nextRegCount <= 0) {
+      activeSessionRegisterCounts.delete(sessionName);
+    } else {
+      activeSessionRegisterCounts.set(sessionName, nextRegCount);
+    }
+  }
 }
 
 export async function restorePersistedSessionCodexProxyRoute(
   options: RestoreSessionProxyOptions,
 ): Promise<RegisteredCodexResponsesProxyRoute | null> {
-  const { sessionName, upstream, expectedOwnerToken } = options;
+  const { sessionName, upstream, expectedOwnerToken, expectedRouteId } = options;
   return await trackLifecycleOp(async (enteredLifecycleGen) => {
     const enteredSeq = nextActionSeq();
     return await withSessionLock(sessionName, async () => {
@@ -1078,12 +1137,10 @@ export async function restorePersistedSessionCodexProxyRoute(
       const state = readPersistedRoutesState();
       const persisted = state.sessions[sessionName];
       if (!persisted) return null;
-      if (
-        expectedOwnerToken !== undefined
-        && persisted.ownerToken !== undefined
-        && persisted.ownerToken !== expectedOwnerToken
-      ) {
-        revokeSessionRouteCompletely(sessionName, persisted.ownerToken, persisted.routeId);
+      if (expectedRouteId !== undefined && persisted.routeId !== expectedRouteId) {
+        return null;
+      }
+      if (persisted.ownerToken !== expectedOwnerToken) {
         return null;
       }
 
@@ -1093,7 +1150,7 @@ export async function restorePersistedSessionCodexProxyRoute(
           { session: sessionName, route: routeFingerprint(persisted.routeId) },
           'codex-responses-proxy refused cross-target restore for surviving process session',
         );
-        revokeSessionRouteCompletely(sessionName, persisted.ownerToken, persisted.routeId);
+        revokeSessionRouteCompletely(sessionName, persisted.ownerToken, persisted.routeId, true);
         return null;
       }
 
@@ -1102,6 +1159,7 @@ export async function restorePersistedSessionCodexProxyRoute(
       if (
         existing
         && existing.routeId === persisted.routeId
+        && existing.ownerToken === persisted.ownerToken
         && existing.upstreamKey === nextKey
         && routes.get(existing.routeId)?.boundPort === persisted.port
       ) {
@@ -1124,6 +1182,15 @@ export async function restorePersistedSessionCodexProxyRoute(
       if (wasSessionRegisterRevoked(sessionName, enteredSeq, persisted.ownerToken)) {
         return null;
       }
+      const latestPersisted = readPersistedRoutesState().sessions[sessionName];
+      if (
+        !latestPersisted
+        || latestPersisted.routeId !== persisted.routeId
+        || latestPersisted.ownerToken !== persisted.ownerToken
+        || latestPersisted.targetFingerprint !== currentFingerprint
+      ) {
+        return null;
+      }
 
       // In-place refresh: replace only the in-memory route entry while preserving persisted disk metadata
       // (and preserve existing wireState if the same routeId is being refreshed in memory for key/header rotation).
@@ -1131,7 +1198,7 @@ export async function restorePersistedSessionCodexProxyRoute(
         ? routes.get(persisted.routeId)?.wireState
         : undefined;
       if (existing) {
-        detachInMemorySessionRoute(sessionName, existing.ownerToken, existing.routeId);
+        detachInMemorySessionRoute(sessionName, existing.ownerToken, existing.routeId, true);
       }
 
       const registered = addRouteWithId(persisted.routeId, persisted.port, upstream, persisted.ownerToken);
@@ -1143,8 +1210,8 @@ export async function restorePersistedSessionCodexProxyRoute(
         ...registered,
         persisted: true,
         unregister: () => {
-          detachInMemorySessionRoute(sessionName, persisted.ownerToken, persisted.routeId);
-          deletePersistedSessionRoute(sessionName, persisted.ownerToken, persisted.routeId);
+          detachInMemorySessionRoute(sessionName, persisted.ownerToken, persisted.routeId, true);
+          deletePersistedSessionRoute(sessionName, persisted.ownerToken, persisted.routeId, true);
         },
       };
       sessionRoutes.set(sessionName, wrapped);
@@ -1161,23 +1228,52 @@ export function getPersistedSessionCodexProxyMeta(sessionName: string): Persiste
   return readPersistedRoutesState().sessions[sessionName];
 }
 
+export function capturePersistedCodexProxySnapshot(): Map<string, PersistedSessionProxyCandidate> {
+  const state = readPersistedRoutesState();
+  const snapshot = new Map<string, PersistedSessionProxyCandidate>();
+  for (const [name, entry] of Object.entries(state.sessions)) {
+    snapshot.set(name, {
+      routeId: entry.routeId,
+      ...(entry.ownerToken !== undefined ? { ownerToken: entry.ownerToken } : {}),
+    });
+  }
+  return snapshot;
+}
+
 export function reconcilePersistedCodexProxyRoutes(
   activeOwnerTokensBySession: ReadonlyMap<string, string | undefined>,
+  options: ReconcilePersistedProxyOptions = {},
 ): void {
   const state = readPersistedRoutesState();
+  const candidates = options.candidateRoutes;
   let changed = false;
-  for (const [name, entry] of Object.entries(state.sessions)) {
-    if (!activeOwnerTokensBySession.has(name)) {
-      detachInMemorySessionRoute(name, entry.ownerToken, entry.routeId);
-      delete state.sessions[name];
-      changed = true;
-      continue;
+
+  const processCandidate = (name: string, expectedRouteId: string, expectedOwnerToken: string | undefined): void => {
+    const current = state.sessions[name];
+    if (!current) return;
+    if (current.routeId !== expectedRouteId || current.ownerToken !== expectedOwnerToken) {
+      return;
     }
+    if ((activeSessionRegisterCounts.get(name) ?? 0) > 0) {
+      return;
+    }
+    const isActive = activeOwnerTokensBySession.has(name);
     const activeOwner = activeOwnerTokensBySession.get(name);
-    if (activeOwner !== undefined && entry.ownerToken !== undefined && entry.ownerToken !== activeOwner) {
-      detachInMemorySessionRoute(name, entry.ownerToken, entry.routeId);
-      delete state.sessions[name];
-      changed = true;
+    if (isActive && activeOwner === current.ownerToken) {
+      return;
+    }
+    detachInMemorySessionRoute(name, current.ownerToken, current.routeId, true);
+    delete state.sessions[name];
+    changed = true;
+  };
+
+  if (candidates) {
+    for (const [name, candidate] of candidates) {
+      processCandidate(name, candidate.routeId, candidate.ownerToken);
+    }
+  } else {
+    for (const [name, entry] of Object.entries(state.sessions)) {
+      processCandidate(name, entry.routeId, entry.ownerToken);
     }
   }
   if (changed) {
@@ -1185,22 +1281,32 @@ export function reconcilePersistedCodexProxyRoutes(
   }
 }
 
-export function unregisterSessionCodexProxyRoute(sessionName: string, expectedOwnerToken?: string): void {
-  recordSessionRevocation(sessionName, expectedOwnerToken);
+export function unregisterSessionCodexProxyRoute(
+  sessionName: string,
+  expectedOwnerOrOptions?: string | UnregisterSessionProxyOptions,
+): void {
+  const opts: UnregisterSessionProxyOptions = typeof expectedOwnerOrOptions === 'string'
+    ? { expectedOwnerToken: expectedOwnerOrOptions, requireExactOwnerMatch: true }
+    : (expectedOwnerOrOptions ?? {});
+  const { expectedOwnerToken, expectedRouteId, requireExactOwnerMatch = false } = opts;
+
+  if (expectedRouteId === undefined) {
+    recordSessionRevocation(sessionName, expectedOwnerToken, requireExactOwnerMatch);
+  }
   const existing = sessionRoutes.get(sessionName);
   if (existing) {
-    if (
-      expectedOwnerToken !== undefined
-      && existing.ownerToken !== undefined
-      && existing.ownerToken !== expectedOwnerToken
-    ) {
+    if (expectedRouteId !== undefined && existing.routeId !== expectedRouteId) {
+      deletePersistedSessionRoute(sessionName, expectedOwnerToken, expectedRouteId, requireExactOwnerMatch);
+      return;
+    }
+    if (!ownersMatch(expectedOwnerToken, existing.ownerToken, requireExactOwnerMatch)) {
       return;
     }
     existing.unregister();
     sessionRoutes.delete(sessionName);
     return;
   }
-  deletePersistedSessionRoute(sessionName, expectedOwnerToken);
+  deletePersistedSessionRoute(sessionName, expectedOwnerToken, expectedRouteId, requireExactOwnerMatch);
 }
 
 export function getCodexResponsesProxyPort(): number | null {
@@ -1244,4 +1350,5 @@ export async function shutdownCodexResponsesProxy(options: { clearPersisted?: bo
   }
   sessionRevocations.clear();
   activeSessionOpCounts.clear();
+  activeSessionRegisterCounts.clear();
 }

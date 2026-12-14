@@ -124,6 +124,7 @@ import {
 } from '../daemon/codex-process-preset.js';
 import {
   buildSessionProxyOwnerToken,
+  capturePersistedCodexProxySnapshot,
   reconcilePersistedCodexProxyRoutes,
   supportsSurvivingProcessProxy,
   unregisterSessionCodexProxyRoute,
@@ -598,7 +599,10 @@ export async function stopProject(
           }
         }
         authorizeClosedSessionRemoval(record.name);
-        unregisterSessionCodexProxyRoute(record.name, buildSessionProxyOwnerToken(record));
+        unregisterSessionCodexProxyRoute(record.name, {
+          expectedOwnerToken: buildSessionProxyOwnerToken(record),
+          requireExactOwnerMatch: true,
+        });
         removeSession(record.name);
         cleanupSessionSharedMachineAuthorityOnRemoval(record.name);
         if (record.agentType === 'shell') {
@@ -666,10 +670,16 @@ export async function teardownProject(projectName: string): Promise<void> {
       await transportRuntime.kill().catch(() => {});
       transportRuntimes.delete(s.name);
     } else if (rustPtyHost.hasSession(s.name)) {
-      unregisterSessionCodexProxyRoute(s.name, buildSessionProxyOwnerToken(s));
+      unregisterSessionCodexProxyRoute(s.name, {
+        expectedOwnerToken: buildSessionProxyOwnerToken(s),
+        requireExactOwnerMatch: true,
+      });
       await rustPtyHost.closeSession(s.name, 'project_teardown').catch(() => {});
     } else {
-      unregisterSessionCodexProxyRoute(s.name, buildSessionProxyOwnerToken(s));
+      unregisterSessionCodexProxyRoute(s.name, {
+        expectedOwnerToken: buildSessionProxyOwnerToken(s),
+        requireExactOwnerMatch: true,
+      });
       await killSession(s.name).catch(() => {});
     }
   }
@@ -832,6 +842,7 @@ const DECK_SESSION_RE = /^deck_(.+)_(brain|w\d+)$/;
 /** Reconcile store with actual tmux on daemon start — restart missing sessions and discover orphans. */
 export async function restoreFromStore(): Promise<void> {
   const all = storeSessions();
+  const persistedProxySnapshot = capturePersistedCodexProxySnapshot();
   const live = await tmuxListSessions();
   const liveSet = new Set(live);
   const activeProxyOwners = new Map<string, string | undefined>();
@@ -843,7 +854,7 @@ export async function restoreFromStore(): Promise<void> {
       activeProxyOwners.set(s.name, buildSessionProxyOwnerToken(s));
     }
   }
-  reconcilePersistedCodexProxyRoutes(activeProxyOwners);
+  reconcilePersistedCodexProxyRoutes(activeProxyOwners, { candidateRoutes: persistedProxySnapshot });
 
   // Reserve every known Claude session transcript UUID up front, before any
   // watcher starts polling. This covers claude-code-sdk (transport) sessions,
@@ -891,12 +902,18 @@ export async function restoreFromStore(): Promise<void> {
       logger.info({ session: s.name, agentType: s.agentType, isLive, codexSessionId: s.codexSessionId ?? null }, 'Restoring sub-session watcher');
       if (!isLive) {
         // Mark dead sub-sessions as stopped so the health poller doesn't restart them
-        unregisterSessionCodexProxyRoute(s.name, buildSessionProxyOwnerToken(s));
+        unregisterSessionCodexProxyRoute(s.name, {
+          expectedOwnerToken: buildSessionProxyOwnerToken(s),
+          requireExactOwnerMatch: true,
+        });
         upsertSession({ ...s, state: 'stopped', updatedAt: Date.now() });
         continue;
       }
       if (!(await isPaneAlive(s.name))) {
-        unregisterSessionCodexProxyRoute(s.name, buildSessionProxyOwnerToken(s));
+        unregisterSessionCodexProxyRoute(s.name, {
+          expectedOwnerToken: buildSessionProxyOwnerToken(s),
+          requireExactOwnerMatch: true,
+        });
         if (shouldAutoRespawnDeadProcessSubSession(s)) {
           logger.info({ session: s.name, agentType: s.agentType }, 'Sub-session pane dead on restore with pending continuation, respawning');
           try {
@@ -1070,7 +1087,7 @@ export async function restoreFromStore(): Promise<void> {
   // 2. Discover tmux sessions unknown to the store (e.g. created before daemon started)
   const knownNames = new Set(all.map((s) => s.name));
   for (const name of live) {
-    if (knownNames.has(name)) continue;
+    if (knownNames.has(name) || getSession(name)) continue;
     const match = DECK_SESSION_RE.exec(name);
     if (!match) continue; // not a imcodes session
 
@@ -1111,6 +1128,7 @@ export async function restoreFromStore(): Promise<void> {
       ...(opencodeSessionId ? { opencodeSessionId } : {}),
     };
 
+    if (getSession(name)) continue;
     upsertSession(record);
     emitSessionPersist(record, name);
     emitSessionEvent('started', name, 'idle');
@@ -1481,7 +1499,10 @@ export async function respawnSession(record: SessionRecord): Promise<boolean> {
     }
   } finally {
     if (!respawnCommitted && registeredProxyOwnerToken) {
-      unregisterSessionCodexProxyRoute(record.name, registeredProxyOwnerToken);
+      unregisterSessionCodexProxyRoute(record.name, {
+        expectedOwnerToken: registeredProxyOwnerToken,
+        requireExactOwnerMatch: true,
+      });
     }
   }
 
@@ -1757,7 +1778,10 @@ async function detachTransportRuntimeSession(
 
 async function teardownSessionRuntime(record: SessionRecord): Promise<void> {
   stopStructuredWatchers(record.name);
-  unregisterSessionCodexProxyRoute(record.name, buildSessionProxyOwnerToken(record));
+  unregisterSessionCodexProxyRoute(record.name, {
+    expectedOwnerToken: buildSessionProxyOwnerToken(record),
+    requireExactOwnerMatch: true,
+  });
   const transportRuntime = transportRuntimes.get(record.name);
   if (transportRuntime) {
     await stopTransportRuntimeSession(record.name).catch(() => {});
@@ -6885,7 +6909,10 @@ export async function launchSession(opts: LaunchOpts): Promise<void> {
     })();
   } catch (error) {
     if (!launchCommitted && registeredProxyOwnerToken) {
-      unregisterSessionCodexProxyRoute(name, registeredProxyOwnerToken);
+      unregisterSessionCodexProxyRoute(name, {
+        expectedOwnerToken: registeredProxyOwnerToken,
+        requireExactOwnerMatch: true,
+      });
     }
     if (!recoveryHandedOff) releaseRecovery?.();
     throw error;
