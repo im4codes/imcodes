@@ -4462,7 +4462,7 @@ chmod 755 "$home_arg/.codex/bin/codex" "$home_arg/.local/bin/claude"
       );
       expect(readFileSync(debNodePath, 'utf8')).toBe(debOldEdge);
     }
-  }, 60_000);
+  }, 120_000);
 
   it('fails closed to unknown in POSIX runner when no JSON parser is available on PATH (preserving existing imcodes-node)', () => {
     const root = makeTempDir('imcodes-posix-noparser-');

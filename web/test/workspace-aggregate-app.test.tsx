@@ -444,23 +444,28 @@ describe('App Workspace Aggregate integration', () => {
     vi.spyOn(wraps[0]!, 'getBoundingClientRect').mockReturnValue({ left: 0, right: 100, width: 100, top: 0, bottom: 34, height: 34, x: 0, y: 0, toJSON: () => {} });
     vi.spyOn(wraps[1]!, 'getBoundingClientRect').mockReturnValue({ left: 104, right: 204, width: 100, top: 0, bottom: 34, height: 34, x: 104, y: 0, toJSON: () => {} });
     const handleAlpha = screen.getByTestId('workspace-tab-drag-handle-srv-1::deck_alpha_brain');
-    // Use pointer event fields when dispatching in jsdom
-    const dispatchPointer = (target: EventTarget, type: string, coords: { clientX: number; clientY: number }) => {
-      const ev = new Event(type, { bubbles: true, cancelable: true }) as Event & {
-        pointerId: number;
-        pointerType: string;
-        clientX: number;
-        clientY: number;
-        button: number;
-        isPrimary: boolean;
-      };
-      ev.pointerId = 31;
-      ev.pointerType = 'touch';
-      ev.clientX = coords.clientX;
-      ev.clientY = coords.clientY;
-      ev.button = 0;
-      ev.isPrimary = true;
-      target.dispatchEvent(ev);
+    // Use pointer event fields when dispatching in jsdom (Preact registers PointerDown when onpointerdown is absent)
+    const dispatchPointer = (target: EventTarget, type: 'pointerdown' | 'pointermove' | 'pointerup', coords: { clientX: number; clientY: number }) => {
+      const eventNames = target === window
+        ? [type]
+        : [type, type === 'pointerdown' ? 'PointerDown' : type === 'pointermove' ? 'PointerMove' : 'PointerUp'];
+      for (const eventName of eventNames) {
+        const ev = new Event(eventName, { bubbles: true, cancelable: true }) as Event & {
+          pointerId: number;
+          pointerType: string;
+          clientX: number;
+          clientY: number;
+          button: number;
+          isPrimary: boolean;
+        };
+        ev.pointerId = 31;
+        ev.pointerType = 'touch';
+        ev.clientX = coords.clientX;
+        ev.clientY = coords.clientY;
+        ev.button = 0;
+        ev.isPrimary = true;
+        target.dispatchEvent(ev);
+      }
     };
     dispatchPointer(handleAlpha, 'pointerdown', { clientX: 10, clientY: 16 });
     dispatchPointer(window, 'pointermove', { clientX: 185, clientY: 16 });
