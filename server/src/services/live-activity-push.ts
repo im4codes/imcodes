@@ -38,7 +38,10 @@ import {
   type PushNotificationType,
 } from '../../../shared/push-notifications.js';
 import { isWorkingSessionState } from '../../../shared/session-activity-types.js';
-import { isAutoCreatedSubSessionName } from '../../../shared/task-pair.js';
+import {
+  isAutoCreatedSubSessionName,
+  TASK_PAIR_STATUS_AWAITING_BRAIN_DECISION,
+} from '../../../shared/task-pair.js';
 import type { Database } from '../db/client.js';
 import {
   listGlobalTaskSnapshotForUser,
@@ -128,7 +131,7 @@ let liveActivityTransportTimeoutMs = DEFAULT_LIVE_ACTIVITY_TRANSPORT_TIMEOUT_MS;
 let liveActivityRotationIntervalMs = DEFAULT_LIVE_ACTIVITY_ROTATION_INTERVAL_MS;
 let liveActivityGlobalEpoch = 0;
 let bridgeProvider: LiveActivityBridgeProvider | null = null;
-export type LiveActivityUpdateReason = 'event' | 'preferences' | 'state' | 'rotation' | 'handoff';
+export type LiveActivityUpdateReason = 'event' | 'preferences' | 'state' | 'internal' | 'rotation' | 'handoff';
 
 const pendingDebounceTimers = new Map<string, ReturnType<typeof setTimeout>>();
 const pendingDebounceReasons = new Map<string, LiveActivityUpdateReason>();
@@ -408,6 +411,24 @@ function buildStartAlert(
 
 function isUrgentPromptEventType(type?: PushNotificationType): boolean {
   return type === PUSH_NOTIFICATION_TYPE_WAITING_INPUT;
+}
+
+function isInternalOnlyLiveActivityAlertTask(task: LiveActivityActiveTaskLike): boolean {
+  const status = (typeof task.status === 'string' ? task.status : '').trim().toLowerCase();
+  if (
+    status === TASK_PAIR_STATUS_AWAITING_BRAIN_DECISION
+    || status === 'blocked'
+    || status === 'needs_input'
+    || status === 'needs_decision'
+    || status === 'rework'
+  ) {
+    return true;
+  }
+  const flags = Array.isArray(task.flags) ? task.flags : [];
+  return flags.some((flag) => {
+    const normalized = typeof flag === 'string' ? flag.trim().toLowerCase() : '';
+    return normalized === 'blocked' || normalized === 'needs_input' || normalized === 'needs_decision';
+  });
 }
 
 function isSessionAllowedByAccess(
@@ -789,6 +810,11 @@ async function buildContentStateForUser(
   const pendingQuestionKeys = new Set(
     pendingQuestions.map((q) => `${q.serverId ?? ''}\u0000${q.sessionName}`),
   );
+  const nonSuppressedPendingQuestionKeys = new Set(
+    pendingQuestions
+      .filter((q) => !q.suppressedAuto && !isAutoCreatedSubSessionName(q.sessionName))
+      .map((q) => `${q.serverId ?? ''}\u0000${q.sessionName}`),
+  );
 
   const runningMain = visibleMainSessions.filter(
     (s) =>
@@ -800,7 +826,7 @@ async function buildContentStateForUser(
     (s) =>
       isWorkingSessionState(s.state)
       && s.state !== 'permission'
-      && !pendingQuestionKeys.has(`${s.serverId}\u0000${s.sessionName}`),
+      && !nonSuppressedPendingQuestionKeys.has(`${s.serverId}\u0000${s.sessionName}`),
   );
 
   const activeTasks: LiveActivityActiveTaskLike[] = (snapshot?.tasks ?? []).filter((t) => {
@@ -897,6 +923,8 @@ async function buildContentStateForUser(
         || isSubWaitingAlertAllowed(q.serverId, q.sessionName)),
   );
 
+  const alertActiveTasks = activeTasks.filter((task) => !isInternalOnlyLiveActivityAlertTask(task));
+
   const alertProjection = buildLiveActivityProjection(
     {
       visibleMainSessions,
@@ -904,7 +932,7 @@ async function buildContentStateForUser(
       runningMain,
       runningSubs: alertRunningSubs,
       pendingQuestions: alertPendingQuestions,
-      activeTasks,
+      activeTasks: alertActiveTasks,
       globalBrains: snapshot?.brains,
       serverNamesById,
     },
@@ -1066,7 +1094,9 @@ async function dispatchLiveActivityForUserSerialized(
   const myRotationEpoch = input.rotationEpoch ?? (rotationEpochByUser.get(userId) ?? 0);
   const isRotationDispatch = input.reason === 'rotation';
   const isPureHandoff = input.reason === 'handoff' && !input.pushEvent;
+  const isInternalStateSync = input.reason === 'internal' && !input.pushEvent;
   const isAutonomousSeedOrRotation = isRotationDispatch || isPureHandoff;
+  const allowPushToStart = !isAutonomousSeedOrRotation && !isInternalStateSync;
   const isHandoffSeed = Boolean(input.handoffSeed) || isPureHandoff;
 
   const isCurrentGlobalGeneration = (): boolean => myGlobalEpoch === liveActivityGlobalEpoch;
@@ -1494,9 +1524,9 @@ async function dispatchLiveActivityForUserSerialized(
       }
       return { dispatched: res.dispatched, alertDelivered: res.alertDelivered };
     }
-    // Pure handoff/rotation ticks must never fall back to sending a `push_to_start` alert when all update tokens 410.
+    // Pure handoff/rotation ticks and internal task-pair syncs must never fall back to sending a `push_to_start` alert when all update tokens 410.
     if (
-      !isAutonomousSeedOrRotation
+      allowPushToStart
       && res.unregisteredCount === updateTokens.length
       && startEligible
       && pushToStartTokens.length > 0
@@ -1511,13 +1541,17 @@ async function dispatchLiveActivityForUserSerialized(
     return { dispatched: 0, alertDelivered: false };
   }
 
-  // No update tokens remain: autonomous handoff/rotation ticks must stop without starting a new Activity.
-  if (isAutonomousSeedOrRotation) {
+  // No update tokens remain: autonomous handoff/rotation ticks and internal task-pair syncs must stop without starting a new Activity.
+  if (!allowPushToStart) {
     if (isCurrentRotationChain()) clearRotationStateForUser(userId);
     return {
       dispatched: 0,
       alertDelivered: false,
-      skipped: isPureHandoff ? 'handoff_no_update_token' : 'rotation_no_update_token',
+      skipped: isInternalStateSync
+        ? 'internal_no_update_token'
+        : isPureHandoff
+          ? 'handoff_no_update_token'
+          : 'rotation_no_update_token',
     };
   }
 
@@ -1560,11 +1594,13 @@ export function scheduleLiveActivityStateUpdate(
   const nextReason: LiveActivityUpdateReason =
     incomingReason === 'state' || prevReason === 'state'
       ? 'state'
-      : incomingReason === 'event' || prevReason === 'event'
-        ? 'event'
-        : incomingReason === 'preferences' || prevReason === 'preferences'
-          ? 'preferences'
-          : 'handoff';
+      : incomingReason === 'preferences' || prevReason === 'preferences'
+        ? 'preferences'
+        : incomingReason === 'internal' || prevReason === 'internal'
+          ? 'internal'
+          : incomingReason === 'event' || prevReason === 'event'
+            ? 'event'
+            : 'handoff';
   pendingDebounceReasons.set(cleanUserId, nextReason);
   if (incomingReason === 'handoff') {
     pendingDebounceHandoffSeed.add(cleanUserId);

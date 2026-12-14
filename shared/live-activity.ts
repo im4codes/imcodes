@@ -2,7 +2,7 @@ import { AGY_SDK_PROVIDER_ID } from './agy-agent.js';
 import { CLAUDE_CODE_CLI_SDK_AGENT_TYPE } from './agent-types.js';
 import { CODEBUDDY_PROVIDER_IDS } from './codebuddy.js';
 import { isGlobalTaskTerminalStatus } from './global-task-mode.js';
-import { TASK_PAIR_STATUS_AWAITING_BRAIN_DECISION } from './task-pair.js';
+import { isAutoCreatedSubSessionName, TASK_PAIR_STATUS_AWAITING_BRAIN_DECISION } from './task-pair.js';
 import { HERMES_AGENT_PROVIDER_ID } from './hermes-agent.js';
 import { TRAE_CLI_PROVIDER_ID } from './trae-cli.js';
 import { DOUBAO_CLI_PROVIDER_ID } from './doubao-cli.js';
@@ -162,12 +162,16 @@ export interface LiveActivityActiveSubSessionLike {
   label?: string | null;
   type?: string | null;
   state?: string | null;
+  suppressedAuto?: boolean;
+  pairCreatedMetadata?: { autoCreated?: boolean } | null;
+  executionCloneMetadata?: { kind?: string } | null;
 }
 
 export interface LiveActivityPendingQuestionLike {
   serverId?: string | null;
   serverName?: string | null;
   sessionName: string;
+  suppressedAuto?: boolean;
   questions?: ReadonlyArray<{ header?: string | null; question?: string | null }>;
 }
 
@@ -789,6 +793,20 @@ export function buildLiveActivityProjection(
 
   const subByServerAndName = new Map<string, LiveActivityActiveSubSessionLike>();
   const subByUnscopedName = new Map<string, LiveActivityActiveSubSessionLike>();
+  const suppressedAutoSubKeys = new Set<string>();
+  const suppressedAutoSubNames = new Set<string>();
+  const recordSuppressedAutoSub = (sessionName: string, serverId?: string | null) => {
+    const cleanName = sessionName.trim();
+    if (!cleanName) return;
+    const cleanSid = serverId?.trim() || '';
+    if (cleanSid) {
+      suppressedAutoSubKeys.add(buildServerScopedKey(cleanSid, cleanName));
+    } else if (selectedServerId) {
+      suppressedAutoSubKeys.add(buildServerScopedKey(selectedServerId, cleanName));
+    } else {
+      suppressedAutoSubNames.add(cleanName);
+    }
+  };
   for (const sub of params.subSessions) {
     const sid = sub.serverId?.trim() || '';
     if (sid) {
@@ -796,7 +814,45 @@ export function buildLiveActivityProjection(
     } else {
       subByUnscopedName.set(sub.sessionName, sub);
     }
+    if (
+      sub.suppressedAuto === true
+      || sub.pairCreatedMetadata?.autoCreated === true
+      || sub.executionCloneMetadata != null
+      || isAutoCreatedSubSessionName(sub.sessionName)
+    ) {
+      recordSuppressedAutoSub(sub.sessionName, sid);
+    }
   }
+  for (const sub of params.runningSubs) {
+    if (
+      sub.suppressedAuto === true
+      || sub.pairCreatedMetadata?.autoCreated === true
+      || sub.executionCloneMetadata != null
+      || isAutoCreatedSubSessionName(sub.sessionName)
+    ) {
+      recordSuppressedAutoSub(sub.sessionName, sub.serverId);
+    }
+  }
+  for (const q of params.pendingQuestions) {
+    if (q.suppressedAuto === true || isAutoCreatedSubSessionName(q.sessionName)) {
+      recordSuppressedAutoSub(q.sessionName, q.serverId);
+    }
+  }
+  const isSuppressedAutoSubSession = (
+    sessionName: string,
+    serverId?: string | null,
+    explicit?: boolean,
+  ): boolean => {
+    if (explicit === true || isAutoCreatedSubSessionName(sessionName)) return true;
+    const cleanSid = serverId?.trim() || '';
+    if (cleanSid) {
+      return suppressedAutoSubKeys.has(buildServerScopedKey(cleanSid, sessionName));
+    }
+    if (selectedServerId) {
+      return suppressedAutoSubKeys.has(buildServerScopedKey(selectedServerId, sessionName));
+    }
+    return suppressedAutoSubNames.has(sessionName);
+  };
 
   const brainByServerAndSession = new Map<string, LiveActivityActiveBrainLike>();
   for (const brain of params.globalBrains ?? []) {
@@ -911,6 +967,9 @@ export function buildLiveActivityProjection(
     if (!q.sessionName) continue;
     const scopedServerId = cleanLiveActivityItemId(q.serverId) ?? cleanLiveActivityItemId(selectedServerId);
     if (!includeSubSessions && isKnownOrPrefixedSub(q.sessionName, scopedServerId)) continue;
+    // Internal task-pair / auto-created / clone sub-session prompts MUST NOT count toward waitingCount or urgentPrompt,
+    // even when the user enables sub-session Live Activity display (includeSubSessions=true).
+    if (isSuppressedAutoSubSession(q.sessionName, scopedServerId, q.suppressedAuto)) continue;
     const dedupKey = scopedServerId ? buildServerScopedKey(scopedServerId, q.sessionName) : q.sessionName;
     if (seen.has(dedupKey)) continue;
     seen.add(dedupKey);
@@ -1018,6 +1077,17 @@ export function buildLiveActivityProjection(
     for (const sub of params.subSessions) {
       if (sub.state !== 'permission' || !sub.sessionName) continue;
       const scopedServerId = cleanLiveActivityItemId(sub.serverId) ?? cleanLiveActivityItemId(selectedServerId);
+      if (
+        isSuppressedAutoSubSession(
+          sub.sessionName,
+          scopedServerId,
+          sub.suppressedAuto === true
+            || sub.pairCreatedMetadata?.autoCreated === true
+            || sub.executionCloneMetadata != null,
+        )
+      ) {
+        continue;
+      }
       const dedupKey = scopedServerId ? buildServerScopedKey(scopedServerId, sub.sessionName) : sub.sessionName;
       if (seen.has(dedupKey)) continue;
       seen.add(dedupKey);

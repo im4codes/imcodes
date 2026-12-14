@@ -3346,4 +3346,135 @@ describe('summarizeTaskSummaryViaNativePro', () => {
       { id: 'tsk_paused_manual', state: 'waiting', stage: 'queued', abnormal: undefined },
     ]);
   });
+
+  it('excludes suppressedAuto, auto-created pair, and clone sub-session questions/permission states from waitingCount and urgentPrompt even with includeSubSessions=true', () => {
+    const projection = buildLiveActivityProjection(
+      {
+        selectedServerId: 'srv-a',
+        servers: [{ id: 'srv-a', name: 'Mac Studio' }],
+        visibleMainSessions: [
+          { serverId: 'srv-a', name: 'deck_m_brain', label: 'Main Brain', agentType: 'codex-sdk', state: 'idle' },
+        ],
+        subSessions: [
+          {
+            serverId: 'srv-a',
+            sessionName: 'deck_sub_pair_auto_1',
+            label: 'Auto Pair Exec',
+            type: 'codex-sdk',
+            state: 'permission',
+          },
+          {
+            serverId: 'srv-a',
+            sessionName: 'deck_sub_custom_pair',
+            label: 'Pair Created Exec',
+            type: 'claude-code-sdk',
+            state: 'permission',
+            pairCreatedMetadata: { autoCreated: true },
+          },
+          {
+            serverId: 'srv-a',
+            sessionName: 'deck_sub_reused_w',
+            label: 'Suppressed Auto Sub',
+            type: 'codex-sdk',
+            state: 'running',
+            suppressedAuto: true,
+          },
+          {
+            serverId: 'srv-a',
+            sessionName: 'deck_sub_clone_1',
+            label: 'Exec Clone',
+            type: 'codex-sdk',
+            state: 'permission',
+            executionCloneMetadata: { kind: 'execution_clone' },
+          },
+          {
+            serverId: 'srv-a',
+            sessionName: 'deck_sub_manual',
+            label: 'Manual Sub',
+            type: 'claude-code-sdk',
+            state: 'running',
+          },
+        ],
+        runningMain: [],
+        runningSubs: [
+          {
+            serverId: 'srv-a',
+            sessionName: 'deck_sub_reused_w',
+            label: 'Suppressed Auto Sub',
+            type: 'codex-sdk',
+            state: 'running',
+            suppressedAuto: true,
+          },
+        ],
+        pendingQuestions: [
+          {
+            serverId: 'srv-a',
+            sessionName: 'deck_sub_pair_auto_1',
+            questions: [{ question: 'Internal pair question?' }],
+          },
+          {
+            serverId: 'srv-a',
+            sessionName: 'deck_sub_custom_pair',
+            questions: [{ question: 'Pair metadata question?' }],
+          },
+          {
+            serverId: 'srv-a',
+            sessionName: 'deck_sub_reused_w',
+            suppressedAuto: true,
+            questions: [{ question: 'Reused worker internal prompt?' }],
+          },
+          {
+            serverId: 'srv-a',
+            sessionName: 'deck_sub_manual',
+            questions: [{ question: 'Manual sub user question?' }],
+          },
+        ],
+        activeTasks: [],
+      },
+      { includeKey: true, includeSubSessions: true },
+    );
+
+    expect(projection.waitingCount).toBe(1);
+    expect(projection.urgentPrompt).toBe('Manual sub user question?');
+    expect(projection.activeItems.filter((item) => item.state === 'waiting').map((item) => item.sessionName)).toEqual([
+      'deck_sub_manual',
+    ]);
+    expect(projection.activeItems.find((item) => item.sessionName === 'deck_sub_reused_w')).toMatchObject({
+      state: 'running',
+      sessionName: 'deck_sub_reused_w',
+    });
+
+    // When only internal sub-sessions exist (no manual sub or main question), waitingCount=0 and urgentPrompt=undefined
+    const internalOnly = buildLiveActivityProjection(
+      {
+        selectedServerId: 'srv-a',
+        visibleMainSessions: [],
+        subSessions: [
+          {
+            serverId: 'srv-a',
+            sessionName: 'deck_sub_pair_auto_1',
+            label: 'Auto Pair Exec',
+            type: 'codex-sdk',
+            state: 'permission',
+            suppressedAuto: true,
+          },
+        ],
+        runningMain: [],
+        runningSubs: [],
+        pendingQuestions: [
+          {
+            serverId: 'srv-a',
+            sessionName: 'deck_sub_pair_auto_1',
+            suppressedAuto: true,
+            questions: [{ question: 'Internal only?' }],
+          },
+        ],
+        activeTasks: [],
+      },
+      { includeKey: true, includeSubSessions: true },
+    );
+    expect(internalOnly.waitingCount).toBe(0);
+    expect(internalOnly.urgentPrompt).toBeUndefined();
+    expect(internalOnly.attentionItem).toBeUndefined();
+  });
 });

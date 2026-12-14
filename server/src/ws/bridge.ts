@@ -7,6 +7,7 @@ import {
   registerLiveActivityBridgeProvider,
   scheduleLiveActivityStateUpdate,
   type BridgeLiveActivityServerSnapshot,
+  type LiveActivityUpdateReason,
 } from '../services/live-activity-push.js';
 import {
   cleanStrictLiveActivityDetail,
@@ -3896,6 +3897,137 @@ export class WsBridge {
     waitToken?: string;
     updatedAt: number;
   }>();
+  private readonly suppressedPermissionLiveActivitySessions = new Set<string>();
+  private readonly activeTaskParticipantsByTaskId = new Map<string, {
+    executor?: string;
+    auditor?: string;
+    brain?: string;
+  }>();
+
+  private isActiveTaskPairParticipantSession(sessionName: string): boolean {
+    if (!sessionName) return false;
+    for (const entry of this.activeTaskParticipantsByTaskId.values()) {
+      if (entry.brain !== sessionName && (entry.executor === sessionName || entry.auditor === sessionName)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private updateTaskPairParticipantEntry(
+    taskIdRaw: unknown,
+    statusRaw: unknown,
+    participants: { executor?: unknown; auditor?: unknown; brain?: unknown },
+  ): void {
+    const taskId = typeof taskIdRaw === 'string' ? taskIdRaw.trim() : '';
+    if (!taskId) return;
+    const status = typeof statusRaw === 'string' ? statusRaw.trim() : '';
+    if (status && isGlobalTaskTerminalStatus(status)) {
+      const removed = this.activeTaskParticipantsByTaskId.get(taskId);
+      this.activeTaskParticipantsByTaskId.delete(taskId);
+      if (removed?.executor && !this.isActiveTaskPairParticipantSession(removed.executor)) {
+        this.suppressedPermissionLiveActivitySessions.delete(removed.executor);
+      }
+      if (removed?.auditor && !this.isActiveTaskPairParticipantSession(removed.auditor)) {
+        this.suppressedPermissionLiveActivitySessions.delete(removed.auditor);
+      }
+      return;
+    }
+    const prev = this.activeTaskParticipantsByTaskId.get(taskId);
+    const executor = typeof participants.executor === 'string' && participants.executor.trim()
+      ? participants.executor.trim()
+      : prev?.executor;
+    const auditor = typeof participants.auditor === 'string' && participants.auditor.trim()
+      ? participants.auditor.trim()
+      : prev?.auditor;
+    const brain = typeof participants.brain === 'string' && participants.brain.trim()
+      ? participants.brain.trim()
+      : prev?.brain;
+    if (executor || auditor || brain) {
+      this.activeTaskParticipantsByTaskId.set(taskId, {
+        ...(executor ? { executor } : {}),
+        ...(auditor ? { auditor } : {}),
+        ...(brain ? { brain } : {}),
+      });
+    }
+  }
+
+  private updateActiveTaskParticipantTrackingFromMsg(msg: Record<string, unknown>): void {
+    const msgType = msg.type;
+    if (msgType === GLOBAL_TASK_FLEET_SNAPSHOT_MSG) {
+      const pairs = Array.isArray(msg.pairs) ? msg.pairs : [];
+      for (const raw of pairs) {
+        if (!raw || typeof raw !== 'object') continue;
+        const item = raw as Record<string, unknown>;
+        this.updateTaskPairParticipantEntry(item.taskId, item.status, {
+          executor: item.executor,
+          auditor: item.auditor,
+          brain: item.brain,
+        });
+      }
+      return;
+    }
+    if (msgType === SUPERVISION_TASK_CONSOLE_MSG.SNAPSHOT) {
+      const scope = msg.scope && typeof msg.scope === 'object' ? (msg.scope as Record<string, unknown>) : undefined;
+      const tasks = Array.isArray(msg.tasks) ? msg.tasks : [];
+      for (const raw of tasks) {
+        if (!raw || typeof raw !== 'object') continue;
+        const task = raw as Record<string, unknown>;
+        const pair = task.pair && typeof task.pair === 'object' ? (task.pair as Record<string, unknown>) : undefined;
+        if (!pair) continue;
+        this.updateTaskPairParticipantEntry(task.taskId, pair.status, {
+          executor: pair.executor,
+          auditor: pair.auditor,
+          brain: pair.brain ?? scope?.coordinatorSessionName,
+        });
+      }
+      return;
+    }
+    if (msgType === SUPERVISION_TASK_CONSOLE_MSG.PAIR_DELTA) {
+      const scope = msg.scope && typeof msg.scope === 'object' ? (msg.scope as Record<string, unknown>) : undefined;
+      const upserts = Array.isArray(msg.upserts) ? msg.upserts : [];
+      for (const raw of upserts) {
+        if (!raw || typeof raw !== 'object') continue;
+        const task = (raw as Record<string, unknown>).task;
+        if (!task || typeof task !== 'object') continue;
+        const taskObj = task as Record<string, unknown>;
+        const pair = taskObj.pair && typeof taskObj.pair === 'object' ? (taskObj.pair as Record<string, unknown>) : undefined;
+        if (!pair) continue;
+        this.updateTaskPairParticipantEntry(taskObj.taskId, pair.status, {
+          executor: pair.executor,
+          auditor: pair.auditor,
+          brain: pair.brain ?? scope?.coordinatorSessionName,
+        });
+      }
+      const removals = Array.isArray(msg.removals) ? msg.removals : [];
+      for (const rem of removals) {
+        const taskId = typeof rem === 'string'
+          ? rem.trim()
+          : (rem && typeof rem === 'object' && typeof (rem as Record<string, unknown>).taskId === 'string'
+            ? ((rem as Record<string, unknown>).taskId as string).trim()
+            : '');
+        if (taskId) this.activeTaskParticipantsByTaskId.delete(taskId);
+      }
+      return;
+    }
+    if (msgType === TIMELINE_MESSAGES.EVENT) {
+      const event = msg.event && typeof msg.event === 'object' ? (msg.event as Record<string, unknown>) : null;
+      if (event && (event.type === TASK_PAIR_TIMELINE_EVENT || event.type === 'task_pair.event')) {
+        const payload = event.payload && typeof event.payload === 'object'
+          ? (event.payload as Record<string, unknown>)
+          : {};
+        this.updateTaskPairParticipantEntry(
+          payload.taskId,
+          payload.toStatus ?? payload.status ?? payload.fromStatus,
+          {
+            executor: payload.executor,
+            auditor: payload.auditor,
+            brain: payload.brain ?? payload.brainSession,
+          },
+        );
+      }
+    }
+  }
   private askQuestionWaitSeq = 0;
   private readonly askQuestionWaitTokens = new WeakMap<object, string>();
   private resolveAskQuestionWaitToken(rawEvent: Record<string, unknown>, payload: Record<string, unknown>): string {
@@ -8065,6 +8197,8 @@ export class WsBridge {
         this.resolvePendingRestAskAnswersOffline();
         abandonAllCollabHistoryForTarget(this.serverId);
         this.pendingLiveActivityQuestions.clear();
+        this.suppressedPermissionLiveActivitySessions.clear();
+        this.activeTaskParticipantsByTaskId.clear();
         clearPendingLiveActivityWaitsForServer(this.serverId);
         this.activeMainSessions.clear();
         this.activeSubSessions.clear();
@@ -9129,6 +9263,8 @@ export class WsBridge {
         return;
       }
 
+      this.updateActiveTaskParticipantTrackingFromMsg(msg);
+
       if (msg.type === GLOBAL_TASK_FLEET_SNAPSHOT_MSG) {
         if (db) {
           void this.ingestGlobalTaskFleetSnapshot(db, msg).catch((err) =>
@@ -9182,7 +9318,9 @@ export class WsBridge {
               ? (event.payload as Record<string, unknown>)
               : {};
             const eventTs = typeof event.ts === 'number' ? event.ts : undefined;
+            const askSession = typeof event.sessionId === 'string' ? event.sessionId.trim() : '';
             if (isSuppressedOrStaleTimelineEvent(payload, eventTs)) return;
+            if (askSession && this.isSuppressedIdlePushSession(askSession)) return;
             const waitToken = this.resolveAskQuestionWaitToken(event, payload);
             this.dispatchEventPush(db, env, {
               type: 'ask.question',
@@ -9282,6 +9420,8 @@ export class WsBridge {
         this.resolvePendingRestAskAnswersOffline();
         abandonAllCollabHistoryForTarget(this.serverId);
         this.pendingLiveActivityQuestions.clear();
+        this.suppressedPermissionLiveActivitySessions.clear();
+        this.activeTaskParticipantsByTaskId.clear();
         clearPendingLiveActivityWaitsForServer(this.serverId);
         this.activeMainSessions.clear();
         this.activeSubSessions.clear();
@@ -11864,12 +12004,12 @@ export class WsBridge {
     return bridgeCleared || serviceCleared;
   }
 
-  private maybeScheduleLiveActivityUpdate(): void {
+  private maybeScheduleLiveActivityUpdate(options?: { reason?: LiveActivityUpdateReason }): void {
     WsBridge.ensureLiveActivityBridgeProvider();
     if (this.disposed || !this.authenticated || this.daemonNodeRole === NODE_ROLE.CONTROLLED) return;
     if (!this.db || !this.pushEnv || !this.daemonOwnerUserId) return;
     if (this.getUserPushSocketPresence(this.daemonOwnerUserId).hasMobileSocket) return;
-    scheduleLiveActivityStateUpdate(this.db, this.pushEnv, this.daemonOwnerUserId);
+    scheduleLiveActivityStateUpdate(this.db, this.pushEnv, this.daemonOwnerUserId, options);
   }
 
   private clearLiveActivitySessionTracking(sessionName: string, clearCompleted = false): void {
@@ -11944,7 +12084,14 @@ export class WsBridge {
         type: sub.agentType ?? null,
         state: sub.state,
         parentSession: sub.parentSession ?? null,
-        ...(sub.isAutoCreatedPairSession || isAutoCreatedSubSessionName(sub.name) ? { suppressedAuto: true } : {}),
+        ...(
+          sub.isAutoCreatedPairSession
+          || isAutoCreatedSubSessionName(sub.name)
+          || this.suppressedPermissionLiveActivitySessions.has(sub.name)
+          || this.isActiveTaskPairParticipantSession(sub.name)
+            ? { suppressedAuto: true }
+            : {}
+        ),
       });
     }
     const pendingQuestions: NonNullable<BridgeLiveActivityServerSnapshot['pendingQuestions']> = [];
@@ -12012,7 +12159,9 @@ export class WsBridge {
     if (state === 'idle' || state === 'stopped') this.activeDispatchIds.delete(sessionName);
     this.scheduleAutoUpgradeFlushAtIdleBoundary();
     if (!suppressLiveActivity && prevState !== state && !this.incognitoSessions.has(sessionName)) {
-      this.maybeScheduleLiveActivityUpdate();
+      this.maybeScheduleLiveActivityUpdate(
+        sub && this.isSuppressedIdlePushSession(sessionName) ? { reason: 'internal' } : undefined,
+      );
     }
   }
 
@@ -13042,6 +13191,16 @@ export class WsBridge {
               : false;
             if (!isPrivate && isTerminalState && (prevTerm === undefined || stateTs > prevTerm)) {
               this.liveActivityLastTerminalTsBySession.set(sessionId, stateTs);
+            }
+            if (!isPrivate && !staleActiveBeforeTerminal) {
+              if (payload.state === 'permission' && payload[TIMELINE_SUPPRESS_PUSH_FIELD] === true) {
+                this.suppressedPermissionLiveActivitySessions.add(sessionId);
+              } else if (
+                (isActiveState || isTerminalState)
+                && payload[TIMELINE_SUPPRESS_PUSH_FIELD] !== true
+              ) {
+                this.suppressedPermissionLiveActivitySessions.delete(sessionId);
+              }
             }
             if (!staleActiveBeforeTerminal) {
               this.updateAuthoritativeSessionState(sessionId, payload.state, payload.automation === true);
@@ -22899,6 +23058,8 @@ export class WsBridge {
   private isSuppressedIdlePushSession(sessionName: string): boolean {
     if (!sessionName) return false;
     if (isAutoCreatedSubSessionName(sessionName)) return true;
+    if (this.suppressedPermissionLiveActivitySessions.has(sessionName)) return true;
+    if (this.isActiveTaskPairParticipantSession(sessionName)) return true;
     const activeSub = this.activeSubSessions.get(sessionName);
     return activeSub?.isExecutionClone === true || activeSub?.isAutoCreatedPairSession === true;
   }
@@ -23223,7 +23384,7 @@ export class WsBridge {
         || s === 'needs_decision'
       ) {
         // Keep Live Activity synchronized silently when internal loop/Brain-wait events suppress alert pushes.
-        this.maybeScheduleLiveActivityUpdate();
+        this.maybeScheduleLiveActivityUpdate({ reason: 'internal' });
       }
       return;
     }
@@ -23778,7 +23939,7 @@ export class WsBridge {
       }
     }
     if (rows.length > 0) {
-      this.maybeScheduleLiveActivityUpdate();
+      this.maybeScheduleLiveActivityUpdate({ reason: 'internal' });
     }
   }
 
@@ -24009,7 +24170,7 @@ export class WsBridge {
         });
         if (saved && changed) {
           await globalTaskHub.notifyTaskUpdated(db, this.serverId, saved.taskId, saved);
-          this.maybeScheduleLiveActivityUpdate();
+          this.maybeScheduleLiveActivityUpdate({ reason: 'internal' });
         }
         if (saved && getLoadedEnterpriseServerPlugin()?.onTaskPairSummaryUpdated) {
           const isAppliedVerdictEvent = isVerdictVerb

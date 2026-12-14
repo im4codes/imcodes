@@ -367,10 +367,10 @@ export function createTimelineForwarder(deps: TimelineForwarderDeps): (event: Ti
   const suppressIdlePush = deps.shouldSuppressIdlePush ?? shouldSuppressSessionIdlePush;
 
   const sendTimelineNow = (event: TimelineEvent): void => {
+    const rec = deps.listSessions().find((s) => s.name === event.sessionId);
     // For session.state idle, attach lastText so push notifications have context.
     // Skip shell/script — they are always idle, no useful notification.
     if (event.type === 'session.state' && (event.payload as Record<string, unknown>).state === 'idle') {
-      const rec = deps.listSessions().find((s) => s.name === event.sessionId);
       if (rec?.agentType === 'shell' || rec?.agentType === 'script') return;
       const outgoingEvent = suppressIdlePush(event.sessionId, rec)
         ? { ...event, payload: { ...event.payload, [TIMELINE_SUPPRESS_PUSH_FIELD]: true } }
@@ -380,6 +380,18 @@ export function createTimelineForwarder(deps: TimelineForwarderDeps): (event: Ti
       }).catch(() => {
         deps.serverLink.send({ type: 'timeline.event', event: outgoingEvent });
       });
+      return;
+    }
+    // Internal task-pair / auto-created / clone sub-session ask.question & permission states
+    // must stay silent (never trigger user push or Live Activity waiting alerts).
+    if (
+      event.type === 'ask.question'
+      || (event.type === 'session.state' && (event.payload as Record<string, unknown>).state === 'permission')
+    ) {
+      const outgoingEvent = suppressIdlePush(event.sessionId, rec)
+        ? { ...event, payload: { ...event.payload, [TIMELINE_SUPPRESS_PUSH_FIELD]: true } }
+        : event;
+      deps.serverLink.sendTimelineEvent(outgoingEvent);
       return;
     }
     deps.serverLink.sendTimelineEvent(event);
@@ -448,6 +460,7 @@ export function shouldSuppressSessionIdlePush(
     const pairs = getTaskPairStore().pairsForSession(sessionName);
     if (pairs.some((pair) => (
       !isTerminalTaskPairStatus(pair.state.status)
+      && pair.state.brain !== sessionName
       && (pair.state.executor === sessionName || pair.state.auditor === sessionName)
     ))) {
       return true;

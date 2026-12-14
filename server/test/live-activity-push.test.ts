@@ -6904,4 +6904,402 @@ describe('Live Activity remote push & registration', () => {
     expect(askAps['content-state'].waitingCount).toBe(1);
     expect(askAps['content-state'].urgentPrompt).toBe('Approve production deploy?');
   });
+
+  it('P0-1: blocks push_to_start alerts and 410-fallback when only internal/rework tasks exist or update comes from internal sync, while keeping real running/ask starts', async () => {
+    setLiveActivityDebounceMsForTesting(5);
+    const sentPayloads: Array<{ aps: Record<string, unknown> }> = [];
+    let forceUpdate410 = false;
+    const transport = {
+      sendApnsLiveActivity: async (tok: string, _bundle: string, payload: { aps: Record<string, unknown> }) => {
+        if (forceUpdate410 && tok === VALID_TOKEN_64) {
+          throw Object.assign(new Error('APNs 410: Unregistered'), { unregistered: true });
+        }
+        sentPayloads.push(payload);
+      },
+      relayLiveActivityPush: async (_url: string, tok: string, _bundle: string, payload: { aps: Record<string, unknown> }) => {
+        if (forceUpdate410 && tok === VALID_TOKEN_64) {
+          throw Object.assign(new Error('APNs 410: Unregistered'), { unregistered: true });
+        }
+        sentPayloads.push(payload);
+      },
+    };
+    const localMockDb = {
+      query: vi.fn(async () => [
+        {
+          user_status: 'active',
+          push_enabled_server_ids: ['srv-1'],
+          push_notification_types: DEFAULT_PUSH_NOTIFICATION_TYPES,
+          token: VALID_TOKEN_160,
+          token_kind: 'push_to_start',
+          bundle_id: 'com.im.codes',
+          locale: 'en',
+        },
+      ]),
+      execute: vi.fn(async () => ({ rowCount: 1 })),
+    };
+    const env = {
+      DB: localMockDb as unknown as Database,
+      APNS_TEAM_ID: 'TEAM123456',
+      APNS_KEY_ID: 'KEY1234567',
+      APNS_KEY: generateTestApnsKey(),
+    } as any;
+
+    const internalOnlySnapshot = {
+      tasks: [
+        { serverId: 'srv-1', taskId: 'tsk_dec_pts', title: 'Awaiting Brain', status: 'awaiting_brain_decision', needsAttention: true, isTerminal: false, startedAt: 1_700_000_000_000 },
+        { serverId: 'srv-1', taskId: 'tsk_blk_pts', title: 'Internal Blocked', status: 'blocked', flags: ['blocked'], needsAttention: true, isTerminal: false, startedAt: 1_700_000_001_000 },
+        { serverId: 'srv-1', taskId: 'tsk_ni_pts', title: 'Internal Input', status: 'needs_input', flags: ['needs_input'], needsAttention: true, isTerminal: false, startedAt: 1_700_000_002_000 },
+        { serverId: 'srv-1', taskId: 'tsk_rwk_pts', title: 'Internal Rework', status: 'rework', isTerminal: false, startedAt: 1_700_000_003_000 },
+        { serverId: 'srv-1', taskId: 'tsk_wrk_blk', title: 'Flagged Working', status: 'working', flags: ['blocked'], isTerminal: false, startedAt: 1_700_000_004_000 },
+      ],
+      brains: [{ serverId: 'srv-1', serverName: 'Mac', serverOnline: true, sessionName: 'deck_cd_brain', projectName: 'App', label: 'Brain', state: 'idle', agentType: 'codex-sdk' }],
+      servers: [{ id: 'srv-1', name: 'Mac', online: true }],
+      stats: { h24: { completedCount: 0, avgDurationMs: null }, h48: { completedCount: 0, avgDurationMs: null }, w1: { completedCount: 0, avgDurationMs: null }, m1: { completedCount: 0, avgDurationMs: null } },
+      ts: Date.now(),
+    };
+
+    // 1. push_to_start-only token + idle main + only internal/rework tasks -> MUST NOT send start alert
+    listGlobalTaskSnapshotForUserMock.mockResolvedValueOnce(internalOnlySnapshot);
+    const ptsOnlyRes = await dispatchLiveActivityForUser(localMockDb as unknown as Database, env, {
+      userId: 'user-pts-internal-1',
+      transport,
+    });
+    expect(ptsOnlyRes).toEqual({ dispatched: 0, alertDelivered: false, skipped: 'idle_no_update_token' });
+    expect(sentPayloads).toHaveLength(0);
+
+    // 2. All update tokens 410 + push_to_start fallback present -> MUST NOT fall back to push_to_start when only internal/rework tasks exist
+    forceUpdate410 = true;
+    localMockDb.query.mockResolvedValueOnce([
+      { user_status: 'active', push_enabled_server_ids: ['srv-1'], push_notification_types: DEFAULT_PUSH_NOTIFICATION_TYPES, token: VALID_TOKEN_64, token_kind: 'update', bundle_id: 'com.im.codes', locale: 'en' },
+      { user_status: 'active', push_enabled_server_ids: ['srv-1'], push_notification_types: DEFAULT_PUSH_NOTIFICATION_TYPES, token: VALID_TOKEN_160, token_kind: 'push_to_start', bundle_id: 'com.im.codes', locale: 'en' },
+    ]);
+    listGlobalTaskSnapshotForUserMock.mockResolvedValueOnce(internalOnlySnapshot);
+    const fallback410Res = await dispatchLiveActivityForUser(localMockDb as unknown as Database, env, {
+      userId: 'user-pts-internal-410',
+      transport,
+    });
+    expect(fallback410Res).toEqual({ dispatched: 0, alertDelivered: false });
+    expect(sentPayloads).toHaveLength(0);
+    forceUpdate410 = false;
+
+    // 3. reason='internal' (e.g. fleet_snapshot / task_pair.event summary sync) even with normal working task -> NEVER sends push_to_start, ONLY updates live update tokens
+    localMockDb.query.mockResolvedValueOnce([
+      { user_status: 'active', push_enabled_server_ids: ['srv-1'], push_notification_types: DEFAULT_PUSH_NOTIFICATION_TYPES, token: VALID_TOKEN_160, token_kind: 'push_to_start', bundle_id: 'com.im.codes', locale: 'en' },
+    ]);
+    listGlobalTaskSnapshotForUserMock.mockResolvedValueOnce({
+      ...internalOnlySnapshot,
+      tasks: [
+        ...internalOnlySnapshot.tasks,
+        { serverId: 'srv-1', taskId: 'tsk_normal_work', title: 'Normal Work', status: 'working', isTerminal: false, startedAt: 1_700_000_005_000 },
+      ],
+    });
+    const internalSyncPtsRes = await dispatchLiveActivityForUser(localMockDb as unknown as Database, env, {
+      userId: 'user-internal-reason-pts',
+      reason: 'internal',
+      transport,
+    });
+    expect(internalSyncPtsRes).toEqual({ dispatched: 0, alertDelivered: false, skipped: 'internal_no_update_token' });
+    expect(sentPayloads).toHaveLength(0);
+
+    // 4. Real running main session + real ask.question alongside internal tasks STILL delivers push_to_start with main label & real question
+    localMockDb.query.mockResolvedValueOnce([
+      { user_status: 'active', push_enabled_server_ids: ['srv-1'], push_notification_types: DEFAULT_PUSH_NOTIFICATION_TYPES, token: VALID_TOKEN_160, token_kind: 'push_to_start', bundle_id: 'com.im.codes', locale: 'en' },
+    ]);
+    listGlobalTaskSnapshotForUserMock.mockResolvedValueOnce({
+      ...internalOnlySnapshot,
+      brains: [{ serverId: 'srv-1', serverName: 'Mac', serverOnline: true, sessionName: 'deck_cd_brain', projectName: 'App', label: 'Main Brain', state: 'permission', agentType: 'codex-sdk' }],
+    });
+    const realAskPtsRes = await dispatchLiveActivityForPushEvent(
+      localMockDb as unknown as Database,
+      env,
+      {
+        userId: 'user-real-ask-pts',
+        serverId: 'srv-1',
+        type: PUSH_NOTIFICATION_TYPE_WAITING_INPUT,
+        title: 'Mac · Main Brain',
+        body: 'Confirm rollout?',
+        data: { serverId: 'srv-1', session: 'deck_cd_brain', type: 'ask.question' },
+        attachAlert: true,
+      },
+      transport,
+    );
+    expect(realAskPtsRes).toEqual({ dispatched: 1, alertDelivered: true });
+    expect(sentPayloads).toHaveLength(1);
+    expect(sentPayloads[0]!.aps.event).toBe('start');
+    expect(sentPayloads[0]!.aps.alert).toEqual({ title: 'Mac · Main Brain', body: 'Confirm rollout?', sound: 'default' });
+    expect((sentPayloads[0]!.aps['content-state'] as Record<string, any>).waitingCount).toBe(1);
+    expect((sentPayloads[0]!.aps['content-state'] as Record<string, any>).urgentPrompt).toBe('Confirm rollout?');
+  });
+
+  it('P0-2 & P0-3: suppresses live auto-created and reused active task-pair sub-session ask.question/permission even with live_activity_subsession=true while keeping Brain prompts and post-close manual sub prompts', async () => {
+    resetLiveActivityPushForTesting();
+    setLiveActivityDebounceMsForTesting(5);
+    const serverId = 'srv-bridge-pair-suppress';
+    const serverToken = 'tok-bridge-pair-suppress';
+    const relayedLaPayloads: Array<Record<string, unknown>> = [];
+    const fetchPushPayloads: Array<Record<string, unknown>> = [];
+    const userPrefTypes = [
+      ...DEFAULT_PUSH_NOTIFICATION_TYPES,
+      PUSH_NOTIFICATION_TYPE_SUBSESSION,
+      PUSH_NOTIFICATION_TYPE_LIVE_ACTIVITY_SUBSESSION,
+    ];
+
+    vi.stubGlobal('fetch', vi.fn(async (url: string | URL | Request, init?: RequestInit) => {
+      const urlStr = typeof url === 'string' ? url : url instanceof URL ? url.toString() : url.url;
+      if (urlStr.includes('/api/push/relay')) {
+        const parsed = JSON.parse(String(init?.body ?? '{}')) as { liveActivityPayload?: Record<string, unknown> };
+        if (parsed.liveActivityPayload) relayedLaPayloads.push(parsed.liveActivityPayload);
+      } else {
+        const parsed = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+        fetchPushPayloads.push(parsed);
+      }
+      return new Response(JSON.stringify({ ok: true, sendno: '1', msg_id: '2' }), { status: 200 });
+    }));
+
+    const bridgeDb = {
+      query: vi.fn(async (sql: string) => {
+        if (sql.includes('FROM users usr')) {
+          return [{
+            user_status: 'active',
+            push_enabled_server_ids: [serverId],
+            push_notification_types: userPrefTypes,
+            has_live_activity_tokens: true,
+            token: 'jpush-tok-pair-suppress',
+            platform: PUSH_PLATFORM_ANDROID_JPUSH,
+            notification_types: userPrefTypes,
+          }];
+        }
+        if (sql.includes('FROM live_activity_tokens')) {
+          return [{
+            user_status: 'active',
+            push_enabled_server_ids: [serverId],
+            push_notification_types: userPrefTypes,
+            push_token_notification_type_lists: [],
+            token: VALID_TOKEN_64,
+            token_kind: 'update',
+            bundle_id: 'com.im.codes',
+            locale: 'en',
+          }];
+        }
+        return [];
+      }),
+      queryOne: vi.fn(async (sql: string) => {
+        if (sql.includes('FROM servers')) {
+          return {
+            id: serverId,
+            user_id: 'user-pair-suppress',
+            name: 'Mac',
+            token_hash: sha256Hex(serverToken),
+            owner_status: 'active',
+            node_role: 'full',
+            revoked_at: null,
+          };
+        }
+        return null;
+      }),
+      execute: vi.fn(async () => ({ changes: 1 })),
+      exec: vi.fn(async () => {}),
+      transaction: vi.fn(async <T>(fn: (tx: unknown) => Promise<T>) => fn({})),
+    };
+
+    const bridge = WsBridge.get(serverId);
+    registerLiveActivityBridgeProvider({
+      getUserServerSnapshots: (uid) => (uid === 'user-pair-suppress' ? [bridge.getLiveActivitySessionsSnapshot()] : []),
+      hasActiveMobileSocketForUser: () => false,
+    });
+    resolveGlobalTaskAccessDetailsForUserMock.mockResolvedValue({
+      accesses: [{ server: { id: serverId, name: 'Mac', status: 'online' } }],
+      earliestExpiresAt: null,
+    });
+    listGlobalTaskSnapshotForUserMock.mockResolvedValue({
+      tasks: [],
+      brains: [{ serverId, serverName: 'Mac', serverOnline: true, sessionName: 'deck_ps_brain', projectName: 'App', label: 'Main Brain', state: 'idle', agentType: 'codex-sdk' }],
+      servers: [{ id: serverId, name: 'Mac', online: true }],
+      stats: { h24: { completedCount: 0, avgDurationMs: null }, h48: { completedCount: 0, avgDurationMs: null }, w1: { completedCount: 0, avgDurationMs: null }, m1: { completedCount: 0, avgDurationMs: null } },
+      ts: Date.now(),
+    });
+
+    const daemonWs = new (class extends EventEmitter {
+      sent: string[] = [];
+      readyState = 1;
+      send(data: string | Buffer, _opts?: unknown, cb?: () => void) {
+        this.sent.push(typeof data === 'string' ? data : data.toString());
+        cb?.();
+      }
+      close() { this.readyState = 3; this.emit('close'); }
+    })();
+
+    try {
+      const env = {
+        DB: bridgeDb,
+        PUSH_RELAY_URL: 'https://relay.example.test',
+        JPUSH_APP_KEY: 'mock-jpush-key',
+        JPUSH_MASTER_SECRET: 'mock-jpush-secret',
+      } as any;
+      bridge.handleDaemonConnection(daemonWs as never, bridgeDb as never, env);
+      daemonWs.emit('message', JSON.stringify({ type: 'auth', serverId, token: serverToken }));
+      await new Promise((r) => setTimeout(r, 25));
+
+      daemonWs.emit('message', JSON.stringify({
+        type: 'session_list',
+        sessions: [{ name: 'deck_ps_brain', project: 'App', label: 'Main Brain', state: 'idle', agentType: 'codex-sdk' }],
+      }));
+
+      // 1. Live (unclosed!) auto-created Task Pair sub-session with ask.question + permission state -> waitingCount=0 & no urgentPrompt even with live_activity_subsession=true
+      daemonWs.emit('message', JSON.stringify({
+        type: 'subsession.sync',
+        id: 'pair_auto_live1',
+        sessionType: 'codex-sdk',
+        parentSession: 'deck_ps_brain',
+        label: 'Auto Pair Live',
+        state: 'permission',
+        pairCreatedMetadata: { autoCreated: true, source: 'pair_create', createdBy: 'deck_ps_brain', reason: 'explicit_create', createdAt: 1 },
+      }));
+      daemonWs.emit('message', JSON.stringify({
+        type: TIMELINE_MESSAGES.EVENT,
+        event: {
+          eventId: 'evt-live-auto-q',
+          sessionId: 'deck_sub_pair_auto_live1',
+          ts: Date.now(),
+          seq: 1,
+          epoch: 1,
+          type: 'ask.question',
+          payload: { toolUseId: 'tool-live-auto', questions: [{ question: 'Internal auto live prompt?' }] },
+        },
+      }));
+
+      // 2. Reused normal manual sub-session (`deck_sub_reused_w1`) assigned to an active Task Pair as executor
+      daemonWs.emit('message', JSON.stringify({
+        type: 'subsession.sync',
+        id: 'reused_w1',
+        sessionType: 'codex-sdk',
+        parentSession: 'deck_ps_brain',
+        label: 'Reused Worker',
+        state: 'running',
+      }));
+      daemonWs.emit('message', JSON.stringify({
+        type: TIMELINE_MESSAGES.EVENT,
+        event: {
+          eventId: 'evt-pair-start',
+          sessionId: 'deck_ps_brain',
+          ts: Date.now(),
+          seq: 2,
+          epoch: 1,
+          type: 'task_pair.event',
+          payload: {
+            taskId: 'tsk_reuse_1',
+            title: 'Reuse Test',
+            verb: 'STARTED',
+            toStatus: 'working',
+            executor: 'deck_sub_reused_w1',
+            auditor: 'none',
+            brain: 'deck_ps_brain',
+            round: 1,
+          },
+        },
+      }));
+      await new Promise((r) => setTimeout(r, 25));
+
+      // Reused worker emits ask.question AND enters permission state during open Task Pair -> MUST stay completely silent!
+      daemonWs.emit('message', JSON.stringify({
+        type: TIMELINE_MESSAGES.EVENT,
+        event: {
+          eventId: 'evt-reused-perm',
+          sessionId: 'deck_sub_reused_w1',
+          ts: Date.now(),
+          seq: 3,
+          epoch: 1,
+          type: 'session.state',
+          payload: { state: 'permission', suppressPush: true },
+        },
+      }));
+      daemonWs.emit('message', JSON.stringify({
+        type: TIMELINE_MESSAGES.EVENT,
+        event: {
+          eventId: 'evt-reused-ask',
+          sessionId: 'deck_sub_reused_w1',
+          ts: Date.now(),
+          seq: 4,
+          epoch: 1,
+          type: 'ask.question',
+          payload: { toolUseId: 'tool-reused-1', questions: [{ question: 'Reused worker internal question?' }] },
+        },
+      }));
+      await new Promise((r) => setTimeout(r, 50));
+
+      expect(fetchPushPayloads).toHaveLength(0);
+      await dispatchLiveActivityForUser(bridgeDb as unknown as Database, env, { userId: 'user-pair-suppress' });
+      const silentLaState = (relayedLaPayloads.at(-1)!.aps as Record<string, any>)['content-state'];
+      expect(silentLaState.waitingCount).toBe(0);
+      expect(silentLaState.urgentPrompt).toBeUndefined();
+
+      // 3. While BOTH internal sub-sessions remain live, Brain asking user directly MUST still push + count waitingCount=1
+      daemonWs.emit('message', JSON.stringify({
+        type: TIMELINE_MESSAGES.EVENT,
+        event: {
+          eventId: 'evt-brain-real-ask',
+          sessionId: 'deck_ps_brain',
+          ts: Date.now(),
+          seq: 5,
+          epoch: 1,
+          type: 'ask.question',
+          payload: { toolUseId: 'tool-brain-1', questions: [{ question: 'Human approval needed?' }] },
+        },
+      }));
+      await vi.waitFor(() => {
+        expect(fetchPushPayloads).toHaveLength(1);
+      });
+      const mixedLaState = (relayedLaPayloads.at(-1)!.aps as Record<string, any>)['content-state'];
+      expect(mixedLaState.waitingCount).toBe(1);
+      expect(mixedLaState.urgentPrompt).toBe('Human approval needed?');
+
+      // Clear Brain question; close Task Pair to terminal 'done'; reused sub-session later emits ask.question as manual session -> notifies normally!
+      daemonWs.emit('message', JSON.stringify({
+        type: TIMELINE_MESSAGES.EVENT,
+        event: { eventId: 'evt-brain-idle', sessionId: 'deck_ps_brain', ts: Date.now(), seq: 6, epoch: 1, type: 'session.state', payload: { state: 'idle' } },
+      }));
+      daemonWs.emit('message', JSON.stringify({
+        type: TIMELINE_MESSAGES.EVENT,
+        event: {
+          eventId: 'evt-pair-done',
+          sessionId: 'deck_ps_brain',
+          ts: Date.now(),
+          seq: 7,
+          epoch: 1,
+          type: 'task_pair.event',
+          payload: {
+            taskId: 'tsk_reuse_1',
+            title: 'Reuse Test',
+            verb: 'DONE',
+            fromStatus: 'awaiting_brain_decision',
+            toStatus: 'done',
+            executor: 'deck_sub_reused_w1',
+            brain: 'deck_ps_brain',
+            round: 1,
+          },
+        },
+      }));
+      await new Promise((r) => setTimeout(r, 30));
+
+      const pushesBeforeManualAsk = fetchPushPayloads.length;
+      daemonWs.emit('message', JSON.stringify({
+        type: TIMELINE_MESSAGES.EVENT,
+        event: {
+          eventId: 'evt-manual-after-close-q',
+          sessionId: 'deck_sub_reused_w1',
+          ts: Date.now(),
+          seq: 8,
+          epoch: 1,
+          type: 'ask.question',
+          payload: { toolUseId: 'tool-reused-post-close', questions: [{ question: 'Manual sub question after close?' }] },
+        },
+      }));
+      await vi.waitFor(() => {
+        expect(fetchPushPayloads.length).toBeGreaterThan(pushesBeforeManualAsk);
+      });
+    } finally {
+      daemonWs.close();
+      vi.unstubAllGlobals();
+    }
+  });
 });

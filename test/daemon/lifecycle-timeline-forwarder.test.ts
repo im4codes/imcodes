@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createTimelineForwarder } from '../../src/daemon/lifecycle.js';
 import type { TimelineEvent } from '../../src/daemon/timeline-event.js';
 import { isVisibleSessionStatePayload } from '../../shared/session-activity-types.js';
+import { TIMELINE_SUPPRESS_PUSH_FIELD } from '../../shared/push-notifications.js';
 
 function makeEvent(
   seq: number,
@@ -119,5 +120,48 @@ describe('createTimelineForwarder — visible session.state live preservation', 
     expect(isVisibleSessionStatePayload({ state: 'running' })).toBe(false);
     expect(isVisibleSessionStatePayload({ state: 'queued' })).toBe(false);
     expect(isVisibleSessionStatePayload({ text: 'synthetic-no-state' })).toBe(false);
+  });
+
+  it('attaches suppressPush to ask.question and session.state(permission) only for suppressed task-pair/auto sessions while keeping Brain and post-close manual sessions unsuppressed', async () => {
+    const sent: TimelineEvent[] = [];
+    let suppressedSessions = new Set<string>(['deck_sub_worker1']);
+    const forward = createTimelineForwarder({
+      serverLink: {
+        send: (msg) => {
+          if (msg.type === 'timeline.event') sent.push(msg.event as TimelineEvent);
+        },
+        sendTimelineEvent: (ev) => { sent.push(ev); },
+      } as never,
+      listSessions: () => [
+        { name: 'deck_cdn-m_brain', agentType: 'claude-code-sdk' },
+        { name: 'deck_sub_worker1', agentType: 'codex-sdk' },
+      ],
+      getLastAssistantText: async () => undefined,
+      shouldSuppressIdlePush: (name) => suppressedSessions.has(name),
+      coalesceMs: 40,
+    });
+
+    // 1. Reused sub-session participating in an active task pair -> ask.question & permission carry suppressPush=true
+    forward(makeEvent(1, 'ask.question', { toolUseId: 't1', questions: [{ question: 'Internal question?' }] }, 'deck_sub_worker1'));
+    forward(makeEvent(2, 'session.state', { state: 'permission' }, 'deck_sub_worker1'));
+    await vi.advanceTimersByTimeAsync(45);
+    expect(sent).toHaveLength(2);
+    expect(sent[0]!.payload[TIMELINE_SUPPRESS_PUSH_FIELD]).toBe(true);
+    expect(sent[1]!.payload[TIMELINE_SUPPRESS_PUSH_FIELD]).toBe(true);
+
+    // 2. Brain session asking the user remains unsuppressed
+    forward(makeEvent(3, 'ask.question', { toolUseId: 't2', questions: [{ question: 'Approve release?' }] }, 'deck_cdn-m_brain'));
+    forward(makeEvent(4, 'session.state', { state: 'permission' }, 'deck_cdn-m_brain'));
+    await vi.advanceTimersByTimeAsync(45);
+    expect(sent).toHaveLength(4);
+    expect(sent[2]!.payload[TIMELINE_SUPPRESS_PUSH_FIELD]).toBeUndefined();
+    expect(sent[3]!.payload[TIMELINE_SUPPRESS_PUSH_FIELD]).toBeUndefined();
+
+    // 3. After the task pair finishes, reused sub-session resumes normal unsuppressed forwarding
+    suppressedSessions = new Set<string>();
+    forward(makeEvent(5, 'ask.question', { toolUseId: 't3', questions: [{ question: 'Manual sub prompt?' }] }, 'deck_sub_worker1'));
+    await vi.advanceTimersByTimeAsync(5);
+    expect(sent).toHaveLength(5);
+    expect(sent[4]!.payload[TIMELINE_SUPPRESS_PUSH_FIELD]).toBeUndefined();
   });
 });
