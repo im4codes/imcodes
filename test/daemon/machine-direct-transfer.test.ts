@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from 'node:crypto';
-import { mkdtemp, readFile, readdir, rm, stat, unlink, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, readdir, rm, stat, unlink, utimes, writeFile } from 'node:fs/promises';
 import { homedir, networkInterfaces, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { connect, createServer, type Server, type Socket } from 'node:net';
@@ -15,6 +15,7 @@ import {
   type MachineDirectUploadRequest,
 } from '../../shared/machine-direct-file-transfer.js';
 import {
+  bindMachineFetchResumeIdentity,
   createMachineDirectProof,
   deriveMachineDirectTransferKey,
   encryptMachineDirectFrame,
@@ -775,5 +776,117 @@ describe('machine direct encrypted TCP transfer', () => {
     expect(completedStart.sourceIdentity).toEqual(ntfsIdentity);
     await expect(readFile(tempPath, 'utf8')).resolves.toBe('abcdef');
     recv2!.close();
+  });
+
+  it('rejects same-length source mutation during accept/before START and mid-stream without splicing mixed bytes', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'imcodes-machine-fetch-splice-'));
+    cleanup.push(dir);
+    const sourcePath = join(dir, 'source.bin');
+    const tempPath = join(dir, '.dest.part');
+
+    // 1. Pre-START same-length overwrite after open/before handshake completes
+    await writeFile(sourcePath, 'AAAAAA');
+    const initialStat = await stat(sourcePath);
+    await writeFile(tempPath, 'AAA');
+    await bindMachineFetchResumeIdentity(tempPath, {
+      size: initialStat.size,
+      mtimeMs: initialStat.mtimeMs,
+      device: initialStat.dev,
+      inode: initialStat.ino,
+    });
+
+    const req1 = {
+      type: MACHINE_DIRECT_FILE_TRANSFER_MSG.FETCH_REQUEST,
+      requestId: randomBytes(24).toString('base64url'),
+      capability: randomBytes(32).toString('base64url'),
+      expiresAt: Date.now() + MACHINE_DIRECT_FILE_TRANSFER_LIMITS.AUTHORITY_TTL_MS,
+    } as const;
+    let sawStartOrFinish1 = false;
+    const preStartServer = createServer((socket) => {
+      void (async () => {
+        await writeFile(sourcePath, 'BBBBBB');
+        const nextDate = new Date(initialStat.mtimeMs + 2_000);
+        await utimes(sourcePath, nextDate, nextDate);
+        const targetNonce = randomBytes(MACHINE_DIRECT_FILE_TRANSFER_LIMITS.NONCE_BYTES).toString('base64url');
+        socket.write(`${JSON.stringify({
+          type: MACHINE_DIRECT_HANDSHAKE_MSG.TARGET_HELLO,
+          requestId: req1.requestId,
+          nonce: targetNonce,
+          proof: createMachineDirectProof(req1.capability, 'target', req1.requestId, targetNonce, undefined, 3),
+          resumeOffset: 3,
+        })}\n`);
+        await readJsonLine(socket);
+        // Any encrypted bytes after source_hello would mean START/FINISH leaked
+        await new Promise<void>((resolve) => {
+          socket.on('data', () => { sawStartOrFinish1 = true; });
+          socket.once('end', resolve);
+          socket.once('close', resolve);
+        });
+      })();
+    });
+    servers.push(preStartServer);
+    await new Promise<void>((resolve, reject) => { preStartServer.once('error', reject); preStartServer.listen({ host: '0.0.0.0', port: 0 }, resolve); });
+    const port1 = (preStartServer.address() as { port: number }).port;
+    const res1 = await sendMachineDirectFetch({
+      ...req1,
+      sourcePath,
+      candidates: [{ host: privateIpv4Host(), port: port1 }],
+    });
+    expect(res1).toEqual({
+      type: MACHINE_DIRECT_FILE_TRANSFER_MSG.FETCH_ERROR,
+      requestId: req1.requestId,
+      error: MACHINE_DIRECT_FILE_TRANSFER_ERROR.SOURCE_INVALID,
+    });
+    expect(sawStartOrFinish1).toBe(false);
+
+    // 2. Mid-stream same-length overwrite between START and FINISH must fail with source_invalid and withhold FINISH
+    const largeInitial = Buffer.alloc(200_000, 'A');
+    await writeFile(sourcePath, largeInitial);
+    const largeStat = await stat(sourcePath);
+    const req2 = {
+      type: MACHINE_DIRECT_FILE_TRANSFER_MSG.FETCH_REQUEST,
+      requestId: randomBytes(24).toString('base64url'),
+      capability: randomBytes(32).toString('base64url'),
+      expiresAt: Date.now() + MACHINE_DIRECT_FILE_TRANSFER_LIMITS.AUTHORITY_TTL_MS,
+    } as const;
+    let mutatedMidStream = false;
+    let receivedFrames = 0;
+    const midStreamServer = createServer((socket) => {
+      void (async () => {
+        const targetNonce = randomBytes(MACHINE_DIRECT_FILE_TRANSFER_LIMITS.NONCE_BYTES).toString('base64url');
+        socket.write(`${JSON.stringify({
+          type: MACHINE_DIRECT_HANDSHAKE_MSG.TARGET_HELLO,
+          requestId: req2.requestId,
+          nonce: targetNonce,
+          proof: createMachineDirectProof(req2.capability, 'target', req2.requestId, targetNonce, undefined, 0),
+        })}\n`);
+        await readJsonLine(socket);
+        socket.on('data', () => {
+          receivedFrames += 1;
+          if (!mutatedMidStream) {
+            mutatedMidStream = true;
+            void (async () => {
+              await writeFile(sourcePath, Buffer.alloc(200_000, 'B'));
+              const nextDate = new Date(largeStat.mtimeMs + 2_000);
+              await utimes(sourcePath, nextDate, nextDate);
+            })();
+          }
+        });
+      })();
+    });
+    servers.push(midStreamServer);
+    await new Promise<void>((resolve, reject) => { midStreamServer.once('error', reject); midStreamServer.listen({ host: '0.0.0.0', port: 0 }, resolve); });
+    const port2 = (midStreamServer.address() as { port: number }).port;
+    const res2 = await sendMachineDirectFetch({
+      ...req2,
+      sourcePath,
+      candidates: [{ host: privateIpv4Host(), port: port2 }],
+    });
+    expect(receivedFrames).toBeGreaterThan(0);
+    expect(res2).toEqual({
+      type: MACHINE_DIRECT_FILE_TRANSFER_MSG.FETCH_ERROR,
+      requestId: req2.requestId,
+      error: MACHINE_DIRECT_FILE_TRANSFER_ERROR.SOURCE_INVALID,
+    });
   });
 });

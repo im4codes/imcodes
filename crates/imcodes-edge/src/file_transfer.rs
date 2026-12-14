@@ -27,6 +27,9 @@ pub const MACHINE_DIRECT_FRAME_DATA: u8 = 1;
 pub const MACHINE_DIRECT_FRAME_FINISH: u8 = 2;
 pub const MACHINE_DIRECT_FRAME_START: u8 = 3;
 pub const MACHINE_DIRECT_MAX_START_METADATA_BYTES: usize = 2 * 1024;
+pub const MACHINE_DIRECT_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+pub const MACHINE_DIRECT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(8);
+pub const MACHINE_DIRECT_STALL_TIMEOUT: Duration = Duration::from_secs(30);
 pub const JS_MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
 pub const MAX_CACHED_ATTACHMENTS: usize = 512;
 
@@ -84,7 +87,7 @@ pub fn insert_bounded_attachment(
     map.insert(key, entry);
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SourceIdentity {
     pub size: u64,
     pub mtime_ms: u64,
@@ -4177,34 +4180,11 @@ async fn handle_machine_direct_upload(
     }
 }
 
-async fn execute_machine_direct_receive(
-    state: &FileTransferState,
-    msg: &Value,
-    request_id: &str,
+async fn connect_machine_direct_candidates(
+    candidates: &[Value],
+    connect_timeout: Duration,
     auth_rx: &mut watch::Receiver<bool>,
-) -> Result<Value, &'static str> {
-    if !is_auth_active(auth_rx) {
-        return Err("session_revoked");
-    }
-    if cfg!(not(any(target_os = "windows", target_os = "macos", target_os = "linux"))) {
-        return Err("unsupported_platform");
-    }
-    let capability = msg
-        .get("capability")
-        .and_then(|v| v.as_str())
-        .ok_or("transfer_failed")?;
-    let candidates = msg
-        .get("candidates")
-        .and_then(|v| v.as_array())
-        .ok_or("transfer_failed")?;
-    let raw_name = msg
-        .get("sanitizedName")
-        .or_else(|| msg.get("originalName"))
-        .and_then(|v| v.as_str())
-        .unwrap_or("direct.bin");
-    let safe_name = sanitize_upload_filename(raw_name)?;
-
-    let mut stream_opt = None;
+) -> Result<TcpStream, &'static str> {
     for cand in candidates {
         if !is_auth_active(auth_rx) {
             return Err("session_revoked");
@@ -4219,18 +4199,195 @@ async fn execute_machine_direct_receive(
         };
         let conn = tokio::select! {
             _ = wait_auth_revoked(auth_rx) => return Err("session_revoked"),
-            res = tokio::time::timeout(Duration::from_secs(3), TcpStream::connect((host, port))) => res,
+            res = tokio::time::timeout(connect_timeout, TcpStream::connect((host, port))) => res,
         };
         if let Ok(Ok(s)) = conn {
-            stream_opt = Some(s);
-            break;
+            return Ok(s);
         }
     }
-    let mut stream = stream_opt.ok_or("connect_timeout")?;
+    Err("connect_failed")
+}
+
+async fn read_json_line_until_deadline(
+    stream: &mut TcpStream,
+    deadline: tokio::time::Instant,
+    max_bytes: usize,
+    auth_rx: &mut watch::Receiver<bool>,
+) -> Result<Value, &'static str> {
+    let line_buf = tokio::select! {
+        _ = wait_auth_revoked(auth_rx) => return Err("session_revoked"),
+        timed = tokio::time::timeout_at(deadline, async {
+            let mut buf = Vec::new();
+            let mut b = [0u8; 1];
+            loop {
+                stream.read_exact(&mut b).await.map_err(|_| "transfer_failed")?;
+                if b[0] == b'\n' {
+                    break;
+                }
+                buf.push(b[0]);
+                if buf.len() > max_bytes {
+                    return Err("transfer_failed");
+                }
+            }
+            Ok(buf)
+        }) => match timed {
+            Ok(inner) => inner?,
+            Err(_) => return Err("timeout"),
+        },
+    };
+    serde_json::from_slice(&line_buf).map_err(|_| "auth_failed")
+}
+
+async fn write_all_until_deadline(
+    stream: &mut TcpStream,
+    data: &[u8],
+    deadline: tokio::time::Instant,
+    auth_rx: &mut watch::Receiver<bool>,
+) -> Result<(), &'static str> {
+    tokio::select! {
+        _ = wait_auth_revoked(auth_rx) => Err("session_revoked"),
+        timed = tokio::time::timeout_at(deadline, stream.write_all(data)) => match timed {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(_)) => Err("transfer_failed"),
+            Err(_) => Err("timeout"),
+        },
+    }
+}
+
+async fn read_exact_with_stall_and_auth(
+    stream: &mut TcpStream,
+    buf: &mut [u8],
+    stall_timeout: Duration,
+    auth_rx: &mut watch::Receiver<bool>,
+) -> Result<(), &'static str> {
+    tokio::select! {
+        _ = wait_auth_revoked(auth_rx) => Err("session_revoked"),
+        timed = tokio::time::timeout(stall_timeout, stream.read_exact(buf)) => match timed {
+            Ok(Ok(_)) => Ok(()),
+            Ok(Err(_)) => Err("transfer_failed"),
+            Err(_) => Err("timeout"),
+        },
+    }
+}
+
+async fn write_all_with_stall_and_auth(
+    stream: &mut TcpStream,
+    data: &[u8],
+    stall_timeout: Duration,
+    auth_rx: &mut watch::Receiver<bool>,
+) -> Result<(), &'static str> {
+    tokio::select! {
+        _ = wait_auth_revoked(auth_rx) => Err("session_revoked"),
+        timed = tokio::time::timeout(stall_timeout, stream.write_all(data)) => match timed {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(_)) => Err("transfer_failed"),
+            Err(_) => Err("timeout"),
+        },
+    }
+}
+
+async fn flush_with_stall_and_auth(
+    stream: &mut TcpStream,
+    stall_timeout: Duration,
+    auth_rx: &mut watch::Receiver<bool>,
+) -> Result<(), &'static str> {
+    tokio::select! {
+        _ = wait_auth_revoked(auth_rx) => Err("session_revoked"),
+        timed = tokio::time::timeout(stall_timeout, stream.flush()) => match timed {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(_)) => Err("transfer_failed"),
+            Err(_) => Err("timeout"),
+        },
+    }
+}
+
+async fn extract_source_identity_from_open_file(
+    file: &tokio::fs::File,
+) -> Result<SourceIdentity, &'static str> {
+    #[cfg(target_os = "windows")]
+    {
+        let cloned = file.try_clone().await.map_err(|_| "source_invalid")?;
+        let std_file = cloned.into_std().await;
+        return crate::windows_file_transfer::win32::extract_identity_from_handle(&std_file)
+            .map_err(map_open_error_to_direct_fetch_error);
+    }
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        let meta = file.metadata().await.map_err(|_| "source_invalid")?;
+        if !meta.is_file() {
+            return Err("source_invalid");
+        }
+        return Ok(extract_source_identity(&meta));
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+    {
+        let _ = file;
+        Err("transfer_failed")
+    }
+}
+
+async fn execute_machine_direct_receive(
+    state: &FileTransferState,
+    msg: &Value,
+    request_id: &str,
+    auth_rx: &mut watch::Receiver<bool>,
+) -> Result<Value, &'static str> {
+    execute_machine_direct_receive_with_timeouts(
+        state,
+        msg,
+        request_id,
+        auth_rx,
+        MACHINE_DIRECT_CONNECT_TIMEOUT,
+        MACHINE_DIRECT_HANDSHAKE_TIMEOUT,
+        MACHINE_DIRECT_STALL_TIMEOUT,
+    )
+    .await
+}
+
+async fn execute_machine_direct_receive_with_timeouts(
+    state: &FileTransferState,
+    msg: &Value,
+    request_id: &str,
+    auth_rx: &mut watch::Receiver<bool>,
+    connect_timeout: Duration,
+    handshake_timeout: Duration,
+    stall_timeout: Duration,
+) -> Result<Value, &'static str> {
+    if !is_auth_active(auth_rx) {
+        return Err("session_revoked");
+    }
+    if cfg!(not(any(target_os = "windows", target_os = "macos", target_os = "linux"))) {
+        return Err("unsupported_platform");
+    }
+    if let Some(expires_at) = msg.get("expiresAt").and_then(|v| v.as_u64()) {
+        if now_epoch_ms() > expires_at {
+            return Err("expired");
+        }
+    }
+    let capability = msg
+        .get("capability")
+        .and_then(|v| v.as_str())
+        .ok_or("auth_failed")?;
+    let candidates = msg
+        .get("candidates")
+        .and_then(|v| v.as_array())
+        .filter(|c| !c.is_empty())
+        .ok_or("connect_failed")?;
+    let raw_name = msg
+        .get("sanitizedName")
+        .or_else(|| msg.get("originalName"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("direct.bin");
+    let safe_name = sanitize_upload_filename(raw_name).map_err(|_| "source_invalid")?;
+
+    let mut stream =
+        connect_machine_direct_candidates(candidates, connect_timeout, auth_rx).await?;
+    let handshake_deadline = tokio::time::Instant::now() + handshake_timeout;
     let target_nonce_bytes = generate_random_hex_token(12).map_err(|_| "transfer_failed")?;
     let target_nonce = B64URL.encode(target_nonce_bytes.as_bytes());
     let target_nonce = &target_nonce[..24.min(target_nonce.len())];
-    let proof = create_machine_direct_proof(capability, "target", request_id, target_nonce, None, 0)?;
+    let proof = create_machine_direct_proof(capability, "target", request_id, target_nonce, None, 0)
+        .map_err(|_| "auth_failed")?;
 
     let hello = serde_json::to_string(&json!({
         "type": "target_hello",
@@ -4239,34 +4396,20 @@ async fn execute_machine_direct_receive(
         "proof": proof,
     }))
     .map_err(|_| "transfer_failed")?;
-    stream
-        .write_all(format!("{hello}\n").as_bytes())
-        .await
-        .map_err(|_| "transfer_failed")?;
+    write_all_until_deadline(
+        &mut stream,
+        format!("{hello}\n").as_bytes(),
+        handshake_deadline,
+        auth_rx,
+    )
+    .await?;
 
-    let mut line_buf = Vec::new();
-    let mut b = [0u8; 1];
-    loop {
-        let r = tokio::select! {
-            _ = wait_auth_revoked(auth_rx) => return Err("session_revoked"),
-            res = stream.read_exact(&mut b) => res,
-        };
-        if r.is_err() {
-            return Err("transfer_failed");
-        }
-        if b[0] == b'\n' {
-            break;
-        }
-        line_buf.push(b[0]);
-        if line_buf.len() > 4096 {
-            return Err("transfer_failed");
-        }
-    }
-    let src_hello: Value = serde_json::from_slice(&line_buf).map_err(|_| "transfer_failed")?;
+    let src_hello =
+        read_json_line_until_deadline(&mut stream, handshake_deadline, 4096, auth_rx).await?;
     let source_nonce = src_hello
         .get("nonce")
         .and_then(|v| v.as_str())
-        .ok_or("transfer_failed")?;
+        .ok_or("auth_failed")?;
     let expected_src_proof = create_machine_direct_proof(
         capability,
         "source",
@@ -4274,12 +4417,18 @@ async fn execute_machine_direct_receive(
         target_nonce,
         Some(source_nonce),
         0,
-    )?;
-    if src_hello.get("proof").and_then(|v| v.as_str()) != Some(expected_src_proof.as_str()) {
-        return Err("transfer_failed");
+    )
+    .map_err(|_| "auth_failed")?;
+    let actual_src_proof = src_hello
+        .get("proof")
+        .and_then(|v| v.as_str())
+        .ok_or("auth_failed")?;
+    if !crate::port_forward::crypto::constant_time_str_eq(&expected_src_proof, actual_src_proof) {
+        return Err("auth_failed");
     }
 
-    let key = derive_machine_direct_key(capability, target_nonce, source_nonce, request_id)?;
+    let key = derive_machine_direct_key(capability, target_nonce, source_nonce, request_id)
+        .map_err(|e| if e == "invalid_capability" { "auth_failed" } else { "transfer_failed" })?;
     let attachment_id = format!(
         "dir_{}",
         generate_random_hex_token(12).map_err(|_| "transfer_failed")?
@@ -4299,18 +4448,12 @@ async fn execute_machine_direct_receive(
     let mut total: u64 = 0;
     loop {
         let mut len_buf = [0u8; 4];
-        let hdr_res = tokio::select! {
-            _ = wait_auth_revoked(auth_rx) => {
-                drop(out_file);
-                staging_ctx.cleanup_part();
-                return Err("session_revoked");
-            }
-            res = stream.read_exact(&mut len_buf) => res,
-        };
-        if hdr_res.is_err() {
+        if let Err(err) =
+            read_exact_with_stall_and_auth(&mut stream, &mut len_buf, stall_timeout, auth_rx).await
+        {
             drop(out_file);
             staging_ctx.cleanup_part();
-            return Err("transfer_failed");
+            return Err(err);
         }
         let frame_len = u32::from_be_bytes(len_buf) as usize;
         if frame_len < 17 || frame_len > 256 * 1024 {
@@ -4319,22 +4462,18 @@ async fn execute_machine_direct_receive(
             return Err("transfer_failed");
         }
         let mut cipher = vec![0u8; frame_len];
-        let payload_res = tokio::select! {
-            _ = wait_auth_revoked(auth_rx) => {
-                drop(out_file);
-                staging_ctx.cleanup_part();
-                return Err("session_revoked");
-            }
-            res = stream.read_exact(&mut cipher) => res,
-        };
-        if payload_res.is_err() {
+        if let Err(err) =
+            read_exact_with_stall_and_auth(&mut stream, &mut cipher, stall_timeout, auth_rx).await
+        {
             drop(out_file);
             staging_ctx.cleanup_part();
-            return Err("transfer_failed");
+            return Err(err);
         }
-        let plain = decrypt_machine_direct_frame(&key, request_id, counter, &cipher).inspect_err(|_| {
-            staging_ctx.cleanup_part();
-        })?;
+        let plain = decrypt_machine_direct_frame(&key, request_id, counter, &cipher)
+            .map_err(|_| "auth_failed")
+            .inspect_err(|_| {
+                staging_ctx.cleanup_part();
+            })?;
         counter += 1;
         if plain.is_empty() {
             drop(out_file);
@@ -4347,7 +4486,7 @@ async fn execute_machine_direct_receive(
                 if total > MAX_FILE_SIZE {
                     drop(out_file);
                     staging_ctx.cleanup_part();
-                    return Err("file_too_large");
+                    return Err("size_mismatch");
                 }
                 if out_file.write_all(&plain[1..]).await.is_err() {
                     drop(out_file);
@@ -4436,6 +4575,27 @@ async fn handle_machine_direct_fetch(
     tx: &mpsc::UnboundedSender<Value>,
     auth_rx: &mut watch::Receiver<bool>,
 ) {
+    handle_machine_direct_fetch_with_timeouts(
+        state,
+        msg,
+        tx,
+        auth_rx,
+        MACHINE_DIRECT_CONNECT_TIMEOUT,
+        MACHINE_DIRECT_HANDSHAKE_TIMEOUT,
+        MACHINE_DIRECT_STALL_TIMEOUT,
+    )
+    .await;
+}
+
+async fn handle_machine_direct_fetch_with_timeouts(
+    state: &FileTransferState,
+    msg: &Value,
+    tx: &mpsc::UnboundedSender<Value>,
+    auth_rx: &mut watch::Receiver<bool>,
+    connect_timeout: Duration,
+    handshake_timeout: Duration,
+    stall_timeout: Duration,
+) {
     if !is_auth_active(auth_rx) {
         return;
     }
@@ -4496,50 +4656,13 @@ async fn handle_machine_direct_fetch(
 
         let original_name = bounded_original_name_for_fetch_start(&real_path);
 
-        let mut stream_opt = None;
-        for cand in candidates {
-            if !is_auth_active(auth_rx) {
-                return Err("session_revoked");
-            }
-            let host = match cand.get("host").and_then(|v| v.as_str()) {
-                Some(h) => h,
-                None => continue,
-            };
-            let port = match cand.get("port").and_then(|v| v.as_u64()) {
-                Some(p) if (1..=65535).contains(&p) => p as u16,
-                _ => continue,
-            };
-            let conn = tokio::select! {
-                _ = wait_auth_revoked(auth_rx) => return Err("session_revoked"),
-                res = tokio::time::timeout(Duration::from_secs(3), TcpStream::connect((host, port))) => res,
-            };
-            if let Ok(Ok(s)) = conn {
-                stream_opt = Some(s);
-                break;
-            }
-        }
-        let mut stream = stream_opt.ok_or("connect_failed")?;
+        let mut stream =
+            connect_machine_direct_candidates(candidates, connect_timeout, auth_rx).await?;
+        let handshake_deadline = tokio::time::Instant::now() + handshake_timeout;
 
-        // Receive target_hello first
-        let mut line_buf = Vec::new();
-        let mut b = [0u8; 1];
-        loop {
-            let r = tokio::select! {
-                _ = wait_auth_revoked(auth_rx) => return Err("session_revoked"),
-                res = stream.read_exact(&mut b) => res,
-            };
-            if r.is_err() {
-                return Err("transfer_failed");
-            }
-            if b[0] == b'\n' {
-                break;
-            }
-            line_buf.push(b[0]);
-            if line_buf.len() > 2048 {
-                return Err("transfer_failed");
-            }
-        }
-        let target_hello: Value = serde_json::from_slice(&line_buf).map_err(|_| "auth_failed")?;
+        // Receive target_hello within the total handshake deadline.
+        let target_hello =
+            read_json_line_until_deadline(&mut stream, handshake_deadline, 2048, auth_rx).await?;
         if target_hello.get("type").and_then(|v| v.as_str()) != Some("target_hello")
             || target_hello.get("requestId").and_then(|v| v.as_str()) != Some(request_id.as_str())
         {
@@ -4596,10 +4719,19 @@ async fn handle_machine_direct_fetch(
             "proof": src_proof,
         }))
         .map_err(|_| "transfer_failed")?;
-        stream
-            .write_all(format!("{src_hello}\n").as_bytes())
-            .await
-            .map_err(|_| "transfer_failed")?;
+        write_all_until_deadline(
+            &mut stream,
+            format!("{src_hello}\n").as_bytes(),
+            handshake_deadline,
+            auth_rx,
+        )
+        .await?;
+
+        // Re-verify open-handle identity right before START so a mutation between open and
+        // handshake completion never sends a stale sourceIdentity or splices two versions.
+        if extract_source_identity_from_open_file(&file).await? != identity {
+            return Err("source_invalid");
+        }
 
         let key = derive_machine_direct_key(capability, target_nonce, source_nonce, &request_id)
             .map_err(|e| {
@@ -4628,10 +4760,7 @@ async fn handle_machine_direct_fetch(
         let frame0 = encrypt_machine_direct_frame(&key, &request_id, counter, &start_plain)
             .map_err(|_| "transfer_failed")?;
         counter += 1;
-        stream
-            .write_all(&frame0)
-            .await
-            .map_err(|_| "transfer_failed")?;
+        write_all_with_stall_and_auth(&mut stream, &frame0, stall_timeout, auth_rx).await?;
 
         use tokio::io::AsyncSeekExt;
         if resume_offset > 0 {
@@ -4654,7 +4783,7 @@ async fn handle_machine_direct_fetch(
             }
             sent_total = sent_total.saturating_add(n as u64);
             if sent_total > identity.size {
-                return Err("size_mismatch");
+                return Err("source_invalid");
             }
             let mut plain = Vec::with_capacity(1 + n);
             plain.push(MACHINE_DIRECT_FRAME_DATA);
@@ -4662,10 +4791,13 @@ async fn handle_machine_direct_fetch(
             let frame = encrypt_machine_direct_frame(&key, &request_id, counter, &plain)
                 .map_err(|_| "transfer_failed")?;
             counter += 1;
-            tokio::select! {
-                _ = wait_auth_revoked(auth_rx) => return Err("session_revoked"),
-                res = stream.write_all(&frame) => res.map_err(|_| "transfer_failed")?,
-            }
+            write_all_with_stall_and_auth(&mut stream, &frame, stall_timeout, auth_rx).await?;
+        }
+
+        // Re-verify open-handle identity before FINISH so an in-place modification during
+        // streaming never commits mixed bytes under the initial identity.
+        if extract_source_identity_from_open_file(&file).await? != identity {
+            return Err("source_invalid");
         }
         if sent_total != identity.size {
             return Err("size_mismatch");
@@ -4678,11 +4810,8 @@ async fn handle_machine_direct_fetch(
         finish_plain[1..9].copy_from_slice(&sent_total.to_be_bytes());
         let finish_frame = encrypt_machine_direct_frame(&key, &request_id, counter, &finish_plain)
             .map_err(|_| "transfer_failed")?;
-        stream
-            .write_all(&finish_frame)
-            .await
-            .map_err(|_| "transfer_failed")?;
-        let _ = stream.flush().await;
+        write_all_with_stall_and_auth(&mut stream, &finish_frame, stall_timeout, auth_rx).await?;
+        flush_with_stall_and_auth(&mut stream, stall_timeout, auth_rx).await?;
         Ok(sent_total)
     }
     .await;
@@ -4859,8 +4988,8 @@ mod tests {
         let (_auth_tx, mut auth_rx) = watch::channel(true);
         let cap = B64URL.encode([9u8; 32]);
 
-        // 1. Full transfer + resumed transfer (resumeOffset = 10)
-        for resume_offset in [0u64, 10u64] {
+        // 1. Full transfer, mid-stream resumed transfer (resumeOffset = 10), and empty-tail resume (resumeOffset = payload.len())
+        for resume_offset in [0u64, 10u64, payload.len() as u64] {
             let req_id = format!("req_fetch_ok_{resume_offset}");
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let port = listener.local_addr().unwrap().port();
@@ -5077,6 +5206,474 @@ mod tests {
             let resp = rx.try_recv().unwrap();
             assert_eq!(resp["type"], "file.machine_direct.fetch_error");
             assert_eq!(resp["error"], "size_mismatch");
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn handle_machine_direct_fetch_rejects_same_length_source_mutation_before_start_and_finish() {
+        use tokio::net::TcpListener;
+
+        let dir = std::env::temp_dir().join(format!("imcodes_fetch_mut_{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let src_path = dir.join("mutable.bin");
+        let state = FileTransferState::new(
+            "srv_mut".into(),
+            "https://im.example.com".into(),
+            EdgeConfig {
+                credential_path: default_credential_path(&dir),
+                state_dir: dir.clone(),
+                binary_path: None,
+                log_level: "info".into(),
+                headless: true,
+            },
+        );
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (_auth_tx, mut auth_rx) = watch::channel(true);
+        let cap = B64URL.encode([11u8; 32]);
+
+        // 1. Same-length overwrite during accept/before START must fail with source_invalid and never emit START/FINISH
+        {
+            fs::write(&src_path, b"AAAAAA").unwrap();
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let src_clone = src_path.clone();
+            let cap_clone = cap.clone();
+            let req_id = "req_mut_pre_start";
+            let target_task = tokio::spawn(async move {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                tokio::time::sleep(Duration::from_millis(15)).await;
+                fs::write(&src_clone, b"BBBBBB").unwrap();
+                let target_nonce = "targetNonce01234567890ab";
+                let proof = create_machine_direct_proof(
+                    &cap_clone,
+                    "target",
+                    req_id,
+                    target_nonce,
+                    None,
+                    3,
+                )
+                .unwrap();
+                let hello = json!({
+                    "type": "target_hello",
+                    "requestId": req_id,
+                    "nonce": target_nonce,
+                    "proof": proof,
+                    "resumeOffset": 3,
+                });
+                sock.write_all(format!("{hello}\n").as_bytes()).await.unwrap();
+                let mut line = Vec::new();
+                let mut b = [0u8; 1];
+                while sock.read_exact(&mut b).await.is_ok() {
+                    line.push(b[0]);
+                    if b[0] == b'\n' {
+                        break;
+                    }
+                }
+                let mut extra = [0u8; 4];
+                assert!(
+                    sock.read_exact(&mut extra).await.is_err(),
+                    "must not send encrypted START frame when handle identity changed"
+                );
+            });
+            handle_machine_direct_fetch(
+                &state,
+                &json!({
+                    "type": "file.machine_direct.fetch_request",
+                    "requestId": req_id,
+                    "capability": cap,
+                    "candidates": [{ "host": "127.0.0.1", "port": port }],
+                    "sourcePath": src_path.to_string_lossy(),
+                    "expiresAt": now_epoch_ms() + 60_000,
+                }),
+                &tx,
+                &mut auth_rx,
+            )
+            .await;
+            target_task.await.unwrap();
+            let resp = rx.try_recv().unwrap();
+            assert_eq!(resp["type"], "file.machine_direct.fetch_error");
+            assert_eq!(resp["error"], "source_invalid");
+            assert!(state.active_direct.lock().await.is_empty());
+        }
+
+        // 2. Same-length overwrite mid-stream between START and FINISH must fail with source_invalid and withhold FINISH
+        {
+            const MID_STREAM_LEN: usize = 4 * 1024 * 1024;
+            let initial_bytes = vec![b'A'; MID_STREAM_LEN];
+            fs::write(&src_path, &initial_bytes).unwrap();
+            let listener_sock = tokio::net::TcpSocket::new_v4().unwrap();
+            let _ = listener_sock.set_recv_buffer_size(4096);
+            listener_sock.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+            let listener = listener_sock.listen(8).unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let src_clone = src_path.clone();
+            let cap_clone = cap.clone();
+            let req_id = "req_mut_mid_stream";
+            let target_task = tokio::spawn(async move {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let target_nonce = "targetNonce01234567890ab";
+                let proof = create_machine_direct_proof(
+                    &cap_clone,
+                    "target",
+                    req_id,
+                    target_nonce,
+                    None,
+                    0,
+                )
+                .unwrap();
+                let hello = json!({
+                    "type": "target_hello",
+                    "requestId": req_id,
+                    "nonce": target_nonce,
+                    "proof": proof,
+                });
+                sock.write_all(format!("{hello}\n").as_bytes()).await.unwrap();
+                let mut line = Vec::new();
+                let mut b = [0u8; 1];
+                loop {
+                    sock.read_exact(&mut b).await.unwrap();
+                    if b[0] == b'\n' {
+                        break;
+                    }
+                    line.push(b[0]);
+                }
+                let src_hello: Value = serde_json::from_slice(&line).unwrap();
+                let source_nonce = src_hello["nonce"].as_str().unwrap();
+                let key =
+                    derive_machine_direct_key(&cap_clone, target_nonce, source_nonce, req_id)
+                        .unwrap();
+
+                // Read START only first; keep TCP backpressure active while mutating the file
+                // on disk so the sender is deterministically mid-stream before reaching FINISH.
+                let mut len_buf = [0u8; 4];
+                sock.read_exact(&mut len_buf).await.unwrap();
+                let start_len = u32::from_be_bytes(len_buf) as usize;
+                let mut start_cipher = vec![0u8; start_len];
+                sock.read_exact(&mut start_cipher).await.unwrap();
+                let start_plain =
+                    decrypt_machine_direct_frame(&key, req_id, 0, &start_cipher).unwrap();
+                assert_eq!(start_plain[0], MACHINE_DIRECT_FRAME_START);
+
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                fs::write(&src_clone, vec![b'B'; MID_STREAM_LEN]).unwrap();
+
+                let mut counter = 1u64;
+                let mut saw_finish = false;
+                loop {
+                    let mut len_buf = [0u8; 4];
+                    if sock.read_exact(&mut len_buf).await.is_err() {
+                        break;
+                    }
+                    let frame_len = u32::from_be_bytes(len_buf) as usize;
+                    let mut cipher = vec![0u8; frame_len];
+                    if sock.read_exact(&mut cipher).await.is_err() {
+                        break;
+                    }
+                    let plain = decrypt_machine_direct_frame(&key, req_id, counter, &cipher).unwrap();
+                    counter += 1;
+                    if plain[0] == MACHINE_DIRECT_FRAME_FINISH {
+                        saw_finish = true;
+                        break;
+                    }
+                }
+                assert!(!saw_finish, "FINISH frame must not be sent after mid-stream mutation");
+            });
+            handle_machine_direct_fetch(
+                &state,
+                &json!({
+                    "type": "file.machine_direct.fetch_request",
+                    "requestId": req_id,
+                    "capability": cap,
+                    "candidates": [{ "host": "127.0.0.1", "port": port }],
+                    "sourcePath": src_path.to_string_lossy(),
+                    "expiresAt": now_epoch_ms() + 60_000,
+                }),
+                &tx,
+                &mut auth_rx,
+            )
+            .await;
+            target_task.await.unwrap();
+            let resp = rx.try_recv().unwrap();
+            assert_eq!(resp["type"], "file.machine_direct.fetch_error");
+            assert_eq!(resp["error"], "source_invalid");
+            assert!(state.active_direct.lock().await.is_empty());
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn machine_direct_handshake_and_stall_timeouts_release_slots_and_allow_recovery() {
+        use tokio::net::TcpListener;
+
+        let dir = std::env::temp_dir().join(format!("imcodes_direct_timeout_{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let src_path = dir.join("small.bin");
+        fs::write(&src_path, b"healthy-payload").unwrap();
+
+        let state = FileTransferState::new(
+            "srv_timeout".into(),
+            "https://im.example.com".into(),
+            EdgeConfig {
+                credential_path: default_credential_path(&dir),
+                state_dir: dir.clone(),
+                binary_path: None,
+                log_level: "info".into(),
+                headless: true,
+            },
+        );
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (_auth_tx, mut auth_rx) = watch::channel(true);
+        let cap = B64URL.encode([13u8; 32]);
+
+        // 1. Accepted socket that never sends target_hello must timeout across all 4 slots & free them
+        let silent_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let silent_port = silent_listener.local_addr().unwrap().port();
+        let silent_accept = tokio::spawn(async move {
+            let mut held = Vec::new();
+            for _ in 0..MACHINE_DIRECT_MAX_CONCURRENT {
+                if let Ok((sock, _)) = silent_listener.accept().await {
+                    held.push(sock);
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            drop(held);
+        });
+        for i in 0..MACHINE_DIRECT_MAX_CONCURRENT {
+            let req_id = format!("req_silent_{i}");
+            handle_machine_direct_fetch_with_timeouts(
+                &state,
+                &json!({
+                    "type": "file.machine_direct.fetch_request",
+                    "requestId": req_id,
+                    "capability": cap,
+                    "candidates": [{ "host": "127.0.0.1", "port": silent_port }],
+                    "sourcePath": src_path.to_string_lossy(),
+                    "expiresAt": now_epoch_ms() + 60_000,
+                }),
+                &tx,
+                &mut auth_rx,
+                Duration::from_millis(200),
+                Duration::from_millis(80),
+                Duration::from_millis(80),
+            )
+            .await;
+            let resp = rx.try_recv().unwrap();
+            assert_eq!(resp["type"], "file.machine_direct.fetch_error");
+            assert_eq!(resp["error"], "timeout");
+        }
+        assert!(state.active_direct.lock().await.is_empty());
+        silent_accept.await.unwrap();
+
+        // 2. Slowloris 1-byte trickle must NOT reset the handshake deadline
+        {
+            let trickle_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let trickle_port = trickle_listener.local_addr().unwrap().port();
+            let trickle_task = tokio::spawn(async move {
+                let (mut sock, _) = trickle_listener.accept().await.unwrap();
+                for &b in b"{\"type\":\"target_hello\",\"nonce\":" {
+                    if sock.write_all(&[b]).await.is_err() {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            });
+            let started = std::time::Instant::now();
+            handle_machine_direct_fetch_with_timeouts(
+                &state,
+                &json!({
+                    "type": "file.machine_direct.fetch_request",
+                    "requestId": "req_trickle",
+                    "capability": cap,
+                    "candidates": [{ "host": "127.0.0.1", "port": trickle_port }],
+                    "sourcePath": src_path.to_string_lossy(),
+                    "expiresAt": now_epoch_ms() + 60_000,
+                }),
+                &tx,
+                &mut auth_rx,
+                Duration::from_millis(200),
+                Duration::from_millis(80),
+                Duration::from_millis(80),
+            )
+            .await;
+            assert!(started.elapsed() < Duration::from_millis(450));
+            let resp = rx.try_recv().unwrap();
+            assert_eq!(resp["type"], "file.machine_direct.fetch_error");
+            assert_eq!(resp["error"], "timeout");
+            assert!(state.active_direct.lock().await.is_empty());
+            let _ = trickle_task.await;
+        }
+
+        // 3. Receive side (execute_machine_direct_receive_with_timeouts) also enforces handshake deadline
+        {
+            let stalled_recv_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let recv_port = stalled_recv_listener.local_addr().unwrap().port();
+            let recv_peer = tokio::spawn(async move {
+                let (mut sock, _) = stalled_recv_listener.accept().await.unwrap();
+                let mut buf = [0u8; 512];
+                let _ = sock.read(&mut buf).await;
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            });
+            let err = execute_machine_direct_receive_with_timeouts(
+                &state,
+                &json!({
+                    "type": "file.machine_direct.request",
+                    "requestId": "req_recv_timeout",
+                    "capability": cap,
+                    "candidates": [{ "host": "127.0.0.1", "port": recv_port }],
+                    "sanitizedName": "stalled.bin",
+                    "expiresAt": now_epoch_ms() + 60_000,
+                }),
+                "req_recv_timeout",
+                &mut auth_rx,
+                Duration::from_millis(200),
+                Duration::from_millis(80),
+                Duration::from_millis(80),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err, "timeout");
+            recv_peer.await.unwrap();
+        }
+
+        // 4. Write stall during large transfer must timeout and free active_direct
+        {
+            let big_path = dir.join("big.bin");
+            fs::write(&big_path, vec![b'Z'; 8 * 1024 * 1024]).unwrap();
+            let stall_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let stall_port = stall_listener.local_addr().unwrap().port();
+            let cap_clone = cap.clone();
+            let stall_peer = tokio::spawn(async move {
+                let (mut sock, _) = stall_listener.accept().await.unwrap();
+                let target_nonce = "targetNonce01234567890ab";
+                let proof = create_machine_direct_proof(
+                    &cap_clone,
+                    "target",
+                    "req_write_stall",
+                    target_nonce,
+                    None,
+                    0,
+                )
+                .unwrap();
+                let hello = json!({
+                    "type": "target_hello",
+                    "requestId": "req_write_stall",
+                    "nonce": target_nonce,
+                    "proof": proof,
+                });
+                sock.write_all(format!("{hello}\n").as_bytes()).await.unwrap();
+                let mut b = [0u8; 1];
+                while sock.read_exact(&mut b).await.is_ok() {
+                    if b[0] == b'\n' {
+                        break;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(300)).await;
+            });
+            handle_machine_direct_fetch_with_timeouts(
+                &state,
+                &json!({
+                    "type": "file.machine_direct.fetch_request",
+                    "requestId": "req_write_stall",
+                    "capability": cap,
+                    "candidates": [{ "host": "127.0.0.1", "port": stall_port }],
+                    "sourcePath": big_path.to_string_lossy(),
+                    "expiresAt": now_epoch_ms() + 60_000,
+                }),
+                &tx,
+                &mut auth_rx,
+                Duration::from_millis(200),
+                Duration::from_millis(200),
+                Duration::from_millis(80),
+            )
+            .await;
+            let resp = rx.try_recv().unwrap();
+            assert_eq!(resp["type"], "file.machine_direct.fetch_error");
+            assert_eq!(resp["error"], "timeout");
+            assert!(state.active_direct.lock().await.is_empty());
+            stall_peer.await.unwrap();
+        }
+
+        // 5. Subsequent normal request succeeds cleanly after slot recovery
+        {
+            let ok_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let ok_port = ok_listener.local_addr().unwrap().port();
+            let cap_clone = cap.clone();
+            let ok_peer = tokio::spawn(async move {
+                let (mut sock, _) = ok_listener.accept().await.unwrap();
+                let target_nonce = "targetNonce01234567890ab";
+                let proof = create_machine_direct_proof(
+                    &cap_clone,
+                    "target",
+                    "req_recover_ok",
+                    target_nonce,
+                    None,
+                    0,
+                )
+                .unwrap();
+                let hello = json!({
+                    "type": "target_hello",
+                    "requestId": "req_recover_ok",
+                    "nonce": target_nonce,
+                    "proof": proof,
+                });
+                sock.write_all(format!("{hello}\n").as_bytes()).await.unwrap();
+                let mut line = Vec::new();
+                let mut b = [0u8; 1];
+                loop {
+                    sock.read_exact(&mut b).await.unwrap();
+                    if b[0] == b'\n' {
+                        break;
+                    }
+                    line.push(b[0]);
+                }
+                let src_hello: Value = serde_json::from_slice(&line).unwrap();
+                let source_nonce = src_hello["nonce"].as_str().unwrap();
+                let key =
+                    derive_machine_direct_key(&cap_clone, target_nonce, source_nonce, "req_recover_ok")
+                        .unwrap();
+                let mut counter = 0u64;
+                loop {
+                    let mut len_buf = [0u8; 4];
+                    sock.read_exact(&mut len_buf).await.unwrap();
+                    let frame_len = u32::from_be_bytes(len_buf) as usize;
+                    let mut cipher = vec![0u8; frame_len];
+                    sock.read_exact(&mut cipher).await.unwrap();
+                    let plain =
+                        decrypt_machine_direct_frame(&key, "req_recover_ok", counter, &cipher)
+                            .unwrap();
+                    counter += 1;
+                    if plain[0] == MACHINE_DIRECT_FRAME_FINISH {
+                        break;
+                    }
+                }
+            });
+            handle_machine_direct_fetch_with_timeouts(
+                &state,
+                &json!({
+                    "type": "file.machine_direct.fetch_request",
+                    "requestId": "req_recover_ok",
+                    "capability": cap,
+                    "candidates": [{ "host": "127.0.0.1", "port": ok_port }],
+                    "sourcePath": src_path.to_string_lossy(),
+                    "expiresAt": now_epoch_ms() + 60_000,
+                }),
+                &tx,
+                &mut auth_rx,
+                Duration::from_millis(500),
+                Duration::from_millis(500),
+                Duration::from_millis(500),
+            )
+            .await;
+            ok_peer.await.unwrap();
+            let resp = rx.try_recv().unwrap();
+            assert_eq!(resp["type"], "file.machine_direct.fetch_done");
+            assert_eq!(resp["size"], b"healthy-payload".len() as u64);
+            assert!(state.active_direct.lock().await.is_empty());
         }
 
         let _ = fs::remove_dir_all(&dir);

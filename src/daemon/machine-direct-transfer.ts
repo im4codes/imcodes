@@ -694,7 +694,14 @@ export async function sendMachineDirectFetch(request: MachineDirectFetchRequest)
   try {
     source = await openValidatedMachineDirectSource(request.sourcePath);
     socket = await connectAny(request.candidates);
-    const total = await sendEncryptedFile(socket, source.handle, request, source.start.size, source.start);
+    const total = await sendEncryptedFile(
+      socket,
+      source.handle,
+      request,
+      source.start.size,
+      source.start,
+      source.start.sourceIdentity,
+    );
     if (total !== source.start.size) throw new MachineDirectProtocolError('size_mismatch');
     return { type: MACHINE_DIRECT_FILE_TRANSFER_MSG.FETCH_DONE, requestId: request.requestId, size: total };
   } catch (error) {
