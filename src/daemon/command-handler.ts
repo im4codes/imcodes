@@ -10272,52 +10272,58 @@ async function handleAskAnswer(cmd: Record<string, unknown>, serverLink: ServerL
     }
     if (isAcceptedSessionCommand(sessionName, commandId)) {
       // Seen by an earlier daemon process (durable ledger) with an unknown
-      // outcome: refuse rather than risk delivering the answer twice.
-      emitCommandAckReliable(serverLink, { commandId, sessionName, status: 'error', error: COMMAND_ACK_ERROR_DUPLICATE_COMMAND_ID });
-      return;
-    }
-  }
-
-  if (requireToolUseId && !toolUseId) {
-    fail(ASK_ANSWER_ACK_ERRORS.TOOL_USE_ID_REQUIRED);
-    return;
-  }
-
-  if (toolUseId) {
-    if (!isCodexAsyncQuestionId(toolUseId)) {
-      const record = getSession(sessionName);
-      const isTransportSession = record?.runtimeType === 'transport'
-        || (typeof record?.agentType === 'string' && isTransportAgent(record.agentType));
-      let asyncPrompt = askAnswerLedger.getAsyncQuestion(sessionName, toolUseId);
-      if (asyncPrompt === undefined && askAnswerLedger.isFailedFallbackToolResult(sessionName, toolUseId)) {
-        fail(ASK_ANSWER_ACK_ERRORS.QUESTION_MISMATCH);
-        return;
-      }
-      if (asyncPrompt === undefined && isTransportSession) {
-        const recovered = await recoverPersistedAsyncQuestion(sessionName, toolUseId);
-        if (recovered.status === 'answered' || recovered.status === 'failed') {
-          fail(ASK_ANSWER_ACK_ERRORS.QUESTION_MISMATCH);
-          return;
-        }
-        if (recovered.status === 'ok') {
-          asyncPrompt = recovered.prompt;
-        }
-      }
-      if (asyncPrompt === undefined) {
-        const latestQuestionId = askAnswerLedger.getLatestQuestion(sessionName);
-        if (latestQuestionId && latestQuestionId !== toolUseId) {
-          fail(ASK_ANSWER_ACK_ERRORS.QUESTION_MISMATCH);
-          return;
-        }
-      }
-    }
-    if (commandId && !askAnswerLedger.claimQuestion(sessionName, toolUseId, commandId)) {
-      fail(ASK_ANSWER_ACK_ERRORS.ALREADY_ANSWERED);
+      // outcome: settle the in-memory ledger with the duplicate error so
+      // exact-fingerprint retries replay instead of stalling in 'pending'.
+      fail(COMMAND_ACK_ERROR_DUPLICATE_COMMAND_ID);
       return;
     }
   }
 
   try {
+    if (requireToolUseId && !toolUseId) {
+      fail(ASK_ANSWER_ACK_ERRORS.TOOL_USE_ID_REQUIRED);
+      return;
+    }
+
+    if (toolUseId) {
+      if (!isCodexAsyncQuestionId(toolUseId)) {
+        const record = getSession(sessionName);
+        const isTransportSession = record?.runtimeType === 'transport'
+          || (typeof record?.agentType === 'string' && isTransportAgent(record.agentType));
+        let asyncPrompt = askAnswerLedger.getAsyncQuestion(sessionName, toolUseId);
+        if (
+          asyncPrompt === undefined
+          && (askAnswerLedger.isFailedFallbackToolResult(sessionName, toolUseId)
+            || askAnswerLedger.isToolResultAnswered(sessionName, toolUseId))
+        ) {
+          fail(ASK_ANSWER_ACK_ERRORS.QUESTION_MISMATCH);
+          return;
+        }
+        const hasLiveQuestion = askAnswerLedger.hasQuestion(sessionName, toolUseId);
+        if (asyncPrompt === undefined && !hasLiveQuestion && isTransportSession) {
+          const recovered = await recoverPersistedAsyncQuestion(sessionName, toolUseId);
+          if (recovered.status === 'answered' || recovered.status === 'failed') {
+            fail(ASK_ANSWER_ACK_ERRORS.QUESTION_MISMATCH);
+            return;
+          }
+          if (recovered.status === 'ok') {
+            asyncPrompt = recovered.prompt;
+          }
+        }
+        if (asyncPrompt === undefined) {
+          const latestQuestionId = askAnswerLedger.getLatestQuestion(sessionName);
+          if (latestQuestionId && latestQuestionId !== toolUseId) {
+            fail(ASK_ANSWER_ACK_ERRORS.QUESTION_MISMATCH);
+            return;
+          }
+        }
+      }
+      if (commandId && !askAnswerLedger.claimQuestion(sessionName, toolUseId, commandId)) {
+        fail(ASK_ANSWER_ACK_ERRORS.ALREADY_ANSWERED);
+        return;
+      }
+    }
+
     const delivery = await deliverAskAnswer(sessionName, answer, toolUseId, commandId, fingerprint, serverLink, authority);
     if (delivery === 'empty') {
       fail(ASK_ANSWER_ACK_ERRORS.EMPTY_ANSWER);
@@ -10344,10 +10350,12 @@ async function handleAskAnswer(cmd: Record<string, unknown>, serverLink: ServerL
     logger.info({ sessionName, commandId, toolUseId, delivery }, 'ask.answer delivered');
     settle({ status: 'accepted', extras: { delivery } });
   } catch (err) {
-    logger.warn({ err, sessionName, commandId }, 'ask.answer: delivery failed');
+    logger.warn({ err, sessionName, commandId, toolUseId }, 'ask.answer: delivery failed');
     fail(ASK_ANSWER_ACK_ERRORS.DELIVERY_FAILED);
   }
 }
+
+const RECOVER_ASYNC_QUESTION_RETRY_DELAYS_MS: readonly number[] = [200, 400];
 
 type RecoverPersistedAsyncQuestionResult =
   | { status: 'ok'; prompt: string }
@@ -10358,18 +10366,36 @@ type RecoverPersistedAsyncQuestionResult =
 async function recoverPersistedAsyncQuestion(
   sessionName: string,
   toolUseId: string,
+  retryDelaysMs: readonly number[] = RECOVER_ASYNC_QUESTION_RETRY_DELAYS_MS,
 ): Promise<RecoverPersistedAsyncQuestionResult> {
   const cached = askAnswerLedger.getAsyncQuestion(sessionName, toolUseId);
   if (askAnswerLedger.isToolResultAnswered(sessionName, toolUseId)) return { status: 'answered' };
   if (cached !== undefined) return { status: 'ok', prompt: cached };
   // A nonBlocking question (or fallback MCP ask_user tool.call) remains answerable
   // after the daemon reconnects/restarts. Bind to the exact persisted session and card,
-  // including previous answer echoes and failed tool.result rows.
-  const history = await timelineStore.readByTypesPreferred(
-    sessionName,
-    ['ask.question', 'tool.call', 'tool.result', 'user.message'],
-    { limit: 5_000 },
-  );
+  // including previous answer echoes and failed tool.result rows. Retry briefly only on
+  // transient projection worker contention (`PROJECTION_BUSY`).
+  let history: TimelineEvent[] = [];
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      history = await timelineStore.readByTypesPreferred(
+        sessionName,
+        ['ask.question', 'tool.call', 'tool.result', 'user.message'],
+        { limit: 5_000 },
+      );
+      break;
+    } catch (err) {
+      const isProjectionBusy = err instanceof TimelinePreferredReadError
+        && err.reason === TIMELINE_HISTORY_ERROR_REASONS.PROJECTION_BUSY;
+      if (!isProjectionBusy || attempt >= retryDelaysMs.length) {
+        throw err;
+      }
+      const delayMs = retryDelaysMs[attempt]!;
+      if (delayMs > 0) {
+        await new Promise((resolveDelay) => setTimeout(resolveDelay, delayMs));
+      }
+    }
+  }
   const askQuestionEvent = [...history].reverse().find(event => event.type === 'ask.question'
     && event.payload?.nonBlocking === true && event.payload?.toolUseId === toolUseId);
   const fallbackToolCallEvent = askQuestionEvent

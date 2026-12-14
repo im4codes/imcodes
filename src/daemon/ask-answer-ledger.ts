@@ -55,10 +55,21 @@ export class AskAnswerLedger {
   private readonly failedFallbackToolResults = new Set<string>();
   private readonly answeredByToolResult = new Set<string>();
   private readonly mcpAskQuestions = new Set<string>();
+  private readonly liveQuestions = new Set<string>();
   private readonly latestQuestionBySession = new Map<string, string>();
 
   private static questionKey(sessionName: string, toolUseId: string): string {
     return `${sessionName}\u0000${toolUseId}`;
+  }
+
+  private static addBoundedKey(set: Set<string>, key: string): void {
+    set.delete(key);
+    set.add(key);
+    while (set.size > MAX_TRACKED) {
+      const oldest = set.values().next().value;
+      if (oldest === undefined) break;
+      set.delete(oldest);
+    }
   }
 
   /**
@@ -160,6 +171,15 @@ export class AskAnswerLedger {
     if (!trimmedSession || !trimmedId) return;
     this.latestQuestionBySession.set(trimmedSession, trimmedId);
     evictOldest(this.latestQuestionBySession);
+    AskAnswerLedger.addBoundedKey(this.liveQuestions, AskAnswerLedger.questionKey(trimmedSession, trimmedId));
+  }
+
+  /** Whether a live non-async blocking question was surfaced in the current daemon process. */
+  hasQuestion(sessionName: string, toolUseId: string): boolean {
+    const trimmedSession = sessionName.trim();
+    const trimmedId = toolUseId.trim();
+    if (!trimmedSession || !trimmedId) return false;
+    return this.liveQuestions.has(AskAnswerLedger.questionKey(trimmedSession, trimmedId));
   }
 
   recordAsyncQuestion(
@@ -169,6 +189,7 @@ export class AskAnswerLedger {
     source: 'ask_question' | 'tool_call' = 'ask_question',
   ): void {
     const key = AskAnswerLedger.questionKey(sessionName, toolUseId);
+    this.liveQuestions.delete(AskAnswerLedger.questionKey(sessionName.trim(), toolUseId.trim()));
     if (source === 'tool_call' && this.failedFallbackToolResults.has(key)) return;
     const existing = this.asyncQuestions.get(key);
     if (!existing) {
@@ -184,12 +205,8 @@ export class AskAnswerLedger {
 
   markFailedToolResult(sessionName: string, toolUseId: string): void {
     const key = AskAnswerLedger.questionKey(sessionName, toolUseId);
-    this.failedFallbackToolResults.add(key);
-    while (this.failedFallbackToolResults.size > MAX_TRACKED) {
-      const oldest = this.failedFallbackToolResults.values().next().value;
-      if (oldest === undefined) break;
-      this.failedFallbackToolResults.delete(oldest);
-    }
+    this.liveQuestions.delete(AskAnswerLedger.questionKey(sessionName.trim(), toolUseId.trim()));
+    AskAnswerLedger.addBoundedKey(this.failedFallbackToolResults, key);
     const existing = this.asyncQuestions.get(key);
     if (existing && existing.source === 'tool_call') {
       this.asyncQuestions.delete(key);
@@ -204,8 +221,7 @@ export class AskAnswerLedger {
 
   markMcpAskQuestion(sessionName: string, toolUseId: string): void {
     const key = AskAnswerLedger.questionKey(sessionName, toolUseId);
-    this.mcpAskQuestions.add(key);
-    evictOldestSet(this.mcpAskQuestions);
+    AskAnswerLedger.addBoundedKey(this.mcpAskQuestions, key);
   }
 
   isMcpAskQuestion(sessionName: string, toolUseId: string): boolean {
@@ -215,8 +231,8 @@ export class AskAnswerLedger {
   markToolResultAnswered(sessionName: string, toolUseId: string): void {
     const key = AskAnswerLedger.questionKey(sessionName, toolUseId);
     if (this.mcpAskQuestions.has(key)) return;
-    this.answeredByToolResult.add(key);
-    evictOldestSet(this.answeredByToolResult);
+    AskAnswerLedger.addBoundedKey(this.answeredByToolResult, key);
+    this.liveQuestions.delete(AskAnswerLedger.questionKey(sessionName.trim(), toolUseId.trim()));
     const existing = this.asyncQuestions.get(key);
     if (existing) {
       existing.answered = true;
@@ -245,14 +261,7 @@ export class AskAnswerLedger {
     this.failedFallbackToolResults.clear();
     this.answeredByToolResult.clear();
     this.mcpAskQuestions.clear();
-  }
-}
-
-function evictOldestSet(set: Set<string>): void {
-  while (set.size > MAX_TRACKED) {
-    const oldest = set.values().next().value;
-    if (oldest === undefined) return;
-    set.delete(oldest);
+    this.liveQuestions.clear();
   }
 }
 

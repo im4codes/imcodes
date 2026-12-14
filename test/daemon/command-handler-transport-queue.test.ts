@@ -43,7 +43,7 @@ import {
   MEMORY_MCP_SEND_DELIVERY_MODES,
   MEMORY_MCP_TOOL_NAMES,
 } from '../../shared/memory-mcp-contracts.js';
-import { TIMELINE_DETAIL_ERROR_REASONS, TIMELINE_REQUEST_ERROR_REASONS } from '../../shared/timeline-history-errors.js';
+import { TIMELINE_DETAIL_ERROR_REASONS, TIMELINE_HISTORY_ERROR_REASONS, TIMELINE_REQUEST_ERROR_REASONS } from '../../shared/timeline-history-errors.js';
 import { TIMELINE_PAYLOAD_BUDGET_BYTES } from '../../shared/timeline-payload-budget.js';
 import {
   PREFERENCE_CONTEXT_START,
@@ -252,6 +252,17 @@ vi.mock('../../src/daemon/timeline-store.js', () => ({
     readByTypesPreferred: vi.fn(() => []),
     clear: vi.fn(),
   },
+  TimelinePreferredReadError: class TimelinePreferredReadError extends Error {
+    readonly reason: string;
+    readonly source: string;
+
+    constructor(reason: string, source = 'main_sqlite', message = reason) {
+      super(message);
+      this.name = 'TimelinePreferredReadError';
+      this.reason = reason;
+      this.source = source;
+    }
+  },
 }));
 
 vi.mock('../../src/daemon/timeline-history-pool.js', () => ({
@@ -454,7 +465,7 @@ import {
 } from '../../shared/supervision-execution-pool.js';
 import { getDefaultTimelineDetailStore } from '../../src/daemon/timeline-detail-store.js';
 import { timelineEmitter } from '../../src/daemon/timeline-emitter.js';
-import { timelineStore } from '../../src/daemon/timeline-store.js';
+import { TimelinePreferredReadError, timelineStore } from '../../src/daemon/timeline-store.js';
 import {
   clearAllTransportQueueRevisions,
 } from '../../src/daemon/transport-queue-revision.js';
@@ -2658,6 +2669,259 @@ describe('handleWebCommand transport queue behavior', () => {
         }),
       ]);
       clearAllResend();
+    });
+
+    it('skips timelineStore.readByTypesPreferred for live blocking questions and keeps QUESTION_MISMATCH on superseded IDs', async () => {
+      getSessionMock.mockReturnValue({
+        name: 'deck_transport_brain',
+        agentType: AGY_SDK_PROVIDER_ID,
+        runtimeType: 'transport',
+      });
+      const resolvePendingQuestion = vi.fn(() => 'resolved' as const);
+      getProviderMock.mockReturnValue({ id: AGY_SDK_PROVIDER_ID, resolvePendingQuestion });
+      getTransportRuntimeMock.mockReturnValue({
+        providerSessionId: 'route-agy-live',
+        send: vi.fn(() => 'sent'),
+        cancel: vi.fn(async () => {}),
+      });
+
+      const readSpy = vi.mocked(timelineStore.readByTypesPreferred).mockRejectedValue(
+        new TimelinePreferredReadError(TIMELINE_HISTORY_ERROR_REASONS.PROJECTION_BUSY),
+      );
+      readSpy.mockClear();
+
+      try {
+        // Record two blocking questions sequentially so live-q1 is superseded by live-q2.
+        recordSurfacedAskQuestionForTests('deck_transport_brain', 'call_live_q1');
+        recordSurfacedAskQuestionForTests('deck_transport_brain', 'call_live_q2');
+
+        // Superseded blocking question must still reject QUESTION_MISMATCH without hitting timelineStore.
+        handleWebCommand({
+          type: ASK_ANSWER_COMMAND,
+          sessionName: 'deck_transport_brain',
+          answer: 'Old choice',
+          commandId: 'ans-live-superseded',
+          toolUseId: 'call_live_q1',
+        }, serverLink as any);
+        await flushAsync();
+        expect(ackCalls('ans-live-superseded')[0]).toMatchObject({
+          status: 'error',
+          error: ASK_ANSWER_ACK_ERRORS.QUESTION_MISMATCH,
+        });
+        expect(readSpy).not.toHaveBeenCalled();
+
+        // Active live blocking question succeeds even while timeline projection is busy, without querying SQLite.
+        handleWebCommand({
+          type: ASK_ANSWER_COMMAND,
+          sessionName: 'deck_transport_brain',
+          answer: 'Selected option',
+          commandId: 'ans-live-active',
+          toolUseId: 'call_live_q2',
+        }, serverLink as any);
+        await flushAsync();
+        expect(ackCalls('ans-live-active')[0]).toMatchObject({
+          status: 'accepted',
+          delivery: ASK_ANSWER_DELIVERY.IN_PLACE,
+        });
+        expect(resolvePendingQuestion).toHaveBeenCalledWith(
+          'deck_transport_brain',
+          'Selected option',
+          'call_live_q2',
+          expect.any(Object),
+        );
+        expect(readSpy).not.toHaveBeenCalled();
+      } finally {
+        readSpy.mockImplementation(async () => []);
+      }
+    });
+
+    it('retries transient projection_busy in recoverPersistedAsyncQuestion and succeeds after bounded backoff', async () => {
+      getSessionMock.mockReturnValue({
+        name: 'deck_transport_brain',
+        agentType: AGY_SDK_PROVIDER_ID,
+        runtimeType: 'transport',
+      });
+      const send = vi.fn(() => 'sent');
+      getProviderMock.mockReturnValue({ id: AGY_SDK_PROVIDER_ID });
+      getTransportRuntimeMock.mockReturnValue({
+        providerSessionId: 'route-agy-recover',
+        send,
+        cancel: vi.fn(async () => {}),
+      });
+
+      const readSpy = vi.mocked(timelineStore.readByTypesPreferred);
+      readSpy.mockClear();
+      readSpy
+        .mockRejectedValueOnce(new TimelinePreferredReadError(TIMELINE_HISTORY_ERROR_REASONS.PROJECTION_BUSY))
+        .mockRejectedValueOnce(new TimelinePreferredReadError(TIMELINE_HISTORY_ERROR_REASONS.PROJECTION_BUSY))
+        .mockResolvedValueOnce([{
+          type: 'ask.question',
+          payload: {
+            nonBlocking: true,
+            toolUseId: 'call_transient_busy',
+            questions: [{ question: 'Proceed after restart?' }],
+          },
+        }] as any);
+
+      try {
+        handleWebCommand({
+          type: ASK_ANSWER_COMMAND,
+          sessionName: 'deck_transport_brain',
+          answer: 'Yes proceed',
+          commandId: 'ans-transient-busy-1',
+          toolUseId: 'call_transient_busy',
+        }, serverLink as any);
+
+        await vi.waitFor(() => {
+          expect(ackCalls('ans-transient-busy-1')).toHaveLength(1);
+        }, { timeout: 2_500 });
+
+        expect(readSpy).toHaveBeenCalledTimes(3);
+        expect(ackCalls('ans-transient-busy-1')[0]).toMatchObject({
+          status: 'accepted',
+        });
+        expect(send).toHaveBeenCalledTimes(1);
+      } finally {
+        readSpy.mockImplementation(async () => []);
+      }
+    });
+
+    it('settles persistent projection_busy cleanly with DELIVERY_FAILED, zero unhandled rejections, exact replay, and retry release', async () => {
+      getSessionMock.mockReturnValue({
+        name: 'deck_transport_brain',
+        agentType: AGY_SDK_PROVIDER_ID,
+        runtimeType: 'transport',
+      });
+      const send = vi.fn(() => 'sent');
+      const resolvePendingQuestion = vi.fn(() => 'resolved' as const);
+      getProviderMock.mockReturnValue({ id: AGY_SDK_PROVIDER_ID, resolvePendingQuestion });
+      getTransportRuntimeMock.mockReturnValue({
+        providerSessionId: 'route-agy-busy-fail',
+        send,
+        cancel: vi.fn(async () => {}),
+      });
+
+      const unhandled: unknown[] = [];
+      const onUnhandled = (reason: unknown) => { unhandled.push(reason); };
+      process.on('unhandledRejection', onUnhandled);
+
+      const readSpy = vi.mocked(timelineStore.readByTypesPreferred).mockRejectedValue(
+        new TimelinePreferredReadError(TIMELINE_HISTORY_ERROR_REASONS.PROJECTION_BUSY),
+      );
+      readSpy.mockClear();
+
+      try {
+        handleWebCommand({
+          type: ASK_ANSWER_COMMAND,
+          sessionName: 'deck_transport_brain',
+          answer: 'Option X',
+          commandId: 'ans-busy-fail-1',
+          toolUseId: 'call_busy_fail',
+        }, serverLink as any);
+
+        await vi.waitFor(() => {
+          expect(ackCalls('ans-busy-fail-1')).toHaveLength(1);
+        }, { timeout: 2_500 });
+
+        expect(unhandled).toEqual([]);
+        expect(readSpy).toHaveBeenCalledTimes(3);
+        expect(ackCalls('ans-busy-fail-1')[0]).toMatchObject({
+          status: 'error',
+          error: ASK_ANSWER_ACK_ERRORS.DELIVERY_FAILED,
+        });
+
+        // Exact-fingerprint WS retry replays DELIVERY_FAILED without stuck pending or hitting SQLite again.
+        handleWebCommand({
+          type: ASK_ANSWER_COMMAND,
+          sessionName: 'deck_transport_brain',
+          answer: 'Option X',
+          commandId: 'ans-busy-fail-1',
+          toolUseId: 'call_busy_fail',
+        }, serverLink as any);
+        await flushAsync();
+        expect(ackCalls('ans-busy-fail-1')).toHaveLength(2);
+        expect(ackCalls('ans-busy-fail-1')[1]).toMatchObject({
+          status: 'error',
+          error: ASK_ANSWER_ACK_ERRORS.DELIVERY_FAILED,
+        });
+        expect(readSpy).toHaveBeenCalledTimes(3);
+
+        // Once projection recovers, a fresh commandId for the same toolUseId is NOT blocked by ALREADY_ANSWERED.
+        readSpy.mockResolvedValueOnce([{
+          type: 'ask.question',
+          payload: {
+            nonBlocking: true,
+            toolUseId: 'call_busy_fail',
+            questions: [{ question: 'Retry me?' }],
+          },
+        }] as any);
+        handleWebCommand({
+          type: ASK_ANSWER_COMMAND,
+          sessionName: 'deck_transport_brain',
+          answer: 'Option X',
+          commandId: 'ans-busy-fail-retry',
+          toolUseId: 'call_busy_fail',
+        }, serverLink as any);
+        await vi.waitFor(() => {
+          expect(ackCalls('ans-busy-fail-retry')).toHaveLength(1);
+        }, { timeout: 2_000 });
+        expect(ackCalls('ans-busy-fail-retry')[0]).toMatchObject({
+          status: 'accepted',
+        });
+      } finally {
+        process.off('unhandledRejection', onUnhandled);
+        readSpy.mockImplementation(async () => []);
+      }
+    });
+
+    it('settles durable duplicate commandId rejection on replay instead of leaving commandId pending', async () => {
+      getSessionMock.mockReturnValue({
+        name: 'deck_transport_brain',
+        agentType: AGY_SDK_PROVIDER_ID,
+        runtimeType: 'transport',
+      });
+      const resolvePendingQuestion = vi.fn(() => 'resolved' as const);
+      getProviderMock.mockReturnValue({ id: AGY_SDK_PROVIDER_ID, resolvePendingQuestion });
+      getTransportRuntimeMock.mockReturnValue({
+        providerSessionId: 'route-agy-dup',
+        send: vi.fn(() => 'sent'),
+        cancel: vi.fn(async () => {}),
+      });
+
+      // Seed durable session command ledger for this commandId, then wipe in-memory ledgers (daemon restart).
+      getTransportQueueStore().claimSessionCommand('deck_transport_brain', 'ans-durable-dup-1');
+      resetAskAnswerLedgerForTests();
+      resetSessionCommandDedupForTests();
+
+      handleWebCommand({
+        type: ASK_ANSWER_COMMAND,
+        sessionName: 'deck_transport_brain',
+        answer: 'Approve',
+        commandId: 'ans-durable-dup-1',
+        toolUseId: 'call_durable_dup',
+      }, serverLink as any);
+      await flushAsync();
+      expect(ackCalls('ans-durable-dup-1')).toHaveLength(1);
+      expect(ackCalls('ans-durable-dup-1')[0]).toMatchObject({
+        status: 'error',
+        error: COMMAND_ACK_ERROR_DUPLICATE_COMMAND_ID,
+      });
+
+      // Second identical-fingerprint replay in the same process must replay the error ACK instead of stalling in pending.
+      handleWebCommand({
+        type: ASK_ANSWER_COMMAND,
+        sessionName: 'deck_transport_brain',
+        answer: 'Approve',
+        commandId: 'ans-durable-dup-1',
+        toolUseId: 'call_durable_dup',
+      }, serverLink as any);
+      await flushAsync();
+      expect(ackCalls('ans-durable-dup-1')).toHaveLength(2);
+      expect(ackCalls('ans-durable-dup-1')[1]).toMatchObject({
+        status: 'error',
+        error: COMMAND_ACK_ERROR_DUPLICATE_COMMAND_ID,
+      });
+      expect(resolvePendingQuestion).not.toHaveBeenCalled();
     });
   });
 
