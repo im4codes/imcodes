@@ -7524,9 +7524,9 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
            *  events were already in state, purely because a background
            *  refresh was in flight. Cached history must stay on screen while
            *  the network catches up. */}
-          {loading && viewItems.length === 0 ? (
+          {loading && viewItems.length === 0 && dockedPendingAskEntries.length === 0 ? (
             <div class="chat-loading">{t('chat.loading')}</div>
-          ) : viewItems.length === 0 ? (
+          ) : viewItems.length === 0 && dockedPendingAskEntries.length === 0 ? (
             // Suppress the "no events" placeholder while history bootstrap
             // is in flight: SubSessionWindow forces `loading={false}` to
             // avoid flicker on minimize/restore, so when a freshly-opened
@@ -7743,6 +7743,26 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
             );
             }}
           />
+          {dockedPendingAskEntries.length > 0 && (
+            <div class="chat-pending-ask-dock" data-testid="chat-pending-ask-dock">
+              {dockedPendingAskEntries.map((entry) => (
+                <AskQuestionTimelineCard
+                  key={entry.event.eventId}
+                  event={entry.event}
+                  serverId={serverId}
+                  showTime
+                  isPending
+                  onAskAnswer={handleDockedAskAnswer}
+                  {...(entry.questionsOverride
+                    ? {
+                        questionsOverride: entry.questionsOverride,
+                        toolUseIdOverride: entry.toolUseIdOverride,
+                      }
+                    : {})}
+                />
+              ))}
+            </div>
+          )}
           {!loading && <div ref={bottomRef} />}
         </div>
         {!preview && showScrollBtn && (
@@ -7762,26 +7782,6 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
           </button>
         )}
         </div>
-        {dockedPendingAskEntries.length > 0 && (
-          <div class="chat-pending-ask-dock" data-testid="chat-pending-ask-dock">
-            {dockedPendingAskEntries.map((entry) => (
-              <AskQuestionTimelineCard
-                key={entry.event.eventId}
-                event={entry.event}
-                serverId={serverId}
-                showTime
-                isPending
-                onAskAnswer={handleDockedAskAnswer}
-                {...(entry.questionsOverride
-                  ? {
-                      questionsOverride: entry.questionsOverride,
-                      toolUseIdOverride: entry.toolUseIdOverride,
-                    }
-                  : {})}
-              />
-            ))}
-          </div>
-        )}
         {selMenu && !preview && (
           <div
             ref={selMenuRef}

@@ -2375,7 +2375,7 @@ describe('styles.css regression contracts', () => {
     }
   });
 
-  it('locks pending ask.question dock as a bounded scrollable footer outside .chat-scroll-region, styles compact non-interactive answered cards, and stops highlight pulse on reduced motion', () => {
+  it('keeps pending ask.question dock uncapped in natural .chat-view bottom flow without nested scrolling, styles compact non-interactive answered cards, and stops highlight pulse on reduced motion', () => {
     const topLevelCss = `{\n${cssWithoutComments}\n}`;
     const scrollRegionRule = extractDirectStyleRule(topLevelCss, /\.chat-scroll-region\s*/) ?? '';
     expect(scrollRegionRule).toMatch(/position:\s*relative/);
@@ -2384,21 +2384,24 @@ describe('styles.css regression contracts', () => {
 
     const dockRule = extractDirectStyleRule(topLevelCss, /\.chat-pending-ask-dock\s*/) ?? '';
     expect(dockRule).toMatch(/flex:\s*0\s+0\s+auto/);
-    expect(dockRule).toMatch(/max-height:\s*min\(45vh,\s*380px\)/);
-    expect(dockRule).toMatch(/overflow-y:\s*auto/);
-    expect(dockRule).toMatch(/overscroll-behavior:\s*contain/);
-    expect(dockRule).toMatch(/border-top:/);
-    expect(dockRule).toMatch(/background:/);
+    expect(dockRule).toMatch(/width:\s*100%/);
+    expect(dockRule).toMatch(/max-height:\s*none\b/);
+    expect(dockRule).toMatch(/overflow:\s*visible\b/);
+    expect(dockRule).not.toMatch(/max-height:\s+(?!none\b)/);
+    expect(dockRule).not.toMatch(/overflow-y:\s*(auto|scroll)/);
+    expect(dockRule).not.toMatch(/overscroll-behavior:/);
+    expect(dockRule).not.toMatch(/border-top:/);
 
     const subwindowDockRule = extractDirectStyleRule(
       topLevelCss,
       /\.subsession-window\s+\.chat-pending-ask-dock,\s*\.floating-panel\s+\.chat-pending-ask-dock\s*/,
-    ) ?? '';
-    expect(subwindowDockRule).toMatch(/max-height:\s*min\(45%,\s*45vh,\s*340px\)/);
+    );
+    expect(subwindowDockRule).toBeUndefined();
 
     const mobileBlocks = extractBalancedAtRuleBlocks(cssWithoutComments, /@media\s*\(max-width:\s*720px\)/).join('\n');
     const mobileDockRule = mobileBlocks.match(/(?:^|\n)\s*\.chat-pending-ask-dock\s*\{[^}]*\}/)?.[0] ?? '';
-    expect(mobileDockRule).toMatch(/max-height:\s*min\(42vh,\s*300px\)/);
+    expect(mobileDockRule).not.toMatch(/max-height:/);
+    expect(mobileDockRule).not.toMatch(/overflow-y:\s*(auto|scroll)/);
 
     const customInputRule = extractDirectStyleRule(topLevelCss, /\.ask-custom-input\s*/) ?? '';
     expect(customInputRule).toMatch(/user-select:\s*text/);

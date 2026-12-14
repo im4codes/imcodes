@@ -285,37 +285,40 @@ describe('ask.question option clickability & real computed styles in Chromium', 
       });
       expect(roHover).toEqual({ bg: roInfo.bg, border: roInfo.border });
 
-      // 2b. Verify pending card is physically locked in .chat-main > .chat-pending-ask-dock (outside .chat-view & .chat-scroll-region),
-      //     keeps bounded max-height without crushing .chat-view, and keeps .chat-scroll-btn above the dock when scrolled up.
-      const desktopDockMetrics = await page.locator('.chat-main > .chat-pending-ask-dock').evaluate((dock) => {
-        const main = dock.closest('.chat-main')!;
-        const scrollRegion = main.querySelector('.chat-scroll-region')!;
+      // 2b. Verify pending card sits at the bottom of .chat-view (after trailing messages),
+      //     has NO max-height limit or internal scrollbar, and uses .chat-view's single natural scroll.
+      const desktopDockMetrics = await page.locator('.chat-view > .chat-pending-ask-dock').evaluate((dock) => {
+        const chatView = dock.closest('.chat-view')!;
+        const cs = getComputedStyle(dock);
         const card = dock.querySelector('[data-event-id="ask-pending"]')!;
-        const submit = dock.querySelector('button.ask-btn-submit')!;
+        const lastNormalMsg = chatView.querySelector('[data-event-id="a-normal-msg"]')!;
         const dockRect = dock.getBoundingClientRect();
-        const mainRect = main.getBoundingClientRect();
-        const regionRect = scrollRegion.getBoundingClientRect();
         const cardRect = card.getBoundingClientRect();
-        const submitRect = submit.getBoundingClientRect();
+        const cvRect = chatView.getBoundingClientRect();
         return {
           inChatView: Boolean(dock.closest('.chat-view')),
           inScrollRegion: Boolean(dock.closest('.chat-scroll-region')),
+          afterMessages: Boolean(lastNormalMsg.compareDocumentPosition(dock) & Node.DOCUMENT_POSITION_FOLLOWING),
+          maxHeight: cs.maxHeight,
+          overflowY: cs.overflowY,
+          noInternalScroll: dock.scrollHeight <= dock.clientHeight + 1,
           dockHeight: dockRect.height,
           cardHeight: cardRect.height,
-          dockTopBelowRegion: dockRect.top >= regionRect.bottom - 1,
-          dockBottomInMain: dockRect.bottom <= mainRect.bottom + 1,
-          submitReachableInDock: submitRect.bottom <= dock.getBoundingClientRect().bottom + 2 || dock.scrollHeight > dock.clientHeight,
+          uncappedCard: dockRect.height >= cardRect.height - 1,
+          dockVisibleAtBottom: dockRect.bottom <= cvRect.bottom + 2,
         };
       });
-      expect(desktopDockMetrics.inChatView).toBe(false);
-      expect(desktopDockMetrics.inScrollRegion).toBe(false);
+      expect(desktopDockMetrics.inChatView).toBe(true);
+      expect(desktopDockMetrics.inScrollRegion).toBe(true);
+      expect(desktopDockMetrics.afterMessages).toBe(true);
+      expect(desktopDockMetrics.maxHeight).toBe('none');
+      expect(desktopDockMetrics.overflowY).toBe('visible');
+      expect(desktopDockMetrics.noInternalScroll).toBe(true);
       expect(desktopDockMetrics.cardHeight).toBeGreaterThan(360);
-      expect(desktopDockMetrics.dockHeight).toBeLessThanOrEqual(381);
-      expect(desktopDockMetrics.dockTopBelowRegion).toBe(true);
-      expect(desktopDockMetrics.dockBottomInMain).toBe(true);
-      expect(desktopDockMetrics.submitReachableInDock).toBe(true);
+      expect(desktopDockMetrics.uncappedCard).toBe(true);
+      expect(desktopDockMetrics.dockVisibleAtBottom).toBe(true);
 
-      // Scroll up via real mouse wheel: dock remains locked at the bottom of .chat-main while .chat-scroll-btn sits above the dock
+      // Scroll up via real mouse wheel: dock scrolls naturally with .chat-view and .chat-scroll-btn appears inside .chat-scroll-region
       const cvBoxDesktop = await page.locator('.chat-view').boundingBox();
       expect(cvBoxDesktop).not.toBeNull();
       await page.mouse.move(cvBoxDesktop!.x + cvBoxDesktop!.width / 2, cvBoxDesktop!.y + cvBoxDesktop!.height / 2);
@@ -325,18 +328,23 @@ describe('ask.question option clickability & real computed styles in Chromium', 
       await expect.poll(() => page.locator('.chat-scroll-btn').count()).toBe(1);
       const scrollBtnGeometry = await page.evaluate(() => {
         const btn = document.querySelector('.chat-scroll-btn')!.getBoundingClientRect();
-        const dock = document.querySelector('.chat-pending-ask-dock')!.getBoundingClientRect();
-        const main = document.querySelector('.chat-main')!.getBoundingClientRect();
+        const cv = document.querySelector('.chat-view')!.getBoundingClientRect();
         return {
-          btnAboveDock: btn.bottom <= dock.top + 1,
-          dockStillAtBottom: dock.bottom <= main.bottom + 1 && dock.top < main.bottom - 40,
+          btnInsideView: btn.bottom <= cv.bottom + 1 && btn.top >= cv.top,
         };
       });
-      expect(scrollBtnGeometry).toEqual({ btnAboveDock: true, dockStillAtBottom: true });
+      expect(scrollBtnGeometry).toEqual({ btnInsideView: true });
 
-      // Return to bottom before checking interactive card options
+      // Return to bottom via .chat-scroll-btn and verify pending dock is back at the bottom
       await page.locator('.chat-scroll-btn').click();
       await expect.poll(() => page.locator('.chat-scroll-btn').count()).toBe(0);
+      await expect.poll(async () => {
+        return await page.evaluate(() => {
+          const dock = document.querySelector('.chat-view > .chat-pending-ask-dock')!.getBoundingClientRect();
+          const cv = document.querySelector('.chat-view')!.getBoundingClientRect();
+          return dock.bottom <= cv.bottom + 2 && dock.top < cv.bottom - 40;
+        });
+      }).toBe(true);
 
       // 3. Verify interactive inline card: unselected vs hover vs selected computed styles + vertical stacking
       const inlineCard = page.locator('[data-event-id="ask-pending"]');
@@ -459,26 +467,31 @@ describe('ask.question option clickability & real computed styles in Chromium', 
             cv.scrollTop = cv.scrollHeight;
           });
           await page.waitForTimeout(30);
-          const mobileDock = await page.locator('.chat-main > .chat-pending-ask-dock').evaluate((dock) => {
-            const main = dock.closest('.chat-main')!;
-            const chatView = main.querySelector('.chat-view')!;
+          const mobileDock = await page.locator('.chat-view > .chat-pending-ask-dock').evaluate((dock) => {
+            const chatView = dock.closest('.chat-view')!;
+            const cs = getComputedStyle(dock);
             const dockRect = dock.getBoundingClientRect();
-            const mainRect = main.getBoundingClientRect();
             const chatViewRect = chatView.getBoundingClientRect();
+            const multiGrid = dock.querySelector('.ask-question-timeline-list.ask-questions-grid.is-multi') as HTMLElement | null;
             return {
+              maxHeight: cs.maxHeight,
+              overflowY: cs.overflowY,
+              noInternalScroll: dock.scrollHeight <= dock.clientHeight + 1,
               dockHeight: dockRect.height,
-              dockBelowChatView: dockRect.top >= chatViewRect.bottom - 1,
-              dockBottomInMain: dockRect.bottom <= mainRect.bottom + 1,
+              dockBottomInView: dockRect.bottom <= chatViewRect.bottom + 2,
               chatScrollable: chatView.scrollHeight > chatView.clientHeight,
+              hasHorizontalMultiSwipe: Boolean(multiGrid && multiGrid.scrollWidth > multiGrid.clientWidth + 10),
             };
           });
-          expect(mobileDock.dockHeight).toBeGreaterThan(150);
-          expect(mobileDock.dockHeight).toBeLessThanOrEqual(301);
-          expect(mobileDock.dockBelowChatView).toBe(true);
-          expect(mobileDock.dockBottomInMain).toBe(true);
+          expect(mobileDock.maxHeight).toBe('none');
+          expect(mobileDock.overflowY).toBe('visible');
+          expect(mobileDock.noInternalScroll).toBe(true);
+          expect(mobileDock.dockHeight).toBeGreaterThan(360);
+          expect(mobileDock.dockBottomInView).toBe(true);
           expect(mobileDock.chatScrollable).toBe(true);
+          expect(mobileDock.hasHorizontalMultiSwipe).toBe(true);
 
-          // Scroll up inside .chat-view: .chat-pending-ask-dock stays locked at the bottom of .chat-main (NEVER pushed off-screen)
+          // Scroll up inside .chat-view: question scrolls out naturally below viewport so full history is unobstructed
           const cvBoxMobile = await page.locator('.chat-view').boundingBox();
           expect(cvBoxMobile).not.toBeNull();
           await page.mouse.move(cvBoxMobile!.x + cvBoxMobile!.width / 2, cvBoxMobile!.y + cvBoxMobile!.height / 2);
@@ -487,34 +500,33 @@ describe('ask.question option clickability & real computed styles in Chromium', 
           }
           await expect.poll(async () => {
             return await page.evaluate(() => {
-              const mainRect = document.querySelector('.chat-main')!.getBoundingClientRect();
               const cv = document.querySelector('.chat-view')!;
-              const dockRect = document.querySelector('.chat-pending-ask-dock')!.getBoundingClientRect();
+              const dockRect = document.querySelector('.chat-view > .chat-pending-ask-dock')!.getBoundingClientRect();
               const cvRect = cv.getBoundingClientRect();
               const topHistory = document.querySelector('[data-event-id="h-msg-0"]')!.getBoundingClientRect();
               const btn = document.querySelector('.chat-scroll-btn')?.getBoundingClientRect() ?? null;
               return {
                 scrollTop: cv.scrollTop,
-                dockLockedAtBottom: dockRect.top >= cvRect.bottom - 1 && dockRect.bottom <= mainRect.bottom + 1,
+                dockScrolledBelowView: dockRect.top >= cvRect.bottom - 1,
                 topHistoryVisible: topHistory.top >= cvRect.top - 1 && topHistory.bottom <= cvRect.bottom + 1,
-                scrollBtnAboveDock: Boolean(btn && btn.bottom <= dockRect.top + 1),
+                hasScrollBtn: Boolean(btn),
               };
             });
           }).toEqual({
             scrollTop: 0,
-            dockLockedAtBottom: true,
+            dockScrolledBelowView: true,
             topHistoryVisible: true,
-            scrollBtnAboveDock: true,
+            hasScrollBtn: true,
           });
 
-          // Clicking .chat-scroll-btn jumps cleanly back to bottom while dock remains locked and interactive
+          // Clicking .chat-scroll-btn jumps cleanly back to bottom question card
           await page.locator('.chat-scroll-btn').click();
           await expect.poll(() => page.locator('.chat-scroll-btn').count()).toBe(0);
           await expect.poll(async () => {
             return await page.evaluate(() => {
-              const mainRect = document.querySelector('.chat-main')!.getBoundingClientRect();
-              const dockRect = document.querySelector('.chat-pending-ask-dock')!.getBoundingClientRect();
-              return dockRect.bottom <= mainRect.bottom + 1 && dockRect.top >= mainRect.top;
+              const cvRect = document.querySelector('.chat-view')!.getBoundingClientRect();
+              const dockRect = document.querySelector('.chat-view > .chat-pending-ask-dock')!.getBoundingClientRect();
+              return dockRect.bottom <= cvRect.bottom + 2 && dockRect.top < cvRect.bottom - 40;
             });
           }).toBe(true);
 
@@ -543,8 +555,8 @@ describe('ask.question option clickability & real computed styles in Chromium', 
         }
       }
 
-      // Extreme short viewport safety: .chat-pending-ask-dock caps height (min(45vh, 380px)) and scrolls internally
-      // without crushing .chat-view below usable height.
+      // Extreme short viewport safety: .chat-pending-ask-dock still renders at full natural height inside .chat-view
+      // (no max-height clip, no internal scrollbar), and .chat-view single-scroll reaches the full card cleanly.
       await page.setViewportSize({ width: 1280, height: 260 });
       await page.waitForTimeout(30);
       await page.locator('.chat-view').evaluate((cv) => {
@@ -552,27 +564,29 @@ describe('ask.question option clickability & real computed styles in Chromium', 
       });
       await page.waitForTimeout(30);
       const shortViewport = await page.evaluate(() => {
-        const main = document.querySelector('.chat-main')!.getBoundingClientRect();
         const cv = document.querySelector('.chat-view')!;
         const cvRect = cv.getBoundingClientRect();
-        const dock = document.querySelector('.chat-pending-ask-dock')!;
+        const dock = document.querySelector('.chat-view > .chat-pending-ask-dock')!;
         const dockRect = dock.getBoundingClientRect();
+        const cs = getComputedStyle(dock);
+        const submit = dock.querySelector('button.ask-btn-submit')!.getBoundingClientRect();
         return {
           cvHeight: cvRect.height,
-          mainHeight: main.height,
-          dockBottom: dockRect.bottom,
-          mainBottom: main.bottom,
+          maxHeight: cs.maxHeight,
+          overflowY: cs.overflowY,
           dockHeight: dockRect.height,
+          noInternalScroll: dock.scrollHeight <= dock.clientHeight + 1,
           cvScrollable: cv.scrollHeight > cv.clientHeight,
-          dockScrollable: dock.scrollHeight > dock.clientHeight,
+          submitReachableAtBottom: submit.bottom <= cvRect.bottom + 2,
         };
       });
-      expect(shortViewport.cvHeight).toBeGreaterThan(40);
-      expect(shortViewport.cvHeight).toBeLessThanOrEqual(shortViewport.mainHeight + 2);
-      expect(shortViewport.dockBottom).toBeLessThanOrEqual(shortViewport.mainBottom + 2);
-      expect(shortViewport.dockHeight).toBeLessThanOrEqual(120);
+      expect(shortViewport.cvHeight).toBeGreaterThan(180);
+      expect(shortViewport.maxHeight).toBe('none');
+      expect(shortViewport.overflowY).toBe('visible');
+      expect(shortViewport.dockHeight).toBeGreaterThan(360);
+      expect(shortViewport.noInternalScroll).toBe(true);
       expect(shortViewport.cvScrollable).toBe(true);
-      expect(shortViewport.dockScrollable).toBe(true);
+      expect(shortViewport.submitReachableAtBottom).toBe(true);
       await page.setViewportSize({ width: 1280, height: 800 });
       await page.waitForTimeout(30);
 
@@ -711,7 +725,7 @@ describe('ask.question option clickability & real computed styles in Chromium', 
     }
   });
 
-  it('keeps non-blocking ask.question locked in .chat-main > .chat-pending-ask-dock despite trailing messages and scrolling up in real Chromium', { timeout: 30_000 }, async () => {
+  it('keeps non-blocking ask.question uncapped at the bottom of .chat-view despite trailing messages and scrolling up in real Chromium', { timeout: 30_000 }, async () => {
     const { createRequire } = await import('node:module');
     const { existsSync } = await import('node:fs');
     const require = createRequire(import.meta.url);
@@ -818,11 +832,23 @@ describe('ask.question option clickability & real computed styles in Chromium', 
       await page.evaluate(compiled.outputFiles[0].text);
       await page.evaluate(() => (window as unknown as { __mountNonBlockingAsk: () => void }).__mountNonBlockingAsk());
 
-      // Non-blocking card sits in .chat-main > .chat-pending-ask-dock (outside .chat-view), not duplicated in timeline
-      await expect.poll(() => page.locator('.chat-main > .chat-pending-ask-dock [data-event-id="nb-ask-1"]').count()).toBe(1);
-      expect(await page.locator('.chat-view [data-event-id="nb-ask-1"]').count()).toBe(0);
+      // Non-blocking card sits at the bottom of .chat-view > .chat-pending-ask-dock after trailing messages, not duplicated
+      await expect.poll(() => page.locator('.chat-view > .chat-pending-ask-dock [data-event-id="nb-ask-1"]').count()).toBe(1);
+      expect(await page.locator('.chat-main > .chat-pending-ask-dock').count()).toBe(0);
+      expect(await page.locator('.chat-view [data-event-id="nb-ask-1"]').count()).toBe(1);
+      const nbPlacement = await page.evaluate(() => {
+        const dock = document.querySelector('.chat-view > .chat-pending-ask-dock')!;
+        const lastMsg = document.querySelector('[data-event-id="nb-msg-15"]')!;
+        const cs = getComputedStyle(dock);
+        return {
+          afterTrailing: Boolean(lastMsg.compareDocumentPosition(dock) & Node.DOCUMENT_POSITION_FOLLOWING),
+          maxHeight: cs.maxHeight,
+          overflowY: cs.overflowY,
+        };
+      });
+      expect(nbPlacement).toEqual({ afterTrailing: true, maxHeight: 'none', overflowY: 'visible' });
 
-      // Scroll .chat-view all the way to the top and confirm the non-blocking dock stays pinned at the bottom of .chat-main
+      // Scroll .chat-view all the way to the top -> top history visible cleanly, pending card naturally below viewport, .chat-scroll-btn returns to bottom
       const cvBox = await page.locator('.chat-view').boundingBox();
       expect(cvBox).not.toBeNull();
       await page.mouse.move(cvBox!.x + cvBox!.width / 2, cvBox!.y + cvBox!.height / 2);
@@ -831,16 +857,18 @@ describe('ask.question option clickability & real computed styles in Chromium', 
       }
       await expect.poll(async () => page.evaluate(() => {
         const cv = document.querySelector('.chat-view')!;
-        const dock = document.querySelector('.chat-main > .chat-pending-ask-dock')!.getBoundingClientRect();
-        const main = document.querySelector('.chat-main')!.getBoundingClientRect();
+        const dock = document.querySelector('.chat-view > .chat-pending-ask-dock')!.getBoundingClientRect();
         const cvRect = cv.getBoundingClientRect();
         const btn = document.querySelector('.chat-scroll-btn')?.getBoundingClientRect() ?? null;
         return {
           atTop: cv.scrollTop === 0,
-          dockLockedBelowView: dock.top >= cvRect.bottom - 1 && dock.bottom <= main.bottom + 1,
-          btnAboveDock: Boolean(btn && btn.bottom <= dock.top + 1),
+          dockScrolledBelowView: dock.top >= cvRect.bottom - 1,
+          hasScrollBtn: Boolean(btn),
         };
-      })).toEqual({ atTop: true, dockLockedBelowView: true, btnAboveDock: true });
+      })).toEqual({ atTop: true, dockScrolledBelowView: true, hasScrollBtn: true });
+
+      await page.locator('.chat-scroll-btn').click();
+      await expect.poll(() => page.locator('.chat-scroll-btn').count()).toBe(0);
 
       // Answer inside dock -> dock clears and card returns inside .chat-view in answered compact state before nb-msg-0
       const dockCard = page.locator('.chat-pending-ask-dock [data-event-id="nb-ask-1"]');
@@ -853,6 +881,194 @@ describe('ask.question option clickability & real computed styles in Chromium', 
         beforeFirstMsg: Boolean(el.compareDocumentPosition(document.querySelector('[data-event-id="nb-msg-0"]')!) & Node.DOCUMENT_POSITION_FOLLOWING),
       }));
       expect(returnedState).toEqual({ askState: 'answered', beforeFirstMsg: true });
+    } finally {
+      await browser.close();
+    }
+  });
+
+  it('stacks tall multiple pending cards uncapped (>500px) at bottom of .chat-view on mobile 390x844 and isolates answering', { timeout: 30_000 }, async () => {
+    const { createRequire } = await import('node:module');
+    const { existsSync } = await import('node:fs');
+    const require = createRequire(import.meta.url);
+    let chromium: (typeof import('playwright'))['chromium'];
+    try {
+      ({ chromium } = require('playwright') as typeof import('playwright'));
+    } catch {
+      return;
+    }
+    if (!existsSync(chromium.executablePath())) return;
+
+    const webDir = resolve(import.meta.dirname, '..');
+    const sharedDir = resolve(webDir, '..', 'shared');
+    const css = readFileSync(resolve(webDir, 'src/styles.css'), 'utf8');
+    const esbuild = await import('esbuild');
+    const compiled = await esbuild.build({
+      stdin: {
+        contents: `
+          import { h, render } from 'preact';
+          import { ChatView } from './src/components/ChatView.js';
+
+          window.__mountStackedAsks = () => {
+            window.__stackSubmitted = [];
+            const root = document.getElementById('root')!;
+            const t0 = 1797259000000;
+            const events = [
+              {
+                eventId: 'stack-nb-1',
+                sessionId: 'deck_proj_brain',
+                ts: t0,
+                seq: 1,
+                epoch: 1,
+                source: 'daemon',
+                confidence: 'high',
+                type: 'ask.question',
+                payload: {
+                  toolUseId: 'tu-stack-1',
+                  nonBlocking: true,
+                  questions: [{
+                    header: 'Async Check',
+                    question: 'Which release channel should receive the non-blocking canary build?',
+                    options: [
+                      { label: 'Canary Alpha', description: 'Earliest validation cluster with verbose telemetry' },
+                      { label: 'Canary Beta', description: 'Staging cluster mirroring production traffic' },
+                      { label: 'Skip', description: 'Leave existing rollout channels untouched' },
+                    ],
+                  }],
+                },
+              },
+              {
+                eventId: 'stack-msg-mid',
+                sessionId: 'deck_proj_brain',
+                ts: t0 + 1000,
+                seq: 2,
+                epoch: 1,
+                source: 'daemon',
+                confidence: 'high',
+                type: 'assistant.text',
+                payload: { text: 'Trailing progress message above stacked bottom questions.', streaming: false },
+              },
+              {
+                eventId: 'stack-block-2',
+                sessionId: 'deck_proj_brain',
+                ts: t0 + 2000,
+                seq: 3,
+                epoch: 1,
+                source: 'daemon',
+                confidence: 'high',
+                type: 'ask.question',
+                payload: {
+                  toolUseId: 'tu-stack-2',
+                  questions: [{
+                    header: 'Final Gate',
+                    question: 'Confirm blocking deployment policy before continuing execution?',
+                    options: [
+                      { label: 'Approve Full Rollout', description: 'Deploy across all active regions immediately' },
+                      { label: 'Gradual 10%', description: 'Roll out to 10 percent and hold for metrics' },
+                      { label: 'Pause', description: 'Hold pipeline until manual verification finishes' },
+                      { label: 'Abort', description: 'Cancel pending rollout and retain baseline' },
+                    ],
+                  }],
+                },
+              },
+            ];
+            render(
+              h('div', { style: { display: 'flex', flexDirection: 'column', height: '100vh' } }, [
+                h(ChatView, {
+                  events,
+                  sessionId: 'deck_proj_brain',
+                  serverId: 'srv-1',
+                  loading: false,
+                  onAskAnswer: (toolUseId, answer, eventId) => {
+                    window.__stackSubmitted.push({ toolUseId, answer, eventId });
+                    return true;
+                  },
+                }),
+              ]),
+              root,
+            );
+          };
+        `,
+        resolveDir: webDir,
+        loader: 'ts',
+      },
+      bundle: true,
+      write: false,
+      platform: 'browser',
+      jsx: 'automatic',
+      jsxImportSource: 'preact',
+      alias: { '@shared': sharedDir, '@enterprise': resolve(webDir, 'src/enterprise/noop.ts') },
+      plugins: [{
+        name: 'stub-i18next',
+        setup(b) {
+          b.onResolve({ filter: /^react-i18next$/ }, () => ({ path: 'react-i18next', namespace: 'stub' }));
+          b.onLoad({ filter: /.*/, namespace: 'stub' }, () => ({
+            contents: `export function useTranslation() { return { t: (k, o) => (o && typeof o.defaultValue === 'string' ? o.defaultValue : k), i18n: { language: 'en' } }; }`,
+            loader: 'js',
+          }));
+        },
+      }],
+    });
+
+    const browser = await chromium.launch({ headless: true });
+    try {
+      const page = await browser.newPage({ viewport: { width: 390, height: 844 } });
+      await page.route('https://imcodes.ask.test/**', (route) =>
+        route.fulfill({ contentType: 'text/html', body: TEST_HTML }),
+      );
+      await page.goto('https://imcodes.ask.test/');
+      await page.addStyleTag({ content: css });
+      await page.evaluate(compiled.outputFiles[0].text);
+      await page.evaluate(() => (window as unknown as { __mountStackedAsks: () => void }).__mountStackedAsks());
+
+      await expect.poll(() => page.locator('.chat-view > .chat-pending-ask-dock .ask-question-timeline-card').count()).toBe(2);
+      const metrics = await page.evaluate(() => {
+        const cv = document.querySelector('.chat-view')!;
+        const dock = cv.querySelector(':scope > .chat-pending-ask-dock')!;
+        const mid = cv.querySelector('[data-event-id="stack-msg-mid"]')!;
+        const cards = Array.from(dock.querySelectorAll('.ask-question-timeline-card'));
+        const cs = getComputedStyle(dock);
+        const dockRect = dock.getBoundingClientRect();
+        const cardHeights = cards.map((c) => c.getBoundingClientRect().height);
+        return {
+          maxHeight: cs.maxHeight,
+          overflowY: cs.overflowY,
+          noInternalScroll: dock.scrollHeight <= dock.clientHeight + 1,
+          dockHeight: dockRect.height,
+          idsInOrder: cards.map((c) => c.getAttribute('data-event-id')),
+          afterMid: Boolean(mid.compareDocumentPosition(dock) & Node.DOCUMENT_POSITION_FOLLOWING),
+          card1Uncrushed: cardHeights[0]! >= cards[0]!.scrollHeight - 1,
+          card2Uncrushed: cardHeights[1]! >= cards[1]!.scrollHeight - 1,
+        };
+      });
+      expect(metrics.maxHeight).toBe('none');
+      expect(metrics.overflowY).toBe('visible');
+      expect(metrics.noInternalScroll).toBe(true);
+      expect(metrics.dockHeight).toBeGreaterThan(500);
+      expect(metrics.idsInOrder).toEqual(['stack-nb-1', 'stack-block-2']);
+      expect(metrics.afterMid).toBe(true);
+      expect(metrics.card1Uncrushed).toBe(true);
+      expect(metrics.card2Uncrushed).toBe(true);
+
+      // Answering first card returns only it to timeline before stack-msg-mid while keeping stack-block-2 docked
+      const firstCard = page.locator('.chat-view > .chat-pending-ask-dock [data-event-id="stack-nb-1"]');
+      await firstCard.locator('label.ask-option').first().click();
+      await firstCard.locator('button.ask-btn-submit').click();
+      await expect.poll(() => page.locator('.chat-view > .chat-pending-ask-dock .ask-question-timeline-card').count()).toBe(1);
+      const remaining = await page.evaluate(() => {
+        const dock = document.querySelector('.chat-view > .chat-pending-ask-dock')!;
+        const card1 = document.querySelector('.chat-view [data-event-id="stack-nb-1"]')!;
+        const mid = document.querySelector('.chat-view [data-event-id="stack-msg-mid"]')!;
+        return {
+          dockedId: dock.querySelector('.ask-question-timeline-card')?.getAttribute('data-event-id'),
+          card1State: card1.getAttribute('data-ask-state'),
+          card1BeforeMid: Boolean(card1.compareDocumentPosition(mid) & Node.DOCUMENT_POSITION_FOLLOWING),
+        };
+      });
+      expect(remaining).toEqual({
+        dockedId: 'stack-block-2',
+        card1State: 'answered',
+        card1BeforeMid: true,
+      });
     } finally {
       await browser.close();
     }
