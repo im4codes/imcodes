@@ -1,7 +1,7 @@
 import { NATIVE_COMPILE_TEST_TIMEOUT_MS, runNative } from './support/native-exec.js';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { resolve } from 'node:path';
+import { dirname, resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { readSource } from '../helpers/read-source.js';
 
@@ -120,6 +120,37 @@ describe('macOS ScreenCaptureKit adapter', () => {
 
       const run = await runNative(executable, [], { encoding: 'utf8' });
       expect(run.status, `${run.stdout}\n${run.stderr}`).toBe(0);
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
+  }, NATIVE_COMPILE_TEST_TIMEOUT_MS);
+
+  it('compiles the production ScreenCaptureKit adapter for both release architectures without RTTI', async () => {
+    if (process.platform !== 'darwin') return;
+
+    const directory = mkdtempSync(resolve(tmpdir(), 'imcodes-macos-capture-arch-'));
+    try {
+      for (const architecture of ['arm64', 'x86_64'] as const) {
+        const output = resolve(directory, `${architecture}.o`);
+        const compile = await runNative('xcrun', [
+          'clang++',
+          '-std=c++20',
+          '-fobjc-arc',
+          '-fblocks',
+          '-fno-rtti',
+          '-Wall',
+          '-Wextra',
+          '-Werror',
+          '-Wunguarded-availability-new',
+          '-mmacosx-version-min=12.3',
+          '-arch', architecture,
+          '-I', resolve(ROOT, 'native/macos-remote-desktop'),
+          '-I', resolve(ROOT, 'native/remote-desktop-common'),
+          '-c', resolve(ROOT, 'native/macos-remote-desktop/screen_capture_kit_adapter.mm'),
+          '-o', output,
+        ], { cwd: dirname(output) });
+        expect(compile.status, `${architecture}\n${compile.stdout}\n${compile.stderr}`).toBe(0);
+      }
     } finally {
       rmSync(directory, { recursive: true, force: true });
     }

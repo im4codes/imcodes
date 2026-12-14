@@ -2096,16 +2096,23 @@ ScreenCaptureKitStatistics ScreenCaptureKitAdapter::Statistics() const {
 
 namespace screen_capture_kit_detail {
 
-std::shared_ptr<const common::FrameStorage> CreateNativeFrameStorageForTest(
+NativeFrameStorageForTest CreateNativeFrameStorageWithPinProbeForTest(
     const void* opaque_buffer) {
-  return std::make_shared<PixelBufferStorage>(
+  auto storage = std::make_shared<PixelBufferStorage>(
       static_cast<CVPixelBufferRef>(const_cast<void*>(opaque_buffer)));
+  std::weak_ptr<const PixelBufferStorage> weak_storage = storage;
+  return {
+      std::move(storage),
+      [weak_storage = std::move(weak_storage)]() noexcept -> std::uint32_t {
+        const auto locked = weak_storage.lock();
+        return locked != nullptr ? locked->ActiveNativePinsForTest() : 0;
+      },
+  };
 }
 
-std::uint32_t ActiveNativePinCountForTest(
-    const common::FrameStorage* storage) noexcept {
-  const auto* pb_storage = dynamic_cast<const PixelBufferStorage*>(storage);
-  return pb_storage != nullptr ? pb_storage->ActiveNativePinsForTest() : 0;
+std::shared_ptr<const common::FrameStorage> CreateNativeFrameStorageForTest(
+    const void* opaque_buffer) {
+  return CreateNativeFrameStorageWithPinProbeForTest(opaque_buffer).storage;
 }
 
 }  // namespace screen_capture_kit_detail

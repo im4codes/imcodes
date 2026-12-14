@@ -249,14 +249,19 @@ class ScreenCaptureKitAdapter final : public common::CaptureAdapter,
 
 namespace screen_capture_kit_detail {
 
+struct NativeFrameStorageForTest {
+  std::shared_ptr<const common::FrameStorage> storage;
+  std::function<std::uint32_t()> active_native_pin_count;
+};
+
 // Test seam for wrapping an opaque platform backing buffer in the production
-// lazy-locked FrameStorage implementation without exposing Apple SDK types.
+// lazy-locked FrameStorage implementation without exposing Apple SDK types or
+// requiring RTTI.
 [[nodiscard]] std::shared_ptr<const common::FrameStorage>
 CreateNativeFrameStorageForTest(const void* opaque_buffer);
 
-// Returns the active native-handle pin count for a PixelBufferStorage instance.
-[[nodiscard]] std::uint32_t ActiveNativePinCountForTest(
-    const common::FrameStorage* storage) noexcept;
+[[nodiscard]] NativeFrameStorageForTest
+CreateNativeFrameStorageWithPinProbeForTest(const void* opaque_buffer);
 
 }  // namespace screen_capture_kit_detail
 

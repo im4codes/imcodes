@@ -705,7 +705,8 @@ common::CapturedFrame MakeTestPixelBufferFrame(
     std::uint32_t height,
     bool iosurface_backed,
     bool attach_display_p3,
-    std::int64_t timestamp_us) {
+    std::int64_t timestamp_us,
+    std::function<std::uint32_t()>* out_pin_probe = nullptr) {
   NSDictionary* attributes = iosurface_backed ? @{
     (__bridge NSString*)kCVPixelBufferIOSurfacePropertiesKey : @{},
     (__bridge NSString*)kCVPixelBufferMetalCompatibilityKey : @YES,
@@ -740,8 +741,12 @@ common::CapturedFrame MakeTestPixelBufferFrame(
   const std::uint32_t row_bytes =
       static_cast<std::uint32_t>(CVPixelBufferGetBytesPerRow(pb));
   // Use the real production PixelBufferStorage via ScreenCaptureKit test seam.
-  auto storage =
-      encoder::screen_capture_kit_detail::CreateNativeFrameStorageForTest(pb);
+  auto created =
+      encoder::screen_capture_kit_detail::CreateNativeFrameStorageWithPinProbeForTest(
+          pb);
+  if (out_pin_probe != nullptr) {
+    *out_pin_probe = std::move(created.active_native_pin_count);
+  }
   CVPixelBufferRelease(pb);
   return common::CapturedFrame{
       .encoded_pixels = {width, height},
@@ -750,7 +755,7 @@ common::CapturedFrame MakeTestPixelBufferFrame(
       .capture_time_us = timestamp_us,
       .color_primaries = attach_display_p3 ? common::ColorPrimaries::kDisplayP3
                                            : common::ColorPrimaries::kUnspecified,
-      .storage = std::move(storage),
+      .storage = std::move(created.storage),
   };
 }
 
@@ -979,18 +984,17 @@ bool TestAsyncZeroCopyNativePinLifetimeFailureAndStop() {
   //     returns solely because FrameContext holds native_pin until callback.
   {
     encoder::video_toolbox_detail::ScopedZeroCopyCallbackGateForTest gate;
-    common::CapturedFrame vt_only =
-        MakeTestPixelBufferFrame(128, 128, /*iosurface_backed=*/true,
-                                 /*attach_display_p3=*/true, 10'000);
+    std::function<std::uint32_t()> vt_pins;
+    common::CapturedFrame vt_only = MakeTestPixelBufferFrame(
+        128, 128, /*iosurface_backed=*/true,
+        /*attach_display_p3=*/true, 10'000, &vt_pins);
     if (!Check(vt_only.IsValid() && live_encoder.Encode(vt_only, true) &&
                    gate.WaitUntilEntered(5'000),
                "VT-only unscaled zero-copy frame must enter gated callback")) {
       return false;
     }
     const auto during_vt = live_encoder.Statistics();
-    const std::uint32_t pins_during_vt =
-        encoder::screen_capture_kit_detail::ActiveNativePinCountForTest(
-            vt_only.storage.get());
+    const std::uint32_t pins_during_vt = vt_pins();
     if (!Check(during_vt.zero_copy_frames == 1 &&
                    during_vt.pending_frames == 1 && pins_during_vt == 1,
                "VT-only zero-copy frame must keep exactly 1 active pin after Encode returns")) {
@@ -1014,9 +1018,7 @@ bool TestAsyncZeroCopyNativePinLifetimeFailureAndStop() {
     const bool emitted = wait_units(1);
     cpu_reader.join();
     if (!Check(blocked_by_vt_alone && emitted && cpu_done.load() &&
-                   mapped_ptr != nullptr &&
-                   encoder::screen_capture_kit_detail::ActiveNativePinCountForTest(
-                       vt_only.storage.get()) == 0 &&
+                   mapped_ptr != nullptr && vt_pins() == 0 &&
                    wait_pending_zero(),
                "VT-only pin must block data() until async VT completion then unblock cleanly")) {
       return false;
@@ -1028,18 +1030,17 @@ bool TestAsyncZeroCopyNativePinLifetimeFailureAndStop() {
   //     remaining pin alone still blocks data() until VT callback releases.
   {
     encoder::video_toolbox_detail::ScopedZeroCopyCallbackGateForTest gate;
-    common::CapturedFrame shared =
-        MakeTestPixelBufferFrame(128, 128, /*iosurface_backed=*/true,
-                                 /*attach_display_p3=*/true, 15'000);
+    std::function<std::uint32_t()> shared_pins;
+    common::CapturedFrame shared = MakeTestPixelBufferFrame(
+        128, 128, /*iosurface_backed=*/true,
+        /*attach_display_p3=*/true, 15'000, &shared_pins);
     if (!Check(shared.IsValid() && live_encoder.Encode(shared, false) &&
                    gate.WaitUntilEntered(5'000),
                "multi-consumer frame must enter gated callback")) {
       return false;
     }
     const void* extra_pin = shared.storage->AcquireNativeHandle();
-    const std::uint32_t two_pins =
-        encoder::screen_capture_kit_detail::ActiveNativePinCountForTest(
-            shared.storage.get());
+    const std::uint32_t two_pins = shared_pins();
     if (!Check(extra_pin != nullptr && two_pins == 2,
                "VT pin plus extra consumer pin must report 2 active pins")) {
       if (extra_pin != nullptr) {
@@ -1065,9 +1066,7 @@ bool TestAsyncZeroCopyNativePinLifetimeFailureAndStop() {
     // keep data() blocked until gate.Release().
     shared.storage->ReleaseNativeHandle(extra_pin);
     std::this_thread::sleep_for(std::chrono::milliseconds(30));
-    const std::uint32_t one_pin_after_extra =
-        encoder::screen_capture_kit_detail::ActiveNativePinCountForTest(
-            shared.storage.get());
+    const std::uint32_t one_pin_after_extra = shared_pins();
     const bool still_blocked_by_vt_alone =
         !cpu_done.load(std::memory_order_acquire);
 
@@ -1076,9 +1075,7 @@ bool TestAsyncZeroCopyNativePinLifetimeFailureAndStop() {
     cpu_reader.join();
     if (!Check(blocked_with_both && one_pin_after_extra == 1 &&
                    still_blocked_by_vt_alone && emitted && cpu_done.load() &&
-                   mapped_ptr != nullptr &&
-                   encoder::screen_capture_kit_detail::ActiveNativePinCountForTest(
-                       shared.storage.get()) == 0 &&
+                   mapped_ptr != nullptr && shared_pins() == 0 &&
                    wait_pending_zero(),
                "releasing extra_pin first must leave CPU blocked by VT pin until callback releases")) {
       return false;
@@ -1090,13 +1087,12 @@ bool TestAsyncZeroCopyNativePinLifetimeFailureAndStop() {
   {
     encoder::video_toolbox_detail::ScopedZeroCopyCallbackGateForTest fail_gate(
         /*fail_callback=*/true);
-    common::CapturedFrame failing_async =
-        MakeTestPixelBufferFrame(128, 128, /*iosurface_backed=*/true,
-                                 /*attach_display_p3=*/true, 20'000);
+    std::function<std::uint32_t()> fail_pins;
+    common::CapturedFrame failing_async = MakeTestPixelBufferFrame(
+        128, 128, /*iosurface_backed=*/true,
+        /*attach_display_p3=*/true, 20'000, &fail_pins);
     if (!Check(live_encoder.Encode(failing_async, false) &&
-                   fail_gate.WaitUntilEntered(5'000) &&
-                   encoder::screen_capture_kit_detail::ActiveNativePinCountForTest(
-                       failing_async.storage.get()) == 1,
+                   fail_gate.WaitUntilEntered(5'000) && fail_pins() == 1,
                "async failure test frame must hold 1 pin in VT callback")) {
       return false;
     }
@@ -1117,9 +1113,7 @@ bool TestAsyncZeroCopyNativePinLifetimeFailureAndStop() {
     fail_gate.Release();
     cpu_reader.join();
     if (!Check(blocked_before_error && cpu_done.load() &&
-                   mapped_ptr != nullptr &&
-                   encoder::screen_capture_kit_detail::ActiveNativePinCountForTest(
-                       failing_async.storage.get()) == 0 &&
+                   mapped_ptr != nullptr && fail_pins() == 0 &&
                    wait_pending_zero() &&
                    live_encoder.Statistics().failed_frames >= 1,
                "async VT callback error must block data() until failure and release pin cleanly")) {
@@ -1131,22 +1125,21 @@ bool TestAsyncZeroCopyNativePinLifetimeFailureAndStop() {
   //    verify pins stay held and block data() until Stop() flushes callbacks.
   {
     encoder::video_toolbox_detail::ScopedZeroCopyCallbackGateForTest stop_gate;
-    common::CapturedFrame f1 =
-        MakeTestPixelBufferFrame(128, 128, /*iosurface_backed=*/true,
-                                 /*attach_display_p3=*/true, 30'000);
-    common::CapturedFrame f2 =
-        MakeTestPixelBufferFrame(128, 128, /*iosurface_backed=*/true,
-                                 /*attach_display_p3=*/true, 31'000);
+    std::function<std::uint32_t()> f1_pins;
+    std::function<std::uint32_t()> f2_pins;
+    common::CapturedFrame f1 = MakeTestPixelBufferFrame(
+        128, 128, /*iosurface_backed=*/true,
+        /*attach_display_p3=*/true, 30'000, &f1_pins);
+    common::CapturedFrame f2 = MakeTestPixelBufferFrame(
+        128, 128, /*iosurface_backed=*/true,
+        /*attach_display_p3=*/true, 31'000, &f2_pins);
     common::CapturedFrame f3 =
         MakeTestPixelBufferFrame(128, 128, /*iosurface_backed=*/true,
                                  /*attach_display_p3=*/true, 32'000);
     if (!Check(live_encoder.Encode(f1, true) && live_encoder.Encode(f2, false) &&
                    stop_gate.WaitUntilEntered(5'000) &&
                    live_encoder.Statistics().pending_frames == 2 &&
-                   encoder::screen_capture_kit_detail::ActiveNativePinCountForTest(
-                       f1.storage.get()) == 1 &&
-                   encoder::screen_capture_kit_detail::ActiveNativePinCountForTest(
-                       f2.storage.get()) == 1,
+                   f1_pins() == 1 && f2_pins() == 1,
                "two concurrent real PixelBufferStorage frames must stay pending with 1 pin each")) {
       return false;
     }
@@ -1178,10 +1171,7 @@ bool TestAsyncZeroCopyNativePinLifetimeFailureAndStop() {
     cpu_reader.join();
     if (!Check(blocked_before_stop && cpu_done.load() && f1_ptr != nullptr &&
                    live_encoder.Statistics().pending_frames == 0 &&
-                   encoder::screen_capture_kit_detail::ActiveNativePinCountForTest(
-                       f1.storage.get()) == 0 &&
-                   encoder::screen_capture_kit_detail::ActiveNativePinCountForTest(
-                       f2.storage.get()) == 0 &&
+                   f1_pins() == 0 && f2_pins() == 0 &&
                    f2.storage->data() != nullptr,
                "Stop() must unblock waiting CPU reader and release every pending native pin")) {
       return false;

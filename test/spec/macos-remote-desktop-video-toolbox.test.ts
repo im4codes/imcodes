@@ -17,6 +17,7 @@ async function compileObject(architecture: 'arm64' | 'x86_64', output: string) {
     '-std=c++20',
     '-fobjc-arc',
     '-fblocks',
+    '-fno-rtti',
     '-Wall',
     '-Wextra',
     '-Werror',
