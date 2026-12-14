@@ -21,9 +21,16 @@ type ProjectionStatus = 'missing' | 'building' | 'ready' | 'stale' | 'corrupt';
 type WorkerRequest = {
   [K in ProjectionWorkerRequestType]: ProjectionWorkerEnvelope<K>;
 }[ProjectionWorkerRequestType];
+type ReadAccessDecision =
+  | { route: 'serve'; staleFileMeta?: { size: number; mtimeMs: number } }
+  | { route: 'empty' }
+  | { route: 'needs_writer' };
 
 const PROJECTION_VERSION = 1;
 const WORKER_BUSY_TIMEOUT_MS = 5000;
+const READ_ONLY_BUSY_TIMEOUT_MS = 4000;
+const PRUNE_DELETE_BATCH_SIZE = 5000;
+const QUERY_BY_TYPES_UNION_LIMIT = 20;
 const INCREMENTAL_VACUUM_MIN_FREELIST_PAGES = 64;
 const INCREMENTAL_VACUUM_MAX_PAGES = 512;
 const INCREMENTAL_VACUUM_BUSY_TIMEOUT_MS = 50;
@@ -77,6 +84,7 @@ if (typeof workerData?.dbPath !== 'string' || !workerData.dbPath) {
   throw new Error('timeline projection worker requires workerData.dbPath (resolved by the client)');
 }
 const dbPath: string = workerData.dbPath;
+const isReadOnlyWorker = Boolean(workerData?.readOnly);
 /** State directory the client resolved (IMCODES_HOME aware); defaults to the directory holding the projection db. */
 const stateDir: string = typeof workerData?.stateDir === 'string' && workerData.stateDir ? workerData.stateDir : dirname(dbPath);
 function timelineDir(): string {
@@ -119,6 +127,17 @@ function ensureDb(): DatabaseSyncInstance {
   if (retentionStopped) {
     throw new Error('Timeline projection worker is stopped');
   }
+  if (isReadOnlyWorker) {
+    const instance = new DatabaseSync(dbPath, { readOnly: true });
+    instance.exec(`
+      PRAGMA busy_timeout = ${READ_ONLY_BUSY_TIMEOUT_MS};
+      PRAGMA query_only = ON;
+      PRAGMA cache_size = -16000;
+      PRAGMA mmap_size = 268435456;
+    `);
+    db = instance;
+    return instance;
+  }
   mkdirSync(dirname(dbPath), { recursive: true });
   const instance = new DatabaseSync(dbPath);
   const initialPageCount = Number(
@@ -143,6 +162,8 @@ function ensureDb(): DatabaseSyncInstance {
     -- the worker thread instead (the worker thread is off the main event loop, so
     -- waiting here never stalls command handling).
     PRAGMA busy_timeout = ${WORKER_BUSY_TIMEOUT_MS};
+    PRAGMA cache_size = -16000;
+    PRAGMA mmap_size = 268435456;
     CREATE TABLE IF NOT EXISTS timeline_projection_events (
       session_id TEXT NOT NULL,
       append_ordinal INTEGER NOT NULL,
@@ -517,6 +538,61 @@ function prepareSqliteRead(sessionId: string): boolean {
   return true;
 }
 
+function readRetentionCutoffFromDb(database: DatabaseSyncInstance): number | null {
+  try {
+    const row = database.prepare('SELECT cutoff FROM timeline_retention WHERE id = 1').get() as
+      | { cutoff: number | null }
+      | undefined;
+    return row?.cutoff ?? null;
+  } catch {
+    return null;
+  }
+}
+
+function prepareReadAccess(sessionId: string): ReadAccessDecision {
+  if (!isReadOnlyWorker) {
+    return prepareSqliteRead(sessionId) ? { route: 'serve' } : { route: 'empty' };
+  }
+  let meta: ProjectionSessionMeta | null;
+  let database: DatabaseSyncInstance;
+  try {
+    database = ensureDb();
+    meta = readSessionMeta(sessionId);
+  } catch {
+    return { route: 'needs_writer' };
+  }
+  const fileMeta = currentFileMeta(sessionId);
+  if (!fileMeta.exists) {
+    if (!meta) return { route: 'empty' };
+    return readRetentionCutoffFromDb(database) !== null ? { route: 'serve' } : { route: 'needs_writer' };
+  }
+  if (!meta || meta.status !== 'ready' || meta.projectionVersion !== PROJECTION_VERSION) {
+    return { route: 'needs_writer' };
+  }
+  if (meta.sourceFileSizeBytes !== fileMeta.size || meta.sourceFileMtimeMs !== fileMeta.mtimeMs) {
+    return {
+      route: 'serve',
+      staleFileMeta: { size: meta.sourceFileSizeBytes, mtimeMs: meta.sourceFileMtimeMs },
+    };
+  }
+  return { route: 'serve' };
+}
+
+async function handleSyncIfStale(sessionId: string, expectedSize: number, expectedMtimeMs: number): Promise<boolean> {
+  if (isReadOnlyWorker) {
+    throw new Error('Timeline projection read worker cannot execute syncIfStale');
+  }
+  const meta = readSessionMeta(sessionId);
+  if (!meta) return false;
+  if (meta.status !== 'ready' || meta.projectionVersion !== PROJECTION_VERSION) {
+    return rebuildSessionInternal(sessionId);
+  }
+  if (meta.sourceFileSizeBytes !== expectedSize || meta.sourceFileMtimeMs !== expectedMtimeMs) {
+    return true;
+  }
+  return syncSessionDelta(sessionId, meta);
+}
+
 function rowToEvent(row: Record<string, unknown>): TimelineEvent {
   const payload = JSON.parse(String(row.payload_json)) as Record<string, unknown>;
   return {
@@ -549,10 +625,55 @@ function estimateWalFrames(database: DatabaseSyncInstance): number {
   }
 }
 
+function runNonBlockingCheckpoint(database: DatabaseSyncInstance): { completed: boolean; busy: boolean } {
+  database.exec(`PRAGMA busy_timeout = ${INCREMENTAL_VACUUM_BUSY_TIMEOUT_MS};`);
+  try {
+    const passive = database.prepare('PRAGMA wal_checkpoint(PASSIVE)').get() as
+      | { busy?: number | bigint; log?: number | bigint; checkpointed?: number | bigint }
+      | undefined;
+    const passiveBusy = Number(passive?.busy ?? 0);
+    const logFrames = Number(passive?.log ?? 0);
+    const checkpointedFrames = Number(passive?.checkpointed ?? 0);
+    if (passiveBusy === 0 && checkpointedFrames >= logFrames) {
+      const trunc = database.prepare('PRAGMA wal_checkpoint(TRUNCATE)').get() as
+        | { busy?: number | bigint; log?: number | bigint; checkpointed?: number | bigint }
+        | undefined;
+      const truncBusy = Number(trunc?.busy ?? 0);
+      const remainingLog = Number(trunc?.log ?? 0);
+      if (truncBusy === 0 && remainingLog === 0) {
+        return { completed: true, busy: false };
+      }
+    }
+    return { completed: false, busy: true };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (/locked|busy/i.test(msg)) {
+      return { completed: false, busy: true };
+    }
+    throw err;
+  } finally {
+    try {
+      database.exec(`PRAGMA busy_timeout = ${WORKER_BUSY_TIMEOUT_MS};`);
+    } catch {
+      // ignore if database is closing
+    }
+  }
+}
+
 function maybeCheckpoint(): void {
   if (writesSinceCheckpoint < 256) return;
   writesSinceCheckpoint = 0;
-  ensureDb().exec('PRAGMA wal_checkpoint(TRUNCATE);');
+  const database = ensureDb();
+  const walFrames = estimateWalFrames(database);
+  if (walFrames <= 0) return;
+  if (walFrames > SMALL_WAL_CHECKPOINT_MAX_FRAMES) {
+    scheduleDeferredMaintenanceFromForeground();
+    return;
+  }
+  const res = runNonBlockingCheckpoint(database);
+  if (!res.completed) {
+    scheduleDeferredMaintenanceFromForeground();
+  }
 }
 
 export interface IncrementalVacuumResult {
@@ -950,8 +1071,20 @@ function buildRangeSql(
   return { sql: clauses.join(' '), params };
 }
 
-async function handleQueryHistory(sessionId: string, afterTs?: number, afterSeq?: number, epoch?: number, beforeTs?: number, limit = 500): Promise<{ source: 'sqlite'; events: TimelineEvent[] }> {
-  if (!prepareSqliteRead(sessionId)) return { source: 'sqlite', events: [] };
+async function handleQueryHistory(
+  sessionId: string,
+  afterTs?: number,
+  afterSeq?: number,
+  epoch?: number,
+  beforeTs?: number,
+  limit = 500,
+): Promise<
+  | { source: 'sqlite'; events: TimelineEvent[]; staleFileMeta?: { size: number; mtimeMs: number } }
+  | { source: 'needs_writer' }
+> {
+  const access = prepareReadAccess(sessionId);
+  if (access.route === 'needs_writer') return { source: 'needs_writer' };
+  if (access.route === 'empty') return { source: 'sqlite', events: [] };
   const boundedLimit = Math.max(1, Math.min(limit, 10_000));
   const { sql, params } = buildRangeSql(
     'SELECT * FROM timeline_projection_events WHERE session_id = ?',
@@ -961,11 +1094,21 @@ async function handleQueryHistory(sessionId: string, afterTs?: number, afterSeq?
     beforeTs,
   );
   const rows = ensureDb().prepare(`${sql} ORDER BY ts DESC, append_ordinal DESC LIMIT ?`).all(...([sessionId, ...params, boundedLimit] as any[])) as Array<Record<string, unknown>>;
-  return { source: 'sqlite', events: rows.reverse().map(rowToEvent) };
+  return {
+    source: 'sqlite',
+    events: rows.reverse().map(rowToEvent),
+    ...(access.staleFileMeta ? { staleFileMeta: access.staleFileMeta } : {}),
+  };
 }
 
-async function handleQueryLatest(sessionId: string): Promise<{ epoch: number; seq: number } | null> {
-  if (!prepareSqliteRead(sessionId)) return null;
+async function handleQueryLatest(sessionId: string): Promise<
+  | { epoch: number; seq: number }
+  | null
+  | { source: 'needs_writer' }
+> {
+  const access = prepareReadAccess(sessionId);
+  if (access.route === 'needs_writer') return { source: 'needs_writer' };
+  if (access.route === 'empty') return null;
   const cursor = ensureDb().prepare('SELECT epoch, seq FROM timeline_projection_cursors WHERE session_id = ?').get(sessionId) as { epoch: number; seq: number } | undefined;
   if (cursor) return cursor;
   const row = ensureDb().prepare(`
@@ -979,61 +1122,194 @@ async function handleQueryLatest(sessionId: string): Promise<{ epoch: number; se
   return { epoch: Number(row.epoch), seq: Number(row.seq) };
 }
 
-async function handleQueryCompletedTextTail(sessionId: string, limit = 50, options?: TimelineTextTailOptions): Promise<{ source: 'sqlite'; events: TimelineEvent[] }> {
-  if (!prepareSqliteRead(sessionId)) return { source: 'sqlite', events: [] };
+async function handleQueryCompletedTextTail(
+  sessionId: string,
+  limit = 50,
+  options?: TimelineTextTailOptions,
+): Promise<
+  | { source: 'sqlite'; events: TimelineEvent[]; staleFileMeta?: { size: number; mtimeMs: number } }
+  | { source: 'needs_writer' }
+> {
+  const access = prepareReadAccess(sessionId);
+  if (access.route === 'needs_writer') return { source: 'needs_writer' };
+  if (access.route === 'empty') return { source: 'sqlite', events: [] };
   const boundedLimit = Math.max(1, Math.min(limit, 500));
+  const database = ensureDb();
   const boundary = options?.through;
-  const params: Array<string | number> = [sessionId];
-  const through = boundary ? `AND append_ordinal <= COALESCE((SELECT MAX(append_ordinal) FROM timeline_projection_events WHERE session_id = ? AND ts = ? AND epoch = ? AND seq = ?), -1)` : '';
-  if (boundary) params.push(sessionId, boundary.ts, boundary.epoch, boundary.seq);
-  const rows = ensureDb().prepare(`
-    SELECT *
-    FROM timeline_projection_events
-    WHERE session_id = ?
-      ${options?.visibleOnly ? 'AND hidden = 0' : ''}
-      ${through}
-      AND (
-        (type = 'user.message' AND text IS NOT NULL AND trim(text) <> '')
-        OR
-        (type = 'assistant.text' AND streaming = 0 AND text IS NOT NULL AND trim(text) <> '')
+  let throughOrdinal: number | null = null;
+  if (boundary) {
+    const boundaryRow = database.prepare(`
+      SELECT MAX(append_ordinal) AS max_ordinal
+      FROM timeline_projection_events
+      WHERE session_id = ? AND ts = ? AND epoch = ? AND seq = ?
+    `).get(sessionId, boundary.ts, boundary.epoch, boundary.seq) as { max_ordinal: number | bigint | null } | undefined;
+    if (boundaryRow?.max_ordinal == null) {
+      return {
+        source: 'sqlite',
+        events: [],
+        ...(access.staleFileMeta ? { staleFileMeta: access.staleFileMeta } : {}),
+      };
+    }
+    throughOrdinal = Number(boundaryRow.max_ordinal);
+  }
+  const hiddenFilter = options?.visibleOnly ? 'AND +hidden = 0' : '';
+  const throughFilter = throughOrdinal !== null ? 'AND +append_ordinal <= ?' : '';
+  const branchParams = (type: string): Array<string | number> => {
+    const p: Array<string | number> = [sessionId, type];
+    if (throughOrdinal !== null) p.push(throughOrdinal);
+    p.push(boundedLimit);
+    return p;
+  };
+  const rows = database.prepare(`
+    SELECT * FROM (
+      SELECT * FROM (
+        SELECT *
+        FROM timeline_projection_events
+        WHERE session_id = ?
+          AND type = ?
+          ${hiddenFilter}
+          ${throughFilter}
+          AND text IS NOT NULL
+          AND trim(text) <> ''
+        ORDER BY ts DESC, append_ordinal DESC
+        LIMIT ?
       )
+      UNION ALL
+      SELECT * FROM (
+        SELECT *
+        FROM timeline_projection_events
+        WHERE session_id = ?
+          AND type = ?
+          ${hiddenFilter}
+          AND +streaming = 0
+          ${throughFilter}
+          AND text IS NOT NULL
+          AND trim(text) <> ''
+        ORDER BY ts DESC, append_ordinal DESC
+        LIMIT ?
+      )
+    )
     ORDER BY ts DESC, append_ordinal DESC
     LIMIT ?
-  `).all(...params, boundedLimit) as Array<Record<string, unknown>>;
-  return { source: 'sqlite', events: rows.reverse().map(rowToEvent) };
+  `).all(...branchParams('user.message'), ...branchParams('assistant.text'), boundedLimit) as Array<Record<string, unknown>>;
+  return {
+    source: 'sqlite',
+    events: rows.reverse().map(rowToEvent),
+    ...(access.staleFileMeta ? { staleFileMeta: access.staleFileMeta } : {}),
+  };
 }
 
-async function handleQueryByTypes(sessionId: string, types: TimelineEventType[], afterTs?: number, afterSeq?: number, epoch?: number, beforeTs?: number, limit = 500): Promise<{ source: 'sqlite'; events: TimelineEvent[] }> {
-  if (!prepareSqliteRead(sessionId)) return { source: 'sqlite', events: [] };
-  if (types.length === 0) return { source: 'sqlite', events: [] };
+async function handleQueryByTypes(
+  sessionId: string,
+  types: TimelineEventType[],
+  afterTs?: number,
+  afterSeq?: number,
+  epoch?: number,
+  beforeTs?: number,
+  limit = 500,
+): Promise<
+  | { source: 'sqlite'; events: TimelineEvent[]; staleFileMeta?: { size: number; mtimeMs: number } }
+  | { source: 'needs_writer' }
+> {
+  const access = prepareReadAccess(sessionId);
+  if (access.route === 'needs_writer') return { source: 'needs_writer' };
+  if (access.route === 'empty') return { source: 'sqlite', events: [] };
+  const uniqueTypes = Array.from(new Set(types));
+  if (uniqueTypes.length === 0) {
+    return {
+      source: 'sqlite',
+      events: [],
+      ...(access.staleFileMeta ? { staleFileMeta: access.staleFileMeta } : {}),
+    };
+  }
   const boundedLimit = Math.max(1, Math.min(limit, 10_000));
-  const placeholders = types.map(() => '?').join(', ');
-  const { sql, params } = buildRangeSql(
-    `SELECT * FROM timeline_projection_events WHERE session_id = ? AND type IN (${placeholders})`,
-    afterTs,
-    afterSeq,
-    epoch,
-    beforeTs,
-  );
-  const rows = ensureDb().prepare(`${sql} ORDER BY ts DESC, append_ordinal DESC LIMIT ?`)
-    .all(...([sessionId, ...types, ...params, boundedLimit] as any[])) as Array<Record<string, unknown>>;
-  return { source: 'sqlite', events: rows.reverse().map(rowToEvent) };
+  const database = ensureDb();
+  let rows: Array<Record<string, unknown>>;
+  if (uniqueTypes.length === 1) {
+    const { sql, params } = buildRangeSql(
+      'SELECT * FROM timeline_projection_events WHERE session_id = ? AND type = ?',
+      afterTs,
+      afterSeq,
+      epoch,
+      beforeTs,
+    );
+    rows = database.prepare(`${sql} ORDER BY ts DESC, append_ordinal DESC LIMIT ?`)
+      .all(...([sessionId, uniqueTypes[0], ...params, boundedLimit] as any[])) as Array<Record<string, unknown>>;
+  } else if (uniqueTypes.length <= QUERY_BY_TYPES_UNION_LIMIT) {
+    const { sql: branchSql, params: branchParams } = buildRangeSql(
+      'SELECT * FROM timeline_projection_events WHERE session_id = ? AND type = ?',
+      afterTs,
+      afterSeq,
+      epoch,
+      beforeTs,
+    );
+    const branches = uniqueTypes
+      .map(() => `SELECT * FROM (${branchSql} ORDER BY ts DESC, append_ordinal DESC LIMIT ?)`)
+      .join(' UNION ALL ');
+    const allParams: unknown[] = [];
+    for (const type of uniqueTypes) {
+      allParams.push(sessionId, type, ...branchParams, boundedLimit);
+    }
+    allParams.push(boundedLimit);
+    rows = database.prepare(`SELECT * FROM (${branches}) ORDER BY ts DESC, append_ordinal DESC LIMIT ?`)
+      .all(...(allParams as any[])) as Array<Record<string, unknown>>;
+  } else {
+    const placeholders = uniqueTypes.map(() => '?').join(', ');
+    const { sql, params } = buildRangeSql(
+      `SELECT * FROM timeline_projection_events WHERE session_id = ? AND type IN (${placeholders})`,
+      afterTs,
+      afterSeq,
+      epoch,
+      beforeTs,
+    );
+    rows = database.prepare(`${sql} ORDER BY ts DESC, append_ordinal DESC LIMIT ?`)
+      .all(...([sessionId, ...uniqueTypes, ...params, boundedLimit] as any[])) as Array<Record<string, unknown>>;
+  }
+  return {
+    source: 'sqlite',
+    events: rows.reverse().map(rowToEvent),
+    ...(access.staleFileMeta ? { staleFileMeta: access.staleFileMeta } : {}),
+  };
 }
 
 async function handlePruneSessionToAuthoritative(sessionId: string, keepLast: number): Promise<boolean> {
   const database = ensureDb();
   const boundedKeep = Math.max(1, keepLast);
-  database.prepare(`
-    DELETE FROM timeline_projection_events
+  const gen = (sessionMutationGenerations.get(sessionId) ?? 0) + 1;
+  sessionMutationGenerations.set(sessionId, gen);
+  const cutoffRow = database.prepare(`
+    SELECT append_ordinal
+    FROM timeline_projection_events
     WHERE session_id = ?
-      AND append_ordinal NOT IN (
-        SELECT append_ordinal
-        FROM timeline_projection_events
-        WHERE session_id = ?
-        ORDER BY append_ordinal DESC
-        LIMIT ?
-      )
-  `).run(sessionId, sessionId, boundedKeep);
+    ORDER BY append_ordinal DESC
+    LIMIT 1 OFFSET ?
+  `).get(sessionId, boundedKeep - 1) as { append_ordinal: number | bigint } | undefined;
+  let totalDeleted = 0;
+  if (cutoffRow) {
+    const minKeepOrdinal = Number(cutoffRow.append_ordinal);
+    while (!retentionStopped && sessionMutationGenerations.get(sessionId) === gen) {
+      let deletedInBatch = 0;
+      runInTransaction(() => {
+        const result = database.prepare(`
+          DELETE FROM timeline_projection_events
+          WHERE rowid IN (
+            SELECT rowid
+            FROM timeline_projection_events
+            WHERE session_id = ? AND append_ordinal < ?
+            ORDER BY append_ordinal ASC
+            LIMIT ?
+          )
+        `).run(sessionId, minKeepOrdinal, PRUNE_DELETE_BATCH_SIZE) as { changes?: number | bigint };
+        deletedInBatch = Number(result.changes ?? 0);
+      });
+      totalDeleted += deletedInBatch;
+      if (deletedInBatch < PRUNE_DELETE_BATCH_SIZE) break;
+      await new Promise<void>((resolve) => setImmediate(resolve));
+    }
+  }
+  if (retentionStopped || sessionMutationGenerations.get(sessionId) !== gen) {
+    return false;
+  }
   const meta = readSessionMeta(sessionId);
   if (meta) {
     const fileMeta = currentFileMeta(sessionId);
@@ -1052,10 +1328,12 @@ async function handlePruneSessionToAuthoritative(sessionId: string, keepLast: nu
       lastRebuiltAt: meta.lastRebuiltAt,
     });
   }
-  writesSinceCheckpoint += 1;
-  const vac = maybeIncrementalVacuum(database);
-  if (vac.needsMaintenance || estimateWalFrames(database) > SMALL_WAL_CHECKPOINT_MAX_FRAMES) {
-    scheduleDeferredMaintenanceFromForeground();
+  if (totalDeleted > 0) {
+    writesSinceCheckpoint += 1;
+    const vac = maybeIncrementalVacuum(database);
+    if (vac.needsMaintenance || estimateWalFrames(database) > SMALL_WAL_CHECKPOINT_MAX_FRAMES) {
+      scheduleDeferredMaintenanceFromForeground();
+    }
   }
   return true;
 }
@@ -1073,9 +1351,18 @@ async function handleDeleteSession(sessionId: string): Promise<boolean> {
 
 async function handleCheckpointIfNeeded(): Promise<boolean> {
   const database = ensureDb();
-  if (writesSinceCheckpoint > 0 || estimateWalFrames(database) > 0) {
-    writesSinceCheckpoint = 0;
-    database.exec('PRAGMA wal_checkpoint(TRUNCATE);');
+  const walFrames = estimateWalFrames(database);
+  if (writesSinceCheckpoint <= 0 && walFrames <= 0) {
+    return true;
+  }
+  writesSinceCheckpoint = 0;
+  if (walFrames <= SMALL_WAL_CHECKPOINT_MAX_FRAMES) {
+    const res = runNonBlockingCheckpoint(database);
+    if (res.completed) return true;
+  }
+  const ckpt = await runLargeWalCheckpoint();
+  if (ckpt.busy) {
+    scheduleDeferredMaintenanceFromForeground();
   }
   return true;
 }
@@ -1320,6 +1607,16 @@ async function handleShutdown(): Promise<true> {
 }
 
 async function handleRequest(message: WorkerRequest): Promise<unknown> {
+  if (
+    isReadOnlyWorker
+    && message.type !== 'queryHistory'
+    && message.type !== 'queryLatest'
+    && message.type !== 'queryCompletedTextTail'
+    && message.type !== 'queryByTypes'
+    && message.type !== 'shutdown'
+  ) {
+    throw new Error(`Timeline projection read worker cannot handle ${message.type}`);
+  }
   switch (message.type) {
     case 'recordAppendedEvent':
       return handleRecordAppendedEvent(message.payload.event);
@@ -1331,6 +1628,8 @@ async function handleRequest(message: WorkerRequest): Promise<unknown> {
       return handleQueryCompletedTextTail(message.payload.sessionId, message.payload.limit, message.payload.options);
     case 'queryByTypes':
       return handleQueryByTypes(message.payload.sessionId, message.payload.types, message.payload.afterTs, message.payload.afterSeq, message.payload.epoch, message.payload.beforeTs, message.payload.limit);
+    case 'syncIfStale':
+      return handleSyncIfStale(message.payload.sessionId, message.payload.expectedSize, message.payload.expectedMtimeMs);
     case 'rebuildSession': {
       const existing = rebuildPromises.get(message.payload.sessionId);
       if (existing) return existing;
@@ -1376,7 +1675,7 @@ parentPort.on('message', async (message: WorkerRequest) => {
 
 // Watch the directory, not the inode: CLI settings are atomically renamed.
 // No cron, poll loop, per-event expiry scan, or separate writer process.
-retentionWatchHandle = retention
+retentionWatchHandle = !isReadOnlyWorker && retention
   ? startRetentionSettingsWatcher({
       configPath: retention.configPath,
       retryMs: retention.retryMs,

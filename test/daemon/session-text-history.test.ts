@@ -6,7 +6,8 @@ import { MCP_TOOL_DISCOVERY_NAME } from '../../shared/mcp-tool-discovery.js';
 import { mcpToolPayload } from '../helpers/mcp-tool-result.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { readSessionTextMessages, readSessionSummaries, readSessionToolEvents, resolveHistorySession, canReadSessionHistory } from '../../src/daemon/session-history.js';
-import { timelineStore } from '../../src/daemon/timeline-store.js';
+import { timelineStore, TimelinePreferredReadError } from '../../src/daemon/timeline-store.js';
+import { TIMELINE_HISTORY_ERROR_REASONS } from '../../shared/timeline-history-errors.js';
 import { createMemoryMcpToolHandlers } from '../../src/daemon/memory-mcp-tools.js';
 import { MEMORY_MCP_TOOL_NAMES as N } from '../../shared/memory-mcp-contracts.js';
 import { MEMORY_MCP_DAEMON_TOOL_NAMES } from '../../shared/memory-mcp-daemon-rpc.js';
@@ -182,5 +183,23 @@ describe('explicit local session history within one main-session tree', () => {
     expect(result[0]).toMatchObject({ toolCallId: 'large-call', truncated: true });
     expect(result.reduce((sum, item) => sum + item.payload.length, 0)).toBeLessThanOrEqual(SESSION_TEXT_HISTORY_MAX_CHARS);
     for (const limit of [0, -1, 201, 1.5]) await expect(readSessionToolEvents(child.name, limit)).rejects.toThrow();
+  });
+  it('retries transient PROJECTION_BUSY on readSessionTextMessages and readSessionToolEvents', async () => {
+    const busyErr = new TimelinePreferredReadError(TIMELINE_HISTORY_ERROR_REASONS.PROJECTION_BUSY);
+    const readTail = vi.spyOn(timelineStore, 'readCompletedTextTail')
+      .mockRejectedValueOnce(busyErr)
+      .mockResolvedValueOnce([event(1, 'recovered text')]);
+    const readTools = vi.spyOn(timelineStore, 'readByTypesPreferred')
+      .mockRejectedValueOnce(busyErr)
+      .mockResolvedValueOnce([event(2, 'tool', 'tool.call', { toolCallId: 'call-retry' })]);
+
+    await expect(readSessionTextMessages(name, 5)).resolves.toEqual([
+      { eventId: 'e-1', role: 'assistant', text: 'recovered text', ts: 1, truncated: false },
+    ]);
+    await expect(readSessionToolEvents(name, 5)).resolves.toEqual([
+      expect.objectContaining({ eventId: 'e-2', toolCallId: 'call-retry' }),
+    ]);
+    expect(readTail).toHaveBeenCalledTimes(2);
+    expect(readTools).toHaveBeenCalledTimes(2);
   });
 });

@@ -1950,7 +1950,12 @@ export async function relaunchSessionWithSettings(
               { ...record, runtime: transportRuntimes.get(record.name) ?? null },
               overrides.identityPrompt,
             )),
-    wantsHandoff ? timelineStore.readPreferred(record.name, { limit: 1 }).catch(() => []) : Promise.resolve([]),
+    wantsHandoff
+      ? timelineStore.readPreferred(record.name, { limit: 1 }).catch((err) => {
+          logger.debug({ err, sessionName: record.name }, 'Cross-vendor handoff cutoff timeline read failed; using live fallback');
+          return [];
+        })
+      : Promise.resolve([]),
   ]);
   assertSessionOwnership();
   const targetIdentityPrompt = enforceIdentityAuthorizationBeforeApply(resolvedIdentity, resolvedIdentity.snapshot);

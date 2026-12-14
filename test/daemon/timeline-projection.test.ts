@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { appendFileSync, mkdirSync, mkdtempSync, rmSync, utimesSync } from 'node:fs';
+import { appendFileSync, mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { createRequire } from 'node:module';
@@ -364,4 +364,70 @@ describe('timeline projection', () => {
     expect(after.lastProjectedAppendOrdinal).toBe(2);
     expect(after.lastRebuiltAt).toBe(before.lastRebuiltAt);
   });
+
+  it('serves reads via isolated read-only worker across tool floods, through fences, and multi-batch prunes', async () => {
+    const { timelineProjection, timelineStore } = await loadModules();
+    const sessionId = 'projection_isolated_reader_and_prune';
+    const timelineFile = timelineStore.filePath(sessionId);
+    mkdirSync(join(tempHome!, '.imcodes', 'timeline'), { recursive: true });
+
+    const lines: string[] = [];
+    for (let i = 1; i <= 50; i += 1) {
+      const ev = makeEvent(
+        sessionId,
+        i,
+        i % 2 === 0 ? 'assistant.text' : 'user.message',
+        { text: `msg-${i}`, streaming: false },
+        10_000 + i,
+      );
+      if (i === 50) ev.hidden = true;
+      lines.push(JSON.stringify(ev));
+    }
+    for (let i = 51; i <= 6_200; i += 1) {
+      lines.push(JSON.stringify(makeEvent(
+        sessionId,
+        i,
+        'tool.result',
+        { text: `tool-${i}`, toolCallId: `c-${i}` },
+        20_000 + i,
+      )));
+    }
+    writeFileSync(timelineFile, `${lines.join('\n')}\n`);
+
+    expect(await timelineProjection.rebuildSession(sessionId)).toBe(true);
+
+    // Warm read-only worker and verify read-after-write + UNION ALL multi-type + completed tail
+    const initialHistory = await timelineStore.readPreferred(sessionId, { limit: 10 });
+    expect(initialHistory.map((e) => e.seq)).toEqual([6191, 6192, 6193, 6194, 6195, 6196, 6197, 6198, 6199, 6200]);
+
+    const completedVisible = await timelineStore.readCompletedTextTail(sessionId, 5, { visibleOnly: true });
+    expect(completedVisible.map((e) => e.seq)).toEqual([45, 46, 47, 48, 49]);
+
+    const completedThrough = await timelineStore.readCompletedTextTail(sessionId, 3, {
+      visibleOnly: true,
+      through: { epoch: 1, seq: 47, ts: 10_047 },
+    });
+    expect(completedThrough.map((e) => e.seq)).toEqual([45, 46, 47]);
+
+    const byTypes = await timelineStore.readByTypesPreferred(sessionId, ['user.message', 'assistant.text', 'ask.question'], { limit: 4 });
+    expect(byTypes.map((e) => e.seq)).toEqual([47, 48, 49, 50]);
+
+    // Append a fresh event via recordAppendedEvent and verify immediate read visibility on readWorker
+    const appended = makeEvent(sessionId, 6201, 'assistant.text', { text: 'fresh-reply', streaming: false }, 30_000);
+    appendFileSync(timelineFile, `${JSON.stringify(appended)}\n`);
+    await timelineProjection.recordAppendedEvent(appended);
+    const updatedCompleted = await timelineStore.readCompletedTextTail(sessionId, 2, { visibleOnly: true });
+    expect(updatedCompleted.map((e) => e.seq)).toEqual([49, 6201]);
+
+    // Batched prune (> 5000 rows) retains exact keepLast tail rows
+    await timelineProjection.pruneSessionToAuthoritative(sessionId, 120);
+    const afterPrune = await timelineStore.readPreferred(sessionId, { limit: 500 });
+    expect(afterPrune).toHaveLength(120);
+    expect(afterPrune[0]?.seq).toBe(6082);
+    expect(afterPrune[119]?.seq).toBe(6201);
+    expect(await timelineProjection.getLatest(sessionId)).toMatchObject({ epoch: 1, seq: 6201 });
+
+    await timelineProjection.drain(2000);
+    expect(timelineProjection.getPendingCount()).toBe(0);
+  }, 20_000);
 });

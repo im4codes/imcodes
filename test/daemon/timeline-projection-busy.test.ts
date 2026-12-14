@@ -48,6 +48,26 @@ describe('timeline projection client: saturation is not absence', () => {
     await expect(query).rejects.toBeInstanceOf(TimelineProjectionBusyError);
   }, 15_000);
 
+  it('surfaces queryCompletedTextTail saturation as PROJECTION_BUSY instead of PROJECTION_UNAVAILABLE', async () => {
+    const { timelineProjection, TimelineProjectionBusyError } =
+      await import('../../src/daemon/timeline-projection.js');
+    const { timelineStore, TimelinePreferredReadError } =
+      await import('../../src/daemon/timeline-store.js');
+    const { TIMELINE_HISTORY_ERROR_REASONS } =
+      await import('../../shared/timeline-history-errors.js');
+
+    await expect(
+      timelineProjection.queryCompletedTextTail('deck_saturated_brain', 20, { visibleOnly: true }),
+    ).rejects.toBeInstanceOf(TimelineProjectionBusyError);
+
+    await expect(
+      timelineStore.readCompletedTextTail('deck_saturated_brain', 20, { visibleOnly: true }),
+    ).rejects.toMatchObject({
+      name: TimelinePreferredReadError.name,
+      reason: TIMELINE_HISTORY_ERROR_REASONS.PROJECTION_BUSY,
+    });
+  }, 15_000);
+
   it('still returns null when there is genuinely no worker to ask', async () => {
     // The by-design absence path must survive: with no worker at all there is
     // nothing to wait for, so null (and the main-thread fallback it licenses)

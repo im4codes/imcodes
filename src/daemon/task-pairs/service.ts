@@ -35,6 +35,7 @@ import { SUPERVISION_ID_PREFIXES } from '../../../shared/supervision-durable-ide
 import { timelineEmitter } from '../timeline-emitter.js';
 import type { TimelineEvent } from '../timeline-event.js';
 import { timelineStore } from '../timeline-store.js';
+import { isProjectionBusyError, withProjectionBusyRetry } from '../timeline-projection-retry.js';
 import logger from '../../util/logger.js';
 import {
   TASK_PAIR_GENERIC_TITLE_PLACEHOLDERS,
@@ -826,11 +827,20 @@ export class TaskPairService {
       if (!project || !isTaskPairsAvailable(project)) continue;
       let events: TimelineEvent[];
       try {
-        events = await timelineStore.readCompletedTextTail(session.name, 50);
-      } catch {
+        events = await withProjectionBusyRetry(() => timelineStore.readCompletedTextTail(session.name, 50));
+      } catch (err) {
+        if (isProjectionBusyError(err)) {
+          logger.warn({ err, session: session.name }, 'TaskPairService: skipped terminal marker recovery due to busy timeline projection');
+          continue;
+        }
         // Projection startup can lag daemon startup; the JSONL reader is a
-        // bounded fallback and preserves the same explicit-flag filter.
-        events = timelineStore.read(session.name, { limit: 50 });
+        // bounded fallback only for non-busy projection unavailability.
+        try {
+          events = timelineStore.read(session.name, { limit: 50 });
+        } catch (fallbackErr) {
+          logger.warn({ err: fallbackErr, session: session.name }, 'TaskPairService: terminal marker JSONL fallback failed');
+          continue;
+        }
       }
       for (const event of events) {
         // Only replay a snapshot produced by an earlier daemon epoch. This

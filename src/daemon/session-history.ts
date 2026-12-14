@@ -4,6 +4,7 @@ import { SESSION_HISTORY_TOOL_EVENT_TYPES, SESSION_TEXT_HISTORY_DEFAULT_LIMIT, S
 import { redactSensitiveText } from '../../shared/redact-secrets.js';
 import { isSensitiveKey, isSensitiveValue, REDACTED, scrubSensitiveQueryParams } from '../../shared/logging/redact.js';
 import { timelineStore } from './timeline-store.js';
+import { withProjectionBusyRetry } from './timeline-projection-retry.js';
 import type { SessionRecord } from '../store/session-store.js';
 import type { TimelineTextTailOptions } from './timeline-projection-types.js';
 
@@ -16,7 +17,9 @@ export async function readSessionTextMessages(
   options?: { excludeDaemonNotices?: boolean },
 ): Promise<SessionTextMessage[]> {
   if (!Number.isInteger(limit) || limit < 1 || limit > SESSION_TEXT_HISTORY_MAX_LIMIT) throw new Error(`limit must be 1..${SESSION_TEXT_HISTORY_MAX_LIMIT}`);
-  const events = await timelineStore.readCompletedTextTail(sessionName, limit, { visibleOnly: true, ...(through ? { through } : {}) });
+  const events = await withProjectionBusyRetry(() =>
+    timelineStore.readCompletedTextTail(sessionName, limit, { visibleOnly: true, ...(through ? { through } : {}) }),
+  );
   const budget = Math.floor(SESSION_TEXT_HISTORY_MAX_CHARS / Math.max(1, events.length));
   return events.filter((event) => event.type === 'user.message' || (event.type === 'assistant.text' && event.payload.streaming !== true))
     .filter((event) => event.hidden !== true && event.payload.hidden !== true)
@@ -102,7 +105,9 @@ export async function readSessionToolEvents(
   redact = false,
 ) {
   if (!Number.isInteger(limit) || limit < 1 || limit > SESSION_TEXT_HISTORY_MAX_LIMIT) throw new Error(`limit must be 1..${SESSION_TEXT_HISTORY_MAX_LIMIT}`);
-  const events = (await timelineStore.readByTypesPreferred(sessionName, [...SESSION_HISTORY_TOOL_EVENT_TYPES], { limit }))
+  const events = (await withProjectionBusyRetry(() =>
+    timelineStore.readByTypesPreferred(sessionName, [...SESSION_HISTORY_TOOL_EVENT_TYPES], { limit }),
+  ))
     .filter((event) => (SESSION_HISTORY_TOOL_EVENT_TYPES as readonly string[]).includes(event.type)
       && event.hidden !== true && event.payload.hidden !== true);
   const budget = Math.floor(SESSION_TEXT_HISTORY_MAX_CHARS / Math.max(1, events.length));

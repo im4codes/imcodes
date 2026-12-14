@@ -50,8 +50,8 @@ describe('timeline projection worker contract', () => {
     } catch (err) {
       if (!firstError) firstError = err;
     } finally {
-      vi.useRealTimers();
       vi.restoreAllMocks();
+      vi.useRealTimers();
       vi.resetModules();
       vi.unmock('node:os');
       vi.unmock('node:worker_threads');
@@ -932,4 +932,82 @@ describe('timeline projection worker contract', () => {
       workerMod.setMaintenanceWorkerFactoryForTests(null);
     }
   });
+
+  it('defers maybeCheckpoint on large WAL instead of running synchronous blocking TRUNCATE after 256 appends', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] });
+    const { request, workerMod, dbPath } = await loadWorker();
+    expect((await request({ id: 'init-ckpt', type: 'queryHistory', payload: { sessionId: 'none', limit: 1 } })).ok).toBe(true);
+
+    const timelineDir = join(tempHome!, '.imcodes', 'timeline');
+    mkdirSync(timelineDir, { recursive: true });
+    const sessionId = 's_large_wal_append';
+    const bigText = 'wal-backlog-'.repeat(220);
+
+    // Seed an active WAL exceeding SMALL_WAL_CHECKPOINT_MAX_FRAMES (512 frames) while holding a snapshot lock
+    const reader = new DatabaseSync(dbPath, { readOnly: true });
+    reader.exec('BEGIN; SELECT COUNT(*) FROM timeline_projection_sessions;');
+
+    const seeder = new DatabaseSync(dbPath);
+    seeder.exec('PRAGMA wal_autocheckpoint = 0;');
+    const insert = seeder.prepare(`INSERT INTO timeline_projection_events
+      (session_id, append_ordinal, event_id, ts, seq, epoch, type, source, confidence, text, payload_json, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, 1, 'assistant.text', 'daemon', 'high', ?, ?, ?, ?)`);
+    seeder.prepare(`INSERT INTO timeline_projection_sessions VALUES (?, 1500, 0, 0, 1, 'ready', NULL)`).run(sessionId);
+    seeder.exec('BEGIN');
+    for (let i = 1; i <= 1500; i += 1) {
+      insert.run(sessionId, i, `lw-${i}`, i, i, bigText, JSON.stringify({ text: bigText }), i, i);
+    }
+    seeder.exec('COMMIT');
+    seeder.close();
+
+    // Update source file metadata so 256 recordAppendedEvent calls follow the fast insert path
+    const seedLines = Array.from({ length: 1500 }, (_, idx) =>
+      JSON.stringify(makeEvent(sessionId, idx + 1, 'assistant.text', { text: bigText, streaming: false }, idx + 1)),
+    );
+    const jsonlPath = join(timelineDir, `${sessionId}.jsonl`);
+    writeFileSync(jsonlPath, `${seedLines.join('\n')}\n`);
+    const initialStat = statSync(jsonlPath);
+    const metaUpdater = new DatabaseSync(dbPath);
+    metaUpdater.prepare(`UPDATE timeline_projection_sessions SET source_file_size_bytes = ?, source_file_mtime_ms = ? WHERE session_id = ?`)
+      .run(initialStat.size, Math.trunc(initialStat.mtimeMs), sessionId);
+    metaUpdater.close();
+
+    let maintenanceTriggered = 0;
+    workerMod.setMaintenanceWorkerFactoryForTests(() => {
+      maintenanceTriggered += 1;
+      const w = new EventEmitter() as EventEmitter & { unref: () => void; terminate: () => Promise<number> };
+      w.unref = vi.fn();
+      w.terminate = vi.fn(async () => 0);
+      queueMicrotask(() => {
+        // Release reader before worker finishes so test verifies clean deferred trigger
+        w.emit('message', { ok: true, busy: false });
+        w.emit('exit', 0);
+      });
+      return w as unknown as import('node:worker_threads').Worker;
+    });
+
+    try {
+      const startMs = Date.now();
+      for (let i = 1501; i <= 1756; i += 1) {
+        const ev = makeEvent(sessionId, i, 'assistant.text', { text: 'append-fast', streaming: false }, i);
+        appendFileSync(jsonlPath, `${JSON.stringify(ev)}\n`);
+        const res = await request({ id: `app-${i}`, type: 'recordAppendedEvent', payload: { event: ev } });
+        expect(res.ok).toBe(true);
+      }
+      // Even with an open reader holding the WAL snapshot, 256th append must NOT block 5000ms on synchronous TRUNCATE
+      expect(Date.now() - startMs).toBeLessThan(4_000);
+      expect(vi.getTimerCount()).toBe(1);
+
+      reader.exec('COMMIT;');
+      reader.close();
+
+      await vi.advanceTimersToNextTimerAsync();
+      expect(maintenanceTriggered).toBe(1);
+    } finally {
+      try { reader.close(); } catch { /* ignore */ }
+      workerMod.setMaintenanceWorkerFactoryForTests(null);
+      await request({ id: 'sd-large-wal-append', type: 'shutdown', payload: {} });
+      expect(vi.getTimerCount()).toBe(0);
+    }
+  }, 20_000);
 });

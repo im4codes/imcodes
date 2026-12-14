@@ -33,11 +33,17 @@ export interface TimelineProjectionQuery {
 export interface TimelineProjectionQueryResult {
   source: 'sqlite';
   events: TimelineEvent[];
+  staleFileMeta?: { size: number; mtimeMs: number };
 }
 
 export interface TimelineProjectionCompletedText {
   source: 'sqlite';
   events: TimelineEvent[];
+  staleFileMeta?: { size: number; mtimeMs: number };
+}
+
+export interface TimelineProjectionNeedsWriterResult {
+  source: 'needs_writer';
 }
 
 export interface ProjectionWorkerRequestMap {
@@ -46,6 +52,7 @@ export interface ProjectionWorkerRequestMap {
   queryByTypes: Required<Pick<TimelineProjectionQuery, 'sessionId' | 'types'>> & Omit<TimelineProjectionQuery, 'types'>;
   queryCompletedTextTail: { sessionId: string; limit?: number; options?: TimelineTextTailOptions };
   queryLatest: { sessionId: string };
+  syncIfStale: { sessionId: string; expectedSize: number; expectedMtimeMs: number };
   rebuildSession: { sessionId: string };
   pruneSessionToAuthoritative: { sessionId: string; keepLast: number };
   deleteSession: { sessionId: string };
@@ -56,10 +63,11 @@ export interface ProjectionWorkerRequestMap {
 
 export interface ProjectionWorkerResponseMap {
   recordAppendedEvent: boolean;
-  queryHistory: TimelineProjectionQueryResult;
-  queryByTypes: TimelineProjectionQueryResult;
-  queryCompletedTextTail: TimelineProjectionCompletedText;
-  queryLatest: { epoch: number; seq: number } | null;
+  queryHistory: TimelineProjectionQueryResult | TimelineProjectionNeedsWriterResult;
+  queryByTypes: TimelineProjectionQueryResult | TimelineProjectionNeedsWriterResult;
+  queryCompletedTextTail: TimelineProjectionCompletedText | TimelineProjectionNeedsWriterResult;
+  queryLatest: { epoch: number; seq: number } | TimelineProjectionNeedsWriterResult | null;
+  syncIfStale: boolean;
   rebuildSession: boolean;
   pruneSessionToAuthoritative: boolean;
   deleteSession: boolean;

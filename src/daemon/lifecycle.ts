@@ -296,7 +296,9 @@ export async function getLastAssistantText(sessionName: string): Promise<string 
   try {
     const events = await timelineStore.readByTypesPreferred(sessionName, ['assistant.text'], { limit: 100 });
     return latestAssistantTextFromEvents(events);
-  } catch { /* ignore */ }
+  } catch (err) {
+    logger.debug({ err, sessionName }, 'getLastAssistantText: timeline projection read degraded');
+  }
   return undefined;
 }
 

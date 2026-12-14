@@ -5,7 +5,8 @@ import { timelineEmitter } from '../../../src/daemon/timeline-emitter.js';
 import { TaskPairStore, setTaskPairStoreForTests, getTaskPairStore } from '../../../src/daemon/task-pairs/store.js';
 import { resetTaskPairFocusForTests, setTaskPairDeliveryDepsForTests, taskPairFocusOf } from '../../../src/daemon/task-pairs/delivery.js';
 import { resetTaskPairTerminalStreamRecoveryForTests, TaskPairService, type TaskPairScheduler } from '../../../src/daemon/task-pairs/service.js';
-import { timelineStore } from '../../../src/daemon/timeline-store.js';
+import { timelineStore, TimelinePreferredReadError } from '../../../src/daemon/timeline-store.js';
+import { TIMELINE_HISTORY_ERROR_REASONS } from '../../../shared/timeline-history-errors.js';
 import { resolveTaskPairEngine, resolveTaskPairEngineState, resolveTaskPairMaxConcurrency } from '../../../src/daemon/task-pairs/engine.js';
 import { normalizeSessionSupervisionSnapshot } from '../../../shared/supervision-config.js';
 import { dispatchSendMessage, clearSendIdempotencyCacheForTests } from '../../../src/daemon/send-tool.js';
@@ -867,6 +868,50 @@ describe('task-pair marker ingestion', () => {
     await service.waitForIdle();
     expect(getTaskPairStore().listEvents(PROJECT, 'TRECOVER')).toHaveLength(eventCount);
     readTail.mockRestore();
+  });
+
+  it('retries transient PROJECTION_BUSY once on terminal marker recovery without falling back to JSONL', async () => {
+    await service.dispose();
+    const marker = `<!-- IMCODES_TASK DISPATCH TBUSYOK executor=${EXEC} auditor=${AUD} -->`;
+    const readJsonl = vi.spyOn(timelineStore, 'read');
+    let brainAttempts = 0;
+    const readTail = vi.spyOn(timelineStore, 'readCompletedTextTail').mockImplementation(async (sessionId) => {
+      if (sessionId !== BRAIN) return [];
+      brainAttempts += 1;
+      if (brainAttempts === 1) {
+        throw new TimelinePreferredReadError(TIMELINE_HISTORY_ERROR_REASONS.PROJECTION_BUSY);
+      }
+      return [{
+        eventId: 'transport:restarted:busy-ok', sessionId: BRAIN, ts: Date.now(), seq: 1,
+        epoch: timelineEmitter.epoch - 1, source: 'daemon', confidence: 'high', type: 'assistant.text',
+        payload: { text: marker, streaming: false, memoryExcluded: true, [TASK_PAIR_TERMINAL_FLUSH_FIELD]: true },
+      }];
+    });
+    resetTaskPairTerminalStreamRecoveryForTests();
+    service = new TaskPairService();
+    service.init();
+    await service.waitForIdle();
+    expect(pair('TBUSYOK')).toMatchObject({ executor: EXEC, auditor: AUD });
+    expect(brainAttempts).toBe(2);
+    expect(readJsonl).not.toHaveBeenCalled();
+    readTail.mockRestore();
+    readJsonl.mockRestore();
+  });
+
+  it('skips terminal marker recovery cleanly without JSONL fallback when PROJECTION_BUSY persists', async () => {
+    await service.dispose();
+    const readJsonl = vi.spyOn(timelineStore, 'read');
+    const readTail = vi.spyOn(timelineStore, 'readCompletedTextTail')
+      .mockRejectedValue(new TimelinePreferredReadError(TIMELINE_HISTORY_ERROR_REASONS.PROJECTION_BUSY));
+    resetTaskPairTerminalStreamRecoveryForTests();
+    service = new TaskPairService();
+    service.init();
+    await expect(service.waitForIdle()).resolves.toBeUndefined();
+    const brainCalls = readTail.mock.calls.filter(([sessionId]) => sessionId === BRAIN);
+    expect(brainCalls).toHaveLength(3);
+    expect(readJsonl).not.toHaveBeenCalled();
+    readTail.mockRestore();
+    readJsonl.mockRestore();
   });
 
   it('keeps the turn flowing when the store fails', async () => {

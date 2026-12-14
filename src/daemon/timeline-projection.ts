@@ -13,7 +13,10 @@ import type {
   ProjectionWorkerRequestMap,
   ProjectionWorkerRequestType,
   ProjectionWorkerResponse,
+  TimelineProjectionCompletedText,
+  TimelineProjectionNeedsWriterResult,
   TimelineProjectionQuery,
+  TimelineProjectionQueryResult,
   TimelineTextTailOptions,
 } from './timeline-projection-types.js';
 
@@ -71,27 +74,43 @@ export class TimelineProjectionBusyError extends Error {
   }
 }
 
-export function buildProjectionWorkerData(env: NodeJS.ProcessEnv = process.env): {
+export function buildProjectionWorkerData(
+  env: NodeJS.ProcessEnv = process.env,
+  options?: { readOnly?: boolean },
+): {
   dbPath: string;
   stateDir: string;
   retention: (typeof HISTORY_RETENTION & { configPath: string }) | undefined;
+  readOnly?: boolean;
 } {
+  const readOnly = Boolean(options?.readOnly);
   return {
     dbPath: getProjectionDbPath(),
     stateDir: resolveImcodesHome(),
-    // Skip background settings dir watcher in test runners so idle projection workers do not burn Linux inotify instances.
-    retention: isUnderTestRunner(env) ? undefined : { ...HISTORY_RETENTION, configPath: historyRetentionPath() },
+    // Skip background settings dir watcher in test runners and read-only query workers.
+    retention: readOnly || isUnderTestRunner(env) ? undefined : { ...HISTORY_RETENTION, configPath: historyRetentionPath() },
+    ...(readOnly ? { readOnly: true } : {}),
   };
+}
+
+type WorkerRole = 'writer' | 'reader';
+
+interface PendingWorkerRequest {
+  resolve: (value: unknown) => void;
+  reject: (error: Error) => void;
+  timer?: NodeJS.Timeout;
+}
+
+function isNeedsWriterResult(value: unknown): value is TimelineProjectionNeedsWriterResult {
+  return Boolean(value && typeof value === 'object' && (value as { source?: unknown }).source === 'needs_writer');
 }
 
 class TimelineProjectionClient {
   private worker: Worker | null = null;
+  private readWorker: Worker | null = null;
   private nextId = 1;
-  private readonly pending = new Map<number, {
-    resolve: (value: unknown) => void;
-    reject: (error: Error) => void;
-    timer?: NodeJS.Timeout;
-  }>();
+  private readonly pending = new Map<number, PendingWorkerRequest>();
+  private readonly readPending = new Map<number, PendingWorkerRequest>();
   // Self-heal instead of permanent disable. A worker crash / abnormal exit
   // starts an exponential cooldown (cooldownUntil); the next request after it
   // elapses lazily respawns the worker. Previously a single crash set a
@@ -101,14 +120,45 @@ class TimelineProjectionClient {
   // that JSONL is no longer a read fallback.
   private consecutiveFailures = 0;
   private cooldownUntil = 0;
+  private readConsecutiveFailures = 0;
+  private readCooldownUntil = 0;
+  private writerSchemaReady = false;
   private retentionStarted = false;
   private retentionRespawn?: NodeJS.Timeout;
 
-  private ensureWorker(): Worker | null {
-    if (this.worker) return this.worker;
+  private getRoleWorker(role: WorkerRole): Worker | null {
+    return role === 'writer' ? this.worker : this.readWorker;
+  }
+
+  private setRoleWorker(role: WorkerRole, worker: Worker | null): void {
+    if (role === 'writer') this.worker = worker;
+    else this.readWorker = worker;
+  }
+
+  private getRolePending(role: WorkerRole): Map<number, PendingWorkerRequest> {
+    return role === 'writer' ? this.pending : this.readPending;
+  }
+
+  private getRoleCooldownUntil(role: WorkerRole): number {
+    return role === 'writer' ? this.cooldownUntil : this.readCooldownUntil;
+  }
+
+  private resetRoleCooldown(role: WorkerRole): void {
+    if (role === 'writer') {
+      this.consecutiveFailures = 0;
+      this.cooldownUntil = 0;
+    } else {
+      this.readConsecutiveFailures = 0;
+      this.readCooldownUntil = 0;
+    }
+  }
+
+  private ensureWorker(role: WorkerRole = 'writer'): Worker | null {
+    const existing = this.getRoleWorker(role);
+    if (existing) return existing;
     // Still cooling down from a recent crash — fail fast without respawning so
     // we don't hot-loop spawning workers against a persistent fault.
-    if (this.cooldownUntil > Date.now()) return null;
+    if (this.getRoleCooldownUntil(role) > Date.now()) return null;
     try {
       // Suppress the node:sqlite ExperimentalWarning at the worker boundary
       // (it fires on first node:sqlite load in every worker thread and floods
@@ -118,67 +168,78 @@ class TimelineProjectionClient {
       // SQLite workers can emit, so disabling the type here is safe.
       const worker = spawnWorkerWithSafeExecArgv(
         getWorkerModuleUrl(),
-        { workerData: buildProjectionWorkerData() },
+        { workerData: buildProjectionWorkerData(process.env, { readOnly: role === 'reader' }) },
         ['--disable-warning=ExperimentalWarning'],
       );
       worker.unref();
-      worker.on('message', (message: ProjectionWorkerResponse) => this.handleWorkerMessage(message));
+      worker.on('message', (message: ProjectionWorkerResponse) => this.handleWorkerMessage(role, message));
       worker.on('error', (err) => {
-        if (this.worker !== worker) return;
-        logger.warn({ err }, 'TimelineProjection: worker failed');
-        this.failAllPending(err instanceof Error ? err : new Error(String(err)));
-        this.worker = null;
-        this.scheduleWorkerCooldown();
+        if (this.getRoleWorker(role) !== worker) return;
+        logger.warn({ err, role }, 'TimelineProjection: worker failed');
+        this.failAllPending(role, err instanceof Error ? err : new Error(String(err)));
+        this.setRoleWorker(role, null);
+        this.scheduleWorkerCooldown(role);
       });
       worker.on('exit', (code) => {
-        if (this.worker !== worker) return;
+        if (this.getRoleWorker(role) !== worker) return;
         if (code !== 0) {
-          logger.warn({ code }, 'TimelineProjection: worker exited unexpectedly');
+          logger.warn({ code, role }, 'TimelineProjection: worker exited unexpectedly');
         }
-        this.failAllPending(new Error(`timeline_projection_worker_exit:${code}`));
-        this.worker = null;
-        if (code !== 0) this.scheduleWorkerCooldown();
+        this.failAllPending(role, new Error(`timeline_projection_worker_exit:${code}`));
+        this.setRoleWorker(role, null);
+        if (code !== 0) this.scheduleWorkerCooldown(role);
       });
-      this.worker = worker;
+      this.setRoleWorker(role, worker);
       return worker;
     } catch (err) {
-      logger.warn({ err }, 'TimelineProjection: failed to start worker');
-      this.scheduleWorkerCooldown();
+      logger.warn({ err, role }, 'TimelineProjection: failed to start worker');
+      this.scheduleWorkerCooldown(role);
       return null;
     }
   }
 
   /** Start (or extend) the respawn cooldown after a worker fault. */
-  private scheduleWorkerCooldown(): void {
-    this.consecutiveFailures += 1;
+  private scheduleWorkerCooldown(role: WorkerRole = 'writer'): void {
+    const failures = role === 'writer'
+      ? (this.consecutiveFailures += 1)
+      : (this.readConsecutiveFailures += 1);
     const backoff = Math.min(
       WORKER_RESPAWN_MAX_BACKOFF_MS,
-      WORKER_RESPAWN_BASE_BACKOFF_MS * 2 ** (this.consecutiveFailures - 1),
+      WORKER_RESPAWN_BASE_BACKOFF_MS * 2 ** (failures - 1),
     );
-    this.cooldownUntil = Date.now() + backoff;
-    if (this.retentionStarted) {
-      clearTimeout(this.retentionRespawn);
-      this.retentionRespawn = setTimeout(() => this.ensureWorker(), backoff + 1);
-      this.retentionRespawn.unref();
+    const until = Date.now() + backoff;
+    if (role === 'writer') {
+      this.cooldownUntil = until;
+      if (this.retentionStarted) {
+        clearTimeout(this.retentionRespawn);
+        this.retentionRespawn = setTimeout(() => this.ensureWorker('writer'), backoff + 1);
+        this.retentionRespawn.unref();
+      }
+    } else {
+      this.readCooldownUntil = until;
     }
   }
 
-  private handleWorkerMessage(message: ProjectionWorkerResponse): void {
+  private handleWorkerMessage(role: WorkerRole, message: ProjectionWorkerResponse): void {
     // A response of any kind proves the (possibly just-respawned) worker is
     // alive again — clear the crash backoff so future faults start fresh.
-    this.consecutiveFailures = 0;
-    this.cooldownUntil = 0;
-    const pending = this.pending.get(message.id);
+    this.resetRoleCooldown(role);
+    if (role === 'writer' && message.ok) {
+      this.writerSchemaReady = true;
+    }
+    const pendingMap = this.getRolePending(role);
+    const pending = pendingMap.get(message.id);
     if (!pending) return;
-    this.pending.delete(message.id);
+    pendingMap.delete(message.id);
     if (pending.timer) clearTimeout(pending.timer);
     if (message.ok) pending.resolve(message.result);
     else pending.reject(new Error(message.error));
   }
 
-  private failAllPending(err: Error): void {
-    for (const [id, pending] of this.pending) {
-      this.pending.delete(id);
+  private failAllPending(role: WorkerRole, err: Error): void {
+    const pendingMap = this.getRolePending(role);
+    for (const [id, pending] of pendingMap) {
+      pendingMap.delete(id);
       if (pending.timer) clearTimeout(pending.timer);
       pending.reject(err);
     }
@@ -189,25 +250,78 @@ class TimelineProjectionClient {
     return err instanceof Error && TIMELINE_PROJECTION_TIMEOUT.test(err.message);
   }
 
-  private request<T, TOp extends ProjectionWorkerRequestType>(type: TOp, payload: ProjectionWorkerRequestMap[TOp], timeoutMs: number): Promise<T> {
-    const worker = this.ensureWorker();
+  private request<T, TOp extends ProjectionWorkerRequestType>(
+    type: TOp,
+    payload: ProjectionWorkerRequestMap[TOp],
+    timeoutMs: number,
+    role: WorkerRole = 'writer',
+  ): Promise<T> {
+    const worker = this.ensureWorker(role);
     if (!worker) return Promise.reject(new Error('timeline_projection_unavailable'));
+    const pendingMap = this.getRolePending(role);
     const id = this.nextId++;
     return new Promise<T>((resolve, reject) => {
       const timer = timeoutMs > 0 ? setTimeout(() => {
-        this.pending.delete(id);
+        pendingMap.delete(id);
         reject(new Error(`timeline_projection_timeout:${type}`));
       }, timeoutMs) : undefined;
-      this.pending.set(id, { resolve: resolve as (value: unknown) => void, reject, timer });
+      pendingMap.set(id, { resolve: resolve as (value: unknown) => void, reject, timer });
       const request: ProjectionWorkerEnvelope<TOp> = { id, type, payload };
       worker.postMessage(request);
     });
   }
 
+  private scheduleBackgroundSyncIfStale(
+    sessionId: string,
+    staleFileMeta: { size: number; mtimeMs: number } | undefined,
+  ): void {
+    if (!staleFileMeta) return;
+    void this.request(
+      'syncIfStale',
+      { sessionId, expectedSize: staleFileMeta.size, expectedMtimeMs: staleFileMeta.mtimeMs },
+      DEFAULT_WRITE_TIMEOUT_MS,
+      'writer',
+    ).catch((err) => {
+      logger.debug({ err, sessionId }, 'TimelineProjection: background syncIfStale failed');
+    });
+  }
+
+  private async executeRead<
+    TResult,
+    TOp extends 'queryHistory' | 'queryByTypes' | 'queryCompletedTextTail' | 'queryLatest',
+  >(type: TOp, payload: ProjectionWorkerRequestMap[TOp]): Promise<TResult> {
+    if (this.writerSchemaReady) {
+      try {
+        const readResult = await this.request<TResult | { source: 'needs_writer' }, TOp>(
+          type,
+          payload,
+          DEFAULT_QUERY_TIMEOUT_MS,
+          'reader',
+        );
+        if (!isNeedsWriterResult(readResult)) {
+          return readResult;
+        }
+      } catch (err) {
+        if (this.isTransientRequestFailure(err)) {
+          throw new TimelineProjectionBusyError();
+        }
+        logger.debug({ err, type, sessionId: payload.sessionId }, 'TimelineProjection: read worker fell back to writer');
+      }
+    }
+    try {
+      return await this.request<TResult, TOp>(type, payload, DEFAULT_QUERY_TIMEOUT_MS, 'writer');
+    } catch (err) {
+      if (this.isTransientRequestFailure(err)) {
+        throw new TimelineProjectionBusyError();
+      }
+      throw err;
+    }
+  }
+
   /** Own the daily scheduler in the existing writer, including when no chat is active. */
   startRetention(): void {
     this.retentionStarted = true;
-    this.ensureWorker();
+    this.ensureWorker('writer');
   }
 
   async recordAppendedEvent(event: TimelineEvent): Promise<void> {
@@ -218,14 +332,12 @@ class TimelineProjectionClient {
 
   async queryHistory(query: ProjectionWorkerRequestMap['queryHistory']): Promise<TimelineEvent[] | null> {
     try {
-      const result = await this.request<{ source: 'sqlite'; events: TimelineEvent[] }, 'queryHistory'>('queryHistory', query, DEFAULT_QUERY_TIMEOUT_MS);
+      const result = await this.executeRead<TimelineProjectionQueryResult, 'queryHistory'>('queryHistory', query);
+      if (isNeedsWriterResult(result)) return null;
+      this.scheduleBackgroundSyncIfStale(query.sessionId, result.staleFileMeta);
       return result.events;
     } catch (err) {
-      if (this.isTransientRequestFailure(err)) {
-        // Surface saturation as itself: returning null would be read as "no
-        // projection", and the caller answers that with main-thread work.
-        throw new TimelineProjectionBusyError();
-      }
+      if (err instanceof TimelineProjectionBusyError) throw err;
       logger.debug({ err, sessionId: query.sessionId }, 'TimelineProjection: queryHistory unavailable');
       return null;
     }
@@ -233,7 +345,9 @@ class TimelineProjectionClient {
 
   async queryLatest(sessionId: string): Promise<TimelineProjectionLatest | null> {
     try {
-      return await this.request<TimelineProjectionLatest | null, 'queryLatest'>('queryLatest', { sessionId }, DEFAULT_QUERY_TIMEOUT_MS);
+      const result = await this.executeRead<TimelineProjectionLatest | null, 'queryLatest'>('queryLatest', { sessionId });
+      if (isNeedsWriterResult(result)) return null;
+      return result;
     } catch (err) {
       logger.debug({ err, sessionId }, 'TimelineProjection: queryLatest unavailable');
       return null;
@@ -246,9 +360,15 @@ class TimelineProjectionClient {
 
   async queryCompletedTextTail(sessionId: string, limit = 50, options?: TimelineTextTailOptions): Promise<TimelineEvent[] | null> {
     try {
-      const result = await this.request<{ source: 'sqlite'; events: TimelineEvent[] }, 'queryCompletedTextTail'>('queryCompletedTextTail', { sessionId, limit, ...(options ? { options } : {}) }, DEFAULT_QUERY_TIMEOUT_MS);
+      const result = await this.executeRead<TimelineProjectionCompletedText, 'queryCompletedTextTail'>(
+        'queryCompletedTextTail',
+        { sessionId, limit, ...(options ? { options } : {}) },
+      );
+      if (isNeedsWriterResult(result)) return null;
+      this.scheduleBackgroundSyncIfStale(sessionId, result.staleFileMeta);
       return result.events;
     } catch (err) {
+      if (err instanceof TimelineProjectionBusyError) throw err;
       logger.debug({ err, sessionId }, 'TimelineProjection: queryCompletedTextTail unavailable');
       return null;
     }
@@ -256,14 +376,12 @@ class TimelineProjectionClient {
 
   async queryByTypes(query: ProjectionWorkerRequestMap['queryByTypes']): Promise<TimelineEvent[] | null> {
     try {
-      const result = await this.request<{ source: 'sqlite'; events: TimelineEvent[] }, 'queryByTypes'>('queryByTypes', query, DEFAULT_QUERY_TIMEOUT_MS);
+      const result = await this.executeRead<TimelineProjectionQueryResult, 'queryByTypes'>('queryByTypes', query);
+      if (isNeedsWriterResult(result)) return null;
+      this.scheduleBackgroundSyncIfStale(query.sessionId, result.staleFileMeta);
       return result.events;
     } catch (err) {
-      if (this.isTransientRequestFailure(err)) {
-        // Surface saturation as itself: returning null would be read as "no
-        // projection", and the caller answers that with main-thread work.
-        throw new TimelineProjectionBusyError();
-      }
+      if (err instanceof TimelineProjectionBusyError) throw err;
       logger.debug({ err, sessionId: query.sessionId, types: query.types }, 'TimelineProjection: queryByTypes unavailable');
       return null;
     }
@@ -311,14 +429,14 @@ class TimelineProjectionClient {
    * Unlike `shutdown()`, this method does NOT terminate the worker.
    */
   async drain(timeoutMs: number): Promise<void> {
-    if (this.pending.size === 0) return;
+    if (this.getPendingCount() === 0) return;
     const start = Date.now();
-    while (this.pending.size > 0 && Date.now() - start < timeoutMs) {
+    while (this.getPendingCount() > 0 && Date.now() - start < timeoutMs) {
       await new Promise<void>((resolve) => setTimeout(resolve, 10));
     }
-    if (this.pending.size > 0) {
+    if (this.getPendingCount() > 0) {
       logger.warn({
-        pendingCount: this.pending.size,
+        pendingCount: this.getPendingCount(),
         elapsedMs: Date.now() - start,
         timeoutMs,
       }, 'TimelineProjection: drain timed out');
@@ -327,23 +445,31 @@ class TimelineProjectionClient {
 
   /** Current number of in-flight worker requests. */
   getPendingCount(): number {
-    return this.pending.size;
+    return this.pending.size + this.readPending.size;
+  }
+
+  private async shutdownRole(role: WorkerRole): Promise<void> {
+    const worker = this.getRoleWorker(role);
+    this.setRoleWorker(role, null);
+    this.failAllPending(role, new Error('timeline_projection_shutdown'));
+    if (worker) {
+      try {
+        await worker.terminate();
+      } catch (err) {
+        logger.debug({ err, role }, 'TimelineProjection: worker terminate failed');
+      }
+    }
+    this.resetRoleCooldown(role);
   }
 
   async shutdown(): Promise<void> {
     this.retentionStarted = false;
     clearTimeout(this.retentionRespawn);
-    const worker = this.worker;
-    this.worker = null;
-    if (!worker) return;
-    this.failAllPending(new Error('timeline_projection_shutdown'));
-    try {
-      await worker.terminate();
-    } catch (err) {
-      logger.debug({ err }, 'TimelineProjection: worker terminate failed');
-    }
-    this.consecutiveFailures = 0;
-    this.cooldownUntil = 0;
+    this.writerSchemaReady = false;
+    await Promise.all([
+      this.shutdownRole('reader'),
+      this.shutdownRole('writer'),
+    ]);
   }
 }
 

@@ -97,6 +97,7 @@ import {
 } from './transport-relay.js';
 import * as transportRelay from './transport-relay.js';
 import { TimelinePreferredReadError, timelineStore } from './timeline-store.js';
+import { withProjectionBusyRetry } from './timeline-projection-retry.js';
 import { hasAssistantFileReadGrant } from './session-file-read-grants.js';
 import {
   resolveChatFileReference,
@@ -10447,27 +10448,14 @@ async function recoverPersistedAsyncQuestion(
   // after the daemon reconnects/restarts. Bind to the exact persisted session and card,
   // including previous answer echoes and failed tool.result rows. Retry briefly only on
   // transient projection worker contention (`PROJECTION_BUSY`).
-  let history: TimelineEvent[] = [];
-  for (let attempt = 0; ; attempt += 1) {
-    try {
-      history = await timelineStore.readByTypesPreferred(
-        sessionName,
-        ['ask.question', 'tool.call', 'tool.result', 'user.message'],
-        { limit: 5_000 },
-      );
-      break;
-    } catch (err) {
-      const isProjectionBusy = err instanceof TimelinePreferredReadError
-        && err.reason === TIMELINE_HISTORY_ERROR_REASONS.PROJECTION_BUSY;
-      if (!isProjectionBusy || attempt >= retryDelaysMs.length) {
-        throw err;
-      }
-      const delayMs = retryDelaysMs[attempt]!;
-      if (delayMs > 0) {
-        await new Promise((resolveDelay) => setTimeout(resolveDelay, delayMs));
-      }
-    }
-  }
+  const history = await withProjectionBusyRetry(
+    () => timelineStore.readByTypesPreferred(
+      sessionName,
+      ['ask.question', 'tool.call', 'tool.result', 'user.message'],
+      { limit: 5_000 },
+    ),
+    retryDelaysMs,
+  );
   const askQuestionEvent = [...history].reverse().find(event => event.type === 'ask.question'
     && event.payload?.nonBlocking === true && event.payload?.toolUseId === toolUseId);
   const fallbackToolCallEvent = askQuestionEvent
@@ -12630,10 +12618,13 @@ async function resolveAssistantPublishedReadTarget(sessionName: string, rawPath:
   let granted = false;
   try {
     granted = await hasAssistantFileReadGrant(sessionName, rawPath, async () => (
-      await timelineStore.readByTypesPreferred(sessionName, ['assistant.text'], { limit: 5_000 })
+      await withProjectionBusyRetry(() =>
+        timelineStore.readByTypesPreferred(sessionName, ['assistant.text'], { limit: 5_000 }),
+      )
     ));
-  } catch {
+  } catch (err) {
     // Projection/history unavailable must fail closed.
+    logger.debug({ err, sessionName }, 'Assistant file read grant check degraded closed');
     return { granted: false };
   }
   if (!granted) return { granted: false };
