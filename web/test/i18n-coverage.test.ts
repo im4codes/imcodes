@@ -912,7 +912,6 @@ describe('generic i18n coverage guard', () => {
     const usedKeys = new Set<string>();
     for (const relPath of [
       'src/components/MobileServerMenuToolbar.tsx',
-      'src/components/MobileRemoteDesktopMenuList.tsx',
     ]) {
       const content = readFileSync(join(WEB_ROOT, relPath), 'utf8');
       for (const match of content.matchAll(/t\(['"](mobile_menu\.[^'"`]+)['"]/g)) {

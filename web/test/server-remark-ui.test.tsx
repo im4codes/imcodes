@@ -106,7 +106,6 @@ import { ServerList } from '../src/components/ServerList.js';
 import { ServerContextMenu, EditServerRemarkDialog } from '../src/components/ServerContextMenu.js';
 import { ServerIconBar } from '../src/components/ServerIconBar.js';
 import { MobileServerMenuItem } from '../src/components/MobileServerMenuItem.js';
-import { MobileRemoteDesktopMenuList } from '../src/components/MobileRemoteDesktopMenuList.js';
 import { ControlledNodeMachineMenu } from '../src/components/ControlledNodeMachineMenu.js';
 import { AtPicker } from '../src/components/AtPicker.js';
 import { QuickInputPanel } from '../src/components/QuickInputPanel.js';
@@ -170,7 +169,6 @@ describe('server and controlled-node remark UI, CSS, and i18n contracts', () => 
     expect(subtitleRule).toContain('min-width: 0');
 
     expect(css).toContain('.mobile-server-menu-remark {');
-    expect(css).toContain('.mobile-server-menu-remote-remark {');
     expect(css).toContain('.target-machine-row-remark {');
     expect(css).toContain('.controlled-node-quick-remark {');
     expect(css).toContain('.qp-machine-remark {');
@@ -300,7 +298,7 @@ describe('server and controlled-node remark UI, CSS, and i18n contracts', () => 
     expect(onCancel).toHaveBeenCalledTimes(1);
   });
 
-  it('projects remarks through ServerIconBar, MobileServerMenuItem, MobileRemoteDesktopMenuList, and ControlledNodeMachineMenu', () => {
+  it('projects remarks through ServerIconBar, MobileServerMenuItem, and ControlledNodeMachineMenu', () => {
     const unified = projectUnifiedServerList(
       [{ id: 'srv-1', name: 'Prod Box', remark: '生产节点A', status: 'online', lastHeartbeatAt: Date.now(), createdAt: 1 }],
       [],
@@ -326,11 +324,6 @@ describe('server and controlled-node remark UI, CSS, and i18n contracts', () => 
     expect(mobileSub.textContent).toBe('生产节点A');
     expect(mobileSub.getAttribute('title')).toBe('生产节点A');
     expect(mobileSub.classList.contains('server-remark-subtitle')).toBe(true);
-
-    const mobileRd = render(<MobileRemoteDesktopMenuList onSelect={vi.fn()} />);
-    const rdSub = mobileRd.container.querySelector('.mobile-server-menu-remote-remark') as HTMLElement;
-    expect(rdSub.textContent).toBe('训练主力机不要重启');
-    expect(rdSub.getAttribute('title')).toBe('训练主力机不要重启');
 
     const anchor = document.createElement('button');
     document.body.appendChild(anchor);

@@ -169,11 +169,10 @@ import { ExternalDocShareSpace } from './components/DocShareDialog.js';
 import { resetOnlyOfficePrewarm, scheduleOnlyOfficePrewarm } from './onlyoffice-preload.js';
 import { SharedEntriesPanel, type GroupParticipantServerSummary } from './components/SharedEntriesPanel.js';
 import { MobileSharedEntriesMenu } from './components/MobileSharedEntriesMenu.js';
-import { MobileServerMenuToolbar, type MobileServerMenuTab } from './components/MobileServerMenuToolbar.js';
+import { MobileServerMenuToolbar } from './components/MobileServerMenuToolbar.js';
 import { MobileServerMenuItem } from './components/MobileServerMenuItem.js';
 import { QrScannerDialog } from './components/QrScannerDialog.js';
 import { QrAuthConfirmModal } from './components/QrAuthConfirmModal.js';
-import { MobileRemoteDesktopMenuList } from './components/MobileRemoteDesktopMenuList.js';
 import { SharedStateIndicator } from './components/SharedStateIndicator.js';
 import { ServerLatencyIndicator } from './components/ServerLatencyIndicator.js';
 import {
@@ -2030,7 +2029,6 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   const [manualDashboard, setManualDashboard] = useState(false);
   const autoEntryRunRef = useRef(0);
   const [showMobileServerMenu, setShowMobileServerMenu] = useState(false);
-  const [mobileServerMenuTab, setMobileServerMenuTab] = useState<MobileServerMenuTab>('servers');
   const [showMobileFileBrowser, setShowMobileFileBrowser] = useState(false);
   const [showQrScanner, setShowQrScanner] = useState(false);
   const [qrAuthModalTarget, setQrAuthModalTarget] = useState<{ sessionId: string; qrSecret: string } | null>(null);
@@ -2286,12 +2284,10 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   const [mobileFoldedOpen, setMobileFoldedOpen] = useState(false);
   const closeMobileServerMenu = useCallback(() => {
     setShowMobileServerMenu(false);
-    setMobileServerMenuTab('servers');
     setMobileFoldedOpen(false);
   }, []);
   const toggleMobileServerMenu = useCallback(() => {
     setShowMobileServerMenu((o) => !o);
-    setMobileServerMenuTab('servers');
     setMobileFoldedOpen(false);
   }, []);
   const [mobileHideServerBar, setMobileHideServerBar] = useState(loadMobileHideServerBar);
@@ -19948,50 +19944,30 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                         closeMobileServerMenu();
                         setShowQrScanner(true);
                       }}
-                      activeTab={mobileServerMenuTab}
-                      onTabChange={(tab) => {
-                        setMobileServerMenuTab(tab);
-                        setMobileFoldedOpen(false);
-                      }}
                     />
-                    {mobileServerMenuTab === 'remote' ? (
-                      <MobileRemoteDesktopMenuList
-                        onSelect={(machine) => {
+                    {renderWorkspaceMobileMenuItem()}
+                    {unfoldedServers.map(renderMobileMenuServer)}
+                    {renderMobileFoldedServerToggle()}
+                    {mobileFoldedOpen && foldedServers.length > 0 && (
+                      <div class="mobile-server-menu-folded">
+                        {foldedServers.map(renderMobileMenuServer)}
+                      </div>
+                    )}
+                    {(restrictedSharedEntries.length > 0 || hasActiveServerPrivatePolicy || sharedEntriesError !== null) && (
+                      <MobileSharedEntriesMenu
+                        entries={restrictedSharedEntries}
+                        groupServers={groupParticipantServers}
+                        activeServerId={hasActiveServerPrivatePolicy ? selectedServerId : null}
+                        loading={sharedEntriesLoading}
+                        error={sharedEntriesError}
+                        openingEntryId={openingSharedEntryId}
+                        onOpen={(entry) => {
+                          void handleOpenSharedEntry(entry);
                           closeMobileServerMenu();
-                          openRemoteDesktop(machine);
                         }}
-                        onOpenTerminal={(machine) => {
-                          closeMobileServerMenu();
-                          openMachineTerminal(machine);
-                        }}
+                        onRefresh={() => void refreshSharedEntries()}
+                        onTogglePrivateDeviceBlock={handleToggleSharedPrivateDeviceBlock}
                       />
-                    ) : (
-                      <>
-                        {renderWorkspaceMobileMenuItem()}
-                        {unfoldedServers.map(renderMobileMenuServer)}
-                        {renderMobileFoldedServerToggle()}
-                        {mobileFoldedOpen && foldedServers.length > 0 && (
-                          <div class="mobile-server-menu-folded">
-                            {foldedServers.map(renderMobileMenuServer)}
-                          </div>
-                        )}
-                        {(restrictedSharedEntries.length > 0 || hasActiveServerPrivatePolicy || sharedEntriesError !== null) && (
-                          <MobileSharedEntriesMenu
-                            entries={restrictedSharedEntries}
-                            groupServers={groupParticipantServers}
-                            activeServerId={hasActiveServerPrivatePolicy ? selectedServerId : null}
-                            loading={sharedEntriesLoading}
-                            error={sharedEntriesError}
-                            openingEntryId={openingSharedEntryId}
-                            onOpen={(entry) => {
-                              void handleOpenSharedEntry(entry);
-                              closeMobileServerMenu();
-                            }}
-                            onRefresh={() => void refreshSharedEntries()}
-                            onTogglePrivateDeviceBlock={handleToggleSharedPrivateDeviceBlock}
-                          />
-                        )}
-                      </>
                     )}
                   </MobileServerMenu>
                   </>

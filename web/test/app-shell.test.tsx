@@ -5629,10 +5629,7 @@ describe('App shell', () => {
         expect(foldedMenuItem()).toBeNull();
 
         fireEvent.click(toggle(menu()));
-        fireEvent.click(screen.getByTestId('mobile-menu-tab-remote'));
-        fireEvent.click(screen.getByTestId('mobile-menu-tab-servers'));
-        expect(toggle(menu()).getAttribute('aria-expanded')).toBe('false');
-        fireEvent.click(toggle(menu()));
+        expect(toggle(menu()).getAttribute('aria-expanded')).toBe('true');
         fireEvent.click(foldedMenuItem()!);
         await expectActive('deck_gamma_brain');
         openMenu();
@@ -5808,53 +5805,25 @@ describe('App shell', () => {
         const view = render(<App />);
         await expectActive('deck_alpha_brain');
 
-        // 1. Open menu -> Servers tab active by default, AI Desk on the left, 2 icon-only SVG tabs on the right
+        // 1. Open menu -> server list renders directly without server/remote tabs, while top-right remote desktop group remains present
         fireEvent.click(view.container.querySelector('.mobile-server-btn')!);
         await waitFor(() => expect(view.container.querySelector('.mobile-server-menu')).toBeTruthy());
-        const serversTab = screen.getByTestId('mobile-menu-tab-servers');
-        const remoteTab = screen.getByTestId('mobile-menu-tab-remote');
-        expect(serversTab.getAttribute('aria-selected')).toBe('true');
-        expect(serversTab.querySelector('svg')).toBeTruthy();
-        expect((serversTab.textContent ?? '').trim()).toBe('');
-        expect(serversTab.getAttribute('aria-label')).toBeTruthy();
-        expect(remoteTab.getAttribute('aria-selected')).toBe('false');
-        expect(remoteTab.querySelector('svg')).toBeTruthy();
-        expect((remoteTab.textContent ?? '').trim()).toBe('');
-        expect(remoteTab.getAttribute('aria-label')).toBeTruthy();
+        expect(screen.queryByTestId('mobile-menu-tab-servers')).toBeNull();
+        expect(screen.queryByTestId('mobile-menu-tab-remote')).toBeNull();
+        expect(screen.queryByTestId('mobile-menu-panel-remote')).toBeNull();
         expect(view.container.querySelectorAll('.mobile-server-menu .mobile-server-menu-server').length).toBeGreaterThan(0);
+        expect(view.container.querySelector('.mobile-remote-desktop-group')).toBeTruthy();
 
-        // 2. Switch to Remote tab, close via backdrop, reopen -> MUST reset back to Servers tab
-        fireEvent.click(screen.getByTestId('mobile-menu-tab-remote'));
-        await waitFor(() => expect(screen.getByTestId('mobile-menu-panel-remote')).toBeTruthy());
-        expect(screen.getByTestId('mobile-menu-tab-remote').getAttribute('aria-selected')).toBe('true');
-
+        // 2. Close via backdrop and reopen -> server list still renders directly without remote tab/panel
         fireEvent.click(view.container.querySelector('.mobile-server-backdrop')!);
         await waitFor(() => expect(view.container.querySelector('.mobile-server-menu')).toBeNull());
 
         fireEvent.click(view.container.querySelector('.mobile-server-btn')!);
         await waitFor(() => expect(view.container.querySelector('.mobile-server-menu')).toBeTruthy());
-        expect(screen.getByTestId('mobile-menu-tab-servers').getAttribute('aria-selected')).toBe('true');
+        expect(screen.queryByTestId('mobile-menu-tab-servers')).toBeNull();
+        expect(screen.queryByTestId('mobile-menu-tab-remote')).toBeNull();
         expect(screen.queryByTestId('mobile-menu-panel-remote')).toBeNull();
-
-        // 3. Switch to Remote tab, offline node does nothing, online eligible node opens Remote Desktop & closes dropdown
-        fireEvent.click(screen.getByTestId('mobile-menu-tab-remote'));
-        const offlineNode = await screen.findByTestId('mobile-remote-node-rd-off');
-        expect(offlineNode.getAttribute('aria-disabled')).toBe('true');
-        fireEvent.click(offlineNode);
-        expect(screen.queryByTestId('remote-desktop-workspace')).toBeNull();
-        expect(view.container.querySelector('.mobile-server-menu')).toBeTruthy();
-
-        const onlineNode = await screen.findByTestId('mobile-remote-node-rd-win');
-        expect(onlineNode.getAttribute('aria-disabled')).toBeNull();
-        fireEvent.click(onlineNode);
-        await waitFor(() => expect(screen.getByTestId('remote-desktop-workspace')).toBeTruthy());
-        expect(view.container.querySelector('.mobile-server-menu')).toBeNull();
-
-        // 4. Reopening dropdown after closing via node select ALSO resets to Servers tab
-        fireEvent.click(view.container.querySelector('.mobile-server-btn')!);
-        await waitFor(() => expect(view.container.querySelector('.mobile-server-menu')).toBeTruthy());
-        expect(screen.getByTestId('mobile-menu-tab-servers').getAttribute('aria-selected')).toBe('true');
-        expect(screen.getByTestId('mobile-menu-tab-remote').getAttribute('aria-selected')).toBe('false');
+        expect(view.container.querySelectorAll('.mobile-server-menu .mobile-server-menu-server').length).toBeGreaterThan(0);
       } finally {
         __resetMachinesForTests();
         Object.defineProperty(navigator, 'userAgent', { configurable: true, value: originalUA });

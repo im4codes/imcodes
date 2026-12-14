@@ -624,7 +624,7 @@ describe('Chromium responsive layout and interaction verification', () => {
                 share: bounds(item.querySelector('.share-state-indicator-icon-only')),
               }));
           });
-          const toolbarBottom = (await page.locator('.mobile-server-menu-tabs').boundingBox())!;
+          const toolbarBottom = (await page.locator('.mobile-server-menu-desk-row').boundingBox())!;
           for (const { id, button, label, dot, push, share } of badges) {
             expect(dot.left - button.left).toBeLessThan(12);
             expect(dot.width).toBeLessThan(10);
