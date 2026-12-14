@@ -321,8 +321,8 @@ function extractAuditProgressFromStore(
       history.push({
         round: Math.max(0, Math.floor(Number(state.lastVerdict.round) || 0)),
         verb: state.lastVerdict.verb,
-        p0: Math.max(0, Math.floor(Number(state.lastVerdict.counts.p0) || 0)),
-        p1: Math.max(0, Math.floor(Number(state.lastVerdict.counts.p1) || 0)),
+        p0: Math.max(0, Math.floor(Number(state.lastVerdict.counts.P0) || 0)),
+        p1: Math.max(0, Math.floor(Number(state.lastVerdict.counts.P1) || 0)),
       });
       if (state.lastVerdict.verb === 'REWORK' && reworkCount === 0) {
         reworkCount = 1;

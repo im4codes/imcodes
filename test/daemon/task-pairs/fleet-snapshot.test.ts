@@ -1384,5 +1384,22 @@ describe('buildGlobalTaskFleetSnapshotPayload', () => {
       { round: 9, verb: 'REWORK', p0: 1, p1: 9 },
       { round: 10, verb: 'PASS', p0: 0, p1: 1 },
     ]);
+
+    // Fallback when only lastVerdict is present on state (without task_pair_events rows):
+    store.savePair('proj', makePairState({
+      taskId: 'tsk_verdict_fallback',
+      status: 'rework',
+      round: 2,
+      lastVerdict: {
+        verb: 'REWORK',
+        counts: { P0: 3, P1: 2, P2: 0, P3: 0, P4: 0 },
+        judgement: 'consistent',
+        round: 2,
+      },
+      updatedAt: 9500,
+    }));
+    const fallbackPair = buildGlobalTaskFleetSnapshotPayload(10_000).pairs.find((p) => p.taskId === 'tsk_verdict_fallback')!;
+    expect(fallbackPair.reworkCount).toBe(1);
+    expect(fallbackPair.auditHistory).toEqual([{ round: 2, verb: 'REWORK', p0: 3, p1: 2 }]);
   });
 });
