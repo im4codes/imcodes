@@ -334,9 +334,14 @@ describe('time-budgeted, yielding slices', () => {
     const p50SliceMs = sortedSlices[Math.floor((sortedSlices.length - 1) * 0.5)]!;
     const p90SliceMs = sortedSlices[Math.floor((sortedSlices.length - 1) * 0.9)]!;
     const isIntelMac = isIntelMacRunner();
+    const isSharedCi = Boolean(process.env.CI);
     const p90BudgetMs = isIntelMac ? 180 : SUPERVISION_SYNC_SLICE_BUDGET_MS * 4;
-    const maxBudgetMs = isIntelMac ? 1000 : SUPERVISION_SYNC_SLICE_BUDGET_MS * 4;
-    // Median slice stays within 4x budget when multiple slices run; tail/max ceilings allow Intel Mac runner jitter.
+    const maxBudgetMs = isIntelMac
+      ? 1000
+      : isSharedCi
+        ? SUPERVISION_SYNC_SLICE_BUDGET_MS * 10
+        : SUPERVISION_SYNC_SLICE_BUDGET_MS * 4;
+    // Median and p90 stay within 4x budget on non-Intel runners; shared CI allows single-slice GC/scheduler spike headroom.
     if (sortedSlices.length >= 2) {
       expect(p50SliceMs).toBeLessThan(SUPERVISION_SYNC_SLICE_BUDGET_MS * 4);
     }

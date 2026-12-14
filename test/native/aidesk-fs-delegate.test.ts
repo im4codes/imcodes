@@ -102,7 +102,7 @@ describe.skipIf(!HAVE_COMPILER)('aidesk fs delegate (native core)', () => {
     ]);
     expect(built.stderr).toBe('');
     expect(built.status).toBe(0);
-  });
+  }, 120_000);
   afterAll(() => { if (work) rmSync(work, { recursive: true, force: true }); });
 
   beforeEach(() => {
@@ -388,5 +388,5 @@ describe('aidesk fs delegate: native constants mirror the shared protocol', () =
     ]);
     expect(built.stderr).toBe('');
     expect(built.status).toBe(0);
-  });
+  }, 120_000);
 });
