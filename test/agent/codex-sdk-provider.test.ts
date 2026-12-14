@@ -10008,4 +10008,253 @@ describe('CodexSdkProvider normalChannel startup serialization', () => {
       rmSync(tempHome, { recursive: true, force: true });
     }
   });
+
+  it('clears stale IMCODES_CONTEXT_WINDOW across full preset reload or provider switch while preserving unrelated env vars and same-provider incremental env resume', async () => {
+    const { mkdtempSync, readFileSync, rmSync } = await import('node:fs');
+    const { join } = await import('node:path');
+    const { tmpdir } = await import('node:os');
+    const tempHome = mkdtempSync(join(tmpdir(), 'codex-sdk-env-rebind-'));
+    vi.stubEnv(IMCODES_HOME_ENV, tempHome);
+    const provider = createCodexProvider();
+    try {
+      await provider.connect({ binaryPath: 'codex' });
+      const routeId = 'route-env-window-rebind';
+
+      // 1) Initial session with both settings.contextWindow AND env.IMCODES_CONTEXT_WINDOW (realistic preset A) + unrelated env var
+      await provider.createSession({
+        sessionKey: routeId,
+        cwd: '/tmp/project',
+        agentId: 'sc117-qwen-a',
+        env: {
+          OPENAI_BASE_URL: 'https://a.example.com/v1',
+          IMCODES_CC_PRESET: 'prov_a',
+          IMCODES_CONTEXT_WINDOW: '400000',
+          IMCODES_UNRELATED_VAR: 'keep-me',
+        },
+        settings: {
+          codexModelProvider: {
+            providerId: 'prov_a',
+            baseUrl: 'https://a.example.com/v1',
+            wireApi: 'responses',
+            models: ['sc117-qwen-a'],
+            contextWindow: 400_000,
+            codexSupportsSearchTool: true,
+          },
+        },
+      });
+      await provider.send(routeId, 'turn 1');
+      const child = childProcessMock.children.at(-1)!;
+      const start1 = child.requests.filter((r) => r.method === 'thread/start').at(-1)?.params as Record<string, any>;
+      expect(start1.config.model_context_window).toBe(400_000);
+      expect(start1.env).toMatchObject({
+        IMCODES_CONTEXT_WINDOW: '400000',
+        IMCODES_UNRELATED_VAR: 'keep-me',
+      });
+      child.emits({
+        method: 'turn/completed',
+        params: { threadId: 'thread-1', turn: { id: 'turn-1', status: 'completed', error: null } },
+      });
+
+      // 2) Full preset reload for custom model omitting contextWindow and IMCODES_CONTEXT_WINDOW -> reverts to 258400, keeps unrelated env
+      await provider.createSession({
+        sessionKey: 'logical-reload-custom-no-window',
+        bindExistingKey: routeId,
+        skipCreate: true,
+        cwd: '/tmp/project',
+        agentId: 'sc117-qwen-b',
+        env: {
+          OPENAI_BASE_URL: 'https://b.example.com/v1',
+          IMCODES_CC_PRESET: 'prov_b',
+        },
+        settings: {
+          codexModelProvider: {
+            providerId: 'prov_b',
+            baseUrl: 'https://b.example.com/v1',
+            wireApi: 'responses',
+            models: ['sc117-qwen-b'],
+          },
+        },
+      });
+      await provider.send(routeId, 'turn 2');
+      const resume2 = child.requests.filter((r) => r.method === 'thread/resume').at(-1)?.params as Record<string, any>;
+      expect(resume2.config.model_context_window).toBe(258_400);
+      expect(resume2.env.IMCODES_CONTEXT_WINDOW).toBeUndefined();
+      expect(resume2.env.IMCODES_UNRELATED_VAR).toBe('keep-me');
+      expect(JSON.parse(readFileSync(resume2.config.model_catalog_json, 'utf8')).models[0]).toMatchObject({
+        slug: 'sc117-qwen-b',
+        supports_search_tool: false,
+      });
+      child.emits({
+        method: 'turn/completed',
+        params: { threadId: 'thread-1', turn: { id: 'turn-2', status: 'completed', error: null } },
+      });
+
+      // 3) Re-seed preset A with 400000 in both settings & env, then full preset reload to built-in gpt-6-luna with NO overrides -> native catalog (no model_catalog_json)
+      await provider.createSession({
+        sessionKey: 'logical-reseed-a',
+        bindExistingKey: routeId,
+        skipCreate: true,
+        cwd: '/tmp/project',
+        agentId: 'sc117-qwen-a',
+        env: {
+          OPENAI_BASE_URL: 'https://a.example.com/v1',
+          IMCODES_CC_PRESET: 'prov_a',
+          IMCODES_CONTEXT_WINDOW: '400000',
+        },
+        settings: {
+          codexModelProvider: {
+            providerId: 'prov_a',
+            baseUrl: 'https://a.example.com/v1',
+            wireApi: 'responses',
+            models: ['sc117-qwen-a'],
+            contextWindow: 400_000,
+            codexSupportsSearchTool: true,
+          },
+        },
+      });
+      await provider.createSession({
+        sessionKey: 'logical-reload-builtin-native',
+        bindExistingKey: routeId,
+        skipCreate: true,
+        cwd: '/tmp/project',
+        agentId: 'gpt-6-luna',
+        env: {
+          OPENAI_BASE_URL: 'https://relay.example.com/v1',
+          IMCODES_CC_PRESET: 'relay_builtin',
+        },
+        settings: {
+          codexModelProvider: {
+            providerId: 'relay_builtin',
+            baseUrl: 'https://relay.example.com/v1',
+            wireApi: 'responses',
+            models: ['gpt-6-luna'],
+          },
+        },
+      });
+      await provider.send(routeId, 'turn 3');
+      const resume3 = child.requests.filter((r) => r.method === 'thread/resume').at(-1)?.params as Record<string, any>;
+      expect(resume3.config.model_catalog_json).toBeUndefined();
+      expect(resume3.config.model_context_window).toBeUndefined();
+      expect(resume3.env.IMCODES_CONTEXT_WINDOW).toBeUndefined();
+      expect(resume3.env.IMCODES_UNRELATED_VAR).toBe('keep-me');
+      child.emits({
+        method: 'turn/completed',
+        params: { threadId: 'thread-1', turn: { id: 'turn-3', status: 'completed', error: null } },
+      });
+
+      // 4) Env-only same-provider incremental resume keeps 400000 + search opt-in; env-only provider switch clears stale window for both built-in and custom models
+      await provider.createSession({
+        sessionKey: 'logical-reseed-env-a',
+        bindExistingKey: routeId,
+        skipCreate: true,
+        cwd: '/tmp/project',
+        agentId: 'sc117-qwen-a',
+        env: {
+          OPENAI_BASE_URL: 'https://a.example.com/v1',
+          IMCODES_CC_PRESET: 'prov_a',
+          IMCODES_CONTEXT_WINDOW: '400000',
+        },
+        settings: {
+          codexModelProvider: {
+            providerId: 'prov_a',
+            baseUrl: 'https://a.example.com/v1',
+            wireApi: 'responses',
+            models: ['sc117-qwen-a'],
+            contextWindow: 400_000,
+            codexSupportsSearchTool: true,
+          },
+        },
+      });
+      await provider.createSession({
+        sessionKey: 'logical-env-same-provider',
+        bindExistingKey: routeId,
+        skipCreate: true,
+        cwd: '/tmp/project',
+        agentId: 'sc117-qwen-a',
+        env: {
+          OPENAI_BASE_URL: 'https://a.example.com/v1',
+          IMCODES_CC_PRESET: 'prov_a',
+        },
+      });
+      await provider.send(routeId, 'turn 4');
+      const resume4 = child.requests.filter((r) => r.method === 'thread/resume').at(-1)?.params as Record<string, any>;
+      expect(resume4.config.model_context_window).toBe(400_000);
+      expect(resume4.env.IMCODES_CONTEXT_WINDOW).toBe('400000');
+      expect(JSON.parse(readFileSync(resume4.config.model_catalog_json, 'utf8')).models[0]).toMatchObject({
+        slug: 'sc117-qwen-a',
+        supports_search_tool: true,
+      });
+      child.emits({
+        method: 'turn/completed',
+        params: { threadId: 'thread-1', turn: { id: 'turn-4', status: 'completed', error: null } },
+      });
+
+      // Env-only switch to different provider with built-in gpt-6-luna -> native catalog (no model_catalog_json)
+      await provider.createSession({
+        sessionKey: 'logical-env-diff-builtin',
+        bindExistingKey: routeId,
+        skipCreate: true,
+        cwd: '/tmp/project',
+        agentId: 'gpt-6-luna',
+        env: {
+          OPENAI_BASE_URL: 'https://b.example.com/v1',
+        },
+      });
+      await provider.send(routeId, 'turn 5');
+      const resume5 = child.requests.filter((r) => r.method === 'thread/resume').at(-1)?.params as Record<string, any>;
+      expect(resume5.config.model_catalog_json).toBeUndefined();
+      expect(resume5.config.model_context_window).toBeUndefined();
+      expect(resume5.env.IMCODES_CONTEXT_WINDOW).toBeUndefined();
+      expect(resume5.env.IMCODES_UNRELATED_VAR).toBe('keep-me');
+      child.emits({
+        method: 'turn/completed',
+        params: { threadId: 'thread-1', turn: { id: 'turn-5', status: 'completed', error: null } },
+      });
+
+      // Re-seed 400000, then env-only switch to different provider with custom model -> 258400 default
+      await provider.createSession({
+        sessionKey: 'logical-reseed-env-a2',
+        bindExistingKey: routeId,
+        skipCreate: true,
+        cwd: '/tmp/project',
+        agentId: 'sc117-qwen-a',
+        env: {
+          OPENAI_BASE_URL: 'https://a.example.com/v1',
+          IMCODES_CC_PRESET: 'prov_a',
+          IMCODES_CONTEXT_WINDOW: '400000',
+        },
+        settings: {
+          codexModelProvider: {
+            providerId: 'prov_a',
+            baseUrl: 'https://a.example.com/v1',
+            wireApi: 'responses',
+            models: ['sc117-qwen-a'],
+            contextWindow: 400_000,
+          },
+        },
+      });
+      await provider.createSession({
+        sessionKey: 'logical-env-diff-custom',
+        bindExistingKey: routeId,
+        skipCreate: true,
+        cwd: '/tmp/project',
+        agentId: 'sc117-env-b',
+        env: {
+          OPENAI_BASE_URL: 'https://c.example.com/v1',
+        },
+      });
+      await provider.send(routeId, 'turn 6');
+      const resume6 = child.requests.filter((r) => r.method === 'thread/resume').at(-1)?.params as Record<string, any>;
+      expect(resume6.config.model_context_window).toBe(258_400);
+      expect(resume6.env.IMCODES_CONTEXT_WINDOW).toBeUndefined();
+      expect(JSON.parse(readFileSync(resume6.config.model_catalog_json, 'utf8')).models[0]).toMatchObject({
+        slug: 'sc117-env-b',
+        supports_search_tool: false,
+      });
+    } finally {
+      await provider.disconnect();
+      vi.unstubAllEnvs();
+      rmSync(tempHome, { recursive: true, force: true });
+    }
+  });
 });

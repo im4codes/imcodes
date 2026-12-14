@@ -3099,12 +3099,29 @@ export class CodexSdkProvider implements TransportProvider {
     ]);
   }
 
-  private extractCustomModelProvider(
+  private resolveCustomModelProviderAndEnv(
     config: SessionConfig,
-    existing?: CodexModelProviderConfig,
-  ): CodexModelProviderConfig | undefined {
-    const env = (config.env as Record<string, string> | undefined) ?? {};
-    const envContextWindow = resolveCodexPresetContextWindow(undefined, env);
+    existing?: Pick<CodexSdkSessionState, 'customModelProvider' | 'env'>,
+  ): {
+    customModelProvider: CodexModelProviderConfig | undefined;
+    env: Record<string, string>;
+  } {
+    const incomingEnv = (config.env as Record<string, string> | undefined) ?? {};
+    const existingEnv = existing?.env ?? {};
+    const existingProvider = existing?.customModelProvider;
+    const mergeSessionEnv = (clearPresetEnv: boolean): Record<string, string> => {
+      if (!clearPresetEnv) {
+        return { ...existingEnv, ...incomingEnv };
+      }
+      const {
+        IMCODES_CONTEXT_WINDOW: _staleWindow,
+        IMCODES_CC_PRESET: _stalePreset,
+        ...restExistingEnv
+      } = existingEnv;
+      return { ...restExistingEnv, ...incomingEnv };
+    };
+
+    const envContextWindow = resolveCodexPresetContextWindow(undefined, incomingEnv);
     if (config.settings && typeof config.settings === 'object' && 'codexModelProvider' in config.settings) {
       const p = (config.settings as Record<string, unknown>).codexModelProvider as CodexModelProviderConfig | undefined;
       if (p?.wireApi === 'chat') {
@@ -3118,53 +3135,82 @@ export class CodexSdkProvider implements TransportProvider {
           models: _rawModels,
           ...rest
         } = p;
-        const contextWindow = resolveCodexPresetContextWindow(p, env);
+        const contextWindow = resolveCodexPresetContextWindow(p, incomingEnv);
         const models = p.models?.length ? p.models : undefined;
         const codexToolMode = normalizeCcPresetCodexToolMode(rawToolMode);
         const codexSupportsSearchTool = normalizeCcPresetCodexSupportsSearchTool(rawSupportsSearchTool);
         return {
-          ...rest,
-          ...(contextWindow !== undefined ? { contextWindow } : {}),
-          ...(models?.length ? { models } : {}),
-          ...(codexToolMode ? { codexToolMode } : {}),
-          ...(codexSupportsSearchTool !== undefined ? { codexSupportsSearchTool } : {}),
+          customModelProvider: {
+            ...rest,
+            ...(contextWindow !== undefined ? { contextWindow } : {}),
+            ...(models?.length ? { models } : {}),
+            ...(codexToolMode ? { codexToolMode } : {}),
+            ...(codexSupportsSearchTool !== undefined ? { codexSupportsSearchTool } : {}),
+          },
+          // Full preset reload: discard inherited IMCODES_CONTEXT_WINDOW / IMCODES_CC_PRESET
+          // so omitted contextWindow on the new preset cannot leak the old window.
+          env: mergeSessionEnv(true),
         };
       }
+      if (!p) {
+        const rawBaseUrl = incomingEnv['OPENAI_BASE_URL']?.trim()
+          || incomingEnv['CODEX_BASE_URL']?.trim()
+          || incomingEnv['ANTHROPIC_BASE_URL']?.trim();
+        if (!rawBaseUrl) {
+          return {
+            customModelProvider: undefined,
+            env: mergeSessionEnv(true),
+          };
+        }
+      }
     }
-    const rawBaseUrl = env['OPENAI_BASE_URL']?.trim() || env['CODEX_BASE_URL']?.trim() || env['ANTHROPIC_BASE_URL']?.trim();
+    const rawBaseUrl = incomingEnv['OPENAI_BASE_URL']?.trim()
+      || incomingEnv['CODEX_BASE_URL']?.trim()
+      || incomingEnv['ANTHROPIC_BASE_URL']?.trim();
     if (rawBaseUrl) {
       const cleanedBaseUrl = normalizeCcPresetBaseUrlForProtocol(rawBaseUrl, 'openai_responses') || rawBaseUrl;
       const normalizedBaseUrl = normalizeCodexBaseUrl(cleanedBaseUrl);
-      const apiKey = env['OPENAI_API_KEY']?.trim() || env['CODEX_API_KEY']?.trim() || env['ANTHROPIC_API_KEY']?.trim() || env['ANTHROPIC_AUTH_TOKEN']?.trim();
-      const presetName = env['IMCODES_CC_PRESET']?.trim();
-      const sameExistingProvider = !!existing
-        && normalizeCodexBaseUrl(existing.baseUrl) === normalizedBaseUrl
-        && (!presetName || normalizeCodexProviderId(presetName) === existing.providerId);
+      const apiKey = incomingEnv['OPENAI_API_KEY']?.trim()
+        || incomingEnv['CODEX_API_KEY']?.trim()
+        || incomingEnv['ANTHROPIC_API_KEY']?.trim()
+        || incomingEnv['ANTHROPIC_AUTH_TOKEN']?.trim();
+      const presetName = incomingEnv['IMCODES_CC_PRESET']?.trim();
+      const sameExistingProvider = !!existingProvider
+        && normalizeCodexBaseUrl(existingProvider.baseUrl) === normalizedBaseUrl
+        && (!presetName || normalizeCodexProviderId(presetName) === existingProvider.providerId);
       const providerId = presetName
         ? normalizeCodexProviderId(presetName)
-        : (sameExistingProvider ? existing.providerId : 'custom');
-      const contextWindow = envContextWindow ?? (sameExistingProvider ? existing?.contextWindow : undefined);
-      const existingModels = sameExistingProvider && existing?.models?.length ? existing.models : undefined;
+        : (sameExistingProvider ? existingProvider.providerId : 'custom');
+      const contextWindow = envContextWindow ?? (sameExistingProvider ? existingProvider?.contextWindow : undefined);
+      const existingModels = sameExistingProvider && existingProvider?.models?.length ? existingProvider.models : undefined;
       const existingToolMode = sameExistingProvider
-        ? normalizeCcPresetCodexToolMode(existing?.codexToolMode)
+        ? normalizeCcPresetCodexToolMode(existingProvider?.codexToolMode)
         : undefined;
       const existingSupportsSearchTool = sameExistingProvider
-        ? normalizeCcPresetCodexSupportsSearchTool(existing?.codexSupportsSearchTool)
+        ? normalizeCcPresetCodexSupportsSearchTool(existingProvider?.codexSupportsSearchTool)
         : undefined;
       return {
-        providerId,
-        baseUrl: normalizedBaseUrl,
-        ...(apiKey ? { apiKey } : {}),
-        wireApi: 'responses',
-        ...(contextWindow !== undefined ? { contextWindow } : {}),
-        ...(existingModels ? { models: existingModels } : {}),
-        ...(existingToolMode ? { codexToolMode: existingToolMode } : {}),
-        ...(existingSupportsSearchTool !== undefined
-          ? { codexSupportsSearchTool: existingSupportsSearchTool }
-          : {}),
+        customModelProvider: {
+          providerId,
+          baseUrl: normalizedBaseUrl,
+          ...(apiKey ? { apiKey } : {}),
+          wireApi: 'responses',
+          ...(contextWindow !== undefined ? { contextWindow } : {}),
+          ...(existingModels ? { models: existingModels } : {}),
+          ...(existingToolMode ? { codexToolMode: existingToolMode } : {}),
+          ...(existingSupportsSearchTool !== undefined
+            ? { codexSupportsSearchTool: existingSupportsSearchTool }
+            : {}),
+        },
+        // Env-only provider switch (!sameExistingProvider) must drop stale preset window;
+        // same-provider incremental env resume keeps it unless overridden by incomingEnv.
+        env: mergeSessionEnv(!sameExistingProvider),
       };
     }
-    return existing;
+    return {
+      customModelProvider: existingProvider,
+      env: mergeSessionEnv(false),
+    };
   }
 
   async createSession(config: SessionConfig): Promise<string> {
@@ -3183,14 +3229,14 @@ export class CodexSdkProvider implements TransportProvider {
       if (config.sessionName) setSessionIncognito(config.sessionName, true);
     }
     const effectiveConfig: SessionConfig = incognito ? { ...config, incognito: true } : config;
-    const customModelProvider = this.extractCustomModelProvider(effectiveConfig, existing?.customModelProvider);
+    const { customModelProvider, env: mergedSessionEnv } = this.resolveCustomModelProviderAndEnv(effectiveConfig, existing);
     const now = Date.now();
     const state: CodexSdkSessionState = {
       routeId,
       ...(incognito ? { incognito: true, ephemeral: true } : {}),
       ...(effectiveConfig.sessionName ? { imcodesSessionName: effectiveConfig.sessionName } : existing?.imcodesSessionName ? { imcodesSessionName: existing.imcodesSessionName } : {}),
       cwd: normalizeTransportCwd(effectiveConfig.cwd) ?? existing?.cwd ?? normalizeTransportCwd(process.cwd())!,
-      env: { ...(existing?.env ?? {}), ...((effectiveConfig.env as Record<string, string> | undefined) ?? {}) },
+      env: mergedSessionEnv,
       sourceConfig: effectiveConfig,
       mcpConfig: buildCodexMcpThreadConfig(effectiveConfig) ?? (incognito ? undefined : existing?.mcpConfig),
       loadedMcpConfigJson: incognito ? undefined : existing?.loadedMcpConfigJson,

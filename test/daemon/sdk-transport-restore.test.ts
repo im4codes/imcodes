@@ -4786,4 +4786,70 @@ describe('sdk transport session restore', () => {
       hermesPresetSpy.mockRestore();
     }
   });
+
+  it('drops stale session presetContextWindow when resolved codex-sdk preset omits contextWindow', async () => {
+    const ccPresets = await import('../../src/daemon/cc-presets.js');
+    const codexPresetSpy = vi.spyOn(ccPresets, 'getCodexPresetTransportConfig').mockResolvedValue({
+      env: {
+        OPENAI_BASE_URL: 'https://relay-no-window.example/v1',
+        CODEX_BASE_URL: 'https://relay-no-window.example/v1',
+        IMCODES_CC_PRESET: 'relay-builtin',
+      },
+      model: 'gpt-6-luna',
+      availableModels: ['gpt-6-luna'],
+      codexModelProvider: {
+        providerId: 'relay_builtin',
+        baseUrl: 'https://relay-no-window.example/v1',
+        wireApi: 'responses',
+        models: ['gpt-6-luna'],
+      },
+    });
+    const initSpy = vi.spyOn(TransportSessionRuntime.prototype, 'initialize');
+    try {
+      const name = 'deck_restore_codex_drop_stale_window';
+      mocks.store.set(name, {
+        name,
+        projectName: 'restoredropwindow',
+        role: 'brain',
+        agentType: 'codex-sdk',
+        projectDir: '/tmp/restore-drop-window',
+        state: 'idle',
+        restarts: 0,
+        restartTimestamps: [],
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+        runtimeType: 'transport',
+        providerId: 'codex-sdk',
+        providerSessionId: 'route-codex-drop-window',
+        codexSessionId: 'codex-thread-drop-window',
+        ccPreset: 'relay-builtin',
+        requestedModel: 'gpt-6-luna',
+        activeModel: 'gpt-6-luna',
+        modelDisplay: 'gpt-6-luna',
+        presetContextWindow: 400_000,
+      });
+
+      await connectProvider('codex-sdk', {});
+      await restoreTransportSessions('codex-sdk', { sessionName: name });
+
+      expect(initSpy).toHaveBeenCalledWith(expect.objectContaining({
+        sessionName: name,
+        providerId: 'codex-sdk',
+        agentId: 'gpt-6-luna',
+      }));
+      const persisted = mocks.store.get(name);
+      expect(persisted?.presetContextWindow).toBeUndefined();
+
+      mocks.codexRuns.length = 0;
+      const runtime = getTransportRuntime(name);
+      runtime!.send('native catalog check');
+      await settleCodexRun(name, 'resume', 'native catalog check');
+      const resumed = codexRunForSession(name, 'resume');
+      expect(resumed?.options.model).toBe('gpt-6-luna');
+      expect(resumed?.options.modelProvider).toBe('relay_builtin');
+    } finally {
+      initSpy.mockRestore();
+      codexPresetSpy.mockRestore();
+    }
+  });
 });

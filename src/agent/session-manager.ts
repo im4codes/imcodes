@@ -303,10 +303,16 @@ async function applyCodexPresetConfig(input: {
 }> {
   const { getCodexPresetTransportConfig } = await import('../daemon/cc-presets.js');
   const presetConfig = await getCodexPresetTransportConfig(input.ccPreset, input.requestedModel);
+  const presetResolved = Boolean(
+    presetConfig.codexModelProvider
+    || presetConfig.env['IMCODES_CC_PRESET']
+    || presetConfig.model
+    || presetConfig.contextWindow,
+  );
   return {
     env: { ...(input.env ?? {}), ...presetConfig.env },
     model: presetConfig.model ?? input.requestedModel,
-    contextWindow: presetConfig.contextWindow ?? input.contextWindow,
+    contextWindow: presetResolved ? presetConfig.contextWindow : input.contextWindow,
     systemPrompt: presetConfig.systemPrompt ?? input.systemPrompt,
     availableModels: presetConfig.availableModels?.length ? presetConfig.availableModels : undefined,
     settings: presetConfig.codexModelProvider
@@ -4852,7 +4858,7 @@ export async function restoreTransportSessions(
           : (qwenRuntime?.authLimit ?? currentForFinalize.qwenAuthLimit),
         ...(availableQwenModels.length > 0 ? { qwenAvailableModels: availableQwenModels } : {}),
         ...(availableCodexModels?.length ? { codexAvailableModels: availableCodexModels } : {}),
-        ...(restoredPresetContextWindow ? { presetContextWindow: restoredPresetContextWindow } : {}),
+        presetContextWindow: restoredPresetContextWindow,
         ...getQwenDisplayMetadata({
           model: effectiveRequestedModel,
           authType: (currentForFinalize.providerId === 'qwen' && currentForFinalize.ccPreset && qwenPresetUsesApiKey)
@@ -5450,11 +5456,12 @@ async function launchTransportSessionInner(opts: LaunchOpts, launchState?: Trans
     let availableCodexModels: string[] | undefined;
     if (effectiveCcPreset) {
       const prepared = opts.preparedCodexPresetLaunch;
+      const preparedResolved = Boolean(prepared && (prepared.settings || prepared.env['IMCODES_CC_PRESET'] || prepared.model || prepared.contextWindow));
       const applied = prepared && normalizeCcPresetName(prepared.ccPreset) === normalizeCcPresetName(effectiveCcPreset)
         ? {
             env: { ...(transportEnv ?? {}), ...prepared.env },
             model: prepared.model ?? requestedTransportModel,
-            contextWindow: prepared.contextWindow ?? presetContextWindow,
+            contextWindow: preparedResolved ? prepared.contextWindow : presetContextWindow,
             systemPrompt: prepared.systemPrompt ?? transportSystemPrompt,
             availableModels: prepared.availableModels,
             settings: prepared.settings
