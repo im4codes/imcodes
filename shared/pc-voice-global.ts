@@ -222,7 +222,7 @@ const PREVIEW_FILE_EXTS =
 const PREVIEW_URL_RE = /(?:https?|file):\/\/[^\s<>'"`\u3000-\u303F\uFF01-\uFFEF]+/gi;
 const PREVIEW_ENTITY_BADGE_RE = /\[(?:CloudDoc|RemoteDesktop):\s*([^\]|]+?)\s*\|\s*id=[^\]]+\]/gi;
 const PREVIEW_LEADING_ROLE_PREFIX_RE = /^(?:(?:you|user|ai|assistant|tú|ии|вы)|你|あなた|나)\s*[:：]\s*/i;
-const PREVIEW_PATH_STOP_RE = /[\s<>'"`,;!?\)\]\u3000-\u303F\uFF01-\uFFEF]/;
+const PREVIEW_BARE_REL_SEG_CHAR_RE = /^[\p{L}\p{N}._~-]$/u;
 const PREVIEW_PATH_HARD_STOP_RE = /[\r\n<>'"`,;!?\u3000-\u303F\uFF01-\uFFEF]/;
 const PREVIEW_WIN_STOP_RE = /[\r\n"'`<>,;!?\u3000-\u303F\uFF01-\uFFEF]/;
 const PREVIEW_EXT_END_RE = new RegExp(`\\.(?:${PREVIEW_FILE_EXTS})$`, 'i');
@@ -236,8 +236,8 @@ const PREVIEW_ROOT_EXT_FILE_RE = new RegExp(
   'i',
 );
 const PREVIEW_REL_EXT_PATH_FULL_RE = new RegExp(
-  `^(?![a-z][a-z0-9+.-]*:\\/\\/)(?:[^/\\\\\\s<>'"\\r\\n]+\\/)+[^/\\\\\\s<>'"\\r\\n]+\\.(?:${PREVIEW_FILE_EXTS})(?:#[^\\s\\r\\n]*)?$`,
-  'i',
+  `^(?:[\\p{L}\\p{N}._~-]+\\/)+[\\p{L}\\p{N}._~-]+\\.(?:${PREVIEW_FILE_EXTS})(?:#[A-Za-z0-9._~-]+)?$`,
+  'iu',
 );
 const PREVIEW_MD_REL_EXT_DEST_RE = new RegExp(
   `^(?![a-z][a-z0-9+.-]*:\\/\\/)(?:[^/\\\\\\r\\n<>]+\\/)+[^/\\\\\\r\\n<>]+\\.(?:${PREVIEW_FILE_EXTS})(?:#[^\\s\\r\\n]*)?$`,
@@ -545,28 +545,37 @@ function stripUnixPathsLinear(text: string): string {
   let i = 0;
   while (i < text.length) {
     const prevChar = i > 0 ? text[i - 1]! : '';
-    const prevOk = i === 0 || !/[A-Za-z0-9_./~-]/.test(prevChar);
-    const nonAsciiBoundaryOk =
-      i === 0 || /[\s<>'"`(\[{\u3000-\u303F\uFF01-\uFFEF:：，。（【《「『]/.test(prevChar);
+    const ch = text[i]!;
+    const prevAsciiOk = i === 0 || !/[A-Za-z0-9_./~-]/.test(prevChar);
+    const prevUnicodeOk = i === 0 || !/^[\p{L}\p{N}_./~-]$/u.test(prevChar);
     let kind: 'tilde' | 'rel' | 'abs' | null = null;
-    if (prevOk) {
-      if (text[i] === '~' && text[i + 1] === '/') {
+    if (prevAsciiOk) {
+      if (ch === '~' && text[i + 1] === '/') {
         kind = 'tilde';
       } else if (
-        (text[i] === '.' && text[i + 1] === '/')
-        || (text[i] === '.' && text[i + 1] === '.' && text[i + 2] === '/')
+        (ch === '.' && text[i + 1] === '/')
+        || (ch === '.' && text[i + 1] === '.' && text[i + 2] === '/')
       ) {
         kind = 'rel';
-      } else if (text[i] === '/') {
+      } else if (ch === '/') {
         kind = 'abs';
       } else if (
-        (/[A-Za-z0-9._~-]/.test(text[i]!) || (nonAsciiBoundaryOk && !PREVIEW_PATH_STOP_RE.test(text[i]!)))
+        (/[A-Za-z0-9._~-]/.test(ch) || (prevUnicodeOk && PREVIEW_BARE_REL_SEG_CHAR_RE.test(ch)))
       ) {
         let p = i;
         let hasSlash = false;
-        while (p < text.length && !PREVIEW_PATH_STOP_RE.test(text[p]!)) {
-          if (text[p] === '/') hasSlash = true;
-          p += 1;
+        while (p < text.length) {
+          const cur = text[p]!;
+          if (cur === '/') {
+            hasSlash = true;
+            p += 1;
+            continue;
+          }
+          if (PREVIEW_BARE_REL_SEG_CHAR_RE.test(cur) || (cur === '#' && hasSlash)) {
+            p += 1;
+            continue;
+          }
+          break;
         }
         if (hasSlash) {
           const candidate = text.slice(i, p).replace(/\.+$/, '');
@@ -747,7 +756,7 @@ export function extractCleanMessagePreviewText(
 
   text = stripLeadingRolePrefixes(text);
   text = text
-    .replace(/\(\s*\)|\[\s*\]|（\s*）|"\s*"|'\s*'|“\s*”|‘\s*’/g, ' ')
+    .replace(/\(\s*\)|\[\s*\]|\{\s*\}|（\s*）|【\s*】|「\s*」|『\s*』|《\s*》|"\s*"|'\s*'|“\s*”|‘\s*’/g, ' ')
     .replace(/\s+/g, ' ')
     .replace(/\s+([，。、；：！？）】》」』])/g, '$1')
     .replace(/([：；，。（【《「『])\s+/g, '$1')

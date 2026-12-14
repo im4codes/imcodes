@@ -1023,6 +1023,23 @@ describe('pc-voice-active-target', () => {
     expect(extractCleanMessagePreviewText('查看 /tmp/a/b/c (see note.txt)')).toBe('查看 (see note.txt)');
     expect(extractCleanMessagePreviewText('C:\\Program Files (x86)\\My App\\Annual Report (1).exe 已发布至 origin/dev ✅')).toBe('已发布至 origin/dev ✅');
 
+    // Round 4 counterexamples: prose × halfwidth/fullwidth brackets & colons × Unix/tilde/Windows paths (no relative-path bleed)
+    expect(extractCleanMessagePreviewText('已生成(/tmp/report.pdf)')).toBe('已生成');
+    expect(extractCleanMessagePreviewText('已完成(/tmp/report.pdf)，请验收✅')).toBe('已完成，请验收✅');
+    expect(extractCleanMessagePreviewText('已完成（/tmp/report.pdf），请验收✅')).toBe('已完成，请验收✅');
+    expect(extractCleanMessagePreviewText('已完成（/tmp/report (1).pdf），请验收✅')).toBe('已完成，请验收✅');
+    expect(extractCleanMessagePreviewText('完成✅:/tmp/report.pdf')).toBe('完成✅:');
+    expect(extractCleanMessagePreviewText('Finished:/tmp/report.pdf')).toBe('Finished:');
+    expect(extractCleanMessagePreviewText('Finished(/tmp/report.pdf)')).toBe('Finished');
+    expect(extractCleanMessagePreviewText('已完成：/tmp/report.pdf')).toBe('已完成：');
+    expect(extractCleanMessagePreviewText('完成[/tmp/report.pdf]')).toBe('完成');
+    expect(extractCleanMessagePreviewText('完成【/tmp/report.pdf】')).toBe('完成');
+    expect(extractCleanMessagePreviewText('已完成(C:\\tmp\\report.pdf)，请验收✅')).toBe('已完成，请验收✅');
+    expect(extractCleanMessagePreviewText('Finished:C:\\tmp\\report.pdf')).toBe('Finished:');
+    expect(extractCleanMessagePreviewText('已生成(~/report.pdf)')).toBe('已生成');
+    expect(extractCleanMessagePreviewText('目录/文档.md')).toBe('');
+    expect(extractCleanMessagePreviewText('report (1).pdf 已就绪')).toBe('report (1).pdf 已就绪');
+
     const nonDisplacedEvents: TimelineEvent[] = [
       {
         eventId: 'r3-1',

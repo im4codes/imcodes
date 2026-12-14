@@ -1090,6 +1090,21 @@ describe('PC App status ticker core, macOS Tray ticker, and Windows status pill'
       ['删除 /tmp/dir1 和 /tmp/dir2', '删除 和'],
       ['查看 /tmp/a/b/c (see note.txt)', '查看 (see note.txt)'],
       ['C:\\Program Files (x86)\\My App\\Annual Report (1).exe 已发布至 origin/dev ✅', '已发布至 origin/dev ✅'],
+      ['已生成(/tmp/report.pdf)', '已生成'],
+      ['已完成(/tmp/report.pdf)，请验收✅', '已完成，请验收✅'],
+      ['已完成（/tmp/report.pdf），请验收✅', '已完成，请验收✅'],
+      ['已完成（/tmp/report (1).pdf），请验收✅', '已完成，请验收✅'],
+      ['完成✅:/tmp/report.pdf', '完成✅:'],
+      ['Finished:/tmp/report.pdf', 'Finished:'],
+      ['Finished(/tmp/report.pdf)', 'Finished'],
+      ['已完成：/tmp/report.pdf', '已完成：'],
+      ['完成[/tmp/report.pdf]', '完成'],
+      ['完成【/tmp/report.pdf】', '完成'],
+      ['已完成(C:\\tmp\\report.pdf)，请验收✅', '已完成，请验收✅'],
+      ['Finished:C:\\tmp\\report.pdf', 'Finished:'],
+      ['已生成(~/report.pdf)', '已生成'],
+      ['目录/文档.md', ''],
+      ['report (1).pdf 已就绪', 'report (1).pdf 已就绪'],
     ];
     for (const [raw, expected] of cleanerCases) {
       expect(extractCleanMessagePreviewText(raw)).toBe(expected);
