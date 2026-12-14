@@ -119,6 +119,14 @@ import {
   resolveCodexPresetContextWindow,
   shouldGenerateCodexPresetCatalog,
 } from '../../daemon/codex-preset-catalog.js';
+import {
+  buildCodexProxyUpstreamKey,
+  getCodexResponsesProxyPort,
+  registerCodexResponsesProxyRoute,
+  shouldUseCodexResponsesProxy,
+  type CodexResponsesProxyUpstream,
+  type RegisteredCodexResponsesProxyRoute,
+} from '../../daemon/codex-responses-proxy.js';
 export type { CodexModelProviderConfig };
 import type { NativeAgentFenceResolver } from '../transport-provider.js';
 import { getDefaultMcpServers } from './getDefaultMcpServers.js';
@@ -1164,6 +1172,8 @@ interface CodexSdkSessionState {
   loadedChannelChild?: ChildProcessWithoutNullStreams | null;
   /** Custom model provider (third-party / OpenAI-compatible endpoint) */
   customModelProvider?: CodexModelProviderConfig;
+  /** Local loopback `/v1/responses` adapter proxy route for this session when active. */
+  proxyRoute?: RegisteredCodexResponsesProxyRoute;
   /** Exact thread-scoped MCP generation observed closed and not yet rehydrated. */
   imcodesMcpRecoveryRequired: boolean;
   imcodesMcpRecoveryPromise?: Promise<number | undefined>;
@@ -3230,6 +3240,34 @@ export class CodexSdkProvider implements TransportProvider {
     }
     const effectiveConfig: SessionConfig = incognito ? { ...config, incognito: true } : config;
     const { customModelProvider, env: mergedSessionEnv } = this.resolveCustomModelProviderAndEnv(effectiveConfig, existing);
+    const previousRouteHolder = this.sessions.get(routeId);
+    let proxyRoute: RegisteredCodexResponsesProxyRoute | undefined;
+    if (customModelProvider && shouldUseCodexResponsesProxy(customModelProvider)) {
+      const upstream: CodexResponsesProxyUpstream = {
+        baseUrl: customModelProvider.baseUrl,
+        ...(customModelProvider.apiKey ? { apiKey: customModelProvider.apiKey } : {}),
+        ...(customModelProvider.httpHeaders ? { httpHeaders: customModelProvider.httpHeaders } : {}),
+      };
+      const upstreamKey = buildCodexProxyUpstreamKey(upstream);
+      if (
+        existing?.proxyRoute
+        && existing.proxyRoute.upstreamKey === upstreamKey
+        && getCodexResponsesProxyPort() !== null
+      ) {
+        proxyRoute = existing.proxyRoute;
+      } else {
+        existing?.proxyRoute?.unregister();
+        if (previousRouteHolder && previousRouteHolder !== existing) {
+          previousRouteHolder.proxyRoute?.unregister();
+        }
+        proxyRoute = await registerCodexResponsesProxyRoute(upstream);
+      }
+    } else {
+      existing?.proxyRoute?.unregister();
+      if (previousRouteHolder && previousRouteHolder !== existing) {
+        previousRouteHolder.proxyRoute?.unregister();
+      }
+    }
     const now = Date.now();
     const state: CodexSdkSessionState = {
       routeId,
@@ -3241,6 +3279,7 @@ export class CodexSdkProvider implements TransportProvider {
       mcpConfig: buildCodexMcpThreadConfig(effectiveConfig) ?? (incognito ? undefined : existing?.mcpConfig),
       loadedMcpConfigJson: incognito ? undefined : existing?.loadedMcpConfigJson,
       customModelProvider,
+      ...(proxyRoute ? { proxyRoute } : {}),
       imcodesMcpRecoveryRequired: false,
       imcodesMcpRecoveryPromise: undefined,
       model: typeof effectiveConfig.agentId === 'string' ? effectiveConfig.agentId : existing?.model,
@@ -3359,6 +3398,8 @@ export class CodexSdkProvider implements TransportProvider {
       }
     }
     if (currentSessionState === state) {
+      state.proxyRoute?.unregister();
+      state.proxyRoute = undefined;
       this.sessions.delete(sessionId);
     }
     this.maybeRunDeferredAuthRefresh(channel, 'end-session');
@@ -3895,7 +3936,9 @@ export class CodexSdkProvider implements TransportProvider {
     channel.pendingAuthRefreshRestart = false;
     channel.deferredAuthRefreshLogKey = null;
     if (options.clearSessions) {
-      for (const [sessionId] of channelSessions) {
+      for (const [sessionId, state] of channelSessions) {
+        state.proxyRoute?.unregister();
+        state.proxyRoute = undefined;
         this.sessions.delete(sessionId);
       }
     }
@@ -5212,6 +5255,7 @@ export class CodexSdkProvider implements TransportProvider {
     const autoCompactLimit = effectiveContextWindow !== undefined
       ? resolveCodexAutoCompactTokenLimit(effectiveContextWindow)
       : undefined;
+    const useProxy = Boolean(state.proxyRoute && shouldUseCodexResponsesProxy(provider));
     const catalogPath = shouldGenerateCatalog
       ? ensureCodexPresetCatalogFileSync({
           models: catalogModels,
@@ -5220,6 +5264,7 @@ export class CodexSdkProvider implements TransportProvider {
           ...(provider.codexSupportsSearchTool !== undefined
             ? { codexSupportsSearchTool: provider.codexSupportsSearchTool }
             : {}),
+          defaultSupportsSearchTool: useProxy,
         })
       : undefined;
     const existingModelProviders = (baseConfig['model_providers'] as Record<string, unknown> | undefined) ?? {};
@@ -5236,7 +5281,7 @@ export class CodexSdkProvider implements TransportProvider {
         ...existingModelProviders,
         [provider.providerId]: {
           name: provider.providerId,
-          base_url: provider.baseUrl,
+          base_url: useProxy ? state.proxyRoute!.proxyBaseUrl : provider.baseUrl,
           wire_api: 'responses',
           ...(provider.apiKey ? { experimental_bearer_token: provider.apiKey } : {}),
           ...(provider.httpHeaders ? { http_headers: provider.httpHeaders } : {}),

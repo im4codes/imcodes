@@ -1552,11 +1552,14 @@ experimental_bearer_token = "sk-slash-1"
       expect(legacyPreset?.codexSupportsSearchTool).toBeUndefined();
       const legacyCfg = await getCodexPresetTransportConfig('legacy-no-search-flag');
       expect(legacyCfg.codexModelProvider?.codexSupportsSearchTool).toBeUndefined();
+      expect(legacyCfg.systemPrompt).toContain('https://legacy.example.com/v1');
+      expect(legacyCfg.systemPrompt).not.toContain('127.0.0.1');
     });
 
     it('writes distinct content-hashed model_catalog_json files into daemon home regardless of child/preset IMCODES_HOME and fills 258400 default when omitted', async () => {
       const { existsSync, readFileSync, rmSync } = await import('node:fs');
       const {
+        buildCodexPresetCatalogDocument,
         ensureCodexPresetCatalogFileSync,
         shouldGenerateCodexPresetCatalog,
       } = await import('../../src/daemon/codex-preset-catalog.js');
@@ -1650,6 +1653,51 @@ experimental_bearer_token = "sk-slash-1"
         slug: 'model-a',
         tool_mode: 'direct',
         supports_search_tool: false,
+      });
+
+      const defaultSearchDoc = buildCodexPresetCatalogDocument({
+        models: ['model-a'],
+        defaultSupportsSearchTool: true,
+      });
+      expect(defaultSearchDoc?.models[0]).toMatchObject({
+        slug: 'model-a',
+        tool_mode: 'direct',
+        supports_search_tool: true,
+      });
+
+      const explicitFalseDoc = buildCodexPresetCatalogDocument({
+        models: ['model-a'],
+        codexSupportsSearchTool: false,
+        defaultSupportsSearchTool: true,
+      });
+      expect(explicitFalseDoc?.models[0]).toMatchObject({
+        slug: 'model-a',
+        tool_mode: 'direct',
+        supports_search_tool: false,
+      });
+
+      const codeModeBlockedDefaultDoc = buildCodexPresetCatalogDocument({
+        models: ['model-a'],
+        codexToolMode: 'code_mode_only',
+        defaultSupportsSearchTool: true,
+      });
+      expect(codeModeBlockedDefaultDoc?.models[0]).toMatchObject({
+        slug: 'model-a',
+        tool_mode: 'code_mode_only',
+        supports_search_tool: false,
+      });
+
+      const pathDefaultSearch = ensureCodexPresetCatalogFileSync({
+        models: ['model-a'],
+        contextWindow: 458_000,
+        defaultSupportsSearchTool: true,
+      });
+      expect(pathDefaultSearch).toBeTruthy();
+      expect(pathDefaultSearch).not.toBe(pathA);
+      expect(JSON.parse(readFileSync(pathDefaultSearch!, 'utf8')).models[0]).toMatchObject({
+        slug: 'model-a',
+        tool_mode: 'direct',
+        supports_search_tool: true,
       });
       expect(shouldGenerateCodexPresetCatalog({ models: ['sc117-qwen4-27b'] })).toBe(true);
       // Custom Codex-prefixed slugs without contextWindow/codexToolMode must NOT be misclassified as built-in models

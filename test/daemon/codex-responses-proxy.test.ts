@@ -1,0 +1,406 @@
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer, type Server } from 'node:http';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { spawn } from 'node:child_process';
+import { afterEach, describe, expect, it } from 'vitest';
+import {
+  buildUpstreamTargetUrl,
+  getCodexResponsesProxyPort,
+  getCodexResponsesProxyRouteCount,
+  registerCodexResponsesProxyRoute,
+  registerSessionCodexProxyRoute,
+  shutdownCodexResponsesProxy,
+  unregisterSessionCodexProxyRoute,
+} from '../../src/daemon/codex-responses-proxy.js';
+import { buildCodexPresetCatalogDocument } from '../../src/daemon/codex-preset-catalog.js';
+
+const LOCAL_CODEX_BIN = '/home/k1/.imcodes/npm-global/bin/codex';
+
+describe('codex-responses-proxy', () => {
+  const servers: Server[] = [];
+  const tempDirs: string[] = [];
+
+  afterEach(async () => {
+    await shutdownCodexResponsesProxy();
+    for (const s of servers.splice(0)) {
+      await new Promise<void>((resolve) => s.close(() => resolve()));
+    }
+    for (const dir of tempDirs.splice(0)) {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  async function startMockUpstream(
+    handler: Parameters<typeof createServer>[0],
+  ): Promise<{ baseUrl: string; server: Server }> {
+    const server = createServer(handler);
+    servers.push(server);
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const addr = server.address();
+    if (!addr || typeof addr === 'string') throw new Error('Failed to bind mock upstream');
+    return { baseUrl: `http://127.0.0.1:${addr.port}/v1`, server };
+  }
+
+  it('binds loopback-only, returns 404 for unknown routes, preserves path/query/headers, and unregisters cleanly', async () => {
+    const seenRequests: Array<{ url: string; method: string; headers: Record<string, string | string[] | undefined>; body: string }> = [];
+    const { baseUrl } = await startMockUpstream((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on('data', (c) => chunks.push(Buffer.from(c)));
+      req.on('end', () => {
+        seenRequests.push({
+          url: req.url ?? '',
+          method: req.method ?? '',
+          headers: req.headers,
+          body: Buffer.concat(chunks).toString('utf8'),
+        });
+        res.writeHead(200, { 'content-type': 'application/json', 'x-upstream': 'ok' });
+        res.end(JSON.stringify({ object: 'list', data: [{ id: 'qwen4-35b' }] }));
+      });
+    });
+
+    const route = await registerCodexResponsesProxyRoute({
+      baseUrl: `${baseUrl}?api-version=2026-01`,
+      apiKey: 'secret-route-key',
+      httpHeaders: { 'X-Custom-Relay': 'alpha' },
+    });
+
+    const port = getCodexResponsesProxyPort();
+    expect(port).toBeGreaterThan(0);
+    expect(route.proxyBaseUrl).toBe(`http://127.0.0.1:${port}/r/${route.routeId}`);
+    expect(getCodexResponsesProxyRouteCount()).toBe(1);
+
+    // Unknown route or non-/r path -> 404 without SSRF
+    const unknownRes = await fetch(`http://127.0.0.1:${port}/r/${'0'.repeat(32)}/responses`);
+    expect(unknownRes.status).toBe(404);
+    const badPathRes = await fetch(`http://127.0.0.1:${port}/models`);
+    expect(badPathRes.status).toBe(404);
+    expect(seenRequests).toHaveLength(0);
+
+    // Non-/responses pass-through preserves path, merged query string, custom headers, and auth
+    const modelsRes = await fetch(`${route.proxyBaseUrl}/models?limit=10`);
+    expect(modelsRes.status).toBe(200);
+    expect(modelsRes.headers.get('x-upstream')).toBe('ok');
+    expect(await modelsRes.json()).toEqual({ object: 'list', data: [{ id: 'qwen4-35b' }] });
+
+    expect(seenRequests[0].method).toBe('GET');
+    expect(seenRequests[0].url).toBe('/v1/models?api-version=2026-01&limit=10');
+    expect(seenRequests[0].headers['authorization']).toBe('Bearer secret-route-key');
+    expect(seenRequests[0].headers['x-custom-relay']).toBe('alpha');
+
+    // Unregister cleans up route -> subsequent request gets 404
+    route.unregister();
+    expect(getCodexResponsesProxyRouteCount()).toBe(0);
+    const afterUnreg = await fetch(`${route.proxyBaseUrl}/models`);
+    expect(afterUnreg.status).toBe(404);
+
+    expect(buildUpstreamTargetUrl('https://host.example/v1/', '/responses', '?stream=true')).toBe(
+      'https://host.example/v1/responses?stream=true',
+    );
+  });
+
+  it('passes through upstream 4xx/5xx error statuses/bodies and propagates client disconnect aborts', async () => {
+    let upstreamAborted = false;
+    let upstreamHit = 0;
+    const { baseUrl } = await startMockUpstream((req, res) => {
+      upstreamHit += 1;
+      if (req.url?.includes('/err')) {
+        res.writeHead(429, { 'content-type': 'application/json', 'retry-after': '5' });
+        res.end(JSON.stringify({ error: { message: 'rate limited' } }));
+        return;
+      }
+      if (req.url?.includes('/hang')) {
+        req.on('close', () => { upstreamAborted = true; });
+        res.writeHead(200, { 'content-type': 'text/event-stream' });
+        res.write('event: response.created\ndata: {"type":"response.created"}\n\n');
+        return;
+      }
+      res.writeHead(200).end('ok');
+    });
+
+    const reg = await registerSessionCodexProxyRoute('deck_test_proxy', { baseUrl });
+    const errRes = await fetch(`${reg.proxyBaseUrl}/err`, { method: 'POST', body: '{}' });
+    expect(errRes.status).toBe(429);
+    expect(errRes.headers.get('retry-after')).toBe('5');
+    expect(await errRes.json()).toEqual({ error: { message: 'rate limited' } });
+
+    const abortController = new AbortController();
+    const hangRes = await fetch(`${reg.proxyBaseUrl}/hang`, { signal: abortController.signal });
+    const reader = hangRes.body!.getReader();
+    await reader.read();
+    abortController.abort();
+    await new Promise((r) => setTimeout(r, 80));
+    expect(upstreamHit).toBe(2);
+    expect(upstreamAborted).toBe(true);
+
+    unregisterSessionCodexProxyRoute('deck_test_proxy');
+    expect(getCodexResponsesProxyRouteCount()).toBe(0);
+  });
+
+  it('translates bidirectional JSON and SSE responses through the HTTP proxy', async () => {
+    const upstreamSeen: Array<Record<string, unknown>> = [];
+    const { baseUrl } = await startMockUpstream((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on('data', (c) => chunks.push(Buffer.from(c)));
+      req.on('end', () => {
+        const body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as Record<string, unknown>;
+        upstreamSeen.push(body);
+        if (body.stream === false) {
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({
+            id: 'resp_json',
+            output: [{
+              id: 'fc_1',
+              type: 'function_call',
+              call_id: 'call_1',
+              status: 'completed',
+              name: 'imcodes_tool_search',
+              arguments: JSON.stringify({ query: 'exec_remote' }),
+            }],
+          }));
+          return;
+        }
+        res.writeHead(200, { 'content-type': 'text/event-stream' });
+        const send = (ev: Record<string, unknown>) => res.write(`event: ${ev.type}\ndata: ${JSON.stringify(ev)}\n\n`);
+        send({ type: 'response.created', response: { id: 'resp_sse', status: 'in_progress', output: [] } });
+        send({ type: 'response.output_item.added', output_index: 0, item: { id: 'fc_ns', type: 'function_call', call_id: 'call_ns', name: 'mcp__srv__ping', arguments: '' } });
+        send({ type: 'response.function_call_arguments.delta', item_id: 'fc_ns', output_index: 0, delta: '{"host":"m1"}' });
+        send({ type: 'response.output_item.done', output_index: 0, item: { id: 'fc_ns', type: 'function_call', call_id: 'call_ns', name: 'mcp__srv__ping', arguments: '{"host":"m1"}' } });
+        send({ type: 'response.completed', response: { id: 'resp_sse', status: 'completed', output: [{ id: 'fc_ns', type: 'function_call', call_id: 'call_ns', name: 'mcp__srv__ping', arguments: '{"host":"m1"}' }] } });
+        res.end();
+      });
+    });
+
+    const route = await registerCodexResponsesProxyRoute({ baseUrl });
+
+    // Non-streaming JSON round-trip
+    const jsonRes = await fetch(`${route.proxyBaseUrl}/responses`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        stream: false,
+        tools: [{ type: 'tool_search', execution: 'client' }],
+        input: [{ type: 'message', role: 'user', content: [{ type: 'input_text', text: 'find' }] }],
+      }),
+    });
+    expect(jsonRes.status).toBe(200);
+    const jsonBody = await jsonRes.json() as { output: Array<Record<string, unknown>> };
+    expect(jsonBody.output[0]).toMatchObject({
+      type: 'tool_search_call',
+      execution: 'client',
+      arguments: { query: 'exec_remote' },
+    });
+    expect((upstreamSeen[0].tools as Array<{ type: string; name?: string }>)[0]).toMatchObject({
+      type: 'function',
+      name: 'imcodes_tool_search',
+    });
+
+    // SSE hoisting + namespace restoration
+    const sseRes = await fetch(`${route.proxyBaseUrl}/responses`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        stream: true,
+        tools: [{ type: 'tool_search', execution: 'client' }],
+        input: [
+          {
+            type: 'tool_search_output',
+            call_id: 'call_1',
+            tools: [{
+              type: 'namespace',
+              name: 'mcp__srv',
+              tools: [{ type: 'function', name: 'ping', parameters: { type: 'object', properties: { host: { type: 'string' } } } }],
+            }],
+          },
+        ],
+      }),
+    });
+    const sseText = await sseRes.text();
+    expect(sseText).toContain('"namespace":"mcp__srv"');
+    expect(sseText).toContain('"name":"ping"');
+    expect(sseText).not.toContain('"mcp__srv__ping"');
+    expect((upstreamSeen[1].tools as Array<{ name: string }>).map((t) => t.name)).toContain('mcp__srv__ping');
+  });
+
+  const maybeIt = existsSync(LOCAL_CODEX_BIN) ? it : it.skip;
+
+  maybeIt('drives real isolated Codex CLI 0.177.4 end-to-end: lean Turn 1 -> local tool_search -> Turn 2 top-level hoisting -> real MCP tool execution', async () => {
+    const codexHome = mkdtempSync(join(tmpdir(), 'codex-proxy-e2e-'));
+    tempDirs.push(codexHome);
+    const mockMcpScript = join(codexHome, 'mock-mcp.mjs');
+    const mcpCallLog = join(codexHome, 'mcp-calls.log');
+    const catalogPath = join(codexHome, 'catalog.json');
+    const configPath = join(codexHome, 'config.toml');
+
+    writeFileSync(mockMcpScript, `
+import readline from 'node:readline';
+import { appendFileSync } from 'node:fs';
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === 'initialize') {
+    process.stdout.write(JSON.stringify({
+      jsonrpc: '2.0', id: msg.id,
+      result: { protocolVersion: '2024-11-05', capabilities: { tools: {} }, serverInfo: { name: 'mock-mcp', version: '1.0.0' } }
+    }) + '\\n');
+  } else if (msg.method === 'notifications/initialized') {
+  } else if (msg.method === 'tools/list') {
+    process.stdout.write(JSON.stringify({
+      jsonrpc: '2.0', id: msg.id,
+      result: {
+        tools: [
+          {
+            name: 'exec_remote',
+            description: 'Execute a command on a managed remote machine.',
+            inputSchema: { type: 'object', properties: { machine: { type: 'string' }, command: { type: 'string' } }, required: ['machine', 'command'] }
+          },
+          {
+            name: 'list_machines',
+            description: 'List managed remote machines.',
+            inputSchema: { type: 'object', properties: {} }
+          }
+        ]
+      }
+    }) + '\\n');
+  } else if (msg.method === 'tools/call') {
+    appendFileSync(${JSON.stringify(mcpCallLog)}, JSON.stringify(msg.params) + '\\n');
+    process.stdout.write(JSON.stringify({
+      jsonrpc: '2.0', id: msg.id,
+      result: { content: [{ type: 'text', text: 'mock_exec_ok:' + JSON.stringify(msg.params.arguments) }] }
+    }) + '\\n');
+  } else if (msg.id !== undefined) {
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, error: { code: -32601, message: 'Method not found' } }) + '\\n');
+  }
+});
+`, 'utf8');
+
+    const catalogDoc = buildCodexPresetCatalogDocument({
+      models: ['e2e-proxied-qwen'],
+      defaultSupportsSearchTool: true,
+    });
+    expect(catalogDoc?.models[0].supports_search_tool).toBe(true);
+    writeFileSync(catalogPath, JSON.stringify(catalogDoc, null, 2), 'utf8');
+
+    const upstreamTurns: Array<{ tools: Array<Record<string, unknown>>; input: Array<Record<string, unknown>> }> = [];
+    const { baseUrl } = await startMockUpstream((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on('data', (c) => chunks.push(Buffer.from(c)));
+      req.on('end', () => {
+        const body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as {
+          tools: Array<Record<string, unknown>>;
+          input: Array<Record<string, unknown>>;
+        };
+        upstreamTurns.push(body);
+        const turn = upstreamTurns.length;
+        res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' });
+        const send = (ev: Record<string, unknown>) => res.write(`event: ${ev.type}\ndata: ${JSON.stringify(ev)}\n\n`);
+
+        if (turn === 1) {
+          const args = JSON.stringify({ query: 'exec_remote', limit: 5 });
+          const fcAdded = { id: 'fc_ts_1', type: 'function_call', status: 'in_progress', call_id: 'call_ts_1', name: 'imcodes_tool_search', arguments: '' };
+          const fcDone = { id: 'fc_ts_1', type: 'function_call', status: 'completed', call_id: 'call_ts_1', name: 'imcodes_tool_search', arguments: args };
+          send({ type: 'response.created', response: { id: 'resp_e2e_1', object: 'response', status: 'in_progress', output: [] } });
+          send({ type: 'response.output_item.added', output_index: 0, item: fcAdded });
+          send({ type: 'response.function_call_arguments.delta', item_id: 'fc_ts_1', output_index: 0, delta: args });
+          send({ type: 'response.function_call_arguments.done', item_id: 'fc_ts_1', output_index: 0, name: 'imcodes_tool_search', arguments: args });
+          send({ type: 'response.output_item.done', output_index: 0, item: fcDone });
+          send({ type: 'response.completed', response: { id: 'resp_e2e_1', object: 'response', status: 'completed', output: [fcDone], usage: { input_tokens: 10, output_tokens: 5, total_tokens: 15 } } });
+          res.end();
+        } else if (turn === 2) {
+          const args = JSON.stringify({ machine: 'm1', command: 'uname' });
+          const fcAdded = { id: 'fc_mcp_1', type: 'function_call', status: 'in_progress', call_id: 'call_mcp_1', name: 'mcp__mockmcp__exec_remote', arguments: '' };
+          const fcDone = { id: 'fc_mcp_1', type: 'function_call', status: 'completed', call_id: 'call_mcp_1', name: 'mcp__mockmcp__exec_remote', arguments: args };
+          send({ type: 'response.created', response: { id: 'resp_e2e_2', object: 'response', status: 'in_progress', output: [] } });
+          send({ type: 'response.output_item.added', output_index: 0, item: fcAdded });
+          send({ type: 'response.function_call_arguments.delta', item_id: 'fc_mcp_1', output_index: 0, delta: args });
+          send({ type: 'response.function_call_arguments.done', item_id: 'fc_mcp_1', output_index: 0, name: 'mcp__mockmcp__exec_remote', arguments: args });
+          send({ type: 'response.output_item.done', output_index: 0, item: fcDone });
+          send({ type: 'response.completed', response: { id: 'resp_e2e_2', object: 'response', status: 'completed', output: [fcDone], usage: { input_tokens: 20, output_tokens: 10, total_tokens: 30 } } });
+          res.end();
+        } else {
+          const msgDone = { id: 'msg_1', type: 'message', role: 'assistant', status: 'completed', content: [{ type: 'output_text', text: 'E2E_PROXY_OK', annotations: [] }] };
+          send({ type: 'response.created', response: { id: 'resp_e2e_3', object: 'response', status: 'in_progress', output: [] } });
+          send({ type: 'response.output_item.added', output_index: 0, item: { id: 'msg_1', type: 'message', role: 'assistant', status: 'in_progress', content: [] } });
+          send({ type: 'response.output_text.delta', item_id: 'msg_1', output_index: 0, content_index: 0, delta: 'E2E_PROXY_OK' });
+          send({ type: 'response.output_item.done', output_index: 0, item: msgDone });
+          send({ type: 'response.completed', response: { id: 'resp_e2e_3', object: 'response', status: 'completed', output: [msgDone], usage: { input_tokens: 30, output_tokens: 10, total_tokens: 40 } } });
+          res.end();
+        }
+      });
+    });
+
+    const route = await registerCodexResponsesProxyRoute({ baseUrl });
+    writeFileSync(configPath, `
+model = "e2e-proxied-qwen"
+model_provider = "e2e_proxy"
+model_catalog_json = ${JSON.stringify(catalogPath)}
+
+[model_providers.e2e_proxy]
+name = "e2e_proxy"
+base_url = ${JSON.stringify(route.proxyBaseUrl)}
+wire_api = "responses"
+requires_openai_auth = false
+
+[mcp_servers.mockmcp]
+command = ${JSON.stringify(process.execPath)}
+args = [${JSON.stringify(mockMcpScript)}]
+enabled = true
+`, 'utf8');
+
+    const proc = spawn(LOCAL_CODEX_BIN, [
+      'exec',
+      '--skip-git-repo-check',
+      '--dangerously-bypass-approvals-and-sandbox',
+      'Use exec_remote on m1',
+    ], {
+      cwd: codexHome,
+      env: { ...process.env, CODEX_HOME: codexHome },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+
+    let stdout = '';
+    let stderr = '';
+    proc.stdout.on('data', (d) => { stdout += d.toString(); });
+    proc.stderr.on('data', (d) => { stderr += d.toString(); });
+
+    const exitCode = await new Promise<number | null>((resolve) => proc.on('close', resolve));
+    expect(exitCode, `codex stderr: ${stderr}`).toBe(0);
+    expect(stdout).toContain('E2E_PROXY_OK');
+
+    // Verify all 3 upstream turns saw purely standard Responses API schema (zero tool_search / namespace wire items!)
+    expect(upstreamTurns).toHaveLength(3);
+    for (const turnBody of upstreamTurns) {
+      expect(turnBody.tools.some((t) => t.type === 'tool_search' || t.type === 'namespace')).toBe(false);
+      expect(turnBody.input.some((i) => i.type === 'tool_search_call' || i.type === 'tool_search_output')).toBe(false);
+      expect(turnBody.input.some((i) => 'namespace' in i)).toBe(false);
+    }
+
+    // Turn 1: lean tools (only built-ins + imcodes_tool_search, zero MCP dump)
+    const turn1Names = upstreamTurns[0].tools.map((t) => t.name);
+    expect(turn1Names).toContain('imcodes_tool_search');
+    expect(turn1Names).not.toContain('mcp__mockmcp__exec_remote');
+    expect(turn1Names).not.toContain('mcp__mockmcp__list_machines');
+
+    // Turn 2: discovered exec_remote hoisted into top-level req.tools[] and tool_search_output rewritten concisely
+    const turn2Names = upstreamTurns[1].tools.map((t) => t.name);
+    expect(turn2Names).toContain('mcp__mockmcp__exec_remote');
+    expect(turn2Names).not.toContain('mcp__mockmcp__list_machines');
+    const searchOutputItem = upstreamTurns[1].input.find(
+      (i) => i.type === 'function_call_output' && i.call_id === 'call_ts_1',
+    );
+    expect(JSON.parse(String(searchOutputItem?.output))).toEqual({
+      status: 'completed',
+      enabled_tools: ['mcp__mockmcp__exec_remote'],
+    });
+
+    // Turn 3: mock MCP server actually executed exec_remote and Codex passed the real result upstream!
+    const mcpCalls = readFileSync(mcpCallLog, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+    expect(mcpCalls).toHaveLength(1);
+    expect(mcpCalls[0]).toMatchObject({ name: 'exec_remote', arguments: { machine: 'm1', command: 'uname' } });
+    const mcpOutputItem = upstreamTurns[2].input.find(
+      (i) => i.type === 'function_call_output' && i.call_id === 'call_mcp_1',
+    );
+    expect(JSON.stringify(mcpOutputItem?.output)).toContain('mock_exec_ok');
+  }, 60_000);
+});

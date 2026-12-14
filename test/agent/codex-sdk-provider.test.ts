@@ -5391,7 +5391,7 @@ describe('CodexSdkProvider', () => {
     expect(threadStartReq?.params?.modelProvider).toBe('minimax');
     expect(threadStartReq?.params?.config?.model_providers?.minimax).toEqual({
       name: 'minimax',
-      base_url: 'https://api.minimax.io/v1',
+      base_url: expect.stringMatching(/^http:\/\/127\.0\.0\.1:\d+\/r\/[0-9a-f]{32}$/),
       experimental_bearer_token: 'test-api-key',
       wire_api: 'responses',
     });
@@ -5441,7 +5441,7 @@ describe('CodexSdkProvider', () => {
     expect(threadStartReq?.params?.config?.disable_response_storage).toBe(true);
     expect(threadStartReq?.params?.config?.model_providers?.my_relay).toEqual({
       name: 'my_relay',
-      base_url: 'https://relay.example.com/v1',
+      base_url: expect.stringMatching(/^http:\/\/127\.0\.0\.1:\d+\/r\/[0-9a-f]{32}$/),
       experimental_bearer_token: 'sk-relay',
       wire_api: 'responses',
       http_headers: { 'X-Custom-Relay': 'enabled' },
@@ -9464,12 +9464,13 @@ describe('CodexSdkProvider normalChannel startup serialization', () => {
 
       const doc1 = JSON.parse(readFileSync(cfg1.model_catalog_json, 'utf8'));
       expect(doc1.models.map((m: { slug: string }) => m.slug)).toEqual(['sc117-qwen4-27b', 'qwen3.8-27b']);
+      expect(cfg1.model_providers?.sc117?.base_url).toMatch(/^http:\/\/127\.0\.0\.1:\d+\/r\/[0-9a-f]{32}$/);
       expect(doc1.models[0]).toMatchObject({
         context_window: 458_000,
         effective_context_window_percent: 100,
         auto_compact_token_limit: 412_200,
         tool_mode: 'direct',
-        supports_search_tool: false,
+        supports_search_tool: true,
         shell_type: 'unified_exec',
         apply_patch_tool_type: 'freeform',
         web_search_tool_type: 'text_and_image',
@@ -9520,6 +9521,7 @@ describe('CodexSdkProvider normalChannel startup serialization', () => {
       expect(cfg3.model_context_window).toBe(333_000);
       expect(cfg3.model_auto_compact_token_limit).toBe(299_700);
       const doc3 = JSON.parse(readFileSync(cfg3.model_catalog_json, 'utf8'));
+      expect(cfg3.model_providers?.env_provider?.base_url).toBe('https://env.example.com/v1');
       expect(doc3.models[0]).toMatchObject({
         tool_mode: 'code_mode_only',
         supports_search_tool: false,
@@ -9571,11 +9573,11 @@ describe('CodexSdkProvider normalChannel startup serialization', () => {
         context_window: 258_400,
         auto_compact_token_limit: 232_560,
         tool_mode: 'direct',
-        supports_search_tool: false,
+        supports_search_tool: true,
       });
 
       // 1b) Custom Codex-prefixed models (e.g. codex-team-model) without contextWindow/codexToolMode
-      // must STILL generate a catalog with 258400 + direct + supports_search_tool: false (never treated as built-in by prefix)
+      // must STILL generate a catalog with 258400 + direct + supports_search_tool: true via proxy (never treated as built-in by prefix)
       await provider.createSession({
         sessionKey: 'route-custom-codex-prefix',
         cwd: '/tmp/project',
@@ -9602,7 +9604,7 @@ describe('CodexSdkProvider normalChannel startup serialization', () => {
         context_window: 258_400,
         auto_compact_token_limit: 232_560,
         tool_mode: 'direct',
-        supports_search_tool: false,
+        supports_search_tool: true,
       });
 
       // 2) Built-in gpt-6-luna without contextWindow or codexToolMode preserves Codex native catalog
@@ -9625,7 +9627,7 @@ describe('CodexSdkProvider normalChannel startup serialization', () => {
       expect(cfgBuiltinNative.model_catalog_json).toBeUndefined();
       expect(cfgBuiltinNative.model_context_window).toBeUndefined();
 
-      // 3) Built-in gpt-6-luna WITH codexToolMode='direct' and no contextWindow fills 258400 + direct
+      // 3) Built-in gpt-6-luna WITH codexToolMode='direct' and no contextWindow fills 258400 + direct + supports_search_tool: true (via proxy)
       await provider.createSession({
         sessionKey: 'route-builtin-direct',
         cwd: '/tmp/project',
@@ -9651,34 +9653,35 @@ describe('CodexSdkProvider normalChannel startup serialization', () => {
         context_window: 258_400,
         auto_compact_token_limit: 232_560,
         tool_mode: 'direct',
-        supports_search_tool: false,
+        supports_search_tool: true,
       });
 
-      // 4) Explicit codexSupportsSearchTool: true opts in ONLY when toolMode === 'direct',
-      // generates a distinct catalog path vs default false, and is forced false in code_mode_only
+      // 4) Explicit codexSupportsSearchTool: false opts out, bypasses proxy, generates a distinct catalog path vs proxied default true,
+      // and code_mode_only also disables search and bypasses proxy
       await provider.createSession({
-        sessionKey: 'route-opt-in-search',
+        sessionKey: 'route-opt-out-search',
         cwd: '/tmp/project',
         agentId: 'sc117-custom-no-window',
         settings: {
           codexModelProvider: {
-            providerId: 'optin_search',
+            providerId: 'optout_search',
             baseUrl: 'https://relay.example.com/v1',
             wireApi: 'responses',
             models: ['sc117-custom-no-window'],
-            codexSupportsSearchTool: true,
+            codexSupportsSearchTool: false,
           },
         },
       });
-      await provider.send('route-opt-in-search', 'hello');
-      const reqOptInSearch = child.requests.filter((r) => r.method === 'thread/start').at(-1);
-      const cfgOptInSearch = reqOptInSearch?.params?.config as Record<string, any>;
-      expect(cfgOptInSearch.model_catalog_json).not.toBe(cfgCustomNoWin.model_catalog_json);
-      const docOptInSearch = JSON.parse(readFileSync(cfgOptInSearch.model_catalog_json, 'utf8'));
-      expect(docOptInSearch.models[0]).toMatchObject({
+      await provider.send('route-opt-out-search', 'hello');
+      const reqOptOutSearch = child.requests.filter((r) => r.method === 'thread/start').at(-1);
+      const cfgOptOutSearch = reqOptOutSearch?.params?.config as Record<string, any>;
+      expect(cfgOptOutSearch.model_providers?.optout_search?.base_url).toBe('https://relay.example.com/v1');
+      expect(cfgOptOutSearch.model_catalog_json).not.toBe(cfgCustomNoWin.model_catalog_json);
+      const docOptOutSearch = JSON.parse(readFileSync(cfgOptOutSearch.model_catalog_json, 'utf8'));
+      expect(docOptOutSearch.models[0]).toMatchObject({
         slug: 'sc117-custom-no-window',
         tool_mode: 'direct',
-        supports_search_tool: true,
+        supports_search_tool: false,
       });
 
       await provider.createSession({
@@ -9778,7 +9781,7 @@ describe('CodexSdkProvider normalChannel startup serialization', () => {
         params: { threadId: 'thread-1', turn: { id: 'turn-1', status: 'completed', error: null } },
       });
 
-      // 2) Rebind same route with updated provider A omitting codexSupportsSearchTool -> must revert to false
+      // 2) Rebind same route with updated provider A omitting codexSupportsSearchTool -> reverts explicit field to undefined (proxied default true)
       await provider.createSession({
         sessionKey: 'logical-rebind-1',
         bindExistingKey: routeId,
@@ -9794,20 +9797,22 @@ describe('CodexSdkProvider normalChannel startup serialization', () => {
           },
         },
       });
+      expect((provider as any).sessions.get(routeId)?.customModelProvider?.codexSupportsSearchTool).toBeUndefined();
       await provider.send(routeId, 'turn 2');
       const cfg2 = child.requests.filter((r) => r.method === 'thread/resume').at(-1)?.params?.config as Record<string, any>;
       expect(cfg2.model_context_window).toBe(258_400);
+      expect(cfg2.model_providers?.prov_a?.base_url).toMatch(/^http:\/\/127\.0\.0\.1:\d+\/r\/[0-9a-f]{32}$/);
       expect(JSON.parse(readFileSync(cfg2.model_catalog_json, 'utf8')).models[0]).toMatchObject({
         slug: 'sc117-qwen-a',
         tool_mode: 'direct',
-        supports_search_tool: false,
+        supports_search_tool: true,
       });
       child.emits({
         method: 'turn/completed',
         params: { threadId: 'thread-1', turn: { id: 'turn-2', status: 'completed', error: null } },
       });
 
-      // 3) Re-enable true, then rebind to provider B omitting it, and then provider B with non-boolean 'true' -> both false
+      // 3) Re-enable true, then rebind to provider B omitting it, and then provider B with non-boolean 'true' -> explicit field stays undefined
       await provider.createSession({
         sessionKey: 'logical-rebind-2',
         bindExistingKey: routeId,
@@ -9839,11 +9844,12 @@ describe('CodexSdkProvider normalChannel startup serialization', () => {
           },
         },
       });
+      expect((provider as any).sessions.get(routeId)?.customModelProvider?.codexSupportsSearchTool).toBeUndefined();
       await provider.send(routeId, 'turn 3');
       const cfg3 = child.requests.filter((r) => r.method === 'thread/resume').at(-1)?.params?.config as Record<string, any>;
       expect(JSON.parse(readFileSync(cfg3.model_catalog_json, 'utf8')).models[0]).toMatchObject({
         slug: 'sc117-qwen-b',
-        supports_search_tool: false,
+        supports_search_tool: true,
       });
       child.emits({
         method: 'turn/completed',
@@ -9867,12 +9873,13 @@ describe('CodexSdkProvider normalChannel startup serialization', () => {
           },
         },
       });
+      expect((provider as any).sessions.get(routeId)?.customModelProvider?.codexSupportsSearchTool).toBeUndefined();
       await provider.send(routeId, 'turn 4');
       const cfg4 = child.requests.filter((r) => r.method === 'thread/resume').at(-1)?.params?.config as Record<string, any>;
       expect(JSON.parse(readFileSync(cfg4.model_catalog_json, 'utf8')).models[0]).toMatchObject({
         slug: 'sc117-qwen-b',
         tool_mode: 'direct',
-        supports_search_tool: false,
+        supports_search_tool: true,
       });
       child.emits({
         method: 'turn/completed',
@@ -9998,9 +10005,10 @@ describe('CodexSdkProvider normalChannel startup serialization', () => {
         .filter((r) => r.method === 'thread/start' || r.method === 'thread/resume')
         .at(-1)?.params?.config as Record<string, any>;
       expect(cfgEnvDiff.model_context_window).toBe(258_400);
+      expect((provider as any).sessions.get('route-env-rebind')?.customModelProvider?.codexSupportsSearchTool).toBeUndefined();
       expect(JSON.parse(readFileSync(cfgEnvDiff.model_catalog_json, 'utf8')).models[0]).toMatchObject({
         slug: 'sc117-env-b',
-        supports_search_tool: false,
+        supports_search_tool: true,
       });
     } finally {
       await provider.disconnect();
@@ -10055,7 +10063,7 @@ describe('CodexSdkProvider normalChannel startup serialization', () => {
         params: { threadId: 'thread-1', turn: { id: 'turn-1', status: 'completed', error: null } },
       });
 
-      // 2) Full preset reload for custom model omitting contextWindow and IMCODES_CONTEXT_WINDOW -> reverts to 258400, keeps unrelated env
+      // 2) Full preset reload for custom model omitting contextWindow and IMCODES_CONTEXT_WINDOW -> reverts to 258400, keeps unrelated env, keeps proxied supports_search_tool: true
       await provider.createSession({
         sessionKey: 'logical-reload-custom-no-window',
         bindExistingKey: routeId,
@@ -10082,7 +10090,7 @@ describe('CodexSdkProvider normalChannel startup serialization', () => {
       expect(resume2.env.IMCODES_UNRELATED_VAR).toBe('keep-me');
       expect(JSON.parse(readFileSync(resume2.config.model_catalog_json, 'utf8')).models[0]).toMatchObject({
         slug: 'sc117-qwen-b',
-        supports_search_tool: false,
+        supports_search_tool: true,
       });
       child.emits({
         method: 'turn/completed',
@@ -10249,7 +10257,7 @@ describe('CodexSdkProvider normalChannel startup serialization', () => {
       expect(resume6.env.IMCODES_CONTEXT_WINDOW).toBeUndefined();
       expect(JSON.parse(readFileSync(resume6.config.model_catalog_json, 'utf8')).models[0]).toMatchObject({
         slug: 'sc117-env-b',
-        supports_search_tool: false,
+        supports_search_tool: true,
       });
     } finally {
       await provider.disconnect();

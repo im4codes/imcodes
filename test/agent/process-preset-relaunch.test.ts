@@ -412,9 +412,10 @@ describe('process-mode claude-code & codex preset/model relaunch', () => {
       fresh: true,
       ccPreset: 'PresetTeamCodexPrefix',
     });
-    const [, cmdTeam] = tmuxMocks.newSession.mock.calls.at(-1) as any[];
+    const [, cmdTeam, optsTeam] = tmuxMocks.newSession.mock.calls.at(-1) as any[];
     expect(cmdTeam).toContain('model_context_window=258400');
     expect(cmdTeam).toContain('model_auto_compact_token_limit=232560');
+    expect(optsTeam.env.OPENAI_BASE_URL).toMatch(/^http:\/\/127\.0\.0\.1:\d+\/r\/[0-9a-f]{32}$/);
     const teamCatMatch = /model_catalog_json="([^"]+)"/.exec(String(cmdTeam));
     expect(teamCatMatch?.[1]).toBeTruthy();
     const teamDoc = JSON.parse(readFileSync(teamCatMatch![1]!, 'utf8'));
@@ -424,7 +425,7 @@ describe('process-mode claude-code & codex preset/model relaunch', () => {
       context_window: 258_400,
       auto_compact_token_limit: 232_560,
       tool_mode: 'direct',
-      supports_search_tool: false,
+      supports_search_tool: true,
       shell_type: 'unified_exec',
       apply_patch_tool_type: 'freeform',
       web_search_tool_type: 'text_and_image',
@@ -448,6 +449,40 @@ describe('process-mode claude-code & codex preset/model relaunch', () => {
     const [, cmdLuna] = tmuxMocks.newSession.mock.calls.at(-1) as any[];
     expect(cmdLuna).not.toContain('model_catalog_json=');
     expect(cmdLuna).not.toContain('model_context_window=');
+
+    // Explicit opt-out (codexSupportsSearchTool: false) bypasses proxy and sets supports_search_tool: false
+    await savePresets([
+      {
+        name: 'PresetTeamNoSearch',
+        env: {
+          OPENAI_BASE_URL: 'https://team.example/v1',
+          OPENAI_API_KEY: 'sk-team',
+          OPENAI_MODEL: 'codex-team-model',
+        },
+        availableModels: [{ id: 'codex-team-model' }],
+        codexSupportsSearchTool: false,
+      },
+    ]);
+    await launchSession({
+      name: 'deck_proc_team_no_search',
+      projectName: 'procteamnosearch',
+      role: 'brain',
+      agentType: 'codex',
+      projectDir: stateDir,
+      fresh: true,
+      ccPreset: 'PresetTeamNoSearch',
+    });
+    const [, cmdNoSearch, optsNoSearch] = tmuxMocks.newSession.mock.calls.at(-1) as any[];
+    expect(optsNoSearch.env.OPENAI_BASE_URL).toBe('https://team.example/v1');
+    const noSearchCat = /model_catalog_json="([^"]+)"/.exec(String(cmdNoSearch))?.[1];
+    expect(noSearchCat).toBeTruthy();
+    expect(JSON.parse(readFileSync(noSearchCat!, 'utf8')).models[0]).toMatchObject({
+      slug: 'codex-team-model',
+      tool_mode: 'direct',
+      supports_search_tool: false,
+    });
+    const { shutdownCodexResponsesProxy } = await import('../../src/daemon/codex-responses-proxy.js');
+    await shutdownCodexResponsesProxy();
   });
 
   it('ignores preset env.IMCODES_HOME when writing process codex model_catalog_json', async () => {

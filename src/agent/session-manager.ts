@@ -110,7 +110,18 @@ import {
   isSubSessionRecord,
   unsupportedAgentTypeError,
 } from '../../shared/agent-types.js';
-import { CUSTOM_PROVIDER_SDK_AGENT_TYPES, normalizeCcPresetName, type KimiLlmConfig } from '../../shared/cc-presets.js';
+import {
+  CUSTOM_PROVIDER_SDK_AGENT_TYPES,
+  normalizeCcPresetName,
+  sanitizeCcPresetHttpHeaders,
+  type KimiLlmConfig,
+} from '../../shared/cc-presets.js';
+import {
+  registerSessionCodexProxyRoute,
+  shouldUseCodexResponsesProxy,
+  unregisterSessionCodexProxyRoute,
+  type CodexResponsesProxyUpstream,
+} from '../daemon/codex-responses-proxy.js';
 import { detectLocalAuthContext, hasLocalAuthCandidate, isExplicitlyUnsupportedLocalAuthProvider, localAuthContextEnv, type LocalAuthContext } from './local-auth-context.js';
 import { providerQuotaMetaEquals } from '../../shared/provider-quota.js';
 import { DEFAULT_CODEX_SESSION_MODEL } from '../shared/models/options.js';
@@ -1271,6 +1282,16 @@ export async function respawnSession(record: SessionRecord): Promise<boolean> {
     ...shellHistoryEnv(record.name, effectiveRecord.agentType, effectiveRecord.shellBin),
   };
 
+  if (effectiveRecord.agentType === 'codex' && launchPresetState.codexProxyUpstream) {
+    const registeredProxy = await registerSessionCodexProxyRoute(record.name, launchPresetState.codexProxyUpstream);
+    mergedEnv['OPENAI_BASE_URL'] = registeredProxy.proxyBaseUrl;
+    if (mergedEnv['CODEX_BASE_URL']) {
+      mergedEnv['CODEX_BASE_URL'] = registeredProxy.proxyBaseUrl;
+    }
+  } else {
+    unregisterSessionCodexProxyRoute(record.name);
+  }
+
   if (useRustPty) {
     try {
       await rustPtyHost.openSession(record.name, {
@@ -1530,6 +1551,7 @@ export interface PreparedProcessPresetLaunch {
   codexContextWindow?: number;
   codexAutoCompactTokenLimit?: number;
   codexCatalogPath?: string;
+  codexProxyUpstream?: CodexResponsesProxyUpstream;
   preparedWinTargets?: import('./win-launch.js').ResolvedWinTargetPlan;
 }
 
@@ -1559,6 +1581,7 @@ async function resolveProcessPresetLaunchState(opts: {
   codexContextWindow?: number;
   codexAutoCompactTokenLimit?: number;
   codexCatalogPath?: string;
+  codexProxyUpstream?: CodexResponsesProxyUpstream;
 }> {
   const ccPresets = await import('../daemon/cc-presets.js');
   const shouldSyncContextWindow = opts.syncContextWindow !== false;
@@ -1600,6 +1623,26 @@ async function resolveProcessPresetLaunchState(opts: {
     const codexAutoCompactTokenLimit = codexContextWindow !== undefined
       ? resolveCodexAutoCompactTokenLimit(codexContextWindow)
       : undefined;
+    const upstreamBaseUrl = opts.agentType === 'codex' ? (env['OPENAI_BASE_URL']?.trim() || undefined) : undefined;
+    const upstreamApiKey = opts.agentType === 'codex' ? (env['OPENAI_API_KEY']?.trim() || undefined) : undefined;
+    const httpHeaders = opts.agentType === 'codex' && preset ? sanitizeCcPresetHttpHeaders(preset.httpHeaders) : undefined;
+    const codexProxyUpstream: CodexResponsesProxyUpstream | undefined = (
+      opts.agentType === 'codex'
+      && preset
+      && upstreamBaseUrl
+      && shouldUseCodexResponsesProxy({
+        baseUrl: upstreamBaseUrl,
+        wireApi: preset.wireApi,
+        codexToolMode: preset.codexToolMode,
+        codexSupportsSearchTool: preset.codexSupportsSearchTool,
+      })
+    )
+      ? {
+          baseUrl: upstreamBaseUrl,
+          ...(upstreamApiKey ? { apiKey: upstreamApiKey } : {}),
+          ...(httpHeaders ? { httpHeaders } : {}),
+        }
+      : undefined;
     const codexCatalogPath = generateCatalog
       ? ensureCodexPresetCatalogFileSync({
           models: codexCatalogModels,
@@ -1608,6 +1651,7 @@ async function resolveProcessPresetLaunchState(opts: {
           ...(preset?.codexSupportsSearchTool !== undefined
             ? { codexSupportsSearchTool: preset.codexSupportsSearchTool }
             : {}),
+          defaultSupportsSearchTool: Boolean(codexProxyUpstream),
         })
       : undefined;
     if (shouldSyncContextWindow) {
@@ -1621,6 +1665,7 @@ async function resolveProcessPresetLaunchState(opts: {
       ...(codexContextWindow !== undefined ? { codexContextWindow } : {}),
       ...(codexAutoCompactTokenLimit !== undefined ? { codexAutoCompactTokenLimit } : {}),
       ...(codexCatalogPath ? { codexCatalogPath } : {}),
+      ...(codexProxyUpstream ? { codexProxyUpstream } : {}),
     };
   }
   if (shouldSyncContextWindow) {
@@ -1699,6 +1744,7 @@ async function prepareProcessLaunchBeforeTeardown(params: {
     ...(launchPresetState.codexContextWindow !== undefined ? { codexContextWindow: launchPresetState.codexContextWindow } : {}),
     ...(launchPresetState.codexAutoCompactTokenLimit !== undefined ? { codexAutoCompactTokenLimit: launchPresetState.codexAutoCompactTokenLimit } : {}),
     ...(launchPresetState.codexCatalogPath ? { codexCatalogPath: launchPresetState.codexCatalogPath } : {}),
+    ...(launchPresetState.codexProxyUpstream ? { codexProxyUpstream: launchPresetState.codexProxyUpstream } : {}),
     ...(preparedWinTargets ? { preparedWinTargets } : {}),
   };
 }
@@ -6563,6 +6609,7 @@ export async function launchSession(opts: LaunchOpts): Promise<void> {
     codexContextWindow?: number;
     codexAutoCompactTokenLimit?: number;
     codexCatalogPath?: string;
+    codexProxyUpstream?: CodexResponsesProxyUpstream;
   };
   if (opts.preparedProcessLaunch) {
     const ccPresets = await import('../daemon/cc-presets.js');
@@ -6613,6 +6660,15 @@ export async function launchSession(opts: LaunchOpts): Promise<void> {
       knownOpenCodeSessionIds = (await listOpenCodeSessions(projectDir, 50)).map((session) => session.id);
     }
     const launchStart = Date.now();
+    if (agentType === 'codex' && launchPresetState.codexProxyUpstream) {
+      const registeredProxy = await registerSessionCodexProxyRoute(name, launchPresetState.codexProxyUpstream);
+      mergedEnv['OPENAI_BASE_URL'] = registeredProxy.proxyBaseUrl;
+      if (mergedEnv['CODEX_BASE_URL']) {
+        mergedEnv['CODEX_BASE_URL'] = registeredProxy.proxyBaseUrl;
+      }
+    } else {
+      unregisterSessionCodexProxyRoute(name);
+    }
     nativeAgentsFenced = isNativeAgentFenceRequiredForLaunch({ sessionName: name, role, parentSession: opts.parentSession });
     const launchOpts = {
       cwd: projectDir,
@@ -6652,6 +6708,7 @@ export async function launchSession(opts: LaunchOpts): Promise<void> {
         });
       }
     } catch (error) {
+      if (agentType === 'codex') unregisterSessionCodexProxyRoute(name);
       const existing = getSession(name);
       if (existing) throw markLaunchFailure(existing, error);
       throw error;

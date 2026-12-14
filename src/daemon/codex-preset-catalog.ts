@@ -175,13 +175,15 @@ export function buildCodexPresetCatalogDocument(params: {
   contextWindow?: number;
   codexToolMode?: CcPresetCodexToolMode;
   codexSupportsSearchTool?: boolean;
+  defaultSupportsSearchTool?: boolean;
 }): CodexCatalogDocument | null {
   const uniqueModels = mergeCcPresetModelIds(undefined, params.models);
   if (uniqueModels.length === 0) return null;
 
   const toolMode: CcPresetCodexToolMode = normalizeCcPresetCodexToolMode(params.codexToolMode) ?? CODEX_DEFAULT_TOOL_MODE;
+  const explicitSupportsSearchTool = normalizeCcPresetCodexSupportsSearchTool(params.codexSupportsSearchTool);
   const supportsSearchTool = toolMode === 'direct'
-    && normalizeCcPresetCodexSupportsSearchTool(params.codexSupportsSearchTool) === true;
+    && (explicitSupportsSearchTool ?? (params.defaultSupportsSearchTool === true));
   const contextWindow = typeof params.contextWindow === 'number'
     && Number.isFinite(params.contextWindow)
     && params.contextWindow > 0
@@ -235,6 +237,7 @@ export function ensureCodexPresetCatalogFileSync(params: {
   contextWindow?: number;
   codexToolMode?: CcPresetCodexToolMode;
   codexSupportsSearchTool?: boolean;
+  defaultSupportsSearchTool?: boolean;
 }): string | undefined {
   const doc = buildCodexPresetCatalogDocument(params);
   if (!doc) return undefined;

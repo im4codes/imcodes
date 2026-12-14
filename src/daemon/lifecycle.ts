@@ -2432,6 +2432,8 @@ async function performShutdown(exitCode: number): Promise<void> {
       // every provider closes those children before browser/container teardown.
       const { disconnectAll } = await import('../agent/provider-registry.js');
       await disconnectAll();
+      const { shutdownCodexResponsesProxy } = await import('./codex-responses-proxy.js');
+      await shutdownCodexResponsesProxy();
       if (hookServer) {
         // MUST go through closeHookServer: a bare close() now looks like an
         // unexpected listener loss and would arm the hook server's rebind path
