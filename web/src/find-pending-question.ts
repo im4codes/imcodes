@@ -23,6 +23,8 @@ const TERMINAL_SESSION_STATES = new Set(['stopped', 'error']);
 export interface FindPendingAsyncQuestionsOptions {
   /** Optional wall-clock reference (`Date.now()`) for age-based expiry of historical async prompts. */
   nowMs?: number;
+  /** Keep push-suppressed and turn/age-expired prompts active (for persistent inline ChatView bottom docking until answered or inline-dismissed). */
+  includeExpiredAndSuppressed?: boolean;
 }
 
 export interface TrailingAskQuestionOptions {
@@ -238,6 +240,7 @@ export function findPendingAsyncQuestions(
 ): TrailingAskQuestion[] {
   const seen = new Set<string>();
   const pending: TrailingAskQuestion[] = [];
+  const includeExpiredAndSuppressed = options?.includeExpiredAndSuppressed === true;
   const explicitNow = typeof options?.nowMs === 'number' && Number.isFinite(options.nowMs)
     ? options.nowMs
     : undefined;
@@ -261,21 +264,26 @@ export function findPendingAsyncQuestions(
       if (event.type === 'tool.call' && toolUseId && failedToolIds.has(toolUseId)) {
         continue;
       }
-      if (toolUseId && !seen.has(toolUseId)) {
-        seen.add(toolUseId);
+      const dedupKey = toolUseId
+        ? `tool:${toolUseId}`
+        : (includeExpiredAndSuppressed && typeof event.eventId === 'string' && event.eventId ? `event:${event.eventId}` : '');
+      if (dedupKey && !seen.has(dedupKey)) {
+        seen.add(dedupKey);
         const questions = event.type === 'tool.call'
           ? extractAskQuestionsFromToolCallPayload(event.payload)
           : normalizeAskQuestionsPayload(event.payload?.questions);
         if (questions.length > 0) {
-          const expiredByTurn = humanUsersAfter >= 2 || sawHumanWithCompletedTurnAfter;
+          const expiredByTurn = !includeExpiredAndSuppressed && (humanUsersAfter >= 2 || sawHumanWithCompletedTurnAfter);
           const anchorTs = explicitNow !== undefined && maxLaterTs !== undefined
             ? Math.max(explicitNow, maxLaterTs)
             : explicitNow ?? maxLaterTs;
-          const expiredByAge = typeof event.ts === 'number'
+          const expiredByAge = !includeExpiredAndSuppressed
+            && typeof event.ts === 'number'
             && Number.isFinite(event.ts)
             && anchorTs !== undefined
             && anchorTs - event.ts > ASYNC_ASK_QUESTION_MAX_AGE_MS;
-          if (!isAskQuestionPushSuppressed(event) && !expiredByTurn && !expiredByAge) {
+          const suppressed = !includeExpiredAndSuppressed && isAskQuestionPushSuppressed(event);
+          if (!suppressed && !expiredByTurn && !expiredByAge) {
             pending.push({ toolUseId, eventId: event.eventId, questions, nonBlocking: true });
           }
         }

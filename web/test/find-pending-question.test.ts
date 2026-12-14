@@ -1227,4 +1227,63 @@ describe('resolveAskQuestionAnswerMap', () => {
     expect(mcpMap.has('ask-mcp-plain')).toBe(false);
     expect(collectHistoryAskQuestionSnapshot(mcpSurfacedEvents, { nowMs: t0 + 5_000 }).answeredToolIds.size).toBe(0);
   });
+
+  it('includes push-suppressed, turn-expired, and age-expired non-blocking asks only when includeExpiredAndSuppressed is enabled for persistent ChatView docking', () => {
+    const t0 = 1_700_000_000_000;
+    const events = [
+      {
+        eventId: 'ask-suppressed-nb',
+        type: 'ask.question',
+        ts: t0,
+        payload: {
+          toolUseId: 'tu-sup-nb',
+          nonBlocking: true,
+          [TIMELINE_SUPPRESS_PUSH_FIELD]: true,
+          questions: [{ question: 'Suppressed non-blocking?', options: [{ label: 'Yes' }] }],
+        },
+      },
+      {
+        eventId: 'u-move-1',
+        type: 'user.message',
+        ts: t0 + 1_000,
+        payload: { text: 'First unrelated message' },
+      },
+      {
+        eventId: 'a-turn-1',
+        type: 'assistant.text',
+        ts: t0 + 2_000,
+        payload: { text: 'Completed turn' },
+      },
+      {
+        eventId: 'u-move-2',
+        type: 'user.message',
+        ts: t0 + 3_000,
+        payload: { text: 'Second unrelated message' },
+      },
+      {
+        eventId: 'ask-empty-id-nb',
+        type: 'ask.question',
+        ts: t0 + 4_000,
+        payload: {
+          toolUseId: '',
+          nonBlocking: true,
+          questions: [{ question: 'Empty toolUseId non-blocking?', options: [{ label: 'Ok' }] }],
+        },
+      },
+    ];
+
+    // Modal re-surfacing keeps strict expiry & push-suppression filtering
+    expect(findPendingAsyncQuestions(events, { nowMs: t0 + ASYNC_ASK_QUESTION_MAX_AGE_MS + 10_000 })).toEqual([]);
+
+    // Persistent ChatView bottom docking retains unanswered non-blocking prompts until answered or inline-dismissed
+    expect(
+      findPendingAsyncQuestions(events, {
+        nowMs: t0 + ASYNC_ASK_QUESTION_MAX_AGE_MS + 10_000,
+        includeExpiredAndSuppressed: true,
+      }).map((q) => ({ eventId: q.eventId, toolUseId: q.toolUseId })),
+    ).toEqual([
+      { eventId: 'ask-suppressed-nb', toolUseId: 'tu-sup-nb' },
+      { eventId: 'ask-empty-id-nb', toolUseId: '' },
+    ]);
+  });
 });

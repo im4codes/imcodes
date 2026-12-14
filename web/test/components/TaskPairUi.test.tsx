@@ -1576,9 +1576,11 @@ describe('TaskPairStatusPanel', () => {
     expect(scrollBtnRule).toContain('calc(var(--task-pair-panel-width) + 12px)');
     expect(scrollBtnRule).toContain('calc(100% - 48px)');
 
-    // No un-scoped or obsolete .chat-main > .chat-pending-ask-dock sibling reservation rules remain.
+    const dockSiblingRule = new RegExp(`${hostPrefix} > \\.chat-pending-ask-dock \\{([^}]*)\\}`).exec(css)?.[1] ?? '';
+    expect(varRef(dockSiblingRule)).toBe('--task-pair-panel-width');
+
+    // No un-scoped .chat-view-wrap:has(...) descendant rules remain.
     expect(css).not.toMatch(/\.chat-view-wrap:has\([^)]*\)\s+\.(chat-view|chat-pending-ask-dock|chat-pinned-last-sent|chat-scroll-btn)\b/);
-    expect(css).not.toMatch(/>\s*\.chat-pending-ask-dock\b/);
 
     const scrollBtnOffsetIdx = css.indexOf('.chat-view-wrap > .chat-main:has(> .task-pair-status-panel:not(.is-collapsed):not(.is-fullscreen):not(.is-overlay)) > .chat-scroll-region > .chat-scroll-btn');
     const mobileBlockStart = css.indexOf('@media (max-width: 720px)', scrollBtnOffsetIdx);
@@ -1586,9 +1588,11 @@ describe('TaskPairStatusPanel', () => {
     const mobileCss = css.slice(mobileBlockStart);
     const mobileChatView = new RegExp(`${hostPrefix} > \\.chat-scroll-region > \\.chat-view,[\\s\\S]*?${hostPrefix} > \\.chat-view \\{([^}]*)\\}`).exec(mobileCss)?.[1] ?? '';
     const mobileLastSent = new RegExp(`${hostPrefix} > \\.chat-pinned-last-sent \\{([^}]*)\\}`).exec(mobileCss)?.[1] ?? '';
+    const mobileDock = new RegExp(`${hostPrefix} > \\.chat-pending-ask-dock \\{([^}]*)\\}`).exec(mobileCss)?.[1] ?? '';
     const mobileScrollBtn = new RegExp(`${hostPrefix} > \\.chat-scroll-region > \\.chat-scroll-btn,[\\s\\S]*?${hostPrefix} > \\.chat-scroll-btn \\{([^}]*)\\}`).exec(mobileCss)?.[1] ?? '';
     expect(mobileChatView).toMatch(/padding-right:\s*12px\s*;/);
     expect(mobileLastSent).toMatch(/margin-right:\s*10px\s*;/);
+    expect(mobileDock).toMatch(/padding-right:\s*10px\s*;/);
     expect(mobileScrollBtn).toMatch(/right:\s*12px\s*;/);
 
     const rootVars = new Set([...cssRule(css, ':root').matchAll(/--([\w-]+):/g)].map((match) => match[1]));
@@ -4119,16 +4123,16 @@ describe('SupervisionTaskPairSnapshotBridge warm-cache recovery', () => {
                     <div class="chat-scroll-region">
                       <div class="chat-view" data-testid="nested-chat-view">
                         <div>nested msg</div>
-                        <div class="chat-pending-ask-dock" data-testid="nested-ask-dock">nested ask</div>
                       </div>
                       <button class="chat-scroll-btn" data-testid="nested-scroll-btn" type="button">↓</button>
                     </div>
+                    <div class="chat-pending-ask-dock" data-testid="nested-ask-dock">nested ask</div>
                   </div>
                 </div>
-                <div class="chat-pending-ask-dock" data-testid="ask-dock">ask</div>
               </div>
               <button class="chat-scroll-btn" data-testid="scroll-btn" type="button">↓</button>
             </div>
+            <div class="chat-pending-ask-dock" data-testid="ask-dock">ask</div>
           </div>
         </div>
       </div>
@@ -4143,7 +4147,7 @@ describe('SupervisionTaskPairSnapshotBridge warm-cache recovery', () => {
         const q = (id: string) => document.querySelector(`[data-testid="${p}${id}"]`)!;
         return {
           chatViewPadRight: parseFloat(getComputedStyle(q('chat-view')).paddingRight),
-          askDockPadRight: Math.round(q('chat-view').getBoundingClientRect().right - q('ask-dock').getBoundingClientRect().right),
+          askDockPadRight: parseFloat(getComputedStyle(q('ask-dock')).paddingRight),
           pinnedMarginRight: parseFloat(getComputedStyle(q('pinned')).marginRight),
           scrollBtnRight: parseFloat(getComputedStyle(q('scroll-btn')).right),
         };

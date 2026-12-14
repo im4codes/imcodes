@@ -699,19 +699,24 @@ describe('ask.question timeline card in ChatView', () => {
       />,
     );
 
+    const chatMain = container.querySelector('.chat-main') as HTMLElement;
+    const scrollRegion = container.querySelector('.chat-scroll-region') as HTMLElement;
     const chatView = container.querySelector('.chat-view') as HTMLElement;
+    expect(chatMain).not.toBeNull();
+    expect(scrollRegion).not.toBeNull();
     expect(chatView).not.toBeNull();
-    const dock = chatView.querySelector('[data-testid="chat-pending-ask-dock"].chat-pending-ask-dock');
+    // Locked dock lives directly inside .chat-main outside .chat-scroll-region / .chat-view
+    const dock = chatMain.querySelector(':scope > [data-testid="chat-pending-ask-dock"].chat-pending-ask-dock');
     expect(dock).not.toBeNull();
-    // Must not sit outside .chat-scroll-region
-    expect(container.querySelector('.chat-main > .chat-pending-ask-dock')).toBeNull();
+    expect(chatView.querySelector('[data-testid="chat-pending-ask-dock"]')).toBeNull();
+    expect(scrollRegion.querySelector('[data-testid="chat-pending-ask-dock"]')).toBeNull();
     const dockedCard = dock!.querySelector('[data-event-id="ask-docked"].ask-question-timeline-card.ask-question-timeline-card-interactive');
     expect(dockedCard).not.toBeNull();
-    // Scrollable timeline must render ask-docked only once, positioned AFTER earlier & delayed events
+    // Scrollable timeline must not duplicate ask-docked while pending, and dock sits after scrollRegion
     expect(container.querySelectorAll('[data-event-id="ask-docked"]')).toHaveLength(1);
     const a59El = chatView.querySelector('[data-event-id="a-59ms"]');
     expect(a59El).not.toBeNull();
-    expect(Boolean(a59El!.compareDocumentPosition(dock!) & Node.DOCUMENT_POSITION_FOLLOWING)).toBe(true);
+    expect(Boolean(scrollRegion.compareDocumentPosition(dock!) & Node.DOCUMENT_POSITION_FOLLOWING)).toBe(true);
 
     const radios = dockedCard!.querySelectorAll('input[type="radio"]');
     fireEvent.click(radios[0]!);
@@ -758,8 +763,9 @@ describe('ask.question timeline card in ChatView', () => {
     );
 
     const chatView = container.querySelector('.chat-view') as HTMLElement;
-    const customInput = chatView.querySelector('input.ask-custom-input') as HTMLInputElement;
-    const radioInput = chatView.querySelector('input[type="radio"]') as HTMLInputElement;
+    const dock = container.querySelector('.chat-pending-ask-dock') as HTMLElement;
+    const customInput = dock.querySelector('input.ask-custom-input') as HTMLInputElement;
+    const radioInput = dock.querySelector('input[type="radio"]') as HTMLInputElement;
     expect(customInput).not.toBeNull();
     expect(radioInput).not.toBeNull();
 
@@ -1566,13 +1572,15 @@ describe('ask.question timeline card option clickability & indicators', () => {
     }
 
     // Answer the popup-dismissed async card inline and upgrade persisted disposition -> 'answered'
-    const asyncCard = container.querySelector('[data-event-id="ask-reopen-async"]') as HTMLElement;
+    const asyncCard = container.querySelector('.chat-pending-ask-dock [data-event-id="ask-reopen-async"]') as HTMLElement;
     fireEvent.click(asyncCard.querySelectorAll('label.ask-option')[1]!);
     fireEvent.click(asyncCard.querySelector('button.ask-btn-submit') as HTMLButtonElement);
     expect(onAskAnswer).toHaveBeenCalledWith('tu-reopen-async', 'C');
-    expect(asyncCard.getAttribute('data-ask-state')).toBe('answered');
-    expect(asyncCard.querySelector('.ask-question-compact-badge')?.textContent).toBe('Answered');
-    expect(asyncCard.querySelector('.ask-question-compact-answer')?.textContent).toBe('C');
+    const settledAsyncCard = container.querySelector('.chat-view [data-event-id="ask-reopen-async"]') as HTMLElement;
+    expect(settledAsyncCard).not.toBeNull();
+    expect(settledAsyncCard.getAttribute('data-ask-state')).toBe('answered');
+    expect(settledAsyncCard.querySelector('.ask-question-compact-badge')?.textContent).toBe('Answered');
+    expect(settledAsyncCard.querySelector('.ask-question-compact-answer')?.textContent).toBe('C');
 
     // Answer the popup-dismissed blocking card via dock -> hides dock and marks card answered
     const dock = screen.getByTestId('chat-pending-ask-dock');
@@ -2285,8 +2293,141 @@ describe('ask.question timeline card option clickability & indicators', () => {
     // Consumed native answer tool.result must not render as a stray standalone .chat-tool-result-row
     expect(container.querySelectorAll('.chat-tool-result-row')).toHaveLength(0);
 
-    const mcpCard = container.querySelector('[data-event-id="ask-mcp-stay"].ask-question-timeline-card');
+    const mcpCard = container.querySelector('.chat-pending-ask-dock [data-event-id="ask-mcp-stay"].ask-question-timeline-card');
+    expect(mcpCard).not.toBeNull();
     expect(mcpCard?.getAttribute('data-ask-state')).toBe('pending');
     expect(mcpCard?.querySelector('button.ask-btn-submit')).not.toBeNull();
+    expect(container.querySelectorAll('[data-event-id="ask-mcp-stay"]')).toHaveLength(1);
+  });
+
+  it('docks unanswered non-blocking ask.question outside .chat-scroll-region even after subsequent assistant/user/tool messages and deduplicates from timeline', () => {
+    const t0 = 1_797_258_000_000;
+    const nbAsk: TimelineEvent = {
+      eventId: 'ask-nb-pushup',
+      type: 'ask.question',
+      ts: t0,
+      seq: 1,
+      epoch: 1,
+      sessionId: 'deck_proj_brain',
+      source: 'daemon',
+      confidence: 'high',
+      payload: {
+        toolUseId: 'tu-nb-pushup',
+        nonBlocking: true,
+        [TIMELINE_SUPPRESS_PUSH_FIELD]: true,
+        questions: [{ header: 'Choice', question: 'Keep non-blocking card locked at bottom?', options: [{ label: 'Yes' }, { label: 'No' }] }],
+      },
+    };
+    const followups: TimelineEvent[] = [
+      makeTextEvent('a-follow-1', 'assistant.text', 'Assistant reply 1 after non-blocking question', false, t0 + 1_000),
+      makeTextEvent('u-follow-1', 'user.message', 'Unrelated follow-up user message', false, t0 + 2_000),
+      {
+        eventId: 'tc-follow-1',
+        type: 'tool.call',
+        ts: t0 + 3_000,
+        seq: 4,
+        epoch: 1,
+        sessionId: 'deck_proj_brain',
+        source: 'daemon',
+        confidence: 'high',
+        payload: { tool: 'read_file', toolCallId: 'tc-read-1', input: { path: 'a.ts' } },
+      },
+      makeTextEvent('a-follow-2', 'assistant.text', 'Assistant reply 2 pushing timeline up', false, t0 + 4_000),
+    ];
+
+    const onAskAnswer = vi.fn(() => true);
+    const { container, rerender } = render(
+      <ChatView events={[nbAsk, ...followups]} sessionId="deck_proj_brain" serverId="srv-1" loading={false} onAskAnswer={onAskAnswer} />,
+    );
+
+    const chatMain = container.querySelector('.chat-main') as HTMLElement;
+    const scrollRegion = container.querySelector('.chat-scroll-region') as HTMLElement;
+    const chatView = container.querySelector('.chat-view') as HTMLElement;
+    const dock = chatMain.querySelector(':scope > [data-testid="chat-pending-ask-dock"]') as HTMLElement | null;
+    expect(dock).not.toBeNull();
+    expect(chatView.querySelector('[data-event-id="ask-nb-pushup"]')).toBeNull();
+    expect(scrollRegion.querySelector('[data-testid="chat-pending-ask-dock"]')).toBeNull();
+    expect(container.querySelectorAll('[data-event-id="ask-nb-pushup"]')).toHaveLength(1);
+    expect(dock!.querySelector('[data-event-id="ask-nb-pushup"]')?.getAttribute('data-ask-state')).toBe('pending');
+    expect(Boolean(scrollRegion.compareDocumentPosition(dock!) & Node.DOCUMENT_POSITION_FOLLOWING)).toBe(true);
+
+    // Preview mode must never render the bottom dock
+    rerender(
+      <ChatView events={[nbAsk, ...followups]} sessionId="deck_proj_brain" serverId="srv-1" loading={false} preview onAskAnswer={onAskAnswer} />,
+    );
+    expect(container.querySelector('[data-testid="chat-pending-ask-dock"]')).toBeNull();
+  });
+
+  it('docks multiple simultaneous non-blocking questions without duplication, isolates session/server switches, and returns each card to timeline on answer or inline cancel', () => {
+    const t0 = 1_797_258_100_000;
+    const sessionId = 'deck_sub_worker_1';
+    const serverId = 'srv-a';
+    const q1: TimelineEvent = {
+      ...makeAskEvent('ask-multi-nb-1', [{ header: 'Q1', question: 'First async question?', options: [{ label: 'Opt1' }] }], 'tu-multi-1', t0),
+      sessionId,
+      payload: { toolUseId: 'tu-multi-1', nonBlocking: true, questions: [{ header: 'Q1', question: 'First async question?', options: [{ label: 'Opt1' }] }] },
+    };
+    const mid = { ...makeTextEvent('a-mid', 'assistant.text', 'Middle work output', false, t0 + 1_000), sessionId };
+    const q2: TimelineEvent = {
+      ...makeAskEvent('ask-multi-nb-2', [{ header: 'Q2', question: 'Second async question?', options: [{ label: 'Opt2' }] }], 'tu-multi-2', t0 + 2_000),
+      sessionId,
+      payload: { toolUseId: 'tu-multi-2', nonBlocking: true, questions: [{ header: 'Q2', question: 'Second async question?', options: [{ label: 'Opt2' }] }] },
+    };
+    const tail = { ...makeTextEvent('a-tail', 'assistant.text', 'Tail work output', false, t0 + 3_000), sessionId };
+    const onAskAnswer = vi.fn(() => true);
+    const dismissInline = vi.fn();
+    let closedQuestions = new Map<string, AskQuestionDisposition>([
+      [getPendingQuestionKey(sessionId, 'tu-multi-1', 'ask-multi-nb-1'), 'dismissed'],
+    ]);
+
+    const renderWith = (props: { events: TimelineEvent[]; sessionId: string; serverId: string; closed?: Map<string, AskQuestionDisposition> }) => (
+      <AskQuestionDismissContext.Provider value={{ serverId: props.serverId, closedQuestions: props.closed ?? closedQuestions, dismiss: vi.fn(), dismissInline }}>
+        <ChatView events={props.events} sessionId={props.sessionId} serverId={props.serverId} loading={false} onAskAnswer={onAskAnswer} />
+      </AskQuestionDismissContext.Provider>
+    );
+
+    const { container, rerender } = render(renderWith({ events: [q1, mid, q2, tail], sessionId, serverId }));
+    const dock = container.querySelector('.chat-main > [data-testid="chat-pending-ask-dock"]') as HTMLElement;
+    expect(dock).not.toBeNull();
+    // Popup 'dismissed' keeps q1 docked & interactive alongside q2, and neither duplicates in .chat-view
+    expect(dock.querySelectorAll('.ask-question-timeline-card')).toHaveLength(2);
+    expect(container.querySelectorAll('[data-event-id="ask-multi-nb-1"]')).toHaveLength(1);
+    expect(container.querySelectorAll('[data-event-id="ask-multi-nb-2"]')).toHaveLength(1);
+    expect(container.querySelector('.chat-view [data-event-id="ask-multi-nb-1"]')).toBeNull();
+    expect(container.querySelector('.chat-view [data-event-id="ask-multi-nb-2"]')).toBeNull();
+
+    // Answer q1 -> q1 immediately leaves dock and returns to its original timeline position before a-mid; q2 stays docked
+    const card1 = dock.querySelector('[data-event-id="ask-multi-nb-1"]') as HTMLElement;
+    fireEvent.click(card1.querySelector('label.ask-option')!);
+    fireEvent.click(card1.querySelector('button.ask-btn-submit') as HTMLButtonElement);
+    expect(onAskAnswer).toHaveBeenCalledWith('tu-multi-1', '[Q1] Opt1');
+
+    expect(dock.querySelectorAll('.ask-question-timeline-card')).toHaveLength(1);
+    expect(dock.querySelector('[data-event-id="ask-multi-nb-2"]')).not.toBeNull();
+    const returnedQ1 = container.querySelector('.chat-view [data-event-id="ask-multi-nb-1"]') as HTMLElement;
+    const midEl = container.querySelector('.chat-view [data-event-id="a-mid"]') as HTMLElement;
+    expect(returnedQ1?.getAttribute('data-ask-state')).toBe('answered');
+    expect(Boolean(returnedQ1.compareDocumentPosition(midEl) & Node.DOCUMENT_POSITION_FOLLOWING)).toBe(true);
+
+    // Switching to another session/server with an overlapping eventId/toolUseId clears submittedAskAnswers synchronously
+    const otherSessionQ1: TimelineEvent = { ...q1, sessionId: 'deck_sub_worker_2' };
+    rerender(renderWith({ events: [otherSessionQ1], sessionId: 'deck_sub_worker_2', serverId }));
+    expect(container.querySelector('.chat-main > [data-testid="chat-pending-ask-dock"] [data-event-id="ask-multi-nb-1"]')).not.toBeNull();
+    rerender(renderWith({ events: [q1], sessionId, serverId: 'srv-b' }));
+    expect(container.querySelector('.chat-main > [data-testid="chat-pending-ask-dock"] [data-event-id="ask-multi-nb-1"]')).not.toBeNull();
+
+    // Returning to original session and inline-cancelling q2 removes q2 from dock into compact unanswered state in .chat-view
+    rerender(renderWith({ events: [q1, mid, q2, tail], sessionId, serverId }));
+    const card2 = container.querySelector('.chat-main > [data-testid="chat-pending-ask-dock"] [data-event-id="ask-multi-nb-2"]') as HTMLElement;
+    fireEvent.click(card2.querySelector('button.ask-btn-cancel') as HTMLButtonElement);
+    expect(dismissInline).toHaveBeenCalledWith(sessionId, 'tu-multi-2', 'ask-multi-nb-2');
+
+    closedQuestions = new Map<string, AskQuestionDisposition>([
+      [getPendingQuestionKey(sessionId, 'tu-multi-1', 'ask-multi-nb-1'), 'answered'],
+      [getPendingQuestionKey(sessionId, 'tu-multi-2', 'ask-multi-nb-2'), 'inline_dismissed'],
+    ]);
+    rerender(renderWith({ events: [q1, mid, q2, tail], sessionId, serverId, closed: closedQuestions }));
+    expect(container.querySelector('[data-testid="chat-pending-ask-dock"]')).toBeNull();
+    expect(container.querySelector('.chat-view [data-event-id="ask-multi-nb-2"]')?.getAttribute('data-ask-state')).toBe('unanswered');
   });
 });

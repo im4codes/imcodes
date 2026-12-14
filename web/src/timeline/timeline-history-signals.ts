@@ -2,7 +2,16 @@ import { CHAT_MESSAGE_ORIGINS, classifyUserMessageOrigin } from '@shared/chat-me
 import { SDK_SUBAGENT_DETAIL_KIND } from '@shared/sdk-subagent-status.js';
 import { TASK_PAIR_TIMELINE_EVENT } from '@shared/task-pair.js';
 import {
+  extractAskQuestionsFromToolCallPayload,
+  normalizeAskQuestionsPayload,
+  resolveAskQuestionEventToolUseId,
+} from '@shared/ask-question-normalize.js';
+import {
+  extractToolResultIdentity,
+  findPendingAsyncQuestions,
   findTrailingAskQuestionWithBoundary,
+  isInteractiveNonBlockingAskEvent,
+  readUserMessageAskToolUseId,
   type TrailingAskQuestion,
 } from '../find-pending-question.js';
 import type { TimelineEvent } from '../ws-client.js';
@@ -48,7 +57,10 @@ export interface TimelineHistorySignals {
   readonly lastUserMessage: { index: number; event: TimelineEvent } | null;
   readonly latestMemoryContextIndex: number;
   readonly trailingAskQuestion: TrailingAskQuestion | null;
+  readonly trailingAskEvent: TimelineEvent | null;
   readonly trailingAskStopIndex: number;
+  readonly askLifecycleEntries: ReadonlyArray<{ readonly index: number; readonly event: TimelineEvent }>;
+  readonly pendingAsyncAskEntries: ReadonlyArray<{ readonly index: number; readonly event: TimelineEvent }>;
   readonly lastVisibleTs: number;
   readonly lastVisibleIndex: number;
 }
@@ -197,6 +209,71 @@ function hasOverwrittenPrefixSignal(
   return false;
 }
 
+function isAskLifecycleCandidate(event: TimelineEvent): boolean {
+  if (event.hidden) return false;
+  if (event.type === 'ask.question') return true;
+  if (event.type === 'tool.call') return isInteractiveNonBlockingAskEvent(event);
+  if (event.type === 'tool.result') return Boolean(extractToolResultIdentity(event.payload));
+  if (event.type === 'user.message') return Boolean(readUserMessageAskToolUseId(event.payload));
+  return false;
+}
+
+function derivePendingAsyncAskEntries(
+  entries: ReadonlyArray<{ readonly index: number; readonly event: TimelineEvent }>,
+): Array<{ index: number; event: TimelineEvent }> {
+  if (entries.length === 0) return [];
+  const pending = findPendingAsyncQuestions(
+    entries.map((entry) => entry.event),
+    { includeExpiredAndSuppressed: true },
+  );
+  if (pending.length === 0) return [];
+  const resolved: Array<{ index: number; event: TimelineEvent }> = [];
+  for (const question of pending) {
+    let fallbackEntry: { index: number; event: TimelineEvent } | null = null;
+    for (let i = entries.length - 1; i >= 0; i -= 1) {
+      const entry = entries[i]!;
+      const ev = entry.event;
+      if (resolveAskQuestionEventToolUseId(ev) !== question.toolUseId) continue;
+      if (!question.toolUseId.trim() && question.eventId && ev.eventId !== question.eventId) continue;
+      if (ev.type === 'ask.question' && normalizeAskQuestionsPayload(ev.payload?.questions).length > 0) {
+        resolved.push(entry);
+        fallbackEntry = null;
+        break;
+      }
+      if (
+        fallbackEntry === null
+        && ev.type === 'tool.call'
+        && extractAskQuestionsFromToolCallPayload(ev.payload).length > 0
+      ) {
+        fallbackEntry = entry;
+      }
+    }
+    if (fallbackEntry !== null) {
+      resolved.push(fallbackEntry);
+    }
+  }
+  return resolved;
+}
+
+function resolveCanonicalTrailingAskEntry(
+  askLifecycleEntries: ReadonlyArray<{ readonly index: number; readonly event: TimelineEvent }>,
+  question: TrailingAskQuestion,
+  fallbackEvent: TimelineEvent | null,
+  fallbackIndex: number,
+): { event: TimelineEvent | null; index: number } {
+  for (let i = askLifecycleEntries.length - 1; i >= 0; i -= 1) {
+    const entry = askLifecycleEntries[i]!;
+    const ev = entry.event;
+    if (ev.type !== 'ask.question') continue;
+    if (resolveAskQuestionEventToolUseId(ev) !== question.toolUseId) continue;
+    if (!question.toolUseId.trim() && question.eventId && ev.eventId !== question.eventId) continue;
+    if (normalizeAskQuestionsPayload(ev.payload?.questions).length > 0) {
+      return { event: ev, index: entry.index };
+    }
+  }
+  return { event: fallbackEvent, index: fallbackIndex };
+}
+
 function buildFullTimelineHistorySignals(
   sessionId: string | null | undefined,
   events: readonly TimelineEvent[],
@@ -211,6 +288,7 @@ function buildFullTimelineHistorySignals(
   };
   const taskPairEvents: TimelineEvent[] = [];
   const todoCandidateEvents: TimelineEvent[] = [];
+  const askLifecycleEntries: Array<{ index: number; event: TimelineEvent }> = [];
   let assignmentsMap: Map<string, LiveAssignmentStatus> | null = null;
   let hasAnyToolEvent = false;
   let latestToolOrFileTs = 0;
@@ -221,6 +299,9 @@ function buildFullTimelineHistorySignals(
 
   for (let i = 0; i < events.length; i += 1) {
     const event = events[i];
+    if (isAskLifecycleCandidate(event)) {
+      askLifecycleEntries.push({ index: i, event });
+    }
     if (!hasAnyToolEvent && TIMELINE_TOOL_LIKE_EVENT_TYPES.has(event.type)) {
       hasAnyToolEvent = true;
     }
@@ -259,6 +340,14 @@ function buildFullTimelineHistorySignals(
   }
 
   const askScan = findTrailingAskQuestionWithBoundary(events);
+  const rawTrailingAskEvent = askScan.question && askScan.stopIndex >= 0
+    ? events[askScan.stopIndex] ?? null
+    : null;
+  const canonicalTrailing = askScan.question
+    ? resolveCanonicalTrailingAskEntry(askLifecycleEntries, askScan.question, rawTrailingAskEvent, askScan.stopIndex)
+    : { event: null, index: -1 };
+  const trailingAskEvent = canonicalTrailing.event;
+  const pendingAsyncAskEntries = derivePendingAsyncAskEntries(askLifecycleEntries);
   return {
     sessionId,
     events,
@@ -277,7 +366,10 @@ function buildFullTimelineHistorySignals(
     lastUserMessage,
     latestMemoryContextIndex,
     trailingAskQuestion: askScan.question,
+    trailingAskEvent,
     trailingAskStopIndex: askScan.stopIndex,
+    askLifecycleEntries,
+    pendingAsyncAskEntries,
     lastVisibleTs,
     lastVisibleIndex,
   };
@@ -322,6 +414,11 @@ export function evaluateTimelineHistorySignals(
 
   let taskPairEventsCopy: TimelineEvent[] | null = null;
   let todoCandidateEventsCopy: TimelineEvent[] | null = null;
+  let askLifecycleEntriesCopy: Array<{ index: number; event: TimelineEvent }> | null = null;
+  let askLifecycleMutated = prev.askLifecycleEntries.some((entry) => entry.index >= tailStart);
+  if (askLifecycleMutated) {
+    askLifecycleEntriesCopy = prev.askLifecycleEntries.filter((entry) => entry.index < tailStart);
+  }
   let assignmentsCopy: Map<string, LiveAssignmentStatus> | null = null;
   let assignmentChanged = false;
   let hasAnyToolEvent = prev.hasAnyToolEvent;
@@ -333,6 +430,13 @@ export function evaluateTimelineHistorySignals(
 
   for (let i = tailStart; i < events.length; i += 1) {
     const event = events[i];
+    if (isAskLifecycleCandidate(event)) {
+      askLifecycleMutated = true;
+      if (!askLifecycleEntriesCopy) {
+        askLifecycleEntriesCopy = prev.askLifecycleEntries.filter((entry) => entry.index < tailStart);
+      }
+      askLifecycleEntriesCopy.push({ index: i, event });
+    }
     if (!hasAnyToolEvent && TIMELINE_TOOL_LIKE_EVENT_TYPES.has(event.type)) {
       hasAnyToolEvent = true;
     }
@@ -406,6 +510,18 @@ export function evaluateTimelineHistorySignals(
   const trailingAskStopIndex = askScan.stopIndex >= 0
     ? askScan.stopIndex
     : (prev.trailingAskQuestion === null ? prev.trailingAskStopIndex : -1);
+  const askLifecycleEntries = askLifecycleEntriesCopy ?? prev.askLifecycleEntries;
+  const pendingAsyncAskEntries = askLifecycleMutated
+    ? derivePendingAsyncAskEntries(askLifecycleEntries)
+    : prev.pendingAsyncAskEntries;
+  const rawTrailingAskEvent = !askScan.question || askScan.stopIndex < 0
+    ? null
+    : (askScan.stopIndex === prev.trailingAskStopIndex && prev.trailingAskEvent && askScan.stopIndex < tailStart
+      ? prev.trailingAskEvent
+      : (events[askScan.stopIndex] ?? null));
+  const trailingAskEvent = askScan.question
+    ? resolveCanonicalTrailingAskEntry(askLifecycleEntries, askScan.question, rawTrailingAskEvent, askScan.stopIndex).event
+    : null;
 
   const sdkAgentEvents = sdkAcc.mutated ? sdkAcc.events : prev.sdkAgentEvents;
   const taskPairEvents = taskPairEventsCopy ?? prev.taskPairEvents;
@@ -433,7 +549,10 @@ export function evaluateTimelineHistorySignals(
     lastUserMessage,
     latestMemoryContextIndex,
     trailingAskQuestion: askScan.question,
+    trailingAskEvent,
     trailingAskStopIndex,
+    askLifecycleEntries,
+    pendingAsyncAskEntries,
     lastVisibleTs,
     lastVisibleIndex,
   };

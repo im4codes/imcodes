@@ -3670,6 +3670,15 @@ const EMPTY_SDK_SUBAGENT_STATUS: SdkSubagentAggregationResult = {
   diagnostics: [],
 };
 
+const EMPTY_SUBMITTED_ASK_ANSWERS: Readonly<Record<string, string>> = {};
+
+interface DockedPendingAskEntry {
+  event: TimelineEvent;
+  toolUseId: string;
+  questionsOverride?: AskQuestionItem[];
+  toolUseIdOverride?: string;
+}
+
 function ChatViewImpl({ events: eventsProp, loading, refreshing = false, historyStatus, loadingOlder, hasOlderHistory = true, historyGap, onLoadOlder, sessionState, sessionId, sessions, onScrollBottomFn, preview, visible = true, onPreviewFile, onCloudDocClick, onRemoteDesktopClick, onCollabJump, ws, onInsertPath, workdir, onViewRepo, serverId, onOpenLocalWebPreview, readOnlyFiles = false, scopeFilesToSession = false, canManageFileShares = true, scopeTaskPairs = false, taskPairPanelVisitKey, onQuote, onResendFailed, onForceSync, onLoadMessageContext, messagePinsEnabled = false, hideFilePanel = false, hideTaskPairPanel = false, pendingCollapseOverlay, onPendingCollapseConsumed, onAskAnswer }: Props) {
   recordPerfRender('ChatView');
   const { t, i18n } = useTranslation();
@@ -3688,72 +3697,36 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
     historySignalsRef.current = next;
     return next;
   }, [sessionId, events]);
-  const trailingAskQuestion = historySignals.trailingAskQuestion;
-  const activeAskQuestionEvent = useMemo(() => {
-    if (!trailingAskQuestion || !onAskAnswer || preview) return null;
-    let fallbackToolCallEvent: TimelineEvent | null = null;
-    for (let i = events.length - 1; i >= 0; i -= 1) {
-      const ev = events[i];
-      if (ev.hidden) continue;
-      if (resolveAskQuestionEventToolUseId(ev) !== trailingAskQuestion.toolUseId) continue;
-      if (!trailingAskQuestion.toolUseId.trim() && trailingAskQuestion.eventId && ev.eventId !== trailingAskQuestion.eventId) continue;
-      if (ev.type === 'ask.question' && normalizeAskQuestionsPayload(ev.payload?.questions).length > 0) {
-        return ev;
-      }
-      if (fallbackToolCallEvent === null && isAskQuestionToolCallEvent(ev)) {
-        fallbackToolCallEvent = ev;
-      }
-    }
-    return fallbackToolCallEvent;
-  }, [events, trailingAskQuestion, onAskAnswer, preview]);
-  const activeAskQuestionEventId = activeAskQuestionEvent?.eventId ?? null;
   const askQuestionDismissal = useContext(AskQuestionDismissContext);
   const closedQuestions = askQuestionDismissal?.serverId === serverId ? askQuestionDismissal?.closedQuestions : undefined;
-  const activeAskDisposition = activeAskQuestionEvent
-    ? closedQuestions?.get(getPendingQuestionKey(
-      activeAskQuestionEvent.sessionId,
-      resolveAskQuestionEventToolUseId(activeAskQuestionEvent),
-      activeAskQuestionEvent.eventId,
-    ))
-    : undefined;
-  const isDismissedAsk = activeAskDisposition === 'answered' || activeAskDisposition === 'inline_dismissed';
-  const [submittedAskEventId, setSubmittedAskEventId] = useState<string | null>(null);
-  const [submittedAskAnswers, setSubmittedAskAnswers] = useState<Record<string, string>>({});
+  const askScopeKey = `${serverId ?? ''}\0${sessionId ?? ''}`;
+  const [submittedAskState, setSubmittedAskState] = useState<{ scopeKey: string; answers: Record<string, string> }>(() => ({
+    scopeKey: askScopeKey,
+    answers: {},
+  }));
+  const submittedAskAnswers = submittedAskState.scopeKey === askScopeKey
+    ? submittedAskState.answers
+    : EMPTY_SUBMITTED_ASK_ANSWERS;
   useEffect(() => {
-    setSubmittedAskEventId(null);
-    setSubmittedAskAnswers((prev) => (Object.keys(prev).length === 0 ? prev : {}));
-  }, [sessionId, serverId]);
-  useEffect(() => {
-    if (activeAskQuestionEventId && submittedAskEventId && activeAskQuestionEventId !== submittedAskEventId) {
-      setSubmittedAskEventId(null);
-    }
-  }, [activeAskQuestionEventId, submittedAskEventId]);
-  const isDockedPendingAsk = Boolean(
-    activeAskQuestionEvent
-    && activeAskQuestionEventId
-    && !isDismissedAsk
-    && submittedAskEventId !== activeAskQuestionEventId,
-  );
+    setSubmittedAskState((prev) => (prev.scopeKey === askScopeKey ? prev : { scopeKey: askScopeKey, answers: {} }));
+  }, [askScopeKey]);
   const recordSubmittedAskAnswer = useCallback((eventId: string | undefined, toolUseId: string, answer: string) => {
-    setSubmittedAskAnswers((prev) => {
-      const next = { ...prev };
+    setSubmittedAskState((prev) => {
+      const base = prev.scopeKey === askScopeKey ? prev.answers : {};
+      const next = { ...base };
       if (eventId) next[eventId] = answer;
       if (toolUseId) next[toolUseId] = answer;
-      return next;
+      return { scopeKey: askScopeKey, answers: next };
     });
-  }, []);
+  }, [askScopeKey]);
   const handleDockedAskAnswer = useCallback((toolUseId: string, answer: string, eventId?: string) => {
     if (!onAskAnswer) return false;
-    const resolvedEventId = eventId ?? activeAskQuestionEventId ?? undefined;
-    const result = forwardAskAnswer(onAskAnswer, toolUseId, answer, resolvedEventId);
-    if (result !== false && resolvedEventId) {
-      recordSubmittedAskAnswer(resolvedEventId, toolUseId, answer);
-      if (resolvedEventId === activeAskQuestionEventId) {
-        setSubmittedAskEventId(resolvedEventId);
-      }
+    const result = forwardAskAnswer(onAskAnswer, toolUseId, answer, eventId);
+    if (result !== false) {
+      recordSubmittedAskAnswer(eventId, toolUseId, answer);
     }
     return result;
-  }, [onAskAnswer, activeAskQuestionEventId, recordSubmittedAskAnswer]);
+  }, [onAskAnswer, recordSubmittedAskAnswer]);
   const handleTimelineAskAnswer = useMemo(() => (
     onAskAnswer
       ? (toolUseId: string, answer: string, eventId?: string) => {
@@ -3765,12 +3738,6 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
         }
       : undefined
   ), [onAskAnswer, recordSubmittedAskAnswer]);
-  const dockedAskQuestionsOverride = useMemo(
-    () => (activeAskQuestionEvent?.type === 'tool.call' && trailingAskQuestion?.questions
-      ? normalizeAskQuestionsPayload(trailingAskQuestion.questions)
-      : undefined),
-    [activeAskQuestionEvent?.type, trailingAskQuestion?.questions],
-  );
   useEffect(() => {
     if (!deleteErrorKey) return undefined;
     const timer = setTimeout(() => setDeleteErrorKey(null), 8_000);
@@ -4675,6 +4642,122 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
     }
     return set;
   }, [windowEvents]);
+  const mergedViewEvents = useMemo(() => {
+    const byId = new Map<string, TimelineEvent>();
+    const windowIndexById = new Map<string, number>();
+    for (let i = 0; i < windowEvents.length; i += 1) {
+      const ev = windowEvents[i];
+      if (ev.eventId) windowIndexById.set(ev.eventId, derivedTail.windowStartIndex + i);
+    }
+    const mergedAsyncFallbackCalls: Array<{ index: number; event: TimelineEvent }> = [];
+    for (let i = 0; i < viewItems.length; i += 1) {
+      const item = viewItems[i];
+      if (item.type !== 'event' || !item.event?.eventId) continue;
+      byId.set(item.event.eventId, item.event);
+      if (
+        item.event.type === 'tool.call'
+        && isInteractiveNonBlockingAskEvent(item.event)
+        && item.event.payload?._toolFailed !== true
+      ) {
+        mergedAsyncFallbackCalls.push({
+          index: windowIndexById.get(item.event.eventId) ?? (derivedTail.windowStartIndex + i),
+          event: item.event,
+        });
+      }
+    }
+    return { byId, mergedAsyncFallbackCalls };
+  }, [viewItems, windowEvents, derivedTail.windowStartIndex]);
+  const dockedPendingAskEntries = useMemo<DockedPendingAskEntry[]>(() => {
+    if (preview || !onAskAnswer) return [];
+    const candidateEntries: Array<{
+      index: number;
+      event: TimelineEvent;
+      questionsOverride?: AskQuestionItem[];
+      toolUseIdOverride?: string;
+    }> = [];
+    for (const entry of historySignals.pendingAsyncAskEntries) {
+      const ev = mergedViewEvents.byId.get(entry.event.eventId) ?? entry.event;
+      candidateEntries.push({ index: entry.index, event: ev });
+    }
+    for (const entry of mergedViewEvents.mergedAsyncFallbackCalls) {
+      candidateEntries.push(entry);
+    }
+    if (historySignals.trailingAskQuestion && historySignals.trailingAskEvent) {
+      const ev = mergedViewEvents.byId.get(historySignals.trailingAskEvent.eventId) ?? historySignals.trailingAskEvent;
+      candidateEntries.push({
+        index: historySignals.trailingAskStopIndex >= 0 ? historySignals.trailingAskStopIndex : Number.MAX_SAFE_INTEGER,
+        event: ev,
+        ...(ev.type === 'tool.call'
+          ? {
+              questionsOverride: normalizeAskQuestionsPayload(historySignals.trailingAskQuestion.questions),
+              toolUseIdOverride: historySignals.trailingAskQuestion.toolUseId,
+            }
+          : {}),
+      });
+    }
+    if (candidateEntries.length === 0) return [];
+    const resolved: Array<DockedPendingAskEntry & { index: number }> = [];
+    const seenEventIds = new Set<string>();
+    const seenToolIds = new Set<string>();
+    for (const candidate of candidateEntries) {
+      const ev = candidate.event;
+      if (!ev.eventId || ev.hidden) continue;
+      const tid = resolveAskQuestionEventToolUseId(ev);
+      if (ev.type === 'tool.call' && tid && failedFallbackToolIds.has(tid)) continue;
+      if (seenEventIds.has(ev.eventId)) continue;
+      if (tid && seenToolIds.has(tid)) continue;
+      const disposition = closedQuestions?.get(getPendingQuestionKey(ev.sessionId, tid, ev.eventId));
+      if (disposition === 'answered' || disposition === 'inline_dismissed') continue;
+      if (
+        askAnswerMap.has(ev.eventId)
+        || Boolean(submittedAskAnswers[ev.eventId])
+        || (tid && Boolean(submittedAskAnswers[tid]))
+      ) {
+        continue;
+      }
+      seenEventIds.add(ev.eventId);
+      if (tid) seenToolIds.add(tid);
+      const questionsOverride = ev.type === 'tool.call'
+        ? (candidate.questionsOverride ?? extractAskQuestionsFromToolCallPayload(ev.payload))
+        : undefined;
+      resolved.push({
+        index: candidate.index,
+        event: ev,
+        toolUseId: tid,
+        ...(ev.type === 'tool.call'
+          ? {
+              questionsOverride,
+              toolUseIdOverride: candidate.toolUseIdOverride ?? tid,
+            }
+          : {}),
+      });
+    }
+    resolved.sort((a, b) => a.index - b.index);
+    return resolved.map(({ index: _index, ...entry }) => entry);
+  }, [
+    preview,
+    onAskAnswer,
+    historySignals.pendingAsyncAskEntries,
+    historySignals.trailingAskQuestion,
+    historySignals.trailingAskEvent,
+    historySignals.trailingAskStopIndex,
+    mergedViewEvents,
+    failedFallbackToolIds,
+    closedQuestions,
+    askAnswerMap,
+    submittedAskAnswers,
+  ]);
+  const dockedEventIdSet = useMemo(
+    () => new Set(dockedPendingAskEntries.map((entry) => entry.event.eventId)),
+    [dockedPendingAskEntries],
+  );
+  const dockedToolUseIdSet = useMemo(() => {
+    const set = new Set<string>();
+    for (const entry of dockedPendingAskEntries) {
+      if (entry.toolUseId) set.add(entry.toolUseId);
+    }
+    return set;
+  }, [dockedPendingAskEntries]);
   const assistantBlockTextById = useMemo(() => {
     const map = new Map<string, string>();
     for (const item of viewItems) {
@@ -4857,10 +4940,21 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
     [hiddenRenderedItemCount, effectiveRenderLimit, viewItems],
   );
   const visibleScrollViewItems = useMemo(
-    () => (isDockedPendingAsk && activeAskQuestionEventId
-      ? renderedViewItems.filter((item) => !(item.type === 'event' && item.event?.eventId === activeAskQuestionEventId))
+    () => (dockedEventIdSet.size > 0
+      ? renderedViewItems.filter((item) => {
+          if (item.type !== 'event' || !item.event) return true;
+          if (dockedEventIdSet.has(item.event.eventId)) return false;
+          if (
+            dockedToolUseIdSet.size > 0
+            && (item.event.type === 'ask.question' || isAskQuestionToolCallEvent(item.event))
+          ) {
+            const tid = resolveAskQuestionEventToolUseId(item.event);
+            if (tid && dockedToolUseIdSet.has(tid)) return false;
+          }
+          return true;
+        })
       : renderedViewItems),
-    [renderedViewItems, isDockedPendingAsk, activeAskQuestionEventId],
+    [renderedViewItems, dockedEventIdSet, dockedToolUseIdSet],
   );
   // The "earlier messages are still loading" row lives IN the list (between the older cached block and the
   // stitched newest block), so its arrival and removal take the same layout/anchor path as any other row.
@@ -5921,7 +6015,9 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
   // engaged with auto-follow. Preview mode keeps its existing "always follow"
   // contract because it is a tiny live monitor, not a reading surface.
   // Skip while prepending older history so anchor restoration can preserve position.
-  const dockedAskKey = isDockedPendingAsk ? activeAskQuestionEventId : null;
+  const dockedAskKey = dockedPendingAskEntries.length > 0
+    ? dockedPendingAskEntries.map((entry) => entry.event.eventId).join('\0')
+    : null;
   const prevDockedAskKeyRef = useRef<string | null>(null);
   useLayoutEffect(() => {
     const revisionChanged = renderedRevision !== prevRenderedRevisionRef.current;
@@ -7632,11 +7728,11 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
                   />
                 );
               }
-              return <ChatEvent key={item.key} event={item.event!} visible={visible} sessionName={sessionId ?? undefined} sessions={sessions} taskPairMergedEvents={item.taskPairMergedEvents} onPathClick={pathClickHandler} onCloudDocClick={cloudDocClickHandler} onRemoteDesktopClick={remoteDesktopClickHandler} onRemoteDesktopQuote={remoteDesktopQuoteHandler} onCollabJump={collabJumpHandler} onUrlClick={urlClickHandler} onFileChangeOpen={fileChangeOpenHandler} onDownload={downloadHandler} onHtmlPreview={htmlPreviewHandler} onImagePreview={imagePreviewHandler} onOpenLocalWebPreview={onOpenLocalWebPreview} serverId={serverId} onResendFailed={onResendFailed} isPendingAskQuestion={(isDockedPendingAsk && activeAskQuestionEventId === item.event!.eventId) || (!preview && isInteractiveNonBlockingAskEvent(item.event!) && !(item.event!.type === 'tool.call' && failedFallbackToolIds.has(resolveAskQuestionEventToolUseId(item.event!))) && !askAnswerMap.has(item.event!.eventId))} answeredText={askAnswerMap.get(item.event!.eventId)} onAskAnswer={handleTimelineAskAnswer} />;
+              return <ChatEvent key={item.key} event={item.event!} visible={visible} sessionName={sessionId ?? undefined} sessions={sessions} taskPairMergedEvents={item.taskPairMergedEvents} onPathClick={pathClickHandler} onCloudDocClick={cloudDocClickHandler} onRemoteDesktopClick={remoteDesktopClickHandler} onRemoteDesktopQuote={remoteDesktopQuoteHandler} onCollabJump={collabJumpHandler} onUrlClick={urlClickHandler} onFileChangeOpen={fileChangeOpenHandler} onDownload={downloadHandler} onHtmlPreview={htmlPreviewHandler} onImagePreview={imagePreviewHandler} onOpenLocalWebPreview={onOpenLocalWebPreview} serverId={serverId} onResendFailed={onResendFailed} isPendingAskQuestion={dockedEventIdSet.has(item.event!.eventId) || (!preview && isInteractiveNonBlockingAskEvent(item.event!) && !(item.event!.type === 'tool.call' && failedFallbackToolIds.has(resolveAskQuestionEventToolUseId(item.event!))) && !askAnswerMap.has(item.event!.eventId))} answeredText={askAnswerMap.get(item.event!.eventId)} onAskAnswer={handleTimelineAskAnswer} />;
             }
             return (
               <div key={item.key} class="chat-linked-event-group">
-                <ChatEvent event={item.event!} visible={visible} sessionName={sessionId ?? undefined} sessions={sessions} onPathClick={pathClickHandler} onCloudDocClick={cloudDocClickHandler} onRemoteDesktopClick={remoteDesktopClickHandler} onRemoteDesktopQuote={remoteDesktopQuoteHandler} onCollabJump={collabJumpHandler} onUrlClick={urlClickHandler} onFileChangeOpen={fileChangeOpenHandler} onDownload={downloadHandler} onHtmlPreview={htmlPreviewHandler} onImagePreview={imagePreviewHandler} onOpenLocalWebPreview={onOpenLocalWebPreview} serverId={serverId} onResendFailed={onResendFailed} isPendingAskQuestion={(isDockedPendingAsk && activeAskQuestionEventId === item.event!.eventId) || (!preview && isInteractiveNonBlockingAskEvent(item.event!) && !(item.event!.type === 'tool.call' && failedFallbackToolIds.has(resolveAskQuestionEventToolUseId(item.event!))) && !askAnswerMap.has(item.event!.eventId))} answeredText={askAnswerMap.get(item.event!.eventId)} onAskAnswer={handleTimelineAskAnswer} />
+                <ChatEvent event={item.event!} visible={visible} sessionName={sessionId ?? undefined} sessions={sessions} onPathClick={pathClickHandler} onCloudDocClick={cloudDocClickHandler} onRemoteDesktopClick={remoteDesktopClickHandler} onRemoteDesktopQuote={remoteDesktopQuoteHandler} onCollabJump={collabJumpHandler} onUrlClick={urlClickHandler} onFileChangeOpen={fileChangeOpenHandler} onDownload={downloadHandler} onHtmlPreview={htmlPreviewHandler} onImagePreview={imagePreviewHandler} onOpenLocalWebPreview={onOpenLocalWebPreview} serverId={serverId} onResendFailed={onResendFailed} isPendingAskQuestion={dockedEventIdSet.has(item.event!.eventId) || (!preview && isInteractiveNonBlockingAskEvent(item.event!) && !(item.event!.type === 'tool.call' && failedFallbackToolIds.has(resolveAskQuestionEventToolUseId(item.event!))) && !askAnswerMap.has(item.event!.eventId))} answeredText={askAnswerMap.get(item.event!.eventId)} onAskAnswer={handleTimelineAskAnswer} />
                 {linkedEvents.map((linkedEvent) => (
                   <ChatEvent
                     key={linkedEvent.eventId}
@@ -7657,7 +7753,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
                     onOpenLocalWebPreview={onOpenLocalWebPreview}
                     serverId={serverId}
                     onResendFailed={onResendFailed}
-                    isPendingAskQuestion={(isDockedPendingAsk && activeAskQuestionEventId === linkedEvent.eventId) || (!preview && isInteractiveNonBlockingAskEvent(linkedEvent) && !(linkedEvent.type === 'tool.call' && failedFallbackToolIds.has(resolveAskQuestionEventToolUseId(linkedEvent))) && !askAnswerMap.has(linkedEvent.eventId))}
+                    isPendingAskQuestion={dockedEventIdSet.has(linkedEvent.eventId) || (!preview && isInteractiveNonBlockingAskEvent(linkedEvent) && !(linkedEvent.type === 'tool.call' && failedFallbackToolIds.has(resolveAskQuestionEventToolUseId(linkedEvent))) && !askAnswerMap.has(linkedEvent.eventId))}
                     answeredText={askAnswerMap.get(linkedEvent.eventId)}
                     onAskAnswer={handleTimelineAskAnswer}
                   />
@@ -7666,23 +7762,6 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
             );
             }}
           />
-          {isDockedPendingAsk && activeAskQuestionEvent && (
-            <div class="chat-pending-ask-dock" data-testid="chat-pending-ask-dock">
-              <AskQuestionTimelineCard
-                event={activeAskQuestionEvent}
-                serverId={serverId}
-                showTime
-                isPending
-                onAskAnswer={handleDockedAskAnswer}
-                {...(activeAskQuestionEvent.type === 'tool.call'
-                  ? {
-                      questionsOverride: dockedAskQuestionsOverride,
-                      toolUseIdOverride: trailingAskQuestion?.toolUseId,
-                    }
-                  : {})}
-              />
-            </div>
-          )}
           {!loading && <div ref={bottomRef} />}
         </div>
         {!preview && showScrollBtn && (
@@ -7702,6 +7781,26 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
           </button>
         )}
         </div>
+        {dockedPendingAskEntries.length > 0 && (
+          <div class="chat-pending-ask-dock" data-testid="chat-pending-ask-dock">
+            {dockedPendingAskEntries.map((entry) => (
+              <AskQuestionTimelineCard
+                key={entry.event.eventId}
+                event={entry.event}
+                serverId={serverId}
+                showTime
+                isPending
+                onAskAnswer={handleDockedAskAnswer}
+                {...(entry.questionsOverride
+                  ? {
+                      questionsOverride: entry.questionsOverride,
+                      toolUseIdOverride: entry.toolUseIdOverride,
+                    }
+                  : {})}
+              />
+            ))}
+          </div>
+        )}
         {selMenu && !preview && (
           <div
             ref={selMenuRef}
