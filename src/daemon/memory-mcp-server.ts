@@ -115,7 +115,7 @@ import {
 import {
   EXECUTION_POOL_DAEMON_RPC_PATH,
   EXECUTION_POOL_SDKS_HOOK_PATH,
-  type ExecutionPoolMcpToolName,
+  type ExecutionPoolDaemonRpcToolName,
 } from '../../shared/execution-pool-mcp.js';
 import { registerP2pMcpTools, type P2pMcpToolDeps } from './p2p-mcp-tools.js';
 import { P2P_DAEMON_RPC_PATH, type P2pMcpToolName } from '../../shared/p2p-mcp-tools.js';
@@ -922,7 +922,7 @@ export function mergeDefaultToolDeps(
               rejectStopped: true,
               env: initialBridgeEnv,
             });
-            return async (name: ExecutionPoolMcpToolName, input?: unknown) => {
+            return async (name: ExecutionPoolDaemonRpcToolName, input?: unknown) => {
               const response = await postExecutionPoolHook({ serverId: caller.serverId, tool: name, input });
               const result = response.result;
               if (!result || typeof result !== 'object' || Array.isArray(result)) {

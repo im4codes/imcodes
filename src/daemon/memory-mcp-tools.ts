@@ -453,7 +453,7 @@ export interface MemoryMcpToolDeps {
   legacyToolForwarder?: import('./task-pairs/legacy-tools.js').TaskPairLegacyToolForwarder;
   /** Production stdio seam: execute execution_pool_get/set in the daemon process so pools update synchronously. */
   invokeDaemonExecutionPoolTool?: (
-    name: import('../../shared/execution-pool-mcp.js').ExecutionPoolMcpToolName,
+    name: import('../../shared/execution-pool-mcp.js').ExecutionPoolDaemonRpcToolName,
     input?: unknown,
   ) => Promise<Record<string, unknown>> | Record<string, unknown>;
   /** Production stdio seam: execute p2p_* in the daemon process where activeRuns & ServerLink live. */

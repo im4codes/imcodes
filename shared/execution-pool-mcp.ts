@@ -27,6 +27,9 @@ export const EXECUTION_POOL_MCP_TOOLS = {
   GET: 'execution_pool_get',
   SET: 'execution_pool_set',
 } as const;
+export const EXECUTION_POOL_DAEMON_INTERNAL_TOOLS = {
+  SET_SCOPED: 'execution_pool_set_scoped',
+} as const;
 export const EXECUTION_POOL_SDKS_HOOK_PATH = '/execution-pool-sdks' as const;
 export const EXECUTION_POOL_DAEMON_RPC_PATH = '/execution-pool/tool' as const;
 export const EXECUTION_POOL_DAEMON_TOOL_NAMES = [
@@ -37,6 +40,16 @@ export type ExecutionPoolMcpToolName = typeof EXECUTION_POOL_MCP_TOOLS[keyof typ
 const EXECUTION_POOL_DAEMON_TOOL_NAME_SET: ReadonlySet<string> = new Set(EXECUTION_POOL_DAEMON_TOOL_NAMES);
 export function isExecutionPoolDaemonToolName(value: unknown): value is ExecutionPoolMcpToolName {
   return typeof value === 'string' && EXECUTION_POOL_DAEMON_TOOL_NAME_SET.has(value);
+}
+export const EXECUTION_POOL_DAEMON_RPC_TOOL_NAMES = [
+  EXECUTION_POOL_MCP_TOOLS.GET,
+  EXECUTION_POOL_MCP_TOOLS.SET,
+  EXECUTION_POOL_DAEMON_INTERNAL_TOOLS.SET_SCOPED,
+] as const;
+export type ExecutionPoolDaemonRpcToolName = typeof EXECUTION_POOL_DAEMON_RPC_TOOL_NAMES[number];
+const EXECUTION_POOL_DAEMON_RPC_TOOL_NAME_SET: ReadonlySet<string> = new Set(EXECUTION_POOL_DAEMON_RPC_TOOL_NAMES);
+export function isExecutionPoolDaemonRpcToolName(value: unknown): value is ExecutionPoolDaemonRpcToolName {
+  return typeof value === 'string' && EXECUTION_POOL_DAEMON_RPC_TOOL_NAME_SET.has(value);
 }
 export const EXECUTION_POOL_MCP_ROLES = SUPERVISION_EXECUTION_POOL_ROLES;
 export type ExecutionPoolMcpRole = SupervisionExecutionPoolRole;

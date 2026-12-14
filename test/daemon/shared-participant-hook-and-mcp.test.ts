@@ -314,6 +314,23 @@ describe('hook-server shared participant isolation', () => {
       isParticipantTurn: true,
       participantAuthority: 'sma.jwt.part.1',
     });
+
+    // Scoped internal RPC maps to execution_pool_set when explicit scope is provided, and rejects missing scope.
+    const scopedPoolMissing = await requestHook(port, 'POST', EXECUTION_POOL_DAEMON_RPC_PATH, 'deck_shared_main', {
+      tool: 'execution_pool_set_scoped',
+      input: { concurrencyCap: 7 },
+    });
+    expect(scopedPoolMissing.status).toBe(200);
+    expect(scopedPoolMissing.body).toMatchObject({ ok: true, result: { status: 'error', reason: MCP_ERROR_REASONS.VALIDATION_FAILED } });
+    const scopedPoolValid = await requestHook(port, 'POST', EXECUTION_POOL_DAEMON_RPC_PATH, 'deck_shared_main', {
+      tool: 'execution_pool_set_scoped',
+      input: { concurrencyCap: 7, scope: 'device' },
+    });
+    expect(scopedPoolValid.status).toBe(200);
+    expect(scopedPoolValid.body).toMatchObject({ ok: true, result: { status: 'ok', writableScope: 'device' } });
+    expect(invokeExecutionPoolMcpTool).toHaveBeenCalledTimes(2);
+    expect(invokeExecutionPoolMcpTool.mock.calls[1]?.[1]).toBe('execution_pool_set');
+    expect(invokeExecutionPoolMcpTool.mock.calls[1]?.[2]).toEqual({ concurrencyCap: 7, scope: 'device' });
     expect(blockedPref.body).toMatchObject({
       ok: true,
       result: { status: 'error', reason: MCP_ERROR_REASONS.SCOPE_FORBIDDEN },

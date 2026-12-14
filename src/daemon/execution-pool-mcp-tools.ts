@@ -16,11 +16,13 @@ import { HookRateLimitError } from './shared-machine-authority.js';
 import { DAEMON_MEMORY_WORKER_STALE_RUNTIME_ERROR } from './memory-mcp-error-codes.js';
 import { HOOK_SESSION_CREDENTIAL_ERROR } from '../../shared/hook-session-credential.js';
 import {
+  EXECUTION_POOL_DAEMON_INTERNAL_TOOLS,
   EXECUTION_POOL_MCP_TOOLS,
   EXECUTION_POOL_MCP_LIMITS,
   configFromExecutionPoolEntry,
   executionPoolEntryFromConfig,
   validateExecutionPoolMcpPatch,
+  type ExecutionPoolDaemonRpcToolName,
   type ExecutionPoolMcpPatch,
 } from '../../shared/execution-pool-mcp.js';
 import { MCP_ERROR_REASONS } from '../../shared/memory-mcp-errors.js';
@@ -71,7 +73,7 @@ export interface ExecutionPoolMcpToolDeps {
   saveKnowledge?: (updates: readonly LearnedModelTierInput[]) => Promise<LearnedModelTierRecord[]> | LearnedModelTierRecord[];
   /** Production stdio seam: execute execution_pool_get/set inside the main daemon so cached pools update synchronously. */
   invokeDaemonTool?: (
-    name: typeof EXECUTION_POOL_MCP_TOOLS[keyof typeof EXECUTION_POOL_MCP_TOOLS],
+    name: ExecutionPoolDaemonRpcToolName,
     input?: unknown,
   ) => Promise<Record<string, unknown>> | Record<string, unknown>;
   /** Shared/external-CLI participant turn check so HTTP/in-process MCP refuses restricted turns consistently with stdio. */
@@ -300,12 +302,22 @@ export function createExecutionPoolMcpToolHandlers(caller: McpRuntimeCaller, dep
   };
 
   const classifyExecutionPoolError = (err: unknown): {
-    kind: 'legacy_404' | 'unreachable_or_timeout' | 'auth_refusal' | 'other';
+    kind: 'legacy_404' | 'unsupported_daemon_rpc' | 'unreachable_or_timeout' | 'auth_refusal' | 'other';
     message: string;
   } => {
     const message = err instanceof Error ? err.message : String(err);
     const statusCode = (err as { statusCode?: unknown } | null)?.statusCode;
     const errCode = (err as { code?: unknown } | null)?.code;
+    // Check legacy tool-rejection signals BEFORE the generic `/forbidden/i` check
+    // because old daemons reject unknown internal RPC tool names with HTTP 400
+    // `daemon_execution_pool_tool_forbidden`.
+    if (
+      message === 'daemon_execution_pool_tool_forbidden'
+      || statusCode === 501
+      || (statusCode === 400 && /tool_forbidden|unsupported|unknown.*tool/i.test(message))
+    ) {
+      return { kind: 'unsupported_daemon_rpc', message };
+    }
     if (statusCode === 404 || /\bstatus 404\b/i.test(message)) {
       return { kind: 'legacy_404', message };
     }
@@ -373,11 +385,27 @@ export function createExecutionPoolMcpToolHandlers(caller: McpRuntimeCaller, dep
         MCP_ERROR_REASONS.SCOPE_FORBIDDEN,
       );
     }
+    const explicitOrParticipantScope = turnAccess.kind === 'participant'
+      ? (parsed.scope ?? SUPERVISION_DEFAULTS_SCOPE.DEVICE)
+      : parsed.scope;
+    const useScopedDaemonRpc = explicitOrParticipantScope !== undefined;
     if (!deps.invokeDaemonTool) return localFallback();
     try {
+      if (useScopedDaemonRpc) {
+        const scopedInput = input && typeof input === 'object' && !Array.isArray(input)
+          ? { ...(input as Record<string, unknown>), scope: explicitOrParticipantScope }
+          : { scope: explicitOrParticipantScope };
+        return await deps.invokeDaemonTool(EXECUTION_POOL_DAEMON_INTERNAL_TOOLS.SET_SCOPED, scopedInput);
+      }
       return await deps.invokeDaemonTool(EXECUTION_POOL_MCP_TOOLS.SET, input);
     } catch (err) {
       const classified = classifyExecutionPoolError(err);
+      if (useScopedDaemonRpc && (classified.kind === 'unsupported_daemon_rpc' || classified.kind === 'legacy_404')) {
+        return error(
+          `running main daemon does not support explicit scope="${explicitOrParticipantScope}" execution pool writes (${classified.message}); upgrade or restart the main daemon first`,
+          MCP_ERROR_REASONS.FEATURE_DISABLED,
+        );
+      }
       if (classified.kind === 'legacy_404') {
         return localFallback();
       }

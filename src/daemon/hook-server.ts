@@ -18,9 +18,12 @@ import { hookClaimAllowed, hookCredentialMatches, sameHookCredential } from './h
 import { HOOK_SESSION_CREDENTIAL_ERROR, HOOK_SESSION_CREDENTIAL_HEADER } from '../../shared/hook-session-credential.js';
 import { FS_READ_ERROR_CODES } from '../../shared/fs-read-error-codes.js';
 import {
+  EXECUTION_POOL_DAEMON_INTERNAL_TOOLS,
   EXECUTION_POOL_DAEMON_RPC_PATH,
+  EXECUTION_POOL_MCP_TOOLS,
   EXECUTION_POOL_SDKS_HOOK_PATH,
-  isExecutionPoolDaemonToolName,
+  isExecutionPoolDaemonRpcToolName,
+  validateExecutionPoolMcpPatch,
   type ExecutionPoolMcpToolName,
 } from '../../shared/execution-pool-mcp.js';
 import {
@@ -2017,10 +2020,41 @@ export async function startHookServer(
           res.end(JSON.stringify({ ok: false, error: initialCheck.error }));
           return;
         }
-        if (!isExecutionPoolDaemonToolName(body.tool)) {
+        if (!isExecutionPoolDaemonRpcToolName(body.tool)) {
           res.writeHead(400, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify({ ok: false, error: 'daemon_execution_pool_tool_forbidden' }));
           return;
+        }
+        let dispatchedTool: ExecutionPoolMcpToolName;
+        if (body.tool === EXECUTION_POOL_DAEMON_INTERNAL_TOOLS.SET_SCOPED) {
+          const parsedPatch = validateExecutionPoolMcpPatch(body.input);
+          if ('error' in parsedPatch) {
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({
+              ok: true,
+              result: {
+                status: 'error',
+                reason: MCP_ERROR_REASONS.VALIDATION_FAILED,
+                message: parsedPatch.error,
+              },
+            }));
+            return;
+          }
+          if (parsedPatch.scope === undefined) {
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({
+              ok: true,
+              result: {
+                status: 'error',
+                reason: MCP_ERROR_REASONS.VALIDATION_FAILED,
+                message: `${EXECUTION_POOL_DAEMON_INTERNAL_TOOLS.SET_SCOPED} requires an explicit scope ("account" or "device")`,
+              },
+            }));
+            return;
+          }
+          dispatchedTool = EXECUTION_POOL_MCP_TOOLS.SET;
+        } else {
+          dispatchedTool = body.tool;
         }
         const participantTurn = await readEffectiveHookParticipantTurn(initialCheck.session.name, options.verifyCliControl);
         const postCheck = validateHookRuntimeSession(senderSessionName, body, 'daemon_execution_pool_identity_unavailable');
@@ -2059,8 +2093,8 @@ export async function startHookServer(
         }
         const invoke = options.invokeExecutionPoolMcpTool ?? invokeDaemonExecutionPoolMcpTool;
         const result = options.invokeExecutionPoolMcpTool
-          ? await invoke(effectiveCaller, body.tool, body.input)
-          : await invokeDaemonExecutionPoolMcpTool(effectiveCaller, body.tool, body.input, {
+          ? await invoke(effectiveCaller, dispatchedTool, body.input)
+          : await invokeDaemonExecutionPoolMcpTool(effectiveCaller, dispatchedTool, body.input, {
               ...(options.verifyCliControl ? { verifyCliControl: options.verifyCliControl } : {}),
             });
         res.writeHead(200, { 'Content-Type': 'application/json' });
