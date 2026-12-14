@@ -1,3 +1,3 @@
 # GEMINI.md
 
-See `CLAUDE.md` for project architecture, commands, and conventions.
+See `AGENTS.md` for project architecture, commands, and conventions.
