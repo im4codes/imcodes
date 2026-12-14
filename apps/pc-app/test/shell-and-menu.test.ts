@@ -576,6 +576,7 @@ describe('PC App V1 shell lifecycle, server menu switcher, and sandboxed server 
       expect(findMenuItem(menu, 'voice:mic-test')?.label).toBe(tPcApp(locale, 'menu.voice.micTest'));
       expect(findMenuItem(menu, 'voice:global-input')?.label).toBe(tPcApp(locale, 'menu.voice.globalInput'));
       expect(findMenuItem(menu, 'voice:global-input')?.label).toContain('Shift');
+      expect(findMenuItem(menu, 'view:status-ticker')?.label).toBe(tPcApp(locale, 'menu.view.statusTickerMac'));
       expect(findMenuItem(menu, 'help:docs')?.label).toBe(tPcApp(locale, 'menu.help.docs'));
       expect(menu.find((m) => m.label === tPcApp(locale, 'menu.edit.label'))).toBeDefined();
       expect(menu.find((m) => m.label === tPcApp(locale, 'menu.view.label'))).toBeDefined();
@@ -2439,6 +2440,7 @@ describe('PC App V1 shell lifecycle, server menu switcher, and sandboxed server 
     };
     const sentToRenderer: Array<{ channel: string; payload: unknown }> = [];
     const activeTargetUpdates: Array<unknown> = [];
+    const statusSnapshotUpdates: Array<unknown> = [];
     let mainWin: ReturnType<typeof createFakeShellWindow> | null = null;
 
     const shell = createPcAppShell({
@@ -2448,6 +2450,9 @@ describe('PC App V1 shell lifecycle, server menu switcher, and sandboxed server 
       ipcMain,
       onGlobalVoiceActiveTarget: (target) => {
         activeTargetUpdates.push(target);
+      },
+      onDesktopStatusSnapshot: (snapshot) => {
+        statusSnapshotUpdates.push(snapshot);
       },
       createMainWindow: (opts) => {
         const win = createFakeShellWindow({ webPreferences: opts.webPreferences });
@@ -2556,6 +2561,78 @@ describe('PC App V1 shell lifecycle, server menu switcher, and sandboxed server 
     mainWin!.webContentsEmitter.emit('did-navigate');
     expect(await pendingSend).toEqual({ ok: false, error: 'navigation' });
     expect(activeTargetUpdates[activeTargetUpdates.length - 1]).toBeNull();
+    expect(statusSnapshotUpdates[statusSnapshotUpdates.length - 1]).toEqual({ target: null, activeTasks: [] });
+
+    // Status-only payload (e.g. Global Task Mode with no open chat session) preserves null voice target while syncing activeTasks
+    expect(
+      await setTargetHandler(
+        { sender: mainWin!.webContents, senderFrame: trustedFrame },
+        {
+          activeTasks: [
+            {
+              serverId: 'srv-remote',
+              serverName: 'mini',
+              brainLabel: 'Cx1',
+              title: 'macOS ticker build',
+              status: 'in_audit',
+              stage: 'in_audit',
+              round: 1,
+              reworkCount: 0,
+              checklistImplemented: 4,
+              checklistAudited: 3,
+              checklistTotal: 4,
+              needsAttention: false,
+              priority: 4,
+              updatedAt: 5000,
+            },
+          ],
+        },
+      ),
+    ).toBe(true);
+    expect(activeTargetUpdates[activeTargetUpdates.length - 1]).toBeNull();
+    expect(statusSnapshotUpdates[statusSnapshotUpdates.length - 1]).toMatchObject({
+      target: null,
+      activeTasks: [{ serverName: 'mini', brainLabel: 'Cx1', title: 'macOS ticker build', stage: 'in_audit' }],
+    });
+
+    // Platform menu parity: win32 exposes floating pill toggle, linux omits it cleanly
+    const winMenu = buildAppMenuTemplate({
+      platform: 'win32',
+      appName: 'IM.codes',
+      locale: 'zh-CN',
+      servers: [],
+      activeOrigin: null,
+      statusTickerEnabled: false,
+      onSelectServer: () => {},
+      onAddServer: () => {},
+      onRemoveServer: () => {},
+      onReload: () => {},
+      onForceReload: () => {},
+      onToggleDevTools: () => {},
+      onClearSession: () => {},
+      onBindFallback: () => {},
+      onOpenDocs: () => {},
+    });
+    expect(findMenuItem(winMenu, 'view:status-ticker')?.label).toBe(tPcApp('zh-CN', 'menu.view.statusTickerWin'));
+    expect(findMenuItem(winMenu, 'view:status-ticker')?.checked).toBe(false);
+
+    const linuxMenu = buildAppMenuTemplate({
+      platform: 'linux',
+      appName: 'IM.codes',
+      locale: 'en',
+      servers: [],
+      activeOrigin: null,
+      onSelectServer: () => {},
+      onAddServer: () => {},
+      onRemoveServer: () => {},
+      onReload: () => {},
+      onForceReload: () => {},
+      onToggleDevTools: () => {},
+      onClearSession: () => {},
+      onBindFallback: () => {},
+      onOpenDocs: () => {},
+    });
+    expect(findMenuItem(linuxMenu, 'view:status-ticker')).toBeUndefined();
 
     await shell.dispose();
     rmSync(userDataDir, { recursive: true, force: true });

@@ -1,7 +1,7 @@
 import type {
-  GlobalVoiceActiveTarget,
   GlobalVoiceSendRequest,
   GlobalVoiceSendResult,
+  PcAppActiveTargetIpcPayload,
 } from '@shared/pc-voice-global.js';
 
 type CapacitorRuntime = {
@@ -278,7 +278,7 @@ export interface PcAppBridge {
     pushRemotePcm?: (options: { sessionId: string; pcmBase64: string }) => Promise<{ ok: boolean; error?: string }>;
     stopRemoteSession?: (options: { sessionId: string; abort?: boolean }) => Promise<{ ok: boolean; error?: string }>;
     subscribeRemoteEvents?: (listener: (event: PcAppRemoteVoiceEvent) => void) => () => void;
-    setActiveTarget?: (target: GlobalVoiceActiveTarget | null) => Promise<boolean> | void;
+    setActiveTarget?: (target: PcAppActiveTargetIpcPayload) => Promise<boolean> | void;
     subscribeSendToActive?: (listener: (payload: GlobalVoiceSendRequest) => void) => () => void;
     ackSendToActive?: (requestId: string, result: GlobalVoiceSendResult) => Promise<boolean> | void;
   };

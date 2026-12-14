@@ -37,6 +37,8 @@ export interface AppMenuOptions {
   onOpenMicTest?: () => void;
   globalVoiceEnabled?: boolean;
   onToggleGlobalVoice?: (enabled: boolean) => void;
+  statusTickerEnabled?: boolean;
+  onToggleStatusTicker?: (enabled: boolean) => void;
   onSelectServer: (origin: string) => void;
   onAddServer: () => void;
   onSwitchServer?: () => void;
@@ -420,6 +422,20 @@ export function buildAppMenuTemplate(options: AppMenuOptions): MenuItemOptionsLi
         { role: 'zoomOut', label: t('menu.view.zoomOut') },
         { type: 'separator' },
         { role: 'togglefullscreen', label: t('menu.view.toggleFullScreen') },
+        ...(platform === 'darwin' || platform === 'win32'
+          ? [
+              { type: 'separator' } satisfies MenuItemOptionsLike,
+              {
+                id: 'view:status-ticker',
+                label: platform === 'darwin'
+                  ? t('menu.view.statusTickerMac')
+                  : t('menu.view.statusTickerWin'),
+                type: 'checkbox' as const,
+                checked: options.statusTickerEnabled ?? true,
+                click: () => options.onToggleStatusTicker?.(!(options.statusTickerEnabled ?? true)),
+              } satisfies MenuItemOptionsLike,
+            ]
+          : []),
       ],
     },
     serverMenu,

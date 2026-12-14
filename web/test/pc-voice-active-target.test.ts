@@ -18,13 +18,16 @@ vi.mock('../src/session-send-transport.js', async (importOriginal) => {
 });
 
 import {
+  buildPcAppStatusActiveTasks,
   dispatchGlobalVoiceTextToActiveSession,
   extractGlobalVoiceRecentMessages,
   hasOpenInlineAskQuestion,
   mapSessionStateToGlobalVoiceState,
   resolveGlobalVoiceActiveTarget,
+  resolvePcAppDesktopStatusPayload,
   type GlobalVoiceWsClient,
 } from '../src/pc-voice-active-target.js';
+import type { GlobalTaskSummaryRow } from '@shared/global-task-mode.js';
 
 function makeEvent(
   id: string,
@@ -372,5 +375,171 @@ describe('pc-voice-active-target', () => {
       getTimelineEvents: (_srv, name) => (name === 'deck_sub_sub1' ? [askEvent] : []),
     });
     expect(afterAnswerTarget?.state).toBe('running');
+  });
+
+  it('merges cross-machine global tasks and local supervision snapshot, strips raw tsk_ IDs, excludes terminal tasks, and supports dashboard status sync', () => {
+    const globalTasks: GlobalTaskSummaryRow[] = [
+      {
+        serverId: 'srv-1',
+        serverName: 'k1-srv',
+        serverOnline: true,
+        projectName: 'imcodes',
+        brainSession: 'deck_proj_brain',
+        brainLabel: 'Ag2',
+        taskId: 'tsk_abc123',
+        title: 'tsk_abc123', // raw ID placeholder should not leak!
+        status: 'working',
+        flags: [],
+        round: 1,
+        checklist: { total: 4, implemented: 2, audited: 0 },
+        executorLabel: 'Exec1',
+        createdAt: 100,
+        updatedAt: 200,
+        isTerminal: false,
+        needsAttention: false,
+      },
+      {
+        serverId: 'srv-2',
+        serverName: 'mini',
+        serverOnline: true,
+        projectName: 'imcodes',
+        brainSession: 'deck_mini_brain',
+        brainLabel: 'Cx1',
+        taskId: 'tsk_def456',
+        title: 'macOS Status Ticker',
+        status: 'rework',
+        flags: ['blocked'],
+        round: 2,
+        reworkCount: 1,
+        checklist: { total: 5, implemented: 4, audited: 3 },
+        executorLabel: 'Ag3',
+        createdAt: 100,
+        updatedAt: 300,
+        isTerminal: false,
+        needsAttention: true,
+      },
+      {
+        serverId: 'srv-2',
+        serverName: 'mini',
+        serverOnline: true,
+        projectName: 'imcodes',
+        brainSession: 'deck_mini_brain',
+        brainLabel: 'Cx1',
+        taskId: 'tsk_done999',
+        title: 'Finished Job',
+        status: 'done',
+        flags: [],
+        round: 1,
+        checklist: { total: 2, implemented: 2, audited: 2 },
+        createdAt: 100,
+        updatedAt: 400,
+        isTerminal: true,
+        needsAttention: false,
+      },
+    ];
+
+    const localSnapshot = {
+      authoritative: true,
+      serverId: 'srv-1',
+      scopeKey: 'srv-1\u0000imcodes\u0000deck_proj_brain',
+      tasks: [
+        {
+          taskId: 'tsk_abc123',
+          title: 'Fix CI Regression',
+          updatedAt: 500,
+          pair: {
+            status: 'in_audit',
+            flags: [],
+            round: 1,
+            checklist: { total: 4, implemented: 4, audited: 3 },
+            updatedAt: 500,
+          },
+        },
+      ],
+      taskTitles: { tsk_abc123: 'Fix CI Regression' },
+      assignments: [{ taskId: 'tsk_abc123', role: 'auditor', label: 'AuditBot' }],
+    };
+
+    const merged = buildPcAppStatusActiveTasks({
+      globalTasks,
+      localSnapshot,
+      selectedServerId: 'srv-1',
+      localServerName: 'k1-srv',
+      sessions: [MAIN_SESSION],
+    });
+
+    expect(merged).toHaveLength(2);
+    // Blocked task sorts first (priority 1), then in_audit updated by local snapshot
+    expect(merged[0]).toMatchObject({
+      serverName: 'mini',
+      brainLabel: 'Cx1',
+      title: 'macOS Status Ticker',
+      stage: 'blocked',
+      round: 2,
+      reworkCount: 1,
+    });
+    expect(merged[1]).toMatchObject({
+      serverName: 'k1-srv',
+      brainLabel: 'Main Brain',
+      title: 'Fix CI Regression',
+      stage: 'in_audit',
+      agentLabel: 'AuditBot',
+      checklistImplemented: 4,
+      checklistAudited: 3,
+      checklistTotal: 4,
+    });
+    expect(JSON.stringify(merged)).not.toContain('tsk_');
+
+    // Local terminal update drops stale non-terminal global entry immediately
+    const afterDone = buildPcAppStatusActiveTasks({
+      globalTasks,
+      localSnapshot: {
+        ...localSnapshot,
+        tasks: [{ taskId: 'tsk_abc123', title: 'Fix CI Regression', updatedAt: 600, pair: { status: 'done', updatedAt: 600 } }],
+      },
+      selectedServerId: 'srv-1',
+      localServerName: 'k1-srv',
+      sessions: [MAIN_SESSION],
+    });
+    expect(afterDone).toHaveLength(1);
+    expect(afterDone[0]?.serverName).toBe('mini');
+
+    // On Dashboard (manualDashboard: true, no active session target), activeTasks still sync over IPC when authenticated
+    const dashPayload = resolvePcAppDesktopStatusPayload({
+      authenticated: true,
+      selectedServerId: 'srv-1',
+      serverName: 'k1-srv',
+      manualDashboard: true,
+      activeSession: 'deck_proj_brain',
+      focusedSubId: null,
+      openSubIds: new Set(),
+      sessions: [MAIN_SESSION],
+      subSessions: [],
+      pendingQuestions: [],
+      getTimelineEvents: () => [],
+      globalTasks,
+      localSnapshot,
+    });
+    expect(dashPayload).not.toBeNull();
+    expect('sessionName' in dashPayload!).toBe(false);
+    expect((dashPayload as { activeTasks: unknown[] }).activeTasks).toHaveLength(2);
+
+    // Logged out clears everything cleanly
+    expect(
+      resolvePcAppDesktopStatusPayload({
+        authenticated: false,
+        selectedServerId: 'srv-1',
+        serverName: 'k1-srv',
+        manualDashboard: false,
+        activeSession: 'deck_proj_brain',
+        focusedSubId: null,
+        openSubIds: new Set(),
+        sessions: [MAIN_SESSION],
+        subSessions: [],
+        pendingQuestions: [],
+        getTimelineEvents: () => [],
+        globalTasks,
+      }),
+    ).toBeNull();
   });
 });

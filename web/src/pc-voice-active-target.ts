@@ -6,12 +6,24 @@ import {
   GLOBAL_VOICE_RECENT_MESSAGES_MAX,
   GLOBAL_VOICE_RECENT_MESSAGE_MAX_CHARS,
   GLOBAL_VOICE_SEND_ACK_TIMEOUT_MS,
+  PC_APP_STATUS_ACTIVE_TASKS_MAX,
+  PC_APP_STATUS_LABEL_MAX_CHARS,
+  PC_APP_STATUS_SERVER_NAME_MAX_CHARS,
+  PC_APP_STATUS_TITLE_MAX_CHARS,
   truncateUnicodeSafe,
   type GlobalVoiceActiveSessionState,
   type GlobalVoiceActiveTarget,
   type GlobalVoiceRecentMessage,
   type GlobalVoiceSendResult,
+  type PcAppActiveTaskStage,
+  type PcAppActiveTaskSummary,
+  type PcAppActiveTargetIpcPayload,
 } from '@shared/pc-voice-global.js';
+import { isGlobalTaskTerminalStatus, isNoAuditorSentinel, type GlobalTaskSummaryRow } from '@shared/global-task-mode.js';
+import { normalizeLiveActivityTaskState } from '@shared/live-activity.js';
+import { pickReadableSessionDisplay } from '@shared/session-display.js';
+import { TASK_PAIR_TERMINAL_STATUSES, type TaskPairStatus } from '@shared/task-pair.js';
+import { taskPairDisplayTitle } from '@shared/task-pair-display.js';
 import { isUserDeletedTimelineEvent } from '../../src/shared/timeline/merge.js';
 import { projectAssistantTextForDisplay, type TimelineEvent } from '../../src/shared/timeline/types.js';
 import { getPendingQuestionKey, type AskQuestionDisposition } from './ask-question-dismiss.js';
@@ -20,6 +32,7 @@ import { sendSessionViaHttpOptionalScope, type SessionSendClient } from './sessi
 import type { WsClient } from './ws-client.js';
 import { requestActiveTimelineRefreshAfterUserAction } from './hooks/useTimeline.js';
 import type { SubSession } from './hooks/useSubSessions.js';
+import type { TaskPairConsoleSnapshotDetail } from './task-pair-panel-order.js';
 import type { SessionInfo } from './types.js';
 
 export function mapSessionStateToGlobalVoiceState(
@@ -197,6 +210,295 @@ export function resolveGlobalVoiceActiveTarget(
 
 function selectedServerNameFallback(serverId: string): string {
   return serverId;
+}
+
+const RAW_TASK_ID_TOKEN_RE = /\btsk_[A-Za-z0-9_-]+\b/gu;
+
+function cleanTaskTickerField(raw: unknown, maxChars: number): string {
+  if (typeof raw !== 'string') return '';
+  const cleaned = raw
+    .replace(RAW_TASK_ID_TOKEN_RE, '')
+    .replace(/[\u0000-\u001F\u007F]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!cleaned) return '';
+  return truncateUnicodeSafe(cleaned, maxChars, '…');
+}
+
+function resolveStageAndPriority(input: {
+  status: string;
+  flags?: readonly string[];
+  needsAttention?: boolean;
+  scheduling?: { manual?: boolean; dependsOn?: string[]; hiddenDependencyCount?: number };
+}): { stage: PcAppActiveTaskStage; priority: number; needsAttention: boolean } {
+  const normalizedStatus = input.status.trim().toLowerCase();
+  if (normalizedStatus === 'passed') {
+    return { stage: 'passed', priority: 6, needsAttention: Boolean(input.needsAttention) };
+  }
+  const normalized = normalizeLiveActivityTaskState(input);
+  switch (normalized.stage) {
+    case 'blocked':
+      return { stage: 'blocked', priority: 1, needsAttention: true };
+    case 'waiting':
+      return { stage: 'awaiting_brain_decision', priority: 2, needsAttention: true };
+    case 'rework':
+      return { stage: 'rework', priority: 3, needsAttention: Boolean(input.needsAttention) };
+    case 'auditing':
+      return { stage: 'in_audit', priority: 4, needsAttention: Boolean(input.needsAttention) };
+    case 'working':
+      return { stage: 'working', priority: 5, needsAttention: Boolean(input.needsAttention) };
+    case 'queued':
+    default:
+      return { stage: 'queued', priority: 7, needsAttention: Boolean(input.needsAttention) };
+  }
+}
+
+export interface BuildPcAppStatusActiveTasksParams {
+  globalTasks: readonly GlobalTaskSummaryRow[];
+  localSnapshot?: TaskPairConsoleSnapshotDetail | null;
+  selectedServerId?: string | null;
+  localServerName?: string | null;
+  serverNamesById?: Readonly<Record<string, string | undefined>>;
+  sessions?: readonly SessionInfo[];
+}
+
+export function buildPcAppStatusActiveTasks(
+  params: BuildPcAppStatusActiveTasksParams,
+): PcAppActiveTaskSummary[] {
+  const {
+    globalTasks,
+    localSnapshot,
+    selectedServerId,
+    localServerName,
+    serverNamesById,
+    sessions = [],
+  } = params;
+
+  const mergedByKey = new Map<string, PcAppActiveTaskSummary>();
+
+  const putEntry = (dedupKey: string, next: PcAppActiveTaskSummary): void => {
+    const prev = mergedByKey.get(dedupKey);
+    if (!prev || next.updatedAt >= prev.updatedAt) {
+      mergedByKey.set(dedupKey, prev ? {
+        ...next,
+        serverName: next.serverName || prev.serverName,
+        brainLabel: next.brainLabel || prev.brainLabel,
+        title: next.title || prev.title,
+      } : next);
+    }
+  };
+
+  for (const row of globalTasks) {
+    if (!row || typeof row.taskId !== 'string' || !row.taskId) continue;
+    const status = typeof row.status === 'string' ? row.status.trim().toLowerCase() : '';
+    if (
+      row.isTerminal === true
+      || isGlobalTaskTerminalStatus(status)
+      || TASK_PAIR_TERMINAL_STATUSES.includes(status as TaskPairStatus)
+    ) {
+      continue;
+    }
+    const serverId = typeof row.serverId === 'string' ? row.serverId.trim() : '';
+    if (!serverId) continue;
+    const serverName = cleanTaskTickerField(
+      row.serverName || serverNamesById?.[serverId] || serverId,
+      PC_APP_STATUS_SERVER_NAME_MAX_CHARS,
+    ) || cleanTaskTickerField(serverId, PC_APP_STATUS_SERVER_NAME_MAX_CHARS);
+    const matchingSession = sessions.find((s) => s.name === row.brainSession);
+    const brainLabel = cleanTaskTickerField(
+      row.brainLabel
+      || matchingSession?.label
+      || pickReadableSessionDisplay([row.brainSession], 'Brain'),
+      PC_APP_STATUS_LABEL_MAX_CHARS,
+    ) || 'Brain';
+    const rawDisplayTitle = taskPairDisplayTitle(row.title, row.taskId);
+    const title = cleanTaskTickerField(
+      rawDisplayTitle || row.projectName || brainLabel,
+      PC_APP_STATUS_TITLE_MAX_CHARS,
+    ) || brainLabel;
+
+    const { stage, priority, needsAttention } = resolveStageAndPriority({
+      status,
+      flags: row.flags,
+      needsAttention: row.needsAttention,
+      scheduling: row.scheduling,
+    });
+    const total = Math.max(0, Number(row.checklist?.total ?? 0) || 0);
+    const implemented = Math.min(total, Math.max(0, Number(row.checklist?.implemented ?? 0) || 0));
+    const audited = Math.min(total, Math.max(0, Number(row.checklist?.audited ?? 0) || 0));
+    const round = Math.max(0, Number(row.round ?? 0) || 0);
+    const reworkCount = Math.max(0, Number(row.reworkCount ?? 0) || 0);
+    const rawAgent = stage === 'in_audit' && !isNoAuditorSentinel(row.auditor)
+      ? (row.auditorLabel || row.executorLabel)
+      : (row.executorLabel || (!isNoAuditorSentinel(row.auditor) ? row.auditorLabel : undefined));
+    const agentLabel = cleanTaskTickerField(rawAgent, PC_APP_STATUS_LABEL_MAX_CHARS);
+    const updatedAt = typeof row.updatedAt === 'number' && Number.isFinite(row.updatedAt) ? row.updatedAt : 0;
+
+    putEntry(`${serverId}\u0000${row.taskId}`, {
+      serverId,
+      serverName,
+      brainLabel,
+      title,
+      status: status || 'working',
+      stage,
+      round,
+      reworkCount,
+      ...(agentLabel ? { agentLabel } : {}),
+      checklistImplemented: implemented,
+      checklistAudited: audited,
+      checklistTotal: total,
+      needsAttention,
+      priority,
+      updatedAt,
+    });
+  }
+
+  if (
+    localSnapshot
+    && localSnapshot.authoritative !== false
+    && !localSnapshot.scopeReset
+    && !localSnapshot.authorityUnavailable
+    && Array.isArray(localSnapshot.tasks)
+  ) {
+    const snapServerId = (typeof localSnapshot.serverId === 'string' && localSnapshot.serverId.trim())
+      || (typeof selectedServerId === 'string' ? selectedServerId.trim() : '');
+    if (snapServerId) {
+      const snapServerName = cleanTaskTickerField(
+        (snapServerId === selectedServerId ? localServerName : undefined)
+        || serverNamesById?.[snapServerId]
+        || snapServerId,
+        PC_APP_STATUS_SERVER_NAME_MAX_CHARS,
+      ) || cleanTaskTickerField(snapServerId, PC_APP_STATUS_SERVER_NAME_MAX_CHARS);
+
+      const scopeParts = typeof localSnapshot.scopeKey === 'string' ? localSnapshot.scopeKey.split('\u0000') : [];
+      const scopeProject = scopeParts[1] ?? '';
+      const scopeCoordinator = scopeParts[2] ?? '';
+      const scopeCoordinatorSession = sessions.find((s) => s.name === scopeCoordinator);
+
+      const assignmentsByTask = new Map<string, Record<string, unknown>[]>();
+      if (Array.isArray(localSnapshot.assignments)) {
+        for (const a of localSnapshot.assignments) {
+          const tid = typeof a?.taskId === 'string' ? a.taskId : '';
+          if (tid) assignmentsByTask.set(tid, [...(assignmentsByTask.get(tid) ?? []), a]);
+        }
+      }
+
+      for (const task of localSnapshot.tasks) {
+        const taskId = typeof task?.taskId === 'string' ? task.taskId.trim() : '';
+        if (!taskId) continue;
+        const pair = (task.pair && typeof task.pair === 'object' ? task.pair : {}) as Record<string, unknown>;
+        const flags = Array.isArray(pair.flags) ? pair.flags.filter((f): f is string => typeof f === 'string') : [];
+        const rawUpdatedAt = Number(pair.updatedAt ?? task.updatedAt ?? 0);
+        const updatedAt = Number.isFinite(rawUpdatedAt) ? rawUpdatedAt : 0;
+        const status = String(pair.status ?? task.status ?? '').trim().toLowerCase();
+        if (isGlobalTaskTerminalStatus(status) || TASK_PAIR_TERMINAL_STATUSES.includes(status as TaskPairStatus)) {
+          const prev = mergedByKey.get(`${snapServerId}\u0000${taskId}`);
+          if (prev && updatedAt >= prev.updatedAt) {
+            mergedByKey.delete(`${snapServerId}\u0000${taskId}`);
+          }
+          continue;
+        }
+        const rawChecklist = (pair.checklist && typeof pair.checklist === 'object'
+          ? pair.checklist
+          : {}) as Record<string, unknown>;
+        const total = Math.max(0, Number(rawChecklist.total ?? 0) || 0);
+        const implemented = Math.min(total, Math.max(0, Number(rawChecklist.implemented ?? 0) || 0));
+        const audited = Math.min(total, Math.max(0, Number(rawChecklist.audited ?? 0) || 0));
+        const round = Math.max(0, Number(pair.round ?? 0) || 0);
+        const reworkCount = Math.max(0, Number(pair.reworkCount ?? 0) || 0);
+        const scheduling = (pair.scheduling && typeof pair.scheduling === 'object'
+          ? pair.scheduling
+          : undefined) as { manual?: boolean; dependsOn?: string[]; hiddenDependencyCount?: number } | undefined;
+
+        const { stage, priority, needsAttention } = resolveStageAndPriority({
+          status,
+          flags,
+          scheduling,
+        });
+
+        const brainLabel = cleanTaskTickerField(
+          (typeof pair.brainLabel === 'string' ? pair.brainLabel : undefined)
+          || (typeof task.brainLabel === 'string' ? task.brainLabel : undefined)
+          || scopeCoordinatorSession?.label
+          || pickReadableSessionDisplay([scopeCoordinator], 'Brain'),
+          PC_APP_STATUS_LABEL_MAX_CHARS,
+        ) || 'Brain';
+
+        const snapTitle = localSnapshot.taskTitles?.[taskId] ?? task.title;
+        const displayTitle = taskPairDisplayTitle(snapTitle, taskId, task.brief ?? pair.brief);
+        const title = cleanTaskTickerField(
+          displayTitle || scopeProject || brainLabel,
+          PC_APP_STATUS_TITLE_MAX_CHARS,
+        ) || brainLabel;
+
+        const taskAssignments = assignmentsByTask.get(taskId) ?? [];
+        const implRole = taskAssignments.find((r) => r.role === 'implementer');
+        const audRole = taskAssignments.find((r) => r.role === 'auditor');
+        const audStr = typeof pair.auditor === 'string' ? pair.auditor : undefined;
+        const rawAgent = stage === 'in_audit' && !isNoAuditorSentinel(audStr)
+          ? (audRole?.label ?? pair.auditorLabel ?? pair.executorLabel ?? implRole?.label)
+          : (implRole?.label ?? pair.executorLabel ?? (!isNoAuditorSentinel(audStr) ? (audRole?.label ?? pair.auditorLabel) : undefined));
+        const agentLabel = cleanTaskTickerField(rawAgent, PC_APP_STATUS_LABEL_MAX_CHARS);
+
+        putEntry(`${snapServerId}\u0000${taskId}`, {
+          serverId: snapServerId,
+          serverName: snapServerName,
+          brainLabel,
+          title,
+          status: status || 'working',
+          stage,
+          round,
+          reworkCount,
+          ...(agentLabel ? { agentLabel } : {}),
+          checklistImplemented: implemented,
+          checklistAudited: audited,
+          checklistTotal: total,
+          needsAttention,
+          priority,
+          updatedAt,
+        });
+      }
+    }
+  }
+
+  return [...mergedByKey.values()]
+    .sort((a, b) =>
+      (a.priority - b.priority)
+      || (b.updatedAt - a.updatedAt)
+      || a.serverName.localeCompare(b.serverName)
+      || a.title.localeCompare(b.title))
+    .slice(0, PC_APP_STATUS_ACTIVE_TASKS_MAX);
+}
+
+export interface ResolvePcAppDesktopStatusPayloadParams extends ResolveGlobalVoiceActiveTargetParams {
+  globalTasks: readonly GlobalTaskSummaryRow[];
+  localSnapshot?: TaskPairConsoleSnapshotDetail | null;
+  serverNamesById?: Readonly<Record<string, string | undefined>>;
+}
+
+export function resolvePcAppDesktopStatusPayload(
+  params: ResolvePcAppDesktopStatusPayloadParams,
+): PcAppActiveTargetIpcPayload {
+  if (!params.authenticated) return null;
+  const target = resolveGlobalVoiceActiveTarget(params);
+  const activeTasks = buildPcAppStatusActiveTasks({
+    globalTasks: params.globalTasks,
+    localSnapshot: params.localSnapshot,
+    selectedServerId: params.selectedServerId,
+    localServerName: params.serverName,
+    serverNamesById: params.serverNamesById,
+    sessions: params.sessions,
+  });
+  if (target) {
+    return {
+      ...target,
+      activeTasks,
+    };
+  }
+  if (activeTasks.length > 0) {
+    return { activeTasks };
+  }
+  return null;
 }
 
 export type GlobalVoiceWsClient = SessionSendClient & Partial<Pick<WsClient, 'onMessage'>>;

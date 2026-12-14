@@ -8,10 +8,12 @@ import {
   dialog,
   ipcMain,
   Menu,
+  nativeImage,
   Notification,
   screen,
   shell,
   systemPreferences,
+  Tray,
   type MenuItemConstructorOptions,
   type WebContents,
 } from 'electron';
@@ -24,8 +26,17 @@ import {
 } from './deep-link.js';
 import { createPcAppGlobalVoice, type PcAppGlobalVoiceController } from './global-voice.js';
 import { tPcApp } from './i18n.js';
+import {
+  createPcAppMacosMenuBarTicker,
+  type PcAppMacosMenuBarTickerController,
+} from './macos-menu-bar-ticker.js';
 import { createPcAppShell, type PcAppShellInstance } from './shell.js';
+import { PcAppStatusTickerStore } from './status-ticker-core.js';
 import { createPcAppVoiceHud } from './voice-hud.js';
+import {
+  createPcAppWinStatusPill,
+  type PcAppWinStatusPillController,
+} from './win-status-pill.js';
 
 function resolveRuntimeIconPath(): string | undefined {
   const moduleDir = dirname(fileURLToPath(import.meta.url));
@@ -34,6 +45,25 @@ function resolveRuntimeIconPath(): string | undefined {
     join(process.resourcesPath ?? '', 'build', 'icon.png'),
   ];
   return candidates.find((p) => existsSync(p));
+}
+
+function createTrayIconImage(iconPath: string | undefined): Electron.NativeImage {
+  if (iconPath && existsSync(iconPath)) {
+    try {
+      const loaded = nativeImage.createFromPath(iconPath);
+      if (!loaded.isEmpty()) {
+        return loaded.resize({ width: 16, height: 16 });
+      }
+    } catch {
+      // Fall back to embedded icon below.
+    }
+  }
+  const fallbackSvg =
+    'data:image/svg+xml;utf8,'
+    + encodeURIComponent(
+      '<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16"><rect width="16" height="16" rx="4" fill="#1e293b"/><circle cx="5.5" cy="7.5" r="1.4" fill="#22d3ee"/><circle cx="10.5" cy="7.5" r="1.4" fill="#22d3ee"/><rect x="5" y="10.5" width="6" height="1.2" rx="0.6" fill="#94a3b8"/></svg>',
+    );
+  return nativeImage.createFromDataURL(fallbackSvg).resize({ width: 16, height: 16 });
 }
 
 function resolveRuntimePreloadPath(): string | undefined {
@@ -101,6 +131,9 @@ export async function startPcApp(): Promise<void> {
   }
 
   let globalVoice: PcAppGlobalVoiceController | null = null;
+  let statusTicker: (PcAppMacosMenuBarTickerController | PcAppWinStatusPillController) | null = null;
+  let winStatusPill: PcAppWinStatusPillController | null = null;
+  const statusTickerStore = new PcAppStatusTickerStore(app.getPath('userData'));
   const voiceHud = createPcAppVoiceHud({
     getLocale: () => shellInstance?.getLocale() ?? app.getLocale(),
     getWebContents: () => {
@@ -140,7 +173,10 @@ export async function startPcApp(): Promise<void> {
     autoUpdater: autoUpdaterController,
     writeClipboardText: (text) => clipboard.writeText(text),
     readClipboardText: () => clipboard.readText(),
-    onLocaleChanged: (locale) => voiceHud.setLocale(locale),
+    onLocaleChanged: (locale) => {
+      voiceHud.setLocale(locale);
+      statusTicker?.setLocale(locale);
+    },
     onCheckForUpdates: () => {
       void autoUpdaterController.checkForUpdatesManual();
     },
@@ -154,6 +190,19 @@ export async function startPcApp(): Promise<void> {
     },
     onGlobalVoiceActiveTarget: (target) => {
       globalVoice?.setActiveTarget(target);
+    },
+    getStatusTickerEnabled: () => statusTicker?.isEnabled() ?? false,
+    onToggleStatusTicker: (enabled) => {
+      statusTicker?.setEnabled(enabled);
+      pcShell.rebuildMenu();
+    },
+    onDesktopStatusSnapshot: (snapshot) => {
+      statusTicker?.setSnapshot(snapshot);
+    },
+    onMainWindowClosed: () => {
+      if (process.platform === 'win32') {
+        winStatusPill?.dispose();
+      }
     },
     voiceDeps: {
       resourcesPath: process.resourcesPath,
@@ -227,6 +276,48 @@ export async function startPcApp(): Promise<void> {
 
   shellInstance = pcShell;
   voiceHud.setLocale(pcShell.getLocale());
+
+  if (process.platform === 'darwin') {
+    statusTicker = createPcAppMacosMenuBarTicker({
+      platform: process.platform,
+      store: statusTickerStore,
+      iconPath: runtimeIconPath ?? null,
+      getLocale: () => pcShell.getLocale(),
+      createTray: (icon) => new Tray(createTrayIconImage(icon ?? undefined)),
+      buildContextMenu: (template) => Menu.buildFromTemplate(template as MenuItemConstructorOptions[]),
+      onFocusMainWindow: () => {
+        void pcShell.focusWindow().catch((err) => {
+          console.error('[pc-app status-ticker] focusWindow failed:', err);
+        });
+      },
+      onEnabledChanged: () => pcShell.rebuildMenu(),
+    });
+  } else if (process.platform === 'win32') {
+    winStatusPill = createPcAppWinStatusPill({
+      platform: process.platform,
+      store: statusTickerStore,
+      iconPath: runtimeIconPath ?? null,
+      getLocale: () => pcShell.getLocale(),
+      getWorkArea: () => screen.getPrimaryDisplay().workArea,
+      createWindow: (opts) => new BrowserWindow(opts),
+      onFocusMainWindow: () => {
+        void pcShell.focusWindow().catch((err) => {
+          console.error('[pc-app status-pill] focusWindow failed:', err);
+        });
+      },
+      onEnabledChanged: () => pcShell.rebuildMenu(),
+    });
+    statusTicker = winStatusPill;
+  }
+
+  const handleDisplayGeometryChanged = () => {
+    winStatusPill?.repositionForDisplayChange();
+  };
+  if (process.platform === 'win32' && winStatusPill) {
+    screen.on('display-metrics-changed', handleDisplayGeometryChanged);
+    screen.on('display-added', handleDisplayGeometryChanged);
+    screen.on('display-removed', handleDisplayGeometryChanged);
+  }
 
   const ACCESSIBILITY_SETTINGS_URL =
     'x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility';
@@ -325,6 +416,8 @@ export async function startPcApp(): Promise<void> {
 
   pcShell.rebuildMenu();
   globalVoice.start();
+  statusTicker?.setLocale(pcShell.getLocale());
+  statusTicker?.start();
 
   try {
     await pcShell.ensureWindow();
@@ -338,6 +431,12 @@ export async function startPcApp(): Promise<void> {
   autoUpdaterController.start();
 
   app.on('before-quit', () => {
+    if (process.platform === 'win32' && winStatusPill) {
+      screen.off('display-metrics-changed', handleDisplayGeometryChanged);
+      screen.off('display-added', handleDisplayGeometryChanged);
+      screen.off('display-removed', handleDisplayGeometryChanged);
+    }
+    statusTicker?.dispose();
     autoUpdaterController.dispose();
     void globalVoice?.dispose();
     voiceHud.dispose();

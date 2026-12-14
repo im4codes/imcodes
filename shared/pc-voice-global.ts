@@ -10,6 +10,41 @@ export const GLOBAL_VOICE_OVERLAY_MAX_HEIGHT = 580;
 export const GLOBAL_VOICE_OVERLAY_FALLBACK_MAX_HEIGHT = 480;
 export const GLOBAL_VOICE_SEND_ACK_TIMEOUT_MS = 10_000;
 
+export const PC_APP_STATUS_ACTIVE_TASKS_MAX = 20;
+export const PC_APP_STATUS_TITLE_MAX_CHARS = 80;
+export const PC_APP_STATUS_LABEL_MAX_CHARS = 48;
+export const PC_APP_STATUS_SERVER_NAME_MAX_CHARS = 36;
+
+export const PC_APP_ACTIVE_TASK_STAGES = [
+  'blocked',
+  'awaiting_brain_decision',
+  'rework',
+  'in_audit',
+  'working',
+  'passed',
+  'queued',
+] as const;
+
+export type PcAppActiveTaskStage = (typeof PC_APP_ACTIVE_TASK_STAGES)[number];
+
+export interface PcAppActiveTaskSummary {
+  serverId: string;
+  serverName: string;
+  brainLabel: string;
+  title: string;
+  status: string;
+  stage: PcAppActiveTaskStage;
+  round: number;
+  reworkCount: number;
+  agentLabel?: string;
+  checklistImplemented: number;
+  checklistAudited: number;
+  checklistTotal: number;
+  needsAttention: boolean;
+  priority: number;
+  updatedAt: number;
+}
+
 /**
  * Strip unpaired UTF-16 surrogates so IPC JSON serialization never emits
  * malformed `\ud83d` escapes rejected by strict parsers (e.g. Swift JSONSerialization).
@@ -96,6 +131,19 @@ export interface GlobalVoiceActiveTarget {
   state: GlobalVoiceActiveSessionState;
   recentMessages: GlobalVoiceRecentMessage[];
 }
+
+export interface PcAppDesktopStatusPayload extends GlobalVoiceActiveTarget {
+  activeTasks?: PcAppActiveTaskSummary[];
+}
+
+export interface PcAppDesktopStatusOnlyPayload {
+  activeTasks: PcAppActiveTaskSummary[];
+}
+
+export type PcAppActiveTargetIpcPayload =
+  | PcAppDesktopStatusPayload
+  | PcAppDesktopStatusOnlyPayload
+  | null;
 
 export interface GlobalVoiceSendRequest {
   requestId: string;

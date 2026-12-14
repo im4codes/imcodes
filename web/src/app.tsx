@@ -697,15 +697,17 @@ import {
   getPcAppBridge,
   isConstrainedMobileRuntime,
   isNativeMacDesktop,
+  isPcAppDesktop,
   shouldUseIosMacTextScale,
   type PcAppWebBundleStatus,
 } from './native-platform.js';
-import type { GlobalVoiceActiveTarget } from '@shared/pc-voice-global.js';
+import type { GlobalVoiceActiveTarget, PcAppActiveTargetIpcPayload } from '@shared/pc-voice-global.js';
 import { scopeIncognitoTimelineCacheKey } from './incognito-session-registry.js';
 import { getTimelineStore, peekTimelineStore } from './stores/timeline-store.js';
 import {
   dispatchGlobalVoiceTextToActiveSession,
   resolveGlobalVoiceActiveTarget,
+  resolvePcAppDesktopStatusPayload,
 } from './pc-voice-active-target.js';
 import { useMacInputInset } from './mac-input-inset.js';
 import { boundedVisualViewportHeight, createSettledViewportUpdater } from './visual-viewport.js';
@@ -17319,7 +17321,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   }, [activeSession, auth, focusedSubId, manualDashboard, openSubIds, selectedServerId, sessions, subSessions]);
 
   const pcVoiceResolveRef = useRef<() => GlobalVoiceActiveTarget | null>(() => null);
-  pcVoiceResolveRef.current = () => resolveGlobalVoiceActiveTarget({
+  const pcStatusPayloadResolveRef = useRef<() => PcAppActiveTargetIpcPayload>(() => null);
+  const sharedPcVoiceTargetParams = {
     authenticated: Boolean(auth),
     selectedServerId,
     serverName: selectedServerName ?? (selectedServerId ? liveActivityServerNamesById[selectedServerId] ?? null : null),
@@ -17331,7 +17334,16 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     subSessions,
     pendingQuestions,
     closedQuestions,
-    getTimelineEvents: (srvId, sName) => peekTimelineStore(scopeIncognitoTimelineCacheKey(srvId, sName))?.events ?? [],
+    getTimelineEvents: (srvId: string, sName: string) => peekTimelineStore(scopeIncognitoTimelineCacheKey(srvId, sName))?.events ?? [],
+  };
+  pcVoiceResolveRef.current = () => resolveGlobalVoiceActiveTarget(sharedPcVoiceTargetParams);
+  pcStatusPayloadResolveRef.current = () => resolvePcAppDesktopStatusPayload({
+    ...sharedPcVoiceTargetParams,
+    globalTasks: activeGlobalTasks,
+    localSnapshot: typeof window !== 'undefined'
+      ? ((window as Window & { __imcodesTaskPairSnapshot?: TaskPairConsoleSnapshotDetail }).__imcodesTaskPairSnapshot ?? null)
+      : null,
+    serverNamesById: liveActivityServerNamesById,
   });
   const pcVoiceLocaleRef = useRef<string | undefined>(undefined);
   pcVoiceLocaleRef.current = i18n?.resolvedLanguage ?? i18n?.language;
@@ -17340,15 +17352,26 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   const lastPcVoicePushAtRef = useRef<number>(0);
   const pcVoiceThrottleTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
+  const computePcStatusIdentity = (payload: PcAppActiveTargetIpcPayload): string => {
+    if (!payload) return 'null';
+    const targetPart = 'sessionName' in payload
+      ? `${payload.serverId}|${payload.sessionName}|${payload.label}|${payload.isSub ? '1' : '0'}|${payload.state}`
+      : 'no-target';
+    const tasksPart = Array.isArray(payload.activeTasks)
+      ? payload.activeTasks
+          .map((t) => `${t.serverId}:${t.stage}:${t.round}:${t.checklistImplemented}/${t.checklistAudited}/${t.checklistTotal}:${t.title}`)
+          .join(',')
+      : '';
+    return `${targetPart}##${tasksPart}`;
+  };
+
   const syncPcVoiceTarget = useCallback((forceImmediate: boolean) => {
     const voiceBridge = getPcAppBridge()?.voice;
     if (!voiceBridge?.setActiveTarget) return;
-    const nextTarget = pcVoiceResolveRef.current();
-    const nextKey = nextTarget ? JSON.stringify(nextTarget) : 'null';
+    const nextPayload = pcStatusPayloadResolveRef.current();
+    const nextKey = nextPayload ? JSON.stringify(nextPayload) : 'null';
     if (nextKey === lastPcVoicePushKeyRef.current) return;
-    const nextIdentity = nextTarget
-      ? `${nextTarget.serverId}|${nextTarget.sessionName}|${nextTarget.label}|${nextTarget.isSub ? '1' : '0'}|${nextTarget.state}`
-      : 'null';
+    const nextIdentity = computePcStatusIdentity(nextPayload);
     const identityChanged = nextIdentity !== lastPcVoiceIdentityRef.current;
     const now = Date.now();
     const pushNow = () => {
@@ -17356,18 +17379,16 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         clearTimeout(pcVoiceThrottleTimerRef.current);
         pcVoiceThrottleTimerRef.current = null;
       }
-      const latestTarget = pcVoiceResolveRef.current();
-      const latestKey = latestTarget ? JSON.stringify(latestTarget) : 'null';
+      const latestPayload = pcStatusPayloadResolveRef.current();
+      const latestKey = latestPayload ? JSON.stringify(latestPayload) : 'null';
       if (latestKey === lastPcVoicePushKeyRef.current) return;
-      const latestIdentity = latestTarget
-        ? `${latestTarget.serverId}|${latestTarget.sessionName}|${latestTarget.label}|${latestTarget.isSub ? '1' : '0'}|${latestTarget.state}`
-        : 'null';
+      const latestIdentity = computePcStatusIdentity(latestPayload);
       lastPcVoicePushKeyRef.current = latestKey;
       lastPcVoiceIdentityRef.current = latestIdentity;
       lastPcVoicePushAtRef.current = Date.now();
-      void voiceBridge.setActiveTarget?.(latestTarget);
+      void voiceBridge.setActiveTarget?.(latestPayload);
     };
-    if (forceImmediate || identityChanged || nextTarget === null || now - lastPcVoicePushAtRef.current >= 250) {
+    if (forceImmediate || identityChanged || nextPayload === null || now - lastPcVoicePushAtRef.current >= 250) {
       pushNow();
       return;
     }
@@ -17376,6 +17397,17 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       pcVoiceThrottleTimerRef.current = setTimeout(pushNow, delay);
     }
   }, []);
+
+  useEffect(() => {
+    if (!getPcAppBridge()?.voice?.setActiveTarget) return;
+    const onSupervisionTaskPairs = () => {
+      syncPcVoiceTarget(true);
+    };
+    window.addEventListener('supervision:task-pairs', onSupervisionTaskPairs);
+    return () => {
+      window.removeEventListener('supervision:task-pairs', onSupervisionTaskPairs);
+    };
+  }, [syncPcVoiceTarget]);
 
   useEffect(() => {
     if (!pcVoiceActiveTargetSessionKey || !getPcAppBridge()?.voice?.setActiveTarget) return;
@@ -17391,6 +17423,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   useEffect(() => {
     syncPcVoiceTarget(false);
   }, [
+    activeGlobalTasks,
     activeSession,
     auth,
     closedQuestions,
@@ -17666,7 +17699,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     setGlobalTaskModeAuthScope(scope);
   }, [auth]);
   useEffect(() => {
-    if (!auth || !hasNativeProPlugin()) return;
+    if (!auth || (!hasNativeProPlugin() && !isPcAppDesktop())) return;
     const releaseStream = globalTaskModeStore.acquire();
     const current = globalTaskModeStore.getState();
     setGlobalTaskSnapshot({

@@ -91,6 +91,10 @@ import {
   type GlobalVoiceSendResult,
 } from './global-voice.js';
 import {
+  normalizePcAppActiveTasks,
+  type PcAppDesktopStatusSnapshot,
+} from './status-ticker-core.js';
+import {
   DEFAULT_PC_APP_CSP,
   createPcAppWebBundleController,
   type PcAppWebBundleController,
@@ -285,6 +289,10 @@ export interface PcAppShellDeps {
   getGlobalVoiceEnabled?: () => boolean;
   onToggleGlobalVoice?: (enabled: boolean) => void;
   onGlobalVoiceActiveTarget?: (target: GlobalVoiceActiveTarget | null) => void;
+  getStatusTickerEnabled?: () => boolean;
+  onToggleStatusTicker?: (enabled: boolean) => void;
+  onDesktopStatusSnapshot?: (snapshot: PcAppDesktopStatusSnapshot) => void;
+  onMainWindowClosed?: () => void;
   onBindFallback?: (trustedOrigin: string | null) => Promise<void> | void;
   bindDeps?: Partial<
     Omit<
@@ -759,6 +767,8 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
       },
       globalVoiceEnabled: deps.getGlobalVoiceEnabled?.(),
       onToggleGlobalVoice: deps.onToggleGlobalVoice,
+      statusTickerEnabled: deps.getStatusTickerEnabled?.(),
+      onToggleStatusTicker: deps.onToggleStatusTicker,
       onSelectServer: (origin) => void handleSelectServer(origin),
       onAddServer: () => void handleAddServer(),
       onSwitchServer: () => void showServerPicker(),
@@ -1007,6 +1017,7 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
   >();
   const clearGlobalVoiceTargetAndPending = (error = 'window_unavailable') => {
     deps.onGlobalVoiceActiveTarget?.(null);
+    deps.onDesktopStatusSnapshot?.({ target: null, activeTasks: [] });
     for (const [reqId, entry] of pendingGlobalVoiceSends) {
       clearTimeout(entry.timer);
       entry.resolve({ ok: false, error });
@@ -1055,7 +1066,10 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
         if (!isTrustedMainWindowTopFrameSender(event)) {
           return false;
         }
-        deps.onGlobalVoiceActiveTarget?.(normalizeGlobalVoiceActiveTarget(rawTarget));
+        const normalizedTarget = normalizeGlobalVoiceActiveTarget(rawTarget);
+        const activeTasks = normalizePcAppActiveTasks(rawTarget);
+        deps.onGlobalVoiceActiveTarget?.(normalizedTarget);
+        deps.onDesktopStatusSnapshot?.({ target: normalizedTarget, activeTasks });
         return true;
       },
     );
@@ -1503,6 +1517,7 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
       if (mainWindow === win) {
         mainWindow = null;
       }
+      deps.onMainWindowClosed?.();
     });
 
     rebuildMenu();
