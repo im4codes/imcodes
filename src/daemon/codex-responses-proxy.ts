@@ -149,7 +149,49 @@ const sessionLockTails = new Map<string, Promise<void>>();
 let actionSeqCounter = 0;
 const activeSessionOpCounts = new Map<string, number>();
 const activeSessionRegisterCounts = new Map<string, number>();
+const activeSessionLaunches = new Map<string, Map<symbol, string | undefined>>();
 const sessionRevocations = new Map<string, RevocationRecord[]>();
+
+export function beginSessionCodexProxyLaunch(
+  sessionName: string,
+  ownerToken?: string,
+): () => void {
+  const leaseId = Symbol('codex-proxy-launch');
+  let map = activeSessionLaunches.get(sessionName);
+  if (!map) {
+    map = new Map();
+    activeSessionLaunches.set(sessionName, map);
+  }
+  map.set(leaseId, ownerToken);
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    const current = activeSessionLaunches.get(sessionName);
+    if (!current) return;
+    current.delete(leaseId);
+    if (current.size === 0) {
+      activeSessionLaunches.delete(sessionName);
+    }
+  };
+}
+
+export function isSessionCodexProxyLaunchActive(
+  sessionName: string,
+  options: { excludingOwnerToken?: string } = {},
+): boolean {
+  const map = activeSessionLaunches.get(sessionName);
+  if (!map || map.size === 0) return false;
+  if (!('excludingOwnerToken' in options)) return true;
+  for (const ownerToken of map.values()) {
+    if (ownerToken !== options.excludingOwnerToken) return true;
+  }
+  return false;
+}
+
+export function getActiveCodexProxyLaunchSessionNames(): Set<string> {
+  return new Set(activeSessionLaunches.keys());
+}
 
 export function supportsSurvivingProcessProxy(params: {
   useRustPty?: boolean;
@@ -1134,6 +1176,9 @@ export async function restorePersistedSessionCodexProxyRoute(
     const enteredSeq = nextActionSeq();
     return await withSessionLock(sessionName, async () => {
       assertLifecycleActive(enteredLifecycleGen);
+      if (isSessionCodexProxyLaunchActive(sessionName, { excludingOwnerToken: expectedOwnerToken })) {
+        return null;
+      }
       const state = readPersistedRoutesState();
       const persisted = state.sessions[sessionName];
       if (!persisted) return null;
@@ -1180,6 +1225,9 @@ export async function restorePersistedSessionCodexProxyRoute(
       }
       assertLifecycleActive(enteredLifecycleGen);
       if (wasSessionRegisterRevoked(sessionName, enteredSeq, persisted.ownerToken)) {
+        return null;
+      }
+      if (isSessionCodexProxyLaunchActive(sessionName, { excludingOwnerToken: expectedOwnerToken })) {
         return null;
       }
       const latestPersisted = readPersistedRoutesState().sessions[sessionName];
@@ -1232,6 +1280,7 @@ export function capturePersistedCodexProxySnapshot(): Map<string, PersistedSessi
   const state = readPersistedRoutesState();
   const snapshot = new Map<string, PersistedSessionProxyCandidate>();
   for (const [name, entry] of Object.entries(state.sessions)) {
+    if (isSessionCodexProxyLaunchActive(name)) continue;
     snapshot.set(name, {
       routeId: entry.routeId,
       ...(entry.ownerToken !== undefined ? { ownerToken: entry.ownerToken } : {}),
@@ -1254,7 +1303,7 @@ export function reconcilePersistedCodexProxyRoutes(
     if (current.routeId !== expectedRouteId || current.ownerToken !== expectedOwnerToken) {
       return;
     }
-    if ((activeSessionRegisterCounts.get(name) ?? 0) > 0) {
+    if (isSessionCodexProxyLaunchActive(name) || (activeSessionRegisterCounts.get(name) ?? 0) > 0) {
       return;
     }
     const isActive = activeOwnerTokensBySession.has(name);
@@ -1318,7 +1367,7 @@ export function getCodexResponsesProxyRouteCount(): number {
 }
 
 export function getCodexResponsesProxyConcurrencyTrackerCount(): number {
-  return sessionRevocations.size + activeSessionOpCounts.size;
+  return sessionRevocations.size + activeSessionOpCounts.size + activeSessionLaunches.size;
 }
 
 export async function shutdownCodexResponsesProxy(options: { clearPersisted?: boolean } = {}): Promise<void> {
@@ -1351,4 +1400,5 @@ export async function shutdownCodexResponsesProxy(options: { clearPersisted?: bo
   sessionRevocations.clear();
   activeSessionOpCounts.clear();
   activeSessionRegisterCounts.clear();
+  activeSessionLaunches.clear();
 }

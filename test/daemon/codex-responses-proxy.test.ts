@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { spawn } from 'node:child_process';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
+  beginSessionCodexProxyLaunch,
   buildSessionProxyOwnerToken,
   buildUpstreamHeaders,
   buildUpstreamTargetUrl,
@@ -1076,5 +1077,49 @@ enabled = true
     });
     expect(restoredB?.proxyBaseUrl).toBe(regB.proxyBaseUrl);
     expect((await fetch(`${regB.proxyBaseUrl}/responses`, { method: 'POST', headers: { connection: 'close' }, body: '{}' })).status).toBe(200);
+  });
+
+  it('protects in-flight launch leases from capturePersistedCodexProxySnapshot, reconcilePersistedCodexProxyRoutes, and stale restore', async () => {
+    const tempHome = mkdtempSync(join(tmpdir(), 'codex-proxy-launch-lease-'));
+    tempDirs.push(tempHome);
+    vi.stubEnv('IMCODES_HOME', tempHome);
+
+    const host = await startMockUpstream((_req, res) => {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ id: 'lease_ok', output: [] }));
+    });
+
+    const ownerA = 'inst-lease:ep-A';
+    const ownerB = 'inst-lease:ep-B';
+    await registerSessionCodexProxyRoute(
+      'deck_lease_session',
+      { baseUrl: host.baseUrl, apiKey: 'kA' },
+      { ownerToken: ownerA, persistForProcessRestart: true, ccPreset: 'preset-a' },
+    );
+
+    const releaseLaunch = beginSessionCodexProxyLaunch('deck_lease_session', ownerB);
+    try {
+      const regB = await registerSessionCodexProxyRoute(
+        'deck_lease_session',
+        { baseUrl: host.baseUrl, apiKey: 'kB' },
+        { ownerToken: ownerB, persistForProcessRestart: true, ccPreset: 'preset-b' },
+      );
+
+      // Snapshot excludes active launches, direct reconcile skips active launches, and stale A restore returns null.
+      expect(capturePersistedCodexProxySnapshot().has('deck_lease_session')).toBe(false);
+      reconcilePersistedCodexProxyRoutes(new Map());
+      expect(await restorePersistedSessionCodexProxyRoute({
+        sessionName: 'deck_lease_session',
+        upstream: { baseUrl: host.baseUrl, apiKey: 'kA' },
+        expectedOwnerToken: ownerA,
+      })).toBeNull();
+
+      expect(getCodexResponsesProxyRouteCount()).toBe(1);
+      expect(getPersistedSessionCodexProxyMeta('deck_lease_session')?.routeId).toBe(regB.routeId);
+      expect((await fetch(`${regB.proxyBaseUrl}/responses`, { method: 'POST', headers: { connection: 'close' }, body: '{}' })).status).toBe(200);
+    } finally {
+      releaseLaunch();
+    }
+    expect(getCodexResponsesProxyConcurrencyTrackerCount()).toBe(0);
   });
 });

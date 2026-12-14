@@ -123,8 +123,10 @@ import {
   type ResolvedProcessPresetLaunchState,
 } from '../daemon/codex-process-preset.js';
 import {
+  beginSessionCodexProxyLaunch,
   buildSessionProxyOwnerToken,
   capturePersistedCodexProxySnapshot,
+  isSessionCodexProxyLaunchActive,
   reconcilePersistedCodexProxyRoutes,
   supportsSurvivingProcessProxy,
   unregisterSessionCodexProxyRoute,
@@ -839,6 +841,15 @@ async function inferAgentTypeFromPane(sessionName: string): Promise<AgentType> {
 // Pattern for valid imcodes session names: deck_{project}_{brain|wN}
 const DECK_SESSION_RE = /^deck_(.+)_(brain|w\d+)$/;
 
+function hasStaleRestoreSnapshot(snapshotRecord: SessionRecord): boolean {
+  if (isSessionCodexProxyLaunchActive(snapshotRecord.name)) {
+    return true;
+  }
+  const current = getSession(snapshotRecord.name);
+  if (!current) return false;
+  return buildSessionProxyOwnerToken(current) !== buildSessionProxyOwnerToken(snapshotRecord);
+}
+
 /** Reconcile store with actual tmux on daemon start — restart missing sessions and discover orphans. */
 export async function restoreFromStore(): Promise<void> {
   const all = storeSessions();
@@ -887,6 +898,10 @@ export async function restoreFromStore(): Promise<void> {
       // Handled by restoreTransportSessions() after provider connects
       continue;
     }
+    if (hasStaleRestoreSnapshot(s)) {
+      logger.debug({ session: s.name }, 'restoreFromStore: skipping session replaced or actively launching during restore');
+      continue;
+    }
     // Sub-sessions (deck_sub_*): skip restart/respawn (managed by rebuildSubSessions),
     // but still restore watchers if the tmux session is alive.
     if (s.name.startsWith('deck_sub_')) {
@@ -901,6 +916,7 @@ export async function restoreFromStore(): Promise<void> {
       const isLive = live.includes(s.name);
       logger.info({ session: s.name, agentType: s.agentType, isLive, codexSessionId: s.codexSessionId ?? null }, 'Restoring sub-session watcher');
       if (!isLive) {
+        if (hasStaleRestoreSnapshot(s)) continue;
         // Mark dead sub-sessions as stopped so the health poller doesn't restart them
         unregisterSessionCodexProxyRoute(s.name, {
           expectedOwnerToken: buildSessionProxyOwnerToken(s),
@@ -910,6 +926,7 @@ export async function restoreFromStore(): Promise<void> {
         continue;
       }
       if (!(await isPaneAlive(s.name))) {
+        if (hasStaleRestoreSnapshot(s)) continue;
         unregisterSessionCodexProxyRoute(s.name, {
           expectedOwnerToken: buildSessionProxyOwnerToken(s),
           requireExactOwnerMatch: true,
@@ -917,13 +934,16 @@ export async function restoreFromStore(): Promise<void> {
         if (shouldAutoRespawnDeadProcessSubSession(s)) {
           logger.info({ session: s.name, agentType: s.agentType }, 'Sub-session pane dead on restore with pending continuation, respawning');
           try {
-            await respawnSession(s);
+            if (!hasStaleRestoreSnapshot(s)) {
+              await respawnSession(s);
+            }
           } catch (err) {
             logger.warn({ err, session: s.name }, 'Failed to respawn dead-pane sub-session on restore');
           }
         }
         continue;
       }
+      if (hasStaleRestoreSnapshot(s)) continue;
       if (!hasActiveProcessRestartContinuationRecovery(s.name)) {
         consumeRestartContinuation(s.name);
       }
@@ -1000,6 +1020,10 @@ export async function restoreFromStore(): Promise<void> {
     const paneAlive = isLiveSession
       ? (liveBackend === 'rust-pty' ? rustPtyHost.isAlive(s.name) : await isPaneAlive(s.name))
       : false;
+    if (hasStaleRestoreSnapshot(hydrated)) {
+      logger.debug({ session: hydrated.name }, 'restoreFromStore: skipping main session replaced or actively launching after pane check');
+      continue;
+    }
     if (isLiveSession && liveBackend === 'tmux' && isShellLike && storedBackend === undefined) {
       hydrated = { ...hydrated, terminalBackend: 'tmux' };
       upsertSession(hydrated);
@@ -1087,7 +1111,7 @@ export async function restoreFromStore(): Promise<void> {
   // 2. Discover tmux sessions unknown to the store (e.g. created before daemon started)
   const knownNames = new Set(all.map((s) => s.name));
   for (const name of live) {
-    if (knownNames.has(name) || getSession(name)) continue;
+    if (knownNames.has(name) || isSessionCodexProxyLaunchActive(name) || getSession(name)) continue;
     const match = DECK_SESSION_RE.exec(name);
     if (!match) continue; // not a imcodes session
 
@@ -1128,7 +1152,7 @@ export async function restoreFromStore(): Promise<void> {
       ...(opencodeSessionId ? { opencodeSessionId } : {}),
     };
 
-    if (getSession(name)) continue;
+    if (isSessionCodexProxyLaunchActive(name) || getSession(name)) continue;
     upsertSession(record);
     emitSessionPersist(record, name);
     emitSessionEvent('started', name, 'idle');
@@ -1315,6 +1339,7 @@ export async function respawnSession(record: SessionRecord): Promise<boolean> {
     ...shellHistoryEnv(record.name, effectiveRecord.agentType, effectiveRecord.shellBin),
   };
 
+  const releaseProxyLaunch = beginSessionCodexProxyLaunch(record.name, sessionProxyOwnerToken);
   let registeredProxyOwnerToken: string | undefined;
   let respawnCommitted = false;
   try {
@@ -1504,6 +1529,7 @@ export async function respawnSession(record: SessionRecord): Promise<boolean> {
         requireExactOwnerMatch: true,
       });
     }
+    releaseProxyLaunch();
   }
 
   logger.info({ session: record.name, agentType: record.agentType, ccPreset: record.ccPreset }, 'Respawned session');
@@ -6586,6 +6612,7 @@ export async function launchSession(opts: LaunchOpts): Promise<void> {
     runtimeEpoch: resourceRuntimeEpoch,
   });
   const previousProxyOwnerToken = buildSessionProxyOwnerToken(storedBeforeLaunch);
+  const releaseProxyLaunch = beginSessionCodexProxyLaunch(name, sessionProxyOwnerToken);
   try {
     if (!exists) {
     if (storedBeforeLaunch) {
@@ -6916,6 +6943,8 @@ export async function launchSession(opts: LaunchOpts): Promise<void> {
     }
     if (!recoveryHandedOff) releaseRecovery?.();
     throw error;
+  } finally {
+    releaseProxyLaunch();
   }
 }
 

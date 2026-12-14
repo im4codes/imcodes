@@ -15,7 +15,11 @@ import {
   buildProcessPresetLaunchOptions,
   resolveProcessPresetLaunchState,
 } from './codex-process-preset.js';
-import { buildSessionProxyOwnerToken, unregisterSessionCodexProxyRoute } from './codex-responses-proxy.js';
+import {
+  beginSessionCodexProxyLaunch,
+  buildSessionProxyOwnerToken,
+  unregisterSessionCodexProxyRoute,
+} from './codex-responses-proxy.js';
 import type { AgentType } from '../agent/detect.js';
 import { isTransportAgent } from '../agent/detect.js';
 import { timelineStore } from './timeline-store.js';
@@ -411,6 +415,7 @@ export async function startSubSession(sub: SubSessionRecord): Promise<void> {
     runtimeEpoch: resourceRuntimeEpoch,
   });
   const previousProxyOwnerToken = buildSessionProxyOwnerToken(storedBeforeLaunch);
+  const releaseProxyLaunch = beginSessionCodexProxyLaunch(sessionName, sessionProxyOwnerToken);
   let registeredProxyOwnerToken: string | undefined;
   let subLaunchCommitted = false;
   const releaseRecovery = (!sub.fresh && !isShellLike)
@@ -644,6 +649,8 @@ export async function startSubSession(sub: SubSessionRecord): Promise<void> {
     }
     if (!recoveryHandedOff) releaseRecovery?.();
     throw error;
+  } finally {
+    releaseProxyLaunch();
   }
 
   // Start Watchers

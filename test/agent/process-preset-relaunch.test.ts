@@ -151,6 +151,7 @@ import { DEFAULT_CODEX_SESSION_MODEL } from '../../src/shared/models/options.js'
 import { launchSession, relaunchSessionWithSettings, respawnSession, restoreFromStore } from '../../src/agent/session-manager.js';
 import { restoreSurvivingCodexProxyRouteIfNeeded } from '../../src/daemon/codex-process-preset.js';
 import {
+  getCodexResponsesProxyConcurrencyTrackerCount,
   getCodexResponsesProxyRouteCount,
   getPersistedSessionCodexProxyMeta,
   shutdownCodexResponsesProxy,
@@ -981,6 +982,274 @@ describe('process-mode claude-code & codex preset/model relaunch', () => {
       await restoreFromStore();
       expect((await fetch(`${urlB}/responses`, { method: 'POST', headers: { connection: 'close' }, body: '{}' })).status).toBe(200);
       expect((await fetch(`${urlNew}/responses`, { method: 'POST', headers: { connection: 'close' }, body: '{}' })).status).toBe(200);
+    } finally {
+      await shutdownCodexResponsesProxy({ clearPersisted: true });
+      mockServer.closeAllConnections?.();
+      await new Promise<void>((resolve) => mockServer.close(() => resolve()));
+    }
+  });
+
+  it('protects bound proxy routes when restoreFromStore runs while main launchSession, startSubSession, or respawnSession is paused before commit, and cleans up failed launches to 404', async () => {
+    const { createServer } = await import('node:http');
+    const mockServer = createServer((_req, res) => {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ id: 'upstream_inflight', output: [] }));
+    });
+    await new Promise<void>((resolve) => mockServer.listen(0, '127.0.0.1', resolve));
+    const port = (mockServer.address() as import('node:net').AddressInfo).port;
+    const upstreamBase = `http://127.0.0.1:${port}/v1`;
+    try {
+      await savePresets([
+        {
+          name: 'InFlightPreset',
+          authType: 'openai',
+          wireApi: 'responses',
+          env: {
+            OPENAI_BASE_URL: upstreamBase,
+            OPENAI_API_KEY: 'inflight-key',
+            OPENAI_MODEL: 'gpt-custom-inflight',
+          },
+        },
+      ]);
+
+      // 1) Main session launchSession paused inside newSession after obtaining OPENAI_BASE_URL (store & tmux both empty during restoreFromStore).
+      let releaseMainNew!: () => void;
+      const mainNewGate = new Promise<void>((resolve) => {
+        releaseMainNew = resolve;
+      });
+      let notifyMainNewEntered!: () => void;
+      const mainNewEntered = new Promise<void>((resolve) => {
+        notifyMainNewEntered = resolve;
+      });
+      let mainBoundUrl = '';
+      tmuxMocks.newSession.mockImplementationOnce(async (_name: string, _cmd: string, opts?: any) => {
+        mainBoundUrl = String(opts?.env?.OPENAI_BASE_URL ?? '');
+        notifyMainNewEntered();
+        await mainNewGate;
+      });
+
+      const pendingMain = launchSession({
+        name: 'deck_inflight_main_brain',
+        projectName: 'inflightmain',
+        role: 'brain',
+        agentType: 'codex',
+        projectDir: stateDir,
+        fresh: true,
+        ccPreset: 'InFlightPreset',
+      });
+      await mainNewEntered;
+      expect(mainBoundUrl).toContain('http://127.0.0.1:');
+
+      // Store & tmux are empty right now; concurrent restoreFromStore must NOT drop mainBoundUrl!
+      tmuxMocks.listSessions.mockResolvedValueOnce([]);
+      await restoreFromStore();
+      expect(getPersistedSessionCodexProxyMeta('deck_inflight_main_brain')?.routeId).toBeTruthy();
+      expect((await fetch(`${mainBoundUrl}/responses`, { method: 'POST', headers: { connection: 'close' }, body: '{}' })).status).toBe(200);
+
+      releaseMainNew();
+      await pendingMain;
+      expect((await fetch(`${mainBoundUrl}/responses`, { method: 'POST', headers: { connection: 'close' }, body: '{}' })).status).toBe(200);
+
+      // Failed main launch after restoreFromStore overlap still rolls back to 404.
+      let rejectFailNew!: (err: Error) => void;
+      const failNewGate = new Promise<void>((_resolve, reject) => {
+        rejectFailNew = reject;
+      });
+      let notifyFailNewEntered!: () => void;
+      const failNewEntered = new Promise<void>((resolve) => {
+        notifyFailNewEntered = resolve;
+      });
+      let failedBoundUrl = '';
+      tmuxMocks.newSession.mockImplementationOnce(async (_name: string, _cmd: string, opts?: any) => {
+        failedBoundUrl = String(opts?.env?.OPENAI_BASE_URL ?? '');
+        notifyFailNewEntered();
+        await failNewGate;
+      });
+      const pendingFailed = launchSession({
+        name: 'deck_inflight_fail_brain',
+        projectName: 'inflightfail',
+        role: 'brain',
+        agentType: 'codex',
+        projectDir: stateDir,
+        fresh: true,
+        ccPreset: 'InFlightPreset',
+      });
+      await failNewEntered;
+      tmuxMocks.listSessions.mockResolvedValueOnce(['deck_inflight_main_brain']);
+      await restoreFromStore();
+      rejectFailNew(new Error('spawn aborted'));
+      await expect(pendingFailed).rejects.toThrow('spawn aborted');
+      expect((await fetch(`${failedBoundUrl}/responses`, { method: 'POST', headers: { connection: 'close' }, body: '{}' })).status).toBe(404);
+      expect(getPersistedSessionCodexProxyMeta('deck_inflight_fail_brain')).toBeUndefined();
+
+      // 2) Sub-session startSubSession paused inside newSession after obtaining OPENAI_BASE_URL (store & tmux missing new subsession during restoreFromStore).
+      let releaseSubNew!: () => void;
+      const subNewGate = new Promise<void>((resolve) => {
+        releaseSubNew = resolve;
+      });
+      let notifySubNewEntered!: () => void;
+      const subNewEntered = new Promise<void>((resolve) => {
+        notifySubNewEntered = resolve;
+      });
+      let subBoundUrl = '';
+      tmuxMocks.newSession.mockImplementationOnce(async (_name: string, _cmd: string, opts?: any) => {
+        subBoundUrl = String(opts?.env?.OPENAI_BASE_URL ?? '');
+        notifySubNewEntered();
+        await subNewGate;
+      });
+      const pendingSub = startSubSession({
+        id: 'inflightsub1',
+        type: 'codex',
+        cwd: stateDir,
+        ccPreset: 'InFlightPreset',
+      });
+      await subNewEntered;
+      expect(subBoundUrl).toContain('http://127.0.0.1:');
+
+      tmuxMocks.listSessions.mockResolvedValueOnce([]);
+      await restoreFromStore();
+      expect((await fetch(`${subBoundUrl}/responses`, { method: 'POST', headers: { connection: 'close' }, body: '{}' })).status).toBe(200);
+      expect(getPersistedSessionCodexProxyMeta('deck_sub_inflightsub1')?.routeId).toBeTruthy();
+
+      releaseSubNew();
+      await pendingSub;
+      expect((await fetch(`${subBoundUrl}/responses`, { method: 'POST', headers: { connection: 'close' }, body: '{}' })).status).toBe(200);
+
+      // 3) respawnSession paused inside respawnPane after obtaining new proxy URL (while old recordA is in store & tmuxListSessions returns empty).
+      const oldRecord = { ...storeMocks.records.get('deck_inflight_main_brain') };
+      let releaseRespawn!: () => void;
+      const respawnGate = new Promise<void>((resolve) => {
+        releaseRespawn = resolve;
+      });
+      let notifyRespawnEntered!: () => void;
+      const respawnEntered = new Promise<void>((resolve) => {
+        notifyRespawnEntered = resolve;
+      });
+      let respawnedUrl = '';
+      tmuxMocks.respawnPane.mockImplementationOnce(async (_name: string, cmdStr: string) => {
+        const match = cmdStr.match(/OPENAI_BASE_URL='([^']+)'/);
+        respawnedUrl = match?.[1] ?? '';
+        notifyRespawnEntered();
+        await respawnGate;
+      });
+      const pendingRespawn = respawnSession(oldRecord);
+      await respawnEntered;
+      expect(respawnedUrl).toContain('http://127.0.0.1:');
+      expect(respawnedUrl).not.toBe(mainBoundUrl);
+
+      // Empty tmux entry for the respawning main session must NOT overwrite record with stale oldRecord, restart oldRecord, or drop respawnedUrl!
+      const newSessionCallsBefore = tmuxMocks.newSession.mock.calls.length;
+      tmuxMocks.listSessions.mockResolvedValueOnce(['deck_sub_inflightsub1']);
+      await restoreFromStore();
+      expect(tmuxMocks.newSession.mock.calls.length).toBe(newSessionCallsBefore);
+      expect((await fetch(`${respawnedUrl}/responses`, { method: 'POST', headers: { connection: 'close' }, body: '{}' })).status).toBe(200);
+
+      releaseRespawn();
+      await pendingRespawn;
+      expect((await fetch(`${respawnedUrl}/responses`, { method: 'POST', headers: { connection: 'close' }, body: '{}' })).status).toBe(200);
+
+      // After daemon proxy shutdown + restart restoreFromStore(), both respawned main session and sub-session recover original URLs!
+      await shutdownCodexResponsesProxy();
+      tmuxMocks.listSessions.mockResolvedValueOnce(['deck_inflight_main_brain', 'deck_sub_inflightsub1']);
+      tmuxMocks.isPaneAlive.mockResolvedValue(true);
+      await restoreFromStore();
+      expect((await fetch(`${respawnedUrl}/responses`, { method: 'POST', headers: { connection: 'close' }, body: '{}' })).status).toBe(200);
+      expect((await fetch(`${subBoundUrl}/responses`, { method: 'POST', headers: { connection: 'close' }, body: '{}' })).status).toBe(200);
+      expect(getCodexResponsesProxyConcurrencyTrackerCount()).toBe(0);
+    } finally {
+      await shutdownCodexResponsesProxy({ clearPersisted: true });
+      mockServer.closeAllConnections?.();
+      await new Promise<void>((resolve) => mockServer.close(() => resolve()));
+    }
+  });
+
+  it('does not overwrite or restart B with stale A when tmuxListSessions returns empty after A rotated to B during enumeration', async () => {
+    const { createServer } = await import('node:http');
+    const mockServer = createServer((_req, res) => {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ id: 'upstream_empty_enum', output: [] }));
+    });
+    await new Promise<void>((resolve) => mockServer.listen(0, '127.0.0.1', resolve));
+    const port = (mockServer.address() as import('node:net').AddressInfo).port;
+    const upstreamBase = `http://127.0.0.1:${port}/v1`;
+    try {
+      await savePresets([
+        {
+          name: 'EmptyEnumPreset',
+          authType: 'openai',
+          wireApi: 'responses',
+          env: {
+            OPENAI_BASE_URL: upstreamBase,
+            OPENAI_API_KEY: 'empty-enum-key',
+            OPENAI_MODEL: 'gpt-custom-empty',
+          },
+        },
+      ]);
+
+      await launchSession({
+        name: 'deck_empty_enum_brain',
+        projectName: 'emptyenum',
+        role: 'brain',
+        agentType: 'codex',
+        projectDir: stateDir,
+        fresh: true,
+        ccPreset: 'EmptyEnumPreset',
+      });
+      await startSubSession({
+        id: 'emptyenumsub1',
+        type: 'codex',
+        cwd: stateDir,
+        ccPreset: 'EmptyEnumPreset',
+      });
+      const mainRecordA = { ...storeMocks.records.get('deck_empty_enum_brain') };
+      const subRecordA = { ...storeMocks.records.get('deck_sub_emptyenumsub1') };
+
+      // Pause restoreFromStore() in tmuxListSessions() after snapshotting A records.
+      let releaseEmptyList!: (sessions: string[]) => void;
+      const emptyListPromise = new Promise<string[]>((resolve) => {
+        releaseEmptyList = resolve;
+      });
+      tmuxMocks.listSessions.mockReturnValueOnce(emptyListPromise);
+      const pendingRestore = restoreFromStore();
+      await Promise.resolve();
+
+      // Rotate both main and subsession from A -> B while restoreFromStore is awaiting tmuxListSessions().
+      await launchSession({
+        name: 'deck_empty_enum_brain',
+        projectName: 'emptyenum',
+        role: 'brain',
+        agentType: 'codex',
+        projectDir: stateDir,
+        fresh: true,
+        ccPreset: 'EmptyEnumPreset',
+      });
+      const mainUrlB = String((tmuxMocks.newSession.mock.calls.at(-1) as any[])[2].env.OPENAI_BASE_URL);
+      const mainRecordB = { ...storeMocks.records.get('deck_empty_enum_brain') };
+
+      await startSubSession({
+        id: 'emptyenumsub1',
+        type: 'codex',
+        cwd: stateDir,
+        ccPreset: 'EmptyEnumPreset',
+      });
+      const subUrlB = String((tmuxMocks.newSession.mock.calls.at(-1) as any[])[2].env.OPENAI_BASE_URL);
+      const subRecordB = { ...storeMocks.records.get('deck_sub_emptyenumsub1') };
+
+      expect(mainRecordB.runtimeEpoch).not.toBe(mainRecordA.runtimeEpoch);
+      expect(subRecordB.runtimeEpoch).not.toBe(subRecordA.runtimeEpoch);
+
+      const launchesBeforeResolve = tmuxMocks.newSession.mock.calls.length;
+      releaseEmptyList([]);
+      await pendingRestore;
+
+      // Empty enumeration must NEVER overwrite B with stale A/stopped OR call restartSession(A) over B!
+      expect(tmuxMocks.newSession.mock.calls.length).toBe(launchesBeforeResolve);
+      expect(storeMocks.records.get('deck_empty_enum_brain')?.runtimeEpoch).toBe(mainRecordB.runtimeEpoch);
+      expect(storeMocks.records.get('deck_empty_enum_brain')?.state).toBe('idle');
+      expect(storeMocks.records.get('deck_sub_emptyenumsub1')?.runtimeEpoch).toBe(subRecordB.runtimeEpoch);
+      expect(storeMocks.records.get('deck_sub_emptyenumsub1')?.state).toBe('idle');
+      expect((await fetch(`${mainUrlB}/responses`, { method: 'POST', headers: { connection: 'close' }, body: '{}' })).status).toBe(200);
+      expect((await fetch(`${subUrlB}/responses`, { method: 'POST', headers: { connection: 'close' }, body: '{}' })).status).toBe(200);
     } finally {
       await shutdownCodexResponsesProxy({ clearPersisted: true });
       mockServer.closeAllConnections?.();
