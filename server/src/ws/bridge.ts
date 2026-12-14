@@ -587,6 +587,7 @@ import {
 } from '../../../shared/ask-question-normalize.js';
 import { isCodexAsyncQuestionId } from '../../../shared/codex-user-input.js';
 import {
+  TASK_PAIR_NO_AUDITOR,
   TASK_PAIR_STATUS_AWAITING_BRAIN_DECISION,
   TASK_PAIR_TIMELINE_EVENT,
   SUBSESSION_NAME_PREFIX,
@@ -3897,7 +3898,7 @@ export class WsBridge {
     waitToken?: string;
     updatedAt: number;
   }>();
-  private readonly suppressedPermissionLiveActivitySessions = new Set<string>();
+  private readonly suppressedInternalPermissionSessions = new Set<string>();
   private readonly activeTaskParticipantsByTaskId = new Map<string, {
     executor?: string;
     auditor?: string;
@@ -3914,6 +3915,25 @@ export class WsBridge {
     return false;
   }
 
+  private preserveInternalPermissionIfNeeded(sessionName?: string): void {
+    if (!sessionName) return;
+    if (this.activeSubSessions.get(sessionName)?.state === 'permission') {
+      this.suppressedInternalPermissionSessions.add(sessionName);
+    }
+  }
+
+  private removeTaskPairParticipants(taskId: string): void {
+    const removed = this.activeTaskParticipantsByTaskId.get(taskId);
+    if (!removed) return;
+    if (removed.executor && removed.executor !== removed.brain) {
+      this.preserveInternalPermissionIfNeeded(removed.executor);
+    }
+    if (removed.auditor && removed.auditor !== removed.brain) {
+      this.preserveInternalPermissionIfNeeded(removed.auditor);
+    }
+    this.activeTaskParticipantsByTaskId.delete(taskId);
+  }
+
   private updateTaskPairParticipantEntry(
     taskIdRaw: unknown,
     statusRaw: unknown,
@@ -3923,31 +3943,30 @@ export class WsBridge {
     if (!taskId) return;
     const status = typeof statusRaw === 'string' ? statusRaw.trim() : '';
     if (status && isGlobalTaskTerminalStatus(status)) {
-      const removed = this.activeTaskParticipantsByTaskId.get(taskId);
-      this.activeTaskParticipantsByTaskId.delete(taskId);
-      if (removed?.executor && !this.isActiveTaskPairParticipantSession(removed.executor)) {
-        this.suppressedPermissionLiveActivitySessions.delete(removed.executor);
-      }
-      if (removed?.auditor && !this.isActiveTaskPairParticipantSession(removed.auditor)) {
-        this.suppressedPermissionLiveActivitySessions.delete(removed.auditor);
-      }
+      this.removeTaskPairParticipants(taskId);
       return;
     }
     const prev = this.activeTaskParticipantsByTaskId.get(taskId);
-    const executor = typeof participants.executor === 'string' && participants.executor.trim()
+    const nextExecutor = typeof participants.executor === 'string' && participants.executor.trim()
       ? participants.executor.trim()
       : prev?.executor;
-    const auditor = typeof participants.auditor === 'string' && participants.auditor.trim()
-      ? participants.auditor.trim()
-      : prev?.auditor;
-    const brain = typeof participants.brain === 'string' && participants.brain.trim()
+    const hasExplicitAuditor = typeof participants.auditor === 'string' && participants.auditor.trim().length > 0;
+    const rawAuditor = hasExplicitAuditor ? (participants.auditor as string).trim() : prev?.auditor;
+    const nextAuditor = rawAuditor && rawAuditor !== TASK_PAIR_NO_AUDITOR ? rawAuditor : undefined;
+    const nextBrain = typeof participants.brain === 'string' && participants.brain.trim()
       ? participants.brain.trim()
       : prev?.brain;
-    if (executor || auditor || brain) {
+    if (prev?.executor && prev.executor !== prev.brain && prev.executor !== nextExecutor) {
+      this.preserveInternalPermissionIfNeeded(prev.executor);
+    }
+    if (prev?.auditor && prev.auditor !== prev.brain && prev.auditor !== nextAuditor) {
+      this.preserveInternalPermissionIfNeeded(prev.auditor);
+    }
+    if (nextExecutor || nextAuditor || nextBrain) {
       this.activeTaskParticipantsByTaskId.set(taskId, {
-        ...(executor ? { executor } : {}),
-        ...(auditor ? { auditor } : {}),
-        ...(brain ? { brain } : {}),
+        ...(nextExecutor ? { executor: nextExecutor } : {}),
+        ...(nextAuditor ? { auditor: nextAuditor } : {}),
+        ...(nextBrain ? { brain: nextBrain } : {}),
       });
     }
   }
@@ -3969,17 +3988,31 @@ export class WsBridge {
     }
     if (msgType === SUPERVISION_TASK_CONSOLE_MSG.SNAPSHOT) {
       const scope = msg.scope && typeof msg.scope === 'object' ? (msg.scope as Record<string, unknown>) : undefined;
+      const scopeBrain = typeof scope?.coordinatorSessionName === 'string' && scope.coordinatorSessionName.trim()
+        ? scope.coordinatorSessionName.trim()
+        : undefined;
+      const seenTaskIds = new Set<string>();
       const tasks = Array.isArray(msg.tasks) ? msg.tasks : [];
       for (const raw of tasks) {
         if (!raw || typeof raw !== 'object') continue;
         const task = raw as Record<string, unknown>;
         const pair = task.pair && typeof task.pair === 'object' ? (task.pair as Record<string, unknown>) : undefined;
         if (!pair) continue;
+        if (typeof task.taskId === 'string' && task.taskId.trim()) {
+          seenTaskIds.add(task.taskId.trim());
+        }
         this.updateTaskPairParticipantEntry(task.taskId, pair.status, {
           executor: pair.executor,
           auditor: pair.auditor,
-          brain: pair.brain ?? scope?.coordinatorSessionName,
+          brain: pair.brain ?? scopeBrain,
         });
+      }
+      if (scopeBrain) {
+        for (const [trackedId, entry] of [...this.activeTaskParticipantsByTaskId.entries()]) {
+          if (entry.brain === scopeBrain && !seenTaskIds.has(trackedId)) {
+            this.removeTaskPairParticipants(trackedId);
+          }
+        }
       }
       return;
     }
@@ -4006,7 +4039,7 @@ export class WsBridge {
           : (rem && typeof rem === 'object' && typeof (rem as Record<string, unknown>).taskId === 'string'
             ? ((rem as Record<string, unknown>).taskId as string).trim()
             : '');
-        if (taskId) this.activeTaskParticipantsByTaskId.delete(taskId);
+        if (taskId) this.removeTaskPairParticipants(taskId);
       }
       return;
     }
@@ -8197,7 +8230,7 @@ export class WsBridge {
         this.resolvePendingRestAskAnswersOffline();
         abandonAllCollabHistoryForTarget(this.serverId);
         this.pendingLiveActivityQuestions.clear();
-        this.suppressedPermissionLiveActivitySessions.clear();
+        this.suppressedInternalPermissionSessions.clear();
         this.activeTaskParticipantsByTaskId.clear();
         clearPendingLiveActivityWaitsForServer(this.serverId);
         this.activeMainSessions.clear();
@@ -9420,7 +9453,7 @@ export class WsBridge {
         this.resolvePendingRestAskAnswersOffline();
         abandonAllCollabHistoryForTarget(this.serverId);
         this.pendingLiveActivityQuestions.clear();
-        this.suppressedPermissionLiveActivitySessions.clear();
+        this.suppressedInternalPermissionSessions.clear();
         this.activeTaskParticipantsByTaskId.clear();
         clearPendingLiveActivityWaitsForServer(this.serverId);
         this.activeMainSessions.clear();
@@ -12087,7 +12120,7 @@ export class WsBridge {
         ...(
           sub.isAutoCreatedPairSession
           || isAutoCreatedSubSessionName(sub.name)
-          || this.suppressedPermissionLiveActivitySessions.has(sub.name)
+          || this.suppressedInternalPermissionSessions.has(sub.name)
           || this.isActiveTaskPairParticipantSession(sub.name)
             ? { suppressedAuto: true }
             : {}
@@ -13132,6 +13165,9 @@ export class WsBridge {
           const payload = rawEvent.payload as Record<string, unknown> | undefined;
           const commandId = typeof payload?.commandId === 'string' ? payload.commandId : '';
           if (commandId) this.clearInflightOnAuthoritativeEcho(commandId);
+          if (!isPrivate && !this.isSuppressedIdlePushSession(sessionId)) {
+            this.suppressedInternalPermissionSessions.delete(sessionId);
+          }
           if (!isPrivate && this.clearPendingLiveActivityQuestionState(sessionId)) {
             this.maybeScheduleLiveActivityUpdate();
           }
@@ -13143,6 +13179,10 @@ export class WsBridge {
           const eventTs = typeof rawEvent.ts === 'number' ? rawEvent.ts : undefined;
           if (!isSuppressedOrStaleTimelineEvent(payload, eventTs)) {
             const suppressedAuto = this.isSuppressedIdlePushSession(sessionId);
+            if (!suppressedAuto) {
+              // A brand-new unsuppressed human prompt supersedes any leftover internal-permission marker.
+              this.suppressedInternalPermissionSessions.delete(sessionId);
+            }
             const questionBody = this.extractAskQuestionBody(payload) || undefined;
             const firstQuestion = Array.isArray(payload.questions) && payload.questions[0] && typeof payload.questions[0] === 'object'
               ? (payload.questions[0] as Record<string, unknown>)
@@ -13193,13 +13233,13 @@ export class WsBridge {
               this.liveActivityLastTerminalTsBySession.set(sessionId, stateTs);
             }
             if (!isPrivate && !staleActiveBeforeTerminal) {
-              if (payload.state === 'permission' && payload[TIMELINE_SUPPRESS_PUSH_FIELD] === true) {
-                this.suppressedPermissionLiveActivitySessions.add(sessionId);
-              } else if (
-                (isActiveState || isTerminalState)
-                && payload[TIMELINE_SUPPRESS_PUSH_FIELD] !== true
+              if (
+                payload.state === 'permission'
+                && (payload[TIMELINE_SUPPRESS_PUSH_FIELD] === true || this.isSuppressedIdlePushSession(sessionId))
               ) {
-                this.suppressedPermissionLiveActivitySessions.delete(sessionId);
+                this.suppressedInternalPermissionSessions.add(sessionId);
+              } else if (isActiveState || isTerminalState) {
+                this.suppressedInternalPermissionSessions.delete(sessionId);
               }
             }
             if (!staleActiveBeforeTerminal) {
@@ -13357,6 +13397,7 @@ export class WsBridge {
       // behind PTY frames so the browser spinner clears in lockstep with
       // the push.
       if (type === 'session.idle') {
+        this.suppressedInternalPermissionSessions.delete(sessionName);
         const hadPendingQuestion = this.clearPendingLiveActivityQuestionState(sessionName);
         this.updateAuthoritativeSessionState(sessionName, 'idle');
         if (hadPendingQuestion) {
@@ -13701,12 +13742,14 @@ export class WsBridge {
         this.pendingSubSessionSwitchVersionByKey.delete(id);
         const sessionName = `deck_sub_${id}`;
         this.recentTextBySession.delete(sessionName);
+        this.suppressedInternalPermissionSessions.delete(sessionName);
         const hadActiveSub = this.activeSubSessions.delete(sessionName);
         this.subIdentityProjectKeys.delete(sessionName);
         this.subCanonicalProjectKeys.delete(sessionName);
         const hadPending = this.clearPendingLiveActivityQuestionState(sessionName);
         this.clearLiveActivitySessionTracking(sessionName, true);
         if (typeof msg.sessionName === 'string' && msg.sessionName && msg.sessionName !== sessionName) {
+          this.suppressedInternalPermissionSessions.delete(msg.sessionName);
           this.clearPendingLiveActivityQuestionState(msg.sessionName);
           this.clearLiveActivitySessionTracking(msg.sessionName, true);
         }
@@ -15939,6 +15982,13 @@ export class WsBridge {
       }
       this.sessionRuntimeTypes.set(subSessionName, this.normalizeRuntimeType(runtimeType));
       this.setCachedSessionAgentType(subSessionName, agentType ?? null);
+      if (msg.state === 'permission') {
+        if (msg[TIMELINE_SUPPRESS_PUSH_FIELD] === true || this.isSuppressedIdlePushSession(subSessionName)) {
+          this.suppressedInternalPermissionSessions.add(subSessionName);
+        }
+      } else if (typeof msg.state === 'string') {
+        this.suppressedInternalPermissionSessions.delete(subSessionName);
+      }
       if (typeof msg.state === 'string') this.updateAuthoritativeSessionState(subSessionName, msg.state);
     }
     return true;
@@ -23058,7 +23108,6 @@ export class WsBridge {
   private isSuppressedIdlePushSession(sessionName: string): boolean {
     if (!sessionName) return false;
     if (isAutoCreatedSubSessionName(sessionName)) return true;
-    if (this.suppressedPermissionLiveActivitySessions.has(sessionName)) return true;
     if (this.isActiveTaskPairParticipantSession(sessionName)) return true;
     const activeSub = this.activeSubSessions.get(sessionName);
     return activeSub?.isExecutionClone === true || activeSub?.isAutoCreatedPairSession === true;

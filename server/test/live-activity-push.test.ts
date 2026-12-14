@@ -24,6 +24,7 @@ import {
   PUSH_PLATFORM_ANDROID_JPUSH,
   PUSH_PLATFORM_IOS,
   PUSH_RELAY_KIND_LIVE_ACTIVITY,
+  TIMELINE_SUPPRESS_PUSH_FIELD,
   isValidLiveActivityToken,
   normalizeAndValidateLiveActivityBundleId,
 } from '../../shared/push-notifications.js';
@@ -104,6 +105,7 @@ import { sha256Hex } from '../src/security/crypto.js';
 import { generateKeyPairSync } from 'node:crypto';
 import { WsBridge } from '../src/ws/bridge.js';
 import { TIMELINE_MESSAGES } from '../../shared/timeline-protocol.js';
+import { SUPERVISION_TASK_CONSOLE_MSG } from '../../shared/supervision-task-console.js';
 
 const VALID_TOKEN_64 = 'a1b2c3d4'.repeat(8);
 const VALID_TOKEN_160 = '0f1e2d3c4b5a6978'.repeat(10);
@@ -7200,7 +7202,7 @@ describe('Live Activity remote push & registration', () => {
       }));
       await new Promise((r) => setTimeout(r, 25));
 
-      // Reused worker emits ask.question AND enters permission state during open Task Pair -> MUST stay completely silent!
+      // Reused worker emits ask.question (with daemon suppressPush:true) AND enters permission state during open Task Pair -> MUST stay completely silent!
       daemonWs.emit('message', JSON.stringify({
         type: TIMELINE_MESSAGES.EVENT,
         event: {
@@ -7210,7 +7212,7 @@ describe('Live Activity remote push & registration', () => {
           seq: 3,
           epoch: 1,
           type: 'session.state',
-          payload: { state: 'permission', suppressPush: true },
+          payload: { state: 'permission', [TIMELINE_SUPPRESS_PUSH_FIELD]: true },
         },
       }));
       daemonWs.emit('message', JSON.stringify({
@@ -7222,7 +7224,7 @@ describe('Live Activity remote push & registration', () => {
           seq: 4,
           epoch: 1,
           type: 'ask.question',
-          payload: { toolUseId: 'tool-reused-1', questions: [{ question: 'Reused worker internal question?' }] },
+          payload: { toolUseId: 'tool-reused-1', [TIMELINE_SUPPRESS_PUSH_FIELD]: true, questions: [{ question: 'Reused worker internal question?' }] },
         },
       }));
       await new Promise((r) => setTimeout(r, 50));
@@ -7253,7 +7255,8 @@ describe('Live Activity remote push & registration', () => {
       expect(mixedLaState.waitingCount).toBe(1);
       expect(mixedLaState.urgentPrompt).toBe('Human approval needed?');
 
-      // Clear Brain question; close Task Pair to terminal 'done'; reused sub-session later emits ask.question as manual session -> notifies normally!
+      // 4. Clear Brain question; close Task Pair to terminal 'done' BEFORE any intermediate running/idle frame on deck_sub_reused_w1:
+      //    leftover internal permission MUST remain suppressed (waitingCount=0), then an immediate human ask.question MUST notify + set waitingCount=1!
       daemonWs.emit('message', JSON.stringify({
         type: TIMELINE_MESSAGES.EVENT,
         event: { eventId: 'evt-brain-idle', sessionId: 'deck_ps_brain', ts: Date.now(), seq: 6, epoch: 1, type: 'session.state', payload: { state: 'idle' } },
@@ -7281,6 +7284,14 @@ describe('Live Activity remote push & registration', () => {
       }));
       await new Promise((r) => setTimeout(r, 30));
 
+      expect(
+        bridge.getLiveActivitySessionsSnapshot().subSessions.find((s) => s.sessionName === 'deck_sub_reused_w1'),
+      ).toMatchObject({ state: 'permission', suppressedAuto: true });
+      await dispatchLiveActivityForUser(bridgeDb as unknown as Database, env, { userId: 'user-pair-suppress' });
+      const postDoneLeftoverState = (relayedLaPayloads.at(-1)!.aps as Record<string, any>)['content-state'];
+      expect(postDoneLeftoverState.waitingCount).toBe(0);
+      expect(postDoneLeftoverState.urgentPrompt).toBeUndefined();
+
       const pushesBeforeManualAsk = fetchPushPayloads.length;
       daemonWs.emit('message', JSON.stringify({
         type: TIMELINE_MESSAGES.EVENT,
@@ -7296,6 +7307,149 @@ describe('Live Activity remote push & registration', () => {
       }));
       await vi.waitFor(() => {
         expect(fetchPushPayloads.length).toBeGreaterThan(pushesBeforeManualAsk);
+        const latestState = (relayedLaPayloads.at(-1)!.aps as Record<string, any>)['content-state'];
+        expect(latestState.waitingCount).toBe(1);
+        expect(latestState.urgentPrompt).toBe('Manual sub question after close?');
+      });
+      expect(JSON.stringify(fetchPushPayloads.at(-1))).toContain('Manual sub question after close?');
+
+      // 5. CANCEL exit boundary: deck_sub_reused_w1 re-enters new task pair, hits internal permission (suppressPush), pair is CANCELled ->
+      //    leftover permission MUST stay waitingCount=0, and immediate human ask.question works without intermediate running/idle.
+      daemonWs.emit('message', JSON.stringify({
+        type: TIMELINE_MESSAGES.EVENT,
+        event: { eventId: 'evt-w1-idle-1', sessionId: 'deck_sub_reused_w1', ts: Date.now(), seq: 9, epoch: 1, type: 'session.state', payload: { state: 'idle' } },
+      }));
+      daemonWs.emit('message', JSON.stringify({
+        type: TIMELINE_MESSAGES.EVENT,
+        event: {
+          eventId: 'evt-pair-cancel-start',
+          sessionId: 'deck_ps_brain',
+          ts: Date.now(),
+          seq: 10,
+          epoch: 1,
+          type: 'task_pair.event',
+          payload: { taskId: 'tsk_reuse_cancel', title: 'Cancel Test', verb: 'STARTED', toStatus: 'working', executor: 'deck_sub_reused_w1', auditor: 'none', brain: 'deck_ps_brain', round: 1 },
+        },
+      }));
+      daemonWs.emit('message', JSON.stringify({
+        type: TIMELINE_MESSAGES.EVENT,
+        event: { eventId: 'evt-w1-cancel-perm', sessionId: 'deck_sub_reused_w1', ts: Date.now(), seq: 11, epoch: 1, type: 'session.state', payload: { state: 'permission', [TIMELINE_SUPPRESS_PUSH_FIELD]: true } },
+      }));
+      daemonWs.emit('message', JSON.stringify({
+        type: TIMELINE_MESSAGES.EVENT,
+        event: { eventId: 'evt-w1-cancel-ask', sessionId: 'deck_sub_reused_w1', ts: Date.now(), seq: 12, epoch: 1, type: 'ask.question', payload: { toolUseId: 'tool-cancel-1', [TIMELINE_SUPPRESS_PUSH_FIELD]: true, questions: [{ question: 'Internal before cancel?' }] } },
+      }));
+      await new Promise((r) => setTimeout(r, 30));
+      daemonWs.emit('message', JSON.stringify({
+        type: TIMELINE_MESSAGES.EVENT,
+        event: { eventId: 'evt-pair-cancelled', sessionId: 'deck_ps_brain', ts: Date.now(), seq: 13, epoch: 1, type: 'task_pair.event', payload: { taskId: 'tsk_reuse_cancel', title: 'Cancel Test', verb: 'CANCEL', toStatus: 'cancelled', executor: 'deck_sub_reused_w1', brain: 'deck_ps_brain', round: 1 } },
+      }));
+      await new Promise((r) => setTimeout(r, 30));
+
+      await dispatchLiveActivityForUser(bridgeDb as unknown as Database, env, { userId: 'user-pair-suppress' });
+      expect((relayedLaPayloads.at(-1)!.aps as Record<string, any>)['content-state']).toMatchObject({ waitingCount: 0 });
+      expect((relayedLaPayloads.at(-1)!.aps as Record<string, any>)['content-state'].urgentPrompt).toBeUndefined();
+
+      const pushesBeforeCancelHuman = fetchPushPayloads.length;
+      daemonWs.emit('message', JSON.stringify({
+        type: TIMELINE_MESSAGES.EVENT,
+        event: { eventId: 'evt-w1-cancel-human', sessionId: 'deck_sub_reused_w1', ts: Date.now(), seq: 14, epoch: 1, type: 'ask.question', payload: { toolUseId: 'tool-cancel-human', questions: [{ question: 'Human question after cancel?' }] } },
+      }));
+      await vi.waitFor(() => {
+        expect(fetchPushPayloads.length).toBeGreaterThan(pushesBeforeCancelHuman);
+        const st = (relayedLaPayloads.at(-1)!.aps as Record<string, any>)['content-state'];
+        expect(st.waitingCount).toBe(1);
+        expect(st.urgentPrompt).toBe('Human question after cancel?');
+      });
+
+      // 6. REASSIGN & PAIR_DELTA removals boundaries:
+      //    - Reassigning executor from deck_sub_reused_w1 -> deck_sub_reused_w2 keeps w1's leftover permission suppressed, allows immediate human ask on w1, and suppresses w2;
+      //    - Removing the task via PAIR_DELTA.removals keeps w2's leftover permission suppressed and restores immediate human ask on w2.
+      daemonWs.emit('message', JSON.stringify({
+        type: TIMELINE_MESSAGES.EVENT,
+        event: { eventId: 'evt-w1-idle-2', sessionId: 'deck_sub_reused_w1', ts: Date.now(), seq: 15, epoch: 1, type: 'session.state', payload: { state: 'idle' } },
+      }));
+      daemonWs.emit('message', JSON.stringify({
+        type: 'subsession.sync',
+        id: 'reused_w2',
+        sessionType: 'codex-sdk',
+        parentSession: 'deck_ps_brain',
+        label: 'Reused Worker 2',
+        state: 'running',
+      }));
+      daemonWs.emit('message', JSON.stringify({
+        type: TIMELINE_MESSAGES.EVENT,
+        event: { eventId: 'evt-pair-reassign-start', sessionId: 'deck_ps_brain', ts: Date.now(), seq: 16, epoch: 1, type: 'task_pair.event', payload: { taskId: 'tsk_reuse_reassign', title: 'Reassign Test', verb: 'STARTED', toStatus: 'working', executor: 'deck_sub_reused_w1', auditor: 'none', brain: 'deck_ps_brain', round: 1 } },
+      }));
+      daemonWs.emit('message', JSON.stringify({
+        type: TIMELINE_MESSAGES.EVENT,
+        event: { eventId: 'evt-w1-reassign-perm', sessionId: 'deck_sub_reused_w1', ts: Date.now(), seq: 17, epoch: 1, type: 'session.state', payload: { state: 'permission', [TIMELINE_SUPPRESS_PUSH_FIELD]: true } },
+      }));
+      await new Promise((r) => setTimeout(r, 25));
+
+      daemonWs.emit('message', JSON.stringify({
+        type: TIMELINE_MESSAGES.EVENT,
+        event: { eventId: 'evt-pair-reassigned', sessionId: 'deck_ps_brain', ts: Date.now(), seq: 18, epoch: 1, type: 'task_pair.event', payload: { taskId: 'tsk_reuse_reassign', title: 'Reassign Test', verb: 'REASSIGN', toStatus: 'working', executor: 'deck_sub_reused_w2', auditor: 'none', brain: 'deck_ps_brain', round: 1 } },
+      }));
+      await new Promise((r) => setTimeout(r, 25));
+
+      await dispatchLiveActivityForUser(bridgeDb as unknown as Database, env, { userId: 'user-pair-suppress' });
+      expect((relayedLaPayloads.at(-1)!.aps as Record<string, any>)['content-state']).toMatchObject({ waitingCount: 0 });
+      expect((relayedLaPayloads.at(-1)!.aps as Record<string, any>)['content-state'].urgentPrompt).toBeUndefined();
+
+      const pushesBeforeW1ReassignHuman = fetchPushPayloads.length;
+      daemonWs.emit('message', JSON.stringify({
+        type: TIMELINE_MESSAGES.EVENT,
+        event: { eventId: 'evt-w1-reassign-human', sessionId: 'deck_sub_reused_w1', ts: Date.now(), seq: 19, epoch: 1, type: 'ask.question', payload: { toolUseId: 'tool-reassign-w1', questions: [{ question: 'Human prompt on removed w1?' }] } },
+      }));
+      await vi.waitFor(() => {
+        expect(fetchPushPayloads.length).toBeGreaterThan(pushesBeforeW1ReassignHuman);
+        const st = (relayedLaPayloads.at(-1)!.aps as Record<string, any>)['content-state'];
+        expect(st.waitingCount).toBe(1);
+        expect(st.urgentPrompt).toBe('Human prompt on removed w1?');
+      });
+      daemonWs.emit('message', JSON.stringify({
+        type: TIMELINE_MESSAGES.EVENT,
+        event: { eventId: 'evt-w1-idle-3', sessionId: 'deck_sub_reused_w1', ts: Date.now(), seq: 20, epoch: 1, type: 'session.state', payload: { state: 'idle', [TIMELINE_SUPPRESS_PUSH_FIELD]: true } },
+      }));
+      await new Promise((r) => setTimeout(r, 20));
+
+      // New executor w2 hits internal permission + ask, then task removed via PAIR_DELTA.removals -> leftover permission stays silent, immediate human ask works
+      daemonWs.emit('message', JSON.stringify({
+        type: TIMELINE_MESSAGES.EVENT,
+        event: { eventId: 'evt-w2-perm', sessionId: 'deck_sub_reused_w2', ts: Date.now(), seq: 21, epoch: 1, type: 'session.state', payload: { state: 'permission', [TIMELINE_SUPPRESS_PUSH_FIELD]: true } },
+      }));
+      const pushesBeforeW2Suppressed = fetchPushPayloads.length;
+      daemonWs.emit('message', JSON.stringify({
+        type: TIMELINE_MESSAGES.EVENT,
+        event: { eventId: 'evt-w2-internal-ask', sessionId: 'deck_sub_reused_w2', ts: Date.now(), seq: 22, epoch: 1, type: 'ask.question', payload: { toolUseId: 'tool-w2-int', [TIMELINE_SUPPRESS_PUSH_FIELD]: true, questions: [{ question: 'Internal w2 prompt?' }] } },
+      }));
+      await new Promise((r) => setTimeout(r, 30));
+      expect(fetchPushPayloads).toHaveLength(pushesBeforeW2Suppressed);
+      expect(JSON.stringify(fetchPushPayloads)).not.toContain('Internal w2 prompt?');
+
+      daemonWs.emit('message', JSON.stringify({
+        type: SUPERVISION_TASK_CONSOLE_MSG.PAIR_DELTA,
+        scope: { coordinatorSessionName: 'deck_ps_brain', projectName: 'App' },
+        upserts: [],
+        removals: ['tsk_reuse_reassign'],
+      }));
+      await new Promise((r) => setTimeout(r, 30));
+
+      await dispatchLiveActivityForUser(bridgeDb as unknown as Database, env, { userId: 'user-pair-suppress' });
+      expect((relayedLaPayloads.at(-1)!.aps as Record<string, any>)['content-state']).toMatchObject({ waitingCount: 0 });
+      expect((relayedLaPayloads.at(-1)!.aps as Record<string, any>)['content-state'].urgentPrompt).toBeUndefined();
+
+      const pushesBeforeW2Human = fetchPushPayloads.length;
+      daemonWs.emit('message', JSON.stringify({
+        type: TIMELINE_MESSAGES.EVENT,
+        event: { eventId: 'evt-w2-human-ask', sessionId: 'deck_sub_reused_w2', ts: Date.now(), seq: 23, epoch: 1, type: 'ask.question', payload: { toolUseId: 'tool-w2-human', questions: [{ question: 'Human prompt on w2 after removal?' }] } },
+      }));
+      await vi.waitFor(() => {
+        expect(fetchPushPayloads.length).toBeGreaterThan(pushesBeforeW2Human);
+        const st = (relayedLaPayloads.at(-1)!.aps as Record<string, any>)['content-state'];
+        expect(st.waitingCount).toBe(1);
+        expect(st.urgentPrompt).toBe('Human prompt on w2 after removal?');
       });
     } finally {
       daemonWs.close();
