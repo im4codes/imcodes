@@ -3402,4 +3402,18 @@ describe('styles.css regression contracts', () => {
     expect(tabRule).toContain('flex: 0 0 auto');
     expect(tabRule).toContain('white-space: nowrap');
   });
+
+  it('keeps QuickInputPanel tabs horizontally scrollable on mobile and styles the Skills tab cards', () => {
+    const tabsRule = cssWithoutComments.match(/\.qp-tabs\s*\{([^}]*)\}/)?.[1] ?? '';
+    expect(tabsRule).toContain('overflow-x: auto');
+    expect(cssWithoutComments).toMatch(/\.qp-skill-panel\s*\{[^}]*display:\s*flex/);
+    expect(cssWithoutComments).toMatch(/\.qp-skill-items\s*\{[^}]*overflow:\s*auto/);
+    expect(cssWithoutComments).toMatch(/\.qp-skill-item\s*\{[^}]*display:\s*flex/);
+    expect(cssWithoutComments).toMatch(/\.qp-skill-desc\s*\{[^}]*-webkit-line-clamp:\s*2/);
+
+    const mobileBlocks = extractBalancedAtRuleBlocks(cssWithoutComments, /@media\s*\(\s*max-width:\s*640px\s*\)/);
+    const qpMobileBlock = mobileBlocks.find((b) => b.includes('.qp-tabs'));
+    expect(qpMobileBlock).toBeDefined();
+    expect(extractDirectStyleRule(qpMobileBlock!, /\.qp-tabs/)).toContain('overflow-x: auto');
+  });
 });

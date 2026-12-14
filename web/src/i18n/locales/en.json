@@ -1456,6 +1456,7 @@
     "loading": "Loading…",
     "tab_quick": "Quick",
     "tab_files": "Files",
+    "tab_skills": "Skills",
     "tab_machines": "AI Desk",
     "confirm_delete": "Delete this item?",
     "tab_verification": "Verification",
@@ -1479,7 +1480,9 @@
     "copied_item": "Copied",
     "edit_item": "Edit",
     "delete_item": "Delete",
-    "verification_source": "Verification source"
+    "verification_source": "Verification source",
+    "skills_search_placeholder": "Search skills by name, source, or description…",
+    "skills_usage_hint": "Tap a skill to insert its $$(skill) reference. Type $ in the composer to autocomplete."
   },
   "file_browser": {
     "title_dir": "Select Directory",

@@ -15,6 +15,19 @@ describe('agent skill reference markers', () => {
     expect(parseAgentSkillMarkers(`x ${marker} ${marker}`)).toEqual(['writer@team/skills']);
   });
 
+  it('disambiguates duplicate skill names across layers/sources when sibling skills are supplied', () => {
+    const projectSkill = { name: 'writer', source: 'team/skills', uri: 'skill://project/writer', layer: 'project' as const };
+    const userSkill = { name: 'writer', source: 'team/skills', uri: 'skill://user/writer', layer: 'user' as const };
+    const handMadeProject = { name: 'custom', layer: 'project' as const };
+    const handMadeUser = { name: 'custom', layer: 'user' as const };
+    const all = [projectSkill, userSkill, handMadeProject, handMadeUser];
+
+    expect(buildAgentSkillMarker(projectSkill, all)).toBe('$$(writer@skill://project/writer)');
+    expect(buildAgentSkillMarker(userSkill, all)).toBe('$$(writer@skill://user/writer)');
+    expect(buildAgentSkillMarker(handMadeProject, all)).toBe('$$(custom@project:custom)');
+    expect(buildAgentSkillMarker(handMadeUser, all)).toBe('$$(custom@user:custom)');
+  });
+
   it('rejects unsafe references and provides a stable source fallback', () => {
     expect(parseAgentSkillReference('writer)')).toBeNull();
     expect(parseAgentSkillReference('../writer')).toBeNull();

@@ -1358,4 +1358,89 @@ describe('inline ^ controlled-node paste filtering', () => {
       delete (window as any).__imcodesTaskPairSnapshot;
     }
   });
+
+  it('loads skills per server/session without stale leftovers and inserts disambiguated skill marker from QuickInputPanel without clearing draft', async () => {
+    const apiMod = await import('../../src/api.js');
+    const apiFetchMock = vi.mocked(apiMod.apiFetch);
+    let resolveSrv1Delayed: ((val: unknown) => void) | null = null;
+    apiFetchMock.mockImplementation((url: string) => {
+      if (url.includes('/api/agent-skills') && url.includes('serverId=srv-1')) {
+        return new Promise((resolve) => { resolveSrv1Delayed = resolve; });
+      }
+      if (url.includes('/api/agent-skills') && url.includes('serverId=srv-2')) {
+        return Promise.resolve({
+          skills: [
+            { name: 'deploy', description: 'Proj deploy', source: 'project/deploy', layer: 'project' },
+            { name: 'deploy', description: 'User deploy', source: 'user/deploy', layer: 'user' },
+          ],
+        });
+      }
+      return Promise.resolve({ data: { history: [], sessionHistory: {}, commands: [], phrases: [] } });
+    });
+
+    const origExecCommand = (document as any).execCommand;
+    try {
+      const ws = { connected: true, send: vi.fn(), sendSessionCommand: vi.fn(), sendInput: vi.fn(), onMessage: vi.fn(() => () => {}) } as any;
+      const quickData = makeQuickData();
+      const view = render(
+        <SessionControls
+          ws={ws}
+          activeSession={makeSession({ name: 'sess-1', projectDir: '/repo-1' })}
+          quickData={quickData}
+          sessions={[]}
+          subSessions={[]}
+          serverId="srv-1"
+        />,
+      );
+
+      // Switch to srv-2 before srv-1 resolves; resolve delayed srv-1 AFTER srv-2 and assert srv-1 is ignored
+      view.rerender(
+        <SessionControls
+          ws={ws}
+          activeSession={makeSession({ name: 'sess-2', projectDir: '/repo-2' })}
+          quickData={quickData}
+          sessions={[]}
+          subSessions={[]}
+          serverId="srv-2"
+        />,
+      );
+
+      resolveSrv1Delayed?.({ skills: [{ name: 'stale-srv1-skill', description: 'Old server' }] });
+
+      const input = screen.getByRole('textbox');
+      input.textContent = 'existing draft';
+      fireEvent.input(input);
+      (document as any).execCommand = vi.fn((commandId: string, _showUI?: boolean, value?: string) => {
+        if (commandId !== 'insertText') return false;
+        input.textContent = `${input.textContent ?? ''}${value ?? ''}`;
+        return true;
+      });
+
+      fireEvent.click(screen.getByTitle('Quick input'));
+      fireEvent.click(document.body.querySelector('[data-testid="qp-tab-skills"]')!);
+
+      await waitFor(() => {
+        expect(document.body.querySelectorAll('.qp-skill-item-btn')).toHaveLength(2);
+      });
+      expect(document.body.textContent).not.toContain('stale-srv1-skill');
+
+      // Click second duplicate-name skill -> inserts disambiguated marker onto existing draft & closes panel
+      const skillButtons = Array.from(document.body.querySelectorAll<HTMLButtonElement>('.qp-skill-item-btn'));
+      fireEvent.click(skillButtons[1]);
+
+      expect(input.textContent).toBe('existing draft $$(deploy@user/deploy) ');
+      expect(document.querySelector('.qp')).toBeNull();
+
+      // Also verify `$de` autocomplete reuses disambiguated marker insertion
+      input.textContent = 'run $de';
+      fireEvent.input(input);
+      const skillOpts = document.body.querySelectorAll('[data-skill-name="deploy"]');
+      expect(skillOpts).toHaveLength(2);
+      fireEvent.click(skillOpts[0]);
+      expect(input.textContent).toBe('run $$(deploy@project/deploy) ');
+    } finally {
+      (document as any).execCommand = origExecCommand;
+      apiFetchMock.mockResolvedValue({ data: { history: [], sessionHistory: {}, commands: [], phrases: [] } });
+    }
+  });
 });

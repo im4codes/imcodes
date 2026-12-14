@@ -5848,6 +5848,10 @@ html.pro-unlocked .voice-mic-auto-glyph {
 .qp-alias-search-row { gap: 7px; }
 .qp-machine-panel { display: flex; flex-direction: column; flex: 1 1 auto; min-height: 0; overflow: hidden; }
 .qp-machine-search-row { gap: 7px; }
+.qp-skill-panel { display: flex; flex-direction: column; flex: 1 1 auto; min-height: 0; overflow: hidden; }
+.qp-skill-search-row { gap: 7px; }
+.qp-skill-refresh-btn { flex-shrink: 0; display: inline-flex; align-items: center; gap: 4px; white-space: nowrap; }
+.qp-skill-refresh-btn:disabled { opacity: 0.55; cursor: default; }
 .qp-machine-search-input::-webkit-search-cancel-button { -webkit-appearance: none; appearance: none; }
 .qp-machine-group-filter { padding: 6px 10px 4px; margin-bottom: 0; border-bottom: 1px solid rgba(255,255,255,0.08); background: rgba(12,15,20,0.36); flex-shrink: 0; }
 .qp-alias-count { flex-shrink: 0; min-width: 22px; text-align: center; padding: 2px 7px; border-radius: 999px; font-size: 10px; font-weight: 700; font-variant-numeric: tabular-nums; color: #e2e8f0; background: rgba(255,255,255,0.10); border: 1px solid rgba(255,255,255,0.16); }
@@ -6080,6 +6084,8 @@ html.pro-unlocked .voice-mic-auto-glyph {
   .qp-machine-panel .qp-machine-group-filter { flex-wrap: nowrap; gap: 5px; overflow-x: auto; overflow-y: hidden; scrollbar-width: none; -webkit-overflow-scrolling: touch; }
   .qp-machine-panel .qp-machine-group-filter::-webkit-scrollbar { display: none; }
   .qp-machine-panel .qp-machine-group-filter .controlled-nodes-team-chip { flex: 0 0 auto; white-space: nowrap; }
+  .qp-tabs { overflow-x: auto; overflow-y: hidden; -webkit-overflow-scrolling: touch; }
+  .qp-tab { padding: 8px 10px; }
 }
 
 /* Login & Server Setup */
@@ -15659,6 +15665,126 @@ html.imcodes-window-dragging iframe { pointer-events: none !important; }
 .qp-machine-status.is-unverified { color: #94a3b8; }
 .qp-machine-status.is-unreachable { color: #fbbf24; }
 .qp-machine-status.is-unauthorized { color: #f87171; }
+.qp-skill-items {
+  display: grid;
+  flex: 1 1 auto;
+  gap: 7px;
+  min-height: 0;
+  padding: 10px;
+  overflow: auto;
+  align-content: start;
+}
+.qp-skill-item {
+  display: flex;
+  align-items: stretch;
+  gap: 8px;
+  width: 100%;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.045);
+  overflow: hidden;
+  transition: border-color 0.14s, background 0.14s;
+}
+.qp-skill-item:hover {
+  border-color: rgba(56, 189, 248, 0.42);
+  background: rgba(255, 255, 255, 0.08);
+}
+.qp-skill-item-btn {
+  display: grid;
+  flex: 1 1 auto;
+  gap: 3px;
+  min-width: 0;
+  padding: 9px 10px;
+  border: none;
+  background: none;
+  color: #e2e8f0;
+  text-align: left;
+  font-family: inherit;
+  cursor: pointer;
+}
+.qp-skill-item-heading {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+}
+.qp-skill-item-heading strong {
+  font-size: 12.5px;
+  color: #f8fafc;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 100%;
+}
+.qp-skill-source-badge {
+  display: inline-flex;
+  align-items: center;
+  max-width: 240px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 600;
+  color: #cbd5e1;
+  background: rgba(148, 163, 184, 0.14);
+  border: 1px solid rgba(148, 163, 184, 0.24);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.qp-skill-missing-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 600;
+  color: #fbbf24;
+  background: rgba(245, 158, 11, 0.14);
+  border: 1px solid rgba(245, 158, 11, 0.34);
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.qp-skill-desc {
+  font-size: 11px;
+  line-height: 1.38;
+  color: #94a3b8;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  word-break: break-word;
+}
+.qp-skill-marker {
+  color: #67e8f9;
+  font-size: 10px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.qp-skill-copy-btn {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 34px;
+  border: none;
+  border-left: 1px solid rgba(255, 255, 255, 0.09);
+  background: rgba(255, 255, 255, 0.02);
+  color: #94a3b8;
+  font-size: 12px;
+  cursor: pointer;
+  transition: color 0.12s, background 0.12s;
+}
+.qp-skill-copy-btn:hover {
+  color: #38bdf8;
+  background: rgba(56, 189, 248, 0.12);
+}
+.qp-skill-copy-btn.is-copied {
+  color: #4ade80;
+}
 .qp-verification-authorize {
   display: grid;
   gap: 8px;

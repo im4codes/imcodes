@@ -1456,6 +1456,7 @@
     "loading": "Загрузка…",
     "tab_quick": "Быстро",
     "tab_files": "Файлы",
+    "tab_skills": "Навыки",
     "tab_machines": "AI Desk",
     "confirm_delete": "Удалить этот элемент?",
     "tab_verification": "Проверка",
@@ -1479,7 +1480,9 @@
     "copied_item": "Скопировано",
     "edit_item": "Изменить",
     "delete_item": "Удалить",
-    "verification_source": "Источник проверки"
+    "verification_source": "Источник проверки",
+    "skills_search_placeholder": "Поиск навыков по имени, источнику или описанию…",
+    "skills_usage_hint": "Нажмите на навык, чтобы вставить ссылку $$(skill). Введите $ в поле ввода для автодополнения."
   },
   "file_browser": {
     "title_dir": "Выбрать директорию",

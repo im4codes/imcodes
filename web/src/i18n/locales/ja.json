@@ -1456,6 +1456,7 @@
     "loading": "読み込み中…",
     "tab_quick": "クイック",
     "tab_files": "ファイル",
+    "tab_skills": "スキル",
     "tab_machines": "AI Desk",
     "confirm_delete": "この項目を削除しますか？",
     "tab_verification": "検証端末",
@@ -1479,7 +1480,9 @@
     "copied_item": "コピー済み",
     "edit_item": "編集",
     "delete_item": "削除",
-    "verification_source": "検証ソース"
+    "verification_source": "検証ソース",
+    "skills_search_placeholder": "名前・取得元・説明でスキルを検索…",
+    "skills_usage_hint": "スキルをタップして $$(skill) 参照を挿入します。入力欄で $ を入力しても補完できます。"
   },
   "file_browser": {
     "title_dir": "ディレクトリを選択",

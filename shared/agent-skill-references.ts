@@ -57,10 +57,37 @@ export function isTopLevelAgentSkillEntry(
   return true;
 }
 
+type AgentSkillMarkerFields = Pick<AgentSkillEntry, 'name' | 'source' | 'sourceUrl' | 'uri' | 'displayPath' | 'layer'>;
+
+function skillMatchesQualification(skill: AgentSkillMarkerFields, qualification: string): boolean {
+  return skill.source?.trim() === qualification
+    || skill.sourceUrl?.trim() === qualification
+    || skill.uri?.trim() === qualification
+    || skill.displayPath?.trim() === qualification
+    || (skill.layer ? `${skill.layer}:${skill.name}` === qualification : false);
+}
+
 /** Build the safe marker shown in the human-facing composer/timeline. */
-export function buildAgentSkillMarker(skill: Pick<AgentSkillEntry, 'name' | 'source' | 'sourceUrl' | 'uri' | 'displayPath'>): string {
-  const source = skill.source?.trim() || skill.sourceUrl?.trim() || skill.uri?.trim() || skill.displayPath?.trim();
-  return `${AGENT_SKILL_REFERENCE_MARKER}${skill.name}${source ? `@${source}` : ''})`;
+export function buildAgentSkillMarker(
+  skill: AgentSkillMarkerFields,
+  skills?: readonly AgentSkillMarkerFields[],
+): string {
+  const candidates = [
+    skill.source?.trim(),
+    skill.sourceUrl?.trim(),
+    skill.uri?.trim(),
+    skill.displayPath?.trim(),
+  ].filter((value): value is string => Boolean(value));
+  const duplicates = skills?.filter((entry) => entry.name === skill.name) ?? [];
+  let qualification = candidates[0];
+  if (duplicates.length > 1) {
+    const withLayer = skill.layer ? [...candidates, `${skill.layer}:${skill.name}`] : candidates;
+    const uniqueKey = withLayer.find(
+      (key) => duplicates.filter((entry) => skillMatchesQualification(entry, key)).length === 1,
+    );
+    qualification = uniqueKey ?? withLayer[0];
+  }
+  return `${AGENT_SKILL_REFERENCE_MARKER}${skill.name}${qualification ? `@${qualification}` : ''})`;
 }
 
 /** Parse one marker body, accepting `name` or the disambiguating `name@source`. */
@@ -98,4 +125,20 @@ export function agentSkillSourceLabel(skill: Pick<AgentSkillEntry, 'name' | 'sou
     || skill.displayPath?.trim()
     || skill.uri?.trim()
     || (skill.layer ? `${skill.layer}:${skill.name}` : `~/.agents/skills/${skill.name}`);
+}
+
+/** Filter agent skills by name, description, source, or human-facing source label. */
+export function filterAgentSkills<T extends Pick<AgentSkillEntry, 'name' | 'description' | 'source' | 'sourceUrl' | 'uri' | 'displayPath' | 'layer'>>(
+  skills: readonly T[],
+  query: string,
+): T[] {
+  const needle = query.trim().toLocaleLowerCase();
+  if (!needle) return [...skills];
+  return skills.filter((skill) => [
+    skill.name,
+    skill.description,
+    skill.source,
+    skill.sourceUrl,
+    agentSkillSourceLabel(skill),
+  ].some((value) => value?.toLocaleLowerCase().includes(needle)));
 }

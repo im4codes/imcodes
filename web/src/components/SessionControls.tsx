@@ -90,7 +90,7 @@ import {
 import { AtPicker } from './AtPicker.js';
 import { listAgentSkills } from '../api/agent-skills.js';
 import type { AgentSkillEntry } from '@shared/agent-skills.js';
-import { agentSkillSourceLabel, buildAgentSkillMarker } from '@shared/agent-skill-references.js';
+import { agentSkillSourceLabel, buildAgentSkillMarker, filterAgentSkills } from '@shared/agent-skill-references.js';
 import { FS_SESSION_ROOT_PATH } from '../../../src/shared/transport/fs.js';
 import { CURSOR_HEADLESS_MODEL_IDS } from '../../../src/shared/models/options.js';
 import { QuickAgentDelegationDialog, type QuickAgentDelegationCandidate } from './QuickAgentDelegationDialog.js';
@@ -4304,6 +4304,8 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   const [quickSuggestionQuery, setQuickSuggestionQuery] = useState('');
   const [quickSuggestionHighlightIdx, setQuickSuggestionHighlightIdx] = useState(0);
   const [agentSkills, setAgentSkills] = useState<AgentSkillEntry[]>([]);
+  const [agentSkillsLoading, setAgentSkillsLoading] = useState(false);
+  const agentSkillsReqGenRef = useRef(0);
   const closeQuickSuggestions = useCallback(() => {
     setQuickSuggestionKind(null);
     setQuickSuggestionQuery('');
@@ -4470,16 +4472,40 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     open: cloudDocPickerOpen,
     setActiveIndex: setCloudDocHighlightIdx,
   });
-  useEffect(() => {
-    if (!serverId) { setAgentSkills([]); return; }
-    let cancelled = false;
-    void listAgentSkills(serverId, activeSession ? { sessionName: activeSession.name, projectDir: activeSession.projectDir } : undefined).then((skills) => {
-      if (!cancelled) setAgentSkills(skills);
+  const refreshAgentSkills = useCallback(() => {
+    const reqGen = ++agentSkillsReqGenRef.current;
+    if (!serverId) {
+      setAgentSkills([]);
+      setAgentSkillsLoading(false);
+      return;
+    }
+    setAgentSkillsLoading(true);
+    void listAgentSkills(
+      serverId,
+      activeSession ? { sessionName: activeSession.name, projectDir: activeSession.projectDir } : undefined,
+    ).then((skills) => {
+      if (agentSkillsReqGenRef.current === reqGen) {
+        setAgentSkills(skills);
+      }
     }).catch(() => {
-      if (!cancelled) setAgentSkills([]);
+      if (agentSkillsReqGenRef.current === reqGen) {
+        setAgentSkills([]);
+      }
+    }).finally(() => {
+      if (agentSkillsReqGenRef.current === reqGen) {
+        setAgentSkillsLoading(false);
+      }
     });
-    return () => { cancelled = true; };
   }, [serverId, activeSession?.name, activeSession?.projectDir]);
+
+  useEffect(() => {
+    // Clear immediately on server/session change so stale skills never flash while refreshing.
+    setAgentSkills([]);
+    refreshAgentSkills();
+    return () => {
+      agentSkillsReqGenRef.current += 1;
+    };
+  }, [refreshAgentSkills]);
   const [modelOpen, setModelOpen] = useState(false);
   const [autoOpen, setAutoOpen] = useState(false);
   const [peerAuditOpen, setPeerAuditOpen] = useState(false);
@@ -6136,9 +6162,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   ]);
   const skillSuggestions = useMemo(() => {
     if (quickSuggestionKind !== 'skill') return [] as AgentSkillEntry[];
-    const needle = quickSuggestionQuery.trim().toLocaleLowerCase();
-    return agentSkills.filter((skill) => !needle || [skill.name, skill.description, skill.source, skill.sourceUrl]
-      .some((value) => value?.toLocaleLowerCase().includes(needle)));
+    return filterAgentSkills(agentSkills, quickSuggestionQuery);
   }, [agentSkills, quickSuggestionKind, quickSuggestionQuery]);
   const quickSuggestionPickerRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
@@ -7427,12 +7451,58 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     syncHistoryEditOrDraft(nextValue, activeHistory);
   };
 
+  const insertSkillMarker = useCallback((skill: AgentSkillEntry, opts?: { stripTrailingTrigger?: boolean }) => {
+    const marker = buildAgentSkillMarker(skill, agentSkills);
+    const el = divRef.current;
+    const current = el ? readComposerElementText(el) : '';
+    let prefixBeforeCaret = current;
+    let baseTextForFallback = current;
+    let hasSelectionInside = false;
+
+    if (opts?.stripTrailingTrigger) {
+      const stripped = current.replace(/(?:^|\s)[$\uFF04][a-z0-9._-]*$/iu, (match) => (/^\s/.test(match) ? match[0]! : ''));
+      prefixBeforeCaret = stripped;
+      baseTextForFallback = stripped;
+      if (el) {
+        writeComposerManualText(el, stripped);
+        focusComposerForTyping({ moveCursorToEnd: true });
+      }
+    } else if (el) {
+      if (typeof window !== 'undefined' && typeof window.getSelection === 'function') {
+        const sel = window.getSelection();
+        if (sel && sel.rangeCount > 0 && el.contains(sel.getRangeAt(0).startContainer)) {
+          hasSelectionInside = true;
+          try {
+            const preRange = document.createRange();
+            preRange.selectNodeContents(el);
+            preRange.setEnd(sel.getRangeAt(0).startContainer, sel.getRangeAt(0).startOffset);
+            prefixBeforeCaret = preRange.toString();
+          } catch { /* fall back to full composer text */ }
+        }
+      }
+      if (!hasSelectionInside) {
+        focusComposerForTyping({ moveCursorToEnd: true });
+      }
+    }
+
+    const leadingSpace = prefixBeforeCaret && !/\s$/.test(prefixBeforeCaret) ? ' ' : '';
+    const snippet = `${leadingSpace}${marker} `;
+    if (insertPlainTextAtCaret(snippet)) {
+      const nextText = el ? readComposerElementText(el) : snippet;
+      setHasText(!!nextText.trim());
+      publishComposerText(nextText);
+      syncMobileComposerMetrics();
+      return;
+    }
+
+    const fallbackSpace = baseTextForFallback && !/\s$/.test(baseTextForFallback) ? ' ' : '';
+    fillInput(`${baseTextForFallback}${fallbackSpace}${marker} `);
+  }, [agentSkills, fillInput, focusComposerForTyping, publishComposerText, syncMobileComposerMetrics]);
+
   const selectSkillSuggestion = useCallback((skill: AgentSkillEntry) => {
-    const current = divRef.current ? readComposerElementText(divRef.current) : '';
-    const before = current.replace(/(?:^|\s)[$\uFF04][a-z0-9._-]*$/iu, (match) => (/^\s/.test(match) ? match[0]! : ''));
-    fillInput(`${before}${before && !before.endsWith(' ') ? ' ' : ''}${buildAgentSkillMarker(skill)} `);
+    insertSkillMarker(skill, { stripTrailingTrigger: true });
     closeQuickSuggestions();
-  }, [closeQuickSuggestions]);
+  }, [closeQuickSuggestions, insertSkillMarker]);
 
   const appendToInput = (paths: string[]) => {
     if (!paths.length) return;
@@ -16382,6 +16452,10 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
                 target: machine.target,
               }),
             ])}
+            skills={agentSkills}
+            skillsLoading={agentSkillsLoading}
+            onRefreshSkills={refreshAgentSkills}
+            onInsertSkill={insertSkillMarker}
             anchorRef={quickWrapRef}
           />
         </div>
@@ -16588,7 +16662,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
             onSelectSkill={(skill) => {
               const text = divRef.current ? readComposerElementText(divRef.current) : '';
               const before = text.replace(TRAILING_AT_TRIGGER_RE, '');
-              const nextText = `${before}${before && !before.endsWith(' ') ? ' ' : ''}${buildAgentSkillMarker(skill)} `;
+              const nextText = `${before}${before && !before.endsWith(' ') ? ' ' : ''}${buildAgentSkillMarker(skill, agentSkills)} `;
               if (divRef.current) writeComposerManualText(divRef.current, nextText);
               atSelectionSnapshotRef.current = nextText;
               atSelectionLockRef.current = true;
@@ -16665,7 +16739,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
                   onClick={() => selectSkillSuggestion(skill)}
                   title={skill.description || undefined}
                 >
-                  <code>{buildAgentSkillMarker(skill)}</code>
+                  <code>{buildAgentSkillMarker(skill, agentSkills)}</code>
                   <span style={aliasPickerDimStyle}>{agentSkillSourceLabel(skill)}</span>
                   {skill.description ? <span style={aliasPickerDimStyle}>{skill.description}</span> : null}
                 </div>
@@ -17292,8 +17366,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
                 const modelTrigger = inputIsComposing ? null : matchModelCommandTrigger(text);
                 const slashTrigger = inputIsComposing ? null : matchSlashCommandTrigger(text);
                 const hasSkillSuggestions = skillTrigger !== null
-                  && agentSkills.some((skill) => !skillTrigger || [skill.name, skill.description, skill.source, skill.sourceUrl]
-                    .some((value) => value?.toLocaleLowerCase().includes(skillTrigger.toLocaleLowerCase())));
+                  && filterAgentSkills(agentSkills, skillTrigger).length > 0;
                 if (skillTrigger !== null && hasSkillSuggestions) {
                   setQuickSuggestionKind('skill');
                   setQuickSuggestionQuery(skillTrigger);

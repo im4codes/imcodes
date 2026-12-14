@@ -1456,6 +1456,7 @@
     "loading": "로딩 중…",
     "tab_quick": "빠른",
     "tab_files": "파일",
+    "tab_skills": "스킬",
     "tab_machines": "AI Desk",
     "confirm_delete": "이 항목을 삭제하시겠습니까?",
     "tab_verification": "검증 장치",
@@ -1479,7 +1480,9 @@
     "copied_item": "복사됨",
     "edit_item": "편집",
     "delete_item": "삭제",
-    "verification_source": "검증 소스"
+    "verification_source": "검증 소스",
+    "skills_search_placeholder": "이름, 출처 또는 설명으로 스킬 검색…",
+    "skills_usage_hint": "스킬을 탭하여 $$(skill) 참조를 삽입하세요. 입력창에 $를 입력해 자동 완성할 수도 있습니다."
   },
   "file_browser": {
     "title_dir": "디렉토리 선택",

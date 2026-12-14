@@ -41,6 +41,12 @@ import {
   QUICK_DATA_HISTORY_MAX,
   isSyncableQuickDataEntry,
 } from '@shared/quick-data.js';
+import type { AgentSkillEntry } from '@shared/agent-skills.js';
+import {
+  agentSkillSourceLabel,
+  buildAgentSkillMarker,
+  filterAgentSkills,
+} from '@shared/agent-skill-references.js';
 import { MACHINE_IDENTITY_UNAVAILABLE } from '@shared/machine-reference.js';
 import { VERIFICATION_MACHINE_KINDS, VERIFICATION_MACHINE_SCOPES, type VerificationMachineProfile, type VerificationMachineScope } from '@shared/verification-machine.js';
 import { REMOTE_DESKTOP_POINTER_OVERLAY_CLASS } from '../remote-desktop-pointer-overlay.js';
@@ -2453,6 +2459,14 @@ interface Props {
   projectKey?: string;
   /** Insert one long-lived verification-machine reference into the composer. */
   onInsertVerificationMachine?: (machine: VerificationMachineProfile) => void;
+  /** Discovered agent skills for the active server/session. */
+  skills?: readonly AgentSkillEntry[];
+  /** Whether the agent skill list is currently refreshing. */
+  skillsLoading?: boolean;
+  /** Trigger an immediate refresh of the active server/session skills. */
+  onRefreshSkills?: () => void;
+  /** Insert one selected skill marker into the composer. */
+  onInsertSkill?: (skill: AgentSkillEntry) => void;
   anchorRef?: RefObject<HTMLElement>;
   /** Restrict the shared picker to text/history surfaces for non-chat inputs. */
   quickOnly?: boolean;
@@ -2472,7 +2486,7 @@ const BUILTIN_COMMANDS_COLLAPSED_KEY = 'imcodes:qp:builtin-commands-collapsed';
 const BUILTIN_PHRASES_COLLAPSED_KEY = 'imcodes:qp:builtin-phrases-collapsed';
 type AddTarget = 'command' | 'phrase' | null;
 type HistoryScope = 'session' | 'global';
-type QpTab = 'quick' | 'files' | 'alias' | 'machines' | 'verification';
+type QpTab = 'quick' | 'files' | 'skills' | 'alias' | 'machines' | 'verification';
 type VerificationSourceTab = 'alias' | 'controlled_node';
 
 function readStoredBoolean(key: string, fallback = false): boolean {
@@ -2522,7 +2536,9 @@ export function QuickInputPanel({
   onAddCommand, onAddPhrase, onRemoveCommand, onRemovePhrase,
   onRemoveHistory, onRemoveSessionHistory, onClearHistory, onClearSessionHistory,
   ws, sessionCwd, onAppendPaths, onInsertAlias, machines = [], onInsertMachine,
-  projectKey, onInsertVerificationMachine, anchorRef, quickOnly = false, portalZIndex,
+  projectKey, onInsertVerificationMachine,
+  skills = [], skillsLoading = false, onRefreshSkills, onInsertSkill,
+  anchorRef, quickOnly = false, portalZIndex,
   portalContainer,
 }: Props) {
   const { t } = useTranslation();
@@ -2547,6 +2563,9 @@ export function QuickInputPanel({
   const [rememberedMachineGroup, setMachineGroup] = useRememberedMachineGroup(open && activeTab === 'machines');
   const [machineSearch, setMachineSearch] = useState('');
   const machineSearchInputRef = useRef<HTMLInputElement>(null);
+  const [skillSearch, setSkillSearch] = useState('');
+  const skillSearchInputRef = useRef<HTMLInputElement>(null);
+  const filteredSkills = useMemo(() => filterAgentSkills(skills, skillSearch), [skills, skillSearch]);
   const machineGroup = resolveMachineGroup(rememberedMachineGroup, machines);
   // Legacy peers without groups still show every machine, just as before.
   const machineGroups = machineGroupsOf(machines);
@@ -2669,10 +2688,20 @@ export function QuickInputPanel({
     }
   };
 
+  const onRefreshSkillsRef = useRef(onRefreshSkills);
+  onRefreshSkillsRef.current = onRefreshSkills;
+  useEffect(() => {
+    if (open && activeTab === 'skills') onRefreshSkillsRef.current?.();
+  }, [open, activeTab]);
+
   // A removed/revoked last machine must not strand the panel on a hidden tab.
   useEffect(() => {
     if (activeTab === 'machines' && machines.length === 0) setActiveTab('quick');
   }, [activeTab, machines.length]);
+
+  useEffect(() => {
+    if (activeTab === 'skills' && !onInsertSkill) setActiveTab('quick');
+  }, [activeTab, onInsertSkill]);
 
   useEffect(() => {
     if (quickOnly && activeTab !== 'quick') setActiveTab('quick');
@@ -2887,9 +2916,9 @@ export function QuickInputPanel({
     if (e.key === 'Escape') { setEditingItem(null); setEditValue(''); }
   };
 
-  const handleCopyItem = (kind: 'command' | 'phrase', value: string, e: JSX.TargetedMouseEvent<HTMLButtonElement>) => {
+  const handleCopyItem = (kind: 'command' | 'phrase' | 'skill', value: string, e: JSX.TargetedMouseEvent<HTMLButtonElement>, keySuffix?: string) => {
     e.stopPropagation();
-    const itemKey = `${kind}:${value}`;
+    const itemKey = `${kind}:${keySuffix ?? value}`;
     const requestSeq = ++copyRequestSeqRef.current;
     copyToClipboard(
       value,
@@ -3200,6 +3229,15 @@ export function QuickInputPanel({
               📁 {t('quick_input.tab_files')}
             </button>
           )}
+          {onInsertSkill && (
+            <button
+              class={`qp-tab${activeTab === 'skills' ? ' active' : ''}`}
+              data-testid="qp-tab-skills"
+              onClick={() => setActiveTab('skills')}
+            >
+              ✨ {t('quick_input.tab_skills')}
+            </button>
+          )}
           <button class={`qp-tab${activeTab === 'alias' ? ' active' : ''}`} onClick={() => setActiveTab('alias')}>
             🔖 {t('alias.tab')}
           </button>
@@ -3212,6 +3250,119 @@ export function QuickInputPanel({
             🧪 {t('quick_input.tab_verification')}
           </button>
         </div>}
+
+        {/* Skills tab — browse, filter, refresh, and insert $$(skill) markers. */}
+        {activeTab === 'skills' && onInsertSkill && (
+          <div class="qp-skill-panel">
+            <div class="qp-add-row qp-skill-search-row">
+              <input
+                ref={skillSearchInputRef}
+                type="search"
+                class="qp-add-input qp-machine-search-input"
+                data-testid="qp-skill-search"
+                value={skillSearch}
+                onInput={(e) => setSkillSearch((e.target as HTMLInputElement).value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Escape' && skillSearch) {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    setSkillSearch('');
+                  }
+                }}
+                placeholder={t('quick_input.skills_search_placeholder')}
+                aria-label={t('quick_input.skills_search_placeholder')}
+              />
+              {skillSearch && (
+                <button
+                  type="button"
+                  class="qp-add-cancel qp-search-clear"
+                  data-testid="qp-skill-search-clear"
+                  aria-label={t('alias.cancel')}
+                  title={t('alias.cancel')}
+                  onClick={() => {
+                    setSkillSearch('');
+                    skillSearchInputRef.current?.focus();
+                  }}
+                >✕</button>
+              )}
+              <span class="qp-alias-count" data-testid="qp-skill-count">{filteredSkills.length}</span>
+              <button
+                type="button"
+                class="qp-toolbar-btn qp-skill-refresh-btn"
+                data-testid="qp-skill-refresh"
+                disabled={skillsLoading || !onRefreshSkills}
+                aria-busy={skillsLoading}
+                title={t('common.refresh')}
+                aria-label={t('common.refresh')}
+                onClick={() => { if (!skillsLoading) onRefreshSkills?.(); }}
+              >
+                ↻ {t('common.refresh')}
+              </button>
+            </div>
+            <div class="qp-alias-hint">{t('quick_input.skills_usage_hint')}</div>
+            <div class="qp-skill-items" role="listbox" aria-label={t('quick_input.tab_skills')}>
+              {skillsLoading && skills.length === 0 ? (
+                <div class="qp-history-empty" data-testid="qp-skill-loading">{t('quick_input.loading')}</div>
+              ) : filteredSkills.length === 0 ? (
+                <div class="qp-history-empty" data-testid="qp-skill-empty">
+                  {skillSearch.trim() ? t('skill.no_results') : t('skill.empty')}
+                </div>
+              ) : (
+                filteredSkills.map((skill, index) => {
+                  const marker = buildAgentSkillMarker(skill, skills);
+                  const sourceLabel = agentSkillSourceLabel(skill);
+                  const rowKey = `${skill.name}:${skill.uri ?? skill.displayPath ?? skill.source ?? skill.sourceUrl ?? skill.layer ?? index}`;
+                  const copyItemKey = `skill:${rowKey}`;
+                  const isCopied = copiedKey === copyItemKey;
+                  const missingBinsText = skill.missingBins && skill.missingBins.length > 0
+                    ? t('sharedContext.management.agentSkills.missingBins', { bins: skill.missingBins.join(', ') })
+                    : null;
+                  return (
+                    <div key={rowKey} class="qp-skill-item">
+                      <button
+                        type="button"
+                        role="option"
+                        aria-selected={false}
+                        class="qp-skill-item-btn"
+                        data-testid={`qp-skill-item-${skill.name}`}
+                        data-skill-marker={marker}
+                        title={skill.description ? `${skill.name} — ${skill.description}` : skill.name}
+                        onClick={() => {
+                          onInsertSkill(skill);
+                          onClose();
+                        }}
+                      >
+                        <span class="qp-skill-item-heading">
+                          <strong>{skill.name}</strong>
+                          <span class="qp-skill-source-badge" title={sourceLabel}>{sourceLabel}</span>
+                          {missingBinsText && (
+                            <span class="qp-skill-missing-badge" title={missingBinsText}>
+                              {missingBinsText}
+                            </span>
+                          )}
+                        </span>
+                        {skill.description && (
+                          <span class="qp-skill-desc">{skill.description}</span>
+                        )}
+                        <code class="qp-skill-marker">{marker}</code>
+                      </button>
+                      <button
+                        type="button"
+                        class={`qp-skill-copy-btn${isCopied ? ' is-copied' : ''}`}
+                        data-testid={`qp-skill-copy-${skill.name}`}
+                        title={isCopied ? t('quick_input.copied_item') : t('quick_input.copy_item')}
+                        aria-label={isCopied ? t('quick_input.copied_item') : t('quick_input.copy_item')}
+                        onClick={(e) => handleCopyItem('skill', marker, e, rowKey)}
+                      >
+                        {isCopied ? '✓' : <CopyCardIcon />}
+                      </button>
+                    </div>
+                  );
+                })
+              )}
+            </div>
+          </div>
+        )}
 
         {/* Controlled-node tab — display names are mutable, canonical node IDs
             are stable. Connectivity is informational: an offline node can still

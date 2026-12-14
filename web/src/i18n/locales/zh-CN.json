@@ -1456,6 +1456,7 @@
     "loading": "加载中…",
     "tab_quick": "快捷",
     "tab_files": "文件",
+    "tab_skills": "技能",
     "tab_machines": "AI Desk",
     "confirm_delete": "确认删除？",
     "tab_verification": "验证设备",
@@ -1479,7 +1480,9 @@
     "copied_item": "已复制",
     "edit_item": "编辑",
     "delete_item": "删除",
-    "verification_source": "验证来源"
+    "verification_source": "验证来源",
+    "skills_search_placeholder": "按名称、来源或描述搜索技能…",
+    "skills_usage_hint": "点击技能可插入 $$(skill) 标记到输入框；在输入框输入 $ 也可自动补全。"
   },
   "file_browser": {
     "title_dir": "选择目录",

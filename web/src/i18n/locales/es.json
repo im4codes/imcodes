@@ -1456,6 +1456,7 @@
     "loading": "Cargando…",
     "tab_quick": "Rápido",
     "tab_files": "Archivos",
+    "tab_skills": "Skills",
     "tab_machines": "AI Desk",
     "confirm_delete": "¿Eliminar este elemento?",
     "tab_verification": "Verificación",
@@ -1479,7 +1480,9 @@
     "copied_item": "Copiado",
     "edit_item": "Editar",
     "delete_item": "Eliminar",
-    "verification_source": "Origen de verificación"
+    "verification_source": "Origen de verificación",
+    "skills_search_placeholder": "Buscar skills por nombre, origen o descripción…",
+    "skills_usage_hint": "Pulsa un skill para insertar su referencia $$(skill). Escribe $ en el editor para autocompletar."
   },
   "file_browser": {
     "title_dir": "Seleccionar directorio",
