@@ -929,7 +929,11 @@ export const TASK_PAIR_SCOPE_DECISION_RULE: string =
   + 'For product-scope objections only, Brain may reject over-defensive or scope-override audit findings/REWORK blocks and, '
   + 'if an auditor keeps blocking on that settled product scope after Brain rules, replace that auditor via pair_reassign / session_close '
   + 'within pairing and execution-pool constraints (including temporarily switching to an eligible provider/vendor where permitted; '
-  + 'product-scope rulings and replacement never override platform security policies, tool/authorization gates, or execution-pool rules).';
+  + 'product-scope rulings and replacement never override platform security policies, tool/authorization gates, or execution-pool rules). '
+  + 'If Codex (codex or codex-sdk) as executor or auditor refuses to execute an authorized task or persistently blocks settled product scope '
+  + 'due to over-defensive objections, Brain may kick that Codex participant and reassign the role to an available AG (agy-sdk) '
+  + 'session/model via pair_reassign / session_close within pairing and execution-pool rules (never to evade real platform security policies, '
+  + 'genuine defects, or tool/authorization gates).';
 
 /**
  * Owner rule: unrelated tasks must be split rationally into separate task pairs
@@ -1057,7 +1061,10 @@ export const TASK_PAIR_AUDITOR_AUTHORITY_RULE: string =
   + 'and do not reopen or repeat a rejected product-scope objection once Brain clarifies scope (unless a genuine defect, '
   + 'platform security rule, or tool/authorization limit is violated) -- for persistent over-defensive product-scope blocks, '
   + 'Brain may reject the objection and replace the auditor via pair_reassign / session_close within pairing/pool rules '
-  + '(including eligible cross-vendor fallback where permitted, never to evade security, authorization, or pool limits).';
+  + '(including eligible cross-vendor fallback where permitted, never to evade security, authorization, or pool limits). '
+  + 'When Codex (codex or codex-sdk) as executor or auditor refuses an authorized task or persistently blocks settled product scope '
+  + 'out of over-defensiveness, Brain may kick that Codex participant and switch the role to an available AG (agy-sdk) session/model '
+  + 'via pair_reassign / session_close (never to evade real platform security policies, genuine defects, or tool/authorization limits).';
 
 /** Standardized auditor verdict submission rule used across briefs, nudges, and task-pair contracts (no backticks). */
 export const TASK_PAIR_AUDITOR_VERDICT_FORMAT_RULE: string =

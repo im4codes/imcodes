@@ -200,5 +200,11 @@ describe('audit convergence contract', () => {
     expect(lines).toContain('unrequested confirmation/consent gates');
     expect(lines).toContain('Product-scope rulings never override platform security policies');
     expect(lines).toContain('pair_reassign / session_close');
+    expect(contract.roles.orchestrator).toMatch(/Codex \(codex or codex-sdk\) as executor or auditor/);
+    expect(contract.roles.orchestrator).toMatch(/AG \(agy-sdk\)/);
+    expect(contract.roles.auditor).toMatch(/over-defensive Codex \(codex or codex-sdk\) executor or auditor/);
+    expect(contract.roles.auditor).toMatch(/AG \(agy-sdk\)/);
+    expect(lines).toContain('Codex (codex or codex-sdk) as executor or auditor');
+    expect(lines).toContain('AG (agy-sdk)');
   });
 });

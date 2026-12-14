@@ -1072,9 +1072,13 @@ describe('pair contract consistency regressions', () => {
     expect(TASK_PAIR_AUDITOR_AUTHORITY_RULE).toMatch(/once Brain clarifies scope/);
     expect(TASK_PAIR_AUDITOR_AUTHORITY_RULE).toMatch(/pair_reassign \/ session_close within pairing\/pool rules/);
     expect(TASK_PAIR_AUDITOR_AUTHORITY_RULE).toMatch(/never to evade security, authorization, or pool limits/);
+    expect(TASK_PAIR_SCOPE_DECISION_RULE).not.toContain('`');
     expect(TASK_PAIR_SCOPE_DECISION_RULE).toMatch(/pair_reassign \/ session_close/);
     expect(TASK_PAIR_SCOPE_DECISION_RULE).toMatch(/never override platform security policies, tool\/authorization gates, or execution-pool rules/);
     for (const rule of [TASK_PAIR_AUDITOR_AUTHORITY_RULE, TASK_PAIR_SCOPE_DECISION_RULE]) {
+      expect(rule).toMatch(/Codex \(codex or codex-sdk\) as executor or auditor/);
+      expect(rule).toMatch(/AG \(agy-sdk\)/);
+      expect(rule).toMatch(/kick that Codex participant/);
       for (const forbidden of [/remote desktop/i, /firewall/i, /query user/i, /windows/i, /macos/i]) {
         expect(rule).not.toMatch(forbidden);
       }
