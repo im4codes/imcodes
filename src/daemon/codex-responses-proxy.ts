@@ -20,6 +20,13 @@ export interface CodexResponsesProxyUpstream {
   baseUrl: string;
   apiKey?: string;
   httpHeaders?: Record<string, string>;
+  /**
+   * True only when the upstream intentionally authenticates using the
+   * downstream Codex client's Authorization header (e.g. `requiresOpenaiAuth: true`
+   * with no preset key/auth header). Preset-managed routes leave this false so
+   * stale CLI process credentials never override or leak past preset credentials.
+   */
+  allowClientAuthPassthrough?: boolean;
 }
 
 export interface RegisteredCodexResponsesProxyRoute {
@@ -46,6 +53,7 @@ export interface RestoreSessionProxyOptions {
 
 interface InternalProxyRoute {
   routeId: string;
+  boundPort: number;
   upstream: CodexResponsesProxyUpstream;
   wireState: CodexResponsesWireState;
 }
@@ -56,6 +64,8 @@ interface SessionProxyEntry extends RegisteredCodexResponsesProxyRoute {
 
 interface PersistedSessionProxyEntry {
   routeId: string;
+  port: number;
+  targetFingerprint: string;
   ownerToken?: string;
   ccPreset?: string;
   requestedModel?: string;
@@ -64,7 +74,6 @@ interface PersistedSessionProxyEntry {
 }
 
 interface PersistedProxyRoutesState {
-  port?: number;
   sessions: Record<string, PersistedSessionProxyEntry>;
 }
 
@@ -108,14 +117,30 @@ const HOP_BY_HOP_RESPONSE_HEADERS = new Set([
   'content-encoding',
 ]);
 
+let proxyLifecycleGeneration = 0;
 let proxyServer: http.Server | null = null;
 let proxyPort: number | null = null;
 let startPromise: Promise<number> | null = null;
+const recoveryServers = new Map<number, http.Server>();
+const recoveryStartPromises = new Map<number, Promise<number>>();
+const inFlightLifecycleOps = new Set<Promise<unknown>>();
+
 const routes = new Map<string, InternalProxyRoute>();
 const sessionRoutes = new Map<string, SessionProxyEntry>();
 const sessionLockTails = new Map<string, Promise<void>>();
 let actionSeqCounter = 0;
+const activeSessionOpCounts = new Map<string, number>();
 const sessionRevocations = new Map<string, RevocationRecord[]>();
+
+export function supportsSurvivingProcessProxy(params: {
+  useRustPty?: boolean;
+  backend?: string;
+} = {}): boolean {
+  if (params.useRustPty) return false;
+  const effective = params.backend
+    ?? ((process.platform === 'win32' || process.env.IMCODES_MUX === 'conpty') ? 'conpty' : 'tmux');
+  return effective === 'tmux' || effective === 'wezterm';
+}
 
 export function buildSessionProxyOwnerToken(owner?: {
   sessionInstanceId?: string;
@@ -126,6 +151,11 @@ export function buildSessionProxyOwnerToken(owner?: {
   const epoch = owner.runtimeEpoch?.trim() ?? '';
   if (!instanceId && !epoch) return undefined;
   return `${instanceId}:${epoch}`;
+}
+
+export function buildUpstreamTargetFingerprint(baseUrl: string): string {
+  const normalized = new URL(baseUrl.trim()).toString();
+  return createHash('sha256').update(normalized).digest('hex');
 }
 
 function nextActionSeq(): number {
@@ -154,6 +184,22 @@ function sanitizeProxyErrorMessage(err: unknown): string {
     .replace(/\?[^\s'"`)}\]]*/g, '?[redacted]');
 }
 
+function trackLifecycleOp<T>(fn: (enteredLifecycleGen: number) => Promise<T>): Promise<T> {
+  const enteredLifecycleGen = proxyLifecycleGeneration;
+  const op = fn(enteredLifecycleGen);
+  inFlightLifecycleOps.add(op);
+  void op.finally(() => {
+    inFlightLifecycleOps.delete(op);
+  }).catch(() => {});
+  return op;
+}
+
+function assertLifecycleActive(enteredLifecycleGen: number): void {
+  if (proxyLifecycleGeneration !== enteredLifecycleGen) {
+    throw new Error('Codex responses proxy shut down');
+  }
+}
+
 function persistedRoutesFile(): string {
   return join(resolveImcodesHome(), PERSISTED_ROUTES_FILENAME);
 }
@@ -162,8 +208,8 @@ function readPersistedRoutesState(): PersistedProxyRoutesState {
   const filePath = persistedRoutesFile();
   try {
     if (!existsSync(filePath)) return { sessions: {} };
-    const parsed = JSON.parse(readFileSync(filePath, 'utf8')) as Partial<PersistedProxyRoutesState>;
-    const port = typeof parsed?.port === 'number' && Number.isInteger(parsed.port) && parsed.port > 0 && parsed.port <= 65535
+    const parsed = JSON.parse(readFileSync(filePath, 'utf8')) as Partial<PersistedProxyRoutesState> & { port?: unknown };
+    const legacyPort = typeof parsed?.port === 'number' && Number.isInteger(parsed.port) && parsed.port > 0 && parsed.port <= 65535
       ? parsed.port
       : undefined;
     const rawSessions = parsed?.sessions && typeof parsed.sessions === 'object' && !Array.isArray(parsed.sessions)
@@ -173,8 +219,15 @@ function readPersistedRoutesState(): PersistedProxyRoutesState {
     for (const [name, entry] of Object.entries(rawSessions)) {
       if (!entry || typeof entry !== 'object') continue;
       if (typeof entry.routeId !== 'string' || !/^[0-9a-f]{32}$/.test(entry.routeId)) continue;
+      const entryPort = typeof entry.port === 'number' && Number.isInteger(entry.port) && entry.port > 0 && entry.port <= 65535
+        ? entry.port
+        : legacyPort;
+      if (entryPort === undefined) continue;
+      if (typeof entry.targetFingerprint !== 'string' || !/^[0-9a-f]{64}$/.test(entry.targetFingerprint)) continue;
       sessions[name] = {
         routeId: entry.routeId,
+        port: entryPort,
+        targetFingerprint: entry.targetFingerprint,
         ...(typeof entry.ownerToken === 'string' && entry.ownerToken ? { ownerToken: entry.ownerToken } : {}),
         ...(typeof entry.ccPreset === 'string' && entry.ccPreset ? { ccPreset: entry.ccPreset } : {}),
         ...(typeof entry.requestedModel === 'string' && entry.requestedModel ? { requestedModel: entry.requestedModel } : {}),
@@ -182,7 +235,7 @@ function readPersistedRoutesState(): PersistedProxyRoutesState {
         updatedAt: typeof entry.updatedAt === 'number' ? entry.updatedAt : Date.now(),
       };
     }
-    return { ...(port !== undefined ? { port } : {}), sessions };
+    return { sessions };
   } catch {
     return { sessions: {} };
   }
@@ -206,11 +259,9 @@ function writePersistedRoutesState(state: PersistedProxyRoutesState): void {
 
 function savePersistedSessionRoute(
   sessionName: string,
-  port: number,
   entry: PersistedSessionProxyEntry,
 ): void {
   const state = readPersistedRoutesState();
-  state.port = port;
   state.sessions[sessionName] = entry;
   writePersistedRoutesState(state);
 }
@@ -234,6 +285,7 @@ function deletePersistedSessionRoute(
 }
 
 async function withSessionLock<T>(sessionName: string, fn: () => Promise<T>): Promise<T> {
+  activeSessionOpCounts.set(sessionName, (activeSessionOpCounts.get(sessionName) ?? 0) + 1);
   const prev = sessionLockTails.get(sessionName) ?? Promise.resolve();
   let release!: () => void;
   const currentTail = new Promise<void>((resolve) => {
@@ -248,10 +300,18 @@ async function withSessionLock<T>(sessionName: string, fn: () => Promise<T>): Pr
     if (sessionLockTails.get(sessionName) === currentTail) {
       sessionLockTails.delete(sessionName);
     }
+    const nextCount = (activeSessionOpCounts.get(sessionName) ?? 1) - 1;
+    if (nextCount <= 0) {
+      activeSessionOpCounts.delete(sessionName);
+      sessionRevocations.delete(sessionName);
+    } else {
+      activeSessionOpCounts.set(sessionName, nextCount);
+    }
   }
 }
 
 function recordSessionRevocation(sessionName: string, ownerToken?: string): void {
+  if ((activeSessionOpCounts.get(sessionName) ?? 0) <= 0) return;
   const seq = nextActionSeq();
   const list = sessionRevocations.get(sessionName) ?? [];
   list.push({ seq, ...(ownerToken !== undefined ? { ownerToken } : {}) });
@@ -294,6 +354,7 @@ export function buildCodexProxyUpstreamKey(upstream: CodexResponsesProxyUpstream
     baseUrl: upstream.baseUrl.trim(),
     apiKey: upstream.apiKey ?? '',
     httpHeaders: sortedHeaders,
+    allowClientAuthPassthrough: upstream.allowClientAuthPassthrough === true,
   });
 }
 
@@ -312,7 +373,7 @@ export function buildUpstreamTargetUrl(baseUrl: string, suffix: string, incoming
   return `${originAndPath}${combinedQuery ? `?${combinedQuery}` : ''}${hash}`;
 }
 
-function buildUpstreamHeaders(
+export function buildUpstreamHeaders(
   incoming: http.IncomingHttpHeaders,
   upstream: CodexResponsesProxyUpstream,
   forceJsonContentType: boolean,
@@ -327,25 +388,51 @@ function buildUpstreamHeaders(
     }
     out[name] = value;
   };
+  const findConfiguredAuthHeader = (): { name: string; value: string } | undefined => {
+    if (!upstream.httpHeaders) return undefined;
+    let found: { name: string; value: string } | undefined;
+    for (const [key, value] of Object.entries(upstream.httpHeaders)) {
+      if (key.toLowerCase() === 'authorization') {
+        found = { name: key, value };
+      }
+    }
+    return found;
+  };
 
   for (const [key, rawValue] of Object.entries(incoming)) {
     if (rawValue === undefined) continue;
-    if (HOP_BY_HOP_REQUEST_HEADERS.has(key.toLowerCase())) continue;
+    const lower = key.toLowerCase();
+    if (HOP_BY_HOP_REQUEST_HEADERS.has(lower)) continue;
+    if (lower === 'authorization') continue;
     const value = Array.isArray(rawValue) ? rawValue.join(', ') : rawValue;
     setHeaderCaseInsensitive(key, value);
   }
 
   if (upstream.httpHeaders) {
     for (const [key, value] of Object.entries(upstream.httpHeaders)) {
-      if (HOP_BY_HOP_REQUEST_HEADERS.has(key.toLowerCase())) continue;
+      const lower = key.toLowerCase();
+      if (HOP_BY_HOP_REQUEST_HEADERS.has(lower)) continue;
+      if (lower === 'authorization') continue;
       setHeaderCaseInsensitive(key, value);
     }
   }
 
-  if (upstream.apiKey) {
-    const hasAuth = Object.keys(out).some((k) => k.toLowerCase() === 'authorization');
-    if (!hasAuth) {
-      out['authorization'] = `Bearer ${upstream.apiKey}`;
+  // Auth precedence:
+  // 1) Explicit Authorization header in upstream httpHeaders (highest priority)
+  // 2) Registered upstream apiKey (overrides any stale client Authorization)
+  // 3) Incoming client Authorization only when route explicitly enables client passthrough
+  // 4) Otherwise omit Authorization (fail-closed so stale CLI env keys never leak)
+  const configuredAuth = findConfiguredAuthHeader();
+  if (configuredAuth) {
+    setHeaderCaseInsensitive(configuredAuth.name, configuredAuth.value);
+  } else if (upstream.apiKey) {
+    setHeaderCaseInsensitive('authorization', `Bearer ${upstream.apiKey}`);
+  } else if (upstream.allowClientAuthPassthrough === true && incoming.authorization !== undefined) {
+    const clientAuth = Array.isArray(incoming.authorization)
+      ? incoming.authorization.join(', ')
+      : incoming.authorization;
+    if (clientAuth) {
+      setHeaderCaseInsensitive('authorization', clientAuth);
     }
   }
 
@@ -490,7 +577,7 @@ function isResponsesPostSuffix(suffix: string): boolean {
   return /(?:^|\/)responses$/i.test(suffix);
 }
 
-async function handleProxyRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
+async function handleProxyRequest(req: IncomingMessage, res: ServerResponse, boundPort: number): Promise<void> {
   const rawUrl = req.url ?? '/';
   const parsedReqUrl = new URL(rawUrl, 'http://127.0.0.1');
   const match = ROUTE_PATH_RE.exec(parsedReqUrl.pathname);
@@ -502,7 +589,7 @@ async function handleProxyRequest(req: IncomingMessage, res: ServerResponse): Pr
   const routeId = match[1]!;
   const suffix = match[2] || '/';
   const route = routes.get(routeId);
-  if (!route) {
+  if (!route || route.boundPort !== boundPort) {
     writeJsonError(res, 404, 'Unknown proxy route');
     return;
   }
@@ -657,16 +744,43 @@ async function handleProxyRequest(req: IncomingMessage, res: ServerResponse): Pr
   }
 }
 
-async function listenOnLoopbackPort(portToBind: number): Promise<{ server: http.Server; port: number }> {
+async function closeHttpServer(server: http.Server | null): Promise<void> {
+  if (!server) return;
+  await new Promise<void>((resolve) => {
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      resolve();
+    };
+    try {
+      server.close(() => finish());
+      server.closeAllConnections?.();
+    } catch {
+      finish();
+    }
+  });
+}
+
+async function listenOnLoopbackPort(
+  portToBind: number,
+  expectedLifecycleGen: number,
+): Promise<{ server: http.Server; port: number }> {
+  assertLifecycleActive(expectedLifecycleGen);
   return await new Promise((resolve, reject) => {
+    let settled = false;
     const server = http.createServer((req, res) => {
-      void handleProxyRequest(req, res).catch((err) => {
+      const addr = server.address();
+      const boundPort = addr && typeof addr !== 'string' ? addr.port : portToBind;
+      void handleProxyRequest(req, res, boundPort).catch((err) => {
         logger.warn({ err: sanitizeProxyErrorMessage(err) }, 'codex-responses-proxy unhandled request error');
         writeJsonError(res, 500, 'Internal proxy error');
       });
     });
 
     const onError = (err: Error): void => {
+      if (settled) return;
+      settled = true;
       try {
         server.close();
       } catch {
@@ -678,12 +792,23 @@ async function listenOnLoopbackPort(portToBind: number): Promise<{ server: http.
     server.once('error', onError);
     server.listen(portToBind, '127.0.0.1', () => {
       server.off('error', onError);
-      const addr = server.address();
-      if (!addr || typeof addr === 'string') {
-        server.close();
-        reject(new Error('codex-responses-proxy failed to bind loopback port'));
+      if (settled) return;
+      if (proxyLifecycleGeneration !== expectedLifecycleGen) {
+        settled = true;
+        void closeHttpServer(server).finally(() => {
+          reject(new Error('Codex responses proxy shut down'));
+        });
         return;
       }
+      const addr = server.address();
+      if (!addr || typeof addr === 'string') {
+        settled = true;
+        void closeHttpServer(server).finally(() => {
+          reject(new Error('codex-responses-proxy failed to bind loopback port'));
+        });
+        return;
+      }
+      settled = true;
       server.on('error', (runtimeErr) => {
         logger.warn({ err: sanitizeProxyErrorMessage(runtimeErr) }, 'codex-responses-proxy server error');
       });
@@ -693,37 +818,86 @@ async function listenOnLoopbackPort(portToBind: number): Promise<{ server: http.
   });
 }
 
-async function ensureProxyListening(preferredPort?: number): Promise<number> {
+async function ensureProxyListening(expectedLifecycleGen: number): Promise<number> {
+  assertLifecycleActive(expectedLifecycleGen);
   if (proxyPort !== null && proxyServer?.listening) return proxyPort;
-  if (startPromise) return startPromise;
+  if (startPromise) {
+    const port = await startPromise;
+    assertLifecycleActive(expectedLifecycleGen);
+    return port;
+  }
 
-  const candidatePort = preferredPort
-    ?? (() => {
-      const persisted = readPersistedRoutesState();
-      return Object.keys(persisted.sessions).length > 0 ? persisted.port : undefined;
-    })();
-
-  startPromise = (async () => {
-    let bound: { server: http.Server; port: number };
-    if (candidatePort !== undefined && candidatePort > 0) {
-      try {
-        bound = await listenOnLoopbackPort(candidatePort);
-      } catch {
-        bound = await listenOnLoopbackPort(0);
-      }
-    } else {
-      bound = await listenOnLoopbackPort(0);
+  const pendingStart = (async () => {
+    const bound = await listenOnLoopbackPort(0, expectedLifecycleGen);
+    if (proxyLifecycleGeneration !== expectedLifecycleGen) {
+      await closeHttpServer(bound.server);
+      throw new Error('Codex responses proxy shut down');
     }
     proxyServer = bound.server;
     proxyPort = bound.port;
     return bound.port;
   })();
 
+  startPromise = pendingStart;
   try {
-    return await startPromise;
-  } catch (err) {
-    startPromise = null;
-    throw err;
+    return await pendingStart;
+  } finally {
+    if (startPromise === pendingStart) {
+      startPromise = null;
+    }
+  }
+}
+
+async function ensureExactPortListening(exactPort: number, expectedLifecycleGen: number): Promise<number> {
+  assertLifecycleActive(expectedLifecycleGen);
+  if (proxyServer?.listening && proxyPort === exactPort) return exactPort;
+  const existingRecovery = recoveryServers.get(exactPort);
+  if (existingRecovery?.listening) return exactPort;
+
+  const existingStart = recoveryStartPromises.get(exactPort);
+  if (existingStart) {
+    const port = await existingStart;
+    assertLifecycleActive(expectedLifecycleGen);
+    return port;
+  }
+
+  // If no primary server exists yet (cold daemon boot before new sessions), bind primary proxyServer directly on exactPort.
+  if (!proxyServer && !startPromise) {
+    const pendingPrimary = (async () => {
+      const bound = await listenOnLoopbackPort(exactPort, expectedLifecycleGen);
+      if (proxyLifecycleGeneration !== expectedLifecycleGen) {
+        await closeHttpServer(bound.server);
+        throw new Error('Codex responses proxy shut down');
+      }
+      proxyServer = bound.server;
+      proxyPort = bound.port;
+      return bound.port;
+    })();
+    startPromise = pendingPrimary;
+    recoveryStartPromises.set(exactPort, pendingPrimary);
+    try {
+      return await pendingPrimary;
+    } finally {
+      if (startPromise === pendingPrimary) startPromise = null;
+      if (recoveryStartPromises.get(exactPort) === pendingPrimary) recoveryStartPromises.delete(exactPort);
+    }
+  }
+
+  // Primary proxyServer is already listening on a different port: attach a dedicated exact-port recovery listener without falling back to port 0.
+  const pendingRecovery = (async () => {
+    const bound = await listenOnLoopbackPort(exactPort, expectedLifecycleGen);
+    if (proxyLifecycleGeneration !== expectedLifecycleGen) {
+      await closeHttpServer(bound.server);
+      throw new Error('Codex responses proxy shut down');
+    }
+    recoveryServers.set(exactPort, bound.server);
+    return bound.port;
+  })();
+  recoveryStartPromises.set(exactPort, pendingRecovery);
+  try {
+    return await pendingRecovery;
+  } finally {
+    if (recoveryStartPromises.get(exactPort) === pendingRecovery) recoveryStartPromises.delete(exactPort);
   }
 }
 
@@ -732,6 +906,7 @@ function normalizeUpstream(upstream: CodexResponsesProxyUpstream): CodexResponse
     baseUrl: upstream.baseUrl.trim(),
     ...(upstream.apiKey ? { apiKey: upstream.apiKey } : {}),
     ...(upstream.httpHeaders ? { httpHeaders: { ...upstream.httpHeaders } } : {}),
+    ...(upstream.allowClientAuthPassthrough ? { allowClientAuthPassthrough: true } : {}),
   };
 }
 
@@ -744,6 +919,7 @@ function addRouteWithId(
   const normalizedUpstream = normalizeUpstream(upstream);
   routes.set(routeId, {
     routeId,
+    boundPort: port,
     upstream: normalizedUpstream,
     wireState: new CodexResponsesWireState(),
   });
@@ -761,9 +937,12 @@ function addRouteWithId(
 export async function registerCodexResponsesProxyRoute(
   upstream: CodexResponsesProxyUpstream,
 ): Promise<RegisteredCodexResponsesProxyRoute> {
-  const port = await ensureProxyListening();
-  const routeId = randomBytes(16).toString('hex');
-  return addRouteWithId(routeId, port, upstream);
+  return await trackLifecycleOp(async (enteredLifecycleGen) => {
+    const port = await ensureProxyListening(enteredLifecycleGen);
+    assertLifecycleActive(enteredLifecycleGen);
+    const routeId = randomBytes(16).toString('hex');
+    return addRouteWithId(routeId, port, upstream);
+  });
 }
 
 export async function registerSessionCodexProxyRoute(
@@ -771,21 +950,76 @@ export async function registerSessionCodexProxyRoute(
   upstream: CodexResponsesProxyUpstream,
   options: RegisterSessionProxyOptions = {},
 ): Promise<RegisteredCodexResponsesProxyRoute> {
-  const enteredSeq = nextActionSeq();
-  return await withSessionLock(sessionName, async () => {
-    const nextKey = buildCodexProxyUpstreamKey(upstream);
-    const ownerToken = options.ownerToken;
-    const existing = sessionRoutes.get(sessionName);
-    if (
-      existing
-      && existing.upstreamKey === nextKey
-      && existing.ownerToken === ownerToken
-      && routes.has(existing.routeId)
-      && proxyServer?.listening
-    ) {
-      if (options.persistForProcessRestart && proxyPort !== null) {
-        savePersistedSessionRoute(sessionName, proxyPort, {
-          routeId: existing.routeId,
+  return await trackLifecycleOp(async (enteredLifecycleGen) => {
+    const enteredSeq = nextActionSeq();
+    return await withSessionLock(sessionName, async () => {
+      assertLifecycleActive(enteredLifecycleGen);
+      const nextKey = buildCodexProxyUpstreamKey(upstream);
+      const ownerToken = options.ownerToken;
+      const existing = sessionRoutes.get(sessionName);
+      if (
+        existing
+        && existing.upstreamKey === nextKey
+        && existing.ownerToken === ownerToken
+        && routes.has(existing.routeId)
+      ) {
+        const routeEntry = routes.get(existing.routeId)!;
+        const listenerAlive = (proxyServer?.listening && proxyPort === routeEntry.boundPort)
+          || Boolean(recoveryServers.get(routeEntry.boundPort)?.listening);
+        if (listenerAlive) {
+          if (options.persistForProcessRestart) {
+            savePersistedSessionRoute(sessionName, {
+              routeId: existing.routeId,
+              port: routeEntry.boundPort,
+              targetFingerprint: buildUpstreamTargetFingerprint(upstream.baseUrl),
+              ...(ownerToken !== undefined ? { ownerToken } : {}),
+              ...(options.ccPreset ? { ccPreset: options.ccPreset } : {}),
+              ...(options.requestedModel ? { requestedModel: options.requestedModel } : {}),
+              ...(options.ccSessionId ? { ccSessionId: options.ccSessionId } : {}),
+              updatedAt: Date.now(),
+            });
+          }
+          return existing;
+        }
+      }
+
+      const port = await ensureProxyListening(enteredLifecycleGen);
+      assertLifecycleActive(enteredLifecycleGen);
+      if (wasSessionRegisterRevoked(sessionName, enteredSeq, ownerToken)) {
+        throw new Error(`Session proxy registration superseded or revoked for ${sessionName}`);
+      }
+
+      const prev = sessionRoutes.get(sessionName);
+      if (prev) {
+        prev.unregister();
+        sessionRoutes.delete(sessionName);
+        if (prev.persisted && !options.persistForProcessRestart) {
+          deletePersistedSessionRoute(sessionName, prev.ownerToken);
+        }
+      }
+
+      const routeId = randomBytes(16).toString('hex');
+      const registered = addRouteWithId(routeId, port, upstream, ownerToken);
+      const wrapped: SessionProxyEntry = {
+        ...registered,
+        persisted: options.persistForProcessRestart === true,
+        unregister: () => {
+          registered.unregister();
+          const current = sessionRoutes.get(sessionName);
+          if (current?.routeId === registered.routeId) {
+            sessionRoutes.delete(sessionName);
+          }
+          if (options.persistForProcessRestart) {
+            deletePersistedSessionRoute(sessionName, ownerToken, registered.routeId);
+          }
+        },
+      };
+      sessionRoutes.set(sessionName, wrapped);
+      if (options.persistForProcessRestart) {
+        savePersistedSessionRoute(sessionName, {
+          routeId,
+          port,
+          targetFingerprint: buildUpstreamTargetFingerprint(upstream.baseUrl),
           ...(ownerToken !== undefined ? { ownerToken } : {}),
           ...(options.ccPreset ? { ccPreset: options.ccPreset } : {}),
           ...(options.requestedModel ? { requestedModel: options.requestedModel } : {}),
@@ -793,51 +1027,8 @@ export async function registerSessionCodexProxyRoute(
           updatedAt: Date.now(),
         });
       }
-      return existing;
-    }
-
-    const port = await ensureProxyListening();
-    if (wasSessionRegisterRevoked(sessionName, enteredSeq, ownerToken)) {
-      throw new Error(`Session proxy registration superseded or revoked for ${sessionName}`);
-    }
-
-    const prev = sessionRoutes.get(sessionName);
-    if (prev) {
-      prev.unregister();
-      sessionRoutes.delete(sessionName);
-      if (prev.persisted && !options.persistForProcessRestart) {
-        deletePersistedSessionRoute(sessionName, prev.ownerToken);
-      }
-    }
-
-    const routeId = randomBytes(16).toString('hex');
-    const registered = addRouteWithId(routeId, port, upstream, ownerToken);
-    const wrapped: SessionProxyEntry = {
-      ...registered,
-      persisted: options.persistForProcessRestart === true,
-      unregister: () => {
-        registered.unregister();
-        const current = sessionRoutes.get(sessionName);
-        if (current?.routeId === registered.routeId) {
-          sessionRoutes.delete(sessionName);
-        }
-        if (options.persistForProcessRestart) {
-          deletePersistedSessionRoute(sessionName, ownerToken, registered.routeId);
-        }
-      },
-    };
-    sessionRoutes.set(sessionName, wrapped);
-    if (options.persistForProcessRestart) {
-      savePersistedSessionRoute(sessionName, port, {
-        routeId,
-        ...(ownerToken !== undefined ? { ownerToken } : {}),
-        ...(options.ccPreset ? { ccPreset: options.ccPreset } : {}),
-        ...(options.requestedModel ? { requestedModel: options.requestedModel } : {}),
-        ...(options.ccSessionId ? { ccSessionId: options.ccSessionId } : {}),
-        updatedAt: Date.now(),
-      });
-    }
-    return wrapped;
+      return wrapped;
+    });
   });
 }
 
@@ -845,62 +1036,81 @@ export async function restorePersistedSessionCodexProxyRoute(
   options: RestoreSessionProxyOptions,
 ): Promise<RegisteredCodexResponsesProxyRoute | null> {
   const { sessionName, upstream, expectedOwnerToken } = options;
-  const enteredSeq = nextActionSeq();
-  return await withSessionLock(sessionName, async () => {
-    const state = readPersistedRoutesState();
-    const persisted = state.sessions[sessionName];
-    if (!persisted) return null;
-    if (
-      expectedOwnerToken !== undefined
-      && persisted.ownerToken !== undefined
-      && persisted.ownerToken !== expectedOwnerToken
-    ) {
-      deletePersistedSessionRoute(sessionName);
-      return null;
-    }
-    const existing = sessionRoutes.get(sessionName);
-    const nextKey = buildCodexProxyUpstreamKey(upstream);
-    if (
-      existing
-      && existing.routeId === persisted.routeId
-      && existing.upstreamKey === nextKey
-      && routes.has(existing.routeId)
-      && proxyServer?.listening
-    ) {
-      return existing;
-    }
+  return await trackLifecycleOp(async (enteredLifecycleGen) => {
+    const enteredSeq = nextActionSeq();
+    return await withSessionLock(sessionName, async () => {
+      assertLifecycleActive(enteredLifecycleGen);
+      const state = readPersistedRoutesState();
+      const persisted = state.sessions[sessionName];
+      if (!persisted) return null;
+      if (
+        expectedOwnerToken !== undefined
+        && persisted.ownerToken !== undefined
+        && persisted.ownerToken !== expectedOwnerToken
+      ) {
+        deletePersistedSessionRoute(sessionName, undefined, persisted.routeId);
+        return null;
+      }
 
-    const port = await ensureProxyListening(state.port);
-    if (wasSessionRegisterRevoked(sessionName, enteredSeq, persisted.ownerToken)) {
-      return null;
-    }
-
-    if (existing) {
-      existing.unregister();
-      sessionRoutes.delete(sessionName);
-    }
-
-    const registered = addRouteWithId(persisted.routeId, port, upstream, persisted.ownerToken);
-    const wrapped: SessionProxyEntry = {
-      ...registered,
-      persisted: true,
-      unregister: () => {
-        registered.unregister();
-        const current = sessionRoutes.get(sessionName);
-        if (current?.routeId === persisted.routeId) {
-          sessionRoutes.delete(sessionName);
-        }
+      const currentFingerprint = buildUpstreamTargetFingerprint(upstream.baseUrl);
+      if (persisted.targetFingerprint !== currentFingerprint) {
+        logger.warn(
+          { session: sessionName, route: routeFingerprint(persisted.routeId) },
+          'codex-responses-proxy refused cross-target restore for surviving process session',
+        );
         deletePersistedSessionRoute(sessionName, persisted.ownerToken, persisted.routeId);
-      },
-    };
-    sessionRoutes.set(sessionName, wrapped);
-    if (state.port !== port) {
-      savePersistedSessionRoute(sessionName, port, {
-        ...persisted,
-        updatedAt: Date.now(),
-      });
-    }
-    return wrapped;
+        return null;
+      }
+
+      const existing = sessionRoutes.get(sessionName);
+      const nextKey = buildCodexProxyUpstreamKey(upstream);
+      if (
+        existing
+        && existing.routeId === persisted.routeId
+        && existing.upstreamKey === nextKey
+        && routes.get(existing.routeId)?.boundPort === persisted.port
+      ) {
+        const listenerAlive = (proxyServer?.listening && proxyPort === persisted.port)
+          || Boolean(recoveryServers.get(persisted.port)?.listening);
+        if (listenerAlive) return existing;
+      }
+
+      try {
+        await ensureExactPortListening(persisted.port, enteredLifecycleGen);
+      } catch (err) {
+        assertLifecycleActive(enteredLifecycleGen);
+        logger.warn(
+          { session: sessionName, port: persisted.port, route: routeFingerprint(persisted.routeId), err: sanitizeProxyErrorMessage(err) },
+          'codex-responses-proxy could not bind exact recovery port; preserving recovery metadata for retry',
+        );
+        return null;
+      }
+      assertLifecycleActive(enteredLifecycleGen);
+      if (wasSessionRegisterRevoked(sessionName, enteredSeq, persisted.ownerToken)) {
+        return null;
+      }
+
+      if (existing) {
+        existing.unregister();
+        sessionRoutes.delete(sessionName);
+      }
+
+      const registered = addRouteWithId(persisted.routeId, persisted.port, upstream, persisted.ownerToken);
+      const wrapped: SessionProxyEntry = {
+        ...registered,
+        persisted: true,
+        unregister: () => {
+          registered.unregister();
+          const current = sessionRoutes.get(sessionName);
+          if (current?.routeId === persisted.routeId) {
+            sessionRoutes.delete(sessionName);
+          }
+          deletePersistedSessionRoute(sessionName, persisted.ownerToken, persisted.routeId);
+        },
+      };
+      sessionRoutes.set(sessionName, wrapped);
+      return wrapped;
+    });
   });
 }
 
@@ -956,10 +1166,14 @@ export function getCodexResponsesProxyRouteCount(): number {
   return routes.size;
 }
 
+export function getCodexResponsesProxyConcurrencyTrackerCount(): number {
+  return sessionRevocations.size + activeSessionOpCounts.size;
+}
+
 export async function shutdownCodexResponsesProxy(options: { clearPersisted?: boolean } = {}): Promise<void> {
+  proxyLifecycleGeneration += 1;
   routes.clear();
   sessionRoutes.clear();
-  sessionRevocations.clear();
   if (options.clearPersisted) {
     try {
       rmSync(persistedRoutesFile(), { force: true });
@@ -971,9 +1185,18 @@ export async function shutdownCodexResponsesProxy(options: { clearPersisted?: bo
   proxyServer = null;
   proxyPort = null;
   startPromise = null;
-  if (!server) return;
-  await new Promise<void>((resolve) => {
-    server.close(() => resolve());
-    server.closeAllConnections?.();
-  });
+  const extraServers = [...recoveryServers.values()];
+  recoveryServers.clear();
+  recoveryStartPromises.clear();
+
+  await Promise.all([
+    closeHttpServer(server),
+    ...extraServers.map(closeHttpServer),
+  ]);
+
+  while (inFlightLifecycleOps.size > 0) {
+    await Promise.allSettled([...inFlightLifecycleOps]);
+  }
+  sessionRevocations.clear();
+  activeSessionOpCounts.clear();
 }

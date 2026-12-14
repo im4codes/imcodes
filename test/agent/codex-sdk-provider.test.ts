@@ -10309,6 +10309,50 @@ describe('CodexSdkProvider normalChannel startup serialization', () => {
       // endSession synchronously frees proxy route even if unsubscribing/cleanup happens async.
       await provider.endSession('race-route-key');
       expect(getCodexResponsesProxyRouteCount()).toBe(0);
+
+      // Concurrent createSession + immediate endSession must abort/free route without retaining stale routes.
+      const r3Promise = provider.createSession({ ...cfgBase, sessionKey: 'race-end-key' });
+      const endPromise = provider.endSession('race-end-key');
+      await Promise.allSettled([r3Promise, endPromise]);
+      expect(getCodexResponsesProxyRouteCount()).toBe(0);
+
+      // Client auth passthrough enabled ONLY when requiresOpenaiAuth === true without preset key/auth header.
+      const { createServer } = await import('node:http');
+      const seenAuths: Array<string | undefined> = [];
+      const authServer = createServer((req, res) => {
+        seenAuths.push(typeof req.headers.authorization === 'string' ? req.headers.authorization : undefined);
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ id: 'auth_ok', output: [] }));
+      });
+      await new Promise<void>((resolve) => authServer.listen(0, '127.0.0.1', resolve));
+      const authPort = (authServer.address() as import('node:net').AddressInfo).port;
+      try {
+        await provider.createSession({
+          cwd: '/tmp/project',
+          sessionKey: 'sdk-native-auth-key',
+          agentId: 'sc117-qwen-race',
+          settings: {
+            codexModelProvider: {
+              providerId: 'prov_native',
+              baseUrl: `http://127.0.0.1:${authPort}/v1`,
+              wireApi: 'responses',
+              models: ['sc117-qwen-race'],
+              requiresOpenaiAuth: true,
+            },
+          },
+        });
+        await provider.send('sdk-native-auth-key', 'hi');
+        const startNative = childProcessMock.children.at(-1)!.requests.filter((r) => r.method === 'thread/start').at(-1)?.params as any;
+        const nativeProxyUrl = startNative.config.model_providers.prov_native.base_url;
+        await fetch(`${nativeProxyUrl}/responses`, {
+          method: 'POST',
+          headers: { authorization: 'Bearer client-native-tok', 'content-type': 'application/json' },
+          body: '{}',
+        });
+        expect(seenAuths.at(-1)).toBe('Bearer client-native-tok');
+      } finally {
+        await new Promise<void>((resolve) => authServer.close(() => resolve()));
+      }
     } finally {
       await provider.disconnect();
       await shutdownCodexResponsesProxy({ clearPersisted: true });

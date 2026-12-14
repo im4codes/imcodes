@@ -3,6 +3,7 @@
  */
 
 import { newSession, killSession, sessionExists, getPaneId } from '../agent/tmux.js';
+import * as tmuxModule from '../agent/tmux.js';
 import {
   getDriver,
   getTransportRuntime,
@@ -417,6 +418,9 @@ export async function startSubSession(sub: SubSessionRecord): Promise<void> {
     : undefined;
   let recoveryHandedOff = false;
   try {
+    const safeBackend = Object.keys(tmuxModule).includes('BACKEND')
+      ? String((tmuxModule as Record<string, unknown>).BACKEND)
+      : undefined;
     const proxyBinding = await bindProcessSessionCodexProxy({
       sessionName,
       agentType,
@@ -425,6 +429,7 @@ export async function startSubSession(sub: SubSessionRecord): Promise<void> {
       ownerToken: sessionProxyOwnerToken,
       previousOwnerToken: previousProxyOwnerToken,
       useRustPty,
+      ...(safeBackend ? { backend: safeBackend } : {}),
       ccPreset: sub.ccPreset,
       ccSessionId: sub.ccSessionId ?? undefined,
     });

@@ -125,6 +125,7 @@ import {
 import {
   buildSessionProxyOwnerToken,
   reconcilePersistedCodexProxyRoutes,
+  supportsSurvivingProcessProxy,
   unregisterSessionCodexProxyRoute,
   type CodexResponsesProxyUpstream,
 } from '../daemon/codex-responses-proxy.js';
@@ -837,8 +838,8 @@ export async function restoreFromStore(): Promise<void> {
   for (const s of all) {
     if (s.state === 'stopped' || s.agentType !== 'codex' || isStoredTransportSession(s)) continue;
     const backend = getLiveSessionTerminalBackend(s.name, s);
-    const maybeAlive = backend === 'rust-pty' ? rustPtyHost.isAlive(s.name) : liveSet.has(s.name);
-    if (maybeAlive) {
+    if (!supportsSurvivingProcessProxy({ useRustPty: backend === 'rust-pty', backend: BACKEND })) continue;
+    if (liveSet.has(s.name)) {
       activeProxyOwners.set(s.name, buildSessionProxyOwnerToken(s));
     }
   }
@@ -1306,7 +1307,8 @@ export async function respawnSession(record: SessionRecord): Promise<boolean> {
       env: mergedEnv,
       ownerToken: sessionProxyOwnerToken,
       previousOwnerToken: previousProxyOwnerToken,
-      persistForProcessRestart: !useRustPty && BACKEND === 'tmux',
+      useRustPty,
+      backend: BACKEND,
       ccPreset: effectiveRecord.ccPreset,
       ccSessionId,
     });
@@ -6584,8 +6586,9 @@ export async function launchSession(opts: LaunchOpts): Promise<void> {
       env: mergedEnv,
       ownerToken: sessionProxyOwnerToken,
       previousOwnerToken: previousProxyOwnerToken,
-      persistForProcessRestart: !useRustPty && BACKEND === 'tmux',
-      ccPreset: opts.ccPreset,
+      useRustPty,
+      backend: BACKEND,
+      ccPreset: (agentType === 'claude-code' || agentType === 'codex') ? opts.ccPreset : undefined,
       ccSessionId,
     });
     registeredProxyOwnerToken = proxyBinding.registeredOwnerToken;

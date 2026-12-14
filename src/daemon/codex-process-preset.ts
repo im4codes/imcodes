@@ -18,6 +18,7 @@ import {
   registerSessionCodexProxyRoute,
   restorePersistedSessionCodexProxyRoute,
   shouldUseCodexResponsesProxy,
+  supportsSurvivingProcessProxy,
   unregisterSessionCodexProxyRoute,
   type CodexResponsesProxyUpstream,
 } from './codex-responses-proxy.js';
@@ -32,10 +33,6 @@ export interface ResolvedProcessPresetLaunchState {
   codexAutoCompactTokenLimit?: number;
   codexCatalogPath?: string;
   codexProxyUpstream?: CodexResponsesProxyUpstream;
-}
-
-function effectiveProcessMuxBackend(): string {
-  return (process.platform === 'win32' || process.env.IMCODES_MUX === 'conpty') ? 'conpty' : 'tmux';
 }
 
 export async function resolveProcessPresetLaunchState(opts: {
@@ -102,6 +99,7 @@ export async function resolveProcessPresetLaunchState(opts: {
           baseUrl: upstreamBaseUrl,
           ...(upstreamApiKey ? { apiKey: upstreamApiKey } : {}),
           ...(httpHeaders ? { httpHeaders } : {}),
+          allowClientAuthPassthrough: false,
         }
       : undefined;
     const codexCatalogPath = generateCatalog
@@ -171,12 +169,13 @@ export async function bindProcessSessionCodexProxy(params: {
   ownerToken?: string;
   previousOwnerToken?: string;
   useRustPty?: boolean;
+  backend?: string;
   persistForProcessRestart?: boolean;
   ccPreset?: string | null;
   ccSessionId?: string;
 }): Promise<{ registeredOwnerToken?: string }> {
   const shouldPersist = params.persistForProcessRestart
-    ?? (!params.useRustPty && effectiveProcessMuxBackend() === 'tmux');
+    ?? supportsSurvivingProcessProxy({ useRustPty: params.useRustPty, backend: params.backend });
   if (params.agentType === 'codex' && params.launchPresetState.codexProxyUpstream) {
     const registeredProxy = await registerSessionCodexProxyRoute(
       params.sessionName,

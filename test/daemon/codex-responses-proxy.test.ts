@@ -6,14 +6,18 @@ import { spawn } from 'node:child_process';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   buildSessionProxyOwnerToken,
+  buildUpstreamHeaders,
   buildUpstreamTargetUrl,
+  getCodexResponsesProxyConcurrencyTrackerCount,
   getCodexResponsesProxyPort,
   getCodexResponsesProxyRouteCount,
+  getPersistedSessionCodexProxyMeta,
   reconcilePersistedCodexProxyRoutes,
   registerCodexResponsesProxyRoute,
   registerSessionCodexProxyRoute,
   restorePersistedSessionCodexProxyRoute,
   shutdownCodexResponsesProxy,
+  supportsSurvivingProcessProxy,
   unregisterSessionCodexProxyRoute,
 } from '../../src/daemon/codex-responses-proxy.js';
 import logger from '../../src/util/logger.js';
@@ -654,5 +658,219 @@ enabled = true
     const port = getCodexResponsesProxyPort()!;
     const deadUrl = regStopped.proxyBaseUrl.replace(/127\.0\.0\.1:\d+/, `127.0.0.1:${port}`);
     expect((await fetch(`${deadUrl}/responses`, { method: 'POST', body: '{}' })).status).toBe(404);
+  });
+
+  it('refuses port mismatch during restart recovery, preserves recovery metadata for retry after blocker closes, and handles new sessions on ephemeral ports', async () => {
+    const tempHome = mkdtempSync(join(tmpdir(), 'codex-proxy-busy-port-'));
+    tempDirs.push(tempHome);
+    vi.stubEnv('IMCODES_HOME', tempHome);
+
+    const upstream = await startMockUpstream((_req, res) => {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ id: 'busy_retry_ok', output: [] }));
+    });
+
+    const owner = buildSessionProxyOwnerToken({ sessionInstanceId: 'inst-busy', runtimeEpoch: 'ep-busy' })!;
+    const reg = await registerSessionCodexProxyRoute(
+      'deck_busy_port_session',
+      { baseUrl: upstream.baseUrl, apiKey: 'k-busy', allowClientAuthPassthrough: false },
+      { ownerToken: owner, persistForProcessRestart: true, ccPreset: 'preset-busy' },
+    );
+    const originalPort = getCodexResponsesProxyPort()!;
+    expect(reg.proxyBaseUrl).toBe(`http://127.0.0.1:${originalPort}/r/${reg.routeId}`);
+
+    await shutdownCodexResponsesProxy();
+
+    // Occupy originalPort with an unrelated listener to simulate transient port conflict.
+    const blocker = createServer((_req, res) => {
+      res.writeHead(503).end('busy');
+    });
+    servers.push(blocker);
+    await new Promise<void>((resolve) => blocker.listen(originalPort, '127.0.0.1', resolve));
+
+    // Restore MUST NOT report success with a different ephemeral port or clobber persisted port metadata.
+    const blockedRestore = await restorePersistedSessionCodexProxyRoute({
+      sessionName: 'deck_busy_port_session',
+      upstream: { baseUrl: upstream.baseUrl, apiKey: 'k-busy', allowClientAuthPassthrough: false },
+      expectedOwnerToken: owner,
+    });
+    expect(blockedRestore).toBeNull();
+    expect(getPersistedSessionCodexProxyMeta('deck_busy_port_session')?.port).toBe(originalPort);
+
+    // Even if a brand-new session starts on an ephemeral port while originalPort is busy,
+    // retrying restore once blocker closes MUST recover exact originalPort & routeId without breaking the new session.
+    const newReg = await registerSessionCodexProxyRoute(
+      'deck_new_ephemeral_session',
+      { baseUrl: upstream.baseUrl, apiKey: 'k-new', allowClientAuthPassthrough: false },
+      { ownerToken: 'new:ep', persistForProcessRestart: true, ccPreset: 'preset-new' },
+    );
+    expect(getCodexResponsesProxyPort()).not.toBe(originalPort);
+    expect(getPersistedSessionCodexProxyMeta('deck_busy_port_session')?.port).toBe(originalPort);
+
+    await new Promise<void>((resolve) => blocker.close(() => resolve()));
+    const retriedRestore = await restorePersistedSessionCodexProxyRoute({
+      sessionName: 'deck_busy_port_session',
+      upstream: { baseUrl: upstream.baseUrl, apiKey: 'k-busy', allowClientAuthPassthrough: false },
+      expectedOwnerToken: owner,
+    });
+    expect(retriedRestore?.proxyBaseUrl).toBe(reg.proxyBaseUrl);
+    expect((await fetch(`${reg.proxyBaseUrl}/responses`, { method: 'POST', body: '{}' })).status).toBe(200);
+    expect((await fetch(`${newReg.proxyBaseUrl}/responses`, { method: 'POST', body: '{}' })).status).toBe(200);
+
+    expect(supportsSurvivingProcessProxy({ useRustPty: false, backend: 'tmux' })).toBe(true);
+    expect(supportsSurvivingProcessProxy({ useRustPty: false, backend: 'wezterm' })).toBe(true);
+    expect(supportsSurvivingProcessProxy({ useRustPty: false, backend: 'conpty' })).toBe(false);
+    expect(supportsSurvivingProcessProxy({ useRustPty: true, backend: 'tmux' })).toBe(false);
+  });
+
+  it('enforces preset auth precedence (explicit header > apiKey > strip stale client auth), refuses cross-target restore, and preserves native client passthrough', async () => {
+    const tempHome = mkdtempSync(join(tmpdir(), 'codex-proxy-auth-'));
+    tempDirs.push(tempHome);
+    vi.stubEnv('IMCODES_HOME', tempHome);
+
+    const seenAuthHeaders: Array<string | undefined> = [];
+    const seenHostBHits: string[] = [];
+    const hostA = await startMockUpstream((req, res) => {
+      seenAuthHeaders.push(typeof req.headers.authorization === 'string' ? req.headers.authorization : undefined);
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ id: 'host_a_ok', output: [] }));
+    });
+    const hostB = await startMockUpstream((req, res) => {
+      seenHostBHits.push(String(req.headers.authorization ?? 'none'));
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ id: 'host_b_ok', output: [] }));
+    });
+
+    // Direct header precedence check
+    expect(
+      buildUpstreamHeaders(
+        { authorization: 'Bearer stale-process-key' },
+        { baseUrl: hostA.baseUrl, apiKey: 'new-preset-key', allowClientAuthPassthrough: false },
+        false,
+      ).authorization,
+    ).toBe('Bearer new-preset-key');
+    expect(
+      buildUpstreamHeaders(
+        { authorization: 'Bearer stale-process-key' },
+        {
+          baseUrl: hostA.baseUrl,
+          apiKey: 'preset-key',
+          httpHeaders: { Authorization: 'CustomHeader explicit-header-auth' },
+          allowClientAuthPassthrough: false,
+        },
+        false,
+      ).Authorization,
+    ).toBe('CustomHeader explicit-header-auth');
+    expect(
+      buildUpstreamHeaders(
+        { authorization: 'Bearer stale-process-key' },
+        { baseUrl: hostA.baseUrl, allowClientAuthPassthrough: false },
+        false,
+      ),
+    ).not.toHaveProperty('authorization');
+    expect(
+      buildUpstreamHeaders(
+        { authorization: 'Bearer native-oauth-key' },
+        { baseUrl: hostA.baseUrl, allowClientAuthPassthrough: true },
+        false,
+      ).authorization,
+    ).toBe('Bearer native-oauth-key');
+
+    // End-to-end HTTP checks:
+    // 1) Same endpoint, key rotated on restart while surviving process sends stale Bearer header -> forwards new key
+    const owner = 'inst-auth:ep-1';
+    const regSameEndpoint = await registerSessionCodexProxyRoute(
+      'deck_auth_rotate',
+      { baseUrl: hostA.baseUrl, apiKey: 'old-key', allowClientAuthPassthrough: false },
+      { ownerToken: owner, persistForProcessRestart: true, ccPreset: 'preset-a' },
+    );
+    await shutdownCodexResponsesProxy();
+    const restoredSame = await restorePersistedSessionCodexProxyRoute({
+      sessionName: 'deck_auth_rotate',
+      upstream: { baseUrl: hostA.baseUrl, apiKey: 'rotated-new-key', allowClientAuthPassthrough: false },
+      expectedOwnerToken: owner,
+    });
+    expect(restoredSame?.proxyBaseUrl).toBe(regSameEndpoint.proxyBaseUrl);
+    await fetch(`${regSameEndpoint.proxyBaseUrl}/responses`, {
+      method: 'POST',
+      headers: { authorization: 'Bearer old-key', 'content-type': 'application/json' },
+      body: '{}',
+    });
+    expect(seenAuthHeaders.at(-1)).toBe('Bearer rotated-new-key');
+
+    // 2) Same endpoint, preset removed key (allowClientAuthPassthrough: false) -> strips stale client Authorization
+    const regNoKey = await registerCodexResponsesProxyRoute({
+      baseUrl: hostA.baseUrl,
+      allowClientAuthPassthrough: false,
+    });
+    await fetch(`${regNoKey.proxyBaseUrl}/responses`, {
+      method: 'POST',
+      headers: { authorization: 'Bearer old-key', 'content-type': 'application/json' },
+      body: '{}',
+    });
+    expect(seenAuthHeaders.at(-1)).toBeUndefined();
+
+    // 3) Endpoint changed across restart -> cross-target recovery rejected (404, hostB untouched)
+    const regCross = await registerSessionCodexProxyRoute(
+      'deck_auth_cross_target',
+      { baseUrl: hostA.baseUrl, apiKey: 'secret-a', allowClientAuthPassthrough: false },
+      { ownerToken: owner, persistForProcessRestart: true, ccPreset: 'preset-a' },
+    );
+    await shutdownCodexResponsesProxy();
+    const rejectedCross = await restorePersistedSessionCodexProxyRoute({
+      sessionName: 'deck_auth_cross_target',
+      upstream: { baseUrl: hostB.baseUrl, allowClientAuthPassthrough: false },
+      expectedOwnerToken: owner,
+    });
+    expect(rejectedCross).toBeNull();
+    expect(getPersistedSessionCodexProxyMeta('deck_auth_cross_target')).toBeUndefined();
+    expect(seenHostBHits).toHaveLength(0);
+    // Start a fresh proxy listener to confirm regCross URL is gone if port is bound again.
+    const freshAfter = await registerCodexResponsesProxyRoute({ baseUrl: hostB.baseUrl });
+    const crossPort = new URL(freshAfter.proxyBaseUrl).port;
+    const crossProbeUrl = regCross.proxyBaseUrl.replace(/127\.0\.0\.1:\d+/, `127.0.0.1:${crossPort}`);
+    expect((await fetch(`${crossProbeUrl}/responses`, { method: 'POST', body: '{}' })).status).toBe(404);
+
+    // 4) Native client auth passthrough forwards Authorization intact
+    const regNative = await registerCodexResponsesProxyRoute({
+      baseUrl: hostA.baseUrl,
+      allowClientAuthPassthrough: true,
+    });
+    await fetch(`${regNative.proxyBaseUrl}/responses`, {
+      method: 'POST',
+      headers: { authorization: 'Bearer native-oauth-tok', 'content-type': 'application/json' },
+      body: '{}',
+    });
+    expect(seenAuthHeaders.at(-1)).toBe('Bearer native-oauth-tok');
+  });
+
+  it('prevents shutdown vs cold-start registration races from reviving listeners/routes, releases concurrency trackers, and restarts cleanly', async () => {
+    const { baseUrl } = await startMockUpstream((_req, res) => {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ id: 'lifecycle_ok', output: [] }));
+    });
+
+    // Cold-start race: kick off registration then immediately shut down without awaiting registration first.
+    const pendingSessionReg = registerSessionCodexProxyRoute('deck_race_cold', { baseUrl });
+    const pendingPlainReg = registerCodexResponsesProxyRoute({ baseUrl });
+    await shutdownCodexResponsesProxy({ clearPersisted: true });
+
+    const [sRes, pRes] = await Promise.allSettled([pendingSessionReg, pendingPlainReg]);
+    expect(sRes.status).toBe('rejected');
+    expect(pRes.status).toBe('rejected');
+    expect(getCodexResponsesProxyPort()).toBeNull();
+    expect(getCodexResponsesProxyRouteCount()).toBe(0);
+    expect(getCodexResponsesProxyConcurrencyTrackerCount()).toBe(0);
+
+    // Explicitly registering AFTER shutdown must start a fresh listener and clean up tracker entries on unregister.
+    const fresh = await registerSessionCodexProxyRoute('deck_after_shutdown', { baseUrl });
+    expect(getCodexResponsesProxyPort()).toBeGreaterThan(0);
+    expect(getCodexResponsesProxyRouteCount()).toBe(1);
+    expect((await fetch(`${fresh.proxyBaseUrl}/responses`, { method: 'POST', body: '{}' })).status).toBe(200);
+
+    unregisterSessionCodexProxyRoute('deck_after_shutdown');
+    unregisterSessionCodexProxyRoute('non_codex_idle_session');
+    expect(getCodexResponsesProxyRouteCount()).toBe(0);
+    expect(getCodexResponsesProxyConcurrencyTrackerCount()).toBe(0);
   });
 });
