@@ -466,8 +466,10 @@ describe('controlled-node version reporting', () => {
 
     const previousAppVersion = process.env.APP_VERSION;
     const previousExeDir = process.env.IMCODES_NODE_EXE_DIR;
+    const previousTransitionMinVersion = process.env.IMCODES_WINDOWS_TRANSITION_MIN_VERSION;
     process.env.APP_VERSION = '2026.11.6643-dev.6687';
     process.env.IMCODES_NODE_EXE_DIR = artifactDir;
+    process.env.IMCODES_WINDOWS_TRANSITION_MIN_VERSION = 'off';
     try {
       const browser = await (await app.request('/api/machines', { headers: webAuth(ownerId) })).json() as {
         machines: Array<{ serverId: string; updateAvailable?: boolean; upgradeStatus?: string; upgradeReason?: string }>;
@@ -489,6 +491,8 @@ describe('controlled-node version reporting', () => {
       else process.env.APP_VERSION = previousAppVersion;
       if (previousExeDir === undefined) delete process.env.IMCODES_NODE_EXE_DIR;
       else process.env.IMCODES_NODE_EXE_DIR = previousExeDir;
+      if (previousTransitionMinVersion === undefined) delete process.env.IMCODES_WINDOWS_TRANSITION_MIN_VERSION;
+      else process.env.IMCODES_WINDOWS_TRANSITION_MIN_VERSION = previousTransitionMinVersion;
       rmSync(artifactDir, { recursive: true, force: true });
     }
   });

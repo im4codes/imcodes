@@ -187,6 +187,10 @@ beforeEach(async () => {
   await db.execute('DELETE FROM remote_desktop_host_endpoints');
   await db.execute('DELETE FROM remote_desktop_public_ids');
   await db.execute('DELETE FROM remote_desktop_hosts');
+  await db.execute('DELETE FROM controlled_node_enrollments_v2');
+  await db.execute('DELETE FROM cron_jobs');
+  await db.execute('DELETE FROM channel_bindings');
+  await db.execute('DELETE FROM sessions');
   await db.execute('DELETE FROM servers');
 });
 

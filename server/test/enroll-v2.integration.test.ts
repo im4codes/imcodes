@@ -332,6 +332,9 @@ beforeEach(async () => {
   await db.execute("DELETE FROM controlled_node_enrollments_v2");
   await db.execute("DELETE FROM controlled_node_artifact_manifests");
   await db.execute("DELETE FROM controlled_node_artifact_variants");
+  await db.execute("DELETE FROM cron_jobs WHERE server_id IN (SELECT id FROM servers WHERE node_role = 'controlled')");
+  await db.execute("DELETE FROM channel_bindings WHERE server_id IN (SELECT id FROM servers WHERE node_role = 'controlled')");
+  await db.execute("DELETE FROM sessions WHERE server_id IN (SELECT id FROM servers WHERE node_role = 'controlled')");
   await db.execute("DELETE FROM servers WHERE node_role = 'controlled'");
   // Remove sidecars left by a previous test, then restore the verified
   // baseline set. Missing sidecars are intentionally fail-closed.
