@@ -24,6 +24,7 @@ import { CRON_DELIVERY_LEDGER_CAPABILITY_V2, CRON_EXACT_SEND_CAPABILITY_V1 } fro
 import { R2_RELAY_CAPABILITY } from '../../shared/r2-relay.js';
 import { TURN_AUTHORITY_REVOKE_CAPABILITY_V1 } from '../../shared/shared-machine-authority.js';
 import { FS_CONDITIONAL_WRITE_CAPABILITY_V1 } from '../../shared/office-engine.js';
+import { SESSION_IDENTITY_CAPABILITY_PROJECT_SYNC_V1 } from '../../shared/session-identity-ws.js';
 import type {
   P2pBindRuntimeContext,
   P2pCompiledWorkflow,
@@ -186,6 +187,25 @@ describe('bindP2pCompiledWorkflow', () => {
   });
 });
 
+const EXPECTED_STATIC_DAEMON_CAPABILITIES = [
+  R2_RELAY_CAPABILITY,
+  SESSION_GROUP_CLONE_CAPABILITY_V1,
+  EXECUTION_CLONE_CAPABILITY_V1,
+  GIT_REMOTE_CLONE_CAPABILITY_V1,
+  TIMELINE_PROTOCOL_CAPABILITY,
+  TIMELINE_HISTORY_CANCEL_CAPABILITY,
+  FILE_TRANSFER_UPLOAD_FETCH_CAPABILITY,
+  FILE_TRANSFER_DOWNLOAD_STREAM_CAPABILITY,
+  FILE_TRANSFER_SHARED_ACTOR_CAPABILITY,
+  ASK_ANSWER_ACK_CAPABILITY_V1,
+  ASK_ANSWER_QUESTION_BINDING_CAPABILITY_V1,
+  CRON_EXACT_SEND_CAPABILITY_V1,
+  CRON_DELIVERY_LEDGER_CAPABILITY_V2,
+  TURN_AUTHORITY_REVOKE_CAPABILITY_V1,
+  FS_CONDITIONAL_WRITE_CAPABILITY_V1,
+  SESSION_IDENTITY_CAPABILITY_PROJECT_SYNC_V1,
+] as const;
+
 describe('ServerLink P2P workflow hello', () => {
   it('exposes the current daemon workflow capabilities for launch binding', async () => {
     vi.resetModules();
@@ -206,21 +226,7 @@ describe('ServerLink P2P workflow hello', () => {
       P2P_WORKFLOW_CAPABILITY_V1,
       P2P_WORKFLOW_OPENSPEC_ARTIFACTS_CAPABILITY_V1,
       P2P_WORKFLOW_IMPLEMENTATION_CAPABILITY_V1,
-      R2_RELAY_CAPABILITY,
-      SESSION_GROUP_CLONE_CAPABILITY_V1,
-      EXECUTION_CLONE_CAPABILITY_V1,
-      GIT_REMOTE_CLONE_CAPABILITY_V1,
-      TIMELINE_PROTOCOL_CAPABILITY,
-      TIMELINE_HISTORY_CANCEL_CAPABILITY,
-      FILE_TRANSFER_UPLOAD_FETCH_CAPABILITY,
-      FILE_TRANSFER_DOWNLOAD_STREAM_CAPABILITY,
-      FILE_TRANSFER_SHARED_ACTOR_CAPABILITY,
-      ASK_ANSWER_ACK_CAPABILITY_V1,
-      ASK_ANSWER_QUESTION_BINDING_CAPABILITY_V1,
-      CRON_EXACT_SEND_CAPABILITY_V1,
-      CRON_DELIVERY_LEDGER_CAPABILITY_V2,
-      TURN_AUTHORITY_REVOKE_CAPABILITY_V1,
-      FS_CONDITIONAL_WRITE_CAPABILITY_V1,
+      ...EXPECTED_STATIC_DAEMON_CAPABILITIES,
     ]);
 
     link.updateP2pWorkflowCapabilities([
@@ -236,23 +242,7 @@ describe('ServerLink P2P workflow hello', () => {
     expect(link.getDaemonCapabilities()).toEqual([
       P2P_WORKFLOW_CAPABILITY_V1,
       P2P_WORKFLOW_SCRIPT_ARGV_CAPABILITY_V1,
-    ].sort().concat([
-      R2_RELAY_CAPABILITY,
-      SESSION_GROUP_CLONE_CAPABILITY_V1,
-      EXECUTION_CLONE_CAPABILITY_V1,
-      GIT_REMOTE_CLONE_CAPABILITY_V1,
-      TIMELINE_PROTOCOL_CAPABILITY,
-      TIMELINE_HISTORY_CANCEL_CAPABILITY,
-      FILE_TRANSFER_UPLOAD_FETCH_CAPABILITY,
-      FILE_TRANSFER_DOWNLOAD_STREAM_CAPABILITY,
-      FILE_TRANSFER_SHARED_ACTOR_CAPABILITY,
-      ASK_ANSWER_ACK_CAPABILITY_V1,
-      ASK_ANSWER_QUESTION_BINDING_CAPABILITY_V1,
-      CRON_EXACT_SEND_CAPABILITY_V1,
-      CRON_DELIVERY_LEDGER_CAPABILITY_V2,
-      TURN_AUTHORITY_REVOKE_CAPABILITY_V1,
-      FS_CONDITIONAL_WRITE_CAPABILITY_V1,
-    ]));
+    ].sort().concat(EXPECTED_STATIC_DAEMON_CAPABILITIES));
   });
 
   it('sends daemon.hello after auth with current base capabilities', async () => {
@@ -294,48 +284,36 @@ describe('ServerLink P2P workflow hello', () => {
       token: 'token-hello',
     });
 
-    link.connect();
-    instances[0]!.dispatch('open');
+    try {
+      link.connect();
+      instances[0]!.dispatch('open');
 
-    const authPayload = JSON.parse(instances[0]!.send.mock.calls[0]![0] as string);
-    const helloPayload = JSON.parse(instances[0]!.send.mock.calls[1]![0] as string);
+      const authPayload = JSON.parse(instances[0]!.send.mock.calls[0]![0] as string);
+      const helloPayload = JSON.parse(instances[0]!.send.mock.calls[1]![0] as string);
 
-    expect(authPayload).toEqual(expect.objectContaining({
-      type: 'auth',
-      serverId: 'server-hello',
-      token: 'token-hello',
-    }));
-    expect(helloPayload).toEqual({
-      type: P2P_WORKFLOW_MSG.DAEMON_HELLO,
-      daemonId: 'server-hello',
-      capabilities: [
-        P2P_WORKFLOW_CAPABILITY_V1,
-        P2P_WORKFLOW_OPENSPEC_ARTIFACTS_CAPABILITY_V1,
-        P2P_WORKFLOW_IMPLEMENTATION_CAPABILITY_V1,
-        R2_RELAY_CAPABILITY,
-        SESSION_GROUP_CLONE_CAPABILITY_V1,
-        EXECUTION_CLONE_CAPABILITY_V1,
-        GIT_REMOTE_CLONE_CAPABILITY_V1,
-        TIMELINE_PROTOCOL_CAPABILITY,
-        TIMELINE_HISTORY_CANCEL_CAPABILITY,
-        FILE_TRANSFER_UPLOAD_FETCH_CAPABILITY,
-        FILE_TRANSFER_DOWNLOAD_STREAM_CAPABILITY,
-        FILE_TRANSFER_SHARED_ACTOR_CAPABILITY,
-        ASK_ANSWER_ACK_CAPABILITY_V1,
-        ASK_ANSWER_QUESTION_BINDING_CAPABILITY_V1,
-        CRON_EXACT_SEND_CAPABILITY_V1,
-        CRON_DELIVERY_LEDGER_CAPABILITY_V2,
-        TURN_AUTHORITY_REVOKE_CAPABILITY_V1,
-        FS_CONDITIONAL_WRITE_CAPABILITY_V1,
-      ],
-      timelineProtocolCapability: TIMELINE_PROTOCOL_CAPABILITY,
-      timelineProtocolRevision: TIMELINE_PROTOCOL_REVISION,
-      helloEpoch: 1,
-      sentAt: Date.parse('2026-05-09T12:00:00.000Z'),
-      seq: 1,
-    });
-
-    link.disconnect();
+      expect(authPayload).toEqual(expect.objectContaining({
+        type: 'auth',
+        serverId: 'server-hello',
+        token: 'token-hello',
+      }));
+      expect(helloPayload).toEqual({
+        type: P2P_WORKFLOW_MSG.DAEMON_HELLO,
+        daemonId: 'server-hello',
+        capabilities: [
+          P2P_WORKFLOW_CAPABILITY_V1,
+          P2P_WORKFLOW_OPENSPEC_ARTIFACTS_CAPABILITY_V1,
+          P2P_WORKFLOW_IMPLEMENTATION_CAPABILITY_V1,
+          ...EXPECTED_STATIC_DAEMON_CAPABILITIES,
+        ],
+        timelineProtocolCapability: TIMELINE_PROTOCOL_CAPABILITY,
+        timelineProtocolRevision: TIMELINE_PROTOCOL_REVISION,
+        helloEpoch: 1,
+        sentAt: Date.parse('2026-05-09T12:00:00.000Z'),
+        seq: 1,
+      });
+    } finally {
+      link.disconnect();
+    }
   });
 
   it('resends daemon.hello with sorted updated capabilities only when capabilities change', async () => {
@@ -377,56 +355,42 @@ describe('ServerLink P2P workflow hello', () => {
       token: 'token-hello',
     });
 
-    link.connect();
-    instances[0]!.dispatch('open');
+    try {
+      link.connect();
+      instances[0]!.dispatch('open');
 
-    expect(instances[0]!.send).toHaveBeenCalledTimes(2);
+      expect(instances[0]!.send).toHaveBeenCalledTimes(2);
 
-    link.updateP2pWorkflowCapabilities([
-      P2P_WORKFLOW_SCRIPT_ARGV_CAPABILITY_V1,
-      P2P_WORKFLOW_CAPABILITY_V1,
-      P2P_WORKFLOW_SCRIPT_ARGV_CAPABILITY_V1,
-    ]);
-
-    expect(instances[0]!.send).toHaveBeenCalledTimes(3);
-    const updatePayload = JSON.parse(instances[0]!.send.mock.calls[2]![0] as string);
-    expect(updatePayload).toEqual({
-      type: P2P_WORKFLOW_MSG.DAEMON_HELLO,
-      daemonId: 'server-hello',
-      capabilities: [
+      link.updateP2pWorkflowCapabilities([
+        P2P_WORKFLOW_SCRIPT_ARGV_CAPABILITY_V1,
         P2P_WORKFLOW_CAPABILITY_V1,
         P2P_WORKFLOW_SCRIPT_ARGV_CAPABILITY_V1,
-      ].sort().concat([
-        R2_RELAY_CAPABILITY,
-        SESSION_GROUP_CLONE_CAPABILITY_V1,
-        EXECUTION_CLONE_CAPABILITY_V1,
-        GIT_REMOTE_CLONE_CAPABILITY_V1,
-        TIMELINE_PROTOCOL_CAPABILITY,
-        TIMELINE_HISTORY_CANCEL_CAPABILITY,
-        FILE_TRANSFER_UPLOAD_FETCH_CAPABILITY,
-        FILE_TRANSFER_DOWNLOAD_STREAM_CAPABILITY,
-        FILE_TRANSFER_SHARED_ACTOR_CAPABILITY,
-        ASK_ANSWER_ACK_CAPABILITY_V1,
-        ASK_ANSWER_QUESTION_BINDING_CAPABILITY_V1,
-        CRON_EXACT_SEND_CAPABILITY_V1,
-        CRON_DELIVERY_LEDGER_CAPABILITY_V2,
-        TURN_AUTHORITY_REVOKE_CAPABILITY_V1,
-        FS_CONDITIONAL_WRITE_CAPABILITY_V1,
-      ]),
-      timelineProtocolCapability: TIMELINE_PROTOCOL_CAPABILITY,
-      timelineProtocolRevision: TIMELINE_PROTOCOL_REVISION,
-      helloEpoch: 2,
-      sentAt: Date.parse('2026-05-09T12:05:00.000Z'),
-      seq: 2,
-    });
+      ]);
 
-    link.updateP2pWorkflowCapabilities([
-      P2P_WORKFLOW_CAPABILITY_V1,
-      P2P_WORKFLOW_SCRIPT_ARGV_CAPABILITY_V1,
-    ]);
-    expect(instances[0]!.send).toHaveBeenCalledTimes(3);
+      expect(instances[0]!.send).toHaveBeenCalledTimes(3);
+      const updatePayload = JSON.parse(instances[0]!.send.mock.calls[2]![0] as string);
+      expect(updatePayload).toEqual({
+        type: P2P_WORKFLOW_MSG.DAEMON_HELLO,
+        daemonId: 'server-hello',
+        capabilities: [
+          P2P_WORKFLOW_CAPABILITY_V1,
+          P2P_WORKFLOW_SCRIPT_ARGV_CAPABILITY_V1,
+        ].sort().concat(EXPECTED_STATIC_DAEMON_CAPABILITIES),
+        timelineProtocolCapability: TIMELINE_PROTOCOL_CAPABILITY,
+        timelineProtocolRevision: TIMELINE_PROTOCOL_REVISION,
+        helloEpoch: 2,
+        sentAt: Date.parse('2026-05-09T12:05:00.000Z'),
+        seq: 2,
+      });
 
-    link.disconnect();
+      link.updateP2pWorkflowCapabilities([
+        P2P_WORKFLOW_CAPABILITY_V1,
+        P2P_WORKFLOW_SCRIPT_ARGV_CAPABILITY_V1,
+      ]);
+      expect(instances[0]!.send).toHaveBeenCalledTimes(3);
+    } finally {
+      link.disconnect();
+    }
   });
 });
 
