@@ -102,8 +102,9 @@ describe('ask.question timeline card in ChatView', () => {
     const later = makeAskEvent('cancel-2', questions, '');
     const answer = vi.fn();
     const dismiss = vi.fn();
+    const dismissInline = vi.fn();
     const renderPane = (events: TimelineEvent[], closedQuestions?: ReadonlyMap<string, AskQuestionDisposition>, scope = serverId, preview = false) => (
-      <AskQuestionDismissContext.Provider value={{ serverId, closedQuestions, dismiss }}>
+      <AskQuestionDismissContext.Provider value={{ serverId, closedQuestions, dismiss, dismissInline }}>
         <ChatView key={scope} serverId={scope} sessionId={events.at(-1)?.sessionId} events={events} loading={false} preview={preview} onAskAnswer={answer} />
       </AskQuestionDismissContext.Provider>
     );
@@ -113,10 +114,11 @@ describe('ask.question timeline card in ChatView', () => {
     expect(cancel.getAttribute('type')).toBe('button');
     if (draft) fireEvent.input(screen.getByRole('textbox'), { target: { value: draft } });
     fireEvent.click(cancel);
-    expect(dismiss).toHaveBeenCalledExactlyOnceWith(sessionId, toolUseId, 'cancel-1');
+    expect(dismissInline).toHaveBeenCalledExactlyOnceWith(sessionId, toolUseId, 'cancel-1');
+    expect(dismiss).not.toHaveBeenCalled();
     expect(answer).not.toHaveBeenCalled();
 
-    const dismissed = new Map([[getPendingQuestionKey(sessionId, toolUseId, 'cancel-1'), 'dismissed' as const]]);
+    const dismissed = new Map([[getPendingQuestionKey(sessionId, toolUseId, 'cancel-1'), 'inline_dismissed' as const]]);
     rerender(renderPane([{ ...event }], dismissed));
     expect(screen.queryByTestId('chat-pending-ask-dock')).toBeNull();
     expect(screen.queryByRole('button', { name: 'Cancel' })).toBeNull();
@@ -1502,49 +1504,101 @@ describe('ask.question timeline card option clickability & indicators', () => {
     );
   });
 
-  it('keeps reloaded blocking and nonBlocking dismissed questions as unanswered without Answered badge or pending dock', () => {
+  it('keeps popup-dismissed ("d") blocking and nonBlocking questions interactive in ChatView & dock while keeping inline-cancelled ("i") and answered ("a") closed', () => {
     localStorage.clear();
     const sessionId = 'deck_sub_reopen';
     const serverId = 'srv-reopen';
     const scope = buildAskQuestionDismissScope('user-1', serverId);
 
     const blockingEvent: TimelineEvent = {
-      ...makeAskEvent('ask-reopen-block', [{ question: 'Blocking choice?', options: [{ label: 'A' }] }], 'tu-reopen-block', 1_700_000_010_000),
+      ...makeAskEvent('ask-reopen-block', [{ question: 'Blocking choice?', options: [{ label: 'A' }, { label: 'B' }] }], 'tu-reopen-block', 1_700_000_010_000),
       sessionId,
     };
     const asyncEvent: TimelineEvent = {
-      ...makeAskEvent('ask-reopen-async', [{ question: 'Async choice?', options: [{ label: 'B' }] }], 'tu-reopen-async', 1_700_000_011_000),
+      ...makeAskEvent('ask-reopen-async', [{ question: 'Async choice?', options: [{ label: 'B' }, { label: 'C' }] }], 'tu-reopen-async', 1_700_000_011_000),
       sessionId,
       payload: {
-        ...makeAskEvent('ask-reopen-async', [{ question: 'Async choice?', options: [{ label: 'B' }] }], 'tu-reopen-async', 1_700_000_011_000).payload,
+        ...makeAskEvent('ask-reopen-async', [{ question: 'Async choice?', options: [{ label: 'B' }, { label: 'C' }] }], 'tu-reopen-async', 1_700_000_011_000).payload,
+        nonBlocking: true,
+      },
+    };
+    const inlineClosedEvent: TimelineEvent = {
+      ...makeAskEvent('ask-reopen-inline', [{ question: 'Inline cancelled?', options: [{ label: 'X' }] }], 'tu-reopen-inline', 1_700_000_009_000),
+      sessionId,
+      payload: {
+        ...makeAskEvent('ask-reopen-inline', [{ question: 'Inline cancelled?', options: [{ label: 'X' }] }], 'tu-reopen-inline', 1_700_000_009_000).payload,
         nonBlocking: true,
       },
     };
 
+    // Simulate legacy ['scope', 'key', 'd'] rows in localStorage (popup dismissed from AskQuestionDialog / older builds)
+    // alongside an explicit inline dismissal ('i')
     persistAskQuestionDismissal(scope, getPendingQuestionKey(sessionId, 'tu-reopen-block', 'ask-reopen-block'), 'dismissed');
     persistAskQuestionDismissal(scope, getPendingQuestionKey(sessionId, 'tu-reopen-async', 'ask-reopen-async'), 'dismissed');
+    persistAskQuestionDismissal(scope, getPendingQuestionKey(sessionId, 'tu-reopen-inline', 'ask-reopen-inline'), 'inline_dismissed');
     const rehydrated = loadPersistedAskDismissals(scope);
+    const onAskAnswer = vi.fn(() => true);
 
-    const { container } = render(
-      <AskQuestionDismissContext.Provider value={{ serverId, closedQuestions: rehydrated, onDismissQuestion: vi.fn() }}>
+    const { container, rerender } = render(
+      <AskQuestionDismissContext.Provider value={{ serverId, closedQuestions: rehydrated, dismiss: vi.fn(), dismissInline: vi.fn() }}>
         <ChatView
-          events={[asyncEvent, blockingEvent]}
+          events={[inlineClosedEvent, asyncEvent, blockingEvent]}
           sessionId={sessionId}
           serverId={serverId}
           loading={false}
-          onAskAnswer={vi.fn(() => true)}
+          onAskAnswer={onAskAnswer}
         />
       </AskQuestionDismissContext.Provider>,
     );
 
-    expect(screen.queryByTestId('chat-pending-ask-dock')).toBeNull();
-    expect(screen.queryByRole('button', { name: 'Cancel' })).toBeNull();
+    // Explicitly inline-cancelled card stays compact unanswered
+    const inlineClosedCard = container.querySelector('[data-event-id="ask-reopen-inline"]');
+    expect(inlineClosedCard?.getAttribute('data-ask-state')).toBe('unanswered');
+    expect(inlineClosedCard?.querySelector('.ask-question-compact-badge.is-unanswered')?.textContent).toBe('Question asked');
+
+    // Popup-dismissed ('d') questions remain interactive in both timeline and dock
+    expect(screen.getByTestId('chat-pending-ask-dock')).toBeTruthy();
     for (const id of ['ask-reopen-block', 'ask-reopen-async']) {
-      const card = container.querySelector(`[data-event-id="${id}"]`);
-      expect(card?.getAttribute('data-ask-state')).toBe('unanswered');
-      expect(card?.querySelector('.ask-question-compact-badge.is-unanswered')?.textContent).toBe('Question asked');
-      expect(card?.querySelector('.ask-question-compact-answer')).toBeNull();
+      const card = container.querySelector(`[data-event-id="${id}"]`) as HTMLElement | null;
+      expect(card?.getAttribute('data-ask-state')).toBe('pending');
+      expect(card?.classList.contains('ask-question-timeline-card-interactive')).toBe(true);
+      expect(card?.querySelector('button.ask-btn-submit')).not.toBeNull();
     }
+
+    // Answer the popup-dismissed async card inline and upgrade persisted disposition -> 'answered'
+    const asyncCard = container.querySelector('[data-event-id="ask-reopen-async"]') as HTMLElement;
+    fireEvent.click(asyncCard.querySelectorAll('label.ask-option')[1]!);
+    fireEvent.click(asyncCard.querySelector('button.ask-btn-submit') as HTMLButtonElement);
+    expect(onAskAnswer).toHaveBeenCalledWith('tu-reopen-async', 'C');
+    expect(asyncCard.getAttribute('data-ask-state')).toBe('answered');
+    expect(asyncCard.querySelector('.ask-question-compact-badge')?.textContent).toBe('Answered');
+    expect(asyncCard.querySelector('.ask-question-compact-answer')?.textContent).toBe('C');
+
+    // Answer the popup-dismissed blocking card via dock -> hides dock and marks card answered
+    const dock = screen.getByTestId('chat-pending-ask-dock');
+    fireEvent.click(dock.querySelectorAll('label.ask-option')[0]!);
+    fireEvent.click(dock.querySelector('button.ask-btn-submit') as HTMLButtonElement);
+    expect(onAskAnswer).toHaveBeenCalledWith('tu-reopen-block', 'A');
+    expect(screen.queryByTestId('chat-pending-ask-dock')).toBeNull();
+
+    // When closedQuestions has 'answered', inline card cleanly renders compact non-interactive
+    persistAskQuestionDismissal(scope, getPendingQuestionKey(sessionId, 'tu-reopen-block', 'ask-reopen-block'), 'answered');
+    const upgraded = loadPersistedAskDismissals(scope);
+    expect(upgraded.get(getPendingQuestionKey(sessionId, 'tu-reopen-block', 'ask-reopen-block'))).toBe('answered');
+    rerender(
+      <AskQuestionDismissContext.Provider value={{ serverId, closedQuestions: upgraded, dismiss: vi.fn(), dismissInline: vi.fn() }}>
+        <ChatView
+          events={[inlineClosedEvent, asyncEvent, blockingEvent]}
+          sessionId={sessionId}
+          serverId={serverId}
+          loading={false}
+          onAskAnswer={onAskAnswer}
+        />
+      </AskQuestionDismissContext.Provider>,
+    );
+    const closedBlockCard = container.querySelector('[data-event-id="ask-reopen-block"]');
+    expect(closedBlockCard?.getAttribute('data-ask-state')).toBe('answered');
+    expect(closedBlockCard?.querySelector('button.ask-btn-submit')).toBeNull();
     localStorage.clear();
   });
 

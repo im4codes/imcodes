@@ -95,6 +95,19 @@ describe('getPendingQuestionKey & hasPendingQuestionIdentity', () => {
       expect(loadPersistedAskDismissals(scopeA).get(key)).toBe('answered');
       persistAskQuestionDismissal(scopeA, key, 'dismissed');
       expect(loadPersistedAskDismissals(scopeA).get(key)).toBe('answered');
+      persistAskQuestionDismissal(scopeA, key, 'inline_dismissed');
+      expect(loadPersistedAskDismissals(scopeA).get(key)).toBe('answered');
+
+      // Upgrading from popup-dismissed ('d') to inline_dismissed ('i') sticks, and never downgrades back to 'd'
+      const inlineKey = getPendingQuestionKey('deck_sub_1', 'toolu_inline', 'evt-inline');
+      persistAskQuestionDismissal(scopeA, inlineKey, 'dismissed');
+      expect(loadPersistedAskDismissals(scopeA).get(inlineKey)).toBe('dismissed');
+      persistAskQuestionDismissal(scopeA, inlineKey, 'inline_dismissed');
+      expect(loadPersistedAskDismissals(scopeA).get(inlineKey)).toBe('inline_dismissed');
+      persistAskQuestionDismissal(scopeA, inlineKey, 'dismissed');
+      expect(loadPersistedAskDismissals(scopeA).get(inlineKey)).toBe('inline_dismissed');
+      persistAskQuestionDismissal(scopeA, inlineKey, 'answered');
+      expect(loadPersistedAskDismissals(scopeA).get(inlineKey)).toBe('answered');
     });
 
     it('bounds persisted entries per scope by LRU order up to MAX_PERSISTED_ASK_DISMISSALS', () => {

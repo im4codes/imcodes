@@ -57,12 +57,13 @@ export function shouldDismissBlockingQuestionOnUserMessage(
   return event.ts > referenceTs;
 }
 
-export type AskQuestionDisposition = 'dismissed' | 'answered';
+export type AskQuestionDisposition = 'dismissed' | 'inline_dismissed' | 'answered';
 
 export const AskQuestionDismissContext = createContext<{
   serverId: string;
   closedQuestions: ReadonlyMap<string, AskQuestionDisposition> | undefined;
   dismiss: (sessionName: string, toolUseId: string, eventId: string) => void;
+  dismissInline?: (sessionName: string, toolUseId: string, eventId: string) => void;
 } | null>(null);
 
 /** Canonical per-session composite identity key for pending AskUserQuestion cards. */
@@ -104,7 +105,7 @@ export function shouldDismissPendingQuestion(
   return now - pending.askedAt >= effectiveWaitMs + graceMs;
 }
 
-type PersistedAskEntry = [scope: string, cardKey: string, code: 'd' | 'a'];
+type PersistedAskEntry = [scope: string, cardKey: string, code: 'd' | 'i' | 'a'];
 
 function readStorage(): Storage | null {
   try {
@@ -134,7 +135,7 @@ function readPersistedAskEntries(): PersistedAskEntry[] {
         && item[0].length > 0
         && typeof item[1] === 'string'
         && item[1].length > 0
-        && (item[2] === 'd' || item[2] === 'a')
+        && (item[2] === 'd' || item[2] === 'i' || item[2] === 'a')
       ) {
         out.push([item[0], item[1], item[2]]);
       }
@@ -160,7 +161,7 @@ export function loadPersistedAskDismissals(scope: string | null | undefined): Ma
   if (!scope) return result;
   for (const [entryScope, cardKey, code] of readPersistedAskEntries()) {
     if (entryScope === scope) {
-      result.set(cardKey, code === 'a' ? 'answered' : 'dismissed');
+      result.set(cardKey, code === 'a' ? 'answered' : code === 'i' ? 'inline_dismissed' : 'dismissed');
     }
   }
   return result;
@@ -174,7 +175,7 @@ export function persistAskQuestionDismissal(
 ): boolean {
   if (!scope || !cardKey) return false;
   const entries = readPersistedAskEntries();
-  let previousCode: 'd' | 'a' | undefined;
+  let previousCode: 'd' | 'i' | 'a' | undefined;
   const remaining: PersistedAskEntry[] = [];
   for (const entry of entries) {
     if (entry[0] === scope && entry[1] === cardKey) {
@@ -183,7 +184,11 @@ export function persistAskQuestionDismissal(
       remaining.push(entry);
     }
   }
-  const nextCode: 'd' | 'a' = previousCode === 'a' || disposition === 'answered' ? 'a' : 'd';
+  const nextCode: 'd' | 'i' | 'a' = previousCode === 'a' || disposition === 'answered'
+    ? 'a'
+    : previousCode === 'i' || disposition === 'inline_dismissed'
+      ? 'i'
+      : 'd';
   remaining.push([scope, cardKey, nextCode]);
   const cap = Math.max(1, Math.floor(maxEntries));
   const bounded = remaining.length > cap ? remaining.slice(-cap) : remaining;

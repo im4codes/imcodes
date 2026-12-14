@@ -694,14 +694,10 @@ export function AskQuestionDialog(props: Props) {
     [items],
   );
   const deckPager = useHorizontalPager(deckItemKeys, 'deck');
-  const dismissActive = () => {
-    (items[deckPager.activeIndex] ?? items[0])?.onDismiss();
-  };
 
   return (
     <div
       class={`ask-dialog-overlay${isMultiCards ? ' has-multi-cards' : ''}`}
-      onClick={(e) => { if (e.target === e.currentTarget) dismissActive(); }}
     >
       <div class={isMultiCards ? 'ask-dialog-deck is-multi-cards' : 'ask-dialog-deck-single'}>
         {isMultiCards && (
@@ -724,7 +720,6 @@ export function AskQuestionDialog(props: Props) {
           ref={isMultiCards ? deckPager.trackRef : undefined}
           data-active-index={isMultiCards ? deckPager.activeIndex : undefined}
           onScroll={isMultiCards ? deckPager.handleTrackScroll : undefined}
-          onClick={isMultiCards ? ((e) => { if (e.target === e.currentTarget) dismissActive(); }) : undefined}
         >
           {items.map((item) => {
             const cardKey = getPendingQuestionKey(item.pending.sessionName, item.pending.toolUseId, item.pending.eventId);

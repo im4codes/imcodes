@@ -702,8 +702,15 @@ describe('AskQuestionDialog', () => {
       target: { value: 'card-1-kept' },
     });
 
-    // Click backdrop dismiss while activeIndex === 1 -> dismisses ONLY card 2
+    // Clicking empty overlay or deck track must NOT dismiss any card
     fireEvent.click(container.querySelector('.ask-dialog-overlay')!);
+    fireEvent.click(container.querySelector('.ask-deck-track')!);
+    expect(dismiss1).not.toHaveBeenCalled();
+    expect(dismiss2).not.toHaveBeenCalled();
+
+    // Explicit Cancel button on card 2 dismisses ONLY card 2
+    const card2El = container.querySelector('.ask-dialog[data-tool-use-id="tu-card-2"]')!;
+    fireEvent.click(card2El.querySelector('button.ask-btn-cancel') as HTMLButtonElement);
     expect(dismiss2).toHaveBeenCalledTimes(1);
     expect(dismiss1).not.toHaveBeenCalled();
 
@@ -804,5 +811,26 @@ describe('AskQuestionDialog', () => {
     fireEvent.click(r2);
     expect(r1.checked).toBe(true);
     expect(r2.checked).toBe(true);
+  });
+
+  it('never closes single-card AskQuestionDialog on backdrop click or Escape, only on explicit Cancel', () => {
+    const onDismiss = vi.fn();
+    const { container } = render(
+      <AskQuestionDialog pending={makePending()} onDismiss={onDismiss} onSubmit={vi.fn()} />,
+    );
+
+    const overlay = container.querySelector('.ask-dialog-overlay') as HTMLElement;
+    const track = container.querySelector('.ask-deck-single-track') as HTMLElement;
+    expect(overlay).not.toBeNull();
+    expect(track).not.toBeNull();
+
+    fireEvent.click(overlay);
+    fireEvent.click(track);
+    fireEvent.keyDown(overlay, { key: 'Escape' });
+    fireEvent.keyDown(document, { key: 'Escape' });
+    expect(onDismiss).not.toHaveBeenCalled();
+
+    fireEvent.click(container.querySelector('button.ask-btn-cancel') as HTMLButtonElement);
+    expect(onDismiss).toHaveBeenCalledTimes(1);
   });
 });

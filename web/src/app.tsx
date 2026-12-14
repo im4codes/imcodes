@@ -9734,6 +9734,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       if (!key) continue;
       const previous = workingMap?.get(key);
       if (previous === disposition || previous === 'answered') continue;
+      if (previous === 'inline_dismissed' && disposition === 'dismissed') continue;
       if (!changed) workingMap = new Map(workingMap);
       (workingMap as Map<string, AskQuestionDisposition>).set(key, disposition);
       if (scope && !isIncognito) {
@@ -10616,6 +10617,11 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     dismiss: (sessionName: string, toolUseId: string, eventId: string) => {
       if (selectedServerIdRef.current === selectedServerId) {
         dismissPendingQuestionCard(sessionName, toolUseId, eventId);
+      }
+    },
+    dismissInline: (sessionName: string, toolUseId: string, eventId: string) => {
+      if (selectedServerIdRef.current === selectedServerId) {
+        dismissPendingQuestionCard(sessionName, toolUseId, eventId, 'inline_dismissed');
       }
     },
   } : null, [selectedServerId, closedQuestions, dismissPendingQuestionCard]);

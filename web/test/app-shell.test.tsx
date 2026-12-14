@@ -9918,6 +9918,73 @@ describe('App shell', () => {
       expect(screen.queryByTestId('ask-question-dialog')).toBeNull();
     }, 20_000);
 
+    it('keeps inline ChatView ask card interactive and upgrades persisted "d" to "a" after AskQuestionDialog Cancel + reconcile', async () => {
+      inlineAskChatView = (await import('../src/components/ChatView.js')).ChatView;
+      apiFetchMock.mockImplementation(async (path: string) => {
+        if (path === '/api/auth/user/me') return { id: 'user-1' };
+        if (path === '/api/server') return serverList();
+        if (path === '/api/server/srv-1/sessions') return sessionList();
+        if (path.startsWith('/api/watch/sessions')) return { sessions: [] };
+        return {};
+      });
+      localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+      localStorage.setItem('rcc_server', 'srv-1');
+      localStorage.setItem('rcc_session', 'deck_alpha_brain');
+      // Start in terminal viewMode so live ask.question opens AskQuestionDialog
+      localStorage.setItem('rcc_viewModes', JSON.stringify({ deck_alpha_brain: 'terminal' }));
+
+      const { App } = await importApp();
+      render(<App />);
+      expect(await screen.findByTestId('session-pane-deck_alpha_brain')).toBeTruthy();
+      const ws = await getActiveWsClient();
+      ws.askAnswer.mockReturnValue({ ok: true, commandId: 'cmd-after-popup-dismiss' });
+
+      const askEvent = {
+        eventId: 'evt-alpha-inline-a',
+        ts: Date.now(),
+        sessionId: 'deck_alpha_brain',
+        type: 'ask.question',
+        payload: { toolUseId: '', waitMs: 60_000, questions: [{ question: 'Fixture question?' }] },
+      };
+
+      await act(async () => {
+        ws.emit({ type: 'timeline.event', event: askEvent });
+      });
+      expect(await screen.findByTestId('ask-question-dialog')).toBeTruthy();
+
+      // Dismiss popup dialog -> closes dialog and persists 'd', never re-popping on reconcile
+      fireEvent.click(screen.getByText('ask-dismiss'));
+      await waitFor(() => expect(screen.queryByTestId('ask-question-dialog')).toBeNull());
+      expect(localStorage.getItem('imcodes_ask_question_closed_v1')).toContain('"d"');
+
+      mockReconcileHistoryEvents = [{
+        eventId: 'evt-alpha-inline-a',
+        ts: askEvent.ts,
+        sessionId: 'deck_alpha_brain',
+        type: 'ask.question',
+        payload: askEvent.payload,
+      }];
+      await act(async () => {
+        fireEvent.click(screen.getByText('pane-reconcile-events-deck_alpha_brain'));
+        fireEvent.click(screen.getByText('pane-pending-events-deck_alpha_brain'));
+      });
+      expect(screen.queryByTestId('ask-question-dialog')).toBeNull();
+
+      // Inline ChatView card + dock stay interactive despite persisted 'd'
+      const inlinePane = screen.getByTestId('inline-ask-deck_alpha_brain');
+      expect(within(inlinePane).getByTestId('chat-pending-ask-dock')).toBeTruthy();
+      const timelineCard = inlinePane.querySelector('[data-event-id="evt-alpha-inline-a"]') as HTMLElement;
+      expect(timelineCard.getAttribute('data-ask-state')).toBe('pending');
+      fireEvent.input(within(inlinePane).getByRole('textbox'), { target: { value: 'answered after popup cancel' } });
+      fireEvent.click(within(inlinePane).getByRole('button', { name: 'askQuestion.answer' }));
+
+      expect(ws.askAnswer).toHaveBeenCalledWith('deck_alpha_brain', 'answered after popup cancel', { toolUseId: '' });
+      const stored = localStorage.getItem('imcodes_ask_question_closed_v1') ?? '';
+      expect(stored).toContain('evt-alpha-inline-a');
+      expect(stored).toContain('"a"');
+      expect(stored).not.toContain('"d"');
+    }, 20_000);
+
     it('reconciles stale cached history without pruning un-arrived live WS ask.questions, and honors chat viewMode override when defaultViewMode is terminal', async () => {
       apiFetchMock.mockImplementation(async (path: string) => {
         if (path === '/api/auth/user/me') return { id: 'user-1' };

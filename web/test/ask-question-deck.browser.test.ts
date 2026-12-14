@@ -41,7 +41,7 @@ describe('ask.question multi-card deck & multi-question layout + mobile touch sw
 
           window.__mountDeckFixtures = () => {
             const root = document.getElementById('root');
-            const makeMultiCard = (sessionName, toolUseId, title) => ({
+            const makeMultiCard = (sessionName, toolUseId, title, onDismiss = () => {}) => ({
               pending: {
                 sessionName,
                 toolUseId,
@@ -72,10 +72,10 @@ describe('ask.question multi-card deck & multi-question layout + mobile touch sw
               sourceLabel: title,
               sourceKind: 'tab',
               onSubmit: () => {},
-              onDismiss: () => {},
+              onDismiss,
             });
 
-            const makeSingleCard = (sessionName, toolUseId, title) => ({
+            const makeSingleCard = (sessionName, toolUseId, title, onDismiss = () => {}) => ({
               pending: {
                 sessionName,
                 toolUseId,
@@ -94,18 +94,22 @@ describe('ask.question multi-card deck & multi-question layout + mobile touch sw
               sourceLabel: title,
               sourceKind: 'subsession',
               onSubmit: () => {},
-              onDismiss: () => {},
+              onDismiss,
             });
 
             const App = () => {
+              const dismissCard = (sessionName, toolUseId) => {
+                window.__dismissedCards = [...(window.__dismissedCards || []), sessionName + ':' + toolUseId];
+                setCards((prev) => prev.filter((c) => !(c.pending.sessionName === sessionName && c.pending.toolUseId === toolUseId)));
+              };
               const [cards, setCards] = useState([
-                makeSingleCard('deck_alpha_brain', 'tu-shared', 'Session A'),
-                makeMultiCard('deck_beta_brain', 'tu-shared', 'Session B'),
+                makeSingleCard('deck_alpha_brain', 'tu-shared', 'Session A', () => dismissCard('deck_alpha_brain', 'tu-shared')),
+                makeMultiCard('deck_beta_brain', 'tu-shared', 'Session B', () => dismissCard('deck_beta_brain', 'tu-shared')),
               ]);
               window.__appendThirdCard = () => {
                 setCards((prev) => [
                   ...prev,
-                  makeSingleCard('deck_gamma_brain', 'tu-gamma', 'Session C'),
+                  makeSingleCard('deck_gamma_brain', 'tu-gamma', 'Session C', () => dismissCard('deck_gamma_brain', 'tu-gamma')),
                 ]);
               };
               const timelineEvents = [{
@@ -200,6 +204,23 @@ describe('ask.question multi-card deck & multi-question layout + mobile touch sw
       expect(desktopLayout.tl2Left).toBeGreaterThan(desktopLayout.tl1Left + 100);
       expect(Math.abs(desktopLayout.tl2Top - desktopLayout.tl1Top)).toBeLessThan(8);
       expect(desktopLayout.deckPagerDisplay).toBe('none');
+
+      // Clicking empty .ask-dialog-overlay, gap in .ask-deck-track, or pressing Escape must NOT dismiss
+      await desktopPage.mouse.click(10, 10);
+      const gapX = Math.round((desktopLayout.card1Right + desktopLayout.card2Left) / 2);
+      await desktopPage.mouse.click(gapX, 400);
+      await desktopPage.keyboard.press('Escape');
+      expect(await desktopPage.evaluate(() => ({
+        dismissed: (window as unknown as { __dismissedCards?: string[] }).__dismissedCards ?? [],
+        count: document.querySelectorAll('.ask-deck-track > .ask-dialog').length,
+      }))).toEqual({ dismissed: [], count: 2 });
+
+      // Explicit Cancel button on card 1 dismisses ONLY card 1, leaving card 2 open
+      await desktopPage.locator('.ask-deck-track > .ask-dialog').first().locator('button.ask-btn-cancel').click();
+      expect(await desktopPage.evaluate(() => ({
+        dismissed: (window as unknown as { __dismissedCards?: string[] }).__dismissedCards ?? [],
+        count: document.querySelectorAll('.ask-dialog').length,
+      }))).toEqual({ dismissed: ['deck_alpha_brain:tu-shared'], count: 1 });
       await desktopPage.close();
 
       // 2. Mobile touch (390x844): CDP touch swipe from card body text + live background append sync
