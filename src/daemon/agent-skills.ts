@@ -29,6 +29,9 @@ import { resolveNpmCliJs } from '../util/node-datachannel-repair.mjs';
 import { getSkillRegistryManagementSnapshot } from '../context/skill-registry.js';
 import { assertSafeRegistryPayloadPathSync } from '../context/managed-skill-path.js';
 import type { SkillLayer } from '../../shared/skill-store.js';
+import { INSTALLER_MIRROR_NPM_REGISTRY } from '../../shared/installer-contract.js';
+import { readEnvCaseInsensitive } from '../node/cli-install-helpers.js';
+import { runAgentSkillsNative, type HostLookupFn } from './agent-skills-native.js';
 
 /** A SKILL.md larger than this is not read for its description. */
 const MAX_SKILL_FILE_BYTES = 256 * 1024;
@@ -454,56 +457,120 @@ function tail(text: string): string {
   return clean.length > AGENT_SKILLS_LIMITS.OUTPUT_CHARS ? clean.slice(-AGENT_SKILLS_LIMITS.OUTPUT_CHARS) : clean;
 }
 
+export interface AgentSkillsCliRunnerOptions {
+  resolveNpmCli?: typeof resolveNpmCliJs;
+  spawnImpl?: typeof spawn;
+  env?: NodeJS.ProcessEnv;
+  mirrorRegistry?: string;
+}
+
+function stripRegistryEnvKeys(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const out: NodeJS.ProcessEnv = {};
+  for (const [key, value] of Object.entries(env)) {
+    if (key.toLowerCase() === 'npm_config_registry') continue;
+    out[key] = value;
+  }
+  return out;
+}
+
+function runNpmSkillsOnce(
+  npmCli: string,
+  args: readonly string[],
+  env: NodeJS.ProcessEnv,
+  spawnFn: typeof spawn,
+): Promise<{ ok: boolean; output: string; error?: AgentSkillsError }> {
+  return new Promise((resolveRun) => {
+    const child = spawnFn(process.execPath, [npmCli, 'exec', '--yes', AGENT_SKILLS_CLI_PACKAGE, '--', ...args], {
+      cwd: homedir(),
+      env: { ...env, CI: '1', NO_COLOR: '1', FORCE_COLOR: '0', DO_NOT_TRACK: '1', npm_config_update_notifier: 'false', npm_config_fund: 'false' },
+      stdio: ['ignore', 'pipe', 'pipe'],
+      windowsHide: true,
+      shell: false,
+    });
+    let output = '';
+    const append = (chunk: Buffer) => {
+      output += chunk.toString('utf8');
+      if (output.length > AGENT_SKILLS_LIMITS.OUTPUT_CHARS * 4) output = output.slice(-AGENT_SKILLS_LIMITS.OUTPUT_CHARS * 2);
+    };
+    child.stdout?.on('data', append);
+    child.stderr?.on('data', append);
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      child.kill('SIGKILL');
+    }, AGENT_SKILLS_LIMITS.RUN_TIMEOUT_MS);
+    timer.unref?.();
+    child.once('error', () => {
+      clearTimeout(timer);
+      resolveRun({ ok: false, output: tail(output), error: AGENT_SKILLS_ERROR.CLI_UNAVAILABLE });
+    });
+    child.once('close', (code) => {
+      clearTimeout(timer);
+      if (timedOut) resolveRun({ ok: false, output: tail(output), error: AGENT_SKILLS_ERROR.TIMEOUT });
+      else if (code === 0) resolveRun({ ok: true, output: tail(output) });
+      else resolveRun({ ok: false, output: tail(output), error: AGENT_SKILLS_ERROR.CLI_FAILED });
+    });
+  });
+}
+
+/**
+ * Create an npm CLI fallback runner (`npm exec --yes skills@<pinned> -- ...`).
+ * When no explicit `npm_config_registry` is configured and the first attempt fails,
+ * retries once against the Tencent npm mirror without overwriting explicit user registries.
+ */
+export function createAgentSkillsCliRunner(options: AgentSkillsCliRunnerOptions = {}): AgentSkillsCliRunner {
+  const resolveNpm = options.resolveNpmCli ?? resolveNpmCliJs;
+  const spawnFn = options.spawnImpl ?? spawn;
+  const mirrorRegistry = options.mirrorRegistry ?? INSTALLER_MIRROR_NPM_REGISTRY;
+
+  return async (args) => {
+    const npmCli = resolveNpm(undefined);
+    if (!npmCli) {
+      return { ok: false, output: '', error: AGENT_SKILLS_ERROR.CLI_UNAVAILABLE };
+    }
+    const baseEnv = options.env ?? process.env;
+    const first = await runNpmSkillsOnce(npmCli, args, baseEnv, spawnFn);
+    if (first.ok || first.error === AGENT_SKILLS_ERROR.CLI_UNAVAILABLE) {
+      return first;
+    }
+    const explicitRegistry = readEnvCaseInsensitive(baseEnv, 'npm_config_registry')?.trim();
+    if (explicitRegistry) {
+      return first;
+    }
+    const mirrorEnv = {
+      ...stripRegistryEnvKeys(baseEnv),
+      npm_config_registry: mirrorRegistry,
+    };
+    const retry = await runNpmSkillsOnce(npmCli, args, mirrorEnv, spawnFn);
+    if (retry.ok) return retry;
+    const mergedOutput = tail([first.output, retry.output].filter(Boolean).join('\n'));
+    return {
+      ok: false,
+      output: mergedOutput,
+      error: retry.error ?? first.error ?? AGENT_SKILLS_ERROR.CLI_FAILED,
+    };
+  };
+}
+
 /**
  * Run `npm exec --yes skills@<pinned> -- ...` through this daemon's own Node.js
  * and npm: no shell anywhere (on Windows `npx` is a `.cmd`, which would need
  * one), and no dependency on what happens to be first on PATH.
  */
-export const runAgentSkillsCli: AgentSkillsCliRunner = (args) => new Promise((resolve) => {
-  const npmCli = resolveNpmCliJs(undefined);
-  if (!npmCli) {
-    resolve({ ok: false, output: '', error: AGENT_SKILLS_ERROR.CLI_UNAVAILABLE });
-    return;
-  }
-  const child = spawn(process.execPath, [npmCli, 'exec', '--yes', AGENT_SKILLS_CLI_PACKAGE, '--', ...args], {
-    cwd: homedir(),
-    env: { ...process.env, CI: '1', NO_COLOR: '1', FORCE_COLOR: '0', DO_NOT_TRACK: '1', npm_config_update_notifier: 'false', npm_config_fund: 'false' },
-    stdio: ['ignore', 'pipe', 'pipe'],
-    windowsHide: true,
-    shell: false,
-  });
-  let output = '';
-  const append = (chunk: Buffer) => {
-    output += chunk.toString('utf8');
-    if (output.length > AGENT_SKILLS_LIMITS.OUTPUT_CHARS * 4) output = output.slice(-AGENT_SKILLS_LIMITS.OUTPUT_CHARS * 2);
-  };
-  child.stdout?.on('data', append);
-  child.stderr?.on('data', append);
-  let timedOut = false;
-  const timer = setTimeout(() => {
-    timedOut = true;
-    child.kill('SIGKILL');
-  }, AGENT_SKILLS_LIMITS.RUN_TIMEOUT_MS);
-  timer.unref?.();
-  child.once('error', () => {
-    clearTimeout(timer);
-    resolve({ ok: false, output: tail(output), error: AGENT_SKILLS_ERROR.CLI_UNAVAILABLE });
-  });
-  child.once('close', (code) => {
-    clearTimeout(timer);
-    if (timedOut) resolve({ ok: false, output: tail(output), error: AGENT_SKILLS_ERROR.TIMEOUT });
-    else if (code === 0) resolve({ ok: true, output: tail(output) });
-    else resolve({ ok: false, output: tail(output), error: AGENT_SKILLS_ERROR.CLI_FAILED });
-  });
-});
+export const runAgentSkillsCli: AgentSkillsCliRunner = createAgentSkillsCliRunner();
 
 /**
- * One add, update or remove at a time on a machine: two CLIs rewriting the same
- * directory and lock file would leave either one's result half applied.
+ * One add, update or remove at a time on a machine: two installers rewriting the
+ * same directory and lock file would leave either one's result half applied.
  */
 export function createAgentSkillsRunner(options: {
   homeDir?: string;
   runCli?: AgentSkillsCliRunner;
+  runNative?: typeof runAgentSkillsNative;
+  env?: NodeJS.ProcessEnv;
+  fetchImpl?: typeof fetch;
+  lookupHost?: HostLookupFn;
+  preferNative?: boolean;
 } = {}) {
   let running = false;
   return async (request: Omit<AgentSkillsRunRequest, 'type' | 'requestId'>): Promise<{
@@ -517,7 +584,33 @@ export function createAgentSkillsRunner(options: {
     }
     running = true;
     try {
-      const result = await (options.runCli ?? runAgentSkillsCli)(agentSkillsCliArguments(request));
+      const useCliDirectly = Boolean(options.runCli) && !options.runNative && !options.preferNative;
+      let result: { ok: boolean; output: string; error?: AgentSkillsError };
+      if (useCliDirectly) {
+        result = await options.runCli!(agentSkillsCliArguments(request));
+      } else {
+        const nativeRunner = options.runNative ?? runAgentSkillsNative;
+        const nativeRes = await nativeRunner(request, {
+          homeDir: options.homeDir,
+          env: options.env,
+          fetchImpl: options.fetchImpl,
+          lookupHost: options.lookupHost,
+        });
+        if (nativeRes.fallbackToCli) {
+          const cliRequest = nativeRes.fallbackNames && nativeRes.fallbackNames.length > 0 && request.action === AGENT_SKILLS_ACTION.UPDATE
+            ? { action: AGENT_SKILLS_ACTION.UPDATE, names: nativeRes.fallbackNames }
+            : request;
+          const cliRes = await (options.runCli ?? runAgentSkillsCli)(agentSkillsCliArguments(cliRequest));
+          const combinedOut = [nativeRes.output, cliRes.output].filter(Boolean).join('\n');
+          result = {
+            ok: cliRes.ok,
+            output: tail(combinedOut),
+            ...(cliRes.error ? { error: cliRes.error } : {}),
+          };
+        } else {
+          result = nativeRes;
+        }
+      }
       return {
         ok: result.ok,
         ...(result.error ? { error: result.error } : {}),

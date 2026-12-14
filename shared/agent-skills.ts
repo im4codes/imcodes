@@ -103,6 +103,20 @@ export const AGENT_SKILLS_LIMITS = {
   RUN_TIMEOUT_MS: 5 * 60_000,
 } as const;
 
+/** Environment variable optionally naming an HTTPS GitHub archive mirror base URL. */
+export const AGENT_SKILLS_GITHUB_ARCHIVE_MIRROR_ENV = 'IMCODES_GITHUB_ARCHIVE_MIRROR' as const;
+
+/** Resource and safety bounds for the pure-Node native skills archive installer. */
+export const AGENT_SKILLS_ARCHIVE_LIMITS = {
+  MAX_DOWNLOAD_BYTES: 25 * 1024 * 1024,
+  MAX_UNCOMPRESSED_BYTES: 50 * 1024 * 1024,
+  MAX_FILES: 500,
+  MAX_DIRECTORIES: 2000,
+  MAX_TAR_METADATA_BYTES: 1024 * 1024,
+  MAX_REDIRECT_HOPS: 5,
+  LOCK_VERSION: 3,
+} as const;
+
 export interface AgentSkillEntry {
   /** The skill's directory name, which is also the name the CLI removes it by. */
   name: string;
