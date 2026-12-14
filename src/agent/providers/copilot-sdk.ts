@@ -1540,6 +1540,10 @@ export class CopilotSdkProvider implements TransportProvider, InteractiveQuestio
   private async rotatePoisonedSession(state: CopilotSessionState): Promise<void> {
     if (state.rotationInProgress || this.poisonedSessionIds.has(state.sessionId)) return;
     state.rotationInProgress = true;
+    const expectedGeneration = state.generation;
+    const ownsRoute = (): boolean =>
+      this.sessions.get(state.routeId) === state
+      && state.generation === expectedGeneration;
     this.settleActiveTurnReady(state, false);
     this.questions.release(state.routeId);
     this.pendingQuestionChoices.delete(state.routeId);
@@ -1570,6 +1574,14 @@ export class CopilotSdkProvider implements TransportProvider, InteractiveQuestio
         effort: state.effort,
         rejectOnAnyRefusal: false,
       });
+      if (!ownsRoute()) {
+        // Route was closed or replaced (e.g. concurrent `fresh: true`) while rotation was in flight.
+        const current = this.sessions.get(state.routeId);
+        if (freshSession.sessionId !== current?.sessionId) {
+          try { await freshSession.disconnect?.(); } catch {}
+        }
+        return;
+      }
       state.session = freshSession;
       state.sessionId = freshSession.sessionId;
       state.permissionMode = verified.permissionMode;
@@ -1595,9 +1607,11 @@ export class CopilotSdkProvider implements TransportProvider, InteractiveQuestio
         ...(state.effort ? { effort: state.effort } : {}),
       });
     } catch (err) {
-      this.sessions.delete(state.routeId);
-      try { await oldSession.disconnect?.(); } catch {}
-      try { await this.assertConnected().deleteSession(oldSessionId); } catch {}
+      if (ownsRoute()) {
+        // Drop only the failed route if we still own it; preserve persisted SDK history (`deleteSession`) on failure.
+        this.sessions.delete(state.routeId);
+        try { await oldSession.disconnect?.(); } catch {}
+      }
       throw err;
     } finally {
       state.rotationInProgress = false;
@@ -1747,6 +1761,7 @@ export class CopilotSdkProvider implements TransportProvider, InteractiveQuestio
     this.settleActiveTurnReady(state, false);
     const oldSessionId = state.sessionId;
     const oldSession = state.session;
+    const expectedGeneration = state.generation;
     const { session: resumed, verified, refusalError } = await this.openVerifiedSdkSession({
       sessionConfig: {
         sessionKey: state.routeId,
@@ -1766,6 +1781,13 @@ export class CopilotSdkProvider implements TransportProvider, InteractiveQuestio
       oldSessionId,
       rejectOnAnyRefusal: true,
     });
+    if (this.sessions.get(state.routeId) !== state || state.generation !== expectedGeneration) {
+      const current = this.sessions.get(state.routeId);
+      if (resumed.sessionId !== current?.sessionId) {
+        try { await resumed.disconnect?.(); } catch {}
+      }
+      return;
+    }
     if (refusalError) {
       const retainedPosture = resolveCopilotPermissionPosture(
         this.config as Record<string, unknown> | null,

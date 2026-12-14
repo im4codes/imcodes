@@ -745,9 +745,10 @@ describe('CopilotSdkProvider streaming accumulator', () => {
   });
 
   it('verifies permissionModeResult on cancel-driven rotation and uses config.settings on fresh: true', async () => {
-    const createOutcomes: Array<Record<string, any>> = [];
+    const createOutcomes: Array<Record<string, any> | (() => Promise<Record<string, any>>)> = [];
     const configs: Array<Record<string, any>> = [];
     const handlers = new Map<string, (ev: Record<string, any>) => void>();
+    const deletedSessionIds: string[] = [];
 
     class RotationClient {
       start = vi.fn().mockResolvedValue(undefined);
@@ -757,11 +758,15 @@ describe('CopilotSdkProvider streaming accumulator', () => {
       listModels = vi.fn().mockResolvedValue([]);
       createSession = vi.fn().mockImplementation(async (cfg: Record<string, any>) => {
         configs.push(cfg);
-        return createOutcomes.shift();
+        const next = createOutcomes.shift();
+        if (typeof next === 'function') return next();
+        return next;
       });
       resumeSession = vi.fn();
       listSessions = vi.fn().mockResolvedValue([]);
-      deleteSession = vi.fn().mockResolvedValue(undefined);
+      deleteSession = vi.fn().mockImplementation(async (sessionId: string) => {
+        deletedSessionIds.push(sessionId);
+      });
     }
 
     const makeSess = (sessionId: string, permissionModeResult?: Record<string, any>) => ({
@@ -812,7 +817,7 @@ describe('CopilotSdkProvider streaming accumulator', () => {
     await provider.respondApproval('r-rot-restrict', approvals[0].req.id, true);
     await expect(rotatedManualPerm).resolves.toEqual({ kind: 'approved' });
 
-    // 3. Rotation when explicit manual mode is refused (stuck allow-all) -> rejects, disconnects rotated session, drops route
+    // 3. Rotation when explicit manual mode is refused (stuck allow-all) -> rejects, disconnects rotated session, drops route, preserves old persisted history
     const badRotated = makeSess('rot-b2', { success: false, mode: 'allow-all', reason: 'managed_policy' });
     createOutcomes.push(makeSess('rot-b1', { success: true, mode: 'manual' }));
     createOutcomes.push(badRotated);
@@ -825,6 +830,7 @@ describe('CopilotSdkProvider streaming accumulator', () => {
     handlers.get('rot-b1')!({ type: 'session.background_tasks_changed', data: { activeCount: 1 } });
     await expect(provider.cancel('r-rot-refuse-manual')).rejects.toMatchObject({ code: 'CONFIG_ERROR' });
     expect(badRotated.disconnect).toHaveBeenCalledTimes(1);
+    expect(deletedSessionIds).not.toContain('rot-b1');
     // Dropped route can be cleanly recreated
     await provider.createSession({
       sessionKey: 'r-rot-refuse-manual',
@@ -832,14 +838,82 @@ describe('CopilotSdkProvider streaming accumulator', () => {
       settings: { dangerouslySkipPermissions: false },
     });
 
-    // 4. Rotation succeeding in allow-all continues auto-approving
+    // 4. Rotation succeeding in allow-all continues auto-approving and deletes superseded old session
     createOutcomes.push(makeSess('rot-c1', { success: true, mode: 'allow-all' }));
     createOutcomes.push(makeSess('rot-c2', { success: true, mode: 'allow-all' }));
     await provider.createSession({ sessionKey: 'r-rot-allow', cwd: '/tmp/project' });
     handlers.get('rot-c1')!({ type: 'session.background_tasks_changed', data: { activeCount: 1 } });
     await provider.cancel('r-rot-allow');
+    expect(deletedSessionIds).toContain('rot-c1');
     await expect(configs[configs.length - 1].permissions.onRequest({ kind: 'shell', toolCallId: 'r2', command: 'pwd' }))
       .resolves.toEqual({ kind: 'approved' });
+
+    // 5. Ordinary rotation createSdkSession failure must NOT delete old persisted history
+    createOutcomes.push(makeSess('rot-d1', { success: true, mode: 'allow-all' }));
+    createOutcomes.push(async () => {
+      throw new Error('transient create failure');
+    });
+    createOutcomes.push(makeSess('rot-d2', { success: true, mode: 'allow-all' }));
+    await provider.createSession({ sessionKey: 'r-rot-create-fail', cwd: '/tmp/project' });
+    handlers.get('rot-d1')!({ type: 'session.background_tasks_changed', data: { activeCount: 1 } });
+    await expect(provider.cancel('r-rot-create-fail')).rejects.toThrow('transient create failure');
+    expect(deletedSessionIds).not.toContain('rot-d1');
+    await expect(provider.restoreSession('rot-d1')).resolves.toBe(false);
+    await provider.createSession({ sessionKey: 'r-rot-create-fail', cwd: '/tmp/project' });
+
+    // 6. Late rotation failure after concurrent fresh: true rebuild must NOT delete new route or old history
+    let rejectLateRot!: (err: Error) => void;
+    let enteredLateRot!: () => void;
+    const lateRotStarted = new Promise<void>((r) => { enteredLateRot = r; });
+    const freshE2 = makeSess('fresh-e2', { success: true, mode: 'allow-all' });
+    createOutcomes.push(makeSess('rot-e1', { success: true, mode: 'allow-all' }));
+    createOutcomes.push(() => new Promise((_resolve, reject) => {
+      rejectLateRot = reject;
+      enteredLateRot();
+    }));
+    createOutcomes.push(freshE2);
+    await provider.createSession({ sessionKey: 'r-rot-race-fail', cwd: '/tmp/project' });
+    handlers.get('rot-e1')!({ type: 'session.background_tasks_changed', data: { activeCount: 1 } });
+    const cancelRaceFail = provider.cancel('r-rot-race-fail');
+    await lateRotStarted;
+    await provider.createSession({ sessionKey: 'r-rot-race-fail', cwd: '/tmp/project', fresh: true });
+    rejectLateRot(new Error('late create failure'));
+    await expect(cancelRaceFail).rejects.toThrow('late create failure');
+    expect(deletedSessionIds).not.toContain('rot-e1');
+    expect(deletedSessionIds).not.toContain('fresh-e2');
+    const raceComps: string[] = [];
+    provider.onComplete((sid, msg) => {
+      if (sid === 'r-rot-race-fail') raceComps.push(msg.content);
+    });
+    await provider.send('r-rot-race-fail', 'still works after late failure');
+    expect(freshE2.send).toHaveBeenCalledTimes(1);
+    handlers.get('fresh-e2')!({ type: 'assistant.message', data: { messageId: 'm-e2', content: 'e2-ok' } });
+    handlers.get('fresh-e2')!({ type: 'session.idle', data: {} });
+    await vi.waitFor(() => expect(raceComps).toContain('e2-ok'), { timeout: 500 });
+
+    // 7. Late rotation success after concurrent fresh: true rebuild discards superseded session and leaves new route intact
+    let resolveLateRot!: (sess: Record<string, any>) => void;
+    let enteredLateSuccess!: () => void;
+    const lateRotSuccessStarted = new Promise<void>((r) => { enteredLateSuccess = r; });
+    const lateF2 = makeSess('late-f2', { success: true, mode: 'allow-all' });
+    const freshF2 = makeSess('fresh-f2', { success: true, mode: 'allow-all' });
+    createOutcomes.push(makeSess('rot-f1', { success: true, mode: 'allow-all' }));
+    createOutcomes.push(() => new Promise((resolve) => {
+      resolveLateRot = resolve;
+      enteredLateSuccess();
+    }));
+    createOutcomes.push(freshF2);
+    await provider.createSession({ sessionKey: 'r-rot-race-ok', cwd: '/tmp/project' });
+    handlers.get('rot-f1')!({ type: 'session.background_tasks_changed', data: { activeCount: 1 } });
+    const cancelRaceOk = provider.cancel('r-rot-race-ok');
+    await lateRotSuccessStarted;
+    await provider.createSession({ sessionKey: 'r-rot-race-ok', cwd: '/tmp/project', fresh: true });
+    resolveLateRot(lateF2);
+    await cancelRaceOk;
+    expect(lateF2.disconnect).toHaveBeenCalledTimes(1);
+    expect(deletedSessionIds).not.toContain('fresh-f2');
+    await provider.send('r-rot-race-ok', 'still works after late success');
+    expect(freshF2.send).toHaveBeenCalledTimes(1);
 
     await provider.disconnect();
   });
