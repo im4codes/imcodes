@@ -2,6 +2,8 @@ import { R2RelayToggle } from './components/R2RelayToggle.js';
 import { OpenSpecAutoStopConfirmDialog } from './components/OpenSpecAutoStopConfirmDialog.js';
 import { isPresetCompatibleCrossSdkSwitch } from './components/quick-sdk-model.js';
 import { CODEX_UNSUPPORTED_PRESET_PROTOCOL_ERROR_CODE } from '@shared/cc-presets.js';
+import type { CollabJumpTarget } from '@shared/cross-server-collab-markers.js';
+import { dispatchCollabJump } from './util/collab-jump.js';
 import {
   encodeVoiceHotwordProjectKey,
   registerOpenVoiceHotwordsSettingsHandler,
@@ -14472,6 +14474,16 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   ]);
   navigateToTargetServerAndSessionRef.current = navigateToTargetServerAndSession;
 
+  const handleCollabJump = useCallback((target: CollabJumpTarget) => {
+    dispatchCollabJump(target, {
+      servers: serversRef.current,
+      navigateToTargetServerAndSession,
+      notifyUnavailable: (server) => {
+        showErrorToast(trans('collab.card.server_unavailable', { server }));
+      },
+    });
+  }, [navigateToTargetServerAndSession, showErrorToast, trans]);
+
   // Deferred cold-start resolution for native Pro widget taps (task server switch, session target, or label lookup).
   useEffect(() => {
     if (!pendingProRoute || !auth || !serversLoaded) return;
@@ -17698,6 +17710,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       onOpenLocalWebPreview: openLocalWebPreviewFromChat,
       onCloudDocClick: openCloudDocPreview,
       onRemoteDesktopClick: handleOpenRemoteDesktopRef,
+      onCollabJump: !selectedShareTarget && !selectedSharedEntryId ? handleCollabJump : undefined,
       onPreviewStateChange: handlePreviewStateChange,
       activeSession: sidebarActiveSession,
       activeProjectDir: sidebarProjectDir,
@@ -18977,6 +18990,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                 onOpenLocalWebPreview={openLocalWebPreviewFromChat}
                 onCloudDocClick={openCloudDocPreview}
                 onRemoteDesktopClick={handleOpenRemoteDesktopRef}
+                onCollabJump={!selectedShareTarget && !selectedSharedEntryId ? handleCollabJump : undefined}
                 onAfterAction={focusTerminal}
                 mobileFileBrowserOpen={s.name === activeSession ? showMobileFileBrowser : false}
                 onMobileFileBrowserClose={() => setShowMobileFileBrowser(false)}
@@ -20441,6 +20455,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
               onOpenLocalWebPreview={openLocalWebPreviewFromChat}
               onCloudDocClick={openCloudDocPreview}
               onRemoteDesktopClick={handleOpenRemoteDesktopRef}
+              onCollabJump={!selectedShareTarget && !selectedSharedEntryId ? handleCollabJump : undefined}
               zIndex={getDesktopWindowZIndex(DESKTOP_WINDOW_IDS.subSession(sub.id), 6000)}
               onFocus={() => bringSubToFront(sub.id)}
               desktopFileBrowserZIndex={getDesktopWindowZIndex(DESKTOP_WINDOW_IDS.subsessionFileBrowser(sub.id), getDesktopWindowZIndex(DESKTOP_WINDOW_IDS.subSession(sub.id), 6000) + 1)}

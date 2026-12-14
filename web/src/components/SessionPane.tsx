@@ -12,6 +12,7 @@ import { useTranslation } from 'react-i18next';
 import { TerminalView } from './TerminalView.js';
 import { createWsTerminalTransport } from '../ws-terminal-transport.js';
 import { ChatView } from './ChatView.js';
+import type { CollabJumpTarget } from '@shared/cross-server-collab-markers.js';
 import { StableSessionControls as SessionControls } from './StableSessionControls.js';
 import { UsageFooter } from './UsageFooter.js';
 import { requestActiveTimelineRefreshAfterUserAction, useTimeline } from '../hooks/useTimeline.js';
@@ -148,6 +149,8 @@ export interface SessionPaneProps {
   onCloudDocClick?: (docId: string) => void;
   /** Open a Remote Desktop window by nodeId or serverId. */
   onRemoteDesktopClick?: (targetId: string) => void;
+  /** Jump to the source server and project session from a cross-machine collab card. */
+  onCollabJump?: (target: CollabJumpTarget) => void;
   /** Mobile: whether the file browser overlay is open. */
   mobileFileBrowserOpen?: boolean;
   /** Mobile: called when the file browser overlay requests close. */
@@ -225,6 +228,7 @@ export function SessionPane({
   onOpenLocalWebPreview,
   onCloudDocClick,
   onRemoteDesktopClick,
+  onCollabJump,
   mobileFileBrowserOpen,
   onMobileFileBrowserClose,
   onOpenNodeGroups,
@@ -596,6 +600,7 @@ export function SessionPane({
           onOpenLocalWebPreview={onOpenLocalWebPreview}
           onCloudDocClick={onCloudDocClick}
           onRemoteDesktopClick={onRemoteDesktopClick}
+          onCollabJump={onCollabJump}
           ws={connected ? ws : null}
           serverId={serverId}
           scopeFilesToSession={!!session.sharedState && session.sharedState.targetKind !== 'server'}

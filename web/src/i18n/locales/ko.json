@@ -4501,6 +4501,25 @@
     "collapse": "접기",
     "expand": "펼치기"
   },
+  "collab": {
+    "card": {
+      "badge": "서버 간 협업",
+      "aria_label": "{{server}}에서 보낸 서버 간 협업 메시지",
+      "jump_title": "{{target}} 열기",
+      "jump_unavailable": "현재 작업 공간에서 대상 서버를 사용할 수 없습니다",
+      "show_details": "세부 정보 보기",
+      "hide_details": "세부 정보 숨기기",
+      "detail_server_id": "서버 ID",
+      "detail_session": "세션",
+      "detail_project": "프로젝트",
+      "detail_message_id": "메시지 ID",
+      "detail_correlation_id": "상관 ID",
+      "detail_reply_session": "회신 세션",
+      "detail_reply_note": "회신 참고",
+      "detail_raw_envelope": "원본 프로토콜 엔벨로프",
+      "server_unavailable": "머신 \"{{server}}\"을(를) 사용할 수 없거나 연결되지 않았습니다."
+    }
+  },
   "delegation": {
     "claim": {
       "none": "이번 턴에는 승인된 전달이 없습니다",

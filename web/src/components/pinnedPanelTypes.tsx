@@ -149,6 +149,7 @@ function SubSessionContent({ panel, ctx }: { panel: PinnedPanel; ctx: PanelRende
           onOpenLocalWebPreview={ctx.onOpenLocalWebPreview}
           onCloudDocClick={ctx.onCloudDocClick}
           onRemoteDesktopClick={ctx.onRemoteDesktopClick}
+          onCollabJump={ctx.onCollabJump}
           onQuote={ctx.onQuote}
           agentType={liveSub.type}
           messagePinsEnabled={false}

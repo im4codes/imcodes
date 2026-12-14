@@ -4501,6 +4501,25 @@
     "collapse": "折りたたむ",
     "expand": "展開"
   },
+  "collab": {
+    "card": {
+      "badge": "クロスサーバー",
+      "aria_label": "{{server}} からのクロスサーバーメッセージ",
+      "jump_title": "{{target}} を開く",
+      "jump_unavailable": "現在のワークスペースでは対象サーバーを利用できません",
+      "show_details": "詳細を表示",
+      "hide_details": "詳細を隠す",
+      "detail_server_id": "サーバー ID",
+      "detail_session": "セッション",
+      "detail_project": "プロジェクト",
+      "detail_message_id": "メッセージ ID",
+      "detail_correlation_id": "相関 ID",
+      "detail_reply_session": "返信先セッション",
+      "detail_reply_note": "返信メモ",
+      "detail_raw_envelope": "生プロトコルエンベロープ",
+      "server_unavailable": "マシン「{{server}}」は利用できないか接続されていません。"
+    }
+  },
   "delegation": {
     "claim": {
       "none": "このターンに承認済みの送信はありません",

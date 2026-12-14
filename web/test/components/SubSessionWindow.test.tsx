@@ -3449,4 +3449,47 @@ describe('SDK window startup budget', () => {
     expect(readOnlyProps?.readOnly).toBe(true);
     expect(readOnlyProps?.desktopPasteShortcut).toBe(false);
   });
+
+  it('forwards onCollabJump to sub-session ChatView without altering onRemoteDesktopClick', () => {
+    chatViewPropsSpy.mockClear();
+    const onCollabJump = vi.fn();
+    const onRemoteDesktopClick = vi.fn();
+    const fakeWs = {
+      sendInput: vi.fn(),
+      sendResize: vi.fn(),
+      onTerminalRaw: vi.fn(() => () => {}),
+      sendSnapshotRequest: vi.fn(),
+      onMessage: vi.fn(() => () => {}),
+      subscribeTerminal: vi.fn(),
+    } as any;
+    render(
+      <SubSessionWindow
+        sub={{ id: 'sub-collab', sessionName: 'deck_sub_collab', type: 'claude-code-sdk', runtimeType: 'transport', state: 'idle', label: 'Collab', cwd: '/tmp', parentSession: null } as any}
+        ws={fakeWs}
+        connected={true}
+        active={true}
+        visible={true}
+        defaultViewMode="chat"
+        onCollabJump={onCollabJump}
+        onRemoteDesktopClick={onRemoteDesktopClick}
+        onDiff={vi.fn()}
+        onHistory={vi.fn()}
+        onMinimize={vi.fn()}
+        onClose={vi.fn()}
+        onRestart={vi.fn()}
+        onRename={vi.fn()}
+        zIndex={5003}
+        onFocus={vi.fn()}
+        serverId="srv-1"
+      />,
+    );
+
+    const chatProps = chatViewPropsSpy.mock.calls.at(-1)?.[0] as any;
+    expect(typeof chatProps?.onCollabJump).toBe('function');
+    expect(typeof chatProps?.onRemoteDesktopClick).toBe('function');
+    chatProps.onCollabJump({ serverId: 'srv-2', sessionName: 'deck_p_brain', project: 'p' });
+    chatProps.onRemoteDesktopClick('node-2');
+    expect(onCollabJump).toHaveBeenCalledWith({ serverId: 'srv-2', sessionName: 'deck_p_brain', project: 'p' });
+    expect(onRemoteDesktopClick).toHaveBeenCalledWith('node-2');
+  });
 });

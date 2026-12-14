@@ -18,6 +18,7 @@ import type { SubSession } from '../hooks/useSubSessions.js';
 import type { FileBrowserPreviewRequest, FileBrowserPreviewUpdate } from './FileBrowser.js';
 import type { SessionContextBootstrapState } from '@shared/session-context-bootstrap.js';
 import type { ChatLocalWebPreviewOpenHandler } from './ChatLoopbackLink.js';
+import type { CollabJumpTarget } from '@shared/cross-server-collab-markers.js';
 
 export interface PanelRenderContext {
   ws: WsClient | null;
@@ -37,6 +38,8 @@ export interface PanelRenderContext {
   onCloudDocClick?: (docId: string) => void;
   /** Open a Remote Desktop window by nodeId or serverId. */
   onRemoteDesktopClick?: (targetId: string) => void;
+  /** Jump to the source server and project session from a cross-machine collab card. */
+  onCollabJump?: (target: CollabJumpTarget) => void;
   /** Sync preview state from a source FileBrowser into the floating preview host/cache. */
   onPreviewStateChange?: (update: FileBrowserPreviewUpdate) => void;
   /** Current active session name — for file browser to follow tab switches */

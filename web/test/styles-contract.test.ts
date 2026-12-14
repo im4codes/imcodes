@@ -3328,4 +3328,25 @@ describe('styles.css regression contracts', () => {
     expect(cssWithoutComments).toMatch(/\.server-icon-account-badge\s*\{[^}]*top:\s*8px/);
     expect(cssWithoutComments).toMatch(/\.server-icon\s*>\s*\.share-state-indicator\s*\{[^}]*width:\s*12px/);
   });
+
+  it('keeps cross-machine collab cards bounded and wraps jump pill cleanly on 390px mobile viewports', () => {
+    const collabCardRule = cssWithoutComments.match(/\.chat-collab-card\s*\{([^}]*)\}/)?.[1] ?? '';
+    expect(collabCardRule).toContain('width: 100%');
+    expect(collabCardRule).toContain('max-width: 100%');
+    expect(collabCardRule).toContain('min-width: 0');
+    expect(collabCardRule).toContain('box-sizing: border-box');
+    expect(collabCardRule).toContain('overflow-wrap: anywhere');
+
+    const jumpBtnRule = cssWithoutComments.match(/\.chat-collab-card-jump\s*\{([^}]*)\}/)?.[1] ?? '';
+    expect(jumpBtnRule).toContain('min-width: 0');
+    expect(jumpBtnRule).toContain('max-width: 100%');
+
+    const mobileBlocks = extractBalancedAtRuleBlocks(cssWithoutComments, /@media\s*\(\s*max-width:\s*640px\s*\)/);
+    const collabMobileBlock = mobileBlocks.find((b) => b.includes('.chat-collab-card-jump'));
+    expect(collabMobileBlock).toBeDefined();
+    expect(extractDirectStyleRule(collabMobileBlock!, /\.chat-collab-card-jump/)).toContain('flex: 1 1 100%');
+    const mobileJumpLabel = extractDirectStyleRule(collabMobileBlock!, /\.chat-collab-card-jump-label/);
+    expect(mobileJumpLabel).toContain('white-space: normal');
+    expect(mobileJumpLabel).toContain('overflow-wrap: anywhere');
+  });
 });

@@ -4501,6 +4501,25 @@
     "collapse": "收合",
     "expand": "展開"
   },
+  "collab": {
+    "card": {
+      "badge": "跨機協同",
+      "aria_label": "來自 {{server}} 的跨機協同訊息",
+      "jump_title": "跳轉到 {{target}}",
+      "jump_unavailable": "目前工作區無法開啟目標伺服器",
+      "show_details": "展開協議詳情",
+      "hide_details": "收起協議詳情",
+      "detail_server_id": "伺服器 ID",
+      "detail_session": "會話",
+      "detail_project": "專案",
+      "detail_message_id": "訊息 ID",
+      "detail_correlation_id": "關聯 ID",
+      "detail_reply_session": "回覆會話",
+      "detail_reply_note": "回覆說明",
+      "detail_raw_envelope": "原始協議信封",
+      "server_unavailable": "伺服器「{{server}}」目前無法使用或未連線。"
+    }
+  },
   "delegation": {
     "claim": {
       "none": "本輪沒有已授權的派發",

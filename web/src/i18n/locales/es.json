@@ -4501,6 +4501,25 @@
     "collapse": "Contraer",
     "expand": "Expandir"
   },
+  "collab": {
+    "card": {
+      "badge": "Entre máquinas",
+      "aria_label": "Mensaje entre máquinas de {{server}}",
+      "jump_title": "Abrir {{target}}",
+      "jump_unavailable": "El servidor de destino no está disponible en este espacio de trabajo",
+      "show_details": "Mostrar detalles",
+      "hide_details": "Ocultar detalles",
+      "detail_server_id": "ID del servidor",
+      "detail_session": "Sesión",
+      "detail_project": "Proyecto",
+      "detail_message_id": "ID del mensaje",
+      "detail_correlation_id": "ID de correlación",
+      "detail_reply_session": "Sesión de respuesta",
+      "detail_reply_note": "Nota de respuesta",
+      "detail_raw_envelope": "Sobre de protocolo sin procesar",
+      "server_unavailable": "La máquina \"{{server}}\" no está disponible o no está conectada."
+    }
+  },
   "delegation": {
     "claim": {
       "none": "Sin envío autorizado en este turno",

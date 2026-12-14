@@ -15,6 +15,7 @@
 import { AGENT_DELEGATION_COMPLETION_NOTIFICATION_MARKER } from './agent-delegation.js';
 import { parseDelegationProtocolMessage } from './agent-delegation-markers.js';
 import { CRON_CONTROL_PROTOCOL, CRON_RUN_TIMELINE } from './cron-types.js';
+import { parseCollabInboundMessage } from './cross-server-collab-markers.js';
 
 export const CHAT_MESSAGE_ORIGINS = {
   /** Typed by the human (web, mobile, voice, resend). */
@@ -48,6 +49,7 @@ export function classifyUserMessageOrigin(payload: Record<string, unknown> | und
   // Agent deliveries: the daemon prepends the exact sender block; process
   // sessions echo it back verbatim from their own transcript.
   if (parseDelegationProtocolMessage(text).leadingSender) return CHAT_MESSAGE_ORIGINS.AGENT;
+  if (parseCollabInboundMessage(text)) return CHAT_MESSAGE_ORIGINS.AGENT;
   if (text.trimStart().startsWith(AGENT_DELEGATION_COMPLETION_NOTIFICATION_MARKER)) return CHAT_MESSAGE_ORIGINS.AGENT;
   if (payload[USER_MESSAGE_ORIGIN_FIELDS.AUTOMATION] === true
     || typeof payload[USER_MESSAGE_ORIGIN_FIELDS.AUTOMATION_KIND] === 'string') {

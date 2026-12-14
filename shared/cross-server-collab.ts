@@ -358,7 +358,7 @@ export function isEligibleCollabTargetSession(session: {
   });
 }
 
-function sanitizeBannerField(value: string | null | undefined, fallback: string, maxChars: number = COLLAB_LIMITS.MAX_ID_CHARS): string {
+export function sanitizeCollabBannerField(value: string | null | undefined, fallback: string, maxChars: number = COLLAB_LIMITS.MAX_ID_CHARS): string {
   const raw = typeof value === 'string' ? value : '';
   const cleaned = raw.replace(/[\r\n\t\u0000-\u001f\u007f]+/gu, ' ').trim();
   if (!cleaned) return fallback;
@@ -373,12 +373,12 @@ function preserveProtocolArg(value: string | null | undefined, maxChars: number 
 
 /** Build the inbound text dispatched into a target daemon session, preserving provenance & reply hints. */
 export function buildCollabInboundMessageText(payload: CollabDeliverPayload): string {
-  const safeFromServerName = sanitizeBannerField(payload.fromServerName, payload.fromServerId, COLLAB_LIMITS.MAX_SERVER_CHARS);
-  const safeFromServerId = sanitizeBannerField(payload.fromServerId, 'unknown-server', COLLAB_LIMITS.MAX_SERVER_CHARS);
-  const safeFromSession = sanitizeBannerField(payload.fromSession, 'unknown-session', COLLAB_LIMITS.MAX_SESSION_CHARS);
-  const safeFromProject = sanitizeBannerField(payload.fromProject, 'unknown-project', COLLAB_LIMITS.MAX_PROJECT_CHARS);
-  const safeMessageId = sanitizeBannerField(payload.messageId, 'unknown-msg', COLLAB_LIMITS.MAX_ID_CHARS);
-  const safeCorrelationId = sanitizeBannerField(payload.correlationId, 'unknown-corr', COLLAB_LIMITS.MAX_ID_CHARS);
+  const safeFromServerName = sanitizeCollabBannerField(payload.fromServerName, payload.fromServerId, COLLAB_LIMITS.MAX_SERVER_CHARS);
+  const safeFromServerId = sanitizeCollabBannerField(payload.fromServerId, 'unknown-server', COLLAB_LIMITS.MAX_SERVER_CHARS);
+  const safeFromSession = sanitizeCollabBannerField(payload.fromSession, 'unknown-session', COLLAB_LIMITS.MAX_SESSION_CHARS);
+  const safeFromProject = sanitizeCollabBannerField(payload.fromProject, 'unknown-project', COLLAB_LIMITS.MAX_PROJECT_CHARS);
+  const safeMessageId = sanitizeCollabBannerField(payload.messageId, 'unknown-msg', COLLAB_LIMITS.MAX_ID_CHARS);
+  const safeCorrelationId = sanitizeCollabBannerField(payload.correlationId, 'unknown-corr', COLLAB_LIMITS.MAX_ID_CHARS);
 
   // Preserve exact validated protocol strings inside JSON-escaped reply parameters so legal
   // internal characters (e.g. tabs in correlationId) survive copy/paste without altering threads.

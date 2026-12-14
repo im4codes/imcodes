@@ -4501,6 +4501,25 @@
     "collapse": "Свернуть",
     "expand": "Развернуть"
   },
+  "collab": {
+    "card": {
+      "badge": "Межсерверная",
+      "aria_label": "Межсерверное сообщение от {{server}}",
+      "jump_title": "Открыть {{target}}",
+      "jump_unavailable": "Целевой сервер недоступен в текущем рабочем пространстве",
+      "show_details": "Показать детали",
+      "hide_details": "Скрыть детали",
+      "detail_server_id": "ID сервера",
+      "detail_session": "Сессия",
+      "detail_project": "Проект",
+      "detail_message_id": "ID сообщения",
+      "detail_correlation_id": "ID корреляции",
+      "detail_reply_session": "Сессия ответа",
+      "detail_reply_note": "Примечание к ответу",
+      "detail_raw_envelope": "Исходный заголовок протокола",
+      "server_unavailable": "Машина «{{server}}» недоступна или не подключена."
+    }
+  },
   "delegation": {
     "claim": {
       "none": "В этом ходе не было авторизованных отправок",

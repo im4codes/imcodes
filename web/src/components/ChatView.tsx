@@ -125,7 +125,12 @@ import {
 } from '@shared/ask-question-normalize.js';
 import { isInteractiveNonBlockingAskEvent, resolveAskQuestionAnswerMap } from '../find-pending-question.js';
 import { parseDelegationProtocolMessage } from '@shared/agent-delegation-markers.js';
+import { parseCollabInboundMessage, type CollabJumpTarget } from '@shared/cross-server-collab-markers.js';
 import { CHAT_MESSAGE_ORIGINS, classifyUserMessageOrigin } from '@shared/chat-message-origin.js';
+import { CollabMessageCard } from './CollabMessageCard.js';
+import { formatChatDateTime, resolveI18nLocale } from '../util/chat-datetime.js';
+import { renderedUserMessageExceedsLineLimit, useMessageLineFold } from '../util/message-fold.js';
+export { formatChatDateTime, renderedUserMessageExceedsLineLimit };
 import { TIMELINE_DELETE_ERROR_CODES } from '@shared/timeline-protocol.js';
 import { requestTimelineMessageDelete, resolveTimelineDeleteTargets, timelineDeleteErrorKey, TimelineDeleteError } from '../timeline-delete.js';
 import {
@@ -279,6 +284,8 @@ interface Props {
   onCloudDocClick?: (docId: string) => void;
   /** When provided, clicking Remote Desktop citation chips opens that Remote Desktop window. */
   onRemoteDesktopClick?: (targetId: string) => void;
+  /** When provided, clicking cross-machine collab card target header jumps to that server/session. */
+  onCollabJump?: (target: CollabJumpTarget) => void;
   /** When provided, the right-side file panel is available. */
   ws?: WsClient | null;
   /** Called when user inserts a path via the FileBrowser opened from a chat message */
@@ -408,6 +415,7 @@ interface AssistantBlockProps {
   onCloudDocClick?: (docId: string) => void;
   onRemoteDesktopClick?: (targetId: string) => void;
   onRemoteDesktopQuote?: (text: string) => void;
+  onCollabJump?: (target: CollabJumpTarget) => void;
   onUrlClick?: (url: string) => void;
   onDownload?: ChatPathDownloadHandler;
   onHtmlPreview?: (path: string) => void;
@@ -503,61 +511,9 @@ function formatMemoryContextScore(score: number | undefined): string | null {
   return score >= 1 ? score.toFixed(2) : score.toFixed(3);
 }
 
-type I18nLocaleSource = {
-  resolvedLanguage?: string;
-  language?: string;
-};
-
-function resolveI18nLocale(i18n: I18nLocaleSource | undefined): string | undefined {
-  return i18n?.resolvedLanguage || i18n?.language || undefined;
-}
-
 function formatMemoryContextTimestamp(ts: number | undefined, locale?: string): string | null {
   if (typeof ts !== 'number' || !Number.isFinite(ts)) return null;
   return new Date(ts).toLocaleString(locale, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
-}
-
-// `toLocaleTimeString` / `toLocaleString` construct a fresh Intl.DateTimeFormat
-// on every single call. Every rendered bubble stamps a timestamp, so first paint
-// of a long history pays that construction once per message: measured at ~15% of
-// a 4.9s mount task with 250 rendered items on a 20x-CPU-throttled browser.
-// The formatter depends only on (locale, shape), so build each one once.
-//
-// Output is identical to the toLocale* calls this replaces: those differ from
-// Intl.DateTimeFormat only in the defaults they inject when NO relevant field is
-// requested, and both shapes below request their fields explicitly.
-const CHAT_TIME_FORMAT_OPTIONS: Intl.DateTimeFormatOptions = {
-  hour: '2-digit',
-  minute: '2-digit',
-  second: '2-digit',
-};
-const CHAT_DATE_TIME_FORMAT_OPTIONS: Intl.DateTimeFormatOptions = {
-  month: 'short',
-  day: 'numeric',
-  ...CHAT_TIME_FORMAT_OPTIONS,
-};
-// Bounded in practice by the supported locale count (7) x 2 shapes.
-const chatDateTimeFormatterCache = new Map<string, Intl.DateTimeFormat>();
-
-function chatDateTimeFormatter(locale: string | undefined, withDate: boolean): Intl.DateTimeFormat {
-  const key = `${withDate ? 'd' : 't'}:${locale ?? ''}`;
-  const cached = chatDateTimeFormatterCache.get(key);
-  if (cached) return cached;
-  const formatter = new Intl.DateTimeFormat(
-    locale,
-    withDate ? CHAT_DATE_TIME_FORMAT_OPTIONS : CHAT_TIME_FORMAT_OPTIONS,
-  );
-  chatDateTimeFormatterCache.set(key, formatter);
-  return formatter;
-}
-
-export function formatChatDateTime(ts: number, now = Date.now(), locale?: string): string {
-  const date = new Date(ts);
-  const today = new Date(now);
-  const isToday = date.getFullYear() === today.getFullYear()
-    && date.getMonth() === today.getMonth()
-    && date.getDate() === today.getDate();
-  return chatDateTimeFormatter(locale, !isToday).format(date);
 }
 
 const PINNED_MEMORY_SUMMARY_PREVIEW_MAX = 240;
@@ -3712,7 +3668,7 @@ const EMPTY_SDK_SUBAGENT_STATUS: SdkSubagentAggregationResult = {
   diagnostics: [],
 };
 
-function ChatViewImpl({ events: eventsProp, loading, refreshing = false, historyStatus, loadingOlder, hasOlderHistory = true, historyGap, onLoadOlder, sessionState, sessionId, sessions, onScrollBottomFn, preview, visible = true, onPreviewFile, onCloudDocClick, onRemoteDesktopClick, ws, onInsertPath, workdir, onViewRepo, serverId, onOpenLocalWebPreview, readOnlyFiles = false, scopeFilesToSession = false, canManageFileShares = true, scopeTaskPairs = false, taskPairPanelVisitKey, onQuote, onResendFailed, onForceSync, onLoadMessageContext, messagePinsEnabled = false, hideFilePanel = false, hideTaskPairPanel = false, pendingCollapseOverlay, onPendingCollapseConsumed, onAskAnswer }: Props) {
+function ChatViewImpl({ events: eventsProp, loading, refreshing = false, historyStatus, loadingOlder, hasOlderHistory = true, historyGap, onLoadOlder, sessionState, sessionId, sessions, onScrollBottomFn, preview, visible = true, onPreviewFile, onCloudDocClick, onRemoteDesktopClick, onCollabJump, ws, onInsertPath, workdir, onViewRepo, serverId, onOpenLocalWebPreview, readOnlyFiles = false, scopeFilesToSession = false, canManageFileShares = true, scopeTaskPairs = false, taskPairPanelVisitKey, onQuote, onResendFailed, onForceSync, onLoadMessageContext, messagePinsEnabled = false, hideFilePanel = false, hideTaskPairPanel = false, pendingCollapseOverlay, onPendingCollapseConsumed, onAskAnswer }: Props) {
   recordPerfRender('ChatView');
   const { t, i18n } = useTranslation();
   const locale = resolveI18nLocale(i18n);
@@ -4363,6 +4319,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
   const cloudDocClickHandler = onCloudDocClick;
   const remoteDesktopClickHandler = !preview ? onRemoteDesktopClick : undefined;
   const remoteDesktopQuoteHandler = !preview ? onQuote : undefined;
+  const collabJumpHandler = !preview ? onCollabJump : undefined;
   const htmlPreviewHandler = ws && typeof ws.fsReadFile === 'function' && !preview ? handleHtmlPreview : undefined;
   const imagePreviewHandler = ws && typeof ws.fsReadFile === 'function' && !preview ? handleImagePreview : undefined;
   const fileChangeOpenHandler = ws && !preview && onPreviewFile ? handleFileChangeOpen : undefined;
@@ -7660,11 +7617,11 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
                   />
                 );
               }
-              return <ChatEvent key={item.key} event={item.event!} visible={visible} sessionName={sessionId ?? undefined} sessions={sessions} taskPairMergedEvents={item.taskPairMergedEvents} onPathClick={pathClickHandler} onCloudDocClick={cloudDocClickHandler} onRemoteDesktopClick={remoteDesktopClickHandler} onRemoteDesktopQuote={remoteDesktopQuoteHandler} onUrlClick={urlClickHandler} onFileChangeOpen={fileChangeOpenHandler} onDownload={downloadHandler} onHtmlPreview={htmlPreviewHandler} onImagePreview={imagePreviewHandler} onOpenLocalWebPreview={onOpenLocalWebPreview} serverId={serverId} onResendFailed={onResendFailed} isPendingAskQuestion={(isDockedPendingAsk && activeAskQuestionEventId === item.event!.eventId) || (!preview && isInteractiveNonBlockingAskEvent(item.event!) && !(item.event!.type === 'tool.call' && failedFallbackToolIds.has(resolveAskQuestionEventToolUseId(item.event!))) && !askAnswerMap.has(item.event!.eventId))} answeredText={askAnswerMap.get(item.event!.eventId)} onAskAnswer={handleTimelineAskAnswer} />;
+              return <ChatEvent key={item.key} event={item.event!} visible={visible} sessionName={sessionId ?? undefined} sessions={sessions} taskPairMergedEvents={item.taskPairMergedEvents} onPathClick={pathClickHandler} onCloudDocClick={cloudDocClickHandler} onRemoteDesktopClick={remoteDesktopClickHandler} onRemoteDesktopQuote={remoteDesktopQuoteHandler} onCollabJump={collabJumpHandler} onUrlClick={urlClickHandler} onFileChangeOpen={fileChangeOpenHandler} onDownload={downloadHandler} onHtmlPreview={htmlPreviewHandler} onImagePreview={imagePreviewHandler} onOpenLocalWebPreview={onOpenLocalWebPreview} serverId={serverId} onResendFailed={onResendFailed} isPendingAskQuestion={(isDockedPendingAsk && activeAskQuestionEventId === item.event!.eventId) || (!preview && isInteractiveNonBlockingAskEvent(item.event!) && !(item.event!.type === 'tool.call' && failedFallbackToolIds.has(resolveAskQuestionEventToolUseId(item.event!))) && !askAnswerMap.has(item.event!.eventId))} answeredText={askAnswerMap.get(item.event!.eventId)} onAskAnswer={handleTimelineAskAnswer} />;
             }
             return (
               <div key={item.key} class="chat-linked-event-group">
-                <ChatEvent event={item.event!} visible={visible} sessionName={sessionId ?? undefined} sessions={sessions} onPathClick={pathClickHandler} onCloudDocClick={cloudDocClickHandler} onRemoteDesktopClick={remoteDesktopClickHandler} onRemoteDesktopQuote={remoteDesktopQuoteHandler} onUrlClick={urlClickHandler} onFileChangeOpen={fileChangeOpenHandler} onDownload={downloadHandler} onHtmlPreview={htmlPreviewHandler} onImagePreview={imagePreviewHandler} onOpenLocalWebPreview={onOpenLocalWebPreview} serverId={serverId} onResendFailed={onResendFailed} isPendingAskQuestion={(isDockedPendingAsk && activeAskQuestionEventId === item.event!.eventId) || (!preview && isInteractiveNonBlockingAskEvent(item.event!) && !(item.event!.type === 'tool.call' && failedFallbackToolIds.has(resolveAskQuestionEventToolUseId(item.event!))) && !askAnswerMap.has(item.event!.eventId))} answeredText={askAnswerMap.get(item.event!.eventId)} onAskAnswer={handleTimelineAskAnswer} />
+                <ChatEvent event={item.event!} visible={visible} sessionName={sessionId ?? undefined} sessions={sessions} onPathClick={pathClickHandler} onCloudDocClick={cloudDocClickHandler} onRemoteDesktopClick={remoteDesktopClickHandler} onRemoteDesktopQuote={remoteDesktopQuoteHandler} onCollabJump={collabJumpHandler} onUrlClick={urlClickHandler} onFileChangeOpen={fileChangeOpenHandler} onDownload={downloadHandler} onHtmlPreview={htmlPreviewHandler} onImagePreview={imagePreviewHandler} onOpenLocalWebPreview={onOpenLocalWebPreview} serverId={serverId} onResendFailed={onResendFailed} isPendingAskQuestion={(isDockedPendingAsk && activeAskQuestionEventId === item.event!.eventId) || (!preview && isInteractiveNonBlockingAskEvent(item.event!) && !(item.event!.type === 'tool.call' && failedFallbackToolIds.has(resolveAskQuestionEventToolUseId(item.event!))) && !askAnswerMap.has(item.event!.eventId))} answeredText={askAnswerMap.get(item.event!.eventId)} onAskAnswer={handleTimelineAskAnswer} />
                 {linkedEvents.map((linkedEvent) => (
                   <ChatEvent
                     key={linkedEvent.eventId}
@@ -7676,6 +7633,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
                     onCloudDocClick={cloudDocClickHandler}
                     onRemoteDesktopClick={remoteDesktopClickHandler}
                     onRemoteDesktopQuote={remoteDesktopQuoteHandler}
+                    onCollabJump={collabJumpHandler}
                     onUrlClick={urlClickHandler}
                     onFileChangeOpen={fileChangeOpenHandler}
                     onDownload={downloadHandler}
@@ -9257,6 +9215,7 @@ const ChatEvent = memo(function ChatEvent({
   onCloudDocClick,
   onRemoteDesktopClick,
   onRemoteDesktopQuote,
+  onCollabJump,
   onUrlClick,
   onFileChangeOpen,
   onDownload,
@@ -9279,6 +9238,7 @@ const ChatEvent = memo(function ChatEvent({
   onCloudDocClick?: (docId: string) => void;
   onRemoteDesktopClick?: (targetId: string) => void;
   onRemoteDesktopQuote?: (text: string) => void;
+  onCollabJump?: (target: CollabJumpTarget) => void;
   onUrlClick?: (url: string) => void;
   onFileChangeOpen?: (path: string, preferDiff?: boolean) => void;
   onDownload?: ChatPathDownloadHandler;
@@ -9326,6 +9286,29 @@ const ChatEvent = memo(function ChatEvent({
               automationKind={String(event.payload.automationKind)}
               showDetailsLabel={t('chat.supervision_prompt.show_details')}
               hideDetailsLabel={t('chat.supervision_prompt.hide_details')}
+            />
+          </div>
+        );
+      }
+      const collabMessage = parseCollabInboundMessage(rawUserText);
+      if (collabMessage) {
+        return (
+          <div class={`chat-event chat-user chat-user-collab${originClass}`} data-event-id={event.eventId} data-message-origin={origin}>
+            <CollabMessageCard
+              message={collabMessage}
+              eventId={event.eventId}
+              ts={showTime !== false && typeof event.ts === 'number' && Number.isFinite(event.ts) && event.ts > 0 ? event.ts : undefined}
+              visible={visible}
+              onCollabJump={onCollabJump}
+              onPathClick={onPathClick}
+              onCloudDocClick={onCloudDocClick}
+              onRemoteDesktopClick={onRemoteDesktopClick}
+              onRemoteDesktopQuote={onRemoteDesktopQuote}
+              onUrlClick={onUrlClick}
+              onDownload={onDownload}
+              onHtmlPreview={onHtmlPreview}
+              onImagePreview={onImagePreview}
+              onOpenLocalWebPreview={onOpenLocalWebPreview}
             />
           </div>
         );
@@ -10445,32 +10428,6 @@ function SnapshotEvent({ event }: { event: TimelineEvent }) {
   );
 }
 
-function countHardLines(text: string): number {
-  if (!text) return 0;
-  return text.replace(/\r\n/g, '\n').replace(/\r/g, '\n').split('\n').length;
-}
-
-/**
- * Measure visual line overflow from the browser's rendered box. `scrollHeight`
- * includes soft-wrapped content even while the element is capped, so this
- * catches long paragraphs without guessing from character count.
- */
-export function renderedUserMessageExceedsLineLimit(
-  element: HTMLElement,
-  lineLimit = USER_MESSAGE_COLLAPSE_LINE_LIMIT,
-): boolean | null {
-  const style = window.getComputedStyle(element);
-  const fontSize = Number.parseFloat(style.fontSize);
-  const rawLineHeight = Number.parseFloat(style.lineHeight);
-  const lineHeight = style.lineHeight.endsWith('px')
-    ? rawLineHeight
-    : Number.isFinite(rawLineHeight) && Number.isFinite(fontSize)
-      ? rawLineHeight * fontSize
-      : Number.NaN;
-  if (!Number.isFinite(lineHeight) || lineHeight <= 0 || element.scrollHeight <= 0) return null;
-  return element.scrollHeight > (lineHeight * lineLimit) + 0.5;
-}
-
 function UserMessageText({
   text,
   visible = true,
@@ -10532,54 +10489,13 @@ function UserMessageText({
   const lineLimit = isAgent
     ? AGENT_MESSAGE_COLLAPSE_LINE_LIMIT
     : USER_MESSAGE_COLLAPSE_LINE_LIMIT;
-  const hardLineOverflow = countHardLines(prose) > lineLimit;
-  const [renderedOverflow, setRenderedOverflow] = useState<boolean | null>(
-    hardLineOverflow ? true : null,
-  );
-  const [expanded, setExpanded] = useState(false);
-  const shouldFold = renderedOverflow === true;
-  const measuring = renderedOverflow === null;
-  const folded = shouldFold && !expanded;
-
-  useLayoutEffect(() => {
-    if (hardLineOverflow) {
-      setRenderedOverflow((current) => current === true ? current : true);
-      return undefined;
-    }
-    if (!visible) return undefined;
-    const content = contentRef.current;
-    if (!content) return undefined;
-    let active = true;
-    const measure = () => {
-      if (!active) return;
-      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
-      if (content.clientWidth <= 0 && content.scrollHeight <= 0) return;
-      const measured = renderedUserMessageExceedsLineLimit(content, lineLimit);
-      const next = hardLineOverflow || measured;
-      if (next === null) return;
-      setRenderedOverflow((current) => current === next ? current : next);
-    };
-
-    measure();
-    const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(measure);
-    observer?.observe(content);
-    if (content.firstElementChild) observer?.observe(content.firstElementChild);
-    if (content.parentElement) observer?.observe(content.parentElement);
-    window.addEventListener('resize', measure);
-
-    const fonts = document.fonts;
-    fonts?.addEventListener?.('loadingdone', measure);
-    void fonts?.ready.then(() => {
-      if (active) measure();
-    });
-
-    return () => {
-      active = false;
-      observer?.disconnect();
-      window.removeEventListener('resize', measure);
-      fonts?.removeEventListener?.('loadingdone', measure);
-    };
-  }, [hardLineOverflow, prose, lineLimit, visible]);
+  const {
+    shouldFold,
+    measuring,
+    folded,
+    expanded,
+    toggleExpanded,
+  } = useMessageLineFold(contentRef, prose, lineLimit, visible);
 
   const foldFooter = (isAgent || shouldFold) && (shouldFold || footerRight) ? (
     <div class="chat-user-footer">
@@ -10589,7 +10505,7 @@ function UserMessageText({
           class="chat-user-message-fold-toggle"
           data-copy-ignore="true"
           aria-expanded={expanded}
-          onClick={() => setExpanded((value) => !value)}
+          onClick={toggleExpanded}
         >
           {expanded ? t('chat.user_message_collapse') : t('chat.user_message_expand')}
         </button>

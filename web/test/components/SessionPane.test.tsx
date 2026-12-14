@@ -1030,4 +1030,36 @@ describe('SessionPane', () => {
     expect(ccProps?.transport).toBeUndefined();
     expect(ccProps?.mobileInput).toBe(false);
   });
+
+  it('forwards onCollabJump to main ChatView while keeping onRemoteDesktopClick separate', () => {
+    chatViewSpy.mockClear();
+    const onCollabJump = vi.fn();
+    const onRemoteDesktopClick = vi.fn();
+    const fakeWs = {
+      sendInput: vi.fn(),
+      sendResize: vi.fn(),
+      onTerminalRaw: vi.fn(() => () => {}),
+      sendSnapshotRequest: vi.fn(),
+      onMessage: vi.fn(() => () => {}),
+    } as any;
+    render(
+      <SessionPane
+        serverId="s1"
+        session={{ name: 'deck_cc_main', project: 'proj', role: 'brain', agentType: 'claude-code', state: 'idle' } as any}
+        sessions={[]}
+        subSessions={[]}
+        ws={fakeWs}
+        connected={true}
+        isActive={true}
+        viewMode="chat"
+        quickData={{} as any}
+        onCollabJump={onCollabJump}
+        onRemoteDesktopClick={onRemoteDesktopClick}
+      />,
+    );
+
+    const chatProps = chatViewSpy.mock.calls.at(-1)?.[0] as any;
+    expect(chatProps?.onCollabJump).toBe(onCollabJump);
+    expect(chatProps?.onRemoteDesktopClick).toBe(onRemoteDesktopClick);
+  });
 });

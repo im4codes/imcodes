@@ -4501,6 +4501,25 @@
     "collapse": "Collapse",
     "expand": "Expand"
   },
+  "collab": {
+    "card": {
+      "badge": "Cross-machine",
+      "aria_label": "Cross-machine message from {{server}}",
+      "jump_title": "Open {{target}}",
+      "jump_unavailable": "Target machine is unavailable in current workspace",
+      "show_details": "Show details",
+      "hide_details": "Hide details",
+      "detail_server_id": "Server ID",
+      "detail_session": "Session",
+      "detail_project": "Project",
+      "detail_message_id": "Message ID",
+      "detail_correlation_id": "Correlation ID",
+      "detail_reply_session": "Reply session",
+      "detail_reply_note": "Reply note",
+      "detail_raw_envelope": "Raw protocol envelope",
+      "server_unavailable": "Machine \"{{server}}\" is unavailable or not connected."
+    }
+  },
   "delegation": {
     "claim": {
       "none": "No authorized dispatch in this turn",

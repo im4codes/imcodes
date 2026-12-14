@@ -9,6 +9,7 @@ import {
   AGENT_DELEGATION_SENDER_MARKER,
 } from '../../shared/agent-delegation.js';
 import { CRON_CONTROL_PROTOCOL, CRON_RUN_TIMELINE } from '../../shared/cron-types.js';
+import { buildCollabInboundMessageText } from '../../shared/cross-server-collab.js';
 import { TASK_PAIR_AUTOMATION_KIND, TASK_PAIR_HEARTBEAT_AUTOMATION_KIND } from '../../shared/task-pair.js';
 import { SUPERVISION_WAITING_HEARTBEAT_AUTOMATION_KIND } from '../../shared/supervision-config.js';
 
@@ -38,6 +39,24 @@ describe('classifyUserMessageOrigin', () => {
       .toBe(CHAT_MESSAGE_ORIGINS.AGENT);
     expect(classifyUserMessageOrigin({ text: `${AGENT_DELEGATION_COMPLETION_NOTIFICATION_MARKER}\nDelegation ID: x` }))
       .toBe(CHAT_MESSAGE_ORIGINS.AGENT);
+    const collabInbound = buildCollabInboundMessageText({
+      messageId: 'msg_origin_1',
+      correlationId: 'corr_origin_1',
+      replyToMessageId: null,
+      fromServerId: 'srv_win',
+      fromServerName: '临平移动机房 (win)',
+      fromSession: 'deck_cd_brain',
+      fromProject: 'codedeck',
+      toServerId: 'srv_211',
+      toSession: 'deck_codedeck_brain',
+      toProject: 'codedeck',
+      body: 'Status sync body',
+      createdAt: 1,
+      expiresAt: 2,
+    });
+    expect(classifyUserMessageOrigin({ text: collabInbound })).toBe(CHAT_MESSAGE_ORIGINS.AGENT);
+    expect(classifyUserMessageOrigin({ text: collabInbound.replace(/^\[From machine:/u, '[From machine (quoted):') }))
+      .toBe(CHAT_MESSAGE_ORIGINS.USER);
   });
 
   it('classifies daemon injections as system', () => {

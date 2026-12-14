@@ -9742,7 +9742,9 @@ html.pro-unlocked .login-brand-logo {
   border: 0;
 }
 .chat-user.chat-user-cron-run,
-.chat-user.chat-user-cron-run.chat-user-origin-system {
+.chat-user.chat-user-cron-run.chat-user-origin-system,
+.chat-user.chat-user-collab,
+.chat-user.chat-user-collab.chat-user-origin-agent {
   align-self: stretch;
   width: 100%;
   max-width: 100%;
@@ -10250,6 +10252,251 @@ html.pro-unlocked .login-brand-logo {
 }
 @media (max-width: 640px) {
   .chat-cron-run { min-width: 0; max-width: 100%; width: 100%; box-sizing: border-box; padding: 10px 12px; }
+}
+
+.chat-collab-card {
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+  display: grid;
+  gap: 0.55rem;
+  padding: 12px 14px;
+  border: 1px solid rgba(99, 102, 241, 0.28);
+  border-left: 3px solid rgba(56, 189, 248, 0.8);
+  border-radius: 10px;
+  background:
+    radial-gradient(circle at 100% 0, rgba(99, 102, 241, 0.12), transparent 46%),
+    linear-gradient(135deg, rgba(12, 20, 38, 0.96) 0%, rgba(15, 23, 42, 0.94) 60%, rgba(18, 28, 48, 0.92) 100%);
+  box-shadow:
+    inset 0 1px 0 rgba(226, 232, 240, 0.08),
+    0 8px 22px rgba(2, 6, 23, 0.32);
+  color: #e2e8f0;
+  overflow-wrap: anywhere;
+}
+.chat-collab-card-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.4rem 0.55rem;
+  min-width: 0;
+  padding-bottom: 0.45rem;
+  border-bottom: 1px solid rgba(148, 163, 184, 0.14);
+}
+.chat-collab-card-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.32rem;
+  padding: 0.14rem 0.52rem;
+  border-radius: 999px;
+  border: 1px solid rgba(129, 140, 248, 0.36);
+  background: rgba(79, 70, 229, 0.22);
+  color: #c7d2fe;
+  font-size: 0.72rem;
+  font-weight: 600;
+  line-height: 1.35;
+  flex: 0 0 auto;
+  white-space: nowrap;
+}
+.chat-collab-card-badge-icon {
+  width: 13px;
+  height: 13px;
+  flex: 0 0 13px;
+}
+.chat-collab-card-jump {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  min-width: 0;
+  max-width: 100%;
+  padding: 0.22rem 0.6rem;
+  border-radius: 999px;
+  border: 1px solid rgba(56, 189, 248, 0.38);
+  background: rgba(14, 116, 144, 0.24);
+  color: #bae6fd;
+  font-family: inherit;
+  font-size: 0.78rem;
+  font-weight: 600;
+  line-height: 1.35;
+  cursor: pointer;
+  text-align: left;
+  transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+  -webkit-tap-highlight-color: transparent;
+}
+.chat-collab-card-jump:hover:not(:disabled) {
+  background: rgba(14, 116, 144, 0.38);
+  border-color: rgba(56, 189, 248, 0.62);
+  color: #f0f9ff;
+}
+.chat-collab-card-jump:focus-visible {
+  outline: 2px solid var(--chrome-accent);
+  outline-offset: 2px;
+}
+.chat-collab-card-jump:disabled {
+  opacity: 0.62;
+  cursor: default;
+  border-color: rgba(148, 163, 184, 0.26);
+  background: rgba(30, 41, 59, 0.45);
+  color: #cbd5e1;
+}
+.chat-collab-card-jump-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.chat-collab-card-jump-icon {
+  width: 12px;
+  height: 12px;
+  flex: 0 0 12px;
+  opacity: 0.9;
+}
+.chat-collab-card-body-wrap {
+  position: relative;
+  min-width: 0;
+}
+.chat-collab-card-body {
+  min-width: 0;
+  line-height: 1.5;
+  font-size: 0.875rem;
+  color: #e2e8f0;
+  overflow-wrap: anywhere;
+}
+.chat-collab-card-body.is-folded,
+.chat-collab-card-body.is-measuring {
+  max-height: calc(1.5em * 10);
+  overflow: hidden;
+}
+.chat-collab-card-body-wrap.is-folded::after {
+  content: '';
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 28px;
+  background: linear-gradient(transparent, rgba(15, 23, 42, 0.96));
+  pointer-events: none;
+}
+.chat-collab-card-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 0.4rem 0.75rem;
+  padding-top: 0.45rem;
+  border-top: 1px solid rgba(148, 163, 184, 0.14);
+}
+.chat-collab-card-footer-actions {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.4rem 0.65rem;
+  min-width: 0;
+}
+.chat-collab-card-footer .chat-bubble-time {
+  margin-top: 0;
+  margin-left: auto;
+  color: #94a3b8;
+  opacity: 0.78;
+}
+.chat-collab-card-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
+  border: 0;
+  padding: 0.1rem 0;
+  color: #7dd3fc;
+  background: transparent;
+  font-family: inherit;
+  font-size: 0.78rem;
+  font-weight: 500;
+  cursor: pointer;
+  transition: color 0.15s ease;
+}
+.chat-collab-card-toggle:hover { color: #bae6fd; }
+.chat-collab-card-toggle:focus-visible {
+  outline: 2px solid var(--chrome-accent);
+  outline-offset: 2px;
+  border-radius: 4px;
+}
+.chat-collab-card-chevron {
+  width: 12px;
+  height: 12px;
+  flex: 0 0 12px;
+  transition: transform 0.16s ease;
+}
+.chat-collab-card-chevron.is-expanded { transform: rotate(90deg); }
+.chat-collab-card-details {
+  display: grid;
+  gap: 0.45rem;
+  min-width: 0;
+  padding-top: 0.45rem;
+  border-top: 1px dashed rgba(148, 163, 184, 0.18);
+}
+.chat-collab-card-detail-grid {
+  display: grid;
+  gap: 0.25rem;
+  min-width: 0;
+}
+.chat-collab-card-detail-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0.25rem 0.5rem;
+  font-size: 0.76rem;
+  min-width: 0;
+}
+.chat-collab-card-detail-label {
+  color: #94a3b8;
+  flex: 0 0 auto;
+}
+.chat-collab-card-detail-row code,
+.chat-collab-card-detail-text {
+  font-family: 'Cascadia Code', 'Fira Code', 'SF Mono', monospace;
+  color: #cbd5e1;
+  overflow-wrap: anywhere;
+  min-width: 0;
+}
+.chat-collab-card-detail-text {
+  font-family: inherit;
+}
+.chat-collab-card-raw-label {
+  font-size: 0.76rem;
+  font-weight: 600;
+  color: #cbd5e1;
+}
+.chat-collab-card-raw {
+  max-height: 14rem;
+  margin: 0;
+  padding: 0.55rem 0.65rem;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  border: 1px solid rgba(148, 163, 184, 0.16);
+  border-radius: 0.5rem;
+  background: rgba(2, 6, 23, 0.56);
+  color: #cbd5e1;
+  font-family: 'Cascadia Code', 'Fira Code', 'SF Mono', monospace;
+  font-size: 0.75rem;
+  line-height: 1.45;
+}
+@media (max-width: 640px) {
+  .chat-collab-card {
+    min-width: 0;
+    max-width: 100%;
+    width: 100%;
+    box-sizing: border-box;
+    padding: 10px 12px;
+  }
+  .chat-collab-card-jump {
+    flex: 1 1 100%;
+    justify-content: space-between;
+  }
+  .chat-collab-card-jump-label {
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
 }
 
 /* Delegation authority badge — rendered only from the structured
@@ -30766,7 +31013,8 @@ html[data-native-platform="android"] .subcard-bar-mobile-expanded .subcard {
 .chat-view:not(.chat-view-preview) [class*="peer-audit"],
 .chat-view:not(.chat-view-preview) .chat-code-block code,
 .chat-view:not(.chat-view-preview) .delegation-claim-id code,
-.chat-view:not(.chat-view-preview) .delegation-protocol-card-field code {
+.chat-view:not(.chat-view-preview) .delegation-protocol-card-field code,
+.chat-view:not(.chat-view-preview) .chat-collab-card-detail-row code {
   font-family: var(--imcodes-chat-font-family, var(--imcodes-app-font-family, ui-monospace, monospace));
 }
 .chat-tool-peek {

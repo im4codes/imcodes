@@ -4501,6 +4501,25 @@
     "collapse": "折叠",
     "expand": "展开"
   },
+  "collab": {
+    "card": {
+      "badge": "跨机协同",
+      "aria_label": "来自 {{server}} 的跨机协同消息",
+      "jump_title": "跳转到 {{target}}",
+      "jump_unavailable": "当前工作区无法打开目标服务器",
+      "show_details": "展开协议详情",
+      "hide_details": "收起协议详情",
+      "detail_server_id": "服务器 ID",
+      "detail_session": "会话",
+      "detail_project": "项目",
+      "detail_message_id": "消息 ID",
+      "detail_correlation_id": "关联 ID",
+      "detail_reply_session": "回复会话",
+      "detail_reply_note": "回复说明",
+      "detail_raw_envelope": "原始协议信封",
+      "server_unavailable": "服务器“{{server}}”当前不可用或未连接。"
+    }
+  },
   "delegation": {
     "claim": {
       "none": "本轮没有已授权的派发",
