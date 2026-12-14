@@ -316,15 +316,15 @@ try {
   }
   if ($EffectiveSigningMode -eq 'azure') {
     $WorkerTimestampUrl = if (-not [string]::IsNullOrWhiteSpace($CodeSigningTimestampUrl)) { $CodeSigningTimestampUrl } else { 'http://timestamp.acs.microsoft.com' }
-    $WorkerSignArgs = @(
-      '-Mode', 'Sign',
-      '-ArtifactPath', $Artifact,
-      '-SigningMode', 'azure',
-      '-ExpectedSignerIdentity', $AzurePublisherId,
-      '-TimestampUrl', $WorkerTimestampUrl
-    )
-    if (-not [string]::IsNullOrWhiteSpace($AzureDlibPath)) { $WorkerSignArgs += @('-AzureDlibPath', $AzureDlibPath) }
-    if (-not [string]::IsNullOrWhiteSpace($AzureMetadataPath)) { $WorkerSignArgs += @('-AzureMetadataPath', $AzureMetadataPath) }
+    $WorkerSignArgs = @{
+      Mode = 'Sign'
+      ArtifactPath = $Artifact
+      SigningMode = 'azure'
+      ExpectedSignerIdentity = $AzurePublisherId
+      TimestampUrl = $WorkerTimestampUrl
+    }
+    if (-not [string]::IsNullOrWhiteSpace($AzureDlibPath)) { $WorkerSignArgs.AzureDlibPath = $AzureDlibPath }
+    if (-not [string]::IsNullOrWhiteSpace($AzureMetadataPath)) { $WorkerSignArgs.AzureMetadataPath = $AzureMetadataPath }
     & (Join-Path $RepositoryRoot 'scripts\windows-sign-release-artifact.ps1') @WorkerSignArgs
     if ($LASTEXITCODE -ne 0) { throw 'Worker Authenticode signing failed.' }
   } elseif (-not [string]::IsNullOrWhiteSpace($CodeSigningCertificateThumbprint)) {

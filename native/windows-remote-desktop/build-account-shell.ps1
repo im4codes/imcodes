@@ -125,13 +125,13 @@ if ($RunNativeTests) {
 try {
   if ($EffectiveSigningMode -eq 'azure') {
     $EffectiveTimestampUrl = if (-not [string]::IsNullOrWhiteSpace($TimestampUrl)) { $TimestampUrl } else { 'http://timestamp.acs.microsoft.com' }
-    $AzureArgs = @(
-      '-SigningMode', 'azure',
-      '-ExpectedSignerIdentity', $AzurePublisherId,
-      '-TimestampUrl', $EffectiveTimestampUrl
-    )
-    if (-not [string]::IsNullOrWhiteSpace($AzureDlibPath)) { $AzureArgs += @('-AzureDlibPath', $AzureDlibPath) }
-    if (-not [string]::IsNullOrWhiteSpace($AzureMetadataPath)) { $AzureArgs += @('-AzureMetadataPath', $AzureMetadataPath) }
+    $AzureArgs = @{
+      SigningMode = 'azure'
+      ExpectedSignerIdentity = $AzurePublisherId
+      TimestampUrl = $EffectiveTimestampUrl
+    }
+    if (-not [string]::IsNullOrWhiteSpace($AzureDlibPath)) { $AzureArgs.AzureDlibPath = $AzureDlibPath }
+    if (-not [string]::IsNullOrWhiteSpace($AzureMetadataPath)) { $AzureArgs.AzureMetadataPath = $AzureMetadataPath }
     & $SigningScript -Mode Sign -ArtifactPath $AccountShell @AzureArgs
   } else {
     $EffectiveTimestampUrl = if (-not [string]::IsNullOrWhiteSpace($TimestampUrl)) { $TimestampUrl } else { 'http://timestamp.digicert.com' }

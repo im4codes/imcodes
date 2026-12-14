@@ -241,4 +241,17 @@ describe('windows-artifact-publisher dual-trust helpers', () => {
     expect(parsePrintedSignerSha256(`signing...\r\nIMCODES_ACTUAL_SIGNER_SHA256=${leafHex.toUpperCase()}\r\n`)).toBe(leafHex);
     expect(() => parsePrintedSignerSha256('missing output')).toThrow(/IMCODES_ACTUAL_SIGNER_SHA256/);
   });
+
+  it('uses PowerShell hashtable splatting rather than array splatting when invoking windows-sign-release-artifact.ps1', () => {
+    const workerScript = readFileSync('native/windows-remote-desktop/build-worker-from-sdk.ps1', 'utf8');
+    const accountShellScript = readFileSync('native/windows-remote-desktop/build-account-shell.ps1', 'utf8');
+
+    expect(workerScript).toMatch(/\$WorkerSignArgs\s*=\s*@\{[\s\S]*Mode\s*=\s*'Sign'[\s\S]*SigningMode\s*=\s*'azure'/u);
+    expect(workerScript).not.toMatch(/\$WorkerSignArgs\s*=\s*@\(/u);
+    expect(workerScript).toContain("scripts\\windows-sign-release-artifact.ps1') @WorkerSignArgs");
+
+    expect(accountShellScript).toMatch(/\$AzureArgs\s*=\s*@\{[\s\S]*SigningMode\s*=\s*'azure'/u);
+    expect(accountShellScript).not.toMatch(/\$AzureArgs\s*=\s*@\(/u);
+    expect(accountShellScript).toContain('& $SigningScript -Mode Sign -ArtifactPath $AccountShell @AzureArgs');
+  });
 });
