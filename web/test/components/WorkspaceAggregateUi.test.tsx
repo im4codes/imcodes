@@ -268,10 +268,21 @@ describe('WorkspaceAggregate UI components', () => {
     expect(tabEls[0]!.getAttribute('aria-selected')).toBe('true');
     expect(tabEls[1]!.getAttribute('aria-selected')).toBe('false');
     expect(tabEls[1]!.classList.contains('tab-workspace-offline')).toBe(true);
-    expect(screen.getByTestId(`workspace-tab-server-${tab1Id}`).textContent).toBe('k1-srv');
+    const srv1Badge = screen.getByTestId(`workspace-tab-server-${tab1Id}`);
+    expect(srv1Badge.textContent).toBe('k1-srv');
+    const srv1TopLeft = tabEls[0]!.querySelector('.tab-top-left-badges')!;
+    expect(srv1TopLeft).toBeTruthy();
+    expect(srv1TopLeft.contains(srv1Badge)).toBe(true);
+    expect(srv1Badge.previousElementSibling?.classList.contains('agent-badge')).toBe(true);
+    expect(tabEls[0]!.querySelector('.tab-status-dot')?.nextElementSibling?.classList.contains('tab-label-text')).toBe(true);
+
     const srv2Badge = screen.getByTestId(`workspace-tab-server-${tab2Id}`);
     expect(srv2Badge.textContent).toBe('mini');
     expect(srv2Badge.classList.contains('is-offline')).toBe(true);
+    const srv2TopLeft = tabEls[1]!.querySelector('.tab-top-left-badges')!;
+    expect(srv2TopLeft.contains(srv2Badge)).toBe(true);
+    expect(srv2Badge.previousElementSibling?.classList.contains('agent-badge')).toBe(true);
+    expect(tabEls[1]!.querySelector('.tab-status-dot')?.nextElementSibling?.classList.contains('tab-label-text')).toBe(true);
 
     // Click second tab (cross-server)
     fireEvent.click(tabEls[1]!);

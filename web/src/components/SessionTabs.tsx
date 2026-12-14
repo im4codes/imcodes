@@ -1018,6 +1018,14 @@ function SessionTabsControlled({ sessions, activeSession, idleAlerts, p2pSession
                     {idx + 1}
                   </sup>
                   {agentBadge(s.agentType)}
+                  {aggTab && (
+                    <span
+                      class={`tab-server-badge${aggTab.serverOnline && !aggTab.serverMissing ? '' : ' is-offline'}`}
+                      data-testid={`workspace-tab-server-${aggTab.tabId}`}
+                    >
+                      {aggTab.serverName}
+                    </span>
+                  )}
                   <SharedStateIndicator state={s.sharedState} compact iconOnly />
                 </span>
                 {isPinned && <span class="tab-pin" aria-hidden="true">📌</span>}
@@ -1027,14 +1035,6 @@ function SessionTabsControlled({ sessions, activeSession, idleAlerts, p2pSession
                     data-testid={`workspace-tab-status-${aggTab.tabId}`}
                     aria-hidden="true"
                   />
-                )}
-                {aggTab && (
-                  <span
-                    class={`tab-server-badge${aggTab.serverOnline && !aggTab.serverMissing ? '' : ' is-offline'}`}
-                    data-testid={`workspace-tab-server-${aggTab.tabId}`}
-                  >
-                    {aggTab.serverName}
-                  </span>
                 )}
                 <span class="tab-label-text">{aggTab ? aggTab.displayLabel : getLabel(s)}</span>
                 {effectiveState === 'error' && (
