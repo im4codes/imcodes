@@ -1,4 +1,4 @@
-import { access, stat } from 'node:fs/promises';
+import { access, readdir, realpath, stat } from 'node:fs/promises';
 import { constants as fsConstants, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import path from 'node:path';
@@ -11,6 +11,10 @@ import { resolveImcodesHome } from '../util/windows-daemon-lock.js';
 import { resolveCopilotExplicitBinaryPath, resolveCopilotRuntimePlatform } from './copilot-runtime-config.js';
 import { getProvider } from './provider-registry.js';
 import { DSH_BINARY_ENV, DSH_DEFAULT_BINARY } from './providers/deepseek-harness/runtime.js';
+import {
+  inspectBundledWorkBuddyCliAsync,
+  WORKBUDDY_LITE_WB_UNSUPPORTED_REASON,
+} from './providers/codebuddy.js';
 import { GROK_CLI_BINARY, GROK_CLI_PATH_ENV } from './providers/grok-sdk.js';
 import { canUseOpenCodeHomeFallbackAsync, resolveOpenCodeCliAsync } from './opencode-cli-path.js';
 import {
@@ -47,6 +51,7 @@ export interface AgentAvailabilityProbeDeps {
   isElevated?: boolean;
   isExecutableFile(filePath: string): Promise<boolean>;
   fileExists(filePath: string): Promise<boolean>;
+  listDirNames?(dirPath: string): Promise<string[]>;
   resolvePackageRoot(specifier: string, packageName?: string): string | null;
   isProviderConnected(id: string): boolean;
 }
@@ -123,6 +128,16 @@ function buildDefaultDeps(overrides?: Partial<AgentAvailabilityProbeDeps>): Agen
     ...(overrides?.isElevated !== undefined ? { isElevated: overrides.isElevated } : {}),
     isExecutableFile: overrides?.isExecutableFile ?? ((filePath) => defaultIsExecutableFile(filePath, platform)),
     fileExists: overrides?.fileExists ?? defaultFileExists,
+    listDirNames: overrides?.listDirNames ?? (async (dirPath) => {
+      try {
+        const entries = await readdir(dirPath, { withFileTypes: true });
+        return entries
+          .filter((entry) => entry.isDirectory() || entry.isSymbolicLink())
+          .map((entry) => entry.name);
+      } catch {
+        return [];
+      }
+    }),
     resolvePackageRoot: overrides?.resolvePackageRoot ?? resolveNodePackageRoot,
     isProviderConnected: overrides?.isProviderConnected ?? ((id) => Boolean(getProvider(id))),
   };
@@ -573,27 +588,37 @@ async function probeCodeBuddy(deps: AgentAvailabilityProbeDeps, chinaRegion: boo
       'codebuddy CLI not found',
     );
   }
+  let sawIncompatibleWorkBuddy = false;
   if (chinaRegion) {
-    if (deps.platform === 'darwin') {
-      const macBundled = '/Applications/WorkBuddy.app/Contents/Resources/app.asar.unpacked/cli/bin/codebuddy';
-      if (await deps.isExecutableFile(macBundled)) return { installed: true };
-    } else if (deps.platform === 'win32' && deps.env.LOCALAPPDATA?.trim()) {
-      const localAppData = deps.env.LOCALAPPDATA.trim();
-      const winBundled = [
-        p.join(localAppData, 'Programs', 'WorkBuddy', 'resources', 'app.asar.unpacked', 'cli', 'bin', 'codebuddy.exe'),
-        p.join(localAppData, 'WorkBuddy', 'resources', 'app.asar.unpacked', 'cli', 'bin', 'codebuddy.exe'),
-      ];
-      for (const candidate of winBundled) {
-        if (await deps.isExecutableFile(candidate)) return { installed: true };
-      }
-    }
+    const workbuddy = await inspectBundledWorkBuddyCliAsync({
+      platform: deps.platform,
+      env: deps.env,
+      isExecutableFile: (filePath) => deps.isExecutableFile(filePath),
+      fileExists: (filePath) => deps.fileExists(filePath),
+      resolveRealPath: async (filePath) => {
+        try {
+          return await realpath(filePath);
+        } catch {
+          return undefined;
+        }
+      },
+      listSubdirs: async (dirPath) => (deps.listDirNames ? deps.listDirNames(dirPath) : []),
+    });
+    if (workbuddy.status === 'acp_ready') return { installed: true };
+    sawIncompatibleWorkBuddy = workbuddy.status === 'incompatible_lite_wb';
   }
-  if (deps.platform === 'win32') {
-    const winInstalled = deps.homeDir ? p.join(deps.homeDir, '.local', 'bin', 'codebuddy.exe') : undefined;
-    if (winInstalled && (await deps.isExecutableFile(winInstalled))) return { installed: true };
-    return probeBinary(deps, 'codebuddy', { includeWindowsGlobalNpmDirs: true }, 'codebuddy CLI not found');
+  const standalone = deps.platform === 'win32'
+    ? await (async () => {
+        const winInstalled = deps.homeDir ? p.join(deps.homeDir, '.local', 'bin', 'codebuddy.exe') : undefined;
+        if (winInstalled && (await deps.isExecutableFile(winInstalled))) return { installed: true };
+        return probeBinary(deps, 'codebuddy', { includeWindowsGlobalNpmDirs: true }, 'codebuddy CLI not found');
+      })()
+    : await probeBinary(deps, 'codebuddy', { trailingDirs: getUnixAcpPreferredDirs(deps) }, 'codebuddy CLI not found');
+  if (standalone.installed) return standalone;
+  if (sawIncompatibleWorkBuddy) {
+    return { installed: false, reason: WORKBUDDY_LITE_WB_UNSUPPORTED_REASON };
   }
-  return probeBinary(deps, 'codebuddy', { trailingDirs: getUnixAcpPreferredDirs(deps) }, 'codebuddy CLI not found');
+  return standalone;
 }
 
 async function probeOpenClaw(deps: AgentAvailabilityProbeDeps): Promise<AgentAvailabilityEntry> {

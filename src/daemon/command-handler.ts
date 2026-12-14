@@ -16021,6 +16021,12 @@ function autoConnectModelDiscoveryFailure(
     };
   }
   if (failureClass === 'cli_unavailable_or_incompatible') {
+    if (agentType === CODEBUDDY_PROVIDER_IDS.CHINA) {
+      return {
+        ...base,
+        error: `${agentType} runtime is unavailable or incompatible. WorkBuddy bundled CLI does not support ACP (lite-wb only) if present; install the standalone codebuddy CLI and verify setup, then refresh.`,
+      };
+    }
     return {
       ...base,
       error: `${agentType} runtime is unavailable or incompatible. Verify provider setup, then refresh.`,

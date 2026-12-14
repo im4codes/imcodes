@@ -42,6 +42,18 @@ function createFakeDeps(options: {
   const fileSet = new Set([...(options.files ?? []), ...(options.executables ?? [])]);
   const packages = options.packages ?? {};
   const connected = new Set(options.connectedProviders ?? []);
+  const listDirNames = async (dirPath: string): Promise<string[]> => {
+    const p = (options.platform ?? 'linux') === 'win32' ? path.win32 : path.posix;
+    const prefix = dirPath.endsWith(p.sep) ? dirPath : `${dirPath}${p.sep}`;
+    const names = new Set<string>();
+    for (const filePath of fileSet) {
+      if (!filePath.startsWith(prefix)) continue;
+      const rest = filePath.slice(prefix.length);
+      const nextSep = rest.indexOf(p.sep);
+      if (nextSep > 0) names.add(rest.slice(0, nextSep));
+    }
+    return [...names];
+  };
   return {
     platform: options.platform ?? 'linux',
     arch: options.arch ?? 'x64',
@@ -53,6 +65,7 @@ function createFakeDeps(options: {
     imcodesHomeDir: options.imcodesHomeDir ?? '/home/alice/.imcodes',
     isExecutableFile: async (filePath) => execSet.has(filePath),
     fileExists: async (filePath) => fileSet.has(filePath),
+    listDirNames,
     resolvePackageRoot: (specifier) => packages[specifier] ?? null,
     isProviderConnected: (id) => connected.has(id),
   };
@@ -375,6 +388,9 @@ describe('detectInstalledAgents()', () => {
         'C:\\Users\\alice\\AppData\\Local\\Programs\\WorkBuddy\\resources\\app.asar.unpacked\\cli\\bin\\codebuddy.exe',
         'C:\\custom\\dsh.cmd',
         'C:\\custom\\pi.exe',
+      ],
+      files: [
+        'C:\\Users\\alice\\AppData\\Local\\Programs\\WorkBuddy\\resources\\app.asar.unpacked\\cli\\dist\\codebuddy.js',
       ],
     });
 
@@ -1001,5 +1017,80 @@ describe('detectInstalledAgents()', () => {
     });
     expect(dbPathRuntime).toEqual({ mode: 'embedded', reason: 'database-path' });
     expect(dbPathAvail['opencode-sdk']?.installed).toBe(true);
+  });
+
+  it('treats lite-wb-only WorkBuddy as incompatible on macOS and Windows 5.13.1, falling back to standalone CLI when present', async () => {
+    const macBin = '/Applications/WorkBuddy.app/Contents/Resources/app.asar.unpacked/cli/bin/codebuddy';
+    const macLiteDist = '/Applications/WorkBuddy.app/Contents/Resources/app.asar.unpacked/cli/dist/codebuddy-lite-wb.mjs';
+    const macFullDist = '/Applications/WorkBuddy.app/Contents/Resources/app.asar.unpacked/cli/dist/codebuddy-headless.js';
+    const macStandalone = '/Users/alice/.local/bin/codebuddy';
+
+    // 1. macOS full WorkBuddy: china installed=true, international installed=false (without standalone)
+    const macFullDeps = createFakeDeps({
+      platform: 'darwin',
+      homeDir: '/Users/alice',
+      env: { PATH: '/usr/bin' },
+      executables: [macBin],
+      files: [macFullDist],
+    });
+    const macFullRes = await detectInstalledAgents({ forceRefresh: true, deps: macFullDeps });
+    expect(macFullRes[CODEBUDDY_PROVIDER_IDS.CHINA]?.installed).toBe(true);
+    expect(macFullRes[CODEBUDDY_PROVIDER_IDS.INTERNATIONAL]).toEqual({ installed: false, reason: 'codebuddy CLI not found' });
+
+    // 2. macOS lite-wb-only WorkBuddy without standalone CLI -> explicit incompatible reason
+    const macLiteOnlyDeps = createFakeDeps({
+      platform: 'darwin',
+      homeDir: '/Users/alice',
+      env: { PATH: '/usr/bin' },
+      executables: [macBin],
+      files: [macLiteDist],
+    });
+    const macLiteOnlyRes = await detectInstalledAgents({ forceRefresh: true, deps: macLiteOnlyDeps });
+    expect(macLiteOnlyRes[CODEBUDDY_PROVIDER_IDS.CHINA]).toEqual({
+      installed: false,
+      reason: 'WorkBuddy bundled CLI does not support ACP (lite-wb only); install standalone codebuddy CLI',
+    });
+
+    // 3. macOS lite-wb-only WorkBuddy WITH standalone ~/.local/bin/codebuddy -> both china & international installed=true
+    const macLiteWithStandaloneDeps = createFakeDeps({
+      platform: 'darwin',
+      homeDir: '/Users/alice',
+      env: { PATH: '/usr/bin' },
+      executables: [macBin, macStandalone],
+      files: [macLiteDist],
+    });
+    const macLiteWithStandaloneRes = await detectInstalledAgents({ forceRefresh: true, deps: macLiteWithStandaloneDeps });
+    expect(macLiteWithStandaloneRes[CODEBUDDY_PROVIDER_IDS.CHINA]?.installed).toBe(true);
+    expect(macLiteWithStandaloneRes[CODEBUDDY_PROVIDER_IDS.INTERNATIONAL]?.installed).toBe(true);
+
+    // 4. Windows WorkBuddy 5.13.1 versioned lite-wb-only (`versions\5.13.1\...\cli\bin\codebuddy`) without standalone
+    const localAppData = 'C:\\Users\\alice\\AppData\\Local';
+    const win513Bin = `${localAppData}\\Programs\\WorkBuddy\\versions\\5.13.1\\resources\\app.asar.unpacked\\cli\\bin\\codebuddy`;
+    const win513Lite = `${localAppData}\\Programs\\WorkBuddy\\versions\\5.13.1\\resources\\app.asar.unpacked\\cli\\dist\\codebuddy-lite-wb.mjs`;
+    const winLiteOnlyDeps = createFakeDeps({
+      platform: 'win32',
+      homeDir: 'C:\\Users\\alice',
+      env: { PATH: 'C:\\Windows\\System32', PATHEXT: '.COM;.EXE;.BAT;.CMD', LOCALAPPDATA: localAppData },
+      executables: [win513Bin],
+      files: [win513Lite],
+    });
+    const winLiteOnlyRes = await detectInstalledAgents({ forceRefresh: true, deps: winLiteOnlyDeps });
+    expect(winLiteOnlyRes[CODEBUDDY_PROVIDER_IDS.CHINA]).toEqual({
+      installed: false,
+      reason: 'WorkBuddy bundled CLI does not support ACP (lite-wb only); install standalone codebuddy CLI',
+    });
+
+    // 5. Windows WorkBuddy 5.13.1 versioned lite-wb-only WITH standalone ~/.local/bin/codebuddy.exe -> installed=true
+    const winStandalone = 'C:\\Users\\alice\\.local\\bin\\codebuddy.exe';
+    const winLiteWithStandaloneDeps = createFakeDeps({
+      platform: 'win32',
+      homeDir: 'C:\\Users\\alice',
+      env: { PATH: 'C:\\Windows\\System32', PATHEXT: '.COM;.EXE;.BAT;.CMD', LOCALAPPDATA: localAppData },
+      executables: [win513Bin, winStandalone],
+      files: [win513Lite],
+    });
+    const winLiteWithStandaloneRes = await detectInstalledAgents({ forceRefresh: true, deps: winLiteWithStandaloneDeps });
+    expect(winLiteWithStandaloneRes[CODEBUDDY_PROVIDER_IDS.CHINA]?.installed).toBe(true);
+    expect(winLiteWithStandaloneRes[CODEBUDDY_PROVIDER_IDS.INTERNATIONAL]?.installed).toBe(true);
   });
 });

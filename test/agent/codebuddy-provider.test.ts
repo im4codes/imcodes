@@ -1,22 +1,31 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { mkdtemp, mkdir, rm, symlink, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
 import {
   AGENT_DELEGATION_ACTIVE_NOTIFICATION_MODES,
   AGENT_DELEGATION_NOTIFICATION_RESULTS,
 } from '../../shared/agent-delegation.js';
 import {
   CODEBUDDY_CHINA_DEFAULT_MODEL,
+  CODEBUDDY_CLI_PATH_ENVIRONMENT_VARIABLE,
   CODEBUDDY_ENVIRONMENT_VARIABLE,
   CODEBUDDY_PROVIDER_IDS,
   CODEBUDDY_REGIONS,
 } from '../../shared/codebuddy.js';
 import {
+  __setCodeBuddyDiscoveryDepsForTests,
   CodeBuddyChinaProvider,
   CodeBuddyInternationalProvider,
+  getWorkBuddyDistEntryCandidates,
+  inspectBundledWorkBuddyCliSync,
   resolveCodeBuddyBinaryPath,
 } from '../../src/agent/providers/codebuddy.js';
+import { PROVIDER_ERROR_CODES } from '../../src/agent/transport-provider.js';
 import { KimiSdkProvider } from '../../src/agent/providers/kimi-sdk.js';
 
 afterEach(() => {
+  __setCodeBuddyDiscoveryDepsForTests(undefined);
   vi.restoreAllMocks();
 });
 
@@ -377,10 +386,166 @@ describe('CodeBuddy ACP providers', () => {
     expect(createSession.mock.calls.at(-1)?.[0].agentId).toBeUndefined();
   });
 
-  it('honors an explicit binary path before any platform discovery', () => {
+  it('honors an explicit binary path and env override before any platform discovery', () => {
     expect(resolveCodeBuddyBinaryPath(CODEBUDDY_REGIONS.CHINA, { binaryPath: '/custom/codebuddy' }))
       .toBe('/custom/codebuddy');
     expect(resolveCodeBuddyBinaryPath(CODEBUDDY_REGIONS.INTERNATIONAL, { binaryPath: '/custom/codebuddy-global' }))
       .toBe('/custom/codebuddy-global');
+    expect(resolveCodeBuddyBinaryPath(
+      CODEBUDDY_REGIONS.CHINA,
+      {},
+      {
+        platform: 'darwin',
+        env: { [CODEBUDDY_CLI_PATH_ENVIRONMENT_VARIABLE]: '/env/codebuddy-override' },
+        fileExists: () => false,
+      },
+    )).toBe('/env/codebuddy-override');
+  });
+
+  it('prefers full WorkBuddy on macOS and falls back to standalone CLI when WorkBuddy 2.185.0 is lite-wb-only', () => {
+    const macBundled = '/Applications/WorkBuddy.app/Contents/Resources/app.asar.unpacked/cli/bin/codebuddy';
+    const macDistDir = '/Applications/WorkBuddy.app/Contents/Resources/app.asar.unpacked/cli/dist';
+    const userStandalone = '/Users/alice/.local/bin/codebuddy';
+
+    // Full WorkBuddy bundle (codebuddy-headless.js) is selected for China only, never International.
+    const fullFiles = new Set([macBundled, `${macDistDir}/codebuddy-headless.js`, userStandalone]);
+    expect(resolveCodeBuddyBinaryPath(CODEBUDDY_REGIONS.CHINA, {}, {
+      platform: 'darwin',
+      homeDir: '/Users/alice',
+      env: {},
+      fileExists: (p) => fullFiles.has(p),
+    })).toBe(macBundled);
+    expect(resolveCodeBuddyBinaryPath(CODEBUDDY_REGIONS.INTERNATIONAL, {}, {
+      platform: 'darwin',
+      homeDir: '/Users/alice',
+      env: {},
+      fileExists: (p) => fullFiles.has(p),
+    })).toBe(userStandalone);
+
+    // WorkBuddy 2.185.0 lite-wb-only (no codebuddy.js / codebuddy-headless.js) falls back to ~/.local/bin/codebuddy.
+    const liteWbWithUserFiles = new Set([macBundled, `${macDistDir}/codebuddy-lite-wb.mjs`, userStandalone]);
+    expect(resolveCodeBuddyBinaryPath(CODEBUDDY_REGIONS.CHINA, {}, {
+      platform: 'darwin',
+      homeDir: '/Users/alice',
+      env: {},
+      fileExists: (p) => liteWbWithUserFiles.has(p),
+    })).toBe(userStandalone);
+
+    // When ~/.local/bin/codebuddy is also absent, falls back to PATH `codebuddy`.
+    const liteWbOnlyFiles = new Set([macBundled, `${macDistDir}/codebuddy-lite-wb.mjs`]);
+    expect(resolveCodeBuddyBinaryPath(CODEBUDDY_REGIONS.CHINA, {}, {
+      platform: 'darwin',
+      homeDir: '/Users/alice',
+      env: {},
+      fileExists: (p) => liteWbOnlyFiles.has(p),
+    })).toBe('codebuddy');
+  });
+
+  it('handles Windows unversioned full WorkBuddy and versioned 5.13.1 lite-wb-only fallback cleanly', () => {
+    const localAppData = 'C:\\Users\\alice\\AppData\\Local';
+    const unversionedBin = `${localAppData}\\Programs\\WorkBuddy\\resources\\app.asar.unpacked\\cli\\bin\\codebuddy.exe`;
+    const unversionedDist = `${localAppData}\\Programs\\WorkBuddy\\resources\\app.asar.unpacked\\cli\\dist\\codebuddy.js`;
+    const versionedLiteBin = `${localAppData}\\Programs\\WorkBuddy\\versions\\5.13.1\\resources\\app.asar.unpacked\\cli\\bin\\codebuddy`;
+    const versionedLiteDist = `${localAppData}\\Programs\\WorkBuddy\\versions\\5.13.1\\resources\\app.asar.unpacked\\cli\\dist\\codebuddy-lite-wb.mjs`;
+    const winStandalone = 'C:\\Users\\alice\\.local\\bin\\codebuddy.exe';
+
+    // Legacy unversioned full WorkBuddy still works.
+    const legacyFull = new Set([unversionedBin, unversionedDist, winStandalone]);
+    expect(resolveCodeBuddyBinaryPath(CODEBUDDY_REGIONS.CHINA, {}, {
+      platform: 'win32',
+      homeDir: 'C:\\Users\\alice',
+      env: { LOCALAPPDATA: localAppData },
+      fileExists: (p) => legacyFull.has(p),
+      listSubdirs: () => [],
+    })).toBe(unversionedBin);
+
+    // WorkBuddy 5.13.1 versioned lite-wb-only (suffixless `cli\bin\codebuddy`) skips to standalone codebuddy.exe.
+    const ver513Lite = new Set([versionedLiteBin, versionedLiteDist, winStandalone]);
+    expect(resolveCodeBuddyBinaryPath(CODEBUDDY_REGIONS.CHINA, {}, {
+      platform: 'win32',
+      homeDir: 'C:\\Users\\alice',
+      env: { LOCALAPPDATA: localAppData },
+      fileExists: (p) => ver513Lite.has(p),
+      listSubdirs: (dir) => (dir === `${localAppData}\\Programs\\WorkBuddy\\versions` ? ['5.13.1'] : []),
+    })).toBe(winStandalone);
+
+    // Without standalone CLI, marks 5.13.1 versioned install as incompatible_lite_wb and falls back to PATH `codebuddy`.
+    const ver513Only = new Set([versionedLiteBin, versionedLiteDist]);
+    const deps = {
+      platform: 'win32' as const,
+      homeDir: 'C:\\Users\\alice',
+      env: { LOCALAPPDATA: localAppData },
+      fileExists: (p: string) => ver513Only.has(p),
+      listSubdirs: (dir: string) => (dir === `${localAppData}\\Programs\\WorkBuddy\\versions` ? ['5.13.1'] : []),
+    };
+    expect(inspectBundledWorkBuddyCliSync(deps)).toEqual({
+      status: 'incompatible_lite_wb',
+      path: versionedLiteBin,
+    });
+    expect(resolveCodeBuddyBinaryPath(CODEBUDDY_REGIONS.CHINA, {}, deps)).toBe('codebuddy');
+  });
+
+  it('resolves ../dist/ across symlinked cli/bin/codebuddy and Windows separators', async () => {
+    const winDist = getWorkBuddyDistEntryCandidates(
+      'C:\\Users\\alice\\AppData\\Local\\Programs\\WorkBuddy\\versions\\5.13.1\\resources\\app.asar.unpacked\\cli\\bin\\codebuddy',
+    );
+    expect(winDist).toContain(
+      'C:\\Users\\alice\\AppData\\Local\\Programs\\WorkBuddy\\versions\\5.13.1\\resources\\app.asar.unpacked\\cli\\dist\\codebuddy-headless.js',
+    );
+    expect(winDist.some((p) => p.includes('lite-wb'))).toBe(false);
+
+    const root = await mkdtemp(path.join(tmpdir(), 'wb-symlink-'));
+    try {
+      const targetCliDir = path.join(root, 'target', 'cli');
+      await mkdir(path.join(targetCliDir, 'bin'), { recursive: true });
+      await mkdir(path.join(targetCliDir, 'dist'), { recursive: true });
+      const targetBin = path.join(targetCliDir, 'bin', 'codebuddy');
+      await writeFile(targetBin, '#!/bin/sh\n', 'utf8');
+      await writeFile(path.join(targetCliDir, 'dist', 'codebuddy.mjs'), 'export {};\n', 'utf8');
+
+      const symlinkDir = path.join(root, 'app', 'cli', 'bin');
+      await mkdir(symlinkDir, { recursive: true });
+      const linkedBin = path.join(symlinkDir, 'codebuddy');
+      await symlink(targetBin, linkedBin);
+
+      const { realpathSync, existsSync } = await import('node:fs');
+      const resolved = realpathSync(linkedBin);
+      const candidates = getWorkBuddyDistEntryCandidates(linkedBin, resolved);
+      expect(candidates.some((entry) => existsSync(entry))).toBe(true);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('throws privacy-safe CONFIG_ERROR when only lite-wb WorkBuddy exists and standalone CLI fails with ENOENT/CONFIG_ERROR', async () => {
+    const macBundled = '/Applications/WorkBuddy.app/Contents/Resources/app.asar.unpacked/cli/bin/codebuddy';
+    const macLiteDist = '/Applications/WorkBuddy.app/Contents/Resources/app.asar.unpacked/cli/dist/codebuddy-lite-wb.mjs';
+    __setCodeBuddyDiscoveryDepsForTests({
+      platform: 'darwin',
+      homeDir: '/Users/secret_user_name',
+      env: {},
+      fileExists: (p) => p === macBundled || p === macLiteDist,
+    });
+
+    vi.spyOn(KimiSdkProvider.prototype, 'connect').mockRejectedValue(
+      Object.assign(new Error('spawn /Users/secret_user_name/codebuddy ENOENT'), { code: 'ENOENT' }),
+    );
+
+    const provider = new CodeBuddyChinaProvider();
+    let caught: unknown;
+    try {
+      await provider.connect({});
+    } catch (err) {
+      caught = err;
+    }
+
+    expect(caught).toMatchObject({
+      code: PROVIDER_ERROR_CODES.CONFIG_ERROR,
+      recoverable: false,
+      message: expect.stringContaining('lite-wb only'),
+    });
+    const serialized = JSON.stringify(caught);
+    expect(serialized).not.toContain('secret_user_name');
+    expect(serialized).not.toContain('/Applications/WorkBuddy.app');
   });
 });

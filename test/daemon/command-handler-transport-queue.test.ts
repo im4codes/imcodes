@@ -5653,6 +5653,42 @@ describe('handleWebCommand transport queue behavior', () => {
     expect(serializedHermesLogs).not.toContain('/secret/install/path');
   });
 
+  it('classifies codebuddy-cn CONFIG_ERROR/ENOENT model refresh failures as cli_unavailable_or_incompatible without leaking paths', async () => {
+    getProviderMock.mockReturnValue(undefined);
+    ensureProviderConnectedMock.mockRejectedValue({
+      code: 'CONFIG_ERROR',
+      message: 'CodeBuddy China CLI is unavailable: /Users/alice/secret/path',
+      recoverable: false,
+    });
+
+    handleWebCommand({
+      type: 'transport.list_models',
+      agentType: 'codebuddy-cn',
+      requestId: 'codebuddy-cn-cli-unavailable',
+      force: true,
+    }, serverLink as any);
+    await waitForAsync(() => serverLink.send.mock.calls.some((call) => (
+      (call[0] as Record<string, unknown>).requestId === 'codebuddy-cn-cli-unavailable'
+    )));
+
+    const response = serverLink.send.mock.calls.find((call) => (
+      (call[0] as Record<string, unknown>).requestId === 'codebuddy-cn-cli-unavailable'
+    ))?.[0] as Record<string, unknown>;
+    expect(response).toMatchObject({
+      type: 'transport.models_response',
+      agentType: 'codebuddy-cn',
+      requestId: 'codebuddy-cn-cli-unavailable',
+      error: expect.stringContaining('unavailable or incompatible'),
+    });
+    expect(String(response.error)).toContain('standalone codebuddy CLI');
+    expect(String(response.error)).not.toContain('model refresh failed');
+    expect(JSON.stringify(response)).not.toContain('/Users/alice/secret/path');
+    expect(logger.debug).toHaveBeenCalledWith({
+      provider: 'codebuddy-cn',
+      failureClass: 'cli_unavailable_or_incompatible',
+    }, 'Auto-connect for model listing failed');
+  });
+
   it('does not auto-connect qoder-sdk for forced transport.list_models', async () => {
     getProviderMock.mockReturnValue(undefined);
 
