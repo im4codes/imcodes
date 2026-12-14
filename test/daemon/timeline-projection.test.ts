@@ -536,24 +536,61 @@ describe('timeline projection', () => {
     }
     expect(healedLatest).toEqual({ epoch: 1, seq: 2 });
 
-    // 4. Stale queryLatest-only self-heal starting from null cursor (0-row ready projection -> appended seq 1)
-    const nullCursorSession = 'projection_null_cursor_latest';
-    writeFileSync(timelineStore.filePath(nullCursorSession), '');
-    expect(await timelineProjection.rebuildSession(nullCursorSession)).toBe(true);
-    expect(await timelineProjection.queryLatest(nullCursorSession)).toBeNull();
-
-    appendFileSync(
-      timelineStore.filePath(nullCursorSession),
-      `${JSON.stringify(makeEvent(nullCursorSession, 1, 'assistant.text', { text: 'from-null', streaming: false }, 1002))}\n`,
-    );
-    const nullDeadline = Date.now() + 5_000;
-    let healedFromNull: { epoch: number; seq: number } | null = null;
-    while (Date.now() < nullDeadline) {
-      healedFromNull = await timelineProjection.queryLatest(nullCursorSession);
-      if (healedFromNull?.seq === 1) break;
-      await sleep(30);
+    // 4. First-call consistency across ALL 4 APIs when an empty-ready projection (status=ready, ordinal=0)
+    // receives its first unsynced JSONL event — NO polling, NO drain() before first assertion!
+    const apiCases = [
+      { id: 'projection_empty_ready_hist', call: (id: string) => timelineProjection.queryHistory({ sessionId: id, limit: 10 }) },
+      { id: 'projection_empty_ready_types', call: (id: string) => timelineProjection.queryByTypes({ sessionId: id, types: ['assistant.text'], limit: 10 }) },
+      { id: 'projection_empty_ready_tail', call: (id: string) => timelineProjection.queryCompletedTextTail(id, 10) },
+    ] as const;
+    for (const c of apiCases) {
+      writeFileSync(timelineStore.filePath(c.id), '');
+      expect(await timelineProjection.rebuildSession(c.id)).toBe(true);
+      appendFileSync(
+        timelineStore.filePath(c.id),
+        `${JSON.stringify(makeEvent(c.id, 1, 'assistant.text', { text: 'first-delta', streaming: false }, 1002))}\n`,
+      );
+      const firstResult = await c.call(c.id);
+      expect(firstResult?.map((e) => e.seq)).toEqual([1]);
     }
-    expect(healedFromNull).toEqual({ epoch: 1, seq: 1 });
+    const emptyReadyLatest = 'projection_empty_ready_latest';
+    writeFileSync(timelineStore.filePath(emptyReadyLatest), '');
+    expect(await timelineProjection.rebuildSession(emptyReadyLatest)).toBe(true);
+    appendFileSync(
+      timelineStore.filePath(emptyReadyLatest),
+      `${JSON.stringify(makeEvent(emptyReadyLatest, 1, 'assistant.text', { text: 'first-delta', streaming: false }, 1002))}\n`,
+    );
+    expect(await timelineProjection.queryLatest(emptyReadyLatest)).toEqual({ epoch: 1, seq: 1 });
+
+    // 5. Retention-emptied stale session (events cleared -> 0 rows, ordinal > 0, new JSONL delta) syncs on first read
+    const retClearedId = 'projection_retention_emptied_delta';
+    writeFileSync(
+      timelineStore.filePath(retClearedId),
+      `${JSON.stringify(makeEvent(retClearedId, 1, 'assistant.text', { text: 'old-expired', streaming: false }, 1000))}\n`,
+    );
+    expect(await timelineProjection.rebuildSession(retClearedId)).toBe(true);
+    const adminDb = new DatabaseSync(dbPath!);
+    try {
+      adminDb.prepare('DELETE FROM timeline_projection_events WHERE session_id = ?').run(retClearedId);
+    } finally {
+      adminDb.close();
+    }
+    appendFileSync(
+      timelineStore.filePath(retClearedId),
+      `${JSON.stringify(makeEvent(retClearedId, 2, 'assistant.text', { text: 'new-after-clear', streaming: false }, 2000))}\n`,
+    );
+    const retFirstRead = await timelineProjection.queryHistory({ sessionId: retClearedId, limit: 10 });
+    expect(retFirstRead?.map((e) => e.seq)).toEqual([2]);
+
+    // 6. Existing ready non-empty session with stale JSONL + mtime-only still preserves fast read and non-matching filter empty
+    const filterEmptyId = 'projection_sync_filter_empty';
+    writeFileSync(timelineStore.filePath(filterEmptyId), '');
+    expect(await timelineProjection.rebuildSession(filterEmptyId)).toBe(true);
+    appendFileSync(
+      timelineStore.filePath(filterEmptyId),
+      `${JSON.stringify(makeEvent(filterEmptyId, 1, 'tool.result', { text: 'tool-only' }, 1003))}\n`,
+    );
+    expect(await timelineProjection.queryByTypes({ sessionId: filterEmptyId, types: ['assistant.text'], limit: 10 })).toEqual([]);
   }, 15_000);
 
   it('serves ready-session reads via readWorker while writer worker is blocked on another session lock', async () => {

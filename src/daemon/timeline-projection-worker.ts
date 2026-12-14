@@ -99,6 +99,7 @@ function timelineDir(): string {
 
 let db: DatabaseSyncInstance | null = null;
 const rebuildPromises = new Map<string, Promise<boolean>>();
+const syncPromises = new Map<string, Promise<boolean>>();
 const sessionMutationGenerations = new Map<string, number>();
 const deletedSessions = new Set<string>();
 let writesSinceCheckpoint = 0;
@@ -524,11 +525,33 @@ async function syncSessionDelta(sessionId: string, meta: ProjectionSessionMeta):
   return true;
 }
 
-async function waitForBoundedRebuild(sessionId: string, timeoutMs: number): Promise<boolean> {
+async function syncSessionDeltaSerialized(sessionId: string): Promise<boolean> {
+  const existing = syncPromises.get(sessionId);
+  if (existing) return existing;
+  const promise = Promise.resolve().then(async () => {
+    const meta = readSessionMeta(sessionId);
+    if (!meta || meta.status !== 'ready' || meta.projectionVersion !== PROJECTION_VERSION) {
+      return rebuildSessionInternal(sessionId);
+    }
+    return syncSessionDelta(sessionId, meta);
+  }).finally(() => {
+    syncPromises.delete(sessionId);
+  });
+  syncPromises.set(sessionId, promise);
+  return promise;
+}
+
+function hasAnyProjectedRow(database: DatabaseSyncInstance, sessionId: string): boolean {
+  return (
+    database.prepare('SELECT 1 FROM timeline_projection_events WHERE session_id = ? LIMIT 1').get(sessionId) !== undefined
+  );
+}
+
+async function waitForBoundedSyncOrRebuild(sessionId: string, timeoutMs: number): Promise<boolean> {
   let timer: NodeJS.Timeout | undefined;
   try {
     return await Promise.race([
-      rebuildSessionInternal(sessionId).then(() => true),
+      syncSessionDeltaSerialized(sessionId).then(() => true),
       new Promise<boolean>((resolve) => {
         timer = setTimeout(() => resolve(false), timeoutMs);
       }),
@@ -539,6 +562,7 @@ async function waitForBoundedRebuild(sessionId: string, timeoutMs: number): Prom
 }
 
 async function prepareSqliteRead(sessionId: string): Promise<boolean> {
+  const database = ensureDb();
   const meta = readSessionMeta(sessionId);
   const fileMeta = currentFileMeta(sessionId);
   if (!fileMeta.exists) {
@@ -549,15 +573,15 @@ async function prepareSqliteRead(sessionId: string): Promise<boolean> {
     if (deletedSessions.has(sessionId) || fileMeta.size === 0) {
       return false;
     }
-    const ready = await waitForBoundedRebuild(sessionId, COLD_REBUILD_WAIT_MS);
+    const ready = await waitForBoundedSyncOrRebuild(sessionId, COLD_REBUILD_WAIT_MS);
     if (!ready) {
       throw new Error('timeline_projection_timeout:cold_rebuild');
     }
     return true;
   }
   if (meta.status !== 'ready' || meta.projectionVersion !== PROJECTION_VERSION) {
-    if (meta.lastProjectedAppendOrdinal === 0) {
-      const ready = await waitForBoundedRebuild(sessionId, COLD_REBUILD_WAIT_MS);
+    if ((meta.lastProjectedAppendOrdinal === 0 || !hasAnyProjectedRow(database, sessionId)) && fileMeta.size > 0) {
+      const ready = await waitForBoundedSyncOrRebuild(sessionId, COLD_REBUILD_WAIT_MS);
       if (!ready) {
         throw new Error('timeline_projection_timeout:cold_rebuild');
       }
@@ -571,6 +595,13 @@ async function prepareSqliteRead(sessionId: string): Promise<boolean> {
     return true;
   }
   if (meta.sourceFileSizeBytes !== fileMeta.size || meta.sourceFileMtimeMs !== fileMeta.mtimeMs) {
+    if ((meta.lastProjectedAppendOrdinal === 0 || !hasAnyProjectedRow(database, sessionId)) && fileMeta.size > 0) {
+      const ready = await waitForBoundedSyncOrRebuild(sessionId, COLD_REBUILD_WAIT_MS);
+      if (!ready) {
+        throw new Error('timeline_projection_timeout:cold_rebuild');
+      }
+      return true;
+    }
     scheduleSessionRebuild(sessionId);
   }
   return true;
@@ -610,7 +641,16 @@ async function prepareReadAccess(sessionId: string): Promise<ReadAccessDecision>
   if (meta.status !== 'ready' || meta.projectionVersion !== PROJECTION_VERSION) {
     return { route: 'needs_writer' };
   }
+  if (meta.sourceFileSizeBytes === fileMeta.size && meta.sourceFileMtimeMs !== fileMeta.mtimeMs) {
+    return {
+      route: 'serve',
+      staleFileMeta: { size: meta.sourceFileSizeBytes, mtimeMs: meta.sourceFileMtimeMs },
+    };
+  }
   if (meta.sourceFileSizeBytes !== fileMeta.size || meta.sourceFileMtimeMs !== fileMeta.mtimeMs) {
+    if ((meta.lastProjectedAppendOrdinal === 0 || !hasAnyProjectedRow(database, sessionId)) && fileMeta.size > 0) {
+      return { route: 'needs_writer' };
+    }
     return {
       route: 'serve',
       staleFileMeta: { size: meta.sourceFileSizeBytes, mtimeMs: meta.sourceFileMtimeMs },
@@ -631,7 +671,7 @@ async function handleSyncIfStale(sessionId: string, expectedSize: number, expect
   if (meta.sourceFileSizeBytes !== expectedSize || meta.sourceFileMtimeMs !== expectedMtimeMs) {
     return true;
   }
-  return syncSessionDelta(sessionId, meta);
+  return syncSessionDeltaSerialized(sessionId);
 }
 
 function rowToEvent(row: Record<string, unknown>): TimelineEvent {
