@@ -2262,7 +2262,6 @@ export function GlobalTaskModeView({
     const valid = new Set<string>();
     if (!proUnlocked || activeTasks.length === 0) return valid;
     for (const task of state.tasks) {
-      if (task.isTerminal) continue;
       if (task.lastAudit?.summary?.trim()) {
         valid.add(taskSummarySlotKey(task.serverId, task.taskId, 'audit'));
       }
@@ -2682,19 +2681,19 @@ export function GlobalTaskModeView({
                 proSummariesRef.current = nextSummaries;
                 setProSummaries(nextSummaries);
               }
+              const nextRetained = upsertRetainedSlotSummaries(
+                retainedProSummariesBySlotRef.current,
+                request.slotKeys,
+                request.key,
+                request.args,
+                res.summary,
+                validRetainedSlotKeysRef.current,
+              );
+              if (nextRetained !== retainedProSummariesBySlotRef.current) {
+                retainedProSummariesBySlotRef.current = nextRetained;
+                setRetainedProSummariesBySlot(nextRetained);
+              }
               if (priority === 'high') {
-                const nextRetained = upsertRetainedSlotSummaries(
-                  retainedProSummariesBySlotRef.current,
-                  request.slotKeys,
-                  request.key,
-                  request.args,
-                  res.summary,
-                  validRetainedSlotKeysRef.current,
-                );
-                if (nextRetained !== retainedProSummariesBySlotRef.current) {
-                  retainedProSummariesBySlotRef.current = nextRetained;
-                  setRetainedProSummariesBySlot(nextRetained);
-                }
                 cardSummaryCommitSeqRef.current += 1;
                 kickOverviewPumpRef.current();
               }
@@ -2794,7 +2793,7 @@ export function GlobalTaskModeView({
     const nextRetained = syncRetainedSlotSummaries(
       retainedProSummariesBySlotRef.current,
       validRetainedSlotKeys,
-      activeSummaryRequests,
+      summaryRequests,
       synced,
       proUnlocked,
     );
@@ -3715,7 +3714,7 @@ export function GlobalTaskModeView({
             )}
 
             {(() => {
-              const allowRetained = activeTasks.length > 0 && !task.isTerminal;
+              const allowRetained = activeTasks.length > 0;
               if (!task.lastAudit) return null;
               const auditDisplay = task.lastAudit.summary
                 ? resolveTaskCardSummaryDisplay({
@@ -3741,7 +3740,7 @@ export function GlobalTaskModeView({
 
             {(() => {
               if (!shouldShowTaskLiveSummary(task) || !task.liveSummary) return null;
-              const allowRetained = activeTasks.length > 0 && !task.isTerminal;
+              const allowRetained = activeTasks.length > 0;
               const liveDisplay = resolveTaskCardSummaryDisplay({
                 taskId: task.taskId,
                 title: task.title,
@@ -3762,7 +3761,7 @@ export function GlobalTaskModeView({
 
             {(() => {
               if (!latestBrainEvent) return null;
-              const allowRetained = activeTasks.length > 0 && !task.isTerminal;
+              const allowRetained = activeTasks.length > 0;
               const brainDisplay = resolveTaskCardSummaryDisplay(
                 buildBrainPreviewSummaryArgs(task, latestBrainEvent.text, locale),
                 proSummaries,

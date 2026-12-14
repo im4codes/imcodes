@@ -6330,4 +6330,168 @@ describe('GlobalTaskModeView', () => {
     view.unmount();
     resetNativeProTaskSummaryCacheForTesting();
   });
+
+  it('retains terminal card Crown summary across audit updates while another task remains active, replacing directly in place on settle', async () => {
+    resetNativeProTaskSummaryCacheForTesting();
+    const cardResolvers = new Map<string, (v: { summary?: string; summarized?: boolean }) => void>();
+    const summarizeTaskSummary = vi.fn(({ taskId, rawText }: { taskId: string; rawText: string }) => (
+      new Promise<{ summary?: string; summarized?: boolean }>((resolve) => {
+        cardResolvers.set(`${taskId}:${rawText}`, resolve);
+      })
+    ));
+    const summarizeLiveOverview = vi.fn(async () => ({ summary: 'Active A overview', summarized: true }));
+
+    vi.stubGlobal('Capacitor', {
+      isNativePlatform: () => true,
+      Plugins: {
+        ImcodesPro: {
+          summarizeTaskSummary,
+          summarizeLiveOverview,
+          getProStatus: vi.fn(async () => ({ unlocked: true, verified: true, isTrialEligible: false })),
+        },
+      },
+    });
+
+    const { GlobalTaskModeView } = await import('../../src/components/GlobalTaskModeView.js');
+    globalTaskModeStore.setState({
+      loading: false,
+      connected: true,
+      connecting: false,
+      servers: [{ id: 'srv-1', name: 'M3', online: true }],
+      brains: [],
+      tasks: [
+        {
+          serverId: 'srv-1',
+          serverName: 'M3',
+          serverOnline: true,
+          projectName: 'imcodes',
+          brainSession: 'deck_act_a',
+          brainLabel: 'Main A',
+          taskId: 'tsk_a_live',
+          title: 'Active Task A',
+          status: 'working',
+          flags: [],
+          round: 1,
+          checklist: { total: 1, implemented: 0, audited: 0 },
+          liveSummary: 'Active A working',
+          createdAt: 100,
+          updatedAt: 900,
+          isTerminal: false,
+          needsAttention: false,
+        },
+        {
+          serverId: 'srv-1',
+          serverName: 'M3',
+          serverOnline: true,
+          projectName: 'imcodes',
+          brainSession: 'deck_term_b',
+          brainLabel: 'Main B',
+          taskId: 'tsk_b_term',
+          title: 'Task B',
+          status: 'passed',
+          flags: [],
+          round: 1,
+          checklist: { total: 1, implemented: 1, audited: 1 },
+          lastAudit: {
+            verb: 'PASS',
+            round: 1,
+            counts: { p0: 0, p1: 0, p2: 0, p3: 0, p4: 0 },
+            blocking: ['P0'],
+            blockingCount: 0,
+            findingsCount: 0,
+            summary: 'Round 1 PASS initial audit',
+          },
+          createdAt: 100,
+          updatedAt: 800,
+          isTerminal: false,
+          needsAttention: false,
+        },
+      ],
+    });
+
+    const view = render(<GlobalTaskModeView onExit={vi.fn()} onJumpToSession={vi.fn()} proUnlocked />);
+    await waitFor(() => expect(cardResolvers.has('tsk_a_live:Active A working')).toBe(true));
+    await act(async () => {
+      cardResolvers.get('tsk_a_live:Active A working')!({ summary: 'AI A working', summarized: true });
+    });
+    await waitFor(() => expect(cardResolvers.has('tsk_b_term:Round 1 PASS initial audit')).toBe(true));
+    await act(async () => {
+      cardResolvers.get('tsk_b_term:Round 1 PASS initial audit')!({ summary: 'AI B Audit R1', summarized: true });
+    });
+    await waitFor(() => {
+      expect(document.querySelector('[data-testid="task-mode-card-tsk_b_term"] .global-task-audit-strip-summary')?.textContent).toBe('AI B Audit R1');
+    });
+
+    // B transitions to terminal 'done' with updated audit summary while A remains active and B's new terminal summary hangs!
+    await act(async () => {
+      globalTaskModeStore.setState({
+        tasks: [
+          {
+            serverId: 'srv-1',
+            serverName: 'M3',
+            serverOnline: true,
+            projectName: 'imcodes',
+            brainSession: 'deck_act_a',
+            brainLabel: 'Main A',
+            taskId: 'tsk_a_live',
+            title: 'Active Task A',
+            status: 'working',
+            flags: [],
+            round: 1,
+            checklist: { total: 1, implemented: 0, audited: 0 },
+            liveSummary: 'Active A working',
+            createdAt: 100,
+            updatedAt: 900,
+            isTerminal: false,
+            needsAttention: false,
+          },
+          {
+            serverId: 'srv-1',
+            serverName: 'M3',
+            serverOnline: true,
+            projectName: 'imcodes',
+            brainSession: 'deck_term_b',
+            brainLabel: 'Main B',
+            taskId: 'tsk_b_term',
+            title: 'Task B',
+            status: 'done',
+            flags: [],
+            round: 2,
+            checklist: { total: 1, implemented: 1, audited: 1 },
+            lastAudit: {
+              verb: 'PASS',
+              round: 2,
+              counts: { p0: 0, p1: 0, p2: 0, p3: 0, p4: 0 },
+              blocking: ['P0'],
+              blockingCount: 0,
+              findingsCount: 0,
+              summary: 'Round 2 PASS HEAD 1234567890ab noisy terminal log',
+            },
+            createdAt: 100,
+            updatedAt: 950,
+            isTerminal: true,
+            needsAttention: false,
+          },
+        ],
+      });
+    });
+
+    await waitFor(() => expect(cardResolvers.has('tsk_b_term:Round 2 PASS HEAD 1234567890ab noisy terminal log')).toBe(true));
+    // While R2 terminal summary hangs (and A is still active), B MUST keep showing old Crown 'AI B Audit R1' (never raw log)!
+    const bCard = document.querySelector('[data-testid="task-mode-card-tsk_b_term"]')!;
+    expect(bCard.querySelector('.global-task-audit-strip-summary')?.textContent).toBe('AI B Audit R1');
+    expect(bCard.querySelector('[data-testid="task-mode-audit-ai-badge-tsk_b_term"]')).not.toBeNull();
+
+    // Resolving R2 terminal summary replaces 'AI B Audit R1' directly with 'AI B Audit R2'!
+    await act(async () => {
+      cardResolvers.get('tsk_b_term:Round 2 PASS HEAD 1234567890ab noisy terminal log')!({ summary: 'AI B Audit R2', summarized: true });
+    });
+    await waitFor(() => {
+      expect(bCard.querySelector('.global-task-audit-strip-summary')?.textContent).toBe('AI B Audit R2');
+      expect(bCard.querySelector('[data-testid="task-mode-audit-ai-badge-tsk_b_term"]')).not.toBeNull();
+    });
+
+    view.unmount();
+    resetNativeProTaskSummaryCacheForTesting();
+  });
 });
