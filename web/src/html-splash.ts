@@ -29,13 +29,21 @@ export interface ResolveSplashExitTimingOptions {
 function readAndConsumeNativeWarmRestore(win: SplashRuntimeWindow | null): boolean {
   if (!win) return false;
   let warmRestore = false;
-  if (win.__imcodesSplashWarmRestore === true) {
-    warmRestore = true;
-  }
   try {
-    delete win.__imcodesSplashWarmRestore;
+    if (win.__imcodesSplashWarmRestore === true) {
+      warmRestore = true;
+    }
+    try {
+      delete win.__imcodesSplashWarmRestore;
+    } catch {
+      try {
+        win.__imcodesSplashWarmRestore = undefined;
+      } catch {
+        // Ignore non-writable/throwing warm-restore property
+      }
+    }
   } catch {
-    win.__imcodesSplashWarmRestore = undefined;
+    // Ignore restricted __imcodesSplashWarmRestore getter
   }
   try {
     if (win.__imcodesAndroidSplashBridge?.consumeWarmRestore?.() === true) {
@@ -45,6 +53,38 @@ function readAndConsumeNativeWarmRestore(win: SplashRuntimeWindow | null): boole
     // Ignore native bridge errors
   }
   return warmRestore;
+}
+
+function resolveSessionStorage(
+  explicitStorage: Pick<Storage, 'getItem' | 'setItem'> | null | undefined,
+  win: SplashRuntimeWindow | null,
+  hasExplicitWin: boolean,
+): Pick<Storage, 'getItem' | 'setItem'> | null {
+  if (explicitStorage !== undefined) return explicitStorage;
+  try {
+    if (hasExplicitWin) {
+      return win?.sessionStorage ?? null;
+    }
+    return win?.sessionStorage ?? (typeof sessionStorage !== 'undefined' ? sessionStorage : null);
+  } catch {
+    return null;
+  }
+}
+
+function resolvePerformance(
+  explicitPerf: Pick<Performance, 'getEntriesByType'> | null | undefined,
+  win: SplashRuntimeWindow | null,
+  hasExplicitWin: boolean,
+): Pick<Performance, 'getEntriesByType'> | null {
+  if (explicitPerf !== undefined) return explicitPerf;
+  try {
+    if (hasExplicitWin) {
+      return win?.performance ?? null;
+    }
+    return win?.performance ?? (typeof performance !== 'undefined' ? performance : null);
+  } catch {
+    return null;
+  }
 }
 
 function readNavigationReload(perf: Pick<Performance, 'getEntriesByType'> | null): boolean {
@@ -75,9 +115,17 @@ function markColdBootSession(storage: Pick<Storage, 'getItem' | 'setItem'> | nul
  * - All warm restores, reloads, native callbacks, and desktop/web loads: 0ms immediate exit.
  */
 export function resolveSplashExitTiming(opts: ResolveSplashExitTimingOptions): SplashExitTiming {
-  const win = opts.win !== undefined
-    ? opts.win
-    : (typeof window !== 'undefined' ? (window as SplashRuntimeWindow) : null);
+  const hasExplicitWin = opts.win !== undefined;
+  let win: SplashRuntimeWindow | null = null;
+  if (hasExplicitWin) {
+    win = opts.win ?? null;
+  } else {
+    try {
+      win = typeof window !== 'undefined' ? (window as SplashRuntimeWindow) : null;
+    } catch {
+      win = null;
+    }
+  }
 
   if (opts.nativeCallback === true) {
     return {
@@ -97,9 +145,7 @@ export function resolveSplashExitTiming(opts: ResolveSplashExitTimingOptions): S
     };
   }
 
-  const storage = opts.storage !== undefined
-    ? opts.storage
-    : (win?.sessionStorage ?? (typeof sessionStorage !== 'undefined' ? sessionStorage : null));
+  const storage = resolveSessionStorage(opts.storage, win, hasExplicitWin);
 
   let alreadyColdBooted = false;
   if (storage) {
@@ -110,9 +156,7 @@ export function resolveSplashExitTiming(opts: ResolveSplashExitTimingOptions): S
     }
   }
 
-  const perf = opts.perf !== undefined
-    ? opts.perf
-    : (win?.performance ?? (typeof performance !== 'undefined' ? performance : null));
+  const perf = resolvePerformance(opts.perf, win, hasExplicitWin);
   const isNavigationReload = readNavigationReload(perf);
 
   if (nativeWarmRestore || alreadyColdBooted || isNavigationReload) {

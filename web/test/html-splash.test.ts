@@ -198,6 +198,75 @@ describe('resolveSplashExitTiming', () => {
       immediate: true,
     });
   });
+
+  it('handles restricted property getters (sessionStorage / performance / warmRestore) without throwing', () => {
+    const coldWithThrowingGetter = resolveSplashExitTiming({
+      isNativeMobile: true,
+      win: {
+        __imcodesSplashWarmRestore: false,
+        get sessionStorage(): Storage {
+          throw new DOMException('restricted', 'SecurityError');
+        },
+        get performance(): Performance {
+          throw new DOMException('restricted', 'SecurityError');
+        },
+      },
+    });
+    expect(coldWithThrowingGetter).toEqual({
+      minPaintMs: 2000,
+      exitMs: 80,
+      immediate: false,
+    });
+
+    const warmWithThrowingGetter = resolveSplashExitTiming({
+      isNativeMobile: true,
+      win: {
+        __imcodesSplashWarmRestore: true,
+        get sessionStorage(): Storage {
+          throw new DOMException('restricted', 'SecurityError');
+        },
+      },
+    });
+    expect(warmWithThrowingGetter).toEqual({
+      minPaintMs: 0,
+      exitMs: 0,
+      immediate: true,
+    });
+
+    const reloadWithThrowingStorageGetter = resolveSplashExitTiming({
+      isNativeMobile: true,
+      win: {
+        get sessionStorage(): Storage {
+          throw new DOMException('restricted', 'SecurityError');
+        },
+        performance: {
+          getEntriesByType: () => [{ type: 'reload' } as PerformanceEntry],
+        },
+      },
+    });
+    expect(reloadWithThrowingStorageGetter).toEqual({
+      minPaintMs: 0,
+      exitMs: 0,
+      immediate: true,
+    });
+
+    const throwingWarmRestoreGetter = resolveSplashExitTiming({
+      isNativeMobile: true,
+      win: {
+        get __imcodesSplashWarmRestore(): boolean {
+          throw new DOMException('restricted', 'SecurityError');
+        },
+        get sessionStorage(): Storage {
+          throw new DOMException('restricted', 'SecurityError');
+        },
+      },
+    });
+    expect(throwingWarmRestoreGetter).toEqual({
+      minPaintMs: 2000,
+      exitMs: 80,
+      immediate: false,
+    });
+  });
 });
 
 describe('dismissHtmlSplashForDirectEntry', () => {
