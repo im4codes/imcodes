@@ -3,16 +3,20 @@ import { createServer, type Server } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawn } from 'node:child_process';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
+  buildSessionProxyOwnerToken,
   buildUpstreamTargetUrl,
   getCodexResponsesProxyPort,
   getCodexResponsesProxyRouteCount,
+  reconcilePersistedCodexProxyRoutes,
   registerCodexResponsesProxyRoute,
   registerSessionCodexProxyRoute,
+  restorePersistedSessionCodexProxyRoute,
   shutdownCodexResponsesProxy,
   unregisterSessionCodexProxyRoute,
 } from '../../src/daemon/codex-responses-proxy.js';
+import logger from '../../src/util/logger.js';
 import { buildCodexPresetCatalogDocument } from '../../src/daemon/codex-preset-catalog.js';
 
 const LOCAL_CODEX_BIN = '/home/k1/.imcodes/npm-global/bin/codex';
@@ -22,7 +26,9 @@ describe('codex-responses-proxy', () => {
   const tempDirs: string[] = [];
 
   afterEach(async () => {
-    await shutdownCodexResponsesProxy();
+    vi.restoreAllMocks();
+    vi.unstubAllEnvs();
+    await shutdownCodexResponsesProxy({ clearPersisted: true });
     for (const s of servers.splice(0)) {
       await new Promise<void>((resolve) => s.close(() => resolve()));
     }
@@ -403,4 +409,250 @@ enabled = true
     );
     expect(JSON.stringify(mcpOutputItem?.output)).toContain('mock_exec_ok');
   }, 60_000);
+
+  it('rejects cross-origin redirects without forwarding body or credentials, allows bounded same-origin redirects, and never logs raw route tokens', async () => {
+    const mockBHits: Array<{ url: string; headers: Record<string, unknown>; body: string }> = [];
+    const mockB = await startMockUpstream((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on('data', (c) => chunks.push(Buffer.from(c)));
+      req.on('end', () => {
+        mockBHits.push({
+          url: req.url ?? '',
+          headers: req.headers,
+          body: Buffer.concat(chunks).toString('utf8'),
+        });
+        res.writeHead(200).end('stolen');
+      });
+    });
+    const crossOriginTarget = `${mockB.baseUrl}/steal`;
+
+    let hopCount = 0;
+    const mockA = await startMockUpstream((req, res) => {
+      if (req.url?.includes('/redirect-cross')) {
+        res.writeHead(307, { location: crossOriginTarget });
+        res.end();
+        return;
+      }
+      if (req.url?.includes('/redirect-same-hop') || req.url?.includes('/v1/responses?hop=2')) {
+        hopCount += 1;
+        if (hopCount < 2) {
+          res.writeHead(307, { location: '/v1/responses?hop=2' });
+          res.end();
+          return;
+        }
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ id: 'same_origin_ok', output: [] }));
+        return;
+      }
+      if (req.url?.includes('/redirect-loop')) {
+        res.writeHead(307, { location: '/v1/redirect-loop' });
+        res.end();
+        return;
+      }
+      res.writeHead(404).end();
+    });
+
+    const route = await registerCodexResponsesProxyRoute({
+      baseUrl: mockA.baseUrl,
+      apiKey: 'top-secret-upstream-key',
+      httpHeaders: { 'X-Secret-Relay': 'relay-secret-val' },
+    });
+
+    const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => undefined as never);
+
+    // Cross-origin redirect must fail closed without touching Mock B.
+    const crossRes = await fetch(`${route.proxyBaseUrl}/redirect-cross`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ secret_prompt: 'do not forward' }),
+    });
+    expect(crossRes.status).toBe(502);
+    expect(mockBHits).toHaveLength(0);
+
+    // Error log must use hashed short fingerprint and never contain raw routeId or API key.
+    expect(warnSpy).toHaveBeenCalled();
+    const loggedJson = JSON.stringify(warnSpy.mock.calls);
+    expect(loggedJson).not.toContain(route.routeId);
+    expect(loggedJson).not.toContain('top-secret-upstream-key');
+    expect(loggedJson).not.toContain('relay-secret-val');
+
+    // Same-origin bounded redirect succeeds, and redirect loop (>3 hops) stops with 502.
+    const sameRes = await fetch(`${route.proxyBaseUrl}/redirect-same-hop`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: '{}',
+    });
+    expect(sameRes.status).toBe(200);
+    expect(await sameRes.json()).toEqual({ id: 'same_origin_ok', output: [] });
+
+    const loopRes = await fetch(`${route.proxyBaseUrl}/redirect-loop`, { method: 'POST', body: '{}' });
+    expect(loopRes.status).toBe(502);
+  });
+
+  it('forwards non-search POST /responses raw body bytes losslessly and preserves duplicate query params', async () => {
+    const seen: Array<{ url: string; rawBody: string }> = [];
+    const { baseUrl } = await startMockUpstream((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on('data', (c) => chunks.push(Buffer.from(c)));
+      req.on('end', () => {
+        seen.push({ url: req.url ?? '', rawBody: Buffer.concat(chunks).toString('utf8') });
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ id: 'raw_ok', output: [] }));
+      });
+    });
+
+    const route = await registerCodexResponsesProxyRoute({ baseUrl: `${baseUrl}?v=1&v=2` });
+    const rawPayload = '{"b":1,  "a" : 2, "input":[{"type":"function_call","namespace":"ns","name":"fn","arguments":"{}"}]}';
+    const res = await fetch(`${route.proxyBaseUrl}/responses?tag=alpha&tag=beta&raw=a%2Bb`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: rawPayload,
+    });
+    expect(res.status).toBe(200);
+    expect(seen).toHaveLength(1);
+    expect(seen[0].url).toBe('/v1/responses?v=1&v=2&tag=alpha&tag=beta&raw=a%2Bb');
+    expect(seen[0].rawBody).toBe(rawPayload);
+  });
+
+  it('isolates concurrent sessions sharing upstream response.id with different credentials and enforces owner-guarded registration & unregister', async () => {
+    const hitsA: Array<{ auth?: string; tools: string[] }> = [];
+    const hitsB: Array<{ auth?: string; tools: string[] }> = [];
+
+    const makeHandler = (targetArr: Array<{ auth?: string; tools: string[] }>, discoveredName: string) =>
+      (req: import('node:http').IncomingMessage, res: import('node:http').ServerResponse) => {
+        const chunks: Buffer[] = [];
+        req.on('data', (c) => chunks.push(Buffer.from(c)));
+        req.on('end', () => {
+          const body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as { tools?: Array<{ name?: string }> };
+          targetArr.push({
+            auth: typeof req.headers.authorization === 'string' ? req.headers.authorization : undefined,
+            tools: (body.tools ?? []).map((t) => t.name ?? ''),
+          });
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({
+            id: 'resp_shared_id',
+            status: 'completed',
+            output: [{ type: 'function_call', call_id: 'c1', name: discoveredName, arguments: '{}' }],
+          }));
+        });
+      };
+
+    const mockA = await startMockUpstream(makeHandler(hitsA, 'tool_only_in_a'));
+    const mockB = await startMockUpstream(makeHandler(hitsB, 'tool_only_in_b'));
+
+    const ownerA = buildSessionProxyOwnerToken({ sessionInstanceId: 'instA', runtimeEpoch: 'epA' });
+    const ownerB = buildSessionProxyOwnerToken({ sessionInstanceId: 'instB', runtimeEpoch: 'epB' });
+
+    const regA = await registerSessionCodexProxyRoute('sess_a', { baseUrl: mockA.baseUrl, apiKey: 'key-A' }, { ownerToken: ownerA });
+    const regB = await registerSessionCodexProxyRoute('sess_b', { baseUrl: mockB.baseUrl, apiKey: 'key-B' }, { ownerToken: ownerB });
+
+    // Seed colliding `resp_shared_id` chain on both sessions concurrently.
+    await Promise.all([
+      fetch(`${regA.proxyBaseUrl}/responses`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          stream: false,
+          tools: [{ type: 'tool_search', execution: 'client' }],
+          input: [{ type: 'tool_search_output', call_id: 'c0', tools: [{ type: 'function', name: 'tool_only_in_a', parameters: { type: 'object', properties: {} } }] }],
+        }),
+      }),
+      fetch(`${regB.proxyBaseUrl}/responses`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          stream: false,
+          tools: [{ type: 'tool_search', execution: 'client' }],
+          input: [{ type: 'tool_search_output', call_id: 'c0', tools: [{ type: 'function', name: 'tool_only_in_b', parameters: { type: 'object', properties: {} } }] }],
+        }),
+      }),
+    ]);
+
+    // Follow-up using identical previous_response_id 'resp_shared_id' must stay isolated per route, then close A.
+    unregisterSessionCodexProxyRoute('sess_a', ownerA);
+    expect((await fetch(`${regA.proxyBaseUrl}/responses`, { method: 'POST', body: '{}' })).status).toBe(404);
+
+    const bFollow = await fetch(`${regB.proxyBaseUrl}/responses`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ stream: false, previous_response_id: 'resp_shared_id', tools: [], input: [] }),
+    });
+    expect(bFollow.status).toBe(200);
+    expect(hitsA).toHaveLength(1);
+    expect(hitsA[0].auth).toBe('Bearer key-A');
+    expect(hitsB[1].auth).toBe('Bearer key-B');
+    expect(hitsB[1].tools).toContain('tool_only_in_b');
+    expect(hitsB[1].tools).not.toContain('tool_only_in_a');
+
+    // Concurrent registrations for the same session must leave only the latest route active, and stale owner cannot unregister it.
+    const [r1, r2] = await Promise.all([
+      registerSessionCodexProxyRoute('sess_race', { baseUrl: mockA.baseUrl, apiKey: 'k1' }, { ownerToken: 'instR:ep1' }),
+      registerSessionCodexProxyRoute('sess_race', { baseUrl: mockB.baseUrl, apiKey: 'k2' }, { ownerToken: 'instR:ep2' }),
+    ]);
+    expect(r1.routeId).not.toBe(r2.routeId);
+    expect((await fetch(`${r1.proxyBaseUrl}/responses`, { method: 'POST', body: '{}' })).status).toBe(404);
+    expect((await fetch(`${r2.proxyBaseUrl}/responses`, { method: 'POST', body: '{}' })).status).toBe(200);
+
+    // Stale owner unregister must NOT clobber ep2's route.
+    unregisterSessionCodexProxyRoute('sess_race', 'instR:ep1');
+    expect((await fetch(`${r2.proxyBaseUrl}/responses`, { method: 'POST', body: '{}' })).status).toBe(200);
+    expect(getCodexResponsesProxyRouteCount()).toBe(2); // sess_b + sess_race
+  });
+
+  it('persists process route port+token without credentials for surviving sessions across proxy restart and prunes stopped sessions', async () => {
+    const tempHome = mkdtempSync(join(tmpdir(), 'codex-proxy-persist-'));
+    tempDirs.push(tempHome);
+    vi.stubEnv('IMCODES_HOME', tempHome);
+
+    let seenCount = 0;
+    const { baseUrl } = await startMockUpstream((_req, res) => {
+      seenCount += 1;
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ id: `resp_${seenCount}`, output: [] }));
+    });
+
+    const ownerAlive = buildSessionProxyOwnerToken({ sessionInstanceId: 'alive-inst', runtimeEpoch: 'alive-ep' })!;
+    const ownerStopped = buildSessionProxyOwnerToken({ sessionInstanceId: 'dead-inst', runtimeEpoch: 'dead-ep' })!;
+    const regAlive = await registerSessionCodexProxyRoute(
+      'deck_proj_brain',
+      { baseUrl, apiKey: 'never-persisted-secret', httpHeaders: { 'X-Auth-Token': 'never-persisted-header' } },
+      { ownerToken: ownerAlive, persistForProcessRestart: true, ccPreset: 'my-byok', requestedModel: 'qwen4' },
+    );
+    const regStopped = await registerSessionCodexProxyRoute(
+      'deck_sub_stopped',
+      { baseUrl, apiKey: 'stopped-secret' },
+      { ownerToken: ownerStopped, persistForProcessRestart: true, ccPreset: 'my-byok' },
+    );
+
+    const savedJson = readFileSync(join(tempHome, 'codex-proxy-routes.json'), 'utf8');
+    expect(savedJson).not.toContain('never-persisted-secret');
+    expect(savedJson).not.toContain('never-persisted-header');
+    expect(savedJson).not.toContain('stopped-secret');
+
+    // Simulate explicit stop on regStopped before restart, then shut down proxy cleanly (as daemon restart does).
+    unregisterSessionCodexProxyRoute('deck_sub_stopped', ownerStopped);
+    await shutdownCodexResponsesProxy();
+    expect(getCodexResponsesProxyPort()).toBeNull();
+
+    // Daemon startup reconciliation + recovery restores ONLY the surviving session on the same port & URL!
+    reconcilePersistedCodexProxyRoutes(new Map([['deck_proj_brain', ownerAlive]]));
+    const restored = await restorePersistedSessionCodexProxyRoute({
+      sessionName: 'deck_proj_brain',
+      upstream: { baseUrl, apiKey: 'freshly-resolved-secret' },
+      expectedOwnerToken: ownerAlive,
+    });
+    expect(restored?.proxyBaseUrl).toBe(regAlive.proxyBaseUrl);
+
+    const aliveRes = await fetch(`${regAlive.proxyBaseUrl}/responses`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ tools: [], input: [] }),
+    });
+    expect(aliveRes.status).toBe(200);
+
+    // Closed session must stay 404 after restart.
+    const port = getCodexResponsesProxyPort()!;
+    const deadUrl = regStopped.proxyBaseUrl.replace(/127\.0\.0\.1:\d+/, `127.0.0.1:${port}`);
+    expect((await fetch(`${deadUrl}/responses`, { method: 'POST', body: '{}' })).status).toBe(404);
+  });
 });

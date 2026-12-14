@@ -113,12 +113,18 @@ import {
 import {
   CUSTOM_PROVIDER_SDK_AGENT_TYPES,
   normalizeCcPresetName,
-  sanitizeCcPresetHttpHeaders,
   type KimiLlmConfig,
 } from '../../shared/cc-presets.js';
 import {
-  registerSessionCodexProxyRoute,
-  shouldUseCodexResponsesProxy,
+  bindProcessSessionCodexProxy,
+  buildProcessPresetLaunchOptions,
+  resolveProcessPresetLaunchState,
+  restoreSurvivingCodexProxyRouteIfNeeded,
+  type ResolvedProcessPresetLaunchState,
+} from '../daemon/codex-process-preset.js';
+import {
+  buildSessionProxyOwnerToken,
+  reconcilePersistedCodexProxyRoutes,
   unregisterSessionCodexProxyRoute,
   type CodexResponsesProxyUpstream,
 } from '../daemon/codex-responses-proxy.js';
@@ -134,12 +140,6 @@ import { readBoundedTimeoutMs } from './transport-context-budget.js';
 import { withTimeoutOutcome } from '../util/timeout-outcome.js';
 import { resolveContextWindow } from '../util/model-context.js';
 import { USAGE_CONTEXT_WINDOW_SOURCES } from '../../shared/usage-context-window.js';
-import {
-  CODEX_DEFAULT_CONTEXT_WINDOW,
-  ensureCodexPresetCatalogFileSync,
-  resolveCodexAutoCompactTokenLimit,
-  shouldGenerateCodexPresetCatalog,
-} from '../daemon/codex-preset-catalog.js';
 import { QWEN_AUTH_TYPES } from '../../shared/qwen-auth.js';
 import { TIMELINE_SUPPRESS_PUSH_FIELD } from '../../shared/push-notifications.js';
 import { IMCODES_SESSION_ENV, IMCODES_SESSION_LABEL_ENV } from '../../shared/imcodes-send.js';
@@ -597,6 +597,7 @@ export async function stopProject(
           }
         }
         authorizeClosedSessionRemoval(record.name);
+        unregisterSessionCodexProxyRoute(record.name, buildSessionProxyOwnerToken(record));
         removeSession(record.name);
         cleanupSessionSharedMachineAuthorityOnRemoval(record.name);
         if (record.agentType === 'shell') {
@@ -664,8 +665,10 @@ export async function teardownProject(projectName: string): Promise<void> {
       await transportRuntime.kill().catch(() => {});
       transportRuntimes.delete(s.name);
     } else if (rustPtyHost.hasSession(s.name)) {
+      unregisterSessionCodexProxyRoute(s.name, buildSessionProxyOwnerToken(s));
       await rustPtyHost.closeSession(s.name, 'project_teardown').catch(() => {});
     } else {
+      unregisterSessionCodexProxyRoute(s.name, buildSessionProxyOwnerToken(s));
       await killSession(s.name).catch(() => {});
     }
   }
@@ -714,6 +717,7 @@ export async function initOnStartup(): Promise<void> {
       } else {
         await killSession(record.name).catch(() => {});
       }
+      unregisterSessionCodexProxyRoute(record.name);
       removeSession(record.name);
       cleanupSessionSharedMachineAuthorityOnRemoval(record.name);
       if (record.agentType === 'shell') {
@@ -828,6 +832,17 @@ const DECK_SESSION_RE = /^deck_(.+)_(brain|w\d+)$/;
 export async function restoreFromStore(): Promise<void> {
   const all = storeSessions();
   const live = await tmuxListSessions();
+  const liveSet = new Set(live);
+  const activeProxyOwners = new Map<string, string | undefined>();
+  for (const s of all) {
+    if (s.state === 'stopped' || s.agentType !== 'codex' || isStoredTransportSession(s)) continue;
+    const backend = getLiveSessionTerminalBackend(s.name, s);
+    const maybeAlive = backend === 'rust-pty' ? rustPtyHost.isAlive(s.name) : liveSet.has(s.name);
+    if (maybeAlive) {
+      activeProxyOwners.set(s.name, buildSessionProxyOwnerToken(s));
+    }
+  }
+  reconcilePersistedCodexProxyRoutes(activeProxyOwners);
 
   // Reserve every known Claude session transcript UUID up front, before any
   // watcher starts polling. This covers claude-code-sdk (transport) sessions,
@@ -875,10 +890,12 @@ export async function restoreFromStore(): Promise<void> {
       logger.info({ session: s.name, agentType: s.agentType, isLive, codexSessionId: s.codexSessionId ?? null }, 'Restoring sub-session watcher');
       if (!isLive) {
         // Mark dead sub-sessions as stopped so the health poller doesn't restart them
+        unregisterSessionCodexProxyRoute(s.name, buildSessionProxyOwnerToken(s));
         upsertSession({ ...s, state: 'stopped', updatedAt: Date.now() });
         continue;
       }
       if (!(await isPaneAlive(s.name))) {
+        unregisterSessionCodexProxyRoute(s.name, buildSessionProxyOwnerToken(s));
         if (shouldAutoRespawnDeadProcessSubSession(s)) {
           logger.info({ session: s.name, agentType: s.agentType }, 'Sub-session pane dead on restore with pending continuation, respawning');
           try {
@@ -894,17 +911,20 @@ export async function restoreFromStore(): Promise<void> {
       }
       if (s.agentType === 'claude-code' && s.ccSessionId && s.projectDir && !isWatching(s.name)) {
         startCCWatcher(s.name, s.projectDir, s.ccSessionId);
-      } else if (s.agentType === 'codex' && s.codexSessionId && !isCodexWatching(s.name)) {
-        findRolloutPathByUuid(s.codexSessionId).then((rolloutPath) => {
-          logger.info({ session: s.name, rolloutPath }, 'Sub-session codex watcher: rollout lookup result');
-          if (rolloutPath) {
-            startCodexWatchingFile(s.name, rolloutPath).catch((e) =>
-              logger.warn({ err: e, session: s.name }, 'Sub-session codex watcher startFile failed'));
-          } else {
-            startCodexWatchingById(s.name, s.codexSessionId!).catch((e) =>
-              logger.warn({ err: e, session: s.name }, 'Sub-session codex watcher startById failed'));
-          }
-        }).catch((e) => logger.warn({ err: e, session: s.name }, 'Sub-session codex watcher findRollout failed'));
+      } else if (s.agentType === 'codex') {
+        await restoreSurvivingCodexProxyRouteIfNeeded(s);
+        if (s.codexSessionId && !isCodexWatching(s.name)) {
+          findRolloutPathByUuid(s.codexSessionId).then((rolloutPath) => {
+            logger.info({ session: s.name, rolloutPath }, 'Sub-session codex watcher: rollout lookup result');
+            if (rolloutPath) {
+              startCodexWatchingFile(s.name, rolloutPath).catch((e) =>
+                logger.warn({ err: e, session: s.name }, 'Sub-session codex watcher startFile failed'));
+            } else {
+              startCodexWatchingById(s.name, s.codexSessionId!).catch((e) =>
+                logger.warn({ err: e, session: s.name }, 'Sub-session codex watcher startById failed'));
+            }
+          }).catch((e) => logger.warn({ err: e, session: s.name }, 'Sub-session codex watcher findRollout failed'));
+        }
       } else if (s.agentType === 'opencode' && !s.opencodeSessionId) {
         const opencodeId = await recoverOpenCodeSessionId(s);
         if (opencodeId) {
@@ -1013,27 +1033,30 @@ export async function restoreFromStore(): Promise<void> {
         // working, just without structured event tracking until next restart.
         logger.warn({ session: hydrated.name }, 'Live Claude session has no recoverable ccSessionId; skipping watcher (will not interrupt running task)');
       }
-    } else if (hydrated.agentType === 'codex' && hydrated.projectDir && !isCodexWatching(hydrated.name)) {
-      if (hydrated.codexSessionId) {
-        findRolloutPathByUuid(hydrated.codexSessionId).then((rolloutPath) => {
-          if (rolloutPath) {
-            startCodexWatchingFile(hydrated.name, rolloutPath).catch((e) =>
-              logger.warn({ err: e, session: hydrated.name }, 'codex-watcher startWatchingSpecificFile failed (restore)'),
-            );
-          } else {
+    } else if (hydrated.agentType === 'codex') {
+      await restoreSurvivingCodexProxyRouteIfNeeded(hydrated);
+      if (hydrated.projectDir && !isCodexWatching(hydrated.name)) {
+        if (hydrated.codexSessionId) {
+          findRolloutPathByUuid(hydrated.codexSessionId).then((rolloutPath) => {
+            if (rolloutPath) {
+              startCodexWatchingFile(hydrated.name, rolloutPath).catch((e) =>
+                logger.warn({ err: e, session: hydrated.name }, 'codex-watcher startWatchingSpecificFile failed (restore)'),
+              );
+            } else {
+              startCodexWatching(hydrated.name, hydrated.projectDir).catch((e) =>
+                logger.warn({ err: e, session: hydrated.name }, 'codex-watcher start failed (restore uuid fallback)'),
+              );
+            }
+          }).catch(() => {
             startCodexWatching(hydrated.name, hydrated.projectDir).catch((e) =>
-              logger.warn({ err: e, session: hydrated.name }, 'codex-watcher start failed (restore uuid fallback)'),
+              logger.warn({ err: e, session: hydrated.name }, 'codex-watcher start failed (restore)'),
             );
-          }
-        }).catch(() => {
+          });
+        } else {
           startCodexWatching(hydrated.name, hydrated.projectDir).catch((e) =>
             logger.warn({ err: e, session: hydrated.name }, 'codex-watcher start failed (restore)'),
           );
-        });
-      } else {
-        startCodexWatching(hydrated.name, hydrated.projectDir).catch((e) =>
-          logger.warn({ err: e, session: hydrated.name }, 'codex-watcher start failed (restore)'),
-        );
+        }
       }
     } else if (hydrated.agentType === 'opencode' && hydrated.projectDir && hydrated.opencodeSessionId && !isOpenCodeWatching(hydrated.name)) {
       startOpenCodeWatching(hydrated.name, hydrated.projectDir, hydrated.opencodeSessionId).catch((e) =>
@@ -1240,21 +1263,7 @@ export async function respawnSession(record: SessionRecord): Promise<boolean> {
     ccSessionId,
     codexSessionId: effectiveRecord.codexSessionId,
     opencodeSessionId: effectiveRecord.opencodeSessionId,
-    ...(effectiveRecord.agentType === 'codex' && launchPresetState.resolvedModel
-      ? { codexModel: launchPresetState.resolvedModel }
-      : {}),
-    ...(effectiveRecord.agentType === 'codex' && launchPresetState.codexContextWindow
-      ? {
-          codexContextWindow: launchPresetState.codexContextWindow,
-          ...(launchPresetState.codexAutoCompactTokenLimit ? { codexAutoCompactTokenLimit: launchPresetState.codexAutoCompactTokenLimit } : {}),
-        }
-      : {}),
-    ...(effectiveRecord.agentType === 'codex' && launchPresetState.codexCatalogPath
-      ? { codexCatalogPath: launchPresetState.codexCatalogPath }
-      : {}),
-    ...(effectiveRecord.agentType === 'claude-code' && launchPresetState.resolvedModel
-      ? { requestedModel: launchPresetState.resolvedModel }
-      : {}),
+    ...buildProcessPresetLaunchOptions(effectiveRecord.agentType, launchPresetState),
     nativeAgentsFenced,
   };
   const cmd = driver.buildResumeCommand(record.name, launchOpts) ?? driver.buildLaunchCommand(record.name, launchOpts);
@@ -1269,6 +1278,11 @@ export async function respawnSession(record: SessionRecord): Promise<boolean> {
   const useRustPty = liveBackend === 'rust-pty';
   const resourceSessionInstanceId = record.sessionInstanceId?.trim() || randomUUID();
   const resourceRuntimeEpoch = randomUUID();
+  const sessionProxyOwnerToken = buildSessionProxyOwnerToken({
+    sessionInstanceId: resourceSessionInstanceId,
+    runtimeEpoch: resourceRuntimeEpoch,
+  });
+  const previousProxyOwnerToken = buildSessionProxyOwnerToken(record);
   const mergedEnv: Record<string, string> = {
     ...launchPresetState.env,
     ...imcodesStateDirEnv(),
@@ -1282,178 +1296,191 @@ export async function respawnSession(record: SessionRecord): Promise<boolean> {
     ...shellHistoryEnv(record.name, effectiveRecord.agentType, effectiveRecord.shellBin),
   };
 
-  if (effectiveRecord.agentType === 'codex' && launchPresetState.codexProxyUpstream) {
-    const registeredProxy = await registerSessionCodexProxyRoute(record.name, launchPresetState.codexProxyUpstream);
-    mergedEnv['OPENAI_BASE_URL'] = registeredProxy.proxyBaseUrl;
-    if (mergedEnv['CODEX_BASE_URL']) {
-      mergedEnv['CODEX_BASE_URL'] = registeredProxy.proxyBaseUrl;
-    }
-  } else {
-    unregisterSessionCodexProxyRoute(record.name);
-  }
-
-  if (useRustPty) {
-    try {
-      await rustPtyHost.openSession(record.name, {
-        shellBin: effectiveRecord.shellBin,
-        agentType: effectiveRecord.agentType,
-        cwd: projectDir,
-        env: {
-          ...mergedEnv,
-          [IMCODES_SESSION_LABEL_ENV]: record.label?.trim() || record.name,
-        },
-      });
-    } catch (error) {
-      throw markLaunchFailure(record, error);
-    }
-    const updated: SessionRecord = {
-      ...effectiveRecord,
-      restarts: record.restarts + 1,
-      restartTimestamps: [...recentRestarts, now],
-      state: 'idle',
-      sessionInstanceId: resourceSessionInstanceId,
-      runtimeEpoch: resourceRuntimeEpoch,
-      hookCredential,
-      ...(isShellLike ? { terminalBackend: 'rust-pty' as const } : {}),
-      updatedAt: now,
-    };
-    if (launchPresetState.contextWindow !== undefined) {
-      updated.presetContextWindow = launchPresetState.contextWindow;
-    } else if ('presetContextWindow' in updated) {
-      delete updated.presetContextWindow;
-    }
-    upsertSession(updated);
-    void import('../daemon/command-handler.js')
-      .then((ch) => (typeof ch.rebindActiveTerminalSubscription === 'function' ? ch.rebindActiveTerminalSubscription(record.name) : undefined))
-      .catch(() => {});
-    return true;
-  }
-
-  let preparedWinTargets: import('./win-launch.js').ResolvedWinTargetPlan | undefined;
-  if (BACKEND === 'conpty' && winLaunch) {
-    const { preflightConptyWinLaunch } = await import('./conpty.js');
-    preparedWinTargets = preflightConptyWinLaunch(winLaunch, mergedEnv);
-  }
-
-  // A process pane respawn: the old CLI process (and anything it hosted) is gone.
-  const oldResources = await releaseSessionChildResources(record, { providerThreadContinues: false });
-  if (oldResources.failed > 0) {
-    throw new Error(`session resource cleanup failed for ${oldResources.failed} resource(s)`);
-  }
-  const releaseRecovery = !isShellLike
-    ? claimProcessRestartContinuationRecovery(record.name, resourceRuntimeEpoch)
-    : undefined;
-  let recoveryHandedOff = false;
+  let registeredProxyOwnerToken: string | undefined;
+  let respawnCommitted = false;
   try {
-    try {
-      if (BACKEND === 'conpty') {
-        await respawnPane(record.name, cmd, {
-          env: mergedEnv,
-          ...(winLaunch ? { winLaunch } : {}),
-          ...(preparedWinTargets ? { preparedWinTargets } : {}),
+    const proxyBinding = await bindProcessSessionCodexProxy({
+      sessionName: record.name,
+      agentType: effectiveRecord.agentType,
+      launchPresetState,
+      env: mergedEnv,
+      ownerToken: sessionProxyOwnerToken,
+      previousOwnerToken: previousProxyOwnerToken,
+      persistForProcessRestart: !useRustPty && BACKEND === 'tmux',
+      ccPreset: effectiveRecord.ccPreset,
+      ccSessionId,
+    });
+    registeredProxyOwnerToken = proxyBinding.registeredOwnerToken;
+
+    if (useRustPty) {
+      try {
+        await rustPtyHost.openSession(record.name, {
+          shellBin: effectiveRecord.shellBin,
+          agentType: effectiveRecord.agentType,
+          cwd: projectDir,
+          env: {
+            ...mergedEnv,
+            [IMCODES_SESSION_LABEL_ENV]: record.label?.trim() || record.name,
+          },
         });
-      } else {
-        const sq = (s: string) => `'${s.replace(/'/g, "'\\''")}'`;
-        const envPrefix = Object.entries(mergedEnv).map(([k, v]) => `export ${k}=${sq(v)}`).join('; ');
-        await respawnPane(record.name, `${envPrefix}; ${cmd}`);
+      } catch (error) {
+        throw markLaunchFailure(record, error);
       }
-    } catch (error) {
-      throw markLaunchFailure(record, error);
-    }
-
-    // Immediately rebind active terminal subscription / pipe-pane stream
-    void import('../daemon/command-handler.js')
-      .then(async (ch) => {
-        if (typeof ch.rebindActiveTerminalSubscription === 'function') {
-          await ch.rebindActiveTerminalSubscription(record.name);
-          return;
-        }
-        const { terminalStreamer } = await import('../daemon/terminal-streamer.js');
-        void terminalStreamer.rebindSession(record.name);
-      })
-      .catch(() => {});
-
-    const updated: SessionRecord = {
-      ...effectiveRecord,
-      restarts: record.restarts + 1,
-      restartTimestamps: [...recentRestarts, now],
-      state: 'idle',
-      sessionInstanceId: resourceSessionInstanceId,
-      runtimeEpoch: resourceRuntimeEpoch,
-      hookCredential,
-      // The proof names exactly the instance and epoch this process was launched for.
-      nativeAgentLaunchFence: {
-        fence: processLaunchFence(effectiveRecord.agentType, { nativeAgentsFenced, resumesExistingConversation: true }),
+      const updated: SessionRecord = {
+        ...effectiveRecord,
+        restarts: record.restarts + 1,
+        restartTimestamps: [...recentRestarts, now],
+        state: 'idle',
         sessionInstanceId: resourceSessionInstanceId,
         runtimeEpoch: resourceRuntimeEpoch,
-        decidedAt: now,
-      },
-      updatedAt: now,
-    };
-    if (launchPresetState.contextWindow !== undefined) {
-      updated.presetContextWindow = launchPresetState.contextWindow;
-    } else if ('presetContextWindow' in updated) {
-      delete updated.presetContextWindow;
+        hookCredential,
+        ...(isShellLike ? { terminalBackend: 'rust-pty' as const } : {}),
+        updatedAt: now,
+      };
+      if (launchPresetState.contextWindow !== undefined) {
+        updated.presetContextWindow = launchPresetState.contextWindow;
+      } else if ('presetContextWindow' in updated) {
+        delete updated.presetContextWindow;
+      }
+      upsertSession(updated);
+      respawnCommitted = true;
+      void import('../daemon/command-handler.js')
+        .then((ch) => (typeof ch.rebindActiveTerminalSubscription === 'function' ? ch.rebindActiveTerminalSubscription(record.name) : undefined))
+        .catch(() => {});
+      return true;
     }
-    upsertSession(updated);
-    const persistedRecord = getSession(record.name);
-    if (persistedRecord) await registerTmuxSessionResource(persistedRecord);
 
-    startStructuredWatcher(record.name, effectiveRecord.agentType as AgentType, projectDir, {
-      ccSessionId,
-      codexSessionId: effectiveRecord.codexSessionId,
-      opencodeSessionId: effectiveRecord.opencodeSessionId,
-    });
+    let preparedWinTargets: import('./win-launch.js').ResolvedWinTargetPlan | undefined;
+    if (BACKEND === 'conpty' && winLaunch) {
+      const { preflightConptyWinLaunch } = await import('./conpty.js');
+      preparedWinTargets = preflightConptyWinLaunch(winLaunch, mergedEnv);
+    }
 
-    // postLaunch (auto-dismiss startup prompts) + init message injection
-    const injectInit = async () => {
+    // A process pane respawn: the old CLI process (and anything it hosted) is gone.
+    const oldResources = await releaseSessionChildResources(record, { providerThreadContinues: false });
+    if (oldResources.failed > 0) {
+      throw new Error(`session resource cleanup failed for ${oldResources.failed} resource(s)`);
+    }
+    const releaseRecovery = !isShellLike
+      ? claimProcessRestartContinuationRecovery(record.name, resourceRuntimeEpoch)
+      : undefined;
+    let recoveryHandedOff = false;
+    try {
       try {
-        if (driver.postLaunch) {
-          await driver.postLaunch(
-            () => capturePane(record.name),
-            (key: string) => sendKey(record.name, key),
-          ).catch(() => {});
+        if (BACKEND === 'conpty') {
+          await respawnPane(record.name, cmd, {
+            env: mergedEnv,
+            ...(winLaunch ? { winLaunch } : {}),
+            ...(preparedWinTargets ? { preparedWinTargets } : {}),
+          });
+        } else {
+          const sq = (s: string) => `'${s.replace(/'/g, "'\\''")}'`;
+          const envPrefix = Object.entries(mergedEnv).map(([k, v]) => `export ${k}=${sq(v)}`).join('; ');
+          await respawnPane(record.name, `${envPrefix}; ${cmd}`);
         }
-        if (isShellLike) return;
-        let presetInitMsg: string | undefined;
-        if (record.ccPreset && record.agentType === 'claude-code') {
-          const { getPreset, getPresetInitMessage } = await import('../daemon/cc-presets.js');
-          const preset = await getPreset(record.ccPreset);
-          presetInitMsg = preset ? getPresetInitMessage(preset) : undefined;
-        }
-        const respawnRef: IdentitySessionRef = {
-          name: record.name,
-          projectName: record.projectName,
-          contextNamespace: record.contextNamespace,
+      } catch (error) {
+        throw markLaunchFailure(record, error);
+      }
+
+      // Immediately rebind active terminal subscription / pipe-pane stream
+      void import('../daemon/command-handler.js')
+        .then(async (ch) => {
+          if (typeof ch.rebindActiveTerminalSubscription === 'function') {
+            await ch.rebindActiveTerminalSubscription(record.name);
+            return;
+          }
+          const { terminalStreamer } = await import('../daemon/terminal-streamer.js');
+          void terminalStreamer.rebindSession(record.name);
+        })
+        .catch(() => {});
+
+      const updated: SessionRecord = {
+        ...effectiveRecord,
+        restarts: record.restarts + 1,
+        restartTimestamps: [...recentRestarts, now],
+        state: 'idle',
+        sessionInstanceId: resourceSessionInstanceId,
+        runtimeEpoch: resourceRuntimeEpoch,
+        hookCredential,
+        // The proof names exactly the instance and epoch this process was launched for.
+        nativeAgentLaunchFence: {
+          fence: processLaunchFence(effectiveRecord.agentType, { nativeAgentsFenced, resumesExistingConversation: true }),
           sessionInstanceId: resourceSessionInstanceId,
           runtimeEpoch: resourceRuntimeEpoch,
-          state: 'idle',
-        };
-        const respawnResolved = await resolveIdentityWithGuard(respawnRef);
-        try {
-          await deliverProcessInitialContext({
-            sessionName: record.name,
-            expectedInstanceId: resourceSessionInstanceId,
-            expectedRuntimeEpoch: resourceRuntimeEpoch,
-            description: record.description,
-            resolvedIdentity: respawnResolved,
-            extraPartsAfterIdentity: [presetInitMsg],
-          });
-        } catch { /* ignore */ }
-        try {
-          await maybeDispatchProcessRestartContinuation(record.name, record);
-        } catch (err) {
-          logger.warn({ err, session: record.name }, 'Process respawn restart continuation failed');
-        }
-      } finally {
-        releaseRecovery?.();
+          decidedAt: now,
+        },
+        updatedAt: now,
+      };
+      if (launchPresetState.contextWindow !== undefined) {
+        updated.presetContextWindow = launchPresetState.contextWindow;
+      } else if ('presetContextWindow' in updated) {
+        delete updated.presetContextWindow;
       }
-    };
-    recoveryHandedOff = true;
-    void injectInit();
-  } catch (error) {
-    if (!recoveryHandedOff) releaseRecovery?.();
-    throw error;
+      upsertSession(updated);
+      const persistedRecord = getSession(record.name);
+      if (persistedRecord) await registerTmuxSessionResource(persistedRecord);
+      respawnCommitted = true;
+
+      startStructuredWatcher(record.name, effectiveRecord.agentType as AgentType, projectDir, {
+        ccSessionId,
+        codexSessionId: effectiveRecord.codexSessionId,
+        opencodeSessionId: effectiveRecord.opencodeSessionId,
+      });
+
+      // postLaunch (auto-dismiss startup prompts) + init message injection
+      const injectInit = async () => {
+        try {
+          if (driver.postLaunch) {
+            await driver.postLaunch(
+              () => capturePane(record.name),
+              (key: string) => sendKey(record.name, key),
+            ).catch(() => {});
+          }
+          if (isShellLike) return;
+          let presetInitMsg: string | undefined;
+          if (record.ccPreset && record.agentType === 'claude-code') {
+            const { getPreset, getPresetInitMessage } = await import('../daemon/cc-presets.js');
+            const preset = await getPreset(record.ccPreset);
+            presetInitMsg = preset ? getPresetInitMessage(preset) : undefined;
+          }
+          const respawnRef: IdentitySessionRef = {
+            name: record.name,
+            projectName: record.projectName,
+            contextNamespace: record.contextNamespace,
+            sessionInstanceId: resourceSessionInstanceId,
+            runtimeEpoch: resourceRuntimeEpoch,
+            state: 'idle',
+          };
+          const respawnResolved = await resolveIdentityWithGuard(respawnRef);
+          try {
+            await deliverProcessInitialContext({
+              sessionName: record.name,
+              expectedInstanceId: resourceSessionInstanceId,
+              expectedRuntimeEpoch: resourceRuntimeEpoch,
+              description: record.description,
+              resolvedIdentity: respawnResolved,
+              extraPartsAfterIdentity: [presetInitMsg],
+            });
+          } catch { /* ignore */ }
+          try {
+            await maybeDispatchProcessRestartContinuation(record.name, record);
+          } catch (err) {
+            logger.warn({ err, session: record.name }, 'Process respawn restart continuation failed');
+          }
+        } finally {
+          releaseRecovery?.();
+        }
+      };
+      recoveryHandedOff = true;
+      void injectInit();
+    } catch (error) {
+      if (!recoveryHandedOff) releaseRecovery?.();
+      throw error;
+    }
+  } finally {
+    if (!respawnCommitted && registeredProxyOwnerToken) {
+      unregisterSessionCodexProxyRoute(record.name, registeredProxyOwnerToken);
+    }
   }
 
   logger.info({ session: record.name, agentType: record.agentType, ccPreset: record.ccPreset }, 'Respawned session');
@@ -1566,116 +1593,7 @@ export interface PreparedCodexPresetLaunch {
   settings?: string | Record<string, unknown>;
 }
 
-async function resolveProcessPresetLaunchState(opts: {
-  agentType: string;
-  ccPreset?: string | null;
-  requestedModel?: string | null;
-  ccSessionId?: string;
-  previousCcSessionId?: string;
-  syncContextWindow?: boolean;
-}): Promise<{
-  env: Record<string, string>;
-  resolvedModel?: string;
-  contextWindow?: number;
-  availableCodexModels?: string[];
-  codexContextWindow?: number;
-  codexAutoCompactTokenLimit?: number;
-  codexCatalogPath?: string;
-  codexProxyUpstream?: CodexResponsesProxyUpstream;
-}> {
-  const ccPresets = await import('../daemon/cc-presets.js');
-  const shouldSyncContextWindow = opts.syncContextWindow !== false;
-  if (shouldSyncContextWindow && opts.previousCcSessionId && opts.previousCcSessionId !== opts.ccSessionId) {
-    ccPresets.syncSessionContextWindow?.(opts.previousCcSessionId, undefined);
-  }
-  const explicitModel = opts.requestedModel?.trim() || undefined;
-  if (opts.ccPreset && (opts.agentType === 'claude-code' || opts.agentType === 'codex')) {
-    const { isCodexCompatibleCcPreset, mergeCcPresetModelIds } = await import('../../shared/cc-presets.js');
-    const preset = await ccPresets.getPreset(opts.ccPreset);
-    if (opts.agentType === 'codex' && preset && !isCodexCompatibleCcPreset(preset)) {
-      throw new ccPresets.CodexUnsupportedPresetProtocolError(preset.name);
-    }
-    const resolvedModel = preset
-      ? (typeof ccPresets.selectPresetModel === 'function'
-          ? ccPresets.selectPresetModel(preset, explicitModel)
-          : (explicitModel ?? ccPresets.getPresetEffectiveModel?.(preset)))
-      : explicitModel;
-    const env = resolvedModel
-      ? await ccPresets.resolvePresetEnv(opts.ccPreset, opts.ccSessionId, resolvedModel, { syncContextWindow: shouldSyncContextWindow })
-      : await ccPresets.resolvePresetEnv(opts.ccPreset, opts.ccSessionId, undefined, { syncContextWindow: shouldSyncContextWindow });
-    const availableCodexModels = (opts.agentType === 'codex' && preset && typeof ccPresets.getPresetAvailableModelIds === 'function')
-      ? ccPresets.getPresetAvailableModelIds(preset)
-      : undefined;
-    const codexCatalogModels = opts.agentType === 'codex'
-      ? mergeCcPresetModelIds(resolvedModel, availableCodexModels)
-      : [];
-    const generateCatalog = opts.agentType === 'codex'
-      && shouldGenerateCodexPresetCatalog({
-        models: codexCatalogModels,
-        contextWindow: preset?.contextWindow,
-        codexToolMode: preset?.codexToolMode,
-        codexSupportsSearchTool: preset?.codexSupportsSearchTool,
-        env: { ...process.env, ...env },
-      });
-    const codexContextWindow = opts.agentType === 'codex'
-      ? (preset?.contextWindow ?? (generateCatalog ? CODEX_DEFAULT_CONTEXT_WINDOW : undefined))
-      : undefined;
-    const codexAutoCompactTokenLimit = codexContextWindow !== undefined
-      ? resolveCodexAutoCompactTokenLimit(codexContextWindow)
-      : undefined;
-    const upstreamBaseUrl = opts.agentType === 'codex' ? (env['OPENAI_BASE_URL']?.trim() || undefined) : undefined;
-    const upstreamApiKey = opts.agentType === 'codex' ? (env['OPENAI_API_KEY']?.trim() || undefined) : undefined;
-    const httpHeaders = opts.agentType === 'codex' && preset ? sanitizeCcPresetHttpHeaders(preset.httpHeaders) : undefined;
-    const codexProxyUpstream: CodexResponsesProxyUpstream | undefined = (
-      opts.agentType === 'codex'
-      && preset
-      && upstreamBaseUrl
-      && shouldUseCodexResponsesProxy({
-        baseUrl: upstreamBaseUrl,
-        wireApi: preset.wireApi,
-        codexToolMode: preset.codexToolMode,
-        codexSupportsSearchTool: preset.codexSupportsSearchTool,
-      })
-    )
-      ? {
-          baseUrl: upstreamBaseUrl,
-          ...(upstreamApiKey ? { apiKey: upstreamApiKey } : {}),
-          ...(httpHeaders ? { httpHeaders } : {}),
-        }
-      : undefined;
-    const codexCatalogPath = generateCatalog
-      ? ensureCodexPresetCatalogFileSync({
-          models: codexCatalogModels,
-          ...(codexContextWindow !== undefined ? { contextWindow: codexContextWindow } : {}),
-          ...(preset?.codexToolMode ? { codexToolMode: preset.codexToolMode } : {}),
-          ...(preset?.codexSupportsSearchTool !== undefined
-            ? { codexSupportsSearchTool: preset.codexSupportsSearchTool }
-            : {}),
-          defaultSupportsSearchTool: Boolean(codexProxyUpstream),
-        })
-      : undefined;
-    if (shouldSyncContextWindow) {
-      ccPresets.syncSessionContextWindow?.(opts.ccSessionId, preset?.contextWindow);
-    }
-    return {
-      env,
-      resolvedModel,
-      contextWindow: preset?.contextWindow,
-      ...(availableCodexModels?.length ? { availableCodexModels } : {}),
-      ...(codexContextWindow !== undefined ? { codexContextWindow } : {}),
-      ...(codexAutoCompactTokenLimit !== undefined ? { codexAutoCompactTokenLimit } : {}),
-      ...(codexCatalogPath ? { codexCatalogPath } : {}),
-      ...(codexProxyUpstream ? { codexProxyUpstream } : {}),
-    };
-  }
-  if (shouldSyncContextWindow) {
-    ccPresets.syncSessionContextWindow?.(opts.ccSessionId, undefined);
-  }
-  return {
-    env: {},
-    resolvedModel: (opts.agentType === 'claude-code' || opts.agentType === 'codex') ? explicitModel : undefined,
-  };
-}
+export { resolveProcessPresetLaunchState, type ResolvedProcessPresetLaunchState };
 
 async function prepareProcessLaunchBeforeTeardown(params: {
   name: string;
@@ -1837,6 +1755,7 @@ async function detachTransportRuntimeSession(
 
 async function teardownSessionRuntime(record: SessionRecord): Promise<void> {
   stopStructuredWatchers(record.name);
+  unregisterSessionCodexProxyRoute(record.name, buildSessionProxyOwnerToken(record));
   const transportRuntime = transportRuntimes.get(record.name);
   if (transportRuntime) {
     await stopTransportRuntimeSession(record.name).catch(() => {});
@@ -6601,16 +6520,7 @@ export async function launchSession(opts: LaunchOpts): Promise<void> {
     codexSessionId,
   }));
 
-  let launchPresetState: {
-    env: Record<string, string>;
-    resolvedModel?: string;
-    contextWindow?: number;
-    availableCodexModels?: string[];
-    codexContextWindow?: number;
-    codexAutoCompactTokenLimit?: number;
-    codexCatalogPath?: string;
-    codexProxyUpstream?: CodexResponsesProxyUpstream;
-  };
+  let launchPresetState: ResolvedProcessPresetLaunchState;
   if (opts.preparedProcessLaunch) {
     const ccPresets = await import('../daemon/cc-presets.js');
     if (storedBeforeLaunch?.ccSessionId && storedBeforeLaunch.ccSessionId !== ccSessionId) {
@@ -6643,6 +6553,13 @@ export async function launchSession(opts: LaunchOpts): Promise<void> {
   let recoveryHandedOff = false;
   let nativeAgentsFenced = false;
   let launchedNativeAgentFence: SessionRecord['nativeAgentLaunchFence'];
+  let registeredProxyOwnerToken: string | undefined;
+  let launchCommitted = false;
+  const sessionProxyOwnerToken = buildSessionProxyOwnerToken({
+    sessionInstanceId: resourceSessionInstanceId,
+    runtimeEpoch: resourceRuntimeEpoch,
+  });
+  const previousProxyOwnerToken = buildSessionProxyOwnerToken(storedBeforeLaunch);
   try {
     if (!exists) {
     if (storedBeforeLaunch) {
@@ -6660,15 +6577,18 @@ export async function launchSession(opts: LaunchOpts): Promise<void> {
       knownOpenCodeSessionIds = (await listOpenCodeSessions(projectDir, 50)).map((session) => session.id);
     }
     const launchStart = Date.now();
-    if (agentType === 'codex' && launchPresetState.codexProxyUpstream) {
-      const registeredProxy = await registerSessionCodexProxyRoute(name, launchPresetState.codexProxyUpstream);
-      mergedEnv['OPENAI_BASE_URL'] = registeredProxy.proxyBaseUrl;
-      if (mergedEnv['CODEX_BASE_URL']) {
-        mergedEnv['CODEX_BASE_URL'] = registeredProxy.proxyBaseUrl;
-      }
-    } else {
-      unregisterSessionCodexProxyRoute(name);
-    }
+    const proxyBinding = await bindProcessSessionCodexProxy({
+      sessionName: name,
+      agentType,
+      launchPresetState,
+      env: mergedEnv,
+      ownerToken: sessionProxyOwnerToken,
+      previousOwnerToken: previousProxyOwnerToken,
+      persistForProcessRestart: !useRustPty && BACKEND === 'tmux',
+      ccPreset: opts.ccPreset,
+      ccSessionId,
+    });
+    registeredProxyOwnerToken = proxyBinding.registeredOwnerToken;
     nativeAgentsFenced = isNativeAgentFenceRequiredForLaunch({ sessionName: name, role, parentSession: opts.parentSession });
     const launchOpts = {
       cwd: projectDir,
@@ -6676,13 +6596,7 @@ export async function launchSession(opts: LaunchOpts): Promise<void> {
       ...(opts.shellBin ? { shellBin: opts.shellBin } : {}),
       ccSessionId,
       codexSessionId,
-      ...(agentType === 'codex' && launchPresetState.resolvedModel ? { codexModel: launchPresetState.resolvedModel } : {}),
-      ...(agentType === 'codex' && launchPresetState.codexContextWindow ? {
-        codexContextWindow: launchPresetState.codexContextWindow,
-        ...(launchPresetState.codexAutoCompactTokenLimit ? { codexAutoCompactTokenLimit: launchPresetState.codexAutoCompactTokenLimit } : {}),
-      } : {}),
-      ...(agentType === 'codex' && launchPresetState.codexCatalogPath ? { codexCatalogPath: launchPresetState.codexCatalogPath } : {}),
-      ...(agentType === 'claude-code' && launchPresetState.resolvedModel ? { requestedModel: launchPresetState.resolvedModel } : {}),
+      ...buildProcessPresetLaunchOptions(agentType, launchPresetState),
       opencodeSessionId,
       nativeAgentsFenced,
     };
@@ -6708,7 +6622,6 @@ export async function launchSession(opts: LaunchOpts): Promise<void> {
         });
       }
     } catch (error) {
-      if (agentType === 'codex') unregisterSessionCodexProxyRoute(name);
       const existing = getSession(name);
       if (existing) throw markLaunchFailure(existing, error);
       throw error;
@@ -6881,6 +6794,7 @@ export async function launchSession(opts: LaunchOpts): Promise<void> {
   }
 
   emitSessionEvent('started', name, 'idle');
+  launchCommitted = true;
 
   // Start structured-event watchers for supported agent types
   startStructuredWatcher(name, agentType, projectDir, { ccSessionId, codexSessionId, opencodeSessionId });
@@ -6967,6 +6881,9 @@ export async function launchSession(opts: LaunchOpts): Promise<void> {
       }
     })();
   } catch (error) {
+    if (!launchCommitted && registeredProxyOwnerToken) {
+      unregisterSessionCodexProxyRoute(name, registeredProxyOwnerToken);
+    }
     if (!recoveryHandedOff) releaseRecovery?.();
     throw error;
   }

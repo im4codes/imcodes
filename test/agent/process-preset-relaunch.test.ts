@@ -67,7 +67,7 @@ vi.mock('../../src/daemon/session-resource-service.js', async (importOriginal) =
     registerTmuxSessionResource: vi.fn(async (record: any) => {
       storeMocks.upsertSession(record);
     }),
-    releaseSessionResources: vi.fn(async () => ({ released: 0, failed: 0 })),
+    releaseSessionResources: vi.fn((record: any) => actual.releaseSessionResources(record)),
     releaseSessionChildResources: vi.fn(async () => ({ released: 0, failed: 0 })),
   };
 });
@@ -148,7 +148,9 @@ vi.mock('../../src/agent/provider-registry.js', async (importOriginal) => {
 
 import { DEFAULT_CODEX_SESSION_MODEL } from '../../src/shared/models/options.js';
 
-import { launchSession, relaunchSessionWithSettings, respawnSession } from '../../src/agent/session-manager.js';
+import { launchSession, relaunchSessionWithSettings, respawnSession, restoreFromStore } from '../../src/agent/session-manager.js';
+import { getCodexResponsesProxyRouteCount, shutdownCodexResponsesProxy } from '../../src/daemon/codex-responses-proxy.js';
+import { startSubSession, stopSubSession } from '../../src/daemon/subsession-manager.js';
 import { CodexUnsupportedPresetProtocolError, getSessionContextWindow, invalidateCache, savePresets } from '../../src/daemon/cc-presets.js';
 import { stopWatching as stopCodexWatching } from '../../src/daemon/codex-watcher.js';
 import { stopWatching as stopJsonlWatching } from '../../src/daemon/jsonl-watcher.js';
@@ -197,6 +199,7 @@ describe('process-mode claude-code & codex preset/model relaunch', () => {
       stopOpenCodeWatching(name);
     }
     await drainSessionTestPersistence();
+    await shutdownCodexResponsesProxy({ clearPersisted: true });
     launches.restore();
     invalidateCache();
     vi.unstubAllEnvs();
@@ -684,5 +687,201 @@ describe('process-mode claude-code & codex preset/model relaunch', () => {
     expect(relaunchCfg.env?.OPENAI_MODEL).toBe(DEFAULT_CODEX_SESSION_MODEL);
     expect(relaunchCfg.systemPrompt).not.toContain('claude-sonnet-4-6');
     expect(relaunchCfg.systemPrompt).toContain(DEFAULT_CODEX_SESSION_MODEL);
+  });
+
+  it('routes process-mode Codex sub-sessions through the local proxy + model_catalog_json with default/opt-out/code_mode_only and invalidates URL on close', async () => {
+    const { readFileSync } = await import('node:fs');
+    await savePresets([
+      {
+        name: 'SubProxyDefault',
+        env: {
+          OPENAI_BASE_URL: 'https://sub-default.example/v1',
+          OPENAI_API_KEY: 'sk-sub-def',
+          OPENAI_MODEL: 'sub-qwen',
+        },
+      },
+      {
+        name: 'SubProxyOptOut',
+        env: {
+          OPENAI_BASE_URL: 'https://sub-optout.example/v1',
+          OPENAI_API_KEY: 'sk-sub-out',
+          OPENAI_MODEL: 'sub-qwen',
+        },
+        codexSupportsSearchTool: false,
+      },
+      {
+        name: 'SubProxyCodeMode',
+        env: {
+          OPENAI_BASE_URL: 'https://sub-code.example/v1',
+          OPENAI_API_KEY: 'sk-sub-code',
+          OPENAI_MODEL: 'sub-qwen',
+        },
+        codexToolMode: 'code_mode_only',
+        codexSupportsSearchTool: true,
+      },
+    ]);
+
+    await startSubSession({
+      id: 'subproxy1',
+      type: 'codex',
+      cwd: stateDir,
+      ccPreset: 'SubProxyDefault',
+    });
+    const [, cmdDef, optsDef] = tmuxMocks.newSession.mock.calls.at(-1) as any[];
+    const defaultProxyUrl = String(optsDef.env.OPENAI_BASE_URL);
+    expect(defaultProxyUrl).toMatch(/^http:\/\/127\.0\.0\.1:\d+\/r\/[0-9a-f]{32}$/);
+    const defCatPath = /model_catalog_json="([^"]+)"/.exec(String(cmdDef))?.[1];
+    expect(defCatPath).toBeTruthy();
+    expect(JSON.parse(readFileSync(defCatPath!, 'utf8')).models[0]).toMatchObject({
+      slug: 'sub-qwen',
+      tool_mode: 'direct',
+      supports_search_tool: true,
+    });
+    expect(getCodexResponsesProxyRouteCount()).toBe(1);
+
+    // Stopping subsession must invalidate its proxy URL (404).
+    tmuxMocks.sessionExists.mockResolvedValue(false);
+    await stopSubSession('deck_sub_subproxy1');
+    expect(getCodexResponsesProxyRouteCount()).toBe(0);
+    expect((await fetch(`${defaultProxyUrl}/responses`, { method: 'POST', body: '{}' })).status).toBe(404);
+
+    // Explicit opt-out bypasses proxy and writes supports_search_tool: false.
+    await startSubSession({
+      id: 'suboptout',
+      type: 'codex',
+      cwd: stateDir,
+      ccPreset: 'SubProxyOptOut',
+    });
+    const [, cmdOut, optsOut] = tmuxMocks.newSession.mock.calls.at(-1) as any[];
+    expect(optsOut.env.OPENAI_BASE_URL).toBe('https://sub-optout.example/v1');
+    const outCatPath = /model_catalog_json="([^"]+)"/.exec(String(cmdOut))?.[1];
+    expect(JSON.parse(readFileSync(outCatPath!, 'utf8')).models[0]).toMatchObject({
+      tool_mode: 'direct',
+      supports_search_tool: false,
+    });
+
+    // code_mode_only bypasses proxy and forces supports_search_tool: false even if opt-in set.
+    await startSubSession({
+      id: 'subcode',
+      type: 'codex',
+      cwd: stateDir,
+      ccPreset: 'SubProxyCodeMode',
+    });
+    const [, cmdCode, optsCode] = tmuxMocks.newSession.mock.calls.at(-1) as any[];
+    expect(optsCode.env.OPENAI_BASE_URL).toBe('https://sub-code.example/v1');
+    const codeCatPath = /model_catalog_json="([^"]+)"/.exec(String(cmdCode))?.[1];
+    expect(JSON.parse(readFileSync(codeCatPath!, 'utf8')).models[0]).toMatchObject({
+      tool_mode: 'code_mode_only',
+      supports_search_tool: false,
+    });
+    await shutdownCodexResponsesProxy({ clearPersisted: true });
+  });
+
+  it('cleans up proxy routes on process-to-transport switch and failed respawn, and recovers surviving tmux Codex routes on restoreFromStore', async () => {
+    const { createServer } = await import('node:http');
+    const mockServer = createServer((_req, res) => {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ id: 'upstream_alive', output: [] }));
+    });
+    await new Promise<void>((resolve) => mockServer.listen(0, '127.0.0.1', resolve));
+    const port = (mockServer.address() as import('node:net').AddressInfo).port;
+    const upstreamBase = `http://127.0.0.1:${port}/v1`;
+
+    try {
+      await savePresets([
+        {
+          name: 'SurvivePreset',
+          authType: 'openai',
+          wireApi: 'responses',
+          env: {
+            OPENAI_BASE_URL: upstreamBase,
+            OPENAI_API_KEY: 'sk-survive',
+            OPENAI_MODEL: 'survive-model',
+          },
+        },
+      ]);
+
+      // 1) Process codex -> transport codex-sdk switch revokes old process proxy route.
+      await launchSession({
+        name: 'deck_switch_proc_to_sdk',
+        projectName: 'switcheg',
+        role: 'brain',
+        agentType: 'codex',
+        projectDir: stateDir,
+        fresh: true,
+        ccPreset: 'SurvivePreset',
+      });
+      const switchedProxyUrl = String((tmuxMocks.newSession.mock.calls.at(-1) as any[])[2].env.OPENAI_BASE_URL);
+      expect(getCodexResponsesProxyRouteCount()).toBe(1);
+      expect((await fetch(`${switchedProxyUrl}/responses`, { method: 'POST', body: '{}' })).status).toBe(200);
+
+      await relaunchSessionWithSettings(storeMocks.records.get('deck_switch_proc_to_sdk'), {
+        agentType: 'codex-sdk',
+        ccPreset: 'SurvivePreset',
+        fresh: true,
+      });
+      expect((await fetch(`${switchedProxyUrl}/responses`, { method: 'POST', body: '{}' })).status).toBe(404);
+      expect(getCodexResponsesProxyRouteCount()).toBe(0);
+
+      // 2) Failed respawnSession rolls back its newly registered route.
+      await launchSession({
+        name: 'deck_respawn_fail',
+        projectName: 'respfail',
+        role: 'brain',
+        agentType: 'codex',
+        projectDir: stateDir,
+        fresh: true,
+        ccPreset: 'SurvivePreset',
+      });
+      const beforeFailCount = getCodexResponsesProxyRouteCount();
+      expect(beforeFailCount).toBe(1);
+      tmuxMocks.respawnPane.mockRejectedValueOnce(new Error('pane disappeared'));
+      await expect(respawnSession(storeMocks.records.get('deck_respawn_fail'))).rejects.toThrow('pane disappeared');
+      expect(getCodexResponsesProxyRouteCount()).toBe(0);
+
+      // 3) Daemon restart recovery: launch main + subsession, close one before shutdown, shutdown proxy, then restoreFromStore().
+      await launchSession({
+        name: 'deck_survive_main_brain',
+        projectName: 'survivemain',
+        role: 'brain',
+        agentType: 'codex',
+        projectDir: stateDir,
+        fresh: true,
+        ccPreset: 'SurvivePreset',
+      });
+      const mainUrl = String((tmuxMocks.newSession.mock.calls.at(-1) as any[])[2].env.OPENAI_BASE_URL);
+
+      await startSubSession({
+        id: 'survivesub1',
+        type: 'codex',
+        cwd: stateDir,
+        ccPreset: 'SurvivePreset',
+      });
+      const subUrl = String((tmuxMocks.newSession.mock.calls.at(-1) as any[])[2].env.OPENAI_BASE_URL);
+
+      await startSubSession({
+        id: 'closedsub1',
+        type: 'codex',
+        cwd: stateDir,
+        ccPreset: 'SurvivePreset',
+      });
+      const closedSubUrl = String((tmuxMocks.newSession.mock.calls.at(-1) as any[])[2].env.OPENAI_BASE_URL);
+      await stopSubSession('deck_sub_closedsub1');
+
+      // Daemon stops proxy server across restart while keeping surviving process metadata.
+      await shutdownCodexResponsesProxy();
+
+      tmuxMocks.listSessions.mockResolvedValueOnce(['deck_survive_main_brain', 'deck_sub_survivesub1']);
+      tmuxMocks.isPaneAlive.mockResolvedValue(true);
+      await restoreFromStore();
+
+      expect((await fetch(`${mainUrl}/responses`, { method: 'POST', body: '{}' })).status).toBe(200);
+      expect((await fetch(`${subUrl}/responses`, { method: 'POST', body: '{}' })).status).toBe(200);
+      expect((await fetch(`${closedSubUrl}/responses`, { method: 'POST', body: '{}' })).status).toBe(404);
+      expect(getCodexResponsesProxyRouteCount()).toBe(2);
+    } finally {
+      await shutdownCodexResponsesProxy({ clearPersisted: true });
+      await new Promise<void>((resolve) => mockServer.close(() => resolve()));
+    }
   });
 });

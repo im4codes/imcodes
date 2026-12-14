@@ -3,7 +3,18 @@
  */
 
 import { newSession, killSession, sessionExists, getPaneId } from '../agent/tmux.js';
-import { getDriver, getTransportRuntime, launchTransportSession, stopTransportRuntimeSession } from '../agent/session-manager.js';
+import {
+  getDriver,
+  getTransportRuntime,
+  launchTransportSession,
+  stopTransportRuntimeSession,
+} from '../agent/session-manager.js';
+import {
+  bindProcessSessionCodexProxy,
+  buildProcessPresetLaunchOptions,
+  resolveProcessPresetLaunchState,
+} from './codex-process-preset.js';
+import { buildSessionProxyOwnerToken, unregisterSessionCodexProxyRoute } from './codex-responses-proxy.js';
 import type { AgentType } from '../agent/detect.js';
 import { isTransportAgent } from '../agent/detect.js';
 import { timelineStore } from './timeline-store.js';
@@ -359,35 +370,24 @@ export async function startSubSession(sub: SubSessionRecord): Promise<void> {
   // The pane launched below is always a new process, so it gets a new hook credential.
   const hookCredential = mintHookCredential();
   const explicitSubProcessModel = sub.codexModel?.trim() || sub.requestedModel?.trim() || undefined;
-  let resolvedSubPresetModel = explicitSubProcessModel;
+  const launchPresetState = await resolveProcessPresetLaunchState({
+    agentType,
+    ccPreset: sub.ccPreset,
+    requestedModel: explicitSubProcessModel,
+    ccSessionId: sub.ccSessionId ?? undefined,
+    syncContextWindow: true,
+  });
+  const resolvedSubPresetModel = launchPresetState.resolvedModel;
+  const presetInitMessage = launchPresetState.presetInitMessage;
   const launchEnv: Record<string, string> = {
+    ...launchPresetState.env,
     IMCODES_SESSION: sessionName,
     ...resourceOwnerEnv({ sessionName, sessionInstanceId: resourceSessionInstanceId, runtimeEpoch: resourceRuntimeEpoch }),
     ...hookCredentialEnv(hookCredential),
   };
-  let presetInitMessage: string | undefined;
-  if (sub.ccPreset && (agentType === 'claude-code' || agentType === 'codex')) {
-    const { isCodexCompatibleCcPreset } = await import('../../shared/cc-presets.js');
-    const { CodexUnsupportedPresetProtocolError, resolvePresetEnv, getPreset, getPresetInitMessage, selectPresetModel, syncSessionContextWindow } = await import('./cc-presets.js');
-    const preset = await getPreset(sub.ccPreset);
-    if (agentType === 'codex' && preset && !isCodexCompatibleCcPreset(preset)) {
-      throw new CodexUnsupportedPresetProtocolError(preset.name);
-    }
-    resolvedSubPresetModel = preset ? selectPresetModel(preset, explicitSubProcessModel) : explicitSubProcessModel;
-    const presetEnv = resolvedSubPresetModel
-      ? await resolvePresetEnv(sub.ccPreset, sub.ccSessionId ?? undefined, resolvedSubPresetModel)
-      : await resolvePresetEnv(sub.ccPreset, sub.ccSessionId ?? undefined);
-    Object.assign(launchEnv, presetEnv);
-    syncSessionContextWindow(sub.ccSessionId ?? undefined, preset?.contextWindow);
-    if (preset) presetInitMessage = getPresetInitMessage(preset);
-  } else if (sub.ccSessionId) {
-    const { syncSessionContextWindow } = await import('./cc-presets.js');
-    syncSessionContextWindow(sub.ccSessionId, undefined);
-  }
   const effectiveLaunchOpts = {
     ...launchOpts,
-    ...(agentType === 'codex' && resolvedSubPresetModel ? { codexModel: resolvedSubPresetModel } : {}),
-    ...(agentType === 'claude-code' && resolvedSubPresetModel ? { requestedModel: resolvedSubPresetModel } : {}),
+    ...buildProcessPresetLaunchOptions(agentType, launchPresetState),
   };
   const resolvedLaunchCmd = useResume
     ? (driver.buildResumeCommand(sessionName, effectiveLaunchOpts) ?? driver.buildLaunchCommand(sessionName, effectiveLaunchOpts))
@@ -405,11 +405,31 @@ export async function startSubSession(sub: SubSessionRecord): Promise<void> {
   const isShellLike = isShellLikeAgentType(agentType);
   const shellBackend: 'rust-pty' | 'tmux' = isShellLike ? await resolvePreferredShellBackend() : 'tmux';
   const useRustPty = shellBackend === 'rust-pty';
+  const sessionProxyOwnerToken = buildSessionProxyOwnerToken({
+    sessionInstanceId: resourceSessionInstanceId,
+    runtimeEpoch: resourceRuntimeEpoch,
+  });
+  const previousProxyOwnerToken = buildSessionProxyOwnerToken(storedBeforeLaunch);
+  let registeredProxyOwnerToken: string | undefined;
+  let subLaunchCommitted = false;
   const releaseRecovery = (!sub.fresh && !isShellLike)
     ? claimProcessRestartContinuationRecovery(sessionName, resourceRuntimeEpoch)
     : undefined;
   let recoveryHandedOff = false;
   try {
+    const proxyBinding = await bindProcessSessionCodexProxy({
+      sessionName,
+      agentType,
+      launchPresetState,
+      env: launchEnv,
+      ownerToken: sessionProxyOwnerToken,
+      previousOwnerToken: previousProxyOwnerToken,
+      useRustPty,
+      ccPreset: sub.ccPreset,
+      ccSessionId: sub.ccSessionId ?? undefined,
+    });
+    registeredProxyOwnerToken = proxyBinding.registeredOwnerToken;
+
     let paneId: string | undefined;
     if (useRustPty) {
       await rustPtyHost.openSession(sessionName, {
@@ -566,6 +586,7 @@ export async function startSubSession(sub: SubSessionRecord): Promise<void> {
       opencodeSessionId: sub.opencodeSessionId ?? undefined,
       parentSession: sub.parentSession ?? undefined,
       ccPreset: sub.ccPreset ?? undefined,
+      ...(launchPresetState.contextWindow ? { presetContextWindow: launchPresetState.contextWindow } : {}),
       ...((agentType === 'claude-code' || agentType === 'codex') && resolvedSubPresetModel ? {
         requestedModel: resolvedSubPresetModel,
         activeModel: resolvedSubPresetModel,
@@ -606,9 +627,13 @@ export async function startSubSession(sub: SubSessionRecord): Promise<void> {
       throw error;
     }
     upsertSession(record);
+    subLaunchCommitted = true;
     recoveryHandedOff = true;
     void injectInit();
   } catch (error) {
+    if (!subLaunchCommitted && registeredProxyOwnerToken) {
+      unregisterSessionCodexProxyRoute(sessionName, registeredProxyOwnerToken);
+    }
     if (!recoveryHandedOff) releaseRecovery?.();
     throw error;
   }
@@ -636,6 +661,7 @@ export async function stopSubSession(
 ): Promise<CloseTreeResult> {
   const record = getSession(sessionName);
   if (!record) {
+    unregisterSessionCodexProxyRoute(sessionName);
     const id = sessionName.replace(/^deck_sub_/, '');
     if (serverLink && id !== sessionName) {
       try { serverLink.send({ type: 'subsession.closed', id, sessionName }); } catch { /* ignore */ }

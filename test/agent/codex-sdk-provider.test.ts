@@ -10265,4 +10265,55 @@ describe('CodexSdkProvider normalChannel startup serialization', () => {
       rmSync(tempHome, { recursive: true, force: true });
     }
   });
+
+  it('prevents proxy route leaks on concurrent createSession + endSession / superseded createSession races', async () => {
+    const tempHome = await mkdtemp(join(tmpdir(), 'codex-sdk-route-race-'));
+    vi.stubEnv('IMCODES_HOME', tempHome);
+    const provider = new CodexSdkProvider();
+    const { getCodexResponsesProxyRouteCount, shutdownCodexResponsesProxy } = await import('../../src/daemon/codex-responses-proxy.js');
+    try {
+      await provider.connect({});
+      const cfgBase = {
+        cwd: '/tmp/project',
+        agentId: 'sc117-qwen-race',
+        env: { OPENAI_BASE_URL: 'https://race.example.com/v1', IMCODES_CC_PRESET: 'prov_race' },
+        settings: {
+          codexModelProvider: {
+            providerId: 'prov_race',
+            baseUrl: 'https://race.example.com/v1',
+            wireApi: 'responses' as const,
+            models: ['sc117-qwen-race'],
+          },
+        },
+      };
+
+      // Concurrent createSession calls on same key -> stale creation rejects or cleans up so only 1 route stays active.
+      const r1Promise = provider.createSession({ ...cfgBase, sessionKey: 'race-route-key' });
+      const r2Promise = provider.createSession({
+        ...cfgBase,
+        sessionKey: 'race-route-key-2',
+        bindExistingKey: 'race-route-key',
+        env: { OPENAI_BASE_URL: 'https://race-2.example.com/v1', IMCODES_CC_PRESET: 'prov_race_2' },
+        settings: {
+          codexModelProvider: {
+            providerId: 'prov_race_2',
+            baseUrl: 'https://race-2.example.com/v1',
+            wireApi: 'responses' as const,
+            models: ['sc117-qwen-race'],
+          },
+        },
+      });
+      await Promise.allSettled([r1Promise, r2Promise]);
+      expect(getCodexResponsesProxyRouteCount()).toBe(1);
+
+      // endSession synchronously frees proxy route even if unsubscribing/cleanup happens async.
+      await provider.endSession('race-route-key');
+      expect(getCodexResponsesProxyRouteCount()).toBe(0);
+    } finally {
+      await provider.disconnect();
+      await shutdownCodexResponsesProxy({ clearPersisted: true });
+      vi.unstubAllEnvs();
+      await rm(tempHome, { recursive: true, force: true });
+    }
+  });
 });

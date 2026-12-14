@@ -2866,6 +2866,7 @@ export class CodexSdkProvider implements TransportProvider {
   private readonly incognitoChannel = createAppServerChannel('incognito');
   private cachedBuiltInModelIds = new Set<string>();
   private disconnectGeneration = 0;
+  private readonly sessionCreateGenerations = new Map<string, number>();
   private get child(): ChildProcessWithoutNullStreams | null {
     return this.normalChannel.child;
   }
@@ -3225,11 +3226,18 @@ export class CodexSdkProvider implements TransportProvider {
 
   async createSession(config: SessionConfig): Promise<string> {
     const routeId = config.bindExistingKey ?? config.sessionKey;
-    const existing = config.fresh ? undefined : this.sessions.get(routeId);
+    const createGen = (this.sessionCreateGenerations.get(routeId) ?? 0) + 1;
+    this.sessionCreateGenerations.set(routeId, createGen);
+    const startDisconnectGen = this.disconnectGeneration;
+    const rawExisting = this.sessions.get(routeId);
+    const existing = (config.fresh || rawExisting?.ending) ? undefined : rawExisting;
     const incognito = config.incognito === true || existing?.incognito === true;
     const targetChannel = incognito ? this.incognitoChannel : this.normalChannel;
     if (!incognito || targetChannel.child) {
       await this.refreshAppServerForLatestAuth('create-session', targetChannel);
+    }
+    if (this.sessionCreateGenerations.get(routeId) !== createGen || this.disconnectGeneration !== startDisconnectGen) {
+      throw new Error(`Codex session creation superseded for ${routeId}`);
     }
     if (incognito) {
       if (config.resumeId || config.skipCreate || existing?.threadId) {
@@ -3240,7 +3248,6 @@ export class CodexSdkProvider implements TransportProvider {
     }
     const effectiveConfig: SessionConfig = incognito ? { ...config, incognito: true } : config;
     const { customModelProvider, env: mergedSessionEnv } = this.resolveCustomModelProviderAndEnv(effectiveConfig, existing);
-    const previousRouteHolder = this.sessions.get(routeId);
     let proxyRoute: RegisteredCodexResponsesProxyRoute | undefined;
     if (customModelProvider && shouldUseCodexResponsesProxy(customModelProvider)) {
       const upstream: CodexResponsesProxyUpstream = {
@@ -3251,21 +3258,29 @@ export class CodexSdkProvider implements TransportProvider {
       const upstreamKey = buildCodexProxyUpstreamKey(upstream);
       if (
         existing?.proxyRoute
+        && !existing.ending
         && existing.proxyRoute.upstreamKey === upstreamKey
         && getCodexResponsesProxyPort() !== null
       ) {
         proxyRoute = existing.proxyRoute;
       } else {
-        existing?.proxyRoute?.unregister();
-        if (previousRouteHolder && previousRouteHolder !== existing) {
-          previousRouteHolder.proxyRoute?.unregister();
+        const nextRoute = await registerCodexResponsesProxyRoute(upstream);
+        if (this.sessionCreateGenerations.get(routeId) !== createGen || this.disconnectGeneration !== startDisconnectGen) {
+          nextRoute.unregister();
+          throw new Error(`Codex session creation superseded for ${routeId}`);
         }
-        proxyRoute = await registerCodexResponsesProxyRoute(upstream);
+        existing?.proxyRoute?.unregister();
+        const latestHolder = this.sessions.get(routeId);
+        if (latestHolder && latestHolder !== existing) {
+          latestHolder.proxyRoute?.unregister();
+        }
+        proxyRoute = nextRoute;
       }
     } else {
       existing?.proxyRoute?.unregister();
-      if (previousRouteHolder && previousRouteHolder !== existing) {
-        previousRouteHolder.proxyRoute?.unregister();
+      const latestHolder = this.sessions.get(routeId);
+      if (latestHolder && latestHolder !== existing) {
+        latestHolder.proxyRoute?.unregister();
       }
     }
     const now = Date.now();
@@ -3356,11 +3371,14 @@ export class CodexSdkProvider implements TransportProvider {
   }
 
   async endSession(sessionId: string): Promise<void> {
+    this.sessionCreateGenerations.set(sessionId, (this.sessionCreateGenerations.get(sessionId) ?? 0) + 1);
     const state = this.sessions.get(sessionId);
     if (!state || state.ending) return;
     // Mark ending synchronously before any await so concurrent sends and
     // in-flight ensureThreadLoaded calls see the closed state immediately.
     state.ending = true;
+    state.proxyRoute?.unregister();
+    state.proxyRoute = undefined;
     state.publishedAsyncQuestionId = undefined;
     this.questions.release(sessionId);
     this.clearActiveTurnLease(state);
@@ -3398,8 +3416,6 @@ export class CodexSdkProvider implements TransportProvider {
       }
     }
     if (currentSessionState === state) {
-      state.proxyRoute?.unregister();
-      state.proxyRoute = undefined;
       this.sessions.delete(sessionId);
     }
     this.maybeRunDeferredAuthRefresh(channel, 'end-session');
@@ -3915,6 +3931,9 @@ export class CodexSdkProvider implements TransportProvider {
       } else {
         this.closeOpenProviderToolCalls(sessionId, state, 'error', 'cancelled', 'provider_cancelled');
         this.clearSessionWorkAfterDisconnect(sessionId, state);
+        this.sessionCreateGenerations.set(sessionId, (this.sessionCreateGenerations.get(sessionId) ?? 0) + 1);
+        state.proxyRoute?.unregister();
+        state.proxyRoute = undefined;
       }
     }
     // `child.kill('SIGTERM')` only terminates the node wrapper; the native

@@ -5,17 +5,28 @@ export interface NamespacedToolTarget {
   name: string;
 }
 
+export interface DiscoveredToolTarget {
+  namespace?: string;
+  name: string;
+}
+
 export interface ResponsesAdapterContext {
   adapterToolName: string;
   hoistedTools: Map<string, Record<string, unknown>>;
   namespacedToolsByWireName: Map<string, NamespacedToolTarget>;
+  discoveredTargetsByWireName: Map<string, DiscoveredToolTarget>;
   wireNameByNamespacedKey: Map<string, string>;
+  wireNameByIdentityKey: Map<string, string>;
+  latestRawToolsByIdentityKey?: Map<string, { target: DiscoveredToolTarget; raw: Record<string, unknown> }>;
 }
 
 interface CachedChainState {
   hoistedTools: Map<string, Record<string, unknown>>;
   namespacedToolsByWireName: Map<string, NamespacedToolTarget>;
+  discoveredTargetsByWireName: Map<string, DiscoveredToolTarget>;
   wireNameByNamespacedKey: Map<string, string>;
+  wireNameByIdentityKey: Map<string, string>;
+  latestRawToolsByIdentityKey: Map<string, { target: DiscoveredToolTarget; raw: Record<string, unknown> }>;
 }
 
 const DEFAULT_ADAPTER_TOOL_NAME = 'imcodes_tool_search';
@@ -39,9 +50,15 @@ function namespacedMapKey(namespace: string, name: string): string {
   return `${namespace}\0${name}`;
 }
 
+function identityKeyForTarget(target: DiscoveredToolTarget): string {
+  return target.namespace
+    ? `ns:${target.namespace}\0${target.name}`
+    : `flat:${target.name}`;
+}
+
 /**
  * Bounded per-route cache of discovered tools keyed by upstream `response.id`
- * so `previous_response_id` continuations keep hoisted tools and namespace
+ * so `previous_response_id` continuations keep hoisted tools and target
  * mappings even when prior `tool_search_output` items are not replayed.
  */
 export class CodexResponsesWireState {
@@ -62,13 +79,22 @@ export class CodexResponsesWireState {
     return hit;
   }
 
-  recordChain(responseId: string | undefined, context: ResponsesAdapterContext | null): void {
+  recordChain(
+    responseId: string | undefined,
+    context: ResponsesAdapterContext | null,
+    latestRawToolsByIdentityKey?: Map<string, { target: DiscoveredToolTarget; raw: Record<string, unknown> }>,
+  ): void {
     if (!responseId || !context) return;
-    if (context.hoistedTools.size === 0 && context.namespacedToolsByWireName.size === 0) return;
+    if (context.hoistedTools.size === 0 && context.discoveredTargetsByWireName.size === 0) return;
     const snapshot: CachedChainState = {
       hoistedTools: new Map(context.hoistedTools),
       namespacedToolsByWireName: new Map(context.namespacedToolsByWireName),
+      discoveredTargetsByWireName: new Map(context.discoveredTargetsByWireName),
       wireNameByNamespacedKey: new Map(context.wireNameByNamespacedKey),
+      wireNameByIdentityKey: new Map(context.wireNameByIdentityKey),
+      latestRawToolsByIdentityKey: new Map(
+        latestRawToolsByIdentityKey ?? context.latestRawToolsByIdentityKey ?? [],
+      ),
     };
     this.byResponseId.delete(responseId);
     this.byResponseId.set(responseId, snapshot);
@@ -79,13 +105,10 @@ export class CodexResponsesWireState {
   }
 }
 
-function collectUsedToolNames(
-  tools: unknown[],
-  hoistedTools: Map<string, Record<string, unknown>>,
-): Set<string> {
+function collectStaticToolNames(tools: unknown[]): Set<string> {
   const used = new Set<string>();
   for (const tool of tools) {
-    if (!isRecord(tool)) continue;
+    if (!isRecord(tool) || tool.type === 'tool_search') continue;
     if (tool.type === 'namespace' && Array.isArray(tool.tools)) {
       if (typeof tool.name === 'string' && tool.name.trim()) used.add(tool.name.trim());
       for (const inner of tool.tools) {
@@ -98,9 +121,6 @@ function collectUsedToolNames(
     if (typeof tool.name === 'string' && tool.name.trim()) {
       used.add(tool.name.trim());
     }
-  }
-  for (const name of hoistedTools.keys()) {
-    used.add(name);
   }
   return used;
 }
@@ -132,74 +152,46 @@ function buildStandardFunctionTool(
   return fn;
 }
 
-function allocateWireNameForNamespacedTool(
-  namespace: string,
-  innerName: string,
-  nonNamespacedToolNames: Set<string>,
-  namespacedToolsByWireName: Map<string, NamespacedToolTarget>,
-  wireNameByNamespacedKey: Map<string, string>,
+function allocateUniqueWireName(
+  desiredBase: string,
+  occupiedNames: Set<string>,
 ): string {
-  const nsKey = namespacedMapKey(namespace, innerName);
-  const existingWireName = wireNameByNamespacedKey.get(nsKey);
-  if (existingWireName) return existingWireName;
-
-  const baseCandidate = `${namespace}__${innerName}`;
-  const isOccupiedByOther = (candidate: string): boolean => {
-    if (nonNamespacedToolNames.has(candidate)) return true;
-    const owner = namespacedToolsByWireName.get(candidate);
-    return Boolean(owner && (owner.namespace !== namespace || owner.name !== innerName));
-  };
-
-  let candidate = baseCandidate;
+  let candidate = desiredBase;
   let suffix = 2;
-  while (isOccupiedByOther(candidate)) {
-    candidate = `${baseCandidate}__${suffix}`;
+  while (occupiedNames.has(candidate)) {
+    candidate = `${desiredBase}__${suffix}`;
     suffix += 1;
   }
+  occupiedNames.add(candidate);
   return candidate;
 }
 
-function extractDiscoveredToolsFromEntry(
-  entry: unknown,
-  nonNamespacedToolNames: Set<string>,
-  hoistedTools: Map<string, Record<string, unknown>>,
-  namespacedToolsByWireName: Map<string, NamespacedToolTarget>,
-  wireNameByNamespacedKey: Map<string, string>,
-): string[] {
-  if (!isRecord(entry)) return [];
-
-  if (entry.type === 'namespace' && typeof entry.name === 'string' && Array.isArray(entry.tools)) {
-    const namespace = entry.name.trim();
-    if (!namespace) return [];
-    const discoveredNames: string[] = [];
-    for (const inner of entry.tools) {
-      if (!isRecord(inner) || typeof inner.name !== 'string' || !inner.name.trim()) continue;
-      const innerName = inner.name.trim();
-      const wireName = allocateWireNameForNamespacedTool(
-        namespace,
-        innerName,
-        nonNamespacedToolNames,
-        namespacedToolsByWireName,
-        wireNameByNamespacedKey,
-      );
-      const normalizedFn = buildStandardFunctionTool(inner, wireName);
-      hoistedTools.set(wireName, normalizedFn);
-      namespacedToolsByWireName.set(wireName, { namespace, name: innerName });
-      wireNameByNamespacedKey.set(namespacedMapKey(namespace, innerName), wireName);
-      discoveredNames.push(wireName);
+function collectDiscoveredEntriesFromItem(
+  rawDiscovered: unknown[],
+): Array<{ target: DiscoveredToolTarget; raw: Record<string, unknown> }> {
+  const collected: Array<{ target: DiscoveredToolTarget; raw: Record<string, unknown> }> = [];
+  for (const entry of rawDiscovered) {
+    if (!isRecord(entry)) continue;
+    if (entry.type === 'namespace' && typeof entry.name === 'string' && Array.isArray(entry.tools)) {
+      const namespace = entry.name.trim();
+      if (!namespace) continue;
+      for (const inner of entry.tools) {
+        if (!isRecord(inner) || typeof inner.name !== 'string' || !inner.name.trim()) continue;
+        collected.push({
+          target: { namespace, name: inner.name.trim() },
+          raw: inner,
+        });
+      }
+      continue;
     }
-    return discoveredNames;
+    if (typeof entry.name === 'string' && entry.name.trim()) {
+      collected.push({
+        target: { name: entry.name.trim() },
+        raw: entry,
+      });
+    }
   }
-
-  if (typeof entry.name === 'string' && entry.name.trim()) {
-    const toolName = entry.name.trim();
-    const normalizedFn = buildStandardFunctionTool(entry, toolName);
-    hoistedTools.set(toolName, normalizedFn);
-    nonNamespacedToolNames.add(toolName);
-    return [toolName];
-  }
-
-  return [];
+  return collected;
 }
 
 /**
@@ -220,6 +212,27 @@ export function parseToolSearchArguments(raw: unknown): Record<string, unknown> 
   return { query: trimmed };
 }
 
+function parseStrictToolSearchArguments(raw: unknown): Record<string, unknown> {
+  if (isRecord(raw)) return raw;
+  if (typeof raw !== 'string') return {};
+  const trimmed = raw.trim();
+  if (!trimmed) return {};
+  try {
+    const parsed = JSON.parse(trimmed);
+    if (isRecord(parsed)) return parsed;
+  } catch {
+    // Do not fabricate a query string on incomplete/failed partial JSON.
+  }
+  return {};
+}
+
+type OutboundAdapterResult = {
+  modified: boolean;
+  body: unknown;
+  adapterContext: ResponsesAdapterContext | null;
+  latestRawToolsByIdentityKey?: Map<string, { target: DiscoveredToolTarget; raw: Record<string, unknown> }>;
+};
+
 /**
  * Translate a Codex `/v1/responses` outbound request into standard OpenAI Responses
  * API schema by replacing `type: "tool_search"` with a standard function tool,
@@ -228,12 +241,12 @@ export function parseToolSearchArguments(raw: unknown): Record<string, unknown> 
  * items in `req.input[]`.
  *
  * Returns `{ modified: false, body, adapterContext: null }` for requests with
- * no `tool_search` surface so non-search requests pass through unchanged.
+ * no `tool_search` surface or cached chain so non-search requests pass through losslessly.
  */
 export function adaptOutboundResponsesRequest(
   body: unknown,
   wireState?: CodexResponsesWireState,
-): { modified: boolean; body: unknown; adapterContext: ResponsesAdapterContext | null } {
+): OutboundAdapterResult {
   if (!isRecord(body)) {
     return { modified: false, body, adapterContext: null };
   }
@@ -249,47 +262,110 @@ export function adaptOutboundResponsesRequest(
   const hasToolSearchInput = rawInput.some(
     (item) => isRecord(item) && (item.type === 'tool_search_call' || item.type === 'tool_search_output'),
   );
-  const hasNamespacedInputCall = rawInput.some(
-    (item) => isRecord(item) && item.type === 'function_call' && typeof item.namespace === 'string' && item.namespace.trim().length > 0,
-  );
 
-  if (!hasToolSearchTool && !hasToolSearchInput && !hasNamespacedInputCall && !cachedChain) {
+  if (!hasToolSearchTool && !hasToolSearchInput && !cachedChain) {
     return { modified: false, body, adapterContext: null };
   }
 
-  const hoistedTools = new Map<string, Record<string, unknown>>(cachedChain?.hoistedTools ?? []);
-  const namespacedToolsByWireName = new Map<string, NamespacedToolTarget>(cachedChain?.namespacedToolsByWireName ?? []);
-  const wireNameByNamespacedKey = new Map<string, string>(cachedChain?.wireNameByNamespacedKey ?? []);
+  const staticReservedNames = collectStaticToolNames(rawTools);
 
-  const nonNamespacedToolNames = new Set<string>();
-  for (const t of rawTools) {
-    if (!isRecord(t) || t.type === 'tool_search' || t.type === 'namespace') continue;
-    if (typeof t.name === 'string' && t.name.trim()) nonNamespacedToolNames.add(t.name.trim());
+  // Pass 1: Collect canonical latest definitions from any previous_response_id chain
+  // plus all `tool_search_output` items in chronological order. Latest discovery wins
+  // for the exact same canonical identity, while distinct identities never overwrite
+  // static built-in tools or each other.
+  const latestByIdentityKey = new Map<string, { target: DiscoveredToolTarget; raw: Record<string, unknown> }>();
+  if (cachedChain) {
+    for (const [identityKey, cachedEntry] of cachedChain.latestRawToolsByIdentityKey.entries()) {
+      latestByIdentityKey.set(identityKey, cachedEntry);
+    }
+    if (cachedChain.latestRawToolsByIdentityKey.size === 0) {
+      // Fallback if chain was constructed without latestRawToolsByIdentityKey.
+      for (const [wireName, target] of cachedChain.discoveredTargetsByWireName.entries()) {
+        const hoisted = cachedChain.hoistedTools.get(wireName);
+        if (hoisted) {
+          latestByIdentityKey.set(identityKeyForTarget(target), { target, raw: hoisted });
+        }
+      }
+    }
   }
 
-  // First scan input tool_search_output items so hoisted tool names are known before picking adapter name.
-  const discoveredNamesByInputIndex = new Map<number, string[]>();
+  const discoveredIdentityKeysByInputIndex = new Map<number, string[]>();
   for (let i = 0; i < rawInput.length; i += 1) {
     const item = rawInput[i];
     if (!isRecord(item) || item.type !== 'tool_search_output') continue;
     const rawDiscovered = Array.isArray(item.tools) ? item.tools : [];
-    const discoveredForItem: string[] = [];
-    for (const entry of rawDiscovered) {
-      discoveredForItem.push(
-        ...extractDiscoveredToolsFromEntry(
-          entry,
-          nonNamespacedToolNames,
-          hoistedTools,
-          namespacedToolsByWireName,
-          wireNameByNamespacedKey,
-        ),
-      );
+    const collected = collectDiscoveredEntriesFromItem(rawDiscovered);
+    const keysForItem: string[] = [];
+    for (const entry of collected) {
+      const identityKey = identityKeyForTarget(entry.target);
+      latestByIdentityKey.set(identityKey, entry);
+      if (!keysForItem.includes(identityKey)) {
+        keysForItem.push(identityKey);
+      }
     }
-    discoveredNamesByInputIndex.set(i, discoveredForItem);
+    discoveredIdentityKeysByInputIndex.set(i, keysForItem);
   }
 
-  const usedNames = collectUsedToolNames(rawTools, hoistedTools);
-  const adapterToolName = pickAdapterToolName(usedNames);
+  // Pass 2: Allocate collision-free wire names:
+  // 1) Reserve all static non-search top-level tool names so built-ins are never overwritten.
+  // 2) Preserve cached chain wire names when they don't collide with static reserved names.
+  // 3) Allocate new flat tools first (so exact flat names win over `${namespace}__${name}` regardless of discovery order).
+  // 4) Allocate new namespaced tools last with `__2` / `__3` disambiguation on any collision.
+  const occupiedNames = new Set<string>(staticReservedNames);
+  const wireNameByIdentityKey = new Map<string, string>();
+
+  if (cachedChain) {
+    for (const [identityKey, pinnedWireName] of cachedChain.wireNameByIdentityKey.entries()) {
+      if (!latestByIdentityKey.has(identityKey)) continue;
+      if (occupiedNames.has(pinnedWireName)) continue;
+      occupiedNames.add(pinnedWireName);
+      wireNameByIdentityKey.set(identityKey, pinnedWireName);
+    }
+  }
+
+  const newFlatEntries: Array<[string, { target: DiscoveredToolTarget; raw: Record<string, unknown> }]> = [];
+  const newNamespacedEntries: Array<[string, { target: DiscoveredToolTarget; raw: Record<string, unknown> }]> = [];
+  for (const [identityKey, entry] of latestByIdentityKey.entries()) {
+    if (wireNameByIdentityKey.has(identityKey)) continue;
+    if (entry.target.namespace) {
+      newNamespacedEntries.push([identityKey, entry]);
+    } else {
+      newFlatEntries.push([identityKey, entry]);
+    }
+  }
+
+  for (const [identityKey, entry] of newFlatEntries) {
+    const wireName = allocateUniqueWireName(entry.target.name, occupiedNames);
+    wireNameByIdentityKey.set(identityKey, wireName);
+  }
+  for (const [identityKey, entry] of newNamespacedEntries) {
+    const desired = `${entry.target.namespace}__${entry.target.name}`;
+    const wireName = allocateUniqueWireName(desired, occupiedNames);
+    wireNameByIdentityKey.set(identityKey, wireName);
+  }
+
+  const hoistedTools = new Map<string, Record<string, unknown>>();
+  const namespacedToolsByWireName = new Map<string, NamespacedToolTarget>();
+  const discoveredTargetsByWireName = new Map<string, DiscoveredToolTarget>();
+  const wireNameByNamespacedKey = new Map<string, string>();
+
+  for (const [identityKey, entry] of latestByIdentityKey.entries()) {
+    const wireName = wireNameByIdentityKey.get(identityKey)!;
+    hoistedTools.set(wireName, buildStandardFunctionTool(entry.raw, wireName));
+    discoveredTargetsByWireName.set(wireName, entry.target);
+    if (entry.target.namespace) {
+      namespacedToolsByWireName.set(wireName, {
+        namespace: entry.target.namespace,
+        name: entry.target.name,
+      });
+      wireNameByNamespacedKey.set(
+        namespacedMapKey(entry.target.namespace, entry.target.name),
+        wireName,
+      );
+    }
+  }
+
+  const adapterToolName = pickAdapterToolName(occupiedNames);
 
   // Rewrite top-level req.tools[].
   const outTools: unknown[] = [];
@@ -312,14 +388,9 @@ export function adaptOutboundResponsesRequest(
     outTools.push(tool);
   }
 
-  // Merge hoisted tools into outTools (deduplicating by name, latest wins, preserving existing non-hoisted tools).
-  for (const [wireName, hoistedTool] of hoistedTools.entries()) {
-    const existingIdx = outTools.findIndex((t) => isRecord(t) && t.type === 'function' && t.name === wireName);
-    if (existingIdx >= 0) {
-      outTools[existingIdx] = hoistedTool;
-    } else {
-      outTools.push(hoistedTool);
-    }
+  // Append hoisted tools without ever overwriting static built-in tools.
+  for (const hoistedTool of hoistedTools.values()) {
+    outTools.push(hoistedTool);
   }
 
   // Rewrite req.input[].
@@ -341,7 +412,10 @@ export function adaptOutboundResponsesRequest(
       };
     }
     if (item.type === 'tool_search_output') {
-      const enabledTools = discoveredNamesByInputIndex.get(idx) ?? [];
+      const identityKeys = discoveredIdentityKeysByInputIndex.get(idx) ?? [];
+      const enabledTools = identityKeys
+        .map((key) => wireNameByIdentityKey.get(key))
+        .filter((name): name is string => typeof name === 'string');
       return {
         type: 'function_call_output',
         ...(typeof item.id === 'string' ? { id: item.id } : {}),
@@ -364,6 +438,16 @@ export function adaptOutboundResponsesRequest(
         ...(mappedWireName ? { name: mappedWireName } : {}),
       };
     }
+    if (item.type === 'function_call' && typeof item.name === 'string' && item.name.trim()) {
+      const fnName = item.name.trim();
+      const mappedFlatWireName = wireNameByIdentityKey.get(`flat:${fnName}`);
+      if (mappedFlatWireName && mappedFlatWireName !== fnName && !staticReservedNames.has(fnName)) {
+        return {
+          ...item,
+          name: mappedFlatWireName,
+        };
+      }
+    }
     return item;
   });
 
@@ -376,21 +460,39 @@ export function adaptOutboundResponsesRequest(
   return {
     modified: true,
     body: nextBody,
+    latestRawToolsByIdentityKey: latestByIdentityKey,
     adapterContext: {
       adapterToolName,
       hoistedTools,
       namespacedToolsByWireName,
+      discoveredTargetsByWireName,
       wireNameByNamespacedKey,
+      wireNameByIdentityKey,
+      latestRawToolsByIdentityKey: latestByIdentityKey,
     },
   };
+}
+
+function resolveDefaultOutputItemStatus(responseStatus: unknown): string {
+  if (typeof responseStatus === 'string') {
+    const trimmed = responseStatus.trim();
+    if (trimmed === 'incomplete' || trimmed === 'failed' || trimmed === 'cancelled' || trimmed === 'in_progress') {
+      return trimmed;
+    }
+  }
+  return 'completed';
 }
 
 function translateInboundOutputItem(
   item: unknown,
   context: ResponsesAdapterContext,
+  defaultStatus = 'completed',
 ): unknown {
   if (!isRecord(item) || item.type !== 'function_call') return item;
   const itemName = typeof item.name === 'string' ? item.name : '';
+  const itemStatus = typeof item.status === 'string' && item.status.trim()
+    ? item.status.trim()
+    : defaultStatus;
   if (itemName === context.adapterToolName) {
     const id = typeof item.id === 'string' && item.id.trim()
       ? item.id
@@ -401,19 +503,29 @@ function translateInboundOutputItem(
     return {
       id,
       type: 'tool_search_call',
-      status: typeof item.status === 'string' ? item.status : 'completed',
+      status: itemStatus,
       call_id: callId,
       execution: 'client',
-      arguments: parseToolSearchArguments(item.arguments),
+      arguments: itemStatus === 'completed'
+        ? parseToolSearchArguments(item.arguments)
+        : parseStrictToolSearchArguments(item.arguments),
     };
   }
-  const nsTarget = context.namespacedToolsByWireName.get(itemName);
-  if (nsTarget) {
-    return {
-      ...item,
-      namespace: nsTarget.namespace,
-      name: nsTarget.name,
-    };
+  const target = context.discoveredTargetsByWireName.get(itemName);
+  if (target) {
+    if (target.namespace) {
+      return {
+        ...item,
+        namespace: target.namespace,
+        name: target.name,
+      };
+    }
+    if (target.name !== itemName) {
+      return {
+        ...item,
+        name: target.name,
+      };
+    }
   }
   return item;
 }
@@ -426,35 +538,41 @@ export function adaptInboundResponsesJson(
   body: unknown,
   context: ResponsesAdapterContext,
   wireState?: CodexResponsesWireState,
+  latestRawToolsByIdentityKey?: Map<string, { target: DiscoveredToolTarget; raw: Record<string, unknown> }>,
 ): unknown {
   if (!isRecord(body)) return body;
-  if (typeof body.id === 'string' && body.id.trim()) {
-    wireState?.recordChain(body.id.trim(), context);
+  const defaultStatus = resolveDefaultOutputItemStatus(body.status);
+  if (typeof body.id === 'string' && body.id.trim() && body.status !== 'failed') {
+    wireState?.recordChain(body.id.trim(), context, latestRawToolsByIdentityKey);
   }
   if (!Array.isArray(body.output)) return body;
   return {
     ...body,
-    output: body.output.map((item) => translateInboundOutputItem(item, context)),
+    output: body.output.map((item) => translateInboundOutputItem(item, context, defaultStatus)),
   };
 }
 
 interface PendingAdapterCall {
   pendingKey: string;
+  itemId?: string;
+  callId?: string;
   outputIndex?: number;
   addedItem: Record<string, unknown>;
   addedSequenceNumber?: unknown;
   argBuffer: string;
+  argsDone: boolean;
 }
 
 /**
  * Stateful streaming SSE translator that passes non-adapter events through
  * immediately while converting `imcodes_tool_search` `function_call` events
- * to `tool_search_call` events and restoring `namespace` + `name` on hoisted
- * namespaced tool calls.
+ * to `tool_search_call` events and restoring `namespace` + `name` (or disambiguated
+ * flat `name`) on hoisted tool calls.
  */
 export function createInboundSseTranslator(
   context: ResponsesAdapterContext,
   wireState?: CodexResponsesWireState,
+  latestRawToolsByIdentityKey?: Map<string, { target: DiscoveredToolTarget; raw: Record<string, unknown> }>,
 ): {
   push: (chunk: Uint8Array) => string[];
   flush: () => string[];
@@ -465,8 +583,8 @@ export function createInboundSseTranslator(
 
   const pendingAdapterCalls = new Map<string, PendingAdapterCall>();
   const pendingKeyByOutputIndex = new Map<number, string>();
-  const namespacedCallsByItemId = new Map<string, NamespacedToolTarget>();
-  const namespacedCallsByOutputIndex = new Map<number, NamespacedToolTarget>();
+  const discoveredCallsByItemId = new Map<string, DiscoveredToolTarget>();
+  const discoveredCallsByOutputIndex = new Map<number, DiscoveredToolTarget>();
 
   const formatSseEvent = (payload: Record<string, unknown>): string => {
     const type = typeof payload.type === 'string' ? payload.type : undefined;
@@ -489,19 +607,38 @@ export function createInboundSseTranslator(
     return undefined;
   };
 
-  const resolveNamespacedCall = (
+  const resolveDiscoveredTarget = (
     itemId: unknown,
     outputIndex: unknown,
     name: unknown,
-  ): NamespacedToolTarget | undefined => {
-    if (typeof itemId === 'string' && itemId && namespacedCallsByItemId.has(itemId)) {
-      return namespacedCallsByItemId.get(itemId);
+  ): DiscoveredToolTarget | undefined => {
+    if (typeof itemId === 'string' && itemId && discoveredCallsByItemId.has(itemId)) {
+      return discoveredCallsByItemId.get(itemId);
     }
-    if (typeof outputIndex === 'number' && namespacedCallsByOutputIndex.has(outputIndex)) {
-      return namespacedCallsByOutputIndex.get(outputIndex);
+    if (typeof outputIndex === 'number' && discoveredCallsByOutputIndex.has(outputIndex)) {
+      return discoveredCallsByOutputIndex.get(outputIndex);
     }
     if (typeof name === 'string' && name) {
-      return context.namespacedToolsByWireName.get(name);
+      return context.discoveredTargetsByWireName.get(name);
+    }
+    return undefined;
+  };
+
+  const matchTerminalOutputItem = (
+    pending: PendingAdapterCall,
+    outputItems: unknown[],
+  ): Record<string, unknown> | undefined => {
+    for (let i = 0; i < outputItems.length; i += 1) {
+      const entry = outputItems[i];
+      if (!isRecord(entry) || entry.type !== 'function_call') continue;
+      if (pending.itemId && entry.id === pending.itemId) return entry;
+      if (pending.callId && entry.call_id === pending.callId) return entry;
+    }
+    if (typeof pending.outputIndex === 'number') {
+      const byIndex = outputItems[pending.outputIndex];
+      if (isRecord(byIndex) && byIndex.type === 'function_call' && byIndex.name === context.adapterToolName) {
+        return byIndex;
+      }
     }
     return undefined;
   };
@@ -510,6 +647,7 @@ export function createInboundSseTranslator(
     pending: PendingAdapterCall,
     doneItem?: Record<string, unknown>,
     doneSequenceNumber?: unknown,
+    forcedStatus?: string,
   ): string[] => {
     pendingAdapterCalls.delete(pending.pendingKey);
     if (typeof pending.outputIndex === 'number') {
@@ -519,7 +657,13 @@ export function createInboundSseTranslator(
     const rawArgs = (doneItem && doneItem.arguments !== undefined && doneItem.arguments !== '')
       ? doneItem.arguments
       : pending.argBuffer;
-    const parsedArgs = parseToolSearchArguments(rawArgs);
+    const itemStatus = forcedStatus
+      ?? (typeof doneItem?.status === 'string' && doneItem.status.trim()
+        ? doneItem.status.trim()
+        : 'completed');
+    const parsedArgs = itemStatus === 'completed'
+      ? parseToolSearchArguments(rawArgs)
+      : parseStrictToolSearchArguments(rawArgs);
     const id = typeof baseItem.id === 'string' && baseItem.id.trim()
       ? baseItem.id
       : (typeof baseItem.call_id === 'string' && baseItem.call_id.trim() ? baseItem.call_id : `ts_${randomUUID()}`);
@@ -548,13 +692,30 @@ export function createInboundSseTranslator(
       item: {
         id,
         type: 'tool_search_call',
-        status: 'completed',
+        status: itemStatus,
         call_id: callId,
         execution: 'client',
         arguments: parsedArgs,
       },
     };
     return [formatSseEvent(addedEvent), formatSseEvent(doneEvent)];
+  };
+
+  const applyDiscoveredTargetToItem = (
+    item: Record<string, unknown>,
+    target: DiscoveredToolTarget,
+  ): Record<string, unknown> => {
+    if (target.namespace) {
+      return {
+        ...item,
+        namespace: target.namespace,
+        name: target.name,
+      };
+    }
+    return {
+      ...item,
+      name: target.name,
+    };
   };
 
   const processEventLines = (lines: string[]): string[] => {
@@ -587,31 +748,30 @@ export function createInboundSseTranslator(
         const itemName = typeof item.name === 'string' ? item.name : '';
 
         if (itemName === context.adapterToolName) {
-          const pendingKey = (typeof item.id === 'string' && item.id)
-            ? item.id
-            : `idx:${outputIndex ?? pendingAdapterCalls.size}`;
+          const itemId = typeof item.id === 'string' && item.id ? item.id : undefined;
+          const callId = typeof item.call_id === 'string' && item.call_id ? item.call_id : undefined;
+          const pendingKey = itemId ?? `idx:${outputIndex ?? pendingAdapterCalls.size}`;
           pendingAdapterCalls.set(pendingKey, {
             pendingKey,
+            itemId,
+            callId,
             outputIndex,
             addedItem: item,
             addedSequenceNumber: payload.sequence_number,
             argBuffer: typeof item.arguments === 'string' ? item.arguments : '',
+            argsDone: false,
           });
           if (outputIndex !== undefined) pendingKeyByOutputIndex.set(outputIndex, pendingKey);
           return [];
         }
 
-        const nsTarget = context.namespacedToolsByWireName.get(itemName);
-        if (nsTarget) {
-          if (typeof item.id === 'string' && item.id) namespacedCallsByItemId.set(item.id, nsTarget);
-          if (outputIndex !== undefined) namespacedCallsByOutputIndex.set(outputIndex, nsTarget);
+        const target = context.discoveredTargetsByWireName.get(itemName);
+        if (target && (target.namespace || target.name !== itemName)) {
+          if (typeof item.id === 'string' && item.id) discoveredCallsByItemId.set(item.id, target);
+          if (outputIndex !== undefined) discoveredCallsByOutputIndex.set(outputIndex, target);
           return [formatSseEvent({
             ...payload,
-            item: {
-              ...item,
-              namespace: nsTarget.namespace,
-              name: nsTarget.name,
-            },
+            item: applyDiscoveredTargetToItem(item, target),
           })];
         }
         return [rawEvent];
@@ -630,13 +790,14 @@ export function createInboundSseTranslator(
         const pending = resolvePendingAdapterCall(payload.item_id, payload.output_index);
         if (pending) {
           if (typeof payload.arguments === 'string') pending.argBuffer = payload.arguments;
+          pending.argsDone = true;
           return [];
         }
-        const nsTarget = resolveNamespacedCall(payload.item_id, payload.output_index, payload.name);
-        if (nsTarget && typeof payload.name === 'string') {
+        const target = resolveDiscoveredTarget(payload.item_id, payload.output_index, payload.name);
+        if (target && typeof payload.name === 'string' && (target.namespace || target.name !== payload.name)) {
           return [formatSseEvent({
             ...payload,
-            name: nsTarget.name,
+            name: target.name,
           })];
         }
         return [rawEvent];
@@ -654,23 +815,22 @@ export function createInboundSseTranslator(
         if (itemName === context.adapterToolName) {
           const fallbackPending: PendingAdapterCall = {
             pendingKey: `direct:${outputIndex ?? 0}`,
+            itemId: typeof item.id === 'string' ? item.id : undefined,
+            callId: typeof item.call_id === 'string' ? item.call_id : undefined,
             outputIndex,
             addedItem: item,
             argBuffer: typeof item.arguments === 'string' ? item.arguments : '',
+            argsDone: true,
           };
           return emitPendingAdapterCall(fallbackPending, item, payload.sequence_number);
         }
-        const nsTarget = resolveNamespacedCall(item.id, outputIndex, itemName);
-        if (nsTarget) {
-          if (typeof item.id === 'string' && item.id) namespacedCallsByItemId.delete(item.id);
-          if (outputIndex !== undefined) namespacedCallsByOutputIndex.delete(outputIndex);
+        const target = resolveDiscoveredTarget(item.id, outputIndex, itemName);
+        if (target && (target.namespace || target.name !== itemName)) {
+          if (typeof item.id === 'string' && item.id) discoveredCallsByItemId.delete(item.id);
+          if (outputIndex !== undefined) discoveredCallsByOutputIndex.delete(outputIndex);
           return [formatSseEvent({
             ...payload,
-            item: {
-              ...item,
-              namespace: nsTarget.namespace,
-              name: nsTarget.name,
-            },
+            item: applyDiscoveredTargetToItem(item, target),
           })];
         }
         return [rawEvent];
@@ -678,21 +838,36 @@ export function createInboundSseTranslator(
 
       case 'response.completed':
       case 'response.incomplete':
+      case 'response.failed':
       case 'response.done': {
+        const resp = isRecord(payload.response) ? payload.response : undefined;
+        const fallbackOuterStatus = payload.type === 'response.incomplete'
+          ? 'incomplete'
+          : (payload.type === 'response.failed' ? 'failed' : 'completed');
+        const outerStatus = resp && typeof resp.status === 'string' && resp.status.trim()
+          ? resp.status.trim()
+          : fallbackOuterStatus;
+        const outputItems = resp && Array.isArray(resp.output) ? resp.output : [];
+
         const out: string[] = [];
         for (const pending of [...pendingAdapterCalls.values()]) {
-          out.push(...emitPendingAdapterCall(pending));
+          const matched = matchTerminalOutputItem(pending, outputItems);
+          const effectiveStatus = matched && typeof matched.status === 'string' && matched.status.trim()
+            ? matched.status.trim()
+            : (outerStatus !== 'completed'
+              ? outerStatus
+              : ((matched || pending.argsDone) ? 'completed' : 'incomplete'));
+          out.push(...emitPendingAdapterCall(pending, matched, undefined, effectiveStatus));
         }
-        const resp = isRecord(payload.response) ? payload.response : undefined;
-        if (resp && typeof resp.id === 'string' && resp.id.trim()) {
-          wireState?.recordChain(resp.id.trim(), context);
+        if (resp && typeof resp.id === 'string' && resp.id.trim() && outerStatus !== 'failed') {
+          wireState?.recordChain(resp.id.trim(), context, latestRawToolsByIdentityKey);
         }
         if (resp && Array.isArray(resp.output)) {
           out.push(formatSseEvent({
             ...payload,
             response: {
               ...resp,
-              output: resp.output.map((item) => translateInboundOutputItem(item, context)),
+              output: resp.output.map((item) => translateInboundOutputItem(item, context, outerStatus)),
             },
           }));
           return out;
@@ -746,7 +921,9 @@ export function createInboundSseTranslator(
         eventLines = [];
       }
       for (const pending of [...pendingAdapterCalls.values()]) {
-        out.push(...emitPendingAdapterCall(pending));
+        // Early EOF with no output_item.done and no terminal response.* event:
+        // never synthesize a completed call from partial deltas.
+        out.push(...emitPendingAdapterCall(pending, undefined, undefined, 'incomplete'));
       }
       return out;
     },

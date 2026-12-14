@@ -22,7 +22,7 @@ import {
   type SessionResourceRecord,
 } from './session-resource-registry.js';
 import { execFileOffMain as execFile } from '../util/exec-helper.js';
-import { unregisterSessionCodexProxyRoute } from './codex-responses-proxy.js';
+import { buildSessionProxyOwnerToken, unregisterSessionCodexProxyRoute } from './codex-responses-proxy.js';
 
 const registry = new SessionResourceRegistry({
   isTmuxHandleCurrent: async (name, paneId) => {
@@ -231,7 +231,7 @@ export async function releaseSessionResource(
 }
 
 export async function releaseSessionResources(record: SessionRecord): Promise<ReleaseSummary> {
-  unregisterSessionCodexProxyRoute(record.name);
+  unregisterSessionCodexProxyRoute(record.name, buildSessionProxyOwnerToken(record));
   const owner = sessionResourceOwner(record);
   // Older persisted records may not carry the owner tuple. The session name
   // remains an exact terminal ownership boundary, so release those rows when
