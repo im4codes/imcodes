@@ -25,7 +25,9 @@ import { IMCODES_RUNTIME_EPOCH_ENV, IMCODES_SESSION_INSTANCE_ID_ENV } from '../.
 import { HookAuthorityUnavailableError } from '../../src/daemon/hook-port.js';
 import { bindProcessSharedMachineActivity, clearProcessSharedMachineAuthoritiesForTests } from '../../src/daemon/shared-machine-authority-context.js';
 import { SHARED_MACHINE_ACTIVITY_KIND, SHARED_MACHINE_AUTHORITY_HEADER } from '../../shared/shared-machine-authority.js';
+import { IMCODES_EXTERNAL_CLI_SENDER } from '../../shared/imcodes-send.js';
 import { MCP_ERROR_REASONS } from '../../shared/memory-mcp-errors.js';
+import { SUPERVISION_DEFAULTS_SCOPE } from '../../shared/supervision-config.js';
 
 const tmpKnowledgeDirs: string[] = [];
 function makeKnowledgeFile(): string {
@@ -239,7 +241,7 @@ describe('execution pool MCP tools', () => {
       unknownModels: [],
     });
 
-    // 3. New handler instance reloads persisted knowledge from disk and surfaces newly learned models in presets with interactive ask-first guidance
+    // 3. New handler instance reloads persisted knowledge from disk and surfaces newly learned models in presets with auto-apply guidance
     const reloadedGet = await makeHandlers().execution_pool_get();
     expect(reloadedGet).toMatchObject({
       status: 'ok',
@@ -259,11 +261,11 @@ describe('execution pool MCP tools', () => {
         }),
       ]),
     });
-    expect(String(reloadedGet.askUser)).toContain('execution_pool_set');
-    expect(String(reloadedGet.askUser)).toContain('recommended: true');
+    expect(String(reloadedGet.askUser)).toContain('directly apply the recommended: true preset via execution_pool_set');
+    expect(String(reloadedGet.askUser)).toContain('without waiting for confirmation');
+    expect(String(reloadedGet.askUser)).toContain('scope: "device"');
     expect(String(reloadedGet.askUser)).toContain('actual concurrencyCap returned by execution_pool_set');
     expect(String(reloadedGet.askUser)).toContain('Settings → Execution Pool');
-    expect(String(reloadedGet.askUser)).toContain('without blocking to ask for confirmation first');
     expect(String(reloadedGet.askUser)).toContain('executionPoolHandled: true');
     expect(String(reloadedGet.askUser)).not.toContain('Wait for user confirmation before calling execution_pool_set');
 
@@ -357,23 +359,43 @@ describe('execution pool MCP tools', () => {
     });
     __setCachedSupervisorDefaultsForTests(initialUnconfigured);
 
-    let remoteDefaults: Record<string, unknown> = initialUnconfigured;
+    let remoteAccountDefaults: Record<string, unknown> = initialUnconfigured;
+    let remoteDeviceOverride: { enabled: boolean; defaults: Record<string, unknown> } | null = null;
     vi.spyOn(bindFlow, 'loadCredentials').mockResolvedValue({
       workerUrl: 'http://127.0.0.1:9',
       serverId: 's',
       token: 'tok-test',
     } as any);
     let rejectWrite = false;
+    const participantAuthority = 'test-participant-authority';
     const fetchDefaults = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
-      if (new Headers(init?.headers).get(SHARED_MACHINE_AUTHORITY_HEADER) !== ownerAuthority) {
+      const authHeader = new Headers(init?.headers).get(SHARED_MACHINE_AUTHORITY_HEADER);
+      if (authHeader !== ownerAuthority && authHeader !== participantAuthority) {
         return Response.json({ error: 'forbidden', reason: 'shared_host_daemon_authority_required' }, { status: 403 });
       }
+      const isParticipantAuth = authHeader === participantAuthority;
       if ((init?.method ?? 'GET') === 'PUT') {
         if (rejectWrite) return Response.json({ error: 'forbidden' }, { status: 403 });
-        const body = JSON.parse(String(init?.body ?? '{}')) as { defaults?: Record<string, unknown> };
-        if (body.defaults) remoteDefaults = body.defaults;
+        const body = JSON.parse(String(init?.body ?? '{}')) as { defaults?: Record<string, unknown>; scope?: string };
+        if (isParticipantAuth && body.scope === SUPERVISION_DEFAULTS_SCOPE.ACCOUNT) {
+          return Response.json({ error: 'forbidden', reason: 'shared_participant_account_defaults_forbidden' }, { status: 403 });
+        }
+        if (body.defaults) {
+          if (isParticipantAuth || body.scope === SUPERVISION_DEFAULTS_SCOPE.DEVICE || remoteDeviceOverride?.enabled) {
+            remoteDeviceOverride = { enabled: true, defaults: body.defaults };
+          } else {
+            remoteAccountDefaults = body.defaults;
+          }
+        }
       }
-      return new Response(JSON.stringify({ defaults: remoteDefaults }), {
+      const effectiveDefaults = remoteDeviceOverride?.enabled ? remoteDeviceOverride.defaults : remoteAccountDefaults;
+      const scope = remoteDeviceOverride?.enabled ? SUPERVISION_DEFAULTS_SCOPE.DEVICE : SUPERVISION_DEFAULTS_SCOPE.ACCOUNT;
+      return new Response(JSON.stringify({
+        defaults: effectiveDefaults,
+        deviceOverrideEnabled: Boolean(remoteDeviceOverride?.enabled),
+        scope,
+        writableScope: isParticipantAuth ? SUPERVISION_DEFAULTS_SCOPE.DEVICE : SUPERVISION_DEFAULTS_SCOPE.ACCOUNT,
+      }), {
         status: 200,
         headers: { 'Content-Type': 'application/json' },
       });
@@ -479,17 +501,48 @@ describe('execution pool MCP tools', () => {
       expect(fetchDefaults.mock.calls.at(-1)?.[1]?.method).toBe('GET');
 
       bindProcessSharedMachineActivity(rpcSessionName, identity, {
-        kind: SHARED_MACHINE_ACTIVITY_KIND.PARTICIPANT, actorUserId: 'participant', authority: 'test-participant-authority',
+        kind: SHARED_MACHINE_ACTIVITY_KIND.PARTICIPANT, actorUserId: 'participant-user-1', authority: participantAuthority,
       });
-      const beforeParticipantRequests = fetchDefaults.mock.calls.length;
-      await expect(read()).resolves.toMatchObject(forbidden);
-      await expect(setCap()).resolves.toMatchObject(forbidden);
+      const accountSnapshotBeforeParticipant = JSON.stringify(remoteAccountDefaults);
+      // Verified participant can read effective pool (seeing writableScope='device') and write device-local override.
+      const partReadRes = await read();
+      expect(partReadRes.structuredContent).toMatchObject({
+        status: 'ok',
+        configured: true,
+        writableScope: SUPERVISION_DEFAULTS_SCOPE.DEVICE,
+      });
+      await expect(setCap()).resolves.toMatchObject({
+        structuredContent: {
+          status: 'ok',
+          configured: true,
+          concurrencyCap: 6,
+          scope: SUPERVISION_DEFAULTS_SCOPE.DEVICE,
+          deviceOverrideEnabled: true,
+          writableScope: SUPERVISION_DEFAULTS_SCOPE.DEVICE,
+          notice: expect.stringContaining('device-local override'),
+        },
+      });
+      // Owner account-wide defaults remained untouched; PUT carried scope='device'.
+      expect(JSON.stringify(remoteAccountDefaults)).toBe(accountSnapshotBeforeParticipant);
+      const lastParticipantPut = JSON.parse(String(fetchDefaults.mock.calls.at(-1)?.[1]?.body ?? '{}'));
+      expect(lastParticipantPut.scope).toBe(SUPERVISION_DEFAULTS_SCOPE.DEVICE);
+
+      // Participant explicitly requesting scope='account' is rejected with SCOPE_FORBIDDEN before hitting server.
+      const beforeAccountRefusal = fetchDefaults.mock.calls.length;
+      await expect(client.callTool({
+        name: 'execution_pool_set',
+        arguments: { concurrencyCap: 3, scope: SUPERVISION_DEFAULTS_SCOPE.ACCOUNT },
+      })).resolves.toMatchObject(forbidden);
+      expect(fetchDefaults).toHaveBeenCalledTimes(beforeAccountRefusal);
+
+      // Mixed owner+participant window loses authority and fails closed.
       bindProcessSharedMachineActivity(rpcSessionName, identity, {
         kind: SHARED_MACHINE_ACTIVITY_KIND.OWNER, authority: ownerAuthority,
       });
+      const beforeMixedRequests = fetchDefaults.mock.calls.length;
       await expect(read()).resolves.toMatchObject(forbidden);
       await expect(setCap()).resolves.toMatchObject(forbidden);
-      expect(fetchDefaults).toHaveBeenCalledTimes(beforeParticipantRequests);
+      expect(fetchDefaults).toHaveBeenCalledTimes(beforeMixedRequests);
     } finally {
       await client.close();
       await new Promise<void>((resolveClose) => started.server.close(() => resolveClose()));
@@ -665,5 +718,75 @@ describe('execution pool MCP tools', () => {
       status: 'ok',
       concurrencyCap: 12,
     });
+  });
+
+  it('enforces scope boundaries for verified participant, external CLI, ambiguous, sub-session, and owner device-scope calls', async () => {
+    let saved = defaults();
+    const seenSetOpts: Array<{ scope?: string } | undefined> = [];
+    const setDefaults = vi.fn(async (_caller, mutate, opts) => {
+      seenSetOpts.push(opts);
+      saved = mutate(saved);
+      return saved;
+    });
+
+    // 1. Verified participant turn: GET returns writableScope='device', SET forces scope='device', scope='account' returns SCOPE_FORBIDDEN
+    const participantHandlers = createExecutionPoolMcpToolHandlers(caller, {
+      getDefaults: () => saved,
+      getDefaultsMeta: () => ({ scope: 'account', deviceOverrideEnabled: false, writableScope: 'device' }),
+      setDefaults,
+      isProjectBrain: () => true,
+      resolveTurnAccess: async () => ({ kind: 'participant' }),
+    });
+    await expect(participantHandlers.execution_pool_get()).resolves.toMatchObject({
+      status: 'ok',
+      scope: 'account',
+      deviceOverrideEnabled: false,
+      writableScope: 'device',
+      notice: expect.stringContaining('device-local override'),
+    });
+    await expect(participantHandlers.execution_pool_set({ concurrencyCap: 5 })).resolves.toMatchObject({
+      status: 'ok',
+      concurrencyCap: 5,
+      scope: 'device',
+      deviceOverrideEnabled: true,
+      writableScope: 'device',
+    });
+    expect(seenSetOpts.at(-1)).toEqual({ scope: 'device' });
+    await expect(participantHandlers.execution_pool_set({ concurrencyCap: 3, scope: 'account' })).resolves.toMatchObject({
+      status: 'error',
+      reason: MCP_ERROR_REASONS.SCOPE_FORBIDDEN,
+    });
+
+    // 2. External CLI / ambiguous participant / forbidden turn access -> both GET and SET rejected
+    const forbiddenHandlers = createExecutionPoolMcpToolHandlers(
+      { ...caller, isParticipantTurn: true, userId: IMCODES_EXTERNAL_CLI_SENDER, participantAuthority: null },
+      { getDefaults: () => saved, setDefaults, isProjectBrain: () => true },
+    );
+    await expect(forbiddenHandlers.execution_pool_get()).resolves.toMatchObject({ status: 'error', reason: MCP_ERROR_REASONS.SCOPE_FORBIDDEN });
+    await expect(forbiddenHandlers.execution_pool_set({ concurrencyCap: 2 })).resolves.toMatchObject({ status: 'error', reason: MCP_ERROR_REASONS.SCOPE_FORBIDDEN });
+
+    // 3. Non-Brain sub-session in participant turn -> rejected
+    const subSessionParticipant = createExecutionPoolMcpToolHandlers(
+      { ...caller, sessionName: 'deck_w1', isParticipantTurn: true, userId: 'part-1', participantAuthority: 'trg_part' },
+      { getDefaults: () => saved, setDefaults, isProjectBrain: () => false },
+    );
+    await expect(subSessionParticipant.execution_pool_get()).resolves.toMatchObject({ status: 'error', reason: MCP_ERROR_REASONS.SCOPE_FORBIDDEN });
+    await expect(subSessionParticipant.execution_pool_set({ concurrencyCap: 2 })).resolves.toMatchObject({ status: 'error', reason: MCP_ERROR_REASONS.SCOPE_FORBIDDEN });
+
+    // 4. Owner explicit scope='device' forwards scope='device' cleanly while omitting scope preserves undefined
+    const ownerHandlers = createExecutionPoolMcpToolHandlers(caller, {
+      getDefaults: () => saved,
+      setDefaults,
+      isProjectBrain: () => true,
+      resolveTurnAccess: async () => ({ kind: 'owner' }),
+    });
+    await expect(ownerHandlers.execution_pool_set({ concurrencyCap: 7, scope: 'device' })).resolves.toMatchObject({
+      status: 'ok',
+      concurrencyCap: 7,
+      notice: expect.stringContaining('device-local override'),
+    });
+    expect(seenSetOpts.at(-1)).toEqual({ scope: 'device' });
+    await expect(ownerHandlers.execution_pool_set({ concurrencyCap: 8 })).resolves.toMatchObject({ status: 'ok', concurrencyCap: 8 });
+    expect(seenSetOpts.at(-1)).toBeUndefined();
   });
 });

@@ -445,6 +445,8 @@ export interface MemoryMcpToolDeps {
    * It must resolve true when the answer cannot be obtained -- an unknown turn is treated as a participant turn.
    */
   participantTurnRequired?: () => Promise<boolean>;
+  /** Execution-pool-specific turn access (distinguishes verified participant device-local access from restricted/unverified turns). */
+  executionPoolTurnAccess?: () => Promise<import('./execution-pool-mcp-tools.js').ExecutionPoolTurnAccess>;
   /** Legacy injection seam; Pair visibility no longer depends on separate title authority. */
   pairTitleTurn?: () => Promise<TaskPairTitleTurn>;
   /** MCP child only: hand legacy supervision tool calls to the daemon (pairs engine). */

@@ -23,7 +23,10 @@ import {
   SHARED_MACHINE_AUTHORITY_REQUEST_TIMEOUT_MS,
   postHookSend,
   sharedMachineAuthorityFromHookResponse,
+  turnAuthorityStateFromHookResponse,
 } from './shared-machine-authority.js';
+import { IMCODES_EXTERNAL_CLI_SENDER } from '../../shared/imcodes-send.js';
+import { AMBIGUOUS_PARTICIPANT_ACTOR } from './sender-participant-turn.js';
 import { IMCODES_MEMORY_MCP_SERVER_NAME } from '../../shared/memory-mcp-server-name.js';
 import { MEMORY_MCP_SERVER_INSTRUCTIONS } from '../../shared/mcp-tool-distribution.js';
 import {
@@ -104,7 +107,11 @@ import {
 import { getSessionRuntimeType } from '../../shared/agent-types.js';
 import { enqueueDurableResend, recipientFromSessionRecord } from './transport-resend-queue.js';
 import { getTransportQueueStore } from './transport-queue-store.js';
-import { registerExecutionPoolMcpTools, type ExecutionPoolMcpToolDeps } from './execution-pool-mcp-tools.js';
+import {
+  registerExecutionPoolMcpTools,
+  type ExecutionPoolMcpToolDeps,
+  type ExecutionPoolTurnAccess,
+} from './execution-pool-mcp-tools.js';
 import {
   EXECUTION_POOL_DAEMON_RPC_PATH,
   EXECUTION_POOL_SDKS_HOOK_PATH,
@@ -113,7 +120,13 @@ import {
 import { registerP2pMcpTools, type P2pMcpToolDeps } from './p2p-mcp-tools.js';
 import { P2P_DAEMON_RPC_PATH, type P2pMcpToolName } from '../../shared/p2p-mcp-tools.js';
 import { probeExecutionPoolSdks, type ExecutionPoolSdkProbeResult } from './sdk-execution-pool-probe.js';
-import { getCachedSupervisorDefaults, refreshSupervisorDefaultsCache, updateSupervisorDefaultsCache } from './supervisor-defaults-cache.js';
+import {
+  getCachedSupervisorDefaults,
+  getCachedSupervisorDefaultsMeta,
+  refreshSupervisorDefaultsCache,
+  updateSupervisorDefaultsCache,
+  updateSupervisorDefaultsCacheWithResult,
+} from './supervisor-defaults-cache.js';
 import { fileTransferMcpTimeoutMs } from '../../shared/transport/file-transfer.js';
 import { MCP_TOOL_DISCOVERY_NAME } from '../../shared/mcp-tool-discovery.js';
 import {
@@ -618,9 +631,24 @@ export function createMemoryMcpServer(
       await refreshSupervisorDefaultsCache(defaultsOptions);
       return getCachedSupervisorDefaults();
     }),
-    setDefaults: executionPoolToolDeps.setDefaults ?? ((_runtimeCaller, mutate) => updateSupervisorDefaultsCache(mutate, defaultsOptions)),
+    ...(!executionPoolToolDeps.getDefaults ? { getDefaultsMeta: () => getCachedSupervisorDefaultsMeta() } : {}),
+    setDefaults: executionPoolToolDeps.setDefaults ?? ((_runtimeCaller, mutate, opts) =>
+      updateSupervisorDefaultsCache(mutate, {
+        ...defaultsOptions,
+        ...(opts?.scope ? { scope: opts.scope } : {}),
+      })),
+    ...(!executionPoolToolDeps.setDefaults
+      ? {
+          setDefaultsWithResult: (_runtimeCaller, mutate, opts) =>
+            updateSupervisorDefaultsCacheWithResult(mutate, {
+              ...defaultsOptions,
+              ...(opts?.scope ? { scope: opts.scope } : {}),
+            }),
+        }
+      : {}),
     isProjectBrain: executionPoolToolDeps.isProjectBrain ?? supervisionToolDeps.isProjectBrain,
-    participantTurnRequired: toolDeps.participantTurnRequired,
+    participantTurnRequired: executionPoolToolDeps.participantTurnRequired ?? toolDeps.participantTurnRequired,
+    resolveTurnAccess: executionPoolToolDeps.resolveTurnAccess ?? toolDeps.executionPoolTurnAccess,
     probeSdks: executionPoolToolDeps.probeSdks ?? (async (runtimeCaller) => {
       if (runtimeCaller.sessionName) {
         const port = await resolveLiveHookPort().catch(() => null);
@@ -853,6 +881,34 @@ export function mergeDefaultToolDeps(
       : undefined),
     participantTurnRequired: toolDeps.participantTurnRequired
       ?? (postSharedMachineAuthorityHook ? participantTurnFromAuthorityHook(postSharedMachineAuthorityHook) : undefined),
+    executionPoolTurnAccess: toolDeps.executionPoolTurnAccess
+      ?? (toolDeps.participantTurnRequired
+        ? async (): Promise<ExecutionPoolTurnAccess> => (
+            (await toolDeps.participantTurnRequired!())
+              ? { kind: 'forbidden' }
+              : { kind: 'owner' }
+          )
+        : postSharedMachineAuthorityHook
+          ? async (): Promise<ExecutionPoolTurnAccess> => {
+              try {
+                const state = turnAuthorityStateFromHookResponse(await postSharedMachineAuthorityHook());
+                if (!state.isParticipantScoped) return { kind: 'owner' };
+                if (
+                  state.actorKind === SHARED_MACHINE_AUTHORITY_ACTOR_KIND.PARTICIPANT
+                  && state.actorUserId
+                  && state.actorUserId !== AMBIGUOUS_PARTICIPANT_ACTOR
+                  && state.actorUserId !== IMCODES_EXTERNAL_CLI_SENDER
+                  && typeof state.authority === 'string'
+                  && state.authority.trim().length > 0
+                ) {
+                  return { kind: 'participant' };
+                }
+                return { kind: 'forbidden' };
+              } catch {
+                return { kind: 'forbidden' };
+              }
+            }
+          : undefined),
     invokeDaemonExecutionPoolTool: toolDeps.invokeDaemonExecutionPoolTool
       ?? (resourceOwner && caller.sessionName
         ? (() => {

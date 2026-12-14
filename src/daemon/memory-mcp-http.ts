@@ -19,6 +19,7 @@ import { getSession, type SessionRecord } from '../store/session-store.js';
 import { createMemoryMcpServer, mergeDefaultToolDeps } from './memory-mcp-server.js';
 import type { McpRuntimeCaller } from './memory-mcp-caller.js';
 import {
+  hasVerifiedParticipantTurnAuthority,
   resolveSessionMcpCallerContext,
   scopeMemoryCallerForParticipantTurn,
   validCapabilityNamespace,
@@ -457,6 +458,16 @@ export function createMemoryMcpHttpHandler(options: MemoryMcpHttpHandlerOptions)
             const participantTurn = await readEffectiveHttpParticipantTurn(current.name);
             if (!verifyBoundConnection()) throw new Error('daemon_memory_worker_identity_unavailable');
             return Boolean(participantTurn);
+          },
+          executionPoolTurnAccess: async () => {
+            const current = verifyBoundConnection();
+            if (!current) throw new Error('daemon_memory_worker_identity_unavailable');
+            const participantTurn = await readEffectiveHttpParticipantTurn(current.name);
+            if (!verifyBoundConnection()) throw new Error('daemon_memory_worker_identity_unavailable');
+            if (!participantTurn) return { kind: 'owner' as const };
+            return hasVerifiedParticipantTurnAuthority(participantTurn)
+              ? { kind: 'participant' as const }
+              : { kind: 'forbidden' as const };
           },
           pairTitleTurn: () => resolveTaskPairTitleTurn({
             sessionName: boundSessionName,

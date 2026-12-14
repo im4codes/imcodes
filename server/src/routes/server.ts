@@ -49,7 +49,10 @@ import {
 } from '../security/server-share-boundary.js';
 import { logAudit } from '../security/audit.js';
 import { resolveSharedMachineAuthority } from '../share/shared-machine-authority.js';
-import { SHARED_MACHINE_AUTHORITY_HEADER } from '../../../shared/shared-machine-authority.js';
+import {
+  SHARED_MACHINE_AUTHORITY_ACTOR_KIND,
+  SHARED_MACHINE_AUTHORITY_HEADER,
+} from '../../../shared/shared-machine-authority.js';
 import { WsBridge } from '../ws/bridge.js';
 import {
   DaemonPodRebalancer,
@@ -119,10 +122,14 @@ import { sanitizePostgresJson, PostgresJsonSafetyError } from '../../../shared/p
 import { sanitizeNonPersonalContentObject, sanitizeSharedText } from '../../../shared/shared-memory-sanitization.js';
 import logger from '../util/logger.js';
 import {
+  SHARED_PARTICIPANT_ACCOUNT_DEFAULTS_FORBIDDEN_REASON,
+  SUPERVISION_DEFAULTS_SCOPE,
   SUPERVISION_USER_DEFAULT_PREF_KEY,
   normalizeSupervisorDefaultConfig,
   parseSupervisorDefaultConfig,
+  resolveEffectiveSupervisorDefaults,
   supervisorServerOverridePrefKey,
+  type SupervisorDefaultsWritableScope,
 } from '../../../shared/supervision-config.js';
 import {
   allocateSupervisionDefaultsRevision,
@@ -1651,16 +1658,20 @@ serverRoutes.get('/:id/supervision/user-defaults/daemon', async (c) => {
   const serverId = c.req.param('id');
   const authed = await authenticateDaemonServer(c, serverId);
   if (!authed.ok) return daemonAuthFailure(c, authed);
-  const denied = await checkDaemonSelfAccess(c, authed.auth, { blockSharedHost: true, denyParticipant: true });
-  if (denied) return denied;
+  const access = await resolveDaemonSelfAccess(c, authed.auth, { blockSharedHost: true, denyParticipant: false });
+  if (!access.ok) return access.response;
   const serverRow = authed.auth;
   const resolution = await withOwnerSupervisionPrefsTransaction(c.env.DB, serverRow.userId, (tx) => (
     readEffectiveServerSupervisionDefaults(tx, serverRow.userId, serverId)
   ));
+  const writableScope = access.authority.kind === SHARED_MACHINE_AUTHORITY_ACTOR_KIND.PARTICIPANT
+    ? SUPERVISION_DEFAULTS_SCOPE.DEVICE
+    : SUPERVISION_DEFAULTS_SCOPE.ACCOUNT;
   return c.json({
     defaults: resolution.defaults,
     deviceOverrideEnabled: resolution.deviceOverrideEnabled,
     scope: resolution.effectiveScope,
+    writableScope,
     revision: resolution.revision ?? 0,
   });
 });
@@ -1669,12 +1680,13 @@ serverRoutes.put('/:id/supervision/user-defaults/daemon', async (c) => {
   const serverId = c.req.param('id');
   const authed = await authenticateDaemonServer(c, serverId);
   if (!authed.ok) return daemonAuthFailure(c, authed);
-  const denied = await checkDaemonSelfAccess(c, authed.auth, { blockSharedHost: true, denyParticipant: true });
-  if (denied) return denied;
+  const access = await resolveDaemonSelfAccess(c, authed.auth, { blockSharedHost: true, denyParticipant: false });
+  if (!access.ok) return access.response;
   const body = await c.req.json().catch(() => null) as {
     defaults?: unknown;
     expectedRevision?: unknown;
     expectedScope?: unknown;
+    scope?: unknown;
   } | null;
   const parsed = parseSupervisorDefaultConfig(body?.defaults);
   if (!parsed) return c.json({ error: 'invalid_supervision_defaults' }, 400);
@@ -1685,13 +1697,25 @@ serverRoutes.put('/:id/supervision/user-defaults/daemon', async (c) => {
     }
     expectedRevision = body.expectedRevision;
   }
-  let expectedScope: 'account' | 'device' | undefined;
+  let expectedScope: SupervisorDefaultsWritableScope | undefined;
   if (body?.expectedScope !== undefined) {
-    if (body.expectedScope !== 'account' && body.expectedScope !== 'device') {
+    if (body.expectedScope !== SUPERVISION_DEFAULTS_SCOPE.ACCOUNT && body.expectedScope !== SUPERVISION_DEFAULTS_SCOPE.DEVICE) {
       return c.json({ error: 'invalid_supervision_defaults' }, 400);
     }
     expectedScope = body.expectedScope;
   }
+  let requestedScope: SupervisorDefaultsWritableScope | undefined;
+  if (body?.scope !== undefined) {
+    if (body.scope !== SUPERVISION_DEFAULTS_SCOPE.ACCOUNT && body.scope !== SUPERVISION_DEFAULTS_SCOPE.DEVICE) {
+      return c.json({ error: 'invalid_supervision_defaults' }, 400);
+    }
+    requestedScope = body.scope;
+  }
+  const isParticipant = access.authority.kind === SHARED_MACHINE_AUTHORITY_ACTOR_KIND.PARTICIPANT;
+  if (isParticipant && requestedScope === SUPERVISION_DEFAULTS_SCOPE.ACCOUNT) {
+    return c.json({ error: 'forbidden', reason: SHARED_PARTICIPANT_ACCOUNT_DEFAULTS_FORBIDDEN_REASON }, 403);
+  }
+  const writableScope = isParticipant ? SUPERVISION_DEFAULTS_SCOPE.DEVICE : SUPERVISION_DEFAULTS_SCOPE.ACCOUNT;
   const defaults = normalizeSupervisorDefaultConfig(parsed);
   const overrideKey = supervisorServerOverridePrefKey(serverId);
   const committed = await withOwnerSupervisionPrefsTransaction(c.env.DB, authed.auth.userId, async (tx) => {
@@ -1709,7 +1733,10 @@ serverRoutes.put('/:id/supervision/user-defaults/daemon', async (c) => {
         revision: currentRevision,
       };
     }
-    if (current.deviceOverrideEnabled) {
+    const writeDeviceOverride = isParticipant
+      || requestedScope === SUPERVISION_DEFAULTS_SCOPE.DEVICE
+      || (requestedScope === undefined && current.deviceOverrideEnabled);
+    if (writeDeviceOverride) {
       await setUserPref(
         tx,
         authed.auth.userId,
@@ -1720,18 +1747,26 @@ serverRoutes.put('/:id/supervision/user-defaults/daemon', async (c) => {
       return {
         conflict: false as const,
         accountChanged: false,
+        effectiveDefaults: defaults,
+        accountDefaults: current.accountDefaults,
         deviceOverrideEnabled: true,
-        scope: 'device' as const,
+        scope: SUPERVISION_DEFAULTS_SCOPE.DEVICE,
         revision,
       };
     }
     await setUserPref(tx, authed.auth.userId, SUPERVISION_USER_DEFAULT_PREF_KEY, JSON.stringify(defaults));
     const revision = await allocateSupervisionDefaultsRevision(tx, authed.auth.userId);
+    const resolution = resolveEffectiveSupervisorDefaults(
+      defaults,
+      current.deviceOverrideEnabled ? { enabled: true, defaults: current.deviceDefaults } : null,
+    );
     return {
       conflict: false as const,
       accountChanged: true,
-      deviceOverrideEnabled: false,
-      scope: 'account' as const,
+      effectiveDefaults: resolution.defaults ?? defaults,
+      accountDefaults: defaults,
+      deviceOverrideEnabled: resolution.deviceOverrideEnabled,
+      scope: resolution.effectiveScope,
       revision,
     };
   });
@@ -1747,8 +1782,8 @@ serverRoutes.put('/:id/supervision/user-defaults/daemon', async (c) => {
   }
   await dispatchSupervisionDefaultsPush(c.env.DB, authed.auth.userId, {
     sourceServerId: serverId,
-    sourceDefaults: defaults,
-    accountDefaults: defaults,
+    sourceDefaults: committed.effectiveDefaults,
+    accountDefaults: committed.accountDefaults,
     accountChanged: committed.accountChanged,
     revision: committed.revision,
     findBridge: typeof WsBridge.find === 'function' ? (id) => WsBridge.find(id) : undefined,
@@ -1757,9 +1792,10 @@ serverRoutes.put('/:id/supervision/user-defaults/daemon', async (c) => {
   });
   return c.json({
     ok: true,
-    defaults,
+    defaults: committed.effectiveDefaults,
     deviceOverrideEnabled: committed.deviceOverrideEnabled,
     scope: committed.scope,
+    writableScope,
     revision: committed.revision,
   });
 });

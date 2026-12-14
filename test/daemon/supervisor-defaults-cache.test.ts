@@ -15,11 +15,13 @@ const {
   __setCachedSupervisorDefaultsForTests,
   applyPushedSupervisorDefaults,
   getCachedSupervisorDefaults,
+  getCachedSupervisorDefaultsMeta,
   getSupervisorDefaultsCacheAgeMs,
   overlayCachedExecutionPools,
   refreshSupervisorDefaultsCache,
   SupervisorDefaultsAuthorityError,
   updateSupervisorDefaultsCache,
+  updateSupervisorDefaultsCacheWithResult,
 } = await import('../../src/daemon/supervisor-defaults-cache.js');
 
 describe('supervisor defaults cache', () => {
@@ -582,6 +584,70 @@ describe('supervisor defaults cache', () => {
       const firstPutBody = JSON.parse(String(fetchMock.mock.calls[1]?.[1]?.body));
       expect(firstPutBody).toMatchObject({ expectedRevision: 10, expectedScope: 'account' });
       expect(getCachedSupervisorDefaults()).toMatchObject({ backend: 'codex-sdk', model: 'gpt-6-luna' });
+    });
+
+    it('sends target scope on PUT, updates cached metadata, and converges across 409 retry when switching account->device', async () => {
+      let getCount = 0;
+      let putCount = 0;
+      const fetchMock = vi.fn(async (_url: unknown, init?: RequestInit) => {
+        if (init?.method === 'GET') {
+          getCount += 1;
+          return Response.json({
+            defaults: { backend: 'claude-code-sdk', model: 'sonnet' },
+            scope: 'account',
+            deviceOverrideEnabled: false,
+            writableScope: 'device',
+            revision: getCount === 1 ? 4 : 5,
+          });
+        }
+        putCount += 1;
+        if (putCount === 1) {
+          return Response.json({
+            error: 'supervision_conflict',
+            defaults: { backend: 'claude-code-sdk', model: 'sonnet' },
+            scope: 'account',
+            deviceOverrideEnabled: false,
+            revision: 5,
+          }, { status: 409 });
+        }
+        const body = JSON.parse(String(init?.body ?? '{}')) as { defaults?: unknown };
+        return Response.json({
+          ok: true,
+          defaults: body.defaults,
+          scope: 'device',
+          deviceOverrideEnabled: true,
+          writableScope: 'device',
+          revision: 6,
+        });
+      });
+      vi.stubGlobal('fetch', fetchMock);
+
+      const res = await updateSupervisorDefaultsCacheWithResult(
+        (current) => ({ ...current, model: 'opus' }),
+        { scope: 'device' },
+      );
+      expect(res).toMatchObject({
+        defaults: { model: 'opus' },
+        scope: 'device',
+        deviceOverrideEnabled: true,
+        writableScope: 'device',
+      });
+      expect(getCachedSupervisorDefaultsMeta()).toEqual({
+        scope: 'device',
+        deviceOverrideEnabled: true,
+        writableScope: 'device',
+      });
+      expect(putCount).toBe(2);
+      expect(JSON.parse(String(fetchMock.mock.calls[1]?.[1]?.body))).toMatchObject({
+        expectedRevision: 4,
+        expectedScope: 'account',
+        scope: 'device',
+      });
+      expect(JSON.parse(String(fetchMock.mock.calls[3]?.[1]?.body))).toMatchObject({
+        expectedRevision: 5,
+        expectedScope: 'account',
+        scope: 'device',
+      });
     });
   });
 });

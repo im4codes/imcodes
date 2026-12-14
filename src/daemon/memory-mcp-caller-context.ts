@@ -5,6 +5,7 @@ import { MEMORY_MCP_TOOL_NAMES } from '../../shared/memory-mcp-contracts.js';
 import type { MemoryMcpDaemonToolName } from '../../shared/memory-mcp-daemon-rpc.js';
 import { getAuthenticatedCapabilityOwner } from '../capability/capability-authorization.js';
 import type { SessionRecord } from '../store/session-store.js';
+import { IMCODES_EXTERNAL_CLI_SENDER } from '../../shared/imcodes-send.js';
 import type { McpRuntimeCaller, MemoryMcpTransport } from './memory-mcp-caller.js';
 import { AMBIGUOUS_PARTICIPANT_ACTOR, type SenderParticipantTurn } from './sender-participant-turn.js';
 
@@ -34,14 +35,24 @@ export function validCapabilityNamespace(value: unknown): value is ContextNamesp
   }).ok;
 }
 
-export function scopeMemoryCallerForParticipantTurn(
+export function hasVerifiedParticipantTurnAuthority(
+  participantTurn: SenderParticipantTurn | boolean | null | undefined,
+): participantTurn is SenderParticipantTurn {
+  if (typeof participantTurn !== 'object' || participantTurn === null) return false;
+  const actorUserId = typeof participantTurn.actorUserId === 'string' ? participantTurn.actorUserId.trim() : '';
+  const authority = typeof participantTurn.authority === 'string' ? participantTurn.authority.trim() : '';
+  return Boolean(
+    actorUserId
+    && actorUserId !== AMBIGUOUS_PARTICIPANT_ACTOR
+    && actorUserId !== IMCODES_EXTERNAL_CLI_SENDER
+    && authority,
+  );
+}
+
+export function scopeCallerForParticipantTurn(
   baseCaller: McpRuntimeCaller,
   participantTurn: SenderParticipantTurn | boolean | null,
-  tool: MemoryMcpDaemonToolName,
 ): McpRuntimeCaller {
-  if (!participantTurn || !PARTICIPANT_SCOPED_MEMORY_TOOLS.has(tool)) {
-    return baseCaller;
-  }
   const actorUserId = typeof participantTurn === 'object'
     && participantTurn !== null
     && typeof participantTurn.actorUserId === 'string'
@@ -64,6 +75,17 @@ export function scopeMemoryCallerForParticipantTurn(
     isParticipantTurn: true,
     participantAuthority,
   });
+}
+
+export function scopeMemoryCallerForParticipantTurn(
+  baseCaller: McpRuntimeCaller,
+  participantTurn: SenderParticipantTurn | boolean | null,
+  tool: MemoryMcpDaemonToolName,
+): McpRuntimeCaller {
+  if (!participantTurn || !PARTICIPANT_SCOPED_MEMORY_TOOLS.has(tool)) {
+    return baseCaller;
+  }
+  return scopeCallerForParticipantTurn(baseCaller, participantTurn);
 }
 
 /**

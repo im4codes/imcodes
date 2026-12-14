@@ -1445,7 +1445,24 @@ export function parseSupervisorDefaultConfig(value: unknown): SupervisorDefaultC
   return normalizeSupervisorDefaultConfig(value);
 }
 
-export type SupervisorDefaultsEffectiveScope = 'account' | 'device' | 'none';
+export const SUPERVISION_DEFAULTS_SCOPE = {
+  ACCOUNT: 'account',
+  DEVICE: 'device',
+  NONE: 'none',
+} as const;
+
+export const SUPERVISION_WRITABLE_SCOPES = [
+  SUPERVISION_DEFAULTS_SCOPE.ACCOUNT,
+  SUPERVISION_DEFAULTS_SCOPE.DEVICE,
+] as const;
+
+export type SupervisorDefaultsWritableScope = typeof SUPERVISION_WRITABLE_SCOPES[number];
+export type SupervisorDefaultsEffectiveScope =
+  | SupervisorDefaultsWritableScope
+  | typeof SUPERVISION_DEFAULTS_SCOPE.NONE;
+
+export const SHARED_PARTICIPANT_ACCOUNT_DEFAULTS_FORBIDDEN_REASON =
+  'shared_participant_account_defaults_forbidden' as const;
 
 export interface SupervisorServerOverrideConfig {
   enabled: boolean;

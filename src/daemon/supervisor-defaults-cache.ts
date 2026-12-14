@@ -37,10 +37,13 @@ import logger from '../util/logger.js';
 import { loadCredentials } from '../bind/bind-flow.js';
 import { suppressSqliteExperimentalWarning } from '../util/suppress-sqlite-warning.js';
 import {
+  SUPERVISION_DEFAULTS_SCOPE,
   normalizeSupervisorDefaultConfig,
   parseSupervisorDefaultConfig,
   type SessionSupervisionSnapshot,
   type SupervisorDefaultConfig,
+  type SupervisorDefaultsEffectiveScope,
+  type SupervisorDefaultsWritableScope,
 } from '../../shared/supervision-config.js';
 import { assertNotRealImcodesPathInTests } from '../util/test-home-guard.js';
 import { daemonServerAuthHeaders } from '../../shared/daemon-server-auth.js';
@@ -111,6 +114,7 @@ function persistCachedSupervisorDefaultsToDisk(value: SupervisorDefaultConfig): 
 }
 
 let cachedSupervisorDefaults: SupervisorDefaultConfig | null = loadCachedSupervisorDefaultsFromDisk();
+let cachedSupervisorDefaultsMeta: SupervisorDefaultsMetadata | null = null;
 let lastFetchedAt = 0;
 let refreshTimer: ReturnType<typeof setInterval> | null = null;
 const SUPERVISOR_DEFAULTS_REFRESH_INTERVAL_MS = 5_000;
@@ -133,11 +137,53 @@ let lastAppliedRevision: number | null = null;
 let deferredPushedDefaults: { defaults: SupervisorDefaultConfig; revision: number | null; seq: number } | null = null;
 let pushedDefaultsSeq = 0;
 
+export interface SupervisorDefaultsMetadata {
+  scope?: SupervisorDefaultsEffectiveScope;
+  deviceOverrideEnabled?: boolean;
+  writableScope?: SupervisorDefaultsWritableScope;
+}
+
+export interface SupervisorDefaultsUpdateResult {
+  defaults: SupervisorDefaultConfig;
+  scope?: SupervisorDefaultsEffectiveScope;
+  deviceOverrideEnabled?: boolean;
+  writableScope?: SupervisorDefaultsWritableScope;
+}
+
+function parseSupervisorDefaultsMetadata(raw: unknown): SupervisorDefaultsMetadata | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const record = raw as Record<string, unknown>;
+  const scope = record.scope === SUPERVISION_DEFAULTS_SCOPE.ACCOUNT
+    || record.scope === SUPERVISION_DEFAULTS_SCOPE.DEVICE
+    || record.scope === SUPERVISION_DEFAULTS_SCOPE.NONE
+    ? record.scope
+    : undefined;
+  const deviceOverrideEnabled = typeof record.deviceOverrideEnabled === 'boolean'
+    ? record.deviceOverrideEnabled
+    : undefined;
+  const writableScope = record.writableScope === SUPERVISION_DEFAULTS_SCOPE.ACCOUNT
+    || record.writableScope === SUPERVISION_DEFAULTS_SCOPE.DEVICE
+    ? record.writableScope
+    : undefined;
+  if (scope === undefined && deviceOverrideEnabled === undefined && writableScope === undefined) {
+    return null;
+  }
+  return {
+    ...(scope !== undefined ? { scope } : {}),
+    ...(deviceOverrideEnabled !== undefined ? { deviceOverrideEnabled } : {}),
+    ...(writableScope !== undefined ? { writableScope } : {}),
+  };
+}
+
 function parseRevision(raw: unknown): number | null {
   return typeof raw === 'number' && Number.isFinite(raw) ? raw : null;
 }
 
-function commitCachedSupervisorDefaults(next: SupervisorDefaultConfig, revision: number | null): void {
+function commitCachedSupervisorDefaults(
+  next: SupervisorDefaultConfig,
+  revision: number | null,
+  meta?: SupervisorDefaultsMetadata | null,
+): void {
   if (JSON.stringify(next) !== JSON.stringify(cachedSupervisorDefaults)) {
     logger.info({
       backend: next.backend,
@@ -148,6 +194,9 @@ function commitCachedSupervisorDefaults(next: SupervisorDefaultConfig, revision:
     persistCachedSupervisorDefaultsToDisk(next);
   }
   cachedSupervisorDefaults = next;
+  if (meta !== undefined) {
+    cachedSupervisorDefaultsMeta = meta;
+  }
   lastFetchedAt = Date.now();
   fetchFailing = false;
   if (revision !== null && (lastAppliedRevision === null || revision >= lastAppliedRevision)) {
@@ -158,6 +207,7 @@ function commitCachedSupervisorDefaults(next: SupervisorDefaultConfig, revision:
 interface SupervisorDefaultsRequestOptions {
   loadSharedMachineAuthority?: () => Promise<string | null>;
   refreshSharedMachineAuthority?: RefreshSharedMachineAuthorityFn;
+  scope?: SupervisorDefaultsWritableScope;
 }
 
 export class SupervisorDefaultsAuthorityError extends Error {}
@@ -200,7 +250,7 @@ export function applyPushedSupervisorDefaults(rawDefaults: unknown, rawRevision?
     }
     return true;
   }
-  commitCachedSupervisorDefaults(next, revision);
+  commitCachedSupervisorDefaults(next, revision, null);
   return true;
 }
 
@@ -242,14 +292,20 @@ export async function refreshSupervisorDefaultsCache(options: SupervisorDefaults
       fetchFailing = true;
       return;
     }
-    const body = await response.json() as { defaults?: Partial<SupervisorDefaultConfig> | null; revision?: unknown };
+    const body = await response.json() as {
+      defaults?: Partial<SupervisorDefaultConfig> | null;
+      revision?: unknown;
+      scope?: unknown;
+      deviceOverrideEnabled?: unknown;
+      writableScope?: unknown;
+    };
     if (!current()) return;
     const responseRevision = parseRevision(body?.revision);
     if (responseRevision !== null && lastAppliedRevision !== null && responseRevision < lastAppliedRevision) {
       return;
     }
     const next = normalizeSupervisorDefaultConfig(body?.defaults ?? null);
-    commitCachedSupervisorDefaults(next, responseRevision);
+    commitCachedSupervisorDefaults(next, responseRevision, parseSupervisorDefaultsMetadata(body));
     lastAppliedRefresh = request;
     return;
   } catch (err) {
@@ -276,6 +332,14 @@ export async function updateSupervisorDefaultsCache(
   update: SupervisorDefaultConfig | SupervisorDefaultsMutation,
   options: SupervisorDefaultsRequestOptions = {},
 ): Promise<SupervisorDefaultConfig | null> {
+  const result = await updateSupervisorDefaultsCacheWithResult(update, options);
+  return result?.defaults ?? null;
+}
+
+export async function updateSupervisorDefaultsCacheWithResult(
+  update: SupervisorDefaultConfig | SupervisorDefaultsMutation,
+  options: SupervisorDefaultsRequestOptions = {},
+): Promise<SupervisorDefaultsUpdateResult | null> {
   ++cacheRequestVersion;
   pendingUpdates++;
   const previous = updateQueue;
@@ -333,6 +397,7 @@ export async function updateSupervisorDefaultsCache(
       const putPayload: Record<string, unknown> = { defaults: value };
       if (expectedRevision !== null) putPayload.expectedRevision = expectedRevision;
       if (expectedScope !== null) putPayload.expectedScope = expectedScope;
+      if (options.scope !== undefined) putPayload.scope = options.scope;
       const response = await withSharedMachineAuthorityRetry(
         {
           initialAuthority: latestAuthority,
@@ -373,9 +438,16 @@ export async function updateSupervisorDefaultsCache(
         return null;
       }
       if (!response.ok) return null;
-      const body = await response.json() as { defaults?: Partial<SupervisorDefaultConfig> | null; revision?: unknown };
+      const body = await response.json() as {
+        defaults?: Partial<SupervisorDefaultConfig> | null;
+        revision?: unknown;
+        scope?: unknown;
+        deviceOverrideEnabled?: unknown;
+        writableScope?: unknown;
+      };
       const next = normalizeSupervisorDefaultConfig(body.defaults ?? value);
       const putRev = parseRevision(body.revision);
+      const putMeta = parseSupervisorDefaultsMetadata(body);
       const deferred = deferredPushedDefaults as { defaults: SupervisorDefaultConfig; revision: number | null; seq: number } | null;
       const deferredWins = Boolean(
         deferred
@@ -386,12 +458,15 @@ export async function updateSupervisorDefaultsCache(
       );
       if (deferredWins && deferred) {
         deferredPushedDefaults = null;
-        commitCachedSupervisorDefaults(deferred.defaults, deferred.revision);
-        return deferred.defaults;
+        commitCachedSupervisorDefaults(deferred.defaults, deferred.revision, null);
+        return { defaults: deferred.defaults };
       }
       deferredPushedDefaults = null;
-      commitCachedSupervisorDefaults(next, putRev);
-      return next;
+      commitCachedSupervisorDefaults(next, putRev, putMeta);
+      return {
+        defaults: next,
+        ...(putMeta ?? {}),
+      };
     }
     return null;
   } catch (err) {
@@ -418,6 +493,10 @@ export async function updateSupervisorDefaultsCache(
 /** Full global runtime used authoritatively by every supervised session. */
 export function getCachedSupervisorDefaults(): SupervisorDefaultConfig | null {
   return cachedSupervisorDefaults;
+}
+
+export function getCachedSupervisorDefaultsMeta(): SupervisorDefaultsMetadata | null {
+  return cachedSupervisorDefaultsMeta;
 }
 
 /** When was the last SUCCESSFUL fetch? 0 means never (a disk-seeded cold-start value counts as never fetched THIS run). */
@@ -489,6 +568,7 @@ export function describeSupervisorDefaultsSyncGap(): string | undefined {
 export function __resetSupervisorDefaultsCacheForTests(): void {
   stopSupervisorDefaultsCacheRefresh();
   cachedSupervisorDefaults = null;
+  cachedSupervisorDefaultsMeta = null;
   lastFetchedAt = 0;
   fetchFailing = false;
   ++cacheRequestVersion;

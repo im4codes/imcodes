@@ -1,4 +1,8 @@
 import {
+  SUPERVISION_DEFAULTS_SCOPE,
+  type SupervisorDefaultsWritableScope,
+} from './supervision-config.js';
+import {
   MODEL_TIERS,
   buildSupervisionExecutionCapabilityId,
   normalizeSupervisionExecutionModel,
@@ -61,6 +65,7 @@ export interface ExecutionPoolMcpPatch {
   autoPairingEnabled?: boolean;
   auditByDefault?: boolean;
   concurrencyCap?: number;
+  scope?: SupervisorDefaultsWritableScope;
 }
 
 export function executionPoolEntryFromConfig(config: SupervisionExecutionConfig): ExecutionPoolMcpEntry {
@@ -215,6 +220,12 @@ export function validateExecutionPoolMcpPatch(input: unknown): ExecutionPoolMcpP
       return { error: `concurrencyCap must be an integer from 1 to ${EXECUTION_POOL_MCP_LIMITS.MAX_CONCURRENCY}` };
     }
     patch.concurrencyCap = value.concurrencyCap;
+  }
+  if (value.scope !== undefined) {
+    if (value.scope !== SUPERVISION_DEFAULTS_SCOPE.ACCOUNT && value.scope !== SUPERVISION_DEFAULTS_SCOPE.DEVICE) {
+      return { error: `scope must be ${SUPERVISION_DEFAULTS_SCOPE.ACCOUNT} or ${SUPERVISION_DEFAULTS_SCOPE.DEVICE}` };
+    }
+    patch.scope = value.scope;
   }
   return patch;
 }

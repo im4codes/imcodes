@@ -110,6 +110,8 @@ import {
   parseSupervisorServerOverrideJson,
   parseSessionSupervisionSnapshot,
   resolveEffectiveSupervisorDefaults,
+  SHARED_PARTICIPANT_ACCOUNT_DEFAULTS_FORBIDDEN_REASON,
+  SUPERVISION_DEFAULTS_SCOPE,
   SUPERVISION_MODE,
   SUPERVISION_USER_DEFAULT_PREF_KEY,
   supervisorServerOverridePrefKey,
@@ -699,18 +701,18 @@ sessionMgmtRoutes.put('/:id/sessions/:name/supervision/defaults', async (c) => {
     return c.json({ error: 'invalid_supervision_defaults' }, 400);
   }
   const scope = body.scope;
-  if (scope !== undefined && scope !== 'account' && scope !== 'device') {
+  if (scope !== undefined && scope !== SUPERVISION_DEFAULTS_SCOPE.ACCOUNT && scope !== SUPERVISION_DEFAULTS_SCOPE.DEVICE) {
     return c.json({ error: 'invalid_supervision_defaults' }, 400);
   }
-  if ((scope === 'device' && body.deviceOverrideEnabled === false)
-    || (scope === 'account' && body.deviceOverrideEnabled === true)) {
+  if ((scope === SUPERVISION_DEFAULTS_SCOPE.DEVICE && body.deviceOverrideEnabled === false)
+    || (scope === SUPERVISION_DEFAULTS_SCOPE.ACCOUNT && body.deviceOverrideEnabled === true)) {
     return c.json({ error: 'invalid_supervision_defaults' }, 400);
   }
 
   const isShareParticipant = resolved.access.actor.kind === 'share';
   const hasExplicitDefaults = body.defaults !== undefined && body.defaults !== null;
-  if (isShareParticipant && (scope === 'account' || (body.deviceOverrideEnabled === false && hasExplicitDefaults))) {
-    return c.json({ error: 'forbidden', reason: 'shared_participant_account_defaults_forbidden' }, 403);
+  if (isShareParticipant && (scope === SUPERVISION_DEFAULTS_SCOPE.ACCOUNT || (body.deviceOverrideEnabled === false && hasExplicitDefaults))) {
+    return c.json({ error: 'forbidden', reason: SHARED_PARTICIPANT_ACCOUNT_DEFAULTS_FORBIDDEN_REASON }, 403);
   }
 
   const overrideKey = supervisorServerOverridePrefKey(serverId);

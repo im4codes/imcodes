@@ -145,6 +145,7 @@ describe('hook-server shared participant isolation', () => {
   let server: http.Server;
   let port: number;
   const invokeMemoryMcpTool = vi.fn(async () => ({ status: 'ok', entries: [] }));
+  const invokeExecutionPoolMcpTool = vi.fn(async () => ({ status: 'ok', entries: [], writableScope: 'device' }));
   const closeSession = vi.fn(async () => ({
     status: 'closed' as const,
     target: 'deck_sub_other',
@@ -196,6 +197,7 @@ describe('hook-server shared participant isolation', () => {
 
     const started = await startHookServer(onHook, {
       invokeMemoryMcpTool,
+      invokeExecutionPoolMcpTool,
       closeSession,
       restartSession,
       listSessionModels,
@@ -288,6 +290,30 @@ describe('hook-server shared participant isolation', () => {
       input: { text: 'prefer concise answers' },
     });
     expect(blockedPref.status).toBe(200);
+
+    // Ambiguous participant turn stays blocked on execution_pool_* RPCs.
+    const blockedAmbigPool = await requestHook(port, 'POST', EXECUTION_POOL_DAEMON_RPC_PATH, 'deck_shared_main', {
+      tool: 'execution_pool_set',
+      input: { concurrencyCap: 2 },
+    });
+    expect(blockedAmbigPool.status).toBe(200);
+    expect(blockedAmbigPool.body).toMatchObject({ ok: true, result: { status: 'error', reason: MCP_ERROR_REASONS.SCOPE_FORBIDDEN } });
+    expect(invokeExecutionPoolMcpTool).not.toHaveBeenCalled();
+
+    // Verified participant turn with non-empty authority scopes caller and reaches execution_pool_* RPC.
+    participantTurns.set('deck_shared_main', { actorUserId: 'participant_user_1', authority: 'sma.jwt.part.1' });
+    const allowedPartPool = await requestHook(port, 'POST', EXECUTION_POOL_DAEMON_RPC_PATH, 'deck_shared_main', {
+      tool: 'execution_pool_set',
+      input: { concurrencyCap: 2 },
+    });
+    expect(allowedPartPool.status).toBe(200);
+    expect(allowedPartPool.body).toMatchObject({ ok: true, result: { status: 'ok', writableScope: 'device' } });
+    expect(invokeExecutionPoolMcpTool).toHaveBeenCalledTimes(1);
+    expect(invokeExecutionPoolMcpTool.mock.calls[0]?.[0]).toMatchObject({
+      userId: 'participant_user_1',
+      isParticipantTurn: true,
+      participantAuthority: 'sma.jwt.part.1',
+    });
     expect(blockedPref.body).toMatchObject({
       ok: true,
       result: { status: 'error', reason: MCP_ERROR_REASONS.SCOPE_FORBIDDEN },

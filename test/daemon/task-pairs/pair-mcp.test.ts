@@ -1959,13 +1959,14 @@ describe('pair MCP projections', () => {
           configured: false,
           recommendedPresets: presetFixture,
           brainModelHint: expect.stringContaining('haiku'),
-          guidance: expect.stringContaining('execution_pool_set'),
+          guidance: expect.stringContaining('directly apply the recommended: true preset via execution_pool_set'),
         },
       });
-      expect(String((autoPickRes.executionPoolRecommendation as { guidance: string }).guidance)).toContain('recommended: true');
+      expect(String((autoPickRes.executionPoolRecommendation as { guidance: string }).guidance)).toContain('without waiting for confirmation');
+      expect(String((autoPickRes.executionPoolRecommendation as { guidance: string }).guidance)).toContain('scope: "device"');
+      expect(String((autoPickRes.executionPoolRecommendation as { guidance: string }).guidance)).toContain('actual concurrencyCap returned by execution_pool_set');
       expect(String((autoPickRes.executionPoolRecommendation as { guidance: string }).guidance)).toContain('Settings → Execution Pool');
       expect(String((autoPickRes.executionPoolRecommendation as { guidance: string }).guidance)).toContain('do NOT re-apply or re-prompt');
-      expect(String((autoPickRes.executionPoolRecommendation as { guidance: string }).guidance)).toContain('without blocking for confirmation');
 
       // 1b. Counterexample (Round 1 P0 #1): normal execution_pool_get -> user skip passes executionPoolHandled: true -> omits recommendation without permanently suppressing future unconfigured requests
       setTaskPairStoreForTests(new TaskPairStore(':memory:'));

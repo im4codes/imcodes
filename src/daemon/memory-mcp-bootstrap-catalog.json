@@ -6674,7 +6674,7 @@
     },
     {
       "name": "execution_pool_get",
-      "description": "Read execution pool, policy, logged-in SDK catalogs, unknown models, and recommended presets.",
+      "description": "Read execution pool, policy, SDKs, unknown models, and presets.",
       "inputSchema": {
         "type": "object",
         "properties": {},
@@ -6687,7 +6687,7 @@
     },
     {
       "name": "execution_pool_set",
-      "description": "Update execution pool (entries/primaryEntries/economyEntries), pairing policy, or learnedModelTiers. Brain/owner only.",
+      "description": "Update execution pool, policy, scope, or learnedModelTiers.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -6840,6 +6840,13 @@
             "type": "integer",
             "minimum": 1,
             "maximum": 100
+          },
+          "scope": {
+            "type": "string",
+            "enum": [
+              "account",
+              "device"
+            ]
           }
         },
         "$schema": "http://json-schema.org/draft-07/schema#",

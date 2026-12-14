@@ -108,7 +108,9 @@ import {
 import type { McpRuntimeCaller } from './memory-mcp-caller.js';
 import type { MemoryMcpHttpHandler } from './memory-mcp-http.js';
 import {
+  hasVerifiedParticipantTurnAuthority,
   resolveSessionMcpCallerContext,
+  scopeCallerForParticipantTurn,
   scopeMemoryCallerForParticipantTurn,
   validCapabilityNamespace,
 } from './memory-mcp-caller-context.js';
@@ -1502,7 +1504,9 @@ function createDaemonSessionSharedMachineAuthorityLoader(
     if (caller.isParticipantTurn) {
       if (
         (!resolved.isParticipantScoped && !resolved.required)
+        || resolved.actorKind !== SHARED_MACHINE_AUTHORITY_ACTOR_KIND.PARTICIPANT
         || caller.userId === AMBIGUOUS_PARTICIPANT_ACTOR
+        || caller.userId === IMCODES_EXTERNAL_CLI_SENDER
         || (resolved.actorUserId && resolved.actorUserId !== caller.userId)
       ) {
         throw new Error('shared_machine_authority_unavailable');
@@ -1628,7 +1632,13 @@ async function invokeDaemonExecutionPoolMcpTool(
   const [
     { createExecutionPoolMcpToolHandlers },
     { createSupervisionMcpToolDeps },
-    { getCachedSupervisorDefaults, refreshSupervisorDefaultsCache, updateSupervisorDefaultsCache },
+    {
+      getCachedSupervisorDefaults,
+      getCachedSupervisorDefaultsMeta,
+      refreshSupervisorDefaultsCache,
+      updateSupervisorDefaultsCache,
+      updateSupervisorDefaultsCacheWithResult,
+    },
     { probeExecutionPoolSdks },
   ] = await Promise.all([
     import('./execution-pool-mcp-tools.js'),
@@ -1646,7 +1656,15 @@ async function invokeDaemonExecutionPoolMcpTool(
       await refreshSupervisorDefaultsCache(defaultsOptions);
       return getCachedSupervisorDefaults();
     },
-    setDefaults: (_runtimeCaller, mutate) => updateSupervisorDefaultsCache(mutate, defaultsOptions),
+    getDefaultsMeta: () => getCachedSupervisorDefaultsMeta(),
+    setDefaults: (_runtimeCaller, mutate, patchOpts) => updateSupervisorDefaultsCache(mutate, {
+      ...defaultsOptions,
+      ...(patchOpts?.scope ? { scope: patchOpts.scope } : {}),
+    }),
+    setDefaultsWithResult: (_runtimeCaller, mutate, patchOpts) => updateSupervisorDefaultsCacheWithResult(mutate, {
+      ...defaultsOptions,
+      ...(patchOpts?.scope ? { scope: patchOpts.scope } : {}),
+    }),
     isProjectBrain: supervisionDeps.isProjectBrain,
     probeSdks: (runtimeCaller) => probeExecutionPoolSdks({ callerSessionName: runtimeCaller.sessionName ?? undefined }),
   });
@@ -2023,22 +2041,26 @@ export async function startHookServer(
           res.end(JSON.stringify({ ok: false, error: callerCtx.error }));
           return;
         }
+        let effectiveCaller = callerCtx.caller;
         if (participantTurn) {
-          res.writeHead(200, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({
-            ok: true,
-            result: {
-              status: 'error',
-              reason: MCP_ERROR_REASONS.SCOPE_FORBIDDEN,
-              message: 'execution pool tools are not available during a shared-session participant turn',
-            },
-          }));
-          return;
+          if (!hasVerifiedParticipantTurnAuthority(participantTurn)) {
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({
+              ok: true,
+              result: {
+                status: 'error',
+                reason: MCP_ERROR_REASONS.SCOPE_FORBIDDEN,
+                message: 'execution pool tools require an owner or verified shared-session participant turn',
+              },
+            }));
+            return;
+          }
+          effectiveCaller = scopeCallerForParticipantTurn(callerCtx.caller, participantTurn);
         }
         const invoke = options.invokeExecutionPoolMcpTool ?? invokeDaemonExecutionPoolMcpTool;
         const result = options.invokeExecutionPoolMcpTool
-          ? await invoke(callerCtx.caller, body.tool, body.input)
-          : await invokeDaemonExecutionPoolMcpTool(callerCtx.caller, body.tool, body.input, {
+          ? await invoke(effectiveCaller, body.tool, body.input)
+          : await invokeDaemonExecutionPoolMcpTool(effectiveCaller, body.tool, body.input, {
               ...(options.verifyCliControl ? { verifyCliControl: options.verifyCliControl } : {}),
             });
         res.writeHead(200, { 'Content-Type': 'application/json' });

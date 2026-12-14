@@ -337,6 +337,49 @@ describe('dispatch of a participant-stamped message', () => {
     expect(await poolHandlers.execution_pool_get()).toMatchObject({ status: 'error', reason: 'scope_forbidden' });
     expect(await poolHandlers.execution_pool_set({ concurrencyCap: 2 })).toMatchObject({ status: 'error', reason: 'scope_forbidden' });
 
+    // Streamable HTTP verified participant turn allows device-local reads/writes while forbidding scope='account'
+    let httpSaved = {
+      backend: 'codex-sdk',
+      model: 'gpt-6-luna',
+      executionPools: {
+        state: 'legacy_unconfigured',
+        primaryDevelopmentPool: { configs: [], controls: { maxConcurrency: 10 } },
+        economyTaskPool: { configs: [], controls: { maxConcurrency: 2 } },
+      },
+    } as never;
+    const httpSetOpts: Array<{ scope?: string } | undefined> = [];
+    const verifiedParticipantHandlers = createExecutionPoolMcpToolHandlers(
+      {
+        userId: 'owner',
+        sessionName: 'deck_proj_brain',
+        projectName: 'proj',
+        namespace: { scope: 'personal', projectId: 'proj', userId: 'owner' },
+        transport: 'streamable_http',
+      },
+      {
+        isProjectBrain: () => true,
+        resolveTurnAccess: async () => ({ kind: 'participant' }),
+        getDefaults: () => httpSaved,
+        setDefaults: (_c, mutate, opts) => {
+          httpSetOpts.push(opts);
+          httpSaved = mutate(httpSaved) as never;
+          return httpSaved;
+        },
+      },
+    );
+    expect(await verifiedParticipantHandlers.execution_pool_get()).toMatchObject({ status: 'ok', writableScope: 'device' });
+    expect(await verifiedParticipantHandlers.execution_pool_set({ concurrencyCap: 3 })).toMatchObject({
+      status: 'ok',
+      concurrencyCap: 3,
+      scope: 'device',
+      deviceOverrideEnabled: true,
+    });
+    expect(httpSetOpts.at(-1)).toEqual({ scope: 'device' });
+    expect(await verifiedParticipantHandlers.execution_pool_set({ concurrencyCap: 4, scope: 'account' })).toMatchObject({
+      status: 'error',
+      reason: 'scope_forbidden',
+    });
+
     // Authenticated label caller uses canonical callerRecord.name when looking up participant turn permissions
     const workerSender = record('deck_proj_w2', { runtimeType: 'transport', label: 'LabeledWorker' });
     mocks.sessions.set(workerSender.name, workerSender);

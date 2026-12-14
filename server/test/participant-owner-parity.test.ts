@@ -181,13 +181,14 @@ describe('participant owner-parity vs share-invite denial', () => {
     expect(await actualAuth.resolveServerRole(fakeMemberWithShareDb as never, 'srv-shared', 'participant-user')).toBe('member');
   });
 
-  it('serverRoutes blocks whole-server participant rename/delete and blocks participant_daemon on daemon config/binding routes while keeping runtime-config read', async () => {
+  it('serverRoutes blocks whole-server participant rename/delete and blocks participant_daemon on repo-callbacks/bindings while allowing runtime-config read and device-scoped supervision defaults', async () => {
     const { serverRoutes } = await import('../src/routes/server.js');
     const app = new Hono();
     app.use('*', async (c, next) => {
       c.env = {
         DB: {
           queryOne: vi.fn(async () => null),
+          execute: vi.fn(async () => ({ changes: 1 })),
         } as never,
         JWT_SIGNING_KEY: 'secret-key-at-least-32-chars-long!',
       } as never;
@@ -212,9 +213,37 @@ describe('participant owner-parity vs share-invite denial', () => {
     });
     expect(daemonCfgRes.status).toBe(200);
 
+    const daemonDefaultsGetRes = await app.request('/api/server/srv-shared/supervision/user-defaults/daemon', {
+      headers: { [SHARED_MACHINE_AUTHORITY_HEADER]: 'part-jwt' },
+    });
+    expect(daemonDefaultsGetRes.status).toBe(200);
+    expect(await daemonDefaultsGetRes.json()).toMatchObject({ writableScope: 'device' });
+
+    const daemonDefaultsPutRes = await app.request('/api/server/srv-shared/supervision/user-defaults/daemon', {
+      method: 'PUT',
+      headers: { [SHARED_MACHINE_AUTHORITY_HEADER]: 'part-jwt', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ defaults: {} }),
+    });
+    expect(daemonDefaultsPutRes.status).toBe(200);
+    expect(await daemonDefaultsPutRes.json()).toMatchObject({
+      ok: true,
+      deviceOverrideEnabled: true,
+      scope: 'device',
+      writableScope: 'device',
+    });
+
+    const daemonDefaultsAccountPutRes = await app.request('/api/server/srv-shared/supervision/user-defaults/daemon', {
+      method: 'PUT',
+      headers: { [SHARED_MACHINE_AUTHORITY_HEADER]: 'part-jwt', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ defaults: {}, scope: 'account' }),
+    });
+    expect(daemonDefaultsAccountPutRes.status).toBe(403);
+    expect(await daemonDefaultsAccountPutRes.json()).toMatchObject({
+      error: 'forbidden',
+      reason: 'shared_participant_account_defaults_forbidden',
+    });
+
     for (const [method, path, body] of [
-      ['GET', '/api/server/srv-shared/supervision/user-defaults/daemon', undefined],
-      ['PUT', '/api/server/srv-shared/supervision/user-defaults/daemon', { defaults: {} }],
       ['GET', '/api/server/srv-shared/repo-callbacks/daemon', undefined],
       ['POST', '/api/server/srv-shared/bindings', { platform: 'telegram', channelId: '1', botId: 'b1', bindingType: 'session', target: 'brain' }],
       ['DELETE', '/api/server/srv-shared/bindings', { platform: 'telegram', channelId: '1', botId: 'b1' }],
