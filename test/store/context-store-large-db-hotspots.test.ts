@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ContextNamespace } from '../../shared/context-types.js';
 import { serializeContextNamespace } from '../../src/context/context-keys.js';
 import { searchLocalMemorySemanticBounded } from '../../src/context/memory-recall-bounded.js';
+import { searchLocalMemory, searchLocalMemoryCandidates } from '../../src/context/memory-recall-core.js';
 import { replicatePendingProcessedContext } from '../../src/context/processed-context-replication.js';
 import * as store from '../../src/store/context-store.js';
 import { cleanupIsolatedSharedContextDb, createIsolatedSharedContextDb } from '../util/shared-context-db.js';
@@ -278,5 +279,110 @@ describe('context-store large-DB hotspot optimizations', () => {
     expect(store.getReplicationState(SHARED_NS)?.lastError).toBe('processed_remote_replication_failed:503:');
     expect(runSpy.mock.calls.filter(([op]) => op === 'setReplicationState')).toHaveLength(0);
     runSpy.mockRestore();
+  });
+
+  it('semantic recall and non-raw search never call listDirtyTargets() for dirtyTargetCount', async () => {
+    store.writeProcessedProjection({
+      namespace: SHARED_NS,
+      class: 'recent_summary',
+      origin: 'chat_compacted',
+      sourceEventIds: ['e1'],
+      summary: 'Database query plan optimization for semantic recall',
+      content: { targetKind: 'session', sessionName: 's1' },
+      createdAt: 1000,
+      updatedAt: 2000,
+    });
+    store.recordContextEvent({
+      target: { namespace: SHARED_NS, kind: 'session', sessionName: 's1' },
+      eventType: 'assistant.text',
+      content: 'live staged event',
+    });
+
+    const listSpy = vi.spyOn(store, 'listDirtyTargets');
+    const countSpy = vi.spyOn(store, 'countDirtyTargets');
+    try {
+      const semRes = await searchLocalMemorySemanticBounded(
+        { namespace: SHARED_NS, query: 'database query plan optimization', limit: 5 },
+        new Float32Array(384).fill(0.05),
+        [],
+        { similarity: 0.55, recency: 0.25, hits: 0.05, classWeight: 0.1, projectMatch: 0.05 },
+      );
+      expect(semRes.stats.dirtyTargetCount).toBe(1);
+
+      // Blank-query early return & fallback paths must also avoid listDirtyTargets
+      const blankCand = searchLocalMemoryCandidates({ namespace: SHARED_NS, query: '   ', limit: 5 });
+      expect(blankCand.stats.dirtyTargetCount).toBe(1);
+
+      const candRes = searchLocalMemoryCandidates({ namespace: SHARED_NS, query: 'database', limit: 5 });
+      expect(candRes.stats.dirtyTargetCount).toBe(1);
+
+      const pagedRes = searchLocalMemory({ namespace: SHARED_NS, query: 'database', limit: 5 });
+      expect(pagedRes.stats.dirtyTargetCount).toBe(1);
+
+      expect(listSpy).not.toHaveBeenCalled();
+      expect(countSpy).toHaveBeenCalled();
+
+      // Only includeRaw=true reads full dirty targets via listDirtyTargets
+      const rawRes = searchLocalMemory({ namespace: SHARED_NS, includeRaw: true, limit: 5 });
+      expect(rawRes.items.some((i) => i.type === 'raw')).toBe(true);
+      expect(listSpy).toHaveBeenCalled();
+    } finally {
+      listSpy.mockRestore();
+      countSpy.mockRestore();
+    }
+  });
+
+  it('reconcileMaterializedStagedEventsBatch deletes only batch source IDs by PK without scanning staged table', () => {
+    store.getContextMeta('__init__');
+    const db = new DatabaseSync(process.env.IMCODES_CONTEXT_DB_PATH!);
+    try {
+      const nsKey = serializeContextNamespace(NS);
+      const targetKey = `${nsKey}::session::s1`;
+      db.exec('BEGIN');
+      const insStaged = db.prepare(`INSERT INTO context_staged_events
+        (id, namespace_key, scope, user_id, project_id, target_key, target_kind, session_name, event_type, content, created_at)
+        VALUES (?, ?, 'personal', 'u-hot', 'github.com/acme/hotspot', ?, 'session', 's1', 'assistant.text', 'body', ?)`);
+      for (let i = 0; i < 5000; i += 1) {
+        insStaged.run(`unrelated-staged-${i}`, nsKey, targetKey, 1000 + i);
+      }
+      insStaged.run('matched-staged-1', nsKey, targetKey, 9001);
+      insStaged.run('matched-staged-2', nsKey, targetKey, 9002);
+      insStaged.run('matched-staged-3', nsKey, targetKey, 9003);
+
+      const insProc = db.prepare(`INSERT INTO context_processed_local
+        (id, namespace_key, scope, user_id, project_id, class, source_event_ids_json, summary, content_json, created_at, updated_at, status, is_noise)
+        VALUES (?, ?, 'personal', 'u-hot', 'github.com/acme/hotspot', 'recent_summary', ?, 'summary', '{}', ?, ?, 'active', 0)`);
+      insProc.run('proc-rec-1', nsKey, JSON.stringify(['matched-staged-1', 'matched-staged-2']), 9100, 9100);
+      insProc.run('proc-rec-2', nsKey, JSON.stringify(['matched-staged-3']), 9200, 9200);
+      db.exec('COMMIT');
+
+      const delPlan = db.prepare('EXPLAIN QUERY PLAN DELETE FROM context_staged_events WHERE id IN (?, ?)').all('a', 'b') as Array<{ detail: string }>;
+      expect(delPlan.map((r) => r.detail).join(' | ')).toContain('sqlite_autoindex_context_staged_events_1');
+    } finally {
+      db.close();
+    }
+
+    // Batch limit=1 processes only proc-rec-1 (deletes matched-staged-1 & 2, leaves 3 & 5000 unrelated)
+    expect(store.reconcileMaterializedStagedEventsBatch(1)).toBe(false);
+    const dbCheck = new DatabaseSync(process.env.IMCODES_CONTEXT_DB_PATH!);
+    try {
+      const remaining = (dbCheck.prepare('SELECT COUNT(*) AS c FROM context_staged_events').get() as { c: number }).c;
+      expect(remaining).toBe(5001);
+      const still3 = dbCheck.prepare('SELECT id FROM context_staged_events WHERE id = ?').get('matched-staged-3');
+      expect(still3).toBeTruthy();
+    } finally {
+      dbCheck.close();
+    }
+
+    // Next batch limit=1 processes proc-rec-2 (deletes matched-staged-3)
+    expect(store.reconcileMaterializedStagedEventsBatch(1)).toBe(false);
+    expect(store.reconcileMaterializedStagedEventsBatch(1)).toBe(true);
+    const dbCheck2 = new DatabaseSync(process.env.IMCODES_CONTEXT_DB_PATH!);
+    try {
+      const remaining = (dbCheck2.prepare('SELECT COUNT(*) AS c FROM context_staged_events').get() as { c: number }).c;
+      expect(remaining).toBe(5000);
+    } finally {
+      dbCheck2.close();
+    }
   });
 });

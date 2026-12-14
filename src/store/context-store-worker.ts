@@ -34,6 +34,7 @@ import {
   type ContextStoreRpcPriority,
 } from '../../shared/context-store-rpc.js';
 import { buildContextStoreOpHandlers } from './context-store-op-handlers.js';
+import { createContextStoreQueueScheduler } from './context-store-worker-queue.js';
 
 const { port } = resolveWorkerRuntime();
 
@@ -88,15 +89,14 @@ function toRpcError(err: unknown, fallbackCode: string): { code: string; message
 }
 
 // ── Priority queue ───────────────────────────────────────────────────────────
-const queues: Record<ContextStoreRpcPriority, ContextStoreRpcRequest[]> = {
-  high: [],
-  normal: [],
-  low: [],
-};
-let draining = false;
+const scheduler = createContextStoreQueueScheduler<ContextStoreRpcRequest>({
+  execute,
+  maxRequestsPerDrainSlice: MAX_REQUESTS_PER_DRAIN_SLICE,
+  maxDrainSliceMs: MAX_DRAIN_SLICE_MS,
+});
 
 function hasQueued(): boolean {
-  return queues.high.length > 0 || queues.normal.length > 0 || queues.low.length > 0;
+  return scheduler.hasQueued();
 }
 
 function reply(res: ContextStoreRpcResponse): void {
@@ -114,7 +114,7 @@ function reportSlow(kind: 'op' | 'maintenance', name: string, durationMs: number
       op: name,
       durationMs: Math.round(durationMs),
       rssBytes: process.memoryUsage().rss,
-      queued: queues.high.length + queues.normal.length + queues.low.length,
+      queued: scheduler.totalQueued(),
     });
   } catch {
     /* diagnostics are best-effort */
@@ -122,73 +122,44 @@ function reportSlow(kind: 'op' | 'maintenance', name: string, durationMs: number
 }
 
 function execute(req: ContextStoreRpcRequest): void {
-  const { id, op, args } = req;
-  // A queued request is not a hung request.  Acknowledging execution before
-  // entering synchronous SQLite work lets the client start its RPC budget at
-  // the actual operation, not while the request waits behind backfill.
-  port!.postMessage({ type: 'started', id, op, startedAtMs: Date.now() });
-  if (!isContextStoreRpcOp(op)) {
-    reply({ id, ok: false, error: { code: CONTEXT_STORE_RPC_ERROR.unsupportedOperation, message: `unknown op: ${String(op)}` } });
-    return;
-  }
-  const handler = handlers.get(op);
-  if (!handler) {
-    // Allowlisted but no handler registered in this build phase (L2/L3 land in
-    // Phases 2/3, or an L1 op without a callable export).
-    reply({ id, ok: false, error: { code: CONTEXT_STORE_RPC_ERROR.unsupportedOperation, message: `op not available: ${op}` } });
-    return;
-  }
-  const startedAt = performance.now();
-  try {
-    const result = handler(Array.isArray(args) ? args : []);
-    if (result != null && typeof (result as { then?: unknown }).then === 'function') {
-      // Async handler (e.g. L3 semantic rerank): reply when it settles.
-      void (result as Promise<unknown>).then(
-        (value) => { reportSlow('op', op, performance.now() - startedAt); reply({ id, ok: true, result: value }); },
-        (err) => { reportSlow('op', op, performance.now() - startedAt); reply({ id, ok: false, error: toRpcError(err, CONTEXT_STORE_RPC_ERROR.opFailed) }); },
-      );
-    } else {
-      reportSlow('op', op, performance.now() - startedAt);
-      reply({ id, ok: true, result });
-    }
-  } catch (err) {
-    reportSlow('op', op, performance.now() - startedAt);
-    reply({ id, ok: false, error: toRpcError(err, CONTEXT_STORE_RPC_ERROR.opFailed) });
-  }
-}
-
-function scheduleDrain(): void {
-  if (draining) return;
   draining = true;
-  setImmediate(drain);
-}
-
-function drain(): void {
-  // Process ALL high+normal first (front-of-turn recall + writes jump ahead of
-  // background work), then at most ONE low item before yielding, so a newly
-  // arrived high/normal preempts the rest of the low backlog.
-  let processed = 0;
-  const sliceStart = performance.now();
-  for (; processed < MAX_REQUESTS_PER_DRAIN_SLICE;) {
-    const req = queues.high.shift() ?? queues.normal.shift();
-    if (!req) break;
-    execute(req);
-    processed += 1;
-    if (performance.now() - sliceStart >= MAX_DRAIN_SLICE_MS && hasQueued()) break;
-  }
-  // A sustained normal/high backlog must yield to the worker event loop. This
-  // keeps timers (including health/checkpoint maintenance) and newly-arriving
-  // high-priority reads responsive instead of draining an unbounded slice.
-  if (processed >= MAX_REQUESTS_PER_DRAIN_SLICE && (queues.high.length > 0 || queues.normal.length > 0)) {
+  try {
+    const { id, op, args } = req;
+    // A queued request is not a hung request.  Acknowledging execution before
+    // entering synchronous SQLite work lets the client start its RPC budget at
+    // the actual operation, not while the request waits behind backfill.
+    port!.postMessage({ type: 'started', id, op, startedAtMs: Date.now() });
+    if (!isContextStoreRpcOp(op)) {
+      reply({ id, ok: false, error: { code: CONTEXT_STORE_RPC_ERROR.unsupportedOperation, message: `unknown op: ${String(op)}` } });
+      return;
+    }
+    const handler = handlers.get(op);
+    if (!handler) {
+      // Allowlisted but no handler registered in this build phase (L2/L3 land in
+      // Phases 2/3, or an L1 op without a callable export).
+      reply({ id, ok: false, error: { code: CONTEXT_STORE_RPC_ERROR.unsupportedOperation, message: `op not available: ${op}` } });
+      return;
+    }
+    const startedAt = performance.now();
+    try {
+      const result = handler(Array.isArray(args) ? args : []);
+      if (result != null && typeof (result as { then?: unknown }).then === 'function') {
+        // Async handler (e.g. L3 semantic rerank): reply when it settles.
+        void (result as Promise<unknown>).then(
+          (value) => { reportSlow('op', op, performance.now() - startedAt); reply({ id, ok: true, result: value }); },
+          (err) => { reportSlow('op', op, performance.now() - startedAt); reply({ id, ok: false, error: toRpcError(err, CONTEXT_STORE_RPC_ERROR.opFailed) }); },
+        );
+      } else {
+        reportSlow('op', op, performance.now() - startedAt);
+        reply({ id, ok: true, result });
+      }
+    } catch (err) {
+      reportSlow('op', op, performance.now() - startedAt);
+      reply({ id, ok: false, error: toRpcError(err, CONTEXT_STORE_RPC_ERROR.opFailed) });
+    }
+  } finally {
     draining = false;
-    scheduleDrain();
-    return;
   }
-  const low = queues.low.shift();
-  if (low) execute(low);
-
-  draining = false;
-  if (hasQueued()) scheduleDrain();
 }
 
 // ── Maintenance (cursor backfills, index builds) and WAL checkpoint ─────────
@@ -213,6 +184,8 @@ let lastMaintenanceAt = 0;
 let lastIndexStepAt = 0;
 let indexesDone = false;
 let lastCheckpointAt = Date.now();
+
+let draining = false;
 
 function isWorkerBusy(): boolean {
   return draining || hasQueued();
@@ -275,8 +248,7 @@ port.on('message', (msg: ContextStoreRpcRequest) => {
   if (!msg || typeof msg !== 'object' || typeof (msg as { id?: unknown }).id !== 'number') return;
   const priority: ContextStoreRpcPriority =
     msg.priority === 'high' || msg.priority === 'low' ? msg.priority : 'normal';
-  queues[priority].push(msg);
-  scheduleDrain();
+  scheduler.enqueue(priority, msg);
 });
 
 // ── Warmup: own ensureDb() off the main thread, then announce readiness ───────

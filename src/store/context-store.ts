@@ -281,12 +281,72 @@ function appendNamespaceFilterSql(
  * are therefore immediately visible. The fence is shared by all panel query
  * paths so a future aggregate cannot accidentally bypass it.
  */
+const isNoiseNullableCache = new WeakMap<DatabaseSyncInstance, boolean>();
+
+function isProcessedNoiseNullable(database: DatabaseSyncInstance): boolean {
+  const cached = isNoiseNullableCache.get(database);
+  if (cached !== undefined) return cached;
+  const columns = database.prepare('PRAGMA table_info(context_processed_local)').all() as Array<{ name: string; notnull: number }>;
+  const col = columns.find((c) => c.name === 'is_noise');
+  const nullable = col ? Number(col.notnull) === 0 : false;
+  isNoiseNullableCache.set(database, nullable);
+  return nullable;
+}
+
+function* iterateOrderedMerged<T extends { updated_at: unknown }>(
+  iterA: IterableIterator<T>,
+  iterB: IterableIterator<T>,
+): IterableIterator<T> {
+  let stepA = iterA.next();
+  let stepB = iterB.next();
+  try {
+    while (!stepA.done && !stepB.done) {
+      if (Number(stepA.value.updated_at) >= Number(stepB.value.updated_at)) {
+        yield stepA.value;
+        stepA = iterA.next();
+      } else {
+        yield stepB.value;
+        stepB = iterB.next();
+      }
+    }
+    while (!stepA.done) {
+      yield stepA.value;
+      stepA = iterA.next();
+    }
+    while (!stepB.done) {
+      yield stepB.value;
+      stepB = iterB.next();
+    }
+  } finally {
+    iterA.return?.();
+    iterB.return?.();
+  }
+}
+
+function iterateProcessedNonNoiseOrdered<T extends { updated_at: unknown }>(
+  database: DatabaseSyncInstance,
+  selectColumns: string,
+  baseClauses: readonly string[],
+  params: readonly (string | number)[],
+): IterableIterator<T> {
+  const makeIter = (noiseClause: string): IterableIterator<T> => {
+    const where = [...baseClauses, noiseClause].join(' AND ');
+    return database.prepare(
+      `SELECT ${selectColumns} FROM context_processed_local WHERE ${where} ORDER BY updated_at DESC`,
+    ).iterate(...params) as IterableIterator<T>;
+  };
+  if (!isProcessedNoiseNullable(database)) {
+    return makeIter('is_noise = 0');
+  }
+  return iterateOrderedMerged(makeIter('is_noise = 0'), makeIter('is_noise IS NULL'));
+}
+
 function appendProcessedNoiseVisibilitySql(
   database: DatabaseSyncInstance,
   conditions: string[],
   params: (string | number)[],
 ): void {
-  conditions.push('is_noise = 0');
+  conditions.push(isProcessedNoiseNullable(database) ? '(is_noise = 0 OR is_noise IS NULL)' : 'is_noise = 0');
   if (internalGetContextMeta(database, 'processed_noise_backfill_complete') === '1') return;
   const cursor = Number(internalGetContextMeta(database, PROCESSED_NOISE_BACKFILL_CURSOR_KEY) ?? 0) || 0;
   conditions.push('rowid <= ?');
@@ -5397,7 +5457,7 @@ export function listProcessedProjections(
   const database = ensureDb();
   const namespaceKey = serializeContextNamespace(namespace);
   if (options && projectionClass) {
-    const clauses = ['namespace_key = ?', 'class = ?', 'is_noise = 0'];
+    const clauses = ['namespace_key = ?', 'class = ?'];
     const params: Array<string | number> = [namespaceKey, projectionClass];
     if (typeof options.sessionName === 'string') {
       clauses.push(`${SESSION_NAME_EXPR} = ?`);
@@ -5410,9 +5470,12 @@ export function listProcessedProjections(
     if (options.excludeArchived) clauses.push(NOT_ARCHIVED_SQL);
     const limit = typeof options.limit === 'number' && options.limit > 0 ? Math.floor(options.limit) : Infinity;
     const out: ProcessedContextProjection[] = [];
-    for (const row of database.prepare(
-      `SELECT * FROM context_processed_local WHERE ${clauses.join(' AND ')} ORDER BY updated_at DESC`,
-    ).iterate(...params) as Iterable<Record<string, unknown>>) {
+    for (const row of iterateProcessedNonNoiseOrdered<Record<string, unknown> & { updated_at: unknown }>(
+      database,
+      '*',
+      clauses,
+      params,
+    )) {
       const projection = processedProjectionFromRow(row, namespace);
       if (isMemoryNoiseSummary(projection.summary)) continue;
       out.push(projection);
@@ -5490,15 +5553,15 @@ function latestNonNoiseUpdatedAt(
 ): number | undefined {
   const database = ensureDb();
   // Filter confirmed noise (is_noise = 1) in SQL while still running
-  // isMemoryNoiseSummary in JS so un-backfilled legacy noise rows (is_noise = 0)
-  // are never surfaced before backfill completes.
-  const clauses = ['namespace_key = ?', 'class = ?', 'is_noise = 0', NOT_ARCHIVED_SQL, ...extraClauses];
-  for (const row of database.prepare(`
-    SELECT updated_at, summary
-      FROM context_processed_local
-     WHERE ${clauses.join(' AND ')}
-     ORDER BY updated_at DESC
-  `).iterate(namespaceKey, projectionClass, ...extraParams) as Iterable<{ updated_at: unknown; summary: unknown }>) {
+  // isMemoryNoiseSummary in JS so un-backfilled legacy noise rows (0 or NULL)
+  // are never surfaced and normal NULL rows are not missed before backfill completes.
+  const clauses = ['namespace_key = ?', 'class = ?', NOT_ARCHIVED_SQL, ...extraClauses];
+  for (const row of iterateProcessedNonNoiseOrdered<{ updated_at: unknown; summary: unknown }>(
+    database,
+    'updated_at, summary',
+    clauses,
+    [namespaceKey, projectionClass, ...extraParams],
+  )) {
     if (isMemoryNoiseSummary(typeof row.summary === 'string' ? row.summary : undefined)) continue;
     const updatedAt = Number(row.updated_at);
     if (Number.isFinite(updatedAt)) return updatedAt;
@@ -6209,24 +6272,27 @@ function reconcileMaterializedStagedEventsBatchForDb(
     LIMIT ?
   `).all(cursor, safeLimit) as Array<{ rowid: number; source_event_ids_json: string }>;
   if (projectionRows.length === 0) return true;
+  // Collect only the source IDs referenced by this bounded projection batch and
+  // delete by PRIMARY KEY in chunks, never scanning or loading context_staged_events.
+  const candidateIds = new Set<string>();
+  for (const row of projectionRows) {
+    for (const sourceId of parseJson<string[]>(row.source_event_ids_json, [])) {
+      if (typeof sourceId === 'string' && sourceId.length > 0) candidateIds.add(sourceId);
+    }
+  }
+  if (candidateIds.size > 0) {
+    const uniqueIds = Array.from(candidateIds);
+    const chunkSize = 500;
+    for (let i = 0; i < uniqueIds.length; i += chunkSize) {
+      const chunk = uniqueIds.slice(i, i + chunkSize);
+      const placeholders = chunk.map(() => '?').join(', ');
+      database.prepare(`DELETE FROM context_staged_events WHERE id IN (${placeholders})`).run(...chunk);
+    }
+  }
   const nextCursor = Number(projectionRows[projectionRows.length - 1]!.rowid);
   if (nextCursor !== cursor) {
     internalSetContextMeta(database, STAGED_RECONCILE_CURSOR_KEY, String(nextCursor));
   }
-  const stagedRows = database.prepare('SELECT id FROM context_staged_events').all() as Array<Record<string, unknown>>;
-  if (stagedRows.length === 0) return projectionRows.length < safeLimit;
-  const stagedIds = new Set(stagedRows.map((row) => String(row.id)));
-  const matchedIds: string[] = [];
-  for (const row of projectionRows) {
-    const sourceIds = parseJson<string[]>(row.source_event_ids_json, []);
-    for (const sourceId of sourceIds) {
-      if (stagedIds.has(sourceId)) matchedIds.push(sourceId);
-    }
-  }
-  if (matchedIds.length === 0) return projectionRows.length < safeLimit;
-  const uniqueIds = Array.from(new Set(matchedIds));
-  const placeholders = uniqueIds.map(() => '?').join(', ');
-  database.prepare(`DELETE FROM context_staged_events WHERE id IN (${placeholders})`).run(...uniqueIds);
   return projectionRows.length < safeLimit;
 }
 

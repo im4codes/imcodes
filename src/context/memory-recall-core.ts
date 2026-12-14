@@ -359,7 +359,7 @@ function executePaginatedMemorySearch(input: {
       durableCandidateCount: procStats.durableCandidateCount,
       projectCount: matchedProjectIds.size,
       stagedEventCount: rawTotal,
-      dirtyTargetCount: listDirtyTargets().length,
+      dirtyTargetCount: getDirtyTargetCount(),
       pendingJobCount: 0,
     },
   };
@@ -595,7 +595,7 @@ export function searchLocalMemoryCandidates(query: MemorySearchQuery): MemorySea
       ...stats,
       matchedRecords: allItems.length,
       stagedEventCount: windowQuery.includeRaw ? allItems.filter((i) => i.type === 'raw').length : 0,
-      dirtyTargetCount: listDirtyTargets().length,
+      dirtyTargetCount: getDirtyTargetCount(),
       pendingJobCount: 0,
     },
   };

@@ -10,6 +10,7 @@ import * as store from '../../src/store/context-store.js';
 import { checkpointWal, writeProcessedProjection } from '../../src/store/context-store.js';
 import { EMBEDDING_DIM, decodeEmbedding, encodeEmbedding } from '../../src/context/embedding.js';
 import { ContextStoreWorkerClient } from '../../src/store/context-store-worker-client.js';
+import { createContextStoreQueueScheduler } from '../../src/store/context-store-worker-queue.js';
 import { cleanupIsolatedSharedContextDb, createIsolatedSharedContextDb } from '../util/shared-context-db.js';
 
 const NAMESPACE: ContextNamespace = {
@@ -52,6 +53,34 @@ describe('context-store worker foundation', () => {
   it('defaults authorized management recall to normal priority, not L3 high', () => {
     expect(defaultPriorityForOp('searchLocalMemoryAuthorizedBounded')).toBe('normal');
     expect(defaultPriorityForOp('searchLocalMemorySemanticBounded')).toBe('high');
+  });
+
+  it('keeps high and normal priority ahead of low even when 8ms drain slice yields early', () => {
+    let clockMs = 0;
+    const executed: string[] = [];
+    const scheduled: Array<() => void> = [];
+    const scheduler = createContextStoreQueueScheduler<{ id: string }>({
+      maxRequestsPerDrainSlice: 32,
+      maxDrainSliceMs: 8,
+      now: () => clockMs,
+      schedule: (fn) => { scheduled.push(fn); },
+      execute: (req) => {
+        executed.push(req.id);
+        clockMs += 9; // exceeds 8ms slice budget on every request
+      },
+    });
+
+    scheduler.enqueue('high', { id: 'high1' });
+    scheduler.enqueue('high', { id: 'high2' });
+    scheduler.enqueue('low', { id: 'low1' });
+    scheduler.enqueue('normal', { id: 'normal1' });
+
+    while (scheduled.length > 0) {
+      const next = scheduled.shift()!;
+      next();
+    }
+
+    expect(executed).toEqual(['high1', 'high2', 'normal1', 'low1']);
   });
 
   // ── 1.6: client↔worker round-trip ──
