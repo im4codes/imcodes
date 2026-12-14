@@ -1139,7 +1139,7 @@ export const LOCAL_PANEL_PAGE_SCRIPT = String.raw`
     var all = upper + lower + digits;
     for (var attempt = 0; attempt < 16; attempt += 1) {
       var arr = [randomCharFrom(upper), randomCharFrom(lower), randomCharFrom(digits)];
-      while (arr.length < 14) arr.push(randomCharFrom(all));
+      while (arr.length < 12) arr.push(randomCharFrom(all));
       for (var i = arr.length - 1; i > 0; i -= 1) {
         var j = randomIntBelow(i + 1);
         var tmp = arr[i];

@@ -236,27 +236,36 @@ const char* ReadRequestFile(const std::string& path, const Options& options, std
   return nullptr;
 }
 
-const char* ProbeTccFile(const std::string& path) {
+struct ProbeOutcome {
+  const char* refusal;
+  int err;
+};
+
+ProbeOutcome ProbeTccFile(const std::string& path) {
   const int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
   if (fd >= 0) {
     close(fd);
-    return nullptr;
+    return {nullptr, 0};
   }
-  return (errno == EPERM || errno == EACCES) ? kPermissionDenied : kPermissionUnknown;
+  const int err = errno;
+  return {(err == EPERM || err == EACCES) ? kPermissionDenied : kPermissionUnknown, err};
 }
 
 // nullptr when the helper may carry on (a probe opened, or there is no probe and none is required); otherwise the reason to answer.
 const char* FullDiskAccessProbeRefusal(const Options& options) {
   if (!options.full_disk_access_probe_path.empty()) {
-    const char* primary = ProbeTccFile(options.full_disk_access_probe_path);
-    if (primary == nullptr || primary == kPermissionDenied) return primary;
-    if (!options.fallback_full_disk_access_probe_path.empty()) {
-      return ProbeTccFile(options.fallback_full_disk_access_probe_path);
+    const ProbeOutcome primary = ProbeTccFile(options.full_disk_access_probe_path);
+    if (primary.refusal == nullptr || primary.refusal == kPermissionDenied) {
+      return primary.refusal;
     }
-    return primary;
+    const bool primary_missing = (primary.err == ENOENT || primary.err == ENOTDIR);
+    if (primary_missing && !options.fallback_full_disk_access_probe_path.empty()) {
+      return ProbeTccFile(options.fallback_full_disk_access_probe_path).refusal;
+    }
+    return primary.refusal;
   }
   if (!options.fallback_full_disk_access_probe_path.empty()) {
-    return ProbeTccFile(options.fallback_full_disk_access_probe_path);
+    return ProbeTccFile(options.fallback_full_disk_access_probe_path).refusal;
   }
   return options.require_full_disk_access_probe ? kPermissionUnknown : nullptr;
 }

@@ -316,6 +316,10 @@ describe.skipIf(!HAVE_COMPILER)('aidesk fs delegate (native core)', () => {
 
       // Both missing -> permission_unknown
       expectRefused(await run(writeRequest({}, 'fb4.req'), { probe: missingUserTcc, requireProbe: true, fallbackProbe: join(root, 'missing-sys-tcc.db') }), MACOS_FS_DELEGATE_REASON.PERMISSION_UNKNOWN);
+
+      // Non-missing primary error (ENAMETOOLONG) + readable fallback -> MUST stay permission_unknown (fallback only on ENOENT/ENOTDIR)
+      const overlongSegmentProbe = join(root, 'x'.repeat(300), 'TCC.db');
+      expectRefused(await run(writeRequest({}, 'fb5.req'), { probe: overlongSegmentProbe, requireProbe: true, fallbackProbe: systemTcc }), MACOS_FS_DELEGATE_REASON.PERMISSION_UNKNOWN);
     });
   });
 

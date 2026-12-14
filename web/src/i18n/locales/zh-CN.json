@@ -5600,7 +5600,7 @@
       "boundary": "验证并获得同意前，不会公开内部路由标识。",
       "public_id_invalid_hint": "请输入有效的 10 位纯数字 ID（首位不能为 0）。",
       "password_too_short_hint": "密码至少需要 8 个字节（留空可请求授权连接）。",
-      "password_too_long_hint": "密码长度不能超过 32 个字节。",
+      "password_too_long_hint": "密码长度不能超过 256 个字节。",
       "invited_target": "受邀桌面",
       "state_resolving": "正在验证访问权限…",
       "state_waiting_for_consent": "正在等待电脑端同意…",

@@ -168,7 +168,7 @@ function parsePublicProofRequest(value: unknown): {
   if (!body || !isCanonicalRemoteDesktopConnectNodeIdNumber(body.publicNodeId)
     || typeof body.password !== 'string'
     || Buffer.byteLength(body.password, 'utf8') < REMOTE_DESKTOP_ACCESS_LIMITS.PASSWORD_MIN_BYTES
-    || Buffer.byteLength(body.password, 'utf8') > REMOTE_DESKTOP_ACCESS_LIMITS.PASSWORD_MAX_BYTES
+    || Buffer.byteLength(body.password, 'utf8') > REMOTE_DESKTOP_ACCESS_LIMITS.LEGACY_PASSWORD_MAX_BYTES
     || !isCanonicalRemoteDesktopBrowserPublicKeySpki(body.browserPublicKeySpki)
     || !isCanonicalRemoteDesktopBrowserKeyThumbprint(body.browserKeyThumbprint)
     || !validateRemoteDesktopBrowserPublicKeyBinding({

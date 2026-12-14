@@ -90,6 +90,7 @@ pub const REMOTE_DESKTOP_LOCAL_PASSWORD_MSG_QUERY: &str = "remote_desktop.local_
 pub const REMOTE_DESKTOP_LOCAL_PASSWORD_MSG_STATE: &str = "remote_desktop.local_password.state";
 pub const REMOTE_DESKTOP_LOCAL_PASSWORD_MIN_BYTES: usize = 8;
 pub const REMOTE_DESKTOP_LOCAL_PASSWORD_MAX_BYTES: usize = 32;
+pub const REMOTE_DESKTOP_LOCAL_PASSWORD_LEGACY_MAX_BYTES: usize = 256;
 
 pub const CONTROLLED_NODE_WORKER_REFRESH_MSG_REQUEST: &str =
     "controlled_node.worker_refresh_request";
@@ -1157,18 +1158,34 @@ pub fn sanitize_known_consent_error(err: &str) -> &'static str {
     }
 }
 
-pub fn validate_local_password_secret(password: &str) -> Result<(), &'static str> {
+fn validate_local_password_secret_with_max(
+    password: &str,
+    max_bytes: usize,
+) -> Result<(), &'static str> {
     let len = password.chars().count();
     if len < REMOTE_DESKTOP_LOCAL_PASSWORD_MIN_BYTES {
         return Err("password_too_short");
     }
-    if len > REMOTE_DESKTOP_LOCAL_PASSWORD_MAX_BYTES {
+    if len > max_bytes {
         return Err("password_too_long");
     }
     if !password.bytes().all(|b| b.is_ascii_alphanumeric()) {
         return Err("password_invalid_chars");
     }
     Ok(())
+}
+
+pub fn validate_local_password_secret(password: &str) -> Result<(), &'static str> {
+    validate_local_password_secret_with_max(password, REMOTE_DESKTOP_LOCAL_PASSWORD_MAX_BYTES)
+}
+
+pub fn validate_legacy_or_current_local_password_secret(
+    password: &str,
+) -> Result<(), &'static str> {
+    validate_local_password_secret_with_max(
+        password,
+        REMOTE_DESKTOP_LOCAL_PASSWORD_LEGACY_MAX_BYTES,
+    )
 }
 
 pub fn validate_consent_request(value: &Value) -> Result<ValidatedConsentRequest, &'static str> {
@@ -1765,6 +1782,16 @@ mod tests {
         assert_eq!(
             validate_local_password_secret(&"a".repeat(33)),
             Err("password_too_long")
+        );
+        assert!(validate_legacy_or_current_local_password_secret(&"a".repeat(33)).is_ok());
+        assert!(validate_legacy_or_current_local_password_secret(&"a".repeat(256)).is_ok());
+        assert_eq!(
+            validate_legacy_or_current_local_password_secret(&"a".repeat(257)),
+            Err("password_too_long")
+        );
+        assert_eq!(
+            validate_legacy_or_current_local_password_secret("12bytes_abcd"),
+            Err("password_invalid_chars")
         );
         assert_eq!(
             validate_local_password_secret("8bytes_a"),

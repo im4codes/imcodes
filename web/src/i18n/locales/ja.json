@@ -5600,7 +5600,7 @@
       "boundary": "Internal routing IDs are hidden until proof and consent succeed.",
       "public_id_invalid_hint": "0 から始まらない 10 桁の半角数字 ID を入力してください。",
       "password_too_short_hint": "パスワードは 8 バイト以上にしてください（空欄で承認リクエスト可能）。",
-      "password_too_long_hint": "パスワードは 32 バイト以内にしてください。",
+      "password_too_long_hint": "パスワードは 256 バイト以内にしてください。",
       "invited_target": "Invited desktop",
       "state_resolving": "Checking access…",
       "state_waiting_for_consent": "Waiting for owner consent…",

@@ -64,8 +64,9 @@ struct Options {
   bool require_full_disk_access_probe = false;
   std::string full_disk_access_probe_path;
   // Optional fallback TCC database probed ONLY when `full_disk_access_probe_path` is empty or
-  // does not exist (`ENOENT`/`ENOTDIR`). An explicit `EPERM`/`EACCES` on the primary path still
-  // refuses immediately as `permission_denied`.
+  // specifically missing (`errno == ENOENT || errno == ENOTDIR`). An explicit `EPERM`/`EACCES`
+  // refusal or any other unexpected primary probe failure (`ENAMETOOLONG`, etc.) preserves the
+  // primary outcome (`permission_denied` or `permission_unknown`) without consulting fallback.
   std::string fallback_full_disk_access_probe_path;
   std::size_t max_entries = kMaxEntries;
   std::size_t max_answer_bytes = kMaxAnswerBytes;

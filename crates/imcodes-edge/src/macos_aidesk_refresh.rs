@@ -609,6 +609,10 @@ pub trait AideskAppRefreshHooks: Send + Sync {
     fn terminate_poll_ms(&self) -> u64 {
         AIDESK_REFRESH_TERMINATE_POLL_MS
     }
+    /// Stages any newer remote bundle archive into local state without modifying the installed app.
+    fn stage_pending_archive(&self) -> RefreshBoxFuture<'_, Result<(), String>> {
+        Box::pin(async { Ok(()) })
+    }
     /// Returns `Ok(true)` when a bundle archive was newly installed/updated on disk.
     fn ensure_installed(&self) -> RefreshBoxFuture<'_, Result<bool, String>>;
     fn resolve_user(&self) -> RefreshBoxFuture<'_, Option<MacosConsoleUser>>;
@@ -714,9 +718,63 @@ pub async fn refresh_macos_aidesk_app_with(
         return shutdown_refresh_result();
     }
 
+    // Idle gate #1: never download, extract, or modify the app bundle while a remote-desktop
+    // session is active.
+    let Some(pre_stage_active) =
+        await_or_shutdown(shutdown_rx.as_deref_mut(), hooks.active_connections()).await
+    else {
+        return shutdown_refresh_result();
+    };
+    if pre_stage_active > 0 {
+        return AideskAppRefreshResult {
+            decision: AideskAppRefreshDecision::Defer {
+                reason: AideskAppRefreshReason::ActiveSession,
+                pids: Vec::new(),
+            },
+            outcome: AideskAppRefreshReason::ActiveSession,
+        };
+    }
+
+    // Download/stage only (writes to state_dir staging path without swapping the app bundle).
+    if let Err(err) = hooks.stage_pending_archive().await {
+        eprintln!("imcodes-edge: aidesk helper stage failed: {err}");
+    }
+    if is_shutdown(shutdown_rx.as_deref()) {
+        return shutdown_refresh_result();
+    }
+
+    // Idle gate #2: if a session connected while staging/downloading was in flight, keep the
+    // staged archive pending on disk and defer bundle publication until idle.
+    let Some(post_stage_active) =
+        await_or_shutdown(shutdown_rx.as_deref_mut(), hooks.active_connections()).await
+    else {
+        return shutdown_refresh_result();
+    };
+    if post_stage_active > 0 {
+        return AideskAppRefreshResult {
+            decision: AideskAppRefreshDecision::Defer {
+                reason: AideskAppRefreshReason::ActiveSession,
+                pids: Vec::new(),
+            },
+            outcome: AideskAppRefreshReason::ActiveSession,
+        };
+    }
+
     // Never cancel bundle archive installation mid-directory-swap; once finished, immediately
     // check shutdown before issuing any refresh/onboarding side effects.
-    let newly_installed = hooks.ensure_installed().await.unwrap_or(false);
+    let newly_installed = match hooks.ensure_installed().await {
+        Ok(changed) => changed,
+        Err(err) if err == "active_session_deferred" => {
+            return AideskAppRefreshResult {
+                decision: AideskAppRefreshDecision::Defer {
+                    reason: AideskAppRefreshReason::ActiveSession,
+                    pids: Vec::new(),
+                },
+                outcome: AideskAppRefreshReason::ActiveSession,
+            };
+        }
+        Err(_) => false,
+    };
     if is_shutdown(shutdown_rx.as_deref()) {
         return shutdown_refresh_result();
     }
@@ -1155,18 +1213,6 @@ mod macos_real {
             }
         }
 
-        fn plist_mtime_nanos(app_path: &Path) -> Option<u128> {
-            let plist = app_path.join("Contents").join("Info.plist");
-            let meta = std::fs::symlink_metadata(&plist).ok()?;
-            if meta.file_type().is_symlink() || !meta.is_file() {
-                return None;
-            }
-            meta.modified()
-                .ok()
-                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                .map(|d| d.as_nanos())
-        }
-
         fn archive_cache_key(path: &Path) -> Option<(u64, u128, u64)> {
             use std::os::unix::fs::MetadataExt;
             let meta = std::fs::symlink_metadata(path).ok()?;
@@ -1209,67 +1255,43 @@ mod macos_real {
             now_epoch_ms()
         }
 
-        fn ensure_installed(&self) -> RefreshBoxFuture<'_, Result<bool, String>> {
+        fn stage_pending_archive(&self) -> RefreshBoxFuture<'_, Result<(), String>> {
             Box::pin(async move {
-                use sha2::{Digest, Sha256};
-
-                let before_app = Self::resolve_app_path();
-                let before_ver = Self::read_plist_bundle_version(&before_app).await;
-                let before_plist_mtime = Self::plist_mtime_nanos(&before_app);
-
+                let app_path = Self::resolve_app_path();
+                let installed_ver = Self::read_plist_bundle_version(&app_path).await;
                 let sync_path = resolve_aidesk_helper_sync_state_path(&self.cfg);
                 let sync_state = read_aidesk_helper_sync_state(&sync_path);
                 let now_ms = now_epoch_ms();
-                if let Ok(cred) = crate::enrollment::load_credential(&self.cfg.credential_path) {
-                    if should_attempt_remote_aidesk_helper_sync(
-                        &sync_state,
-                        crate::config::DAEMON_VERSION,
-                        before_ver.as_deref(),
-                        now_ms,
-                    ) {
-                        let remote_res = crate::computer_use::ensure_computer_use_helper_installed(
-                            &self.cfg.state_dir,
-                            &cred,
-                        )
-                        .await;
-                        let next_sync = record_aidesk_helper_sync_attempt(
-                            &sync_state,
-                            crate::config::DAEMON_VERSION,
-                            now_ms,
-                            remote_res.is_ok(),
-                        );
-                        let _ = write_aidesk_helper_sync_state(&sync_path, &next_sync);
-                        match remote_res {
-                            Ok(_) => {
-                                let downloaded_zip = self
-                                    .cfg
-                                    .state_dir
-                                    .join("computer-use-helper")
-                                    .join("darwin-universal")
-                                    .join("open-computer-use.app.zip");
-                                if select_macos_aidesk_archive_path(&self.cfg.state_dir).as_deref()
-                                    == Some(downloaded_zip.as_path())
-                                {
-                                    if let Some(key) = Self::archive_cache_key(&downloaded_zip) {
-                                        *self.installed_archive_key.lock().await = Some(key);
-                                    }
-                                }
-                                let after_app = Self::resolve_app_path();
-                                let after_ver = Self::read_plist_bundle_version(&after_app).await;
-                                let after_plist_mtime = Self::plist_mtime_nanos(&after_app);
-                                if after_ver != before_ver || after_plist_mtime != before_plist_mtime
-                                {
-                                    return Ok(true);
-                                }
-                            }
-                            Err(err) => {
-                                eprintln!(
-                                    "imcodes-edge: aidesk helper remote sync failed: {err}"
-                                );
-                            }
-                        }
-                    }
+                let Ok(cred) = crate::enrollment::load_credential(&self.cfg.credential_path) else {
+                    return Ok(());
+                };
+                if !should_attempt_remote_aidesk_helper_sync(
+                    &sync_state,
+                    crate::config::DAEMON_VERSION,
+                    installed_ver.as_deref(),
+                    now_ms,
+                ) {
+                    return Ok(());
                 }
+                let remote_res = crate::computer_use::stage_macos_computer_use_helper_archive(
+                    &self.cfg.state_dir,
+                    &cred,
+                )
+                .await;
+                let next_sync = record_aidesk_helper_sync_attempt(
+                    &sync_state,
+                    crate::config::DAEMON_VERSION,
+                    now_ms,
+                    remote_res.is_ok(),
+                );
+                let _ = write_aidesk_helper_sync_state(&sync_path, &next_sync);
+                remote_res.map(|_| ())
+            })
+        }
+
+        fn ensure_installed(&self) -> RefreshBoxFuture<'_, Result<bool, String>> {
+            Box::pin(async move {
+                use sha2::{Digest, Sha256};
 
                 let Some(archive_path) = select_macos_aidesk_archive_path(&self.cfg.state_dir) else {
                     return Ok(false);
@@ -1279,6 +1301,9 @@ mod macos_real {
                 };
                 if *self.installed_archive_key.lock().await == Some(key) {
                     return Ok(false);
+                }
+                if !self.bridge.local_status_snapshot().await.connections.is_empty() {
+                    return Err("active_session_deferred".to_string());
                 }
                 let bytes = tokio::fs::read(&archive_path)
                     .await
@@ -1925,8 +1950,14 @@ mod tests {
 
     struct MockRefreshHooks {
         is_macos: bool,
+        stage_calls: AtomicUsize,
+        ensure_calls: AtomicUsize,
+        activate_during_stage: AtomicBool,
+        stage_creates_pending: AtomicBool,
+        pending_staged: AtomicBool,
+        promote_installed_on_ensure: StdMutex<Option<String>>,
         ensure_installed_result: Result<bool, String>,
-        installed_version: Option<String>,
+        installed_version: StdMutex<Option<String>>,
         ps_outputs: StdMutex<Vec<Result<String, String>>>,
         fallback_ps: String,
         running_versions: StdMutex<Vec<(u32, Option<String>)>>,
@@ -1953,8 +1984,14 @@ mod tests {
         fn new(installed_version: Option<&str>, running_ver: Option<&str>) -> Self {
             Self {
                 is_macos: true,
+                stage_calls: AtomicUsize::new(0),
+                ensure_calls: AtomicUsize::new(0),
+                activate_during_stage: AtomicBool::new(false),
+                stage_creates_pending: AtomicBool::new(false),
+                pending_staged: AtomicBool::new(false),
+                promote_installed_on_ensure: StdMutex::new(None),
                 ensure_installed_result: Ok(false),
-                installed_version: installed_version.map(str::to_string),
+                installed_version: StdMutex::new(installed_version.map(str::to_string)),
                 ps_outputs: StdMutex::new(Vec::new()),
                 fallback_ps: format!("  515   501 {} --aidesk-background\n", test_exe_path()),
                 running_versions: StdMutex::new(vec![(515, running_ver.map(str::to_string))]),
@@ -1998,12 +2035,35 @@ mod tests {
         fn terminate_poll_ms(&self) -> u64 {
             250
         }
+        fn stage_pending_archive(&self) -> RefreshBoxFuture<'_, Result<(), String>> {
+            Box::pin(async move {
+                self.stage_calls.fetch_add(1, Ordering::AcqRel);
+                if self.stage_creates_pending.load(Ordering::Acquire) {
+                    self.pending_staged.store(true, Ordering::Release);
+                }
+                if self.activate_during_stage.swap(false, Ordering::AcqRel) {
+                    self.active_connections.store(1, Ordering::Release);
+                }
+                Ok(())
+            })
+        }
         fn ensure_installed(&self) -> RefreshBoxFuture<'_, Result<bool, String>> {
             Box::pin(async move {
+                self.ensure_calls.fetch_add(1, Ordering::AcqRel);
                 let tx = { self.shutdown_on_ensure.lock().unwrap().take() };
                 if let Some(tx) = tx {
                     let _ = tx.send(true);
                     tokio::task::yield_now().await;
+                }
+                if self.ensure_installed_result.is_ok() {
+                    if let Some(next_ver) = self.promote_installed_on_ensure.lock().unwrap().take() {
+                        *self.installed_version.lock().unwrap() = Some(next_ver);
+                        self.pending_staged.store(false, Ordering::Release);
+                        return Ok(true);
+                    }
+                    if self.pending_staged.swap(false, Ordering::AcqRel) {
+                        return Ok(true);
+                    }
                 }
                 self.ensure_installed_result.clone()
             })
@@ -2028,7 +2088,7 @@ mod tests {
                     let _ = tx.send(true);
                     tokio::time::sleep(Duration::from_millis(50)).await;
                 }
-                self.installed_version.clone()
+                self.installed_version.lock().unwrap().clone()
             })
         }
         fn list_processes(&self) -> RefreshBoxFuture<'_, Result<String, String>> {
@@ -2585,5 +2645,58 @@ mod tests {
         write_aidesk_helper_sync_state(&path, &state).unwrap();
         assert_eq!(read_aidesk_helper_sync_state(&path), state);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn refresh_defers_download_and_install_while_busy_then_installs_and_restarts_once_idle() {
+        // 1. Active session at tick start -> skips both staging download and bundle install
+        let busy_start = MockRefreshHooks::new(Some("100"), Some("100"));
+        busy_start.active_connections.store(1, Ordering::Release);
+        let res1 = refresh_macos_aidesk_app_with(&busy_start, None).await;
+        assert_eq!(res1.outcome, AideskAppRefreshReason::ActiveSession);
+        assert_eq!(busy_start.stage_calls.load(Ordering::Acquire), 0);
+        assert_eq!(busy_start.ensure_calls.load(Ordering::Acquire), 0);
+        assert!(busy_start.terminated_pids.lock().unwrap().is_empty());
+
+        // 2. Idle at start, but session becomes active mid-download -> staging completes, bundle
+        // install is NOT invoked, pending staged state is preserved; once idle returns on next
+        // tick, pending archive installs, updates installed version, consumes onboarding & restarts.
+        let mid_busy = MockRefreshHooks::new(Some("100"), Some("100"));
+        mid_busy.stage_creates_pending.store(true, Ordering::Release);
+        mid_busy.activate_during_stage.store(true, Ordering::Release);
+        *mid_busy.promote_installed_on_ensure.lock().unwrap() = Some("200".to_string());
+        let res2 = refresh_macos_aidesk_app_with(&mid_busy, None).await;
+        assert_eq!(res2.outcome, AideskAppRefreshReason::ActiveSession);
+        assert_eq!(mid_busy.stage_calls.load(Ordering::Acquire), 1);
+        assert_eq!(mid_busy.ensure_calls.load(Ordering::Acquire), 0);
+        assert!(mid_busy.pending_staged.load(Ordering::Acquire));
+        assert_eq!(mid_busy.consumed_count.load(Ordering::Acquire), 0);
+        assert!(mid_busy.terminated_pids.lock().unwrap().is_empty());
+
+        // Session disconnects -> next tick publishes pending archive and restarts stale PID
+        mid_busy.active_connections.store(0, Ordering::Release);
+        let res3 = refresh_macos_aidesk_app_with(&mid_busy, None).await;
+        assert_eq!(res3.outcome, AideskAppRefreshReason::Restarted);
+        assert_eq!(
+            res3.decision,
+            AideskAppRefreshDecision::Restart {
+                pid: 515,
+                from: "100".to_string(),
+                to: "200".to_string(),
+            }
+        );
+        assert_eq!(mid_busy.ensure_calls.load(Ordering::Acquire), 1);
+        assert!(!mid_busy.pending_staged.load(Ordering::Acquire));
+        assert_eq!(mid_busy.consumed_count.load(Ordering::Acquire), 2);
+        assert_eq!(*mid_busy.terminated_pids.lock().unwrap(), vec![515]);
+        assert_eq!(mid_busy.launched_count.load(Ordering::Acquire), 1);
+
+        // 3. ensure_installed returning active_session_deferred defers cleanly without onboarding/kill
+        let mut ensure_busy = MockRefreshHooks::new(Some("200"), Some("100"));
+        ensure_busy.ensure_installed_result = Err("active_session_deferred".to_string());
+        let res4 = refresh_macos_aidesk_app_with(&ensure_busy, None).await;
+        assert_eq!(res4.outcome, AideskAppRefreshReason::ActiveSession);
+        assert_eq!(ensure_busy.consumed_count.load(Ordering::Acquire), 0);
+        assert!(ensure_busy.terminated_pids.lock().unwrap().is_empty());
     }
 }

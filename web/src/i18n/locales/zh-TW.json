@@ -5600,7 +5600,7 @@
       "boundary": "驗證並取得同意前，不會公開內部路由識別碼。",
       "public_id_invalid_hint": "請輸入有效的 10 位純數字 ID（首位不能為 0）。",
       "password_too_short_hint": "密碼至少需要 8 個位元組（留空可請求授權連線）。",
-      "password_too_long_hint": "密碼長度不能超過 32 個位元組。",
+      "password_too_long_hint": "密碼長度不能超過 256 個位元組。",
       "invited_target": "受邀桌面",
       "state_resolving": "正在驗證存取權限…",
       "state_waiting_for_consent": "正在等待電腦端同意…",

@@ -106,11 +106,11 @@ function validateGuestFormInput(publicNodeId: string, password: string) {
   const invalidShortPasswordHint = !isPasswordBlank
     && passwordBytes < REMOTE_DESKTOP_ACCESS_LIMITS.PASSWORD_MIN_BYTES;
   const invalidLongPasswordHint = !isPasswordBlank
-    && passwordBytes > REMOTE_DESKTOP_ACCESS_LIMITS.PASSWORD_MAX_BYTES;
+    && passwordBytes > REMOTE_DESKTOP_ACCESS_LIMITS.LEGACY_PASSWORD_MAX_BYTES;
   const canSubmit = validPublicId
     && (isPasswordBlank || (
       passwordBytes >= REMOTE_DESKTOP_ACCESS_LIMITS.PASSWORD_MIN_BYTES
-      && passwordBytes <= REMOTE_DESKTOP_ACCESS_LIMITS.PASSWORD_MAX_BYTES
+      && passwordBytes <= REMOTE_DESKTOP_ACCESS_LIMITS.LEGACY_PASSWORD_MAX_BYTES
     ));
   return {
     isPasswordBlank,
@@ -484,7 +484,7 @@ export function RemoteDesktopGuestAccess({
               <label>{t('remote_desktop.guest.password')}
                 <input
                   type="password"
-                  maxLength={32}
+                  maxLength={REMOTE_DESKTOP_ACCESS_LIMITS.LEGACY_PASSWORD_MAX_BYTES}
                   autoComplete="current-password"
                   placeholder={t('remote_desktop.guest.password_optional_placeholder')}
                   value={password}

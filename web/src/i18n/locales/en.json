@@ -5600,7 +5600,7 @@
       "boundary": "Internal routing IDs are hidden until proof and consent succeed.",
       "public_id_invalid_hint": "Enter a valid 10-digit ID (digits only, cannot start with 0).",
       "password_too_short_hint": "Password must be at least 8 bytes (or leave blank to request approval).",
-      "password_too_long_hint": "Password cannot exceed 32 bytes.",
+      "password_too_long_hint": "Password cannot exceed 256 bytes.",
       "invited_target": "Invited desktop",
       "state_resolving": "Checking access…",
       "state_waiting_for_consent": "Waiting for owner consent…",

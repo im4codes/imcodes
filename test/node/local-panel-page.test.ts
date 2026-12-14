@@ -959,11 +959,11 @@ describe('the Phase 2B unbound setup wizard markup and strings', () => {
     expect(byId.get('localPwInput')!.value).toBe('');
     expect(byId.get('localPwInput')!.type).toBe('password');
 
-    // Generate random produces 14 alphanumeric chars with upper + lower + digit + >=8 distinct
+    // Generate random produces 12 alphanumeric chars with upper + lower + digit + >=8 distinct
     for (let i = 0; i < 10; i += 1) {
       byId.get('localPwGenBtn')!.onclick();
       const generated = byId.get('localPwInput')!.value;
-      expect(generated).toMatch(/^[A-Za-z0-9]{14}$/);
+      expect(generated).toMatch(/^[A-Za-z0-9]{12}$/);
       expect(generated).toMatch(/[A-Z]/);
       expect(generated).toMatch(/[a-z]/);
       expect(generated).toMatch(/[0-9]/);

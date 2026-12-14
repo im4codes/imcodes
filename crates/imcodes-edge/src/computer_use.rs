@@ -6164,63 +6164,57 @@ fn apply_windows_computer_use_helper_acls(dir: &Path) {
     }
 }
 
-pub async fn ensure_computer_use_helper_installed(
-    #[cfg_attr(windows, allow(unused_variables))] state_dir: &Path,
+/// Downloads and verifies the macOS `open-computer-use.app.zip` archive into
+/// `<state_dir>/computer-use-helper/darwin-universal/open-computer-use.app.zip` without
+/// touching `/Library/Application Support/aidesk/`. Returns `(archive_path, sha256)`.
+#[cfg(target_os = "macos")]
+pub(crate) async fn stage_macos_computer_use_helper_archive(
+    state_dir: &Path,
     cred: &ControlledNodeCredential,
-) -> Result<PathBuf, String> {
+) -> Result<(PathBuf, String), String> {
     let client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(90))
         .build()
         .map_err(|e| format!("ocu_http_client:{e}"))?;
-
-    let os = crate::config::runtime_os();
-    let arch = if os == "mac" {
-        "universal"
-    } else if os == "win" {
-        "x64"
-    } else {
-        crate::config::runtime_arch()
-    };
-    let expected_name = if os == "mac" {
-        "open-computer-use.app.zip"
-    } else if os == "win" {
-        "open-computer-use.exe"
-    } else {
-        "open-computer-use"
-    };
-
     let downloaded = crate::remote_desktop::artifact::download_rd_artifact(
         &client,
         cred,
-        os,
-        arch,
+        "mac",
+        "universal",
         "computer-use-helper",
-        Some(expected_name),
+        Some("open-computer-use.app.zip"),
     )
     .await?;
+    let helper_dir = state_dir.join("computer-use-helper").join("darwin-universal");
+    std::fs::create_dir_all(&helper_dir).map_err(|e| format!("ocu_helper_dir:{e}"))?;
+    let archive_path = helper_dir.join("open-computer-use.app.zip");
+    let tmp = helper_dir.join(format!(".open-computer-use.app.zip.{}.tmp", Uuid::new_v4()));
+    std::fs::write(&tmp, &downloaded.bytes).map_err(|e| format!("ocu_archive_write:{e}"))?;
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o644));
+    }
+    std::fs::rename(&tmp, &archive_path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("ocu_archive_rename:{e}")
+    })?;
+    Ok((archive_path, downloaded.sha256))
+}
 
+pub async fn ensure_computer_use_helper_installed(
+    #[cfg_attr(windows, allow(unused_variables))] state_dir: &Path,
+    cred: &ControlledNodeCredential,
+) -> Result<PathBuf, String> {
     #[cfg(target_os = "macos")]
     {
-        let helper_dir = state_dir.join("computer-use-helper").join("darwin-universal");
-        std::fs::create_dir_all(&helper_dir).map_err(|e| format!("ocu_helper_dir:{e}"))?;
-        let archive_path = helper_dir.join("open-computer-use.app.zip");
-        let tmp = helper_dir.join(format!(".open-computer-use.app.zip.{}.tmp", Uuid::new_v4()));
-        std::fs::write(&tmp, &downloaded.bytes).map_err(|e| format!("ocu_archive_write:{e}"))?;
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o644));
-        }
-        std::fs::rename(&tmp, &archive_path).map_err(|e| {
-            let _ = std::fs::remove_file(&tmp);
-            format!("ocu_archive_rename:{e}")
-        })?;
+        let (archive_path, sha256) =
+            stage_macos_computer_use_helper_archive(state_dir, cred).await?;
         let install_root = Path::new(crate::remote_desktop::ipc::MACOS_AIDESK_RESPONSIBLE_APP_PATH)
             .parent()
             .unwrap_or_else(|| Path::new("/Library/Application Support/aidesk"));
         let installed_app =
-            install_macos_aidesk_app_from_archive(&archive_path, &downloaded.sha256, install_root)
-                .await?;
+            install_macos_aidesk_app_from_archive(&archive_path, &sha256, install_root).await?;
         let exe = installed_app.join("Contents").join("MacOS").join(
             if installed_app.file_name().and_then(|n| n.to_str()) == Some(MACOS_AIDESK_APP_NAME) {
                 MACOS_AIDESK_EXECUTABLE
@@ -6233,6 +6227,34 @@ pub async fn ensure_computer_use_helper_installed(
 
     #[cfg(not(target_os = "macos"))]
     {
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(90))
+            .build()
+            .map_err(|e| format!("ocu_http_client:{e}"))?;
+
+        let os = crate::config::runtime_os();
+        let arch = if os == "win" {
+            "x64"
+        } else {
+            crate::config::runtime_arch()
+        };
+        let expected_name = if os == "win" {
+            "open-computer-use.exe"
+        } else {
+            "open-computer-use"
+        };
+
+        let downloaded = crate::remote_desktop::artifact::download_rd_artifact(
+            &client,
+            cred,
+            os,
+            arch,
+            "computer-use-helper",
+            Some(expected_name),
+        )
+        .await?;
+
         let key = if os == "linux" {
             format!("linux-{arch}")
         } else {

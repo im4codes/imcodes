@@ -44,11 +44,11 @@ function proofHeaders(): Record<string, string> {
   };
 }
 
-function proofRequest(): Request {
+function proofRequest(override?: Partial<typeof requestBody>): Request {
   return new Request('https://app.example.test/api/remote-desktop/unattended-password/proof', {
     method: 'POST',
     headers: proofHeaders(),
-    body: JSON.stringify(requestBody),
+    body: JSON.stringify({ ...requestBody, ...override }),
   });
 }
 
@@ -96,6 +96,23 @@ describe('production unattended-password public route mount', () => {
       browserKeyThumbprint,
       source: '127.0.0.1',
     }));
+
+    // Legacy 33-256 byte passwords remain verifiable via the public proof route
+    for (const legacyPw of ['LegacyStrong33BytesPassword123456', `L${'x'.repeat(255)}`]) {
+      const legacyProve = vi.fn(async () => ({
+        ok: true as const,
+        serverId: 'server-password-1',
+        hostId: 'host-password-1',
+        bootstrapTicket: 'bootstrap-legacy-1',
+        mode: REMOTE_DESKTOP_ACCESS_MODE.CONTROL,
+        source: REMOTE_DESKTOP_ACTOR_SOURCE.NODE_PASSWORD,
+      }));
+      const res = await buildApp(env(), {
+        unattendedPasswordProofService: { prove: legacyProve },
+      }).request(proofRequest({ password: legacyPw }));
+      expect(res.status).toBe(200);
+      expect(legacyProve).toHaveBeenCalledWith(expect.objectContaining({ password: legacyPw }));
+    }
   });
 
   it('keeps lazy initialization and service failures in the uniform public class', async () => {

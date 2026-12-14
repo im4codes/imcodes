@@ -776,10 +776,17 @@ describe('RemoteDesktopGuestAccess', () => {
     fireEvent.submit(form);
     expect(provePassword).not.toHaveBeenCalled();
 
-    // Overlong UTF-8 password (> 32 bytes) shows long password hint and disables submit
-    fireEvent.input(screen.getByLabelText(/password/), { target: { value: '密'.repeat(11) } });
+    // Overlong UTF-8 password (> 256 legacy verification max bytes) shows long password hint and disables submit
+    fireEvent.input(screen.getByLabelText(/password/), { target: { value: '密'.repeat(90) } });
     expect(screen.getByText('remote_desktop.guest.password_too_long_hint')).toBeTruthy();
     expect((screen.getByRole('button', { name: 'remote_desktop.guest.connect' }) as HTMLButtonElement).disabled).toBe(true);
+
+    // Legacy 33-256 byte password remains verifiable in guest form
+    const legacy33 = 'LegacyStrong33BytesPassword123456';
+    fireEvent.input(screen.getByLabelText(/password/), { target: { value: legacy33 } });
+    expect(screen.queryByText('remote_desktop.guest.password_too_short_hint')).toBeNull();
+    expect(screen.queryByText('remote_desktop.guest.password_too_long_hint')).toBeNull();
+    expect((screen.getByRole('button', { name: 'remote_desktop.guest.connect' }) as HTMLButtonElement).disabled).toBe(false);
 
     // Valid >= 8-byte password (8..32 bytes) submits with numeric 4668926325
     fireEvent.input(screen.getByLabelText(/password/), { target: { value: 'eight888' } });

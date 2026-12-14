@@ -29,7 +29,8 @@ use crate::remote_desktop::{
     is_remote_desktop_feature_enabled, is_valid_consent_decision,
     is_valid_local_password_policy, is_valid_rd_id, sanitize_known_local_password_error,
     validate_auto_unlock_command, validate_consent_cancel, validate_consent_request,
-    validate_daemon_command, validate_local_password_secret, validate_local_password_state,
+    validate_daemon_command, validate_legacy_or_current_local_password_secret,
+    validate_local_password_secret, validate_local_password_state,
     validate_node_authority_context, ControlledNodeAutoUnlockCommand, LocalPanelConsentRequest,
     LocalPanelPasswordState, NodeAuthorityContextUpdate, ValidatedLocalPasswordState,
     CONTROLLED_NODE_AUTO_UNLOCK_ERROR_UNSUPPORTED, CONTROLLED_NODE_AUTO_UNLOCK_MSG,
@@ -2705,7 +2706,7 @@ fn has_valid_stored_secret(
     let Some(ref secret) = entry.secret else {
         return false;
     };
-    if validate_local_password_secret(secret).is_err() {
+    if validate_legacy_or_current_local_password_secret(secret).is_err() {
         return false;
     }
     matches!(
@@ -2721,11 +2722,11 @@ fn generate_default_local_password() -> String {
     const ALL: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789";
     let mut rng = rand::thread_rng();
     for _ in 0..32 {
-        let mut buf = Vec::with_capacity(14);
+        let mut buf = Vec::with_capacity(12);
         buf.push(UPPER[rng.gen_range(0..UPPER.len())]);
         buf.push(LOWER[rng.gen_range(0..LOWER.len())]);
         buf.push(DIGITS[rng.gen_range(0..DIGITS.len())]);
-        while buf.len() < 14 {
+        while buf.len() < 12 {
             buf.push(ALL[rng.gen_range(0..ALL.len())]);
         }
         for i in (1..buf.len()).rev() {
@@ -2740,7 +2741,26 @@ fn generate_default_local_password() -> String {
             return String::from_utf8(buf).expect("ascii alphanumeric");
         }
     }
-    "ImCodes9DefPwd".to_string()
+    // Guaranteed random fallback without a fixed literal: sample unique chars from shuffled pools.
+    let mut buf = Vec::with_capacity(12);
+    buf.push(UPPER[rng.gen_range(0..UPPER.len())]);
+    buf.push(LOWER[rng.gen_range(0..LOWER.len())]);
+    buf.push(DIGITS[rng.gen_range(0..DIGITS.len())]);
+    let mut remaining: Vec<u8> = ALL
+        .iter()
+        .copied()
+        .filter(|b| !buf.contains(b))
+        .collect();
+    for i in (1..remaining.len()).rev() {
+        let j = rng.gen_range(0..=i);
+        remaining.swap(i, j);
+    }
+    buf.extend(remaining.into_iter().take(12 - buf.len()));
+    for i in (1..buf.len()).rev() {
+        let j = rng.gen_range(0..=i);
+        buf.swap(i, j);
+    }
+    String::from_utf8(buf).expect("ascii alphanumeric")
 }
 
 fn load_persisted_local_password_state(state_dir: &Path) -> PersistedLocalPasswordState {
@@ -2792,7 +2812,7 @@ fn load_persisted_local_password_state(state_dir: &Path) -> PersistedLocalPasswo
         if entry
             .secret
             .as_deref()
-            .is_some_and(|s| validate_local_password_secret(s).is_err())
+            .is_some_and(|s| validate_legacy_or_current_local_password_secret(s).is_err())
         {
             entry.secret = None;
             entry.policy = None;
@@ -2801,7 +2821,7 @@ fn load_persisted_local_password_state(state_dir: &Path) -> PersistedLocalPasswo
         if entry
             .pending_auto_secret
             .as_deref()
-            .is_some_and(|s| validate_local_password_secret(s).is_err())
+            .is_some_and(|s| validate_legacy_or_current_local_password_secret(s).is_err())
         {
             entry.pending_auto_secret = None;
             entry.pending_auto_request_id = None;
@@ -10424,12 +10444,13 @@ mod tests {
         assert_eq!(auto_set["createIfUnconfigured"], true);
         assert_eq!(auto_set["policy"], "permanent");
         let generated_pw = auto_set["password"].as_str().unwrap().to_string();
-        assert_eq!(generated_pw.len(), 14);
+        assert_eq!(generated_pw.len(), 12);
         assert!(generated_pw.bytes().all(|b| b.is_ascii_alphanumeric()));
         assert!(generated_pw.bytes().any(|b| b.is_ascii_uppercase()));
         assert!(generated_pw.bytes().any(|b| b.is_ascii_lowercase()));
         assert!(generated_pw.bytes().any(|b| b.is_ascii_digit()));
         assert!(generated_pw.bytes().collect::<HashSet<_>>().len() >= 8);
+        assert_ne!(generated_pw, "ImCodes9DefPwd");
         let auto_rid = auto_set["requestId"].as_str().unwrap().to_string();
 
         assert!(bridge1.dispatch_command(
@@ -12173,6 +12194,129 @@ mod tests {
             .await;
         assert_eq!(res, Err(crate::extension::TryRunIdleError::ActiveSession));
         assert!(!ran_blocked.load(Ordering::Acquire));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn legacy_33_to_256_persisted_local_password_survives_reload_reveal_and_clear_while_new_set_enforces_32() {
+        let dir = std::env::temp_dir().join(format!("rd-legacy-pw-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let legacy_33 = "LegacyPass33BytesPassword12345678";
+        let legacy_256 = "Legacy256BytePass".to_string() + &"A".repeat(256 - 17);
+        assert_eq!(legacy_33.len(), 33);
+        assert_eq!(legacy_256.len(), 256);
+
+        let mut initial = PersistedLocalPasswordState {
+            version: 1,
+            hosts: std::collections::BTreeMap::new(),
+        };
+        initial.hosts.insert(
+            "host_legacy".to_string(),
+            PersistedHostLocalPasswordState {
+                cleared_by_user: false,
+                secret: Some(legacy_33.to_string()),
+                policy: Some("permanent".to_string()),
+                generation: Some(4),
+                pending_auto_secret: None,
+                pending_auto_request_id: None,
+                pending_auto_expected_generation: None,
+            },
+        );
+        initial.hosts.insert(
+            "host_legacy_256".to_string(),
+            PersistedHostLocalPasswordState {
+                cleared_by_user: false,
+                secret: Some(legacy_256.clone()),
+                policy: Some("1d".to_string()),
+                generation: Some(7),
+                pending_auto_secret: None,
+                pending_auto_request_id: None,
+                pending_auto_expected_generation: None,
+            },
+        );
+        persist_local_password_state(&dir, &initial).unwrap();
+
+        let reloaded = load_persisted_local_password_state(&dir);
+        assert_eq!(
+            reloaded.hosts.get("host_legacy").and_then(|h| h.secret.as_deref()),
+            Some(legacy_33)
+        );
+        assert_eq!(
+            reloaded.hosts.get("host_legacy_256").and_then(|h| h.secret.as_deref()),
+            Some(legacy_256.as_str())
+        );
+        assert!(has_valid_stored_secret(&reloaded, "host_legacy", Some(4)));
+        assert!(has_valid_stored_secret(&reloaded, "host_legacy_256", Some(7)));
+
+        // Restart bridge with persisted 33-byte secret and receive matching state (gen=4):
+        // secret must NOT be wiped and reveal_local_password_impl returns it intact.
+        let bridge = EdgeRemoteDesktopBridge::new(test_cfg(&dir), Arc::new(Mutex::new(test_cred())));
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (_a_tx, a_rx) = watch::channel(true);
+        bridge.on_authenticated(tx.clone(), a_rx.clone());
+        assert!(bridge.dispatch_command(
+            REMOTE_DESKTOP_NODE_CONTEXT_MSG_CURRENT,
+            &json!({
+                "type": REMOTE_DESKTOP_NODE_CONTEXT_MSG_CURRENT,
+                "hostId": "host_legacy",
+                "daemonGeneration": 2,
+            }),
+            &tx,
+            &a_rx,
+        ));
+        let _query = tokio::time::timeout(Duration::from_secs(1), rx.recv()).await.unwrap().unwrap();
+        assert!(bridge.dispatch_command(
+            REMOTE_DESKTOP_LOCAL_PASSWORD_MSG_STATE,
+            &json!({
+                "type": REMOTE_DESKTOP_LOCAL_PASSWORD_MSG_STATE,
+                "ok": true,
+                "hostId": "host_legacy",
+                "daemonGeneration": 2,
+                "enabled": true,
+                "policy": "permanent",
+                "generation": 4,
+                "claimed": false,
+            }),
+            &tx,
+            &a_rx,
+        ));
+        let snap = bridge.status_snapshot().await.local_password.unwrap();
+        assert!(snap.has_stored_password);
+        assert_eq!(
+            bridge.reveal_local_password_impl().await.unwrap(),
+            (legacy_33.to_string(), Some(4))
+        );
+
+        // Setting a new 33-byte password is strictly rejected while clearing the legacy password works.
+        assert_eq!(
+            bridge
+                .set_local_password(legacy_33.to_string(), "1h".to_string())
+                .await
+                .unwrap_err(),
+            "password_too_long"
+        );
+        let clr_bridge = bridge.clone();
+        let clr_task = tokio::spawn(async move { clr_bridge.clear_local_password().await });
+        let clr_msg = tokio::time::timeout(Duration::from_secs(1), rx.recv()).await.unwrap().unwrap();
+        assert_eq!(clr_msg["type"], REMOTE_DESKTOP_LOCAL_PASSWORD_MSG_CLEAR);
+        let clr_rid = clr_msg["requestId"].as_str().unwrap().to_string();
+        assert!(bridge.dispatch_command(
+            REMOTE_DESKTOP_LOCAL_PASSWORD_MSG_STATE,
+            &json!({
+                "type": REMOTE_DESKTOP_LOCAL_PASSWORD_MSG_STATE,
+                "requestId": clr_rid,
+                "ok": true,
+                "hostId": "host_legacy",
+                "daemonGeneration": 2,
+                "enabled": false,
+                "generation": 5,
+                "claimed": false,
+            }),
+            &tx,
+            &a_rx,
+        ));
+        assert!(!clr_task.await.unwrap().unwrap().enabled);
 
         let _ = fs::remove_dir_all(&dir);
     }
