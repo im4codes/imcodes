@@ -772,6 +772,15 @@ int32_t MfH264Encoder::Encode(
       const bool device_lost =
           IsDeviceRemovedError(last_async_error_hr_) ||
           (d3d_device_ && FAILED(d3d_device_->GetDeviceRemovedReason()));
+      const bool async_error = FAILED(last_async_error_hr_);
+      if (!device_lost && !async_error &&
+          !HardwareEncoderShouldFallback(
+              pending_.size(), ++hardware_stall_polls_,
+              kMaxEncoderQueueFrames)) {
+        // Transient input backpressure with no HRESULT error: drop/skip this
+        // frame without disabling D3D11 zero-copy for the healthy pipeline.
+        return WEBRTC_VIDEO_CODEC_OK;
+      }
       if (!RecoverFromD3D11FailureLocked(
               device_lost, "D3D11-bound MFT stopped granting input",
               /*permanently_disable_d3d11=*/!device_lost)) {

@@ -49,6 +49,7 @@ class D3D11TexturePool final : public std::enable_shared_from_this<D3D11TextureP
   void ReleaseSlot(size_t slot_index, uint64_t generation);
   size_t PoolSize() const;
   size_t ActiveInUseCount() const;
+  bool IsSaturatedForDevice(ID3D11Device* device) const;
   uint64_t Generation() const;
 
   webrtc::scoped_refptr<webrtc::I420BufferInterface> ReadbackToI420(
@@ -306,6 +307,7 @@ class DxgiDesktopSource : public webrtc::VideoTrackSource {
     return texture_pool_ ? texture_pool_->ActiveInUseCount() : 0;
   }
   void ReleaseLastFrameForTest() { last_frame_ = nullptr; }
+  void AgeLastBroadcastForTest() { last_broadcast_us_ = 0; }
 
   bool is_screencast() const override { return true; }
 

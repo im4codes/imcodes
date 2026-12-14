@@ -7,6 +7,7 @@
 #include <atomic>
 #include <chrono>
 #include <cwchar>
+#include <deque>
 #include <iomanip>
 #include <iterator>
 #include <sstream>
@@ -538,6 +539,14 @@ class MockOutputDuplication final : public IDXGIOutputDuplication {
   void set_frame_texture(Microsoft::WRL::ComPtr<ID3D11Texture2D> tex) {
     frame_texture_ = std::move(tex);
   }
+  void EnqueueFrame(Microsoft::WRL::ComPtr<ID3D11Texture2D> tex) {
+    scripted_results_.push_back({S_OK, std::move(tex)});
+  }
+  void EnqueueResult(HRESULT hr) {
+    scripted_results_.push_back({hr, nullptr});
+  }
+  void set_default_acquire_hr(HRESULT hr) { default_acquire_hr_ = hr; }
+  int acquire_calls() const { return acquire_calls_; }
   HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
     if (!ppv) return E_POINTER;
     if (riid == IID_IUnknown || riid == __uuidof(IDXGIObject) ||
@@ -573,9 +582,19 @@ class MockOutputDuplication final : public IDXGIOutputDuplication {
       DXGI_OUTDUPL_FRAME_INFO* info,
       IDXGIResource** resource) override {
     if (!info || !resource) return E_POINTER;
+    ++acquire_calls_;
     *info = {};
+    *resource = nullptr;
+    HRESULT hr = default_acquire_hr_;
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> tex = frame_texture_;
+    if (!scripted_results_.empty()) {
+      hr = scripted_results_.front().hr;
+      tex = scripted_results_.front().texture;
+      scripted_results_.pop_front();
+    }
+    if (FAILED(hr)) return hr;
     info->LastPresentTime.QuadPart = ++present_counter_;
-    auto* tracking = new TrackingDxgiResource(frame_texture_, events_);
+    auto* tracking = new TrackingDxgiResource(tex, events_);
     *resource = tracking;
     if (events_) events_->push_back("acquire_frame");
     return S_OK;
@@ -603,6 +622,13 @@ class MockOutputDuplication final : public IDXGIOutputDuplication {
 
  private:
   Microsoft::WRL::ComPtr<ID3D11Texture2D> frame_texture_;
+  struct ScriptedAcquire {
+    HRESULT hr = S_OK;
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> texture;
+  };
+  std::deque<ScriptedAcquire> scripted_results_;
+  HRESULT default_acquire_hr_ = S_OK;
+  int acquire_calls_ = 0;
   std::vector<std::string>* events_;
   LONGLONG present_counter_ = 0;
   std::atomic<ULONG> refs_{1};
@@ -976,11 +1002,22 @@ TEST(DisplayCaptureTest,
   if (!CreateTestD3D11Device(&device, &context)) {
     GTEST_SKIP() << "no D3D11 hardware or WARP adapter available";
   }
-  auto tex = CreateSolidTestBgraTexture(device.Get(), 64, 32, 50, 140, 210);
-  ASSERT_TRUE(tex);
+  // Distinct colors: bright green for frames 1..6, then bright blue as the
+  // final desktop update before DXGI goes static (DXGI_ERROR_WAIT_TIMEOUT).
+  auto green_tex = CreateSolidTestBgraTexture(device.Get(), 64, 32, 20, 240, 20);
+  auto final_blue_tex =
+      CreateSolidTestBgraTexture(device.Get(), 64, 32, 240, 20, 20);
+  ASSERT_TRUE(green_tex);
+  ASSERT_TRUE(final_blue_tex);
   std::vector<std::string> events;
-  Microsoft::WRL::ComPtr<IDXGIOutputDuplication> dup;
-  dup.Attach(new MockOutputDuplication(tex, &events));
+  Microsoft::WRL::ComPtr<MockOutputDuplication> mock_dup;
+  mock_dup.Attach(new MockOutputDuplication(green_tex, &events));
+  for (size_t i = 0; i < D3D11TexturePool::kMaxPoolSlots; ++i) {
+    mock_dup->EnqueueFrame(green_tex);
+  }
+  mock_dup->EnqueueFrame(final_blue_tex);
+  mock_dup->set_default_acquire_hr(DXGI_ERROR_WAIT_TIMEOUT);
+
   DisplayInfo display;
   display.id = "pool_cap_display";
   display.width = 64;
@@ -989,26 +1026,52 @@ TEST(DisplayCaptureTest,
   HoldingFrameSink sink;
   sink.set_hold_all(true);
   source->AddOrUpdateSink(&sink, webrtc::VideoSinkWants());
-  source->SetDuplicationStateForTest(device, context, dup);
+  source->SetDuplicationStateForTest(device, context, mock_dup);
 
   for (size_t i = 0; i < D3D11TexturePool::kMaxPoolSlots; ++i) {
     ASSERT_TRUE(source->CaptureOneForTest());
   }
-  EXPECT_EQ(source->TexturePoolInUseCountForTest(),
-            D3D11TexturePool::kMaxPoolSlots);
-  // Next capture with all pool slots held must drop cleanly with
-  // last_capture_saturated(), without growing pool or dropping last_frame_.
-  EXPECT_FALSE(source->CaptureOneForTest());
-  EXPECT_TRUE(source->last_capture_saturated());
+  EXPECT_EQ(mock_dup->acquire_calls(),
+            static_cast<int>(D3D11TexturePool::kMaxPoolSlots));
   EXPECT_EQ(source->TexturePoolInUseCountForTest(),
             D3D11TexturePool::kMaxPoolSlots);
 
-  // Releasing one downstream buffer restores pool headroom immediately.
+  // While saturated, CaptureOne must skip AcquireNextFrame so the pending
+  // final_blue_tex desktop update is preserved unconsumed in DXGI.
+  EXPECT_FALSE(source->CaptureOneForTest());
+  EXPECT_TRUE(source->last_capture_saturated());
+  EXPECT_EQ(mock_dup->acquire_calls(),
+            static_cast<int>(D3D11TexturePool::kMaxPoolSlots));
+  EXPECT_EQ(source->TexturePoolInUseCountForTest(),
+            D3D11TexturePool::kMaxPoolSlots);
+
+  // Releasing one downstream buffer restores headroom; the next capture pulls
+  // the unconsumed final_blue_tex update and updates last_frame_.
   sink.ReleaseOneHeld();
   EXPECT_LT(source->TexturePoolInUseCountForTest(),
             D3D11TexturePool::kMaxPoolSlots);
   ASSERT_TRUE(source->CaptureOneForTest());
   EXPECT_FALSE(source->last_capture_saturated());
+  EXPECT_EQ(mock_dup->acquire_calls(),
+            static_cast<int>(D3D11TexturePool::kMaxPoolSlots) + 1);
+  ASSERT_TRUE(sink.last_buffer());
+  auto blue_i420 = sink.last_buffer()->ToI420();
+  ASSERT_TRUE(blue_i420);
+  // Blue BGRA (240,20,20) has high U (~210) vs green (20,240,20) low U (~50).
+  EXPECT_GT(blue_i420->DataU()[0], 150);
+
+  // Subsequent static desktop (DXGI_ERROR_WAIT_TIMEOUT) once pool has headroom
+  // must replay the NEW final_blue_tex frame rather than any stale green frame.
+  sink.ReleaseOneHeld();
+  EXPECT_FALSE(source->CaptureOneForTest(CaptureWaitPolicy::kRequireFreshFrame));
+  const uint64_t frames_before_replay = sink.frames();
+  source->AgeLastBroadcastForTest();
+  EXPECT_TRUE(source->CaptureOneForTest(CaptureWaitPolicy::kReuseLastFrame));
+  EXPECT_EQ(sink.frames(), frames_before_replay + 1);
+  ASSERT_TRUE(sink.last_buffer());
+  auto replayed_i420 = sink.last_buffer()->ToI420();
+  ASSERT_TRUE(replayed_i420);
+  EXPECT_GT(replayed_i420->DataU()[0], 150);
   sink.ReleaseAllHeld();
   source->ReleaseLastFrameForTest();
   source->RemoveSink(&sink);
@@ -1058,6 +1121,22 @@ TEST(DisplayCaptureTest,
   EXPECT_EQ(events[0], "acquire_frame");
   EXPECT_EQ(events[1], "resource_zero_refs");
   EXPECT_EQ(events[2], "release_frame");
+
+  // DXGI_ERROR_WAIT_TIMEOUT must NOT call ReleaseFrame().
+  events.clear();
+  mock_dup->EnqueueResult(DXGI_ERROR_WAIT_TIMEOUT);
+  EXPECT_FALSE(source->CaptureOneForTest(CaptureWaitPolicy::kRequireFreshFrame));
+  EXPECT_TRUE(events.empty());
+
+  // DXGI_ERROR_ACCESS_LOST must reset duplication without calling ReleaseFrame().
+  events.clear();
+  mock_dup->EnqueueResult(DXGI_ERROR_ACCESS_LOST);
+  EXPECT_FALSE(source->CaptureOneForTest());
+  EXPECT_TRUE(events.empty());
+  const int calls_before = mock_dup->acquire_calls();
+  EXPECT_FALSE(source->CaptureOneForTest());
+  EXPECT_EQ(mock_dup->acquire_calls(), calls_before);
+
   source->ReleaseLastFrameForTest();
 }
 

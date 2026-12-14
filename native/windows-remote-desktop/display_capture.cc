@@ -294,6 +294,16 @@ size_t D3D11TexturePool::ActiveInUseCount() const {
   return active;
 }
 
+bool D3D11TexturePool::IsSaturatedForDevice(ID3D11Device* device) const {
+  if (!device) return false;
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (device_.Get() != device || slots_.size() < kMaxPoolSlots) return false;
+  for (const auto& slot : slots_) {
+    if (!slot.in_use && slot.texture) return false;
+  }
+  return true;
+}
+
 uint64_t D3D11TexturePool::Generation() const {
   std::lock_guard<std::mutex> lock(mutex_);
   return generation_;
@@ -812,27 +822,30 @@ bool DxgiDesktopSource::ReuseLastFrameAfterWait() {
 
 bool DxgiDesktopSource::CaptureOne(CaptureWaitPolicy wait_policy) {
   if (!duplication_ || !device_ || !context_) return false;
+  if (texture_pool_ && texture_pool_->IsSaturatedForDevice(device_.Get())) {
+    // Skip AcquireNextFrame while every bounded pool slot is held downstream
+    // so Desktop Duplication preserves any pending screen update until headroom
+    // returns, rather than consuming the last desktop change and replaying a
+    // stale frame forever once the desktop goes idle.
+    last_capture_saturated_ = true;
+    return false;
+  }
   D3D11TexturePool::AcquiredSlot acquired_slot;
   D3D11_TEXTURE2D_DESC desc{};
   {
-    // Constructed strictly BEFORE `resource` and `texture` so every exit path
-    // releases all acquired DXGI/D3D11 references before ReleaseFrame().
+    // Declared strictly BEFORE `resource` and `texture` so C++ reverse-order
+    // destruction resets both COM references before ReleaseFrame() runs on
+    // every exit path, without holding pointers to stack ComPtrs.
     struct DxgiAcquiredFrameGuard {
       IDXGIOutputDuplication* duplication = nullptr;
-      Microsoft::WRL::ComPtr<IDXGIResource>* resource = nullptr;
-      Microsoft::WRL::ComPtr<ID3D11Texture2D>* texture = nullptr;
       bool acquired = false;
       ~DxgiAcquiredFrameGuard() {
-        if (texture) texture->Reset();
-        if (resource) resource->Reset();
         if (acquired && duplication) duplication->ReleaseFrame();
       }
     } frame_guard{duplication_.Get()};
 
     Microsoft::WRL::ComPtr<IDXGIResource> resource;
     Microsoft::WRL::ComPtr<ID3D11Texture2D> texture;
-    frame_guard.resource = &resource;
-    frame_guard.texture = &texture;
 
     DXGI_OUTDUPL_FRAME_INFO frame_info{};
     const HRESULT acquired =
