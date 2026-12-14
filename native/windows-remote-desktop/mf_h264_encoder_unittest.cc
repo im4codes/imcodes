@@ -1119,9 +1119,14 @@ class MockH264Transform final : public IMFTransform,
   }
 
   void GrantNeedInput() { QueueEventInternal(METransformNeedInput, S_OK); }
+  void QueueDeferredHaveOutputOnInputWait(HRESULT process_output_hr) {
+    deferred_process_output_hr_ = process_output_hr;
+    deferred_have_output_polls_ = 1;
+  }
 
   int gpu_inputs() const { return gpu_inputs_; }
   int cpu_inputs() const { return cpu_inputs_; }
+  int process_output_error_count() const { return process_output_error_count_; }
   int set_d3d_manager_calls() const { return set_d3d_manager_calls_; }
   bool drained_before_destruction() const { return drained_; }
   size_t held_sample_count() const { return held_samples_.size(); }
@@ -1293,6 +1298,12 @@ class MockH264Transform final : public IMFTransform,
   }
   HRESULT STDMETHODCALLTYPE ProcessOutput(DWORD, DWORD, MFT_OUTPUT_DATA_BUFFER* out, DWORD* status) override {
     if (status) *status = 0;
+    if (FAILED(deferred_process_output_hr_)) {
+      const HRESULT hr = deferred_process_output_hr_;
+      deferred_process_output_hr_ = S_OK;
+      ++process_output_error_count_;
+      return hr;
+    }
     if (output_ready_ <= 0 || !out || !out->pSample) {
       return MF_E_TRANSFORM_NEED_MORE_INPUT;
     }
@@ -1316,7 +1327,13 @@ class MockH264Transform final : public IMFTransform,
 
   HRESULT STDMETHODCALLTYPE GetEvent(DWORD, IMFMediaEvent** ev) override {
     if (!ev) return E_POINTER;
-    if (events_.empty()) return MF_E_NO_EVENTS_AVAILABLE;
+    if (events_.empty()) {
+      if (deferred_have_output_polls_ > 0 &&
+          --deferred_have_output_polls_ == 0) {
+        QueueEventInternal(METransformHaveOutput, S_OK);
+      }
+      return MF_E_NO_EVENTS_AVAILABLE;
+    }
     *ev = events_.front().Detach();
     events_.pop_front();
     return S_OK;
@@ -1350,6 +1367,9 @@ class MockH264Transform final : public IMFTransform,
   int gpu_inputs_ = 0;
   int cpu_inputs_ = 0;
   int set_d3d_manager_calls_ = 0;
+  int deferred_have_output_polls_ = 0;
+  int process_output_error_count_ = 0;
+  HRESULT deferred_process_output_hr_ = S_OK;
   bool drained_ = false;
   bool emitted_error_ = false;
   bool withheld_need_input_ = false;
@@ -2040,6 +2060,107 @@ TEST_F(MfH264EncoderTest, AsyncTransientNeedInputWaitPreservesD3D11ZeroCopy) {
   EXPECT_EQ(mft_d3d->gpu_inputs(), 2);
   EXPECT_EQ(mft_d3d->cpu_inputs(), 0);
   EXPECT_GE(cb.frames.load(), 2);
+  EXPECT_EQ(enc.Release(), WEBRTC_VIDEO_CODEC_OK);
+}
+
+TEST_F(MfH264EncoderTest,
+       AsyncWaitOutputResetTriggersLocalRecoveryWithoutGlobalBlacklist) {
+  Microsoft::WRL::ComPtr<ID3D11Device> device;
+  Microsoft::WRL::ComPtr<ID3D11DeviceContext> ctx;
+  Microsoft::WRL::ComPtr<ID3D11Texture2D> tex;
+  if (!CreateTestD3D11DeviceAndTexture(640, 360, &device, &ctx, &tex)) {
+    GTEST_SKIP() << "no D3D11 device available";
+  }
+  ASSERT_EQ(device->GetDeviceRemovedReason(), S_OK);
+  auto buf = webrtc::make_ref_counted<TestD3D11TextureBuffer>(
+      device, ctx, tex, 640, 360, 0);
+
+  const bool hw_allowed_before =
+      MfH264Encoder::IsHardwareEncoderAllowedForProcess();
+
+  MockH264Transform::Config cfg_d3d{};
+  cfg_d3d.async = true;
+  cfg_d3d.withhold_need_input_once = true;
+  MockH264Transform::Config cfg_cpu_hw{};
+  cfg_cpu_hw.async = true;
+  cfg_cpu_hw.d3d11_aware = false;
+
+  Microsoft::WRL::ComPtr<MockH264Transform> mft_init;
+  mft_init.Attach(new MockH264Transform({}));
+  Microsoft::WRL::ComPtr<MockH264Transform> mft_d3d;
+  mft_d3d.Attach(new MockH264Transform(cfg_d3d));
+  Microsoft::WRL::ComPtr<MockH264Transform> mft_cpu_hw;
+  mft_cpu_hw.Attach(new MockH264Transform(cfg_cpu_hw));
+
+  int act = 0;
+  auto hooks = std::make_shared<MfH264Encoder::TestHooks>();
+  hooks->activate_transform =
+      [&](bool hardware, Microsoft::WRL::ComPtr<IMFTransform>* out) {
+        if (!hardware) return false;
+        ++act;
+        if (act == 1)
+          *out = mft_init;
+        else if (act == 2)
+          *out = mft_d3d;
+        else
+          *out = mft_cpu_hw;
+        return true;
+      };
+  MfH264Encoder enc(true, "async-wait-output-reset");
+  enc.SetTestHooksForTest(hooks);
+  RecordingCallback cb;
+  webrtc::VideoCodec codec = MakeTestH264Codec(640, 360);
+  ASSERT_EQ(enc.RegisterEncodeCompleteCallback(&cb), WEBRTC_VIDEO_CODEC_OK);
+  ASSERT_EQ(enc.InitEncode(
+                &codec,
+                webrtc::VideoEncoder::Settings(
+                    webrtc::VideoEncoder::Capabilities(false), 2, 1200)),
+            WEBRTC_VIDEO_CODEC_OK);
+
+  // Frame 1 binds D3D11 and encodes zero-copy; mft_d3d withholds NeedInput.
+  webrtc::VideoFrame f1 = webrtc::VideoFrame::Builder()
+                              .set_video_frame_buffer(buf)
+                              .set_timestamp_us(50'000)
+                              .set_rtp_timestamp(4500)
+                              .build();
+  ASSERT_EQ(enc.Encode(f1, nullptr), WEBRTC_VIDEO_CODEC_OK);
+  ASSERT_TRUE(enc.d3d11_zero_copy_active());
+  ASSERT_EQ(mft_d3d->gpu_inputs(), 1);
+  ASSERT_EQ(cb.frames.load(), 1);
+
+  // Arm HaveOutput to arrive ONLY inside WaitForAsyncInput(20) on Frame 2,
+  // failing ProcessOutput with DXGI_ERROR_DEVICE_RESET while the D3D11 device
+  // itself remains healthy.
+  mft_d3d->QueueDeferredHaveOutputOnInputWait(DXGI_ERROR_DEVICE_RESET);
+  webrtc::VideoFrame f2 = webrtc::VideoFrame::Builder()
+                              .set_video_frame_buffer(buf)
+                              .set_timestamp_us(100'000)
+                              .set_rtp_timestamp(9000)
+                              .build();
+  ASSERT_EQ(enc.Encode(f2, nullptr), WEBRTC_VIDEO_CODEC_OK);
+  EXPECT_EQ(mft_d3d->process_output_error_count(), 1);
+  EXPECT_GE(act, 3);
+  EXPECT_TRUE(enc.GetRuntimeDiagnostics().hardware);
+  EXPECT_FALSE(enc.d3d11_zero_copy_active());
+  EXPECT_FALSE(enc.hardware_disqualified());
+  EXPECT_EQ(MfH264Encoder::IsHardwareEncoderAllowedForProcess(),
+            hw_allowed_before);
+  EXPECT_EQ(mft_cpu_hw->cpu_inputs(), 1);
+  EXPECT_EQ(enc.Nv12PoolInUseCountForTest(), 0u);
+
+  // Frame 3 continues encoding cleanly on the recovered hardware MFT.
+  webrtc::VideoFrame f3 = webrtc::VideoFrame::Builder()
+                              .set_video_frame_buffer(buf)
+                              .set_timestamp_us(150'000)
+                              .set_rtp_timestamp(13500)
+                              .build();
+  ASSERT_EQ(enc.Encode(f3, nullptr), WEBRTC_VIDEO_CODEC_OK);
+  EXPECT_EQ(mft_cpu_hw->cpu_inputs(), 2);
+  EXPECT_GE(cb.frames.load(), 3);
+  EXPECT_TRUE(enc.GetRuntimeDiagnostics().hardware);
+  EXPECT_FALSE(enc.hardware_disqualified());
+  EXPECT_EQ(MfH264Encoder::IsHardwareEncoderAllowedForProcess(),
+            hw_allowed_before);
   EXPECT_EQ(enc.Release(), WEBRTC_VIDEO_CODEC_OK);
 }
 

@@ -797,12 +797,26 @@ int32_t MfH264Encoder::Encode(
       }
       requested_keyframe = true;
       RequestKeyFrame();
-      if (async_ && !wait_for_async_input(20)) return WEBRTC_VIDEO_CODEC_OK;
+      if (async_ && !wait_for_async_input(20)) {
+        if (FAILED(last_async_error_hr_) && hardware_) {
+          if (!FallbackToSoftware(
+                  "async input wait failed after D3D11 recovery")) {
+            return WEBRTC_VIDEO_CODEC_ERROR;
+          }
+          requested_keyframe = true;
+          RequestKeyFrame();
+          if (async_ && !wait_for_async_input(20)) return WEBRTC_VIDEO_CODEC_OK;
+        } else {
+          return WEBRTC_VIDEO_CODEC_OK;
+        }
+      }
     } else {
-      if (!hardware_ || pending_.empty() ||
-          !HardwareEncoderShouldFallback(
-              pending_.size(), ++hardware_stall_polls_,
-              kMaxEncoderQueueFrames)) {
+      if (!hardware_ ||
+          (!FAILED(last_async_error_hr_) &&
+           (pending_.empty() ||
+            !HardwareEncoderShouldFallback(
+                pending_.size(), ++hardware_stall_polls_,
+                kMaxEncoderQueueFrames)))) {
         return WEBRTC_VIDEO_CODEC_OK;
       }
       if (!FallbackToSoftware("stopped granting input"))
@@ -810,6 +824,17 @@ int32_t MfH264Encoder::Encode(
       requested_keyframe = true;
       RequestKeyFrame();
     }
+  }
+  if (used_d3d11_zero_copy && !d3d11_zero_copy_active_) {
+    if (!cached_cpu_i420) cached_cpu_i420 = buffer->ToI420();
+    used_d3d11_zero_copy = false;
+    if (!cached_cpu_i420) return WEBRTC_VIDEO_CODEC_OK;
+    if (!ConvertFrame(*cached_cpu_i420, sample_time, sample_duration,
+                      sample.ReleaseAndGetAddressOf())) {
+      return WEBRTC_VIDEO_CODEC_ERROR;
+    }
+    requested_keyframe = true;
+    RequestKeyFrame();
   }
   const auto process_input = [this, &sample]() {
     const int64_t process_start_us = SteadyNowUs();
@@ -1960,6 +1985,7 @@ bool MfH264Encoder::SetCodecValue(const GUID& key, VARIANT value) {
 bool MfH264Encoder::PumpAsyncEvents(size_t attempts, bool wait_for_input) {
   if (!async_ || !event_generator_) return !async_;
   last_async_error_hr_ = S_OK;
+  if (wait_for_input) last_output_error_hr_ = S_OK;
   const size_t polls = std::max<size_t>(attempts, 1);
   for (size_t attempt = 0; attempt < polls; ++attempt) {
     bool received_event = false;
@@ -2001,9 +2027,11 @@ bool MfH264Encoder::PumpAsyncEvents(size_t attempts, bool wait_for_input) {
     // observed; DrainOutput itself never polls or invents an async grant.
     if (wait_for_input && async_output_events_ > 0 &&
         DrainOutput() != WEBRTC_VIDEO_CODEC_OK) {
+      last_async_error_hr_ =
+          FAILED(last_output_error_hr_) ? last_output_error_hr_ : E_FAIL;
       return false;
     }
-    if (wait_for_input && async_input_requests_ > 0) return true;
+    if (wait_for_input && (!async_ || async_input_requests_ > 0)) return true;
     if (!wait_for_input && received_event) continue;
     if (attempt + 1 == polls) break;
     std::this_thread::sleep_for(std::chrono::milliseconds(1));
@@ -2012,8 +2040,9 @@ bool MfH264Encoder::PumpAsyncEvents(size_t attempts, bool wait_for_input) {
 }
 
 bool MfH264Encoder::WaitForAsyncInput(size_t attempts) {
-  if (async_input_requests_ > 0) return true;
-  return PumpAsyncEvents(attempts, true) && async_input_requests_ > 0;
+  if (!async_ || async_input_requests_ > 0) return true;
+  if (!PumpAsyncEvents(attempts, true)) return false;
+  return !async_ || async_input_requests_ > 0;
 }
 
 int MfH264Encoder::DrainAsyncTransform(size_t attempts) {
