@@ -2053,6 +2053,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     servers: GlobalTaskServerSummary[];
     latestBrainTexts: Record<string, GlobalTaskBrainTextEvent>;
     stats: GlobalTaskCompletionStats | null;
+    mutedServerIds: string[];
+    mutedProjectKeys: string[];
   }>(() => {
     const initial = globalTaskModeStore.getState();
     return {
@@ -2062,6 +2064,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       servers: initial.servers,
       latestBrainTexts: initial.latestBrainTexts,
       stats: initial.stats,
+      mutedServerIds: initial.mutedServerIds,
+      mutedProjectKeys: initial.mutedProjectKeys,
     };
   });
   useEffect(() => {
@@ -2070,18 +2074,24 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     let prevServers = globalTaskModeStore.getState().servers;
     let prevLatestBrainTexts = globalTaskModeStore.getState().latestBrainTexts;
     let prevStats = globalTaskModeStore.getState().stats;
+    let prevMutedServerIds = globalTaskModeStore.getState().mutedServerIds;
+    let prevMutedProjectKeys = globalTaskModeStore.getState().mutedProjectKeys;
     const syncSnapshot = (state: {
       tasks: GlobalTaskSummaryRow[];
       brains: GlobalTaskBrainSummary[];
       servers: GlobalTaskServerSummary[];
       latestBrainTexts: Record<string, GlobalTaskBrainTextEvent>;
       stats: GlobalTaskCompletionStats | null;
+      mutedServerIds: string[];
+      mutedProjectKeys: string[];
     }) => {
       prevTasks = state.tasks;
       prevBrains = state.brains;
       prevServers = state.servers;
       prevLatestBrainTexts = state.latestBrainTexts;
       prevStats = state.stats;
+      prevMutedServerIds = state.mutedServerIds;
+      prevMutedProjectKeys = state.mutedProjectKeys;
       setGlobalTaskSnapshot({
         allTasks: state.tasks,
         activeTasks: state.tasks.filter((t) => !t.isTerminal),
@@ -2089,6 +2099,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         servers: state.servers,
         latestBrainTexts: state.latestBrainTexts,
         stats: state.stats,
+        mutedServerIds: state.mutedServerIds,
+        mutedProjectKeys: state.mutedProjectKeys,
       });
     };
     const unsubscribe = globalTaskModeStore.subscribe((next) => {
@@ -2098,6 +2110,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         && next.servers === prevServers
         && next.latestBrainTexts === prevLatestBrainTexts
         && next.stats === prevStats
+        && next.mutedServerIds === prevMutedServerIds
+        && next.mutedProjectKeys === prevMutedProjectKeys
       ) return;
       syncSnapshot(next);
     });
@@ -2108,6 +2122,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       || current.servers !== prevServers
       || current.latestBrainTexts !== prevLatestBrainTexts
       || current.stats !== prevStats
+      || current.mutedServerIds !== prevMutedServerIds
+      || current.mutedProjectKeys !== prevMutedProjectKeys
     ) {
       syncSnapshot(current);
     }
@@ -13405,6 +13421,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       servers: [],
       latestBrainTexts: {},
       stats: null,
+      mutedServerIds: [],
+      mutedProjectKeys: [],
     });
     watchProjectionStore.resetAccountState?.();
     setManualDashboard(false);
@@ -18350,6 +18368,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       : null,
     serverNamesById: liveActivityServerNamesById,
     terminalTombstones: pcStatusTerminalTombstonesRef.current,
+    mutedServerIds: globalTaskSnapshot.mutedServerIds,
+    mutedProjectKeys: globalTaskSnapshot.mutedProjectKeys,
   });
   const pcVoiceLocaleRef = useRef<string | undefined>(undefined);
   pcVoiceLocaleRef.current = i18n?.resolvedLanguage ?? i18n?.language;
@@ -18363,12 +18383,15 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     const targetPart = 'sessionName' in payload
       ? `${payload.serverId}|${payload.sessionName}|${payload.label}|${payload.isSub ? '1' : '0'}|${payload.state}`
       : 'no-target';
+    const countsPart = payload.taskCounts
+      ? `${payload.taskCounts.all}:${payload.taskCounts.attention}:${payload.taskCounts.working}:${payload.taskCounts.audit}:${payload.taskCounts.done}`
+      : 'no-counts';
     const tasksPart = Array.isArray(payload.activeTasks)
       ? payload.activeTasks
           .map((t) => `${t.serverId}:${t.stage}:${t.round}:${t.checklistImplemented}/${t.checklistAudited}/${t.checklistTotal}:${t.title}`)
           .join(',')
       : '';
-    return `${targetPart}##${tasksPart}`;
+    return `${targetPart}##${countsPart}##${tasksPart}`;
   };
 
   const syncPcVoiceTarget = useCallback((forceImmediate: boolean) => {
@@ -18454,6 +18477,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     syncPcVoiceTarget(false);
   }, [
     globalTaskSnapshot.allTasks,
+    globalTaskSnapshot.mutedProjectKeys,
+    globalTaskSnapshot.mutedServerIds,
     activeSession,
     auth,
     closedQuestions,
@@ -18739,6 +18764,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       servers: current.servers,
       latestBrainTexts: current.latestBrainTexts,
       stats: current.stats,
+      mutedServerIds: current.mutedServerIds,
+      mutedProjectKeys: current.mutedProjectKeys,
     });
     return () => {
       releaseStream();

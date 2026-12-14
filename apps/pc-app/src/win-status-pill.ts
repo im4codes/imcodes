@@ -7,9 +7,9 @@ import {
   formatPcAppStatusSnapshot,
   resolveNonOverlappingWinPillPosition,
   type PcAppDesktopStatusSnapshot,
-  type PcAppStatusDotKind,
   type PcAppStatusTickerPosition,
   type PcAppStatusTickerStore,
+  type PcAppTaskCounts,
   type PcAppWorkArea,
 } from './status-ticker-core.js';
 
@@ -110,8 +110,8 @@ function buildPillIconUrl(iconPath: string | null | undefined): string {
 
 /**
  * Build the self-contained data-URI UI for the Windows always-on-top compact status pill.
- * Renders all dynamic text exclusively via `textContent` (zero HTML injection / XSS risk)
- * and uses CSS / rAF horizontal marquee only when content exceeds the visible track.
+ * Renders the 5 #2-style cross-machine task count pills with tabular numeric counts updated
+ * exclusively via `textContent` (zero `innerHTML` / XSS risk) and zero scrolling marquee timers.
  */
 export function buildWinStatusPillDataUri(iconPath?: string | null): string {
   const imgUrl = buildPillIconUrl(iconPath);
@@ -128,16 +128,16 @@ export function buildWinStatusPillDataUri(iconPath?: string | null): string {
   }
   .pill {
     width: 100%; height: 100%;
-    display: flex; align-items: center; gap: 6px;
-    padding: 0 8px 0 9px;
+    display: flex; align-items: center; gap: 5px;
+    padding: 0 7px 0 8px;
     border-radius: 9999px;
-    background: rgba(15, 23, 42, 0.90);
+    background: rgba(15, 23, 42, 0.94);
     backdrop-filter: blur(12px);
     border: 1px solid rgba(148, 163, 184, 0.24);
     color: #f1f5f9;
   }
   .grip {
-    display: inline-flex; align-items: center; gap: 6px; flex-shrink: 0;
+    display: inline-flex; align-items: center; gap: 5px; flex-shrink: 0;
     -webkit-app-region: drag; cursor: grab;
   }
   .grip-dots {
@@ -145,37 +145,34 @@ export function buildWinStatusPillDataUri(iconPath?: string | null): string {
     color: rgba(148, 163, 184, 0.65);
   }
   .logo { width: 16px; height: 16px; border-radius: 4px; flex-shrink: 0; object-fit: cover; }
-  .dot { width: 7px; height: 7px; border-radius: 9999px; flex-shrink: 0; background: #34d399; }
-  .dot.blocked, .dot.error { background: #ef4444; }
-  .dot.decision, .dot.waiting { background: #f59e0b; }
-  .dot.rework { background: #fb923c; }
-  .dot.audit { background: #a78bfa; }
-  .dot.running { background: #22d3ee; }
-  .dot.passed { background: #34d399; }
-  .dot.queued, .dot.idle { background: #64748b; }
-  .badge {
-    display: none; align-items: center; justify-content: center;
-    min-width: 16px; height: 16px; padding: 0 4px;
-    border-radius: 9999px;
-    background: rgba(56, 189, 248, 0.20);
-    border: 1px solid rgba(56, 189, 248, 0.35);
-    color: #bae6fd; font-size: 10px; font-weight: 700; flex-shrink: 0;
-  }
-  .badge.visible { display: inline-flex; }
   .viewport {
     flex: 1 1 auto; min-width: 0; overflow: hidden;
-    height: 100%; display: flex; align-items: center;
-    -webkit-app-region: no-drag; cursor: pointer;
+    height: 100%; display: flex; align-items: center; justify-content: center;
+    gap: 4px; -webkit-app-region: no-drag; cursor: pointer;
   }
-  .viewport.static-mode .track {
-    display: block; width: 100%;
-    overflow: hidden; text-overflow: ellipsis;
-    transform: none !important;
+  .count-pill {
+    display: inline-flex; align-items: center; gap: 3px;
+    padding: 3px 6px; border-radius: 999px;
+    border: 1px solid rgba(255, 255, 255, 0.11);
+    background: #0f172a;
+    color: #cbd5e1;
+    font-size: 11px; line-height: 1; white-space: nowrap; flex-shrink: 0;
   }
-  .track {
-    display: inline-block; white-space: nowrap;
-    font-size: 11.5px; line-height: 16px; font-weight: 500;
-    color: #f8fafc; will-change: transform;
+  .count-icon {
+    display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0;
+  }
+  .count-pill[data-filter="all"] .count-icon { color: #94a3b8; }
+  .count-pill[data-filter="attention"] .count-icon { color: #94a3b8; }
+  .count-pill[data-filter="attention"].has-attention {
+    border-color: rgba(251, 191, 36, 0.45);
+  }
+  .count-pill[data-filter="attention"].has-attention .count-icon { color: #fbbf24; }
+  .count-pill[data-filter="working"] .count-icon { color: #38bdf8; }
+  .count-pill[data-filter="audit"] .count-icon { color: #c084fc; }
+  .count-pill[data-filter="done"] .count-icon { color: #34d399; }
+  .count-num {
+    font-size: 11px; font-weight: 700; color: #e2e8f0;
+    font-variant-numeric: tabular-nums;
   }
   .close-btn {
     width: 18px; height: 18px; border-radius: 9999px; border: 0; padding: 0;
@@ -192,31 +189,43 @@ export function buildWinStatusPillDataUri(iconPath?: string | null): string {
     <div id="grip" class="grip">
       <span class="grip-dots" aria-hidden="true">&#8942;&#8942;</span>
       <img class="logo" src="${imgUrl}" alt="" />
-      <span id="dot" class="dot idle"></span>
-      <span id="badge" class="badge"></span>
     </div>
     <div id="viewport" class="viewport">
-      <span id="track" class="track"></span>
+      <span id="pill-all" class="count-pill" data-filter="all">
+        <span class="count-icon" aria-hidden="true"><svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 2 2 7 12 12 22 7 12 2" fill="currentColor"/><polyline points="2 12 12 17 22 12"/><polyline points="2 17 12 22 22 17"/></svg></span>
+        <span id="num-all" class="count-num">0</span>
+      </span>
+      <span id="pill-attention" class="count-pill" data-filter="attention">
+        <span class="count-icon" aria-hidden="true"><svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0Z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg></span>
+        <span id="num-attention" class="count-num">0</span>
+      </span>
+      <span id="pill-working" class="count-pill" data-filter="working">
+        <span class="count-icon" aria-hidden="true"><svg width="11" height="11" viewBox="0 0 24 24" fill="currentColor"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg></span>
+        <span id="num-working" class="count-num">0</span>
+      </span>
+      <span id="pill-audit" class="count-pill" data-filter="audit">
+        <span class="count-icon" aria-hidden="true"><svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10Z"/><path d="m9 12 2 2 4-4"/></svg></span>
+        <span id="num-audit" class="count-num">0</span>
+      </span>
+      <span id="pill-done" class="count-pill" data-filter="done">
+        <span class="count-icon" aria-hidden="true"><svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="m9 12 2 2 4-4"/></svg></span>
+        <span id="num-done" class="count-num">0</span>
+      </span>
     </div>
     <button id="close-btn" class="close-btn" type="button">&times;</button>
   </div>
   <script>
     const ACTION_ORIGIN = ${JSON.stringify(WIN_STATUS_PILL_ACTION_ORIGIN)};
     const viewportEl = document.getElementById('viewport');
-    const trackEl = document.getElementById('track');
-    const dotEl = document.getElementById('dot');
-    const badgeEl = document.getElementById('badge');
+    const pillAttentionEl = document.getElementById('pill-attention');
+    const numAllEl = document.getElementById('num-all');
+    const numAttentionEl = document.getElementById('num-attention');
+    const numWorkingEl = document.getElementById('num-working');
+    const numAuditEl = document.getElementById('num-audit');
+    const numDoneEl = document.getElementById('num-done');
     const closeBtn = document.getElementById('close-btn');
     const pillEl = document.getElementById('pill');
 
-    let currentText = '';
-    let currentModeKey = '';
-    let allowScroll = false;
-    let rafId = null;
-    let lastTs = 0;
-    let offsetPx = 0;
-    let maxOffsetPx = 0;
-    let pauseMs = 0;
     let moveRafId = null;
     let pendingMoveCoords = null;
 
@@ -224,64 +233,6 @@ export function buildWinStatusPillDataUri(iconPath?: string | null): string {
       try {
         window.location.replace(ACTION_ORIGIN + pathAndQuery);
       } catch {}
-    }
-
-    function stopScroll() {
-      if (rafId !== null) {
-        cancelAnimationFrame(rafId);
-        rafId = null;
-      }
-      offsetPx = 0;
-      pauseMs = 0;
-      lastTs = 0;
-      trackEl.style.transform = 'translate3d(0px, 0, 0)';
-    }
-
-    function stepScroll(ts) {
-      if (!allowScroll || maxOffsetPx <= 0) {
-        stopScroll();
-        return;
-      }
-      if (lastTs === 0) lastTs = ts;
-      const dt = Math.min(80, Math.max(0, ts - lastTs));
-      lastTs = ts;
-      if (pauseMs > 0) {
-        pauseMs = Math.max(0, pauseMs - dt);
-      } else {
-        offsetPx += (dt * 34) / 1000;
-        if (offsetPx >= maxOffsetPx) {
-          offsetPx = 0;
-          pauseMs = 1400;
-        }
-        trackEl.style.transform = 'translate3d(' + (-offsetPx).toFixed(1) + 'px, 0, 0)';
-      }
-      rafId = requestAnimationFrame(stepScroll);
-    }
-
-    function refreshMarquee(resetOffset) {
-      if (!allowScroll) {
-        maxOffsetPx = 0;
-        stopScroll();
-        return;
-      }
-      const overflow = Math.ceil(trackEl.scrollWidth - viewportEl.clientWidth);
-      if (overflow <= 2) {
-        maxOffsetPx = 0;
-        stopScroll();
-        return;
-      }
-      maxOffsetPx = overflow + 18;
-      if (resetOffset || rafId === null) {
-        offsetPx = 0;
-        pauseMs = 1200;
-        lastTs = 0;
-        trackEl.style.transform = 'translate3d(0px, 0, 0)';
-      } else if (offsetPx > maxOffsetPx) {
-        offsetPx = maxOffsetPx;
-      }
-      if (rafId === null) {
-        rafId = requestAnimationFrame(stepScroll);
-      }
     }
 
     let dragState = null;
@@ -352,38 +303,28 @@ export function buildWinStatusPillDataUri(iconPath?: string | null): string {
       sendAction('/close');
     });
 
+    function toCountStr(n) {
+      return typeof n === 'number' && isFinite(n) && n >= 0 ? String(Math.floor(n)) : '0';
+    }
+
     window.__imcodesStatusPillUpdate = function (state) {
       if (!state || typeof state !== 'object') return;
-      const nextText = typeof state.text === 'string' ? state.text : '';
-      const nextModeKey = typeof state.modeKey === 'string' ? state.modeKey : '';
-      const nextAllowScroll = state.allowScroll !== false;
-      const modeChanged = nextModeKey !== currentModeKey || nextAllowScroll !== allowScroll;
-      const resetScroll = state.resetScroll === true || modeChanged;
-      const textChanged = nextText !== currentText;
-      currentText = nextText;
-      currentModeKey = nextModeKey;
-      allowScroll = nextAllowScroll;
-      viewportEl.className = allowScroll ? 'viewport' : 'viewport static-mode';
-      if (textChanged) {
-        trackEl.textContent = nextText;
-      }
+      const counts = state.counts && typeof state.counts === 'object' ? state.counts : {};
+      const attention = typeof counts.attention === 'number' && isFinite(counts.attention) && counts.attention > 0
+        ? Math.floor(counts.attention)
+        : 0;
+      numAllEl.textContent = toCountStr(counts.all);
+      numAttentionEl.textContent = String(attention);
+      numWorkingEl.textContent = toCountStr(counts.working);
+      numAuditEl.textContent = toCountStr(counts.audit);
+      numDoneEl.textContent = toCountStr(counts.done);
+      pillAttentionEl.className = attention > 0 ? 'count-pill has-attention' : 'count-pill';
       if (typeof state.tooltip === 'string') {
         pillEl.title = state.tooltip;
       }
       if (typeof state.closeLabel === 'string') {
         closeBtn.title = state.closeLabel;
         closeBtn.setAttribute('aria-label', state.closeLabel);
-      }
-      const badge = typeof state.badge === 'string' ? state.badge : '';
-      badgeEl.textContent = badge;
-      badgeEl.className = badge ? 'badge visible' : 'badge';
-      const dot = typeof state.dot === 'string' ? state.dot : 'idle';
-      dotEl.className = 'dot ' + dot;
-      if (!allowScroll) {
-        maxOffsetPx = 0;
-        stopScroll();
-      } else if (textChanged || modeChanged) {
-        requestAnimationFrame(function () { refreshMarquee(resetScroll); });
       }
     };
   </script>
@@ -393,13 +334,8 @@ export function buildWinStatusPillDataUri(iconPath?: string | null): string {
 }
 
 interface WinPillRenderPayload {
-  text: string;
-  modeKey: string;
-  allowScroll: boolean;
-  resetScroll: boolean;
+  counts: PcAppTaskCounts;
   tooltip: string;
-  badge: string;
-  dot: PcAppStatusDotKind;
   closeLabel: string;
 }
 
@@ -423,7 +359,6 @@ export function createPcAppWinStatusPill(
   let currentSnapshot: PcAppDesktopStatusSnapshot = { target: null, activeTasks: [] };
   let pendingPayload: WinPillRenderPayload | null = null;
   let lastPushedJson = '';
-  let lastModeKey = '';
 
   const persistState = (): void => {
     deps.store.save({
@@ -590,7 +525,6 @@ export function createPcAppWinStatusPill(
     win = null;
     pendingPayload = null;
     lastPushedJson = '';
-    lastModeKey = '';
     if (!activeWin || activeWin.isDestroyed?.()) return;
     try {
       activeWin.hide?.();
@@ -609,16 +543,9 @@ export function createPcAppWinStatusPill(
     const targetWin = ensureWindow();
     if (!targetWin) return;
     const formatted = formatPcAppStatusSnapshot(currentSnapshot, currentLocale);
-    const resetScroll = formatted.modeKey !== lastModeKey;
-    lastModeKey = formatted.modeKey;
     pushPayload(targetWin, {
-      text: formatted.tickerText,
-      modeKey: formatted.modeKey,
-      allowScroll: formatted.allowScroll,
-      resetScroll,
+      counts: formatted.taskCounts,
       tooltip: formatted.tooltipText,
-      badge: formatted.badgeText,
-      dot: formatted.dotKind,
       closeLabel: tPcApp(currentLocale, 'statusTicker.pill.closeTooltip'),
     });
   };
@@ -654,6 +581,7 @@ export function createPcAppWinStatusPill(
       currentSnapshot = {
         target: snapshot.target,
         activeTasks: Array.isArray(snapshot.activeTasks) ? snapshot.activeTasks : [],
+        ...(snapshot.taskCounts ? { taskCounts: snapshot.taskCounts } : {}),
       };
       if (!disposed && deps.platform === 'win32' && enabled) {
         render();

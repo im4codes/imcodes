@@ -3,6 +3,8 @@ import {
   MSG_COMMAND_FAILED,
 } from '@shared/ack-protocol.js';
 import {
+  classifyPcAppTaskBucket,
+  extractCleanMessagePreviewText,
   GLOBAL_VOICE_RECENT_MESSAGES_MAX,
   GLOBAL_VOICE_RECENT_MESSAGE_MAX_CHARS,
   GLOBAL_VOICE_SEND_ACK_TIMEOUT_MS,
@@ -17,6 +19,7 @@ import {
   type PcAppActiveTaskStage,
   type PcAppActiveTaskSummary,
   type PcAppActiveTargetIpcPayload,
+  type PcAppTaskCounts,
 } from '@shared/pc-voice-global.js';
 import { isGlobalTaskTerminalStatus, isNoAuditorSentinel, type GlobalTaskSummaryRow } from '@shared/global-task-mode.js';
 import { normalizeLiveActivityTaskState } from '@shared/live-activity.js';
@@ -31,6 +34,7 @@ import { sendSessionViaHttpOptionalScope, type SessionSendClient } from './sessi
 import type { WsClient } from './ws-client.js';
 import { requestActiveTimelineRefreshAfterUserAction } from './hooks/useTimeline.js';
 import type { SubSession } from './hooks/useSubSessions.js';
+import { brainKey } from './global-task-mode-store.js';
 import type { TaskPairConsoleSnapshotDetail } from './task-pair-panel-order.js';
 import type { SessionInfo } from './types.js';
 
@@ -55,9 +59,7 @@ export function mapSessionStateToGlobalVoiceState(
 }
 
 function compactPreviewMessageText(rawText: string): string {
-  const collapsed = rawText.replace(/\r\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
-  if (!collapsed) return '';
-  return truncateUnicodeSafe(collapsed, GLOBAL_VOICE_RECENT_MESSAGE_MAX_CHARS, '…');
+  return extractCleanMessagePreviewText(rawText, GLOBAL_VOICE_RECENT_MESSAGE_MAX_CHARS);
 }
 
 function isInlineQuestionClosed(
@@ -261,13 +263,20 @@ export interface BuildPcAppStatusActiveTasksParams {
   serverNamesById?: Readonly<Record<string, string | undefined>>;
   sessions?: readonly SessionInfo[];
   terminalTombstones?: Map<string, number>;
+  mutedServerIds?: ReadonlySet<string> | readonly string[];
+  mutedProjectKeys?: ReadonlySet<string> | readonly string[];
 }
 
 const MAX_TERMINAL_TOMBSTONES = 500;
 
-export function buildPcAppStatusActiveTasks(
+function toReadonlyStringSet(input?: ReadonlySet<string> | readonly string[]): ReadonlySet<string> {
+  if (!input) return new Set<string>();
+  return input instanceof Set ? input : new Set(input);
+}
+
+export function resolvePcAppStatusTasksAndCounts(
   params: BuildPcAppStatusActiveTasksParams,
-): PcAppActiveTaskSummary[] {
+): { activeTasks: PcAppActiveTaskSummary[]; taskCounts: PcAppTaskCounts } {
   const {
     globalTasks,
     localSnapshot,
@@ -277,13 +286,18 @@ export function buildPcAppStatusActiveTasks(
     serverNamesById,
     sessions = [],
     terminalTombstones,
+    mutedServerIds,
+    mutedProjectKeys,
   } = params;
 
+  const mutedServerSet = toReadonlyStringSet(mutedServerIds);
+  const mutedProjectSet = toReadonlyStringSet(mutedProjectKeys);
   const normalizedUserScope = (typeof userId === 'string' ? userId.trim() : '') || '_anon';
   const tombstoneKeyFor = (dedupKey: string): string => `${normalizedUserScope}\u0000${dedupKey}`;
 
   type MergedTaskEntry = {
     terminal: boolean;
+    countAsDone?: boolean;
     updatedAt: number;
     summary?: PcAppActiveTaskSummary;
   };
@@ -302,7 +316,12 @@ export function buildPcAppStatusActiveTasks(
         const prevTerm = terminalTombstones.get(tKey);
         if (prevTerm !== undefined) {
           if (next.updatedAt <= prevTerm) {
-            mergedByKey.set(dedupKey, { terminal: true, updatedAt: prevTerm });
+            const existing = mergedByKey.get(dedupKey);
+            mergedByKey.set(dedupKey, {
+              terminal: true,
+              countAsDone: existing?.terminal ? existing.countAsDone : false,
+              updatedAt: prevTerm,
+            });
             return;
           }
           terminalTombstones.delete(tKey);
@@ -316,7 +335,12 @@ export function buildPcAppStatusActiveTasks(
       || (next.updatedAt === prev.updatedAt && next.terminal === prev.terminal);
     if (!shouldReplace) return;
     if (next.terminal || !next.summary) {
-      mergedByKey.set(dedupKey, { terminal: true, updatedAt: next.updatedAt });
+      const nextCountAsDone = next.countAsDone !== false;
+      mergedByKey.set(dedupKey, {
+        terminal: true,
+        countAsDone: Boolean((prev?.terminal && prev.countAsDone) || nextCountAsDone),
+        updatedAt: next.updatedAt,
+      });
       return;
     }
     const prevSummary = prev && !prev.terminal ? prev.summary : undefined;
@@ -339,13 +363,15 @@ export function buildPcAppStatusActiveTasks(
     const status = typeof row.status === 'string' ? row.status.trim().toLowerCase() : '';
     const serverId = typeof row.serverId === 'string' ? row.serverId.trim() : '';
     if (!serverId) continue;
+    if (mutedServerSet.has(serverId)) continue;
+    if (row.brainSession && mutedProjectSet.has(brainKey(serverId, row.brainSession))) continue;
     const updatedAt = typeof row.updatedAt === 'number' && Number.isFinite(row.updatedAt) ? row.updatedAt : 0;
     if (
       row.isTerminal === true
       || isGlobalTaskTerminalStatus(status)
       || TASK_PAIR_TERMINAL_STATUSES.includes(status as TaskPairStatus)
     ) {
-      putEntry(`${serverId}\u0000${row.taskId}`, { terminal: true, updatedAt });
+      putEntry(`${serverId}\u0000${row.taskId}`, { terminal: true, countAsDone: true, updatedAt });
       continue;
     }
     const serverName = cleanTaskTickerField(
@@ -420,7 +446,12 @@ export function buildPcAppStatusActiveTasks(
     const authorityMatchesUser = !normalizedUserId
       || !rawAuthorityScope
       || rawAuthorityScope.startsWith(`${normalizedUserId}\u0000`);
-    if (normalizedSelectedServerId && snapServerId === normalizedSelectedServerId && authorityMatchesUser) {
+    if (
+      normalizedSelectedServerId
+      && snapServerId === normalizedSelectedServerId
+      && authorityMatchesUser
+      && !mutedServerSet.has(snapServerId)
+    ) {
       const snapServerName = cleanTaskTickerField(
         (snapServerId === selectedServerId ? localServerName : undefined)
         || serverNamesById?.[snapServerId]
@@ -445,12 +476,18 @@ export function buildPcAppStatusActiveTasks(
         const taskId = typeof task?.taskId === 'string' ? task.taskId.trim() : '';
         if (!taskId) continue;
         const pair = (task.pair && typeof task.pair === 'object' ? task.pair : {}) as Record<string, unknown>;
+        const taskBrainSession = (typeof pair.brainSession === 'string' ? pair.brainSession.trim() : '')
+          || (typeof task.brainSession === 'string' ? task.brainSession.trim() : '')
+          || scopeCoordinator;
+        if (taskBrainSession && mutedProjectSet.has(brainKey(snapServerId, taskBrainSession))) {
+          continue;
+        }
         const flags = Array.isArray(pair.flags) ? pair.flags.filter((f): f is string => typeof f === 'string') : [];
         const rawUpdatedAt = Number(pair.updatedAt ?? task.updatedAt ?? 0);
         const updatedAt = Number.isFinite(rawUpdatedAt) ? rawUpdatedAt : 0;
         const status = String(pair.status ?? task.status ?? '').trim().toLowerCase();
         if (isGlobalTaskTerminalStatus(status) || TASK_PAIR_TERMINAL_STATUSES.includes(status as TaskPairStatus)) {
-          putEntry(`${snapServerId}\u0000${taskId}`, { terminal: true, updatedAt });
+          putEntry(`${snapServerId}\u0000${taskId}`, { terminal: true, countAsDone: true, updatedAt });
           continue;
         }
         const rawChecklist = (pair.checklist && typeof pair.checklist === 'object'
@@ -538,17 +575,55 @@ export function buildPcAppStatusActiveTasks(
   }
 
   const activeEntries: PcAppActiveTaskSummary[] = [];
+  let attention = 0;
+  let working = 0;
+  let audit = 0;
+  let done = 0;
   for (const entry of mergedByKey.values()) {
-    if (!entry.terminal && entry.summary) {
-      activeEntries.push(entry.summary);
+    if (entry.terminal || !entry.summary) {
+      if (entry.terminal && entry.countAsDone !== false) {
+        done += 1;
+      }
+      continue;
     }
+    activeEntries.push(entry.summary);
+    const bucket = classifyPcAppTaskBucket({
+      isTerminal: false,
+      needsAttention: entry.summary.needsAttention,
+      status: entry.summary.status,
+      stage: entry.summary.stage,
+    });
+    if (bucket === 'attention') attention += 1;
+    else if (bucket === 'audit') audit += 1;
+    else working += 1;
   }
-  return activeEntries
-    .sort((a, b) =>
-      (a.priority - b.priority)
-      || (b.updatedAt - a.updatedAt)
-      || a.serverName.localeCompare(b.serverName)
-      || a.title.localeCompare(b.title));
+  const activeTasks = activeEntries.sort((a, b) =>
+    (a.priority - b.priority)
+    || (b.updatedAt - a.updatedAt)
+    || a.serverName.localeCompare(b.serverName)
+    || a.title.localeCompare(b.title));
+  return {
+    activeTasks,
+    taskCounts: {
+      all: attention + working + audit + done,
+      attention,
+      working,
+      audit,
+      done,
+    },
+  };
+}
+
+export function buildPcAppStatusActiveTasks(
+  params: BuildPcAppStatusActiveTasksParams,
+): PcAppActiveTaskSummary[] {
+  return resolvePcAppStatusTasksAndCounts(params).activeTasks;
+}
+
+export function computePcAppTaskCounts(
+  params: BuildPcAppStatusActiveTasksParams,
+): PcAppTaskCounts {
+  return resolvePcAppStatusTasksAndCounts(params).taskCounts;
 }
 
 export interface ResolvePcAppDesktopStatusPayloadParams extends ResolveGlobalVoiceActiveTargetParams {
@@ -557,6 +632,8 @@ export interface ResolvePcAppDesktopStatusPayloadParams extends ResolveGlobalVoi
   userId?: string | null;
   serverNamesById?: Readonly<Record<string, string | undefined>>;
   terminalTombstones?: Map<string, number>;
+  mutedServerIds?: ReadonlySet<string> | readonly string[];
+  mutedProjectKeys?: ReadonlySet<string> | readonly string[];
 }
 
 export function resolvePcAppDesktopStatusPayload(
@@ -564,7 +641,7 @@ export function resolvePcAppDesktopStatusPayload(
 ): PcAppActiveTargetIpcPayload {
   if (!params.authenticated) return null;
   const target = resolveGlobalVoiceActiveTarget(params);
-  const activeTasks = buildPcAppStatusActiveTasks({
+  const { activeTasks, taskCounts } = resolvePcAppStatusTasksAndCounts({
     globalTasks: params.globalTasks,
     localSnapshot: params.localSnapshot,
     selectedServerId: params.selectedServerId,
@@ -573,15 +650,18 @@ export function resolvePcAppDesktopStatusPayload(
     serverNamesById: params.serverNamesById,
     sessions: params.sessions,
     terminalTombstones: params.terminalTombstones,
+    mutedServerIds: params.mutedServerIds,
+    mutedProjectKeys: params.mutedProjectKeys,
   });
   if (target) {
     return {
       ...target,
       activeTasks,
+      taskCounts,
     };
   }
-  if (activeTasks.length > 0) {
-    return { activeTasks };
+  if (activeTasks.length > 0 || taskCounts.all > 0) {
+    return { activeTasks, taskCounts };
   }
   return null;
 }

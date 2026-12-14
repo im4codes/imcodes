@@ -4,6 +4,8 @@ import path from 'node:path';
 import { EventEmitter } from 'node:events';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
+  classifyPcAppTaskBucket as SHARED_CLASSIFY_BUCKET,
+  extractCleanMessagePreviewText as SHARED_EXTRACT_CLEAN,
   PC_APP_ACTIVE_TASK_STAGES as SHARED_STAGES,
   PC_APP_STATUS_ACTIVE_TASKS_MAX as SHARED_TASKS_MAX,
   PC_APP_STATUS_LABEL_MAX_CHARS as SHARED_LABEL_MAX,
@@ -14,16 +16,20 @@ import {
 import type { MenuItemOptionsLike } from '../src/menu.js';
 import { createPcAppGlobalVoice } from '../src/global-voice.js';
 import {
+  buildMacosTrayPillsCanvasScript,
   createPcAppMacosMenuBarTicker,
   type MacosTrayLike,
 } from '../src/macos-menu-bar-ticker.js';
 import {
   clampWinStatusPillPosition,
+  classifyPcAppTaskBucket,
   defaultWinStatusPillPosition,
+  extractCleanMessagePreviewText,
   formatPcAppStatusSnapshot,
   graphemeDisplayWidth,
   measureDisplayWidth,
   normalizePcAppActiveTasks,
+  normalizePcAppTaskCounts,
   PC_APP_ACTIVE_TASK_STAGES,
   PC_APP_STATUS_ACTIVE_TASKS_MAX,
   PC_APP_STATUS_LABEL_MAX_CHARS,
@@ -78,12 +84,21 @@ describe('PC App status ticker core, macOS Tray ticker, and Windows status pill'
     rmSync(tempDir, { recursive: true, force: true });
   });
 
-  it('matches shared/pc-voice-global.ts status ticker constants', () => {
+  it('matches shared/pc-voice-global.ts status ticker constants and helpers', () => {
     expect(PC_APP_ACTIVE_TASK_STAGES).toEqual(SHARED_STAGES);
     expect(PC_APP_STATUS_ACTIVE_TASKS_MAX).toBe(SHARED_TASKS_MAX);
     expect(PC_APP_STATUS_TITLE_MAX_CHARS).toBe(SHARED_TITLE_MAX);
     expect(PC_APP_STATUS_LABEL_MAX_CHARS).toBe(SHARED_LABEL_MAX);
     expect(PC_APP_STATUS_SERVER_NAME_MAX_CHARS).toBe(SHARED_SERVER_MAX);
+
+    const sampleText = '#1:(/home/k1/.imcodes/uploads/a.png) 请看 [CloudDoc: 部署手册.md | id=cdoc_1] 和 [main.ts](file:///Users/k1/repo/src/main.ts) https://im.codes/docs';
+    expect(extractCleanMessagePreviewText(sampleText)).toBe(SHARED_EXTRACT_CLEAN(sampleText));
+    expect(classifyPcAppTaskBucket({ status: 'in_audit', needsAttention: true })).toBe(
+      SHARED_CLASSIFY_BUCKET({ status: 'in_audit', needsAttention: true }),
+    );
+    expect(classifyPcAppTaskBucket({ status: 'awaiting_audit' })).toBe(
+      SHARED_CLASSIFY_BUCKET({ status: 'awaiting_audit' }),
+    );
   });
 
   it('normalizes activeTasks safely, filters terminal rows, strips raw tsk_ IDs, retains >200 cross-machine tasks without truncation, and sorts by priority', () => {
@@ -269,14 +284,18 @@ describe('PC App status ticker core, macOS Tray ticker, and Windows status pill'
     }
   });
 
-  it('drives macOS Tray scrolling, dropdown menu, mode switching, toggle persistence, and clean timer disposal', () => {
-    vi.useFakeTimers();
+  it('drives macOS Tray 5-pill Retina PNG rendering, caching, renderSeq race protection, dropdown menu, numeric fallback, and clean disposal without timers', async () => {
     const titles: string[] = [];
     const tooltips: string[] = [];
+    const images: unknown[] = [];
+    const executedScripts: string[] = [];
     const builtTemplates: MenuItemOptionsLike[][] = [];
     const createdTrays: Array<MacosTrayLike & { destroyed: boolean }> = [];
     const focusSpy = vi.fn();
     const toggleSpy = vi.fn();
+
+    let renderResolvers: Array<(val: unknown) => void> = [];
+    let autoResolve = false;
 
     const store = new PcAppStatusTickerStore(tempDir);
     const ticker = createPcAppMacosMenuBarTicker({
@@ -284,14 +303,23 @@ describe('PC App status ticker core, macOS Tray ticker, and Windows status pill'
       store,
       iconPath: path.join(tempDir, 'missing-icon.png'),
       getLocale: () => 'zh-CN',
-      maxCols: 24,
-      intervalMs: 200,
+      executeInRenderer: async (code) => {
+        executedScripts.push(code);
+        if (autoResolve) {
+          return `data:image/png;base64,img_${executedScripts.length}`;
+        }
+        return await new Promise((resolve) => {
+          renderResolvers.push(resolve);
+        });
+      },
+      nativeImageFromDataUrl: (dataUrl) => ({ kind: 'retina2x', dataUrl }),
       createTray: () => {
         const fake: MacosTrayLike & { destroyed: boolean } = {
           destroyed: false,
           setTitle: (title) => { titles.push(title); },
           setToolTip: (tip) => { tooltips.push(tip); },
           setContextMenu: () => {},
+          setImage: (img) => { images.push(img); },
           isDestroyed: () => fake.destroyed,
           destroy: () => { fake.destroyed = true; },
         };
@@ -308,9 +336,15 @@ describe('PC App status ticker core, macOS Tray ticker, and Windows status pill'
 
     ticker.start();
     expect(createdTrays).toHaveLength(1);
-    expect(titles[titles.length - 1]).toBe('IM.codes · 待命');
+    // Compact numeric fallback shown immediately before Retina PNG finishes
+    expect(titles[titles.length - 1]).toBe('0 · 0 · 0 · 0 · 0');
+    expect(executedScripts).toHaveLength(1);
+    // CSP-safe Canvas2D Path2D script without inline SVG data URI or eval/innerHTML
+    expect(executedScripts[0]).toContain('Path2D');
+    expect(executedScripts[0]).not.toContain('data:image/svg+xml');
+    expect(executedScripts[0]).not.toContain('innerHTML');
 
-    // Push 2 cross-machine tasks exceeding 24 cols -> menu updates and timer scrolls without splitting chars
+    // Race protection: newer snapshot arrives before first async render finishes -> stale render must be dropped
     ticker.setSnapshot({
       target: {
         serverId: 'srv-1',
@@ -319,7 +353,10 @@ describe('PC App status ticker core, macOS Tray ticker, and Windows status pill'
         label: 'Ag2',
         isSub: false,
         state: 'idle',
-        recentMessages: [{ role: 'assistant', text: 'Fallback msg' }],
+        recentMessages: [
+          { role: 'user', text: '#1:(/home/k1/.imcodes/uploads/a.png)' },
+          { role: 'assistant', text: 'Done! 查看 [notes.md](file:///Users/k1/notes.md)' },
+        ],
       },
       activeTasks: [
         makeTask({
@@ -336,26 +373,48 @@ describe('PC App status ticker core, macOS Tray ticker, and Windows status pill'
           serverName: 'mini',
           brainLabel: 'Cx1',
           title: '语音浮窗联调',
-          status: 'rework',
-          stage: 'rework',
+          status: 'blocked',
+          stage: 'blocked',
+          needsAttention: true,
           round: 2,
           checklistImplemented: 2,
           checklistTotal: 3,
         }),
       ],
+      taskCounts: { all: 53, attention: 1, working: 1, audit: 0, done: 51 },
     });
+    expect(titles[titles.length - 1]).toBe('53 · 1 · 1 · 0 · 51');
+    expect(executedScripts).toHaveLength(2);
+    expect(executedScripts[1]).toContain('#fbbf24');
+
+    // Dropdown shows active tasks AND cleaned recent messages (noise stripped)
     const latestMenu = builtTemplates[builtTemplates.length - 1]!;
     expect(latestMenu[0]?.label).toContain('活跃任务 (2)');
     expect(latestMenu[1]?.label).toContain('[k1-srv/Ag2] 修复CI回归任务');
-    expect(latestMenu[1]?.label).toContain('执行中 (3/4)');
+    expect(latestMenu.some((m) => m.id?.startsWith('tray:recent:') && m.label?.includes('Done! 查看 notes.md'))).toBe(true);
+    expect(latestMenu.some((m) => m.label?.includes('/home/k1'))).toBe(false);
     latestMenu[1]?.click?.();
     expect(focusSpy).toHaveBeenCalledTimes(1);
 
-    const beforeScrollLen = titles.length;
-    vi.advanceTimersByTime(2_000);
-    expect(titles.length).toBeGreaterThan(beforeScrollLen);
+    const flushMicrotasks = async (): Promise<void> => {
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    };
 
-    // Tasks finish (0 active) -> immediately switches to recent message mode
+    // Resolve stale render #1 first -> ignored cleanly
+    renderResolvers[0]!('data:image/png;base64,stale');
+    await flushMicrotasks();
+    expect(images).toHaveLength(0);
+
+    // Resolve latest render #2 -> applied and clears numeric title
+    renderResolvers[1]!('data:image/png;base64,fresh53');
+    await flushMicrotasks();
+    expect(images).toEqual([{ kind: 'retina2x', dataUrl: 'data:image/png;base64,fresh53' }]);
+    expect(titles[titles.length - 1]).toBe('');
+
+    // Same counts again -> cache hit, zero extra executeInRenderer calls
+    const scriptsBeforeCacheHit = executedScripts.length;
     ticker.setSnapshot({
       target: {
         serverId: 'srv-1',
@@ -367,7 +426,9 @@ describe('PC App status ticker core, macOS Tray ticker, and Windows status pill'
         recentMessages: [{ role: 'assistant', text: 'Done!' }],
       },
       activeTasks: [],
+      taskCounts: { all: 53, attention: 1, working: 1, audit: 0, done: 51 },
     });
+    expect(executedScripts).toHaveLength(scriptsBeforeCacheHit);
     expect(tooltips[tooltips.length - 1]).toContain('Done!');
 
     // Toggle off via dropdown menu -> destroys Tray & persists disabled
@@ -378,19 +439,62 @@ describe('PC App status ticker core, macOS Tray ticker, and Windows status pill'
     expect(store.load()?.enabled).toBe(false);
     expect(toggleSpy).toHaveBeenCalledWith(false);
 
-    // Toggle back on -> creates new Tray and renders current snapshot immediately, then scrolls 'Done!' into view
-    const titleStartIdx = titles.length;
+    // Toggle back on with failing renderer first, then did-finish-load triggers notifyMainWindowReady()
+    renderResolvers = [];
+    autoResolve = true;
     ticker.setEnabled(true);
     expect(createdTrays).toHaveLength(2);
-    expect(tooltips[tooltips.length - 1]).toContain('Done!');
-    vi.advanceTimersByTime(3_000);
-    expect(titles.slice(titleStartIdx).join('\n')).toContain('Done!');
+    expect(images).toHaveLength(2); // served immediately from LRU cache
+
+    ticker.setSnapshot({
+      target: null,
+      activeTasks: [],
+      taskCounts: { all: 10, attention: 0, working: 2, audit: 1, done: 7 },
+    });
+    await flushMicrotasks();
+    expect(images).toHaveLength(3);
 
     ticker.dispose();
     expect(createdTrays[1]?.destroyed).toBe(true);
-    const titleCountAtDispose = titles.length;
-    vi.advanceTimersByTime(2_000);
-    expect(titles.length).toBe(titleCountAtDispose);
+
+    // Fallback when executeInRenderer returns null -> keeps compact numeric title, notifyMainWindowReady retries
+    autoResolve = false;
+    let shouldFailRender = true;
+    const fallbackTitles: string[] = [];
+    const fallbackImages: unknown[] = [];
+    const fallbackTicker = createPcAppMacosMenuBarTicker({
+      platform: 'darwin',
+      store,
+      getLocale: () => 'en',
+      executeInRenderer: async () => (shouldFailRender ? null : 'data:image/png;base64,recovered'),
+      nativeImageFromDataUrl: (dataUrl) => ({ dataUrl }),
+      createTray: () => ({
+        setTitle: (t) => fallbackTitles.push(t),
+        setToolTip: () => {},
+        setContextMenu: () => {},
+        setImage: (img) => fallbackImages.push(img),
+        isDestroyed: () => false,
+        destroy: () => {},
+      }),
+      buildContextMenu: (tpl) => tpl,
+      onFocusMainWindow: () => {},
+    });
+    fallbackTicker.start();
+    fallbackTicker.setSnapshot({
+      target: null,
+      activeTasks: [],
+      taskCounts: { all: 53, attention: 0, working: 2, audit: 0, done: 51 },
+    });
+    await flushMicrotasks();
+    expect(fallbackTitles[fallbackTitles.length - 1]).toBe('53 · 0 · 2 · 0 · 51');
+    expect(fallbackImages).toHaveLength(0);
+
+    shouldFailRender = false;
+    fallbackTicker.notifyMainWindowReady();
+    await flushMicrotasks();
+    expect(fallbackImages).toEqual([{ dataUrl: 'data:image/png;base64,recovered' }]);
+    expect(fallbackTitles[fallbackTitles.length - 1]).toBe('');
+    fallbackTicker.dispose();
 
     // Non-darwin platforms never allocate a Tray
     const winSide = createPcAppMacosMenuBarTicker({
@@ -405,11 +509,21 @@ describe('PC App status ticker core, macOS Tray ticker, and Windows status pill'
     winSide.dispose();
   });
 
-  it('renders XSS-safe Windows status pill HTML and manages focus-free window, drag clamping, click-focus, and close toggle', async () => {
+  it('renders XSS-safe #2-styled 5-pill Windows status pill HTML and manages focus-free window, drag clamping, click-focus, and close toggle', async () => {
     const htmlDataUri = buildWinStatusPillDataUri(path.join(tempDir, 'missing.png'));
     const html = decodeURIComponent(htmlDataUri.replace('data:text/html;charset=utf-8,', ''));
     expect(html).toContain('textContent');
     expect(html).not.toContain('innerHTML');
+    expect(html).not.toContain('stepScroll');
+    expect(html).toContain('pill-all');
+    expect(html).toContain('pill-attention');
+    expect(html).toContain('pill-working');
+    expect(html).toContain('pill-audit');
+    expect(html).toContain('pill-done');
+    expect(html).toContain('#fbbf24');
+    expect(html).toContain('#38bdf8');
+    expect(html).toContain('#c084fc');
+    expect(html).toContain('#34d399');
 
     let workArea = { x: 0, y: 0, width: 1280, height: 720 };
     const createdWindows: Array<{
@@ -489,7 +603,7 @@ describe('PC App status ticker core, macOS Tray ticker, and Windows status pill'
     expect(opts.x).toBe(1280 - WIN_STATUS_PILL_WIDTH);
     expect(opts.y).toBe(720 - WIN_STATUS_PILL_HEIGHT);
 
-    // Updating tasks pushes sanitized JSON payload without recreating window
+    // Updating tasks pushes sanitized JSON payload with 5-pill counts without recreating window
     pill.setSnapshot({
       target: null,
       activeTasks: [
@@ -504,11 +618,12 @@ describe('PC App status ticker core, macOS Tray ticker, and Windows status pill'
           checklistTotal: 4,
         }),
       ],
+      taskCounts: { all: 53, attention: 0, working: 1, audit: 1, done: 51 },
     });
     expect(createdWindows).toHaveLength(1);
     const lastScript = win.scripts[win.scripts.length - 1]!;
-    expect(lastScript).toContain('<script>alert(1)</script>'); // passed as JSON string arg to textContent setter
-    expect(lastScript).toContain('"dot":"passed"');
+    expect(lastScript).toContain('<script>alert(1)</script>'); // passed as JSON string arg to textContent/tooltip
+    expect(lastScript).toContain('"counts":{"all":53,"attention":0,"working":1,"audit":1,"done":51}');
 
     // Click -> focus main window
     const focusNavEv = { preventDefault: vi.fn() };
@@ -580,9 +695,7 @@ describe('PC App status ticker core, macOS Tray ticker, and Windows status pill'
     expect(sanitizeTickerText(combiningEdge, 19).includes('\u0301')).toBe(false);
   });
 
-  it('exposes >15 long-titled tasks via clickable Tray submenu without dropping task 16+/21+ or stage/progress, keeps scroll across live updates, and runs zero timers in long idle mode', () => {
-    vi.useFakeTimers();
-    const titles: string[] = [];
+  it('exposes >15 long-titled tasks via clickable Tray submenu without dropping task 16+/21+ or stage/progress and runs zero timers in all modes', () => {
     const builtTemplates: MenuItemOptionsLike[][] = [];
     const focusSpy = vi.fn();
     const store = new PcAppStatusTickerStore(tempDir);
@@ -601,19 +714,18 @@ describe('PC App status ticker core, macOS Tray ticker, and Windows status pill'
     );
 
     const formatted = formatPcAppStatusSnapshot({ target: null, activeTasks: tasks }, 'zh-CN');
-    // All 22 tasks are present in tickerText (not clipped at 2000 chars) and each preserves its stage + progress
+    expect(formatted.allowScroll).toBe(false);
     expect(formatted.tickerText).toContain('host-alpha-node-21');
     expect(formatted.taskItems).toHaveLength(22);
     expect(formatted.taskItems.every((item) => item.label.includes('执行中 (2/3)'))).toBe(true);
+    expect(formatted.compactCountsText).toBe('22 · 0 · 22 · 0 · 0');
 
     const ticker = createPcAppMacosMenuBarTicker({
       platform: 'darwin',
       store,
       getLocale: () => 'zh-CN',
-      maxCols: 24,
-      intervalMs: 200,
       createTray: () => ({
-        setTitle: (title) => { titles.push(title); },
+        setTitle: () => {},
         setToolTip: () => {},
         setContextMenu: () => {},
         isDestroyed: () => false,
@@ -627,23 +739,6 @@ describe('PC App status ticker core, macOS Tray ticker, and Windows status pill'
     });
 
     ticker.start();
-    // Long idle text (> maxCols) stays static with zero scroll ticks
-    ticker.setSnapshot({
-      target: {
-        serverId: 'srv-idle',
-        serverName: 'very-long-idle-server-name',
-        sessionName: 'deck_idle_brain',
-        label: 'VeryLongIdleBrainSessionLabel',
-        isSub: false,
-        state: 'idle',
-        recentMessages: [],
-      },
-      activeTasks: [],
-    });
-    const idleCountBefore = titles.length;
-    vi.advanceTimersByTime(3_000);
-    expect(titles.length).toBe(idleCountBefore);
-
     // 22 tasks -> top 15 + clickable submenu for 16..22 preserving stage (2/3)
     ticker.setSnapshot({ target: null, activeTasks: tasks });
     const menu = builtTemplates[builtTemplates.length - 1]!;
@@ -654,18 +749,6 @@ describe('PC App status ticker core, macOS Tray ticker, and Windows status pill'
     expect(overflowMenu?.submenu?.[6]?.label).toContain('执行中 (2/3)');
     overflowMenu?.submenu?.[6]?.click?.();
     expect(focusSpy).toHaveBeenCalledTimes(1);
-
-    // Continuous 250ms live updates keep advancing scroll position instead of resetting to frame 0
-    vi.advanceTimersByTime(2_000);
-    const frameAfterInitialScroll = titles[titles.length - 1]!;
-    expect(frameAfterInitialScroll).not.toBe(titles.find((t) => t.startsWith('[22任务]')));
-
-    const updatedTasks = tasks.map((t, idx) =>
-      idx === 0 ? { ...t, checklistImplemented: 3 } : t,
-    );
-    ticker.setSnapshot({ target: null, activeTasks: updatedTasks });
-    const immediateAfterUpdate = titles[titles.length - 1]!;
-    expect(immediateAfterUpdate.startsWith('[22任务]')).toBe(false);
 
     ticker.dispose();
   });
@@ -737,14 +820,17 @@ describe('PC App status ticker core, macOS Tray ticker, and Windows status pill'
     pill.setAvoidRect(null);
     expect(bounds).toEqual({ x: 460, y: 650, width: WIN_STATUS_PILL_WIDTH, height: WIN_STATUS_PILL_HEIGHT });
 
-    // Idle mode passes allowScroll: false while tasks mode preserves resetScroll: false across live updates
+    // Static 5-pill counts update cleanly on every snapshot without marquee scrolling
     const idlePayload = scripts[scripts.length - 1]!;
-    expect(idlePayload).toContain('"allowScroll":false');
+    expect(idlePayload).toContain('"counts":{"all":0,"attention":0,"working":0,"audit":0,"done":0}');
     pill.setSnapshot({ target: null, activeTasks: [makeTask({ checklistImplemented: 1, checklistTotal: 4 })] });
-    expect(scripts[scripts.length - 1]).toContain('"allowScroll":true');
-    expect(scripts[scripts.length - 1]).toContain('"resetScroll":true');
-    pill.setSnapshot({ target: null, activeTasks: [makeTask({ checklistImplemented: 2, checklistTotal: 4 })] });
-    expect(scripts[scripts.length - 1]).toContain('"resetScroll":false');
+    expect(scripts[scripts.length - 1]).toContain('"counts":{"all":1,"attention":0,"working":1,"audit":0,"done":0}');
+    pill.setSnapshot({
+      target: null,
+      activeTasks: [makeTask({ checklistImplemented: 2, checklistTotal: 4 })],
+      taskCounts: { all: 53, attention: 0, working: 2, audit: 0, done: 51 },
+    });
+    expect(scripts[scripts.length - 1]).toContain('"counts":{"all":53,"attention":0,"working":2,"audit":0,"done":51}');
 
     pill.dispose();
   });
@@ -914,5 +1000,57 @@ describe('PC App status ticker core, macOS Tray ticker, and Windows status pill'
     const idleMenu = builtTemplates[builtTemplates.length - 1]!;
     expect(idleMenu.some((m) => m.id === 'tray:empty')).toBe(true);
     ticker.dispose();
+  });
+
+  it('normalizes explicit taskCounts with backward-compatible fallback for older payloads and cleans preview paths/links/entities', () => {
+    expect(normalizePcAppTaskCounts({
+      taskCounts: { all: 53, attention: 0, working: 2, audit: 0, done: 51 },
+      activeTasks: [],
+    })).toEqual({ all: 53, attention: 0, working: 2, audit: 0, done: 51 });
+
+    // Older Web payload omitting taskCounts falls back to classifying activeTasks cleanly
+    expect(normalizePcAppTaskCounts({
+      activeTasks: [
+        makeTask({ stage: 'blocked', needsAttention: true }),
+        makeTask({ stage: 'working', status: 'working' }),
+        makeTask({ stage: 'in_audit', status: 'in_audit' }),
+        makeTask({ stage: 'passed', status: 'passed' }),
+      ],
+    })).toEqual({ all: 4, attention: 1, working: 1, audit: 2, done: 0 });
+
+    expect(extractCleanMessagePreviewText('#1:(/home/k1/.imcodes/uploads/shot (1).png)')).toBe('');
+    expect(extractCleanMessagePreviewText('[/Users/k1/a.ts](file:///Users/k1/a.ts)')).toBe('');
+    expect(extractCleanMessagePreviewText('查看 [CloudDoc: 部署手册.md | id=cdoc_123] 和 [RemoteDesktop: mini | id=node_9] 中的 /tmp/build.log 与 C:\\Users\\k1\\test.txt')).toBe(
+      '查看 部署手册.md 和 mini 中的 与',
+    );
+    expect(extractCleanMessagePreviewText('> ### **已修复** `web/src/styles.css` 与 `apps/pc-app/src/main.ts` 问题，请查收 https://im.codes/run/1')).toBe(
+      '已修复 与 问题，请查收',
+    );
+
+    const formattedClean = formatPcAppStatusSnapshot({
+      target: {
+        serverId: 'srv-1',
+        serverName: 'k1-srv',
+        sessionName: 'deck_a_brain',
+        label: 'Brain',
+        isSub: false,
+        state: 'idle',
+        recentMessages: [
+          { role: 'user', text: '旧的干净消息' },
+          { role: 'user', text: '#1:(/home/k1/.imcodes/uploads/only.png)' },
+          { role: 'assistant', text: '`/Users/k1/only/path.ts`' },
+          { role: 'assistant', text: '完成 [report.md](file:///tmp/report.md) 汇总' },
+        ],
+      },
+      activeTasks: [],
+    }, 'en');
+    expect(formattedClean.recentItems).toEqual([
+      { role: 'user', text: '旧的干净消息' },
+      { role: 'assistant', text: '完成 report.md 汇总' },
+    ]);
+
+    const canvasScript = buildMacosTrayPillsCanvasScript({ all: 53, attention: 0, working: 2, audit: 0, done: 51 });
+    expect(canvasScript).toContain('"all":53');
+    expect(canvasScript).toContain('#94a3b8');
   });
 });

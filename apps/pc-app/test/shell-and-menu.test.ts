@@ -2545,6 +2545,7 @@ describe('PC App V1 shell lifecycle, server menu switcher, and sandboxed server 
     const statusSnapshotUpdates: Array<unknown> = [];
     let mainWin: ReturnType<typeof createFakeShellWindow> | null = null;
 
+    let didFinishLoadCount = 0;
     const shell = createPcAppShell({
       platform: 'darwin',
       appName: 'IM.codes',
@@ -2555,6 +2556,9 @@ describe('PC App V1 shell lifecycle, server menu switcher, and sandboxed server 
       },
       onDesktopStatusSnapshot: (snapshot) => {
         statusSnapshotUpdates.push(snapshot);
+      },
+      onMainWindowDidFinishLoad: () => {
+        didFinishLoadCount += 1;
       },
       createMainWindow: (opts) => {
         const win = createFakeShellWindow({ webPreferences: opts.webPreferences });
@@ -2695,6 +2699,26 @@ describe('PC App V1 shell lifecycle, server menu switcher, and sandboxed server 
     expect(statusSnapshotUpdates[statusSnapshotUpdates.length - 1]).toMatchObject({
       target: null,
       activeTasks: [{ serverName: 'mini', brainLabel: 'Cx1', title: 'macOS ticker build', stage: 'in_audit' }],
+      taskCounts: { all: 1, attention: 0, working: 0, audit: 1, done: 0 },
+    });
+
+    // Explicit taskCounts passes through cleanly and did-finish-load triggers callback
+    const beforeLoadCount = didFinishLoadCount;
+    mainWin!.webContentsEmitter.emit('did-finish-load');
+    expect(didFinishLoadCount).toBe(beforeLoadCount + 1);
+    expect(
+      await setTargetHandler(
+        { sender: mainWin!.webContents, senderFrame: trustedFrame },
+        {
+          activeTasks: [],
+          taskCounts: { all: 53, attention: 0, working: 2, audit: 0, done: 51 },
+        },
+      ),
+    ).toBe(true);
+    expect(statusSnapshotUpdates[statusSnapshotUpdates.length - 1]).toMatchObject({
+      target: null,
+      activeTasks: [],
+      taskCounts: { all: 53, attention: 0, working: 2, audit: 0, done: 51 },
     });
 
     // Platform menu parity: win32 exposes floating pill toggle, linux omits it cleanly

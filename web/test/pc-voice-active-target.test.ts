@@ -1,5 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { MSG_COMMAND_ACK, MSG_COMMAND_FAILED } from '@shared/ack-protocol.js';
+import { extractCleanMessagePreviewText } from '@shared/pc-voice-global.js';
+import type { GlobalTaskSummaryRow } from '@shared/global-task-mode.js';
 import type { TimelineEvent } from '../../src/shared/timeline/types.js';
 import { getPendingQuestionKey, type AskQuestionDisposition } from '../src/ask-question-dismiss.js';
 import type { SubSession } from '../src/hooks/useSubSessions.js';
@@ -19,6 +21,7 @@ vi.mock('../src/session-send-transport.js', async (importOriginal) => {
 
 import {
   buildPcAppStatusActiveTasks,
+  computePcAppTaskCounts,
   dispatchGlobalVoiceTextToActiveSession,
   extractGlobalVoiceRecentMessages,
   hasOpenInlineAskQuestion,
@@ -27,6 +30,7 @@ import {
   resolvePcAppDesktopStatusPayload,
   type GlobalVoiceWsClient,
 } from '../src/pc-voice-active-target.js';
+import { brainKey } from '../src/global-task-mode-store.js';
 import { isPcAppStatusTickerSupported } from '../src/native-platform.js';
 import { truncateUnicodeSafe } from '../../shared/pc-voice-global.js';
 import type { GlobalTaskSummaryRow } from '@shared/global-task-mode.js';
@@ -766,5 +770,219 @@ describe('pc-voice-active-target', () => {
     });
     expect(withFresh).toHaveLength(1);
     expect(withFresh[0]?.title).toBe('Local fallback active');
+  });
+
+  it('computes 5-item taskCounts matching GlobalTaskModeView with muted filtering, tombstone dedupe, and dashboard done-only sync', () => {
+    const rows: GlobalTaskSummaryRow[] = [
+      {
+        serverId: 'srv-1',
+        serverName: 'k1-srv',
+        serverOnline: true,
+        projectName: 'imcodes',
+        brainSession: 'deck_proj_brain',
+        brainLabel: 'Ag2',
+        taskId: 'tsk_attn',
+        title: 'Blocked Task',
+        status: 'working',
+        flags: ['blocked'],
+        round: 1,
+        checklist: { total: 2, implemented: 0, audited: 0 },
+        createdAt: 100,
+        updatedAt: 200,
+        isTerminal: false,
+        needsAttention: true,
+      },
+      {
+        serverId: 'srv-1',
+        serverName: 'k1-srv',
+        serverOnline: true,
+        projectName: 'imcodes',
+        brainSession: 'deck_proj_brain',
+        brainLabel: 'Ag2',
+        taskId: 'tsk_work',
+        title: 'Working Task',
+        status: 'working',
+        flags: [],
+        round: 1,
+        checklist: { total: 2, implemented: 1, audited: 0 },
+        createdAt: 100,
+        updatedAt: 200,
+        isTerminal: false,
+        needsAttention: false,
+      },
+      {
+        serverId: 'srv-1',
+        serverName: 'k1-srv',
+        serverOnline: true,
+        projectName: 'imcodes',
+        brainSession: 'deck_proj_brain',
+        brainLabel: 'Ag2',
+        taskId: 'tsk_audit',
+        title: 'Audit Task',
+        status: 'in_audit',
+        flags: [],
+        round: 1,
+        checklist: { total: 2, implemented: 2, audited: 1 },
+        createdAt: 100,
+        updatedAt: 200,
+        isTerminal: false,
+        needsAttention: false,
+      },
+      {
+        serverId: 'srv-1',
+        serverName: 'k1-srv',
+        serverOnline: true,
+        projectName: 'imcodes',
+        brainSession: 'deck_proj_brain',
+        brainLabel: 'Ag2',
+        taskId: 'tsk_done_1',
+        title: 'Done Task',
+        status: 'done',
+        flags: [],
+        round: 1,
+        checklist: { total: 2, implemented: 2, audited: 2 },
+        createdAt: 100,
+        updatedAt: 200,
+        isTerminal: true,
+        needsAttention: false,
+      },
+      {
+        serverId: 'srv-muted',
+        serverName: 'muted-srv',
+        serverOnline: true,
+        projectName: 'other',
+        brainSession: 'deck_other_brain',
+        brainLabel: 'Cx',
+        taskId: 'tsk_muted_srv',
+        title: 'Muted Server Task',
+        status: 'working',
+        flags: [],
+        round: 1,
+        checklist: { total: 1, implemented: 0, audited: 0 },
+        createdAt: 100,
+        updatedAt: 200,
+        isTerminal: false,
+        needsAttention: false,
+      },
+      {
+        serverId: 'srv-1',
+        serverName: 'k1-srv',
+        serverOnline: true,
+        projectName: 'muted-proj',
+        brainSession: 'deck_muted_brain',
+        brainLabel: 'Cx2',
+        taskId: 'tsk_muted_proj',
+        title: 'Muted Project Task',
+        status: 'done',
+        flags: [],
+        round: 1,
+        checklist: { total: 1, implemented: 1, audited: 1 },
+        createdAt: 100,
+        updatedAt: 200,
+        isTerminal: true,
+        needsAttention: false,
+      },
+    ];
+
+    const terminalTombstones = new Map<string, number>();
+    // Tombstone from rotated-out task must not inflate `done` count when a stale localSnapshot arrives
+    terminalTombstones.set('user-a\u0000srv-1\u0000tsk_aged_out', 50);
+
+    const counts = computePcAppTaskCounts({
+      globalTasks: rows,
+      localSnapshot: {
+        authoritative: true,
+        serverId: 'srv-1',
+        authorityScopeKey: 'user-a\u0000https://app.im.codes',
+        scopeKey: 'srv-1\u0000imcodes\u0000deck_proj_brain',
+        tasks: [
+          {
+            taskId: 'tsk_aged_out',
+            title: 'Stale rotated out',
+            updatedAt: 40,
+            pair: { status: 'working', updatedAt: 40 },
+          },
+          {
+            taskId: 'tsk_local_passed',
+            title: 'Local passed task',
+            updatedAt: 300,
+            pair: { status: 'passed', updatedAt: 300, checklist: { total: 2, implemented: 2, audited: 2 } },
+          },
+        ],
+      },
+      selectedServerId: 'srv-1',
+      userId: 'user-a',
+      sessions: [MAIN_SESSION],
+      terminalTombstones,
+      mutedServerIds: ['srv-muted'],
+      mutedProjectKeys: [brainKey('srv-1', 'deck_muted_brain')],
+    });
+    expect(counts).toEqual({ all: 5, attention: 1, working: 1, audit: 2, done: 1 });
+
+    // Dashboard still syncs taskCounts when only done tasks exist (0 active)
+    const dashDoneOnly = resolvePcAppDesktopStatusPayload({
+      authenticated: true,
+      selectedServerId: 'srv-1',
+      serverName: 'k1-srv',
+      manualDashboard: true,
+      activeSession: null,
+      focusedSubId: null,
+      openSubIds: new Set(),
+      sessions: [MAIN_SESSION],
+      subSessions: [],
+      pendingQuestions: [],
+      getTimelineEvents: () => [],
+      globalTasks: [rows[3]!],
+    });
+    expect(dashDoneOnly).toEqual({
+      activeTasks: [],
+      taskCounts: { all: 1, attention: 0, working: 0, audit: 0, done: 1 },
+    });
+  });
+
+  it('strips paths, attachment tokens, CloudDoc/RemoteDesktop tags, links, and markdown noise from recentMessages previews', () => {
+    const events: TimelineEvent[] = [
+      {
+        eventId: 'e1',
+        sessionId: 'deck_proj_brain',
+        type: 'user.message',
+        ts: 1,
+        seq: 1,
+        epoch: 1,
+        source: 'daemon',
+        confidence: 'high',
+        payload: { text: 'Earlier clean message (with `<VirtualizedView` mention and normal text)' },
+      },
+      {
+        eventId: 'e2',
+        sessionId: 'deck_proj_brain',
+        type: 'user.message',
+        ts: 2,
+        seq: 2,
+        epoch: 1,
+        source: 'daemon',
+        confidence: 'high',
+        payload: { text: '#1:(/home/k1/.imcodes/uploads/2026/image (1).png)' },
+      },
+      {
+        eventId: 'e3',
+        sessionId: 'deck_proj_brain',
+        type: 'assistant.text',
+        ts: 3,
+        seq: 3,
+        epoch: 1,
+        source: 'daemon',
+        confidence: 'high',
+        payload: {
+          text: '> ### **已处理** [CloudDoc: 部署清单.md | id=cdoc_99] 与 [RemoteDesktop: Win10 | id=node_7] 和 [styles.css](file:///Users/k1/codedeck/web/src/styles.css) 以及 C:\\Users\\k1\\test.log https://example.com/a',
+        },
+      },
+    ];
+    const msgs = extractGlobalVoiceRecentMessages(events, 5);
+    expect(msgs).toHaveLength(2);
+    expect(msgs[0]?.text).toBe('Earlier clean message (with <VirtualizedView mention and normal text)');
+    expect(msgs[1]?.text).toBe('已处理 部署清单.md 与 Win10 和 styles.css 以及');
+    expect(extractCleanMessagePreviewText('`src/agent/providers/codebuddy.ts`')).toBe('');
+    expect(extractCleanMessagePreviewText('5h/7d quota & CI/CD')).toBe('5h/7d quota & CI/CD');
   });
 });

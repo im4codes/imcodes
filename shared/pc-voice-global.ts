@@ -27,6 +27,14 @@ export const PC_APP_ACTIVE_TASK_STAGES = [
 
 export type PcAppActiveTaskStage = (typeof PC_APP_ACTIVE_TASK_STAGES)[number];
 
+export interface PcAppTaskCounts {
+  all: number;
+  attention: number;
+  working: number;
+  audit: number;
+  done: number;
+}
+
 export interface PcAppActiveTaskSummary {
   serverId: string;
   serverName: string;
@@ -164,16 +172,211 @@ export interface GlobalVoiceActiveTarget {
 
 export interface PcAppDesktopStatusPayload extends GlobalVoiceActiveTarget {
   activeTasks?: PcAppActiveTaskSummary[];
+  taskCounts?: PcAppTaskCounts;
 }
 
 export interface PcAppDesktopStatusOnlyPayload {
   activeTasks: PcAppActiveTaskSummary[];
+  taskCounts?: PcAppTaskCounts;
 }
 
 export type PcAppActiveTargetIpcPayload =
   | PcAppDesktopStatusPayload
   | PcAppDesktopStatusOnlyPayload
   | null;
+
+export function classifyPcAppTaskBucket(task: {
+  isTerminal?: boolean;
+  needsAttention?: boolean;
+  status?: string;
+  stage?: string;
+}): 'attention' | 'audit' | 'working' | 'done' {
+  if (task.isTerminal) return 'done';
+  const status = (task.status ?? '').trim().toLowerCase();
+  const stage = (task.stage ?? '').trim().toLowerCase();
+  if (
+    task.needsAttention
+    || status === 'awaiting_brain_decision'
+    || status === 'blocked'
+    || stage === 'awaiting_brain_decision'
+    || stage === 'blocked'
+  ) {
+    return 'attention';
+  }
+  if (
+    status === 'in_audit'
+    || status === 'awaiting_audit'
+    || status === 'passed'
+    || stage === 'in_audit'
+    || stage === 'passed'
+  ) {
+    return 'audit';
+  }
+  return 'working';
+}
+
+const PREVIEW_SYSTEM_ROOTS =
+  'home|Users|tmp|var|opt|etc|usr|mnt|srv|root|Applications|Library|System|private|Volumes|proc|dev|run|bin|sbin|lib';
+const PREVIEW_FILE_EXTS =
+  'ts|tsx|js|jsx|mjs|cjs|css|scss|less|html|htm|json|md|txt|log|yml|yaml|toml|ini|conf|cfg|env|rs|py|go|sh|bash|zsh|swift|kt|java|c|cpp|h|hpp|cs|rb|php|sql|sqlite|db|lock|png|jpg|jpeg|gif|webp|svg|pdf|doc|docx|xls|xlsx|ppt|pptx|csv|zip|tar|gz|dmg|exe|msi|asar|node';
+const PREVIEW_URL_RE = /\b(?:https?|file):\/\/[^\s)\]>'"`]+/gi;
+const PREVIEW_WINDOWS_PATH_RE =
+  /(^|[\s(["'`:=<>])(?:[A-Za-z]:[\\/]|\\\\[^\s\\]+[\\/])[^\s"'`)\],;!?<>]+/g;
+const PREVIEW_UNIX_ROOT_OR_REL_PATH_RE = new RegExp(
+  `(^|[\\s(["'\`:=<>])(?:~\\/|\\.{1,2}\\/|\\/(?:${PREVIEW_SYSTEM_ROOTS})(?:\\/[^\\s"'\`)\\],;!?<>]*|$))`,
+  'g',
+);
+const PREVIEW_DEEP_UNIX_PATH_RE = /(^|[\s(["'`:=<>])\/(?:[A-Za-z0-9._~-]+\/){2,}[A-Za-z0-9._~-]+/g;
+const PREVIEW_EXT_SEGMENT_PATH_RE = new RegExp(
+  `(^|[\\s(["'\`:=<>])(?:\\/?[A-Za-z0-9._~-]+\\/)+[A-Za-z0-9._~-]+\\.(?:${PREVIEW_FILE_EXTS})(?=[\\s)\\]"'\`,.:;!?<>]|$)`,
+  'gi',
+);
+const PREVIEW_ENTITY_BADGE_RE = /\[(?:CloudDoc|RemoteDesktop):\s*([^\]|]+?)\s*\|\s*id=[^\]]+\]/gi;
+
+function isPurePathOrUrlToken(value: string): boolean {
+  const s = value.trim().replace(/^[`'"]+|[`'"]+$/g, '');
+  if (!s) return true;
+  if (/^(?:https?|file):\/\//i.test(s)) return true;
+  if (/^(?:[A-Za-z]:[\\/]|\\\\)/.test(s)) return true;
+  if (/^(?:~\/|\.{1,2}\/)/.test(s)) return true;
+  if (new RegExp(`^\\/(?:${PREVIEW_SYSTEM_ROOTS})(?:\\/|$)`).test(s)) return true;
+  if (/^\/(?:[A-Za-z0-9._~-]+\/){2,}[A-Za-z0-9._~-]+$/.test(s)) return true;
+  if (new RegExp(`^(?:\\/?[A-Za-z0-9._~-]+\\/)+[A-Za-z0-9._~-]+\\.(?:${PREVIEW_FILE_EXTS})$`, 'i').test(s)) {
+    return true;
+  }
+  return false;
+}
+
+function stripAttachmentMarkersLinear(text: string): string {
+  let out = '';
+  let i = 0;
+  while (i < text.length) {
+    if (text.charCodeAt(i) === 35 /* # */) {
+      let j = i + 1;
+      while (j < text.length && text.charCodeAt(j) >= 48 && text.charCodeAt(j) <= 57) {
+        j += 1;
+      }
+      if (j > i + 1 && j + 1 < text.length && text.charCodeAt(j) === 58 /* : */ && text.charCodeAt(j + 1) === 40 /* ( */) {
+        let depth = 1;
+        let k = j + 2;
+        while (k < text.length && depth > 0) {
+          const ch = text.charCodeAt(k);
+          if (ch === 10 /* \n */) break;
+          if (ch === 40) depth += 1;
+          else if (ch === 41) depth -= 1;
+          k += 1;
+        }
+        if (depth === 0) {
+          out += ' ';
+          i = k;
+          continue;
+        }
+      }
+    }
+    out += text[i]!;
+    i += 1;
+  }
+  return out;
+}
+
+function unwrapMarkdownLinksLinear(text: string): string {
+  let out = '';
+  let i = 0;
+  while (i < text.length) {
+    const isImage = text[i] === '!' && text[i + 1] === '[';
+    const labelOpen = isImage ? i + 1 : (text[i] === '[' ? i : -1);
+    if (labelOpen !== -1) {
+      const labelClose = text.indexOf(']', labelOpen + 1);
+      const newlineBeforeClose = labelClose !== -1 ? text.indexOf('\n', labelOpen + 1) : -1;
+      if (
+        labelClose !== -1
+        && (newlineBeforeClose === -1 || newlineBeforeClose > labelClose)
+        && text[labelClose + 1] === '('
+      ) {
+        let depth = 1;
+        let destEnd = labelClose + 2;
+        while (destEnd < text.length && depth > 0) {
+          const ch = text.charCodeAt(destEnd);
+          if (ch === 10) break;
+          if (ch === 40) depth += 1;
+          else if (ch === 41) depth -= 1;
+          destEnd += 1;
+        }
+        if (depth === 0) {
+          const label = text.slice(labelOpen + 1, labelClose).trim();
+          const destRaw = text.slice(labelClose + 2, destEnd - 1).trim();
+          const dest = destRaw.startsWith('<') && destRaw.endsWith('>')
+            ? destRaw.slice(1, -1).trim()
+            : destRaw;
+          const isPathOrUrlDest =
+            /^(?:https?:\/\/|file:\/\/|\/|~\/|\.{1,2}\/|[A-Za-z]:[\\/]|\\\\)/i.test(dest);
+          if (isImage) {
+            out += ' ';
+            i = destEnd;
+            continue;
+          }
+          if (isPathOrUrlDest) {
+            out += isPurePathOrUrlToken(label) ? ' ' : ` ${label} `;
+            i = destEnd;
+            continue;
+          }
+        }
+      }
+    }
+    out += text[i]!;
+    i += 1;
+  }
+  return out;
+}
+
+/**
+ * Strip attachment markers (`#1:(/path...)`), Markdown file/web links, CloudDoc/RemoteDesktop
+ * metadata wrappers, bare file paths/URLs, and inline Markdown noise for desktop preview labels.
+ */
+export function extractCleanMessagePreviewText(
+  rawText: string,
+  maxChars = GLOBAL_VOICE_RECENT_MESSAGE_MAX_CHARS,
+): string {
+  if (typeof rawText !== 'string') return '';
+  let text = stripLoneSurrogates(rawText)
+    .replace(/\r\n/g, '\n')
+    .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, ' ');
+  if (!text.trim()) return '';
+
+  text = stripAttachmentMarkersLinear(text);
+  text = text.replace(PREVIEW_ENTITY_BADGE_RE, (_m, name: string) => (
+    isPurePathOrUrlToken(name) ? ' ' : ` ${name.trim()} `
+  ));
+  text = unwrapMarkdownLinksLinear(text);
+  text = text.replace(PREVIEW_URL_RE, ' ');
+
+  text = text
+    .split('\n')
+    .map((line) => {
+      const trimmed = line.trimStart();
+      if (/^```/.test(trimmed)) return '';
+      return trimmed
+        .replace(/^(?:>+\s*)+/, '')
+        .replace(/^#{1,6}\s+/, '');
+    })
+    .join('\n');
+
+  text = text
+    .replace(/`+/g, '')
+    .replace(/\*\*|__|~~/g, '');
+
+  text = text
+    .replace(PREVIEW_WINDOWS_PATH_RE, '$1 ')
+    .replace(PREVIEW_UNIX_ROOT_OR_REL_PATH_RE, '$1 ')
+    .replace(PREVIEW_DEEP_UNIX_PATH_RE, '$1 ')
+    .replace(PREVIEW_EXT_SEGMENT_PATH_RE, '$1 ');
+
+  const collapsed = text.replace(/\s+/g, ' ').trim();
+  if (!collapsed || /^[,.:;!?()[\]{}<>\-_/\\|`~*#]+$/.test(collapsed)) {
+    return '';
+  }
+  return truncateUnicodeSafe(collapsed, maxChars, '…');
+}
 
 export interface GlobalVoiceSendRequest {
   requestId: string;

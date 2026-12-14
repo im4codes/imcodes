@@ -132,6 +132,7 @@ export async function startPcApp(): Promise<void> {
 
   let globalVoice: PcAppGlobalVoiceController | null = null;
   let statusTicker: (PcAppMacosMenuBarTickerController | PcAppWinStatusPillController) | null = null;
+  let macosTicker: PcAppMacosMenuBarTickerController | null = null;
   let winStatusPill: PcAppWinStatusPillController | null = null;
   const statusTickerStore = new PcAppStatusTickerStore(app.getPath('userData'));
   const voiceHud = createPcAppVoiceHud({
@@ -198,6 +199,9 @@ export async function startPcApp(): Promise<void> {
     },
     onDesktopStatusSnapshot: (snapshot) => {
       statusTicker?.setSnapshot(snapshot);
+    },
+    onMainWindowDidFinishLoad: () => {
+      macosTicker?.notifyMainWindowReady();
     },
     onMainWindowClosed: () => {
       if (process.platform === 'win32') {
@@ -278,13 +282,24 @@ export async function startPcApp(): Promise<void> {
   voiceHud.setLocale(pcShell.getLocale());
 
   if (process.platform === 'darwin') {
-    statusTicker = createPcAppMacosMenuBarTicker({
+    macosTicker = createPcAppMacosMenuBarTicker({
       platform: process.platform,
       store: statusTickerStore,
       iconPath: runtimeIconPath ?? null,
       getLocale: () => pcShell.getLocale(),
       createTray: (icon) => new Tray(createTrayIconImage(icon ?? undefined)),
       buildContextMenu: (template) => Menu.buildFromTemplate(template as MenuItemConstructorOptions[]),
+      executeInRenderer: async (code) => {
+        const win = pcShell.getMainWindow();
+        if (!win || win.isDestroyed()) return null;
+        return win.webContents.executeJavaScript?.(code);
+      },
+      nativeImageFromDataUrl: (dataUrl) => {
+        const commaIdx = dataUrl.indexOf(',');
+        const base64 = commaIdx >= 0 ? dataUrl.slice(commaIdx + 1) : '';
+        if (!base64) return null;
+        return nativeImage.createFromBuffer(Buffer.from(base64, 'base64'), { scaleFactor: 2 });
+      },
       onFocusMainWindow: () => {
         void pcShell.focusWindow().catch((err) => {
           console.error('[pc-app status-ticker] focusWindow failed:', err);
@@ -292,6 +307,7 @@ export async function startPcApp(): Promise<void> {
       },
       onEnabledChanged: () => pcShell.rebuildMenu(),
     });
+    statusTicker = macosTicker;
   } else if (process.platform === 'win32') {
     winStatusPill = createPcAppWinStatusPill({
       platform: process.platform,

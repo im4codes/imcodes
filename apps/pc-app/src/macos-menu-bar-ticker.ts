@@ -2,19 +2,18 @@ import { normalizePcAppLocale, tPcApp } from './i18n.js';
 import type { MenuItemOptionsLike } from './menu.js';
 import {
   formatPcAppStatusSnapshot,
-  PC_APP_STATUS_TICKER_DEFAULT_COLS,
-  PC_APP_STATUS_TICKER_INTERVAL_MS,
   sanitizeTickerText,
-  TickerScroller,
   type PcAppDesktopStatusSnapshot,
   type PcAppFormattedStatus,
   type PcAppStatusTickerStore,
+  type PcAppTaskCounts,
 } from './status-ticker-core.js';
 
 export interface MacosTrayLike {
   setTitle(title: string, options?: { fontType?: 'monospaced' | 'monospacedDigit' | 'default' }): void;
   setToolTip(toolTip: string): void;
   setContextMenu(menu: unknown): void;
+  setImage?(image: unknown): void;
   isDestroyed?(): boolean;
   destroy(): void;
 }
@@ -26,10 +25,10 @@ export interface PcAppMacosMenuBarTickerDeps {
   getLocale: () => string;
   createTray: (iconPath: string | null) => MacosTrayLike | null;
   buildContextMenu: (template: MenuItemOptionsLike[]) => unknown;
+  executeInRenderer?: (code: string) => Promise<unknown>;
+  nativeImageFromDataUrl?: (dataUrl: string) => unknown;
   onFocusMainWindow: () => void;
   onEnabledChanged?: (enabled: boolean) => void;
-  maxCols?: number;
-  intervalMs?: number;
 }
 
 export interface PcAppMacosMenuBarTickerController {
@@ -38,11 +37,113 @@ export interface PcAppMacosMenuBarTickerController {
   setEnabled(enabled: boolean): void;
   setSnapshot(snapshot: PcAppDesktopStatusSnapshot): void;
   setLocale(locale: string): void;
+  notifyMainWindowReady(): void;
   dispose(): void;
 }
 
 const MAX_TRAY_MENU_TASKS = 15;
 const MAX_TRAY_SUBMENU_PAGE_SIZE = 15;
+const MAX_TRAY_IMAGE_CACHE_ENTRIES = 64;
+const MACOS_TRAY_PILL_HEIGHT_PT = 22;
+
+function taskCountsCacheKey(counts: PcAppTaskCounts): string {
+  return `${counts.all}:${counts.attention}:${counts.working}:${counts.audit}:${counts.done}`;
+}
+
+/**
+ * Build a CSP-safe Canvas2D + Path2D script executed in the renderer to produce a
+ * 22pt (@2x = 44px) PNG data URL showing the 5 #2-style cross-machine task count pills.
+ */
+export function buildMacosTrayPillsCanvasScript(counts: PcAppTaskCounts): string {
+  const payload = JSON.stringify({
+    all: Math.max(0, Math.floor(counts.all)),
+    attention: Math.max(0, Math.floor(counts.attention)),
+    working: Math.max(0, Math.floor(counts.working)),
+    audit: Math.max(0, Math.floor(counts.audit)),
+    done: Math.max(0, Math.floor(counts.done)),
+  });
+  return `(() => {
+    const counts = ${payload};
+    const pills = [
+      { kind: 'all', count: String(counts.all), color: '#94a3b8', alert: false },
+      { kind: 'attention', count: String(counts.attention), color: counts.attention > 0 ? '#fbbf24' : '#94a3b8', alert: counts.attention > 0 },
+      { kind: 'working', count: String(counts.working), color: '#38bdf8', alert: false },
+      { kind: 'audit', count: String(counts.audit), color: '#c084fc', alert: false },
+      { kind: 'done', count: String(counts.done), color: '#34d399', alert: false },
+    ];
+    const scale = 2;
+    const totalH = ${MACOS_TRAY_PILL_HEIGHT_PT};
+    const pillH = 18;
+    const pillY = (totalH - pillH) / 2;
+    const padX = 5.5;
+    const iconSize = 10.5;
+    const iconGap = 3;
+    const pillGap = 3.5;
+    const canvas = document.createElement('canvas');
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return null;
+    const font = '600 10.5px -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif';
+    ctx.font = font;
+    const widths = pills.map((p) => {
+      const textW = Math.ceil(ctx.measureText(p.count).width);
+      return Math.ceil(padX * 2 + iconSize + iconGap + textW);
+    });
+    const totalW = Math.max(1, Math.ceil(widths.reduce((a, b) => a + b, 0) + pillGap * (pills.length - 1)));
+    canvas.width = totalW * scale;
+    canvas.height = totalH * scale;
+    ctx.scale(scale, scale);
+    ctx.font = font;
+    ctx.textBaseline = 'middle';
+    const roundRectPath = (x, y, w, h, r) => {
+      const p = new Path2D();
+      p.roundRect(x, y, w, h, r);
+      return p;
+    };
+    const drawIcon = (kind, x, y, size, color) => {
+      ctx.save();
+      ctx.translate(x, y);
+      ctx.scale(size / 24, size / 24);
+      ctx.strokeStyle = color;
+      ctx.fillStyle = color;
+      ctx.lineWidth = 2.1;
+      ctx.lineCap = 'round';
+      ctx.lineJoin = 'round';
+      if (kind === 'all') {
+        ctx.fill(new Path2D('M12 2 L2 7 L12 12 L22 7 Z'));
+        ctx.stroke(new Path2D('M2 12 L12 17 L22 12'));
+        ctx.stroke(new Path2D('M2 17 L12 22 L22 17'));
+      } else if (kind === 'attention') {
+        ctx.stroke(new Path2D('M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0Z'));
+        ctx.stroke(new Path2D('M12 9 V13 M12 17 H12.01'));
+      } else if (kind === 'working') {
+        ctx.fill(new Path2D('M13 2 3 14 12 14 11 22 21 10 12 10 13 2 Z'));
+      } else if (kind === 'audit') {
+        ctx.stroke(new Path2D('M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10Z'));
+        ctx.stroke(new Path2D('m9 12 2 2 4-4'));
+      } else if (kind === 'done') {
+        ctx.stroke(new Path2D('M12 3a9 9 0 1 0 0 18a9 9 0 1 0 0-18Z'));
+        ctx.stroke(new Path2D('m9 12 2 2 4-4'));
+      }
+      ctx.restore();
+    };
+    let cursorX = 0;
+    for (let i = 0; i < pills.length; i += 1) {
+      const p = pills[i];
+      const w = widths[i];
+      const bg = roundRectPath(cursorX + 0.5, pillY + 0.5, w - 1, pillH - 1, (pillH - 1) / 2);
+      ctx.fillStyle = p.alert ? 'rgba(15, 23, 42, 0.96)' : 'rgba(15, 23, 42, 0.9)';
+      ctx.fill(bg);
+      ctx.lineWidth = 1;
+      ctx.strokeStyle = p.alert ? 'rgba(251, 191, 36, 0.5)' : 'rgba(255, 255, 255, 0.16)';
+      ctx.stroke(bg);
+      drawIcon(p.kind, cursorX + padX, pillY + (pillH - iconSize) / 2, iconSize, p.color);
+      ctx.fillStyle = p.alert ? '#fef3c7' : '#e2e8f0';
+      ctx.fillText(p.count, cursorX + padX + iconSize + iconGap, pillY + pillH / 2 + 0.5);
+      cursorX += w + pillGap;
+    }
+    return canvas.toDataURL('image/png');
+  })();`;
+}
 
 function menuSignature(items: MenuItemOptionsLike[]): string {
   return JSON.stringify(
@@ -58,34 +159,28 @@ function menuSignature(items: MenuItemOptionsLike[]): string {
 }
 
 /**
- * macOS (`darwin`) menu bar status ticker driven by an Electron `Tray` item
- * (`tray.setTitle(..., { fontType: 'monospacedDigit' })`) with notch-safe fixed
- * column scrolling and full cross-machine task / recent message dropdown.
+ * macOS (`darwin`) menu bar status indicator driven by an Electron `Tray` item:
+ * renders the 5 #2-style cross-machine task count pills as a crisp `@2x` Retina PNG
+ * (with static compact numeric `tray.setTitle` fallback) and exposes a full
+ * cross-machine active-task & cleaned recent-message dropdown menu.
  */
 export function createPcAppMacosMenuBarTicker(
   deps: PcAppMacosMenuBarTickerDeps,
 ): PcAppMacosMenuBarTickerController {
-  const intervalMs = Math.max(80, Math.floor(deps.intervalMs ?? PC_APP_STATUS_TICKER_INTERVAL_MS));
-  const scroller = new TickerScroller({ maxCols: deps.maxCols ?? PC_APP_STATUS_TICKER_DEFAULT_COLS });
-
   const initialPersisted = deps.store.load();
   let enabled = initialPersisted?.enabled ?? true;
   let disposed = false;
   let tray: MacosTrayLike | null = null;
-  let scrollTimer: ReturnType<typeof setInterval> | null = null;
   let currentLocale = normalizePcAppLocale(deps.getLocale());
   let currentSnapshot: PcAppDesktopStatusSnapshot = { target: null, activeTasks: [] };
   let lastMenuSignature = '';
-  let lastTitle = '';
+  let lastTitle: string | null = null;
   let lastTooltip = '';
-  let lastModeKey = '';
-
-  const stopTimer = (): void => {
-    if (scrollTimer !== null) {
-      clearInterval(scrollTimer);
-      scrollTimer = null;
-    }
-  };
+  let activeCountsKey = '';
+  let renderedImageKey = '';
+  let hasRenderedPillImage = false;
+  let renderSeq = 0;
+  const imageCache = new Map<string, unknown>();
 
   const applyTitle = (title: string): void => {
     if (!tray || tray.isDestroyed?.() || disposed) return;
@@ -98,33 +193,109 @@ export function createPcAppMacosMenuBarTicker(
     }
   };
 
-  const ensureTimer = (): void => {
-    if (disposed || !enabled || !tray || tray.isDestroyed?.() || !scroller.isOverflowing()) {
-      stopTimer();
-      return;
+  const applyPillImage = (countsKey: string, image: unknown): boolean => {
+    if (!tray || tray.isDestroyed?.() || disposed || typeof tray.setImage !== 'function' || !image) {
+      return false;
     }
-    if (scrollTimer !== null) return;
-    scrollTimer = setInterval(() => {
-      if (disposed || !enabled || !tray || tray.isDestroyed?.()) {
-        stopTimer();
-        return;
-      }
-      const step = scroller.tick();
-      if (step.changed) {
-        applyTitle(step.frame);
-      }
-    }, intervalMs);
-    if (typeof scrollTimer.unref === 'function') {
-      scrollTimer.unref();
+    try {
+      tray.setImage(image);
+      renderedImageKey = countsKey;
+      hasRenderedPillImage = true;
+      applyTitle('');
+      return true;
+    } catch {
+      return false;
     }
   };
 
+  const cacheImage = (countsKey: string, image: unknown): void => {
+    imageCache.delete(countsKey);
+    imageCache.set(countsKey, image);
+    if (imageCache.size > MAX_TRAY_IMAGE_CACHE_ENTRIES) {
+      const oldestKey = imageCache.keys().next().value;
+      if (oldestKey !== undefined) {
+        imageCache.delete(oldestKey);
+      }
+    }
+  };
+
+  const renderCountsImage = (counts: PcAppTaskCounts, fallbackTitle: string): void => {
+    const countsKey = taskCountsCacheKey(counts);
+    activeCountsKey = countsKey;
+
+    if (!tray || tray.isDestroyed?.() || disposed) return;
+
+    const cached = imageCache.get(countsKey);
+    if (cached) {
+      // Refresh LRU ordering.
+      cacheImage(countsKey, cached);
+      if (renderedImageKey !== countsKey && applyPillImage(countsKey, cached)) {
+        return;
+      }
+      if (renderedImageKey === countsKey) {
+        applyTitle('');
+        return;
+      }
+    }
+
+    if (!hasRenderedPillImage) {
+      applyTitle(fallbackTitle);
+    }
+
+    if (
+      typeof deps.executeInRenderer !== 'function'
+      || typeof deps.nativeImageFromDataUrl !== 'function'
+      || typeof tray.setImage !== 'function'
+    ) {
+      applyTitle(fallbackTitle);
+      return;
+    }
+
+    const seq = ++renderSeq;
+    const script = buildMacosTrayPillsCanvasScript(counts);
+    void Promise.resolve(deps.executeInRenderer(script))
+      .then((result) => {
+        if (
+          disposed
+          || !enabled
+          || !tray
+          || tray.isDestroyed?.()
+          || seq !== renderSeq
+          || activeCountsKey !== countsKey
+        ) {
+          return;
+        }
+        if (typeof result !== 'string' || !result.startsWith('data:image/png;base64,')) {
+          if (!hasRenderedPillImage) {
+            applyTitle(fallbackTitle);
+          }
+          return;
+        }
+        const image = deps.nativeImageFromDataUrl?.(result);
+        if (!image) {
+          if (!hasRenderedPillImage) {
+            applyTitle(fallbackTitle);
+          }
+          return;
+        }
+        cacheImage(countsKey, image);
+        applyPillImage(countsKey, image);
+      })
+      .catch(() => {
+        if (!disposed && enabled && seq === renderSeq && !hasRenderedPillImage) {
+          applyTitle(fallbackTitle);
+        }
+      });
+  };
+
   const destroyTray = (): void => {
-    stopTimer();
+    renderSeq += 1;
     lastMenuSignature = '';
-    lastTitle = '';
+    lastTitle = null;
     lastTooltip = '';
-    lastModeKey = '';
+    activeCountsKey = '';
+    renderedImageKey = '';
+    hasRenderedPillImage = false;
     const activeTray = tray;
     tray = null;
     if (!activeTray || activeTray.isDestroyed?.()) return;
@@ -194,7 +365,15 @@ export function createPcAppMacosMenuBarTicker(
           });
         }
       }
-    } else if (formatted.recentItems.length > 0 && currentSnapshot.target) {
+    }
+    const hasTasks = formatted.taskItems.length > 0;
+    const hasRecent = formatted.recentItems.length > 0 && Boolean(currentSnapshot.target);
+
+    if (hasTasks && hasRecent) {
+      items.push({ type: 'separator' });
+    }
+
+    if (hasRecent && currentSnapshot.target) {
       const targetName = sanitizeTickerText(
         `${currentSnapshot.target.serverName}/${currentSnapshot.target.label}`,
         64,
@@ -215,7 +394,9 @@ export function createPcAppMacosMenuBarTicker(
           click: () => deps.onFocusMainWindow(),
         });
       }
-    } else {
+    }
+
+    if (!hasTasks && !hasRecent) {
       items.push({
         id: 'tray:empty',
         label: tPcApp(currentLocale, 'statusTicker.tray.empty'),
@@ -246,22 +427,15 @@ export function createPcAppMacosMenuBarTicker(
     if (!tray || tray.isDestroyed?.()) {
       tray = deps.createTray(deps.iconPath ?? null);
       if (!tray) return;
-      lastTitle = '';
+      lastTitle = null;
       lastTooltip = '';
       lastMenuSignature = '';
+      renderedImageKey = '';
+      hasRenderedPillImage = false;
     }
 
     const formatted = formatPcAppStatusSnapshot(currentSnapshot, currentLocale);
-    const resetScroll = formatted.modeKey !== lastModeKey;
-    lastModeKey = formatted.modeKey;
-    if (formatted.allowScroll) {
-      const { frame } = scroller.setText(formatted.tickerText, resetScroll);
-      applyTitle(frame);
-    } else {
-      stopTimer();
-      const { frame } = scroller.resetToStatic(formatted.tickerText);
-      applyTitle(frame);
-    }
+    renderCountsImage(formatted.taskCounts, formatted.compactCountsText);
 
     if (formatted.tooltipText !== lastTooltip) {
       lastTooltip = formatted.tooltipText;
@@ -282,8 +456,6 @@ export function createPcAppMacosMenuBarTicker(
         // Ignore disposed tray edge cases.
       }
     }
-
-    ensureTimer();
   };
 
   const controller: PcAppMacosMenuBarTickerController = {
@@ -321,10 +493,9 @@ export function createPcAppMacosMenuBarTicker(
       currentSnapshot = {
         target: snapshot.target,
         activeTasks: Array.isArray(snapshot.activeTasks) ? snapshot.activeTasks : [],
+        ...(snapshot.taskCounts ? { taskCounts: snapshot.taskCounts } : {}),
       };
-      if (!disposed && deps.platform === 'darwin' && enabled && tray) {
-        render();
-      } else if (!disposed && deps.platform === 'darwin' && enabled && !tray) {
+      if (!disposed && deps.platform === 'darwin' && enabled) {
         render();
       }
     },
@@ -336,9 +507,21 @@ export function createPcAppMacosMenuBarTicker(
       }
     },
 
+    notifyMainWindowReady() {
+      if (disposed || deps.platform !== 'darwin' || !enabled || !tray || tray.isDestroyed?.()) {
+        return;
+      }
+      const formatted = formatPcAppStatusSnapshot(currentSnapshot, currentLocale);
+      const nextKey = taskCountsCacheKey(formatted.taskCounts);
+      if (renderedImageKey !== nextKey) {
+        renderCountsImage(formatted.taskCounts, formatted.compactCountsText);
+      }
+    },
+
     dispose() {
       if (disposed) return;
       disposed = true;
+      imageCache.clear();
       destroyTray();
     },
   };

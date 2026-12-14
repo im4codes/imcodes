@@ -92,6 +92,7 @@ import {
 } from './global-voice.js';
 import {
   normalizePcAppActiveTasks,
+  normalizePcAppTaskCounts,
   type PcAppDesktopStatusSnapshot,
 } from './status-ticker-core.js';
 import {
@@ -292,6 +293,7 @@ export interface PcAppShellDeps {
   getStatusTickerEnabled?: () => boolean;
   onToggleStatusTicker?: (enabled: boolean) => void;
   onDesktopStatusSnapshot?: (snapshot: PcAppDesktopStatusSnapshot) => void;
+  onMainWindowDidFinishLoad?: () => void;
   onMainWindowClosed?: () => void;
   onBindFallback?: (trustedOrigin: string | null) => Promise<void> | void;
   bindDeps?: Partial<
@@ -1073,7 +1075,8 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
         deps.onGlobalVoiceActiveTarget?.(normalizedTarget);
         if (statusTickerSupported) {
           const activeTasks = normalizePcAppActiveTasks(rawTarget);
-          deps.onDesktopStatusSnapshot?.({ target: normalizedTarget, activeTasks });
+          const taskCounts = normalizePcAppTaskCounts(rawTarget, activeTasks);
+          deps.onDesktopStatusSnapshot?.({ target: normalizedTarget, activeTasks, taskCounts });
         }
         return true;
       },
@@ -1410,6 +1413,7 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
       }
       deepLinkController.onDidFinishLoad(origin);
       localNodeController.notifyChanged();
+      deps.onMainWindowDidFinishLoad?.();
     });
 
     (win.webContents as { on?: (event: string, listener: (...args: unknown[]) => void) => unknown }).on?.(
