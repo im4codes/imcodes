@@ -873,4 +873,104 @@ enabled = true
     expect(getCodexResponsesProxyRouteCount()).toBe(0);
     expect(getCodexResponsesProxyConcurrencyTrackerCount()).toBe(0);
   });
+
+  it('keeps persisted metadata across same-process key rotation on repeated restore and synchronously revokes memory+disk on target change or reconciliation mismatch', async () => {
+    const tempHome = mkdtempSync(join(tmpdir(), 'codex-proxy-repeat-restore-'));
+    tempDirs.push(tempHome);
+    vi.stubEnv('IMCODES_HOME', tempHome);
+
+    const hitsA: Array<string | undefined> = [];
+    const hitsB: Array<string | undefined> = [];
+    const hostA = await startMockUpstream((req, res) => {
+      hitsA.push(typeof req.headers.authorization === 'string' ? req.headers.authorization : undefined);
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ id: 'host_a', output: [] }));
+    });
+    const hostB = await startMockUpstream((req, res) => {
+      hitsB.push(typeof req.headers.authorization === 'string' ? req.headers.authorization : undefined);
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ id: 'host_b', output: [] }));
+    });
+
+    const owner1 = 'inst1:ep1';
+    const owner2 = 'inst2:ep2';
+    const reg1 = await registerSessionCodexProxyRoute(
+      'deck_repeat_s1',
+      { baseUrl: hostA.baseUrl, apiKey: 'key-v1', allowClientAuthPassthrough: false },
+      { ownerToken: owner1, persistForProcessRestart: true, ccPreset: 'preset-a' },
+    );
+    const reg2 = await registerSessionCodexProxyRoute(
+      'deck_repeat_s2',
+      { baseUrl: hostA.baseUrl, apiKey: 'key-s2-v1', allowClientAuthPassthrough: false },
+      { ownerToken: owner2, persistForProcessRestart: true, ccPreset: 'preset-a' },
+    );
+    const origPort = getCodexResponsesProxyPort()!;
+
+    // Shutdown #1 and cold restore both sessions.
+    await shutdownCodexResponsesProxy();
+    expect(
+      (await restorePersistedSessionCodexProxyRoute({
+        sessionName: 'deck_repeat_s1',
+        upstream: { baseUrl: hostA.baseUrl, apiKey: 'key-v1', allowClientAuthPassthrough: false },
+        expectedOwnerToken: owner1,
+      }))?.proxyBaseUrl,
+    ).toBe(reg1.proxyBaseUrl);
+    expect(
+      (await restorePersistedSessionCodexProxyRoute({
+        sessionName: 'deck_repeat_s2',
+        upstream: { baseUrl: hostA.baseUrl, apiKey: 'key-s2-v1', allowClientAuthPassthrough: false },
+        expectedOwnerToken: owner2,
+      }))?.proxyBaseUrl,
+    ).toBe(reg2.proxyBaseUrl);
+    expect(getCodexResponsesProxyRouteCount()).toBe(2);
+
+    // 1) In-place repeated restore on s1 with rotated apiKey (NO shutdown in between):
+    // must keep persisted metadata intact AND forward rotated key, AND still survive Shutdown #2!
+    const refreshed1 = await restorePersistedSessionCodexProxyRoute({
+      sessionName: 'deck_repeat_s1',
+      upstream: { baseUrl: hostA.baseUrl, apiKey: 'key-v2-rotated', allowClientAuthPassthrough: false },
+      expectedOwnerToken: owner1,
+    });
+    expect(refreshed1?.proxyBaseUrl).toBe(reg1.proxyBaseUrl);
+    expect(getPersistedSessionCodexProxyMeta('deck_repeat_s1')).toMatchObject({
+      routeId: reg1.routeId,
+      port: origPort,
+      ownerToken: owner1,
+    });
+    expect((await fetch(`${reg1.proxyBaseUrl}/responses`, { method: 'POST', headers: { authorization: 'Bearer key-v1', connection: 'close' }, body: '{}' })).status).toBe(200);
+    expect(hitsA.at(-1)).toBe('Bearer key-v2-rotated');
+
+    // 2) In-place repeated restore on s2 with changed baseUrl (NO shutdown in between):
+    // must return null AND immediately revoke BOTH memory (404) and persisted disk entry so neither host receives forwarded requests!
+    const hitsABeforeTargetReject = hitsA.length;
+    const hitsBBeforeTargetReject = hitsB.length;
+    const rejected2 = await restorePersistedSessionCodexProxyRoute({
+      sessionName: 'deck_repeat_s2',
+      upstream: { baseUrl: hostB.baseUrl, allowClientAuthPassthrough: false },
+      expectedOwnerToken: owner2,
+    });
+    expect(rejected2).toBeNull();
+    expect(getPersistedSessionCodexProxyMeta('deck_repeat_s2')).toBeUndefined();
+    expect(getCodexResponsesProxyRouteCount()).toBe(1);
+    expect((await fetch(`${reg2.proxyBaseUrl}/responses`, { method: 'POST', headers: { authorization: 'Bearer key-s2-v1', connection: 'close' }, body: '{}' })).status).toBe(404);
+    expect(hitsA.length).toBe(hitsABeforeTargetReject);
+    expect(hitsB.length).toBe(hitsBBeforeTargetReject);
+
+    // Shutdown #2 and cold restore s1 again -> s1 MUST still recover because its persisted metadata was preserved!
+    await shutdownCodexResponsesProxy();
+    const restoredAfterShutdown2 = await restorePersistedSessionCodexProxyRoute({
+      sessionName: 'deck_repeat_s1',
+      upstream: { baseUrl: hostA.baseUrl, apiKey: 'key-v2-rotated', allowClientAuthPassthrough: false },
+      expectedOwnerToken: owner1,
+    });
+    expect(restoredAfterShutdown2?.proxyBaseUrl).toBe(reg1.proxyBaseUrl);
+    expect((await fetch(`${reg1.proxyBaseUrl}/responses`, { method: 'POST', headers: { connection: 'close' }, body: '{}' })).status).toBe(200);
+    expect(hitsA.at(-1)).toBe('Bearer key-v2-rotated');
+
+    // 3) Reconciliation mismatch revokes stale in-memory route synchronously without clobbering newer owner.
+    reconcilePersistedCodexProxyRoutes(new Map([['deck_repeat_s1', 'inst1:newer-owner']]));
+    expect(getPersistedSessionCodexProxyMeta('deck_repeat_s1')).toBeUndefined();
+    expect(getCodexResponsesProxyRouteCount()).toBe(0);
+    expect((await fetch(`${reg1.proxyBaseUrl}/responses`, { method: 'POST', headers: { connection: 'close' }, body: '{}' })).status).toBe(404);
+  });
 });

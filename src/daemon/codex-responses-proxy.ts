@@ -934,6 +934,46 @@ function addRouteWithId(
   };
 }
 
+function detachInMemorySessionRoute(
+  sessionName: string,
+  expectedOwnerToken?: string,
+  expectedRouteId?: string,
+): boolean {
+  const existing = sessionRoutes.get(sessionName);
+  if (existing) {
+    if (expectedRouteId !== undefined && existing.routeId !== expectedRouteId) {
+      if (expectedRouteId !== undefined && routes.has(expectedRouteId)) {
+        routes.delete(expectedRouteId);
+      }
+      return false;
+    }
+    if (
+      expectedOwnerToken !== undefined
+      && existing.ownerToken !== undefined
+      && existing.ownerToken !== expectedOwnerToken
+    ) {
+      return false;
+    }
+    routes.delete(existing.routeId);
+    sessionRoutes.delete(sessionName);
+    return true;
+  }
+  if (expectedRouteId !== undefined && routes.has(expectedRouteId)) {
+    routes.delete(expectedRouteId);
+    return true;
+  }
+  return false;
+}
+
+function revokeSessionRouteCompletely(
+  sessionName: string,
+  expectedOwnerToken?: string,
+  expectedRouteId?: string,
+): void {
+  detachInMemorySessionRoute(sessionName, expectedOwnerToken, expectedRouteId);
+  deletePersistedSessionRoute(sessionName, expectedOwnerToken, expectedRouteId);
+}
+
 export async function registerCodexResponsesProxyRoute(
   upstream: CodexResponsesProxyUpstream,
 ): Promise<RegisteredCodexResponsesProxyRoute> {
@@ -991,10 +1031,9 @@ export async function registerSessionCodexProxyRoute(
 
       const prev = sessionRoutes.get(sessionName);
       if (prev) {
-        prev.unregister();
-        sessionRoutes.delete(sessionName);
+        detachInMemorySessionRoute(sessionName, prev.ownerToken, prev.routeId);
         if (prev.persisted && !options.persistForProcessRestart) {
-          deletePersistedSessionRoute(sessionName, prev.ownerToken);
+          deletePersistedSessionRoute(sessionName, prev.ownerToken, prev.routeId);
         }
       }
 
@@ -1004,11 +1043,7 @@ export async function registerSessionCodexProxyRoute(
         ...registered,
         persisted: options.persistForProcessRestart === true,
         unregister: () => {
-          registered.unregister();
-          const current = sessionRoutes.get(sessionName);
-          if (current?.routeId === registered.routeId) {
-            sessionRoutes.delete(sessionName);
-          }
+          detachInMemorySessionRoute(sessionName, ownerToken, registered.routeId);
           if (options.persistForProcessRestart) {
             deletePersistedSessionRoute(sessionName, ownerToken, registered.routeId);
           }
@@ -1048,7 +1083,7 @@ export async function restorePersistedSessionCodexProxyRoute(
         && persisted.ownerToken !== undefined
         && persisted.ownerToken !== expectedOwnerToken
       ) {
-        deletePersistedSessionRoute(sessionName, undefined, persisted.routeId);
+        revokeSessionRouteCompletely(sessionName, persisted.ownerToken, persisted.routeId);
         return null;
       }
 
@@ -1058,7 +1093,7 @@ export async function restorePersistedSessionCodexProxyRoute(
           { session: sessionName, route: routeFingerprint(persisted.routeId) },
           'codex-responses-proxy refused cross-target restore for surviving process session',
         );
-        deletePersistedSessionRoute(sessionName, persisted.ownerToken, persisted.routeId);
+        revokeSessionRouteCompletely(sessionName, persisted.ownerToken, persisted.routeId);
         return null;
       }
 
@@ -1090,25 +1125,33 @@ export async function restorePersistedSessionCodexProxyRoute(
         return null;
       }
 
+      // In-place refresh: replace only the in-memory route entry while preserving persisted disk metadata
+      // (and preserve existing wireState if the same routeId is being refreshed in memory for key/header rotation).
+      const prevWireState = (existing?.routeId === persisted.routeId)
+        ? routes.get(persisted.routeId)?.wireState
+        : undefined;
       if (existing) {
-        existing.unregister();
-        sessionRoutes.delete(sessionName);
+        detachInMemorySessionRoute(sessionName, existing.ownerToken, existing.routeId);
       }
 
       const registered = addRouteWithId(persisted.routeId, persisted.port, upstream, persisted.ownerToken);
+      if (prevWireState) {
+        const liveEntry = routes.get(persisted.routeId);
+        if (liveEntry) liveEntry.wireState = prevWireState;
+      }
       const wrapped: SessionProxyEntry = {
         ...registered,
         persisted: true,
         unregister: () => {
-          registered.unregister();
-          const current = sessionRoutes.get(sessionName);
-          if (current?.routeId === persisted.routeId) {
-            sessionRoutes.delete(sessionName);
-          }
+          detachInMemorySessionRoute(sessionName, persisted.ownerToken, persisted.routeId);
           deletePersistedSessionRoute(sessionName, persisted.ownerToken, persisted.routeId);
         },
       };
       sessionRoutes.set(sessionName, wrapped);
+      savePersistedSessionRoute(sessionName, {
+        ...persisted,
+        updatedAt: Date.now(),
+      });
       return wrapped;
     });
   });
@@ -1125,12 +1168,14 @@ export function reconcilePersistedCodexProxyRoutes(
   let changed = false;
   for (const [name, entry] of Object.entries(state.sessions)) {
     if (!activeOwnerTokensBySession.has(name)) {
+      detachInMemorySessionRoute(name, entry.ownerToken, entry.routeId);
       delete state.sessions[name];
       changed = true;
       continue;
     }
     const activeOwner = activeOwnerTokensBySession.get(name);
     if (activeOwner !== undefined && entry.ownerToken !== undefined && entry.ownerToken !== activeOwner) {
+      detachInMemorySessionRoute(name, entry.ownerToken, entry.routeId);
       delete state.sessions[name];
       changed = true;
     }
