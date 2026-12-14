@@ -1008,6 +1008,83 @@ describe('pc-voice-active-target', () => {
     expect(extractCleanMessagePreviewText('请查看 C:\\build\\app.exe 和 [说明.md](file:///home/k1/a.md)')).toBe('请查看 和 说明.md');
     expect(extractCleanMessagePreviewText('[说明.md](readme.md)')).toBe('说明.md');
     expect(extractCleanMessagePreviewText('删除 /tmp/build 和 output.log')).toBe('删除 和 output.log');
+
+    // Round 3 counterexamples: root single-file labels, multi-word spaced Unix paths, balanced parens, Unicode Markdown targets, non-displacement of clean messages
+    expect(extractCleanMessagePreviewText('[/file.txt](/file.txt)')).toBe('');
+    expect(extractCleanMessagePreviewText('[/文档.md](/文档.md)')).toBe('');
+    expect(extractCleanMessagePreviewText('[/Users/me/Library/Application Support/com.imcodes/data](file:///Users/me/Library/Application%20Support/com.imcodes/data)')).toBe('');
+    expect(extractCleanMessagePreviewText('/Users/me/Library/Application Support/com.imcodes/data')).toBe('');
+    expect(extractCleanMessagePreviewText('~/Documents/Annual Report Final.pdf')).toBe('');
+    expect(extractCleanMessagePreviewText('下载 /tmp/report (1).pdf 后完成✅')).toBe('下载 后完成✅');
+    expect(extractCleanMessagePreviewText('下载 /tmp/report (final build).pdf 后完成✅')).toBe('下载 后完成✅');
+    expect(extractCleanMessagePreviewText('[说明](文档.md)')).toBe('说明');
+    expect(extractCleanMessagePreviewText('[说明](目录/文档.md)')).toBe('说明');
+    expect(extractCleanMessagePreviewText('删除 /tmp/dir1 和 /tmp/dir2')).toBe('删除 和');
+    expect(extractCleanMessagePreviewText('查看 /tmp/a/b/c (see note.txt)')).toBe('查看 (see note.txt)');
+    expect(extractCleanMessagePreviewText('C:\\Program Files (x86)\\My App\\Annual Report (1).exe 已发布至 origin/dev ✅')).toBe('已发布至 origin/dev ✅');
+
+    const nonDisplacedEvents: TimelineEvent[] = [
+      {
+        eventId: 'r3-1',
+        sessionId: 'deck_proj_brain',
+        type: 'user.message',
+        ts: 10,
+        seq: 10,
+        epoch: 1,
+        source: 'daemon',
+        confidence: 'high',
+        payload: { text: '保留第一条正文 5h/7d' },
+      },
+      {
+        eventId: 'r3-2',
+        sessionId: 'deck_proj_brain',
+        type: 'assistant.text',
+        ts: 11,
+        seq: 11,
+        epoch: 1,
+        source: 'daemon',
+        confidence: 'high',
+        payload: { text: '/Users/me/Library/Application Support/com.imcodes/data' },
+      },
+      {
+        eventId: 'r3-3',
+        sessionId: 'deck_proj_brain',
+        type: 'assistant.text',
+        ts: 12,
+        seq: 12,
+        epoch: 1,
+        source: 'daemon',
+        confidence: 'high',
+        payload: { text: '下载 /tmp/report (1).pdf 后完成✅' },
+      },
+      {
+        eventId: 'r3-4',
+        sessionId: 'deck_proj_brain',
+        type: 'assistant.text',
+        ts: 13,
+        seq: 13,
+        epoch: 1,
+        source: 'daemon',
+        confidence: 'high',
+        payload: { text: '[/file.txt](/file.txt)' },
+      },
+      {
+        eventId: 'r3-5',
+        sessionId: 'deck_proj_brain',
+        type: 'assistant.text',
+        ts: 14,
+        seq: 14,
+        epoch: 1,
+        source: 'daemon',
+        confidence: 'high',
+        payload: { text: '已生成 [说明](文档.md) 并推送到 origin/dev' },
+      },
+    ];
+    expect(extractGlobalVoiceRecentMessages(nonDisplacedEvents, 3)).toEqual([
+      { role: 'user', text: '保留第一条正文 5h/7d', ts: 10 },
+      { role: 'assistant', text: '下载 后完成✅', ts: 12 },
+      { role: 'assistant', text: '已生成 说明 并推送到 origin/dev', ts: 14 },
+    ]);
   });
 
   it('preserves attention priority across equal-timestamp localSnapshot merges, local silent flags, and muted terminal tombstones (R1 P0-1 & P0-2)', () => {

@@ -223,22 +223,44 @@ const PREVIEW_URL_RE = /(?:https?|file):\/\/[^\s<>'"`\u3000-\u303F\uFF01-\uFFEF]
 const PREVIEW_ENTITY_BADGE_RE = /\[(?:CloudDoc|RemoteDesktop):\s*([^\]|]+?)\s*\|\s*id=[^\]]+\]/gi;
 const PREVIEW_LEADING_ROLE_PREFIX_RE = /^(?:(?:you|user|ai|assistant|tú|ии|вы)|你|あなた|나)\s*[:：]\s*/i;
 const PREVIEW_PATH_STOP_RE = /[\s<>'"`,;!?\)\]\u3000-\u303F\uFF01-\uFFEF]/;
+const PREVIEW_PATH_HARD_STOP_RE = /[\r\n<>'"`,;!?\u3000-\u303F\uFF01-\uFFEF]/;
 const PREVIEW_WIN_STOP_RE = /[\r\n"'`<>,;!?\u3000-\u303F\uFF01-\uFFEF]/;
 const PREVIEW_EXT_END_RE = new RegExp(`\\.(?:${PREVIEW_FILE_EXTS})$`, 'i');
-const PREVIEW_SINGLE_FILENAME_RE = new RegExp(`^[A-Za-z0-9._~-]+\\.(?:${PREVIEW_FILE_EXTS})$`, 'i');
-const PREVIEW_SYSTEM_ROOT_RE = new RegExp(`^\\/(?:${PREVIEW_SYSTEM_ROOTS})(?:\\/|$)`);
-const PREVIEW_REL_EXT_PATH_FULL_RE = new RegExp(
-  `^(?:\\/?[A-Za-z0-9._~-]+\\/)+[^/]+\\.(?:${PREVIEW_FILE_EXTS})$`,
+const PREVIEW_SINGLE_FILENAME_RE = new RegExp(
+  `^(?![a-z][a-z0-9+.-]*:\\/\\/)[^/\\\\\\r\\n<>]+\\.(?:${PREVIEW_FILE_EXTS})(?:#[^\\s\\r\\n]*)?$`,
   'i',
 );
+const PREVIEW_SYSTEM_ROOT_RE = new RegExp(`^\\/(?:${PREVIEW_SYSTEM_ROOTS})(?:\\/|$)`);
+const PREVIEW_ROOT_EXT_FILE_RE = new RegExp(
+  `^\\/(?:[^/\\r\\n<>]+\\/)*[^/\\r\\n<>]+\\.(?:${PREVIEW_FILE_EXTS})(?:#[^\\s\\r\\n]*)?$`,
+  'i',
+);
+const PREVIEW_REL_EXT_PATH_FULL_RE = new RegExp(
+  `^(?![a-z][a-z0-9+.-]*:\\/\\/)(?:[^/\\\\\\s<>'"\\r\\n]+\\/)+[^/\\\\\\s<>'"\\r\\n]+\\.(?:${PREVIEW_FILE_EXTS})(?:#[^\\s\\r\\n]*)?$`,
+  'i',
+);
+const PREVIEW_MD_REL_EXT_DEST_RE = new RegExp(
+  `^(?![a-z][a-z0-9+.-]*:\\/\\/)(?:[^/\\\\\\r\\n<>]+\\/)+[^/\\\\\\r\\n<>]+\\.(?:${PREVIEW_FILE_EXTS})(?:#[^\\s\\r\\n]*)?$`,
+  'i',
+);
+const PREVIEW_CJK_CHAR_RE = /[\u4E00-\u9FFF\u3400-\u4DBF\u3040-\u30FF\uAC00-\uD7AF]/;
+const PREVIEW_PATH_CONNECTOR_WORD_RE =
+  /^(?:and|or|then|with|from|into|onto|for|to|of|in|on|at|by|after|before|via|vs|和|与|或|及|并|并且|以及|或者|然后|将|把|被|给|在|从|到|向|对|于|由|让|使|用|按|照|为|中|里|内|外|上|下|前|后|的|了|是|有|无|不|没|看|见|读|写|删|删除|查看|下载|上传|生成|输出|保存|打开|关闭|完成|失败|继续|恢复|发布|推送)$/i;
+const PREVIEW_ONLY_PUNCT_RE = /^[,.:;!?()[\]{}<>\-_/\\|`~*#"'“”‘’，。、；：！？（）【】《》「」『』]+$/;
 
 function isPurePathOrUrlToken(value: string): boolean {
-  const s = value.trim().replace(/^[`'"]+|[`'"]+$/g, '');
+  const s = value
+    .trim()
+    .replace(/^[`'"]+|[`'"]+$/g, '')
+    .replace(/^(?:\*\*|__|~~)+|(?:\*\*|__|~~)+$/g, '')
+    .replace(/^[`'"]+|[`'"]+$/g, '')
+    .trim();
   if (!s) return true;
   if (/^(?:https?|file):\/\//i.test(s)) return true;
   if (/^(?:[A-Za-z]:[\\/]|\\\\)/.test(s)) return true;
   if (/^(?:~\/|\.{1,2}\/)/.test(s)) return true;
   if (PREVIEW_SYSTEM_ROOT_RE.test(s)) return true;
+  if (PREVIEW_ROOT_EXT_FILE_RE.test(s)) return true;
   if (/^\/(?:[^\s/]+\/)+[^\s/]+$/.test(s)) return true;
   if (PREVIEW_REL_EXT_PATH_FULL_RE.test(s)) return true;
   return false;
@@ -310,6 +332,170 @@ function stripQuotedPathsLinear(text: string): string {
   return out;
 }
 
+type PathLookaheadMatch =
+  | { kind: 'sep'; nextPos: number; lastSepPos: number }
+  | { kind: 'ext'; nextPos: number }
+  | null;
+
+function lookaheadPathContinuation(
+  text: string,
+  spacePos: number,
+  curSeg: string,
+  isSep: (ch: string) => boolean,
+  isDisallowedSep: (ch: string) => boolean,
+  isHardStop: (ch: string) => boolean,
+): PathLookaheadMatch {
+  const cleanCurSeg = curSeg.replace(/\.+$/, '');
+  if (!cleanCurSeg || PREVIEW_EXT_END_RE.test(cleanCurSeg)) {
+    return null;
+  }
+  let la = spacePos;
+  while (la < text.length && (text[la] === ' ' || text[la] === '\t')) la += 1;
+  if (la >= text.length) return null;
+
+  const curHasCjk = PREVIEW_CJK_CHAR_RE.test(cleanCurSeg);
+  let wStart = la;
+  let wordsChecked = 0;
+  let laParen = 0;
+  let laBracket = 0;
+
+  while (wStart < text.length && wordsChecked < 4) {
+    let wEnd = wStart;
+    while (wEnd < text.length) {
+      const ch = text[wEnd]!;
+      if (ch === ' ' || ch === '\t' || isHardStop(ch)) break;
+      if (isDisallowedSep(ch)) return null;
+      if (ch === '(') {
+        laParen += 1;
+        wEnd += 1;
+        continue;
+      }
+      if (ch === ')') {
+        if (laParen === 0) break;
+        laParen -= 1;
+        wEnd += 1;
+        continue;
+      }
+      if (ch === '[') {
+        laBracket += 1;
+        wEnd += 1;
+        continue;
+      }
+      if (ch === ']') {
+        if (laBracket === 0) break;
+        laBracket -= 1;
+        wEnd += 1;
+        continue;
+      }
+      if (isSep(ch)) {
+        if (laParen === 0 && laBracket === 0) {
+          const segBeforeSep = text.slice(wStart, wEnd).replace(/\.+$/, '');
+          if (!segBeforeSep || PREVIEW_PATH_CONNECTOR_WORD_RE.test(segBeforeSep)) {
+            return null;
+          }
+          if (PREVIEW_CJK_CHAR_RE.test(segBeforeSep) && !curHasCjk && wordsChecked > 0) {
+            return null;
+          }
+          return { kind: 'sep', nextPos: wEnd + 1, lastSepPos: wEnd };
+        }
+        return null;
+      }
+      wEnd += 1;
+    }
+
+    if (wEnd === wStart) break;
+    const rawWord = text.slice(wStart, wEnd);
+    const cleanWord = rawWord.replace(/\.+$/, '');
+    if (laParen === 0 && laBracket === 0 && cleanWord && PREVIEW_EXT_END_RE.test(cleanWord)) {
+      return { kind: 'ext', nextPos: wStart + cleanWord.length };
+    }
+    if (laParen === 0 && laBracket === 0) {
+      if (PREVIEW_PATH_CONNECTOR_WORD_RE.test(cleanWord)) return null;
+      if (PREVIEW_CJK_CHAR_RE.test(cleanWord) && !curHasCjk) return null;
+    }
+
+    wordsChecked += 1;
+    if (wEnd >= text.length || (text[wEnd] !== ' ' && text[wEnd] !== '\t')) {
+      break;
+    }
+    let ws = wEnd;
+    while (ws < text.length && (text[ws] === ' ' || text[ws] === '\t')) ws += 1;
+    wStart = ws;
+  }
+
+  return null;
+}
+
+function scanBalancedPathWithLookahead(
+  text: string,
+  startPos: number,
+  initialSepPos: number,
+  isSep: (ch: string) => boolean,
+  isDisallowedSep: (ch: string) => boolean,
+  isHardStop: (ch: string) => boolean,
+): number {
+  let pos = startPos;
+  let lastSepPos = initialSepPos;
+  const openParens: number[] = [];
+  const openBrackets: number[] = [];
+
+  while (pos < text.length) {
+    const ch = text[pos]!;
+    if (isHardStop(ch)) break;
+    if (ch === '(') {
+      openParens.push(pos);
+      pos += 1;
+      continue;
+    }
+    if (ch === ')') {
+      if (openParens.length === 0) break;
+      openParens.pop();
+      pos += 1;
+      continue;
+    }
+    if (ch === '[') {
+      openBrackets.push(pos);
+      pos += 1;
+      continue;
+    }
+    if (ch === ']') {
+      if (openBrackets.length === 0) break;
+      openBrackets.pop();
+      pos += 1;
+      continue;
+    }
+    if (isSep(ch) || isDisallowedSep(ch)) {
+      if (openParens.length > 0 || openBrackets.length > 0) break;
+      lastSepPos = pos;
+      pos += 1;
+      continue;
+    }
+    if (ch === ' ' || ch === '\t') {
+      if (openParens.length > 0 || openBrackets.length > 0) break;
+      const curSeg = text.slice(lastSepPos + 1, pos);
+      const match = lookaheadPathContinuation(text, pos, curSeg, isSep, isDisallowedSep, isHardStop);
+      if (!match) break;
+      if (match.kind === 'sep') {
+        lastSepPos = match.lastSepPos;
+      }
+      pos = match.nextPos;
+      continue;
+    }
+    pos += 1;
+  }
+
+  if (openParens.length > 0) {
+    pos = Math.min(pos, openParens[0]!);
+  }
+  if (openBrackets.length > 0) {
+    pos = Math.min(pos, openBrackets[0]!);
+  }
+  while (pos > startPos && text[pos - 1] === '.') {
+    pos -= 1;
+  }
+  return pos;
+}
+
 function stripWindowsPathsLinear(text: string): string {
   let out = '';
   let i = 0;
@@ -340,74 +526,16 @@ function stripWindowsPathsLinear(text: string): string {
       i += 1;
       continue;
     }
-    let lastSepPos = pos - 1;
-    while (pos < text.length) {
-      const ch = text[pos]!;
-      if (PREVIEW_WIN_STOP_RE.test(ch)) break;
-      if (ch === '\\' || ch === '/') {
-        lastSepPos = pos;
-        pos += 1;
-        continue;
-      }
-      if (ch === ' ' || ch === '\t') {
-        const curSeg = text.slice(lastSepPos + 1, pos).replace(/[.)\]]+$/, '');
-        if (curSeg && PREVIEW_EXT_END_RE.test(curSeg)) {
-          break;
-        }
-        let la = pos;
-        while (la < text.length && (text[la] === ' ' || text[la] === '\t')) la += 1;
-        let segStart = la;
-        let foundContinuation = false;
-        let nextEnd = pos;
-        let wordsChecked = 0;
-        while (segStart < text.length && wordsChecked < 3) {
-          let segEnd = segStart;
-          while (
-            segEnd < text.length
-            && text[segEnd] !== ' '
-            && text[segEnd] !== '\t'
-            && !PREVIEW_WIN_STOP_RE.test(text[segEnd]!)
-          ) {
-            if (text[segEnd] === driveSep) {
-              foundContinuation = true;
-              nextEnd = segEnd + 1;
-              lastSepPos = segEnd;
-              break;
-            }
-            if (text[segEnd] === '\\' || text[segEnd] === '/') {
-              break;
-            }
-            segEnd += 1;
-          }
-          if (foundContinuation) break;
-          if (segEnd < text.length && (text[segEnd] === '\\' || text[segEnd] === '/') && text[segEnd] !== driveSep) {
-            break;
-          }
-          const word = text.slice(segStart, segEnd);
-          if (!word) break;
-          const cleanWord = word.replace(/[.)\]]+$/, '');
-          if (PREVIEW_EXT_END_RE.test(cleanWord)) {
-            foundContinuation = true;
-            nextEnd = segEnd;
-            break;
-          }
-          wordsChecked += 1;
-          if (segEnd >= text.length || PREVIEW_WIN_STOP_RE.test(text[segEnd]!)) break;
-          let ws = segEnd;
-          while (ws < text.length && (text[ws] === ' ' || text[ws] === '\t')) ws += 1;
-          segStart = ws;
-        }
-        if (!foundContinuation) break;
-        pos = nextEnd;
-        continue;
-      }
-      pos += 1;
-    }
-    while (pos > i + 3 && /[.)\]]/.test(text[pos - 1]!) && !PREVIEW_EXT_END_RE.test(text.slice(i, pos))) {
-      pos -= 1;
-    }
+    const endPos = scanBalancedPathWithLookahead(
+      text,
+      pos,
+      pos - 1,
+      (ch) => ch === driveSep,
+      (ch) => (ch === '\\' || ch === '/') && ch !== driveSep,
+      (ch) => PREVIEW_WIN_STOP_RE.test(ch),
+    );
     out += ' ';
-    i = pos;
+    i = Math.max(pos, endPos);
   }
   return out;
 }
@@ -416,7 +544,10 @@ function stripUnixPathsLinear(text: string): string {
   let out = '';
   let i = 0;
   while (i < text.length) {
-    const prevOk = i === 0 || !/[A-Za-z0-9_./~-]/.test(text[i - 1]!);
+    const prevChar = i > 0 ? text[i - 1]! : '';
+    const prevOk = i === 0 || !/[A-Za-z0-9_./~-]/.test(prevChar);
+    const nonAsciiBoundaryOk =
+      i === 0 || /[\s<>'"`(\[{\u3000-\u303F\uFF01-\uFFEF:：，。（【《「『]/.test(prevChar);
     let kind: 'tilde' | 'rel' | 'abs' | null = null;
     if (prevOk) {
       if (text[i] === '~' && text[i + 1] === '/') {
@@ -428,7 +559,9 @@ function stripUnixPathsLinear(text: string): string {
         kind = 'rel';
       } else if (text[i] === '/') {
         kind = 'abs';
-      } else if (/[A-Za-z0-9._~-]/.test(text[i]!)) {
+      } else if (
+        (/[A-Za-z0-9._~-]/.test(text[i]!) || (nonAsciiBoundaryOk && !PREVIEW_PATH_STOP_RE.test(text[i]!)))
+      ) {
         let p = i;
         let hasSlash = false;
         while (p < text.length && !PREVIEW_PATH_STOP_RE.test(text[p]!)) {
@@ -436,7 +569,7 @@ function stripUnixPathsLinear(text: string): string {
           p += 1;
         }
         if (hasSlash) {
-          const candidate = text.slice(i, p).replace(/[.)\]]+$/, '');
+          const candidate = text.slice(i, p).replace(/\.+$/, '');
           if (PREVIEW_REL_EXT_PATH_FULL_RE.test(candidate)) {
             out += ' ';
             i += candidate.length;
@@ -451,38 +584,21 @@ function stripUnixPathsLinear(text: string): string {
       continue;
     }
 
-    let pos = i + (kind === 'tilde' ? 2 : kind === 'abs' ? 1 : text[i + 1] === '.' ? 3 : 2);
-    let lastSlashPos = pos - 1;
-    while (pos < text.length && !PREVIEW_PATH_STOP_RE.test(text[pos]!)) {
-      if (text[pos] === '/') lastSlashPos = pos;
-      pos += 1;
-    }
-
-    const curSeg = text.slice(lastSlashPos + 1, pos).replace(/[.)\]]+$/, '');
-    if (
-      curSeg
-      && !PREVIEW_EXT_END_RE.test(curSeg)
-      && pos < text.length
-      && (text[pos] === ' ' || text[pos] === '\t')
-    ) {
-      let la = pos;
-      while (la < text.length && (text[la] === ' ' || text[la] === '\t')) la += 1;
-      let segEnd = la;
-      while (segEnd < text.length && !PREVIEW_PATH_STOP_RE.test(text[segEnd]!) && text[segEnd] !== '/') {
-        segEnd += 1;
-      }
-      const nextWord = text.slice(la, segEnd).replace(/[.)\]]+$/, '');
-      if (nextWord && PREVIEW_EXT_END_RE.test(nextWord) && (segEnd === text.length || PREVIEW_PATH_STOP_RE.test(text[segEnd]!) || text[segEnd] === '.')) {
-        pos = la + nextWord.length;
-      }
-    }
-
-    const token = text.slice(i, pos).replace(/[.)\]]+$/, '');
+    const prefixEnd = i + (kind === 'tilde' ? 2 : kind === 'abs' ? 1 : text[i + 1] === '.' ? 3 : 2);
+    const endPos = scanBalancedPathWithLookahead(
+      text,
+      prefixEnd,
+      prefixEnd - 1,
+      (ch) => ch === '/',
+      () => false,
+      (ch) => PREVIEW_PATH_HARD_STOP_RE.test(ch),
+    );
+    const token = text.slice(i, Math.max(prefixEnd, endPos));
     const isValidPath = kind === 'tilde'
       || kind === 'rel'
       || PREVIEW_SYSTEM_ROOT_RE.test(token)
-      || /^\/(?:[^/\s]+\/)+[^/\s]+/.test(token)
-      || new RegExp(`^\\/[^/\\s]+\\.(?:${PREVIEW_FILE_EXTS})$`, 'i').test(token);
+      || /^\/(?:[^/\r\n]+\/)+[^/\r\n]+/.test(token)
+      || PREVIEW_ROOT_EXT_FILE_RE.test(token);
 
     if (!isValidPath) {
       out += text[i]!;
@@ -496,13 +612,26 @@ function stripUnixPathsLinear(text: string): string {
   return out;
 }
 
+function stripInlineUrlsAndPaths(text: string): string {
+  let out = stripQuotedPathsLinear(text);
+  out = out.replace(PREVIEW_URL_RE, (match) => {
+    const trimmed = match.replace(/[.,;:!?)\]]+$/, '');
+    return ` ${match.slice(trimmed.length)}`;
+  });
+  out = stripWindowsPathsLinear(out);
+  out = stripUnixPathsLinear(out);
+  return out;
+}
+
 function unwrapMarkdownLinksWithGuards(text: string): { text: string; keptLabels: string[] } {
   const keptLabels: string[] = [];
   const pushGuard = (rawLabel: string): string => {
     const cleanLabel = rawLabel.trim();
     if (!cleanLabel || isPurePathOrUrlToken(cleanLabel)) return ' ';
+    const stripped = stripInlineUrlsAndPaths(cleanLabel).replace(/\s+/g, ' ').trim();
+    if (!stripped || PREVIEW_ONLY_PUNCT_RE.test(stripped)) return ' ';
     const idx = keptLabels.length;
-    keptLabels.push(cleanLabel);
+    keptLabels.push(stripped);
     return ` \uE000L${idx}\uE001 `;
   };
 
@@ -538,7 +667,8 @@ function unwrapMarkdownLinksWithGuards(text: string): { text: string; keptLabels
           const isPathOrUrlDest =
             /^(?:https?:\/\/|file:\/\/|\/|~\/|\.{1,2}\/|[A-Za-z]:[\\/]|\\\\)/i.test(dest)
             || isPurePathOrUrlToken(dest)
-            || PREVIEW_SINGLE_FILENAME_RE.test(dest);
+            || PREVIEW_SINGLE_FILENAME_RE.test(dest)
+            || PREVIEW_MD_REL_EXT_DEST_RE.test(dest);
           if (isImage) {
             out += ' ';
             i = destEnd;
@@ -623,7 +753,7 @@ export function extractCleanMessagePreviewText(
     .replace(/([：；，。（【《「『])\s+/g, '$1')
     .trim();
 
-  if (!text || /^[,.:;!?()[\]{}<>\-_/\\|`~*#"'“”‘’，。、；：！？（）【】《》「」『』]+$/.test(text)) {
+  if (!text || PREVIEW_ONLY_PUNCT_RE.test(text)) {
     return '';
   }
   return truncateUnicodeSafe(text, maxChars, '…');

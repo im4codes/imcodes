@@ -1078,6 +1078,18 @@ describe('PC App status ticker core, macOS Tray ticker, and Windows status pill'
       ['请查看 C:\\build\\app.exe 和 [说明.md](file:///home/k1/a.md)', '请查看 和 说明.md'],
       ['[说明.md](readme.md)', '说明.md'],
       ['删除 /tmp/build 和 output.log', '删除 和 output.log'],
+      ['[/file.txt](/file.txt)', ''],
+      ['[/文档.md](/文档.md)', ''],
+      ['[/Users/me/Library/Application Support/com.imcodes/data](file:///Users/me/Library/Application%20Support/com.imcodes/data)', ''],
+      ['/Users/me/Library/Application Support/com.imcodes/data', ''],
+      ['~/Documents/Annual Report Final.pdf', ''],
+      ['下载 /tmp/report (1).pdf 后完成✅', '下载 后完成✅'],
+      ['下载 /tmp/report (final build).pdf 后完成✅', '下载 后完成✅'],
+      ['[说明](文档.md)', '说明'],
+      ['[说明](目录/文档.md)', '说明'],
+      ['删除 /tmp/dir1 和 /tmp/dir2', '删除 和'],
+      ['查看 /tmp/a/b/c (see note.txt)', '查看 (see note.txt)'],
+      ['C:\\Program Files (x86)\\My App\\Annual Report (1).exe 已发布至 origin/dev ✅', '已发布至 origin/dev ✅'],
     ];
     for (const [raw, expected] of cleanerCases) {
       expect(extractCleanMessagePreviewText(raw)).toBe(expected);
@@ -1094,18 +1106,25 @@ describe('PC App status ticker core, macOS Tray ticker, and Windows status pill'
         state: 'idle',
         recentMessages: [
           { role: 'user', text: '你: #1:(/home/k1/a.png) #2:(/home/k1/b.png) 这是个啥玩意??' },
+          { role: 'assistant', text: '/Users/me/Library/Application Support/com.imcodes/data' },
+          { role: 'assistant', text: '~/Documents/Annual Report Final.pdf' },
           { role: 'assistant', text: '请查看 C:\\build\\app.exe 和 [说明.md](file:///home/k1/a.md)' },
           { role: 'assistant', text: '`/Users/me/Desktop/项目 计划.pdf`' },
-          { role: 'assistant', text: 'AI: 修复了 [说明.md](readme.md)' },
+          { role: 'assistant', text: '[/file.txt](/file.txt)' },
+          { role: 'assistant', text: '下载 /tmp/report (1).pdf 后完成✅' },
+          { role: 'assistant', text: 'AI: 修复了 [说明](文档.md)' },
         ],
       },
       activeTasks: [],
     }, 'zh-CN');
     expect(legacyFormatted.recentItems).toEqual([
-      { role: 'user', text: '这是个啥玩意??' },
       { role: 'assistant', text: '请查看 和 说明.md' },
-      { role: 'assistant', text: '修复了 说明.md' },
+      { role: 'assistant', text: '下载 后完成✅' },
+      { role: 'assistant', text: '修复了 说明' },
     ]);
+    expect(legacyFormatted.tooltipText).not.toContain('Support/com.imcodes/data');
+    expect(legacyFormatted.tooltipText).not.toContain('/file.txt');
+    expect(legacyFormatted.tooltipText).not.toContain('(1).pdf');
     expect(legacyFormatted.tooltipText).not.toContain('你: 你:');
     expect(legacyFormatted.tooltipText).not.toContain('AI: AI:');
   });
