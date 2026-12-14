@@ -570,11 +570,13 @@ describe('pair_create end to end with no pool', () => {
       stopSession: async (name) => { removeSession(name); return true; },
     });
   });
-  afterEach(() => {
+  afterEach(async () => {
+    await taskPairService.waitForIdle();
     setPairSessionCreationDepsForTests(undefined);
     setTaskPairDeliveryDepsForTests(undefined);
     setTaskPairStoreForTests(undefined);
     for (const name of [BRAIN, ...createdNames.splice(0)]) removeSession(name);
+    for (const candidate of listSessions()) if (candidate.projectName === PROJECT) removeSession(candidate.name);
     if (previousEngine === undefined) delete process.env.IMCODES_SUPERVISION_ENGINE;
     else process.env.IMCODES_SUPERVISION_ENGINE = previousEngine;
   });
@@ -730,11 +732,13 @@ describe('configured execution pool auto-expansion, economy pool, diagnostics, a
     });
   });
 
-  afterEach(() => {
+  afterEach(async () => {
+    await taskPairService.waitForIdle();
     setPairSessionCreationDepsForTests(undefined);
     setTaskPairDeliveryDepsForTests(undefined);
     setTaskPairStoreForTests(undefined);
     for (const name of [BRAIN, ...createdNames.splice(0)]) removeSession(name);
+    for (const candidate of listSessions()) if (candidate.projectName === PROJECT) removeSession(candidate.name);
     if (previousEngine === undefined) delete process.env.IMCODES_SUPERVISION_ENGINE;
     else process.env.IMCODES_SUPERVISION_ENGINE = previousEngine;
   });
@@ -904,5 +908,182 @@ describe('configured execution pool auto-expansion, economy pool, diagnostics, a
       idempotencyKey: 'cfg-cap-3',
     });
     expect(third).toMatchObject({ status: 'ok', state: 'queued' });
+  });
+
+  it('configured pool with dependsOn defers creation while waiting and auto-creates + starts once dependency finishes', async () => {
+    const upstream = await handlers()[MEMORY_MCP_TOOL_NAMES.PAIR_CREATE]({
+      title: 'Upstream configured',
+      brief: '- [ ][ ] 1. Upstream step',
+      auditor: 'none',
+      idempotencyKey: 'cfg-dep-up',
+    });
+    expect(upstream).toMatchObject({ status: 'ok', state: 'working' });
+    const countBeforeDownstream = createdNames.length;
+
+    const downstream = await handlers()[MEMORY_MCP_TOOL_NAMES.PAIR_CREATE]({
+      title: 'Downstream configured',
+      brief: '- [ ][ ] 1. Downstream step',
+      dependsOn: [String(upstream.taskId)],
+      idempotencyKey: 'cfg-dep-down',
+    });
+    expect(downstream).toMatchObject({ status: 'ok', state: 'queued' });
+    expect(createdNames.length).toBe(countBeforeDownstream);
+
+    // Close upstream via pair_close -> scheduler reconciles suspensions & auto-provisions/dispatches downstream
+    const depAutomation = new TaskPairAutomation({
+      now: () => 1_700_000_000_000,
+      importLegacy: () => undefined,
+      isBusy: () => false,
+      provision: async ({ role, pool }) => {
+        const name = `deck_sub_pair_auto_cfg_sched_${createdNames.length + 1}`;
+        const model = role === 'auditor' ? 'gpt-6-sol' : (pool === 'economy' ? 'haiku' : 'sonnet');
+        const family = model === 'gpt-6-sol' ? 'openai' : 'anthropic';
+        const agentType = model === 'gpt-6-sol' ? 'codex-sdk' : 'claude-code-sdk';
+        upsertSession(session(name, {
+          parentSession: BRAIN, agentType, providerId: family, runtimeType: 'transport', activeModel: model,
+        }));
+        createdNames.push(name);
+        return name;
+      },
+    });
+    taskPairService.setScheduler(depAutomation);
+    try {
+      await handlers()[MEMORY_MCP_TOOL_NAMES.PAIR_CLOSE]({ taskId: String(upstream.taskId), action: 'done', force: true });
+      const upPair = getTaskPairStore().getPair(PROJECT, String(upstream.taskId))!.state;
+      if (upPair.executor) upsertSession({ ...getSession(upPair.executor)!, state: 'idle' });
+      await depAutomation.reconcileSuspensions();
+      await depAutomation.runQueue(PROJECT, BRAIN);
+      const downState = getTaskPairStore().getPair(PROJECT, String(downstream.taskId))!.state;
+      expect(downState.status).toBe('working');
+      expect(downState.executor).toBeTruthy();
+      expect(downState.auditor).toBeTruthy();
+    } finally {
+      taskPairService.setScheduler(undefined);
+    }
+  });
+});
+
+describe('unconfigured pool regression guard: skipped pool config with dependsOn, non-secondary upstream, and full capacity auto-starts without shortfall or #needsUserPoolChoice', () => {
+  const createdNames: string[] = [];
+  let seq = 0;
+  let automation: TaskPairAutomation;
+
+  beforeEach(() => {
+    process.env.IMCODES_SUPERVISION_ENGINE = 'pairs';
+    for (const candidate of listSessions()) if (candidate.projectName === PROJECT) removeSession(candidate.name);
+    setTaskPairStoreForTests(new TaskPairStore(':memory:'));
+    setTaskPairDeliveryDepsForTests({ send: async () => undefined });
+    upsertSession(brainRecord());
+    automation = new TaskPairAutomation({
+      now: () => 1_700_000_000_000,
+      importLegacy: () => undefined,
+      isBusy: () => false,
+    });
+    taskPairService.setScheduler(automation);
+    setPairSessionCreationDepsForTests({
+      createSession: async (request) => {
+        seq += 1;
+        const name = `deck_sub_pair_auto_nopool_reg_${seq}`;
+        upsertSession(session(name, {
+          parentSession: request.parentSessionName,
+          agentType: request.config.agentType,
+          providerId: request.config.providerFamily,
+          runtimeType: request.config.runtimeType,
+          activeModel: request.config.model,
+          pairCreatedMetadata: {
+            autoCreated: true,
+            source: TASK_PAIR_CREATED_SESSION_SOURCE,
+            createdBy: request.parentSessionName,
+            pairTaskId: request.metadata.pairTaskId,
+            role: request.metadata.role,
+            reason: request.metadata.reason,
+            createdAt: 1000,
+          },
+        }));
+        createdNames.push(name);
+        return {
+          ok: true,
+          created: true,
+          target: { name, parentSession: request.parentSessionName, projectName: PROJECT, role: 'w1', agentType: request.config.agentType, activeModel: request.config.model } as unknown as SessionRecord,
+          announced: true,
+        };
+      },
+      stopSession: async (name) => { removeSession(name); return true; },
+    });
+  });
+
+  afterEach(async () => {
+    await taskPairService.waitForIdle();
+    taskPairService.setScheduler(undefined);
+    setPairSessionCreationDepsForTests(undefined);
+    setTaskPairDeliveryDepsForTests(undefined);
+    setTaskPairStoreForTests(undefined);
+    for (const name of [...createdNames, BRAIN]) removeSession(name);
+    for (const candidate of listSessions()) if (candidate.projectName === PROJECT) removeSession(candidate.name);
+    createdNames.length = 0;
+    delete process.env.IMCODES_SUPERVISION_ENGINE;
+  });
+
+  const handlers = () => createMemoryMcpToolHandlers(caller, { sendDeps: { listSessions: () => listSessions() } });
+
+  it('unconfigured Brain with 0 default sessions and explicit non-secondary upstream allows dependsOn queueing and auto-starts on completion', async () => {
+    const upstream = await handlers()[MEMORY_MCP_TOOL_NAMES.PAIR_CREATE]({
+      title: 'Upstream explicit flagship',
+      brief: '- [ ][ ] 1. Upstream non-secondary work',
+      createExecutor: { model: 'opus' },
+      auditor: 'none',
+      executionPoolHandled: true,
+      idempotencyKey: 'nopool-up-1',
+    });
+    expect(upstream).toMatchObject({ status: 'ok', state: 'working' });
+    expect(listDefaultPoolSessions(BRAIN, new Set([BRAIN]))).toHaveLength(0);
+
+    // Downstream omits models and depends on upstream while unconfigured + 0 default sessions exist
+    const downstream = await handlers()[MEMORY_MCP_TOOL_NAMES.PAIR_CREATE]({
+      title: 'Downstream unconfigured dependent',
+      brief: '- [ ][ ] 1. Run after upstream',
+      dependsOn: [String(upstream.taskId)],
+      executionPoolHandled: true,
+      idempotencyKey: 'nopool-down-1',
+    });
+    expect(downstream).toMatchObject({ status: 'ok', state: 'queued' });
+    expect(getTaskPairStore().getPair(PROJECT, String(downstream.taskId))?.state.flags).not.toContain('no_pool_configured');
+
+    await handlers()[MEMORY_MCP_TOOL_NAMES.PAIR_CLOSE]({ taskId: String(upstream.taskId), action: 'done' });
+    await automation.reconcileSuspensions();
+    await automation.runQueue(PROJECT, BRAIN);
+    const downPair = getTaskPairStore().getPair(PROJECT, String(downstream.taskId))!.state;
+    expect(downPair.status).toBe('working');
+    expect(downPair.flags).not.toContain('no_pool_configured');
+    expect(downPair.executor).toBeTruthy();
+    expect(downPair.auditor).toBeTruthy();
+  });
+
+  it('unconfigured Brain at full concurrency (maxConcurrency=1) queues 2nd pair cleanly and auto-starts when capacity opens', async () => {
+    await handlers()[MEMORY_MCP_TOOL_NAMES.PAIR_SET_MAX_CONCURRENCY]({ maxConcurrency: 1 });
+    const first = await handlers()[MEMORY_MCP_TOOL_NAMES.PAIR_CREATE]({
+      title: 'First unconfigured slot',
+      brief: '- [ ][ ] 1. Hold concurrency slot',
+      executionPoolHandled: true,
+      idempotencyKey: 'nopool-cap-1',
+    });
+    expect(first).toMatchObject({ status: 'ok', state: 'working' });
+
+    const second = await handlers()[MEMORY_MCP_TOOL_NAMES.PAIR_CREATE]({
+      title: 'Second unconfigured waiting capacity',
+      brief: '- [ ][ ] 1. Wait for capacity',
+      executionPoolHandled: true,
+      idempotencyKey: 'nopool-cap-2',
+    });
+    expect(second).toMatchObject({ status: 'ok', state: 'queued' });
+    const secondBefore = getTaskPairStore().getPair(PROJECT, String(second.taskId))!.state;
+    expect(secondBefore.flags).not.toContain('no_pool_configured');
+
+    await handlers()[MEMORY_MCP_TOOL_NAMES.PAIR_CLOSE]({ taskId: String(first.taskId), action: 'done', force: true });
+    await automation.runQueue(PROJECT, BRAIN);
+    const secondAfter = getTaskPairStore().getPair(PROJECT, String(second.taskId))!.state;
+    expect(secondAfter.status).toBe('working');
+    expect(secondAfter.executor).toBeTruthy();
+    expect(secondAfter.auditor).toBeTruthy();
   });
 });

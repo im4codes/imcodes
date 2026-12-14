@@ -22,7 +22,7 @@ import {
 import { readSessionTextMessages, readSessionSummaries, readSessionToolEvents, resolveHistorySession, canReadSessionHistory } from './session-history.js';
 import { SESSION_TEXT_HISTORY_DEFAULT_LIMIT, SESSION_TEXT_HISTORY_MAX_LIMIT, SESSION_HISTORY_KINDS } from '../../shared/session-history.js';
 import { pausePair, resumePair, initialPairWait, validatePairDependencies } from './task-pairs/suspension.js';
-import { TASK_PAIR_MAX_DEPENDENCIES, TASK_PAIR_PAUSE_MODES } from '../../shared/task-pair-suspension.js';
+import { TASK_PAIR_MAX_DEPENDENCIES, TASK_PAIR_PAUSE_MODES, taskPairHoldsExecutionSlot } from '../../shared/task-pair-suspension.js';
 import { TASK_PAIR_TITLE_ACCESS_MAX_USERS, TASK_PAIR_TITLE_ACCESS_MAX_USER_CHARS, type TaskPairTitleTurn } from '../../shared/task-pair-title-access.js';
 import {
   ENTERPRISE_DELEGATION_ATTR_DISPATCH_ID,
@@ -59,7 +59,7 @@ import {
 import { emitTaskPairDaemonEvent, taskPairService } from './task-pairs/service.js';
 import { isPairsEngineProject, isTaskPairsAvailable, projectBrainSession, projectOfSession, resolveTaskPairMaxConcurrency, taskPairSupervisionStatus } from './task-pairs/engine.js';
 import { taskPairAutomation } from './task-pairs/scheduler.js';
-import { brainHasConfiguredPools, describeExecutionSelection } from './task-pairs/pool.js';
+import { brainHasConfiguredPools, describeExecutionSelection, isSessionBusy } from './task-pairs/pool.js';
 import { computeExecutionPoolRecommendations, PAIR_CREATE_EXECUTION_POOL_RECOMMENDATION_GUIDANCE } from './execution-pool-mcp-tools.js';
 import { loadModelTierKnowledge } from './model-tier-knowledge.js';
 import { probeExecutionPoolSdks } from './sdk-execution-pool-probe.js';
@@ -2405,7 +2405,12 @@ function createPairSupportHelpers(
       }
       const busyTarget = executorRecord?.state === 'running'
         || (auditor && auditor !== TASK_PAIR_NO_AUDITOR && byName.get(auditor)?.state === 'running');
-      const transition = dependencies.length > 0 || busyTarget || !executor || !auditor
+      const openSlotCount = store.listActivePairs(context.project).filter((pair) => (
+        pair.state.brain === brainName
+        && taskPairHoldsExecutionSlot(pair.state, (name) => isSessionBusy(name))
+      )).length;
+      const atConcurrencyCap = openSlotCount >= resolveTaskPairMaxConcurrency(brainName);
+      const transition = dependencies.length > 0 || busyTarget || atConcurrencyCap || !executor || !auditor
         ? taskPairService.applyMarker({
             project: context.project,
             writer: brainName,

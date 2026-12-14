@@ -215,7 +215,7 @@ export async function ensurePairSessions(input: EnsurePairSessionsInput, injecte
       )).length
     : 0;
   const maxConcurrency = store ? resolveTaskPairMaxConcurrency(input.brain) : Number.POSITIVE_INFINITY;
-  const deferToQueue = (input.dependsOn?.length ?? 0) > 0 || openSlotCount >= maxConcurrency;
+  const deferConfiguredPoolToQueue = (input.dependsOn?.length ?? 0) > 0 || openSlotCount >= maxConcurrency;
 
   let pickedExecutorName: string | undefined;
   let pickedAuditorName: string | undefined;
@@ -224,7 +224,7 @@ export async function ensurePairSessions(input: EnsurePairSessionsInput, injecte
     const unsettled: PairSessionRole[] = [];
     if (!executorSettled) unsettled.push('executor');
     if (!auditorSettled) unsettled.push('auditor');
-    if (unsettled.length > 0 && !deferToQueue) {
+    if (unsettled.length > 0) {
       const idle = listTaskPairCandidates({
         brain: input.brain, role: 'executor', pool: 'primary',
         exclude: new Set([input.brain, ...named]),
@@ -237,7 +237,7 @@ export async function ensurePairSessions(input: EnsurePairSessionsInput, injecte
         wanted.push({ role, spec: undefined, pool: role === 'auditor' ? 'primary' : executorPool, reason: TASK_PAIR_CREATED_SESSION_REASONS.DEFAULT });
       }
     }
-  } else if (!deferToQueue) {
+  } else if (!deferConfiguredPoolToQueue) {
     // Configured execution pool: reuse idle eligible pool members first (never double-assigning one session across both roles),
     // and auto-create any still-missing role from the pool so zero-session or busy-pool starts immediately without queueing.
     const reserved = new Set<string>([input.brain, ...named]);

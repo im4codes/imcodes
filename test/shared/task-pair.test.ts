@@ -1052,6 +1052,7 @@ describe('pair contract consistency regressions', () => {
     expect(contract).toContain('executionPoolHandled: true');
     expect(contract).toContain('do NOT re-apply or re-prompt on executionPoolRecommendation');
     expect(contract).toContain('recommendedPresets is empty');
+    expect(contract).toContain('actual concurrencyCap returned by execution_pool_set');
     expect(contract).toContain('Settings → Execution Pool');
     expect(contract).not.toContain('do NOT save silently before user confirmation');
     expect(contract).not.toContain('Wait for user confirmation; ONLY AFTER');

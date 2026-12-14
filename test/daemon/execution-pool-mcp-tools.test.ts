@@ -261,12 +261,18 @@ describe('execution pool MCP tools', () => {
     });
     expect(String(reloadedGet.askUser)).toContain('execution_pool_set');
     expect(String(reloadedGet.askUser)).toContain('recommended: true');
+    expect(String(reloadedGet.askUser)).toContain('actual concurrencyCap returned by execution_pool_set');
     expect(String(reloadedGet.askUser)).toContain('Settings → Execution Pool');
     expect(String(reloadedGet.askUser)).toContain('without blocking to ask for confirmation first');
     expect(String(reloadedGet.askUser)).toContain('executionPoolHandled: true');
     expect(String(reloadedGet.askUser)).not.toContain('Wait for user confirmation before calling execution_pool_set');
 
-    // 4. Atomic batch write of primaryEntries + economyEntries accepts completely new/unknown model IDs
+    const { PAIR_CREATE_EXECUTION_POOL_RECOMMENDATION_GUIDANCE } = await import('../../src/daemon/execution-pool-mcp-tools.js');
+    expect(PAIR_CREATE_EXECUTION_POOL_RECOMMENDATION_GUIDANCE).toContain('actual concurrencyCap returned by execution_pool_set');
+    expect(PAIR_CREATE_EXECUTION_POOL_RECOMMENDATION_GUIDANCE).toContain('brainModelHint');
+    expect(PAIR_CREATE_EXECUTION_POOL_RECOMMENDATION_GUIDANCE).toContain('Settings → Execution Pool');
+
+    // 4. Atomic batch write of primaryEntries + economyEntries accepts completely new/unknown model IDs and returns custom concurrencyCap
     const batchResult = await makeHandlers().execution_pool_set({
       primaryEntries: [
         { provider: 'claude-code-sdk', model: 'claude-aurora-7', role: 'executor' },
@@ -275,6 +281,7 @@ describe('execution pool MCP tools', () => {
       economyEntries: [
         { provider: 'codex-sdk', model: 'nova-x1', role: 'both' },
       ],
+      concurrencyCap: 7,
       autoPairingEnabled: true,
       auditByDefault: true,
     });
@@ -284,6 +291,7 @@ describe('execution pool MCP tools', () => {
       configured: true,
       autoPairingEnabled: true,
       auditByDefault: true,
+      concurrencyCap: 7,
       entries: [
         { provider: 'claude-code-sdk', model: 'claude-aurora-7', role: 'executor', pool: 'primary', enabled: true },
         { provider: 'codex-sdk', model: 'gpt-7-quasar', role: 'auditor', pool: 'primary', enabled: true },
