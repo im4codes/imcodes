@@ -410,6 +410,7 @@ import {
   type EnterpriseDelegationReceipt,
 } from '../../../shared/enterprise-delegation.js';
 import {
+  confirmMigratedSessionIdentity,
   deleteCanonicalProjectIdentityAtomic,
   getSessionIdentityProfile as getServerSessionIdentityProfile,
   getSessionIdentityProfileState as getServerSessionIdentityProfileState,
@@ -429,7 +430,6 @@ import {
   isLocalProjectIdentityOverrideKey,
   parseLocalProjectIdentityOverrideKey,
   sessionIdentityCanonicalProjectKey,
-  sessionIdentityContentLength,
   sessionIdentityProjectKey,
   sessionIdentityScopeKeyError,
   sessionIdentitySessionKey,
@@ -4030,7 +4030,6 @@ export class WsBridge {
   private syncedCanonicalProjectKeys = new Set<string>();
   private pendingProjectSyncBatches = new Map<string, { totalChunks: number; chunks: Map<number, string[]> }>();
   private lastProjectIdentityPushed = new Map<string, { revision: number; deleted: boolean; contentHash?: string }>();
-  private localProjectMetadata = new Map<string, { contentHash: string; revision: number; updatedAt: number }>();
 
   /**
    * File transfer correlation: requestId → { resolve, reject, timer }.
@@ -6998,22 +6997,6 @@ export class WsBridge {
     return info.scopeKey;
   }
 
-  /**
-   * Identity-over-lease (phase 2): pure server-side, never touches the
-   * daemon. Same access rule as the HTTP identity routes (see
-   * canonicalIdentityScopeKeyForSocket); anything else gets `ok: false` and
-   * falls back to the HTTP relay path.
-   */
-  setLocalProjectMetadata(scopeKey: string, meta: { contentHash: string; revision: number; updatedAt: number }): void {
-    if (!scopeKey || isCanonicalProjectIdentityKey(scopeKey) || isLocalProjectIdentityOverrideKey(scopeKey)) return;
-    this.localProjectMetadata.set(scopeKey, meta);
-  }
-
-  clearLocalProjectMetadata(scopeKey: string): void {
-    if (!scopeKey) return;
-    this.localProjectMetadata.delete(scopeKey);
-  }
-
   private async handleSessionIdentityResolveQuery(ws: WebSocket, msg: Record<string, unknown>): Promise<void> {
     const requestId = typeof msg.requestId === 'string' ? msg.requestId : '';
     if (!requestId) return;
@@ -7021,26 +7004,9 @@ export class WsBridge {
     const sessionName = typeof msg.sessionName === 'string' ? msg.sessionName : '';
     const ownerUserId = this.daemonOwnerUserId;
     if (scope === 'project') {
-      const info = sessionName ? this.resolveSessionIdentityProjectInfo(sessionName) : null;
-      // Canonical cross-device PROJECT is server-authoritative (HTTP + PG), never direct-lease.
-      if (info?.isCanonical) {
-        safeSend(ws, JSON.stringify({ type: SESSION_IDENTITY_WS.RESOLVE_RESPONSE, requestId, ok: false }));
-        return;
-      }
-      const scopeKey = this.canonicalIdentityScopeKeyForSocket(ws, scope, sessionName);
-      if (!ownerUserId || !scopeKey) {
-        safeSend(ws, JSON.stringify({ type: SESSION_IDENTITY_WS.RESOLVE_RESPONSE, requestId, ok: false }));
-        return;
-      }
-      // Non-canonical PROJECT metadata never touches shared PG session_identity_metadata.
-      const localMeta = this.localProjectMetadata.get(scopeKey);
-      safeSend(ws, JSON.stringify({
-        type: SESSION_IDENTITY_WS.RESOLVE_RESPONSE,
-        requestId,
-        ok: true,
-        scopeKey,
-        ...(localMeta ? { contentHash: localMeta.contentHash, revision: localMeta.revision, updatedAt: localMeta.updatedAt } : {}),
-      }));
+      // Both canonical cross-device and local/non-canonical PROJECT reads go through the
+      // HTTP -> PG / daemon RPC route directly so live daemon content is never misread as missing.
+      safeSend(ws, JSON.stringify({ type: SESSION_IDENTITY_WS.RESOLVE_RESPONSE, requestId, ok: false }));
       return;
     }
     const scopeKey = scope ? this.canonicalIdentityScopeKeyForSocket(ws, scope, sessionName) : null;
@@ -7781,7 +7747,6 @@ export class WsBridge {
         this.pendingProjectSyncBatches.clear();
         this.mainCanonicalProjectKeys.clear();
         this.subCanonicalProjectKeys.clear();
-        this.localProjectMetadata.clear();
         const baseServerName = typeof server.name === 'string' && server.name.trim() ? server.name.trim() : null;
         this.serverName = pendingClaimForGen?.serverName?.trim()
           ? pendingClaimForGen.serverName.trim()
@@ -20792,8 +20757,8 @@ export class WsBridge {
   ): void {
     const deleted = Boolean(payload.deleted);
     const prev = this.lastProjectIdentityPushed.get(payload.scopeKey);
+    if (prev && payload.revision < prev.revision) return;
     if (!force && prev) {
-      if (payload.revision < prev.revision) return;
       if (
         prev.deleted === deleted
         && prev.revision === payload.revision
@@ -21469,21 +21434,8 @@ export class WsBridge {
     const scope = msg.scope === 'project' || msg.scope === 'session' ? msg.scope : undefined;
     const scopeKey = typeof msg.scopeKey === 'string' ? msg.scopeKey : undefined;
     if (!scope || !scopeKey) return;
-    // Non-canonical PROJECT and local:* overrides never touch shared PG metadata;
-    // non-canonical per-daemon metadata lives strictly on this WsBridge instance.
+    // Non-canonical PROJECT and local:* overrides never touch shared PG metadata.
     if (scope === 'project') {
-      if (isLocalProjectIdentityOverrideKey(scopeKey) || isCanonicalProjectIdentityKey(scopeKey)) return;
-      if (msg.deleted === true) {
-        this.clearLocalProjectMetadata(scopeKey);
-        return;
-      }
-      const contentHash = typeof msg.contentHash === 'string' ? msg.contentHash : undefined;
-      if (!contentHash) return;
-      this.setLocalProjectMetadata(scopeKey, {
-        contentHash,
-        revision: typeof msg.revision === 'number' ? msg.revision : 1,
-        updatedAt: typeof msg.updatedAt === 'number' ? msg.updatedAt : Date.now(),
-      });
       return;
     }
     try {
@@ -21774,15 +21726,38 @@ export class WsBridge {
         }
         this.pendingProjectSyncBatches.delete(batchId);
         this.syncedCanonicalProjectKeys = nextSet;
+        for (const [k, v] of this.mainCanonicalProjectKeys) {
+          if (!nextSet.has(v)) this.mainCanonicalProjectKeys.delete(k);
+        }
+        for (const [k, v] of this.subCanonicalProjectKeys) {
+          if (!nextSet.has(v)) this.subCanonicalProjectKeys.delete(k);
+        }
       }
     } else {
-      this.syncedCanonicalProjectKeys = new Set(projects.map((p) => p.scopeKey));
+      const nextSet = new Set(projects.map((p) => p.scopeKey));
+      this.syncedCanonicalProjectKeys = nextSet;
+      for (const [k, v] of this.mainCanonicalProjectKeys) {
+        if (!nextSet.has(v)) this.mainCanonicalProjectKeys.delete(k);
+      }
+      for (const [k, v] of this.subCanonicalProjectKeys) {
+        if (!nextSet.has(v)) this.subCanonicalProjectKeys.delete(k);
+      }
     }
 
     const db = this.db;
+    const originWs = this.daemonWs;
+    const isStillActiveForProject = (scopeKey: string): boolean => (
+      originWs !== null
+      && this.daemonWs === originWs
+      && this.daemonOwnerUserId === userId
+      && this.isDaemonConnected()
+      && this.hasCanonicalProjectIdentityKey(scopeKey)
+    );
     for (const entry of projects) {
+      if (!isStillActiveForProject(entry.scopeKey)) continue;
       try {
         const state = await getServerSessionIdentityProfileState(db, userId, SESSION_IDENTITY_SCOPES.PROJECT, entry.scopeKey);
+        if (!isStillActiveForProject(entry.scopeKey)) continue;
         if (state?.isDeleted) {
           this.sendSessionIdentityProjectPush({
             scopeKey: entry.scopeKey,
@@ -21814,11 +21789,13 @@ export class WsBridge {
           declaredContentHash: entry.contentHash,
           excludeServerId: this.serverId,
           fetchLocalContent: async () => {
+            if (!isStillActiveForProject(entry.scopeKey)) return null;
             const localResp = await this.sendSessionIdentityLocalRequest(
               `identity-sync-backfill-${randomUUID()}`,
               { op: 'get', scope: SESSION_IDENTITY_SCOPES.PROJECT, scopeKey: entry.scopeKey },
               SESSION_IDENTITY_LOCAL_RPC_TIMEOUT_MS,
             ).catch(() => null);
+            if (!isStillActiveForProject(entry.scopeKey)) return null;
             if (!localResp || localResp.status !== 'ok' || typeof localResp.content !== 'string' || !localResp.content.trim()) {
               return null;
             }
@@ -21826,12 +21803,14 @@ export class WsBridge {
           },
         });
         if (outcome.status === 'deleted') {
-          this.sendSessionIdentityProjectPush({
-            scopeKey: entry.scopeKey,
-            deleted: true,
-            revision: outcome.state.profile.revision,
-            updatedAt: outcome.state.deletedAt ?? outcome.state.profile.updatedAt,
-          }, true);
+          if (isStillActiveForProject(entry.scopeKey)) {
+            this.sendSessionIdentityProjectPush({
+              scopeKey: entry.scopeKey,
+              deleted: true,
+              revision: outcome.state.profile.revision,
+              updatedAt: outcome.state.deletedAt ?? outcome.state.profile.updatedAt,
+            }, true);
+          }
         } else if (outcome.status === 'backfilled') {
           WsBridge.pushProjectIdentityToLocalDaemons({
             userId,
@@ -21844,6 +21823,7 @@ export class WsBridge {
             excludeServerId: outcome.truncated ? undefined : this.serverId,
           });
         } else if (outcome.status === 'already_populated') {
+          if (!isStillActiveForProject(entry.scopeKey)) continue;
           const latestProj = projectProfileForSync(outcome.state.profile);
           if (latestProj.profile.content && latestProj.profile.contentHash !== entry.contentHash) {
             this.sendSessionIdentityProjectPush({
@@ -21919,28 +21899,12 @@ export class WsBridge {
       const contentHash = (entry as Record<string, unknown>).contentHash;
       if ((scope !== 'project' && scope !== 'session') || typeof scopeKey !== 'string' || typeof contentHash !== 'string') continue;
       try {
-        const current = await getServerSessionIdentityProfile(this.db, userId, scope, scopeKey);
-        // Only clear when the daemon's confirmed hash still matches what the
-        // server has -- a concurrent edit after the migrate snapshot was
-        // read must never be silently discarded.
-        if (!current || current.contentHash !== contentHash) continue;
-        await upsertSessionIdentityMetadata(this.db, {
-          userId, scope, scopeKey, contentHash,
-          contentLength: sessionIdentityContentLength(current.content),
-          source: current.source,
-          sourceFile: current.sourceFile,
+        await confirmMigratedSessionIdentity(this.db, {
+          userId,
+          scope,
+          scopeKey,
+          contentHash,
         });
-        // Only a SESSION key names one daemon (it embeds the serverId). A
-        // PROJECT key is shared by every daemon of the user that runs that
-        // project, so clearing it on the first confirm would strand the
-        // others: keep the server copy for PROJECT rows so each daemon can
-        // still migrate its own copy.
-        if (scope === 'session') {
-          await this.db.execute(
-            `UPDATE session_identity_profiles SET content = NULL WHERE user_id = $1 AND scope = $2 AND scope_key = $3 AND content_hash = $4`,
-            [userId, scope, scopeKey, contentHash],
-          );
-        }
       } catch (error) {
         logger.warn({ err: error, serverId: this.serverId, scope, scopeKey }, 'session identity migrate confirm failed');
       }

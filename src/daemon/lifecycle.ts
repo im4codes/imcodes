@@ -1598,7 +1598,7 @@ export async function startup(): Promise<DaemonContext> {
     setSessionPersistCallback(async (record, name, opts) => {
       if (serverLink) {
         if (record) maybeSyncCanonicalProjectForSession(record, serverLink);
-        void syncActiveProjectSubscriptions(serverLink);
+        void syncActiveProjectSubscriptions(serverLink).catch(() => {});
       }
       const queue = sessionPersistQueue;
       if (queue) {

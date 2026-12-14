@@ -71,8 +71,8 @@ afterEach(() => {
 describe('fetchSessionIdentityProfileDirectFirst', () => {
   it('falls back to the HTTP path with zero extra ticks when ws is missing', async () => {
     const context = makeContext();
-    fetchSessionIdentityProfileMock.mockResolvedValue({ scope: 'project', scopeKey: 'p', source: 'web', content: 'x', contentHash: 'h', revision: 1, updatedAt: 0 });
-    const result = await fetchSessionIdentityProfileDirectFirst('project', 'p', context, null);
+    fetchSessionIdentityProfileMock.mockResolvedValue({ scope: 'session', scopeKey: 's', source: 'web', content: 'x', contentHash: 'h', revision: 1, updatedAt: 0 });
+    const result = await fetchSessionIdentityProfileDirectFirst('session', 's', context, null);
     expect(result?.content).toBe('x');
     expect(getSessionIdentityDirectMock).not.toHaveBeenCalled();
   });
@@ -82,16 +82,16 @@ describe('fetchSessionIdentityProfileDirectFirst', () => {
     supportsSessionIdentityDirectMock.mockReturnValue(false);
     fetchSessionIdentityProfileMock.mockResolvedValue(null);
     const ws = makeWs(() => ({ scopeKey: 'resolved-key' }));
-    await fetchSessionIdentityProfileDirectFirst('project', 'p', context, ws as never);
+    await fetchSessionIdentityProfileDirectFirst('session', 's', context, ws as never);
     expect(getSessionIdentityDirectMock).not.toHaveBeenCalled();
-    expect(fetchSessionIdentityProfileMock).toHaveBeenCalledWith('project', 'p', context);
+    expect(fetchSessionIdentityProfileMock).toHaveBeenCalledWith('session', 's', context);
   });
 
   it('falls back to the HTTP path when the resolve is denied or unanswered, instead of reporting an empty identity', async () => {
     const context = makeContext();
     const ws = makeWs(() => null);
-    fetchSessionIdentityProfileMock.mockResolvedValue({ scope: 'project', scopeKey: 'p', source: 'web', content: 'from-http', contentHash: 'h', revision: 1, updatedAt: 0 });
-    const result = await fetchSessionIdentityProfileDirectFirst('project', 'p', context, ws as never);
+    fetchSessionIdentityProfileMock.mockResolvedValue({ scope: 'session', scopeKey: 's', source: 'web', content: 'from-http', contentHash: 'h', revision: 1, updatedAt: 0 });
+    const result = await fetchSessionIdentityProfileDirectFirst('session', 's', context, ws as never);
     expect(result?.content).toBe('from-http');
     expect(getSessionIdentityDirectMock).not.toHaveBeenCalled();
   });
@@ -99,7 +99,7 @@ describe('fetchSessionIdentityProfileDirectFirst', () => {
   it('skips the direct path entirely when the context has no session name (the server pins keys to a covered session)', async () => {
     const ws = makeWs(() => ({ scopeKey: 'resolved-key', contentHash: 'abc' }));
     fetchSessionIdentityProfileMock.mockResolvedValue(null);
-    await fetchSessionIdentityProfileDirectFirst('project', 'p', { serverId: 'srv-nosession' }, ws as never);
+    await fetchSessionIdentityProfileDirectFirst('session', 's', { serverId: 'srv-nosession' }, ws as never);
     expect(fetchSessionIdentityProfileMock).toHaveBeenCalled();
     expect(getSessionIdentityDirectMock).not.toHaveBeenCalled();
   });
@@ -108,16 +108,16 @@ describe('fetchSessionIdentityProfileDirectFirst', () => {
     const context = makeContext();
     const ws = makeWs(() => ({ scopeKey: 'resolved-key', contentHash: 'abc', revision: 3, updatedAt: 42 }));
     getSessionIdentityDirectMock.mockResolvedValue({ content: 'hello world' });
-    const result = await fetchSessionIdentityProfileDirectFirst('project', 'p', context, ws as never);
-    expect(result).toEqual({ scope: 'project', scopeKey: 'resolved-key', source: 'web', content: 'hello world', contentHash: 'abc', revision: 3, updatedAt: 42 });
-    expect(getSessionIdentityDirectMock).toHaveBeenCalledWith(ws, context.serverId, 'project', 'resolved-key', context.sessionName);
+    const result = await fetchSessionIdentityProfileDirectFirst('session', 's', context, ws as never);
+    expect(result).toEqual({ scope: 'session', scopeKey: 'resolved-key', source: 'web', content: 'hello world', contentHash: 'abc', revision: 3, updatedAt: 42 });
+    expect(getSessionIdentityDirectMock).toHaveBeenCalledWith(ws, context.serverId, 'session', 'resolved-key', context.sessionName);
     expect(fetchSessionIdentityProfileMock).not.toHaveBeenCalled();
   });
 
   it('returns null without a direct fetch when the resolved hash is empty (never-saved key)', async () => {
     const context = makeContext();
     const ws = makeWs(() => ({ scopeKey: 'resolved-key' }));
-    const result = await fetchSessionIdentityProfileDirectFirst('project', 'p', context, ws as never);
+    const result = await fetchSessionIdentityProfileDirectFirst('session', 's', context, ws as never);
     expect(result).toBeNull();
     expect(getSessionIdentityDirectMock).not.toHaveBeenCalled();
   });
@@ -126,10 +126,10 @@ describe('fetchSessionIdentityProfileDirectFirst', () => {
     const context = makeContext();
     const ws = makeWs(() => ({ scopeKey: 'resolved-key', contentHash: 'abc', revision: 1, updatedAt: 0 }));
     getSessionIdentityDirectMock.mockResolvedValue({ content: 'first' });
-    await fetchSessionIdentityProfileDirectFirst('project', 'p', context, ws as never);
+    await fetchSessionIdentityProfileDirectFirst('session', 's', context, ws as never);
     expect(getSessionIdentityDirectMock).toHaveBeenCalledTimes(1);
 
-    const result = await fetchSessionIdentityProfileDirectFirst('project', 'p', context, ws as never);
+    const result = await fetchSessionIdentityProfileDirectFirst('session', 's', context, ws as never);
     expect(result?.content).toBe('first');
     expect(getSessionIdentityDirectMock).toHaveBeenCalledTimes(1);
   });
@@ -138,10 +138,10 @@ describe('fetchSessionIdentityProfileDirectFirst', () => {
     const context = makeContext();
     const ws = makeWs(() => ({ scopeKey: 'resolved-key-throws', contentHash: 'throws-hash', revision: 1, updatedAt: 0 }));
     getSessionIdentityDirectMock.mockRejectedValue(new Error('lease_failed'));
-    fetchSessionIdentityProfileMock.mockResolvedValue({ scope: 'project', scopeKey: 'p', source: 'web', content: 'fallback', contentHash: 'h', revision: 1, updatedAt: 0 });
-    const result = await fetchSessionIdentityProfileDirectFirst('project', 'p', context, ws as never);
+    fetchSessionIdentityProfileMock.mockResolvedValue({ scope: 'session', scopeKey: 's', source: 'web', content: 'fallback', contentHash: 'h', revision: 1, updatedAt: 0 });
+    const result = await fetchSessionIdentityProfileDirectFirst('session', 's', context, ws as never);
     expect(result?.content).toBe('fallback');
-    expect(fetchSessionIdentityProfileMock).toHaveBeenCalledWith('project', 'p', context);
+    expect(fetchSessionIdentityProfileMock).toHaveBeenCalledWith('session', 's', context);
   });
 
   it('falls back to the HTTP path once the direct attempt exceeds its budget, without waiting for it to settle', async () => {
@@ -153,23 +153,23 @@ describe('fetchSessionIdentityProfileDirectFirst', () => {
     // not resolveIdentityDirect's own inner 4s timeout -- can be what ends it.
     const ws = makeWs(() => ({ scopeKey: 'resolved-key-hang', contentHash: 'hang-hash', revision: 1, updatedAt: 0 }));
     getSessionIdentityDirectMock.mockReturnValue(new Promise(() => { /* never resolves */ }));
-    fetchSessionIdentityProfileMock.mockResolvedValue({ scope: 'project', scopeKey: 'p', source: 'web', content: 'via-fallback', contentHash: 'h', revision: 1, updatedAt: 0 });
+    fetchSessionIdentityProfileMock.mockResolvedValue({ scope: 'session', scopeKey: 's', source: 'web', content: 'via-fallback', contentHash: 'h', revision: 1, updatedAt: 0 });
 
-    const pending = fetchSessionIdentityProfileDirectFirst('project', 'p', context, ws as never);
+    const pending = fetchSessionIdentityProfileDirectFirst('session', 's', context, ws as never);
     await vi.advanceTimersByTimeAsync(8_000);
     const result = await pending;
 
     expect(result?.content).toBe('via-fallback');
-    expect(fetchSessionIdentityProfileMock).toHaveBeenCalledWith('project', 'p', context);
+    expect(fetchSessionIdentityProfileMock).toHaveBeenCalledWith('session', 's', context);
   });
 });
 
 describe('saveSessionIdentityProfileDirectFirst', () => {
-  const INPUT = { scope: 'project' as const, scopeKey: 'p', content: 'new content' };
+  const INPUT = { scope: 'session' as const, scopeKey: 's', content: 'new content' };
 
   it('falls back to the HTTP path with zero extra ticks when ws is missing', async () => {
     const context = makeContext();
-    saveSessionIdentityProfileMock.mockResolvedValue({ scope: 'project', scopeKey: 'p', source: 'web', content: 'new content', contentHash: 'h', revision: 1, updatedAt: 0 });
+    saveSessionIdentityProfileMock.mockResolvedValue({ scope: 'session', scopeKey: 's', source: 'web', content: 'new content', contentHash: 'h', revision: 1, updatedAt: 0 });
     const result = await saveSessionIdentityProfileDirectFirst(INPUT, context, null);
     expect(result.content).toBe('new content');
     expect(setSessionIdentityDirectMock).not.toHaveBeenCalled();
@@ -180,15 +180,15 @@ describe('saveSessionIdentityProfileDirectFirst', () => {
     const ws = makeWs(() => ({ scopeKey: 'resolved-key' }));
     setSessionIdentityDirectMock.mockResolvedValue({ contentHash: 'newhash', revision: 2, updatedAt: 99 });
     const result = await saveSessionIdentityProfileDirectFirst(INPUT, context, ws as never);
-    expect(result).toEqual({ scope: 'project', scopeKey: 'resolved-key', source: 'web', content: 'new content', contentHash: 'newhash', revision: 2, updatedAt: 99 });
-    expect(setSessionIdentityDirectMock).toHaveBeenCalledWith(ws, context.serverId, 'project', 'resolved-key', 'new content', context.sessionName);
+    expect(result).toEqual({ scope: 'session', scopeKey: 'resolved-key', source: 'web', content: 'new content', contentHash: 'newhash', revision: 2, updatedAt: 99 });
+    expect(setSessionIdentityDirectMock).toHaveBeenCalledWith(ws, context.serverId, 'session', 'resolved-key', 'new content', context.sessionName);
     expect(saveSessionIdentityProfileMock).not.toHaveBeenCalled();
   });
 
   it('falls back to the HTTP path when the key cannot be resolved at all', async () => {
     const context = makeContext();
     const ws = makeWs(() => null);
-    saveSessionIdentityProfileMock.mockResolvedValue({ scope: 'project', scopeKey: 'p', source: 'web', content: 'new content', contentHash: 'h', revision: 1, updatedAt: 0 });
+    saveSessionIdentityProfileMock.mockResolvedValue({ scope: 'session', scopeKey: 's', source: 'web', content: 'new content', contentHash: 'h', revision: 1, updatedAt: 0 });
     const result = await saveSessionIdentityProfileDirectFirst(INPUT, context, ws as never);
     expect(result.content).toBe('new content');
     expect(saveSessionIdentityProfileMock).toHaveBeenCalledWith(INPUT, context);
@@ -203,7 +203,7 @@ describe('saveSessionIdentityProfileDirectFirst', () => {
     // inner 4s timeout -- can be what ends it.
     const ws = makeWs(() => ({ scopeKey: 'resolved-key-hang-save' }));
     setSessionIdentityDirectMock.mockReturnValue(new Promise(() => { /* never resolves */ }));
-    saveSessionIdentityProfileMock.mockResolvedValue({ scope: 'project', scopeKey: 'p', source: 'web', content: 'new content', contentHash: 'h', revision: 1, updatedAt: 0 });
+    saveSessionIdentityProfileMock.mockResolvedValue({ scope: 'session', scopeKey: 's', source: 'web', content: 'new content', contentHash: 'h', revision: 1, updatedAt: 0 });
 
     const pending = saveSessionIdentityProfileDirectFirst(INPUT, context, ws as never);
     await vi.advanceTimersByTimeAsync(8_000);
@@ -219,7 +219,7 @@ describe('saveSessionIdentityProfileDirectFirst', () => {
       const context = makeContext();
       const ws = makeWs(() => ({ scopeKey: 'resolved-key' }));
       setSessionIdentityDirectMock.mockRejectedValue(new Error('lease_failed'));
-      saveSessionIdentityProfileMock.mockResolvedValue({ scope: 'project', scopeKey: 'p', source: 'web', content: 'new content', contentHash: 'h', revision: 1, updatedAt: 0 });
+      saveSessionIdentityProfileMock.mockResolvedValue({ scope: 'session', scopeKey: 's', source: 'web', content: 'new content', contentHash: 'h', revision: 1, updatedAt: 0 });
 
       // First call: direct genuinely attempted and fails, falls back.
       await saveSessionIdentityProfileDirectFirst(INPUT, context, ws as never);
@@ -380,6 +380,36 @@ describe('clearSessionIdentityProfileDirectFirst', () => {
       }),
       context,
     );
+    expect(setSessionIdentityDirectMock).not.toHaveBeenCalled();
+
+    // Non-canonical local project ('tmp') also ALWAYS uses HTTP -> daemon RPC so MCP writes & reconnects stay accurate
+    fetchSessionIdentityProfileMock.mockResolvedValueOnce({
+      scope: 'project',
+      scopeKey: 'tmp',
+      source: 'mcp',
+      content: 'MCP tmp identity',
+      contentHash: 'h-tmp',
+      revision: 2,
+      updatedAt: 400,
+    });
+    const nonCanonFetched = await fetchSessionIdentityProfileDirectFirst('project', 'tmp', context, ws as never);
+    expect(nonCanonFetched?.content).toBe('MCP tmp identity');
+    expect(getSessionIdentityDirectMock).not.toHaveBeenCalled();
+
+    saveSessionIdentityProfileMock.mockResolvedValueOnce({
+      scope: 'project',
+      scopeKey: 'tmp',
+      source: 'web',
+      content: 'Saved tmp identity',
+      contentHash: 'h-tmp-2',
+      revision: 3,
+      updatedAt: 500,
+    });
+    await saveSessionIdentityProfileDirectFirst({
+      scope: 'project',
+      scopeKey: 'tmp',
+      content: 'Saved tmp identity',
+    }, context, ws as never);
     expect(setSessionIdentityDirectMock).not.toHaveBeenCalled();
   });
 });

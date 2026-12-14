@@ -528,9 +528,6 @@ export async function handleSessionIdentityPut<
   // Non-canonical PROJECT and local:* overrides are strictly single-daemon local
   // and must never write into shared PG session_identity_metadata.
   if (scope === SESSION_IDENTITY_SCOPES.PROJECT) {
-    if (!isLocalProjectIdentityOverrideKey(scopeKey) && serverId) {
-      WsBridge.get(serverId).setLocalProjectMetadata?.(scopeKey, { contentHash, revision, updatedAt });
-    }
     return c.json({
       profile: { scope, scopeKey, content, contentHash, revision, updatedAt, source: 'web' as const },
       canonicalProject: putProjectCanonicalFlag ?? false,
@@ -627,7 +624,7 @@ export async function handleSessionIdentityDelete<
         scopeKey: resolvedScopeKey,
         source: 'web',
       });
-      if (outcome.deleted) {
+      if (outcome.tombstoneWritten) {
         WsBridge.pushProjectIdentityToLocalDaemons({
           userId: ownerUserId,
           scopeKey: resolvedScopeKey,
@@ -635,6 +632,8 @@ export async function handleSessionIdentityDelete<
           revision: outcome.revision,
           updatedAt: outcome.deletedAt,
         });
+      }
+      if (outcome.deleted || outcome.tombstoneWritten) {
         maybeSyncLegacyProjectDaemon(serverId, { op: 'delete', scopeKey: resolvedScopeKey });
       }
       return c.json({ deleted: outcome.deleted });
@@ -647,9 +646,6 @@ export async function handleSessionIdentityDelete<
   if (!daemon.ok) return daemon.response;
   const deletedScopeKey = typeof daemon.body.scopeKey === 'string' && daemon.body.scopeKey ? daemon.body.scopeKey : scopeKey;
   if (scope === SESSION_IDENTITY_SCOPES.PROJECT) {
-    if (!isLocalProjectIdentityOverrideKey(deletedScopeKey) && serverId) {
-      WsBridge.get(serverId).clearLocalProjectMetadata?.(deletedScopeKey);
-    }
     return c.json({ deleted: true });
   }
   const deleted = deletedScopeKey ? await deleteSessionIdentityMetadata(c.env.DB, ownerUserId, scope, deletedScopeKey) : false;

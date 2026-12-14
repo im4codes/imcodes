@@ -408,12 +408,12 @@ describe('WsBridge share-scoped sockets', () => {
       };
     };
 
-    // Member: canonical keys for the named session.
+    // Member: canonical session key succeeds; project scope returns ok=false (server-authoritative / HTTP RPC).
     expect((await resolve(member, 'session', 'deck_proj_brain')).response).toMatchObject({ ok: true, scopeKey: `${serverId}:deck_proj_brain` });
-    expect((await resolve(member, 'project', 'deck_proj_brain')).response).toMatchObject({ ok: true, scopeKey: 'proj-a' });
-    // Covered participant: same canonical keys, so it gets the direct path too.
+    expect((await resolve(member, 'project', 'deck_proj_brain')).response).toMatchObject({ ok: false });
+    // Covered participant: same behavior (session gets direct key, project forces HTTP relay).
     expect((await resolve(participant, 'session', 'deck_proj_brain')).response).toMatchObject({ ok: true, scopeKey: `${serverId}:deck_proj_brain` });
-    expect((await resolve(participant, 'project', 'deck_proj_brain')).response).toMatchObject({ ok: true, scopeKey: 'proj-a' });
+    expect((await resolve(participant, 'project', 'deck_proj_brain')).response).toMatchObject({ ok: false });
     // A participant asking about a session/project outside the share: rejected by the policy gate, no key disclosed.
     const outside = await resolve(participant, 'project', 'deck_other_brain');
     expect(outside.response).toBeUndefined();

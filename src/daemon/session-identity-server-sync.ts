@@ -24,8 +24,8 @@ import {
 import { listSessions, type SessionRecord } from '../store/session-store.js';
 import type { ServerLink } from './server-link.js';
 import {
+  applyCanonicalProjectCloudSync,
   getLocalSessionIdentityProfile,
-  getProjectCloudRevisionWatermark,
   isSessionIdentityMigrated,
   listLocalSessionIdentityMetadata,
   markSessionIdentityMigrated,
@@ -33,7 +33,6 @@ import {
   putLocalSessionIdentityProfileExact,
   removeLocalSessionIdentityProfile,
   removeLocalSessionIdentityProfileQuiet,
-  setProjectCloudRevisionWatermark,
   stripProtectedCloudDocsFromUserIdentity,
 } from './session-identity-local-store.js';
 import {
@@ -135,47 +134,34 @@ export async function handleSessionIdentityPush(cmd: Record<string, unknown>): P
     }
     await enqueueProjectPush(scopeKey, async () => {
       try {
-        const watermark = await getProjectCloudRevisionWatermark(scopeKey);
-        const existing = await getLocalSessionIdentityProfile(SESSION_IDENTITY_SCOPES.PROJECT, scopeKey);
         const revision = typeof cmd.revision === 'number' && Number.isFinite(cmd.revision)
           ? Math.trunc(cmd.revision)
           : undefined;
         if (cmd.deleted === true) {
-          if (revision !== undefined && watermark !== null && revision < watermark) {
-            return;
-          }
-          await removeLocalSessionIdentityProfileQuiet(SESSION_IDENTITY_SCOPES.PROJECT, scopeKey);
-          if (revision !== undefined) {
-            await setProjectCloudRevisionWatermark(scopeKey, revision);
-          }
-          await syncSessionIdentities();
+          const outcome = await applyCanonicalProjectCloudSync({
+            scopeKey,
+            deleted: true,
+            revision,
+            updatedAt: typeof cmd.updatedAt === 'number' && Number.isFinite(cmd.updatedAt) ? cmd.updatedAt : undefined,
+          });
+          if (outcome.applied) await syncSessionIdentities();
           return;
         }
         if (typeof cmd.content !== 'string') return;
-        const effectiveRev = revision ?? 1;
-        const updatedAt = typeof cmd.updatedAt === 'number' && Number.isFinite(cmd.updatedAt) ? cmd.updatedAt : Date.now();
-        if (watermark !== null && (effectiveRev < watermark || (effectiveRev === watermark && !existing))) {
-          return;
-        }
         const { content, truncated } = truncateSessionIdentityForSync(cmd.content, SESSION_IDENTITY_SCOPES.PROJECT);
         if (!content) return;
         const contentHash = !truncated && typeof cmd.contentHash === 'string' && cmd.contentHash
           ? cmd.contentHash
           : createHash('sha256').update(content, 'utf8').digest('hex');
-        if (watermark !== null && effectiveRev === watermark && existing?.contentHash === contentHash) {
-          return;
-        }
-        await putLocalSessionIdentityProfileExact({
-          scope: SESSION_IDENTITY_SCOPES.PROJECT,
+        const outcome = await applyCanonicalProjectCloudSync({
           scopeKey,
+          deleted: false,
+          revision: revision ?? 1,
+          updatedAt: typeof cmd.updatedAt === 'number' && Number.isFinite(cmd.updatedAt) ? cmd.updatedAt : Date.now(),
           content,
           contentHash,
-          revision: effectiveRev,
-          updatedAt,
-          source: 'web',
         });
-        await setProjectCloudRevisionWatermark(scopeKey, effectiveRev);
-        await syncSessionIdentities();
+        if (outcome.applied) await syncSessionIdentities();
       } catch {
         // Best-effort: reconnect delta sync catches up cleanly.
       }
@@ -330,22 +316,37 @@ export async function handleSessionIdentityMigrateResponse(cmd: Record<string, u
     const originalContentHash = typeof entry.originalContentHash === 'string' && entry.originalContentHash.trim()
       ? entry.originalContentHash.trim()
       : contentHash;
-    // Never clobber content this daemon already has locally (e.g. it wrote
-    // its own copy between requesting and receiving this migrate response).
-    const existing = await getLocalSessionIdentityProfile(scope, scopeKey);
-    if (existing) continue;
     const { content: syncedContent, truncated } = truncateSessionIdentityForSync(content, scope);
     if (!syncedContent) continue;
     const effectiveHash = truncated
       ? createHash('sha256').update(syncedContent, 'utf8').digest('hex')
       : contentHash;
+    if (scope === SESSION_IDENTITY_SCOPES.PROJECT) {
+      if (isLocalProjectIdentityOverrideKey(scopeKey) || !isCanonicalProjectIdentityKey(scopeKey)) continue;
+      let applied = false;
+      await enqueueProjectPush(scopeKey, async () => {
+        const outcome = await applyCanonicalProjectCloudSync({
+          scopeKey,
+          deleted: false,
+          revision,
+          updatedAt,
+          content: syncedContent,
+          contentHash: effectiveHash,
+          onlyIfAbsent: true,
+        });
+        applied = outcome.applied;
+      });
+      if (applied) confirmed.push({ scope, scopeKey, contentHash: originalContentHash });
+      continue;
+    }
+    // Never clobber content this daemon already has locally (e.g. it wrote
+    // its own copy between requesting and receiving this migrate response).
+    const existing = await getLocalSessionIdentityProfile(scope, scopeKey);
+    if (existing) continue;
     const persisted = await putLocalSessionIdentityProfileExact({
       scope, scopeKey, content: syncedContent, contentHash: effectiveHash, revision, updatedAt, source: 'mcp',
     });
     if (persisted.contentHash === effectiveHash) {
-      if (scope === SESSION_IDENTITY_SCOPES.PROJECT && isCanonicalProjectIdentityKey(scopeKey)) {
-        await setProjectCloudRevisionWatermark(scopeKey, revision);
-      }
       confirmed.push({ scope, scopeKey, contentHash: originalContentHash });
     }
   }
@@ -451,7 +452,12 @@ export async function syncActiveProjectSubscriptions(
     listLocalMetadata?: typeof listLocalSessionIdentityMetadata;
   } = {},
 ): Promise<void> {
-  const canonicalKeys = collectActiveCanonicalProjectKeys(deps.listLocalSessions ?? listSessions);
+  let canonicalKeys: string[];
+  try {
+    canonicalKeys = collectActiveCanonicalProjectKeys(deps.listLocalSessions ?? listSessions);
+  } catch {
+    return;
+  }
   const signature = canonicalKeys.join('\0');
   if (lastSyncedActiveProjectKeysSignature === signature) return;
   await requestProjectIdentitySync(serverLink, deps, { force: true });

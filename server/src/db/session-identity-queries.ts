@@ -5,6 +5,8 @@ import {
   SESSION_IDENTITY_SYNC_MAX_BYTES,
   SESSION_IDENTITY_SYNC_MAX_PROFILES,
   SESSION_IDENTITY_SYNC_STATEMENT_TIMEOUT_MS,
+  isCanonicalProjectIdentityKey,
+  isLocalProjectIdentityOverrideKey,
   normalizeSessionIdentityContent,
   sessionIdentityContentLength,
   truncateSessionIdentityForSync,
@@ -314,42 +316,48 @@ export async function deleteCanonicalProjectIdentityAtomic(
     source: 'web' | 'mcp';
     excludeServerId?: string;
   },
-): Promise<{ deleted: boolean; revision: number; deletedAt: number }> {
+): Promise<{ deleted: boolean; tombstoneWritten: boolean; revision: number; deletedAt: number }> {
   const lockKey = `identity:project:${input.userId}:${input.scopeKey}`;
   return runIdentityTransaction(db, lockKey, async (tx) => {
     const existing = await getSessionIdentityProfileState(tx, input.userId, SESSION_IDENTITY_SCOPES.PROJECT, input.scopeKey);
-    if (!existing) {
-      await deleteSessionIdentityMetadata(tx, input.userId, SESSION_IDENTITY_SCOPES.PROJECT, input.scopeKey);
-      return { deleted: false, revision: 0, deletedAt: 0 };
-    }
-    if (existing.isDeleted) {
+    const existingMeta = await getSessionIdentityMetadata(tx, input.userId, SESSION_IDENTITY_SCOPES.PROJECT, input.scopeKey);
+    if (existing?.isDeleted) {
       await deleteSessionIdentityMetadata(tx, input.userId, SESSION_IDENTITY_SCOPES.PROJECT, input.scopeKey);
       return {
         deleted: false,
+        tombstoneWritten: false,
         revision: existing.profile.revision,
         deletedAt: existing.deletedAt ?? existing.profile.updatedAt,
       };
     }
     const now = Date.now();
+    const minNextRevision = existing
+      ? existing.profile.revision + 1
+      : Math.max(1, (existingMeta?.revision ?? 0) + 1);
     const row = await tx.queryOne<IdentityProfileRow>(
-      `UPDATE session_identity_profiles
-          SET content = NULL,
-              content_hash = '',
-              deleted_at = $4,
-              revision = session_identity_profiles.revision + 1,
-              updated_at = $4,
-              source = $5,
-              source_file = NULL
-        WHERE user_id = $1 AND scope = $2 AND scope_key = $3 AND deleted_at IS NULL
-        RETURNING scope, scope_key, content, content_hash, revision, updated_at, source, source_file, deleted_at`,
-      [input.userId, SESSION_IDENTITY_SCOPES.PROJECT, input.scopeKey, now, input.source],
+      `INSERT INTO session_identity_profiles
+         (user_id, scope, scope_key, content, content_hash, source, revision, updated_at, source_file, deleted_at)
+       VALUES ($1, $2, $3, NULL, '', $5, $6, $4, NULL, $4)
+       ON CONFLICT (user_id, scope, scope_key) DO UPDATE SET
+         content = NULL,
+         content_hash = '',
+         deleted_at = excluded.deleted_at,
+         revision = GREATEST(session_identity_profiles.revision + 1, excluded.revision),
+         updated_at = excluded.updated_at,
+         source = excluded.source,
+         source_file = NULL
+        WHERE session_identity_profiles.deleted_at IS NULL
+       RETURNING scope, scope_key, content, content_hash, revision, updated_at, source, source_file, deleted_at`,
+      [input.userId, SESSION_IDENTITY_SCOPES.PROJECT, input.scopeKey, now, input.source, minNextRevision],
     );
     await deleteSessionIdentityMetadata(tx, input.userId, SESSION_IDENTITY_SCOPES.PROJECT, input.scopeKey);
+    const hadResource = Boolean((existing && !existing.isDeleted) || existingMeta);
     if (!row) {
       const latest = await getSessionIdentityProfileState(tx, input.userId, SESSION_IDENTITY_SCOPES.PROJECT, input.scopeKey);
       return {
         deleted: false,
-        revision: latest?.profile.revision ?? existing.profile.revision,
+        tombstoneWritten: false,
+        revision: latest?.profile.revision ?? existing?.profile.revision ?? 0,
         deletedAt: latest?.deletedAt ?? now,
       };
     }
@@ -363,7 +371,49 @@ export async function deleteCanonicalProjectIdentityAtomic(
       deleted: true,
       ...(input.excludeServerId ? { excludeServerId: input.excludeServerId } : {}),
     });
-    return { deleted: true, revision: mapped.revision, deletedAt };
+    return { deleted: hadResource, tombstoneWritten: true, revision: mapped.revision, deletedAt };
+  });
+}
+
+export async function confirmMigratedSessionIdentity(
+  db: Database,
+  input: {
+    userId: string;
+    scope: 'project' | 'session';
+    scopeKey: string;
+    contentHash: string;
+  },
+): Promise<void> {
+  if (input.scope === SESSION_IDENTITY_SCOPES.PROJECT) {
+    if (isLocalProjectIdentityOverrideKey(input.scopeKey) || !isCanonicalProjectIdentityKey(input.scopeKey)) {
+      return;
+    }
+  }
+  const lockKey = `identity:${input.scope}:${input.userId}:${input.scopeKey}`;
+  await runIdentityTransaction(db, lockKey, async (tx) => {
+    const state = await getSessionIdentityProfileState(tx, input.userId, input.scope, input.scopeKey);
+    if (!state || state.isDeleted || !state.hasContent) return;
+    if (state.rawContentHash !== input.contentHash) return;
+    if (input.scope === SESSION_IDENTITY_SCOPES.PROJECT) {
+      const existingMeta = await getSessionIdentityMetadata(tx, input.userId, SESSION_IDENTITY_SCOPES.PROJECT, input.scopeKey);
+      if (existingMeta && existingMeta.contentHash === state.rawContentHash) return;
+    }
+    await upsertSessionIdentityMetadata(tx, {
+      userId: input.userId,
+      scope: input.scope,
+      scopeKey: input.scopeKey,
+      contentHash: state.rawContentHash,
+      contentLength: sessionIdentityContentLength(state.profile.content),
+      source: state.profile.source,
+      sourceFile: state.profile.sourceFile,
+    });
+    if (input.scope === SESSION_IDENTITY_SCOPES.SESSION) {
+      await tx.execute(
+        `UPDATE session_identity_profiles SET content = NULL
+          WHERE user_id = $1 AND scope = $2 AND scope_key = $3 AND content_hash = $4`,
+        [input.userId, input.scope, input.scopeKey, input.contentHash],
+      );
+    }
   });
 }
 

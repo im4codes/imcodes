@@ -15,7 +15,6 @@
  */
 import { DIRECT_FILE_TRANSFER_LIMITS } from '@shared/direct-file-transfer.js';
 import {
-  isCanonicalProjectIdentityKey,
   type SessionIdentityProfile,
   type SessionIdentityScope,
 } from '@shared/session-identity.js';
@@ -32,17 +31,11 @@ import type { WsClient } from './ws-client.js';
 
 function shouldUseDirectIdentityPath(
   scope: SessionIdentityScope,
-  scopeKey: string,
+  _scopeKey: string,
   localOnly?: boolean,
-): scope is 'project' | 'session' {
+): scope is 'session' {
   if (localOnly) return false;
-  if (scope === 'session') return true;
-  if (scope === 'project') {
-    // Canonical cross-device PROJECT and unresolved project keys are server-authoritative (PG), never direct-lease.
-    const trimmed = scopeKey.trim();
-    return Boolean(trimmed) && !isCanonicalProjectIdentityKey(trimmed);
-  }
-  return false;
+  return scope === 'session';
 }
 
 /**

@@ -641,7 +641,7 @@ export async function stopSubSession(
       try { serverLink.send({ type: 'subsession.closed', id, sessionName }); } catch { /* ignore */ }
     }
     if (serverLink) {
-      void syncActiveProjectSubscriptions(serverLink);
+      void syncActiveProjectSubscriptions(serverLink).catch(() => {});
     }
     clearResend(sessionName, 'session_removed');
     clearSessionRestartContinuation(sessionName);

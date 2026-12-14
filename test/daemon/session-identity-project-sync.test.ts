@@ -483,4 +483,58 @@ describe('cross-device PROJECT identity daemon sync & local override isolation',
     expect(sessionIdentityContentLength(localUser!.content)).toBe(SESSION_IDENTITY_USER_MAX_CHARS);
     expect(localUser!.content.isWellFormed()).toBe(true);
   });
+
+  it('Round3 P0#1 counterexample: delayed MIGRATE_RESPONSE cannot resurrect a project deleted by PUSH even across daemon store reload', async () => {
+    const overrideKey = sessionIdentityLocalProjectOverrideKey('srv-1', CANONICAL_PROJECT);
+    await putLocalSessionIdentityProfile({
+      scope: 'project',
+      scopeKey: overrideKey,
+      content: 'preserve-local-override',
+      source: 'mcp',
+    });
+
+    await handleSessionIdentityPush({
+      type: SESSION_IDENTITY_WS.PUSH,
+      scope: 'project',
+      scopeKey: CANONICAL_PROJECT,
+      content: 'old-v4',
+      revision: 4,
+      updatedAt: 1000,
+    });
+    await handleSessionIdentityPush({
+      type: SESSION_IDENTITY_WS.PUSH,
+      scope: 'project',
+      scopeKey: CANONICAL_PROJECT,
+      deleted: true,
+      revision: 5,
+      updatedAt: 2000,
+    });
+    expect(await getLocalSessionIdentityProfile('project', CANONICAL_PROJECT)).toBeNull();
+
+    // Simulate daemon restart: reset in-memory SQLite handle so persisted watermark reloads from SQLite disk
+    resetIdentityStoreCacheForTests();
+
+    const sentConfirm: Array<Record<string, unknown>> = [];
+    await handleSessionIdentityMigrateResponse(
+      {
+        rows: [
+          {
+            scope: 'project',
+            scopeKey: CANONICAL_PROJECT,
+            content: 'old-v4-from-stale-migrate',
+            contentHash: 'hash-old-v4',
+            revision: 4,
+            updatedAt: 9_999_999_999,
+          },
+        ],
+      },
+      { send: (msg: Record<string, unknown>) => { sentConfirm.push(msg); return true; } } as never,
+    );
+
+    expect(await getLocalSessionIdentityProfile('project', CANONICAL_PROJECT)).toBeNull();
+    expect(sentConfirm).toHaveLength(0);
+    expect(await getLocalSessionIdentityProfile('project', overrideKey)).toMatchObject({
+      content: 'preserve-local-override',
+    });
+  });
 });

@@ -16,6 +16,10 @@ import { randomHex, sha256Hex } from '../src/security/crypto.js';
 import { getSessionIdentityMetadata, upsertSessionIdentityProfile } from '../src/db/session-identity-queries.js';
 import { WsBridge } from '../src/ws/bridge.js';
 import { SESSION_IDENTITY_WS } from '../../shared/session-identity-ws.js';
+import {
+  SESSION_IDENTITY_PROJECT_MAX_CHARS,
+  SESSION_IDENTITY_SESSION_MAX_CHARS,
+} from '../../shared/session-identity.js';
 
 let db: Database;
 
@@ -88,52 +92,59 @@ async function cleanup(userId: string, serverId: string) {
 }
 
 describe('session identity migration off the server (real PostgreSQL, zero data loss)', () => {
-  it('records metadata on confirm but keeps a shared PROJECT row for the other daemons', async () => {
+  it('records metadata on confirm for canonical PROJECT, truncates >100K sync safely, and keeps row for other daemons', async () => {
     const { userId, serverId, token } = await seedUserAndDaemon();
+    const projectKey = 'github.com/im4codes/repo-1';
     try {
-      const content = 'x'.repeat(250_000); // production-shaped: a large existing PROJECT row
+      const content = 'x'.repeat(250_000); // production-shaped: oversized legacy PROJECT row
+      const truncatedContent = content.slice(0, SESSION_IDENTITY_PROJECT_MAX_CHARS);
       const written = await upsertSessionIdentityProfile(db, {
-        userId, scope: 'project', scopeKey: 'repo-1', content, contentHash: sha256Hex(content), source: 'web',
+        userId, scope: 'project', scopeKey: projectKey, content, contentHash: sha256Hex(content), source: 'web',
       });
       if (written === 'revision_conflict') throw new Error('unexpected conflict');
 
       const daemon = await connectDaemon(serverId, token);
       daemon.emit('message', JSON.stringify({
         type: SESSION_IDENTITY_WS.MIGRATE_REQUEST, requestId: 'mig-1',
-        candidates: [{ scope: 'project', scopeKey: 'repo-1' }],
+        candidates: [{ scope: 'project', scopeKey: projectKey }],
       }));
       await waitForSent(daemon, (m) => m.type === SESSION_IDENTITY_WS.MIGRATE_RESPONSE);
 
       const response = daemon.sent.find((m) => m.type === SESSION_IDENTITY_WS.MIGRATE_RESPONSE && m.requestId === 'mig-1');
       expect(response?.rows).toEqual([{
-        scope: 'project', scopeKey: 'repo-1', content, contentHash: written.contentHash,
-        revision: written.revision, updatedAt: written.updatedAt,
+        scope: 'project',
+        scopeKey: projectKey,
+        content: truncatedContent,
+        contentHash: sha256Hex(truncatedContent),
+        originalContentHash: written.contentHash,
+        revision: written.revision,
+        updatedAt: written.updatedAt,
       }]);
 
       // Not yet cleared -- the daemon has the content but has not confirmed
       // it persisted and hash-verified it yet.
       const beforeConfirm = await db.queryOne<{ content: string | null }>(
         'SELECT content FROM session_identity_profiles WHERE user_id = $1 AND scope = $2 AND scope_key = $3',
-        [userId, 'project', 'repo-1'],
+        [userId, 'project', projectKey],
       );
       expect(beforeConfirm?.content).toBe(content);
 
       daemon.emit('message', JSON.stringify({
         type: SESSION_IDENTITY_WS.MIGRATE_CONFIRM,
-        confirmed: [{ scope: 'project', scopeKey: 'repo-1', contentHash: written.contentHash }],
+        confirmed: [{ scope: 'project', scopeKey: projectKey, contentHash: written.contentHash }],
       }));
       await vi.waitFor(async () => {
-        const metadata = await getSessionIdentityMetadata(db, userId, 'project', 'repo-1');
+        const metadata = await getSessionIdentityMetadata(db, userId, 'project', projectKey);
         if (!metadata) throw new Error('metadata not written yet');
       }, { timeout: 5_000, interval: 20 });
-      const metadata = await getSessionIdentityMetadata(db, userId, 'project', 'repo-1');
+      const metadata = await getSessionIdentityMetadata(db, userId, 'project', projectKey);
       expect(metadata).toMatchObject({ contentHash: written.contentHash });
 
-      // A PROJECT key is shared by every daemon of the user running that
+      // A canonical PROJECT key is shared by every daemon of the user running that
       // project: one daemon's confirm must not strand another daemon.
       const afterConfirm = await db.queryOne<{ content: string | null }>(
         'SELECT content FROM session_identity_profiles WHERE user_id = $1 AND scope = $2 AND scope_key = $3',
-        [userId, 'project', 'repo-1'],
+        [userId, 'project', projectKey],
       );
       expect(afterConfirm?.content).toBe(content);
       const secondServerId = randomHex(16);
@@ -143,11 +154,11 @@ describe('session identity migration off the server (real PostgreSQL, zero data 
         const second = await connectDaemon(secondServerId, secondToken);
         second.emit('message', JSON.stringify({
           type: SESSION_IDENTITY_WS.MIGRATE_REQUEST, requestId: 'mig-1b',
-          candidates: [{ scope: 'project', scopeKey: 'repo-1' }],
+          candidates: [{ scope: 'project', scopeKey: projectKey }],
         }));
         await waitForSent(second, (m) => m.type === SESSION_IDENTITY_WS.MIGRATE_RESPONSE);
         const secondResponse = second.sent.find((m) => m.type === SESSION_IDENTITY_WS.MIGRATE_RESPONSE && m.requestId === 'mig-1b');
-        expect((secondResponse?.rows as Array<{ content: string }>)[0]?.content).toBe(content);
+        expect((secondResponse?.rows as Array<{ content: string }>)[0]?.content).toBe(truncatedContent);
       } finally {
         await db.execute('DELETE FROM servers WHERE id = $1', [secondServerId]);
       }
@@ -156,10 +167,11 @@ describe('session identity migration off the server (real PostgreSQL, zero data 
     }
   });
 
-  it('clears a SESSION row only after its daemon confirms it persisted the exact hash', async () => {
+  it('clears a SESSION row only after its daemon confirms it persisted the exact hash (truncating >100K)', async () => {
     const { userId, serverId, token } = await seedUserAndDaemon();
     try {
       const content = 's'.repeat(200_000);
+      const truncatedContent = content.slice(0, SESSION_IDENTITY_SESSION_MAX_CHARS);
       const scopeKey = `${serverId}:deck_owner`;
       const written = await upsertSessionIdentityProfile(db, {
         userId, scope: 'session', scopeKey, content, contentHash: sha256Hex(content), source: 'web',
@@ -171,6 +183,16 @@ describe('session identity migration off the server (real PostgreSQL, zero data 
         candidates: [{ scope: 'session', scopeKey }],
       }));
       await waitForSent(daemon, (m) => m.type === SESSION_IDENTITY_WS.MIGRATE_RESPONSE);
+      const sessResp = daemon.sent.find((m) => m.type === SESSION_IDENTITY_WS.MIGRATE_RESPONSE && m.requestId === 'mig-s');
+      expect(sessResp?.rows).toEqual([{
+        scope: 'session',
+        scopeKey,
+        content: truncatedContent,
+        contentHash: sha256Hex(truncatedContent),
+        originalContentHash: written.contentHash,
+        revision: written.revision,
+        updatedAt: written.updatedAt,
+      }]);
       const before = await db.queryOne<{ content: string | null }>(
         'SELECT content FROM session_identity_profiles WHERE user_id = $1 AND scope = $2 AND scope_key = $3',
         [userId, 'session', scopeKey],
@@ -226,44 +248,57 @@ describe('session identity migration off the server (real PostgreSQL, zero data 
     }
   });
 
-  it('migrates multiple scopes in one request and never touches USER scope', async () => {
+  it('migrates canonical PROJECT scope, filters non-canonical projects, and never touches USER scope', async () => {
     const { userId, serverId, token } = await seedUserAndDaemon();
+    const canonicalProject = 'github.com/im4codes/repo-2';
     try {
       const userProfile = await upsertSessionIdentityProfile(db, {
         userId, scope: 'user', scopeKey: '', content: 'user identity stays on the server', contentHash: sha256Hex('user identity stays on the server'), source: 'web',
       });
       const projectContent = 'project identity';
       const projectProfile = await upsertSessionIdentityProfile(db, {
-        userId, scope: 'project', scopeKey: 'repo-2', content: projectContent, contentHash: sha256Hex(projectContent), source: 'web',
+        userId, scope: 'project', scopeKey: canonicalProject, content: projectContent, contentHash: sha256Hex(projectContent), source: 'web',
       });
-      if (userProfile === 'revision_conflict' || projectProfile === 'revision_conflict') throw new Error('unexpected conflict');
+      const nonCanonical = await upsertSessionIdentityProfile(db, {
+        userId, scope: 'project', scopeKey: 'tmp', content: 'legacy non-git tmp', contentHash: sha256Hex('legacy non-git tmp'), source: 'web',
+      });
+      if (userProfile === 'revision_conflict' || projectProfile === 'revision_conflict' || nonCanonical === 'revision_conflict') {
+        throw new Error('unexpected conflict');
+      }
 
       const daemon = await connectDaemon(serverId, token);
       daemon.emit('message', JSON.stringify({
         type: SESSION_IDENTITY_WS.MIGRATE_REQUEST, requestId: 'mig-multi',
-        candidates: [{ scope: 'project', scopeKey: 'repo-2' }, { scope: 'user', scopeKey: '' }],
+        candidates: [
+          { scope: 'project', scopeKey: canonicalProject },
+          { scope: 'project', scopeKey: 'tmp' },
+          { scope: 'user', scopeKey: '' },
+        ],
       }));
       await waitForSent(daemon, (m) => m.type === SESSION_IDENTITY_WS.MIGRATE_RESPONSE);
 
       const response = daemon.sent.find((m) => m.type === SESSION_IDENTITY_WS.MIGRATE_RESPONSE && m.requestId === 'mig-multi');
-      // Only the project row is offered; a USER-scope candidate is never
-      // proposed by a real daemon, and the server would not honor it anyway
-      // (the migrate handler only ever queries project/session scope keys).
+      // Only the canonical project row is offered; non-canonical ('tmp') and USER-scope
+      // candidates are strictly excluded.
       expect(response?.rows).toEqual([{
-        scope: 'project', scopeKey: 'repo-2', content: projectContent, contentHash: projectProfile.contentHash,
+        scope: 'project', scopeKey: canonicalProject, content: projectContent, contentHash: projectProfile.contentHash,
         revision: projectProfile.revision, updatedAt: projectProfile.updatedAt,
       }]);
 
       daemon.emit('message', JSON.stringify({
         type: SESSION_IDENTITY_WS.MIGRATE_CONFIRM,
-        confirmed: [{ scope: 'project', scopeKey: 'repo-2', contentHash: projectProfile.contentHash }],
+        confirmed: [
+          { scope: 'project', scopeKey: canonicalProject, contentHash: projectProfile.contentHash },
+          { scope: 'project', scopeKey: 'tmp', contentHash: nonCanonical.contentHash },
+        ],
       }));
       await vi.waitFor(async () => {
-        if (!await getSessionIdentityMetadata(db, userId, 'project', 'repo-2')) throw new Error('metadata not written yet');
+        if (!await getSessionIdentityMetadata(db, userId, 'project', canonicalProject)) throw new Error('metadata not written yet');
       }, { timeout: 5_000, interval: 20 });
+      expect(await getSessionIdentityMetadata(db, userId, 'project', 'tmp')).toBeNull();
       const projectRow = await db.queryOne<{ content: string | null }>(
         'SELECT content FROM session_identity_profiles WHERE user_id = $1 AND scope = $2 AND scope_key = $3',
-        [userId, 'project', 'repo-2'],
+        [userId, 'project', canonicalProject],
       );
       expect(projectRow?.content).toBe(projectContent);
 

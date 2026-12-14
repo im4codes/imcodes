@@ -556,6 +556,120 @@ export async function setProjectCloudRevisionWatermark(scopeKey: string, revisio
   });
 }
 
+export async function applyCanonicalProjectCloudSync(input: {
+  scopeKey: string;
+  deleted: boolean;
+  revision?: number;
+  updatedAt?: number;
+  content?: string;
+  contentHash?: string;
+  onlyIfAbsent?: boolean;
+}): Promise<{ applied: boolean; profile?: SessionIdentityProfile }> {
+  const scopeKey = input.scopeKey.trim();
+  if (!scopeKey || isLocalProjectIdentityOverrideKey(scopeKey) || !isCanonicalProjectIdentityKey(scopeKey)) {
+    return { applied: false };
+  }
+  return enqueueMutation(async () => {
+    const db = getDb();
+    const metaKey = `${PROJECT_CLOUD_REV_META_PREFIX}${scopeKey}`;
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      const wmRow = db.prepare(`SELECT value FROM session_identity_meta WHERE key = ?`).get(metaKey) as { value: string } | undefined;
+      const watermark = wmRow && Number.isFinite(Number(wmRow.value)) && Number(wmRow.value) >= 0
+        ? Math.trunc(Number(wmRow.value))
+        : null;
+      const existingRow = db.prepare(`
+        SELECT scope, scope_key, content, content_hash, revision, updated_at, source, source_file
+        FROM session_identity_profiles WHERE scope = ? AND scope_key = ?
+      `).get(SESSION_IDENTITY_SCOPES.PROJECT, scopeKey) as ProfileRow | undefined;
+
+      const rev = typeof input.revision === 'number' && Number.isFinite(input.revision)
+        ? Math.max(0, Math.trunc(input.revision))
+        : undefined;
+
+      if (input.deleted) {
+        if (rev !== undefined && watermark !== null && rev < watermark) {
+          db.exec('ROLLBACK');
+          return { applied: false };
+        }
+        const delRes = db.prepare(`
+          DELETE FROM session_identity_profiles WHERE scope = ? AND scope_key = ?
+        `).run(SESSION_IDENTITY_SCOPES.PROJECT, scopeKey);
+        if (rev !== undefined) {
+          const nextWm = watermark !== null ? Math.max(watermark, rev) : rev;
+          db.prepare(`INSERT OR REPLACE INTO session_identity_meta (key, value) VALUES (?, ?)`).run(metaKey, String(nextWm));
+        }
+        db.exec('COMMIT');
+        if (Number(delRes.changes) > 0) maybeBoundedIncrementalVacuum(db);
+        checkpointWal(db, activeDbPath ?? localSessionIdentityDbPath(), 'write');
+        return { applied: true };
+      }
+
+      if (input.onlyIfAbsent && existingRow) {
+        db.exec('ROLLBACK');
+        return { applied: false };
+      }
+      const effectiveRev = rev ?? 1;
+      if (watermark !== null && (effectiveRev < watermark || (effectiveRev === watermark && !existingRow))) {
+        db.exec('ROLLBACK');
+        return { applied: false };
+      }
+      if (typeof input.content !== 'string' || !input.content) {
+        db.exec('ROLLBACK');
+        return { applied: false };
+      }
+      const normalized = normalizeSessionIdentityContent(input.content);
+      const { content: truncatedContent, truncated } = truncateSessionIdentityForSync(normalized, SESSION_IDENTITY_SCOPES.PROJECT);
+      if (!truncatedContent) {
+        db.exec('ROLLBACK');
+        return { applied: false };
+      }
+      const effectiveHash = !truncated && truncatedContent === input.content && typeof input.contentHash === 'string' && input.contentHash
+        ? input.contentHash
+        : contentHash(truncatedContent);
+      if (watermark !== null && effectiveRev === watermark && existingRow?.content_hash === effectiveHash) {
+        db.exec('ROLLBACK');
+        return { applied: false };
+      }
+      const updatedAt = typeof input.updatedAt === 'number' && Number.isFinite(input.updatedAt) ? input.updatedAt : Date.now();
+      const source: 'web' | 'mcp' = input.onlyIfAbsent ? 'mcp' : 'web';
+      db.prepare(`
+        INSERT OR REPLACE INTO session_identity_profiles
+          (scope, scope_key, content, content_hash, revision, updated_at, source, source_file)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(
+        SESSION_IDENTITY_SCOPES.PROJECT,
+        scopeKey,
+        truncatedContent,
+        effectiveHash,
+        effectiveRev,
+        updatedAt,
+        source,
+        null,
+      );
+      const nextWm = watermark !== null ? Math.max(watermark, effectiveRev) : effectiveRev;
+      db.prepare(`INSERT OR REPLACE INTO session_identity_meta (key, value) VALUES (?, ?)`).run(metaKey, String(nextWm));
+      db.exec('COMMIT');
+      checkpointWal(db, activeDbPath ?? localSessionIdentityDbPath(), 'write');
+      return {
+        applied: true,
+        profile: {
+          scope: SESSION_IDENTITY_SCOPES.PROJECT,
+          scopeKey,
+          content: truncatedContent,
+          contentHash: effectiveHash,
+          revision: effectiveRev,
+          updatedAt,
+          source,
+        },
+      };
+    } catch (err) {
+      try { db.exec('ROLLBACK'); } catch { /* ignore */ }
+      throw err;
+    }
+  });
+}
+
 let mutationQueue: Promise<unknown> = Promise.resolve();
 
 function enqueueMutation<T>(fn: () => Promise<T>): Promise<T> {
