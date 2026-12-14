@@ -2072,6 +2072,7 @@ describe('GlobalTaskModeView', () => {
             flags: [],
             round: 1,
             checklist: { total: 0, implemented: 0, audited: 0 },
+            liveSummary: longSummary,
             createdAt: now - 5_000,
             updatedAt: now,
             isTerminal: false,
@@ -2095,10 +2096,12 @@ describe('GlobalTaskModeView', () => {
     });
 
     const card = screen.getByTestId('task-mode-card-tsk_compact_1');
+    const noCheckCard = screen.getByTestId('task-mode-card-tsk_no_check');
     expect(card.className).not.toContain('is-expanded');
     expect(card.querySelector('.global-task-card-title')?.getAttribute('title')).toBe(longTitle);
-    expect(card.querySelector('.global-task-live-summary')?.getAttribute('title')).toBe(longSummary);
+    expect(card.querySelector('.global-task-live-summary')).toBeNull();
     expect(card.querySelector('.global-task-brain-preview-text')?.getAttribute('title')).toBe(longBrainText);
+    expect(noCheckCard.querySelector('.global-task-live-summary')?.getAttribute('title')).toBe(longSummary);
     expect(card.querySelector('.global-task-server-tag')?.getAttribute('title')).toBe('extremely-long-server-hostname-01');
     expect(card.querySelector('.global-task-brain-tag')?.getAttribute('title')).toBe('Extremely Long Brain Label Name');
 
@@ -5433,10 +5436,8 @@ describe('GlobalTaskModeView', () => {
     await act(async () => {
       cardResolvers.get('tsk_same_id:Initial audit summary')![0]!({ summary: '旧 audit 总结', summarized: true });
     });
-    await waitFor(() => expect(cardResolvers.get('tsk_same_id:Initial clean step')?.length).toBe(1));
-    await act(async () => {
-      cardResolvers.get('tsk_same_id:Initial clean step')![0]!({ summary: '旧 live 总结', summarized: true });
-    });
+    // srv-1 has latestBrainEvent and is not blocked -> live slot is suppressed and must NOT queue a redundant 3B call
+    expect(cardResolvers.get('tsk_same_id:Initial clean step')).toBeUndefined();
     await waitFor(() => expect(cardResolvers.get('brain:srv-1:deck_srv-1_brain:Initial brain reply')?.length).toBe(1));
     await act(async () => {
       cardResolvers.get('brain:srv-1:deck_srv-1_brain:Initial brain reply')![0]!({ summary: '旧 brain 总结', summarized: true });
@@ -5453,7 +5454,8 @@ describe('GlobalTaskModeView', () => {
     const cards = document.querySelectorAll('[data-testid="task-mode-card-tsk_same_id"]');
     expect(cards).toHaveLength(2);
     await waitFor(() => {
-      expect(cards[0]!.querySelector('.global-task-live-summary')?.textContent).toBe('旧 live 总结');
+      expect(cards[0]!.querySelector('.global-task-live-summary')).toBeNull();
+      expect(cards[0]!.querySelector('.global-task-brain-preview-text')?.textContent).toBe('旧 brain 总结');
       expect(cards[1]!.querySelector('.global-task-live-summary')?.textContent).toBe('Srv2 live AI');
     });
 
@@ -5470,46 +5472,50 @@ describe('GlobalTaskModeView', () => {
           },
         },
         tasks: [
-          makeRow('srv-1', 'cd " " && npx vitest run noisy command', 'Round 2 REWORK raw audit log'),
-          makeRow('srv-2', 'Server 2 step', 'Server 2 audit'),
+          makeRow('srv-1', 'Initial clean step', 'Round 2 REWORK raw audit log'),
+          makeRow('srv-2', 'cd " " && npx vitest run noisy command', 'Server 2 audit'),
         ],
       });
     });
 
     // Before new summaries resolve, card MUST keep displaying retained Pro summaries with Crown badge (zero raw noise flash!)
-    expect(cards[0]!.querySelector('.global-task-live-summary')?.textContent).toBe('旧 live 总结');
-    expect(cards[0]!.querySelector('.global-task-live-summary')?.textContent).not.toContain('npx vitest');
-    expect(cards[0]!.querySelector('[data-testid="task-mode-live-ai-badge-tsk_same_id"]')).not.toBeNull();
+    expect(cards[0]!.querySelector('.global-task-live-summary')).toBeNull();
     expect(cards[0]!.querySelector('.global-task-audit-strip-summary')?.textContent).toBe('旧 audit 总结');
     expect(cards[0]!.querySelector('[data-testid="task-mode-audit-ai-badge-tsk_same_id"]')).not.toBeNull();
     expect(cards[0]!.querySelector('.global-task-brain-preview-text')?.textContent).toBe('旧 brain 总结');
+    expect(cards[0]!.querySelector('.global-task-brain-preview-text')?.textContent).not.toContain('Waiting for task-279');
     expect(cards[0]!.querySelector('[data-testid="task-mode-brain-ai-badge-tsk_same_id"]')).not.toBeNull();
     expect(cards[1]!.querySelector('.global-task-live-summary')?.textContent).toBe('Srv2 live AI');
+    expect(cards[1]!.querySelector('.global-task-live-summary')?.textContent).not.toContain('npx vitest');
+    expect(cards[1]!.querySelector('[data-testid="task-mode-live-ai-badge-tsk_same_id"]')).not.toBeNull();
 
     await waitFor(() => expect(cardResolvers.get('tsk_same_id:Round 2 REWORK raw audit log')?.length).toBe(1));
     await act(async () => {
       cardResolvers.get('tsk_same_id:Round 2 REWORK raw audit log')![0]!({ summary: '新 audit 总结', summarized: true });
     });
-    await waitFor(() => expect(cardResolvers.get('tsk_same_id:cd " " && npx vitest run noisy command')?.length).toBe(1));
-    await act(async () => {
-      cardResolvers.get('tsk_same_id:cd " " && npx vitest run noisy command')![0]!({ summary: '新 live 总结', summarized: true });
-    });
     await waitFor(() => expect(cardResolvers.get('brain:srv-1:deck_srv-1_brain:Waiting for task-279 raw noisy brain log')?.length).toBe(1));
     await act(async () => {
       cardResolvers.get('brain:srv-1:deck_srv-1_brain:Waiting for task-279 raw noisy brain log')![0]!({ summary: '新 brain 总结', summarized: true });
     });
+    await waitFor(() => expect(cardResolvers.get('tsk_same_id:cd " " && npx vitest run noisy command')?.length).toBe(1));
+    await act(async () => {
+      cardResolvers.get('tsk_same_id:cd " " && npx vitest run noisy command')![0]!({ summary: '新 live 总结', summarized: true });
+    });
 
     await waitFor(() => {
       expect(cards[0]!.querySelector('.global-task-audit-strip-summary')?.textContent).toBe('新 audit 总结');
-      expect(cards[0]!.querySelector('.global-task-live-summary')?.textContent).toBe('新 live 总结');
+      expect(cards[0]!.querySelector('.global-task-live-summary')).toBeNull();
       expect(cards[0]!.querySelector('.global-task-brain-preview-text')?.textContent).toBe('新 brain 总结');
+      expect(cards[1]!.querySelector('.global-task-live-summary')?.textContent).toBe('新 live 总结');
     });
 
     await act(async () => {
       view.rerender(<GlobalTaskModeView onExit={vi.fn()} onJumpToSession={vi.fn()} proUnlocked={false} />);
     });
-    expect(cards[0]!.querySelector('.global-task-live-summary')?.textContent).not.toBe('新 live 总结');
-    expect(cards[0]!.querySelector('[data-testid="task-mode-live-ai-badge-tsk_same_id"]')).toBeNull();
+    expect(cards[0]!.querySelector('.global-task-brain-preview-text')?.textContent).not.toBe('新 brain 总结');
+    expect(cards[0]!.querySelector('[data-testid="task-mode-brain-ai-badge-tsk_same_id"]')).toBeNull();
+    expect(cards[1]!.querySelector('.global-task-live-summary')?.textContent).not.toBe('新 live 总结');
+    expect(cards[1]!.querySelector('[data-testid="task-mode-live-ai-badge-tsk_same_id"]')).toBeNull();
 
     await act(async () => {
       globalTaskModeStore.setState({ tasks: [] });

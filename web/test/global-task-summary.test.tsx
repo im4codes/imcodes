@@ -1564,11 +1564,11 @@ describe('GlobalTaskModeView smart summaries', () => {
           brainLabel: 'Main',
           taskId: 'tsk_crown_1',
           title: 'Crown task',
-          status: 'blocked',
-          flags: ['blocked'],
+          status: 'working',
+          flags: [],
           round: 1,
           checklist: { total: 1, implemented: 0, audited: 0 },
-          liveSummary: 'Fallback deterministic live note',
+          liveSummary: 'Suppressed live note',
           lastAudit: {
             verb: 'REWORK',
             round: 1,
@@ -1580,6 +1580,25 @@ describe('GlobalTaskModeView smart summaries', () => {
           },
           createdAt: 100,
           updatedAt: 900,
+          isTerminal: false,
+          needsAttention: true,
+        },
+        {
+          serverId: 'srv-1',
+          serverName: 'M3',
+          serverOnline: true,
+          projectName: 'imcodes',
+          brainSession: 'deck_crown_2_brain',
+          brainLabel: 'Fallback',
+          taskId: 'tsk_crown_2',
+          title: 'Deterministic live task',
+          status: 'blocked',
+          flags: ['blocked'],
+          round: 1,
+          checklist: { total: 1, implemented: 0, audited: 0 },
+          liveSummary: 'Fallback deterministic live note',
+          createdAt: 100,
+          updatedAt: 850,
           isTerminal: false,
           needsAttention: true,
         },
@@ -1602,6 +1621,7 @@ describe('GlobalTaskModeView smart summaries', () => {
 
     expect(screen.queryByTestId('task-mode-audit-ai-badge-tsk_crown_1')).toBeNull();
     expect(screen.queryByTestId('task-mode-live-ai-badge-tsk_crown_1')).toBeNull();
+    expect(screen.queryByTestId('task-mode-live-ai-badge-tsk_crown_2')).toBeNull();
     expect(screen.queryByTestId('task-mode-brain-ai-badge-tsk_crown_1')).toBeNull();
     expect(screen.queryByTestId('task-mode-overview-ai-badge')).toBeNull();
 
@@ -1617,6 +1637,7 @@ describe('GlobalTaskModeView smart summaries', () => {
       expect(screen.getByTestId('task-mode-overview-ai-badge')).toBeTruthy();
     });
     expect(screen.queryByTestId('task-mode-live-ai-badge-tsk_crown_1')).toBeNull();
+    expect(screen.queryByTestId('task-mode-live-ai-badge-tsk_crown_2')).toBeNull();
 
     for (const id of [
       'task-mode-audit-ai-badge-tsk_crown_1',
@@ -3229,5 +3250,158 @@ describe('GlobalTaskModeView smart summaries', () => {
 
     expect(css).toMatch(/\.session-tree-summary-text\s*\{[^}]*-webkit-line-clamp:\s*2;[^}]*white-space:\s*normal;/s);
     expect(css).not.toMatch(/\.session-tree-summary-text\s*\{[^}]*white-space:\s*nowrap;/s);
+  });
+
+  it('never stacks liveSummary and brain preview on the same card and skips redundant 3B calls for suppressed slots', async () => {
+    const summarizeTaskSummary = vi.fn(async () => ({
+      summary: 'Concise AI summary',
+      summarized: true,
+    }));
+    vi.stubGlobal('Capacitor', {
+      isNativePlatform: () => true,
+      Plugins: {
+        ImcodesPro: {
+          summarizeTaskSummary,
+          getProStatus: vi.fn(async () => ({ unlocked: true, verified: true, isTrialEligible: false })),
+        },
+      },
+    });
+    const { GlobalTaskModeView } = await import('../src/components/GlobalTaskModeView.js');
+    const now = Date.now();
+    globalTaskModeStore.setState({
+      loading: false,
+      connected: true,
+      connecting: false,
+      servers: [{ id: 'srv-1', name: 'M3', online: true }],
+      brains: [],
+      latestBrainTexts: {
+        'srv-1\u0000deck_reg_brain': {
+          serverId: 'srv-1',
+          serverName: 'M3',
+          sessionName: 'deck_reg_brain',
+          eventId: 'evt-reg',
+          ts: now,
+          text: 'Brain latest progress for regular task',
+        },
+        'srv-1\u0000deck_blk_brain': {
+          serverId: 'srv-1',
+          serverName: 'M3',
+          sessionName: 'deck_blk_brain',
+          eventId: 'evt-blk',
+          ts: now - 10,
+          text: 'Older brain message before block',
+        },
+      },
+      tasks: [
+        {
+          serverId: 'srv-1',
+          serverName: 'M3',
+          serverOnline: true,
+          projectName: 'imcodes',
+          brainSession: 'deck_reg_brain',
+          brainLabel: 'Regular',
+          taskId: 'tsk_reg_both',
+          title: 'Regular task with audit, live, and brain',
+          status: 'in_audit',
+          flags: [],
+          round: 4,
+          checklist: { total: 2, implemented: 2, audited: 1 },
+          liveSummary: 'Executor live progress for regular task',
+          lastAudit: {
+            verb: 'REWORK',
+            round: 3,
+            counts: { p0: 1, p1: 0, p2: 0, p3: 0, p4: 0 },
+            blocking: ['P0'],
+            blockingCount: 1,
+            findingsCount: 1,
+            summary: 'Fix P0 regression in round 3',
+          },
+          createdAt: now - 10_000,
+          updatedAt: now,
+          isTerminal: false,
+          needsAttention: false,
+        },
+        {
+          serverId: 'srv-1',
+          serverName: 'M3',
+          serverOnline: true,
+          projectName: 'imcodes',
+          brainSession: 'deck_blk_brain',
+          brainLabel: 'Blocked',
+          taskId: 'tsk_blk_both',
+          title: 'Blocked task prioritizes liveSummary over brain preview',
+          status: 'working',
+          flags: ['blocked'],
+          round: 2,
+          checklist: { total: 2, implemented: 1, audited: 0 },
+          liveSummary: 'Blocked waiting for SSH key on build host',
+          createdAt: now - 10_000,
+          updatedAt: now - 10,
+          isTerminal: false,
+          needsAttention: true,
+        },
+        {
+          serverId: 'srv-1',
+          serverName: 'M3',
+          serverOnline: true,
+          projectName: 'imcodes',
+          brainSession: 'deck_dup_brain',
+          brainLabel: 'Dup',
+          taskId: 'tsk_dup_audit',
+          title: 'Task where liveSummary matches audit summary',
+          status: 'working',
+          flags: [],
+          round: 2,
+          checklist: { total: 1, implemented: 0, audited: 0 },
+          liveSummary: 'Concise AI summary',
+          lastAudit: {
+            verb: 'REWORK',
+            round: 1,
+            counts: { p0: 1, p1: 0, p2: 0, p3: 0, p4: 0 },
+            blocking: ['P0'],
+            blockingCount: 1,
+            findingsCount: 1,
+            summary: 'Needs retry on empty queue',
+          },
+          createdAt: now - 10_000,
+          updatedAt: now - 20,
+          isTerminal: false,
+          needsAttention: false,
+        },
+      ],
+    });
+
+    render(<GlobalTaskModeView onExit={vi.fn()} onJumpToSession={vi.fn()} proUnlocked />);
+
+    await waitFor(() => {
+      expect(summarizeTaskSummary).toHaveBeenCalled();
+    });
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    // 1. Regular task: audit strip + brain preview (with speak button), NO liveSummary stacked
+    const regCard = screen.getByTestId('task-mode-card-tsk_reg_both');
+    expect(regCard.querySelector('.global-task-audit-strip')).not.toBeNull();
+    expect(regCard.querySelector('.global-task-brain-preview')).not.toBeNull();
+    expect(regCard.querySelector('[data-testid="task-mode-speak-tsk_reg_both"]')).not.toBeNull();
+    expect(regCard.querySelector('.global-task-live-summary')).toBeNull();
+
+    // 2. Blocked task: liveSummary shown, NO brain preview stacked
+    const blkCard = screen.getByTestId('task-mode-card-tsk_blk_both');
+    expect(blkCard.querySelector('.global-task-live-summary')).not.toBeNull();
+    expect(blkCard.querySelector('.global-task-brain-preview')).toBeNull();
+
+    // 3. Task whose liveSummary equals rendered auditDisplay.text: liveSummary suppressed
+    const dupCard = screen.getByTestId('task-mode-card-tsk_dup_audit');
+    expect(dupCard.querySelector('.global-task-audit-strip')).not.toBeNull();
+    await waitFor(() => {
+      expect(dupCard.querySelector('.global-task-live-summary')).toBeNull();
+    });
+
+    // 4. Suppressed slots must NOT trigger 3B calls
+    const rawTextsCalled = summarizeTaskSummary.mock.calls.map(([args]) => (args as { rawText: string }).rawText);
+    expect(rawTextsCalled).not.toContain('Executor live progress for regular task');
+    expect(rawTextsCalled).not.toContain('Older brain message before block');
   });
 });

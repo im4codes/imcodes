@@ -581,12 +581,45 @@ function shouldShowTaskLiveSummary(
   return false;
 }
 
+function isTaskBlockedOrNeedsDecision(
+  task: Pick<GlobalTaskSummaryRow, 'status' | 'flags'>,
+): boolean {
+  return task.flags.includes('blocked')
+    || task.flags.includes('needs_input')
+    || task.status === 'awaiting_brain_decision';
+}
+
+function resolveVisibleCardSecondarySummarySlots(
+  task: Pick<GlobalTaskSummaryRow, 'status' | 'round' | 'flags' | 'liveSummary' | 'lastAudit'>,
+  latestBrainEvent?: GlobalTaskBrainTextEvent,
+  renderedAuditText?: string,
+): { showLive: boolean; showBrain: boolean } {
+  const rawLive = task.liveSummary?.trim() ?? '';
+  const hasVisibleLive = shouldShowTaskLiveSummary(task)
+    && rawLive.length > 0
+    && (!renderedAuditText || rawLive !== renderedAuditText.trim())
+    && (!task.lastAudit?.summary || rawLive !== task.lastAudit.summary.trim());
+  const hasVisibleBrain = Boolean(latestBrainEvent?.text?.trim());
+
+  if (isTaskBlockedOrNeedsDecision(task) && hasVisibleLive) {
+    return { showLive: true, showBrain: false };
+  }
+  if (hasVisibleBrain) {
+    return { showLive: false, showBrain: true };
+  }
+  if (hasVisibleLive) {
+    return { showLive: true, showBrain: false };
+  }
+  return { showLive: false, showBrain: false };
+}
+
 function resolveTaskPrimarySummarySlotAndArgs(
   task: GlobalTaskSummaryRow,
   locale: string,
   attributedBrainEvent?: GlobalTaskBrainTextEvent,
 ): { slot: TaskSummarySlotKind; args: NativeProTaskSummaryArgs } | null {
-  if (shouldShowTaskLiveSummary(task) && task.liveSummary?.trim()) {
+  const secondary = resolveVisibleCardSecondarySummarySlots(task, attributedBrainEvent);
+  if (secondary.showLive && task.liveSummary?.trim()) {
     return {
       slot: 'live',
       args: {
@@ -597,30 +630,17 @@ function resolveTaskPrimarySummarySlotAndArgs(
         round: task.round,
         locale,
       },
+    };
+  }
+  if (secondary.showBrain && attributedBrainEvent?.text?.trim()) {
+    return {
+      slot: 'brain',
+      args: buildBrainPreviewSummaryArgs(task, attributedBrainEvent.text, locale),
     };
   }
   const auditArgs = buildTaskAuditSummaryArgs(task, locale);
   if (auditArgs) {
     return { slot: 'audit', args: auditArgs };
-  }
-  if (task.liveSummary?.trim()) {
-    return {
-      slot: 'live',
-      args: {
-        taskId: task.taskId,
-        title: task.title,
-        rawText: task.liveSummary,
-        status: task.status,
-        round: task.round,
-        locale,
-      },
-    };
-  }
-  if (attributedBrainEvent?.text?.trim()) {
-    return {
-      slot: 'brain',
-      args: buildBrainPreviewSummaryArgs(task, attributedBrainEvent.text, locale),
-    };
   }
   return null;
 }
@@ -784,9 +804,12 @@ function enrichLiveOverviewItemsWithCardSummaries(
       }
     }
 
-    const liveTextForRework = shouldShowTaskLiveSummary(task)
+    const secondary = resolveVisibleCardSecondarySummarySlots(task, attributed);
+    const liveTextForRework = secondary.showLive
       ? (primaryAiText?.trim() || task.liveSummary?.trim() || '')
-      : '';
+      : secondary.showBrain
+        ? (primaryAiText?.trim() || attributed?.text?.trim() || '')
+        : '';
     const reworkRaw = buildUnresolvedReworkOverviewDetail(task, auditReason, liveTextForRework);
     if (reworkRaw) {
       return {
@@ -898,7 +921,9 @@ function collectDisplayedTaskSummaryRequests(
     if (auditArgs) {
       pushArgs(auditArgs, cardKey, taskSummarySlotKey(task.serverId, task.taskId, 'audit'));
     }
-    if (shouldShowTaskLiveSummary(task) && task.liveSummary) {
+    const attributedBrainEvent = attributedBrainEvents?.get(cardKey);
+    const secondary = resolveVisibleCardSecondarySummarySlots(task, attributedBrainEvent);
+    if (secondary.showLive && task.liveSummary) {
       pushArgs({
         taskId: task.taskId,
         title: task.title,
@@ -908,8 +933,7 @@ function collectDisplayedTaskSummaryRequests(
         locale,
       }, cardKey, taskSummarySlotKey(task.serverId, task.taskId, 'live'));
     }
-    const attributedBrainEvent = attributedBrainEvents?.get(cardKey);
-    if (attributedBrainEvent?.text) {
+    if (secondary.showBrain && attributedBrainEvent?.text) {
       pushArgs(
         buildBrainPreviewSummaryArgs(task, attributedBrainEvent.text, locale),
         cardKey,
@@ -2191,9 +2215,14 @@ export function GlobalTaskModeView({
         detail = reworkDetail ?? waitDetail;
         rawText = detail;
       } else {
-        const liveRaw = shouldShowTaskLiveSummary(task) ? task.liveSummary!.trim() : '';
-        const reworkDetail = buildUnresolvedReworkOverviewDetail(task, cleanedAudit, liveRaw);
-        const livePart = liveRaw || auditRaw || task.liveSummary?.trim() || '';
+        const secondary = resolveVisibleCardSecondarySummarySlots(task, latestBrain);
+        const secondaryRaw = secondary.showLive
+          ? (task.liveSummary?.trim() ?? '')
+          : secondary.showBrain
+            ? (latestBrain?.text?.trim() ?? '')
+            : '';
+        const reworkDetail = buildUnresolvedReworkOverviewDetail(task, cleanedAudit, secondaryRaw);
+        const livePart = secondaryRaw || auditRaw || task.liveSummary?.trim() || '';
         detail = reworkDetail ?? livePart;
         rawText = detail || latestBrain?.text?.trim() || '';
       }
@@ -3715,8 +3744,7 @@ export function GlobalTaskModeView({
 
             {(() => {
               const allowRetained = activeTasks.length > 0;
-              if (!task.lastAudit) return null;
-              const auditDisplay = task.lastAudit.summary
+              const auditDisplay = task.lastAudit?.summary
                 ? resolveTaskCardSummaryDisplay({
                     taskId: task.taskId,
                     title: task.title,
@@ -3726,75 +3754,76 @@ export function GlobalTaskModeView({
                     locale,
                   }, proSummaries, proUnlocked, allowRetained ? retainedProSummariesBySlot[taskSummarySlotKey(task.serverId, task.taskId, 'audit')]?.summary : undefined)
                 : undefined;
+              const secondarySlots = resolveVisibleCardSecondarySummarySlots(task, latestBrainEvent, auditDisplay?.text);
+              const liveDisplay = secondarySlots.showLive && task.liveSummary
+                ? resolveTaskCardSummaryDisplay({
+                    taskId: task.taskId,
+                    title: task.title,
+                    rawText: task.liveSummary,
+                    status: task.status,
+                    round: task.round,
+                    locale,
+                  }, proSummaries, proUnlocked, allowRetained ? retainedProSummariesBySlot[taskSummarySlotKey(task.serverId, task.taskId, 'live')]?.summary : undefined)
+                : undefined;
+              const brainDisplay = secondarySlots.showBrain && latestBrainEvent
+                ? resolveTaskCardSummaryDisplay(
+                    buildBrainPreviewSummaryArgs(task, latestBrainEvent.text, locale),
+                    proSummaries,
+                    proUnlocked,
+                    allowRetained ? retainedProSummariesBySlot[taskSummarySlotKey(task.serverId, task.taskId, 'brain')]?.summary : undefined,
+                  )
+                : undefined;
+              const shownBrainText = brainDisplay?.text || latestBrainEvent?.text || '';
               return (
-                <TaskAuditVerdictStrip
-                  audit={task.lastAudit}
-                  taskId={task.taskId}
-                  testIdPrefix="task-mode"
-                  displaySummary={auditDisplay?.text}
-                  isAiSummary={auditDisplay?.isAi}
-                  onOpenDetails={() => openBriefModal(task, 'audit')}
-                />
-              );
-            })()}
-
-            {(() => {
-              if (!shouldShowTaskLiveSummary(task) || !task.liveSummary) return null;
-              const allowRetained = activeTasks.length > 0;
-              const liveDisplay = resolveTaskCardSummaryDisplay({
-                taskId: task.taskId,
-                title: task.title,
-                rawText: task.liveSummary,
-                status: task.status,
-                round: task.round,
-                locale,
-              }, proSummaries, proUnlocked, allowRetained ? retainedProSummariesBySlot[taskSummarySlotKey(task.serverId, task.taskId, 'live')]?.summary : undefined);
-              return (
-                <div class="global-task-live-summary" title={task.liveSummary}>
-                  {liveDisplay.isAi && liveDisplay.text.trim() && (
-                    <ProAiSummaryBadge size={10} testId={`task-mode-live-ai-badge-${task.taskId}`} />
+                <>
+                  {task.lastAudit && (
+                    <TaskAuditVerdictStrip
+                      audit={task.lastAudit}
+                      taskId={task.taskId}
+                      testIdPrefix="task-mode"
+                      displaySummary={auditDisplay?.text}
+                      isAiSummary={auditDisplay?.isAi}
+                      onOpenDetails={() => openBriefModal(task, 'audit')}
+                    />
                   )}
-                  {liveDisplay.text}
-                </div>
-              );
-            })()}
 
-            {(() => {
-              if (!latestBrainEvent) return null;
-              const allowRetained = activeTasks.length > 0;
-              const brainDisplay = resolveTaskCardSummaryDisplay(
-                buildBrainPreviewSummaryArgs(task, latestBrainEvent.text, locale),
-                proSummaries,
-                proUnlocked,
-                allowRetained ? retainedProSummariesBySlot[taskSummarySlotKey(task.serverId, task.taskId, 'brain')]?.summary : undefined,
-              );
-              const shownBrainText = brainDisplay.text || latestBrainEvent.text;
-              return (
-                <div
-                  class="global-task-brain-preview"
-                  data-testid={`task-mode-brain-preview-${task.taskId}`}
-                  onClick={(e) => e.stopPropagation()}
-                >
-                  <span class="global-task-brain-preview-text" title={latestBrainEvent.text}>
-                    {brainDisplay.isAi && brainDisplay.text.trim() && (
-                      <ProAiSummaryBadge size={10} testId={`task-mode-brain-ai-badge-${task.taskId}`} />
-                    )}
-                    {shownBrainText}
-                  </span>
-                  <button
-                    type="button"
-                    class={`global-task-speak-btn${isSpeakingThisCard ? ' is-speaking' : ''}`}
-                    data-testid={`task-mode-speak-${task.taskId}`}
-                    title={isSpeakingThisCard ? t('taskMode.stop_speak', 'Stop speaking') : t('taskMode.speak_reply', 'Read aloud')}
-                    aria-label={isSpeakingThisCard ? t('taskMode.stop_speak', 'Stop speaking') : t('taskMode.speak_reply', 'Read aloud')}
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      handleToggleManualSpeak(task, latestBrainEvent.text, latestBrainEvent.eventId);
-                    }}
-                  >
-                    <SpeakerGlyph active={!isSpeakingThisCard} size={13} />
-                  </button>
-                </div>
+                  {secondarySlots.showLive && task.liveSummary && liveDisplay && (
+                    <div class="global-task-live-summary" title={task.liveSummary}>
+                      {liveDisplay.isAi && liveDisplay.text.trim() && (
+                        <ProAiSummaryBadge size={10} testId={`task-mode-live-ai-badge-${task.taskId}`} />
+                      )}
+                      {liveDisplay.text}
+                    </div>
+                  )}
+
+                  {secondarySlots.showBrain && latestBrainEvent && brainDisplay && (
+                    <div
+                      class="global-task-brain-preview"
+                      data-testid={`task-mode-brain-preview-${task.taskId}`}
+                      onClick={(e) => e.stopPropagation()}
+                    >
+                      <span class="global-task-brain-preview-text" title={latestBrainEvent.text}>
+                        {brainDisplay.isAi && brainDisplay.text.trim() && (
+                          <ProAiSummaryBadge size={10} testId={`task-mode-brain-ai-badge-${task.taskId}`} />
+                        )}
+                        {shownBrainText}
+                      </span>
+                      <button
+                        type="button"
+                        class={`global-task-speak-btn${isSpeakingThisCard ? ' is-speaking' : ''}`}
+                        data-testid={`task-mode-speak-${task.taskId}`}
+                        title={isSpeakingThisCard ? t('taskMode.stop_speak', 'Stop speaking') : t('taskMode.speak_reply', 'Read aloud')}
+                        aria-label={isSpeakingThisCard ? t('taskMode.stop_speak', 'Stop speaking') : t('taskMode.speak_reply', 'Read aloud')}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          handleToggleManualSpeak(task, latestBrainEvent.text, latestBrainEvent.eventId);
+                        }}
+                      >
+                        <SpeakerGlyph active={!isSpeakingThisCard} size={13} />
+                      </button>
+                    </div>
+                  )}
+                </>
               );
             })()}
 
