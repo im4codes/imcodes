@@ -160,19 +160,19 @@ function makeCollabTestEnv() {
       }
       if (sql.startsWith('UPDATE sessions AS t') && sql.includes('RETURNING t.name AS entity_key')) {
         const serverId = String(params[0]);
-        const clearOnlyExisting = sql.includes('t.quota_label IS NOT NULL');
         const updatedKeys: Array<{ entity_key: string }> = [];
-        for (let i = 1; i < params.length; i += 5) {
+        for (let i = 1; i < params.length; i += 6) {
           const key = String(params[i]);
           const qLabel = params[i + 1] as string | null;
           const qUsage = params[i + 2] as string | null;
           const qMeta = params[i + 3] == null ? null : JSON.parse(String(params[i + 3]));
           const qUpdatedAt = Number(params[i + 4]);
+          const expectedAgentType = params[i + 5] as string | null;
           const row = sessions.find((s) => s.server_id === serverId && s.name === key);
           if (
             row
             && (row.quota_updated_at == null || row.quota_updated_at < qUpdatedAt)
-            && (!clearOnlyExisting || row.quota_label != null || row.quota_usage_label != null || row.quota_meta != null)
+            && (expectedAgentType == null || row.agent_type === expectedAgentType)
           ) {
             row.quota_label = qLabel;
             row.quota_usage_label = qUsage;
@@ -186,19 +186,19 @@ function makeCollabTestEnv() {
       }
       if (sql.startsWith('UPDATE sub_sessions AS t') && sql.includes('RETURNING t.id AS entity_key')) {
         const serverId = String(params[0]);
-        const clearOnlyExisting = sql.includes('t.quota_label IS NOT NULL');
         const updatedKeys: Array<{ entity_key: string }> = [];
-        for (let i = 1; i < params.length; i += 5) {
+        for (let i = 1; i < params.length; i += 6) {
           const key = String(params[i]);
           const qLabel = params[i + 1] as string | null;
           const qUsage = params[i + 2] as string | null;
           const qMeta = params[i + 3] == null ? null : JSON.parse(String(params[i + 3]));
           const qUpdatedAt = Number(params[i + 4]);
+          const expectedAgentType = params[i + 5] as string | null;
           const row = subSessions.find((s) => s.server_id === serverId && s.id === key);
           if (
             row
             && (row.quota_updated_at == null || row.quota_updated_at < qUpdatedAt)
-            && (!clearOnlyExisting || row.quota_label != null || row.quota_usage_label != null || row.quota_meta != null)
+            && (expectedAgentType == null || row.type === expectedAgentType)
           ) {
             row.quota_label = qLabel;
             row.quota_usage_label = qUsage;
@@ -317,7 +317,7 @@ function makeCollabTestEnv() {
             row.quota_label = null;
             row.quota_usage_label = null;
             row.quota_meta = null;
-            row.quota_updated_at = null;
+            row.quota_updated_at = Math.max(row.quota_updated_at ?? 0, Date.now());
           }
           row.type = subType;
           row.closed_at = null;
@@ -2530,6 +2530,92 @@ describe('cross-server collaboration routes and guards', () => {
     });
     await vi.waitFor(() => {
       expect(ctx.subSessions.find((s) => s.id === 'subfail1')?.quota_label).toBe('7d 19%');
+    });
+
+    // 6. Empty initial row receiving explicit null stamps quota_updated_at watermark cleanly (and rejects missing row without caching!)
+    ctx.sessions.push({
+      server_id: 'srv-race',
+      name: 'deck_empty_init',
+      project_name: 'imcodes',
+      project_dir: '/home/k1/codedeck',
+      label: 'EmptyInit',
+      role: 'w1',
+      agent_type: 'codex-sdk',
+      state: 'idle',
+      created_at: now - 1_000,
+      quota_label: null,
+      quota_usage_label: null,
+      quota_meta: null,
+      quota_updated_at: null,
+    });
+    // Missing row (`deck_missing_row`) must NOT be cached on empty RETURNING so retrying after row insertion succeeds
+    conn.emitRaw({
+      type: 'session_list',
+      sessions: [
+        {
+          name: 'deck_empty_init',
+          state: 'idle',
+          project: 'imcodes',
+          agentType: 'codex-sdk',
+          quotaLabel: null,
+          quotaUsageLabel: null,
+          quotaMeta: null,
+        },
+        {
+          name: 'deck_missing_row',
+          state: 'idle',
+          project: 'imcodes',
+          agentType: 'codex-sdk',
+          quotaLabel: '7d 15%',
+          quotaMeta: { primary: { usedPercent: 15, windowDurationMins: 10080 } },
+        },
+      ],
+    });
+    await vi.waitFor(() => {
+      expect(ctx.sessions.find((s) => s.name === 'deck_empty_init')?.quota_updated_at).not.toBeNull();
+    });
+    const emptyStamp = ctx.sessions.find((s) => s.name === 'deck_empty_init')!.quota_updated_at!;
+    expect(emptyStamp).toBeGreaterThan(0);
+
+    // Delayed older 77% write fails watermark guard; missing row inserted later retries cleanly on next frame
+    const { updateSessionsQuotaBatch } = await import('../src/db/queries.js');
+    const rejected = await updateSessionsQuotaBatch(ctx.db, 'srv-race', [{
+      key: 'deck_empty_init',
+      quotaLabel: '7d 77%',
+      quotaUsageLabel: null,
+      quotaMeta: { primary: { usedPercent: 77, windowDurationMins: 10080 } },
+      quotaUpdatedAt: emptyStamp - 1_000,
+      expectedAgentType: 'codex-sdk',
+    }]);
+    expect(rejected?.size).toBe(0);
+    expect(ctx.sessions.find((s) => s.name === 'deck_empty_init')?.quota_label).toBeNull();
+
+    ctx.sessions.push({
+      server_id: 'srv-race',
+      name: 'deck_missing_row',
+      project_name: 'imcodes',
+      project_dir: '/home/k1/codedeck',
+      label: 'AppearedLater',
+      role: 'w2',
+      agent_type: 'codex-sdk',
+      state: 'idle',
+      created_at: now,
+    });
+    conn.emitRaw({
+      type: 'session_list',
+      sessions: [
+        {
+          name: 'deck_missing_row',
+          state: 'idle',
+          project: 'imcodes',
+          agentType: 'codex-sdk',
+          quotaLabel: '7d 15%',
+          quotaMeta: { primary: { usedPercent: 15, windowDurationMins: 10080 } },
+        },
+      ],
+    });
+    await vi.waitFor(() => {
+      expect(ctx.sessions.find((s) => s.name === 'deck_missing_row')?.quota_label).toBe('7d 15%');
     });
   });
 });

@@ -1,0 +1,672 @@
+import { execFileSync } from 'node:child_process';
+import { EventEmitter } from 'node:events';
+import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
+import { createServer as createNetServer } from 'node:net';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
+import { buildApp } from '../src/index.js';
+import { createDatabase, type Database } from '../src/db/client.js';
+import { splitSqlStatements } from '../src/db/sql-lexer.js';
+import {
+  createServer as createDbServer,
+  createSubSessionsBatch,
+  createUser,
+  getDbSessionByName,
+  getSubSessionById,
+  updateSessionsQuotaBatch,
+  updateSubSession,
+  updateSubSessionsQuotaBatch,
+  upsertDbSession,
+  upsertSubSessionWithResult,
+} from '../src/db/queries.js';
+import type { Env } from '../src/env.js';
+import { randomHex, sha256Hex } from '../src/security/crypto.js';
+import { WsBridge } from '../src/ws/bridge.js';
+import { ensureCollabRuntimeHooksRegistered } from '../src/routes/collab.js';
+import { sanitizeProviderQuotaMeta, sanitizeProviderQuotaText } from '../../shared/provider-quota.js';
+import { SERVER_ID_HEADER } from '../../shared/http-header-names.js';
+import { NODE_ROLE } from '../../shared/remote-exec.js';
+
+function findPgBinDir(): { initdb: string; pgCtl: string } | null {
+  const candidates = [
+    '/opt/homebrew/bin',
+    '/usr/lib/postgresql/18/bin',
+    '/usr/lib/postgresql/17/bin',
+    '/usr/lib/postgresql/16/bin',
+    '/usr/lib/postgresql/15/bin',
+  ];
+  for (const dir of candidates) {
+    const initdb = join(dir, 'initdb');
+    const pgCtl = join(dir, 'pg_ctl');
+    if (existsSync(initdb) && existsSync(pgCtl)) return { initdb, pgCtl };
+  }
+  return null;
+}
+
+const PG_BINS = findPgBinDir();
+const HAS_EXTERNAL_PG = Boolean(process.env.TEST_DATABASE_URL);
+const describePg = (HAS_EXTERNAL_PG || PG_BINS) ? describe : describe.skip;
+
+async function getFreeTcpPort(): Promise<number> {
+  return await new Promise((resolvePort, reject) => {
+    const srv = createNetServer();
+    srv.unref();
+    srv.on('error', reject);
+    srv.listen(0, '127.0.0.1', () => {
+      const addr = srv.address();
+      if (!addr || typeof addr === 'string') {
+        srv.close(() => reject(new Error('Failed to bind ephemeral TCP port')));
+        return;
+      }
+      const { port } = addr;
+      srv.close((err) => (err ? reject(err) : resolvePort(port)));
+    });
+  });
+}
+
+describePg('collab quota persistence & race safety on real PostgreSQL', () => {
+  let tmpRoot = '';
+  let pgDataDir = '';
+  let pgSockDir = '';
+  let pgLogFile = '';
+  let pgStartedLocally = false;
+  let pgUrl = '';
+  let db: Database;
+
+  const tag = randomHex(4);
+  const USER_ID = `pgq-user-${tag}`;
+  const SRC_ID = `pgq-srv-src-${tag}`;
+  const SRC_TOK = `pgq-tok-src-${tag}`;
+  const TGT_ID = `pgq-srv-tgt-${tag}`;
+  const TGT_TOK = `pgq-tok-tgt-${tag}`;
+
+  function buildEnv(targetDb: Database = db): Env {
+    return {
+      DB: targetDb,
+      DATABASE_URL: pgUrl,
+      BOT_ENCRYPTION_KEY: '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef',
+      JWT_SIGNING_KEY: '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef',
+      NODE_ENV: 'test',
+    } as Env;
+  }
+
+  async function attachMockDaemon(serverId: string, token: string, targetDb: Database = db) {
+    const bridge = WsBridge.get(serverId);
+    class MockWs extends EventEmitter {
+      readyState = 1;
+      send() {}
+      close() {
+        this.readyState = 3;
+        this.emit('close');
+      }
+      terminate() {
+        this.readyState = 3;
+        this.emit('close');
+      }
+    }
+    const ws = new MockWs();
+    bridge.handleDaemonConnection(ws as never, targetDb, buildEnv(targetDb));
+    ws.emit('message', JSON.stringify({ type: 'auth', serverId, token }));
+    for (let i = 0; i < 6; i += 1) await new Promise((r) => process.nextTick(r));
+    await new Promise((r) => setImmediate(r));
+    return {
+      bridge,
+      emitRaw: (frame: Record<string, unknown>) => ws.emit('message', JSON.stringify(frame)),
+      close: () => ws.close(),
+    };
+  }
+
+  async function waitFor<T>(fn: () => Promise<T | null | false | undefined>, timeoutMs = 4_000): Promise<T> {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      const val = await fn();
+      if (val) return val;
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    throw new Error('Timed out waiting for PG condition');
+  }
+
+  beforeAll(async () => {
+    ensureCollabRuntimeHooksRegistered();
+    tmpRoot = mkdtempSync(join(tmpdir(), 'collab-quota-pg-'));
+    if (process.env.TEST_DATABASE_URL) {
+      pgUrl = process.env.TEST_DATABASE_URL;
+    } else if (PG_BINS) {
+      pgDataDir = join(tmpRoot, 'pgdata');
+      pgSockDir = join(tmpRoot, 'pgsock');
+      pgLogFile = join(tmpRoot, 'postgres.log');
+      const port = await getFreeTcpPort();
+      const pgEnv = { ...process.env, LC_ALL: 'C', LANG: 'C' };
+      execFileSync('mkdir', ['-p', pgSockDir]);
+      execFileSync(PG_BINS.initdb, ['-D', pgDataDir, '-U', 'postgres', '--auth=trust', '--encoding=UTF8', '--locale=C'], {
+        stdio: 'pipe',
+        env: pgEnv,
+      });
+      execFileSync(PG_BINS.pgCtl, [
+        '-D', pgDataDir,
+        '-l', pgLogFile,
+        '-w',
+        '-o', `-k ${pgSockDir} -p ${port} -h 127.0.0.1`,
+        'start',
+      ], { stdio: 'pipe', env: pgEnv });
+      pgStartedLocally = true;
+      pgUrl = `postgres://postgres@127.0.0.1:${port}/postgres`;
+    }
+
+    db = createDatabase(pgUrl, { max: 8 });
+    const migDir = resolve(__dirname, '../src/db/migrations');
+    const files = readdirSync(migDir).filter((f) => f.endsWith('.sql')).sort();
+    for (const f of files) {
+      let raw = readFileSync(join(migDir, f), 'utf8');
+      if (/vector|pg_trgm|pgcrypto/i.test(raw)) {
+        raw = raw.replace(/\bvector\s*\(\s*\d+\s*\)/gi, 'text');
+      }
+      for (const st of splitSqlStatements(raw)) {
+        try {
+          await db.exec(st.raw);
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          // Stock local PG16 lacks pgvector/pg_trgm/pgcrypto extensions unrelated to collab quota tables
+          if (
+            /extension "(vector|pg_trgm|pgcrypto)" is not available/.test(msg)
+            || /operator class "(gin_trgm_ops|vector_cosine_ops)"/.test(msg)
+            || /type "vector" does not exist/.test(msg)
+            || /access method "hnsw" does not exist/.test(msg)
+            || /function gen_random_uuid|shared_context_embeddings/i.test(msg)
+          ) {
+            continue;
+          }
+          throw err;
+        }
+      }
+    }
+    // Re-apply 150 idempotently
+    const sql150 = readFileSync(join(migDir, '150_sessions_quota_metadata.sql'), 'utf8');
+    for (const st of splitSqlStatements(sql150)) {
+      await db.exec(st.raw);
+    }
+
+    const now = Date.now();
+    await createUser(db, USER_ID, `pguser-${tag}`, 'hash', 'PG Quota User');
+    await createDbServer(db, SRC_ID, USER_ID, 'k1-pg', sha256Hex(SRC_TOK), null);
+    await createDbServer(db, TGT_ID, USER_ID, 'mini-pg', sha256Hex(TGT_TOK), null);
+    await db.execute(
+      'UPDATE servers SET status = $1, last_heartbeat_at = $2, node_role = $3 WHERE id IN ($4, $5)',
+      ['online', now, NODE_ROLE.FULL, SRC_ID, TGT_ID],
+    );
+  }, 60_000);
+
+  afterEach(() => {
+    WsBridge.disposeAll();
+  });
+
+  afterAll(async () => {
+    WsBridge.disposeAll();
+    if (db) await db.close().catch(() => {});
+    if (pgStartedLocally && PG_BINS && pgDataDir) {
+      execFileSync(PG_BINS.pgCtl, ['-D', pgDataDir, '-m', 'immediate', 'stop'], { stdio: 'pipe' });
+    }
+    if (tmpRoot) rmSync(tmpRoot, { recursive: true, force: true });
+  }, 30_000);
+
+  it('stamps watermark on cold explicit clear over initially-empty rows so late cross-pod stale writes never resurrect', async () => {
+    await upsertDbSession(db, 's-empty-main', SRC_ID, 'deck_empty_pg_brain', 'pgproj', 'brain', 'codex-sdk', '/tmp/pgproj', 'idle');
+    await upsertSubSessionWithResult(db, 'sub-empty-1', SRC_ID, 'codex-sdk', null, '/tmp/pgproj', 'CxEmpty', null, null, 'deck_empty_pg_brain');
+
+    const beforeMain = await getDbSessionByName(db, SRC_ID, 'deck_empty_pg_brain');
+    expect(beforeMain?.quota_updated_at).toBeNull();
+
+    // Cold WsBridge receives explicit nulls on initially-empty main & sub rows
+    const conn = await attachMockDaemon(SRC_ID, SRC_TOK);
+    conn.emitRaw({
+      type: 'session_list',
+      sessions: [{
+        name: 'deck_empty_pg_brain',
+        state: 'idle',
+        project: 'pgproj',
+        agentType: 'codex-sdk',
+        quotaLabel: null,
+        quotaUsageLabel: null,
+        quotaMeta: null,
+      }],
+    });
+    conn.emitRaw({
+      type: 'subsession.sync',
+      id: 'sub-empty-1',
+      sessionType: 'codex-sdk',
+      parentSession: 'deck_empty_pg_brain',
+      cwd: '/tmp/pgproj',
+      quotaLabel: null,
+      quotaUsageLabel: null,
+      quotaMeta: null,
+    });
+
+    const mainAfterClear = await waitFor(async () => {
+      const r = await getDbSessionByName(db, SRC_ID, 'deck_empty_pg_brain');
+      return r?.quota_updated_at != null ? r : null;
+    });
+    const subAfterClear = await waitFor(async () => {
+      const r = await getSubSessionById(db, 'sub-empty-1', SRC_ID);
+      return r?.quota_updated_at != null ? r : null;
+    });
+    expect(mainAfterClear.quota_label).toBeNull();
+    expect(subAfterClear.quota_label).toBeNull();
+
+    // Delayed older 77% writes arriving from another Pod MUST be rejected on BOTH tables
+    const rejectedMain = await updateSessionsQuotaBatch(db, SRC_ID, [{
+      key: 'deck_empty_pg_brain',
+      quotaLabel: '7d 77%',
+      quotaUsageLabel: '4/5',
+      quotaMeta: { primary: { usedPercent: 77, windowDurationMins: 10_080 } },
+      quotaUpdatedAt: Number(mainAfterClear.quota_updated_at) - 1000,
+      expectedAgentType: 'codex-sdk',
+    }]);
+    expect(rejectedMain?.size).toBe(0);
+    expect((await getDbSessionByName(db, SRC_ID, 'deck_empty_pg_brain'))?.quota_label).toBeNull();
+
+    const rejectedSub = await updateSubSessionsQuotaBatch(db, SRC_ID, [{
+      key: 'sub-empty-1',
+      quotaLabel: '7d 77%',
+      quotaUsageLabel: null,
+      quotaMeta: { primary: { usedPercent: 77, windowDurationMins: 10_080 } },
+      quotaUpdatedAt: Number(subAfterClear.quota_updated_at) - 1000,
+      expectedAgentType: 'codex-sdk',
+    }]);
+    expect(rejectedSub?.size).toBe(0);
+    expect((await getSubSessionById(db, 'sub-empty-1', SRC_ID))?.quota_label).toBeNull();
+
+    // Subsequent newer real observation succeeds cleanly
+    conn.emitRaw({
+      type: 'session_list',
+      sessions: [{
+        name: 'deck_empty_pg_brain',
+        state: 'idle',
+        project: 'pgproj',
+        agentType: 'codex-sdk',
+        quotaLabel: '7d 15%',
+        quotaMeta: { primary: { usedPercent: 15, windowDurationMins: 10_080 } },
+      }],
+    });
+    await waitFor(async () => (await getDbSessionByName(db, SRC_ID, 'deck_empty_pg_brain'))?.quota_label === '7d 15%');
+  }, 30_000);
+
+  it('rejects in-flight old-provider quota writes across main, sub-session single & batch switches and commits valid Unicode JSONB + cross-pod GET /targets', async () => {
+    const t0 = Date.now() + 10_000;
+    await upsertDbSession(db, 's-switch-main', SRC_ID, 'deck_switch_pg_brain', 'pgproj', 'brain', 'codex-sdk', '/tmp/pgproj', 'idle');
+    await upsertSubSessionWithResult(db, 'sub-sw-1', SRC_ID, 'codex-sdk', null, '/tmp/pgproj', 'Cx1', null, null, 'deck_switch_pg_brain');
+    await createSubSessionsBatch(db, [{
+      id: 'sub-sw-2',
+      serverId: SRC_ID,
+      type: 'codex-sdk',
+      shellBin: null,
+      cwd: '/tmp/pgproj',
+      label: 'Cx2',
+      ccSessionId: null,
+      parentSession: 'deck_switch_pg_brain',
+    }]);
+
+    // Seed initial codex-sdk quota at t0
+    await updateSessionsQuotaBatch(db, SRC_ID, [{
+      key: 'deck_switch_pg_brain',
+      quotaLabel: '7d 22%',
+      quotaUsageLabel: null,
+      quotaMeta: { primary: { usedPercent: 22, windowDurationMins: 10_080 } },
+      quotaUpdatedAt: t0,
+      expectedAgentType: 'codex-sdk',
+    }]);
+    await updateSubSessionsQuotaBatch(db, SRC_ID, [
+      {
+        key: 'sub-sw-1',
+        quotaLabel: '7d 22%',
+        quotaUsageLabel: null,
+        quotaMeta: { primary: { usedPercent: 22, windowDurationMins: 10_080 } },
+        quotaUpdatedAt: t0,
+        expectedAgentType: 'codex-sdk',
+      },
+      {
+        key: 'sub-sw-2',
+        quotaLabel: '7d 24%',
+        quotaUsageLabel: null,
+        quotaMeta: { primary: { usedPercent: 24, windowDurationMins: 10_080 } },
+        quotaUpdatedAt: t0,
+        expectedAgentType: 'codex-sdk',
+      },
+    ]);
+
+    // Switch providers (main, sub single via updateSubSession & upsertSubSessionWithResult, sub batch via createSubSessionsBatch)
+    await upsertDbSession(db, 's-switch-main', SRC_ID, 'deck_switch_pg_brain', 'pgproj', 'brain', 'claude-code-sdk', '/tmp/pgproj', 'idle');
+    await updateSubSession(db, 'sub-sw-1', SRC_ID, { type: 'claude-code-sdk' });
+    await createSubSessionsBatch(db, [{
+      id: 'sub-sw-2',
+      serverId: SRC_ID,
+      type: 'agy-sdk',
+      shellBin: null,
+      cwd: '/tmp/pgproj',
+      label: 'Cx2',
+      ccSessionId: null,
+      parentSession: 'deck_switch_pg_brain',
+    }]);
+
+    // Watermark must remain non-NULL and quota_* cleared
+    const mainSwitched = await getDbSessionByName(db, SRC_ID, 'deck_switch_pg_brain');
+    const sub1Switched = await getSubSessionById(db, 'sub-sw-1', SRC_ID);
+    const sub2Switched = await getSubSessionById(db, 'sub-sw-2', SRC_ID);
+    expect(mainSwitched?.quota_label).toBeNull();
+    expect(Number(mainSwitched?.quota_updated_at)).toBeGreaterThanOrEqual(t0);
+    expect(sub1Switched?.quota_label).toBeNull();
+    expect(Number(sub1Switched?.quota_updated_at)).toBeGreaterThanOrEqual(t0);
+    expect(sub2Switched?.quota_label).toBeNull();
+    expect(Number(sub2Switched?.quota_updated_at)).toBeGreaterThanOrEqual(t0);
+
+    // Delayed/in-flight codex-sdk writes (both T-1000 AND T+5000 with expectedAgentType='codex-sdk') MUST BE REJECTED!
+    const lateMainTs = await updateSessionsQuotaBatch(db, SRC_ID, [{
+      key: 'deck_switch_pg_brain',
+      quotaLabel: '7d 12%',
+      quotaUsageLabel: null,
+      quotaMeta: { primary: { usedPercent: 12, windowDurationMins: 10_080 } },
+      quotaUpdatedAt: t0 - 1000,
+    }]);
+    const lateMainTyped = await updateSessionsQuotaBatch(db, SRC_ID, [{
+      key: 'deck_switch_pg_brain',
+      quotaLabel: '7d 12%',
+      quotaUsageLabel: null,
+      quotaMeta: { primary: { usedPercent: 12, windowDurationMins: 10_080 } },
+      quotaUpdatedAt: t0 + 5000,
+      expectedAgentType: 'codex-sdk',
+    }]);
+    expect(lateMainTs?.size).toBe(0);
+    expect(lateMainTyped?.size).toBe(0);
+
+    const lateSubsTs = await updateSubSessionsQuotaBatch(db, SRC_ID, [
+      {
+        key: 'sub-sw-1',
+        quotaLabel: '7d 12%',
+        quotaUsageLabel: null,
+        quotaMeta: { primary: { usedPercent: 12, windowDurationMins: 10_080 } },
+        quotaUpdatedAt: t0 - 1000,
+      },
+      {
+        key: 'sub-sw-2',
+        quotaLabel: '7d 12%',
+        quotaUsageLabel: null,
+        quotaMeta: { primary: { usedPercent: 12, windowDurationMins: 10_080 } },
+        quotaUpdatedAt: t0 - 1000,
+      },
+    ]);
+    const lateSubsTyped = await updateSubSessionsQuotaBatch(db, SRC_ID, [
+      {
+        key: 'sub-sw-1',
+        quotaLabel: '7d 12%',
+        quotaUsageLabel: null,
+        quotaMeta: { primary: { usedPercent: 12, windowDurationMins: 10_080 } },
+        quotaUpdatedAt: t0 + 5000,
+        expectedAgentType: 'codex-sdk',
+      },
+      {
+        key: 'sub-sw-2',
+        quotaLabel: '7d 12%',
+        quotaUsageLabel: null,
+        quotaMeta: { primary: { usedPercent: 12, windowDurationMins: 10_080 } },
+        quotaUpdatedAt: t0 + 5000,
+        expectedAgentType: 'codex-sdk',
+      },
+    ]);
+    expect(lateSubsTs?.size).toBe(0);
+    expect(lateSubsTyped?.size).toBe(0);
+
+    // Legitimate new-provider writes + boundary-emoji Unicode JSONB commit cleanly!
+    const cleanLabel = sanitizeProviderQuotaText(`5h\u0000 9%\uD800 ${'x'.repeat(1016)}😀`)!;
+    const cleanMeta = sanitizeProviderQuotaMeta({
+      groups: [
+        {
+          id: `${'g'.repeat(63)}😀`,
+          label: `Gem\u0000\uD800`,
+          primary: { usedPercent: 9, windowDurationMins: 300 },
+          secondary: { usedPercent: 17, windowDurationMins: 10_080 },
+        },
+      ],
+    })!;
+    const okMain = await updateSessionsQuotaBatch(db, SRC_ID, [{
+      key: 'deck_switch_pg_brain',
+      quotaLabel: '5h 4% · 7d 11%',
+      quotaUsageLabel: null,
+      quotaMeta: {
+        primary: { usedPercent: 4, windowDurationMins: 300 },
+        secondary: { usedPercent: 11, windowDurationMins: 10_080 },
+      },
+      quotaUpdatedAt: t0 + 6000,
+      expectedAgentType: 'claude-code-sdk',
+    }]);
+    const okSubs = await updateSubSessionsQuotaBatch(db, SRC_ID, [
+      {
+        key: 'sub-sw-2',
+        quotaLabel: cleanLabel,
+        quotaUsageLabel: null,
+        quotaMeta: cleanMeta,
+        quotaUpdatedAt: t0 + 6000,
+        expectedAgentType: 'agy-sdk',
+      },
+    ]);
+    expect(okMain?.has('deck_switch_pg_brain')).toBe(true);
+    expect(okSubs?.has('sub-sw-2')).toBe(true);
+
+    // Seed TGT_ID peer row and verify cross-pod GET /api/collab/targets reads PG directly (zero WsBridge instances)
+    await upsertDbSession(db, 't-main', TGT_ID, 'deck_switch_pg_brain', 'pgproj', 'brain', 'codex-sdk', '/Users/mini/pgproj', 'idle');
+    await updateSessionsQuotaBatch(db, TGT_ID, [{
+      key: 'deck_switch_pg_brain',
+      quotaLabel: '7d 3.5%',
+      quotaUsageLabel: null,
+      quotaMeta: { primary: { usedPercent: 3.5, windowDurationMins: 10_080 } },
+      quotaUpdatedAt: t0 + 7000,
+      expectedAgentType: 'codex-sdk',
+    }]);
+
+    WsBridge.disposeAll();
+    const app = buildApp(buildEnv());
+    const res = await app.request('/api/collab/targets?callerProject=pgproj', {
+      headers: {
+        Authorization: `Bearer ${SRC_TOK}`,
+        [SERVER_ID_HEADER]: SRC_ID,
+      },
+    });
+    expect(res.status).toBe(200);
+    const body = await res.json() as {
+      selfServer: { quotaSummary: { providers: Array<Record<string, unknown>> } };
+      servers: Array<{ serverId: string; quotaSummary: { providers: Array<Record<string, unknown>> } }>;
+    };
+    expect(body.selfServer.quotaSummary.providers).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ agentType: 'claude-code-sdk', fiveHourUsedPercent: 4, sevenDayUsedPercent: 11 }),
+        expect.objectContaining({ agentType: 'agy-sdk', groupId: 'g'.repeat(63), sevenDayUsedPercent: 17 }),
+      ]),
+    );
+    expect(body.servers.find((s) => s.serverId === TGT_ID)?.quotaSummary.providers).toEqual([
+      expect.objectContaining({ agentType: 'codex-sdk', sevenDayUsedPercent: 3.5 }),
+    ]);
+  }, 30_000);
+
+  it('blocks in-flight WsBridge old-provider SQL writes (main, sub single, sub batch) released after provider switch while letting new provider commit and preserving legacy daemon type', async () => {
+    await upsertDbSession(db, 's-flight-main', SRC_ID, 'deck_flight_pg_brain', 'pgflight', 'brain', 'codex-sdk', '/tmp/pgflight', 'idle');
+    await upsertSubSessionWithResult(db, 'sub-fl-1', SRC_ID, 'codex-sdk', null, '/tmp/pgflight', 'CxFl1', null, null, 'deck_flight_pg_brain');
+    await createSubSessionsBatch(db, [{
+      id: 'sub-fl-2',
+      serverId: SRC_ID,
+      type: 'codex-sdk',
+      shellBin: null,
+      cwd: '/tmp/pgflight',
+      label: 'CxFl2',
+      ccSessionId: null,
+      parentSession: 'deck_flight_pg_brain',
+    }]);
+
+    // Proxy DB to pause the next UPDATE sessions AS t and UPDATE sub_sessions AS t calls
+    let holdSessionsUpdate = false;
+    let holdSubSingleUpdate = false;
+    let holdSubBatchUpdate = false;
+    let releaseSessionsUpdate: (() => void) | null = null;
+    let releaseSubSingleUpdate: (() => void) | null = null;
+    let releaseSubBatchUpdate: (() => void) | null = null;
+
+    const gatedDb: Database = {
+      exec: (sql) => db.exec(sql),
+      execute: (sql, params) => db.execute(sql, params),
+      queryOne: (sql, params) => db.queryOne(sql, params),
+      transaction: (fn) => db.transaction(fn),
+      withConnection: (fn) => db.withConnection(fn),
+      close: () => db.close(),
+      query: async <T = unknown>(sql: string, params: unknown[] = []): Promise<T[]> => {
+        if (holdSessionsUpdate && sql.startsWith('UPDATE sessions AS t')) {
+          holdSessionsUpdate = false;
+          await new Promise<void>((resolveHold) => {
+            releaseSessionsUpdate = resolveHold;
+          });
+        } else if (holdSubSingleUpdate && sql.startsWith('UPDATE sub_sessions AS t')) {
+          holdSubSingleUpdate = false;
+          await new Promise<void>((resolveHold) => {
+            releaseSubSingleUpdate = resolveHold;
+          });
+        } else if (holdSubBatchUpdate && sql.startsWith('UPDATE sub_sessions AS t')) {
+          holdSubBatchUpdate = false;
+          await new Promise<void>((resolveHold) => {
+            releaseSubBatchUpdate = resolveHold;
+          });
+        }
+        return db.query<T>(sql, params);
+      },
+    } as Database;
+
+    const conn = await attachMockDaemon(SRC_ID, SRC_TOK, gatedDb);
+
+    // Seed initial codex-sdk quota via legacy/confirmed frames (establish agentType), then hold next in-flight writes
+    holdSessionsUpdate = true;
+    conn.emitRaw({
+      type: 'session_list',
+      sessions: [{
+        name: 'deck_flight_pg_brain',
+        state: 'idle',
+        project: 'pgflight',
+        agentType: 'codex-sdk',
+        quotaLabel: '7d 81%',
+        quotaMeta: { primary: { usedPercent: 81, windowDurationMins: 10_080 } },
+      }],
+    });
+    await waitFor(async () => Boolean(releaseSessionsUpdate));
+
+    holdSubSingleUpdate = true;
+    conn.emitRaw({
+      type: 'subsession.sync',
+      id: 'sub-fl-1',
+      sessionType: 'codex-sdk',
+      parentSession: 'deck_flight_pg_brain',
+      cwd: '/tmp/pgflight',
+      quotaLabel: '7d 82%',
+      quotaMeta: { primary: { usedPercent: 82, windowDurationMins: 10_080 } },
+    });
+    await waitFor(async () => Boolean(releaseSubSingleUpdate));
+
+    holdSubBatchUpdate = true;
+    conn.emitRaw({
+      type: 'subsession.sync.batch',
+      items: [{
+        id: 'sub-fl-2',
+        sessionType: 'codex-sdk',
+        parentSession: 'deck_flight_pg_brain',
+        cwd: '/tmp/pgflight',
+        quotaLabel: '7d 83%',
+        quotaMeta: { primary: { usedPercent: 83, windowDurationMins: 10_080 } },
+      }],
+    });
+    await waitFor(async () => Boolean(releaseSubBatchUpdate));
+
+    // Switch ALL THREE providers directly in PG while the codex-sdk quota SQL statements are halted in flight
+    await upsertDbSession(db, 's-flight-main', SRC_ID, 'deck_flight_pg_brain', 'pgflight', 'brain', 'claude-code-sdk', '/tmp/pgflight', 'idle');
+    await updateSubSession(db, 'sub-fl-1', SRC_ID, { type: 'claude-code-sdk' });
+    await createSubSessionsBatch(db, [{
+      id: 'sub-fl-2',
+      serverId: SRC_ID,
+      type: 'agy-sdk',
+      shellBin: null,
+      cwd: '/tmp/pgflight',
+      label: 'CxFl2',
+      ccSessionId: null,
+      parentSession: 'deck_flight_pg_brain',
+    }]);
+
+    // Release halted old-provider writes -> atomic expected_agent_type check rejects ALL 3!
+    releaseSessionsUpdate!();
+    releaseSubSingleUpdate!();
+    releaseSubBatchUpdate!();
+    await new Promise((r) => setTimeout(r, 60));
+
+    expect((await getDbSessionByName(db, SRC_ID, 'deck_flight_pg_brain'))?.quota_label).toBeNull();
+    expect((await getSubSessionById(db, 'sub-fl-1', SRC_ID))?.quota_label).toBeNull();
+    expect((await getSubSessionById(db, 'sub-fl-2', SRC_ID))?.quota_label).toBeNull();
+
+    // New provider frames succeed immediately on all 3 (and a follow-up legacy frame omitting agentType keeps confirmed claude-code-sdk)
+    conn.emitRaw({
+      type: 'session_list',
+      sessions: [{
+        name: 'deck_flight_pg_brain',
+        state: 'idle',
+        project: 'pgflight',
+        agentType: 'claude-code-sdk',
+        quotaLabel: '5h 3% · 7d 7%',
+        quotaMeta: {
+          primary: { usedPercent: 3, windowDurationMins: 300 },
+          secondary: { usedPercent: 7, windowDurationMins: 10_080 },
+        },
+      }],
+    });
+    conn.emitRaw({
+      type: 'subsession.sync',
+      id: 'sub-fl-1',
+      sessionType: 'claude-code-sdk',
+      parentSession: 'deck_flight_pg_brain',
+      cwd: '/tmp/pgflight',
+      quotaLabel: '5h 5% · 7d 9%',
+      quotaMeta: {
+        primary: { usedPercent: 5, windowDurationMins: 300 },
+        secondary: { usedPercent: 9, windowDurationMins: 10_080 },
+      },
+    });
+    conn.emitRaw({
+      type: 'subsession.sync.batch',
+      items: [{
+        id: 'sub-fl-2',
+        sessionType: 'agy-sdk',
+        parentSession: 'deck_flight_pg_brain',
+        cwd: '/tmp/pgflight',
+        quotaLabel: 'Gemini 5h 2% · 7d 6%',
+        quotaMeta: {
+          groups: [{
+            id: 'gemini',
+            label: 'Gemini',
+            primary: { usedPercent: 2, windowDurationMins: 300 },
+            secondary: { usedPercent: 6, windowDurationMins: 10_080 },
+          }],
+        },
+      }],
+    });
+
+    await waitFor(async () => (await getDbSessionByName(db, SRC_ID, 'deck_flight_pg_brain'))?.quota_label === '5h 3% · 7d 7%');
+    await waitFor(async () => (await getSubSessionById(db, 'sub-fl-1', SRC_ID))?.quota_label === '5h 5% · 7d 9%');
+    await waitFor(async () => (await getSubSessionById(db, 'sub-fl-2', SRC_ID))?.quota_label === 'Gemini 5h 2% · 7d 6%');
+
+    // Old daemon partial/legacy frame omitting agentType keeps confirmed claude-code-sdk rather than misclassifying
+    conn.emitRaw({
+      type: 'session_list',
+      sessions: [{
+        name: 'deck_flight_pg_brain',
+        state: 'idle',
+        project: 'pgflight',
+        quotaLabel: '5h 4% · 7d 8%',
+        quotaMeta: {
+          primary: { usedPercent: 4, windowDurationMins: 300 },
+          secondary: { usedPercent: 8, windowDurationMins: 10_080 },
+        },
+      }],
+    });
+    await waitFor(async () => (await getDbSessionByName(db, SRC_ID, 'deck_flight_pg_brain'))?.quota_label === '5h 4% · 7d 8%');
+  }, 30_000);
+});
