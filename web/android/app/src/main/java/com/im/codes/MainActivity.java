@@ -3,6 +3,7 @@ package com.im.codes;
 import android.content.Intent;
 import android.net.Uri;
 import android.os.Bundle;
+import android.webkit.JavascriptInterface;
 import android.webkit.WebSettings;
 
 import com.getcapacitor.BridgeActivity;
@@ -34,6 +35,9 @@ public class MainActivity extends BridgeActivity {
         // Lock OS-level accessibility font scaling so fixed-width mobile controls/cards stay proportional.
         if (getBridge() != null && getBridge().getWebView() != null) {
             getBridge().getWebView().setWebChromeClient(new AndroidMediaWebChromeClient(getBridge()));
+            if (savedInstanceState != null) {
+                getBridge().getWebView().addJavascriptInterface(new SplashBridge(true), "__imcodesAndroidSplashBridge");
+            }
             WebSettings settings = getBridge().getWebView().getSettings();
             if (settings != null) {
                 settings.setTextZoom(100);
@@ -92,5 +96,22 @@ public class MainActivity extends BridgeActivity {
             // Asset may be absent or stale in cap-copy-only builds; fall back to explicit registration.
         }
         return false;
+    }
+
+    static final class SplashBridge {
+        private boolean warmRestorePending;
+
+        SplashBridge(boolean warmRestorePending) {
+            this.warmRestorePending = warmRestorePending;
+        }
+
+        @JavascriptInterface
+        public synchronized boolean consumeWarmRestore() {
+            if (!warmRestorePending) {
+                return false;
+            }
+            warmRestorePending = false;
+            return true;
+        }
     }
 }

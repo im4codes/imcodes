@@ -717,10 +717,15 @@ import {
   getPcAppBridge,
   isConstrainedMobileRuntime,
   isNativeMacDesktop,
+  isPcAppDesktop,
   isPcAppStatusTickerSupported,
   shouldUseIosMacTextScale,
   type PcAppWebBundleStatus,
 } from './native-platform.js';
+import {
+  resolveSplashExitTiming,
+  type SplashExitTiming,
+} from './html-splash.js';
 import type { GlobalVoiceActiveTarget, PcAppActiveTargetIpcPayload } from '@shared/pc-voice-global.js';
 import { scopeIncognitoTimelineCacheKey } from './incognito-session-registry.js';
 import { getTimelineStore, peekTimelineStore } from './stores/timeline-store.js';
@@ -3566,26 +3571,37 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // The HTML splash masks JS/native startup work. Exit as soon as ready (with a
-  // tiny <=150ms floor from first paint to avoid a sub-frame flash); explicit
-  // server-switch reloads take the instant fast path.
+  const splashTimingRef = useRef<SplashExitTiming | null>(null);
+
+  // The HTML splash masks JS/native startup work:
+  // - Mobile native cold launch: display for 2000ms from first paint, then fade out (80ms).
+  // - Warm restores, reloads, native callbacks, and desktop/web: 0ms immediate removal once ready.
   useEffect(() => {
     const splash = document.getElementById('splash');
     if (!splash) { setSplashDone(true); return; }
+    if (splashTimingRef.current === null) {
+      splashTimingRef.current = resolveSplashExitTiming({
+        nativeCallback: Boolean(nativeCallback),
+        isNativeMobile: isNative() && !isNativeMacDesktop() && !isPcAppDesktop(),
+      });
+    }
     if (!nativeReady && !nativeCallback) return;
-    if (nativeCallback) { splash.remove(); setSplashDone(true); return; }
-    const SPLASH_MIN_PAINT_MS = 120;
-    const SPLASH_EXIT_MS = 80;
+    const timing = splashTimingRef.current;
+    if (nativeCallback || timing.immediate) {
+      splash.remove();
+      setSplashDone(true);
+      return;
+    }
     const firstPaintMs = splashFirstPaintMsRef.current ?? (
       typeof performance !== 'undefined' && typeof performance.now === 'function' ? performance.now() : 0
     );
     const nowMs = typeof performance !== 'undefined' && typeof performance.now === 'function' ? performance.now() : 0;
     const elapsedMs = Math.max(0, nowMs - firstPaintMs);
-    const remainingMs = Math.max(0, SPLASH_MIN_PAINT_MS - elapsedMs);
+    const remainingMs = Math.max(0, timing.minPaintMs - elapsedMs);
     let exitTimer: ReturnType<typeof setTimeout> | undefined;
     const startExit = () => {
       splash.classList.add('splash-exit');
-      exitTimer = setTimeout(() => { splash.remove(); setSplashDone(true); }, SPLASH_EXIT_MS);
+      exitTimer = setTimeout(() => { splash.remove(); setSplashDone(true); }, timing.exitMs);
     };
     if (remainingMs === 0) {
       startExit();

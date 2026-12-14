@@ -1,0 +1,212 @@
+import { describe, expect, it, vi } from 'vitest';
+import {
+  SPLASH_COLD_BOOT_SESSION_KEY,
+  SPLASH_COLD_EXIT_MS,
+  SPLASH_COLD_LAUNCH_MIN_PAINT_MS,
+  SPLASH_WARM_RESTORE_MIN_PAINT_MS,
+  dismissHtmlSplashForDirectEntry,
+  resolveSplashExitTiming,
+  type SplashRuntimeWindow,
+} from '../src/html-splash.js';
+
+function createMemoryStorage(initial: Record<string, string> = {}) {
+  const store = new Map(Object.entries(initial));
+  return {
+    getItem: vi.fn((key: string) => store.get(key) ?? null),
+    setItem: vi.fn((key: string, value: string) => {
+      store.set(key, value);
+    }),
+    snapshot: () => Object.fromEntries(store.entries()),
+  };
+}
+
+describe('resolveSplashExitTiming', () => {
+  it('returns 2000ms + 80ms fade for mobile native cold launch and records the session marker', () => {
+    const storage = createMemoryStorage();
+    const timing = resolveSplashExitTiming({
+      isNativeMobile: true,
+      nativeCallback: false,
+      win: {},
+      storage,
+      perf: { getEntriesByType: () => [{ type: 'navigate' } as PerformanceEntry] },
+    });
+
+    expect(timing).toEqual({
+      minPaintMs: SPLASH_COLD_LAUNCH_MIN_PAINT_MS,
+      exitMs: SPLASH_COLD_EXIT_MS,
+      immediate: false,
+    });
+    expect(timing.minPaintMs).toBe(2000);
+    expect(timing.exitMs).toBe(80);
+    expect(storage.snapshot()).toEqual({ [SPLASH_COLD_BOOT_SESSION_KEY]: '1' });
+  });
+
+  it('returns 0ms immediate exit on intra-session reload when sessionStorage marker is already present', () => {
+    const storage = createMemoryStorage({ [SPLASH_COLD_BOOT_SESSION_KEY]: '1' });
+    const timing = resolveSplashExitTiming({
+      isNativeMobile: true,
+      win: {},
+      storage,
+      perf: { getEntriesByType: () => [{ type: 'navigate' } as PerformanceEntry] },
+    });
+
+    expect(timing).toEqual({
+      minPaintMs: SPLASH_WARM_RESTORE_MIN_PAINT_MS,
+      exitMs: 0,
+      immediate: true,
+    });
+  });
+
+  it('returns 0ms immediate exit when navigation type is reload and populates sessionStorage marker', () => {
+    const storage = createMemoryStorage();
+    const timing = resolveSplashExitTiming({
+      isNativeMobile: true,
+      win: {},
+      storage,
+      perf: { getEntriesByType: () => [{ type: 'reload' } as PerformanceEntry] },
+    });
+
+    expect(timing).toEqual({
+      minPaintMs: 0,
+      exitMs: 0,
+      immediate: true,
+    });
+    expect(storage.snapshot()).toEqual({ [SPLASH_COLD_BOOT_SESSION_KEY]: '1' });
+  });
+
+  it('returns 0ms immediate exit when iOS __imcodesSplashWarmRestore is set and consumes the flag', () => {
+    const storage = createMemoryStorage();
+    const win: SplashRuntimeWindow = { __imcodesSplashWarmRestore: true };
+    const timing = resolveSplashExitTiming({
+      isNativeMobile: true,
+      win,
+      storage,
+      perf: { getEntriesByType: () => [{ type: 'navigate' } as PerformanceEntry] },
+    });
+
+    expect(timing).toEqual({
+      minPaintMs: 0,
+      exitMs: 0,
+      immediate: true,
+    });
+    expect(win.__imcodesSplashWarmRestore).toBeUndefined();
+    expect(storage.snapshot()).toEqual({ [SPLASH_COLD_BOOT_SESSION_KEY]: '1' });
+  });
+
+  it('returns 0ms immediate exit when Android __imcodesAndroidSplashBridge reports warm restore once', () => {
+    const storage = createMemoryStorage();
+    let pending = true;
+    const win: SplashRuntimeWindow = {
+      __imcodesAndroidSplashBridge: {
+        consumeWarmRestore: () => {
+          const val = pending;
+          pending = false;
+          return val;
+        },
+      },
+    };
+
+    const timing = resolveSplashExitTiming({
+      isNativeMobile: true,
+      win,
+      storage,
+      perf: { getEntriesByType: () => [] },
+    });
+
+    expect(timing).toEqual({
+      minPaintMs: 0,
+      exitMs: 0,
+      immediate: true,
+    });
+    expect(pending).toBe(false);
+    expect(storage.snapshot()).toEqual({ [SPLASH_COLD_BOOT_SESSION_KEY]: '1' });
+  });
+
+  it('returns 0ms immediate exit for nativeCallback without marking cold boot', () => {
+    const storage = createMemoryStorage();
+    const timing = resolveSplashExitTiming({
+      isNativeMobile: true,
+      nativeCallback: true,
+      win: {},
+      storage,
+      perf: { getEntriesByType: () => [] },
+    });
+
+    expect(timing).toEqual({
+      minPaintMs: 0,
+      exitMs: 0,
+      immediate: true,
+    });
+    expect(storage.snapshot()).toEqual({});
+  });
+
+  it('returns 0ms immediate exit for web / desktop shells and clears any stray warm-restore flag', () => {
+    const storage = createMemoryStorage();
+    const win: SplashRuntimeWindow = { __imcodesSplashWarmRestore: true };
+    const timing = resolveSplashExitTiming({
+      isNativeMobile: false,
+      win,
+      storage,
+      perf: { getEntriesByType: () => [] },
+    });
+
+    expect(timing).toEqual({
+      minPaintMs: 0,
+      exitMs: 0,
+      immediate: true,
+    });
+    expect(win.__imcodesSplashWarmRestore).toBeUndefined();
+    expect(storage.snapshot()).toEqual({});
+  });
+
+  it('handles storage and performance API errors gracefully without throwing', () => {
+    const throwingStorage = {
+      getItem: () => {
+        throw new Error('SecurityError');
+      },
+      setItem: () => {
+        throw new Error('QuotaExceededError');
+      },
+    };
+    const throwingPerf = {
+      getEntriesByType: () => {
+        throw new Error('Performance unavailable');
+      },
+    };
+
+    const coldTiming = resolveSplashExitTiming({
+      isNativeMobile: true,
+      win: {},
+      storage: throwingStorage,
+      perf: throwingPerf,
+    });
+    expect(coldTiming).toEqual({
+      minPaintMs: 2000,
+      exitMs: 80,
+      immediate: false,
+    });
+
+    const warmTiming = resolveSplashExitTiming({
+      isNativeMobile: true,
+      win: { __imcodesSplashWarmRestore: true },
+      storage: throwingStorage,
+      perf: throwingPerf,
+    });
+    expect(warmTiming).toEqual({
+      minPaintMs: 0,
+      exitMs: 0,
+      immediate: true,
+    });
+  });
+});
+
+describe('dismissHtmlSplashForDirectEntry', () => {
+  it('removes #splash element when present', () => {
+    const splash = document.createElement('div');
+    splash.id = 'splash';
+    document.body.appendChild(splash);
+
+    dismissHtmlSplashForDirectEntry();
+    expect(document.getElementById('splash')).toBeNull();
+  });
+});

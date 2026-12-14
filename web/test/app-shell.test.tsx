@@ -27159,7 +27159,7 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
     }
   }, 15000);
 
-  it('exits the HTML splash within <= 150ms of first paint when nativeReady is already true (no 1100ms floor)', async () => {
+  it('removes the HTML splash immediately (0ms) on desktop Web when nativeReady is already true', async () => {
     localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
     const splash = document.createElement('div');
     splash.id = 'splash';
@@ -27173,20 +27173,7 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
         await Promise.resolve();
         await Promise.resolve();
       });
-      // Immediately on mount, splash has not started fading yet
-      expect(document.getElementById('splash')).toBe(splash);
-      expect(splash.classList.contains('splash-exit')).toBe(false);
-
-      // Must start exiting within <= 150ms (was delayed until 1100ms on base)
-      await act(async () => {
-        await vi.advanceTimersByTimeAsync(150);
-      });
-      expect(splash.classList.contains('splash-exit')).toBe(true);
-
-      // Exit fade completes within <= 100ms
-      await act(async () => {
-        await vi.advanceTimersByTimeAsync(100);
-      });
+      // Desktop Web takes the 0ms immediate path: no 120ms floor and no 80ms exit timer
       expect(document.getElementById('splash')).toBeNull();
     } finally {
       vi.useRealTimers();
@@ -27195,7 +27182,7 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
     }
   }, 15000);
 
-  it('keeps HTML splash until nativeReady resolves on cold boot without cachedAuth and exits immediately when >= 120ms elapsed', async () => {
+  it('keeps HTML splash for 2000ms from first paint on mobile cold launch without cachedAuth even after nativeReady flips true', async () => {
     nativeState.value = true;
     getServerUrlMock.mockResolvedValue('https://native.example.com');
     getAuthKeyMock.mockResolvedValue('native-key-1');
@@ -27226,23 +27213,38 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
       expect(splash.classList.contains('splash-exit')).toBe(false);
       expect(document.getElementById('splash')).toBe(splash);
 
-      // Resolve /me: SplashScreen.hide({ fadeOutDuration: 0 }) fires and HTML splash begins exit immediately (0ms floor left)
+      // Resolve /me at 200ms: SplashScreen.hide fires and Effect reruns with nativeReady=true,
+      // but cold launch decision stays locked at 2000ms (not downgraded to 0ms by sessionStorage).
       await act(async () => {
         resolveMe({ id: 'user-1' });
         await vi.advanceTimersByTimeAsync(0);
         await vi.advanceTimersByTimeAsync(0);
       });
       expect(SplashScreen.hide).toHaveBeenCalledWith({ fadeOutDuration: 0 });
+      expect(splash.classList.contains('splash-exit')).toBe(false);
+      expect(document.getElementById('splash')).toBe(splash);
+
+      // At 1000ms (and 1999ms), splash is still visible
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(800);
+      });
+      expect(splash.classList.contains('splash-exit')).toBe(false);
+      expect(document.getElementById('splash')).toBe(splash);
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(999);
+      });
+      expect(splash.classList.contains('splash-exit')).toBe(false);
+
+      // At 2000ms from first paint, exit fade begins
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1);
+      });
       expect(splash.classList.contains('splash-exit')).toBe(true);
+      expect(document.getElementById('splash')).toBe(splash);
 
       await act(async () => {
         await vi.advanceTimersByTimeAsync(80);
-      });
-      await act(async () => {
-        await vi.advanceTimersByTimeAsync(1);
-      });
-      await act(async () => {
-        await vi.advanceTimersByTimeAsync(1);
       });
       expect(document.getElementById('splash')).toBeNull();
     } finally {
@@ -27313,7 +27315,7 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
     }
   }, 15000);
 
-  it('dismisses splash immediately with matching cachedAuth while verifying /me in background (and aborts hanging /me at 1500ms)', async () => {
+  it('runs cachedAuth /me verification in parallel (aborting at 1500ms) while keeping mobile cold-launch splash up for 2000ms', async () => {
     nativeState.value = true;
     localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'https://native.example.com' }));
     localStorage.setItem('rcc_server', 'srv-1');
@@ -27341,34 +27343,38 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
     const { App } = await importApp();
     const view = render(<App />);
     try {
-      // Splash dismisses immediately (<= 150ms) WITHOUT waiting for /api/auth/user/me
+      // Native init completes immediately with cachedAuth and starts background /me without blocking
       await act(async () => {
-        await vi.advanceTimersByTimeAsync(150);
+        await vi.advanceTimersByTimeAsync(100);
       });
       expect(SplashScreen.hide).toHaveBeenCalledWith({ fadeOutDuration: 0 });
-      expect(splash.classList.contains('splash-exit')).toBe(true);
-      expect(capturedSignal?.aborted).toBe(false);
       expect(configureApiKeyMock).toHaveBeenCalledWith('slow-net-key');
+      expect(capturedSignal?.aborted).toBe(false);
+      // Cold launch HTML splash remains visible at 1000ms
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(900);
+      });
+      expect(splash.classList.contains('splash-exit')).toBe(false);
+      expect(document.getElementById('splash')).toBe(splash);
+
+      // Background /me aborts cleanly at 1500ms while cold splash stays up until 2000ms
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(550);
+      });
+      expect(capturedSignal?.aborted).toBe(true);
+      expect(splash.classList.contains('splash-exit')).toBe(false);
+
+      // At 2000ms, splash begins exit fade
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(450);
+      });
+      expect(splash.classList.contains('splash-exit')).toBe(true);
 
       await act(async () => {
         await vi.advanceTimersByTimeAsync(80);
       });
-      await act(async () => {
-        await vi.advanceTimersByTimeAsync(1);
-      });
-      await act(async () => {
-        await vi.advanceTimersByTimeAsync(1);
-      });
       expect(document.getElementById('splash')).toBeNull();
       expect(screen.getByTestId('session-pane-deck_alpha_brain')).toBeTruthy();
-      expect(screen.queryByRole('button', { name: 'login-page' })).toBeNull();
-      expect(capturedSignal?.aborted).toBe(false);
-
-      // Background /me still aborts cleanly at 1500ms while preserving cached auth
-      await act(async () => {
-        await vi.advanceTimersByTimeAsync(1400);
-      });
-      expect(capturedSignal?.aborted).toBe(true);
       expect(clearApiKeyMock).not.toHaveBeenCalled();
       expect(clearAuthKeyMock).not.toHaveBeenCalled();
       expect(localStorage.getItem('rcc_auth')).toBe(JSON.stringify({ userId: 'user-1', baseUrl: 'https://native.example.com' }));
@@ -27381,7 +27387,7 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
     }
   }, 15000);
 
-  it('bounds hanging cold-boot startup /me without cachedAuth to 1500ms before dismissing splash', async () => {
+  it('bounds hanging cold-boot startup /me without cachedAuth to 1500ms while completing 2000ms cold-launch splash', async () => {
     nativeState.value = true;
     getServerUrlMock.mockResolvedValue('https://native.example.com');
     getAuthKeyMock.mockResolvedValue('cold-slow-key');
@@ -27408,24 +27414,231 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
       expect(splash.classList.contains('splash-exit')).toBe(false);
       expect(capturedSignal?.aborted).toBe(false);
 
+      // Hanging /me aborts at 1500ms, nativeReady flips true, and splash finishes the 2000ms floor
       await act(async () => {
         await vi.advanceTimersByTimeAsync(150);
       });
       expect(capturedSignal?.aborted).toBe(true);
-      expect(splash.classList.contains('splash-exit')).toBe(true);
       expect(clearApiKeyMock).toHaveBeenCalled();
+      expect(splash.classList.contains('splash-exit')).toBe(false);
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(450);
+      });
+      expect(splash.classList.contains('splash-exit')).toBe(true);
 
       await act(async () => {
         await vi.advanceTimersByTimeAsync(80);
       });
+      expect(document.getElementById('splash')).toBeNull();
+    } finally {
+      vi.useRealTimers();
+      view.unmount();
+      splash.remove();
+      nativeState.value = false;
+    }
+  }, 15000);
+
+  it('starts splash exit immediately without another 2000ms wait when nativeReady resolves after 2500ms on cold launch', async () => {
+    nativeState.value = true;
+    getServerUrlMock.mockImplementation(() => new Promise((resolve) => {
+      setTimeout(() => resolve('https://native.example.com'), 2500);
+    }));
+    getAuthKeyMock.mockResolvedValue(null);
+
+    const splash = document.createElement('div');
+    splash.id = 'splash';
+    document.body.appendChild(splash);
+
+    vi.useFakeTimers();
+    const { App } = await importApp();
+    const view = render(<App />);
+    try {
       await act(async () => {
-        await vi.advanceTimersByTimeAsync(1);
+        await vi.advanceTimersByTimeAsync(2400);
       });
+      expect(splash.classList.contains('splash-exit')).toBe(false);
+
+      // At 2500ms, getServerUrl resolves and nativeReady becomes true -> elapsed >= 2000ms so exit starts immediately
       await act(async () => {
-        await vi.advanceTimersByTimeAsync(1);
+        await vi.advanceTimersByTimeAsync(100);
+      });
+      expect(splash.classList.contains('splash-exit')).toBe(true);
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(80);
       });
       expect(document.getElementById('splash')).toBeNull();
     } finally {
+      vi.useRealTimers();
+      view.unmount();
+      splash.remove();
+      nativeState.value = false;
+    }
+  }, 15000);
+
+  it('removes splash in 0ms on mobile intra-session reload (sessionStorage marker present)', async () => {
+    nativeState.value = true;
+    sessionStorage.setItem('imcodes_splash_cold_booted', '1');
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'https://native.example.com' }));
+    localStorage.setItem('rcc_server', 'srv-1');
+    localStorage.setItem('rcc_session', 'deck_alpha_brain');
+    getServerUrlMock.mockResolvedValue('https://native.example.com');
+    getAuthKeyMock.mockResolvedValue('warm-key');
+    apiFetchMock.mockImplementation(async (path: string) => {
+      if (path === '/api/auth/user/me') return { id: 'user-1' };
+      if (path === '/api/server') return serverList();
+      if (path === '/api/server/srv-1/sessions') return sessionList();
+      return {};
+    });
+
+    const splash = document.createElement('div');
+    splash.id = 'splash';
+    document.body.appendChild(splash);
+
+    vi.useFakeTimers();
+    const { App } = await importApp();
+    const view = render(<App />);
+    try {
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1);
+      });
+      expect(splash.classList.contains('splash-exit')).toBe(false);
+      expect(document.getElementById('splash')).toBeNull();
+      vi.useRealTimers();
+      expect(await screen.findByTestId('session-pane-deck_alpha_brain')).toBeTruthy();
+    } finally {
+      vi.useRealTimers();
+      view.unmount();
+      splash.remove();
+      nativeState.value = false;
+    }
+  }, 15000);
+
+  it('removes splash in 0ms on mobile iOS WebContent termination reload (__imcodesSplashWarmRestore = true)', async () => {
+    nativeState.value = true;
+    (window as Window & { __imcodesSplashWarmRestore?: boolean }).__imcodesSplashWarmRestore = true;
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'https://native.example.com' }));
+    localStorage.setItem('rcc_server', 'srv-1');
+    localStorage.setItem('rcc_session', 'deck_alpha_brain');
+    getServerUrlMock.mockResolvedValue('https://native.example.com');
+    getAuthKeyMock.mockResolvedValue('warm-key');
+    apiFetchMock.mockImplementation(async (path: string) => {
+      if (path === '/api/auth/user/me') return { id: 'user-1' };
+      if (path === '/api/server') return serverList();
+      if (path === '/api/server/srv-1/sessions') return sessionList();
+      return {};
+    });
+
+    const splash = document.createElement('div');
+    splash.id = 'splash';
+    document.body.appendChild(splash);
+
+    vi.useFakeTimers();
+    const { App } = await importApp();
+    const view = render(<App />);
+    try {
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1);
+      });
+      expect(splash.classList.contains('splash-exit')).toBe(false);
+      expect(document.getElementById('splash')).toBeNull();
+      expect((window as Window & { __imcodesSplashWarmRestore?: boolean }).__imcodesSplashWarmRestore).toBeUndefined();
+      vi.useRealTimers();
+      expect(await screen.findByTestId('session-pane-deck_alpha_brain')).toBeTruthy();
+    } finally {
+      vi.useRealTimers();
+      delete (window as Window & { __imcodesSplashWarmRestore?: boolean }).__imcodesSplashWarmRestore;
+      view.unmount();
+      splash.remove();
+      nativeState.value = false;
+    }
+  }, 15000);
+
+  it('removes splash in 0ms on mobile navigation.type === reload even with empty sessionStorage', async () => {
+    nativeState.value = true;
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'https://native.example.com' }));
+    localStorage.setItem('rcc_server', 'srv-1');
+    localStorage.setItem('rcc_session', 'deck_alpha_brain');
+    getServerUrlMock.mockResolvedValue('https://native.example.com');
+    getAuthKeyMock.mockResolvedValue('reload-key');
+    apiFetchMock.mockImplementation(async (path: string) => {
+      if (path === '/api/auth/user/me') return { id: 'user-1' };
+      if (path === '/api/server') return serverList();
+      if (path === '/api/server/srv-1/sessions') return sessionList();
+      return {};
+    });
+
+    const splash = document.createElement('div');
+    splash.id = 'splash';
+    document.body.appendChild(splash);
+
+    vi.useFakeTimers();
+    const getEntriesSpy = vi.spyOn(performance, 'getEntriesByType').mockImplementation((type: string) => (
+      type === 'navigation' ? ([{ type: 'reload' }] as unknown as PerformanceEntryList) : []
+    ));
+    const { App } = await importApp();
+    const view = render(<App />);
+    try {
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1);
+      });
+      expect(splash.classList.contains('splash-exit')).toBe(false);
+      expect(document.getElementById('splash')).toBeNull();
+      vi.useRealTimers();
+      expect(await screen.findByTestId('session-pane-deck_alpha_brain')).toBeTruthy();
+    } finally {
+      getEntriesSpy.mockRestore();
+      vi.useRealTimers();
+      view.unmount();
+      splash.remove();
+      nativeState.value = false;
+    }
+  }, 15000);
+
+  it('removes splash in 0ms on Mac Catalyst / Designed-for-iPad Mac desktop native shell', async () => {
+    nativeState.value = true;
+    const runtime = globalThis as typeof globalThis & {
+      Capacitor?: { isNativePlatform?: () => boolean; getPlatform?: () => string };
+      __IMCODES_NATIVE_HOST__?: { isMacDesktop?: boolean; pageZoomApplied?: boolean; scaleMode?: string };
+    };
+    const prevCapacitor = runtime.Capacitor;
+    const prevHost = runtime.__IMCODES_NATIVE_HOST__;
+    runtime.Capacitor = { isNativePlatform: () => true, getPlatform: () => 'ios' };
+    runtime.__IMCODES_NATIVE_HOST__ = { isMacDesktop: true, pageZoomApplied: false, scaleMode: 'native-1x' };
+
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'https://native.example.com' }));
+    localStorage.setItem('rcc_server', 'srv-1');
+    localStorage.setItem('rcc_session', 'deck_alpha_brain');
+    getServerUrlMock.mockResolvedValue('https://native.example.com');
+    getAuthKeyMock.mockResolvedValue('mac-key');
+    apiFetchMock.mockImplementation(async (path: string) => {
+      if (path === '/api/auth/user/me') return { id: 'user-1' };
+      if (path === '/api/server') return serverList();
+      if (path === '/api/server/srv-1/sessions') return sessionList();
+      return {};
+    });
+
+    const splash = document.createElement('div');
+    splash.id = 'splash';
+    document.body.appendChild(splash);
+
+    vi.useFakeTimers();
+    const { App } = await importApp();
+    const view = render(<App />);
+    try {
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1);
+      });
+      expect(splash.classList.contains('splash-exit')).toBe(false);
+      expect(document.getElementById('splash')).toBeNull();
+      vi.useRealTimers();
+      expect(await screen.findByTestId('session-pane-deck_alpha_brain')).toBeTruthy();
+    } finally {
+      if (prevCapacitor === undefined) delete runtime.Capacitor;
+      else runtime.Capacitor = prevCapacitor;
+      if (prevHost === undefined) delete runtime.__IMCODES_NATIVE_HOST__;
+      else runtime.__IMCODES_NATIVE_HOST__ = prevHost;
       vi.useRealTimers();
       view.unmount();
       splash.remove();

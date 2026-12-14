@@ -1454,9 +1454,12 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
     }
 
     private final class WebContentNavigationProxy: NSObject, WKNavigationDelegate {
+        private static let warmRestoreScriptSource = "window.__imcodesSplashWarmRestore = true;"
+
         weak var wrappedDelegate: WKNavigationDelegate?
         private let tracker: WebContentTerminationTracker
         private let onProcessTerminated: (() -> Void)?
+        private weak var warmRestoreScriptWebView: WKWebView?
 
         init(
             wrapping delegate: WKNavigationDelegate?,
@@ -1467,6 +1470,20 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
             self.tracker = tracker
             self.onProcessTerminated = onProcessTerminated
             super.init()
+        }
+
+        private static func installWarmRestoreUserScriptIfNeeded(
+            on webView: WKWebView,
+            installedWebView: inout WKWebView?
+        ) {
+            guard installedWebView !== webView else { return }
+            installedWebView = webView
+            let userScript = WKUserScript(
+                source: warmRestoreScriptSource,
+                injectionTime: .atDocumentStart,
+                forMainFrameOnly: true
+            )
+            webView.configuration.userContentController.addUserScript(userScript)
         }
 
         override func responds(to aSelector: Selector!) -> Bool {
@@ -1496,6 +1513,7 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
                 os_log("WKWebContent terminated repeatedly; skipping auto-reload to avoid crash loop", type: .error)
                 return
             }
+            Self.installWarmRestoreUserScriptIfNeeded(on: webView, installedWebView: &warmRestoreScriptWebView)
             if let wrappedDelegate,
                wrappedDelegate.responds(to: #selector(WKNavigationDelegate.webViewWebContentProcessDidTerminate(_:))) {
                 wrappedDelegate.webViewWebContentProcessDidTerminate?(webView)

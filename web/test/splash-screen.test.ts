@@ -27,7 +27,12 @@ describe('startup splash screen contract', () => {
     expect(indexHtml).not.toContain('@keyframes typeOut');
   });
 
-  it('runs the compressed splash animation (<=0.45s reveal) and exits without a 1100ms floor', () => {
+  it('runs the compressed splash animation (<=0.45s reveal) and routes cold mobile vs warm/web exit timing through html-splash', () => {
+    const htmlSplashSource = readFileSync(resolve(__dirname, '../src/html-splash.ts'), 'utf8');
+    const appDelegateSource = readFileSync(resolve(__dirname, '../ios/App/App/AppDelegate.swift'), 'utf8');
+    const mainActivitySource = readFileSync(resolve(__dirname, '../android/app/src/main/java/com/im/codes/MainActivity.java'), 'utf8');
+    const proguardSource = readFileSync(resolve(__dirname, '../android/app/proguard-rules.pro'), 'utf8');
+
     expect(indexHtml).toMatch(/animation:\s*avatarBoot 0\.16s ease-out 0\.02s forwards/);
     expect(indexHtml).toMatch(/animation:\s*glitchIn 0\.18s ease-out both/);
     expect(indexHtml).toMatch(/animation:\s*dotAppear 0\.08s ease-out 0\.14s both/);
@@ -38,15 +43,30 @@ describe('startup splash screen contract', () => {
     expect(indexHtml).toMatch(/transition:\s*opacity 0\.08s ease,\s*visibility 0\.08s ease/);
     expect(indexHtml).toContain('__imcodesSplashFirstPaintMs');
 
+    expect(htmlSplashSource).toContain('SPLASH_COLD_LAUNCH_MIN_PAINT_MS = 2000');
+    expect(htmlSplashSource).toContain('SPLASH_WARM_RESTORE_MIN_PAINT_MS = 0');
+    expect(htmlSplashSource).toContain('SPLASH_COLD_EXIT_MS = 80');
+    expect(htmlSplashSource).toContain("SPLASH_COLD_BOOT_SESSION_KEY = 'imcodes_splash_cold_booted'");
+
     const splashEffect = appSource.slice(
       appSource.indexOf('// The HTML splash masks JS/native startup work'),
       appSource.indexOf('// Native: init push notifications after login'),
     );
-    expect(splashEffect).not.toContain('1100');
-    const minPaintMatch = splashEffect.match(/const SPLASH_MIN_PAINT_MS = (\d+);/);
-    const exitMsMatch = splashEffect.match(/const SPLASH_EXIT_MS = (\d+);/);
-    expect(Number(minPaintMatch?.[1])).toBeLessThanOrEqual(150);
-    expect(Number(exitMsMatch?.[1])).toBeLessThanOrEqual(100);
+    expect(splashEffect).toContain('resolveSplashExitTiming');
+    expect(splashEffect).toContain('splashTimingRef.current');
+    expect(splashEffect).toContain('if (nativeCallback || timing.immediate)');
+    expect(splashEffect).toContain('timing.minPaintMs - elapsedMs');
+    expect(splashEffect).toContain('timing.exitMs');
+
+    // iOS WKWebContent termination recovery marks reload as warm restore once without duplicating user scripts
+    expect(appDelegateSource).toContain('window.__imcodesSplashWarmRestore = true;');
+    expect(appDelegateSource).toContain('installWarmRestoreUserScriptIfNeeded');
+    expect(appDelegateSource).toContain('guard installedWebView !== webView else { return }');
+
+    // Android Activity recreation (savedInstanceState != null) marks warm restore and is preserved in ProGuard
+    expect(mainActivitySource).toContain('if (savedInstanceState != null)');
+    expect(mainActivitySource).toContain('__imcodesAndroidSplashBridge');
+    expect(proguardSource).toContain('-keep class com.im.codes.MainActivity$SplashBridge { *; }');
   });
 
   it('switches owned servers in-app without page reloads or splash flags', () => {
