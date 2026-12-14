@@ -6,6 +6,7 @@ import {
   loadPcAppBuildConfig,
   localeMatchesRule as pcAppLocaleMatchesRule,
   resetPcAppBuildConfigCacheForTests,
+  shouldShowPrimaryServerInternationalBadge as pcAppShouldShowPrimaryServerInternationalBadge,
 } from '../src/build-config.js';
 import {
   buildWelcomeDataUrl,
@@ -15,7 +16,10 @@ import {
 } from '../src/server-prompt.js';
 // @ts-expect-error ESM script module
 import { writePcAppBuildConfig } from '../scripts/write-build-config.mjs';
-import { localeMatchesRule as sharedLocaleMatchesRule } from '../../../shared/locale-default-servers.js';
+import {
+  localeMatchesRule as sharedLocaleMatchesRule,
+  shouldShowPrimaryServerInternationalBadge as sharedShouldShowPrimaryServerInternationalBadge,
+} from '../../../shared/locale-default-servers.js';
 
 describe('PC App locale-default servers and build-config', () => {
   const tempDirs: string[] = [];
@@ -111,6 +115,7 @@ describe('PC App locale-default servers and build-config', () => {
       }).replace('data:text/html;charset=utf-8,', ''),
     );
     expect(zhHtml).toContain('https://app.im.codes');
+    expect(zhHtml).toContain('国际版 · 官方默认');
     expect(zhHtml).toContain('https://cn.example.com');
     expect(zhHtml).not.toContain('https://tw.example.com');
     expect(zhHtml).toContain('China &lt;Relay&gt; &amp; &quot;CN&quot; · 官方默认');
@@ -125,6 +130,32 @@ describe('PC App locale-default servers and build-config', () => {
       }).replace('data:text/html;charset=utf-8,', ''),
     );
     expect(enHtml).toContain('https://app.im.codes');
+    expect(enHtml).not.toContain('International');
     expect(enHtml).not.toContain('https://cn.example.com');
+  });
+
+  it('matches shared shouldShowPrimaryServerInternationalBadge boundary rules', () => {
+    const cases: Array<[string | null | undefined, string | null | undefined, boolean]> = [
+      ['https://app.im.codes', 'zh-CN', true],
+      ['https://app.im.codes/', 'zh-TW', true],
+      ['HTTPS://APP.IM.CODES', 'ja', true],
+      ['https://app.im.codes', 'ko', true],
+      ['https://app.im.codes', 'es', true],
+      ['https://app.im.codes', 'ru', true],
+      ['https://app.im.codes', 'en', false],
+      ['https://app.im.codes', 'en-US', false],
+      ['https://app.im.codes', 'en-GB', false],
+      ['https://app.im.codes', 'EN_us', false],
+      ['https://app.im.codes', '', false],
+      ['https://app.im.codes', undefined, false],
+      ['https://app.im.codes', null, false],
+      ['https://self.example.com', 'zh-CN', false],
+      ['https://app.im.codes.evil.com', 'zh-CN', false],
+      ['http://app.im.codes', 'zh-CN', false],
+    ];
+    for (const [origin, locale, expected] of cases) {
+      expect(sharedShouldShowPrimaryServerInternationalBadge(origin, locale), `${String(origin)}|${String(locale)}`).toBe(expected);
+      expect(pcAppShouldShowPrimaryServerInternationalBadge(origin, locale), `${String(origin)}|${String(locale)}`).toBe(expected);
+    }
   });
 });

@@ -1876,6 +1876,7 @@
   },
   "serverSetup": {
     "title": "選擇伺服器",
+    "internationalBadge": "國際版",
     "description": "輸入您的 IM.codes 伺服器地址",
     "placeholder": "https://your-server.com",
     "connect": "連接",

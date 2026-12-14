@@ -1876,6 +1876,7 @@
   },
   "serverSetup": {
     "title": "Выбор сервера",
+    "internationalBadge": "Международная версия",
     "description": "Введите адрес вашего сервера IM.codes",
     "placeholder": "https://your-server.com",
     "connect": "Подключиться",

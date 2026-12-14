@@ -83,6 +83,8 @@ describe('ServerSetupPage locale-default servers', () => {
 
     await waitFor(() => expect(screen.getByText('https://cn.example.com')).toBeTruthy());
     expect(screen.getByText(DEFAULT_SERVER_URL)).toBeTruthy();
+    expect(screen.getByText('serverSetup.internationalBadge')).toBeTruthy();
+    expect(screen.getAllByText('serverSetup.internationalBadge')).toHaveLength(1);
     expect(screen.getByText('China Relay')).toBeTruthy();
     expect(screen.getByText('https://custom.example.com')).toBeTruthy();
 
@@ -90,17 +92,37 @@ describe('ServerSetupPage locale-default servers', () => {
     const removeButtons = screen.getAllByRole('button', { name: 'Remove' });
     expect(removeButtons).toHaveLength(1);
 
-    // Switch language to English and re-render: cn.example.com disappears immediately.
+    // Switch language to English and re-render: cn.example.com and internationalBadge disappear immediately.
     i18nState.language = 'en';
     rerender(<ServerSetupPage onConnect={vi.fn()} />);
 
     await waitFor(() => expect(screen.queryByText('https://cn.example.com')).toBeNull());
     expect(screen.getByText(DEFAULT_SERVER_URL)).toBeTruthy();
+    expect(screen.queryByText('serverSetup.internationalBadge')).toBeNull();
     expect(screen.getByText('https://custom.example.com')).toBeTruthy();
+
+    // English regional variants also never show the international badge.
+    i18nState.language = 'en-US';
+    rerender(<ServerSetupPage onConnect={vi.fn()} />);
+    expect(screen.queryByText('serverSetup.internationalBadge')).toBeNull();
 
     // Removing custom server works cleanly.
     fireEvent.click(screen.getByRole('button', { name: 'Remove' }));
     await waitFor(() => expect(screen.queryByText('https://custom.example.com')).toBeNull());
+  });
+
+  it('shows internationalBadge on app.im.codes only for non-English locales and never on lookalike hosts', async () => {
+    await addServerToList('https://app.im.codes.evil.com');
+    i18nState.language = 'ja';
+    const { rerender } = render(<ServerSetupPage onConnect={vi.fn()} />);
+
+    await waitFor(() => expect(screen.getByText(DEFAULT_SERVER_URL)).toBeTruthy());
+    expect(screen.getAllByText('serverSetup.internationalBadge')).toHaveLength(1);
+    expect(screen.getByText('https://app.im.codes.evil.com')).toBeTruthy();
+
+    i18nState.language = '';
+    rerender(<ServerSetupPage onConnect={vi.fn()} />);
+    expect(screen.queryByText('serverSetup.internationalBadge')).toBeNull();
   });
 
   it('allows unlimited custom server additions without quota/paywall gating while keeping Pro synced servers', async () => {

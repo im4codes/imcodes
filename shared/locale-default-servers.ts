@@ -242,3 +242,21 @@ export function resolveLocaleDefaultServers(
   }
   return matched;
 }
+
+export function shouldShowPrimaryServerInternationalBadge(
+  origin: string | null | undefined,
+  locale: string | null | undefined,
+): boolean {
+  if (typeof origin !== 'string') return false;
+  const trimmed = origin.trim();
+  if (!trimmed) return false;
+  let parsedOrigin: string;
+  try {
+    parsedOrigin = new URL(trimmed).origin;
+  } catch {
+    return false;
+  }
+  if (parsedOrigin !== PRIMARY_DEFAULT_SERVER_ORIGIN) return false;
+  const parts = normalizeTagParts(locale);
+  return parts.length > 0 && parts[0] !== 'en';
+}

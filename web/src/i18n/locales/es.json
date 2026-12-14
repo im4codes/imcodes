@@ -1876,6 +1876,7 @@
   },
   "serverSetup": {
     "title": "Elegir servidor",
+    "internationalBadge": "Internacional",
     "description": "Ingresa la dirección de tu servidor IM.codes",
     "placeholder": "https://your-server.com",
     "connect": "Conectar",

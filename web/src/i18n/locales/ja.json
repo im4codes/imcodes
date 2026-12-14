@@ -1876,6 +1876,7 @@
   },
   "serverSetup": {
     "title": "サーバーを選択",
+    "internationalBadge": "国際版",
     "description": "IM.codesサーバーのアドレスを入力してください",
     "placeholder": "https://your-server.com",
     "connect": "接続",

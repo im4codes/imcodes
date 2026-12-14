@@ -5,6 +5,7 @@ import {
   mergePastedHostInput,
   stripServerUrlSchemePrefix,
 } from '@shared/server-url.js';
+import { shouldShowPrimaryServerInternationalBadge } from '@shared/locale-default-servers.js';
 import { useTranslation } from 'react-i18next';
 import {
   isNative,
@@ -270,7 +271,9 @@ export function ServerSetupPage({ onConnect }: Props) {
           {servers.map((url) => {
             const isVerifying = connecting === url;
             const isDimmed = Boolean(connecting && !isVerifying);
-            const defaultLabel = localeDefaultByUrl.get(normalizeServerUrl(url) ?? url);
+            const normalizedUrl = normalizeServerUrl(url) ?? url;
+            const defaultLabel = localeDefaultByUrl.get(normalizedUrl);
+            const showInternationalBadge = !defaultLabel && shouldShowPrimaryServerInternationalBadge(normalizedUrl, activeLocale);
             const removable = !isDefaultServerUrl(url, activeLocale);
             return (
               <div
@@ -288,6 +291,10 @@ export function ServerSetupPage({ onConnect }: Props) {
                   ) : defaultLabel ? (
                     <div class="server-setup-status">
                       {defaultLabel}
+                    </div>
+                  ) : showInternationalBadge ? (
+                    <div class="server-setup-status">
+                      {t('serverSetup.internationalBadge')}
                     </div>
                   ) : null}
                 </div>

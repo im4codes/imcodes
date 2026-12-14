@@ -1876,6 +1876,7 @@
   },
   "serverSetup": {
     "title": "选择服务器",
+    "internationalBadge": "国际版",
     "description": "输入您的 IM.codes 服务器地址",
     "placeholder": "https://your-server.com",
     "connect": "连接",

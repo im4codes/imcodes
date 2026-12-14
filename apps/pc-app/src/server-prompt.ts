@@ -11,6 +11,7 @@ import {
 import {
   loadPcAppBuildConfig,
   resolveLocaleDefaultServersForPcApp,
+  shouldShowPrimaryServerInternationalBadge,
   type LocaleDefaultServerRule,
 } from './build-config.js';
 
@@ -233,6 +234,7 @@ export function buildWelcomeDataUrl(optsOrSavedCount: number | WelcomeDataUrlOpt
   const brandSubtitle = tPcApp(locale, 'welcome.brandSubtitle');
   const subtitle = tPcApp(locale, 'welcome.subtitle');
   const defaultBadge = tPcApp(locale, 'welcome.defaultBadge');
+  const internationalBadge = tPcApp(locale, 'welcome.internationalBadge');
   const detectedBadge = tPcApp(locale, 'welcome.detectedBadge');
   const addHeading = tPcApp(locale, 'welcome.addHeading');
   const urlPlaceholder = stripServerUrlSchemePrefix(DEFAULT_SERVER_ORIGIN);
@@ -248,6 +250,12 @@ export function buildWelcomeDataUrl(optsOrSavedCount: number | WelcomeDataUrlOpt
     .map((item) => {
       const tags: string[] = [];
       if (item.label) tags.push(escapeHtml(item.label));
+      if (
+        shouldShowPrimaryServerInternationalBadge(item.origin, locale)
+        && item.label?.trim() !== internationalBadge
+      ) {
+        tags.push(escapeHtml(internationalBadge));
+      }
       if (item.isDefault) tags.push(escapeHtml(defaultBadge));
       if (item.isDetected) tags.push(escapeHtml(detectedBadge));
       const statusHtml = tags.length > 0

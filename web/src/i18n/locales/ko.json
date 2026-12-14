@@ -1876,6 +1876,7 @@
   },
   "serverSetup": {
     "title": "서버 선택",
+    "internationalBadge": "글로벌 버전",
     "description": "IM.codes 서버 주소를 입력하세요",
     "placeholder": "https://your-server.com",
     "connect": "연결",

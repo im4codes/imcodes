@@ -160,3 +160,22 @@ export function resolveLocaleDefaultServersForPcApp(
   }
   return matched;
 }
+
+export function shouldShowPrimaryServerInternationalBadge(
+  origin: string | null | undefined,
+  locale: string | null | undefined,
+): boolean {
+  if (typeof origin !== 'string') return false;
+  const trimmed = origin.trim();
+  if (!trimmed) return false;
+  let parsedOrigin: string;
+  try {
+    parsedOrigin = new URL(trimmed).origin;
+  } catch {
+    return false;
+  }
+  if (parsedOrigin !== PRIMARY_DEFAULT_SERVER_ORIGIN) return false;
+  if (typeof locale !== 'string') return false;
+  const parts = locale.trim().toLowerCase().replace(/_/gu, '-').split('-').filter(Boolean);
+  return parts.length > 0 && parts[0] !== 'en';
+}
