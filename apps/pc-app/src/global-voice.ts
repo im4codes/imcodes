@@ -232,6 +232,7 @@ export interface PcAppGlobalVoiceDeps {
   onError?: (code: string, message?: string) => void;
   onAccessibilityDenied?: (text: string) => void;
   onUipiDenied?: (text: string) => void;
+  onWinOverlayBoundsChanged?: (bounds: GlobalVoiceOverlayWorkArea | null) => void;
   log?: (message: string) => void;
   now?: () => number;
 }
@@ -891,9 +892,13 @@ export function createPcAppGlobalVoice(deps: PcAppGlobalVoiceDeps): PcAppGlobalV
 
   const destroyWinOverlayWindow = (): void => {
     const win = winOverlayWin;
+    const hadBounds = lastWinOverlayBounds !== null;
     winOverlayWin = null;
     pendingWinOverlayState = null;
     lastWinOverlayBounds = null;
+    if (hadBounds) {
+      deps.onWinOverlayBoundsChanged?.(null);
+    }
     if (!win || win.isDestroyed?.()) return;
     try {
       win.hide?.();
@@ -940,16 +945,18 @@ export function createPcAppGlobalVoice(deps: PcAppGlobalVoiceDeps): PcAppGlobalV
     if (deps.platform === 'win32') {
       if (payload.cmd === 'hide') {
         pendingWinOverlayState = null;
+        lastWinOverlayBounds = null;
         if (winOverlayWin && !winOverlayWin.isDestroyed?.()) {
           winOverlayWin.hide?.();
         }
+        deps.onWinOverlayBoundsChanged?.(null);
         return;
       }
       const overlayText = typeof payload.text === 'string' ? payload.text : '';
       const bounds = computeWinOverlayBounds(overlayText);
       const win = ensureWinOverlayWindow(bounds);
       if (!win) return;
-      if (
+      const boundsChanged =
         bounds.x !== undefined
         && bounds.y !== undefined
         && (
@@ -958,10 +965,12 @@ export function createPcAppGlobalVoice(deps: PcAppGlobalVoiceDeps): PcAppGlobalV
           || lastWinOverlayBounds.y !== bounds.y
           || lastWinOverlayBounds.width !== bounds.width
           || lastWinOverlayBounds.height !== bounds.height
-        )
-      ) {
-        lastWinOverlayBounds = { x: bounds.x, y: bounds.y, width: bounds.width, height: bounds.height };
-        win.setBounds?.({ x: bounds.x, y: bounds.y, width: bounds.width, height: bounds.height });
+        );
+      if (boundsChanged && bounds.x !== undefined && bounds.y !== undefined) {
+        const nextRect = { x: bounds.x, y: bounds.y, width: bounds.width, height: bounds.height };
+        lastWinOverlayBounds = nextRect;
+        win.setBounds?.(nextRect);
+        deps.onWinOverlayBoundsChanged?.(nextRect);
       }
       win.setAlwaysOnTop?.(true, 'screen-saver');
       win.setIgnoreMouseEvents?.(true, { forward: true });

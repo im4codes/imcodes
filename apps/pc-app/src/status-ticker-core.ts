@@ -9,13 +9,15 @@ import {
 import { normalizePcAppLocale, tPcApp, type PcAppLocale } from './i18n.js';
 
 /** Matches shared/pc-voice-global.ts constants without breaking pc-app's rootDir. */
-export const PC_APP_STATUS_ACTIVE_TASKS_MAX = 20;
+export const PC_APP_STATUS_ACTIVE_TASKS_MAX = 200;
 export const PC_APP_STATUS_TITLE_MAX_CHARS = 80;
 export const PC_APP_STATUS_LABEL_MAX_CHARS = 48;
 export const PC_APP_STATUS_SERVER_NAME_MAX_CHARS = 36;
 export const PC_APP_STATUS_MESSAGE_MAX_CHARS = 180;
 export const PC_APP_STATUS_TICKER_DEFAULT_COLS = 26;
 export const PC_APP_STATUS_TICKER_INTERVAL_MS = 280;
+export const PC_APP_STATUS_TICKER_ITEM_TITLE_MAX_COLS = 20;
+export const PC_APP_STATUS_MENU_TITLE_MAX_COLS = 40;
 
 export const PC_APP_ACTIVE_TASK_STAGES = [
   'blocked',
@@ -33,6 +35,8 @@ const VALID_ACTIVE_TASK_STAGES = new Set<PcAppActiveTaskStage>(PC_APP_ACTIVE_TAS
 const TERMINAL_TASK_STATUSES = new Set(['done', 'cancelled']);
 const RAW_TASK_ID_TOKEN_RE = /\btsk_[A-Za-z0-9_-]+\b/gu;
 const EMOJI_OR_PICTOGRAPHIC_RE = /\p{Extended_Pictographic}/u;
+const REGIONAL_INDICATOR_RE = /[\u{1F1E6}-\u{1F1FF}]/u;
+const EMOJI_SEQUENCE_MARKER_RE = /[\u20E3\u200D\uFE0F]/u;
 
 export interface PcAppActiveTaskSummary {
   serverId: string;
@@ -76,6 +80,8 @@ export interface PcAppFormattedTaskItem {
 
 export interface PcAppFormattedStatus {
   mode: 'tasks' | 'message' | 'idle';
+  modeKey: string;
+  allowScroll: boolean;
   tickerText: string;
   tooltipText: string;
   badgeText: string;
@@ -102,8 +108,8 @@ export interface PcAppWorkArea {
 }
 
 /**
- * Sanitize arbitrary display strings into single-line, surrogate-safe text with
- * bounded code units so oversized replies or malformed strings never stall UI rendering.
+ * Sanitize arbitrary display strings into single-line, grapheme-safe text with
+ * bounded code units so oversized replies or Emoji ZWJ/combining strings never get cleaved.
  */
 export function sanitizeTickerText(raw: unknown, maxCodeUnits = PC_APP_STATUS_MESSAGE_MAX_CHARS): string {
   if (typeof raw !== 'string') return '';
@@ -112,9 +118,28 @@ export function sanitizeTickerText(raw: unknown, maxCodeUnits = PC_APP_STATUS_ME
     .replace(/\s+/g, ' ')
     .trim();
   if (!collapsed) return '';
-  if (collapsed.length <= maxCodeUnits) return collapsed;
-  if (maxCodeUnits <= 1) return sliceUnicodeSafe(collapsed, maxCodeUnits);
-  return `${sliceUnicodeSafe(collapsed, maxCodeUnits - 1).trimEnd()}…`;
+  if (!Number.isFinite(maxCodeUnits) || collapsed.length <= maxCodeUnits) return collapsed;
+  if (maxCodeUnits <= 0) return '';
+  if (maxCodeUnits <= 1) {
+    let out = '';
+    for (const g of segmentGraphemes(collapsed)) {
+      if (out.length + g.length > maxCodeUnits) break;
+      out += g;
+    }
+    return out;
+  }
+  const budget = maxCodeUnits - 1;
+  let prefix = '';
+  for (const g of segmentGraphemes(collapsed)) {
+    if (prefix.length + g.length > budget) break;
+    prefix += g;
+  }
+  const trimmedPrefix = prefix.trimEnd();
+  if (!trimmedPrefix) {
+    // Even if first grapheme exceeds budget, never split mid-grapheme; return ellipsis or sliceUnsafe fallback.
+    return budget >= 0 ? '…' : sliceUnicodeSafe(collapsed, maxCodeUnits);
+  }
+  return `${trimmedPrefix}…`;
 }
 
 function sanitizeTaskField(raw: unknown, maxCodeUnits: number): string {
@@ -275,7 +300,13 @@ function isWideCodePoint(cp: number): boolean {
 
 export function graphemeDisplayWidth(grapheme: string): number {
   if (!grapheme) return 0;
-  if (EMOJI_OR_PICTOGRAPHIC_RE.test(grapheme)) return 2;
+  if (
+    EMOJI_OR_PICTOGRAPHIC_RE.test(grapheme)
+    || REGIONAL_INDICATOR_RE.test(grapheme)
+    || EMOJI_SEQUENCE_MARKER_RE.test(grapheme)
+  ) {
+    return 2;
+  }
   const cp = grapheme.codePointAt(0) ?? 0;
   return isWideCodePoint(cp) ? 2 : 1;
 }
@@ -286,6 +317,31 @@ export function measureDisplayWidth(text: string): number {
     cols += graphemeDisplayWidth(g);
   }
   return cols;
+}
+
+/**
+ * Truncate `text` to at most `maxCols` display columns on whole grapheme boundaries,
+ * appending `ellipsis` when truncated.
+ */
+export function truncateByDisplayColumns(
+  text: string,
+  maxCols: number,
+  ellipsis = '…',
+): string {
+  if (maxCols <= 0 || !text) return '';
+  if (measureDisplayWidth(text) <= maxCols) return text;
+  const ellipsisCols = measureDisplayWidth(ellipsis);
+  const budget = Math.max(1, maxCols - ellipsisCols);
+  let out = '';
+  let usedCols = 0;
+  for (const g of segmentGraphemes(text)) {
+    const w = graphemeDisplayWidth(g);
+    if (usedCols + w > budget) break;
+    out += g;
+    usedCols += w;
+  }
+  const trimmed = out.trimEnd();
+  return trimmed ? `${trimmed}${ellipsis}` : sliceByDisplayColumns(text, 0, maxCols);
 }
 
 /**
@@ -430,13 +486,15 @@ export function formatPcAppStatusSnapshot(
       const sourceTag = task.brainLabel && task.brainLabel !== task.serverName
         ? `[${task.serverName}/${task.brainLabel}]`
         : `[${task.serverName}]`;
+      const compactTitle = truncateByDisplayColumns(task.title, PC_APP_STATUS_TICKER_ITEM_TITLE_MAX_COLS);
       const compactStatus = progress ? `${stageText} ${progress}` : stageText;
-      const tickerSeg = `${sourceTag} ${task.title}·${compactStatus}`;
+      const tickerSeg = `${sourceTag} ${compactTitle}·${compactStatus}`;
       tickerSegments.push(tickerSeg);
 
+      const menuTitle = truncateByDisplayColumns(task.title, PC_APP_STATUS_MENU_TITLE_MAX_COLS);
       const menuLabel = progress
-        ? `${sourceTag} ${task.title} · ${stageText} (${progress})`
-        : `${sourceTag} ${task.title} · ${stageText}`;
+        ? `${sourceTag} ${menuTitle} · ${stageText} (${progress})`
+        : `${sourceTag} ${menuTitle} · ${stageText}`;
       taskItems.push({ label: menuLabel, task });
     }
 
@@ -448,6 +506,8 @@ export function formatPcAppStatusSnapshot(
 
     return {
       mode: 'tasks',
+      modeKey: 'tasks',
+      allowScroll: true,
       tickerText,
       tooltipText: tooltipLines.join('\n'),
       badgeText: String(activeTasks.length),
@@ -485,6 +545,8 @@ export function formatPcAppStatusSnapshot(
     ];
     return {
       mode: 'message',
+      modeKey: `message:${target.serverId}\u0000${target.sessionName}`,
+      allowScroll: true,
       tickerText,
       tooltipText: tooltipLines.join('\n'),
       badgeText: '',
@@ -500,6 +562,8 @@ export function formatPcAppStatusSnapshot(
 
   return {
     mode: 'idle',
+    modeKey: 'idle',
+    allowScroll: false,
     tickerText: standbyText,
     tooltipText: standbyText,
     badgeText: '',
@@ -536,8 +600,8 @@ export class TickerScroller {
     this.startPauseTicks = Math.max(0, Math.floor(options?.startPauseTicks ?? 4));
   }
 
-  setText(rawText: string): { changed: boolean; overflowing: boolean; frame: string } {
-    const clean = sanitizeTickerText(rawText, 2000);
+  setText(rawText: string, resetScroll = true): { changed: boolean; overflowing: boolean; frame: string } {
+    const clean = sanitizeTickerText(rawText, Number.POSITIVE_INFINITY);
     if (clean === this.currentText) {
       return {
         changed: false,
@@ -545,15 +609,16 @@ export class TickerScroller {
         frame: this.currentFrame(),
       };
     }
+    const wasOverflowing = this.isOverflowing();
     this.currentText = clean;
-    this.cursorIdx = 0;
-    this.pauseTicksLeft = this.startPauseTicks;
 
     const textCols = measureDisplayWidth(clean);
     if (textCols <= this.maxCols) {
       this.clusters = [];
       this.widths = [];
       this.totalLoopCols = textCols;
+      this.cursorIdx = 0;
+      this.pauseTicksLeft = this.startPauseTicks;
       return {
         changed: true,
         overflowing: false,
@@ -565,11 +630,32 @@ export class TickerScroller {
     this.clusters = segmentGraphemes(loopText);
     this.widths = this.clusters.map((g) => graphemeDisplayWidth(g));
     this.totalLoopCols = this.widths.reduce((acc, w) => acc + w, 0);
+    if (resetScroll || !wasOverflowing) {
+      this.cursorIdx = 0;
+      this.pauseTicksLeft = this.startPauseTicks;
+    } else {
+      this.cursorIdx = Math.min(this.cursorIdx, Math.max(0, this.clusters.length - 1));
+    }
     return {
       changed: true,
       overflowing: true,
       frame: this.currentFrame(),
     };
+  }
+
+  resetToStatic(rawText: string): { changed: boolean; frame: string } {
+    const clean = sanitizeTickerText(rawText, Number.POSITIVE_INFINITY);
+    const frame = measureDisplayWidth(clean) <= this.maxCols
+      ? clean
+      : truncateByDisplayColumns(clean, this.maxCols);
+    const changed = frame !== this.currentText || this.isOverflowing();
+    this.currentText = frame;
+    this.clusters = [];
+    this.widths = [];
+    this.totalLoopCols = measureDisplayWidth(frame);
+    this.cursorIdx = 0;
+    this.pauseTicksLeft = 0;
+    return { changed, frame };
   }
 
   isOverflowing(): boolean {
@@ -654,6 +740,74 @@ export function defaultWinStatusPillPosition(
   const rawX = workArea.x + Math.round((workArea.width - width) / 2);
   const rawY = workArea.y + 12;
   return clampWinStatusPillPosition(rawX, rawY, width, height, workArea);
+}
+
+function rectsOverlapWithPadding(a: PcAppWorkArea, b: PcAppWorkArea, padding: number): boolean {
+  return (
+    a.x < b.x + b.width + padding
+    && a.x + a.width + padding > b.x
+    && a.y < b.y + b.height + padding
+    && a.y + a.height + padding > b.y
+  );
+}
+
+/**
+ * Resolve a non-overlapping Windows floating pill position relative to `avoidRect`
+ * (such as the bottom global voice overlay) without ever leaving `workArea`.
+ */
+export function resolveNonOverlappingWinPillPosition(
+  basePos: PcAppStatusTickerPosition,
+  width: number,
+  height: number,
+  workArea: PcAppWorkArea | null | undefined,
+  avoidRect: PcAppWorkArea | null | undefined,
+  gap = 8,
+): PcAppStatusTickerPosition {
+  const clampedBase = clampWinStatusPillPosition(basePos.x, basePos.y, width, height, workArea);
+  if (!avoidRect || avoidRect.width <= 0 || avoidRect.height <= 0) {
+    return clampedBase;
+  }
+  const baseRect: PcAppWorkArea = { x: clampedBase.x, y: clampedBase.y, width, height };
+  if (!rectsOverlapWithPadding(baseRect, avoidRect, gap)) {
+    return clampedBase;
+  }
+
+  const rawCandidates: PcAppStatusTickerPosition[] = [
+    { x: clampedBase.x, y: avoidRect.y - height - gap },
+    { x: clampedBase.x, y: avoidRect.y + avoidRect.height + gap },
+    { x: avoidRect.x - width - gap, y: clampedBase.y },
+    { x: avoidRect.x + avoidRect.width + gap, y: clampedBase.y },
+    defaultWinStatusPillPosition(width, height, workArea),
+  ];
+  if (workArea && workArea.width > 0 && workArea.height > 0) {
+    rawCandidates.push(
+      { x: workArea.x + 12, y: workArea.y + 12 },
+      { x: workArea.x + workArea.width - width - 12, y: workArea.y + 12 },
+      { x: workArea.x + 12, y: workArea.y + Math.round((workArea.height - height) / 2) },
+      { x: workArea.x + workArea.width - width - 12, y: workArea.y + Math.round((workArea.height - height) / 2) },
+    );
+  }
+
+  const clampedCandidates = rawCandidates.map((cand) =>
+    clampWinStatusPillPosition(cand.x, cand.y, width, height, workArea),
+  );
+
+  for (const requiredGap of [gap, 0]) {
+    let best: PcAppStatusTickerPosition | null = null;
+    let bestDist = Number.POSITIVE_INFINITY;
+    for (const cand of clampedCandidates) {
+      if (rectsOverlapWithPadding({ x: cand.x, y: cand.y, width, height }, avoidRect, requiredGap)) {
+        continue;
+      }
+      const dist = Math.hypot(cand.x - clampedBase.x, cand.y - clampedBase.y);
+      if (dist < bestDist) {
+        bestDist = dist;
+        best = cand;
+      }
+    }
+    if (best) return best;
+  }
+  return defaultWinStatusPillPosition(width, height, workArea);
 }
 
 /**

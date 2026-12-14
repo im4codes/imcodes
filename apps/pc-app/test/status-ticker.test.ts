@@ -9,6 +9,7 @@ import {
   PC_APP_STATUS_LABEL_MAX_CHARS as SHARED_LABEL_MAX,
   PC_APP_STATUS_SERVER_NAME_MAX_CHARS as SHARED_SERVER_MAX,
   PC_APP_STATUS_TITLE_MAX_CHARS as SHARED_TITLE_MAX,
+  truncateUnicodeSafe,
 } from '../../../shared/pc-voice-global.js';
 import type { MenuItemOptionsLike } from '../src/menu.js';
 import {
@@ -19,6 +20,7 @@ import {
   clampWinStatusPillPosition,
   defaultWinStatusPillPosition,
   formatPcAppStatusSnapshot,
+  graphemeDisplayWidth,
   measureDisplayWidth,
   normalizePcAppActiveTasks,
   PC_APP_ACTIVE_TASK_STAGES,
@@ -27,6 +29,8 @@ import {
   PC_APP_STATUS_SERVER_NAME_MAX_CHARS,
   PC_APP_STATUS_TITLE_MAX_CHARS,
   PcAppStatusTickerStore,
+  resolveNonOverlappingWinPillPosition,
+  sanitizeTickerText,
   sliceByDisplayColumns,
   TickerScroller,
   type PcAppActiveTaskSummary,
@@ -81,7 +85,7 @@ describe('PC App status ticker core, macOS Tray ticker, and Windows status pill'
     expect(PC_APP_STATUS_SERVER_NAME_MAX_CHARS).toBe(SHARED_SERVER_MAX);
   });
 
-  it('normalizes activeTasks safely, filters terminal rows, strips raw tsk_ IDs, and caps at 20 sorted by priority', () => {
+  it('normalizes activeTasks safely, filters terminal rows, strips raw tsk_ IDs, retains >20 tasks, and caps at 200 sorted by priority', () => {
     const rawItems = [
       {
         serverId: 's-done',
@@ -114,11 +118,23 @@ describe('PC App status ticker core, macOS Tray ticker, and Windows status pill'
     ];
 
     const normalized = normalizePcAppActiveTasks({ activeTasks: rawItems });
-    expect(normalized).toHaveLength(20);
+    expect(normalized).toHaveLength(22);
     expect(normalized[0]?.stage).toBe('blocked');
     expect(normalized[1]?.stage).toBe('rework');
     expect(normalized.some((t) => t.title.includes('tsk_'))).toBe(false);
     expect(normalized.every((t) => !t.title.includes('\n'))).toBe(true);
+
+    const overCap = normalizePcAppActiveTasks({
+      activeTasks: Array.from({ length: 205 }, (_, i) => ({
+        serverId: `s-${i}`,
+        serverName: `node-${i}`,
+        brainLabel: 'Ag',
+        title: `Job ${i}`,
+        status: 'working',
+        updatedAt: i,
+      })),
+    });
+    expect(overCap).toHaveLength(200);
   });
 
   it('prioritizes cross-machine active tasks and switches cleanly to fallback latest message only at 0 active tasks', () => {
@@ -528,5 +544,201 @@ describe('PC App status ticker core, macOS Tray ticker, and Windows status pill'
     });
     macPill.start();
     macPill.dispose();
+  });
+
+  it('truncates ZWJ emojis, skin tones, combining marks, flags, and keycaps on whole grapheme boundaries and measures column widths accurately', () => {
+    expect(graphemeDisplayWidth('🇺🇸')).toBe(2);
+    expect(graphemeDisplayWidth('1️⃣')).toBe(2);
+    expect(graphemeDisplayWidth('👩‍💻')).toBe(2);
+
+    const zwjEdge = `${'x'.repeat(76)}👩‍💻`;
+    const coreSanitized = sanitizeTickerText(zwjEdge, 80);
+    expect(coreSanitized).toBe(`${'x'.repeat(76)}…`);
+    expect(coreSanitized.includes('\u200d')).toBe(false);
+    expect(truncateUnicodeSafe(zwjEdge, 80)).toBe('x'.repeat(76));
+    expect(truncateUnicodeSafe(zwjEdge, 80, '…')).toBe(`${'x'.repeat(76)}…`);
+
+    const skinEdge = `${'a'.repeat(18)}👍🏽`;
+    expect(sanitizeTickerText(skinEdge, 21)).toBe(`${'a'.repeat(18)}…`);
+
+    const flagEdge = `${'b'.repeat(18)}🇺🇸`;
+    expect(sanitizeTickerText(flagEdge, 21)).toBe(`${'b'.repeat(18)}…`);
+
+    const keycapEdge = `${'c'.repeat(18)}1️⃣`;
+    expect(sanitizeTickerText(keycapEdge, 20)).toBe(`${'c'.repeat(18)}…`);
+
+    const combiningEdge = `${'d'.repeat(18)}e\u0301`;
+    expect(sanitizeTickerText(combiningEdge, 20)).toBe(combiningEdge);
+    expect(sanitizeTickerText(combiningEdge, 19)).toBe(`${'d'.repeat(18)}…`);
+    expect(sanitizeTickerText(combiningEdge, 19).includes('\u0301')).toBe(false);
+  });
+
+  it('exposes >15 long-titled tasks via clickable Tray submenu without dropping task 16+/21+ or stage/progress, keeps scroll across live updates, and runs zero timers in long idle mode', () => {
+    vi.useFakeTimers();
+    const titles: string[] = [];
+    const builtTemplates: MenuItemOptionsLike[][] = [];
+    const focusSpy = vi.fn();
+    const store = new PcAppStatusTickerStore(tempDir);
+
+    const tasks = Array.from({ length: 22 }, (_, i) =>
+      makeTask({
+        serverId: `srv-${i}`,
+        serverName: `host-alpha-node-${i}`,
+        brainLabel: `BrainLabel${i}`,
+        title: `VeryLongTitleSegment_${i}_` + 'Z'.repeat(65),
+        stage: 'working',
+        checklistImplemented: 2,
+        checklistTotal: 3,
+        updatedAt: 10_000 - i,
+      }),
+    );
+
+    const formatted = formatPcAppStatusSnapshot({ target: null, activeTasks: tasks }, 'zh-CN');
+    // All 22 tasks are present in tickerText (not clipped at 2000 chars) and each preserves its stage + progress
+    expect(formatted.tickerText).toContain('host-alpha-node-21');
+    expect(formatted.taskItems).toHaveLength(22);
+    expect(formatted.taskItems.every((item) => item.label.includes('执行中 (2/3)'))).toBe(true);
+
+    const ticker = createPcAppMacosMenuBarTicker({
+      platform: 'darwin',
+      store,
+      getLocale: () => 'zh-CN',
+      maxCols: 24,
+      intervalMs: 200,
+      createTray: () => ({
+        setTitle: (title) => { titles.push(title); },
+        setToolTip: () => {},
+        setContextMenu: () => {},
+        isDestroyed: () => false,
+        destroy: () => {},
+      }),
+      buildContextMenu: (tpl) => {
+        builtTemplates.push(tpl);
+        return tpl;
+      },
+      onFocusMainWindow: focusSpy,
+    });
+
+    ticker.start();
+    // Long idle text (> maxCols) stays static with zero scroll ticks
+    ticker.setSnapshot({
+      target: {
+        serverId: 'srv-idle',
+        serverName: 'very-long-idle-server-name',
+        sessionName: 'deck_idle_brain',
+        label: 'VeryLongIdleBrainSessionLabel',
+        isSub: false,
+        state: 'idle',
+        recentMessages: [],
+      },
+      activeTasks: [],
+    });
+    const idleCountBefore = titles.length;
+    vi.advanceTimersByTime(3_000);
+    expect(titles.length).toBe(idleCountBefore);
+
+    // 22 tasks -> top 15 + clickable submenu for 16..22 preserving stage (2/3)
+    ticker.setSnapshot({ target: null, activeTasks: tasks });
+    const menu = builtTemplates[builtTemplates.length - 1]!;
+    const overflowMenu = menu.find((m) => m.id === 'tray:tasks-overflow');
+    expect(overflowMenu?.type).toBe('submenu');
+    expect(overflowMenu?.submenu).toHaveLength(7);
+    expect(overflowMenu?.submenu?.[6]?.label).toContain('host-alpha-node-21');
+    expect(overflowMenu?.submenu?.[6]?.label).toContain('执行中 (2/3)');
+    overflowMenu?.submenu?.[6]?.click?.();
+    expect(focusSpy).toHaveBeenCalledTimes(1);
+
+    // Continuous 250ms live updates keep advancing scroll position instead of resetting to frame 0
+    vi.advanceTimersByTime(2_000);
+    const frameAfterInitialScroll = titles[titles.length - 1]!;
+    expect(frameAfterInitialScroll).not.toBe(titles.find((t) => t.startsWith('[22任务]')));
+
+    const updatedTasks = tasks.map((t, idx) =>
+      idx === 0 ? { ...t, checklistImplemented: 3 } : t,
+    );
+    ticker.setSnapshot({ target: null, activeTasks: updatedTasks });
+    const immediateAfterUpdate = titles[titles.length - 1]!;
+    expect(immediateAfterUpdate.startsWith('[22任务]')).toBe(false);
+
+    ticker.dispose();
+  });
+
+  it('avoids Windows global voice overlay rect without overwriting saved pill coordinates and restores them when overlay hides', () => {
+    const workArea = { x: 0, y: 0, width: 1280, height: 720 };
+    const overlayRect = { x: 430, y: 632, width: 420, height: 72 };
+    const avoided = resolveNonOverlappingWinPillPosition(
+      { x: 460, y: 650 },
+      WIN_STATUS_PILL_WIDTH,
+      WIN_STATUS_PILL_HEIGHT,
+      workArea,
+      overlayRect,
+    );
+    expect(
+      avoided.y + WIN_STATUS_PILL_HEIGHT <= overlayRect.y
+      || avoided.y >= overlayRect.y + overlayRect.height,
+    ).toBe(true);
+
+    const store = new PcAppStatusTickerStore(tempDir);
+    store.save({ enabled: true, winPosition: { x: 460, y: 650 } });
+
+    const createdBoundsHistory: Array<{ x: number; y: number; width: number; height: number }> = [];
+    const scripts: string[] = [];
+    const winEmitter = new EventEmitter();
+    let bounds = { x: 460, y: 650, width: WIN_STATUS_PILL_WIDTH, height: WIN_STATUS_PILL_HEIGHT };
+
+    const pill = createPcAppWinStatusPill({
+      platform: 'win32',
+      store,
+      getLocale: () => 'en',
+      getWorkArea: () => workArea,
+      createWindow: (opts) => {
+        bounds = { x: opts.x, y: opts.y, width: opts.width, height: opts.height };
+        return {
+          loadURL: () => {},
+          showInactive: () => {},
+          on: (ev, fn) => { winEmitter.on(ev, fn); },
+          getBounds: () => bounds,
+          setBounds: (next) => {
+            bounds = { ...next };
+            createdBoundsHistory.push(bounds);
+            // Simulate Electron emitting synchronous 'moved' on setBounds
+            winEmitter.emit('moved');
+          },
+          setAlwaysOnTop: () => {},
+          webContents: {
+            isLoading: () => false,
+            once: () => {},
+            on: () => {},
+            setWindowOpenHandler: () => {},
+            executeJavaScript: async (code) => {
+              scripts.push(code);
+              return true;
+            },
+          },
+        };
+      },
+      onFocusMainWindow: () => {},
+    });
+
+    pill.start();
+    // Voice overlay shows at bottom where user positioned the pill -> pill shifts clear without corrupting persisted coords
+    pill.setAvoidRect(overlayRect);
+    expect(bounds.y + WIN_STATUS_PILL_HEIGHT).toBeLessThanOrEqual(overlayRect.y);
+    expect(store.load()?.winPosition).toEqual({ x: 460, y: 650 });
+
+    // Voice overlay hides -> restores user's saved coordinates
+    pill.setAvoidRect(null);
+    expect(bounds).toEqual({ x: 460, y: 650, width: WIN_STATUS_PILL_WIDTH, height: WIN_STATUS_PILL_HEIGHT });
+
+    // Idle mode passes allowScroll: false while tasks mode preserves resetScroll: false across live updates
+    const idlePayload = scripts[scripts.length - 1]!;
+    expect(idlePayload).toContain('"allowScroll":false');
+    pill.setSnapshot({ target: null, activeTasks: [makeTask({ checklistImplemented: 1, checklistTotal: 4 })] });
+    expect(scripts[scripts.length - 1]).toContain('"allowScroll":true');
+    expect(scripts[scripts.length - 1]).toContain('"resetScroll":true');
+    pill.setSnapshot({ target: null, activeTasks: [makeTask({ checklistImplemented: 2, checklistTotal: 4 })] });
+    expect(scripts[scripts.length - 1]).toContain('"resetScroll":false');
+
+    pill.dispose();
   });
 });

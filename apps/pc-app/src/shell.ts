@@ -1015,9 +1015,12 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
     string,
     { timer: ReturnType<typeof setTimeout>; resolve: (result: GlobalVoiceSendResult) => void }
   >();
+  const statusTickerSupported = deps.platform === 'darwin' || deps.platform === 'win32';
   const clearGlobalVoiceTargetAndPending = (error = 'window_unavailable') => {
     deps.onGlobalVoiceActiveTarget?.(null);
-    deps.onDesktopStatusSnapshot?.({ target: null, activeTasks: [] });
+    if (statusTickerSupported) {
+      deps.onDesktopStatusSnapshot?.({ target: null, activeTasks: [] });
+    }
     for (const [reqId, entry] of pendingGlobalVoiceSends) {
       clearTimeout(entry.timer);
       entry.resolve({ ok: false, error });
@@ -1067,9 +1070,11 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
           return false;
         }
         const normalizedTarget = normalizeGlobalVoiceActiveTarget(rawTarget);
-        const activeTasks = normalizePcAppActiveTasks(rawTarget);
         deps.onGlobalVoiceActiveTarget?.(normalizedTarget);
-        deps.onDesktopStatusSnapshot?.({ target: normalizedTarget, activeTasks });
+        if (statusTickerSupported) {
+          const activeTasks = normalizePcAppActiveTasks(rawTarget);
+          deps.onDesktopStatusSnapshot?.({ target: normalizedTarget, activeTasks });
+        }
         return true;
       },
     );

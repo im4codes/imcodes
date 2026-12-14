@@ -2636,5 +2636,68 @@ describe('PC App V1 shell lifecycle, server menu switcher, and sandboxed server 
 
     await shell.dispose();
     rmSync(userDataDir, { recursive: true, force: true });
+
+    // Linux desktop keeps global voice target updates without triggering status ticker snapshot hooks
+    const linuxHandlers = new Map<string, (event: unknown, ...args: unknown[]) => Promise<unknown>>();
+    const linuxStatusUpdates: unknown[] = [];
+    const linuxVoiceUpdates: unknown[] = [];
+    let linuxMainWin: ReturnType<typeof createFakeShellWindow> | null = null;
+    const linuxUserDataDir = mkdtempSync(path.join(os.tmpdir(), 'imcodes-pc-shell-linux-'));
+    const linuxIpcMain = {
+      handle: (channel: string, handler: (event: unknown, ...args: unknown[]) => Promise<unknown>) => {
+        linuxHandlers.set(channel, handler);
+      },
+      removeHandler: (channel: string) => {
+        linuxHandlers.delete(channel);
+      },
+    };
+    const linuxShell = createPcAppShell({
+      platform: 'linux',
+      appName: 'IM.codes',
+      userDataDir: linuxUserDataDir,
+      ipcMain: linuxIpcMain,
+      onGlobalVoiceActiveTarget: (target) => {
+        linuxVoiceUpdates.push(target);
+      },
+      onDesktopStatusSnapshot: (snapshot) => {
+        linuxStatusUpdates.push(snapshot);
+      },
+      createMainWindow: (opts) => {
+        const win = createFakeShellWindow({ webPreferences: opts.webPreferences });
+        linuxMainWin = win;
+        return win;
+      },
+      createPromptWindow: () => {
+        throw new Error('unused');
+      },
+      setApplicationMenu: () => {},
+      openExternal: () => {},
+      showSaveDialogSync: () => undefined,
+      showMessageBox: async () => ({ response: 0 }),
+    });
+    await linuxShell.addAndSelectServer('https://app.im.codes');
+    const linuxTrustedFrame = { url: 'https://app.im.codes/' };
+    Object.assign(linuxMainWin!.webContents, { mainFrame: linuxTrustedFrame });
+    const linuxSetTarget = linuxHandlers.get(PC_APP_VOICE_CHANNELS.setActiveTarget)!;
+    expect(
+      await linuxSetTarget(
+        { sender: linuxMainWin!.webContents, senderFrame: linuxTrustedFrame },
+        {
+          serverId: 's1',
+          serverName: 'S1',
+          sessionName: 'deck_a_brain',
+          label: 'Brain',
+          isSub: false,
+          state: 'running',
+          recentMessages: [],
+          activeTasks: [{ serverId: 's1', serverName: 'S1', brainLabel: 'B', title: 'Job', status: 'working' }],
+        },
+      ),
+    ).toBe(true);
+    expect(linuxVoiceUpdates).toHaveLength(1);
+    expect(linuxStatusUpdates).toHaveLength(0);
+
+    await linuxShell.dispose();
+    rmSync(linuxUserDataDir, { recursive: true, force: true });
   });
 });

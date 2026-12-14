@@ -5,6 +5,7 @@ import {
   clampWinStatusPillPosition,
   defaultWinStatusPillPosition,
   formatPcAppStatusSnapshot,
+  resolveNonOverlappingWinPillPosition,
   type PcAppDesktopStatusSnapshot,
   type PcAppStatusDotKind,
   type PcAppStatusTickerPosition,
@@ -81,6 +82,7 @@ export interface PcAppWinStatusPillController {
   setEnabled(enabled: boolean): void;
   setSnapshot(snapshot: PcAppDesktopStatusSnapshot): void;
   setLocale(locale: string): void;
+  setAvoidRect(rect: PcAppWorkArea | null): void;
   repositionForDisplayChange(): void;
   getLastPosition(): PcAppStatusTickerPosition | undefined;
   dispose(): void;
@@ -165,6 +167,11 @@ export function buildWinStatusPillDataUri(iconPath?: string | null): string {
     height: 100%; display: flex; align-items: center;
     -webkit-app-region: no-drag; cursor: pointer;
   }
+  .viewport.static-mode .track {
+    display: block; width: 100%;
+    overflow: hidden; text-overflow: ellipsis;
+    transform: none !important;
+  }
   .track {
     display: inline-block; white-space: nowrap;
     font-size: 11.5px; line-height: 16px; font-weight: 500;
@@ -203,6 +210,8 @@ export function buildWinStatusPillDataUri(iconPath?: string | null): string {
     const pillEl = document.getElementById('pill');
 
     let currentText = '';
+    let currentModeKey = '';
+    let allowScroll = false;
     let rafId = null;
     let lastTs = 0;
     let offsetPx = 0;
@@ -223,11 +232,13 @@ export function buildWinStatusPillDataUri(iconPath?: string | null): string {
         rafId = null;
       }
       offsetPx = 0;
+      pauseMs = 0;
+      lastTs = 0;
       trackEl.style.transform = 'translate3d(0px, 0, 0)';
     }
 
     function stepScroll(ts) {
-      if (maxOffsetPx <= 0) {
+      if (!allowScroll || maxOffsetPx <= 0) {
         stopScroll();
         return;
       }
@@ -248,6 +259,11 @@ export function buildWinStatusPillDataUri(iconPath?: string | null): string {
     }
 
     function refreshMarquee(resetOffset) {
+      if (!allowScroll) {
+        maxOffsetPx = 0;
+        stopScroll();
+        return;
+      }
       const overflow = Math.ceil(trackEl.scrollWidth - viewportEl.clientWidth);
       if (overflow <= 2) {
         maxOffsetPx = 0;
@@ -255,11 +271,13 @@ export function buildWinStatusPillDataUri(iconPath?: string | null): string {
         return;
       }
       maxOffsetPx = overflow + 18;
-      if (resetOffset) {
+      if (resetOffset || rafId === null) {
         offsetPx = 0;
         pauseMs = 1200;
         lastTs = 0;
         trackEl.style.transform = 'translate3d(0px, 0, 0)';
+      } else if (offsetPx > maxOffsetPx) {
+        offsetPx = maxOffsetPx;
       }
       if (rafId === null) {
         rafId = requestAnimationFrame(stepScroll);
@@ -337,8 +355,15 @@ export function buildWinStatusPillDataUri(iconPath?: string | null): string {
     window.__imcodesStatusPillUpdate = function (state) {
       if (!state || typeof state !== 'object') return;
       const nextText = typeof state.text === 'string' ? state.text : '';
+      const nextModeKey = typeof state.modeKey === 'string' ? state.modeKey : '';
+      const nextAllowScroll = state.allowScroll !== false;
+      const modeChanged = nextModeKey !== currentModeKey || nextAllowScroll !== allowScroll;
+      const resetScroll = state.resetScroll === true || modeChanged;
       const textChanged = nextText !== currentText;
       currentText = nextText;
+      currentModeKey = nextModeKey;
+      allowScroll = nextAllowScroll;
+      viewportEl.className = allowScroll ? 'viewport' : 'viewport static-mode';
       if (textChanged) {
         trackEl.textContent = nextText;
       }
@@ -354,8 +379,11 @@ export function buildWinStatusPillDataUri(iconPath?: string | null): string {
       badgeEl.className = badge ? 'badge visible' : 'badge';
       const dot = typeof state.dot === 'string' ? state.dot : 'idle';
       dotEl.className = 'dot ' + dot;
-      if (textChanged) {
-        requestAnimationFrame(function () { refreshMarquee(true); });
+      if (!allowScroll) {
+        maxOffsetPx = 0;
+        stopScroll();
+      } else if (textChanged || modeChanged) {
+        requestAnimationFrame(function () { refreshMarquee(resetScroll); });
       }
     };
   </script>
@@ -366,6 +394,9 @@ export function buildWinStatusPillDataUri(iconPath?: string | null): string {
 
 interface WinPillRenderPayload {
   text: string;
+  modeKey: string;
+  allowScroll: boolean;
+  resetScroll: boolean;
   tooltip: string;
   badge: string;
   dot: PcAppStatusDotKind;
@@ -384,12 +415,15 @@ export function createPcAppWinStatusPill(
   const initialPersisted = deps.store.load();
   let enabled = initialPersisted?.enabled ?? true;
   let savedPosition: PcAppStatusTickerPosition | undefined = initialPersisted?.winPosition;
+  let avoidRect: PcAppWorkArea | null = null;
+  let applyingBoundsProgrammatically = false;
   let disposed = false;
   let win: WinStatusPillWindowLike | null = null;
   let currentLocale = normalizePcAppLocale(deps.getLocale());
   let currentSnapshot: PcAppDesktopStatusSnapshot = { target: null, activeTasks: [] };
   let pendingPayload: WinPillRenderPayload | null = null;
   let lastPushedJson = '';
+  let lastModeKey = '';
 
   const persistState = (): void => {
     deps.store.save({
@@ -400,20 +434,27 @@ export function createPcAppWinStatusPill(
 
   const resolveClampedPosition = (): PcAppStatusTickerPosition => {
     const workArea = deps.getWorkArea();
-    if (savedPosition) {
-      return clampWinStatusPillPosition(
-        savedPosition.x,
-        savedPosition.y,
-        WIN_STATUS_PILL_WIDTH,
-        WIN_STATUS_PILL_HEIGHT,
-        workArea,
-      );
-    }
-    return defaultWinStatusPillPosition(WIN_STATUS_PILL_WIDTH, WIN_STATUS_PILL_HEIGHT, workArea);
+    const base = savedPosition
+      ? clampWinStatusPillPosition(
+          savedPosition.x,
+          savedPosition.y,
+          WIN_STATUS_PILL_WIDTH,
+          WIN_STATUS_PILL_HEIGHT,
+          workArea,
+        )
+      : defaultWinStatusPillPosition(WIN_STATUS_PILL_WIDTH, WIN_STATUS_PILL_HEIGHT, workArea);
+    return resolveNonOverlappingWinPillPosition(
+      base,
+      WIN_STATUS_PILL_WIDTH,
+      WIN_STATUS_PILL_HEIGHT,
+      workArea,
+      avoidRect,
+    );
   };
 
   const applyBounds = (pos: PcAppStatusTickerPosition): void => {
     if (!win || win.isDestroyed?.()) return;
+    applyingBoundsProgrammatically = true;
     try {
       win.setBounds?.({
         x: pos.x,
@@ -423,6 +464,8 @@ export function createPcAppWinStatusPill(
       });
     } catch {
       // Ignore already destroyed window.
+    } finally {
+      applyingBoundsProgrammatically = false;
     }
   };
 
@@ -456,12 +499,13 @@ export function createPcAppWinStatusPill(
       const rawX = Number(parsed.searchParams.get('x'));
       const rawY = Number(parsed.searchParams.get('y'));
       if (!Number.isFinite(rawX) || !Number.isFinite(rawY)) return;
-      const clamped = clampWinStatusPillPosition(
-        rawX,
-        rawY,
+      const workArea = deps.getWorkArea();
+      const clamped = resolveNonOverlappingWinPillPosition(
+        { x: rawX, y: rawY },
         WIN_STATUS_PILL_WIDTH,
         WIN_STATUS_PILL_HEIGHT,
-        deps.getWorkArea(),
+        workArea,
+        avoidRect,
       );
       savedPosition = clamped;
       applyBounds(clamped);
@@ -511,15 +555,15 @@ export function createPcAppWinStatusPill(
       handleNavigationAction(targetUrl);
     });
     created.on?.('moved', () => {
-      if (disposed || win !== created || created.isDestroyed?.()) return;
+      if (disposed || applyingBoundsProgrammatically || win !== created || created.isDestroyed?.()) return;
       const bounds = created.getBounds?.();
       if (!bounds) return;
-      const clamped = clampWinStatusPillPosition(
-        bounds.x,
-        bounds.y,
+      const clamped = resolveNonOverlappingWinPillPosition(
+        { x: bounds.x, y: bounds.y },
         WIN_STATUS_PILL_WIDTH,
         WIN_STATUS_PILL_HEIGHT,
         deps.getWorkArea(),
+        avoidRect,
       );
       savedPosition = clamped;
       if (clamped.x !== bounds.x || clamped.y !== bounds.y) {
@@ -546,6 +590,7 @@ export function createPcAppWinStatusPill(
     win = null;
     pendingPayload = null;
     lastPushedJson = '';
+    lastModeKey = '';
     if (!activeWin || activeWin.isDestroyed?.()) return;
     try {
       activeWin.hide?.();
@@ -564,8 +609,13 @@ export function createPcAppWinStatusPill(
     const targetWin = ensureWindow();
     if (!targetWin) return;
     const formatted = formatPcAppStatusSnapshot(currentSnapshot, currentLocale);
+    const resetScroll = formatted.modeKey !== lastModeKey;
+    lastModeKey = formatted.modeKey;
     pushPayload(targetWin, {
       text: formatted.tickerText,
+      modeKey: formatted.modeKey,
+      allowScroll: formatted.allowScroll,
+      resetScroll,
       tooltip: formatted.tooltipText,
       badge: formatted.badgeText,
       dot: formatted.dotKind,
@@ -617,14 +667,39 @@ export function createPcAppWinStatusPill(
       }
     },
 
+    setAvoidRect(rect: PcAppWorkArea | null) {
+      if (
+        rect
+        && Number.isFinite(rect.x)
+        && Number.isFinite(rect.y)
+        && Number.isFinite(rect.width)
+        && Number.isFinite(rect.height)
+        && rect.width > 0
+        && rect.height > 0
+      ) {
+        avoidRect = { x: rect.x, y: rect.y, width: rect.width, height: rect.height };
+      } else {
+        avoidRect = null;
+      }
+      if (!disposed && deps.platform === 'win32' && enabled && win && !win.isDestroyed?.()) {
+        applyBounds(resolveClampedPosition());
+      }
+    },
+
     repositionForDisplayChange() {
       if (disposed || deps.platform !== 'win32' || !enabled) return;
-      const clamped = resolveClampedPosition();
+      const workArea = deps.getWorkArea();
       if (savedPosition) {
-        savedPosition = clamped;
+        savedPosition = clampWinStatusPillPosition(
+          savedPosition.x,
+          savedPosition.y,
+          WIN_STATUS_PILL_WIDTH,
+          WIN_STATUS_PILL_HEIGHT,
+          workArea,
+        );
         persistState();
       }
-      applyBounds(clamped);
+      applyBounds(resolveClampedPosition());
     },
 
     getLastPosition() {

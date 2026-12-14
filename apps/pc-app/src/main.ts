@@ -362,6 +362,9 @@ export async function startPcApp(): Promise<void> {
     createOverlayWindow: (opts) => new BrowserWindow(opts),
     getOverlayWorkArea: () => screen.getDisplayNearestPoint(screen.getCursorScreenPoint()).workArea,
     onStateChanged: () => pcShell.rebuildMenu(),
+    onWinOverlayBoundsChanged: (bounds) => {
+      winStatusPill?.setAvoidRect(bounds);
+    },
     log: (message) => pcShell.voice.appendLog(message),
     sendToActiveSession: (request) => pcShell.sendGlobalVoiceToActive(request),
     onSendToActiveSuccess: (_text, sessionLabel) => {

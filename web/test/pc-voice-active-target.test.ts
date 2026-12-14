@@ -27,6 +27,8 @@ import {
   resolvePcAppDesktopStatusPayload,
   type GlobalVoiceWsClient,
 } from '../src/pc-voice-active-target.js';
+import { isPcAppStatusTickerSupported } from '../src/native-platform.js';
+import { truncateUnicodeSafe } from '../../shared/pc-voice-global.js';
 import type { GlobalTaskSummaryRow } from '@shared/global-task-mode.js';
 
 function makeEvent(
@@ -541,5 +543,142 @@ describe('pc-voice-active-target', () => {
         globalTasks,
       }),
     ).toBeNull();
+  });
+
+  it('prevents stale local snapshot from resurrecting globally terminated tasks and isolates across server/user switches', () => {
+    const newerGlobalDone: GlobalTaskSummaryRow[] = [
+      {
+        serverId: 'srv-1',
+        serverName: 'k1-srv',
+        serverOnline: true,
+        projectName: 'imcodes',
+        brainSession: 'deck_proj_brain',
+        brainLabel: 'Ag2',
+        taskId: 'tsk_stale1',
+        title: 'Closed upstream',
+        status: 'done',
+        flags: [],
+        round: 1,
+        checklist: { total: 2, implemented: 2, audited: 2 },
+        createdAt: 100,
+        updatedAt: 900,
+        isTerminal: true,
+        needsAttention: false,
+      },
+    ];
+    const staleLocalSnapshot = {
+      authoritative: true,
+      serverId: 'srv-1',
+      scopeKey: 'srv-1\u0000imcodes\u0000deck_proj_brain',
+      authorityScopeKey: 'user-a\u0000srv-1\u0000imcodes\u0000deck_proj_brain',
+      tasks: [
+        {
+          taskId: 'tsk_stale1',
+          title: 'Closed upstream',
+          updatedAt: 500,
+          pair: { status: 'working', updatedAt: 500, checklist: { total: 2, implemented: 1, audited: 0 } },
+        },
+        {
+          taskId: 'tsk_equal_ts',
+          title: 'Equal timestamp test',
+          updatedAt: 900,
+          pair: { status: 'working', updatedAt: 900, checklist: { total: 1, implemented: 0, audited: 0 } },
+        },
+      ],
+    };
+
+    const withEqualTsDone: GlobalTaskSummaryRow[] = [
+      ...newerGlobalDone,
+      {
+        serverId: 'srv-1',
+        serverName: 'k1-srv',
+        serverOnline: true,
+        projectName: 'imcodes',
+        brainSession: 'deck_proj_brain',
+        brainLabel: 'Ag2',
+        taskId: 'tsk_equal_ts',
+        title: 'Equal timestamp test',
+        status: 'cancelled',
+        flags: [],
+        round: 1,
+        checklist: { total: 1, implemented: 0, audited: 0 },
+        createdAt: 100,
+        updatedAt: 900,
+        isTerminal: true,
+        needsAttention: false,
+      },
+    ];
+
+    expect(
+      buildPcAppStatusActiveTasks({
+        globalTasks: withEqualTsDone,
+        localSnapshot: staleLocalSnapshot,
+        selectedServerId: 'srv-1',
+        userId: 'user-a',
+        sessions: [MAIN_SESSION],
+      }),
+    ).toEqual([]);
+
+    // Server switch & user switch reject stale localSnapshot
+    expect(
+      buildPcAppStatusActiveTasks({
+        globalTasks: [],
+        localSnapshot: staleLocalSnapshot,
+        selectedServerId: 'srv-other',
+        userId: 'user-a',
+        sessions: [MAIN_SESSION],
+      }),
+    ).toEqual([]);
+    expect(
+      buildPcAppStatusActiveTasks({
+        globalTasks: [],
+        localSnapshot: staleLocalSnapshot,
+        selectedServerId: 'srv-1',
+        userId: 'user-b',
+        sessions: [MAIN_SESSION],
+      }),
+    ).toEqual([]);
+  });
+
+  it('retains >20 active tasks and gates status ticker sync cleanly on Linux & legacy bridges while keeping ZWJ truncation intact', () => {
+    const manyTasks: GlobalTaskSummaryRow[] = Array.from({ length: 25 }, (_, i) => ({
+      serverId: `srv-${i}`,
+      serverName: `node-${i}`,
+      serverOnline: true,
+      projectName: 'imcodes',
+      brainSession: `deck_p${i}_brain`,
+      brainLabel: `B${i}`,
+      taskId: `tsk_many_${i}`,
+      title: `Task ${i}`,
+      status: 'working',
+      flags: [],
+      round: 1,
+      checklist: { total: 3, implemented: 1, audited: 0 },
+      createdAt: 100,
+      updatedAt: 1_000 + i,
+      isTerminal: false,
+      needsAttention: false,
+    }));
+    const merged = buildPcAppStatusActiveTasks({
+      globalTasks: manyTasks,
+      selectedServerId: 'srv-0',
+      sessions: [MAIN_SESSION],
+    });
+    expect(merged).toHaveLength(25);
+
+    expect(truncateUnicodeSafe(`${'x'.repeat(76)}👩‍💻`, 80)).toBe('x'.repeat(76));
+    expect(truncateUnicodeSafe(`${'x'.repeat(76)}👩‍💻`, 80, '…')).toBe(`${'x'.repeat(76)}…`);
+    expect(truncateUnicodeSafe(`${'x'.repeat(76)}👩‍💻`, 80).includes('\u200d')).toBe(false);
+
+    const makeEnv = (bridge: unknown) => ({
+      pcApp: bridge,
+    });
+    expect(isPcAppStatusTickerSupported(makeEnv({ isElectron: true, platform: 'darwin', statusTickerSupported: true, voice: {} }) as never)).toBe(true);
+    expect(isPcAppStatusTickerSupported(makeEnv({ isElectron: true, platform: 'win32', statusTickerSupported: true, voice: {} }) as never)).toBe(true);
+    expect(isPcAppStatusTickerSupported(makeEnv({ isElectron: true, platform: 'darwin', voice: {} }) as never)).toBe(true);
+    expect(isPcAppStatusTickerSupported(makeEnv({ isElectron: true, platform: 'linux', statusTickerSupported: false, voice: {} }) as never)).toBe(false);
+    expect(isPcAppStatusTickerSupported(makeEnv({ isElectron: true, platform: 'linux', voice: {} }) as never)).toBe(false);
+    expect(isPcAppStatusTickerSupported(makeEnv({ isElectron: true, voice: {} }) as never)).toBe(false);
+    expect(isPcAppStatusTickerSupported({})).toBe(false);
   });
 });

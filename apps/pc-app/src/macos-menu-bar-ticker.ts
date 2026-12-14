@@ -7,6 +7,7 @@ import {
   sanitizeTickerText,
   TickerScroller,
   type PcAppDesktopStatusSnapshot,
+  type PcAppFormattedStatus,
   type PcAppStatusTickerStore,
 } from './status-ticker-core.js';
 
@@ -41,6 +42,20 @@ export interface PcAppMacosMenuBarTickerController {
 }
 
 const MAX_TRAY_MENU_TASKS = 15;
+const MAX_TRAY_SUBMENU_PAGE_SIZE = 15;
+
+function menuSignature(items: MenuItemOptionsLike[]): string {
+  return JSON.stringify(
+    items.map((it) => [
+      it.id ?? '',
+      it.label ?? '',
+      it.type ?? '',
+      it.checked ?? false,
+      it.enabled ?? true,
+      it.submenu ? menuSignature(it.submenu) : '',
+    ]),
+  );
+}
 
 /**
  * macOS (`darwin`) menu bar status ticker driven by an Electron `Tray` item
@@ -63,6 +78,7 @@ export function createPcAppMacosMenuBarTicker(
   let lastMenuSignature = '';
   let lastTitle = '';
   let lastTooltip = '';
+  let lastModeKey = '';
 
   const stopTimer = (): void => {
     if (scrollTimer !== null) {
@@ -108,6 +124,7 @@ export function createPcAppMacosMenuBarTicker(
     lastMenuSignature = '';
     lastTitle = '';
     lastTooltip = '';
+    lastModeKey = '';
     const activeTray = tray;
     tray = null;
     if (!activeTray || activeTray.isDestroyed?.()) return;
@@ -118,8 +135,7 @@ export function createPcAppMacosMenuBarTicker(
     }
   };
 
-  const buildMenuTemplate = (): MenuItemOptionsLike[] => {
-    const formatted = formatPcAppStatusSnapshot(currentSnapshot, currentLocale);
+  const buildMenuTemplate = (formatted: PcAppFormattedStatus): MenuItemOptionsLike[] => {
     const items: MenuItemOptionsLike[] = [];
 
     if (formatted.taskItems.length > 0) {
@@ -132,18 +148,51 @@ export function createPcAppMacosMenuBarTicker(
       for (let i = 0; i < visible.length; i += 1) {
         items.push({
           id: `tray:task:${i}`,
-          label: sanitizeTickerText(visible[i]!.label, 120),
+          label: visible[i]!.label,
           click: () => deps.onFocusMainWindow(),
         });
       }
       if (formatted.taskItems.length > MAX_TRAY_MENU_TASKS) {
-        items.push({
-          id: 'tray:tasks-overflow',
-          label: tPcApp(currentLocale, 'statusTicker.tray.moreTasks', {
-            count: formatted.taskItems.length - MAX_TRAY_MENU_TASKS,
-          }),
-          enabled: false,
-        });
+        const overflow = formatted.taskItems.slice(MAX_TRAY_MENU_TASKS);
+        if (overflow.length <= MAX_TRAY_SUBMENU_PAGE_SIZE) {
+          items.push({
+            id: 'tray:tasks-overflow',
+            label: tPcApp(currentLocale, 'statusTicker.tray.moreTasks', {
+              count: overflow.length,
+            }),
+            type: 'submenu',
+            submenu: overflow.map((entry, idx) => ({
+              id: `tray:task:${MAX_TRAY_MENU_TASKS + idx}`,
+              label: entry.label,
+              click: () => deps.onFocusMainWindow(),
+            })),
+          });
+        } else {
+          const pageMenus: MenuItemOptionsLike[] = [];
+          for (let offset = 0; offset < overflow.length; offset += MAX_TRAY_SUBMENU_PAGE_SIZE) {
+            const slice = overflow.slice(offset, offset + MAX_TRAY_SUBMENU_PAGE_SIZE);
+            const firstNum = MAX_TRAY_MENU_TASKS + offset + 1;
+            const lastNum = MAX_TRAY_MENU_TASKS + offset + slice.length;
+            pageMenus.push({
+              id: `tray:tasks-overflow-page:${firstNum}-${lastNum}`,
+              label: `${firstNum}-${lastNum} (${slice.length})`,
+              type: 'submenu',
+              submenu: slice.map((entry, idx) => ({
+                id: `tray:task:${MAX_TRAY_MENU_TASKS + offset + idx}`,
+                label: entry.label,
+                click: () => deps.onFocusMainWindow(),
+              })),
+            });
+          }
+          items.push({
+            id: 'tray:tasks-overflow',
+            label: tPcApp(currentLocale, 'statusTicker.tray.moreTasks', {
+              count: overflow.length,
+            }),
+            type: 'submenu',
+            submenu: pageMenus,
+          });
+        }
       }
     } else if (formatted.recentItems.length > 0 && currentSnapshot.target) {
       const targetName = sanitizeTickerText(
@@ -203,8 +252,16 @@ export function createPcAppMacosMenuBarTicker(
     }
 
     const formatted = formatPcAppStatusSnapshot(currentSnapshot, currentLocale);
-    const { frame } = scroller.setText(formatted.tickerText);
-    applyTitle(frame);
+    const resetScroll = formatted.modeKey !== lastModeKey;
+    lastModeKey = formatted.modeKey;
+    if (formatted.allowScroll) {
+      const { frame } = scroller.setText(formatted.tickerText, resetScroll);
+      applyTitle(frame);
+    } else {
+      stopTimer();
+      const { frame } = scroller.resetToStatic(formatted.tickerText);
+      applyTitle(frame);
+    }
 
     if (formatted.tooltipText !== lastTooltip) {
       lastTooltip = formatted.tooltipText;
@@ -215,10 +272,8 @@ export function createPcAppMacosMenuBarTicker(
       }
     }
 
-    const template = buildMenuTemplate();
-    const signature = JSON.stringify(
-      template.map((it) => [it.id ?? '', it.label ?? '', it.type ?? '', it.checked ?? false, it.enabled ?? true]),
-    );
+    const template = buildMenuTemplate(formatted);
+    const signature = menuSignature(template);
     if (signature !== lastMenuSignature) {
       lastMenuSignature = signature;
       try {

@@ -10,7 +10,7 @@ export const GLOBAL_VOICE_OVERLAY_MAX_HEIGHT = 580;
 export const GLOBAL_VOICE_OVERLAY_FALLBACK_MAX_HEIGHT = 480;
 export const GLOBAL_VOICE_SEND_ACK_TIMEOUT_MS = 10_000;
 
-export const PC_APP_STATUS_ACTIVE_TASKS_MAX = 20;
+export const PC_APP_STATUS_ACTIVE_TASKS_MAX = 200;
 export const PC_APP_STATUS_TITLE_MAX_CHARS = 80;
 export const PC_APP_STATUS_LABEL_MAX_CHARS = 48;
 export const PC_APP_STATUS_SERVER_NAME_MAX_CHARS = 36;
@@ -89,9 +89,35 @@ export function sliceUnicodeSafe(text: string, maxCodeUnits: number): string {
   return clean.slice(0, end);
 }
 
+type GraphemeSegmenterLike = { segment(input: string): Iterable<{ segment: string }> };
+type IntlSegmenterCtor = new (locale: string, options: { granularity: 'grapheme' }) => GraphemeSegmenterLike;
+const intlSegmenterCtor: IntlSegmenterCtor | undefined =
+  typeof Intl !== 'undefined' ? (Intl as { Segmenter?: IntlSegmenterCtor }).Segmenter : undefined;
+const sharedGraphemeSegmenter: GraphemeSegmenterLike | null =
+  typeof intlSegmenterCtor === 'function'
+    ? new intlSegmenterCtor('en', { granularity: 'grapheme' })
+    : null;
+
 /**
- * Truncate text to fit within `maxCodeUnits`, preserving valid UTF-16 surrogate
- * pairs and optionally appending `ellipsis` within the same budget.
+ * Split sanitized text into grapheme clusters so Emoji ZWJ sequences,
+ * skin-tone modifiers, flags, keycaps, combining marks, and surrogate pairs stay intact.
+ */
+export function segmentGraphemes(text: string): string[] {
+  const clean = stripLoneSurrogates(text);
+  if (!clean) return [];
+  if (sharedGraphemeSegmenter) {
+    const out: string[] = [];
+    for (const part of sharedGraphemeSegmenter.segment(clean)) {
+      if (part.segment) out.push(part.segment);
+    }
+    return out;
+  }
+  return Array.from(clean);
+}
+
+/**
+ * Truncate text to fit within `maxCodeUnits` at a complete grapheme cluster boundary,
+ * preserving Emoji ZWJ/flag/combining sequences and appending `ellipsis` within budget.
  */
 export function truncateUnicodeSafe(text: string, maxCodeUnits: number, ellipsis = ''): string {
   const clean = stripLoneSurrogates(text);
@@ -102,8 +128,12 @@ export function truncateUnicodeSafe(text: string, maxCodeUnits: number, ellipsis
     return sliceUnicodeSafe(suffix, maxCodeUnits);
   }
   const budget = maxCodeUnits - suffix.length;
-  const prefix = sliceUnicodeSafe(clean, budget).trimEnd();
-  return `${prefix}${suffix}`;
+  let prefix = '';
+  for (const g of segmentGraphemes(clean)) {
+    if (prefix.length + g.length > budget) break;
+    prefix += g;
+  }
+  return `${prefix.trimEnd()}${suffix}`;
 }
 
 export const GLOBAL_VOICE_ACTIVE_SESSION_STATES = [

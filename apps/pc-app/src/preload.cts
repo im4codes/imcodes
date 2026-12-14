@@ -365,6 +365,7 @@ if (isHttpContext) {
   contextBridge.exposeInMainWorld('imcodesPcDeepLink', deepLinkBridge);
   contextBridge.exposeInMainWorld('__IMCODES_PC_APP__', Object.freeze({
     platform: process.platform,
+    statusTickerSupported: process.platform === 'darwin' || process.platform === 'win32',
     isElectron: true,
     ...(rawAppVersion ? { appVersion: rawAppVersion } : {}),
     voice: voiceBridge,

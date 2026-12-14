@@ -244,6 +244,7 @@ export interface PcAppShortcutsBridge {
 
 export interface PcAppBridge {
   platform?: string;
+  statusTickerSupported?: boolean;
   isElectron?: boolean;
   appVersion?: string;
   downloads?: PcAppDownloadsBridge;
@@ -337,6 +338,21 @@ export function getPcAppBridge(env: NativePlatformEnvironment = readNativePlatfo
  */
 export function isPcAppDesktop(env: NativePlatformEnvironment = readNativePlatformEnvironment()): boolean {
   return getPcAppBridge(env) !== null;
+}
+
+/**
+ * Returns true ONLY when the PC App desktop host supports the native desktop
+ * task status ticker (`darwin` menu bar Tray or `win32` floating status pill).
+ * Linux and legacy/capability-less bridges keep only standard Global Voice sync.
+ */
+export function isPcAppStatusTickerSupported(
+  env: NativePlatformEnvironment = readNativePlatformEnvironment(),
+): boolean {
+  const bridge = getPcAppBridge(env);
+  if (!bridge) return false;
+  if (bridge.statusTickerSupported === true) return true;
+  if (bridge.statusTickerSupported === false) return false;
+  return bridge.platform === 'darwin' || bridge.platform === 'win32';
 }
 
 /**

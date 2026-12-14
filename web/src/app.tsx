@@ -697,7 +697,7 @@ import {
   getPcAppBridge,
   isConstrainedMobileRuntime,
   isNativeMacDesktop,
-  isPcAppDesktop,
+  isPcAppStatusTickerSupported,
   shouldUseIosMacTextScale,
   type PcAppWebBundleStatus,
 } from './native-platform.js';
@@ -1976,6 +1976,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     setPinchHintUsed(true);
   }, []);
   const [globalTaskSnapshot, setGlobalTaskSnapshot] = useState<{
+    allTasks: GlobalTaskSummaryRow[];
     activeTasks: GlobalTaskSummaryRow[];
     brains: GlobalTaskBrainSummary[];
     servers: GlobalTaskServerSummary[];
@@ -1984,6 +1985,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   }>(() => {
     const initial = globalTaskModeStore.getState();
     return {
+      allTasks: initial.tasks,
       activeTasks: initial.tasks.filter((t) => !t.isTerminal),
       brains: initial.brains,
       servers: initial.servers,
@@ -2010,6 +2012,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       prevLatestBrainTexts = state.latestBrainTexts;
       prevStats = state.stats;
       setGlobalTaskSnapshot({
+        allTasks: state.tasks,
         activeTasks: state.tasks.filter((t) => !t.isTerminal),
         brains: state.brains,
         servers: state.servers,
@@ -13079,6 +13082,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     clearTaskModeOpenPersistence();
     clearGlobalTaskModeSessionState();
     setGlobalTaskSnapshot({
+      allTasks: [],
       activeTasks: [],
       brains: [],
       servers: [],
@@ -17339,7 +17343,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   pcVoiceResolveRef.current = () => resolveGlobalVoiceActiveTarget(sharedPcVoiceTargetParams);
   pcStatusPayloadResolveRef.current = () => resolvePcAppDesktopStatusPayload({
     ...sharedPcVoiceTargetParams,
-    globalTasks: activeGlobalTasks,
+    userId: auth?.userId ?? null,
+    globalTasks: globalTaskSnapshot.allTasks,
     localSnapshot: typeof window !== 'undefined'
       ? ((window as Window & { __imcodesTaskPairSnapshot?: TaskPairConsoleSnapshotDetail }).__imcodesTaskPairSnapshot ?? null)
       : null,
@@ -17368,7 +17373,11 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   const syncPcVoiceTarget = useCallback((forceImmediate: boolean) => {
     const voiceBridge = getPcAppBridge()?.voice;
     if (!voiceBridge?.setActiveTarget) return;
-    const nextPayload = pcStatusPayloadResolveRef.current();
+    const statusTickerSupported = isPcAppStatusTickerSupported();
+    const resolvePayload = (): PcAppActiveTargetIpcPayload => (
+      statusTickerSupported ? pcStatusPayloadResolveRef.current() : pcVoiceResolveRef.current()
+    );
+    const nextPayload = resolvePayload();
     const nextKey = nextPayload ? JSON.stringify(nextPayload) : 'null';
     if (nextKey === lastPcVoicePushKeyRef.current) return;
     const nextIdentity = computePcStatusIdentity(nextPayload);
@@ -17379,7 +17388,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         clearTimeout(pcVoiceThrottleTimerRef.current);
         pcVoiceThrottleTimerRef.current = null;
       }
-      const latestPayload = pcStatusPayloadResolveRef.current();
+      const latestPayload = resolvePayload();
       const latestKey = latestPayload ? JSON.stringify(latestPayload) : 'null';
       if (latestKey === lastPcVoicePushKeyRef.current) return;
       const latestIdentity = computePcStatusIdentity(latestPayload);
@@ -17399,7 +17408,26 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   }, []);
 
   useEffect(() => {
-    if (!getPcAppBridge()?.voice?.setActiveTarget) return;
+    if (typeof window === 'undefined') return;
+    const win = window as Window & { __imcodesTaskPairSnapshot?: TaskPairConsoleSnapshotDetail };
+    const snap = win.__imcodesTaskPairSnapshot;
+    if (!snap) return;
+    const snapServerId = typeof snap.serverId === 'string' ? snap.serverId.trim() : '';
+    const snapAuthScope = typeof snap.authorityScopeKey === 'string' ? snap.authorityScopeKey.trim() : '';
+    const currentUserId = typeof auth?.userId === 'string' ? auth.userId.trim() : '';
+    const currentServerId = typeof selectedServerId === 'string' ? selectedServerId.trim() : '';
+    if (
+      !currentUserId
+      || !currentServerId
+      || (snapServerId && snapServerId !== currentServerId)
+      || (snapAuthScope && !snapAuthScope.startsWith(`${currentUserId}\u0000`))
+    ) {
+      win.__imcodesTaskPairSnapshot = undefined;
+    }
+  }, [auth?.userId, selectedServerId]);
+
+  useEffect(() => {
+    if (!getPcAppBridge()?.voice?.setActiveTarget || !isPcAppStatusTickerSupported()) return;
     const onSupervisionTaskPairs = () => {
       syncPcVoiceTarget(true);
     };
@@ -17423,7 +17451,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   useEffect(() => {
     syncPcVoiceTarget(false);
   }, [
-    activeGlobalTasks,
+    globalTaskSnapshot.allTasks,
     activeSession,
     auth,
     closedQuestions,
@@ -17699,10 +17727,11 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     setGlobalTaskModeAuthScope(scope);
   }, [auth]);
   useEffect(() => {
-    if (!auth || (!hasNativeProPlugin() && !isPcAppDesktop())) return;
+    if (!auth || (!hasNativeProPlugin() && !isPcAppStatusTickerSupported())) return;
     const releaseStream = globalTaskModeStore.acquire();
     const current = globalTaskModeStore.getState();
     setGlobalTaskSnapshot({
+      allTasks: current.tasks,
       activeTasks: current.tasks.filter((t) => !t.isTerminal),
       brains: current.brains,
       servers: current.servers,
