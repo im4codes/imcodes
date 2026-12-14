@@ -14,6 +14,7 @@ import {
   findTrailingAskQuestionWithBoundary,
   mergeAskPlaceholderToolCalls,
   readUserMessageAskToolUseId,
+  type AskToolBoundary,
   type TrailingAskQuestion,
 } from '../find-pending-question.js';
 import type { TimelineEvent } from '../ws-client.js';
@@ -62,6 +63,7 @@ export interface TimelineHistorySignals {
   readonly trailingAskEvent: TimelineEvent | null;
   readonly trailingAskStopIndex: number;
   readonly askLifecycleEntries: ReadonlyArray<{ readonly index: number; readonly event: TimelineEvent }>;
+  readonly toolBoundaries: readonly AskToolBoundary[];
   readonly pendingAsyncAskEntries: ReadonlyArray<{ readonly index: number; readonly event: TimelineEvent }>;
   readonly lastVisibleTs: number;
   readonly lastVisibleIndex: number;
@@ -234,12 +236,19 @@ function isAskLifecycleCandidate(event: TimelineEvent): boolean {
 
 function derivePendingAsyncAskEntries(
   entries: ReadonlyArray<{ readonly index: number; readonly event: TimelineEvent }>,
+  toolBoundaries: readonly AskToolBoundary[],
 ): Array<{ index: number; event: TimelineEvent }> {
   if (entries.length === 0) return [];
-  const mergedEvents = mergeAskPlaceholderToolCalls(entries.map((entry) => entry.event));
+  const mergedEvents = mergeAskPlaceholderToolCalls(
+    entries.map((entry) => entry.event),
+    {
+      originalIndices: entries.map((entry) => entry.index),
+      toolBoundaries,
+    },
+  );
   const pending = findPendingAsyncQuestions(
     mergedEvents,
-    { includeExpiredAndSuppressed: true },
+    { includeExpiredAndSuppressed: true, skipPlaceholderMerge: true },
   );
   if (pending.length === 0) return [];
   const resolved: Array<{ index: number; event: TimelineEvent }> = [];
@@ -289,6 +298,13 @@ function resolveCanonicalTrailingAskEntry(
   return { event: fallbackEvent, index: fallbackIndex };
 }
 
+function extractAskToolBoundary(event: TimelineEvent, index: number): AskToolBoundary | null {
+  if (event.hidden) return null;
+  if (event.type === 'tool.call') return { index, kind: 'call' };
+  if (event.type === 'tool.result') return { index, kind: 'result' };
+  return null;
+}
+
 function buildFullTimelineHistorySignals(
   sessionId: string | null | undefined,
   events: readonly TimelineEvent[],
@@ -304,6 +320,7 @@ function buildFullTimelineHistorySignals(
   const taskPairEvents: TimelineEvent[] = [];
   const todoCandidateEvents: TimelineEvent[] = [];
   const askLifecycleEntries: Array<{ index: number; event: TimelineEvent }> = [];
+  const toolBoundaries: AskToolBoundary[] = [];
   let assignmentsMap: Map<string, LiveAssignmentStatus> | null = null;
   let hasAnyToolEvent = false;
   let latestToolOrFileTs = 0;
@@ -316,6 +333,10 @@ function buildFullTimelineHistorySignals(
     const event = events[i];
     if (isAskLifecycleCandidate(event)) {
       askLifecycleEntries.push({ index: i, event });
+    }
+    const toolBoundary = extractAskToolBoundary(event, i);
+    if (toolBoundary) {
+      toolBoundaries.push(toolBoundary);
     }
     if (!hasAnyToolEvent && TIMELINE_TOOL_LIKE_EVENT_TYPES.has(event.type)) {
       hasAnyToolEvent = true;
@@ -354,7 +375,7 @@ function buildFullTimelineHistorySignals(
     }
   }
 
-  const askScan = findTrailingAskQuestionWithBoundary(events);
+  const askScan = findTrailingAskQuestionWithBoundary(events, 0, { skipAsyncFallbackMcpCalls: true });
   const rawTrailingAskEvent = askScan.question && askScan.stopIndex >= 0
     ? events[askScan.stopIndex] ?? null
     : null;
@@ -362,7 +383,7 @@ function buildFullTimelineHistorySignals(
     ? resolveCanonicalTrailingAskEntry(askLifecycleEntries, askScan.question, rawTrailingAskEvent, askScan.stopIndex)
     : { event: null, index: -1 };
   const trailingAskEvent = canonicalTrailing.event;
-  const pendingAsyncAskEntries = derivePendingAsyncAskEntries(askLifecycleEntries);
+  const pendingAsyncAskEntries = derivePendingAsyncAskEntries(askLifecycleEntries, toolBoundaries);
   return {
     sessionId,
     events,
@@ -384,6 +405,7 @@ function buildFullTimelineHistorySignals(
     trailingAskEvent,
     trailingAskStopIndex: askScan.stopIndex,
     askLifecycleEntries,
+    toolBoundaries,
     pendingAsyncAskEntries,
     lastVisibleTs,
     lastVisibleIndex,
@@ -434,6 +456,11 @@ export function evaluateTimelineHistorySignals(
   if (askLifecycleMutated) {
     askLifecycleEntriesCopy = prev.askLifecycleEntries.filter((entry) => entry.index < tailStart);
   }
+  let toolBoundariesCopy: AskToolBoundary[] | null = null;
+  let toolBoundariesMutated = prev.toolBoundaries.some((boundary) => boundary.index >= tailStart);
+  if (toolBoundariesMutated) {
+    toolBoundariesCopy = prev.toolBoundaries.filter((boundary) => boundary.index < tailStart);
+  }
   let assignmentsCopy: Map<string, LiveAssignmentStatus> | null = null;
   let assignmentChanged = false;
   let hasAnyToolEvent = prev.hasAnyToolEvent;
@@ -451,6 +478,14 @@ export function evaluateTimelineHistorySignals(
         askLifecycleEntriesCopy = prev.askLifecycleEntries.filter((entry) => entry.index < tailStart);
       }
       askLifecycleEntriesCopy.push({ index: i, event });
+    }
+    const toolBoundary = extractAskToolBoundary(event, i);
+    if (toolBoundary) {
+      toolBoundariesMutated = true;
+      if (!toolBoundariesCopy) {
+        toolBoundariesCopy = prev.toolBoundaries.filter((boundary) => boundary.index < tailStart);
+      }
+      toolBoundariesCopy.push(toolBoundary);
     }
     if (!hasAnyToolEvent && TIMELINE_TOOL_LIKE_EVENT_TYPES.has(event.type)) {
       hasAnyToolEvent = true;
@@ -520,14 +555,15 @@ export function evaluateTimelineHistorySignals(
   }
 
   const askScan = prev.trailingAskQuestion === null
-    ? findTrailingAskQuestionWithBoundary(events, tailStart)
-    : findTrailingAskQuestionWithBoundary(events, Math.max(0, prev.trailingAskStopIndex));
+    ? findTrailingAskQuestionWithBoundary(events, tailStart, { skipAsyncFallbackMcpCalls: true })
+    : findTrailingAskQuestionWithBoundary(events, Math.max(0, prev.trailingAskStopIndex), { skipAsyncFallbackMcpCalls: true });
   const trailingAskStopIndex = askScan.stopIndex >= 0
     ? askScan.stopIndex
     : (prev.trailingAskQuestion === null ? prev.trailingAskStopIndex : -1);
   const askLifecycleEntries = askLifecycleEntriesCopy ?? prev.askLifecycleEntries;
-  const pendingAsyncAskEntries = askLifecycleMutated
-    ? derivePendingAsyncAskEntries(askLifecycleEntries)
+  const toolBoundaries = toolBoundariesCopy ?? prev.toolBoundaries;
+  const pendingAsyncAskEntries = askLifecycleMutated || toolBoundariesMutated
+    ? derivePendingAsyncAskEntries(askLifecycleEntries, toolBoundaries)
     : prev.pendingAsyncAskEntries;
   const rawTrailingAskEvent = !askScan.question || askScan.stopIndex < 0
     ? null
@@ -567,6 +603,7 @@ export function evaluateTimelineHistorySignals(
     trailingAskEvent,
     trailingAskStopIndex,
     askLifecycleEntries,
+    toolBoundaries,
     pendingAsyncAskEntries,
     lastVisibleTs,
     lastVisibleIndex,

@@ -2633,4 +2633,195 @@ describe('ask.question timeline card option clickability & indicators', () => {
     expect(container.querySelector('[data-testid="chat-pending-ask-dock"]')).toBeNull();
     expect(container.querySelector('.chat-view [data-event-id="tc-merged-detail-call"]')?.getAttribute('data-ask-state')).toBe('unanswered');
   });
+
+  it('keeps blocking ask docked when trailing raw or canonical MCP async ask appears after it and gets answered', () => {
+    const sessionId = 'deck_sub_blocking_plus_raw_mcp';
+    const serverId = 'srv-blocking-raw-mcp';
+    const t0 = 1_700_000_700_000;
+
+    const blockingB: TimelineEvent = {
+      ...makeAskEvent(
+        'ask-blocking-b',
+        [{ question: 'Confirm blocking deployment B?', options: [{ label: 'Deploy' }, { label: 'Hold' }] }],
+        'tu-blocking-b',
+        t0,
+      ),
+      sessionId,
+      seq: 1,
+    };
+    const rawMcpA: TimelineEvent = {
+      eventId: 'tc-raw-mcp-a',
+      sessionId,
+      ts: t0 + 1000,
+      seq: 2,
+      type: 'tool.call',
+      source: 'daemon',
+      confidence: 'high',
+      payload: {
+        tool: 'Run mcp_imcodes-memory_ask_user',
+        toolUseId: 'call_raw_mcp_a',
+        callId: 'call_raw_mcp_a',
+        input: {
+          questions: [{ question: 'Non-blocking MCP A?', options: [{ label: 'Yes' }, { label: 'No' }] }],
+        },
+      },
+    };
+    const canonicalMcpA: TimelineEvent = {
+      eventId: 'ask-canonical-mcp-a',
+      sessionId,
+      ts: t0 + 1100,
+      seq: 3,
+      type: 'ask.question',
+      source: 'daemon',
+      confidence: 'high',
+      payload: {
+        toolUseId: 'call_raw_mcp_a',
+        mcpAskUser: true,
+        nonBlocking: true,
+        questions: [{ question: 'Non-blocking MCP A?', options: [{ label: 'Yes' }, { label: 'No' }] }],
+      },
+    };
+    const receiptA: TimelineEvent = {
+      eventId: 'u-receipt-mcp-a',
+      sessionId,
+      ts: t0 + 2000,
+      seq: 4,
+      type: 'user.message',
+      source: 'user',
+      confidence: 'high',
+      payload: { text: 'Yes', askToolUseId: 'call_raw_mcp_a' },
+    };
+    const receiptB: TimelineEvent = {
+      eventId: 'u-receipt-blocking-b',
+      sessionId,
+      ts: t0 + 3000,
+      seq: 5,
+      type: 'user.message',
+      source: 'user',
+      confidence: 'high',
+      payload: { text: 'Deploy', askToolUseId: 'tu-blocking-b' },
+    };
+
+    const renderPane = (events: TimelineEvent[]) => (
+      <ChatView events={events} sessionId={sessionId} serverId={serverId} loading={false} onAskAnswer={vi.fn(() => true)} />
+    );
+
+    // Case 1: B + raw MCP A both docked; incremental answer to A keeps B uniquely docked
+    const initialRawOnly = markTimelineHistoryReset([blockingB, rawMcpA]);
+    const { container, rerender } = render(renderPane(initialRawOnly));
+    expect(container.querySelectorAll('.chat-main > [data-testid="chat-pending-ask-dock"] .ask-question-timeline-card')).toHaveLength(2);
+    expect(container.querySelector('[data-testid="chat-pending-ask-dock"] [data-event-id="ask-blocking-b"]')).not.toBeNull();
+    expect(container.querySelector('[data-testid="chat-pending-ask-dock"] [data-event-id="tc-raw-mcp-a"]')).not.toBeNull();
+
+    const afterRawReceipt = markTimelineTailUpdate(initialRawOnly, [blockingB, rawMcpA, receiptA], initialRawOnly.length);
+    rerender(renderPane(afterRawReceipt));
+    const dockAfterRawReceipt = container.querySelector('.chat-main > [data-testid="chat-pending-ask-dock"]') as HTMLElement;
+    expect(dockAfterRawReceipt).not.toBeNull();
+    expect(dockAfterRawReceipt.querySelectorAll('.ask-question-timeline-card')).toHaveLength(1);
+    expect(dockAfterRawReceipt.querySelector('[data-event-id="ask-blocking-b"]')).not.toBeNull();
+    expect(container.querySelector('.chat-view [data-event-id="tc-raw-mcp-a"]')?.getAttribute('data-ask-state')).toBe('answered');
+
+    // Case 2: B + raw MCP A + canonical A, plus cold recovery after A's receipt, keeps B docked until B settles
+    const coldWithCanonical = markTimelineHistoryReset([blockingB, rawMcpA, canonicalMcpA, receiptA]);
+    rerender(renderPane(coldWithCanonical));
+    const dockCold = container.querySelector('.chat-main > [data-testid="chat-pending-ask-dock"]') as HTMLElement;
+    expect(dockCold).not.toBeNull();
+    expect(dockCold.querySelectorAll('.ask-question-timeline-card')).toHaveLength(1);
+    expect(dockCold.querySelector('[data-event-id="ask-blocking-b"]')).not.toBeNull();
+
+    // Case 3: Settling B clears the dock completely
+    const afterReceiptB = markTimelineTailUpdate(coldWithCanonical, [...coldWithCanonical, receiptB], coldWithCanonical.length);
+    rerender(renderPane(afterReceiptB));
+    expect(container.querySelector('[data-testid="chat-pending-ask-dock"]')).toBeNull();
+  });
+
+  it('prevents intervening tool.call + unidentified error tool.result from falsely closing docked MCP ask across short and >500-event histories', () => {
+    const sessionId = 'deck_sub_intervening_tool_err';
+    const serverId = 'srv-intervening-tool-err';
+    const t0 = 1_700_000_800_000;
+
+    const rawMcpA: TimelineEvent = {
+      eventId: 'tc-mcp-survives-read-err',
+      sessionId,
+      ts: t0,
+      seq: 1,
+      type: 'tool.call',
+      source: 'daemon',
+      confidence: 'high',
+      payload: {
+        tool: 'Run mcp_imcodes-memory_ask_user',
+        toolUseId: 'call_survives_read_err',
+        callId: 'call_survives_read_err',
+        input: {
+          questions: [{ question: 'Survive later read_file error?', options: [{ label: 'Stay' }, { label: 'Leave' }] }],
+        },
+      },
+    };
+    const readFileCall: TimelineEvent = {
+      eventId: 'tc-read-file-between',
+      sessionId,
+      ts: t0 + 1000,
+      seq: 2,
+      type: 'tool.call',
+      source: 'daemon',
+      confidence: 'high',
+      payload: { tool: 'read_file', toolUseId: 'call_read_between', input: { path: '/tmp/missing.ts' } },
+    };
+    const readFileUnidentifiedErr: TimelineEvent = {
+      eventId: 'tr-read-file-err',
+      sessionId,
+      ts: t0 + 1500,
+      seq: 3,
+      type: 'tool.result',
+      source: 'daemon',
+      confidence: 'high',
+      payload: { tool: 'read_file', error: 'read failed' },
+    };
+    const fillerEvents: TimelineEvent[] = Array.from({ length: 500 }, (_, i) => ({
+      eventId: `filler-err-${i}`,
+      sessionId,
+      ts: t0 + 2000 + i * 10,
+      seq: 4 + i,
+      type: i % 2 === 0 ? 'user.message' : 'assistant.text',
+      source: i % 2 === 0 ? 'user' : 'daemon',
+      confidence: 'high',
+      payload: { text: `Message ${i}` },
+    }));
+
+    const renderPane = (events: TimelineEvent[]) => (
+      <ChatView events={events} sessionId={sessionId} serverId={serverId} loading={false} onAskAnswer={vi.fn(() => true)} />
+    );
+
+    // 1. Short history incremental append of read_file + unidentified error keeps raw MCP A docked
+    const shortStart = markTimelineHistoryReset([rawMcpA]);
+    const { container, rerender } = render(renderPane(shortStart));
+    expect(container.querySelector('[data-testid="chat-pending-ask-dock"] [data-event-id="tc-mcp-survives-read-err"]')).not.toBeNull();
+
+    const shortWithReadErr = markTimelineTailUpdate(shortStart, [rawMcpA, readFileCall, readFileUnidentifiedErr], shortStart.length);
+    rerender(renderPane(shortWithReadErr));
+    const dockedShort = container.querySelector('.chat-main > [data-testid="chat-pending-ask-dock"] [data-event-id="tc-mcp-survives-read-err"]') as HTMLElement;
+    expect(dockedShort).not.toBeNull();
+    expect(dockedShort.getAttribute('data-ask-state')).toBe('pending');
+
+    // 2. Cold >500-event recovery with raw MCP A + read_file + unidentified error also keeps A docked
+    const longWithReadErr = markTimelineHistoryReset([rawMcpA, readFileCall, readFileUnidentifiedErr, ...fillerEvents]);
+    rerender(renderPane(longWithReadErr));
+    const dockedLong = container.querySelector('.chat-main > [data-testid="chat-pending-ask-dock"] [data-event-id="tc-mcp-survives-read-err"]') as HTMLElement;
+    expect(dockedLong).not.toBeNull();
+    expect(dockedLong.getAttribute('data-ask-state')).toBe('pending');
+
+    // 3. Positive control: immediate unidentified error on the ask call itself still marks it failed and keeps dock closed
+    const immediateAskErr: TimelineEvent = {
+      eventId: 'tr-immediate-ask-err',
+      sessionId,
+      ts: t0 + 500,
+      seq: 2,
+      type: 'tool.result',
+      source: 'daemon',
+      confidence: 'high',
+      payload: { error: 'validation_failed' },
+    };
+    rerender(renderPane(markTimelineHistoryReset([rawMcpA, immediateAskErr])));
+    expect(container.querySelector('[data-testid="chat-pending-ask-dock"]')).toBeNull();
+  });
 });

@@ -5,6 +5,7 @@ import {
   isAskQuestionToolCallPayload,
   isAsyncFallbackMcpAskToolCallEvent,
   isFailedToolResultPayload,
+  isMcpAskUserToolCallPayloadIdentity,
   isMcpSurfacedAskResultPayload,
   isPotentialAskQuestionToolCallPayload,
   normalizeAskQuestionsPayload,
@@ -26,11 +27,15 @@ export interface FindPendingAsyncQuestionsOptions {
   nowMs?: number;
   /** Keep push-suppressed and turn/age-expired prompts active (for persistent inline ChatView bottom docking until answered or inline-dismissed). */
   includeExpiredAndSuppressed?: boolean;
+  /** Skip running `mergeAskPlaceholderToolCalls` internally when caller already merged with original boundaries. */
+  skipPlaceholderMerge?: boolean;
 }
 
 export interface TrailingAskQuestionOptions {
   /** Exclude events flagged with `suppressPush` (for modal recovery only; inline ChatView stays interactive). */
   excludePushSuppressed?: boolean;
+  /** Skip async MCP `ask_user` fallback `tool.call` events (handled separately by `findPendingAsyncQuestions`). */
+  skipAsyncFallbackMcpCalls?: boolean;
 }
 
 export function isAskQuestionPushSuppressed(event: MinimalEvent): boolean {
@@ -109,9 +114,16 @@ export function findTrailingAskQuestionWithBoundary(
   const trailingAssistantTextTs: number[] = [];
   let trailingUnattributedUserTs: number | null = null;
   let sawIdleBeforeTrailingUser = false;
+  const skipAsyncFallbackMcpCalls = options?.skipAsyncFallbackMcpCalls === true;
   for (let i = events.length - 1; i >= floor; i--) {
     const event = events[i];
-    if (event.hidden || isNonBlockingAskQuestion(event)) continue;
+    if (
+      event.hidden
+      || isNonBlockingAskQuestion(event)
+      || (skipAsyncFallbackMcpCalls && event.type === 'tool.call' && isMcpAskUserToolCallPayloadIdentity(event.payload))
+    ) {
+      continue;
+    }
     if (
       event.type === 'session.state'
       && typeof event.payload?.state === 'string'
@@ -256,12 +268,42 @@ function hasAskDetailInputOrRaw(detail: unknown): boolean {
   return record.input !== undefined || record.raw !== undefined;
 }
 
+export interface AskToolBoundary {
+  readonly index: number;
+  readonly kind: 'call' | 'result';
+}
+
+export interface MergeAskPlaceholderOptions {
+  /** Original timeline indices parallel to `events` when `events` is a compressed slice. */
+  originalIndices?: readonly number[];
+  /** Sorted non-hidden `tool.call` / `tool.result` boundaries in the original timeline. */
+  toolBoundaries?: readonly AskToolBoundary[];
+}
+
+function hasToolBoundaryStrictlyBetween(
+  boundaries: readonly AskToolBoundary[],
+  startIndex: number,
+  endIndex: number,
+): boolean {
+  let lo = 0;
+  let hi = boundaries.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (boundaries[mid]!.index <= startIndex) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo < boundaries.length && boundaries[lo]!.index < endIndex;
+}
+
 /**
  * Pair unmerged potential ask `tool.call` placeholders with matching `tool.result`
  * events carrying `detail.input`/`detail.raw` or error state so full-history
  * pending and answer resolution matches `ChatView` merged rendering.
  */
-export function mergeAskPlaceholderToolCalls<T extends MinimalEvent>(events: readonly T[]): T[] {
+export function mergeAskPlaceholderToolCalls<T extends MinimalEvent>(
+  events: readonly T[],
+  options?: MergeAskPlaceholderOptions,
+): T[] {
   let hasPotentialCall = false;
   for (let i = 0; i < events.length; i += 1) {
     const ev = events[i];
@@ -272,6 +314,8 @@ export function mergeAskPlaceholderToolCalls<T extends MinimalEvent>(events: rea
   }
   if (!hasPotentialCall) return events as T[];
 
+  const originalIndices = options?.originalIndices;
+  const toolBoundaries = options?.toolBoundaries;
   const resultsById = new Map<string, number[]>();
   for (let i = 0; i < events.length; i += 1) {
     const ev = events[i];
@@ -303,9 +347,15 @@ export function mergeAskPlaceholderToolCalls<T extends MinimalEvent>(events: rea
       }
     }
     if (resultIdx === -1) {
-      for (let j = i + 1; j <= Math.min(i + 10, events.length - 1); j += 1) {
+      const origI = originalIndices ? originalIndices[i]! : i;
+      for (let j = i + 1; j < events.length; j += 1) {
         const candidate = events[j];
         if (candidate.hidden) continue;
+        const origJ = originalIndices ? originalIndices[j]! : j;
+        if (origJ - origI > 10) break;
+        if (toolBoundaries && hasToolBoundaryStrictlyBetween(toolBoundaries, origI, origJ)) {
+          break;
+        }
         if (candidate.type === 'tool.result') {
           if (extractToolResultIdentity(candidate.payload)) break;
           resultIdx = j;
@@ -338,7 +388,7 @@ export function findPendingAsyncQuestions(
   events: readonly MinimalEvent[],
   options?: FindPendingAsyncQuestionsOptions,
 ): TrailingAskQuestion[] {
-  const sourceEvents = mergeAskPlaceholderToolCalls(events);
+  const sourceEvents = options?.skipPlaceholderMerge ? events : mergeAskPlaceholderToolCalls(events);
   const seen = new Set<string>();
   const pending: TrailingAskQuestion[] = [];
   const includeExpiredAndSuppressed = options?.includeExpiredAndSuppressed === true;

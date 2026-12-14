@@ -567,6 +567,15 @@ export function isAskQuestionToolCallPayload(
   return resolveAskQuestionToolCallPayload(payload, fallbackText) !== null;
 }
 
+export function isMcpAskUserToolCallPayloadIdentity(
+  payload: Record<string, unknown> | undefined,
+  fallbackText?: string,
+): boolean {
+  if (!payload || typeof payload !== 'object') return false;
+  if (isMcpAskUserToolName(payload.tool)) return true;
+  return resolveAskQuestionToolCallPayload(payload, fallbackText)?.isMcpAskUser === true;
+}
+
 export function isMcpAskUserToolCallPayload(
   payload: Record<string, unknown> | undefined,
   fallbackText?: string,

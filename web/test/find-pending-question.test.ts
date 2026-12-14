@@ -16,6 +16,7 @@ import {
   isAskQuestionPushSuppressed,
   isInteractiveNonBlockingAskEvent,
   isStaleLiveAskQuestionEvent,
+  mergeAskPlaceholderToolCalls,
   resolveAskQuestionAnswerMap,
 } from '../src/find-pending-question.js';
 
@@ -1386,5 +1387,180 @@ describe('resolveAskQuestionAnswerMap', () => {
       ),
     ).toEqual([]);
     expect(resolveAskQuestionAnswerMap([placeholderCall, placeholderRes, receiptPlaceholder]).get('tc-merged-detail-call')).toBe('One');
+  });
+
+  it('skips async MCP raw and canonical fallback calls when scanning for trailing blocking ask while preserving legacy default', () => {
+    const blockingB = ask({
+      toolUseId: 'tu-blocking-b',
+      questions: [{ question: 'Approve blocking step B?', options: [{ label: 'Proceed' }, { label: 'Abort' }] }],
+    });
+    const rawMcpA = {
+      eventId: 'tc-raw-mcp-a',
+      type: 'tool.call',
+      ts: 1_700_000_005_000,
+      payload: {
+        tool: 'Run mcp_imcodes-memory_ask_user',
+        toolUseId: 'call_mcp_async_a',
+        callId: 'call_mcp_async_a',
+        input: {
+          questions: [{ question: 'Pick async option A?', options: [{ label: 'Yes' }, { label: 'No' }] }],
+        },
+      },
+    };
+    const canonicalMcpA = {
+      eventId: 'ask-canonical-mcp-a',
+      type: 'ask.question',
+      ts: 1_700_000_005_100,
+      payload: {
+        toolUseId: 'call_mcp_async_a',
+        mcpAskUser: true,
+        nonBlocking: true,
+        questions: [{ question: 'Pick async option A?', options: [{ label: 'Yes' }, { label: 'No' }] }],
+      },
+    };
+    const receiptA = {
+      eventId: 'u-receipt-a',
+      type: 'user.message',
+      ts: 1_700_000_006_000,
+      payload: { text: 'Yes', askToolUseId: 'call_mcp_async_a' },
+    };
+
+    // Legacy default keeps returning standalone raw MCP call when option is omitted (modal compat)
+    expect(findTrailingAskQuestion([rawMcpA])?.toolUseId).toBe('call_mcp_async_a');
+
+    // Dock trailing scan skips raw MCP A (both raw-only and raw+canonical) and preserves blocking B
+    expect(
+      findTrailingAskQuestionWithBoundary([blockingB, rawMcpA], 0, { skipAsyncFallbackMcpCalls: true }).question?.toolUseId,
+    ).toBe('tu-blocking-b');
+    expect(
+      findTrailingAskQuestionWithBoundary([blockingB, rawMcpA, canonicalMcpA], 0, { skipAsyncFallbackMcpCalls: true }).question?.toolUseId,
+    ).toBe('tu-blocking-b');
+
+    // Answering async A leaves blocking B intact even if A's receipt appears after A & B
+    expect(
+      findTrailingAskQuestionWithBoundary([blockingB, rawMcpA, receiptA], 0, { skipAsyncFallbackMcpCalls: true }).question?.toolUseId,
+    ).toBe('tu-blocking-b');
+    expect(
+      findTrailingAskQuestionWithBoundary([blockingB, rawMcpA, canonicalMcpA, receiptA], 0, { skipAsyncFallbackMcpCalls: true }).question?.toolUseId,
+    ).toBe('tu-blocking-b');
+
+    // Answering blocking B finally clears trailing blocking B
+    const receiptB = {
+      eventId: 'u-receipt-b',
+      type: 'user.message',
+      ts: 1_700_000_007_000,
+      payload: { text: 'Proceed', askToolUseId: 'tu-blocking-b' },
+    };
+    expect(
+      findTrailingAskQuestionWithBoundary([blockingB, rawMcpA, canonicalMcpA, receiptA, receiptB], 0, { skipAsyncFallbackMcpCalls: true }).question,
+    ).toBeNull();
+  });
+
+  it('respects original distance and non-ask tool boundaries in mergeAskPlaceholderToolCalls', () => {
+    const t0 = 1_700_000_000_000;
+    const rawMcpA = {
+      eventId: 'tc-raw-a',
+      type: 'tool.call',
+      ts: t0,
+      payload: {
+        tool: 'Run mcp_imcodes-memory_ask_user',
+        toolUseId: 'call_raw_a',
+        callId: 'call_raw_a',
+        input: {
+          questions: [{ question: 'Keep async A pending?', options: [{ label: 'Keep' }] }],
+        },
+      },
+    };
+    const readFileCall = {
+      eventId: 'tc-read-file',
+      type: 'tool.call',
+      ts: t0 + 1000,
+      payload: { tool: 'read_file', toolUseId: 'call_read_1', input: { path: '/tmp/foo' } },
+    };
+    const unidentifiedReadErr = {
+      eventId: 'tr-read-err',
+      type: 'tool.result',
+      ts: t0 + 1500,
+      payload: { tool: 'read_file', error: 'read failed' },
+    };
+
+    // Full history keeps A intact because read_file boundary sits between A and unidentified error
+    const mergedFull = mergeAskPlaceholderToolCalls([rawMcpA, readFileCall, unidentifiedReadErr]);
+    expect(mergedFull[0]?.payload?._toolFailed).toBeUndefined();
+    expect(findPendingAsyncQuestions(mergedFull, { includeExpiredAndSuppressed: true }).map((q) => q.toolUseId)).toEqual(['call_raw_a']);
+
+    // Compressed slice with originalIndices + toolBoundaries matches full history even when non-ask call is excluded
+    const compressedSlice = [rawMcpA, unidentifiedReadErr];
+    const mergedCompressed = mergeAskPlaceholderToolCalls(compressedSlice, {
+      originalIndices: [0, 2],
+      toolBoundaries: [
+        { index: 0, kind: 'call' },
+        { index: 1, kind: 'call' },
+        { index: 2, kind: 'result' },
+      ],
+    });
+    expect(mergedCompressed[0]?.payload?._toolFailed).toBeUndefined();
+
+    // Compressed slice with >10 original gap across assistant/user messages does NOT pair unidentified error
+    const compressedFar = mergeAskPlaceholderToolCalls(compressedSlice, {
+      originalIndices: [0, 12],
+      toolBoundaries: [
+        { index: 0, kind: 'call' },
+        { index: 12, kind: 'result' },
+      ],
+    });
+    expect(compressedFar[0]?.payload?._toolFailed).toBeUndefined();
+
+    // Positive control 1: unidentified immediate error within <=10 steps & no intervening tool boundary still fails ask placeholder
+    const immediateErrOnly = {
+      eventId: 'tr-immediate-err',
+      type: 'tool.result',
+      ts: t0 + 500,
+      payload: { error: 'validation_failed' },
+    };
+    const mergedImmediateFail = mergeAskPlaceholderToolCalls([rawMcpA, immediateErrOnly], {
+      originalIndices: [0, 1],
+      toolBoundaries: [
+        { index: 0, kind: 'call' },
+        { index: 1, kind: 'result' },
+      ],
+    });
+    expect(mergedImmediateFail[0]?.payload?._toolFailed).toBe(true);
+    expect(findPendingAsyncQuestions(mergedImmediateFail, { includeExpiredAndSuppressed: true })).toEqual([]);
+
+    // Positive control 2: explicit ID detail.input result across intervening read_file still merges
+    const placeholderNoQuestions = {
+      eventId: 'tc-no-q',
+      type: 'tool.call',
+      ts: t0 + 2000,
+      payload: {
+        tool: 'Run mcp_imcodes-memory_ask_user',
+        toolUseId: 'call_explicit_across_tool',
+        callId: 'call_explicit_across_tool',
+      },
+    };
+    const explicitDetailRes = {
+      eventId: 'tr-explicit-detail',
+      type: 'tool.result',
+      ts: t0 + 3000,
+      payload: {
+        toolUseId: 'call_explicit_across_tool',
+        detail: {
+          input: { questions: [{ question: 'Explicit across read_file?', options: [{ label: 'Yes' }] }] },
+        },
+      },
+    };
+    const mergedExplicit = mergeAskPlaceholderToolCalls([placeholderNoQuestions, explicitDetailRes], {
+      originalIndices: [0, 5],
+      toolBoundaries: [
+        { index: 0, kind: 'call' },
+        { index: 2, kind: 'call' },
+        { index: 3, kind: 'result' },
+        { index: 5, kind: 'result' },
+      ],
+    });
+    expect(findPendingAsyncQuestions(mergedExplicit, { includeExpiredAndSuppressed: true }).map((q) => q.toolUseId)).toEqual([
+      'call_explicit_across_tool',
+    ]);
   });
 });
