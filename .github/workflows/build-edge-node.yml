@@ -19,6 +19,8 @@ on:
       - 'Cargo.toml'
       - 'Cargo.lock'
       - 'scripts/build-edge-node.mjs'
+      - 'vitest.edge.config.ts'
+      - 'test/node/*.integration.test.ts'
       - '.github/workflows/build-edge-node.yml'
   pull_request:
     paths:
@@ -26,6 +28,8 @@ on:
       - 'Cargo.toml'
       - 'Cargo.lock'
       - 'scripts/build-edge-node.mjs'
+      - 'vitest.edge.config.ts'
+      - 'test/node/*.integration.test.ts'
       - '.github/workflows/build-edge-node.yml'
 
 permissions:
