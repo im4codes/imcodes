@@ -148,18 +148,13 @@ export async function handleSessionIdentityPush(cmd: Record<string, unknown>): P
           return;
         }
         if (typeof cmd.content !== 'string') return;
-        const { content, truncated } = truncateSessionIdentityForSync(cmd.content, SESSION_IDENTITY_SCOPES.PROJECT);
-        if (!content) return;
-        const contentHash = !truncated && typeof cmd.contentHash === 'string' && cmd.contentHash
-          ? cmd.contentHash
-          : createHash('sha256').update(content, 'utf8').digest('hex');
         const outcome = await applyCanonicalProjectCloudSync({
           scopeKey,
           deleted: false,
           revision: revision ?? 1,
           updatedAt: typeof cmd.updatedAt === 'number' && Number.isFinite(cmd.updatedAt) ? cmd.updatedAt : Date.now(),
-          content,
-          contentHash,
+          content: cmd.content,
+          contentHash: typeof cmd.contentHash === 'string' && cmd.contentHash ? cmd.contentHash : undefined,
         });
         if (outcome.applied) await syncSessionIdentities();
       } catch {
@@ -316,29 +311,29 @@ export async function handleSessionIdentityMigrateResponse(cmd: Record<string, u
     const originalContentHash = typeof entry.originalContentHash === 'string' && entry.originalContentHash.trim()
       ? entry.originalContentHash.trim()
       : contentHash;
-    const { content: syncedContent, truncated } = truncateSessionIdentityForSync(content, scope);
-    if (!syncedContent) continue;
-    const effectiveHash = truncated
-      ? createHash('sha256').update(syncedContent, 'utf8').digest('hex')
-      : contentHash;
     if (scope === SESSION_IDENTITY_SCOPES.PROJECT) {
       if (isLocalProjectIdentityOverrideKey(scopeKey) || !isCanonicalProjectIdentityKey(scopeKey)) continue;
-      let applied = false;
+      let confirmedApplied = false;
       await enqueueProjectPush(scopeKey, async () => {
         const outcome = await applyCanonicalProjectCloudSync({
           scopeKey,
           deleted: false,
           revision,
           updatedAt,
-          content: syncedContent,
-          contentHash: effectiveHash,
+          content,
+          contentHash,
           onlyIfAbsent: true,
         });
-        applied = outcome.applied;
+        confirmedApplied = outcome.applied && Boolean(outcome.profile);
       });
-      if (applied) confirmed.push({ scope, scopeKey, contentHash: originalContentHash });
+      if (confirmedApplied) confirmed.push({ scope, scopeKey, contentHash: originalContentHash });
       continue;
     }
+    const { content: syncedContent, truncated } = truncateSessionIdentityForSync(content, scope);
+    if (!syncedContent) continue;
+    const effectiveHash = truncated
+      ? createHash('sha256').update(syncedContent, 'utf8').digest('hex')
+      : contentHash;
     // Never clobber content this daemon already has locally (e.g. it wrote
     // its own copy between requesting and receiving this migrate response).
     const existing = await getLocalSessionIdentityProfile(scope, scopeKey);

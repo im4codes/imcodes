@@ -556,6 +556,37 @@ export async function setProjectCloudRevisionWatermark(scopeKey: string, revisio
   });
 }
 
+function sanitizeAndHashExactIdentityContent(input: {
+  rawContent: string;
+  providedHash?: string;
+  scope?: SessionIdentityScope;
+}): {
+  content: string;
+  contentHash: string;
+  strippedChanged: boolean;
+  truncated: boolean;
+} {
+  const normalizedOriginal = normalizeSessionIdentityContent(input.rawContent);
+  const stripped = normalizeSessionIdentityContent(stripProtectedCloudDocsFromUserIdentity(normalizedOriginal).stripped);
+  const strippedChanged = stripped !== normalizedOriginal;
+  if (!stripped) {
+    return { content: '', contentHash: '', strippedChanged, truncated: false };
+  }
+  const truncatedResult = input.scope
+    ? truncateSessionIdentityForSync(stripped, input.scope)
+    : { content: stripped, truncated: false };
+  const finalContent = truncatedResult.content;
+  const effectiveHash = !strippedChanged && !truncatedResult.truncated && input.providedHash
+    ? input.providedHash
+    : contentHash(finalContent);
+  return {
+    content: finalContent,
+    contentHash: effectiveHash,
+    strippedChanged,
+    truncated: truncatedResult.truncated,
+  };
+}
+
 export async function applyCanonicalProjectCloudSync(input: {
   scopeKey: string;
   deleted: boolean;
@@ -614,20 +645,31 @@ export async function applyCanonicalProjectCloudSync(input: {
         db.exec('ROLLBACK');
         return { applied: false };
       }
-      if (typeof input.content !== 'string' || !input.content) {
+      if (typeof input.content !== 'string') {
         db.exec('ROLLBACK');
         return { applied: false };
       }
-      const normalized = normalizeSessionIdentityContent(input.content);
-      const { content: truncatedContent, truncated } = truncateSessionIdentityForSync(normalized, SESSION_IDENTITY_SCOPES.PROJECT);
-      if (!truncatedContent) {
+      const sanitized = sanitizeAndHashExactIdentityContent({
+        rawContent: input.content,
+        providedHash: typeof input.contentHash === 'string' && input.contentHash ? input.contentHash : undefined,
+        scope: SESSION_IDENTITY_SCOPES.PROJECT,
+      });
+      if (!sanitized.content) {
+        if (sanitized.strippedChanged) {
+          const delRes = db.prepare(`
+            DELETE FROM session_identity_profiles WHERE scope = ? AND scope_key = ?
+          `).run(SESSION_IDENTITY_SCOPES.PROJECT, scopeKey);
+          const nextWm = watermark !== null ? Math.max(watermark, effectiveRev) : effectiveRev;
+          db.prepare(`INSERT OR REPLACE INTO session_identity_meta (key, value) VALUES (?, ?)`).run(metaKey, String(nextWm));
+          db.exec('COMMIT');
+          if (Number(delRes.changes) > 0) maybeBoundedIncrementalVacuum(db);
+          checkpointWal(db, activeDbPath ?? localSessionIdentityDbPath(), 'write');
+          return { applied: true };
+        }
         db.exec('ROLLBACK');
         return { applied: false };
       }
-      const effectiveHash = !truncated && truncatedContent === input.content && typeof input.contentHash === 'string' && input.contentHash
-        ? input.contentHash
-        : contentHash(truncatedContent);
-      if (watermark !== null && effectiveRev === watermark && existingRow?.content_hash === effectiveHash) {
+      if (watermark !== null && effectiveRev === watermark && existingRow?.content_hash === sanitized.contentHash) {
         db.exec('ROLLBACK');
         return { applied: false };
       }
@@ -640,8 +682,8 @@ export async function applyCanonicalProjectCloudSync(input: {
       `).run(
         SESSION_IDENTITY_SCOPES.PROJECT,
         scopeKey,
-        truncatedContent,
-        effectiveHash,
+        sanitized.content,
+        sanitized.contentHash,
         effectiveRev,
         updatedAt,
         source,
@@ -656,8 +698,8 @@ export async function applyCanonicalProjectCloudSync(input: {
         profile: {
           scope: SESSION_IDENTITY_SCOPES.PROJECT,
           scopeKey,
-          content: truncatedContent,
-          contentHash: effectiveHash,
+          content: sanitized.content,
+          contentHash: sanitized.contentHash,
           revision: effectiveRev,
           updatedAt,
           source,
@@ -918,9 +960,10 @@ export async function putLocalSessionIdentityProfileExact(input: {
   source: 'web' | 'mcp';
   sourceFile?: string;
 }): Promise<SessionIdentityProfile> {
-  const normalizedOriginal = normalizeSessionIdentityContent(input.content);
-  const content = stripProtectedCloudDocsFromUserIdentity(normalizedOriginal).stripped;
-  const effectiveHash = content === normalizedOriginal ? input.contentHash : contentHash(content);
+  const { content, contentHash: effectiveHash } = sanitizeAndHashExactIdentityContent({
+    rawContent: input.content,
+    providedHash: input.contentHash,
+  });
   return enqueueMutation(async () => {
     const db = getDb();
     db.prepare(`

@@ -1,16 +1,22 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { createHash } from 'node:crypto';
 import { mkdtempSync } from 'node:fs';
 import { rm } from 'node:fs/promises';
+import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
   getLocalSessionIdentityProfile,
+  localSessionIdentityDbPath,
   putLocalSessionIdentityProfile,
   putLocalSessionIdentityProfileExact,
   removeLocalSessionIdentityProfile,
   resetIdentityStoreCacheForTests,
   setSessionIdentityReportSender,
 } from '../../src/daemon/session-identity-local-store.js';
+
+const require = createRequire(import.meta.url);
+const { DatabaseSync } = require('node:sqlite') as typeof import('node:sqlite');
 import { getEffectiveSessionIdentityProfiles } from '../../src/daemon/session-identity-mcp-client.js';
 import {
   handleSessionIdentityMigrateResponse,
@@ -536,5 +542,108 @@ describe('cross-device PROJECT identity daemon sync & local override isolation',
     expect(await getLocalSessionIdentityProfile('project', overrideKey)).toMatchObject({
       content: 'preserve-local-override',
     });
+  });
+
+  it('Round4 P0 counterexample: PUSH and MIGRATE_RESPONSE strip protected CloudDocs before SQLite write, recompute stored hash, and preserve watermark on protected-only updates', async () => {
+    const pushProject = 'github.com/im4codes/strip-push';
+    const migrateProject = 'github.com/im4codes/strip-migrate';
+    const onlySecretProject = 'github.com/im4codes/strip-only-secret';
+
+    const mixedPushContent = 'plain rule push\n[CloudDoc: Salary | id=cdoc_secret] Confidential salary bands';
+    const mixedMigrateContent = 'plain rule migrate\n<imcodes-cloud-doc-context docId="cdoc_3">Secret spec</imcodes-cloud-doc-context>';
+    const rawPushHash = createHash('sha256').update(mixedPushContent, 'utf8').digest('hex');
+    const rawMigrateHash = createHash('sha256').update(mixedMigrateContent, 'utf8').digest('hex');
+    const expectedPlainPushHash = createHash('sha256').update('plain rule push', 'utf8').digest('hex');
+    const expectedPlainMigrateHash = createHash('sha256').update('plain rule migrate', 'utf8').digest('hex');
+
+    await handleSessionIdentityPush({
+      type: SESSION_IDENTITY_WS.PUSH,
+      scope: 'project',
+      scopeKey: pushProject,
+      content: mixedPushContent,
+      contentHash: rawPushHash,
+      revision: 3,
+      updatedAt: 3000,
+    });
+
+    const sentConfirm: Array<Record<string, unknown>> = [];
+    await handleSessionIdentityMigrateResponse(
+      {
+        rows: [
+          {
+            scope: 'project',
+            scopeKey: migrateProject,
+            content: mixedMigrateContent,
+            contentHash: rawMigrateHash,
+            originalContentHash: rawMigrateHash,
+            revision: 4,
+            updatedAt: 4000,
+          },
+        ],
+      },
+      { send: (msg: Record<string, unknown>) => { sentConfirm.push(msg); return true; } } as never,
+    );
+    expect(sentConfirm[0]).toEqual({
+      type: SESSION_IDENTITY_WS.MIGRATE_CONFIRM,
+      confirmed: [{ scope: 'project', scopeKey: migrateProject, contentHash: rawMigrateHash }],
+    });
+
+    // Only-protected content removes any prior copy and advances watermark so stale versions never resurrect
+    await handleSessionIdentityPush({
+      type: SESSION_IDENTITY_WS.PUSH,
+      scope: 'project',
+      scopeKey: onlySecretProject,
+      content: 'prior plain content',
+      revision: 1,
+      updatedAt: 1000,
+    });
+    await handleSessionIdentityPush({
+      type: SESSION_IDENTITY_WS.PUSH,
+      scope: 'project',
+      scopeKey: onlySecretProject,
+      content: '[CloudDoc: Only Secret | id=cdoc_only] Secret Only Body',
+      revision: 2,
+      updatedAt: 2000,
+    });
+
+    // Simulate restart and replay stale rev 1 -> must NOT resurrect prior plain content
+    resetIdentityStoreCacheForTests();
+    await handleSessionIdentityPush({
+      type: SESSION_IDENTITY_WS.PUSH,
+      scope: 'project',
+      scopeKey: onlySecretProject,
+      content: 'stale rev 1 resurrection',
+      revision: 1,
+      updatedAt: 9_999_999_999,
+    });
+
+    // Inspect RAW SQLite disk rows directly (bypassing read-time sanitization)
+    resetIdentityStoreCacheForTests();
+    const rawDb = new DatabaseSync(localSessionIdentityDbPath(), { readOnly: true });
+    try {
+      const pushRow = rawDb.prepare(
+        `SELECT content, content_hash FROM session_identity_profiles WHERE scope = 'project' AND scope_key = ?`,
+      ).get(pushProject) as { content: string; content_hash: string } | undefined;
+      expect(pushRow?.content).toBe('plain rule push');
+      expect(pushRow?.content_hash).toBe(expectedPlainPushHash);
+
+      const migrateRow = rawDb.prepare(
+        `SELECT content, content_hash FROM session_identity_profiles WHERE scope = 'project' AND scope_key = ?`,
+      ).get(migrateProject) as { content: string; content_hash: string } | undefined;
+      expect(migrateRow?.content).toBe('plain rule migrate');
+      expect(migrateRow?.content_hash).toBe(expectedPlainMigrateHash);
+
+      const onlySecretRow = rawDb.prepare(
+        `SELECT content FROM session_identity_profiles WHERE scope = 'project' AND scope_key = ?`,
+      ).get(onlySecretProject);
+      expect(onlySecretRow).toBeUndefined();
+
+      const wmRow = rawDb.prepare(
+        `SELECT value FROM session_identity_meta WHERE key = ?`,
+      ).get(`project_cloud_rev:${onlySecretProject}`) as { value: string } | undefined;
+      expect(wmRow?.value).toBe('2');
+    } finally {
+      rawDb.close();
+    }
   });
 });
