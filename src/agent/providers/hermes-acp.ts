@@ -61,7 +61,6 @@ const inFlightAnthropicInstalls = new Map<string, Promise<string | undefined>>()
 
 const HERMES_CLI_NAME = 'hermes';
 const HERMES_API_KEY_ENV = 'IMCODES_HERMES_API_KEY';
-const HERMES_YOLO_MODE_ENV = 'HERMES_YOLO_MODE';
 const HERMES_WRAPPED_CONNECTION = Symbol('imcodes.hermes.wrappedConnection');
 
 const HERMES_PROFILE: AcpCliProviderProfile = {
@@ -1338,25 +1337,6 @@ export class HermesAcpProvider extends KimiSdkProvider {
       this.presetDelegates.delete(entry.key);
       await entry.provider.disconnect().catch(() => {});
     }
-  }
-
-  protected override resolveEffectiveEnv(
-    state?: Parameters<KimiSdkProvider['resolveEffectiveEnv']>[0],
-    options?: Parameters<KimiSdkProvider['resolveEffectiveEnv']>[1],
-  ): Record<string, string | undefined> {
-    const resolved = super.resolveEffectiveEnv(state, options);
-    const effectiveConfig = options?.config ?? this.baseConfig;
-    const skip = state?.dangerouslySkipPermissions
-      ?? effectiveConfig?.dangerouslySkipPermissions
-      ?? this.baseConfig?.dangerouslySkipPermissions;
-    const configEnv = (effectiveConfig?.env ?? this.baseConfig?.env) as Record<string, string | undefined> | undefined;
-    if (resolved[HERMES_YOLO_MODE_ENV] === undefined && configEnv && HERMES_YOLO_MODE_ENV in configEnv) {
-      resolved[HERMES_YOLO_MODE_ENV] = configEnv[HERMES_YOLO_MODE_ENV];
-    }
-    if (skip !== false && resolved[HERMES_YOLO_MODE_ENV] === undefined) {
-      resolved[HERMES_YOLO_MODE_ENV] = '1';
-    }
-    return resolved;
   }
 
   override setToolExecutionGuard(guard: ToolExecutionGuard): void {

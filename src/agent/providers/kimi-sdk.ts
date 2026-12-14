@@ -601,29 +601,57 @@ interface MergedToolCall {
   rawOutput?: unknown;
 }
 
+type AcpPermissionOption = RequestPermissionRequest['options'][number];
+
+export function normalizeAcpPermissionOptions(rawOptions: unknown): AcpPermissionOption[] {
+  if (!Array.isArray(rawOptions)) return [];
+  return rawOptions.filter((opt): opt is AcpPermissionOption => (
+    Boolean(opt)
+    && typeof opt === 'object'
+    && typeof (opt as { optionId?: unknown }).optionId === 'string'
+    && (opt as { optionId: string }).optionId.trim().length > 0
+  ));
+}
+
 export function selectAcpPermissionAllowOption(
-  options: readonly RequestPermissionRequest['options'][number][],
-  preferSingleUse: boolean,
-): RequestPermissionRequest['options'][number] | undefined {
-  if (preferSingleUse) {
+  rawOptions: unknown,
+  singleUseOnly: boolean,
+): AcpPermissionOption | undefined {
+  const options = normalizeAcpPermissionOptions(rawOptions);
+  if (singleUseOnly) {
+    // Explicit single-use only when guarded; never fall back to persistent allow or let optionId override contradictory kind.
     return options.find((opt) => opt.kind === 'allow_once')
-      ?? options.find((opt) => opt.optionId === 'approve')
-      ?? options.find((opt) => opt.kind === 'allow_always')
-      ?? options.find((opt) => opt.optionId === 'approve_for_session');
+      ?? options.find((opt) => opt.kind === undefined && opt.optionId === 'approve');
   }
-  return options.find((opt) => opt.optionId === 'approve_for_session')
+  return options.find((opt) => opt.kind === 'allow_always' && opt.optionId === 'approve_for_session')
     ?? options.find((opt) => opt.kind === 'allow_always')
-    ?? options.find((opt) => opt.optionId === 'approve')
-    ?? options.find((opt) => opt.kind === 'allow_once');
+    ?? options.find((opt) => opt.kind === undefined && opt.optionId === 'approve_for_session')
+    ?? options.find((opt) => opt.kind === 'allow_once')
+    ?? options.find((opt) => opt.kind === undefined && opt.optionId === 'approve');
 }
 
 export function selectAcpPermissionDenyResponse(
-  options: readonly RequestPermissionRequest['options'][number][],
+  rawOptions: unknown,
 ): RequestPermissionResponse {
+  const options = normalizeAcpPermissionOptions(rawOptions);
   const denyOpt = options.find((opt) => opt.kind === 'reject_once')
     ?? options.find((opt) => opt.kind === 'reject_always');
   return denyOpt
     ? { outcome: { outcome: 'selected', optionId: denyOpt.optionId } }
+    : { outcome: { outcome: 'cancelled' } };
+}
+
+export function resolveAcpManualApprovalResponse(
+  rawOptions: unknown,
+  approved: boolean,
+  singleUseOnly: boolean,
+): RequestPermissionResponse {
+  if (!approved) {
+    return selectAcpPermissionDenyResponse(rawOptions);
+  }
+  const selected = selectAcpPermissionAllowOption(rawOptions, singleUseOnly);
+  return selected
+    ? { outcome: { outcome: 'selected', optionId: selected.optionId } }
     : { outcome: { outcome: 'cancelled' } };
 }
 
@@ -688,6 +716,7 @@ export class KimiSdkProvider implements TransportProvider {
   private pendingApprovals = new Map<string, {
     routeId: string;
     options: RequestPermissionRequest['options'];
+    requireSingleUse: boolean;
     resolve: (response: RequestPermissionResponse) => void;
     timer: ReturnType<typeof setTimeout>;
   }>();
@@ -3393,9 +3422,10 @@ export class KimiSdkProvider implements TransportProvider {
         params: RequestPermissionRequest,
       ): Promise<RequestPermissionResponse> => {
         if (!isCurrentChild()) return { outcome: { outcome: 'cancelled' } };
-        const options = Array.isArray(params.options) ? params.options : [];
+        const options = normalizeAcpPermissionOptions(params.options);
         const routeId = this.acpToRoute.get(params.sessionId);
         const state = routeId ? this.sessions.get(routeId) : undefined;
+        const requireSingleUse = Boolean(this.toolExecutionGuard);
         if (this.toolExecutionGuard) {
           if (!routeId) {
             return selectAcpPermissionDenyResponse(options);
@@ -3413,9 +3443,9 @@ export class KimiSdkProvider implements TransportProvider {
           }
         }
         if (this.shouldBridgePermission(this.config, state)) {
-          return this.bridgePermissionRequest(params);
+          return this.bridgePermissionRequest(params, options, requireSingleUse);
         }
-        const selected = selectAcpPermissionAllowOption(options, Boolean(this.toolExecutionGuard));
+        const selected = selectAcpPermissionAllowOption(options, requireSingleUse);
         if (selected) {
           logger.info(
             { provider: this.id, sessionId: params.sessionId, optionId: selected.optionId, toolCall: params.toolCall?.title },
@@ -5648,12 +5678,9 @@ export class KimiSdkProvider implements TransportProvider {
     if (!pending || pending.routeId !== sessionId) return;
     this.pendingApprovals.delete(requestId);
     clearTimeout(pending.timer);
-    const selected = pending.options.find((option) => approved
-      ? option.kind === 'allow_once' || option.kind === 'allow_always'
-      : option.kind === 'reject_once' || option.kind === 'reject_always');
-    pending.resolve(selected
-      ? { outcome: { outcome: 'selected', optionId: selected.optionId } }
-      : { outcome: { outcome: 'cancelled' } });
+    pending.resolve(
+      resolveAcpManualApprovalResponse(pending.options, approved, pending.requireSingleUse || Boolean(this.toolExecutionGuard)),
+    );
   }
 
   protected async validateConnectedAgent(
@@ -5663,9 +5690,13 @@ export class KimiSdkProvider implements TransportProvider {
     // Kimi preserves its existing lazy authentication/session behavior.
   }
 
-  private bridgePermissionRequest(params: RequestPermissionRequest): Promise<RequestPermissionResponse> {
+  private bridgePermissionRequest(
+    params: RequestPermissionRequest,
+    options: RequestPermissionRequest['options'],
+    requireSingleUse: boolean,
+  ): Promise<RequestPermissionResponse> {
     const routeId = this.acpToRoute.get(params.sessionId);
-    if (!routeId || this.approvalCallbacks.length === 0) {
+    if (!routeId || this.approvalCallbacks.length === 0 || !selectAcpPermissionAllowOption(options, requireSingleUse)) {
       return Promise.resolve({ outcome: { outcome: 'cancelled' } });
     }
     const requestId = randomUUID();
@@ -5674,7 +5705,7 @@ export class KimiSdkProvider implements TransportProvider {
         this.pendingApprovals.delete(requestId);
         resolve({ outcome: { outcome: 'cancelled' } });
       }, 120_000);
-      this.pendingApprovals.set(requestId, { routeId, options: params.options, resolve, timer });
+      this.pendingApprovals.set(requestId, { routeId, options, requireSingleUse, resolve, timer });
       const request: ApprovalRequest = {
         id: requestId,
         description: params.toolCall?.title ?? `${this.profile.displayName} requested permission to use a tool`,

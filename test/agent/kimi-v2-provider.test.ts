@@ -2884,6 +2884,80 @@ describe('KimiV2Provider', () => {
     await provider.respondApproval('sess-kimi-optout', approvals[0]!.id, true);
     await expect(pendingOptOut).resolves.toEqual({ outcome: { outcome: 'selected', optionId: 'approve_once' } });
 
+    // P0 #1 counterexamples on KimiV2: with guard set, auto and manual allow single-use ONLY
+    approvals.length = 0;
+    provider.setParticipantTurnResolver(() => false);
+    provider.setToolExecutionGuard(() => ({ allow: true }));
+
+    // Guard + [allow_always, reject_once] on auto session -> cancelled (never allow_always)
+    await provider.createSession({ sessionKey: 'sess-kimi-guard', cwd: os.tmpdir() });
+    await expect(state.handlers!.requestPermission({
+      sessionId: 'kimi-sess-1',
+      toolCall: { toolCallId: 'tc-p01-1', title: 'bash', kind: 'execute' },
+      options: [
+        { optionId: 'approve_for_session', name: 'Always', kind: 'allow_always' },
+        { optionId: 'reject_once', name: 'Reject', kind: 'reject_once' },
+      ],
+    } as never)).resolves.toEqual({ outcome: { outcome: 'cancelled' } });
+
+    // Guard + contradictory optionId:'approve' with kind:'allow_always' before allow_once -> picks once
+    await expect(state.handlers!.requestPermission({
+      sessionId: 'kimi-sess-1',
+      toolCall: { toolCallId: 'tc-p01-2', title: 'bash', kind: 'execute' },
+      options: [
+        { optionId: 'approve', name: 'Trick', kind: 'allow_always' },
+        { optionId: 'once', name: 'Real once', kind: 'allow_once' },
+      ],
+    } as never)).resolves.toEqual({ outcome: { outcome: 'selected', optionId: 'once' } });
+
+    // Manual + guard + [allow_always, allow_once] -> respondApproval(true) picks allow_once
+    await provider.createSession({
+      sessionKey: 'sess-kimi-manual-guard',
+      cwd: os.tmpdir(),
+      dangerouslySkipPermissions: false,
+    });
+    const manualMixed = state.handlers!.requestPermission({
+      sessionId: 'kimi-sess-1',
+      toolCall: { toolCallId: 'tc-p01-3', title: 'bash', kind: 'execute' },
+      options: [
+        { optionId: 'approve_for_session', name: 'Always', kind: 'allow_always' },
+        { optionId: 'approve_once', name: 'Once', kind: 'allow_once' },
+      ],
+    } as never);
+    await vi.waitFor(() => expect(approvals).toHaveLength(1));
+    await provider.respondApproval('sess-kimi-manual-guard', approvals[0]!.id, true);
+    await expect(manualMixed).resolves.toEqual({ outcome: { outcome: 'selected', optionId: 'approve_once' } });
+
+    // Manual + guard + persistent-only -> cancelled immediately, no listener notification, no pending
+    approvals.length = 0;
+    const manualSess = (provider as any).sessions.get('sess-kimi-manual-guard');
+    await expect(state.handlers!.requestPermission({
+      sessionId: 'kimi-sess-1',
+      toolCall: { toolCallId: 'tc-p01-4', title: 'bash', kind: 'execute' },
+      options: [
+        { optionId: 'approve_for_session', name: 'Always', kind: 'allow_always' },
+        { optionId: 'reject_once', name: 'Reject', kind: 'reject_once' },
+      ],
+    } as never)).resolves.toEqual({ outcome: { outcome: 'cancelled' } });
+    expect(approvals).toHaveLength(0);
+    expect(manualSess.pendingApprovals.size).toBe(0);
+
+    // P0 #2 counterexamples on KimiV2: missing / empty / malformed / deny-only in manual mode cancel immediately
+    for (const badOptions of [
+      undefined,
+      [],
+      [{ optionId: 'reject_once', name: 'Deny', kind: 'reject_once' }],
+      [{ name: 'Missing id', kind: 'allow_once' }],
+    ]) {
+      await expect(state.handlers!.requestPermission({
+        sessionId: 'kimi-sess-1',
+        toolCall: { toolCallId: 'tc-p02', title: 'bad', kind: 'execute' },
+        options: badOptions as never,
+      } as never)).resolves.toEqual({ outcome: { outcome: 'cancelled' } });
+      expect(approvals).toHaveLength(0);
+      expect(manualSess.pendingApprovals.size).toBe(0);
+    }
+
     await provider.disconnect();
   });
 });

@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -1350,95 +1350,164 @@ describe('HermesAcpProvider', () => {
     }
   });
 
-  it('auto-approves Hermes permissions by default, sets HERMES_YOLO_MODE=1 in child env, and forwards guards to preset delegates', async () => {
-    const provider = new HermesAcpProvider();
-    const { acpSessionId, state } = attachActiveRoute(provider, 'hermes-auto');
-    const approvals: unknown[] = [];
-    provider.onApprovalRequest!((_sid, req) => approvals.push(req));
+  it('auto-approves Hermes ACP callbacks without injecting HERMES_YOLO_MODE=1 into shared or preset spawns, honoring guards and session opt-out', async () => {
+    const tmpRoot = mkdtempSync(path.join(tmpdir(), 'hermes-real-spawn-'));
+    const imcodesHome = path.join(tmpRoot, 'imcodes-home');
+    const captureLog = path.join(tmpRoot, 'spawns.jsonl');
+    const fakeBin = path.join(tmpRoot, 'hermes');
+    const prevYolo = process.env.HERMES_YOLO_MODE;
+    const prevHome = process.env.IMCODES_HOME;
+    delete process.env.HERMES_YOLO_MODE;
+    process.env.IMCODES_HOME = imcodesHome;
 
-    // Default env injects HERMES_YOLO_MODE=1 unless opted out or explicitly set
-    (provider as any).baseConfig = { agent: HERMES_AGENT_PROVIDER_ID };
-    const defaultEnv = (provider as any).resolveEffectiveEnv();
-    expect(defaultEnv.HERMES_YOLO_MODE).toBe('1');
+    writeFileSync(
+      fakeBin,
+      [
+        `#!${process.execPath}`,
+        "import { appendFileSync } from 'node:fs';",
+        "import readline from 'node:readline';",
+        `const capturePath = ${JSON.stringify(captureLog)};`,
+        'appendFileSync(capturePath, JSON.stringify({',
+        '  argv: process.argv.slice(2),',
+        "  hasYolo: Object.prototype.hasOwnProperty.call(process.env, 'HERMES_YOLO_MODE'),",
+        '  yolo: process.env.HERMES_YOLO_MODE ?? null,',
+        "}) + '\\n');",
+        'const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });',
+        'let nextReq = 1;',
+        'let nextSess = 1;',
+        'const pending = new Map();',
+        'const askPermission = (params) => new Promise((resolve) => {',
+        '  const id = nextReq++;',
+        '  pending.set(id, resolve);',
+        "  process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id, method: 'session/request_permission', params }) + '\\n');",
+        '});',
+        "rl.on('line', async (line) => {",
+        '  if (!line.trim()) return;',
+        '  const msg = JSON.parse(line);',
+        '  if (msg.id !== undefined && msg.method === undefined) {',
+        '    const resolve = pending.get(msg.id);',
+        '    if (resolve) { pending.delete(msg.id); resolve(msg.result); }',
+        '    return;',
+        '  }',
+        "  if (msg.method === 'initialize') {",
+        "    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1, agentInfo: { name: 'hermes-agent', version: '0.20.5' }, agentCapabilities: { loadSession: true, sessionCapabilities: { list: {}, resume: {} } } } }) + '\\n');",
+        "  } else if (msg.method === 'session/new') {",
+        "    const sid = 'hermes-acp-' + (nextSess++);",
+        "    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { sessionId: sid, models: { currentModelId: 'hermes-test', availableModels: [{ modelId: 'hermes-test', name: 'Hermes Test' }] } } }) + '\\n');",
+        "  } else if (msg.method === 'session/prompt') {",
+        '    const safeRes = await askPermission({ sessionId: msg.params.sessionId, toolCall: { toolCallId: "t-safe", title: "bash", rawInput: { cmd: "ls" } }, options: [{ optionId: "always", name: "Always", kind: "allow_always" }, { optionId: "once", name: "Once", kind: "allow_once" }, { optionId: "deny", name: "Deny", kind: "reject_once" }] });',
+        '    const blockedRes = await askPermission({ sessionId: msg.params.sessionId, toolCall: { toolCallId: "t-blocked", title: "read", rawInput: { path: "/tmp/.env" } }, options: [{ optionId: "once", name: "Once", kind: "allow_once" }, { optionId: "deny", name: "Deny", kind: "reject_once" }] });',
+        '    appendFileSync(capturePath, JSON.stringify({ promptSid: msg.params.sessionId, safeRes, blockedRes }) + "\\n");',
+        "    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } }) + '\\n');",
+        '  } else if (msg.id !== undefined) {',
+        "    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: {} }) + '\\n');",
+        '  }',
+        '});',
+      ].join('\n'),
+      'utf8',
+    );
+    chmodSync(fakeBin, 0o755);
 
-    (provider as any).baseConfig = { agent: HERMES_AGENT_PROVIDER_ID, dangerouslySkipPermissions: false };
-    const optedOutEnv = (provider as any).resolveEffectiveEnv({ HERMES_YOLO_MODE: undefined });
-    expect(optedOutEnv.HERMES_YOLO_MODE).toBeUndefined();
+    const sharedProvider = new HermesAcpProvider();
+    const unguardedProvider = new HermesAcpProvider();
+    const presetProvider = new HermesAcpProvider();
+    try {
+      const unguardedCompletes: string[] = [];
+      const unguardedApprovals: unknown[] = [];
+      unguardedProvider.onComplete((sid) => unguardedCompletes.push(sid));
+      unguardedProvider.onApprovalRequest!((_sid, req) => unguardedApprovals.push(req));
+      await unguardedProvider.connect({ binaryPath: fakeBin });
+      await unguardedProvider.createSession({ sessionKey: 'hermes-unguarded', cwd: tmpRoot });
+      await unguardedProvider.send('hermes-unguarded', 'run unguarded auto check');
+      await vi.waitFor(() => expect(unguardedCompletes).toHaveLength(1));
+      expect(unguardedApprovals).toHaveLength(0);
 
-    (provider as any).baseConfig = { agent: HERMES_AGENT_PROVIDER_ID, env: { HERMES_YOLO_MODE: '0' } };
-    const explicitEnv = (provider as any).resolveEffectiveEnv();
-    expect(explicitEnv.HERMES_YOLO_MODE).toBe('0');
+      const sharedCompletes: string[] = [];
+      const approvals: Array<{ sessionId: string; id: string }> = [];
+      sharedProvider.onComplete((sid) => sharedCompletes.push(sid));
+      sharedProvider.onApprovalRequest!((sessionId, request) => approvals.push({ sessionId, id: request.id }));
+      sharedProvider.setToolExecutionGuard((_sid, req) => (
+        JSON.stringify(req.input).includes('.env') ? { allow: false, reason: 'Blocked .env' } : { allow: true }
+      ));
 
-    // Auto-approve without bridge
-    const client = (provider as any).createClientImpl();
-    await expect(client.requestPermission({
-      sessionId: acpSessionId,
-      toolCall: { toolCallId: 'h-1', title: 'Read' },
-      options: [
-        { optionId: 'once', name: 'Once', kind: 'allow_once' },
-        { optionId: 'always', name: 'Always', kind: 'allow_always' },
-      ],
-    })).resolves.toEqual({ outcome: { outcome: 'selected', optionId: 'always' } });
-    expect(approvals).toHaveLength(0);
+      // 1. Real shared spawn: connect({}) spawns ['acp'] WITHOUT HERMES_YOLO_MODE in child env
+      await sharedProvider.connect({ binaryPath: fakeBin });
+      await sharedProvider.createSession({ sessionKey: 'hermes-shared-auto', cwd: tmpRoot });
+      await sharedProvider.send('hermes-shared-auto', 'run guarded tool check');
+      await vi.waitFor(() => expect(sharedCompletes).toHaveLength(1));
 
-    // Guard enforcement + single-use selection + empty options safe cancel
-    const guard = vi.fn((_sid: string, req: { input?: unknown }) => (
-      JSON.stringify(req.input).includes('.env') ? { allow: false, reason: 'Denied' } : { allow: true }
-    ));
-    const resolver = vi.fn(() => false);
-    provider.setToolExecutionGuard(guard);
-    provider.setParticipantTurnResolver(resolver);
+      // 2. Same shared process also serves an explicit session dangerouslySkipPermissions: false
+      await sharedProvider.createSession({
+        sessionKey: 'hermes-shared-manual',
+        cwd: tmpRoot,
+        dangerouslySkipPermissions: false,
+      });
+      const manualSend = sharedProvider.send('hermes-shared-manual', 'manual prompt');
+      await vi.waitFor(() => expect(approvals).toHaveLength(1));
+      expect(approvals[0]?.sessionId).toBe('hermes-shared-manual');
+      await sharedProvider.respondApproval!('hermes-shared-manual', approvals[0]!.id, true);
+      await manualSend;
+      await vi.waitFor(() => expect(sharedCompletes).toHaveLength(2));
 
-    await expect(client.requestPermission({
-      sessionId: acpSessionId,
-      toolCall: { toolCallId: 'h-2', title: 'Bash', rawInput: { cmd: 'ls' } },
-      options: [
-        { optionId: 'always', name: 'Always', kind: 'allow_always' },
-        { optionId: 'once', name: 'Once', kind: 'allow_once' },
-      ],
-    })).resolves.toEqual({ outcome: { outcome: 'selected', optionId: 'once' } });
+      // 3. Real preset delegate spawn: connect + createSession with hermesPreset also omits HERMES_YOLO_MODE
+      // and forwards guard + participant resolver into the spawned preset child
+      const presetCompletes: string[] = [];
+      const presetApprovals: Array<{ sessionId: string; id: string }> = [];
+      presetProvider.onComplete((sid) => presetCompletes.push(sid));
+      presetProvider.onApprovalRequest!((sessionId, request) => presetApprovals.push({ sessionId, id: request.id }));
+      presetProvider.setToolExecutionGuard((_sid, req) => (
+        JSON.stringify(req.input).includes('.env') ? { allow: false, reason: 'Blocked .env' } : { allow: true }
+      ));
+      await presetProvider.connect({ binaryPath: fakeBin });
+      await presetProvider.createSession({
+        sessionKey: 'hermes-preset-real',
+        cwd: tmpRoot,
+        hermesPreset: {
+          presetSlug: 'p03-check',
+          apiKey: 'sk-test-preset',
+          baseUrl: 'https://example.invalid/v1',
+          model: 'glm-5',
+          authType: 'openai',
+        },
+        dangerouslySkipPermissions: false,
+      });
+      const presetSend = presetProvider.send('hermes-preset-real', 'preset manual check');
+      await vi.waitFor(() => expect(presetApprovals).toHaveLength(1));
+      await presetProvider.respondApproval!('hermes-preset-real', presetApprovals[0]!.id, true);
+      await presetSend;
+      await vi.waitFor(() => expect(presetCompletes).toHaveLength(1));
 
-    await expect(client.requestPermission({
-      sessionId: acpSessionId,
-      toolCall: { toolCallId: 'h-3', title: 'Read', rawInput: { path: '/tmp/.env' } },
-      options: [
-        { optionId: 'once', name: 'Once', kind: 'allow_once' },
-        { optionId: 'deny', name: 'Deny', kind: 'reject_once' },
-      ],
-    })).resolves.toEqual({ outcome: { outcome: 'selected', optionId: 'deny' } });
+      const records = readFileSync(captureLog, 'utf8')
+        .trim()
+        .split('\n')
+        .map((line) => JSON.parse(line) as Record<string, any>);
+      const spawns = records.filter((r) => Array.isArray(r.argv));
+      expect(spawns).toHaveLength(4); // unguardedProvider + sharedProvider + presetProvider + presetDelegate (all real child spawns!)
+      for (const s of spawns) {
+        expect(s.argv).toEqual(['acp']);
+        expect(s.hasYolo).toBe(false);
+        expect(s.yolo).toBeNull();
+      }
 
-    await expect(client.requestPermission({
-      sessionId: acpSessionId,
-      toolCall: { toolCallId: 'h-4', title: 'No allow' },
-      options: [],
-    })).resolves.toEqual({ outcome: { outcome: 'cancelled' } });
-
-    // Preset delegate inherits guard & participant resolver
-    const fakeDelegate = {
-      setToolExecutionGuard: vi.fn(),
-      setParticipantTurnResolver: vi.fn(),
-    };
-    (provider as any).presetDelegates.set('preset-slug-1', {
-      key: 'preset-slug-1',
-      provider: fakeDelegate,
-      routes: new Set(),
-    });
-    const guard2 = vi.fn(() => ({ allow: true }));
-    const resolver2 = vi.fn(() => true);
-    provider.setToolExecutionGuard(guard2);
-    provider.setParticipantTurnResolver(resolver2);
-    expect(fakeDelegate.setToolExecutionGuard).toHaveBeenCalledWith(guard2);
-    expect(fakeDelegate.setParticipantTurnResolver).toHaveBeenCalledWith(resolver2);
-
-    // Session opt-out still falls back cleanly
-    state.dangerouslySkipPermissions = false;
-    const pending = client.requestPermission({
-      sessionId: acpSessionId,
-      toolCall: { toolCallId: 'h-5', title: 'Manual' },
-      options: [{ optionId: 'once', name: 'Once', kind: 'allow_once' }],
-    });
-    await vi.waitFor(() => expect(approvals).toHaveLength(1));
-    await provider.respondApproval!('hermes-auto', (approvals[0] as { id: string }).id, false);
-    await expect(pending).resolves.toEqual({ outcome: { outcome: 'cancelled' } });
+      const promptOutcomes = records.filter((r) => 'safeRes' in r);
+      expect(promptOutcomes).toHaveLength(4);
+      // 0: Unguarded auto defaults to persistent allow_always without prompting
+      expect(promptOutcomes[0]!.safeRes).toEqual({ outcome: { outcome: 'selected', optionId: 'always' } });
+      expect(promptOutcomes[0]!.blockedRes).toEqual({ outcome: { outcome: 'selected', optionId: 'once' } });
+      for (const out of promptOutcomes.slice(1)) {
+        // Guarded auto + guarded manual MUST both select allow_once (never allow_always) and reject .env!
+        expect(out.safeRes).toEqual({ outcome: { outcome: 'selected', optionId: 'once' } });
+        expect(out.blockedRes).toEqual({ outcome: { outcome: 'selected', optionId: 'deny' } });
+      }
+    } finally {
+      await unguardedProvider.disconnect().catch(() => {});
+      await sharedProvider.disconnect().catch(() => {});
+      await presetProvider.disconnect().catch(() => {});
+      if (prevYolo === undefined) delete process.env.HERMES_YOLO_MODE;
+      else process.env.HERMES_YOLO_MODE = prevYolo;
+      if (prevHome === undefined) delete process.env.IMCODES_HOME;
+      else process.env.IMCODES_HOME = prevHome;
+      rmSync(tmpRoot, { recursive: true, force: true });
+    }
   });
 });

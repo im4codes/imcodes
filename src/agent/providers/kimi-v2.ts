@@ -85,6 +85,8 @@ import { filterAcpJsonLines } from './acp-json-filter.js';
 import { acpPlanEntriesToInput } from './acp-plan.js';
 import {
   evaluateAcpToolExecutionGuard,
+  normalizeAcpPermissionOptions,
+  resolveAcpManualApprovalResponse,
   selectAcpPermissionAllowOption,
   selectAcpPermissionDenyResponse,
 } from './kimi-sdk.js';
@@ -164,6 +166,7 @@ interface PendingApproval {
   resolve: (res: RequestPermissionResponse) => void;
   reject: (err: Error) => void;
   options: RequestPermissionRequest['options'];
+  requireSingleUse: boolean;
 }
 
 interface ActiveToolState {
@@ -3014,8 +3017,9 @@ export class KimiV2Provider implements TransportProvider {
     if (!state) {
       return { outcome: { outcome: 'cancelled' } };
     }
-    const options = Array.isArray(params.options) ? params.options : [];
+    const options = normalizeAcpPermissionOptions(params.options);
     const toolName = params.toolCall?.title || params.toolCall?.kind || 'tool';
+    const requireSingleUse = Boolean(this.toolExecutionGuard);
     if (this.toolExecutionGuard) {
       const guardOutcome = await evaluateAcpToolExecutionGuard({
         guard: this.toolExecutionGuard,
@@ -3034,13 +3038,13 @@ export class KimiV2Provider implements TransportProvider {
       || (state.dangerouslySkipPermissions === undefined && this.providerConfig?.dangerouslySkipPermissions === false);
 
     if (!shouldBridge) {
-      const allowOpt = selectAcpPermissionAllowOption(options, Boolean(this.toolExecutionGuard));
+      const allowOpt = selectAcpPermissionAllowOption(options, requireSingleUse);
       return allowOpt
         ? { outcome: { outcome: 'selected', optionId: allowOpt.optionId } }
         : { outcome: { outcome: 'cancelled' } };
     }
 
-    if (this.approvalHandlers.size === 0) {
+    if (this.approvalHandlers.size === 0 || !selectAcpPermissionAllowOption(options, requireSingleUse)) {
       return { outcome: { outcome: 'cancelled' } };
     }
 
@@ -3048,7 +3052,7 @@ export class KimiV2Provider implements TransportProvider {
     const preview = params.toolCall?.rawInput !== undefined ? JSON.stringify(params.toolCall.rawInput).slice(0, 300) : undefined;
 
     return new Promise<RequestPermissionResponse>((resolve, reject) => {
-      state.pendingApprovals.set(reqId, { requestId: reqId, resolve, reject, options });
+      state.pendingApprovals.set(reqId, { requestId: reqId, resolve, reject, options, requireSingleUse });
       const approval: ApprovalRequest = {
         id: reqId,
         description: toolName,
@@ -3070,15 +3074,9 @@ export class KimiV2Provider implements TransportProvider {
     if (!pending) return;
     state.pendingApprovals.delete(requestId);
 
-    const chosen = approved
-      ? pending.options.find((o) => o.kind === 'allow_once') ?? pending.options.find((o) => o.kind === 'allow_always') ?? pending.options[0]
-      : pending.options.find((o) => o.kind === 'reject_once') ?? pending.options.find((o) => o.kind === 'reject_always');
-
-    if (chosen) {
-      pending.resolve({ outcome: { outcome: 'selected', optionId: chosen.optionId } });
-    } else {
-      pending.resolve({ outcome: { outcome: 'cancelled' } });
-    }
+    pending.resolve(
+      resolveAcpManualApprovalResponse(pending.options, approved, pending.requireSingleUse || Boolean(this.toolExecutionGuard)),
+    );
   }
 
   private rejectPendingApprovals(state: KimiSessionState, err: Error): void {

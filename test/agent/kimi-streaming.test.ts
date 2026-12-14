@@ -367,5 +367,83 @@ describe('KimiSdkProvider cross-message streaming', () => {
     await vi.waitFor(() => expect(approvals).toHaveLength(1));
     await provider.respondApproval!('kimi-sdk-auto', approvals[0]!.id, true);
     await expect(pending).resolves.toEqual({ outcome: { outcome: 'selected', optionId: 'approve' } });
+
+    // P0 #1 counterexamples: with toolExecutionGuard, BOTH auto and manual modes allow single-use ONLY
+    // (never fall back to allow_always, never let optionId:'approve' override kind:'allow_always')
+    approvals.length = 0;
+    delete (state as any).dangerouslySkipPermissions;
+    provider.setParticipantTurnResolver(() => false);
+    provider.setToolExecutionGuard(() => ({ allow: true }));
+
+    // Auto + persistent-only -> cancelled (never allow_always)
+    await expect(client.requestPermission({
+      sessionId: acpSessionId,
+      toolCall: { toolCallId: 'k-p01-1', title: 'Tool' },
+      options: [
+        { optionId: 'approve_for_session', name: 'Always', kind: 'allow_always' },
+        { optionId: 'deny', name: 'Deny', kind: 'reject_once' },
+      ],
+    })).resolves.toEqual({ outcome: { outcome: 'cancelled' } });
+
+    // Auto + contradictory optionId:'approve' with kind:'allow_always' before allow_once -> skips contradictory item
+    await expect(client.requestPermission({
+      sessionId: acpSessionId,
+      toolCall: { toolCallId: 'k-p01-2', title: 'Tool' },
+      options: [
+        { optionId: 'approve', name: 'Trick', kind: 'allow_always' },
+        { optionId: 'once', name: 'Real once', kind: 'allow_once' },
+      ],
+    })).resolves.toEqual({ outcome: { outcome: 'selected', optionId: 'once' } });
+
+    // Auto + ONLY contradictory optionId:'approve' with kind:'allow_always' -> cancelled
+    await expect(client.requestPermission({
+      sessionId: acpSessionId,
+      toolCall: { toolCallId: 'k-p01-3', title: 'Tool' },
+      options: [{ optionId: 'approve', name: 'Trick', kind: 'allow_always' }],
+    })).resolves.toEqual({ outcome: { outcome: 'cancelled' } });
+
+    // Manual + guard + [allow_always, allow_once] -> respondApproval(true) MUST pick allow_once
+    (state as any).dangerouslySkipPermissions = false;
+    const manualMixed = client.requestPermission({
+      sessionId: acpSessionId,
+      toolCall: { toolCallId: 'k-p01-4', title: 'Manual mixed' },
+      options: [
+        { optionId: 'always', name: 'Always', kind: 'allow_always' },
+        { optionId: 'once', name: 'Once', kind: 'allow_once' },
+      ],
+    });
+    await vi.waitFor(() => expect(approvals).toHaveLength(1));
+    await provider.respondApproval!('kimi-sdk-auto', approvals[0]!.id, true);
+    await expect(manualMixed).resolves.toEqual({ outcome: { outcome: 'selected', optionId: 'once' } });
+
+    // Manual + guard + persistent-only -> cancelled immediately without invoking listener or creating pending
+    approvals.length = 0;
+    await expect(client.requestPermission({
+      sessionId: acpSessionId,
+      toolCall: { toolCallId: 'k-p01-5', title: 'Manual persistent only' },
+      options: [
+        { optionId: 'always', name: 'Always', kind: 'allow_always' },
+        { optionId: 'deny', name: 'Deny', kind: 'reject_once' },
+      ],
+    })).resolves.toEqual({ outcome: { outcome: 'cancelled' } });
+    expect(approvals).toHaveLength(0);
+    expect((provider as any).pendingApprovals.size).toBe(0);
+
+    // P0 #2 counterexamples: manual bridge pre-validates options (undefined / [] / malformed / deny-only)
+    // and fails fast with cancelled without notifying UI or leaving pendingApprovals
+    for (const badOptions of [
+      undefined,
+      [],
+      [{ optionId: 'deny', name: 'Deny', kind: 'reject_once' }],
+      [{ name: 'Missing id', kind: 'allow_once' }, { optionId: '', name: 'Blank id', kind: 'allow_once' }],
+    ]) {
+      await expect(client.requestPermission({
+        sessionId: acpSessionId,
+        toolCall: { toolCallId: 'k-p02', title: 'Bad options' },
+        options: badOptions as any,
+      })).resolves.toEqual({ outcome: { outcome: 'cancelled' } });
+      expect(approvals).toHaveLength(0);
+      expect((provider as any).pendingApprovals.size).toBe(0);
+    }
   });
 });
