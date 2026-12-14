@@ -1861,11 +1861,27 @@ jobs:
                 --remote-desktop-dir "dist-node-exe/remote-desktop-worker/${TARGET}" \
                 --computer-use-dir dist-node-exe/computer-use-helper/darwin-universal \
                 --out-dir dist-node-exe/installers
+            ) &
+            build_pids+=("$!")
+          done
+          rc=0
+          for pid in "${build_pids[@]}"; do
+            wait "$pid" || rc=1
+          done
+          if [ "$rc" -ne 0 ]; then
+            exit "$rc"
+          fi
+          for MAC_ARCH in arm64 x64; do
+            (
+              set -euo pipefail
+              TARGET="darwin-${MAC_ARCH}"
               PKG="dist-node-exe/installers/imcodes-desktop-${IMCODES_BUILD_VERSION}-${TARGET}.pkg"
               EXPAND_DIR="$(mktemp -d "${RUNNER_TEMP}/imcodes-pkg-expand.XXXXXX")"
               trap 'rm -rf "${EXPAND_DIR:-}"' EXIT
-              PKG="$PKG" EXPAND_DIR="$EXPAND_DIR" MAC_ARCH="$MAC_ARCH" node scripts/run-bounded-smoke.mjs --timeout-ms 25000 -- bash -euo pipefail -c '
+              PKG="$PKG" EXPAND_DIR="$EXPAND_DIR" node scripts/run-bounded-smoke.mjs --timeout-ms 25000 -- bash -euo pipefail -c '
                 pkgutil --expand-full "$PKG" "$EXPAND_DIR/pkg"
+              '
+              PKG="$PKG" EXPAND_DIR="$EXPAND_DIR" MAC_ARCH="$MAC_ARCH" node scripts/run-bounded-smoke.mjs --timeout-ms 25000 -- bash -euo pipefail -c '
                 RUNTIME_PKG_DIR="$(find "$EXPAND_DIR/pkg" -maxdepth 2 -name "imcodes-runtime-${MAC_ARCH}.pkg" -type d | head -n 1)"
                 test -n "$RUNTIME_PKG_DIR"
                 NODE_PAYLOAD_DIR="$RUNTIME_PKG_DIR/Payload/Library/Application Support/imcodes-node"
@@ -1915,6 +1931,13 @@ jobs:
                   cp -Rp "$NODE_PAYLOAD_DIR/." "$ISO_NODE_ROOT/"
                   ditto "$APP_INSIDE" "$ISO_ROOT/Applications/aiDesk.to by IM.codes.app"
                   /bin/sh "$RUNTIME_PKG_DIR/Scripts/phase-a-runner.sh" --phase preinstall --isolated-root "$ISO_ROOT" --home "$ISO_HOME" --probe-runtime-dir "$ISO_RUNTIME" --no-service-control
+                '
+                PKG="$PKG" EXPAND_DIR="$EXPAND_DIR" MAC_ARCH="$MAC_ARCH" node scripts/run-bounded-smoke.mjs --timeout-ms 25000 -- bash -euo pipefail -c '
+                  RUNTIME_PKG_DIR="$(find "$EXPAND_DIR/pkg" -maxdepth 2 -name "imcodes-runtime-${MAC_ARCH}.pkg" -type d | head -n 1)"
+                  ISO_ROOT="$EXPAND_DIR/iso-root"
+                  ISO_HOME="$EXPAND_DIR/iso-home"
+                  ISO_RUNTIME="$ISO_ROOT/daemon-runtime/releases/$IMCODES_BUILD_VERSION"
+                  ISO_NODE_ROOT="$ISO_ROOT/controlled-node"
                   /bin/sh "$RUNTIME_PKG_DIR/Scripts/phase-a-runner.sh" --phase postinstall --isolated-root "$ISO_ROOT" --home "$ISO_HOME" --probe-runtime-dir "$ISO_RUNTIME" --no-service-control
                   test -f "$ISO_NODE_ROOT/cc.imcodes.node.plist"
                   test -f "$ISO_NODE_ROOT/cc.imcodes.node.watchdog.plist"
@@ -1925,16 +1948,8 @@ jobs:
                 '
               fi
               rm -rf "$EXPAND_DIR"
-            ) &
-            build_pids+=("$!")
+            )
           done
-          rc=0
-          for pid in "${build_pids[@]}"; do
-            wait "$pid" || rc=1
-          done
-          if [ "$rc" -ne 0 ]; then
-            exit "$rc"
-          fi
           if [ "$HAS_INSTALLER_CERT" -eq 1 ]; then
             # Sign sequentially against the shared temporary keychain, then notarize both architectures in parallel.
             for MAC_ARCH in arm64 x64; do
