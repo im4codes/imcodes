@@ -816,7 +816,14 @@ pub fn build_advertised_capabilities_for(
 }
 
 pub fn build_advertised_capabilities(bridge: &dyn RemoteDesktopBridge) -> Vec<String> {
-    build_advertised_capabilities_for(bridge, cfg!(any(target_os = "macos", target_os = "linux")))
+    build_advertised_capabilities_for(
+        bridge,
+        cfg!(any(
+            target_os = "windows",
+            target_os = "macos",
+            target_os = "linux"
+        )),
+    )
 }
 
 pub fn build_auth_frame(cred: &ControlledNodeCredential, bridge: &dyn RemoteDesktopBridge) -> Value {
@@ -1763,9 +1770,24 @@ mod tests {
         let caps = auth["capabilities"].as_array().unwrap();
         assert!(caps.len() <= MAX_AUTH_CAPABILITIES);
         assert!(caps.iter().any(|c| c == "controlled-node.safe-self-upgrade.v2"));
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
-        assert!(caps.iter().any(|c| c == "file.transfer.directory.v1"));
-        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+        {
+            for cap in [
+                "file.transfer.upload_fetch.v1",
+                "file.transfer.download_stream.v1",
+                "file.transfer.path_handle.v1",
+                "file.transfer.directory.v1",
+                "file.transfer.directory.query.v1",
+                "file.transfer.machine_direct.v1",
+                "file.transfer.machine_direct_fetch.v1",
+            ] {
+                assert!(
+                    caps.iter().any(|c| c == cap),
+                    "expected advertised capability {cap}"
+                );
+            }
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
         assert!(!caps.iter().any(|c| c.as_str().is_some_and(|s| s.starts_with("file.transfer."))));
 
         let non_posix_caps = build_advertised_capabilities_for(&NoopRemoteDesktopBridge, false);
@@ -2725,16 +2747,20 @@ mod tests {
                 self.0.clone()
             }
         }
-        for (posix, rd_caps) in [
-            (false, windows_verified_capabilities()),
+        for (file_transfer_supported, rd_caps) in [
+            (true, windows_verified_capabilities()),
             (true, macos_verified_capabilities()),
             (true, linux_verified_capabilities()),
         ] {
-            let full = build_advertised_capabilities_for(&StaticCapsBridge(rd_caps), posix);
+            let full = build_advertised_capabilities_for(&StaticCapsBridge(rd_caps), file_transfer_supported);
             assert!(
                 full.len() <= MAX_AUTH_CAPABILITIES,
                 "capability count {} exceeds {MAX_AUTH_CAPABILITIES}",
                 full.len()
+            );
+            assert!(
+                full.iter().any(|c| c == "file.transfer.upload_fetch.v1"),
+                "expected file.transfer.upload_fetch.v1 to be advertised"
             );
         }
 

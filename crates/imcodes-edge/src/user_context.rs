@@ -1683,37 +1683,51 @@ mod win_impl {
         String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len))
     }
 
+    unsafe fn token_user_sid_string(token: HANDLE) -> Option<String> {
+        if token.is_null() {
+            return None;
+        }
+        let mut needed: DWORD = 0;
+        GetTokenInformation(token, TOKEN_USER_CLASS, ptr::null_mut(), 0, &mut needed);
+        if needed == 0 {
+            return None;
+        }
+        let mut buf = vec![0u8; needed as usize];
+        if GetTokenInformation(
+            token,
+            TOKEN_USER_CLASS,
+            buf.as_mut_ptr() as LPVOID,
+            needed,
+            &mut needed,
+        ) == 0
+        {
+            return None;
+        }
+        // TOKEN_USER starts with SID_AND_ATTRIBUTES { PSID Sid; DWORD Attributes; }
+        let sid_ptr = *(buf.as_ptr() as *const *const c_void);
+        let mut str_ptr: LPWSTR = ptr::null_mut();
+        if !sid_ptr.is_null()
+            && ConvertSidToStringSidW(sid_ptr, &mut str_ptr) != 0
+            && !str_ptr.is_null()
+        {
+            let sid = wide_ptr_to_string(str_ptr);
+            LocalFree(str_ptr as HLOCAL);
+            if !sid.is_empty() {
+                return Some(sid);
+            }
+        }
+        None
+    }
+
     pub fn is_current_process_system() -> bool {
         unsafe {
             let mut token: HANDLE = ptr::null_mut();
             if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) != 0 && !token.is_null() {
-                let mut needed: DWORD = 0;
-                GetTokenInformation(token, TOKEN_USER_CLASS, ptr::null_mut(), 0, &mut needed);
-                if needed > 0 {
-                    let mut buf = vec![0u8; needed as usize];
-                    if GetTokenInformation(
-                        token,
-                        TOKEN_USER_CLASS,
-                        buf.as_mut_ptr() as LPVOID,
-                        needed,
-                        &mut needed,
-                    ) != 0
-                    {
-                        // TOKEN_USER starts with SID_AND_ATTRIBUTES { PSID Sid; DWORD Attributes; }
-                        let sid_ptr = *(buf.as_ptr() as *const *const c_void);
-                        let mut str_ptr: LPWSTR = ptr::null_mut();
-                        if !sid_ptr.is_null()
-                            && ConvertSidToStringSidW(sid_ptr, &mut str_ptr) != 0
-                            && !str_ptr.is_null()
-                        {
-                            let sid = wide_ptr_to_string(str_ptr);
-                            LocalFree(str_ptr as HLOCAL);
-                            CloseHandle(token);
-                            return sid == "S-1-5-18";
-                        }
-                    }
-                }
+                let sid = token_user_sid_string(token);
                 CloseHandle(token);
+                if let Some(sid) = sid {
+                    return sid == "S-1-5-18";
+                }
             }
         }
         std::env::var("USERPROFILE")
@@ -2078,11 +2092,54 @@ mod win_impl {
         resolve_windows_user_context_inner(bound_user, explicit_cwd, false).env_plan
     }
 
+    pub fn resolve_windows_upload_user_target(
+        bound_user: Option<&str>,
+    ) -> Option<(String, Option<PathBuf>)> {
+        if !is_current_process_system() {
+            return None;
+        }
+        let (resolved_user, resolved_profile, _) =
+            resolve_windows_user_context_with_identity(bound_user, None, false);
+        let profile = resolved_profile.map(PathBuf::from);
+        let (active_console_sid, wts_sessions) = enumerate_wts_sessions_with_tokens();
+        let session_refs: Vec<(u32, &str, bool)> = wts_sessions
+            .iter()
+            .map(|(sid, user, has_tok)| (*sid, user.as_str(), *has_tok))
+            .collect();
+        if let Some((session_id, _)) = super::select_windows_terminal_token_session(
+            bound_user,
+            active_console_sid,
+            &session_refs,
+        ) {
+            unsafe {
+                let mut token: HANDLE = ptr::null_mut();
+                if WTSQueryUserToken(session_id, &mut token) != 0 && !token.is_null() {
+                    let sid = token_user_sid_string(token);
+                    CloseHandle(token);
+                    if let Some(sid) = sid {
+                        return Some((sid, profile));
+                    }
+                }
+            }
+        }
+        let username = resolved_user.as_deref()?;
+        let sid = lookup_account_sid_string(username)?;
+        Some((sid, profile))
+    }
+
     fn resolve_windows_user_context_inner(
         bound_user: Option<&str>,
         explicit_cwd: Option<&str>,
         acquire_launch_token: bool,
     ) -> WindowsTerminalLaunchContext {
+        resolve_windows_user_context_with_identity(bound_user, explicit_cwd, acquire_launch_token).2
+    }
+
+    fn resolve_windows_user_context_with_identity(
+        bound_user: Option<&str>,
+        explicit_cwd: Option<&str>,
+        acquire_launch_token: bool,
+    ) -> (Option<String>, Option<String>, WindowsTerminalLaunchContext) {
         let is_system = is_current_process_system();
         let (active_console_sid, wts_sessions) = enumerate_wts_sessions_with_tokens();
         let session_refs: Vec<(u32, &str, bool)> = wts_sessions
@@ -2175,16 +2232,21 @@ mod win_impl {
             explicit_cwd,
             |p| Path::new(p).is_dir(),
         );
-        WindowsTerminalLaunchContext {
-            env_plan,
-            launch_token,
-        }
+        (
+            resolved_user,
+            resolved_profile,
+            WindowsTerminalLaunchContext {
+                env_plan,
+                launch_token,
+            },
+        )
     }
 }
 
 #[cfg(windows)]
 pub use win_impl::{
-    detect_windows_binding_user, resolve_windows_terminal_launch_context,
+    detect_windows_binding_user, is_current_process_system,
+    resolve_windows_terminal_launch_context, resolve_windows_upload_user_target,
     resolve_windows_user_context, WindowsLaunchToken,
 };
 

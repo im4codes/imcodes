@@ -5,7 +5,10 @@ use futures_util::StreamExt;
 use ring::{aead, hkdf, hmac};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::fs::{self, Metadata};
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -131,12 +134,18 @@ struct UploadOwner {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct EffectiveUploadRoot {
-    root_dir: PathBuf,
+pub(crate) struct EffectiveUploadRoot {
+    pub(crate) root_dir: PathBuf,
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     home_dir: Option<PathBuf>,
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     owner: Option<UploadOwner>,
+    #[cfg(windows)]
+    pub(crate) windows_user_sid: Option<String>,
+    #[cfg(windows)]
+    pub(crate) windows_private_staging_root: Option<PathBuf>,
+    #[cfg(windows)]
+    pub(crate) windows_upload_unresolved: bool,
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -211,7 +220,41 @@ impl FileTransferState {
                 crate::user_context::lookup_unix_user,
             )
         }
-        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        #[cfg(windows)]
+        {
+            let is_system = crate::user_context::is_current_process_system();
+            let imcodes_home = std::env::var("IMCODES_HOME").ok();
+            let pd = std::env::var("ProgramData").ok();
+            let lad = std::env::var("LOCALAPPDATA").ok();
+            let sys_drive = std::env::var("SystemDrive").ok();
+            let isolated = crate::windows_file_transfer::is_isolated_windows_home_override(
+                imcodes_home.as_deref(),
+                pd.as_deref(),
+                lad.as_deref(),
+            );
+            let target_sid = if is_system && !isolated {
+                crate::user_context::resolve_windows_upload_user_target(self.bound_user.as_deref())
+                    .map(|(sid, _)| sid)
+            } else {
+                None
+            };
+            let (root_dir, windows_user_sid, windows_private_staging_root, windows_upload_unresolved) =
+                crate::windows_file_transfer::plan_effective_upload_root_windows(
+                    is_system,
+                    isolated,
+                    &self.cfg.upload_root_dir(),
+                    pd.as_deref(),
+                    sys_drive.as_deref(),
+                    target_sid.as_deref(),
+                );
+            EffectiveUploadRoot {
+                root_dir,
+                windows_user_sid,
+                windows_private_staging_root,
+                windows_upload_unresolved,
+            }
+        }
+        #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
         {
             EffectiveUploadRoot {
                 root_dir: self.cfg.upload_root_dir(),
@@ -382,9 +425,13 @@ fn home_dir() -> Option<PathBuf> {
     }
 }
 
-fn normalize_for_compare(path: &Path) -> String {
+pub(crate) fn normalize_for_compare(path: &Path) -> String {
     let s = path.to_string_lossy().to_string();
-    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    {
+        crate::windows_file_transfer::normalize_windows_compare_str(&s)
+    }
+    #[cfg(target_os = "macos")]
     {
         let trimmed = s.trim_end_matches(['/', '\\']);
         if trimmed.is_empty() {
@@ -404,7 +451,7 @@ fn normalize_for_compare(path: &Path) -> String {
     }
 }
 
-fn is_same_or_inside(root: &Path, candidate: &Path) -> bool {
+pub(crate) fn is_same_or_inside(root: &Path, candidate: &Path) -> bool {
     let r = normalize_for_compare(root);
     let c = normalize_for_compare(candidate);
     if c == r {
@@ -443,7 +490,7 @@ pub fn is_canonical_path_allowed(real_path: &Path) -> bool {
     is_canonical_path_allowed_with_home(real_path, home_dir().as_deref())
 }
 
-fn expand_tilde_path_with_home(
+pub(crate) fn expand_tilde_path_with_home(
     raw_path: &str,
     resolve_home: impl FnOnce() -> Option<PathBuf>,
 ) -> Result<PathBuf, &'static str> {
@@ -462,6 +509,7 @@ fn expand_tilde_path_with_home(
     }
 }
 
+#[allow(dead_code)]
 pub fn expand_tilde_path(raw_path: &str) -> Result<PathBuf, &'static str> {
     expand_tilde_path_with_home(raw_path, home_dir)
 }
@@ -488,6 +536,7 @@ fn send_if_auth(auth_rx: &watch::Receiver<bool>, tx: &mpsc::UnboundedSender<Valu
     }
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn resolve_open_fd_real_path(file: &fs::File) -> Result<PathBuf, &'static str> {
     #[cfg(target_os = "macos")]
     {
@@ -507,23 +556,81 @@ fn resolve_open_fd_real_path(file: &fs::File) -> Result<PathBuf, &'static str> {
         let link = format!("/proc/self/fd/{}", file.as_raw_fd());
         return fs::canonicalize(link).map_err(|_| "forbidden_path");
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+}
+
+fn resolve_windows_effective_homes(bound_user: Option<&str>) -> (Option<PathBuf>, Option<PathBuf>) {
+    #[cfg(windows)]
     {
-        let _ = file;
-        Err("unsupported_platform")
+        let is_system = crate::user_context::is_current_process_system();
+        let imcodes_home = std::env::var("IMCODES_HOME").ok();
+        let pd = std::env::var("ProgramData").ok();
+        let lad = std::env::var("LOCALAPPDATA").ok();
+        let isolated = crate::windows_file_transfer::is_isolated_windows_home_override(
+            imcodes_home.as_deref(),
+            pd.as_deref(),
+            lad.as_deref(),
+        );
+        let daemon_home = home_dir();
+        if is_system && !isolated {
+            if let Some((_, Some(profile))) =
+                crate::user_context::resolve_windows_upload_user_target(bound_user)
+            {
+                return (Some(profile), daemon_home);
+            }
+        }
+        (daemon_home, None)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = bound_user;
+        (home_dir(), None)
     }
 }
 
-/// Opens a regular file using O_NOFOLLOW (macOS/Linux) and validates its open OS handle identity and canonical
-/// realpath before returning the same `tokio::fs::File` (preventing path-reopen TOCTOU).
+/// Opens a regular file using O_NOFOLLOW (macOS/Linux) or Win32 handle-reparse checks (Windows)
+/// and validates its open OS handle identity and canonical realpath before returning the same
+/// `tokio::fs::File` (preventing path-reopen TOCTOU).
 pub fn open_authorized_regular_file(
     raw_path: &Path,
     expected_identity: Option<&SourceIdentity>,
     require_under: Option<&Path>,
 ) -> Result<(tokio::fs::File, PathBuf, SourceIdentity), &'static str> {
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    open_authorized_regular_file_with_policy(
+        raw_path,
+        expected_identity,
+        require_under,
+        &home_dir,
+        None,
+    )
+}
+
+fn open_authorized_regular_file_with_policy(
+    raw_path: &Path,
+    expected_identity: Option<&SourceIdentity>,
+    require_under: Option<&Path>,
+    resolve_home: &dyn Fn() -> Option<PathBuf>,
+    extra_denied_home: Option<&Path>,
+) -> Result<(tokio::fs::File, PathBuf, SourceIdentity), &'static str> {
+    #[cfg(target_os = "windows")]
     {
-        let _ = (raw_path, expected_identity, require_under);
+        return crate::windows_file_transfer::win32::open_authorized_regular_file_win(
+            raw_path,
+            expected_identity,
+            require_under,
+            resolve_home,
+            extra_denied_home,
+        );
+    }
+
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+    {
+        let _ = (
+            raw_path,
+            expected_identity,
+            require_under,
+            resolve_home,
+            extra_denied_home,
+        );
         return Err("unsupported_platform");
     }
 
@@ -531,7 +638,7 @@ pub fn open_authorized_regular_file(
     {
         use std::os::unix::fs::OpenOptionsExt;
         let path_str = raw_path.to_str().ok_or("invalid_path")?;
-        let expanded = expand_tilde_path(path_str)?;
+        let expanded = expand_tilde_path_with_home(path_str, resolve_home)?;
 
         let mut opts = fs::OpenOptions::new();
         opts.read(true).custom_flags(libc::O_NOFOLLOW);
@@ -555,7 +662,11 @@ pub fn open_authorized_regular_file(
             return Err("file_too_large");
         }
         let real_path = resolve_open_fd_real_path(&std_file)?;
-        if !is_canonical_path_allowed(&real_path) {
+        let effective_home = resolve_home();
+        if !is_canonical_path_allowed_with_homes(
+            &real_path,
+            &[effective_home.as_deref(), extra_denied_home],
+        ) {
             return Err("forbidden_path");
         }
         if let Some(root) = require_under {
@@ -579,12 +690,12 @@ pub fn open_authorized_regular_file(
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct DirOpenError {
-    wire_code: &'static str,
-    permission_denied: bool,
+pub(crate) struct DirOpenError {
+    pub(crate) wire_code: &'static str,
+    pub(crate) permission_denied: bool,
 }
 
-fn make_lexical_absolute_path(path: &Path) -> Option<PathBuf> {
+pub(crate) fn make_lexical_absolute_path(path: &Path) -> Option<PathBuf> {
     let joined = if path.is_absolute() {
         path.to_path_buf()
     } else {
@@ -607,7 +718,7 @@ fn make_lexical_absolute_path(path: &Path) -> Option<PathBuf> {
     normalized.is_absolute().then_some(normalized)
 }
 
-fn is_canonical_path_allowed_with_homes(real_path: &Path, homes: &[Option<&Path>]) -> bool {
+pub(crate) fn is_canonical_path_allowed_with_homes(real_path: &Path, homes: &[Option<&Path>]) -> bool {
     homes
         .iter()
         .flatten()
@@ -620,7 +731,17 @@ fn open_authorized_directory_detailed_with_policy(
     resolve_home: &dyn Fn() -> Option<PathBuf>,
     extra_denied_home: Option<&Path>,
 ) -> Result<(fs::File, PathBuf, SourceIdentity), DirOpenError> {
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(target_os = "windows")]
+    {
+        return crate::windows_file_transfer::win32::open_authorized_directory_win(
+            raw_path,
+            must_be_under,
+            resolve_home,
+            extra_denied_home,
+        );
+    }
+
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
     {
         let _ = (raw_path, must_be_under, resolve_home, extra_denied_home);
         return Err(DirOpenError {
@@ -760,14 +881,16 @@ fn same_dir_identity(a: &SourceIdentity, b: &SourceIdentity) -> bool {
     a.device == b.device && a.inode == b.inode
 }
 
-struct AuthorizedStagingDir {
-    dir_handle: fs::File,
-    dir_identity: SourceIdentity,
-    part_name: String,
-    dir_path: PathBuf,
-    empty_cleanup_root: Option<PathBuf>,
+pub(crate) struct AuthorizedStagingDir {
+    pub(crate) dir_handle: fs::File,
+    pub(crate) dir_identity: SourceIdentity,
+    pub(crate) part_name: String,
+    pub(crate) dir_path: PathBuf,
+    pub(crate) empty_cleanup_root: Option<PathBuf>,
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     owned_anchor: Option<OwnedUploadRootAnchor>,
+    #[cfg(windows)]
+    pub(crate) windows_publish: Option<crate::windows_file_transfer::win32::WindowsCrossRootPublish>,
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -784,7 +907,11 @@ fn cleanup_empty_staged_dir(staged_dir: &Path, upload_root: &Path) {
     if staged_dir == upload_root {
         return;
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(target_os = "windows")]
+    {
+        crate::windows_file_transfer::win32::cleanup_empty_staged_dir_win(staged_dir, upload_root);
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
     {
         let _ = (staged_dir, upload_root);
     }
@@ -825,6 +952,11 @@ fn cleanup_empty_staged_dir(staged_dir: &Path, upload_root: &Path) {
 
 impl AuthorizedStagingDir {
     fn cleanup_part(&self) {
+        #[cfg(target_os = "windows")]
+        {
+            crate::windows_file_transfer::win32::cleanup_part_win(self);
+            return;
+        }
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         {
             use std::os::unix::io::AsRawFd;
@@ -851,6 +983,7 @@ impl AuthorizedStagingDir {
                 return;
             }
         }
+        #[cfg(not(target_os = "windows"))]
         if let Some(ref upload_root) = self.empty_cleanup_root {
             cleanup_empty_staged_dir(&self.dir_path, upload_root);
         }
@@ -1386,7 +1519,24 @@ async fn stage_default_upload_file(
     upload_ctx: &EffectiveUploadRoot,
     attachment_id: &str,
     safe_name: &str,
+    bound_user: Option<&str>,
 ) -> Result<(AuthorizedStagingDir, tokio::fs::File, Option<PathBuf>), &'static str> {
+    #[cfg(windows)]
+    {
+        let (eff_home, extra_home) = resolve_windows_effective_homes(bound_user);
+        return crate::windows_file_transfer::win32::stage_default_upload_file_win(
+            upload_ctx,
+            attachment_id,
+            safe_name,
+            eff_home,
+            extra_home,
+        )
+        .await;
+    }
+
+    #[cfg(not(windows))]
+    let _ = bound_user;
+
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     if let (Some(ref home_dir), Some(ref owner)) = (&upload_ctx.home_dir, &upload_ctx.owner) {
         let (ctx, file, root) = stage_owned_upload_file_with(
@@ -1400,16 +1550,26 @@ async fn stage_default_upload_file(
         return Ok((ctx, file, Some(root)));
     }
 
-    let staged_dir = upload_ctx.root_dir.join(attachment_id);
-    if tokio::fs::create_dir_all(&staged_dir).await.is_err() {
-        return Err("mkdir_failed");
-    }
-    match create_staged_file_in_authorized_dir(&staged_dir, safe_name, Some(&upload_ctx.root_dir)) {
-        Ok((ctx, file)) => Ok((ctx, file, Some(upload_ctx.root_dir.clone()))),
-        Err(e) => {
-            cleanup_empty_staged_dir(&staged_dir, &upload_ctx.root_dir);
-            Err(e)
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        let staged_dir = upload_ctx.root_dir.join(attachment_id);
+        if tokio::fs::create_dir_all(&staged_dir).await.is_err() {
+            return Err("mkdir_failed");
         }
+        match create_staged_file_in_authorized_dir(&staged_dir, safe_name, Some(&upload_ctx.root_dir))
+        {
+            Ok((ctx, file)) => Ok((ctx, file, Some(upload_ctx.root_dir.clone()))),
+            Err(e) => {
+                cleanup_empty_staged_dir(&staged_dir, &upload_ctx.root_dir);
+                Err(e)
+            }
+        }
+    }
+
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+    {
+        let _ = (upload_ctx, attachment_id, safe_name);
+        Err("unsupported_platform")
     }
 }
 
@@ -1418,18 +1578,58 @@ fn create_staged_file_in_authorized_dir(
     safe_name: &str,
     must_be_under: Option<&Path>,
 ) -> Result<(AuthorizedStagingDir, tokio::fs::File), &'static str> {
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    create_staged_file_in_authorized_dir_with_policy(
+        dest_dir,
+        safe_name,
+        must_be_under,
+        &home_dir,
+        None,
+    )
+}
+
+fn create_staged_file_in_authorized_dir_with_policy(
+    dest_dir: &Path,
+    safe_name: &str,
+    must_be_under: Option<&Path>,
+    resolve_home: &dyn Fn() -> Option<PathBuf>,
+    extra_denied_home: Option<&Path>,
+) -> Result<(AuthorizedStagingDir, tokio::fs::File), &'static str> {
+    #[cfg(target_os = "windows")]
     {
-        let _ = (dest_dir, safe_name, must_be_under);
+        return crate::windows_file_transfer::win32::create_staged_file_in_authorized_dir_win(
+            dest_dir,
+            safe_name,
+            must_be_under,
+            resolve_home,
+            extra_denied_home,
+        );
+    }
+
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+    {
+        let _ = (dest_dir, safe_name, must_be_under, resolve_home, extra_denied_home);
         Err("unsupported_platform")
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
         if let Some(root) = must_be_under {
-            let _ = open_authorized_directory(root, None)?;
+            let _ = open_authorized_directory_detailed_with_policy(
+                root,
+                None,
+                resolve_home,
+                extra_denied_home,
+            )
+            .map_err(|e| e.wire_code)?;
         }
-        let (dir_handle, _real_dir, dir_identity) = open_authorized_directory(dest_dir, must_be_under)?;
+        let (dir_handle, _real_dir, dir_identity) =
+            open_authorized_directory_detailed_with_policy(
+                dest_dir,
+                must_be_under,
+                resolve_home,
+                extra_denied_home,
+            )
+            .map_err(|e| e.wire_code)?;
         create_staged_file_on_dir_handle_with(
             dir_handle,
             dir_identity,
@@ -1449,14 +1649,42 @@ fn commit_staged_file_in_authorized_dir(
     final_name: &str,
     must_be_under: Option<&Path>,
 ) -> Result<(PathBuf, SourceIdentity), &'static str> {
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    commit_staged_file_in_authorized_dir_with_policy(
+        ctx,
+        final_name,
+        must_be_under,
+        &home_dir,
+        None,
+    )
+}
+
+fn commit_staged_file_in_authorized_dir_with_policy(
+    ctx: &AuthorizedStagingDir,
+    final_name: &str,
+    must_be_under: Option<&Path>,
+    resolve_home: &dyn Fn() -> Option<PathBuf>,
+    extra_denied_home: Option<&Path>,
+) -> Result<(PathBuf, SourceIdentity), &'static str> {
+    #[cfg(target_os = "windows")]
     {
-        let _ = (ctx, final_name, must_be_under);
+        return crate::windows_file_transfer::win32::commit_staged_file_in_authorized_dir_win(
+            ctx,
+            final_name,
+            must_be_under,
+            resolve_home,
+            extra_denied_home,
+        );
+    }
+
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+    {
+        let _ = (ctx, final_name, must_be_under, resolve_home, extra_denied_home);
         return Err("unsupported_platform");
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
+        let _ = (resolve_home, extra_denied_home);
         use std::os::unix::io::AsRawFd;
         let cur_meta = ctx.dir_handle.metadata().map_err(|_| "rename_failed")?;
         let cur_id = extract_source_identity(&cur_meta);
@@ -1536,6 +1764,10 @@ fn delete_authorized_file_for_root(
     entry: &AttachmentEntry,
     upload_ctx: &EffectiveUploadRoot,
 ) -> Result<(), &'static str> {
+    #[cfg(windows)]
+    if upload_ctx.windows_upload_unresolved {
+        return Err("forbidden");
+    }
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     if let (Some(ref home_dir), Some(ref owner)) = (&upload_ctx.home_dir, &upload_ctx.owner) {
         use std::os::unix::io::AsRawFd;
@@ -1597,7 +1829,17 @@ fn delete_authorized_file_in_upload_root(
     entry: &AttachmentEntry,
     upload_root: &Path,
 ) -> Result<(), &'static str> {
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(target_os = "windows")]
+    {
+        return crate::windows_file_transfer::win32::delete_authorized_file_in_upload_root_win(
+            entry,
+            upload_root,
+            &home_dir,
+            None,
+        );
+    }
+
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
     {
         let _ = (entry, upload_root);
         return Err("unsupported_platform");
@@ -1654,12 +1896,12 @@ fn delete_authorized_file_in_upload_root(
 }
 
 #[derive(Clone)]
-struct RawFdDirEntry {
-    name: String,
-    is_dir: bool,
-    size: Option<u64>,
-    mtime_ms: Option<u64>,
-    birthtime_ms: Option<u64>,
+pub(crate) struct RawFdDirEntry {
+    pub(crate) name: String,
+    pub(crate) is_dir: bool,
+    pub(crate) size: Option<u64>,
+    pub(crate) mtime_ms: Option<u64>,
+    pub(crate) birthtime_ms: Option<u64>,
 }
 
 #[cfg(target_os = "macos")]
@@ -1676,7 +1918,15 @@ fn read_authorized_dir_entries_from_fd_detailed(
     dir_handle: &fs::File,
     need_stat: bool,
 ) -> Result<(Vec<RawFdDirEntry>, bool), DirOpenError> {
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(target_os = "windows")]
+    {
+        return crate::windows_file_transfer::win32::read_authorized_dir_entries_win(
+            dir_handle,
+            need_stat,
+        );
+    }
+
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
     {
         let _ = (dir_handle, need_stat);
         return Err(DirOpenError {
@@ -1834,6 +2084,7 @@ fn verify_same_origin(raw_url: &str, expected_server_url: &str) -> Result<(), St
     Ok(())
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn extract_source_identity(meta: &Metadata) -> SourceIdentity {
     let mtime_ms = meta
         .modified()
@@ -1955,8 +2206,14 @@ async fn handle_path_handle(
         }
     };
 
-    let (_opened_file, real_path, identity) =
-        match open_authorized_regular_file(Path::new(raw_path), None, None) {
+    let (eff_home, extra_home) = resolve_windows_effective_homes(state.bound_user.as_deref());
+    let (_opened_file, real_path, identity) = match open_authorized_regular_file_with_policy(
+        Path::new(raw_path),
+        None,
+        None,
+        &|| eff_home.clone(),
+        extra_home.as_deref(),
+    ) {
             Ok(v) => v,
             Err(err) => {
                 send_if_auth(
@@ -2030,7 +2287,7 @@ async fn handle_upload_fetch(
         _ => return,
     };
 
-    if cfg!(not(any(target_os = "macos", target_os = "linux"))) {
+    if cfg!(not(any(target_os = "windows", target_os = "macos", target_os = "linux"))) {
         send_upload_error(
             auth_rx,
             tx,
@@ -2093,20 +2350,27 @@ async fn handle_upload_fetch(
 
     let attachment_id = format!("upl_{}", generate_random_hex_token(12).unwrap_or_else(|_| "0".into()));
     let upload_ctx = state.effective_upload_root();
+    let (eff_home, extra_home) = resolve_windows_effective_homes(state.bound_user.as_deref());
     let custom_dest_dir = msg.get("destinationDirectory").and_then(|v| v.as_str());
     let (staging_ctx, mut file, must_be_under_buf): (
         AuthorizedStagingDir,
         tokio::fs::File,
         Option<PathBuf>,
     ) = if let Some(dest_dir) = custom_dest_dir {
-        let target_dir = match expand_tilde_path(dest_dir) {
+        let target_dir = match expand_tilde_path_with_home(dest_dir, || eff_home.clone()) {
             Ok(p) => p,
             Err(e) => {
                 send_upload_error(auth_rx, tx, upload_id, e, Some(e));
                 return;
             }
         };
-        match create_staged_file_in_authorized_dir(&target_dir, &safe_name, None) {
+        match create_staged_file_in_authorized_dir_with_policy(
+            &target_dir,
+            &safe_name,
+            None,
+            &|| eff_home.clone(),
+            extra_home.as_deref(),
+        ) {
             Ok((ctx, f)) => (ctx, f, None),
             Err(e) => {
                 send_upload_error(auth_rx, tx, upload_id, e, Some(e));
@@ -2114,7 +2378,14 @@ async fn handle_upload_fetch(
             }
         }
     } else {
-        match stage_default_upload_file(&upload_ctx, &attachment_id, &safe_name).await {
+        match stage_default_upload_file(
+            &upload_ctx,
+            &attachment_id,
+            &safe_name,
+            state.bound_user.as_deref(),
+        )
+        .await
+        {
             Ok((ctx, f, root)) => (ctx, f, root),
             Err(e) => {
                 let wire_hint = matches!(e, "forbidden_path" | "forbidden" | "invalid_path")
@@ -2208,8 +2479,13 @@ async fn handle_upload_fetch(
         return;
     }
 
-    let (dest_path, final_identity) =
-        match commit_staged_file_in_authorized_dir(&staging_ctx, &safe_name, must_be_under) {
+    let (dest_path, final_identity) = match commit_staged_file_in_authorized_dir_with_policy(
+        &staging_ctx,
+        &safe_name,
+        must_be_under,
+        &|| eff_home.clone(),
+        extra_home.as_deref(),
+    ) {
             Ok(v) => v,
             Err(e) => {
                 staging_ctx.cleanup_part();
@@ -2296,8 +2572,14 @@ async fn resolve_and_open_download(
             return Err("expired");
         }
     }
-    let (file, _real, identity) =
-        open_authorized_regular_file(&entry.daemon_path, entry.identity.as_ref(), None)?;
+    let (eff_home, extra_home) = resolve_windows_effective_homes(state.bound_user.as_deref());
+    let (file, _real, identity) = open_authorized_regular_file_with_policy(
+        &entry.daemon_path,
+        entry.identity.as_ref(),
+        None,
+        &|| eff_home.clone(),
+        extra_home.as_deref(),
+    )?;
     Ok((entry, file, identity))
 }
 
@@ -2314,7 +2596,7 @@ async fn handle_download_inline(
         Some(d) if !d.is_empty() => d,
         _ => return,
     };
-    if cfg!(not(any(target_os = "macos", target_os = "linux"))) {
+    if cfg!(not(any(target_os = "windows", target_os = "macos", target_os = "linux"))) {
         send_if_auth(
             auth_rx,
             tx,
@@ -2411,7 +2693,7 @@ async fn handle_download_stream_with_client_builder(
         Some(d) if !d.is_empty() => d,
         _ => return,
     };
-    if cfg!(not(any(target_os = "macos", target_os = "linux"))) {
+    if cfg!(not(any(target_os = "windows", target_os = "macos", target_os = "linux"))) {
         send_if_auth(
             auth_rx,
             tx,
@@ -2768,6 +3050,7 @@ struct DirEntrySortable {
     birthtime_ms: Option<u64>,
 }
 
+#[cfg_attr(windows, allow(dead_code))]
 fn select_effective_directory_home(
     is_macos: bool,
     is_effective_root: bool,
@@ -2780,6 +3063,7 @@ fn select_effective_directory_home(
     own_home
 }
 
+#[cfg_attr(windows, allow(dead_code))]
 async fn resolve_effective_directory_home() -> Option<PathBuf> {
     let is_root = crate::config::is_effective_root();
     #[cfg(target_os = "macos")]
@@ -3247,8 +3531,10 @@ async fn handle_directory_list(
     tx: &mpsc::UnboundedSender<Value>,
     auth_rx: &watch::Receiver<bool>,
 ) {
-    let resolved_home = resolve_effective_directory_home().await;
-    let daemon_home = home_dir();
+    #[cfg(windows)]
+    let (resolved_home, daemon_home) = resolve_windows_effective_homes(state.bound_user.as_deref());
+    #[cfg(not(windows))]
+    let (resolved_home, daemon_home) = (resolve_effective_directory_home().await, home_dir());
     handle_directory_list_with_policy_and_delegate(
         state,
         msg,
@@ -3501,16 +3787,35 @@ async fn handle_directory_list_with_policy_and_delegate(
     };
 
     if requested_path == ":drives:" {
-        send_if_auth(
-            auth_rx,
-            tx,
-            json!({
-                "type": "file.directory_list_error",
-                "requestId": request_id,
-                "error": "unsupported_platform"
-            }),
-        );
-        return;
+        #[cfg(target_os = "windows")]
+        {
+            let query = msg.get("query").and_then(|v| v.as_object());
+            let entries = crate::windows_file_transfer::win32::list_windows_drives();
+            build_and_send_directory_list_done(
+                request_id,
+                requested_path,
+                Path::new("__imcodes_windows_drives__"),
+                entries,
+                false,
+                query,
+                tx,
+                auth_rx,
+            );
+            return;
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            send_if_auth(
+                auth_rx,
+                tx,
+                json!({
+                    "type": "file.directory_list_error",
+                    "requestId": request_id,
+                    "error": "unsupported_platform"
+                }),
+            );
+            return;
+        }
     }
 
     let is_sentinel = matches!(
@@ -3854,7 +4159,7 @@ async fn execute_machine_direct_receive(
     if !is_auth_active(auth_rx) {
         return Err("session_revoked");
     }
-    if cfg!(not(any(target_os = "macos", target_os = "linux"))) {
+    if cfg!(not(any(target_os = "windows", target_os = "macos", target_os = "linux"))) {
         return Err("unsupported_platform");
     }
     let capability = msg
@@ -3953,8 +4258,14 @@ async fn execute_machine_direct_receive(
         generate_random_hex_token(12).map_err(|_| "transfer_failed")?
     );
     let upload_ctx = state.effective_upload_root();
-    let (staging_ctx, mut out_file, upload_root_opt) =
-        stage_default_upload_file(&upload_ctx, &attachment_id, &safe_name).await?;
+    let (eff_home, extra_home) = resolve_windows_effective_homes(state.bound_user.as_deref());
+    let (staging_ctx, mut out_file, upload_root_opt) = stage_default_upload_file(
+        &upload_ctx,
+        &attachment_id,
+        &safe_name,
+        state.bound_user.as_deref(),
+    )
+    .await?;
     let upload_root = upload_root_opt.unwrap_or(upload_ctx.root_dir);
 
     let mut counter: u64 = 0;
@@ -4033,11 +4344,16 @@ async fn execute_machine_direct_receive(
         return Err("session_revoked");
     }
 
-    let (dest_path, final_identity) =
-        commit_staged_file_in_authorized_dir(&staging_ctx, &safe_name, Some(&upload_root))
-            .inspect_err(|_| {
-                staging_ctx.cleanup_part();
-            })?;
+    let (dest_path, final_identity) = commit_staged_file_in_authorized_dir_with_policy(
+        &staging_ctx,
+        &safe_name,
+        Some(&upload_root),
+        &|| eff_home.clone(),
+        extra_home.as_deref(),
+    )
+    .inspect_err(|_| {
+        staging_ctx.cleanup_part();
+    })?;
     let now_ms = now_epoch_ms();
     let entry = AttachmentEntry {
         id: attachment_id.clone(),
@@ -4603,7 +4919,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
     #[tokio::test]
     async fn non_posix_file_operations_fail_closed_without_side_effects() {
         let dir = std::env::temp_dir().join(format!("imcodes_ft_win_{}", Uuid::new_v4()));
@@ -4769,7 +5085,7 @@ mod tests {
         )
         .await;
         let done = rx.recv().await.unwrap();
-        if !cfg!(any(target_os = "macos", target_os = "linux")) {
+        if !cfg!(any(target_os = "windows", target_os = "macos", target_os = "linux")) {
             assert_eq!(done["type"], "file.path_handle_error");
             assert_eq!(done["error"], "unsupported_platform");
         } else {
@@ -4865,7 +5181,7 @@ mod tests {
         .await;
         let reply = rx.recv().await.unwrap();
         assert_eq!(reply["type"], "file.upload_error");
-        if cfg!(any(target_os = "macos", target_os = "linux")) {
+        if cfg!(any(target_os = "windows", target_os = "macos", target_os = "linux")) {
             assert_eq!(reply["message"], "missing_download_url");
             assert!(!state.client_uploads.lock().await.contains_key("cli_1"));
         } else {
@@ -7128,6 +7444,153 @@ mod tests {
         assert!(!custom_state.cfg.upload_root_dir().exists());
         srv_task.abort();
 
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_file_transfer_enforces_reparse_sensitive_and_roundtrip_contracts() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let base = std::env::temp_dir().join(format!("imcodes_win_ft_{}", Uuid::new_v4()));
+        let state_dir = base.join("state");
+        let work_dir = base.join("work");
+        let target_dir = base.join("junction_target");
+        let junction_dir = work_dir.join("junction_link");
+        let ssh_dir = home_dir()
+            .unwrap_or_else(|| base.clone())
+            .join(".ssh");
+        fs::create_dir_all(&state_dir).unwrap();
+        fs::create_dir_all(&work_dir).unwrap();
+        fs::create_dir_all(&target_dir).unwrap();
+        let sample_file = work_dir.join("hello.txt");
+        fs::write(&sample_file, b"hello-windows-edge").unwrap();
+
+        // 1. Regular file open & path handle strip \\?\ prefix and yield real NTFS device/inode.
+        let (_f, real_file, file_id) =
+            open_authorized_regular_file(&sample_file, None, Some(&work_dir)).unwrap();
+        assert!(!real_file.to_string_lossy().starts_with(r"\\?\"));
+        assert_ne!(file_id.device, 0);
+        assert_ne!(file_id.inode, 0);
+
+        // 2. Directory junction fails closed on open_authorized_directory.
+        let junction_cmd = format!(
+            "mklink /J \"{}\" \"{}\"",
+            junction_dir.display(),
+            target_dir.display()
+        );
+        if let Ok(st) = std::process::Command::new("cmd")
+            .args(["/C", &junction_cmd])
+            .status()
+        {
+            if st.success() {
+                let err = open_authorized_directory(&junction_dir, None)
+                    .err()
+                    .expect("junction must be rejected");
+                assert_eq!(err, "forbidden_path");
+            }
+        }
+
+        // 3. ~/.ssh must be rejected when present.
+        let created_ssh = !ssh_dir.exists();
+        if fs::create_dir_all(&ssh_dir).is_ok() {
+            assert_eq!(
+                open_authorized_directory(&ssh_dir, None).err(),
+                Some("forbidden_path")
+            );
+            if created_ssh {
+                let _ = fs::remove_dir_all(&ssh_dir);
+            }
+        }
+
+        // 4. Local upload -> download -> delete roundtrip inside isolated state_dir (non-SYSTEM).
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv_task = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let _ = sock.read(&mut buf).await;
+                    let body = b"win-upload-body";
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.write_all(body).await;
+                });
+            }
+        });
+        let base_url = format!("http://127.0.0.1:{}", addr.port());
+        let ft_state = FileTransferState::new(
+            "srv_win".into(),
+            base_url.clone(),
+            EdgeConfig {
+                credential_path: state_dir.join("cred.json"),
+                state_dir: state_dir.clone(),
+                binary_path: None,
+                log_level: "info".into(),
+                headless: true,
+            },
+        );
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (_auth_tx, mut auth_rx) = watch::channel(true);
+        handle_upload_fetch(
+            &ft_state,
+            &json!({
+                "type": "file.upload_fetch",
+                "uploadId": "win-up-1",
+                "downloadUrl": format!("{base_url}/blob"),
+                "originalName": "win.txt",
+                "size": 15,
+            }),
+            &tx,
+            &mut auth_rx,
+        )
+        .await;
+        let mut att_id = None;
+        while let Some(msg) = rx.recv().await {
+            if msg["type"] == "file.upload_done" {
+                att_id = msg["attachment"]["id"].as_str().map(String::from);
+                break;
+            }
+        }
+        let att_id = att_id.expect("expected file.upload_done");
+
+        handle_download_inline(
+            &ft_state,
+            &json!({ "type": "file.download", "downloadId": "win-dl-1", "attachmentId": att_id }),
+            &tx,
+            &auth_rx,
+        )
+        .await;
+        let dl_done = rx.recv().await.unwrap();
+        assert_eq!(dl_done["type"], "file.download_done");
+        assert_eq!(B64.decode(dl_done["content"].as_str().unwrap()).unwrap(), b"win-upload-body");
+
+        handle_directory_list(
+            &ft_state,
+            &json!({ "type": "file.directory_list", "requestId": "win-drives", "path": ":drives:" }),
+            &tx,
+            &auth_rx,
+        )
+        .await;
+        let drives_done = rx.recv().await.unwrap();
+        assert_eq!(drives_done["type"], "file.directory_list_done");
+        assert_eq!(drives_done["resolvedPath"], "__imcodes_windows_drives__");
+
+        handle_delete_attachment(
+            &ft_state,
+            &json!({ "type": "file.delete_attachment", "requestId": "win-del-1", "attachmentId": att_id }),
+            &tx,
+            &auth_rx,
+        )
+        .await;
+        let del_done = rx.recv().await.unwrap();
+        assert_eq!(del_done["type"], "file.delete_attachment_done");
+
+        srv_task.abort();
         let _ = fs::remove_dir_all(&base);
     }
 }

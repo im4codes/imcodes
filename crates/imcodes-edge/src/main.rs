@@ -19,6 +19,7 @@ mod terminal;
 mod terminal_screen;
 mod upgrade;
 mod user_context;
+mod windows_file_transfer;
 mod ws_client;
 
 use crate::config::{
