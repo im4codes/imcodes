@@ -209,6 +209,7 @@ interface CopilotSessionState {
   compactCompletionEmitted: boolean;
   rotationInProgress: boolean;
   generation: number;
+  configSyncEpoch: number;
   activeTurnGeneration: number;
   activeTurnReady: Promise<boolean> | null;
   resolveActiveTurnReady: ((ready: boolean) => void) | null;
@@ -419,6 +420,8 @@ export class CopilotSdkProvider implements TransportProvider, InteractiveQuestio
   private sdk: typeof import('@microsoft/copilot-sdk') | null = null;
   private client: CopilotClientLike | null = null;
   private sessions = new Map<string, CopilotSessionState>();
+  private routeEpochs = new Map<string, number>();
+  private nextRouteEpoch = 0;
   private readonly questions = new PendingQuestionRegistry<{ answer: string; wasFreeform: boolean }>();
   private readonly pendingQuestionChoices = new Map<string, string[]>();
   private userInputSeq = 0;
@@ -568,6 +571,7 @@ export class CopilotSdkProvider implements TransportProvider, InteractiveQuestio
       state.pendingApprovals.clear();
     }
     this.sessions.clear();
+    this.routeEpochs.clear();
     this.poisonedSessionIds.clear();
     if (this.client) {
       try { await this.client.stop(); } catch {}
@@ -586,20 +590,47 @@ export class CopilotSdkProvider implements TransportProvider, InteractiveQuestio
       : config.settings;
     const posture = resolveCopilotPermissionPosture(this.config as Record<string, unknown> | null, effectiveSettings);
     if (existing && !config.fresh) {
+      const expectedRouteEpoch = this.getRouteEpoch(routeId);
+      let expectedGeneration = existing.generation;
+      const modeChanged = existing.permissionMode !== posture.permissionMode
+        || existing.autoApprovePermissions !== posture.autoApprovePermissions;
+      const shouldMutateRoute = (isNonEmptyString(config.resumeId) && config.resumeId !== existing.sessionId)
+        || modeChanged
+        || config.settings !== undefined;
+      const expectedConfigSyncEpoch = shouldMutateRoute ? ++existing.configSyncEpoch : existing.configSyncEpoch;
       existing.sessionName = config.sessionName ?? existing.sessionName;
       existing.projectName = config.projectName ?? existing.projectName;
       existing.serverId = config.serverId ?? existing.serverId;
       if (isNonEmptyString(config.agentId)) existing.model = config.agentId;
-      const modeChanged = existing.permissionMode !== posture.permissionMode
-        || existing.autoApprovePermissions !== posture.autoApprovePermissions;
       if (isNonEmptyString(config.resumeId) && config.resumeId !== existing.sessionId) {
-        await this.replaceSession(existing, config.resumeId, effectiveSettings);
+        expectedGeneration = await this.replaceSession(
+          existing,
+          config.resumeId,
+          effectiveSettings,
+          expectedRouteEpoch,
+          expectedConfigSyncEpoch,
+        );
       } else if (modeChanged || config.settings !== undefined) {
         if (modeChanged) {
-          await this.syncExistingSessionPermissionMode(existing, posture, effectiveSettings);
+          expectedGeneration = await this.syncExistingSessionPermissionMode(
+            existing,
+            posture,
+            effectiveSettings,
+            expectedRouteEpoch,
+            expectedConfigSyncEpoch,
+          );
         } else {
           existing.sessionSettings = effectiveSettings;
         }
+      }
+      if (
+        this.sessions.get(routeId) !== existing
+        || existing.generation !== expectedGeneration
+        || existing.configSyncEpoch !== expectedConfigSyncEpoch
+        || this.getRouteEpoch(routeId) !== expectedRouteEpoch
+        || !this.client
+      ) {
+        throw this.makeRouteSupersededError(routeId, 'session update');
       }
       this.emitSessionInfo(routeId, {
         resumeId: existing.sessionId,
@@ -608,8 +639,13 @@ export class CopilotSdkProvider implements TransportProvider, InteractiveQuestio
       });
       return routeId;
     }
+    const expectedRouteEpoch = this.bumpRouteEpoch(routeId);
     if (existing && config.fresh) {
-      await this.endSession(routeId);
+      this.detachSessionState(existing);
+      try { await existing.session.disconnect?.(); } catch {}
+      if (this.getRouteEpoch(routeId) !== expectedRouteEpoch || !this.client) {
+        throw this.makeRouteSupersededError(routeId, 'fresh session teardown');
+      }
     }
 
     const model = isNonEmptyString(config.agentId) ? config.agentId : this.resolveDefaultModel();
@@ -622,6 +658,13 @@ export class CopilotSdkProvider implements TransportProvider, InteractiveQuestio
       ...(isResumeCreate ? { resumeId: config.resumeId } : {}),
       rejectOnAnyRefusal: isResumeCreate,
     });
+    if (this.getRouteEpoch(routeId) !== expectedRouteEpoch || !this.client) {
+      const current = this.sessions.get(routeId);
+      if (session.sessionId !== current?.sessionId) {
+        try { await session.disconnect?.(); } catch {}
+      }
+      throw this.makeRouteSupersededError(routeId, 'session creation');
+    }
     const state: CopilotSessionState = {
       routeId,
       sessionName: config.sessionName,
@@ -649,6 +692,7 @@ export class CopilotSdkProvider implements TransportProvider, InteractiveQuestio
       compactCompletionEmitted: false,
       rotationInProgress: false,
       generation: 0,
+      configSyncEpoch: 0,
       activeTurnGeneration: 0,
       activeTurnReady: null,
       resolveActiveTurnReady: null,
@@ -671,14 +715,22 @@ export class CopilotSdkProvider implements TransportProvider, InteractiveQuestio
 
   async endSession(sessionId: string): Promise<void> {
     const state = this.getSessionState(sessionId);
-    if (!state) return;
+    if (!state) {
+      this.bumpRouteEpoch(sessionId);
+      return;
+    }
+    this.bumpRouteEpoch(state.routeId);
     this.detachSessionState(state);
     try { await state.session.disconnect?.(); } catch {}
   }
 
   async detachSession(sessionId: string): Promise<void> {
     const state = this.getSessionState(sessionId);
-    if (!state) return;
+    if (!state) {
+      this.bumpRouteEpoch(sessionId);
+      return;
+    }
+    this.bumpRouteEpoch(state.routeId);
     this.detachSessionState(state);
   }
 
@@ -1541,9 +1593,16 @@ export class CopilotSdkProvider implements TransportProvider, InteractiveQuestio
     if (state.rotationInProgress || this.poisonedSessionIds.has(state.sessionId)) return;
     state.rotationInProgress = true;
     const expectedGeneration = state.generation;
+    const expectedRouteEpoch = this.getRouteEpoch(state.routeId);
     const ownsRoute = (): boolean =>
       this.sessions.get(state.routeId) === state
-      && state.generation === expectedGeneration;
+      && state.generation === expectedGeneration
+      && this.getRouteEpoch(state.routeId) === expectedRouteEpoch
+      && this.client !== null;
+    if (!ownsRoute()) {
+      state.rotationInProgress = false;
+      return;
+    }
     this.settleActiveTurnReady(state, false);
     this.questions.release(state.routeId);
     this.pendingQuestionChoices.delete(state.routeId);
@@ -1714,7 +1773,16 @@ export class CopilotSdkProvider implements TransportProvider, InteractiveQuestio
     state: CopilotSessionState,
     posture: ReturnType<typeof resolveCopilotPermissionPosture>,
     nextSettings: SessionConfig['settings'],
-  ): Promise<void> {
+    expectedRouteEpoch: number,
+    expectedConfigSyncEpoch: number,
+  ): Promise<number> {
+    const expectedGeneration = state.generation;
+    const ownsRoute = (): boolean =>
+      this.sessions.get(state.routeId) === state
+      && state.generation === expectedGeneration
+      && state.configSyncEpoch === expectedConfigSyncEpoch
+      && this.getRouteEpoch(state.routeId) === expectedRouteEpoch
+      && this.client !== null;
     const setMode = state.session.rpc?.permissions?.setMode;
     if (typeof setMode === 'function') {
       let result: CopilotPermissionModeResult | undefined;
@@ -1725,13 +1793,16 @@ export class CopilotSdkProvider implements TransportProvider, InteractiveQuestio
         threw = true;
         logger.warn({ provider: this.id, routeId: state.routeId, targetMode: posture.permissionMode, err }, 'Copilot permissions.setMode failed; rebinding session');
       }
+      if (!ownsRoute()) {
+        throw this.makeRouteSupersededError(state.routeId, 'permission mode sync');
+      }
       if (!threw) {
         const verified = this.verifyPermissionModeResult(posture, result);
         if (verified.ok) {
           state.sessionSettings = nextSettings;
           state.permissionMode = verified.permissionMode;
           state.autoApprovePermissions = verified.autoApprovePermissions;
-          return;
+          return expectedGeneration;
         }
         // Explicit refusal from setMode: retain previous valid settings and align authoritative posture without redundant resume.
         const retainedPosture = resolveCopilotPermissionPosture(
@@ -1750,18 +1821,32 @@ export class CopilotSdkProvider implements TransportProvider, InteractiveQuestio
         );
       }
     }
-    await this.replaceSession(state, state.sessionId, nextSettings);
+    return await this.replaceSession(
+      state,
+      state.sessionId,
+      nextSettings,
+      expectedRouteEpoch,
+      expectedConfigSyncEpoch,
+    );
   }
 
   private async replaceSession(
     state: CopilotSessionState,
     resumeId: string,
     nextSettings: SessionConfig['settings'] = state.sessionSettings,
-  ): Promise<void> {
+    expectedRouteEpoch: number = this.getRouteEpoch(state.routeId),
+    expectedConfigSyncEpoch: number = state.configSyncEpoch,
+  ): Promise<number> {
     this.settleActiveTurnReady(state, false);
     const oldSessionId = state.sessionId;
     const oldSession = state.session;
     const expectedGeneration = state.generation;
+    const ownsPreAttachRoute = (): boolean =>
+      this.sessions.get(state.routeId) === state
+      && state.generation === expectedGeneration
+      && state.configSyncEpoch === expectedConfigSyncEpoch
+      && this.getRouteEpoch(state.routeId) === expectedRouteEpoch
+      && this.client !== null;
     const { session: resumed, verified, refusalError } = await this.openVerifiedSdkSession({
       sessionConfig: {
         sessionKey: state.routeId,
@@ -1781,12 +1866,12 @@ export class CopilotSdkProvider implements TransportProvider, InteractiveQuestio
       oldSessionId,
       rejectOnAnyRefusal: true,
     });
-    if (this.sessions.get(state.routeId) !== state || state.generation !== expectedGeneration) {
+    if (!ownsPreAttachRoute()) {
       const current = this.sessions.get(state.routeId);
       if (resumed.sessionId !== current?.sessionId) {
         try { await resumed.disconnect?.(); } catch {}
       }
-      return;
+      throw this.makeRouteSupersededError(state.routeId, 'session rebind');
     }
     if (refusalError) {
       const retainedPosture = resolveCopilotPermissionPosture(
@@ -1826,6 +1911,13 @@ export class CopilotSdkProvider implements TransportProvider, InteractiveQuestio
     state.rotationInProgress = false;
     state.sessionSystemTextInjected = undefined;
     this.attachSession(state);
+    const attachedGeneration = state.generation;
+    const ownsPostAttachRoute = (): boolean =>
+      this.sessions.get(state.routeId) === state
+      && state.generation === attachedGeneration
+      && state.configSyncEpoch === expectedConfigSyncEpoch
+      && this.getRouteEpoch(state.routeId) === expectedRouteEpoch
+      && this.client !== null;
     if (refusalError) {
       // Same-ID resume already replaced the client's active session route: keep the
       // listener and authoritative posture aligned on `resumed` (without adopting the
@@ -1844,13 +1936,19 @@ export class CopilotSdkProvider implements TransportProvider, InteractiveQuestio
       try {
         await this.assertConnected().deleteSession(oldSessionId);
       } catch (error) {
-        this.emitStatus(state.routeId, {
-          status: 'warning',
-          label: 'Previous Copilot session could not be deleted',
-        });
+        if (ownsPostAttachRoute()) {
+          this.emitStatus(state.routeId, {
+            status: 'warning',
+            label: 'Previous Copilot session could not be deleted',
+          });
+        }
         logger.warn({ err: error, provider: this.id, sessionId: oldSessionId }, 'Failed to delete replaced Copilot session');
       }
     }
+    if (!ownsPostAttachRoute()) {
+      throw this.makeRouteSupersededError(state.routeId, 'session rebind cleanup');
+    }
+    return attachedGeneration;
   }
 
   private getSessionState(sessionId: string): CopilotSessionState | undefined {
@@ -1860,6 +1958,24 @@ export class CopilotSdkProvider implements TransportProvider, InteractiveQuestio
       if (state.sessionId === sessionId) return state;
     }
     return undefined;
+  }
+
+  private getRouteEpoch(routeId: string): number {
+    return this.routeEpochs.get(routeId) ?? 0;
+  }
+
+  private bumpRouteEpoch(routeId: string): number {
+    const next = ++this.nextRouteEpoch;
+    this.routeEpochs.set(routeId, next);
+    return next;
+  }
+
+  private makeRouteSupersededError(routeId: string, action: string): ProviderError {
+    return this.makeError(
+      PROVIDER_ERROR_CODES.CANCELLED,
+      `Copilot session route '${routeId}' lost ownership during ${action}`,
+      true,
+    );
   }
 
   private isCurrentGeneration(state: CopilotSessionState, generation: number): boolean {

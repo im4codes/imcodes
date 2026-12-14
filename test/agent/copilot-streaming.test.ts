@@ -917,4 +917,193 @@ describe('CopilotSdkProvider streaming accumulator', () => {
 
     await provider.disconnect();
   });
+
+  it('rejects superseded downgrade/rebind/setMode/createSession requests without overwriting newer route resumeId or permissions', async () => {
+    const createHandlers: Array<() => Promise<Record<string, any>>> = [];
+    const resumeHandlers: Array<(_id: string, cfg: Record<string, any>) => Promise<Record<string, any>>> = [];
+    const eventHandlers = new Map<string, (event: Record<string, any>) => void>();
+    const configsBySessionId = new Map<string, Record<string, any>>();
+
+    const makeSess = (sessionId: string, overrides: Record<string, any> = {}) => ({
+      sessionId,
+      send: vi.fn().mockResolvedValue(undefined),
+      abort: vi.fn().mockResolvedValue(undefined),
+      setModel: vi.fn().mockResolvedValue(undefined),
+      disconnect: vi.fn().mockResolvedValue(undefined),
+      on: vi.fn((cb: (event: Record<string, any>) => void) => {
+        eventHandlers.set(sessionId, cb);
+        return () => {
+          if (eventHandlers.get(sessionId) === cb) eventHandlers.delete(sessionId);
+        };
+      }),
+      permissionModeResult: { success: true, mode: 'allow-all' },
+      ...overrides,
+    });
+
+    class RaceClient {
+      start = vi.fn().mockResolvedValue(undefined);
+      stop = vi.fn().mockResolvedValue(undefined);
+      getStatus = vi.fn().mockResolvedValue({ version: '1.0.117', protocolVersion: 4 });
+      getAuthStatus = vi.fn().mockResolvedValue({ isAuthenticated: true });
+      listModels = vi.fn().mockResolvedValue([]);
+      createSession = vi.fn().mockImplementation(async (cfg: Record<string, any>) => {
+        const next = createHandlers.shift();
+        if (!next) throw new Error('Unexpected createSession call');
+        const sess = await next();
+        configsBySessionId.set(sess.sessionId, cfg);
+        return sess;
+      });
+      resumeSession = vi.fn().mockImplementation(async (id: string, cfg: Record<string, any>) => {
+        const next = resumeHandlers.shift();
+        if (!next) throw new Error('Unexpected resumeSession call');
+        const sess = await next(id, cfg);
+        configsBySessionId.set(sess.sessionId, cfg);
+        return sess;
+      });
+      listSessions = vi.fn().mockResolvedValue([]);
+      deleteSession = vi.fn().mockResolvedValue(undefined);
+    }
+
+    copilotSdkRuntimeHooks.loadSdk = vi.fn().mockResolvedValue({ CopilotClient: RaceClient } as unknown as typeof import('@microsoft/copilot-sdk'));
+    const provider = new CopilotSdkProvider();
+    const sessionInfos: Array<{ routeId: string; resumeId?: string }> = [];
+    const completions: Array<{ routeId: string; content: string }> = [];
+    provider.onSessionInfo((routeId, info) => sessionInfos.push({ routeId, resumeId: info.resumeId }));
+    provider.onComplete((routeId, msg) => completions.push({ routeId, content: msg.content }));
+    await provider.connect({ binaryPath: 'copilot' });
+
+    // 1. Hanging same-ID downgrade (no setMode) superseded by fresh: true
+    let resolveOldResume!: (sess: Record<string, any>) => void;
+    let enteredOldResume!: () => void;
+    const oldResumeEntered = new Promise<void>((r) => { enteredOldResume = r; });
+    const oldSess = makeSess('old-1');
+    const freshSess = makeSess('fresh-1');
+    const resumedOldManual = makeSess('old-1', { permissionModeResult: { success: true, mode: 'manual' } });
+    createHandlers.push(async () => oldSess);
+    createHandlers.push(async () => freshSess);
+    resumeHandlers.push(
+      () => new Promise((resolve) => {
+        resolveOldResume = resolve;
+        enteredOldResume();
+      }),
+    );
+
+    await provider.createSession({ sessionKey: 'r-downgrade-race', cwd: '/tmp/project' });
+    const downgradePromise = provider.createSession({
+      sessionKey: 'r-downgrade-race',
+      cwd: '/tmp/project',
+      settings: { dangerouslySkipPermissions: false },
+    });
+    await oldResumeEntered;
+    await provider.createSession({
+      sessionKey: 'r-downgrade-race',
+      cwd: '/tmp/project',
+      fresh: true,
+    });
+    resolveOldResume(resumedOldManual);
+
+    await expect(downgradePromise).rejects.toMatchObject({ code: 'CANCELLED' });
+    expect(sessionInfos.filter((i) => i.routeId === 'r-downgrade-race').map((i) => i.resumeId))
+      .toEqual(['old-1', 'fresh-1']);
+    await expect(configsBySessionId.get('fresh-1')!.permissions.onRequest({ kind: 'shell', toolCallId: 't-fresh', command: 'pwd' }))
+      .resolves.toEqual({ kind: 'approved' });
+    await provider.send('r-downgrade-race', 'ping fresh');
+    expect(freshSess.send).toHaveBeenCalledTimes(1);
+    eventHandlers.get('fresh-1')!({ type: 'assistant.message', data: { messageId: 'm-f1', content: 'fresh-ok' } });
+    eventHandlers.get('fresh-1')!({ type: 'session.idle', data: {} });
+    await vi.waitFor(() => expect(completions).toContainEqual({ routeId: 'r-downgrade-race', content: 'fresh-ok' }), { timeout: 500 });
+
+    // 2. Hanging cross-ID replaceSession superseded by fresh: true disconnects late resumed orphan
+    let resolveCrossResume!: (sess: Record<string, any>) => void;
+    let enteredCrossResume!: () => void;
+    const crossResumeEntered = new Promise<void>((r) => { enteredCrossResume = r; });
+    const crossOld = makeSess('cross-old');
+    const crossLate = makeSess('cross-other');
+    const crossFresh = makeSess('cross-fresh');
+    createHandlers.push(async () => crossOld);
+    createHandlers.push(async () => crossFresh);
+    resumeHandlers.push(
+      () => new Promise((resolve) => {
+        resolveCrossResume = resolve;
+        enteredCrossResume();
+      }),
+    );
+    await provider.createSession({ sessionKey: 'r-cross-race', cwd: '/tmp/project' });
+    const crossRebind = provider.createSession({ sessionKey: 'r-cross-race', cwd: '/tmp/project', resumeId: 'cross-other' });
+    await crossResumeEntered;
+    await provider.createSession({ sessionKey: 'r-cross-race', cwd: '/tmp/project', fresh: true });
+    resolveCrossResume(crossLate);
+    await expect(crossRebind).rejects.toMatchObject({ code: 'CANCELLED' });
+    expect(crossLate.disconnect).toHaveBeenCalledTimes(1);
+    expect(sessionInfos.filter((i) => i.routeId === 'r-cross-race').map((i) => i.resumeId))
+      .toEqual(['cross-old', 'cross-fresh']);
+    await provider.send('r-cross-race', 'ping cross fresh');
+    expect(crossFresh.send).toHaveBeenCalledTimes(1);
+
+    // 3. Hanging setMode (success / refused / throwing) superseded by fresh: true never mutates, falls back, or emits old resumeId
+    for (const [idx, outcome] of (['ok', 'refuse', 'throw'] as const).entries()) {
+      const routeKey = `r-setmode-${outcome}`;
+      let resolveSetMode!: (res: { success: boolean; mode: 'manual' | 'allow-all'; reason?: string }) => void;
+      let rejectSetMode!: (err: Error) => void;
+      let enteredSetMode!: () => void;
+      const setModeStarted = new Promise<void>((r) => { enteredSetMode = r; });
+      const oldSetModeSess = makeSess(`sm-old-${idx}`, {
+        rpc: {
+          permissions: {
+            setMode: vi.fn(() => new Promise((resolve, reject) => {
+              resolveSetMode = resolve;
+              rejectSetMode = reject;
+              enteredSetMode();
+            })),
+          },
+        },
+      });
+      const freshSetModeSess = makeSess(`sm-fresh-${idx}`);
+      createHandlers.push(async () => oldSetModeSess);
+      createHandlers.push(async () => freshSetModeSess);
+
+      await provider.createSession({ sessionKey: routeKey, cwd: '/tmp/project' });
+      const syncPromise = provider.createSession({
+        sessionKey: routeKey,
+        cwd: '/tmp/project',
+        settings: { dangerouslySkipPermissions: false },
+      });
+      await setModeStarted;
+      await provider.createSession({ sessionKey: routeKey, cwd: '/tmp/project', fresh: true });
+      if (outcome === 'ok') resolveSetMode({ success: true, mode: 'manual' });
+      else if (outcome === 'refuse') resolveSetMode({ success: false, mode: 'allow-all', reason: 'policy' });
+      else rejectSetMode(new Error('late rpc error'));
+
+      await expect(syncPromise).rejects.toMatchObject({ code: 'CANCELLED' });
+      expect(resumeHandlers).toHaveLength(0);
+      expect(sessionInfos.filter((i) => i.routeId === routeKey).map((i) => i.resumeId))
+        .toEqual([`sm-old-${idx}`, `sm-fresh-${idx}`]);
+      await expect(configsBySessionId.get(`sm-fresh-${idx}`)!.permissions.onRequest({ kind: 'shell', toolCallId: `sm-${idx}`, command: 'pwd' }))
+        .resolves.toEqual({ kind: 'approved' });
+      await provider.send(routeKey, `after-${outcome}`);
+      expect(freshSetModeSess.send).toHaveBeenCalledTimes(1);
+    }
+
+    // 4. Initial createSession interrupted by endSession disconnects late session and rejects CANCELLED
+    let resolveAbortedCreate!: (sess: Record<string, any>) => void;
+    let enteredAbortedCreate!: () => void;
+    const abortedCreateStarted = new Promise<void>((r) => { enteredAbortedCreate = r; });
+    const orphanCreated = makeSess('orphan-aborted-create');
+    createHandlers.push(
+      () => new Promise((resolve) => {
+        resolveAbortedCreate = resolve;
+        enteredAbortedCreate();
+      }),
+    );
+    const abortedCreatePromise = provider.createSession({ sessionKey: 'r-ended-mid-create', cwd: '/tmp/project' });
+    await abortedCreateStarted;
+    await provider.endSession('r-ended-mid-create');
+    resolveAbortedCreate(orphanCreated);
+    await expect(abortedCreatePromise).rejects.toMatchObject({ code: 'CANCELLED' });
+    expect(orphanCreated.disconnect).toHaveBeenCalledTimes(1);
+    expect(sessionInfos.filter((i) => i.routeId === 'r-ended-mid-create')).toHaveLength(0);
+    await expect(provider.send('r-ended-mid-create', 'should not exist')).rejects.toMatchObject({ code: 'SESSION_NOT_FOUND' });
+
+    await provider.disconnect();
+  });
 });
