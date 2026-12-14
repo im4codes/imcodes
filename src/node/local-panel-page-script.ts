@@ -1334,13 +1334,13 @@ export const LOCAL_PANEL_PAGE_SCRIPT = String.raw`
         var charLen = pw.length;
         localPwErrorKey = '';
         localPwServerError = '';
-        if (charLen < 12) {
+        if (charLen < 8) {
           localPwErrorKey = 'localPwTooShort';
           renderLocalPassword();
           $('localPwInput').focus();
           return;
         }
-        if (charLen > 256) {
+        if (charLen > 32) {
           localPwErrorKey = 'localPwTooLong';
           renderLocalPassword();
           $('localPwInput').focus();

@@ -31,6 +31,8 @@ namespace imcodes::aidesk::fs_delegate {
 inline constexpr char kRequestFlag[] = "--aidesk-fs-request";
 // Root-owned tree the node creates: <root>/<uid>/<request>.req. Every directory in it is root:wheel 0755 so a user can search it but never create in it.
 inline constexpr char kProductionRuntimeRoot[] = "/private/var/run/imcodes-node/fs-delegate";
+// System-wide TCC database used when the console user's ~/Library/Application Support/com.apple.TCC/TCC.db does not exist.
+inline constexpr char kSystemTccDatabasePath[] = "/Library/Application Support/com.apple.TCC/TCC.db";
 // Mirror of MACOS_FS_DELEGATE_LIMITS in shared/macos-fs-delegate.ts.
 inline constexpr std::int64_t kRequestTtlMs = 10'000;
 inline constexpr std::int64_t kMaxClockSkewMs = 1'000;
@@ -61,6 +63,10 @@ struct Options {
   // An empty path skips the probe unless `require_full_disk_access_probe` is set, in which case it counts as "cannot tell".
   bool require_full_disk_access_probe = false;
   std::string full_disk_access_probe_path;
+  // Optional fallback TCC database probed ONLY when `full_disk_access_probe_path` is empty or
+  // does not exist (`ENOENT`/`ENOTDIR`). An explicit `EPERM`/`EACCES` on the primary path still
+  // refuses immediately as `permission_denied`.
+  std::string fallback_full_disk_access_probe_path;
   std::size_t max_entries = kMaxEntries;
   std::size_t max_answer_bytes = kMaxAnswerBytes;
 };

@@ -958,23 +958,41 @@ describe('local single-machine password & direct attended contracts', () => {
     expect(resolveRemoteDesktopPasswordExpiresAt(REMOTE_DESKTOP_PASSWORD_POLICY.ONE_DAY, now)).toBe(now + 86_400_000);
   });
 
-  it('validates set/clear/query client messages and enforces 12..256 UTF-8 password bytes', () => {
+  it('validates set/clear/query client messages and enforces 8..32 UTF-8 password bytes', () => {
     expect(validateRemoteDesktopLocalPasswordClientMessage({
       type: REMOTE_DESKTOP_LOCAL_PASSWORD_MSG.SET,
       requestId: 'req-local-1',
       hostId: 'host-00000000-0000-4000-8000-000000000001',
       daemonGeneration: 3,
-      password: 'valid-local-pw',
+      password: 'validpw8',
       policy: REMOTE_DESKTOP_PASSWORD_POLICY.ONCE,
     }).ok).toBe(true);
 
-    // 11 bytes rejected
+    // 7 bytes rejected
     expect(validateRemoteDesktopLocalPasswordClientMessage({
       type: REMOTE_DESKTOP_LOCAL_PASSWORD_MSG.SET,
       requestId: 'req-local-2',
       hostId: 'host-00000000-0000-4000-8000-000000000001',
       daemonGeneration: 3,
-      password: 'elevenbytes',
+      password: 'seven77',
+      policy: REMOTE_DESKTOP_PASSWORD_POLICY.ONE_HOUR,
+    }).ok).toBe(false);
+
+    // 32 bytes accepted, 33 bytes rejected
+    expect(validateRemoteDesktopLocalPasswordClientMessage({
+      type: REMOTE_DESKTOP_LOCAL_PASSWORD_MSG.SET,
+      requestId: 'req-local-2a',
+      hostId: 'host-00000000-0000-4000-8000-000000000001',
+      daemonGeneration: 3,
+      password: 'a'.repeat(32),
+      policy: REMOTE_DESKTOP_PASSWORD_POLICY.ONE_HOUR,
+    }).ok).toBe(true);
+    expect(validateRemoteDesktopLocalPasswordClientMessage({
+      type: REMOTE_DESKTOP_LOCAL_PASSWORD_MSG.SET,
+      requestId: 'req-local-2b',
+      hostId: 'host-00000000-0000-4000-8000-000000000001',
+      daemonGeneration: 3,
+      password: 'a'.repeat(33),
       policy: REMOTE_DESKTOP_PASSWORD_POLICY.ONE_HOUR,
     }).ok).toBe(false);
 

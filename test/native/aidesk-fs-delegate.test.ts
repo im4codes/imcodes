@@ -59,15 +59,22 @@ describe('aidesk fs delegate: metadata timestamp oracle', () => {
   });
 });
 
-async function run(requestFile: string, options: { dir?: string; chainStart?: string; trustedUid?: number; now?: number; probe?: string; requireProbe?: boolean } = {}): Promise<MacosFsDelegateAnswer> {
-  const result = await runNative(binary, [
+async function run(requestFile: string, options: { dir?: string; chainStart?: string; trustedUid?: number; now?: number; probe?: string; requireProbe?: boolean; fallbackProbe?: string } = {}): Promise<MacosFsDelegateAnswer> {
+  const args = [
     requestFile,
     options.dir ?? requestDir,
     options.chainStart ?? root,
     String(options.trustedUid ?? uid),
     String(options.now ?? NOW),
-    ...(options.probe === undefined ? [] : [options.probe, ...(options.requireProbe ? ['require'] : [])]),
-  ]);
+  ];
+  if (options.probe !== undefined) {
+    args.push(options.probe);
+    if (options.requireProbe || options.fallbackProbe !== undefined) {
+      args.push(options.requireProbe ? 'require' : 'optional');
+      if (options.fallbackProbe !== undefined) args.push(options.fallbackProbe);
+    }
+  }
+  const result = await runNative(binary, args);
   expect(result.status).toBe(0);
   const answer = parseMacosFsDelegateAnswer(result.stdout);
   expect(answer, `unparseable answer: ${JSON.stringify(result.stdout)}`).not.toBeNull();
@@ -285,6 +292,31 @@ describe.skipIf(!HAVE_COMPILER)('aidesk fs delegate (native core)', () => {
       expectRefused(await run(writeRequest(), { probe: '', requireProbe: true }), MACOS_FS_DELEGATE_REASON.PERMISSION_UNKNOWN);
       expect((await run(writeRequest({}, 'second.req'), { probe: '' })).ok).toBe(true);
     });
+
+    it.skipIf(uid === 0)('falls back to system TCC database when user TCC database is missing, without overriding EPERM denial', async () => {
+      writeFileSync(join(fixtureDir, 'a.txt'), 'x');
+      const missingUserTcc = join(root, 'no-user-tcc', 'TCC.db');
+      const systemTcc = join(root, 'system-tcc.db');
+      writeFileSync(systemTcc, 'x');
+
+      // Missing user TCC + readable system TCC -> allowed (fixes mini-2 where ~/Library/Application Support/com.apple.TCC is absent)
+      expect((await run(writeRequest({}, 'fb1.req'), { probe: missingUserTcc, requireProbe: true, fallbackProbe: systemTcc })).ok).toBe(true);
+
+      // Missing user TCC + unreadable system TCC -> permission_denied
+      chmodSync(systemTcc, 0o000);
+      expectRefused(await run(writeRequest({}, 'fb2.req'), { probe: missingUserTcc, requireProbe: true, fallbackProbe: systemTcc }), MACOS_FS_DELEGATE_REASON.PERMISSION_DENIED);
+
+      // Unreadable user TCC + readable system TCC -> MUST fail closed (permission_denied), never bypass via fallback
+      const deniedUserTcc = join(root, 'user-tcc.db');
+      writeFileSync(deniedUserTcc, 'x');
+      chmodSync(deniedUserTcc, 0o000);
+      chmodSync(systemTcc, 0o644);
+      expectRefused(await run(writeRequest({}, 'fb3.req'), { probe: deniedUserTcc, requireProbe: true, fallbackProbe: systemTcc }), MACOS_FS_DELEGATE_REASON.PERMISSION_DENIED);
+      chmodSync(deniedUserTcc, 0o644);
+
+      // Both missing -> permission_unknown
+      expectRefused(await run(writeRequest({}, 'fb4.req'), { probe: missingUserTcc, requireProbe: true, fallbackProbe: join(root, 'missing-sys-tcc.db') }), MACOS_FS_DELEGATE_REASON.PERMISSION_UNKNOWN);
+    });
   });
 
   describe('malformed requests', () => {
@@ -351,7 +383,8 @@ describe('aidesk fs delegate: native constants mirror the shared protocol', () =
     const source = readFileSync(join(SOURCE, 'aidesk_fs_delegate.cc'), 'utf8');
     expect(source).toMatch(/alarm\(kSelfTimeoutSeconds\)/u);
     expect(source).toContain('/Library/Application Support/com.apple.TCC/TCC.db');
-    expect(source.indexOf('FullDiskAccessProbeAllows(options.full_disk_access_probe_path)')).toBeLessThan(source.indexOf('realpath(requested.c_str()'));
+    expect(source).toContain('kSystemTccDatabasePath');
+    expect(source.indexOf('FullDiskAccessProbeRefusal(options)')).toBeLessThan(source.indexOf('realpath(requested.c_str()'));
   });
   it('uses every helper reason code the shared module names, spelled the same', () => {
     const source = readFileSync(join(SOURCE, 'aidesk_fs_delegate.cc'), 'utf8');

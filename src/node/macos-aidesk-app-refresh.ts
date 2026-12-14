@@ -95,10 +95,27 @@ async function defaultReadInstalledVersion(appPath: string): Promise<string | un
   }
 }
 
+export function parseLsappinfoCfBundleVersion(out: string): string | undefined {
+  const bundleMatch = /"?CFBundleVersion"?="([^"]+)"/u.exec(out);
+  if (bundleMatch?.[1]) {
+    const trimmed = bundleMatch[1].trim();
+    if (trimmed) return trimmed;
+  }
+  const re = /(?:^|\s)Version="([^"]+)"/gu;
+  let match: RegExpExecArray | null;
+  while ((match = re.exec(out)) !== null) {
+    const prefix = out.slice(0, match.index);
+    if (/(?:Runtime|Resources)\s*$/iu.test(prefix)) continue;
+    const trimmed = match[1]?.trim();
+    if (trimmed) return trimmed;
+  }
+  return undefined;
+}
+
 async function defaultReadRunningVersion(user: MacosUserSession, pid: number): Promise<string | undefined> {
   try {
     const out = await execText('/bin/launchctl', ['asuser', String(user.uid), '/usr/bin/lsappinfo', 'info', '-only', 'version', '-app', `pid:${pid}`]);
-    return /"CFBundleVersion"="([^"]+)"/u.exec(out)?.[1];
+    return parseLsappinfoCfBundleVersion(out);
   } catch {
     return undefined;
   }

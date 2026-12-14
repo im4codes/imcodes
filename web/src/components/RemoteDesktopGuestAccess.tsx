@@ -484,7 +484,7 @@ export function RemoteDesktopGuestAccess({
               <label>{t('remote_desktop.guest.password')}
                 <input
                   type="password"
-                  maxLength={256}
+                  maxLength={32}
                   autoComplete="current-password"
                   placeholder={t('remote_desktop.guest.password_optional_placeholder')}
                   value={password}

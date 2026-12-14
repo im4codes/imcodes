@@ -236,12 +236,29 @@ const char* ReadRequestFile(const std::string& path, const Options& options, std
   return nullptr;
 }
 
-// nullptr when the helper may carry on (the probe opened, or there is no probe and none is required); otherwise the reason to answer.
-const char* FullDiskAccessProbeRefusal(const Options& options) {
-  if (options.full_disk_access_probe_path.empty()) return options.require_full_disk_access_probe ? kPermissionUnknown : nullptr;
-  const int fd = open(options.full_disk_access_probe_path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
-  if (fd >= 0) { close(fd); return nullptr; }
+const char* ProbeTccFile(const std::string& path) {
+  const int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+  if (fd >= 0) {
+    close(fd);
+    return nullptr;
+  }
   return (errno == EPERM || errno == EACCES) ? kPermissionDenied : kPermissionUnknown;
+}
+
+// nullptr when the helper may carry on (a probe opened, or there is no probe and none is required); otherwise the reason to answer.
+const char* FullDiskAccessProbeRefusal(const Options& options) {
+  if (!options.full_disk_access_probe_path.empty()) {
+    const char* primary = ProbeTccFile(options.full_disk_access_probe_path);
+    if (primary == nullptr || primary == kPermissionDenied) return primary;
+    if (!options.fallback_full_disk_access_probe_path.empty()) {
+      return ProbeTccFile(options.fallback_full_disk_access_probe_path);
+    }
+    return primary;
+  }
+  if (!options.fallback_full_disk_access_probe_path.empty()) {
+    return ProbeTccFile(options.fallback_full_disk_access_probe_path);
+  }
+  return options.require_full_disk_access_probe ? kPermissionUnknown : nullptr;
 }
 
 // `list_meta`: size / modified time / created time per entry, each a non-negative integer or `-` when the helper could not read it.
@@ -372,6 +389,7 @@ int FsDelegateMain(int argc, char** argv) {
   if (const struct passwd* entry = getpwuid(getuid())) {
     options.full_disk_access_probe_path = std::string(entry->pw_dir) + "/Library/Application Support/com.apple.TCC/TCC.db";
   }
+  options.fallback_full_disk_access_probe_path = kSystemTccDatabasePath;
   // Never outlive the node's own timeout, whatever the helper is blocked on.
   alarm(kSelfTimeoutSeconds);
   options.now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();

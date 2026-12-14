@@ -1393,8 +1393,8 @@ export function isRemoteDesktopPreProofResponseSafe(value: unknown): boolean {
 
 export const REMOTE_DESKTOP_ACCESS_LIMITS = {
   STEP_UP_DIGEST_LENGTH: 64,
-  PASSWORD_MIN_BYTES: 12,
-  PASSWORD_MAX_BYTES: 256,
+  PASSWORD_MIN_BYTES: 8,
+  PASSWORD_MAX_BYTES: 32,
   WALL_MAX_HOSTS: 16,
 } as const;
 

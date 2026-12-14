@@ -769,26 +769,26 @@ describe('RemoteDesktopGuestAccess', () => {
     expect(screen.queryByText('remote_desktop.guest.public_id_invalid_hint')).toBeNull();
     expect((screen.getByRole('button', { name: 'remote_desktop.guest.connect_with_consent' }) as HTMLButtonElement).disabled).toBe(false);
 
-    // Non-empty short password (< 12 bytes) shows short password hint and disables submit
-    fireEvent.input(screen.getByLabelText(/password/), { target: { value: 'short' } });
+    // Non-empty short password (< 8 bytes) shows short password hint and disables submit
+    fireEvent.input(screen.getByLabelText(/password/), { target: { value: 'seven77' } });
     expect(screen.getByText('remote_desktop.guest.password_too_short_hint')).toBeTruthy();
     expect((screen.getByRole('button', { name: 'remote_desktop.guest.connect' }) as HTMLButtonElement).disabled).toBe(true);
     fireEvent.submit(form);
     expect(provePassword).not.toHaveBeenCalled();
 
-    // Overlong UTF-8 password (> 256 bytes) shows long password hint and disables submit
-    fireEvent.input(screen.getByLabelText(/password/), { target: { value: '密'.repeat(90) } });
+    // Overlong UTF-8 password (> 32 bytes) shows long password hint and disables submit
+    fireEvent.input(screen.getByLabelText(/password/), { target: { value: '密'.repeat(11) } });
     expect(screen.getByText('remote_desktop.guest.password_too_long_hint')).toBeTruthy();
     expect((screen.getByRole('button', { name: 'remote_desktop.guest.connect' }) as HTMLButtonElement).disabled).toBe(true);
 
-    // Valid >= 12-byte password submits with numeric 4668926325
-    fireEvent.input(screen.getByLabelText(/password/), { target: { value: 'valid-secret-12' } });
+    // Valid >= 8-byte password (8..32 bytes) submits with numeric 4668926325
+    fireEvent.input(screen.getByLabelText(/password/), { target: { value: 'eight888' } });
     expect(screen.queryByText('remote_desktop.guest.password_too_short_hint')).toBeNull();
     expect(screen.queryByText('remote_desktop.guest.password_too_long_hint')).toBeNull();
     fireEvent.click(screen.getByRole('button', { name: 'remote_desktop.guest.connect' }));
     await waitFor(() => expect(provePassword).toHaveBeenCalledWith(expect.objectContaining({
       publicNodeId: 4668926325,
-      password: 'valid-secret-12',
+      password: 'eight888',
     })));
   });
 });

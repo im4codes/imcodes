@@ -88,8 +88,8 @@ pub const REMOTE_DESKTOP_LOCAL_PASSWORD_MSG_SET: &str = "remote_desktop.local_pa
 pub const REMOTE_DESKTOP_LOCAL_PASSWORD_MSG_CLEAR: &str = "remote_desktop.local_password.clear";
 pub const REMOTE_DESKTOP_LOCAL_PASSWORD_MSG_QUERY: &str = "remote_desktop.local_password.query";
 pub const REMOTE_DESKTOP_LOCAL_PASSWORD_MSG_STATE: &str = "remote_desktop.local_password.state";
-pub const REMOTE_DESKTOP_LOCAL_PASSWORD_MIN_BYTES: usize = 12;
-pub const REMOTE_DESKTOP_LOCAL_PASSWORD_MAX_BYTES: usize = 256;
+pub const REMOTE_DESKTOP_LOCAL_PASSWORD_MIN_BYTES: usize = 8;
+pub const REMOTE_DESKTOP_LOCAL_PASSWORD_MAX_BYTES: usize = 32;
 
 pub const CONTROLLED_NODE_WORKER_REFRESH_MSG_REQUEST: &str =
     "controlled_node.worker_refresh_request";
@@ -1759,15 +1759,15 @@ mod tests {
         }))
         .is_ok());
 
-        assert_eq!(validate_local_password_secret("11bytesabcd"), Err("password_too_short"));
-        assert!(validate_local_password_secret("12bytesabcde").is_ok());
-        assert!(validate_local_password_secret(&"a".repeat(256)).is_ok());
+        assert_eq!(validate_local_password_secret("7bytesa"), Err("password_too_short"));
+        assert!(validate_local_password_secret("8bytesab").is_ok());
+        assert!(validate_local_password_secret(&"a".repeat(32)).is_ok());
         assert_eq!(
-            validate_local_password_secret(&"a".repeat(257)),
+            validate_local_password_secret(&"a".repeat(33)),
             Err("password_too_long")
         );
         assert_eq!(
-            validate_local_password_secret("12bytes_abcd"),
+            validate_local_password_secret("8bytes_a"),
             Err("password_invalid_chars")
         );
         assert_eq!(

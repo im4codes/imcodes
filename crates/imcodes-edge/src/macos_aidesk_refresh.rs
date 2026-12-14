@@ -26,6 +26,10 @@ pub const AIDESK_REFRESH_TERMINATE_WAIT_MS: u64 = 5_000;
 pub const AIDESK_REFRESH_SHUTDOWN_FINALIZE_WAIT_MS: u64 = 1_000;
 pub const AIDESK_REFRESH_TERMINATE_POLL_MS: u64 = 250;
 pub const AIDESK_APP_REFRESH_STATE_FILE: &str = "aidesk-app-refresh.json";
+pub const AIDESK_HELPER_SYNC_STATE_FILE: &str = "aidesk-helper-sync.json";
+pub const AIDESK_HELPER_SYNC_SETTLED_INTERVAL_MS: u64 = 6 * 60 * 60 * 1000;
+pub const AIDESK_HELPER_SYNC_RETRY_BASE_MS: u64 = 60 * 1000;
+pub const AIDESK_HELPER_SYNC_RETRY_MAX_MS: u64 = 60 * 60 * 1000;
 const QUIET_LOG_TICKS: u32 = 12;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -144,19 +148,67 @@ pub fn parse_aidesk_menu_bar_processes(
     found
 }
 
-/// Extracts `"CFBundleVersion"="<value>"` from `lsappinfo info -only version -app pid:<pid>` output.
+/// Extracts the running bundle version from `lsappinfo info -only version -app pid:<pid>`
+/// output. Handles both `"CFBundleVersion"="<value>"` (and unquoted `CFBundleVersion=...`) as
+/// well as real macOS `lsappinfo` output that renders `Version="<value>"`, while ignoring
+/// non-bundle version phrases such as `Runtime Version="..."` or `Sealed Resources version="..."`.
 pub fn parse_lsappinfo_cf_bundle_version(stdout: &str) -> Option<String> {
-    let idx = stdout.find("\"CFBundleVersion\"")?;
-    let rest = stdout[idx + "\"CFBundleVersion\"".len()..].trim_start();
-    let rest = rest.strip_prefix('=')?.trim_start();
-    let rest = rest.strip_prefix('"')?;
-    let end = rest.find('"')?;
-    let ver = rest[..end].trim();
-    if ver.is_empty() {
-        None
-    } else {
-        Some(ver.to_string())
+    fn extract_quoted_value(after_key: &str) -> Option<String> {
+        let rest = after_key.trim_start();
+        let rest = rest.strip_prefix('=')?.trim_start();
+        let rest = rest.strip_prefix('"')?;
+        let end = rest.find('"')?;
+        let ver = rest[..end].trim();
+        if ver.is_empty() {
+            None
+        } else {
+            Some(ver.to_string())
+        }
     }
+
+    for key in ["\"CFBundleVersion\"", "CFBundleVersion"] {
+        let mut search_from = 0;
+        while let Some(rel) = stdout[search_from..].find(key) {
+            let idx = search_from + rel;
+            let boundary_ok = idx == 0
+                || stdout[..idx]
+                    .chars()
+                    .next_back()
+                    .is_some_and(|c| c.is_whitespace() || c == ',' || c == ';');
+            if boundary_ok {
+                if let Some(ver) = extract_quoted_value(&stdout[idx + key.len()..]) {
+                    return Some(ver);
+                }
+            }
+            search_from = idx + key.len();
+        }
+    }
+
+    let mut search_from = 0;
+    while let Some(rel) = stdout[search_from..].find("Version=") {
+        let idx = search_from + rel;
+        let boundary_ok = idx == 0
+            || stdout[..idx]
+                .chars()
+                .next_back()
+                .is_some_and(char::is_whitespace);
+        if boundary_ok {
+            let prev_word = stdout[..idx]
+                .split_whitespace()
+                .next_back()
+                .unwrap_or("");
+            if !prev_word.eq_ignore_ascii_case("runtime")
+                && !prev_word.eq_ignore_ascii_case("resources")
+            {
+                if let Some(ver) = extract_quoted_value(&stdout[idx + "Version".len()..]) {
+                    return Some(ver);
+                }
+            }
+        }
+        search_from = idx + "Version=".len();
+    }
+
+    None
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -334,36 +386,33 @@ pub fn resolve_aidesk_app_refresh_state_path(cfg: &EdgeConfig) -> PathBuf {
         .join(AIDESK_APP_REFRESH_STATE_FILE)
 }
 
-pub fn read_aidesk_app_refresh_state(path: &Path) -> AideskAppRefreshState {
+fn read_json_state_file<T: serde::de::DeserializeOwned + Default>(path: &Path) -> T {
     let Ok(meta) = std::fs::symlink_metadata(path) else {
-        return AideskAppRefreshState::default();
+        return T::default();
     };
     if meta.file_type().is_symlink() || !meta.is_file() {
-        return AideskAppRefreshState::default();
+        return T::default();
     }
     let Ok(raw) = std::fs::read_to_string(path) else {
-        return AideskAppRefreshState::default();
+        return T::default();
     };
-    serde_json::from_str::<AideskAppRefreshState>(&raw).unwrap_or_default()
+    serde_json::from_str::<T>(&raw).unwrap_or_default()
 }
 
-pub fn write_aidesk_app_refresh_state(
-    path: &Path,
-    state: &AideskAppRefreshState,
-) -> Result<(), String> {
+fn write_json_state_file<T: Serialize>(path: &Path, state: &T, tmp_prefix: &str) -> Result<(), String> {
     if let Ok(meta) = std::fs::symlink_metadata(path) {
         if meta.file_type().is_symlink() {
-            return Err("aidesk_refresh_state_symlink_forbidden".to_string());
+            return Err(format!("{tmp_prefix}_symlink_forbidden"));
         }
     }
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
-        .ok_or_else(|| "aidesk_refresh_state_missing_parent".to_string())?;
-    std::fs::create_dir_all(parent).map_err(|e| format!("aidesk_refresh_mkdir:{e}"))?;
-    let serialized = serde_json::to_string(state).map_err(|e| format!("aidesk_refresh_json:{e}"))?;
+        .ok_or_else(|| format!("{tmp_prefix}_missing_parent"))?;
+    std::fs::create_dir_all(parent).map_err(|e| format!("{tmp_prefix}_mkdir:{e}"))?;
+    let serialized = serde_json::to_string(state).map_err(|e| format!("{tmp_prefix}_json:{e}"))?;
     let temp = parent.join(format!(
-        "{AIDESK_APP_REFRESH_STATE_FILE}.{}.{}.tmp",
+        "{tmp_prefix}.{}.{}.tmp",
         std::process::id(),
         uuid::Uuid::new_v4()
     ));
@@ -378,9 +427,9 @@ pub fn write_aidesk_app_refresh_state(
         }
         let mut f = opts
             .open(&temp)
-            .map_err(|e| format!("aidesk_refresh_tmp_open:{e}"))?;
+            .map_err(|e| format!("{tmp_prefix}_tmp_open:{e}"))?;
         f.write_all(format!("{serialized}\n").as_bytes())
-            .map_err(|e| format!("aidesk_refresh_tmp_write:{e}"))?;
+            .map_err(|e| format!("{tmp_prefix}_tmp_write:{e}"))?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -394,9 +443,146 @@ pub fn write_aidesk_app_refresh_state(
     }
     std::fs::rename(&temp, path).map_err(|e| {
         let _ = std::fs::remove_file(&temp);
-        format!("aidesk_refresh_rename:{e}")
+        format!("{tmp_prefix}_rename:{e}")
     })?;
     Ok(())
+}
+
+pub fn read_aidesk_app_refresh_state(path: &Path) -> AideskAppRefreshState {
+    read_json_state_file(path)
+}
+
+pub fn write_aidesk_app_refresh_state(
+    path: &Path,
+    state: &AideskAppRefreshState,
+) -> Result<(), String> {
+    write_json_state_file(path, state, AIDESK_APP_REFRESH_STATE_FILE)
+}
+
+/// Persisted throttling/backoff state for edge background syncing of `open-computer-use.app.zip`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AideskHelperSyncState {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_checked_daemon_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_attempt_at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_success_at_ms: Option<u64>,
+    #[serde(default)]
+    pub consecutive_failures: u32,
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn resolve_aidesk_helper_sync_state_path(cfg: &EdgeConfig) -> PathBuf {
+    cfg.credential_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(&cfg.state_dir)
+        .join(AIDESK_HELPER_SYNC_STATE_FILE)
+}
+
+pub fn read_aidesk_helper_sync_state(path: &Path) -> AideskHelperSyncState {
+    read_json_state_file(path)
+}
+
+pub fn write_aidesk_helper_sync_state(
+    path: &Path,
+    state: &AideskHelperSyncState,
+) -> Result<(), String> {
+    write_json_state_file(path, state, AIDESK_HELPER_SYNC_STATE_FILE)
+}
+
+/// Decides whether the edge background loop should fetch/verify the latest remote
+/// `open-computer-use.app.zip` artifact now. Immediately fires once when `daemon_version`
+/// advances (e.g., right after an `imcodes-node` upgrade), backs off exponentially on network
+/// errors, and otherwise re-checks at `AIDESK_HELPER_SYNC_SETTLED_INTERVAL_MS`.
+pub fn should_attempt_remote_aidesk_helper_sync(
+    state: &AideskHelperSyncState,
+    daemon_version: &str,
+    installed_version: Option<&str>,
+    now_ms: u64,
+) -> bool {
+    let target_ver = daemon_version.trim();
+    if target_ver.is_empty() {
+        return false;
+    }
+    if state.last_checked_daemon_version.as_deref() != Some(target_ver) {
+        return true;
+    }
+    let Some(last_attempt) = state.last_attempt_at_ms else {
+        return true;
+    };
+    let elapsed = now_ms.saturating_sub(last_attempt);
+    if state.consecutive_failures > 0 {
+        let shift = state.consecutive_failures.saturating_sub(1).min(6);
+        let backoff = AIDESK_HELPER_SYNC_RETRY_BASE_MS
+            .saturating_mul(1u64 << shift)
+            .min(AIDESK_HELPER_SYNC_RETRY_MAX_MS);
+        return elapsed >= backoff;
+    }
+    if installed_version.is_none() {
+        return elapsed >= AIDESK_HELPER_SYNC_RETRY_BASE_MS;
+    }
+    elapsed >= AIDESK_HELPER_SYNC_SETTLED_INTERVAL_MS
+}
+
+pub fn record_aidesk_helper_sync_attempt(
+    prev: &AideskHelperSyncState,
+    daemon_version: &str,
+    now_ms: u64,
+    succeeded: bool,
+) -> AideskHelperSyncState {
+    let target_ver = daemon_version.trim().to_string();
+    let same_ver = prev.last_checked_daemon_version.as_deref() == Some(target_ver.as_str());
+    let next_failures = if succeeded {
+        0
+    } else if same_ver {
+        prev.consecutive_failures.saturating_add(1)
+    } else {
+        1
+    };
+    AideskHelperSyncState {
+        last_checked_daemon_version: Some(target_ver),
+        last_attempt_at_ms: Some(now_ms),
+        last_success_at_ms: if succeeded {
+            Some(now_ms)
+        } else {
+            prev.last_success_at_ms
+        },
+        consecutive_failures: next_failures,
+    }
+}
+
+/// Selects the newest valid staged `open-computer-use.app.zip` archive under `state_dir`,
+/// supporting both `<state_dir>/computer-use-helper/darwin-universal/open-computer-use.app.zip`
+/// and the legacy flat `<state_dir>/computer-use-helper/open-computer-use.app.zip` layout.
+pub fn select_macos_aidesk_archive_path(state_dir: &Path) -> Option<PathBuf> {
+    let helper_dir = state_dir.join("computer-use-helper");
+    let candidates = [
+        helper_dir
+            .join("darwin-universal")
+            .join("open-computer-use.app.zip"),
+        helper_dir.join("open-computer-use.app.zip"),
+    ];
+    let mut best: Option<(PathBuf, std::time::SystemTime)> = None;
+    for path in candidates {
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            continue;
+        }
+        let modified = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+        let take = match &best {
+            None => true,
+            Some((_, best_mtime)) => modified > *best_mtime,
+        };
+        if take {
+            best = Some((path, modified));
+        }
+    }
+    best.map(|(p, _)| p)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -937,6 +1123,64 @@ mod macos_real {
             )
             .unwrap_or_else(|| PathBuf::from(MACOS_AIDESK_RESPONSIBLE_APP_PATH))
         }
+
+        async fn read_plist_bundle_version(app_path: &Path) -> Option<String> {
+            let app_meta = std::fs::symlink_metadata(app_path).ok()?;
+            if app_meta.file_type().is_symlink() || !app_meta.is_dir() {
+                return None;
+            }
+            let plist = app_path.join("Contents").join("Info.plist");
+            let plist_meta = std::fs::symlink_metadata(&plist).ok()?;
+            if plist_meta.file_type().is_symlink() || !plist_meta.is_file() {
+                return None;
+            }
+            let out = exec_text_bounded(
+                "/usr/bin/plutil",
+                &[
+                    "-extract".to_string(),
+                    "CFBundleVersion".to_string(),
+                    "raw".to_string(),
+                    "-o".to_string(),
+                    "-".to_string(),
+                    plist.to_string_lossy().into_owned(),
+                ],
+            )
+            .await
+            .ok()?;
+            let trimmed = out.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        }
+
+        fn plist_mtime_nanos(app_path: &Path) -> Option<u128> {
+            let plist = app_path.join("Contents").join("Info.plist");
+            let meta = std::fs::symlink_metadata(&plist).ok()?;
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return None;
+            }
+            meta.modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_nanos())
+        }
+
+        fn archive_cache_key(path: &Path) -> Option<(u64, u128, u64)> {
+            use std::os::unix::fs::MetadataExt;
+            let meta = std::fs::symlink_metadata(path).ok()?;
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return None;
+            }
+            let mtime_nanos = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            Some((meta.len(), mtime_nanos, meta.ino()))
+        }
     }
 
     fn terminate_macos_pid(pid: u32) -> Result<(), String> {
@@ -968,27 +1212,71 @@ mod macos_real {
         fn ensure_installed(&self) -> RefreshBoxFuture<'_, Result<bool, String>> {
             Box::pin(async move {
                 use sha2::{Digest, Sha256};
-                use std::os::unix::fs::MetadataExt;
 
-                let archive_path = self
-                    .cfg
-                    .state_dir
-                    .join("computer-use-helper")
-                    .join("darwin-universal")
-                    .join("open-computer-use.app.zip");
-                let Ok(meta) = std::fs::symlink_metadata(&archive_path) else {
+                let before_app = Self::resolve_app_path();
+                let before_ver = Self::read_plist_bundle_version(&before_app).await;
+                let before_plist_mtime = Self::plist_mtime_nanos(&before_app);
+
+                let sync_path = resolve_aidesk_helper_sync_state_path(&self.cfg);
+                let sync_state = read_aidesk_helper_sync_state(&sync_path);
+                let now_ms = now_epoch_ms();
+                if let Ok(cred) = crate::enrollment::load_credential(&self.cfg.credential_path) {
+                    if should_attempt_remote_aidesk_helper_sync(
+                        &sync_state,
+                        crate::config::DAEMON_VERSION,
+                        before_ver.as_deref(),
+                        now_ms,
+                    ) {
+                        let remote_res = crate::computer_use::ensure_computer_use_helper_installed(
+                            &self.cfg.state_dir,
+                            &cred,
+                        )
+                        .await;
+                        let next_sync = record_aidesk_helper_sync_attempt(
+                            &sync_state,
+                            crate::config::DAEMON_VERSION,
+                            now_ms,
+                            remote_res.is_ok(),
+                        );
+                        let _ = write_aidesk_helper_sync_state(&sync_path, &next_sync);
+                        match remote_res {
+                            Ok(_) => {
+                                let downloaded_zip = self
+                                    .cfg
+                                    .state_dir
+                                    .join("computer-use-helper")
+                                    .join("darwin-universal")
+                                    .join("open-computer-use.app.zip");
+                                if select_macos_aidesk_archive_path(&self.cfg.state_dir).as_deref()
+                                    == Some(downloaded_zip.as_path())
+                                {
+                                    if let Some(key) = Self::archive_cache_key(&downloaded_zip) {
+                                        *self.installed_archive_key.lock().await = Some(key);
+                                    }
+                                }
+                                let after_app = Self::resolve_app_path();
+                                let after_ver = Self::read_plist_bundle_version(&after_app).await;
+                                let after_plist_mtime = Self::plist_mtime_nanos(&after_app);
+                                if after_ver != before_ver || after_plist_mtime != before_plist_mtime
+                                {
+                                    return Ok(true);
+                                }
+                            }
+                            Err(err) => {
+                                eprintln!(
+                                    "imcodes-edge: aidesk helper remote sync failed: {err}"
+                                );
+                            }
+                        }
+                    }
+                }
+
+                let Some(archive_path) = select_macos_aidesk_archive_path(&self.cfg.state_dir) else {
                     return Ok(false);
                 };
-                if meta.file_type().is_symlink() || !meta.is_file() {
+                let Some(key) = Self::archive_cache_key(&archive_path) else {
                     return Ok(false);
-                }
-                let mtime_nanos = meta
-                    .modified()
-                    .ok()
-                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                    .map(|d| d.as_nanos())
-                    .unwrap_or(0);
-                let key = (meta.len(), mtime_nanos, meta.ino());
+                };
                 if *self.installed_archive_key.lock().await == Some(key) {
                     return Ok(false);
                 }
@@ -1030,36 +1318,7 @@ mod macos_real {
             &'a self,
             app_path: &'a Path,
         ) -> RefreshBoxFuture<'a, Option<String>> {
-            Box::pin(async move {
-                let app_meta = std::fs::symlink_metadata(app_path).ok()?;
-                if app_meta.file_type().is_symlink() || !app_meta.is_dir() {
-                    return None;
-                }
-                let plist = app_path.join("Contents").join("Info.plist");
-                let plist_meta = std::fs::symlink_metadata(&plist).ok()?;
-                if plist_meta.file_type().is_symlink() || !plist_meta.is_file() {
-                    return None;
-                }
-                let out = exec_text_bounded(
-                    "/usr/bin/plutil",
-                    &[
-                        "-extract".to_string(),
-                        "CFBundleVersion".to_string(),
-                        "raw".to_string(),
-                        "-o".to_string(),
-                        "-".to_string(),
-                        plist.to_string_lossy().into_owned(),
-                    ],
-                )
-                .await
-                .ok()?;
-                let trimmed = out.trim();
-                if trimmed.is_empty() {
-                    None
-                } else {
-                    Some(trimmed.to_string())
-                }
-            })
+            Box::pin(async move { Self::read_plist_bundle_version(app_path).await })
         }
 
         fn list_processes(&self) -> RefreshBoxFuture<'_, Result<String, String>> {
@@ -2198,5 +2457,133 @@ mod tests {
             .await
             .expect("scheduler loop must cancel promptly on shutdown_rx")
             .unwrap();
+    }
+
+    #[test]
+    fn parse_lsappinfo_handles_version_key_and_rejects_non_bundle_versions() {
+        // Verbatim output observed from `lsappinfo info -only version -app pid:98060` on mini-2 (mac)
+        let mini2_out =
+            r#" !cgsConnection !signalled type=[ NULL ]  flavor=[ NULL ]  Version="2026.11.8013-dev.7238" Arch=!!none "#;
+        assert_eq!(
+            parse_lsappinfo_cf_bundle_version(mini2_out).as_deref(),
+            Some("2026.11.8013-dev.7238")
+        );
+        assert_eq!(
+            parse_lsappinfo_cf_bundle_version(r#""CFBundleVersion"="2026.12.9000""#).as_deref(),
+            Some("2026.12.9000")
+        );
+        assert_eq!(
+            parse_lsappinfo_cf_bundle_version(r#"CFBundleVersion="2026.12.9001""#).as_deref(),
+            Some("2026.12.9001")
+        );
+        assert_eq!(
+            parse_lsappinfo_cf_bundle_version(
+                r#"Runtime Version="17.0" Sealed Resources version="2""#
+            ),
+            None
+        );
+        assert_eq!(parse_lsappinfo_cf_bundle_version(r#"Version="""#), None);
+    }
+
+    fn temp_test_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "imcodes-aidesk-refresh-{tag}-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn select_archive_supports_darwin_universal_and_legacy_flat_paths_without_symlinks() {
+        let dir = temp_test_dir("select-archive");
+        let helper = dir.join("computer-use-helper");
+        let arch = helper.join("darwin-universal");
+        std::fs::create_dir_all(&arch).unwrap();
+
+        // Only legacy flat zip present -> selected
+        let flat = helper.join("open-computer-use.app.zip");
+        std::fs::write(&flat, b"flat").unwrap();
+        assert_eq!(select_macos_aidesk_archive_path(&dir).as_deref(), Some(flat.as_path()));
+
+        // Sleep briefly or write newer darwin-universal zip -> newer mtime wins
+        std::thread::sleep(Duration::from_millis(20));
+        let universal = arch.join("open-computer-use.app.zip");
+        std::fs::write(&universal, b"universal").unwrap();
+        assert_eq!(
+            select_macos_aidesk_archive_path(&dir).as_deref(),
+            Some(universal.as_path())
+        );
+
+        // Symlinked archive is never selected
+        std::fs::remove_file(&universal).unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&flat, &universal).unwrap();
+            assert_eq!(select_macos_aidesk_archive_path(&dir).as_deref(), Some(flat.as_path()));
+            std::fs::remove_file(&universal).unwrap();
+        }
+        std::fs::remove_file(&flat).unwrap();
+        assert_eq!(select_macos_aidesk_archive_path(&dir), None);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn remote_aidesk_helper_sync_triggers_on_daemon_upgrade_and_throttles_retries() {
+        let dir = temp_test_dir("helper-sync-state");
+        let mut state = AideskHelperSyncState::default();
+        assert!(should_attempt_remote_aidesk_helper_sync(
+            &state,
+            "2026.12.9674-dev.8168",
+            Some("2026.12.8701-dev.7660"),
+            1_000_000,
+        ));
+
+        // Failure triggers backoff
+        state = record_aidesk_helper_sync_attempt(&state, "2026.12.9674-dev.8168", 1_000_000, false);
+        assert_eq!(state.consecutive_failures, 1);
+        assert!(!should_attempt_remote_aidesk_helper_sync(
+            &state,
+            "2026.12.9674-dev.8168",
+            Some("2026.12.8701-dev.7660"),
+            1_000_000 + AIDESK_HELPER_SYNC_RETRY_BASE_MS - 1,
+        ));
+        assert!(should_attempt_remote_aidesk_helper_sync(
+            &state,
+            "2026.12.9674-dev.8168",
+            Some("2026.12.8701-dev.7660"),
+            1_000_000 + AIDESK_HELPER_SYNC_RETRY_BASE_MS,
+        ));
+
+        // Success settles until AIDESK_HELPER_SYNC_SETTLED_INTERVAL_MS
+        state = record_aidesk_helper_sync_attempt(&state, "2026.12.9674-dev.8168", 1_100_000, true);
+        assert_eq!(state.consecutive_failures, 0);
+        assert!(!should_attempt_remote_aidesk_helper_sync(
+            &state,
+            "2026.12.9674-dev.8168",
+            Some("2026.12.9674-dev.8168"),
+            1_100_000 + AIDESK_HELPER_SYNC_SETTLED_INTERVAL_MS - 1,
+        ));
+        assert!(should_attempt_remote_aidesk_helper_sync(
+            &state,
+            "2026.12.9674-dev.8168",
+            Some("2026.12.9674-dev.8168"),
+            1_100_000 + AIDESK_HELPER_SYNC_SETTLED_INTERVAL_MS,
+        ));
+
+        // New daemon version immediately resets throttle and triggers a sync check
+        assert!(should_attempt_remote_aidesk_helper_sync(
+            &state,
+            "2026.12.9700-dev.8200",
+            Some("2026.12.9674-dev.8168"),
+            1_105_000,
+        ));
+
+        // Persist + reload roundtrip
+        let path = dir.join(AIDESK_HELPER_SYNC_STATE_FILE);
+        write_aidesk_helper_sync_state(&path, &state).unwrap();
+        assert_eq!(read_aidesk_helper_sync_state(&path), state);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

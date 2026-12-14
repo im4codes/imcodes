@@ -249,11 +249,13 @@ describe('remote desktop unattended password verifier', () => {
 
   it('enforces bounded strength without persisting plaintext', async () => {
     expect(validateUnattendedPasswordPolicy(null)).toEqual({ ok: false, error: 'invalid_type' });
-    expect(validateUnattendedPasswordPolicy('Aa1!short')).toEqual({ ok: false, error: 'too_short' });
+    expect(validateUnattendedPasswordPolicy('Aa1!sho')).toEqual({ ok: false, error: 'too_short' });
+    expect(validateUnattendedPasswordPolicy('Aa1!shor')).toEqual({ ok: true });
     expect(validateUnattendedPasswordPolicy('aaaaaaaaaaaa')).toEqual({ ok: false, error: 'too_weak' });
     expect(validateUnattendedPasswordPolicy(PASSWORD)).toEqual({ ok: true });
-    expect(validateUnattendedPasswordPolicy('长密码短语用于远程控制安全验证')).toEqual({ ok: true });
-    expect(validateUnattendedPasswordPolicy(`Aa1!${'x'.repeat(253)}`)).toEqual({
+    expect(validateUnattendedPasswordPolicy('长密码安全验证测试')).toEqual({ ok: true });
+    expect(validateUnattendedPasswordPolicy(`Aa1!Bc2@${'x'.repeat(24)}`)).toEqual({ ok: true });
+    expect(validateUnattendedPasswordPolicy(`Aa1!Bc2@${'x'.repeat(25)}`)).toEqual({
       ok: false,
       error: 'too_long',
     });

@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { useTranslation } from 'react-i18next';
 import {
+  REMOTE_DESKTOP_ACCESS_LIMITS,
   REMOTE_DESKTOP_LINK_DURATION_MS,
   REMOTE_DESKTOP_LINK_KIND,
   REMOTE_DESKTOP_LINK_USE_POLICY,
@@ -418,10 +419,10 @@ export function RemoteDesktopAccessManagement({
           <button type="button" disabled={busy || recoveryRequired} onClick={() => void beginPassword('change')}>{t('remote_desktop.access_password_change')}</button>
           <button type="button" class="danger" disabled={busy || recoveryRequired} onClick={() => void beginPassword('disable')}>{t('remote_desktop.access_password_disable')}</button>
         </div> : passwordAction && <>
-          <label>{t('remote_desktop.access_password_value')}<input ref={passwordRef} type="password" minLength={12} maxLength={256} autoComplete="new-password" value={password} onInput={(e) => setPassword(e.currentTarget.value)} /></label>
+          <label>{t('remote_desktop.access_password_value')}<input ref={passwordRef} type="password" minLength={REMOTE_DESKTOP_ACCESS_LIMITS.PASSWORD_MIN_BYTES} maxLength={REMOTE_DESKTOP_ACCESS_LIMITS.PASSWORD_MAX_BYTES} autoComplete="new-password" value={password} onInput={(e) => setPassword(e.currentTarget.value)} /></label>
           <p>{t('remote_desktop.access_password_strength')}</p>
           <div class="remote-desktop-access-actions">
-            <button type="button" disabled={busy || new TextEncoder().encode(password).length < 12} onClick={() => void finishPassword(passwordAction)}>{t('common.save')}</button>
+            <button type="button" disabled={busy || new TextEncoder().encode(password).length < REMOTE_DESKTOP_ACCESS_LIMITS.PASSWORD_MIN_BYTES || new TextEncoder().encode(password).length > REMOTE_DESKTOP_ACCESS_LIMITS.PASSWORD_MAX_BYTES} onClick={() => void finishPassword(passwordAction)}>{t('common.save')}</button>
             <button type="button" disabled={busy} onClick={() => void cancelPassword()}>{t('common.cancel')}</button>
           </div>
         </>}

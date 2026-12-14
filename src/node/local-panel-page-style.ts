@@ -49,7 +49,7 @@ h1,h2,h3{margin:0}
 .banner b{color:var(--text);display:block}
 .banner p{margin:0;color:var(--muted)}
 .top{display:grid;grid-template-columns:minmax(0,1fr);gap:14px;flex:none;align-items:stretch}
-.card{background:var(--surface);border:1px solid var(--line);border-radius:12px;box-shadow:var(--shadow);padding:16px 18px}
+.card{background:var(--surface);border:1px solid var(--line);border-radius:12px;box-shadow:var(--shadow);padding:16px 18px;min-width:0;max-width:100%}
 .hero{display:grid;grid-template-columns:minmax(0,1fr);gap:16px 28px;align-items:center;align-content:center}
 .eyebrow{font-size:12px;color:var(--muted);margin:0 0 4px;display:flex;align-items:center;gap:8px;flex-wrap:wrap}
 .devname{max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
@@ -130,12 +130,14 @@ h1,h2,h3{margin:0}
 .claim-body{display:flex;align-items:center;gap:14px;flex-wrap:wrap}
 input[type=url],input[type=password],input[type=text]{background:var(--surface);border:1px solid var(--line);border-radius:8px;padding:7px 10px;min-height:34px;width:100%;font:inherit;color:var(--text)}
 input[type=url]:hover,input[type=password]:hover,input[type=text]:hover{border-color:var(--muted)}
-.local-pw{padding:14px 16px;display:flex;flex-direction:column;gap:10px;flex:none}
-.local-pw-head{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}
-.local-pw-head h2{font-size:14px}
-.local-pw-grid{display:grid;grid-template-columns:minmax(150px,220px) minmax(0,1fr);gap:10px;align-items:end}
-.local-pw-input-row{display:flex;gap:8px;align-items:center;min-width:0}
-.local-pw-input-row input{flex:1;min-width:0}
+.local-pw{padding:14px 16px;display:flex;flex-direction:column;gap:10px;flex:none;min-width:0;max-width:100%}
+.local-pw-head{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;min-width:0}
+.local-pw-head h2{font-size:14px;min-width:0}
+.local-pw-head .pill{max-width:100%;min-width:0;white-space:normal;overflow-wrap:anywhere}
+.local-pw-grid{display:grid;grid-template-columns:minmax(140px,210px) minmax(0,1fr);gap:10px;align-items:end;min-width:0}
+.local-pw-input-row{display:flex;flex-wrap:wrap;gap:8px;align-items:center;min-width:0;max-width:100%}
+.local-pw-input-row input{flex:1 1 160px;min-width:0;max-width:100%}
+.local-pw-input-row .btn{flex:0 0 auto;white-space:nowrap}
 .local-pw-hint{margin:0;color:var(--muted);font-size:12px}
 .local-pw-err{margin:0;color:var(--danger);font-size:12px;font-weight:600}
 .consent-kv{margin:10px 0 8px}
@@ -163,7 +165,7 @@ input[type=url]:hover,input[type=password]:hover,input[type=text]:hover{border-c
 .empty svg{width:56px;height:56px;color:var(--line);margin:0 auto 8px;display:block}
 .empty b{display:block;color:var(--text);font-size:14px;margin-bottom:2px}
 .form{display:flex;flex-direction:column;gap:14px;max-width:560px}
-.field{display:flex;flex-direction:column;gap:6px}
+.field{display:flex;flex-direction:column;gap:6px;min-width:0;max-width:100%}
 .field label{font-weight:600}
 .field .hint{color:var(--muted);font-size:12px}
 select{background:var(--surface);border:1px solid var(--line);border-radius:8px;padding:7px 10px;min-height:34px;max-width:100%}
@@ -185,6 +187,9 @@ select:hover{border-color:var(--muted)}
 }
 @media (min-width:1240px){
 .top.has-perms .hero{grid-template-columns:auto minmax(250px,1fr)}
+}
+@media (max-width:780px){
+.local-pw-grid{grid-template-columns:minmax(0,1fr)}
 }
 @media (max-width:620px){
 .app{grid-template-columns:minmax(0,1fr);grid-template-rows:auto minmax(0,1fr)}

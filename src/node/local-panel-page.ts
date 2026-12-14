@@ -105,7 +105,7 @@ function pageBody(): string {
 <div class="local-pw-head"><h2 id="localPwTitle" data-t="localPwTitle"></h2><span class="pill" id="localPwPill"><i class="dot"></i><span id="localPwStatusText"></span></span></div>
 <div class="local-pw-grid">
 <div class="field"><label for="localPwPolicy" data-t="localPwPolicyLabel"></label><select id="localPwPolicy"><option value="once" data-t="localPwPolicyOnce"></option><option value="1h" data-t="localPwPolicy1h"></option><option value="1d" data-t="localPwPolicy1d"></option><option value="permanent" data-t="localPwPolicyPermanent"></option></select></div>
-<div class="field"><label for="localPwInput" data-t="localPwInputLabel"></label><div class="local-pw-input-row"><input id="localPwInput" type="password" minlength="12" maxlength="256" autocomplete="new-password" spellcheck="false" data-t-placeholder="localPwPlaceholder"><button class="btn small" id="localPwToggleBtn" type="button" data-t="localPwShow"></button><button class="btn small" id="localPwGenBtn" type="button" data-t="localPwGenerate"></button></div></div>
+<div class="field"><label for="localPwInput" data-t="localPwInputLabel"></label><div class="local-pw-input-row"><input id="localPwInput" type="password" minlength="8" maxlength="32" autocomplete="new-password" spellcheck="false" data-t-placeholder="localPwPlaceholder"><button class="btn small" id="localPwToggleBtn" type="button" data-t="localPwShow"></button><button class="btn small" id="localPwGenBtn" type="button" data-t="localPwGenerate"></button></div></div>
 </div>
 <p class="local-pw-hint" id="localPwLockedHint" hidden></p>
 <p class="local-pw-err" id="localPwErr" hidden></p>

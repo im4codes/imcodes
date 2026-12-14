@@ -182,11 +182,15 @@ describe('the Phase 2B unbound setup wizard markup and strings', () => {
     expect(page).toContain('id="localPwCard"');
     expect(page).toContain('id="localPwPolicy"');
     expect(page).toContain('id="localPwInput"');
+    expect(page).toContain('minlength="8" maxlength="32"');
     expect(page).toContain('id="localPwGenBtn"');
     expect(page).toContain('id="localPwCopyBtn"');
     expect(page).toContain('id="consentModal"');
     expect(page).toContain('id="consentAllowBtn"');
     expect(page).toContain('id="consentDenyBtn"');
+    expect(page).toContain('.local-pw-input-row{display:flex;flex-wrap:wrap;');
+    expect(page).toContain('.local-pw-head .pill{max-width:100%;min-width:0;');
+    expect(page).toContain('@media (max-width:780px)');
     expect(LOCAL_PANEL_PAGE_SCRIPT).toContain('renderLocalPassword');
     expect(LOCAL_PANEL_PAGE_SCRIPT).toContain('renderConsentModal');
     expect(LOCAL_PANEL_PAGE_SCRIPT).not.toMatch(/consentRequester'\)\.innerHTML/u);
@@ -966,8 +970,18 @@ describe('the Phase 2B unbound setup wizard markup and strings', () => {
       expect(new Set([...generated]).size).toBeGreaterThanOrEqual(8);
     }
 
-    // Non-alphanumeric characters are rejected client-side without POST
+    // Length boundaries (7 rejected, 8 & 32 accepted, 33 rejected) and non-alphanumeric rejection without POST
     const postCountBefore = postedActions.length;
+    byId.get('localPwInput')!.value = 'Ab12345';
+    byId.get('localPwSetBtn')!.onclick();
+    expect(byId.get('localPwErr')!.hidden).toBe(false);
+    expect(byId.get('localPwErr')!.textContent).toBe(LOCAL_PANEL_STRINGS.en.localPwTooShort);
+
+    byId.get('localPwInput')!.value = 'A'.repeat(33);
+    byId.get('localPwSetBtn')!.onclick();
+    expect(byId.get('localPwErr')!.hidden).toBe(false);
+    expect(byId.get('localPwErr')!.textContent).toBe(LOCAL_PANEL_STRINGS.en.localPwTooLong);
+
     for (const invalidPw of ['Has_Underscore12', 'Has!SpecialChar1', 'Has Space Inside1']) {
       byId.get('localPwInput')!.value = invalidPw;
       byId.get('localPwSetBtn')!.onclick();
@@ -975,6 +989,18 @@ describe('the Phase 2B unbound setup wizard markup and strings', () => {
       expect(byId.get('localPwErr')!.textContent).toBe(LOCAL_PANEL_STRINGS.en.localPwInvalidChars);
     }
     expect(postedActions.length).toBe(postCountBefore);
+
+    // 8-char and 32-char alphanumeric passwords pass client validation and dispatch local_password_set
+    byId.get('localPwInput')!.value = 'Abc12345';
+    byId.get('localPwSetBtn')!.onclick();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(postedActions.some((a) => a.action === 'local_password_set' && a.password === 'Abc12345')).toBe(true);
+
+    const exact32 = 'Abcd1234Efgh5678Ijkl9012Mnop3456';
+    byId.get('localPwInput')!.value = exact32;
+    byId.get('localPwSetBtn')!.onclick();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(postedActions.some((a) => a.action === 'local_password_set' && a.password === exact32)).toBe(true);
 
     // View-only connection MUST NOT lock password controls or allowSwitch
     currentState = {

@@ -12,7 +12,12 @@ import {
   recordAideskAppRefreshAttempt,
   type AideskAppRefreshState,
 } from '../../shared/aidesk-app-refresh.js';
-import { refreshMacosAideskApp, startMacosAideskAppRefresh, type AideskAppRefreshDeps } from '../../src/node/macos-aidesk-app-refresh.js';
+import {
+  parseLsappinfoCfBundleVersion,
+  refreshMacosAideskApp,
+  startMacosAideskAppRefresh,
+  type AideskAppRefreshDeps,
+} from '../../src/node/macos-aidesk-app-refresh.js';
 
 const APP = '/Library/Application Support/aidesk/aiDesk.to by IM.codes.app';
 const EXE = `${APP}/Contents/MacOS/aidesk-agent`;
@@ -225,5 +230,15 @@ describe('startMacosAideskAppRefresh', () => {
     const other = startMacosAideskAppRefresh({ platform: 'linux', activeConnections: () => 0 }, { schedule: () => { throw new Error('must not arm'); } });
     other();
     expect(AIDESK_APP_REFRESH_REASON.RESTARTED).toBe('restarted');
+  });
+
+  it('parses real macOS lsappinfo Version="..." output and rejects non-bundle version tokens', () => {
+    // Verbatim output observed from `lsappinfo info -only version -app pid:98060` on mini-2 (mac)
+    const mini2Out = ' !cgsConnection !signalled type=[ NULL ]  flavor=[ NULL ]  Version="2026.11.8013-dev.7238" Arch=!!none ';
+    expect(parseLsappinfoCfBundleVersion(mini2Out)).toBe('2026.11.8013-dev.7238');
+    expect(parseLsappinfoCfBundleVersion('"CFBundleVersion"="2026.12.9000"\n')).toBe('2026.12.9000');
+    expect(parseLsappinfoCfBundleVersion('CFBundleVersion="2026.12.9001"')).toBe('2026.12.9001');
+    expect(parseLsappinfoCfBundleVersion('Runtime Version="17.0" Sealed Resources version="2"')).toBeUndefined();
+    expect(parseLsappinfoCfBundleVersion('Version=""')).toBeUndefined();
   });
 });

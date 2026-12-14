@@ -478,7 +478,7 @@ export async function createVersionedDummyVerifier(input: {
   kdf?: UnattendedPasswordKdf;
 }): Promise<VersionedDummyVerifier> {
   const material = await deriveUnattendedPasswordVerifier({
-    password: 'IM.codes dummy verifier seed 2026!',
+    password: 'IM.codes dummy seed 2026!',
     peppers: input.peppers,
     kdf: input.kdf,
   });

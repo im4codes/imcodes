@@ -889,18 +889,36 @@ where
 }
 
 #[cfg(target_os = "macos")]
+fn log_macos_privacy_probe_diagnostic_once(slot: &'static std::sync::Mutex<Option<String>>, key: &str) {
+    if let Ok(mut guard) = slot.lock() {
+        if guard.as_deref() != Some(key) {
+            eprintln!("imcodes-edge: macos privacy probe diagnostic: {key}");
+            *guard = Some(key.to_string());
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
 async fn probe_macos_aidesk_app_permission_readiness_for_user(
     user: &MacosAquaUserSession,
 ) -> Option<MacosPermissionReadiness> {
+    static LAST_DIAG: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
     let verifier = RealAsyncMacosAppVerifier;
-    let candidate = resolve_installed_macos_aidesk_app_path_with(
+    let Some(candidate) = resolve_installed_macos_aidesk_app_path_with(
         &default_macos_aidesk_app_candidates(),
         is_unlinked_directory,
-    )?;
-    let canonical_app = verify_macos_app_bundle_async(&candidate, &verifier)
-        .await
-        .ok()?;
-    let stdout = run_verified_aidesk_app_command(
+    ) else {
+        log_macos_privacy_probe_diagnostic_once(&LAST_DIAG, "readiness:app_not_found");
+        return None;
+    };
+    let canonical_app = match verify_macos_app_bundle_async(&candidate, &verifier).await {
+        Ok(path) => path,
+        Err(err) => {
+            log_macos_privacy_probe_diagnostic_once(&LAST_DIAG, &format!("readiness:verify:{err}"));
+            return None;
+        }
+    };
+    let stdout = match run_verified_aidesk_app_command(
         &canonical_app,
         user,
         &["--aidesk-permission-readiness"],
@@ -908,8 +926,20 @@ async fn probe_macos_aidesk_app_permission_readiness_for_user(
         PERMISSION_READINESS_MAX_OUTPUT_BYTES,
     )
     .await
-    .ok()?;
-    parse_aidesk_permission_readiness_json(&stdout)
+    {
+        Ok(out) => out,
+        Err(err) => {
+            log_macos_privacy_probe_diagnostic_once(&LAST_DIAG, &format!("readiness:exec:{err}"));
+            return None;
+        }
+    };
+    let parsed = parse_aidesk_permission_readiness_json(&stdout);
+    if parsed.is_none() {
+        log_macos_privacy_probe_diagnostic_once(&LAST_DIAG, "readiness:unparseable_output");
+    } else if let Ok(mut guard) = LAST_DIAG.lock() {
+        *guard = None;
+    }
+    parsed
 }
 
 fn read_safe_contained_small_utf8(state_dir: &Path, file_name: &str, max_bytes: u64) -> Option<String> {
@@ -1461,13 +1491,14 @@ where
 async fn probe_macos_app_full_disk_access_for_user(
     user: &MacosAquaUserSession,
 ) -> MacosPermissionState {
+    static LAST_FDA_DIAG: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
     let verifier = RealAsyncMacosAppVerifier;
     let now_ms = current_epoch_ms();
     let mut nonce_bytes = [0u8; 16];
     rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut nonce_bytes);
     let nonce = hex_encode_bytes(&nonce_bytes);
     let user_clone = user.clone();
-    probe_macos_app_full_disk_access_with(
+    let state = probe_macos_app_full_disk_access_with(
         true,
         crate::config::is_effective_root(),
         &default_macos_aidesk_app_candidates(),
@@ -1479,17 +1510,27 @@ async fn probe_macos_app_full_disk_access_for_user(
         now_ms,
         &nonce,
         |canonical_app, u, req_arg| async move {
-            run_verified_aidesk_app_command(
+            let res = run_verified_aidesk_app_command(
                 &canonical_app,
                 &u,
                 &[AIDESK_FS_DELEGATE_REQUEST_FLAG, &req_arg],
                 FS_DELEGATE_PROBE_TIMEOUT,
                 FS_DELEGATE_MAX_OUTPUT_BYTES,
             )
-            .await
+            .await;
+            if let Err(ref err) = res {
+                log_macos_privacy_probe_diagnostic_once(&LAST_FDA_DIAG, &format!("fda:exec:{err}"));
+            }
+            res
         },
     )
-    .await
+    .await;
+    if state == MacosPermissionState::Unknown {
+        log_macos_privacy_probe_diagnostic_once(&LAST_FDA_DIAG, "fda:unknown");
+    } else if let Ok(mut guard) = LAST_FDA_DIAG.lock() {
+        *guard = None;
+    }
+    state
 }
 
 pub async fn probe_live_macos_panel_extras_with_scope(
