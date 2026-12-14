@@ -2045,6 +2045,29 @@ describe('Qoder SDK readiness and streaming fixtures', () => {
         expect(p.answerPendingQuestion('deck_alpha_worker', 'Fast', 'ask-q-1')).toBe(true);
         state.permissionResults.push(await askPromise1);
 
+        // Single-question with header in Web `[Header] value` format
+        const askHeaderSingle = call.options.canUseTool?.(
+          'AskUserQuestion',
+          { questions: [{ question: 'Target region?', header: 'Region', options: [{ label: 'us-east', description: 'US' }] }] },
+          { toolUseID: 'ask-q-header-1', signal: new AbortController().signal },
+        );
+        expect(p.answerPendingQuestion('deck_alpha_worker', '[Region] us-east', 'ask-q-header-1')).toBe(true);
+        state.permissionResults.push(await askHeaderSingle);
+
+        // Multi-question Web `[Header] value\n...` with multiSelect comma-space join
+        const askMulti = call.options.canUseTool?.(
+          'AskUserQuestion',
+          {
+            questions: [
+              { question: 'Target env?', header: 'Environment', options: [{ label: 'Staging', description: 'Stage' }] },
+              { question: 'Which checks?', header: 'Checks', multiSelect: true, options: [{ label: 'Types', description: 'TS' }, { label: 'Unit', description: 'Vitest' }] },
+            ],
+          },
+          { toolUseID: 'ask-q-multi', signal: new AbortController().signal },
+        );
+        expect(p.answerPendingQuestion('deck_alpha_worker', '[Environment] Staging\n[Checks] Types, Unit', 'ask-q-multi')).toBe(true);
+        state.permissionResults.push(await askMulti);
+
         // Single-question AskUserQuestionInput shape
         askPromise2 = call.options.canUseTool?.(
           'AskUserQuestion',
@@ -2070,6 +2093,26 @@ describe('Qoder SDK readiness and streaming fixtures', () => {
     expect(sdkMock.state.permissionResults[1]).toEqual({
       behavior: 'allow',
       updatedInput: {
+        questions: [{ question: 'Target region?', header: 'Region', options: [{ label: 'us-east', description: 'US' }] }],
+        answers: { 'Target region?': 'us-east' },
+      },
+    });
+    expect(sdkMock.state.permissionResults[2]).toEqual({
+      behavior: 'allow',
+      updatedInput: {
+        questions: [
+          { question: 'Target env?', header: 'Environment', options: [{ label: 'Staging', description: 'Stage' }] },
+          { question: 'Which checks?', header: 'Checks', multiSelect: true, options: [{ label: 'Types', description: 'TS' }, { label: 'Unit', description: 'Vitest' }] },
+        ],
+        answers: {
+          'Target env?': 'Staging',
+          'Which checks?': 'Types, Unit',
+        },
+      },
+    });
+    expect(sdkMock.state.permissionResults[3]).toEqual({
+      behavior: 'allow',
+      updatedInput: {
         question: 'Confirm deploy?',
         options: ['Yes', 'No'],
         answers: { 'Confirm deploy?': 'Yes' },
@@ -2090,8 +2133,8 @@ describe('Qoder SDK readiness and streaming fixtures', () => {
     await p.send(route, 'second');
     await vi.waitFor(() => expect(p.hasPendingQuestion(route, 'ask-q-cancel')).toBe(true));
     await p.cancel(route);
-    await vi.waitFor(() => expect(sdkMock.state.permissionResults).toHaveLength(3));
-    expect(sdkMock.state.permissionResults[2]).toMatchObject({ behavior: 'deny', interrupt: true });
+    await vi.waitFor(() => expect(sdkMock.state.permissionResults).toHaveLength(5));
+    expect(sdkMock.state.permissionResults[4]).toMatchObject({ behavior: 'deny', interrupt: true });
     expect(p.hasPendingQuestion(route)).toBe(false);
   });
 

@@ -56,6 +56,7 @@ import { ASK_QUESTION_WAIT_MS } from '../../../shared/ask-question-timing.js';
 import { isAskQuestionToolName } from '../../../shared/ask-question-normalize.js';
 import { INTERACTIVE_QUESTION_TOOL_NAME } from '../../../shared/codex-user-input.js';
 import type {
+  CopilotSession,
   CreateSessionOptions,
   GetAuthStatusResponse,
   GetStatusResponse,
@@ -74,6 +75,7 @@ type PreToolUseHookHandler = NonNullable<SessionHooks['onPreToolUse']>;
 type PreToolUseHookInput = Parameters<PreToolUseHookHandler>[0];
 type PreToolUseHookOutput = Awaited<ReturnType<PreToolUseHookHandler>>;
 export type CopilotPermissionMode = NonNullable<NonNullable<CreateSessionOptions['permissions']>['mode']>;
+export type CopilotPermissionModeResult = NonNullable<CopilotSession['permissionModeResult']>;
 
 const COPILOT_PERMISSION_MODES: readonly CopilotPermissionMode[] = ['manual', 'assisted', 'allow-all'];
 
@@ -116,6 +118,7 @@ export const copilotSdkRuntimeHooks: CopilotSdkRuntimeHooks = {
 
 type CopilotSessionLike = {
   sessionId: string;
+  permissionModeResult?: CopilotPermissionModeResult;
   send(options: MessageOptions): Promise<string | void>;
   abort(): Promise<void>;
   setModel(model: string, options?: Record<string, unknown>): Promise<void>;
@@ -131,7 +134,7 @@ type CopilotSessionLike = {
     permissions?: {
       setMode?: (params: {
         mode: CopilotPermissionMode;
-      }) => Promise<{ applied?: boolean; mode?: CopilotPermissionMode }>;
+      }) => Promise<CopilotPermissionModeResult>;
     };
   };
   disconnect?(): Promise<void>;
@@ -584,14 +587,17 @@ export class CopilotSdkProvider implements TransportProvider, InteractiveQuestio
       existing.sessionName = config.sessionName ?? existing.sessionName;
       existing.projectName = config.projectName ?? existing.projectName;
       existing.serverId = config.serverId ?? existing.serverId;
-      existing.sessionSettings = effectiveSettings;
-      existing.autoApprovePermissions = posture.autoApprovePermissions;
-      const modeChanged = existing.permissionMode !== posture.permissionMode;
       if (isNonEmptyString(config.agentId)) existing.model = config.agentId;
+      const modeChanged = existing.permissionMode !== posture.permissionMode
+        || existing.autoApprovePermissions !== posture.autoApprovePermissions;
       if (isNonEmptyString(config.resumeId) && config.resumeId !== existing.sessionId) {
-        await this.replaceSession(existing, config.resumeId);
-      } else if (modeChanged) {
-        await this.syncExistingSessionPermissionMode(existing, posture.permissionMode);
+        await this.replaceSession(existing, config.resumeId, effectiveSettings);
+      } else if (modeChanged || config.settings !== undefined) {
+        if (modeChanged) {
+          await this.syncExistingSessionPermissionMode(existing, posture, effectiveSettings);
+        } else {
+          existing.sessionSettings = effectiveSettings;
+        }
       }
       this.emitSessionInfo(routeId, {
         resumeId: existing.sessionId,
@@ -606,9 +612,20 @@ export class CopilotSdkProvider implements TransportProvider, InteractiveQuestio
 
     const model = isNonEmptyString(config.agentId) ? config.agentId : this.resolveDefaultModel();
     const effort = config.effort;
-    const session = config.skipCreate && isNonEmptyString(config.resumeId)
-      ? await this.resumeSdkSession(config.resumeId, config, model, effort)
+    const isResumeCreate = Boolean(config.skipCreate && isNonEmptyString(config.resumeId));
+    const session = isResumeCreate
+      ? await this.resumeSdkSession(config.resumeId!, config, model, effort)
       : await this.createSdkSession(config, model, effort);
+    const verified = this.verifyPermissionModeResult(posture, session.permissionModeResult);
+    if (!verified.ok && (isResumeCreate || !posture.autoApprovePermissions)) {
+      try { await session.disconnect?.(); } catch {}
+      throw this.makeError(
+        PROVIDER_ERROR_CODES.CONFIG_ERROR,
+        `Copilot refused permission mode '${posture.permissionMode}' (authoritative mode: '${verified.permissionMode}'${verified.reason ? `, reason: ${verified.reason}` : ''})`,
+        false,
+        session.permissionModeResult,
+      );
+    }
     const state: CopilotSessionState = {
       routeId,
       sessionName: config.sessionName,
@@ -620,8 +637,8 @@ export class CopilotSdkProvider implements TransportProvider, InteractiveQuestio
       model,
       effort,
       sessionSettings: config.settings,
-      permissionMode: posture.permissionMode,
-      autoApprovePermissions: posture.autoApprovePermissions,
+      permissionMode: verified.permissionMode,
+      autoApprovePermissions: verified.autoApprovePermissions,
       currentMessageId: null,
       currentText: '',
       completionEmittedForCurrentTurn: false,
@@ -1589,31 +1606,74 @@ export class CopilotSdkProvider implements TransportProvider, InteractiveQuestio
     }
   }
 
+  private verifyPermissionModeResult(
+    posture: ReturnType<typeof resolveCopilotPermissionPosture>,
+    result: CopilotPermissionModeResult | undefined,
+  ): {
+    ok: boolean;
+    permissionMode: CopilotPermissionMode;
+    autoApprovePermissions: boolean;
+    reason?: string;
+  } {
+    if (!result) {
+      return {
+        ok: true,
+        permissionMode: posture.permissionMode,
+        autoApprovePermissions: posture.autoApprovePermissions,
+      };
+    }
+    const authoritativeMode = result.mode;
+    const authoritativeAutoApprove = posture.maxPermissions
+      && authoritativeMode !== 'manual'
+      && authoritativeMode !== 'assisted';
+    if (result.success === false) {
+      return {
+        ok: false,
+        permissionMode: authoritativeMode,
+        autoApprovePermissions: authoritativeAutoApprove,
+        reason: result.reason,
+      };
+    }
+    return {
+      ok: true,
+      permissionMode: authoritativeMode,
+      autoApprovePermissions: authoritativeAutoApprove,
+    };
+  }
+
   private async syncExistingSessionPermissionMode(
     state: CopilotSessionState,
-    targetMode: CopilotPermissionMode,
+    posture: ReturnType<typeof resolveCopilotPermissionPosture>,
+    nextSettings: SessionConfig['settings'],
   ): Promise<void> {
     const setMode = state.session.rpc?.permissions?.setMode;
     if (typeof setMode === 'function') {
       try {
-        const result = await setMode({ mode: targetMode });
-        if (result?.applied !== false) {
-          state.permissionMode = result?.mode ?? targetMode;
+        const result = await setMode({ mode: posture.permissionMode });
+        const verified = this.verifyPermissionModeResult(posture, result);
+        if (verified.ok) {
+          state.sessionSettings = nextSettings;
+          state.permissionMode = verified.permissionMode;
+          state.autoApprovePermissions = verified.autoApprovePermissions;
           return;
         }
-        logger.warn({ provider: this.id, routeId: state.routeId, targetMode, result }, 'Copilot permissions.setMode refused mode switch; rebinding session');
+        logger.warn({ provider: this.id, routeId: state.routeId, targetMode: posture.permissionMode, result }, 'Copilot permissions.setMode refused mode switch; rebinding session');
       } catch (err) {
-        logger.warn({ provider: this.id, routeId: state.routeId, targetMode, err }, 'Copilot permissions.setMode failed; rebinding session');
+        logger.warn({ provider: this.id, routeId: state.routeId, targetMode: posture.permissionMode, err }, 'Copilot permissions.setMode failed; rebinding session');
       }
     }
-    await this.replaceSession(state, state.sessionId);
+    await this.replaceSession(state, state.sessionId, nextSettings);
   }
 
-  private async replaceSession(state: CopilotSessionState, resumeId: string): Promise<void> {
+  private async replaceSession(
+    state: CopilotSessionState,
+    resumeId: string,
+    nextSettings: SessionConfig['settings'] = state.sessionSettings,
+  ): Promise<void> {
     this.settleActiveTurnReady(state, false);
     const oldSessionId = state.sessionId;
     const oldSession = state.session;
-    const posture = resolveCopilotPermissionPosture(this.config as Record<string, unknown> | null, state.sessionSettings);
+    const posture = resolveCopilotPermissionPosture(this.config as Record<string, unknown> | null, nextSettings);
     const resumed = await this.resumeSdkSession(resumeId, {
       sessionKey: state.routeId,
       sessionName: state.sessionName,
@@ -1622,12 +1682,25 @@ export class CopilotSdkProvider implements TransportProvider, InteractiveQuestio
       cwd: state.cwd,
       agentId: state.model,
       effort: state.effort,
-      settings: state.sessionSettings,
+      settings: nextSettings,
       resumeId,
       skipCreate: true,
     }, state.model, state.effort);
-    state.permissionMode = posture.permissionMode;
-    state.autoApprovePermissions = posture.autoApprovePermissions;
+    const verified = this.verifyPermissionModeResult(posture, resumed.permissionModeResult);
+    if (!verified.ok) {
+      if (resumed.sessionId !== oldSessionId) {
+        try { await resumed.disconnect?.(); } catch {}
+      }
+      throw this.makeError(
+        PROVIDER_ERROR_CODES.CONFIG_ERROR,
+        `Copilot refused permission mode '${posture.permissionMode}' on resume (authoritative mode: '${verified.permissionMode}'${verified.reason ? `, reason: ${verified.reason}` : ''})`,
+        false,
+        resumed.permissionModeResult,
+      );
+    }
+    state.sessionSettings = nextSettings;
+    state.permissionMode = verified.permissionMode;
+    state.autoApprovePermissions = verified.autoApprovePermissions;
     for (const pending of state.pendingApprovals.values()) {
       if (pending.timer) clearTimeout(pending.timer);
       pending.resolve({ kind: 'denied-no-approval-rule-and-could-not-request-from-user' });
@@ -1652,10 +1725,14 @@ export class CopilotSdkProvider implements TransportProvider, InteractiveQuestio
     state.rotationInProgress = false;
     state.sessionSystemTextInjected = undefined;
     this.attachSession(state);
-    try {
-      await oldSession.disconnect?.();
-    } catch {}
+    // In @microsoft/copilot-sdk, session.disconnect() emits `session.detach` keyed
+    // solely by sessionId. Only detach when switching away from a different sessionId;
+    // same-ID rebinds replace the local session object on the connection without
+    // detaching the freshly resumed session.
     if (oldSessionId !== state.sessionId) {
+      try {
+        await oldSession.disconnect?.();
+      } catch {}
       this.poisonedSessionIds.add(oldSessionId);
       try {
         await this.assertConnected().deleteSession(oldSessionId);

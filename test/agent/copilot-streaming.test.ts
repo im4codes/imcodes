@@ -442,8 +442,8 @@ describe('CopilotSdkProvider streaming accumulator', () => {
     await provider.respondApproval('route-copilot-resumed-manual', approvals[1].req.id, true);
     await expect(resumedPromise).resolves.toEqual({ kind: 'approved' });
 
-    // Reusing an existing route syncs permission mode via rpc.permissions.setMode (and rebinds via resumeSession if missing)
-    const setMode = vi.fn().mockResolvedValue({ applied: true, mode: 'manual' });
+    // Reusing an existing route syncs permission mode via rpc.permissions.setMode using SDK PermissionsSetModeResult
+    const setMode = vi.fn().mockResolvedValue({ success: true, mode: 'manual' });
     (fake.session as any).rpc = { permissions: { setMode } };
     await provider.createSession({
       sessionKey: 'route-copilot-auto',
@@ -456,15 +456,240 @@ describe('CopilotSdkProvider streaming accumulator', () => {
     await provider.respondApproval('route-copilot-auto', approvals[2].req.id, true);
     await expect(switchedManualPromise).resolves.toEqual({ kind: 'approved' });
 
-    // When setMode is unavailable, switching back to allow-all rebinds via resumeSession with mode='allow-all'
-    delete (fake.session as any).rpc;
-    await provider.createSession({
-      sessionKey: 'route-copilot-auto',
+    // Same-ID two-object rebind when setMode is missing or throws must NOT call oldSession.disconnect (which sends session.detach for that ID)
+    let activeConnectionSessionId: string | null = 'copilot-session-1';
+    let session1Handler: ((event: Record<string, any>) => void) | null = null;
+    let session2Handler: ((event: Record<string, any>) => void) | null = null;
+    const oldSameIdSession = {
+      sessionId: 'copilot-session-1',
+      send: vi.fn().mockResolvedValue(undefined),
+      abort: vi.fn().mockResolvedValue(undefined),
+      setModel: vi.fn().mockResolvedValue(undefined),
+      disconnect: vi.fn().mockImplementation(async () => {
+        activeConnectionSessionId = null;
+      }),
+      on: vi.fn((handler: (event: Record<string, any>) => void) => {
+        session1Handler = handler;
+        return () => {
+          session1Handler = null;
+        };
+      }),
+    };
+    const reboundSessionSameId = {
+      sessionId: 'copilot-session-1',
+      permissionModeResult: { success: true, mode: 'allow-all' as const },
+      send: vi.fn().mockImplementation(async () => {
+        if (!activeConnectionSessionId) throw new Error('session detached');
+      }),
+      abort: vi.fn().mockResolvedValue(undefined),
+      setModel: vi.fn().mockResolvedValue(undefined),
+      disconnect: vi.fn().mockImplementation(async () => {
+        activeConnectionSessionId = null;
+      }),
+      on: vi.fn((handler: (event: Record<string, any>) => void) => {
+        session2Handler = handler;
+        return () => {
+          session2Handler = null;
+        };
+      }),
+    };
+    const throwingReboundSameId = {
+      ...reboundSessionSameId,
+      send: vi.fn().mockImplementation(async () => {
+        if (!activeConnectionSessionId) throw new Error('session detached');
+      }),
+      permissionModeResult: { success: true, mode: 'manual' as const },
+      rpc: { permissions: { setMode: vi.fn().mockRejectedValue(new Error('rpc transport error')) } },
+      on: vi.fn((handler: (event: Record<string, any>) => void) => {
+        session2Handler = handler;
+        return () => {
+          session2Handler = null;
+        };
+      }),
+    };
+    const sameIdConfigs: Array<Record<string, any>> = [];
+    let resumeCounter = 0;
+    class SameIdClient {
+      start = vi.fn().mockResolvedValue(undefined);
+      stop = vi.fn().mockResolvedValue(undefined);
+      getStatus = vi.fn().mockResolvedValue({ version: '1.0.117', protocolVersion: 4 });
+      getAuthStatus = vi.fn().mockResolvedValue({ isAuthenticated: true });
+      listModels = vi.fn().mockResolvedValue([]);
+      createSession = vi.fn().mockImplementation(async (cfg: Record<string, any>) => {
+        sameIdConfigs.push(cfg);
+        return oldSameIdSession;
+      });
+      resumeSession = vi.fn().mockImplementation(async (_id: string, cfg: Record<string, any>) => {
+        sameIdConfigs.push(cfg);
+        resumeCounter += 1;
+        activeConnectionSessionId = 'copilot-session-1';
+        return resumeCounter === 1 ? reboundSessionSameId : throwingReboundSameId;
+      });
+      listSessions = vi.fn().mockResolvedValue([]);
+      deleteSession = vi.fn().mockResolvedValue(undefined);
+    }
+    copilotSdkRuntimeHooks.loadSdk = vi.fn().mockResolvedValue({ CopilotClient: SameIdClient } as unknown as typeof import('@microsoft/copilot-sdk'));
+    const sameIdProvider = new CopilotSdkProvider();
+    const sameIdApprovals: Array<{ sessionId: string; req: any }> = [];
+    sameIdProvider.onApprovalRequest((sessionId, req) => sameIdApprovals.push({ sessionId, req }));
+    await sameIdProvider.connect({ binaryPath: 'copilot' });
+
+    // Start in manual, then switch to allow-all with setMode missing -> rebinds same ID with oldSession.disconnect NOT called
+    await sameIdProvider.createSession({
+      sessionKey: 'route-same-id',
+      cwd: '/tmp/project',
+      settings: { dangerouslySkipPermissions: false },
+    });
+    await sameIdProvider.createSession({
+      sessionKey: 'route-same-id',
       cwd: '/tmp/project',
       settings: { dangerouslySkipPermissions: true },
     });
-    expect(capturedConfigs[3].permissions?.mode).toBe('allow-all');
-    await expect(capturedConfigs[3].permissions.onRequest({ kind: 'shell', toolCallId: 'c7', command: 'pwd' }))
+    expect(oldSameIdSession.disconnect).not.toHaveBeenCalled();
+    expect(session1Handler).toBeNull();
+    expect(session2Handler).toBeTypeOf('function');
+    expect(activeConnectionSessionId).toBe('copilot-session-1');
+    await sameIdProvider.send('route-same-id', 'after missing setMode');
+    expect(reboundSessionSameId.send).toHaveBeenCalledTimes(1);
+    session2Handler!({ type: 'session.idle', data: {} });
+    await expect(sameIdConfigs[1].permissions.onRequest({ kind: 'shell', toolCallId: 's1', command: 'pwd' }))
+      .resolves.toEqual({ kind: 'approved' });
+
+    // Now setMode exists and throws -> falls back to same-ID resume without detaching live ID
+    (reboundSessionSameId as any).rpc = { permissions: { setMode: vi.fn().mockRejectedValue(new Error('rpc down')) } };
+    await sameIdProvider.createSession({
+      sessionKey: 'route-same-id',
+      cwd: '/tmp/project',
+      settings: { dangerouslySkipPermissions: false },
+    });
+    expect(reboundSessionSameId.disconnect).not.toHaveBeenCalled();
+    expect(activeConnectionSessionId).toBe('copilot-session-1');
+    await sameIdProvider.send('route-same-id', 'after throwing setMode');
+    expect(throwingReboundSameId.send).toHaveBeenCalledTimes(1);
+    session2Handler!({ type: 'session.idle', data: {} });
+    const manualAfterThrow = sameIdConfigs[2].permissions.onRequest({ kind: 'shell', toolCallId: 's2', command: 'pwd' });
+    await vi.waitFor(() => expect(sameIdApprovals).toHaveLength(1));
+    await sameIdProvider.respondApproval('route-same-id', sameIdApprovals[0].req.id, true);
+    await expect(manualAfterThrow).resolves.toEqual({ kind: 'approved' });
+    await sameIdProvider.disconnect();
+
+    await provider.disconnect();
+  });
+
+  it('verifies Copilot permissionModeResult success and authoritative mode across create, resume, and setMode refusals', async () => {
+    const createOutcomes: Array<Record<string, any>> = [];
+    const resumeOutcomes: Array<Record<string, any>> = [];
+    let currentCreatedSession: any;
+    let currentResumedSession: any;
+    const configs: Array<Record<string, any>> = [];
+
+    class PolicyClient {
+      start = vi.fn().mockResolvedValue(undefined);
+      stop = vi.fn().mockResolvedValue(undefined);
+      getStatus = vi.fn().mockResolvedValue({ version: '1.0.117', protocolVersion: 4 });
+      getAuthStatus = vi.fn().mockResolvedValue({ isAuthenticated: true });
+      listModels = vi.fn().mockResolvedValue([]);
+      createSession = vi.fn().mockImplementation(async (cfg: Record<string, any>) => {
+        configs.push(cfg);
+        currentCreatedSession = createOutcomes.shift();
+        return currentCreatedSession;
+      });
+      resumeSession = vi.fn().mockImplementation(async (_id: string, cfg: Record<string, any>) => {
+        configs.push(cfg);
+        currentResumedSession = resumeOutcomes.shift();
+        return currentResumedSession;
+      });
+      listSessions = vi.fn().mockResolvedValue([]);
+      deleteSession = vi.fn().mockResolvedValue(undefined);
+    }
+
+    const makeSess = (overrides: Record<string, any>) => ({
+      sessionId: 'policy-sess-1',
+      send: vi.fn().mockResolvedValue(undefined),
+      abort: vi.fn().mockResolvedValue(undefined),
+      setModel: vi.fn().mockResolvedValue(undefined),
+      disconnect: vi.fn().mockResolvedValue(undefined),
+      on: vi.fn(() => () => {}),
+      ...overrides,
+    });
+
+    copilotSdkRuntimeHooks.loadSdk = vi.fn().mockResolvedValue({ CopilotClient: PolicyClient } as unknown as typeof import('@microsoft/copilot-sdk'));
+    const provider = new CopilotSdkProvider();
+    const approvals: Array<{ sessionId: string; req: any }> = [];
+    provider.onApprovalRequest((sessionId, req) => approvals.push({ sessionId, req }));
+    await provider.connect({ binaryPath: 'copilot' });
+
+    // 1. Default allow-all refused by managed_policy -> authoritative mode is manual, so autoApprove MUST be false
+    createOutcomes.push(makeSess({
+      permissionModeResult: { success: false, mode: 'manual', reason: 'managed_policy' },
+    }));
+    await provider.createSession({ sessionKey: 'r-create-restricted', cwd: '/tmp/project' });
+    const restrictedPromise = configs[0].permissions.onRequest({ kind: 'shell', toolCallId: 'p1', command: 'ls' });
+    await vi.waitFor(() => expect(approvals).toHaveLength(1));
+    await provider.respondApproval('r-create-restricted', approvals[0].req.id, true);
+    await expect(restrictedPromise).resolves.toEqual({ kind: 'approved' });
+
+    // 2. Explicit manual refused with mode='allow-all' on create -> MUST fail and disconnect orphan session
+    const orphanManualRefused = makeSess({
+      sessionId: 'orphan-manual-refused',
+      permissionModeResult: { success: false, mode: 'allow-all', reason: 'managed_policy' },
+    });
+    createOutcomes.push(orphanManualRefused);
+    await expect(provider.createSession({
+      sessionKey: 'r-create-manual-refused',
+      cwd: '/tmp/project',
+      settings: { dangerouslySkipPermissions: false },
+    })).rejects.toMatchObject({ code: 'CONFIG_ERROR' });
+    expect(orphanManualRefused.disconnect).toHaveBeenCalledTimes(1);
+
+    // 3. Resume refusal in BOTH directions (manual refused AND allow-all refused) -> MUST reject
+    resumeOutcomes.push(makeSess({
+      sessionId: 'res-refused-manual',
+      permissionModeResult: { success: false, mode: 'allow-all', reason: 'managed_policy' },
+    }));
+    await expect(provider.createSession({
+      sessionKey: 'r-res-manual-refused',
+      cwd: '/tmp/project',
+      resumeId: 'res-refused-manual',
+      skipCreate: true,
+      settings: { dangerouslySkipPermissions: false },
+    })).rejects.toMatchObject({ code: 'CONFIG_ERROR' });
+
+    resumeOutcomes.push(makeSess({
+      sessionId: 'res-refused-allow',
+      permissionModeResult: { success: false, mode: 'manual', reason: 'managed_policy' },
+    }));
+    await expect(provider.createSession({
+      sessionKey: 'r-res-allow-refused',
+      cwd: '/tmp/project',
+      resumeId: 'res-refused-allow',
+      skipCreate: true,
+      settings: { dangerouslySkipPermissions: true },
+    })).rejects.toMatchObject({ code: 'CONFIG_ERROR' });
+
+    // 4. Live reuse downgrade refused by setMode AND fallback resume -> MUST throw and keep consistent allow-all state
+    const liveAllowSess = makeSess({
+      sessionId: 'live-allow-sess',
+      permissionModeResult: { success: true, mode: 'allow-all' },
+      rpc: {
+        permissions: {
+          setMode: vi.fn().mockResolvedValue({ success: false, mode: 'allow-all', reason: 'managed_policy' }),
+        },
+      },
+    });
+    createOutcomes.push(liveAllowSess);
+    resumeOutcomes.push(makeSess({
+      sessionId: 'live-allow-sess',
+      permissionModeResult: { success: false, mode: 'allow-all', reason: 'managed_policy' },
+    }));
+    await provider.createSession({ sessionKey: 'r-live-downgrade-fail', cwd: '/tmp/project' });
+    await expect(provider.createSession({
+      sessionKey: 'r-live-downgrade-fail',
+      cwd: '/tmp/project',
+      settings: { dangerouslySkipPermissions: false },
+    })).rejects.toMatchObject({ code: 'CONFIG_ERROR' });
+    // State stays consistent with live SDK allow-all mode and was NOT falsely flipped to manual
+    await expect(configs[configs.length - 2].permissions.onRequest({ kind: 'shell', toolCallId: 'p2', command: 'ls' }))
       .resolves.toEqual({ kind: 'approved' });
 
     await provider.disconnect();

@@ -13,6 +13,7 @@ import type {
   SDKUserMessage as QoderSdkUserMessage,
 } from '@qoder-ai/qoder-agent-sdk';
 import { ASK_QUESTION_WAIT_MS } from '../../../shared/ask-question-timing.js';
+import { parseAskQuestionAnswers } from '../../../shared/ask-question-normalize.js';
 import {
   PendingQuestionRegistry,
   type InteractiveQuestionAnswerer,
@@ -1234,13 +1235,28 @@ export class QoderSdkProvider implements TransportProvider, InteractiveQuestionA
       const answers: Record<string, string> = {};
       const rawQuestions = Array.isArray(input.questions) ? input.questions : undefined;
       if (rawQuestions) {
-        for (const item of rawQuestions) {
-          if (isRecord(item) && typeof item.question === 'string' && item.question.trim()) {
-            answers[item.question] = answer;
-          }
+        const descriptors = rawQuestions.map((item) => (isRecord(item)
+          ? {
+              question: typeof item.question === 'string' ? item.question : '',
+              header: typeof item.header === 'string' ? item.header : undefined,
+              multiSelect: item.multiSelect === true,
+            }
+          : { question: '' }));
+        const parsed = parseAskQuestionAnswers(descriptors, answer);
+        for (let i = 0; i < descriptors.length; i += 1) {
+          const q = descriptors[i]!;
+          if (!q.question.trim()) continue;
+          answers[q.question] = (parsed[i] ?? []).join(', ');
         }
       } else if (typeof input.question === 'string' && input.question.trim()) {
-        answers[input.question] = answer;
+        const parsed = parseAskQuestionAnswers(
+          [{
+            header: typeof input.header === 'string' ? input.header : undefined,
+            multiSelect: input.multiSelect === true,
+          }],
+          answer,
+        );
+        answers[input.question] = (parsed[0] ?? []).join(', ');
       }
       if (Object.keys(answers).length === 0) {
         answers.answer = answer;
