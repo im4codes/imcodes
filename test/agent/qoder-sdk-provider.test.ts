@@ -1974,4 +1974,64 @@ describe('Qoder SDK readiness and streaming fixtures', () => {
     expect(secondSystemPrompt).toContain('Qoder Plain Rule');
     expect(secondSystemPrompt).not.toContain('Qoder Secret');
   });
+
+  it('aligns default runtime readiness and dispatch across worker-only, standalone-only, and both-present Qoder SDK states', async () => {
+    const fs = await import('node:fs');
+    const os = await import('node:os');
+    const pathMod = await import('node:path');
+    const tmpDir = fs.mkdtempSync(pathMod.join(os.tmpdir(), 'qoder-standalone-test-'));
+    const origQoderCliEnv = process.env.QODERCLI_PATH;
+    try {
+      const standaloneCli = pathMod.join(tmpDir, 'qodercli');
+      fs.writeFileSync(standaloneCli, '#!/bin/sh\nexit 0\n');
+      fs.chmodSync(standaloneCli, 0o755);
+
+      // 1) Worker-only SDK under default process mode -> readiness=degraded, default send fails RUNTIME_MISSING
+      delete process.env.QODERCLI_PATH;
+      sdkMock.state.runtimePresent = false;
+      sdkMock.state.workerPresent = true;
+      const pWorkerOnly = await makeProvider();
+      const routeWorkerOnly = await createReadySession(pWorkerOnly);
+      expect(pWorkerOnly.getSessionDiagnostics(routeWorkerOnly)).toMatchObject({
+        readiness: { runtimeReady: 'degraded', sendReady: 'degraded' },
+      });
+      await expect(pWorkerOnly.send(routeWorkerOnly, 'hello')).rejects.toMatchObject({
+        code: PROVIDER_ERROR_CODES.CONFIG_ERROR,
+        details: { reason: QODER_READINESS_REASON.RUNTIME_MISSING },
+      });
+
+      // 2) Standalone CLI only -> default send succeeds and passes pathToQoderCLIExecutable
+      process.env.QODERCLI_PATH = standaloneCli;
+      sdkMock.state.runtimePresent = false;
+      sdkMock.state.workerPresent = false;
+      const pStandalone = await makeProvider();
+      const routeStandalone = await createReadySession(pStandalone);
+      sdkMock.state.scripts.push([{ type: 'result', subtype: 'success', result: 'ok-standalone', uuid: 'qd-st-1' }]);
+      await pStandalone.send(routeStandalone, 'hello standalone');
+      await vi.waitFor(() => expect(sdkMock.state.calls).toHaveLength(1));
+      expect(sdkMock.state.calls[0]?.options.pathToQoderCLIExecutable).toBe(standaloneCli);
+      expect(sdkMock.WorkerTransport).not.toHaveBeenCalled();
+
+      // 3) Both worker and standalone present -> default uses standalone CLI, explicit useWorkerRuntime=true uses WorkerTransport
+      sdkMock.state.workerPresent = true;
+      const pBoth = await makeProvider();
+      const routeDefault = await createReadySession(pBoth);
+      sdkMock.state.scripts.push([{ type: 'result', subtype: 'success', result: 'ok-both-default', uuid: 'qd-both-1' }]);
+      await pBoth.send(routeDefault, 'default wins standalone');
+      await vi.waitFor(() => expect(sdkMock.state.calls).toHaveLength(2));
+      expect(sdkMock.state.calls[1]?.options.pathToQoderCLIExecutable).toBe(standaloneCli);
+      expect(sdkMock.WorkerTransport).not.toHaveBeenCalled();
+
+      const routeExplicitWorker = await createReadySession(pBoth, { useWorkerRuntime: true });
+      sdkMock.state.scripts.push([{ type: 'result', subtype: 'success', result: 'ok-both-worker', uuid: 'qd-both-2' }]);
+      await pBoth.send(routeExplicitWorker, 'explicit worker');
+      await vi.waitFor(() => expect(sdkMock.state.calls).toHaveLength(3));
+      expect(sdkMock.state.calls[2]?.options.pathToQoderCLIExecutable).toBeUndefined();
+      expect(sdkMock.WorkerTransport).toHaveBeenCalledTimes(1);
+    } finally {
+      if (origQoderCliEnv === undefined) delete process.env.QODERCLI_PATH;
+      else process.env.QODERCLI_PATH = origQoderCliEnv;
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

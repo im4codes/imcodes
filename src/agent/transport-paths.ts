@@ -571,20 +571,14 @@ export function resolveClaudeCodePathForSdk(
 
   if (platform === 'win32') {
     if (isAbsoluteSmart(name) || hasPathSeparator(name)) {
-      if (/\.(cmd|bat)$/i.test(name)) {
-        return parseNpmCmdShim(name) ?? name;
-      }
-      return name;
+      return unwrapNpmCmdShimToJsPath(name);
     }
     if (isDefaultClaude) {
       const bundled = resolveBundledClaudeBinary({ ...opts, platform, isBinaryFile: checkFile });
       if (bundled) return bundled;
     }
     const resolved = resolveBinaryWithWindowsFallbacks(name, getWindowsClaudeInstallCandidates(name));
-    if (/\.(cmd|bat)$/i.test(resolved)) {
-      return parseNpmCmdShim(resolved) ?? resolved;
-    }
-    return resolved;
+    return unwrapNpmCmdShimToJsPath(resolved);
   }
   if (!isDefaultClaude) return name;
   const bundled = resolveBundledClaudeBinary({ ...opts, platform, isBinaryFile: checkFile });
@@ -657,10 +651,7 @@ function getUnixAgyInstallCandidates(): string[] {
 export function resolveAgyPathForSdk(name = 'agy'): string {
   if (process.platform === 'win32') {
     const resolved = resolveBinaryWithWindowsFallbacks(name, getWindowsAgyInstallCandidates(name));
-    if (/\.(cmd|bat)$/i.test(resolved)) {
-      return parseNpmCmdShim(resolved) ?? resolved;
-    }
-    return resolved;
+    return unwrapNpmCmdShimToJsPath(resolved);
   }
   if (name !== 'agy') {
     if (path.isAbsolute(name)) return name;
@@ -702,7 +693,7 @@ function resolveCodexPath(name: string, mode: 'sdk' | 'pty', opts: ResolveCodexP
     const onPath = findCodexOnWindowsDirs(pathDirs, env);
     if (onPath) {
       if (mode === 'pty') return trimmed;
-      return /\.(cmd|bat)$/i.test(onPath) ? (parseNpmCmdShim(onPath) ?? onPath) : onPath;
+      return unwrapNpmCmdShimToJsPath(onPath);
     }
     const globalDirs = uniqueNonEmpty([
       env.APPDATA ? path.join(env.APPDATA, 'npm') : undefined,
@@ -711,7 +702,7 @@ function resolveCodexPath(name: string, mode: 'sdk' | 'pty', opts: ResolveCodexP
     const inGlobal = findCodexOnWindowsDirs(globalDirs, env);
     if (inGlobal) {
       if (mode === 'pty') return inGlobal;
-      return /\.(cmd|bat)$/i.test(inGlobal) ? (parseNpmCmdShim(inGlobal) ?? inGlobal) : inGlobal;
+      return unwrapNpmCmdShimToJsPath(inGlobal);
     }
     const home = opts.homeDir ?? (env.USERPROFILE || env.HOME || homedir());
     if (home && canUseOpenCodeHomeFallbackSync('win32', home, { env, isElevated: opts.isElevated })) {
@@ -816,10 +807,7 @@ function getUnixGrokInstallCandidates(): string[] {
 export function resolveGrokPathForSdk(name = 'grok'): string {
   if (process.platform === 'win32') {
     const resolved = resolveBinaryWithWindowsFallbacks(name, getWindowsGrokInstallCandidates(name));
-    if (/\.(cmd|bat)$/i.test(resolved)) {
-      return parseNpmCmdShim(resolved) ?? resolved;
-    }
-    return resolved;
+    return unwrapNpmCmdShimToJsPath(resolved);
   }
   if (name !== 'grok') {
     if (path.isAbsolute(name)) return name;
@@ -931,27 +919,42 @@ function listWindowsCandidateFilesInDir(dir: string, bin: string, exts: string[]
   return out;
 }
 
-function splitCmdTokens(line: string): string[] {
-  const tokens: string[] = [];
+interface CmdToken {
+  value: string;
+  quoted: boolean;
+}
+
+function splitCmdTokensWithQuotes(line: string): CmdToken[] | null {
+  const tokens: CmdToken[] = [];
   let current = '';
   let inQuotes = false;
+  let sawQuoteInToken = false;
   for (let i = 0; i < line.length; i++) {
     const ch = line[i]!;
     if (ch === '"') {
       inQuotes = !inQuotes;
+      sawQuoteInToken = true;
       continue;
     }
     if (!inQuotes && /\s/.test(ch)) {
-      if (current.length > 0) {
-        tokens.push(current);
+      if (current.length > 0 || sawQuoteInToken) {
+        tokens.push({ value: current, quoted: sawQuoteInToken });
         current = '';
+        sawQuoteInToken = false;
       }
       continue;
     }
     current += ch;
   }
-  if (current.length > 0) tokens.push(current);
+  if (inQuotes) return null;
+  if (current.length > 0 || sawQuoteInToken) {
+    tokens.push({ value: current, quoted: sawQuoteInToken });
+  }
   return tokens;
+}
+
+function splitCmdTokens(line: string): string[] {
+  return (splitCmdTokensWithQuotes(line) ?? []).map((t) => t.value);
 }
 
 function expandBatchString(rawValue: string, dp0: string, vars: Record<string, string>): string {
@@ -1498,17 +1501,11 @@ export function resolveKimiPathForSdk(
 ): string {
   const override = name === 'kimi' ? getWindowsEnvValue(env, KIMI_CLI_PATH_ENV)?.trim() : undefined;
   if (override && existsSync(override)) {
-    if (platform === 'win32' && /\.(cmd|bat)$/i.test(override)) {
-      return parseNpmCmdShim(override) ?? override;
-    }
-    return override;
+    return platform === 'win32' ? unwrapNpmCmdShimToJsPath(override) : override;
   }
   if (platform === 'win32') {
     if (isAbsoluteSmart(name) || hasPathSeparator(name)) {
-      if (/\.(cmd|bat)$/i.test(name)) {
-        return parseNpmCmdShim(name) ?? name;
-      }
-      return name;
+      return unwrapNpmCmdShimToJsPath(name);
     }
     const isBinaryFile = (filePath: string) => isRegularFileSync(filePath);
     const preferred = searchBinaryInDirs(name, getWindowsKimiPreferredDirs(env), { platform: 'win32', env, isBinaryFile });
@@ -1518,10 +1515,7 @@ export function resolveKimiPathForSdk(
       trailingDirs: getWindowsKimiFallbackDirs(env),
       isBinaryFile,
     });
-    if (/\.(cmd|bat)$/i.test(resolved)) {
-      return parseNpmCmdShim(resolved) ?? resolved;
-    }
-    return resolved;
+    return unwrapNpmCmdShimToJsPath(resolved);
   }
   if (name !== 'kimi') {
     if (path.isAbsolute(name) || hasPathSeparator(name)) return name;
@@ -1673,22 +1667,55 @@ function hasDosPeMagicSync(filePath: string): boolean {
   }
 }
 
+const JS_ENTRYPOINT_EXT_RE = /\.(?:js|mjs|cjs)$/i;
+
+/**
+ * Preserve `.cmd`/`.bat` paths in string-returning path APIs unless the shim points to a
+ * `.js`/`.mjs`/`.cjs` entrypoint; extensionless npm bins stay as `.cmd` until
+ * `resolveExecutableForSpawn()` converts them to `{ executable: node, prependArgs: [bin] }`.
+ */
+function unwrapNpmCmdShimToJsPath(cmdPath: string): string {
+  if (!/\.(cmd|bat)$/i.test(cmdPath)) return cmdPath;
+  const target = parseNpmCmdShim(cmdPath);
+  return target && JS_ENTRYPOINT_EXT_RE.test(target) ? target : cmdPath;
+}
+
+function isWithinNormalizedDir(baseDir: string, targetPath: string): boolean {
+  const normBase = normalizeBatchPath(baseDir).replace(/\//g, '\\').toLowerCase();
+  const normTarget = normalizeBatchPath(targetPath).replace(/\//g, '\\').toLowerCase();
+  const rel = path.win32.relative(normBase, normTarget);
+  return rel === '' || (!rel.startsWith('..') && !path.win32.isAbsolute(rel));
+}
+
+function isWithinAllowedWrapperBoundary(dp0: string, candidate: string, allowBinParent: boolean): boolean {
+  if (isWithinNormalizedDir(dp0, candidate)) return true;
+  if (allowBinParent && baseNameSmart(dp0).toLowerCase() === 'bin') {
+    const parent = dirnameSmart(dp0);
+    if (parent && parent !== dp0 && isWithinNormalizedDir(parent, candidate)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function isRelativeBatchPathEscapingBase(baseDir: string, rawToken: string, resolvedPath: string): boolean {
   if (isAbsoluteSmart(rawToken) || /^[a-z]:/i.test(rawToken)) return false;
   const cleaned = rawToken.replace(/^%(?:~dp0|dp0%)[\\/]?/i, '');
   if (!cleaned.includes('..')) return false;
-  const rel = path.win32.relative(baseDir.replace(/\//g, '\\'), resolvedPath.replace(/\//g, '\\'));
-  return rel.startsWith('..') || path.win32.isAbsolute(rel);
+  return !isWithinNormalizedDir(baseDir, resolvedPath);
 }
 
-/** Parse an npm-generated `.cmd` shim (both `.js`/`.mjs`/`.cjs` and extensionless Node bin targets)
- *  and return the absolute path of the node script it invokes. */
-export function parseNpmCmdShim(cmdPath: string): string | null {
+type ParseNpmCmdShimResult =
+  | { status: 'matched'; script: string }
+  | { status: 'rejected' }
+  | { status: 'none' };
+
+function parseNpmCmdShimResult(cmdPath: string): ParseNpmCmdShimResult {
   let content: string;
   try {
     content = readFileSync(cmdPath, 'utf8');
   } catch {
-    return null;
+    return { status: 'none' };
   }
   const dp0 = dirnameSmart(cmdPath);
   // 1. Standard JS/MJS/CJS target (`"%dp0%\...\cli.js"` or `"%~dp0\...\cli.js"`).
@@ -1697,26 +1724,53 @@ export function parseNpmCmdShim(cmdPath: string): string | null {
     const rawInner = jsMatch[1]!;
     const inner = rawInner.split(/[\\/]/).join(path.sep);
     const resolved = normalizeBatchPath(joinSmart(dp0, inner));
-    return isRelativeBatchPathEscapingBase(dp0, rawInner, resolved) ? null : resolved;
+    if (isRelativeBatchPathEscapingBase(dp0, rawInner, resolved)) return { status: 'rejected' };
+    return { status: 'matched', script: resolved };
   }
   // 2. Extensionless npm bin target invoked via `"%_prog%"` or `node` (e.g. `@tencent-ai/codebuddy-code\bin\codebuddy`).
   const binMatch = content.match(/(?:"%_prog%"|"(?:[^"\r\n]*?[\\/])?node(?:\.exe)?"|\bnode(?:\.exe)?)\s+"%(?:~dp0|dp0%)[\\/]([^"\r\n]+)"/i);
-  if (!binMatch?.[1]) return null;
+  if (!binMatch?.[1]) return { status: 'none' };
   const rawInner = binMatch[1].trim();
-  if (!rawInner || /[%&|<>^\r\n\0]/.test(rawInner)) return null;
-  if (/\.(?:exe|com|cmd|bat|ps1|vbs|dll)$/i.test(rawInner)) return null;
+  if (!rawInner || /[%&|<>^\r\n\0]/.test(rawInner)) return { status: 'rejected' };
+  if (/\.(?:exe|com|cmd|bat|ps1|vbs|dll)$/i.test(rawInner)) return { status: 'rejected' };
   const resolved = normalizeBatchPath(joinSmart(dp0, rawInner.split(/[\\/]/).join(path.sep)));
-  if (isRelativeBatchPathEscapingBase(dp0, rawInner, resolved)) return null;
-  if (!isRegularFileSync(resolved) || hasDosPeMagicSync(resolved)) return null;
-  return resolved;
+  if (isRelativeBatchPathEscapingBase(dp0, rawInner, resolved)) return { status: 'rejected' };
+  if (!isRegularFileSync(resolved) || hasDosPeMagicSync(resolved)) return { status: 'rejected' };
+  return { status: 'matched', script: resolved };
+}
+
+/** Parse an npm-generated `.cmd` shim (both `.js`/`.mjs`/`.cjs` and extensionless Node bin targets)
+ *  and return the absolute path of the node script it invokes. */
+export function parseNpmCmdShim(cmdPath: string): string | null {
+  const result = parseNpmCmdShimResult(cmdPath);
+  return result.status === 'matched' ? result.script : null;
 }
 
 const MAX_CMD_WRAPPER_HOPS = 3;
 
+function usesWrapperRelativeOrVar(rawToken: string, expandedVars: readonly string[], vars: Record<string, string>): boolean {
+  if (/^%(?:~dp0|dp0%)/i.test(rawToken) || (!isAbsoluteSmart(rawToken) && !/^[a-z]:/i.test(rawToken))) {
+    return true;
+  }
+  for (const key of expandedVars) {
+    if (key in vars) return true;
+  }
+  return false;
+}
+
+function collectReferencedBatchVars(rawToken: string): string[] {
+  const keys: string[] = [];
+  for (const m of rawToken.matchAll(/%([A-Za-z_][A-Za-z0-9_]*)%|!([A-Za-z_][A-Za-z0-9_]*)!/g)) {
+    const key = (m[1] ?? m[2] ?? '').toUpperCase();
+    if (key) keys.push(key);
+  }
+  return keys;
+}
+
 /**
  * Unwrap Windows `.cmd`/`.bat` launchers into a direct `(executable, prependArgs)` target:
  * - standard npm `.cmd` shims (including extensionless Node bin scripts)
- * - nested `call "<target.cmd>" %*` chains (max 3 hops, cycle/traversal guarded)
+ * - nested `call "<target.cmd>" [fixed-args...] %*` chains (max 3 hops, cycle/boundary guarded)
  * - standalone private-Node wrappers (e.g. Qwen `"%ROOT%\node\node.exe" "%ROOT%\lib\cli-entry.js" %*`)
  * - direct `.exe` invocations inside `.cmd`
  */
@@ -1730,9 +1784,10 @@ export function resolveWindowsCmdWrapper(
   if (!visitKey || visited.has(visitKey)) return null;
   visited.add(visitKey);
 
-  const npmScript = parseNpmCmdShim(cmdPath);
-  if (npmScript) {
-    return { executable: process.execPath, prependArgs: [npmScript] };
+  const npmResult = parseNpmCmdShimResult(cmdPath);
+  if (npmResult.status === 'rejected') return null;
+  if (npmResult.status === 'matched') {
+    return { executable: process.execPath, prependArgs: [npmResult.script] };
   }
 
   let content: string;
@@ -1744,6 +1799,7 @@ export function resolveWindowsCmdWrapper(
 
   const dp0 = dirnameSmart(cmdPath);
   const vars: Record<string, string> = {};
+  const taintedVars = new Set<string>();
   const lines = content.split(/\r?\n/);
 
   for (const rawLine of lines) {
@@ -1764,26 +1820,55 @@ export function resolveWindowsCmdWrapper(
       const key = (setMatch[1] ?? setMatch[3] ?? '').toUpperCase();
       const rawVal = (setMatch[2] ?? setMatch[4] ?? '').trim();
       if (key && rawVal) {
-        vars[key] = normalizeBatchPath(expandBatchString(rawVal, dp0, vars));
+        const refVars = collectReferencedBatchVars(rawVal);
+        const expanded = normalizeBatchPath(expandBatchString(rawVal, dp0, vars));
+        vars[key] = expanded;
+        if (
+          refVars.some((ref) => taintedVars.has(ref))
+          || ((/^%(?:~dp0|dp0%)/i.test(rawVal) || rawVal.includes('..') || !isAbsoluteSmart(rawVal))
+            && !isWithinAllowedWrapperBoundary(dp0, expanded, true))
+        ) {
+          taintedVars.add(key);
+        } else {
+          taintedVars.delete(key);
+        }
       }
       continue;
     }
 
     if (/^(@?echo|setlocal|endlocal|goto|exit|if\s+errorlevel)\b/i.test(trimmed)) continue;
 
-    const rawTokens = splitCmdTokens(trimmed);
-    if (rawTokens.length === 0) continue;
-    const expandedTokens = rawTokens.map((t) => expandBatchString(t, dp0, vars));
-    if (!expandedTokens.some(isBatchForwardArgsToken)) continue;
+    const rawTokens = splitCmdTokensWithQuotes(trimmed);
+    if (!rawTokens || rawTokens.length < 2) continue;
 
-    const cmdTokens = expandedTokens.filter((t) => !isBatchForwardArgsToken(t));
-    if (cmdTokens.some((tok) => /%[A-Za-z_][A-Za-z0-9_]*%|[&|<>^\r\n\0]/.test(tok))) continue;
-    const headRaw = cmdTokens[0] ?? '';
+    const expandedTokens: CmdToken[] = rawTokens.map((t) => ({
+      value: expandBatchString(t.value, dp0, vars),
+      quoted: t.quoted,
+    }));
+
+    // Require `%*` strictly as the final unquoted forwarding token with no `%*` or `%1`-`%9` earlier.
+    const lastExpanded = expandedTokens.at(-1)!;
+    if (lastExpanded.quoted || lastExpanded.value !== '%*') continue;
+    const argTokens = expandedTokens.slice(0, -1);
+    const rawArgTokens = rawTokens.slice(0, -1);
+    if (argTokens.some((tok) => /^%(?:\*|[1-9]|~.+)$/.test(tok.value))) continue;
+    if (argTokens.some((tok) => /[\r\n\0]|%[A-Za-z_][A-Za-z0-9_]*%|![A-Za-z_][A-Za-z0-9_]*!/.test(tok.value))) continue;
+    if (argTokens.some((tok) => !tok.quoted && /[&|<>^();]/.test(tok.value))) continue;
+
+    const headRawTok = argTokens[0]!;
+    const headRaw = headRawTok.value;
+    const headRawSource = rawArgTokens[0]!.value;
     const headBase = baseNameSmart(headRaw).toLowerCase();
 
-    if (/^call$/i.test(headBase) && cmdTokens[1] && /\.(?:cmd|bat)$/i.test(cmdTokens[1])) {
-      const nestedCmd = normalizeBatchPath(cmdTokens[1]);
-      if (isRelativeBatchPathEscapingBase(dp0, rawTokens[1] ?? cmdTokens[1], nestedCmd)) {
+    if (/^call$/i.test(headBase) && argTokens[1] && /\.(?:cmd|bat)$/i.test(argTokens[1].value)) {
+      const targetRawSource = rawArgTokens[1]!.value;
+      const targetRefVars = collectReferencedBatchVars(targetRawSource);
+      if (targetRefVars.some((ref) => taintedVars.has(ref))) return null;
+      const nestedCmd = normalizeBatchPath(argTokens[1].value);
+      if (
+        (usesWrapperRelativeOrVar(targetRawSource, targetRefVars, vars) || nestedCmd.includes('..'))
+        && !isWithinAllowedWrapperBoundary(dp0, nestedCmd, true)
+      ) {
         return null;
       }
       if (isRegularFileSync(nestedCmd)) {
@@ -1791,7 +1876,7 @@ export function resolveWindowsCmdWrapper(
         if (nested) {
           return {
             executable: nested.executable,
-            prependArgs: [...nested.prependArgs, ...cmdTokens.slice(2)],
+            prependArgs: [...nested.prependArgs, ...argTokens.slice(2).map((t) => t.value)],
           };
         }
       }
@@ -1799,19 +1884,36 @@ export function resolveWindowsCmdWrapper(
     }
 
     if (headBase === 'node.exe' || headBase === 'node') {
-      const scriptIdx = cmdTokens.findIndex((tok, idx) => idx >= 1 && !tok.startsWith('-'));
+      const scriptIdx = argTokens.findIndex((tok, idx) => idx >= 1 && !tok.value.startsWith('-'));
       if (scriptIdx >= 1) {
-        const rawScript = cmdTokens[scriptIdx]!;
-        if (!/\.(?:exe|com|cmd|bat|ps1|vbs|dll)$/i.test(rawScript)) {
-          const scriptPath = normalizeBatchPath(rawScript);
-          if (isRegularFileSync(scriptPath) && !hasDosPeMagicSync(scriptPath)) {
-            const hasExplicitDir = headRaw.includes('/') || headRaw.includes('\\');
-            const explicitNode = normalizeBatchPath(headRaw);
-            if (!hasExplicitDir || isRegularFileSync(explicitNode)) {
-              const nodeExe = hasExplicitDir ? explicitNode : process.execPath;
-              const fixedArgs = cmdTokens.slice(1, scriptIdx);
-              return { executable: nodeExe, prependArgs: [...fixedArgs, scriptPath] };
-            }
+        const rawScriptSource = rawArgTokens[scriptIdx]!.value;
+        const scriptRefVars = collectReferencedBatchVars(rawScriptSource);
+        if (scriptRefVars.some((ref) => taintedVars.has(ref))) return null;
+        const rawScript = argTokens[scriptIdx]!.value;
+        if (/\.(?:exe|com|cmd|bat|ps1|vbs|dll)$/i.test(rawScript)) return null;
+        const scriptPath = normalizeBatchPath(rawScript);
+        if (
+          (usesWrapperRelativeOrVar(rawScriptSource, scriptRefVars, vars) || scriptPath.includes('..'))
+          && !isWithinAllowedWrapperBoundary(dp0, scriptPath, true)
+        ) {
+          return null;
+        }
+        if (isRegularFileSync(scriptPath) && !hasDosPeMagicSync(scriptPath)) {
+          const headRefVars = collectReferencedBatchVars(headRawSource);
+          if (headRefVars.some((ref) => taintedVars.has(ref))) return null;
+          const hasExplicitDir = headRaw.includes('/') || headRaw.includes('\\');
+          const explicitNode = normalizeBatchPath(headRaw);
+          if (
+            hasExplicitDir
+            && (usesWrapperRelativeOrVar(headRawSource, headRefVars, vars) || explicitNode.includes('..'))
+            && !isWithinAllowedWrapperBoundary(dp0, explicitNode, true)
+          ) {
+            return null;
+          }
+          if (!hasExplicitDir || isRegularFileSync(explicitNode)) {
+            const nodeExe = hasExplicitDir ? explicitNode : process.execPath;
+            const prependArgs = argTokens.slice(1).map((t, idx) => (idx + 1 === scriptIdx ? scriptPath : t.value));
+            return { executable: nodeExe, prependArgs };
           }
         }
       }
@@ -1819,9 +1921,17 @@ export function resolveWindowsCmdWrapper(
     }
 
     if (/\.exe$/i.test(headRaw) && headBase !== 'cmd.exe' && headBase !== 'powershell.exe') {
+      const headRefVars = collectReferencedBatchVars(headRawSource);
+      if (headRefVars.some((ref) => taintedVars.has(ref))) return null;
       const exePath = normalizeBatchPath(headRaw);
+      if (
+        (usesWrapperRelativeOrVar(headRawSource, headRefVars, vars) || exePath.includes('..'))
+        && !isWithinAllowedWrapperBoundary(dp0, exePath, true)
+      ) {
+        return null;
+      }
       if (isRegularFileSync(exePath)) {
-        return { executable: exePath, prependArgs: cmdTokens.slice(1) };
+        return { executable: exePath, prependArgs: argTokens.slice(1).map((t) => t.value) };
       }
     }
   }

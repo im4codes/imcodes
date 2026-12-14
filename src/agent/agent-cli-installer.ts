@@ -18,9 +18,12 @@ import { HERMES_AGENT_PROVIDER_ID } from '../../shared/hermes-agent.js';
 import {
   buildAbortSignal,
   createProxyAwareFetch,
+  defaultCheckFileExecutable,
   fetchWithSafeRedirects,
+  findCommandInEnvPath,
   parseBooleanEnv,
   readResponseBufferWithProgress,
+  resolveCopilotRuntimePlatform,
   type CliInstallProgressEvent,
   type InstallCliResult,
 } from '../node/cli-install-helpers.js';
@@ -44,7 +47,6 @@ import {
 import { killProcessTree } from '../util/kill-process-tree.js';
 import { DSH_SUPPORTED_PACKAGE } from './providers/deepseek-harness/runtime.js';
 import { PI_SUPPORTED_PACKAGE } from './providers/pi/runtime.js';
-import { resolveCopilotRuntimePlatform } from './copilot-runtime-config.js';
 import { getNpmUserPrefixDir, omitWindowsEnvKeys, resolveNodePackageRoot } from './transport-paths.js';
 
 const DEFAULT_COMMAND_TIMEOUT_MS = 5 * 60_000;
@@ -110,6 +112,7 @@ export interface AgentCliInstallerDeps {
     opts: { env: NodeJS.ProcessEnv; timeoutMs: number; cwd?: string },
   ) => Promise<CommandRunResult>;
   isPathWritable: (targetPath: string) => Promise<boolean>;
+  isNpmAvailable: (env: NodeJS.ProcessEnv, platform: NodeJS.Platform) => Promise<boolean>;
   verifyInstalled: (agentId: SessionAgentType) => Promise<{ installed: boolean; reason?: string }>;
   now: () => number;
 }
@@ -380,6 +383,15 @@ async function defaultIsPathWritable(targetPath: string): Promise<boolean> {
   }
 }
 
+async function defaultIsNpmAvailable(env: NodeJS.ProcessEnv, platform: NodeJS.Platform): Promise<boolean> {
+  const candidates = findCommandInEnvPath(platform === 'win32' ? ['npm.cmd'] : ['npm'], platform, env);
+  for (const candidate of candidates) {
+    if (platform === 'win32' && !/\.(?:com|exe|bat|cmd)$/i.test(candidate)) continue;
+    if (await defaultCheckFileExecutable(candidate, platform)) return true;
+  }
+  return false;
+}
+
 function buildDefaultDeps(overrides?: Partial<AgentCliInstallerDeps>): AgentCliInstallerDeps {
   return {
     platform: overrides?.platform ?? process.platform,
@@ -398,6 +410,7 @@ function buildDefaultDeps(overrides?: Partial<AgentCliInstallerDeps>): AgentCliI
     resolvePackageRoot: overrides?.resolvePackageRoot ?? resolveNodePackageRoot,
     runCommand: overrides?.runCommand ?? defaultRunCommand,
     isPathWritable: overrides?.isPathWritable ?? defaultIsPathWritable,
+    isNpmAvailable: overrides?.isNpmAvailable ?? defaultIsNpmAvailable,
     verifyInstalled: overrides?.verifyInstalled ?? (async () => ({ installed: true })),
     now: overrides?.now ?? (() => Date.now()),
   };
@@ -500,9 +513,8 @@ function formatNpmMissingReason(packageName: string): string {
   return `Node.js/npm is required to install ${packageName}; install Node.js (with npm) and retry.`;
 }
 
-function isNpmMissingOutput(res: CommandRunResult): boolean {
-  const combined = `${res.stderr}\n${res.stdout}`;
-  return /is not recognized as an internal or external command|command not found|npm(?:\.cmd)?['"]?\s*:\s*not found|ENOENT/i.test(combined);
+async function isNpmMissingAfterFailure(deps: AgentCliInstallerDeps): Promise<boolean> {
+  return !(await deps.isNpmAvailable(deps.env, deps.platform));
 }
 
 async function runNpmPackageInstall(
@@ -519,6 +531,7 @@ async function runNpmPackageInstall(
   // Probe global npm prefix first; if unwritable (e.g. root-owned /usr/local or locked Windows prefix),
   // configure user-scoped ~/.npm-global via child env (npm_config_prefix) so paths with spaces never split under cmd.exe.
   let useUserPrefixEnv = false;
+  let prefixProbeSucceeded = false;
   if (userPrefix) {
     try {
       const prefixProbe = await deps.runCommand(npmBin, ['prefix', '-g'], {
@@ -527,6 +540,7 @@ async function runNpmPackageInstall(
         cwd: deps.homeDir || undefined,
       });
       if (prefixProbe.code === 0) {
+        prefixProbeSucceeded = true;
         const globalPrefix = prefixProbe.stdout.trim();
         if (globalPrefix) {
           const checkDir = deps.platform === 'win32' ? globalPrefix : path.posix.join(globalPrefix, 'lib');
@@ -557,7 +571,7 @@ async function runNpmPackageInstall(
     if (first.code === 0 && !first.timedOut) {
       return { ok: true };
     }
-    if (isNpmMissingOutput(first)) {
+    if (!first.timedOut && !prefixProbeSucceeded && (await isNpmMissingAfterFailure(deps))) {
       return { ok: false, reason: formatNpmMissingReason(plan.packageName) };
     }
     const combined = `${first.stderr}\n${first.stdout}`;
@@ -578,7 +592,7 @@ async function runNpmPackageInstall(
       if (retry.code === 0 && !retry.timedOut) {
         return { ok: true };
       }
-      if (isNpmMissingOutput(retry)) {
+      if (!retry.timedOut && !prefixProbeSucceeded && (await isNpmMissingAfterFailure(deps))) {
         return { ok: false, reason: formatNpmMissingReason(plan.packageName) };
       }
       return { ok: false, reason: formatCommandFailure(retry, `npm install ${plan.packageName} failed`) };

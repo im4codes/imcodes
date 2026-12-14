@@ -4,6 +4,7 @@ import { homedir } from 'node:os';
 import path from 'node:path';
 import type { CopilotClientOptions, Model } from '@microsoft/copilot-sdk';
 import { normalizeSupportedEffortLevels, type TransportEffortLevel } from '../../shared/effort-levels.js';
+import { resolveCopilotRuntimePlatform } from '../node/cli-install-helpers.js';
 import logger from '../util/logger.js';
 import { joinSmart } from './transport-paths.js';
 
@@ -145,20 +146,7 @@ export async function resolveCopilotExplicitBinaryPath(options: {
   return undefined;
 }
 
-/**
- * Matches `@microsoft/copilot-sdk/dist/runtimeArtifacts.js#getRuntimePlatform`
- * (`linux-<arch>` vs `linuxmusl-<arch>` on Linux, `<darwin|win32>-<arch>` otherwise; x64/arm64 only).
- */
-export function resolveCopilotRuntimePlatform(
-  platform: NodeJS.Platform,
-  arch: string,
-  musl = false,
-): string | null {
-  if (arch !== 'x64' && arch !== 'arm64') return null;
-  if (platform === 'linux') return `${musl ? 'linuxmusl' : 'linux'}-${arch}`;
-  if (platform === 'darwin' || platform === 'win32') return `${platform}-${arch}`;
-  return null;
-}
+export { resolveCopilotRuntimePlatform };
 
 export function buildCopilotClientOptions(
   sdk: { RuntimeConnection?: { forSpawnedStdio?: (opts: { path?: string }) => unknown } },

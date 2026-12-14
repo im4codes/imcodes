@@ -1,4 +1,4 @@
-import { execFileSync } from 'node:child_process';
+import { execFile } from 'node:child_process';
 import {
   chmodSync,
   constants as fsConstants,
@@ -16,6 +16,7 @@ import { homedir } from 'node:os';
 import path from 'node:path';
 import process from 'node:process';
 import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
 import { AGENT_INSTALL_STAGE } from '../../shared/agent-install-progress.js';
 import {
   buildAbortSignal,
@@ -25,6 +26,7 @@ import {
   defaultCheckFileExecutable,
   defaultIsLinuxMusl,
   defaultVerifyVersion,
+  defaultVerifyVersionAsync,
   downloadResponseToFileWithIntegrity,
   encodeNpmPackageName,
   ensureExecutablePermission,
@@ -39,6 +41,7 @@ import {
   parseBooleanEnv,
   readEnvCaseInsensitive,
   resolveCandidateNpmRegistries,
+  resolveCopilotRuntimePlatform,
   validateDownloadUrl,
   withProcessExclusiveLock,
   fetchWithSafeRedirects,
@@ -48,6 +51,8 @@ import {
   type NpmDistMetadata,
 } from './cli-install-helpers.js';
 import { installOpenCodeCli } from './install-opencode-cli.js';
+
+const execFileAsync = promisify(execFile);
 
 export const AGY_OFFICIAL_MANIFEST_BASE_URL = 'https://antigravity-cli-auto-updater-974169037036.us-central1.run.app';
 export const COPILOT_CLI_RELEASE_BASE_URL = 'https://github.com/github/copilot-cli/releases/latest/download';
@@ -84,6 +89,8 @@ export interface InstallSingleCliOptions {
   fetchImpl?: typeof fetch;
   checkFileExecutable?: (filePath: string) => Promise<boolean>;
   verifyVersion?: (binPath: string, timeoutMs: number) => string | undefined;
+  verifyVersionAsync?: (binPath: string, timeoutMs: number) => Promise<string | undefined>;
+  extractZip?: (archivePath: string, destDir: string, env: NodeJS.ProcessEnv, timeoutMs: number) => Promise<void>;
   linkFile?: (existingPath: string, newPath: string) => void;
   onProgress?: (event: CliInstallProgressEvent) => void;
   logger?: CliInstallLogger;
@@ -1247,7 +1254,30 @@ export async function installCopilotCli(opts: InstallSingleCliOptions = {}): Pro
   const isolatedTest = Boolean(opts.isolatedTest || parseBooleanEnv(env.IMCODES_OPENCODE_ISOLATED_TEST));
   const fetchFn = opts.fetchImpl ?? fetch;
   const linkFn = opts.linkFile ?? ((src: string, dest: string) => copyFileSync(src, dest, fsConstants.COPYFILE_EXCL));
-  const verifyVer = opts.verifyVersion ?? defaultVerifyVersion;
+  const verifyVerAsync = opts.verifyVersionAsync
+    ?? (opts.verifyVersion
+      ? async (binPath: string, timeoutMs: number) => opts.verifyVersion!(binPath, timeoutMs)
+      : defaultVerifyVersionAsync);
+  const extractZipFn = opts.extractZip ?? (async (archivePath: string, destDir: string, runEnv: NodeJS.ProcessEnv, timeoutMs: number) => {
+    await execFileAsync(
+      'powershell.exe',
+      [
+        '-NoProfile',
+        '-NonInteractive',
+        '-Command',
+        'Expand-Archive -LiteralPath $env:IMCODES_ZIP_SRC -DestinationPath $env:IMCODES_ZIP_DST -Force',
+      ],
+      {
+        env: {
+          ...runEnv,
+          IMCODES_ZIP_SRC: archivePath,
+          IMCODES_ZIP_DST: destDir,
+        },
+        windowsHide: true,
+        timeout: timeoutMs,
+      },
+    );
+  });
   const metadataTimeoutMs = opts.metadataTimeoutMs ?? DEFAULT_METADATA_TIMEOUT_MS;
   const downloadTimeoutMs = opts.tarballTimeoutMs ?? DEFAULT_NPM_TARBALL_TIMEOUT_MS;
   const versionTimeoutMs = opts.versionTimeoutMs ?? DEFAULT_VERSION_TIMEOUT_MS;
@@ -1256,17 +1286,12 @@ export async function installCopilotCli(opts: InstallSingleCliOptions = {}): Pro
     return { status: 'skipped' };
   }
 
-  if (arch !== 'x64' && arch !== 'arm64') {
-    return { status: 'unsupported', reason: `unsupported_platform:${platform}/${arch}` };
-  }
-  let runtimePlatform: string | null = null;
-  if (platform === 'linux') runtimePlatform = `${isMusl ? 'linuxmusl' : 'linux'}-${arch}`;
-  else if (platform === 'darwin' || platform === 'win32') runtimePlatform = `${platform}-${arch}`;
+  const runtimePlatform = resolveCopilotRuntimePlatform(platform, arch, isMusl);
   if (!runtimePlatform) {
     return { status: 'unsupported', reason: `unsupported_platform:${platform}/${arch}` };
   }
 
-  const pathMod = getPathModule(platform);
+  const pathMod = getPathModule(platform, homeDir);
   const binaryName = platform === 'win32' ? 'copilot.exe' : 'copilot';
   const archiveExt = platform === 'win32' ? 'zip' : 'tar.gz';
   const archiveName = `copilot-${runtimePlatform}.${archiveExt}`;
@@ -1343,24 +1368,7 @@ export async function installCopilotCli(opts: InstallSingleCliOptions = {}): Pro
     opts.onProgress?.({ stage: AGENT_INSTALL_STAGE.EXTRACTING });
     if (platform === 'win32') {
       mkdirSync(tmpExtractDir, { recursive: true });
-      execFileSync(
-        'powershell.exe',
-        [
-          '-NoProfile',
-          '-NonInteractive',
-          '-Command',
-          'Expand-Archive -LiteralPath $env:IMCODES_ZIP_SRC -DestinationPath $env:IMCODES_ZIP_DST -Force',
-        ],
-        {
-          env: {
-            ...env,
-            IMCODES_ZIP_SRC: tmpArchive,
-            IMCODES_ZIP_DST: tmpExtractDir,
-          },
-          windowsHide: true,
-          timeout: 60_000,
-        },
-      );
+      await extractZipFn(tmpArchive, tmpExtractDir, env, 60_000);
       const extracted = findFileRecursively(tmpExtractDir, binaryName);
       if (!extracted) {
         throw new Error(`missing_${binaryName}_in_archive`);
@@ -1375,7 +1383,7 @@ export async function installCopilotCli(opts: InstallSingleCliOptions = {}): Pro
     opts.onProgress?.({ stage: AGENT_INSTALL_STAGE.VERIFYING });
     let detectedVersion: string | undefined;
     try {
-      detectedVersion = verifyVer(tmpBin, versionTimeoutMs);
+      detectedVersion = await verifyVerAsync(tmpBin, versionTimeoutMs);
     } catch (verErr) {
       const msg = verErr instanceof Error ? verErr.message : String(verErr);
       return {

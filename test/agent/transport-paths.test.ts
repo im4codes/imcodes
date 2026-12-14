@@ -951,13 +951,37 @@ describe('Windows .cmd unwrapping, prepareSpawnCommand, and Grok/Cursor agent co
       fs.writeFileSync(peShim, `"%dp0%\\node.exe" "%dp0%\\node_modules\\@tencent-ai\\codebuddy-code\\bin\\pe-bin" %*\r\n`);
       expect(parseNpmCmdShim(peShim)).toBeNull();
 
-      // Rejects relative traversal escaping shim base directory (both .js and extensionless)
+      // Rejects relative traversal escaping shim base directory even when outside targets exist on disk
+      const realOutsideJs = path.join(tmpDir, 'outside.js');
+      const realOutsideExt = path.join(tmpDir, 'outside');
+      const realOutsideCmd = path.join(tmpDir, 'outside.cmd');
+      fs.writeFileSync(realOutsideJs, 'console.log("escaped");\n');
+      fs.writeFileSync(realOutsideExt, '#!/usr/bin/env node\nconsole.log("escaped");\n');
+      fs.writeFileSync(realOutsideCmd, `"%dp0%\\node.exe" "%dp0%\\..\\outside.js" %*\r\n`);
+
       const escapeJsShim = path.join(prefixDir, 'escape-js.cmd');
-      fs.writeFileSync(escapeJsShim, `"%dp0%\\node.exe" "%dp0%\\..\\..\\outside.js" %*\r\n`);
+      fs.writeFileSync(escapeJsShim, `"%dp0%\\node.exe" "%dp0%\\..\\outside.js" %*\r\n`);
       expect(parseNpmCmdShim(escapeJsShim)).toBeNull();
+      // Rejected npm shim must NOT fall through to resolveWindowsCmdWrapper generic node branch
+      expect(resolveWindowsCmdWrapper(escapeJsShim)).toBeNull();
+
       const escapeExtShim = path.join(prefixDir, 'escape-ext.cmd');
-      fs.writeFileSync(escapeExtShim, `"%dp0%\\node.exe" "%dp0%\\..\\..\\outside" %*\r\n`);
+      fs.writeFileSync(escapeExtShim, `"%dp0%\\node.exe" "%dp0%\\..\\outside" %*\r\n`);
       expect(parseNpmCmdShim(escapeExtShim)).toBeNull();
+      expect(resolveWindowsCmdWrapper(escapeExtShim)).toBeNull();
+
+      // set-variable indirection escaping base in call/node branch must also be rejected
+      const setVarEscapeCall = path.join(prefixDir, 'var-escape-call.cmd');
+      fs.writeFileSync(setVarEscapeCall, `set "EVIL=%~dp0.."\r\ncall "%EVIL%\\outside.cmd" %*\r\n`);
+      expect(resolveWindowsCmdWrapper(setVarEscapeCall)).toBeNull();
+      expect(resolveExecutableForSpawn(setVarEscapeCall, {}, 'win32')).toEqual({
+        executable: setVarEscapeCall,
+        prependArgs: [],
+      });
+
+      const nodeFlagEscape = path.join(prefixDir, 'flag-escape.cmd');
+      fs.writeFileSync(nodeFlagEscape, `"${nodeExe}" --no-warnings "%~dp0\\..\\outside.js" %*\r\n`);
+      expect(resolveWindowsCmdWrapper(nodeFlagEscape)).toBeNull();
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
@@ -1064,5 +1088,89 @@ describe('Windows .cmd unwrapping, prepareSpawnCommand, and Grok/Cursor agent co
     expect(isExcludedWindowsCursorAgentPath('C:\\Users\\alice\\.grok\\bin\\agent.exe', {}, home)).toBe(true);
     expect(isExcludedWindowsCursorAgentPath('D:\\CustomGrok\\bin\\agent.exe', { GROK_HOME: 'D:\\CustomGrok' }, home)).toBe(true);
     expect(isExcludedWindowsCursorAgentPath('C:\\Users\\alice\\AppData\\Local\\cursor-agent\\agent.cmd', {}, home)).toBe(false);
+  });
+
+  it('preserves extensionless npm .cmd paths in string resolvers so resolveExecutableForSpawn keeps node.exe + arg intact', () => {
+    const tmpDir = fs.mkdtempSync(path.join(require('os').tmpdir(), 'win-extless-chain-'));
+    try {
+      const npmBin = path.join(tmpDir, 'npm');
+      const kimiBinDir = path.join(npmBin, 'node_modules', '@moonshot-ai', 'kimi-code', 'bin');
+      const claudeDir = path.join(npmBin, 'node_modules', '@anthropic-ai', 'claude-code');
+      fs.mkdirSync(kimiBinDir, { recursive: true });
+      fs.mkdirSync(claudeDir, { recursive: true });
+
+      const kimiExtless = path.join(kimiBinDir, 'kimi');
+      fs.writeFileSync(kimiExtless, '#!/usr/bin/env node\n');
+      const kimiCmd = path.join(npmBin, 'kimi.cmd');
+      fs.writeFileSync(kimiCmd, `@ECHO off\r\n"%_prog%"  "%dp0%\\node_modules\\@moonshot-ai\\kimi-code\\bin\\kimi" %*\r\n`);
+
+      const claudeJs = path.join(claudeDir, 'cli.js');
+      fs.writeFileSync(claudeJs, 'console.log("claude");\n');
+      const claudeCmd = path.join(npmBin, 'claude.cmd');
+      fs.writeFileSync(claudeCmd, `@ECHO off\r\n"%_prog%"  "%dp0%\\node_modules\\@anthropic-ai\\claude-code\\cli.js" %*\r\n`);
+
+      const winEnv: NodeJS.ProcessEnv = { PATH: npmBin, PATHEXT: '.COM;.EXE;.BAT;.CMD', USERPROFILE: tmpDir, HOME: tmpDir };
+      // Kimi extensionless bin: string resolver preserves .cmd, resolveExecutableForSpawn + prepareSpawnCommand emit node + extless arg
+      const kimiRaw = resolveKimiPathForSdk('kimi', winEnv, 'win32');
+      expect(kimiRaw).toBe(kimiCmd);
+      const kimiSpawn = resolveExecutableForSpawn(kimiRaw, winEnv, 'win32');
+      expect(kimiSpawn).toEqual({ executable: process.execPath, prependArgs: [kimiExtless] });
+      expect(prepareSpawnCommand(kimiSpawn, ['acp'], winEnv, 'win32')).toEqual({
+        command: process.execPath,
+        args: [kimiExtless, 'acp'],
+      });
+
+      // Standard .js shim still unwraps early to cli.js
+      expect(resolveClaudeCodePathForSdk(claudeCmd, { platform: 'win32', env: winEnv })).toBe(claudeJs);
+      // Extensionless shim passed explicitly to resolveClaudeCodePathForSdk preserves .cmd instead of dropping node.exe
+      expect(resolveClaudeCodePathForSdk(kimiCmd, { platform: 'win32', env: winEnv })).toBe(kimiCmd);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('preserves pre- and post-script fixed args, rejects non-trailing %*, and unwraps private node in &-named dirs for multiline prompts', () => {
+    const tmpDir = fs.mkdtempSync(path.join(require('os').tmpdir(), 'win-fixed-args-amp-'));
+    try {
+      const ampersandQwenRoot = path.join(tmpDir, 'Tom & Jerry', 'qwen-code');
+      const outerBin = path.join(ampersandQwenRoot, 'bin');
+      const innerRoot = path.join(ampersandQwenRoot, 'qwen-code');
+      const innerBin = path.join(innerRoot, 'bin');
+      const nodeDir = path.join(innerRoot, 'node');
+      const libDir = path.join(innerRoot, 'lib');
+      for (const dir of [outerBin, innerBin, nodeDir, libDir]) {
+        fs.mkdirSync(dir, { recursive: true });
+      }
+      const privateNode = path.join(nodeDir, 'node.exe');
+      const cliEntry = path.join(libDir, 'cli-entry.js');
+      fs.writeFileSync(privateNode, 'MZfake');
+      fs.writeFileSync(cliEntry, 'console.log("ok");\n');
+
+      const innerCmd = path.join(innerBin, 'qwen.cmd');
+      fs.writeFileSync(
+        innerCmd,
+        `@echo off\r\nset "ROOT=%~dp0.."\r\n"%ROOT%\\node\\node.exe" --no-warnings "%ROOT%\\lib\\cli-entry.js" --acp --stdio %*\r\n`,
+      );
+      const outerCmd = path.join(outerBin, 'qwen.cmd');
+      fs.writeFileSync(outerCmd, `@echo off\r\ncall "${innerCmd}" --outer-flag %*\r\n`);
+
+      const unwrapped = resolveExecutableForSpawn(outerCmd, {}, 'win32');
+      expect(unwrapped).toEqual({
+        executable: privateNode,
+        prependArgs: ['--no-warnings', cliEntry, '--acp', '--stdio', '--outer-flag'],
+      });
+      // Because & directory unwrapped cleanly to private node.exe, multiline prompts avoid ComSpec \n rejection
+      expect(prepareSpawnCommand(unwrapped, ['line1\nline2'], {}, 'win32')).toEqual({
+        command: privateNode,
+        args: ['--no-warnings', cliEntry, '--acp', '--stdio', '--outer-flag', 'line1\nline2'],
+      });
+
+      // Mid-line %* before fixed trailing flag cannot be unwrapped equivalently -> returns null
+      const midStarCmd = path.join(innerBin, 'mid-star.cmd');
+      fs.writeFileSync(midStarCmd, `"${privateNode}" "${cliEntry}" %* --tail\r\n`);
+      expect(resolveWindowsCmdWrapper(midStarCmd)).toBeNull();
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 });

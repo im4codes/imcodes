@@ -406,6 +406,56 @@ export function resolveQoderStandaloneCliPathSync(opts: {
   return undefined;
 }
 
+export interface QoderDefaultRuntimeResolution {
+  ready: boolean;
+  source?: 'explicit' | 'bundled' | 'standalone';
+  cliExecutablePath?: string;
+}
+
+/**
+ * Shared default runtime selector for Qoder SDK (default mode uses process transport,
+ * NOT `_worker/qoder-worker-runtime`, unless explicit `useWorkerRuntime: true` is set).
+ * Shared by `agent-availability` (`probeQoderSdk`) and `QoderSdkProvider`.
+ */
+export async function resolveDefaultQoderProcessRuntime(opts: {
+  explicitCliPath?: string;
+  bundledCliPresent?: boolean;
+  pkgRoot?: string | null;
+  platform?: NodeJS.Platform;
+  env?: NodeJS.ProcessEnv;
+  homeDir?: string;
+  isExecutableFile?: (filePath: string) => Promise<boolean>;
+} = {}): Promise<QoderDefaultRuntimeResolution> {
+  const checkExec = opts.isExecutableFile ?? pathExistsExecutable;
+  if (opts.explicitCliPath) {
+    return (await checkExec(opts.explicitCliPath))
+      ? { ready: true, source: 'explicit', cliExecutablePath: opts.explicitCliPath }
+      : { ready: false };
+  }
+  if (opts.bundledCliPresent === true) {
+    return { ready: true, source: 'bundled' };
+  }
+  const platform = opts.platform ?? process.platform;
+  if (opts.pkgRoot) {
+    const joinFn = platform === 'win32' ? joinSmart : path.posix.join;
+    const bundledName = platform === 'win32' ? 'qodercli.exe' : 'qodercli';
+    const bundledCandidate = joinFn(opts.pkgRoot, 'dist', '_bundled', bundledName);
+    if (await checkExec(bundledCandidate)) {
+      return { ready: true, source: 'bundled', cliExecutablePath: bundledCandidate };
+    }
+  }
+  const standaloneCli = await resolveQoderStandaloneCliPath({
+    platform,
+    env: opts.env,
+    homeDir: opts.homeDir,
+    isExecutableFile: opts.isExecutableFile,
+  });
+  if (standaloneCli) {
+    return { ready: true, source: 'standalone', cliExecutablePath: standaloneCli };
+  }
+  return { ready: false };
+}
+
 export async function pathExistsExecutable(path: string | undefined): Promise<boolean> {
   if (!path) return false;
   try {

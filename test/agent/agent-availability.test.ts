@@ -356,12 +356,12 @@ describe('detectInstalledAgents()', () => {
       env: { PATH: '/usr/bin' },
       executables: [
         '/opt/imcodes/node_modules/@anthropic-ai/claude-agent-sdk-linux-x64/claude',
+        '/opt/imcodes/node_modules/@qoder-ai/qoder-agent-sdk/dist/_bundled/qodercli',
         '/home/alice/.local/bin/agy',
         '/home/alice/.grok/bin/grok',
         '/home/alice/.hermes/hermes-agent/venv/bin/hermes',
       ],
       files: [
-        '/opt/imcodes/node_modules/@qoder-ai/qoder-agent-sdk/dist/_worker/qoder-worker-runtime.obf.mjs',
         '/opt/imcodes/node_modules/@microsoft/copilot-sdk-linux-x64/prebuilds/linux-x64/copilot-runtime',
         '/opt/imcodes/node_modules/@microsoft/copilot-sdk-linux-x64/prebuilds/linux-x64/runtime.node',
       ],
@@ -1511,5 +1511,25 @@ describe('detectInstalledAgents()', () => {
     } finally {
       await rm(tempRoot, { recursive: true, force: true });
     }
+  });
+
+  it('does not treat worker-only @qoder-ai/qoder-agent-sdk as installed in default process mode until standalone qodercli exists', async () => {
+    const workerOnlyDeps = createFakeDeps({
+      env: { PATH: '/usr/bin' },
+      files: ['/opt/imcodes/node_modules/@qoder-ai/qoder-agent-sdk/dist/_worker/qoder-worker-runtime.obf.mjs'],
+      packages: { '@qoder-ai/qoder-agent-sdk': '/opt/imcodes/node_modules/@qoder-ai/qoder-agent-sdk' },
+    });
+    const workerOnlyResult = await detectInstalledAgents({ deps: workerOnlyDeps });
+    expect(workerOnlyResult['qoder-sdk']?.installed).toBe(false);
+    expect(workerOnlyResult['qoder-sdk']?.installable).toBe(true);
+
+    const withStandaloneDeps = createFakeDeps({
+      env: { PATH: '/usr/bin' },
+      executables: ['/home/alice/.qoder/bin/qodercli/qodercli'],
+      files: ['/opt/imcodes/node_modules/@qoder-ai/qoder-agent-sdk/dist/_worker/qoder-worker-runtime.obf.mjs'],
+      packages: { '@qoder-ai/qoder-agent-sdk': '/opt/imcodes/node_modules/@qoder-ai/qoder-agent-sdk' },
+    });
+    const withStandaloneResult = await detectInstalledAgents({ deps: withStandaloneDeps });
+    expect(withStandaloneResult['qoder-sdk']?.installed).toBe(true);
   });
 });

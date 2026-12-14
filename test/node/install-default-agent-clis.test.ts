@@ -2007,4 +2007,86 @@ export async function withProcessExclusiveLock(lockDbPath, opts, fn) {
       await srv.close();
     }
   });
+
+  it('keeps event loop responsive during Windows Copilot zip extraction and cleans up staging on failure', async () => {
+    const homeDir = makeTempDir('imcodes-copilot-win-');
+    const zipBytes = Buffer.from('PK\x03\x04fakezip', 'utf8');
+    const zipSha = createHash('sha256').update(zipBytes).digest('hex');
+    const archiveName = 'copilot-win32-x64.zip';
+
+    const srv = await new Promise<{ url: string; close: () => Promise<void> }>((resolve) => {
+      const server = createServer((req: IncomingMessage, res: ServerResponse) => {
+        if (req.url === '/SHA256SUMS.txt') {
+          res.writeHead(200, { 'content-type': 'text/plain' });
+          res.end(`${zipSha}  ${archiveName}\n`);
+          return;
+        }
+        if (req.url === `/${archiveName}`) {
+          res.writeHead(200, { 'content-type': 'application/octet-stream', 'content-length': String(zipBytes.length) });
+          res.end(zipBytes);
+          return;
+        }
+        res.writeHead(404);
+        res.end();
+      });
+      server.listen(0, '127.0.0.1', () => {
+        const addr = server.address() as net.AddressInfo;
+        resolve({
+          url: `http://127.0.0.1:${addr.port}`,
+          close: () => new Promise<void>((r) => server.close(() => r())),
+        });
+      });
+    });
+
+    try {
+      const env: NodeJS.ProcessEnv = {
+        IMCODES_OPENCODE_ISOLATED_TEST: '1',
+        IMCODES_COPILOT_RELEASE_BASE_URL: srv.url,
+      };
+      const binDir = join(homeDir, '.local', 'bin');
+
+      // 1) Delayed extractZip must yield to timers (daemon event loop remains responsive)
+      let timerFiredDuringExtract = false;
+      const winOk = await installCopilotCli({
+        platform: 'win32',
+        arch: 'x64',
+        homeDir,
+        env,
+        extractZip: async (_src, dst) => {
+          await new Promise<void>((r) => {
+            setTimeout(() => {
+              timerFiredDuringExtract = true;
+              r();
+            }, 30);
+          });
+          writeFileSync(join(dst, 'copilot.exe'), 'MZfake-copilot');
+        },
+        verifyVersionAsync: async () => '1.2.3-win',
+      });
+      expect(timerFiredDuringExtract).toBe(true);
+      expect(winOk).toMatchObject({
+        status: 'installed',
+        path: join(binDir, 'copilot.exe'),
+        version: '1.2.3-win',
+      });
+      expect(readdirSync(binDir)).toEqual(['copilot.exe']);
+
+      // 2) Failed extractZip cleans up temp staging dir/files and preserves no broken binary
+      const failHome = makeTempDir('imcodes-copilot-win-fail-');
+      const failBinDir = join(failHome, '.local', 'bin');
+      const winFail = await installCopilotCli({
+        platform: 'win32',
+        arch: 'x64',
+        homeDir: failHome,
+        env,
+        extractZip: async () => {
+          throw new Error('expand_archive_boom');
+        },
+      });
+      expect(winFail).toMatchObject({ status: 'failed', reason: 'expand_archive_boom' });
+      expect(readdirSync(failBinDir)).toEqual([]);
+    } finally {
+      await srv.close();
+    }
+  });
 });

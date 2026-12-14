@@ -376,6 +376,7 @@ describe('agent-cli-installer', () => {
         platform: 'linux',
         homeDir: '/home/alice',
         isPathWritable: async () => true,
+        isNpmAvailable: async () => true,
         runCommand: async (_cmd, args) => {
           if (args[0] === 'prefix') return { code: 0, stdout: '/usr/local\n', stderr: '' };
           return {
@@ -738,15 +739,36 @@ describe('agent-cli-installer', () => {
     expect(calledWith).toEqual([{ homeDir: 'C:\\Users\\alice', platform: 'win32' }]);
   });
 
-  it('surfaces clear Node.js/npm missing guidance when npm-based pi or deepseek-harness fails with ENOENT', async () => {
-    for (const [agentId, pkgPart] of [
-      ['pi', '@earendil-works/pi-coding-agent'],
-      ['deepseek-harness', '@deepseek-ai/dsh'],
-    ] as const) {
-      const res = await installAgentCli(agentId, {
+  it('surfaces Node.js/npm missing guidance on localized Windows exit or ENOENT, without misclassifying errors when npm exists', async () => {
+    const tempDir = await mkdtemp(path.join(tmpdir(), 'imcodes-npm-avail-'));
+    try {
+      // 1) Localized (Chinese) Windows cmd.exe failure when npm.cmd is absent from env.PATH
+      for (const [agentId, pkgPart] of [
+        ['pi', '@earendil-works/pi-coding-agent'],
+        ['deepseek-harness', '@deepseek-ai/dsh'],
+      ] as const) {
+        const res = await installAgentCli(agentId, {
+          deps: {
+            platform: 'win32',
+            homeDir: tempDir,
+            env: { PATH: tempDir, PATHEXT: '.COM;.EXE;.BAT;.CMD' },
+            runCommand: async () => ({
+              code: 1,
+              stdout: '',
+              stderr: "'npm.cmd' 不是内部或外部命令，也不是可运行的程序\r\n或批处理文件。\r\n",
+            }),
+          },
+        });
+        expect(res.status).toBe(AGENT_INSTALL_STATUS.FAILED);
+        expect(res.error).toContain('Node.js/npm');
+        expect(res.error).toContain(pkgPart);
+      }
+
+      // 2) Real spawn ENOENT failure
+      const enoentRes = await installAgentCli('pi', {
         deps: {
           platform: 'win32',
-          homeDir: 'C:\\Users\\alice',
+          homeDir: tempDir,
           runCommand: async () => {
             const err = new Error('spawn npm ENOENT') as NodeJS.ErrnoException;
             err.code = 'ENOENT';
@@ -754,9 +776,32 @@ describe('agent-cli-installer', () => {
           },
         },
       });
-      expect(res.status).toBe(AGENT_INSTALL_STATUS.FAILED);
-      expect(res.error).toContain('Node.js/npm');
-      expect(res.error).toContain(pkgPart);
+      expect(enoentRes.status).toBe(AGENT_INSTALL_STATUS.FAILED);
+      expect(enoentRes.error).toContain('Node.js/npm');
+
+      // 3) npm.cmd exists on env.PATH, but npm itself reports an internal ENOENT missing file -> surface real npm error
+      await writeFile(path.join(tempDir, 'npm.cmd'), '@echo off\r\n');
+      const npmErrorRes = await installAgentCli('pi', {
+        deps: {
+          platform: 'win32',
+          homeDir: tempDir,
+          env: { PATH: tempDir, PATHEXT: '.COM;.EXE;.BAT;.CMD' },
+          isPathWritable: async () => true,
+          runCommand: async (_cmd, args) => {
+            if (args[0] === 'prefix') return { code: 0, stdout: `${tempDir}\n`, stderr: '' };
+            return {
+              code: 1,
+              stdout: '',
+              stderr: 'npm error code ENOENT\nnpm error path C:\\missing\\package.json\n',
+            };
+          },
+        },
+      });
+      expect(npmErrorRes.status).toBe(AGENT_INSTALL_STATUS.FAILED);
+      expect(npmErrorRes.error).not.toContain('Node.js/npm is required');
+      expect(npmErrorRes.error).toContain('ENOENT');
+    } finally {
+      await rm(tempDir, { recursive: true, force: true });
     }
   });
 });

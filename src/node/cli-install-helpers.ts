@@ -1,5 +1,5 @@
 import { createHash, timingSafeEqual } from 'node:crypto';
-import { execFileSync } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
 import {
   accessSync,
   chmodSync,
@@ -21,11 +21,30 @@ import { homedir } from 'node:os';
 import path from 'node:path';
 import process from 'node:process';
 import { Readable } from 'node:stream';
+import { promisify } from 'node:util';
 import tls from 'node:tls';
 import { createGunzip } from 'node:zlib';
 import type { AgentInstallStage } from '../../shared/agent-install-progress.js';
 import { imcodesStateDirForHome } from '../util/imcodes-state-dir.js';
 import { suppressSqliteExperimentalWarning } from '../util/suppress-sqlite-warning.js';
+
+const execFileAsync = promisify(execFile);
+
+/**
+ * Shared Copilot CLI/runtime platform suffix (`linux-<arch>` / `linuxmusl-<arch>` /
+ * `darwin-<arch>` / `win32-<arch>` for x64/arm64). Kept in `cli-install-helpers.ts` so
+ * stripped standalone installer runtimes stay self-contained without pulling SDK packages.
+ */
+export function resolveCopilotRuntimePlatform(
+  platform: NodeJS.Platform,
+  arch: string,
+  musl = false,
+): string | null {
+  if (arch !== 'x64' && arch !== 'arm64') return null;
+  if (platform === 'linux') return `${musl ? 'linuxmusl' : 'linux'}-${arch}`;
+  if (platform === 'darwin' || platform === 'win32') return `${platform}-${arch}`;
+  return null;
+}
 
 export const NPM_OFFICIAL_REGISTRY = 'https://registry.npmjs.org';
 export const NPM_MIRROR_REGISTRY = 'https://registry.npmmirror.com';
@@ -1591,6 +1610,16 @@ export function defaultVerifyVersion(binPath: string, timeoutMs: number): string
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   const firstLine = String(out).split(/\r?\n/)[0]?.trim();
+  return firstLine || undefined;
+}
+
+export async function defaultVerifyVersionAsync(binPath: string, timeoutMs: number): Promise<string | undefined> {
+  const res = await execFileAsync(binPath, ['--version'], {
+    encoding: 'utf8',
+    timeout: timeoutMs,
+    windowsHide: true,
+  });
+  const firstLine = String(res.stdout).split(/\r?\n/)[0]?.trim();
   return firstLine || undefined;
 }
 

@@ -44,10 +44,9 @@ import {
   type QoderTransportConfig,
   inspectQoderSdkPackage,
   normalizeQoderTransportConfig,
-  pathExistsExecutable,
   previewQoderValue,
   redactQoderDiagnostic,
-  resolveQoderStandaloneCliPath,
+  resolveDefaultQoderProcessRuntime,
   resolveQoderStandaloneCliPathSync,
   sanitizeQoderValue,
 } from '../qoder-sdk-config.js';
@@ -446,14 +445,12 @@ export class QoderSdkProvider implements TransportProvider {
         return null;
       });
       this.packageMetadata = metadata;
-      const workerAvailable = this.sdk.hasResolvableQoderWorkerRuntime?.() === true;
-      const standaloneCliPath = metadata?.bundledQoderCliPresent === true
-        ? undefined
-        : await resolveQoderStandaloneCliPath();
-      const processRuntimeAvailable = metadata?.bundledQoderCliPresent === true || Boolean(standaloneCliPath);
-      this.providerReadiness.runtimeReady = processRuntimeAvailable || workerAvailable ? 'ready' : 'degraded';
+      const runtime = await resolveDefaultQoderProcessRuntime({
+        bundledCliPresent: metadata?.bundledQoderCliPresent === true,
+      });
+      this.providerReadiness.runtimeReady = runtime.ready ? 'ready' : 'degraded';
       this.providerReadiness.sendReady = 'degraded';
-      this.providerReadiness.reasons = processRuntimeAvailable || workerAvailable
+      this.providerReadiness.reasons = runtime.ready
         ? [QODER_READINESS_REASON.AUTH_MISSING]
         : [QODER_READINESS_REASON.RUNTIME_MISSING, QODER_READINESS_REASON.AUTH_MISSING];
       logger.info({
@@ -462,7 +459,7 @@ export class QoderSdkProvider implements TransportProvider {
         qoderCliVersion: metadata?.qoderCliVersion,
         hasInstallScript: metadata?.hasInstallScript,
         bundledQoderCliPresent: metadata?.bundledQoderCliPresent,
-        workerAvailable,
+        runtimeSource: runtime.source,
       }, 'Qoder SDK provider connected');
     } catch (err) {
       this.sdk = null;
@@ -924,17 +921,11 @@ export class QoderSdkProvider implements TransportProvider {
         ? { ready: true, value: 'ready', reasons: [] }
         : { ready: false, value: 'degraded', reasons: [QODER_READINESS_REASON.RUNTIME_MISSING] };
     }
-    if (config.pathToQoderCLIExecutable) {
-      const executableReady = await pathExistsExecutable(config.pathToQoderCLIExecutable);
-      return executableReady
-        ? { ready: true, value: 'ready', reasons: [] }
-        : { ready: false, value: 'degraded', reasons: [QODER_READINESS_REASON.RUNTIME_MISSING] };
-    }
-    if (this.packageMetadata?.bundledQoderCliPresent === true) {
-      return { ready: true, value: 'ready', reasons: [] };
-    }
-    const standaloneCliPath = await resolveQoderStandaloneCliPath();
-    if (standaloneCliPath) {
+    const runtime = await resolveDefaultQoderProcessRuntime({
+      explicitCliPath: config.pathToQoderCLIExecutable,
+      bundledCliPresent: this.packageMetadata?.bundledQoderCliPresent === true,
+    });
+    if (runtime.ready) {
       return { ready: true, value: 'ready', reasons: [] };
     }
     return {

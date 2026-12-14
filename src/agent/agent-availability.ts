@@ -9,7 +9,7 @@ import { CODEBUDDY_CLI_PATH_ENVIRONMENT_VARIABLE, CODEBUDDY_PROVIDER_IDS } from 
 import { HERMES_AGENT_PROVIDER_ID } from '../../shared/hermes-agent.js';
 import { resolveImcodesHome } from '../util/windows-daemon-lock.js';
 import { resolveCopilotExplicitBinaryPath, resolveCopilotRuntimePlatform, resolveCopilotStandaloneBinaryPath } from './copilot-runtime-config.js';
-import { resolveQoderStandaloneCliPath } from './qoder-sdk-config.js';
+import { resolveDefaultQoderProcessRuntime } from './qoder-sdk-config.js';
 import { isAgentInstallable } from './agent-cli-installer.js';
 import { getProvider } from './provider-registry.js';
 import { DSH_BINARY_ENV, DSH_DEFAULT_BINARY } from './providers/deepseek-harness/runtime.js';
@@ -347,29 +347,18 @@ async function probeAgy(deps: AgentAvailabilityProbeDeps): Promise<AgentAvailabi
 }
 
 async function probeQoderSdk(deps: AgentAvailabilityProbeDeps): Promise<AgentAvailabilityEntry> {
-  const p = pathModuleFor(deps.platform);
   const pkgRoot = deps.resolvePackageRoot('@qoder-ai/qoder-agent-sdk');
   if (!pkgRoot) return { installed: false, reason: '@qoder-ai/qoder-agent-sdk package not installed' };
 
-  // Matches `QoderSdkProvider.connect()` + `inspectQoderSdkPackage()`.
-  const qoderCliName = deps.platform === 'win32' ? 'qodercli.exe' : 'qodercli';
-  if (await deps.isExecutableFile(p.join(pkgRoot, 'dist', '_bundled', qoderCliName))) {
-    return { installed: true };
-  }
-  if (
-    (await deps.fileExists(p.join(pkgRoot, 'dist', '_worker', 'qoder-worker-runtime.obf.mjs')))
-    || (await deps.fileExists(p.join(pkgRoot, 'dist', '_worker', 'qoder-worker-runtime.mjs')))
-  ) {
-    return { installed: true };
-  }
-  const standaloneCli = await resolveQoderStandaloneCliPath({
+  const runtime = await resolveDefaultQoderProcessRuntime({
+    pkgRoot,
     platform: deps.platform,
     env: deps.env,
     homeDir: deps.homeDir,
     isExecutableFile: deps.isExecutableFile,
   });
-  if (standaloneCli) return { installed: true };
-  return { installed: false, reason: 'Qoder runtime/CLI not found' };
+  if (runtime.ready) return { installed: true };
+  return { installed: false, reason: 'Qoder CLI/runtime not found' };
 }
 
 async function probeCopilotSdk(deps: AgentAvailabilityProbeDeps): Promise<AgentAvailabilityEntry> {
