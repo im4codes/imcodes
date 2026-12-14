@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { act, cleanup, createEvent, fireEvent, render, screen, waitFor } from '@testing-library/preact';
 import { h } from 'preact';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { resolveChromiumExecutable } from '../helpers/chromium-executable.js';
 
 vi.mock('react-i18next', () => ({
   useTranslation: () => ({
@@ -4091,17 +4092,21 @@ describe('SupervisionTaskPairSnapshotBridge warm-cache recovery', () => {
     }
   });
 
-  it('in real Chromium never crushes narrow desktop .chat-view/.chat-pinned-last-sent/.chat-scroll-btn while preserving wide docked spacing and nested-pane isolation', { timeout: 30000 }, async () => {
+  it('in real Chromium never crushes narrow desktop .chat-view/.chat-pinned-last-sent/.chat-scroll-btn while preserving wide docked spacing and nested-pane isolation', { timeout: 30000 }, async (ctx) => {
     const { createRequire } = await import('node:module');
-    const { existsSync } = await import('node:fs');
     const require = createRequire(import.meta.url);
     let chromium: (typeof import('playwright'))['chromium'];
     try {
       ({ chromium } = require('playwright') as typeof import('playwright'));
     } catch {
+      ctx.skip();
       return;
     }
-    if (!existsSync(chromium.executablePath())) return;
+    const executablePath = resolveChromiumExecutable(chromium);
+    if (!executablePath) {
+      ctx.skip();
+      return;
+    }
 
     const WEB_ROOT = process.cwd().endsWith('/web') ? process.cwd() : join(process.cwd(), 'web');
     const css = readFileSync(join(WEB_ROOT, 'src/styles.css'), 'utf8');
@@ -4136,7 +4141,7 @@ describe('SupervisionTaskPairSnapshotBridge warm-cache recovery', () => {
       </div>
     </body></html>`;
 
-    const browser = await chromium.launch({ headless: true });
+    const browser = await chromium.launch({ headless: true, executablePath });
     try {
       const page = await browser.newPage({ viewport: { width: 1280, height: 800 } });
       await page.setContent(html);
@@ -4217,17 +4222,21 @@ describe('SupervisionTaskPairSnapshotBridge warm-cache recovery', () => {
     }
   });
 
-  it('in real Chromium at 240px panel width never overlaps or overflows corner badges with long status, round, and blocking labels', { timeout: 30000 }, async () => {
+  it('in real Chromium at 240px panel width never overlaps or overflows corner badges with long status, round, and blocking labels', { timeout: 30000 }, async (ctx) => {
     const { createRequire } = await import('node:module');
-    const { existsSync } = await import('node:fs');
     const require = createRequire(import.meta.url);
     let chromium: (typeof import('playwright'))['chromium'];
     try {
       ({ chromium } = require('playwright') as typeof import('playwright'));
     } catch {
+      ctx.skip();
       return;
     }
-    if (!existsSync(chromium.executablePath())) return;
+    const executablePath = resolveChromiumExecutable(chromium);
+    if (!executablePath) {
+      ctx.skip();
+      return;
+    }
 
     const WEB_ROOT = process.cwd().endsWith('/web') ? process.cwd() : join(process.cwd(), 'web');
     const css = readFileSync(join(WEB_ROOT, 'src/styles.css'), 'utf8');
@@ -4268,7 +4277,7 @@ describe('SupervisionTaskPairSnapshotBridge warm-cache recovery', () => {
       </aside>
     </body></html>`;
 
-    const browser = await chromium.launch({ headless: true });
+    const browser = await chromium.launch({ headless: true, executablePath });
     try {
       const page = await browser.newPage({ viewport: { width: 1280, height: 800 } });
       await page.setContent(html);

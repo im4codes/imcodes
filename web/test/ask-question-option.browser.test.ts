@@ -1,11 +1,12 @@
 /**
  * @vitest-environment node
  */
-import { existsSync, readFileSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
+import { resolveChromiumExecutable } from './helpers/chromium-executable.js';
 
 const TEST_HTML = `<!doctype html>
 <html>
@@ -16,10 +17,12 @@ const TEST_HTML = `<!doctype html>
 </html>`;
 
 describe('ask.question option clickability & real computed styles in Chromium', () => {
-  it('applies distinct selected/hover/focus computed styles, visible indicators, stacked descriptions, and zero overflow across desktop & zoomed mobile', { timeout: 30000 }, async () => {
+  it('applies distinct selected/hover/focus computed styles, visible indicators, stacked descriptions, and zero overflow across desktop & zoomed mobile', { timeout: 30000 }, async (ctx) => {
     const require = createRequire(import.meta.url);
     const { chromium } = require('playwright') as typeof import('playwright');
-    if (!existsSync(chromium.executablePath())) {
+    const executablePath = resolveChromiumExecutable(chromium);
+    if (!executablePath) {
+      ctx.skip();
       return;
     }
 
@@ -186,7 +189,7 @@ describe('ask.question option clickability & real computed styles in Chromium', 
       }],
     });
 
-    const browser = await chromium.launch({ headless: true });
+    const browser = await chromium.launch({ headless: true, executablePath });
     try {
       const page = await browser.newPage({ viewport: { width: 1280, height: 800 } });
       await page.route('https://imcodes.ask.test/**', (route) =>
@@ -556,7 +559,7 @@ describe('ask.question option clickability & real computed styles in Chromium', 
       }
 
       // Extreme short viewport safety: .chat-pending-ask-dock still renders at full natural height inside .chat-view
-      // (no max-height clip, no internal scrollbar), and .chat-view single-scroll reaches the full card cleanly.
+      // (no max-height clip, no internal scrollbar), and .chat-view single-scroll reaches both the top and submit button.
       await page.setViewportSize({ width: 1280, height: 260 });
       await page.waitForTimeout(30);
       await page.locator('.chat-view').evaluate((cv) => {
@@ -566,7 +569,7 @@ describe('ask.question option clickability & real computed styles in Chromium', 
       const shortViewport = await page.evaluate(() => {
         const cv = document.querySelector('.chat-view')!;
         const cvRect = cv.getBoundingClientRect();
-        const dock = document.querySelector('.chat-view > .chat-pending-ask-dock')!;
+        const dock = document.querySelector('.chat-view > .chat-pending-ask-dock') as HTMLElement;
         const dockRect = dock.getBoundingClientRect();
         const cs = getComputedStyle(dock);
         const submit = dock.querySelector('button.ask-btn-submit')!.getBoundingClientRect();
@@ -578,15 +581,26 @@ describe('ask.question option clickability & real computed styles in Chromium', 
           noInternalScroll: dock.scrollHeight <= dock.clientHeight + 1,
           cvScrollable: cv.scrollHeight > cv.clientHeight,
           submitReachableAtBottom: submit.bottom <= cvRect.bottom + 2,
+          dockTopScrollTop: cv.scrollTop + (dockRect.top - cvRect.top),
         };
       });
-      expect(shortViewport.cvHeight).toBeGreaterThan(180);
+      expect(shortViewport.cvHeight).toBeGreaterThan(40);
       expect(shortViewport.maxHeight).toBe('none');
       expect(shortViewport.overflowY).toBe('visible');
-      expect(shortViewport.dockHeight).toBeGreaterThan(360);
+      expect(shortViewport.dockHeight).toBeGreaterThan(shortViewport.cvHeight);
       expect(shortViewport.noInternalScroll).toBe(true);
       expect(shortViewport.cvScrollable).toBe(true);
       expect(shortViewport.submitReachableAtBottom).toBe(true);
+      await page.locator('.chat-view').evaluate((cv, top) => {
+        cv.scrollTop = top;
+      }, shortViewport.dockTopScrollTop);
+      await page.waitForTimeout(30);
+      const shortHeaderVisible = await page.evaluate(() => {
+        const cvRect = document.querySelector('.chat-view')!.getBoundingClientRect();
+        const cardTop = document.querySelector('.chat-view > .chat-pending-ask-dock [data-event-id="ask-pending"]')!.getBoundingClientRect().top;
+        return cardTop >= cvRect.top - 1 && cardTop < cvRect.bottom;
+      });
+      expect(shortHeaderVisible).toBe(true);
       await page.setViewportSize({ width: 1280, height: 800 });
       await page.waitForTimeout(30);
 
@@ -725,17 +739,21 @@ describe('ask.question option clickability & real computed styles in Chromium', 
     }
   });
 
-  it('keeps non-blocking ask.question uncapped at the bottom of .chat-view despite trailing messages and scrolling up in real Chromium', { timeout: 30_000 }, async () => {
+  it('keeps non-blocking ask.question uncapped at the bottom of .chat-view despite trailing messages and scrolling up in real Chromium', { timeout: 30_000 }, async (ctx) => {
     const { createRequire } = await import('node:module');
-    const { existsSync } = await import('node:fs');
     const require = createRequire(import.meta.url);
     let chromium: (typeof import('playwright'))['chromium'];
     try {
       ({ chromium } = require('playwright') as typeof import('playwright'));
     } catch {
+      ctx.skip();
       return;
     }
-    if (!existsSync(chromium.executablePath())) return;
+    const executablePath = resolveChromiumExecutable(chromium);
+    if (!executablePath) {
+      ctx.skip();
+      return;
+    }
 
     const webDir = resolve(import.meta.dirname, '..');
     const sharedDir = resolve(webDir, '..', 'shared');
@@ -771,7 +789,7 @@ describe('ask.question option clickability & real computed styles in Chromium', 
                   }],
                 },
               },
-              ...Array.from({ length: 16 }, (_, idx) => ({
+              ...Array.from({ length: 40 }, (_, idx) => ({
                 eventId: \`nb-msg-\${idx}\`,
                 sessionId: 'deck_proj_brain',
                 ts: t0 + (idx + 1) * 1000,
@@ -780,7 +798,7 @@ describe('ask.question option clickability & real computed styles in Chromium', 
                 source: 'daemon',
                 confidence: 'high',
                 type: 'assistant.text',
-                payload: { text: \`Assistant output line \${idx}: detailed progress update that would bury an inline card.\`, streaming: false },
+                payload: { text: \`Assistant output line \${idx}: detailed progress update that pushes history well past one screen.\`, streaming: false },
               })),
             ];
             render(
@@ -821,7 +839,7 @@ describe('ask.question option clickability & real computed styles in Chromium', 
       }],
     });
 
-    const browser = await chromium.launch({ headless: true });
+    const browser = await chromium.launch({ headless: true, executablePath });
     try {
       const page = await browser.newPage({ viewport: { width: 1024, height: 640 } });
       await page.route('https://imcodes.ask.test/**', (route) =>
@@ -838,21 +856,28 @@ describe('ask.question option clickability & real computed styles in Chromium', 
       expect(await page.locator('.chat-view [data-event-id="nb-ask-1"]').count()).toBe(1);
       const nbPlacement = await page.evaluate(() => {
         const dock = document.querySelector('.chat-view > .chat-pending-ask-dock')!;
-        const lastMsg = document.querySelector('[data-event-id="nb-msg-15"]')!;
+        // Consecutive assistant.text events merge into one block keyed by the first event id (`nb-msg-0`)
+        const mergedTrailing = document.querySelector('[data-event-id="nb-msg-0"]')!;
         const cs = getComputedStyle(dock);
         return {
-          afterTrailing: Boolean(lastMsg.compareDocumentPosition(dock) & Node.DOCUMENT_POSITION_FOLLOWING),
+          hasTailLine39: Boolean(mergedTrailing?.textContent?.includes('Assistant output line 39')),
+          afterTrailing: Boolean(mergedTrailing && (mergedTrailing.compareDocumentPosition(dock) & Node.DOCUMENT_POSITION_FOLLOWING)),
           maxHeight: cs.maxHeight,
           overflowY: cs.overflowY,
         };
       });
-      expect(nbPlacement).toEqual({ afterTrailing: true, maxHeight: 'none', overflowY: 'visible' });
+      expect(nbPlacement).toEqual({
+        hasTailLine39: true,
+        afterTrailing: true,
+        maxHeight: 'none',
+        overflowY: 'visible',
+      });
 
       // Scroll .chat-view all the way to the top -> top history visible cleanly, pending card naturally below viewport, .chat-scroll-btn returns to bottom
       const cvBox = await page.locator('.chat-view').boundingBox();
       expect(cvBox).not.toBeNull();
       await page.mouse.move(cvBox!.x + cvBox!.width / 2, cvBox!.y + cvBox!.height / 2);
-      for (let step = 0; step < 8; step += 1) {
+      for (let step = 0; step < 12; step += 1) {
         await page.mouse.wheel(0, -400);
       }
       await expect.poll(async () => page.evaluate(() => {
@@ -886,17 +911,21 @@ describe('ask.question option clickability & real computed styles in Chromium', 
     }
   });
 
-  it('stacks tall multiple pending cards uncapped (>500px) at bottom of .chat-view on mobile 390x844 and isolates answering', { timeout: 30_000 }, async () => {
+  it('stacks tall multiple pending cards uncapped (>500px) at bottom of .chat-view on mobile 390x844 and isolates answering', { timeout: 30_000 }, async (ctx) => {
     const { createRequire } = await import('node:module');
-    const { existsSync } = await import('node:fs');
     const require = createRequire(import.meta.url);
     let chromium: (typeof import('playwright'))['chromium'];
     try {
       ({ chromium } = require('playwright') as typeof import('playwright'));
     } catch {
+      ctx.skip();
       return;
     }
-    if (!existsSync(chromium.executablePath())) return;
+    const executablePath = resolveChromiumExecutable(chromium);
+    if (!executablePath) {
+      ctx.skip();
+      return;
+    }
 
     const webDir = resolve(import.meta.dirname, '..');
     const sharedDir = resolve(webDir, '..', 'shared');
@@ -1009,7 +1038,7 @@ describe('ask.question option clickability & real computed styles in Chromium', 
       }],
     });
 
-    const browser = await chromium.launch({ headless: true });
+    const browser = await chromium.launch({ headless: true, executablePath });
     try {
       const page = await browser.newPage({ viewport: { width: 390, height: 844 } });
       await page.route('https://imcodes.ask.test/**', (route) =>

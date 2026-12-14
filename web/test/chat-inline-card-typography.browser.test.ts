@@ -8,13 +8,14 @@
  * titles bold without ever exceeding normal `.chat-assistant` / `.chat-user` prose,
  * while preserving `.chat-view-preview` and external panels/dialogs.
  */
-import { existsSync, readFileSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import { buildCollabInboundMessageText } from '../../shared/cross-server-collab.js';
 import { transformCssFontSizes } from '../src/global-font-css.js';
+import { resolveChromiumExecutable } from './helpers/chromium-executable.js';
 
 const TEST_HTML = `<!doctype html>
 <html>
@@ -23,23 +24,6 @@ const TEST_HTML = `<!doctype html>
   <div id="root"></div>
 </body>
 </html>`;
-
-function resolveChromiumExecutable(chromiumPkg: typeof import('playwright').chromium): string | null {
-  const override = process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH;
-  if (override && existsSync(override)) return override;
-  const bundled = chromiumPkg.executablePath();
-  if (existsSync(bundled)) return bundled;
-  if (process.platform === 'darwin') {
-    const systemChrome = '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
-    if (existsSync(systemChrome)) return systemChrome;
-  }
-  if (process.platform === 'linux') {
-    for (const candidate of ['/usr/bin/google-chrome', '/usr/bin/chromium', '/usr/bin/chromium-browser', '/snap/bin/chromium']) {
-      if (existsSync(candidate)) return candidate;
-    }
-  }
-  return null;
-}
 
 describe('Chat inline card typography follows Aa preference in Chromium', () => {
   it('aligns task-pair, collab, ask-question, delegation, cron, quote, and todo cards <= prose size across 10px-20px and iOS/Android hosts', { timeout: 45000 }, async (ctx) => {
