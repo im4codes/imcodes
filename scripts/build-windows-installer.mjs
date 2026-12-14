@@ -34,6 +34,7 @@ import {
 } from './desktop-installer-shared.mjs';
 import {
   buildWindowsSigningPsArgs,
+  parsePrintedSignerSha256,
   resolveWindowsSigningConfig as resolveSharedWindowsSigningConfig,
 } from './windows-signing-config.mjs';
 
@@ -2631,13 +2632,19 @@ export function resolveWindowsSigningConfig(options = {}) {
   });
 }
 
-function runWindowsSigningScript(scriptArgs) {
+function runWindowsSigningScript(scriptArgs, { captureStdout = false } = {}) {
   const signScript = join(REPO_ROOT, 'scripts', 'windows-sign-release-artifact.ps1');
-  execFileSync(
-    'powershell.exe',
-    ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', signScript, ...scriptArgs],
-    { stdio: 'inherit' },
-  );
+  const psArgs = ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', signScript, ...scriptArgs];
+  if (!captureStdout) {
+    execFileSync('powershell.exe', psArgs, { stdio: 'inherit' });
+    return '';
+  }
+  const out = execFileSync('powershell.exe', psArgs, {
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'inherit'],
+  });
+  if (out) process.stdout.write(out);
+  return out;
 }
 
 function resolveWindowsTrustedSignerSha256(options = {}) {
@@ -2787,6 +2794,8 @@ export async function buildWindowsInstaller(options) {
     const isccExe = findWindowsIsccExecutable(options.isccPath);
     let exePath;
     let signed = false;
+    let actualSignerSha256 = '';
+    let actualSignerIdentity = '';
     if (isccExe) {
       const signingConfig = resolveWindowsSigningConfig(options);
       execFileSync(isccExe, [`/O${outDir}`, workIssPath], { stdio: 'inherit' });
@@ -2799,14 +2808,20 @@ export async function buildWindowsInstaller(options) {
             config: signingConfig,
           }),
         );
-        runWindowsSigningScript(
+        const verifyOut = runWindowsSigningScript(
           buildWindowsSigningPsArgs({
             mode: 'Verify',
             artifactPath: exePath,
             config: signingConfig,
             verifyExpectedSha256: signingConfig.mode === 'pfx',
+            printSignerSha256: true,
           }),
+          { captureStdout: true },
         );
+        actualSignerSha256 = parsePrintedSignerSha256(verifyOut);
+        if (signingConfig.mode === 'azure') {
+          actualSignerIdentity = signingConfig.publisherId;
+        }
         signed = true;
       }
       await writeDesktopInstallerManifest(exePath, {
@@ -2816,6 +2831,8 @@ export async function buildWindowsInstaller(options) {
         version,
         signed,
         issFilename,
+        ...(actualSignerSha256 ? { authenticodeSignerSha256: actualSignerSha256 } : {}),
+        ...(actualSignerIdentity ? { authenticodeSignerIdentity: actualSignerIdentity } : {}),
       });
     } else if (options.requireIscc) {
       throw new Error('ISCC.exe not found while --require-iscc was specified');

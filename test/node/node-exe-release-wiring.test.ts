@@ -2424,4 +2424,36 @@ process.stdout.write(res);
       rmSync(tmpRoot, { recursive: true, force: true });
     }
   });
+
+  it('verifies both virtual display DLL and CAT against the expected Azure publisher before recording manifest identities', () => {
+    const vdScript = readFileSync('native/windows-virtual-display/build-virtual-display.ps1', 'utf8')
+      .replaceAll('\r\n', '\n');
+    const satisfiesAzureDualVerify = (src: string) => {
+      const azureIdx = src.indexOf("if ($EffectiveSigningMode -eq 'azure') {\n  foreach ($AzureVerifyFile in @('imcodes-virtual-display.dll', 'imcodes-virtual-display.cat'))");
+      const verifyCmdIdx = src.indexOf("-ExpectedSignerIdentity $AzurePublisherId", azureIdx);
+      const manifestIdx = src.indexOf('$VdManifest = [ordered]@');
+      const dllIdentityIdx = src.indexOf('$VdManifest.dllSignerIdentity = $AzurePublisherId');
+      const catIdentityIdx = src.indexOf('$VdManifest.catalogSignerIdentity = $AzurePublisherId');
+      return azureIdx !== -1
+        && verifyCmdIdx > azureIdx
+        && manifestIdx > verifyCmdIdx
+        && dllIdentityIdx > manifestIdx
+        && catIdentityIdx > manifestIdx
+        && src.slice(azureIdx, manifestIdx).includes("-Mode Verify")
+        && src.slice(azureIdx, manifestIdx).includes("-ArtifactPath (Join-Path $ArtifactRoot $AzureVerifyFile)")
+        && src.slice(azureIdx, manifestIdx).includes('throw "Virtual display signer identity verification failed: $AzureVerifyFile"');
+    };
+
+    expect(satisfiesAzureDualVerify(vdScript)).toBe(true);
+    // Counterexample: removing imcodes-virtual-display.cat from Azure publisher verification (e.g. trusted third-party .cat swap) MUST fail guard.
+    const catOmitted = vdScript.replaceAll(", 'imcodes-virtual-display.cat'", '');
+    expect(satisfiesAzureDualVerify(catOmitted)).toBe(false);
+    // Counterexample: moving verification after manifest emission MUST fail guard.
+    const checkBlock = vdScript.slice(
+      vdScript.indexOf("if ($EffectiveSigningMode -eq 'azure') {\n  foreach ($AzureVerifyFile"),
+      vdScript.indexOf('$DllSignature = Get-AuthenticodeSignature'),
+    );
+    const afterManifest = vdScript.replace(checkBlock, '') + '\n' + checkBlock;
+    expect(satisfiesAzureDualVerify(afterManifest)).toBe(false);
+  });
 });

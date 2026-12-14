@@ -94,14 +94,33 @@ export function toDebianVersion(version) {
 export async function writeDesktopInstallerManifest(artifactPath, details) {
   const absArtifact = resolve(artifactPath);
   const sha256 = await sha256File(absArtifact);
+  const { authenticodeSignerSha256, authenticodeSignerIdentity, ...restDetails } = details ?? {};
+  const normalizedSignerSha256 =
+    authenticodeSignerSha256 === undefined
+      ? undefined
+      : String(authenticodeSignerSha256).trim().toLowerCase();
+  if (normalizedSignerSha256 !== undefined && !/^[a-f0-9]{64}$/.test(normalizedSignerSha256)) {
+    throw new Error(`Invalid installer authenticodeSignerSha256: ${authenticodeSignerSha256}`);
+  }
+  if (authenticodeSignerIdentity !== undefined) {
+    const publisherMod = await loadWindowsArtifactPublisherModule();
+    if (authenticodeSignerIdentity !== publisherMod.AZURE_ARTIFACT_SIGNING_PUBLISHER_ID) {
+      throw new Error(`Invalid installer authenticodeSignerIdentity: ${authenticodeSignerIdentity}`);
+    }
+  }
+  if (restDetails.platform === 'win32' && restDetails.format === 'exe' && restDetails.signed === true && !normalizedSignerSha256) {
+    throw new Error('Signed Windows installer manifest requires verified authenticodeSignerSha256');
+  }
   const manifest = {
     schemaVersion: 1,
     generatedAt: new Date().toISOString(),
-    ...details,
+    ...restDetails,
     artifact: {
       filename: absArtifact.split(/[/\\]/u).pop(),
       size: readFileSync(absArtifact).length,
       sha256,
+      ...(normalizedSignerSha256 ? { authenticodeSignerSha256: normalizedSignerSha256 } : {}),
+      ...(authenticodeSignerIdentity ? { authenticodeSignerIdentity } : {}),
     },
   };
   const manifestPath = `${absArtifact}.manifest.json`;

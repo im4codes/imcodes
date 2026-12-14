@@ -219,14 +219,16 @@ if ($RequireAuthenticodeSignature) {
   if ($LASTEXITCODE -ne 0) {
     throw 'Virtual display DLL is not a valid member of the signed catalog.'
   }
-  if ($EffectiveSigningMode -eq 'azure') {
+}
+if ($EffectiveSigningMode -eq 'azure') {
+  foreach ($AzureVerifyFile in @('imcodes-virtual-display.dll', 'imcodes-virtual-display.cat')) {
     & (Join-Path $RepositoryRoot 'scripts\windows-sign-release-artifact.ps1') `
       -Mode Verify `
-      -ArtifactPath (Join-Path $ArtifactRoot 'imcodes-virtual-display.dll') `
+      -ArtifactPath (Join-Path $ArtifactRoot $AzureVerifyFile) `
       -SigningMode azure `
       -ExpectedSignerIdentity $AzurePublisherId
     if ($LASTEXITCODE -ne 0) {
-      throw 'Virtual display DLL signer identity verification failed.'
+      throw "Virtual display signer identity verification failed: $AzureVerifyFile"
     }
   }
 }

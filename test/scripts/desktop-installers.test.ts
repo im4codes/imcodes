@@ -2493,12 +2493,20 @@ writeFileSync(join(outDir, 'imcodes-desktop-0.9.5-win32-x64.exe'), 'MZ-compiled'
 const { appendFileSync } = require('node:fs');
 const logFile = process.env.TEST_PS_LOG;
 if (logFile) appendFileSync(logFile, JSON.stringify(process.argv.slice(2)) + '\\n');
+if (process.argv.includes('-PrintSignerSha256') && process.env.TEST_PS_OMIT_SIGNER_SHA256 !== '1') {
+  const idx = process.argv.indexOf('-ExpectedSignerSha256');
+  const fallback = idx >= 0 ? process.argv[idx + 1] : '';
+  const sha = process.env.TEST_PS_SIGNER_SHA256 || fallback;
+  if (sha) process.stdout.write('IMCODES_ACTUAL_SIGNER_SHA256=' + sha + '\\n');
+}
 `,
       );
       chmodSync(fakePs, 0o755);
 
       const prevPath = process.env.PATH;
       const prevPsLog = process.env.TEST_PS_LOG;
+      const prevPsSha = process.env.TEST_PS_SIGNER_SHA256;
+      const prevPsOmit = process.env.TEST_PS_OMIT_SIGNER_SHA256;
       const prevThumb = process.env.IMCODES_WINDOWS_SIGNING_CERT_THUMBPRINT;
       const prevSha = process.env.IMCODES_WINDOWS_SIGNING_CERT_SHA256;
       const prevTs = process.env.IMCODES_WINDOWS_SIGNING_TIMESTAMP_URL;
@@ -2510,8 +2518,10 @@ if (logFile) appendFileSync(logFile, JSON.stringify(process.argv.slice(2)) + '\\
       try {
         process.env.PATH = `${shimDir}:${prevPath ?? ''}`;
         process.env.TEST_PS_LOG = logPath;
+        delete process.env.TEST_PS_SIGNER_SHA256;
+        delete process.env.TEST_PS_OMIT_SIGNER_SHA256;
 
-        // 1. Signed build via env vars passes -ExpectedSignerSha256 and -TimestampUrl in -Mode Sign + Verify
+        // 1. Signed build via env vars passes -ExpectedSignerSha256 and -TimestampUrl in -Mode Sign + Verify (-PrintSignerSha256)
         process.env.IMCODES_WINDOWS_SIGNING_CERT_THUMBPRINT = ` ${thumbprint} `;
         process.env.IMCODES_WINDOWS_SIGNING_CERT_SHA256 = ` ${sha256Upper} `;
         delete process.env.IMCODES_WINDOWS_SIGNING_TIMESTAMP_URL;
@@ -2525,6 +2535,8 @@ if (logFile) appendFileSync(logFile, JSON.stringify(process.argv.slice(2)) + '\\
         expect(signedRes.signed).toBe(true);
         const signedManifest = JSON.parse(readFileSync(`${signedRes.exePath}.manifest.json`, 'utf8'));
         expect(signedManifest.signed).toBe(true);
+        expect(signedManifest.artifact.authenticodeSignerSha256).toBe(sha256Lower);
+        expect(signedManifest.artifact.authenticodeSignerIdentity).toBeUndefined();
 
         const psCalls = readFileSync(logPath, 'utf8')
           .trim()
@@ -2560,6 +2572,7 @@ if (logFile) appendFileSync(logFile, JSON.stringify(process.argv.slice(2)) + '\\
           signedRes.exePath,
           '-ExpectedSignerSha256',
           sha256Lower,
+          '-PrintSignerSha256',
         ]);
 
         // 2. Fail-closed when thumbprint is set without expected SHA-256 (must not call powershell.exe)
@@ -2587,8 +2600,10 @@ if (logFile) appendFileSync(logFile, JSON.stringify(process.argv.slice(2)) + '\\
         expect(readFileSync(logPath, 'utf8')).toBe('');
         const unsignedManifest = JSON.parse(readFileSync(`${unsignedRes.exePath}.manifest.json`, 'utf8'));
         expect(unsignedManifest.signed).toBe(false);
+        expect(unsignedManifest.artifact.authenticodeSignerSha256).toBeUndefined();
+        expect(unsignedManifest.artifact.authenticodeSignerIdentity).toBeUndefined();
 
-        // 4. Azure Artifact Signing mode passes Azure flags in Sign + Verify and succeeds without thumbprint
+        // 4. Azure Artifact Signing mode passes Azure flags in Sign + Verify, captures final EXE leaf SHA-256 (distinct from probe), and records identity
         writeFileSync(logPath, '');
         const prevMode = process.env.IMCODES_WINDOWS_SIGNING_MODE;
         const prevDlib = process.env.IMCODES_AZURE_SIGNING_DLIB_PATH;
@@ -2596,6 +2611,8 @@ if (logFile) appendFileSync(logFile, JSON.stringify(process.argv.slice(2)) + '\\
         const prevCid = process.env.AZURE_CLIENT_ID;
         const prevTid = process.env.AZURE_TENANT_ID;
         const prevSec = process.env.AZURE_CLIENT_SECRET;
+        const probeLeaf = '1'.repeat(64);
+        const finalExeLeaf = '2'.repeat(64);
         try {
           process.env.IMCODES_WINDOWS_SIGNING_MODE = 'azure';
           process.env.IMCODES_AZURE_SIGNING_DLIB_PATH = 'C:\\tools\\Azure.CodeSigning.Dlib.dll';
@@ -2603,6 +2620,8 @@ if (logFile) appendFileSync(logFile, JSON.stringify(process.argv.slice(2)) + '\\
           process.env.AZURE_CLIENT_ID = 'cid';
           process.env.AZURE_TENANT_ID = 'tid';
           process.env.AZURE_CLIENT_SECRET = 'secret';
+          process.env.IMCODES_WINDOWS_SIGNING_CERT_SHA256 = probeLeaf;
+          process.env.TEST_PS_SIGNER_SHA256 = finalExeLeaf;
           const azureRes = await buildWindowsInstaller({
             version: '0.9.5',
             runtimeDir,
@@ -2620,6 +2639,25 @@ if (logFile) appendFileSync(logFile, JSON.stringify(process.argv.slice(2)) + '\\
           expect(azureCalls[0]).toContain('http://timestamp.acs.microsoft.com');
           expect(azureCalls[1]).toContain('Verify');
           expect(azureCalls[1]).toContain('azure:e4fb3774-a811-4ea7-a5ff-e64fa131fd69');
+          expect(azureCalls[1]).toContain('-PrintSignerSha256');
+          const azureManifest = JSON.parse(readFileSync(`${azureRes.exePath}.manifest.json`, 'utf8'));
+          expect(azureManifest.signed).toBe(true);
+          expect(azureManifest.artifact.authenticodeSignerSha256).toBe(finalExeLeaf);
+          expect(azureManifest.artifact.authenticodeSignerSha256).not.toBe(probeLeaf);
+          expect(azureManifest.artifact.authenticodeSignerIdentity).toBe('azure:e4fb3774-a811-4ea7-a5ff-e64fa131fd69');
+
+          // 5. Fail closed if Verify succeeds without emitting IMCODES_ACTUAL_SIGNER_SHA256 (never emit signed manifest without leaf pin)
+          process.env.TEST_PS_OMIT_SIGNER_SHA256 = '1';
+          const failOutDir = join(root, 'out-azure-missing-leaf');
+          await expect(
+            buildWindowsInstaller({
+              version: '0.9.5',
+              runtimeDir,
+              outDir: failOutDir,
+              isccPath: fakeIscc,
+            }),
+          ).rejects.toThrow(/IMCODES_ACTUAL_SIGNER_SHA256/);
+          expect(existsSync(join(failOutDir, 'imcodes-desktop-0.9.5-win32-x64.exe.manifest.json'))).toBe(false);
         } finally {
           if (prevMode === undefined) delete process.env.IMCODES_WINDOWS_SIGNING_MODE;
           else process.env.IMCODES_WINDOWS_SIGNING_MODE = prevMode;
@@ -2639,6 +2677,10 @@ if (logFile) appendFileSync(logFile, JSON.stringify(process.argv.slice(2)) + '\\
         else process.env.PATH = prevPath;
         if (prevPsLog === undefined) delete process.env.TEST_PS_LOG;
         else process.env.TEST_PS_LOG = prevPsLog;
+        if (prevPsSha === undefined) delete process.env.TEST_PS_SIGNER_SHA256;
+        else process.env.TEST_PS_SIGNER_SHA256 = prevPsSha;
+        if (prevPsOmit === undefined) delete process.env.TEST_PS_OMIT_SIGNER_SHA256;
+        else process.env.TEST_PS_OMIT_SIGNER_SHA256 = prevPsOmit;
         if (prevThumb === undefined) delete process.env.IMCODES_WINDOWS_SIGNING_CERT_THUMBPRINT;
         else process.env.IMCODES_WINDOWS_SIGNING_CERT_THUMBPRINT = prevThumb;
         if (prevSha === undefined) delete process.env.IMCODES_WINDOWS_SIGNING_CERT_SHA256;
