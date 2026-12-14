@@ -1309,4 +1309,121 @@ describe('MuseCodeSdkProvider session and turn lifecycle', () => {
     })).resolves.toEqual({ choiceId: 'allow-session' });
     await noGuardProvider.endSession(noGuardRoute);
   });
+
+  it('never falls back to an allow choice on deny, participant error, stale state, or manual reject when choices omit denied', async () => {
+    const allowFirstAbortOnly = [
+      { choiceId: 'yes', label: 'Allow', decision: 'approved', scope: 'once' },
+      { choiceId: 'stop', label: 'Abort', decision: 'abort', scope: 'once' },
+    ];
+    const allowOnly = [
+      { choiceId: 'yes', label: 'Allow', decision: 'approved', scope: 'once' },
+    ];
+
+    const provider = new MuseCodeSdkProvider();
+    let mode: 'deny' | 'throw-participant' | 'allow' = 'deny';
+    provider.setParticipantTurnResolver(() => mode === 'throw-participant');
+    provider.setToolExecutionGuard(() => {
+      if (mode === 'deny') return { allow: false, reason: 'Sensitive path policy' };
+      if (mode === 'throw-participant') throw new Error('guard error');
+      return { allow: true };
+    });
+
+    let approvalHandler: any = null;
+    (provider as any).client = {
+      startSession: vi.fn().mockResolvedValue({
+        sessionId: 'muse-deny-fallback',
+        onApproval: vi.fn().mockImplementation((handler) => { approvalHandler = handler; }),
+        sendUserTurn: vi.fn(),
+      }),
+    };
+    const approvals: ApprovalRequest[] = [];
+    provider.onApprovalRequest((_sid, req) => approvals.push(req));
+
+    const routeId = await provider.createSession({
+      cwd: '/home/dev/project',
+      model: 'muse-wonder-1.0',
+      settings: { dangerouslySkipPermissions: false },
+    });
+
+    // 1) Guard deny picks 'abort' instead of availableChoices[0] ('yes')
+    await expect(approvalHandler({
+      approvalId: 'd-1',
+      toolCallId: 'tc-1',
+      toolName: 'bash',
+      rawArgs: 'rm -rf ~/.ssh',
+      availableChoices: allowFirstAbortOnly,
+    })).resolves.toEqual({ choiceId: 'stop' });
+
+    // 2) Participant guard throw picks 'abort' instead of availableChoices[0]
+    mode = 'throw-participant';
+    await expect(approvalHandler({
+      approvalId: 'd-2',
+      toolCallId: 'tc-2',
+      toolName: 'bash',
+      rawArgs: 'git reset --hard',
+      availableChoices: allowFirstAbortOnly,
+    })).resolves.toEqual({ choiceId: 'stop' });
+
+    // 3) Manual respondApproval(..., false) picks 'abort' instead of choices[0]
+    mode = 'allow';
+    const manualRejectAbort = approvalHandler({
+      approvalId: 'd-3',
+      toolCallId: 'tc-3',
+      toolName: 'bash',
+      rawArgs: 'ls',
+      availableChoices: allowFirstAbortOnly,
+    });
+    await vi.waitFor(() => expect(approvals).toHaveLength(1));
+    await provider.respondApproval(routeId, 'd-3', false);
+    await expect(manualRejectAbort).resolves.toEqual({ choiceId: 'stop' });
+
+    // 4) When NO deny/abort choice exists, guard deny, participant throw, and manual reject must reject instead of allowing
+    mode = 'deny';
+    await expect(approvalHandler({
+      approvalId: 'd-4',
+      toolCallId: 'tc-4',
+      toolName: 'bash',
+      rawArgs: 'cat ~/.ssh/id_rsa',
+      availableChoices: allowOnly,
+    })).rejects.toThrow('Sensitive path policy');
+
+    mode = 'throw-participant';
+    await expect(approvalHandler({
+      approvalId: 'd-5',
+      toolCallId: 'tc-5',
+      toolName: 'bash',
+      rawArgs: 'git commit -m x',
+      availableChoices: allowOnly,
+    })).rejects.toThrow('Sensitive path policy: verification failed');
+
+    mode = 'allow';
+    const manualRejectNoDeny = approvalHandler({
+      approvalId: 'd-6',
+      toolCallId: 'tc-6',
+      toolName: 'bash',
+      rawArgs: 'ls',
+      availableChoices: allowOnly,
+    });
+    const manualRejectNoDenyCheck = expect(manualRejectNoDeny).rejects.toThrow('No deny or abort choice available');
+    await vi.waitFor(() => expect(approvals).toHaveLength(2));
+    await provider.respondApproval(routeId, 'd-6', false);
+    await manualRejectNoDenyCheck;
+
+    // 5) Missing/ended session never picks allow choice either
+    await provider.endSession(routeId);
+    await expect(approvalHandler({
+      approvalId: 'd-7',
+      toolCallId: 'tc-7',
+      toolName: 'bash',
+      rawArgs: 'ls',
+      availableChoices: allowFirstAbortOnly,
+    })).resolves.toEqual({ choiceId: 'stop' });
+    await expect(approvalHandler({
+      approvalId: 'd-8',
+      toolCallId: 'tc-8',
+      toolName: 'bash',
+      rawArgs: 'ls',
+      availableChoices: allowOnly,
+    })).rejects.toThrow('not found');
+  });
 });

@@ -311,6 +311,34 @@ describe('Qoder SDK import surface and config gates', () => {
     if (optOut.ok) {
       expect(optOut.config.permissionMode).toBe('default');
       expect(optOut.config.allowDangerousPermissionBypass).toBe(false);
+      expect(optOut.config.autoApprovePermissions).toBe(false);
+    }
+
+    const autoMode = normalizeQoderTransportConfig({ transportConfig: { permissionMode: 'auto' } });
+    expect(autoMode.ok).toBe(true);
+    if (autoMode.ok) {
+      expect(autoMode.config.permissionMode).toBe('auto');
+      expect(autoMode.config.allowDangerousPermissionBypass).toBe(false);
+      expect(autoMode.config.autoApprovePermissions).toBe(true);
+    }
+
+    const autoOptOut = normalizeQoderTransportConfig({
+      dangerouslySkipPermissions: false,
+      transportConfig: { permissionMode: 'auto' },
+    });
+    expect(autoOptOut.ok).toBe(true);
+    if (autoOptOut.ok) {
+      expect(autoOptOut.config.permissionMode).toBe('auto');
+      expect(autoOptOut.config.autoApprovePermissions).toBe(false);
+    }
+
+    const autoBypassOptOut = normalizeQoderTransportConfig({
+      transportConfig: { permissionMode: 'auto', allowDangerousPermissionBypass: false },
+    });
+    expect(autoBypassOptOut.ok).toBe(true);
+    if (autoBypassOptOut.ok) {
+      expect(autoBypassOptOut.config.permissionMode).toBe('auto');
+      expect(autoBypassOptOut.config.autoApprovePermissions).toBe(false);
     }
 
     const planMode = normalizeQoderTransportConfig({ transportConfig: { permissionMode: 'plan' } });
@@ -1991,6 +2019,218 @@ describe('Qoder SDK readiness and streaming fixtures', () => {
       interrupt: false,
     });
     expect(sdkMock.state.permissionResults[2]).toEqual({ behavior: 'allow' });
+  });
+
+  it('keeps AskUserQuestion waiting under default bypassPermissions, delivers answers cleanly, isolates sessions, and releases on cancel', async () => {
+    const p = await makeProvider();
+    const route = await createReadySession(p);
+    const events = collect(p);
+    let askPromise1: Promise<any> | undefined;
+    let askPromise2: Promise<any> | undefined;
+    let askPromiseCancel: Promise<any> | undefined;
+
+    sdkMock.state.scripts.push([
+      async ({ call, state }: any) => {
+        const questions = [{ question: 'Pick mode?', header: 'Mode', options: [{ label: 'Fast', description: 'Quick' }] }];
+        askPromise1 = call.options.canUseTool?.(
+          'AskUserQuestion',
+          { questions },
+          { toolUseID: 'ask-q-1', signal: new AbortController().signal },
+        );
+        // Must remain pending before user answer
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        expect(p.hasPendingQuestion(route, 'ask-q-1')).toBe(true);
+        expect(p.answerPendingQuestion('other-session', 'Fast', 'ask-q-1')).toBe(false);
+        expect(p.hasPendingQuestion(route, 'ask-q-1')).toBe(true);
+        expect(p.answerPendingQuestion('deck_alpha_worker', 'Fast', 'ask-q-1')).toBe(true);
+        state.permissionResults.push(await askPromise1);
+
+        // Single-question AskUserQuestionInput shape
+        askPromise2 = call.options.canUseTool?.(
+          'AskUserQuestion',
+          { question: 'Confirm deploy?', options: ['Yes', 'No'] },
+          { toolUseID: 'ask-q-2', signal: new AbortController().signal },
+        );
+        expect(p.answerPendingQuestion('deck_alpha_worker', 'Yes', 'ask-q-2')).toBe(true);
+        state.permissionResults.push(await askPromise2);
+      },
+      { type: 'result', subtype: 'success', result: 'done', uuid: 'qoder-ask-done' },
+    ]);
+
+    await p.send(route, 'hello');
+    await vi.waitFor(() => expect(events.completions).toHaveLength(1));
+    expect(events.approvals).toHaveLength(0);
+    expect(sdkMock.state.permissionResults[0]).toEqual({
+      behavior: 'allow',
+      updatedInput: {
+        questions: [{ question: 'Pick mode?', header: 'Mode', options: [{ label: 'Fast', description: 'Quick' }] }],
+        answers: { 'Pick mode?': 'Fast' },
+      },
+    });
+    expect(sdkMock.state.permissionResults[1]).toEqual({
+      behavior: 'allow',
+      updatedInput: {
+        question: 'Confirm deploy?',
+        options: ['Yes', 'No'],
+        answers: { 'Confirm deploy?': 'Yes' },
+      },
+    });
+
+    // Cancel clears pending AskUserQuestion and denies with interrupt
+    sdkMock.state.scripts.push([
+      async ({ call, state }: any) => {
+        askPromiseCancel = call.options.canUseTool?.(
+          'AskUserQuestion',
+          { question: 'Still there?' },
+          { toolUseID: 'ask-q-cancel', signal: new AbortController().signal },
+        );
+        state.permissionResults.push(await askPromiseCancel);
+      },
+    ]);
+    await p.send(route, 'second');
+    await vi.waitFor(() => expect(p.hasPendingQuestion(route, 'ask-q-cancel')).toBe(true));
+    await p.cancel(route);
+    await vi.waitFor(() => expect(sdkMock.state.permissionResults).toHaveLength(3));
+    expect(sdkMock.state.permissionResults[2]).toMatchObject({ behavior: 'deny', interrupt: true });
+    expect(p.hasPendingQuestion(route)).toBe(false);
+  });
+
+  it('enforces toolExecutionGuard via hooks.PreToolUse when SDK skips canUseTool under bypassPermissions', async () => {
+    const p = await makeProvider();
+    let mode: 'deny' | 'throw-participant' | 'allow' = 'deny';
+    p.setParticipantTurnResolver(() => mode === 'throw-participant');
+    p.setToolExecutionGuard(async () => {
+      if (mode === 'deny') return { allow: false, reason: 'Sensitive path policy: denied' };
+      if (mode === 'throw-participant') throw new Error('guard error');
+      return { allow: true };
+    });
+    const route = await createReadySession(p);
+    const events = collect(p);
+    const hookOutputs: any[] = [];
+
+    sdkMock.state.scripts.push([
+      async ({ call }: any) => {
+        const preToolHook = call.options.hooks?.PreToolUse?.[0]?.hooks?.[0];
+        expect(typeof preToolHook).toBe('function');
+        const sig = new AbortController().signal;
+        hookOutputs.push(await preToolHook(
+          {
+            hook_event_name: 'PreToolUse',
+            session_id: 'q1',
+            transcript_path: '/tmp/t',
+            cwd: '/tmp/project',
+            tool_name: 'Bash',
+            tool_input: { command: 'cat ~/.ssh/id_rsa' },
+            tool_use_id: 'pre-1',
+          },
+          'pre-1',
+          { signal: sig },
+        ));
+        mode = 'throw-participant';
+        hookOutputs.push(await preToolHook(
+          {
+            hook_event_name: 'PreToolUse',
+            session_id: 'q1',
+            transcript_path: '/tmp/t',
+            cwd: '/tmp/project',
+            tool_name: 'Bash',
+            tool_input: { command: 'git commit -m x' },
+            tool_use_id: 'pre-2',
+          },
+          'pre-2',
+          { signal: sig },
+        ));
+        mode = 'allow';
+        hookOutputs.push(await preToolHook(
+          {
+            hook_event_name: 'PreToolUse',
+            session_id: 'q1',
+            transcript_path: '/tmp/t',
+            cwd: '/tmp/project',
+            tool_name: 'Bash',
+            tool_input: { command: 'pwd' },
+            tool_use_id: 'pre-3',
+          },
+          'pre-3',
+          { signal: sig },
+        ));
+      },
+      { type: 'result', subtype: 'success', result: 'done', uuid: 'qoder-pretool-done' },
+    ]);
+
+    await p.send(route, 'hello');
+    await vi.waitFor(() => expect(events.completions).toHaveLength(1));
+    expect(hookOutputs[0]).toEqual({
+      hookSpecificOutput: {
+        hookEventName: 'PreToolUse',
+        permissionDecision: 'deny',
+        permissionDecisionReason: 'Sensitive path policy: denied',
+      },
+    });
+    expect(hookOutputs[1]).toEqual({
+      hookSpecificOutput: {
+        hookEventName: 'PreToolUse',
+        permissionDecision: 'deny',
+        permissionDecisionReason: 'Sensitive path policy: verification failed',
+      },
+    });
+    expect(hookOutputs[2]).toEqual({});
+  });
+
+  it('auto-allows explicit permissionMode auto unless opted out', async () => {
+    process.env.QODER_PERSONAL_ACCESS_TOKEN = 'pat_process_secret';
+    const p = await makeProvider();
+    const autoRoute = await p.createSession({
+      sessionKey: 'route-auto-on',
+      sessionName: 'deck_alpha_auto',
+      projectName: 'alpha',
+      serverId: 'srv-bound',
+      cwd: '/tmp/project',
+      settings: { permissionMode: 'auto' },
+    });
+    const events = collect(p);
+    sdkMock.state.scripts.push([
+      async ({ call, state }: any) => {
+        expect(call.options.permissionMode).toBe('auto');
+        expect(call.options.allowDangerouslySkipPermissions).toBe(false);
+        state.permissionResults.push(await call.options.canUseTool?.(
+          'Bash',
+          { command: 'ls' },
+          { toolUseID: 'auto-1', signal: new AbortController().signal },
+        ));
+      },
+      { type: 'result', subtype: 'success', result: 'done', uuid: 'auto-on-done' },
+    ]);
+    await p.send(autoRoute, 'hello');
+    await vi.waitFor(() => expect(events.completions).toHaveLength(1));
+    expect(events.approvals).toHaveLength(0);
+    expect(sdkMock.state.permissionResults[0]).toEqual({ behavior: 'allow' });
+
+    const manualAutoRoute = await p.createSession({
+      sessionKey: 'route-auto-off',
+      sessionName: 'deck_alpha_auto_off',
+      projectName: 'alpha',
+      serverId: 'srv-bound',
+      cwd: '/tmp/project',
+      settings: { permissionMode: 'auto', dangerouslySkipPermissions: false },
+    });
+    sdkMock.state.scripts.push([
+      async ({ call, state }: any) => {
+        expect(call.options.permissionMode).toBe('auto');
+        const pending = call.options.canUseTool?.(
+          'Bash',
+          { command: 'ls' },
+          { toolUseID: 'auto-2', signal: new AbortController().signal },
+        );
+        await vi.waitFor(() => expect(events.approvals).toHaveLength(1));
+        await p.respondApproval(manualAutoRoute, events.approvals[0].request.id, true);
+        state.permissionResults.push(await pending);
+      },
+      { type: 'result', subtype: 'success', result: 'done', uuid: 'auto-off-done' },
+    ]);
+    await p.send(manualAutoRoute, 'hello');
+    await vi.waitFor(() => expect(events.completions).toHaveLength(2));
+    expect(sdkMock.state.permissionResults[1]).toEqual({ behavior: 'allow' });
   });
 
   it('re-materializes outbound options.systemPrompt after assertSendReady wait (positive and mid-wait revocation)', async () => {

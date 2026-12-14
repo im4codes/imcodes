@@ -43,6 +43,7 @@ export interface QoderTransportConfig {
   model?: string;
   permissionMode: QoderPermissionMode;
   allowDangerousPermissionBypass: boolean;
+  autoApprovePermissions: boolean;
   debug: boolean;
   controlRequestTimeoutMs: number;
   approvalBridgeTimeoutMs: number;
@@ -217,20 +218,22 @@ export function normalizeQoderTransportConfig(
     const explicitAllowBypass = raw.allowDangerousPermissionBypass === undefined || raw.allowDangerousPermissionBypass === null
       ? undefined
       : readBoolean(raw, 'allowDangerousPermissionBypass', true);
-    const defaultBypass = dangerouslySkipPermissions && (
-      requestedPermissionMode === undefined
-      || requestedPermissionMode === 'bypassPermissions'
-      || requestedPermissionMode === 'yolo'
-    );
-    const allowDangerousPermissionBypass = explicitAllowBypass ?? defaultBypass;
     const permissionMode = requestedPermissionMode
       ?? (!dangerouslySkipPermissions || explicitAllowBypass === false ? 'default' : 'bypassPermissions');
     if (!['default', 'acceptEdits', 'plan', 'dontAsk', 'auto', 'bypassPermissions', 'yolo'].includes(permissionMode)) {
       throw error('permissionMode is not supported for Qoder');
     }
+    const defaultBypass = dangerouslySkipPermissions && (
+      permissionMode === 'bypassPermissions'
+      || permissionMode === 'yolo'
+    );
+    const allowDangerousPermissionBypass = explicitAllowBypass ?? defaultBypass;
     if ((permissionMode === 'bypassPermissions' || permissionMode === 'yolo') && !allowDangerousPermissionBypass) {
       throw error('Dangerous Qoder permission bypass requires allowDangerousPermissionBypass=true');
     }
+    const autoApprovePermissions = dangerouslySkipPermissions
+      && explicitAllowBypass !== false
+      && (permissionMode === 'bypassPermissions' || permissionMode === 'yolo' || permissionMode === 'auto');
     const accessTokenEnvVar = readString(raw, 'accessTokenEnvVar') ?? QODER_DEFAULT_ACCESS_TOKEN_ENV_VAR;
     if (!ACCESS_TOKEN_ENV_VAR_RE.test(accessTokenEnvVar)) {
       throw error('accessTokenEnvVar must be a Qoder-specific token env var name');
@@ -246,6 +249,7 @@ export function normalizeQoderTransportConfig(
         model: readString(raw, 'model'),
         permissionMode: permissionMode as QoderPermissionMode,
         allowDangerousPermissionBypass,
+        autoApprovePermissions,
         debug: readBoolean(raw, 'debug', false),
         controlRequestTimeoutMs: readBoundedInteger(raw, 'controlRequestTimeoutMs', 60_000, 1_000, 120_000),
         approvalBridgeTimeoutMs: readBoundedInteger(raw, 'approvalBridgeTimeoutMs', QODER_APPROVAL_TIMEOUT_MS, 1_000, 120_000),

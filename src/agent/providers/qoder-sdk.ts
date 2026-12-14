@@ -3,12 +3,21 @@ import { randomUUID } from 'node:crypto';
 
 import type {
   AuthOptions as QoderAuthOptions,
+  HookInput as QoderHookInput,
+  HookJSONOutput as QoderHookJSONOutput,
   McpServerStatus as QoderMcpServerStatus,
   Options as QoderOptions,
+  PermissionResult as QoderPermissionResult,
   Query as QoderQuery,
   SDKMessage as QoderSdkMessage,
   SDKUserMessage as QoderSdkUserMessage,
 } from '@qoder-ai/qoder-agent-sdk';
+import { ASK_QUESTION_WAIT_MS } from '../../../shared/ask-question-timing.js';
+import {
+  PendingQuestionRegistry,
+  type InteractiveQuestionAnswerer,
+  type ResolvedQuestionStatus,
+} from '../pending-question-registry.js';
 
 import type {
   ApprovalRequest,
@@ -386,7 +395,7 @@ function createDefaultReadiness(connected: boolean): QoderLayeredReadiness {
   };
 }
 
-export class QoderSdkProvider implements TransportProvider {
+export class QoderSdkProvider implements TransportProvider, InteractiveQuestionAnswerer {
   readonly id = QODER_PROVIDER_ID;
   readonly connectionMode = CONNECTION_MODES.LOCAL_SDK;
   readonly sessionOwnership = SESSION_OWNERSHIP.SHARED;
@@ -428,6 +437,36 @@ export class QoderSdkProvider implements TransportProvider {
   private sessionInfoCallbacks: Array<(sessionId: string, info: SessionInfoUpdate) => void> = [];
   private statusCallbacks: Array<(sessionId: string, status: ProviderStatusUpdate) => void> = [];
   private usageCallbacks: Array<(sessionId: string, update: ProviderUsageUpdate) => void> = [];
+  private readonly questions = new PendingQuestionRegistry<string | null>();
+
+  resolvePendingQuestion(
+    sessionName: string,
+    answer: string,
+    expectedToolUseId?: string,
+    options?: { onBeforeSubmit?: () => boolean },
+  ): ResolvedQuestionStatus {
+    for (const [routeId, state] of this.sessions) {
+      if ((state.sessionName ?? routeId) !== sessionName) continue;
+      return this.questions.resolveIfMatches(routeId, answer, expectedToolUseId, options?.onBeforeSubmit);
+    }
+    return 'no_pending';
+  }
+
+  answerPendingQuestion(sessionName: string, answer: string, expectedToolUseId?: string): boolean {
+    return this.resolvePendingQuestion(sessionName, answer, expectedToolUseId) === 'resolved';
+  }
+
+  hasPendingQuestion(sessionId: string, expectedToolUseId?: string): boolean {
+    if (this.sessions.has(sessionId)) {
+      return this.questions.has(sessionId, expectedToolUseId);
+    }
+    for (const [routeId, state] of this.sessions) {
+      if (state.sessionName === sessionId) {
+        return this.questions.has(routeId, expectedToolUseId);
+      }
+    }
+    return false;
+  }
 
   async connect(config: ProviderConfig): Promise<void> {
     this.config = config;
@@ -481,6 +520,7 @@ export class QoderSdkProvider implements TransportProvider {
     for (const state of this.sessions.values()) {
       await this.cleanupState(state, 'provider_disconnect');
     }
+    this.questions.releaseAll();
     this.sessions.clear();
     this.providerReadiness = createDefaultReadiness(false);
     this.sdk = null;
@@ -731,6 +771,7 @@ export class QoderSdkProvider implements TransportProvider {
     if (!state) return;
     const generation = state.activeGeneration;
     state.cancelled = true;
+    this.questions.release(state.routeId);
     this.denyPendingApprovals(state, 'Qoder turn cancelled');
     try {
       await state.activeQuery?.interrupt?.();
@@ -995,6 +1036,13 @@ export class QoderSdkProvider implements TransportProvider {
       permissionMode: state.config.permissionMode,
       allowDangerouslySkipPermissions: state.config.allowDangerousPermissionBypass,
       canUseTool: (toolName, input, opts) => this.handleCanUseTool(state, toolName, input, opts),
+      hooks: {
+        PreToolUse: [
+          {
+            hooks: [(input, toolUseID) => this.handlePreToolUseHook(state, input, toolUseID)],
+          },
+        ],
+      },
       controlRequestTimeoutMs: state.config.controlRequestTimeoutMs,
       closeGraceMs: state.config.closeGraceMs,
       strictMcpConfig: true,
@@ -1102,37 +1150,120 @@ export class QoderSdkProvider implements TransportProvider {
     };
   }
 
+  private async evaluateToolExecutionGuard(
+    state: QoderSessionState,
+    params: { toolName: string; input: Record<string, unknown>; cwd?: string; toolUseId: string },
+  ): Promise<{ allow: true } | { allow: false; reason: string; interrupt?: boolean }> {
+    if (state.cancelled) {
+      return { allow: false, reason: 'Qoder turn is cancelling', interrupt: true };
+    }
+    if (!this.toolExecutionGuard) {
+      return { allow: true };
+    }
+    try {
+      const decision = await this.toolExecutionGuard(state.routeId, {
+        toolName: params.toolName,
+        input: params.input,
+        cwd: params.cwd ?? state.cwd,
+        toolUseId: params.toolUseId,
+      });
+      if (!decision.allow) {
+        return { allow: false, reason: decision.reason, interrupt: false };
+      }
+      return { allow: true };
+    } catch (err) {
+      if (this.participantTurnResolver?.(state.routeId) === true) {
+        logger.warn({ provider: this.id, routeId: state.routeId, err }, 'Qoder tool execution guard failed during participant turn; failing closed');
+        return { allow: false, reason: 'Sensitive path policy: verification failed', interrupt: false };
+      }
+      logger.warn({ provider: this.id, routeId: state.routeId, err }, 'Qoder tool execution guard failed; allowing approval flow');
+      return { allow: true };
+    }
+  }
+
+  private async handlePreToolUseHook(
+    state: QoderSessionState,
+    hookInput: QoderHookInput,
+    toolUseID: string | undefined,
+  ): Promise<QoderHookJSONOutput> {
+    if (hookInput.hook_event_name !== 'PreToolUse') return {};
+    if (hookInput.tool_name === 'AskUserQuestion') return {};
+    const input = isRecord(hookInput.tool_input)
+      ? hookInput.tool_input
+      : { value: hookInput.tool_input };
+    const toolUseId = readString(toolUseID) ?? readString(hookInput.tool_use_id) ?? randomUUID();
+    const guard = await this.evaluateToolExecutionGuard(state, {
+      toolName: hookInput.tool_name,
+      input,
+      cwd: readString(hookInput.cwd) ?? state.cwd,
+      toolUseId,
+    });
+    if (!guard.allow) {
+      return {
+        hookSpecificOutput: {
+          hookEventName: 'PreToolUse',
+          permissionDecision: 'deny',
+          permissionDecisionReason: guard.reason,
+        },
+      };
+    }
+    return {};
+  }
+
   private async handleCanUseTool(
     state: QoderSessionState,
     toolName: string,
     input: Record<string, unknown>,
     options: { toolUseID?: string; signal?: AbortSignal; title?: string; description?: string },
-  ): Promise<{ behavior: 'allow' } | { behavior: 'deny'; message: string; interrupt?: boolean }> {
+  ): Promise<QoderPermissionResult> {
     if (state.cancelled) return { behavior: 'deny', message: 'Qoder turn is cancelling', interrupt: true };
     const toolUseId = readString(options.toolUseID) ?? randomUUID();
-    if (this.toolExecutionGuard) {
-      try {
-        const decision = await this.toolExecutionGuard(state.routeId, {
-          toolName,
-          input,
-          cwd: state.cwd,
-          toolUseId,
-        });
-        if (!decision.allow) {
-          return { behavior: 'deny', message: decision.reason, interrupt: false };
+    if (toolName === 'AskUserQuestion') {
+      const answer = await this.questions.wait(state.routeId, {
+        timeoutMs: ASK_QUESTION_WAIT_MS,
+        fallback: null,
+        signal: options.signal,
+        toolUseId,
+      });
+      if (answer === null) {
+        if (state.cancelled || options.signal?.aborted) {
+          return { behavior: 'deny', message: 'Qoder turn cancelled before question was answered', interrupt: true };
         }
-      } catch (err) {
-        if (this.participantTurnResolver?.(state.routeId) === true) {
-          logger.warn({ provider: this.id, routeId: state.routeId, err }, 'Qoder tool execution guard failed during participant turn; failing closed');
-          return { behavior: 'deny', message: 'Sensitive path policy: verification failed', interrupt: false };
-        }
-        logger.warn({ provider: this.id, routeId: state.routeId, err }, 'Qoder tool execution guard failed; allowing approval flow');
+        return { behavior: 'allow', updatedInput: input };
       }
+      const answers: Record<string, string> = {};
+      const rawQuestions = Array.isArray(input.questions) ? input.questions : undefined;
+      if (rawQuestions) {
+        for (const item of rawQuestions) {
+          if (isRecord(item) && typeof item.question === 'string' && item.question.trim()) {
+            answers[item.question] = answer;
+          }
+        }
+      } else if (typeof input.question === 'string' && input.question.trim()) {
+        answers[input.question] = answer;
+      }
+      if (Object.keys(answers).length === 0) {
+        answers.answer = answer;
+      }
+      return {
+        behavior: 'allow',
+        updatedInput: {
+          ...input,
+          ...(rawQuestions ? { questions: rawQuestions } : {}),
+          answers,
+        },
+      };
     }
-    if (
-      state.config.allowDangerousPermissionBypass
-      && (state.config.permissionMode === 'bypassPermissions' || state.config.permissionMode === 'yolo')
-    ) {
+    const guard = await this.evaluateToolExecutionGuard(state, {
+      toolName,
+      input,
+      cwd: state.cwd,
+      toolUseId,
+    });
+    if (!guard.allow) {
+      return { behavior: 'deny', message: guard.reason, interrupt: guard.interrupt ?? false };
+    }
+    if (state.config.autoApprovePermissions) {
       return { behavior: 'allow' };
     }
     const approvalId = `qoder:${state.routeId}:${state.activeGeneration}:${toolUseId}`;
@@ -1747,6 +1878,7 @@ export class QoderSdkProvider implements TransportProvider {
     state.activeNotificationAdmissions.clear();
     state.cancelled = true;
     state.activeGeneration += 1;
+    this.questions.release(state.routeId);
     this.denyPendingApprovals(state, `Qoder session cleanup: ${reason}`);
     await state.activeQuery?.close?.().catch(() => {});
     state.activeQuery = undefined;

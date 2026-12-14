@@ -352,7 +352,7 @@ describe('CopilotSdkProvider streaming accumulator', () => {
     });
     expect(resolveCopilotPermissionPosture({ dangerouslySkipPermissions: false })).toEqual({
       maxPermissions: false,
-      permissionMode: undefined,
+      permissionMode: 'manual',
       autoApprovePermissions: false,
     });
     expect(resolveCopilotPermissionPosture({}, { permissionMode: 'manual' })).toEqual({
@@ -421,11 +421,51 @@ describe('CopilotSdkProvider streaming accumulator', () => {
       settings: { dangerouslySkipPermissions: false },
     });
     const manualCfg = capturedConfigs[1];
-    expect(manualCfg.permissions?.mode).toBeUndefined();
+    expect(manualCfg.permissions?.mode).toBe('manual');
     const manualPromise = manualCfg.permissions.onRequest({ kind: 'shell', toolCallId: 'c4', command: 'ls' });
     await vi.waitFor(() => expect(approvals).toHaveLength(1));
     await provider.respondApproval('route-copilot-manual', approvals[0].req.id, true);
     await expect(manualPromise).resolves.toEqual({ kind: 'approved' });
+
+    // Resuming an existing allow-all session with dangerouslySkipPermissions: false must explicitly send mode='manual'
+    await provider.createSession({
+      sessionKey: 'route-copilot-resumed-manual',
+      cwd: '/tmp/project',
+      resumeId: 'copilot-session-1',
+      skipCreate: true,
+      settings: { dangerouslySkipPermissions: false },
+    });
+    const resumedCfg = capturedConfigs[2];
+    expect(resumedCfg.permissions?.mode).toBe('manual');
+    const resumedPromise = resumedCfg.permissions.onRequest({ kind: 'shell', toolCallId: 'c5', command: 'pwd' });
+    await vi.waitFor(() => expect(approvals).toHaveLength(2));
+    await provider.respondApproval('route-copilot-resumed-manual', approvals[1].req.id, true);
+    await expect(resumedPromise).resolves.toEqual({ kind: 'approved' });
+
+    // Reusing an existing route syncs permission mode via rpc.permissions.setMode (and rebinds via resumeSession if missing)
+    const setMode = vi.fn().mockResolvedValue({ applied: true, mode: 'manual' });
+    (fake.session as any).rpc = { permissions: { setMode } };
+    await provider.createSession({
+      sessionKey: 'route-copilot-auto',
+      cwd: '/tmp/project',
+      settings: { dangerouslySkipPermissions: false },
+    });
+    expect(setMode).toHaveBeenCalledWith({ mode: 'manual' });
+    const switchedManualPromise = capturedConfigs[0].permissions.onRequest({ kind: 'shell', toolCallId: 'c6', command: 'pwd' });
+    await vi.waitFor(() => expect(approvals).toHaveLength(3));
+    await provider.respondApproval('route-copilot-auto', approvals[2].req.id, true);
+    await expect(switchedManualPromise).resolves.toEqual({ kind: 'approved' });
+
+    // When setMode is unavailable, switching back to allow-all rebinds via resumeSession with mode='allow-all'
+    delete (fake.session as any).rpc;
+    await provider.createSession({
+      sessionKey: 'route-copilot-auto',
+      cwd: '/tmp/project',
+      settings: { dangerouslySkipPermissions: true },
+    });
+    expect(capturedConfigs[3].permissions?.mode).toBe('allow-all');
+    await expect(capturedConfigs[3].permissions.onRequest({ kind: 'shell', toolCallId: 'c7', command: 'pwd' }))
+      .resolves.toEqual({ kind: 'approved' });
 
     await provider.disconnect();
   });

@@ -235,7 +235,7 @@ describe('CopilotSdkProvider', () => {
 
     const approvals: Array<Record<string, unknown>> = [];
     provider.onApprovalRequest((_, req) => approvals.push(req as Record<string, unknown>));
-    await provider.connect({ binaryPath: 'copilot', approvalTimeoutMs: 250 });
+    await provider.connect({ binaryPath: 'copilot', approvalTimeoutMs: 250, dangerouslySkipPermissions: false });
     const routeId = await provider.createSession({ sessionKey: 'route-1', cwd: '/tmp/project', agentId: 'gpt-5.4' });
 
     const client = (provider as unknown as { client?: InstanceType<typeof harness.FakeClient> }).client;
@@ -264,7 +264,7 @@ describe('CopilotSdkProvider', () => {
       CopilotClient: harness.FakeClient,
     }) as typeof import('@microsoft/copilot-sdk');
 
-    await provider.connect({ binaryPath: 'copilot' });
+    await provider.connect({ binaryPath: 'copilot', dangerouslySkipPermissions: false });
     await provider.createSession({ sessionKey: 'route-2', cwd: '/tmp/project' });
 
     const denied = await (provider as unknown as {
@@ -272,6 +272,24 @@ describe('CopilotSdkProvider', () => {
     }).handlePermissionRequest('route-2', { kind: 'shell', command: 'rm -rf /' });
 
     expect(denied).toEqual({ kind: 'denied-no-approval-rule-and-could-not-request-from-user' });
+  });
+
+  it('auto-approves permissions by default with allow-all mode even when no approval callbacks are registered', async () => {
+    const harness = createCopilotHarness();
+    const provider = new CopilotSdkProvider();
+    copilotSdkRuntimeHooks.loadSdk = async () => ({
+      CopilotClient: harness.FakeClient,
+    }) as typeof import('@microsoft/copilot-sdk');
+
+    await provider.connect({ binaryPath: 'copilot' });
+    await provider.createSession({ sessionKey: 'route-default-auto', cwd: '/tmp/project' });
+
+    expect(harness.createdConfigs[0]?.permissions?.mode).toBe('allow-all');
+    const allowed = await (provider as unknown as {
+      handlePermissionRequest(routeId: string, request: Record<string, unknown>): Promise<Record<string, unknown>>;
+    }).handlePermissionRequest('route-default-auto', { kind: 'shell', command: 'pwd' });
+
+    expect(allowed).toEqual({ kind: 'approved' });
   });
 
   it('fails safe when approval callbacks never answer by timing out and denying the request', async () => {
@@ -282,7 +300,7 @@ describe('CopilotSdkProvider', () => {
     }) as typeof import('@microsoft/copilot-sdk');
 
     provider.onApprovalRequest(() => {});
-    await provider.connect({ binaryPath: 'copilot', approvalTimeoutMs: 50 });
+    await provider.connect({ binaryPath: 'copilot', approvalTimeoutMs: 50, dangerouslySkipPermissions: false });
     await provider.createSession({ sessionKey: 'route-3', cwd: '/tmp/project' });
 
     const pending = (provider as unknown as {
@@ -977,7 +995,7 @@ describe('CopilotSdkProvider', () => {
     provider.onDelta((sid, delta) => deltas.push({ sid, text: delta.delta }));
     provider.onApprovalRequest((sid, req) => approvals.push({ sid, id: req.id, desc: req.description, tool: req.tool }));
 
-    await provider.connect({ binaryPath: 'copilot' });
+    await provider.connect({ binaryPath: 'copilot', dangerouslySkipPermissions: false });
     const r1 = await provider.createSession({ sessionKey: 'route-iso-1', cwd: '/tmp/p1' });
     const r2 = await provider.createSession({ sessionKey: 'route-iso-2', cwd: '/tmp/p2' });
     expect(r1).toBe('route-iso-1');
@@ -1038,7 +1056,7 @@ describe('CopilotSdkProvider', () => {
     const approvals: Array<{ id: string }> = [];
     provider.onApprovalRequest((_sid, req) => approvals.push({ id: req.id }));
 
-    await provider.connect({ binaryPath: 'copilot' });
+    await provider.connect({ binaryPath: 'copilot', dangerouslySkipPermissions: false });
     await provider.createSession({ sessionKey: 'route-priv-cp', cwd: '/tmp/p1' });
 
     const preHook = harness.createdConfigs[0]!.hooks!.handlers!.onPreToolUse!;

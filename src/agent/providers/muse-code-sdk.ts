@@ -150,6 +150,7 @@ interface PendingApprovalEntry {
   requestId: string;
   request: MuseApprovalRequest;
   resolve: (decision: ApprovalDecisionInput) => void;
+  reject: (error: Error) => void;
 }
 
 interface MuseSessionState {
@@ -552,6 +553,7 @@ export class MuseCodeSdkProvider implements TransportProvider {
       if (state.inFlight) {
         state.cancelled = true;
       }
+      this.denyPendingApprovals(state, 'Muse provider disconnecting');
     }
     this.sessions.clear();
 
@@ -705,6 +707,7 @@ export class MuseCodeSdkProvider implements TransportProvider {
   async endSession(sessionId: string): Promise<void> {
     const state = this.sessions.get(sessionId);
     if (!state) return;
+    this.denyPendingApprovals(state, 'Muse session ended');
     if (state.inFlight) {
       await this.cancel(sessionId);
     }
@@ -1185,12 +1188,44 @@ export class MuseCodeSdkProvider implements TransportProvider {
       ?? choices.find((c) => c.decision === 'approvedPolicyAmendment');
   }
 
+  private denyPendingApprovals(state: MuseSessionState, reason: string): void {
+    for (const entry of state.pendingApprovals.values()) {
+      const denyChoice = this.pickDenyChoice(entry.request.availableChoices);
+      if (denyChoice) {
+        entry.resolve({ choiceId: denyChoice.choiceId });
+      } else {
+        entry.reject(new Error(reason));
+      }
+    }
+    state.pendingApprovals.clear();
+  }
+
+  private pickDenyChoice(
+    choices: MuseApprovalRequest['availableChoices'],
+  ): MuseApprovalRequest['availableChoices'][number] | undefined {
+    return choices.find((c) => c.decision === 'denied')
+      ?? choices.find((c) => c.decision === 'deniedPolicyAmendment')
+      ?? choices.find((c) => c.decision === 'abort');
+  }
+
+  private resolveDenyDecision(
+    choices: MuseApprovalRequest['availableChoices'],
+    reason: string,
+  ): ApprovalDecisionInput {
+    const denyChoice = this.pickDenyChoice(choices);
+    if (!denyChoice) {
+      throw new Error(reason);
+    }
+    return { choiceId: denyChoice.choiceId };
+  }
+
   private async handleApprovalRequest(routeId: string, request: MuseApprovalRequest): Promise<ApprovalDecisionInput> {
     const state = this.sessions.get(routeId);
     if (!state) {
-      return { choiceId: request.availableChoices[0]?.choiceId ?? '' };
+      return this.resolveDenyDecision(request.availableChoices, `Muse session ${routeId} not found; refusing approval`);
     }
     if (this.toolExecutionGuard) {
+      let guardDeniedReason: string | null = null;
       try {
         const decision = await this.toolExecutionGuard(routeId, {
           toolName: request.toolName,
@@ -1199,20 +1234,18 @@ export class MuseCodeSdkProvider implements TransportProvider {
           toolUseId: request.toolCallId || request.approvalId,
         });
         if (!decision.allow) {
-          const denyChoice = request.availableChoices.find(
-            (c: { decision?: string }) => c.decision === 'denied' || c.decision === 'deniedPolicyAmendment',
-          ) ?? request.availableChoices[0];
-          return { choiceId: denyChoice?.choiceId ?? '' };
+          guardDeniedReason = decision.reason || 'Blocked by IM.codes tool execution guard';
         }
       } catch (err) {
         if (this.participantTurnResolver?.(routeId) === true) {
           logger.warn({ provider: this.id, routeId, err }, 'Muse permission guard failed during participant turn; failing closed');
-          const denyChoice = request.availableChoices.find(
-            (c: { decision?: string }) => c.decision === 'denied' || c.decision === 'deniedPolicyAmendment',
-          ) ?? request.availableChoices[0];
-          return { choiceId: denyChoice?.choiceId ?? '' };
+          guardDeniedReason = 'Sensitive path policy: verification failed';
+        } else {
+          logger.warn({ provider: this.id, routeId, err }, 'Muse permission guard failed; forwarding approval');
         }
-        logger.warn({ provider: this.id, routeId, err }, 'Muse permission guard failed; forwarding approval');
+      }
+      if (guardDeniedReason !== null) {
+        return this.resolveDenyDecision(request.availableChoices, guardDeniedReason);
       }
     }
     if (state.autoApprovePermissions) {
@@ -1221,7 +1254,7 @@ export class MuseCodeSdkProvider implements TransportProvider {
         return { choiceId: autoChoice.choiceId };
       }
     }
-    return await new Promise<ApprovalDecisionInput>((resolve) => {
+    return await new Promise<ApprovalDecisionInput>((resolve, reject) => {
       const approvalId = request.approvalId;
       const approvalReq: ApprovalRequest = {
         id: approvalId,
@@ -1236,6 +1269,7 @@ export class MuseCodeSdkProvider implements TransportProvider {
         requestId: approvalId,
         request,
         resolve,
+        reject,
       });
 
       this.emitApprovalRequest(routeId, approvalReq);
@@ -1250,16 +1284,23 @@ export class MuseCodeSdkProvider implements TransportProvider {
     if (!entry) return;
 
     const choices = entry.request.availableChoices;
-    let targetChoice = approved
-      ? choices.find((c: { decision?: string }) => c.decision === 'approved' || c.decision === 'approvedForSession')
-      : choices.find((c: { decision?: string }) => c.decision === 'denied' || c.decision === 'deniedPolicyAmendment');
-
-    if (!targetChoice) {
-      targetChoice = choices[0];
+    state.pendingApprovals.delete(requestId);
+    if (approved) {
+      const targetChoice = this.pickAutoApproveChoice(choices);
+      if (!targetChoice) {
+        entry.reject(new Error('No allow choice available in Muse approval request'));
+        return;
+      }
+      entry.resolve({ choiceId: targetChoice.choiceId });
+      return;
     }
 
-    state.pendingApprovals.delete(requestId);
-    entry.resolve({ choiceId: targetChoice ? targetChoice.choiceId : '' });
+    const denyChoice = this.pickDenyChoice(choices);
+    if (!denyChoice) {
+      entry.reject(new Error('No deny or abort choice available in Muse approval request'));
+      return;
+    }
+    entry.resolve({ choiceId: denyChoice.choiceId });
   }
 
   async listModels(force = false): Promise<ProviderModelList> {
