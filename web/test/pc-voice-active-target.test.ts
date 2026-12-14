@@ -641,9 +641,9 @@ describe('pc-voice-active-target', () => {
   });
 
   it('retains >20 active tasks and gates status ticker sync cleanly on Linux & legacy bridges while keeping ZWJ truncation intact', () => {
-    const manyTasks: GlobalTaskSummaryRow[] = Array.from({ length: 25 }, (_, i) => ({
-      serverId: `srv-${i}`,
-      serverName: `node-${i}`,
+    const manyTasks: GlobalTaskSummaryRow[] = Array.from({ length: 205 }, (_, i) => ({
+      serverId: `srv-${i % 10}`,
+      serverName: `node-${i % 10}`,
       serverOnline: true,
       projectName: 'imcodes',
       brainSession: `deck_p${i}_brain`,
@@ -664,7 +664,7 @@ describe('pc-voice-active-target', () => {
       selectedServerId: 'srv-0',
       sessions: [MAIN_SESSION],
     });
-    expect(merged).toHaveLength(25);
+    expect(merged).toHaveLength(205);
 
     expect(truncateUnicodeSafe(`${'x'.repeat(76)}👩‍💻`, 80)).toBe('x'.repeat(76));
     expect(truncateUnicodeSafe(`${'x'.repeat(76)}👩‍💻`, 80, '…')).toBe(`${'x'.repeat(76)}…`);
@@ -680,5 +680,91 @@ describe('pc-voice-active-target', () => {
     expect(isPcAppStatusTickerSupported(makeEnv({ isElectron: true, platform: 'linux', voice: {} }) as never)).toBe(false);
     expect(isPcAppStatusTickerSupported(makeEnv({ isElectron: true, voice: {} }) as never)).toBe(false);
     expect(isPcAppStatusTickerSupported({})).toBe(false);
+  });
+
+  it('prevents stale local snapshot task from resurrecting after global terminal row rotates out of global snapshot', () => {
+    const terminalTombstones = new Map<string, number>();
+    const staleLocal = {
+      authoritative: true,
+      serverId: 'srv-1',
+      scopeKey: 'srv-1\u0000imcodes\u0000deck_proj_brain',
+      authorityScopeKey: 'user-a\u0000srv-1\u0000imcodes\u0000deck_proj_brain',
+      tasks: [
+        {
+          taskId: 'tsk_aged_out',
+          title: 'Finished earlier',
+          updatedAt: 1,
+          pair: { status: 'working', updatedAt: 1, checklist: { total: 2, implemented: 1, audited: 0 } },
+        },
+      ],
+    };
+
+    // 1. Global snapshot reports task terminal at t=2 -> suppressed & remembered in tombstones
+    expect(
+      buildPcAppStatusActiveTasks({
+        globalTasks: [
+          {
+            serverId: 'srv-1',
+            serverName: 'k1-srv',
+            serverOnline: true,
+            projectName: 'imcodes',
+            brainSession: 'deck_proj_brain',
+            brainLabel: 'Ag2',
+            taskId: 'tsk_aged_out',
+            title: 'Finished earlier',
+            status: 'done',
+            flags: [],
+            round: 1,
+            checklist: { total: 2, implemented: 2, audited: 2 },
+            createdAt: 1,
+            updatedAt: 2,
+            isTerminal: true,
+            needsAttention: false,
+          },
+        ],
+        localSnapshot: staleLocal,
+        selectedServerId: 'srv-1',
+        userId: 'user-a',
+        sessions: [MAIN_SESSION],
+        terminalTombstones,
+      }),
+    ).toEqual([]);
+
+    // 2. Subsequent global snapshot no longer contains terminal row -> old local working(t=1) must stay suppressed
+    expect(
+      buildPcAppStatusActiveTasks({
+        globalTasks: [],
+        localSnapshot: staleLocal,
+        selectedServerId: 'srv-1',
+        userId: 'user-a',
+        sessions: [MAIN_SESSION],
+        terminalTombstones,
+      }),
+    ).toEqual([]);
+
+    // 3. With empty global data and NO terminal history for a fresh task, local fallback still works;
+    //    and a genuinely newer round (updatedAt > 2) supersedes the tombstone cleanly.
+    const freshLocal = {
+      ...staleLocal,
+      tasks: [
+        ...staleLocal.tasks,
+        {
+          taskId: 'tsk_fresh',
+          title: 'Local fallback active',
+          updatedAt: 10,
+          pair: { status: 'working', updatedAt: 10, checklist: { total: 2, implemented: 1, audited: 0 } },
+        },
+      ],
+    };
+    const withFresh = buildPcAppStatusActiveTasks({
+      globalTasks: [],
+      localSnapshot: freshLocal,
+      selectedServerId: 'srv-1',
+      userId: 'user-a',
+      sessions: [MAIN_SESSION],
+      terminalTombstones,
+    });
+    expect(withFresh).toHaveLength(1);
+    expect(withFresh[0]?.title).toBe('Local fallback active');
   });
 });

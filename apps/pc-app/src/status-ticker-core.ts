@@ -255,8 +255,7 @@ export function normalizePcAppActiveTasks(rawPayload: unknown): PcAppActiveTaskS
       (a.priority - b.priority)
       || (b.updatedAt - a.updatedAt)
       || a.serverName.localeCompare(b.serverName)
-      || a.title.localeCompare(b.title))
-    .slice(0, PC_APP_STATUS_ACTIVE_TASKS_MAX);
+      || a.title.localeCompare(b.title));
 }
 
 const graphemeSegmenter: { segment(input: string): Iterable<{ segment: string }> } | null =

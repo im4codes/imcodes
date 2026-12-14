@@ -12,6 +12,7 @@ import {
   truncateUnicodeSafe,
 } from '../../../shared/pc-voice-global.js';
 import type { MenuItemOptionsLike } from '../src/menu.js';
+import { createPcAppGlobalVoice } from '../src/global-voice.js';
 import {
   createPcAppMacosMenuBarTicker,
   type MacosTrayLike,
@@ -85,7 +86,7 @@ describe('PC App status ticker core, macOS Tray ticker, and Windows status pill'
     expect(PC_APP_STATUS_SERVER_NAME_MAX_CHARS).toBe(SHARED_SERVER_MAX);
   });
 
-  it('normalizes activeTasks safely, filters terminal rows, strips raw tsk_ IDs, retains >20 tasks, and caps at 200 sorted by priority', () => {
+  it('normalizes activeTasks safely, filters terminal rows, strips raw tsk_ IDs, retains >200 cross-machine tasks without truncation, and sorts by priority', () => {
     const rawItems = [
       {
         serverId: 's-done',
@@ -124,17 +125,23 @@ describe('PC App status ticker core, macOS Tray ticker, and Windows status pill'
     expect(normalized.some((t) => t.title.includes('tsk_'))).toBe(false);
     expect(normalized.every((t) => !t.title.includes('\n'))).toBe(true);
 
-    const overCap = normalizePcAppActiveTasks({
+    const over200 = normalizePcAppActiveTasks({
       activeTasks: Array.from({ length: 205 }, (_, i) => ({
-        serverId: `s-${i}`,
-        serverName: `node-${i}`,
-        brainLabel: 'Ag',
+        serverId: `s-${i % 10}`,
+        serverName: `node-${i % 10}`,
+        brainLabel: `B${i}`,
         title: `Job ${i}`,
         status: 'working',
+        checklistImplemented: 1,
+        checklistTotal: 3,
         updatedAt: i,
       })),
     });
-    expect(overCap).toHaveLength(200);
+    expect(over200).toHaveLength(205);
+    const formatted205 = formatPcAppStatusSnapshot({ target: null, activeTasks: over200 }, 'en');
+    expect(formatted205.badgeText).toBe('205');
+    expect(formatted205.taskItems).toHaveLength(205);
+    expect(formatted205.tickerText).toContain('Job 0');
   });
 
   it('prioritizes cross-machine active tasks and switches cleanly to fallback latest message only at 0 active tasks', () => {
@@ -740,5 +747,172 @@ describe('PC App status ticker core, macOS Tray ticker, and Windows status pill'
     expect(scripts[scripts.length - 1]).toContain('"resetScroll":false');
 
     pill.dispose();
+  });
+
+  it('triggers Windows status pill avoidance on first voice overlay show, keeps avoidance on same-size updates, and restores saved position on hide & re-show', async () => {
+    const workArea = { x: 0, y: 0, width: 1280, height: 720 };
+    const store = new PcAppStatusTickerStore(tempDir);
+    store.save({ enabled: true, winPosition: { x: 466, y: 630 } });
+
+    let pillBounds = { x: 466, y: 630, width: WIN_STATUS_PILL_WIDTH, height: WIN_STATUS_PILL_HEIGHT };
+    const overlayBoundsLog: Array<{ x: number; y: number; width: number; height: number }> = [];
+    let overlayBounds = { x: 0, y: 0, width: 0, height: 0 };
+    let voiceEventHandler: ((ev: { type: 'loading' | 'ready' | 'start' | 'end' } | { type: 'result'; text: string; isFinal: boolean }) => void) | undefined;
+
+    const pill = createPcAppWinStatusPill({
+      platform: 'win32',
+      store,
+      getLocale: () => 'en',
+      getWorkArea: () => workArea,
+      createWindow: (opts) => {
+        pillBounds = { x: opts.x, y: opts.y, width: opts.width, height: opts.height };
+        return {
+          loadURL: () => {},
+          showInactive: () => {},
+          on: () => {},
+          getBounds: () => pillBounds,
+          setBounds: (next) => { pillBounds = { ...next }; },
+          setAlwaysOnTop: () => {},
+          webContents: {
+            isLoading: () => false,
+            once: () => {},
+            on: () => {},
+            setWindowOpenHandler: () => {},
+            executeJavaScript: async () => true,
+          },
+        };
+      },
+      onFocusMainWindow: () => {},
+    });
+    pill.start();
+
+    const voiceCtrl = createPcAppGlobalVoice({
+      platform: 'win32',
+      userDataDir: tempDir,
+      getLocale: () => 'en',
+      getMainWindow: () => ({
+        isVisible: () => true,
+        isMinimized: () => false,
+        isFocused: () => true,
+        focus: () => {},
+        show: () => {},
+        restore: () => {},
+      }),
+      getSpeechHelperPath: () => null,
+      voice: {
+        startListening: async (opts) => {
+          voiceEventHandler = opts?.onEvent as typeof voiceEventHandler;
+          return { ok: true, target: 'speech' };
+        },
+        stopListening: async () => {},
+      },
+      getOverlayWorkArea: () => workArea,
+      createOverlayWindow: (opts) => {
+        overlayBounds = { x: opts.x ?? 0, y: opts.y ?? 0, width: opts.width, height: opts.height };
+        overlayBoundsLog.push({ ...overlayBounds });
+        return {
+          loadURL: () => {},
+          showInactive: () => {},
+          hide: () => {},
+          destroy: () => {},
+          setBounds: (next) => { overlayBounds = { ...next }; },
+          setAlwaysOnTop: () => {},
+          setIgnoreMouseEvents: () => {},
+          webContents: {
+            isLoading: () => false,
+            once: () => {},
+            setWindowOpenHandler: () => {},
+            executeJavaScript: async () => true,
+          },
+        };
+      },
+      onWinOverlayBoundsChanged: (rect) => pill.setAvoidRect(rect),
+    });
+
+    // 1. First show triggers avoidance immediately BEFORE any resize
+    await voiceCtrl.toggleDictation();
+    expect(overlayBoundsLog).toHaveLength(1);
+    const firstOverlay = overlayBoundsLog[0]!;
+    expect(
+      pillBounds.y + WIN_STATUS_PILL_HEIGHT <= firstOverlay.y
+      || pillBounds.y >= firstOverlay.y + firstOverlay.height
+      || pillBounds.x + WIN_STATUS_PILL_WIDTH <= firstOverlay.x
+      || pillBounds.x >= firstOverlay.x + firstOverlay.width,
+    ).toBe(true);
+
+    // 2. Same-size interim updates keep non-overlapping position cleanly
+    voiceEventHandler?.({ type: 'ready' });
+    voiceEventHandler?.({ type: 'result', text: 'hi', isFinal: false });
+    expect(pillBounds.y + WIN_STATUS_PILL_HEIGHT <= overlayBounds.y).toBe(true);
+
+    // 3. End/hide restores saved coordinates
+    voiceEventHandler?.({ type: 'end' });
+    expect(pillBounds).toEqual({ x: 466, y: 630, width: WIN_STATUS_PILL_WIDTH, height: WIN_STATUS_PILL_HEIGHT });
+
+    // 4. Second show (reusing hidden overlay window) triggers avoidance again on first frame
+    await voiceCtrl.toggleDictation();
+    expect(pillBounds.y + WIN_STATUS_PILL_HEIGHT <= overlayBounds.y).toBe(true);
+
+    await voiceCtrl.dispose();
+    pill.dispose();
+  });
+
+  it('paginates >200 cross-machine tasks cleanly in macOS Tray submenu and preserves exact counts until falling back to idle/message', () => {
+    const builtTemplates: MenuItemOptionsLike[][] = [];
+    const focusSpy = vi.fn();
+    const store = new PcAppStatusTickerStore(tempDir);
+    const ticker = createPcAppMacosMenuBarTicker({
+      platform: 'darwin',
+      store,
+      getLocale: () => 'en',
+      createTray: () => ({
+        setTitle: () => {},
+        setToolTip: () => {},
+        setContextMenu: () => {},
+        isDestroyed: () => false,
+        destroy: () => {},
+      }),
+      buildContextMenu: (tpl) => {
+        builtTemplates.push(tpl);
+        return tpl;
+      },
+      onFocusMainWindow: focusSpy,
+    });
+
+    ticker.start();
+    const tasks205 = Array.from({ length: 205 }, (_, i) =>
+      makeTask({
+        serverId: `srv-${i % 10}`,
+        serverName: `srv-${i % 10}`,
+        brainLabel: `B${i}`,
+        title: `CrossJob #${i}`,
+        stage: 'working',
+        checklistImplemented: 1,
+        checklistTotal: 2,
+        updatedAt: 10_000 - i,
+      }),
+    );
+    ticker.setSnapshot({ target: null, activeTasks: tasks205 });
+
+    const menu = builtTemplates[builtTemplates.length - 1]!;
+    expect(menu[0]?.label).toContain('205');
+    const overflow = menu.find((m) => m.id === 'tray:tasks-overflow');
+    expect(overflow?.type).toBe('submenu');
+    const flattenClickableTasks = (items: MenuItemOptionsLike[]): MenuItemOptionsLike[] =>
+      items.flatMap((it) => {
+        if (it.id?.startsWith('tray:task:')) return [it];
+        if (it.submenu) return flattenClickableTasks(it.submenu);
+        return [];
+      });
+    const allClickable = flattenClickableTasks(menu);
+    expect(allClickable).toHaveLength(205);
+    allClickable[204]?.click?.();
+    expect(focusSpy).toHaveBeenCalledTimes(1);
+
+    // Dropping back to 0 active tasks falls back cleanly
+    ticker.setSnapshot({ target: null, activeTasks: [] });
+    const idleMenu = builtTemplates[builtTemplates.length - 1]!;
+    expect(idleMenu.some((m) => m.id === 'tray:empty')).toBe(true);
+    ticker.dispose();
   });
 });

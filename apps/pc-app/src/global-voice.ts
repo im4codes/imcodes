@@ -754,6 +754,7 @@ export function createPcAppGlobalVoice(deps: PcAppGlobalVoiceDeps): PcAppGlobalV
   let winOverlayWin: GlobalVoiceOverlayWindowLike | null = null;
   let pendingWinOverlayState: Record<string, unknown> | null = null;
   let lastWinOverlayBounds: { x?: number; y?: number; width: number; height: number } | null = null;
+  let lastNotifiedWinOverlayBounds: GlobalVoiceOverlayWorkArea | null = null;
 
   let phase: DictationPhase = 'idle';
   let cancelRequestedDuringStart = false;
@@ -878,6 +879,7 @@ export function createPcAppGlobalVoice(deps: PcAppGlobalVoiceDeps): PcAppGlobalV
     if (!win) return null;
     winOverlayWin = win;
     lastWinOverlayBounds = { x: bounds.x, y: bounds.y, width: bounds.width, height: bounds.height };
+    lastNotifiedWinOverlayBounds = null;
     win.setAlwaysOnTop?.(true, 'screen-saver');
     win.setIgnoreMouseEvents?.(true, { forward: true });
     win.webContents.once?.('did-finish-load', () => {
@@ -892,10 +894,11 @@ export function createPcAppGlobalVoice(deps: PcAppGlobalVoiceDeps): PcAppGlobalV
 
   const destroyWinOverlayWindow = (): void => {
     const win = winOverlayWin;
-    const hadBounds = lastWinOverlayBounds !== null;
+    const hadBounds = lastNotifiedWinOverlayBounds !== null || lastWinOverlayBounds !== null;
     winOverlayWin = null;
     pendingWinOverlayState = null;
     lastWinOverlayBounds = null;
+    lastNotifiedWinOverlayBounds = null;
     if (hadBounds) {
       deps.onWinOverlayBoundsChanged?.(null);
     }
@@ -944,12 +947,16 @@ export function createPcAppGlobalVoice(deps: PcAppGlobalVoiceDeps): PcAppGlobalV
   const sendOverlayCommand = (payload: Record<string, unknown>): void => {
     if (deps.platform === 'win32') {
       if (payload.cmd === 'hide') {
+        const hadNotified = lastNotifiedWinOverlayBounds !== null || lastWinOverlayBounds !== null;
         pendingWinOverlayState = null;
         lastWinOverlayBounds = null;
+        lastNotifiedWinOverlayBounds = null;
         if (winOverlayWin && !winOverlayWin.isDestroyed?.()) {
           winOverlayWin.hide?.();
         }
-        deps.onWinOverlayBoundsChanged?.(null);
+        if (hadNotified) {
+          deps.onWinOverlayBoundsChanged?.(null);
+        }
         return;
       }
       const overlayText = typeof payload.text === 'string' ? payload.text : '';
@@ -970,11 +977,30 @@ export function createPcAppGlobalVoice(deps: PcAppGlobalVoiceDeps): PcAppGlobalV
         const nextRect = { x: bounds.x, y: bounds.y, width: bounds.width, height: bounds.height };
         lastWinOverlayBounds = nextRect;
         win.setBounds?.(nextRect);
-        deps.onWinOverlayBoundsChanged?.(nextRect);
       }
       win.setAlwaysOnTop?.(true, 'screen-saver');
       win.setIgnoreMouseEvents?.(true, { forward: true });
       win.showInactive?.();
+      if (
+        bounds.x !== undefined
+        && bounds.y !== undefined
+        && (
+          !lastNotifiedWinOverlayBounds
+          || lastNotifiedWinOverlayBounds.x !== bounds.x
+          || lastNotifiedWinOverlayBounds.y !== bounds.y
+          || lastNotifiedWinOverlayBounds.width !== bounds.width
+          || lastNotifiedWinOverlayBounds.height !== bounds.height
+        )
+      ) {
+        const notifiedRect: GlobalVoiceOverlayWorkArea = {
+          x: bounds.x,
+          y: bounds.y,
+          width: bounds.width,
+          height: bounds.height,
+        };
+        lastNotifiedWinOverlayBounds = notifiedRect;
+        deps.onWinOverlayBoundsChanged?.(notifiedRect);
+      }
       pushWinOverlayPayload(win, {
         ...payload,
         textMaxHeight: bounds.textMaxHeight,

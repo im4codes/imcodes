@@ -6,7 +6,6 @@ import {
   GLOBAL_VOICE_RECENT_MESSAGES_MAX,
   GLOBAL_VOICE_RECENT_MESSAGE_MAX_CHARS,
   GLOBAL_VOICE_SEND_ACK_TIMEOUT_MS,
-  PC_APP_STATUS_ACTIVE_TASKS_MAX,
   PC_APP_STATUS_LABEL_MAX_CHARS,
   PC_APP_STATUS_SERVER_NAME_MAX_CHARS,
   PC_APP_STATUS_TITLE_MAX_CHARS,
@@ -261,7 +260,10 @@ export interface BuildPcAppStatusActiveTasksParams {
   localServerName?: string | null;
   serverNamesById?: Readonly<Record<string, string | undefined>>;
   sessions?: readonly SessionInfo[];
+  terminalTombstones?: Map<string, number>;
 }
+
+const MAX_TERMINAL_TOMBSTONES = 500;
 
 export function buildPcAppStatusActiveTasks(
   params: BuildPcAppStatusActiveTasksParams,
@@ -274,7 +276,11 @@ export function buildPcAppStatusActiveTasks(
     localServerName,
     serverNamesById,
     sessions = [],
+    terminalTombstones,
   } = params;
+
+  const normalizedUserScope = (typeof userId === 'string' ? userId.trim() : '') || '_anon';
+  const tombstoneKeyFor = (dedupKey: string): string => `${normalizedUserScope}\u0000${dedupKey}`;
 
   type MergedTaskEntry = {
     terminal: boolean;
@@ -284,6 +290,25 @@ export function buildPcAppStatusActiveTasks(
   const mergedByKey = new Map<string, MergedTaskEntry>();
 
   const putEntry = (dedupKey: string, next: MergedTaskEntry): void => {
+    const tKey = tombstoneKeyFor(dedupKey);
+    if (terminalTombstones) {
+      if (next.terminal) {
+        const prevTerm = terminalTombstones.get(tKey);
+        if (prevTerm === undefined || next.updatedAt >= prevTerm) {
+          terminalTombstones.delete(tKey);
+          terminalTombstones.set(tKey, next.updatedAt);
+        }
+      } else {
+        const prevTerm = terminalTombstones.get(tKey);
+        if (prevTerm !== undefined) {
+          if (next.updatedAt <= prevTerm) {
+            mergedByKey.set(dedupKey, { terminal: true, updatedAt: prevTerm });
+            return;
+          }
+          terminalTombstones.delete(tKey);
+        }
+      }
+    }
     const prev = mergedByKey.get(dedupKey);
     const shouldReplace = !prev
       || next.updatedAt > prev.updatedAt
@@ -495,6 +520,23 @@ export function buildPcAppStatusActiveTasks(
     }
   }
 
+  if (terminalTombstones && terminalTombstones.size > MAX_TERMINAL_TOMBSTONES) {
+    const protectedKeys = new Set<string>();
+    const currentSnapServer = typeof localSnapshot?.serverId === 'string' ? localSnapshot.serverId.trim() : '';
+    if (currentSnapServer && Array.isArray(localSnapshot?.tasks)) {
+      for (const task of localSnapshot.tasks) {
+        const tid = typeof task?.taskId === 'string' ? task.taskId.trim() : '';
+        if (tid) protectedKeys.add(tombstoneKeyFor(`${currentSnapServer}\u0000${tid}`));
+      }
+    }
+    for (const key of terminalTombstones.keys()) {
+      if (terminalTombstones.size <= MAX_TERMINAL_TOMBSTONES) break;
+      if (!protectedKeys.has(key)) {
+        terminalTombstones.delete(key);
+      }
+    }
+  }
+
   const activeEntries: PcAppActiveTaskSummary[] = [];
   for (const entry of mergedByKey.values()) {
     if (!entry.terminal && entry.summary) {
@@ -506,8 +548,7 @@ export function buildPcAppStatusActiveTasks(
       (a.priority - b.priority)
       || (b.updatedAt - a.updatedAt)
       || a.serverName.localeCompare(b.serverName)
-      || a.title.localeCompare(b.title))
-    .slice(0, PC_APP_STATUS_ACTIVE_TASKS_MAX);
+      || a.title.localeCompare(b.title));
 }
 
 export interface ResolvePcAppDesktopStatusPayloadParams extends ResolveGlobalVoiceActiveTargetParams {
@@ -515,6 +556,7 @@ export interface ResolvePcAppDesktopStatusPayloadParams extends ResolveGlobalVoi
   localSnapshot?: TaskPairConsoleSnapshotDetail | null;
   userId?: string | null;
   serverNamesById?: Readonly<Record<string, string | undefined>>;
+  terminalTombstones?: Map<string, number>;
 }
 
 export function resolvePcAppDesktopStatusPayload(
@@ -530,6 +572,7 @@ export function resolvePcAppDesktopStatusPayload(
     localServerName: params.serverName,
     serverNamesById: params.serverNamesById,
     sessions: params.sessions,
+    terminalTombstones: params.terminalTombstones,
   });
   if (target) {
     return {

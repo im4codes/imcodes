@@ -17326,6 +17326,13 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
 
   const pcVoiceResolveRef = useRef<() => GlobalVoiceActiveTarget | null>(() => null);
   const pcStatusPayloadResolveRef = useRef<() => PcAppActiveTargetIpcPayload>(() => null);
+  const pcStatusTerminalTombstonesRef = useRef<Map<string, number>>(new Map());
+  const pcStatusTombstonesUserRef = useRef<string>('');
+  const nextPcTombstoneUser = typeof auth?.userId === 'string' ? auth.userId.trim() : '';
+  if (nextPcTombstoneUser !== pcStatusTombstonesUserRef.current) {
+    pcStatusTombstonesUserRef.current = nextPcTombstoneUser;
+    pcStatusTerminalTombstonesRef.current.clear();
+  }
   const sharedPcVoiceTargetParams = {
     authenticated: Boolean(auth),
     selectedServerId,
@@ -17349,6 +17356,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       ? ((window as Window & { __imcodesTaskPairSnapshot?: TaskPairConsoleSnapshotDetail }).__imcodesTaskPairSnapshot ?? null)
       : null,
     serverNamesById: liveActivityServerNamesById,
+    terminalTombstones: pcStatusTerminalTombstonesRef.current,
   });
   const pcVoiceLocaleRef = useRef<string | undefined>(undefined);
   pcVoiceLocaleRef.current = i18n?.resolvedLanguage ?? i18n?.language;
@@ -17419,12 +17427,13 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     if (
       !currentUserId
       || !currentServerId
+      || !activeSessionInfo
       || (snapServerId && snapServerId !== currentServerId)
       || (snapAuthScope && !snapAuthScope.startsWith(`${currentUserId}\u0000`))
     ) {
       win.__imcodesTaskPairSnapshot = undefined;
     }
-  }, [auth?.userId, selectedServerId]);
+  }, [auth?.userId, selectedServerId, activeSessionInfo?.project, activeSessionInfo?.name]);
 
   useEffect(() => {
     if (!getPcAppBridge()?.voice?.setActiveTarget || !isPcAppStatusTickerSupported()) return;

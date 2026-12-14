@@ -153,6 +153,18 @@ export function SupervisionTaskPairSnapshotBridge(props: {
 }) {
   const scopeKey = `${props.serverId}\u0000${props.projectName}\u0000${props.coordinatorSessionName}`;
   const authorityScopeKey = `${props.userId}\u0000${scopeKey}`;
+  const latestAuthorityScopeRef = useRef(authorityScopeKey);
+  latestAuthorityScopeRef.current = authorityScopeKey;
+  useEffect(() => () => {
+    if (typeof window === 'undefined') return;
+    const win = window as Window & { __imcodesTaskPairSnapshot?: { authorityScopeKey?: string } };
+    if (win.__imcodesTaskPairSnapshot?.authorityScopeKey === latestAuthorityScopeRef.current) {
+      win.__imcodesTaskPairSnapshot = undefined;
+      window.dispatchEvent(new CustomEvent('supervision:task-pairs', {
+        detail: { scopeReset: true, authorityScopeKey: latestAuthorityScopeRef.current },
+      }));
+    }
+  }, []);
   const authority = useMemo<SupervisionTaskConsoleAuthority>(() => ({
     userId: props.userId,
     serverId: props.serverId,
