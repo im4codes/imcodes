@@ -598,6 +598,7 @@ import { SUPERVISION_AUTO_RESOLVE_MSG } from '../../../shared/supervision-auto-r
 import {
   GLOBAL_TASK_FLEET_SNAPSHOT_MSG,
   isGlobalTaskTerminalStatus,
+  normalizeGlobalAuditHistory,
   normalizeGlobalChecklistItems,
   normalizeGlobalTaskAuditSummary,
   normalizeGlobalTaskSchedulingSummary,
@@ -23806,6 +23807,10 @@ export class WsBridge {
         if (!taskId || !status) continue;
         const checklist = this.parseAuthoritativeChecklist(item.checklist);
         const checklistItems = normalizeGlobalChecklistItems(item.checklistItems);
+        const auditHistory = normalizeGlobalAuditHistory(item.auditHistory);
+        const reworkCount = typeof item.reworkCount === 'number' && Number.isFinite(item.reworkCount) && item.reworkCount >= 0
+          ? Math.floor(item.reworkCount)
+          : undefined;
         inputs.push({
           serverId: this.serverId,
           taskId,
@@ -23817,6 +23822,8 @@ export class WsBridge {
           round: typeof item.round === 'number' ? item.round : 0,
           ...(checklist ? { checklist, hasChecklist: true } : {}),
           ...(checklistItems !== undefined ? { checklistItems } : {}),
+          ...(reworkCount !== undefined ? { reworkCount } : {}),
+          ...(auditHistory !== undefined ? { auditHistory } : {}),
           executorLabel: typeof item.executorLabel === 'string' ? item.executorLabel : undefined,
           auditorLabel: typeof item.auditorLabel === 'string' ? item.auditorLabel : undefined,
           executorModel: typeof item.executorModel === 'string' ? item.executorModel : undefined,

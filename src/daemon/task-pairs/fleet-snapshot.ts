@@ -1,5 +1,6 @@
 import {
   collapseAndTruncateGlobalText,
+  GLOBAL_TASK_AUDIT_HISTORY_MAX_ITEMS,
   GLOBAL_TASK_CHECKLIST_ITEM_TEXT_MAX_CHARS,
   GLOBAL_TASK_CHECKLIST_MAX_ITEMS,
   GLOBAL_TASK_FLEET_SNAPSHOT_MSG,
@@ -7,7 +8,9 @@ import {
   GLOBAL_TASK_TERMINAL_WINDOW_MS,
   isGlobalTaskTerminalStatus,
   isNoAuditorSentinel,
+  normalizeGlobalAuditHistory,
   normalizeGlobalTaskSchedulingSummary,
+  type GlobalTaskAuditHistoryEntry,
   type GlobalTaskChecklistItem,
   type GlobalTaskFleetSnapshotFrame,
   type GlobalTaskFleetSnapshotPair,
@@ -278,6 +281,61 @@ function sessionModel(sessionName: string | undefined, fallback?: string): strin
   return raw;
 }
 
+function parseNonNegIntAttr(raw: string | undefined, fallback = 0): number {
+  if (typeof raw !== 'string' || !raw.trim()) return fallback;
+  const parsed = Number.parseInt(raw, 10);
+  return Number.isFinite(parsed) && parsed >= 0 ? parsed : fallback;
+}
+
+function extractAuditProgressFromStore(
+  project: string,
+  state: TaskPairState,
+): { reworkCount: number; auditHistory: GlobalTaskAuditHistoryEntry[] } {
+  const history: GlobalTaskAuditHistoryEntry[] = [];
+  let reworkCount = 0;
+  try {
+    const events = getTaskPairStore().listEvents(project, state.taskId, 500);
+    // listEvents returns DESC; walk chronologically so history keeps oldest -> newest order.
+    for (let i = events.length - 1; i >= 0; i -= 1) {
+      const ev = events[i]!;
+      if (ev.unusual) continue;
+      if (ev.verb === 'REWORK' && (ev.effect === 'verdict' || ev.effect === 'reopened')) {
+        reworkCount += 1;
+      }
+      if ((ev.verb === 'PASS' || ev.verb === 'REWORK') && ev.effect === 'verdict') {
+        history.push({
+          round: parseNonNegIntAttr(ev.attrs?.__round, 0),
+          verb: ev.verb,
+          p0: parseNonNegIntAttr(ev.attrs?.p0, 0),
+          p1: parseNonNegIntAttr(ev.attrs?.p1, 0),
+        });
+      }
+    }
+  } catch {
+    // Graceful fallback when store is mocked/unavailable.
+  }
+
+  if (state.lastVerdict && isAppliedVerdict(state.lastVerdict.judgement)) {
+    const last = history[history.length - 1];
+    if (!last || last.round < state.lastVerdict.round || (last.round === state.lastVerdict.round && last.verb !== state.lastVerdict.verb)) {
+      history.push({
+        round: Math.max(0, Math.floor(Number(state.lastVerdict.round) || 0)),
+        verb: state.lastVerdict.verb,
+        p0: Math.max(0, Math.floor(Number(state.lastVerdict.counts.p0) || 0)),
+        p1: Math.max(0, Math.floor(Number(state.lastVerdict.counts.p1) || 0)),
+      });
+      if (state.lastVerdict.verb === 'REWORK' && reworkCount === 0) {
+        reworkCount = 1;
+      }
+    }
+  }
+  if (state.status === 'rework' && reworkCount === 0) {
+    reworkCount = 1;
+  }
+  const boundedHistory = normalizeGlobalAuditHistory(history, GLOBAL_TASK_AUDIT_HISTORY_MAX_ITEMS) ?? [];
+  return { reworkCount, auditHistory: boundedHistory };
+}
+
 export function toGlobalTaskFleetSnapshotPair(stored: StoredTaskPair): GlobalTaskFleetSnapshotPair {
   const { state, project } = stored;
   const parsedChecklist = state.brief ? parseTaskPairChecklist(state.brief) : [];
@@ -299,6 +357,7 @@ export function toGlobalTaskFleetSnapshotPair(stored: StoredTaskPair): GlobalTas
   const executorModel = sessionModel(state.executor, state.executorModel);
   const auditorModel = sessionModel(state.auditor, state.auditorModel);
   const lastAudit = buildGlobalTaskAuditSummary(state.lastVerdict, state.blocking);
+  const { reworkCount, auditHistory } = extractAuditProgressFromStore(project, state);
   const appliedNoticeText = state.lastVerdict && isAppliedVerdict(state.lastVerdict.judgement)
     ? state.lastVerdict.noticeText?.trim()
     : undefined;
@@ -350,6 +409,8 @@ export function toGlobalTaskFleetSnapshotPair(stored: StoredTaskPair): GlobalTas
     round: state.round,
     checklist,
     ...(checklistItems !== undefined ? { checklistItems } : {}),
+    reworkCount,
+    ...(auditHistory.length > 0 ? { auditHistory } : {}),
     ...(executorLabel ? { executorLabel } : {}),
     ...(auditorLabel ? { auditorLabel } : {}),
     ...(executorModel ? { executorModel } : {}),

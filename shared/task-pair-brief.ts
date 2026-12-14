@@ -4,6 +4,7 @@ import {
   GLOBAL_TASK_AUDIT_SUMMARY_MAX_CHARS,
   truncateGlobalBrainText,
   type GlobalTaskAuditCounts,
+  type GlobalTaskAuditHistoryEntry,
   type GlobalTaskAuditSummary,
   type GlobalTaskChecklistItem,
   type GlobalTaskSchedulingSummary,
@@ -118,6 +119,8 @@ export interface TaskPairBriefResponse {
   checklist?: TaskPairBriefChecklistSummary;
   checklistItems?: GlobalTaskChecklistItem[];
   lastAudit?: GlobalTaskAuditDetail;
+  reworkCount?: number;
+  auditHistory?: GlobalTaskAuditHistoryEntry[];
   startedAt?: number;
   endedAt?: number;
   createdAt?: number;

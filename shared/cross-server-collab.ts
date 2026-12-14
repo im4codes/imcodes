@@ -1,10 +1,13 @@
 import { neutralizeAgentDelegationEnvelopeMarkers } from './agent-delegation.js';
 import {
+  GLOBAL_TASK_AUDIT_HISTORY_MAX_ITEMS,
   GLOBAL_TASK_CHECKLIST_ITEM_TEXT_MAX_CHARS,
   GLOBAL_TASK_CHECKLIST_MAX_ITEMS,
   GLOBAL_TASK_COMPACT_SUMMARY_MAX_CHARS,
   collapseAndTruncateGlobalText,
+  normalizeGlobalAuditHistory,
   type GlobalTaskAuditCounts,
+  type GlobalTaskAuditHistoryEntry,
   type GlobalTaskChecklistItem,
 } from './global-task-mode.js';
 import { isDiscoverableInterAgentSession } from './session-scope.js';
@@ -70,6 +73,7 @@ export const COLLAB_LIMITS = Object.freeze({
   MAX_TASK_SUMMARY_CHARS: GLOBAL_TASK_COMPACT_SUMMARY_MAX_CHARS,
   MAX_TASK_CHECKLIST_ITEMS: GLOBAL_TASK_CHECKLIST_MAX_ITEMS,
   MAX_TASK_CHECKLIST_TEXT_CHARS: GLOBAL_TASK_CHECKLIST_ITEM_TEXT_MAX_CHARS,
+  MAX_TASK_AUDIT_HISTORY: GLOBAL_TASK_AUDIT_HISTORY_MAX_ITEMS,
   TASK_DETAIL_RPC_TIMEOUT_MS: 10_000,
   MAX_TASK_DETAIL_BRIEF_CHARS: 32_000,
   MAX_TASK_DETAIL_EVENT_ITEMS: 10,
@@ -339,6 +343,13 @@ export interface CollabTaskCompactAudit {
   counts: GlobalTaskAuditCounts;
 }
 
+export interface CollabTaskP0Trend {
+  current: number | null;
+  previous: number | null;
+  delta: number | null;
+  history: GlobalTaskAuditHistoryEntry[];
+}
+
 export interface CollabTaskChecklistSummary {
   total: number;
   implemented: number;
@@ -363,9 +374,11 @@ export interface CollabTaskSummary {
   summary: string | null;
   status: string;
   round: number;
+  reworkCount: number;
   flags: string[];
   blockedBy: CollabTaskBlockedBy | null;
   lastAudit: CollabTaskCompactAudit | null;
+  p0Trend: CollabTaskP0Trend;
   checklist: CollabTaskChecklistSummary;
   checklistTotal: number;
   checklistImplemented: number;
@@ -393,6 +406,7 @@ export interface CollabTaskDetail {
   title: string;
   status: string;
   round: number;
+  reworkCount: number;
   flags: string[];
   needsAttention: boolean;
   isTerminal: boolean;
@@ -404,6 +418,7 @@ export interface CollabTaskDetail {
   liveSummary: string | null;
   blockedBy: CollabTaskBlockedBy | null;
   lastAudit: GlobalTaskAuditDetail | CollabTaskCompactAudit | null;
+  p0Trend: CollabTaskP0Trend;
   checklist: CollabTaskChecklistSummary;
   workspace: TaskPairBriefWorkspaceSummary | null;
   recentEvents?: TaskPairBriefEventSummary[];
@@ -412,6 +427,47 @@ export interface CollabTaskDetail {
   endedAt: number | null;
   createdAt: number;
   updatedAt: number;
+}
+
+export function buildCollabTaskP0Trend(input: {
+  auditHistory?: readonly GlobalTaskAuditHistoryEntry[] | null;
+  lastAudit?: { verb: 'PASS' | 'REWORK'; round: number; counts: { p0: number; p1: number } } | null;
+}): CollabTaskP0Trend {
+  const normalized = normalizeGlobalAuditHistory(input.auditHistory, COLLAB_LIMITS.MAX_TASK_AUDIT_HISTORY) ?? [];
+  const history = [...normalized];
+  if (input.lastAudit) {
+    const last = history[history.length - 1];
+    if (!last || last.round < input.lastAudit.round || (last.round === input.lastAudit.round && last.verb !== input.lastAudit.verb)) {
+      history.push({
+        round: Math.max(0, Math.floor(Number(input.lastAudit.round) || 0)),
+        verb: input.lastAudit.verb,
+        p0: Math.max(0, Math.floor(Number(input.lastAudit.counts.p0) || 0)),
+        p1: Math.max(0, Math.floor(Number(input.lastAudit.counts.p1) || 0)),
+      });
+    }
+  }
+  const bounded = history.slice(-COLLAB_LIMITS.MAX_TASK_AUDIT_HISTORY);
+  const current = bounded.length >= 1 ? bounded[bounded.length - 1]!.p0 : null;
+  const previous = bounded.length >= 2 ? bounded[bounded.length - 2]!.p0 : null;
+  const delta = current !== null && previous !== null ? current - previous : null;
+  return { current, previous, delta, history: bounded };
+}
+
+export function resolveCollabTaskReworkCount(input: {
+  reworkCount?: number | null;
+  auditHistory?: readonly GlobalTaskAuditHistoryEntry[] | null;
+  lastAudit?: { verb: 'PASS' | 'REWORK' } | null;
+}): number {
+  const explicit = typeof input.reworkCount === 'number' && Number.isFinite(input.reworkCount) && input.reworkCount >= 0
+    ? Math.floor(input.reworkCount)
+    : null;
+  const historyReworks = Array.isArray(input.auditHistory)
+    ? input.auditHistory.filter((entry) => entry.verb === 'REWORK').length
+    : 0;
+  if (explicit !== null && explicit > 0) return Math.max(explicit, historyReworks);
+  if (historyReworks > 0) return historyReworks;
+  if (input.auditHistory == null && input.lastAudit?.verb === 'REWORK') return 1;
+  return explicit ?? 0;
 }
 
 export function formatCollabTaskShortSummary(

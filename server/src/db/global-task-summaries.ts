@@ -9,12 +9,14 @@ import {
   isGlobalTaskTerminalStatus,
   isGlobalTaskWithinSyncWindow,
   isNoAuditorSentinel,
+  normalizeGlobalAuditHistory,
   normalizeGlobalChecklist,
   normalizeGlobalChecklistItems,
   normalizeGlobalTaskAuditSummary,
   normalizeGlobalTaskSchedulingSummary,
   pickGlobalTaskGroupMetadata,
   type GlobalTaskAccessScope,
+  type GlobalTaskAuditHistoryEntry,
   type GlobalTaskAuditSummary,
   type GlobalTaskBrainSummary,
   type GlobalTaskChecklistItem,
@@ -52,6 +54,8 @@ export interface GlobalTaskSummaryUpsertInput {
   round?: number;
   checklist?: Partial<GlobalTaskChecklistProgress> | null;
   checklistItems?: readonly GlobalTaskChecklistItem[] | null;
+  reworkCount?: number;
+  auditHistory?: readonly GlobalTaskAuditHistoryEntry[] | null;
   hasChecklist?: boolean;
   executorLabel?: string;
   auditorLabel?: string;
@@ -81,6 +85,8 @@ interface RawSummaryRow {
   checklist_implemented: number;
   checklist_audited: number;
   checklist_items_json?: string | null;
+  rework_count?: number | string | null;
+  audit_history_json?: string | null;
   executor_label: string | null;
   auditor_label: string | null;
   executor_model?: string | null;
@@ -130,6 +136,15 @@ export function parseTaskChecklistItemsJson(raw: string | null | undefined): Glo
   if (!raw) return undefined;
   try {
     return normalizeGlobalChecklistItems(JSON.parse(raw));
+  } catch {
+    return undefined;
+  }
+}
+
+export function parseTaskAuditHistoryJson(raw: string | null | undefined): GlobalTaskAuditHistoryEntry[] | undefined {
+  if (!raw) return undefined;
+  try {
+    return normalizeGlobalAuditHistory(JSON.parse(raw));
   } catch {
     return undefined;
   }
@@ -319,6 +334,9 @@ function mapRawSummaryRow(
     : 0;
   const lastAudit = parseLastAuditJson(row.last_audit_json);
   const checklistItems = parseTaskChecklistItemsJson(row.checklist_items_json);
+  const auditHistory = parseTaskAuditHistoryJson(row.audit_history_json);
+  const hasReworkCount = row.rework_count !== undefined && row.rework_count !== null && Number.isFinite(Number(row.rework_count));
+  const reworkCount = hasReworkCount ? Math.max(0, Math.floor(Number(row.rework_count))) : undefined;
   const isTerminal = row.is_terminal === true || row.is_terminal === 1 || isGlobalTaskTerminalStatus(status);
   const scheduling = !isTerminal ? parseSchedulingJson(row.scheduling_json) : undefined;
   return {
@@ -339,6 +357,8 @@ function mapRawSummaryRow(
       audited: Number(row.checklist_audited ?? 0),
     }),
     ...(checklistItems ? { checklistItems } : {}),
+    ...(reworkCount !== undefined ? { reworkCount } : {}),
+    ...(auditHistory ? { auditHistory } : {}),
     ...(executorLabel ? { executorLabel } : {}),
     ...(auditorLabel ? { auditorLabel } : {}),
     ...(executorModel ? { executorModel } : {}),
@@ -671,7 +691,9 @@ export function hasGlobalTaskSummaryChanged(
     || prev.checklist.total !== next.checklist.total
     || prev.checklist.implemented !== next.checklist.implemented
     || prev.checklist.audited !== next.checklist.audited
+    || (prev.reworkCount ?? 0) !== (next.reworkCount ?? 0)
     || JSON.stringify(prev.checklistItems ?? null) !== JSON.stringify(next.checklistItems ?? null)
+    || JSON.stringify(prev.auditHistory ?? null) !== JSON.stringify(next.auditHistory ?? null)
     || JSON.stringify(prev.lastAudit ?? null) !== JSON.stringify(next.lastAudit ?? null)
     || JSON.stringify(prev.scheduling ?? null) !== JSON.stringify(next.scheduling ?? null)
   ) {
@@ -722,6 +744,15 @@ export async function upsertGlobalTaskSummaryWithChange(
   const checklistItemsParam = normalizedChecklistItems === undefined
     ? ''
     : (normalizedChecklistItems === null ? '__NULL__' : JSON.stringify(normalizedChecklistItems));
+  const reworkCountParam = typeof input.reworkCount === 'number' && Number.isFinite(input.reworkCount) && input.reworkCount >= 0
+    ? Math.floor(input.reworkCount)
+    : -1;
+  const normalizedAuditHistory = input.auditHistory === undefined
+    ? undefined
+    : (input.auditHistory === null ? null : (normalizeGlobalAuditHistory(input.auditHistory) ?? []));
+  const auditHistoryParam = normalizedAuditHistory === undefined
+    ? ''
+    : (normalizedAuditHistory === null ? '__NULL__' : JSON.stringify(normalizedAuditHistory));
   const executorLabel = cleanOptionalStr(input.executorLabel) ?? '';
   const auditorLabel = cleanOptionalStr(input.auditorLabel) ?? '';
   const auditor = cleanOptionalStr(input.auditor) ?? '';
@@ -774,7 +805,8 @@ export async function upsertGlobalTaskSummaryWithChange(
       checklist_total, checklist_implemented, checklist_audited,
       executor_label, auditor_label, auditor, live_summary,
       is_terminal, needs_attention, created_at, updated_at, started_at, ended_at,
-      executor_model, auditor_model, last_audit_json, scheduling_json, checklist_items_json
+      executor_model, auditor_model, last_audit_json, scheduling_json, checklist_items_json,
+      rework_count, audit_history_json
     ) VALUES (
       $1, $2, $3, $4, $5, $6,
       $7, CASE WHEN $8 = '' THEN '[]' ELSE $8 END, $9,
@@ -785,7 +817,9 @@ export async function upsertGlobalTaskSummaryWithChange(
       NULLIF($23, ''), NULLIF($24, ''),
       CASE WHEN $25 = '' OR $25 = '__NULL__' THEN NULL ELSE $25 END,
       CASE WHEN $26 = '' OR $26 = '__NULL__' THEN NULL ELSE $26 END,
-      CASE WHEN $28 = '' OR $28 = '__NULL__' THEN NULL ELSE $28 END
+      CASE WHEN $28 = '' OR $28 = '__NULL__' THEN NULL ELSE $28 END,
+      CASE WHEN $29 >= 0 THEN $29 ELSE 0 END,
+      CASE WHEN $30 = '' OR $30 = '__NULL__' THEN NULL ELSE $30 END
     )
     ON CONFLICT (server_id, task_id) DO UPDATE SET
       project_name = CASE WHEN excluded.project_name <> '' THEN excluded.project_name ELSE global_task_pair_summaries.project_name END,
@@ -803,6 +837,16 @@ export async function upsertGlobalTaskSummaryWithChange(
         WHEN $28 = '__NULL__' THEN NULL
         WHEN $28 <> '' THEN $28
         ELSE global_task_pair_summaries.checklist_items_json
+      END,
+      rework_count = CASE
+        WHEN excluded.updated_at >= global_task_pair_summaries.updated_at AND $29 >= 0 THEN $29
+        ELSE global_task_pair_summaries.rework_count
+      END,
+      audit_history_json = CASE
+        WHEN excluded.updated_at < global_task_pair_summaries.updated_at THEN global_task_pair_summaries.audit_history_json
+        WHEN $30 = '__NULL__' THEN NULL
+        WHEN $30 <> '' THEN $30
+        ELSE global_task_pair_summaries.audit_history_json
       END,
       executor_label = COALESCE(excluded.executor_label, global_task_pair_summaries.executor_label),
       auditor_label = COALESCE(excluded.auditor_label, global_task_pair_summaries.auditor_label),
@@ -884,6 +928,8 @@ export async function upsertGlobalTaskSummaryWithChange(
       schedulingParam,
       hasExplicitChecklist ? 1 : 0,
       checklistItemsParam,
+      reworkCountParam,
+      auditHistoryParam,
     ],
   );
 

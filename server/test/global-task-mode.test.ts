@@ -79,6 +79,8 @@ interface MemSummaryRow {
   checklist_implemented: number;
   checklist_audited: number;
   checklist_items_json?: string | null;
+  rework_count?: number;
+  audit_history_json?: string | null;
   executor_label: string | null;
   auditor_label: string | null;
   executor_model?: string | null;
@@ -255,6 +257,8 @@ class InMemoryGlobalTaskDb {
             schedulingParam,
             hasChecklistParam,
             checklistItemsParam,
+            reworkCountParam,
+            auditHistoryParam,
           ] = params;
 
           const key = this.summaryKey(String(serverId), String(taskId));
@@ -281,6 +285,9 @@ class InMemoryGlobalTaskDb {
           const sScheduling = (rawSchedulingParam === '' || rawSchedulingParam === '__NULL__') ? null : rawSchedulingParam;
           const rawChecklistItemsParam = String(checklistItemsParam ?? '');
           const sChecklistItems = (rawChecklistItemsParam === '' || rawChecklistItemsParam === '__NULL__') ? null : rawChecklistItemsParam;
+          const nReworkCount = typeof reworkCountParam === 'number' && reworkCountParam >= 0 ? Math.floor(reworkCountParam) : 0;
+          const rawAuditHistoryParam = String(auditHistoryParam ?? '');
+          const sAuditHistory = (rawAuditHistoryParam === '' || rawAuditHistoryParam === '__NULL__') ? null : rawAuditHistoryParam;
           const bTerminal = Boolean(isTerminal);
           const bAttention = Boolean(needsAttention);
           const nCreated = Number(createdAt ?? 0);
@@ -303,6 +310,8 @@ class InMemoryGlobalTaskDb {
               checklist_implemented: nImpl,
               checklist_audited: nAudit,
               checklist_items_json: sChecklistItems,
+              rework_count: nReworkCount,
+              audit_history_json: sAuditHistory,
               executor_label: sExecLabel,
               auditor_label: sAuditLabel,
               executor_model: sExecModel,
@@ -341,6 +350,14 @@ class InMemoryGlobalTaskDb {
                 : (rawChecklistItemsParam === '__NULL__'
                   ? null
                   : (rawChecklistItemsParam !== '' ? rawChecklistItemsParam : (existing.checklist_items_json ?? null))),
+              rework_count: isNewerOrEqual && typeof reworkCountParam === 'number' && reworkCountParam >= 0
+                ? Math.floor(reworkCountParam)
+                : (existing.rework_count ?? 0),
+              audit_history_json: !isNewerOrEqual
+                ? (existing.audit_history_json ?? null)
+                : (rawAuditHistoryParam === '__NULL__'
+                  ? null
+                  : (rawAuditHistoryParam !== '' ? rawAuditHistoryParam : (existing.audit_history_json ?? null))),
               executor_label: sExecLabel ?? existing.executor_label,
               auditor_label: sAuditLabel ?? existing.auditor_label,
               executor_model: sExecModel ?? existing.executor_model ?? null,
@@ -3008,6 +3025,8 @@ describe('global-task-mode server engine', () => {
     );
     expect(migrationSql).toContain('ALTER TABLE global_task_pair_summaries');
     expect(migrationSql).toContain('ADD COLUMN IF NOT EXISTS checklist_items_json TEXT');
+    expect(migrationSql).toContain('ADD COLUMN IF NOT EXISTS rework_count INTEGER NOT NULL DEFAULT 0');
+    expect(migrationSql).toContain('ADD COLUMN IF NOT EXISTS audit_history_json TEXT');
 
     const memDb = new InMemoryGlobalTaskDb();
     memDb.servers.set('srv-chk', {
@@ -3045,6 +3064,12 @@ describe('global-task-mode server engine', () => {
       impl: idx < 10,
       aud: idx < 3,
     }));
+    const bigHistory = Array.from({ length: 12 }, (_, idx) => ({
+      round: idx + 1,
+      verb: (idx === 11 ? 'PASS' : 'REWORK') as 'PASS' | 'REWORK',
+      p0: Math.max(0, 11 - idx),
+      p1: idx % 3,
+    }));
     const saved = await upsertGlobalTaskSummary(db, {
       serverId: 'srv-chk',
       taskId: 'tsk_bounded',
@@ -3053,17 +3078,26 @@ describe('global-task-mode server engine', () => {
       status: 'in_audit',
       checklist: { total: 50, implemented: 10, audited: 3 },
       checklistItems: bigItems,
+      reworkCount: 11,
+      auditHistory: bigHistory,
       updatedAt: 200,
     });
+    expect(saved?.reworkCount).toBe(11);
+    expect(saved?.auditHistory).toHaveLength(8);
+    expect(saved?.auditHistory?.[0]).toEqual({ round: 5, verb: 'REWORK', p0: 7, p1: 1 });
+    expect(saved?.auditHistory?.[7]).toEqual({ round: 12, verb: 'PASS', p0: 0, p1: 2 });
     expect(saved?.checklistItems).toHaveLength(20);
     for (const item of saved?.checklistItems ?? []) {
       expect(Array.from(item.text).length).toBeLessThanOrEqual(60);
       expect(item.text).not.toMatch(/[\r\n]/);
     }
 
-    // 3. Snapshot returns persisted checklistItems, and PG NOTIFY payload strictly obeys GLOBAL_TASK_PG_NOTIFY_MAX_BYTES:
+    // 3. Snapshot returns persisted checklistItems/reworkCount/auditHistory, and PG NOTIFY payload strictly obeys GLOBAL_TASK_PG_NOTIFY_MAX_BYTES:
     const snapshot = await listGlobalTaskSnapshotForUser(db, 'user-a');
-    expect(snapshot.tasks.find((t) => t.taskId === 'tsk_bounded')?.checklistItems).toHaveLength(20);
+    const snapTask = snapshot.tasks.find((t) => t.taskId === 'tsk_bounded');
+    expect(snapTask?.checklistItems).toHaveLength(20);
+    expect(snapTask?.reworkCount).toBe(11);
+    expect(snapTask?.auditHistory).toHaveLength(8);
 
     await globalTaskHub.notifyTaskUpdated(db, 'srv-chk', 'tsk_bounded', saved ?? undefined);
     expect(memDb.pgNotifies.length).toBeGreaterThanOrEqual(1);

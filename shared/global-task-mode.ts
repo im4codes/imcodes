@@ -11,6 +11,7 @@ export const GLOBAL_TASK_AUDIT_SUMMARY_MAX_CHARS = 160 as const;
 export const GLOBAL_TASK_COMPACT_SUMMARY_MAX_CHARS = 140 as const;
 export const GLOBAL_TASK_CHECKLIST_MAX_ITEMS = 20 as const;
 export const GLOBAL_TASK_CHECKLIST_ITEM_TEXT_MAX_CHARS = 60 as const;
+export const GLOBAL_TASK_AUDIT_HISTORY_MAX_ITEMS = 8 as const;
 export const GLOBAL_TASK_SCHEDULING_MAX_DEPS = 32 as const;
 export const GLOBAL_TASK_SCHEDULING_TITLE_MAX_CHARS = 80 as const;
 export const GLOBAL_TASK_SCHEDULING_NOTE_MAX_CHARS = 160 as const;
@@ -85,6 +86,13 @@ export interface GlobalTaskChecklistItem {
   aud: boolean;
 }
 
+export interface GlobalTaskAuditHistoryEntry {
+  round: number;
+  verb: 'PASS' | 'REWORK';
+  p0: number;
+  p1: number;
+}
+
 export interface GlobalTaskAuditCounts {
   p0: number;
   p1: number;
@@ -142,6 +150,8 @@ export interface GlobalTaskSummaryRow extends GlobalTaskGroupMetadata {
   round: number;
   checklist: GlobalTaskChecklistProgress;
   checklistItems?: GlobalTaskChecklistItem[];
+  reworkCount?: number;
+  auditHistory?: GlobalTaskAuditHistoryEntry[];
   executorLabel?: string;
   auditorLabel?: string;
   executorModel?: string;
@@ -232,6 +242,8 @@ export interface GlobalTaskFleetSnapshotPair {
   round: number;
   checklist: GlobalTaskChecklistProgress;
   checklistItems?: GlobalTaskChecklistItem[];
+  reworkCount?: number;
+  auditHistory?: GlobalTaskAuditHistoryEntry[];
   executorLabel?: string;
   auditorLabel?: string;
   executorModel?: string;
@@ -472,6 +484,32 @@ export function collapseAndTruncateGlobalText(
   const collapsed = text.replace(/\s+/gu, ' ').trim();
   if (!collapsed) return '';
   return truncateGlobalBrainText(collapsed, maxChars);
+}
+
+export function normalizeGlobalAuditHistory(
+  raw: unknown,
+  maxItems: number = GLOBAL_TASK_AUDIT_HISTORY_MAX_ITEMS,
+): GlobalTaskAuditHistoryEntry[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const limit = Math.max(0, Math.floor(maxItems));
+  const out: GlobalTaskAuditHistoryEntry[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const rec = item as Record<string, unknown>;
+    const verb = rec.verb === 'PASS' || rec.verb === 'REWORK' ? rec.verb : undefined;
+    if (!verb) continue;
+    const round = typeof rec.round === 'number' && Number.isFinite(rec.round) && rec.round >= 0
+      ? Math.floor(rec.round)
+      : 0;
+    const p0 = typeof rec.p0 === 'number' && Number.isFinite(rec.p0) && rec.p0 >= 0
+      ? Math.floor(rec.p0)
+      : 0;
+    const p1 = typeof rec.p1 === 'number' && Number.isFinite(rec.p1) && rec.p1 >= 0
+      ? Math.floor(rec.p1)
+      : 0;
+    out.push({ round, verb, p0, p1 });
+  }
+  return limit > 0 && out.length > limit ? out.slice(-limit) : (limit === 0 ? [] : out);
 }
 
 /**

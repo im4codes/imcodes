@@ -3,6 +3,7 @@ import { tmpdir } from 'os';
 import { join } from 'path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
+  GLOBAL_TASK_AUDIT_HISTORY_MAX_ITEMS,
   GLOBAL_TASK_CHECKLIST_ITEM_TEXT_MAX_CHARS,
   GLOBAL_TASK_CHECKLIST_MAX_ITEMS,
   GLOBAL_TASK_FLEET_SNAPSHOT_MSG,
@@ -1306,5 +1307,82 @@ describe('buildGlobalTaskFleetSnapshotPayload', () => {
     const empty = frame.pairs.find((p) => p.taskId === 'tsk_checklist_empty')!;
     expect(empty.checklist).toEqual({ total: 0, implemented: 0, audited: 0 });
     expect(empty.checklistItems).toEqual([]);
+  });
+
+  it('extracts reworkCount and last 8 rounds of auditHistory chronologically from task_pair_events', () => {
+    store.savePair('proj', makePairState({
+      taskId: 'tsk_audit_trend',
+      status: 'passed',
+      round: 10,
+      lastVerdict: {
+        verb: 'PASS',
+        counts: { p0: 0, p1: 1, p2: 0, p3: 0, p4: 0 },
+        judgement: 'consistent',
+        round: 10,
+      },
+      updatedAt: 9000,
+    }));
+
+    // Seed 9 REWORK verdicts + 1 unusual/held REWORK (must be ignored) + 1 final PASS across rounds 1..10:
+    for (let r = 1; r <= 9; r += 1) {
+      store.recordEvent({
+        id: `ev-rework-${r}`,
+        project: 'proj',
+        taskId: 'tsk_audit_trend',
+        writer: 'deck_sub_aud',
+        role: 'auditor',
+        verb: 'REWORK',
+        attrs: { __round: String(r), p0: String(10 - r), p1: String(r) },
+        effect: 'verdict',
+        unusual: false,
+        source: 'mcp',
+        fromStatus: 'in_audit',
+        toStatus: 'rework',
+        at: 1000 + r * 100,
+      });
+    }
+    store.recordEvent({
+      id: 'ev-held-ignored',
+      project: 'proj',
+      taskId: 'tsk_audit_trend',
+      writer: 'deck_sub_aud',
+      role: 'auditor',
+      verb: 'REWORK',
+      attrs: { __round: '9', p0: '99', p1: '99' },
+      effect: 'verdict_held',
+      unusual: true,
+      source: 'marker',
+      at: 1950,
+    });
+    store.recordEvent({
+      id: 'ev-pass-10',
+      project: 'proj',
+      taskId: 'tsk_audit_trend',
+      writer: 'deck_sub_aud',
+      role: 'auditor',
+      verb: 'PASS',
+      attrs: { __round: '10', p0: '0', p1: '1' },
+      effect: 'verdict',
+      unusual: false,
+      source: 'mcp',
+      fromStatus: 'in_audit',
+      toStatus: 'passed',
+      at: 2100,
+    });
+
+    const frame = buildGlobalTaskFleetSnapshotPayload(10_000);
+    const pair = frame.pairs.find((p) => p.taskId === 'tsk_audit_trend')!;
+    expect(pair.reworkCount).toBe(9);
+    expect(pair.auditHistory).toHaveLength(GLOBAL_TASK_AUDIT_HISTORY_MAX_ITEMS);
+    expect(pair.auditHistory).toEqual([
+      { round: 3, verb: 'REWORK', p0: 7, p1: 3 },
+      { round: 4, verb: 'REWORK', p0: 6, p1: 4 },
+      { round: 5, verb: 'REWORK', p0: 5, p1: 5 },
+      { round: 6, verb: 'REWORK', p0: 4, p1: 6 },
+      { round: 7, verb: 'REWORK', p0: 3, p1: 7 },
+      { round: 8, verb: 'REWORK', p0: 2, p1: 8 },
+      { round: 9, verb: 'REWORK', p0: 1, p1: 9 },
+      { round: 10, verb: 'PASS', p0: 0, p1: 1 },
+    ]);
   });
 });

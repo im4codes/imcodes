@@ -14,6 +14,7 @@ import {
 import { daemonPodRebalancer, setDefaultCollabNotifyHandler } from '../ws/daemon-pod-rebalance.js';
 import { askOwnedDaemon } from './owned-daemon-request.js';
 import {
+  parseTaskAuditHistoryJson,
   parseTaskChecklistItemsJson,
   parseTaskFlagsJson,
   parseTaskLastAuditJson,
@@ -24,8 +25,10 @@ import {
   isGlobalTaskAttentionNeeded,
   isGlobalTaskTerminalStatus,
   isNoAuditorSentinel,
+  normalizeGlobalAuditHistory,
   normalizeGlobalChecklist,
   truncateGlobalBrainText,
+  type GlobalTaskAuditHistoryEntry,
   type GlobalTaskAuditSummary,
   type GlobalTaskChecklistItem,
   type GlobalTaskSchedulingSummary,
@@ -45,12 +48,14 @@ import {
   COLLAB_WS_MSG,
   buildCollabCallerProjectKeys,
   buildCollabServerQuotaSummary,
+  buildCollabTaskP0Trend,
   collabUtf8ByteLength,
   doesSessionMatchProject,
   formatCollabTaskShortSummary,
   isEligibleCollabTargetSession,
   isValidCollabHistoryKind,
   normalizeCollabProjectName,
+  resolveCollabTaskReworkCount,
   resolveSessionProjectKeys,
   type CollabDeliverPayload,
   type CollabErrorCode,
@@ -123,6 +128,8 @@ interface CollabTaskSummaryRow {
   checklist_implemented: number;
   checklist_audited: number;
   checklist_items_json?: string | null;
+  rework_count?: number | string | null;
+  audit_history_json?: string | null;
   executor_label?: string | null;
   auditor_label?: string | null;
   executor_model?: string | null;
@@ -1112,6 +1119,19 @@ function mapCollabTaskSummaryRow(input: {
   const isTerminal = row.is_terminal === true || row.is_terminal === 1 || isGlobalTaskTerminalStatus(String(row.status || ''));
   const flags = parseTaskFlagsJson(row.flags_json);
   const parsedAudit = parseTaskLastAuditJson(row.last_audit_json);
+  const parsedAuditHistory = parseTaskAuditHistoryJson(row.audit_history_json);
+  const explicitReworkCount = row.rework_count !== undefined && row.rework_count !== null && Number.isFinite(Number(row.rework_count))
+    ? Math.max(0, Math.floor(Number(row.rework_count)))
+    : null;
+  const reworkCount = resolveCollabTaskReworkCount({
+    reworkCount: explicitReworkCount,
+    auditHistory: parsedAuditHistory ?? null,
+    lastAudit: parsedAudit ?? null,
+  });
+  const p0Trend = buildCollabTaskP0Trend({
+    auditHistory: parsedAuditHistory ?? null,
+    lastAudit: parsedAudit ?? null,
+  });
   const parsedScheduling = !isTerminal ? parseTaskSchedulingJson(row.scheduling_json) : undefined;
   const blockedBy = buildCollabTaskBlockedBy(parsedScheduling);
   const compactItems: GlobalTaskChecklistItem[] = parseTaskChecklistItemsJson(row.checklist_items_json) ?? [];
@@ -1146,9 +1166,11 @@ function mapCollabTaskSummaryRow(input: {
     summary: shortSummary,
     status: row.status,
     round: Number(row.round) || 0,
+    reworkCount,
     flags,
     blockedBy,
     lastAudit: toCompactCollabAudit(parsedAudit),
+    p0Trend,
     checklist: {
       total: counts.total,
       implemented: counts.implemented,
@@ -1179,6 +1201,19 @@ function buildOfflineCollabTaskDetail(input: {
   const isTerminal = row.is_terminal === true || row.is_terminal === 1 || isGlobalTaskTerminalStatus(String(row.status || ''));
   const flags = parseTaskFlagsJson(row.flags_json);
   const parsedAudit = parseTaskLastAuditJson(row.last_audit_json);
+  const parsedAuditHistory = parseTaskAuditHistoryJson(row.audit_history_json);
+  const explicitReworkCount = row.rework_count !== undefined && row.rework_count !== null && Number.isFinite(Number(row.rework_count))
+    ? Math.max(0, Math.floor(Number(row.rework_count)))
+    : null;
+  const reworkCount = resolveCollabTaskReworkCount({
+    reworkCount: explicitReworkCount,
+    auditHistory: parsedAuditHistory ?? null,
+    lastAudit: parsedAudit ?? null,
+  });
+  const p0Trend = buildCollabTaskP0Trend({
+    auditHistory: parsedAuditHistory ?? null,
+    lastAudit: parsedAudit ?? null,
+  });
   const parsedScheduling = !isTerminal ? parseTaskSchedulingJson(row.scheduling_json) : undefined;
   const blockedBy = buildCollabTaskBlockedBy(parsedScheduling);
   const compactItems: GlobalTaskChecklistItem[] = parseTaskChecklistItemsJson(row.checklist_items_json) ?? [];
@@ -1211,6 +1246,7 @@ function buildOfflineCollabTaskDetail(input: {
     title: row.title,
     status: row.status,
     round: Number(row.round) || 0,
+    reworkCount,
     flags,
     needsAttention: row.needs_attention === true || row.needs_attention === 1 || isGlobalTaskAttentionNeeded(row.status, flags),
     isTerminal,
@@ -1220,6 +1256,7 @@ function buildOfflineCollabTaskDetail(input: {
     liveSummary: typeof row.live_summary === 'string' && row.live_summary.trim() ? row.live_summary.trim() : null,
     blockedBy,
     lastAudit: toCompactCollabAudit(parsedAudit),
+    p0Trend,
     checklist: {
       total: counts.total,
       implemented: counts.implemented,
@@ -1295,6 +1332,24 @@ function buildLiveCollabTaskDetail(input: {
 
   const dbLastAudit = toCompactCollabAudit(parseTaskLastAuditJson(dbRow?.last_audit_json));
   const lastAudit: GlobalTaskAuditDetail | CollabTaskCompactAudit | null = reply.lastAudit ?? dbLastAudit;
+  const dbAuditHistory = parseTaskAuditHistoryJson(dbRow?.audit_history_json);
+  const liveAuditHistory: GlobalTaskAuditHistoryEntry[] | undefined = Array.isArray(reply.auditHistory)
+    ? normalizeGlobalAuditHistory(reply.auditHistory)
+    : dbAuditHistory;
+  const explicitReworkCount = typeof reply.reworkCount === 'number' && Number.isFinite(reply.reworkCount)
+    ? Math.max(0, Math.floor(reply.reworkCount))
+    : (dbRow?.rework_count !== undefined && dbRow?.rework_count !== null && Number.isFinite(Number(dbRow.rework_count))
+      ? Math.max(0, Math.floor(Number(dbRow.rework_count)))
+      : null);
+  const reworkCount = resolveCollabTaskReworkCount({
+    reworkCount: explicitReworkCount,
+    auditHistory: liveAuditHistory ?? null,
+    lastAudit: lastAudit ?? null,
+  });
+  const p0Trend = buildCollabTaskP0Trend({
+    auditHistory: liveAuditHistory ?? null,
+    lastAudit: lastAudit ?? null,
+  });
 
   const startedAtVal = typeof reply.startedAt === 'number' && reply.startedAt > 0
     ? reply.startedAt
@@ -1325,6 +1380,7 @@ function buildLiveCollabTaskDetail(input: {
     title: typeof reply.title === 'string' && reply.title.trim() ? reply.title.trim() : (dbRow?.title ?? ''),
     status,
     round: typeof reply.round === 'number' ? Math.max(0, Math.floor(reply.round)) : (Number(dbRow?.round) || 0),
+    reworkCount,
     flags,
     needsAttention: isGlobalTaskAttentionNeeded(status, flags),
     isTerminal,
@@ -1337,6 +1393,7 @@ function buildLiveCollabTaskDetail(input: {
       : (typeof dbRow?.live_summary === 'string' && dbRow.live_summary.trim() ? dbRow.live_summary.trim() : null),
     blockedBy,
     lastAudit,
+    p0Trend,
     checklist: {
       total: counts.total,
       implemented: counts.implemented,
@@ -1532,6 +1589,7 @@ collabRoutes.get('/tasks', async (c) => {
     `SELECT server_id, task_id, project_name, brain_session, brain_label, title,
             status, flags_json, round,
             checklist_total, checklist_implemented, checklist_audited, checklist_items_json,
+            rework_count, audit_history_json,
             executor_label, auditor_label, executor_model, auditor_model, auditor,
             live_summary, last_audit_json, scheduling_json,
             is_terminal, needs_attention, updated_at
@@ -1623,6 +1681,7 @@ collabRoutes.get('/task', async (c) => {
           `SELECT server_id, task_id, project_name, brain_session, brain_label, title,
                   status, flags_json, round,
                   checklist_total, checklist_implemented, checklist_audited, checklist_items_json,
+                  rework_count, audit_history_json,
                   executor_label, auditor_label, executor_model, auditor_model, auditor,
                   live_summary, last_audit_json, scheduling_json,
                   started_at, ended_at, created_at, is_terminal, needs_attention, updated_at
@@ -1663,6 +1722,7 @@ collabRoutes.get('/task', async (c) => {
       `SELECT server_id, task_id, project_name, brain_session, brain_label, title,
               status, flags_json, round,
               checklist_total, checklist_implemented, checklist_audited, checklist_items_json,
+              rework_count, audit_history_json,
               executor_label, auditor_label, executor_model, auditor_model, auditor,
               live_summary, last_audit_json, scheduling_json,
               started_at, ended_at, created_at, is_terminal, needs_attention, updated_at

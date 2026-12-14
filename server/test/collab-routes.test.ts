@@ -83,6 +83,8 @@ interface TaskRow {
   checklist_implemented: number;
   checklist_audited: number;
   checklist_items_json?: string | null;
+  rework_count?: number | null;
+  audit_history_json?: string | null;
   flags_json?: string | null;
   executor_label?: string | null;
   auditor_label?: string | null;
@@ -2685,6 +2687,12 @@ describe('cross-server collaboration routes and guards', () => {
       checklist_implemented: 10,
       checklist_audited: 4,
       checklist_items_json: JSON.stringify(manyItems),
+      rework_count: 3,
+      audit_history_json: JSON.stringify([
+        { round: 1, verb: 'REWORK', p0: 6, p1: 1 },
+        { round: 2, verb: 'REWORK', p0: 2, p1: 2 },
+        { round: 3, verb: 'REWORK', p0: 5, p1: 1 },
+      ]),
       executor_label: 'Claude W1',
       auditor_label: 'Codex W2',
       executor_model: 'claude-opus-4-6',
@@ -2710,8 +2718,10 @@ describe('cross-server collaboration routes and guards', () => {
       updated_at: now,
     });
 
-    // Seed 99 extra remote tasks (including a legacy NULL-columns row) to verify <= 100 list bounding:
+    // Seed 99 extra remote tasks (including a legacy NULL-columns row and a converging 6->2->0 row with 10 rounds) to verify <= 100 list & <= 8 history bounding:
     for (let i = 0; i < 99; i += 1) {
+      const isLegacy = i === 0;
+      const isConverging = i === 1;
       ctx.tasks.push({
         server_id: 'srv-macmini',
         task_id: `tsk_remote_${i}`,
@@ -2719,11 +2729,32 @@ describe('cross-server collaboration routes and guards', () => {
         brain_session: 'deck_codedeck_brain',
         brain_label: 'Mini Brain',
         title: `Remote task ${i}`,
-        status: 'working',
-        round: 1,
+        status: isConverging ? 'passed' : 'working',
+        round: isConverging ? 10 : 1,
         checklist_total: 1,
         checklist_implemented: 0,
         checklist_audited: 0,
+        ...(isConverging ? {
+          rework_count: 9,
+          audit_history_json: JSON.stringify(
+            Array.from({ length: 10 }, (_, idx) => ({
+              round: idx + 1,
+              verb: idx === 9 ? 'PASS' : 'REWORK',
+              p0: idx === 7 ? 6 : idx === 8 ? 2 : idx === 9 ? 0 : 8,
+              p1: 1,
+            })),
+          ),
+        } : {}),
+        ...(isLegacy ? {
+          last_audit_json: JSON.stringify({
+            verb: 'REWORK',
+            round: 1,
+            counts: { p0: 4, p1: 1, p2: 0, p3: 0, p4: 0 },
+            blocking: ['P0'],
+            blockingCount: 4,
+            findingsCount: 5,
+          }),
+        } : {}),
         live_summary: i === 0 ? null : `Progress\nline ${'c'.repeat(300)}`,
         is_terminal: false,
         needs_attention: false,
@@ -2757,9 +2788,20 @@ describe('cross-server collaboration routes and guards', () => {
       auditorModel: 'gpt-5.4',
       status: 'rework',
       round: 2,
+      reworkCount: 3,
       flags: ['blocked', 'executor_silent'],
       needsAttention: true,
       lastAudit: { verb: 'REWORK', round: 2, counts: { p0: 1, p1: 2, p2: 0, p3: 0, p4: 0 } },
+      p0Trend: {
+        current: 5,
+        previous: 2,
+        delta: 3,
+        history: [
+          { round: 1, verb: 'REWORK', p0: 6, p1: 1 },
+          { round: 2, verb: 'REWORK', p0: 2, p1: 2 },
+          { round: 3, verb: 'REWORK', p0: 5, p1: 1 },
+        ],
+      },
       blockedBy: { manual: true, dependsOn: ['tsk_dep_1'], note: 'Waiting on schema migration across servers' },
     });
     expect(selfTask.lastAudit.summary).toBeUndefined();
@@ -2773,16 +2815,33 @@ describe('cross-server collaboration routes and guards', () => {
     expect(selfTask.checklist.items).toHaveLength(20);
     expect(selfTask.checklist.items[0].text.length).toBeLessThanOrEqual(60);
 
+    // Legacy row without rework_count/audit_history_json gracefully infers reworkCount & p0Trend.current from last_audit_json:
     const remoteLegacy = jsonAll.tasks[1] as any;
     expect(remoteLegacy.isSelf).toBe(false);
     expect(remoteLegacy.checklist.items).toEqual([]);
     expect(remoteLegacy.flags).toEqual([]);
     expect(remoteLegacy.blockedBy).toBeNull();
-    expect(remoteLegacy.lastAudit).toBeNull();
+    expect(remoteLegacy.reworkCount).toBe(1);
+    expect(remoteLegacy.p0Trend).toEqual({
+      current: 4,
+      previous: null,
+      delta: null,
+      history: [{ round: 1, verb: 'REWORK', p0: 4, p1: 1 }],
+    });
 
-    const remoteTruncated = jsonAll.tasks[2] as any;
-    expect(remoteTruncated.summary.length).toBeLessThanOrEqual(140);
-    expect(remoteTruncated.summary).not.toMatch(/[\r\n]/);
+    // 10-round converging row is bounded to last 8 rounds and shows 6->2->0 delta=-2:
+    const remoteConverging = jsonAll.tasks[2] as any;
+    expect(remoteConverging.summary.length).toBeLessThanOrEqual(140);
+    expect(remoteConverging.summary).not.toMatch(/[\r\n]/);
+    expect(remoteConverging.reworkCount).toBe(9);
+    expect(remoteConverging.p0Trend.history).toHaveLength(8);
+    expect(remoteConverging.p0Trend.current).toBe(0);
+    expect(remoteConverging.p0Trend.previous).toBe(2);
+    expect(remoteConverging.p0Trend.delta).toBe(-2);
+
+    const remoteTruncated = jsonAll.tasks[3] as any;
+    expect(remoteTruncated.reworkCount).toBe(0);
+    expect(remoteTruncated.p0Trend).toEqual({ current: null, previous: null, delta: null, history: [] });
 
     // 2. includeSelf=false omits caller server's own tasks:
     const resRemoteOnly = await app.request('/api/collab/tasks?sameProjectOnly=false&includeSelf=false&limit=100', {
@@ -2856,6 +2915,11 @@ describe('cross-server collaboration routes and guards', () => {
         checklist_implemented: 1,
         checklist_audited: 0,
         checklist_items_json: JSON.stringify([{ n: 1, text: 'Offline step 1', impl: true, aud: false }]),
+        rework_count: 2,
+        audit_history_json: JSON.stringify([
+          { round: 1, verb: 'REWORK', p0: 4, p1: 1 },
+          { round: 2, verb: 'REWORK', p0: 1, p1: 0 },
+        ]),
         scheduling_json: JSON.stringify({ manual: true, note: 'Paused for maintenance' }),
         live_summary: 'Longer DB summary preserved on offline fallback',
         is_terminal: false,
@@ -2959,6 +3023,12 @@ describe('cross-server collaboration routes and guards', () => {
       briefRevision: 'rev1234',
       checklist: { total: 1, implemented: 1, audited: 0 },
       checklistItems: [{ n: 1, text: fullChecklistText, impl: true, aud: false }],
+      reworkCount: 2,
+      auditHistory: [
+        { round: 1, verb: 'REWORK', p0: 6, p1: 1 },
+        { round: 2, verb: 'REWORK', p0: 2, p1: 0 },
+        { round: 3, verb: 'PASS', p0: 0, p1: 0 },
+      ],
       workspace: { kind: 'worktree', path: '/wt/self', base: 'base1', head: 'head1', branch: 'feat/x' },
       recentEvents: [{ verb: 'STARTED', role: 'executor', writer: 'deck_sub_w1', effect: 'updated', at: now }],
       decisionsSummary: [{ id: 'dec-1', kind: 'decision', round: 1, summary: 'Use option A', conclusion: 'Approved', author: 'deck_codedeck_brain', at: now }],
@@ -2972,6 +3042,17 @@ describe('cross-server collaboration routes and guards', () => {
       serverId: 'srv-src',
       isSelf: true,
       offlineFallback: false,
+      reworkCount: 2,
+      p0Trend: {
+        current: 0,
+        previous: 2,
+        delta: -2,
+        history: [
+          { round: 1, verb: 'REWORK', p0: 6, p1: 1 },
+          { round: 2, verb: 'REWORK', p0: 2, p1: 0 },
+          { round: 3, verb: 'PASS', p0: 0, p1: 0 },
+        ],
+      },
       briefRevision: 'rev1234',
       workspace: { kind: 'worktree', path: '/wt/self', base: 'base1', head: 'head1', branch: 'feat/x' },
       checklist: {
@@ -3027,6 +3108,16 @@ describe('cross-server collaboration routes and guards', () => {
         executorModel: 'codex',
         liveSummary: 'Longer DB summary preserved on offline fallback',
         blockedBy: { manual: true, note: 'Paused for maintenance' },
+        reworkCount: 2,
+        p0Trend: {
+          current: 1,
+          previous: 4,
+          delta: -3,
+          history: [
+            { round: 1, verb: 'REWORK', p0: 4, p1: 1 },
+            { round: 2, verb: 'REWORK', p0: 1, p1: 0 },
+          ],
+        },
         checklist: { total: 2, implemented: 1, audited: 0, items: [{ n: 1, text: 'Offline step 1', impl: true, aud: false }] },
       },
     });

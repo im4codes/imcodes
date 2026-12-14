@@ -3456,6 +3456,8 @@ export class TaskPairService {
       ...(briefRevision ? { briefRevision } : {}),
       checklist: snap.checklist,
       checklistItems,
+      ...(snap.reworkCount !== undefined ? { reworkCount: snap.reworkCount } : {}),
+      ...(snap.auditHistory ? { auditHistory: snap.auditHistory } : {}),
       ...(lastAudit ? { lastAudit } : {}),
       ...(snap.startedAt !== undefined ? { startedAt: snap.startedAt } : {}),
       ...(snap.endedAt !== undefined ? { endedAt: snap.endedAt } : {}),
