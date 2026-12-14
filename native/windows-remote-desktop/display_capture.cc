@@ -268,10 +268,9 @@ D3D11TexturePool::AcquiredSlot D3D11TexturePool::Acquire(ID3D11Device* device,
     slots_.push_back({created, true});
     return {std::move(created), slots_.size() - 1, generation_};
   }
-  Microsoft::WRL::ComPtr<ID3D11Texture2D> overflow =
-      CreateVramBgraTexture(device, width, height);
-  if (!overflow) return {};
-  return {std::move(overflow), kUnpooledSlot, generation_};
+  // Pool is strictly bounded at kMaxPoolSlots; callers treat saturation as a
+  // backpressure frame drop rather than allocating unbounded VRAM textures.
+  return {};
 }
 
 void D3D11TexturePool::ReleaseSlot(size_t slot_index, uint64_t generation) {
@@ -632,10 +631,8 @@ bool DxgiDesktopSource::InitializeDuplication() {
                                  levels, ARRAYSIZE(levels), D3D11_SDK_VERSION,
                                  &device_, &selected_level, &context_);
   if (FAILED(hr)) return false;
-  Microsoft::WRL::ComPtr<ID3D11Multithread> multithread;
-  if (SUCCEEDED(device_.As(&multithread)) && multithread) {
-    multithread->SetMultithreadProtected(TRUE);
-  }
+  duplication_multithread_protected_ =
+      EnsureD3D11MultithreadProtected(context_.Get());
   Microsoft::WRL::ComPtr<IDXGIOutput> output;
   if (FAILED(selected_adapter->EnumOutputs(display_.output_index, &output)))
     return false;
@@ -657,6 +654,8 @@ void DxgiDesktopSource::ResetDuplication() {
   last_cursor_snapshot_ = {};
   last_frame_ = nullptr;
   has_dxgi_desktop_frame_ = false;
+  duplication_multithread_protected_ = false;
+  last_capture_saturated_ = false;
   last_broadcast_us_ = 0;
 }
 
@@ -726,6 +725,7 @@ void DxgiDesktopSource::CaptureLoop() {
       }
       bool captured = false;
       last_capture_waited_ = false;
+      last_capture_saturated_ = false;
       if (gdi_active_) {
         captured = CaptureDesktopGdi();
         // Do not replace a healthy fallback with a one-shot 16 ms DXGI probe.
@@ -757,7 +757,8 @@ void DxgiDesktopSource::CaptureLoop() {
         if (InitializeDuplication())
           gdi_dxgi_probe_ticks_remaining_ = kGdiFallbackDxgiProbeTicks;
       }
-      if (AdvanceGdiFallbackState(captured,
+      if (!last_capture_saturated_ &&
+          AdvanceGdiFallbackState(captured,
                                   fallback_ == CaptureFallback::kDesktopGdi,
                                   &first_frame_waits_)) {
         gdi_active_ = true;
@@ -770,9 +771,12 @@ void DxgiDesktopSource::CaptureLoop() {
         consecutive_failures_ = 0;
         first_frame_waits_ = 0;
       } else {
-        // A static desktop normally produces DXGI wait timeouts. Preserve the
-        // duplication in that case; only real capture failures drive reset.
-        if (!last_capture_waited_) ++consecutive_failures_;
+        // A static desktop normally produces DXGI wait timeouts, and pool
+        // saturation reflects downstream backpressure rather than capture failure.
+        // Preserve the duplication in both cases; only real errors drive reset.
+        if (!last_capture_waited_ && !last_capture_saturated_) {
+          ++consecutive_failures_;
+        }
         ++dropped_frames_;
       }
       if (consecutive_failures_ >= 5) {
@@ -807,11 +811,30 @@ bool DxgiDesktopSource::ReuseLastFrameAfterWait() {
 }
 
 bool DxgiDesktopSource::CaptureOne(CaptureWaitPolicy wait_policy) {
+  if (!duplication_ || !device_ || !context_) return false;
   D3D11TexturePool::AcquiredSlot acquired_slot;
   D3D11_TEXTURE2D_DESC desc{};
   {
-    DXGI_OUTDUPL_FRAME_INFO frame_info{};
+    // Constructed strictly BEFORE `resource` and `texture` so every exit path
+    // releases all acquired DXGI/D3D11 references before ReleaseFrame().
+    struct DxgiAcquiredFrameGuard {
+      IDXGIOutputDuplication* duplication = nullptr;
+      Microsoft::WRL::ComPtr<IDXGIResource>* resource = nullptr;
+      Microsoft::WRL::ComPtr<ID3D11Texture2D>* texture = nullptr;
+      bool acquired = false;
+      ~DxgiAcquiredFrameGuard() {
+        if (texture) texture->Reset();
+        if (resource) resource->Reset();
+        if (acquired && duplication) duplication->ReleaseFrame();
+      }
+    } frame_guard{duplication_.Get()};
+
     Microsoft::WRL::ComPtr<IDXGIResource> resource;
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> texture;
+    frame_guard.resource = &resource;
+    frame_guard.texture = &texture;
+
+    DXGI_OUTDUPL_FRAME_INFO frame_info{};
     const HRESULT acquired =
         duplication_->AcquireNextFrame(16, &frame_info, &resource);
     const CaptureAcquireAction acquire_action =
@@ -834,10 +857,7 @@ bool DxgiDesktopSource::CaptureOne(CaptureWaitPolicy wait_policy) {
       return false;
     }
     if (acquire_action != CaptureAcquireAction::kFrame) return false;
-    struct ReleaseFrame {
-      IDXGIOutputDuplication* duplication;
-      ~ReleaseFrame() { duplication->ReleaseFrame(); }
-    } release{duplication_.Get()};
+    frame_guard.acquired = true;
 
     if (!ConsumeFrameMetadata(frame_info)) return false;
 
@@ -853,8 +873,7 @@ bool DxgiDesktopSource::CaptureOne(CaptureWaitPolicy wait_policy) {
       return ReuseLastFrameAfterWait();
     }
 
-    Microsoft::WRL::ComPtr<ID3D11Texture2D> texture;
-    if (FAILED(resource.As(&texture))) return false;
+    if (FAILED(resource.As(&texture)) || !texture) return false;
     texture->GetDesc(&desc);
     if (desc.Width == 0 || desc.Height == 0 ||
         desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM) {
@@ -865,7 +884,12 @@ bool DxgiDesktopSource::CaptureOne(CaptureWaitPolicy wait_policy) {
     }
     acquired_slot =
         texture_pool_->Acquire(device_.Get(), desc.Width, desc.Height);
-    if (!acquired_slot.texture) return false;
+    if (!acquired_slot.texture) {
+      if (texture_pool_->ActiveInUseCount() >= D3D11TexturePool::kMaxPoolSlots) {
+        last_capture_saturated_ = true;
+      }
+      return false;
+    }
     // GPU-to-GPU copy inside VRAM before ReleaseFrame() returns the surface
     // to DWM; no staging allocation or CPU Map happens on the DXGI hot path.
     context_->CopyResource(acquired_slot.texture.Get(), texture.Get());
@@ -873,6 +897,27 @@ bool DxgiDesktopSource::CaptureOne(CaptureWaitPolicy wait_policy) {
 
   surface_width_ = desc.Width;
   surface_height_ = desc.Height;
+  if (!duplication_multithread_protected_) {
+    // Re-check once in case protection was toggled externally, otherwise keep
+    // context_ strictly on the capture thread and convert to CPU I420 here.
+    duplication_multithread_protected_ =
+        EnsureD3D11MultithreadProtected(context_.Get());
+  }
+  if (!duplication_multithread_protected_) {
+    auto cpu_i420 = texture_pool_->ReadbackToI420(
+        device_.Get(), context_.Get(), acquired_slot.texture.Get(),
+        static_cast<int>(desc.Width), static_cast<int>(desc.Height),
+        display_.rotation_degrees);
+    texture_pool_->ReleaseSlot(acquired_slot.slot_index,
+                               acquired_slot.generation);
+    if (!cpu_i420) return false;
+    last_frame_ = cpu_i420;
+    last_cursor_snapshot_ = ReadCursorSnapshot();
+    BroadcastFrame(cpu_i420);
+    has_dxgi_desktop_frame_ = true;
+    return true;
+  }
+
   auto native_buffer = D3D11TextureVideoFrameBuffer::Create(
       device_, context_, std::move(acquired_slot.texture),
       static_cast<int>(desc.Width), static_cast<int>(desc.Height),

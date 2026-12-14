@@ -13,6 +13,7 @@
 #include <cstdint>
 #include <cstddef>
 #include <deque>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -120,6 +121,21 @@ class MfH264Encoder final : public webrtc::VideoEncoder {
   // For test verification against mocked/custom D3D11/MF setups: returns
   // whether D3D11 zero-copy can be attempted on the currently bound MFT.
   bool d3d11_zero_copy_active() const;
+  bool hardware_disqualified() const;
+
+  struct TestHooks {
+    std::function<bool(bool hardware,
+                       Microsoft::WRL::ComPtr<IMFTransform>* out)>
+        activate_transform;
+    std::function<HRESULT(IMFSample* sample,
+                          IMFMediaBuffer* buffer,
+                          IUnknown* lease)>
+        attach_lease;
+  };
+  void SetTestHooksForTest(std::shared_ptr<const TestHooks> hooks);
+  size_t Nv12PoolInUseCountForTest() const;
+  size_t Nv12PoolCapacityForTest() const;
+  static bool IsHardwareEncoderAllowedForProcess();
 
  private:
   struct PendingFrame {
@@ -131,6 +147,7 @@ class MfH264Encoder final : public webrtc::VideoEncoder {
 
   bool ActivateTransform(bool hardware);
   bool ConfigureVideoProcessor();
+  void ReleaseTransformLocked(bool drain_output);
   void ResetD3D11PipelineLocked();
   bool EnsureVideoProcessorForDeviceLocked(ID3D11Device* device,
                                            ID3D11DeviceContext* context,
@@ -143,6 +160,11 @@ class MfH264Encoder final : public webrtc::VideoEncoder {
                                bool reactivate_transform);
   bool EnsureD3D11PipelineForFrameLocked(const D3D11TextureBufferInterface& frame);
   bool RebindHardwareWithoutD3D11Locked();
+  bool ActivateSoftwareFallbackLocked(const char* reason,
+                                      bool blacklist_hardware);
+  bool RecoverFromD3D11FailureLocked(bool device_lost,
+                                       const char* reason,
+                                       bool permanently_disable_d3d11);
   bool ConvertD3D11FrameLocked(const D3D11TextureBufferInterface& frame,
                                int64_t sample_time_100ns,
                                int64_t sample_duration_100ns,
@@ -226,6 +248,9 @@ class MfH264Encoder final : public webrtc::VideoEncoder {
   bool force_keyframe_ = true;
   bool reconfigure_pending_ = false;
   int64_t last_encoded_timestamp_us_ = 0;
+  HRESULT last_async_error_hr_ = S_OK;
+  HRESULT last_output_error_hr_ = S_OK;
+  std::shared_ptr<const TestHooks> test_hooks_;
   MfH264PerformanceDiagnostics performance_;
   mutable MfH264RuntimeDiagnostics diagnostics_;
   std::string session_id_;

@@ -1,8 +1,13 @@
 #include "third_party/imcodes_remote_desktop/mf_h264_encoder.h"
 
 #include <windows.h>
+#include <codecapi.h>
 #include <d3d11.h>
 #include <d3d11_4.h>
+#include <mfapi.h>
+#include <mferror.h>
+#include <mfobjects.h>
+#include <mftransform.h>
 
 #include <algorithm>
 #include <atomic>
@@ -168,10 +173,7 @@ bool CreateTestD3D11DeviceAndTexture(
                                     out_device->ReleaseAndGetAddressOf(),
                                     &selected,
                                     out_context->ReleaseAndGetAddressOf()))) {
-      Microsoft::WRL::ComPtr<ID3D11Multithread> mt;
-      if (SUCCEEDED((*out_device).As(&mt)) && mt) {
-        mt->SetMultithreadProtected(TRUE);
-      }
+      EXPECT_TRUE(EnsureD3D11MultithreadProtected(out_context->Get()));
       D3D11_TEXTURE2D_DESC desc{};
       desc.Width = static_cast<UINT>(width);
       desc.Height = static_cast<UINT>(height);
@@ -883,6 +885,1077 @@ TEST_F(MfH264EncoderTest,
   EXPECT_GT(rot_diag.cpu_fallback_frames, 0u);
   EXPECT_EQ(rot_encoder.Release(), WEBRTC_VIDEO_CODEC_OK);
   EXPECT_GT(rot_cb.frames.load(), 0);
+}
+
+class UnprotectedStubContext final : public ID3D11DeviceContext {
+ public:
+  HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
+    if (!ppv) return E_POINTER;
+    if (riid == IID_IUnknown || riid == __uuidof(ID3D11DeviceContext) ||
+        riid == __uuidof(ID3D11DeviceChild)) {
+      *ppv = static_cast<ID3D11DeviceContext*>(this);
+      AddRef();
+      return S_OK;
+    }
+    *ppv = nullptr;
+    return E_NOINTERFACE;
+  }
+  ULONG STDMETHODCALLTYPE AddRef() override { return ++refs_; }
+  ULONG STDMETHODCALLTYPE Release() override {
+    ULONG n = --refs_;
+    if (n == 0) delete this;
+    return n;
+  }
+  void STDMETHODCALLTYPE GetDevice(ID3D11Device** pp) override {
+    if (pp) *pp = nullptr;
+  }
+  HRESULT STDMETHODCALLTYPE GetPrivateData(REFGUID, UINT*, void*) override {
+    return E_NOTIMPL;
+  }
+  HRESULT STDMETHODCALLTYPE SetPrivateData(REFGUID, UINT, const void*) override {
+    return E_NOTIMPL;
+  }
+  HRESULT STDMETHODCALLTYPE SetPrivateDataInterface(REFGUID, const IUnknown*) override {
+    return E_NOTIMPL;
+  }
+  void STDMETHODCALLTYPE VSSetConstantBuffers(UINT, UINT, ID3D11Buffer* const*) override {}
+  void STDMETHODCALLTYPE PSSetShaderResources(UINT, UINT, ID3D11ShaderResourceView* const*) override {}
+  void STDMETHODCALLTYPE PSSetShader(ID3D11PixelShader*, ID3D11ClassInstance* const*, UINT) override {}
+  void STDMETHODCALLTYPE PSSetSamplers(UINT, UINT, ID3D11SamplerState* const*) override {}
+  void STDMETHODCALLTYPE VSSetShader(ID3D11VertexShader*, ID3D11ClassInstance* const*, UINT) override {}
+  void STDMETHODCALLTYPE DrawIndexed(UINT, UINT, INT) override {}
+  void STDMETHODCALLTYPE Draw(UINT, UINT) override {}
+  HRESULT STDMETHODCALLTYPE Map(ID3D11Resource*, UINT, D3D11_MAP, UINT, D3D11_MAPPED_SUBRESOURCE*) override {
+    return E_NOTIMPL;
+  }
+  void STDMETHODCALLTYPE Unmap(ID3D11Resource*, UINT) override {}
+  void STDMETHODCALLTYPE PSSetConstantBuffers(UINT, UINT, ID3D11Buffer* const*) override {}
+  void STDMETHODCALLTYPE IASetInputLayout(ID3D11InputLayout*) override {}
+  void STDMETHODCALLTYPE IASetVertexBuffers(UINT, UINT, ID3D11Buffer* const*, const UINT*, const UINT*) override {}
+  void STDMETHODCALLTYPE IASetIndexBuffer(ID3D11Buffer*, DXGI_FORMAT, UINT) override {}
+  void STDMETHODCALLTYPE DrawIndexedInstanced(UINT, UINT, UINT, INT, UINT) override {}
+  void STDMETHODCALLTYPE DrawInstanced(UINT, UINT, UINT, UINT) override {}
+  void STDMETHODCALLTYPE GSSetConstantBuffers(UINT, UINT, ID3D11Buffer* const*) override {}
+  void STDMETHODCALLTYPE GSSetShader(ID3D11GeometryShader*, ID3D11ClassInstance* const*, UINT) override {}
+  void STDMETHODCALLTYPE IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY) override {}
+  void STDMETHODCALLTYPE VSSetShaderResources(UINT, UINT, ID3D11ShaderResourceView* const*) override {}
+  void STDMETHODCALLTYPE VSSetSamplers(UINT, UINT, ID3D11SamplerState* const*) override {}
+  void STDMETHODCALLTYPE Begin(ID3D11Asynchronous*) override {}
+  void STDMETHODCALLTYPE End(ID3D11Asynchronous*) override {}
+  HRESULT STDMETHODCALLTYPE GetData(ID3D11Asynchronous*, void*, UINT, UINT) override {
+    return E_NOTIMPL;
+  }
+  void STDMETHODCALLTYPE SetPredication(ID3D11Predicate*, BOOL) override {}
+  void STDMETHODCALLTYPE GSSetShaderResources(UINT, UINT, ID3D11ShaderResourceView* const*) override {}
+  void STDMETHODCALLTYPE GSSetSamplers(UINT, UINT, ID3D11SamplerState* const*) override {}
+  void STDMETHODCALLTYPE OMSetRenderTargets(UINT, ID3D11RenderTargetView* const*, ID3D11DepthStencilView*) override {}
+  void STDMETHODCALLTYPE OMSetRenderTargetsAndUnorderedAccessViews(UINT, ID3D11RenderTargetView* const*, ID3D11DepthStencilView*, UINT, UINT, ID3D11UnorderedAccessView* const*, const UINT*) override {}
+  void STDMETHODCALLTYPE OMSetBlendState(ID3D11BlendState*, const FLOAT[4], UINT) override {}
+  void STDMETHODCALLTYPE OMSetDepthStencilState(ID3D11DepthStencilState*, UINT) override {}
+  void STDMETHODCALLTYPE SOSetTargets(UINT, ID3D11Buffer* const*, const UINT*) override {}
+  void STDMETHODCALLTYPE DrawAuto() override {}
+  void STDMETHODCALLTYPE DrawIndexedInstancedIndirect(ID3D11Buffer*, UINT) override {}
+  void STDMETHODCALLTYPE DrawInstancedIndirect(ID3D11Buffer*, UINT) override {}
+  void STDMETHODCALLTYPE Dispatch(UINT, UINT, UINT) override {}
+  void STDMETHODCALLTYPE DispatchIndirect(ID3D11Buffer*, UINT) override {}
+  void STDMETHODCALLTYPE RSSetState(ID3D11RasterizerState*) override {}
+  void STDMETHODCALLTYPE RSSetViewports(UINT, const D3D11_VIEWPORT*) override {}
+  void STDMETHODCALLTYPE RSSetScissorRects(UINT, const D3D11_RECT*) override {}
+  void STDMETHODCALLTYPE CopySubresourceRegion(ID3D11Resource*, UINT, UINT, UINT, UINT, ID3D11Resource*, UINT, const D3D11_BOX*) override {}
+  void STDMETHODCALLTYPE CopyResource(ID3D11Resource*, ID3D11Resource*) override {}
+  void STDMETHODCALLTYPE UpdateSubresource(ID3D11Resource*, UINT, const D3D11_BOX*, const void*, UINT, UINT) override {}
+  void STDMETHODCALLTYPE CopyStructureCount(ID3D11Buffer*, UINT, ID3D11UnorderedAccessView*) override {}
+  void STDMETHODCALLTYPE ClearRenderTargetView(ID3D11RenderTargetView*, const FLOAT[4]) override {}
+  void STDMETHODCALLTYPE ClearUnorderedAccessViewUint(ID3D11UnorderedAccessView*, const UINT[4]) override {}
+  void STDMETHODCALLTYPE ClearUnorderedAccessViewFloat(ID3D11UnorderedAccessView*, const FLOAT[4]) override {}
+  void STDMETHODCALLTYPE ClearDepthStencilView(ID3D11DepthStencilView*, UINT, FLOAT, UINT8) override {}
+  void STDMETHODCALLTYPE GenerateMips(ID3D11ShaderResourceView*) override {}
+  void STDMETHODCALLTYPE SetResourceMinLOD(ID3D11Resource*, FLOAT) override {}
+  FLOAT STDMETHODCALLTYPE GetResourceMinLOD(ID3D11Resource*) override { return 0.f; }
+  void STDMETHODCALLTYPE ResolveSubresource(ID3D11Resource*, UINT, ID3D11Resource*, UINT, DXGI_FORMAT) override {}
+  void STDMETHODCALLTYPE ExecuteCommandList(ID3D11CommandList*, BOOL) override {}
+  void STDMETHODCALLTYPE HSSetShaderResources(UINT, UINT, ID3D11ShaderResourceView* const*) override {}
+  void STDMETHODCALLTYPE HSSetShader(ID3D11HullShader*, ID3D11ClassInstance* const*, UINT) override {}
+  void STDMETHODCALLTYPE HSSetSamplers(UINT, UINT, ID3D11SamplerState* const*) override {}
+  void STDMETHODCALLTYPE HSSetConstantBuffers(UINT, UINT, ID3D11Buffer* const*) override {}
+  void STDMETHODCALLTYPE DSSetShaderResources(UINT, UINT, ID3D11ShaderResourceView* const*) override {}
+  void STDMETHODCALLTYPE DSSetShader(ID3D11DomainShader*, ID3D11ClassInstance* const*, UINT) override {}
+  void STDMETHODCALLTYPE DSSetSamplers(UINT, UINT, ID3D11SamplerState* const*) override {}
+  void STDMETHODCALLTYPE DSSetConstantBuffers(UINT, UINT, ID3D11Buffer* const*) override {}
+  void STDMETHODCALLTYPE CSSetShaderResources(UINT, UINT, ID3D11ShaderResourceView* const*) override {}
+  void STDMETHODCALLTYPE CSSetUnorderedAccessViews(UINT, UINT, ID3D11UnorderedAccessView* const*, const UINT*) override {}
+  void STDMETHODCALLTYPE CSSetShader(ID3D11ComputeShader*, ID3D11ClassInstance* const*, UINT) override {}
+  void STDMETHODCALLTYPE CSSetSamplers(UINT, UINT, ID3D11SamplerState* const*) override {}
+  void STDMETHODCALLTYPE CSSetConstantBuffers(UINT, UINT, ID3D11Buffer* const*) override {}
+  void STDMETHODCALLTYPE VSGetConstantBuffers(UINT, UINT, ID3D11Buffer**) override {}
+  void STDMETHODCALLTYPE PSGetShaderResources(UINT, UINT, ID3D11ShaderResourceView**) override {}
+  void STDMETHODCALLTYPE PSGetShader(ID3D11PixelShader**, ID3D11ClassInstance**, UINT*) override {}
+  void STDMETHODCALLTYPE PSGetSamplers(UINT, UINT, ID3D11SamplerState**) override {}
+  void STDMETHODCALLTYPE VSGetShader(ID3D11VertexShader**, ID3D11ClassInstance**, UINT*) override {}
+  void STDMETHODCALLTYPE PSGetConstantBuffers(UINT, UINT, ID3D11Buffer**) override {}
+  void STDMETHODCALLTYPE IAGetInputLayout(ID3D11InputLayout**) override {}
+  void STDMETHODCALLTYPE IAGetVertexBuffers(UINT, UINT, ID3D11Buffer**, UINT*, UINT*) override {}
+  void STDMETHODCALLTYPE IAGetIndexBuffer(ID3D11Buffer**, DXGI_FORMAT*, UINT*) override {}
+  void STDMETHODCALLTYPE GSGetConstantBuffers(UINT, UINT, ID3D11Buffer**) override {}
+  void STDMETHODCALLTYPE GSGetShader(ID3D11GeometryShader**, ID3D11ClassInstance**, UINT*) override {}
+  void STDMETHODCALLTYPE IAGetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY*) override {}
+  void STDMETHODCALLTYPE VSGetShaderResources(UINT, UINT, ID3D11ShaderResourceView**) override {}
+  void STDMETHODCALLTYPE VSGetSamplers(UINT, UINT, ID3D11SamplerState**) override {}
+  void STDMETHODCALLTYPE GetPredication(ID3D11Predicate**, BOOL*) override {}
+  void STDMETHODCALLTYPE GSGetShaderResources(UINT, UINT, ID3D11ShaderResourceView**) override {}
+  void STDMETHODCALLTYPE GSGetSamplers(UINT, UINT, ID3D11SamplerState**) override {}
+  void STDMETHODCALLTYPE OMGetRenderTargets(UINT, ID3D11RenderTargetView**, ID3D11DepthStencilView**) override {}
+  void STDMETHODCALLTYPE OMGetRenderTargetsAndUnorderedAccessViews(UINT, ID3D11RenderTargetView**, ID3D11DepthStencilView**, UINT, UINT, ID3D11UnorderedAccessView**) override {}
+  void STDMETHODCALLTYPE OMGetBlendState(ID3D11BlendState**, FLOAT[4], UINT*) override {}
+  void STDMETHODCALLTYPE OMGetDepthStencilState(ID3D11DepthStencilState**, UINT*) override {}
+  void STDMETHODCALLTYPE SOGetTargets(UINT, ID3D11Buffer**) override {}
+  void STDMETHODCALLTYPE RSGetState(ID3D11RasterizerState**) override {}
+  void STDMETHODCALLTYPE RSGetViewports(UINT*, D3D11_VIEWPORT*) override {}
+  void STDMETHODCALLTYPE RSGetScissorRects(UINT*, D3D11_RECT*) override {}
+  void STDMETHODCALLTYPE HSGetShaderResources(UINT, UINT, ID3D11ShaderResourceView**) override {}
+  void STDMETHODCALLTYPE HSGetShader(ID3D11HullShader**, ID3D11ClassInstance**, UINT*) override {}
+  void STDMETHODCALLTYPE HSGetSamplers(UINT, UINT, ID3D11SamplerState**) override {}
+  void STDMETHODCALLTYPE HSGetConstantBuffers(UINT, UINT, ID3D11Buffer**) override {}
+  void STDMETHODCALLTYPE DSGetShaderResources(UINT, UINT, ID3D11ShaderResourceView**) override {}
+  void STDMETHODCALLTYPE DSGetShader(ID3D11DomainShader**, ID3D11ClassInstance**, UINT*) override {}
+  void STDMETHODCALLTYPE DSGetSamplers(UINT, UINT, ID3D11SamplerState**) override {}
+  void STDMETHODCALLTYPE DSGetConstantBuffers(UINT, UINT, ID3D11Buffer**) override {}
+  void STDMETHODCALLTYPE CSGetShaderResources(UINT, UINT, ID3D11ShaderResourceView**) override {}
+  void STDMETHODCALLTYPE CSGetUnorderedAccessViews(UINT, UINT, ID3D11UnorderedAccessView**) override {}
+  void STDMETHODCALLTYPE CSGetShader(ID3D11ComputeShader**, ID3D11ClassInstance**, UINT*) override {}
+  void STDMETHODCALLTYPE CSGetSamplers(UINT, UINT, ID3D11SamplerState**) override {}
+  void STDMETHODCALLTYPE CSGetConstantBuffers(UINT, UINT, ID3D11Buffer**) override {}
+  void STDMETHODCALLTYPE ClearState() override {}
+  void STDMETHODCALLTYPE Flush() override {}
+  D3D11_DEVICE_CONTEXT_TYPE STDMETHODCALLTYPE GetType() override {
+    return D3D11_DEVICE_CONTEXT_IMMEDIATE;
+  }
+  UINT STDMETHODCALLTYPE GetContextFlags() override { return 0; }
+  HRESULT STDMETHODCALLTYPE FinishCommandList(BOOL, ID3D11CommandList**) override {
+    return E_NOTIMPL;
+  }
+
+ private:
+  std::atomic<ULONG> refs_{1};
+};
+
+class UnreadableD3D11Buffer : public D3D11TextureBufferInterface {
+ public:
+  UnreadableD3D11Buffer(Microsoft::WRL::ComPtr<ID3D11Device> dev,
+                        Microsoft::WRL::ComPtr<ID3D11DeviceContext> ctx,
+                        Microsoft::WRL::ComPtr<ID3D11Texture2D> tex,
+                        int w,
+                        int h)
+      : dev_(std::move(dev)),
+        ctx_(std::move(ctx)),
+        tex_(std::move(tex)),
+        w_(w),
+        h_(h) {}
+
+  Type type() const override { return Type::kNative; }
+  std::string storage_representation() const override {
+    return std::string(kD3D11TextureBufferStorageTag);
+  }
+  int width() const override { return w_; }
+  int height() const override { return h_; }
+  webrtc::scoped_refptr<webrtc::I420BufferInterface> ToI420() override {
+    to_i420_calls.fetch_add(1);
+    return nullptr;
+  }
+  ID3D11Device* d3d11_device() const noexcept override { return dev_.Get(); }
+  ID3D11DeviceContext* d3d11_context() const noexcept override {
+    return ctx_.Get();
+  }
+  ID3D11Texture2D* d3d11_texture() const noexcept override {
+    return tex_.Get();
+  }
+  int texture_width() const noexcept override { return w_; }
+  int texture_height() const noexcept override { return h_; }
+  int rotation_degrees() const noexcept override { return 0; }
+  std::atomic<int> to_i420_calls{0};
+
+ private:
+  Microsoft::WRL::ComPtr<ID3D11Device> dev_;
+  Microsoft::WRL::ComPtr<ID3D11DeviceContext> ctx_;
+  Microsoft::WRL::ComPtr<ID3D11Texture2D> tex_;
+  int w_;
+  int h_;
+};
+
+class MockH264Transform final : public IMFTransform,
+                                public IMFMediaEventGenerator {
+ public:
+  struct Config {
+    bool async = false;
+    bool d3d11_aware = true;
+    HRESULT set_d3d_manager_hr = S_OK;
+    HRESULT gpu_process_input_hr = S_OK;
+    HRESULT cpu_process_input_hr = S_OK;
+    HRESULT next_event_error_hr = S_OK;
+    bool emit_me_error_after_first_input = false;
+    bool hold_samples = false;
+    bool detach_buffer_on_hold = false;
+    int width = 640;
+    int height = 360;
+    int fps = 30;
+  };
+
+  explicit MockH264Transform(Config cfg) : cfg_(cfg) {
+    MFCreateAttributes(&attributes_, 8);
+    if (attributes_) {
+      attributes_->SetUINT32(MF_TRANSFORM_ASYNC, cfg_.async ? TRUE : FALSE);
+      attributes_->SetUINT32(MF_SA_D3D11_AWARE,
+                             cfg_.d3d11_aware ? TRUE : FALSE);
+    }
+    if (cfg_.async) {
+      QueueEventInternal(METransformNeedInput, S_OK);
+    }
+  }
+
+  void ReleaseHeldResources() {
+    held_samples_.clear();
+    held_buffers_.clear();
+  }
+
+  int gpu_inputs() const { return gpu_inputs_; }
+  int cpu_inputs() const { return cpu_inputs_; }
+  int set_d3d_manager_calls() const { return set_d3d_manager_calls_; }
+  bool drained_before_destruction() const { return drained_; }
+  size_t held_sample_count() const { return held_samples_.size(); }
+  size_t held_buffer_count() const { return held_buffers_.size(); }
+
+  HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
+    if (!ppv) return E_POINTER;
+    if (riid == IID_IUnknown || riid == __uuidof(IMFTransform)) {
+      *ppv = static_cast<IMFTransform*>(this);
+      AddRef();
+      return S_OK;
+    }
+    if (riid == __uuidof(IMFMediaEventGenerator) && cfg_.async) {
+      *ppv = static_cast<IMFMediaEventGenerator*>(this);
+      AddRef();
+      return S_OK;
+    }
+    *ppv = nullptr;
+    return E_NOINTERFACE;
+  }
+  ULONG STDMETHODCALLTYPE AddRef() override { return ++refs_; }
+  ULONG STDMETHODCALLTYPE Release() override {
+    ULONG n = --refs_;
+    if (n == 0) delete this;
+    return n;
+  }
+
+  HRESULT STDMETHODCALLTYPE GetStreamLimits(DWORD*, DWORD*, DWORD*, DWORD*) override {
+    return E_NOTIMPL;
+  }
+  HRESULT STDMETHODCALLTYPE GetStreamCount(DWORD* in_c, DWORD* out_c) override {
+    if (in_c) *in_c = 1;
+    if (out_c) *out_c = 1;
+    return S_OK;
+  }
+  HRESULT STDMETHODCALLTYPE GetStreamIDs(DWORD, DWORD*, DWORD, DWORD*) override {
+    return E_NOTIMPL;
+  }
+  HRESULT STDMETHODCALLTYPE GetInputStreamInfo(DWORD, MFT_INPUT_STREAM_INFO* info) override {
+    if (!info) return E_POINTER;
+    *info = {};
+    return S_OK;
+  }
+  HRESULT STDMETHODCALLTYPE GetOutputStreamInfo(DWORD, MFT_OUTPUT_STREAM_INFO* info) override {
+    if (!info) return E_POINTER;
+    *info = {};
+    info->cbSize = 1024;
+    return S_OK;
+  }
+  HRESULT STDMETHODCALLTYPE GetAttributes(IMFAttributes** attrs) override {
+    if (!attrs) return E_POINTER;
+    return attributes_.CopyTo(attrs);
+  }
+  HRESULT STDMETHODCALLTYPE GetInputStreamAttributes(DWORD, IMFAttributes**) override {
+    return E_NOTIMPL;
+  }
+  HRESULT STDMETHODCALLTYPE GetOutputStreamAttributes(DWORD, IMFAttributes**) override {
+    return E_NOTIMPL;
+  }
+  HRESULT STDMETHODCALLTYPE DeleteInputStream(DWORD) override { return E_NOTIMPL; }
+  HRESULT STDMETHODCALLTYPE AddInputStreams(DWORD, DWORD*) override {
+    return E_NOTIMPL;
+  }
+  HRESULT STDMETHODCALLTYPE GetInputAvailableType(DWORD, DWORD idx, IMFMediaType** type) override {
+    if (!type) return E_POINTER;
+    if (idx > 0) return MF_E_NO_MORE_TYPES;
+    Microsoft::WRL::ComPtr<IMFMediaType> mt;
+    if (FAILED(MFCreateMediaType(&mt)) ||
+        FAILED(mt->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video)) ||
+        FAILED(mt->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_NV12)) ||
+        FAILED(MFSetAttributeSize(mt.Get(), MF_MT_FRAME_SIZE, cfg_.width, cfg_.height)) ||
+        FAILED(MFSetAttributeRatio(mt.Get(), MF_MT_FRAME_RATE, cfg_.fps, 1)) ||
+        FAILED(MFSetAttributeRatio(mt.Get(), MF_MT_PIXEL_ASPECT_RATIO, 1, 1))) {
+      return E_FAIL;
+    }
+    *type = mt.Detach();
+    return S_OK;
+  }
+  HRESULT STDMETHODCALLTYPE GetOutputAvailableType(DWORD, DWORD idx, IMFMediaType** type) override {
+    if (!type) return E_POINTER;
+    if (idx > 0) return MF_E_NO_MORE_TYPES;
+    Microsoft::WRL::ComPtr<IMFMediaType> mt;
+    if (FAILED(MFCreateMediaType(&mt)) ||
+        FAILED(mt->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video)) ||
+        FAILED(mt->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_H264))) {
+      return E_FAIL;
+    }
+    *type = mt.Detach();
+    return S_OK;
+  }
+  HRESULT STDMETHODCALLTYPE SetInputType(DWORD, IMFMediaType*, DWORD) override {
+    return S_OK;
+  }
+  HRESULT STDMETHODCALLTYPE SetOutputType(DWORD, IMFMediaType*, DWORD) override {
+    return S_OK;
+  }
+  HRESULT STDMETHODCALLTYPE GetInputCurrentType(DWORD, IMFMediaType**) override {
+    return E_NOTIMPL;
+  }
+  HRESULT STDMETHODCALLTYPE GetOutputCurrentType(DWORD, IMFMediaType**) override {
+    return E_NOTIMPL;
+  }
+  HRESULT STDMETHODCALLTYPE GetInputStatus(DWORD, DWORD* f) override {
+    if (f) *f = MFT_INPUT_STATUS_ACCEPT_DATA;
+    return S_OK;
+  }
+  HRESULT STDMETHODCALLTYPE GetOutputStatus(DWORD* f) override {
+    if (f) *f = output_ready_ > 0 ? MFT_OUTPUT_STATUS_SAMPLE_READY : 0;
+    return S_OK;
+  }
+  HRESULT STDMETHODCALLTYPE SetOutputBounds(LONGLONG, LONGLONG) override {
+    return S_OK;
+  }
+  HRESULT STDMETHODCALLTYPE ProcessEvent(DWORD, IMFMediaEvent*) override {
+    return S_OK;
+  }
+  HRESULT STDMETHODCALLTYPE ProcessMessage(MFT_MESSAGE_TYPE msg, ULONG_PTR) override {
+    if (msg == MFT_MESSAGE_SET_D3D_MANAGER) {
+      ++set_d3d_manager_calls_;
+      return cfg_.set_d3d_manager_hr;
+    }
+    if (msg == MFT_MESSAGE_COMMAND_DRAIN) {
+      drained_ = true;
+      if (cfg_.async) QueueEventInternal(METransformDrainComplete, S_OK);
+    }
+    if (msg == MFT_MESSAGE_NOTIFY_START_OF_STREAM && cfg_.async &&
+        events_.empty()) {
+      QueueEventInternal(METransformNeedInput, S_OK);
+    }
+    return S_OK;
+  }
+  HRESULT STDMETHODCALLTYPE ProcessInput(DWORD, IMFSample* sample, DWORD) override {
+    if (!sample) return E_POINTER;
+    Microsoft::WRL::ComPtr<IMFMediaBuffer> buf;
+    bool is_dxgi = false;
+    if (SUCCEEDED(sample->GetBufferByIndex(0, &buf)) && buf) {
+      Microsoft::WRL::ComPtr<IMFDXGIBuffer> dxgi_buf;
+      is_dxgi = SUCCEEDED(buf.As(&dxgi_buf)) && dxgi_buf;
+    }
+    if (is_dxgi) {
+      ++gpu_inputs_;
+      if (FAILED(cfg_.gpu_process_input_hr)) return cfg_.gpu_process_input_hr;
+    } else {
+      ++cpu_inputs_;
+      if (FAILED(cfg_.cpu_process_input_hr)) return cfg_.cpu_process_input_hr;
+    }
+    if (cfg_.hold_samples) {
+      if (cfg_.detach_buffer_on_hold && buf) {
+        held_buffers_.push_back(buf);
+      } else {
+        held_samples_.push_back(sample);
+      }
+    }
+    if (cfg_.emit_me_error_after_first_input && !emitted_error_) {
+      emitted_error_ = true;
+      QueueEventInternal(MEError, cfg_.next_event_error_hr);
+      return S_OK;
+    }
+    ++output_ready_;
+    if (cfg_.async) {
+      QueueEventInternal(METransformHaveOutput, S_OK);
+      QueueEventInternal(METransformNeedInput, S_OK);
+    }
+    return S_OK;
+  }
+  HRESULT STDMETHODCALLTYPE ProcessOutput(DWORD, DWORD, MFT_OUTPUT_DATA_BUFFER* out, DWORD* status) override {
+    if (status) *status = 0;
+    if (output_ready_ <= 0 || !out || !out->pSample) {
+      return MF_E_TRANSFORM_NEED_MORE_INPUT;
+    }
+    --output_ready_;
+    Microsoft::WRL::ComPtr<IMFMediaBuffer> buf;
+    if (FAILED(out->pSample->GetBufferByIndex(0, &buf)) || !buf) {
+      return E_FAIL;
+    }
+    BYTE* dst = nullptr;
+    DWORD max_len = 0;
+    if (FAILED(buf->Lock(&dst, &max_len, nullptr)) || !dst || max_len < 6) {
+      return E_FAIL;
+    }
+    static constexpr BYTE kAnnexBIdr[] = {0x00, 0x00, 0x00, 0x01, 0x65, 0x88};
+    std::memcpy(dst, kAnnexBIdr, sizeof(kAnnexBIdr));
+    buf->Unlock();
+    buf->SetCurrentLength(sizeof(kAnnexBIdr));
+    out->pSample->SetUINT32(MFSampleExtension_CleanPoint, TRUE);
+    return S_OK;
+  }
+
+  HRESULT STDMETHODCALLTYPE GetEvent(DWORD, IMFMediaEvent** ev) override {
+    if (!ev) return E_POINTER;
+    if (events_.empty()) return MF_E_NO_EVENTS_AVAILABLE;
+    *ev = events_.front().Detach();
+    events_.pop_front();
+    return S_OK;
+  }
+  HRESULT STDMETHODCALLTYPE BeginGetEvent(IMFAsyncCallback*, IUnknown*) override {
+    return E_NOTIMPL;
+  }
+  HRESULT STDMETHODCALLTYPE EndGetEvent(IMFAsyncResult*, IMFMediaEvent**) override {
+    return E_NOTIMPL;
+  }
+  HRESULT STDMETHODCALLTYPE QueueEvent(MediaEventType met, REFGUID, HRESULT hr_s, const PROPVARIANT*) override {
+    QueueEventInternal(met, hr_s);
+    return S_OK;
+  }
+
+ private:
+  void QueueEventInternal(MediaEventType met, HRESULT status) {
+    Microsoft::WRL::ComPtr<IMFMediaEvent> ev;
+    if (SUCCEEDED(MFCreateMediaEvent(met, GUID_NULL, status, nullptr, &ev)) &&
+        ev) {
+      events_.push_back(std::move(ev));
+    }
+  }
+
+  Config cfg_;
+  Microsoft::WRL::ComPtr<IMFAttributes> attributes_;
+  std::deque<Microsoft::WRL::ComPtr<IMFMediaEvent>> events_;
+  std::vector<Microsoft::WRL::ComPtr<IMFSample>> held_samples_;
+  std::vector<Microsoft::WRL::ComPtr<IMFMediaBuffer>> held_buffers_;
+  int output_ready_ = 0;
+  int gpu_inputs_ = 0;
+  int cpu_inputs_ = 0;
+  int set_d3d_manager_calls_ = 0;
+  bool drained_ = false;
+  bool emitted_error_ = false;
+  std::atomic<ULONG> refs_{1};
+};
+
+webrtc::VideoCodec MakeTestH264Codec(int width, int height) {
+  webrtc::VideoCodec codec{};
+  codec.codecType = webrtc::kVideoCodecH264;
+  codec.width = width;
+  codec.height = height;
+  codec.startBitrate = 2500;
+  codec.minBitrate = 350;
+  codec.maxBitrate = 8000;
+  codec.maxFramerate = 30;
+  codec.numberOfSimulcastStreams = 1;
+  codec.mode = webrtc::VideoCodecMode::kScreensharing;
+  codec.active = true;
+  return codec;
+}
+
+TEST_F(MfH264EncoderTest,
+       RejectsUnprotectedContextWithoutDisqualifyingHardware) {
+  Microsoft::WRL::ComPtr<ID3D11Device> device;
+  Microsoft::WRL::ComPtr<ID3D11DeviceContext> ctx;
+  Microsoft::WRL::ComPtr<ID3D11Texture2D> tex;
+  if (!CreateTestD3D11DeviceAndTexture(640, 360, &device, &ctx, &tex)) {
+    GTEST_SKIP() << "no D3D11 device available";
+  }
+
+  Microsoft::WRL::ComPtr<ID3D11DeviceContext> unprotected_ctx;
+  unprotected_ctx.Attach(new UnprotectedStubContext());
+  EXPECT_FALSE(EnsureD3D11MultithreadProtected(unprotected_ctx.Get()));
+
+  // Valid pixel backing via real ctx for lazy fallback, while D3D11 context
+  // reported on buffer refuses ID3D11Multithread.
+  class SplitCtxBuffer : public D3D11TextureBufferInterface {
+   public:
+    SplitCtxBuffer(Microsoft::WRL::ComPtr<ID3D11Device> d,
+                   Microsoft::WRL::ComPtr<ID3D11DeviceContext> unprot,
+                   Microsoft::WRL::ComPtr<ID3D11DeviceContext> real_c,
+                   Microsoft::WRL::ComPtr<ID3D11Texture2D> t)
+        : d_(std::move(d)),
+          unprot_(std::move(unprot)),
+          real_(std::move(real_c)),
+          t_(std::move(t)) {}
+    Type type() const override { return Type::kNative; }
+    std::string storage_representation() const override {
+      return std::string(kD3D11TextureBufferStorageTag);
+    }
+    int width() const override { return 640; }
+    int height() const override { return 360; }
+    webrtc::scoped_refptr<webrtc::I420BufferInterface> ToI420() override {
+      to_i420_calls.fetch_add(1);
+      auto b = webrtc::I420Buffer::Create(640, 360);
+      if (b) webrtc::I420Buffer::SetBlack(b.get());
+      return b;
+    }
+    ID3D11Device* d3d11_device() const noexcept override { return d_.Get(); }
+    ID3D11DeviceContext* d3d11_context() const noexcept override {
+      return unprot_.Get();
+    }
+    ID3D11Texture2D* d3d11_texture() const noexcept override {
+      return t_.Get();
+    }
+    int texture_width() const noexcept override { return 640; }
+    int texture_height() const noexcept override { return 360; }
+    int rotation_degrees() const noexcept override { return 0; }
+    std::atomic<int> to_i420_calls{0};
+    Microsoft::WRL::ComPtr<ID3D11Device> d_;
+    Microsoft::WRL::ComPtr<ID3D11DeviceContext> unprot_;
+    Microsoft::WRL::ComPtr<ID3D11DeviceContext> real_;
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> t_;
+  };
+
+  auto buf = webrtc::make_ref_counted<SplitCtxBuffer>(device, unprotected_ctx,
+                                                      ctx, tex);
+  MockH264Transform::Config mft_cfg{};
+  mft_cfg.d3d11_aware = true;
+  Microsoft::WRL::ComPtr<MockH264Transform> mock_mft;
+  mock_mft.Attach(new MockH264Transform(mft_cfg));
+  auto hooks = std::make_shared<MfH264Encoder::TestHooks>();
+  hooks->activate_transform = [mock_mft](bool, Microsoft::WRL::ComPtr<IMFTransform>* out) {
+    *out = mock_mft;
+    return true;
+  };
+
+  const bool hw_allowed_before = MfH264Encoder::IsHardwareEncoderAllowedForProcess();
+  MfH264Encoder encoder(true, "unprotected-ctx-encoder");
+  encoder.SetTestHooksForTest(hooks);
+  RecordingCallback cb;
+  webrtc::VideoCodec codec = MakeTestH264Codec(640, 360);
+  ASSERT_EQ(encoder.RegisterEncodeCompleteCallback(&cb), WEBRTC_VIDEO_CODEC_OK);
+  ASSERT_EQ(encoder.InitEncode(
+                &codec,
+                webrtc::VideoEncoder::Settings(
+                    webrtc::VideoEncoder::Capabilities(false), 2, 1200)),
+            WEBRTC_VIDEO_CODEC_OK);
+
+  webrtc::VideoFrame frame = webrtc::VideoFrame::Builder()
+                                 .set_video_frame_buffer(buf)
+                                 .set_timestamp_us(50'000)
+                                 .set_rtp_timestamp(4500)
+                                 .build();
+  ASSERT_EQ(encoder.Encode(frame, nullptr), WEBRTC_VIDEO_CODEC_OK);
+  const MfH264RuntimeDiagnostics diag = encoder.GetRuntimeDiagnostics();
+  EXPECT_FALSE(diag.d3d11_zero_copy_active);
+  EXPECT_EQ(diag.d3d11_zero_copy_frames, 0u);
+  EXPECT_EQ(diag.cpu_fallback_frames, 1u);
+  EXPECT_EQ(buf->to_i420_calls.load(), 1);
+  EXPECT_EQ(mock_mft->gpu_inputs(), 0);
+  EXPECT_EQ(mock_mft->cpu_inputs(), 1);
+  EXPECT_TRUE(diag.hardware);
+  EXPECT_FALSE(encoder.hardware_disqualified());
+  EXPECT_EQ(MfH264Encoder::IsHardwareEncoderAllowedForProcess(),
+            hw_allowed_before);
+  EXPECT_GT(cb.frames.load(), 0);
+  EXPECT_EQ(encoder.Release(), WEBRTC_VIDEO_CODEC_OK);
+}
+
+TEST_F(MfH264EncoderTest, ConcurrentTwoThreadSharedD3D11TextureEncode) {
+  Microsoft::WRL::ComPtr<ID3D11Device> device;
+  Microsoft::WRL::ComPtr<ID3D11DeviceContext> ctx;
+  Microsoft::WRL::ComPtr<ID3D11Texture2D> tex;
+  if (!CreateTestD3D11DeviceAndTexture(640, 360, &device, &ctx, &tex)) {
+    GTEST_SKIP() << "no D3D11 device available";
+  }
+  ASSERT_TRUE(EnsureD3D11MultithreadProtected(ctx.Get()));
+  auto shared_buf = webrtc::make_ref_counted<TestD3D11TextureBuffer>(
+      device, ctx, tex, 640, 360, 0);
+
+  MfH264Encoder enc_a(true, "concurrent-a");
+  MfH264Encoder enc_b(true, "concurrent-b");
+  RecordingCallback cb_a;
+  RecordingCallback cb_b;
+  webrtc::VideoCodec codec = MakeTestH264Codec(640, 360);
+  ASSERT_EQ(enc_a.RegisterEncodeCompleteCallback(&cb_a),
+            WEBRTC_VIDEO_CODEC_OK);
+  ASSERT_EQ(enc_b.RegisterEncodeCompleteCallback(&cb_b),
+            WEBRTC_VIDEO_CODEC_OK);
+  const webrtc::VideoEncoder::Settings settings(
+      webrtc::VideoEncoder::Capabilities(false), 2, 1200);
+  ASSERT_EQ(enc_a.InitEncode(&codec, settings), WEBRTC_VIDEO_CODEC_OK);
+  ASSERT_EQ(enc_b.InitEncode(&codec, settings), WEBRTC_VIDEO_CODEC_OK);
+
+  std::atomic<bool> go{false};
+  auto worker = [&](MfH264Encoder* enc) {
+    while (!go.load(std::memory_order_acquire)) {
+      std::this_thread::yield();
+    }
+    for (int i = 0; i < 12; ++i) {
+      const int64_t ts_us = static_cast<int64_t>(i + 1) * 50'000;
+      webrtc::VideoFrame frame = webrtc::VideoFrame::Builder()
+                                     .set_video_frame_buffer(shared_buf)
+                                     .set_timestamp_us(ts_us)
+                                     .set_rtp_timestamp(static_cast<uint32_t>(ts_us / 1000 * 90))
+                                     .build();
+      EXPECT_EQ(enc->Encode(frame, nullptr), WEBRTC_VIDEO_CODEC_OK);
+    }
+  };
+  std::thread t1(worker, &enc_a);
+  std::thread t2(worker, &enc_b);
+  go.store(true, std::memory_order_release);
+  t1.join();
+  t2.join();
+
+  EXPECT_GT(cb_a.frames.load(), 0);
+  EXPECT_GT(cb_b.frames.load(), 0);
+  EXPECT_EQ(enc_a.Release(), WEBRTC_VIDEO_CODEC_OK);
+  EXPECT_EQ(enc_b.Release(), WEBRTC_VIDEO_CODEC_OK);
+}
+
+TEST_F(MfH264EncoderTest,
+       Nv12LeaseAttachFailureDoesNotSubmitOrLeakSlotAndAsyncHoldRespectsLease) {
+  Microsoft::WRL::ComPtr<ID3D11Device> device;
+  Microsoft::WRL::ComPtr<ID3D11DeviceContext> ctx;
+  Microsoft::WRL::ComPtr<ID3D11Texture2D> tex;
+  if (!CreateTestD3D11DeviceAndTexture(640, 360, &device, &ctx, &tex)) {
+    GTEST_SKIP() << "no D3D11 device available";
+  }
+  auto buf = webrtc::make_ref_counted<TestD3D11TextureBuffer>(
+      device, ctx, tex, 640, 360, 0);
+
+  // 1. Failing SetUnknown must abort GPU submission cleanly, release NV12 slot
+  // immediately, and fall back to CPU I420 encode.
+  MockH264Transform::Config fail_cfg{};
+  Microsoft::WRL::ComPtr<MockH264Transform> mft_fail;
+  mft_fail.Attach(new MockH264Transform(fail_cfg));
+  auto fail_hooks = std::make_shared<MfH264Encoder::TestHooks>();
+  fail_hooks->activate_transform =
+      [mft_fail](bool, Microsoft::WRL::ComPtr<IMFTransform>* out) {
+        *out = mft_fail;
+        return true;
+      };
+  fail_hooks->attach_lease = [](IMFSample*, IMFMediaBuffer*, IUnknown*) {
+    return E_FAIL;
+  };
+  MfH264Encoder enc_fail(true, "lease-fail");
+  enc_fail.SetTestHooksForTest(fail_hooks);
+  RecordingCallback cb_fail;
+  webrtc::VideoCodec codec = MakeTestH264Codec(640, 360);
+  ASSERT_EQ(enc_fail.RegisterEncodeCompleteCallback(&cb_fail),
+            WEBRTC_VIDEO_CODEC_OK);
+  ASSERT_EQ(enc_fail.InitEncode(
+                &codec,
+                webrtc::VideoEncoder::Settings(
+                    webrtc::VideoEncoder::Capabilities(false), 2, 1200)),
+            WEBRTC_VIDEO_CODEC_OK);
+  webrtc::VideoFrame f1 = webrtc::VideoFrame::Builder()
+                              .set_video_frame_buffer(buf)
+                              .set_timestamp_us(50'000)
+                              .set_rtp_timestamp(4500)
+                              .build();
+  ASSERT_EQ(enc_fail.Encode(f1, nullptr), WEBRTC_VIDEO_CODEC_OK);
+  EXPECT_EQ(mft_fail->gpu_inputs(), 0);
+  EXPECT_EQ(mft_fail->cpu_inputs(), 1);
+  EXPECT_EQ(enc_fail.Nv12PoolInUseCountForTest(), 0u);
+  EXPECT_GT(cb_fail.frames.load(), 0);
+  EXPECT_EQ(enc_fail.Release(), WEBRTC_VIDEO_CODEC_OK);
+
+  // 2. Async MFT detaching IMFMediaBuffer & dropping IMFSample keeps NV12 slot
+  // leased across subsequent frames until the detached buffer is released;
+  // exceeding Nv12GpuPool::kMaxSlots falls back safely to CPU without growing pool.
+  MockH264Transform::Config hold_cfg{};
+  hold_cfg.async = true;
+  hold_cfg.hold_samples = true;
+  hold_cfg.detach_buffer_on_hold = true;
+  Microsoft::WRL::ComPtr<MockH264Transform> mft_hold;
+  mft_hold.Attach(new MockH264Transform(hold_cfg));
+  auto hold_hooks = std::make_shared<MfH264Encoder::TestHooks>();
+  hold_hooks->activate_transform =
+      [mft_hold](bool, Microsoft::WRL::ComPtr<IMFTransform>* out) {
+        *out = mft_hold;
+        return true;
+      };
+  MfH264Encoder enc_hold(true, "lease-hold");
+  enc_hold.SetTestHooksForTest(hold_hooks);
+  RecordingCallback cb_hold;
+  ASSERT_EQ(enc_hold.RegisterEncodeCompleteCallback(&cb_hold),
+            WEBRTC_VIDEO_CODEC_OK);
+  ASSERT_EQ(enc_hold.InitEncode(
+                &codec,
+                webrtc::VideoEncoder::Settings(
+                    webrtc::VideoEncoder::Capabilities(false), 2, 1200)),
+            WEBRTC_VIDEO_CODEC_OK);
+
+  const size_t cap = enc_hold.Nv12PoolCapacityForTest();
+  for (size_t i = 0; i < cap + 2; ++i) {
+    webrtc::VideoFrame fi =
+        webrtc::VideoFrame::Builder()
+            .set_video_frame_buffer(buf)
+            .set_timestamp_us(static_cast<int64_t>(i + 1) * 50'000)
+            .set_rtp_timestamp(static_cast<uint32_t>(i + 1) * 4500)
+            .build();
+    ASSERT_EQ(enc_hold.Encode(fi, nullptr), WEBRTC_VIDEO_CODEC_OK);
+  }
+  EXPECT_EQ(mft_hold->gpu_inputs(), static_cast<int>(cap));
+  EXPECT_EQ(mft_hold->cpu_inputs(), 2);
+  EXPECT_EQ(enc_hold.Nv12PoolInUseCountForTest(), cap);
+
+  mft_hold->ReleaseHeldResources();
+  EXPECT_EQ(enc_hold.Nv12PoolInUseCountForTest(), 0u);
+  EXPECT_EQ(enc_hold.Release(), WEBRTC_VIDEO_CODEC_OK);
+}
+
+TEST_F(MfH264EncoderTest,
+       FallsBackToSoftwareWhenHardwareReactivationFailsAfterD3D11BindError) {
+  Microsoft::WRL::ComPtr<ID3D11Device> device;
+  Microsoft::WRL::ComPtr<ID3D11DeviceContext> ctx;
+  Microsoft::WRL::ComPtr<ID3D11Texture2D> tex;
+  if (!CreateTestD3D11DeviceAndTexture(640, 360, &device, &ctx, &tex)) {
+    GTEST_SKIP() << "no D3D11 device available";
+  }
+  auto native_buf = webrtc::make_ref_counted<TestD3D11TextureBuffer>(
+      device, ctx, tex, 640, 360, 0);
+
+  MockH264Transform::Config hw_cfg{};
+  hw_cfg.set_d3d_manager_hr = E_FAIL;
+  Microsoft::WRL::ComPtr<MockH264Transform> hw_mft_initial;
+  hw_mft_initial.Attach(new MockH264Transform(hw_cfg));
+  Microsoft::WRL::ComPtr<MockH264Transform> hw_mft_rebind;
+  hw_mft_rebind.Attach(new MockH264Transform(hw_cfg));
+
+  MockH264Transform::Config sw_cfg{};
+  sw_cfg.d3d11_aware = false;
+  Microsoft::WRL::ComPtr<MockH264Transform> sw_mft;
+  sw_mft.Attach(new MockH264Transform(sw_cfg));
+
+  int hw_activations = 0;
+  auto hooks = std::make_shared<MfH264Encoder::TestHooks>();
+  hooks->activate_transform =
+      [&](bool hardware, Microsoft::WRL::ComPtr<IMFTransform>* out) {
+        if (hardware) {
+          ++hw_activations;
+          if (hw_activations == 1) {
+            *out = hw_mft_initial;
+            return true;
+          }
+          if (hw_activations == 2) {
+            *out = hw_mft_rebind;
+            return true;
+          }
+          // Third HW activation (RebindHardwareWithoutD3D11Locked) fails!
+          return false;
+        }
+        *out = sw_mft;
+        return true;
+      };
+
+  const bool hw_allowed_before = MfH264Encoder::IsHardwareEncoderAllowedForProcess();
+  MfH264Encoder encoder(true, "hw-rebind-fails-to-sw");
+  encoder.SetTestHooksForTest(hooks);
+  RecordingCallback cb;
+  webrtc::VideoCodec codec = MakeTestH264Codec(640, 360);
+  ASSERT_EQ(encoder.RegisterEncodeCompleteCallback(&cb), WEBRTC_VIDEO_CODEC_OK);
+  ASSERT_EQ(encoder.InitEncode(
+                &codec,
+                webrtc::VideoEncoder::Settings(
+                    webrtc::VideoEncoder::Capabilities(false), 2, 1200)),
+            WEBRTC_VIDEO_CODEC_OK);
+
+  // Native frame triggers D3D11 bind rejection + failed HW re-activation ->
+  // must activate software MFT rather than leaving transform_ null.
+  webrtc::VideoFrame native_frame = webrtc::VideoFrame::Builder()
+                                        .set_video_frame_buffer(native_buf)
+                                        .set_timestamp_us(50'000)
+                                        .set_rtp_timestamp(4500)
+                                        .build();
+  ASSERT_EQ(encoder.Encode(native_frame, nullptr), WEBRTC_VIDEO_CODEC_OK);
+  const MfH264RuntimeDiagnostics diag = encoder.GetRuntimeDiagnostics();
+  EXPECT_TRUE(diag.initialized);
+  EXPECT_FALSE(diag.hardware);
+  EXPECT_GT(sw_mft->cpu_inputs(), 0);
+  EXPECT_GT(cb.frames.load(), 0);
+  EXPECT_FALSE(encoder.hardware_disqualified());
+  EXPECT_EQ(MfH264Encoder::IsHardwareEncoderAllowedForProcess(),
+            hw_allowed_before);
+
+  // Subsequent pure I420 frame continues encoding via the live software MFT.
+  auto i420 = webrtc::I420Buffer::Create(640, 360);
+  webrtc::I420Buffer::SetBlack(i420.get());
+  webrtc::VideoFrame cpu_frame = webrtc::VideoFrame::Builder()
+                                     .set_video_frame_buffer(i420)
+                                     .set_timestamp_us(100'000)
+                                     .set_rtp_timestamp(9000)
+                                     .build();
+  ASSERT_EQ(encoder.Encode(cpu_frame, nullptr), WEBRTC_VIDEO_CODEC_OK);
+  EXPECT_GE(cb.frames.load(), 2);
+  EXPECT_EQ(encoder.Release(), WEBRTC_VIDEO_CODEC_OK);
+}
+
+TEST_F(MfH264EncoderTest,
+       DeviceRemovedAndPostGpuErrorsRecoverWithoutGlobalBlacklist) {
+  Microsoft::WRL::ComPtr<ID3D11Device> device;
+  Microsoft::WRL::ComPtr<ID3D11DeviceContext> ctx;
+  Microsoft::WRL::ComPtr<ID3D11Texture2D> tex;
+  if (!CreateTestD3D11DeviceAndTexture(640, 360, &device, &ctx, &tex)) {
+    GTEST_SKIP() << "no D3D11 device available";
+  }
+
+  // Subcase A: GPU ProcessInput returns DXGI_ERROR_DEVICE_REMOVED AND ToI420()
+  // returns nullptr (unreadable GPU texture) -> drops unreadable frame cleanly,
+  // rebinds CPU-mode HW MFT without blacklisting HW, next healthy I420 encodes.
+  {
+    auto unreadable = webrtc::make_ref_counted<UnreadableD3D11Buffer>(
+        device, ctx, tex, 640, 360);
+    MockH264Transform::Config init_cfg{};
+    Microsoft::WRL::ComPtr<MockH264Transform> mft_init;
+    mft_init.Attach(new MockH264Transform(init_cfg));
+    MockH264Transform::Config devlost_cfg{};
+    devlost_cfg.gpu_process_input_hr = DXGI_ERROR_DEVICE_REMOVED;
+    Microsoft::WRL::ComPtr<MockH264Transform> mft_d3d;
+    mft_d3d.Attach(new MockH264Transform(devlost_cfg));
+    MockH264Transform::Config healthy_cfg{};
+    healthy_cfg.d3d11_aware = false;
+    Microsoft::WRL::ComPtr<MockH264Transform> mft_cpu_hw;
+    mft_cpu_hw.Attach(new MockH264Transform(healthy_cfg));
+
+    int act = 0;
+    auto hooks = std::make_shared<MfH264Encoder::TestHooks>();
+    hooks->activate_transform =
+        [&](bool hardware, Microsoft::WRL::ComPtr<IMFTransform>* out) {
+          if (!hardware) return false;
+          ++act;
+          *out = act == 1 ? mft_init : (act == 2 ? mft_d3d : mft_cpu_hw);
+          return true;
+        };
+
+    const bool hw_allowed_before =
+        MfH264Encoder::IsHardwareEncoderAllowedForProcess();
+    MfH264Encoder enc(true, "dev-removed-unreadable");
+    enc.SetTestHooksForTest(hooks);
+    RecordingCallback cb;
+    webrtc::VideoCodec codec = MakeTestH264Codec(640, 360);
+    ASSERT_EQ(enc.RegisterEncodeCompleteCallback(&cb), WEBRTC_VIDEO_CODEC_OK);
+    ASSERT_EQ(enc.InitEncode(
+                  &codec,
+                  webrtc::VideoEncoder::Settings(
+                      webrtc::VideoEncoder::Capabilities(false), 2, 1200)),
+              WEBRTC_VIDEO_CODEC_OK);
+
+    webrtc::VideoFrame lost_frame = webrtc::VideoFrame::Builder()
+                                        .set_video_frame_buffer(unreadable)
+                                        .set_timestamp_us(50'000)
+                                        .set_rtp_timestamp(4500)
+                                        .build();
+    EXPECT_EQ(enc.Encode(lost_frame, nullptr), WEBRTC_VIDEO_CODEC_OK);
+    EXPECT_TRUE(enc.GetRuntimeDiagnostics().hardware);
+    EXPECT_FALSE(enc.hardware_disqualified());
+    EXPECT_EQ(MfH264Encoder::IsHardwareEncoderAllowedForProcess(),
+              hw_allowed_before);
+
+    auto healthy_i420 = webrtc::I420Buffer::Create(640, 360);
+    webrtc::I420Buffer::SetBlack(healthy_i420.get());
+    webrtc::VideoFrame healthy_frame = webrtc::VideoFrame::Builder()
+                                           .set_video_frame_buffer(healthy_i420)
+                                           .set_timestamp_us(100'000)
+                                           .set_rtp_timestamp(9000)
+                                           .build();
+    EXPECT_EQ(enc.Encode(healthy_frame, nullptr), WEBRTC_VIDEO_CODEC_OK);
+    EXPECT_GT(cb.frames.load(), 0);
+    EXPECT_TRUE(enc.GetRuntimeDiagnostics().hardware);
+    EXPECT_FALSE(enc.hardware_disqualified());
+    EXPECT_EQ(MfH264Encoder::IsHardwareEncoderAllowedForProcess(),
+              hw_allowed_before);
+    EXPECT_EQ(enc.Release(), WEBRTC_VIDEO_CODEC_OK);
+  }
+
+  // Subcase B: D3D-bound async MFT emits MEError after first GPU frame ->
+  // drains/recovers to non-D3D11 HW MFT and encodes subsequent frame without
+  // blacklisting process HW.
+  {
+    auto buf = webrtc::make_ref_counted<TestD3D11TextureBuffer>(
+        device, ctx, tex, 640, 360, 0);
+    MockH264Transform::Config async_err_cfg{};
+    async_err_cfg.async = true;
+    async_err_cfg.emit_me_error_after_first_input = true;
+    async_err_cfg.next_event_error_hr = DXGI_ERROR_DEVICE_RESET;
+    Microsoft::WRL::ComPtr<MockH264Transform> mft_init;
+    mft_init.Attach(new MockH264Transform({}));
+    Microsoft::WRL::ComPtr<MockH264Transform> mft_err;
+    mft_err.Attach(new MockH264Transform(async_err_cfg));
+    Microsoft::WRL::ComPtr<MockH264Transform> mft_recovered;
+    mft_recovered.Attach(new MockH264Transform({}));
+
+    int act = 0;
+    auto hooks = std::make_shared<MfH264Encoder::TestHooks>();
+    hooks->activate_transform =
+        [&](bool hardware, Microsoft::WRL::ComPtr<IMFTransform>* out) {
+          if (!hardware) return false;
+          ++act;
+          *out = act == 1 ? mft_init : (act == 2 ? mft_err : mft_recovered);
+          return true;
+        };
+    const bool hw_allowed_before =
+        MfH264Encoder::IsHardwareEncoderAllowedForProcess();
+    MfH264Encoder enc(true, "async-me-error-recovery");
+    enc.SetTestHooksForTest(hooks);
+    RecordingCallback cb;
+    webrtc::VideoCodec codec = MakeTestH264Codec(640, 360);
+    ASSERT_EQ(enc.RegisterEncodeCompleteCallback(&cb), WEBRTC_VIDEO_CODEC_OK);
+    ASSERT_EQ(enc.InitEncode(
+                  &codec,
+                  webrtc::VideoEncoder::Settings(
+                      webrtc::VideoEncoder::Capabilities(false), 2, 1200)),
+              WEBRTC_VIDEO_CODEC_OK);
+
+    webrtc::VideoFrame f1 = webrtc::VideoFrame::Builder()
+                                .set_video_frame_buffer(buf)
+                                .set_timestamp_us(50'000)
+                                .set_rtp_timestamp(4500)
+                                .build();
+    EXPECT_EQ(enc.Encode(f1, nullptr), WEBRTC_VIDEO_CODEC_OK);
+    EXPECT_TRUE(enc.GetRuntimeDiagnostics().hardware);
+    EXPECT_FALSE(enc.hardware_disqualified());
+    EXPECT_EQ(MfH264Encoder::IsHardwareEncoderAllowedForProcess(),
+              hw_allowed_before);
+
+    auto cpu_i420 = webrtc::I420Buffer::Create(640, 360);
+    webrtc::I420Buffer::SetBlack(cpu_i420.get());
+    webrtc::VideoFrame f2 = webrtc::VideoFrame::Builder()
+                                .set_video_frame_buffer(cpu_i420)
+                                .set_timestamp_us(100'000)
+                                .set_rtp_timestamp(9000)
+                                .build();
+    EXPECT_EQ(enc.Encode(f2, nullptr), WEBRTC_VIDEO_CODEC_OK);
+    EXPECT_GT(cb.frames.load(), 0);
+    EXPECT_TRUE(enc.GetRuntimeDiagnostics().hardware);
+    EXPECT_FALSE(enc.hardware_disqualified());
+    EXPECT_EQ(MfH264Encoder::IsHardwareEncoderAllowedForProcess(),
+              hw_allowed_before);
+    EXPECT_EQ(enc.Release(), WEBRTC_VIDEO_CODEC_OK);
+  }
+
+  // Subcase C: D3D-bound HW MFT rejects system-memory I420 sample after GDI /
+  // privacy-shield transition -> rebinds non-D3D11 HW MFT and encodes the I420
+  // frame without blacklisting process hardware; also confirms SET_D3D_MANAGER
+  // rejection keeps hardware active.
+  {
+    auto buf = webrtc::make_ref_counted<TestD3D11TextureBuffer>(
+        device, ctx, tex, 640, 360, 0);
+    MockH264Transform::Config cpu_reject_cfg{};
+    cpu_reject_cfg.cpu_process_input_hr = MF_E_INVALIDMEDIATYPE;
+    Microsoft::WRL::ComPtr<MockH264Transform> mft_init;
+    mft_init.Attach(new MockH264Transform({}));
+    Microsoft::WRL::ComPtr<MockH264Transform> mft_d3d;
+    mft_d3d.Attach(new MockH264Transform(cpu_reject_cfg));
+    Microsoft::WRL::ComPtr<MockH264Transform> mft_rebound_cpu;
+    mft_rebound_cpu.Attach(new MockH264Transform({}));
+
+    int act = 0;
+    auto hooks = std::make_shared<MfH264Encoder::TestHooks>();
+    hooks->activate_transform =
+        [&](bool hardware, Microsoft::WRL::ComPtr<IMFTransform>* out) {
+          if (!hardware) return false;
+          ++act;
+          *out = act == 1 ? mft_init : (act == 2 ? mft_d3d : mft_rebound_cpu);
+          return true;
+        };
+    const bool hw_allowed_before =
+        MfH264Encoder::IsHardwareEncoderAllowedForProcess();
+    MfH264Encoder enc(true, "cpu-sample-after-d3d-bind");
+    enc.SetTestHooksForTest(hooks);
+    RecordingCallback cb;
+    webrtc::VideoCodec codec = MakeTestH264Codec(640, 360);
+    ASSERT_EQ(enc.RegisterEncodeCompleteCallback(&cb), WEBRTC_VIDEO_CODEC_OK);
+    ASSERT_EQ(enc.InitEncode(
+                  &codec,
+                  webrtc::VideoEncoder::Settings(
+                      webrtc::VideoEncoder::Capabilities(false), 2, 1200)),
+              WEBRTC_VIDEO_CODEC_OK);
+
+    // First frame binds D3D11 zero-copy cleanly.
+    webrtc::VideoFrame f1 = webrtc::VideoFrame::Builder()
+                                .set_video_frame_buffer(buf)
+                                .set_timestamp_us(50'000)
+                                .set_rtp_timestamp(4500)
+                                .build();
+    ASSERT_EQ(enc.Encode(f1, nullptr), WEBRTC_VIDEO_CODEC_OK);
+    EXPECT_TRUE(enc.d3d11_zero_copy_active());
+
+    // Second frame switches to CPU I420 (e.g. GDI fallback / privacy shield);
+    // mft_d3d rejects CPU sample, encoder rebinds mft_rebound_cpu and encodes.
+    auto shield_i420 = webrtc::I420Buffer::Create(640, 360);
+    webrtc::I420Buffer::SetBlack(shield_i420.get());
+    webrtc::VideoFrame f2 = webrtc::VideoFrame::Builder()
+                                .set_video_frame_buffer(shield_i420)
+                                .set_timestamp_us(100'000)
+                                .set_rtp_timestamp(9000)
+                                .build();
+    ASSERT_EQ(enc.Encode(f2, nullptr), WEBRTC_VIDEO_CODEC_OK);
+    EXPECT_GE(cb.frames.load(), 2);
+    EXPECT_TRUE(enc.GetRuntimeDiagnostics().hardware);
+    EXPECT_FALSE(enc.d3d11_zero_copy_active());
+    EXPECT_FALSE(enc.hardware_disqualified());
+    EXPECT_EQ(MfH264Encoder::IsHardwareEncoderAllowedForProcess(),
+              hw_allowed_before);
+    EXPECT_EQ(enc.Release(), WEBRTC_VIDEO_CODEC_OK);
+  }
+
+  // Subcase D: Hardware MFT rejects MFT_MESSAGE_SET_D3D_MANAGER -> old transform
+  // is drained/released before dropping manager, rebinds CPU-mode HW MFT
+  // without disqualifying process hardware, and encodes the frame cleanly.
+  {
+    auto buf = webrtc::make_ref_counted<TestD3D11TextureBuffer>(
+        device, ctx, tex, 640, 360, 0);
+    MockH264Transform::Config reject_mgr_cfg{};
+    reject_mgr_cfg.set_d3d_manager_hr = E_FAIL;
+    Microsoft::WRL::ComPtr<MockH264Transform> mft_init;
+    mft_init.Attach(new MockH264Transform({}));
+    Microsoft::WRL::ComPtr<MockH264Transform> mft_d3d_reject;
+    mft_d3d_reject.Attach(new MockH264Transform(reject_mgr_cfg));
+    Microsoft::WRL::ComPtr<MockH264Transform> mft_cpu_hw;
+    mft_cpu_hw.Attach(new MockH264Transform({}));
+
+    int act = 0;
+    auto hooks = std::make_shared<MfH264Encoder::TestHooks>();
+    hooks->activate_transform =
+        [&](bool hardware, Microsoft::WRL::ComPtr<IMFTransform>* out) {
+          if (!hardware) return false;
+          ++act;
+          *out = act == 1 ? mft_init : (act == 2 ? mft_d3d_reject : mft_cpu_hw);
+          return true;
+        };
+    const bool hw_allowed_before =
+        MfH264Encoder::IsHardwareEncoderAllowedForProcess();
+    MfH264Encoder enc(true, "reject-d3d-mgr-keep-hw");
+    enc.SetTestHooksForTest(hooks);
+    RecordingCallback cb;
+    webrtc::VideoCodec codec = MakeTestH264Codec(640, 360);
+    ASSERT_EQ(enc.RegisterEncodeCompleteCallback(&cb), WEBRTC_VIDEO_CODEC_OK);
+    ASSERT_EQ(enc.InitEncode(
+                  &codec,
+                  webrtc::VideoEncoder::Settings(
+                      webrtc::VideoEncoder::Capabilities(false), 2, 1200)),
+              WEBRTC_VIDEO_CODEC_OK);
+
+    webrtc::VideoFrame f1 = webrtc::VideoFrame::Builder()
+                                .set_video_frame_buffer(buf)
+                                .set_timestamp_us(50'000)
+                                .set_rtp_timestamp(4500)
+                                .build();
+    ASSERT_EQ(enc.Encode(f1, nullptr), WEBRTC_VIDEO_CODEC_OK);
+    EXPECT_TRUE(mft_init->drained_before_destruction());
+    EXPECT_EQ(mft_d3d_reject->set_d3d_manager_calls(), 1);
+    EXPECT_EQ(mft_cpu_hw->cpu_inputs(), 1);
+    EXPECT_GT(cb.frames.load(), 0);
+    EXPECT_TRUE(enc.GetRuntimeDiagnostics().hardware);
+    EXPECT_FALSE(enc.d3d11_zero_copy_active());
+    EXPECT_FALSE(enc.hardware_disqualified());
+    EXPECT_EQ(MfH264Encoder::IsHardwareEncoderAllowedForProcess(),
+              hw_allowed_before);
+    EXPECT_EQ(enc.Release(), WEBRTC_VIDEO_CODEC_OK);
+  }
 }
 
 }  // namespace

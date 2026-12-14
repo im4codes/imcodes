@@ -2,10 +2,31 @@
 #define IMCODES_REMOTE_DESKTOP_D3D11_FRAME_BUFFER_H_
 
 #include <d3d11.h>
+#include <d3d11_4.h>
 
 #include "api/video/video_frame_buffer.h"
 
 namespace imcodes::rd {
+
+// Queries `ID3D11Multithread` on the immediate `ID3D11DeviceContext` (the
+// Microsoft-documented target), enables multithread protection, and confirms
+// via `GetMultithreadProtected()` that protection is active. Callers must not
+// share `context` across capture/readback/encode threads unless this returns
+// true.
+inline bool EnsureD3D11MultithreadProtected(
+    ID3D11DeviceContext* context) noexcept {
+  if (!context) return false;
+  ID3D11Multithread* multithread = nullptr;
+  if (FAILED(context->QueryInterface(__uuidof(ID3D11Multithread),
+                                     reinterpret_cast<void**>(&multithread))) ||
+      !multithread) {
+    return false;
+  }
+  multithread->SetMultithreadProtected(TRUE);
+  const bool enabled = (multithread->GetMultithreadProtected() == TRUE);
+  multithread->Release();
+  return enabled;
+}
 
 // Exact non-RTTI identifier returned by `storage_representation()` so
 // downstream sinks (e.g. MfH264Encoder) never cast arbitrary `Type::kNative`

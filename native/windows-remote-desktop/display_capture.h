@@ -275,6 +275,38 @@ class DxgiDesktopSource : public webrtc::VideoTrackSource {
     BroadcastFrame(buffer);
   }
 
+  static bool EnableMultithreadProtectionForContext(
+      ID3D11DeviceContext* context) noexcept {
+    return EnsureD3D11MultithreadProtected(context);
+  }
+  void SetDuplicationStateForTest(
+      Microsoft::WRL::ComPtr<ID3D11Device> device,
+      Microsoft::WRL::ComPtr<ID3D11DeviceContext> context,
+      Microsoft::WRL::ComPtr<IDXGIOutputDuplication> duplication,
+      bool refresh_multithread_from_context = true) {
+    device_ = std::move(device);
+    context_ = std::move(context);
+    duplication_ = std::move(duplication);
+    duplication_multithread_protected_ =
+        refresh_multithread_from_context
+            ? EnsureD3D11MultithreadProtected(context_.Get())
+            : false;
+  }
+  bool CaptureOneForTest(
+      CaptureWaitPolicy wait_policy = CaptureWaitPolicy::kReuseLastFrame) {
+    last_capture_waited_ = false;
+    last_capture_saturated_ = false;
+    return CaptureOne(wait_policy);
+  }
+  bool last_capture_saturated() const { return last_capture_saturated_; }
+  bool duplication_multithread_protected() const {
+    return duplication_multithread_protected_;
+  }
+  size_t TexturePoolInUseCountForTest() const {
+    return texture_pool_ ? texture_pool_->ActiveInUseCount() : 0;
+  }
+  void ReleaseLastFrameForTest() { last_frame_ = nullptr; }
+
   bool is_screencast() const override { return true; }
 
  private:
@@ -339,7 +371,9 @@ class DxgiDesktopSource : public webrtc::VideoTrackSource {
   int gdi_dxgi_probe_ticks_remaining_ = 0;
   bool gdi_active_ = false;
   bool last_capture_waited_ = false;
+  bool last_capture_saturated_ = false;
   bool has_dxgi_desktop_frame_ = false;
+  bool duplication_multithread_protected_ = false;
 
   Microsoft::WRL::ComPtr<ID3D11Device> device_;
   Microsoft::WRL::ComPtr<ID3D11DeviceContext> context_;

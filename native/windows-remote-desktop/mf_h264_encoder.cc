@@ -1,8 +1,10 @@
 #include "third_party/imcodes_remote_desktop/mf_h264_encoder.h"
 
+#include <Windows.h>
 #include <codecapi.h>
 #include <d3d11_4.h>
 #include <mferror.h>
+#include <mfobjects.h>
 
 #include <algorithm>
 #include <atomic>
@@ -156,6 +158,21 @@ VARIANT BoolVariant(bool value) {
 constexpr GUID kNv12SampleLeaseGuid = {
     0x4b2e3c9a, 0x7e1d, 0x4d4b,
     {0x9c, 0x1b, 0x2e, 0x57, 0xa6, 0xd4, 0x18, 0x01}};
+// {4B2E3C9A-7E1D-4D4B-9C1B-2E57A6D41802}
+constexpr GUID kNv12BufferLeaseGuid = {
+    0x4b2e3c9a, 0x7e1d, 0x4d4b,
+    {0x9c, 0x1b, 0x2e, 0x57, 0xa6, 0xd4, 0x18, 0x02}};
+
+bool IsDeviceRemovedError(HRESULT hr) {
+  if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET ||
+      hr == DXGI_ERROR_DEVICE_HUNG) {
+    return true;
+  }
+#ifdef MF_E_DXGI_DEVICE_NOT_FOUND
+  if (hr == MF_E_DXGI_DEVICE_NOT_FOUND) return true;
+#endif
+  return false;
+}
 
 #ifndef D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_16_235
 #define D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_16_235 1
@@ -207,19 +224,19 @@ class Nv12GpuPool final
                 generation_};
       }
     }
-    ComPtr<ID3D11Texture2D> texture;
-    ComPtr<ID3D11VideoProcessorOutputView> output_view;
-    if (!CreateSlotResources(device, video_device, vp_enum, even_width,
-                             even_height, &texture, &output_view)) {
-      return {};
-    }
     if (slots_.size() < kMaxSlots) {
+      ComPtr<ID3D11Texture2D> texture;
+      ComPtr<ID3D11VideoProcessorOutputView> output_view;
+      if (!CreateSlotResources(device, video_device, vp_enum, even_width,
+                               even_height, &texture, &output_view)) {
+        return {};
+      }
       slots_.push_back({texture, output_view, true});
       return {std::move(texture), std::move(output_view), slots_.size() - 1,
               generation_};
     }
-    return {std::move(texture), std::move(output_view), kUnpooledSlot,
-            generation_};
+    // Strictly bounded at kMaxSlots; caller falls back cleanly when saturated.
+    return {};
   }
 
   void ReleaseSlot(size_t slot_index, uint64_t generation) {
@@ -227,6 +244,20 @@ class Nv12GpuPool final
     std::lock_guard<std::mutex> lock(mutex_);
     if (generation != generation_ || slot_index >= slots_.size()) return;
     slots_[slot_index].in_use = false;
+  }
+
+  size_t ActiveInUseCount() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    size_t count = 0;
+    for (const auto& slot : slots_) {
+      if (slot.in_use) ++count;
+    }
+    return count;
+  }
+
+  size_t PoolSize() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return slots_.size();
   }
 
  private:
@@ -272,7 +303,7 @@ class Nv12GpuPool final
     return true;
   }
 
-  std::mutex mutex_;
+  mutable std::mutex mutex_;
   ComPtr<ID3D11Device> device_;
   int width_ = 0;
   int height_ = 0;
@@ -622,8 +653,26 @@ int32_t MfH264Encoder::Encode(
     const bool pumped = PumpAsyncEvents(1, false);
     const int drained = pumped ? DrainOutput() : WEBRTC_VIDEO_CODEC_ERROR;
     performance_.output_pump_us += SteadyNowUs() - output_start_us;
-    if (!pumped || drained != WEBRTC_VIDEO_CODEC_OK)
-      return WEBRTC_VIDEO_CODEC_ERROR;
+    if (!pumped || drained != WEBRTC_VIDEO_CODEC_OK) {
+      if (d3d11_zero_copy_active_) {
+        const HRESULT err_hr =
+            !pumped ? last_async_error_hr_ : last_output_error_hr_;
+        const bool device_lost =
+            IsDeviceRemovedError(err_hr) ||
+            (d3d_device_ && FAILED(d3d_device_->GetDeviceRemovedReason()));
+        if (!RecoverFromD3D11FailureLocked(
+                device_lost, "async/drain error while D3D11 bound",
+                /*permanently_disable_d3d11=*/!device_lost)) {
+          return WEBRTC_VIDEO_CODEC_ERROR;
+        }
+      } else if (hardware_) {
+        if (!FallbackToSoftware("async/drain failed")) {
+          return WEBRTC_VIDEO_CODEC_ERROR;
+        }
+      } else {
+        return WEBRTC_VIDEO_CODEC_ERROR;
+      }
+    }
   }
   const bool hardware_output_overdue =
       hardware_ && first_hardware_input_at_ms_ > 0 &&
@@ -661,6 +710,7 @@ int32_t MfH264Encoder::Encode(
   }
 
   bool used_d3d11_zero_copy = false;
+  webrtc::scoped_refptr<webrtc::I420BufferInterface> cached_cpu_i420;
   const int64_t conversion_start_us = SteadyNowUs();
   if (d3d11_native && d3d11_native->rotation_degrees() == 0 &&
       EnsureD3D11PipelineForFrameLocked(*d3d11_native)) {
@@ -670,31 +720,38 @@ int32_t MfH264Encoder::Encode(
                                 &device_lost)) {
       used_d3d11_zero_copy = true;
     } else {
-      ResetD3D11PipelineLocked();
-      if (!device_lost) d3d11_zero_copy_disqualified_ = true;
-      if (!RebindHardwareWithoutD3D11Locked() &&
-          !FallbackToSoftware("hardware MFT failed after D3D11 conversion")) {
-        return WEBRTC_VIDEO_CODEC_ERROR;
+      const bool pool_saturated =
+          !device_lost && nv12_gpu_pool_ &&
+          nv12_gpu_pool_->ActiveInUseCount() >= Nv12GpuPool::kMaxSlots;
+      if (device_lost || !pool_saturated) {
+        if (!RecoverFromD3D11FailureLocked(
+                device_lost, "hardware MFT failed after D3D11 conversion",
+                /*permanently_disable_d3d11=*/!device_lost)) {
+          performance_.conversion_us += SteadyNowUs() - conversion_start_us;
+          return WEBRTC_VIDEO_CODEC_ERROR;
+        }
       }
       requested_keyframe = true;
       RequestKeyFrame();
     }
   }
   if (!used_d3d11_zero_copy) {
-    const auto i420 = buffer->ToI420();
-    if (!i420) {
+    cached_cpu_i420 = buffer->ToI420();
+    if (!cached_cpu_i420) {
       performance_.conversion_us += SteadyNowUs() - conversion_start_us;
       // If a transient GPU device reset prevented lazy readback of a native
       // frame, drop cleanly rather than terminating the codec or blacklisting HW.
       return d3d11_native ? WEBRTC_VIDEO_CODEC_OK
                           : WEBRTC_VIDEO_CODEC_ERR_PARAMETER;
     }
-    if (i420->width() != source_width_ || i420->height() != source_height_) {
+    if (cached_cpu_i420->width() != source_width_ ||
+        cached_cpu_i420->height() != source_height_) {
       performance_.conversion_us += SteadyNowUs() - conversion_start_us;
       return WEBRTC_VIDEO_CODEC_ERR_PARAMETER;
     }
-    const bool converted = ConvertFrame(*i420, sample_time, sample_duration,
-                                        sample.ReleaseAndGetAddressOf());
+    const bool converted =
+        ConvertFrame(*cached_cpu_i420, sample_time, sample_duration,
+                     sample.ReleaseAndGetAddressOf());
     if (!converted) {
       performance_.conversion_us += SteadyNowUs() - conversion_start_us;
       return WEBRTC_VIDEO_CODEC_ERROR;
@@ -711,25 +768,39 @@ int32_t MfH264Encoder::Encode(
     return ready;
   };
   if (async_ && !wait_for_async_input(20)) {
-    if (!hardware_ || pending_.empty() ||
-        !HardwareEncoderShouldFallback(
-            pending_.size(), ++hardware_stall_polls_,
-            kMaxEncoderQueueFrames)) {
-      return WEBRTC_VIDEO_CODEC_OK;
-    }
-    if (!FallbackToSoftware("stopped granting input"))
-      return WEBRTC_VIDEO_CODEC_ERROR;
-    if (used_d3d11_zero_copy) {
-      const auto fallback_i420 = buffer->ToI420();
-      if (!fallback_i420 ||
-          !ConvertFrame(*fallback_i420, sample_time, sample_duration,
+    if (d3d11_zero_copy_active_ || used_d3d11_zero_copy) {
+      const bool device_lost =
+          IsDeviceRemovedError(last_async_error_hr_) ||
+          (d3d_device_ && FAILED(d3d_device_->GetDeviceRemovedReason()));
+      if (!RecoverFromD3D11FailureLocked(
+              device_lost, "D3D11-bound MFT stopped granting input",
+              /*permanently_disable_d3d11=*/!device_lost)) {
+        return WEBRTC_VIDEO_CODEC_ERROR;
+      }
+      if (used_d3d11_zero_copy) {
+        cached_cpu_i420 = buffer->ToI420();
+        used_d3d11_zero_copy = false;
+      }
+      if (!cached_cpu_i420) return WEBRTC_VIDEO_CODEC_OK;
+      if (!ConvertFrame(*cached_cpu_i420, sample_time, sample_duration,
                         sample.ReleaseAndGetAddressOf())) {
         return WEBRTC_VIDEO_CODEC_ERROR;
       }
-      used_d3d11_zero_copy = false;
+      requested_keyframe = true;
+      RequestKeyFrame();
+      if (async_ && !wait_for_async_input(20)) return WEBRTC_VIDEO_CODEC_OK;
+    } else {
+      if (!hardware_ || pending_.empty() ||
+          !HardwareEncoderShouldFallback(
+              pending_.size(), ++hardware_stall_polls_,
+              kMaxEncoderQueueFrames)) {
+        return WEBRTC_VIDEO_CODEC_OK;
+      }
+      if (!FallbackToSoftware("stopped granting input"))
+        return WEBRTC_VIDEO_CODEC_ERROR;
+      requested_keyframe = true;
+      RequestKeyFrame();
     }
-    requested_keyframe = true;
-    RequestKeyFrame();
   }
   const auto process_input = [this, &sample]() {
     const int64_t process_start_us = SteadyNowUs();
@@ -750,39 +821,52 @@ int32_t MfH264Encoder::Encode(
       hr = process_input();
     }
   }
-  if (FAILED(hr) && used_d3d11_zero_copy && hardware_) {
-    // Fall back from D3D11 zero-copy to hardware MFT + CPU NV12 first without
-    // poisoning hardware encoding for the process.
-    ResetD3D11PipelineLocked();
-    d3d11_zero_copy_disqualified_ = true;
-    const auto fallback_i420 = buffer->ToI420();
-    if (RebindHardwareWithoutD3D11Locked() && fallback_i420 &&
-        fallback_i420->width() == source_width_ &&
-        fallback_i420->height() == source_height_ &&
-        ConvertFrame(*fallback_i420, sample_time, sample_duration,
-                     sample.ReleaseAndGetAddressOf())) {
-      used_d3d11_zero_copy = false;
-      requested_keyframe = true;
-      RequestKeyFrame();
-      if (async_) {
-        if (!wait_for_async_input(20)) return WEBRTC_VIDEO_CODEC_ERROR;
-        --async_input_requests_;
-      }
-      hr = process_input();
+  if (FAILED(hr) && (used_d3d11_zero_copy || d3d11_zero_copy_active_)) {
+    // Fall back from D3D11 zero-copy (including post-GPU CPU/GDI/shield
+    // samples or DEVICE_REMOVED) to CPU-mode hardware MFT first, or software
+    // fallback if hardware rebind fails, without globally disqualifying HW.
+    const bool device_lost =
+        IsDeviceRemovedError(hr) ||
+        (d3d_device_ && FAILED(d3d_device_->GetDeviceRemovedReason()));
+    if (!cached_cpu_i420) {
+      cached_cpu_i420 = buffer->ToI420();
     }
+    if (!RecoverFromD3D11FailureLocked(
+            device_lost, "ProcessInput failed while D3D11 bound",
+            /*permanently_disable_d3d11=*/!device_lost)) {
+      return WEBRTC_VIDEO_CODEC_ERROR;
+    }
+    if (!cached_cpu_i420) {
+      // Unreadable removed-device native frame: encoder is cleanly recovered
+      // for the next healthy frame without blacklisting process hardware.
+      PublishDiagnostics();
+      return WEBRTC_VIDEO_CODEC_OK;
+    }
+    if (cached_cpu_i420->width() != source_width_ ||
+        cached_cpu_i420->height() != source_height_ ||
+        !ConvertFrame(*cached_cpu_i420, sample_time, sample_duration,
+                      sample.ReleaseAndGetAddressOf())) {
+      return WEBRTC_VIDEO_CODEC_ERROR;
+    }
+    used_d3d11_zero_copy = false;
+    requested_keyframe = true;
+    RequestKeyFrame();
+    if (async_) {
+      if (!wait_for_async_input(20)) return WEBRTC_VIDEO_CODEC_ERROR;
+      --async_input_requests_;
+    }
+    hr = process_input();
   }
   if (FAILED(hr) && hardware_) {
     if (!FallbackToSoftware("ProcessInput failed"))
       return WEBRTC_VIDEO_CODEC_ERROR;
-    if (used_d3d11_zero_copy) {
-      const auto fallback_i420 = buffer->ToI420();
-      if (!fallback_i420 ||
-          !ConvertFrame(*fallback_i420, sample_time, sample_duration,
-                        sample.ReleaseAndGetAddressOf())) {
-        return WEBRTC_VIDEO_CODEC_ERROR;
-      }
-      used_d3d11_zero_copy = false;
+    if (!cached_cpu_i420) cached_cpu_i420 = buffer->ToI420();
+    if (!cached_cpu_i420 ||
+        !ConvertFrame(*cached_cpu_i420, sample_time, sample_duration,
+                      sample.ReleaseAndGetAddressOf())) {
+      return WEBRTC_VIDEO_CODEC_ERROR;
     }
+    used_d3d11_zero_copy = false;
     requested_keyframe = true;
     RequestKeyFrame();
     if (async_) {
@@ -811,6 +895,20 @@ int32_t MfH264Encoder::Encode(
   const bool pumped = !async_ || PumpAsyncEvents(5, false);
   const int drained = pumped ? DrainOutput() : WEBRTC_VIDEO_CODEC_ERROR;
   performance_.output_pump_us += SteadyNowUs() - output_start_us;
+  if ((!pumped || drained != WEBRTC_VIDEO_CODEC_OK) &&
+      (used_d3d11_zero_copy || d3d11_zero_copy_active_)) {
+    const HRESULT err_hr =
+        !pumped ? last_async_error_hr_ : last_output_error_hr_;
+    const bool device_lost =
+        IsDeviceRemovedError(err_hr) ||
+        (d3d_device_ && FAILED(d3d_device_->GetDeviceRemovedReason()));
+    if (!RecoverFromD3D11FailureLocked(
+            device_lost, "D3D11 post-input output/async error",
+            /*permanently_disable_d3d11=*/!device_lost)) {
+      return WEBRTC_VIDEO_CODEC_ERROR;
+    }
+    return WEBRTC_VIDEO_CODEC_OK;
+  }
   if (hardware_ && pumped && drained == WEBRTC_VIDEO_CODEC_OK) {
     const int64_t elapsed_us = SteadyNowUs() - encode_start_us;
     consecutive_slow_hardware_frames_ = UpdateHardwareSlowFrameCount(
@@ -860,6 +958,30 @@ bool MfH264Encoder::d3d11_zero_copy_active() const {
   return d3d11_zero_copy_active_;
 }
 
+bool MfH264Encoder::hardware_disqualified() const {
+  std::lock_guard<std::mutex> lock(mutex_);
+  return hardware_disqualified_;
+}
+
+void MfH264Encoder::SetTestHooksForTest(
+    std::shared_ptr<const TestHooks> hooks) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  test_hooks_ = std::move(hooks);
+}
+
+size_t MfH264Encoder::Nv12PoolInUseCountForTest() const {
+  std::lock_guard<std::mutex> lock(mutex_);
+  return nv12_gpu_pool_ ? nv12_gpu_pool_->ActiveInUseCount() : 0;
+}
+
+size_t MfH264Encoder::Nv12PoolCapacityForTest() const {
+  return Nv12GpuPool::kMaxSlots;
+}
+
+bool MfH264Encoder::IsHardwareEncoderAllowedForProcess() {
+  return g_hardware_encoder_allowed.load();
+}
+
 webrtc::VideoEncoder::EncoderInfo MfH264Encoder::GetEncoderInfo() const {
   std::lock_guard<std::mutex> lock(mutex_);
   EncoderInfo info;
@@ -884,27 +1006,38 @@ webrtc::VideoEncoder::EncoderInfo MfH264Encoder::GetEncoderInfo() const {
 
 bool MfH264Encoder::ActivateTransform(bool hardware) {
   mft_d3d11_aware_ = false;
-  MFT_REGISTER_TYPE_INFO input{MFMediaType_Video, MFVideoFormat_NV12};
-  MFT_REGISTER_TYPE_INFO output{MFMediaType_Video, MFVideoFormat_H264};
-  const UINT32 flags = hardware
-      ? MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER
-      : MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_ASYNCMFT |
-            MFT_ENUM_FLAG_LOCALMFT | MFT_ENUM_FLAG_SORTANDFILTER;
-  IMFActivate** activations = nullptr;
-  UINT32 count = 0;
-  if (FAILED(MFTEnumEx(MFT_CATEGORY_VIDEO_ENCODER, flags, &input, &output,
-                       &activations, &count))) {
-    return false;
+  if (test_hooks_ && test_hooks_->activate_transform) {
+    ComPtr<IMFTransform> hooked;
+    if (!test_hooks_->activate_transform(hardware, &hooked) || !hooked) {
+      transform_.Reset();
+      hardware_ = false;
+      return false;
+    }
+    transform_ = std::move(hooked);
+    hardware_ = hardware;
+  } else {
+    MFT_REGISTER_TYPE_INFO input{MFMediaType_Video, MFVideoFormat_NV12};
+    MFT_REGISTER_TYPE_INFO output{MFMediaType_Video, MFVideoFormat_H264};
+    const UINT32 flags = hardware
+        ? MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER
+        : MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_ASYNCMFT |
+              MFT_ENUM_FLAG_LOCALMFT | MFT_ENUM_FLAG_SORTANDFILTER;
+    IMFActivate** activations = nullptr;
+    UINT32 count = 0;
+    if (FAILED(MFTEnumEx(MFT_CATEGORY_VIDEO_ENCODER, flags, &input, &output,
+                         &activations, &count))) {
+      return false;
+    }
+    for (UINT32 index = 0; index < count && !transform_; ++index) {
+      ComPtr<IMFTransform> candidate;
+      if (SUCCEEDED(activations[index]->ActivateObject(IID_PPV_ARGS(&candidate))))
+        transform_ = candidate;
+    }
+    for (UINT32 index = 0; index < count; ++index) activations[index]->Release();
+    CoTaskMemFree(activations);
+    hardware_ = hardware && transform_;
+    if (!transform_) return false;
   }
-  for (UINT32 index = 0; index < count && !transform_; ++index) {
-    ComPtr<IMFTransform> candidate;
-    if (SUCCEEDED(activations[index]->ActivateObject(IID_PPV_ARGS(&candidate))))
-      transform_ = candidate;
-  }
-  for (UINT32 index = 0; index < count; ++index) activations[index]->Release();
-  CoTaskMemFree(activations);
-  hardware_ = hardware && transform_;
-  if (!transform_) return false;
   transform_.As(&codec_api_);
   event_generator_.Reset();
   async_ = false;
@@ -921,6 +1054,8 @@ bool MfH264Encoder::ActivateTransform(bool hardware) {
           FAILED(transform_.As(&event_generator_)) || !event_generator_) {
         transform_.Reset();
         codec_api_.Reset();
+        event_generator_.Reset();
+        async_ = false;
         hardware_ = false;
         return false;
       }
@@ -933,6 +1068,42 @@ bool MfH264Encoder::ActivateTransform(bool hardware) {
     }
   }
   return true;
+}
+
+void MfH264Encoder::ReleaseTransformLocked(bool drain_output) {
+  if (transform_) {
+    transform_->ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
+    if (drain_output) {
+      transform_->ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0);
+      if (async_)
+        DrainAsyncTransform(500);
+      else
+        DrainOutput();
+    } else {
+      transform_->ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
+    }
+    if (transform_) {
+      transform_->ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING, 0);
+    }
+  }
+  pending_.clear();
+  codec_api_.Reset();
+  event_generator_.Reset();
+  transform_.Reset();
+  async_ = false;
+  mft_d3d11_aware_ = false;
+  async_input_requests_ = 0;
+  async_output_events_ = 0;
+  hardware_stall_polls_ = 0;
+  hardware_encode_attempts_without_output_ = 0;
+  hardware_inputs_without_output_ = 0;
+  hardware_output_stream_changes_ = 0;
+  first_hardware_input_at_ms_ = 0;
+  async_drain_complete_ = false;
+  last_async_error_hr_ = S_OK;
+  last_output_error_hr_ = S_OK;
+  initialized_ = false;
+  d3d11_zero_copy_active_ = false;
 }
 
 void MfH264Encoder::ResetD3D11PipelineLocked() {
@@ -975,14 +1146,13 @@ bool MfH264Encoder::EnsureVideoProcessorForDeviceLocked(
   d3d_vp_enum_.Reset();
   if (d3d_device_.Get() != device || d3d_context_.Get() != context ||
       !d3d_video_device_ || !d3d_video_context_) {
+    if (FAILED(device->GetDeviceRemovedReason()) ||
+        !EnsureD3D11MultithreadProtected(context)) {
+      return false;
+    }
     d3d_video_context_.Reset();
     d3d_video_device_.Reset();
     nv12_gpu_pool_.reset();
-    ComPtr<ID3D11Multithread> multithread;
-    if (SUCCEEDED(device->QueryInterface(IID_PPV_ARGS(&multithread))) &&
-        multithread) {
-      multithread->SetMultithreadProtected(TRUE);
-    }
     if (FAILED(device->QueryInterface(IID_PPV_ARGS(&d3d_video_device_))) ||
         !d3d_video_device_ ||
         FAILED(context->QueryInterface(IID_PPV_ARGS(&d3d_video_context_))) ||
@@ -993,6 +1163,9 @@ bool MfH264Encoder::EnsureVideoProcessorForDeviceLocked(
     }
     d3d_device_ = device;
     d3d_context_ = context;
+  } else if (FAILED(device->GetDeviceRemovedReason()) ||
+             !EnsureD3D11MultithreadProtected(context)) {
+    return false;
   }
 
   D3D11_VIDEO_PROCESSOR_CONTENT_DESC content_desc{};
@@ -1077,6 +1250,15 @@ bool MfH264Encoder::BindD3D11PipelineLocked(ID3D11Device* device,
                                            source_height)) {
     return false;
   }
+
+  // Drain and release any previously bound transform BEFORE resetting or
+  // replacing IMFDXGIDeviceManager so active MFT handles are never invalidated
+  // mid-flight (https://learn.microsoft.com/en-us/windows/win32/api/mfobjects/nf-mfobjects-imfdxgidevicemanager-resetdevice).
+  if (reactivate_transform) {
+    ReleaseTransformLocked(/*drain_output=*/true);
+    dxgi_device_manager_.Reset();
+    d3d_reset_token_ = 0;
+  }
   if (!dxgi_device_manager_) {
     if (FAILED(MFCreateDXGIDeviceManager(&d3d_reset_token_,
                                          &dxgi_device_manager_)) ||
@@ -1085,34 +1267,17 @@ bool MfH264Encoder::BindD3D11PipelineLocked(ID3D11Device* device,
       d3d_reset_token_ = 0;
       return false;
     }
-  }
-  if (FAILED(dxgi_device_manager_->ResetDevice(device, d3d_reset_token_))) {
-    return false;
+    if (FAILED(dxgi_device_manager_->ResetDevice(device, d3d_reset_token_))) {
+      dxgi_device_manager_.Reset();
+      d3d_reset_token_ = 0;
+      return false;
+    }
   }
 
   if (reactivate_transform) {
-    if (transform_) {
-      transform_->ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
-      transform_->ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0);
-      if (async_)
-        DrainAsyncTransform(500);
-      else
-        DrainOutput();
-      transform_->ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING, 0);
-    }
-    pending_.clear();
-    codec_api_.Reset();
-    event_generator_.Reset();
-    transform_.Reset();
-    async_input_requests_ = 0;
-    async_output_events_ = 0;
-    hardware_stall_polls_ = 0;
-    hardware_encode_attempts_without_output_ = 0;
-    hardware_inputs_without_output_ = 0;
-    hardware_output_stream_changes_ = 0;
-    first_hardware_input_at_ms_ = 0;
-    async_drain_complete_ = false;
     if (!ActivateTransform(true) || !mft_d3d11_aware_) {
+      ReleaseTransformLocked(/*drain_output=*/false);
+      ResetD3D11PipelineLocked();
       return false;
     }
     force_keyframe_ = true;
@@ -1124,40 +1289,48 @@ bool MfH264Encoder::BindD3D11PipelineLocked(ID3D11Device* device,
       MFT_MESSAGE_SET_D3D_MANAGER,
       reinterpret_cast<ULONG_PTR>(dxgi_device_manager_.Get()));
   if (FAILED(set_mgr_hr) || !ConfigureTransform()) {
+    ReleaseTransformLocked(/*drain_output=*/false);
+    ResetD3D11PipelineLocked();
     return false;
   }
+  initialized_ = true;
   d3d11_zero_copy_active_ = true;
   return true;
 }
 
 bool MfH264Encoder::RebindHardwareWithoutD3D11Locked() {
-  if (!hardware_ && !prefer_hardware_) return false;
-  if (transform_) {
-    transform_->ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
-    transform_->ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
-    transform_->ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING, 0);
-  }
-  pending_.clear();
-  codec_api_.Reset();
-  event_generator_.Reset();
-  transform_.Reset();
-  async_input_requests_ = 0;
-  async_output_events_ = 0;
-  hardware_stall_polls_ = 0;
-  hardware_encode_attempts_without_output_ = 0;
-  hardware_inputs_without_output_ = 0;
-  hardware_output_stream_changes_ = 0;
-  first_hardware_input_at_ms_ = 0;
-  async_drain_complete_ = false;
-  d3d11_zero_copy_active_ = false;
-  if (!ActivateTransform(true) || !ConfigureTransform()) {
-    transform_.Reset();
-    codec_api_.Reset();
-    event_generator_.Reset();
+  if (!prefer_hardware_ || hardware_disqualified_) return false;
+  ReleaseTransformLocked(/*drain_output=*/false);
+  if (!video_processor_ && !ConfigureVideoProcessor()) {
     return false;
   }
+  if (!ActivateTransform(true) || !ConfigureTransform()) {
+    ReleaseTransformLocked(/*drain_output=*/false);
+    return false;
+  }
+  initialized_ = true;
   force_keyframe_ = true;
   return true;
+}
+
+bool MfH264Encoder::RecoverFromD3D11FailureLocked(
+    bool device_lost,
+    const char* reason,
+    bool permanently_disable_d3d11) {
+  ReleaseTransformLocked(/*drain_output=*/!device_lost);
+  ResetD3D11PipelineLocked();
+  if (permanently_disable_d3d11) {
+    d3d11_zero_copy_disqualified_ = true;
+  }
+  bool recovered = RebindHardwareWithoutD3D11Locked();
+  if (!recovered) {
+    // Hardware rebind failed after isolating D3D11; switch this encoder cleanly
+    // to software MFT without poisoning hardware encoding for other viewers.
+    recovered = ActivateSoftwareFallbackLocked(reason, /*blacklist_hardware=*/false);
+  }
+  force_keyframe_ = true;
+  PublishDiagnostics();
+  return recovered;
 }
 
 bool MfH264Encoder::EnsureD3D11PipelineForFrameLocked(
@@ -1172,7 +1345,22 @@ bool MfH264Encoder::EnsureD3D11PipelineForFrameLocked(
     return false;
   }
   if (FAILED(frame_device->GetDeviceRemovedReason())) {
-    ResetD3D11PipelineLocked();
+    if (d3d11_zero_copy_active_) {
+      RecoverFromD3D11FailureLocked(/*device_lost=*/true,
+                                    "D3D11 device removed before frame bind",
+                                    /*permanently_disable_d3d11=*/false);
+    } else {
+      ResetD3D11PipelineLocked();
+    }
+    return false;
+  }
+  if (!EnsureD3D11MultithreadProtected(frame_context)) {
+    if (d3d11_zero_copy_active_) {
+      RecoverFromD3D11FailureLocked(
+          /*device_lost=*/false,
+          "D3D11 immediate context missing multithread protection",
+          /*permanently_disable_d3d11=*/false);
+    }
     return false;
   }
   if (d3d11_zero_copy_active_ && d3d_device_.Get() == frame_device) {
@@ -1181,11 +1369,10 @@ bool MfH264Encoder::EnsureD3D11PipelineForFrameLocked(
                                             frame.texture_height())) {
       return true;
     }
-    ResetD3D11PipelineLocked();
-    d3d11_zero_copy_disqualified_ = true;
-    if (!RebindHardwareWithoutD3D11Locked()) {
-      FallbackToSoftware("hardware MFT failed after VideoProcessor error");
-    }
+    const bool device_lost = FAILED(frame_device->GetDeviceRemovedReason());
+    RecoverFromD3D11FailureLocked(device_lost,
+                                  "hardware MFT failed after VideoProcessor error",
+                                  /*permanently_disable_d3d11=*/!device_lost);
     return false;
   }
   if (BindD3D11PipelineLocked(frame_device, frame_context,
@@ -1193,11 +1380,10 @@ bool MfH264Encoder::EnsureD3D11PipelineForFrameLocked(
                               /*reactivate_transform=*/true)) {
     return true;
   }
-  ResetD3D11PipelineLocked();
-  d3d11_zero_copy_disqualified_ = true;
-  if (!RebindHardwareWithoutD3D11Locked()) {
-    FallbackToSoftware("hardware MFT failed after D3D11 manager error");
-  }
+  const bool device_lost = FAILED(frame_device->GetDeviceRemovedReason());
+  RecoverFromD3D11FailureLocked(device_lost,
+                                "hardware MFT failed after D3D11 manager error",
+                                /*permanently_disable_d3d11=*/!device_lost);
   return false;
 }
 
@@ -1226,6 +1412,12 @@ bool MfH264Encoder::ConvertD3D11FrameLocked(
       height_);
   if (!nv12_slot.texture || !nv12_slot.output_view) return false;
 
+  // Bind the pool slot lifetime to a single RAII lease immediately so any
+  // early return cleanly frees the NV12 slot without double-release.
+  ComPtr<IUnknown> lease;
+  lease.Attach(new Nv12SampleLease(nv12_gpu_pool_, nv12_slot.slot_index,
+                                   nv12_slot.generation));
+
   D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC input_view_desc{};
   input_view_desc.FourCC = 0;
   input_view_desc.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
@@ -1235,8 +1427,7 @@ bool MfH264Encoder::ConvertD3D11FrameLocked(
   HRESULT hr = d3d_video_device_->CreateVideoProcessorInputView(
       frame_texture, d3d_vp_enum_.Get(), &input_view_desc, &input_view);
   if (FAILED(hr) || !input_view) {
-    nv12_gpu_pool_->ReleaseSlot(nv12_slot.slot_index, nv12_slot.generation);
-    if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET ||
+    if (IsDeviceRemovedError(hr) ||
         FAILED(frame_device->GetDeviceRemovedReason())) {
       if (device_lost) *device_lost = true;
     }
@@ -1249,8 +1440,7 @@ bool MfH264Encoder::ConvertD3D11FrameLocked(
   hr = d3d_video_context_->VideoProcessorBlt(
       d3d_vp_.Get(), nv12_slot.output_view.Get(), 0, 1, &stream);
   if (FAILED(hr)) {
-    nv12_gpu_pool_->ReleaseSlot(nv12_slot.slot_index, nv12_slot.generation);
-    if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET ||
+    if (IsDeviceRemovedError(hr) ||
         FAILED(frame_device->GetDeviceRemovedReason())) {
       if (device_lost) *device_lost = true;
     }
@@ -1262,7 +1452,6 @@ bool MfH264Encoder::ConvertD3D11FrameLocked(
                                  nv12_slot.texture.Get(), 0, FALSE,
                                  &media_buffer);
   if (FAILED(hr) || !media_buffer) {
-    nv12_gpu_pool_->ReleaseSlot(nv12_slot.slot_index, nv12_slot.generation);
     return false;
   }
   ComPtr<IMF2DBuffer> buffer_2d;
@@ -1278,14 +1467,26 @@ bool MfH264Encoder::ConvertD3D11FrameLocked(
       FAILED(sample->AddBuffer(media_buffer.Get())) ||
       FAILED(sample->SetSampleTime(sample_time_100ns)) ||
       FAILED(sample->SetSampleDuration(sample_duration_100ns))) {
-    nv12_gpu_pool_->ReleaseSlot(nv12_slot.slot_index, nv12_slot.generation);
     return false;
   }
 
-  ComPtr<IUnknown> lease;
-  lease.Attach(new Nv12SampleLease(nv12_gpu_pool_, nv12_slot.slot_index,
-                                   nv12_slot.generation));
-  sample->SetUnknown(kNv12SampleLeaseGuid, lease.Get());
+  if (test_hooks_ && test_hooks_->attach_lease) {
+    if (FAILED(test_hooks_->attach_lease(sample.Get(), media_buffer.Get(),
+                                         lease.Get()))) {
+      return false;
+    }
+  } else {
+    if (FAILED(sample->SetUnknown(kNv12SampleLeaseGuid, lease.Get()))) {
+      return false;
+    }
+    ComPtr<IMFDXGIBuffer> dxgi_buffer;
+    if (SUCCEEDED(media_buffer.As(&dxgi_buffer)) && dxgi_buffer) {
+      if (FAILED(dxgi_buffer->SetUnknown(kNv12BufferLeaseGuid, lease.Get()))) {
+        sample->SetUnknown(kNv12SampleLeaseGuid, nullptr);
+        return false;
+      }
+    }
+  }
   *output = sample.Detach();
   return true;
 }
@@ -1671,14 +1872,17 @@ bool MfH264Encoder::Reconfigure() {
   initialized_ = attempted_hardware && ConfigureEncoderForQualityLocked(true);
   if (initialized_ && hardware_ && had_d3d11_pipeline &&
       preserved_d3d_device && preserved_d3d_context && mft_d3d11_aware_ &&
-      !d3d11_zero_copy_disqualified_) {
+      !d3d11_zero_copy_disqualified_ &&
+      SUCCEEDED(preserved_d3d_device->GetDeviceRemovedReason())) {
     if (!BindD3D11PipelineLocked(preserved_d3d_device.Get(),
                                  preserved_d3d_context.Get(),
                                  preserved_src_width, preserved_src_height,
                                  /*reactivate_transform=*/true)) {
-      ResetD3D11PipelineLocked();
-      d3d11_zero_copy_disqualified_ = true;
-      initialized_ = RebindHardwareWithoutD3D11Locked();
+      const bool device_lost =
+          FAILED(preserved_d3d_device->GetDeviceRemovedReason());
+      initialized_ = RecoverFromD3D11FailureLocked(
+          device_lost, "hardware MFT failed during D3D11 reconfigure",
+          /*permanently_disable_d3d11=*/!device_lost);
     }
   }
   if (!initialized_) {
@@ -1699,47 +1903,45 @@ bool MfH264Encoder::Reconfigure() {
   return initialized_;
 }
 
-bool MfH264Encoder::FallbackToSoftware(const char* reason) {
-  if (!hardware_) return initialized_;
-  hardware_disqualified_ = true;
-  DisqualifyHardwareEncoderForProcess();
+bool MfH264Encoder::ActivateSoftwareFallbackLocked(const char* reason,
+                                                   bool blacklist_hardware) {
+  if (transform_ && initialized_ && !hardware_) return true;
+  if (blacklist_hardware) {
+    hardware_disqualified_ = true;
+    DisqualifyHardwareEncoderForProcess();
+  }
   RTC_LOG(LS_WARNING)
       << "Media Foundation hardware H.264 encoder "
       << (reason ? reason : "became unusable")
       << "; using the approved software MFT fallback";
-  if (transform_) {
-    transform_->ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
-    transform_->ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
-    transform_->ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING, 0);
-  }
+  ReleaseTransformLocked(/*drain_output=*/false);
   if (video_processor_) {
     video_processor_->ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
     video_processor_->ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
     video_processor_->ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING, 0);
   }
-  pending_.clear();
-  codec_api_.Reset();
-  event_generator_.Reset();
-  transform_.Reset();
   video_processor_.Reset();
   ResetD3D11PipelineLocked();
   mft_d3d11_aware_ = false;
   scaled_i420_ = nullptr;
-  async_input_requests_ = 0;
-  async_output_events_ = 0;
-  hardware_stall_polls_ = 0;
-  hardware_encode_attempts_without_output_ = 0;
-  hardware_inputs_without_output_ = 0;
-  hardware_output_stream_changes_ = 0;
   consecutive_slow_hardware_frames_ = 0;
-  first_hardware_input_at_ms_ = 0;
-  async_drain_complete_ = false;
   initialized_ = ConfigureVideoProcessor() && ActivateTransform(false) &&
                  ConfigureTransform();
+  if (!initialized_) {
+    ReleaseTransformLocked(/*drain_output=*/false);
+    video_processor_.Reset();
+  }
   force_keyframe_ = true;
   last_encoded_timestamp_us_ = 0;
   PublishDiagnostics();
   return initialized_;
+}
+
+bool MfH264Encoder::FallbackToSoftware(const char* reason) {
+  if (!hardware_ && initialized_ && transform_) return true;
+  hardware_disqualified_ = true;
+  DisqualifyHardwareEncoderForProcess();
+  return ActivateSoftwareFallbackLocked(reason, /*blacklist_hardware=*/true);
 }
 
 bool MfH264Encoder::SetCodecValue(const GUID& key, VARIANT value) {
@@ -1748,6 +1950,7 @@ bool MfH264Encoder::SetCodecValue(const GUID& key, VARIANT value) {
 
 bool MfH264Encoder::PumpAsyncEvents(size_t attempts, bool wait_for_input) {
   if (!async_ || !event_generator_) return !async_;
+  last_async_error_hr_ = S_OK;
   const size_t polls = std::max<size_t>(attempts, 1);
   for (size_t attempt = 0; attempt < polls; ++attempt) {
     bool received_event = false;
@@ -1758,17 +1961,27 @@ bool MfH264Encoder::PumpAsyncEvents(size_t attempts, bool wait_for_input) {
       if (SUCCEEDED(hr)) {
         received_event = true;
         HRESULT status = S_OK;
-        if (FAILED(event->GetStatus(&status)) || FAILED(status)) return false;
+        if (FAILED(event->GetStatus(&status)) || FAILED(status)) {
+          last_async_error_hr_ = FAILED(status) ? status : E_FAIL;
+          return false;
+        }
         MediaEventType type = MEUnknown;
-        if (FAILED(event->GetType(&type))) return false;
+        if (FAILED(event->GetType(&type))) {
+          last_async_error_hr_ = E_FAIL;
+          return false;
+        }
         if (type == METransformNeedInput)
           ++async_input_requests_;
         else if (type == METransformHaveOutput)
           ++async_output_events_;
         else if (type == METransformDrainComplete)
           async_drain_complete_ = true;
-        if (type == MEError) return false;
+        if (type == MEError) {
+          last_async_error_hr_ = FAILED(status) ? status : E_FAIL;
+          return false;
+        }
       } else if (hr != MF_E_NO_EVENTS_AVAILABLE) {
+        last_async_error_hr_ = hr;
         return false;
       } else {
         break;
@@ -1807,9 +2020,13 @@ int MfH264Encoder::DrainAsyncTransform(size_t attempts) {
 }
 
 int MfH264Encoder::DrainOutput() {
+  last_output_error_hr_ = S_OK;
   MFT_OUTPUT_STREAM_INFO info{};
-  if (FAILED(transform_->GetOutputStreamInfo(0, &info)))
+  const HRESULT stream_info_hr = transform_->GetOutputStreamInfo(0, &info);
+  if (FAILED(stream_info_hr)) {
+    last_output_error_hr_ = stream_info_hr;
     return WEBRTC_VIDEO_CODEC_ERROR;
+  }
   for (size_t count = 0; count < 4; ++count) {
     // An asynchronous MFT grants exactly one ProcessOutput call with each
     // METransformHaveOutput event.  Synchronous transforms keep the ordinary
@@ -1856,7 +2073,10 @@ int MfH264Encoder::DrainOutput() {
       reconfigure_pending_ = true;
       return WEBRTC_VIDEO_CODEC_OK;
     }
-    if (FAILED(hr) || !output.pSample) return WEBRTC_VIDEO_CODEC_ERROR;
+    if (FAILED(hr) || !output.pSample) {
+      last_output_error_hr_ = FAILED(hr) ? hr : E_FAIL;
+      return WEBRTC_VIDEO_CODEC_ERROR;
+    }
     const int delivered = DeliverSample(output.pSample);
     if (delivered != WEBRTC_VIDEO_CODEC_OK) return delivered;
   }
