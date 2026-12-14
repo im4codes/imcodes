@@ -4,11 +4,25 @@ import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import {
   CONTROLLED_NODE_ADVERTISED_MAX_ITEMS_FOR_OLDER_SERVERS,
+  MACHINE_TERMINAL_CAPABILITY,
+  MACHINE_TERMINAL_REATTACH_CAPABILITY,
   parseAdvertisedControlledNodeCapabilities,
 } from '../../shared/controlled-node-capabilities.js';
+import { CONTROLLED_NODE_SAFE_SELF_UPGRADE_CAPABILITY } from '../../shared/controlled-node-service.js';
+import {
+  MACHINE_DIRECT_FILE_FETCH_CAPABILITY,
+  MACHINE_DIRECT_FILE_TRANSFER_CAPABILITY,
+} from '../../shared/machine-direct-file-transfer-capabilities.js';
 import { REMOTE_DESKTOP_RELAY_CAP_CAPABILITY } from '../../shared/remote-desktop-access.js';
 import { REMOTE_DESKTOP_INSTALLABLE_CAPABILITY } from '../../shared/remote-desktop-install.js';
 import { resolveRemoteDesktopSessionProfile } from '../../shared/remote-desktop-platform.js';
+import {
+  FILE_TRANSFER_DIRECTORY_CAPABILITY,
+  FILE_TRANSFER_DIRECTORY_QUERY_CAPABILITY,
+  FILE_TRANSFER_DOWNLOAD_STREAM_CAPABILITY,
+  FILE_TRANSFER_PATH_HANDLE_CAPABILITY,
+  FILE_TRANSFER_UPLOAD_FETCH_CAPABILITY,
+} from '../../shared/transport/file-transfer.js';
 
 const REPO_ROOT = resolve(fileURLToPath(new URL('../..', import.meta.url)));
 
@@ -45,29 +59,38 @@ function parseRustCapabilityFn(source: string, fnName: string, consts: Map<strin
   return items;
 }
 
-const POSIX_BASE_CAPS = [
-  'file.transfer.upload_fetch.v1',
-  'file.transfer.download_stream.v1',
-  'file.transfer.path_handle.v1',
-  'file.transfer.directory.v1',
-  'file.transfer.directory.query.v1',
-  'file.transfer.machine_direct.v1',
-  'file.transfer.machine_direct_fetch.v1',
-  'controlled-node.safe-self-upgrade.v2',
+const EDGE_BASE_CAPS = [
+  CONTROLLED_NODE_SAFE_SELF_UPGRADE_CAPABILITY,
+  MACHINE_TERMINAL_CAPABILITY,
+  MACHINE_TERMINAL_REATTACH_CAPABILITY,
+  FILE_TRANSFER_UPLOAD_FETCH_CAPABILITY,
+  FILE_TRANSFER_DOWNLOAD_STREAM_CAPABILITY,
+  FILE_TRANSFER_PATH_HANDLE_CAPABILITY,
+  FILE_TRANSFER_DIRECTORY_CAPABILITY,
+  FILE_TRANSFER_DIRECTORY_QUERY_CAPABILITY,
+  MACHINE_DIRECT_FILE_TRANSFER_CAPABILITY,
+  MACHINE_DIRECT_FILE_FETCH_CAPABILITY,
 ] as const;
 
 describe('imcodes-edge Rust <-> TypeScript remote desktop capability parity', () => {
   const modRs = readFileSync(join(REPO_ROOT, 'crates/imcodes-edge/src/remote_desktop/mod.rs'), 'utf8');
   const artifactRs = readFileSync(join(REPO_ROOT, 'crates/imcodes-edge/src/remote_desktop/artifact.rs'), 'utf8');
+  const wsClientRs = readFileSync(join(REPO_ROOT, 'crates/imcodes-edge/src/ws_client.rs'), 'utf8');
   const consts = parseRustConstStrings(modRs);
 
   it('validates Linux, macOS, and Windows verified capabilities through shared ingress and profile resolvers', () => {
+    const maxMatch = /pub\s+const\s+MAX_AUTH_CAPABILITIES\s*:\s*usize\s*=\s*(\d+)\s*;/.exec(wsClientRs);
+    expect(Number(maxMatch?.[1])).toBe(CONTROLLED_NODE_ADVERTISED_MAX_ITEMS_FOR_OLDER_SERVERS);
+    for (const targetOs of ['windows', 'macos', 'linux']) {
+      expect(wsClientRs).toContain(`target_os = "${targetOs}"`);
+    }
+
     const linuxCaps = parseRustCapabilityFn(artifactRs, 'linux_verified_capabilities', consts);
     const macosCaps = parseRustCapabilityFn(artifactRs, 'macos_verified_capabilities', consts);
     const winCaps = parseRustCapabilityFn(artifactRs, 'windows_verified_capabilities', consts);
 
-    // Linux (with POSIX base caps emitted by ws_client.rs)
-    const fullLinux = [...POSIX_BASE_CAPS, ...linuxCaps];
+    // Linux (with cross-platform base caps emitted by ws_client.rs)
+    const fullLinux = [...EDGE_BASE_CAPS, ...linuxCaps];
     expect(fullLinux.length).toBeLessThanOrEqual(CONTROLLED_NODE_ADVERTISED_MAX_ITEMS_FOR_OLDER_SERVERS);
     const parsedLinux = parseAdvertisedControlledNodeCapabilities(fullLinux);
     expect(parsedLinux.ok).toBe(true);
@@ -84,8 +107,8 @@ describe('imcodes-edge Rust <-> TypeScript remote desktop capability parity', ()
       localDisclosure: true,
     });
 
-    // macOS (with POSIX base caps emitted by ws_client.rs)
-    const fullMacos = [...POSIX_BASE_CAPS, ...macosCaps];
+    // macOS (with cross-platform base caps emitted by ws_client.rs)
+    const fullMacos = [...EDGE_BASE_CAPS, ...macosCaps];
     expect(fullMacos.length).toBeLessThanOrEqual(CONTROLLED_NODE_ADVERTISED_MAX_ITEMS_FOR_OLDER_SERVERS);
     const parsedMacos = parseAdvertisedControlledNodeCapabilities(fullMacos);
     expect(parsedMacos.ok).toBe(true);
@@ -104,12 +127,13 @@ describe('imcodes-edge Rust <-> TypeScript remote desktop capability parity', ()
       lockScreen: true,
     });
 
-    // Windows
-    expect(winCaps.length).toBeLessThanOrEqual(CONTROLLED_NODE_ADVERTISED_MAX_ITEMS_FOR_OLDER_SERVERS);
-    const parsedWin = parseAdvertisedControlledNodeCapabilities(winCaps);
+    // Windows (with cross-platform base caps emitted by ws_client.rs)
+    const fullWin = [...EDGE_BASE_CAPS, ...winCaps];
+    expect(fullWin.length).toBeLessThanOrEqual(CONTROLLED_NODE_ADVERTISED_MAX_ITEMS_FOR_OLDER_SERVERS);
+    const parsedWin = parseAdvertisedControlledNodeCapabilities(fullWin);
     expect(parsedWin.ok).toBe(true);
     if (!parsedWin.ok) throw new Error('windows parse failed');
-    expect(parsedWin.value).toEqual([...new Set(winCaps)]);
+    expect(parsedWin.value).toEqual([...new Set(fullWin)]);
     expect(parsedWin.value).toContain(REMOTE_DESKTOP_RELAY_CAP_CAPABILITY);
     expect(resolveRemoteDesktopSessionProfile(parsedWin.value)).toMatchObject({
       kind: 'legacy_windows_v2',
