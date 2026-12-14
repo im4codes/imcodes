@@ -13,7 +13,8 @@
 import { execFile as execFileCb, execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { createWriteStream, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
+import { tmpdir } from 'node:os';
+import { dirname, join, parse, relative, resolve, sep } from 'node:path';
 import process from 'node:process';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
@@ -30,6 +31,20 @@ export const WINDOWS_TRANSITION_ARCHIVE_SUBDIR = 'windows-transition';
 const SHA256_RE = /^[0-9a-f]{64}$/i;
 const MAX_ATTEMPTS = 3;
 const DATA_EXTENSIONS = new Set(['.json', '.zip', '.dmg', '.dll', '.cat', '.deb', '.pkg', '.iss', '.ps1', '.cmd', '.txt']);
+const FOREIGN_DIRECTORY_MARKERS = new Set([
+  '.git',
+  'node_modules',
+  'package.json',
+  'server',
+  'src',
+  'web',
+  'daemon-runtime',
+  'installers',
+  'release-provenance.json',
+  'imcodes-node-linux',
+  'imcodes-node-macos',
+  'imcodes-node-linux-glibc217',
+]);
 
 function normalizeTrimmed(raw) {
   return typeof raw === 'string' ? raw.trim() : '';
@@ -106,12 +121,110 @@ function assertNoSymlinks(rootDir) {
   visit(rootDir);
 }
 
+/**
+ * Guard every write/replace target for `windows-transition` BEFORE any deletion:
+ * rejects empty paths, filesystem roots, cwd and its ancestors, tmpdir root,
+ * symlinks, the main artifacts root, and any non-empty directory holding files
+ * outside `release.files`.
+ */
+export function assertSafeTransitionTargetDir(
+  transitionDir,
+  {
+    artifactsDir,
+    release = windowsTransitionRelease,
+  } = {},
+) {
+  validateTransitionReleaseMetadata(release);
+  if (typeof transitionDir !== 'string' || !transitionDir.trim()) {
+    throw new Error('invalid_transition_dir:empty');
+  }
+  const absDir = resolve(transitionDir.trim());
+  const absCwd = resolve(process.cwd());
+  const absTmp = resolve(tmpdir());
+  const fsRoot = parse(absDir).root;
+
+  if (absDir === fsRoot || absDir === absTmp) {
+    throw new Error(`unsafe_transition_dir_root:${absDir}`);
+  }
+  if (absDir === absCwd || absCwd.startsWith(`${absDir}${sep}`)) {
+    throw new Error(`unsafe_transition_dir_cwd_or_ancestor:${absDir}`);
+  }
+  if (typeof artifactsDir === 'string' && artifactsDir.trim()) {
+    const absArtifacts = resolve(artifactsDir.trim());
+    if (absDir === absArtifacts) {
+      throw new Error(`unsafe_transition_dir_equals_artifacts_dir:${absDir}`);
+    }
+  }
+
+  if (!existsSync(absDir)) {
+    return absDir;
+  }
+
+  const st = lstatSync(absDir);
+  if (!st.isDirectory() || st.isSymbolicLink()) {
+    throw new Error(`unsafe_transition_dir_not_directory:${absDir}`);
+  }
+
+  const topEntries = readdirSync(absDir);
+  if (topEntries.length === 0) {
+    return absDir;
+  }
+
+  for (const name of topEntries) {
+    if (FOREIGN_DIRECTORY_MARKERS.has(name)) {
+      throw new Error(`unsafe_transition_dir_foreign_content:${absDir}:${name}`);
+    }
+  }
+
+  const expectedFiles = new Set(Object.keys(release.files));
+  const expectedDirs = new Set();
+  for (const rel of expectedFiles) {
+    const parts = rel.split('/');
+    for (let i = 1; i < parts.length; i += 1) {
+      expectedDirs.add(parts.slice(0, i).join('/'));
+    }
+  }
+
+  let sawAnyTransitionEntry = false;
+  const visit = (dir) => {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const full = join(dir, entry.name);
+      if (entry.isSymbolicLink()) {
+        throw new Error(`unsafe_transition_symlink:${full}`);
+      }
+      const rel = relative(absDir, full).replaceAll('\\', '/');
+      if (entry.isDirectory()) {
+        if (!expectedDirs.has(rel)) {
+          throw new Error(`unsafe_transition_dir_unexpected_entry:${rel}`);
+        }
+        visit(full);
+      } else if (entry.isFile()) {
+        if (!expectedFiles.has(rel)) {
+          throw new Error(`unsafe_transition_dir_unexpected_entry:${rel}`);
+        }
+        sawAnyTransitionEntry = true;
+      } else {
+        throw new Error(`unsafe_transition_dir_unexpected_entry:${rel}`);
+      }
+    }
+  };
+  visit(absDir);
+
+  if (!sawAnyTransitionEntry) {
+    throw new Error(`unsafe_transition_dir_unrecognized:${absDir}`);
+  }
+  return absDir;
+}
+
 export function verifyWindowsTransitionDir({
   transitionDir,
   release = windowsTransitionRelease,
 }) {
   validateTransitionReleaseMetadata(release);
-  const absDir = resolve(String(transitionDir || ''));
+  if (typeof transitionDir !== 'string' || !transitionDir.trim()) {
+    throw new Error('invalid_transition_dir:empty');
+  }
+  const absDir = resolve(transitionDir.trim());
   if (!existsSync(absDir)) {
     throw new Error(`missing_transition_dir:${absDir}`);
   }
@@ -275,10 +388,15 @@ function classifyLocalBundle(filePath, release) {
 export function extractWindowsTransitionFilesFromBundle({
   bundlePath,
   transitionDir,
+  artifactsDir,
   release = windowsTransitionRelease,
 }) {
   validateTransitionReleaseMetadata(release);
-  const absBundle = resolve(String(bundlePath || ''));
+  const absTransitionDir = assertSafeTransitionTargetDir(transitionDir, { artifactsDir, release });
+  if (typeof bundlePath !== 'string' || !bundlePath.trim()) {
+    throw new Error('missing_bundle_file:empty');
+  }
+  const absBundle = resolve(bundlePath.trim());
   if (!existsSync(absBundle)) {
     throw new Error(`missing_bundle_file:${absBundle}`);
   }
@@ -311,7 +429,6 @@ export function extractWindowsTransitionFilesFromBundle({
     selectedMembers.push(member);
   }
 
-  const absTransitionDir = resolve(String(transitionDir || ''));
   const parentDir = dirname(absTransitionDir);
   mkdirSync(parentDir, { recursive: true });
   const stagingDir = mkdtempSync(join(parentDir, '.windows-transition-staging-'));
@@ -323,6 +440,7 @@ export function extractWindowsTransitionFilesFromBundle({
     );
     restoreExecutableBits(stagingDir);
     const verified = verifyWindowsTransitionDir({ transitionDir: stagingDir, release });
+    assertSafeTransitionTargetDir(absTransitionDir, { artifactsDir, release });
     rmSync(absTransitionDir, { recursive: true, force: true });
     renameSync(stagingDir, absTransitionDir);
     return {
@@ -368,7 +486,9 @@ async function downloadHttpsToFile(url, outFile, fetchImpl = globalThis.fetch, h
     signal: AbortSignal.timeout(120_000),
   });
   if (!response.ok || !response.body) {
-    throw new Error(`http_${response.status}:${url}`);
+    const err = new Error(`http_${response.status}:${url}`);
+    err.httpStatus = response.status;
+    throw err;
   }
   mkdirSync(dirname(outFile), { recursive: true });
   const hash = createHash('sha256');
@@ -381,6 +501,13 @@ async function downloadHttpsToFile(url, outFile, fetchImpl = globalThis.fetch, h
   });
   await pipeline(readable, writable);
   return { sha256: hash.digest('hex'), sizeBytes };
+}
+
+function isAwsNotFoundError(err) {
+  if (!err || typeof err !== 'object') return false;
+  if (err.httpStatus === 404 || err.statusCode === 404) return true;
+  const haystack = `${err.message ?? ''}\n${err.stderr ?? ''}\n${err.stdout ?? ''}\n${err.code ?? ''}`;
+  return /\b(?:NotFound|NoSuchKey|404)\b|\(404\)|Not Found/iu.test(haystack);
 }
 
 function buildAwsCredsFromOptions(options = {}, env = process.env) {
@@ -536,14 +663,27 @@ async function acquireVerifiedBundleToPath({
 export async function prepareWindowsTransitionDir(options = {}) {
   const release = validateTransitionReleaseMetadata(options.release ?? windowsTransitionRelease);
   const env = options.env ?? process.env;
-  const artifactsDir = resolve(options.artifactsDir ?? 'server/controlled-node-artifacts');
-  const transitionDir = resolve(options.transitionDir ?? join(artifactsDir, WINDOWS_TRANSITION_ARCHIVE_SUBDIR));
+
+  if (options.artifactsDir !== undefined && (typeof options.artifactsDir !== 'string' || !options.artifactsDir.trim())) {
+    throw new Error('invalid_artifacts_dir:empty');
+  }
+  if (options.transitionDir !== undefined && (typeof options.transitionDir !== 'string' || !options.transitionDir.trim())) {
+    throw new Error('invalid_transition_dir:empty');
+  }
+
+  const artifactsDir = resolve((options.artifactsDir ?? 'server/controlled-node-artifacts').trim());
+  const transitionDir = assertSafeTransitionTargetDir(
+    options.transitionDir !== undefined
+      ? options.transitionDir
+      : join(artifactsDir, WINDOWS_TRANSITION_ARCHIVE_SUBDIR),
+    { artifactsDir, release },
+  );
 
   try {
     const verified = verifyWindowsTransitionDir({ transitionDir, release });
     return { skipped: true, prepared: false, ...verified };
   } catch {
-    // Missing or stale transition directory; rebuild cleanly below.
+    // Missing or damaged recognized windows-transition directory; rebuild cleanly below.
   }
 
   mkdirSync(dirname(transitionDir), { recursive: true });
@@ -568,6 +708,7 @@ export async function prepareWindowsTransitionDir(options = {}) {
     const extracted = extractWindowsTransitionFilesFromBundle({
       bundlePath: acquired.bundlePath,
       transitionDir,
+      artifactsDir,
       release,
     });
     return {
@@ -580,68 +721,101 @@ export async function prepareWindowsTransitionDir(options = {}) {
   }
 }
 
-async function headRemoteObjectMeta(runAws, awsCreds, remoteKey) {
-  try {
-    const { stdout } = await runAws([
-      's3api',
-      'head-object',
-      '--bucket',
-      awsCreds.bucket,
-      '--key',
-      remoteKey,
-      '--endpoint-url',
-      awsCreds.endpointUrl,
-      '--output',
-      'json',
-    ], awsCreds.awsEnv);
-    const parsed = JSON.parse(stdout || '{}');
-    const contentLength = Number(parsed.ContentLength);
-    const rawMetaSha = parsed.Metadata?.sha256;
-    const metaSha256 = typeof rawMetaSha === 'string' && SHA256_RE.test(rawMetaSha.trim())
-      ? rawMetaSha.trim().toLowerCase()
-      : null;
-    return Number.isSafeInteger(contentLength) && contentLength > 0
-      ? { contentLength, metaSha256 }
-      : null;
-  } catch {
-    return null;
-  }
-}
-
-async function verifyExistingR2Object({
+async function queryR2ObjectStatus({
   runAws,
   awsCreds,
   remoteKey,
   expectedSize,
   expectedSha256,
   tmpVerifyDir,
+  sleep,
+  retryDelayMs,
 }) {
-  const head = await headRemoteObjectMeta(runAws, awsCreds, remoteKey);
-  if (!head || head.contentLength !== expectedSize) {
-    return false;
-  }
   const normalizedExpected = expectedSha256.toLowerCase();
-  if (head.metaSha256) {
-    return head.metaSha256 === normalizedExpected;
+  let headJson;
+  let lastHeadErr;
+  for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt += 1) {
+    try {
+      const { stdout } = await runAws([
+        's3api',
+        'head-object',
+        '--bucket',
+        awsCreds.bucket,
+        '--key',
+        remoteKey,
+        '--checksum-mode',
+        'ENABLED',
+        '--endpoint-url',
+        awsCreds.endpointUrl,
+        '--output',
+        'json',
+      ], awsCreds.awsEnv);
+      headJson = JSON.parse(stdout || '{}');
+      lastHeadErr = undefined;
+      break;
+    } catch (err) {
+      if (isAwsNotFoundError(err)) {
+        return { status: 'missing' };
+      }
+      lastHeadErr = err;
+      if (attempt < MAX_ATTEMPTS && retryDelayMs > 0) {
+        await sleep(attempt * retryDelayMs);
+      }
+    }
   }
-  // Pre-existing object without x-amz-meta-sha256 metadata: download once and verify exact SHA-256.
-  const verifyPath = join(tmpVerifyDir, createHash('sha256').update(remoteKey).digest('hex'));
-  try {
-    await runAws([
-      's3',
-      'cp',
-      `s3://${awsCreds.bucket}/${remoteKey}`,
-      verifyPath,
-      '--endpoint-url',
-      awsCreds.endpointUrl,
-      '--no-progress',
-    ], awsCreds.awsEnv);
-    return lstatSync(verifyPath).size === expectedSize && sha256FileSync(verifyPath) === normalizedExpected;
-  } catch {
-    return false;
-  } finally {
-    rmSync(verifyPath, { force: true });
+  if (lastHeadErr || !headJson) {
+    throw lastHeadErr ?? new Error(`r2_head_object_failed:${remoteKey}`);
   }
+
+  const contentLength = Number(headJson.ContentLength);
+  if (!Number.isSafeInteger(contentLength) || contentLength !== expectedSize) {
+    return { status: 'mismatch', reason: 'size_mismatch', actualSize: contentLength };
+  }
+
+  const rawStorageSha = headJson.ChecksumSHA256;
+  if (typeof rawStorageSha === 'string' && rawStorageSha.trim()) {
+    const storageShaHex = Buffer.from(rawStorageSha.trim(), 'base64').toString('hex').toLowerCase();
+    if (SHA256_RE.test(storageShaHex)) {
+      return storageShaHex === normalizedExpected
+        ? { status: 'verified' }
+        : { status: 'mismatch', reason: 'checksum_sha256_mismatch', actualSha256: storageShaHex };
+    }
+  }
+
+  // Without storage-verified ChecksumSHA256, never rely on self-written Metadata.sha256:
+  // read back the stored body and verify its actual SHA-256 digest.
+  const verifyPath = join(tmpVerifyDir, `r2-verify-${createHash('sha256').update(remoteKey).digest('hex')}`);
+  let lastGetErr;
+  for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt += 1) {
+    try {
+      await runAws([
+        's3',
+        'cp',
+        `s3://${awsCreds.bucket}/${remoteKey}`,
+        verifyPath,
+        '--endpoint-url',
+        awsCreds.endpointUrl,
+        '--no-progress',
+      ], awsCreds.awsEnv);
+      const actualSize = lstatSync(verifyPath).size;
+      const actualSha = sha256FileSync(verifyPath);
+      if (actualSize !== expectedSize || actualSha !== normalizedExpected) {
+        return { status: 'mismatch', reason: 'body_sha256_mismatch', actualSize, actualSha256: actualSha };
+      }
+      return { status: 'verified' };
+    } catch (err) {
+      if (isAwsNotFoundError(err)) {
+        return { status: 'missing' };
+      }
+      lastGetErr = err;
+      if (attempt < MAX_ATTEMPTS && retryDelayMs > 0) {
+        await sleep(attempt * retryDelayMs);
+      }
+    } finally {
+      rmSync(verifyPath, { force: true });
+    }
+  }
+  throw lastGetErr ?? new Error(`r2_body_verify_failed:${remoteKey}`);
 }
 
 async function uploadAndVerifyR2Object({
@@ -651,6 +825,7 @@ async function uploadAndVerifyR2Object({
   remoteKey,
   expectedSize,
   expectedSha256,
+  tmpVerifyDir,
   sleep,
   retryDelayMs,
 }) {
@@ -661,6 +836,21 @@ async function uploadAndVerifyR2Object({
   const s3Uri = `s3://${awsCreds.bucket}/${remoteKey}`;
   let lastErr;
   for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt += 1) {
+    if (attempt > 1) {
+      const existing = await queryR2ObjectStatus({
+        runAws,
+        awsCreds,
+        remoteKey,
+        expectedSize,
+        expectedSha256: normalizedExpected,
+        tmpVerifyDir,
+        sleep,
+        retryDelayMs,
+      });
+      if (existing.status === 'verified') {
+        return;
+      }
+    }
     try {
       await runAws([
         's3',
@@ -675,72 +865,174 @@ async function uploadAndVerifyR2Object({
         awsCreds.endpointUrl,
         '--no-progress',
       ], awsCreds.awsEnv);
-      const head = await headRemoteObjectMeta(runAws, awsCreds, remoteKey);
-      if (!head || head.contentLength !== expectedSize || head.metaSha256 !== normalizedExpected) {
-        throw new Error(
-          `r2_head_verify_mismatch:${remoteKey}:expected=${expectedSize}:${normalizedExpected}:actual=${head?.contentLength}:${head?.metaSha256}`,
-        );
+      const verified = await queryR2ObjectStatus({
+        runAws,
+        awsCreds,
+        remoteKey,
+        expectedSize,
+        expectedSha256: normalizedExpected,
+        tmpVerifyDir,
+        sleep,
+        retryDelayMs,
+      });
+      if (verified.status === 'verified') {
+        return;
       }
-      return;
+      lastErr = new Error(`r2_post_upload_verify_${verified.status}:${remoteKey}`);
     } catch (err) {
       lastErr = err;
-      if (attempt < MAX_ATTEMPTS && retryDelayMs > 0) {
-        await sleep(attempt * retryDelayMs);
-      }
+    }
+    if (attempt < MAX_ATTEMPTS && retryDelayMs > 0) {
+      await sleep(attempt * retryDelayMs);
     }
   }
   throw lastErr ?? new Error(`r2_upload_failed:${remoteKey}`);
 }
 
-async function fetchGitHubReleaseAssetStatus({
+async function queryGitHubAssetStatus({
   release,
   ghToken,
   runGh,
   ghEnv,
   fetchImpl,
   tmpVerifyDir,
+  sleep,
+  retryDelayMs,
 }) {
-  const { stdout } = await runGh([
-    'api',
-    `repos/${release.githubRepo}/releases/tags/${release.githubTag}`,
-  ], ghEnv);
-  const rel = JSON.parse(stdout || '{}');
+  let rel;
+  let lastApiErr;
+  for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt += 1) {
+    try {
+      const { stdout } = await runGh([
+        'api',
+        `repos/${release.githubRepo}/releases/tags/${release.githubTag}`,
+      ], ghEnv);
+      rel = JSON.parse(stdout || '{}');
+      lastApiErr = undefined;
+      break;
+    } catch (err) {
+      lastApiErr = err;
+      if (attempt < MAX_ATTEMPTS && retryDelayMs > 0) {
+        await sleep(attempt * retryDelayMs);
+      }
+    }
+  }
+  if (lastApiErr || !rel || typeof rel !== 'object') {
+    throw lastApiErr ?? new Error(`github_release_query_failed:${release.githubTag}`);
+  }
+
   const asset = Array.isArray(rel.assets)
     ? rel.assets.find((a) => a && a.name === release.bundleAssetName)
     : undefined;
   if (!asset) {
-    return { exists: false, verified: false };
+    return { status: 'missing' };
   }
   const expectedSha = release.bundleSha256.toLowerCase();
   if (asset.size !== release.bundleSizeBytes) {
-    return { exists: true, verified: false };
+    return { status: 'mismatch', reason: 'size_mismatch', actualSize: asset.size };
   }
   if (typeof asset.digest === 'string' && asset.digest.trim()) {
-    return {
-      exists: true,
-      verified: asset.digest.trim().toLowerCase() === `sha256:${expectedSha}`,
-    };
+    const normalizedDigest = asset.digest.trim().toLowerCase();
+    return normalizedDigest === `sha256:${expectedSha}`
+      ? { status: 'verified' }
+      : { status: 'mismatch', reason: 'digest_mismatch', actualDigest: normalizedDigest };
   }
   if (!asset.browser_download_url) {
-    return { exists: true, verified: false };
+    throw new Error(`github_asset_missing_download_url:${release.bundleAssetName}`);
   }
   const dlTmp = join(tmpVerifyDir, 'gh-asset-verify.tar.gz');
-  try {
-    const dl = await downloadHttpsToFile(
-      asset.browser_download_url,
-      dlTmp,
-      fetchImpl,
-      ghToken ? { authorization: `Bearer ${ghToken}` } : undefined,
-    );
-    return {
-      exists: true,
-      verified: dl.sizeBytes === release.bundleSizeBytes && dl.sha256 === expectedSha,
-    };
-  } catch {
-    return { exists: true, verified: false };
-  } finally {
-    rmSync(dlTmp, { force: true });
+  let lastDlErr;
+  for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt += 1) {
+    try {
+      const dl = await downloadHttpsToFile(
+        asset.browser_download_url,
+        dlTmp,
+        fetchImpl,
+        ghToken ? { authorization: `Bearer ${ghToken}` } : undefined,
+      );
+      if (dl.sizeBytes !== release.bundleSizeBytes || dl.sha256 !== expectedSha) {
+        return { status: 'mismatch', reason: 'body_sha256_mismatch', actualSize: dl.sizeBytes, actualSha256: dl.sha256 };
+      }
+      return { status: 'verified' };
+    } catch (err) {
+      if (err && typeof err === 'object' && err.httpStatus === 404) {
+        return { status: 'missing' };
+      }
+      lastDlErr = err;
+      if (attempt < MAX_ATTEMPTS && retryDelayMs > 0) {
+        await sleep(attempt * retryDelayMs);
+      }
+    } finally {
+      rmSync(dlTmp, { force: true });
+    }
   }
+  throw lastDlErr ?? new Error(`github_asset_verify_download_failed:${release.bundleAssetName}`);
+}
+
+async function archiveGitHubReleaseAsset({
+  release,
+  initialStatus,
+  deterministicBundlePath,
+  ghToken,
+  runGh,
+  ghEnv,
+  fetchImpl,
+  tmpVerifyDir,
+  sleep,
+  retryDelayMs,
+}) {
+  let currentStatus = initialStatus;
+  let lastErr;
+  for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt += 1) {
+    if (attempt > 1) {
+      currentStatus = await queryGitHubAssetStatus({
+        release,
+        ghToken,
+        runGh,
+        ghEnv,
+        fetchImpl,
+        tmpVerifyDir,
+        sleep,
+        retryDelayMs,
+      });
+    }
+    if (currentStatus.status === 'verified') {
+      return { archived: attempt > 1, skipped: attempt === 1, tag: release.githubTag, assetName: release.bundleAssetName };
+    }
+    const uploadArgs = [
+      'release',
+      'upload',
+      release.githubTag,
+      deterministicBundlePath,
+      '--repo',
+      release.githubRepo,
+      ...(currentStatus.status === 'mismatch' ? ['--clobber'] : []),
+    ];
+    try {
+      await runGh(uploadArgs, ghEnv);
+      const postStatus = await queryGitHubAssetStatus({
+        release,
+        ghToken,
+        runGh,
+        ghEnv,
+        fetchImpl,
+        tmpVerifyDir,
+        sleep,
+        retryDelayMs,
+      });
+      if (postStatus.status === 'verified') {
+        return { archived: true, tag: release.githubTag, assetName: release.bundleAssetName };
+      }
+      currentStatus = postStatus;
+      lastErr = new Error(`github_release_post_upload_${postStatus.status}:${release.bundleAssetName}`);
+    } catch (err) {
+      lastErr = err;
+    }
+    if (attempt < MAX_ATTEMPTS && retryDelayMs > 0) {
+      await sleep(attempt * retryDelayMs);
+    }
+  }
+  throw lastErr ?? new Error(`github_release_upload_failed:${release.githubTag}/${release.bundleAssetName}`);
 }
 
 export async function archiveWindowsTransitionRemote(options = {}) {
@@ -811,35 +1103,41 @@ export async function archiveWindowsTransitionRemote(options = {}) {
       relPath: 'release-artifacts-manifest.json',
     });
 
-    const missingR2Objects = [];
+    const pendingR2Objects = [];
     if (awsCreds) {
       for (const obj of r2Objects) {
-        const ok = await verifyExistingR2Object({
+        const status = await queryR2ObjectStatus({
           runAws,
           awsCreds,
           remoteKey: obj.remoteKey,
           expectedSize: obj.expectedSize,
           expectedSha256: obj.expectedSha256,
           tmpVerifyDir,
+          sleep,
+          retryDelayMs,
         });
-        if (!ok) missingR2Objects.push(obj);
+        if (status.status !== 'verified') {
+          pendingR2Objects.push(obj);
+        }
       }
     }
 
-    let ghNeedsUpload = false;
+    let ghStatus = null;
     if (hasGhCliHandler) {
-      const ghStatus = await fetchGitHubReleaseAssetStatus({
+      ghStatus = await queryGitHubAssetStatus({
         release,
         ghToken,
         runGh,
         ghEnv,
         fetchImpl,
         tmpVerifyDir,
+        sleep,
+        retryDelayMs,
       });
-      ghNeedsUpload = !ghStatus.verified;
     }
+    const ghNeedsUpload = Boolean(ghStatus && ghStatus.status !== 'verified');
 
-    if (missingR2Objects.length === 0 && !ghNeedsUpload) {
+    if (pendingR2Objects.length === 0 && !ghNeedsUpload) {
       return {
         skipped: true,
         reason: 'already_archived',
@@ -870,7 +1168,7 @@ export async function archiveWindowsTransitionRemote(options = {}) {
       release,
     });
 
-    const needsBundleArtifact = ghNeedsUpload || missingR2Objects.some((o) => o.kind === 'bundle');
+    const needsBundleArtifact = ghNeedsUpload || pendingR2Objects.some((o) => o.kind === 'bundle');
     if (needsBundleArtifact) {
       buildDeterministicWindowsTransitionBundle({
         sourceDir: extractedDir,
@@ -882,12 +1180,12 @@ export async function archiveWindowsTransitionRemote(options = {}) {
     let r2Result;
     if (!awsCreds) {
       r2Result = { skipped: true, reason: 'missing_r2_credentials' };
-    } else if (missingR2Objects.length === 0) {
+    } else if (pendingR2Objects.length === 0) {
       r2Result = { skipped: true, reason: 'already_archived', r2Prefix: keyBase, checkedCount: r2Objects.length };
     } else {
-      const missingKeys = new Set(missingR2Objects.map((o) => o.remoteKey));
+      const pendingKeys = new Set(pendingR2Objects.map((o) => o.remoteKey));
       const bundleTarget = r2Objects.find((o) => o.kind === 'bundle');
-      if (bundleTarget && missingKeys.has(bundleTarget.remoteKey)) {
+      if (bundleTarget && pendingKeys.has(bundleTarget.remoteKey)) {
         await uploadAndVerifyR2Object({
           runAws,
           awsCreds,
@@ -895,11 +1193,12 @@ export async function archiveWindowsTransitionRemote(options = {}) {
           remoteKey: bundleTarget.remoteKey,
           expectedSize: bundleTarget.expectedSize,
           expectedSha256: bundleTarget.expectedSha256,
+          tmpVerifyDir,
           sleep,
           retryDelayMs,
         });
       }
-      for (const obj of missingR2Objects.filter((o) => o.kind === 'asset')) {
+      for (const obj of pendingR2Objects.filter((o) => o.kind === 'asset')) {
         await uploadAndVerifyR2Object({
           runAws,
           awsCreds,
@@ -907,11 +1206,12 @@ export async function archiveWindowsTransitionRemote(options = {}) {
           remoteKey: obj.remoteKey,
           expectedSize: obj.expectedSize,
           expectedSha256: obj.expectedSha256,
+          tmpVerifyDir,
           sleep,
           retryDelayMs,
         });
       }
-      const manifestTarget = missingR2Objects.find((o) => o.kind === 'manifest');
+      const manifestTarget = pendingR2Objects.find((o) => o.kind === 'manifest');
       if (manifestTarget) {
         await uploadAndVerifyR2Object({
           runAws,
@@ -920,11 +1220,12 @@ export async function archiveWindowsTransitionRemote(options = {}) {
           remoteKey: manifestTarget.remoteKey,
           expectedSize: manifestTarget.expectedSize,
           expectedSha256: manifestTarget.expectedSha256,
+          tmpVerifyDir,
           sleep,
           retryDelayMs,
         });
       }
-      r2Result = { archived: true, r2Prefix: keyBase, uploadedCount: missingR2Objects.length };
+      r2Result = { archived: true, r2Prefix: keyBase, uploadedCount: pendingR2Objects.length };
     }
 
     let githubResult;
@@ -933,43 +1234,18 @@ export async function archiveWindowsTransitionRemote(options = {}) {
     } else if (!ghNeedsUpload) {
       githubResult = { skipped: true, reason: 'already_archived', tag: release.githubTag, assetName: bundleAssetName };
     } else {
-      let lastGhErr;
-      let uploadedGh = false;
-      for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt += 1) {
-        try {
-          await runGh([
-            'release',
-            'upload',
-            release.githubTag,
-            deterministicBundlePath,
-            '--repo',
-            release.githubRepo,
-            '--clobber',
-          ], ghEnv);
-          const postStatus = await fetchGitHubReleaseAssetStatus({
-            release,
-            ghToken,
-            runGh,
-            ghEnv,
-            fetchImpl,
-            tmpVerifyDir,
-          });
-          if (!postStatus.verified) {
-            throw new Error(`github_release_asset_verify_failed:${release.githubTag}/${bundleAssetName}`);
-          }
-          uploadedGh = true;
-          break;
-        } catch (err) {
-          lastGhErr = err;
-          if (attempt < MAX_ATTEMPTS && retryDelayMs > 0) {
-            await sleep(attempt * retryDelayMs);
-          }
-        }
-      }
-      if (!uploadedGh) {
-        throw lastGhErr ?? new Error(`github_release_upload_failed:${release.githubTag}/${bundleAssetName}`);
-      }
-      githubResult = { archived: true, tag: release.githubTag, assetName: bundleAssetName };
+      githubResult = await archiveGitHubReleaseAsset({
+        release,
+        initialStatus: ghStatus,
+        deterministicBundlePath,
+        ghToken,
+        runGh,
+        ghEnv,
+        fetchImpl,
+        tmpVerifyDir,
+        sleep,
+        retryDelayMs,
+      });
     }
 
     return {
@@ -986,16 +1262,22 @@ export async function archiveWindowsTransitionRemote(options = {}) {
 function parseArgs(argv) {
   const [command, ...rest] = argv;
   const opts = {};
+  const requireNonEmpty = (flag, value) => {
+    if (typeof value !== 'string' || !value.trim()) {
+      throw new Error(`empty_argument:${flag}`);
+    }
+    return value;
+  };
   for (let i = 0; i < rest.length; i += 1) {
     const arg = rest[i];
-    if (arg === '--artifacts-dir' && i + 1 < rest.length) opts.artifactsDir = rest[++i];
-    else if (arg === '--out-dir' && i + 1 < rest.length) opts.transitionDir = rest[++i];
-    else if (arg === '--transition-dir' && i + 1 < rest.length) opts.transitionDir = rest[++i];
-    else if (arg === '--bundle' && i + 1 < rest.length) opts.bundlePath = rest[++i];
-    else if (arg === '--candidate-bundle' && i + 1 < rest.length) opts.candidateBundlePath = rest[++i];
-    else if (arg === '--r2-base-url' && i + 1 < rest.length) opts.r2BaseUrl = rest[++i];
-    else if (arg === '--r2-prefix' && i + 1 < rest.length) opts.r2Prefix = rest[++i];
-    else if (arg === '--r2-root-prefix' && i + 1 < rest.length) opts.r2RootPrefix = rest[++i];
+    if (arg === '--artifacts-dir' && i + 1 < rest.length) opts.artifactsDir = requireNonEmpty(arg, rest[++i]);
+    else if (arg === '--out-dir' && i + 1 < rest.length) opts.transitionDir = requireNonEmpty(arg, rest[++i]);
+    else if (arg === '--transition-dir' && i + 1 < rest.length) opts.transitionDir = requireNonEmpty(arg, rest[++i]);
+    else if (arg === '--bundle' && i + 1 < rest.length) opts.bundlePath = requireNonEmpty(arg, rest[++i]);
+    else if (arg === '--candidate-bundle' && i + 1 < rest.length) opts.candidateBundlePath = requireNonEmpty(arg, rest[++i]);
+    else if (arg === '--r2-base-url' && i + 1 < rest.length) opts.r2BaseUrl = requireNonEmpty(arg, rest[++i]);
+    else if (arg === '--r2-prefix' && i + 1 < rest.length) opts.r2Prefix = requireNonEmpty(arg, rest[++i]);
+    else if (arg === '--r2-root-prefix' && i + 1 < rest.length) opts.r2RootPrefix = requireNonEmpty(arg, rest[++i]);
     else throw new Error(`Unknown argument: ${arg}`);
   }
   return { command, opts };

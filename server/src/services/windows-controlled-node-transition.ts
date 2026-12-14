@@ -441,8 +441,16 @@ export function buildWindowsTransitionDistributionEnv(
   const validR2Prefix = candidateR2Prefix && pinnedVersion && isPinnedTransitionR2Prefix(candidateR2Prefix, pinnedVersion, regularR2Prefix)
     ? candidateR2Prefix
     : null;
+  const rawGithubTag = env.IMCODES_WINDOWS_TRANSITION_GITHUB_TAG?.trim() ?? '';
+  const explicitGithubDisabled = Boolean(
+    rawGithubTag && WINDOWS_TRANSITION_DISABLED_VALUES.has(rawGithubTag.toLowerCase()),
+  );
+  const usingBuiltInRelease =
+    config.minVersion === windowsTransitionRelease.minVersion
+    && config.targetVersion === windowsTransitionRelease.targetVersion
+    && pinnedVersion === windowsTransitionRelease.version;
   let resolvedTag: string | undefined;
-  if (pinnedVersion) {
+  if (pinnedVersion && !explicitGithubDisabled) {
     if (config.githubTag) {
       resolvedTag = isPinnedTransitionGitHubTag(config.githubTag, pinnedVersion)
         ? config.githubTag
@@ -451,12 +459,18 @@ export function buildWindowsTransitionDistributionEnv(
       resolvedTag = `controlled-node-v${pinnedVersion}`;
     }
   }
+  const explicitGithubRepo = baseEnv.CONTROLLED_NODE_ARTIFACT_GITHUB_REPO?.trim()
+    || env.CONTROLLED_NODE_ARTIFACT_GITHUB_REPO?.trim()
+    || '';
+  const resolvedGithubRepo = resolvedTag
+    ? (explicitGithubRepo || (usingBuiltInRelease ? windowsTransitionRelease.githubRepo : undefined))
+    : undefined;
   return {
     ...baseEnv,
     USE_R2_ARTIFACT: validR2Prefix ? baseEnv.USE_R2_ARTIFACT : 'false',
     CONTROLLED_NODE_ARTIFACT_R2_PREFIX: validR2Prefix ?? undefined,
     CONTROLLED_NODE_ARTIFACT_GITHUB_TAG: resolvedTag,
-    ...(resolvedTag ? {} : { CONTROLLED_NODE_ARTIFACT_GITHUB_REPO: undefined }),
+    CONTROLLED_NODE_ARTIFACT_GITHUB_REPO: resolvedGithubRepo,
   };
 }
 

@@ -54,6 +54,7 @@ import {
 import {
   invalidateR2ReleaseManifestCache,
   invalidateReleaseArtifactsManifestCache,
+  resolveControlledNodeExternalArtifactCandidates,
   setR2ManifestFetchForTests,
 } from '../src/services/controlled-node-artifact-distribution.js';
 import {
@@ -563,6 +564,118 @@ describe('Windows controlled-node transitional version routing and fail-closed g
     expect(distOverrideEnv.CONTROLLED_NODE_ARTIFACT_R2_PREFIX).toBeUndefined();
     expect(distOverrideEnv.USE_R2_ARTIFACT).toBe('false');
     expect(distOverrideEnv.CONTROLLED_NODE_ARTIFACT_GITHUB_TAG).toBe('controlled-node-v2026.12.9600-dev.9000');
+    expect(distOverrideEnv.CONTROLLED_NODE_ARTIFACT_GITHUB_REPO).toBeUndefined();
+
+    // R2 404 candidate resolution tests: zero-config fallback to built-in GitHub Release, custom version, explicit repo override, and explicit tag disable/invalid.
+    const candidateManifestDir = makeTempDir();
+    const realNodeSpec = DEFAULT_WINDOWS_TRANSITION_RELEASE.files['imcodes-node.exe'];
+    writeFileSync(
+      join(candidateManifestDir, CONTROLLED_NODE_RELEASE_ARTIFACTS_MANIFEST_FILENAME),
+      JSON.stringify({
+        schemaVersion: CONTROLLED_NODE_RELEASE_ARTIFACTS_MANIFEST_SCHEMA_VERSION,
+        version: DEFAULT_WINDOWS_TRANSITION_RELEASE.version,
+        artifacts: {
+          [controlledNodeReleaseArtifactEntryKey({
+            asset: CONTROLLED_NODE_ARTIFACT_ASSETS.NODE,
+            os: CONTROLLED_NODE_OS_WIN,
+            arch: 'x64',
+          })]: {
+            asset: CONTROLLED_NODE_ARTIFACT_ASSETS.NODE,
+            assetFilename: 'imcodes-node.exe',
+            relativePath: 'imcodes-node.exe',
+            sha256: realNodeSpec.sha256,
+            sizeBytes: realNodeSpec.sizeBytes,
+            version: DEFAULT_WINDOWS_TRANSITION_RELEASE.version,
+            os: CONTROLLED_NODE_OS_WIN,
+            arch: 'x64',
+            authenticodeSignerSha256: DEFAULT_WINDOWS_TRANSITION_RELEASE.authenticodeSignerSha256,
+          },
+        },
+      }),
+    );
+    const nodeIdentity = {
+      asset: CONTROLLED_NODE_ARTIFACT_ASSETS.NODE,
+      os: CONTROLLED_NODE_OS_WIN,
+      arch: 'x64',
+      sha256: realNodeSpec.sha256,
+      sizeBytes: realNodeSpec.sizeBytes,
+      version: DEFAULT_WINDOWS_TRANSITION_RELEASE.version,
+      authenticodeSignerSha256: DEFAULT_WINDOWS_TRANSITION_RELEASE.authenticodeSignerSha256,
+    };
+    setR2ManifestFetchForTests(async () => new Response('not found', { status: 404 }));
+
+    // (1) Zero-config empty env falls back to pinned im4codes/imcodes + controlled-node-v2026.12.9584-dev.8136 GitHub Release URL.
+    const defaultCandidates = await resolveControlledNodeExternalArtifactCandidates(
+      candidateManifestDir,
+      buildWindowsTransitionDistributionEnv({}, DEFAULT_WINDOWS_TRANSITION_RELEASE.version, {}),
+      nodeIdentity,
+    );
+    expect(defaultCandidates.map((c) => ({ tier: c.tier, url: c.url }))).toEqual([
+      {
+        tier: 'github',
+        url: 'https://github.com/im4codes/imcodes/releases/download/controlled-node-v2026.12.9584-dev.8136/imcodes-node.exe',
+      },
+    ]);
+
+    // (2) Explicit CONTROLLED_NODE_ARTIFACT_GITHUB_REPO override is preserved instead of being overwritten by im4codes/imcodes.
+    const customRepoCandidates = await resolveControlledNodeExternalArtifactCandidates(
+      candidateManifestDir,
+      buildWindowsTransitionDistributionEnv(
+        { CONTROLLED_NODE_ARTIFACT_GITHUB_REPO: 'fork-org/imcodes-fork' },
+        DEFAULT_WINDOWS_TRANSITION_RELEASE.version,
+        {},
+      ),
+      nodeIdentity,
+    );
+    expect(customRepoCandidates.map((c) => ({ tier: c.tier, url: c.url }))).toEqual([
+      {
+        tier: 'github',
+        url: 'https://github.com/fork-org/imcodes-fork/releases/download/controlled-node-v2026.12.9584-dev.8136/imcodes-node.exe',
+      },
+    ]);
+
+    // (3) Explicit disabled or invalid IMCODES_WINDOWS_TRANSITION_GITHUB_TAG clears BOTH tag and repo (even if repo was set) -> [].
+    for (const disabledOrInvalidTag of ['off', 'OFF', 'false', 'disabled', 'none', 'latest', 'controlled-node-v0.3.0']) {
+      const disabledEnv = buildWindowsTransitionDistributionEnv(
+        { CONTROLLED_NODE_ARTIFACT_GITHUB_REPO: 'im4codes/imcodes' },
+        DEFAULT_WINDOWS_TRANSITION_RELEASE.version,
+        { IMCODES_WINDOWS_TRANSITION_GITHUB_TAG: disabledOrInvalidTag },
+      );
+      expect(disabledEnv.CONTROLLED_NODE_ARTIFACT_GITHUB_TAG).toBeUndefined();
+      expect(disabledEnv.CONTROLLED_NODE_ARTIFACT_GITHUB_REPO).toBeUndefined();
+      const disabledCandidates = await resolveControlledNodeExternalArtifactCandidates(
+        candidateManifestDir,
+        disabledEnv,
+        nodeIdentity,
+      );
+      expect(disabledCandidates).toEqual([]);
+    }
+
+    // (4) Custom minVersion without explicit CONTROLLED_NODE_ARTIFACT_GITHUB_REPO does not inherit im4codes/imcodes.
+    const customVersionManifestDir = makeTempDir();
+    writeFullWindowsBundle(customVersionManifestDir, '0.2.0', { signer: TRANSITION_SIGNER });
+    const customVerDistEnv = buildWindowsTransitionDistributionEnv(
+      {},
+      '0.2.0',
+      { IMCODES_WINDOWS_TRANSITION_MIN_VERSION: '0.2.0' },
+    );
+    expect(customVerDistEnv.CONTROLLED_NODE_ARTIFACT_GITHUB_REPO).toBeUndefined();
+    expect(customVerDistEnv.CONTROLLED_NODE_ARTIFACT_GITHUB_TAG).toBe('controlled-node-v0.2.0');
+    const customVerCandidates = await resolveControlledNodeExternalArtifactCandidates(
+      customVersionManifestDir,
+      customVerDistEnv,
+      {
+        asset: CONTROLLED_NODE_ARTIFACT_ASSETS.NODE,
+        os: CONTROLLED_NODE_OS_WIN,
+        arch: 'x64',
+        sha256: sha256(Buffer.from(`win-node-binary-0.2.0-${TRANSITION_SIGNER.slice(0, 8)}`)),
+        sizeBytes: Buffer.from(`win-node-binary-0.2.0-${TRANSITION_SIGNER.slice(0, 8)}`).length,
+        version: '0.2.0',
+        authenticodeSignerSha256: TRANSITION_SIGNER,
+      },
+    );
+    expect(customVerCandidates).toEqual([]);
+    setR2ManifestFetchForTests(null);
 
     // End-to-end default routing with env completely unset: < V_transition -> 2026.12.9584-dev.8136, >= V_transition -> latest.
     const mainDir = makeTempDir();

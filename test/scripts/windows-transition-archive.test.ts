@@ -2,7 +2,7 @@ import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { gzipSync } from 'node:zlib';
 import { afterEach, describe, expect, it } from 'vitest';
 import windowsTransitionRelease from '../../shared/windows-transition-release.json' with { type: 'json' };
@@ -166,7 +166,6 @@ function buildSyntheticReleaseAndBundle(workDir: string) {
   for (const [relPath, entry] of Object.entries(fileContents)) {
     writeFileSync(join(srcDir, ...relPath.split('/')), entry.bytes);
   }
-  // Extra non-Windows payload in full bundle that prepare-dir must NOT unpack into windows-transition/.
   writeFileSync(join(srcDir, 'imcodes-node-macos'), Buffer.from('unrelated-macos-binary'));
 
   const fullBundlePath = join(workDir, 'controlled-node-image-bundle.tar.gz');
@@ -216,6 +215,102 @@ function buildSyntheticReleaseAndBundle(workDir: string) {
   return { srcDir, fullBundlePath, fullBundleBytes, slimBundlePath, slimBundleBytes, release };
 }
 
+function makeInMemoryR2AndGhMocks(release: ReturnType<typeof buildSyntheticReleaseAndBundle>['release']) {
+  const r2Store = new Map<string, { body: Buffer; metadata: Record<string, string>; checksumSha256?: string }>();
+  const cpKeys: string[] = [];
+  let useChecksumHeader = false;
+
+  const runAws = async (args: string[]) => {
+    if (args[0] === 's3api' && args[1] === 'head-object') {
+      const key = args[args.indexOf('--key') + 1]!;
+      const obj = r2Store.get(key);
+      if (!obj) {
+        const err = new Error(`An error occurred (404) when calling the HeadObject operation: Not Found`) as Error & { statusCode?: number };
+        err.statusCode = 404;
+        throw err;
+      }
+      return {
+        stdout: JSON.stringify({
+          ContentLength: obj.body.length,
+          Metadata: obj.metadata,
+          ...(useChecksumHeader && obj.checksumSha256 ? { ChecksumSHA256: obj.checksumSha256 } : {}),
+        }),
+        stderr: '',
+      };
+    }
+    if (args[0] === 's3' && args[1] === 'cp') {
+      const src = args[2]!;
+      const dest = args[3]!;
+      if (src.startsWith('s3://')) {
+        const key = src.replace(/^s3:\/\/my-bucket\//u, '');
+        const obj = r2Store.get(key);
+        if (!obj) {
+          const err = new Error('fatal error: An error occurred (404) when calling the GetObject operation: Key does not exist') as Error & { statusCode?: number };
+          err.statusCode = 404;
+          throw err;
+        }
+        writeFileSync(dest, obj.body);
+        return { stdout: '', stderr: '' };
+      }
+      expect(args).toContain(WINDOWS_TRANSITION_R2_CACHE_CONTROL);
+      const metaVal = args[args.indexOf('--metadata') + 1]!;
+      const metaSha = metaVal.replace(/^sha256=/u, '');
+      const key = dest.replace(/^s3:\/\/my-bucket\//u, '');
+      const body = readFileSync(src);
+      cpKeys.push(key);
+      r2Store.set(key, {
+        body,
+        metadata: { sha256: metaSha },
+        checksumSha256: createHash('sha256').update(body).digest('base64'),
+      });
+      return { stdout: '', stderr: '' };
+    }
+    throw new Error(`unexpected aws args: ${args.join(' ')}`);
+  };
+
+  const ghAssets: Array<{ name: string; size: number; digest?: string; browser_download_url?: string; body?: Buffer }> = [];
+  const ghCalls: string[][] = [];
+  const runGh = async (args: string[]) => {
+    ghCalls.push([...args]);
+    if (args[0] === 'api' && args[1] === `repos/${release.githubRepo}/releases/tags/${release.githubTag}`) {
+      return {
+        stdout: JSON.stringify({
+          assets: ghAssets.map(({ body: _b, ...rest }) => rest),
+        }),
+        stderr: '',
+      };
+    }
+    if (args[0] === 'release' && args[1] === 'upload') {
+      const file = args[3]!;
+      const hasClobber = args.includes('--clobber');
+      if (ghAssets.some((a) => a.name === release.bundleAssetName) && !hasClobber) {
+        throw new Error('asset already exists (no --clobber)');
+      }
+      const bytes = readFileSync(file);
+      ghAssets.length = 0;
+      ghAssets.push({
+        name: release.bundleAssetName,
+        size: bytes.length,
+        digest: `sha256:${sha256(bytes)}`,
+        browser_download_url: `https://gh.example.test/${release.bundleAssetName}`,
+        body: bytes,
+      });
+      return { stdout: '', stderr: '' };
+    }
+    throw new Error(`unexpected gh args: ${args.join(' ')}`);
+  };
+
+  return {
+    r2Store,
+    cpKeys,
+    ghAssets,
+    ghCalls,
+    setUseChecksumHeader: (v: boolean) => { useChecksumHeader = v; },
+    runAws,
+    runGh,
+  };
+}
+
 afterEach(() => {
   while (tempDirs.length > 0) {
     rmSync(tempDirs.pop()!, { recursive: true, force: true });
@@ -252,13 +347,55 @@ describe('windows-transition-archive script and release pinning', () => {
     }
   });
 
-  it('prepares windows-transition via R2/GitHub/bootstrap fallback, builds deterministic bundle, and rejects tampered/symlink tarballs', async () => {
+  it('prepares windows-transition via R2/GitHub/bootstrap fallback, repairs damaged transition dirs, and rejects unsafe targets before deletion', async () => {
     const workDir = makeTempDir();
-    const { srcDir, fullBundleBytes, slimBundleBytes, release } = buildSyntheticReleaseAndBundle(workDir);
+    const { srcDir, fullBundleBytes, slimBundlePath, slimBundleBytes, release } = buildSyntheticReleaseAndBundle(workDir);
     const artifactsDir = join(workDir, 'controlled-node-artifacts');
     const transitionDir = join(artifactsDir, WINDOWS_TRANSITION_ARCHIVE_SUBDIR);
 
-    // 1. Download via permanent R2 (respecting optional r2RootPrefix), extract only Windows files, verify bits.
+    // 1. Path safety checks BEFORE any deletion or download:
+    // (a) Empty / whitespace CLI flags & function parameters are rejected without touching cwd.
+    for (const flag of ['--out-dir', '--transition-dir', '--artifacts-dir']) {
+      expect(() =>
+        execFileSync('node', ['scripts/windows-transition-archive.mjs', 'prepare-dir', flag, '   '], {
+          cwd: workDir,
+          stdio: 'pipe',
+        }),
+      ).toThrow();
+    }
+    await expect(prepareWindowsTransitionDir({ transitionDir: '', release, retryDelayMs: 0 })).rejects.toThrow(/invalid_transition_dir/);
+    await expect(prepareWindowsTransitionDir({ transitionDir: '   ', release, retryDelayMs: 0 })).rejects.toThrow(/invalid_transition_dir/);
+    expect(() => extractWindowsTransitionFilesFromBundle({ bundlePath: slimBundlePath, transitionDir: undefined as unknown as string, release })).toThrow(/invalid_transition_dir/);
+
+    // (b) Reject cwd, ancestor of cwd, tmpdir root, main artifactsDir, and non-empty sentinel dirs without deleting anything!
+    const sentinelDir = join(workDir, 'sentinel-user-dir');
+    mkdirSync(sentinelDir, { recursive: true });
+    writeFileSync(join(sentinelDir, 'keep-me.txt'), 'important');
+    await expect(prepareWindowsTransitionDir({ transitionDir: sentinelDir, bundlePath: slimBundlePath, release, retryDelayMs: 0 })).rejects.toThrow(/unsafe_transition_dir/);
+    expect(readFileSync(join(sentinelDir, 'keep-me.txt'), 'utf8')).toBe('important');
+
+    const mainArtifactsTarget = join(workDir, 'main-artifacts');
+    mkdirSync(mainArtifactsTarget, { recursive: true });
+    writeFileSync(join(mainArtifactsTarget, 'imcodes-node-linux'), 'linux-bin');
+    await expect(prepareWindowsTransitionDir({ artifactsDir: mainArtifactsTarget, transitionDir: mainArtifactsTarget, bundlePath: slimBundlePath, release, retryDelayMs: 0 })).rejects.toThrow(/unsafe_transition_dir/);
+    expect(readFileSync(join(mainArtifactsTarget, 'imcodes-node-linux'), 'utf8')).toBe('linux-bin');
+
+    await expect(prepareWindowsTransitionDir({ transitionDir: process.cwd(), bundlePath: slimBundlePath, release, retryDelayMs: 0 })).rejects.toThrow(/unsafe_transition_dir/);
+    await expect(prepareWindowsTransitionDir({ transitionDir: dirname(process.cwd()), bundlePath: slimBundlePath, release, retryDelayMs: 0 })).rejects.toThrow(/unsafe_transition_dir/);
+    await expect(prepareWindowsTransitionDir({ transitionDir: tmpdir(), bundlePath: slimBundlePath, release, retryDelayMs: 0 })).rejects.toThrow(/unsafe_transition_dir/);
+
+    // (c) Custom new directory is allowed and populates cleanly.
+    const customNewDir = join(workDir, 'custom-new-transition');
+    const customRes = await prepareWindowsTransitionDir({
+      transitionDir: customNewDir,
+      bundlePath: slimBundlePath,
+      release,
+      retryDelayMs: 0,
+    });
+    expect(customRes).toMatchObject({ skipped: false, prepared: true, transitionDir: customNewDir });
+    expect(verifyWindowsTransitionDir({ transitionDir: customNewDir, release }).version).toBe(release.version);
+
+    // 2. Download via permanent R2 (respecting optional r2RootPrefix), extract only Windows files, verify bits.
     const requestedUrls: string[] = [];
     const preparedFromR2 = await prepareWindowsTransitionDir({
       artifactsDir,
@@ -299,7 +436,7 @@ describe('windows-transition-archive script and release pinning', () => {
     expect(rebuilt.sha256).toBe(release.bundleSha256);
     expect(rebuilt.sizeBytes).toBe(release.bundleSizeBytes);
 
-    // 2. Idempotent second run skips network download completely.
+    // 3. Idempotent second run skips network download completely.
     const secondRun = await prepareWindowsTransitionDir({
       artifactsDir,
       release,
@@ -310,7 +447,7 @@ describe('windows-transition-archive script and release pinning', () => {
     });
     expect(secondRun).toMatchObject({ skipped: true, prepared: false, transitionDir });
 
-    // 3. Tampered file on disk is caught by verifyWindowsTransitionDir and repaired via GitHub Release asset when R2 404s.
+    // 4. Tampered recognized transition dir is caught and repaired via GitHub Release asset when R2 404s.
     writeFileSync(join(transitionDir, 'imcodes-edge.exe'), Buffer.from('tampered'));
     expect(() => verifyWindowsTransitionDir({ transitionDir, release })).toThrow(/transition_file_size_mismatch|transition_file_sha256_mismatch/);
 
@@ -328,7 +465,7 @@ describe('windows-transition-archive script and release pinning', () => {
     });
     expect(repairedFromGh).toMatchObject({ prepared: true, bundleKind: 'transition' });
 
-    // 4. Bootstrap fallback from full controlled-node-image-bundle.tar.gz (only when matching fullImageBundleSha256).
+    // 5. Bootstrap fallback from full controlled-node-image-bundle.tar.gz (only when matching fullImageBundleSha256).
     rmSync(transitionDir, { recursive: true, force: true });
     const repairedFromBootstrap = await prepareWindowsTransitionDir({
       artifactsDir,
@@ -345,7 +482,7 @@ describe('windows-transition-archive script and release pinning', () => {
     expect(repairedFromBootstrap).toMatchObject({ prepared: true, bundleKind: 'full' });
     expect(existsSync(join(transitionDir, 'imcodes-node-macos'))).toBe(false);
 
-    // 5. Rejects symlink inside tarball (even if digest matches synthetic tampered release).
+    // 6. Rejects symlink inside tarball (even if digest matches synthetic tampered release).
     const symlinkSrc = join(workDir, 'symlink-src');
     mkdirSync(symlinkSrc, { recursive: true });
     symlinkSync('/etc/passwd', join(symlinkSrc, 'evil-link'));
@@ -362,7 +499,7 @@ describe('windows-transition-archive script and release pinning', () => {
       },
     })).toThrow(/unsafe_tar_entry_type/);
 
-    // 6. Rejects tampered explicit bundle digest fail-closed.
+    // 7. Rejects tampered explicit bundle digest fail-closed.
     const badBundle = join(workDir, 'bad-bundle.tar.gz');
     writeFileSync(badBundle, Buffer.from('not-the-bundle'));
     await expect(prepareWindowsTransitionDir({
@@ -372,7 +509,7 @@ describe('windows-transition-archive script and release pinning', () => {
       retryDelayMs: 0,
     })).rejects.toThrow(/explicit_bundle_invalid/);
 
-    // 7. controlled-node-image-bundle.mjs excludes windows-transition/ when packaging main artifacts dir.
+    // 8. controlled-node-image-bundle.mjs excludes windows-transition/ when packaging main artifacts dir.
     writeFileSync(join(artifactsDir, 'imcodes-node-linux'), Buffer.from('linux-main'));
     const slimTar = join(workDir, 'slim.tar.gz');
     packageControlledNodeImageBundle({ artifactsDir, outFile: slimTar });
@@ -381,7 +518,7 @@ describe('windows-transition-archive script and release pinning', () => {
     expect(listing).not.toContain('windows-transition');
   });
 
-  it('archives Windows transition release idempotently to both R2 (with R2_PREFIX) and GitHub Release and verifies digests', async () => {
+  it('archives idempotently to R2 and GitHub Release, avoids --clobber on missing assets, and never misreads transient read failures or spoofed R2 metadata', async () => {
     const workDir = makeTempDir();
     const { fullBundlePath, slimBundleBytes, release } = buildSyntheticReleaseAndBundle(workDir);
 
@@ -393,60 +530,7 @@ describe('windows-transition-archive script and release pinning', () => {
       github: { skipped: true, reason: 'missing_gh_token' },
     });
 
-    const r2Objects = new Map<string, { size: number; sha256: string }>();
-    const cpKeys: string[] = [];
-    const runAws = async (args: string[]) => {
-      if (args[0] === 's3api' && args[1] === 'head-object') {
-        const key = args[args.indexOf('--key') + 1]!;
-        const obj = r2Objects.get(key);
-        if (!obj) throw new Error('NotFound');
-        return {
-          stdout: JSON.stringify({
-            ContentLength: obj.size,
-            Metadata: { sha256: obj.sha256 },
-          }),
-          stderr: '',
-        };
-      }
-      if (args[0] === 's3' && args[1] === 'cp') {
-        const src = args[2]!;
-        const dest = args[3]!;
-        if (src.startsWith('s3://')) {
-          throw new Error('unexpected s3 download');
-        }
-        expect(args).toContain(WINDOWS_TRANSITION_R2_CACHE_CONTROL);
-        const metaVal = args[args.indexOf('--metadata') + 1]!;
-        const metaSha = metaVal.replace(/^sha256=/u, '');
-        const key = dest.replace(/^s3:\/\/my-bucket\//u, '');
-        cpKeys.push(key);
-        r2Objects.set(key, { size: statSync(src).size, sha256: metaSha });
-        return { stdout: '', stderr: '' };
-      }
-      throw new Error(`unexpected aws args: ${args.join(' ')}`);
-    };
-
-    const ghAssets: Array<{ name: string; size: number; digest?: string; browser_download_url?: string }> = [];
-    let ghUploadCount = 0;
-    const runGh = async (args: string[]) => {
-      if (args[0] === 'api' && args[1] === `repos/${release.githubRepo}/releases/tags/${release.githubTag}`) {
-        return { stdout: JSON.stringify({ assets: ghAssets }), stderr: '' };
-      }
-      if (args[0] === 'release' && args[1] === 'upload') {
-        expect(args).toContain('--clobber');
-        const file = args[3]!;
-        const bytes = readFileSync(file);
-        ghUploadCount += 1;
-        ghAssets.length = 0;
-        ghAssets.push({
-          name: release.bundleAssetName,
-          size: bytes.length,
-          digest: `sha256:${sha256(bytes)}`,
-        });
-        return { stdout: '', stderr: '' };
-      }
-      throw new Error(`unexpected gh args: ${args.join(' ')}`);
-    };
-
+    const mocks = makeInMemoryR2AndGhMocks(release);
     const env = {
       GH_TOKEN: 'ghs_test',
       R2_ACCOUNT_ID: 'acc-1',
@@ -456,13 +540,14 @@ describe('windows-transition-archive script and release pinning', () => {
       R2_PREFIX: 'tenant-a',
     };
 
+    // 1. Initial upload: missing GH asset uses `gh release upload` WITHOUT `--clobber`; manifest uploaded LAST to R2.
     const first = await archiveWindowsTransitionRemote({
       env,
       release,
       bundlePath: fullBundlePath,
       tmpParentDir: workDir,
-      runAws,
-      runGh,
+      runAws: mocks.runAws,
+      runGh: mocks.runGh,
       retryDelayMs: 0,
     });
     expect(first).toMatchObject({
@@ -471,48 +556,157 @@ describe('windows-transition-archive script and release pinning', () => {
       r2: { archived: true, r2Prefix: `tenant-a/${release.r2Prefix}` },
       github: { archived: true, tag: release.githubTag, assetName: release.bundleAssetName },
     });
-    expect(cpKeys[0]).toBe(`tenant-a/${release.r2Prefix}/${release.bundleAssetName}`);
-    expect(cpKeys[cpKeys.length - 1]).toBe(`tenant-a/${release.r2Prefix}/${release.r2Channel}/release-artifacts-manifest.json`);
-    expect(ghUploadCount).toBe(1);
+    expect(mocks.cpKeys[0]).toBe(`tenant-a/${release.r2Prefix}/${release.bundleAssetName}`);
+    expect(mocks.cpKeys[mocks.cpKeys.length - 1]).toBe(`tenant-a/${release.r2Prefix}/${release.r2Channel}/release-artifacts-manifest.json`);
+    const firstUploadArgs = mocks.ghCalls.find((c) => c[0] === 'release' && c[1] === 'upload')!;
+    expect(firstUploadArgs).not.toContain('--clobber');
 
-    // Second run verifies fixed digests on both R2 metadata & GitHub Release asset digest and skips uploads cleanly.
-    const beforeCpCount = cpKeys.length;
+    // 2. Subsequent idempotent run (using storage ChecksumSHA256 when available) performs ZERO uploads.
+    mocks.setUseChecksumHeader(true);
+    const beforeCpCount = mocks.cpKeys.length;
+    const beforeUploadCalls = mocks.ghCalls.filter((c) => c[0] === 'release' && c[1] === 'upload').length;
     const second = await archiveWindowsTransitionRemote({
       env,
       release,
       tmpParentDir: workDir,
-      runAws,
-      runGh,
+      runAws: mocks.runAws,
+      runGh: mocks.runGh,
       retryDelayMs: 0,
     });
-    expect(second).toMatchObject({
-      skipped: true,
-      reason: 'already_archived',
-      version: release.version,
-    });
-    expect(cpKeys.length).toBe(beforeCpCount);
-    expect(ghUploadCount).toBe(1);
+    expect(second).toMatchObject({ skipped: true, reason: 'already_archived', version: release.version });
+    expect(mocks.cpKeys.length).toBe(beforeCpCount);
+    expect(mocks.ghCalls.filter((c) => c[0] === 'release' && c[1] === 'upload').length).toBe(beforeUploadCalls);
 
-    // Tampered existing GitHub asset digest triggers re-upload verification & self-heal.
-    ghAssets[0] = {
-      name: release.bundleAssetName,
-      size: slimBundleBytes.length,
-      digest: `sha256:${'f'.repeat(64)}`,
-    };
-    const third = await archiveWindowsTransitionRemote({
+    // 3. Same-length corrupted R2 body keeping old Metadata.sha256 (and no storage ChecksumSHA256) MUST be detected and healed!
+    mocks.setUseChecksumHeader(false);
+    const r2BundleKey = `tenant-a/${release.r2Prefix}/${release.bundleAssetName}`;
+    const existingObj = mocks.r2Store.get(r2BundleKey)!;
+    const sameLengthBadBody = Buffer.alloc(existingObj.body.length, 0x78);
+    mocks.r2Store.set(r2BundleKey, {
+      body: sameLengthBadBody,
+      metadata: { sha256: release.bundleSha256 }, // Spoofed/stale metadata matching pinned hash!
+    });
+    const healR2 = await archiveWindowsTransitionRemote({
       env,
       release,
       bundlePath: fullBundlePath,
       tmpParentDir: workDir,
-      runAws,
-      runGh,
+      runAws: mocks.runAws,
+      runGh: mocks.runGh,
       retryDelayMs: 0,
     });
-    expect(third).toMatchObject({
+    expect(healR2).toMatchObject({
       archived: true,
-      r2: { skipped: true, reason: 'already_archived' },
+      r2: { archived: true, uploadedCount: 1 },
+      github: { skipped: true, reason: 'already_archived' },
+    });
+    expect(sha256(mocks.r2Store.get(r2BundleKey)!.body)).toBe(release.bundleSha256);
+
+    // 4. R2 transient 503 on head-object retries and FAILS non-zero rather than treating as missing or overwriting.
+    let headFailures = 0;
+    await expect(archiveWindowsTransitionRemote({
+      env: { ...env, GH_TOKEN: '' },
+      ghToken: '',
+      release,
+      tmpParentDir: workDir,
+      runAws: async (args) => {
+        if (args[0] === 's3api' && args[1] === 'head-object') {
+          headFailures += 1;
+          throw new Error('503 Service Unavailable');
+        }
+        return mocks.runAws(args);
+      },
+      retryDelayMs: 0,
+    })).rejects.toThrow(/503 Service Unavailable/);
+    expect(headFailures).toBe(3);
+
+    // 5. Existing GitHub asset without API `digest`: transient 500 during verification download retries cleanly WITHOUT `--clobber`.
+    mocks.ghAssets[0] = {
+      name: release.bundleAssetName,
+      size: slimBundleBytes.length,
+      browser_download_url: `https://gh.example.test/${release.bundleAssetName}`,
+      body: slimBundleBytes,
+    };
+    let dlAttempts = 0;
+    const flakyVerifyRes = await archiveWindowsTransitionRemote({
+      env: { GH_TOKEN: 'ghs_test' },
+      release,
+      tmpParentDir: workDir,
+      runGh: mocks.runGh,
+      fetchImpl: async () => {
+        dlAttempts += 1;
+        if (dlAttempts === 1) return new Response('upstream error', { status: 500 });
+        return new Response(slimBundleBytes, { status: 200 });
+      },
+      retryDelayMs: 0,
+    });
+    expect(flakyVerifyRes).toMatchObject({
+      skipped: true,
+      reason: 'already_archived',
+      github: { skipped: true, reason: 'already_archived' },
+    });
+    expect(dlAttempts).toBe(2);
+
+    // If verification download stays 500 after 3 retries, archive MUST fail non-zero and NEVER invoke `--clobber`!
+    const uploadCountBeforeDlFail = mocks.ghCalls.filter((c) => c[0] === 'release' && c[1] === 'upload').length;
+    await expect(archiveWindowsTransitionRemote({
+      env: { GH_TOKEN: 'ghs_test' },
+      release,
+      tmpParentDir: workDir,
+      runGh: mocks.runGh,
+      fetchImpl: async () => new Response('upstream error', { status: 502 }),
+      retryDelayMs: 0,
+    })).rejects.toThrow(/http_502/);
+    expect(mocks.ghCalls.filter((c) => c[0] === 'release' && c[1] === 'upload').length).toBe(uploadCountBeforeDlFail);
+
+    // 6. Post-upload query failure after successful upload retries read verification ONLY and NEVER re-uploads with `--clobber`.
+    mocks.ghAssets.length = 0;
+    let postVerifyApiFails = 0;
+    let uploadCallsInScenario6 = 0;
+    let clobberUsedInScenario6 = false;
+    const postVerifyRetryRes = await archiveWindowsTransitionRemote({
+      env: { GH_TOKEN: 'ghs_test' },
+      release,
+      bundlePath: fullBundlePath,
+      tmpParentDir: workDir,
+      runGh: async (args) => {
+        if (args[0] === 'api' && uploadCallsInScenario6 > 0 && postVerifyApiFails < 2) {
+          postVerifyApiFails += 1;
+          throw new Error('502 Bad Gateway');
+        }
+        if (args[0] === 'release' && args[1] === 'upload') {
+          uploadCallsInScenario6 += 1;
+          if (args.includes('--clobber')) clobberUsedInScenario6 = true;
+        }
+        return mocks.runGh(args);
+      },
+      retryDelayMs: 0,
+    });
+    expect(postVerifyRetryRes).toMatchObject({
+      archived: true,
       github: { archived: true, assetName: release.bundleAssetName },
     });
-    expect(ghUploadCount).toBe(2);
+    expect(uploadCallsInScenario6).toBe(1);
+    expect(clobberUsedInScenario6).toBe(false);
+    expect(postVerifyApiFails).toBe(2);
+
+    // 7. Confirmed tampered GitHub asset digest triggers replacement WITH `--clobber`.
+    mocks.ghAssets[0] = {
+      name: release.bundleAssetName,
+      size: slimBundleBytes.length,
+      digest: `sha256:${'f'.repeat(64)}`,
+    };
+    mocks.ghCalls.length = 0;
+    const healGh = await archiveWindowsTransitionRemote({
+      env: { GH_TOKEN: 'ghs_test' },
+      release,
+      bundlePath: fullBundlePath,
+      tmpParentDir: workDir,
+      runGh: mocks.runGh,
+      retryDelayMs: 0,
+    });
+    expect(healGh).toMatchObject({ archived: true, github: { archived: true } });
+    const clobberArgs = mocks.ghCalls.find((c) => c[0] === 'release' && c[1] === 'upload')!;
+    expect(clobberArgs).toContain('--clobber');
   });
 });
