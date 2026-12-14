@@ -25,6 +25,30 @@ export function isValidImcodesSessionName(sessionName: string): boolean {
   return IMCODES_SESSION_NAME_PATTERN.test(sessionName);
 }
 
+export function isSubSessionName(sessionName: string): boolean {
+  return sessionName.startsWith('deck_sub_');
+}
+
+export function parseMainSessionName(sessionName: string): { project: string; role: 'brain' | `w${number}` } | null {
+  const match = /^deck_(.+)_(brain|w\d+)$/.exec(sessionName);
+  if (!match) return null;
+  return {
+    project: match[1],
+    role: match[2] as 'brain' | `w${number}`,
+  };
+}
+
+export function isWorkerSessionName(sessionName: string): boolean {
+  const parsed = parseMainSessionName(sessionName);
+  return Boolean(parsed && parsed.role !== 'brain');
+}
+
+export function isNavigableMainSession(session: { name: string; role?: string | null }): boolean {
+  return !isSubSessionName(session.name)
+    && !isWorkerSessionName(session.name)
+    && session.role === 'brain';
+}
+
 /**
  * The web client hides legacy project workers (`deck_<project>_wN`) from normal
  * navigation. Unlabelled, daemon-created workers therefore must not appear in

@@ -3385,4 +3385,21 @@ describe('styles.css regression contracts', () => {
     expect(cssWithoutComments).toMatch(/\.chat-view:not\(\.chat-view-preview\)\s+:is\(\.chat-collab-card,\s*\.delegation-reply-card,\s*\.peer-audit-result-card,\s*\.task-pair-event-card,\s*\.ask-question-timeline-card\)\s+:is\(\.chat-table,\s*\.chat-table th,\s*\.chat-table td\)\s*\{[^}]*font-size:\s*inherit;/s);
     expect(cssWithoutComments).toMatch(/\.chat-view:not\(\.chat-view-preview\)\s+\.ask-question-timeline-card\s+\.ask-question-timeline-question[\s\S]*?font-size:\s*var\(--imcodes-chat-font-size,\s*14px\);/);
   });
+
+  it('keeps WorkspaceSessionPickerModal server switcher tabs horizontally scrollable and dialog bounded on mobile', () => {
+    const dialogRule = cssWithoutComments.match(/\.workspace-picker-dialog\s*\{([^}]*)\}/)?.[1] ?? '';
+    expect(dialogRule).toContain('max-height: min(100%, 640px)');
+    expect(dialogRule).toContain('overflow: hidden');
+    expect(dialogRule).toContain('box-sizing: border-box');
+
+    const tabsRule = cssWithoutComments.match(/\.workspace-picker-tabs\s*\{([^}]*)\}/)?.[1] ?? '';
+    expect(tabsRule).toContain('overflow-x: auto');
+    expect(tabsRule).toContain('max-width: 100%');
+    expect(tabsRule).toContain('min-width: 0');
+    expect(tabsRule).toContain('flex-shrink: 0');
+
+    const tabRule = cssWithoutComments.match(/\.workspace-picker-tab\s*\{([^}]*)\}/)?.[1] ?? '';
+    expect(tabRule).toContain('flex: 0 0 auto');
+    expect(tabRule).toContain('white-space: nowrap');
+  });
 });

@@ -418,9 +418,10 @@ describe('App Workspace Aggregate integration', () => {
     expect(serverPrefs.has(WORKSPACE_AGGREGATE_PREF_KEY)).toBe(true);
     expect(String(serverPrefs.get(WORKSPACE_AGGREGATE_PREF_KEY))).not.toContain('deck_beta_brain');
 
-    // Open + cross-server picker modal from Workspace bar
+    // Open + cross-server picker modal from Workspace bar and switch to srv-2 tab
     fireEvent.click(screen.getByTestId('workspace-add-session-btn'));
     expect(await screen.findByTestId('workspace-picker-overlay')).toBeTruthy();
+    fireEvent.click(screen.getByTestId('workspace-picker-server-tab-srv-2'));
     await waitFor(() => {
       expect(screen.getByTestId('workspace-picker-item-srv-2-deck_beta_brain')).toBeTruthy();
     });
@@ -492,7 +493,8 @@ describe('App Workspace Aggregate integration', () => {
       expect(screen.getByTestId('session-pane-deck_alpha_brain').getAttribute('data-active')).toBe('true');
     });
 
-    // Uncheck the last remaining session -> shows empty state and zero active SessionPane
+    // Uncheck the last remaining session -> switch to srv-1 tab (or Selected tab) and uncheck Alpha -> shows empty state and zero active SessionPane
+    fireEvent.click(screen.getByTestId('workspace-picker-server-tab-srv-1'));
     fireEvent.click(screen.getByTestId('workspace-picker-item-srv-1-deck_alpha_brain'));
     await waitFor(() => {
       expect(screen.getByTestId('workspace-empty-state')).toBeTruthy();
@@ -1123,6 +1125,7 @@ describe('App Workspace Aggregate integration', () => {
 
     // Uncheck Shared B in Picker while attempt #1 is in-flight -> shows empty state
     fireEvent.click(screen.getByTestId('workspace-add-session-btn'));
+    fireEvent.click(await screen.findByTestId('workspace-picker-server-tab-srv-shared'));
     const pickerB = await screen.findByTestId('workspace-picker-item-srv-shared-deck_shared_b');
     fireEvent.click(pickerB);
     await waitFor(() => {
@@ -1353,6 +1356,7 @@ describe('App Workspace Aggregate integration', () => {
 
     // Uncheck Shared B in Picker while fallback grant is in-flight, then immediately re-check it
     fireEvent.click(screen.getByTestId('workspace-add-session-btn'));
+    fireEvent.click(await screen.findByTestId('workspace-picker-server-tab-srv-shared'));
     const pickerB = await screen.findByTestId('workspace-picker-item-srv-shared-deck_shared_b');
     fireEvent.click(pickerB);
     await waitFor(() => {

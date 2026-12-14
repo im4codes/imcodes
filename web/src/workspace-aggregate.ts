@@ -8,6 +8,7 @@ import type { SubSession } from './hooks/useSubSessions.js';
 import { formatSessionTabLabel } from './format-label.js';
 import { getServerPresence, type UnifiedServerItem } from './unified-server-projection.js';
 import { safeLocalStorageSetItem, safeLocalStorageRemoveItem } from './local-storage-quota.js';
+import { isSubSessionName, isWorkerSessionName } from './session-list-merge.js';
 import { resolveSharedEntryForWorkspaceSession } from './shared-server-tabs.js';
 import type { SessionInfo } from './types.js';
 
@@ -93,7 +94,7 @@ export function isWorkspaceAggregateEligibleSessionName(sessionName: string | nu
   if (typeof sessionName !== 'string') return false;
   const trimmed = sessionName.trim();
   if (!trimmed) return false;
-  return !trimmed.startsWith('deck_sub_');
+  return !isSubSessionName(trimmed) && !isWorkerSessionName(trimmed);
 }
 
 function normalizeOptionalString(value: unknown): string | undefined {
@@ -318,22 +319,27 @@ export function resolveWorkspaceAggregateTabs(params: {
 
   const brainByKey = new Map<string, GlobalTaskBrainSummary>();
   for (const b of brains) {
+    if (b.accessScope === 'org_oversight') continue;
+    if (!isWorkspaceAggregateEligibleSessionName(b.sessionName)) continue;
+    if (serversLoaded && !serverById.has(b.serverId)) continue;
     brainByKey.set(workspaceAggregateItemKey(b.serverId, b.sessionName), b);
   }
 
   const activeSessionByName = new Map<string, SessionInfo>();
   for (const s of activeServerSessions) activeSessionByName.set(s.name, s);
 
-  return items.map((item) => {
+  return items
+    .filter((item) => isWorkspaceAggregateEligibleSessionName(item.sessionName))
+    .map((item) => {
     const tabId = encodeWorkspaceAggregateTabId(item.serverId, item.sessionName);
     const server = serverById.get(item.serverId);
     const brain = brainByKey.get(workspaceAggregateItemKey(item.serverId, item.sessionName));
 
-    const serverMissing = serversLoaded && !server && !brain;
+    const serverMissing = serversLoaded && !server;
     const serverOnline = server
       ? getServerPresence(server) === 'online'
-      : Boolean(brain?.serverOnline);
-    const serverName = server?.name || brain?.serverName || item.serverName || item.serverId;
+      : (!serversLoaded && Boolean(brain?.serverOnline));
+    const serverName = server?.name || (!serverMissing ? brain?.serverName : undefined) || item.serverName || item.serverId;
     const isSharedIn = Boolean(server?.isSharedIn);
 
     const isOnActiveServer = activeServerId !== null && item.serverId === activeServerId;
@@ -365,25 +371,26 @@ export function resolveWorkspaceAggregateTabs(params: {
       || sharedGrantMissing
       || (isOnActiveServer && activeServerSessionsLoaded && serverOnline && !activeLive),
     );
+    const effectiveBrain = !serverMissing && !sharedGrantMissing ? brain : undefined;
 
     // Priority:
-    // - On active server: direct WS/REST activeLive > brain > item
-    // - On non-active server: live globalTaskModeStore brain > matchingSharedEntry > cached REST snapshot > item
+    // - On active server: direct WS/REST activeLive > effectiveBrain > item
+    // - On non-active server: live globalTaskModeStore effectiveBrain > matchingSharedEntry > cached REST snapshot > item
     const project = isOnActiveServer
-      ? (activeLive?.project || brain?.projectName || item.project || item.sessionName)
-      : (brain?.projectName || cachedLive?.project || item.project || item.sessionName);
+      ? (activeLive?.project || effectiveBrain?.projectName || item.project || item.sessionName)
+      : (effectiveBrain?.projectName || cachedLive?.project || item.project || item.sessionName);
     const rawLabel = isOnActiveServer
-      ? (activeLive?.label ?? (brain?.label || item.label || null))
-      : (brain?.label || matchingSharedEntry?.targetLabel || cachedLive?.label || item.label || null);
+      ? (activeLive?.label ?? (effectiveBrain?.label || item.label || null))
+      : (effectiveBrain?.label || matchingSharedEntry?.targetLabel || cachedLive?.label || item.label || null);
     const agentType = isOnActiveServer
-      ? (activeLive?.agentType || brain?.agentType || item.agentType || 'worker')
-      : (brain?.agentType || cachedLive?.agentType || item.agentType || 'worker');
+      ? (activeLive?.agentType || effectiveBrain?.agentType || item.agentType || 'worker')
+      : (effectiveBrain?.agentType || cachedLive?.agentType || item.agentType || 'worker');
     const state: SessionInfo['state'] = serverMissing || sessionMissing || !serverOnline
       ? 'stopped'
       : isOnActiveServer && activeLive
         ? activeLive.state
-        : brain
-          ? normalizeBrainState(brain.state, serverOnline)
+        : effectiveBrain
+          ? normalizeBrainState(effectiveBrain.state, serverOnline)
           : cachedLive
             ? cachedLive.state
             : 'unknown';

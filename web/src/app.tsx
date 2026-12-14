@@ -16900,6 +16900,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   const handleRemoveWorkspaceAggregateTab = useCallback((tab: ResolvedWorkspaceAggregateTab) => {
     invalidateWorkspacePendingForTarget(tab.serverId, tab.sessionName);
     const remaining = removeWorkspaceAggregateItem(workspaceAggregateItemsRef.current, tab.serverId, tab.sessionName);
+    workspaceAggregateItemsRef.current = remaining;
     setWorkspaceAggregateRawPref({ version: 1, items: remaining });
   }, [invalidateWorkspacePendingForTarget, setWorkspaceAggregateRawPref]);
 
@@ -16948,6 +16949,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     const currentItems = workspaceAggregateItemsRef.current;
     const wasEmpty = currentItems.length === 0;
     const next = toggleWorkspaceAggregateItem(currentItems, input);
+    workspaceAggregateItemsRef.current = next.items;
     setWorkspaceAggregateRawPref({ version: 1, items: next.items });
     if (!next.added) {
       invalidateWorkspacePendingForTarget(input.serverId, input.sessionName);
@@ -17019,6 +17021,10 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     setShowWorkspacePicker(true);
   }, []);
 
+  const handleCloseWorkspacePicker = useCallback(() => {
+    setShowWorkspacePicker(false);
+  }, []);
+
   const handleWorkspaceFetchedSessions = useCallback((serverId: string, loaded: SessionInfo[]) => {
     setWorkspaceCachedSessions((prev) => {
       const next = new Map(prev);
@@ -17077,7 +17083,9 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       return;
     }
     if (resolvedAggregateTabs.length === 0) {
-      pendingAggregateTargetRef.current = null;
+      if (latestItems.length === 0) {
+        pendingAggregateTargetRef.current = null;
+      }
       if (activeSessionRef.current !== null) {
         setActiveSession(null, { remember: false });
       }
@@ -22228,7 +22236,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       {showWorkspacePicker && (
         <WorkspaceSessionPickerModal
           open={showWorkspacePicker}
-          onClose={() => setShowWorkspacePicker(false)}
+          onClose={handleCloseWorkspacePicker}
           servers={unifiedServers}
           activeServerId={selectedServerId}
           activeServerSessions={visibleMainSessions}

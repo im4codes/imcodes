@@ -35,6 +35,19 @@ import {
   buildTransportPendingSyncPatch,
   hasTransportPendingSyncSnapshot,
 } from './transport-queue.js';
+import {
+  isNavigableMainSession,
+  isSubSessionName,
+  isWorkerSessionName,
+  parseMainSessionName,
+} from '@shared/session-scope.js';
+
+export {
+  isNavigableMainSession,
+  isSubSessionName,
+  isWorkerSessionName,
+  parseMainSessionName,
+};
 
 /**
  * Minimum shape of the daemon's `session_list` entry consumed here. Kept
@@ -104,19 +117,6 @@ export interface IncomingSessionListEntry {
   executionTemplateIneligibleReason?: string;
 }
 
-export function isSubSessionName(sessionName: string): boolean {
-  return sessionName.startsWith('deck_sub_');
-}
-
-export function parseMainSessionName(sessionName: string): { project: string; role: SessionInfo['role'] } | null {
-  const match = /^deck_(.+)_(brain|w\d+)$/.exec(sessionName);
-  if (!match) return null;
-  return {
-    project: match[1],
-    role: match[2] as SessionInfo['role'],
-  };
-}
-
 /**
  * Resolves a shared-entry session's project identifier. The server's `title`
  * field is a display label (the session's own label, or its project name if
@@ -128,17 +128,6 @@ export function parseMainSessionName(sessionName: string): { project: string; ro
  */
 export function resolveSharedSessionProject(sessionName: string, title: string): string {
   return parseMainSessionName(sessionName)?.project || title || sessionName;
-}
-
-export function isWorkerSessionName(sessionName: string): boolean {
-  const parsed = parseMainSessionName(sessionName);
-  return Boolean(parsed && parsed.role !== 'brain');
-}
-
-export function isNavigableMainSession(session: { name: string; role?: string | null }): boolean {
-  return !isSubSessionName(session.name)
-    && !isWorkerSessionName(session.name)
-    && session.role === 'brain';
 }
 
 export function mergeSessionListEntry(

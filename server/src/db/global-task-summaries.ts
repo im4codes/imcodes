@@ -29,6 +29,7 @@ import {
   type GlobalTaskSummaryRow,
 } from '../../../shared/global-task-mode.js';
 import { NODE_ROLE } from '../../../shared/remote-exec.js';
+import { isSubSessionName, isWorkerSessionName } from '../../../shared/session-scope.js';
 import { TASK_PAIR_NO_AUDITOR } from '../../../shared/task-pair.js';
 import {
   fallbackReadableSessionDisplay,
@@ -1269,8 +1270,8 @@ export async function listGlobalTaskSnapshotWithAccessForUser(
   }
 
   const serverPlaceholders = activeServerIds.map((_, idx) => `$${idx + 1}`).join(', ');
-  const sessionRows = await db.query<Pick<DbSession, 'server_id' | 'name' | 'project_name' | 'label' | 'state' | 'agent_type'>>(
-    `SELECT server_id, name, project_name, label, state, agent_type
+  const sessionRows = await db.query<Pick<DbSession, 'server_id' | 'name' | 'project_name' | 'label' | 'state' | 'agent_type' | 'role'>>(
+    `SELECT server_id, name, project_name, label, state, agent_type, role
        FROM sessions
       WHERE server_id IN (${serverPlaceholders})
       ORDER BY created_at ASC`,
@@ -1281,7 +1282,8 @@ export async function listGlobalTaskSnapshotWithAccessForUser(
   const liveSessionProjectByKey = new Map<string, string>();
   const brains: GlobalTaskBrainSummary[] = [];
   for (const sess of sessionRows) {
-    if (!sess.name || sess.name.startsWith('deck_sub_')) continue;
+    if (!sess.name || isSubSessionName(sess.name) || isWorkerSessionName(sess.name)) continue;
+    if (sess.role && sess.role !== 'brain') continue;
     const access = accessByServerId.get(sess.server_id);
     if (!access || !isRowAllowedByAccess(access, sess.name)) continue;
     const meta = serverMetaById.get(sess.server_id);

@@ -36554,16 +36554,20 @@ html.pro-unlocked .settings-page-root::-webkit-scrollbar-thumb:hover {
 }
 
 .workspace-picker-dialog {
+  width: 100%;
   max-width: 520px;
-  max-height: min(82vh, 640px);
-  padding: 18px;
-  gap: 12px;
+  max-height: min(100%, 640px);
+  padding: 16px;
+  gap: 10px;
+  overflow: hidden;
+  box-sizing: border-box;
 }
 .workspace-picker-header {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 12px;
+  flex-shrink: 0;
 }
 .workspace-picker-title-wrap {
   display: flex;
@@ -36580,14 +36584,18 @@ html.pro-unlocked .settings-page-root::-webkit-scrollbar-thumb:hover {
   font-size: 15px;
   font-weight: 700;
   color: #f8fafc;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .workspace-picker-close {
   background: transparent;
   border: 1px solid rgba(255, 255, 255, 0.14);
   border-radius: 8px;
   color: #94a3b8;
-  width: 28px;
-  height: 28px;
+  width: 30px;
+  height: 30px;
+  flex-shrink: 0;
   cursor: pointer;
   display: inline-flex;
   align-items: center;
@@ -36597,8 +36605,88 @@ html.pro-unlocked .settings-page-root::-webkit-scrollbar-thumb:hover {
   color: #f8fafc;
   border-color: rgba(255, 255, 255, 0.28);
 }
+.workspace-picker-tabs {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  overflow-x: auto;
+  overflow-y: hidden;
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior-x: contain;
+  scrollbar-width: none;
+  padding: 2px 0;
+}
+.workspace-picker-tabs::-webkit-scrollbar {
+  display: none;
+}
+.workspace-picker-tab {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 34px;
+  max-width: 190px;
+  padding: 6px 10px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: rgba(15, 23, 42, 0.72);
+  color: #cbd5e1;
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: border-color 0.15s ease, background 0.15s ease, color 0.15s ease;
+}
+.workspace-picker-tab:hover {
+  border-color: rgba(34, 211, 238, 0.4);
+  color: #f8fafc;
+}
+.workspace-picker-tab.is-active {
+  border-color: rgba(34, 211, 238, 0.72);
+  background: rgba(8, 145, 178, 0.24);
+  color: #ecfeff;
+}
+.workspace-picker-tab-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.workspace-picker-tab-shared {
+  font-size: 10px;
+  font-weight: 600;
+  color: #a5f3fc;
+  background: rgba(34, 211, 238, 0.14);
+  padding: 1px 5px;
+  border-radius: 999px;
+  flex-shrink: 0;
+}
+.workspace-picker-tab-badge {
+  min-width: 16px;
+  height: 16px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: rgba(34, 211, 238, 0.22);
+  color: #67e8f9;
+  font-size: 10px;
+  font-weight: 700;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+.workspace-picker-tab.is-active .workspace-picker-tab-badge {
+  background: #22d3ee;
+  color: #082f49;
+}
 .workspace-picker-search-wrap {
   display: flex;
+  flex-shrink: 0;
 }
 .workspace-picker-search {
   width: 100%;
@@ -36608,16 +36696,23 @@ html.pro-unlocked .settings-page-root::-webkit-scrollbar-thumb:hover {
   border: 1px solid rgba(255, 255, 255, 0.14);
   background: #0b1018;
   color: #f8fafc;
-  font-size: 13px;
+  font-size: 14px;
   outline: none;
+}
+@media (max-width: 768px) {
+  .workspace-picker-search {
+    font-size: 16px;
+  }
 }
 .workspace-picker-search:focus {
   border-color: rgba(34, 211, 238, 0.65);
 }
 .workspace-picker-list {
   flex: 1 1 auto;
-  min-height: 160px;
+  min-height: 120px;
   overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior: contain;
   display: flex;
   flex-direction: column;
   gap: 12px;
@@ -36769,6 +36864,7 @@ html.pro-unlocked .settings-page-root::-webkit-scrollbar-thumb:hover {
   gap: 12px;
   padding-top: 6px;
   border-top: 1px solid rgba(255, 255, 255, 0.08);
+  flex-shrink: 0;
 }
 .workspace-picker-selected-count {
   font-size: 12px;

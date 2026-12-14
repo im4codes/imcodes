@@ -12,11 +12,14 @@ import type { SessionInfo } from '../types.js';
 import {
   deriveAggregateDisplayLabel,
   hasWorkspaceAggregateItem,
+  isWorkspaceAggregateEligibleSessionName,
   workspaceAggregateItemKey,
   type WorkspaceAggregateItem,
   type WorkspaceAggregateItemInput,
 } from '../workspace-aggregate.js';
 import { WorkspaceIcon } from './SessionActionMenuIcon.js';
+
+const SELECTED_TAB_ID = '__selected__';
 
 export interface WorkspacePickerSessionEntry {
   serverId: string;
@@ -69,6 +72,20 @@ function mapRestRowsToSessionInfo(rows: readonly ServerSessionRow[]): SessionInf
   }));
 }
 
+function resolveDefaultTab(
+  servers: readonly UnifiedServerItem[],
+  activeServerId: string | null,
+  hasSelectedItems: boolean,
+): string | null {
+  if (activeServerId && servers.some((s) => s.id === activeServerId)) {
+    return activeServerId;
+  }
+  if (servers.length > 0) {
+    return servers[0]!.id;
+  }
+  return hasSelectedItems ? SELECTED_TAB_ID : null;
+}
+
 export function WorkspaceSessionPickerModal({
   open,
   onClose,
@@ -85,55 +102,85 @@ export function WorkspaceSessionPickerModal({
 }: WorkspaceSessionPickerModalProps) {
   const { t } = useTranslation();
   const [query, setQuery] = useState('');
-  const [loadingServers, setLoadingServers] = useState(false);
+  const [activeTab, setActiveTab] = useState<string | null>(null);
+  const [loadingByServer, setLoadingByServer] = useState<Record<string, boolean>>({});
   const [fetchedSessionsByServer, setFetchedSessionsByServer] = useState<Record<string, SessionInfo[]>>({});
-  const searchInputRef = useRef<HTMLInputElement>(null);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+  const wasOpenRef = useRef(false);
 
+  const eligibleSelectedItems = useMemo(
+    () => selectedItems.filter((item) => isWorkspaceAggregateEligibleSessionName(item.sessionName)),
+    [selectedItems],
+  );
+
+  // Bind Escape listener and reset transient modal state only on open/close transitions.
+  // Never auto-focus the search input so mobile/iOS IME does not pop up automatically.
   useEffect(() => {
     if (!open) {
       setQuery('');
+      setActiveTab(null);
+      setLoadingByServer({});
       return;
     }
-    const focusTimer = window.setTimeout(() => {
-      searchInputRef.current?.focus();
-    }, 0);
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         e.preventDefault();
-        onClose();
+        onCloseRef.current();
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => {
-      window.clearTimeout(focusTimer);
       window.removeEventListener('keydown', onKeyDown);
     };
-  }, [open, onClose]);
+  }, [open]);
+
+  // Initialize activeTab on open without resetting it when parent re-renders or heartbeats arrive.
+  useEffect(() => {
+    if (!open) {
+      wasOpenRef.current = false;
+      return;
+    }
+    const justOpened = !wasOpenRef.current;
+    wasOpenRef.current = true;
+    const hasSelected = eligibleSelectedItems.length > 0;
+
+    setActiveTab((prev) => {
+      if (justOpened) {
+        return resolveDefaultTab(servers, activeServerId, hasSelected);
+      }
+      if (prev === SELECTED_TAB_ID) {
+        return hasSelected ? prev : resolveDefaultTab(servers, activeServerId, false);
+      }
+      if (prev !== null && servers.some((s) => s.id === prev)) {
+        return prev;
+      }
+      return resolveDefaultTab(servers, activeServerId, hasSelected);
+    });
+  }, [open, servers, activeServerId, eligibleSelectedItems.length]);
 
   const restTargetIdsKey = useMemo(
     () => servers
-      .filter((s) => (
-        s.id !== activeServerId
-        && (!s.isSharedIn || hasWholeServerShareGrant(sharedEntries ?? [], s.id, deniedSharedEntryIds))
-      ))
+      .filter((s) => s.id !== activeServerId && !s.isSharedIn)
       .map((s) => s.id)
       .join('\0'),
-    [servers, activeServerId, sharedEntries, deniedSharedEntryIds],
+    [servers, activeServerId],
   );
 
   useEffect(() => {
     if (!open) return;
-    const targets = servers.filter((s) => (
-      s.id !== activeServerId
-      && (!s.isSharedIn || hasWholeServerShareGrant(sharedEntries ?? [], s.id, deniedSharedEntryIds))
-    ));
+    const targets = servers.filter((s) => s.id !== activeServerId && !s.isSharedIn);
     if (targets.length === 0) {
-      setLoadingServers(false);
+      setLoadingByServer({});
       return;
     }
     const ctrl = new AbortController();
     let cancelled = false;
-    setLoadingServers(true);
+    const initialLoading: Record<string, boolean> = {};
+    for (const target of targets) {
+      initialLoading[target.id] = true;
+    }
+    setLoadingByServer(initialLoading);
 
     const loadServer = async (server: UnifiedServerItem) => {
       try {
@@ -146,17 +193,21 @@ export function WorkspaceSessionPickerModal({
               }),
             );
         if (cancelled) return;
-        const mainOnly = loaded.filter(isNavigableMainSession);
+        const mainOnly = loaded.filter(
+          (s) => isNavigableMainSession(s) && isWorkspaceAggregateEligibleSessionName(s.name),
+        );
         setFetchedSessionsByServer((prev) => ({ ...prev, [server.id]: mainOnly }));
         onFetchedServerSessions?.(server.id, mainOnly);
       } catch {
         // Offline/inaccessible server — keep brains/sharedEntries/selected fallback silently.
+      } finally {
+        if (!cancelled) {
+          setLoadingByServer((prev) => ({ ...prev, [server.id]: false }));
+        }
       }
     };
 
-    void Promise.allSettled(targets.map(loadServer)).finally(() => {
-      if (!cancelled) setLoadingServers(false);
-    });
+    void Promise.allSettled(targets.map(loadServer));
 
     return () => {
       cancelled = true;
@@ -165,73 +216,60 @@ export function WorkspaceSessionPickerModal({
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, restTargetIdsKey, activeServerId]);
 
-  const groups = useMemo((): WorkspacePickerServerGroup[] => {
+  const {
+    serverEntries,
+    selectedGroups,
+    searchGroups,
+    selectedCountByServer,
+    anyServerLoading,
+  } = useMemo(() => {
     const serverById = new Map<string, UnifiedServerItem>();
     for (const s of servers) serverById.set(s.id, s);
 
-    const orderedServerIds: string[] = [];
-    const seenServerIds = new Set<string>();
-    const pushServerId = (sid: string) => {
-      if (!sid || seenServerIds.has(sid)) return;
-      seenServerIds.add(sid);
-      orderedServerIds.push(sid);
-    };
-
-    for (const s of servers) pushServerId(s.id);
-    for (const b of brains) pushServerId(b.serverId);
-    for (const entry of sharedEntries ?? []) {
-      if (entry.status === 'active' && !deniedSharedEntryIds?.has(entry.id)) {
-        pushServerId(entry.serverId);
-      }
+    const selectedCountMap = new Map<string, number>();
+    for (const item of eligibleSelectedItems) {
+      selectedCountMap.set(item.serverId, (selectedCountMap.get(item.serverId) ?? 0) + 1);
     }
-    for (const item of selectedItems) pushServerId(item.serverId);
 
-    const needle = query.trim().toLowerCase();
-    const result: WorkspacePickerServerGroup[] = [];
+    const authorizedSessionMap = new Map<string, WorkspacePickerSessionEntry>();
+    const entries: Array<{ server: UnifiedServerItem; group: WorkspacePickerServerGroup; selectedCount: number }> = [];
 
-    for (const serverId of orderedServerIds) {
-      const server = serverById.get(serverId);
-      const brainsForServer = brains.filter((b) => b.serverId === serverId);
-      const sharedForServer = filterActiveSharedEntriesForServer(sharedEntries ?? [], serverId, deniedSharedEntryIds);
-      const selectedForServer = selectedItems.filter((it) => it.serverId === serverId);
-      const online = server
-        ? getServerPresence(server) === 'online'
-        : Boolean(brainsForServer.some((b) => b.serverOnline));
-      const missing = !server && brainsForServer.length === 0 && sharedForServer.length === 0;
-      const serverName = server?.name
-        || brainsForServer[0]?.serverName
-        || sharedForServer[0]?.serverName
-        || selectedForServer[0]?.serverName
-        || serverId;
+    for (const server of servers) {
+      const serverId = server.id;
+      const online = getServerPresence(server) === 'online';
+      const sharedForServer = filterActiveSharedEntriesForServer(
+        sharedEntries ?? [],
+        serverId,
+        deniedSharedEntryIds,
+      );
+      const hasWholeGrant = !server.isSharedIn
+        || hasWholeServerShareGrant(sharedEntries ?? [], serverId, deniedSharedEntryIds);
+      const allowedSharedMainNames = new Set<string>();
+      for (const entry of sharedForServer) {
+        if (entry.target.kind === 'main' && isWorkspaceAggregateEligibleSessionName(entry.target.sessionName)) {
+          allowedSharedMainNames.add(entry.target.sessionName);
+        }
+      }
+      const brainsForServer = brains.filter(
+        (b) => b.serverId === serverId
+          && b.accessScope !== 'org_oversight'
+          && isWorkspaceAggregateEligibleSessionName(b.sessionName),
+      );
 
       const sessionMap = new Map<string, WorkspacePickerSessionEntry>();
       const upsert = (entry: WorkspacePickerSessionEntry, overwrite: boolean) => {
+        if (!isWorkspaceAggregateEligibleSessionName(entry.sessionName)) return;
+        if (server.isSharedIn && !hasWholeGrant && !allowedSharedMainNames.has(entry.sessionName)) return;
         const key = workspaceAggregateItemKey(entry.serverId, entry.sessionName);
         const existing = sessionMap.get(key);
         if (!existing || overwrite) {
-          sessionMap.set(key, existing ? { ...existing, ...entry } : entry);
+          const merged = existing ? { ...existing, ...entry } : entry;
+          sessionMap.set(key, merged);
+          authorizedSessionMap.set(key, merged);
         }
       };
 
-      // Priority 1 (base): currently selected items (so removed/missing items remain toggleable)
-      for (const item of selectedForServer) {
-        upsert({
-          serverId,
-          sessionName: item.sessionName,
-          displayLabel: deriveAggregateDisplayLabel({
-            label: item.label,
-            project: item.project,
-            sessionName: item.sessionName,
-          }),
-          ...(item.label ? { rawLabel: item.label } : {}),
-          project: item.project || item.sessionName,
-          agentType: item.agentType || 'worker',
-          state: online ? 'unknown' : 'stopped',
-          missing: missing || (serverId === activeServerId && online && !activeServerSessions.some((s) => s.name === item.sessionName)),
-        }, false);
-      }
-
-      // Priority 2: explicit main share grants on shared-in servers (works even without globalTaskModeStore snapshot)
+      // Priority 1: explicit main share grants on shared-in servers
       for (const entry of sharedForServer) {
         if (entry.target.kind !== 'main') continue;
         const sessionName = entry.target.sessionName;
@@ -251,8 +289,10 @@ export function WorkspaceSessionPickerModal({
         }, true);
       }
 
-      // Priority 3: fetched REST sessions for non-active servers
-      const restSessions = serverId !== activeServerId ? (fetchedSessionsByServer[serverId] ?? []) : [];
+      // Priority 2: fetched REST sessions for non-active owned servers
+      const restSessions = !server.isSharedIn && serverId !== activeServerId
+        ? (fetchedSessionsByServer[serverId] ?? [])
+        : [];
       for (const s of restSessions) {
         if (!isNavigableMainSession(s)) continue;
         upsert({
@@ -271,7 +311,7 @@ export function WorkspaceSessionPickerModal({
         }, true);
       }
 
-      // Priority 4: live globalTaskModeStore brains across all servers (beats REST snapshot)
+      // Priority 3: live globalTaskModeStore main brains (excluding org_oversight; never widens single-session shares)
       for (const b of brainsForServer) {
         upsert({
           serverId,
@@ -289,7 +329,7 @@ export function WorkspaceSessionPickerModal({
         }, true);
       }
 
-      // Priority 5 (highest): live activeServerSessions
+      // Priority 4 (highest): live activeServerSessions
       if (serverId === activeServerId) {
         for (const s of activeServerSessions) {
           if (!isNavigableMainSession(s)) continue;
@@ -310,31 +350,151 @@ export function WorkspaceSessionPickerModal({
         }
       }
 
-      const sessions = [...sessionMap.values()].filter((entry) => {
-        if (!needle) return true;
-        return (
-          serverName.toLowerCase().includes(needle)
-          || entry.displayLabel.toLowerCase().includes(needle)
-          || entry.project.toLowerCase().includes(needle)
-          || entry.sessionName.toLowerCase().includes(needle)
-        );
-      });
-
-      if (sessions.length === 0) continue;
-      result.push({
+      const group: WorkspacePickerServerGroup = {
         serverId,
-        serverName,
+        serverName: server.name || serverId,
         online,
-        missing,
+        missing: false,
+        isSharedIn: Boolean(server.isSharedIn),
+        sessions: [...sessionMap.values()],
+      };
+      entries.push({
+        server,
+        group,
+        selectedCount: selectedCountMap.get(serverId) ?? 0,
+      });
+    }
+
+    // Build "Selected" view groups (preserving authorized servers first, then any missing/removed servers)
+    const selectedByServerId = new Map<string, WorkspacePickerSessionEntry[]>();
+    const orderedSelectedServerIds: string[] = [];
+    for (const s of servers) {
+      if ((selectedCountMap.get(s.id) ?? 0) > 0) orderedSelectedServerIds.push(s.id);
+    }
+    for (const item of eligibleSelectedItems) {
+      if (!serverById.has(item.serverId) && !orderedSelectedServerIds.includes(item.serverId)) {
+        orderedSelectedServerIds.push(item.serverId);
+      }
+      const key = workspaceAggregateItemKey(item.serverId, item.sessionName);
+      const authEntry = authorizedSessionMap.get(key);
+      const server = serverById.get(item.serverId);
+      const online = server ? getServerPresence(server) === 'online' : false;
+      const entry: WorkspacePickerSessionEntry = authEntry ?? {
+        serverId: item.serverId,
+        sessionName: item.sessionName,
+        displayLabel: deriveAggregateDisplayLabel({
+          label: item.label,
+          project: item.project,
+          sessionName: item.sessionName,
+        }),
+        ...(item.label ? { rawLabel: item.label } : {}),
+        project: item.project || item.sessionName,
+        agentType: item.agentType || 'worker',
+        state: online ? 'unknown' : 'stopped',
+        missing: true,
+      };
+      const list = selectedByServerId.get(item.serverId);
+      if (list) list.push(entry);
+      else selectedByServerId.set(item.serverId, [entry]);
+    }
+
+    const builtSelectedGroups: WorkspacePickerServerGroup[] = [];
+    for (const serverId of orderedSelectedServerIds) {
+      const server = serverById.get(serverId);
+      const sessions = selectedByServerId.get(serverId) ?? [];
+      if (sessions.length === 0) continue;
+      const fallbackItem = eligibleSelectedItems.find((it) => it.serverId === serverId);
+      builtSelectedGroups.push({
+        serverId,
+        serverName: server?.name || fallbackItem?.serverName || serverId,
+        online: server ? getServerPresence(server) === 'online' : false,
+        missing: !server,
         isSharedIn: Boolean(server?.isSharedIn),
         sessions,
       });
     }
 
-    return result;
-  }, [activeServerId, activeServerSessions, brains, deniedSharedEntryIds, fetchedSessionsByServer, query, selectedItems, servers, sharedEntries]);
+    // Cross-server search groups (all authorized servers + missing selected items so stale selections remain searchable)
+    const needle = query.trim().toLowerCase();
+    const builtSearchGroups: WorkspacePickerServerGroup[] = [];
+    if (needle) {
+      const seenGroupServerIds = new Set<string>();
+      for (const { group } of entries) {
+        seenGroupServerIds.add(group.serverId);
+        const matched = group.sessions.filter((entry) => (
+          group.serverName.toLowerCase().includes(needle)
+          || entry.displayLabel.toLowerCase().includes(needle)
+          || entry.project.toLowerCase().includes(needle)
+          || entry.sessionName.toLowerCase().includes(needle)
+        ));
+        if (matched.length > 0) {
+          builtSearchGroups.push({ ...group, sessions: matched });
+        }
+      }
+      for (const selGroup of builtSelectedGroups) {
+        if (seenGroupServerIds.has(selGroup.serverId)) continue;
+        const matched = selGroup.sessions.filter((entry) => (
+          selGroup.serverName.toLowerCase().includes(needle)
+          || entry.displayLabel.toLowerCase().includes(needle)
+          || entry.project.toLowerCase().includes(needle)
+          || entry.sessionName.toLowerCase().includes(needle)
+        ));
+        if (matched.length > 0) {
+          builtSearchGroups.push({ ...selGroup, sessions: matched });
+        }
+      }
+    }
+
+    return {
+      serverEntries: entries,
+      selectedGroups: builtSelectedGroups,
+      searchGroups: builtSearchGroups,
+      selectedCountByServer: selectedCountMap,
+      anyServerLoading: Object.values(loadingByServer).some(Boolean),
+    };
+  }, [
+    activeServerId,
+    activeServerSessions,
+    brains,
+    deniedSharedEntryIds,
+    eligibleSelectedItems,
+    fetchedSessionsByServer,
+    loadingByServer,
+    query,
+    servers,
+    sharedEntries,
+  ]);
 
   if (!open) return null;
+
+  const needle = query.trim();
+  const isSearching = needle.length > 0;
+  const effectiveTab = activeTab ?? resolveDefaultTab(servers, activeServerId, eligibleSelectedItems.length > 0);
+  const activeServerEntry = effectiveTab && effectiveTab !== SELECTED_TAB_ID
+    ? serverEntries.find((entry) => entry.server.id === effectiveTab) ?? null
+    : null;
+
+  const displayedGroups: WorkspacePickerServerGroup[] = isSearching
+    ? searchGroups
+    : effectiveTab === SELECTED_TAB_ID
+      ? selectedGroups
+      : activeServerEntry && activeServerEntry.group.sessions.length > 0
+        ? [activeServerEntry.group]
+        : [];
+
+  const isSelectedServerLoading = Boolean(
+    !isSearching
+    && effectiveTab
+    && effectiveTab !== SELECTED_TAB_ID
+    && loadingByServer[effectiveTab],
+  );
+  const emptyMessage = isSearching
+    ? (anyServerLoading ? t('workspace.loading_sessions') : t('workspace.picker_empty'))
+    : isSelectedServerLoading
+      ? t('workspace.loading_sessions')
+      : effectiveTab && effectiveTab !== SELECTED_TAB_ID
+        ? t('workspace.picker_server_empty')
+        : t('workspace.picker_empty');
 
   return (
     <div
@@ -366,9 +526,71 @@ export function WorkspaceSessionPickerModal({
           </button>
         </div>
 
+        {(serverEntries.length > 0 || eligibleSelectedItems.length > 0) && (
+          <div
+            class="workspace-picker-tabs"
+            role="tablist"
+            aria-label={t('workspace.picker_servers_label')}
+            data-testid="workspace-picker-tabs"
+          >
+            {eligibleSelectedItems.length > 0 && (
+              <button
+                type="button"
+                role="tab"
+                aria-selected={!isSearching && effectiveTab === SELECTED_TAB_ID}
+                data-testid="workspace-picker-tab-selected"
+                class={`workspace-picker-tab is-selected-view${!isSearching && effectiveTab === SELECTED_TAB_ID ? ' is-active' : ''}`}
+                onClick={() => {
+                  setQuery('');
+                  setActiveTab(SELECTED_TAB_ID);
+                }}
+              >
+                <span class="workspace-picker-tab-name">{t('workspace.picker_selected_tab')}</span>
+                <span class="workspace-picker-tab-badge" data-testid="workspace-picker-selected-tab-count">
+                  {eligibleSelectedItems.length}
+                </span>
+              </button>
+            )}
+            {serverEntries.map(({ group }) => {
+              const isTabActive = !isSearching && effectiveTab === group.serverId;
+              const selectedCount = selectedCountByServer.get(group.serverId) ?? 0;
+              return (
+                <button
+                  key={group.serverId}
+                  type="button"
+                  role="tab"
+                  aria-selected={isTabActive}
+                  data-testid={`workspace-picker-server-tab-${group.serverId}`}
+                  class={`workspace-picker-tab${isTabActive ? ' is-active' : ''}`}
+                  onClick={() => {
+                    setQuery('');
+                    setActiveTab(group.serverId);
+                  }}
+                >
+                  <span
+                    class={`workspace-picker-server-dot ${group.online ? 'is-online' : 'is-offline'}`}
+                    aria-hidden="true"
+                  />
+                  <span class="workspace-picker-tab-name">{group.serverName}</span>
+                  {group.isSharedIn && (
+                    <span class="workspace-picker-tab-shared">{t('workspace.picker_shared_badge')}</span>
+                  )}
+                  {selectedCount > 0 && (
+                    <span
+                      class="workspace-picker-tab-badge"
+                      data-testid={`workspace-picker-server-count-${group.serverId}`}
+                    >
+                      {selectedCount}
+                    </span>
+                  )}
+                </button>
+              );
+            })}
+          </div>
+        )}
+
         <div class="workspace-picker-search-wrap">
           <input
-            ref={searchInputRef}
             type="search"
             class="workspace-picker-search"
             data-testid="workspace-picker-search"
@@ -380,12 +602,12 @@ export function WorkspaceSessionPickerModal({
         </div>
 
         <div class="workspace-picker-list" data-testid="workspace-picker-list">
-          {groups.length === 0 ? (
-            <div class="workspace-picker-empty">
-              {loadingServers ? t('workspace.loading_sessions') : t('workspace.picker_empty')}
+          {displayedGroups.length === 0 ? (
+            <div class="workspace-picker-empty" data-testid="workspace-picker-empty">
+              {emptyMessage}
             </div>
           ) : (
-            groups.map((group) => (
+            displayedGroups.map((group) => (
               <div key={group.serverId} class="workspace-picker-group" data-testid={`workspace-picker-group-${group.serverId}`}>
                 <div class="workspace-picker-group-header">
                   <span
@@ -393,6 +615,9 @@ export function WorkspaceSessionPickerModal({
                     aria-hidden="true"
                   />
                   <span class="workspace-picker-group-name">{group.serverName}</span>
+                  {group.isSharedIn && (
+                    <span class="workspace-picker-group-status">{t('workspace.picker_shared_badge')}</span>
+                  )}
                   {group.missing ? (
                     <span class="workspace-picker-group-status">{t('workspace.server_missing')}</span>
                   ) : !group.online ? (
@@ -402,7 +627,7 @@ export function WorkspaceSessionPickerModal({
                 </div>
                 <div class="workspace-picker-group-items">
                   {group.sessions.map((entry) => {
-                    const checked = hasWorkspaceAggregateItem(selectedItems, entry.serverId, entry.sessionName);
+                    const checked = hasWorkspaceAggregateItem(eligibleSelectedItems, entry.serverId, entry.sessionName);
                     const badge = getAgentBadgeConfig(entry.agentType);
                     const working = isWorkingSessionState(entry.state);
                     const itemKey = `${entry.serverId}:${entry.sessionName}`;
@@ -456,7 +681,7 @@ export function WorkspaceSessionPickerModal({
 
         <div class="workspace-picker-footer">
           <span class="workspace-picker-selected-count">
-            {t('workspace.picker_count', { count: selectedItems.length })}
+            {t('workspace.picker_count', { count: eligibleSelectedItems.length })}
           </span>
           <button
             type="button"

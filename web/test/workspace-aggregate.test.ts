@@ -12,6 +12,7 @@ import {
   decodeWorkspaceAggregateTabId,
   encodeWorkspaceAggregateTabId,
   hasWorkspaceAggregateItem,
+  isWorkspaceAggregateEligibleSessionName,
   normalizeWorkspaceAggregateItems,
   normalizeWorkspaceAggregatePreference,
   readWorkspaceAggregateViewActive,
@@ -46,11 +47,17 @@ describe('workspace-aggregate pure helpers', () => {
         { serverId: 'srv-1', sessionName: 'deck_cd_brain', serverName: 'k1-srv', label: 'Dup', addedAt: 200 },
         { serverId: 'srv-2', sessionName: 'deck_cd_brain', serverName: 'mini', label: 'CodeDeck Mini', addedAt: 300 },
         { serverId: 'srv-1', sessionName: 'deck_sub_abc', addedAt: 400 },
+        { serverId: 'srv-1', sessionName: 'deck_cdn-m_w131', addedAt: 450 },
+        { serverId: 'srv-1', sessionName: 'deck_cd_w1', addedAt: 460 },
         { serverId: '', sessionName: 'deck_x_brain', addedAt: 500 },
         null,
         { serverId: 'srv-1', sessionName: '   ' },
       ],
     };
+    expect(isWorkspaceAggregateEligibleSessionName('deck_cd_brain')).toBe(true);
+    expect(isWorkspaceAggregateEligibleSessionName('deck_sub_abc')).toBe(false);
+    expect(isWorkspaceAggregateEligibleSessionName('deck_cdn-m_w131')).toBe(false);
+    expect(isWorkspaceAggregateEligibleSessionName('deck_cd_w1')).toBe(false);
     const pref = normalizeWorkspaceAggregatePreference(raw);
     expect(pref.version).toBe(1);
     expect(pref.items).toHaveLength(2);
@@ -314,5 +321,62 @@ describe('workspace-aggregate pure helpers', () => {
     });
     expect(resolved[0]).toMatchObject({ sessionName: 'deck_a_brain', sessionMissing: false, displayLabel: 'Session A' });
     expect(resolved[1]).toMatchObject({ sessionName: 'deck_b_brain', sessionMissing: true, state: 'stopped' });
+  });
+
+  it('excludes org_oversight brains and does not bypass serverMissing when server is absent from servers', () => {
+    const now = Date.now();
+    const servers: UnifiedServerItem[] = [
+      makeServer({ id: 'srv-own', name: 'Own Box', online: true, lastHeartbeatAt: now }),
+      makeServer({ id: 'srv-single', name: 'Single Share Box', isSharedIn: true, status: 'active', online: true, lastHeartbeatAt: now }),
+    ];
+    const sharedEntries = [
+      {
+        id: 'e-single',
+        role: 'participant' as const,
+        status: 'active' as const,
+        serverId: 'srv-single',
+        serverName: 'Single Share Box',
+        target: { kind: 'main' as const, sessionName: 'deck_allowed_brain' },
+        targetLabel: 'Allowed Main',
+      },
+    ];
+    const brains: GlobalTaskBrainSummary[] = [
+      { serverId: 'srv-own', serverName: 'Own Box', serverOnline: true, sessionName: 'deck_own_brain', projectName: 'own', label: 'Own Main', state: 'running', agentType: 'claude-code', accessScope: 'owner' },
+      { serverId: 'srv-single', serverName: 'Single Share Box', serverOnline: true, sessionName: 'deck_allowed_brain', projectName: 'allowed', label: 'Allowed Live', state: 'running', agentType: 'codex-sdk', accessScope: 'session_share' },
+      { serverId: 'srv-single', serverName: 'Single Share Box', serverOnline: true, sessionName: 'deck_oversight_sibling_brain', projectName: 'sib', label: 'Oversight Sibling', state: 'running', agentType: 'codex-sdk', accessScope: 'org_oversight' },
+      { serverId: 'srv-org-only', serverName: 'Org Other User', serverOnline: true, sessionName: 'deck_other_user_brain', projectName: 'other', label: 'Other User', state: 'running', agentType: 'claude-code', accessScope: 'org_oversight' },
+    ];
+    const resolved = resolveWorkspaceAggregateTabs({
+      items: [
+        { serverId: 'srv-own', sessionName: 'deck_own_brain', addedAt: 1 },
+        { serverId: 'srv-single', sessionName: 'deck_allowed_brain', addedAt: 2 },
+        { serverId: 'srv-single', sessionName: 'deck_oversight_sibling_brain', addedAt: 3 },
+        { serverId: 'srv-org-only', sessionName: 'deck_other_user_brain', addedAt: 4 },
+        { serverId: 'srv-own', sessionName: 'deck_cdn-m_w131', addedAt: 5 },
+      ],
+      servers,
+      serversLoaded: true,
+      brains,
+      activeServerId: 'srv-own',
+      activeServerSessions: [],
+      sharedEntries,
+      sharedEntriesLoaded: true,
+    });
+
+    // Worker item deck_cdn-m_w131 is dropped completely
+    expect(resolved).toHaveLength(4);
+    expect(resolved[0]).toMatchObject({ serverId: 'srv-own', serverMissing: false, state: 'running' });
+    expect(resolved[1]).toMatchObject({ serverId: 'srv-single', sessionName: 'deck_allowed_brain', sessionMissing: false, displayLabel: 'Allowed Live', state: 'running' });
+    // Unshared sibling on single-session shared server is denied (org_oversight stripped, grant missing)
+    expect(resolved[2]).toMatchObject({ serverId: 'srv-single', sessionName: 'deck_oversight_sibling_brain', sessionMissing: true, state: 'stopped' });
+    // Org-oversight server absent from servers is strictly serverMissing (no brain bypass!)
+    expect(resolved[3]).toMatchObject({
+      serverId: 'srv-org-only',
+      serverMissing: true,
+      serverOnline: false,
+      sessionMissing: true,
+      state: 'stopped',
+      displayLabel: 'deck_other_user_brain',
+    });
   });
 });
