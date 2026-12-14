@@ -6531,7 +6531,7 @@ export async function launchSession(opts: LaunchOpts): Promise<void> {
   } else {
     launchPresetState = await resolveProcessPresetLaunchState({
       agentType,
-      ccPreset: opts.ccPreset,
+      ccPreset: (agentType === 'claude-code' || agentType === 'codex') ? opts.ccPreset : undefined,
       requestedModel: opts.requestedModel,
       ccSessionId,
       previousCcSessionId: storedBeforeLaunch?.ccSessionId,
