@@ -189,6 +189,11 @@ class PixelBufferStorage final : public common::FrameStorage {
     }
   }
 
+  [[nodiscard]] std::uint32_t ActiveNativePinsForTest() const noexcept {
+    std::lock_guard lock(mutex_);
+    return active_native_pins_;
+  }
+
  private:
   CVPixelBufferRef pixel_buffer_ = nullptr;
   mutable std::mutex mutex_;
@@ -2095,6 +2100,12 @@ std::shared_ptr<const common::FrameStorage> CreateNativeFrameStorageForTest(
     const void* opaque_buffer) {
   return std::make_shared<PixelBufferStorage>(
       static_cast<CVPixelBufferRef>(const_cast<void*>(opaque_buffer)));
+}
+
+std::uint32_t ActiveNativePinCountForTest(
+    const common::FrameStorage* storage) noexcept {
+  const auto* pb_storage = dynamic_cast<const PixelBufferStorage*>(storage);
+  return pb_storage != nullptr ? pb_storage->ActiveNativePinsForTest() : 0;
 }
 
 }  // namespace screen_capture_kit_detail

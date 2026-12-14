@@ -254,6 +254,10 @@ namespace screen_capture_kit_detail {
 [[nodiscard]] std::shared_ptr<const common::FrameStorage>
 CreateNativeFrameStorageForTest(const void* opaque_buffer);
 
+// Returns the active native-handle pin count for a PixelBufferStorage instance.
+[[nodiscard]] std::uint32_t ActiveNativePinCountForTest(
+    const common::FrameStorage* storage) noexcept;
+
 }  // namespace screen_capture_kit_detail
 
 }  // namespace imcodes::remote_desktop::macos
