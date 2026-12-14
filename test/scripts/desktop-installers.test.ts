@@ -742,7 +742,7 @@ ${programArgs.map((arg) => `    <string>${arg}</string>`).join('\n')}
       macRun.matchAll(/run-bounded-smoke\.mjs\s+--timeout-ms\s+(\d+)/gu),
       (m) => Number(m[1]),
     );
-    expect(macTimeouts).toEqual([90_000, 25_000, 90_000, 25_000]);
+    expect(macTimeouts).toEqual([180_000, 25_000, 180_000, 25_000]);
     expect(macRun).toContain('Library/Application Support/imcodes-node');
     expect(macRun).toContain('cc.imcodes.node.plist');
     expect(macRun).toContain('cc.imcodes.node.watchdog.plist');
@@ -772,7 +772,7 @@ ${programArgs.map((arg) => `    <string>${arg}</string>`).join('\n')}
 
     const winRun = steps.find((s) => (s.name ?? '').includes('Windows Inno Setup'))?.run ?? '';
     expect(winRun).toContain('scripts\\run-bounded-smoke.mjs');
-    expect(winRun).toContain("$phaseTimeoutMs = if ($smokePhase -eq 'install') { '90000' } else { '25000' }");
+    expect(winRun).toContain("$phaseTimeoutMs = if ($smokePhase -eq 'install') { '180000' } else { '25000' }");
     expect(winRun).toContain("'--timeout-ms', $phaseTimeoutMs");
     // Windows smoke runs the compiled Inno Setup .exe directly with a spaced path + quoted params (no raw Copy-Item bypass),
     // keeping $isoRoot short enough so longest node_modules paths stay below Windows MAX_PATH (260).
