@@ -8,8 +8,14 @@ import {
   TASK_PAIR_BRIEF_ERROR,
   buildGlobalTaskAuditSummary,
   extractAuditFindingsFromVerdict,
+  type TaskPairBriefDecisionSummary,
+  type TaskPairBriefEventSummary,
   type TaskPairBriefResponse,
+  type TaskPairBriefWorkspaceSummary,
 } from '../../../shared/task-pair-brief.js';
+import { COLLAB_LIMITS } from '../../../shared/cross-server-collab.js';
+import { pickReadableSessionDisplay } from '../../../shared/session-display.js';
+import { toGlobalTaskFleetSnapshotPair } from './fleet-snapshot.js';
 import { projectPairScheduling, type TaskPairScheduling } from '../../../shared/task-pair-suspension.js';
 import { isReservedTrustedDelegationAttrKey } from '../../../shared/enterprise-delegation.js';
 import { buildDependencyCompletedIds, buildDependencyTitleRecord } from '../../../shared/task-pair-display.js';
@@ -3378,14 +3384,82 @@ export class TaskPairService {
     const briefRevision = brief
       ? createHash('sha1').update(brief).digest('hex').slice(0, 16)
       : undefined;
+    const parsedItems = brief ? parseTaskPairChecklist(brief) : [];
+    const checklistItems = parsedItems.map((item) => ({
+      n: item.index,
+      text: item.text,
+      impl: item.implemented,
+      aud: item.audited,
+    }));
     const lastAudit = extractAuditFindingsFromVerdict(stored.state.lastVerdict, stored.state.blocking);
+    const snap = toGlobalTaskFleetSnapshotPair(stored);
+    const brainRecord = stored.state.brain ? getSession(stored.state.brain) : undefined;
+    const brainLabel = pickReadableSessionDisplay(
+      [brainRecord?.label, brainRecord?.projectName, stored.project],
+      stored.state.brain,
+    );
+    const ws = stored.state.workspace;
+    const workspace: TaskPairBriefWorkspaceSummary | undefined = ws
+      ? {
+          kind: ws.kind,
+          path: ws.path,
+          ...(ws.workingDir ? { workingDir: ws.workingDir } : {}),
+          ...(ws.base ? { base: ws.base } : {}),
+          ...(ws.lastHead ? { head: ws.lastHead } : {}),
+          ...(ws.branch ? { branch: ws.branch } : {}),
+        }
+      : (stored.state.workspaceKind === TASK_PAIR_WORKSPACE_NONE ? { kind: TASK_PAIR_WORKSPACE_NONE } : undefined);
+    const store = getTaskPairStore();
+    const recentEvents: TaskPairBriefEventSummary[] = store
+      .listEvents(stored.project, taskId, COLLAB_LIMITS.MAX_TASK_DETAIL_EVENT_ITEMS)
+      .map((ev) => ({
+        verb: ev.verb,
+        role: ev.role,
+        writer: ev.writer,
+        effect: ev.effect,
+        ...(ev.fromStatus ? { fromStatus: ev.fromStatus } : {}),
+        ...(ev.toStatus ? { toStatus: ev.toStatus } : {}),
+        at: ev.at,
+      }));
+    const decisionsSummary: TaskPairBriefDecisionSummary[] = store
+      .listDecisions(stored.project, [taskId], COLLAB_LIMITS.MAX_TASK_DETAIL_EVENT_ITEMS)
+      .map((dec) => ({
+        id: dec.id,
+        kind: dec.kind,
+        round: dec.round,
+        summary: dec.summary,
+        conclusion: dec.conclusion,
+        author: dec.author,
+        at: dec.at,
+      }));
     return {
       ok: true,
       taskId,
+      projectName: snap.projectName,
+      title: snap.title,
+      status: snap.status,
+      flags: snap.flags,
+      round: snap.round,
+      brainSession: snap.brain,
+      ...(brainLabel ? { brainLabel } : {}),
+      ...(snap.executorLabel ? { executorLabel: snap.executorLabel } : {}),
+      ...(snap.auditorLabel ? { auditorLabel: snap.auditorLabel } : {}),
+      ...(snap.executorModel ? { executorModel: snap.executorModel } : {}),
+      ...(snap.auditorModel ? { auditorModel: snap.auditorModel } : {}),
+      ...(snap.auditor ? { auditor: snap.auditor } : {}),
+      ...(snap.liveSummary ? { liveSummary: snap.liveSummary } : {}),
+      ...(snap.scheduling ? { scheduling: snap.scheduling } : {}),
+      ...(workspace ? { workspace } : {}),
+      ...(recentEvents.length > 0 ? { recentEvents } : {}),
+      ...(decisionsSummary.length > 0 ? { decisionsSummary } : {}),
       brief,
       ...(briefRevision ? { briefRevision } : {}),
-      checklist: taskPairChecklistCounts(brief),
+      checklist: snap.checklist,
+      checklistItems,
       ...(lastAudit ? { lastAudit } : {}),
+      ...(snap.startedAt !== undefined ? { startedAt: snap.startedAt } : {}),
+      ...(snap.endedAt !== undefined ? { endedAt: snap.endedAt } : {}),
+      createdAt: snap.createdAt,
       updatedAt: stored.state.updatedAt,
     };
   }

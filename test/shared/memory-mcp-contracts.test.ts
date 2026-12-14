@@ -161,6 +161,7 @@ describe('memory MCP shared contracts', () => {
       'ask_user',
       'collab_list_targets',
       'collab_list_tasks',
+      'collab_get_task',
       'collab_send',
       'collab_session_history',
     ]);

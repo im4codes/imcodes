@@ -3,6 +3,8 @@ import { tmpdir } from 'os';
 import { join } from 'path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
+  GLOBAL_TASK_CHECKLIST_ITEM_TEXT_MAX_CHARS,
+  GLOBAL_TASK_CHECKLIST_MAX_ITEMS,
   GLOBAL_TASK_FLEET_SNAPSHOT_MSG,
   GLOBAL_TASK_TERMINAL_WINDOW_MS,
 } from '../../../shared/global-task-mode.js';
@@ -1270,5 +1272,39 @@ describe('buildGlobalTaskFleetSnapshotPayload', () => {
       timelineEmitter.forgetSession(execSess);
       timelineEmitter.forgetSession(audSess);
     }
+  });
+
+  it('extracts compact checklistItems bounded to 20 items and 60 single-line chars while preserving full counts', () => {
+    const lines = Array.from({ length: 30 }, (_, idx) => {
+      const i = idx + 1;
+      const mark = i <= 15 ? '[x]' : '[ ]';
+      const audMark = i <= 5 ? '[x]' : '[ ]';
+      return `- ${mark}${audMark} Step ${i}: ${'x'.repeat(120)} tail`;
+    });
+    store.savePair('proj', makePairState({
+      taskId: 'tsk_checklist_cap',
+      brief: lines.join('\n'),
+      updatedAt: 5000,
+    }));
+    store.savePair('proj', makePairState({
+      taskId: 'tsk_checklist_empty',
+      brief: 'No checklist lines here.',
+      updatedAt: 4000,
+    }));
+
+    const frame = buildGlobalTaskFleetSnapshotPayload(6000);
+    const capped = frame.pairs.find((p) => p.taskId === 'tsk_checklist_cap')!;
+    expect(capped.checklist).toEqual({ total: 30, implemented: 15, audited: 5 });
+    expect(capped.checklistItems).toHaveLength(GLOBAL_TASK_CHECKLIST_MAX_ITEMS);
+    expect(capped.checklistItems![0]).toMatchObject({ n: 1, impl: true, aud: true });
+    expect(capped.checklistItems![19]).toMatchObject({ n: 20, impl: false, aud: false });
+    for (const item of capped.checklistItems!) {
+      expect(Array.from(item.text).length).toBeLessThanOrEqual(GLOBAL_TASK_CHECKLIST_ITEM_TEXT_MAX_CHARS);
+      expect(item.text).not.toMatch(/[\r\n]/);
+    }
+
+    const empty = frame.pairs.find((p) => p.taskId === 'tsk_checklist_empty')!;
+    expect(empty.checklist).toEqual({ total: 0, implemented: 0, audited: 0 });
+    expect(empty.checklistItems).toEqual([]);
   });
 });

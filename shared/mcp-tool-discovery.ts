@@ -193,7 +193,7 @@ export const MCP_TOOL_GROUPS: readonly McpToolGroupDefinition[] = Object.freeze(
   Object.freeze({
     id: 'collab',
     aliases: Object.freeze(['cross server', 'cross machine', 'collab', '跨机器', '跨server', '跨机协作']),
-    summary: 'Private same-account cross-machine tasks, messaging, and remote session history (collab_list_targets, collab_list_tasks, collab_send, collab_session_history).',
+    summary: 'Private same-account cross-machine tasks, task brief detail, messaging, and remote session history (collab_list_targets, collab_list_tasks, collab_get_task, collab_send, collab_session_history).',
     tools: Object.freeze([...COLLAB_MCP_TOOL_NAME_LIST]),
   }),
 ]);

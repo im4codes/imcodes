@@ -10,12 +10,14 @@ import {
   isGlobalTaskWithinSyncWindow,
   isNoAuditorSentinel,
   normalizeGlobalChecklist,
+  normalizeGlobalChecklistItems,
   normalizeGlobalTaskAuditSummary,
   normalizeGlobalTaskSchedulingSummary,
   pickGlobalTaskGroupMetadata,
   type GlobalTaskAccessScope,
   type GlobalTaskAuditSummary,
   type GlobalTaskBrainSummary,
+  type GlobalTaskChecklistItem,
   type GlobalTaskChecklistProgress,
   type GlobalTaskGroupMetadata,
   type GlobalTaskSchedulingSummary,
@@ -49,6 +51,7 @@ export interface GlobalTaskSummaryUpsertInput {
   flags?: readonly string[];
   round?: number;
   checklist?: Partial<GlobalTaskChecklistProgress> | null;
+  checklistItems?: readonly GlobalTaskChecklistItem[] | null;
   hasChecklist?: boolean;
   executorLabel?: string;
   auditorLabel?: string;
@@ -77,6 +80,7 @@ interface RawSummaryRow {
   checklist_total: number;
   checklist_implemented: number;
   checklist_audited: number;
+  checklist_items_json?: string | null;
   executor_label: string | null;
   auditor_label: string | null;
   executor_model?: string | null;
@@ -93,7 +97,7 @@ interface RawSummaryRow {
   updated_at: number | string;
 }
 
-function parseLastAuditJson(raw: string | null | undefined): GlobalTaskAuditSummary | undefined {
+export function parseTaskLastAuditJson(raw: string | null | undefined): GlobalTaskAuditSummary | undefined {
   if (!raw) return undefined;
   try {
     return normalizeGlobalTaskAuditSummary(JSON.parse(raw));
@@ -102,7 +106,7 @@ function parseLastAuditJson(raw: string | null | undefined): GlobalTaskAuditSumm
   }
 }
 
-function parseSchedulingJson(raw: string | null | undefined): GlobalTaskSchedulingSummary | undefined {
+export function parseTaskSchedulingJson(raw: string | null | undefined): GlobalTaskSchedulingSummary | undefined {
   if (!raw) return undefined;
   try {
     return normalizeGlobalTaskSchedulingSummary(JSON.parse(raw));
@@ -111,7 +115,7 @@ function parseSchedulingJson(raw: string | null | undefined): GlobalTaskScheduli
   }
 }
 
-function parseFlagsJson(raw: string | null | undefined): string[] {
+export function parseTaskFlagsJson(raw: string | null | undefined): string[] {
   if (!raw) return [];
   try {
     const parsed = JSON.parse(raw);
@@ -121,6 +125,19 @@ function parseFlagsJson(raw: string | null | undefined): string[] {
     return [];
   }
 }
+
+export function parseTaskChecklistItemsJson(raw: string | null | undefined): GlobalTaskChecklistItem[] | undefined {
+  if (!raw) return undefined;
+  try {
+    return normalizeGlobalChecklistItems(JSON.parse(raw));
+  } catch {
+    return undefined;
+  }
+}
+
+const parseLastAuditJson = parseTaskLastAuditJson;
+const parseSchedulingJson = parseTaskSchedulingJson;
+const parseFlagsJson = parseTaskFlagsJson;
 
 function cleanStr(value: string | null | undefined): string {
   return typeof value === 'string' ? value.trim() : '';
@@ -301,6 +318,7 @@ function mapRawSummaryRow(
     ? (Number(row.ended_at) || 0)
     : 0;
   const lastAudit = parseLastAuditJson(row.last_audit_json);
+  const checklistItems = parseTaskChecklistItemsJson(row.checklist_items_json);
   const isTerminal = row.is_terminal === true || row.is_terminal === 1 || isGlobalTaskTerminalStatus(status);
   const scheduling = !isTerminal ? parseSchedulingJson(row.scheduling_json) : undefined;
   return {
@@ -320,6 +338,7 @@ function mapRawSummaryRow(
       implemented: Number(row.checklist_implemented ?? 0),
       audited: Number(row.checklist_audited ?? 0),
     }),
+    ...(checklistItems ? { checklistItems } : {}),
     ...(executorLabel ? { executorLabel } : {}),
     ...(auditorLabel ? { auditorLabel } : {}),
     ...(executorModel ? { executorModel } : {}),
@@ -652,6 +671,7 @@ export function hasGlobalTaskSummaryChanged(
     || prev.checklist.total !== next.checklist.total
     || prev.checklist.implemented !== next.checklist.implemented
     || prev.checklist.audited !== next.checklist.audited
+    || JSON.stringify(prev.checklistItems ?? null) !== JSON.stringify(next.checklistItems ?? null)
     || JSON.stringify(prev.lastAudit ?? null) !== JSON.stringify(next.lastAudit ?? null)
     || JSON.stringify(prev.scheduling ?? null) !== JSON.stringify(next.scheduling ?? null)
   ) {
@@ -696,6 +716,12 @@ export async function upsertGlobalTaskSummaryWithChange(
   const checklistTotal = hasExplicitChecklist ? checklist.total : 0;
   const checklistImplemented = hasExplicitChecklist ? checklist.implemented : 0;
   const checklistAudited = hasExplicitChecklist ? checklist.audited : 0;
+  const normalizedChecklistItems = input.checklistItems === undefined
+    ? undefined
+    : (input.checklistItems === null ? null : (normalizeGlobalChecklistItems(input.checklistItems) ?? []));
+  const checklistItemsParam = normalizedChecklistItems === undefined
+    ? ''
+    : (normalizedChecklistItems === null ? '__NULL__' : JSON.stringify(normalizedChecklistItems));
   const executorLabel = cleanOptionalStr(input.executorLabel) ?? '';
   const auditorLabel = cleanOptionalStr(input.auditorLabel) ?? '';
   const auditor = cleanOptionalStr(input.auditor) ?? '';
@@ -748,7 +774,7 @@ export async function upsertGlobalTaskSummaryWithChange(
       checklist_total, checklist_implemented, checklist_audited,
       executor_label, auditor_label, auditor, live_summary,
       is_terminal, needs_attention, created_at, updated_at, started_at, ended_at,
-      executor_model, auditor_model, last_audit_json, scheduling_json
+      executor_model, auditor_model, last_audit_json, scheduling_json, checklist_items_json
     ) VALUES (
       $1, $2, $3, $4, $5, $6,
       $7, CASE WHEN $8 = '' THEN '[]' ELSE $8 END, $9,
@@ -758,7 +784,8 @@ export async function upsertGlobalTaskSummaryWithChange(
       $17, $18, $19, $20, $21, $22,
       NULLIF($23, ''), NULLIF($24, ''),
       CASE WHEN $25 = '' OR $25 = '__NULL__' THEN NULL ELSE $25 END,
-      CASE WHEN $26 = '' OR $26 = '__NULL__' THEN NULL ELSE $26 END
+      CASE WHEN $26 = '' OR $26 = '__NULL__' THEN NULL ELSE $26 END,
+      CASE WHEN $28 = '' OR $28 = '__NULL__' THEN NULL ELSE $28 END
     )
     ON CONFLICT (server_id, task_id) DO UPDATE SET
       project_name = CASE WHEN excluded.project_name <> '' THEN excluded.project_name ELSE global_task_pair_summaries.project_name END,
@@ -771,6 +798,12 @@ export async function upsertGlobalTaskSummaryWithChange(
       checklist_total = CASE WHEN excluded.updated_at >= global_task_pair_summaries.updated_at AND $27 = 1 THEN excluded.checklist_total ELSE global_task_pair_summaries.checklist_total END,
       checklist_implemented = CASE WHEN excluded.updated_at >= global_task_pair_summaries.updated_at AND $27 = 1 THEN excluded.checklist_implemented ELSE global_task_pair_summaries.checklist_implemented END,
       checklist_audited = CASE WHEN excluded.updated_at >= global_task_pair_summaries.updated_at AND $27 = 1 THEN excluded.checklist_audited ELSE global_task_pair_summaries.checklist_audited END,
+      checklist_items_json = CASE
+        WHEN excluded.updated_at < global_task_pair_summaries.updated_at THEN global_task_pair_summaries.checklist_items_json
+        WHEN $28 = '__NULL__' THEN NULL
+        WHEN $28 <> '' THEN $28
+        ELSE global_task_pair_summaries.checklist_items_json
+      END,
       executor_label = COALESCE(excluded.executor_label, global_task_pair_summaries.executor_label),
       auditor_label = COALESCE(excluded.auditor_label, global_task_pair_summaries.auditor_label),
       auditor = COALESCE(excluded.auditor, global_task_pair_summaries.auditor),
@@ -850,6 +883,7 @@ export async function upsertGlobalTaskSummaryWithChange(
       lastAuditParam,
       schedulingParam,
       hasExplicitChecklist ? 1 : 0,
+      checklistItemsParam,
     ],
   );
 

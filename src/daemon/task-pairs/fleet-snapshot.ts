@@ -1,10 +1,23 @@
-import { isGlobalTaskTerminalStatus, isNoAuditorSentinel, normalizeGlobalTaskSchedulingSummary, GLOBAL_TASK_FLEET_SNAPSHOT_MSG, GLOBAL_TASK_RECENT_FINISHED_LIMIT, GLOBAL_TASK_TERMINAL_WINDOW_MS, type GlobalTaskFleetSnapshotFrame, type GlobalTaskFleetSnapshotPair } from '../../../shared/global-task-mode.js';
+import {
+  collapseAndTruncateGlobalText,
+  GLOBAL_TASK_CHECKLIST_ITEM_TEXT_MAX_CHARS,
+  GLOBAL_TASK_CHECKLIST_MAX_ITEMS,
+  GLOBAL_TASK_FLEET_SNAPSHOT_MSG,
+  GLOBAL_TASK_RECENT_FINISHED_LIMIT,
+  GLOBAL_TASK_TERMINAL_WINDOW_MS,
+  isGlobalTaskTerminalStatus,
+  isNoAuditorSentinel,
+  normalizeGlobalTaskSchedulingSummary,
+  type GlobalTaskChecklistItem,
+  type GlobalTaskFleetSnapshotFrame,
+  type GlobalTaskFleetSnapshotPair,
+} from '../../../shared/global-task-mode.js';
 import { buildGlobalTaskAuditSummary } from '../../../shared/task-pair-brief.js';
 import { buildDependencyCompletedIds, buildDependencyTitleRecord } from '../../../shared/task-pair-display.js';
 import { isTaskPairSuspended, projectPairScheduling } from '../../../shared/task-pair-suspension.js';
 import { isAppliedVerdict, stripTaskPairMarkersForDisplay, TASK_PAIR_NO_AUDITOR, type TaskPairState } from '../../../shared/task-pair.js';
 import { isInternalSessionDisplayValue } from '../../../shared/session-display.js';
-import { taskPairChecklistCounts } from '../../../shared/task-pair-checklist.js';
+import { parseTaskPairChecklist } from '../../../shared/task-pair-checklist.js';
 import { isIncognitoSessionName } from '../../../shared/session-incognito-context.js';
 import { isIncognitoSession } from '../../../shared/session-incognito-types.js';
 import { getSession } from '../../store/session-store.js';
@@ -267,7 +280,20 @@ function sessionModel(sessionName: string | undefined, fallback?: string): strin
 
 export function toGlobalTaskFleetSnapshotPair(stored: StoredTaskPair): GlobalTaskFleetSnapshotPair {
   const { state, project } = stored;
-  const checklist = state.brief ? taskPairChecklistCounts(state.brief) : { total: 0, implemented: 0, audited: 0 };
+  const parsedChecklist = state.brief ? parseTaskPairChecklist(state.brief) : [];
+  const checklist = {
+    total: parsedChecklist.length,
+    implemented: parsedChecklist.filter((item) => item.implemented).length,
+    audited: parsedChecklist.filter((item) => item.audited).length,
+  };
+  const checklistItems: GlobalTaskChecklistItem[] | undefined = state.brief !== undefined
+    ? parsedChecklist.slice(0, GLOBAL_TASK_CHECKLIST_MAX_ITEMS).map((item) => ({
+        n: item.index,
+        text: collapseAndTruncateGlobalText(item.text, GLOBAL_TASK_CHECKLIST_ITEM_TEXT_MAX_CHARS),
+        impl: item.implemented,
+        aud: item.audited,
+      }))
+    : undefined;
   const executorLabel = sessionLabel(state.executor);
   const auditorLabel = sessionLabel(state.auditor);
   const executorModel = sessionModel(state.executor, state.executorModel);
@@ -323,6 +349,7 @@ export function toGlobalTaskFleetSnapshotPair(stored: StoredTaskPair): GlobalTas
     flags: [...state.flags],
     round: state.round,
     checklist,
+    ...(checklistItems !== undefined ? { checklistItems } : {}),
     ...(executorLabel ? { executorLabel } : {}),
     ...(auditorLabel ? { auditorLabel } : {}),
     ...(executorModel ? { executorModel } : {}),

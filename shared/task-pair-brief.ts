@@ -5,6 +5,8 @@ import {
   truncateGlobalBrainText,
   type GlobalTaskAuditCounts,
   type GlobalTaskAuditSummary,
+  type GlobalTaskChecklistItem,
+  type GlobalTaskSchedulingSummary,
 } from './global-task-mode.js';
 import { isAppliedVerdict, type TaskPairAuditFinding, type TaskPairLastVerdict } from './task-pair.js';
 import {
@@ -62,13 +64,63 @@ export interface GlobalTaskAuditDetail {
   findings: GlobalTaskAuditFindingItem[];
 }
 
+export interface TaskPairBriefWorkspaceSummary {
+  kind: string;
+  path?: string;
+  workingDir?: string;
+  base?: string;
+  head?: string;
+  branch?: string;
+}
+
+export interface TaskPairBriefEventSummary {
+  verb: string;
+  role: string;
+  writer: string;
+  effect: string;
+  fromStatus?: string;
+  toStatus?: string;
+  at: number;
+}
+
+export interface TaskPairBriefDecisionSummary {
+  id: string;
+  kind: string;
+  round: number;
+  summary: string;
+  conclusion: string;
+  author: string;
+  at: number;
+}
+
 export interface TaskPairBriefResponse {
   ok: boolean;
   taskId?: string;
+  projectName?: string;
+  title?: string;
+  status?: string;
+  flags?: string[];
+  round?: number;
+  brainSession?: string;
+  brainLabel?: string;
+  executorLabel?: string;
+  auditorLabel?: string;
+  executorModel?: string;
+  auditorModel?: string;
+  auditor?: string;
+  liveSummary?: string;
+  scheduling?: GlobalTaskSchedulingSummary;
+  workspace?: TaskPairBriefWorkspaceSummary;
+  recentEvents?: TaskPairBriefEventSummary[];
+  decisionsSummary?: TaskPairBriefDecisionSummary[];
   brief?: string;
   briefRevision?: string;
   checklist?: TaskPairBriefChecklistSummary;
+  checklistItems?: GlobalTaskChecklistItem[];
   lastAudit?: GlobalTaskAuditDetail;
+  startedAt?: number;
+  endedAt?: number;
+  createdAt?: number;
   updatedAt?: number;
   error?: TaskPairBriefError | string;
 }

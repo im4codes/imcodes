@@ -12,7 +12,31 @@ import {
   registerPendingCollabHistory,
 } from '../ws/collab-history-registry.js';
 import { daemonPodRebalancer, setDefaultCollabNotifyHandler } from '../ws/daemon-pod-rebalance.js';
+import { askOwnedDaemon } from './owned-daemon-request.js';
+import {
+  parseTaskChecklistItemsJson,
+  parseTaskFlagsJson,
+  parseTaskLastAuditJson,
+  parseTaskSchedulingJson,
+} from '../db/global-task-summaries.js';
 import { NODE_ROLE } from '../../../shared/remote-exec.js';
+import {
+  isGlobalTaskAttentionNeeded,
+  isGlobalTaskTerminalStatus,
+  isNoAuditorSentinel,
+  normalizeGlobalChecklist,
+  truncateGlobalBrainText,
+  type GlobalTaskAuditSummary,
+  type GlobalTaskChecklistItem,
+  type GlobalTaskSchedulingSummary,
+} from '../../../shared/global-task-mode.js';
+import { isInternalSessionDisplayValue, pickReadableSessionDisplay } from '../../../shared/session-display.js';
+import {
+  TASK_PAIR_BRIEF_ERROR,
+  TASK_PAIR_BRIEF_MSG,
+  type GlobalTaskAuditDetail,
+  type TaskPairBriefResponse,
+} from '../../../shared/task-pair-brief.js';
 import {
   COLLAB_ERRORS,
   COLLAB_LIMITS,
@@ -23,6 +47,7 @@ import {
   buildCollabServerQuotaSummary,
   collabUtf8ByteLength,
   doesSessionMatchProject,
+  formatCollabTaskShortSummary,
   isEligibleCollabTargetSession,
   isValidCollabHistoryKind,
   normalizeCollabProjectName,
@@ -34,6 +59,9 @@ import {
   type CollabSelfServerSummary,
   type CollabTargetServer,
   type CollabTargetSession,
+  type CollabTaskBlockedBy,
+  type CollabTaskCompactAudit,
+  type CollabTaskDetail,
   type CollabTaskSummary,
 } from '../../../shared/cross-server-collab.js';
 import { isExecutionCloneRow } from '../db/queries.js';
@@ -89,11 +117,23 @@ interface CollabTaskSummaryRow {
   brain_label: string;
   title: string;
   status: string;
+  flags_json?: string | null;
   round: number;
   checklist_total: number;
   checklist_implemented: number;
   checklist_audited: number;
+  checklist_items_json?: string | null;
+  executor_label?: string | null;
+  auditor_label?: string | null;
+  executor_model?: string | null;
+  auditor_model?: string | null;
+  auditor?: string | null;
   live_summary: string | null;
+  last_audit_json?: string | null;
+  scheduling_json?: string | null;
+  started_at?: number | string | null;
+  ended_at?: number | string | null;
+  created_at?: number | string | null;
   is_terminal: boolean | number;
   needs_attention: boolean | number;
   updated_at: number | string;
@@ -480,6 +520,11 @@ async function resolveCollabTargetSession(
 let collabHistoryTimeoutMsOverride: number | null = null;
 export function setCollabHistoryTimeoutForTests(timeoutMs: number | null): void {
   collabHistoryTimeoutMsOverride = timeoutMs;
+}
+
+let collabTaskDetailTimeoutMsOverride: number | null = null;
+export function setCollabTaskDetailTimeoutForTests(timeoutMs: number | null): void {
+  collabTaskDetailTimeoutMsOverride = timeoutMs;
 }
 
 type PersistedRowEligibility =
@@ -1010,6 +1055,403 @@ collabRoutes.get('/targets', async (c) => {
   });
 });
 
+function cleanCollabOptionalLabel(raw: string | null | undefined, sessionId?: string | null): string | null {
+  const trimmed = typeof raw === 'string' ? raw.trim() : '';
+  if (!trimmed || isInternalSessionDisplayValue(trimmed, sessionId ?? undefined)) return null;
+  return trimmed;
+}
+
+function cleanCollabOptionalModel(raw: string | null | undefined, auditor?: string | null): string | null {
+  if (auditor && isNoAuditorSentinel(auditor)) return null;
+  const trimmed = typeof raw === 'string' ? raw.trim() : '';
+  if (!trimmed || isNoAuditorSentinel(trimmed)) return null;
+  return trimmed;
+}
+
+function buildCollabTaskBlockedBy(scheduling: GlobalTaskSchedulingSummary | undefined): CollabTaskBlockedBy | null {
+  if (!scheduling) return null;
+  const note = formatCollabTaskShortSummary(scheduling.note);
+  const hasContent = Boolean(
+    scheduling.manual
+    || scheduling.dependsOn?.length
+    || scheduling.hiddenDependencyCount
+    || note,
+  );
+  if (!hasContent) return null;
+  return {
+    ...(scheduling.manual ? { manual: true } : {}),
+    ...(scheduling.dependsOn?.length ? { dependsOn: scheduling.dependsOn } : {}),
+    ...(scheduling.dependencyTitles && Object.keys(scheduling.dependencyTitles).length > 0
+      ? { dependencyTitles: scheduling.dependencyTitles }
+      : {}),
+    ...(scheduling.completedDepIds?.length ? { completedDepIds: scheduling.completedDepIds } : {}),
+    ...(scheduling.hiddenDependencyCount ? { hiddenDependencyCount: scheduling.hiddenDependencyCount } : {}),
+    ...(note ? { note } : {}),
+  };
+}
+
+function toCompactCollabAudit(audit: GlobalTaskAuditSummary | undefined): CollabTaskCompactAudit | null {
+  if (!audit) return null;
+  return {
+    verb: audit.verb,
+    round: audit.round,
+    counts: { ...audit.counts },
+  };
+}
+
+function mapCollabTaskSummaryRow(input: {
+  row: CollabTaskSummaryRow;
+  server: CollabServerRow;
+  online: boolean;
+  isSelf: boolean;
+  liveBrainLabel?: string | null;
+  liveBrainProject?: string | null;
+  matchesProject: boolean;
+}): CollabTaskSummary {
+  const { row, server, online, isSelf, matchesProject } = input;
+  const isTerminal = row.is_terminal === true || row.is_terminal === 1 || isGlobalTaskTerminalStatus(String(row.status || ''));
+  const flags = parseTaskFlagsJson(row.flags_json);
+  const parsedAudit = parseTaskLastAuditJson(row.last_audit_json);
+  const parsedScheduling = !isTerminal ? parseTaskSchedulingJson(row.scheduling_json) : undefined;
+  const blockedBy = buildCollabTaskBlockedBy(parsedScheduling);
+  const compactItems: GlobalTaskChecklistItem[] = parseTaskChecklistItemsJson(row.checklist_items_json) ?? [];
+  const counts = normalizeGlobalChecklist({
+    total: Number(row.checklist_total ?? 0),
+    implemented: Number(row.checklist_implemented ?? 0),
+    audited: Number(row.checklist_audited ?? 0),
+  });
+  const auditor = typeof row.auditor === 'string' && row.auditor.trim() ? row.auditor.trim() : undefined;
+  const brainLabel = pickReadableSessionDisplay(
+    [input.liveBrainLabel, row.brain_label, input.liveBrainProject, row.project_name],
+    row.brain_session,
+  ) ?? row.brain_label ?? row.brain_session;
+  const shortSummary = formatCollabTaskShortSummary(
+    blockedBy?.note ?? row.live_summary ?? parsedAudit?.summary,
+  );
+
+  return {
+    serverId: row.server_id,
+    serverName: server.name,
+    online,
+    isSelf,
+    taskId: row.task_id,
+    projectName: row.project_name,
+    brainSession: row.brain_session,
+    brainLabel,
+    executorLabel: cleanCollabOptionalLabel(row.executor_label),
+    auditorLabel: isNoAuditorSentinel(auditor) ? null : cleanCollabOptionalLabel(row.auditor_label, auditor),
+    executorModel: cleanCollabOptionalModel(row.executor_model),
+    auditorModel: cleanCollabOptionalModel(row.auditor_model, auditor),
+    title: row.title,
+    summary: shortSummary,
+    status: row.status,
+    round: Number(row.round) || 0,
+    flags,
+    blockedBy,
+    lastAudit: toCompactCollabAudit(parsedAudit),
+    checklist: {
+      total: counts.total,
+      implemented: counts.implemented,
+      audited: counts.audited,
+      items: compactItems,
+    },
+    checklistTotal: counts.total,
+    checklistImplemented: counts.implemented,
+    checklistAudited: counts.audited,
+    liveSummary: shortSummary,
+    needsAttention: row.needs_attention === true || row.needs_attention === 1 || isGlobalTaskAttentionNeeded(row.status, flags),
+    isTerminal,
+    updatedAt: Number(row.updated_at) || 0,
+    matchesProject,
+  };
+}
+
+function buildOfflineCollabTaskDetail(input: {
+  row: CollabTaskSummaryRow;
+  server: CollabServerRow;
+  online: boolean;
+  isSelf: boolean;
+  liveBrainLabel?: string | null;
+  liveBrainProject?: string | null;
+  fallbackReason: string;
+}): CollabTaskDetail {
+  const { row, server, online, isSelf, fallbackReason } = input;
+  const isTerminal = row.is_terminal === true || row.is_terminal === 1 || isGlobalTaskTerminalStatus(String(row.status || ''));
+  const flags = parseTaskFlagsJson(row.flags_json);
+  const parsedAudit = parseTaskLastAuditJson(row.last_audit_json);
+  const parsedScheduling = !isTerminal ? parseTaskSchedulingJson(row.scheduling_json) : undefined;
+  const blockedBy = buildCollabTaskBlockedBy(parsedScheduling);
+  const compactItems: GlobalTaskChecklistItem[] = parseTaskChecklistItemsJson(row.checklist_items_json) ?? [];
+  const counts = normalizeGlobalChecklist({
+    total: Number(row.checklist_total ?? 0),
+    implemented: Number(row.checklist_implemented ?? 0),
+    audited: Number(row.checklist_audited ?? 0),
+  });
+  const auditor = typeof row.auditor === 'string' && row.auditor.trim() ? row.auditor.trim() : undefined;
+  const brainLabel = pickReadableSessionDisplay(
+    [input.liveBrainLabel, row.brain_label, input.liveBrainProject, row.project_name],
+    row.brain_session,
+  ) ?? row.brain_label ?? row.brain_session;
+  const startedAtNum = Number(row.started_at ?? 0) || 0;
+  const endedAtNum = Number(row.ended_at ?? 0) || 0;
+  const createdAtNum = Number(row.created_at ?? 0) || 0;
+  return {
+    serverId: row.server_id,
+    serverName: server.name,
+    online,
+    isSelf,
+    taskId: row.task_id,
+    projectName: row.project_name,
+    brainSession: row.brain_session,
+    brainLabel,
+    executorLabel: cleanCollabOptionalLabel(row.executor_label),
+    auditorLabel: isNoAuditorSentinel(auditor) ? null : cleanCollabOptionalLabel(row.auditor_label, auditor),
+    executorModel: cleanCollabOptionalModel(row.executor_model),
+    auditorModel: cleanCollabOptionalModel(row.auditor_model, auditor),
+    title: row.title,
+    status: row.status,
+    round: Number(row.round) || 0,
+    flags,
+    needsAttention: row.needs_attention === true || row.needs_attention === 1 || isGlobalTaskAttentionNeeded(row.status, flags),
+    isTerminal,
+    offlineFallback: true,
+    fallbackReason,
+    brief: null,
+    liveSummary: typeof row.live_summary === 'string' && row.live_summary.trim() ? row.live_summary.trim() : null,
+    blockedBy,
+    lastAudit: toCompactCollabAudit(parsedAudit),
+    checklist: {
+      total: counts.total,
+      implemented: counts.implemented,
+      audited: counts.audited,
+      items: compactItems,
+    },
+    workspace: null,
+    startedAt: startedAtNum > 0 ? startedAtNum : null,
+    endedAt: endedAtNum > 0 ? endedAtNum : null,
+    createdAt: createdAtNum > 0 ? createdAtNum : (Number(row.updated_at) || 0),
+    updatedAt: Number(row.updated_at) || 0,
+  };
+}
+
+function buildLiveCollabTaskDetail(input: {
+  taskId: string;
+  reply: TaskPairBriefResponse;
+  dbRow: CollabTaskSummaryRow | null;
+  server: CollabServerRow;
+  online: boolean;
+  isSelf: boolean;
+  liveBrainLabel?: string | null;
+  liveBrainProject?: string | null;
+}): CollabTaskDetail {
+  const { taskId, reply, dbRow, server, online, isSelf } = input;
+  const status = typeof reply.status === 'string' && reply.status.trim()
+    ? reply.status.trim()
+    : (dbRow?.status ?? 'working');
+  const isTerminal = isGlobalTaskTerminalStatus(status);
+  const flags = Array.isArray(reply.flags)
+    ? reply.flags.filter((f): f is string => typeof f === 'string')
+    : parseTaskFlagsJson(dbRow?.flags_json);
+  const auditor = typeof reply.auditor === 'string' && reply.auditor.trim()
+    ? reply.auditor.trim()
+    : (typeof dbRow?.auditor === 'string' && dbRow.auditor.trim() ? dbRow.auditor.trim() : undefined);
+  const brainSession = typeof reply.brainSession === 'string' && reply.brainSession.trim()
+    ? reply.brainSession.trim()
+    : (dbRow?.brain_session ?? '');
+  const projectName = typeof reply.projectName === 'string' && reply.projectName.trim()
+    ? reply.projectName.trim()
+    : (dbRow?.project_name ?? '');
+  const brainLabel = pickReadableSessionDisplay(
+    [reply.brainLabel, input.liveBrainLabel, dbRow?.brain_label, input.liveBrainProject, projectName],
+    brainSession,
+  ) ?? dbRow?.brain_label ?? brainSession;
+  const scheduling = !isTerminal
+    ? (reply.scheduling ?? parseTaskSchedulingJson(dbRow?.scheduling_json))
+    : undefined;
+  const blockedBy = buildCollabTaskBlockedBy(scheduling);
+
+  const rawBrief = typeof reply.brief === 'string' ? reply.brief : '';
+  const briefCodePoints = Array.from(rawBrief);
+  const truncated = briefCodePoints.length > COLLAB_LIMITS.MAX_TASK_DETAIL_BRIEF_CHARS;
+  const brief = rawBrief
+    ? truncateGlobalBrainText(rawBrief, COLLAB_LIMITS.MAX_TASK_DETAIL_BRIEF_CHARS)
+    : null;
+
+  const counts = normalizeGlobalChecklist({
+    total: reply.checklist?.total ?? dbRow?.checklist_total ?? 0,
+    implemented: reply.checklist?.implemented ?? dbRow?.checklist_implemented ?? 0,
+    audited: reply.checklist?.audited ?? dbRow?.checklist_audited ?? 0,
+  });
+  const liveChecklistItems = Array.isArray(reply.checklistItems)
+    ? reply.checklistItems
+        .filter((item): item is GlobalTaskChecklistItem => Boolean(item && typeof item === 'object'))
+        .map((item, idx) => ({
+          n: typeof item.n === 'number' && Number.isFinite(item.n) && item.n >= 1 ? Math.floor(item.n) : idx + 1,
+          text: typeof item.text === 'string' ? item.text : '',
+          impl: Boolean(item.impl),
+          aud: Boolean(item.aud),
+        }))
+    : (parseTaskChecklistItemsJson(dbRow?.checklist_items_json) ?? []);
+
+  const dbLastAudit = toCompactCollabAudit(parseTaskLastAuditJson(dbRow?.last_audit_json));
+  const lastAudit: GlobalTaskAuditDetail | CollabTaskCompactAudit | null = reply.lastAudit ?? dbLastAudit;
+
+  const startedAtVal = typeof reply.startedAt === 'number' && reply.startedAt > 0
+    ? reply.startedAt
+    : (Number(dbRow?.started_at ?? 0) || 0);
+  const endedAtVal = typeof reply.endedAt === 'number' && reply.endedAt > 0
+    ? reply.endedAt
+    : (Number(dbRow?.ended_at ?? 0) || 0);
+  const createdAtVal = typeof reply.createdAt === 'number' && reply.createdAt > 0
+    ? reply.createdAt
+    : (Number(dbRow?.created_at ?? 0) || Number(dbRow?.updated_at ?? 0) || 0);
+  const updatedAtVal = typeof reply.updatedAt === 'number' && reply.updatedAt > 0
+    ? reply.updatedAt
+    : (Number(dbRow?.updated_at ?? 0) || 0);
+
+  return {
+    serverId: server.id,
+    serverName: server.name,
+    online,
+    isSelf,
+    taskId,
+    projectName,
+    brainSession,
+    brainLabel,
+    executorLabel: cleanCollabOptionalLabel(reply.executorLabel ?? dbRow?.executor_label),
+    auditorLabel: isNoAuditorSentinel(auditor) ? null : cleanCollabOptionalLabel(reply.auditorLabel ?? dbRow?.auditor_label, auditor),
+    executorModel: cleanCollabOptionalModel(reply.executorModel ?? dbRow?.executor_model),
+    auditorModel: cleanCollabOptionalModel(reply.auditorModel ?? dbRow?.auditor_model, auditor),
+    title: typeof reply.title === 'string' && reply.title.trim() ? reply.title.trim() : (dbRow?.title ?? ''),
+    status,
+    round: typeof reply.round === 'number' ? Math.max(0, Math.floor(reply.round)) : (Number(dbRow?.round) || 0),
+    flags,
+    needsAttention: isGlobalTaskAttentionNeeded(status, flags),
+    isTerminal,
+    offlineFallback: false,
+    brief,
+    ...(reply.briefRevision ? { briefRevision: reply.briefRevision } : {}),
+    ...(truncated ? { truncated: true } : {}),
+    liveSummary: typeof reply.liveSummary === 'string' && reply.liveSummary.trim()
+      ? reply.liveSummary.trim()
+      : (typeof dbRow?.live_summary === 'string' && dbRow.live_summary.trim() ? dbRow.live_summary.trim() : null),
+    blockedBy,
+    lastAudit,
+    checklist: {
+      total: counts.total,
+      implemented: counts.implemented,
+      audited: counts.audited,
+      items: liveChecklistItems,
+    },
+    workspace: reply.workspace ?? null,
+    ...(Array.isArray(reply.recentEvents) && reply.recentEvents.length > 0 ? { recentEvents: reply.recentEvents } : {}),
+    ...(Array.isArray(reply.decisionsSummary) && reply.decisionsSummary.length > 0 ? { decisionsSummary: reply.decisionsSummary } : {}),
+    startedAt: startedAtVal > 0 ? startedAtVal : null,
+    endedAt: endedAtVal > 0 ? endedAtVal : null,
+    createdAt: createdAtVal,
+    updatedAt: updatedAtVal,
+  };
+}
+
+async function resolvePrivateTaskServerInput(
+  db: Database,
+  userId: string,
+  spec: {
+    targetServerId: string | null;
+    serverRef: string | null;
+    stickyQueryServerId: string | null;
+  },
+  now = Date.now(),
+): Promise<
+  | { ok: true; server: CollabServerRow }
+  | { ok: false; status: 400 | 403 | 404 | 409; error: CollabErrorCode; message: string }
+> {
+  const rows = await db.query<CollabServerRow>(
+    `SELECT id, node_id, user_id, name, node_role, revoked_at, status, last_heartbeat_at
+       FROM servers
+      WHERE user_id = $1
+        AND revoked_at IS NULL`,
+    [userId],
+  );
+  if (spec.targetServerId) {
+    const candidate = rows.find((s) => s.user_id === userId && s.revoked_at == null && s.id === spec.targetServerId);
+    if (!candidate) {
+      return {
+        ok: false,
+        status: 404,
+        error: COLLAB_ERRORS.TARGET_NOT_FOUND,
+        message: `Target server "${spec.targetServerId}" not found`,
+      };
+    }
+    const eligible = await assertPrivateCollabServerEligible(db, candidate.id, userId, 'target', now);
+    if (!eligible.ok) return eligible;
+    const server = eligible.server;
+    if (
+      spec.serverRef
+      && spec.serverRef !== server.id
+      && spec.serverRef.trim().toLowerCase() !== server.name.trim().toLowerCase()
+    ) {
+      return {
+        ok: false,
+        status: 400,
+        error: COLLAB_ERRORS.INVALID_REQUEST,
+        message: 'server does not match targetServerId',
+      };
+    }
+    if (spec.stickyQueryServerId && spec.stickyQueryServerId !== server.id) {
+      return {
+        ok: false,
+        status: 400,
+        error: COLLAB_ERRORS.INVALID_REQUEST,
+        message: 'serverId query does not match targetServerId',
+      };
+    }
+    return { ok: true, server };
+  }
+
+  const targetRef = spec.serverRef!;
+  const exactIdMatches = rows.filter((s) => s.user_id === userId && s.revoked_at == null && s.id === targetRef);
+  const matches = exactIdMatches.length > 0
+    ? exactIdMatches
+    : rows.filter((s) =>
+        s.user_id === userId
+        && s.revoked_at == null
+        && s.name.trim().toLowerCase() === targetRef.toLowerCase(),
+      );
+  if (matches.length === 0) {
+    return {
+      ok: false,
+      status: 404,
+      error: COLLAB_ERRORS.TARGET_NOT_FOUND,
+      message: `Target server "${targetRef}" not found`,
+    };
+  }
+  if (matches.length > 1) {
+    return {
+      ok: false,
+      status: 409,
+      error: COLLAB_ERRORS.TARGET_AMBIGUOUS,
+      message: `Multiple servers named "${targetRef}"; specify exact serverId`,
+    };
+  }
+  const eligible = await assertPrivateCollabServerEligible(db, matches[0]!.id, userId, 'target', now);
+  if (!eligible.ok) return eligible;
+  const server = eligible.server;
+  if (
+    spec.stickyQueryServerId
+    && spec.stickyQueryServerId !== server.id
+    && spec.stickyQueryServerId.trim().toLowerCase() !== server.name.trim().toLowerCase()
+  ) {
+    return {
+      ok: false,
+      status: 400,
+      error: COLLAB_ERRORS.INVALID_REQUEST,
+      message: 'serverId query does not match resolved server',
+    };
+  }
+  return { ok: true, server };
+}
+
 collabRoutes.get('/tasks', async (c) => {
   const authResult = await authenticateDaemonServer(c, null);
   if (!authResult.ok) return daemonAuthFailure(c, authResult);
@@ -1022,6 +1464,7 @@ collabRoutes.get('/tasks', async (c) => {
   }
 
   const sameProjectOnly = c.req.query('sameProjectOnly') !== 'false';
+  const includeSelf = c.req.query('includeSelf') !== 'false';
   const explicitProject = parseQueryString(c.req.query('project'), COLLAB_LIMITS.MAX_PROJECT_CHARS);
   const callerProject = parseQueryString(c.req.query('callerProject'), COLLAB_LIMITS.MAX_PROJECT_CHARS);
   const callerProjectRoot = parseQueryString(c.req.query('callerProjectRoot'), COLLAB_LIMITS.MAX_PROJECT_CHARS * 4);
@@ -1048,8 +1491,11 @@ collabRoutes.get('/tasks', async (c) => {
     });
   }
 
-  const servers = (await listEligiblePrivateServersForUser(c.env.DB, userId, serverId, now))
-    .filter((s) => matchesServerFilter(s, serverFilter));
+  const remoteServers = await listEligiblePrivateServersForUser(c.env.DB, userId, serverId, now);
+  const allCandidateServers = includeSelf
+    ? [sourceCheck.server, ...remoteServers.filter((s) => s.id !== sourceCheck.server.id)]
+    : remoteServers;
+  const servers = allCandidateServers.filter((s) => matchesServerFilter(s, serverFilter));
   if (servers.length === 0) {
     return c.json({
       ok: true,
@@ -1073,14 +1519,22 @@ collabRoutes.get('/tasks', async (c) => {
     [serverIds],
   );
   const dirByServerSession = new Map<string, string>();
+  const labelByServerSession = new Map<string, string | null>();
+  const projectByServerSession = new Map<string, string>();
   for (const s of sessionRows) {
-    dirByServerSession.set(`${s.server_id}\0${s.name}`, s.project_dir ?? '');
+    const key = `${s.server_id}\0${s.name}`;
+    dirByServerSession.set(key, s.project_dir ?? '');
+    labelByServerSession.set(key, s.label ?? null);
+    if (s.project_name) projectByServerSession.set(key, s.project_name);
   }
 
   const taskRows = await c.env.DB.query<CollabTaskSummaryRow>(
     `SELECT server_id, task_id, project_name, brain_session, brain_label, title,
-            status, round, checklist_total, checklist_implemented, checklist_audited,
-            live_summary, is_terminal, needs_attention, updated_at
+            status, flags_json, round,
+            checklist_total, checklist_implemented, checklist_audited, checklist_items_json,
+            executor_label, auditor_label, executor_model, auditor_model, auditor,
+            live_summary, last_audit_json, scheduling_json,
+            is_terminal, needs_attention, updated_at
        FROM global_task_pair_summaries
       WHERE server_id = ANY($1::text[])
         ${taskStatus === 'open' ? 'AND is_terminal = FALSE' : ''}
@@ -1095,32 +1549,22 @@ collabRoutes.get('/tasks', async (c) => {
     const isTerminal = row.is_terminal === true || row.is_terminal === 1;
     if (taskStatus === 'open' && isTerminal) continue;
 
-    const projectDir = dirByServerSession.get(`${row.server_id}\0${row.brain_session}`) ?? '';
+    const sessionKey = `${row.server_id}\0${row.brain_session}`;
+    const projectDir = dirByServerSession.get(sessionKey) ?? '';
     const matchesProject = effectiveMatchKeys.length > 0
       ? doesSessionMatchProject({ projectName: row.project_name, projectDir }, effectiveMatchKeys)
       : false;
     if (filterByProject && !matchesProject) continue;
 
-    tasks.push({
-      serverId: row.server_id,
-      serverName: server.name,
+    tasks.push(mapCollabTaskSummaryRow({
+      row,
+      server,
       online: onlineById.get(row.server_id) ?? false,
-      taskId: row.task_id,
-      projectName: row.project_name,
-      brainSession: row.brain_session,
-      brainLabel: row.brain_label,
-      title: row.title,
-      status: row.status,
-      round: Number(row.round) || 0,
-      checklistTotal: Number(row.checklist_total) || 0,
-      checklistImplemented: Number(row.checklist_implemented) || 0,
-      checklistAudited: Number(row.checklist_audited) || 0,
-      liveSummary: row.live_summary ?? null,
-      needsAttention: row.needs_attention === true || row.needs_attention === 1,
-      isTerminal,
-      updatedAt: Number(row.updated_at) || 0,
+      isSelf: row.server_id === serverId,
+      liveBrainLabel: labelByServerSession.get(sessionKey) ?? null,
+      liveBrainProject: projectByServerSession.get(sessionKey) ?? null,
       matchesProject,
-    });
+    }));
     if (tasks.length >= limit) break;
   }
 
@@ -1129,6 +1573,238 @@ collabRoutes.get('/tasks', async (c) => {
     sameProjectOnly: filterByProject,
     filterProject: filterByProject ? filterDisplayProject : null,
     tasks,
+  });
+});
+
+collabRoutes.get('/task', async (c) => {
+  const authResult = await authenticateDaemonServer(c, null);
+  if (!authResult.ok) return daemonAuthFailure(c, authResult);
+  const { serverId, userId } = authResult.auth;
+
+  const now = Date.now();
+  const sourceCheck = await assertPrivateCollabServerEligible(c.env.DB, serverId, userId, 'source', now);
+  if (!sourceCheck.ok) {
+    return c.json({ error: sourceCheck.error, message: sourceCheck.message }, sourceCheck.status);
+  }
+
+  const taskId = parseQueryString(c.req.query('taskId'), COLLAB_LIMITS.MAX_ID_CHARS);
+  if (!taskId) {
+    return c.json({ error: COLLAB_ERRORS.INVALID_REQUEST, message: 'taskId is required' }, 400);
+  }
+
+  const targetServerId = parseQueryString(c.req.query('targetServerId'), COLLAB_LIMITS.MAX_SERVER_CHARS);
+  const serverRef = parseQueryString(
+    c.req.query('server') ?? c.req.query('targetServer') ?? undefined,
+    COLLAB_LIMITS.MAX_SERVER_CHARS,
+  );
+  const stickyQueryServerId = parseQueryString(c.req.query('serverId'), COLLAB_LIMITS.MAX_SERVER_CHARS);
+
+  let targetServer: CollabServerRow;
+  let preloadedDbRow: CollabTaskSummaryRow | null = null;
+
+  if (targetServerId || serverRef) {
+    const resolved = await resolvePrivateTaskServerInput(
+      c.env.DB,
+      userId,
+      { targetServerId, serverRef, stickyQueryServerId },
+      now,
+    );
+    if (!resolved.ok) {
+      return c.json({ error: resolved.error, message: resolved.message }, resolved.status);
+    }
+    targetServer = resolved.server;
+  } else {
+    const remoteServers = await listEligiblePrivateServersForUser(c.env.DB, userId, serverId, now);
+    const eligibleServers = [sourceCheck.server, ...remoteServers.filter((s) => s.id !== sourceCheck.server.id)];
+    const eligibleById = new Map(eligibleServers.map((s) => [s.id, s]));
+    const candidateIds = eligibleServers.map((s) => s.id);
+    const rows = candidateIds.length > 0
+      ? await c.env.DB.query<CollabTaskSummaryRow>(
+          `SELECT server_id, task_id, project_name, brain_session, brain_label, title,
+                  status, flags_json, round,
+                  checklist_total, checklist_implemented, checklist_audited, checklist_items_json,
+                  executor_label, auditor_label, executor_model, auditor_model, auditor,
+                  live_summary, last_audit_json, scheduling_json,
+                  started_at, ended_at, created_at, is_terminal, needs_attention, updated_at
+             FROM global_task_pair_summaries
+            WHERE server_id = ANY($1::text[])
+            ORDER BY updated_at DESC`,
+          [candidateIds],
+        )
+      : [];
+    const matchedRows = rows.filter((r) => r.task_id === taskId && eligibleById.has(r.server_id));
+    if (matchedRows.length === 0) {
+      return c.json({ error: COLLAB_ERRORS.TARGET_NOT_FOUND, message: `Task "${taskId}" not found` }, 404);
+    }
+    if (matchedRows.length > 1) {
+      return c.json(
+        {
+          error: COLLAB_ERRORS.TARGET_AMBIGUOUS,
+          message: `Task "${taskId}" exists on multiple servers; pass server explicitly`,
+          candidates: matchedRows.map((r) => {
+            const s = eligibleById.get(r.server_id)!;
+            return {
+              name: `${s.name} (${s.id})`,
+              serverId: s.id,
+              serverName: s.name,
+              projectName: r.project_name,
+            };
+          }),
+        },
+        409,
+      );
+    }
+    preloadedDbRow = matchedRows[0]!;
+    targetServer = eligibleById.get(preloadedDbRow.server_id)!;
+  }
+
+  if (!preloadedDbRow) {
+    const serverRows = await c.env.DB.query<CollabTaskSummaryRow>(
+      `SELECT server_id, task_id, project_name, brain_session, brain_label, title,
+              status, flags_json, round,
+              checklist_total, checklist_implemented, checklist_audited, checklist_items_json,
+              executor_label, auditor_label, executor_model, auditor_model, auditor,
+              live_summary, last_audit_json, scheduling_json,
+              started_at, ended_at, created_at, is_terminal, needs_attention, updated_at
+         FROM global_task_pair_summaries
+        WHERE server_id = ANY($1::text[])
+        ORDER BY updated_at DESC`,
+      [[targetServer.id]],
+    );
+    preloadedDbRow = serverRows.find((r) => r.server_id === targetServer.id && r.task_id === taskId) ?? null;
+  }
+
+  const sessionRows = await c.env.DB.query<CollabSessionRow>(
+    `SELECT server_id, name, project_name, project_dir, label, role, agent_type, state
+       FROM sessions
+      WHERE server_id = $1`,
+    [targetServer.id],
+  );
+  const liveBrainSession = preloadedDbRow?.brain_session
+    ? sessionRows.find((s) => s.name === preloadedDbRow!.brain_session)
+    : undefined;
+  const online = await resolveServerOnline(targetServer, now);
+  const isSelf = targetServer.id === serverId;
+
+  const bridge = WsBridge.get(targetServer.id);
+  if (!bridge.isDaemonConnected()) {
+    daemonPodRebalancer.requestDaemonRebalance(targetServer.id, c.env.DB);
+    if (preloadedDbRow) {
+      return c.json({
+        ok: true,
+        task: buildOfflineCollabTaskDetail({
+          row: preloadedDbRow,
+          server: targetServer,
+          online,
+          isSelf,
+          liveBrainLabel: liveBrainSession?.label ?? null,
+          liveBrainProject: liveBrainSession?.project_name ?? null,
+          fallbackReason: 'target_offline',
+        }),
+      });
+    }
+    return c.json(
+      { error: COLLAB_ERRORS.TARGET_OFFLINE, message: `Target server "${targetServer.name}" is offline` },
+      503,
+    );
+  }
+
+  const answer = await askOwnedDaemon(
+    targetServer.id,
+    {
+      type: TASK_PAIR_BRIEF_MSG.REQUEST,
+      requestId: `collab-task-${randomUUID()}`,
+      taskId,
+    },
+    collabTaskDetailTimeoutMsOverride ?? COLLAB_LIMITS.TASK_DETAIL_RPC_TIMEOUT_MS,
+  );
+
+  // Re-verify private eligibility on BOTH source and target after awaiting async daemon RPC
+  // so mid-flight share grants, role changes, or revocations fail closed.
+  const recheckNow = Date.now();
+  const sourceRecheck = await assertPrivateCollabServerEligible(c.env.DB, serverId, userId, 'source', recheckNow);
+  if (!sourceRecheck.ok) {
+    return c.json({ error: sourceRecheck.error, message: sourceRecheck.message }, sourceRecheck.status);
+  }
+  const targetRecheck = await assertPrivateCollabServerEligible(c.env.DB, targetServer.id, userId, 'target', recheckNow);
+  if (!targetRecheck.ok) {
+    return c.json({ error: targetRecheck.error, message: targetRecheck.message }, targetRecheck.status);
+  }
+
+  if ('error' in answer) {
+    const fallbackReason = answer.error === TASK_PAIR_BRIEF_ERROR.TIMEOUT ? 'rpc_timeout' : 'target_offline';
+    if (preloadedDbRow) {
+      return c.json({
+        ok: true,
+        task: buildOfflineCollabTaskDetail({
+          row: preloadedDbRow,
+          server: targetRecheck.server,
+          online,
+          isSelf,
+          liveBrainLabel: liveBrainSession?.label ?? null,
+          liveBrainProject: liveBrainSession?.project_name ?? null,
+          fallbackReason,
+        }),
+      });
+    }
+    return c.json(
+      {
+        error: answer.error === TASK_PAIR_BRIEF_ERROR.TIMEOUT ? COLLAB_ERRORS.TIMEOUT : COLLAB_ERRORS.TARGET_OFFLINE,
+        message: answer.error === TASK_PAIR_BRIEF_ERROR.TIMEOUT
+          ? `Timed out reading task "${taskId}" from "${targetServer.name}"`
+          : `Target server "${targetServer.name}" is unavailable`,
+      },
+      answer.error === TASK_PAIR_BRIEF_ERROR.TIMEOUT ? 504 : 503,
+    );
+  }
+
+  const reply = answer.reply as unknown as TaskPairBriefResponse;
+  if (reply.ok !== true) {
+    if (reply.error === TASK_PAIR_BRIEF_ERROR.NOT_FOUND) {
+      return c.json(
+        { error: COLLAB_ERRORS.TARGET_NOT_FOUND, message: `Task "${taskId}" not found on server "${targetServer.name}"` },
+        404,
+      );
+    }
+    if (preloadedDbRow) {
+      return c.json({
+        ok: true,
+        task: buildOfflineCollabTaskDetail({
+          row: preloadedDbRow,
+          server: targetRecheck.server,
+          online,
+          isSelf,
+          liveBrainLabel: liveBrainSession?.label ?? null,
+          liveBrainProject: liveBrainSession?.project_name ?? null,
+          fallbackReason: 'rpc_unavailable',
+        }),
+      });
+    }
+    return c.json(
+      { error: COLLAB_ERRORS.INVALID_REQUEST, message: `Failed to read task "${taskId}" from "${targetServer.name}"` },
+      502,
+    );
+  }
+
+  const liveBrainName = typeof reply.brainSession === 'string' && reply.brainSession.trim()
+    ? reply.brainSession.trim()
+    : preloadedDbRow?.brain_session;
+  const resolvedBrainSession = liveBrainName
+    ? sessionRows.find((s) => s.name === liveBrainName)
+    : liveBrainSession;
+
+  return c.json({
+    ok: true,
+    task: buildLiveCollabTaskDetail({
+      taskId,
+      reply,
+      dbRow: preloadedDbRow,
+      server: targetRecheck.server,
+      online,
+      isSelf,
+      liveBrainLabel: resolvedBrainSession?.label ?? null,
+      liveBrainProject: resolvedBrainSession?.project_name ?? null,
+    }),
   });
 });
 

@@ -1,4 +1,12 @@
 import { neutralizeAgentDelegationEnvelopeMarkers } from './agent-delegation.js';
+import {
+  GLOBAL_TASK_CHECKLIST_ITEM_TEXT_MAX_CHARS,
+  GLOBAL_TASK_CHECKLIST_MAX_ITEMS,
+  GLOBAL_TASK_COMPACT_SUMMARY_MAX_CHARS,
+  collapseAndTruncateGlobalText,
+  type GlobalTaskAuditCounts,
+  type GlobalTaskChecklistItem,
+} from './global-task-mode.js';
 import { isDiscoverableInterAgentSession } from './session-scope.js';
 import {
   SESSION_HISTORY_KINDS,
@@ -15,12 +23,19 @@ import {
   type ProviderQuotaMeta,
   type ProviderQuotaWindow,
 } from './provider-quota.js';
+import type {
+  GlobalTaskAuditDetail,
+  TaskPairBriefDecisionSummary,
+  TaskPairBriefEventSummary,
+  TaskPairBriefWorkspaceSummary,
+} from './task-pair-brief.js';
 
 export const COLLAB_API_PATH = '/api/collab' as const;
 
 export const COLLAB_MCP_TOOLS = Object.freeze({
   LIST_TARGETS: 'collab_list_targets',
   LIST_TASKS: 'collab_list_tasks',
+  GET_TASK: 'collab_get_task',
   SEND: 'collab_send',
   SESSION_HISTORY: 'collab_session_history',
 } as const);
@@ -30,6 +45,7 @@ export type CollabMcpToolName = (typeof COLLAB_MCP_TOOLS)[keyof typeof COLLAB_MC
 export const COLLAB_MCP_TOOL_NAME_LIST = Object.freeze([
   COLLAB_MCP_TOOLS.LIST_TARGETS,
   COLLAB_MCP_TOOLS.LIST_TASKS,
+  COLLAB_MCP_TOOLS.GET_TASK,
   COLLAB_MCP_TOOLS.SEND,
   COLLAB_MCP_TOOLS.SESSION_HISTORY,
 ] as const);
@@ -51,6 +67,12 @@ export const COLLAB_LIMITS = Object.freeze({
   MAX_ID_CHARS: 128,
   DEFAULT_TASK_LIMIT: 25,
   MAX_TASK_LIMIT: 100,
+  MAX_TASK_SUMMARY_CHARS: GLOBAL_TASK_COMPACT_SUMMARY_MAX_CHARS,
+  MAX_TASK_CHECKLIST_ITEMS: GLOBAL_TASK_CHECKLIST_MAX_ITEMS,
+  MAX_TASK_CHECKLIST_TEXT_CHARS: GLOBAL_TASK_CHECKLIST_ITEM_TEXT_MAX_CHARS,
+  TASK_DETAIL_RPC_TIMEOUT_MS: 10_000,
+  MAX_TASK_DETAIL_BRIEF_CHARS: 32_000,
+  MAX_TASK_DETAIL_EVENT_ITEMS: 10,
   DEFAULT_PENDING_LIMIT: 50,
   MAX_PENDING_LIMIT: 200,
   DEFAULT_HISTORY_LIMIT: SESSION_TEXT_HISTORY_DEFAULT_LIMIT,
@@ -302,17 +324,49 @@ export function buildCollabServerQuotaSummary(
   };
 }
 
+export interface CollabTaskBlockedBy {
+  manual?: boolean;
+  dependsOn?: string[];
+  dependencyTitles?: Record<string, string>;
+  completedDepIds?: string[];
+  hiddenDependencyCount?: number;
+  note?: string;
+}
+
+export interface CollabTaskCompactAudit {
+  verb: 'PASS' | 'REWORK';
+  round: number;
+  counts: GlobalTaskAuditCounts;
+}
+
+export interface CollabTaskChecklistSummary {
+  total: number;
+  implemented: number;
+  audited: number;
+  items: GlobalTaskChecklistItem[];
+}
+
 export interface CollabTaskSummary {
   serverId: string;
   serverName: string;
   online: boolean;
+  isSelf: boolean;
   taskId: string;
   projectName: string;
   brainSession: string;
   brainLabel: string;
+  executorLabel: string | null;
+  auditorLabel: string | null;
+  executorModel: string | null;
+  auditorModel: string | null;
   title: string;
+  summary: string | null;
   status: string;
   round: number;
+  flags: string[];
+  blockedBy: CollabTaskBlockedBy | null;
+  lastAudit: CollabTaskCompactAudit | null;
+  checklist: CollabTaskChecklistSummary;
   checklistTotal: number;
   checklistImplemented: number;
   checklistAudited: number;
@@ -321,6 +375,51 @@ export interface CollabTaskSummary {
   isTerminal: boolean;
   updatedAt: number;
   matchesProject: boolean;
+}
+
+export interface CollabTaskDetail {
+  serverId: string;
+  serverName: string;
+  online: boolean;
+  isSelf: boolean;
+  taskId: string;
+  projectName: string;
+  brainSession: string;
+  brainLabel: string;
+  executorLabel: string | null;
+  auditorLabel: string | null;
+  executorModel: string | null;
+  auditorModel: string | null;
+  title: string;
+  status: string;
+  round: number;
+  flags: string[];
+  needsAttention: boolean;
+  isTerminal: boolean;
+  offlineFallback: boolean;
+  fallbackReason?: string;
+  brief: string | null;
+  briefRevision?: string;
+  truncated?: boolean;
+  liveSummary: string | null;
+  blockedBy: CollabTaskBlockedBy | null;
+  lastAudit: GlobalTaskAuditDetail | CollabTaskCompactAudit | null;
+  checklist: CollabTaskChecklistSummary;
+  workspace: TaskPairBriefWorkspaceSummary | null;
+  recentEvents?: TaskPairBriefEventSummary[];
+  decisionsSummary?: TaskPairBriefDecisionSummary[];
+  startedAt: number | null;
+  endedAt: number | null;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export function formatCollabTaskShortSummary(
+  raw: string | null | undefined,
+  maxChars: number = COLLAB_LIMITS.MAX_TASK_SUMMARY_CHARS,
+): string | null {
+  const formatted = collapseAndTruncateGlobalText(raw, maxChars);
+  return formatted || null;
 }
 
 export interface CollabDeliverPayload {

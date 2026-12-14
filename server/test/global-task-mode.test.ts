@@ -1,3 +1,5 @@
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { serve } from '@hono/node-server';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { WebSocket } from 'ws';
@@ -76,6 +78,7 @@ interface MemSummaryRow {
   checklist_total: number;
   checklist_implemented: number;
   checklist_audited: number;
+  checklist_items_json?: string | null;
   executor_label: string | null;
   auditor_label: string | null;
   executor_model?: string | null;
@@ -251,6 +254,7 @@ class InMemoryGlobalTaskDb {
             lastAuditParam,
             schedulingParam,
             hasChecklistParam,
+            checklistItemsParam,
           ] = params;
 
           const key = this.summaryKey(String(serverId), String(taskId));
@@ -275,6 +279,8 @@ class InMemoryGlobalTaskDb {
           const sLastAudit = (rawLastAuditParam === '' || rawLastAuditParam === '__NULL__') ? null : rawLastAuditParam;
           const rawSchedulingParam = String(schedulingParam ?? '');
           const sScheduling = (rawSchedulingParam === '' || rawSchedulingParam === '__NULL__') ? null : rawSchedulingParam;
+          const rawChecklistItemsParam = String(checklistItemsParam ?? '');
+          const sChecklistItems = (rawChecklistItemsParam === '' || rawChecklistItemsParam === '__NULL__') ? null : rawChecklistItemsParam;
           const bTerminal = Boolean(isTerminal);
           const bAttention = Boolean(needsAttention);
           const nCreated = Number(createdAt ?? 0);
@@ -296,6 +302,7 @@ class InMemoryGlobalTaskDb {
               checklist_total: nTotal,
               checklist_implemented: nImpl,
               checklist_audited: nAudit,
+              checklist_items_json: sChecklistItems,
               executor_label: sExecLabel,
               auditor_label: sAuditLabel,
               executor_model: sExecModel,
@@ -329,6 +336,11 @@ class InMemoryGlobalTaskDb {
               checklist_total: isNewerOrEqual && isChecklistAuthoritative ? nTotal : existing.checklist_total,
               checklist_implemented: isNewerOrEqual && isChecklistAuthoritative ? nImpl : existing.checklist_implemented,
               checklist_audited: isNewerOrEqual && isChecklistAuthoritative ? nAudit : existing.checklist_audited,
+              checklist_items_json: !isNewerOrEqual
+                ? (existing.checklist_items_json ?? null)
+                : (rawChecklistItemsParam === '__NULL__'
+                  ? null
+                  : (rawChecklistItemsParam !== '' ? rawChecklistItemsParam : (existing.checklist_items_json ?? null))),
               executor_label: sExecLabel ?? existing.executor_label,
               auditor_label: sAuditLabel ?? existing.auditor_label,
               executor_model: sExecModel ?? existing.executor_model ?? null,
@@ -2987,5 +2999,77 @@ describe('global-task-mode server engine', () => {
     ]);
 
     await hub.stop();
+  });
+
+  it('defines idempotent 151_global_task_pair_checklist_items.sql, persists/bounds checklist_items_json, and keeps PG NOTIFY <= 4000 bytes', async () => {
+    const migrationSql = readFileSync(
+      resolve(process.cwd(), 'src/db/migrations/151_global_task_pair_checklist_items.sql'),
+      'utf8',
+    );
+    expect(migrationSql).toContain('ALTER TABLE global_task_pair_summaries');
+    expect(migrationSql).toContain('ADD COLUMN IF NOT EXISTS checklist_items_json TEXT');
+
+    const memDb = new InMemoryGlobalTaskDb();
+    memDb.servers.set('srv-chk', {
+      id: 'srv-chk',
+      user_id: 'user-a',
+      team_id: null,
+      name: 'ChecklistBox',
+      token_hash: 'h',
+      last_heartbeat_at: Date.now(),
+      status: 'online',
+      daemon_version: '0.1.0',
+      bound_with_key_id: null,
+      created_at: 1,
+    });
+    const db = memDb.asDatabase();
+
+    // 1. Legacy row without checklistItems gracefully returns undefined checklistItems:
+    await upsertGlobalTaskSummary(db, {
+      serverId: 'srv-chk',
+      taskId: 'tsk_legacy',
+      projectName: 'proj',
+      brainSession: 'deck_proj_brain',
+      status: 'working',
+      checklist: { total: 2, implemented: 1, audited: 0 },
+      updatedAt: 100,
+    });
+    const legacyRow = await getGlobalTaskSummaryForServerTask(db, 'srv-chk', 'tsk_legacy');
+    expect(legacyRow?.checklist).toEqual({ total: 2, implemented: 1, audited: 0 });
+    expect(legacyRow?.checklistItems).toBeUndefined();
+
+    // 2. Oversized checklistItems array (50 items x 200 chars with newlines) is capped to 20 items & 60 single-line chars:
+    const bigItems = Array.from({ length: 50 }, (_, idx) => ({
+      n: idx + 1,
+      text: `Item ${idx + 1}\n${'z'.repeat(200)}`,
+      impl: idx < 10,
+      aud: idx < 3,
+    }));
+    const saved = await upsertGlobalTaskSummary(db, {
+      serverId: 'srv-chk',
+      taskId: 'tsk_bounded',
+      projectName: 'proj',
+      brainSession: 'deck_proj_brain',
+      status: 'in_audit',
+      checklist: { total: 50, implemented: 10, audited: 3 },
+      checklistItems: bigItems,
+      updatedAt: 200,
+    });
+    expect(saved?.checklistItems).toHaveLength(20);
+    for (const item of saved?.checklistItems ?? []) {
+      expect(Array.from(item.text).length).toBeLessThanOrEqual(60);
+      expect(item.text).not.toMatch(/[\r\n]/);
+    }
+
+    // 3. Snapshot returns persisted checklistItems, and PG NOTIFY payload strictly obeys GLOBAL_TASK_PG_NOTIFY_MAX_BYTES:
+    const snapshot = await listGlobalTaskSnapshotForUser(db, 'user-a');
+    expect(snapshot.tasks.find((t) => t.taskId === 'tsk_bounded')?.checklistItems).toHaveLength(20);
+
+    await globalTaskHub.notifyTaskUpdated(db, 'srv-chk', 'tsk_bounded', saved ?? undefined);
+    expect(memDb.pgNotifies.length).toBeGreaterThanOrEqual(1);
+    for (const n of memDb.pgNotifies) {
+      expect(n.channel).toBe(GLOBAL_TASK_NOTIFY_CHANNEL);
+      expect(Buffer.byteLength(n.payload, 'utf8')).toBeLessThanOrEqual(GLOBAL_TASK_PG_NOTIFY_MAX_BYTES);
+    }
   });
 });

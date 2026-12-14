@@ -192,7 +192,7 @@ describe('cross-server collaboration MCP tools and inbound delivery', () => {
     });
     expect(searchRes.isError).toBeFalsy();
     const afterTools = (await client.listTools()).tools.map((t) => t.name);
-    expect(afterTools).toEqual(expect.arrayContaining(['collab_list_targets', 'collab_list_tasks', 'collab_send']));
+    expect(afterTools).toEqual(expect.arrayContaining(['collab_list_targets', 'collab_list_tasks', 'collab_get_task', 'collab_send']));
 
     // Default sameProjectOnly forwards both callerProject and callerProjectRoot:
     const targetsRes = await client.callTool({
@@ -2447,5 +2447,171 @@ describe('cross-server collaboration MCP tools and inbound delivery', () => {
     ]);
     await filteredModern.client.close();
     await filteredModern.server.close();
+  });
+
+  it('forwards includeSelf on collab_list_tasks and executes collab_get_task with auto server resolution, caching, and authority gates', async () => {
+    const fetchMock = vi.fn(async (url: string) => {
+      const parsed = new URL(url);
+      if (parsed.pathname === '/api/collab/targets') {
+        return new Response(JSON.stringify({
+          ok: true,
+          sameProjectOnly: false,
+          servers: [{
+            serverId: 'srv-macmini',
+            serverName: 'mac-mini',
+            online: true,
+            lastHeartbeatAt: Date.now(),
+            sessions: [],
+          }],
+        }), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      if (parsed.pathname === '/api/collab/tasks') {
+        return new Response(JSON.stringify({
+          ok: true,
+          sameProjectOnly: false,
+          tasks: [{
+            serverId: 'srv-laptop',
+            serverName: 'laptop',
+            online: true,
+            isSelf: true,
+            taskId: 'tsk_self_1',
+            projectName: 'codedeck',
+            brainSession: 'deck_laptop_brain',
+            brainLabel: 'Laptop',
+            executorLabel: 'W1',
+            auditorLabel: 'W2',
+            executorModel: 'claude-sonnet',
+            auditorModel: 'gpt-5',
+            title: 'Local work',
+            summary: 'Editing files',
+            status: 'working',
+            round: 1,
+            flags: [],
+            blockedBy: null,
+            lastAudit: null,
+            checklist: { total: 2, implemented: 1, audited: 0, items: [{ n: 1, text: 'Step 1', impl: true, aud: false }] },
+            checklistTotal: 2,
+            checklistImplemented: 1,
+            checklistAudited: 0,
+            liveSummary: 'Editing files',
+            needsAttention: false,
+            isTerminal: false,
+            updatedAt: 1000,
+            matchesProject: true,
+          }],
+        }), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      if (parsed.pathname === '/api/collab/task') {
+        const taskId = parsed.searchParams.get('taskId');
+        const serverId = parsed.searchParams.get('serverId');
+        const serverParam = parsed.searchParams.get('server');
+        return new Response(JSON.stringify({
+          ok: true,
+          task: {
+            serverId: serverId || 'srv-laptop',
+            serverName: serverParam || 'laptop',
+            online: true,
+            isSelf: (serverId || 'srv-laptop') === 'srv-laptop',
+            taskId,
+            projectName: 'codedeck',
+            brainSession: 'deck_laptop_brain',
+            brainLabel: 'Laptop',
+            executorLabel: 'W1',
+            auditorLabel: 'W2',
+            executorModel: 'claude-sonnet',
+            auditorModel: 'gpt-5',
+            title: 'Local work',
+            status: 'working',
+            round: 1,
+            flags: [],
+            needsAttention: false,
+            isTerminal: false,
+            offlineFallback: false,
+            brief: '# Full Brief\n- [x][ ] 1. Step 1 full detail',
+            liveSummary: 'Editing files',
+            blockedBy: null,
+            lastAudit: null,
+            checklist: { total: 1, implemented: 1, audited: 0, items: [{ n: 1, text: 'Step 1 full detail', impl: true, aud: false }] },
+            workspace: { kind: 'worktree', path: '/tmp/wt', base: 'abc', head: 'def' },
+            startedAt: 900,
+            endedAt: null,
+            createdAt: 800,
+            updatedAt: 1000,
+          },
+        }), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      return new Response(JSON.stringify({ error: 'unexpected' }), { status: 500 });
+    });
+
+    const { server, client } = await connectDynamicClient(
+      { sessionName: 'deck_laptop_brain', projectName: 'codedeck' },
+      {
+        collabDeps: {
+          clientDeps: {
+            loadCredential: async () => ({ serverUrl: 'https://app.example.invalid', serverId: 'srv-laptop', token: 'tok-src' }),
+            fetchImpl: fetchMock as unknown as typeof fetch,
+          },
+        },
+      },
+    );
+
+    await client.callTool({ name: 'mcp_tool_search', arguments: { query: 'group:collab' } });
+
+    // 1. includeSelf defaults to true and can be set false:
+    await client.callTool({ name: 'collab_list_tasks', arguments: {} });
+    expect(fetchMock.mock.calls[0]![0]).toContain('includeSelf=true');
+    await client.callTool({ name: 'collab_list_tasks', arguments: { includeSelf: false } });
+    expect(fetchMock.mock.calls[1]![0]).toContain('includeSelf=false');
+
+    // 2. collab_get_task without server resolves self via /tasks and routes ?serverId=srv-laptop:
+    const selfTaskRes = await client.callTool({ name: 'collab_get_task', arguments: { taskId: 'tsk_self_1' } });
+    expect(selfTaskRes.isError).toBeFalsy();
+    const selfParsed = JSON.parse((selfTaskRes.content as Array<{ text: string }>)[0]!.text);
+    expect(selfParsed).toMatchObject({
+      status: 'ok',
+      task: {
+        serverId: 'srv-laptop',
+        isSelf: true,
+        taskId: 'tsk_self_1',
+        offlineFallback: false,
+        brief: '# Full Brief\n- [x][ ] 1. Step 1 full detail',
+        workspace: { kind: 'worktree', path: '/tmp/wt', base: 'abc', head: 'def' },
+      },
+    });
+    const getTaskCall = fetchMock.mock.calls.find((call) => String(call[0]).includes('/api/collab/task?'));
+    expect(String(getTaskCall?.[0])).toContain('serverId=srv-laptop');
+
+    // 3. collab_get_task with server="mac-mini" resolves via /targets and routes ?serverId=srv-macmini:
+    const remoteTaskRes = await client.callTool({ name: 'collab_get_task', arguments: { taskId: 'tsk_remote_1', server: 'mac-mini' } });
+    expect(remoteTaskRes.isError).toBeFalsy();
+    const remoteParsed = JSON.parse((remoteTaskRes.content as Array<{ text: string }>)[0]!.text);
+    expect(remoteParsed.task).toMatchObject({
+      serverId: 'srv-macmini',
+      isSelf: false,
+      taskId: 'tsk_remote_1',
+    });
+
+    // 4. Rejects empty/whitespace taskId cleanly without calling fetch:
+    const callCountBeforeInvalid = fetchMock.mock.calls.length;
+    const badRes = await client.callTool({ name: 'collab_get_task', arguments: { taskId: '   ' } });
+    expect(badRes.isError).toBe(true);
+    expect(fetchMock.mock.calls.length).toBe(callCountBeforeInvalid);
+
+    await client.close();
+    await server.close();
+
+    // 5. Participant shared authority fails closed on collab_get_task:
+    const blockedFetch = vi.fn();
+    const { server: pSrv, client: pCli } = await connectDynamicClient(
+      { sessionName: 'deck_laptop_brain', projectName: 'codedeck', isParticipantTurn: true },
+      { collabDeps: { clientDeps: { loadCredential: async () => ({ serverUrl: 'https://app.example.invalid', serverId: 'srv-laptop', token: 'tok' }), fetchImpl: blockedFetch as unknown as typeof fetch } } },
+    );
+    await pCli.callTool({ name: 'mcp_tool_search', arguments: { query: 'group:collab' } });
+    const deniedRes = await pCli.callTool({ name: 'collab_get_task', arguments: { taskId: 'tsk_1' } });
+    expect(deniedRes.isError).toBe(true);
+    expect(JSON.stringify(deniedRes.content)).toContain('collab_participant_forbidden');
+    expect(blockedFetch).not.toHaveBeenCalled();
+    await pCli.close();
+    await pSrv.close();
   });
 });

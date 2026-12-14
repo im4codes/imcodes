@@ -8,6 +8,9 @@ export const GLOBAL_TASK_TICKET_PATH = '/api/global-tasks/ws-ticket' as const;
 export const GLOBAL_TASK_FLEET_SNAPSHOT_MSG = 'task_pair.fleet_snapshot' as const;
 export const GLOBAL_TASK_BRAIN_TEXT_MAX_CHARS = 1200 as const;
 export const GLOBAL_TASK_AUDIT_SUMMARY_MAX_CHARS = 160 as const;
+export const GLOBAL_TASK_COMPACT_SUMMARY_MAX_CHARS = 140 as const;
+export const GLOBAL_TASK_CHECKLIST_MAX_ITEMS = 20 as const;
+export const GLOBAL_TASK_CHECKLIST_ITEM_TEXT_MAX_CHARS = 60 as const;
 export const GLOBAL_TASK_SCHEDULING_MAX_DEPS = 32 as const;
 export const GLOBAL_TASK_SCHEDULING_TITLE_MAX_CHARS = 80 as const;
 export const GLOBAL_TASK_SCHEDULING_NOTE_MAX_CHARS = 160 as const;
@@ -75,6 +78,13 @@ export interface GlobalTaskChecklistProgress {
   audited: number;
 }
 
+export interface GlobalTaskChecklistItem {
+  n: number;
+  text: string;
+  impl: boolean;
+  aud: boolean;
+}
+
 export interface GlobalTaskAuditCounts {
   p0: number;
   p1: number;
@@ -131,6 +141,7 @@ export interface GlobalTaskSummaryRow extends GlobalTaskGroupMetadata {
   flags: string[];
   round: number;
   checklist: GlobalTaskChecklistProgress;
+  checklistItems?: GlobalTaskChecklistItem[];
   executorLabel?: string;
   auditorLabel?: string;
   executorModel?: string;
@@ -220,6 +231,7 @@ export interface GlobalTaskFleetSnapshotPair {
   flags: string[];
   round: number;
   checklist: GlobalTaskChecklistProgress;
+  checklistItems?: GlobalTaskChecklistItem[];
   executorLabel?: string;
   auditorLabel?: string;
   executorModel?: string;
@@ -450,6 +462,48 @@ export function normalizeGlobalChecklist(
   const implemented = Math.max(0, Math.floor(Number(checklist?.implemented ?? 0) || 0));
   const audited = Math.max(0, Math.floor(Number(checklist?.audited ?? 0) || 0));
   return { total, implemented, audited };
+}
+
+export function collapseAndTruncateGlobalText(
+  text: string | null | undefined,
+  maxChars: number,
+): string {
+  if (typeof text !== 'string') return '';
+  const collapsed = text.replace(/\s+/gu, ' ').trim();
+  if (!collapsed) return '';
+  return truncateGlobalBrainText(collapsed, maxChars);
+}
+
+/**
+ * Normalize compact checklist items carried in fleet snapshots and summary rows.
+ * Enforces hard count (<=20) and single-line text length (<=60) bounds to protect
+ * WS frames and PG NOTIFY payload budgets.
+ */
+export function normalizeGlobalChecklistItems(
+  raw: unknown,
+  opts?: { maxItems?: number; maxTextChars?: number },
+): GlobalTaskChecklistItem[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const maxItems = Math.max(0, Math.floor(opts?.maxItems ?? GLOBAL_TASK_CHECKLIST_MAX_ITEMS));
+  const maxTextChars = Math.max(1, Math.floor(opts?.maxTextChars ?? GLOBAL_TASK_CHECKLIST_ITEM_TEXT_MAX_CHARS));
+  const out: GlobalTaskChecklistItem[] = [];
+  for (let i = 0; i < raw.length && out.length < maxItems; i += 1) {
+    const entry = raw[i];
+    if (!entry || typeof entry !== 'object') continue;
+    const rec = entry as Record<string, unknown>;
+    const rawN = rec.n ?? rec.index;
+    const n = typeof rawN === 'number' && Number.isFinite(rawN) && rawN >= 1
+      ? Math.floor(rawN)
+      : (out.length + 1);
+    const text = collapseAndTruncateGlobalText(
+      typeof rec.text === 'string' ? rec.text : '',
+      maxTextChars,
+    );
+    const impl = Boolean(rec.impl ?? rec.implemented);
+    const aud = Boolean(rec.aud ?? rec.audited);
+    out.push({ n, text, impl, aud });
+  }
+  return out;
 }
 
 const VALID_AUDIT_BLOCKING = new Set(['P0', 'P1', 'P2', 'P3', 'P4']);

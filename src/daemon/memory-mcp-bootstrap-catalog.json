@@ -6070,7 +6070,7 @@
     },
     {
       "name": "collab_list_tasks",
-      "description": "List task summaries across private non-shared servers; defaults to caller project.",
+      "description": "List compact task summaries and check progress across private servers (default self+remote, caller project).",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -6080,6 +6080,9 @@
             "maxLength": 256
           },
           "sameProjectOnly": {
+            "type": "boolean"
+          },
+          "includeSelf": {
             "type": "boolean"
           },
           "server": {
@@ -6128,6 +6131,33 @@
           "status",
           "sameProjectOnly",
           "tasks"
+        ],
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "additionalProperties": false
+      },
+      "execution": {
+        "taskSupport": "forbidden"
+      }
+    },
+    {
+      "name": "collab_get_task",
+      "description": "Read full brief, checklist, audit & workspace for a private task (DB fallback offline).",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "taskId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "server": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          }
+        },
+        "required": [
+          "taskId"
         ],
         "$schema": "http://json-schema.org/draft-07/schema#",
         "additionalProperties": false
@@ -6234,7 +6264,7 @@
     },
     {
       "name": "collab_session_history",
-      "description": "Read recent history from an eligible session on a private non-shared FULL server (targetServer or targetServerId required).",
+      "description": "Read recent history from a session on a private non-shared FULL server (targetServer or targetServerId required).",
       "inputSchema": {
         "type": "object",
         "properties": {

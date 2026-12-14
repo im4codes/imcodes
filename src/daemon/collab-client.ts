@@ -11,6 +11,7 @@ import {
   type CollabSelfServerSummary,
   type CollabSendOutcome,
   type CollabTargetServer,
+  type CollabTaskDetail,
   type CollabTaskSummary,
 } from '../../shared/cross-server-collab.js';
 import type { SessionHistoryKind, SessionTextMessage } from '../../shared/session-history.js';
@@ -67,6 +68,7 @@ export interface CollabListTasksParams {
   callerProject?: string | null;
   callerProjectRoot?: string | null;
   sameProjectOnly?: boolean;
+  includeSelf?: boolean;
   server?: string;
   taskStatus?: 'open' | 'all';
   limit?: number;
@@ -76,6 +78,19 @@ export interface CollabListTasksResponse {
   sameProjectOnly: boolean;
   filterProject: string | null;
   tasks: CollabTaskSummary[];
+}
+
+export interface CollabGetTaskParams {
+  taskId: string;
+  server?: string;
+  targetServerId?: string;
+  /** Internal sticky pod-routing hint only; never disambiguates ambiguous target names. */
+  stickyServerId?: string;
+  sharedMachineAuthority?: string | null;
+}
+
+export interface CollabGetTaskResponse {
+  task: CollabTaskDetail;
 }
 
 export interface CollabSendParams {
@@ -254,6 +269,7 @@ export async function collabListTasks(
   if (params.callerProject?.trim()) query.set('callerProject', params.callerProject.trim());
   if (params.callerProjectRoot?.trim()) query.set('callerProjectRoot', params.callerProjectRoot.trim());
   if (params.sameProjectOnly !== undefined) query.set('sameProjectOnly', String(params.sameProjectOnly));
+  if (params.includeSelf !== undefined) query.set('includeSelf', String(params.includeSelf));
   if (params.server?.trim()) query.set('server', params.server.trim());
   if (params.taskStatus) query.set('status', params.taskStatus);
   if (typeof params.limit === 'number' && Number.isInteger(params.limit)) {
@@ -270,6 +286,123 @@ export async function collabListTasks(
     filterProject: typeof raw.filterProject === 'string' ? raw.filterProject : null,
     tasks: Array.isArray(raw.tasks) ? raw.tasks : [],
   };
+}
+
+export async function collabGetTask(
+  params: CollabGetTaskParams,
+  deps: CollabClientDeps = {},
+): Promise<CollabGetTaskResponse> {
+  if (typeof params.sharedMachineAuthority === 'string' && params.sharedMachineAuthority.trim()) {
+    throw new CollabClientError(
+      COLLAB_ERRORS.PARTICIPANT_FORBIDDEN,
+      'cross-machine collaboration is disabled during shared-session participant turns',
+    );
+  }
+  if (deps.hasParticipantSharedMachineAuthority) {
+    let denied = true;
+    try {
+      denied = await deps.hasParticipantSharedMachineAuthority();
+    } catch {
+      denied = true;
+    }
+    if (denied) {
+      throw new CollabClientError(
+        COLLAB_ERRORS.PARTICIPANT_FORBIDDEN,
+        'cross-machine collaboration is disabled with participant authority',
+      );
+    }
+  }
+
+  const taskId = params.taskId.trim();
+  if (!taskId || taskId.length > COLLAB_LIMITS.MAX_ID_CHARS) {
+    throw new CollabClientError(COLLAB_ERRORS.INVALID_REQUEST, 'taskId is required');
+  }
+  const serverRef = params.server?.trim() ?? '';
+  const explicitTargetId = params.targetServerId?.trim() ?? '';
+  if (serverRef.length > COLLAB_LIMITS.MAX_SERVER_CHARS || explicitTargetId.length > COLLAB_LIMITS.MAX_SERVER_CHARS) {
+    throw new CollabClientError(COLLAB_ERRORS.INVALID_REQUEST, 'server identifier exceeds maximum length');
+  }
+
+  const creds = await requireCredential(deps);
+  let stickyServerId = explicitTargetId || (params.stickyServerId?.trim() ?? '');
+  if (!stickyServerId && serverRef && serverRef === creds.serverId) {
+    stickyServerId = creds.serverId;
+  }
+
+  if (!explicitTargetId && !stickyServerId) {
+    try {
+      if (serverRef) {
+        const targetLookup = await collabListTargets(
+          {
+            sameProjectOnly: false,
+            includeOffline: true,
+            server: serverRef,
+          },
+          deps,
+        );
+        const exactIdMatch = targetLookup.servers.filter((s) => s.serverId === serverRef);
+        const matched = exactIdMatch.length > 0
+          ? exactIdMatch
+          : targetLookup.servers.filter((s) => s.serverName.trim().toLowerCase() === serverRef.toLowerCase());
+        if (matched.length === 1) {
+          stickyServerId = matched[0]!.serverId;
+        } else if (matched.length > 1) {
+          throw new CollabClientError(
+            COLLAB_ERRORS.TARGET_AMBIGUOUS,
+            `Multiple servers named "${serverRef}"; specify exact serverId`,
+            { httpStatus: 409 },
+          );
+        } else {
+          // Server name may refer to the caller's own server (excluded by /targets): resolve via /tasks with includeSelf=true.
+          const selfOrTaskLookup = await collabListTasks(
+            { sameProjectOnly: false, taskStatus: 'all', includeSelf: true, server: serverRef, limit: COLLAB_LIMITS.MAX_TASK_LIMIT },
+            deps,
+          );
+          const uniqueIds = [...new Set(selfOrTaskLookup.tasks.map((t) => t.serverId))];
+          if (uniqueIds.length === 1) stickyServerId = uniqueIds[0]!;
+        }
+      } else {
+        const taskLookup = await collabListTasks(
+          { sameProjectOnly: false, taskStatus: 'all', includeSelf: true, limit: COLLAB_LIMITS.MAX_TASK_LIMIT },
+          deps,
+        );
+        const matched = taskLookup.tasks.filter((t) => t.taskId === taskId);
+        const uniqueServerIds = [...new Set(matched.map((t) => t.serverId))];
+        if (uniqueServerIds.length === 1) {
+          stickyServerId = uniqueServerIds[0]!;
+        } else if (uniqueServerIds.length > 1) {
+          throw new CollabClientError(
+            COLLAB_ERRORS.TARGET_AMBIGUOUS,
+            `Multiple servers contain task "${taskId}"; specify server`,
+            {
+              httpStatus: 409,
+              candidates: matched.map((t) => ({ name: `${t.serverName} (${t.serverId})`, projectName: t.projectName })),
+            },
+          );
+        }
+      }
+    } catch (err) {
+      if (err instanceof CollabClientError && (
+        err.code === COLLAB_ERRORS.TARGET_AMBIGUOUS
+        || err.code === COLLAB_ERRORS.SOURCE_SHARED_BLOCKED
+        || err.code === COLLAB_ERRORS.CONTROLLED_BLOCKED
+      )) {
+        throw err;
+      }
+      // Fall through to authoritative /task server resolution.
+    }
+  }
+
+  const query = new URLSearchParams({ taskId });
+  if (stickyServerId) query.set('serverId', stickyServerId);
+  if (explicitTargetId) query.set('targetServerId', explicitTargetId);
+  if (serverRef) query.set('server', serverRef);
+
+  const raw = await doCollabFetch<{ task?: CollabTaskDetail }>(deps, creds, `/task?${query.toString()}`, { method: 'GET' });
+  if (!raw.task || typeof raw.task !== 'object') {
+    throw new CollabClientError(COLLAB_ERRORS.INVALID_REQUEST, 'Malformed response from collab task endpoint');
+  }
+  return { task: raw.task };
 }
 
 export async function collabSendMessage(

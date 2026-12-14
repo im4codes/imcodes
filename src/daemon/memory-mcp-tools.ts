@@ -50,6 +50,7 @@ import { loadDaemonCredential } from './machine-mcp-deps.js';
 import {
   CollabClientError,
   collabGetSessionHistory as clientCollabGetSessionHistory,
+  collabGetTask as clientCollabGetTask,
   collabListTargets as clientCollabListTargets,
   collabListTasks as clientCollabListTasks,
   collabSendMessage as clientCollabSendMessage,
@@ -594,6 +595,7 @@ export interface MemoryMcpToolDeps {
   collabDeps?: {
     listTargets?: typeof clientCollabListTargets;
     listTasks?: typeof clientCollabListTasks;
+    getTask?: typeof clientCollabGetTask;
     sendMessage?: typeof clientCollabSendMessage;
     getSessionHistory?: typeof clientCollabGetSessionHistory;
     clientDeps?: CollabClientDeps;
@@ -6904,9 +6906,10 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
         [MEMORY_MCP_TOOL_NAMES.COLLAB_LIST_TASKS]: async (input) => {
           const denied = await assertOwnerCollabAllowed();
           if (denied) return denied;
-          const args = pickAllowedMcpArgs(input, ['project', 'sameProjectOnly', 'server', 'taskStatus', 'limit']);
+          const args = pickAllowedMcpArgs(input, ['project', 'sameProjectOnly', 'includeSelf', 'server', 'taskStatus', 'limit']);
           const project = stringArg(args, 'project');
           const sameProjectOnly = boolArg(args, 'sameProjectOnly') ?? true;
+          const includeSelf = boolArg(args, 'includeSelf') ?? true;
           const server = stringArg(args, 'server');
           const taskStatusRaw = stringArg(args, 'taskStatus');
           const taskStatus = taskStatusRaw === 'all' ? 'all' : taskStatusRaw === 'open' || !taskStatusRaw ? 'open' : null;
@@ -6922,6 +6925,7 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
               callerProject: resolveCallerProjectHint(),
               callerProjectRoot: resolveCallerProjectRootHint(),
               sameProjectOnly,
+              includeSelf,
               ...(server ? { server } : {}),
               taskStatus,
               ...(rawLimit !== undefined ? { limit: rawLimit } : {}),
@@ -6930,6 +6934,55 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
               status: 'ok',
               sameProjectOnly: res.sameProjectOnly,
               tasks: res.tasks,
+            };
+          } catch (err) {
+            return mapCollabError(err);
+          }
+        },
+        [MEMORY_MCP_TOOL_NAMES.COLLAB_GET_TASK]: async (input) => {
+          const denied = await assertOwnerCollabAllowed();
+          if (denied) return denied;
+          const args = pickAllowedMcpArgs(input, ['taskId', 'server']);
+          const taskId = stringArg(args, 'taskId');
+          if (!taskId || taskId.length > COLLAB_LIMITS.MAX_ID_CHARS) {
+            return error(MCP_ERROR_REASONS.VALIDATION_FAILED, 'taskId is required');
+          }
+          const server = stringArg(args, 'server');
+          if (server && server.length > COLLAB_LIMITS.MAX_SERVER_CHARS) {
+            return error(MCP_ERROR_REASONS.VALIDATION_FAILED, 'server identifier exceeds maximum length');
+          }
+          const nameKey = server ? server.toLowerCase() : '';
+          const cachedServerId = nameKey ? knownServerIdsByName.get(nameKey) : undefined;
+          const getTaskFn = deps.collabDeps?.getTask ?? clientCollabGetTask;
+          try {
+            let res;
+            try {
+              res = await getTaskFn({
+                taskId,
+                ...(server ? { server } : {}),
+                ...(cachedServerId ? { stickyServerId: cachedServerId } : {}),
+                ...(caller.participantAuthority ? { sharedMachineAuthority: caller.participantAuthority } : {}),
+              }, deps.collabDeps?.clientDeps);
+            } catch (err) {
+              if (!cachedServerId || !nameKey) throw err;
+              knownServerIdsByName.delete(nameKey);
+              const isStaleStickyError = err instanceof CollabClientError
+                && err.code === COLLAB_ERRORS.INVALID_REQUEST
+                && err.httpStatus === 400
+                && err.message.toLowerCase().includes('serverid');
+              if (!isStaleStickyError) throw err;
+              res = await getTaskFn({
+                taskId,
+                ...(server ? { server } : {}),
+                ...(caller.participantAuthority ? { sharedMachineAuthority: caller.participantAuthority } : {}),
+              }, deps.collabDeps?.clientDeps);
+            }
+            if (nameKey && res.task.serverId) {
+              knownServerIdsByName.set(nameKey, res.task.serverId);
+            }
+            return {
+              status: 'ok',
+              task: res.task,
             };
           } catch (err) {
             return mapCollabError(err);
@@ -7698,9 +7751,14 @@ const schemas = {
   [MEMORY_MCP_TOOL_NAMES.COLLAB_LIST_TASKS]: z.strictObject({
     project: z.string().min(1).max(COLLAB_LIMITS.MAX_PROJECT_CHARS).optional(),
     sameProjectOnly: z.boolean().optional(),
+    includeSelf: z.boolean().optional(),
     server: z.string().min(1).max(COLLAB_LIMITS.MAX_SERVER_CHARS).optional(),
     taskStatus: z.enum(['open', 'all']).optional(),
     limit: z.number().int().min(1).max(COLLAB_LIMITS.MAX_TASK_LIMIT).optional(),
+  }),
+  [MEMORY_MCP_TOOL_NAMES.COLLAB_GET_TASK]: z.strictObject({
+    taskId: z.string().min(1).max(COLLAB_LIMITS.MAX_ID_CHARS),
+    server: z.string().min(1).max(COLLAB_LIMITS.MAX_SERVER_CHARS).optional(),
   }),
   [MEMORY_MCP_TOOL_NAMES.COLLAB_SEND]: z.strictObject({
     targetServer: z.string().min(1).max(COLLAB_LIMITS.MAX_SERVER_CHARS),

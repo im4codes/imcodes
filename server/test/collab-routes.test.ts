@@ -15,12 +15,14 @@ import {
   ensureCollabRuntimeHooksRegistered,
   setCollabDeliveryRetryDelaysForTests,
   setCollabHistoryTimeoutForTests,
+  setCollabTaskDetailTimeoutForTests,
 } from '../src/routes/collab.js';
 import { collabHistoryRegistryStats } from '../src/ws/collab-history-registry.js';
 import { activeUserAnswer } from './helpers/user-status.js';
 import { SERVER_ID_HEADER } from '../../shared/http-header-names.js';
 import { NODE_ROLE } from '../../shared/remote-exec.js';
 import { COLLAB_ERRORS, COLLAB_LIMITS, COLLAB_WS_MSG } from '../../shared/cross-server-collab.js';
+import { TASK_PAIR_BRIEF_ERROR, TASK_PAIR_BRIEF_MSG } from '../../shared/task-pair-brief.js';
 
 interface ServerRow {
   id: string;
@@ -80,7 +82,19 @@ interface TaskRow {
   checklist_total: number;
   checklist_implemented: number;
   checklist_audited: number;
+  checklist_items_json?: string | null;
+  flags_json?: string | null;
+  executor_label?: string | null;
+  auditor_label?: string | null;
+  executor_model?: string | null;
+  auditor_model?: string | null;
+  auditor?: string | null;
   live_summary: string | null;
+  last_audit_json?: string | null;
+  scheduling_json?: string | null;
+  started_at?: number | null;
+  ended_at?: number | null;
+  created_at?: number | null;
   is_terminal: boolean;
   needs_attention: boolean;
   updated_at: number;
@@ -2641,5 +2655,462 @@ describe('cross-server collaboration routes and guards', () => {
     await vi.waitFor(() => {
       expect(ctx.sessions.find((s) => s.name === 'deck_missing_row')?.quota_label).toBe('7d 15%');
     });
+  });
+
+  it('upgrades GET /api/collab/tasks with self+remote includeSelf, attribution, short single-line summary, blockers, compact audit, checklist items, and 100-task bounds', async () => {
+    const ctx = makeCollabTestEnv();
+    const now = Date.now();
+    const tokSrc = registerServer(ctx, { id: 'srv-src', name: 'laptop', status: 'online', heartbeatAt: now });
+    registerServer(ctx, { id: 'srv-macmini', name: 'mac-mini', status: 'online', heartbeatAt: now });
+
+    // Seed self task with 500+ char multiline live_summary, flags, blocked scheduling, audit, and 30 oversized checklist items:
+    const longMultilineSummary = `Line one\n\nLine two   ${'a'.repeat(520)}`;
+    const manyItems = Array.from({ length: 30 }, (_, idx) => ({
+      n: idx + 1,
+      text: `Step ${idx + 1} ${'b'.repeat(120)}`,
+      impl: idx < 10,
+      aud: idx < 4,
+    }));
+    ctx.tasks.push({
+      server_id: 'srv-src',
+      task_id: 'tsk_self_rich',
+      project_name: 'codedeck',
+      brain_session: 'deck_codedeck_brain',
+      brain_label: 'Laptop Brain',
+      title: 'Fix local bug',
+      status: 'rework',
+      round: 2,
+      flags_json: JSON.stringify(['blocked', 'executor_silent']),
+      checklist_total: 30,
+      checklist_implemented: 10,
+      checklist_audited: 4,
+      checklist_items_json: JSON.stringify(manyItems),
+      executor_label: 'Claude W1',
+      auditor_label: 'Codex W2',
+      executor_model: 'claude-opus-4-6',
+      auditor_model: 'gpt-5.4',
+      auditor: 'deck_sub_aud',
+      live_summary: longMultilineSummary,
+      last_audit_json: JSON.stringify({
+        verb: 'REWORK',
+        round: 2,
+        counts: { p0: 1, p1: 2, p2: 0, p3: 0, p4: 0 },
+        blocking: ['P0'],
+        blockingCount: 1,
+        findingsCount: 3,
+        summary: 'Very long audit commentary that must not bloat list response',
+      }),
+      scheduling_json: JSON.stringify({
+        manual: true,
+        dependsOn: ['tsk_dep_1'],
+        note: 'Waiting on schema migration\n   across servers',
+      }),
+      is_terminal: false,
+      needs_attention: true,
+      updated_at: now,
+    });
+
+    // Seed 99 extra remote tasks (including a legacy NULL-columns row) to verify <= 100 list bounding:
+    for (let i = 0; i < 99; i += 1) {
+      ctx.tasks.push({
+        server_id: 'srv-macmini',
+        task_id: `tsk_remote_${i}`,
+        project_name: 'codedeck',
+        brain_session: 'deck_codedeck_brain',
+        brain_label: 'Mini Brain',
+        title: `Remote task ${i}`,
+        status: 'working',
+        round: 1,
+        checklist_total: 1,
+        checklist_implemented: 0,
+        checklist_audited: 0,
+        live_summary: i === 0 ? null : `Progress\nline ${'c'.repeat(300)}`,
+        is_terminal: false,
+        needs_attention: false,
+        updated_at: now - (i + 1),
+      });
+    }
+
+    const app = buildApp(ctx.env);
+
+    // 1. Default includeSelf=true returns both self (isSelf=true) and remote (isSelf=false), capped at limit=100:
+    const resAll = await app.request('/api/collab/tasks?sameProjectOnly=false&limit=100', {
+      headers: daemonHeaders('srv-src', tokSrc),
+    });
+    expect(resAll.status).toBe(200);
+    const jsonAll = await resAll.json() as { tasks: Array<Record<string, unknown>> };
+    expect(jsonAll.tasks).toHaveLength(100);
+
+    const selfTask = jsonAll.tasks[0] as any;
+    expect(selfTask).toMatchObject({
+      serverId: 'srv-src',
+      serverName: 'laptop',
+      online: true,
+      isSelf: true,
+      taskId: 'tsk_self_rich',
+      projectName: 'codedeck',
+      brainSession: 'deck_codedeck_brain',
+      brainLabel: 'Laptop Brain',
+      executorLabel: 'Claude W1',
+      auditorLabel: 'Codex W2',
+      executorModel: 'claude-opus-4-6',
+      auditorModel: 'gpt-5.4',
+      status: 'rework',
+      round: 2,
+      flags: ['blocked', 'executor_silent'],
+      needsAttention: true,
+      lastAudit: { verb: 'REWORK', round: 2, counts: { p0: 1, p1: 2, p2: 0, p3: 0, p4: 0 } },
+      blockedBy: { manual: true, dependsOn: ['tsk_dep_1'], note: 'Waiting on schema migration across servers' },
+    });
+    expect(selfTask.lastAudit.summary).toBeUndefined();
+    expect(selfTask.summary).toBe('Waiting on schema migration across servers');
+    expect(selfTask.summary.length).toBeLessThanOrEqual(140);
+    expect(selfTask.summary).not.toMatch(/[\r\n]/);
+    expect(selfTask.liveSummary.length).toBeLessThanOrEqual(140);
+    expect(selfTask.checklist.total).toBe(30);
+    expect(selfTask.checklist.implemented).toBe(10);
+    expect(selfTask.checklist.audited).toBe(4);
+    expect(selfTask.checklist.items).toHaveLength(20);
+    expect(selfTask.checklist.items[0].text.length).toBeLessThanOrEqual(60);
+
+    const remoteLegacy = jsonAll.tasks[1] as any;
+    expect(remoteLegacy.isSelf).toBe(false);
+    expect(remoteLegacy.checklist.items).toEqual([]);
+    expect(remoteLegacy.flags).toEqual([]);
+    expect(remoteLegacy.blockedBy).toBeNull();
+    expect(remoteLegacy.lastAudit).toBeNull();
+
+    const remoteTruncated = jsonAll.tasks[2] as any;
+    expect(remoteTruncated.summary.length).toBeLessThanOrEqual(140);
+    expect(remoteTruncated.summary).not.toMatch(/[\r\n]/);
+
+    // 2. includeSelf=false omits caller server's own tasks:
+    const resRemoteOnly = await app.request('/api/collab/tasks?sameProjectOnly=false&includeSelf=false&limit=100', {
+      headers: daemonHeaders('srv-src', tokSrc),
+    });
+    expect(resRemoteOnly.status).toBe(200);
+    const jsonRemoteOnly = await resRemoteOnly.json() as { tasks: Array<{ serverId: string; isSelf: boolean }> };
+    expect(jsonRemoteOnly.tasks).toHaveLength(99);
+    expect(jsonRemoteOnly.tasks.every((t) => t.serverId === 'srv-macmini' && t.isSelf === false)).toBe(true);
+  });
+
+  it('serves GET /api/collab/task on-demand brief detail for self/remote, truncates huge briefs, falls back offline, and enforces auth boundaries', async () => {
+    const ctx = makeCollabTestEnv();
+    const now = Date.now();
+    const tokSrc = registerServer(ctx, { id: 'srv-src', name: 'laptop', status: 'online', heartbeatAt: now });
+    const tokMini = registerServer(ctx, { id: 'srv-mini', name: 'mac-mini', status: 'online', heartbeatAt: now });
+    registerServer(ctx, { id: 'srv-off', name: 'offline-nas', status: 'offline', heartbeatAt: now - 3_600_000 });
+    registerServer(ctx, { id: 'srv-shared', name: 'shared-box', status: 'online', heartbeatAt: now });
+    ctx.serverShares.push({ server_id: 'srv-shared', expires_at: null });
+    registerServer(ctx, { id: 'srv-ctrl', name: 'ctrl-win', nodeRole: NODE_ROLE.CONTROLLED, heartbeatAt: now });
+    registerServer(ctx, { id: 'srv-bob', name: 'bob-box', userId: 'user-2', heartbeatAt: now });
+
+    ctx.tasks.push(
+      {
+        server_id: 'srv-src',
+        task_id: 'tsk_local',
+        project_name: 'codedeck',
+        brain_session: 'deck_codedeck_brain',
+        brain_label: 'Laptop',
+        title: 'Self task',
+        status: 'working',
+        round: 1,
+        checklist_total: 1,
+        checklist_implemented: 1,
+        checklist_audited: 0,
+        checklist_items_json: JSON.stringify([{ n: 1, text: 'Short', impl: true, aud: false }]),
+        live_summary: 'Working locally',
+        is_terminal: false,
+        needs_attention: false,
+        updated_at: now,
+      },
+      {
+        server_id: 'srv-mini',
+        task_id: 'tsk_remote',
+        project_name: 'codedeck',
+        brain_session: 'deck_codedeck_brain',
+        brain_label: 'Mini',
+        title: 'Remote task',
+        status: 'in_audit',
+        round: 2,
+        checklist_total: 1,
+        checklist_implemented: 1,
+        checklist_audited: 0,
+        live_summary: 'Auditing remotely',
+        is_terminal: false,
+        needs_attention: false,
+        updated_at: now - 5,
+      },
+      {
+        server_id: 'srv-off',
+        task_id: 'tsk_offline_only',
+        project_name: 'codedeck',
+        brain_session: 'deck_codedeck_brain',
+        brain_label: 'NAS',
+        executor_label: 'W1',
+        executor_model: 'codex',
+        title: 'Offline task',
+        status: 'paused',
+        round: 1,
+        checklist_total: 2,
+        checklist_implemented: 1,
+        checklist_audited: 0,
+        checklist_items_json: JSON.stringify([{ n: 1, text: 'Offline step 1', impl: true, aud: false }]),
+        scheduling_json: JSON.stringify({ manual: true, note: 'Paused for maintenance' }),
+        live_summary: 'Longer DB summary preserved on offline fallback',
+        is_terminal: false,
+        needs_attention: false,
+        updated_at: now - 10,
+      },
+      {
+        server_id: 'srv-shared',
+        task_id: 'tsk_secret_shared',
+        project_name: 'codedeck',
+        brain_session: 'deck_codedeck_brain',
+        brain_label: 'Shared',
+        title: 'Secret',
+        status: 'working',
+        round: 1,
+        checklist_total: 0,
+        checklist_implemented: 0,
+        checklist_audited: 0,
+        live_summary: null,
+        is_terminal: false,
+        needs_attention: false,
+        updated_at: now,
+      },
+      {
+        server_id: 'srv-bob',
+        task_id: 'tsk_secret_bob',
+        project_name: 'codedeck',
+        brain_session: 'deck_bob_brain',
+        brain_label: 'Bob',
+        title: 'Bob task',
+        status: 'working',
+        round: 1,
+        checklist_total: 0,
+        checklist_implemented: 0,
+        checklist_audited: 0,
+        live_summary: null,
+        is_terminal: false,
+        needs_attention: false,
+        updated_at: now,
+      },
+      {
+        server_id: 'srv-src',
+        task_id: 'tsk_dup_id',
+        project_name: 'codedeck',
+        brain_session: 'deck_codedeck_brain',
+        brain_label: 'Laptop',
+        title: 'Dup A',
+        status: 'working',
+        round: 1,
+        checklist_total: 0,
+        checklist_implemented: 0,
+        checklist_audited: 0,
+        live_summary: null,
+        is_terminal: false,
+        needs_attention: false,
+        updated_at: now,
+      },
+      {
+        server_id: 'srv-mini',
+        task_id: 'tsk_dup_id',
+        project_name: 'codedeck',
+        brain_session: 'deck_codedeck_brain',
+        brain_label: 'Mini',
+        title: 'Dup B',
+        status: 'working',
+        round: 1,
+        checklist_total: 0,
+        checklist_implemented: 0,
+        checklist_audited: 0,
+        live_summary: null,
+        is_terminal: false,
+        needs_attention: false,
+        updated_at: now,
+      },
+    );
+
+    const app = buildApp(ctx.env);
+    const srcConn = await attachMockDaemonBridge(ctx, 'srv-src', tokSrc);
+    const miniConn = await attachMockDaemonBridge(ctx, 'srv-mini', tokMini);
+
+    // 1. Live RPC for self without server param (uniquely resolved from summaries):
+    const selfPromise = app.request('/api/collab/task?taskId=tsk_local', {
+      headers: daemonHeaders('srv-src', tokSrc),
+    });
+    let selfReq: Record<string, unknown> | undefined;
+    await vi.waitFor(() => {
+      selfReq = srcConn.sent.find((f) => f.type === TASK_PAIR_BRIEF_MSG.REQUEST && f.taskId === 'tsk_local');
+      expect(selfReq).toBeDefined();
+    }, { timeout: 2_000 });
+    const fullChecklistText = `Full detailed item text exceeding sixty chars: ${'x'.repeat(80)}`;
+    srcConn.emitRaw({
+      type: TASK_PAIR_BRIEF_MSG.RESPONSE,
+      requestId: selfReq!.requestId,
+      ok: true,
+      taskId: 'tsk_local',
+      projectName: 'codedeck',
+      title: 'Self task',
+      status: 'working',
+      round: 1,
+      brief: '# Full Markdown Brief\n- [x][ ] 1. ' + fullChecklistText,
+      briefRevision: 'rev1234',
+      checklist: { total: 1, implemented: 1, audited: 0 },
+      checklistItems: [{ n: 1, text: fullChecklistText, impl: true, aud: false }],
+      workspace: { kind: 'worktree', path: '/wt/self', base: 'base1', head: 'head1', branch: 'feat/x' },
+      recentEvents: [{ verb: 'STARTED', role: 'executor', writer: 'deck_sub_w1', effect: 'updated', at: now }],
+      decisionsSummary: [{ id: 'dec-1', kind: 'decision', round: 1, summary: 'Use option A', conclusion: 'Approved', author: 'deck_codedeck_brain', at: now }],
+      updatedAt: now,
+    });
+    const selfRes = await selfPromise;
+    expect(selfRes.status).toBe(200);
+    const selfJson = await selfRes.json() as { ok: boolean; task: any };
+    expect(selfJson.ok).toBe(true);
+    expect(selfJson.task).toMatchObject({
+      serverId: 'srv-src',
+      isSelf: true,
+      offlineFallback: false,
+      briefRevision: 'rev1234',
+      workspace: { kind: 'worktree', path: '/wt/self', base: 'base1', head: 'head1', branch: 'feat/x' },
+      checklist: {
+        total: 1,
+        implemented: 1,
+        audited: 0,
+        items: [{ n: 1, text: fullChecklistText, impl: true, aud: false }],
+      },
+      recentEvents: [{ verb: 'STARTED' }],
+      decisionsSummary: [{ id: 'dec-1', conclusion: 'Approved' }],
+    });
+
+    // 2. Live RPC for remote server truncates >32000 char briefs cleanly:
+    const hugeBrief = `HEAD-${'Z'.repeat(COLLAB_LIMITS.MAX_TASK_DETAIL_BRIEF_CHARS + 500)}`;
+    const remotePromise = app.request('/api/collab/task?taskId=tsk_remote&server=mac-mini&serverId=srv-mini', {
+      headers: daemonHeaders('srv-src', tokSrc),
+    });
+    let remoteReq: Record<string, unknown> | undefined;
+    await vi.waitFor(() => {
+      remoteReq = miniConn.sent.find((f) => f.type === TASK_PAIR_BRIEF_MSG.REQUEST && f.taskId === 'tsk_remote');
+      expect(remoteReq).toBeDefined();
+    }, { timeout: 2_000 });
+    miniConn.emitRaw({
+      type: TASK_PAIR_BRIEF_MSG.RESPONSE,
+      requestId: remoteReq!.requestId,
+      ok: true,
+      taskId: 'tsk_remote',
+      brief: hugeBrief,
+      checklist: { total: 1, implemented: 1, audited: 0 },
+      updatedAt: now,
+    });
+    const remoteRes = await remotePromise;
+    expect(remoteRes.status).toBe(200);
+    const remoteJson = await remoteRes.json() as { task: any };
+    expect(remoteJson.task.offlineFallback).toBe(false);
+    expect(remoteJson.task.truncated).toBe(true);
+    expect(Array.from(remoteJson.task.brief).length).toBeLessThanOrEqual(COLLAB_LIMITS.MAX_TASK_DETAIL_BRIEF_CHARS);
+
+    // 3. Offline server falls back gracefully to DB summary with offlineFallback=true:
+    const offRes = await app.request('/api/collab/task?taskId=tsk_offline_only', {
+      headers: daemonHeaders('srv-src', tokSrc),
+    });
+    expect(offRes.status).toBe(200);
+    expect(await offRes.json()).toMatchObject({
+      ok: true,
+      task: {
+        serverId: 'srv-off',
+        online: false,
+        offlineFallback: true,
+        fallbackReason: 'target_offline',
+        brief: null,
+        executorLabel: 'W1',
+        executorModel: 'codex',
+        liveSummary: 'Longer DB summary preserved on offline fallback',
+        blockedBy: { manual: true, note: 'Paused for maintenance' },
+        checklist: { total: 2, implemented: 1, audited: 0, items: [{ n: 1, text: 'Offline step 1', impl: true, aud: false }] },
+      },
+    });
+
+    // 4. Online daemon RPC timeout also falls back gracefully to DB summary:
+    setCollabTaskDetailTimeoutForTests(25);
+    try {
+      const timeoutRes = await app.request('/api/collab/task?taskId=tsk_remote&server=mac-mini', {
+        headers: daemonHeaders('srv-src', tokSrc),
+      });
+      expect(timeoutRes.status).toBe(200);
+      expect(await timeoutRes.json()).toMatchObject({
+        ok: true,
+        task: {
+          serverId: 'srv-mini',
+          offlineFallback: true,
+          fallbackReason: 'rpc_timeout',
+          liveSummary: 'Auditing remotely',
+        },
+      });
+    } finally {
+      setCollabTaskDetailTimeoutForTests(null);
+    }
+
+    // 5. Online daemon NOT_FOUND returns 404:
+    const notFoundPromise = app.request('/api/collab/task?taskId=tsk_missing&server=mac-mini', {
+      headers: daemonHeaders('srv-src', tokSrc),
+    });
+    let nfReq: Record<string, unknown> | undefined;
+    await vi.waitFor(() => {
+      nfReq = miniConn.sent.find((f) => f.type === TASK_PAIR_BRIEF_MSG.REQUEST && f.taskId === 'tsk_missing');
+      expect(nfReq).toBeDefined();
+    }, { timeout: 2_000 });
+    miniConn.emitRaw({
+      type: TASK_PAIR_BRIEF_MSG.RESPONSE,
+      requestId: nfReq!.requestId,
+      ok: false,
+      taskId: 'tsk_missing',
+      error: TASK_PAIR_BRIEF_ERROR.NOT_FOUND,
+    });
+    expect((await notFoundPromise).status).toBe(404);
+
+    // 6. Ambiguous taskId without server returns 409 TARGET_AMBIGUOUS:
+    const ambRes = await app.request('/api/collab/task?taskId=tsk_dup_id', {
+      headers: daemonHeaders('srv-src', tokSrc),
+    });
+    expect(ambRes.status).toBe(409);
+    expect(await ambRes.json()).toMatchObject({ error: COLLAB_ERRORS.TARGET_AMBIGUOUS });
+
+    // 7. Strict authorization: refuses shared server (403), controlled node (403), other user's server (404), and mid-flight share grant:
+    expect((await app.request('/api/collab/task?taskId=tsk_secret_shared&server=shared-box', {
+      headers: daemonHeaders('srv-src', tokSrc),
+    })).status).toBe(403);
+    expect((await app.request('/api/collab/task?taskId=tsk_any&server=ctrl-win', {
+      headers: daemonHeaders('srv-src', tokSrc),
+    })).status).toBe(403);
+    expect((await app.request('/api/collab/task?taskId=tsk_secret_bob&server=bob-box', {
+      headers: daemonHeaders('srv-src', tokSrc),
+    })).status).toBe(404);
+    expect((await app.request('/api/collab/task?taskId=tsk_secret_bob', {
+      headers: daemonHeaders('srv-src', tokSrc),
+    })).status).toBe(404);
+
+    // Mid-flight share added while awaiting daemon reply must fail closed (403) before releasing brief:
+    miniConn.sent.length = 0;
+    const midFlightPromise = app.request('/api/collab/task?taskId=tsk_remote&server=mac-mini', {
+      headers: daemonHeaders('srv-src', tokSrc),
+    });
+    let mfReq: Record<string, unknown> | undefined;
+    await vi.waitFor(() => {
+      mfReq = miniConn.sent.find((f) => f.type === TASK_PAIR_BRIEF_MSG.REQUEST && f.taskId === 'tsk_remote');
+      expect(mfReq).toBeDefined();
+    }, { timeout: 2_000 });
+    ctx.serverShares.push({ server_id: 'srv-mini', expires_at: null });
+    miniConn.emitRaw({
+      type: TASK_PAIR_BRIEF_MSG.RESPONSE,
+      requestId: mfReq!.requestId,
+      ok: true,
+      taskId: 'tsk_remote',
+      brief: 'SENSITIVE SECRET BRIEF',
+      updatedAt: now,
+    });
+    const mfRes = await midFlightPromise;
+    expect(mfRes.status).toBe(403);
+    expect(await mfRes.json()).toMatchObject({ error: COLLAB_ERRORS.TARGET_SHARED_BLOCKED });
   });
 });
