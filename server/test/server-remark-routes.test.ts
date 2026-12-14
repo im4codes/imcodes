@@ -72,6 +72,7 @@ vi.mock('../src/services/remote-desktop-host-identity.js', () => ({
 
 vi.mock('../src/services/controlled-node-artifact-catalog.js', () => ({
   checkControlledNodeUpgradeArtifactAvailability: vi.fn(async () => false),
+  resolveControlledNodeUpgradeArtifactAvailability: vi.fn(async () => ({ configured: false, available: true })),
 }));
 
 vi.mock('../src/ws/bridge.js', () => ({

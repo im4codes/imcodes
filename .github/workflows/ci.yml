@@ -2744,6 +2744,36 @@ jobs:
             --expected-version "$CONTROLLED_NODE_VERSION" \
             --expected-commit "$CONTROLLED_NODE_COMMIT"
 
+      - name: Archive Windows V_transition release to R2 and GitHub Release (optional)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          R2_ACCOUNT_ID: ${{ secrets.CONTROLLED_NODE_ARTIFACT_R2_ACCOUNT_ID }}
+          R2_BUCKET: ${{ secrets.CONTROLLED_NODE_ARTIFACT_R2_BUCKET }}
+          R2_ACCESS_KEY_ID: ${{ secrets.CONTROLLED_NODE_ARTIFACT_R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.CONTROLLED_NODE_ARTIFACT_R2_SECRET_ACCESS_KEY }}
+          R2_PREFIX: ${{ vars.CONTROLLED_NODE_ARTIFACT_R2_PREFIX }}
+          CONTROLLED_NODE_ARTIFACT_R2_BASE_URL: https://dl.im.codes
+        run: |
+          set -euo pipefail
+          node scripts/windows-transition-archive.mjs archive-remote \
+            --candidate-bundle controlled-node-image-bundle.tar.gz
+
+      - name: Prepare Windows V_transition bundle for Docker image
+        env:
+          R2_ACCOUNT_ID: ${{ secrets.CONTROLLED_NODE_ARTIFACT_R2_ACCOUNT_ID }}
+          R2_BUCKET: ${{ secrets.CONTROLLED_NODE_ARTIFACT_R2_BUCKET }}
+          R2_ACCESS_KEY_ID: ${{ secrets.CONTROLLED_NODE_ARTIFACT_R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.CONTROLLED_NODE_ARTIFACT_R2_SECRET_ACCESS_KEY }}
+          R2_PREFIX: ${{ vars.CONTROLLED_NODE_ARTIFACT_R2_PREFIX }}
+          CONTROLLED_NODE_ARTIFACT_R2_BASE_URL: https://dl.im.codes
+        run: |
+          set -euo pipefail
+          node scripts/windows-transition-archive.mjs prepare-dir \
+            --artifacts-dir server/controlled-node-artifacts \
+            --candidate-bundle controlled-node-image-bundle.tar.gz
+          node scripts/windows-transition-archive.mjs verify \
+            --artifacts-dir server/controlled-node-artifacts
+
       - name: Get build timestamp
         id: ts
         run: echo "value=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
@@ -2945,6 +2975,37 @@ jobs:
                 if (!merged.targets[t]) throw new Error('merged manifest missing target: ' + t);
               }
               console.log('Verified desktop-release*.manifest.json, daemon-runtime manifests, release-artifacts-manifest.json, and archive/installers exclusion in image');
+            }).catch((err) => { console.error(err); process.exit(1); });
+            "
+          docker run --rm --entrypoint node imcodes-smoke:test -e "
+            const fs = require('node:fs');
+            const path = require('node:path');
+            const root = '/app/controlled-node-executables/windows-transition';
+            const pinned = JSON.parse(fs.readFileSync('/app/dist/shared/windows-transition-release.json', 'utf8'));
+            for (const [relPath, spec] of Object.entries(pinned.files)) {
+              const p = path.join(root, ...relPath.split('/'));
+              const st = fs.lstatSync(p);
+              if (!st.isFile() || st.isSymbolicLink() || st.size !== spec.sizeBytes) {
+                throw new Error('windows-transition file missing/size mismatch: ' + relPath);
+              }
+            }
+            import('/app/dist/server/src/services/windows-controlled-node-transition.js').then(async (mod) => {
+              const cfg = mod.parseWindowsTransitionConfig({});
+              if (!cfg.enabled || cfg.configInvalid || cfg.minVersion !== pinned.minVersion || cfg.targetVersion !== pinned.targetVersion) {
+                throw new Error('invalid default windows transition config: ' + JSON.stringify(cfg));
+              }
+              const winSpec = pinned.files['imcodes-node.exe'];
+              const res = await mod.verifyWindowsTransitionalBundle(root, pinned.targetVersion, {
+                abiProfile: 'modern',
+                version: pinned.version,
+                sha256: winSpec.sha256,
+                sizeBytes: winSpec.sizeBytes,
+                authenticodeSignerSha256: pinned.authenticodeSignerSha256,
+              });
+              if (!res.ok) {
+                throw new Error('verifyWindowsTransitionalBundle failed inside image: ' + JSON.stringify(res));
+              }
+              console.log('Verified baked windows-transition bundle inside image:', pinned.version);
             }).catch((err) => { console.error(err); process.exit(1); });
             "
 

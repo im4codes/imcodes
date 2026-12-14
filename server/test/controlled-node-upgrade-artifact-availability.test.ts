@@ -70,6 +70,7 @@ class MockWs extends EventEmitter {
 const tempDirs: string[] = [];
 const prevNodeExeDir = process.env.IMCODES_NODE_EXE_DIR;
 const prevAppVersion = process.env.APP_VERSION;
+const prevWindowsTransitionMinVersion = process.env.IMCODES_WINDOWS_TRANSITION_MIN_VERSION;
 const JWT_KEY = 'controlled-node-upgrade-avail-test-key!';
 
 function makeTempDir(): string {
@@ -247,6 +248,7 @@ describe('controlled-node upgrade artifact availability', () => {
   beforeEach(() => {
     delete process.env.IMCODES_NODE_EXE_DIR;
     delete process.env.APP_VERSION;
+    process.env.IMCODES_WINDOWS_TRANSITION_MIN_VERSION = 'off';
     restorePublisherSignerResolver = __setLegacyUpgradePublisherSignerResolverForTests(
       async () => 'a'.repeat(64),
     );
@@ -261,6 +263,8 @@ describe('controlled-node upgrade artifact availability', () => {
     else process.env.IMCODES_NODE_EXE_DIR = prevNodeExeDir;
     if (prevAppVersion === undefined) delete process.env.APP_VERSION;
     else process.env.APP_VERSION = prevAppVersion;
+    if (prevWindowsTransitionMinVersion === undefined) delete process.env.IMCODES_WINDOWS_TRANSITION_MIN_VERSION;
+    else process.env.IMCODES_WINDOWS_TRANSITION_MIN_VERSION = prevWindowsTransitionMinVersion;
     while (tempDirs.length > 0) {
       rmSync(tempDirs.pop()!, { recursive: true, force: true });
     }

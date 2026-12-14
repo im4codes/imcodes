@@ -691,12 +691,19 @@ describe('WsBridge', () => {
   describe('daemon auth', () => {
     const originalAppVersion = process.env.APP_VERSION;
     const originalAutoUpgradeDisable = process.env.IMCODES_DISABLE_AUTO_UPGRADE;
+    const originalWindowsTransitionMinVersion = process.env.IMCODES_WINDOWS_TRANSITION_MIN_VERSION;
+
+    beforeEach(() => {
+      process.env.IMCODES_WINDOWS_TRANSITION_MIN_VERSION = 'off';
+    });
 
     afterEach(() => {
       if (originalAppVersion == null) delete process.env.APP_VERSION;
       else process.env.APP_VERSION = originalAppVersion;
       if (originalAutoUpgradeDisable == null) delete process.env.IMCODES_DISABLE_AUTO_UPGRADE;
       else process.env.IMCODES_DISABLE_AUTO_UPGRADE = originalAutoUpgradeDisable;
+      if (originalWindowsTransitionMinVersion == null) delete process.env.IMCODES_WINDOWS_TRANSITION_MIN_VERSION;
+      else process.env.IMCODES_WINDOWS_TRANSITION_MIN_VERSION = originalWindowsTransitionMinVersion;
       vi.useRealTimers();
     });
 

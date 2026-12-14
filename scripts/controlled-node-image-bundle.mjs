@@ -25,6 +25,8 @@ const DATA_EXTENSIONS = new Set(['.json', '.zip', '.dmg', '.dll', '.cat', '.deb'
 const BUNDLE_EXCLUDES = Object.freeze([
   '--exclude=installers',
   '--exclude=installers/*',
+  '--exclude=windows-transition',
+  '--exclude=windows-transition/*',
   '--exclude=daemon-runtime/*.tar.gz',
   '--exclude=daemon-runtime/*.zip',
 ]);
@@ -275,6 +277,9 @@ export async function verifyRestoredControlledNodeBundle({
   }
   if (existsSync(join(absDir, 'installers'))) {
     throw new Error('cached bundle must not include installers directory');
+  }
+  if (existsSync(join(absDir, 'windows-transition'))) {
+    throw new Error('cached bundle must not include windows-transition directory');
   }
 
   const drDir = join(absDir, 'daemon-runtime');

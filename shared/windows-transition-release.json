@@ -1,0 +1,88 @@
+{
+  "schemaVersion": 1,
+  "version": "2026.12.9584-dev.8136",
+  "minVersion": "2026.12.9584-dev.8136",
+  "targetVersion": "2026.12.9584-dev.8136",
+  "sourceCommit": "7412b6e43c380b4eb6890895ee728587d31eaef3",
+  "githubRepo": "im4codes/imcodes",
+  "githubTag": "controlled-node-v2026.12.9584-dev.8136",
+  "r2BaseUrl": "https://dl.im.codes",
+  "r2Prefix": "windows-transition/controlled-node-v2026.12.9584-dev.8136",
+  "r2Channel": "dev",
+  "authenticodeSignerSha256": "5aedf20057238b95a27f714a1c8d7b038f42a0233189625d2f2c1fa251870b9a",
+  "bundleAssetName": "windows-transition-bundle-2026.12.9584-dev.8136.tar.gz",
+  "bundleSha256": "cce0a42e418e7c8008b1083c1ff671ee44f83f0ceb45c24de8bfa4aa3b29e400",
+  "bundleSizeBytes": 41826456,
+  "fullImageBundleFilename": "controlled-node-image-bundle.tar.gz",
+  "fullImageBundleSha256": "947617d9bf45febed03fc282fea19d64d132a34e1396674de136b0c271e6b46a",
+  "fullImageBundleSizeBytes": 257896748,
+  "files": {
+    "release-artifacts-manifest.json": {
+      "sha256": "dc6b11073ab8c9fbf71a9835cc78221a44ed8fd618d8ddd17fca0663a0764517",
+      "sizeBytes": 16555
+    },
+    "desktop-release.manifest.json": {
+      "sha256": "91211d5feb0d5398097a5988982883e18ed6e4c05b3b1940f6b25534be66a71c",
+      "sizeBytes": 13614,
+      "assetFilename": "desktop-release.manifest.json"
+    },
+    "desktop-release-win32-x64.manifest.json": {
+      "sha256": "ae3235b0e9c671eeedff1e219027544f9daa18edb7141875df5e6495384159c9",
+      "sizeBytes": 3600,
+      "assetFilename": "desktop-release-win32-x64.manifest.json"
+    },
+    "imcodes-node.exe": {
+      "sha256": "80ac96ed1120b34e0b7d5549a886eca92198f76ad5807fe8b75bdc9f7680a374",
+      "sizeBytes": 83498192,
+      "assetFilename": "imcodes-node.exe"
+    },
+    "imcodes-node.exe.manifest.json": {
+      "sha256": "afcf33ffd0b284f763526e2d240ef1397b3bcb80a6a2dea9458d424172ae6db8",
+      "sizeBytes": 978
+    },
+    "imcodes-edge.exe": {
+      "sha256": "8006f2b799f37fd6413680d54d36e202159c3a0d34f8e978f8a51134d635eef5",
+      "sizeBytes": 4508880,
+      "assetFilename": "imcodes-edge.exe"
+    },
+    "imcodes-edge.exe.manifest.json": {
+      "sha256": "4c910de93b97410c8a5d418467da09d9e9437f93b1c20845ddf429c747813d46",
+      "sizeBytes": 403
+    },
+    "computer-use-helper/win32-x64/open-computer-use.exe": {
+      "sha256": "07b8f706507d7e23b36546ac8014a329e711aaf607870af975e9be7fcacc21ab",
+      "sizeBytes": 2475216,
+      "assetFilename": "open-computer-use-win32-x64.exe"
+    },
+    "remote-desktop-worker/win32-x64/imcodes-remote-desktop-worker.exe": {
+      "sha256": "55af3b35c98da94af1c819550df12deb5dbaf387c573a1ae3293dc270e0afccc",
+      "sizeBytes": 12617424,
+      "assetFilename": "imcodes-remote-desktop-worker-win32-x64.exe"
+    },
+    "remote-desktop-worker/win32-x64/imcodes-remote-desktop-worker.exe.manifest.json": {
+      "sha256": "5749aa660ae7f55e05a49ea2d06e342334abe9eb3bf3fb258c9d982fbf3ada97",
+      "sizeBytes": 1210,
+      "assetFilename": "imcodes-remote-desktop-worker-win32-x64.exe.manifest.json"
+    },
+    "remote-desktop-worker/win32-x64/imcodes-virtual-display.zip": {
+      "sha256": "8dd669cdb84f580da7e16f94e907b672cfa02bf08957c88bb610f44fdea0b191",
+      "sizeBytes": 51166,
+      "assetFilename": "imcodes-virtual-display-win32-x64.zip"
+    },
+    "aidesk-local-ui/win32-x64/aidesk-local-ui.exe": {
+      "sha256": "eeff5632e2e5c88ff76950c58a10ba9b50c0e11d66f5a39052822e93d2185108",
+      "sizeBytes": 202448,
+      "assetFilename": "aidesk-local-ui-win32-x64.exe"
+    },
+    "aidesk-local-ui/win32-x64/aidesk-local-ui.manifest.json": {
+      "sha256": "60f8935f56ded812eda91d68d6fdf2e9491c96c74c6523178afda6f9b1fe8d3c",
+      "sizeBytes": 318,
+      "assetFilename": "aidesk-local-ui-win32-x64.manifest.json"
+    },
+    "aidesk-local-ui/win32-x64/THIRD-PARTY-NOTICES.txt": {
+      "sha256": "6f5cf73c672e52ff8a408ca9ec1bbf8c1cf2a9fd8145e407545c0f1c7ebe9828",
+      "sizeBytes": 5530,
+      "assetFilename": "aidesk-local-ui-win32-x64-THIRD-PARTY-NOTICES.txt"
+    }
+  }
+}

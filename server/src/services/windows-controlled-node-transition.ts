@@ -28,10 +28,13 @@ import {
   validateRemoteDesktopWorkerManifest,
 } from '../../../shared/remote-desktop-worker.js';
 import { NODE_ROLE } from '../../../shared/remote-exec.js';
+import windowsTransitionRelease from '../../../shared/windows-transition-release.json' with { type: 'json' };
 import { loadReleaseArtifactsManifest } from './controlled-node-artifact-distribution.js';
 
 export const WINDOWS_TRANSITION_SUBDIR = 'windows-transition';
 export const WINDOWS_TRANSITION_UNAVAILABLE_ERROR = 'transitional_artifact_unavailable';
+export const DEFAULT_WINDOWS_TRANSITION_RELEASE = windowsTransitionRelease;
+const WINDOWS_TRANSITION_DISABLED_VALUES = new Set(['off', 'false', 'disabled', 'none']);
 const SHA256_RE = /^[0-9a-f]{64}$/i;
 const MAX_SMALL_MANIFEST_BYTES = 1024 * 1024;
 const FORBIDDEN_TRANSITION_R2_PREFIX_SEGMENTS = new Set(['master', 'dev', 'latest']);
@@ -230,7 +233,7 @@ export function parseWindowsTransitionConfig(
   env: Record<string, string | undefined> = process.env,
 ): WindowsTransitionConfig {
   const rawMin = env.IMCODES_WINDOWS_TRANSITION_MIN_VERSION?.trim() ?? '';
-  if (!rawMin) {
+  if (rawMin && WINDOWS_TRANSITION_DISABLED_VALUES.has(rawMin.toLowerCase())) {
     return {
       enabled: false,
       configInvalid: false,
@@ -241,27 +244,28 @@ export function parseWindowsTransitionConfig(
       githubTag: null,
     };
   }
+  const effectiveMin = rawMin || windowsTransitionRelease.minVersion;
   const rawTarget = env.IMCODES_WINDOWS_TRANSITION_TARGET_VERSION?.trim() ?? '';
   const artifactDirOverride = env.IMCODES_WINDOWS_TRANSITION_ARTIFACT_DIR?.trim() || null;
-  const r2Prefix = env.IMCODES_WINDOWS_TRANSITION_R2_PREFIX?.trim() || null;
-  const githubTag = env.IMCODES_WINDOWS_TRANSITION_GITHUB_TAG?.trim() || null;
+  const rawR2Prefix = env.IMCODES_WINDOWS_TRANSITION_R2_PREFIX?.trim() ?? '';
+  const rawGithubTag = env.IMCODES_WINDOWS_TRANSITION_GITHUB_TAG?.trim() ?? '';
 
-  if (rawMin === DAEMON_UPGRADE_TARGET_LATEST || parseImcodesVersion(rawMin) === null) {
+  if (effectiveMin === DAEMON_UPGRADE_TARGET_LATEST || parseImcodesVersion(effectiveMin) === null) {
     return {
       enabled: true,
       configInvalid: true,
       minVersion: null,
       targetVersion: null,
       artifactDirOverride,
-      r2Prefix,
-      githubTag,
+      r2Prefix: rawR2Prefix || null,
+      githubTag: rawGithubTag || null,
     };
   }
 
-  const targetVersion = rawTarget || rawMin;
+  const targetVersion = rawTarget || (rawMin ? effectiveMin : windowsTransitionRelease.targetVersion);
   const targetCmp = targetVersion === DAEMON_UPGRADE_TARGET_LATEST
     ? null
-    : compareImcodesVersions(targetVersion, rawMin);
+    : compareImcodesVersions(targetVersion, effectiveMin);
   if (targetCmp === null || targetCmp < 0) {
     return {
       enabled: true,
@@ -269,15 +273,27 @@ export function parseWindowsTransitionConfig(
       minVersion: null,
       targetVersion: null,
       artifactDirOverride,
-      r2Prefix,
-      githubTag,
+      r2Prefix: rawR2Prefix || null,
+      githubTag: rawGithubTag || null,
     };
   }
+
+  // Only inherit the pinned 2026.12.9584-dev.8136 R2 prefix / GitHub tag defaults when
+  // minVersion and targetVersion still resolve to the pinned built-in transitional release.
+  const usingBuiltInRelease =
+    effectiveMin === windowsTransitionRelease.minVersion
+    && targetVersion === windowsTransitionRelease.targetVersion;
+  const r2Prefix = rawR2Prefix
+    ? (WINDOWS_TRANSITION_DISABLED_VALUES.has(rawR2Prefix.toLowerCase()) ? null : rawR2Prefix)
+    : (usingBuiltInRelease ? windowsTransitionRelease.r2Prefix : null);
+  const githubTag = rawGithubTag
+    ? (WINDOWS_TRANSITION_DISABLED_VALUES.has(rawGithubTag.toLowerCase()) ? null : rawGithubTag)
+    : (usingBuiltInRelease ? windowsTransitionRelease.githubTag : null);
 
   return {
     enabled: true,
     configInvalid: false,
-    minVersion: rawMin,
+    minVersion: effectiveMin,
     targetVersion,
     artifactDirOverride,
     r2Prefix,
@@ -296,7 +312,8 @@ export function hasWindowsControlledNodeTransitionConfig(
  * transitional Windows release rather than `latest`.
  *
  * Fail-closed rules:
- * - Only applies when `IMCODES_WINDOWS_TRANSITION_MIN_VERSION` is configured.
+ * - Enabled by default for the built-in transitional release unless
+ *   `IMCODES_WINDOWS_TRANSITION_MIN_VERSION` is explicitly set to `off`/`false`/`disabled`/`none`.
  * - Scoped strictly to `controlled` Windows nodes (`node_role === 'controlled'`
  *   and OS `win` / `win32`).
  * - Missing, empty, or unparseable `daemonVersion`, or `daemonVersion < minVersion`,
@@ -409,8 +426,20 @@ export function buildWindowsTransitionDistributionEnv(
     ? config.targetVersion
     : '';
   const regularR2Prefix = baseEnv.CONTROLLED_NODE_ARTIFACT_R2_PREFIX ?? env.CONTROLLED_NODE_ARTIFACT_R2_PREFIX;
-  const validR2Prefix = config.r2Prefix && pinnedVersion && isPinnedTransitionR2Prefix(config.r2Prefix, pinnedVersion, regularR2Prefix)
-    ? config.r2Prefix
+  const cleanRegular = regularR2Prefix?.trim().replace(/^\/+|\/+$/g, '') ?? '';
+  const explicitTransitionR2Prefix = env.IMCODES_WINDOWS_TRANSITION_R2_PREFIX?.trim() ?? '';
+  let candidateR2Prefix = config.r2Prefix;
+  if (
+    !explicitTransitionR2Prefix
+    && candidateR2Prefix === windowsTransitionRelease.r2Prefix
+    && cleanRegular
+    && !FORBIDDEN_TRANSITION_R2_PREFIX_SEGMENTS.has(cleanRegular.split('/')[0]!.toLowerCase())
+    && !candidateR2Prefix.startsWith(`${cleanRegular}/`)
+  ) {
+    candidateR2Prefix = `${cleanRegular}/${candidateR2Prefix}`;
+  }
+  const validR2Prefix = candidateR2Prefix && pinnedVersion && isPinnedTransitionR2Prefix(candidateR2Prefix, pinnedVersion, regularR2Prefix)
+    ? candidateR2Prefix
     : null;
   let resolvedTag: string | undefined;
   if (pinnedVersion) {

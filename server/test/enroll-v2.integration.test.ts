@@ -106,6 +106,7 @@ const sha256 = (value: string | Buffer) => createHash('sha256').update(value).di
 
 let exeDir: string;
 let artifactCatalog: ArtifactCatalog;
+const prevWindowsTransitionMinVersion = process.env.IMCODES_WINDOWS_TRANSITION_MIN_VERSION;
 const FAKE_BINARY = Buffer.from('IMCODES_FAKE_EXECUTABLE_BINARY_v1');
 const COMPRESSIBLE_FAKE_BINARY = Buffer.alloc(4096, 0x41);
 function fakeSignedWindowsPe(): Buffer {
@@ -315,14 +316,18 @@ beforeAll(async () => {
   await writeFile(join(exeDir, 'imcodes-node.exe'), FAKE_WINDOWS_SIGNED_PE);
   await mkdir(join(exeDir, 'imcodes-node-macos')); // directory, not file
   process.env.IMCODES_NODE_EXE_DIR = exeDir;
+  process.env.IMCODES_WINDOWS_TRANSITION_MIN_VERSION = 'off';
 });
 afterAll(async () => {
   await rm(exeDir, { recursive: true, force: true });
   delete process.env.IMCODES_NODE_EXE_DIR;
+  if (prevWindowsTransitionMinVersion === undefined) delete process.env.IMCODES_WINDOWS_TRANSITION_MIN_VERSION;
+  else process.env.IMCODES_WINDOWS_TRANSITION_MIN_VERSION = prevWindowsTransitionMinVersion;
   await db.close();
 });
 
 beforeEach(async () => {
+  process.env.IMCODES_WINDOWS_TRANSITION_MIN_VERSION = 'off';
   artifactCatalog = createArtifactCatalog();
   await db.execute("DELETE FROM controlled_node_enrollments_v2");
   await db.execute("DELETE FROM controlled_node_artifact_manifests");

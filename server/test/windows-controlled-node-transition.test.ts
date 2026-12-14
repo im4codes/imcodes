@@ -57,8 +57,12 @@ import {
   setR2ManifestFetchForTests,
 } from '../src/services/controlled-node-artifact-distribution.js';
 import {
+  DEFAULT_WINDOWS_TRANSITION_RELEASE,
   WINDOWS_TRANSITION_SUBDIR,
   WINDOWS_TRANSITION_UNAVAILABLE_ERROR,
+  buildWindowsTransitionDistributionEnv,
+  evaluateWindowsControlledNodeTransition,
+  parseWindowsTransitionConfig,
 } from '../src/services/windows-controlled-node-transition.js';
 import { updateServerHeartbeat } from '../src/db/queries.js';
 import {
@@ -455,27 +459,161 @@ describe('Windows controlled-node transitional version routing and fail-closed g
     }
   });
 
-  it('preserves existing single-track latest resolution when transition env is unset', async () => {
+  it('preserves existing single-track latest resolution when transition is explicitly disabled with off/false/disabled/none', async () => {
     const mainDir = makeTempDir();
     writeFullWindowsBundle(mainDir, '0.3.0');
     writeFullWindowsBundle(join(mainDir, WINDOWS_TRANSITION_SUBDIR), '0.2.0', { signer: TRANSITION_SIGNER });
     const catalog = new ArtifactCatalog();
 
-    const avail = await resolveControlledNodeUpgradeArtifactAvailability({
+    for (const offValue of ['off', 'OFF', 'false', 'disabled', 'none']) {
+      process.env.IMCODES_WINDOWS_TRANSITION_MIN_VERSION = offValue;
+      const avail = await resolveControlledNodeUpgradeArtifactAvailability({
+        os: CONTROLLED_NODE_OS_WIN,
+        arch: 'x64',
+        abiProfile: CONTROLLED_NODE_ABI_MODERN,
+        nodeRole: NODE_ROLE.CONTROLLED,
+        daemonVersion: '0.1.0',
+        artifactDir: mainDir,
+        artifactCatalog: catalog,
+      });
+      expect(avail).toEqual({
+        configured: true,
+        available: true,
+        targetVersion: '0.3.0',
+        bridgedToEdge: false,
+      });
+    }
+  });
+
+  it('defaults to pinned 2026.12.9584-dev.8136 transition constants when unset and isolates overridden versions from built-in R2/GitHub defaults', async () => {
+    const defaultCfg = parseWindowsTransitionConfig({});
+    expect(defaultCfg).toEqual({
+      enabled: true,
+      configInvalid: false,
+      minVersion: DEFAULT_WINDOWS_TRANSITION_RELEASE.minVersion,
+      targetVersion: DEFAULT_WINDOWS_TRANSITION_RELEASE.targetVersion,
+      artifactDirOverride: null,
+      r2Prefix: DEFAULT_WINDOWS_TRANSITION_RELEASE.r2Prefix,
+      githubTag: DEFAULT_WINDOWS_TRANSITION_RELEASE.githubTag,
+    });
+    expect(defaultCfg.minVersion).toBe('2026.12.9584-dev.8136');
+    expect(defaultCfg.targetVersion).toBe('2026.12.9584-dev.8136');
+    expect(defaultCfg.r2Prefix).toBe('windows-transition/controlled-node-v2026.12.9584-dev.8136');
+    expect(defaultCfg.githubTag).toBe('controlled-node-v2026.12.9584-dev.8136');
+
+    const rootPrefixedEnv = buildWindowsTransitionDistributionEnv(
+      { CONTROLLED_NODE_ARTIFACT_R2_PREFIX: 'tenant-a', USE_R2_ARTIFACT: 'true' },
+      '2026.12.9584-dev.8136',
+      {},
+    );
+    expect(rootPrefixedEnv.CONTROLLED_NODE_ARTIFACT_R2_PREFIX).toBe(
+      'tenant-a/windows-transition/controlled-node-v2026.12.9584-dev.8136',
+    );
+    expect(rootPrefixedEnv.USE_R2_ARTIFACT).toBe('true');
+
+    const explicitOverrideWithRootEnv = buildWindowsTransitionDistributionEnv(
+      { CONTROLLED_NODE_ARTIFACT_R2_PREFIX: 'tenant-a', USE_R2_ARTIFACT: 'true' },
+      '2026.12.9584-dev.8136',
+      { IMCODES_WINDOWS_TRANSITION_R2_PREFIX: 'custom/controlled-node-v2026.12.9584-dev.8136' },
+    );
+    expect(explicitOverrideWithRootEnv.CONTROLLED_NODE_ARTIFACT_R2_PREFIX).toBe(
+      'custom/controlled-node-v2026.12.9584-dev.8136',
+    );
+
+    for (const optOut of ['off', 'false', 'disabled', 'none', ' OFF ']) {
+      expect(parseWindowsTransitionConfig({ IMCODES_WINDOWS_TRANSITION_MIN_VERSION: optOut })).toEqual({
+        enabled: false,
+        configInvalid: false,
+        minVersion: null,
+        targetVersion: null,
+        artifactDirOverride: null,
+        r2Prefix: null,
+        githubTag: null,
+      });
+    }
+
+    // Overriding minVersion or targetVersion must NEVER mix built-in 2026.12.9584-dev.8136 R2/GitHub metadata.
+    const minOverrideCfg = parseWindowsTransitionConfig({
+      IMCODES_WINDOWS_TRANSITION_MIN_VERSION: '0.2.0',
+    });
+    expect(minOverrideCfg).toMatchObject({
+      enabled: true,
+      configInvalid: false,
+      minVersion: '0.2.0',
+      targetVersion: '0.2.0',
+      r2Prefix: null,
+      githubTag: null,
+    });
+    const targetOverrideCfg = parseWindowsTransitionConfig({
+      IMCODES_WINDOWS_TRANSITION_TARGET_VERSION: '2026.12.9600-dev.9000',
+    });
+    expect(targetOverrideCfg).toMatchObject({
+      enabled: true,
+      configInvalid: false,
+      minVersion: '2026.12.9584-dev.8136',
+      targetVersion: '2026.12.9600-dev.9000',
+      r2Prefix: null,
+      githubTag: null,
+    });
+    const distOverrideEnv = buildWindowsTransitionDistributionEnv(
+      { CONTROLLED_NODE_ARTIFACT_R2_PREFIX: 'dev', USE_R2_ARTIFACT: 'true' },
+      '2026.12.9600-dev.9000',
+      { IMCODES_WINDOWS_TRANSITION_TARGET_VERSION: '2026.12.9600-dev.9000' },
+    );
+    expect(distOverrideEnv.CONTROLLED_NODE_ARTIFACT_R2_PREFIX).toBeUndefined();
+    expect(distOverrideEnv.USE_R2_ARTIFACT).toBe('false');
+    expect(distOverrideEnv.CONTROLLED_NODE_ARTIFACT_GITHUB_TAG).toBe('controlled-node-v2026.12.9600-dev.9000');
+
+    // End-to-end default routing with env completely unset: < V_transition -> 2026.12.9584-dev.8136, >= V_transition -> latest.
+    const mainDir = makeTempDir();
+    writeFullWindowsBundle(mainDir, '2026.12.9600-dev.9000');
+    writeFullWindowsBundle(join(mainDir, WINDOWS_TRANSITION_SUBDIR), DEFAULT_WINDOWS_TRANSITION_RELEASE.targetVersion, {
+      signer: DEFAULT_WINDOWS_TRANSITION_RELEASE.authenticodeSignerSha256,
+    });
+    const catalog = new ArtifactCatalog();
+
+    expect(evaluateWindowsControlledNodeTransition({
+      nodeRole: NODE_ROLE.CONTROLLED,
+      os: CONTROLLED_NODE_OS_WIN,
+      daemonVersion: '2026.12.9580-dev.8100',
+    }, {})).toEqual({
+      required: true,
+      configInvalid: false,
+      minVersion: '2026.12.9584-dev.8136',
+      targetVersion: '2026.12.9584-dev.8136',
+    });
+
+    expect(await resolveControlledNodeUpgradeArtifactAvailability({
       os: CONTROLLED_NODE_OS_WIN,
       arch: 'x64',
       abiProfile: CONTROLLED_NODE_ABI_MODERN,
       nodeRole: NODE_ROLE.CONTROLLED,
-      daemonVersion: '0.1.0',
+      daemonVersion: '2026.12.9580-dev.8100',
       artifactDir: mainDir,
       artifactCatalog: catalog,
-    });
-    expect(avail).toEqual({
+    })).toEqual({
       configured: true,
       available: true,
-      targetVersion: '0.3.0',
+      targetVersion: '2026.12.9584-dev.8136',
       bridgedToEdge: false,
     });
+
+    for (const currentOrNewer of ['2026.12.9584-dev.8136', '2026.12.9584', '2026.12.9600-dev.9000']) {
+      expect(await resolveControlledNodeUpgradeArtifactAvailability({
+        os: CONTROLLED_NODE_OS_WIN,
+        arch: 'x64',
+        abiProfile: CONTROLLED_NODE_ABI_MODERN,
+        nodeRole: NODE_ROLE.CONTROLLED,
+        daemonVersion: currentOrNewer,
+        artifactDir: mainDir,
+        artifactCatalog: catalog,
+      })).toEqual({
+        configured: true,
+        available: true,
+        targetVersion: '2026.12.9600-dev.9000',
+        bridgedToEdge: false,
+      });
+    }
   });
 
   it('routes legacy Windows controlled nodes to transitional release and keeps >= minVersion + non-Windows/full on latest', async () => {
@@ -1831,8 +1969,8 @@ describe('Windows controlled-node transitional version routing and fail-closed g
     expect(linuxDbVer).toBe('0.2.0');
     linuxBridge.dispose();
 
-    // (b) Unconfigured Windows controlled node reconnecting without daemonVersion preserves DB version ('0.2.0').
-    delete process.env.IMCODES_WINDOWS_TRANSITION_MIN_VERSION;
+    // (b) Disabled Windows controlled node reconnecting without daemonVersion preserves DB version ('0.2.0').
+    process.env.IMCODES_WINDOWS_TRANSITION_MIN_VERSION = 'off';
     winDbVer = '0.2.0';
     const winUnconfiguredBridge = WsBridge.get(winId);
     bridgesToCleanup.push(winUnconfiguredBridge);
