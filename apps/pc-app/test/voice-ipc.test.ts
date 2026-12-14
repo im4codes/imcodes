@@ -4027,4 +4027,142 @@ describe('PC App voice permissions, Settings deep-link, and Swift helper IPC', (
 
     await voice.dispose();
   });
+
+  it('prevents resident worker 45s stop timeout from cutting off an exited worker still draining stdout (exit 0, exit 1, and hung pipe)', async () => {
+    vi.useFakeTimers();
+    try {
+      const weights = Buffer.from('weights-resident-stop-race');
+      const sha = createHash('sha256').update(weights).digest('hex');
+      const manifests: Record<PcAppSpeechVariant, PcAppSpeechModelManifest> = {
+        '0.6b': {
+          choice: 'qwen3-0.6b',
+          variant: '0.6b',
+          repoId: 'csukuangfj2/test-0.6b',
+          revision: 'r1',
+          files: [{ filename: 'encoder.int8.onnx', expectedSize: weights.length, expectedSha256: sha }],
+        },
+        '1.7b': {
+          choice: 'qwen3-1.7b',
+          variant: '1.7b',
+          repoId: 'ilmina/test-1.7b',
+          revision: 'r1',
+          files: [{ filename: 'encoder.int8.onnx', expectedSize: weights.length, expectedSha256: sha }],
+        },
+      };
+      const workDir = path.join(tempDir, 'resident-stop-race');
+      mkdirSync(path.join(workDir, 'speech-models', '0.6b'), { recursive: true });
+      writeFileSync(path.join(workDir, 'speech-models', '0.6b', 'encoder.int8.onnx'), weights);
+      writeFileSync(path.join(workDir, 'speech-models', '0.6b', '.verified-r1'), '');
+
+      const spawned: Array<EventEmitter & {
+        stdout: PassThrough;
+        stderr: PassThrough;
+        stdin: { write: ReturnType<typeof vi.fn>; end: ReturnType<typeof vi.fn> };
+        kill: ReturnType<typeof vi.fn>;
+      }> = [];
+
+      const voice = createPcAppVoiceController({
+        platform: 'darwin',
+        arch: 'arm64',
+        userDataDir: workDir,
+        speechHelperPath: '/Applications/IM.codes.app/Contents/Resources/imcodes-speech',
+        mlxHelperPath: '/Applications/IM.codes.app/Contents/Resources/imcodes-speech-mlx',
+        isMlxSupported: () => true,
+        useResidentMlxWorker: true,
+        isMainWebContents: () => true,
+        getCurrentTrustedOrigin: () => 'https://deck.example',
+        getActiveOrigin: () => 'https://deck.example',
+        getTrustedOrigins: () => new Set(['https://deck.example']),
+        getSenderUrl: () => 'https://deck.example',
+        sendToRenderer: vi.fn(),
+        getMediaAccessStatus: () => 'granted',
+        manifests,
+        spawnHelper: () => {
+          const proc = new EventEmitter() as EventEmitter & {
+            stdout: PassThrough;
+            stderr: PassThrough;
+            stdin: { write: ReturnType<typeof vi.fn>; end: ReturnType<typeof vi.fn> };
+            kill: ReturnType<typeof vi.fn>;
+          };
+          proc.stdout = new PassThrough();
+          proc.stderr = new PassThrough();
+          proc.stdin = { write: vi.fn(), end: vi.fn() };
+          proc.kill = vi.fn(() => true);
+          queueMicrotask(() => {
+            proc.stdout.write('{"type":"ready","variant":"0.6b"}\n');
+          });
+          spawned.push(proc);
+          return proc as unknown as ChildProcess;
+        },
+      });
+      await voice.setSpeechModel('qwen3-0.6b');
+
+      const expectedTail = `${'汉'.repeat(22_000)}🚀完`;
+      const fullLineBuf = Buffer.from(`${JSON.stringify({ type: 'result', text: expectedTail, isFinal: true })}\n`, 'utf8');
+      const splitPoint = 65535;
+
+      // 1. exit(0) at 44,970ms (30ms before 45,000ms timeout), trailing chunk 55ms later (45,025ms)
+      const events0: PcAppVoiceEvent[] = [];
+      expect(await voice.startListening({ source: 'global', locale: 'zh-CN', onEvent: (e) => events0.push(e) })).toEqual({ ok: true });
+      const w0 = spawned[0]!;
+      w0.stdout.write('{"type":"start"}\n');
+      let stop0Done = false;
+      const stop0 = voice.stopListening({ source: 'global' }).then(() => { stop0Done = true; });
+      await vi.advanceTimersByTimeAsync(44_970);
+      w0.stdout.write(fullLineBuf.subarray(0, splitPoint));
+      w0.emit('exit', 0, null);
+      await vi.advanceTimersByTimeAsync(35); // Past 45,000ms stop timer
+      expect(stop0Done).toBe(false);
+      expect(events0.some((e) => e.type === 'end')).toBe(false);
+      await vi.advanceTimersByTimeAsync(20);
+      w0.stdout.write(fullLineBuf.subarray(splitPoint));
+      w0.stdout.write('{"type":"end"}\n');
+      w0.stdout.end();
+      w0.stderr.end();
+      w0.emit('close', 0, null);
+      await stop0;
+      expect(events0.find((e) => e.type === 'result')).toEqual({ type: 'result', text: expectedTail, isFinal: true });
+      expect(events0.some((e) => e.type === 'error')).toBe(false);
+      expect(events0.filter((e) => e.type === 'end')).toHaveLength(1);
+
+      // 2. exit(1) at 44,970ms, trailing chunk 55ms later -> preserves result + emits helper_exited + single end
+      const events1: PcAppVoiceEvent[] = [];
+      expect(await voice.startListening({ source: 'global', locale: 'zh-CN', onEvent: (e) => events1.push(e) })).toEqual({ ok: true });
+      const w1 = spawned[1]!;
+      w1.stdout.write('{"type":"start"}\n');
+      const stop1 = voice.stopListening({ source: 'global' });
+      await vi.advanceTimersByTimeAsync(44_970);
+      w1.stdout.write(fullLineBuf.subarray(0, splitPoint));
+      w1.stderr.write('resident exit 1');
+      w1.emit('exit', 1, null);
+      await vi.advanceTimersByTimeAsync(35);
+      expect(events1.some((e) => e.type === 'end')).toBe(false);
+      await vi.advanceTimersByTimeAsync(20);
+      w1.stdout.write(fullLineBuf.subarray(splitPoint));
+      w1.stdout.end();
+      w1.stderr.end();
+      w1.emit('close', 1, null);
+      await stop1;
+      expect(events1.find((e) => e.type === 'result')).toEqual({ type: 'result', text: expectedTail, isFinal: true });
+      expect(events1).toContainEqual({ type: 'error', code: 'helper_exited', message: 'resident exit 1' });
+      expect(events1.filter((e) => e.type === 'end')).toHaveLength(1);
+
+      // 3. exit(0) at 44,970ms with unclosed stdout -> bounded return at drain deadline with helper_drain_timeout + single end
+      const events2: PcAppVoiceEvent[] = [];
+      expect(await voice.startListening({ source: 'global', locale: 'zh-CN', onEvent: (e) => events2.push(e) })).toEqual({ ok: true });
+      const w2 = spawned[2]!;
+      w2.stdout.write('{"type":"start"}\n');
+      const stop2 = voice.stopListening({ source: 'global' });
+      await vi.advanceTimersByTimeAsync(44_970);
+      w2.emit('exit', 0, null);
+      await vi.advanceTimersByTimeAsync(2_010);
+      await stop2;
+      expect(events2).toContainEqual(expect.objectContaining({ type: 'error', code: 'helper_drain_timeout' }));
+      expect(events2.filter((e) => e.type === 'end')).toHaveLength(1);
+
+      await voice.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

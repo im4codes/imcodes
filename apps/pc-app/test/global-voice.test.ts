@@ -1621,4 +1621,178 @@ describe('createPcAppGlobalVoice', () => {
     await ctrl.dispose();
     await voiceCtrl.dispose();
   });
+
+  it('prevents stop timeout from preempting already-exited helper stdio drain across exit(1), exit(0), never-ending stdout, and restart isolation', async () => {
+    vi.useFakeTimers();
+    try {
+      const userDataDir = makeTempDir('imcodes-gv-stop-race-');
+      const voiceDir = makeTempDir('imcodes-voice-stop-race-');
+      let speechProc: FakeHelperProcess | null = null;
+      let hotkeyProc: FakeHelperProcess | null = null;
+
+      const voiceCtrl = createPcAppVoiceController({
+        platform: 'darwin',
+        arch: 'arm64',
+        userDataDir: voiceDir,
+        speechHelperPath: '/Applications/IM.codes.app/Contents/Resources/imcodes-speech',
+        isMainWebContents: () => true,
+        getCurrentTrustedOrigin: () => 'https://app.im.codes',
+        getActiveOrigin: () => 'https://app.im.codes',
+        getTrustedOrigins: () => new Set(['https://app.im.codes']),
+        getSenderUrl: () => 'https://app.im.codes/',
+        sendToRenderer: () => {},
+        getMediaAccessStatus: () => 'granted',
+        askForMediaAccess: async () => true,
+        runHelperAsync: async () => JSON.stringify({ mic: 'authorized', speech: 'authorized', speechAvailable: true }),
+        isMlxSupported: async () => false,
+        spawnHelper: () => {
+          speechProc = createFakeHelper();
+          return speechProc.proc;
+        },
+      });
+
+      const sendToActiveSession = vi.fn(async (req: { text: string; target: GlobalVoiceActiveTarget | null }) => (
+        req.target ? { ok: true, sessionLabel: req.target.label } : { ok: false, error: 'no_active_session' }
+      ));
+      const onSendToActiveFallback = vi.fn();
+      const onError = vi.fn();
+
+      const ctrl = createPcAppGlobalVoice({
+        platform: 'darwin',
+        userDataDir,
+        iconPath: null,
+        getLocale: () => 'en',
+        getMainWindow: () => ({ isDestroyed: () => false, isFocused: () => false }),
+        getSpeechHelperPath: () => '/usr/local/bin/imcodes-speech',
+        voice: {
+          startListening: (opts) => voiceCtrl.startListening(opts),
+          stopListening: (opts) => voiceCtrl.stopListening(opts),
+        },
+        spawnHelper: (_bin, args) => {
+          const h = createFakeHelper();
+          if (args[0] === 'hotkey') hotkeyProc = h;
+          return h.proc;
+        },
+        runPasteHelper: vi.fn(async () => '{"type":"ok"}\n'),
+        sendToActiveSession,
+        onSendToActiveFallback,
+        onError,
+      });
+      ctrl.start();
+      ctrl.setActiveTarget({
+        serverId: 'srv-1',
+        serverName: 'Srv',
+        sessionName: 'deck_app_brain',
+        label: 'App Brain',
+        isSub: false,
+        state: 'idle',
+        recentMessages: [],
+      });
+      const hk = hotkeyProc!;
+      const expectedTail = `${'汉'.repeat(22_000)}🚀完`;
+      const fullLineBuf = Buffer.from(`${JSON.stringify({ type: 'result', text: expectedTail, isFinal: true })}\n`, 'utf8');
+      const splitPoint = 65535;
+
+      // Case A: Active target, interim 5 chars, exit(1) at 2170ms (30ms before 2200ms stop limit), remaining chunk + close 55ms later (2225ms)
+      hk.stdout.write('{"type":"double_tap"}\n');
+      await vi.advanceTimersByTimeAsync(10);
+      const p1 = speechProc!;
+      p1.stdout.write('{"type":"start"}\n{"type":"result","text":"短中间片段","isFinal":false}\n');
+      await vi.advanceTimersByTimeAsync(200);
+      hk.stdout.write('{"type":"tab_press"}\n');
+      await vi.advanceTimersByTimeAsync(100);
+      hk.stdout.write('{"type":"tab_press"}\n');
+      await vi.advanceTimersByTimeAsync(2_170);
+      p1.stdout.write(fullLineBuf.subarray(0, splitPoint));
+      p1.emitExit(1);
+      await vi.advanceTimersByTimeAsync(35); // Past 2200ms stop limit: MUST NOT send partial 5-char fragment!
+      expect(sendToActiveSession).not.toHaveBeenCalled();
+      expect(onSendToActiveFallback).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(20); // 55ms after exit
+      p1.stdout.write(fullLineBuf.subarray(splitPoint));
+      p1.stdout.write('{"type":"end"}\n');
+      p1.stdout.end();
+      p1.stderr.end();
+      p1.emitClose(1);
+      await vi.advanceTimersByTimeAsync(10);
+      expect(sendToActiveSession).not.toHaveBeenCalled();
+      expect(onError).not.toHaveBeenCalled();
+      expect(onSendToActiveFallback).toHaveBeenCalledTimes(1);
+      expect(onSendToActiveFallback).toHaveBeenCalledWith(expectedTail, 'send_failed', 'App Brain', 'helper_exited');
+
+      // Case B: Same timing (exit(0) at 2170ms, trailing chunk 55ms later at 2225ms) -> sends full 22,003-char text cleanly
+      onSendToActiveFallback.mockClear();
+      hk.stdout.write('{"type":"double_tap"}\n');
+      await vi.advanceTimersByTimeAsync(10);
+      const p2 = speechProc!;
+      p2.stdout.write('{"type":"start"}\n{"type":"result","text":"短中间片段","isFinal":false}\n');
+      await vi.advanceTimersByTimeAsync(200);
+      hk.stdout.write('{"type":"tab_press"}\n');
+      await vi.advanceTimersByTimeAsync(100);
+      hk.stdout.write('{"type":"tab_press"}\n');
+      await vi.advanceTimersByTimeAsync(2_170);
+      p2.stdout.write(fullLineBuf.subarray(0, splitPoint));
+      p2.emitExit(0);
+      await vi.advanceTimersByTimeAsync(35);
+      expect(sendToActiveSession).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(20);
+      p2.stdout.write(fullLineBuf.subarray(splitPoint));
+      p2.stdout.write('{"type":"end"}\n');
+      p2.stdout.end();
+      p2.stderr.end();
+      p2.emitClose(0);
+      await vi.advanceTimersByTimeAsync(10);
+      expect(sendToActiveSession).toHaveBeenCalledTimes(1);
+      expect(sendToActiveSession.mock.calls[0]![0]).toMatchObject({ text: expectedTail });
+      expect(onSendToActiveFallback).not.toHaveBeenCalled();
+
+      // Case C: exit(0) at 2170ms, stdout NEVER closes -> bounded return at post-exit drain guard with fallback ONCE (zero send)
+      sendToActiveSession.mockClear();
+      hk.stdout.write('{"type":"double_tap"}\n');
+      await vi.advanceTimersByTimeAsync(10);
+      const p3 = speechProc!;
+      p3.stdout.write('{"type":"start"}\n{"type":"result","text":"断流前最后完整句","isFinal":false}\n');
+      await vi.advanceTimersByTimeAsync(200);
+      hk.stdout.write('{"type":"tab_press"}\n');
+      await vi.advanceTimersByTimeAsync(100);
+      hk.stdout.write('{"type":"tab_press"}\n');
+      await vi.advanceTimersByTimeAsync(2_170);
+      p3.emitExit(0);
+      await vi.advanceTimersByTimeAsync(2_010);
+      expect(sendToActiveSession).not.toHaveBeenCalled();
+      expect(onError).not.toHaveBeenCalled();
+      expect(onSendToActiveFallback).toHaveBeenCalledTimes(1);
+      expect(onSendToActiveFallback).toHaveBeenCalledWith(
+        '断流前最后完整句',
+        'send_failed',
+        'App Brain',
+        'Speech helper output stream did not close before drain deadline',
+      );
+
+      // Case D: Clean restart isolation after drain_timeout
+      onSendToActiveFallback.mockClear();
+      hk.stdout.write('{"type":"double_tap"}\n');
+      await vi.advanceTimersByTimeAsync(10);
+      const p4 = speechProc!;
+      p4.stdout.write('{"type":"start"}\n{"type":"result","text":"新会话句子","isFinal":true}\n');
+      await vi.advanceTimersByTimeAsync(200);
+      hk.stdout.write('{"type":"tab_press"}\n');
+      await vi.advanceTimersByTimeAsync(100);
+      hk.stdout.write('{"type":"tab_press"}\n');
+      await vi.advanceTimersByTimeAsync(10);
+      p4.stdout.write('{"type":"end"}\n');
+      p4.stdout.end();
+      p4.stderr.end();
+      p4.emitExit(0);
+      p4.emitClose(0);
+      await vi.advanceTimersByTimeAsync(10);
+      expect(sendToActiveSession).toHaveBeenCalledTimes(1);
+      expect(sendToActiveSession.mock.calls[0]![0]).toMatchObject({ text: '新会话句子' });
+
+      await ctrl.dispose();
+      await voiceCtrl.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

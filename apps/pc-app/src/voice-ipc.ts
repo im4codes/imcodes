@@ -434,11 +434,53 @@ function isTrackableReadableStream(stream: NodeJS.ReadableStream | null | undefi
   return typeof candidate.readableEnded === 'boolean';
 }
 
+type ChildMonitorFinalizeReason = 'completed' | 'error' | 'timeout' | 'drain_timeout' | 'abort';
+
+interface ChildMonitorFinalizeInfo {
+  reason: ChildMonitorFinalizeReason;
+  exited: boolean;
+  stdoutEnded: boolean;
+  code: number | null;
+  signal: NodeJS.Signals | null;
+  error?: Error;
+}
+
+function resolveChildMonitorFailureEvent(
+  info: ChildMonitorFinalizeInfo,
+  stderrText: string,
+  allowExitFailure: boolean,
+): Extract<PcAppVoiceEvent, { type: 'error' }> | null {
+  if (info.reason === 'abort') return null;
+  if (allowExitFailure && info.error) {
+    return {
+      type: 'error',
+      code: 'helper_spawn_failed',
+      message: info.error.message,
+    };
+  }
+  if (allowExitFailure && info.exited && ((info.code !== null && info.code !== 0) || info.signal !== null)) {
+    return {
+      type: 'error',
+      code: 'helper_exited',
+      ...(stderrText ? { message: stderrText } : {}),
+    };
+  }
+  if ((info.reason === 'drain_timeout' || info.reason === 'timeout') && info.exited && !info.stdoutEnded) {
+    return {
+      type: 'error',
+      code: 'helper_drain_timeout',
+      message: 'Speech helper output stream did not close before drain deadline',
+    };
+  }
+  return null;
+}
+
 interface ChildProcessMonitor {
   abort: () => void;
   finalizeTimeout: () => void;
   addFinalizeWaiter: (fn: () => void) => void;
   isFinalized: () => boolean;
+  hasExited: () => boolean;
 }
 
 function attachChildProcessMonitor(
@@ -449,12 +491,7 @@ function attachChildProcessMonitor(
     onStderrText: (text: string) => void;
     onExitObserved?: (code: number | null, signal: NodeJS.Signals | null) => void;
     onErrorObserved?: (err: Error) => void;
-    onFinalize: (info: {
-      reason: 'completed' | 'error' | 'timeout' | 'abort';
-      code: number | null;
-      signal: NodeJS.Signals | null;
-      error?: Error;
-    }) => void;
+    onFinalize: (info: ChildMonitorFinalizeInfo) => void;
   },
 ): ChildProcessMonitor {
   const stdoutDecoder = new StringDecoder('utf8');
@@ -507,7 +544,7 @@ function attachChildProcessMonitor(
     if (tail) callbacks.onStderrText(tail);
   };
 
-  const finalize = (reason: 'completed' | 'error' | 'timeout' | 'abort', err?: Error) => {
+  const finalize = (reason: ChildMonitorFinalizeReason, err?: Error) => {
     if (finalized) return;
     finalized = true;
     clearTimers();
@@ -515,7 +552,14 @@ function attachChildProcessMonitor(
       flushStdout();
       flushStderr();
     }
-    callbacks.onFinalize({ reason, code: exitCode, signal: exitSignal, error: err ?? spawnError });
+    callbacks.onFinalize({
+      reason,
+      exited,
+      stdoutEnded,
+      code: exitCode,
+      signal: exitSignal,
+      error: err ?? spawnError,
+    });
     while (finalizeWaiters.length > 0) {
       finalizeWaiters.shift()!();
     }
@@ -540,7 +584,7 @@ function attachChildProcessMonitor(
     if (finalized || postExitDrainTimer !== null) return;
     postExitDrainTimer = setTimeout(() => {
       postExitDrainTimer = null;
-      finalize(spawnError ? 'error' : 'completed');
+      finalize(spawnError ? 'error' : 'drain_timeout');
     }, POST_EXIT_STDIO_DRAIN_GRACE_MS);
     if (typeof postExitDrainTimer.unref === 'function') postExitDrainTimer.unref();
   };
@@ -611,6 +655,7 @@ function attachChildProcessMonitor(
       finalizeWaiters.push(fn);
     },
     isFinalized: () => finalized,
+    hasExited: () => exited,
   };
 }
 
@@ -1979,6 +2024,10 @@ export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
           resolveAbortedEndWait(worker, false);
           if (worker.utterance) {
             worker.utterance.drainingExit = true;
+            if (activeWorkerUtterance === worker.utterance && activeStopTimer !== null) {
+              clearTimeout(activeStopTimer);
+              activeStopTimer = null;
+            }
           }
         },
         onErrorObserved: (err) => {
@@ -1996,9 +2045,13 @@ export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
           resolveAbortedEndWait(worker, false);
           if (worker.utterance) {
             worker.utterance.drainingExit = true;
+            if (activeWorkerUtterance === worker.utterance && activeStopTimer !== null) {
+              clearTimeout(activeStopTimer);
+              activeStopTimer = null;
+            }
           }
         },
-        onFinalize: ({ reason, code, signal, error }) => {
+        onFinalize: (info) => {
           worker.monitorFinalized = true;
           const utt = worker.utterance;
           if (utt) {
@@ -2006,21 +2059,13 @@ export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
             if (activeWorkerUtterance === utt) {
               activeWorkerUtterance = null;
             }
-            if (!wasStoppingBeforeExit) {
-              if (reason === 'error' && error) {
-                emitWorkerUtteranceEvent(utt, {
-                  type: 'error',
-                  code: 'helper_spawn_failed',
-                  message: error.message,
-                });
-              } else if (reason === 'completed' && ((code !== null && code !== 0) || signal !== null)) {
-                const message = worker.stderrBuffer.trim();
-                emitWorkerUtteranceEvent(utt, {
-                  type: 'error',
-                  code: 'helper_exited',
-                  ...(message ? { message } : {}),
-                });
-              }
+            const failure = resolveChildMonitorFailureEvent(
+              info,
+              worker.stderrBuffer.trim(),
+              !wasStoppingBeforeExit,
+            );
+            if (failure) {
+              emitWorkerUtteranceEvent(utt, failure);
             }
             emitWorkerUtteranceEvent(utt, { type: 'end' });
             resolveUtteranceWaiters(utt);
@@ -2278,7 +2323,12 @@ export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
         ?? (mlxWorker && mlxWorker.utterance === utt ? mlxWorker : null);
       if (options?.abort) {
         activeWorkerUtterance = null;
-        detachAndAbortWorker(worker, utt);
+        if (worker?.state === 'stopping') {
+          worker.utterance = null;
+          worker.monitor?.abort();
+        } else {
+          detachAndAbortWorker(worker, utt);
+        }
         resolveUtteranceWaiters(utt);
         emitWorkerUtteranceEvent(utt, { type: 'end' });
         emitRemoteProviderInfoChanged();
@@ -2320,18 +2370,23 @@ export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
           resolveStop();
         };
         utt.waitersForEnd.push(done);
-        activeStopTimer = setTimeout(() => {
-          if (activeWorkerUtterance === utt) {
-            activeWorkerUtterance = null;
-          }
-          if (worker.utterance === utt) {
-            detachAndAbortWorker(worker, utt);
-          }
-          emitWorkerUtteranceEvent(utt, { type: 'end' });
-          resolveUtteranceWaiters(utt);
-          emitRemoteProviderInfoChanged();
-          done();
-        }, QWEN_LOCAL_FINALIZE_TIMEOUT_MS);
+        if (!utt.drainingExit && !worker.monitor?.hasExited()) {
+          activeStopTimer = setTimeout(() => {
+            if (utt.drainingExit || worker.monitor?.hasExited()) {
+              return;
+            }
+            if (activeWorkerUtterance === utt) {
+              activeWorkerUtterance = null;
+            }
+            if (worker.utterance === utt) {
+              detachAndAbortWorker(worker, utt);
+            }
+            emitWorkerUtteranceEvent(utt, { type: 'end' });
+            resolveUtteranceWaiters(utt);
+            emitRemoteProviderInfoChanged();
+            done();
+          }, QWEN_LOCAL_FINALIZE_TIMEOUT_MS);
+        }
       });
       return;
     }
@@ -2390,25 +2445,30 @@ export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
       } else {
         child.once('exit', done);
       }
-      activeStopTimer = setTimeout(() => {
-        if (childMonitor) {
-          childMonitor.finalizeTimeout();
-        } else if (activeChild === child) {
-          activeChild = null;
-          activeChildIsMlx = false;
-          activeChildSource = undefined;
-          activeChildOnEvent = undefined;
-          activeChildMonitor = null;
-          if (childSource === 'global') {
-            childOnEvent?.({ type: 'end' });
-          } else {
-            notifyVoiceEvent({ type: 'end' });
+      if (!childMonitor?.hasExited()) {
+        activeStopTimer = setTimeout(() => {
+          if (childMonitor?.hasExited()) {
+            return;
           }
-          emitRemoteProviderInfoChanged();
-        }
-        try { child.kill('SIGTERM'); } catch { /* ignore */ }
-        done();
-      }, stopTimeoutMs);
+          if (childMonitor) {
+            childMonitor.finalizeTimeout();
+          } else if (activeChild === child) {
+            activeChild = null;
+            activeChildIsMlx = false;
+            activeChildSource = undefined;
+            activeChildOnEvent = undefined;
+            activeChildMonitor = null;
+            if (childSource === 'global') {
+              childOnEvent?.({ type: 'end' });
+            } else {
+              notifyVoiceEvent({ type: 'end' });
+            }
+            emitRemoteProviderInfoChanged();
+          }
+          try { child.kill('SIGTERM'); } catch { /* ignore */ }
+          done();
+        }, stopTimeoutMs);
+      }
     });
   };
 
@@ -2791,11 +2851,19 @@ export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
       },
       onExitObserved: (code, signal) => {
         appendVoiceLog(`helper exit code=${code ?? 'null'} signal=${signal ?? 'null'}`);
+        if (activeChild === child && activeStopTimer !== null) {
+          clearTimeout(activeStopTimer);
+          activeStopTimer = null;
+        }
       },
       onErrorObserved: (err) => {
         appendVoiceLog(`helper spawn_error: ${err.message}`);
+        if (activeChild === child && activeStopTimer !== null) {
+          clearTimeout(activeStopTimer);
+          activeStopTimer = null;
+        }
       },
-      onFinalize: ({ reason, code, signal, error }) => {
+      onFinalize: (info) => {
         if (activeChild === child) {
           activeChild = null;
           activeChildIsMlx = false;
@@ -2804,18 +2872,11 @@ export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
           activeChildMonitor = null;
           emitRemoteProviderInfoChanged();
         }
-        if (reason === 'error' && error) {
-          emitSafe({ type: 'error', code: 'helper_spawn_failed', message: error.message });
+        const failure = resolveChildMonitorFailureEvent(info, stderrBuffer.trim(), true);
+        if (failure) {
+          emitSafe(failure);
           emitSafe({ type: 'end' });
-        } else if (reason === 'completed') {
-          if ((code !== null && code !== 0) || signal !== null) {
-            const message = stderrBuffer.trim();
-            emitSafe({
-              type: 'error',
-              code: 'helper_exited',
-              ...(message ? { message } : {}),
-            });
-          }
+        } else if (info.reason === 'completed') {
           emitSafe({ type: 'end' });
         } else if (!endEmitted) {
           endEmitted = true;
