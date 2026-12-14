@@ -802,4 +802,222 @@ describe('SessionIdentityTabs in shared sessions without pre-known projectKey', 
     await new Promise((resolve) => setTimeout(resolve, 15));
     expect((view.getByLabelText('session-identity-content') as HTMLTextAreaElement).value).toBe('Fast pair prompt');
   });
+
+  it('locks manually loaded pair task key against concurrent CHANGED events and saves to the selected task', async () => {
+    const handlers = new Set<(msg: ServerMessage) => void>();
+    const mockWs = {
+      onMessage: (fn: (msg: ServerMessage) => void) => {
+        handlers.add(fn);
+        return () => { handlers.delete(fn); };
+      },
+    } as unknown as WsClient;
+    const emitChanged = (payload: Omit<SessionIdentityChangedMessage, 'type'>) => {
+      const msg: SessionIdentityChangedMessage = { type: SESSION_IDENTITY_WS.CHANGED, ...payload };
+      for (const fn of handlers) fn(msg);
+    };
+
+    const selectedResolvers: Array<(v: unknown) => void> = [];
+    const pairRequestKeys: string[] = [];
+
+    vi.mocked(fetchSessionIdentityProfile).mockImplementation(async (scope, key) => {
+      if (scope === 'pair') {
+        pairRequestKeys.push(key);
+        if (key === 'tsk_selected') {
+          return await new Promise((resolve) => { selectedResolvers.push(resolve as (v: unknown) => void); }) as never;
+        }
+        return {
+          scope: 'pair',
+          scopeKey: 'tsk_default',
+          content: 'Default pair content',
+          revision: 1,
+          updatedAt: 1,
+        } as never;
+      }
+      return null;
+    });
+    vi.mocked(saveSessionIdentityProfile).mockImplementation(async (input) => ({
+      scope: input.scope,
+      scopeKey: input.scopeKey,
+      content: input.content,
+      contentHash: 'h-pair-save',
+      revision: 3,
+      updatedAt: 30,
+      source: 'web',
+    } as never));
+
+    const view = render(h(SessionIdentityTabs, {
+      serverId: 'srv',
+      sessionName: 'deck_imcodes_brain',
+      ws: mockWs,
+    }));
+
+    fireEvent.click(view.getByText('session.identityScope_pair'));
+    await waitFor(() => {
+      expect(view.getByText('tsk_default')).toBeTruthy();
+      expect((view.getByLabelText('session-identity-content') as HTMLTextAreaElement).value).toBe('Default pair content');
+    });
+
+    // Switch Task -> load tsk_selected (pending)
+    fireEvent.click(view.getByText('session.identityPairSwitchTask'));
+    pairRequestKeys.length = 0;
+
+    // While detached with no loading target yet, CHANGED for tsk_default must NOT snap back
+    emitChanged({ scope: 'pair', scopeKey: 'tsk_default', updatedAt: 5, source: 'mcp' });
+    expect(pairRequestKeys).toEqual([]);
+
+    fireEvent.input(view.getByLabelText('session-identity-pair-task-id'), { target: { value: 'tsk_selected' } });
+    fireEvent.click(view.getByText('session.identityPairLoadTask'));
+    await waitFor(() => expect(selectedResolvers.length).toBe(1));
+    expect(pairRequestKeys).toEqual(['tsk_selected']);
+
+    // Unrelated tsk_default and tsk_other CHANGED events must be ignored while tsk_selected is loading
+    emitChanged({ scope: 'pair', scopeKey: 'tsk_default', updatedAt: 6, source: 'mcp' });
+    emitChanged({ scope: 'pair', scopeKey: 'tsk_other', updatedAt: 7, source: 'mcp' });
+    expect(pairRequestKeys).toEqual(['tsk_selected']);
+
+    // CHANGED for tsk_selected must re-fetch ONLY tsk_selected (never '' / tsk_default)
+    emitChanged({ scope: 'pair', scopeKey: 'tsk_selected', updatedAt: 8, source: 'mcp' });
+    await waitFor(() => expect(selectedResolvers.length).toBe(2));
+    expect(pairRequestKeys).toEqual(['tsk_selected', 'tsk_selected']);
+
+    // Resolve stale req1 and fresh req2 -> displays tsk_selected updated content and saves to tsk_selected
+    selectedResolvers[0]!({ scope: 'pair', scopeKey: 'tsk_selected', content: 'Selected v1', revision: 1, updatedAt: 1 });
+    selectedResolvers[1]!({ scope: 'pair', scopeKey: 'tsk_selected', content: 'Selected v2 live', revision: 2, updatedAt: 8 });
+    await waitFor(() => {
+      expect(view.getByText('tsk_selected')).toBeTruthy();
+      expect((view.getByLabelText('session-identity-content') as HTMLTextAreaElement).value).toBe('Selected v2 live');
+    });
+
+    fireEvent.input(view.getByLabelText('session-identity-content') as HTMLTextAreaElement, { target: { value: 'Edited selected task' } });
+    fireEvent.click(view.getByText('session.identityApply'));
+    await waitFor(() => {
+      expect(saveSessionIdentityProfile).toHaveBeenCalledWith(
+        expect.objectContaining({ scope: 'pair', scopeKey: 'tsk_selected', content: 'Edited selected task' }),
+        expect.objectContaining({ serverId: 'srv' }),
+      );
+    });
+  });
+
+  it('does not let background local project recheck (focus or timer) cancel an explicit forced Refresh', async () => {
+    vi.useFakeTimers();
+
+    const tmpResolvers: Array<(v: unknown) => void> = [];
+    let holdTmpFetch = false;
+
+    vi.mocked(fetchSessionIdentityProfile).mockImplementation(async (scope) => {
+      if (scope === 'project') {
+        if (holdTmpFetch) {
+          return await new Promise((resolve) => { tmpResolvers.push(resolve as (v: unknown) => void); }) as never;
+        }
+        return {
+          scope: 'project',
+          scopeKey: 'tmp',
+          content: 'local1',
+          revision: 1,
+          updatedAt: 1,
+          canonicalProject: false,
+        } as never;
+      }
+      return null;
+    });
+
+    const view = render(h(SessionIdentityTabs, {
+      serverId: 'srv',
+      sessionName: 'deck_tmp_brain',
+    }));
+
+    fireEvent.click(view.getByText('session.identityScope_project'));
+    await vi.waitFor(() => {
+      expect((view.getByLabelText('session-identity-content') as HTMLTextAreaElement).value).toBe('local1');
+    });
+
+    // Make draft dirty and let periodic background poll detect remote local2
+    fireEvent.input(view.getByLabelText('session-identity-content') as HTMLTextAreaElement, { target: { value: 'local draft' } });
+    vi.mocked(fetchSessionIdentityProfile).mockImplementation(async (scope) => {
+      if (scope === 'project') {
+        if (holdTmpFetch) {
+          return await new Promise((resolve) => { tmpResolvers.push(resolve as (v: unknown) => void); }) as never;
+        }
+        return {
+          scope: 'project',
+          scopeKey: 'tmp',
+          content: 'local2',
+          revision: 2,
+          updatedAt: 2,
+          canonicalProject: false,
+        } as never;
+      }
+      return null;
+    });
+
+    await vi.advanceTimersByTimeAsync(LOCAL_PROJECT_RECHECK_INTERVAL_MS);
+    await vi.waitFor(() => {
+      expect(view.getByText('session.identityRemoteRefreshAction')).toBeTruthy();
+    });
+
+    // User clicks Refresh (suspended), then focus + 5s timer fire while Refresh is in-flight
+    holdTmpFetch = true;
+    fireEvent.click(view.getByText('session.identityRemoteRefreshAction'));
+    await vi.waitFor(() => expect(tmpResolvers.length).toBe(1));
+
+    window.dispatchEvent(new Event('focus'));
+    await vi.advanceTimersByTimeAsync(LOCAL_PROJECT_RECHECK_INTERVAL_MS);
+    // Background recheck must have skipped instead of spawning a second GET that cancels explicit Refresh!
+    expect(tmpResolvers.length).toBe(1);
+
+    // Resolve explicit Refresh -> updates to local2 and clears banner
+    tmpResolvers.shift()!({
+      scope: 'project',
+      scopeKey: 'tmp',
+      content: 'local2',
+      revision: 2,
+      updatedAt: 2,
+      canonicalProject: false,
+    });
+    await vi.waitFor(() => {
+      expect((view.getByLabelText('session-identity-content') as HTMLTextAreaElement).value).toBe('local2');
+      expect(view.queryByText('session.identityRemoteUpdatedNotice')).toBeNull();
+    });
+
+    // Also verify if user keeps typing AFTER clicking Refresh while focus fires, later typing stays protected
+    fireEvent.input(view.getByLabelText('session-identity-content') as HTMLTextAreaElement, { target: { value: 'dirty again' } });
+    vi.mocked(fetchSessionIdentityProfile).mockImplementation(async (scope) => {
+      if (scope === 'project') {
+        if (holdTmpFetch) {
+          return await new Promise((resolve) => { tmpResolvers.push(resolve as (v: unknown) => void); }) as never;
+        }
+        return {
+          scope: 'project',
+          scopeKey: 'tmp',
+          content: 'local3',
+          revision: 3,
+          updatedAt: 3,
+          canonicalProject: false,
+        } as never;
+      }
+      return null;
+    });
+    holdTmpFetch = false;
+    await vi.advanceTimersByTimeAsync(LOCAL_PROJECT_RECHECK_INTERVAL_MS);
+    await vi.waitFor(() => expect(view.getByText('session.identityRemoteRefreshAction')).toBeTruthy());
+
+    holdTmpFetch = true;
+    fireEvent.click(view.getByText('session.identityRemoteRefreshAction'));
+    await vi.waitFor(() => expect(tmpResolvers.length).toBe(1));
+    window.dispatchEvent(new Event('focus'));
+    expect(tmpResolvers.length).toBe(1);
+
+    fireEvent.input(view.getByLabelText('session-identity-content') as HTMLTextAreaElement, { target: { value: 'typed during refresh' } });
+    tmpResolvers.shift()!({
+      scope: 'project',
+      scopeKey: 'tmp',
+      content: 'local3',
+      revision: 3,
+      updatedAt: 3,
+      canonicalProject: false,
+    });
+    await vi.advanceTimersByTimeAsync(15);
+    expect((view.getByLabelText('session-identity-content') as HTMLTextAreaElement).value).toBe('typed during refresh');
+    expect(view.getByText('session.identityRemoteUpdatedNotice')).toBeTruthy();
+  });
 });
