@@ -1439,6 +1439,12 @@ describe('GlobalTaskModeView smart summaries', () => {
       await waitFor(() => {
         expect(screen.getByTestId('task-mode-live-overview').textContent).toBe('Latest 3-5');
       });
+      // Drain any dirty-coalesced follow-up overview triggered by AI 4 & AI 5 before Part B
+      if (pendingOverviews.length > 1) {
+        await act(async () => {
+          pendingOverviews[pendingOverviews.length - 1]!.resolve({ summary: 'Latest 3-5 final', summarized: true });
+        });
+      }
 
       // Part B: delayed Pro unlock mounts overview slot, pushing edge card tsk_slot_2 out of viewport BEFORE IO callback
       mode = 'pro-slot';

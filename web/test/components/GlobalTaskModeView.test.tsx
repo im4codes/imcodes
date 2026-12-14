@@ -5613,17 +5613,21 @@ describe('GlobalTaskModeView', () => {
     resetNativeProTaskSummaryCacheForTesting();
   });
 
-  it('never aborts in-flight card #1 when other cards update rapidly, and commits same-card mid-flight summary before refreshing latest content', async () => {
+  it('never aborts in-flight card #1 when other cards update rapidly, commits same-card mid-flight summary, and triggers live overview immediately while C2 is hung', async () => {
     resetNativeProTaskSummaryCacheForTesting();
     const callOrder: string[] = [];
     const resolvers = new Map<string, (v: { summary?: string; summarized?: boolean }) => void>();
+    const overviewSnapshots: Array<Array<{ taskId?: string; rawText?: string }>> = [];
     const summarizeTaskSummary = vi.fn(({ taskId, rawText }: { taskId: string; rawText: string }) => {
       callOrder.push(`${taskId}:${rawText}`);
       return new Promise<{ summary?: string; summarized?: boolean }>((resolve) => {
         resolvers.set(`${taskId}:${rawText}`, resolve);
       });
     });
-    const summarizeLiveOverview = vi.fn(async () => ({ summary: 'Overview ok', summarized: true }));
+    const summarizeLiveOverview = vi.fn(async ({ items }: { items: Array<{ taskId?: string; rawText?: string }> }) => {
+      overviewSnapshots.push(items.map((i) => ({ taskId: i.taskId, rawText: i.rawText })));
+      return { summary: `Overview (${items.find((i) => i.taskId === 'tsk_c1')?.rawText ?? ''})`, summarized: true };
+    });
 
     vi.stubGlobal('Capacitor', {
       isNativePlatform: () => true,
@@ -5687,13 +5691,18 @@ describe('GlobalTaskModeView', () => {
 
     expect(callOrder).toEqual(['tsk_c1:C1 Step 1']);
 
+    // Resolving C1 Step 1 while C1 already moved to Step 2 and C2 is still hung MUST immediately display AI C1 Step 1 AND trigger overview with AI C1 Step 1!
     await act(async () => {
       resolvers.get('tsk_c1:C1 Step 1')!({ summary: 'AI C1 Step 1', summarized: true });
     });
     await waitFor(() => {
       expect(document.querySelector('[data-testid="task-mode-card-tsk_c1"] .global-task-live-summary')?.textContent).toBe('AI C1 Step 1');
       expect(resolvers.has('tsk_c2:C2 Step 4')).toBe(true);
+      expect(overviewSnapshots.length).toBeGreaterThanOrEqual(1);
+      expect(screen.getByTestId('task-mode-live-overview').textContent).toBe('Overview (AI C1 Step 1)');
     });
+    expect(overviewSnapshots[0]!.find((i) => i.taskId === 'tsk_c1')?.rawText).toBe('AI C1 Step 1');
+
     await act(async () => {
       resolvers.get('tsk_c2:C2 Step 4')!({ summary: 'AI C2 Step 4', summarized: true });
     });
@@ -5707,6 +5716,7 @@ describe('GlobalTaskModeView', () => {
     });
     await waitFor(() => {
       expect(document.querySelector('[data-testid="task-mode-card-tsk_c1"] .global-task-live-summary')?.textContent).toBe('AI C1 Step 2');
+      expect(screen.getByTestId('task-mode-live-overview').textContent).toBe('Overview (AI C1 Step 2)');
     });
 
     expect(callOrder).toEqual([
@@ -5971,6 +5981,351 @@ describe('GlobalTaskModeView', () => {
     expect(workingOverviewItem.rawText).toContain('P0×2');
     expect(workingOverviewItem.rawText).toContain('Cache write lacks mutex guard');
     expect(workingOverviewItem.rawText).toContain('AI:tsk_p0_fail:Adding mutex around cache write');
+
+    // Case B: blockingCount-only (missing counts.p0) + paused task with unresolved REWORK both keep P0/blocking cause & wait reason!
+    overviewCaptured.length = 0;
+    await act(async () => {
+      globalTaskModeStore.setState({
+        tasks: [
+          {
+            serverId: 'srv-1',
+            serverName: 'M3',
+            serverOnline: true,
+            projectName: 'imcodes',
+            brainSession: 'deck_blk_only',
+            brainLabel: 'Main',
+            taskId: 'tsk_blk_only',
+            title: 'Blocking count only',
+            status: 'rework',
+            flags: [],
+            round: 1,
+            checklist: { total: 1, implemented: 1, audited: 0 },
+            lastAudit: {
+              verb: 'REWORK',
+              round: 1,
+              counts: {} as unknown as { p0: number; p1: number; p2: number; p3: number; p4: number },
+              blocking: ['P0'],
+              blockingCount: 2,
+              findingsCount: 2,
+              summary: 'Token validation skipped',
+            },
+            createdAt: 100,
+            updatedAt: 700,
+            isTerminal: false,
+            needsAttention: true,
+          },
+          {
+            serverId: 'srv-1',
+            serverName: 'M3',
+            serverOnline: true,
+            projectName: 'imcodes',
+            brainSession: 'deck_paused_rw',
+            brainLabel: 'Main',
+            taskId: 'tsk_paused_rework',
+            title: 'Paused rework',
+            status: 'paused',
+            flags: [],
+            round: 1,
+            checklist: { total: 1, implemented: 1, audited: 0 },
+            scheduling: { manual: true, note: 'Waiting on GPU' },
+            lastAudit: {
+              verb: 'REWORK',
+              round: 1,
+              counts: { p0: 1, p1: 0, p2: 0, p3: 0, p4: 0 },
+              blocking: ['P0'],
+              blockingCount: 1,
+              findingsCount: 1,
+              summary: 'Race on shared buffer',
+            },
+            createdAt: 100,
+            updatedAt: 650,
+            isTerminal: false,
+            needsAttention: true,
+          },
+        ],
+      });
+    });
+
+    await waitFor(() => {
+      expect(overviewCaptured.length).toBeGreaterThanOrEqual(1);
+      const latest = overviewCaptured.at(-1)!;
+      const pausedItem = latest.find((i) => i.taskId === 'tsk_paused_rework');
+      expect(pausedItem?.rawText).toContain('AI:tsk_paused_rework:Race on shared buffer');
+    });
+    const latestBoth = overviewCaptured.at(-1)!;
+    const blkOnlyItem = latestBoth.find((i) => i.taskId === 'tsk_blk_only')!;
+    expect(blkOnlyItem.detail).toContain('P0-blocking×2');
+    expect(blkOnlyItem.detail).not.toContain('P0×2');
+    expect(blkOnlyItem.detail).toContain('Token validation skipped');
+    expect(blkOnlyItem.rawText).toContain('P0-blocking×2');
+    expect(blkOnlyItem.rawText).toContain('AI:tsk_blk_only:Token validation skipped');
+
+    const pausedRwItem = latestBoth.find((i) => i.taskId === 'tsk_paused_rework')!;
+    expect(pausedRwItem.detail).toContain('P0×1');
+    expect(pausedRwItem.detail).toContain('Race on shared buffer');
+    expect(pausedRwItem.detail).toContain('Paused · Waiting on GPU');
+    expect(pausedRwItem.rawText).toContain('P0×1');
+    expect(pausedRwItem.rawText).toContain('AI:tsk_paused_rework:Race on shared buffer');
+    expect(pausedRwItem.rawText).toContain('Paused · Waiting on GPU');
+
+    view.unmount();
+    resetNativeProTaskSummaryCacheForTesting();
+  });
+
+  it('never starts a second native overview past 8s timeout while the first native overview hangs, coalescing pending updates behind it', async () => {
+    vi.useFakeTimers();
+    resetNativeProTaskSummaryCacheForTesting();
+    let inFlightTotal = 0;
+    let maxInFlightTotal = 0;
+    const cardResolvers = new Map<string, (v: { summary?: string; summarized?: boolean }) => void>();
+    const overviewResolvers: Array<{ items: Array<{ taskId?: string; rawText?: string }>; resolve: (v: { summary?: string; summarized?: boolean }) => void }> = [];
+
+    const summarizeTaskSummary = vi.fn(({ taskId }: { taskId: string }) => {
+      inFlightTotal += 1;
+      maxInFlightTotal = Math.max(maxInFlightTotal, inFlightTotal);
+      return new Promise<{ summary?: string; summarized?: boolean }>((resolve) => {
+        cardResolvers.set(taskId, (v) => {
+          inFlightTotal -= 1;
+          resolve(v);
+        });
+      });
+    });
+    const summarizeLiveOverview = vi.fn(({ items }: { items: Array<{ taskId?: string; rawText?: string }> }) => {
+      inFlightTotal += 1;
+      maxInFlightTotal = Math.max(maxInFlightTotal, inFlightTotal);
+      return new Promise<{ summary?: string; summarized?: boolean }>((resolve) => {
+        overviewResolvers.push({
+          items,
+          resolve: (v) => {
+            inFlightTotal -= 1;
+            resolve(v);
+          },
+        });
+      });
+    });
+
+    vi.stubGlobal('Capacitor', {
+      isNativePlatform: () => true,
+      Plugins: {
+        ImcodesPro: {
+          summarizeTaskSummary,
+          summarizeLiveOverview,
+          getProStatus: vi.fn(async () => ({ unlocked: true, verified: true, isTrialEligible: false })),
+        },
+      },
+    });
+
+    const { GlobalTaskModeView } = await import('../../src/components/GlobalTaskModeView.js');
+    const makeTask = (taskId: string, updatedAt: number, liveSummary: string) => ({
+      serverId: 'srv-1',
+      serverName: 'M3',
+      serverOnline: true,
+      projectName: 'imcodes',
+      brainSession: `deck_${taskId}`,
+      brainLabel: taskId,
+      taskId,
+      title: `Task ${taskId}`,
+      status: 'working',
+      flags: [] as string[],
+      round: 1,
+      checklist: { total: 1, implemented: 0, audited: 0 },
+      liveSummary,
+      createdAt: 100,
+      updatedAt,
+      isTerminal: false,
+      needsAttention: false,
+    });
+
+    globalTaskModeStore.setState({
+      loading: false,
+      connected: true,
+      connecting: false,
+      servers: [{ id: 'srv-1', name: 'M3', online: true }],
+      brains: [],
+      tasks: [
+        makeTask('tsk_ov_a', 900, 'Step A'),
+      ],
+    });
+
+    const view = render(<GlobalTaskModeView onExit={vi.fn()} onJumpToSession={vi.fn()} proUnlocked />);
+    await vi.advanceTimersByTimeAsync(20);
+    expect(cardResolvers.has('tsk_ov_a')).toBe(true);
+
+    // Finish A -> Overview #1 starts natively and hangs past 8s UI timeout!
+    cardResolvers.get('tsk_ov_a')!({ summary: 'AI A', summarized: true });
+    await vi.advanceTimersByTimeAsync(20);
+    expect(overviewResolvers).toHaveLength(1);
+
+    await vi.advanceTimersByTimeAsync(8_100);
+    expect(overviewResolvers).toHaveLength(1);
+
+    // While Overview #1 STILL hangs natively (>8s), add B, C, D and complete B and D (keeping C in-flight briefly, then finishing all):
+    // NO second native overview may start before Overview #1 settles, and maxTotal <= 2!
+    await act(async () => {
+      globalTaskModeStore.setState({
+        tasks: [
+          makeTask('tsk_ov_a', 900, 'Step A'),
+          makeTask('tsk_ov_b', 800, 'Step B'),
+          makeTask('tsk_ov_c', 700, 'Step C'),
+          makeTask('tsk_ov_d', 600, 'Step D'),
+        ],
+      });
+    });
+    await vi.advanceTimersByTimeAsync(20);
+    expect(cardResolvers.has('tsk_ov_b')).toBe(true);
+
+    cardResolvers.get('tsk_ov_b')!({ summary: 'AI B', summarized: true });
+    await vi.advanceTimersByTimeAsync(20);
+    expect(cardResolvers.has('tsk_ov_c')).toBe(true);
+    expect(overviewResolvers).toHaveLength(1);
+    expect(maxInFlightTotal).toBeLessThanOrEqual(2);
+
+    // Finish C -> D starts and finishes while Overview #1 still hangs -> queued overview coalesces without invoking a 2nd native overview yet!
+    cardResolvers.get('tsk_ov_c')!({ summary: 'AI C', summarized: true });
+    await vi.advanceTimersByTimeAsync(20);
+    expect(cardResolvers.has('tsk_ov_d')).toBe(true);
+    cardResolvers.get('tsk_ov_d')!({ summary: 'AI D', summarized: true });
+    await vi.advanceTimersByTimeAsync(20);
+    expect(overviewResolvers).toHaveLength(1);
+    expect(maxInFlightTotal).toBeLessThanOrEqual(2);
+
+    // Once hung Overview #1 finally settles -> only ONE coalesced Overview #2 starts with ALL latest AI summaries (A, B, C, D)!
+    overviewResolvers[0]! .resolve({ summary: 'Late unused overview', summarized: true });
+    await vi.advanceTimersByTimeAsync(20);
+    expect(overviewResolvers).toHaveLength(2);
+    expect(overviewResolvers[1]!.items.map((i) => i.rawText)).toEqual(['AI A', 'AI B', 'AI C', 'AI D']);
+
+    overviewResolvers[1]!.resolve({ summary: 'Coalesced overview ready', summarized: true });
+    await vi.advanceTimersByTimeAsync(20);
+    expect(screen.getByTestId('task-mode-live-overview').textContent).toBe('Coalesced overview ready');
+    expect(maxInFlightTotal).toBeLessThanOrEqual(2);
+
+    view.unmount();
+    resetNativeProTaskSummaryCacheForTesting();
+  });
+
+  it('clears retained card slot summaries when activeTasks drops to zero so terminal cards never inherit old working summaries', async () => {
+    resetNativeProTaskSummaryCacheForTesting();
+    const cardResolvers = new Map<string, (v: { summary?: string; summarized?: boolean }) => void>();
+    const summarizeTaskSummary = vi.fn(({ taskId, rawText }: { taskId: string; rawText: string }) => (
+      new Promise<{ summary?: string; summarized?: boolean }>((resolve) => {
+        cardResolvers.set(`${taskId}:${rawText}`, resolve);
+      })
+    ));
+    const summarizeLiveOverview = vi.fn(async () => ({ summary: 'Active overview', summarized: true }));
+
+    vi.stubGlobal('Capacitor', {
+      isNativePlatform: () => true,
+      Plugins: {
+        ImcodesPro: {
+          summarizeTaskSummary,
+          summarizeLiveOverview,
+          getProStatus: vi.fn(async () => ({ unlocked: true, verified: true, isTrialEligible: false })),
+        },
+      },
+    });
+
+    const { GlobalTaskModeView } = await import('../../src/components/GlobalTaskModeView.js');
+    globalTaskModeStore.setState({
+      loading: false,
+      connected: true,
+      connecting: false,
+      servers: [{ id: 'srv-1', name: 'M3', online: true }],
+      brains: [],
+      tasks: [
+        {
+          serverId: 'srv-1',
+          serverName: 'M3',
+          serverOnline: true,
+          projectName: 'imcodes',
+          brainSession: 'deck_term_clr',
+          brainLabel: 'Main',
+          taskId: 'tsk_last_act',
+          title: 'Last active task',
+          status: 'working',
+          flags: [],
+          round: 1,
+          checklist: { total: 1, implemented: 0, audited: 0 },
+          liveSummary: 'Working phase raw text',
+          lastAudit: {
+            verb: 'REWORK',
+            round: 1,
+            counts: { p0: 1, p1: 0, p2: 0, p3: 0, p4: 0 },
+            blocking: ['P0'],
+            blockingCount: 1,
+            findingsCount: 1,
+            summary: 'Round 1 rework failure',
+          },
+          createdAt: 100,
+          updatedAt: 500,
+          isTerminal: false,
+          needsAttention: false,
+        },
+      ],
+    });
+
+    const view = render(<GlobalTaskModeView onExit={vi.fn()} onJumpToSession={vi.fn()} proUnlocked />);
+    await waitFor(() => expect(cardResolvers.has('tsk_last_act:Round 1 rework failure')).toBe(true));
+    await act(async () => {
+      cardResolvers.get('tsk_last_act:Round 1 rework failure')!({ summary: 'AI Working-Phase Audit R1', summarized: true });
+    });
+    await waitFor(() => expect(cardResolvers.has('tsk_last_act:Working phase raw text')).toBe(true));
+    await act(async () => {
+      cardResolvers.get('tsk_last_act:Working phase raw text')!({ summary: 'AI Working-Phase Live', summarized: true });
+    });
+    await waitFor(() => {
+      expect(document.querySelector('[data-testid="task-mode-card-tsk_last_act"] .global-task-audit-strip-summary')?.textContent).toBe('AI Working-Phase Audit R1');
+    });
+
+    // Transition the last active task to terminal 'done' with Round 2 PASS while Round 2 terminal summarization hangs!
+    await act(async () => {
+      globalTaskModeStore.setState({
+        tasks: [
+          {
+            serverId: 'srv-1',
+            serverName: 'M3',
+            serverOnline: true,
+            projectName: 'imcodes',
+            brainSession: 'deck_term_clr',
+            brainLabel: 'Main',
+            taskId: 'tsk_last_act',
+            title: 'Last active task',
+            status: 'done',
+            flags: [],
+            round: 2,
+            checklist: { total: 1, implemented: 1, audited: 1 },
+            lastAudit: {
+              verb: 'PASS',
+              round: 2,
+              counts: { p0: 0, p1: 0, p2: 0, p3: 0, p4: 0 },
+              blocking: ['P0'],
+              blockingCount: 0,
+              findingsCount: 0,
+              summary: 'Round 2 PASS HEAD abcdef123456 clean; Final done summary',
+            },
+            createdAt: 100,
+            updatedAt: 600,
+            isTerminal: true,
+            needsAttention: false,
+          },
+        ],
+      });
+    });
+
+    // While terminal summary hangs, finished card MUST NOT show old working-phase retained summary ('AI Working-Phase Audit R1')!
+    await waitFor(() => expect(cardResolvers.has('tsk_last_act:Round 2 PASS HEAD abcdef123456 clean; Final done summary')).toBe(true));
+    const finishedStrip = document.querySelector('[data-testid="task-mode-card-tsk_last_act"] .global-task-audit-strip-summary');
+    expect(finishedStrip?.textContent).not.toBe('AI Working-Phase Audit R1');
+    expect(finishedStrip?.textContent).toBe('Final done summary');
+    expect(screen.queryByTestId('task-mode-live-overview')).toBeNull();
+
+    // Exact terminal AI summary still renders normally once settled
+    await act(async () => {
+      cardResolvers.get('tsk_last_act:Round 2 PASS HEAD abcdef123456 clean; Final done summary')!({ summary: 'AI Final Done R2', summarized: true });
+    });
+    await waitFor(() => {
+      expect(document.querySelector('[data-testid="task-mode-card-tsk_last_act"] .global-task-audit-strip-summary')?.textContent).toBe('AI Final Done R2');
+    });
 
     view.unmount();
     resetNativeProTaskSummaryCacheForTesting();

@@ -506,7 +506,9 @@ export type NativeProSummaryPriority = 'high' | 'low';
 export interface NativeProTaskSummaryCallOptions {
   signal?: AbortSignal;
   shouldStart?: () => boolean;
-  /** Share Task Mode's strict 1-in-flight serial slot pool across card and overview calls. */
+  /** Optional hook invoked right before native execution starts after acquiring a slot. */
+  onStart?: () => void;
+  /** Share Task Mode's strict 1-in-flight serial slot pool across card calls. */
   serial?: boolean;
   /** Scheduling priority inside the wait queue ('high' jumps ahead of queued 'low' items; default 'high'). */
   priority?: NativeProSummaryPriority;
@@ -516,6 +518,8 @@ export interface NativeProTaskSummaryCallOptions {
 
 export interface NativeProLiveOverviewCallOptions extends NativeProTaskSummaryCallOptions {
   maxSummaryCharacters?: number;
+  /** Use Task Mode's dedicated 1-in-flight serial slot pool for Live Overview (independent of card pool). */
+  serialOverview?: boolean;
 }
 
 interface TaskSummaryWaiter {
@@ -577,6 +581,7 @@ function createTaskSummaryScope(plugin: NativeProPluginContract | null = null): 
 let taskSummaryScope: TaskSummaryScope = createTaskSummaryScope(null);
 let liveOverviewScope: TaskSummaryScope = createTaskSummaryScope(null);
 let taskModeSerialPool: TaskSummarySlotPool = createSlotPool(null, 1);
+let taskModeOverviewSerialPool: TaskSummarySlotPool = createSlotPool(null, 1);
 const taskSummaryCacheListeners = new Set<() => void>();
 const taskSummaryResetHooks = new Set<() => void>();
 
@@ -648,6 +653,7 @@ function clearTaskSummaryState(): void {
   taskSummaryScope = disposeSummaryScope(taskSummaryScope);
   liveOverviewScope = disposeSummaryScope(liveOverviewScope);
   taskModeSerialPool = disposeSlotPool(taskModeSerialPool, 1);
+  taskModeOverviewSerialPool = disposeSlotPool(taskModeOverviewSerialPool, 1);
   taskSummaryCacheListeners.clear();
   entitlementStateGeneration += 1;
   cachedProUnlockedState = { plugin: null, unlocked: null };
@@ -684,6 +690,13 @@ function ensureTaskModeSerialPool(plugin: NativeProPluginContract | null): TaskS
   taskModeSerialPool = disposeSlotPool(taskModeSerialPool, 1);
   taskModeSerialPool.plugin = plugin;
   return taskModeSerialPool;
+}
+
+function ensureTaskModeOverviewSerialPool(plugin: NativeProPluginContract | null): TaskSummarySlotPool {
+  if (plugin === taskModeOverviewSerialPool.plugin) return taskModeOverviewSerialPool;
+  taskModeOverviewSerialPool = disposeSlotPool(taskModeOverviewSerialPool, 1);
+  taskModeOverviewSerialPool.plugin = plugin;
+  return taskModeOverviewSerialPool;
 }
 
 function releaseTaskSummarySlot(pool: TaskSummarySlotPool): void {
@@ -890,7 +903,9 @@ async function runCachedNativeProSummary(
   const waitForSlotUntilAborted = options?.waitForSlotUntilAborted === true && Boolean(options?.signal);
   const slotPool: TaskSummarySlotPool = options?.serial
     ? ensureTaskModeSerialPool(scope.plugin)
-    : scope;
+    : (options as NativeProLiveOverviewCallOptions | undefined)?.serialOverview
+      ? ensureTaskModeOverviewSerialPool(scope.plugin)
+      : scope;
 
   const promise = (async (): Promise<NativeProTaskSummaryResult> => {
     let slotOutcome: SlotAcquireOutcome;
@@ -920,6 +935,11 @@ async function runCachedNativeProSummary(
     }
 
     scope.nativeInFlight.add(key);
+    try {
+      options?.onStart?.();
+    } catch {
+      // Isolate lifecycle hook errors.
+    }
     let rawCallPromise: Promise<{ summary?: string; summarized?: boolean } | null | undefined>;
     try {
       rawCallPromise = Promise.resolve(invokeNative());
