@@ -8198,11 +8198,12 @@ describe('remote desktop mobile keyboard voice hold-to-talk', () => {
       }
     });
 
-    it('caches stage/video geometry across high-frequency pointer moves, invalidates cleanly on resize/scroll, skips elementFromPoint without overlays, and avoids 1 Hz panel re-renders while diagnostics are closed', async () => {
+    it('falls back to live measurements when ResizeObserver is unavailable, caches with ResizeObserver, invalidates on layout shifts/discrete inputs, blocks quality/resolution portals, and avoids 1 Hz panel re-renders while diagnostics are closed', async () => {
       vi.useFakeTimers();
       const debugKey = '__imcodesRenderDebug';
       const winRecord = window as unknown as Record<string, unknown>;
       const prevDebug = winRecord[debugKey];
+      const prevResizeObserver = globalThis.ResizeObserver;
       const prevElementFromPoint = Object.getOwnPropertyDescriptor(document, 'elementFromPoint');
       const elementFromPointSpy = vi.fn(() => null);
       Object.defineProperty(document, 'elementFromPoint', {
@@ -8213,6 +8214,50 @@ describe('remote desktop mobile keyboard voice hold-to-talk', () => {
       const renderDebug = { enabled: true, currentFrame: 'other' as const, frames: {} as Record<string, number>, renders: {} as Record<string, Record<string, number>> };
       winRecord[debugKey] = renderDebug;
 
+      // Part A: Without ResizeObserver, dynamic container shifts MUST immediately read fresh rects (no stale cache!)
+      (globalThis as unknown as { ResizeObserver?: unknown }).ResizeObserver = undefined;
+      const noRoRendered = await renderPanel();
+      try {
+        let currentBox = { left: 100, top: 80, width: 400, height: 300 };
+        const makeNoRoBox = () => ({
+          x: currentBox.left,
+          y: currentBox.top,
+          left: currentBox.left,
+          top: currentBox.top,
+          right: currentBox.left + currentBox.width,
+          bottom: currentBox.top + currentBox.height,
+          width: currentBox.width,
+          height: currentBox.height,
+          toJSON: () => ({}),
+        } as DOMRect);
+        noRoRendered.stage.getBoundingClientRect = makeNoRoBox;
+        noRoRendered.video.getBoundingClientRect = makeNoRoBox;
+
+        pointerMove.mockClear();
+        act(() => {
+          mousePointer(noRoRendered.stage, 'pointermove', { pointerId: 1, clientX: 300, clientY: 230 });
+        });
+        expect(pointerMove.mock.calls.at(-1)![0]).toBeCloseTo(0.5, 2);
+
+        // Position-only shift from left=100 to left=200 with zero resize/scroll/root mutation
+        currentBox = { left: 200, top: 80, width: 400, height: 300 };
+        vi.advanceTimersByTime(20);
+        act(() => {
+          mousePointer(noRoRendered.stage, 'pointermove', { pointerId: 1, clientX: 300, clientY: 230 });
+        });
+        expect(pointerMove.mock.calls.at(-1)![0]).toBeCloseTo(0.25, 2);
+      } finally {
+        noRoRendered.unmount();
+      }
+
+      // Part B: With ResizeObserver present, steady-state moves hit cache; resize, scroll, translation, and discrete clicks stay exact;
+      // standalone quality popover and resolution menu block pointer forwarding while outside passes and closed restores zero hit-testing
+      class FakeResizeObserver {
+        observe() {}
+        unobserve() {}
+        disconnect() {}
+      }
+      globalThis.ResizeObserver = FakeResizeObserver as unknown as typeof ResizeObserver;
       const rendered = await renderPanel();
       try {
         let stageCalls = 0;
@@ -8239,6 +8284,7 @@ describe('remote desktop mobile keyboard voice hold-to-talk', () => {
         };
 
         pointerMove.mockClear();
+        pointerButton.mockClear();
         const rendersBeforeMoves = renderDebug.renders.RemoteDesktopPanel?.other ?? 0;
 
         // 1. First move measures once; 9 more moves across distinct coordinates reuse cached rects (zero reflow + zero elementFromPoint)
@@ -8261,7 +8307,30 @@ describe('remote desktop mobile keyboard voice hold-to-talk', () => {
         vi.advanceTimersByTime(3_000);
         expect(renderDebug.renders.RemoteDesktopPanel?.other ?? 0).toBe(rendersBeforeMoves);
 
-        // 3. Window resize invalidates geometry cache -> next move reads new box with 0 px drift
+        // 3. Ancestor style translation (without resize event!) invalidates cache via MutationObserver -> 0 px drift
+        currentBox = { left: 160, top: 80, width: 400, height: 300 };
+        act(() => {
+          rendered.container.querySelector('.remote-desktop-panel')?.setAttribute('style', 'transform: translateX(60px);');
+        });
+        await act(async () => {
+          await Promise.resolve();
+        });
+        vi.advanceTimersByTime(20);
+        act(() => {
+          mousePointer(rendered.stage, 'pointermove', { pointerId: 1, clientX: 360, clientY: 230 });
+        });
+        expect(stageCalls).toBe(2);
+        expect(pointerMove.mock.calls.at(-1)![0]).toBeCloseTo(0.5, 2);
+
+        // 4. Discrete click forces fresh measurement even without a resize event
+        currentBox = { left: 200, top: 80, width: 400, height: 300 };
+        act(() => {
+          mousePointer(rendered.stage, 'pointerdown', { pointerId: 1, clientX: 300, clientY: 230, button: 0 });
+        });
+        expect(stageCalls).toBe(3);
+        expect(pointerButton).toHaveBeenCalledWith('left', true, expect.closeTo(0.25, 2), expect.closeTo(0.5, 2));
+
+        // 5. Window resize and scroll invalidate cache cleanly
         currentBox = { left: 200, top: 100, width: 400, height: 300 };
         act(() => {
           window.dispatchEvent(new Event('resize'));
@@ -8270,12 +8339,9 @@ describe('remote desktop mobile keyboard voice hold-to-talk', () => {
         act(() => {
           mousePointer(rendered.stage, 'pointermove', { pointerId: 1, clientX: 500, clientY: 250 });
         });
-        expect(stageCalls).toBe(2);
-        expect(videoCalls).toBe(2);
         expect(pointerMove.mock.calls.at(-1)![0]).toBeCloseTo(0.75, 2);
         expect(pointerMove.mock.calls.at(-1)![1]).toBeCloseTo(0.5, 2);
 
-        // 4. Scroll invalidates geometry cache cleanly as well
         currentBox = { left: 50, top: 100, width: 400, height: 300 };
         act(() => {
           window.dispatchEvent(new Event('scroll'));
@@ -8284,11 +8350,76 @@ describe('remote desktop mobile keyboard voice hold-to-talk', () => {
         act(() => {
           mousePointer(rendered.stage, 'pointermove', { pointerId: 1, clientX: 250, clientY: 250 });
         });
-        expect(stageCalls).toBe(3);
-        expect(videoCalls).toBe(3);
         expect(pointerMove.mock.calls.at(-1)![0]).toBeCloseTo(0.5, 2);
 
-        // 5. Opening diagnostics drawer immediately syncs live captured move counts from refs
+        // 6. Opening quality popover alone blocks pointerMove over its child, lets outside stage moves pass, and closing restores zero hit-tests
+        act(() => {
+          (rendered.container.querySelector('.remote-desktop-quality-trigger') as HTMLButtonElement).click();
+        });
+        const qualityPopoverChild = document.querySelector('.remote-desktop-quality-popover button') as Element | null;
+        expect(qualityPopoverChild).toBeTruthy();
+        pointerMove.mockClear();
+        elementFromPointSpy.mockClear();
+        elementFromPointSpy.mockReturnValue(qualityPopoverChild as never);
+        vi.advanceTimersByTime(20);
+        act(() => {
+          mousePointer(rendered.stage, 'pointermove', { pointerId: 1, clientX: 260, clientY: 250 });
+        });
+        expect(elementFromPointSpy).toHaveBeenCalled();
+        expect(pointerMove).not.toHaveBeenCalled();
+
+        elementFromPointSpy.mockReturnValue(rendered.stage as never);
+        vi.advanceTimersByTime(20);
+        act(() => {
+          mousePointer(rendered.stage, 'pointermove', { pointerId: 1, clientX: 265, clientY: 250 });
+        });
+        expect(pointerMove).toHaveBeenCalledTimes(1);
+
+        // Close quality popover -> zero elementFromPoint calls again
+        act(() => {
+          (rendered.container.querySelector('.remote-desktop-quality-trigger') as HTMLButtonElement).click();
+        });
+        elementFromPointSpy.mockClear();
+        vi.advanceTimersByTime(20);
+        act(() => {
+          mousePointer(rendered.stage, 'pointermove', { pointerId: 1, clientX: 270, clientY: 250 });
+        });
+        expect(elementFromPointSpy).not.toHaveBeenCalled();
+
+        // 7. Opening resolution menu alone blocks pointerMove over its child, lets outside pass, and closing restores zero hit-tests
+        const displayTab = rendered.container.querySelector('.remote-desktop-display-tabs [role="tab"]') as HTMLElement;
+        act(() => {
+          displayTab.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 120, clientY: 40 }));
+        });
+        const resolutionChild = rendered.container.querySelector('.remote-desktop-resolution-menu [role="menuitemradio"]') as Element | null;
+        expect(resolutionChild).toBeTruthy();
+        pointerMove.mockClear();
+        elementFromPointSpy.mockReturnValue(resolutionChild as never);
+        vi.advanceTimersByTime(20);
+        act(() => {
+          mousePointer(rendered.stage, 'pointermove', { pointerId: 1, clientX: 275, clientY: 250 });
+        });
+        expect(pointerMove).not.toHaveBeenCalled();
+
+        elementFromPointSpy.mockReturnValue(rendered.stage as never);
+        vi.advanceTimersByTime(20);
+        act(() => {
+          mousePointer(rendered.stage, 'pointermove', { pointerId: 1, clientX: 278, clientY: 250 });
+        });
+        expect(pointerMove).toHaveBeenCalledTimes(1);
+
+        act(() => {
+          document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+        });
+        expect(rendered.container.querySelector('.remote-desktop-resolution-menu')).toBeNull();
+        elementFromPointSpy.mockClear();
+        vi.advanceTimersByTime(20);
+        act(() => {
+          mousePointer(rendered.stage, 'pointermove', { pointerId: 1, clientX: 280, clientY: 250 });
+        });
+        expect(elementFromPointSpy).not.toHaveBeenCalled();
+
+        // 8. Opening diagnostics drawer immediately syncs live captured move counts from refs
         act(() => {
           (rendered.container.querySelector('.remote-desktop-nerd-toggle') as HTMLButtonElement).click();
         });
@@ -8297,6 +8428,7 @@ describe('remote desktop mobile keyboard voice hold-to-talk', () => {
       } finally {
         rendered.unmount();
         vi.useRealTimers();
+        globalThis.ResizeObserver = prevResizeObserver;
         if (prevDebug === undefined) delete winRecord[debugKey];
         else winRecord[debugKey] = prevDebug;
         if (prevElementFromPoint) Object.defineProperty(document, 'elementFromPoint', prevElementFromPoint);

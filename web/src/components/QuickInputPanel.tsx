@@ -42,12 +42,8 @@ import {
   isSyncableQuickDataEntry,
 } from '@shared/quick-data.js';
 import { MACHINE_IDENTITY_UNAVAILABLE } from '@shared/machine-reference.js';
-import {
-  VERIFICATION_MACHINE_KINDS,
-  VERIFICATION_MACHINE_SCOPES,
-  type VerificationMachineProfile,
-  type VerificationMachineScope,
-} from '@shared/verification-machine.js';
+import { VERIFICATION_MACHINE_KINDS, VERIFICATION_MACHINE_SCOPES, type VerificationMachineProfile, type VerificationMachineScope } from '@shared/verification-machine.js';
+import { REMOTE_DESKTOP_POINTER_OVERLAY_CLASS } from '../remote-desktop-pointer-overlay.js';
 import { listVerificationMachines, setVerificationMachine } from '../api/verification-machines.js';
 
 export interface QuickData {
@@ -3183,12 +3179,12 @@ export function QuickInputPanel({
   const panel = (
     <>
       <div
-        class="qp-backdrop"
+        class={`qp-backdrop ${REMOTE_DESKTOP_POINTER_OVERLAY_CLASS}`}
         style={portalZIndex === undefined ? undefined : { zIndex: portalZIndex - 1 }}
         onClick={onClose}
       />
       <div
-        class="qp"
+        class={`qp ${REMOTE_DESKTOP_POINTER_OVERLAY_CLASS}`}
         ref={panelRef}
         style={portalZIndex === undefined ? panelStyle : { ...panelStyle, zIndex: portalZIndex }}
         role="dialog"

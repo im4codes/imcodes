@@ -1,5 +1,6 @@
 import { useState, useRef, useEffect, useLayoutEffect, useCallback, useImperativeHandle } from 'preact/hooks';
 import { createPortal, memo, forwardRef } from 'preact/compat';
+import { REMOTE_DESKTOP_POINTER_OVERLAY_CLASS } from '../remote-desktop-pointer-overlay.js';
 import { useTranslation } from 'react-i18next';
 import type { RemoteVoiceProviderInfo } from '@shared/remote-voice.js';
 import * as VoiceInput from './VoiceInput.js';
@@ -1587,8 +1588,8 @@ export function VoiceOverlay({
   // beneath the app chrome and hides the close button.
   return createPortal((
     <>
-    <div class="voice-overlay-backdrop" aria-hidden="true" />
-    <div class="voice-overlay" role="dialog" aria-modal="true" style={{ height: maxH }}>
+    <div class={`voice-overlay-backdrop ${REMOTE_DESKTOP_POINTER_OVERLAY_CLASS}`} aria-hidden="true" />
+    <div class={`voice-overlay ${REMOTE_DESKTOP_POINTER_OVERLAY_CLASS}`} role="dialog" aria-modal="true" style={{ height: maxH }}>
       <div class="voice-overlay-grid" />
 
       <div class="voice-overlay-header">

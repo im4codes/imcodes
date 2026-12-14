@@ -16,6 +16,7 @@ import {
   isPointOverRemoteDesktopOverlay,
   REMOTE_DESKTOP_MENUBAR_RESTORE_CLASS,
   REMOTE_DESKTOP_OVERLAY_CLASS,
+  REMOTE_DESKTOP_POINTER_OVERLAY_CLASS,
 } from '../src/remote-desktop-pointer-overlay.js';
 
 const read = (relative: string) => readFileSync(
@@ -317,6 +318,28 @@ describe('the file window does not leak pointer input into the desktop', () => {
       } finally {
         overlay.remove();
       }
+
+      // Unified interactive overlay marker covers portal dialogs, menus, and child elements cleanly
+      const menuOverlay = document.createElement('div');
+      menuOverlay.className = `remote-desktop-resolution-menu ${REMOTE_DESKTOP_POINTER_OVERLAY_CLASS}`;
+      const menuItem = document.createElement('button');
+      menuOverlay.appendChild(menuItem);
+      document.body.appendChild(menuOverlay);
+      elementFromPoint.mockClear();
+      elementFromPoint.mockReturnValue(menuItem);
+      try {
+        expect(isPointOverRemoteDesktopOverlay(50, 50)).toBe(true);
+        expect(elementFromPoint).toHaveBeenCalledTimes(1);
+        elementFromPoint.mockReturnValue(document.body);
+        expect(isPointOverRemoteDesktopOverlay(5, 5)).toBe(false);
+      } finally {
+        menuOverlay.remove();
+      }
+
+      // Once removed, zero elementFromPoint calls occur again
+      elementFromPoint.mockClear();
+      expect(isPointOverRemoteDesktopOverlay(50, 50)).toBe(false);
+      expect(elementFromPoint).not.toHaveBeenCalled();
     } finally {
       if (prevFn) Object.defineProperty(document, 'elementFromPoint', prevFn);
       else delete (document as unknown as Record<string, unknown>).elementFromPoint;

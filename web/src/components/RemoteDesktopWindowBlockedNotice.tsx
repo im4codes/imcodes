@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'preact/hooks';
 import { useTranslation } from 'react-i18next';
+import { REMOTE_DESKTOP_POINTER_OVERLAY_CLASS } from '../remote-desktop-pointer-overlay.js';
 import { subscribeRemoteDesktopWindowBlocked } from '../remote-desktop-window-notice.js';
 
 /** How long the notice stays when nobody closes it: long enough to read the advice or dismiss it. */
@@ -27,7 +28,7 @@ export function RemoteDesktopWindowBlockedNotice() {
 
   if (!visible) return null;
   return (
-    <div class="remote-desktop-window-blocked" role="alert" data-testid="remote-desktop-window-blocked">
+    <div class={`remote-desktop-window-blocked ${REMOTE_DESKTOP_POINTER_OVERLAY_CLASS}`} role="alert" data-testid="remote-desktop-window-blocked">
       <span class="remote-desktop-window-blocked-text">{t('remote_desktop.window_blocked')}</span>
       <button
         type="button"

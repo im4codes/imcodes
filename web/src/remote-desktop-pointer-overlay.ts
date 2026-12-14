@@ -23,25 +23,19 @@
  */
 export const REMOTE_DESKTOP_OVERLAY_CLASS = 'remote-desktop-file-window';
 export const REMOTE_DESKTOP_MENUBAR_RESTORE_CLASS = 'remote-desktop-menubar-restore';
+export const REMOTE_DESKTOP_POINTER_OVERLAY_CLASS = 'remote-desktop-pointer-overlay';
 
-/**
- * Is one of our overlays painted over the desktop at this point?
- *
- * `clientX/Y` are viewport pixels, which `document.elementFromPoint` accepts directly in
- * both Blink and WebKit even when CSS `zoom` is active on `document.documentElement`.
- *
- * `elementAtPoint` is injectable because jsdom has no layout engine and its
- * `elementFromPoint` always returns null -- a test could otherwise only ever
- * observe "not occluded" and would pass against a guard that never fires.
- */
+const OVERLAY_CLASSES = [
+  REMOTE_DESKTOP_POINTER_OVERLAY_CLASS,
+  REMOTE_DESKTOP_OVERLAY_CLASS,
+  REMOTE_DESKTOP_MENUBAR_RESTORE_CLASS,
+] as const;
+
 export function hasVisibleRemoteDesktopOverlay(
   doc: Pick<Document, 'getElementsByClassName'> | undefined = typeof document !== 'undefined' ? document : undefined,
 ): boolean {
   if (!doc || typeof doc.getElementsByClassName !== 'function') return true;
-  return (
-    doc.getElementsByClassName(REMOTE_DESKTOP_OVERLAY_CLASS).length > 0
-    || doc.getElementsByClassName(REMOTE_DESKTOP_MENUBAR_RESTORE_CLASS).length > 0
-  );
+  return OVERLAY_CLASSES.some((cls) => doc.getElementsByClassName(cls).length > 0);
 }
 
 export function isPointOverRemoteDesktopOverlay(
@@ -61,9 +55,6 @@ export function isPointOverRemoteDesktopOverlay(
   return Boolean(
     element
     && typeof element.closest === 'function'
-    && (
-      element.closest(`.${REMOTE_DESKTOP_OVERLAY_CLASS}`)
-      || element.closest(`.${REMOTE_DESKTOP_MENUBAR_RESTORE_CLASS}`)
-    ),
+    && OVERLAY_CLASSES.some((cls) => Boolean(element.closest(`.${cls}`))),
   );
 }

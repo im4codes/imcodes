@@ -35,6 +35,7 @@ import {
 import {
   isPointOverRemoteDesktopOverlay,
   REMOTE_DESKTOP_OVERLAY_CLASS,
+  REMOTE_DESKTOP_POINTER_OVERLAY_CLASS,
 } from '../remote-desktop-pointer-overlay.js';
 import {
   clientPointToRectSpace,
@@ -722,6 +723,7 @@ export function RemoteDesktopPanel({
   const [stageFocused, setStageFocused] = useState(false);
   const remoteDesktopCaptureSentRef = useRef(false);
   const panelRef = useRef<HTMLDivElement | null>(null);
+  const hasResizeObserverRef = useRef(false);
   const pointerGeometryCacheRef = useRef<{
     dirty: boolean;
     stageEl: HTMLDivElement | null;
@@ -752,6 +754,7 @@ export function RemoteDesktopPanel({
     const cache = pointerGeometryCacheRef.current;
     const videoReady = Boolean(video && video.videoWidth > 0 && video.videoHeight > 0);
     const cacheValid = !forceFresh
+      && hasResizeObserverRef.current
       && !cache.dirty
       && Boolean(stage)
       && cache.stageEl === stage
@@ -789,7 +792,8 @@ export function RemoteDesktopPanel({
     cache.videoWidth = video?.videoWidth ?? 0;
     cache.videoHeight = video?.videoHeight ?? 0;
     // Never latch 0x0 unlaid-out boxes before initial mount layout or test rect stubs.
-    cache.dirty = !stageRect
+    cache.dirty = !hasResizeObserverRef.current
+      || !stageRect
       || stageRect.width <= 0
       || stageRect.height <= 0
       || Boolean(videoReady && (!videoRect || videoRect.width <= 0 || videoRect.height <= 0));
@@ -1754,6 +1758,7 @@ export function RemoteDesktopPanel({
       : null;
     const stageEl = stageRef.current;
     const videoEl = videoRef.current;
+    hasResizeObserverRef.current = Boolean(observer && stageEl && videoEl);
     if (stageEl) observer?.observe(stageEl);
     if (videoEl) {
       observer?.observe(videoEl);
@@ -1761,23 +1766,41 @@ export function RemoteDesktopPanel({
       videoEl.addEventListener('loadedmetadata', invalidate);
       videoEl.addEventListener('loadeddata', invalidate);
     }
-    const rootObserver = typeof MutationObserver === 'function' && typeof document !== 'undefined'
+    const ancestorObserver = typeof MutationObserver === 'function' && typeof document !== 'undefined'
       ? new MutationObserver(invalidate)
       : null;
-    if (rootObserver && document.documentElement) {
-      rootObserver.observe(document.documentElement, {
-        attributes: true,
-        attributeFilter: ['style', 'class'],
-      });
+    if (ancestorObserver) {
+      if (document.documentElement) {
+        ancestorObserver.observe(document.documentElement, {
+          attributes: true,
+          attributeFilter: ['style', 'class'],
+        });
+      }
+      let cursor: HTMLElement | null = stageEl;
+      while (cursor && cursor !== document.documentElement) {
+        ancestorObserver.observe(cursor, {
+          attributes: true,
+          attributeFilter: ['style', 'class'],
+        });
+        cursor = cursor.parentElement;
+      }
+      if (videoEl) {
+        ancestorObserver.observe(videoEl, {
+          attributes: true,
+          attributeFilter: ['style', 'class'],
+        });
+      }
     }
     window.addEventListener('resize', refresh);
     window.addEventListener('scroll', invalidate, { capture: true, passive: true });
     window.addEventListener('pointerup', invalidate, { capture: true, passive: true });
     window.addEventListener('pointercancel', invalidate, { capture: true, passive: true });
     window.addEventListener('transitionend', invalidate, { capture: true, passive: true });
+    window.addEventListener('animationend', invalidate, { capture: true, passive: true });
     return () => {
+      hasResizeObserverRef.current = false;
       observer?.disconnect();
-      rootObserver?.disconnect();
+      ancestorObserver?.disconnect();
       if (videoEl) {
         videoEl.removeEventListener('resize', invalidate);
         videoEl.removeEventListener('loadedmetadata', invalidate);
@@ -1788,6 +1811,7 @@ export function RemoteDesktopPanel({
       window.removeEventListener('pointerup', invalidate, true);
       window.removeEventListener('pointercancel', invalidate, true);
       window.removeEventListener('transitionend', invalidate, true);
+      window.removeEventListener('animationend', invalidate, true);
     };
   }, [invalidatePointerGeometryCache, videoSurfaceKey]);
 
@@ -1800,12 +1824,17 @@ export function RemoteDesktopPanel({
     viewport.x,
     viewport.y,
     viewport.scale,
+    snapshot.displays,
     snapshot.selectedDisplayId,
     effectiveMenuBarHidden,
     nerdStatsOpen,
     filePanelOpen,
     fileDrawerMinimized,
     mediaPresented,
+    controlNotice,
+    mobileTextOpen,
+    active,
+    isSurfaceVisible,
     snapshot.mode,
     embedded,
     standalone,
@@ -2087,10 +2116,11 @@ export function RemoteDesktopPanel({
       videoRect: DOMRect | null;
       metrics: ReturnType<typeof resolveCssZoomMetrics>;
     },
+    forceFresh = false,
   ) => {
     const video = videoRef.current;
     if (!video || video.videoWidth <= 0 || video.videoHeight <= 0) return null;
-    const geometry = precomputedGeometry ?? readPointerGeometry();
+    const geometry = precomputedGeometry ?? readPointerGeometry(forceFresh);
     const rect = geometry.videoRect ?? video.getBoundingClientRect();
     const metrics = geometry.metrics;
     const rectPt = clientPointToRectSpace(clientX, clientY, metrics);
@@ -2107,11 +2137,11 @@ export function RemoteDesktopPanel({
   }, [readPointerGeometry]);
 
   const normalizedPoint = useCallback((event: PointerEvent | WheelEvent) => (
-    normalizedClientPoint(event.clientX, event.clientY)
+    normalizedClientPoint(event.clientX, event.clientY, undefined, true)
   ), [normalizedClientPoint]);
 
   const normalizedDesktopPointerPoint = useCallback((event: PointerEvent) => {
-    const point = normalizedClientPoint(event.clientX, event.clientY);
+    const point = normalizedClientPoint(event.clientX, event.clientY, undefined, true);
     if (!point) return null;
     // A mouse lands where it is pointed; only a finger needs the wide edge
     // tolerance, which on a mouse swallowed every click near a border.
@@ -2640,7 +2670,7 @@ export function RemoteDesktopPanel({
       gesture.longPressTimer = setTimeout(() => {
         const current = touchGestureRef.current;
         if (current !== gesture || current.moved || !stageRef.current || !snapshot.inputEnabled || !inputEnabledRef.current) return;
-        const geometry = readPointerGeometry();
+        const geometry = readPointerGeometry(true);
         if (!geometry.stageRect) return;
         const clientPt = stageLocalCssToClientPoint(current.start.x, current.start.y, geometry.stageRect, geometry.metrics);
         const normalized = normalizedClientPoint(clientPt.x, clientPt.y, geometry);
@@ -4196,7 +4226,7 @@ export function RemoteDesktopPanel({
             {qualityCustomOpen && qualityPopoverPosition && createPortal((
               <div
                 ref={qualityPopoverRef}
-                class="remote-desktop-quality-popover"
+                class={`remote-desktop-quality-popover ${REMOTE_DESKTOP_POINTER_OVERLAY_CLASS}`}
                 role="dialog"
                 aria-label={t('remote_desktop.quality_label')}
                 style={qualityPopoverPosition}
@@ -4445,7 +4475,7 @@ export function RemoteDesktopPanel({
           return (
             <div
               ref={displayModeMenuRef}
-              class="remote-desktop-resolution-menu"
+              class={`remote-desktop-resolution-menu ${REMOTE_DESKTOP_POINTER_OVERLAY_CLASS}`}
               role="menu"
               aria-label={t('remote_desktop.resolution_menu', { display: remoteDesktopDisplayName(t, snapshot.displays, display) })}
               style={{ left: `${displayModeMenu.x}px`, top: `${displayModeMenu.y}px` }}
@@ -4938,7 +4968,7 @@ export function RemoteDesktopPanel({
           return (
             <button
               type="button"
-              class="remote-desktop-file-badge"
+              class={`remote-desktop-file-badge ${REMOTE_DESKTOP_POINTER_OVERLAY_CLASS}`}
               aria-label={active > 0
                 ? t('remote_desktop.transfers_running', { count: active, progress })
                 : t('remote_desktop.restore_files')}

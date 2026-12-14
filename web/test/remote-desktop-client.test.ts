@@ -4994,8 +4994,41 @@ describe('remote desktop transport traffic', () => {
     animationFrames[0]!(now);
     expect(pointer.sent).toHaveLength(2);
     expect(JSON.parse(pointer.sent[1]!)).toMatchObject({ kind: REMOTE_DESKTOP_POINTER_KIND.MOVE, x: 0.35, y: 0.45 });
+    // Trailing send keeps a 1-frame coalescing window open; one quiet frame returns to idle
+    expect(animationFrames).toHaveLength(2);
+    now += 16;
+    animationFrames[1]!(now);
+    expect(animationFrames).toHaveLength(2);
 
-    // 3. Pending queued move without coords on wheel flushes MOVE before WHEEL; button WITH coords drops stale queued move
+    // 3. Continuous multi-frame 125Hz stream (+5ms / +7ms within each 16ms frame) emits at most 1 fast MOVE per frame
+    const baselineFast = pointer.sent.length;
+    const perFrameFastCounts: number[] = [];
+    for (let frame = 0; frame < 60; frame += 1) {
+      const beforeFrame = pointer.sent.length;
+      now += 5;
+      client.pointerMove(0.1 + frame * 0.01, 0.2);
+      now += 2;
+      client.pointerMove(0.15 + frame * 0.01, 0.25);
+      now += 9;
+      if (animationFrames.length > 0 && frame * 16 + 16 > 0) {
+        const lastIdx = animationFrames.length - 1;
+        // Simulate vsync rAF tick at end of each 16ms frame
+        animationFrames[lastIdx]!(now);
+      }
+      perFrameFastCounts.push(pointer.sent.length - beforeFrame);
+    }
+    // Frame 0 can emit leading + trailing (at t=5ms and t=16ms), OR trailing boundary; every subsequent frame emits <= 1
+    for (let frame = 1; frame < perFrameFastCounts.length; frame += 1) {
+      expect(perFrameFastCounts[frame]).toBeLessThanOrEqual(1);
+    }
+    expect(pointer.sent.length - baselineFast).toBeLessThanOrEqual(62);
+    // Quiet frame returns to idle without spinning further rAFs
+    const rAFCountAtStop = animationFrames.length;
+    now += 16;
+    animationFrames[rAFCountAtStop - 1]!(now);
+    expect(animationFrames).toHaveLength(rAFCountAtStop);
+
+    // 4. Pending queued move without coords on wheel flushes MOVE before WHEEL; button WITH coords drops stale queued move
     now += 16;
     client.pointerMove(0.4, 0.4); // leading
     client.pointerMove(0.5, 0.5); // queued
@@ -5011,6 +5044,67 @@ describe('remote desktop transport traffic', () => {
     now += 16;
     animationFrames.at(-1)!(now);
     expect(pointer.sent).toHaveLength(pointerCountBeforeRaf);
+
+    // 5. Swallowed rAF after two moves then stop delivers final coords via independent 40ms fallback timer
+    vi.useFakeTimers();
+    try {
+      now += 100;
+      client.pointerMove(0.22, 0.33); // idle leading at t=0
+      now += 1;
+      client.pointerMove(0.85, 0.92); // final resting move at t=1, then user stops & rAF never fires
+      const controlBeforeFallback = control.sent.length;
+      const fastBeforeFallback = pointer.sent.length;
+      now += 40;
+      vi.advanceTimersByTime(45);
+      expect(control.sent.length).toBeGreaterThan(controlBeforeFallback);
+      expect(JSON.parse(control.sent.at(-1)!)).toMatchObject({ kind: REMOTE_DESKTOP_POINTER_KIND.MOVE, x: 0.85, y: 0.92 });
+      expect(pointer.sent.length).toBeGreaterThan(fastBeforeFallback);
+      expect(JSON.parse(pointer.sent.at(-1)!)).toMatchObject({ kind: REMOTE_DESKTOP_POINTER_KIND.MOVE, x: 0.85, y: 0.92 });
+
+      // 6. Short backpressure during trailing rAF (< 40ms) retains pending coords; bufferedamountlow drains it immediately
+      now += 100;
+      client.pointerMove(0.11, 0.22); // leading + reliable mirror at t=0
+      now += 1;
+      client.pointerMove(0.77, 0.66); // queued final position
+      pointer.bufferedAmount = 1_000_000; // backpressure!
+      now += 15; // 16ms < 40ms reliable interval
+      animationFrames.at(-1)!(now);
+      expect(JSON.parse(pointer.sent.at(-1)!)).toMatchObject({ x: 0.11, y: 0.22 });
+      expect(JSON.parse(control.sent.at(-1)!)).toMatchObject({ x: 0.11, y: 0.22 });
+      // Drain backpressure -> bufferedamountlow sends retained (0.77, 0.66) without waiting or new pointerMove
+      pointer.bufferedAmount = 0;
+      now += 8;
+      pointer.dispatchEvent(new Event('bufferedamountlow'));
+      expect(JSON.parse(pointer.sent.at(-1)!)).toMatchObject({ kind: REMOTE_DESKTOP_POINTER_KIND.MOVE, x: 0.77, y: 0.66 });
+
+      // 7. Persistent backpressure across 40ms without bufferedamountlow still delivers final coords via reliable 40ms fallback
+      now += 100;
+      client.pointerMove(0.31, 0.41); // leading + reliable mirror
+      now += 1;
+      client.pointerMove(0.91, 0.81); // queued final position
+      pointer.bufferedAmount = 1_000_000;
+      now += 15;
+      animationFrames.at(-1)!(now);
+      now += 30;
+      vi.advanceTimersByTime(35);
+      expect(JSON.parse(control.sent.at(-1)!)).toMatchObject({ kind: REMOTE_DESKTOP_POINTER_KIND.MOVE, x: 0.91, y: 0.81 });
+      pointer.bufferedAmount = 0;
+
+      // 8. Losing control clears pending undelivered coords so a stale fallback timer cannot send later
+      now += 100;
+      client.pointerMove(0.44, 0.44);
+      now += 1;
+      client.pointerMove(0.99, 0.99);
+      client.setMode(REMOTE_DESKTOP_ACCESS_MODE.VIEW);
+      const fastAfterView = pointer.sent.length;
+      const controlAfterView = control.sent.length;
+      now += 50;
+      vi.advanceTimersByTime(50);
+      expect(pointer.sent).toHaveLength(fastAfterView);
+      expect(control.sent).toHaveLength(controlAfterView);
+    } finally {
+      vi.useRealTimers();
+    }
 
     client.stop(REMOTE_DESKTOP_STOP_ORIGIN.USER_CLOSE);
   });
