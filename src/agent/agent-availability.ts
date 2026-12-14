@@ -36,6 +36,8 @@ import {
   getUserClaudePtyDirs,
   getUserNpmCliDirs,
   getWindowsCursorSearchDirs,
+  getWindowsLaunchableCandidateNames,
+  joinSmart,
   KIMI_CLI_PATH_ENV,
   resolveCursorCmdLauncherPlan,
   resolveNodePackageRoot,
@@ -44,7 +46,6 @@ import {
 const CACHE_TTL_MS = 60_000;
 const DEFAULT_PER_AGENT_TIMEOUT_MS = 3_000;
 const WIN_DELIMITER = ';';
-const DEFAULT_PATHEXT = '.COM;.EXE;.BAT;.CMD';
 
 export interface AgentAvailabilityProbeDeps {
   platform: NodeJS.Platform;
@@ -160,11 +161,10 @@ function buildDefaultDeps(overrides?: Partial<AgentAvailabilityProbeDeps>): Agen
 }
 
 function getWindowsGlobalCliDirs(deps: AgentAvailabilityProbeDeps): string[] {
-  const p = pathModuleFor(deps.platform);
   const winUserNpm = deps.homeDir ? getNpmUserBinDir('win32', deps.homeDir) : null;
   return uniqueNonEmpty([
-    deps.env.APPDATA ? p.join(deps.env.APPDATA, 'npm') : undefined,
-    deps.env.USERPROFILE ? p.join(deps.env.USERPROFILE, 'AppData', 'Roaming', 'npm') : undefined,
+    deps.env.APPDATA ? joinSmart(deps.env.APPDATA, 'npm') : undefined,
+    deps.env.USERPROFILE ? joinSmart(deps.env.USERPROFILE, 'AppData', 'Roaming', 'npm') : undefined,
     winUserNpm ?? undefined,
   ]);
 }
@@ -202,21 +202,16 @@ async function resolveCommandExecutable(
   if (!trimmed) return null;
   const p = pathModuleFor(deps.platform);
   const hasSeparator = trimmed.includes('/') || trimmed.includes('\\');
-  const pathext = deps.platform === 'win32'
-    ? uniqueNonEmpty(
-        (deps.env.PATHEXT ?? DEFAULT_PATHEXT)
-          .split(WIN_DELIMITER)
-          .flatMap((ext) => [ext.toLowerCase(), ext]),
-      )
-    : [];
+  const isExplicitPath = p.isAbsolute(trimmed) || hasSeparator;
 
   const candidateNames = (baseName: string): string[] => {
     if (deps.platform !== 'win32') return [baseName];
-    const hasKnownExt = pathext.some((ext) => baseName.toLowerCase().endsWith(ext.toLowerCase()));
-    return hasKnownExt ? [baseName] : [...pathext.map((ext) => `${baseName}${ext}`), baseName];
+    return getWindowsLaunchableCandidateNames(baseName, deps.env, {
+      allowExtensionlessForExplicitPath: isExplicitPath,
+    });
   };
 
-  if (p.isAbsolute(trimmed) || hasSeparator) {
+  if (isExplicitPath) {
     for (const candidate of candidateNames(trimmed)) {
       if (await deps.isExecutableFile(candidate)) return candidate;
     }
@@ -237,7 +232,7 @@ async function resolveCommandExecutable(
   ]);
   for (const dir of searchDirs) {
     for (const fileName of candidateNames(trimmed)) {
-      const candidate = p.join(dir, fileName);
+      const candidate = joinSmart(dir, fileName);
       if (await deps.isExecutableFile(candidate)) return candidate;
     }
   }

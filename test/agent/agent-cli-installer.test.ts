@@ -1,5 +1,8 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { existsSync } from 'node:fs';
+import { chmod, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
 
 const { spawnHook } = vi.hoisted(() => ({
   spawnHook: { impl: null as ((command: string, args: readonly string[], options?: Record<string, unknown>) => unknown) | null },
@@ -24,6 +27,10 @@ import {
   type SessionInstallAgentProgressMessage,
 } from '../../shared/agent-availability.js';
 import { SESSION_AGENT_TYPES } from '../../shared/agent-types.js';
+import {
+  __resetAgentAvailabilityCacheForTests,
+  detectInstalledAgents,
+} from '../../src/agent/agent-availability.js';
 import {
   __resetAgentCliInstallerForTests,
   installAgentCli,
@@ -481,6 +488,100 @@ describe('agent-cli-installer', () => {
     } finally {
       spawnHook.impl = null;
       Object.defineProperty(process, 'platform', { value: origPlatform });
+    }
+  });
+
+  it('reports failed on Windows when npm exits 0 but .npm-global only has extensionless scripts, and succeeds once .cmd exists', async () => {
+    const { EventEmitter } = await import('node:events');
+    const origPlatform = process.platform;
+    const tempHome = await mkdtemp(path.join(tmpdir(), 'imcodes-win-install-verify-'));
+    const pathBin = path.join(tempHome, 'path-bin');
+    const npmGlobal = path.join(tempHome, '.npm-global');
+    await mkdir(pathBin, { recursive: true });
+    await mkdir(npmGlobal, { recursive: true });
+
+    spawnHook.impl = (_command, args) => {
+      const child = new EventEmitter() as any;
+      child.stdout = new EventEmitter();
+      child.stderr = new EventEmitter();
+      child.kill = vi.fn();
+      const argList = [...args];
+      queueMicrotask(() => {
+        if (argList[0] === 'prefix') {
+          child.stdout.emit('data', Buffer.from(`${path.join(tempHome, 'global-nodejs')}\n`));
+        }
+        child.emit('close', 0);
+      });
+      return child;
+    };
+
+    Object.defineProperty(process, 'platform', { value: 'win32' });
+    try {
+      const winEnv: NodeJS.ProcessEnv = {
+        PATH: pathBin,
+        PATHEXT: '.COM;.EXE;.BAT;.CMD',
+        USERPROFILE: tempHome,
+        HOME: tempHome,
+      };
+      const cases = [
+        { agentId: 'kimi-sdk', bin: 'kimi' },
+        { agentId: 'pi', bin: 'pi' },
+        { agentId: 'qwen', bin: 'qwen' },
+        { agentId: 'deepseek-harness', bin: 'dsh' },
+      ] as const;
+
+      for (const { agentId, bin } of cases) {
+        const scriptPath = path.join(npmGlobal, bin);
+        await writeFile(scriptPath, '#!/bin/sh\nexit 0\n');
+        await chmod(scriptPath, 0o755);
+
+        __resetAgentAvailabilityCacheForTests();
+        const verifyInstalled = async (targetId: typeof agentId) => {
+          const detected = await detectInstalledAgents({
+            forceRefresh: true,
+            afterInstall: true,
+            deps: {
+              platform: 'win32',
+              arch: 'x64',
+              env: winEnv,
+              homeDir: tempHome,
+              imcodesHomeDir: path.join(tempHome, '.imcodes'),
+              isProviderConnected: () => false,
+            },
+          });
+          return detected[targetId] ?? { installed: false };
+        };
+
+        const failedEvents: SessionInstallAgentProgressMessage[] = [];
+        const failed = await installAgentCli(agentId, {
+          onProgress: (msg) => failedEvents.push(msg),
+          deps: {
+            platform: 'win32',
+            homeDir: tempHome,
+            env: winEnv,
+            isPathWritable: async () => false,
+            verifyInstalled: (targetId) => verifyInstalled(targetId as typeof agentId),
+          },
+        });
+        expect(failed.status).toBe(AGENT_INSTALL_STATUS.FAILED);
+        expect(failedEvents.at(-1)?.status).toBe(AGENT_INSTALL_STATUS.FAILED);
+
+        await writeFile(path.join(npmGlobal, `${bin}.cmd`), '@echo off\r\n');
+        const passed = await installAgentCli(agentId, {
+          deps: {
+            platform: 'win32',
+            homeDir: tempHome,
+            env: winEnv,
+            isPathWritable: async () => false,
+            verifyInstalled: (targetId) => verifyInstalled(targetId as typeof agentId),
+          },
+        });
+        expect(passed.status).toBe(AGENT_INSTALL_STATUS.INSTALLED);
+      }
+    } finally {
+      spawnHook.impl = null;
+      Object.defineProperty(process, 'platform', { value: origPlatform });
+      await rm(tempHome, { recursive: true, force: true });
     }
   });
 });

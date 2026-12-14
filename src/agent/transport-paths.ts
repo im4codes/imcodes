@@ -40,7 +40,41 @@ export function canonicalizeTransportCwd(cwd?: string): string | undefined {
  *  This helper walks PATH manually and tries PATHEXT extensions FIRST so we
  *  prefer `codex.cmd` over the extensionless `codex` shim.  Returns the
  *  absolute path if found, or the original name if not. */
-const SUPPORTED_WIN_BINARY_EXTS = new Set(['.com', '.exe', '.bat', '.cmd']);
+const WIN_DELIMITER = ';';
+const DEFAULT_WINDOWS_BINARY_EXTS = ['.com', '.exe', '.bat', '.cmd'] as const;
+const SUPPORTED_WIN_BINARY_EXTS = new Set<string>(DEFAULT_WINDOWS_BINARY_EXTS);
+
+export interface WindowsLaunchableCandidateOptions {
+  /** Allow the bare input name itself as a final fallback only when the caller passed an explicit path. */
+  allowExtensionlessForExplicitPath?: boolean;
+}
+
+/** Generate Windows-launchable candidate filenames (.com/.exe/.bat/.cmd) ordered by PATHEXT.
+ *  Auto-discovery searches never match extensionless npm Unix shell shims on Windows. */
+export function getWindowsLaunchableCandidateNames(
+  baseName: string,
+  env: NodeJS.ProcessEnv = process.env,
+  opts: WindowsLaunchableCandidateOptions = {},
+): string[] {
+  const pathExtRaw = getWindowsEnvValue(env, 'PATHEXT') ?? '.COM;.EXE;.BAT;.CMD';
+  const exts = uniqueNonEmpty(
+    pathExtRaw
+      .split(WIN_DELIMITER)
+      .map((e) => e.trim())
+      .filter((e) => SUPPORTED_WIN_BINARY_EXTS.has(e.toLowerCase()))
+      .flatMap((e) => [e.toLowerCase(), e]),
+  );
+  const effectiveExts = exts.length > 0 ? exts : [...DEFAULT_WINDOWS_BINARY_EXTS];
+  const ext = path.win32.extname(baseName);
+  if (SUPPORTED_WIN_BINARY_EXTS.has(ext.toLowerCase())) {
+    return [baseName];
+  }
+  const withExts = effectiveExts.map((candidateExt) => `${baseName}${candidateExt}`);
+  if (opts.allowExtensionlessForExplicitPath) {
+    return ext ? [baseName, ...withExts] : [...withExts, baseName];
+  }
+  return withExts;
+}
 
 /** Case-insensitive Windows env lookup (prefers exact casing when both exist). */
 export function getWindowsEnvValue(env: NodeJS.ProcessEnv, key: string): string | undefined {
@@ -102,28 +136,18 @@ export function resolveBinaryOnWindows(
   // importing `delimiter` from node:path because that constant is the host
   // OS delimiter (':' on Linux), which breaks tests that fake
   // `process.platform = 'win32'` on a posix CI runner.
-  const WIN_DELIMITER = ';';
   const pathDirs = uniqueNonEmpty([
     ...(getWindowsEnvValue(env, 'PATH') ?? '').split(WIN_DELIMITER),
     ...getUserNpmCliDirs({ platform: 'win32', env }),
   ]);
-  const pathExtRaw = getWindowsEnvValue(env, 'PATHEXT') ?? '.COM;.EXE;.BAT;.CMD';
-  const exts = uniqueNonEmpty(
-    pathExtRaw
-      .split(WIN_DELIMITER)
-      .filter((e) => SUPPORTED_WIN_BINARY_EXTS.has(e.toLowerCase()))
-      .flatMap((e) => [e.toLowerCase(), e]),
-  );
-  const effectiveExts = exts.length > 0 ? exts : ['.com', '.exe', '.bat', '.cmd'];
-  const hasExt = SUPPORTED_WIN_BINARY_EXTS.has(path.extname(name).toLowerCase());
   // Only match Windows launchable binary extensions (.com/.exe/.bat/.cmd);
   // never pick up an extensionless npm Unix shell script on Windows.
-  const extsToTry = hasExt ? [''] : effectiveExts;
+  const candidateNames = getWindowsLaunchableCandidateNames(name, env);
   for (const dir of pathDirs) {
-    for (const ext of extsToTry) {
+    for (const candidateName of candidateNames) {
       // Use path.join (native) — works on both Windows runtime and tests
       // that fake `process.platform = 'win32'` on a posix host.
-      const candidate = path.join(dir, name + ext);
+      const candidate = path.join(dir, candidateName);
       if (isRegularFileSync(candidate)) return candidate;
     }
   }
@@ -224,20 +248,10 @@ function searchBinaryInDirs(
   },
 ): string | null {
   if (opts.platform === 'win32') {
-    const WIN_DELIMITER = ';';
-    const pathExtRaw = getWindowsEnvValue(opts.env, 'PATHEXT') ?? '.COM;.EXE;.BAT;.CMD';
-    const exts = uniqueNonEmpty(
-      pathExtRaw
-        .split(WIN_DELIMITER)
-        .filter((e) => SUPPORTED_WIN_BINARY_EXTS.has(e.toLowerCase()))
-        .flatMap((e) => [e.toLowerCase(), e]),
-    );
-    const effectiveExts = exts.length > 0 ? exts : ['.com', '.exe', '.bat', '.cmd'];
-    const hasExt = SUPPORTED_WIN_BINARY_EXTS.has(path.extname(name).toLowerCase());
-    const extsToTry = hasExt ? [''] : effectiveExts;
+    const candidateNames = getWindowsLaunchableCandidateNames(name, opts.env);
     for (const dir of dirs) {
-      for (const ext of extsToTry) {
-        const candidate = joinSmart(dir, name + ext);
+      for (const candidateName of candidateNames) {
+        const candidate = joinSmart(dir, candidateName);
         if (opts.isBinaryFile(candidate)) return candidate;
       }
     }
@@ -342,7 +356,7 @@ function hasPathSeparator(filePath: string): boolean {
   return filePath.includes('/') || filePath.includes('\\');
 }
 
-function joinSmart(base: string, ...segments: string[]): string {
+export function joinSmart(base: string, ...segments: string[]): string {
   if (base.includes('\\') || /^[A-Za-z]:/.test(base)) {
     return path.win32.join(base, ...segments);
   }

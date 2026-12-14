@@ -1379,4 +1379,88 @@ describe('detectInstalledAgents()', () => {
     await writeFile(diskPathKimiExe, 'MZ');
     expect(resolveKimiPathForSdk('kimi', diskEnv, 'win32')).toBe(diskPathKimiExe);
   });
+
+  it('treats extensionless Unix scripts under Windows .npm-global as uninstalled for kimi-sdk, pi, qwen, and deepseek-harness until launchable .cmd exists', async () => {
+    tempRoot = await mkdtemp(path.join(tmpdir(), 'imcodes-win-extensionless-'));
+    const diskPathBin = path.join(tempRoot, 'path-bin');
+    const diskNpmDir = path.join(tempRoot, '.npm-global');
+    await mkdir(diskPathBin, { recursive: true });
+    await mkdir(diskNpmDir, { recursive: true });
+
+    const binaries = ['kimi', 'pi', 'qwen', 'dsh'] as const;
+    for (const bin of binaries) {
+      const scriptPath = path.join(diskNpmDir, bin);
+      await writeFile(scriptPath, '#!/bin/sh\nexit 0\n');
+      await chmod(scriptPath, 0o755);
+    }
+    // Also place an unsupported PATHEXT extension (.ps1) to confirm PATHEXT filtering
+    await writeFile(path.join(diskNpmDir, 'kimi.ps1'), 'Write-Output ok\r\n');
+
+    const winEnv: NodeJS.ProcessEnv = {
+      PATH: diskPathBin,
+      PATHEXT: '.COM;.EXE;.BAT;.CMD;.PS1',
+      USERPROFILE: tempRoot,
+      HOME: tempRoot,
+    };
+
+    // 1) Extensionless Unix scripts only -> probe and launchers must reject them on Windows
+    const probeBefore = await detectInstalledAgents({
+      forceRefresh: true,
+      deps: {
+        platform: 'win32',
+        arch: 'x64',
+        env: winEnv,
+        homeDir: tempRoot,
+        imcodesHomeDir: path.join(tempRoot, '.imcodes'),
+        isProviderConnected: () => false,
+      },
+    });
+    expect(probeBefore['kimi-sdk']?.installed).toBe(false);
+    expect(probeBefore['kimi-sdk']?.installable).toBe(true);
+    expect(probeBefore['pi']?.installed).toBe(false);
+    expect(probeBefore['pi']?.installable).toBe(true);
+    expect(probeBefore['qwen']?.installed).toBe(false);
+    expect(probeBefore['qwen']?.installable).toBe(true);
+    expect(probeBefore['deepseek-harness']?.installed).toBe(false);
+    expect(probeBefore['deepseek-harness']?.installable).toBe(true);
+
+    expect(resolveKimiPathForSdk('kimi', winEnv, 'win32')).toBe('kimi');
+    expect(resolvePiBinary(winEnv, tempRoot, 'win32')).toBe('pi');
+    expect(resolveQwenBinary(winEnv, tempRoot, 'win32')).toBe('qwen');
+    expect(resolveDshBinary(winEnv, tempRoot, 'win32')).toBe('dsh');
+
+    // 2) Add .cmd wrappers alongside extensionless scripts -> probe detects installed and launchers resolve .cmd
+    for (const bin of binaries) {
+      await writeFile(path.join(diskNpmDir, `${bin}.cmd`), '@echo off\r\n');
+    }
+
+    const probeAfter = await detectInstalledAgents({
+      forceRefresh: true,
+      deps: {
+        platform: 'win32',
+        arch: 'x64',
+        env: winEnv,
+        homeDir: tempRoot,
+        imcodesHomeDir: path.join(tempRoot, '.imcodes'),
+        isProviderConnected: () => false,
+      },
+    });
+    expect(probeAfter['kimi-sdk']?.installed).toBe(true);
+    expect(probeAfter['pi']?.installed).toBe(true);
+    expect(probeAfter['qwen']?.installed).toBe(true);
+    expect(probeAfter['deepseek-harness']?.installed).toBe(true);
+
+    const kimiCmd = path.join(diskNpmDir, 'kimi.cmd');
+    const piCmd = path.join(diskNpmDir, 'pi.cmd');
+    const qwenCmd = path.join(diskNpmDir, 'qwen.cmd');
+    const dshCmd = path.join(diskNpmDir, 'dsh.cmd');
+    expect(resolveKimiPathForSdk('kimi', winEnv, 'win32')).toBe(kimiCmd);
+    expect(resolvePiBinary(winEnv, tempRoot, 'win32')).toBe(piCmd);
+    expect(resolveQwenBinary(winEnv, tempRoot, 'win32')).toBe(qwenCmd);
+    expect(resolveDshBinary(winEnv, tempRoot, 'win32')).toBe(dshCmd);
+    expect(resolveExecutableForSpawn(kimiCmd, winEnv, 'win32')).toEqual({
+      executable: kimiCmd,
+      prependArgs: [],
+    });
+  });
 });
