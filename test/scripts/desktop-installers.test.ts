@@ -3646,7 +3646,7 @@ exec "${realStatBin}" "$@"
           env: { PATH: plistSparsePath },
         },
       });
-      expect(macProbe.agents.opencode).toEqual({ installed: true });
+      expect(macProbe.agents.opencode).toEqual({ installed: true, installable: true });
     } else {
       // Case 8 (Linux): keep direct bundled Node ExecStart so both Node & POSIX upgrade probes recognize
       // imcodes.service (no environment.d / systemctl set-environment writes), while daemon home lookup discovers ~/.opencode/bin
@@ -3712,8 +3712,8 @@ exec "${realStatBin}" "$@"
           env: { PATH: `${nixAgentDir}:/usr/bin` },
         },
       });
-      expect(linuxProbe.agents.codex).toEqual({ installed: true });
-      expect(linuxProbe.agents.opencode).toEqual({ installed: true });
+      expect(linuxProbe.agents.codex).toEqual({ installed: true, installable: true });
+      expect(linuxProbe.agents.opencode).toEqual({ installed: true, installable: true });
     }
     },
     60_000,
@@ -3768,7 +3768,7 @@ exec "${realStatBin}" "$@"
         isExecutableFile: async (p) => p.toLowerCase() === expectedWinOc.toLowerCase(),
       },
     });
-    expect(winProbe.agents.opencode).toEqual({ installed: true });
+    expect(winProbe.agents.opencode).toEqual({ installed: true, installable: true });
   });
 
   it.skipIf(process.platform !== 'win32')(
