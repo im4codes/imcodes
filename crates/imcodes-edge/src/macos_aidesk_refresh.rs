@@ -1312,10 +1312,11 @@ mod macos_real {
                 let install_root = Path::new(MACOS_AIDESK_RESPONSIBLE_APP_PATH)
                     .parent()
                     .unwrap_or_else(|| Path::new("/Library/Application Support/aidesk"));
-                crate::computer_use::install_macos_aidesk_app_from_archive(
+                crate::computer_use::install_macos_aidesk_app_from_archive_when_idle(
                     &archive_path,
                     &digest,
                     install_root,
+                    Some(self.bridge.as_ref()),
                 )
                 .await?;
                 *self.installed_archive_key.lock().await = Some(key);
@@ -1953,6 +1954,7 @@ mod tests {
         stage_calls: AtomicUsize,
         ensure_calls: AtomicUsize,
         activate_during_stage: AtomicBool,
+        activate_during_ensure: AtomicBool,
         stage_creates_pending: AtomicBool,
         pending_staged: AtomicBool,
         promote_installed_on_ensure: StdMutex<Option<String>>,
@@ -1987,6 +1989,7 @@ mod tests {
                 stage_calls: AtomicUsize::new(0),
                 ensure_calls: AtomicUsize::new(0),
                 activate_during_stage: AtomicBool::new(false),
+                activate_during_ensure: AtomicBool::new(false),
                 stage_creates_pending: AtomicBool::new(false),
                 pending_staged: AtomicBool::new(false),
                 promote_installed_on_ensure: StdMutex::new(None),
@@ -2054,6 +2057,10 @@ mod tests {
                 if let Some(tx) = tx {
                     let _ = tx.send(true);
                     tokio::task::yield_now().await;
+                }
+                if self.activate_during_ensure.swap(false, Ordering::AcqRel) {
+                    self.active_connections.store(1, Ordering::Release);
+                    return Err("active_session_deferred".to_string());
                 }
                 if self.ensure_installed_result.is_ok() {
                     if let Some(next_ver) = self.promote_installed_on_ensure.lock().unwrap().take() {
@@ -2691,12 +2698,135 @@ mod tests {
         assert_eq!(*mid_busy.terminated_pids.lock().unwrap(), vec![515]);
         assert_eq!(mid_busy.launched_count.load(Ordering::Acquire), 1);
 
-        // 3. ensure_installed returning active_session_deferred defers cleanly without onboarding/kill
+        // 3. ensure_installed unpacking races with incoming active session before publish ->
+        // preserves pending archive, does not change installed version, defers ActiveSession,
+        // then installs & restarts once idle returns.
+        let unpack_race = MockRefreshHooks::new(Some("100"), Some("100"));
+        unpack_race.pending_staged.store(true, Ordering::Release);
+        unpack_race.activate_during_ensure.store(true, Ordering::Release);
+        *unpack_race.promote_installed_on_ensure.lock().unwrap() = Some("200".to_string());
+        let res4 = refresh_macos_aidesk_app_with(&unpack_race, None).await;
+        assert_eq!(res4.outcome, AideskAppRefreshReason::ActiveSession);
+        assert!(unpack_race.pending_staged.load(Ordering::Acquire));
+        assert_eq!(unpack_race.installed_version.lock().unwrap().as_deref(), Some("100"));
+        assert_eq!(unpack_race.consumed_count.load(Ordering::Acquire), 0);
+        assert!(unpack_race.terminated_pids.lock().unwrap().is_empty());
+
+        unpack_race.active_connections.store(0, Ordering::Release);
+        let res5 = refresh_macos_aidesk_app_with(&unpack_race, None).await;
+        assert_eq!(res5.outcome, AideskAppRefreshReason::Restarted);
+        assert_eq!(
+            res5.decision,
+            AideskAppRefreshDecision::Restart {
+                pid: 515,
+                from: "100".to_string(),
+                to: "200".to_string(),
+            }
+        );
+        assert!(!unpack_race.pending_staged.load(Ordering::Acquire));
+        assert_eq!(unpack_race.launched_count.load(Ordering::Acquire), 1);
+
+        // 4. ensure_installed returning active_session_deferred defers cleanly without onboarding/kill
         let mut ensure_busy = MockRefreshHooks::new(Some("200"), Some("100"));
         ensure_busy.ensure_installed_result = Err("active_session_deferred".to_string());
-        let res4 = refresh_macos_aidesk_app_with(&ensure_busy, None).await;
-        assert_eq!(res4.outcome, AideskAppRefreshReason::ActiveSession);
+        let res6 = refresh_macos_aidesk_app_with(&ensure_busy, None).await;
+        assert_eq!(res6.outcome, AideskAppRefreshReason::ActiveSession);
         assert_eq!(ensure_busy.consumed_count.load(Ordering::Acquire), 0);
         assert!(ensure_busy.terminated_pids.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn publish_extracted_app_defers_via_real_bridge_when_busy_after_unpack_then_publishes_idle() {
+        let dir = temp_test_dir("publish-idle-gate");
+        let state_dir = dir.join("state");
+        let cred_dir = dir.join("cred");
+        let install_root = dir.join("aidesk");
+        let extract_root = dir.join("extract");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        std::fs::create_dir_all(&cred_dir).unwrap();
+        std::fs::create_dir_all(&install_root).unwrap();
+        std::fs::create_dir_all(&extract_root).unwrap();
+
+        let app_name = crate::computer_use::MACOS_AIDESK_APP_NAME;
+        let dest_app = install_root.join(app_name);
+        std::fs::create_dir_all(&dest_app).unwrap();
+        std::fs::write(dest_app.join("version.txt"), b"v1-running").unwrap();
+        let digest_path = install_root.join(crate::computer_use::OCU_SOURCE_DIGEST_FILENAME);
+        let old_sha = "1".repeat(64);
+        let new_sha = "2".repeat(64);
+        crate::computer_use::write_sha256_marker(&digest_path, &old_sha).unwrap();
+
+        // Simulate unpack completing outside lock into extract_root
+        let extracted_app = extract_root.join(app_name);
+        std::fs::create_dir_all(&extracted_app).unwrap();
+        std::fs::write(extracted_app.join("version.txt"), b"v2-upgraded").unwrap();
+
+        let cfg = EdgeConfig {
+            credential_path: cred_dir.join("credential.json"),
+            state_dir,
+            binary_path: None,
+            log_level: "info".into(),
+            headless: true,
+        };
+        let cred = Arc::new(tokio::sync::Mutex::new(
+            crate::enrollment::ControlledNodeCredential {
+                version: 2,
+                server_id: "srv_pub".into(),
+                server_url: "https://example.test".into(),
+                node_id: Some("1234567890".into()),
+                token: "tok-pub".into(),
+                install_id: "inst".into(),
+                abi_profile: "edge".into(),
+                node_role: "controlled".into(),
+                ref_name: None,
+                display_name: None,
+                enrolled_at: None,
+                bound_user: None,
+                claim_state: None,
+            },
+        ));
+        let real_bridge = crate::remote_desktop::bridge::EdgeRemoteDesktopBridge::new(cfg, cred);
+        let bridge_trait: Arc<dyn RemoteDesktopBridge> = Arc::new(real_bridge.clone());
+
+        // Session enters prepare/active right after unpack finishes, before publish swap runs!
+        real_bridge.set_prepare_count_for_test("sess-mid-unpack", 1);
+        let busy_res = crate::computer_use::publish_extracted_app_when_idle(
+            &extracted_app,
+            app_name,
+            &install_root,
+            &digest_path,
+            &new_sha,
+            Some(bridge_trait.as_ref()),
+            |_dest| true,
+        )
+        .await;
+        assert_eq!(busy_res, Err("active_session_deferred".to_string()));
+        assert_eq!(std::fs::read(dest_app.join("version.txt")).unwrap(), b"v1-running");
+        assert!(extracted_app.exists(), "staged extracted tree kept intact while busy");
+        assert_eq!(
+            crate::computer_use::read_sha256_marker(&digest_path).as_deref(),
+            Some(old_sha.as_str())
+        );
+
+        // Once session disconnects/clears prepare reservation, retry publishes atomically
+        real_bridge.set_prepare_count_for_test("sess-mid-unpack", 0);
+        let idle_res = crate::computer_use::publish_extracted_app_when_idle(
+            &extracted_app,
+            app_name,
+            &install_root,
+            &digest_path,
+            &new_sha,
+            Some(bridge_trait.as_ref()),
+            |dest| dest.join("version.txt").is_file(),
+        )
+        .await;
+        assert_eq!(idle_res, Ok(dest_app.clone()));
+        assert_eq!(std::fs::read(dest_app.join("version.txt")).unwrap(), b"v2-upgraded");
+        assert_eq!(
+            crate::computer_use::read_sha256_marker(&digest_path).as_deref(),
+            Some(new_sha.as_str())
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

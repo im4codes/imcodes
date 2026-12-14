@@ -1,4 +1,5 @@
 use crate::enrollment::ControlledNodeCredential;
+use crate::extension::{RemoteDesktopBridge, TryRunIdleError};
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine as _;
 use futures_util::{SinkExt, StreamExt};
@@ -6004,11 +6005,92 @@ fn validate_extracted_app_tree(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+pub(crate) async fn publish_extracted_app_when_idle<F>(
+    extracted_app: &Path,
+    app_name: &str,
+    install_root: &Path,
+    digest_path: &Path,
+    archive_sha256: &str,
+    bridge: Option<&dyn RemoteDesktopBridge>,
+    verify_published: F,
+) -> Result<PathBuf, String>
+where
+    F: FnOnce(&Path) -> bool + Send + 'static,
+{
+    let dest_app = install_root.join(app_name);
+    let backup_app = install_root.join(format!("{app_name}.{}.old", Uuid::new_v4()));
+    let extracted_owned = extracted_app.to_path_buf();
+    let dest_owned = dest_app.clone();
+    let backup_owned = backup_app.clone();
+    let digest_owned = digest_path.to_path_buf();
+    let sha_owned = archive_sha256.to_string();
+
+    let do_publish = move || -> Result<(), String> {
+        let mut moved_existing = false;
+        if std::fs::symlink_metadata(&dest_owned).is_ok() {
+            std::fs::rename(&dest_owned, &backup_owned)
+                .map_err(|e| format!("computer_use_backup_rename:{e}"))?;
+            moved_existing = true;
+        }
+        if let Err(e) = std::fs::rename(&extracted_owned, &dest_owned) {
+            if moved_existing {
+                let _ = std::fs::rename(&backup_owned, &dest_owned);
+            }
+            return Err(format!("computer_use_publish_rename:{e}"));
+        }
+        if !verify_published(&dest_owned) {
+            let _ = std::fs::remove_dir_all(&dest_owned);
+            if moved_existing {
+                let _ = std::fs::rename(&backup_owned, &dest_owned);
+            }
+            return Err("computer_use_app_untrusted_signature".to_string());
+        }
+        let _ = std::fs::remove_dir_all(&backup_owned);
+        write_sha256_marker(&digest_owned, &sha_owned)?;
+        Ok(())
+    };
+
+    if let Some(b) = bridge {
+        match b
+            .try_run_when_idle_sync(Box::new(move || {
+                do_publish().map_err(TryRunIdleError::ActionFailed)
+            }))
+            .await
+        {
+            Ok(()) => Ok(dest_app),
+            Err(TryRunIdleError::ActiveSession | TryRunIdleError::Cancelled) => {
+                Err("active_session_deferred".to_string())
+            }
+            Err(TryRunIdleError::ActionFailed(e)) => Err(e),
+        }
+    } else {
+        do_publish()?;
+        Ok(dest_app)
+    }
+}
+
 #[cfg(target_os = "macos")]
 pub(crate) async fn install_macos_aidesk_app_from_archive(
     archive_path: &Path,
     archive_sha256: &str,
     install_root: &Path,
+) -> Result<PathBuf, String> {
+    install_macos_aidesk_app_from_archive_when_idle(
+        archive_path,
+        archive_sha256,
+        install_root,
+        None,
+    )
+    .await
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) async fn install_macos_aidesk_app_from_archive_when_idle(
+    archive_path: &Path,
+    archive_sha256: &str,
+    install_root: &Path,
+    bridge: Option<&dyn RemoteDesktopBridge>,
 ) -> Result<PathBuf, String> {
     let rel = current_darwin_release();
     let digest_path = install_root.join(OCU_SOURCE_DIGEST_FILENAME);
@@ -6100,38 +6182,28 @@ pub(crate) async fn install_macos_aidesk_app_from_archive(
             return Err("computer_use_app_untrusted_signature".to_string());
         }
 
-        let dest_app = install_root.join(app_name);
-        let backup_app = install_root.join(format!("{app_name}.{}.old", Uuid::new_v4()));
-        let mut moved_existing = false;
-        if std::fs::symlink_metadata(&dest_app).is_ok() {
-            std::fs::rename(&dest_app, &backup_app)
-                .map_err(|e| format!("computer_use_backup_rename:{e}"))?;
-            moved_existing = true;
-        }
-        if let Err(e) = std::fs::rename(&extracted_app, &dest_app) {
-            if moved_existing {
-                let _ = std::fs::rename(&backup_app, &dest_app);
-            }
-            return Err(format!("computer_use_publish_rename:{e}"));
-        }
-        let dest_exe = dest_app
-            .join("Contents")
-            .join("MacOS")
-            .join(if app_name == MACOS_AIDESK_APP_NAME {
-                MACOS_AIDESK_EXECUTABLE
-            } else {
-                MACOS_COMPUTER_USE_EXECUTABLE
-            });
-        if verify_macos_candidate(&dest_exe, rel.as_deref()).is_none() {
-            let _ = std::fs::remove_dir_all(&dest_app);
-            if moved_existing {
-                let _ = std::fs::rename(&backup_app, &dest_app);
-            }
-            return Err("computer_use_app_untrusted_signature".to_string());
-        }
-        let _ = std::fs::remove_dir_all(&backup_app);
-        write_sha256_marker(&digest_path, archive_sha256)?;
-        Ok(dest_app)
+        let app_name_owned = app_name.to_string();
+        let rel_owned = rel.clone();
+        publish_extracted_app_when_idle(
+            &extracted_app,
+            &app_name,
+            install_root,
+            &digest_path,
+            archive_sha256,
+            bridge,
+            move |dest| {
+                let dest_exe = dest
+                    .join("Contents")
+                    .join("MacOS")
+                    .join(if app_name_owned == MACOS_AIDESK_APP_NAME {
+                        MACOS_AIDESK_EXECUTABLE
+                    } else {
+                        MACOS_COMPUTER_USE_EXECUTABLE
+                    });
+                verify_macos_candidate(&dest_exe, rel_owned.as_deref()).is_some()
+            },
+        )
+        .await
     }
     .await;
 

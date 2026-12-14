@@ -336,6 +336,16 @@ impl EdgeRemoteDesktopBridge {
         self.inner.core.lock().await
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_prepare_count_for_test(&self, session_id: &str, count: usize) {
+        let mut fence = self.inner.fence.lock().unwrap();
+        if count == 0 {
+            fence.prepare_counts.remove(session_id);
+        } else {
+            fence.prepare_counts.insert(session_id.to_string(), count);
+        }
+    }
+
     pub fn new(cfg: EdgeConfig, cred: Arc<Mutex<ControlledNodeCredential>>) -> Self {
         let feature_enabled = is_remote_desktop_feature_enabled();
         let override_exe = std::env::var("IMCODES_REMOTE_DESKTOP_WORKER_EXE")
