@@ -62,7 +62,9 @@ import {
   selectLiveQueueEntries,
   type TransportQueueReducerState,
 } from '@shared/transport-queue-reducer.js';
-import { reduceTimelineActivity } from '@shared/session-activity-types.js';
+import { isWorkingSessionState, reduceTimelineActivity } from '@shared/session-activity-types.js';
+import { getActiveThinkingTs, getTailSessionStateInfo } from '../thinking-utils.js';
+import { hasActiveTimelineTurn } from '../timeline-running.js';
 import type { QueueEvent, QueueProjectionEntry, QueueSnapshot } from '@shared/transport-queue-types.js';
 import {
   TIMELINE_SNAPSHOT_STORAGE_PREFIX,
@@ -255,6 +257,15 @@ interface VerifiedTimelineCursor {
 const verifiedCursorByCacheKey = new Map<string, VerifiedTimelineCursor>();
 const unverifiedLiveEventIdsByCacheKey = new Map<string, Set<string>>();
 const MAX_UNVERIFIED_LIVE_IDS = 1000;
+const LIVE_GAP_CATCHUP_DEBOUNCE_MS = 400;
+const LIVE_GAP_CATCHUP_COOLDOWN_MS = 1_500;
+const STALE_IDLE_SELF_HEAL_COOLDOWN_MS = 3_000;
+interface LiveGapCatchupEntry {
+  cooldownUntil: number;
+  scheduledOwner: symbol | null;
+}
+const liveGapCatchupByCacheKey = new Map<string, LiveGapCatchupEntry>();
+const staleIdleSelfHealLastAtByCacheKey = new Map<string, number>();
 type IncognitoCacheEntry = {
   mode: 'incognito' | 'closed-tombstone' | 'normal';
   sessionInstanceId?: string;
@@ -1090,6 +1101,8 @@ function clearEvictedCacheKeyState(cacheKey: string): void {
   lastWrittenTimelineSnapshotTails.delete(cacheKey);
   verifiedCursorByCacheKey.delete(cacheKey);
   unverifiedLiveEventIdsByCacheKey.delete(cacheKey);
+  liveGapCatchupByCacheKey.delete(cacheKey);
+  staleIdleSelfHealLastAtByCacheKey.delete(cacheKey);
   staleCompactedOlderRequestIdsByCacheKey.delete(cacheKey);
   prewarmSettledEmptyKeys.delete(cacheKey);
   evictTimelineStoreIfIdle(cacheKey);
@@ -1313,6 +1326,8 @@ function resetTransientTimelineState(cacheKey: string): void {
   eventsCache.delete(cacheKey);
   verifiedCursorByCacheKey.delete(cacheKey);
   unverifiedLiveEventIdsByCacheKey.delete(cacheKey);
+  liveGapCatchupByCacheKey.delete(cacheKey);
+  staleIdleSelfHealLastAtByCacheKey.delete(cacheKey);
   staleCompactedOlderRequestIdsByCacheKey.delete(cacheKey);
   getTimelineStore(cacheKey).reset();
 }
@@ -2670,6 +2685,8 @@ export function __resetTimelineCacheForTests(): void {
   eventsCache.clear();
   verifiedCursorByCacheKey.clear();
   unverifiedLiveEventIdsByCacheKey.clear();
+  liveGapCatchupByCacheKey.clear();
+  staleIdleSelfHealLastAtByCacheKey.clear();
   staleCompactedOlderRequestIdsByCacheKey.clear();
   incognitoCacheState.clear();
   clearIncognitoTimelineRegistry();
@@ -3074,6 +3091,13 @@ export interface UseTimelineOptions {
    * tool/result/idle frames but the daemon already reports the session idle.
    */
   authoritativeSessionState?: string;
+  /**
+   * Browser- or daemon-observed timestamp proving the authoritative session
+   * settled into a non-running state. Used with `authoritativeSessionState`
+   * so stale timeline activity before `authoritativeIdleAt` triggers recovery
+   * while newer turns (`lastEventTs > authoritativeIdleAt`) are never suppressed.
+   */
+  authoritativeIdleAt?: number | null;
   /** Desired live timeline delivery for this presentation. Active/on-screen views use full; hidden cards use summary. */
   subscriptionMode?: import('@shared/timeline-protocol.js').TimelineSubscriptionMode;
 }
@@ -3504,6 +3528,7 @@ export function useTimeline(
   const shouldBootstrapVisibleHistory = isActiveSession || (bootstrapWhenVisible && isVisible);
   const disableHistory = options?.disableHistory ?? false;
   const authoritativeSessionState = options?.authoritativeSessionState;
+  const authoritativeIdleAt = options?.authoritativeIdleAt;
   const wsConnected = !!ws?.connected;
   const cacheKeyRef = useRef(cacheKey);
   const timelineSubscriptionOwnerRef = useRef<symbol>(Symbol('timeline-subscription'));
@@ -3921,10 +3946,11 @@ export function useTimeline(
   const sendNewerHistoryPage = useCallback((
     phase: Exclude<TimelineHistoryPhase, 'idle'>,
     cursor: TimelineCursor,
+    allowSameNewerCursor = false,
   ) => sendForwardHistoryRequest(phase, {
     limit: MAX_FORWARD_PAGE_EVENTS,
     cursor: { ...cursor, direction: TIMELINE_CURSOR_DIRECTIONS.NEWER },
-  }), [sendForwardHistoryRequest]);
+  }, allowSameNewerCursor), [sendForwardHistoryRequest]);
 
   const buildForwardHistoryArgs = useCallback((
     limit?: number,
@@ -6364,7 +6390,7 @@ export function useTimeline(
             || scopeGenerationRef.current !== roundGeneration
             || cacheKeyRef.current !== backfillCacheKey
             || protocolCursorGenRef.current !== expectedCursorGen
-            || (epochRef.current > 0 && epochRef.current !== pageEpoch && verifiedCursorByCacheKey.get(backfillCacheKey)?.epoch !== pageEpoch)
+            || (epochRef.current > 0 && epochRef.current > pageEpoch && verifiedCursorByCacheKey.get(backfillCacheKey)?.epoch !== pageEpoch)
           ) {
             return;
           }
@@ -6547,7 +6573,7 @@ export function useTimeline(
                 const pageCommitGen = (pageBeforeTs === undefined && !pageIncomplete && !pageSupersededByWs)
                   ? ++protocolCursorGenRef.current
                   : -1;
-                if (pageCommitGen > 0 && currentPageEpoch !== null && currentPageEpoch > 0 && currentPageEpoch !== epochRef.current && (recovered.length > 0 || epochRef.current === 0)) {
+                if (pageCommitGen > 0 && currentPageEpoch !== null && currentPageEpoch > 0 && currentPageEpoch !== epochRef.current && (recovered.length > 0 || epochRef.current === 0 || currentPageEpoch > epochRef.current)) {
                   epochRef.current = currentPageEpoch;
                   seqRef.current = 0;
                 }
@@ -6877,6 +6903,129 @@ export function useTimeline(
     }, TERMINAL_TAIL_IDLE_RECONCILE_MS);
   }, [clearTerminalTailIdleReconcile]);
 
+  const liveGapCatchupTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const liveGapCatchupKeyRef = useRef<string | null>(null);
+  const liveGapPendingModeRef = useRef<'latest' | 'newer' | null>(null);
+  const liveGapOwnerRef = useRef<symbol>(Symbol('live-gap-owner'));
+  const clearLiveGapCatchupTimer = useCallback(() => {
+    if (liveGapCatchupTimerRef.current) {
+      clearTimeout(liveGapCatchupTimerRef.current);
+      liveGapCatchupTimerRef.current = null;
+    }
+    const prevKey = liveGapCatchupKeyRef.current;
+    if (prevKey) {
+      const entry = liveGapCatchupByCacheKey.get(prevKey);
+      if (entry && entry.scheduledOwner === liveGapOwnerRef.current) {
+        entry.scheduledOwner = null;
+      }
+    }
+    liveGapCatchupKeyRef.current = null;
+    liveGapPendingModeRef.current = null;
+  }, []);
+  const scheduleLiveGapCatchup = useCallback((event: TimelineEvent) => {
+    const key = cacheKeyRef.current;
+    if (!key || disableHistory || !sessionId) return;
+    if (!Number.isFinite(event.epoch) || event.epoch <= 0 || !Number.isFinite(event.seq) || event.seq < 0) return;
+    if (!isActiveSessionRef.current && !isVisibleRef.current && !shouldBootstrapVisibleHistoryRef.current) return;
+
+    const cur = verifiedCursorByCacheKey.get(key);
+    const isCrossEpoch = !!(cur && cur.epoch > 0 && event.epoch !== cur.epoch);
+    const isSameEpochGap = !!(cur && cur.epoch > 0 && event.epoch === cur.epoch && event.seq > cur.seq + 1);
+    const isMissingCursorGap = (!cur || cur.epoch <= 0) && (event.seq > 1 || eventsRef.current.length > 0);
+    if (!isCrossEpoch && !isSameEpochGap && !isMissingCursorGap) return;
+
+    const modeForEvent: 'latest' | 'newer' = (isCrossEpoch || isMissingCursorGap) ? 'latest' : 'newer';
+    if (liveGapPendingModeRef.current !== 'latest') {
+      liveGapPendingModeRef.current = modeForEvent;
+    }
+    if (liveGapCatchupTimerRef.current) {
+      // Burst of gapped streaming deltas: keep the single pending timer.
+      return;
+    }
+
+    let entry = liveGapCatchupByCacheKey.get(key);
+    if (!entry) {
+      entry = { cooldownUntil: 0, scheduledOwner: null };
+      liveGapCatchupByCacheKey.set(key, entry);
+    }
+    if (entry.scheduledOwner && entry.scheduledOwner !== liveGapOwnerRef.current) {
+      return;
+    }
+    entry.scheduledOwner = liveGapOwnerRef.current;
+    liveGapCatchupKeyRef.current = key;
+    const scheduledGen = scopeGenerationRef.current;
+    const scheduledModeSourceEvent = event;
+    const now = Date.now();
+    const cooldownDelay = entry.cooldownUntil > now ? entry.cooldownUntil - now : 0;
+    const delayMs = Math.max(LIVE_GAP_CATCHUP_DEBOUNCE_MS, cooldownDelay);
+
+    liveGapCatchupTimerRef.current = setTimeout(() => {
+      liveGapCatchupTimerRef.current = null;
+      const pendingMode = liveGapPendingModeRef.current;
+      liveGapPendingModeRef.current = null;
+      liveGapCatchupKeyRef.current = null;
+      const currentEntry = liveGapCatchupByCacheKey.get(key);
+      if (currentEntry && currentEntry.scheduledOwner === liveGapOwnerRef.current) {
+        currentEntry.scheduledOwner = null;
+      }
+      if (scopeGenerationRef.current !== scheduledGen || cacheKeyRef.current !== key) return;
+      if (!isActiveSessionRef.current && !isVisibleRef.current && !shouldBootstrapVisibleHistoryRef.current) return;
+
+      const latestCur = verifiedCursorByCacheKey.get(key);
+      const unverified = unverifiedLiveEventIdsByCacheKey.get(key);
+      if (
+        (!unverified || unverified.size === 0)
+        && latestCur
+        && latestCur.epoch === scheduledModeSourceEvent.epoch
+        && latestCur.seq >= scheduledModeSourceEvent.seq
+      ) {
+        return;
+      }
+
+      const fireNow = Date.now();
+      if (currentEntry) {
+        currentEntry.cooldownUntil = fireNow + LIVE_GAP_CATCHUP_COOLDOWN_MS;
+      }
+
+      const useLatestWindow =
+        pendingMode === 'latest'
+        || !latestCur
+        || latestCur.epoch <= 0
+        || latestCur.epoch !== scheduledModeSourceEvent.epoch;
+
+      if (useLatestWindow) {
+        if (ws?.connected) {
+          sendForwardHistoryRequest('refresh', { limit: MAX_FORWARD_PAGE_EVENTS }, true);
+        }
+        if (serverId) {
+          fireHttpBackfillRef.current(0, {
+            phase: 'refresh',
+            visible: false,
+            force: isVisibleRef.current || isActiveSessionRef.current,
+            cooldownMs: 0,
+            mode: 'manualLatestWindow',
+          });
+        }
+        return;
+      }
+
+      if (ws?.connected && supportsTimelineProtocol(ws)) {
+        sendNewerHistoryPage('refresh', {
+          epoch: latestCur.epoch,
+          afterSeq: latestCur.seq,
+          direction: TIMELINE_CURSOR_DIRECTIONS.NEWER,
+        }, true);
+      }
+      if (serverId) {
+        fireHttpBackfillRef.current(0, {
+          phase: 'refresh',
+          visible: false,
+          cooldownMs: 0,
+        });
+      }
+    }, delayMs);
+  }, [disableHistory, sendForwardHistoryRequest, sendNewerHistoryPage, serverId, sessionId, ws]);
+
   // Explicit user-triggered sync (chat ↻ button). visible:true lights the
   // refreshing overlay so the user sees the catch-up; force:true bypasses the
   // active-session gate so it works on a visible-but-not-focused sub-session;
@@ -7029,32 +7178,43 @@ export function useTimeline(
   ]);
 
   // Independent-authority self-heal: if the daemon/session list says the turn
-  // is idle while this timeline still contains an unmatched tool.call, the
-  // result/final frames were missed or merged into a different cache segment.
-  // Pull one authoritative newest window automatically instead of leaving the
-  // local elapsed timer running forever until the user force-refreshes.
+  // is idle while this timeline still contains an unmatched tool.call, active
+  // thinking, active turn, or trailing running session.state (e.g. final frames
+  // were dropped on mobile background/disconnect), pull one authoritative newest
+  // window automatically instead of leaving the elapsed timer running forever.
   useEffect(() => {
     const key = cacheKey;
     if (!key || disableHistory || authoritativeSessionState !== 'idle') {
       staleToolSelfHealRef.current = null;
       return;
     }
+    const lastEvent = events.length > 0 ? events[events.length - 1] : undefined;
+    if (authoritativeIdleAt != null && lastEvent && lastEvent.ts > authoritativeIdleAt) {
+      staleToolSelfHealRef.current = null;
+      return;
+    }
     const activity = reduceTimelineActivity(events);
-    if (activity.openToolCount <= 0) {
+    const activeThinkingTs = getActiveThinkingTs(events);
+    const activeTurn = hasActiveTimelineTurn(events);
+    const tailState = getTailSessionStateInfo(events).state;
+    const hasStaleActiveTail =
+      activity.openToolCount > 0
+      || activeThinkingTs !== null
+      || activeTurn
+      || isWorkingSessionState(tailState);
+    if (!hasStaleActiveTail) {
       staleToolSelfHealRef.current = null;
       return;
     }
     if (!isActiveSessionRef.current && !shouldBootstrapVisibleHistoryRef.current) return;
-    let newestToolCallEventId = 'anonymous';
-    for (let index = events.length - 1; index >= 0; index -= 1) {
-      if (events[index]?.type === 'tool.call') {
-        newestToolCallEventId = events[index]?.eventId ?? newestToolCallEventId;
-        break;
-      }
-    }
-    const signature = `${key}:${newestToolCallEventId}:${activity.openToolCount}`;
+    const tailEventId = lastEvent?.eventId ?? 'empty';
+    const signature = `${key}:${tailEventId}:${activity.openToolCount}:${activeThinkingTs ?? 'none'}:${activeTurn ? '1' : '0'}:${tailState ?? 'none'}`;
     if (staleToolSelfHealRef.current === signature) return;
+    const now = Date.now();
+    const lastSelfHealAt = staleIdleSelfHealLastAtByCacheKey.get(key) ?? 0;
+    if (lastSelfHealAt > 0 && now - lastSelfHealAt < STALE_IDLE_SELF_HEAL_COOLDOWN_MS) return;
     staleToolSelfHealRef.current = signature;
+    staleIdleSelfHealLastAtByCacheKey.set(key, now);
     void reloadLocalTimelineRef.current();
     fireHttpBackfillRef.current(0, {
       phase: 'refresh',
@@ -7062,7 +7222,10 @@ export function useTimeline(
       force: true,
       mode: 'manualLatestWindow',
     });
-  }, [authoritativeSessionState, cacheKey, disableHistory, events]);
+    if (!serverId && ws?.connected && sessionId) {
+      sendForwardHistoryRequest('refresh', { limit: MAX_FORWARD_PAGE_EVENTS }, true);
+    }
+  }, [authoritativeIdleAt, authoritativeSessionState, cacheKey, disableHistory, events, sendForwardHistoryRequest, serverId, sessionId, ws]);
 
   const lastActiveRefreshAtRef = useRef(0);
 
@@ -7281,12 +7444,22 @@ export function useTimeline(
         return;
       }
       // Server may coalesce summary/full frames under pressure. Recover the
-      // missing ordered range from the canonical per-session history cursor.
+      // missing ordered range from strictly before `fromSeq` (since `afterSeq`
+      // is exclusive and `[fromSeq, toSeq]` were dropped).
       if (msg.type === TIMELINE_MESSAGES.SEQ_GAP) {
         if (msg.sessionId !== sessionId || !msg.backfill) return;
+        const gapKey = cacheKeyRef.current;
+        const cur = gapKey ? verifiedCursorByCacheKey.get(gapKey) : undefined;
+        const fromAnchor = typeof msg.fromSeq === 'number' && Number.isFinite(msg.fromSeq) && msg.fromSeq > 0
+          ? Math.max(0, Math.trunc(msg.fromSeq) - 1)
+          : undefined;
+        const sameEpochVerified = cur && cur.epoch === msg.epoch && cur.seq >= 0 ? cur.seq : undefined;
+        const afterSeq = fromAnchor !== undefined && sameEpochVerified !== undefined
+          ? Math.min(sameEpochVerified, fromAnchor)
+          : (fromAnchor ?? sameEpochVerified ?? 0);
         sendNewerHistoryPage('refresh', {
-          epoch: msg.epoch, afterSeq: msg.toSeq, direction: TIMELINE_CURSOR_DIRECTIONS.NEWER,
-        });
+          epoch: msg.epoch, afterSeq, direction: TIMELINE_CURSOR_DIRECTIONS.NEWER,
+        }, true);
         return;
       }
 
@@ -7452,6 +7625,8 @@ export function useTimeline(
           } else {
             seqRef.current = Math.max(seqRef.current, event.seq);
           }
+        } else if (activeKey) {
+          scheduleLiveGapCatchup(event);
         }
         if (!userMessageAlreadyMerged) {
           appendRealtimeEvent(event);
@@ -7609,7 +7784,11 @@ export function useTimeline(
 
         if (acceptedEvents.length > 0) {
           historyRetryRef.current = 0; // reset on success
-          const maxSeq = acceptedEvents.reduce((max, e) => Math.max(max, e.seq), 0);
+          const maxSeq = isValidForwardWindow && msg.epoch > 0
+            ? acceptedEvents.reduce((max, e) => (
+              e.epoch === msg.epoch && Number.isFinite(e.seq) ? Math.max(max, e.seq) : max
+            ), 0)
+            : acceptedEvents.reduce((max, e) => (Number.isFinite(e.seq) ? Math.max(max, e.seq) : max), 0);
           const commitHistoryVerifiedCursor = () => {
             if (
               timelineCacheEpoch !== historyCacheEpoch
@@ -7989,7 +8168,7 @@ export function useTimeline(
       }
     }) : () => {};
     return () => { unsub(); unsubGlobal(); };
-  }, [applyTimelineTransportQueueEvidence, applyTransportQueueEvidence, beginReconnectRefresh, buildForwardHistoryArgs, clearAutoRetryState, clearForwardHistoryTimeout, clearTerminalTailIdleReconcile, disableHistory, isActiveSession, ws, sessionId, appendEvent, clearOptimisticTimer, idbPutEvents, loading, markOptimisticFailed, mergeEvents, reconcileQueuedOptimisticMessages, recordTimelineResponse, rememberSettledCommandId, replaceEvents, resetOlderState, scheduleAutoRetry, scheduleReconnectUnackedReplay, scheduleTerminalTailIdleReconcile, sendForwardHistoryRequest, serverId, settleOptimisticByCommandAck, settleOptimisticByCommandAckEvent, settleOptimisticByTimelineProgress, updateHistoryStep]);
+  }, [applyTimelineTransportQueueEvidence, applyTransportQueueEvidence, beginReconnectRefresh, buildForwardHistoryArgs, clearAutoRetryState, clearForwardHistoryTimeout, clearTerminalTailIdleReconcile, disableHistory, isActiveSession, ws, sessionId, appendEvent, clearOptimisticTimer, idbPutEvents, loading, markOptimisticFailed, mergeEvents, reconcileQueuedOptimisticMessages, recordTimelineResponse, rememberSettledCommandId, replaceEvents, resetOlderState, scheduleAutoRetry, scheduleLiveGapCatchup, scheduleReconnectUnackedReplay, scheduleTerminalTailIdleReconcile, sendForwardHistoryRequest, sendNewerHistoryPage, serverId, settleOptimisticByCommandAck, settleOptimisticByCommandAckEvent, settleOptimisticByTimelineProgress, updateHistoryStep]);
 
   useEffect(() => {
     if (loading || refreshing || httpRefreshing || loadingOlder) return;
@@ -8022,10 +8201,11 @@ export function useTimeline(
       clearForwardHistoryTimeout();
       clearHttpBackfillTimer();
       clearTerminalTailIdleReconcile();
+      clearLiveGapCatchupTimer();
       reconnectRefreshInFlightRef.current = false;
       httpBackfillInFlightRef.current = createHttpBackfillCountState();
     };
-  }, [cacheKey, clearForwardHistoryTimeout, clearHttpBackfillTimer, clearTerminalTailIdleReconcile, sessionId]);
+  }, [cacheKey, clearForwardHistoryTimeout, clearHttpBackfillTimer, clearLiveGapCatchupTimer, clearTerminalTailIdleReconcile, sessionId]);
 
   // Re-hydrate / expire cached or restored `pending: true` optimistic bubbles
   // across session switches, remounts, or page reloads so no bubble ever

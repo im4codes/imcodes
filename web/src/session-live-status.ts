@@ -75,6 +75,23 @@ function isResultStatusText(statusText: string | null | undefined): boolean {
   return /^(?:supervised|auto):/i.test(statusText ?? '');
 }
 
+export interface AuthoritativeTimelineSignalInput {
+  sessionState?: string | null;
+  authoritativeIdleAt?: number | null;
+  timelineLastEventTs?: number | null;
+  activeThinkingTs?: number | null;
+  activeToolCall?: boolean;
+  activeTimelineTurn?: boolean;
+  statusText?: string | null;
+}
+
+export interface ResolvedTimelineSignals {
+  staleByAuthoritativeIdle: boolean;
+  activeThinkingTs: number | null;
+  activeToolCall: boolean;
+  activeTimelineTurn: boolean;
+  statusText: string | null;
+}
 
 export interface ResolveTimelineBackedSessionStateInput {
   timelineState?: string | null;
@@ -90,28 +107,73 @@ export interface ResolveTimelineBackedSessionStateInput {
 
 const NON_RUNNING_AUTHORITATIVE_STATES = new Set(['idle', 'stopped', 'stopping', 'error']);
 
+export function isTimelineStaleAgainstAuthoritativeIdle(
+  sessionState: string | null | undefined,
+  authoritativeIdleAt: number | null | undefined,
+  timelineLastEventTs: number | null | undefined,
+): boolean {
+  return Boolean(
+    sessionState
+    && NON_RUNNING_AUTHORITATIVE_STATES.has(sessionState)
+    && authoritativeIdleAt != null
+    && timelineLastEventTs != null
+    && timelineLastEventTs <= authoritativeIdleAt,
+  );
+}
+
+export function resolveAuthoritativeTimelineSignals(
+  input: AuthoritativeTimelineSignalInput,
+): ResolvedTimelineSignals {
+  const rawStatusText = normalizeDetail(input.statusText);
+  const stale = isTimelineStaleAgainstAuthoritativeIdle(
+    input.sessionState,
+    input.authoritativeIdleAt,
+    input.timelineLastEventTs,
+  );
+  if (stale) {
+    return {
+      staleByAuthoritativeIdle: true,
+      activeThinkingTs: null,
+      activeToolCall: false,
+      activeTimelineTurn: false,
+      statusText: isResultStatusText(rawStatusText) ? rawStatusText : null,
+    };
+  }
+  return {
+    staleByAuthoritativeIdle: false,
+    activeThinkingTs: input.activeThinkingTs ?? null,
+    activeToolCall: input.activeToolCall === true,
+    activeTimelineTurn: input.activeTimelineTurn === true,
+    statusText: input.statusText ?? null,
+  };
+}
+
 /**
  * Timeline state is a low-latency hint, but the session store is the daemon's
  * authoritative snapshot. If the frontend misses a later `session.state: idle`
  * event, a stale earlier `running` in the timeline must not pin the footer/input
  * as "working" forever. Let timeline running win only while it still has active
- * evidence (streaming/thinking/open tool/active transport turn). Fresh but
- * inactive tail events such as final assistant.text or usage.update must not
- * revive an old running state over an authoritative idle snapshot.
+ * evidence (streaming/thinking/open tool/active transport turn) newer than the
+ * latest authoritative idle proof. Fresh but inactive tail events such as final
+ * assistant.text or usage.update must not revive an old running state over an
+ * authoritative idle snapshot.
  */
 export function resolveTimelineBackedSessionState(input: ResolveTimelineBackedSessionStateInput): string | null {
   const timelineState = input.timelineState ?? null;
   const sessionState = input.sessionState ?? null;
+  const staleByAuthoritativeIdle = isTimelineStaleAgainstAuthoritativeIdle(
+    sessionState,
+    input.authoritativeIdleAt,
+    input.timelineLastEventTs,
+  );
   if (
     isRunningSessionState(timelineState)
     && sessionState
     && NON_RUNNING_AUTHORITATIVE_STATES.has(sessionState)
-    && input.activeThinking !== true
-    && input.activeToolCall !== true
-    && (input.activeTransportTurn !== true
-      || (input.authoritativeIdleAt != null
-        && input.timelineLastEventTs != null
-        && input.timelineLastEventTs <= input.authoritativeIdleAt))
+    && (staleByAuthoritativeIdle
+      || (input.activeThinking !== true
+        && input.activeToolCall !== true
+        && input.activeTransportTurn !== true))
   ) {
     return sessionState;
   }

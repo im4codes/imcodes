@@ -25,7 +25,7 @@ import { SharedContextManagementPanel } from './SharedContextManagementPanel.js'
 import { ContextDiagnosticsPanel } from './ContextDiagnosticsPanel.js';
 import { resolveEffectiveSessionModel } from '@shared/session-model.js';
 import { resolveSubSessionRuntimeType } from '../runtime-type.js';
-import { resolveTimelineBackedSessionState } from '../session-live-status.js';
+import { resolveAuthoritativeTimelineSignals, resolveTimelineBackedSessionState } from '../session-live-status.js';
 import { FS_SESSION_ROOT_PATH } from '../../../src/shared/transport/fs.js';
 import { focusComposerElement } from '../util/composer-focus.js';
 
@@ -86,6 +86,8 @@ function SubSessionContent({ panel, ctx }: { panel: PinnedPanel; ctx: PanelRende
     subscriptionMode: 'full',
     bootstrapWhenVisible: true,
     incognito: liveSub?.incognito,
+    ...(liveSub?.state !== undefined ? { authoritativeSessionState: liveSub.state } : {}),
+    ...(liveSub?.authoritativeIdleAt !== undefined ? { authoritativeIdleAt: liveSub.authoritativeIdleAt } : {}),
   });
 
   // A pinned shell/script panel exists precisely to observe live output, but it
@@ -98,12 +100,26 @@ function SubSessionContent({ panel, ctx }: { panel: PinnedPanel; ctx: PanelRende
 
   // Derive usage/thinking state from timeline events (same as SubSessionWindow)
   const lastUsage = useMemo(() => extractLatestUsage(events), [events]);
-  const activeThinkingTs = useMemo(() => getActiveThinkingTs(events), [events]);
-  const statusText = useMemo(() => getActiveStatusText(events), [events]);
-  const activeToolCall = useMemo(() => hasActiveToolCall(events), [events]);
-  const activeTimelineTurn = useMemo(() => hasActiveTimelineTurn(events), [events]);
+  const rawActiveThinkingTs = useMemo(() => getActiveThinkingTs(events), [events]);
+  const rawStatusText = useMemo(() => getActiveStatusText(events), [events]);
+  const rawActiveToolCall = useMemo(() => hasActiveToolCall(events), [events]);
+  const rawActiveTimelineTurn = useMemo(() => hasActiveTimelineTurn(events), [events]);
   const timelineSessionStateInfo = useMemo(() => getTailSessionStateInfo(events), [events]);
   const timelineLastEventTs = events.length > 0 ? (events[events.length - 1]?.ts ?? null) : null;
+  const {
+    activeThinkingTs,
+    activeToolCall,
+    activeTimelineTurn,
+    statusText,
+  } = useMemo(() => resolveAuthoritativeTimelineSignals({
+    sessionState: liveSub?.state,
+    authoritativeIdleAt: liveSub?.authoritativeIdleAt,
+    timelineLastEventTs,
+    activeThinkingTs: rawActiveThinkingTs,
+    activeToolCall: rawActiveToolCall,
+    activeTimelineTurn: rawActiveTimelineTurn,
+    statusText: rawStatusText,
+  }), [liveSub?.authoritativeIdleAt, liveSub?.state, rawActiveThinkingTs, rawActiveTimelineTurn, rawActiveToolCall, rawStatusText, timelineLastEventTs]);
   const timelineSessionState = timelineSessionStateInfo.state;
   const liveSessionState = useMemo(
     () => resolveTimelineBackedSessionState({
@@ -112,10 +128,11 @@ function SubSessionContent({ panel, ctx }: { panel: PinnedPanel; ctx: PanelRende
       activeThinking: !!activeThinkingTs,
       activeToolCall,
       activeTransportTurn: activeTimelineTurn,
+      authoritativeIdleAt: liveSub?.authoritativeIdleAt,
       timelineStateTs: timelineSessionStateInfo.ts,
       timelineLastEventTs,
     }),
-    [activeThinkingTs, activeTimelineTurn, activeToolCall, liveSub?.state, timelineLastEventTs, timelineSessionState, timelineSessionStateInfo.ts],
+    [activeThinkingTs, activeTimelineTurn, activeToolCall, liveSub?.authoritativeIdleAt, liveSub?.state, timelineLastEventTs, timelineSessionState, timelineSessionStateInfo.ts],
   );
   const thinkingNow = useNowTicker(!!activeThinkingTs);
 

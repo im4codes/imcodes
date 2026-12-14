@@ -231,6 +231,8 @@ describe('SubSessionCard', () => {
       isActiveSession: false,
       isVisible: false,
       subscriptionMode: 'summary',
+      incognito: undefined,
+      authoritativeSessionState: 'running',
     });
 
     await act(async () => {
@@ -241,6 +243,8 @@ describe('SubSessionCard', () => {
       isActiveSession: false,
       isVisible: true,
       subscriptionMode: 'summary',
+      incognito: undefined,
+      authoritativeSessionState: 'running',
     });
   });
 
@@ -263,6 +267,8 @@ describe('SubSessionCard', () => {
       isActiveSession: false,
       isVisible: true,
       subscriptionMode: 'summary',
+      incognito: undefined,
+      authoritativeSessionState: 'running',
     });
   });
 
@@ -283,6 +289,8 @@ describe('SubSessionCard', () => {
       isActiveSession: true,
       isVisible: true,
       subscriptionMode: 'summary',
+      incognito: undefined,
+      authoritativeSessionState: 'running',
     });
 
     view.rerender(
@@ -301,6 +309,8 @@ describe('SubSessionCard', () => {
       isActiveSession: false,
       isVisible: true,
       subscriptionMode: 'summary',
+      incognito: undefined,
+      authoritativeSessionState: 'running',
     });
   });
 

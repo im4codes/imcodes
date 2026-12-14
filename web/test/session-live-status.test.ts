@@ -1,5 +1,11 @@
 import { describe, expect, it } from 'vitest';
-import { deriveSessionLiveStatus, isActiveTurnFinishedError, isRunningSessionState, resolveTimelineBackedSessionState } from '../src/session-live-status.js';
+import {
+  deriveSessionLiveStatus,
+  isActiveTurnFinishedError,
+  isRunningSessionState,
+  resolveAuthoritativeTimelineSignals,
+  resolveTimelineBackedSessionState,
+} from '../src/session-live-status.js';
 import { hasActiveTimelineTurn } from '../src/timeline-running.js';
 import { SESSION_CONTROL_TIMELINE_REASON_USER_CANCEL } from '@shared/session-control-commands.js';
 import {
@@ -130,6 +136,88 @@ describe('session-live-status', () => {
       sessionState: 'idle',
       activeTransportTurn: true,
     })).toBe('running');
+  });
+
+  it('suppresses stale thinking/tool/status and overrides running when authoritative idle outdates timeline tail (Cx10)', () => {
+    const staleSignals = resolveAuthoritativeTimelineSignals({
+      sessionState: 'idle',
+      authoritativeIdleAt: 20_000,
+      timelineLastEventTs: 12_000,
+      activeThinkingTs: 10_000,
+      activeToolCall: true,
+      activeTimelineTurn: true,
+      statusText: 'Reading file...',
+    });
+    expect(staleSignals).toEqual({
+      staleByAuthoritativeIdle: true,
+      activeThinkingTs: null,
+      activeToolCall: false,
+      activeTimelineTurn: false,
+      statusText: null,
+    });
+
+    // Preserves result-like supervision completion status while suppressing active work
+    expect(resolveAuthoritativeTimelineSignals({
+      sessionState: 'idle',
+      authoritativeIdleAt: 20_000,
+      timelineLastEventTs: 12_000,
+      activeThinkingTs: 10_000,
+      activeToolCall: true,
+      activeTimelineTurn: true,
+      statusText: 'Supervised: task looks complete.',
+    }).statusText).toBe('Supervised: task looks complete.');
+
+    expect(resolveTimelineBackedSessionState({
+      timelineState: 'running',
+      sessionState: 'idle',
+      activeThinking: true,
+      activeToolCall: true,
+      activeTransportTurn: true,
+      timelineLastEventTs: 12_000,
+      authoritativeIdleAt: 20_000,
+    })).toBe('idle');
+
+    // Boundary: fresh active turn starting AFTER authoritativeIdleAt must NOT be cleared
+    const freshSignals = resolveAuthoritativeTimelineSignals({
+      sessionState: 'idle',
+      authoritativeIdleAt: 20_000,
+      timelineLastEventTs: 25_000,
+      activeThinkingTs: 25_000,
+      activeToolCall: true,
+      activeTimelineTurn: true,
+      statusText: 'Reading file...',
+    });
+    expect(freshSignals).toEqual({
+      staleByAuthoritativeIdle: false,
+      activeThinkingTs: 25_000,
+      activeToolCall: true,
+      activeTimelineTurn: true,
+      statusText: 'Reading file...',
+    });
+    expect(resolveTimelineBackedSessionState({
+      timelineState: 'running',
+      sessionState: 'idle',
+      activeThinking: true,
+      timelineLastEventTs: 25_000,
+      authoritativeIdleAt: 20_000,
+    })).toBe('running');
+
+    // Boundary: legacy server without authoritativeIdleAt preserves live thinking/tool
+    expect(resolveAuthoritativeTimelineSignals({
+      sessionState: 'idle',
+      authoritativeIdleAt: undefined,
+      timelineLastEventTs: 12_000,
+      activeThinkingTs: 10_000,
+      activeToolCall: true,
+      activeTimelineTurn: true,
+      statusText: 'Reading file...',
+    })).toEqual({
+      staleByAuthoritativeIdle: false,
+      activeThinkingTs: 10_000,
+      activeToolCall: true,
+      activeTimelineTurn: true,
+      statusText: 'Reading file...',
+    });
   });
 
   it('surfaces immediate stop feedback from optimistic and authoritative state', () => {

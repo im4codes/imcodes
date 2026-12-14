@@ -11,6 +11,8 @@ const retryOptimisticMessageMock = vi.fn();
 const sendSessionViaHttpMock = vi.fn();
 let timelineEventsMock: any[] = [];
 let activeToolCallMock = false;
+let activeThinkingTsMock: number | null = null;
+const usageFooterPropsSpy = vi.fn();
 const useTimelineMock = vi.fn();
 const terminalViewSpy = vi.fn(() => null);
 const chatViewSpy = vi.fn(() => null);
@@ -70,7 +72,7 @@ vi.mock('../../src/hooks/useTimeline.js', () => ({
   },
 }));
 vi.mock('../../src/thinking-utils.js', () => ({
-  getActiveThinkingTs: () => null,
+  getActiveThinkingTs: () => activeThinkingTsMock,
   getActiveStatusText: () => null,
   hasActiveToolCall: () => activeToolCallMock,
   getTailSessionStateInfo: (events: Array<{ type: string; ts?: number; payload?: Record<string, unknown> }>) => {
@@ -98,17 +100,20 @@ vi.mock('../../src/api.js', async (importOriginal) => {
 });
 vi.mock('../../src/format-label.js', () => ({ formatLabel: (x: string) => x }));
 vi.mock('../../src/components/UsageFooter.js', () => ({
-  UsageFooter: (props: any) => (
-    <div
-      data-testid="usage-footer"
-      data-state={props.sessionState}
-      data-active-timeline-turn={String(!!props.activeTimelineTurn)}
-      data-pending-user-send={String(!!props.pendingUserSend)}
-      data-model={props.modelOverride ?? ''}
-    >
-      {props.quotaLabel ?? props.planLabel ?? 'footer'}
-    </div>
-  ),
+  UsageFooter: (props: any) => {
+    usageFooterPropsSpy(props);
+    return (
+      <div
+        data-testid="usage-footer"
+        data-state={props.sessionState}
+        data-active-timeline-turn={String(!!props.activeTimelineTurn)}
+        data-pending-user-send={String(!!props.pendingUserSend)}
+        data-model={props.modelOverride ?? ''}
+      >
+        {props.quotaLabel ?? props.planLabel ?? 'footer'}
+      </div>
+    );
+  },
 }));
 
 import { SessionPane } from '../../src/components/SessionPane.js';
@@ -1061,5 +1066,102 @@ describe('SessionPane', () => {
     const chatProps = chatViewSpy.mock.calls.at(-1)?.[0] as any;
     expect(chatProps?.onCollabJump).toBe(onCollabJump);
     expect(chatProps?.onRemoteDesktopClick).toBe(onRemoteDesktopClick);
+  });
+
+  it('clears stale thinking/tool/running on main SessionPane when authoritative idle outdates timeline tail, without breaking fresh turns', () => {
+    const prevEvents = timelineEventsMock;
+    const prevTool = activeToolCallMock;
+    const prevThinking = activeThinkingTsMock;
+    usageFooterPropsSpy.mockClear();
+    sessionControlsSpy.mockClear();
+
+    try {
+      const fakeWs = {
+        sendInput: vi.fn(),
+        sendResize: vi.fn(),
+        onTerminalRaw: vi.fn(() => () => {}),
+        sendSnapshotRequest: vi.fn(),
+        onMessage: vi.fn(() => () => {}),
+      } as any;
+
+      timelineEventsMock = [
+        { eventId: 'm-think', sessionId: 'deck_cc_main', ts: 10_000, epoch: 1, seq: 11, type: 'assistant.thinking', payload: {} },
+        { eventId: 'm-state', sessionId: 'deck_cc_main', ts: 12_000, epoch: 1, seq: 12, type: 'session.state', payload: { state: 'running' } },
+      ];
+      activeThinkingTsMock = 10_000;
+      activeToolCallMock = true;
+
+      const view = render(
+        <SessionPane
+          serverId="s1"
+          session={{
+            name: 'deck_cc_main',
+            project: 'proj',
+            role: 'brain',
+            agentType: 'claude-code-sdk',
+            runtimeType: 'transport',
+            state: 'idle',
+            authoritativeIdleAt: 20_000,
+          } as any}
+          sessions={[]}
+          subSessions={[]}
+          ws={fakeWs}
+          connected={true}
+          isActive={true}
+          viewMode="chat"
+          quickData={{} as any}
+        />,
+      );
+
+      const staleFooter = usageFooterPropsSpy.mock.calls.at(-1)?.[0] as any;
+      const staleControls = sessionControlsSpy.mock.calls.at(-1)?.[0] as any;
+      expect(staleFooter?.sessionState).toBe('idle');
+      expect(staleFooter?.activeThinkingTs).toBeNull();
+      expect(staleFooter?.activeToolCall).toBe(false);
+      expect(staleControls?.activeSession?.state).toBe('idle');
+      expect(staleControls?.activeThinking).toBe(false);
+
+      usageFooterPropsSpy.mockClear();
+      sessionControlsSpy.mockClear();
+      timelineEventsMock = [
+        { eventId: 'm-new-think', sessionId: 'deck_cc_main', ts: 30_000, epoch: 1, seq: 15, type: 'assistant.thinking', payload: {} },
+        { eventId: 'm-new-state', sessionId: 'deck_cc_main', ts: 30_000, epoch: 1, seq: 16, type: 'session.state', payload: { state: 'running' } },
+      ];
+      activeThinkingTsMock = 30_000;
+      activeToolCallMock = false;
+
+      view.rerender(
+        <SessionPane
+          serverId="s1"
+          session={{
+            name: 'deck_cc_main',
+            project: 'proj',
+            role: 'brain',
+            agentType: 'claude-code-sdk',
+            runtimeType: 'transport',
+            state: 'idle',
+            authoritativeIdleAt: 20_000,
+          } as any}
+          sessions={[]}
+          subSessions={[]}
+          ws={fakeWs}
+          connected={true}
+          isActive={true}
+          viewMode="chat"
+          quickData={{} as any}
+        />,
+      );
+
+      const freshFooter = usageFooterPropsSpy.mock.calls.at(-1)?.[0] as any;
+      const freshControls = sessionControlsSpy.mock.calls.at(-1)?.[0] as any;
+      expect(freshFooter?.sessionState).toBe('running');
+      expect(freshFooter?.activeThinkingTs).toBe(30_000);
+      expect(freshControls?.activeSession?.state).toBe('running');
+      expect(freshControls?.activeThinking).toBe(true);
+    } finally {
+      timelineEventsMock = prevEvents;
+      activeToolCallMock = prevTool;
+      activeThinkingTsMock = prevThinking;
+    }
   });
 });

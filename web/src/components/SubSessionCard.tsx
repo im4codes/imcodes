@@ -23,6 +23,7 @@ import type { WsClient } from '../ws-client.js';
 import type { TerminalDiff } from '../types.js';
 import type { SubSession } from '../hooks/useSubSessions.js';
 import { getActiveThinkingTs, isVisuallyBusy } from '../thinking-utils.js';
+import { resolveAuthoritativeTimelineSignals } from '../session-live-status.js';
 import { StableSessionControls as SessionControls } from './StableSessionControls.js';
 import type { SessionInfo } from '../types.js';
 import { IdleFlashLayer } from './IdleFlashLayer.js';
@@ -200,6 +201,8 @@ function SubSessionCardImpl({ sub, ws, connected, isOpen, isFocused, idleFlashTo
       // Cards are collapsed previews; a promoted/open window owns the full stream.
       subscriptionMode: 'summary',
       incognito: sub.incognito,
+      authoritativeSessionState: sub.state,
+      ...(sub.authoritativeIdleAt !== undefined ? { authoritativeIdleAt: sub.authoritativeIdleAt } : {}),
     });
   const { events, refreshing } = timeline;
   const addOptimisticUserMessage = 'addOptimisticUserMessage' in timeline ? timeline.addOptimisticUserMessage : undefined;
@@ -367,7 +370,16 @@ function SubSessionCardImpl({ sub, ws, connected, isOpen, isFocused, idleFlashTo
     console.warn('handleTransportStop: no transport available', { wsThrown });
   }, [ws, sub.sessionName, sub.state, serverId, sharedState?.activeDispatchId]);
 
-  const busy = useMemo(() => isVisuallyBusy(sub.state, !!getActiveThinkingTs(events)), [events, sub.state]);
+  const timelineLastEventTs = events.length > 0 ? (events[events.length - 1]?.ts ?? null) : null;
+  const busy = useMemo(() => {
+    const resolved = resolveAuthoritativeTimelineSignals({
+      sessionState: sub.state,
+      authoritativeIdleAt: sub.authoritativeIdleAt,
+      timelineLastEventTs,
+      activeThinkingTs: getActiveThinkingTs(events),
+    });
+    return isVisuallyBusy(sub.state, !!resolved.activeThinkingTs);
+  }, [events, sub.authoritativeIdleAt, sub.state, timelineLastEventTs]);
   // Summary cards receive frequent session.state/agent.status frames. Those
   // frames do not change the rendered transcript, so they must not trigger a
   // layout read/write scroll pass for every open card. Follow only when the

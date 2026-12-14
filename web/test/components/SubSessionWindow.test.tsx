@@ -65,6 +65,7 @@ const usageFooterSpy = vi.fn((props: any) => (
 ));
 let timelineEventsMock: any[] = [];
 let activeToolCallMock = false;
+let activeThinkingTsMock: number | null = null;
 
 vi.mock('../../src/components/SessionControls.js', () => ({
   SessionControls: (props: any) => sessionControlsSpy(props),
@@ -75,7 +76,7 @@ vi.mock('../../src/components/UsageFooter.js', () => ({
 }));
 
 vi.mock('../../src/thinking-utils.js', () => ({
-  getActiveThinkingTs: () => null,
+  getActiveThinkingTs: () => activeThinkingTsMock,
   getActiveStatusText: () => null,
   hasActiveToolCall: () => activeToolCallMock,
   getTailSessionStateInfo: (events: Array<{ type: string; ts?: number; payload?: Record<string, unknown> }>) => {
@@ -1590,7 +1591,14 @@ describe('SubSessionWindow terminal subscription raw mode', () => {
       sub.sessionName,
       ws,
       undefined,
-      { isActiveSession: false, isVisible: false, subscriptionMode: 'summary', bootstrapWhenVisible: false },
+      {
+        isActiveSession: false,
+        isVisible: false,
+        subscriptionMode: 'summary',
+        bootstrapWhenVisible: false,
+        incognito: undefined,
+        authoritativeSessionState: 'running',
+      },
     );
     expect(ws.holdTerminalRaw).not.toHaveBeenCalled();
     expect(ws.subscribeTerminal).not.toHaveBeenCalled();
@@ -1623,7 +1631,14 @@ describe('SubSessionWindow terminal subscription raw mode', () => {
       sub.sessionName,
       ws,
       undefined,
-      { isActiveSession: false, isVisible: true, subscriptionMode: 'full', bootstrapWhenVisible: true },
+      {
+        isActiveSession: false,
+        isVisible: true,
+        subscriptionMode: 'full',
+        bootstrapWhenVisible: true,
+        incognito: undefined,
+        authoritativeSessionState: 'running',
+      },
     );
   });
 
@@ -3491,5 +3506,103 @@ describe('SDK window startup budget', () => {
     chatProps.onRemoteDesktopClick('node-2');
     expect(onCollabJump).toHaveBeenCalledWith({ serverId: 'srv-2', sessionName: 'deck_p_brain', project: 'p' });
     expect(onRemoteDesktopClick).toHaveBeenCalledWith('node-2');
+  });
+
+  it('clears stale thinking/tool/running state when sub authoritative idle is newer than timeline tail, without breaking fresh turns', () => {
+    const prevEvents = timelineEventsMock;
+    const prevTool = activeToolCallMock;
+    const prevThinking = activeThinkingTsMock;
+    const onLiveSessionStateChange = vi.fn();
+    usageFooterSpy.mockClear();
+    sessionControlsSpy.mockClear();
+
+    try {
+      // Stale Cx10 tail: thinking at 10_000, tool active, session.state=running at 12_000, while sub settled idle at 20_000
+      timelineEventsMock = [
+        { eventId: 'e-think', sessionId: 'deck_sub_sub-cx10', ts: 10_000, epoch: 1, seq: 21, type: 'assistant.thinking', payload: {} },
+        { eventId: 'e-state', sessionId: 'deck_sub_sub-cx10', ts: 12_000, epoch: 1, seq: 22, type: 'session.state', payload: { state: 'running' } },
+      ];
+      activeThinkingTsMock = 10_000;
+      activeToolCallMock = true;
+
+      const subStale = makeSubSession({
+        id: 'sub-cx10',
+        sessionName: 'deck_sub_sub-cx10',
+        type: 'codex-sdk',
+        runtimeType: 'transport',
+        state: 'idle',
+        authoritativeIdleAt: 20_000,
+      });
+
+      const view = render(
+        <SubSessionWindow
+          sub={subStale}
+          ws={ws}
+          connected={true}
+          active={true}
+          visible={true}
+          onLiveSessionStateChange={onLiveSessionStateChange}
+          onDiff={vi.fn()}
+          onHistory={vi.fn()}
+          onMinimize={vi.fn()}
+          onClose={vi.fn()}
+          onRestart={vi.fn()}
+          onRename={vi.fn()}
+          zIndex={5004}
+          onFocus={vi.fn()}
+          serverId="srv-1"
+        />,
+      );
+
+      const staleFooter = usageFooterSpy.mock.calls.at(-1)?.[0] as any;
+      const staleControls = sessionControlsSpy.mock.calls.at(-1)?.[0] as any;
+      expect(staleFooter?.sessionState).toBe('idle');
+      expect(staleFooter?.activeThinkingTs).toBeNull();
+      expect(staleFooter?.activeToolCall).toBe(false);
+      expect(staleControls?.activeSession?.state).toBe('idle');
+      expect(staleControls?.activeThinking).toBe(false);
+      expect(onLiveSessionStateChange).not.toHaveBeenCalledWith('running');
+
+      // New turn starting AFTER authoritativeIdleAt (30_000 > 20_000) must keep live thinking/running visible
+      usageFooterSpy.mockClear();
+      sessionControlsSpy.mockClear();
+      timelineEventsMock = [
+        { eventId: 'e-new-think', sessionId: 'deck_sub_sub-cx10', ts: 30_000, epoch: 1, seq: 68, type: 'assistant.thinking', payload: {} },
+        { eventId: 'e-new-state', sessionId: 'deck_sub_sub-cx10', ts: 30_000, epoch: 1, seq: 69, type: 'session.state', payload: { state: 'running' } },
+      ];
+      activeThinkingTsMock = 30_000;
+      activeToolCallMock = false;
+
+      view.rerender(
+        <SubSessionWindow
+          sub={subStale}
+          ws={ws}
+          connected={true}
+          active={true}
+          visible={true}
+          onLiveSessionStateChange={onLiveSessionStateChange}
+          onDiff={vi.fn()}
+          onHistory={vi.fn()}
+          onMinimize={vi.fn()}
+          onClose={vi.fn()}
+          onRestart={vi.fn()}
+          onRename={vi.fn()}
+          zIndex={5004}
+          onFocus={vi.fn()}
+          serverId="srv-1"
+        />,
+      );
+
+      const freshFooter = usageFooterSpy.mock.calls.at(-1)?.[0] as any;
+      const freshControls = sessionControlsSpy.mock.calls.at(-1)?.[0] as any;
+      expect(freshFooter?.sessionState).toBe('running');
+      expect(freshFooter?.activeThinkingTs).toBe(30_000);
+      expect(freshControls?.activeSession?.state).toBe('running');
+      expect(freshControls?.activeThinking).toBe(true);
+    } finally {
+      timelineEventsMock = prevEvents;
+      activeToolCallMock = prevTool;
+      activeThinkingTsMock = prevThinking;
+    }
   });
 });

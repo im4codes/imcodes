@@ -611,6 +611,11 @@ export function useSubSessions(
                     ? { providerSessionId: null }
                     : (m.providerSessionId !== undefined ? { providerSessionId: m.providerSessionId } : {})),
                   ...(m.state != null && { state: m.state as SubSession['state'] }),
+                  ...(m.state === 'idle'
+                    ? { authoritativeIdleAt: existing.state !== 'idle' || existing.authoritativeIdleAt == null ? now : existing.authoritativeIdleAt }
+                    : m.state === 'running'
+                      ? { authoritativeIdleAt: undefined }
+                      : {}),
                   ...(m.sessionInstanceId !== undefined && { sessionInstanceId: m.sessionInstanceId }),
                   ...(m.runtimeEpoch !== undefined && { runtimeEpoch: m.runtimeEpoch }),
                   ...(m.cwd != null && { cwd: m.cwd }),
@@ -661,6 +666,7 @@ export function useSubSessions(
                   createdAt: now,
                   updatedAt: now,
                   state: (m.state || 'idle') as SubSession['state'],
+                  ...((m.state || 'idle') === 'idle' ? { authoritativeIdleAt: now } : {}),
                   ...(isIncog ? { incognito: true } : {}),
                   ...(m.activityGeneration !== undefined ? { activityGeneration: m.activityGeneration as ActivityGenerationLike } : {}),
                   qwenModel: m.qwenModel ?? null,
@@ -758,6 +764,11 @@ export function useSubSessions(
               ...(m.incognito === true || s.incognito ? { incognito: true } : {}),
               ...(m.activityGeneration !== undefined ? { activityGeneration: m.activityGeneration as ActivityGenerationLike } : {}),
               ...(m.state ? { state: m.state as SubSession['state'] } : {}),
+              ...(m.state === 'idle'
+                ? { authoritativeIdleAt: s.state !== 'idle' || s.authoritativeIdleAt == null ? Date.now() : s.authoritativeIdleAt }
+                : m.state === 'running'
+                  ? { authoritativeIdleAt: undefined }
+                  : {}),
               ...(m.sessionInstanceId !== undefined ? { sessionInstanceId: m.sessionInstanceId } : {}),
               ...(m.runtimeEpoch !== undefined ? { runtimeEpoch: m.runtimeEpoch } : {}),
               ...(m.cwd !== undefined ? { cwd: m.cwd } : {}),
@@ -959,14 +970,24 @@ export function useSubSessions(
           const transportPendingPatch = msg.type === 'timeline.event' && msg.event.type === 'session.state'
             ? buildTransportPendingSyncPatch(prev[idx], statePayload!, sessionName)
             : {};
+          const authoritativeIdleAtPatch = state === 'idle'
+            ? {
+                authoritativeIdleAt: msg.type === 'timeline.event'
+                  && typeof msg.event.ts === 'number'
+                  && Number.isFinite(msg.event.ts)
+                  && msg.event.ts > 0
+                  ? Math.max(msg.event.ts, prev[idx].authoritativeIdleAt ?? 0)
+                  : (prev[idx].state !== 'idle' || prev[idx].authoritativeIdleAt == null
+                    ? Date.now()
+                    : prev[idx].authoritativeIdleAt),
+              }
+            : state === 'running'
+              ? { authoritativeIdleAt: undefined }
+              : {};
           return replaceAtIfChanged(prev, idx, {
             ...prev[idx],
             state: state as SubSession['state'],
-            ...(state === 'idle'
-              ? { authoritativeIdleAt: Date.now() }
-              : state === 'running'
-                ? { authoritativeIdleAt: undefined }
-                : {}),
+            ...authoritativeIdleAtPatch,
             ...(statePayload?.activityGeneration !== undefined
               ? { activityGeneration: statePayload.activityGeneration as ActivityGenerationLike }
               : {}),

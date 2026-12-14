@@ -6489,4 +6489,337 @@ describe('useTimeline window-isolated cache bounds', () => {
       fetchHistorySpy.mockReset();
     }
   });
+
+  it('auto catches up same-epoch seq gaps, coalesces streaming bursts, recovers SEQ_GAP before fromSeq, handles cross-epoch jumps, and cleans up on unmount (Cx10)', async () => {
+    const getRecentSpy = vi.spyOn(TimelineDB.prototype, 'getRecentEvents').mockResolvedValue([]);
+    const putEventsSpy = vi.spyOn(TimelineDB.prototype, 'putEvents').mockResolvedValue();
+    fetchHistorySpy.mockReset();
+    fetchHistorySpy.mockResolvedValue({ events: [], epoch: 2, hasMore: false, nextCursor: null });
+
+    const messageListeners = new Set<(msg: ServerMessage) => void>();
+    let reqCounter = 0;
+    const sendTimelineHistoryRequest = vi.fn(() => `hist-gap-${++reqCounter}`);
+    const sendTimelineReplayRequest = vi.fn(() => 'replay-gap');
+    const ws = {
+      connected: true,
+      serverId: 'srv',
+      supportsTimelineProtocolRevision: () => true,
+      onMessage: vi.fn((fn: (msg: ServerMessage) => void) => {
+        messageListeners.add(fn);
+        return () => messageListeners.delete(fn);
+      }),
+      sendTimelineHistoryRequest,
+      sendTimelineRequest: sendTimelineHistoryRequest,
+      sendTimelinePageRequest: vi.fn(),
+      sendTimelineReplayRequest,
+      sendSnapshotRequest: vi.fn(),
+    } as unknown as WsClient;
+
+    const emit = (msg: Record<string, unknown>) => {
+      for (const fn of messageListeners) fn(msg as unknown as ServerMessage);
+    };
+
+    try {
+      vi.useFakeTimers();
+      // 1. Cx10 same-epoch gap + burst coalescing: seq=22 verified, burst 23..82 skipped/gapped, seq=64 text & seq=66 idle arrive
+      const sGap = 'deck_cx10_seq_gap';
+      let currentHook: ReturnType<typeof useTimeline> | null = null;
+      function Harness({ sessionName }: { sessionName: string }) {
+        currentHook = useTimeline(sessionName, ws, 'srv', { isActiveSession: true, isVisible: true });
+        return null;
+      }
+      const view = render(h(Harness, { sessionName: sGap }));
+      await act(async () => { await vi.advanceTimersByTimeAsync(250); });
+      expect(sendTimelineHistoryRequest).toHaveBeenCalled();
+
+      // Bootstrap epoch=2 up to seq=22 (tool.result)
+      act(() => {
+        emit({
+          type: TIMELINE_MESSAGES.HISTORY,
+          sessionName: sGap,
+          requestId: 'hist-gap-1',
+          epoch: 2,
+          events: [
+            { eventId: 'e-21', sessionId: sGap, ts: 1000, epoch: 2, seq: 21, source: 'daemon', confidence: 'high', type: 'assistant.thinking', payload: {} },
+            { eventId: 'e-22', sessionId: sGap, ts: 1010, epoch: 2, seq: 22, source: 'daemon', confidence: 'high', type: 'tool.result', payload: { toolCallId: 't1', status: 'succeeded' } },
+          ],
+          hasMore: false,
+        });
+      });
+      await act(async () => { await vi.advanceTimersByTimeAsync(20); });
+      expect(__getVerifiedTimelineCursorForTests(`srv:${sGap}`)).toEqual({ epoch: 2, seq: 22, maxTs: 1010 });
+
+      sendTimelineHistoryRequest.mockClear();
+      fetchHistorySpy.mockClear();
+      // Burst of 55 gapped streaming frames starting at seq=25 (missed seq=23,24)
+      act(() => {
+        for (let seq = 25; seq < 80; seq += 1) {
+          emit({
+            type: TIMELINE_MESSAGES.EVENT,
+            event: {
+              eventId: `stream-${seq}`,
+              sessionId: sGap,
+              ts: 1100 + seq,
+              epoch: 2,
+              seq,
+              source: 'daemon',
+              confidence: 'high',
+              type: 'assistant.text',
+              payload: { text: `chunk-${seq}`, streaming: true },
+            },
+          });
+        }
+        emit({
+          type: TIMELINE_MESSAGES.EVENT,
+          event: {
+            eventId: 'e-81-idle',
+            sessionId: sGap,
+            ts: 2000,
+            epoch: 2,
+            seq: 81,
+            source: 'daemon',
+            confidence: 'high',
+            type: 'session.state',
+            payload: { state: 'idle' },
+          },
+        });
+      });
+
+      // Debounce coalesces entire 56-event burst to 1 catch-up at 400ms
+      expect(sendTimelineHistoryRequest).not.toHaveBeenCalled();
+      expect(__getVerifiedTimelineCursorForTests(`srv:${sGap}`)).toEqual({ epoch: 2, seq: 22, maxTs: 1010 });
+      await act(async () => { await vi.advanceTimersByTimeAsync(450); });
+
+      expect(sendTimelineHistoryRequest).toHaveBeenCalledTimes(1);
+      expect(sendTimelineHistoryRequest).toHaveBeenCalledWith(
+        sGap,
+        200,
+        undefined,
+        undefined,
+        { epoch: 2, afterSeq: 22, direction: 'newer' },
+        expect.any(Number),
+      );
+      expect(fetchHistorySpy).toHaveBeenCalledTimes(1);
+
+      // Missing durable events recover via WS history -> verifiedCursor advances & unverified IDs clear
+      const gapReqId = sendTimelineHistoryRequest.mock.results.at(-1)?.value as string;
+      act(() => {
+        emit({
+          type: TIMELINE_MESSAGES.HISTORY,
+          sessionName: sGap,
+          requestId: gapReqId,
+          epoch: 2,
+          events: [
+            { eventId: 'e-23', sessionId: sGap, ts: 1050, epoch: 2, seq: 23, source: 'daemon', confidence: 'high', type: 'tool.call', payload: { toolCallId: 't2', tool: 'Read' } },
+            { eventId: 'e-24', sessionId: sGap, ts: 1060, epoch: 2, seq: 24, source: 'daemon', confidence: 'high', type: 'tool.result', payload: { toolCallId: 't2', status: 'succeeded' } },
+            { eventId: 'e-80', sessionId: sGap, ts: 1990, epoch: 2, seq: 80, source: 'daemon', confidence: 'high', type: 'assistant.text', payload: { text: 'final reply', streaming: false } },
+            { eventId: 'e-81-idle', sessionId: sGap, ts: 2000, epoch: 2, seq: 81, source: 'daemon', confidence: 'high', type: 'session.state', payload: { state: 'idle' } },
+          ],
+          hasMore: false,
+        });
+      });
+      await act(async () => { await vi.advanceTimersByTimeAsync(20); });
+      expect(__getVerifiedTimelineCursorForTests(`srv:${sGap}`)).toEqual({ epoch: 2, seq: 81, maxTs: 1990 });
+      expect(__getUnverifiedLiveEventIdsForTests(`srv:${sGap}`)).toEqual([]);
+      expect(currentHook?.events.some((ev) => ev.eventId === 'e-80')).toBe(true);
+
+      // Next contiguous live event advances cleanly
+      act(() => {
+        emit({
+          type: TIMELINE_MESSAGES.EVENT,
+          event: { eventId: 'e-82', sessionId: sGap, ts: 2100, epoch: 2, seq: 82, source: 'daemon', confidence: 'high', type: 'session.state', payload: { state: 'idle' } },
+        });
+      });
+      expect(__getVerifiedTimelineCursorForTests(`srv:${sGap}`)).toEqual({ epoch: 2, seq: 82, maxTs: 1990 });
+
+      // 2. TIMELINE_MESSAGES.SEQ_GAP: dropped [83..90] -> must anchor BEFORE fromSeq (seq=82), never at toSeq=90
+      sendTimelineHistoryRequest.mockClear();
+      act(() => {
+        emit({
+          type: TIMELINE_MESSAGES.SEQ_GAP,
+          sessionId: sGap,
+          epoch: 2,
+          fromSeq: 83,
+          toSeq: 90,
+          reason: 'backpressure',
+          backfill: true,
+        });
+      });
+      expect(sendTimelineHistoryRequest).toHaveBeenCalledWith(
+        sGap,
+        200,
+        undefined,
+        undefined,
+        { epoch: 2, afterSeq: 82, direction: 'newer' },
+        expect.any(Number),
+      );
+
+      // 3. Cross-epoch live jump (daemon restarted epoch 2 -> 3 without DAEMON_MSG.RECONNECTED)
+      await act(async () => { await vi.advanceTimersByTimeAsync(1600); });
+      sendTimelineHistoryRequest.mockClear();
+      fetchHistorySpy.mockClear();
+      fetchHistorySpy.mockResolvedValueOnce({
+        events: [
+          { eventId: 'e3-1', sessionId: sGap, ts: 3000, epoch: 3, seq: 1, source: 'daemon', confidence: 'high', type: 'assistant.text', payload: { text: 'epoch 3 reply' } },
+        ],
+        epoch: 3,
+        hasMore: false,
+        nextCursor: null,
+      });
+      act(() => {
+        emit({
+          type: TIMELINE_MESSAGES.EVENT,
+          event: { eventId: 'e3-2', sessionId: sGap, ts: 3010, epoch: 3, seq: 2, source: 'daemon', confidence: 'high', type: 'session.state', payload: { state: 'idle' } },
+        });
+      });
+      await act(async () => { await vi.advanceTimersByTimeAsync(450); });
+      // Both WS latest-window (no old epoch cursor) and HTTP manualLatestWindow ran; HTTP epoch 3 updates verified cursor!
+      expect(sendTimelineHistoryRequest).toHaveBeenCalledWith(sGap, 200);
+      expect(__getVerifiedTimelineCursorForTests(`srv:${sGap}`)).toEqual({ epoch: 3, seq: 1, maxTs: 3000 });
+
+      // 4. Unmount / session switch cancels pending gap catch-up timer so nothing leaks into next session
+      sendTimelineHistoryRequest.mockClear();
+      fetchHistorySpy.mockClear();
+      await act(async () => { await vi.advanceTimersByTimeAsync(1600); });
+      act(() => {
+        emit({
+          type: TIMELINE_MESSAGES.EVENT,
+          event: { eventId: 'e3-gap', sessionId: sGap, ts: 3500, epoch: 3, seq: 5, source: 'daemon', confidence: 'high', type: 'assistant.text', payload: { text: 'gap before switch' } },
+        });
+      });
+      view.rerender(h(Harness, { sessionName: 'deck_cx10_other' }));
+      sendTimelineHistoryRequest.mockClear();
+      fetchHistorySpy.mockClear();
+      await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
+      // Must never fire catch-up for the switched-away session sGap
+      expect(sendTimelineHistoryRequest).not.toHaveBeenCalledWith(sGap, expect.anything(), expect.anything(), expect.anything(), expect.anything(), expect.anything());
+      expect(fetchHistorySpy).not.toHaveBeenCalledWith('srv', sGap, expect.anything());
+      view.unmount();
+    } finally {
+      vi.useRealTimers();
+      getRecentSpy.mockRestore();
+      putEventsSpy.mockRestore();
+      fetchHistorySpy.mockReset();
+    }
+  });
+
+  it('self-heals stale thinking/running tail when authoritative idle arrives (without open tools) while protecting fresh turns', async () => {
+    vi.useFakeTimers();
+    const sessionName = `deck_stale_thinking_${Date.now()}`;
+    const serverId = `srv-stale-think-${Date.now()}`;
+    __setTimelineCacheForTests(`${serverId}:${sessionName}`, [
+      {
+        eventId: `${sessionName}-think`,
+        sessionId: sessionName,
+        ts: 10_000,
+        epoch: 1,
+        seq: 21,
+        source: 'daemon',
+        confidence: 'high',
+        type: 'assistant.thinking',
+        payload: {},
+      },
+      {
+        eventId: `${sessionName}-tool-done`,
+        sessionId: sessionName,
+        ts: 12_000,
+        epoch: 1,
+        seq: 22,
+        source: 'daemon',
+        confidence: 'high',
+        type: 'tool.result',
+        payload: { toolCallId: 'c1', status: 'succeeded' },
+      },
+    ]);
+    fetchHistorySpy.mockReset();
+    fetchHistorySpy.mockResolvedValue({
+      events: [
+        {
+          eventId: `${sessionName}-final`,
+          sessionId: sessionName,
+          ts: 15_000,
+          epoch: 1,
+          seq: 64,
+          source: 'daemon',
+          confidence: 'high',
+          type: 'assistant.text',
+          payload: { text: 'recovered final answer', streaming: false },
+        },
+      ],
+      epoch: 1,
+      hasMore: false,
+      nextCursor: null,
+    });
+    const ws: WsClient = {
+      connected: true,
+      onMessage: () => () => { /* noop */ },
+      sendTimelineHistoryRequest: vi.fn(() => 'hist-stale-thinking'),
+    } as unknown as WsClient;
+
+    function Probe({ state, idleAt }: { state: string; idleAt?: number }) {
+      const timeline = useTimeline(sessionName, ws, serverId, {
+        authoritativeSessionState: state,
+        authoritativeIdleAt: idleAt,
+      });
+      return h('div', { 'data-testid': 'stale-thinking-probe' }, String(timeline.events.length));
+    }
+
+    const view = render(h(Probe, { state: 'running' }));
+    await act(async () => { await Promise.resolve(); });
+    expect(fetchHistorySpy).not.toHaveBeenCalled();
+
+    // Even with openToolCount=0, authoritative idle triggers manualLatestWindow self-heal for stale thinking!
+    view.rerender(h(Probe, { state: 'idle', idleAt: 20_000 }));
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(fetchHistorySpy).toHaveBeenCalledTimes(1);
+    expect(fetchHistorySpy).toHaveBeenCalledWith(serverId, sessionName, expect.objectContaining({ afterTs: undefined, limit: 200 }));
+    view.unmount();
+
+    // Fresh turn newer than authoritativeIdleAt must NOT falsely trigger self-heal
+    fetchHistorySpy.mockClear();
+    const sFresh = `deck_fresh_turn_${Date.now()}`;
+    __setTimelineCacheForTests(`${serverId}:${sFresh}`, [
+      {
+        eventId: `${sFresh}-user`,
+        sessionId: sFresh,
+        ts: 24_000,
+        epoch: 1,
+        seq: 1,
+        source: 'daemon',
+        confidence: 'high',
+        type: 'user.message',
+        payload: { text: 'new prompt' },
+      },
+      {
+        eventId: `${sFresh}-think`,
+        sessionId: sFresh,
+        ts: 25_000,
+        epoch: 1,
+        seq: 2,
+        source: 'daemon',
+        confidence: 'high',
+        type: 'assistant.thinking',
+        payload: {},
+      },
+    ]);
+    function FreshProbe() {
+      useTimeline(sFresh, ws, serverId, {
+        authoritativeSessionState: 'idle',
+        authoritativeIdleAt: 20_000,
+      });
+      return null;
+    }
+    const freshView = render(h(FreshProbe));
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+      await Promise.resolve();
+    });
+    expect(fetchHistorySpy).not.toHaveBeenCalled();
+    freshView.unmount();
+    vi.useRealTimers();
+  });
 });

@@ -8,7 +8,7 @@ import { createPortal } from 'preact/compat';
 import { useTranslation } from 'react-i18next';
 import { getActiveThinkingTs, getActiveStatusText, getTailSessionStateInfo, hasActiveToolCall } from '../thinking-utils.js';
 import { recordCost } from '../cost-tracker.js';
-import { resolveTimelineBackedSessionState } from '../session-live-status.js';
+import { resolveAuthoritativeTimelineSignals, resolveTimelineBackedSessionState } from '../session-live-status.js';
 import { formatLabel } from '../format-label.js';
 import { TerminalView } from './TerminalView.js';
 import { createWsTerminalTransport } from '../ws-terminal-transport.js';
@@ -399,6 +399,8 @@ export function SubSessionWindow({
     // tail/delta even before focus; hidden windows defer bootstrap entirely.
     bootstrapWhenVisible: visible,
     incognito: sub.incognito,
+    authoritativeSessionState: sub.state,
+    ...(sub.authoritativeIdleAt !== undefined ? { authoritativeIdleAt: sub.authoritativeIdleAt } : {}),
   });
 
   // Re-surface a still-pending question in the dedicated dialog from history
@@ -417,22 +419,30 @@ export function SubSessionWindow({
   const quickData = useQuickData();
 
   // Earliest ts of the current continuous thinking sequence (shared logic).
-  const activeThinkingTs = useMemo(() => getActiveThinkingTs(events), [events]);
+  const rawActiveThinkingTs = useMemo(() => getActiveThinkingTs(events), [events]);
 
   // Extract active agent status (e.g. "Reading file...")
-  const statusText = useMemo(() => getActiveStatusText(events), [events]);
-  const activeToolCall = useMemo(() => hasActiveToolCall(events), [events]);
+  const rawStatusText = useMemo(() => getActiveStatusText(events), [events]);
+  const rawActiveToolCall = useMemo(() => hasActiveToolCall(events), [events]);
   const pendingUserSend = useMemo(() => hasPendingUserSend(events), [events]);
   const transportActivityDetail = useMemo(() => getLatestTransportActivityDetail(events), [events]);
   const timelineSessionStateInfo = useMemo(() => getTailSessionStateInfo(events), [events]);
   const timelineLastEventTs = events.length > 0 ? (events[events.length - 1]?.ts ?? null) : null;
-  const activeTimelineTurn = useMemo(() => (
-    sub.authoritativeIdleAt != null
-      && timelineLastEventTs != null
-      && timelineLastEventTs <= sub.authoritativeIdleAt
-      ? false
-      : hasActiveTimelineTurn(events)
-  ), [events, sub.authoritativeIdleAt, timelineLastEventTs]);
+  const rawActiveTimelineTurn = useMemo(() => hasActiveTimelineTurn(events), [events]);
+  const {
+    activeThinkingTs,
+    activeToolCall,
+    activeTimelineTurn,
+    statusText,
+  } = useMemo(() => resolveAuthoritativeTimelineSignals({
+    sessionState: sub.state,
+    authoritativeIdleAt: sub.authoritativeIdleAt,
+    timelineLastEventTs,
+    activeThinkingTs: rawActiveThinkingTs,
+    activeToolCall: rawActiveToolCall,
+    activeTimelineTurn: rawActiveTimelineTurn,
+    statusText: rawStatusText,
+  }), [rawActiveThinkingTs, rawActiveTimelineTurn, rawActiveToolCall, rawStatusText, sub.authoritativeIdleAt, sub.state, timelineLastEventTs]);
   const timelineSessionState = timelineSessionStateInfo.state;
   const liveSessionState = useMemo(
     () => resolveTimelineBackedSessionState({

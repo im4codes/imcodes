@@ -21,7 +21,7 @@ import { collectHistoryAskQuestionSnapshot, type HistoryAskQuestionSnapshot, typ
 import { getActiveThinkingTs, getActiveStatusText, getTailSessionStateInfo, hasActiveToolCall } from '../thinking-utils.js';
 import { hasActiveTimelineTurn, hasPendingUserSend } from '../timeline-running.js';
 import { recordCost } from '../cost-tracker.js';
-import { resolveTimelineBackedSessionState } from '../session-live-status.js';
+import { resolveAuthoritativeTimelineSignals, resolveTimelineBackedSessionState } from '../session-live-status.js';
 import type { UseQuickDataResult } from './QuickInputPanel.js';
 import { formatLabel } from '../format-label.js';
 import type { WsClient } from '../ws-client.js';
@@ -290,6 +290,7 @@ export function SessionPane({
     bootstrapWhenVisible: true,
     disableHistory: !hasChatTimeline,
     authoritativeSessionState: session.state,
+    ...(session.authoritativeIdleAt !== undefined ? { authoritativeIdleAt: session.authoritativeIdleAt } : {}),
   });
   const historyStatus = timelineHistoryStatus ?? IDLE_HISTORY_STATUS;
 
@@ -393,21 +394,29 @@ export function SessionPane({
     }
   }, [lastCostEvent?.costUsd, sessionName]);
 
-  const activeThinkingTs = useMemo(() => getActiveThinkingTs(timelineEvents), [timelineEvents]);
-  const statusText = useMemo(() => getActiveStatusText(timelineEvents), [timelineEvents]);
-  const activeToolCall = useMemo(() => hasActiveToolCall(timelineEvents), [timelineEvents]);
+  const rawActiveThinkingTs = useMemo(() => getActiveThinkingTs(timelineEvents), [timelineEvents]);
+  const rawStatusText = useMemo(() => getActiveStatusText(timelineEvents), [timelineEvents]);
+  const rawActiveToolCall = useMemo(() => hasActiveToolCall(timelineEvents), [timelineEvents]);
   const pendingUserSend = useMemo(() => hasPendingUserSend(timelineEvents), [timelineEvents]);
   const transportActivityDetail = useMemo(() => getLatestTransportActivityDetail(timelineEvents), [timelineEvents]);
   const timelineSessionStateInfo = useMemo(() => getTailSessionStateInfo(timelineEvents), [timelineEvents]);
   const timelineLastEventTs =
     timelineEvents.length > 0 ? (timelineEvents[timelineEvents.length - 1]?.ts ?? null) : null;
-  const activeTimelineTurn = useMemo(() => (
-    session.authoritativeIdleAt != null
-      && timelineLastEventTs != null
-      && timelineLastEventTs <= session.authoritativeIdleAt
-      ? false
-      : hasActiveTimelineTurn(timelineEvents)
-  ), [session.authoritativeIdleAt, timelineEvents, timelineLastEventTs]);
+  const rawActiveTimelineTurn = useMemo(() => hasActiveTimelineTurn(timelineEvents), [timelineEvents]);
+  const {
+    activeThinkingTs,
+    activeToolCall,
+    activeTimelineTurn,
+    statusText,
+  } = useMemo(() => resolveAuthoritativeTimelineSignals({
+    sessionState: session.state,
+    authoritativeIdleAt: session.authoritativeIdleAt,
+    timelineLastEventTs,
+    activeThinkingTs: rawActiveThinkingTs,
+    activeToolCall: rawActiveToolCall,
+    activeTimelineTurn: rawActiveTimelineTurn,
+    statusText: rawStatusText,
+  }), [rawActiveThinkingTs, rawActiveTimelineTurn, rawActiveToolCall, rawStatusText, session.authoritativeIdleAt, session.state, timelineLastEventTs]);
   const timelineSessionState = timelineSessionStateInfo.state;
   const liveSessionState = useMemo(
     () => resolveTimelineBackedSessionState({

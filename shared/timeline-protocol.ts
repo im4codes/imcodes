@@ -130,7 +130,7 @@ export interface TimelineSeqGap {
   fromSeq: number;
   toSeq: number;
   reason: 'backpressure' | 'coalesced' | 'transport' | string;
-  /** Client should issue HISTORY_REQUEST with cursor.afterSeq = toSeq. */
+  /** Client should issue HISTORY_REQUEST anchored strictly before `fromSeq` (e.g. `Math.max(0, fromSeq - 1)`). */
   backfill: true;
 }
 

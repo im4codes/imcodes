@@ -11938,6 +11938,15 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                   ? { activityGeneration: incomingGeneration }
                   : {}),
                 state: liveState as SessionInfo['state'],
+                ...(liveState === 'idle'
+                  ? {
+                      authoritativeIdleAt: typeof event.ts === 'number' && Number.isFinite(event.ts) && event.ts > 0
+                        ? Math.max(event.ts, s.authoritativeIdleAt ?? 0)
+                        : (s.authoritativeIdleAt ?? Date.now()),
+                    }
+                  : liveState === 'running'
+                    ? { authoritativeIdleAt: undefined }
+                    : {}),
                 ...queuePatch,
               };
             }));
@@ -12048,7 +12057,11 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         });
         if (!sessionName.startsWith('deck_sub_')) {
           // Main session: update state + tab alert
-          setSessions((prev) => updateSessionIfChanged(prev, sessionName, (s) => ({ ...s, state: 'idle' as SessionInfo['state'] })));
+          setSessions((prev) => updateSessionIfChanged(prev, sessionName, (s) => ({
+            ...s,
+            state: 'idle' as SessionInfo['state'],
+            authoritativeIdleAt: s.state !== 'idle' || s.authoritativeIdleAt == null ? Date.now() : s.authoritativeIdleAt,
+          })));
           // Flash the tab — active tabs auto-clear after the pulse and clear immediately on tab switch
           triggerIdleAlert(sessionName);
         }
