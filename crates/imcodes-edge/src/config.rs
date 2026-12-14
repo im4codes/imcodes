@@ -59,10 +59,20 @@ impl EdgeConfig {
 pub fn default_state_dir() -> PathBuf {
     #[cfg(target_os = "windows")]
     {
-        if let Ok(program_data) = std::env::var("ProgramData") {
-            if !program_data.trim().is_empty() {
-                return PathBuf::from(program_data).join("IM.codes").join("node");
+        let imcodes_home = std::env::var("IMCODES_HOME").ok();
+        let pd = std::env::var("ProgramData").ok();
+        let lad = std::env::var("LOCALAPPDATA").ok();
+        if crate::windows_file_transfer::is_isolated_windows_home_override(
+            imcodes_home.as_deref(),
+            pd.as_deref(),
+            lad.as_deref(),
+        ) {
+            if let Some(trimmed) = imcodes_home.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                return PathBuf::from(trimmed);
             }
+        }
+        if let Some(program_data) = pd.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            return PathBuf::from(program_data).join("IM.codes").join("node");
         }
         return PathBuf::from(r"C:\ProgramData\IM.codes\node");
     }
@@ -143,13 +153,53 @@ pub fn resolve_default_edge_paths_with(
     }
 }
 
+pub fn resolve_default_edge_paths_with_imcodes_home(
+    explicit_state: Option<PathBuf>,
+    explicit_cred: Option<PathBuf>,
+    imcodes_home: Option<&str>,
+    is_windows: bool,
+    program_data: Option<&str>,
+    local_app_data: Option<&str>,
+    rust_default_state: &Path,
+    legacy_ts_state: &Path,
+) -> (PathBuf, PathBuf) {
+    if explicit_state.is_none()
+        && explicit_cred.is_none()
+        && is_windows
+        && crate::windows_file_transfer::is_isolated_windows_home_override(
+            imcodes_home,
+            program_data,
+            local_app_data,
+        )
+    {
+        if let Some(trimmed) = imcodes_home.map(str::trim).filter(|s| !s.is_empty()) {
+            let iso_state = PathBuf::from(trimmed);
+            let iso_cred = default_credential_path(&iso_state);
+            return (iso_state, iso_cred);
+        }
+    }
+    resolve_default_edge_paths_with(
+        explicit_state,
+        explicit_cred,
+        rust_default_state,
+        legacy_ts_state,
+    )
+}
+
 pub fn resolve_default_edge_paths(
     explicit_state: Option<PathBuf>,
     explicit_cred: Option<PathBuf>,
 ) -> (PathBuf, PathBuf) {
-    resolve_default_edge_paths_with(
+    let imcodes_home = std::env::var("IMCODES_HOME").ok();
+    let pd = std::env::var("ProgramData").ok();
+    let lad = std::env::var("LOCALAPPDATA").ok();
+    resolve_default_edge_paths_with_imcodes_home(
         explicit_state,
         explicit_cred,
+        imcodes_home.as_deref(),
+        cfg!(target_os = "windows"),
+        pd.as_deref(),
+        lad.as_deref(),
         &default_state_dir(),
         &legacy_ts_state_dir(),
     )
@@ -294,6 +344,36 @@ mod tests {
         assert_eq!(
             resolve_default_edge_paths_with(None, None, &rust_def, &legacy_ts),
             (rust_def.clone(), rust_def.join("credential.json"))
+        );
+
+        // 7. Isolated Windows IMCODES_HOME resolves BEFORE probing ProgramData/legacy creds,
+        //    while explicit --state-dir / --credential still win.
+        let iso_dir = base.join("isolated-imcodes-home");
+        assert_eq!(
+            resolve_default_edge_paths_with_imcodes_home(
+                None,
+                None,
+                Some(&iso_dir.to_string_lossy()),
+                true,
+                Some(r"C:\ProgramData"),
+                None,
+                &rust_def,
+                &legacy_ts,
+            ),
+            (iso_dir.clone(), iso_dir.join("credential.json"))
+        );
+        assert_eq!(
+            resolve_default_edge_paths_with_imcodes_home(
+                Some(custom_dir.clone()),
+                None,
+                Some(&iso_dir.to_string_lossy()),
+                true,
+                Some(r"C:\ProgramData"),
+                None,
+                &rust_def,
+                &legacy_ts,
+            ),
+            (custom_dir.clone(), custom_dir.join("credential.json"))
         );
 
         let _ = fs::remove_dir_all(&base);

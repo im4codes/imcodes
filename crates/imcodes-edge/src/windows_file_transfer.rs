@@ -73,11 +73,20 @@ pub fn is_valid_windows_user_sid(sid: &str) -> bool {
     normalize_windows_user_sid(sid).is_some()
 }
 
-/// Strips Win32 extended-length prefixes (`\\?\` and `\\?\UNC\`).
+/// Returns `true` when an external path carries a Win32 device or extended-length namespace
+/// prefix (`\\?\`, `\\.\`, `\??\`) which must be rejected from untrusted callers.
+pub fn has_windows_device_or_extended_prefix(raw: &str) -> bool {
+    let norm = raw.replace('/', r"\");
+    norm.starts_with(r"\\?\") || norm.starts_with(r"\\.\") || norm.starts_with(r"\??\")
+}
+
+/// Strips Win32 extended-length prefixes (`\\?\` and `\\?\UNC\`) safely on UTF-8 boundaries.
 pub fn strip_windows_extended_prefix(raw: &str) -> String {
     if let Some(rest) = raw.strip_prefix(r"\\?\") {
-        if rest.len() >= 4 && rest[..4].eq_ignore_ascii_case(r"UNC\") {
-            return format!(r"\\{}", &rest[4..]);
+        if let Some(prefix) = rest.get(..4) {
+            if prefix.eq_ignore_ascii_case(r"UNC\") {
+                return format!(r"\\{}", &rest[4..]);
+            }
         }
         let bytes = rest.as_bytes();
         if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
@@ -348,17 +357,57 @@ pub fn is_windows_canonical_path_allowed(real_path: &str, home: Option<&str>) ->
     true
 }
 
+pub fn is_windows_service_state_dir(
+    state_dir: &Path,
+    program_data: Option<&str>,
+    system_drive: Option<&str>,
+) -> bool {
+    let pd = program_data
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| strip_windows_extended_prefix(s).replace('/', r"\"))
+        .unwrap_or_else(|| {
+            let drive = system_drive
+                .map(str::trim)
+                .filter(|d| {
+                    d.len() == 2 && d.as_bytes()[0].is_ascii_alphabetic() && d.as_bytes()[1] == b':'
+                })
+                .unwrap_or("C:");
+            format!(r"{drive}\ProgramData")
+        });
+    let pd_norm = normalize_windows_compare_str(&pd);
+    let state_norm = normalize_windows_compare_str(&state_dir.to_string_lossy());
+    [
+        format!(r"{pd_norm}\im.codes\node"),
+        format!(r"{pd_norm}\imcodes-node"),
+        format!(r"{pd_norm}\imcodes\node"),
+    ]
+    .iter()
+    .any(|svc| svc == &state_norm)
+}
+
 /// Computes the Windows default upload root plan cleanly without OS side effects so both Linux
 /// and Windows unit tests can assert `LocalSystem` isolation and `IMCODES_HOME` override rules.
 pub fn plan_effective_upload_root_windows(
     is_system: bool,
     isolated_override: bool,
+    imcodes_home: Option<&str>,
+    service_state_dir: &Path,
     service_upload_root: &Path,
     program_data: Option<&str>,
     system_drive: Option<&str>,
     target_sid: Option<&str>,
 ) -> (PathBuf, Option<String>, Option<PathBuf>, bool) {
-    if !is_system || isolated_override {
+    if isolated_override {
+        if is_windows_service_state_dir(service_state_dir, program_data, system_drive) {
+            if let Some(trimmed) = imcodes_home.map(str::trim).filter(|s| !s.is_empty()) {
+                let clean = trimmed.trim_end_matches(['\\', '/']);
+                return (PathBuf::from(format!(r"{clean}\uploads")), None, None, false);
+            }
+        }
+        return (service_upload_root.to_path_buf(), None, None, false);
+    }
+    if !is_system {
         return (service_upload_root.to_path_buf(), None, None, false);
     }
     if let Some(norm_sid) = target_sid.and_then(normalize_windows_user_sid) {
@@ -401,12 +450,11 @@ pub mod win32 {
     const FILE_READ_ATTRIBUTES: DWORD = 0x0080;
     const DELETE_ACCESS: DWORD = 0x0001_0000;
     const READ_CONTROL: DWORD = 0x0002_0000;
-    const WRITE_DAC: DWORD = 0x0004_0000;
-    const WRITE_OWNER: DWORD = 0x0008_0000;
 
     const FILE_SHARE_READ: DWORD = 0x0000_0001;
     const FILE_SHARE_WRITE: DWORD = 0x0000_0002;
     const FILE_SHARE_DELETE: DWORD = 0x0000_0004;
+    const FILE_SHARE_DIR_LOCK: DWORD = FILE_SHARE_READ | FILE_SHARE_WRITE;
     const FILE_SHARE_ALL: DWORD = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
 
     const CREATE_NEW: DWORD = 1;
@@ -439,7 +487,6 @@ pub mod win32 {
     const SE_FILE_OBJECT: u32 = 1;
     const OWNER_SECURITY_INFORMATION: u32 = 0x0000_0001;
     const DACL_SECURITY_INFORMATION: u32 = 0x0000_0004;
-    const PROTECTED_DACL_SECURITY_INFORMATION: u32 = 0x8000_0000;
     const SE_DACL_PRESENT: u16 = 0x0004;
     const SE_DACL_PROTECTED: u16 = 0x1000;
     const ACL_SIZE_INFORMATION_CLASS: u32 = 2;
@@ -606,26 +653,6 @@ pub mod win32 {
             ppSacl: *mut *mut c_void,
             ppSecurityDescriptor: *mut LPVOID,
         ) -> u32;
-        fn SetSecurityInfo(
-            handle: HANDLE,
-            ObjectType: u32,
-            SecurityInfo: u32,
-            psidOwner: *mut c_void,
-            psidGroup: *mut c_void,
-            pDacl: *mut c_void,
-            pSacl: *mut c_void,
-        ) -> u32;
-        fn GetSecurityDescriptorOwner(
-            pSecurityDescriptor: LPVOID,
-            pOwner: *mut *mut c_void,
-            lpbOwnerDefaulted: *mut BOOL,
-        ) -> BOOL;
-        fn GetSecurityDescriptorDacl(
-            pSecurityDescriptor: LPVOID,
-            lpbDaclPresent: *mut BOOL,
-            pDacl: *mut *mut c_void,
-            lpbDaclDefaulted: *mut BOOL,
-        ) -> BOOL;
         fn GetSecurityDescriptorControl(
             pSecurityDescriptor: *const c_void,
             pControl: *mut u16,
@@ -761,13 +788,14 @@ pub mod win32 {
         path: &Path,
         desired_access: DWORD,
         flags: DWORD,
+        share_mode: DWORD,
     ) -> Result<(fs::File, BY_HANDLE_FILE_INFORMATION), DWORD> {
         let wide = to_wide_path(path).map_err(|_| ERROR_PATH_NOT_FOUND)?;
         let handle = unsafe {
             CreateFileW(
                 wide.as_ptr(),
                 desired_access,
-                FILE_SHARE_ALL,
+                share_mode,
                 ptr::null(),
                 OPEN_EXISTING,
                 flags | FILE_FLAG_OPEN_REPARSE_POINT,
@@ -793,16 +821,34 @@ pub mod win32 {
         extra_denied_home: Option<&Path>,
     ) -> Result<(tokio::fs::File, PathBuf, SourceIdentity), &'static str> {
         let path_str = raw_path.to_str().ok_or("invalid_path")?;
+        if has_windows_device_or_extended_prefix(path_str) {
+            return Err("forbidden_path");
+        }
         let expanded =
             crate::file_transfer::expand_tilde_path_with_home(path_str, resolve_home)?;
+        if has_windows_device_or_extended_prefix(&expanded.to_string_lossy()) {
+            return Err("forbidden_path");
+        }
+        let lex_abs =
+            crate::file_transfer::make_lexical_absolute_path(&expanded).ok_or("invalid_path")?;
+        if let Some(parent) = lex_abs.parent() {
+            assert_no_reparse_points_from_root_win(parent, true).map_err(|e| {
+                if e == "not_found" {
+                    "not_found"
+                } else {
+                    "forbidden_path"
+                }
+            })?;
+        }
 
-        let (std_file, info) = open_handle_nofollow(&expanded, GENERIC_READ, 0).map_err(|err| {
-            match err {
-                ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND => "not_found",
-                ERROR_ACCESS_DENIED => "forbidden_path",
-                _ => "download_failed",
-            }
-        })?;
+        let (std_file, info) =
+            open_handle_nofollow(&lex_abs, GENERIC_READ, 0, FILE_SHARE_ALL).map_err(|err| {
+                match err {
+                    ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND => "not_found",
+                    ERROR_ACCESS_DENIED => "forbidden_path",
+                    _ => "download_failed",
+                }
+            })?;
 
         if (info.dwFileAttributes & WINDOWS_FILE_ATTRIBUTE_DIRECTORY) != 0 {
             return Err("not_regular_file");
@@ -813,6 +859,10 @@ pub mod win32 {
         }
 
         let real_path = resolve_open_handle_real_path(&std_file)?;
+        if let Some(real_parent) = real_path.parent() {
+            assert_no_reparse_points_from_root_win(real_parent, true)
+                .map_err(|_| "forbidden_path")?;
+        }
         let effective_home = resolve_home();
         if !crate::file_transfer::is_canonical_path_allowed_with_homes(
             &real_path,
@@ -857,6 +907,12 @@ pub mod win32 {
             wire_code: "invalid_path",
             permission_denied: false,
         })?;
+        if has_windows_device_or_extended_prefix(path_str) {
+            return Err(DirOpenError {
+                wire_code: "forbidden_path",
+                permission_denied: false,
+            });
+        }
         let expanded =
             crate::file_transfer::expand_tilde_path_with_home(path_str, resolve_home).map_err(
                 |code| DirOpenError {
@@ -864,11 +920,33 @@ pub mod win32 {
                     permission_denied: false,
                 },
             )?;
+        if has_windows_device_or_extended_prefix(&expanded.to_string_lossy()) {
+            return Err(DirOpenError {
+                wire_code: "forbidden_path",
+                permission_denied: false,
+            });
+        }
+        let lex_abs =
+            crate::file_transfer::make_lexical_absolute_path(&expanded).ok_or(DirOpenError {
+                wire_code: "invalid_path",
+                permission_denied: false,
+            })?;
+        if let Err(code) = assert_no_reparse_points_from_root_win(&lex_abs, true) {
+            return Err(DirOpenError {
+                wire_code: match code {
+                    "not_found" => "not_found",
+                    "not_directory" => "not_directory",
+                    _ => "forbidden_path",
+                },
+                permission_denied: false,
+            });
+        }
 
         let (dir_file, info) = open_handle_nofollow(
-            &expanded,
+            &lex_abs,
             FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | READ_CONTROL,
             FILE_FLAG_BACKUP_SEMANTICS,
+            FILE_SHARE_DIR_LOCK,
         )
         .map_err(|err| match err {
             ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND => DirOpenError {
@@ -881,14 +959,10 @@ pub mod win32 {
             },
             ERROR_ACCESS_DENIED => {
                 let effective_home = resolve_home();
-                let lex_allowed = crate::file_transfer::make_lexical_absolute_path(&expanded)
-                    .map(|p| {
-                        crate::file_transfer::is_canonical_path_allowed_with_homes(
-                            &p,
-                            &[effective_home.as_deref(), extra_denied_home],
-                        )
-                    })
-                    .unwrap_or(false);
+                let lex_allowed = crate::file_transfer::is_canonical_path_allowed_with_homes(
+                    &lex_abs,
+                    &[effective_home.as_deref(), extra_denied_home],
+                );
                 DirOpenError {
                     wire_code: "forbidden_path",
                     permission_denied: lex_allowed,
@@ -910,6 +984,16 @@ pub mod win32 {
             wire_code: code,
             permission_denied: false,
         })?;
+        if let Err(code) = assert_no_reparse_points_from_root_win(&real_path, true) {
+            return Err(DirOpenError {
+                wire_code: match code {
+                    "not_found" => "not_found",
+                    "not_directory" => "not_directory",
+                    _ => "forbidden_path",
+                },
+                permission_denied: false,
+            });
+        }
         let effective_home = resolve_home();
         if !crate::file_transfer::is_canonical_path_allowed_with_homes(
             &real_path,
@@ -948,6 +1032,10 @@ pub mod win32 {
         need_stat: bool,
     ) -> Result<(Vec<RawFdDirEntry>, bool), DirOpenError> {
         let real_dir = resolve_open_handle_real_path(dir_handle).map_err(|code| DirOpenError {
+            wire_code: code,
+            permission_denied: false,
+        })?;
+        assert_no_reparse_points_from_root_win(&real_dir, true).map_err(|code| DirOpenError {
             wire_code: code,
             permission_denied: false,
         })?;
@@ -1102,25 +1190,47 @@ pub mod win32 {
     ) -> Result<(), &'static str> {
         let raw = target.to_string_lossy();
         let ancestors = split_windows_drive_ancestors(&raw)?;
-        for seg in ancestors {
-            let seg_path = Path::new(&seg);
-            let wide = to_wide_path(seg_path)?;
-            let attrs = unsafe { GetFileAttributesW(wide.as_ptr()) };
-            if attrs == INVALID_FILE_ATTRIBUTES {
-                let err = unsafe { GetLastError() };
-                if err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND {
+        for (idx, seg) in ancestors.iter().enumerate() {
+            let seg_path = Path::new(seg);
+            if idx == 0 {
+                let wide = to_wide_path(seg_path)?;
+                let attrs = unsafe { GetFileAttributesW(wide.as_ptr()) };
+                if attrs == INVALID_FILE_ATTRIBUTES {
+                    let err = unsafe { GetLastError() };
+                    if err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND {
+                        if require_all_exist {
+                            return Err("not_found");
+                        }
+                        return Ok(());
+                    }
+                    return Err("forbidden_path");
+                }
+                if (attrs & WINDOWS_FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+                    return Err("forbidden_path");
+                }
+                if (attrs & WINDOWS_FILE_ATTRIBUTE_DIRECTORY) == 0 {
+                    return Err("not_directory");
+                }
+                continue;
+            }
+            match open_handle_nofollow(
+                seg_path,
+                FILE_READ_ATTRIBUTES,
+                FILE_FLAG_BACKUP_SEMANTICS,
+                FILE_SHARE_ALL,
+            ) {
+                Ok((_seg_file, info)) => {
+                    if (info.dwFileAttributes & WINDOWS_FILE_ATTRIBUTE_DIRECTORY) == 0 {
+                        return Err("not_directory");
+                    }
+                }
+                Err(ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND) => {
                     if require_all_exist {
                         return Err("not_found");
                     }
                     return Ok(());
                 }
-                return Err("forbidden_path");
-            }
-            if (attrs & WINDOWS_FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-                return Err("forbidden_path");
-            }
-            if (attrs & WINDOWS_FILE_ATTRIBUTE_DIRECTORY) == 0 {
-                return Err("not_directory");
+                Err(_) => return Err("forbidden_path"),
             }
         }
         Ok(())
@@ -1217,58 +1327,7 @@ pub mod win32 {
         )
     }
 
-    fn apply_sddl_to_handle(handle: HANDLE, sddl: &str) -> Result<(), &'static str> {
-        let sddl_w = to_wide_str(sddl)?;
-        let mut sd_ptr: LPVOID = ptr::null_mut();
-        if unsafe {
-            ConvertStringSecurityDescriptorToSecurityDescriptorW(
-                sddl_w.as_ptr(),
-                SDDL_REVISION_1,
-                &mut sd_ptr,
-                ptr::null_mut(),
-            )
-        } == 0
-            || sd_ptr.is_null()
-        {
-            return Err("forbidden");
-        }
-        let _sd_guard = LocalMemGuard(sd_ptr);
-
-        let mut owner_ptr: *mut c_void = ptr::null_mut();
-        let mut owner_def: BOOL = 0;
-        let mut dacl_present: BOOL = 0;
-        let mut dacl_ptr: *mut c_void = ptr::null_mut();
-        let mut dacl_def: BOOL = 0;
-        if unsafe { GetSecurityDescriptorOwner(sd_ptr, &mut owner_ptr, &mut owner_def) } == 0
-            || unsafe {
-                GetSecurityDescriptorDacl(sd_ptr, &mut dacl_present, &mut dacl_ptr, &mut dacl_def)
-            } == 0
-            || owner_ptr.is_null()
-            || dacl_present == 0
-            || dacl_ptr.is_null()
-        {
-            return Err("forbidden");
-        }
-        let rc = unsafe {
-            SetSecurityInfo(
-                handle,
-                SE_FILE_OBJECT,
-                OWNER_SECURITY_INFORMATION
-                    | DACL_SECURITY_INFORMATION
-                    | PROTECTED_DACL_SECURITY_INFORMATION,
-                owner_ptr,
-                ptr::null_mut(),
-                dacl_ptr,
-                ptr::null_mut(),
-            )
-        };
-        if rc != 0 {
-            return Err("forbidden");
-        }
-        Ok(())
-    }
-
-    fn ensure_secured_directory_win(
+    pub fn ensure_secured_directory_win(
         dir: &Path,
         sddl: &str,
         expected_rx_user_sid: Option<&str>,
@@ -1298,7 +1357,7 @@ pub mod win32 {
         };
         let wide = to_wide_path(dir)?;
         let created = unsafe { CreateDirectoryW(wide.as_ptr(), &sa) };
-        if created == 0 {
+        let existed = if created == 0 {
             let err = unsafe { GetLastError() };
             if err != ERROR_ALREADY_EXISTS {
                 return Err(if err == ERROR_ACCESS_DENIED {
@@ -1307,21 +1366,24 @@ pub mod win32 {
                     "mkdir_failed"
                 });
             }
-        }
+            true
+        } else {
+            false
+        };
 
-        // Re-check all ancestor segments after create/open race and inspect opened handle.
+        // Re-check all ancestor segments after create/open race and inspect opened handle read-only.
+        // Never overwrite/take over ACL or ownership of an existing directory.
         assert_no_reparse_points_from_root_win(dir, true)?;
         let (dir_file, info) = open_handle_nofollow(
             dir,
-            FILE_LIST_DIRECTORY
-                | FILE_READ_ATTRIBUTES
-                | READ_CONTROL
-                | WRITE_DAC
-                | WRITE_OWNER,
+            FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | READ_CONTROL,
             FILE_FLAG_BACKUP_SEMANTICS,
+            FILE_SHARE_DIR_LOCK,
         )
         .map_err(|err| {
             if err == ERROR_ACCESS_DENIED {
+                "forbidden"
+            } else if existed {
                 "forbidden"
             } else {
                 "mkdir_failed"
@@ -1331,12 +1393,7 @@ pub mod win32 {
             return Err("forbidden_path");
         }
         let handle = dir_file.as_raw_handle() as HANDLE;
-        if inspect_handle_acl(handle, expected_rx_user_sid, true).is_err() {
-            // Re-apply only if an existing privileged owner dir lacked strict protected DACL;
-            // non-privileged owner already fails WRITE_DAC/inspect.
-            apply_sddl_to_handle(handle, sddl)?;
-            inspect_handle_acl(handle, expected_rx_user_sid, true)?;
-        }
+        inspect_handle_acl(handle, expected_rx_user_sid, true).map_err(|_| "forbidden")?;
         Ok(dir_file)
     }
 
@@ -1383,6 +1440,7 @@ pub mod win32 {
             .map_err(|_| "create_failed")?;
         let part_name = format!(".{safe_name}.{rand_tok}.part");
         let real_dir = resolve_open_handle_real_path(&dir_handle)?;
+        assert_no_reparse_points_from_root_win(&real_dir, true)?;
         let part_path = real_dir.join(&part_name);
         if path_has_reparse_point_win(&part_path)? {
             return Err("forbidden_path");
@@ -1413,10 +1471,11 @@ pub mod win32 {
         }
         let std_file = unsafe { fs::File::from_raw_handle(handle as RawHandle) };
         let staging_ctx = crate::file_transfer::AuthorizedStagingDir {
-            dir_handle,
+            dir_handle: std::sync::Mutex::new(Some(dir_handle)),
             dir_identity,
             part_name,
             dir_path,
+            authorized_real_dir: real_dir,
             empty_cleanup_root,
             windows_publish,
         };
@@ -1466,19 +1525,31 @@ pub mod win32 {
                 .windows_private_staging_root
                 .as_ref()
                 .ok_or("mkdir_failed")?;
-            let staging_base = staging_root.join(".staging");
-            if tokio::fs::create_dir_all(&staging_base).await.is_err() {
-                return Err("mkdir_failed");
+            if let Some(parent) = staging_root.parent() {
+                if !parent.exists() && tokio::fs::create_dir_all(parent).await.is_err() {
+                    return Err("mkdir_failed");
+                }
             }
-            let _ = ensure_secured_directory_win(
+            let _staging_root_handle = ensure_secured_directory_win(
+                staging_root,
+                &build_windows_partition_root_sddl(),
+                None,
+            )?;
+            let staging_base = staging_root.join(".staging");
+            let _staging_base_handle = ensure_secured_directory_win(
                 &staging_base,
                 &build_windows_partition_root_sddl(),
                 None,
             )?;
             let staged_dir = staging_base.join(attachment_id);
-            if tokio::fs::create_dir_all(&staged_dir).await.is_err() {
-                return Err("mkdir_failed");
-            }
+            let _staged_handle = ensure_secured_directory_win(
+                &staged_dir,
+                &build_windows_partition_root_sddl(),
+                None,
+            )?;
+            drop(_staged_handle);
+            drop(_staging_base_handle);
+            drop(_staging_root_handle);
             let (dir_handle, _real_dir, dir_identity) = open_authorized_directory_win(
                 &staged_dir,
                 Some(staging_root),
@@ -1544,18 +1615,31 @@ pub mod win32 {
     }
 
     pub fn cleanup_part_win(ctx: &crate::file_transfer::AuthorizedStagingDir) {
-        if let Ok(real_dir) = resolve_open_handle_real_path(&ctx.dir_handle) {
-            let part_path = real_dir.join(&ctx.part_name);
-            if let Ok((part_file, info)) = open_handle_nofollow(
-                &part_path,
-                DELETE_ACCESS | FILE_READ_ATTRIBUTES,
-                0,
-            ) {
-                if (info.dwFileAttributes & WINDOWS_FILE_ATTRIBUTE_DIRECTORY) == 0 {
-                    let _ = delete_open_handle_file(part_file);
+        let taken_handle = ctx
+            .dir_handle
+            .lock()
+            .ok()
+            .and_then(|mut g| g.take());
+        if let Some(ref handle) = taken_handle {
+            if let Ok(real_dir) = resolve_open_handle_real_path(handle) {
+                if crate::file_transfer::normalize_for_compare(&real_dir)
+                    == crate::file_transfer::normalize_for_compare(&ctx.authorized_real_dir)
+                {
+                    let part_path = real_dir.join(&ctx.part_name);
+                    if let Ok((part_file, info)) = open_handle_nofollow(
+                        &part_path,
+                        DELETE_ACCESS | FILE_READ_ATTRIBUTES,
+                        0,
+                        FILE_SHARE_ALL,
+                    ) {
+                        if (info.dwFileAttributes & WINDOWS_FILE_ATTRIBUTE_DIRECTORY) == 0 {
+                            let _ = delete_open_handle_file(part_file);
+                        }
+                    }
                 }
             }
         }
+        drop(taken_handle);
         if let Some(ref root) = ctx.empty_cleanup_root {
             cleanup_empty_staged_dir_win(&ctx.dir_path, root);
         }
@@ -1565,7 +1649,7 @@ pub mod win32 {
         if staged_dir == upload_root {
             return;
         }
-        let Ok((_root_handle, real_root, _root_id)) =
+        let Ok((root_handle, real_root, _root_id)) =
             open_authorized_directory_win(upload_root, None, &|| None, None)
         else {
             return;
@@ -1580,6 +1664,7 @@ pub mod win32 {
             return;
         }
         drop(dir_handle);
+        drop(root_handle);
         if let Ok(wide) = to_wide_path(&real_dir) {
             unsafe {
                 RemoveDirectoryW(wide.as_ptr());
@@ -1601,6 +1686,7 @@ pub mod win32 {
 
     fn publish_cross_root_win(
         ctx: &crate::file_transfer::AuthorizedStagingDir,
+        stage_dir_handle: &fs::File,
         pub_info: &WindowsCrossRootPublish,
         final_name: &str,
         resolve_home: &dyn Fn() -> Option<PathBuf>,
@@ -1623,13 +1709,18 @@ pub mod win32 {
 
         let att_dir = real_user_root.join(&pub_info.attachment_id);
         let dir_sddl = build_windows_user_upload_dir_sddl(&pub_info.user_sid)?;
-        let _att_handle =
+        let att_handle =
             ensure_secured_directory_win(&att_dir, &dir_sddl, Some(&pub_info.user_sid))?;
 
-        let real_stage_dir = resolve_open_handle_real_path(&ctx.dir_handle)?;
+        let real_stage_dir = resolve_open_handle_real_path(stage_dir_handle)?;
         let src_part = real_stage_dir.join(&ctx.part_name);
-        let (mut src_file, src_info) = open_handle_nofollow(&src_part, GENERIC_READ | DELETE_ACCESS, 0)
-            .map_err(|_| "rename_failed")?;
+        let (mut src_file, src_info) = open_handle_nofollow(
+            &src_part,
+            GENERIC_READ | DELETE_ACCESS,
+            0,
+            FILE_SHARE_ALL,
+        )
+        .map_err(|_| "rename_failed")?;
         if (src_info.dwFileAttributes & WINDOWS_FILE_ATTRIBUTE_DIRECTORY) != 0 {
             return Err("forbidden_path");
         }
@@ -1666,7 +1757,7 @@ pub mod win32 {
         let tmp_handle = unsafe {
             CreateFileW(
                 tmp_w.as_ptr(),
-                GENERIC_READ | GENERIC_WRITE | READ_CONTROL | WRITE_DAC | WRITE_OWNER,
+                GENERIC_READ | GENERIC_WRITE | READ_CONTROL,
                 0,
                 (&sa as *const SECURITY_ATTRIBUTES) as *const c_void,
                 CREATE_NEW,
@@ -1690,13 +1781,9 @@ pub mod win32 {
         }
         let dst_raw = dst_file.as_raw_handle() as HANDLE;
         if inspect_handle_acl(dst_raw, Some(&pub_info.user_sid), false).is_err() {
-            if apply_sddl_to_handle(dst_raw, &file_sddl).is_err()
-                || inspect_handle_acl(dst_raw, Some(&pub_info.user_sid), false).is_err()
-            {
-                drop(dst_file);
-                let _ = unsafe { DeleteFileW(tmp_w.as_ptr()) };
-                return Err("forbidden");
-            }
+            drop(dst_file);
+            let _ = unsafe { DeleteFileW(tmp_w.as_ptr()) };
+            return Err("forbidden");
         }
         drop(dst_file);
 
@@ -1723,9 +1810,15 @@ pub mod win32 {
             &final_path,
             GENERIC_READ | READ_CONTROL,
             0,
+            FILE_SHARE_ALL,
         )
         .map_err(|_| "forbidden_path")?;
         let final_real = resolve_open_handle_real_path(&final_file)?;
+        if final_real.parent().map(crate::file_transfer::normalize_for_compare)
+            != Some(crate::file_transfer::normalize_for_compare(&att_dir))
+        {
+            return Err("forbidden_path");
+        }
         if inspect_handle_acl(
             final_file.as_raw_handle() as HANDLE,
             Some(&pub_info.user_sid),
@@ -1737,12 +1830,10 @@ pub mod win32 {
         }
         let final_identity = extract_identity_from_handle(&final_file)?;
         drop(final_file);
+        drop(att_handle);
 
-        // Delete private staged .part copy and clean empty private staging dir.
+        // Delete private staged .part copy; directory handle is closed by caller before cleanup.
         let _ = delete_open_handle_file(src_file);
-        if let Some(ref root) = ctx.empty_cleanup_root {
-            cleanup_empty_staged_dir_win(&ctx.dir_path, root);
-        }
 
         Ok((final_real, final_identity))
     }
@@ -1754,11 +1845,19 @@ pub mod win32 {
         resolve_home: &dyn Fn() -> Option<PathBuf>,
         extra_denied_home: Option<&Path>,
     ) -> Result<(PathBuf, SourceIdentity), &'static str> {
-        let cur_id = extract_identity_from_handle(&ctx.dir_handle)?;
+        let mut dir_guard = ctx.dir_handle.lock().map_err(|_| "forbidden_path")?;
+        let dir_handle = dir_guard.as_ref().ok_or("forbidden_path")?;
+        let cur_id = extract_identity_from_handle(dir_handle)?;
         if cur_id.device != ctx.dir_identity.device || cur_id.inode != ctx.dir_identity.inode {
             return Err("forbidden_path");
         }
-        let real_dir = resolve_open_handle_real_path(&ctx.dir_handle)?;
+        let real_dir = resolve_open_handle_real_path(dir_handle)?;
+        if crate::file_transfer::normalize_for_compare(&real_dir)
+            != crate::file_transfer::normalize_for_compare(&ctx.authorized_real_dir)
+        {
+            return Err("forbidden_path");
+        }
+        assert_no_reparse_points_from_root_win(&real_dir, true)?;
         let effective_home = resolve_home();
         if !crate::file_transfer::is_canonical_path_allowed_with_homes(
             &real_dir,
@@ -1768,13 +1867,20 @@ pub mod win32 {
         }
 
         if let Some(ref pub_info) = ctx.windows_publish {
-            return publish_cross_root_win(
+            let res = publish_cross_root_win(
                 ctx,
+                dir_handle,
                 pub_info,
                 final_name,
                 resolve_home,
                 extra_denied_home,
-            );
+            )?;
+            let _ = dir_guard.take();
+            drop(dir_guard);
+            if let Some(ref root) = ctx.empty_cleanup_root {
+                cleanup_empty_staged_dir_win(&ctx.dir_path, root);
+            }
+            return Ok(res);
         }
 
         if let Some(root) = must_be_under {
@@ -1810,9 +1916,15 @@ pub mod win32 {
                 _ => "rename_failed",
             });
         }
-        let (final_file, _) = open_handle_nofollow(&dst_path, GENERIC_READ, 0)
-            .map_err(|_| "forbidden_path")?;
+        let (final_file, _) =
+            open_handle_nofollow(&dst_path, GENERIC_READ, 0, FILE_SHARE_ALL)
+                .map_err(|_| "forbidden_path")?;
         let final_real = resolve_open_handle_real_path(&final_file)?;
+        if final_real.parent().map(crate::file_transfer::normalize_for_compare)
+            != Some(crate::file_transfer::normalize_for_compare(&real_dir))
+        {
+            return Err("forbidden_path");
+        }
         if let Some(root) = must_be_under {
             let (_root_fd, canon_root, _) =
                 open_authorized_directory_win(root, None, resolve_home, extra_denied_home)
@@ -1834,7 +1946,7 @@ pub mod win32 {
         if entry.source != "upload" {
             return Err("forbidden");
         }
-        let (_root_handle, real_root, _) =
+        let (root_handle, real_root, _) =
             open_authorized_directory_win(upload_root, None, resolve_home, extra_denied_home)
                 .map_err(|_| "forbidden")?;
         let parent = entry.daemon_path.parent().ok_or("forbidden")?;
@@ -1844,7 +1956,7 @@ pub mod win32 {
             .and_then(|s| s.to_str())
             .ok_or("forbidden")?;
 
-        let (_dir_handle, real_dir, _) = open_authorized_directory_win(
+        let (dir_handle, real_dir, _) = open_authorized_directory_win(
             parent,
             Some(&real_root),
             resolve_home,
@@ -1857,13 +1969,16 @@ pub mod win32 {
             &target_path,
             DELETE_ACCESS | FILE_READ_ATTRIBUTES,
             0,
+            FILE_SHARE_ALL,
         )
         .map_err(|_| "delete_failed")?;
         if (info.dwFileAttributes & WINDOWS_FILE_ATTRIBUTE_DIRECTORY) != 0 {
             return Err("forbidden");
         }
         let real_file = resolve_open_handle_real_path(&file)?;
-        if !crate::file_transfer::is_same_or_inside(&real_dir, &real_file) {
+        if real_file.parent().map(crate::file_transfer::normalize_for_compare)
+            != Some(crate::file_transfer::normalize_for_compare(&real_dir))
+        {
             return Err("forbidden");
         }
         if let Some(ref expected) = entry.identity {
@@ -1881,6 +1996,8 @@ pub mod win32 {
             }
         }
         delete_open_handle_file(file)?;
+        drop(dir_handle);
+        drop(root_handle);
         cleanup_empty_staged_dir_win(&real_dir, &real_root);
         Ok(())
     }
@@ -1921,6 +2038,25 @@ mod tests {
             strip_windows_extended_prefix(r"\\?\unc\fs01\data"),
             r"\\fs01\data"
         );
+        // Regression: UTF-8 multi-byte first-level directories (Chinese / 4-byte emoji)
+        // must never panic on byte offset slicing.
+        assert_eq!(
+            strip_windows_extended_prefix(r"\\?\C:\中文"),
+            r"C:\中文"
+        );
+        assert_eq!(
+            strip_windows_extended_prefix(r"\\?\C:\🚀\目录\文档.txt"),
+            r"C:\🚀\目录\文档.txt"
+        );
+        assert_eq!(
+            strip_windows_extended_prefix(r"\\?\UNC\服务器\共享\中文"),
+            r"\\服务器\共享\中文"
+        );
+        assert!(has_windows_device_or_extended_prefix(r"\\?\C:\中文"));
+        assert!(has_windows_device_or_extended_prefix(r"\\.\PhysicalDrive0"));
+        assert!(has_windows_device_or_extended_prefix(r"\??\C:\Users\Alice"));
+        assert!(has_windows_device_or_extended_prefix("//?/C:/Users/Alice"));
+        assert!(!has_windows_device_or_extended_prefix(r"C:\Users\Alice\doc.txt"));
         assert_eq!(
             normalize_windows_compare_str(r"\\?\C:/Users/Alice/Desktop/"),
             r"c:\users\alice\desktop"
@@ -2104,7 +2240,9 @@ mod tests {
 
     #[test]
     fn plans_windows_upload_root_with_local_system_and_imcodes_home_isolation() {
+        let svc_state = Path::new(r"C:\ProgramData\IM.codes\node");
         let svc_uploads = Path::new(r"C:\ProgramData\IM.codes\node\uploads");
+        let isolated_state = Path::new(r"C:\Users\runneradmin\AppData\Local\Temp\test");
         let isolated_uploads = Path::new(r"C:\Users\runneradmin\AppData\Local\Temp\test\uploads");
         let user_sid = "S-1-5-21-100-200-300-1001";
 
@@ -2113,6 +2251,8 @@ mod tests {
             plan_effective_upload_root_windows(
                 true,
                 false,
+                None,
+                svc_state,
                 svc_uploads,
                 Some(r"C:\ProgramData"),
                 Some("C:"),
@@ -2131,6 +2271,8 @@ mod tests {
             plan_effective_upload_root_windows(
                 true,
                 false,
+                None,
+                svc_state,
                 svc_uploads,
                 Some(r"C:\ProgramData"),
                 Some("C:"),
@@ -2139,11 +2281,13 @@ mod tests {
             (svc_uploads.to_path_buf(), None, None, true)
         );
 
-        // 3. Isolated IMCODES_HOME override -> stays strictly in isolated uploads root
+        // 3a. Isolated IMCODES_HOME override with explicit isolated state_dir -> stays in isolated uploads
         assert_eq!(
             plan_effective_upload_root_windows(
                 true,
                 true,
+                Some(r"C:\Users\runneradmin\AppData\Local\Temp\imcodes_iso"),
+                isolated_state,
                 isolated_uploads,
                 Some(r"C:\ProgramData"),
                 Some("C:"),
@@ -2152,11 +2296,34 @@ mod tests {
             (isolated_uploads.to_path_buf(), None, None, false)
         );
 
+        // 3b. Isolated IMCODES_HOME override even when state_dir was left at real ProgramData service dir
+        //     -> redirects uploads strictly under IMCODES_HOME and never touches ProgramData.
+        assert_eq!(
+            plan_effective_upload_root_windows(
+                true,
+                true,
+                Some(r"C:\Users\runneradmin\AppData\Local\Temp\imcodes_iso"),
+                svc_state,
+                svc_uploads,
+                Some(r"C:\ProgramData"),
+                Some("C:"),
+                Some(user_sid),
+            ),
+            (
+                PathBuf::from(r"C:\Users\runneradmin\AppData\Local\Temp\imcodes_iso\uploads"),
+                None,
+                None,
+                false,
+            )
+        );
+
         // 4. Non-SYSTEM interactive user -> stays in own uploads root without ACL mutation
         assert_eq!(
             plan_effective_upload_root_windows(
                 false,
                 false,
+                None,
+                isolated_state,
                 isolated_uploads,
                 Some(r"C:\ProgramData"),
                 Some("C:"),

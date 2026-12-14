@@ -242,6 +242,8 @@ impl FileTransferState {
                 crate::windows_file_transfer::plan_effective_upload_root_windows(
                     is_system,
                     isolated,
+                    imcodes_home.as_deref(),
+                    &self.cfg.state_dir,
                     &self.cfg.upload_root_dir(),
                     pd.as_deref(),
                     sys_drive.as_deref(),
@@ -496,6 +498,10 @@ pub(crate) fn expand_tilde_path_with_home(
 ) -> Result<PathBuf, &'static str> {
     if raw_path.is_empty() || raw_path.contains('\0') {
         return Err("invalid_path");
+    }
+    if cfg!(windows) && crate::windows_file_transfer::has_windows_device_or_extended_prefix(raw_path)
+    {
+        return Err("forbidden_path");
     }
     if raw_path == "~" {
         resolve_home().ok_or("not_found")
@@ -882,10 +888,15 @@ fn same_dir_identity(a: &SourceIdentity, b: &SourceIdentity) -> bool {
 }
 
 pub(crate) struct AuthorizedStagingDir {
+    #[cfg(not(windows))]
     pub(crate) dir_handle: fs::File,
+    #[cfg(windows)]
+    pub(crate) dir_handle: std::sync::Mutex<Option<fs::File>>,
     pub(crate) dir_identity: SourceIdentity,
     pub(crate) part_name: String,
     pub(crate) dir_path: PathBuf,
+    #[cfg(windows)]
+    pub(crate) authorized_real_dir: PathBuf,
     pub(crate) empty_cleanup_root: Option<PathBuf>,
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     owned_anchor: Option<OwnedUploadRootAnchor>,
@@ -7453,28 +7464,63 @@ mod tests {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::TcpListener;
 
+        async fn recv_bounded(
+            rx: &mut mpsc::UnboundedReceiver<Value>,
+            label: &str,
+        ) -> Value {
+            tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                .await
+                .unwrap_or_else(|_| panic!("timed out waiting for {label}"))
+                .unwrap_or_else(|| panic!("channel closed waiting for {label}"))
+        }
+
         let base = std::env::temp_dir().join(format!("imcodes_win_ft_{}", Uuid::new_v4()));
         let state_dir = base.join("state");
         let work_dir = base.join("work");
+        let zh_dir = work_dir.join("中文目录");
         let target_dir = base.join("junction_target");
+        let nested_target = target_dir.join("nested");
         let junction_dir = work_dir.join("junction_link");
-        let ssh_dir = home_dir()
-            .unwrap_or_else(|| base.clone())
-            .join(".ssh");
+        let fake_home = base.join("fake_home");
+        let fake_ssh_dir = fake_home.join(".ssh");
+        let custom_dest = base.join("custom_dest");
         fs::create_dir_all(&state_dir).unwrap();
-        fs::create_dir_all(&work_dir).unwrap();
-        fs::create_dir_all(&target_dir).unwrap();
-        let sample_file = work_dir.join("hello.txt");
-        fs::write(&sample_file, b"hello-windows-edge").unwrap();
+        fs::create_dir_all(&zh_dir).unwrap();
+        fs::create_dir_all(&nested_target).unwrap();
+        fs::create_dir_all(&fake_ssh_dir).unwrap();
+        fs::create_dir_all(&custom_dest).unwrap();
 
-        // 1. Regular file open & path handle strip \\?\ prefix and yield real NTFS device/inode.
+        let sample_file = zh_dir.join("hello.txt");
+        let secret_file = nested_target.join("secret.txt");
+        let ssh_key = fake_ssh_dir.join("id_ed25519");
+        fs::write(&sample_file, b"hello-windows-edge").unwrap();
+        fs::write(&secret_file, b"junction-secret").unwrap();
+        fs::write(&ssh_key, b"fake-key").unwrap();
+
+        // 1. Regular file & Chinese dir open strip \\?\ cleanly without UTF-8 panic, yield real NTFS device/inode.
         let (_f, real_file, file_id) =
             open_authorized_regular_file(&sample_file, None, Some(&work_dir)).unwrap();
         assert!(!real_file.to_string_lossy().starts_with(r"\\?\"));
+        assert!(real_file.to_string_lossy().contains("中文目录"));
         assert_ne!(file_id.device, 0);
         assert_ne!(file_id.inode, 0);
 
-        // 2. Directory junction fails closed on open_authorized_directory.
+        // 2. External Win32 extended/device prefixes must be rejected fail-closed.
+        let ext_sample = PathBuf::from(format!(r"\\?\{}", sample_file.display()));
+        assert_eq!(
+            open_authorized_regular_file(&ext_sample, None, None).err(),
+            Some("forbidden_path")
+        );
+        assert_eq!(
+            open_authorized_directory(&ext_sample, None).err(),
+            Some("forbidden_path")
+        );
+        assert_eq!(
+            open_authorized_regular_file(Path::new(r"\\.\PhysicalDrive0"), None, None).err(),
+            Some("forbidden_path")
+        );
+
+        // 3. Leaf & intermediate directory junctions must fail closed.
         let junction_cmd = format!(
             "mklink /J \"{}\" \"{}\"",
             junction_dir.display(),
@@ -7485,26 +7531,76 @@ mod tests {
             .status()
         {
             if st.success() {
-                let err = open_authorized_directory(&junction_dir, None)
-                    .err()
-                    .expect("junction must be rejected");
-                assert_eq!(err, "forbidden_path");
+                assert_eq!(
+                    open_authorized_directory(&junction_dir, None).err(),
+                    Some("forbidden_path")
+                );
+                assert_eq!(
+                    open_authorized_directory(&junction_dir.join("nested"), None).err(),
+                    Some("forbidden_path")
+                );
+                assert_eq!(
+                    open_authorized_regular_file(&junction_dir.join("nested").join("secret.txt"), None, None).err(),
+                    Some("forbidden_path")
+                );
             }
         }
 
-        // 3. ~/.ssh must be rejected when present.
-        let created_ssh = !ssh_dir.exists();
-        if fs::create_dir_all(&ssh_dir).is_ok() {
+        // 4. Isolated fake_home ~/.ssh rejection without touching real user home.
+        let fake_home_fn = || Some(fake_home.clone());
+        assert_eq!(
+            open_authorized_directory_with_home(&fake_ssh_dir, None, &fake_home_fn).err(),
+            Some("forbidden_path")
+        );
+        assert_eq!(
+            open_authorized_regular_file_with_policy(
+                Path::new("~/.ssh/id_ed25519"),
+                None,
+                None,
+                &fake_home_fn,
+                None,
+            )
+            .err(),
+            Some("forbidden_path")
+        );
+
+        // 5. Explicit destination directory staging pins handle & authorized_real_dir:
+        //    renaming dest dir is either blocked by non-delete handle share lock or rejected at commit.
+        let (mut staged_ctx, staged_file) =
+            create_staged_file_in_authorized_dir(&custom_dest, "pinned.txt", None).unwrap();
+        drop(staged_file);
+        let moved_dest = base.join("custom_dest_moved");
+        if fs::rename(&custom_dest, &moved_dest).is_ok() {
+            // If OS allowed rename (unexpected), commit MUST still fail closed on path mismatch!
             assert_eq!(
-                open_authorized_directory(&ssh_dir, None).err(),
+                commit_staged_file_in_authorized_dir(&staged_ctx, "pinned.txt", None).err(),
                 Some("forbidden_path")
             );
-            if created_ssh {
-                let _ = fs::remove_dir_all(&ssh_dir);
-            }
+            let _ = fs::rename(&moved_dest, &custom_dest);
+        } else {
+            // Confirm mismatch guard catches altered authorized_real_dir directly as well.
+            staged_ctx.authorized_real_dir = moved_dest;
+            assert_eq!(
+                commit_staged_file_in_authorized_dir(&staged_ctx, "pinned.txt", None).err(),
+                Some("forbidden_path")
+            );
         }
+        staged_ctx.cleanup_part();
 
-        // 4. Local upload -> download -> delete roundtrip inside isolated state_dir (non-SYSTEM).
+        // 6. Existing untrusted/non-protected directory MUST NOT be taken over by ensure_secured_directory_win.
+        let untrusted_dir = base.join("preplanted_untrusted");
+        fs::create_dir_all(&untrusted_dir).unwrap();
+        assert_eq!(
+            crate::windows_file_transfer::win32::ensure_secured_directory_win(
+                &untrusted_dir,
+                &crate::windows_file_transfer::build_windows_partition_root_sddl(),
+                None,
+            )
+            .err(),
+            Some("forbidden")
+        );
+
+        // 7. Local upload -> download -> :drives: -> delete roundtrip with bounded timeouts & error check.
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let srv_task = tokio::spawn(async move {
@@ -7549,14 +7645,17 @@ mod tests {
             &mut auth_rx,
         )
         .await;
-        let mut att_id = None;
-        while let Some(msg) = rx.recv().await {
-            if msg["type"] == "file.upload_done" {
-                att_id = msg["attachment"]["id"].as_str().map(String::from);
-                break;
+        let att_id = loop {
+            let msg = recv_bounded(&mut rx, "upload_done").await;
+            match msg["type"].as_str() {
+                Some("file.upload_done") => {
+                    break msg["attachment"]["id"].as_str().unwrap().to_string();
+                }
+                Some("file.upload_progress") => continue,
+                Some("file.upload_error") => panic!("unexpected upload_error: {msg}"),
+                other => panic!("unexpected upload message {other:?}: {msg}"),
             }
-        }
-        let att_id = att_id.expect("expected file.upload_done");
+        };
 
         handle_download_inline(
             &ft_state,
@@ -7565,7 +7664,7 @@ mod tests {
             &auth_rx,
         )
         .await;
-        let dl_done = rx.recv().await.unwrap();
+        let dl_done = recv_bounded(&mut rx, "download_done").await;
         assert_eq!(dl_done["type"], "file.download_done");
         assert_eq!(B64.decode(dl_done["content"].as_str().unwrap()).unwrap(), b"win-upload-body");
 
@@ -7576,7 +7675,7 @@ mod tests {
             &auth_rx,
         )
         .await;
-        let drives_done = rx.recv().await.unwrap();
+        let drives_done = recv_bounded(&mut rx, "drives_done").await;
         assert_eq!(drives_done["type"], "file.directory_list_done");
         assert_eq!(drives_done["resolvedPath"], "__imcodes_windows_drives__");
 
@@ -7587,7 +7686,7 @@ mod tests {
             &auth_rx,
         )
         .await;
-        let del_done = rx.recv().await.unwrap();
+        let del_done = recv_bounded(&mut rx, "delete_done").await;
         assert_eq!(del_done["type"], "file.delete_attachment_done");
 
         srv_task.abort();
